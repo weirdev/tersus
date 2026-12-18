@@ -1,6 +1,15 @@
 import std::sys::linux { nrFork, oRdonly, sysClose, sysExit, sysGetPid, sysOpenAt };
+import std::async::combinators { join2 };
 import compiler::elf { AuditResult, auditElfFd, auditElfPath };
-import compiler::os { ExecOut, MaybeString, ReadBytes, createMemfd, dirName, ensureDir, execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured, getEnv, getExePath, isFile, joinPath, monotonicMs, readFdAll, readFileAll, renamePath, sealMemfd, seekStart, sha256String, splitLines, strSlice, stringToMemfd, trimAscii, unlinkPath, waitPidExit, writeFdString, writeFileAtomic, writeFileMode };
+import compiler::os {
+    ExecOut, MaybeString, ReadBytes, createMemfd, dirName, ensureDir, ensureDirAsync,
+    execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured,
+    getEnv, getExePath, isFile, isFileAsync, joinPath, monotonicMs, readFdAll,
+    readFileAllAsync, renamePath, renamePathAsync, quiesceIoPoolBeforeFork,
+    sealMemfd, seekStart, sha256String, splitLines, strSlice, stringToMemfd,
+    trimAscii, unlinkPath, unlinkPathAsync, waitPidExit, writeFdString,
+    writeFileAtomicAsync, writeFileMode, writeFileModeAsync
+};
 
 struct Toolchain {
     pub ok: Bool,
@@ -99,17 +108,25 @@ fn runtimeImportSource() -> String ~ {
     return "import std::sys::runtime;\n";
 };
 
-fn readPinDigest(pinPath: &String) -> StatusOut ~ {
-    rd = readFileAll(pinPath);
-    if !rd.ok { return statusErr("could not read pin file: ".concat(pinPath)); };
-    trimmed = trimAscii(&rd.value);
-    if size(&trimmed.bytes) < 64 { return statusErr("malformed pin file: ".concat(pinPath)); };
-    hex = trimmed.slice(0, 64);
+fn isValidSha256Hex(hex: &String) -> Bool ~ {
+    if size(&hex.bytes) < 64 { return false; };
     for i in 0..64 {
         b = toInt(get(&hex.bytes, i));
         if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
-            return statusErr("invalid hex digest in pin file: ".concat(pinPath));
+            return false;
         };
+    };
+    return true;
+};
+
+async fn readPinDigest(pinPath: String) -> StatusOut ~ {
+    rd = await readFileAllAsync(clone(pinPath));
+    if !rd.ok { return statusErr("could not read pin file: ".concat(&pinPath)); };
+    trimmed = trimAscii(&rd.value);
+    if size(&trimmed.bytes) < 64 { return statusErr("malformed pin file: ".concat(&pinPath)); };
+    hex = trimmed.slice(0, 64);
+    if !isValidSha256Hex(&hex) {
+        return statusErr("invalid hex digest in pin file: ".concat(&pinPath));
     };
     return statusOk(hex);
 };
@@ -121,50 +138,50 @@ fn makeTag() -> String ~ {
 };
 
 // Reads seed bytes ONCE and verifies their SHA-256 against the pin. Zero network downloads.
-fn loadVerifiedSeed(repoDir: &String, name: &String, envVar: &String) -> StatusOut ~ {
-    bootDir = joinPath(repoDir, "bootstrap");
+async fn loadVerifiedSeed(repoDir: String, name: String, envVar: String) -> StatusOut ~ {
+    bootDir = joinPath(&repoDir, "bootstrap");
     pinFile = clone(name).concat(".sha256");
     pinPath = joinPath(&bootDir, &pinFile);
-    pin = readPinDigest(&pinPath);
+    pin = await readPinDigest(pinPath);
     if !pin.ok { return pin; };
     expected = pin.value;
 
     seedPath = "";
-    ev = getEnv(envVar);
+    ev = getEnv(&envVar);
     if ev.ok && size(&ev.value.bytes) > 0 {
         seedPath = ev.value;
     } else {
         llFile = clone(name).concat(".ll");
         local = joinPath(&bootDir, &llFile);
-        if isFile(&local) {
+        if await isFileAsync(clone(local)) {
             seedPath = local;
         } else {
-            return statusErr("missing seed ".concat(name).concat(": set ").concat(envVar).concat(" or place ").concat(&local));
+            return statusErr("missing seed ".concat(&name).concat(": set ").concat(&envVar).concat(" or place ").concat(&local));
         };
     };
-    rd = readFileAll(&seedPath);
+    rd = await readFileAllAsync(clone(seedPath));
     if !rd.ok { return statusErr("could not read seed file: ".concat(&seedPath)); };
     actual = sha256String(&rd.value);
     if actual != expected {
-        return statusErr("seed SHA-256 mismatch for ".concat(name).concat(": expected ").concat(&expected).concat(", got ").concat(&actual));
+        return statusErr("seed SHA-256 mismatch for ".concat(&name).concat(": expected ").concat(&expected).concat(", got ").concat(&actual));
     };
     return statusOk(rd.value);
 };
 
-fn compileIrToObject(clangPath: &String, ir: &String, objPath: &String, optLevel: &String, tmpDir: &String) -> StatusOut ~ {
-    if isFile(objPath) { return statusOk(clone(objPath)); };
-    if !ensureDir(tmpDir) { return statusErr("could not create temp dir: ".concat(tmpDir)); };
-    parent = dirName(objPath);
-    if !ensureDir(&parent) { return statusErr("could not create object dir: ".concat(&parent)); };
+async fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLevel: String, tmpDir: String) -> StatusOut ~ {
+    if await isFileAsync(clone(objPath)) { return statusOk(objPath); };
+    if !(await ensureDirAsync(clone(tmpDir))) { return statusErr("could not create temp dir: ".concat(&tmpDir)); };
+    parent = dirName(&objPath);
+    if !(await ensureDirAsync(clone(parent))) { return statusErr("could not create object dir: ".concat(&parent)); };
     tag = makeTag();
     irName = "ir-".concat(&tag).concat(".ll");
-    irTmp = joinPath(tmpDir, &irName);
+    irTmp = joinPath(&tmpDir, &irName);
     objTmp = clone(objPath).concat(".tmp.").concat(&tag);
-    if !writeFileMode(&irTmp, ir, 384) {
+    if !(await writeFileModeAsync(clone(irTmp), ir, 384)) {
         return statusErr("could not stage IR file: ".concat(&irTmp));
     };
     let args: List<String> = [];
-    args.push(optLevel.clone());
+    args.push(optLevel);
     args.push("-ffreestanding");
     args.push("-fno-builtin");
     args.push("-Wno-override-module");
@@ -172,22 +189,37 @@ fn compileIrToObject(clangPath: &String, ir: &String, objPath: &String, optLevel
     args.push("-o");
     args.push(clone(objTmp));
     args.push(clone(irTmp));
-    res = execMemfd(clangPath, &args, 0 - 1, false);
-    d0 = unlinkPath(&irTmp);
+    res = execMemfd(&clangPath, &args, 0 - 1, false);
+    d0 = await unlinkPathAsync(irTmp);
     if !res.ok || res.code != 0 {
-        d1 = unlinkPath(&objTmp);
+        d1 = await unlinkPathAsync(objTmp);
         return statusErr("clang object compile failed: ".concat(&res.stderr));
     };
-    if !renamePath(&objTmp, objPath) {
-        d2 = unlinkPath(&objTmp);
-        if !isFile(objPath) { return statusErr("could not publish object: ".concat(objPath)); };
+    if !(await renamePathAsync(clone(objTmp), clone(objPath))) {
+        d2 = await unlinkPathAsync(objTmp);
+        if !(await isFileAsync(clone(objPath))) { return statusErr("could not publish object: ".concat(&objPath)); };
     };
-    return statusOk(clone(objPath));
+    return statusOk(objPath);
 };
 
-fn linkFreestandingObjects(clangPath: &String, objs: &List<String>, outPath: &String, hosted: Bool, tmpDir: &String) -> StatusOut ~ {
-    parent = dirName(outPath);
-    if !ensureDir(&parent) || !ensureDir(tmpDir) { return statusErr("could not create output dir"); };
+fn appendStrings(dst: List<String>, src: &List<String>) -> List<String> ~ {
+    out = dst;
+    for s in src { out.push(s.clone()); };
+    return out;
+};
+
+fn waitAllPidsOk(pids: &List<Int>) -> Bool ~ {
+    ok = true;
+    for p in pids {
+        rc = waitPidExit(p);
+        if rc != 0 { ok = false; };
+    };
+    return ok;
+};
+
+async fn linkFreestandingObjects(clangPath: String, objs: List<String>, outPath: String, hosted: Bool, tmpDir: String) -> StatusOut ~ {
+    parent = dirName(&outPath);
+    if !(await ensureDirAsync(parent)) || !(await ensureDirAsync(tmpDir)) { return statusErr("could not create output dir"); };
     tag = makeTag();
     exeTmp = clone(outPath).concat(".tmp.").concat(&tag);
     let args: List<String> = [];
@@ -199,24 +231,24 @@ fn linkFreestandingObjects(clangPath: &String, objs: &List<String>, outPath: &St
     };
     args.push("-o");
     args.push(clone(exeTmp));
-    for o in objs { args.push(o.clone()); };
-    res = execMemfd(clangPath, &args, 0 - 1, false);
+    args = appendStrings(args, &objs);
+    res = execMemfd(&clangPath, &args, 0 - 1, false);
     if !res.ok || res.code != 0 {
-        d0 = unlinkPath(&exeTmp);
+        d0 = await unlinkPathAsync(exeTmp);
         return statusErr("clang link failed: ".concat(&res.stderr));
     };
     if !hosted {
         aud = auditElfPath(&exeTmp);
         if !aud.ok {
-            d1 = unlinkPath(&exeTmp);
+            d1 = await unlinkPathAsync(exeTmp);
             return statusErr("freestanding ELF audit failed: ".concat(&aud.error));
         };
     };
-    if !renamePath(&exeTmp, outPath) {
-        d2 = unlinkPath(&exeTmp);
-        return statusErr("could not move linked executable to ".concat(outPath));
+    if !(await renamePathAsync(clone(exeTmp), clone(outPath))) {
+        d2 = await unlinkPathAsync(exeTmp);
+        return statusErr("could not move linked executable to ".concat(&outPath));
     };
-    return statusOk(clone(outPath));
+    return statusOk(outPath);
 };
 
 fn clangSupportsLld(clangPath: &String) -> Bool ~ {
@@ -225,7 +257,8 @@ fn clangSupportsLld(clangPath: &String) -> Bool ~ {
     return res.ok && res.code = 0;
 };
 
-fn compileIrToObjectWithFlag(clangPath: &String, ir: &String, objPath: &String, optLevel: &String, extraFlag: &String, tmpDir: &String) -> StatusOut ~ {
+// Sync helper used strictly inside a forked child before sysExit (after fork, parent ioThreadPool workers do not exist).
+fn compileIrToObjectWithFlagSync(clangPath: &String, ir: &String, objPath: &String, optLevel: &String, extraFlag: &String, tmpDir: &String) -> StatusOut ~ {
     if isFile(objPath) { return statusOk(clone(objPath)); };
     if !ensureDir(tmpDir) { return statusErr("could not create temp dir: ".concat(tmpDir)); };
     parent = dirName(objPath);
@@ -260,9 +293,44 @@ fn compileIrToObjectWithFlag(clangPath: &String, ir: &String, objPath: &String, 
     return statusOk(clone(objPath));
 };
 
-fn linkFreestandingObjectsWithLto(clangPath: &String, objs: &List<String>, outPath: &String, hosted: Bool, useThinLto: Bool, tmpDir: &String) -> StatusOut ~ {
-    parent = dirName(outPath);
-    if !ensureDir(&parent) || !ensureDir(tmpDir) { return statusErr("could not create output dir"); };
+async fn compileIrToObjectWithFlag(clangPath: String, ir: String, objPath: String, optLevel: String, extraFlag: String, tmpDir: String) -> StatusOut ~ {
+    if await isFileAsync(clone(objPath)) { return statusOk(objPath); };
+    if !(await ensureDirAsync(clone(tmpDir))) { return statusErr("could not create temp dir: ".concat(&tmpDir)); };
+    parent = dirName(&objPath);
+    if !(await ensureDirAsync(clone(parent))) { return statusErr("could not create object dir: ".concat(&parent)); };
+    tag = makeTag();
+    irName = "ir-".concat(&tag).concat(".ll");
+    irTmp = joinPath(&tmpDir, &irName);
+    objTmp = clone(objPath).concat(".tmp.").concat(&tag);
+    if !(await writeFileModeAsync(clone(irTmp), ir, 384)) {
+        return statusErr("could not stage IR file: ".concat(&irTmp));
+    };
+    let args: List<String> = [];
+    args.push(optLevel);
+    if size(&extraFlag.bytes) > 0 { args.push(extraFlag); };
+    args.push("-ffreestanding");
+    args.push("-fno-builtin");
+    args.push("-Wno-override-module");
+    args.push("-c");
+    args.push("-o");
+    args.push(clone(objTmp));
+    args.push(clone(irTmp));
+    res = execMemfd(&clangPath, &args, 0 - 1, false);
+    d0 = await unlinkPathAsync(irTmp);
+    if !res.ok || res.code != 0 {
+        d1 = await unlinkPathAsync(objTmp);
+        return statusErr("clang object compile failed: ".concat(&res.stderr));
+    };
+    if !(await renamePathAsync(clone(objTmp), clone(objPath))) {
+        d2 = await unlinkPathAsync(objTmp);
+        if !(await isFileAsync(clone(objPath))) { return statusErr("could not publish object: ".concat(&objPath)); };
+    };
+    return statusOk(objPath);
+};
+
+async fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, outPath: String, hosted: Bool, useThinLto: Bool, tmpDir: String) -> StatusOut ~ {
+    parent = dirName(&outPath);
+    if !(await ensureDirAsync(parent)) || !(await ensureDirAsync(tmpDir)) { return statusErr("could not create output dir"); };
     tag = makeTag();
     exeTmp = clone(outPath).concat(".tmp.").concat(&tag);
     let args: List<String> = [];
@@ -279,24 +347,24 @@ fn linkFreestandingObjectsWithLto(clangPath: &String, objs: &List<String>, outPa
     };
     args.push("-o");
     args.push(clone(exeTmp));
-    for o in objs { args.push(o.clone()); };
-    res = execMemfd(clangPath, &args, 0 - 1, false);
+    args = appendStrings(args, &objs);
+    res = execMemfd(&clangPath, &args, 0 - 1, false);
     if !res.ok || res.code != 0 {
-        d0 = unlinkPath(&exeTmp);
+        d0 = await unlinkPathAsync(exeTmp);
         return statusErr("clang link failed: ".concat(&res.stderr));
     };
     if !hosted {
         aud = auditElfPath(&exeTmp);
         if !aud.ok {
-            d1 = unlinkPath(&exeTmp);
+            d1 = await unlinkPathAsync(exeTmp);
             return statusErr("freestanding ELF audit failed: ".concat(&aud.error));
         };
     };
-    if !renamePath(&exeTmp, outPath) {
-        d2 = unlinkPath(&exeTmp);
-        return statusErr("could not move linked executable to ".concat(outPath));
+    if !(await renamePathAsync(clone(exeTmp), clone(outPath))) {
+        d2 = await unlinkPathAsync(exeTmp);
+        return statusErr("could not move linked executable to ".concat(&outPath));
     };
-    return statusOk(clone(outPath));
+    return statusOk(outPath);
 };
 
 fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
@@ -416,12 +484,12 @@ fn appendEntryObjects(objs: List<String>, tc: &Toolchain, hosted: Bool, checked:
     return res;
 };
 
-fn materializeExecutable(tc: &Toolchain, ir: &String, outPath: &String, hosted: Bool, checked: Bool, optLevel: &String) -> StatusOut ~ {
+async fn materializeExecutable(tc: Toolchain, ir: String, outPath: String, hosted: Bool, checked: Bool, optLevel: String) -> StatusOut ~ {
     tmpDir = joinPath(&tc.cacheDir, "tmp");
 
     // Large IR (> 2 MiB) at -O2: split into 8 chunks and compile in parallel with clang.
     if size(&ir.bytes) > 2097152 && optLevel != "-O0" {
-        chunks = splitIrIntoChunks(ir, 8);
+        chunks = splitIrIntoChunks(&ir, 8);
         nCh = size(&chunks);
         if nCh > 1 {
             useThinLto = clangSupportsLld(&tc.clangPath);
@@ -429,41 +497,57 @@ fn materializeExecutable(tc: &Toolchain, ir: &String, outPath: &String, hosted: 
             tag = makeTag();
             let objPaths: List<String> = [];
             let pids: List<Int> = [];
-            for ci in 0..nCh {
-                ciStr = String::fromInt(ci);
-                cName = "prog-".concat(&tag).concat("-").concat(&ciStr).concat(".o");
-                cObj = joinPath(&tmpDir, &cName);
-                objPaths.push(cObj.clone());
-                pid = intrinsic::syscall0(nrFork());
-                if pid = 0 {
-                    cRes = compileIrToObjectWithFlag(&tc.clangPath, get(&chunks, ci), &cObj, optLevel, &ltoFlag, &tmpDir);
-                    dX = sysExit(if cRes.ok { 0 } else { 1 });
-                } else if pid > 0 {
-                    pids.push(pid);
-                } else {
-                    cRes = compileIrToObjectWithFlag(&tc.clangPath, get(&chunks, ci), &cObj, optLevel, &ltoFlag, &tmpDir);
-                    if !cRes.ok {
-                        for p in &pids { dW = waitPidExit(p); };
-                        for o in &objPaths { dU = unlinkPath(o); };
-                        return cRes;
+            dQ = quiesceIoPoolBeforeFork();
+            ci = 0;
+            while ci < nCh ~ {
+                if ci >= 0 && ci < size(&chunks) {
+                    ciStr = String::fromInt(ci);
+                    cName = "prog-".concat(&tag).concat("-").concat(&ciStr).concat(".o");
+                    cObj = joinPath(&tmpDir, &cName);
+                    objPaths.push(cObj.clone());
+                    pid = intrinsic::syscall0(nrFork());
+                    if pid = 0 {
+                        cRes = compileIrToObjectWithFlagSync(&tc.clangPath, get(&chunks, ci), &cObj, &optLevel, &ltoFlag, &tmpDir);
+                        dX = sysExit(if cRes.ok { 0 } else { 1 });
+                    } else if pid > 0 {
+                        pids.push(pid);
+                    } else {
+                        cRes = await compileIrToObjectWithFlag(clone(tc.clangPath), clone(get(&chunks, ci)), cObj, clone(optLevel), clone(ltoFlag), clone(tmpDir));
+                        if !cRes.ok {
+                            dAll = waitAllPidsOk(&pids);
+                            nu = size(&objPaths);
+                            ui = 0;
+                            while ui < nu ~ {
+                                if ui >= 0 && ui < size(&objPaths) { dU = await unlinkPathAsync(clone(get(&objPaths, ui))); };
+                                ui = ui + 1;
+                            };
+                            return cRes;
+                        };
+                        dQ2 = quiesceIoPoolBeforeFork();
                     };
                 };
+                ci = ci + 1;
             };
-            compileOk = true;
-            for p in &pids {
-                rc = waitPidExit(p);
-                if rc != 0 { compileOk = false; };
-            };
+            compileOk = waitAllPidsOk(&pids);
             if !compileOk {
-                for o in &objPaths { dU = unlinkPath(o); };
+                nu = size(&objPaths);
+                ui = 0;
+                while ui < nu ~ {
+                    if ui >= 0 && ui < size(&objPaths) { dU = await unlinkPathAsync(clone(get(&objPaths, ui))); };
+                    ui = ui + 1;
+                };
                 return statusErr("parallel clang chunk compile failed");
             };
-            let objs: List<String> = [];
-            for o in &objPaths { objs.push(o.clone()); };
+            objs = appendStrings([], &objPaths);
             objs.push(tc.runtimeObj.clone());
-            objs = appendEntryObjects(objs, tc, hosted, checked);
-            lRes = linkFreestandingObjectsWithLto(&tc.clangPath, &objs, outPath, hosted, useThinLto, &tmpDir);
-            for o in &objPaths { dU = unlinkPath(o); };
+            objs = appendEntryObjects(objs, &tc, hosted, checked);
+            lRes = await linkFreestandingObjectsWithLto(clone(tc.clangPath), objs, outPath, hosted, useThinLto, tmpDir);
+            nu = size(&objPaths);
+            ui = 0;
+            while ui < nu ~ {
+                if ui >= 0 && ui < size(&objPaths) { dU = await unlinkPathAsync(clone(get(&objPaths, ui))); };
+                ui = ui + 1;
+            };
             return lRes;
         };
     };
@@ -471,34 +555,34 @@ fn materializeExecutable(tc: &Toolchain, ir: &String, outPath: &String, hosted: 
     tag = makeTag();
     progName = "prog-".concat(&tag).concat(".o");
     progObj = joinPath(&tmpDir, &progName);
-    cRes = compileIrToObject(&tc.clangPath, ir, &progObj, optLevel, &tmpDir);
+    cRes = await compileIrToObject(clone(tc.clangPath), ir, clone(progObj), optLevel, clone(tmpDir));
     if !cRes.ok { return cRes; };
     let objs: List<String> = [clone(progObj), tc.runtimeObj.clone()];
-    objs = appendEntryObjects(objs, tc, hosted, checked);
-    lRes = linkFreestandingObjects(&tc.clangPath, &objs, outPath, hosted, &tmpDir);
-    d0 = unlinkPath(&progObj);
+    objs = appendEntryObjects(objs, &tc, hosted, checked);
+    lRes = await linkFreestandingObjects(clone(tc.clangPath), objs, outPath, hosted, tmpDir);
+    d0 = await unlinkPathAsync(progObj);
     return lRes;
 };
 
-fn buildAndRunIr(tc: &Toolchain, ir: &String, progArgs: &List<String>, hosted: Bool, checked: Bool) -> StatusOut ~ {
+async fn buildAndRunIr(tc: Toolchain, ir: String, progArgs: List<String>, hosted: Bool, checked: Bool) -> StatusOut ~ {
     tmpDir = joinPath(&tc.cacheDir, "tmp");
-    if !ensureDir(&tmpDir) { return statusErr("could not create temp dir"); };
+    if !(await ensureDirAsync(clone(tmpDir))) { return statusErr("could not create temp dir"); };
     tag = makeTag();
     runName = "run-".concat(&tag);
     exePath = joinPath(&tmpDir, &runName);
-    built = materializeExecutable(tc, ir, &exePath, hosted, checked, "-O2");
+    built = await materializeExecutable(tc, ir, clone(exePath), hosted, checked, "-O2");
     if !built.ok { return built; };
 
     if hosted {
-        rc = execInteractive(&exePath, progArgs);
-        d0 = unlinkPath(&exePath);
+        rc = execInteractive(&exePath, &progArgs);
+        d0 = await unlinkPathAsync(exePath);
         if rc < 0 { return statusErr("could not execute hosted binary"); };
         return statusOk(String::fromInt(rc));
     };
 
     // Freestanding: copy into sealed immutable memfd, audit that sealed descriptor, execveat(AT_EMPTY_PATH).
-    rd = readFileAll(&exePath);
-    d1 = unlinkPath(&exePath);
+    rd = await readFileAllAsync(clone(exePath));
+    d1 = await unlinkPathAsync(exePath);
     if !rd.ok { return statusErr("could not read built executable for sealed run"); };
     mfd = createMemfd("tersus-run", true);
     if mfd < 0 { return statusErr("kernel refused sealable memfd for run"); };
@@ -511,33 +595,33 @@ fn buildAndRunIr(tc: &Toolchain, ir: &String, progArgs: &List<String>, hosted: B
         d3 = sysClose(mfd);
         return statusErr("sealed run audit failed: ".concat(&aud.error));
     };
-    rc = execSealedFd(mfd, "tersus-prog", progArgs);
+    rc = execSealedFd(mfd, "tersus-prog", &progArgs);
     d4 = sysClose(mfd);
     if rc < 0 { return statusErr("could not execute sealed binary"); };
     return statusOk(String::fromInt(rc));
 };
 
-fn buildAndRunIrCaptured(tc: &Toolchain, ir: &String, progArgs: &List<String>, stdinText: &String, workDir: &String, hosted: Bool, checked: Bool) -> ExecOut ~ {
+async fn buildAndRunIrCaptured(tc: Toolchain, ir: String, progArgs: List<String>, stdinText: String, workDir: String, hosted: Bool, checked: Bool) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: "", stderr: "" };
     tmpDir = joinPath(&tc.cacheDir, "tmp");
-    if !ensureDir(&tmpDir) { return ExecOut { stderr: "could not create temp dir", ..bad }; };
+    if !(await ensureDirAsync(clone(tmpDir))) { return ExecOut { stderr: "could not create temp dir", ..bad }; };
     tag = makeTag();
     runName = "trun-".concat(&tag);
     exePath = joinPath(&tmpDir, &runName);
-    built = materializeExecutable(tc, ir, &exePath, hosted, checked, "-O0");
+    built = await materializeExecutable(tc, ir, clone(exePath), hosted, checked, "-O0");
     if !built.ok { return ExecOut { stderr: built.error, ..bad }; };
 
-    inFd = if size(&stdinText.bytes) > 0 { stringToMemfd("t-stdin", stdinText) } else { 0 - 1 };
+    inFd = if size(&stdinText.bytes) > 0 { stringToMemfd("t-stdin", &stdinText) } else { 0 - 1 };
 
     if hosted {
-        res = execMemfdInDir(&exePath, progArgs, inFd, false, workDir);
+        res = execMemfdInDir(&exePath, &progArgs, inFd, false, &workDir);
         if inFd >= 0 { dC = sysClose(inFd); };
-        d0 = unlinkPath(&exePath);
+        d0 = await unlinkPathAsync(exePath);
         return res;
     };
 
-    rd = readFileAll(&exePath);
-    d1 = unlinkPath(&exePath);
+    rd = await readFileAllAsync(clone(exePath));
+    d1 = await unlinkPathAsync(exePath);
     if !rd.ok {
         if inFd >= 0 { dC = sysClose(inFd); };
         return ExecOut { stderr: "could not read built executable", ..bad };
@@ -558,7 +642,7 @@ fn buildAndRunIrCaptured(tc: &Toolchain, ir: &String, progArgs: &List<String>, s
         if inFd >= 0 { dC = sysClose(inFd); };
         return ExecOut { stderr: "sealed run audit failed: ".concat(&aud.error), ..bad };
     };
-    res = execSealedFdCaptured(mfd, "tersus-prog", progArgs, inFd, workDir);
+    res = execSealedFdCaptured(mfd, "tersus-prog", &progArgs, inFd, &workDir);
     d4 = sysClose(mfd);
     if inFd >= 0 { dC = sysClose(inFd); };
     return res;
@@ -867,102 +951,101 @@ fn combineUnifiedSeed(compilerIr: &String, frontendIr: &String, emitterIr: &Stri
     return String::fromBytes(out);
 };
 
-fn combineUnifiedSeedFiles(cPath: &String, fPath: &String, ePath: &String, outPath: &String) -> StatusOut ~ {
-    cRd = readFileAll(cPath);
-    if !cRd.ok { return statusErr("could not read compiler unit IR: ".concat(cPath)); };
-    fRd = readFileAll(fPath);
-    if !fRd.ok { return statusErr("could not read frontend unit IR: ".concat(fPath)); };
-    eRd = readFileAll(ePath);
-    if !eRd.ok { return statusErr("could not read emitter unit IR: ".concat(ePath)); };
+async fn combineUnifiedSeedFiles(cPath: String, fPath: String, ePath: String, outPath: String) -> StatusOut ~ {
+    (cfRd, eRd) = await join2(join2(readFileAllAsync(clone(cPath)), readFileAllAsync(clone(fPath))), readFileAllAsync(clone(ePath)));
+    (cRd, fRd) = cfRd;
+    if !cRd.ok { return statusErr("could not read compiler unit IR: ".concat(&cPath)); };
+    if !fRd.ok { return statusErr("could not read frontend unit IR: ".concat(&fPath)); };
+    if !eRd.ok { return statusErr("could not read emitter unit IR: ".concat(&ePath)); };
     combined = combineUnifiedSeed(&cRd.value, &fRd.value, &eRd.value);
     sha = sha256String(&combined);
-    if !writeFileAtomic(outPath, &combined, 420) {
-        return statusErr("could not write unified seed: ".concat(outPath));
+    if !(await writeFileAtomicAsync(clone(outPath), combined, 420)) {
+        return statusErr("could not write unified seed: ".concat(&outPath));
     };
     return statusOk(sha);
 };
 
-fn initToolchain(repoDir: &String, stdRoot: &String, cacheDir: &String) -> Toolchain ~ {
+async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> Toolchain ~ {
     bad = Toolchain {
         ok: false, error: "", repoDir: "", stdRoot: "", cacheDir: "",
         clangPath: "", f0Path: "", e0Path: "", runtimeObj: "", entryFastObj: "",
         entryCheckedObj: "", hostedFastObj: "", hostedCheckedObj: ""
     };
-    if !ensureDir(cacheDir) { return Toolchain { error: "could not create cache dir: ".concat(cacheDir), ..bad }; };
-    tmpDir = joinPath(cacheDir, "tmp");
-    if !ensureDir(&tmpDir) { return Toolchain { error: "could not create cache tmp dir", ..bad }; };
+    if !(await ensureDirAsync(clone(cacheDir))) { return Toolchain { error: "could not create cache dir: ".concat(&cacheDir), ..bad }; };
+    tmpDir = joinPath(&cacheDir, "tmp");
+    if !(await ensureDirAsync(clone(tmpDir))) { return Toolchain { error: "could not create cache tmp dir", ..bad }; };
 
     clangPath = "/usr/bin/clang";
     evClang = getEnv("TERSUS_CLANG");
     if evClang.ok && size(&evClang.value.bytes) > 0 { clangPath = evClang.value; };
 
-    bootDir = joinPath(repoDir, "bootstrap");
+    bootDir = joinPath(&repoDir, "bootstrap");
     rtPinPath = joinPath(&bootDir, "runtime.sha256");
-    rtPin = readPinDigest(&rtPinPath);
+    rtPin = await readPinDigest(rtPinPath);
     if !rtPin.ok { return Toolchain { error: rtPin.error, ..bad }; };
     rtKey = strSlice(&rtPin.value, 0, 16);
     rtObjName = "runtime-".concat(&rtKey).concat(".o");
-    rtObj = joinPath(cacheDir, &rtObjName);
-    if !isFile(&rtObj) {
-        rtIr = loadVerifiedSeed(repoDir, "runtime", "TERSUS_RUNTIME_SEED_FILE");
+    rtObj = joinPath(&cacheDir, &rtObjName);
+    if !(await isFileAsync(clone(rtObj))) {
+        rtIr = await loadVerifiedSeed(clone(repoDir), "runtime", "TERSUS_RUNTIME_SEED_FILE");
         if !rtIr.ok { return Toolchain { error: rtIr.error, ..bad }; };
-        cRt = compileIrToObject(&clangPath, &rtIr.value, &rtObj, "-O2", &tmpDir);
+        cRt = await compileIrToObject(clone(clangPath), rtIr.value, clone(rtObj), "-O2", clone(tmpDir));
         if !cRt.ok { return Toolchain { error: cRt.error, ..bad }; };
     };
 
     entryFastPath = joinPath(&bootDir, "entry_fast.ll");
-    efRd = readFileAll(&entryFastPath);
+    efRd = await readFileAllAsync(clone(entryFastPath));
     if !efRd.ok { return Toolchain { error: "could not read freestanding entry shim: ".concat(&entryFastPath), ..bad }; };
     fastSha = sha256String(&efRd.value);
     fastKey = strSlice(&fastSha, 0, 16);
     efName = "entry-fast-".concat(&fastKey).concat(".o");
-    entryFastObj = joinPath(cacheDir, &efName);
-    cEf = compileIrToObject(&clangPath, &efRd.value, &entryFastObj, "-O2", &tmpDir);
+    entryFastObj = joinPath(&cacheDir, &efName);
+    cEf = await compileIrToObject(clone(clangPath), efRd.value, clone(entryFastObj), "-O2", clone(tmpDir));
     if !cEf.ok { return Toolchain { error: cEf.error, ..bad }; };
 
     chkOverride = checkedFlagOverrideIr();
     chkSha = sha256String(&chkOverride);
     chkKey = strSlice(&chkSha, 0, 16);
     ecName = "entry-checked-flag-".concat(&chkKey).concat(".o");
-    entryCheckedObj = joinPath(cacheDir, &ecName);
-    cEc = compileIrToObject(&clangPath, &chkOverride, &entryCheckedObj, "-O2", &tmpDir);
+    entryCheckedObj = joinPath(&cacheDir, &ecName);
+    cEc = await compileIrToObject(clone(clangPath), chkOverride, clone(entryCheckedObj), "-O2", clone(tmpDir));
     if !cEc.ok { return Toolchain { error: cEc.error, ..bad }; };
 
     hFastShim = hostedEntryShimIr(false);
     hfSha = sha256String(&hFastShim);
     hfKey = strSlice(&hfSha, 0, 16);
     hfName = "hosted-fast-".concat(&hfKey).concat(".o");
-    hostedFastObj = joinPath(cacheDir, &hfName);
-    cHf = compileIrToObject(&clangPath, &hFastShim, &hostedFastObj, "-O2", &tmpDir);
+    hostedFastObj = joinPath(&cacheDir, &hfName);
+    cHf = await compileIrToObject(clone(clangPath), hFastShim, clone(hostedFastObj), "-O2", clone(tmpDir));
     if !cHf.ok { return Toolchain { error: cHf.error, ..bad }; };
 
     hChkShim = hostedEntryShimIr(true);
     hcSha = sha256String(&hChkShim);
     hcKey = strSlice(&hcSha, 0, 16);
     hcName = "hosted-checked-".concat(&hcKey).concat(".o");
-    hostedCheckedObj = joinPath(cacheDir, &hcName);
-    cHc = compileIrToObject(&clangPath, &hChkShim, &hostedCheckedObj, "-O2", &tmpDir);
+    hostedCheckedObj = joinPath(&cacheDir, &hcName);
+    cHc = await compileIrToObject(clone(clangPath), hChkShim, clone(hostedCheckedObj), "-O2", clone(tmpDir));
     if !cHc.ok { return Toolchain { error: cHc.error, ..bad }; };
 
     selfExe = getExePath();
     toolExe = selfExe.value;
-    if !selfExe.ok || !isFile(&toolExe) {
+    if !selfExe.ok || !(await isFileAsync(clone(toolExe))) {
         evBin = getEnv("TERSUS_BIN");
-        if evBin.ok && size(&evBin.value.bytes) > 0 && isFile(&evBin.value) {
+        if evBin.ok && size(&evBin.value.bytes) > 0 && (await isFileAsync(clone(evBin.value))) {
             toolExe = evBin.value;
         } else {
-            candBin = joinPath(repoDir, "tersus");
-            if isFile(&candBin) { toolExe = candBin; };
+            candBin = joinPath(&repoDir, "tersus");
+            if await isFileAsync(clone(candBin)) { toolExe = candBin; };
         };
     };
-    if !isFile(&toolExe) {
+    if !(await isFileAsync(clone(toolExe))) {
         return Toolchain { error: "could not locate unified tersus binary for internal workers", ..bad };
     };
 
     return Toolchain {
         ok: true, error: "",
-        repoDir: clone(repoDir), stdRoot: clone(stdRoot),
-        cacheDir: clone(cacheDir), clangPath: clangPath,
+        repoDir: repoDir, stdRoot: stdRoot,
+        cacheDir: cacheDir, clangPath: clangPath,
         f0Path: toolExe.clone(), e0Path: toolExe,
         runtimeObj: rtObj, entryFastObj: entryFastObj, entryCheckedObj: entryCheckedObj,
         hostedFastObj: hostedFastObj, hostedCheckedObj: hostedCheckedObj

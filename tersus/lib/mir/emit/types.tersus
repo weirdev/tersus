@@ -829,33 +829,352 @@ fn cloneHelperCallExtraArgs(cx: &Ctx, f: &Function, t: &Type, l: Int) -> String 
     return out;
 };
 
+// Fast O(N) memoized builders for contextOfWithOpts (eliminates exponential recursion on deeply nested async state enums).
+fn lookupDeclInMap(nameIndex: &HashMap<String, Int>, name: &String) -> Int ~ {
+    return nameIndex.lookup(name, 0 - 1);
+};
+
+fn declaredNameInMap(nameIndex: &HashMap<String, Int>, ctors: &List<Ctor>, ctorIndexMap: &HashMap<String, Int>, t: &Type) -> Res ~ {
+    if t is Type::TNamed {
+        base = (t as Type::TNamed).base;
+        if nameIndex.lookupIndex(&base) >= 0 { return Res { ok: true, text: clone(base) }; };
+        if size(&(t as Type::TNamed).args) > 0 {
+            full = renderType(t);
+            if nameIndex.lookupIndex(&full) >= 0 { return Res { ok: true, text: full }; };
+        };
+        return Res { ok: false, text: "" };
+    };
+    if t is Type::TVariant {
+        vn = (t as Type::TVariant).name;
+        ci = ctorIndexMap.lookup(&vn, 0 - 1);
+        if ci >= 0 && ci < size(ctors) { return Res { ok: true, text: clone(get(ctors, ci).owner) }; };
+    };
+    return Res { ok: false, text: "" };
+};
+
+fn lookupMapString(m: &HashMap<String, String>, k: &String) -> Res ~ {
+    idx = m.lookupIndex(k);
+    if idx >= 0 { return Res { ok: true, text: clone(*m.valueRefAt(idx)) }; };
+    return Res { ok: false, text: "" };
+};
+
+fn lookupMapKinds(m: &HashMap<String, List<String>>, k: &String) -> List<String> ~ {
+    idx = m.lookupIndex(k);
+    if idx >= 0 { return clone(*m.valueRefAt(idx)); };
+    return noStrings();
+};
+
+fn computeLayoutMemo(
+    types: &List<TypeDecl>,
+    nameIndex: &HashMap<String, Int>,
+    ctors: &List<Ctor>,
+    ctorIndexMap: &HashMap<String, Int>,
+    state: &mut List<Int>,
+    sizes: &mut List<Int>,
+    aligns: &mut List<Int>,
+    t: &Type
+) -> Layout ~ {
+    if t is Type::TBlock { return Layout { size: 0, align: 1 }; };
+    if t is Type::TUninit { return computeLayoutMemo(types, nameIndex, ctors, ctorIndexMap, state, sizes, aligns, Box::unbox((t as Type::TUninit).inner)); };
+    simple = simpleLayout(t);
+    if simple.ok { return clone(simple.layout); };
+    arr = sizedArray(t);
+    if arr.ok {
+        e = computeLayoutMemo(types, nameIndex, ctors, ctorIndexMap, state, sizes, aligns, &arr.elem);
+        return Layout { size: arr.length * e.size, align: e.align };
+    };
+    if t is Type::TTuple {
+        align = 1;
+        end = 0;
+        for e in (t as Type::TTuple).elems {
+            l = computeLayoutMemo(types, nameIndex, ctors, ctorIndexMap, state, sizes, aligns, e);
+            if l.align > align { align = l.align; };
+            end = roundUp(end, l.align) + l.size;
+        };
+        return Layout { size: roundUp(end, align), align: align };
+    };
+    n = declaredNameInMap(nameIndex, ctors, ctorIndexMap, t);
+    if !n.ok { return wordLayout(); };
+    i = lookupDeclInMap(nameIndex, &n.text);
+    if i < 0 || i >= size(types) || i >= size(state) || i >= size(sizes) || i >= size(aligns) { return wordLayout(); };
+    st = get(state, i);
+    if st = 2 { return Layout { size: get(sizes, i), align: get(aligns, i) }; };
+    if st = 1 { return wordLayout(); };
+    state.set(i, 1);
+    r = wordLayout();
+    d = &get(types, i);
+    match *d {
+        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
+            align = 1;
+            end = 0;
+            for f in fields {
+                l = computeLayoutMemo(types, nameIndex, ctors, ctorIndexMap, state, sizes, aligns, &f.ty);
+                if l.align > align { align = l.align; };
+                end = roundUp(end, l.align) + l.size;
+            };
+            r = Layout { size: roundUp(end, align), align: align };
+        },
+        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
+            payload = 1;
+            widest = 0;
+            for v in variants {
+                align = 1;
+                end = 0;
+                for f in v.fields {
+                    l = computeLayoutMemo(types, nameIndex, ctors, ctorIndexMap, state, sizes, aligns, &f.ty);
+                    if l.align > align { align = l.align; };
+                    end = roundUp(end, l.align) + l.size;
+                };
+                if align > payload { payload = align; };
+                if roundUp(end, align) > widest { widest = roundUp(end, align); };
+            };
+            start = roundUp(4, payload);
+            align = payload;
+            if align < 4 { align = 4; };
+            r = Layout { size: roundUp(start + widest, align), align: align };
+        },
+    };
+    if i < size(sizes) && i < size(aligns) && i < size(state) {
+        sizes.set(i, r.size);
+        aligns.set(i, r.align);
+        state.set(i, 2);
+    };
+    return r;
+};
+
+fn computeDropKindsMemo(
+    types: &List<TypeDecl>,
+    p: &Program,
+    tbl: &ProgramDropTable,
+    nameIndex: &HashMap<String, Int>,
+    ctors: &List<Ctor>,
+    ctorIndexMap: &HashMap<String, Int>,
+    dropOfMap: &HashMap<String, String>,
+    fnKindsMap: &HashMap<String, List<String>>,
+    state: &mut List<Int>,
+    cache: &mut List<List<String>>,
+    t: &Type
+) -> List<String> ~ {
+    out = noStrings();
+    arr = sizedArray(t);
+    if arr.ok { return computeDropKindsMemo(types, p, tbl, nameIndex, ctors, ctorIndexMap, dropOfMap, fnKindsMap, state, cache, &arr.elem); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems {
+            if needsDropWith(p, tbl, e) {
+                for k in computeDropKindsMemo(types, p, tbl, nameIndex, ctors, ctorIndexMap, dropOfMap, fnKindsMap, state, cache, e) {
+                    out.push(clone(k));
+                };
+            };
+        };
+        return out;
+    };
+    n = declaredNameInMap(nameIndex, ctors, ctorIndexMap, t);
+    if !n.ok { return out; };
+    i = lookupDeclInMap(nameIndex, &n.text);
+    if i < 0 || i >= size(types) || i >= size(state) || i >= size(cache) { return out; };
+    st = get(state, i);
+    if st = 2 { return clone(get(cache, i)); };
+    if st = 1 { return out; };
+    state.set(i, 1);
+    dfRes = lookupMapString(dropOfMap, &n.text);
+    if dfRes.ok && !isDropFnElidedIn(p, tbl, &n.text) {
+        for k in lookupMapKinds(fnKindsMap, &dfRes.text) { out.push(clone(k)); };
+    };
+    d = &get(types, i);
+    match *d {
+        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
+            for fd in fields {
+                if needsDropWith(p, tbl, &fd.ty) {
+                    for k in computeDropKindsMemo(types, p, tbl, nameIndex, ctors, ctorIndexMap, dropOfMap, fnKindsMap, state, cache, &fd.ty) {
+                        out.push(clone(k));
+                    };
+                };
+            };
+        },
+        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
+            for v in variants {
+                for fd in v.fields {
+                    if needsDropWith(p, tbl, &fd.ty) {
+                        for k in computeDropKindsMemo(types, p, tbl, nameIndex, ctors, ctorIndexMap, dropOfMap, fnKindsMap, state, cache, &fd.ty) {
+                            out.push(clone(k));
+                        };
+                    };
+                };
+            };
+        },
+    };
+    if i < size(cache) && i < size(state) {
+        cache.set(i, clone(out));
+        state.set(i, 2);
+    };
+    return out;
+};
+
+fn computeCloneKindsMemo(
+    types: &List<TypeDecl>,
+    p: &Program,
+    tbl: &ProgramDropTable,
+    stStorage: &Storage,
+    nameIndex: &HashMap<String, Int>,
+    ctors: &List<Ctor>,
+    ctorIndexMap: &HashMap<String, Int>,
+    cloneOfMap: &HashMap<String, String>,
+    fnKindsMap: &HashMap<String, List<String>>,
+    state: &mut List<Int>,
+    cache: &mut List<List<String>>,
+    t: &Type
+) -> List<String> ~ {
+    out = noStrings();
+    arr = sizedArray(t);
+    if arr.ok {
+        if !needsDropWith(p, tbl, &arr.elem) { return out; };
+        en = declaredNameInMap(nameIndex, ctors, ctorIndexMap, &arr.elem);
+        if en.ok {
+            cf = lookupMapString(cloneOfMap, &en.text);
+            if cf.ok { return lookupMapKinds(fnKindsMap, &cf.text); };
+        };
+        return computeCloneKindsMemo(types, p, tbl, stStorage, nameIndex, ctors, ctorIndexMap, cloneOfMap, fnKindsMap, state, cache, &arr.elem);
+    };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems {
+            ct = canonical(types, e);
+            if isAggregate(&ct) {
+                fnm = declaredNameInMap(nameIndex, ctors, ctorIndexMap, &ct);
+                cf = if fnm.ok { lookupMapString(cloneOfMap, &fnm.text) } else { Res { ok: false, text: "" } };
+                if cf.ok {
+                    for k in lookupMapKinds(fnKindsMap, &cf.text) { out.push(clone(k)); };
+                } else {
+                    for k in computeCloneKindsMemo(types, p, tbl, stStorage, nameIndex, ctors, ctorIndexMap, cloneOfMap, fnKindsMap, state, cache, &ct) { out.push(clone(k)); };
+                };
+            };
+        };
+        return out;
+    };
+    n = declaredNameInMap(nameIndex, ctors, ctorIndexMap, t);
+    if !n.ok { return out; };
+    i = lookupDeclInMap(nameIndex, &n.text);
+    if i < 0 || i >= size(types) || i >= size(state) || i >= size(cache) { return out; };
+    st = get(state, i);
+    if st = 2 { return clone(get(cache, i)); };
+    if st = 1 { return out; };
+    state.set(i, 1);
+    isSeq = isSeqDeclName(stStorage, &n.text);
+    isDerefAddr = isDerefAddrDeclName(types, stStorage, &n.text);
+    d = &get(types, i);
+    handledStorage = false;
+    if (*d) is TypeDecl::DStruct && (isSeq || isDerefAddr) {
+        sfs = ((*d) as TypeDecl::DStruct).fields;
+        if size(sfs) > 0 {
+            held = get(sfs, 0).ty;
+            if held is Type::TAddr {
+                handledStorage = true;
+                elem = Box::unbox((held as Type::TAddr).inner);
+                want = if isSeq { needsDropWith(p, tbl, &elem) } else { isAggregate(&elem) };
+                if want {
+                    en = declaredNameInMap(nameIndex, ctors, ctorIndexMap, &elem);
+                    cf = if en.ok { lookupMapString(cloneOfMap, &en.text) } else { Res { ok: false, text: "" } };
+                    if cf.ok {
+                        for k in lookupMapKinds(fnKindsMap, &cf.text) { out.push(clone(k)); };
+                    } else {
+                        for k in computeCloneKindsMemo(types, p, tbl, stStorage, nameIndex, ctors, ctorIndexMap, cloneOfMap, fnKindsMap, state, cache, &elem) { out.push(clone(k)); };
+                    };
+                };
+            };
+        };
+    };
+    if !handledStorage {
+        match *d {
+            TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
+                for fd in fields {
+                    ct = canonical(types, &fd.ty);
+                    if isAggregate(&ct) {
+                        fnm = declaredNameInMap(nameIndex, ctors, ctorIndexMap, &ct);
+                        cf = if fnm.ok { lookupMapString(cloneOfMap, &fnm.text) } else { Res { ok: false, text: "" } };
+                        if cf.ok {
+                            for k in lookupMapKinds(fnKindsMap, &cf.text) { out.push(clone(k)); };
+                        } else {
+                            for k in computeCloneKindsMemo(types, p, tbl, stStorage, nameIndex, ctors, ctorIndexMap, cloneOfMap, fnKindsMap, state, cache, &ct) { out.push(clone(k)); };
+                        };
+                    };
+                };
+            },
+            TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
+                for v in variants {
+                    for fd in v.fields {
+                        ct = canonical(types, &fd.ty);
+                        if isAggregate(&ct) {
+                            fnm = declaredNameInMap(nameIndex, ctors, ctorIndexMap, &ct);
+                            cf = if fnm.ok { lookupMapString(cloneOfMap, &fnm.text) } else { Res { ok: false, text: "" } };
+                            if cf.ok {
+                                for k in lookupMapKinds(fnKindsMap, &cf.text) { out.push(clone(k)); };
+                            } else {
+                                for k in computeCloneKindsMemo(types, p, tbl, stStorage, nameIndex, ctors, ctorIndexMap, cloneOfMap, fnKindsMap, state, cache, &ct) { out.push(clone(k)); };
+                            };
+                        };
+                    };
+                };
+            },
+        };
+    };
+    if i < size(cache) && i < size(state) {
+        cache.set(i, clone(out));
+        state.set(i, 2);
+    };
+    return out;
+};
+
 fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExports: Bool) -> Ctx ~ {
     fns = functionNames(program);
     sigs = [];
     for fi in 0..size(&program.functions) { sigs.push(sigOf(&get(program.functions, fi))); };
-    names = noStrings();
-    drops = noBools();
-    sizes = noInts2();
     dropTbl = computeProgramDropTable(program);
     storage = storageOf(program);
-    aligns = noInts2();
+    names = noStrings();
+    drops = noBools();
+    let nameIndex: HashMap<String, Int> = HashMap::new();
     for d in &program.types {
-        names.push(declName(d));
-        drops.push(needsDropWith(program, &dropTbl, Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] }));
-        l = declLayout(&program.types, d);
-        sizes.push(l.size);
-        aligns.push(l.align);
+        dn = declName(d);
+        idx = size(&names);
+        names.push(clone(dn));
+        if nameIndex.lookupIndex(&dn) < 0 { nameIndex.insert(clone(dn), idx); };
+        drops.push(needsDropWith(program, &dropTbl, Type::TNamed { defId: typeDeclDefId(d), base: dn, args: [] }));
     };
     ctors = ctorsOf(&program.types);
     ctorNames = noStrings();
-    for c in &ctors { ctorNames.push(clone(c.name)); };
+    let ctorIndexMap: HashMap<String, Int> = HashMap::new();
+    for c in &ctors {
+        ci = size(&ctorNames);
+        cn = clone(c.name);
+        ctorNames.push(clone(cn));
+        if ctorIndexMap.lookupIndex(&cn) < 0 { ctorIndexMap.insert(cn, ci); };
+    };
     clones = noStrings();
     cloneTys = noStrings();
     for d in &program.types {
-        callee = cloneOf(program, declName(d));
-        owner = Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] };
-        if size(callee.bytes) > 0 { clones.push(callee); cloneTys.push(renderType(canonical(&program.types, &owner))); };
+        dn = declName(d);
+        callee = cloneOf(program, clone(dn));
+        if size(&callee.bytes) > 0 {
+            owner = Type::TNamed { defId: typeDeclDefId(d), base: dn, args: [] };
+            clones.push(callee);
+            cloneTys.push(renderType(canonical(&program.types, &owner)));
+        };
     };
+
+    nTypes = size(&program.types);
+    let layState: List<Int> = [];
+    let sizes: List<Int> = [];
+    let aligns: List<Int> = [];
+    for ti in 0..nTypes {
+        layState.push(0);
+        sizes.push(8);
+        aligns.push(8);
+    };
+    for ti in 0..nTypes {
+        d = get(&program.types, ti);
+        dt = Type::TNamed { defId: typeDeclDefId(d), base: declName(d), args: [] };
+        dl = computeLayoutMemo(program.types, &nameIndex, &ctors, &ctorIndexMap, &mut layState, &mut sizes, &mut aligns, &dt);
+    };
+
     externNames = noStrings();
     externSyms = noStrings();
     for fi in 0..size(&program.functions) {
@@ -890,16 +1209,6 @@ fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExport
     for si in 0..size(&sigs) {
         sn = clone(get(&sigs, si).name);
         if sigIndexMap.lookupIndex(&sn) < 0 { sigIndexMap.insert(sn, si); };
-    };
-    let nameIndex: HashMap<String, Int> = HashMap::new();
-    for ni in 0..size(&names) {
-        nm = clone(get(&names, ni));
-        if nameIndex.lookupIndex(&nm) < 0 { nameIndex.insert(nm, ni); };
-    };
-    let ctorIndexMap: HashMap<String, Int> = HashMap::new();
-    for ci in 0..size(&ctorNames) {
-        cn = clone(get(&ctorNames, ci));
-        if ctorIndexMap.lookupIndex(&cn) < 0 { ctorIndexMap.insert(cn, ci); };
     };
     cx0 = Ctx { symbolPrefix: clone(symbolPrefix), internalizeExports: internalizeExports, defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storage, types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, names: names, nameIndex: nameIndex, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds, fnRegKinds: fnRegKinds };
     // Precompute fieldOffsets once per Ctor so fieldOffset() is O(1) during IR emission.

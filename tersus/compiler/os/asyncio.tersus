@@ -1,0 +1,127 @@
+// Async file and directory IO primitives for the compiler, backed directly by std::async::fs.
+// Takes owned String parameters so returned futures hold no borrows and compose across nested `async fn`s.
+import std::io::io { IoErrorKind };
+import std::pool { ioThreadPool };
+import std::async::io { writeStrAsync };
+import std::async::fs {
+    AsyncOpenOptions, asyncOptionsOpen,
+    metadata, exists, createDirAll, removeFile, removeDir, rename,
+    readDir, readToString, writeAtomic, removeDirAllBoundedOn
+};
+import compiler::os::os { DirListing, ReadBytes, dirName, joinPath, normalizePath, sortStrings, isMetaDir, isMetaFile, isEntryDir, isEntrySymlink };
+
+async fn statModeAsync(path: String) -> Int ~ {
+    r = await metadata(path);
+    if r is Result::Err { return 0 - 1; };
+    return (r as Result::Ok).value.mode;
+};
+
+async fn pathExistsAsync(path: String) -> Bool ~ {
+    r = await exists(path);
+    return r.unwrapOr(false);
+};
+
+async fn isDirAsync(path: String) -> Bool ~ {
+    r = await metadata(path);
+    if r is Result::Err { return false; };
+    return isMetaDir(&(r as Result::Ok).value);
+};
+
+async fn isFileAsync(path: String) -> Bool ~ {
+    r = await metadata(path);
+    if r is Result::Err { return false; };
+    return isMetaFile(&(r as Result::Ok).value);
+};
+
+async fn ensureDirAsync(path: String) -> Bool ~ {
+    if await isDirAsync(clone(path)) { return true; };
+    norm = normalizePath(&path);
+    n = size(&norm.bytes);
+    if n = 0 || norm = "/" || norm = "." { return true; };
+    r = await createDirAll(clone(norm));
+    if r is Result::Err { return false; };
+    return await isDirAsync(norm);
+};
+
+async fn unlinkPathAsync(path: String) -> Bool ~ {
+    r = await removeFile(path);
+    if r is Result::Ok { return true; };
+    return (r as Result::Err).error.kind = IoErrorKind::NotFound;
+};
+
+async fn rmdirPathAsync(path: String) -> Bool ~ {
+    r = await removeDir(path);
+    if r is Result::Ok { return true; };
+    return (r as Result::Err).error.kind = IoErrorKind::NotFound;
+};
+
+async fn renamePathAsync(oldP: String, newP: String) -> Bool ~ {
+    r = await rename(oldP, newP);
+    return r is Result::Ok;
+};
+
+async fn listDirectoryAsync(path: String) -> DirListing ~ {
+    bad = DirListing { ok: false, dirs: [], files: [] };
+    rr = await readDir(clone(path));
+    if rr is Result::Err { return bad; };
+    entries = (rr as Result::Ok).value;
+    let dirs: List<String> = [];
+    let files: List<String> = [];
+    n = size(&entries);
+    i = 0;
+    while i < n ~ {
+        if i >= 0 && i < size(&entries) {
+            ent = get(&entries, i);
+            nm = clone(ent.name);
+            if isEntryDir(ent.fileType) {
+                dirs.push(nm);
+            } else if isEntrySymlink(ent.fileType) {
+                full = joinPath(&path, &nm);
+                if await isDirAsync(full) { dirs.push(nm); } else { files.push(nm); };
+            } else {
+                files.push(nm);
+            };
+        };
+        i = i + 1;
+    };
+    return DirListing { ok: true, dirs: sortStrings(dirs), files: sortStrings(files) };
+};
+
+async fn readFileAllAsync(path: String) -> ReadBytes ~ {
+    r = await readToString(path, 536870912);
+    if r is Result::Err { return ReadBytes { ok: false, value: "" }; };
+    return ReadBytes { ok: true, value: (r as Result::Ok).value };
+};
+
+async fn writeFileModeAsync(path: String, data: String, mode: Int) -> Bool ~ {
+    opts = AsyncOpenOptions::new().write(true).create(true).truncate(true).mode(mode);
+    fr = await asyncOptionsOpen(&opts, path);
+    if fr is Result::Err { return false; };
+    f = (fr as Result::Ok).value;
+    wr = await writeStrAsync(f.intoStream(), data);
+    if wr is Result::Err {
+        (stErr, ignoredErr) = (wr as Result::Err).error;
+        dcErr = await stErr.intoFile().close();
+        return false;
+    };
+    stOk = (wr as Result::Ok).value;
+    cr = await stOk.intoFile().close();
+    return cr is Result::Ok;
+};
+
+async fn writeFileAtomicAsync(path: String, data: String, mode: Int) -> Bool ~ {
+    parent = dirName(&path);
+    if !(await ensureDirAsync(parent)) { return false; };
+    r = await writeAtomic(path, data.bytes, mode);
+    return r is Result::Ok;
+};
+
+async fn removeTreeAsync(path: String, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    if await isFileAsync(clone(path)) { return await unlinkPathAsync(path); };
+    if !(await isDirAsync(clone(path))) { return true; };
+    if depth <= 0 { return false; };
+    p = ioThreadPool();
+    r = await removeDirAllBoundedOn(&p, path, depth);
+    return r is Result::Ok;
+};
