@@ -1,9 +1,9 @@
 import std::core::types { Option };
 import std::sys::linux { nrFork, pageAlloc, pageFree, sysClose, sysExit };
 import mir::encode::program { encCreateMemfd, encWriteFd, encReadFd, encWaitPid, encParseNatUntil };
-import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, contextOfWithOpts, dropSymbol, functionSymbolIn, globalWith, internalFunctionSymbol, mangleFnSymbol, onceTrampolineSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
-import data::defs::defs { DefKind };
-import data::meta::meta { FnKind };
+import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, contextOfWithOpts, dropSymbol, functionSymbolIn, globalWith, helperLinkage, internalFunctionSymbol, mangleFnSymbol, onceTrampolineSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
+import data::defs::defs { DefKind, defAt };
+import data::meta::meta { FnKind, exportSymbolOfAttrs, isRuntimeExportOwner, isRuntimeProvidedSymbol };
 import mir::emit::values { ConstPool, Gen, emptyConstPool, emptyConstPoolWithPrefix, operandLocalType };
 import mir::emit::functions { emitBody, emitFunction, emitFunctionWithPool, externDeclaration, failedFn };
 import mir::emit::helpers { cloneFunctions, dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
@@ -129,6 +129,13 @@ fn declarations() -> List<String> [{ }] [{ }] {
     out.push("declare void @tersus_addr_free(ptr) nounwind");
     out.push("declare i64 @tersus_thread_spawn(ptr, i64, i64) nounwind");
     out.push("declare i64 @tersus_thread_join(i64, i64) nounwind");
+    out.push("declare i64 @tersus_set_args(i64, i64) nounwind");
+    out.push("declare i64 @tersus_get_argc() nounwind");
+    out.push("declare i64 @tersus_get_argv() nounwind");
+    out.push("declare i64 @tersus_rt_mark_threads_started() nounwind");
+    out.push("declare i64 @tersus_linux_thread_alloc_stack() nounwind");
+    out.push("declare i64 @tersus_linux_thread_free_stack(i64) nounwind");
+    out.push("declare i64 @tersus_linux_thread_join(i64) nounwind");
     out.push("");
     return out;
 };
@@ -189,12 +196,13 @@ fn failedEntry(message: &String) -> EmitResult [{ }] [{ }] {
 // The lines of the body of `main` (or custom entry symbol), with the indentation (a label has none)
 fn wrapMain(entrySymbol: &String, body: &List<String>) -> List<String> [{ }] [{ }] {
     out = noStrings();
-    if size(&entrySymbol.bytes) = 0 || entrySymbol = "main" || entrySymbol = "@main" {
-        out.push("define i32 @main(i32 %argc, ptr %argv) nounwind {");
-    } else {
+    sig = "i32 @main(i32 %argc, ptr %argv) nounwind";
+    if size(&entrySymbol.bytes) > 0 && entrySymbol != "main" && entrySymbol != "@main" {
         sym = if entrySymbol.startsWith("@") { entrySymbol.slice(1, size(&entrySymbol.bytes)) } else { clone(entrySymbol) };
-        out.push("define internal i32 @".then(&sym).then("(i32 %argc, ptr %argv) nounwind {"));
+        sig = "hidden i32 @".then(&sym).then("(i32 %argc, ptr %argv) nounwind");
     };
+    out.push("; @tersus-fn declare ".then(&sig));
+    out.push("define ".then(&sig).then(" {"));
     out.push("    call void @tersus_init(i32 %argc, ptr %argv)");
     for l in body {
         if size(l.bytes) > 0 && get(l.bytes, size(l.bytes) - 1) = toByte(58) {
@@ -204,6 +212,7 @@ fn wrapMain(entrySymbol: &String, body: &List<String>) -> List<String> [{ }] [{ 
         };
     };
     out.push("}");
+    out.push("; @tersus-fn-end");
     return out;
 };
 
@@ -443,7 +452,9 @@ fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     target = functionSymbolIn(cx, callee);
     tramp = threadTrampolineSymbol(&cx.symbolPrefix, callee);
     out = noStrings();
-    out.push("define internal i64 ".then(tramp).then("(i64 %job_i64) nounwind {"));
+    tSig = helperLinkage(cx.internalizeExports).then(" i64 ").then(tramp).then("(i64 %job_i64) nounwind");
+    if !cx.internalizeExports { out.push("; @tersus-fn declare ".then(&tSig)); };
+    out.push("define ".then(&tSig).then(" {"));
     out.push("entry:");
     out.push("    %job = inttoptr i64 %job_i64 to ptr");
     out.push("    %slot = load ptr, ptr %job, align 8");
@@ -497,6 +508,7 @@ fn emitThreadTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
     };
     out.push("    ret i64 0");
     out.push("}");
+    if !cx.internalizeExports { out.push("; @tersus-fn-end"); };
     out.push("");
     return out;
 };
@@ -563,7 +575,9 @@ fn emitOnceTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
         };
     };
     for h in &restHdr { hdrParams.push(clone(h)); };
-    out.push("define internal ".then(retTy).then(" ").then(tramp).then("(").then(joinWith(", ", hdrParams)).then(") nounwind {"));
+    oSig = helperLinkage(cx.internalizeExports).then(" ").then(retTy).then(" ").then(tramp).then("(").then(joinWith(", ", hdrParams)).then(") nounwind");
+    if !cx.internalizeExports { out.push("; @tersus-fn declare ".then(&oSig)); };
+    out.push("define ".then(&oSig).then(" {"));
     out.push("entry:");
     if capIsPtr {
         fwdArgs.push("ptr %payload");
@@ -593,6 +607,7 @@ fn emitOnceTrampoline(cx: &Ctx, callee: &String) -> List<String> ~ {
         out.push("    ret ".then(retTy).then(" %rv"));
     };
     out.push("}");
+    if !cx.internalizeExports { out.push("; @tersus-fn-end"); };
     out.push("");
     return out;
 };
@@ -617,6 +632,23 @@ fn threadTrampolineFunctions(cx: &Ctx, program: &Program) -> List<String> ~ {
         for l in emitThreadTrampoline(cx, k) { out.push(clone(l)); };
     };
     return out;
+};
+
+fn declLinesHaveSymbol(declLines: &List<String>, sym: &String) -> Bool ~ {
+    needle = "@".then(sym).then("(");
+    for l in declLines {
+        if l.contains(&needle) { return true; };
+    };
+    return false;
+};
+
+fn isSkippedRuntimeExport(opts: &EmitOpts, f: &Function) -> Bool [{ }] [{ }] {
+    if opts.runtimeUnit { return false; };
+    exSym = exportSymbolOfAttrs(&f.meta.attrs);
+    if exSym is Option::Some {
+        return isRuntimeProvidedSymbol(&(exSym as Option::Some).value);
+    };
+    return false;
 };
 
 fn joinLinesNl(xs: &List<String>) -> String ~ {
@@ -705,23 +737,26 @@ fn emitFunctionsParallel(opt: &Program, cx: &Ctx, opts: &EmitOpts) -> ParallelFn
                         fi = get(&order, pos);
                         if fi >= 0 && fi < nFns {
                             f = &get(opt.functions, fi);
-                            r = failedFn("");
-                            if (*f).meta.kind = FnKind::ExternFn {
-                                r = externDeclaration(cx, f);
+                            if (*f).meta.kind = FnKind::ExternFn || isSkippedRuntimeExport(opts, f) {
+                                fiStr = String::fromInt(fi);
+                                hdr = "F ".concat(&fiStr).concat(" 0\n");
+                                if !encWriteFd(wFd, ioBuf, &hdr) {
+                                    dX2 = sysExit(2);
+                                };
                             } else {
                                 r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, wPool, false);
                                 wPool = r.constPool;
-                            };
-                            if !r.ok {
-                                hadErr = true;
-                                errMsg = r.error;
-                            } else {
-                                bodyText = joinLinesNl(&r.lines);
-                                fiStr = String::fromInt(fi);
-                                bLenStr = String::fromInt(size(&bodyText.bytes));
-                                hdr = "F ".concat(&fiStr).concat(" ").concat(&bLenStr).concat("\n");
-                                if !encWriteFd(wFd, ioBuf, &hdr) || !encWriteFd(wFd, ioBuf, &bodyText) {
-                                    dX2 = sysExit(2);
+                                if !r.ok {
+                                    hadErr = true;
+                                    errMsg = r.error;
+                                } else {
+                                    bodyText = joinLinesNl(&r.lines);
+                                    fiStr = String::fromInt(fi);
+                                    bLenStr = String::fromInt(size(&bodyText.bytes));
+                                    hdr = "F ".concat(&fiStr).concat(" ").concat(&bLenStr).concat("\n");
+                                    if !encWriteFd(wFd, ioBuf, &hdr) || !encWriteFd(wFd, ioBuf, &bodyText) {
+                                        dX2 = sysExit(2);
+                                    };
                                 };
                             };
                         };
@@ -851,12 +886,45 @@ fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
     spCtx = profStart(prof);
     hosted = programHasExternFn(&opt);
     cx = contextOfWithOpts(&opt, &opts.symbolPrefix, opts.runtimeUnit);
-    lines = declarationsFor(&opt, opts);
+    declLines = declarationsFor(&opt, opts);
+    externDeclLines = noStrings();
     dpCtx = profEnd("PROF:E0", "ir_ctx", &spCtx);
     spFns = profStart(prof);
     fnLines = noStrings();
+    let seenExports: HashSet<String> = HashSet::new();
     pool = emptyConstPoolWithPrefix(&opts.symbolPrefix);
     roots = noTypes();
+    for fi in 0..size(&opt.functions) {
+        f = &get(opt.functions, fi);
+        if (*f).meta.kind = FnKind::ExternFn {
+            r = externDeclaration(&cx, f);
+            if !r.ok { return failedEntry(r.error); };
+            for l in &r.lines { externDeclLines.push(clone(l)); };
+        } else if isSkippedRuntimeExport(opts, f) {
+            // Check ownership before either the serial or parallel emitter can omit a body.
+            owner = defAt(&opt.defs, (*f).defId);
+            if !isRuntimeExportOwner(&owner.pkg, &owner.modu, &owner.fileStem) {
+                return failedEntry("runtime exports are reserved for std::sys::runtime");
+            };
+            if !opts.omitDecls {
+                exSym = exportSymbolOfAttrs(&(*f).meta.attrs);
+                if exSym is Option::Some && !declLinesHaveSymbol(&declLines, &(exSym as Option::Some).value) {
+                    r = externDeclaration(&cx, f);
+                    if !r.ok { return failedEntry(r.error); };
+                    for l in &r.lines { externDeclLines.push(clone(l)); };
+                };
+            };
+        } else {
+            exSym = exportSymbolOfAttrs(&(*f).meta.attrs);
+            if exSym is Option::Some {
+                exName = (exSym as Option::Some).value;
+                if HashSet::contains(&seenExports, &exName) {
+                    return failedEntry("duplicate @export symbol: ".then(exName));
+                };
+                seenExports.insert(exName);
+            };
+        };
+    };
     usedParallel = false;
     if size(&opt.functions) >= 64 {
         par = emitFunctionsParallel(&opt, &cx, opts);
@@ -864,18 +932,22 @@ fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
             usedParallel = true;
             for pl in &par.poolLines { pool.lines.push(clone(pl)); };
             for fc in &par.fnChunks {
-                fnLines.push(clone(fc));
-                fnLines.push("");
+                if size(&fc.bytes) > 0 {
+                    fnLines.push(clone(fc));
+                    fnLines.push("");
+                };
             };
             let seenRoots: HashSet<String> = HashSet::new();
             for fi in 0..size(&opt.functions) {
                 f = &get(opt.functions, fi);
-                for li in 0..size(&(*f).locals) {
-                    d = &get((*f).locals, li);
-                    rk = runtimeTypeKey(&(*d).ty);
-                    if !seenRoots.contains(&rk) {
-                        seenRoots.insert(rk);
-                        roots.push(clone((*d).ty));
+                if (*f).meta.kind != FnKind::ExternFn && !isSkippedRuntimeExport(opts, f) {
+                    for li in 0..size(&(*f).locals) {
+                        d = &get((*f).locals, li);
+                        rk = runtimeTypeKey(&(*d).ty);
+                        if !seenRoots.contains(&rk) {
+                            seenRoots.insert(rk);
+                            roots.push(clone((*d).ty));
+                        };
                     };
                 };
             };
@@ -886,18 +958,14 @@ fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
     if !usedParallel {
         for fi in 0..size(&opt.functions) {
             f = &get(opt.functions, fi);
-            r = failedFn("");
-            if (*f).meta.kind = FnKind::ExternFn {
-                r = externDeclaration(&cx, f);
-                if !r.ok { return failedEntry(r.error); };
-            } else {
+            if (*f).meta.kind != FnKind::ExternFn && !isSkippedRuntimeExport(opts, f) {
                 r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, pool, false);
                 if !r.ok { return failedEntry(r.error); };
                 pool = r.constPool;
+                for l in &r.lines { fnLines.push(clone(l)); };
+                fnLines.push("");
+                for t in r.types { roots.push(clone(t)); };
             };
-            for l in &r.lines { fnLines.push(clone(l)); };
-            fnLines.push("");
-            for t in r.types { roots.push(clone(t)); };
         };
     };
     dpFns = profEnd("PROF:E0", "ir_fns", &spFns);
@@ -917,8 +985,15 @@ fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
         eLines = e.lines;
         for t in e.types { roots.push(clone(t)); printRoots.push(clone(t)); };
     };
+    lines = noStrings();
+    hasHeader = size(&declLines) > 0 || size(&externDeclLines) > 0 || size(&pool.lines) > 0;
+    if !opts.runtimeUnit && hasHeader { lines.push("; @tersus-hdr-begin"); };
+    for l in &declLines { lines.push(clone(l)); };
+    for l in &externDeclLines { lines.push(clone(l)); };
+    if size(&externDeclLines) > 0 { lines.push(""); };
     for l in &pool.lines { lines.push(clone(l)); };
     if size(&pool.lines) > 0 { lines.push(""); };
+    if !opts.runtimeUnit && hasHeader { lines.push("; @tersus-hdr-end"); };
     for l in &fnLines { lines.push(clone(l)); };
     if !opts.runtimeUnit {
         for l in &mLines { lines.push(clone(l)); };

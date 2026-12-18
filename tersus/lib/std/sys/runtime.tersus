@@ -1,11 +1,11 @@
 // Pure-Tersus freestanding runtime entry points (backing @tersus_* symbols with zero C runtime or libc).
 // Compiled through the normal Tersus pipeline and linked against freestanding Linux x86-64 executables.
-import std::word { toByte, toInt };
-import std::sys::mem { memCopy, memSet, rtMarkThreadsStarted, rtSetThreadBackend, rtStoreWord, rtWordAddr, slotIoPoolState, slotMainTlsSelf, slotMainTlsCache };
-import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysArchSetFs, sysExit, sysFutexWaitShared, sysFutexWakeAll };
-import std::sys::console { rtFlushStdout, rtFlushStderr, rtWriteByte, rtWriteBytes, rtWriteError, rtWriteErrorBytes, rtReadByte, rtFailOverflow };
-import std::sys::alloc { setCheckedMode, isCheckedMode, checkedCheckLeaks, systemReleaseChunks, allocThreadExit, rtAllocBytes, rtAllocBytesTls, rtAllocSlots, rtAllocSlotsTls, rtResizeSlots, rtResizeSlotsTls, rtFreePtr, rtFreePtrTls };
-import std::sys::io { rtInitFromStack, rtInitArgs, rtRawArgc, rtRawArgv, rtArgCount, rtArgByte, rtPathByte, rtFileLoad, rtFileByte, rtStoreByte, rtFileStore, rtFileLoadBytes, rtFileCopyBytes, rtFileWriteBytes, rtCleanupIoBuffers };
+import std::sys::mem { rtMarkThreadsStarted, rtSetThreadBackend, rtStoreWord, rtWordAddr, slotMainTlsSelf, slotMainTlsCache };
+import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysArchSetFs };
+import std::sys::console { rtWriteByte, rtWriteBytes, rtWriteError, rtWriteErrorBytes, rtReadByte, rtFailOverflow };
+import std::sys::alloc { setCheckedMode, allocThreadExit, rtAllocBytesTls, rtAllocSlotsTls, rtResizeSlotsTls, rtFreePtrTls };
+import std::sys::io { rtInitFromStack, rtInitArgs, rtRawArgc, rtRawArgv, rtArgCount, rtArgByte, rtPathByte, rtFileLoad, rtFileByte, rtStoreByte, rtFileStore, rtFileLoadBytes, rtFileCopyBytes, rtFileWriteBytes };
+import std::sys::exit { sysFinishNoExit, sysFinish, sysLinuxThreadJoin };
 
 fn rtInitMainTls() -> Int [{ }] [{ }] {
     selfAddr = rtWordAddr(slotMainTlsSelf());
@@ -23,17 +23,17 @@ fn rtEntryStart(sp: Int, checked: Int) -> Int [{ }] [{ }] {
     return rtInitFromStack(sp);
 };
 
-@export
+@export("tersus_set_args")
 fn rtSetArgs(argc: Int, argv: Int) -> Int [{ }] [{ }] {
     return rtInitArgs(argc, argv);
 };
 
-@export
+@export("tersus_get_argc")
 fn rtGetArgc() -> Int [{ }] [{ }] {
     return rtRawArgc();
 };
 
-@export
+@export("tersus_get_argv")
 fn rtGetArgv() -> Int [{ }] [{ }] {
     return rtRawArgv();
 };
@@ -44,114 +44,49 @@ fn rtSetCheckedMode(checked: Int) -> Int [{ }] [{ }] {
     return setCheckedMode(checked != 0);
 };
 
-// Raw process-exit teardown for DefaultIoPool (ioThreadPool()):
-// closes the queue control page, wakes all sleeping workers, joins every OS thread handle
-// stored in the pool metadata page, frees each spawnTask result slot, and releases the metadata page
-// — all BEFORE rtFlushStdout and checkedCheckLeaks, with zero std::sync imports in runtime.ll.
-fn rtShutdownDefaultIoPool() -> Int [{ }] [{ }] ~ {
-    slotAddr = rtWordAddr(slotIoPoolState());
-    meta = intrinsic::atomicLoad64(slotAddr, 1);
-    if meta <= 1 { return 0; };
-    prev = intrinsic::atomicCmpXchg64(slotAddr, meta, 0, 3, 1);
-    if prev != meta { return 0; };
-
-    qCtrl = intrinsic::atomicLoad64(meta + 88, 1);
-    if qCtrl != 0 {
-        while intrinsic::atomicCmpXchg32(qCtrl, 0, 1, 1, 0) != 0 [{ }] ~ {
-            dh = intrinsic::spinHint();
-        };
-        dCl = intrinsic::atomicStore64(qCtrl + 48, 1, 2);
-        dS1 = intrinsic::atomicRmw32(qCtrl + 8, 1, 1, 2);
-        dS2 = intrinsic::atomicRmw32(qCtrl + 16, 1, 1, 2);
-        oldLock = intrinsic::atomicRmw32(qCtrl, 0, 0, 2);
-        if oldLock = 2 { dwL = sysFutexWakeAll(qCtrl); };
-        dw1 = sysFutexWakeAll(qCtrl + 8);
-        dw2 = sysFutexWakeAll(qCtrl + 16);
-    };
-
-    n = intrinsic::atomicLoad64(meta + 64, 1);
-    bkMode = intrinsic::atomicLoad64(meta + 72, 1);
-    if n < 0 { n = 0; };
-    if n > 48 { n = 48; };
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        h = intrinsic::atomicLoad64(meta + 128 + i * 8, 1);
-        sPtr = intrinsic::atomicLoad64(meta + 904 + i * 8, 1);
-        if h != 0 && bkMode = 0 {
-            dj = rtSymLinuxThreadJoin(h);
-        };
-        if sPtr != 0 {
-            ds = rtFreePtr(sPtr);
-        };
-        i = i + 1;
-    };
-    dp = pageFree(meta, 4096);
-    return 0;
-};
-
 @export
 fn rtEntryFinishNoExit() -> Int [{ }] [{ }] ~ {
-    dPool = rtShutdownDefaultIoPool();
-    d0 = rtFlushStdout();
-    de = rtFlushStderr();
-    d1 = rtCleanupIoBuffers();
-    if isCheckedMode() {
-        d2 = checkedCheckLeaks();
-    } else {
-        d3 = systemReleaseChunks();
-    };
-    return 0;
+    return sysFinishNoExit();
 };
 
 @export
 fn rtEntryFinish(exitCode: Int) -> Int [{ }] [{ }] ~ {
-    d0 = rtEntryFinishNoExit();
-    return sysExit(exitCode);
+    return sysFinish(exitCode);
 };
 
-// Runtime symbols matching LlvmRuntime's ABI
+// Runtime symbols matching LlvmRuntime's ABI (direct @export("c_name") where signature matches)
 @export
 fn rtSymOverflow() -> Int [{ }] [{ }] ~ { return rtFailOverflow(); };
-@export
+@export("tersus_writeByte")
 fn rtSymWriteByte(byte: Int) -> Int [{ }] [{ }] ~ { return rtWriteByte(byte); };
-@export
-fn rtSymWriteBytes(ptr: Int, n: Int) -> Int [{ }] [{ }] ~ { return rtWriteBytes(ptr, n); };
-@export
+@export("tersus_writeBytes")
+fn rtSymWriteBytes(p: Addr<Byte>, n: Int) -> Int [{ }] [{ }] ~ { return rtWriteBytes(Addr::toInt(p), n); };
+@export("tersus_writeError")
 fn rtSymWriteError(byte: Int) -> Int [{ }] [{ }] ~ { return rtWriteError(byte); };
-@export
-fn rtSymWriteErrorBytes(ptr: Int, n: Int) -> Int [{ }] [{ }] ~ { return rtWriteErrorBytes(ptr, n); };
-@export
+@export("tersus_writeErrorBytes")
+fn rtSymWriteErrorBytes(p: Addr<Byte>, n: Int) -> Int [{ }] [{ }] ~ { return rtWriteErrorBytes(Addr::toInt(p), n); };
+@export("tersus_readByte")
 fn rtSymReadByte() -> Int [{ }] [{ }] ~ { return rtReadByte(); };
-@export
+@export("tersus_argCount")
 fn rtSymArgCount() -> Int [{ }] [{ }] { return rtArgCount(); };
-@export
+@export("tersus_argByte")
 fn rtSymArgByte(i: Int, j: Int) -> Int [{ }] [{ }] ~ { return rtArgByte(i, j); };
-@export
+@export("tersus_pathByte")
 fn rtSymPathByte(byte: Int) -> Int [{ }] [{ }] ~ { return rtPathByte(byte); };
-@export
+@export("tersus_fileLoad")
 fn rtSymFileLoad() -> Int [{ }] [{ }] ~ { return rtFileLoad(); };
-@export
+@export("tersus_fileByte")
 fn rtSymFileByte(index: Int) -> Int [{ }] [{ }] ~ { return rtFileByte(index); };
-@export
+@export("tersus_storeByte")
 fn rtSymStoreByte(byte: Int) -> Int [{ }] [{ }] ~ { return rtStoreByte(byte); };
-@export
+@export("tersus_fileStore")
 fn rtSymFileStore() -> Int [{ }] [{ }] ~ { return rtFileStore(); };
-@export
-fn rtSymFileLoadBytes(pathPtr: Int, pathLen: Int) -> Int [{ }] [{ }] ~ { return rtFileLoadBytes(pathPtr, pathLen); };
-@export
-fn rtSymFileCopyBytes(dstPtr: Int, n: Int) -> Int [{ }] [{ }] ~ { return rtFileCopyBytes(dstPtr, n); };
-@export
-fn rtSymFileWriteBytes(pathPtr: Int, pathLen: Int, dataPtr: Int, dataLen: Int) -> Int [{ }] [{ }] ~ { return rtFileWriteBytes(pathPtr, pathLen, dataPtr, dataLen); };
-@export
-fn rtSymBoxNew(bytes: Int) -> Int [{ }] [{ }] ~ { return rtAllocBytes(bytes); };
-@export
-fn rtSymBoxFree(addr: Int) -> Int [{ }] [{ }] ~ { return rtFreePtr(addr); };
-@export
-fn rtSymAddrAlloc(count: Int, bytes: Int) -> Int [{ }] [{ }] ~ { return rtAllocSlots(count, bytes); };
-@export
-fn rtSymAddrResize(addr: Int, count: Int, bytes: Int) -> Int [{ }] [{ }] ~ { return rtResizeSlots(addr, count, bytes); };
-@export
-fn rtSymAddrFree(addr: Int) -> Int [{ }] [{ }] ~ { return rtFreePtr(addr); };
+@export("tersus_fileLoadBytes")
+fn rtSymFileLoadBytes(p: Addr<Byte>, n: Int) -> Int [{ }] [{ }] ~ { return rtFileLoadBytes(Addr::toInt(p), n); };
+@export("tersus_fileCopyBytes")
+fn rtSymFileCopyBytes(p: Addr<Byte>, n: Int) -> Int [{ }] [{ }] ~ { return rtFileCopyBytes(Addr::toInt(p), n); };
+@export("tersus_fileWriteBytes")
+fn rtSymFileWriteBytes(pp: Addr<Byte>, pn: Int, dp: Addr<Byte>, dn: Int) -> Int [{ }] [{ }] ~ { return rtFileWriteBytes(Addr::toInt(pp), pn, Addr::toInt(dp), dn); };
 @export
 fn rtSymBoxNewTls(bytes: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ { return rtAllocBytesTls(bytes, tlsSlot); };
 @export
@@ -164,24 +99,14 @@ fn rtSymAddrResizeTls(addr: Int, count: Int, bytes: Int, tlsSlot: Int) -> Int [{
 fn rtSymAddrFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ { return rtFreePtrTls(addr, tlsSlot); };
 @export
 fn rtSymAllocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ { return allocThreadExit(tlsSlot); };
-@export
-fn rtSymMemCopy(dst: Int, src: Int, n: Int) -> Int [{ }] [{ }] {
-    if n > 0 { d = memCopy(dst, src, n); };
-    return dst;
-};
-@export
-fn rtSymMemSet(dst: Int, byte: Int, n: Int) -> Int [{ }] [{ }] {
-    if n > 0 { d = memSet(dst, toByte(intrinsic::bitAnd(byte, 255)), n); };
-    return dst;
-};
 
 // Thread runtime helpers (used by freestanding Linux SYS_clone and hosted POSIX pthread entry shims)
-@export
+@export("tersus_rt_mark_threads_started")
 fn rtSymMarkThreadsStarted() -> Int [{ }] [{ }] {
     return rtMarkThreadsStarted();
 };
 
-@export
+@export("tersus_linux_thread_alloc_stack")
 fn rtSymLinuxThreadAllocStack() -> Int [{ }] [{ }] {
     // 4 KiB PROT_NONE guard page + 8 MiB stack (lazily committed by Linux mmap).
     total = 8392704;
@@ -211,7 +136,7 @@ fn rtSymLinuxThreadAllocStack() -> Int [{ }] [{ }] {
     return ctrl;
 };
 
-@export
+@export("tersus_linux_thread_free_stack")
 fn rtSymLinuxThreadFreeStack(ctrl: Int) -> Int [{ }] [{ }] {
     if ctrl = 0 { return 0; };
     base = intrinsic::rawLoadInt(ctrl + 32);
@@ -222,21 +147,9 @@ fn rtSymLinuxThreadFreeStack(ctrl: Int) -> Int [{ }] [{ }] {
     return 0;
 };
 
-@export
+@export("tersus_linux_thread_join")
 fn rtSymLinuxThreadJoin(ctrl: Int) -> Int [{ }] [{ }] ~ {
-    if ctrl = 0 { return 0; };
-    tid = intrinsic::atomicLoad32(ctrl, 1);
-    while tid != 0 [{ }] ~ {
-        dw = sysFutexWaitShared(ctrl, tid);
-        tid = intrinsic::atomicLoad32(ctrl, 1);
-    };
-    res = intrinsic::atomicLoad64(ctrl + 24, 1);
-    base = intrinsic::rawLoadInt(ctrl + 32);
-    total = intrinsic::rawLoadInt(ctrl + 40);
-    if base != 0 && total > 0 {
-        df = pageFree(base, total);
-    };
-    return res;
+    return sysLinuxThreadJoin(ctrl);
 };
 
 fn rtU64Ge(a: Int, b: Int) -> Bool [{ }] [{ }] {
