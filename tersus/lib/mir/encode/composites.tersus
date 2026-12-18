@@ -16,7 +16,7 @@ import mir::encode::notes { maybeWithNote, tagStepsContext };
 import mir::encode::proofs { proofCheck };
 import mir::encode::quantifiers { finishForall };
 import mir::encode::sequence { applyStep, arraySteps, firstSteps, getSteps, popSteps, pushSteps, setSteps };
-import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent, fieldsOf, listElement, listHasString, scalarType, splitEnvHas, typeKey };
+import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent, fieldsOf, invariantSplitEnv, listElement, listHasString, lookupInvariantClauses, scalarType, splitEnvHas, typeKey };
 import mir::encode::variants { assumeVariantPredSteps, variantFamily, variantPredicate, variantRequirement };
 import mir::encode::wire {
     BuildState, CtorFieldId, EncStep, FnInfo, LocalInfo, ProofRule, StepsResult, StorageInfo, ValidatorSymbol,
@@ -277,7 +277,7 @@ fn structTypeFactsForDecl(
     if size(clauses) = 0 {
         return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: st };
     };
-    rs = contractSteps(penv, true, clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: st, env: ownSplitEnv(proj.env), nextLocal: 0 });
+    rs = contractSteps(penv, true, clauses, RuleState { ok: true, extra: acc.extra, steps: steps, state: st, env: invariantSplitEnv(penv, proj.env), nextLocal: 0 });
     return TypedSteps { ok: rs.ok, extra: rs.extra, steps: rs.steps, state: rs.state };
 };
 fn structTypeFacts(
@@ -289,7 +289,7 @@ fn structTypeFacts(
     if !wordIs(ty, 0, "named") { return acc; };
     base = textAt(ty, 1);
     inst = instanceNameAt(ty, 0);
-    clauses = penv.invariants.lookup(&base, []);
+    clauses = lookupInvariantClauses(penv, &inst, &base);
     di1 = penv.table.decls.lookupIndex(&inst);
     if di1 >= 0 {
         return structTypeFactsForDecl(penv, &inst, &clauses, penv.table.decls.valueRefAt(di1), local, acc);
@@ -329,10 +329,13 @@ fn addElementInvariant(
     for f in &decl.structFields {
         proj = projectStructField(elemLocal, &f.name, proj);
     };
-    fieldEnv = ownSplitEnv(proj.env);
-    checked = proofCheck(penv, acc.extra, &fieldEnv, proofId, proj.state);
+    fieldEnv = invariantSplitEnv(penv, proj.env);
+    prevInTpl = proj.state.inTemplate;
+    tplState = BuildState { inTemplate: true, ..proj.state };
+    checked = proofCheck(penv, acc.extra, &fieldEnv, proofId, tplState);
+    restoredState = BuildState { inTemplate: prevInTpl, ..checked.state };
     if checked.ok && (checked.value.step is ExecutionStep::Check) {
-        zero = literalInt(0, checked.state);
+        zero = literalInt(0, restoredState);
         if zero.ok {
             checks = [
                 checkStep(3, termRef(zero.id), localRef(marker)),
@@ -361,9 +364,9 @@ fn listElementInvariants(
         return acc;
     };
     elemBase = textAt(elemTy, 1);
-    clauses = penv.invariants.lookup(&elemBase, []);
-    if size(&clauses) = 0 { return acc; };
     elemInst = instanceNameAt(elemTy, 0);
+    clauses = lookupInvariantClauses(penv, &elemInst, &elemBase);
+    if size(&clauses) = 0 { return acc; };
     hasDecl = false;
     decl = TypeDeclInfo { name: String::new(), isStruct: false, structFields: [], enumVariants: [] };
     if penv.table.decls.contains(&elemInst) {
@@ -612,7 +615,7 @@ fn encodeMakeDataInvariants(
         fieldEnv = bindEnvEntry(fieldEnv, clone(f.name), clone(f.op));
     };
     startLen = size(&acc.steps);
-    rs = contractSteps(penv, false, clauses, RuleState { ok: true, extra: acc.extra, steps: acc.steps, state: acc.state, env: ownSplitEnv(fieldEnv), nextLocal: 0 });
+    rs = contractSteps(penv, false, clauses, RuleState { ok: true, extra: acc.extra, steps: acc.steps, state: acc.state, env: invariantSplitEnv(penv, fieldEnv), nextLocal: 0 });
     ctxText = "invariant of ".concatString(structName);
     tagged = tagStepsContext(rs.state.keepNotes, rs.steps, startLen, &ctxText);
     return TypedSteps { ok: rs.ok, extra: rs.extra, steps: tagged, state: rs.state };
@@ -640,8 +643,8 @@ fn encodeMakeData(
     parsed = parseMakeDataRow(row);
     if !parsed.ok { return CompositeStmtResult { handled: true, ok: false, extra: acc.extra, steps: acc.steps, state: acc.state }; };
     base = baseNameOf(&parsed.name);
-    clauses = penv.invariants.lookup(&base, []);
-    cur = encodeMakeDataInvariants(penv, &base, &clauses, &parsed.fields, acc);
+    clauses = lookupInvariantClauses(penv, &parsed.name, &base);
+    cur = encodeMakeDataInvariants(penv, &parsed.name, &clauses, &parsed.fields, acc);
     if !cur.ok { return CompositeStmtResult { handled: true, ok: false, extra: cur.extra, steps: cur.steps, state: cur.state }; };
     curExtra = cur.extra;
     curSteps = cur.steps;

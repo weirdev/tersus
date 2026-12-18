@@ -6,7 +6,7 @@ import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinVa
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
 import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, emitConstInitFn, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
 import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
-import elaborate::derive { DeriveShape, ShapeRes, collectDeriveParams, collectDeriveShapeParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, deriveEqFnWith, resolveDeriveShape };
+import elaborate::derive { DeriveShape, ShapeRes, collectDeriveParams, collectDeriveShapeParams, deriveAutoBounds, deriveCloneFn, deriveEqFn, deriveEqFnWith, deriveEqSymFn, deriveEqTransFn, resolveDeriveShape, shapeHasListSelf };
 import elaborate::core { baseNameOf, checkType, concatFront, concatInts, ctorInfo, ensureInstance, hasFunction, holdsGhost, isBoxTy, isListTy, tupleType, typeCtors, unrefOf };
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, isAllowedInLocalOpen, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads };
@@ -509,6 +509,41 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     outerReadOnly = clone(st.readOnly);
     outerMut = clone(st.mutParams);
     outerWrites = clone(st.writes);
+    outerTrDefChk = st.defChecking;
+    outerTrImpls = clone(st.impls);
+    outerTrImplArgs = clone(st.implArgs);
+    outerTrImplSpecs = clone(st.implSpecs);
+    outerTrAssoc = clone(st.assoc);
+    outerTrGhostFns = clone(st.ghostFns);
+    outerTrBMW = clone(st.boundMethodWhere);
+    outerTrRefNames = clone(st.refResultNames);
+    outerTrRefParams = clone(st.refResultParams);
+    outerTrRefFroms = clone(st.refResultFroms);
+    outerTrBoundStubs = clone(st.boundStubs);
+    outerTrBoundStubSigs = clone(st.boundStubSigs);
+    outerTrBoundCalls = clone(st.defState.boundCalls);
+    // Register traitFns/traitParams temporarily and expand Self: <name> (which transitively expands supertraits
+    // via st.traitSupers) so method contracts can reference sibling and supertrait methods.
+    st.traitFns.insert(clone(name), clone(fns));
+    st.traitParams.insert(clone(name), clone(params));
+    st = addTy(st, Ty { kind: 12, name: String::fromStr("Self"), args: [], n: 0, flag: false, sizes: [], types: [] });
+    selfParamTy = st.ty;
+    let selfTrParamTys: List<Int> = [];
+    for tp in &params {
+        st = addTy(st, Ty { kind: 12, name: clone(tp), args: [], n: 0, flag: false, sizes: [], types: [] });
+        selfTrParamTys.push(st.ty);
+    };
+    let contractAB: List<BoundInfo> = clone(st.activeBounds);
+    if size(&contractAB) = 0 {
+        contractAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(name), ts: clone(selfTrParamTys), fnKind: fnTraitKindOf(&st, &name) });
+        for sup in &supers {
+            st = argListOf(st, sup.argsNode);
+            contractAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: clone(st.te.types), fnKind: fnTraitKindOf(&st, &sup.name) });
+        };
+    };
+    st.defChecking = true; st.activeBounds = contractAB;
+    let trImpliedVis: HashSet<String> = HashSet::new();
+    st = expandImpliedBound(st, String::fromStr("Self"), selfParamTy, &name, &selfTrParamTys, &mut trImpliedVis, 16);
     refNames = [];
     refParams = [];
     refFroms = [];
@@ -534,6 +569,7 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         };
         fname = catStrings(catSStr(clone(name), "::"), traitFnName(st, f));
         mTypeScope = clone(params);
+        if indexIn(&mTypeScope, String::fromStr("Self")) < 0 { mTypeScope.push(String::fromStr("Self")); };
         for mt in &fs.types { mTypeScope.push(clone(mt)); };
         mSizeScope = [];
         mRegScope = [String::fromStr("Self")];
@@ -550,23 +586,30 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         froms = clone(st.names);
         st = checkWriteTargets(st, &fname, &fs.params, &fs.ptys, &fs.writes);
         if st.status != 0 { return st; };
+        st = substSelfAs(st, String::fromStr("Self"), selfParamTy, fs.rty);
+        rtySelf = st.ty;
+        ptysSelf = [];
+        for pt in &fs.ptys {
+            st = substSelfAs(st, String::fromStr("Self"), selfParamTy, pt);
+            ptysSelf.push(st.ty);
+        };
         paramScope = oneScope();
         readOnly = [];
         mutParams = [];
         i = 0;
-        while i < size(fs.params) && i < size(fs.ptys) [{ affirm i >= 0; }] ~ {
+        while i < size(fs.params) && i < size(&ptysSelf) [{ affirm i >= 0; }] ~ {
             p = get(fs.params, i);
-            t = get(fs.ptys, i);
+            t = get(&ptysSelf, i);
             if kindOf(st, t) = 10 { readOnly.push(clone(p)); };
             if kindOf(st, t) = 11 { mutParams.push(clone(p)); };
             paramScope = bindIn(paramScope, &p, unrefOf(st, t));
             i = i + 1;
         };
-        st = St { ret: fs.rty, scopes: paramScope, readOnly: readOnly, mutParams: mutParams, writes: clone(fs.writes), ..st };
+        st.ret = rtySelf; st.scopes = paramScope; st.readOnly = readOnly; st.mutParams = mutParams; st.writes = clone(fs.writes);
         st = checkValidations(st, tf.ins);
         if st.status != 0 { return st; };
-        st = bindOldParams(st, &fs.params, &fs.ptys);
-        st = bindInner(st, String::fromStr("return"), fs.rty);
+        st = bindOldParams(st, &fs.params, &ptysSelf);
+        st = bindInner(st, String::fromStr("return"), rtySelf);
         st = rewriteOldStatements(st, tf.outs);
         st = checkValidations(st, st.nid);
         if st.status != 0 { return st; };
@@ -578,8 +621,8 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     };
     stubFns = clone(fns);
     stubParams = clone(params);
-    st = St { fns: outerFns, ret: outerRet, scopes: outerScopes, sizeScope: outerSizes, typeScope: outerTypes, regionScope: outerRegions, readOnly: outerReadOnly, mutParams: outerMut, writes: outerWrites, activeBounds: outerTraitAB, traitSelf: [], inTrait: false, currentTrait: outerCurrentTrait, ..st }; // perf-lint: allow
-    st.types.remove(String::fromStr("Self")); st.traits.insert(clone(name)); st.traitFns.insert(clone(name), fns); st.traitParams.insert(clone(name), params); st.traitSupers.insert(clone(name), supers);
+    st.defState.boundCalls = outerTrBoundCalls;
+    st.fns = outerFns; st.ret = outerRet; st.scopes = outerScopes; st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.writes = outerWrites; st.activeBounds = outerTraitAB; st.defChecking = outerTrDefChk; st.impls = outerTrImpls; st.implArgs = outerTrImplArgs; st.implSpecs = outerTrImplSpecs; st.assoc = outerTrAssoc; st.ghostFns = outerTrGhostFns; st.boundMethodWhere = outerTrBMW; st.refResultNames = outerTrRefNames; st.refResultParams = outerTrRefParams; st.refResultFroms = outerTrRefFroms; st.boundStubs = outerTrBoundStubs; st.boundStubSigs = outerTrBoundStubSigs; st.traitSelf = []; st.inTrait = false; st.currentTrait = outerCurrentTrait; st.types.remove(String::fromStr("Self")); st.traits.insert(clone(name)); st.traitFns.insert(clone(name), fns); st.traitParams.insert(clone(name), params); st.traitSupers.insert(clone(name), supers);
     if fnKind is Option::Some { st.defState.fnTraitKinds.insert(clone(name), (fnKind as Option::Some).value); };
     i = 0;
     while i < size(refNames) && i < size(refParams) && i < size(refFroms) [{ affirm i >= 0; }] ~ {
@@ -4886,7 +4929,7 @@ fn ownerThroughTrait(st: St, tname: &String, fns: &List<Int>, function: &String,
     i = 0;
     while i < size(ptys) && at < 0 [{ affirm i >= 0; }] ~ {
         u = tyAt(st, unrefOf(st, get(ptys, i)));
-        if u.kind = 4 && u.name.eqStr("Self") && size(u.args) = 0 { at = i; };
+        if (u.kind = 4 || u.kind = 12) && u.name.eqStr("Self") && size(u.args) = 0 { at = i; };
         i = i + 1;
     };
     if at < 0 || at >= size(ats) {
@@ -4907,8 +4950,67 @@ fn ownerThroughTrait(st: St, tname: &String, fns: &List<Int>, function: &String,
     stu52 = [owner, clone(get(&specs, 0))]; st.names = stu52; return st;
 };
 
+fn sameModuleFn(traitName: &String, fnName: &String) -> String ~ {
+    n = size(traitName.bytes);
+    i = n - 1;
+    last = 0 - 1;
+    while i >= 0 [{ affirm i >= 0 - 1; affirm i < size(traitName.bytes); affirm last < size(traitName.bytes); }] shrinks i + 1 {
+        if get(traitName.bytes, i) = toByte(36) { last = i; i = 0; };
+        i = i - 1;
+    };
+    if last < 0 { return clone(fnName); };
+    prefix = String { bytes: [] };
+    j = 0;
+    while j <= last [{ affirm j >= 0; affirm last < size(traitName.bytes); }] shrinks last + 1 - j {
+        prefix.bytes.push(get(traitName.bytes, j));
+        j = j + 1;
+    };
+    return catStrings(prefix, clone(fnName));
+};
+
 // Eq::eq on words is the builtin comparison (primitiveTraitCall); st.ok says whether it was one
 fn primitiveTraitCall(st: St, tname: &String, fns: &List<Int>, function: &String, inferred: &List<TE>) -> St ~ {
+    if protocolIs(&st, String::fromStr("Eq"), tname) && ((function.eqStr("eqSym") && size(inferred) = 2) || (function.eqStr("eqTrans") && size(inferred) = 3)) {
+        if size(inferred) < 2 { st.ok = false; return st; };
+        f = traitFnNamed(st, fns, function);
+        if f < 0 { st.ok = false; return st; };
+        a = clone(get(inferred, 0));
+        b = clone(get(inferred, 1));
+        st = zonk(st, teHead(&a));
+        at = unrefOf(st, st.ty);
+        st = zonk(st, teHead(&b));
+        bt = unrefOf(st, st.ty);
+        if !(primitiveEq(st, at) && primitiveEq(st, bt)) { st.ok = false; return st; };
+        if size(inferred) = 3 {
+            c = clone(get(inferred, 2));
+            st = zonk(st, teHead(&c));
+            ct = unrefOf(st, st.ty);
+            if !primitiveEq(st, ct) { st.ok = false; return st; };
+            st = expect(st, String::fromStr("argument 2 of Eq::eqTrans"), at, bt);
+            st = expect(st, String::fromStr("argument 3 of Eq::eqTrans"), at, ct);
+        } else {
+            st = expect(st, String::fromStr("argument 2 of Eq::eqSym"), at, bt);
+        };
+        if st.status != 0 { return st; };
+        helperBase = if function.eqStr("eqSym") { String::fromStr("primitiveEqSym") } else { String::fromStr("primitiveEqTrans") };
+        helperName = sameModuleFn(tname, &helperBase);
+        if !HashMap::contains(&st.fns, &helperName) { st.ok = false; return st; };
+        st = lookupVar(st, &helperName);
+        if st.status != 0 { return st; };
+        st = zonk(st, st.ty);
+        hx = tyAt(st, st.ty);
+        if hx.kind != 13 { st.ok = false; return st; };
+        st = genericCall(st, clone(helperName), &hx.sizes, &hx.types, nth(&hx.args, 0), inferred);
+        if st.status != 0 { return st; };
+        resultTy = st.ty;
+        args = clone(st.tes);
+        st = emitVar(st, clone(helperName));
+        functNode = st.nid;
+        argNodes = nodesOf(&args);
+        st = emitCall(st, functNode, &argNodes);
+        st = typed(st, st.nid, resultTy, &args);
+        st.ok = true; return st;
+    };
     if !protocolIs(&st, String::fromStr("Eq"), tname) || !function.eqStr("eq") || size(inferred) != 2 { st.ok = false; return st; };
     f = traitFnNamed(st, fns, String::fromStr("eq"));
     if f < 0 { st.ok = false; return st; };
@@ -6214,6 +6316,69 @@ fn checkDerivedFieldsExactEq(st: St, shape: &DeriveShape, exactBounds: &List<Bou
     st.defState.boundCalls = savedBoundCalls;
     st.ok = allExact; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.eqScopeId = savedEqScopeId; return st;
 };
+
+fn checkDerivedFieldsEq(st: St, tname: &String, typeName: &String, selfInput: Int, tyNode: Int, argsNode: Int, shape: &DeriveShape, eqBounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
+    savedImpls = clone(st.impls);
+    savedImplArgs = clone(st.implArgs);
+    savedImplBounds = clone(st.implBounds);
+    savedImplProjEqs = clone(st.implProjEqs);
+    savedImplSpecs = clone(st.implSpecs);
+    savedAssoc = clone(st.assoc);
+    savedFns = clone(st.fns);
+    savedBoundCalls = clone(st.defState.boundCalls);
+    savedBoundStubs = clone(st.boundStubs);
+    savedBoundStubSigs = clone(st.boundStubSigs);
+    savedRefNames = clone(st.refResultNames);
+    savedRefParams = clone(st.refResultParams);
+    savedRefFroms = clone(st.refResultFroms);
+    savedDefChecking = st.defChecking;
+    savedActiveBounds = clone(st.activeBounds);
+    savedProjEqs = clone(st.projEqs);
+    savedEqScopeId = st.eqScopeId;
+    selfKey = pairKey(tname, typeName);
+    if !HashSet::contains(&st.impls, &selfKey) {
+        st.impls.insert(clone(selfKey));
+        st.implArgs.insert(clone(selfKey), ImplArgs { ty: selfInput, args: [], tyNode: tyNode, argsNode: argsNode });
+        if size(eqBounds) > 0 { st.implBounds.insert(clone(selfKey), clone(eqBounds)); };
+        if size(projEqs) > 0 { st.implProjEqs.insert(clone(selfKey), clone(projEqs)); };
+        st = recordImplSpec(st, tname, tname, typeName);
+    };
+    if size(eqBounds) > 0 {
+        nextEq = if size(projEqs) > 0 { st.eqScopeId + 1 } else { st.eqScopeId };
+        st.defChecking = true; st.activeBounds = clone(eqBounds); st.projEqs = clone(projEqs); st.eqScopeId = nextEq;
+        let impliedVis: HashSet<String> = HashSet::new();
+        for b in eqBounds {
+            if !isPackTypeName(&b.p) && !b.p.startsWith("$proj ") {
+                st = addTy(st, Ty { kind: 12, name: clone(b.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                pty = st.ty;
+                st = expandImpliedBound(st, &b.p, pty, &b.n, &b.ts, &mut impliedVis, 16);
+            };
+        };
+    };
+    allEq = true;
+    for v in &shape.variants {
+        for ft in &v.fieldTypes {
+            if allEq {
+                st = zonk(st, ft);
+                uft = unrefOf(st, st.ty);
+                if !primitiveEq(st, uft) {
+                    st = traitArguments(st, clone(tname), uft);
+                    if st.status != 0 { allEq = false; st.status = 0; st.msg = String::new(); }
+                    else if !st.ok { allEq = false; };
+                };
+            };
+        };
+    };
+    st.defState.boundCalls = savedBoundCalls;
+    st.ok = allEq; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implBounds = savedImplBounds; st.implProjEqs = savedImplProjEqs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.eqScopeId = savedEqScopeId; return st;
+};
+
+fn eqTraitHasLawMethod(st: &St, tname: &String, method: &String) -> Bool ~ {
+    if !HashMap::contains(&st.traitFns, tname) { return false; };
+    tfns = st.traitFns.lookupRef(tname);
+    return traitFnNamed(st, tfns, method) >= 0;
+};
+
 fn checkImplDef(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int, tyNode: Int, boundsNode: Int, fnsNode: Int) -> St ~ {
     return checkImplDefWithWhere(st, top, traitNode, argsNode, nameNode, tyNode, boundsNode, fnsNode, 0 - 1);
 };
@@ -6337,12 +6502,23 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
                         st = checkDerivedFieldsExactEq(st, &shape, &exactBounds, &implProjEqs0);
                         if st.ok {
                             if size(&exactBounds) > 0 {
-                                st = boundsNodeFromInfos(st, 0 - 1, &exactBounds);
-                                autoExactBoundsNode = st.nid;
-                                st.implBoundsNodes.insert(clone(ekey), autoExactBoundsNode);
-                                if whereNode >= 0 { st.implWhereNodes.insert(clone(ekey), whereNode); };
-                                autoExactGeneric = true;
-                                autoExactBounds = exactBounds;
+                                st = checkDerivedFieldsExactEq(st, &shape, &bounds, &implProjEqs0);
+                                alreadyExact = st.ok;
+                                if alreadyExact {
+                                    st.implBounds.insert(clone(ekey), clone(bounds));
+                                    st = boundsNodeFromInfos(st, 0 - 1, &bounds);
+                                    autoExactBoundsNode = st.nid;
+                                    st.implBoundsNodes.insert(clone(ekey), autoExactBoundsNode);
+                                    if whereNode >= 0 { st.implWhereNodes.insert(clone(ekey), whereNode); };
+                                    withIdentityPost = true;
+                                } else {
+                                    st = boundsNodeFromInfos(st, 0 - 1, &exactBounds);
+                                    autoExactBoundsNode = st.nid;
+                                    st.implBoundsNodes.insert(clone(ekey), autoExactBoundsNode);
+                                    if whereNode >= 0 { st.implWhereNodes.insert(clone(ekey), whereNode); };
+                                    autoExactGeneric = true;
+                                    autoExactBounds = exactBounds;
+                                };
                             } else {
                                 withIdentityPost = true;
                             };
@@ -6351,15 +6527,42 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
                         };
                     };
                     if autoExactGeneric {
-                        st = deriveEqFnWith(st, clone(fullName), &typeName, selfInput, &shape, &dp, true);
+                        st = deriveEqFnWith(st, clone(fullName), &typeName, selfInput, &shape, &dp, 2, false);
                         autoExactFnNode = st.nid;
                     };
-                    st = deriveEqFnWith(st, clone(fullName), &typeName, selfInput, &shape, &dp, withIdentityPost);
+                    hasEqSym = eqTraitHasLawMethod(&st, &tname, String::fromStr("eqSym"));
+                    hasEqTrans = eqTraitHasLawMethod(&st, &tname, String::fromStr("eqTrans"));
+                    withReflPost = hasEqSym || hasEqTrans;
+                    if withReflPost && !withIdentityPost && shapeHasListSelf(&st, &shape, &typeName) {
+                        return typeError(st, catSStr(catStrS("cannot auto-derive Eq equivalence laws for non-ExactEq recursive List<Self> type ", clone(typeName)), ": write a manual impl Eq"));
+                    };
+                    fieldsHaveEq = true;
+                    if !withIdentityPost && withReflPost {
+                        implProjEqsEq = clone(st.projEqs);
+                        st = checkDerivedFieldsEq(st, &tname, &typeName, selfInput, tyNode, argsNode, &shape, &bounds, &implProjEqsEq);
+                        fieldsHaveEq = st.ok;
+                    };
+                    eqPostKind = if withIdentityPost { 2 } else if withReflPost && fieldsHaveEq { 1 } else { 0 };
+                    st = deriveEqFnWith(st, clone(fullName), &typeName, selfInput, &shape, &dp, eqPostKind, withReflPost);
+                    functions = [st.nid];
+                    st.derivedFns.push(fullName);
+                    if hasEqSym {
+                        symName = implFunctionName(&typeName, &tname, String::fromStr("eqSym"));
+                        st = deriveEqSymFn(st, clone(symName), &tname, &typeName, selfInput, &shape, &dp, withIdentityPost);
+                        for sid in clone(st.outs) { functions.push(sid); };
+                        st.derivedFns.push(symName);
+                    };
+                    if hasEqTrans {
+                        transName = implFunctionName(&typeName, &tname, String::fromStr("eqTrans"));
+                        st = deriveEqTransFn(st, clone(transName), &tname, &typeName, selfInput, &shape, &dp, withIdentityPost);
+                        for tid in clone(st.outs) { functions.push(tid); };
+                        st.derivedFns.push(transName);
+                    };
                 } else {
                     st = deriveCloneFn(st, clone(fullName), &typeName, selfInput, &shape, &dp);
+                    functions = [st.nid];
+                    st.derivedFns.push(fullName);
                 };
-                functions = [st.nid];
-                st.derivedFns.push(fullName);
             };
         };
     };

@@ -6,9 +6,12 @@ import data::defs::defs { DefEntry, DefKind, defAt, defCanonicalName, defKindIsF
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, normalizeProjType, rowIndex };
 import mir::full::environments { baseIndex, functionEntry };
 import mir::full::records { EnvEntry, envEntries, envStart, keyOrder, mergeEntries, nodeAt, replaceEnv, statementAt };
-import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, isRootPackParamAt, name, namesEnd, numberAt, operandEnd, quotedAt, sliceTokens, textAt, typeEnd, word, wordIs };
-import mir::instances::complete { completeInstances };
+import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, isRootPackParamAt, lifetimeEnd, name, namesEnd, numberAt, operandEnd, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::instances::complete { completeInstances, namedInLocals, namedInType, namedInFields, namedInEnum, instantiateFields };
 import mir::instances::names { instanceNameAt };
+import mir::mono::tokens { MonoBinding };
+import mir::copies::finishProofs { NameMode, payloadNames };
+import mir::copies::proofs { rewriteCopyPayload };
 import mir::pack::body { PackSpread, movesClosureCaptures, operandLocal };
 import mir::pack::expand { expandPack };
 import mir::pack::numbers { decimalFits };
@@ -19,7 +22,7 @@ import mir::copies::transform { transformFunction };
 import mir::copies::finish { finishCopies, usedNames };
 import mir::copies::frame { boxedArraySizeAt, frameRefusal };
 import mir::copies::keys { copyGround, copyMentionsPack, copyStorageName, sameCopyType };
-import mir::copies::types { substituteArg, substituteType };
+import mir::copies::types { collectRenames, substituteArg, substituteType };
 import mir::reachability::prune { ReachIndex, buildReachIndex, liveRootsWith, typePositions, reachableFunctionTypesWith, functionImagesWith, constantRootsWith };
 import mir::mono::functions { MonoKey, monoGeneric, monoSection, monoInstantiate, monoRedirectCall, monoKeyCompare, monoReturn };
 
@@ -244,7 +247,30 @@ fn genericReferences(program: &FullProgram, sources: &CopySources, generic: &Str
     };
     return out;
 };
+fn invariantReferences(program: &FullProgram, sources: &CopySources) -> List<CopyInstance> ~ {
+    out = [];
+    for row in &program.invariants {
+        refs = payloadNames(&row.tokens, &program.arena, NameMode::Used).elements();
+        for n in sortedCopyNames(&refs) {
+            if boundCallOf(&program.defs, &sources.boundCalls, &n) is Option::None {
+                instance = instanceAt(program, &n);
+                if instance is Option::Some {
+                    iv = (instance as Option::Some).value;
+                    if HashMap::contains(&sources.bounded, &iv.function) && !isStubInSources(program, sources, &iv.function) {
+                        out.push(iv);
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
 fn genericClosure(program: &FullProgram, sources: &CopySources, used: HashSet<String>) -> HashSet<String> ~ {
+    for instance in invariantReferences(program, sources) {
+        if !HashSet::contains(&used, &instance.function) && concreteKey(&sources.fnDefs, &instance) is Option::None {
+            used.insert(clone(instance.function));
+        };
+    };
     more = used.elements(); i = 0;
     while i < size(more) ~ {
         for instance in genericReferences(program, sources, get(&more, i)) {
@@ -261,6 +287,10 @@ fn appendCopyNeeds(needs: List<CopyNeed>, more: &List<CopyNeed>) -> List<CopyNee
     return needs;
 };
 fn genericCopyNeeds(program: &FullProgram, sources: &CopySources, used: &HashSet<String>, needs: List<CopyNeed>) -> List<CopyNeed> ~ {
+    for ref in invariantReferences(program, sources) {
+        key = concreteKey(&sources.fnDefs, &ref);
+        if key is Option::Some { needs.push(CopyNeed { key: (key as Option::Some).value, chain: [] }); };
+    };
     for n in sortedCopyNames(used.elements()) {
         for ref in genericReferences(program, sources, &n) {
             key = concreteKey(&sources.fnDefs, &ref);
@@ -1541,6 +1571,195 @@ fn checkCopyTermination(program: FullProgram) -> CopiesResult ~ {
     if markedAny { outProg = divergingCopies(outProg); };
     return CopiesResult { value: outProg, error: String::new() };
 };
+struct InvMonoResult {
+    pub done: HashSet<String>,
+    pub madeInvs: List<FullRecord>,
+    pub needs: List<CopyNeed>,
+    pub dispatch: List<DispatchEdge>,
+    pub arena: List<AstNode>,
+    pub error: String
+};
+fn namedInFunTypes(f: &FullFunction, out: List<MonoBinding>) -> List<MonoBinding> ~ {
+    out = namedInLocals(f, out);
+    // Also collect from function header return & parameter types
+    at = 0;
+    while at < size(&f.header) [{ affirm at >= 0; }] ~ {
+        if wordIs(&f.header, at, "named") { out = namedInType(&f.header, at, out); };
+        at = at + 1;
+    };
+    return out;
+};
+fn collectConcreteStructInvTargets(program: &FullProgram, sources: &CopySources, used: &HashSet<String>, roots: &List<FullFunction>, entry: &FullFunction, made: &List<CopyMade>) -> HashMap<String, List<Token>> ~ {
+    raw = [];
+    raw = namedInFunTypes(entry, raw);
+    for f in roots { raw = namedInFunTypes(f, raw); };
+    for m in made {
+        raw = namedInFunTypes(&m.fun, raw);
+        for l in &m.lifted { raw = namedInFunTypes(l, raw); };
+    };
+    usedElems = used.elements();
+    for un in sortedCopyNames(&usedElems) {
+        idx = HashMap::lookup(&sources.functions, &un, 0 - 1);
+        if idx >= 0 && idx < size(&program.functions) {
+            raw = namedInFunTypes(get(&program.functions, idx), raw);
+        };
+    };
+    for t in &program.types {
+        if wordIs(&t.tokens, 0, "struct") { raw = namedInFields(&t.tokens, 2, raw); };
+        if wordIs(&t.tokens, 0, "enum") { raw = namedInEnum(&t.tokens, raw); };
+    };
+    let found: HashMap<String, List<Token>> = HashMap::new();
+    pending = [];
+    for b in &raw {
+        if !HashMap::contains(&found, &b.name) && copyGround(&b.tokens) {
+            found.insert(clone(b.name), clone(b.tokens));
+            pending.push(clone(b.name));
+        };
+    };
+    i = 0;
+    while i < size(&pending) [{ affirm i >= 0; }] ~ {
+        key = clone(get(&pending, i));
+        i = i + 1;
+        ts = HashMap::lookup(&found, &key, []);
+        if size(&ts) > 0 && wordIs(&ts, 0, "named") {
+            inst = instantiateFields(&program.generics, &key, &ts);
+            if size(&inst.name.bytes) > 0 {
+                more = [];
+                if wordIs(&inst.tokens, 0, "struct") { more = namedInFields(&inst.tokens, 2, more); };
+                if wordIs(&inst.tokens, 0, "enum") { more = namedInEnum(&inst.tokens, more); };
+                for mb in &more {
+                    if !HashMap::contains(&found, &mb.name) && copyGround(&mb.tokens) {
+                        found.insert(clone(mb.name), clone(mb.tokens));
+                        pending.push(clone(mb.name));
+                    };
+                };
+            };
+        };
+    };
+    return found;
+};
+fn genericStructCopyBindings(gRow: &FullRecord, ts: &List<Token>) -> Option<(List<CopyBinding>, List<CopyBinding>)> ~ {
+    n = numberAt(ts, 2);
+    gCount = numberAt(&gRow.tokens, 2);
+    if n < 0 || gCount < 0 { return Option::None; };
+    if n > gCount {
+        if n = gCount + 1 { n = gCount; } else { return Option::None; };
+    };
+    types = [];
+    sizes = [];
+    p = 3;
+    for j in 0..n {
+        param = textAt(&gRow.tokens, 3 + 2 * j);
+        isType = wordIs(&gRow.tokens, 4 + 2 * j, "type");
+        isRegion = wordIs(&gRow.tokens, 4 + 2 * j, "region") || isRegionParamName(&param);
+        isLifetime = wordIs(&gRow.tokens, 4 + 2 * j, "lifetime") || isLifetimeParamName(&param);
+        if isType && wordIs(ts, p, "type") {
+            end = typeEnd(ts, p + 1);
+            types.push(CopyBinding { name: param, tokens: sliceTokens(ts, p + 1, end) });
+            p = end;
+        } else if isRegion && wordIs(ts, p, "region") {
+            end = regionEnd(ts, p + 1);
+            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p + 1, end) });
+            p = end;
+        } else if isLifetime && wordIs(ts, p, "lifetime") {
+            end = lifetimeEnd(ts, p + 1);
+            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p + 1, end) });
+            p = end;
+        } else {
+            if isType || !wordIs(&gRow.tokens, 4 + 2 * j, "size") || !wordIs(ts, p, "size") { return Option::None; };
+            end = sizeEnd(ts, p + 1);
+            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p + 1, end) });
+            p = end;
+        };
+    };
+    jFill = n;
+    while jFill < gCount [{ affirm jFill >= 0; }] shrinks gCount - jFill {
+        param = textAt(&gRow.tokens, 3 + 2 * jFill);
+        if !wordIs(&gRow.tokens, 4 + 2 * jFill, "region") && !isRegionParamName(&param) { return Option::None; };
+        sizes.push(CopyBinding { name: param, tokens: [word(String::fromStr("rsys"))] });
+        jFill = jFill + 1;
+    };
+    return Option::Some { value: (types, sizes) };
+};
+fn structInvRenames(program: &FullProgram, gRow: &FullRecord, cx: &CopyCx) -> HashMap<String, String> ~ {
+    let renames: HashMap<String, String> = HashMap::new();
+    if size(&cx.types) = 0 && size(&cx.sizes) = 0 { return renames; };
+    gCount = numberAt(&gRow.tokens, 2);
+    if gCount < 0 { return renames; };
+    bodyAt = 3 + 2 * gCount;
+    if wordIs(&gRow.tokens, 0, "genericstruct") {
+        fc = numberAt(&gRow.tokens, bodyAt);
+        p = bodyAt + 1;
+        if fc > 0 {
+            for j in 0..fc {
+                end = typeEnd(&gRow.tokens, p + 1);
+                if end > p + 1 {
+                    renames = collectRenames(program, sliceTokens(&gRow.tokens, p + 1, end), cx, renames);
+                    p = end;
+                };
+            };
+        };
+    };
+    return renames;
+};
+fn monomorphizeInvariantsMore(
+    program: &FullProgram,
+    sources: &CopySources,
+    used: &HashSet<String>,
+    named: &HashMap<String, String>,
+    instMap: &HashMap<String, Int>,
+    invByGeneric: &HashMap<String, FullRecord>,
+    genericByName: &HashMap<String, FullRecord>,
+    roots: &List<FullFunction>,
+    entry: &FullFunction,
+    made: &List<CopyMade>,
+    doneInvs: HashSet<String>,
+    madeInvs: List<FullRecord>,
+    arena: List<AstNode>
+) -> InvMonoResult ~ {
+    if HashMap::size(invByGeneric) = 0 {
+        return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: [], dispatch: [], arena: arena, error: String::new() };
+    };
+    targets = collectConcreteStructInvTargets(program, sources, used, roots, entry, made);
+    tKeys0 = HashMap::keys(&targets);
+    tKeys = sortedCopyNames(&tKeys0);
+    needs = [];
+    dispatch = [];
+    for inst in &tKeys {
+        if !HashSet::contains(&doneInvs, inst) {
+            ts = HashMap::lookup(&targets, inst, []);
+            if size(&ts) >= 2 && wordIs(&ts, 0, "named") {
+                base = textAt(&ts, 1);
+                if HashMap::contains(invByGeneric, &base) && HashMap::contains(genericByName, &base) {
+                    doneInvs.insert(clone(inst));
+                    gRow = HashMap::lookupRef(genericByName, &base);
+                    invRow = HashMap::lookupRef(invByGeneric, &base);
+                    pidOpt = integerAt(&(*invRow).tokens, 2);
+                    bindsOpt = genericStructCopyBindings(gRow, &ts);
+                    if pidOpt is Option::Some && bindsOpt is Option::Some {
+                        (bTypes, bSizes) = (bindsOpt as Option::Some).value;
+                        invCx = CopyCx {
+                            named: clone(named), instances: clone(instMap), boundCalls: clone(sources.boundCalls),
+                            checkForImpl: clone(sources.checkForImpl), fnDefs: clone(sources.fnDefs),
+                            types: bTypes, sizes: bSizes, lifted: HashMap::new(), copy: clone(inst),
+                            chain: [], blockTypes: HashMap::new(), localTypes: HashMap::new()
+                        };
+                        invRenames = structInvRenames(program, gRow, &invCx);
+                        r = rewriteCopyPayload(program, &invCx, &invRenames, (pidOpt as Option::Some).value, arena);
+                        if !r.error.eqStr("") {
+                            return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: [], dispatch: [], arena: r.arena, error: r.error };
+                        };
+                        arena = r.arena;
+                        needs = appendCopyNeeds(needs, &r.needs);
+                        dispatch = appendDispatch(dispatch, &r.dispatch);
+                        madeInvs.push(FullRecord { name: clone(inst), defId: (*invRow).defId, tokens: [word(String::fromStr("invariant")), name(clone(inst)), intToken(r.node)] });
+                    };
+                };
+            };
+        };
+    };
+    return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: needs, dispatch: dispatch, arena: arena, error: String::new() };
+};
 fn makeCopiesWith(program: FullProgram, library: &HashSet<String>) -> CopiesResult ~ {
     return makeCopiesWithPolicy(program, library, false);
 };
@@ -1587,37 +1806,54 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
     recordable = [];
     if recording && program.checked { recordable = recordableOwners(&program, &sources); };
     built = initCopyBuild(&program, entry.arena);
+    let genericByName: HashMap<String, FullRecord> = HashMap::new();
+    for g in &program.generics { genericByName.insert(clone(g.name), clone(g)); };
+    let invByGeneric: HashMap<String, FullRecord> = HashMap::new();
+    for inv in &program.invariants {
+        if HashMap::contains(&genericByName, &inv.name) { invByGeneric.insert(clone(inv.name), clone(inv)); };
+    };
+    doneInvs = HashSet::new();
+    madeInvs = [];
     pendingQueue = genericCopyNeeds(&program, &sources, &used, needs);
     while true ~ {
         built = buildCopiesMore(&program, &sources, &named, &instMap, pendingQueue, built.done, built.facts, built.factIdx, built.made, built.dispatch, built.arena);
         if !built.error.eqStr("") { return CopiesResult { value: program, error: built.error }; };
-        next = genericClosure(&program, &sources, copyUsedAfter(&program, library, &built.made, &sources, &always));
-        if copySetEqual(&used, &next) {
-            morePossible = recording && program.checked && hasUnbuiltRecordable(&recordable, &owners, &built.done);
-            if !morePossible {
-                out = finishCopies(FullProgram { arena: built.arena, ownership: built.facts, ..program }, &named, &used, roots, entry.fun, &built.made, appendDispatch(dispatch, &built.dispatch));
+        invRes = monomorphizeInvariantsMore(&program, &sources, &used, &named, &instMap, &invByGeneric, &genericByName, &roots, &entry.fun, &built.made, doneInvs, madeInvs, built.arena);
+        if !invRes.error.eqStr("") { return CopiesResult { value: program, error: invRes.error }; };
+        doneInvs = invRes.done;
+        madeInvs = invRes.madeInvs;
+        built = CopyBuild { arena: invRes.arena, dispatch: appendDispatch(built.dispatch, &invRes.dispatch), ..built };
+        if size(&invRes.needs) > 0 {
+            pendingQueue = invRes.needs;
+        } else {
+            next = genericClosure(&program, &sources, copyUsedAfter(&program, library, &built.made, &sources, &always));
+            if copySetEqual(&used, &next) {
+                morePossible = recording && program.checked && hasUnbuiltRecordable(&recordable, &owners, &built.done);
+                if !morePossible {
+                    out = finishCopies(FullProgram { arena: built.arena, ownership: built.facts, ..program }, &named, &used, roots, entry.fun, &built.made, &madeInvs, appendDispatch(dispatch, &built.dispatch));
+                    out = divergingCopies(completeInstances(out));
+                    return checkCopyTermination(out);
+                };
+                out = finishCopies(FullProgram { arena: clone(built.arena), ownership: clone(built.facts), ..clone(program) }, &named, &used, clone(roots), clone(entry.fun), &built.made, &madeInvs, appendDispatch(clone(dispatch), &built.dispatch));
                 out = divergingCopies(completeInstances(out));
-                return checkCopyTermination(out);
-            };
-            out = finishCopies(FullProgram { arena: clone(built.arena), ownership: clone(built.facts), ..clone(program) }, &named, &used, clone(roots), clone(entry.fun), &built.made, appendDispatch(clone(dispatch), &built.dispatch));
-            out = divergingCopies(completeInstances(out));
-            idx = buildReachIndex(&out);
-            live = liveRootsWith(&out, &idx);
-            more = reachedFrameOwners(&out, &idx, &frames, &live.functions, live.types);
-            extraNeeds = [];
-            for ro in &recordable {
-                if !HashSet::contains(&owners, &ro.owner) && HashSet::contains(&more, &ro.owner) {
-                    owners.insert(clone(ro.owner));
-                    for need in &ro.needs {
-                        if !copyAlreadyDone(&built.done, &need.key) { extraNeeds.push(clone(need)); };
+                idx = buildReachIndex(&out);
+                live = liveRootsWith(&out, &idx);
+                more = reachedFrameOwners(&out, &idx, &frames, &live.functions, live.types);
+                extraNeeds = [];
+                for ro in &recordable {
+                    if !HashSet::contains(&owners, &ro.owner) && HashSet::contains(&more, &ro.owner) {
+                        owners.insert(clone(ro.owner));
+                        for need in &ro.needs {
+                            if !copyAlreadyDone(&built.done, &need.key) { extraNeeds.push(clone(need)); };
+                        };
                     };
                 };
+                if size(extraNeeds) = 0 { return checkCopyTermination(out); };
+                pendingQueue = extraNeeds;
+            } else {
+                used = next;
+                pendingQueue = genericCopyNeeds(&program, &sources, &used, []);
             };
-            if size(extraNeeds) = 0 { return checkCopyTermination(out); };
-            pendingQueue = extraNeeds;
-        } else {
-            used = next;
-            pendingQueue = genericCopyNeeds(&program, &sources, &used, []);
         };
     };
     return CopiesResult { value: program, error: String::fromStr("internal compiler error: the copy worklist did not reach a fixed point") };
