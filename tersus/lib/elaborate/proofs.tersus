@@ -9,7 +9,7 @@ import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
 import elaborate::records { exprOf, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { callOf };
 import elaborate::state { isPrimitiveTypeName, intKindOfTy, isPureIntrinsicKey, stubTraitParameter, forwardInProofText, intText, St, TE, Ty, addTy, argAt, arrayTy, beginTry, builtinKindAt, endTry, expect, fail, firstText, freshVar, indexIn, instanceName, kindOf, listTy, namedTy, normalizeTy, notModelled, nth, parameterOwner, render, simpleTy, sizeConst, tyAt, typeError, undoTry, zonk, builtinValueAt , protocolIs, protocolName };
-import elaborate::traits { bareRelValue, emptyTemplate, implFunctionName, implSpecsOf, lookupInheritedDefault, ownerThroughTrait, resolveAssociated, satisfiesExactEq, secondTextOr, templateCall, traitArguments, traitFnName, traitFnOf, traitOwner };
+import elaborate::traits { argListOf, bareRelValue, emptyTemplate, implFunctionName, implSpecsOf, lookupInheritedDefault, ownerThroughTrait, resolveAssociated, satisfiesExactEq, secondTextOr, substTraitArgs, templateCall, traitArguments, traitFnName, traitFnOf, traitOwner };
 
 fn proofOf(st: &St, p: Int) -> AstProof ~ {
     node = nodeIn(&st.nodes, p);
@@ -759,6 +759,31 @@ fn proofTupleIndex(st: St, targetProof: Int, index: Int) -> St ~ {
     return St { ty: t, ..st };
 };
 
+struct SuperArgsOut { pub st: St, pub ok: Bool, pub args: List<Int> };
+
+fn traitSuperArgsFor(st: St, cur: &String, curArgs: &List<Int>, target: &String, depth: Int) -> SuperArgsOut ~ {
+    if depth <= 0 || size(&cur.bytes) = 0 { return SuperArgsOut { st: st, ok: false, args: [] }; };
+    if cur = target { return SuperArgsOut { st: st, ok: true, args: clone(*curArgs) }; };
+    tparams = HashMap::lookup(&st.traitParams, cur, []);
+    for sup in HashMap::lookup(&st.traitSupers, cur, []) {
+        st = argListOf(st, sup.argsNode);
+        rawSupArgs = clone(st.te.types);
+        nextArgs = [];
+        for sa in &rawSupArgs {
+            if size(curArgs) > 0 {
+                st = substTraitArgs(st, &tparams, curArgs, sa);
+                nextArgs.push(st.ty);
+            } else {
+                nextArgs.push(sa);
+            };
+        };
+        res = traitSuperArgsFor(st, &sup.name, &nextArgs, target, depth - 1);
+        st = res.st;
+        if res.ok { return SuperArgsOut { st: st, ok: true, args: res.args }; };
+    };
+    return SuperArgsOut { st: st, ok: false, args: [] };
+};
+
 // A call of a function of the program by name in a proof (ordinaryCall and ghostTarget)
 fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~ {
     st = inferProofs(st, args);
@@ -793,6 +818,50 @@ fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~
                     relNode = st.nid;
                     st = simpleTy(st, 2);
                     return St { nid: relNode, ..st };
+                };
+            };
+            if st.inTrait && size(&argTys) > 0 {
+                let emptyCurArgs: List<Int> = [];
+                curTr = clone(st.currentTrait);
+                supRes = traitSuperArgsFor(st, &curTr, &emptyCurArgs, &path, 16);
+                st = supRes.st;
+                if supRes.ok {
+                    st = zonk(st, nth(&argTys, 0));
+                    sx = tyAt(&st, unrefOf(&st, st.ty));
+                    if sx.kind = 4 && sx.name = "Self" {
+                        found = 0 - 1;
+                        for f in &fns {
+                            if found < 0 && traitFnName(&st, f) = function { found = f; };
+                        };
+                        if found >= 0 {
+                            tf = traitFnOf(&st, found);
+                            st = fnSigOf(st, tf.ps, tf.sig);
+                            if st.status != 0 { return st; };
+                            fs = clone(st.fnSig);
+                            if size(&fs.ptys) != size(&argTys) {
+                                return typeError(st, catStrings(catStrings(clone(name), " takes "), catStrings(intText(size(&fs.ptys)), catStrings(" arguments, got ", intText(size(&argTys))))));
+                            };
+                            superParams = if path != st.currentTrait && size(&supRes.args) > 0 { HashMap::lookup(&st.traitParams, &path, []) } else { [] };
+                            for ai in 0..size(&argTys) {
+                                rawWant = get(&fs.ptys, ai);
+                                if size(&superParams) > 0 {
+                                    st = substTraitArgs(st, &superParams, &supRes.args, rawWant);
+                                    rawWant = st.ty;
+                                };
+                                want = if ai = 0 { unrefOf(&st, rawWant) } else { rawWant };
+                                got = if ai = 0 { unrefOf(&st, get(&argTys, ai)) } else { get(&argTys, ai) };
+                                st = expect(st, catStrings(catStrings("argument ", intText(ai + 1)), catStrings(" of ", clone(name))), want, got);
+                                if st.status != 0 { return st; };
+                            };
+                            rty = fs.rty;
+                            if size(&superParams) > 0 {
+                                st = substTraitArgs(st, &superParams, &supRes.args, rty);
+                                rty = st.ty;
+                            };
+                            st = emitFApp(st, funct, &argNodes);
+                            return St { ty: rty, ..st };
+                        };
+                    };
                 };
             };
             st = ownerThroughTrait(st, &path, &fns, &function, &argTys);
