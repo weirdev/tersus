@@ -1,4 +1,4 @@
-import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropKindsIn, dropRangeSymbol, dropSymbol, lookupFnRegionKinds, fieldsLayout, internalFunctionSymbol, hasDropHelper, hasInt, isDerefAddrDeclName, isSeqDeclName, isRegAggregate, isRegLayout, layoutIn, layoutOf, needsDropWith, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
+import mir::emit::types { Ctx, Storage, cloneFieldKindsIn, cloneImplKindsIn, cloneImplName, cloneKindsIn, cloneSymbol, cloneTakesPtr, containsName, dropKindsIn, dropRangeSymbol, dropSymbol, functionSymbolIn, lookupFnRegionKinds, fieldsLayout, helperLinkage, hasDropHelper, hasInt, isDerefAddrDeclName, isSeqDeclName, isRegAggregate, isRegLayout, layoutIn, layoutOf, needsDropWith, needsDropIn, printSymbol, printVariantLabel, regAggregateText, regAggregateTextOf, structuralCloneCopiesBoxedOwner };
 import mir::support::support { noStrings, showInt, canonical, variantsOf, isEnum, sizedArray, isAggregate, declaredName, roundUp, simpleLayout, lookupDecl };
 import data::codec::codec { Type, wordKindSigned, wordKindBits };
 import mir::reader::reader { Field, Variant, TypeDecl, Program, ProgramDropTable, dropOf, computeProgramDropTable, isDropFnElidedIn, typeDeclDefId };
@@ -26,11 +26,11 @@ fn emitCloneImplCall(cx: &Ctx, t: &Type, implName: &String, to: &String, from: &
             argText = clone(rt).then(" ").then(av);
         };
         rv = clone(tag).then("v");
-        out.push("    ".then(rv).then(" = call ").then(rt).then(" ").then(internalFunctionSymbol(&cx.symbolPrefix, implName)).then("(").then(argText).then(extraArgs).then(")"));
+        out.push("    ".then(rv).then(" = call ").then(rt).then(" ").then(functionSymbolIn(cx, implName)).then("(").then(argText).then(extraArgs).then(")"));
         out.push("    store ".then(rt).then(" ").then(rv).then(", ptr ").then(to));
         return out;
     };
-    out.push("    call void ".then(internalFunctionSymbol(&cx.symbolPrefix, implName)).then("(ptr ").then(to).then(", ptr ").then(from).then(extraArgs).then(")"));
+    out.push("    call void ".then(functionSymbolIn(cx, implName)).then("(ptr ").then(to).then(", ptr ").then(from).then(extraArgs).then(")"));
     return out;
 };
 
@@ -98,14 +98,22 @@ fn dropFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int,
     return out;
 };
 
+fn finishHelperFn(internalize: Bool, sig: &String, body: &List<String>) -> List<String> ~ {
+    out = noStrings();
+    if !internalize { out.push("; @tersus-fn declare ".then(sig)); };
+    out.push("define ".then(sig).then(" {"));
+    for l in body { out.push(clone(l)); };
+    out.push("}");
+    if !internalize { out.push("; @tersus-fn-end"); };
+    return out;
+};
+
 // The function that frees what a value of the type owns: the drop of the type first when it has one, then what its fields
 // or its elements own. It is called only on a value that is whole: the ownership pass drops nothing that was moved out
-fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
+fn dropFunctionBodyLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
     out = noStrings();
-    kinds = dropKindsIn(cx, t);
-    out.push("define internal void ".then(dropSymbol(symPrefix, types, t)).then("(ptr %slot").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
     out.push("entry:");
     arr = sizedArray(t);
     if t is Type::TBoxedClosure {
@@ -126,7 +134,7 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
         out.push("    br label %done");
         out.push("done:");
         out.push("    ret void");
-        out.push("}"); return out;
+        return out;
     };
     if arr.ok {
         step = layoutIn(cx, &arr.elem).size;
@@ -144,7 +152,6 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
         out.push("    br label %ahead");
         out.push("done:");
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     if t is Type::TTuple {
@@ -153,7 +160,6 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
         for i in 0..size(&es) { fields.push(Field { name: showInt(i), ty: clone(get(&es, i)) }); };
         for l in dropFieldLines(cx, 0, &fields, 0, 0) { out.push(clone(l)); };
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     n = declaredName(types, t);
@@ -177,9 +183,9 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
         if isAggregate(t) && isRegLayout(&dl) && !dropParamIsPtr(p, &dropFn) {
             rt = regAggregateText(cx, t);
             out.push("    %dv = load ".then(rt).then(", ptr %slot"));
-            out.push("    %dr = call i64 ".then(internalFunctionSymbol(symPrefix, dropFn)).then("(").then(rt).then(" %dv").then(dfExtra).then(")"));
+            out.push("    %dr = call i64 ".then(functionSymbolIn(cx, dropFn)).then("(").then(rt).then(" %dv").then(dfExtra).then(")"));
         } else {
-            out.push("    %dr = call i64 ".then(internalFunctionSymbol(symPrefix, dropFn)).then("(ptr %slot").then(dfExtra).then(")"));
+            out.push("    %dr = call i64 ".then(functionSymbolIn(cx, dropFn)).then("(ptr %slot").then(dfExtra).then(")"));
         };
     };
     if isEnumKind {
@@ -202,7 +208,6 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
         };
         out.push("done:");
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     if size(&variants) > 0 {
@@ -210,34 +215,40 @@ fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) ->
         for l in dropFieldLines(cx, 0, &v0.fields, start, selfRegCount) { out.push(clone(l)); };
     };
     out.push("    ret void");
-    out.push("}");
     return out;
+};
+
+fn dropFunctionLines(cx: &Ctx, p: &Program, tbl: &ProgramDropTable, t: &Type) -> List<String> ~ {
+    body = dropFunctionBodyLines(cx, p, tbl, t);
+    if size(&body) = 0 { return noStrings(); };
+    kinds = dropKindsIn(cx, t);
+    sig = helperLinkage(cx.internalizeExports).then(" void ").then(dropSymbol(&cx.symbolPrefix, &cx.types, t)).then("(ptr %slot").then(dropRegParamDecl(&kinds)).then(") nounwind");
+    return finishHelperFn(cx.internalizeExports, &sig, &body);
 };
 
 // The function that frees what each of a run of values of the type owns (Addr::dropRange)
 fn dropRangeFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     symPrefix = &cx.symbolPrefix;
     types = &cx.types;
-    out = noStrings();
+    body = noStrings();
     step = layoutIn(cx, t).size;
     kinds = dropKindsIn(cx, t);
-    out.push("define internal void ".then(dropRangeSymbol(symPrefix, types, t)).then("(ptr %basep, i64 %count").then(dropRegParamDecl(&kinds)).then(") nounwind {"));
-    out.push("entry:");
-    out.push("    br label %rhead");
-    out.push("rhead:");
-    out.push("    %ri = phi i64 [0, %entry], [%rnext, %rbody]");
-    out.push("    %rcond = icmp eq i64 %ri, %count");
-    out.push("    br i1 %rcond, label %done, label %rbody");
-    out.push("rbody:");
-    out.push("    %roff = mul i64 %ri, ".then(showInt(step)));
-    out.push("    %rp = getelementptr i8, ptr %basep, i64 %roff");
-    out.push("    call void ".then(dropSymbol(symPrefix, types, t)).then("(ptr %rp").then(dropRegSliceArgs(0, size(&kinds))).then(")"));
-    out.push("    %rnext = add i64 %ri, 1");
-    out.push("    br label %rhead");
-    out.push("done:");
-    out.push("    ret void");
-    out.push("}");
-    return out;
+    sig = helperLinkage(cx.internalizeExports).then(" void ").then(dropRangeSymbol(symPrefix, types, t)).then("(ptr %basep, i64 %count").then(dropRegParamDecl(&kinds)).then(") nounwind");
+    body.push("entry:");
+    body.push("    br label %rhead");
+    body.push("rhead:");
+    body.push("    %ri = phi i64 [0, %entry], [%rnext, %rbody]");
+    body.push("    %rcond = icmp eq i64 %ri, %count");
+    body.push("    br i1 %rcond, label %done, label %rbody");
+    body.push("rbody:");
+    body.push("    %roff = mul i64 %ri, ".then(showInt(step)));
+    body.push("    %rp = getelementptr i8, ptr %basep, i64 %roff");
+    body.push("    call void ".then(dropSymbol(symPrefix, types, t)).then("(ptr %rp").then(dropRegSliceArgs(0, size(&kinds))).then(")"));
+    body.push("    %rnext = add i64 %ri, 1");
+    body.push("    br label %rhead");
+    body.push("done:");
+    body.push("    ret void");
+    return finishHelperFn(cx.internalizeExports, &sig, &body);
 };
 
 // A drop function for every type that owns something to free, and the run function of each
@@ -347,12 +358,25 @@ fn cloneFieldLines(cx: &Ctx, variantIndex: Int, fields: &List<Field>, start: Int
 // `Clone` impl to call (a copy of a type that has one is that impl): the words of the value, and then what
 // its fields or its elements hold, as a deep copy is made. A value that is not there (0)
 // is copied as it is.
-fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+fn cloneFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     types = &cx.types;
     out = noStrings();
-    ckinds = cloneKindsIn(cx, t);
-    out.push("define internal void ".then(cloneSymbol(&cx.symbolPrefix, types, t)).then("(ptr noalias writeonly %to, ptr readonly %from").then(dropRegParamDecl(&ckinds)).then(") nounwind {"));
     out.push("entry:");
+    if t is Type::TNamed {
+        n0 = declaredName(types, t);
+        if n0.ok && (isSeqDeclName(&cx.storage, &n0.text) || isDerefAddrDeclName(types, &cx.storage, &n0.text)) {
+            selfImpl = cloneImplName(cx, t);
+            if selfImpl.ok {
+                implKinds = cloneImplKindsIn(cx, &selfImpl.text);
+                if size(implKinds) > 0 {
+                    sExtra = dropRegSliceArgs(0, size(implKinds));
+                    for cl in emitCloneImplCall(cx, t, &selfImpl.text, "%to", "%from", "%cs", &sExtra) { out.push(clone(cl)); };
+                    out.push("    ret void");
+                    return out;
+                };
+            };
+        };
+    };
     arr = sizedArray(t);
     deepArray = arr.ok && needsDropIn(cx, arr.elem);
     bytes = layoutIn(cx, t).size;
@@ -383,7 +407,6 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
             out.push("done:");
         };
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     if t is Type::TTuple {
@@ -392,13 +415,11 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         for i in 0..size(&es) { fields.push(Field { name: showInt(i), ty: clone(get(&es, i)) }); };
         for l in cloneFieldLines(cx, 0, &fields, 0, 0) { out.push(clone(l)); };
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     n = declaredName(types, t);
     if !n.ok {
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     variants = variantsOf(types, n.text);
@@ -493,7 +514,6 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                 out.push("done:");
             };
             out.push("    ret void");
-            out.push("}");
             return out;
         };
     };
@@ -517,15 +537,20 @@ fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         };
         out.push("done:");
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     if size(variants) > 0 {
         for l in cloneFieldLines(cx, 0, get(variants, 0).fields, start, 0) { out.push(clone(l)); };
     };
     out.push("    ret void");
-    out.push("}");
     return out;
+};
+
+fn cloneFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+    ckinds = cloneKindsIn(cx, t);
+    sig = helperLinkage(cx.internalizeExports).then(" void ").then(cloneSymbol(&cx.symbolPrefix, &cx.types, t)).then("(ptr noalias writeonly %to, ptr readonly %from").then(dropRegParamDecl(&ckinds)).then(") nounwind");
+    body = cloneFunctionBodyLines(cx, t);
+    return finishHelperFn(cx.internalizeExports, &sig, &body);
 };
 
 // A copy function for every type that is a value held inline, for a copy of one that has no `Clone` impl to call
@@ -768,32 +793,27 @@ fn printDecimal128Lines(signed: Bool) -> List<String> ~ {
 };
 
 // The function that prints a value of the type
-fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+fn printFunctionBodyLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     types = &cx.types;
     symPrefix = &cx.symbolPrefix;
     st = &cx.storage;
     out = noStrings();
-    out.push("define internal void ".then(printSymbol(symPrefix, types, t)).then("(i64 %w) nounwind {"));
     out.push("entry:");
     if t is Type::TInt || t is Type::TAddr {
         for l in printDecimalLines(true) { out.push(clone(l)); };
-        out.push("}");
         return out;
     };
     if t is Type::TWord {
         wk = (t as Type::TWord).kind;
         if wordKindBits(wk) = 128 {
             for l in printDecimal128Lines(wordKindSigned(wk)) { out.push(clone(l)); };
-            out.push("}");
             return out;
         };
         for l in printDecimalLines(wordKindSigned(wk)) { out.push(clone(l)); };
-        out.push("}");
         return out;
     };
     if t is Type::TByte {
         for l in printDecimalLines(false) { out.push(clone(l)); };
-        out.push("}");
         return out;
     };
     if t is Type::TBool {
@@ -807,7 +827,6 @@ fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         out.push("    br label %bend");
         out.push("bend:");
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     if t is Type::TFn || t is Type::TBoxedClosure {
@@ -815,7 +834,6 @@ fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         if t is Type::TBoxedClosure { text = "<boxed closure>"; };
         for l in printTextLines("u", text) { out.push(clone(l)); };
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     arr = sizedArray(t);
@@ -824,7 +842,6 @@ fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         out.push("    %count = add i64 ".then(showInt(arr.length)).then(", 0"));
         for l in printElementsLines(cx, "a", arr.elem) { out.push(clone(l)); };
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     if t is Type::TTuple {
@@ -849,13 +866,11 @@ fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
         };
         for l in printTextLines("tc", ")") { out.push(clone(l)); };
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     n = declaredName(types, t);
     if !n.ok {
         out.push("    ret void");
-        out.push("}");
         return out;
     };
     variants = variantsOf(types, n.text);
@@ -890,7 +905,6 @@ fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                 for l in printCallLines(symPrefix, types, "eheld", elem) { out.push(clone(l)); };
             };
             out.push("    ret void");
-            out.push("}");
             return out;
         };
     };
@@ -920,7 +934,7 @@ fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
                 };
                 for l2 in printTextLines("f".then(showInt(j)).then(".").then(showInt(i)), clone(f.name).then(": ")) { out.push(clone(l2)); };
                 tag = "x".then(showInt(j)).then(".").then(showInt(i));
-                out.push("    %".then(tag).then("p = getelementptr i8, ptr %slot, i64 ").then(showInt(start + offset)));
+                out.push("    %".then(tag).then("p = getelementptr i8, ptr %slot, i64 ").then(showInt(offset + start)));
                 for l2 in printCallLines(symPrefix, types, tag, f.ty) { out.push(clone(l2)); };
                 offset = offset + l.size;
                 i = i + 1;
@@ -932,8 +946,13 @@ fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
     };
     if enumKind { out.push("done:"); };
     out.push("    ret void");
-    out.push("}");
     return out;
+};
+
+fn printFunctionLines(cx: &Ctx, t: &Type) -> List<String> ~ {
+    sig = helperLinkage(cx.internalizeExports).then(" void ").then(printSymbol(&cx.symbolPrefix, &cx.types, t)).then("(i64 %w) nounwind");
+    body = printFunctionBodyLines(cx, t);
+    return finishHelperFn(cx.internalizeExports, &sig, &body);
 };
 
 // A print function for every type the program holds a value of

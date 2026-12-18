@@ -29,7 +29,7 @@ import data::defs::defs { DefEntry, defIsGhost, defBaseName, printDefs };
 // data; earlier this file's copy of the reader ordered that table differently and used its own numbers 35 to 42,
 // 48 (for `uninitEmpty`) and 42 (for `blockCast`), which are 46 to 53, 35 and 53 in the shared table.
 
-import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, ProgramMeta, ghostProgramAt, readLines };
+import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, ProgramMeta, derefAddrInner, ghostProgramAt, readLines };
 import mir::writer::writer { printProgramAsRead, printDecl, printMeta, printFunction, parCreateMemfd, parReadFd, parWaitPid, lptFnOrder };
 
 
@@ -328,43 +328,30 @@ fn eraseTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet
     return r;
 };
 
-fn unwrapTupleProjectionType(types: &List<TypeDecl>, tupleTy: &Type) -> Type ~ {
+fn unwrapTupleProjectionType(p: &Program, tupleTy: &Type) -> Type ~ {
     ty = clone(tupleTy);
     steps = 0;
     while steps < 16 [{ affirm steps >= 0; }] ~ {
         steps = steps + 1;
         if ty is Type::TRef { ty = Box::unbox((ty as Type::TRef).inner); }
         else if ty is Type::TMutRef { ty = Box::unbox((ty as Type::TMutRef).inner); }
-        else if ty is Type::TNamed {
-            nt = ty as Type::TNamed;
-            fullName = namedTypeName(&nt.base, &nt.args);
-            di = lookupDecl(types, &fullName);
-            unwrapped = false;
-            if di >= 0 && di < size(types) {
-                d = get(types, di);
-                if d is TypeDecl::DStruct {
-                    fs = (d as TypeDecl::DStruct).fields;
-                    if size(&fs) = 2 && get(&fs, 0).name = "addr" && get(&fs, 1).name = "blk" && get(&fs, 0).ty is Type::TAddr {
-                        ty = clone(Box::unbox((get(&fs, 0).ty as Type::TAddr).inner));
-                        unwrapped = true;
-                    };
-                };
-            };
-            if !unwrapped { return ty; };
-        }
-        else { return ty; };
+        else {
+            da = derefAddrInner(p, &ty);
+            if da.out is Option::Some { ty = (da.out as Option::Some).value; }
+            else { return ty; };
+        };
     };
     return ty;
 };
 
-fn remapTupleIndex(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, tupleTy: &Type, index: Int) -> Int ~ {
-    ty = unwrapTupleProjectionType(types, tupleTy);
+fn remapTupleIndex(p: &Program, ghostStructs: &HashSet<String>, tupleTy: &Type, index: Int) -> Int ~ {
+    ty = unwrapTupleProjectionType(p, tupleTy);
     if !(ty is Type::TTuple) || index <= 0 { return index; };
     es = (ty as Type::TTuple).elems;
     kept = 0;
     lim = if index < size(&es) { index } else { size(&es) };
     for i in 0..lim {
-        if !isGhostTypeIn(defs, meta, ghostStructs, get(&es, i), 0) { kept = kept + 1; };
+        if !isGhostTypeIn(&p.defs, &p.meta, ghostStructs, get(&es, i), 0) { kept = kept + 1; };
     };
     return kept;
 };
@@ -381,14 +368,15 @@ fn unErasedOperandType(f: &Function, locals: &HashMap<Int, LocalInfo>, o: &Opera
     return Type::TInt;
 };
 
-fn refTargetIsGhost(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, rootTy: &Type, steps: &List<RefStep>) -> Bool ~ {
+fn refTargetIsGhost(p: &Program, ghostStructs: &HashSet<String>, rootTy: &Type, steps: &List<RefStep>) -> Bool ~ {
+    types = &p.types;
     ty = clone(rootTy);
     for s in steps {
         if ty is Type::TRef { ty = Box::unbox((ty as Type::TRef).inner); };
         if ty is Type::TMutRef { ty = Box::unbox((ty as Type::TMutRef).inner); };
         if s is RefStep::TupleIndex {
             idx = (s as RefStep::TupleIndex).index;
-            cur = unwrapTupleProjectionType(types, &ty);
+            cur = unwrapTupleProjectionType(p, &ty);
             if cur is Type::TTuple {
                 es = (cur as Type::TTuple).elems;
                 if idx >= 0 && idx < size(&es) { ty = clone(get(&es, idx)); } else { ty = Type::TInt; };
@@ -425,17 +413,18 @@ fn refTargetIsGhost(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &Ha
                 } else { ty = Type::TInt; };
             } else { ty = Type::TInt; };
         };
-        if isGhostTypeIn(defs, meta, ghostStructs, &ty, 0) { return true; };
+        if isGhostTypeIn(&p.defs, &p.meta, ghostStructs, &ty, 0) { return true; };
     };
-    return isGhostTypeIn(defs, meta, ghostStructs, &ty, 0);
+    return isGhostTypeIn(&p.defs, &p.meta, ghostStructs, &ty, 0);
 };
 
-fn eraseRefSteps(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, rootTy: &Type, steps: &List<RefStep>) -> List<RefStep> ~ {
+fn eraseRefSteps(p: &Program, ghostStructs: &HashSet<String>, rootTy: &Type, steps: &List<RefStep>) -> List<RefStep> ~ {
     hasTupleIdx = false;
     for si in 0..size(steps) {
         if (*(&get(*steps, si))) is RefStep::TupleIndex { hasTupleIdx = true; };
     };
     if !hasTupleIdx { return clone(steps); };
+    types = &p.types;
     ty = clone(rootTy);
     out = [];
     for si in 0..size(steps) {
@@ -444,9 +433,9 @@ fn eraseRefSteps(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashS
         if ty is Type::TMutRef { ty = Box::unbox((ty as Type::TMutRef).inner); };
         if (*s) is RefStep::TupleIndex {
             idx = ((*s) as RefStep::TupleIndex).index;
-            newIdx = remapTupleIndex(defs, meta, ghostStructs, types, &ty, idx);
+            newIdx = remapTupleIndex(p, ghostStructs, &ty, idx);
             out.push(RefStep::TupleIndex { index: newIdx });
-            cur = unwrapTupleProjectionType(types, &ty);
+            cur = unwrapTupleProjectionType(p, &ty);
             if cur is Type::TTuple {
                 es = (cur as Type::TTuple).elems;
                 if idx >= 0 && idx < size(&es) { ty = clone(*(&get(es, idx))); } else { ty = Type::TInt; };
@@ -635,7 +624,7 @@ fn runtimeOperands(locals: &HashMap<Int, LocalInfo>, os: &List<Operand>) -> List
     return out;
 };
 
-fn eraseRvalue(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
+fn eraseRvalue(p: &Program, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
     if rv is Rvalue::ListOp {
         lo = rv as Rvalue::ListOp;
         if lo.op is MirIntrinsic::BlockRetire { return Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } }; };
@@ -648,12 +637,12 @@ fn eraseRvalue(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet
     if rv is Rvalue::TupleIndex {
         ti = rv as Rvalue::TupleIndex;
         oty = unErasedOperandType(f, locals, &ti.o);
-        return Rvalue::TupleIndex { o: clone(ti.o), index: remapTupleIndex(defs, meta, ghostStructs, types, &oty, ti.index) };
+        return Rvalue::TupleIndex { o: clone(ti.o), index: remapTupleIndex(p, ghostStructs, &oty, ti.index) };
     };
     if rv is Rvalue::TakeTupleIndex {
         tti = rv as Rvalue::TakeTupleIndex;
         lty = unErasedLocalType(f, locals, tti.local);
-        return Rvalue::TakeTupleIndex { local: tti.local, index: remapTupleIndex(defs, meta, ghostStructs, types, &lty, tti.index) };
+        return Rvalue::TakeTupleIndex { local: tti.local, index: remapTupleIndex(p, ghostStructs, &lty, tti.index) };
     };
     if rv is Rvalue::Borrow {
         b = rv as Rvalue::Borrow;
@@ -663,7 +652,7 @@ fn eraseRvalue(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet
         };
         if !hasTup { return clone(rv); };
         lty = unErasedLocalType(f, locals, b.root);
-        return Rvalue::Borrow { root: b.root, steps: eraseRefSteps(defs, meta, ghostStructs, types, &lty, &b.steps), mutable: b.mutable };
+        return Rvalue::Borrow { root: b.root, steps: eraseRefSteps(p, ghostStructs, &lty, &b.steps), mutable: b.mutable };
     };
     if rv is Rvalue::MakeData {
         md = rv as Rvalue::MakeData;
@@ -685,7 +674,7 @@ fn eraseRvalue(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet
     return clone(rv);
 };
 
-fn eraseStatement(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Statement> ~ {
+fn eraseStatement(p: &Program, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Statement> ~ {
     out = [];
     if st is Statement::Assign {
         a = st as Statement::Assign;
@@ -701,14 +690,14 @@ fn eraseStatement(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &Hash
             };
             if !handled { out.push(Statement::Assign { local: 0, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } }); };
         } else if !isGhostLocal(locals, l) {
-            out.push(Statement::Assign { local: l, rv: eraseRvalue(defs, meta, ghostStructs, types, f, locals, &a.rv) });
+            out.push(Statement::Assign { local: l, rv: eraseRvalue(p, ghostStructs, f, locals, &a.rv) });
         };
         return out;
     };
     if st is Statement::Peek {
         pk = st as Statement::Peek;
         if !isGhostLocal(locals, pk.local) {
-            out.push(Statement::Peek { local: pk.local, rv: eraseRvalue(defs, meta, ghostStructs, types, f, locals, &pk.rv) });
+            out.push(Statement::Peek { local: pk.local, rv: eraseRvalue(p, ghostStructs, f, locals, &pk.rv) });
         };
         return out;
     };
@@ -720,11 +709,11 @@ fn eraseStatement(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &Hash
         ar = st as Statement::AssignRef;
         if !isGhostLocal(locals, ar.local) {
             lty = unErasedLocalType(f, locals, ar.local);
-            if !refTargetIsGhost(defs, meta, ghostStructs, types, &lty, &ar.steps) {
+            if !refTargetIsGhost(p, ghostStructs, &lty, &ar.steps) {
                 out.push(Statement::AssignRef {
                     local: ar.local,
-                    steps: eraseRefSteps(defs, meta, ghostStructs, types, &lty, &ar.steps),
-                    rv: eraseRvalue(defs, meta, ghostStructs, types, f, locals, &ar.rv)
+                    steps: eraseRefSteps(p, ghostStructs, &lty, &ar.steps),
+                    rv: eraseRvalue(p, ghostStructs, f, locals, &ar.rv)
                 });
             };
         };
@@ -882,7 +871,10 @@ fn ghostCallRegionHints(allFns: &List<Function>, f: &Function, locals: &HashMap<
     return hints;
 };
 
-fn eraseFunction(allFns: &List<Function>, defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
+fn eraseFunction(p: &Program, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
+    allFns = &p.functions;
+    defs = &p.defs;
+    meta = &p.meta;
     // A new local for each operation or call that gives a permission to a ghost local: it gives 0 there instead
     firstFree = 1;
     for d in f.locals {
@@ -953,7 +945,7 @@ fn eraseFunction(allFns: &List<Function>, defs: &List<DefEntry>, meta: &ProgramM
     for b in blocks1 {
         stmts = [];
         for st in b.stmts {
-            for es in eraseStatement(defs, meta, ghostStructs, types, f, locals, st) { stmts.push(clone(es)); };
+            for es in eraseStatement(p, ghostStructs, f, locals, st) { stmts.push(clone(es)); };
         };
         term = clone(b.term);
         if b.term is Terminator::Call {
@@ -1019,71 +1011,206 @@ fn eraseDecls(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>)
 };
 
 // ---- Uninit<T> is a T (withoutUninit) ----
+// Structured type-name parser/transformer/renderer for normalizing `Uninit<T>` -> `T`
+// and `Block<T, @r>` -> `Block<T>` in monomorphized type/constructor instance names.
 
-fn isIdentByte(c: Int) -> Bool [{ }] [{ }] {
-    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 36;
+enum TypeExpr {
+    Atom { text: String },
+    App { base: String, args: List<TypeExpr> },
+    Tuple { elems: List<TypeExpr>, trailingComma: Bool },
+    Variant { owner: Box<TypeExpr>, variant: String },
+    Ref { isMut: Bool, inner: Box<TypeExpr> },
+    Fn { params: List<TypeExpr>, ret: Box<TypeExpr> },
 };
 
-fn stripOneUninit(cur: &String) -> String ~ {
-    n = size(cur.bytes);
-    i = 0;
-    while i + 7 <= n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        atWordStart = i = 0 || !isIdentByte(toInt(get(cur.bytes, i - 1)));
-        if atWordStart && cur.slice(i, i + 7) = "Uninit<" {
-            depth = 1;
-            j = i + 7;
-            while j < n && depth > 0 [{ affirm j >= 0; affirm j <= n; }] shrinks n - j {
-                c = toInt(get(cur.bytes, j));
-                if c = 60 { depth = depth + 1; };
-                if c = 62 && !(j > 0 && toInt(get(cur.bytes, j - 1)) = 45) { depth = depth - 1; };
-                j = j + 1;
-            };
-            if depth = 0 && j > i + 7 && j <= n {
-                return cur.slice(0, i).concat(cur.slice(i + 7, j - 1)).concat(cur.slice(j, n));
-            };
-        };
+impl Clone for TypeExpr { };
+
+struct ParsedTypeExpr { pub ok: Bool, pub expr: TypeExpr, pub pos: Int };
+
+fn skipSpaces(s: &String, pos: Int) -> Int [{ }] [{ affirm return >= 0; affirm return <= size(s.bytes); }] {
+    n = size(s.bytes);
+    if pos < 0 { return 0; };
+    if pos >= n { return n; };
+    i = pos;
+    while i < n && toInt(get(s.bytes, i)) = 32 [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
         i = i + 1;
     };
-    return clone(cur);
+    return i;
 };
 
-fn stripOneBlockRegion(cur: &String) -> String ~ {
-    n = size(cur.bytes);
-    i = 0;
-    while i + 6 <= n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if cur.slice(i, i + 6) = "Block<" {
-            depth = 1;
-            commaAt = 0 - 1;
-            j = i + 6;
-            while j < n && depth > 0 [{ affirm j >= i + 6; affirm j <= n; }] shrinks n - j {
-                c = toInt(get(cur.bytes, j));
-                if c = 60 { depth = depth + 1; }
-                else if c = 62 { depth = depth - 1; }
-                else if c = 44 && depth = 1 && commaAt < 0 { commaAt = j; };
-                j = j + 1;
+fn parseTypeExprList(s: &String, pos0: Int, closeByte: Int) -> ParsedTypeExpr ~ {
+    n = size(s.bytes);
+    p = skipSpaces(s, pos0);
+    elems = [];
+    trailing = false;
+    if p < n && toInt(get(s.bytes, p)) = closeByte {
+        return ParsedTypeExpr { ok: true, expr: TypeExpr::Tuple { elems: elems, trailingComma: false }, pos: p + 1 };
+    };
+    more = true;
+    while more ~ {
+        item = parseTypeExprAt(s, p);
+        if !item.ok { return item; };
+        elems.push(item.expr);
+        p = skipSpaces(s, item.pos);
+        if p < n && toInt(get(s.bytes, p)) = 44 {
+            p = skipSpaces(s, p + 1);
+            if p < n && toInt(get(s.bytes, p)) = closeByte {
+                trailing = true;
+                p = p + 1;
+                more = false;
             };
-            if depth = 0 && commaAt > i + 6 && commaAt < j - 1 {
-                return cur.slice(0, commaAt).concat(cur.slice(j - 1, n));
+        } else if p < n && toInt(get(s.bytes, p)) = closeByte {
+            p = p + 1;
+            more = false;
+        } else {
+            return ParsedTypeExpr { ok: false, expr: TypeExpr::Atom { text: "" }, pos: p };
+        };
+    };
+    return ParsedTypeExpr { ok: true, expr: TypeExpr::Tuple { elems: elems, trailingComma: trailing }, pos: p };
+};
+
+fn parseTypeExprAt(s: &String, pos0: Int) -> ParsedTypeExpr ~ {
+    n = size(s.bytes);
+    p = skipSpaces(s, pos0);
+    if p >= n { return ParsedTypeExpr { ok: false, expr: TypeExpr::Atom { text: "" }, pos: p }; };
+    c = toInt(get(s.bytes, p));
+    if c = 38 {
+        if p + 5 <= n && s.slice(p, p + 5) = "&mut " {
+            inner = parseTypeExprAt(s, p + 5);
+            if !inner.ok { return inner; };
+            return ParsedTypeExpr { ok: true, expr: TypeExpr::Ref { isMut: true, inner: Box::new(inner.expr) }, pos: inner.pos };
+        };
+        inner = parseTypeExprAt(s, p + 1);
+        if !inner.ok { return inner; };
+        return ParsedTypeExpr { ok: true, expr: TypeExpr::Ref { isMut: false, inner: Box::new(inner.expr) }, pos: inner.pos };
+    };
+    if c = 40 {
+        return parseTypeExprList(s, p + 1, 41);
+    };
+    if p + 3 <= n && s.slice(p, p + 3) = "fn(" {
+        ps = parseTypeExprList(s, p + 3, 41);
+        if !ps.ok { return ps; };
+        p2 = skipSpaces(s, ps.pos);
+        if p2 + 2 > n || s.slice(p2, p2 + 2) != "->" {
+            return ParsedTypeExpr { ok: false, expr: TypeExpr::Atom { text: "" }, pos: p2 };
+        };
+        rt = parseTypeExprAt(s, p2 + 2);
+        if !rt.ok { return rt; };
+        params = if ps.expr is TypeExpr::Tuple { (ps.expr as TypeExpr::Tuple).elems } else { [] };
+        return ParsedTypeExpr { ok: true, expr: TypeExpr::Fn { params: params, ret: Box::new(rt.expr) }, pos: rt.pos };
+    };
+    start = p;
+    scanning = true;
+    while scanning && p < n [{ affirm p >= start; affirm p <= n; }] ~ {
+        ch = toInt(get(s.bytes, p));
+        if ch = 60 || ch = 62 || ch = 44 || ch = 41 || (ch = 58 && p + 1 < n && toInt(get(s.bytes, p + 1)) = 58) {
+            scanning = false;
+        } else {
+            p = p + 1;
+        };
+    };
+    base = s.slice(start, p);
+    cur = TypeExpr::Atom { text: clone(base) };
+    if p < n && toInt(get(s.bytes, p)) = 60 {
+        al = parseTypeExprList(s, p + 1, 62);
+        if !al.ok { return al; };
+        args = if al.expr is TypeExpr::Tuple { (al.expr as TypeExpr::Tuple).elems } else { [] };
+        cur = TypeExpr::App { base: base, args: args };
+        p = al.pos;
+    };
+    if p < 0 || p > n {
+        return ParsedTypeExpr { ok: false, expr: TypeExpr::Atom { text: "" }, pos: 0 };
+    };
+    while p + 1 < n && toInt(get(s.bytes, p)) = 58 && toInt(get(s.bytes, p + 1)) = 58 [{ affirm p >= 0; affirm p <= n; }] ~ {
+        p = p + 2;
+        vStart = p;
+        vScan = true;
+        while vScan && p < n [{ affirm p >= vStart; affirm p <= n; }] ~ {
+            ch = toInt(get(s.bytes, p));
+            if ch = 60 || ch = 62 || ch = 44 || ch = 41 || (ch = 58 && p + 1 < n && toInt(get(s.bytes, p + 1)) = 58) {
+                vScan = false;
+            } else {
+                p = p + 1;
             };
         };
-        i = i + 1;
+        vName = s.slice(vStart, p);
+        cur = TypeExpr::Variant { owner: Box::new(cur), variant: vName };
     };
-    return clone(cur);
+    return ParsedTypeExpr { ok: true, expr: cur, pos: p };
+};
+
+fn eraseTypeExpr(e: &TypeExpr) -> TypeExpr ~ {
+    match clone(e) {
+        TypeExpr::Atom { text: text } => { return TypeExpr::Atom { text: text }; },
+        TypeExpr::Ref { isMut: isMut, inner: inner } => {
+            return TypeExpr::Ref { isMut: isMut, inner: Box::new(eraseTypeExpr(Box::unbox(inner))) };
+        },
+        TypeExpr::Tuple { elems: elems, trailingComma: trailingComma } => {
+            out = [];
+            for el in &elems { out.push(eraseTypeExpr(el)); };
+            return TypeExpr::Tuple { elems: out, trailingComma: trailingComma };
+        },
+        TypeExpr::Variant { owner: owner, variant: variant } => {
+            return TypeExpr::Variant { owner: Box::new(eraseTypeExpr(Box::unbox(owner))), variant: variant };
+        },
+        TypeExpr::Fn { params: params, ret: ret } => {
+            out = [];
+            for pr in &params { out.push(eraseTypeExpr(pr)); };
+            return TypeExpr::Fn { params: out, ret: Box::new(eraseTypeExpr(Box::unbox(ret))) };
+        },
+        TypeExpr::App { base: base, args: args } => {
+            if base = "Uninit" && size(&args) = 1 {
+                return eraseTypeExpr(get(&args, 0));
+            };
+            if base = "Block" && size(&args) >= 1 {
+                return TypeExpr::App { base: "Block", args: [eraseTypeExpr(get(&args, 0))] };
+            };
+            out = [];
+            for a in &args { out.push(eraseTypeExpr(a)); };
+            return TypeExpr::App { base: base, args: out };
+        },
+    };
+};
+
+fn renderTypeExpr(e: &TypeExpr) -> String ~ {
+    match clone(e) {
+        TypeExpr::Atom { text: text } => { return text; },
+        TypeExpr::Ref { isMut: isMut, inner: inner } => {
+            prefix = if isMut { "&mut " } else { "&" };
+            return prefix.concat(renderTypeExpr(Box::unbox(inner)));
+        },
+        TypeExpr::Tuple { elems: elems, trailingComma: trailingComma } => {
+            parts = [];
+            for el in &elems { parts.push(renderTypeExpr(el)); };
+            body = joinWith(", ", &parts);
+            if trailingComma { body = body.concat(","); };
+            return "(".concat(&body).concat(")");
+        },
+        TypeExpr::Variant { owner: owner, variant: variant } => {
+            return renderTypeExpr(Box::unbox(owner)).concat("::").concat(&variant);
+        },
+        TypeExpr::Fn { params: params, ret: ret } => {
+            parts = [];
+            for pr in &params { parts.push(renderTypeExpr(pr)); };
+            return "fn(".concat(joinWith(", ", &parts)).concat(") -> ").concat(renderTypeExpr(Box::unbox(ret)));
+        },
+        TypeExpr::App { base: base, args: args } => {
+            parts = [];
+            for a in &args { parts.push(renderTypeExpr(a)); };
+            return base.concat("<").concat(joinWith(", ", &parts)).concat(">");
+        },
+    };
 };
 
 fn plainName(name: &String) -> String ~ {
     if !name.contains("Uninit<") && !name.contains("Block<") { return clone(name); };
-    cur = clone(name);
-    changed = true;
-    while changed ~ {
-        next = stripOneUninit(&cur);
-        next = stripOneBlockRegion(&next);
-        if next = cur { changed = false; } else { cur = next; };
-    };
-    return cur;
+    parsed = parseTypeExprAt(name, 0);
+    if !parsed.ok || skipSpaces(name, parsed.pos) != size(name.bytes) { return clone(name); };
+    erased = eraseTypeExpr(&parsed.expr);
+    return renderTypeExpr(&erased);
 };
 
-// The type with each Uninit<T> a T
+// The type with each Uninit<T> a T and each Block<T, @r> normalized to Block<T>
 fn plainType(t: &Type) -> Type ~ {
     r = clone(t);
     match clone(t) {
@@ -1122,10 +1249,10 @@ fn plainType(t: &Type) -> Type ~ {
             for e in elems { ne.push(plainType(&e)); };
             r = Type::TTuple { elems: ne };
         },
+        Type::TVariant { name: name } => { r = Type::TVariant { name: plainName(&name) }; },
         Type::TInt => { },
         Type::TByte => { },
         Type::TBool => { },
-        Type::TVariant { name: name } => { },
         Type::TVar { n: n } => { },
         Type::TParam { name: name, kind: kind } => { },
         Type::TWord { kind: kind } => { },
@@ -1302,7 +1429,7 @@ fn plainDecls(decls: &List<TypeDecl>) -> List<TypeDecl> ~ {
                     for v in variants {
                         kept = [];
                         for fd in v.fields { kept.push(Field { name: clone(fd.name), ty: plainType(fd.ty) }); };
-                        keptVars.push(Variant { name: clone(v.name), fields: kept });
+                        keptVars.push(Variant { name: plainName(&v.name), fields: kept });
                     };
                     types.push(TypeDecl::DEnum { defId: defId, name: pn, variants: keptVars });
                 };
@@ -1329,11 +1456,11 @@ fn eraseProgram(p: &Program, ghostStructs: &HashSet<String>, indexes: &List<Hash
     while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(p.functions); affirm lim <= size(indexes); }] shrinks lim - i {
         f = &get(p.functions, i);
         if !isGhostFnName(&p.defs, &p.meta, (*f).defId, &(*f).name) {
-            functions.push(eraseFunction(&p.functions, &p.defs, &p.meta, ghostStructs, &p.types, f, &get(*indexes, i)));
+            functions.push(eraseFunction(p, ghostStructs, f, &get(*indexes, i)));
         };
         i = i + 1;
     };
-    erased = Program { defs: clone(p.defs), types: types, functions: functions, entry: eraseFunction(&p.functions, &p.defs, &p.meta, ghostStructs, &p.types, &p.entry, entryIndex), meta: clone(p.meta) };
+    erased = Program { defs: clone(p.defs), types: types, functions: functions, entry: eraseFunction(p, ghostStructs, &p.entry, entryIndex), meta: clone(p.meta) };
     return plainProgram(&erased);
 };
 
@@ -1532,7 +1659,7 @@ fn eraseLinesParallel(prog: &Program, ghostStructs: &HashSet<String>, indexes: &
                             dHdr = "@S ".concat(&fiStr).concat("\n").print();
                             f = &get(prog.functions, fi);
                             if !isGhostFnName(&prog.defs, &prog.meta, (*f).defId, &(*f).name) {
-                                ef = eraseFunction(&prog.functions, &prog.defs, &prog.meta, ghostStructs, &prog.types, f, &get(*indexes, fi));
+                                ef = eraseFunction(prog, ghostStructs, f, &get(*indexes, fi));
                                 pf = plainFunction(&ef);
                                 dFn = printFunction("function", &pf, true);
                             };
@@ -1581,7 +1708,7 @@ fn eraseLinesParallel(prog: &Program, ghostStructs: &HashSet<String>, indexes: &
     if !allOk { return false; };
     erasedTypes = eraseDeclsWith(&prog.defs, &prog.meta, ghostStructs, &prog.types);
     types = plainDecls(&erasedTypes);
-    erasedEntry = eraseFunction(&prog.functions, &prog.defs, &prog.meta, ghostStructs, &prog.types, &prog.entry, entryIndex);
+    erasedEntry = eraseFunction(prog, ghostStructs, &prog.entry, entryIndex);
     entry = plainFunction(&erasedEntry);
     d0 = "tersus-mir 1".print() + newLine();
     d1 = printDefs(&prog.defs);

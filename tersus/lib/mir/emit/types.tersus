@@ -1,6 +1,7 @@
+import std::core::types { Option };
 import mir::support::support { Res, Layout, noStrings, showInt, joinWith, escaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
 import data::codec::codec { GenericArg, Parsed, Region, Size, Type, intKindOf, intKindLlvmType, wordKindBits, typeNamedKey };
-import data::meta::meta { FnKind };
+import data::meta::meta { FnKind, exportSymbolOfAttrs };
 import data::defs::defs { DefEntry, DefKind, LangItem, defFnIndexMap, defTypeIndexMap, defOrigin, defBaseName, defBaseModelAttr, defBaseLangItem };
 import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, ProgramDropTable, cloneOf, dropOf, derefOf, isListLayoutStruct, computeProgramDropTable, typeNeedsDropWithFlags, isDropFnElidedIn, typeDeclDefId };
 
@@ -117,12 +118,54 @@ fn slotsOf(types: &List<TypeDecl>, t: &Type) -> Int ~ {
     return (layoutOf(types, t).size + 7) / 8;
 };
 
+fn isBareLlvmIdent(name: &String) -> Bool [{ }] [{ }] {
+    n = size(name.bytes);
+    if n = 0 { return false; };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        c = toInt(get(name.bytes, i));
+        isAlpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95;
+        isDigit = c >= 48 && c <= 57;
+        if i = 0 && !isAlpha { return false; };
+        if i > 0 && !isAlpha && !isDigit { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn formatExportSymbol(sym: &String) -> String [{ }] [{ }] {
+    if isBareLlvmIdent(sym) { return "@".then(sym); };
+    return "@\"".then(escaped(sym)).then("\"");
+};
+
+fn helperLinkage(internalize: Bool) -> String [{ }] [{ }] {
+    if internalize { return "internal"; };
+    return "hidden";
+};
+
+fn wrapChunkFn(chunked: Bool, linkage: &String, sig: &String, body: &List<String>) -> List<String> ~ {
+    fullSig = if size(linkage.bytes) > 0 { clone(linkage).then(" ").then(sig) } else { clone(sig) };
+    out = noStrings();
+    if chunked { out.push("; @tersus-fn declare ".then(&fullSig)); };
+    out.push("define ".then(&fullSig).then(" {"));
+    for l in body { out.push(clone(l)); };
+    out.push("}");
+    if chunked { out.push("; @tersus-fn-end"); };
+    return out;
+};
+
 // One-way LLVM symbol mangling driven by DefTable, with optional unit symbol prefix.
 fn mangleDef(symPrefix: &String, defs: &List<DefEntry>, defId: Int, prefix: &String, fallbackName: &String) -> String [{ }] [{ }] {
     if defId >= 0 && defId < size(defs) {
         d = get(defs, defId);
         if d.kind = DefKind::ExternFn && size(&d.externSymbol.bytes) > 0 && prefix = "fn." {
             return "@\"".then(escaped(&d.externSymbol)).then("\"");
+        };
+        if prefix = "fn." {
+            exSym = exportSymbolOfAttrs(&d.attrs);
+            if exSym is Option::Some {
+                return formatExportSymbol(&(exSym as Option::Some).value);
+            };
         };
         if size(&d.canonicalName.bytes) > 0 && (size(fallbackName.bytes) = 0 || d.canonicalName = fallbackName) {
             return globalWith(symPrefix, prefix, &d.canonicalName);
@@ -137,6 +180,10 @@ fn mangleFnSymbol(symPrefix: &String, defs: &List<DefEntry>, f: &Function) -> St
             return mangleDef(symPrefix, defs, f.defId, "fn.", &f.name);
         };
         return externSymbolOf(f);
+    };
+    exSym = exportSymbolOfAttrs(&f.meta.attrs);
+    if exSym is Option::Some {
+        return formatExportSymbol(&(exSym as Option::Some).value);
     };
     return mangleDef(symPrefix, defs, f.defId, "fn.", &f.name);
 };
@@ -174,6 +221,10 @@ fn isExternIn(cx: &Ctx, name: &String) -> Bool [{ }] [{ }] {
 };
 
 fn functionSymbolIn(cx: &Ctx, name: &String) -> String [{ }] [{ }] {
+    ex = HashMap::lookup(&cx.exportSyms, name, "");
+    if size(&ex.bytes) > 0 {
+        return formatExportSymbol(&ex);
+    };
     did = HashMap::lookup(&cx.fnDefIds, name, 0 - 1);
     if did >= 0 && did < size(&cx.defs) {
         return mangleDef(&cx.symbolPrefix, &cx.defs, did, "fn.", name);
@@ -412,7 +463,7 @@ fn printVariantLabel(st: &Storage, ownerName: &String, vName: &String) -> String
     return clone(vName);
 };
 
-struct Ctx { pub symbolPrefix: String, pub internalizeExports: Bool, pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub sigIndexMap: HashMap<String, Int>, pub names: List<String>, pub nameIndex: HashMap<String, Int>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub ctorIndexMap: HashMap<String, Int>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>>, pub fnRegKinds: HashMap<String, List<String>> };
+struct Ctx { pub symbolPrefix: String, pub internalizeExports: Bool, pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub sigIndexMap: HashMap<String, Int>, pub names: List<String>, pub nameIndex: HashMap<String, Int>, pub drops: List<Bool>, pub sizes: List<Int>, pub aligns: List<Int>, pub ctors: List<Ctor>, pub ctorNames: List<String>, pub ctorIndexMap: HashMap<String, Int>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String>, pub exportSyms: HashMap<String, String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>>, pub fnRegKinds: HashMap<String, List<String>> };
 
 struct LT { pub ok: Bool, pub ty: Type };
 
@@ -733,6 +784,8 @@ fn cloneHelperKindsSeen(types: &List<TypeDecl>, p: &Program, tbl: &ProgramDropTa
     isSeq = isSeqDeclName(st, &n.text);
     isDerefAddr = isDerefAddrDeclName(types, st, &n.text);
     if size(variants) > 0 && size(get(variants, 0).fields) > 0 && (isSeq || isDerefAddr) {
+        selfCf = cloneOf(p, &n.text);
+        if size(selfCf.bytes) > 0 { return lookupFnRegionKinds(fnRegKinds, &selfCf); };
         held = get(get(variants, 0).fields, 0).ty;
         if held is Type::TAddr {
             elem = Box::unbox((held as Type::TAddr).inner);
@@ -1177,11 +1230,17 @@ fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExport
 
     externNames = noStrings();
     externSyms = noStrings();
+    let exportSyms: HashMap<String, String> = HashMap::new();
     for fi in 0..size(&program.functions) {
         f = &get(program.functions, fi);
         if (*f).meta.kind = FnKind::ExternFn {
             externNames.push(clone((*f).name));
             externSyms.push(clone((*f).meta.externSymbol));
+        } else {
+            exSym = exportSymbolOfAttrs(&(*f).meta.attrs);
+            if exSym is Option::Some {
+                exportSyms.insert(clone((*f).name), (exSym as Option::Some).value);
+            };
         };
     };
     fnRegKinds = buildFnRegionKindsMap(program);
@@ -1210,7 +1269,7 @@ fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExport
         sn = clone(get(&sigs, si).name);
         if sigIndexMap.lookupIndex(&sn) < 0 { sigIndexMap.insert(sn, si); };
     };
-    cx0 = Ctx { symbolPrefix: clone(symbolPrefix), internalizeExports: internalizeExports, defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storage, types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, names: names, nameIndex: nameIndex, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds, fnRegKinds: fnRegKinds };
+    cx0 = Ctx { symbolPrefix: clone(symbolPrefix), internalizeExports: internalizeExports, defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: defTypeIndexMap(&program.defs), storage: storage, types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, names: names, nameIndex: nameIndex, drops: drops, sizes: sizes, aligns: aligns, ctors: ctors, ctorNames: ctorNames, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, exportSyms: exportSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneKinds: cloneKinds, cloneImplKinds: cloneImplKinds, fnRegKinds: fnRegKinds };
     // Precompute fieldOffsets once per Ctor so fieldOffset() is O(1) during IR emission.
     let enumStart: HashMap<String, Int> = HashMap::new();
     for d in &cx0.types {

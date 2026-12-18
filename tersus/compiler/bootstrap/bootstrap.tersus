@@ -408,60 +408,46 @@ async fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, o
     return statusOk(outPath);
 };
 
+// Partition mir/emit's structured chunked IR (`; @tersus-hdr-begin`..`; @tersus-hdr-end` and
+// `; @tersus-fn declare ...`..`; @tersus-fn-end`) into `nChunks` balanced translation units
+// with zero raw LLVM IR line rewriting.
 fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
     lines = splitLines(ir);
     let hdr: List<Byte> = [];
     let fnDecls: List<String> = [];
     let fnBodies: List<String> = [];
     let fnLineCounts: List<Int> = [];
-    let pending: List<Byte> = [];
     let curBody: List<Byte> = [];
+    inHdr = false;
     inFn = false;
     curLines = 0;
 
     for line in &lines {
-        if !inFn {
-            if line.startsWith("declare ") || line.startsWith("@tersus_rt_state =") || (line.startsWith("@") && line.contains("= private unnamed_addr constant ")) {
-                hdr = appendBytes(hdr, line);
-                hdr.push(toByte(10));
-            } else if line.startsWith("@") {
-                pending = appendBytes(pending, line);
-                pending.push(toByte(10));
-            } else if line.startsWith("define ") {
-                inFn = true;
-                defLine = line.clone();
-                if line.startsWith("define internal ") {
-                    defRest = strSlice(line, 16, size(&line.bytes));
-                    defLine = "define hidden ".concat(&defRest);
-                };
-                sigEnd = size(&defLine.bytes);
-                while sigEnd > 0 && toInt(get(&defLine.bytes, sigEnd - 1)) != 123 [{ affirm sigEnd >= 0; affirm sigEnd <= size(defLine.bytes); }] shrinks sigEnd {
-                    sigEnd = sigEnd - 1;
-                };
-                if sigEnd > 0 { sigEnd = sigEnd - 1; };
-                while sigEnd > 0 && toInt(get(&defLine.bytes, sigEnd - 1)) = 32 [{ affirm sigEnd >= 0; affirm sigEnd <= size(defLine.bytes); }] shrinks sigEnd {
-                    sigEnd = sigEnd - 1;
-                };
-                sigPart = strSlice(&defLine, 7, sigEnd);
-                declSig = "declare ".concat(&sigPart);
-                fnDecls.push(declSig);
-                curBody = pending;
-                pending = [];
-                curBody = appendBytes(curBody, &defLine);
-                curBody.push(toByte(10));
-                curLines = 1;
-            };
-        } else {
-            curBody = appendBytes(curBody, line);
-            curBody.push(toByte(10));
-            curLines = curLines + 1;
-            if line = "}" {
-                inFn = false;
+        if line = "; @tersus-hdr-begin" {
+            inHdr = true;
+        } else if line = "; @tersus-hdr-end" {
+            inHdr = false;
+        } else if inHdr {
+            hdr = appendBytes(hdr, line);
+            hdr.push(toByte(10));
+        } else if line.startsWith("; @tersus-fn ") {
+            declSig = strSlice(line, 13, size(&line.bytes));
+            fnDecls.push(declSig);
+            curBody = [];
+            curLines = 0;
+            inFn = true;
+        } else if line = "; @tersus-fn-end" {
+            if inFn {
                 fnBodies.push(String::fromBytes(curBody));
                 fnLineCounts.push(curLines);
                 curBody = [];
                 curLines = 0;
+                inFn = false;
             };
+        } else if inFn {
+            curBody = appendBytes(curBody, line);
+            curBody.push(toByte(10));
+            curLines = curLines + 1;
         };
     };
 
@@ -701,10 +687,12 @@ fn appendBytes(out: List<Byte>, text: &String) -> List<Byte> ~ {
 };
 
 fn unifiedMainDispatcherIr() -> String ~ {
-    return "\ndeclare i64 @tersus_get_argc() nounwind\n"
-        .concat("declare i64 @tersus_get_argv() nounwind\n")
-        .concat("declare void @tersus_set_args(i64, i64) nounwind\n")
-        .concat("define internal i1 @tersus_arg_eq(ptr %s, ptr %lit, i64 %len) nounwind {\n")
+    return "\n; @tersus-hdr-begin\n"
+        .concat("@\"tersus.tag.fe\" = private unnamed_addr constant [11 x i8] c\"__tersus_fe\"\n")
+        .concat("@\"tersus.tag.em\" = private unnamed_addr constant [11 x i8] c\"__tersus_em\"\n")
+        .concat("; @tersus-hdr-end\n")
+        .concat("; @tersus-fn declare hidden i1 @tersus_arg_eq(ptr %s, ptr %lit, i64 %len) nounwind\n")
+        .concat("define hidden i1 @tersus_arg_eq(ptr %s, ptr %lit, i64 %len) nounwind {\n")
         .concat("entry:\n")
         .concat("    br label %loop\n")
         .concat("loop:\n")
@@ -729,8 +717,8 @@ fn unifiedMainDispatcherIr() -> String ~ {
         .concat("no:\n")
         .concat("    ret i1 false\n")
         .concat("}\n")
-        .concat("@\"tersus.tag.fe\" = private constant [11 x i8] c\"__tersus_fe\"\n")
-        .concat("@\"tersus.tag.em\" = private constant [11 x i8] c\"__tersus_em\"\n")
+        .concat("; @tersus-fn-end\n")
+        .concat("; @tersus-fn declare i32 @main(i32 %argc, ptr %argv) nounwind\n")
         .concat("define i32 @main(i32 %argc, ptr %argv) nounwind {\n")
         .concat("entry:\n")
         .concat("    call void @tersus_init(i32 %argc, ptr %argv)\n")
@@ -749,7 +737,7 @@ fn unifiedMainDispatcherIr() -> String ~ {
         .concat("run_fe:\n")
         .concat("    %new_argc_fe = sub i64 %rt_argc, 1\n")
         .concat("    %new_argv_fe = add i64 %rt_argv_i, 8\n")
-        .concat("    call void @tersus_set_args(i64 %new_argc_fe, i64 %new_argv_fe)\n")
+        .concat("    %ds_fe = call i64 @tersus_set_args(i64 %new_argc_fe, i64 %new_argv_fe)\n")
         .concat("    %r_fe = call i32 @__tersus_unit_frontend(i32 0, ptr null)\n")
         .concat("    ret i32 %r_fe\n")
         .concat("check_em:\n")
@@ -758,15 +746,19 @@ fn unifiedMainDispatcherIr() -> String ~ {
         .concat("run_em:\n")
         .concat("    %new_argc_em = sub i64 %rt_argc, 1\n")
         .concat("    %new_argv_em = add i64 %rt_argv_i, 8\n")
-        .concat("    call void @tersus_set_args(i64 %new_argc_em, i64 %new_argv_em)\n")
+        .concat("    %ds_em = call i64 @tersus_set_args(i64 %new_argc_em, i64 %new_argv_em)\n")
         .concat("    %r_em = call i32 @__tersus_unit_emitter(i32 0, ptr null)\n")
         .concat("    ret i32 %r_em\n")
         .concat("run_c:\n")
         .concat("    %r_c = call i32 @__tersus_unit_compiler(i32 0, ptr null)\n")
         .concat("    ret i32 %r_c\n")
-        .concat("}\n");
+        .concat("}\n")
+        .concat("; @tersus-fn-end\n");
 };
 
+// Minimal calling-convention adapters for void/noreturn/i32/i128 ABI symbols whose signatures
+// cannot be expressed directly in Tersus (all signature-matching @tersus_* entry points are
+// emitted directly from lib/std/sys/runtime.tersus via @export("c_name")).
 fn runtimeAbiIr() -> String ~ {
     return "declare i32 @main(i32, ptr)\n\n"
         .concat("define void @tersus_freestanding_start(i64 %sp, i64 %checked) noreturn {\nentry:\n")
@@ -786,72 +778,12 @@ fn runtimeAbiIr() -> String ~ {
         .concat("    br i1 %has_argv, label %init, label %done\ninit:\n")
         .concat("    %c = sext i32 %argc to i64\n")
         .concat("    %a = ptrtoint ptr %argv to i64\n")
-        .concat("    %d = call i64 @\"fn.std$sys$runtime$rtSetArgs\"(i64 %c, i64 %a)\n")
+        .concat("    %d = call i64 @tersus_set_args(i64 %c, i64 %a)\n")
         .concat("    br label %done\ndone:\n")
         .concat("    ret void\n}\n\n")
-        .concat("define void @tersus_set_args(i64 %argc, i64 %argv) nounwind {\nentry:\n")
-        .concat("    %d = call i64 @\"fn.std$sys$runtime$rtSetArgs\"(i64 %argc, i64 %argv)\n")
-        .concat("    ret void\n}\n\n")
-        .concat("define i64 @tersus_get_argc() nounwind {\nentry:\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtGetArgc\"()\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_get_argv() nounwind {\nentry:\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtGetArgv\"()\n")
-        .concat("    ret i64 %r\n}\n\n")
         .concat("define void @tersus_overflow() noreturn {\nentry:\n")
         .concat("    %d = call i64 @\"fn.std$sys$runtime$rtSymOverflow\"()\n")
         .concat("    unreachable\n}\n\n")
-        .concat("define i64 @tersus_writeByte(i64 %b) {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymWriteByte\"(i64 %b)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_writeBytes(ptr %p, i64 %n) {\n")
-        .concat("    %a = ptrtoint ptr %p to i64\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymWriteBytes\"(i64 %a, i64 %n)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_writeError(i64 %b) {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymWriteError\"(i64 %b)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_writeErrorBytes(ptr %p, i64 %n) {\n")
-        .concat("    %a = ptrtoint ptr %p to i64\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymWriteErrorBytes\"(i64 %a, i64 %n)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_readByte() {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymReadByte\"()\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_argCount() {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymArgCount\"()\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_argByte(i64 %i, i64 %j) {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymArgByte\"(i64 %i, i64 %j)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_pathByte(i64 %b) {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymPathByte\"(i64 %b)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_fileLoad() {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymFileLoad\"()\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_fileByte(i64 %i) {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymFileByte\"(i64 %i)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_storeByte(i64 %b) {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymStoreByte\"(i64 %b)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_fileStore() {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymFileStore\"()\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_fileLoadBytes(ptr %p, i64 %n) {\n")
-        .concat("    %a = ptrtoint ptr %p to i64\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymFileLoadBytes\"(i64 %a, i64 %n)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_fileCopyBytes(ptr %p, i64 %n) {\n")
-        .concat("    %a = ptrtoint ptr %p to i64\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymFileCopyBytes\"(i64 %a, i64 %n)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_fileWriteBytes(ptr %pp, i64 %pn, ptr %dp, i64 %dn) {\n")
-        .concat("    %pa = ptrtoint ptr %pp to i64\n")
-        .concat("    %da = ptrtoint ptr %dp to i64\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymFileWriteBytes\"(i64 %pa, i64 %pn, i64 %da, i64 %dn)\n")
-        .concat("    ret i64 %r\n}\n\n")
         .concat("declare ptr @tersus_tls_cache_slot() nounwind\n\n")
         .concat("define internal i64 @tersus_tls_slot_if_mt() nounwind {\nentry:\n")
         .concat("    %p_mt = getelementptr [2048 x i64], ptr @tersus_rt_state, i64 0, i64 1796\n")
@@ -892,28 +824,6 @@ fn runtimeAbiIr() -> String ~ {
         .concat("    %ts = call i64 @tersus_tls_slot_if_mt()\n")
         .concat("    %d = call i64 @\"fn.std$sys$runtime$rtSymAddrFreeTls\"(i64 %a, i64 %ts)\n")
         .concat("    ret void\n}\n\n")
-        .concat("define ptr @tersus_memcopy_impl(ptr %dst, ptr %src, i64 %n) nobuiltin {\n")
-        .concat("    %da = ptrtoint ptr %dst to i64\n")
-        .concat("    %sa = ptrtoint ptr %src to i64\n")
-        .concat("    %d = call i64 @\"fn.std$sys$runtime$rtSymMemCopy\"(i64 %da, i64 %sa, i64 %n)\n")
-        .concat("    ret ptr %dst\n}\n\n")
-        .concat("define ptr @tersus_memset_impl(ptr %dst, i32 %c, i64 %n) nobuiltin {\n")
-        .concat("    %da = ptrtoint ptr %dst to i64\n")
-        .concat("    %ci = sext i32 %c to i64\n")
-        .concat("    %d = call i64 @\"fn.std$sys$runtime$rtSymMemSet\"(i64 %da, i64 %ci, i64 %n)\n")
-        .concat("    ret ptr %dst\n}\n\n")
-        .concat("define i64 @tersus_rt_mark_threads_started() nounwind {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymMarkThreadsStarted\"()\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_linux_thread_alloc_stack() nounwind {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymLinuxThreadAllocStack\"()\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_linux_thread_free_stack(i64 %ctrl) nounwind {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymLinuxThreadFreeStack\"(i64 %ctrl)\n")
-        .concat("    ret i64 %r\n}\n\n")
-        .concat("define i64 @tersus_linux_thread_join(i64 %ctrl) nounwind {\n")
-        .concat("    %r = call i64 @\"fn.std$sys$runtime$rtSymLinuxThreadJoin\"(i64 %ctrl)\n")
-        .concat("    ret i64 %r\n}\n\n")
         .concat("define i128 @__udivti3(i128 %n, i128 %d) nounwind {\nentry:\n")
         .concat("    %nLo = trunc i128 %n to i64\n")
         .concat("    %nSh = lshr i128 %n, 64\n")

@@ -1,0 +1,90 @@
+// Freestanding exit/teardown helpers (flushes stdout/stderr, cleans up I/O buffers, checks leaks / releases chunks, exits).
+// Kept separate from std::sys::runtime so binaries calling rtEntryFinish do not pull in @export runtime entry points.
+import std::sys::mem { rtWordAddr, slotIoPoolState };
+import std::sys::linux { sysExit, pageFree, sysFutexWaitShared, sysFutexWakeAll };
+import std::sys::console { rtFlushStdout, rtFlushStderr };
+import std::sys::alloc { isCheckedMode, checkedCheckLeaks, systemReleaseChunks, rtFreePtr };
+import std::sys::io { rtCleanupIoBuffers };
+
+fn sysLinuxThreadJoin(ctrl: Int) -> Int [{ }] [{ }] ~ {
+    if ctrl = 0 { return 0; };
+    tid = intrinsic::atomicLoad32(ctrl, 1);
+    while tid != 0 [{ }] ~ {
+        dw = sysFutexWaitShared(ctrl, tid);
+        tid = intrinsic::atomicLoad32(ctrl, 1);
+    };
+    res = intrinsic::atomicLoad64(ctrl + 24, 1);
+    base = intrinsic::rawLoadInt(ctrl + 32);
+    total = intrinsic::rawLoadInt(ctrl + 40);
+    if base != 0 && total > 0 {
+        df = pageFree(base, total);
+    };
+    return res;
+};
+
+// Raw process-exit teardown for DefaultIoPool (ioThreadPool()):
+// closes the queue control page, wakes all sleeping workers, joins every OS thread handle
+// stored in the pool metadata page, frees each spawnTask result slot, and releases the metadata page
+// — all BEFORE rtFlushStdout and checkedCheckLeaks, with zero std::sync imports in runtime.ll.
+fn rtShutdownDefaultIoPool() -> Int [{ }] [{ }] ~ {
+    slotAddr = rtWordAddr(slotIoPoolState());
+    meta = intrinsic::atomicLoad64(slotAddr, 1);
+    if meta <= 1 { return 0; };
+    prev = intrinsic::atomicCmpXchg64(slotAddr, meta, 0, 3, 1);
+    if prev != meta { return 0; };
+
+    qCtrl = intrinsic::atomicLoad64(meta + 88, 1);
+    if qCtrl != 0 {
+        while intrinsic::atomicCmpXchg32(qCtrl, 0, 1, 1, 0) != 0 [{ }] ~ {
+            dh = intrinsic::spinHint();
+        };
+        dCl = intrinsic::atomicStore64(qCtrl + 48, 1, 2);
+        dS1 = intrinsic::atomicRmw32(qCtrl + 8, 1, 1, 2);
+        dS2 = intrinsic::atomicRmw32(qCtrl + 16, 1, 1, 2);
+        oldLock = intrinsic::atomicRmw32(qCtrl, 0, 0, 2);
+        if oldLock = 2 { dwL = sysFutexWakeAll(qCtrl); };
+        dw1 = sysFutexWakeAll(qCtrl + 8);
+        dw2 = sysFutexWakeAll(qCtrl + 16);
+    };
+
+    n = intrinsic::atomicLoad64(meta + 64, 1);
+    bkMode = intrinsic::atomicLoad64(meta + 72, 1);
+    if n < 0 { n = 0; };
+    if n > 48 { n = 48; };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        h = intrinsic::atomicLoad64(meta + 128 + i * 8, 1);
+        sPtr = intrinsic::atomicLoad64(meta + 904 + i * 8, 1);
+        if h != 0 && bkMode = 0 {
+            dj = sysLinuxThreadJoin(h);
+        };
+        if sPtr != 0 {
+            ds = rtFreePtr(sPtr);
+        };
+        i = i + 1;
+    };
+    dp = pageFree(meta, 4096);
+    return 0;
+};
+
+fn sysFinishNoExit() -> Int [{ }] [{ }] ~ {
+    dPool = rtShutdownDefaultIoPool();
+    d0 = rtFlushStdout();
+    de = rtFlushStderr();
+    d1 = rtCleanupIoBuffers();
+    if isCheckedMode() {
+        d2 = checkedCheckLeaks();
+    } else {
+        d3 = systemReleaseChunks();
+    };
+    return 0;
+};
+
+fn sysFinish(exitCode: Int) -> Int [{ }] [{ }] ~ {
+    d0 = sysFinishNoExit();
+    return sysExit(exitCode);
+};
+
+fn rtEntryFinish(exitCode: Int) -> Int [{ }] [{ }] ~ {
+    return sysFinish(exitCode);
+};
