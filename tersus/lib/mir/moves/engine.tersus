@@ -1509,7 +1509,101 @@ fn assignListLoans(
         if foreignSharedBlock(ty) { ps = [incomingRoot()]; };
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, ps), fields: clone(clearedFields) };
     };
+    if op = "swapRef" {
+        sr = operandLocalAt(line, rvPos + 3);
+        if sr is Option::Some && isCoroutinePollState(mp, fnInfo, ty) {
+            srId = (sr as Option::Some).value;
+            swapTargets = assignRefTargets(fnInfo, st1, srId, []);
+            if isCoroutineSelfStateTargets(fnInfo, &swapTargets, ty)
+                && swapReplacementOnlyIncoming(st1, line, rvPos) {
+                fl = clone(clearedFields);
+                refFields = cachedRefFieldNames(mp, cache, ty);
+                for ci in 0..size(&refFields) {
+                    child = &get(refFields, ci);
+                    fl = putFieldLoan(fl, d, clone(*child), [incomingRoot()]);
+                };
+                exI = clone(base.extraLoans);
+                exI.insert(d, [incomingRoot()]);
+                return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: exI, fields: fl };
+            };
+        };
+        return unmod;
+    };
     return noneRule;
+};
+
+fn isReadOnlyRefTok(ty: &List<Token>) -> Bool ~ {
+    return wordIs(ty, 0, "ref") || wordIs(ty, 0, "sref") || wordIs(ty, 0, "lref");
+};
+
+fn isFieldStep(s: &Step, owner: &String, field: &String) -> Bool ~ {
+    if !(s is Step::SField) { return false; };
+    sf = s as Step::SField;
+    return sf.owner = *owner && sf.field = *field;
+};
+
+// Compiler-generated coroutine `$State` enum inside its own `<prefix>$Future::poll`
+// holding only read-only `&T` loans derived from `self`'s outer `&T` parameters.
+fn isCoroutinePollState(mp: &MoveProgram, fnInfo: &FnInfo, ty: &List<Token>) -> Bool ~ {
+    if size(ty) < 2 || !wordIs(ty, 0, "named") { return false; };
+    stateName = &(*(&get(ty, 1))).text;
+    nLen = size(&(*stateName).bytes);
+    if nLen <= 6 || !(*stateName).endsWith("$State") { return false; };
+    if mayHoldUpdate(mp, ty) { return false; };
+    futName = (*stateName).slice(0, nLen - 6).concat("$Future");
+    if size(&fnInfo.params) = 0 { return false; };
+    selfP = get(&fnInfo.params, 0);
+    if !intListContains(&fnInfo.mutBorrowed, selfP) { return false; };
+    spIdx = fnInfo.locals.lookupIndex(&selfP);
+    if spIdx < 0 { return false; };
+    selfTy = &(*fnInfo.locals.valueRefAt(spIdx)).ty;
+    if size(selfTy) < 2 || !wordIs(selfTy, 0, "named") || (*(&get(*selfTy, 1))).text != futName { return false; };
+    idx = mp.table.decls.lookupIndex(&futName);
+    if idx < 0 { return false; };
+    fd = mp.table.decls.valueRefAt(idx);
+    if !(*fd).isStruct { return false; };
+    for fi in 0..size(&(*fd).structFields) {
+        f = &get((*fd).structFields, fi);
+        if (*f).name != "state" && isReadOnlyRefTok(&(*f).ty) { return true; };
+    };
+    return false;
+};
+
+fn isCoroutineSelfStateTargets(fnInfo: &FnInfo, targets: &List<Place>, stateTy: &List<Token>) -> Bool ~ {
+    if size(targets) != 1 || size(&fnInfo.params) = 0 { return false; };
+    if size(stateTy) < 2 || !wordIs(stateTy, 0, "named") { return false; };
+    stateName = &(*(&get(stateTy, 1))).text;
+    nLen = size(&(*stateName).bytes);
+    if nLen <= 6 || !(*stateName).endsWith("$State") { return false; };
+    futName = (*stateName).slice(0, nLen - 6).concat("$Future");
+    selfP = get(&fnInfo.params, 0);
+    t = &get(targets, 0);
+    if (*t).root != selfP || size(&(*t).steps) != 1 { return false; };
+    return isFieldStep(&get((*t).steps, 0), &futName, "state");
+};
+
+fn loansOnlyIncoming(st: &MoveState, localId: Int) -> Bool ~ {
+    inc = incomingRoot();
+    li = st.loans.lookupIndex(&localId);
+    if li >= 0 {
+        if !samePlace(&(*st.loans.valueRefAt(li)).place, &inc) { return false; };
+    };
+    ei = st.extraLoans.lookupIndex(&localId);
+    if ei >= 0 {
+        xs = st.extraLoans.valueRefAt(ei);
+        for xi in 0..size(xs) {
+            lp = &get(*xs, xi);
+            if !samePlace(lp, &inc) { return false; };
+        };
+    };
+    return true;
+};
+
+fn swapReplacementOnlyIncoming(st: &MoveState, line: &List<Token>, rvPos: Int) -> Bool ~ {
+    p1 = operandEnd(line, rvPos + 3);
+    rep = operandLocalAt(line, p1);
+    if rep is Option::None { return true; };
+    return loansOnlyIncoming(st, (rep as Option::Some).value);
 };
 
 fn makeNoneRule(
@@ -2203,7 +2297,10 @@ fn assignStmt(
                 };
             };
             if collectErrs {
-                if cachedRefContents(mp, cache, &ty) {
+                coroStateSwap = isCoroutinePollState(mp, fnInfo, &ty)
+                    && isCoroutineSelfStateTargets(fnInfo, &swapTargets, &ty)
+                    && swapReplacementOnlyIncoming(&st1, line, rvPos);
+                if cachedRefContents(mp, cache, &ty) && !coroStateSwap {
                     outErrs.push(message(fnInfo, pos, "mem::replace requires a value type known not to hold references"));
                 };
                 let noSrc: Option<Int> = Option::None;
@@ -2452,7 +2549,8 @@ fn updatePlaceErrors(
         opWord = textAt(line, rvPos + 1);
         opOpt = mirIntrinsicFromWord(&opWord);
         listMut = tag = "listop" && opOpt is Option::Some && isListMutationIntrinsic((opOpt as Option::Some).value);
-        mutation = listMut || (tag = "listop" && opOpt is Option::Some && (opOpt as Option::Some).value is MirIntrinsic::SwapRef);
+        isSwap = tag = "listop" && opOpt is Option::Some && (opOpt as Option::Some).value is MirIntrinsic::SwapRef;
+        mutation = listMut || isSwap;
         anyHolds = false;
         for t in targets {
             if listMut && size(t.steps) = 0 && !intListContains(&fnInfo.mutBorrowed, t.root) && !intListContains(&fnInfo.borrowed, t.root) && !wordIs(localTypeOf(fnInfo, t.root), 0, "mutref") && !wordIs(localTypeOf(fnInfo, t.root), 0, "ref") {
@@ -2460,19 +2558,41 @@ fn updatePlaceErrors(
             } else {
                 pt = projectedPlaceType(mp, fnInfo, t, mutation);
                 if pt is Option::None { anyHolds = true; }
-                else { pv = (pt as Option::Some).value; if cachedMayHoldRef(mp, cache, &pv) { anyHolds = true; }; };
+                else {
+                    pv = (pt as Option::Some).value;
+                    coroSwapOk = isSwap
+                        && isCoroutinePollState(mp, fnInfo, &pv)
+                        && isCoroutineSelfStateTargets(fnInfo, targets, &pv)
+                        && swapReplacementOnlyIncoming(st1, line, rvPos);
+                    if cachedMayHoldRef(mp, cache, &pv) && !coroSwapOk { anyHolds = true; };
+                };
             };
         };
         if anyHolds { outErrs.push(unmodelledLoan(fnInfo, pos, root)); };
     };
 
-    if src is Option::Some && cachedMayHoldRef(mp, cache, localTypeOf(fnInfo, (src as Option::Some).value)) {
-        anyCallers = false;
-        for t in targets { if callersPlace(fnInfo, cx, st1, t) { anyCallers = true; }; };
-        if anyCallers {
-            txt = "a reference cannot be stored through ".concat(describeStoreRoot(fnInfo, st1, root))
-                .concat(", which is the caller's: return the value that holds it instead");
-            outErrs.push(message(fnInfo, pos, &txt));
+    if src is Option::Some {
+        srcId = (src as Option::Some).value;
+        sIdx = fnInfo.locals.lookupIndex(&srcId);
+        if sIdx >= 0 {
+            srcTy = &(*fnInfo.locals.valueRefAt(sIdx)).ty;
+            if cachedMayHoldRef(mp, cache, srcTy) {
+                coroStateWrite = isCoroutinePollState(mp, fnInfo, srcTy)
+                    && isCoroutineSelfStateTargets(fnInfo, targets, srcTy)
+                    && loansOnlyIncoming(st1, srcId);
+                if !coroStateWrite {
+                    anyCallers = false;
+                    for ti in 0..size(targets) {
+                        t = &get(targets, ti);
+                        if callersPlace(fnInfo, cx, st1, t) { anyCallers = true; };
+                    };
+                    if anyCallers {
+                        txt = "a reference cannot be stored through ".concat(describeStoreRoot(fnInfo, st1, root))
+                            .concat(", which is the caller's: return the value that holds it instead");
+                        outErrs.push(message(fnInfo, pos, &txt));
+                    };
+                };
+            };
         };
     };
 

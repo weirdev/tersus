@@ -10,7 +10,7 @@ import data::validator::validator { ExecutionEnd, LocalBindingPair, ValidatorCon
 import mir::full::full { FullProgram };
 import mir::full::records { EnvEntry, beforeText, envEnd };
 import mir::full::tokens { argEnd, intToken, integerAt, isClosureTypeTag, namesEnd, numberAt, operandEnd, sliceTokens, textAt, typeEnd, word, wordIs };
-import mir::encode::analysis { swapRefRootTok, worldReadersByMap };
+import mir::encode::analysis { intListHas, swapRefRootTok, worldReadersByMap };
 import mir::encode::calls { conversionBefore, conversionWitness, fnContractSpec, fnValueSignature, fnValueType, mentionsParameter, sameConversion };
 import mir::encode::checks { FnConversion, buildCallGraph, fnConversions, indirectCycleWithMain, localTypeOf };
 import mir::encode::composites { buildInvariantsMap, buildInvariantsMapFiltered };
@@ -19,7 +19,7 @@ import mir::encode::loops { mayDivergeFn };
 import mir::encode::models { addCanonicalModelInvariants, modelClosureNames, validateProgramModels };
 import mir::encode::notes { NoteResult, noteFromBlocks };
 import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
-import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, baseNameOf, buildInstanceTargets, buildSharedEnvData, buildTypeTable, buildTypeTableFiltered, holdsRefStored, ruleProgramEnv, splitEnvHas };
+import mir::encode::types { ProgramEnv, SharedEnvData, TypeDeclInfo, TypeTable, baseNameOf, buildInstanceTargets, buildSharedEnvData, buildTypeTable, buildTypeTableFiltered, holdsMutRef, holdsRefStored, ruleProgramEnv, splitEnvHas };
 import mir::encode::wire {
     BuildState, EncBlock, FnInfo, FnTable, LocalInfo, ProofRule, StorageInfo, contextOf, emptyBuildWithLocals,
     buildFnTable, emptyProofRule, fnTableContains, fnTableIndex, fresh, isBoxDerefFn, isModelBoxName, isModelSequenceName, ownSplitEnv,
@@ -422,6 +422,33 @@ fn collectGhostDefsOf(fnInfo: &FnInfo, acc: GhostDefsAcc) -> GhostDefsAcc ~ {
     return out;
 };
 
+fn isReadOnlyCoroutineStateSwap(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, dty: &List<Token>) -> Bool ~ {
+    if size(dty) < 2 || !wordIs(dty, 0, "named") { return false; };
+    stateName = &(*(&get(dty, 1))).text;
+    nLen = size(&(*stateName).bytes);
+    if nLen <= 6 || !(*stateName).endsWith("$State") { return false; };
+    if holdsMutRef(storage, table, dty) { return false; };
+    futName = (*stateName).slice(0, nLen - 6).concat("$Future");
+    if size(&fnInfo.params) = 0 { return false; };
+    selfP = get(&fnInfo.params, 0);
+    if !intListHas(&fnInfo.mutBorrowed, selfP) { return false; };
+    spIdx = fnInfo.locals.lookupIndex(&selfP);
+    if spIdx < 0 { return false; };
+    selfTy = &(*fnInfo.locals.valueRefAt(spIdx)).ty;
+    if size(selfTy) < 2 || !wordIs(selfTy, 0, "named") || (*(&get(*selfTy, 1))).text != futName { return false; };
+    idx = table.decls.lookupIndex(&futName);
+    if idx < 0 { return false; };
+    fd = table.decls.valueRefAt(idx);
+    if !(*fd).isStruct { return false; };
+    for fi in 0..size(&(*fd).structFields) {
+        f = &get((*fd).structFields, fi);
+        if (*f).name != "state" && (wordIs(&(*f).ty, 0, "ref") || wordIs(&(*f).ty, 0, "sref") || wordIs(&(*f).ty, 0, "lref")) {
+            return true;
+        };
+    };
+    return false;
+};
+
 fn fnHasRefSwapRef(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
     if size(&fnInfo.typeParams) > 0 { return false; };
     for blk in &fnInfo.blocks {
@@ -435,7 +462,7 @@ fn fnHasRefSwapRef(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) ->
                         lt = localTypeOf(fnInfo, (dest as Option::Some).value);
                         if lt is Option::Some {
                             dty = (lt as Option::Some).value;
-                            if holdsRefStored(storage, table, &dty) { return true; };
+                            if holdsRefStored(storage, table, &dty) && !isReadOnlyCoroutineStateSwap(storage, table, fnInfo, &dty) { return true; };
                         };
                     };
                 };
