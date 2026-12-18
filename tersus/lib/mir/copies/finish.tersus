@@ -257,10 +257,43 @@ fn unionTypeParams(fun: FullFunction, body: &FullFunction) -> FullFunction ~ {
     p4t1 = sliceTokens(header, 0, at); p4t1.push(intToken(size(out))); h = appendTokens(p4t1, &out);
     return FullFunction { header: appendTokens(h, sliceTokens(header, end, size(header))), ..fun };
 };
-fn stubClosure(bodies: &List<FullFunction>, stubs: &HashMap<String,FullFunction>, arena: &List<AstNode>) -> HashSet<String> ~ {
+fn invariantRewriteTargets(program: &FullProgram, ix: &FinishIndex, named: &HashMap<String, String>) -> HashMap<String, String> ~ {
+    let out: HashMap<String, String> = HashMap::new();
+    for d in &program.defs {
+        if d.kind = DefKind::BoundCall {
+            stub = defCanonicalName(&program.defs, d.targetDef);
+            if size(&stub.bytes) > 0 { out.insert(clone(d.canonicalName), stub); };
+        };
+    };
+    for row in &program.instances {
+        ivOpt = instanceAt(program, &row.name);
+        if ivOpt is Option::Some {
+            iv = (ivOpt as Option::Some).value;
+            if !iv.isBuiltin {
+                ck = concreteKey(&ix.fnDefs, &iv);
+                target = if ck is Option::Some { nameOf(named, &(ck as Option::Some).value) } else { clone(iv.function) };
+                if size(&target.bytes) > 0 && target != row.name {
+                    out.insert(clone(row.name), target);
+                };
+            };
+        };
+    };
+    return out;
+};
+fn stubClosure(bodies: &List<FullFunction>, invariants: &List<FullRecord>, invTargets: &HashMap<String, String>, stubs: &HashMap<String,FullFunction>, arena: &List<AstNode>) -> HashSet<String> ~ {
     seen = HashSet::new(); pending = [];
     for body in bodies {
         for n in usedNames(body, arena) { if HashMap::contains(stubs, n) { pending.push(clone(n)); }; };
+    };
+    for row in invariants {
+        for n in payloadNames(&row.tokens, arena, NameMode::Used).elements() {
+            if HashMap::contains(stubs, &n) {
+                pending.push(clone(n));
+            } else {
+                mapped = HashMap::lookup(invTargets, &n, String::new());
+                if size(&mapped.bytes) > 0 && HashMap::contains(stubs, &mapped) { pending.push(mapped); };
+            };
+        };
     };
     at = 0;
     while at < size(pending) [{ affirm at >= 0; }] ~ {
@@ -518,7 +551,7 @@ fn closeStubDispatch(fun: FullFunction, index: &HashMap<String, HashSet<String>>
     m = FnMeta { hasDispatch: true, dispatchTargets: orderedNames(&targets), ..fun.meta };
     return FullFunction { meta: m, ..fun };
 };
-fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, dispatch: List<DispatchEdge>) -> FullProgram ~ {
+fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, madeInvs: &List<FullRecord>, dispatch: List<DispatchEdge>) -> FullProgram ~ {
     ix = finishIndex(&program); kept = retained(&program, &ix, used); stubs = emptyFinishFunctions();
     keptRoots = roots;
     for b in &program.bounded {
@@ -535,14 +568,15 @@ fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &Ha
             };
         };
     };
+    invTargets = invariantRewriteTargets(&program, &ix, named);
     generated = genericBodies(&program, &ix, named, &kept, clone(program.arena));
     generic = emptyFinishFunctions();
-    usedStubs = stubClosure(&generated.funs, &stubs, &generated.arena);
+    usedStubs = stubClosure(&generated.funs, &program.invariants, &invTargets, &stubs, &generated.arena);
     for f in generated.funs { generic.insert(functionName(f), clone(f)); };
     for n in orderedNames(&usedStubs) { generic.insert(clone(n), HashMap::lookup(&stubs, n, noFunction())); };
-    return finishWithGenerics(program, &ix, &kept, keptRoots, entry, made, generic, generated.arena, generated.variadic, dispatchIndex(&dispatch));
+    return finishWithGenerics(program, &ix, &kept, keptRoots, entry, made, madeInvs, &invTargets, generic, generated.arena, generated.variadic, dispatchIndex(&dispatch));
 };
-fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, generic: HashMap<String,FullFunction>, arena: List<AstNode>, variadic: Bool, dispatch: HashMap<String, HashSet<String>>) -> FullProgram ~ {
+fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, madeInvs: &List<FullRecord>, invTargets: &HashMap<String, String>, generic: HashMap<String,FullFunction>, arena: List<AstNode>, variadic: Bool, dispatch: HashMap<String, HashSet<String>>) -> FullProgram ~ {
     if variadic {
         list = copyStorageName(&program, String::fromStr("List"));
         slice = packSlice(&list, arena); cons = packCons(&list, slice.arena); emptyT = tupleEmpty(&list, cons.arena); arena = emptyT.arena;
@@ -643,5 +677,19 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
     newEntry = normalizeFunctionAssoc(completeEntry(entry, ix, &markers, &markerEnv, &ctx), &program.assocTypes);
     generics = HashSet::new(); for g in &program.generics { generics.insert(clone(g.name)); };
     types = []; for t in &program.types { if !isDerived(&generics, &t.name) { types.push(normalizeRecordAssoc(clone(t), &program.assocTypes)); }; };
-    return FullProgram { defs: defs, types: types, ghostFns: outGhostFns, arena: arena, functions: out, entry: newEntry, bounded: [], boundedFacts: [], instances: [], shared: shared, ..program };
+    outInvs = [];
+    seenInvs = HashSet::new();
+    for invRow in &program.invariants {
+        rn = namedPayload(arena, clone(invRow.tokens), invTargets);
+        arena = rn.arena;
+        outInvs.push(FullRecord { name: clone(invRow.name), defId: invRow.defId, tokens: rn.row });
+        seenInvs.insert(clone(invRow.name));
+    };
+    for mInv in madeInvs {
+        if !HashSet::contains(&seenInvs, &mInv.name) {
+            seenInvs.insert(clone(mInv.name));
+            outInvs.push(clone(mInv));
+        };
+    };
+    return FullProgram { defs: defs, types: types, invariants: outInvs, ghostFns: outGhostFns, arena: arena, functions: out, entry: newEntry, bounded: [], boundedFacts: [], instances: [], shared: shared, ..program };
 };
