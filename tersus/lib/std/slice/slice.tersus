@@ -1,7 +1,7 @@
 import std::core::convert { AsRef, From };
 import std::core::ownership { Clone };
 pub import std::core::types { Slice };
-import std::core::types { List };
+import std::core::types { List, Option };
 import std::core::storage { listAsSlice, listSubSlice, sliceSub, sliceGet };
 import std::eq::eq { Eq };
 import std::ops { Sequence };
@@ -158,7 +158,96 @@ impl<T> BoxSlice<T> {
     };
 };
 
+// Result of Slice::splitAt: two borrowed sub-slices covering [0, mid) and [mid, len).
+struct SliceSplit<'a, T> {
+    pub left: Slice<'a, T>,
+    pub right: Slice<'a, T>,
+};
+
+// Zero-copy borrowed iterator over a Slice<'a, T>.
+struct Iter<'a, T> {
+    pub slice: Slice<'a, T>,
+    pub pos: Int,
+} invariant [{
+    affirm pos >= 0;
+    affirm pos <= slice.len;
+}];
+
+impl<'a, T> Iter<'a, T> {
+    fn new(slice: Slice<'a, T>) -> Iter<'a, T> from slice [{ }] [{
+        affirm return.pos = 0;
+        affirm return.slice.len = slice.len;
+    }] {
+        return Iter { slice: slice, pos: 0 };
+    };
+
+    fn remaining(self: &Self) -> Int [{ }] [{
+        affirm return = self.slice.len - self.pos;
+        affirm return >= 0;
+    }] {
+        return self.slice.len - self.pos;
+    };
+
+    fn isEmpty(self: &Self) -> Bool [{ }] [{
+        affirm return = (self.pos = self.slice.len);
+    }] {
+        return self.pos = self.slice.len;
+    };
+
+    fn asSlice(self: &Self) -> Slice<'a, T> from self [{ }] [{
+        affirm return.len = self.slice.len - self.pos;
+    }] {
+        return sliceSub(&self.slice, self.pos, self.slice.len);
+    };
+
+    fn skip(self: &mut Self, n: Int) -> Int writes(self) [{
+        affirm n >= 0;
+    }] [{
+        affirm (*self).slice.len = old((*self).slice.len);
+        affirm (*self).pos >= old((*self).pos);
+        affirm (*self).pos <= (*self).slice.len;
+    }] {
+        rem = (*self).slice.len - (*self).pos;
+        step = if n < rem { n } else { rem };
+        (*self).pos = (*self).pos + step;
+        return step;
+    };
+};
+
+impl<'a, T: Clone> Iter<'a, T> {
+    fn peek(self: &Self) -> Option<T> [{ }] [{ }] {
+        if self.pos >= self.slice.len { return Option::None; };
+        return Option::Some { value: sliceGet(&self.slice, self.pos) };
+    };
+
+    fn nextItem(self: &mut Self) -> T writes(self) [{
+        affirm (*self).pos < (*self).slice.len;
+    }] [{
+        affirm (*self).slice.len = old((*self).slice.len);
+        affirm (*self).pos = old((*self).pos) + 1;
+    }] {
+        v = sliceGet(&(*self).slice, (*self).pos);
+        (*self).pos = (*self).pos + 1;
+        return v;
+    };
+
+    fn next(self: &mut Self) -> Option<T> writes(self) [{ }] [{
+        affirm (*self).slice.len = old((*self).slice.len);
+        affirm (*self).pos >= old((*self).pos);
+        affirm old((*self).pos) < old((*self).slice.len) => (*self).pos = old((*self).pos) + 1;
+    }] {
+        if (*self).pos >= (*self).slice.len { return Option::None; };
+        v = sliceGet(&(*self).slice, (*self).pos);
+        (*self).pos = (*self).pos + 1;
+        return Option::Some { value: v };
+    };
+};
+
 impl<'a, T> Slice<'a, T> {
+    fn size(self: &Self) -> Int [{ }] [{ affirm return = self.len; affirm return >= 0; }] {
+        return self.len;
+    };
+
     fn isEmpty(self: &Self) -> Bool [{ }] [{ affirm return = (self.len = 0); }] {
         return self.len = 0;
     };
@@ -169,6 +258,22 @@ impl<'a, T> Slice<'a, T> {
         affirm return.len = end - start;
     }] {
         return sliceSub(self, start, end);
+    };
+
+    fn splitAt(self: &Self, mid: Int) -> SliceSplit<'a, T> from self [{
+        affirm mid >= 0; affirm mid <= self.len;
+    }] [{
+        affirm return.left.len = mid;
+        affirm return.right.len = self.len - mid;
+    }] {
+        return SliceSplit { left: sliceSub(self, 0, mid), right: sliceSub(self, mid, self.len) };
+    };
+
+    fn iter(self: &Self) -> Iter<'a, T> from self [{ }] [{
+        affirm return.pos = 0;
+        affirm return.slice.len = self.len;
+    }] {
+        return Iter { slice: sliceSub(self, 0, self.len), pos: 0 };
     };
 };
 
@@ -182,9 +287,19 @@ impl<T> Slice<T> {
     };
 };
 
-impl<T: Clone> Slice<T> {
+impl<'a, T: Clone> Slice<'a, T> {
     fn get(self: &Self, i: Int) -> T [{ affirm i >= 0; affirm i < self.len; }] [{ affirm return === sliceGet(self, i); }] {
         return sliceGet(self, i);
+    };
+
+    fn first(self: &Self) -> Option<T> [{ }] [{ }] {
+        if self.len = 0 { return Option::None; };
+        return Option::Some { value: sliceGet(self, 0) };
+    };
+
+    fn last(self: &Self) -> Option<T> [{ }] [{ }] {
+        if self.len = 0 { return Option::None; };
+        return Option::Some { value: sliceGet(self, self.len - 1) };
     };
 
     fn toList(self: &Self) -> List<T> [{ }] [{ affirm size(return) = self.len; }] {
@@ -200,8 +315,8 @@ impl<T: Clone> Slice<T> {
     };
 };
 
-impl<T: Clone + Eq> Slice<T> {
-    fn same(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+impl<'a, T: Clone + Eq> Slice<'a, T> {
+    fn same<'b>(self: &Self, other: &Slice<'b, T>) -> Bool [{ }] [{ }] {
         n = self.len;
         if n != other.len { return false; };
         i = 0;
@@ -211,4 +326,108 @@ impl<T: Clone + Eq> Slice<T> {
         };
         return true;
     };
+
+    fn startsWith<'b>(self: &Self, prefix: &Slice<'b, T>) -> Bool [{ }] [{ }] {
+        m = prefix.len;
+        if m > self.len { return false; };
+        i = 0;
+        while i < m [{ affirm i >= 0; affirm i <= m; }] shrinks m - i {
+            if sliceGet(self, i) != sliceGet(prefix, i) { return false; };
+            i = i + 1;
+        };
+        return true;
+    };
+
+    fn endsWith<'b>(self: &Self, suffix: &Slice<'b, T>) -> Bool [{ }] [{ }] {
+        m = suffix.len;
+        n = self.len;
+        if m > n { return false; };
+        off = n - m;
+        i = 0;
+        while i < m [{ affirm i >= 0; affirm i <= m; }] shrinks m - i {
+            if sliceGet(self, off + i) != sliceGet(suffix, i) { return false; };
+            i = i + 1;
+        };
+        return true;
+    };
+
+    fn contains(self: &Self, needle: &T) -> Bool [{ }] [{ }] {
+        n = self.len;
+        i = 0;
+        while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+            if sliceGet(self, i) = *needle { return true; };
+            i = i + 1;
+        };
+        return false;
+    };
 };
+
+impl<T> List<T> {
+    fn asSlice(self: &Self) -> Slice<T> from self [{ }] [{ affirm return.len = size(self); }] {
+        return listAsSlice(self);
+    };
+};
+
+// Verified copy-on-write slice/list container.
+enum Cow<'a, T> {
+    Borrowed { value: Slice<'a, T> },
+    Owned { value: List<T> },
+};
+
+impl<'a, T> Cow<'a, T> {
+    fn borrowed(s: Slice<'a, T>) -> Cow<'a, T> from s [{ }] [{ }] {
+        return Cow::Borrowed { value: s };
+    };
+
+    fn isBorrowed(self: &Self) -> Bool [{ }] [{ }] {
+        return self is Cow::Borrowed;
+    };
+
+    fn isOwned(self: &Self) -> Bool [{ }] [{ }] {
+        return self is Cow::Owned;
+    };
+
+    fn asSlice(self: &Self) -> Slice<T> from self [{ }] [{ }] {
+        match *self {
+            Cow::Borrowed { value: s } => { return ((*self) as Cow::Borrowed).value.sub(0, ((*self) as Cow::Borrowed).value.len); },
+            Cow::Owned { value: xs } => { return ((*self) as Cow::Owned).value.asSlice(); },
+        };
+    };
+
+    fn len(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        s = self.asSlice();
+        return s.len;
+    };
+
+    fn size(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        return self.len();
+    };
+
+    fn isEmpty(self: &Self) -> Bool [{ }] [{ }] {
+        return self.len() = 0;
+    };
+
+    fn ownedMut(self: &mut Self) -> &mut List<T> from self [{ affirm (*self) is Cow::Owned; }] [{ }] {
+        return &mut ((*self) as Cow::Owned).value;
+    };
+};
+
+impl<'a, T: Clone> Cow<'a, T> {
+    fn intoOwned(self: Self) -> List<T> [{ }] [{ }] {
+        match self {
+            Cow::Borrowed { value: s } => {
+                n = s.len;
+                out = [];
+                i = 0;
+                while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+                    elem = sliceGet(&s, i);
+                    out.push(elem);
+                    i = i + 1;
+                };
+                return out;
+            },
+            Cow::Owned { value: xs } => { return xs; },
+        };
+    };
+};
+

@@ -1,34 +1,104 @@
 import data::validator::validator { ExecutionStep, ValueRef };
 import mir::full::tokens { word };
 import mir::encode::wire { BuildState, EncStep, IdResult, StepsResult, ValidatorSymbol, applySymStep, assumeStep, encStep, freshLocal, internSymbol, localRef, operandAt };
+// Strip leading lifetime arguments (`'a`, `'static`, `'_`) from `<...>` in a
+// variant or enum name so `CowStr<'a>::Owned` and `Cow<'a, Int>::Owned` match
+// monomorphized `CowStr::Owned` / `Cow<Int>::Owned` across IsVariant & RequireVariant.
+fn stripVariantLifetimes(name: &String) -> String ~ {
+    n = size(&name.bytes);
+    lt = 0 - 1;
+    i = 0;
+    while i < n && lt < 0 [{ affirm i >= 0; affirm i <= n; affirm lt < n; }] ~ {
+        if toInt(get(&name.bytes, i)) = 60 { lt = i; };
+        i = i + 1;
+    };
+    if lt < 0 || lt + 1 >= n { return clone(name); };
+    depth = 0;
+    gt = 0 - 1;
+    j = lt;
+    while j < n && gt < 0 [{ affirm j >= 0; affirm j <= n; affirm gt < n; }] ~ {
+        b = toInt(get(&name.bytes, j));
+        if b = 60 { depth = depth + 1; }
+        else if b = 62 {
+            depth = depth - 1;
+            if depth = 0 { gt = j; };
+        };
+        j = j + 1;
+    };
+    if gt <= lt || gt >= n { return clone(name); };
+    // Fast path: lifetime args start with `'` followed by lowercase `a..z` or `_` (type params use uppercase `'T`).
+    if toInt(get(&name.bytes, lt + 1)) != 39 { return clone(name); };
+    if lt + 2 >= n { return clone(name); };
+    b1 = toInt(get(&name.bytes, lt + 2));
+    if !((b1 >= 97 && b1 <= 122) || b1 = 95) { return clone(name); };
+    // Keep non-lifetime top-level comma-separated arguments inside `<...>`.
+    let kept: List<String> = [];
+    start = lt + 1;
+    d2 = 0;
+    k = lt + 1;
+    while k <= gt [{ affirm k >= 0; affirm k <= gt + 1; affirm gt < n; affirm start >= 0; affirm start <= n; }] ~ {
+        atEnd = k = gt;
+        b2 = if atEnd { 44 } else { toInt(get(&name.bytes, k)) };
+        if !atEnd && b2 = 60 { d2 = d2 + 1; }
+        else if !atEnd && b2 = 62 && d2 > 0 { d2 = d2 - 1; }
+        else if d2 = 0 && b2 = 44 {
+            s = start;
+            while s < k && s < n && toInt(get(&name.bytes, s)) = 32 [{ affirm s >= 0; affirm s <= n; }] ~ { s = s + 1; };
+            e = k;
+            while e > s && e <= n && toInt(get(&name.bytes, e - 1)) = 32 [{ affirm e >= 0; affirm e <= n; }] ~ { e = e - 1; };
+            if e > s && s < n && e <= n {
+                isLt = false;
+                if e >= s + 2 && s + 1 < n && toInt(get(&name.bytes, s)) = 39 {
+                    c1 = toInt(get(&name.bytes, s + 1));
+                    if (c1 >= 97 && c1 <= 122) || c1 = 95 { isLt = true; };
+                };
+                if !isLt { kept.push(name.slice(s, e)); };
+            };
+            start = k + 1;
+        };
+        k = k + 1;
+    };
+    prefix = name.slice(0, lt);
+    suffix = if gt + 1 < n { name.slice(gt + 1, n) } else { String::new() };
+    if size(&kept) = 0 { return prefix.concat(&suffix); };
+    out = prefix.concatStr("<");
+    for ki in 0..size(&kept) {
+        if ki > 0 { out = out.concatStr(", "); };
+        out = out.concat(get(&kept, ki));
+    };
+    return out.concatStr(">").concat(&suffix);
+};
+
 fn variantFamily(name: &String) -> String ~ {
-    n = size(name.bytes);
+    canon = stripVariantLifetimes(name);
+    n = size(canon.bytes);
     depth = 0;
     lastColon = 0 - 1;
     i = 0;
     while i < n [{ affirm i >= 0; }] ~ {
-        b = toInt(get(&name.bytes, i));
+        b = toInt(get(&canon.bytes, i));
         if b = 60 { depth = depth + 1; }
         else if b = 62 && depth > 0 { depth = depth - 1; }
-        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&name.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&canon.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
         i = i + 1;
     };
-    if lastColon < 0 { return clone(name); };
-    return name.slice(0, lastColon);
+    if lastColon < 0 { return canon; };
+    return canon.slice(0, lastColon);
 };
 
 fn isEnumVariantName(name: &String) -> Bool ~ {
-    return variantFamily(name) != *name;
+    return variantFamily(name) != stripVariantLifetimes(name);
 };
 
 fn variantPredicate(name: &String, state: BuildState) -> IdResult ~ {
-    return internSymbol(ValidatorSymbol::IsVariant { name: clone(name) }, state);
+    return internSymbol(ValidatorSymbol::IsVariant { name: stripVariantLifetimes(name) }, state);
 };
 
 struct VariantRequirement { pub value: EncStep, pub state: BuildState };
 fn variantRequirement(name: &String, object: ValueRef, state: BuildState) -> VariantRequirement ~ {
-    family = internSymbol(ValidatorSymbol::EnumFamily { family: variantFamily(name) }, state);
-    variant = internSymbol(ValidatorSymbol::Variant { name: clone(name) }, family.state);
+    canon = stripVariantLifetimes(name);
+    family = internSymbol(ValidatorSymbol::EnumFamily { family: variantFamily(&canon) }, state);
+    variant = internSymbol(ValidatorSymbol::Variant { name: canon }, family.state);
     value = encStep(ExecutionStep::RequireVariant { object: object, family: family.id, constructor: variant.id });
     return VariantRequirement { value: value, state: variant.state };
 };

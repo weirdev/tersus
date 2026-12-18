@@ -1,4 +1,4 @@
-import std::core::types { List, Slice };
+import std::core::types { List, Slice, Option };
 import std::core::storage { listAsSlice, listSubSlice, sliceSub, sliceSubVal, sliceGetByte, sliceWriteBytes, sliceWriteErrorBytes, listWriteBytes, listWriteBytesRange, listWriteErrorBytes, listFileSize, listReadFile, listWriteFile };
 import std::core::convert { AsMut, AsRef, From };
 import std::core::ownership { Clone };
@@ -766,8 +766,7 @@ impl<'a> Hash for Str<'a> {
 
 impl<'a> Format for Str<'a> {
     fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }] {
-        s = self.toString();
-        return out.pushStr(&s);
+        return out.pushStrView(self);
     };
 };
 
@@ -818,5 +817,273 @@ impl AsRef<List<Byte>> for String {
 impl AsMut<List<Byte>> for String {
     fn asMut(self: &mut Self) -> &mut List<Byte> from self [{ }] [{ }] {
         return &mut self.bytes;
+    };
+};
+
+// Zero-copy Str<'a> helpers, Lines/Split cursors, and verified CowStr<'a>.
+
+fn isAsciiWhitespace(b: Byte) -> Bool [{ }] [{ }] {
+    x = toInt(b);
+    return x = 32 || x = 9 || x = 10 || x = 12 || x = 13;
+};
+
+// Zero-copy line cursor over a borrowed Str<'a>: returned slices borrow from `src`, not `&mut self`,
+// so callers can advance in a loop or hold multiple yielded line slices simultaneously.
+struct Lines {
+    pub pos: Int,
+} invariant [{
+    affirm pos >= 0;
+}];
+
+impl Lines {
+    fn new() -> Lines [{ }] [{ affirm return.pos = 0; }] {
+        return Lines { pos: 0 };
+    };
+
+    fn isEmpty<'a>(self: &Self, src: &Str<'a>) -> Bool [{ }] [{ affirm return = (self.pos >= src.bytes.len); }] {
+        return self.pos >= src.bytes.len;
+    };
+
+    fn remaining<'a>(self: &Self, src: &Str<'a>) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm self.pos <= src.bytes.len => return = src.bytes.len - self.pos;
+    }] {
+        if self.pos >= src.bytes.len { return 0; };
+        return src.bytes.len - self.pos;
+    };
+
+    fn nextLine<'a>(self: &mut Self, src: &Str<'a>) -> Str<'a> writes(self) from src [{
+        affirm (*self).pos < src.bytes.len;
+    }] [{
+        affirm (*self).pos > old((*self).pos);
+        affirm (*self).pos <= src.bytes.len;
+    }] {
+        n = src.bytes.len;
+        p = (*self).pos;
+        nl = src.find(toByte(10), p);
+        if nl < n {
+            end = if nl > p && sliceGetByte(&src.bytes, nl - 1) = toByte(13) { nl - 1 } else { nl };
+            line = src.sub(p, end);
+            (*self).pos = nl + 1;
+            return line;
+        };
+        line = src.sub(p, n);
+        (*self).pos = n;
+        return line;
+    };
+
+    fn next<'a>(self: &mut Self, src: &Str<'a>) -> Option<Str<'a>> writes(self) from src [{ }] [{
+        affirm (*self).pos >= old((*self).pos);
+        affirm old((*self).pos) < src.bytes.len => (*self).pos > old((*self).pos);
+        affirm old((*self).pos) < src.bytes.len => (*self).pos <= src.bytes.len;
+    }] {
+        if (*self).pos >= src.bytes.len { return Option::None; };
+        return Option::Some { value: (*self).nextLine(src) };
+    };
+};
+
+// Zero-copy byte-delimiter cursor over a borrowed Str<'a>: returned slices borrow from `src`.
+// `pos` ranges over `0..=src.bytes.len` while yielding segments, and advances to `src.bytes.len + 1`
+// after the final segment so `src.bytes.len + 1 - sp.pos` strictly shrinks with zero control flow.
+struct Split {
+    sep: Byte,
+    pub pos: Int,
+} invariant [{
+    affirm pos >= 0;
+}];
+
+impl Split {
+    fn new(sep: Byte) -> Split [{ }] [{ affirm return.pos = 0; }] {
+        return Split { sep: sep, pos: 0 };
+    };
+
+    fn isDone<'a>(self: &Self, src: &Str<'a>) -> Bool [{ }] [{ affirm return = (self.pos > src.bytes.len); }] {
+        return self.pos > src.bytes.len;
+    };
+
+    fn nextPart<'a>(self: &mut Self, src: &Str<'a>) -> Str<'a> writes(self) from src [{
+        affirm (*self).pos <= src.bytes.len;
+    }] [{
+        affirm (*self).pos > old((*self).pos);
+        affirm (*self).pos <= src.bytes.len + 1;
+    }] {
+        n = src.bytes.len;
+        p = (*self).pos;
+        at = src.find((*self).sep, p);
+        if at < n {
+            part = src.sub(p, at);
+            (*self).pos = at + 1;
+            return part;
+        };
+        part = src.sub(p, n);
+        (*self).pos = n + 1;
+        return part;
+    };
+
+    fn next<'a>(self: &mut Self, src: &Str<'a>) -> Option<Str<'a>> writes(self) from src [{ }] [{
+        affirm (*self).pos >= old((*self).pos);
+        affirm old((*self).pos) <= src.bytes.len => (*self).pos > old((*self).pos);
+        affirm old((*self).pos) <= src.bytes.len => (*self).pos <= src.bytes.len + 1;
+    }] {
+        if (*self).pos > src.bytes.len { return Option::None; };
+        return Option::Some { value: (*self).nextPart(src) };
+    };
+};
+
+impl<'a> Str<'a> {
+    fn trimStart(self: &Self) -> Str<'a> from self [{ }] [{ affirm return.bytes.len <= self.bytes.len; }] {
+        n = self.bytes.len;
+        i = 0;
+        while i < n && isAsciiWhitespace(sliceGetByte(&self.bytes, i)) [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+            i = i + 1;
+        };
+        return self.sub(i, n);
+    };
+
+    fn trimEnd(self: &Self) -> Str<'a> from self [{ }] [{ affirm return.bytes.len <= self.bytes.len; }] {
+        end = self.bytes.len;
+        while end > 0 && isAsciiWhitespace(sliceGetByte(&self.bytes, end - 1)) [{ affirm end >= 0; affirm end <= self.bytes.len; }] shrinks end {
+            end = end - 1;
+        };
+        return self.sub(0, end);
+    };
+
+    fn trim(self: &Self) -> Str<'a> from self [{ }] [{ affirm return.bytes.len <= self.bytes.len; }] {
+        n = self.bytes.len;
+        i = 0;
+        while i < n && isAsciiWhitespace(sliceGetByte(&self.bytes, i)) [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+            i = i + 1;
+        };
+        end = n;
+        while end > i && isAsciiWhitespace(sliceGetByte(&self.bytes, end - 1)) [{ affirm end >= i; affirm end <= n; }] shrinks end - i {
+            end = end - 1;
+        };
+        return self.sub(i, end);
+    };
+
+    fn stripPrefix<'b>(self: &Self, prefix: &Str<'b>) -> Option<Str<'a>> from self [{ }] [{ }] {
+        if !self.startsWith(prefix) { return Option::None; };
+        m = prefix.bytes.len;
+        n = self.bytes.len;
+        if m > n { return Option::None; };
+        return Option::Some { value: self.sub(m, n) };
+    };
+
+    fn stripSuffix<'b>(self: &Self, suffix: &Str<'b>) -> Option<Str<'a>> from self [{ }] [{ }] {
+        if !self.endsWith(suffix) { return Option::None; };
+        m = suffix.bytes.len;
+        n = self.bytes.len;
+        if m > n { return Option::None; };
+        return Option::Some { value: self.sub(0, n - m) };
+    };
+
+    fn lines(self: &Self) -> Lines [{ }] [{ affirm return.pos = 0; }] {
+        return Lines::new();
+    };
+
+    fn split(self: &Self, sep: Byte) -> Split [{ }] [{ affirm return.pos = 0; }] {
+        return Split::new(sep);
+    };
+};
+
+impl String {
+    fn lines(self: &Self) -> Lines [{ }] [{ affirm return.pos = 0; }] {
+        return Lines::new();
+    };
+
+    fn split(self: &Self, sep: Byte) -> Split [{ }] [{ affirm return.pos = 0; }] {
+        return Split::new(sep);
+    };
+};
+
+// Verified copy-on-write string: borrows Str<'a> without allocating until mutation is requested.
+enum CowStr<'a> {
+    Borrowed { value: Str<'a> },
+    Owned { value: String },
+};
+
+impl<'a> CowStr<'a> {
+    fn borrowed(s: Str<'a>) -> CowStr<'a> from s [{ }] [{ }] {
+        return CowStr::Borrowed { value: s };
+    };
+
+    fn isBorrowed(self: &Self) -> Bool [{ }] [{ }] {
+        return self is CowStr::Borrowed;
+    };
+
+    fn isOwned(self: &Self) -> Bool [{ }] [{ }] {
+        return self is CowStr::Owned;
+    };
+
+    fn asStr(self: &Self) -> Str from self [{ }] [{ }] {
+        match *self {
+            CowStr::Borrowed { value: v } => { return ((*self) as CowStr::Borrowed).value.sub(0, ((*self) as CowStr::Borrowed).value.bytes.len); },
+            CowStr::Owned { value: s } => { return ((*self) as CowStr::Owned).value.asStr(); },
+        };
+    };
+
+    fn len(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        v = self.asStr();
+        return v.bytes.len;
+    };
+
+    fn size(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        return self.len();
+    };
+
+    fn isEmpty(self: &Self) -> Bool [{ }] [{ }] {
+        return self.len() = 0;
+    };
+
+    fn intoOwned(self: Self) -> String [{ }] [{ }] {
+        return match self {
+            CowStr::Borrowed { value: v } => v.toString(),
+            CowStr::Owned { value: s } => s,
+        };
+    };
+
+    fn ownedMut(self: &mut Self) -> &mut String from self [{ affirm (*self) is CowStr::Owned; }] [{ }] {
+        return &mut ((*self) as CowStr::Owned).value;
+    };
+
+    fn same<'b>(self: &Self, other: &CowStr<'b>) -> Bool [{ }] [{ }] {
+        a = self.asStr();
+        b = other.asStr();
+        return a.same(&b);
+    };
+};
+
+impl<'a> Eq for CowStr<'a> {
+    fn eq(self: &Self, other: &Self) -> Bool [{ }] [{
+        affirm return === true => CowStr::asStr(self) = CowStr::asStr(other);
+    }] {
+        a = self.asStr();
+        b = other.asStr();
+        return a = b;
+    };
+};
+
+impl<'a> Hash for CowStr<'a> {
+    fn hash(self: &Self) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm return < 2147483647;
+        affirm return = hashBytes(CowStr::asStr(self));
+    }] {
+        v = self.asStr();
+        return hashBytes(&v);
+    };
+    ghost fn hashEq(self: &Self, other: &Self) -> Int [{
+        affirm self = other;
+    }] [{
+        affirm Hash::hash(self) = Hash::hash(other);
+    }] {
+        return 0;
+    };
+};
+
+impl<'a> Format for CowStr<'a> {
+    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }] {
+        v = self.asStr();
+        return out.pushStrView(&v);
     };
 };
