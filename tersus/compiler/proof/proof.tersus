@@ -40,14 +40,13 @@ fn sortBlocksNumeric(blocks: &List<FullBlock>) -> List<FullBlock> ~ {
     return out;
 };
 fn dedupeBlock(block: &FullBlock, seen: &mut HashSet<String>) -> FullBlock ~ {
-    let kept: List<List<Token>> = [];
+    let kept: List<List<Token>> = List::withCapacity(size(&block.lines));
     for row in &block.lines {
         if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
             at = envEnd(row, 2);
             if at >= 0 && at < size(row) {
                 fname = textAt(row, at);
-                if !seen.contains(&fname) {
-                    seen.insert(fname);
+                if seen.insert(fname) {
                     kept.push(clone(row));
                 };
             } else {
@@ -61,11 +60,13 @@ fn dedupeBlock(block: &FullBlock, seen: &mut HashSet<String>) -> FullBlock ~ {
 };
 fn dedupeFunction(fun: &FullFunction, seen: &mut HashSet<String>) -> FullFunction ~ {
     ordered = sortBlocksNumeric(&fun.blocks);
-    let blocksOut: List<FullBlock> = [];
+    let blocksOut: List<FullBlock> = List::withCapacity(size(&ordered));
     for b in &ordered {
         blocksOut.push(dedupeBlock(b, seen));
     };
-    return FullFunction { blocks: blocksOut, ..clone(fun) };
+    out = clone(fun);
+    out.blocks = blocksOut;
+    return out;
 };
 
 // Matches Pipeline.oneMarkerEach exact order: main first (blocks by ascending BlockId),
@@ -74,15 +75,18 @@ fn oneMarkerEach(p: FullProgram) -> FullProgram ~ {
     let seen: HashSet<String> = HashSet::new();
     mainOut = dedupeFunction(&p.entry, &mut seen);
 
-    let fnKeys: List<String> = [];
+    let fnKeys: List<String> = List::withCapacity(size(&p.functions));
     for f in &p.functions { fnKeys.push(textAt(&f.header, 1)); };
-    let fnsOut: List<FullFunction> = [];
+    let fnsOut: List<FullFunction> = List::withCapacity(size(&p.functions));
     for idx in keyOrder(&fnKeys, false) {
         if idx >= 0 && idx < size(&p.functions) {
             fnsOut.push(dedupeFunction(get(&p.functions, idx), &mut seen));
         };
     };
-    return FullProgram { entry: mainOut, functions: fnsOut, ..p };
+    out = p;
+    out.entry = mainOut;
+    out.functions = fnsOut;
+    return out;
 };
 fn functionHasPackClosure(fun: &FullFunction) -> Bool ~ {
     for b in &fun.blocks {
@@ -165,7 +169,7 @@ fn extractModelStorage(core: FullProgram) -> PrepResult ~ {
             };
         };
     };
-    let byName: HashMap<String, Int> = HashMap::new();
+    let byName: HashMap<String, Int> = HashMap::withCapacity(size(&core.functions));
     let work: List<String> = [];
     for i in 0..size(&core.functions) {
         f = get(&core.functions, i);
@@ -186,8 +190,7 @@ fn extractModelStorage(core: FullProgram) -> PrepResult ~ {
                 for row in &b.lines {
                     if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") {
                         cn = textAt(row, 3);
-                        if HashMap::contains(&byName, &cn) && !keepFns.contains(&cn) {
-                            keepFns.insert(clone(cn));
+                        if HashMap::contains(&byName, &cn) && keepFns.insert(clone(cn)) {
                             work.push(cn);
                         };
                     };
@@ -215,22 +218,20 @@ fn extractModelStorage(core: FullProgram) -> PrepResult ~ {
         bn = baseNameOf(&r.name);
         if modelTypes.contains(&bn) || bn.eqStr("std$core$types$Slice") { keptInvs.push(clone(r)); };
     };
-    view = FullProgram {
-        types: keptTypes,
-        generics: keptGenerics,
-        invariants: keptInvs,
-        bounded: [],
-        boundedFacts: [],
-        instances: [],
-        functions: keptFns,
-        trailer: emptyTrailer(),
-        ..core
-    };
+    view = core;
+    view.types = keptTypes;
+    view.generics = keptGenerics;
+    view.invariants = keptInvs;
+    view.bounded = [];
+    view.boundedFacts = [];
+    view.instances = [];
+    view.functions = keptFns;
+    view.trailer = emptyTrailer();
     return PrepResult { ok: true, error: String::new(), mono: true, view: view };
 };
 fn prepareProofView(p: FullProgram) -> PrepResult ~ {
-    deduped = oneMarkerEach(p);
-    view = FullProgram { trailer: emptyTrailer(), ..deduped };
+    view = oneMarkerEach(p);
+    view.trailer = emptyTrailer();
     mono = false;
     for f in &view.functions {
         if functionIsGeneric(f) { mono = true; };
@@ -249,11 +250,11 @@ impl Clone for Verdict { };
 
 struct DecPos { pub ok: Bool, pub value: Int, pub next: Int };
 impl Clone for DecPos { };
-fn startsBytes(bs: &List<Byte>, pos: Int, lit: &String) -> Bool ~ {
-    n = size(&lit.bytes);
+fn startsBytes<'a>(bs: &List<Byte>, pos: Int, lit: &Str<'a>) -> Bool ~ {
+    n = lit.bytes.len;
     if pos < 0 || pos + n > size(bs) { return false; };
     for i in 0..n [{ affirm pos >= 0; affirm pos + n <= size(bs); }] {
-        if toInt(get(bs, pos + i)) != toInt(get(&lit.bytes, i)) { return false; };
+        if get(bs, pos + i) != lit.get(i) { return false; };
     };
     return true;
 };
@@ -317,29 +318,30 @@ fn firstLineOf(s: &String) -> String ~ {
 fn parseEncodedFrames(encoded: &String) -> EncodedBatch ~ {
     bs = &encoded.bytes;
     n = size(bs);
-    if startsBytes(bs, 0, String::fromStr("ERR ")) {
+    if startsBytes(bs, 0, "ERR ") {
         line0 = firstLineOf(encoded);
         tok = tokenizeMir(&line0);
         if tok.out is Option::Some {
             tv = (tok.out as Option::Some).value;
             if size(&tv) >= 2 && quotedAt(&tv, 1) {
                 why = textAt(&tv, 1);
-                return EncodedBatch { ok: false, error: String::fromStr("Validation failed: the program uses a feature the Tersus validator does not model yet: ").concat(&why), frames: [] };
+                return EncodedBatch { ok: false, error: "Validation failed: the program uses a feature the Tersus validator does not model yet: ".concatString(&why), frames: [] };
             };
         };
-        return EncodedBatch { ok: false, error: String::fromStr("Validation failed: ").concat(&line0), frames: [] };
+        return EncodedBatch { ok: false, error: "Validation failed: ".concatString(&line0), frames: [] };
     };
-    if n < 4 || !startsBytes(bs, 0, String::fromStr("OK ")) {
-        return EncodedBatch { ok: false, error: String::fromStr("validation encoder did not return OK: ").concat(encoded), frames: [] };
+    if n < 4 || !startsBytes(bs, 0, "OK ") {
+        return EncodedBatch { ok: false, error: "validation encoder did not return OK: ".concatString(encoded), frames: [] };
     };
     cnt = parseDecAt(bs, 3);
     if !cnt.ok || cnt.value <= 0 || cnt.next < 0 || cnt.next >= n || toInt(get(bs, cnt.next)) != 10 {
         return EncodedBatch { ok: false, error: String::fromStr("malformed validation encoder OK header"), frames: [] };
     };
     pos = cnt.next + 1;
-    let frames: List<EncodedFrame> = [];
+    capF = if cnt.value <= n { cnt.value } else { 0 };
+    let frames: List<EncodedFrame> = List::withCapacity(capF);
     for k in 0..cnt.value {
-        if pos < 0 || !startsBytes(bs, pos, String::fromStr("ENTRY \"")) {
+        if pos < 0 || !startsBytes(bs, pos, "ENTRY \"") {
             return EncodedBatch { ok: false, error: String::fromStr("missing or malformed ENTRY frame"), frames: [] };
         };
         afterQ = skipQuotedAt(bs, pos + 7);
@@ -368,24 +370,30 @@ fn parseEncodedFrames(encoded: &String) -> EncodedBatch ~ {
     return EncodedBatch { ok: true, error: String::new(), frames: frames };
 };
 fn packFramesBatch(frames: &List<EncodedFrame>) -> String ~ {
-    let out: List<Byte> = [];
     hdr = String::fromInt(size(frames));
-    for b in &hdr.bytes { out.push(b); };
-    out.push(toByte(10));
+    total = size(&hdr.bytes) + 1;
     for f in frames {
-        for b in &f.payload.bytes { out.push(b); };
+        pLen = size(&f.payload.bytes);
+        total = total + pLen + 1;
+    };
+    if total < 0 { total = 0; };
+    out = String { bytes: List::withCapacity(total) };
+    d0 = out.pushStr(&hdr);
+    d1 = out.pushByte(toByte(10));
+    for f in frames {
+        d2 = out.pushStr(&f.payload);
         pLen = size(&f.payload.bytes);
         if pLen = 0 || toInt(get(&f.payload.bytes, pLen - 1)) != 10 {
-            out.push(toByte(10));
+            d3 = out.pushByte(toByte(10));
         };
     };
-    return String::fromBytes(out);
+    return out;
 };
 fn parseValidatorVerdict(out: &String, err: &String) -> Verdict ~ {
     badOutcome = ValidationOutcome::Malformed { block: 0 - 1, step: 0 - 1 };
     bad = Verdict { ok: false, outcome: badOutcome, index: 0, error: String::fromStr("malformed validator verdict") };
     if size(&err.bytes) > 0 {
-        return Verdict { ok: false, outcome: badOutcome, index: 0, error: String::fromStr("validator wrote to stderr: ").concat(err) };
+        return Verdict { ok: false, outcome: badOutcome, index: 0, error: "validator wrote to stderr: ".concatString(err) };
     };
     bs = &out.bytes;
     n = size(bs);

@@ -9,7 +9,7 @@ import std::pool { FixedThreadPool, ThreadPool };
 import std::sync::channel { MpmcChannel, RecvResult };
 import std::process { Output, id };
 import std::async::process { AsyncCommand };
-import data::codec::codec { Token, isRegionParamName, regionParamBase };
+import data::codec::codec { Token, isRegionParamName, regionParamBase, pushIntDigits };
 import data::meta::meta { FnKind };
 import data::prof::prof { profAllocIsEnabled };
 import data::reader::reader { tokenizeMir };
@@ -30,8 +30,8 @@ import compiler::elf { AuditResult, auditElfPathAsync };
 import compiler::os {
     DirListing, ExecOut, MaybeString, ReadBytes, Worker, absPath,
     closeWorker, countNewlines, dirName,
-    ensureDir, ensureDirAsync, execMemfd, getCwd, getEnv, getExePath, isDirAsync, isFileAsync,
-    joinPath, listDirectoryAsync, monotonicMs, readFileAll, readFileAllAsync,
+    ensureDir, ensureDirAsync, execMemfd, getCwd, getEnvStr, getExePath, isDirAsync, isFileAsync,
+    joinPath, joinPathStr, listDirectoryAsync, monotonicMs, readFileAll, readFileAllAsync,
     removeTreeAsync, renamePathAsync, sha256FileAsync, sha256String,
     splitLines, startWorker, strSlice, stringToMemfd, trimAscii,
     unlinkPathAsync, writeFileAtomic, writeFileAtomicAsync,
@@ -101,41 +101,63 @@ fn eprintLine(msg: &String) -> Int ~ {
     d2 = "\n".printError();
     return 0;
 };
-fn failLine(prefix: &String, msg: &String) -> Int ~ {
-    s = prefix.clone().concat(msg);
-    return eprintLine(&s);
+fn eprintStr<'a>(msg: &Str<'a>) -> Int ~ {
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 0;
+};
+fn failLine<'a>(prefix: &Str<'a>, msg: &String) -> Int ~ {
+    d1 = prefix.printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 0;
+};
+fn parsedFullErr(msg: String) -> ParsedFull ~ {
+    return ParsedFull { ok: false, error: msg, program: noFull() };
+};
+fn linkErr(msg: String) -> LinkOut ~ {
+    return LinkOut { ok: false, error: msg, linkedMir: String::new(), linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: String::new() };
+};
+fn valErr(msg: String) -> ValInfo ~ {
+    return ValInfo { ok: false, error: msg, path: String::new(), hash16: String::new() };
 };
 fn profEnabled() -> Bool ~ {
-    ev = getEnv(String::fromStr("TERSUS_PROFILE"));
+    ev = getEnvStr("TERSUS_PROFILE");
     if ev.ok && ev.value.eqStr("1") {
         da = profAllocIsEnabled();
         return true;
     };
     return false;
 };
-fn dumpPassSanitize(label: &String) -> String ~ {
-    let out: List<Byte> = [];
-    n = size(&label.bytes);
+fn dumpPassSanitize<'a>(label: &Str<'a>) -> String ~ {
+    n = label.bytes.len;
+    if n = 0 { return String::fromStr("req"); };
+    let out: List<Byte> = List::withCapacity(n);
     for i in 0..n {
-        b = get(&label.bytes, i);
+        b = label.get(i);
         c = toInt(b);
         ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 45 || c = 95;
         if ok { out.push(b); } else { out.push(toByte(95)); };
     };
-    if size(&out) = 0 { return String::fromStr("req"); };
     return String::fromBytes(out);
 };
-fn maybeDumpPass(kind: &String, label: &String, body: &String) -> Int ~ {
-    ev = getEnv(String::fromStr("TERSUS_DUMP_PASS_DIR"));
+fn maybeDumpPass<'a, 'b>(kind: &Str<'a>, label: &Str<'b>, body: &String) -> Int ~ {
+    ev = getEnvStr("TERSUS_DUMP_PASS_DIR");
     if !ev.ok || size(&ev.value.bytes) = 0 { return 0; };
     dir = ev.value;
     if !ensureDir(&dir) { return 0; };
     pid = id();
     seq = intrinsic::atomicRmw64(rtWordAddr(slotDumpSeq()), 1, 1, 0) + 1;
     safe = dumpPassSanitize(label);
-    pidStr = String::fromInt(pid);
-    seqStr = String::fromInt(seq);
-    fname = pidStr.concatStr("_").concat(&seqStr).concatStr("_").concat(kind).concatStr("_").concat(&safe).concatStr(".req");
+    fname = String { bytes: List::withCapacity(64) };
+    d0 = pushIntDigits(&mut fname, pid);
+    d1 = fname.pushByte(toByte(95));
+    d2 = pushIntDigits(&mut fname, seq);
+    d3 = fname.pushByte(toByte(95));
+    d4 = fname.pushStrView(kind);
+    d5 = fname.pushByte(toByte(95));
+    d6 = fname.pushStr(&safe);
+    d7 = fname.pushStrView(".req");
     path = joinPath(&dir, &fname);
     dw = writeFileAtomic(&path, body, 384);
     return 0;
@@ -146,18 +168,28 @@ fn forwardProfStderr(stderrText: &String) -> Int ~ {
     };
     return 0;
 };
-fn profLog(prof: Bool, phase: &String, startMs: Int) -> Int ~ {
+fn profLog<'a>(prof: Bool, phase: &Str<'a>, startMs: Int) -> Int ~ {
     if !prof { return 0; };
     dt = monotonicMs() - startMs;
-    dtStr = String::fromInt(dt);
-    line = "[PROF] ".concatString(phase).concatStr(": ").concat(&dtStr).concatStr("ms");
-    return eprintLine(&line);
+    line = String { bytes: List::withCapacity(64) };
+    d0 = line.pushStrView("[PROF] ");
+    d1 = line.pushStrView(phase);
+    d2 = line.pushStrView(": ");
+    d3 = pushIntDigits(&mut line, dt);
+    d4 = line.pushStrView("ms\n");
+    d5 = line.printError();
+    return 0;
 };
-fn profLogDur(prof: Bool, phase: &String, durMs: Int) -> Int ~ {
+fn profLogDur<'a>(prof: Bool, phase: &Str<'a>, durMs: Int) -> Int ~ {
     if !prof { return 0; };
-    dtStr = String::fromInt(durMs);
-    line = "[PROF] ".concatString(phase).concatStr(": ").concat(&dtStr).concatStr("ms");
-    return eprintLine(&line);
+    line = String { bytes: List::withCapacity(64) };
+    d0 = line.pushStrView("[PROF] ");
+    d1 = line.pushStrView(phase);
+    d2 = line.pushStrView(": ");
+    d3 = pushIntDigits(&mut line, durMs);
+    d4 = line.pushStrView("ms\n");
+    d5 = line.printError();
+    return 0;
 };
 fn programNeedsSpawnCheck(p: &FullProgram) -> Bool ~ {
     for f in &p.functions {
@@ -192,7 +224,7 @@ fn programNeedsSpawnCheck(p: &FullProgram) -> Bool ~ {
     return true;
 };
 fn parseFullLines(lines: &List<String>) -> ParsedFull ~ {
-    let rows: List<List<Token>> = [];
+    let rows: List<List<Token>> = List::withCapacity(size(lines));
     for l in lines {
         tok = tokenizeMir(l);
         if tok.out is Option::None { return ParsedFull { ok: false, error: String::fromStr("malformed MIR record line"), program: noFull() }; };
@@ -243,20 +275,36 @@ fn captureEmitPrep(p: &FullProgram) -> StatusOut ~ {
     if r is Result::Err { return statusErr((r as Result::Err).error); };
     return statusOk(String::fromBytes(cur.intoInner()));
 };
-fn runE0(e0: &Worker, body: &String, label: &String) -> StatusOut ~ {
-    dd = maybeDumpPass(String::fromStr("em"), label, body);
+fn runE0<'a>(e0: &Worker, body: &String, label: &Str<'a>) -> StatusOut ~ {
+    dd = maybeDumpPass("em", label, body);
     res = callE0Worker(e0, body);
-    if !res.ok { return statusErr("emitter worker failed during ".concatString(label)); };
+    if !res.ok { return statusErr("emitter worker failed during ".concat(label)); };
     if res.code != 0 {
         if size(&res.stderr.bytes) > 0 { return statusErr(trimAscii(&res.stderr)); };
-        return statusErr("emitter pass ".concatString(label).concatStr(" exited nonzero"));
+        return statusErr("emitter pass ".concat(label).concatStr(" exited nonzero"));
     };
     dp = forwardProfStderr(&res.stderr);
     return statusOk(res.stdout);
 };
 fn buildCheckSpawnsReq(mir: &String) -> String ~ {
-    lcStr = String::fromInt(countNewlines(mir));
-    return "pass check-spawns\nprogram ".concatString(&lcStr).concatStr("\n").concat(mir);
+    n = size(&mir.bytes);
+    cap = if n <= 9223372036854775750 { n + 48 } else { n };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView("pass check-spawns\nprogram ");
+    d1 = pushIntDigits(&mut out, countNewlines(mir));
+    d2 = out.pushByte(toByte(10));
+    d3 = out.pushStr(mir);
+    return out;
+};
+fn buildFinishLoweredReq(mir: &String) -> String ~ {
+    n = size(&mir.bytes);
+    cap = if n <= 9223372036854775750 { n + 48 } else { n };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView("pass finish-lowered\nprogram ");
+    d1 = pushIntDigits(&mut out, countNewlines(mir));
+    d2 = out.pushByte(toByte(10));
+    d3 = out.pushStr(mir);
+    return out;
 };
 fn lptUnitOrder(units: &List<ElaboratedUnit>) -> List<Int> ~ {
     total = size(units);
@@ -291,7 +339,7 @@ fn lptUnitOrder(units: &List<ElaboratedUnit>) -> List<Int> ~ {
 };
 fn finishWorkersCount(nUnits: Int) -> Int ~ {
     workers = 4;
-    wEnv = getEnv(String::fromStr("TERSUS_FINISH_WORKERS"));
+    wEnv = getEnvStr("TERSUS_FINISH_WORKERS");
     if wEnv.ok && size(&wEnv.value.bytes) > 0 {
         wp = parseNonNegInt(&wEnv.value);
         if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
@@ -303,14 +351,13 @@ fn finishWorkersCount(nUnits: Int) -> Int ~ {
 struct FinishUnitsOut { ok: Bool, error: String, mirs: List<String> };
 fn finishUnitsSeq(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnitsOut ~ {
     let empty: List<String> = [];
-    let out: List<String> = [];
+    let out: List<String> = List::withCapacity(size(units));
     for u in units {
         uMir = captureFullMir(&u.program);
         if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty }; };
-        uLines = String::fromInt(countNewlines(&uMir.value));
-        finReq = "pass finish-lowered\nprogram ".concatString(&uLines).concatStr("\n").concat(&uMir.value);
-        fin = runE0(e0, &finReq, String::fromStr("finish-lowered"));
-        if !fin.ok { return FinishUnitsOut { ok: false, error: String::fromStr("Lowering failed: ").concat(&fin.error), mirs: empty }; };
+        finReq = buildFinishLoweredReq(&uMir.value);
+        fin = runE0(e0, &finReq, "finish-lowered");
+        if !fin.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty }; };
         out.push(fin.value);
     };
     return FinishUnitsOut { ok: true, error: String::new(), mirs: out };
@@ -345,9 +392,8 @@ fn runFinishThreadWorker(exePath: &String, workCh: MpmcChannel<FinishWork>, resC
             if !uMir.ok {
                 dS1 = resCh.send(FinishItem { idx: item.idx, ok: false, error: uMir.error, mir: String::new(), workerDone: false });
             } else {
-                uLines = String::fromInt(countNewlines(&uMir.value));
-                finReq = "pass finish-lowered\nprogram ".concatString(&uLines).concatStr("\n").concat(&uMir.value);
-                fin = runE0(&cw, &finReq, String::fromStr("finish-lowered"));
+                finReq = buildFinishLoweredReq(&uMir.value);
+                fin = runE0(&cw, &finReq, "finish-lowered");
                 if !fin.ok {
                     dS2 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&fin.error), mir: String::new(), workerDone: false });
                 } else {
@@ -490,7 +536,7 @@ fn emptyWorkerCache() -> WorkerCacheState ~ {
     return WorkerCacheState { f0StdLoaded: HashSet::new(), e0UnitKeys: HashSet::new() };
 };
 fn stdCacheDisabled() -> Bool ~ {
-    ev = getEnv(String::fromStr("TERSUS_NO_STD_CACHE"));
+    ev = getEnvStr("TERSUS_NO_STD_CACHE");
     return ev.ok && (ev.value.eqStr("1") || ev.value.eqStr("true"));
 };
 fn splitCommaList(s: &String) -> List<String> ~ {
@@ -511,10 +557,16 @@ fn splitCommaList(s: &String) -> List<String> ~ {
     return out;
 };
 fn joinCommaList(xs: &List<String>) -> String ~ {
-    out = String::new();
+    total = 0;
     for i in 0..size(xs) {
-        if i > 0 { out = out.concatStr(","); };
-        out = out.concat(get(xs, i));
+        if i > 0 { total = total + 1; };
+        total = total + size(&get(xs, i).bytes);
+    };
+    if total < 0 { total = 0; };
+    out = String { bytes: List::withCapacity(total) };
+    for i in 0..size(xs) {
+        if i > 0 { d0 = out.pushByte(toByte(44)); };
+        d1 = out.pushStr(get(xs, i));
     };
     return out;
 };
@@ -554,7 +606,7 @@ async fn ensureStdUnitLoaded(sc0: StdLibCache, idx: Int) -> LoadedUnitResult ~ {
     if idx < 0 || idx >= size(&sc.units) { return LoadedUnitResult { ok: false, sc: sc }; };
     if get(&sc.units, idx).loaded { return LoadedUnitResult { ok: true, sc: sc }; };
     cur = get(&sc.units, idx).clone();
-    mirSubDir = joinPath(&sc.cacheDir, String::fromStr("mir"));
+    mirSubDir = joinPathStr(&sc.cacheDir, "mir");
     mirFile = cur.modu.clone().concatStr(".mir");
     mirPath = joinPath(&mirSubDir, &mirFile);
     rd = await readFileAllAsync(mirPath);
@@ -576,9 +628,9 @@ async fn ensureStdUnitLoaded(sc0: StdLibCache, idx: Int) -> LoadedUnitResult ~ {
     return LoadedUnitResult { ok: true, sc: sc };
 };
 fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: String, manText: &String) -> StdLibCache ~ {
-    let units: List<CachedStdUnit> = [];
-    let byMod: HashMap<String, Int> = HashMap::new();
     manLines = splitLines(manText);
+    let units: List<CachedStdUnit> = List::withCapacity(size(&manLines));
+    let byMod: HashMap<String, Int> = HashMap::withCapacity(size(&manLines));
     for ml in &manLines {
         if size(&ml.bytes) > 0 {
             fields = splitTabFields(ml);
@@ -611,11 +663,11 @@ fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: 
 };
 
 async fn loadStdCacheFromDisk(stdAbs: String, cacheDir: String) -> StdLibCache ~ {
-    readyPath = joinPath(&cacheDir, String::fromStr("READY"));
+    readyPath = joinPathStr(&cacheDir, "READY");
     if !(await isFileAsync(readyPath)) { return emptyStdCache(); };
-    catPutPath = joinPath(&cacheDir, String::fromStr("catalog-put.txt"));
-    catUsePath = joinPath(&cacheDir, String::fromStr("catalog-use.txt"));
-    manPath = joinPath(&cacheDir, String::fromStr("manifest.txt"));
+    catPutPath = joinPathStr(&cacheDir, "catalog-put.txt");
+    catUsePath = joinPathStr(&cacheDir, "catalog-use.txt");
+    manPath = joinPathStr(&cacheDir, "manifest.txt");
     (puRd, manRd) = await join2(join2(readFileAllAsync(catPutPath), readFileAllAsync(catUsePath)), readFileAllAsync(manPath));
     (catPutRd, catUseRd) = puRd;
     if !catPutRd.ok || !catUseRd.ok || !manRd.ok { return emptyStdCache(); };
@@ -635,44 +687,59 @@ struct BuiltStdCacheData {
 fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>, mirDir: &String) -> BuiltStdCacheData ~ {
     bad = BuiltStdCacheData { ok: false, catPut: String::new(), catUse: String::new(), manifest: String::new(), mirPaths: [], mirBodies: [], units: [], byMod: HashMap::new() };
     nStd = size(stdUnits);
-    nStdStr = String::fromInt(nStd);
-    let putBytes: List<Byte> = [];
-    let useBytes: List<Byte> = [];
-    hdr = "libraries ".concatString(&nStdStr).concatStr("\n");
-    for b in &hdr.bytes { putBytes.push(b); useBytes.push(b); };
-    manifest = String::new();
-    let mirPaths: List<String> = [];
-    let mirBodies: List<String> = [];
-    let units: List<CachedStdUnit> = [];
-    let byMod: HashMap<String, Int> = HashMap::new();
+    putStr = String { bytes: List::withCapacity(65536) };
+    useStr = String { bytes: List::withCapacity(4096) };
+    dH0 = putStr.pushStrView("libraries ");
+    dH1 = pushIntDigits(&mut putStr, nStd);
+    dH2 = putStr.pushByte(toByte(10));
+    dH3 = useStr.pushStrView("libraries ");
+    dH4 = pushIntDigits(&mut useStr, nStd);
+    dH5 = useStr.pushByte(toByte(10));
+    manifest = String { bytes: List::withCapacity(4096) };
+    let mirPaths: List<String> = List::withCapacity(nStd);
+    let mirBodies: List<String> = List::withCapacity(nStd);
+    let units: List<CachedStdUnit> = List::withCapacity(nStd);
+    let byMod: HashMap<String, Int> = HashMap::withCapacity(nStd);
     for idx in 0..nStd {
         if idx < size(stdUnits) && idx < size(finMirs) {
             u = get(stdUnits, idx);
             finMir = get(finMirs, idx);
             fp = parseFullText(finMir);
             if !fp.ok { return bad; };
-            let ifaceBytes: List<Byte> = [];
+            ifTotal = 0;
+            for il in &u.ifaceLines { ifTotal = ifTotal + size(&il.bytes) + 1; };
+            if ifTotal < 0 { ifTotal = 0; };
+            ifaceBody = String { bytes: List::withCapacity(ifTotal) };
             for il in &u.ifaceLines {
-                for b in &il.bytes { ifaceBytes.push(b); };
-                ifaceBytes.push(toByte(10));
+                dI0 = ifaceBody.pushStr(il);
+                dI1 = ifaceBody.pushByte(toByte(10));
             };
-            ifaceBody = String::fromBytes(ifaceBytes);
             ifaceSha = sha256String(&ifaceBody);
             keyHash = strSlice(&ifaceSha, 0, 16);
             key = "std_".concatString(&u.sub).concatStr("_").concat(&keyHash);
-            cntStr = String::fromInt(size(&u.ifaceLines));
-            libLine = "library \"".concatString(&u.sub).concatStr("\" 0\n");
-            for b in &libLine.bytes { putBytes.push(b); useBytes.push(b); };
-            dpLine = "data-put ".concatString(&key).concatStr(" ").concat(&cntStr).concatStr("\n");
-            for b in &dpLine.bytes { putBytes.push(b); };
-            for b in &ifaceBody.bytes { putBytes.push(b); };
-            duLine = "data-use ".concatString(&key).concatStr("\n");
-            for b in &duLine.bytes { useBytes.push(b); };
+            dL0 = putStr.pushStrView("library \"");
+            dL1 = putStr.pushStr(&u.sub);
+            dL2 = putStr.pushStrView("\" 0\ndata-put ");
+            dL3 = putStr.pushStr(&key);
+            dL4 = putStr.pushByte(toByte(32));
+            dL5 = pushIntDigits(&mut putStr, size(&u.ifaceLines));
+            dL6 = putStr.pushByte(toByte(10));
+            dL7 = putStr.pushStr(&ifaceBody);
+            dU0 = useStr.pushStrView("library \"");
+            dU1 = useStr.pushStr(&u.sub);
+            dU2 = useStr.pushStrView("\" 0\ndata-use ");
+            dU3 = useStr.pushStr(&key);
+            dU4 = useStr.pushByte(toByte(10));
             mirFileName = u.sub.clone().concatStr(".mir");
             mirPaths.push(joinPath(mirDir, &mirFileName));
             mirBodies.push(finMir.clone());
             depCsv = joinCommaList(&u.loweringStd);
-            manifest = manifest.concat(&u.sub).concatStr("\t").concat(&key).concatStr("\t").concat(&depCsv).concatStr("\n");
+            dM0 = manifest.pushStr(&u.sub);
+            dM1 = manifest.pushByte(toByte(9));
+            dM2 = manifest.pushStr(&key);
+            dM3 = manifest.pushByte(toByte(9));
+            dM4 = manifest.pushStr(&depCsv);
+            dM5 = manifest.pushByte(toByte(10));
             byMod.insert(u.sub.clone(), size(&units));
             units.push(CachedStdUnit {
                 modu: u.sub.clone(),
@@ -687,8 +754,8 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
     };
     return BuiltStdCacheData {
         ok: true,
-        catPut: String::fromBytes(putBytes),
-        catUse: String::fromBytes(useBytes),
+        catPut: putStr,
+        catUse: useStr,
         manifest: manifest,
         mirPaths: mirPaths,
         mirBodies: mirBodies,
@@ -733,7 +800,7 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     opts = CaptureOpts { noPrelude: false, stdRoot: stdAbs.clone(), pkgRoots: noRoots, catalog: String::new() };
     cap = await captureSourceText(opts, driver);
     if !cap.ok { return emptyStdCache(); };
-    dd0 = maybeDumpPass(String::fromStr("fe"), String::fromStr("std-cache"), &cap.request);
+    dd0 = maybeDumpPass("fe", "std-cache", &cap.request);
     f0Res = callF0Worker(&f0, &cap.request);
     dp0s = forwardProfStderr(&f0Res.stderr);
     if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) { return emptyStdCache(); };
@@ -748,7 +815,7 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     finAll = finishUnitsParallel(&e0, &stdUnits);
     if !finAll.ok || size(&finAll.mirs) != nStd { return emptyStdCache(); };
 
-    mirDir = joinPath(&cacheDir, String::fromStr("mir"));
+    mirDir = joinPathStr(&cacheDir, "mir");
     if !(await ensureDirAsync(clone(cacheDir))) || !(await ensureDirAsync(clone(mirDir))) { return emptyStdCache(); };
 
     built = assembleStdCacheFiles(&stdUnits, &finAll.mirs, &mirDir);
@@ -765,10 +832,10 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
         mi = mi + 1;
     };
 
-    cpPath = joinPath(&cacheDir, String::fromStr("catalog-put.txt"));
-    cuPath = joinPath(&cacheDir, String::fromStr("catalog-use.txt"));
-    mnPath = joinPath(&cacheDir, String::fromStr("manifest.txt"));
-    rdPath = joinPath(&cacheDir, String::fromStr("READY"));
+    cpPath = joinPathStr(&cacheDir, "catalog-put.txt");
+    cuPath = joinPathStr(&cacheDir, "catalog-use.txt");
+    mnPath = joinPathStr(&cacheDir, "manifest.txt");
+    rdPath = joinPathStr(&cacheDir, "READY");
     if !(await writeFileAtomicAsync(cpPath, clone(built.catPut), 420)) { return emptyStdCache(); };
     if !(await writeFileAtomicAsync(cuPath, clone(built.catUse), 420)) { return emptyStdCache(); };
     if !(await writeFileAtomicAsync(mnPath, clone(built.manifest), 420)) { return emptyStdCache(); };
@@ -814,7 +881,7 @@ async fn prewarmStdCache(tc: Toolchain, toolBin: String) -> Int ~ {
     key16 = strSlice(&combSha, 0, 16);
     cName = "std-cache-".concatString(&key16);
     cacheDir = joinPath(&tc.cacheDir, &cName);
-    rdy = joinPath(&cacheDir, String::fromStr("READY"));
+    rdy = joinPathStr(&cacheDir, "READY");
     if await isFileAsync(rdy) { return 0; };
     fW = startWorker(&toolBin, true);
     if !fW.ok { return 0; };
@@ -913,7 +980,7 @@ fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, 
             return String::new();
         };
     };
-    dumpEnv = getEnv(String::fromStr("TERSUS_DUMP_PASS_DIR"));
+    dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
     selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
     if hashSetContainsStr(&ws.f0StdLoaded, "ok") && !selfContainedDump { return sc.catalogUse.clone(); };
     return sc.catalogPut.clone();
@@ -962,7 +1029,10 @@ fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<Str
             for sm in &u.loweringStd { neededStd.insert(sm.clone()); };
             finMir = get(finMirs, idx);
             fp = parseFullText(finMir);
-            if !fp.ok { return ParsedFinUnits { error: fp.error, ..bad }; };
+            if !fp.ok {
+                bad.error = fp.error;
+                return bad;
+            };
             if hasCompilerStd && u.pkg.eqStr("std") && u.hasSub && u.sub.eqStr("core") {
                 hasCore = true;
                 coreProg = clone(fp.program);
@@ -989,7 +1059,7 @@ fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<Str
 fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>, userUnits: &List<LinkUnit>, libUnits: &List<LinkUnit>) -> HashSet<String> ~ {
     neededStd = needed0;
     if hashSetContainsStr(&neededStd, "prelude") {
-        let stdMods: HashSet<String> = HashSet::new();
+        let stdMods: HashSet<String> = HashSet::withCapacity(size(&sc.units));
         for ui in 0..size(&sc.units) {
             m = get(&sc.units, ui).modu.clone();
             if !m.eqStr("prelude") { stdMods.insert(m); };
@@ -1008,8 +1078,7 @@ fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>, userUnits: &Li
             su = get(&sc.units, ui);
             if HashSet::contains(&neededStd, &su.modu) {
                 for dep in &su.deps {
-                    if !HashSet::contains(&neededStd, dep) {
-                        neededStd.insert(dep.clone());
+                    if neededStd.insert(dep.clone()) {
                         changed = true;
                     };
                 };
@@ -1035,12 +1104,13 @@ fn finishLinkAndCheckSync(
     prof: Bool
 ) -> LinkFinishOut ~ {
     ws = ws0;
-    bad = LinkOut { ok: false, error: String::new(), linkedMir: String::new(), linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: String::new() };
     t2 = monotonicMs();
     libCount = size(libUnits);
-    let linkUnits: List<LinkUnit> = [];
-    let finMirs: List<String> = [];
-    let finKeys: List<String> = [];
+    totalUnits = libCount + size(userUnits);
+    if totalUnits < 0 { totalUnits = 0; };
+    let linkUnits: List<LinkUnit> = List::withCapacity(totalUnits);
+    let finMirs: List<String> = List::withCapacity(totalUnits);
+    let finKeys: List<String> = List::withCapacity(totalUnits);
     for i in 0..size(libUnits) {
         if i < size(libMirs) && i < size(libKeys) {
             linkUnits.push(clone(get(libUnits, i)));
@@ -1056,12 +1126,23 @@ fn finishLinkAndCheckSync(
         };
     };
     nUnits = size(&linkUnits);
-    nStr = String::fromInt(nUnits);
-    libStr = String::fromInt(libCount);
-    pruneFlag = if usedCatalog && libCount > 0 && libCount < nUnits { String::fromStr(" prune-libs\n") } else { String::fromStr("\n") };
-    linkReq = "pass link\nmerge-copies ".concatString(&nStr).concatStr(" ").concat(&libStr).concatStr(" record").concat(&pruneFlag);
-    dumpEnv = getEnv(String::fromStr("TERSUS_DUMP_PASS_DIR"));
+    dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
     selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
+    estBytes = 128;
+    for i in 0..nUnits {
+        if i < size(&finMirs) && i < size(&finKeys) {
+            fk = get(&finKeys, i);
+            useCached = size(&fk.bytes) > 0 && !selfContainedDump && HashSet::contains(&ws.e0UnitKeys, fk);
+            estBytes = estBytes + 128 + (if useCached { 0 } else { size(&get(finMirs, i).bytes) });
+        };
+    };
+    if estBytes < 0 { estBytes = 0; };
+    linkReq = String { bytes: List::withCapacity(estBytes) };
+    dLr0 = linkReq.pushStrView("pass link\nmerge-copies ");
+    dLr1 = pushIntDigits(&mut linkReq, nUnits);
+    dLr2 = linkReq.pushByte(toByte(32));
+    dLr3 = pushIntDigits(&mut linkReq, libCount);
+    dLr4 = linkReq.pushStrView(if usedCatalog && libCount > 0 && libCount < nUnits { " record prune-libs\n" } else { " record\n" });
     for i in 0..nUnits {
         if i < size(&linkUnits) && i < size(&finMirs) && i < size(&finKeys) {
             lu = get(&linkUnits, i);
@@ -1075,55 +1156,62 @@ fn finishLinkAndCheckSync(
                     } else {
                         uhdr.push(word(String::fromStr("none")));
                     };
-                    uLine = tokenLine(&uhdr).concatStr("\n");
-                    linkReq = linkReq.concat(&uLine);
+                    uLine = tokenLine(&uhdr);
+                    dU0 = linkReq.pushStr(&uLine);
+                    dU1 = linkReq.pushByte(toByte(10));
                 } else {
                     lc = countNewlines(fm);
-                    lcStr = String::fromInt(lc);
                     uhdr = [word(String::fromStr("unit-put")), name(fk.clone()), name(lu.pkg.clone())];
                     if lu.hasSub {
                         uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
                     } else {
                         uhdr.push(word(String::fromStr("none")));
                     };
-                    uLine = tokenLine(&uhdr).concatStr(" ").concat(&lcStr).concatStr("\n");
-                    linkReq = linkReq.concat(&uLine).concat(fm);
+                    uLine = tokenLine(&uhdr);
+                    dP0 = linkReq.pushStr(&uLine);
+                    dP1 = linkReq.pushByte(toByte(32));
+                    dP2 = pushIntDigits(&mut linkReq, lc);
+                    dP3 = linkReq.pushByte(toByte(10));
+                    dP4 = linkReq.pushStr(fm);
                     ws.e0UnitKeys.insert(fk.clone());
                 };
             } else {
                 lc = countNewlines(fm);
-                lcStr = String::fromInt(lc);
                 uhdr = [word(String::fromStr("unit")), name(lu.pkg.clone())];
                 if lu.hasSub {
                     uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
                 } else {
                     uhdr.push(word(String::fromStr("none")));
                 };
-                uLine = tokenLine(&uhdr).concatStr(" ").concat(&lcStr).concatStr("\n");
-                linkReq = linkReq.concat(&uLine).concat(fm);
+                uLine = tokenLine(&uhdr);
+                dR0 = linkReq.pushStr(&uLine);
+                dR1 = linkReq.pushByte(toByte(32));
+                dR2 = pushIntDigits(&mut linkReq, lc);
+                dR3 = linkReq.pushByte(toByte(10));
+                dR4 = linkReq.pushStr(fm);
             };
         };
     };
-    dp3 = profLog(prof, String::fromStr("link_req_build"), t2);
+    dp3 = profLog(prof, "link_req_build", t2);
     t3 = monotonicMs();
-    linked = runE0(e0, &linkReq, String::fromStr("link"));
-    dp4 = profLog(prof, String::fromStr("e0_link"), t3);
-    if !linked.ok { return LinkFinishOut { res: LinkOut { error: linked.error, ..bad }, ws: ws }; };
+    linked = runE0(e0, &linkReq, "link");
+    dp4 = profLog(prof, "e0_link", t3);
+    if !linked.ok { return LinkFinishOut { res: linkErr(linked.error), ws: ws }; };
     t4 = monotonicMs();
     lp = parseFullText(&linked.value);
-    dp5 = profLog(prof, String::fromStr("link_parse"), t4);
-    if !lp.ok { return LinkFinishOut { res: LinkOut { error: lp.error, ..bad }, ws: ws }; };
+    dp5 = profLog(prof, "link_parse", t4);
+    if !lp.ok { return LinkFinishOut { res: linkErr(lp.error), ws: ws }; };
     t5 = monotonicMs();
     rcpt = checkLinkReceipt(&linkUnits, libCount, lp.program);
-    dp6 = profLog(prof, String::fromStr("link_receipt"), t5);
-    if !rcpt.ok { return LinkFinishOut { res: LinkOut { error: rcpt.error, ..bad }, ws: ws }; };
+    dp6 = profLog(prof, "link_receipt", t5);
+    if !rcpt.ok { return LinkFinishOut { res: linkErr(rcpt.error), ws: ws }; };
     t6 = monotonicMs();
     if programNeedsSpawnCheck(&rcpt.program) {
         spReq = buildCheckSpawnsReq(&linked.value);
-        sp = runE0(e0, &spReq, String::fromStr("check-spawns"));
-        if !sp.ok { return LinkFinishOut { res: LinkOut { error: sp.error, ..bad }, ws: ws }; };
+        sp = runE0(e0, &spReq, "check-spawns");
+        if !sp.ok { return LinkFinishOut { res: linkErr(sp.error), ws: ws }; };
     };
-    dp7 = profLog(prof, String::fromStr("check_spawns"), t6);
+    dp7 = profLog(prof, "check_spawns", t6);
     return LinkFinishOut {
         res: LinkOut {
             ok: true, error: String::new(),
@@ -1235,27 +1323,26 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
     sc = sc0;
     ws = ws0;
     prof = profEnabled();
-    bad = LinkOut { ok: false, error: String::new(), linkedMir: String::new(), linkedProg: noFull(), hasCore: false, coreProg: noFull(), coreMir: String::new() };
     t0 = monotonicMs();
-    ddF = maybeDumpPass(String::fromStr("fe"), String::fromStr("elaborate"), &req);
+    ddF = maybeDumpPass("fe", "elaborate", &req);
     f0Res = callF0Worker(&f0, &req);
     dpF0s = forwardProfStderr(&f0Res.stderr);
-    dp0 = profLog(prof, String::fromStr("f0_call"), t0);
-    if !f0Res.ok { return CachedLinkOut { res: LinkOut { error: String::fromStr("elaborator worker crashed or closed"), ..bad }, sc: sc, ws: ws }; };
+    dp0 = profLog(prof, "f0_call", t0);
+    if !f0Res.ok { return CachedLinkOut { res: linkErr(String::fromStr("elaborator worker crashed or closed")), sc: sc, ws: ws }; };
     if usedCatalog && hasCompilerStd && sc.ready {
         ws.f0StdLoaded.insert(String::fromStr("ok"));
     };
     if f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0 {
         msg = if size(&f0Res.stderr.bytes) > 0 { trimAscii(&f0Res.stderr) } else { String::fromStr("elaborator exited nonzero") };
-        return CachedLinkOut { res: LinkOut { error: msg, ..bad }, sc: sc, ws: ws };
+        return CachedLinkOut { res: linkErr(msg), sc: sc, ws: ws };
     };
     t1 = monotonicMs();
     replyLines = splitLines(&f0Res.stdout);
     parsed = parsePackageReply(&replyLines);
-    dp1 = profLog(prof, String::fromStr("f0_parse"), t1);
-    if !parsed.ok { return CachedLinkOut { res: LinkOut { error: parsed.error, ..bad }, sc: sc, ws: ws }; };
+    dp1 = profLog(prof, "f0_parse", t1);
+    if !parsed.ok { return CachedLinkOut { res: linkErr(parsed.error), sc: sc, ws: ws }; };
     nParsed = size(&parsed.units);
-    if nParsed = 0 { return CachedLinkOut { res: LinkOut { error: String::fromStr("elaborator returned zero units"), ..bad }, sc: sc, ws: ws }; };
+    if nParsed = 0 { return CachedLinkOut { res: linkErr(String::fromStr("elaborator returned zero units")), sc: sc, ws: ws }; };
 
     tFin = monotonicMs();
     finAll = if nParsed < 4 {
@@ -1263,13 +1350,13 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
     } else {
         finishUnitsParallel(&e0, &parsed.units)
     };
-    dp2b = profLog(prof, String::fromStr("finish_lowered_e0"), tFin);
-    if !finAll.ok { return CachedLinkOut { res: LinkOut { error: finAll.error, ..bad }, sc: sc, ws: ws }; };
+    dp2b = profLog(prof, "finish_lowered_e0", tFin);
+    if !finAll.ok { return CachedLinkOut { res: linkErr(finAll.error), sc: sc, ws: ws }; };
 
     tFinParse = monotonicMs();
     pf = parseFinishedUnitsSync(&parsed.units, &finAll.mirs, hasCompilerStd);
     ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;
-    if !pfOk { return CachedLinkOut { res: LinkOut { error: pfError, ..bad }, sc: sc, ws: ws }; };
+    if !pfOk { return CachedLinkOut { res: linkErr(pfError), sc: sc, ws: ws }; };
 
     if usedCatalog && hasCompilerStd && sc.ready {
         neededStd = closeNeededStdSync(&sc, pfNeededStd, &pfUserUnits, &libUnits);
@@ -1278,7 +1365,7 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
             pr = await preloadNeededStdAsync(sc, clone(neededStd), clone(pfReturnedStd));
             sc = pr.sc;
             if !pr.ok {
-                return CachedLinkOut { res: LinkOut { error: pr.error, ..bad }, sc: sc, ws: ws };
+                return CachedLinkOut { res: linkErr(pr.error), sc: sc, ws: ws };
             };
         };
         merged = mergeCachedStdUnitsSync(&sc, &neededStd, &pfReturnedStd, libUnits, libMirs, libKeys, hasCore, coreProg, coreMir);
@@ -1289,7 +1376,7 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
         coreProg = merged.coreProg;
         coreMir = merged.coreMir;
     };
-    dp2c = profLog(prof, String::fromStr("finish_lowered_parse"), tFinParse);
+    dp2c = profLog(prof, "finish_lowered_parse", tFinParse);
     lf = finishLinkAndCheckSync(&e0, &libUnits, &libMirs, &libKeys, &pfUserUnits, &pfUserMirs, hasCore, coreProg, coreMir, ws, usedCatalog, prof);
     return CachedLinkOut { res: lf.res, sc: sc, ws: lf.ws };
 };
@@ -1313,16 +1400,29 @@ fn shownFrameName(frameName: &String) -> String ~ {
     return frameName.clone();
 };
 fn formatHintReasons(hints: LimitHints) -> String ~ {
-    let parts: List<String> = [];
-    if hints.sliceCapped { parts.push(String::fromStr("slice capped")); };
-    if hints.satCapped { parts.push(String::fromStr("saturation budget exhausted")); };
-    if hints.rowCapped { parts.push(String::fromStr("read-over-write split budget exhausted")); };
-    if hints.templateCapped { parts.push(String::fromStr("forall template cap reached")); };
-    if size(&parts) = 0 { return String::new(); };
-    out = String::fromStr("validator limit: ");
-    for i in 0..size(&parts) {
-        if i > 0 { out = out.concatStr("; "); };
-        out = out.concat(get(&parts, i));
+    if !hints.sliceCapped && !hints.satCapped && !hints.rowCapped && !hints.templateCapped {
+        return String::new();
+    };
+    out = String { bytes: List::withCapacity(96) };
+    d0 = out.pushStrView("validator limit: ");
+    cnt = 0;
+    if hints.sliceCapped {
+        d1 = out.pushStrView("slice capped");
+        cnt = cnt + 1;
+    };
+    if hints.satCapped {
+        if cnt > 0 { d2 = out.pushStrView("; "); };
+        d3 = out.pushStrView("saturation budget exhausted");
+        cnt = cnt + 1;
+    };
+    if hints.rowCapped {
+        if cnt > 0 { d4 = out.pushStrView("; "); };
+        d5 = out.pushStrView("read-over-write split budget exhausted");
+        cnt = cnt + 1;
+    };
+    if hints.templateCapped {
+        if cnt > 0 { d6 = out.pushStrView("; "); };
+        d7 = out.pushStrView("forall template cap reached");
     };
     return out;
 };
@@ -1415,13 +1515,21 @@ fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &Strin
     } else {
         return formatRefusalWithNote(false, String::new(), frameName, outcome);
     };
-    passName = if mono { String::fromStr("pass validation-mono-note ") } else { String::fromStr("pass validation-note ") };
-    bStr = String::fromInt(block);
-    sStr = String::fromInt(step);
-    nLines = String::fromInt(countNewlines(viewMir));
-    qName = "\"".concatString(frameName).concatStr("\"");
-    req = passName.concat(&qName).concatStr(" ").concat(&bStr).concatStr(" ").concat(&sStr)
-        .concatStr("\nprogram ").concat(&nLines).concatStr("\n").concat(viewMir);
+    n = size(&viewMir.bytes);
+    fnLen = size(&frameName.bytes);
+    cap = if n <= 1073741824 && fnLen <= 1048576 { n + 128 + fnLen } else { n };
+    if cap < 0 { cap = 0; };
+    req = String { bytes: List::withCapacity(cap) };
+    d0 = req.pushStrView(if mono { "pass validation-mono-note \"" } else { "pass validation-note \"" });
+    d1 = req.pushStr(frameName);
+    d2 = req.pushStrView("\" ");
+    d3 = pushIntDigits(&mut req, block);
+    d4 = req.pushByte(toByte(32));
+    d5 = pushIntDigits(&mut req, step);
+    d6 = req.pushStrView("\nprogram ");
+    d7 = pushIntDigits(&mut req, countNewlines(viewMir));
+    d8 = req.pushByte(toByte(10));
+    d9 = req.pushStr(viewMir);
     res = callE0Worker(e0, &req);
     if res.ok && res.code = 0 && size(&res.stdout.bytes) > 0 {
         raw = trimAscii(&res.stdout);
@@ -1451,6 +1559,10 @@ struct ValChunkWork {
     pub hashes: List<String>,
 };
 
+fn stripeErr(msg: String) -> StripeVerdict ~ {
+    return StripeVerdict { ok: false, error: msg, hasFailFrame: false, failName: String::new(), outcome: ValidationOutcome::Valid, workerDone: false };
+};
+
 // Thread-safe validator chunk helper: returns the exact failing (failName, outcome) to the
 // parent thread without touching e0 from worker threads.
 fn runValidatorChunkOnWorker(
@@ -1464,13 +1576,13 @@ fn runValidatorChunkOnWorker(
     okV = StripeVerdict { ok: true, error: String::new(), hasFailFrame: false, failName: String::new(), outcome: ValidationOutcome::Valid, workerDone: false };
     batch = packFramesBatch(chunk);
     bFd = stringToMemfd(String::fromStr("val-batch"), &batch);
-    if bFd < 0 { return StripeVerdict { ok: false, error: String::fromStr("could not stage validator batch memfd"), ..okV }; };
+    if bFd < 0 { return stripeErr(String::fromStr("could not stage validator batch memfd")); };
     let noArgs: List<String> = [];
     vRes = execMemfd(valPath, &noArgs, bFd, true);
     dClose = sysClose(bFd);
-    if !vRes.ok { return StripeVerdict { ok: false, error: String::fromStr("could not run certified validator"), ..okV }; };
+    if !vRes.ok { return stripeErr(String::fromStr("could not run certified validator")); };
     verdict = parseValidatorVerdict(&vRes.stdout, &vRes.stderr);
-    if !verdict.ok { return StripeVerdict { ok: false, error: "Validation failed: ".concatString(&verdict.error), ..okV }; };
+    if !verdict.ok { return stripeErr("Validation failed: ".concatString(&verdict.error)); };
     if !(verdict.outcome is ValidationOutcome::Valid) {
         fName = String::fromStr("<unknown>");
         if verdict.index >= 0 && verdict.index < size(chunk) {
@@ -1683,7 +1795,7 @@ fn runValidatorPool(
 ) -> StripeVerdict ~ {
     okV = StripeVerdict { ok: true, error: String::new(), hasFailFrame: false, failName: String::new(), outcome: ValidationOutcome::Valid, workerDone: false };
     if workers <= 0 {
-        return StripeVerdict { ok: false, error: String::fromStr("Validation failed: invalid validator worker count"), ..okV };
+        return stripeErr(String::fromStr("Validation failed: invalid validator worker count"));
     };
     nChunks = size(cStarts);
     if nChunks <= 0 { return okV; };
@@ -1744,7 +1856,7 @@ fn runValidatorPool(
         } else {
             if allOk {
                 allOk = false;
-                firstFail = StripeVerdict { ok: false, error: String::fromStr("Validation failed: validator channel closed unexpectedly"), ..firstFail };
+                firstFail = stripeErr(String::fromStr("Validation failed: validator channel closed unexpectedly"));
             };
             activeWorkers = 0;
         };
@@ -1752,7 +1864,7 @@ fn runValidatorPool(
     dSh = pool.shutdown();
     if !allOk { return firstFail; };
     if received < pushed {
-        return StripeVerdict { ok: false, error: String::fromStr("Validation failed: validator worker stopped early"), ..okV };
+        return stripeErr(String::fromStr("Validation failed: validator worker stopped early"));
     };
     return okV;
 };
@@ -1795,7 +1907,7 @@ async fn runValidatorFrames(
     };
 
     workers = 4;
-    wEnv = getEnv(String::fromStr("TERSUS_VAL_WORKERS"));
+    wEnv = getEnvStr("TERSUS_VAL_WORKERS");
     if wEnv.ok && size(&wEnv.value.bytes) > 0 {
         wp = parseNonNegInt(&wEnv.value);
         if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
@@ -1873,10 +1985,15 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
         physKey = "phys-".concatString(&physSha);
         physMark = verdictMarkerPath(&cacheDir, &valHash16, &physKey);
         if skipCache || !(await isFileAsync(clone(physMark))) {
-            sLines = String::fromInt(countNewlines(&sMirRes.value));
-            sEncReq = "pass validation-mono-encode physical\nprogram ".concatString(&sLines).concatStr("\n").concat(&sMirRes.value);
-            sEnc = runE0(&e0, &sEncReq, String::fromStr("validation-mono-encode physical"));
-            if !sEnc.ok { return ProofKeep { ok: false, error: String::fromStr("Validation failed: ").concat(&sEnc.error), linked: linked }; };
+            sN = size(&sMirRes.value.bytes);
+            sCap = if sN <= 9223372036854775730 { sN + 64 } else { sN };
+            sEncReq = String { bytes: List::withCapacity(sCap) };
+            dS0 = sEncReq.pushStrView("pass validation-mono-encode physical\nprogram ");
+            dS1 = pushIntDigits(&mut sEncReq, countNewlines(&sMirRes.value));
+            dS2 = sEncReq.pushByte(toByte(10));
+            dS3 = sEncReq.pushStr(&sMirRes.value);
+            sEnc = runE0(&e0, &sEncReq, "validation-mono-encode physical");
+            if !sEnc.ok { return ProofKeep { ok: false, error: "Validation failed: ".concatString(&sEnc.error), linked: linked }; };
             sBatch = parseEncodedFrames(&sEnc.value);
             if !sBatch.ok { return ProofKeep { ok: false, error: sBatch.error, linked: linked }; };
             sCheck = await runValidatorFrames(clone(valPath), clone(valHash16), clone(cacheDir), sBatch.frames, skipCache, clone(e0), true, sMirRes.value);
@@ -1889,7 +2006,7 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
             };
         };
     };
-    dpPhys = profLog(prof, String::fromStr("val_phys"), tPhys);
+    dpPhys = profLog(prof, "val_phys", tPhys);
 
     prep = prepareProofView(linked.linkedProg.clone());
     if !prep.ok { return ProofKeep { ok: false, error: prep.error, linked: linked }; };
@@ -1897,25 +2014,28 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
     tSer = monotonicMs();
     viewMirRes = captureFullMir(&prep.view);
     if !viewMirRes.ok { return ProofKeep { ok: false, error: viewMirRes.error, linked: linked }; };
-    progTag = if prep.mono { String::fromStr("prog-mono-") } else { String::fromStr("prog-plain-") };
     progSha = sha256String(&viewMirRes.value);
-    dpSer = profLog(prof, String::fromStr("val_prep_ser_sha"), tSer);
-    progKey = progTag.concat(&progSha);
+    dpSer = profLog(prof, "val_prep_ser_sha", tSer);
+    progKey = if prep.mono { "prog-mono-".concatString(&progSha) } else { "prog-plain-".concatString(&progSha) };
     progMark = verdictMarkerPath(&cacheDir, &valHash16, &progKey);
     if skipCache || !(await isFileAsync(clone(progMark))) {
         tEnc = monotonicMs();
-        vLines = String::fromInt(countNewlines(&viewMirRes.value));
-        encCmd = if prep.mono { String::fromStr("pass validation-mono-encode\nprogram ") } else { String::fromStr("pass validation-encode\nprogram ") };
-        encReq = encCmd.concat(&vLines).concatStr("\n").concat(&viewMirRes.value);
-        enc = runE0(&e0, &encReq, String::fromStr("validation-encode"));
-        if !enc.ok { return ProofKeep { ok: false, error: String::fromStr("Validation failed: ").concat(&enc.error), linked: linked }; };
+        vN = size(&viewMirRes.value.bytes);
+        vCap = if vN <= 9223372036854775730 { vN + 64 } else { vN };
+        encReq = String { bytes: List::withCapacity(vCap) };
+        dV0 = encReq.pushStrView(if prep.mono { "pass validation-mono-encode\nprogram " } else { "pass validation-encode\nprogram " });
+        dV1 = pushIntDigits(&mut encReq, countNewlines(&viewMirRes.value));
+        dV2 = encReq.pushByte(toByte(10));
+        dV3 = encReq.pushStr(&viewMirRes.value);
+        enc = runE0(&e0, &encReq, "validation-encode");
+        if !enc.ok { return ProofKeep { ok: false, error: "Validation failed: ".concatString(&enc.error), linked: linked }; };
         batch = parseEncodedFrames(&enc.value);
-        dpEnc = profLog(prof, String::fromStr("val_encode"), tEnc);
+        dpEnc = profLog(prof, "val_encode", tEnc);
         if !batch.ok { return ProofKeep { ok: false, error: batch.error, linked: linked }; };
         tRun = monotonicMs();
         framesToCheck = filterBridgeFrames(&batch.frames, linked.hasCore);
         vCheck = await runValidatorFrames(valPath, clone(valHash16), clone(cacheDir), framesToCheck, skipCache, e0, prep.mono, viewMirRes.value);
-        dpRun = profLog(prof, String::fromStr("val_run"), tRun);
+        dpRun = profLog(prof, "val_run", tRun);
         if !vCheck.ok { return ProofKeep { ok: false, error: vCheck.error, linked: linked }; };
         if !skipCache {
             vDirName2 = "verdicts-".concatString(&valHash16);
@@ -1934,25 +2054,25 @@ async fn validateLinkedProgram(e0: Worker, valPath: String, valHash16: String, c
 };
 fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
     prep = captureErasePrep(&prog);
-    if !prep.ok { return ParsedFull { ok: false, error: prep.error, program: noFull() }; };
-    er = runE0(e0, &prep.value, String::fromStr("erase"));
-    if !er.ok { return ParsedFull { ok: false, error: er.error, program: noFull() }; };
+    if !prep.ok { return parsedFullErr(prep.error); };
+    er = runE0(e0, &prep.value, "erase");
+    if !er.ok { return parsedFullErr(er.error); };
     erLines = splitLines(&er.value);
-    parsedEr = parseMir12(&erLines, 0, size(&erLines), String::fromStr("1"));
-    if !parsedEr.ok { return ParsedFull { ok: false, error: parsedEr.error, program: noFull() }; };
+    parsedEr = parseMir12(&erLines, 0, size(&erLines), "1");
+    if !parsedEr.ok { return parsedFullErr(parsedEr.error); };
     merged = mergeErasedProgram(prog, &parsedEr);
-    if !merged.ok { return ParsedFull { ok: false, error: merged.error, program: noFull() }; };
+    if !merged.ok { return parsedFullErr(merged.error); };
     return ParsedFull { ok: true, error: String::new(), program: merged.program };
 };
 fn spliceExpandedFns(origFns: &List<FullFunction>, expanded: &List<FullFunction>) -> List<FullFunction> ~ {
-    let byName: HashMap<String, Int> = HashMap::new();
     nExp = size(expanded);
+    let byName: HashMap<String, Int> = HashMap::withCapacity(nExp);
     for ri in 0..nExp {
         rn = textAt(&(*(&get(*expanded, ri))).header, 1);
         byName.insert(rn, ri);
     };
-    let outFns: List<FullFunction> = [];
     nOrig = size(origFns);
+    let outFns: List<FullFunction> = List::withCapacity(nOrig);
     for fi in 0..nOrig {
         f = &get(*origFns, fi);
         fnName = textAt(&(*f).header, 1);
@@ -1966,7 +2086,6 @@ fn spliceExpandedFns(origFns: &List<FullFunction>, expanded: &List<FullFunction>
     return outFns;
 };
 fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
-    bad = ParsedFull { ok: false, error: String::new(), program: noFull() };
     let subFns: List<FullFunction> = [];
     for fi in 0..size(&prog.functions) {
         f = &get(prog.functions, fi);
@@ -1974,75 +2093,74 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
             subFns.push(clone(*f));
         };
     };
-    subProg = FullProgram {
-        defs: clone(prog.defs),
-        types: clone(prog.types),
-        protocols: clone(prog.protocols),
-        ownership: clone(prog.ownership),
-        checked: prog.checked,
-        arena: clone(prog.arena),
-        shared: clone(prog.shared),
-        functions: subFns,
-        entry: clone(prog.entry),
-        ..noFull()
-    };
+    subProg = noFull();
+    subProg.defs = clone(prog.defs);
+    subProg.types = clone(prog.types);
+    subProg.protocols = clone(prog.protocols);
+    subProg.ownership = clone(prog.ownership);
+    subProg.checked = prog.checked;
+    subProg.arena = clone(prog.arena);
+    subProg.shared = clone(prog.shared);
+    subProg.functions = subFns;
+    subProg.entry = clone(prog.entry);
     let meta: List<List<Token>> = [];
     receipt = outputFull(&subProg);
     runtime = ghostProgramAt(ownershipRows(&receipt, &meta));
     if runtime.out is Option::None {
-        return ParsedFull { error: String::fromStr("the ownership input is not the MIR as data"), ..bad };
+        return parsedFullErr(String::fromStr("the ownership input is not the MIR as data"));
     };
     expandedProg = expandRefWrites((runtime.out as Option::Some).value);
     cur = Cursor::new([]);
     wr = writeProgramWithGhosts(&mut cur, &expandedProg);
-    if wr is Result::Err { return ParsedFull { error: String::fromStr("could not serialize expanded MIR12"), ..bad }; };
+    if wr is Result::Err { return parsedFullErr(String::fromStr("could not serialize expanded MIR12")); };
     expText = String::fromBytes(cur.intoInner());
     expLines = splitLines(&expText);
-    parsedExp = parseMir12(&expLines, 0, size(&expLines), String::fromStr("2"));
-    if !parsedExp.ok { return ParsedFull { error: parsedExp.error, ..bad }; };
+    parsedExp = parseMir12(&expLines, 0, size(&expLines), "2");
+    if !parsedExp.ok { return parsedFullErr(parsedExp.error); };
     rest = restoreOwnershipProgram(subProg, &parsedExp);
-    if !rest.ok { return ParsedFull { error: rest.error, ..bad }; };
+    if !rest.ok { return parsedFullErr(rest.error); };
     outFns = spliceExpandedFns(&prog.functions, &rest.program.functions);
-    outProg = FullProgram { functions: outFns, entry: rest.program.entry, ..prog };
+    outProg = prog;
+    outProg.functions = outFns;
+    outProg.entry = rest.program.entry;
     return ParsedFull { ok: true, error: String::new(), program: outProg };
 };
 fn lowerToPostStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
     prof = profEnabled();
-    bad = ParsedFull { ok: false, error: String::new(), program: noFull() };
     t0 = monotonicMs();
     wg = withoutGenericProgram(prog);
-    dp0 = profLog(prof, String::fromStr("lower_without_generic"), t0);
-    if !wg.ok { return ParsedFull { error: wg.error, ..bad }; };
+    dp0 = profLog(prof, "lower_without_generic", t0);
+    if !wg.ok { return parsedFullErr(wg.error); };
     cur = wg.program;
 
     if !skipGeneralErase {
         t1 = monotonicMs();
         er = eraseProgram(e0, cur);
-        dp1 = profLog(prof, String::fromStr("lower_erase"), t1);
-        if !er.ok { return ParsedFull { error: er.error, ..bad }; };
+        dp1 = profLog(prof, "lower_erase", t1);
+        if !er.ok { return parsedFullErr(er.error); };
         t2 = monotonicMs();
         cur = pruneProgram(er.program);
-        dp2 = profLog(prof, String::fromStr("lower_prune1"), t2);
+        dp2 = profLog(prof, "lower_prune1", t2);
     } else {
         t2 = monotonicMs();
         cur = pruneProgram(cur);
-        dp2 = profLog(prof, String::fromStr("lower_prune1"), t2);
+        dp2 = profLog(prof, "lower_prune1", t2);
     };
 
     // Expandable writes (in-process: cur is already pruned above)
     t3 = monotonicMs();
     why1 = checkEraseScope(&cur);
-    if size(&why1.bytes) > 0 { return ParsedFull { error: why1, ..bad }; };
+    if size(&why1.bytes) > 0 { return parsedFullErr(why1); };
     if hasExpandableWrites(&cur) {
         exp = expandRefWritesInProc(cur);
-        if !exp.ok { return ParsedFull { error: exp.error, ..bad }; };
+        if !exp.ok { return parsedFullErr(exp.error); };
         cur = exp.program;
     };
-    dp3 = profLog(prof, String::fromStr("lower_prune_expand"), t3);
+    dp3 = profLog(prof, "lower_prune_expand", t3);
 
     t4 = monotonicMs();
     cur = completeErasedInstancesProgram(cur);
-    dp4 = profLog(prof, String::fromStr("lower_complete"), t4);
+    dp4 = profLog(prof, "lower_complete", t4);
     return ParsedFull { ok: true, error: String::new(), program: cur };
 };
 
@@ -2071,17 +2189,17 @@ fn defaultEmitUnitOpts() -> EmitUnitOpts ~ {
         runtimeUnit: false
     };
 };
-fn bootstrapUnitEmitOpts(unit: &String) -> EmitUnitOpts ~ {
-    if unit.eqStr("compiler") {
+fn bootstrapUnitEmitOpts<'a>(unit: &Str<'a>) -> EmitUnitOpts ~ {
+    if unit.same("compiler") {
         return EmitUnitOpts { symbolPrefix: String::fromStr("c1_"), entrySymbol: String::fromStr("__tersus_unit_compiler"), externalRtState: false, omitDecls: false, runtimeUnit: false };
     };
-    if unit.eqStr("frontend") {
+    if unit.same("frontend") {
         return EmitUnitOpts { symbolPrefix: String::fromStr("f1_"), entrySymbol: String::fromStr("__tersus_unit_frontend"), externalRtState: true, omitDecls: true, runtimeUnit: false };
     };
-    if unit.eqStr("emitter") {
+    if unit.same("emitter") {
         return EmitUnitOpts { symbolPrefix: String::fromStr("e1_"), entrySymbol: String::fromStr("__tersus_unit_emitter"), externalRtState: true, omitDecls: true, runtimeUnit: false };
     };
-    if unit.eqStr("runtime") {
+    if unit.same("runtime") {
         return EmitUnitOpts { symbolPrefix: String::new(), entrySymbol: String::new(), externalRtState: false, omitDecls: false, runtimeUnit: true };
     };
     return defaultEmitUnitOpts();
@@ -2090,18 +2208,21 @@ fn emitErr(msg: String) -> EmitOut ~ {
     return EmitOut { ok: false, error: msg, ir: String::new(), hosted: false };
 };
 fn formatEmitWireOpts(opts: &EmitUnitOpts) -> String ~ {
-    out = String::fromStr(" with-meta");
+    out = String { bytes: List::withCapacity(128) };
+    d0 = out.pushStrView(" with-meta");
     if size(&opts.symbolPrefix.bytes) > 0 {
         qp = quoteWire(&opts.symbolPrefix);
-        out = out.concatStr(" symbol-prefix ").concat(&qp);
+        d1 = out.pushStrView(" symbol-prefix ");
+        d2 = out.pushStr(&qp);
     };
     if size(&opts.entrySymbol.bytes) > 0 {
         qe = quoteWire(&opts.entrySymbol);
-        out = out.concatStr(" entry-symbol ").concat(&qe);
+        d3 = out.pushStrView(" entry-symbol ");
+        d4 = out.pushStr(&qe);
     };
-    if opts.externalRtState { out = out.concatStr(" external-rt-state"); };
-    if opts.omitDecls { out = out.concatStr(" no-decls"); };
-    if opts.runtimeUnit { out = out.concatStr(" runtime-unit"); };
+    if opts.externalRtState { d5 = out.pushStrView(" external-rt-state"); };
+    if opts.omitDecls { d6 = out.pushStrView(" no-decls"); };
+    if opts.runtimeUnit { d7 = out.pushStrView(" runtime-unit"); };
     return out;
 };
 fn parseEmitReply(raw: &String) -> EmitOut ~ {
@@ -2131,13 +2252,20 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     if size(&why2.bytes) > 0 { return emitErr(why2); };
     m = captureFullMir(&cur);
     if !m.ok { return emitErr(m.error); };
-    mode = if programHasPackClosure(&cur) { String::fromStr("verify-pack-pruned") } else { String::fromStr("verify-pruned") };
     optSuffix = formatEmitWireOpts(opts);
-    req = "pass mono-ownership-emit ".concatString(&mode).concat(&optSuffix).concatStr("\n").concat(&m.value);
-    dpSer = profLog(prof, String::fromStr("emit_ser"), tSer);
+    mN = size(&m.value.bytes);
+    sLen = size(&optSuffix.bytes);
+    rCap = if mN <= 1073741824 && sLen <= 1048576 { mN + sLen + 64 } else { mN };
+    if rCap < 0 { rCap = 0; };
+    req = String { bytes: List::withCapacity(rCap) };
+    d0 = req.pushStrView(if programHasPackClosure(&cur) { "pass mono-ownership-emit verify-pack-pruned" } else { "pass mono-ownership-emit verify-pruned" });
+    d1 = req.pushStr(&optSuffix);
+    d2 = req.pushByte(toByte(10));
+    d3 = req.pushStr(&m.value);
+    dpSer = profLog(prof, "emit_ser", tSer);
     tE0 = monotonicMs();
-    out = runE0(e0, &req, String::fromStr("mono-ownership-emit"));
-    dpE0 = profLog(prof, String::fromStr("emit_mono_own_ir"), tE0);
+    out = runE0(e0, &req, "mono-ownership-emit");
+    dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
     if !out.ok { return emitErr(out.error); };
     return parseEmitReply(&out.value);
 };
@@ -2157,7 +2285,7 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
         m = captureFullMir(&cur);
         if !m.ok { return m; };
         moReq = "pass mono-ownership\n".concatString(&m.value);
-        mo = runE0(e0, &moReq, String::fromStr("mono-ownership"));
+        mo = runE0(e0, &moReq, "mono-ownership");
         if !mo.ok { return mo; };
         moLines = splitLines(&mo.value);
         rest = restoreMonoOwnershipStream(&moLines, 0);
@@ -2166,10 +2294,10 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
     } else {
         op = captureOwnershipPrep(&cur);
         if !op.ok { return op; };
-        ow = runE0(e0, &op.value, String::fromStr("ownership"));
+        ow = runE0(e0, &op.value, "ownership");
         if !ow.ok { return ow; };
         owLines = splitLines(&ow.value);
-        pm = parseMir12(&owLines, 0, size(&owLines), String::fromStr("2"));
+        pm = parseMir12(&owLines, 0, size(&owLines), "2");
         if !pm.ok { return statusErr(pm.error); };
         rest = restoreOwnershipProgram(cur.clone(), &pm);
         if !rest.ok { return statusErr(rest.error); };
@@ -2179,7 +2307,7 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
     // Structural verify
     vp = captureVerifyPrep(&cur);
     if !vp.ok { return vp; };
-    vr = runE0(e0, &vp.value, String::fromStr("verify"));
+    vr = runE0(e0, &vp.value, "verify");
     if !vr.ok { return vr; };
     if !trimAscii(&vr.value).eqStr("OK") {
         return statusErr("MIR verify refused lowered program: ".concatString(&vr.value));
@@ -2190,7 +2318,7 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
     return captureEmitPrep(&finalPr);
 };
 fn emitLlvmFromOwned(e0: &Worker, ownedMir1: &String) -> StatusOut ~ {
-    return runE0(e0, ownedMir1, String::fromStr("emit"));
+    return runE0(e0, ownedMir1, "emit");
 };
 
 struct HashWorkItem { pub dir: String, pub prefix: String, pub depth: Int };
@@ -2199,7 +2327,7 @@ impl Clone for HashWorkItem { };
 async fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
     if depth0 <= 0 { return String::new(); };
     let stack: List<HashWorkItem> = [HashWorkItem { dir: dir0, prefix: String::new(), depth: depth0 }];
-    acc = String::new();
+    acc = String { bytes: List::withCapacity(4096) };
     while size(&stack) > 0 ~ {
         sLen = size(&stack);
         if sLen > 0 {
@@ -2217,7 +2345,11 @@ async fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
                             rd = await readFileAllAsync(fp);
                             if rd.ok {
                                 fh = sha256String(&rd.value);
-                                acc = acc.concat(&item.prefix).concat(&f).concatStr(":").concat(&fh).concatStr("\n");
+                                dA0 = acc.pushStr(&item.prefix);
+                                dA1 = acc.pushStr(&f);
+                                dA2 = acc.pushByte(toByte(58));
+                                dA3 = acc.pushStr(&fh);
+                                dA4 = acc.pushByte(toByte(10));
                             };
                         };
                     };
@@ -2246,14 +2378,13 @@ async fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
 
 // REQ-008: Build the validator from lib/validation/ and prove ALL THREE fresh sides before caching or trusting it.
 async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool) -> ValInfo ~ {
-    bad = ValInfo { ok: false, error: String::new(), path: String::new(), hash16: String::new() };
-    libDir = joinPath(&tc.repoDir, String::fromStr("lib"));
-    dataDir = joinPath(&libDir, String::fromStr("data"));
-    dataValDir = joinPath(&dataDir, String::fromStr("validator"));
-    valDir = joinPath(&libDir, String::fromStr("validation"));
-    valEntry = joinPath(&valDir, String::fromStr("driver.tersus"));
+    libDir = joinPathStr(&tc.repoDir, "lib");
+    dataDir = joinPathStr(&libDir, "data");
+    dataValDir = joinPathStr(&dataDir, "validator");
+    valDir = joinPathStr(&libDir, "validation");
+    valEntry = joinPathStr(&valDir, "driver.tersus");
     if !(await isFileAsync(clone(valEntry))) {
-        return ValInfo { error: String::fromStr("could not find validator source at ").concat(&valEntry), ..bad };
+        return valErr("could not find validator source at ".concatString(&valEntry));
     };
     valSrcHash = await hashDirTree(valDir, 3);
     dataValSrcHash = await hashDirTree(dataValDir, 3);
@@ -2262,7 +2393,7 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
     e0H = await sha256FileAsync(clone(tc.e0Path));
     rtH = await sha256FileAsync(clone(tc.runtimeObj));
     if !f0H.ok || !e0H.ok || !rtH.ok {
-        return ValInfo { error: String::fromStr("could not hash bootstrap artifacts for validator key"), ..bad };
+        return valErr(String::fromStr("could not hash bootstrap artifacts for validator key"));
     };
     keyInput = "val-v4\n".concatString(&valSrcHash).concatStr("\n").concat(&dataValSrcHash).concatStr("\n").concat(&stdSrcHash)
         .concatStr("\n").concat(&f0H.value).concatStr("\n").concat(&e0H.value).concatStr("\n").concat(&rtH.value);
@@ -2297,26 +2428,26 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
         catalog: String::new()
     };
     capVal = await captureFileEntry(valOpts, valEntry);
-    if !capVal.ok { return ValInfo { error: String::fromStr("validator capture failed: ").concat(&capVal.error), ..bad }; };
+    if !capVal.ok { return valErr("validator capture failed: ".concatString(&capVal.error)); };
     valLinked = await elaborateAndLink(clone(f0), clone(e0), capVal.request, capVal.hasStd);
-    if !valLinked.ok { return ValInfo { error: String::fromStr("validator link failed: ").concat(&valLinked.error), ..bad }; };
-    if !valLinked.hasCore { return ValInfo { error: String::fromStr("validator link missing std::core"), ..bad }; };
+    if !valLinked.ok { return valErr("validator link failed: ".concatString(&valLinked.error)); };
+    if !valLinked.hasCore { return valErr(String::fromStr("validator link missing std::core")); };
 
     valIr = lowerAndEmitFused(&e0, valLinked.linkedProg.clone(), false);
-    if !valIr.ok { return ValInfo { error: String::fromStr("validator emit failed: ").concat(&valIr.error), ..bad }; };
+    if !valIr.ok { return valErr("validator emit failed: ".concatString(&valIr.error)); };
 
     candPid = String::fromInt(id());
     candName = "validator-unchecked-".concatString(&key16).concat(&valProfSuf).concatStr("-").concat(&candPid);
     candPath = joinPath(&tc.cacheDir, &candName);
     mat = await materializeExecutable(clone(tc), valIr.ir, clone(candPath), valIr.hosted, false, String::fromStr("-O2"));
-    if !mat.ok { return ValInfo { error: String::fromStr("validator link/audit failed: ").concat(&mat.error), ..bad }; };
+    if !mat.ok { return valErr("validator link/audit failed: ".concatString(&mat.error)); };
     candSha = await sha256FileAsync(clone(candPath));
-    if !candSha.ok { return ValInfo { error: String::fromStr("could not hash candidate validator"), ..bad }; };
+    if !candSha.ok { return valErr(String::fromStr("could not hash candidate validator")); };
 
     s12 = await validateLinkedProgram(clone(e0), clone(candPath), String::new(), String::new(), valLinked, true);
     if !s12.ok {
         du = await unlinkPathAsync(candPath);
-        return ValInfo { error: String::fromStr("validator self-check failed (side 1/2): ").concat(&s12.error), ..bad };
+        return valErr("validator self-check failed (side 1/2): ".concatString(&s12.error));
     };
 
     let rtNoRoots: List<PkgRoot> = [];
@@ -2326,45 +2457,53 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
         pkgRoots: rtNoRoots,
         catalog: String::new()
     };
-    rtSrc = runtimeImportSource();
+    rtSrc = runtimeImportSource().toString();
     capRt = await captureSourceText(rtOpts, rtSrc);
     if !capRt.ok {
         du = await unlinkPathAsync(candPath);
-        return ValInfo { error: String::fromStr("validator self-check side 3 capture failed: ").concat(&capRt.error), ..bad };
+        return valErr("validator self-check side 3 capture failed: ".concatString(&capRt.error));
     };
     rtLinked = await elaborateAndLink(f0, clone(e0), capRt.request, capRt.hasStd);
     if !rtLinked.ok {
         du = await unlinkPathAsync(candPath);
-        return ValInfo { error: String::fromStr("validator self-check side 3 link failed: ").concat(&rtLinked.error), ..bad };
+        return valErr("validator self-check side 3 link failed: ".concatString(&rtLinked.error));
     };
     s3 = await validateLinkedProgram(e0, clone(candPath), String::new(), String::new(), rtLinked, true);
     if !s3.ok {
         du = await unlinkPathAsync(candPath);
-        return ValInfo { error: String::fromStr("validator self-check failed (side 3 runtime): ").concat(&s3.error), ..bad };
+        return valErr("validator self-check failed (side 3 runtime): ".concatString(&s3.error));
     };
 
     if !(await renamePathAsync(clone(candPath), clone(valBin))) {
         du = await unlinkPathAsync(candPath);
-        return ValInfo { error: String::fromStr("could not publish certified validator"), ..bad };
+        return valErr(String::fromStr("could not publish certified validator"));
     };
     certBody = "checks-v4 ".concatString(&candSha.value).concatStr("\n");
     if !(await writeFileAtomicAsync(certPath, certBody, 384)) {
-        return ValInfo { error: String::fromStr("could not write validator certificate"), ..bad };
+        return valErr(String::fromStr("could not write validator certificate"));
     };
     return ValInfo { ok: true, error: String::new(), path: valBin, hash16: strSlice(&candSha.value, 0, 16) };
 };
 fn renderAssumptions(p: &FullProgram) -> String ~ {
-    let out: List<String> = [];
+    res = String { bytes: List::withCapacity(256) };
     for f in &p.functions {
         if f.meta.kind = FnKind::ExternFn {
             ln = if f.meta.spanLine > 0 { f.meta.spanLine } else { 1 };
             cl = if f.meta.spanCol > 0 { f.meta.spanCol } else { 1 };
-            out.push("line ".concatString(String::fromInt(ln)).concatStr(":").concat(String::fromInt(cl)).concatStr(": extern fn ").concat(&f.meta.externSymbol));
+            d0 = res.pushStrView("line ");
+            d1 = pushIntDigits(&mut res, ln);
+            d2 = res.pushByte(toByte(58));
+            d3 = pushIntDigits(&mut res, cl);
+            d4 = res.pushStrView(": extern fn ");
+            d5 = res.pushStr(&f.meta.externSymbol);
+            d6 = res.pushByte(toByte(10));
         };
         for b in &f.blocks {
             for row in &b.lines {
                 if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
-                    out.push(tokenLine(row));
+                    tl = tokenLine(row);
+                    d0 = res.pushStr(&tl);
+                    d1 = res.pushByte(toByte(10));
                 };
             };
         };
@@ -2372,15 +2511,13 @@ fn renderAssumptions(p: &FullProgram) -> String ~ {
     for b in &p.entry.blocks {
         for row in &b.lines {
             if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
-                out.push(tokenLine(row));
+                tl = tokenLine(row);
+                d0 = res.pushStr(&tl);
+                d1 = res.pushByte(toByte(10));
             };
         };
     };
-    if size(&out) = 0 { return String::fromStr("No assumptions\n"); };
-    res = String::new();
-    for line in &out {
-        res = res.concat(line).concatStr("\n");
-    };
+    if size(&res.bytes) = 0 { return String::fromStr("No assumptions\n"); };
     return res;
 };
 fn checkPostValidateErase(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
@@ -2431,13 +2568,13 @@ async fn capturePkgTestCase(tc: Toolchain, opts: CaptureOpts, stdSnap: StdSnapsh
     pidStr = String::fromInt(id());
     idxStr = String::fromInt(caseIdx);
     pkgName = "tpkg-".concatString(&pidStr).concatStr("-").concat(&idxStr);
-    tmpBase = joinPath(&tc.cacheDir, String::fromStr("tmp"));
+    tmpBase = joinPathStr(&tc.cacheDir, "tmp");
     tmpPkgDir = joinPath(&tmpBase, &pkgName);
     st = await stageTestFiles(clone(tmpPkgDir), files, String::fromStr("package test"));
     if !st.ok { return CaptureOut { ok: false, error: st.error, request: String::new(), hasStd: false }; };
-    entryPath = joinPath(&tmpPkgDir, String::fromStr("app/main.tersus"));
+    entryPath = joinPathStr(&tmpPkgDir, "app/main.tersus");
     if !(await isFileAsync(clone(entryPath))) {
-        entryPath = joinPath(&tmpPkgDir, String::fromStr("main.tersus"));
+        entryPath = joinPathStr(&tmpPkgDir, "main.tersus");
     };
     cap = await captureFileEntryWithStd(opts, stdSnap, entryPath);
     dRm = await removeTreeAsync(tmpPkgDir, 8);
@@ -2450,7 +2587,7 @@ async fn runDataCaseCaptured(tc: Toolchain, ir: String, c: TestCase, caseIdx: In
         pidStr = String::fromInt(id());
         idxStr = String::fromInt(caseIdx);
         dName = "tdata-".concatString(&pidStr).concatStr("-").concat(&idxStr);
-        tmpBase = joinPath(&tc.cacheDir, String::fromStr("tmp"));
+        tmpBase = joinPathStr(&tc.cacheDir, "tmp");
         workDir = joinPath(&tmpBase, &dName);
         st = await stageTestFiles(clone(workDir), clone(c.dataFiles), String::fromStr("DATA"));
         if !st.ok { return st; };
@@ -2618,7 +2755,7 @@ async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli
         };
     };
     if size(&paths) = 0 {
-        defTests = joinPath(&tc.repoDir, String::fromStr("tests/corpus"));
+        defTests = joinPathStr(&tc.repoDir, "tests/corpus");
         paths.push(defTests);
     };
     files = await collectTestPaths(paths);
@@ -2644,7 +2781,7 @@ async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli
             if fpath.endsWith(".tests") {
                 corp = await loadCorpusFile(clone(fpath));
                 if !corp.ok {
-                    d = failLine(String::fromStr("FAIL corpus load: "), &corp.error);
+                    d = failLine("FAIL corpus load: ", &corp.error);
                     failed = failed + 1;
                 } else {
                     gStart = monotonicMs();
@@ -2762,7 +2899,7 @@ async fn compileEntryToIrIsolatedWithOpts(tc: Toolchain, toolBin: String, val: V
     };
     tCap = monotonicMs();
     cap = if target.eqStr("-") { await captureStdin(effOpts) } else { await captureFileEntry(effOpts, target) };
-    dpCap = profLog(prof, String::fromStr("capture"), tCap);
+    dpCap = profLog(prof, "capture", tCap);
     if !cap.ok { d1 = closeWorker(fW); d2 = closeWorker(eW); return emitErr(cap.error); };
     lo = await elaborateAndLinkCached(clone(fW), clone(eW), cap.request, cap.hasStd, sc, ws, usedCat);
     linked = lo.res;
@@ -2775,7 +2912,7 @@ async fn compileEntryToIrIsolatedWithOpts(tc: Toolchain, toolBin: String, val: V
     if !eW2.ok { return emitErr(String::fromStr("could not restart emitter worker")); };
     ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &emitOpts);
     dE2 = closeWorker(eW2);
-    dpAll = profLog(prof, String::fromStr("compile_unit_total"), tAll);
+    dpAll = profLog(prof, "compile_unit_total", tAll);
     return ir;
 };
 
@@ -2788,16 +2925,16 @@ fn buildEmitUnitCmd(toolBin: &String, tc: &Toolchain, unit: &String, outFile: &S
         .arg(String::fromStr("--emit-unit")).arg(unit).arg(outFile);
 };
 
-fn checkUnitCmdResult(label: &String, res: Result<Output, IoError>) -> StatusOut ~ {
+fn checkUnitCmdResult<'a>(label: &Str<'a>, res: Result<Output, IoError>) -> StatusOut ~ {
     if res is Result::Err {
-        dE = eprintLine("bootstrap ".concatString(label).concatStr(" failed: could not run --emit-unit subprocess"));
-        return statusErr("bootstrap ".concatString(label).concatStr(" subprocess spawn failed"));
+        dE = eprintLine("bootstrap ".concat(label).concatStr(" failed: could not run --emit-unit subprocess"));
+        return statusErr("bootstrap ".concat(label).concatStr(" subprocess spawn failed"));
     };
     out = (res as Result::Ok).value;
     if !out.status.success() {
         errTxt = String::fromBytes(out.stderr);
         if size(&errTxt.bytes) > 0 { dP = errTxt.printError(); };
-        return statusErr("bootstrap ".concatString(label).concatStr(" failed"));
+        return statusErr("bootstrap ".concat(label).concatStr(" failed"));
     };
     if size(&out.stderr) > 0 {
         errTxt = String::fromBytes(out.stderr);
@@ -2810,9 +2947,9 @@ async fn emitBootstrapStageParallel(tc: Toolchain, toolBin: String, stageTag: St
     pidStr = String::fromInt(id());
     parDir = joinPath(&tc.cacheDir, "boot-par-".concatString(&stageTag).concatStr("-").concat(&pidStr));
     if !(await ensureDirAsync(clone(parDir))) { return statusErr(String::fromStr("could not create parallel bootstrap dir")); };
-    cOut = joinPath(&parDir, String::fromStr("compiler.ll"));
-    fOut = joinPath(&parDir, String::fromStr("frontend.ll"));
-    eOut = joinPath(&parDir, String::fromStr("emitter.ll"));
+    cOut = joinPathStr(&parDir, "compiler.ll");
+    fOut = joinPathStr(&parDir, "frontend.ll");
+    eOut = joinPathStr(&parDir, "emitter.ll");
 
     cmdC = buildEmitUnitCmd(&toolBin, &tc, String::fromStr("compiler"), &cOut);
     cmdF = buildEmitUnitCmd(&toolBin, &tc, String::fromStr("frontend"), &fOut);
@@ -2820,9 +2957,9 @@ async fn emitBootstrapStageParallel(tc: Toolchain, toolBin: String, stageTag: St
     (rCF, rE) = await join2(join2(cmdC.output(), cmdF.output()), cmdE.output());
     (rC, rF) = rCF;
 
-    stC = checkUnitCmdResult(String::fromStr("compiler"), rC);
-    stF = checkUnitCmdResult(String::fromStr("frontend"), rF);
-    stE = checkUnitCmdResult(String::fromStr("emitter"), rE);
+    stC = checkUnitCmdResult("compiler", rC);
+    stF = checkUnitCmdResult("frontend", rF);
+    stE = checkUnitCmdResult("emitter", rE);
     if !stC.ok || !stF.ok || !stE.ok {
         dRm1 = await removeTreeAsync(parDir, 4);
         if !stC.ok { return stC; };
@@ -2842,10 +2979,10 @@ async fn compileRuntimeToIrIsolated(tc: Toolchain, toolBin: String, val: ValInfo
         pkgRoots: rtNoRoots,
         catalog: String::new()
     };
-    rtSrc = runtimeImportSource();
+    rtSrc = runtimeImportSource().toString();
     cap = await captureSourceText(rtOpts, rtSrc);
     if !cap.ok { return statusErr(cap.error); };
-    rtEmitOpts = bootstrapUnitEmitOpts(String::fromStr("runtime"));
+    rtEmitOpts = bootstrapUnitEmitOpts("runtime");
     ir = await compileCapturedToIrIsolatedWithOpts(tc, toolBin, val, cap, skipCache, rtEmitOpts);
     if !ir.ok { return statusErr(ir.error); };
     return statusOk(assembleRuntimeCoreIr(&ir.ir));
@@ -2861,46 +2998,46 @@ struct BootstrapPaths {
 };
 impl Clone for BootstrapPaths { };
 fn makeBootstrapPaths(tc: &Toolchain) -> BootstrapPaths ~ {
-    libDir = joinPath(&tc.repoDir, String::fromStr("lib"));
-    dataDir = joinPath(&libDir, String::fromStr("data"));
-    mirDir = joinPath(&libDir, String::fromStr("mir"));
-    parserDir = joinPath(&libDir, String::fromStr("parser"));
-    elabDir = joinPath(&libDir, String::fromStr("elaborate"));
-    emitDir = joinPath(&mirDir, String::fromStr("emit"));
-    compDir = joinPath(&tc.repoDir, String::fromStr("compiler"));
+    libDir = joinPathStr(&tc.repoDir, "lib");
+    dataDir = joinPathStr(&libDir, "data");
+    mirDir = joinPathStr(&libDir, "mir");
+    parserDir = joinPathStr(&libDir, "parser");
+    elabDir = joinPathStr(&libDir, "elaborate");
+    emitDir = joinPathStr(&mirDir, "emit");
+    compDir = joinPathStr(&tc.repoDir, "compiler");
     let elabRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir.clone() }, PkgRoot { name: String::fromStr("parser"), path: parserDir.clone() }];
     let emitRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir.clone() }];
     let compRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir.clone() }, PkgRoot { name: String::fromStr("mir"), path: mirDir.clone() }];
     return BootstrapPaths {
         compOpts: CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: compRoots, catalog: String::new() },
-        compEntry: joinPath(&compDir, String::fromStr("compiler.tersus")),
+        compEntry: joinPathStr(&compDir, "compiler.tersus"),
         elabOpts: CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: elabRoots, catalog: String::new() },
-        elabEntry: joinPath(&elabDir, String::fromStr("elaborate.tersus")),
+        elabEntry: joinPathStr(&elabDir, "elaborate.tersus"),
         emitOpts: CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: emitRoots, catalog: String::new() },
-        emitEntry: joinPath(&emitDir, String::fromStr("emit.tersus"))
+        emitEntry: joinPathStr(&emitDir, "emit.tersus")
     };
 };
 
 async fn runBootstrapEmitUnit(tc: Toolchain, val: ValInfo, bp: BootstrapPaths, emitSeedOut: String, modeTarget: String) -> Int ~ {
     uIr = if modeTarget.eqStr("compiler") {
-        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.compOpts), clone(bp.compEntry), false, bootstrapUnitEmitOpts(String::fromStr("compiler")));
+        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.compOpts), clone(bp.compEntry), false, bootstrapUnitEmitOpts("compiler"));
         if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
     } else if modeTarget.eqStr("frontend") {
-        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.elabOpts), clone(bp.elabEntry), false, bootstrapUnitEmitOpts(String::fromStr("frontend")));
+        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.elabOpts), clone(bp.elabEntry), false, bootstrapUnitEmitOpts("frontend"));
         if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
     } else if modeTarget.eqStr("emitter") {
-        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.emitOpts), clone(bp.emitEntry), false, bootstrapUnitEmitOpts(String::fromStr("emitter")));
+        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.emitOpts), clone(bp.emitEntry), false, bootstrapUnitEmitOpts("emitter"));
         if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
     } else {
         await compileRuntimeToIrIsolated(tc, clone(tc.e0Path), val, false)
     };
-    if !uIr.ok { d = failLine(String::fromStr("bootstrap unit failed: "), &uIr.error); return 1; };
+    if !uIr.ok { d = failLine("bootstrap unit failed: ", &uIr.error); return 1; };
     uSha = sha256String(&uIr.value);
     modeTarget.print(); ".ll: ".print(); uSha.print(); "\n".print();
     if size(&emitSeedOut.bytes) > 0 {
         outAbs = absPath(&emitSeedOut);
         if !(await writeFileAtomicAsync(clone(outAbs), uIr.value, 420)) {
-            d = failLine(String::fromStr("could not write unit IR: "), &outAbs);
+            d = failLine("could not write unit IR: ", &outAbs);
             return 1;
         };
     };
@@ -2909,12 +3046,14 @@ async fn runBootstrapEmitUnit(tc: Toolchain, val: ValInfo, bp: BootstrapPaths, e
 };
 
 async fn prewarmValidatorForBin(tc: Toolchain, toolBin: String) -> ValInfo ~ {
-    bad = ValInfo { ok: false, error: String::fromStr("could not start validator prewarm workers"), path: String::new(), hash16: String::new() };
+    bad = valErr(String::fromStr("could not start validator prewarm workers"));
     fW = startWorker(&toolBin, true);
     if !fW.ok { return bad; };
     eW = startWorker(&toolBin, false);
     if !eW.ok { d0 = closeWorker(fW); return bad; };
-    tcBin = Toolchain { f0Path: clone(toolBin), e0Path: toolBin, ..tc };
+    tcBin = tc;
+    tcBin.f0Path = clone(toolBin);
+    tcBin.e0Path = toolBin;
     res = await ensureValidator(tcBin, clone(fW), clone(eW), false);
     d1 = closeWorker(fW);
     d2 = closeWorker(eW);
@@ -2925,10 +3064,10 @@ async fn runBootstrapParallelMode(tc: Toolchain, val: ValInfo, checkFixpoints: B
     pidStr = String::fromInt(id());
     bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint-".concatString(&pidStr));
     dMk = await ensureDirAsync(clone(bootTmp));
-    t1Out = if size(&emitSeedOut.bytes) > 0 { absPath(&emitSeedOut) } else { joinPath(&bootTmp, String::fromStr("T1.ll")) };
+    t1Out = if size(&emitSeedOut.bytes) > 0 { absPath(&emitSeedOut) } else { joinPathStr(&bootTmp, "T1.ll") };
     dPre1 = await prewarmStdCache(clone(tc), clone(tc.e0Path));
     s1 = await emitBootstrapStageParallel(clone(tc), clone(tc.e0Path), String::fromStr("s1"), clone(t1Out));
-    if !s1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap stage 1 failed: "), &s1.error); return 1; };
+    if !s1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap stage 1 failed: ", &s1.error); return 1; };
     t1Sha = s1.value;
     "T1.ll: ".print(); t1Sha.print(); "\n".print();
     if !checkFixpoints {
@@ -2937,41 +3076,41 @@ async fn runBootstrapParallelMode(tc: Toolchain, val: ValInfo, checkFixpoints: B
         return 0;
     };
     r1Ir = await compileRuntimeToIrIsolated(clone(tc), clone(tc.e0Path), clone(val), false);
-    if !r1Ir.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap R1 failed: "), &r1Ir.error); return 1; };
+    if !r1Ir.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
     r1Sha = sha256String(&r1Ir.value);
     "R1.ll: ".print(); r1Sha.print(); "\n".print();
     t1Rd = await readFileAllAsync(t1Out);
-    if !t1Rd.ok { dRm = await removeTreeAsync(bootTmp, 4); d = eprintLine(String::fromStr("bootstrap could not read T1.ll")); return 1; };
-    t1Bin = joinPath(&bootTmp, String::fromStr("T1"));
+    if !t1Rd.ok { dRm = await removeTreeAsync(bootTmp, 4); d = eprintStr("bootstrap could not read T1.ll"); return 1; };
+    t1Bin = joinPathStr(&bootTmp, "T1");
     mT1 = await materializeExecutable(clone(tc), t1Rd.value, clone(t1Bin), false, false, String::fromStr("-O2"));
-    if !mT1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap T1 link failed: "), &mT1.error); return 1; };
-    t2Out = joinPath(&bootTmp, String::fromStr("T2.ll"));
+    if !mT1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
+    t2Out = joinPathStr(&bootTmp, "T2.ll");
     vT1 = await prewarmValidatorForBin(clone(tc), clone(t1Bin));
-    if !vT1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap T1 validator certification failed: "), &vT1.error); return 1; };
+    if !vT1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap T1 validator certification failed: ", &vT1.error); return 1; };
     dPre2 = await prewarmStdCache(clone(tc), clone(t1Bin));
     s2 = await emitBootstrapStageParallel(clone(tc), clone(t1Bin), String::fromStr("s2"), t2Out);
-    if !s2.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap stage 2 failed: "), &s2.error); return 1; };
+    if !s2.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap stage 2 failed: ", &s2.error); return 1; };
     r2Ir = await compileRuntimeToIrIsolated(tc, t1Bin, val, false);
     dRm = await removeTreeAsync(bootTmp, 4);
-    if !r2Ir.ok { d = failLine(String::fromStr("bootstrap R2 failed: "), &r2Ir.error); return 1; };
+    if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
     t2Sha = s2.value;
     "T2.ll: ".print(); t2Sha.print(); "\n".print();
     r2Sha = sha256String(&r2Ir.value);
     "R2.ll: ".print(); r2Sha.print(); "\n".print();
-    if t1Sha != t2Sha { d = eprintLine(String::fromStr("bootstrap fixpoint mismatch: T1 != T2")); return 1; };
-    if r1Sha != r2Sha { d = eprintLine(String::fromStr("bootstrap fixpoint mismatch: R1 != R2")); return 1; };
+    if t1Sha != t2Sha { d = eprintStr("bootstrap fixpoint mismatch: T1 != T2"); return 1; };
+    if r1Sha != r2Sha { d = eprintStr("bootstrap fixpoint mismatch: R1 != R2"); return 1; };
     "FIXPOINTS_OK T1==T2 R1==R2\n".print();
     return 0;
 };
 
 async fn runBootstrapSeqStage(tc: Toolchain, toolBin: String, val: ValInfo, bp: BootstrapPaths, stageNum: String, logUnits: Bool) -> StatusOut ~ {
-    cIr = await compileEntryToIrIsolatedWithOpts(clone(tc), clone(toolBin), clone(val), clone(bp.compOpts), clone(bp.compEntry), false, bootstrapUnitEmitOpts(String::fromStr("compiler")));
+    cIr = await compileEntryToIrIsolatedWithOpts(clone(tc), clone(toolBin), clone(val), clone(bp.compOpts), clone(bp.compEntry), false, bootstrapUnitEmitOpts("compiler"));
     if !cIr.ok { return statusErr("bootstrap C".concatString(&stageNum).concatStr(" failed: ").concat(&cIr.error)); };
     if logUnits { cSha = sha256String(&cIr.ir); "C1.ll: ".print(); cSha.print(); "\n".print(); };
-    fIr = await compileEntryToIrIsolatedWithOpts(clone(tc), clone(toolBin), clone(val), clone(bp.elabOpts), clone(bp.elabEntry), false, bootstrapUnitEmitOpts(String::fromStr("frontend")));
+    fIr = await compileEntryToIrIsolatedWithOpts(clone(tc), clone(toolBin), clone(val), clone(bp.elabOpts), clone(bp.elabEntry), false, bootstrapUnitEmitOpts("frontend"));
     if !fIr.ok { return statusErr("bootstrap F".concatString(&stageNum).concatStr(" failed: ").concat(&fIr.error)); };
     if logUnits { fSha = sha256String(&fIr.ir); "F1.ll: ".print(); fSha.print(); "\n".print(); };
-    eIr = await compileEntryToIrIsolatedWithOpts(tc, toolBin, val, clone(bp.emitOpts), clone(bp.emitEntry), false, bootstrapUnitEmitOpts(String::fromStr("emitter")));
+    eIr = await compileEntryToIrIsolatedWithOpts(tc, toolBin, val, clone(bp.emitOpts), clone(bp.emitEntry), false, bootstrapUnitEmitOpts("emitter"));
     if !eIr.ok { return statusErr("bootstrap E".concatString(&stageNum).concatStr(" failed: ").concat(&eIr.error)); };
     if logUnits { eSha = sha256String(&eIr.ir); "E1.ll: ".print(); eSha.print(); "\n".print(); };
     return statusOk(combineUnifiedSeed(&cIr.ir, &fIr.ir, &eIr.ir));
@@ -2987,7 +3126,7 @@ async fn runBootstrapSequentialMode(tc: Toolchain, val: ValInfo, bp: BootstrapPa
     if size(&emitSeedOut.bytes) > 0 {
         outAbs = absPath(&emitSeedOut);
         if !(await writeFileAtomicAsync(clone(outAbs), clone(t1Ir), 420)) {
-            d = failLine(String::fromStr("could not write unified seed: "), &outAbs);
+            d = failLine("could not write unified seed: ", &outAbs);
             return 1;
         };
     };
@@ -2998,28 +3137,28 @@ async fn runBootstrapSequentialMode(tc: Toolchain, val: ValInfo, bp: BootstrapPa
     };
 
     r1Ir = await compileRuntimeToIrIsolated(clone(tc), clone(tc.e0Path), clone(val), false);
-    if !r1Ir.ok { d = failLine(String::fromStr("bootstrap R1 failed: "), &r1Ir.error); return 1; };
+    if !r1Ir.ok { d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
     r1Sha = sha256String(&r1Ir.value);
     "R1.ll: ".print(); r1Sha.print(); "\n".print();
 
-    bootTmp = joinPath(&tc.cacheDir, String::fromStr("boot-fixpoint"));
+    bootTmp = joinPathStr(&tc.cacheDir, "boot-fixpoint");
     dMk = await ensureDirAsync(clone(bootTmp));
-    t1Bin = joinPath(&bootTmp, String::fromStr("T1"));
+    t1Bin = joinPathStr(&bootTmp, "T1");
     mT1 = await materializeExecutable(clone(tc), t1Ir, clone(t1Bin), false, false, String::fromStr("-O2"));
-    if !mT1.ok { d = failLine(String::fromStr("bootstrap T1 link failed: "), &mT1.error); return 1; };
+    if !mT1.ok { d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
 
     s2 = await runBootstrapSeqStage(clone(tc), clone(t1Bin), clone(val), bp, String::fromStr("2"), false);
     if !s2.ok { d = eprintLine(&s2.error); return 1; };
     r2Ir = await compileRuntimeToIrIsolated(tc, t1Bin, val, false);
-    if !r2Ir.ok { d = failLine(String::fromStr("bootstrap R2 failed: "), &r2Ir.error); return 1; };
+    if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
 
     t2Sha = sha256String(&s2.value);
     "T2.ll: ".print(); t2Sha.print(); "\n".print();
     r2Sha = sha256String(&r2Ir.value);
     "R2.ll: ".print(); r2Sha.print(); "\n".print();
 
-    if t1Sha != t2Sha { d = eprintLine(String::fromStr("bootstrap fixpoint mismatch: T1 != T2")); return 1; };
-    if r1Sha != r2Sha { d = eprintLine(String::fromStr("bootstrap fixpoint mismatch: R1 != R2")); return 1; };
+    if t1Sha != t2Sha { d = eprintStr("bootstrap fixpoint mismatch: T1 != T2"); return 1; };
+    if r1Sha != r2Sha { d = eprintStr("bootstrap fixpoint mismatch: R1 != R2"); return 1; };
     "FIXPOINTS_OK T1==T2 R1==R2\n".print();
     return 0;
 };
@@ -3049,20 +3188,20 @@ async fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
         stdA = absPath(&stdExplicit);
         p1 = dirName(&stdA);
         p2 = dirName(&p1);
-        b2 = joinPath(&p2, String::fromStr("bootstrap/tersus.sha256"));
+        b2 = joinPathStr(&p2, "bootstrap/tersus.sha256");
         if await isFileAsync(b2) { return p2; };
     };
-    ev = getEnv(String::fromStr("TERSUS_ROOT"));
+    ev = getEnvStr("TERSUS_ROOT");
     if ev.ok && size(&ev.value.bytes) > 0 { return absPath(&ev.value); };
     cwd = getCwd();
     if cwd.ok {
         cur = cwd.value;
         step = 0;
         while step < 8 ~ {
-            cand = joinPath(&cur, String::fromStr("bootstrap/tersus.sha256"));
+            cand = joinPathStr(&cur, "bootstrap/tersus.sha256");
             if await isFileAsync(cand) { return cur; };
-            sub = joinPath(&cur, String::fromStr("tersus/bootstrap/tersus.sha256"));
-            if await isFileAsync(sub) { return joinPath(&cur, String::fromStr("tersus")); };
+            sub = joinPathStr(&cur, "tersus/bootstrap/tersus.sha256");
+            if await isFileAsync(sub) { return joinPathStr(&cur, "tersus"); };
             parent = dirName(&cur);
             if parent != cur { cur = parent; };
             step = step + 1;
@@ -3073,10 +3212,10 @@ async fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
         cur = dirName(&exe.value);
         step = 0;
         while step < 8 ~ {
-            cand = joinPath(&cur, String::fromStr("bootstrap/tersus.sha256"));
+            cand = joinPathStr(&cur, "bootstrap/tersus.sha256");
             if await isFileAsync(cand) { return cur; };
-            sub = joinPath(&cur, String::fromStr("tersus/bootstrap/tersus.sha256"));
-            if await isFileAsync(sub) { return joinPath(&cur, String::fromStr("tersus")); };
+            sub = joinPathStr(&cur, "tersus/bootstrap/tersus.sha256");
+            if await isFileAsync(sub) { return joinPathStr(&cur, "tersus"); };
             parent = dirName(&cur);
             if parent != cur { cur = parent; };
             step = step + 1;
@@ -3085,12 +3224,12 @@ async fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
     return String::fromStr(".");
 };
 fn defaultCacheDir() -> String ~ {
-    ev1 = getEnv(String::fromStr("TERSUS_CACHE_DIR"));
+    ev1 = getEnvStr("TERSUS_CACHE_DIR");
     if ev1.ok && size(&ev1.value.bytes) > 0 { return ev1.value; };
-    ev2 = getEnv(String::fromStr("XDG_CACHE_HOME"));
-    if ev2.ok && size(&ev2.value.bytes) > 0 { return joinPath(&ev2.value, String::fromStr("tersus-native")); };
-    ev3 = getEnv(String::fromStr("HOME"));
-    if ev3.ok && size(&ev3.value.bytes) > 0 { return joinPath(&ev3.value, String::fromStr(".cache/tersus-native")); };
+    ev2 = getEnvStr("XDG_CACHE_HOME");
+    if ev2.ok && size(&ev2.value.bytes) > 0 { return joinPathStr(&ev2.value, "tersus-native"); };
+    ev3 = getEnvStr("HOME");
+    if ev3.ok && size(&ev3.value.bytes) > 0 { return joinPathStr(&ev3.value, ".cache/tersus-native"); };
     return String::fromStr("/tmp/tersus-native-cache");
 };
 fn parseCli(argv: &List<String>) -> CliArgs ~ {
@@ -3108,51 +3247,60 @@ fn parseCli(argv: &List<String>) -> CliArgs ~ {
     while i < n && size(&out.cmd.bytes) = 0 [{ affirm i >= 0; affirm i <= n; }] ~ {
         a = get(argv, i);
         if a.eqStr("--no-prelude") {
-            out = CliArgs { noPrelude: true, ..out };
+            out.noPrelude = true;
             i = i + 1;
         } else if a.eqStr("--freestanding-checked") {
-            out = CliArgs { checked: true, ..out };
+            out.checked = true;
             i = i + 1;
         } else if a.eqStr("--std-root") && i + 1 < n {
-            out = CliArgs { stdRoot: get(argv, i + 1).clone(), ..out };
+            out.stdRoot = get(argv, i + 1).clone();
             i = i + 2;
         } else if a.eqStr("--repo-root") && i + 1 < n {
-            out = CliArgs { repoRoot: get(argv, i + 1).clone(), ..out };
+            out.repoRoot = get(argv, i + 1).clone();
             i = i + 2;
         } else if a.eqStr("--cache-dir") && i + 1 < n {
-            out = CliArgs { cacheDir: get(argv, i + 1).clone(), ..out };
+            out.cacheDir = get(argv, i + 1).clone();
             i = i + 2;
         } else if a.eqStr("--package-root") && i + 1 < n {
             pr = parsePkgRootArg(get(argv, i + 1));
             if size(&pr.name.bytes) = 0 {
-                return CliArgs { ok: false, error: String::fromStr("invalid --package-root (expected name=dir)"), ..out };
+                out.ok = false;
+                out.error = String::fromStr("invalid --package-root (expected name=dir)");
+                return out;
             };
             out.pkgRoots.push(pr);
             i = i + 2;
         } else if a.startsWith("-") && !a.eqStr("-") {
-            return CliArgs { ok: false, error: String::fromStr("unknown option: ").concat(a), ..out };
+            out.ok = false;
+            out.error = "unknown option: ".concatString(a);
+            return out;
         } else {
-            out = CliArgs { cmd: a.clone(), ..out };
+            out.cmd = a.clone();
             i = i + 1;
         };
     };
 
     if size(&out.cmd.bytes) = 0 {
-        return CliArgs { ok: false, error: String::fromStr("usage: tersus [options] <check|llvm|build|run|mir|owned|assumptions|bootstrap|validate-self> ..."), ..out };
+        out.ok = false;
+        out.error = String::fromStr("usage: tersus [options] <check|llvm|build|run|mir|owned|assumptions|bootstrap|validate-self> ...");
+        return out;
     };
 
     // Command-specific arguments
     if out.cmd.eqStr("replay-pass") {
         if i + 1 < n {
-            out = CliArgs { target: get(argv, i).clone(), extraArgs: [get(argv, i + 1).clone()], ..out };
+            out.target = get(argv, i).clone();
+            out.extraArgs = [get(argv, i + 1).clone()];
             i = i + 2;
         } else {
-            return CliArgs { ok: false, error: String::fromStr("usage: tersus replay-pass <fe|em> <req-file> [-o <out-file>]"), ..out };
+            out.ok = false;
+            out.error = String::fromStr("usage: tersus replay-pass <fe|em> <req-file> [-o <out-file>]");
+            return out;
         };
         while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
             a = get(argv, i);
             if a.eqStr("-o") && i + 1 < n {
-                out = CliArgs { output: get(argv, i + 1).clone(), ..out };
+                out.output = get(argv, i + 1).clone();
                 i = i + 2;
             } else {
                 i = i + 1;
@@ -3164,20 +3312,23 @@ fn parseCli(argv: &List<String>) -> CliArgs ~ {
         while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
             a = get(argv, i);
             if a.eqStr("--check-fixpoints") {
-                out = CliArgs { checkFixpoints: true, ..out };
+                out.checkFixpoints = true;
                 i = i + 1;
             } else if a.eqStr("--parallel") {
                 out.extraArgs.push(String::fromStr("--parallel"));
                 i = i + 1;
             } else if a.eqStr("--emit-seed") && i + 1 < n {
-                out = CliArgs { output: get(argv, i + 1).clone(), ..out };
+                out.output = get(argv, i + 1).clone();
                 i = i + 2;
             } else if a.eqStr("--emit-unit") && i + 2 < n {
-                out = CliArgs { target: get(argv, i + 1).clone(), output: get(argv, i + 2).clone(), ..out };
+                out.target = get(argv, i + 1).clone();
+                out.output = get(argv, i + 2).clone();
                 i = i + 3;
             } else if a.eqStr("--combine-seed") && i + 4 < n {
                 let files: List<String> = [get(argv, i + 1).clone(), get(argv, i + 2).clone(), get(argv, i + 3).clone()];
-                out = CliArgs { target: String::fromStr("combine"), extraArgs: files, output: get(argv, i + 4).clone(), ..out };
+                out.target = String::fromStr("combine");
+                out.extraArgs = files;
+                out.output = get(argv, i + 4).clone();
                 i = i + 5;
             } else {
                 i = i + 1;
@@ -3190,14 +3341,18 @@ fn parseCli(argv: &List<String>) -> CliArgs ~ {
         while i < n && size(&out.target.bytes) = 0 [{ affirm i >= 0; affirm i <= n; }] ~ {
             a = get(argv, i);
             if a.eqStr("--ghost-data") {
-                out = CliArgs { mirGhostData: true, ..out };
+                out.mirGhostData = true;
                 i = i + 1;
             } else {
-                out = CliArgs { target: a.clone(), ..out };
+                out.target = a.clone();
                 i = i + 1;
             };
         };
-        if size(&out.target.bytes) = 0 { return CliArgs { ok: false, error: String::fromStr("missing input file for mir"), ..out }; };
+        if size(&out.target.bytes) = 0 {
+            out.ok = false;
+            out.error = String::fromStr("missing input file for mir");
+            return out;
+        };
         return out;
     };
 
@@ -3205,27 +3360,35 @@ fn parseCli(argv: &List<String>) -> CliArgs ~ {
         while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
             a = get(argv, i);
             if a.eqStr("-o") && i + 1 < n {
-                out = CliArgs { output: get(argv, i + 1).clone(), ..out };
+                out.output = get(argv, i + 1).clone();
                 i = i + 2;
             } else if a.eqStr("--freestanding-checked") {
-                out = CliArgs { checked: true, ..out };
+                out.checked = true;
                 i = i + 1;
             } else if size(&out.target.bytes) = 0 {
-                out = CliArgs { target: a.clone(), ..out };
+                out.target = a.clone();
                 i = i + 1;
             } else {
-                return CliArgs { ok: false, error: String::fromStr("unexpected argument to build: ").concat(a), ..out };
+                out.ok = false;
+                out.error = "unexpected argument to build: ".concatString(a);
+                return out;
             };
         };
         if size(&out.target.bytes) = 0 || size(&out.output.bytes) = 0 {
-            return CliArgs { ok: false, error: String::fromStr("usage: tersus build <file|-> -o <output>"), ..out };
+            out.ok = false;
+            out.error = String::fromStr("usage: tersus build <file|-> -o <output>");
+            return out;
         };
         return out;
     };
 
     if out.cmd.eqStr("run") {
-        if i >= n { return CliArgs { ok: false, error: String::fromStr("usage: tersus run <file|-> [args...]"), ..out }; };
-        out = CliArgs { target: get(argv, i).clone(), ..out };
+        if i >= n {
+            out.ok = false;
+            out.error = String::fromStr("usage: tersus run <file|-> [args...]");
+            return out;
+        };
+        out.target = get(argv, i).clone();
         i = i + 1;
         while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
             out.extraArgs.push(get(argv, i).clone());
@@ -3243,21 +3406,35 @@ fn parseCli(argv: &List<String>) -> CliArgs ~ {
     };
 
     if out.cmd.eqStr("sig") {
-        if i >= n { return CliArgs { ok: false, error: String::fromStr("missing input file"), ..out }; };
-        out = CliArgs { target: get(argv, i).clone(), ..out };
+        if i >= n {
+            out.ok = false;
+            out.error = String::fromStr("missing input file");
+            return out;
+        };
+        out.target = get(argv, i).clone();
         i = i + 1;
-        if i >= n { return CliArgs { ok: false, error: String::fromStr("missing function name"), ..out }; };
+        if i >= n {
+            out.ok = false;
+            out.error = String::fromStr("missing function name");
+            return out;
+        };
         out.extraArgs.push(get(argv, i).clone());
         return out;
     };
 
     if out.cmd.eqStr("check") || out.cmd.eqStr("llvm") || out.cmd.eqStr("owned") || out.cmd.eqStr("assumptions") {
-        if i >= n { return CliArgs { ok: false, error: String::fromStr("missing input file"), ..out }; };
-        out = CliArgs { target: get(argv, i).clone(), ..out };
+        if i >= n {
+            out.ok = false;
+            out.error = String::fromStr("missing input file");
+            return out;
+        };
+        out.target = get(argv, i).clone();
         return out;
     };
 
-    return CliArgs { ok: false, error: String::fromStr("unknown command: ").concat(&out.cmd), ..out };
+    out.ok = false;
+    out.error = "unknown command: ".concatString(&out.cmd);
+    return out;
 };
 fn shortSigName(name: &String) -> String ~ {
     n = size(name.bytes);
@@ -3270,12 +3447,11 @@ fn shortSigName(name: &String) -> String ~ {
     if lastDollar >= 0 && lastDollar + 1 < n { return name.slice(lastDollar + 1, n); };
     return clone(name);
 };
-fn sigHeaderSection(ts: &List<Token>, label: &String) -> List<String> ~ {
+fn sigHeaderSection<'a>(ts: &List<Token>, label: &Str<'a>) -> List<String> ~ {
     out = [];
     i = 0;
-    lv = label.asStr();
     while i + 1 < size(ts) [{ affirm i >= 0; }] ~ {
-        if wordIs(ts, i, &lv) {
+        if wordIs(ts, i, label) {
             c = numberAt(ts, i + 1);
             if c >= 0 {
                 for j in 0..c {
@@ -3307,11 +3483,11 @@ fn renderFunctionSig(prog: &FullProgram, query: &String) -> StatusOut ~ {
         fname = textAt(&f.header, 1);
         short = shortSigName(&fname);
         if fname = query || short = query {
-            tparams = sigHeaderSection(&f.header, String::fromStr("typeparams"));
-            sparams = sigHeaderSection(&f.header, String::fromStr("sizeparams"));
-            params = sigHeaderSection(&f.header, String::fromStr("params"));
-            borrowed = sigHeaderSection(&f.header, String::fromStr("borrowed"));
-            mBorrowed = sigHeaderSection(&f.header, String::fromStr("mutborrowed"));
+            tparams = sigHeaderSection(&f.header, "typeparams");
+            sparams = sigHeaderSection(&f.header, "sizeparams");
+            params = sigHeaderSection(&f.header, "params");
+            borrowed = sigHeaderSection(&f.header, "borrowed");
+            mBorrowed = sigHeaderSection(&f.header, "mutborrowed");
             genParts = [];
             for tp in &tparams { genParts.push(clone(tp)); };
             realSizeCount = 0;
@@ -3323,17 +3499,22 @@ fn renderFunctionSig(prog: &FullProgram, query: &String) -> StatusOut ~ {
                     realSizeCount = realSizeCount + 1;
                 };
             };
-            head = "fn ".concatString(&short);
+            head = String { bytes: List::withCapacity(128) };
+            d0 = head.pushStrView("fn ");
+            d1 = head.pushStr(&short);
             if size(genParts) > 0 {
-                head = head.concatStr("<");
-                for j in 0..size(genParts) { if j > 0 { head = head.concatStr(", "); }; head = head.concat(get(&genParts, j)); };
-                head = head.concatStr(">");
+                d2 = head.pushByte(toByte(60));
+                for j in 0..size(genParts) {
+                    if j > 0 { d3 = head.pushStrView(", "); };
+                    d4 = head.pushStr(get(&genParts, j));
+                };
+                d5 = head.pushByte(toByte(62));
             };
-            head = head.concatStr("(");
+            d6 = head.pushByte(toByte(40));
             kept = size(params) - realSizeCount;
             if kept < 0 { kept = 0; };
             for pi in 0..kept {
-                if pi > 0 { head = head.concatStr(", "); };
+                if pi > 0 { d7 = head.pushStrView(", "); };
                 pid = get(&params, pi);
                 pname = clone(pid);
                 pty = String::fromStr("?");
@@ -3351,16 +3532,19 @@ fn renderFunctionSig(prog: &FullProgram, query: &String) -> StatusOut ~ {
                 for mb in &mBorrowed { if mb = pid { isMut = true; }; };
                 isBor = false;
                 for bo in &borrowed { if bo = pid { isBor = true; }; };
-                if isMut { pty = "&mut ".concatString(&pty); } else if isBor { pty = "&".concatString(&pty); };
-                head = head.concat(&pname).concatStr(": ").concat(&pty);
+                d8 = head.pushStr(&pname);
+                d9 = head.pushStrView(if isMut { ": &mut " } else if isBor { ": &" } else { ": " });
+                da = head.pushStr(&pty);
             };
-            head = head.concatStr(")");
+            db = head.pushByte(toByte(41));
             retToks = sigHeaderReturn(&f.header);
             if size(retToks) > 0 {
                 rt = renderCopyType(&retToks, 0, false);
-                head = head.concatStr(" -> ").concat(&rt);
+                dc = head.pushStrView(" -> ");
+                dd = head.pushStr(&rt);
             };
-            return statusOk(head.concatStr("\n"));
+            de = head.pushByte(toByte(10));
+            return statusOk(head);
         };
     };
     return statusErr("function not found: ".concatString(query));
@@ -3428,7 +3612,7 @@ async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValI
     dcE0Pre = closeWorker(e0);
     e0 = startWorker(&tc.e0Path, false);
     if !e0.ok {
-        d = eprintLine(String::fromStr("could not restart emitter worker"));
+        d = eprintStr("could not restart emitter worker");
         return 1;
     };
 
@@ -3500,24 +3684,24 @@ async fn runMain() -> Int ~ {
     if cli.cmd.eqStr("replay-pass") {
         kind = cli.target;
         if !(kind.eqStr("fe") || kind.eqStr("em")) || size(&cli.extraArgs) = 0 {
-            d = eprintLine(String::fromStr("usage: tersus replay-pass <fe|em> <req-file> [-o <out-file>]"));
+            d = eprintStr("usage: tersus replay-pass <fe|em> <req-file> [-o <out-file>]");
             return 2;
         };
         reqPath = get(&cli.extraArgs, 0);
         rd = readFileAll(reqPath);
         if !rd.ok {
-            d = failLine(String::fromStr("replay-pass: could not read "), reqPath);
+            d = failLine("replay-pass: could not read ", reqPath);
             return 1;
         };
         exeRes = getExePath();
         if !exeRes.ok {
-            d = eprintLine(String::fromStr("replay-pass: could not locate tersus binary"));
+            d = eprintStr("replay-pass: could not locate tersus binary");
             return 1;
         };
-        isFe = kind = String::fromStr("fe");
+        isFe = kind.eqStr("fe");
         w = startWorker(&exeRes.value, isFe);
         if !w.ok {
-            d = eprintLine(String::fromStr("replay-pass: could not start worker"));
+            d = eprintStr("replay-pass: could not start worker");
             return 1;
         };
         t0 = monotonicMs();
@@ -3525,19 +3709,24 @@ async fn runMain() -> Int ~ {
         dt = monotonicMs() - t0;
         dc = closeWorker(w);
         if size(&res.stderr.bytes) > 0 { dse = res.stderr.printError(); };
-        dtStr = String::fromInt(dt);
-        rcStr = String::fromInt(res.code);
-        szStr = String::fromInt(size(&res.stdout.bytes));
-        msg = "[REPLAY] ".concatString(&kind).concatStr(" ").concat(reqPath)
-            .concatStr(": ").concat(&dtStr).concatStr("ms (exit ")
-            .concat(&rcStr).concatStr(", ")
-            .concat(&szStr).concatStr(" bytes)");
-        dm = eprintLine(&msg);
+        msg = String { bytes: List::withCapacity(128) };
+        dM0 = msg.pushStrView("[REPLAY] ");
+        dM1 = msg.pushStr(&kind);
+        dM2 = msg.pushByte(toByte(32));
+        dM3 = msg.pushStr(reqPath);
+        dM4 = msg.pushStrView(": ");
+        dM5 = pushIntDigits(&mut msg, dt);
+        dM6 = msg.pushStrView("ms (exit ");
+        dM7 = pushIntDigits(&mut msg, res.code);
+        dM8 = msg.pushStrView(", ");
+        dM9 = pushIntDigits(&mut msg, size(&res.stdout.bytes));
+        dMa = msg.pushStrView(" bytes)\n");
+        dm = msg.printError();
         if size(&cli.output.bytes) > 0 {
             if cli.output.eqStr("-") {
                 dpOut = res.stdout.print();
             } else if !writeFileMode(&cli.output, &res.stdout, 420) {
-                d = failLine(String::fromStr("replay-pass: could not write "), &cli.output);
+                d = failLine("replay-pass: could not write ", &cli.output);
                 return 1;
             };
         };
@@ -3549,7 +3738,7 @@ async fn runMain() -> Int ~ {
         outAbs = absPath(&cli.output);
         comb = await combineUnifiedSeedFiles(clone(get(&cli.extraArgs, 0)), clone(get(&cli.extraArgs, 1)), clone(get(&cli.extraArgs, 2)), outAbs);
         if !comb.ok {
-            d = failLine(String::fromStr("bootstrap --combine-seed failed: "), &comb.error);
+            d = failLine("bootstrap --combine-seed failed: ", &comb.error);
             return 1;
         };
         "T1.ll: ".print(); comb.value.print(); "\n".print();
@@ -3558,7 +3747,7 @@ async fn runMain() -> Int ~ {
     };
 
     repoRoot = await discoverRepoRoot(clone(cli.repoRoot), clone(cli.stdRoot));
-    stdRoot = if size(&cli.stdRoot.bytes) > 0 { absPath(&cli.stdRoot) } else { joinPath(&repoRoot, String::fromStr("lib/std")) };
+    stdRoot = if size(&cli.stdRoot.bytes) > 0 { absPath(&cli.stdRoot) } else { joinPathStr(&repoRoot, "lib/std") };
     cacheDir = if size(&cli.cacheDir.bytes) > 0 { absPath(&cli.cacheDir) } else { defaultCacheDir() };
 
     tc = await initToolchain(repoRoot, clone(stdRoot), cacheDir);
@@ -3569,17 +3758,17 @@ async fn runMain() -> Int ~ {
 
     f0 = startWorker(&tc.f0Path, true);
     if !f0.ok {
-        d = eprintLine(String::fromStr("could not start persistent frontend worker"));
+        d = eprintStr("could not start persistent frontend worker");
         return 1;
     };
     e0 = startWorker(&tc.e0Path, false);
     if !e0.ok {
         dc = closeWorker(f0);
-        d = eprintLine(String::fromStr("could not start persistent emitter worker"));
+        d = eprintStr("could not start persistent emitter worker");
         return 1;
     };
 
-    forceVal = cli.cmd = String::fromStr("validate-self");
+    forceVal = cli.cmd.eqStr("validate-self");
     val = await ensureValidator(clone(tc), clone(f0), clone(e0), forceVal);
     if !val.ok {
         dc1 = closeWorker(f0);
