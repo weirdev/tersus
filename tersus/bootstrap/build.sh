@@ -140,7 +140,7 @@ else
     pids="$p_rt $p_en"
     for f in "$TMP/chunks"/chunk_*.ll; do
         if [ "$use_thinlto" -eq 1 ]; then
-            "$CLANG" -O2 $PROFILE_CFLAGS -flto=thin -ffreestanding -fno-builtin -Wno-override-module -c "$f" -o "${f%.ll}.o" &
+            "$CLANG" -O0 -Xclang -disable-O0-optnone $PROFILE_CFLAGS -flto=thin -ffreestanding -fno-builtin -Wno-override-module -c "$f" -o "${f%.ll}.o" &
         else
             "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$f" -o "${f%.ll}.o" &
         fi

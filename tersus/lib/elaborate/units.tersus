@@ -1,9 +1,12 @@
 import std::alloc { Arena };
 import std::core::types { Option };
+import std::word { toByte, toInt };
+import std::sys::console { rtFlushStdout };
+import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysClose, sysExit, sysRead };
 import data::ast::ast { AstProgram, printAst };
 import data::codec::codec { catStrings };
 import data::reader::reader { parseAstLines };
-import data::prof::prof { profIsEnabled, profStart, profEnd };
+import data::prof::prof { profIsEnabled, profMonotonicMs, profStart, profEnd };
 import elaborate::decls { FileDecl, fileDeclarations };
 import elaborate::elaborate { Answer, Program, Unit, Wire, elaborateUnit, joinBlock, malformed, noProgram, noWire, printAnswerBody, printIntWord, printQuoted, readProtocols, withMir };
 import elaborate::libraries { Catalog, libIndex, readBlockWith, readBuiltinsWith, readCatalogWith };
@@ -369,6 +372,562 @@ fn printAnswered(id: &ModId, lowering: &List<String>, t: &Ifaces, answer: &Answe
     return n + "\n".print() + printAnswerBody(answer);
 };
 
+fn feCreateMemfd() -> Int ~ {
+    nameBuf = pageAlloc(4096);
+    if nameBuf = 0 { return 0 - 1; };
+    d0 = intrinsic::rawStoreByte(nameBuf, toByte(102));
+    d1 = intrinsic::rawStoreByte(nameBuf + 1, toByte(101));
+    d2 = intrinsic::rawStoreByte(nameBuf + 2, toByte(0));
+    fd = intrinsic::syscall2(319, nameBuf, 0);
+    d3 = pageFree(nameBuf, 4096);
+    return fd;
+};
+
+fn feReadMemfd(fd: Int) -> String ~ {
+    dSeek = intrinsic::syscall3(8, fd, 0, 0);
+    buf = pageAlloc(65536);
+    if buf = 0 { return ""; };
+    let out: List<Byte> = [];
+    reading = true;
+    readErr = false;
+    while reading [{ }] ~ {
+        n = sysRead(fd, buf, 65536);
+        if n > 0 {
+            i = 0;
+            while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+                out.push(intrinsic::rawLoadByte(buf + i));
+                i = i + 1;
+            };
+        } else if n = errIntr() {
+            reading = true;
+        } else {
+            if n < 0 { readErr = true; };
+            reading = false;
+        };
+    };
+    dF = pageFree(buf, 65536);
+    if readErr { return ""; };
+    return String { bytes: out };
+};
+
+fn feWaitAnyChild() -> (Int, Int) ~ {
+    buf = pageAlloc(4096);
+    if buf = 0 { return (0 - 1, 0 - 1); };
+    w = intrinsic::syscall4(nrWait4(), 0 - 1, buf, 0, 0);
+    while w = errIntr() [{ }] ~ {
+        w = intrinsic::syscall4(nrWait4(), 0 - 1, buf, 0, 0);
+    };
+    if w <= 0 {
+        d0 = pageFree(buf, 4096);
+        return (w, 0 - 1);
+    };
+    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
+    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
+    st = lo + hi * 65536;
+    d1 = pageFree(buf, 4096);
+    if (st % 128) = 0 { return (w, (st / 256) % 256); };
+    return (w, 128 + (st % 128));
+};
+
+fn feWaitChild(pid: Int) -> Int ~ {
+    buf = pageAlloc(4096);
+    if buf = 0 { return 0 - 1; };
+    w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
+    while w = errIntr() [{ }] ~ {
+        w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
+    };
+    if w != pid {
+        d0 = pageFree(buf, 4096);
+        return 0 - 1;
+    };
+    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
+    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
+    st = lo + hi * 65536;
+    d1 = pageFree(buf, 4096);
+    if (st % 128) = 0 { return (st / 256) % 256; };
+    return 128 + (st % 128);
+};
+
+fn feModuleWeight(pm: &PMod) -> Int ~ {
+    w = 0;
+    for lf in &pm.files {
+        w = w + size(&lf.names) + 1;
+    };
+    return w;
+};
+
+struct FeParsedChild { pub ok: Bool, pub status: Int, pub iface: AstProgram, pub output: String };
+
+fn parseFeChildMemfd(raw: &String) -> FeParsedChild ~ {
+    bad = FeParsedChild { ok: false, status: 0 - 1, iface: noProgram("interface"), output: "" };
+    n = size(&raw.bytes);
+    if n = 0 { return bad; };
+    nl0 = raw.find(toByte(10), 0);
+    if nl0 < 0 || nl0 >= n { return bad; };
+    hdr = raw.slice(0, nl0);
+    if hdr = "MALFORMED" {
+        return FeParsedChild { ok: true, status: 0 - 1, iface: noProgram("interface"), output: "" };
+    };
+    if hdr = "ERR" {
+        return FeParsedChild { ok: true, status: 1, iface: noProgram("interface"), output: raw.slice(nl0 + 1, n) };
+    };
+    if hdr != "OK" { return bad; };
+    // Read AST lines until @@TERSUS_IFACE_END@@ sentinel.
+    let ifaceLines: List<String> = [];
+    pos = nl0 + 1;
+    foundEnd = false;
+    while pos < n && !foundEnd [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        nl = raw.find(toByte(10), pos);
+        endPos = if nl >= 0 && nl <= n { nl } else { n };
+        line = raw.slice(pos, endPos);
+        pos = if nl >= 0 && nl < n { nl + 1 } else { n };
+        if line = "@@TERSUS_IFACE_END@@" {
+            foundEnd = true;
+        } else {
+            ifaceLines.push(line);
+        };
+    };
+    if !foundEnd { return bad; };
+    parsed = parseAstLines(&ifaceLines);
+    if parsed.out is Option::None { return bad; };
+    return FeParsedChild {
+        ok: true,
+        status: 0,
+        iface: (parsed.out as Option::Some).value,
+        output: raw.slice(pos, n)
+    };
+};
+
+fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, depKeys: &List<String>, defining: &List<List<String>>) -> Unit ~ {
+    seenDef = HashSet::new();
+    for k in depKeys { seenDef.insert(clone(k)); };
+    uniqueDefKeys = [];
+    for ctx in defining {
+        for k in ctx {
+            if !HashSet::contains(&seenDef, k) {
+                seenDef.insert(clone(k));
+                uniqueDefKeys.push(clone(k));
+            };
+        };
+    };
+    definitionPrograms = [];
+    definitionKeys = [];
+    if size(uniqueDefKeys) > 0 {
+        definitionPrograms.push(programsOf(t, &uniqueDefKeys));
+        definitionKeys.push(uniqueDefKeys);
+    };
+    return Unit {
+        pkgName: clone(id.pkg),
+        modu: clone(id.modu),
+        hasModule: id.has,
+        predeclaring: pm.layout.isPackage,
+        viewing: false,
+        extracting: true,
+        keepOrder: !pm.layout.isPackage,
+        ifaces: programsOf(t, depKeys),
+        ifaceKeys: clone(depKeys),
+        definitions: definitionPrograms,
+        definitionKeys: definitionKeys,
+        program: joinedProgram(ls, &pm.files),
+        wireProtocols: clone(wire.protocols)
+    };
+};
+
+fn buildUnitForModuleId(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, depKeys: &List<String>, defining: &List<List<String>>) -> Unit ~ {
+    mk = modKey(id);
+    if ls.parsed.contains(&mk) {
+        return buildUnitForModule(ls, t, wire, id, ls.parsed.lookupRef(&mk), depKeys, defining);
+    };
+    empty = emptyMod(soloLayout("", false), id);
+    return buildUnitForModule(ls, t, wire, id, &empty, depKeys, defining);
+};
+
+struct FeDag {
+    pub deps: List<List<ModId>>,
+    pub weights: List<Int>,
+    pub inDegree: List<Int>,
+    pub depOffsets: List<Int>,
+    pub depTargets: List<Int>,
+    pub isCachedStd: List<Bool>,
+    pub cacheIdx: List<Int>
+};
+
+fn fePrecomputeDag(ls: &LS, catalog: &Catalog, cachedStd: Bool) -> FeDag ~ {
+    nOrd = size(&ls.order);
+    let modIdx: HashMap<String, Int> = HashMap::new();
+    for oi in 0..nOrd {
+        modIdx.insert(modKey(&get(ls.order, oi)), oi);
+    };
+    let deps: List<List<ModId>> = [];
+    let weights: List<Int> = [];
+    let inDegree: List<Int> = [];
+    let outCount: List<Int> = [];
+    let isCachedStd: List<Bool> = [];
+    let cacheIdx: List<Int> = [];
+    for oi in 0..nOrd {
+        inDegree.push(0);
+        outCount.push(0);
+        id = &get(ls.order, oi);
+        ci = 0 - 1;
+        if cachedStd && (*id).pkg = "std" && (*id).has { ci = libIndex(&catalog.libs, &(*id).modu); };
+        isC = ci >= 0 && ci < size(catalog.libs);
+        isCachedStd.push(isC);
+        cacheIdx.push(ci);
+    };
+    let edgeFrom: List<Int> = [];
+    let edgeTo: List<Int> = [];
+    for oi in 0..nOrd {
+        id = &get(ls.order, oi);
+        mk = modKey(id);
+        let dList: List<ModId> = [];
+        w = 1;
+        if ls.parsed.contains(&mk) {
+            pm = ls.parsed.lookupRef(&mk);
+            dList = dependenciesOf(ls, pm);
+            w = feModuleWeight(pm);
+        } else {
+            empty = emptyMod(soloLayout("", false), id);
+            dList = dependenciesOf(ls, &empty);
+            w = feModuleWeight(&empty);
+        };
+        // Deduplicate intra-order dependency indices so inDegree matches unique reverse edges.
+        let seenEdge: HashSet<Int> = HashSet::new();
+        deg = 0;
+        for dep in &dList {
+            dk = modKey(dep);
+            di = HashMap::lookup(&modIdx, &dk, 0 - 1);
+            if di >= 0 && di < nOrd && di != oi && !HashSet::contains(&seenEdge, &di) {
+                seenEdge.insert(di);
+                deg = deg + 1;
+                edgeFrom.push(di);
+                edgeTo.push(oi);
+                if di < size(&outCount) {
+                    oc = get(&outCount, di);
+                    outCount.set(di, oc + 1);
+                };
+            };
+        };
+        if oi < size(&inDegree) { inDegree.set(oi, deg); };
+        deps.push(dList);
+        weights.push(w);
+    };
+    // Build flat CSR (depOffsets, depTargets) in O(V + E) with zero per-edge list clones.
+    let depOffsets: List<Int> = [];
+    let cursor: List<Int> = [];
+    totalEdges = 0;
+    for oi in 0..nOrd {
+        depOffsets.push(totalEdges);
+        cursor.push(totalEdges);
+        if oi < size(&outCount) { totalEdges = totalEdges + get(&outCount, oi); };
+    };
+    depOffsets.push(totalEdges);
+    let depTargets: List<Int> = [];
+    nEdges = size(&edgeFrom);
+    for ei in 0..nEdges { depTargets.push(0); };
+    for ei in 0..nEdges {
+        if ei < size(&edgeFrom) && ei < size(&edgeTo) {
+            fr = get(&edgeFrom, ei);
+            to = get(&edgeTo, ei);
+            if fr >= 0 && fr < size(&cursor) {
+                pos = get(&cursor, fr);
+                if pos >= 0 && pos < size(&depTargets) {
+                    depTargets.set(pos, to);
+                    cursor.set(fr, pos + 1);
+                };
+            };
+        };
+    };
+    return FeDag { deps: deps, weights: weights, inDegree: inDegree, depOffsets: depOffsets, depTargets: depTargets, isCachedStd: isCachedStd, cacheIdx: cacheIdx };
+};
+
+fn computeModDeps(compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, deps: &List<ModId>) -> (List<String>, List<List<String>>) ~ {
+    depKeys = [];
+    gathered = [];
+    for dep in deps {
+        dk = modKey(dep);
+        i = HashMap::lookup(compiledIdx, &dk, 0 - 1);
+        if i >= 0 && i < size(compiled) {
+            c = get(compiled, i);
+            depKeys.push(clone(c.key));
+            for ctx in &c.contexts { gathered.push(clone(ctx)); };
+        };
+    };
+    return (depKeys, uniqueContexts(t, &gathered));
+};
+
+fn feUnlockDependents(
+    oi: Int,
+    dag: &FeDag,
+    inDegree: &mut List<Int>,
+    readyCached: &mut List<Int>,
+    readyUncached: &mut List<Int>
+) -> Int ~ {
+    if oi < 0 || oi + 1 >= size(&dag.depOffsets) { return 0; };
+    start = get(&dag.depOffsets, oi);
+    end = get(&dag.depOffsets, oi + 1);
+    if start >= 0 && start < end && end <= size(&dag.depTargets) {
+        for k in start..end {
+            nxt = get(&dag.depTargets, k);
+            if nxt >= 0 && nxt < size(inDegree) {
+                rem = get(inDegree, nxt) - 1;
+                inDegree.set(nxt, rem);
+                if rem = 0 {
+                    if nxt < size(&dag.isCachedStd) && get(&dag.isCachedStd, nxt) {
+                        readyCached.push(nxt);
+                    } else {
+                        readyUncached.push(nxt);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn fePopHeaviestReady(ready: &mut List<Int>, weights: &List<Int>) -> Int ~ {
+    n = size(ready);
+    if n = 0 { return 0 - 1; };
+    bestPos = 0;
+    bestOi = get(ready, 0);
+    bestW = if bestOi >= 0 && bestOi < size(weights) { get(weights, bestOi) } else { 0 };
+    if n > 1 {
+        for i in 1..n {
+            oi = get(ready, i);
+            w = if oi >= 0 && oi < size(weights) { get(weights, oi) } else { 0 };
+            if w > bestW {
+                bestW = w;
+                bestPos = i;
+                bestOi = oi;
+            };
+        };
+    };
+    lastIdx = n - 1;
+    if bestPos >= 0 && bestPos < lastIdx && lastIdx < size(ready) {
+        ready.set(bestPos, get(ready, lastIdx));
+    };
+    if size(ready) > 0 { dPop = ready.pop(); };
+    return bestOi;
+};
+
+fn fePopSmallestReady(ready: &mut List<Int>) -> Int ~ {
+    n = size(ready);
+    if n = 0 { return 0 - 1; };
+    bestPos = 0;
+    bestOi = get(ready, 0);
+    if n > 1 {
+        for i in 1..n {
+            oi = get(ready, i);
+            if oi < bestOi {
+                bestPos = i;
+                bestOi = oi;
+            };
+        };
+    };
+    lastIdx = n - 1;
+    if bestPos >= 0 && bestPos < lastIdx && lastIdx < size(ready) {
+        ready.set(bestPos, get(ready, lastIdx));
+    };
+    if size(ready) > 0 { dPop = ready.pop(); };
+    return bestOi;
+};
+
+fn feRunModuleChild(
+    ls: &LS,
+    dag: &FeDag,
+    compiled: &List<Comp>,
+    compiledIdx: &HashMap<String, Int>,
+    t: &Ifaces,
+    wire: &Wire,
+    table: &AstProgram,
+    pkg: &Pkg,
+    mFds: &List<Int>,
+    mFd: Int,
+    oi: Int,
+    prof: Bool
+) -> Int ~ {
+    dDup = intrinsic::syscall2(33, mFd, 1);
+    if dDup < 0 { dX2 = sysExit(2); return 0; };
+    if mFd != 1 { dClSelf = sysClose(mFd); };
+    for ofd in mFds {
+        if ofd >= 0 { dCl = sysClose(ofd); };
+    };
+    if oi < 0 || oi >= size(&ls.order) || oi >= size(&dag.deps) { dX3 = sysExit(3); return 0; };
+    id = &get(ls.order, oi);
+    deps = &get(dag.deps, oi);
+    (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
+    unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining);
+    mTag = modKey(id);
+    t0Elab = profMonotonicMs();
+    answer = elaborateUnit(table, pkg, unit);
+    if prof {
+        dtE = String::fromInt(profMonotonicMs() - t0Elab);
+        dLE = "[PROF:F0] fe_elaborate:".concat(&mTag).concat(": ").concat(&dtE).concat("ms (allocs=n/a; forked workers)\n").printError();
+    };
+    if answer.status < 0 {
+        dM = "MALFORMED\n".print();
+        dFl1 = rtFlushStdout();
+        dX1 = sysExit(0);
+    };
+    if answer.status != 0 {
+        dE = "ERR\n".print();
+        dA = printAnswered(id, noKeys(), t, &answer);
+        dFl2 = rtFlushStdout();
+        dX2 = sysExit(0);
+    };
+    lowering = [];
+    for k in &depKeys { lowering.push(clone(k)); };
+    for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
+    lowering = uniqueKeys(t, &lowering);
+    mirIfaces = programsOf(t, &lowering);
+    dOk = "OK\n".print();
+    dAst = printAst(&answer.iface);
+    dSep = "@@TERSUS_IFACE_END@@\n".print();
+    t0Low = profMonotonicMs();
+    childAr = Arena::withChunkSize(262144, 16777216);
+    dMirAr = printAnsweredWithMir(id, &lowering, t, &answer, &mirIfaces, table, childAr);
+    if prof {
+        dtL = String::fromInt(profMonotonicMs() - t0Low);
+        dLL = "[PROF:F0] fe_lower:".concat(&mTag).concat(": ").concat(&dtL).concat("ms (allocs=n/a; forked workers)\n").printError();
+    };
+    dFl3 = rtFlushStdout();
+    dX0 = sysExit(0);
+    return 0;
+};
+
+// Returns (newPrintedUntil, outcome: 0=continue, 1=done-with-err, -1=malformed)
+fn feFlushPrefix(
+    printedUntil: Int,
+    nOrd: Int,
+    done: &List<Bool>,
+    savedStatus: &List<Int>,
+    savedOut: &mut List<String>
+) -> (Int, Int) ~ {
+    if printedUntil < 0 { return (0, 0); };
+    p = printedUntil;
+    flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+    while flushing [{ affirm p >= 0; }] ~ {
+        stP = if p < size(savedStatus) { get(savedStatus, p) } else { 0 };
+        if stP < 0 { return (p, 0 - 1); };
+        if p < size(savedOut) {
+            outP = get(savedOut, p);
+            if size(&outP.bytes) > 0 { dPr = outP.print(); savedOut.set(p, ""); };
+        };
+        if stP != 0 { return (p, 1); };
+        p = p + 1;
+        flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+    };
+    return (p, 0);
+};
+
+fn feRecordOkModule(
+    ls: &LS,
+    dag: &FeDag,
+    t: &mut Ifaces,
+    compiled: &mut List<Comp>,
+    compiledIdx: &mut HashMap<String, Int>,
+    oi: Int,
+    iface: AstProgram
+) -> Int ~ {
+    if oi < 0 || oi >= size(&ls.order) || oi >= size(&dag.deps) { return 0; };
+    id = &get(ls.order, oi);
+    deps = &get(dag.deps, oi);
+    (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
+    lowering = [];
+    for k in &depKeys { lowering.push(clone(k)); };
+    for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
+    lowering = uniqueKeys(t, &lowering);
+    mTag = modKey(id);
+    own = catStrings("module:", clone(mTag));
+    t.programs.insert(clone(own), iface);
+    t.ids.insert(clone(own), clone(*id));
+    withOwn = [clone(own)];
+    for k in &lowering { withOwn.push(clone(k)); };
+    contexts = [withOwn];
+    for ctx in &defining { contexts.push(clone(ctx)); };
+    cIdx = size(compiled);
+    compiled.push(Comp { id: clone(*id), key: clone(own), contexts: uniqueContexts(t, &contexts) });
+    compiledIdx.insert(mTag, cIdx);
+    return 0;
+};
+
+fn feDrainCachedStd(
+    ls: &LS,
+    dag: &FeDag,
+    catalog: &Catalog,
+    t: &mut Ifaces,
+    compiled: &mut List<Comp>,
+    compiledIdx: &mut HashMap<String, Int>,
+    inDegree: &mut List<Int>,
+    readyCached: &mut List<Int>,
+    readyUncached: &mut List<Int>,
+    started: &mut List<Bool>,
+    done: &mut List<Bool>,
+    savedStatus: &mut List<Int>
+) -> Int ~ {
+    drained = 0;
+    while size(readyCached) > 0 ~ {
+        lastPos = size(readyCached) - 1;
+        oi = get(readyCached, lastPos);
+        dPop = readyCached.pop();
+        if oi >= 0 && oi < size(done) && oi < size(started) && oi < size(&ls.order) && oi < size(&dag.deps) && oi < size(&dag.cacheIdx) && !get(done, oi) && !get(started, oi) {
+            ci = get(&dag.cacheIdx, oi);
+            if ci >= 0 && ci < size(catalog.libs) {
+                id = &get(ls.order, oi);
+                deps = &get(dag.deps, oi);
+                (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
+                lib = get(&catalog.libs, ci);
+                own = clone(lib.key);
+                if lib.cached && !HashMap::contains(&t.programs, &own) {
+                    prog = HashMap::lookup(&catalog.seen, &own, noProgram("interface"));
+                    t.programs.insert(clone(own), prog);
+                    t.ids.insert(clone(own), ModId { pkg: "std", modu: clone(lib.name), has: true });
+                };
+                lowering = [];
+                for k in &depKeys { lowering.push(clone(k)); };
+                for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
+                lowering = uniqueKeys(t, &lowering);
+                withOwn = [clone(own)];
+                for k in &lowering { withOwn.push(clone(k)); };
+                contexts = [withOwn];
+                for ctx in &defining { contexts.push(clone(ctx)); };
+                cIdx = size(compiled);
+                compiled.push(Comp { id: clone(*id), key: own, contexts: uniqueContexts(t, &contexts) });
+                compiledIdx.insert(modKey(id), cIdx);
+                started.set(oi, true);
+                done.set(oi, true);
+                if oi < size(savedStatus) { savedStatus.set(oi, 0); };
+                drained = drained + 1;
+                dU = feUnlockDependents(oi, dag, inDegree, readyCached, readyUncached);
+            };
+        };
+    };
+    return drained;
+};
+
+fn feReapOneChild(activePids: &mut List<Int>, activeOis: &mut List<Int>) -> (Int, Int) ~ {
+    if size(activePids) = 0 { return (0 - 1, 0 - 1); };
+    (donePid, rc) = feWaitAnyChild();
+    if donePid <= 0 {
+        donePid = get(activePids, 0);
+        rc = feWaitChild(donePid);
+    };
+    doneOi = 0 - 1;
+    let nextPids: List<Int> = [];
+    let nextOis: List<Int> = [];
+    nA = size(activePids);
+    for ai in 0..nA {
+        if ai < size(activePids) {
+            ap = get(activePids, ai);
+            ao = if ai < size(activeOis) { get(activeOis, ai) } else { 0 - 1 };
+            if ap = donePid { doneOi = ao; }
+            else { nextPids.push(ap); nextOis.push(ao); };
+        };
+    };
+    *activePids = nextPids;
+    *activeOis = nextOis;
+    return (doneOi, rc);
+};
+
 fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire, cachedDecls: &HashMap<String, List<FileDecl>>) -> Int ~ {
     if !loaded.ok {
         message = clone(loaded.msg);
@@ -395,91 +954,166 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
             };
         };
     };
-    compiled = [];
-    for id in &ls.order {
-        pm = moduleOf(&ls, id);
-        depKeys = [];
-        gathered = [];
-        for dep in dependenciesOf(&ls, &pm) {
-            i = compOf(&compiled, &dep);
-            if i >= 0 && i < size(compiled) {
-                c = get(&compiled, i);
-                depKeys.push(clone(c.key));
-                for ctx in &c.contexts { gathered.push(clone(ctx)); };
+    dag = fePrecomputeDag(&ls, catalog, cachedStd);
+    nOrd = size(&ls.order);
+    let inDegree: List<Int> = clone(dag.inDegree);
+    let readyCached: List<Int> = [];
+    let readyUncached: List<Int> = [];
+    let done: List<Bool> = [];
+    let started: List<Bool> = [];
+    let savedStatus: List<Int> = [];
+    let savedOut: List<String> = [];
+    let modFds: List<Int> = [];
+    for oi in 0..nOrd {
+        done.push(false);
+        started.push(false);
+        savedStatus.push(2);
+        savedOut.push("");
+        modFds.push(0 - 1);
+        if oi < size(&inDegree) && get(&inDegree, oi) = 0 {
+            if oi < size(&dag.isCachedStd) && get(&dag.isCachedStd, oi) {
+                readyCached.push(oi);
+            } else {
+                readyUncached.push(oi);
             };
         };
-        defining = uniqueContexts(&t, &gathered);
-        cacheIdx = 0 - 1;
-        if cachedStd && id.pkg = "std" && id.has { cacheIdx = libIndex(&catalog.libs, &id.modu); };
-        if cacheIdx >= 0 && cacheIdx < size(catalog.libs) {
-            lib = get(&catalog.libs, cacheIdx);
-            own = clone(lib.key);
-            if lib.cached && !HashMap::contains(&t.programs, &own) {
-                prog = HashMap::lookup(&catalog.seen, &own, noProgram("interface"));
-                t.programs.insert(clone(own), prog);
-                t.ids.insert(clone(own), ModId { pkg: "std", modu: clone(lib.name), has: true });
+    };
+    compiled = [];
+    let compiledIdx: HashMap<String, Int> = HashMap::new();
+    printedUntil = 0;
+    remaining = nOrd;
+    workers = 4;
+    let activePids: List<Int> = [];
+    let activeOis: List<Int> = [];
+    forkBroken = false;
+
+    while remaining > 0 [{ affirm printedUntil >= 0; }] ~ {
+        drained = feDrainCachedStd(&ls, &dag, catalog, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut started, &mut done, &mut savedStatus);
+        if drained > 0 {
+            remaining = if remaining > drained { remaining - drained } else { 0 };
+        };
+
+        (np1, flRes1) = feFlushPrefix(printedUntil, nOrd, &done, &savedStatus, &mut savedOut);
+        printedUntil = if np1 >= 0 { np1 } else { printedUntil };
+        if flRes1 != 0 {
+            for ap in &activePids { dW = feWaitChild(ap); };
+            for fd in &modFds { if fd >= 0 { dCl = sysClose(fd); }; };
+            if flRes1 < 0 { return malformed(); };
+            "end\n".print();
+            return 0;
+        };
+        if remaining = 0 {
+            "end\n".print();
+            return 0;
+        };
+
+        if size(&activePids) = 0 && (size(&readyUncached) <= 1 || forkBroken) {
+            oi = if size(&readyUncached) > 0 { fePopSmallestReady(&mut readyUncached) } else { 0 - 1 };
+            if oi < 0 {
+                // Safety fallback: pick first undone module in ls.order if an unexpected cycle leaves ready empty.
+                for fi in 0..nOrd {
+                    if oi < 0 && fi < size(&done) && !get(&done, fi) { oi = fi; };
+                };
             };
-            lowering = [];
-            for k in &depKeys { lowering.push(clone(k)); };
-            for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
-            lowering = uniqueKeys(&t, &lowering);
-            withOwn = [clone(own)];
-            for k in &lowering { withOwn.push(clone(k)); };
-            contexts = [withOwn];
-            for ctx in &defining { contexts.push(clone(ctx)); };
-            compiled.push(Comp { id: clone(id), key: own, contexts: uniqueContexts(&t, &contexts) });
+            if oi < 0 { "end\n".print(); return 0; };
+            if oi >= 0 && oi < size(&ls.order) && oi < size(&dag.deps) {
+                id = &get(ls.order, oi);
+                deps = &get(dag.deps, oi);
+                (depKeys, defining) = computeModDeps(&compiled, &compiledIdx, &t, deps);
+                unit = buildUnitForModuleId(&ls, &t, wire, id, &depKeys, &defining);
+                mTag = modKey(id);
+                spElab = profStart(prof);
+                answer = elaborateUnit(table, &pkg, unit);
+                elabLbl = catStrings("fe_elaborate:", clone(mTag));
+                dpElab = profEnd("PROF:F0", &elabLbl, &spElab);
+                if answer.status < 0 { return malformed(); };
+                if answer.status != 0 {
+                    printAnswered(id, noKeys(), &t, &answer);
+                    "end\n".print();
+                    return 0;
+                };
+                dRec = feRecordOkModule(&ls, &dag, &mut t, &mut compiled, &mut compiledIdx, oi, clone(answer.iface));
+                lowering = [];
+                for k in &depKeys { lowering.push(clone(k)); };
+                for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
+                lowering = uniqueKeys(&t, &lowering);
+                mirIfaces = programsOf(&t, &lowering);
+                spLow = profStart(prof);
+                mirAr = printAnsweredWithMir(id, &lowering, &t, &answer, &mirIfaces, table, mirAr);
+                lowLbl = catStrings("fe_lower:", mTag);
+                dpLow = profEnd("PROF:F0", &lowLbl, &spLow);
+                if oi < size(&started) { started.set(oi, true); };
+                if oi < size(&done) { done.set(oi, true); };
+                if oi < size(&savedStatus) { savedStatus.set(oi, 0); };
+                if remaining > 0 { remaining = remaining - 1; };
+                if oi = printedUntil && printedUntil < nOrd { printedUntil = printedUntil + 1; };
+                dU1 = feUnlockDependents(oi, &dag, &mut inDegree, &mut readyCached, &mut readyUncached);
+            };
         } else {
-            seenDef = HashSet::new();
-            for k in &depKeys { seenDef.insert(clone(k)); };
-            uniqueDefKeys = [];
-            for ctx in &defining {
-                for k in ctx {
-                    if !HashSet::contains(&seenDef, k) {
-                        seenDef.insert(clone(k));
-                        uniqueDefKeys.push(clone(k));
+            if !forkBroken && size(&readyUncached) > 0 && size(&activePids) < workers {
+                dFlP = rtFlushStdout();
+                spawning = !forkBroken && size(&readyUncached) > 0 && size(&activePids) < workers;
+                while spawning ~ {
+                    oi = fePopHeaviestReady(&mut readyUncached, &dag.weights);
+                    if oi >= 0 && oi < size(&ls.order) && oi < size(&started) && oi < size(&modFds) && !get(&started, oi) {
+                        mFd = feCreateMemfd();
+                        if mFd < 0 {
+                            readyUncached.push(oi);
+                            forkBroken = true;
+                        } else {
+                            pid = intrinsic::syscall0(nrFork());
+                            if pid = 0 {
+                                dCh = feRunModuleChild(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, &modFds, mFd, oi, prof);
+                            } else if pid > 0 {
+                                started.set(oi, true);
+                                modFds.set(oi, mFd);
+                                activePids.push(pid);
+                                activeOis.push(oi);
+                            } else {
+                                dClFail = sysClose(mFd);
+                                readyUncached.push(oi);
+                                forkBroken = true;
+                            };
+                        };
+                    };
+                    spawning = !forkBroken && size(&readyUncached) > 0 && size(&activePids) < workers;
+                };
+            };
+
+            if size(&activePids) > 0 {
+                (doneOi, rc) = feReapOneChild(&mut activePids, &mut activeOis);
+                if doneOi >= 0 && doneOi < size(&ls.order) && doneOi < size(&modFds) && doneOi < size(&done) && doneOi < size(&savedStatus) && doneOi < size(&savedOut) {
+                    mFd = get(&modFds, doneOi);
+                    raw = if rc = 0 && mFd >= 0 { feReadMemfd(mFd) } else { "" };
+                    if mFd >= 0 { dClM = sysClose(mFd); modFds.set(doneOi, 0 - 1); };
+                    parsedC = if rc = 0 { parseFeChildMemfd(&raw) } else { FeParsedChild { ok: false, status: 0 - 1, iface: noProgram("interface"), output: "" } };
+                    if !parsedC.ok {
+                        if doneOi < size(&started) { started.set(doneOi, false); };
+                        readyUncached.push(doneOi);
+                        forkBroken = true;
+                    } else if parsedC.status < 0 {
+                        done.set(doneOi, true);
+                        savedStatus.set(doneOi, 0 - 1);
+                        if remaining > 0 { remaining = remaining - 1; };
+                    } else if parsedC.status != 0 {
+                        done.set(doneOi, true);
+                        savedStatus.set(doneOi, 1);
+                        savedOut.set(doneOi, parsedC.output);
+                        if remaining > 0 { remaining = remaining - 1; };
+                    } else {
+                        dRec2 = feRecordOkModule(&ls, &dag, &mut t, &mut compiled, &mut compiledIdx, doneOi, parsedC.iface);
+                        done.set(doneOi, true);
+                        savedStatus.set(doneOi, 0);
+                        savedOut.set(doneOi, parsedC.output);
+                        if remaining > 0 { remaining = remaining - 1; };
+                        dU2 = feUnlockDependents(doneOi, &dag, &mut inDegree, &mut readyCached, &mut readyUncached);
                     };
                 };
             };
-            definitionPrograms = [];
-            definitionKeys = [];
-            if size(uniqueDefKeys) > 0 {
-                definitionPrograms.push(programsOf(&t, &uniqueDefKeys));
-                definitionKeys.push(uniqueDefKeys);
-            };
-            unit = Unit { pkgName: clone(id.pkg), modu: clone(id.modu), hasModule: id.has, predeclaring: pm.layout.isPackage, viewing: false, extracting: true, keepOrder: !pm.layout.isPackage,
-                ifaces: programsOf(&t, &depKeys), ifaceKeys: clone(depKeys), definitions: definitionPrograms, definitionKeys: definitionKeys,
-                program: joinedProgram(&ls, &pm.files),
-                wireProtocols: clone(wire.protocols) };
-            mTag = modKey(id);
-            spElab = profStart(prof);
-            answer = elaborateUnit(table, &pkg, unit);
-            elabLbl = catStrings("fe_elaborate:", clone(mTag));
-            dpElab = profEnd("PROF:F0", &elabLbl, &spElab);
-            if answer.status < 0 { return malformed(); };
-            if answer.status != 0 {
-                printAnswered(id, noKeys(), &t, &answer);
-                "end\n".print();
-                return 0;
-            };
-            lowering = [];
-            for k in &depKeys { lowering.push(clone(k)); };
-            for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
-            lowering = uniqueKeys(&t, &lowering);
-            own = catStrings("module:", clone(mTag));
-            t.programs.insert(clone(own), clone(answer.iface));
-            t.ids.insert(clone(own), clone(id));
-            withOwn = [clone(own)];
-            for k in &lowering { withOwn.push(clone(k)); };
-            contexts = [withOwn];
-            for ctx in &defining { contexts.push(clone(ctx)); };
-            compiled.push(Comp { id: clone(id), key: clone(own), contexts: uniqueContexts(&t, &contexts) });
-            mirIfaces = programsOf(&t, &lowering);
-            spLow = profStart(prof);
-            mirAr = printAnsweredWithMir(id, &lowering, &t, &answer, &mirIfaces, table, mirAr);
-            lowLbl = catStrings("fe_lower:", mTag);
-            dpLow = profEnd("PROF:F0", &lowLbl, &spLow);
         };
     };
+    (npE, flResE) = feFlushPrefix(printedUntil, nOrd, &done, &savedStatus, &mut savedOut);
+    if flResE < 0 { return malformed(); };
     "end\n".print();
     return 0;
 };
