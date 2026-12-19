@@ -98,8 +98,7 @@ parameter-only lending with the uniform `&T`/`&mut T` syntax below and migrate
 callers, libraries, examples and tests. Do not retain a second spelling merely for compatibility.
 Value expressions and references should still have clearly different meanings:
 a reference cannot silently become a snapshot clone to resolve a conflict.
-Revisit implicit value views and disturbed-view copying on their own merits;
-retaining them is not a prerequisite for this design.
+(Resolved: disturbed views are rejected uniformly for all non-`Copy` types in `MirMoves` and `viewErrors`, with no disturbed-view copying.)
 
 ## Proposed syntax
 
