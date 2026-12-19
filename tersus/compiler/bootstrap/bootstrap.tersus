@@ -1,15 +1,17 @@
-import std::sys::linux { nrFork, oRdonly, sysClose, sysExit, sysGetPid, sysOpenAt };
-import std::sys::console { rtFlushStdout, rtFlushStderr };
+import std::sys::linux { sysClose };
 import std::async::combinators { join2 };
+import std::pool { FixedThreadPool, ThreadPool };
+import std::sync::channel { MpmcChannel, RecvResult };
+import std::process { id };
 import std::os::linux { Memfd, SealedMemfd };
 import compiler::elf { AuditResult, auditElfSealedMemfd, auditElfPathAsync };
 import compiler::os {
     ExecOut, MaybeString, ReadBytes, dirName, ensureDir, ensureDirAsync,
     execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured,
-    getEnv, getExePath, isFile, isFileAsync, joinPath, monotonicMs, readFdAll,
-    readFileAllAsync, renamePath, renamePathAsync, quiesceIoPoolBeforeFork,
+    getEnv, getExePath, isFile, isFileAsync, joinPath, monotonicMs,
+    readFileAllAsync, renamePath, renamePathAsync,
     sha256String, splitLines, strSlice, stringToMemfd,
-    trimAscii, unlinkPath, unlinkPathAsync, waitPidExit,
+    trimAscii, unlinkPath, unlinkPathAsync,
     writeFileAtomicAsync, writeFileMode, writeFileModeAsync
 };
 
@@ -129,7 +131,7 @@ async fn readPinDigest(pinPath: String) -> StatusOut ~ {
     return statusOk(hex);
 };
 fn makeTag() -> String ~ {
-    p = String::fromInt(sysGetPid());
+    p = String::fromInt(id());
     m = String::fromInt(monotonicMs());
     return p.concatStr("-").concat(&m);
 };
@@ -237,15 +239,6 @@ fn appendStrings(dst: List<String>, src: &List<String>) -> List<String> ~ {
     for s in src { out.push(s.clone()); };
     return out;
 };
-fn waitAllPidsOk(pids: &List<Int>) -> Bool ~ {
-    ok = true;
-    for p in pids {
-        rc = waitPidExit(p);
-        if rc != 0 { ok = false; };
-    };
-    return ok;
-};
-
 async fn linkFreestandingObjects(clangPath: String, objs: List<String>, outPath: String, hosted: Bool, tmpDir: String) -> StatusOut ~ {
     parent = dirName(&outPath);
     if !(await ensureDirAsync(parent)) || !(await ensureDirAsync(tmpDir)) { return statusErr(String::fromStr("could not create output dir")); };
@@ -285,19 +278,23 @@ fn clangSupportsLld(clangPath: &String) -> Bool ~ {
     return res.ok && res.code = 0;
 };
 
-// Sync helper used strictly inside a forked child before sysExit (after fork, parent ioThreadPool workers do not exist).
-fn compileIrToObjectWithFlagSync(clangPath: &String, ir: &String, objPath: &String, optLevel: &String, extraFlag: &String, tmpDir: &String) -> StatusOut ~ {
+// Worker-thread clang compile for one split IR chunk using a unique chunkTag.
+fn compileIrChunkOnWorker(clangPath: &String, ir: &String, objPath: &String, optLevel: &String, extraFlag: &String, tmpDir: &String, chunkTag: &String) -> StatusOut ~ {
     if isFile(objPath) { return statusOk(clone(objPath)); };
     if !ensureDir(tmpDir) { return statusErr("could not create temp dir: ".concatString(tmpDir)); };
     parent = dirName(objPath);
     if !ensureDir(&parent) { return statusErr("could not create object dir: ".concatString(&parent)); };
-    tag = makeTag();
-    irName = "ir-".concatString(&tag).concatStr(".ll");
+    irName = "ir-".concatString(chunkTag).concatStr(".ll");
     irTmp = joinPath(tmpDir, &irName);
-    objTmp = clone(objPath).concatStr(".tmp.").concat(&tag);
+    objTmp = clone(objPath).concatStr(".tmp.").concat(chunkTag);
     profBuild = profileBuildEnabled();
-    irToWrite = if profBuild { injectFramePointerAll(ir) } else { clone(*ir) };
-    if !writeFileMode(&irTmp, &irToWrite, 384) {
+    stagedOk = if profBuild {
+        irProf = injectFramePointerAll(ir);
+        writeFileMode(&irTmp, &irProf, 384)
+    } else {
+        writeFileMode(&irTmp, ir, 384)
+    };
+    if !stagedOk {
         return statusErr("could not stage IR file: ".concatString(&irTmp));
     };
     let args: List<String> = [];
@@ -333,50 +330,86 @@ fn compileIrToObjectWithFlagSync(clangPath: &String, ir: &String, objPath: &Stri
     return statusOk(clone(objPath));
 };
 
-async fn compileIrToObjectWithFlag(clangPath: String, ir: String, objPath: String, optLevel: String, extraFlag: String, tmpDir: String) -> StatusOut ~ {
-    if await isFileAsync(clone(objPath)) { return statusOk(objPath); };
-    if !(await ensureDirAsync(clone(tmpDir))) { return statusErr("could not create temp dir: ".concatString(&tmpDir)); };
-    parent = dirName(&objPath);
-    if !(await ensureDirAsync(clone(parent))) { return statusErr("could not create object dir: ".concatString(&parent)); };
-    tag = makeTag();
-    irName = "ir-".concatString(&tag).concatStr(".ll");
-    irTmp = joinPath(&tmpDir, &irName);
-    objTmp = clone(objPath).concatStr(".tmp.").concat(&tag);
-    profBuild = profileBuildEnabled();
-    irToWrite = if profBuild { injectFramePointerAll(&ir) } else { ir };
-    if !(await writeFileModeAsync(clone(irTmp), irToWrite, 384)) {
-        return statusErr("could not stage IR file: ".concatString(&irTmp));
+fn submitChunkTask(
+    pool: &FixedThreadPool,
+    wClang: String,
+    wIr: String,
+    wObj: String,
+    wOpt: String,
+    wLto: String,
+    wTmp: String,
+    wTag: String,
+    wCh: MpmcChannel<StatusOut>
+) -> Bool ~ {
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        cRes = compileIrChunkOnWorker(&wClang, &wIr, &wObj, &wOpt, &wLto, &wTmp, &wTag);
+        dS = wCh.send(cRes);
+        return 0;
     };
-    let args: List<String> = [];
-    if extraFlag.eqStr("-flto=thin") && !optLevel.eqStr("-O0") {
-        args.push(String::fromStr("-O0"));
-        args.push(String::fromStr("-Xclang"));
-        args.push(String::fromStr("-disable-O0-optnone"));
-        if profBuild { args.push(String::fromStr("-g1")); };
-        args.push(String::fromStr("-flto=thin"));
-    } else {
-        args.push(optLevel);
-        if profBuild { args.push(String::fromStr("-g1")); };
-        if size(&extraFlag.bytes) > 0 { args.push(extraFlag); };
+    return pool.execute(task) is Result::Ok;
+};
+
+fn compileChunksParallel(
+    clangPath: &String,
+    chunks: &List<String>,
+    objPaths: &List<String>,
+    optLevel: &String,
+    ltoFlag: &String,
+    tmpDir: &String,
+    tag: &String
+) -> StatusOut ~ {
+    nCh = size(chunks);
+    if nCh <= 0 { return statusOk(String::new()); };
+    pool = FixedThreadPool::new(nCh, nCh);
+    let resCh: MpmcChannel<StatusOut> = MpmcChannel::bounded(nCh);
+    submitted = 0;
+    ci = 0;
+    while ci < nCh [{ affirm ci >= 0; affirm ci <= nCh; }] ~ {
+        if ci < size(objPaths) {
+            ciStr = String::fromInt(ci);
+            chunkTag = tag.clone().concatStr("-").concat(&ciStr);
+            okSub = submitChunkTask(
+                &pool,
+                clangPath.clone(),
+                clone(get(chunks, ci)),
+                clone(get(objPaths, ci)),
+                optLevel.clone(),
+                ltoFlag.clone(),
+                tmpDir.clone(),
+                chunkTag,
+                resCh.share()
+            );
+            if okSub {
+                submitted = submitted + 1;
+            } else {
+                fbObj = clone(get(objPaths, ci));
+                fbTag = tag.clone().concatStr("-f").concat(&ciStr);
+                cRes = compileIrChunkOnWorker(clangPath, get(chunks, ci), &fbObj, optLevel, ltoFlag, tmpDir, &fbTag);
+                dS2 = resCh.send(cRes);
+                submitted = submitted + 1;
+            };
+        };
+        ci = ci + 1;
     };
-    args.push(String::fromStr("-ffreestanding"));
-    args.push(String::fromStr("-fno-builtin"));
-    args.push(String::fromStr("-Wno-override-module"));
-    args.push(String::fromStr("-c"));
-    args.push(String::fromStr("-o"));
-    args.push(clone(objTmp));
-    args.push(clone(irTmp));
-    res = execMemfd(&clangPath, &args, 0 - 1, false);
-    d0 = await unlinkPathAsync(irTmp);
-    if !res.ok || res.code != 0 {
-        d1 = await unlinkPathAsync(objTmp);
-        return statusErr("clang object compile failed: ".concatString(&res.stderr));
+    compileOk = true;
+    firstErr = String::fromStr("parallel clang chunk compile failed");
+    ri = 0;
+    while ri < submitted [{ affirm ri >= 0; }] ~ {
+        rr = resCh.recv();
+        if rr is RecvResult::Value {
+            st = (rr as RecvResult::Value).value;
+            if !st.ok && compileOk {
+                compileOk = false;
+                if size(&st.error.bytes) > 0 { firstErr = st.error; };
+            };
+        } else {
+            compileOk = false;
+        };
+        ri = ri + 1;
     };
-    if !(await renamePathAsync(clone(objTmp), clone(objPath))) {
-        d2 = await unlinkPathAsync(objTmp);
-        if !(await isFileAsync(clone(objPath))) { return statusErr("could not publish object: ".concatString(&objPath)); };
-    };
-    return statusOk(objPath);
+    dShut = pool.shutdown();
+    if !compileOk { return statusErr(firstErr); };
+    return statusOk(String::new());
 };
 
 async fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, outPath: String, hosted: Bool, useThinLto: Bool, tmpDir: String) -> StatusOut ~ {
@@ -568,49 +601,20 @@ async fn materializeExecutable(tc: Toolchain, ir: String, outPath: String, hoste
             ltoFlag = if useThinLto { String::fromStr("-flto=thin") } else { String::new() };
             tag = makeTag();
             let objPaths: List<String> = [];
-            let pids: List<Int> = [];
-            dQ = quiesceIoPoolBeforeFork();
-            dFlO = rtFlushStdout();
-            dFlE = rtFlushStderr();
-            ci = 0;
-            while ci < nCh ~ {
-                if ci >= 0 && ci < size(&chunks) {
-                    ciStr = String::fromInt(ci);
-                    cName = "prog-".concatString(&tag).concatStr("-").concat(&ciStr).concatStr(".o");
-                    cObj = joinPath(&tmpDir, &cName);
-                    objPaths.push(cObj.clone());
-                    pid = intrinsic::syscall0(nrFork());
-                    if pid = 0 {
-                        cRes = compileIrToObjectWithFlagSync(&tc.clangPath, get(&chunks, ci), &cObj, &optLevel, &ltoFlag, &tmpDir);
-                        dX = sysExit(if cRes.ok { 0 } else { 1 });
-                    } else if pid > 0 {
-                        pids.push(pid);
-                    } else {
-                        cRes = await compileIrToObjectWithFlag(clone(tc.clangPath), clone(get(&chunks, ci)), cObj, clone(optLevel), clone(ltoFlag), clone(tmpDir));
-                        if !cRes.ok {
-                            dAll = waitAllPidsOk(&pids);
-                            nu = size(&objPaths);
-                            ui = 0;
-                            while ui < nu ~ {
-                                if ui >= 0 && ui < size(&objPaths) { dU = await unlinkPathAsync(clone(get(&objPaths, ui))); };
-                                ui = ui + 1;
-                            };
-                            return cRes;
-                        };
-                        dQ2 = quiesceIoPoolBeforeFork();
-                    };
-                };
-                ci = ci + 1;
+            for ci in 0..nCh {
+                ciStr = String::fromInt(ci);
+                cName = "prog-".concatString(&tag).concatStr("-").concat(&ciStr).concatStr(".o");
+                objPaths.push(joinPath(&tmpDir, &cName));
             };
-            compileOk = waitAllPidsOk(&pids);
-            if !compileOk {
+            parRes = compileChunksParallel(&tc.clangPath, &chunks, &objPaths, &optLevel, &ltoFlag, &tmpDir, &tag);
+            if !parRes.ok {
                 nu = size(&objPaths);
                 ui = 0;
                 while ui < nu ~ {
                     if ui >= 0 && ui < size(&objPaths) { dU = await unlinkPathAsync(clone(get(&objPaths, ui))); };
                     ui = ui + 1;
                 };
-                return statusErr(String::fromStr("parallel clang chunk compile failed"));
+                return parRes;
             };
             objs = appendStrings([], &objPaths);
             objs.push(tc.runtimeObj.clone());

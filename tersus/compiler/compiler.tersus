@@ -1,11 +1,14 @@
 import std::env { args };
-import std::sys::console { rtFlushStdout, rtFlushStderr };
-import std::sys::linux { nrFork, sysClose, sysExit, sysGetPid };
+import std::sys::linux { sysClose };
 import std::sys::mem { rtWordAddr, slotDumpSeq };
 import std::sys::exit { rtEntryFinish };
-import std::io { Cursor };
+import std::io { Cursor, IoError };
 import std::future::future { blockOn };
 import std::async::combinators { join2 };
+import std::pool { FixedThreadPool, ThreadPool };
+import std::sync::channel { MpmcChannel, RecvResult };
+import std::process { Output, id };
+import std::async::process { AsyncCommand };
 import data::codec::codec { Token, isRegionParamName, regionParamBase };
 import data::meta::meta { FnKind };
 import data::prof::prof { profAllocIsEnabled };
@@ -29,9 +32,9 @@ import compiler::os {
     closeWorker, countNewlines, dirName,
     ensureDir, ensureDirAsync, execMemfd, getCwd, getEnv, getExePath, isDirAsync, isFileAsync,
     joinPath, listDirectoryAsync, monotonicMs, readFileAll, readFileAllAsync,
-    removeTreeAsync, renamePathAsync, quiesceIoPoolBeforeFork, sha256FileAsync, sha256String,
-    spawnAsync, splitLines, startWorker, strSlice, stringToMemfd, trimAscii,
-    unlinkPathAsync, waitAnyPidExit, waitPidExit, writeFileAtomic, writeFileAtomicAsync,
+    removeTreeAsync, renamePathAsync, sha256FileAsync, sha256String,
+    splitLines, startWorker, strSlice, stringToMemfd, trimAscii,
+    unlinkPathAsync, writeFileAtomic, writeFileAtomicAsync,
     writeFileMode, writeFileModeAsync, callF0Worker, callE0Worker
 };
 import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntry, captureFileEntryWithStd, captureSourceText, captureSourceTextFromSnap, captureSourceTextWithStd, captureStdin, emptyStdSnapshot, quoteWire };
@@ -127,7 +130,7 @@ fn maybeDumpPass(kind: &String, label: &String, body: &String) -> Int ~ {
     if !ev.ok || size(&ev.value.bytes) = 0 { return 0; };
     dir = ev.value;
     if !ensureDir(&dir) { return 0; };
-    pid = sysGetPid();
+    pid = id();
     seq = intrinsic::atomicRmw64(rtWordAddr(slotDumpSeq()), 1, 1, 0) + 1;
     safe = dumpPassSanitize(label);
     pidStr = String::fromInt(pid);
@@ -312,124 +315,139 @@ fn finishUnitsSeq(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnitsOut ~
     };
     return FinishUnitsOut { ok: true, error: String::new(), mirs: out };
 };
-fn runFinishChildWorker(exePath: &String, finDir: &String, units: &List<ElaboratedUnit>, order: &List<Int>, workers: Int, w: Int) -> Int ~ {
-    if workers <= 0 { return 1; };
-    nUnits = size(units);
-    wStr = String::fromInt(w);
-    errFile = joinPath(finDir, "err-".concatString(&wStr).concatStr(".txt"));
+struct FinishWork {
+    pub idx: Int,
+    pub unit: ElaboratedUnit,
+};
+
+struct FinishItem {
+    pub idx: Int,
+    pub ok: Bool,
+    pub error: String,
+    pub mir: String,
+    pub workerDone: Bool,
+};
+
+fn runFinishThreadWorker(exePath: &String, workCh: MpmcChannel<FinishWork>, resCh: MpmcChannel<FinishItem>) -> Int ~ {
+    doneMsg = FinishItem { idx: 0 - 1, ok: true, error: String::new(), mir: String::new(), workerDone: true };
     cw = startWorker(exePath, false);
     if !cw.ok {
-        dW = writeFileMode(&errFile, String::fromStr("could not start finish-lowered worker"), 384);
+        // Do not drain or poison workCh so other healthy workers can still process all units.
+        dDone0 = resCh.send(doneMsg);
         return 1;
     };
-    hadErr = false;
-    for pos in 0..nUnits {
-        if !hadErr && (pos % workers) = w && pos < size(order) {
-            idx = get(order, pos);
-            if idx >= 0 && idx < nUnits {
-                u = get(units, idx);
-                uMir = captureFullMir(&u.program);
-                if !uMir.ok {
-                    dW = writeFileMode(&errFile, &uMir.error, 384);
-                    hadErr = true;
+    going = true;
+    while going ~ {
+        wr = workCh.recv();
+        if wr is RecvResult::Value {
+            item = (wr as RecvResult::Value).value;
+            uMir = captureFullMir(&item.unit.program);
+            if !uMir.ok {
+                dS1 = resCh.send(FinishItem { idx: item.idx, ok: false, error: uMir.error, mir: String::new(), workerDone: false });
+            } else {
+                uLines = String::fromInt(countNewlines(&uMir.value));
+                finReq = "pass finish-lowered\nprogram ".concatString(&uLines).concatStr("\n").concat(&uMir.value);
+                fin = runE0(&cw, &finReq, String::fromStr("finish-lowered"));
+                if !fin.ok {
+                    dS2 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&fin.error), mir: String::new(), workerDone: false });
                 } else {
-                    uLines = String::fromInt(countNewlines(&uMir.value));
-                    finReq = "pass finish-lowered\nprogram ".concatString(&uLines).concatStr("\n").concat(&uMir.value);
-                    fin = runE0(&cw, &finReq, String::fromStr("finish-lowered"));
-                    if !fin.ok {
-                        msg = "Lowering failed: ".concatString(&fin.error);
-                        dW = writeFileMode(&errFile, &msg, 384);
-                        hadErr = true;
-                    } else {
-                        idxStr = String::fromInt(idx);
-                        outPath = joinPath(finDir, "u-".concatString(&idxStr).concatStr(".mir"));
-                        if !writeFileMode(&outPath, &fin.value, 384) {
-                            dW = writeFileMode(&errFile, String::fromStr("could not write finished unit MIR"), 384);
-                            hadErr = true;
-                        };
-                    };
+                    dS3 = resCh.send(FinishItem { idx: item.idx, ok: true, error: String::new(), mir: fin.value, workerDone: false });
                 };
             };
+        } else {
+            going = false;
         };
     };
     dC = closeWorker(cw);
-    return if hadErr { 1 } else { 0 };
-};
-fn waitFinishPids(pids: &List<Int>, workerIds: &List<Int>) -> Int ~ {
-    failedW = 0 - 1;
-    for pi in 0..size(pids) {
-        rc = waitPidExit(get(pids, pi));
-        if rc != 0 && failedW < 0 && pi < size(workerIds) {
-            failedW = get(workerIds, pi);
-        };
-    };
-    return failedW;
+    dDone1 = resCh.send(doneMsg);
+    return 0;
 };
 
-async fn finishUnitsParallel(e0: Worker, units: List<ElaboratedUnit>) -> FinishUnitsOut ~ {
-    nUnits = size(&units);
+fn submitFinishWorker(pool: &FixedThreadPool, wExe: String, wIn: MpmcChannel<FinishWork>, wOut: MpmcChannel<FinishItem>) -> Bool ~ {
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        return runFinishThreadWorker(&wExe, wIn, wOut);
+    };
+    return pool.execute(task) is Result::Ok;
+};
+
+fn runFinishUnitsPool(e0: &Worker, units: &List<ElaboratedUnit>, workers: Int) -> FinishUnitsOut ~ {
+    nUnits = size(units);
     let empty: List<String> = [];
-    workers = finishWorkersCount(nUnits);
-    if nUnits < 4 || workers <= 1 || size(&e0.exePath.bytes) = 0 {
-        return finishUnitsSeq(&e0, &units);
-    };
+    if nUnits <= 0 || workers <= 1 { return finishUnitsSeq(e0, units); };
 
-    tmpBase = String::fromStr("/tmp");
-    tEnv = getEnv(String::fromStr("TMPDIR"));
-    if tEnv.ok && size(&tEnv.value.bytes) > 0 { tmpBase = tEnv.value; };
-    pidStr = String::fromInt(sysGetPid());
-    msStr = String::fromInt(monotonicMs());
-    finDir = joinPath(&tmpBase, "tersus-fin-".concatString(&pidStr).concatStr("-").concat(&msStr));
-    if !(await ensureDirAsync(clone(finDir))) {
-        return FinishUnitsOut { ok: false, error: String::fromStr("could not create finish-lowered temp dir"), mirs: empty };
-    };
-
-    order = lptUnitOrder(&units);
-    let pids: List<Int> = [];
-    let workerIds: List<Int> = [];
-    dQ = quiesceIoPoolBeforeFork();
-    w = 0;
-    while w < workers ~ {
-        pid = intrinsic::syscall0(nrFork());
-        if pid = 0 {
-            code = runFinishChildWorker(&e0.exePath, &finDir, &units, &order, workers, w);
-            dX0 = sysExit(code);
-        } else if pid > 0 {
-            pids.push(pid);
-            workerIds.push(w);
-        } else {
-            dAll = waitFinishPids(&pids, &workerIds);
-            dRm = await removeTreeAsync(finDir, 4);
-            return FinishUnitsOut { ok: false, error: String::fromStr("could not fork finish-lowered worker"), mirs: empty };
+    order = lptUnitOrder(units);
+    let workCh: MpmcChannel<FinishWork> = MpmcChannel::bounded(nUnits);
+    let resCh: MpmcChannel<FinishItem> = MpmcChannel::bounded(nUnits + workers);
+    pushed = 0;
+    for pos in 0..size(&order) {
+        idx = get(&order, pos);
+        if idx >= 0 && idx < nUnits {
+            dP = workCh.send(FinishWork { idx: idx, unit: clone(get(units, idx)) });
+            pushed = pushed + 1;
         };
-        w = w + 1;
     };
+    dCloseWork = workCh.close();
 
-    failedW = waitFinishPids(&pids, &workerIds);
-    if failedW >= 0 {
-        fwStr = String::fromInt(failedW);
-        errFile = joinPath(&finDir, "err-".concatString(&fwStr).concatStr(".txt"));
-        rdErr = await readFileAllAsync(errFile);
-        errMsg = if rdErr.ok && size(&rdErr.value.bytes) > 0 { rdErr.value } else { String::fromStr("finish-lowered worker failed") };
-        dRm = await removeTreeAsync(finDir, 4);
-        return FinishUnitsOut { ok: false, error: errMsg, mirs: empty };
+    pool = FixedThreadPool::new(workers, workers);
+    launched = 0;
+    for w in 0..workers {
+        if submitFinishWorker(&pool, e0.exePath.clone(), workCh.share(), resCh.share()) {
+            launched = launched + 1;
+        };
+    };
+    if launched = 0 {
+        dSh0 = pool.shutdown();
+        return finishUnitsSeq(e0, units);
     };
 
     let out: List<String> = [];
-    idx = 0;
-    while idx < nUnits ~ {
-        idxStr = String::fromInt(idx);
-        outPath = joinPath(&finDir, "u-".concatString(&idxStr).concatStr(".mir"));
-        rd = await readFileAllAsync(outPath);
-        if !rd.ok {
-            dRm = await removeTreeAsync(finDir, 4);
-            return FinishUnitsOut { ok: false, error: String::fromStr("could not read finished unit MIR"), mirs: empty };
+    for zi in 0..nUnits { out.push(String::new()); };
+    allOk = true;
+    firstErr = String::new();
+    activeWorkers = launched;
+    received = 0;
+    while activeWorkers > 0 [{ affirm activeWorkers >= 0; affirm received >= 0; }] ~ {
+        rr = resCh.recv();
+        if rr is RecvResult::Value {
+            it = (rr as RecvResult::Value).value;
+            if it.workerDone {
+                activeWorkers = activeWorkers - 1;
+            } else {
+                received = received + 1;
+                if !it.ok {
+                    if allOk {
+                        allOk = false;
+                        firstErr = if size(&it.error.bytes) > 0 { it.error } else { String::fromStr("finish-lowered worker failed") };
+                    };
+                } else if it.idx >= 0 && it.idx < size(&out) {
+                    out.set(it.idx, it.mir);
+                };
+            };
+        } else {
+            if allOk {
+                allOk = false;
+                firstErr = String::fromStr("finish-lowered channel closed unexpectedly");
+            };
+            activeWorkers = 0;
         };
-        out.push(rd.value);
-        idx = idx + 1;
     };
-    dRm = await removeTreeAsync(finDir, 4);
+    dSh = pool.shutdown();
+    if !allOk {
+        return FinishUnitsOut { ok: false, error: firstErr, mirs: empty };
+    };
+    if received < pushed {
+        return finishUnitsSeq(e0, units);
+    };
     return FinishUnitsOut { ok: true, error: String::new(), mirs: out };
+};
+
+fn finishUnitsParallel(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnitsOut ~ {
+    nUnits = size(units);
+    workers = finishWorkersCount(nUnits);
+    if nUnits < 4 || workers <= 1 || size(&e0.exePath.bytes) = 0 {
+        return finishUnitsSeq(e0, units);
+    };
+    return runFinishUnitsPool(e0, units, workers);
 };
 
 struct CachedStdUnit {
@@ -727,7 +745,7 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     nStd = size(&stdUnits);
     if nStd = 0 { return emptyStdCache(); };
 
-    finAll = await finishUnitsParallel(e0, clone(stdUnits));
+    finAll = finishUnitsParallel(&e0, &stdUnits);
     if !finAll.ok || size(&finAll.mirs) != nStd { return emptyStdCache(); };
 
     mirDir = joinPath(&cacheDir, String::fromStr("mir"));
@@ -1243,7 +1261,7 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
     finAll = if nParsed < 4 {
         finishUnitsSeq(&e0, &parsed.units)
     } else {
-        await finishUnitsParallel(clone(e0), clone(parsed.units))
+        finishUnitsParallel(&e0, &parsed.units)
     };
     dp2b = profLog(prof, String::fromStr("finish_lowered_e0"), tFin);
     if !finAll.ok { return CachedLinkOut { res: LinkOut { error: finAll.error, ..bad }, sc: sc, ws: ws }; };
@@ -1424,36 +1442,46 @@ fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &Strin
     return formatRefusalWithNote(false, String::new(), frameName, outcome);
 };
 
-// Sync validator chunk helper used strictly inside a forked validator child before sysExit.
-fn runValidatorChunkSync(
+struct StripeVerdict {
+    pub ok: Bool,
+    pub error: String,
+    pub hasFailFrame: Bool,
+    pub failName: String,
+    pub outcome: ValidationOutcome,
+    pub workerDone: Bool,
+};
+
+struct ValChunkWork {
+    pub frames: List<EncodedFrame>,
+    pub hashes: List<String>,
+};
+
+// Thread-safe validator chunk helper: returns the exact failing (failName, outcome) to the
+// parent thread without touching e0 from worker threads.
+fn runValidatorChunkOnWorker(
     valPath: &String,
     valHash16: &String,
     cacheDir: &String,
     chunk: &List<EncodedFrame>,
     chunkHashes: &List<String>,
-    skipCache: Bool,
-    e0: &Worker,
-    mono: Bool,
-    viewMir: &String,
-    fetchNote: Bool
-) -> StatusOut ~ {
+    skipCache: Bool
+) -> StripeVerdict ~ {
+    okV = StripeVerdict { ok: true, error: String::new(), hasFailFrame: false, failName: String::new(), outcome: ValidationOutcome::Valid, workerDone: false };
     batch = packFramesBatch(chunk);
     bFd = stringToMemfd(String::fromStr("val-batch"), &batch);
-    if bFd < 0 { return statusErr(String::fromStr("could not stage validator batch memfd")); };
+    if bFd < 0 { return StripeVerdict { ok: false, error: String::fromStr("could not stage validator batch memfd"), ..okV }; };
     let noArgs: List<String> = [];
     vRes = execMemfd(valPath, &noArgs, bFd, true);
     dClose = sysClose(bFd);
-    if !vRes.ok { return statusErr(String::fromStr("could not run certified validator")); };
+    if !vRes.ok { return StripeVerdict { ok: false, error: String::fromStr("could not run certified validator"), ..okV }; };
     verdict = parseValidatorVerdict(&vRes.stdout, &vRes.stderr);
-    if !verdict.ok { return statusErr("Validation failed: ".concatString(&verdict.error)); };
+    if !verdict.ok { return StripeVerdict { ok: false, error: "Validation failed: ".concatString(&verdict.error), ..okV }; };
     if !(verdict.outcome is ValidationOutcome::Valid) {
-        if !fetchNote { return statusErr(String::fromStr("Validation failed")); };
         fName = String::fromStr("<unknown>");
         if verdict.index >= 0 && verdict.index < size(chunk) {
             fName = get(chunk, verdict.index).name.clone();
         };
-        note = fetchFailureNote(e0, mono, viewMir, &fName, verdict.outcome);
-        return statusErr("Validation failed: ".concatString(&note));
+        return StripeVerdict { ok: false, error: String::new(), hasFailFrame: true, failName: fName, outcome: verdict.outcome, workerDone: false };
     };
     if !skipCache && size(&cacheDir.bytes) > 0 && size(&valHash16.bytes) > 0 {
         for fh in chunkHashes {
@@ -1461,7 +1489,45 @@ fn runValidatorChunkSync(
             dw = writeFileAtomic(&mp, String::fromStr("ok\n"), 384);
         };
     };
-    return statusOk(sha256String(&batch));
+    return okV;
+};
+
+fn runValidatorThreadWorker(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    skipCache: Bool,
+    workCh: MpmcChannel<ValChunkWork>,
+    resCh: MpmcChannel<StripeVerdict>
+) -> Int ~ {
+    going = true;
+    while going ~ {
+        wr = workCh.recv();
+        if wr is RecvResult::Value {
+            w = (wr as RecvResult::Value).value;
+            sv = runValidatorChunkOnWorker(valPath, valHash16, cacheDir, &w.frames, &w.hashes, skipCache);
+            dS = resCh.send(sv);
+        } else {
+            going = false;
+        };
+    };
+    dDone = resCh.send(StripeVerdict { ok: true, error: String::new(), hasFailFrame: false, failName: String::new(), outcome: ValidationOutcome::Valid, workerDone: true });
+    return 0;
+};
+
+fn submitValidatorWorker(
+    pool: &FixedThreadPool,
+    wValPath: String,
+    wValHash: String,
+    wCacheDir: String,
+    wSkip: Bool,
+    wIn: MpmcChannel<ValChunkWork>,
+    wOut: MpmcChannel<StripeVerdict>
+) -> Bool ~ {
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        return runValidatorThreadWorker(&wValPath, &wValHash, &wCacheDir, wSkip, wIn, wOut);
+    };
+    return pool.execute(task) is Result::Ok;
 };
 
 async fn runValidatorChunk(
@@ -1608,7 +1674,7 @@ fn buildValidatorWorkQueue(total: Int) -> (List<Int>, List<Int>) ~ {
     return (starts, ends);
 };
 
-fn runValidatorPoolSync(
+fn runValidatorPool(
     valPath: &String,
     valHash16: &String,
     cacheDir: &String,
@@ -1618,77 +1684,82 @@ fn runValidatorPoolSync(
     cStarts: &List<Int>,
     cEnds: &List<Int>,
     workers: Int,
-    skipCache: Bool,
-    e0: &Worker,
-    mono: Bool,
-    viewMir: &String
-) -> Int ~ {
-    nChunks = size(cStarts);
-    if workers < 1 { workers = 1; };
-    let activePids: List<Int> = [];
-    let activeChunks: List<Int> = [];
-    nextChunk = 0;
-    failedChunk = 0 - 1;
-    dQ = quiesceIoPoolBeforeFork();
-    dFlO = rtFlushStdout();
-    dFlE = rtFlushStderr();
-
-    running = nextChunk < nChunks;
-    while running [{ affirm nextChunk >= 0; }] ~ {
-        spawning = size(&activePids) < workers && nextChunk < nChunks && failedChunk < 0;
-        while spawning [{ affirm nextChunk >= 0; }] ~ {
-            ci = nextChunk;
-            nextChunk = nextChunk + 1;
-            if ci >= 0 && ci < size(cStarts) {
-                stPos = get(cStarts, ci);
-                enPos = if ci >= 0 && ci < size(cEnds) { get(cEnds, ci) } else { stPos };
-                (subF, subH) = buildValidatorChunkSlice(uncached, uncachedHashes, order, stPos, enPos);
-                if size(&subF) > 0 {
-                    pid = intrinsic::syscall0(nrFork());
-                    if pid = 0 {
-                        res = runValidatorChunkSync(valPath, valHash16, cacheDir, &subF, &subH, skipCache, e0, mono, viewMir, false);
-                        de = sysExit(if res.ok { 0 } else { 1 });
-                    } else if pid > 0 {
-                        activePids.push(pid);
-                        activeChunks.push(ci);
-                    } else {
-                        res = runValidatorChunkSync(valPath, valHash16, cacheDir, &subF, &subH, skipCache, e0, mono, viewMir, false);
-                        if !res.ok && failedChunk < 0 { failedChunk = ci; };
-                    };
-                };
-            };
-            spawning = size(&activePids) < workers && nextChunk < nChunks && failedChunk < 0;
-        };
-        if size(&activePids) > 0 {
-            (donePid, rc) = waitAnyPidExit();
-            if donePid <= 0 {
-                remFail = waitFinishPids(&activePids, &activeChunks);
-                if remFail >= 0 && failedChunk < 0 { failedChunk = remFail; };
-                activePids = [];
-                activeChunks = [];
-            } else {
-                let nextPids: List<Int> = [];
-                let nextChunks: List<Int> = [];
-                nAct = size(&activePids);
-                for ai in 0..nAct {
-                    if ai >= 0 && ai < size(&activePids) {
-                        ap = get(&activePids, ai);
-                        ac = if ai >= 0 && ai < size(&activeChunks) { get(&activeChunks, ai) } else { 0 - 1 };
-                        if ap = donePid {
-                            if rc != 0 && failedChunk < 0 { failedChunk = ac; };
-                        } else {
-                            nextPids.push(ap);
-                            nextChunks.push(ac);
-                        };
-                    };
-                };
-                activePids = nextPids;
-                activeChunks = nextChunks;
-            };
-        };
-        running = (nextChunk < nChunks && failedChunk < 0) || size(&activePids) > 0;
+    skipCache: Bool
+) -> StripeVerdict ~ {
+    okV = StripeVerdict { ok: true, error: String::new(), hasFailFrame: false, failName: String::new(), outcome: ValidationOutcome::Valid, workerDone: false };
+    if workers <= 0 {
+        return StripeVerdict { ok: false, error: String::fromStr("Validation failed: invalid validator worker count"), ..okV };
     };
-    return failedChunk;
+    nChunks = size(cStarts);
+    if nChunks <= 0 { return okV; };
+
+    let workCh: MpmcChannel<ValChunkWork> = MpmcChannel::bounded(nChunks);
+    let resCh: MpmcChannel<StripeVerdict> = MpmcChannel::bounded(nChunks + workers);
+    pushed = 0;
+    for ci in 0..nChunks {
+        stPos = get(cStarts, ci);
+        enPos = if ci < size(cEnds) { get(cEnds, ci) } else { stPos };
+        (subF, subH) = buildValidatorChunkSlice(uncached, uncachedHashes, order, stPos, enPos);
+        if size(&subF) > 0 {
+            dP = workCh.send(ValChunkWork { frames: subF, hashes: subH });
+            pushed = pushed + 1;
+        };
+    };
+    dCl = workCh.close();
+    if pushed = 0 { return okV; };
+
+    pool = FixedThreadPool::new(workers, workers);
+    launched = 0;
+    for w in 0..workers {
+        if submitValidatorWorker(&pool, valPath.clone(), valHash16.clone(), cacheDir.clone(), skipCache, workCh.share(), resCh.share()) {
+            launched = launched + 1;
+        };
+    };
+    if launched = 0 {
+        dSh0 = pool.shutdown();
+        for ci in 0..nChunks {
+            stPos = get(cStarts, ci);
+            enPos = if ci < size(cEnds) { get(cEnds, ci) } else { stPos };
+            (fbF, fbH) = buildValidatorChunkSlice(uncached, uncachedHashes, order, stPos, enPos);
+            if size(&fbF) > 0 {
+                svI = runValidatorChunkOnWorker(valPath, valHash16, cacheDir, &fbF, &fbH, skipCache);
+                if !svI.ok { return svI; };
+            };
+        };
+        return okV;
+    };
+
+    allOk = true;
+    firstFail = StripeVerdict { ok: true, error: String::new(), hasFailFrame: false, failName: String::new(), outcome: ValidationOutcome::Valid, workerDone: false };
+    activeWorkers = launched;
+    received = 0;
+    while activeWorkers > 0 [{ affirm activeWorkers >= 0; affirm received >= 0; }] ~ {
+        rr = resCh.recv();
+        if rr is RecvResult::Value {
+            sv = (rr as RecvResult::Value).value;
+            if sv.workerDone {
+                activeWorkers = activeWorkers - 1;
+            } else {
+                received = received + 1;
+                if !sv.ok && allOk {
+                    allOk = false;
+                    firstFail = sv;
+                };
+            };
+        } else {
+            if allOk {
+                allOk = false;
+                firstFail = StripeVerdict { ok: false, error: String::fromStr("Validation failed: validator channel closed unexpectedly"), ..firstFail };
+            };
+            activeWorkers = 0;
+        };
+    };
+    dSh = pool.shutdown();
+    if !allOk { return firstFail; };
+    if received < pushed {
+        return StripeVerdict { ok: false, error: String::fromStr("Validation failed: validator worker stopped early"), ..okV };
+    };
+    return okV;
 };
 
 async fn runValidatorFrames(
@@ -1736,13 +1807,14 @@ async fn runValidatorFrames(
     };
     order = lptFrameOrder(&uncached);
     (cStarts, cEnds) = buildValidatorWorkQueue(total);
-    failedChunk = runValidatorPoolSync(&valPath, &valHash16, &cacheDir, &uncached, &uncachedHashes, &order, &cStarts, &cEnds, workers, skipCache, &e0, mono, &viewMir);
-
-    if failedChunk >= 0 && failedChunk < size(&cStarts) && failedChunk < size(&cEnds) {
-        (subF2, subH2) = buildValidatorChunkSlice(&uncached, &uncachedHashes, &order, get(&cStarts, failedChunk), get(&cEnds, failedChunk));
-        retry = await runOneValidatorBatch(valPath, valHash16, cacheDir, subF2, subH2, true, e0, mono, viewMir, true);
-        if !retry.ok { return retry; };
-        return statusErr(String::fromStr("Validation failed: validator worker exited nonzero"));
+    firstFail = runValidatorPool(&valPath, &valHash16, &cacheDir, &uncached, &uncachedHashes, &order, &cStarts, &cEnds, workers, skipCache);
+    if !firstFail.ok {
+        if firstFail.hasFailFrame {
+            note = fetchFailureNote(&e0, mono, &viewMir, &firstFail.failName, firstFail.outcome);
+            return statusErr("Validation failed: ".concatString(&note));
+        };
+        if size(&firstFail.error.bytes) > 0 { return statusErr(firstFail.error); };
+        return statusErr(String::fromStr("Validation failed: validator worker failed"));
     };
     return statusOk(String::fromStr("parallel-ok"));
 };
@@ -2238,7 +2310,8 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
     valIr = lowerAndEmitFused(&e0, valLinked.linkedProg.clone(), false);
     if !valIr.ok { return ValInfo { error: String::fromStr("validator emit failed: ").concat(&valIr.error), ..bad }; };
 
-    candName = "validator-unchecked-".concatString(&key16).concat(&valProfSuf);
+    candPid = String::fromInt(id());
+    candName = "validator-unchecked-".concatString(&key16).concat(&valProfSuf).concatStr("-").concat(&candPid);
     candPath = joinPath(&tc.cacheDir, &candName);
     mat = await materializeExecutable(clone(tc), valIr.ir, clone(candPath), valIr.hosted, false, String::fromStr("-O2"));
     if !mat.ok { return ValInfo { error: String::fromStr("validator link/audit failed: ").concat(&mat.error), ..bad }; };
@@ -2275,14 +2348,13 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
         return ValInfo { error: String::fromStr("validator self-check failed (side 3 runtime): ").concat(&s3.error), ..bad };
     };
 
-    certBody = "checks-v4 ".concatString(&candSha.value).concatStr("\n");
-    if !(await writeFileAtomicAsync(certPath, certBody, 384)) {
-        du = await unlinkPathAsync(candPath);
-        return ValInfo { error: String::fromStr("could not write validator certificate"), ..bad };
-    };
     if !(await renamePathAsync(clone(candPath), clone(valBin))) {
         du = await unlinkPathAsync(candPath);
         return ValInfo { error: String::fromStr("could not publish certified validator"), ..bad };
+    };
+    certBody = "checks-v4 ".concatString(&candSha.value).concatStr("\n");
+    if !(await writeFileAtomicAsync(certPath, certBody, 384)) {
+        return ValInfo { error: String::fromStr("could not write validator certificate"), ..bad };
     };
     return ValInfo { ok: true, error: String::new(), path: valBin, hash16: strSlice(&candSha.value, 0, 16) };
 };
@@ -2361,7 +2433,7 @@ async fn stageTestFiles(dir: String, files: List<TestFile>, kindLabel: String) -
 };
 
 async fn capturePkgTestCase(tc: Toolchain, opts: CaptureOpts, stdSnap: StdSnapshot, files: List<TestFile>, caseIdx: Int) -> CaptureOut ~ {
-    pidStr = String::fromInt(sysGetPid());
+    pidStr = String::fromInt(id());
     idxStr = String::fromInt(caseIdx);
     pkgName = "tpkg-".concatString(&pidStr).concatStr("-").concat(&idxStr);
     tmpBase = joinPath(&tc.cacheDir, String::fromStr("tmp"));
@@ -2380,7 +2452,7 @@ async fn capturePkgTestCase(tc: Toolchain, opts: CaptureOpts, stdSnap: StdSnapsh
 async fn runDataCaseCaptured(tc: Toolchain, ir: String, c: TestCase, caseIdx: Int, hosted: Bool, checked: Bool) -> StatusOut ~ {
     workDir = String::new();
     if size(&c.dataFiles) > 0 {
-        pidStr = String::fromInt(sysGetPid());
+        pidStr = String::fromInt(id());
         idxStr = String::fromInt(caseIdx);
         dName = "tdata-".concatString(&pidStr).concatStr("-").concat(&idxStr);
         tmpBase = joinPath(&tc.cacheDir, String::fromStr("tmp"));
@@ -2712,56 +2784,55 @@ async fn compileEntryToIrIsolatedWithOpts(tc: Toolchain, toolBin: String, val: V
     return ir;
 };
 
-async fn runBootstrapUnitInChild(tc: Toolchain, toolBin: String, val: ValInfo, opts: CaptureOpts, entry: String, emitOpts: EmitUnitOpts, outFile: String, label: String) -> Int ~ {
-    ir = await compileEntryToIrIsolatedWithOpts(tc, toolBin, val, opts, entry, false, emitOpts);
-    if !ir.ok { dE = failLine("bootstrap ".concatString(&label).concatStr(" failed: "), &ir.error); return 1; };
-    if !(await writeFileAtomicAsync(clone(outFile), ir.ir, 420)) {
-        dE2 = eprintLine("could not write ".concatString(&label).concatStr(".ll"));
-        return 1;
-    };
-    return 0;
+fn buildEmitUnitCmd(toolBin: &String, tc: &Toolchain, unit: &String, outFile: &String) -> AsyncCommand ~ {
+    return AsyncCommand::new(toolBin)
+        .arg(String::fromStr("--std-root")).arg(&tc.stdRoot)
+        .arg(String::fromStr("--repo-root")).arg(&tc.repoDir)
+        .arg(String::fromStr("--cache-dir")).arg(&tc.cacheDir)
+        .arg(String::fromStr("bootstrap"))
+        .arg(String::fromStr("--emit-unit")).arg(unit).arg(outFile);
 };
 
-async fn emitBootstrapStageParallel(tc: Toolchain, toolBin: String, val: ValInfo, compOpts: CaptureOpts, compEntry: String, elabOpts: CaptureOpts, elabEntry: String, emitOpts: CaptureOpts, emitEntry: String, stageTag: String, outPath: String) -> StatusOut ~ {
-    pidStr = String::fromInt(sysGetPid());
+fn checkUnitCmdResult(label: &String, res: Result<Output, IoError>) -> StatusOut ~ {
+    if res is Result::Err {
+        dE = eprintLine("bootstrap ".concatString(label).concatStr(" failed: could not run --emit-unit subprocess"));
+        return statusErr("bootstrap ".concatString(label).concatStr(" subprocess spawn failed"));
+    };
+    out = (res as Result::Ok).value;
+    if !out.status.success() {
+        errTxt = String::fromBytes(out.stderr);
+        if size(&errTxt.bytes) > 0 { dP = errTxt.printError(); };
+        return statusErr("bootstrap ".concatString(label).concatStr(" failed"));
+    };
+    if size(&out.stderr) > 0 {
+        errTxt = String::fromBytes(out.stderr);
+        dP = forwardProfStderr(&errTxt);
+    };
+    return statusOk(String::new());
+};
+
+async fn emitBootstrapStageParallel(tc: Toolchain, toolBin: String, stageTag: String, outPath: String) -> StatusOut ~ {
+    pidStr = String::fromInt(id());
     parDir = joinPath(&tc.cacheDir, "boot-par-".concatString(&stageTag).concatStr("-").concat(&pidStr));
     if !(await ensureDirAsync(clone(parDir))) { return statusErr(String::fromStr("could not create parallel bootstrap dir")); };
     cOut = joinPath(&parDir, String::fromStr("compiler.ll"));
     fOut = joinPath(&parDir, String::fromStr("frontend.ll"));
     eOut = joinPath(&parDir, String::fromStr("emitter.ll"));
-    cEmitOpts = bootstrapUnitEmitOpts(String::fromStr("compiler"));
-    fEmitOpts = bootstrapUnitEmitOpts(String::fromStr("frontend"));
-    eEmitOpts = bootstrapUnitEmitOpts(String::fromStr("emitter"));
 
-    dQ = quiesceIoPoolBeforeFork();
-    pC = intrinsic::syscall0(nrFork());
-    if pC = 0 {
-        rc0 = blockOn(runBootstrapUnitInChild(clone(tc), clone(toolBin), clone(val), compOpts, compEntry, cEmitOpts, clone(cOut), String::fromStr("compiler")));
-        dX0 = sysExit(rc0);
-    };
-    pF = intrinsic::syscall0(nrFork());
-    if pF = 0 {
-        rc0 = blockOn(runBootstrapUnitInChild(clone(tc), clone(toolBin), clone(val), elabOpts, elabEntry, fEmitOpts, clone(fOut), String::fromStr("frontend")));
-        dX0 = sysExit(rc0);
-    };
-    pE = intrinsic::syscall0(nrFork());
-    if pE = 0 {
-        rc0 = blockOn(runBootstrapUnitInChild(tc, toolBin, val, emitOpts, emitEntry, eEmitOpts, clone(eOut), String::fromStr("emitter")));
-        dX0 = sysExit(rc0);
-    };
-    if pC < 0 || pF < 0 || pE < 0 {
-        if pC > 0 { dWc = waitPidExit(pC); };
-        if pF > 0 { dWf = waitPidExit(pF); };
-        if pE > 0 { dWe = waitPidExit(pE); };
-        dRm0 = await removeTreeAsync(parDir, 4);
-        return statusErr(String::fromStr("bootstrap --parallel failed to fork unit workers"));
-    };
-    rcC = waitPidExit(pC);
-    rcF = waitPidExit(pF);
-    rcE = waitPidExit(pE);
-    if rcC != 0 || rcF != 0 || rcE != 0 {
+    cmdC = buildEmitUnitCmd(&toolBin, &tc, String::fromStr("compiler"), &cOut);
+    cmdF = buildEmitUnitCmd(&toolBin, &tc, String::fromStr("frontend"), &fOut);
+    cmdE = buildEmitUnitCmd(&toolBin, &tc, String::fromStr("emitter"), &eOut);
+    (rCF, rE) = await join2(join2(cmdC.output(), cmdF.output()), cmdE.output());
+    (rC, rF) = rCF;
+
+    stC = checkUnitCmdResult(String::fromStr("compiler"), rC);
+    stF = checkUnitCmdResult(String::fromStr("frontend"), rF);
+    stE = checkUnitCmdResult(String::fromStr("emitter"), rE);
+    if !stC.ok || !stF.ok || !stE.ok {
         dRm1 = await removeTreeAsync(parDir, 4);
-        return statusErr(String::fromStr("bootstrap --parallel unit failed"));
+        if !stC.ok { return stC; };
+        if !stF.ok { return stF; };
+        return stE;
     };
     comb = await combineUnifiedSeedFiles(cOut, fOut, eOut, outPath);
     dRm2 = await removeTreeAsync(parDir, 4);
@@ -2842,13 +2913,26 @@ async fn runBootstrapEmitUnit(tc: Toolchain, val: ValInfo, bp: BootstrapPaths, e
     return 0;
 };
 
-async fn runBootstrapParallelMode(tc: Toolchain, val: ValInfo, bp: BootstrapPaths, checkFixpoints: Bool, emitSeedOut: String) -> Int ~ {
-    pidStr = String::fromInt(sysGetPid());
+async fn prewarmValidatorForBin(tc: Toolchain, toolBin: String) -> ValInfo ~ {
+    bad = ValInfo { ok: false, error: String::fromStr("could not start validator prewarm workers"), path: String::new(), hash16: String::new() };
+    fW = startWorker(&toolBin, true);
+    if !fW.ok { return bad; };
+    eW = startWorker(&toolBin, false);
+    if !eW.ok { d0 = closeWorker(fW); return bad; };
+    tcBin = Toolchain { f0Path: clone(toolBin), e0Path: toolBin, ..tc };
+    res = await ensureValidator(tcBin, clone(fW), clone(eW), false);
+    d1 = closeWorker(fW);
+    d2 = closeWorker(eW);
+    return res;
+};
+
+async fn runBootstrapParallelMode(tc: Toolchain, val: ValInfo, checkFixpoints: Bool, emitSeedOut: String) -> Int ~ {
+    pidStr = String::fromInt(id());
     bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint-".concatString(&pidStr));
     dMk = await ensureDirAsync(clone(bootTmp));
     t1Out = if size(&emitSeedOut.bytes) > 0 { absPath(&emitSeedOut) } else { joinPath(&bootTmp, String::fromStr("T1.ll")) };
     dPre1 = await prewarmStdCache(clone(tc), clone(tc.e0Path));
-    s1 = await emitBootstrapStageParallel(clone(tc), clone(tc.e0Path), clone(val), clone(bp.compOpts), clone(bp.compEntry), clone(bp.elabOpts), clone(bp.elabEntry), clone(bp.emitOpts), clone(bp.emitEntry), String::fromStr("s1"), clone(t1Out));
+    s1 = await emitBootstrapStageParallel(clone(tc), clone(tc.e0Path), String::fromStr("s1"), clone(t1Out));
     if !s1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap stage 1 failed: "), &s1.error); return 1; };
     t1Sha = s1.value;
     "T1.ll: ".print(); t1Sha.print(); "\n".print();
@@ -2867,8 +2951,10 @@ async fn runBootstrapParallelMode(tc: Toolchain, val: ValInfo, bp: BootstrapPath
     mT1 = await materializeExecutable(clone(tc), t1Rd.value, clone(t1Bin), false, false, String::fromStr("-O2"));
     if !mT1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap T1 link failed: "), &mT1.error); return 1; };
     t2Out = joinPath(&bootTmp, String::fromStr("T2.ll"));
+    vT1 = await prewarmValidatorForBin(clone(tc), clone(t1Bin));
+    if !vT1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap T1 validator certification failed: "), &vT1.error); return 1; };
     dPre2 = await prewarmStdCache(clone(tc), clone(t1Bin));
-    s2 = await emitBootstrapStageParallel(clone(tc), clone(t1Bin), clone(val), clone(bp.compOpts), clone(bp.compEntry), clone(bp.elabOpts), clone(bp.elabEntry), clone(bp.emitOpts), clone(bp.emitEntry), String::fromStr("s2"), t2Out);
+    s2 = await emitBootstrapStageParallel(clone(tc), clone(t1Bin), String::fromStr("s2"), t2Out);
     if !s2.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine(String::fromStr("bootstrap stage 2 failed: "), &s2.error); return 1; };
     r2Ir = await compileRuntimeToIrIsolated(tc, t1Bin, val, false);
     dRm = await removeTreeAsync(bootTmp, 4);
@@ -2944,13 +3030,13 @@ async fn runBootstrapSequentialMode(tc: Toolchain, val: ValInfo, bp: BootstrapPa
 };
 
 async fn runBootstrapCommand(tc: Toolchain, val: ValInfo, checkFixpoints: Bool, emitSeedOut: String, modeTarget: String, extra: List<String>) -> Int ~ {
-    bp = makeBootstrapPaths(&tc);
     "validator: ".print(); val.hash16.print(); " (3-side certified)\n".print();
+    if size(&extra) > 0 && get(&extra, 0).eqStr("--parallel") && !(modeTarget.eqStr("compiler") || modeTarget.eqStr("frontend") || modeTarget.eqStr("emitter") || modeTarget.eqStr("runtime")) {
+        return await runBootstrapParallelMode(tc, val, checkFixpoints, emitSeedOut);
+    };
+    bp = makeBootstrapPaths(&tc);
     if modeTarget.eqStr("compiler") || modeTarget.eqStr("frontend") || modeTarget.eqStr("emitter") || modeTarget.eqStr("runtime") {
         return await runBootstrapEmitUnit(tc, val, bp, emitSeedOut, modeTarget);
-    };
-    if size(&extra) > 0 && get(&extra, 0).eqStr("--parallel") {
-        return await runBootstrapParallelMode(tc, val, bp, checkFixpoints, emitSeedOut);
     };
     return await runBootstrapSequentialMode(tc, val, bp, checkFixpoints, emitSeedOut);
 };
