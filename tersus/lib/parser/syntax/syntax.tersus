@@ -1536,16 +1536,36 @@ fn parseProjectionArgs(sourceText: &lex::LexedSource, st: St) -> Res<List<Generi
         loop = true;
         while loop ~ {
             saveArg = checkpoint(&s);
-            t = typeAnnotation(sourceText, s); Res { st: tState, out: tOk } = t;
-            if tOk is Option::Some {
-                out.push(GenericArg::TypeArg { ty: (tOk as Option::Some).value });
-                s = tState;
+            if atKind(sourceText, &s, lex::TokenKind::Ident) && (atKindAt(sourceText, &s, 1, lex::TokenKind::Comma) || atKindAt(sourceText, &s, 1, lex::TokenKind::Gt)) {
+                tokS = lex::tokSlice(sourceText, s.pos);
+                if !isTypeParamName(&tokS) {
+                    out.push(GenericArg::SizeArg { sz: Size::SParam { name: tokS } });
+                    s = St { pos: s.pos + 1, ..s };
+                } else {
+                    t = typeAnnotation(sourceText, s); Res { st: tState, out: tOk } = t;
+                    if tOk is Option::Some {
+                        out.push(GenericArg::TypeArg { ty: (tOk as Option::Some).value });
+                        s = tState;
+                    } else {
+                        s = restore(tState, saveArg);
+                        sz = sizeArgument(sourceText, s); Res { st: szState, out: szOk } = sz;
+                        if szOk is Option::None { return Res<List<GenericArg<Type>>> { st: szState, out: Option::None }; };
+                        out.push(GenericArg::SizeArg { sz: (szOk as Option::Some).value });
+                        s = szState;
+                    };
+                };
             } else {
-                s = restore(tState, saveArg);
-                sz = sizeArgument(sourceText, s); Res { st: szState, out: szOk } = sz;
-                if szOk is Option::None { return Res<List<GenericArg<Type>>> { st: szState, out: Option::None }; };
-                out.push(GenericArg::SizeArg { sz: (szOk as Option::Some).value });
-                s = szState;
+                t = typeAnnotation(sourceText, s); Res { st: tState, out: tOk } = t;
+                if tOk is Option::Some {
+                    out.push(GenericArg::TypeArg { ty: (tOk as Option::Some).value });
+                    s = tState;
+                } else {
+                    s = restore(tState, saveArg);
+                    sz = sizeArgument(sourceText, s); Res { st: szState, out: szOk } = sz;
+                    if szOk is Option::None { return Res<List<GenericArg<Type>>> { st: szState, out: Option::None }; };
+                    out.push(GenericArg::SizeArg { sz: (szOk as Option::Some).value });
+                    s = szState;
+                };
             };
             if atKind(sourceText, &s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { loop = false; };
         };
@@ -2069,12 +2089,32 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
                     saveVar = checkpoint(&sg);
                     sg2 = St { pos: sg.pos + 1, ..sg };
                     w = parseVariable(sourceText, sg2); Res { st: resultPartswState, out: resultPartswOk } = w;
-                    if resultPartswOk is Option::Some { return ok(resultPartswState, Type::TVariant { name: cat3(instanceNameOf(full, resultPartsgValue), String::fromStr("::"), (resultPartswOk as Option::Some).value) }); };
+                    if resultPartswOk is Option::Some {
+                        segW = (resultPartswOk as Option::Some).value;
+                        if atKind(sourceText, &resultPartswState, lex::TokenKind::Lt) {
+                            aaR = parseProjectionArgs(sourceText, resultPartswState); Res { st: aaState, out: aaOk } = aaR;
+                            if aaOk is Option::None { return Res<Type> { st: aaState, out: Option::None }; };
+                            proj = Type::TProj { selfTy: Box::new(namedTypeOf(full, resultPartsgValue)), traitDef: 0 - 1, traitName: String::new(), traitArgs: [], assoc: segW, assocArgs: (aaOk as Option::Some).value };
+                            return chainTypeProjections(sourceText, aaState, proj);
+                        };
+                        return ok(resultPartswState, Type::TVariant { name: cat3(instanceNameOf(full, resultPartsgValue), String::fromStr("::"), segW) });
+                    };
                     sg = restore(resultPartswState, saveVar);
                 };
                 return ok(sg, namedTypeOf(full, resultPartsgValue));
             };
             s3 = resultPartsgState;
+        };
+        if size(extraSegs) >= 1 && atKind(sourceText, &s3, lex::TokenKind::Lt) {
+            aaR = parseProjectionArgs(sourceText, s3); Res { st: aaState, out: aaOk } = aaR;
+            if aaOk is Option::None { return Res<Type> { st: aaState, out: Option::None }; };
+            ownerPath = clone(name);
+            for ei in 0..(size(extraSegs) - 1) {
+                ownerPath = cat3(ownerPath, String::fromStr("::"), clone(get(&extraSegs, ei)));
+            };
+            assocSeg = clone(get(&extraSegs, size(extraSegs) - 1));
+            proj = Type::TProj { selfTy: Box::new(namedTypeOf(ownerPath, [])), traitDef: 0 - 1, traitName: String::new(), traitArgs: [], assoc: assocSeg, assocArgs: (aaOk as Option::Some).value };
+            return chainTypeProjections(sourceText, aaState, proj);
         };
         if size(extraSegs) = 1 { return ok(s3, Type::TVariant { name: full }); };
         return ok(s3, namedTypeOf(full, []));
@@ -2146,17 +2186,28 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
     if size(params) > 0 {
         if atKind(sourceText, s2, lex::TokenKind::Lt) {
             g = genericArguments(sourceText, s2, params); Res { st: resultPartsgState, out: resultPartsgOk } = g;
-            if resultPartsgOk is Option::None { return Res<Type> { st: resultPartsgState, out: Option::None }; };
-            resultPartsgValue = (resultPartsgOk as Option::Some).value;
-            sg = resultPartsgState;
-            if atKind(sourceText, &sg, lex::TokenKind::ColonColon) {
-                saveVar = checkpoint(&sg);
-                sg2 = St { pos: sg.pos + 1, ..sg };
-                w = parseVariable(sourceText, sg2); Res { st: resultPartswState, out: resultPartswOk } = w;
-                if resultPartswOk is Option::Some { return ok(resultPartswState, Type::TVariant { name: cat3(instanceNameOf(name, resultPartsgValue), String::fromStr("::"), (resultPartswOk as Option::Some).value) }); };
-                sg = restore(resultPartswState, saveVar);
+            if resultPartsgOk is Option::Some {
+                resultPartsgValue = (resultPartsgOk as Option::Some).value;
+                sg = resultPartsgState;
+                if atKind(sourceText, &sg, lex::TokenKind::ColonColon) {
+                    saveVar = checkpoint(&sg);
+                    sg2 = St { pos: sg.pos + 1, ..sg };
+                    w = parseVariable(sourceText, sg2); Res { st: resultPartswState, out: resultPartswOk } = w;
+                    if resultPartswOk is Option::Some {
+                        segW = (resultPartswOk as Option::Some).value;
+                        if atKind(sourceText, &resultPartswState, lex::TokenKind::Lt) {
+                            aaR = parseProjectionArgs(sourceText, resultPartswState); Res { st: aaState, out: aaOk } = aaR;
+                            if aaOk is Option::None { return Res<Type> { st: aaState, out: Option::None }; };
+                            proj = Type::TProj { selfTy: Box::new(namedTypeOf(name, resultPartsgValue)), traitDef: 0 - 1, traitName: String::new(), traitArgs: [], assoc: segW, assocArgs: (aaOk as Option::Some).value };
+                            return chainTypeProjections(sourceText, aaState, proj);
+                        };
+                        return ok(resultPartswState, Type::TVariant { name: cat3(instanceNameOf(name, resultPartsgValue), String::fromStr("::"), segW) });
+                    };
+                    sg = restore(resultPartswState, saveVar);
+                };
+                return ok(sg, namedTypeOf(name, resultPartsgValue));
             };
-            return ok(sg, namedTypeOf(name, resultPartsgValue));
+            return Res<Type> { st: resultPartsgState, out: Option::None };
         };
         return ok(s2, namedTypeOf(name, []));
     };
@@ -2200,7 +2251,16 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
                 saveVar = checkpoint(&sg);
                 sg2 = St { pos: sg.pos + 1, ..sg };
                 w = parseVariable(sourceText, sg2); Res { st: rwState, out: rwOk } = w;
-                if rwOk is Option::Some { return ok(rwState, Type::TVariant { name: cat3(instanceNameOf(name, &rargs), String::fromStr("::"), (rwOk as Option::Some).value) }); };
+                if rwOk is Option::Some {
+                    segW = (rwOk as Option::Some).value;
+                    if atKind(sourceText, &rwState, lex::TokenKind::Lt) {
+                        aaR = parseProjectionArgs(sourceText, rwState); Res { st: aaState, out: aaOk } = aaR;
+                        if aaOk is Option::None { return Res<Type> { st: aaState, out: Option::None }; };
+                        proj = Type::TProj { selfTy: Box::new(namedTypeOf(name, &rargs)), traitDef: 0 - 1, traitName: String::new(), traitArgs: [], assoc: segW, assocArgs: (aaOk as Option::Some).value };
+                        return chainTypeProjections(sourceText, aaState, proj);
+                    };
+                    return ok(rwState, Type::TVariant { name: cat3(instanceNameOf(name, &rargs), String::fromStr("::"), segW) });
+                };
                 sg = restore(rwState, saveVar);
             };
             return ok(sg, namedTypeOf(name, &rargs));
@@ -9807,6 +9867,7 @@ fn parseTraitTypeItem(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = vState;
     outerParams = clone(s.typeParams);
     gatParams = [];
+    boundIds = [];
     if atKind(sourceText, &s, lex::TokenKind::Lt) {
         s = St { pos: s.pos + 1, ..s };
         if !atKind(sourceText, &s, lex::TokenKind::Gt) {
@@ -9814,8 +9875,24 @@ fn parseTraitTypeItem(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             while ploop ~ {
                 pw = parseVariable(sourceText, s); Res { st: pwState, out: pwOk } = pw;
                 if pwOk is Option::None { return Res<Int> { st: St { typeParams: outerParams, ..pwState }, out: Option::None }; };
-                gatParams.push((pwOk as Option::Some).value);
+                pname = (pwOk as Option::Some).value;
                 s = pwState;
+                if atKind(sourceText, &s, lex::TokenKind::Colon) {
+                    s = St { pos: s.pos + 1, ..s };
+                    akSave = checkpoint(&s);
+                    ak = parseVariable(sourceText, s); Res { st: akState, out: akOk } = ak;
+                    if akOk is Option::Some && (akOk as Option::Some).value.eqStr("Alloc") {
+                        s = akState;
+                        pname = catStrS("@", pname);
+                    } else {
+                        s = restore(akState, akSave);
+                        brG = parseTraitBoundList(sourceText, s, &pname); Res { st: bgState, out: bgOk } = brG;
+                        if bgOk is Option::None { return Res<Int> { st: St { typeParams: outerParams, ..bgState }, out: Option::None }; };
+                        for bid in (bgOk as Option::Some).value { boundIds.push(bid); };
+                        s = bgState;
+                    };
+                };
+                gatParams.push(pname);
                 if atKind(sourceText, &s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { ploop = false; };
             };
         };
@@ -9825,12 +9902,11 @@ fn parseTraitTypeItem(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         for gp in &gatParams { if isTypeParamName(gp) { tps.push(clone(gp)); }; };
         s = St { typeParams: tps, ..s };
     };
-    boundIds = [];
     if atKind(sourceText, &s, lex::TokenKind::Colon) {
         s = St { pos: s.pos + 1, ..s };
         br = parseTraitBoundList(sourceText, s, &tname); Res { st: bState, out: bOk } = br;
         if bOk is Option::None { return Res<Int> { st: St { typeParams: outerParams, ..bState }, out: Option::None }; };
-        boundIds = (bOk as Option::Some).value;
+        for bid in (bOk as Option::Some).value { boundIds.push(bid); };
         s = bState;
     };
     wr = parseOptWhereClause(sourceText, s); Res { st: wState, out: wOk } = wr;
@@ -9915,14 +9991,27 @@ fn parseImplTypeItem(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
             while ploop ~ {
                 pw = parseVariable(sourceText, s); Res { st: pwState, out: pwOk } = pw;
                 if pwOk is Option::None { return Res<Int> { st: St { typeParams: outerParams, ..pwState }, out: Option::None }; };
-                gatParams.push((pwOk as Option::Some).value);
+                pname = (pwOk as Option::Some).value;
                 s = pwState;
+                if atKind(sourceText, &s, lex::TokenKind::Colon) {
+                    s = St { pos: s.pos + 1, ..s };
+                    akSave = checkpoint(&s);
+                    ak = parseVariable(sourceText, s); Res { st: akState, out: akOk } = ak;
+                    if akOk is Option::Some && (akOk as Option::Some).value.eqStr("Alloc") {
+                        s = akState;
+                        pname = catStrS("@", pname);
+                    } else {
+                        s = restore(akState, akSave);
+                        return fail(St { typeParams: outerParams, ..s }, String::fromStr("bounds on impl associated type parameters are not supported; declare bounds on the trait"));
+                    };
+                };
+                gatParams.push(pname);
                 if atKind(sourceText, &s, lex::TokenKind::Comma) { s = St { pos: s.pos + 1, ..s }; } else { ploop = false; };
             };
         };
         if !atKind(sourceText, &s, lex::TokenKind::Gt) { return fail(St { typeParams: outerParams, ..s }, String::fromStr("expected >")); };
         s = St { pos: s.pos + 1, ..s };
-        tps = clone(outerParams);
+        tps = clone(s.typeParams);
         for gp in &gatParams { if isTypeParamName(gp) { tps.push(clone(gp)); }; };
         s = St { typeParams: tps, ..s };
     };
@@ -9934,9 +10023,14 @@ fn parseImplTypeItem(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         return fail(St { typeParams: outerParams, ..s }, String::fromStr("expected = in impl type item"));
     };
     s = St { pos: s.pos + 1, ..s };
+    savedHasSelf = s.hasSelf;
+    savedHasSelfTy = s.hasSelfTy;
+    if size(&gatParams) > 0 {
+        s = St { hasSelf: false, hasSelfTy: false, ..s };
+    };
     tr = typeAnnotation(sourceText, s); Res { st: tState, out: tOk } = tr;
-    if tOk is Option::None { return Res<Int> { st: St { typeParams: outerParams, ..tState }, out: Option::None }; };
-    s = St { typeParams: outerParams, ..tState };
+    if tOk is Option::None { return Res<Int> { st: St { typeParams: outerParams, hasSelf: savedHasSelf, hasSelfTy: savedHasSelfTy, ..tState }, out: Option::None }; };
+    s = St { typeParams: outerParams, hasSelf: savedHasSelf, hasSelfTy: savedHasSelfTy, ..tState };
     nn = putName(s, &tname); Res { st: nnState, out: nnOk } = nn;
     if nnOk is Option::None { return Res<Int> { st: nnState, out: Option::None }; };
     psn = namesList(nnState, &gatParams); Res { st: psState, out: psOk } = psn;
