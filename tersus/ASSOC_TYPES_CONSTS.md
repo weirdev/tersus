@@ -1,9 +1,9 @@
 # Associated Types, Associated Constants, and Multi-Impl Traits (Design Specification)
 
-> **Status: Phase 0 — Formal Specification & Architecture Gate.**
-> Baseline: `origin/master` `491db71` (2026-12-12).
+> **Status: Phases 0–9 Complete (Core Non-Borrowing Associated Types, Associated Constants, Stdlib Migration, Multi-Impl Coherence, Non-Borrowing GATs, and Performance Audit).**
+> Baseline: `origin/master` `491db71` (2026-12-12). Sections 1–9 preserve the original Phase 0 specification against baseline `491db71`; Section 10 summarizes the completed Phases 1–9 implementation and performance audit.
 > Master plan: `~/notes/users/wweirather/.claude/plans/tersus-associated-types-constants-master-plan.md`.
-> This document specifies the language semantics, IR representation, normalization rules, `E0` pass invariants, `const` validation boundary, stdlib migration APIs, multi-impl identity, and two-seed bootstrap transitions required before Phase 1 begins.
+> Phases 10–11 (full named lifetime parameters and lending/borrowing GATs) remain future follow-ups.
 
 ---
 
@@ -453,3 +453,21 @@ This admits `impl From<MyType> for Int` and `impl Add<MyVec> for Int` while reje
 | Canonical multi-impl identity & orphan rule | Resolved (Section 8) | Single `(traitDef, normInputArgs, selfPattern)` key across all 7 subsystems; head-indexed selection; concrete-foreign-`Self` + local-input orphan extension. |
 
 **Phase 0 Verdict:** **PASS — proceed to Phase 1 under Option 1B.**
+
+---
+
+## 10. Implementation & Performance Audit Summary (Phase 9)
+
+Phases 1–8 are merged on `master` (including PR #475, PR #487, PR #494, and PR #503 `b8204e25815a`) across parser, elaborator, MIR3/E0 passes, stdlib (`Future`, `Deref`, `DerefMut`, `Sequence`, `Growable`), docs, and corpus suites (`assoc_phase1`, `assoc_phase2`, `assoc_consts`, `phase6_prep`, `multi_impl`, `gat`).
+
+**Matched-hardware performance audit (Phase 7 vs `master`)** (`devvm51335`, 192-CPU Linux x86_64, `TERSUS_VAL_WORKERS=16`, comparing `master` `0fb91ee5` vs Phase 7 rebased onto `0fb91ee5` on identical `perf-v4` base; `fresh_std` clears both `std-cache-*` and `verdicts-*`, `warm_std` clears `verdicts-*` only; Phase 8 GATs landed cleanly under the `perf-v6` CI perf guard at `b8204e25815a`):
+
+| Example | `master` fresh std | Phase 7 fresh std | Δ fresh std | `master` warm std | Phase 7 warm std | Δ warm std | Max RSS Δ |
+|---|---|---|---|---|---|---|---|
+| `hello.tersus` | 35.46s (1,205 MB) | 35.02s (1,205 MB) | -1.2% | 8.54s (513 MB) | 8.61s (513 MB) | +0.8% | +0.01% |
+| `vec.tersus` | 35.27s (1,206 MB) | 34.76s (1,205 MB) | -1.4% | 8.40s (542 MB) | 8.38s (542 MB) | -0.2% | +0.01% |
+| `strings.tersus` | 35.99s (1,205 MB) | 35.22s (1,206 MB) | -2.1% | 8.81s (516 MB) | 8.58s (516 MB) | -2.6% | +0.01% |
+| `futures.tersus` | 36.78s (1,205 MB) | 35.64s (1,204 MB) | -3.1% | 9.44s (526 MB) | 9.35s (526 MB) | -1.0% | +0.01% |
+| `hashmap.tersus` | 36.05s (1,206 MB) | 35.25s (1,205 MB) | -2.2% | 8.83s (515 MB) | 8.83s (518 MB) | 0.0% | +0.60% |
+
+All measured workloads pass well within the ≤5% wall-time and RSS regression gate (max wall delta +0.8%, mean -2.0% fresh std / -0.6% warm std; max RSS delta +0.60%).

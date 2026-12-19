@@ -170,25 +170,27 @@ impl Context {
 
 ### `std::future` (`lib/std/future/future.tersus`)
 
-#### `Future<T>`
+#### `Future`
 
 ```tersus
 import std::task::task { Poll, Context, Waker };
 
-trait Future<T> {
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<T> [{ }] [{ }];
+@lang("future")
+trait Future {
+    type Output;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Self::Output> [{ }] [{ }];
 };
 ```
 
-Omitting `writes(...)` on `trait Future<T>` defaults to `writes(self, cx)`, letting future `Context` extensions mutate task-local state while allowing concrete `Future` impls to narrow their footprint to `writes(self)` (as `LANGUAGE.md` allows for trait impls).
+Omitting `writes(...)` on `trait Future` defaults to `writes(self, cx)`, letting future `Context` extensions mutate task-local state while allowing concrete `Future` impls to narrow their footprint to `writes(self)` (as `LANGUAGE.md` allows for trait impls).
 
 #### Starter leaf futures and drivers
 
 - **`Ready<T>` and `ready(value)`**: wraps `value: Option<T>`. First poll uses `mem::replace(&mut (*self).value, Option::None)` to move `v` out with zero cloning and zero heap allocation, returning `Poll::Ready { value: v }`; subsequent polls see `Option::None` and return `Poll::Pending`.
 - **`Pending<T>` and `pending()`**: empty generic struct `struct Pending<T> { };` whose `poll` always returns `Poll::Pending`.
-- **`PollFn<T, F>` and `pollFn(f)`**: wraps a stateful `F: Fn(&mut self, &mut Context) -> Poll<T>` closure as a `Future<T>`.
-- **`pollOnce<T, F: Future<T>>(f: &mut F, cx: &mut Context) -> Poll<T>`**: single non-blocking poll step (terminating, usable from non-`~` callers and tests).
-- **`blockOn<T, F: Future<T>>(f: F) -> T ~`**: real single-task executor backed by `std::sync::park` (`waitWord` / `wakeOne` over `LinuxFutex` or `PortableSpin`) and `std::atomic` (`AtomicInt` state word + refcount). `blockOn` allocates a small parker state, constructs a real parking `Waker`, polls `f`, and parks on the atomic word whenever `poll` returns `Poll::Pending` until a cloned `Waker` wakes it (including from another `Thread`), freeing the parker state once both `blockOn` and all cloned wakers have dropped.
+- **`PollFn<T, F>` and `pollFn(f)`**: wraps a stateful `F: Fn(&mut self, &mut Context) -> Poll<T>` closure as a `Future` with `type Output = T;`.
+- **`pollOnce<F: Future>(f: &mut F, cx: &mut Context) -> Poll<F::Output>`**: single non-blocking poll step (terminating, usable from non-`~` callers and tests).
+- **`blockOn<F: Future>(f: F) -> F::Output ~`**: real single-task executor backed by `std::sync::park` (`waitWord` / `wakeOne` over `LinuxFutex` or `PortableSpin`) and `std::atomic` (`AtomicInt` state word + refcount). `blockOn` allocates a small parker state, constructs a real parking `Waker`, polls `f`, and parks on the atomic word whenever `poll` returns `Poll::Pending` until a cloned `Waker` wakes it (including from another `Thread`), freeing the parker state once both `blockOn` and all cloned wakers have dropped.
 
 ---
 
@@ -203,7 +205,7 @@ In Tersus today, a Rust-style `Pin<P>` library wrapper hits four structural gaps
 - **No field privacy**: all struct fields are public, so `struct Pin<P> { pointer: P }` cannot prevent callers from reading `p.pointer` directly and bypassing pinning.
 - **No auto-traits**: Tersus has no `Unpin` auto-trait (traits like `Copy` are opt-in per type), so requiring `T: Unpin` would force manual `impl Unpin` boilerplate on every ordinary struct and enum.
 - **No arbitrary `self` receivers**: trait methods currently accept `self: Self`, `self: &Self`, or `self: &mut Self` only, so `fut.poll(&mut cx)` would not work with `self: Pin<&mut Self>`.
-- **Value-returning `Deref<T>`**: Tersus's `Deref<T>::deref(self: &Self) -> T` returns by value rather than `&T` / `&mut T`, and native held-reference validation (`lib/mir/encode/`) is strictest on structs holding `&mut` leaves.
+- **Held-`&mut` wrapper validation**: although `Deref::deref` / `DerefMut::derefMut` return `&Self::Target` / `&mut Self::Target`, native held-reference validation (`lib/mir/encode/`) is strictest on wrapper structs holding `&mut` leaves.
 
 Meanwhile, Tersus has cleaner paths for borrows across `.await`:
 
@@ -239,13 +241,13 @@ Owning `waker: Waker` inside `Context` makes `Context` completely reference-free
 
 Rust's `Ready::poll` panics if polled after returning `Poll::Ready`. Tersus has no `panic!` construct, so `Ready<T>` transitions `value` to `Option::None` via `mem::replace` and returns `Poll::Pending` on any subsequent poll — total, memory-safe, and requiring no extra proof burden on executors or combinators.
 
-Once conditional output contracts (roadmap step 16: `affirm return is Poll::Ready => ...`) land, we can revisit adding a `fn isDone(self: &Self) -> Bool` method and contract on `Future<T>` (or a stricter sub-trait) so re-polling a completed future is rejected at compile time.
+Once conditional output contracts (roadmap step 16: `affirm return is Poll::Ready => ...`) land, we can revisit adding a `fn isDone(self: &Self) -> Bool` method and contract on `Future` (or a stricter sub-trait) so re-polling a completed future is rejected at compile time.
 
 ### 5. Associated-type `Future`, termination (`~`), and linearity
 
-- **Type parameter instead of associated type**: Tersus traits have type parameters (`Sequence<E>`, `Deref<T>`) and no associated types yet (roadmap step 22). Because Tersus already forbids implementing the same trait twice for one type (`LANGUAGE.md`, Traits And Impls), each future type still has at most one output type `T`.
+- **Associated type `Output`**: `Future` declares `type Output;` (`ASSOC_TYPES_CONSTS.md`), so each future type has one output type `F::Output` without redundant type arguments on `pollOnce`, `blockOn`, `join2`, `select2`, or combinators; bounds constrain it with `F: Future<Output = T>` when needed.
 - **Termination (`~`)**: `poll` itself is synchronous and terminating in normal futures (one non-blocking state step). An impl that may diverge declares `~`, and Tersus's generic copy pass propagates `~` automatically to callers. `blockOn` loops until `Poll::Ready` without a static step bound, so `blockOn` is `~`.
-- **Linear values**: `Future<T>` values are affine (dropped via `Drop` on cancellation). Linear locals cannot live inside a `Future` struct or across `.await` until step 28c defines a cancellation protocol for linear state.
+- **Linear values**: `Future` values are affine (dropped via `Drop` on cancellation). Linear locals cannot live inside a `Future` struct or across `.await` until step 28c defines a cancellation protocol for linear state.
 
 ---
 
@@ -263,12 +265,12 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 1. **Generic enums** (PR #358) & **`Option`/`Result`** (PR #369) — **Merged**.
 2. **Non-`Block` `Drop` impls** (PR #378) — **Merged**.
 3. **Move-based `replace` and generic `mem::replace(&mut T, T) -> T`** (PR #376) — **Merged**.
-4. **`std::task` and `std::future`** — **Implemented** (`lib/std/task/task.tersus`, `lib/std/future/future.tersus`, `tests/corpus/future.tests`): `Poll<T>` (with `unwrapOr` and `pollMap`), `RawWakerVTable` (with `tag`), `RawWaker`, sealed `Waker` (private `raw`, `fromRaw`, `intoRaw`, `willWake`, dissolve-on-`wake`), `Context` (private `waker`, `cloneWaker`, `wakeByRef`), `Future<T>`, `Ready<T>` (over `Option<T>` + `mem::replace`), `Pending<T>`, `PollFn<T, F>`, `pollOnce`, and parking `blockOn` (3-state atomically refcounted page-allocated `Parker` over `std::sync::park` + `std::atomic` + `std::sys::linux::{pageAlloc, pageFree}`).
+4. **`std::task` and `std::future`** — **Implemented** (`lib/std/task/task.tersus`, `lib/std/future/future.tersus`, `tests/corpus/future.tests`): `Poll<T>` (with `unwrapOr` and `pollMap`), `RawWakerVTable` (with `tag`), `RawWaker`, sealed `Waker` (private `raw`, `fromRaw`, `intoRaw`, `willWake`, dissolve-on-`wake`), `Context` (private `waker`, `cloneWaker`, `wakeByRef`), `Future` (`type Output;`), `Ready<T>` (over `Option<T>` + `mem::replace`), `Pending<T>`, `PollFn<T, F>`, `pollOnce`, and parking `blockOn` (3-state atomically refcounted page-allocated `Parker` over `std::sync::park` + `std::atomic` + `std::sys::linux::{pageAlloc, pageFree}`).
 5. **`std::async` concurrency stdlib** — **Implemented** (PRs #414, #417, #418, #419, and `examples/async_verified_ledger.tersus`):
    - `std::async::waiter` (`WaitQueue`, `WaitList`, `AsyncParker`, page-backed FIFO `RawWaitQueue`) and `std::async::combinators` (`yieldNow`, `join2`, `select2`, `Either`) — `tests/corpus/async_core.tests`.
    - `std::async::locks` (refcounted `AsyncMutex<T>`, writer-fair `AsyncRwLock<T>`, stored-permit/broadcast `AsyncNotify`, `AsyncOnceCell<T>` with reference-free futures, `Drop` guards, and cancellation baton-passing) — `tests/corpus/async_locks.tests`.
-   - `std::async::channel` (`AsyncOneshot<T>` with linear `AsyncOneshotTx<T>` + `AsyncOneshotRx<T>: Future<RecvResult<T>>`, bounded MPMC `AsyncChannel<T>`) — `tests/corpus/async_channel.tests`.
-   - `std::async::ordered` (`AsyncOrderedMutex<T>`, `AsyncOrderedRwLock<T>` with concrete linear futures `pollStep`/`takeGuard`/`cancel`/`wait` reusing `Held`/`LevelTag`) and `std::async::obligations` (`AsyncOblOneshot<T>` with lock-free terminating `send` + `Future<T>` `recv(&held, &debt)`, `AsyncOblNotify`, `AsyncOblCondVar` reusing `OblDebt`/`MustSend`/`MustSignal`) — `tests/corpus/async_proofs.tests`.
+   - `std::async::channel` (`AsyncOneshot<T>` with linear `AsyncOneshotTx<T>` + `AsyncOneshotRx<T>: Future<Output = RecvResult<T>>`, bounded MPMC `AsyncChannel<T>`) — `tests/corpus/async_channel.tests`.
+   - `std::async::ordered` (`AsyncOrderedMutex<T>`, `AsyncOrderedRwLock<T>` with concrete linear futures `pollStep`/`takeGuard`/`cancel`/`wait` reusing `Held`/`LevelTag`) and `std::async::obligations` (`AsyncOblOneshot<T>` with lock-free terminating `send` + `Future<Output = T>` `recv(&held, &debt)`, `AsyncOblNotify`, `AsyncOblCondVar` reusing `OblDebt`/`MustSend`/`MustSignal`) — `tests/corpus/async_proofs.tests`.
 6. **Follow-ups (step 28b–e)**:
    - Protocol bindings (`Future`, `Poll`, `Context`) in `lib/std/package.tersus` and prelude wiring.
    - `async fn` / `.await` syntax and `MirCoroutine` MIR state-machine lowering (liveness across `.await`, boxing self-borrowed locals, cancellation drop semantics, proof framing across suspensions, and `~` termination rules).
@@ -278,7 +280,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 
 ## Decisions settled for v1
 
-1. **No `Pin` in `Future::poll` (`fn poll(self: &mut Self, cx: &mut Context) -> Poll<T>`)**: box only self-borrowed locals later if needed; revisit immovable types only if zero-allocation self-referential stack futures become a requirement.
+1. **No `Pin` in `Future::poll` (`fn poll(self: &mut Self, cx: &mut Context) -> Poll<Self::Output>`)**: box only self-borrowed locals later if needed; revisit immovable types only if zero-allocation self-referential stack futures become a requirement.
 2. **`Waker::fromRaw` trust boundary**: ordinary function (runtime unsafe ops already surface in `tersus assumptions`); `Waker.raw` is private so callers go through `fromRaw`.
 3. **Void return convention**: keep `-> Int` (`0`) on `wake` / `wakeByRef` / vtable callbacks for consistency with `Drop::drop` and `std::sync`.
 4. **Post-completion polling**: total (`Done -> Poll::Pending`), since Tersus has no `panic!`.
@@ -294,7 +296,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 - **Prefix `await`**: unary prefix operator at the same precedence as `!`, `-`, `*`, `&` (looser than postfix `.field`/`.method()`/calls, tighter than binary operators):
   - `await fetch(id)` parses as `await (fetch(id))`.
   - `await a() + await b()` parses as `(await a()) + (await b())`.
-  - Valid only inside an `async` body; requires the operand to satisfy `Future<T>` and evaluates to `T`.
+  - Valid only inside an `async` body; requires the operand to satisfy `Future` and evaluates to `F::Output`.
 - **Forms (phased)**:
   1. `async fn` (top-level functions, inherent `impl` methods, and generic `async fn<T, ...>`), with contracts, `writes(...)`, and optional `~`.
   2. `async { ... }` / `async move { ... }` blocks (phase 2, reusing closure capture analysis).
@@ -302,16 +304,16 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 
 ### 2. Return type & module boundary
 
-- Every `async fn foo<...>(params...) -> T` synthesizes a sealed nominal struct `foo$Future<...>` (private `state` field) and an `impl<...> Future<T> for foo$Future<...>`.
+- Every `async fn foo<...>(params...) -> T` synthesizes a sealed nominal struct `foo$Future<...>` (private `state` field) and an `impl<...> Future for foo$Future<...>` with `type Output = T;`.
 - `foo` lowers to `fn foo<...>(params...) -> foo$Future<...>` (lazy: calling `foo` stores arguments in `Start` and runs no body code until first `poll`).
-- Cross-module interfaces export `foo$Future` as a sealed type (public name, private fields) plus `impl Future<T> for foo$Future`, avoiding any `impl Trait` prerequisite.
+- Cross-module interfaces export `foo$Future` as a sealed type (public name, private fields) plus `impl Future for foo$Future` (`type Output = T;`), avoiding any `impl Trait` prerequisite.
 - External borrowed parameters (`xs: &List<Int>`) automatically infer `-> foo$Future from xs` via Tersus's existing reference-holding structs and `from` provenance.
 
 ### 3. Pipeline placement: purely valid existing `tersus-mir 3`
 
 - No `async`/`await` constructs are added to the `tersus-mir 3` wire format or any `lib/mir/` pass.
 - `lib/elaborate/lower.tersus` lowers `await` to an internal-only `Term::Await { future, dest, next }` on the in-memory `LFn` CFG (`lib/elaborate/lowerstate.tersus`).
-- `lib/elaborate/lowercoroutine.tersus` runs on each `async` `LFn` before `lowerout.tersus`, computing live locals across each `Term::Await` and rewriting the function into ordinary `TDecl`s (`foo$State` enum + sealed `foo$Future` struct) and ordinary `LFn`s (`foo` constructor + `<foo$Future as Future<T>>::poll`).
+- `lib/elaborate/lowercoroutine.tersus` runs on each `async` `LFn` before `lowerout.tersus`, computing live locals across each `Term::Await` and rewriting the function into ordinary `TDecl`s (`foo$State` enum + sealed `foo$Future` struct) and ordinary `LFn`s (`foo` constructor + `<foo$Future as Future>::poll`).
 - `lowerout.tersus` emits standard `tersus-mir 3`. `MirMoves`, `MirCopies`, `MirMono`, `MirEncode`, `lib/validation/`, `MirOwnership`, `MirErase`, and `MirEmit` remain unchanged, keeping the coroutine pass outside the TCB.
 
 ### 4. State-machine layout, polling, and Tersus rules
@@ -319,7 +321,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 - **Minimal live-set variants**: each `Await_k` variant holds only locals live across suspension point `k` plus the active inner future `fut_k`. Cancellation drops the enum structurally with zero synthetic drop flags.
 - **Outer borrowed params & in-place polling**: external `&T` params live as immutable fields on `foo$Future` (keeping `foo$State` free of parameter borrows), and active inner futures are polled in place via `&mut` projection into `(*self).state`, avoiding per-poll moves on `Poll::Pending` and supporting inner futures that hold `&T`.
 - **Self-borrows across `await`**: rejected in v1 with a diagnostic; follow-up boxes self-borrowed locals into `Box<T>` inside the frame (still zero `Pin`).
-- **Linear values across `await`**: rejected in v1 because ordinary `Future<T>` values are affine (cancellable by `Drop`). Linear values created and consumed between `await` points work normally; `linear async fn` / cancellation protocols remain a purely additive follow-up (step 28c).
+- **Linear values across `await`**: rejected in v1 because ordinary `Future` values are affine (cancellable by `Drop`). Linear values created and consumed between `await` points work normally; `linear async fn` / cancellation protocols remain a purely additive follow-up (step 28c).
 - **Contracts & proof facts**: input contracts check at call sites and attach to `foo$Future`'s `invariant`; output contracts become `poll`'s conditional postcondition `(return is Poll::Ready) => ...` (using `ghost` anchor fields on `foo$Future` for zero runtime overhead after `MirErase`); per-state `invariant` clauses preserve active facts across `await` points for `lib/validation/`.
 - **Termination**: acyclic / `shrinks`-bounded non-`~` `async fn` lowers to a terminating `poll`; `async fn ... ~` lowers to a `~` `poll` (`traitCheckWrapper` + `divergingCopies`).
 

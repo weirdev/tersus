@@ -722,3 +722,10 @@ Shared references and borrowed view structs support a 2-state compile-time lifet
   - **Interior mutability:** `&'static T` is refused for types with interior mutability (`Atomic*` and structs transitively containing them).
   - **Escape and `from`:** Returning `&'static T` or a `'static`-only view needs no `from` clause and may escape across `Thread::spawn`; scoped by-value reference-holding parameters may be named in `from` clauses (`fn sub(self: &Self, ...) -> Slice<'a, T> from self`).
 - **Migration from the old `Str` layout:** `Str<'a>` replaces the old 24-byte `struct Str { pub base: &String, pub start: Int, pub end: Int }` with `struct Str<'a> { pub bytes: Slice<'a, Byte> }`. Use `size()`, `isEmpty()`, `get(i)`, `sub(from, to)`, and `toString()` instead of `base`/`start`/`end`.
+
+---
+
+## Associated Types, GATs, and `NoRef` (`ASSOC_TYPES_CONSTS.md`)
+
+- **Recursive `NoRef` on associated types and GATs:** Associated type definitions (`type Item = ...;`) and Generic Associated Types (`type Wrap<T> = ...;`, `type Buf<n> = ...;`, `type Slab<a: Alloc> = ...;`) enforce deep `NoRef` — top-level and nested borrowed types (`&T`, `&mut T`, `(&T, Int)`, structs holding references) are rejected in associated-type defaults and impl definitions until named lifetime parameters and lending GATs (`ASSOC_TYPES_CONSTS.md` Phases 10–11) land.
+- **Borrowed returns from associated-type traits:** Trait methods themselves may return borrowed references to associated types using `from` provenance: `Deref::deref(self: &Self) -> &Self::Target from self`, `DerefMut::derefMut(self: &mut Self) -> &mut Self::Target from self`, and `Sequence::getRef(self: &Self, i: Int) -> &Self::Elem from self` (with postcondition `*return === Sequence::atSpec(self, i)` against `ghost fn atSpec`, keeping non-`Clone` containers borrowable in place).
