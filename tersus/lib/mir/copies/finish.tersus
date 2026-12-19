@@ -28,9 +28,9 @@ fn isStubFn(program: &FullProgram, ix: &FinishIndex, n: &String) -> Bool ~ {
 fn fnOperand(n: String) -> List<Token> ~ { return [word(String::fromStr("const")), word(String::fromStr("fn")), name(n)]; };
 fn markerEntry(n: String) -> EnvEntry ~ { return EnvEntry { value: fnOperand(clone(n)), name: n }; };
 fn orderedNames(names: &HashSet<String>) -> List<String> ~ {
-    keys = HashSet::elements(names);
+    keys = names.keyList();
     out = [];
-    for i in keyOrder(&keys, false) { if i >= 0 && i < size(keys) { out.push(clone(get(&keys, i))); }; };
+    for i in keyOrder(keys, false) { if i >= 0 && i < size(keys) { out.push(clone(get(*keys, i))); }; };
     return out;
 };
 fn addDirectNames(names: HashSet<String>, row: &List<Token>) -> HashSet<String> ~ {
@@ -63,13 +63,15 @@ fn resolveUsedNames(out: UsedProofNames, row: &List<Token>, at: Int) -> UsedProo
 fn usedNames(fun: &FullFunction, arena: &List<AstNode>) -> List<String> ~ {
     names = HashSet::new(); terms = payloadNames(&fun.spec, arena, NameMode::Used);
     for lp in &fun.loops {
-        for n in payloadNames(&lp.tokens, arena, NameMode::Used).elements() { terms.insert(clone(n)); };
+        lpNames = payloadNames(&lp.tokens, arena, NameMode::Used);
+        for ni in 0..lpNames.size() { if ni < lpNames.size() { terms.insert(clone(*lpNames.elementRef(ni))); }; };
     };
     for block in &fun.blocks {
         for row in &block.lines {
             names = addDirectNames(names, row);
             if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
-                for n in payloadNames(row, arena, NameMode::Used).elements() { terms.insert(clone(n)); };
+                rowNames = payloadNames(row, arena, NameMode::Used);
+                for ni in 0..rowNames.size() { if ni < rowNames.size() { terms.insert(clone(*rowNames.elementRef(ni))); }; };
             };
         };
     };
@@ -286,22 +288,32 @@ fn stubClosure(bodies: &List<FullFunction>, invariants: &List<FullRecord>, invTa
         for n in usedNames(body, arena) { if HashMap::contains(stubs, n) { pending.push(clone(n)); }; };
     };
     for row in invariants {
-        for n in payloadNames(&row.tokens, arena, NameMode::Used).elements() {
-            if HashMap::contains(stubs, &n) {
-                pending.push(clone(n));
-            } else {
-                mapped = HashMap::lookup(invTargets, &n, String::new());
-                if size(&mapped.bytes) > 0 && HashMap::contains(stubs, &mapped) { pending.push(mapped); };
+        invNames = payloadNames(&row.tokens, arena, NameMode::Used);
+        for ni in 0..invNames.size() {
+            if ni < invNames.size() {
+                n = invNames.elementRef(ni);
+                if HashMap::contains(stubs, n) {
+                    pending.push(clone(*n));
+                } else {
+                    itIdx = invTargets.lookupIndex(n);
+                    if itIdx >= 0 {
+                        mapped = invTargets.valueRefAt(itIdx);
+                        if size(&(*mapped).bytes) > 0 && HashMap::contains(stubs, mapped) { pending.push(clone(*mapped)); };
+                    };
+                };
             };
         };
     };
     at = 0;
     while at < size(pending) [{ affirm at >= 0; }] ~ {
         n = clone(get(&pending, at)); at = at + 1;
-        if !HashSet::contains(&seen, &n) && HashMap::contains(stubs, &n) {
-            seen.insert(clone(n));
-            for next in usedNames(HashMap::lookupRef(stubs, &n), arena) {
-                if HashMap::contains(stubs, next) && !HashSet::contains(&seen, next) { pending.push(clone(next)); };
+        if !HashSet::contains(&seen, &n) {
+            sIdx = stubs.lookupIndex(&n);
+            if sIdx >= 0 {
+                seen.insert(clone(n));
+                for next in usedNames(stubs.valueRefAt(sIdx), arena) {
+                    if HashMap::contains(stubs, next) && !HashSet::contains(&seen, next) { pending.push(clone(next)); };
+                };
             };
         };
     };
@@ -335,12 +347,15 @@ fn buildFinishEnv(defs: &List<DefEntry>, alive: HashSet<String>, instances: Hash
     targets = emptyCheckTargets(); overlays = emptyCheckOverlays();
     // Iterate in sorted order so each overlays[owner] list stays strictly ascending for mergeEntries.
     for n in orderedNames(&alive) {
-        if HashMap::contains(&defChecks, n) {
-            b = HashMap::lookup(&defChecks, n, ImplBinding { owner: String::new(), check: String::new() });
-            targets.insert(clone(n), clone(b));
+        dcIdx = defChecks.lookupIndex(n);
+        if dcIdx >= 0 {
+            b = defChecks.valueRefAt(dcIdx);
+            targets.insert(clone(n), clone(*b));
             if n != mainName {
-                entries = HashMap::lookup(&overlays, &b.owner, []);
-                p4t1 = entries; p4t1.push(EnvEntry { name: clone(n), value: fnOperand(clone(b.check)) }); overlays.insert(clone(b.owner), p4t1);
+                ovIdx = overlays.lookupIndex(&(*b).owner);
+                entries = if ovIdx >= 0 { clone(*overlays.valueRefAt(ovIdx)) } else { [] };
+                entries.push(EnvEntry { name: clone(n), value: fnOperand(clone((*b).check)) });
+                overlays.insert(clone((*b).owner), entries);
             };
         };
     };
@@ -348,8 +363,11 @@ fn buildFinishEnv(defs: &List<DefEntry>, alive: HashSet<String>, instances: Hash
 };
 fn checkOperand(ctx: &FinishEnv, owner: &String, callee: &String, value: &List<Token>) -> List<Token> ~ {
     if !owner.eqStr("") {
-        c = HashMap::lookup(&ctx.checkTargets, callee, ImplBinding { owner: String::new(), check: String::new() });
-        if c.owner = owner { return fnOperand(c.check); };
+        ctIdx = ctx.checkTargets.lookupIndex(callee);
+        if ctIdx >= 0 {
+            c = ctx.checkTargets.valueRefAt(ctIdx);
+            if (*c).owner = *owner { return fnOperand(clone((*c).check)); };
+        };
     };
     return clone(value);
 };
@@ -372,8 +390,11 @@ fn scrubEnv(row: &List<Token>, ctx: &FinishEnv, generic: Bool, renameOwner: &Str
     entries = envEntries(row, at);
     kept = scrubEntries(&entries, ctx, generic, renameOwner);
     if renameOwner.eqStr("") { return replaceEnvBase(row, intToken(0), &kept); };
-    overrides = HashMap::lookup(&ctx.checkOverlays, renameOwner, []);
-    return replaceEnvBase(row, intToken(0), mergeEntries(&kept, &overrides));
+    ovIdx = ctx.checkOverlays.lookupIndex(renameOwner);
+    if ovIdx >= 0 {
+        return replaceEnvBase(row, intToken(0), mergeEntries(&kept, ctx.checkOverlays.valueRefAt(ovIdx)));
+    };
+    return replaceEnvBase(row, intToken(0), &kept);
 };
 fn blockHasEnv(b: &FullBlock) -> Bool ~ {
     for row in &b.lines { if envStart(row) >= 0 { return true; }; };
@@ -463,7 +484,8 @@ fn nameProofRow(arena: List<AstNode>, row: List<Token>, env: List<Token>, instan
     };
     uses = proofTargets(&row, &arena, &entries, &picked);
     if HashMap::size(&uses) = 0 { return FinishProofRow { arena: arena, row: row, env: env }; };
-    add = HashSet::new(); for e in HashMap::entries(&uses) { add.insert(clone(e.value)); };
+    add = HashSet::new();
+    for ui in 0..uses.size() { if ui < uses.size() { add.insert(clone((*uses.entryRef(ui)).value)); }; };
     aliases = []; for n in orderedNames(&add) { aliases.push(markerEntry(clone(n))); };
     r = namedPayload(arena, row, &uses);
     return FinishProofRow { arena: r.arena, row: r.row, env: replaceEnv(&env, mergeEntries(&entries, &aliases)) };
@@ -547,8 +569,9 @@ fn dispatchIndex(edges: &List<DispatchEdge>) -> HashMap<String, HashSet<String>>
 fn closeStubDispatch(fun: FullFunction, index: &HashMap<String, HashSet<String>>) -> FullFunction ~ {
     if fun.meta.kind != FnKind::TraitStub { return fun; };
     n = functionName(&fun);
-    targets = HashMap::lookup(index, &n, emptyDispatchTargets());
-    m = FnMeta { hasDispatch: true, dispatchTargets: orderedNames(&targets), ..fun.meta };
+    tIdx = index.lookupIndex(&n);
+    dt = if tIdx >= 0 { orderedNames(index.valueRefAt(tIdx)) } else { [] };
+    m = FnMeta { hasDispatch: true, dispatchTargets: dt, ..fun.meta };
     return FullFunction { meta: m, ..fun };
 };
 fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, madeInvs: &List<FullRecord>, dispatch: List<DispatchEdge>) -> FullProgram ~ {
@@ -573,7 +596,11 @@ fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &Ha
     generic = emptyFinishFunctions();
     usedStubs = stubClosure(&generated.funs, &program.invariants, &invTargets, &stubs, &generated.arena);
     for f in generated.funs { generic.insert(functionName(f), clone(f)); };
-    for n in orderedNames(&usedStubs) { generic.insert(clone(n), HashMap::lookup(&stubs, n, noFunction())); };
+    for n in orderedNames(&usedStubs) {
+        sIdx = stubs.lookupIndex(n);
+        if sIdx >= 0 { generic.insert(clone(n), clone(*stubs.valueRefAt(sIdx))); }
+        else { generic.insert(clone(n), noFunction()); };
+    };
     return finishWithGenerics(program, &ix, &kept, keptRoots, entry, made, madeInvs, &invTargets, generic, generated.arena, generated.variadic, dispatchIndex(&dispatch));
 };
 fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, madeInvs: &List<FullRecord>, invTargets: &HashMap<String, String>, generic: HashMap<String,FullFunction>, arena: List<AstNode>, variadic: Bool, dispatch: HashMap<String, HashSet<String>>) -> FullProgram ~ {
