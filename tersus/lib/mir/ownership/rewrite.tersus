@@ -1,23 +1,23 @@
-import data::codec::codec { ClosureMode, Type };
+import data::codec::codec { ClosureMode, Type, typeNamedKey };
 import std::core::types { Option };
 import std::sys::console { rtFlushStdout };
 import std::sys::linux { nrFork, sysClose, sysExit };
 import mir::writer::writer { printFunction, parCreateMemfd, parReadFd, parWaitPid, lptFnOrder, parseParallelFunctions };
-import data::intrinsics::intrinsics { isListMutationIntrinsic };
-import data::meta::meta { LocalKind };
+import data::intrinsics::intrinsics { MirIntrinsic, isListMutationIntrinsic };
+import data::meta::meta { LocalKind, mirModelAttr };
 import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, swapRefRoot };
 import mir::ownership::common {
     Context, Rewrite, Key, FieldName, OwnIndex, LocalInfo,
     buildOwnIndex, buildLocalInfo, boolAt, intAtDef, makeBools, makeInts,
     needsDropFast, holdsOwnDropFast, ownDropFast,
-    fieldNames, blockIndex, Alias, Site, UseSite, RoleOperand, Count,
+    fieldNames, fieldsOf, blockIndex, Alias, Site, UseSite, RoleOperand, Count,
     getLocal, needsDrop, stepsType, forgetLocal, role, intSetHas, intSetAdd, intSetInsert,
     keySetHas, whole, fieldKey, operandLocal, roles, freshLocal, projectionSource,
     isProjection, concatStatements, blockIn, nextLocal, nextBlock, isDropFunction,
-    singleton, noOwnershipLocals, localsOf, statementRoles, stmtDef, ownDrop, heldThrough,
+    singleton, pair, noOwnershipLocals, localsOf, statementRoles, stmtDef, ownDrop, heldThrough,
     dissolvedLocal, holdsOwnDrop, dropHolders
 };
-import mir::ownership::analysis { countOf, countAdd, termUses, fuseCasts, definitionsFast, liveness, livesAt, loanStates, loanStatesWith, reaches, blockSpan };
+import mir::ownership::analysis { countOf, countAdd, termUses, fuseCasts, definitionsFast, liveness, livesAt, loanStates, loanStatesWith, loanStatesFull, addrGetLocals, reaches, blockSpan };
 import mir::ownership::drops { elaborateDrops };
 
 struct End { pub ok: Bool, pub index: Int };
@@ -113,6 +113,7 @@ fn takesField(p: &Program, ix: &OwnIndex, cx: &Context, isTaken: &List<Bool>, st
         fldNm = String::fromInt(ti.index);
     } else { return false; };
     if !boolAt(&cx.info.needsDrop, a.local) { return false; };
+    if boolAt(&cx.allViewPeeks, a.local) || boolAt(&cx.peekScrutinees, a.local) { return false; };
     if isAnonReadOnlyTempOwn(p, ix, cx, a.local) { return false; };
     if (boolAt(&cx.isProjected, s) && !boolAt(isTaken, s)) || boolAt(&cx.info.isBorrowed, s) { return false; };
     spos = intAtDef(&cx.info.pos, s, 0 - 1);
@@ -159,6 +160,37 @@ fn terminatorUsers(cx: &Context, local: Int) -> List<Int> ~ {
     return out;
 };
 
+fn isPeekScrutineeUse(cx: &Context, block: Int, index: Int) -> Bool ~ {
+    bi = intAtDef(&cx.blockPos, block, 0 - 1);
+    if bi < 0 || bi >= size(cx.function.blocks) { return false; };
+    b = &get(cx.function.blocks, bi);
+    if index < 0 || index >= size((*b).stmts) { return false; };
+    st = &get((*b).stmts, index);
+    if !((*st) is Statement::Assign) { return false; };
+    a = (*st) as Statement::Assign;
+    return a.rv is Rvalue::Use && boolAt(&cx.peekScrutinees, a.local);
+};
+
+fn readOnlyAnyDef(p: &Program, ix: &OwnIndex, cx: &Context, local: Int) -> Bool ~ {
+    if boolAt(&cx.isMutated, local) || boolAt(&cx.isBorrowRoot, local) { return false; };
+    for u in &cx.uses {
+        if u.local = local && u.consume && !isPeekScrutineeUse(cx, u.block, u.index) { return false; };
+    };
+    for id in terminatorUsers(cx, local) {
+        bi = intAtDef(&cx.blockPos, id, 0 - 1);
+        if bi < 0 || bi >= size(cx.function.blocks) { return false; };
+        b = &get(cx.function.blocks, bi);
+        if !((*b).term is Terminator::Call) { return false; };
+        c = (*b).term as Terminator::Call;
+        if operandLocal(&c.callee) = local { return false; };
+        args = borrowedArguments(p, ix, cx, &c.callee, size(c.args));
+        for i in 0..size(c.args) {
+            if operandLocal(get(&c.args, i)) = local && (i >= size(args) || !get(&args, i)) { return false; };
+        };
+    };
+    return true;
+};
+
 fn readOnlyEverywhere(p: &Program, ix: &OwnIndex, cx: &Context, local: Int) -> Bool ~ {
     return readOnlyExcept(p, ix, cx, local, -1, -1);
 };
@@ -166,7 +198,7 @@ fn readOnlyEverywhere(p: &Program, ix: &OwnIndex, cx: &Context, local: Int) -> B
 fn readOnlyExcept(p: &Program, ix: &OwnIndex, cx: &Context, local: Int, skipBlock: Int, skipIndex: Int) -> Bool ~ {
     if intAtDef(&cx.defCounts, local, 0) != 1 || boolAt(&cx.isMutated, local) { return false; };
     for u in &cx.uses {
-        if u.local = local && u.consume && !(u.block = skipBlock && u.index = skipIndex) { return false; };
+        if u.local = local && u.consume && !(u.block = skipBlock && u.index = skipIndex) && !isPeekScrutineeUse(cx, u.block, u.index) { return false; };
     };
     for id in terminatorUsers(cx, local) {
         bi = intAtDef(&cx.blockPos, id, 0 - 1);
@@ -248,6 +280,12 @@ fn undisturbed(cx: &Context, block: Int, from: Int, to: Int, source: Int) -> Boo
                 if a.local = source || reaches(&cx.loans, block, i, a.local, source, true) { return false; };
                 for ro in roles(&a.rv) { if ro.consume && consumesFrom(cx, block, i, operandLocal(&ro.operand), source) { return false; }; };
             };
+            if (*st) is Statement::ScopeEnd {
+                se = (*st) as Statement::ScopeEnd;
+                for l in &se.locals {
+                    if l = source || reaches(&cx.loans, block, i, l, source, false) { return false; };
+                };
+            };
         };
         i = i + 1;
     };
@@ -259,7 +297,7 @@ fn consumesFrom(cx: &Context, block: Int, index: Int, local: Int, source: Int) -
 };
 
 fn peekableIn(cx: &Context, block: Int, index: Int, temp: Int, source: Int, end: Int) -> Bool ~ {
-    if temp = source || intAtDef(&cx.defCounts, temp, 0) != 1 || boolAt(&cx.isBorrowRoot, temp) || boolAt(&cx.isMutated, temp) { return false; };
+    if temp = source || intAtDef(&cx.defCounts, temp, 0) != 1 || boolAt(&cx.isAnyBorrowRoot, temp) || boolAt(&cx.isMutated, temp) { return false; };
     for u in &cx.uses { if u.local = temp && (u.block != block || u.index <= index || u.consume) { return false; }; };
     return undisturbed(cx, block, index + 1, end, source) && callLeaves(cx, block, temp, source);
 };
@@ -345,17 +383,25 @@ fn rewriteAssign(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: In
         if rv is Rvalue::ReadField { sourceIsCopy = (rv as Rvalue::ReadField).o is Operand::Copy; };
         if rv is Rvalue::TupleIndex { sourceIsCopy = (rv as Rvalue::TupleIndex).o is Operand::Copy; };
         if rv is Rvalue::Deref { sourceIsCopy = (rv as Rvalue::Deref).o is Operand::Copy; };
+        if rv is Rvalue::AsVariant { sourceIsCopy = (rv as Rvalue::AsVariant).o is Operand::Copy; };
         if rv is Rvalue::ListOp && size((rv as Rvalue::ListOp).args) > 0 { sourceIsCopy = get((rv as Rvalue::ListOp).args, 0) is Operand::Copy; };
         // (a value that holds one with a drop is never copied: MirMoves sees that what it is a part of does not change while it is looked at)
         if sourceIsCopy && source >= 0 && boolAt(&cx.info.holdsOwnDrop, d) && readOnlyEverywhere(p, ix, cx, d) {
             markAliasOf(&mut *r, d, block, source); return singleton(Statement::Peek { local: d, rv: clone(rv) });
         };
+        if sourceIsCopy && source >= 0 && boolAt(&cx.allViewPeeks, d) {
+            markAliasOf(&mut *r, d, block, source); return singleton(Statement::Peek { local: d, rv: clone(rv) });
+        };
         if sourceIsCopy && source >= 0 {
             end = peekEnd(p, ix, cx, block, index, d);
             if (end.ok && peekableIn(cx, block, index, d, source, end.index) && chainUndisturbed(cx, &r.sources, block, index, d, end.index, source))
-                || (readOnlyEverywhere(p, ix, cx, d) && stableChain(cx, &r.sources, source)) {
+                || (readOnlyEverywhere(p, ix, cx, d) && !boolAt(&cx.isBorrowRoot, d) && (stableChain(cx, &r.sources, source) || isViewUndisturbedCFG(p, ix, cx, &r.sources, d, source, false))) {
                 markAliasOf(&mut *r, d, block, source); return singleton(Statement::Peek { local: d, rv: clone(rv) });
             };
+        };
+        if rv is Rvalue::AsVariant && sourceIsCopy && source >= 0 && !boolAt(&cx.info.isBorrowed, source) && (!boolAt(&cx.isProjected, source) || boolAt(&cx.isTaken, source)) && !keysHaveLocal(&afters, source) {
+            av = rv as Rvalue::AsVariant;
+            return singleton(Statement::Assign { local: d, rv: Rvalue::AsVariant { o: Operand::Move { local: source }, defId: av.defId, name: clone(av.name) } });
         };
         ops = rewriteOperands(cx, &afters, roles(rv), &mut *r);
         dpos = intAtDef(&cx.info.pos, d, 0 - 1);
@@ -435,6 +481,16 @@ fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index:
     };
     if st is Statement::Assign {
         a = st as Statement::Assign;
+        if boolAt(&cx.info.needsDrop, a.local) && boolAt(&cx.peekScrutinees, a.local) {
+            src = 0 - 1;
+            if a.rv is Rvalue::Use { src = operandLocal((a.rv as Rvalue::Use).o); };
+            if a.rv is Rvalue::ReadField { src = operandLocal((a.rv as Rvalue::ReadField).o); };
+            if a.rv is Rvalue::TupleIndex { src = operandLocal((a.rv as Rvalue::TupleIndex).o); };
+            if src >= 0 {
+                markAliasOf(&mut *r, a.local, block, src);
+                return singleton(Statement::Peek { local: a.local, rv: clone(a.rv) });
+            };
+        };
         if boolAt(&cx.info.needsDrop, a.local) {
             dpos = intAtDef(&cx.info.pos, a.local, 0 - 1);
             if dpos >= 0 && dpos < size(cx.function.locals) {
@@ -532,6 +588,334 @@ fn isCandidateTake(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, s
     return true;
 };
 
+fn isBoxUnboxCallee(p: &Program, ix: &OwnIndex, callee: &Operand) -> Bool ~ {
+    if !(callee is Operand::Const) || !((callee as Operand::Const).value is Constant::CFn) { return false; };
+    name = ((callee as Operand::Const).value as Constant::CFn).name;
+    fi = HashMap::lookup(&ix.fnIdx, &name, 0 - 1);
+    if fi < 0 || fi >= size(p.functions) { return false; };
+    fnRef = &get(p.functions, fi);
+    return mirModelAttr(&(*fnRef).meta.attrs) = "boxUnbox";
+};
+
+fn boxAddrFieldName(p: &Program, boxName: &String) -> String ~ {
+    for fld in fieldsOf(p, boxName) {
+        if fld.ty is Type::TAddr { return clone(fld.name); };
+    };
+    return "addr";
+};
+
+fn matchBindingsAllReadOnly(p: &Program, ix: &OwnIndex, cx: &Context, scrutinee: Int) -> Bool ~ {
+    for b in &cx.function.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                if isProjection(&a.rv) && projectionSource(&a.rv) = scrutinee && boolAt(&cx.info.needsDrop, a.local) {
+                    if !readOnlyAnyDef(p, ix, cx, a.local) { return false; };
+                };
+            };
+        };
+    };
+    return true;
+};
+
+fn computePeekScrutinees(p: &Program, ix: &OwnIndex, cx: &Context, span: Int) -> List<Bool> ~ {
+    if span <= 0 { return []; };
+    out = makeBools(span, false);
+    let noSrc: List<Alias> = [];
+    for bi in 0..size(cx.function.blocks) {
+        b = &get(cx.function.blocks, bi);
+        if bi < size(cx.afters) && get(&cx.afters, bi).block = (*b).id {
+            al = &get(cx.afters, bi);
+            for i in 0..size((*b).stmts) {
+                st = get(&(*b).stmts, i);
+                if st is Statement::Assign {
+                    a = st as Statement::Assign;
+                    d = a.local;
+                    if d > 0 && d < size(out) && boolAt(&cx.info.needsDrop, d) && intAtDef(&cx.defCounts, d, 0) = 1 && !boolAt(&cx.isBorrowRoot, d) && !boolAt(&cx.isMutated, d) {
+                        dpos = intAtDef(&cx.info.pos, d, 0 - 1);
+                        if dpos >= 0 && dpos < size(cx.function.locals) {
+                            dk = get(&cx.function.locals, dpos).kind;
+                            if dk = LocalKind::ForLoopSource || dk = LocalKind::MatchScrutinee {
+                                src = 0 - 1;
+                                srcIsCopy = false;
+                                if a.rv is Rvalue::Use { src = operandLocal((a.rv as Rvalue::Use).o); srcIsCopy = (a.rv as Rvalue::Use).o is Operand::Copy; };
+                                if a.rv is Rvalue::ReadField { src = operandLocal((a.rv as Rvalue::ReadField).o); srcIsCopy = (a.rv as Rvalue::ReadField).o is Operand::Copy; };
+                                if a.rv is Rvalue::TupleIndex { src = operandLocal((a.rv as Rvalue::TupleIndex).o); srcIsCopy = (a.rv as Rvalue::TupleIndex).o is Operand::Copy; };
+                                bindingsOk = dk != LocalKind::MatchScrutinee || matchBindingsAllReadOnly(p, ix, cx, d);
+                                if srcIsCopy && src >= 0 && bindingsOk && readOnlyEverywhere(p, ix, cx, d) {
+                                    srcLiveAfter = i < size((*al).afters) && keysHaveLocal(get(&(*al).afters, i), src);
+                                    needPeek = boolAt(&cx.info.isBorrowed, src) || boolAt(&cx.isProjected, src) || srcLiveAfter;
+                                    if needPeek && isViewUndisturbedCFG(p, ix, cx, &noSrc, d, src, false) {
+                                        if d >= 0 && d < size(out) { out.set(d, true); };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn computeAllViewPeeks(p: &Program, ix: &OwnIndex, cx: &Context, span: Int) -> List<Bool> ~ {
+    if span <= 0 { return []; };
+    out = makeBools(span, false);
+    let noSrc: List<Alias> = [];
+    for d in 1..span {
+        if d < size(out) && boolAt(&cx.info.needsDrop, d) && intAtDef(&cx.defCounts, d, 0) > 1 && !intSetHas(&cx.function.params, d) && !boolAt(&cx.isMutated, d) && !boolAt(&cx.isBorrowRoot, d) && readOnlyAnyDef(p, ix, cx, d) {
+            allProj = true;
+            anyDef = false;
+            srcs = [];
+            for b in &cx.function.blocks {
+                for st in &b.stmts {
+                    if stmtDef(st) = d {
+                        anyDef = true;
+                        if st is Statement::Assign && isProjection((st as Statement::Assign).rv) {
+                            s = projectionSource((st as Statement::Assign).rv);
+                            if s >= 0 { srcs = intSetInsert(srcs, s); } else { allProj = false; };
+                        } else {
+                            allProj = false;
+                        };
+                    };
+                };
+                if b.term is Terminator::Call && (b.term as Terminator::Call).dest = d {
+                    anyDef = true;
+                    allProj = false;
+                };
+            };
+            if allProj && anyDef {
+                undist = true;
+                for s in &srcs {
+                    if undist && !isViewUndisturbedCFG(p, ix, cx, &noSrc, d, s, true) { undist = false; };
+                };
+                if undist && d >= 0 && d < size(out) { out.set(d, true); };
+            };
+        };
+    };
+    return out;
+};
+
+fn blReadOnlyExceptBoxUnbox(p: &Program, ix: &OwnIndex, cx: &Context, bl: Int, boxDest: Int) -> Bool ~ {
+    if boolAt(&cx.isMutated, bl) || boolAt(&cx.isBorrowRoot, bl) { return false; };
+    for u in &cx.uses {
+        if u.local = bl && u.consume { return false; };
+    };
+    for id in terminatorUsers(cx, bl) {
+        bi = intAtDef(&cx.blockPos, id, 0 - 1);
+        if bi < 0 || bi >= size(cx.function.blocks) { return false; };
+        b = &get(cx.function.blocks, bi);
+        if !((*b).term is Terminator::Call) { return false; };
+        c = (*b).term as Terminator::Call;
+        if operandLocal(&c.callee) = bl { return false; };
+        if !(c.dest = boxDest && isBoxUnboxCallee(p, ix, &c.callee)) {
+            args = borrowedArguments(p, ix, cx, &c.callee, size(c.args));
+            for i in 0..size(c.args) {
+                if operandLocal(get(&c.args, i)) = bl && (i >= size(args) || !get(&args, i)) { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn boxUnboxDestOk(p: &Program, ix: &OwnIndex, cx: &Context, noSrc: &List<Alias>, dest: Int, bl: Int) -> Bool ~ {
+    if !boolAt(&cx.info.needsDrop, dest) { return true; };
+    if dest <= 0 || intSetHas(&cx.function.params, dest) || boolAt(&cx.isMutated, dest) || boolAt(&cx.isBorrowRoot, dest) || !readOnlyAnyDef(p, ix, cx, dest) {
+        return false;
+    };
+    for blk2 in &cx.function.blocks {
+        for st2 in &blk2.stmts {
+            if stmtDef(st2) = dest && !(st2 is Statement::Assign && isProjection((st2 as Statement::Assign).rv)) { return false; };
+        };
+        if blk2.term is Terminator::Call && (blk2.term as Terminator::Call).dest = dest && !isBoxUnboxCallee(p, ix, &(blk2.term as Terminator::Call).callee) { return false; };
+    };
+    if boolAt(&cx.isProjected, bl) && !boolAt(&cx.info.isBorrowed, bl) && !blReadOnlyExceptBoxUnbox(p, ix, cx, bl, dest) {
+        return false;
+    };
+    excl = intAtDef(&cx.defCounts, dest, 0) > 1;
+    if !isViewUndisturbedCFG(p, ix, cx, noSrc, dest, bl, excl) { return false; };
+    if excl {
+        for blk3 in &cx.function.blocks {
+            for st3 in &blk3.stmts {
+                if stmtDef(st3) = dest && st3 is Statement::Assign && isProjection((st3 as Statement::Assign).rv) {
+                    s3 = projectionSource((st3 as Statement::Assign).rv);
+                    if s3 < 0 || !isViewUndisturbedCFG(p, ix, cx, noSrc, dest, s3, true) { return false; };
+                };
+            };
+        };
+    };
+    return true;
+};
+
+fn buildBoxUnboxContext(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
+    borrowed = clone(f.borrowed);
+    if isDropFunction(p, &f.name) && size(f.params) > 0 {
+        borrowed = intSetInsert(borrowed, get(&f.params, 0));
+    };
+    info = buildLocalInfo(p, ix, &f.locals, &borrowed, &f.mutBorrowed);
+    span = info.span;
+    if span < 1 { span = 1; };
+    bspan = blockSpan(&f.blocks);
+    blockPos = makeInts(bspan, 0 - 1);
+    for bi in 0..size(f.blocks) {
+        bid = get(&f.blocks, bi).id;
+        if bid >= 0 && bid < size(blockPos) { blockPos.set(bid, bi); };
+    };
+    defCounts = definitionsFast(&f, span, true);
+    isProjected = makeBools(span, false);
+    isBorrowRoot = makeBools(span, false);
+    isAnyBorrowRoot = makeBools(span, false);
+    isMutated = makeBools(span, false);
+    uses = [];
+    for b in &f.blocks {
+        for i in 0..size(b.stmts) {
+            st = get(&b.stmts, i);
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                if isProjection(&a.rv) && boolAt(&info.needsDrop, a.local) && intAtDef(&defCounts, a.local, 0) = 1 && a.local >= 0 && a.local < size(isProjected) { isProjected.set(a.local, true); };
+                if a.rv is Rvalue::Borrow {
+                    br = (a.rv as Rvalue::Borrow).root;
+                    if br >= 0 && br < size(isAnyBorrowRoot) { isAnyBorrowRoot.set(br, true); };
+                    if (a.rv as Rvalue::Borrow).mutable && br >= 0 && br < size(isBorrowRoot) { isBorrowRoot.set(br, true); };
+                };
+            };
+            if st is Statement::AssignRef {
+                ar = (st as Statement::AssignRef).local;
+                if ar >= 0 && ar < size(isBorrowRoot) { isBorrowRoot.set(ar, true); };
+                if ar >= 0 && ar < size(isAnyBorrowRoot) { isAnyBorrowRoot.set(ar, true); };
+                if ar >= 0 && ar < size(isMutated) { isMutated.set(ar, true); };
+            };
+            for ro in statementRoles(st) {
+                l = operandLocal(&ro.operand);
+                if l >= 0 { uses.push(UseSite { local: l, block: b.id, index: i, consume: ro.consume }); };
+            };
+        };
+    };
+    loans = loanStates(p, ix, &f, &info);
+    afters = liveness(&f, &ix.names, &loans);
+    return Context {
+        function: f,
+        info: info,
+        blockPos: blockPos,
+        projected: [],
+        isProjected: isProjected,
+        defCounts: defCounts,
+        uses: uses,
+        afters: afters,
+        takes: [],
+        taken: [],
+        isTaken: makeBools(span, false),
+        loans: loans,
+        borrowRoots: [],
+        isBorrowRoot: isBorrowRoot,
+        isAnyBorrowRoot: isAnyBorrowRoot,
+        isMutated: isMutated,
+        peekScrutinees: makeBools(span, false),
+        allViewPeeks: makeBools(span, false),
+    };
+};
+
+struct BoxCandPlan {
+    pub candBlocks: List<Bool>,
+    pub badDests: List<Bool>,
+    pub anyCand: Bool,
+};
+impl Clone for BoxCandPlan { };
+
+fn findPeekBoxBlocks(p: &Program, ix: &OwnIndex, cx: &Context) -> BoxCandPlan ~ {
+    let noSrc: List<Alias> = [];
+    candBlocks = makeBools(size(cx.function.blocks), false);
+    bdSpan = if cx.info.span > 0 { cx.info.span + 1 } else { 1 };
+    badDests = makeBools(bdSpan, false);
+    anyCandBox = false;
+    for bi in 0..size(cx.function.blocks) {
+        b = &get(cx.function.blocks, bi);
+        if (*b).term is Terminator::Call {
+            c = (*b).term as Terminator::Call;
+            if isBoxUnboxCallee(p, ix, &c.callee) {
+                dest = c.dest;
+                okHere = false;
+                if size(&c.args) = 1 && get(&c.args, 0) is Operand::Copy {
+                    bl = operandLocal(get(&c.args, 0));
+                    blLiveOut = false;
+                    if bi < size(cx.afters) && get(&cx.afters, bi).block = (*b).id {
+                        blEntry = &get(cx.afters, bi);
+                        blLiveOut = keysHaveLocal(&(*blEntry).out, bl);
+                    } else {
+                        lv = livesAt(&cx.afters, (*b).id);
+                        blLiveOut = keysHaveLocal(&lv.out, bl);
+                    };
+                    blNotConsumable = boolAt(&cx.info.isBorrowed, bl) || boolAt(&cx.isProjected, bl) || blLiveOut;
+                    if bl >= 0 && blNotConsumable && boxUnboxDestOk(p, ix, cx, &noSrc, dest, bl) {
+                        bTy = getLocal(&cx.function, bl).ty;
+                        if bTy is Type::TNamed { okHere = true; };
+                    };
+                };
+                if okHere {
+                    if bi < size(candBlocks) { candBlocks.set(bi, true); };
+                    anyCandBox = true;
+                } else if boolAt(&cx.info.needsDrop, dest) && dest >= 0 && dest < size(badDests) {
+                    badDests.set(dest, true);
+                };
+            };
+        };
+    };
+    return BoxCandPlan { candBlocks: candBlocks, badDests: badDests, anyCand: anyCandBox };
+};
+
+fn lowerPeekBoxUnbox(p: &Program, ix: &OwnIndex, f: Function) -> Function ~ {
+    hasBoxCall = false;
+    for b in &f.blocks {
+        if b.term is Terminator::Call && isBoxUnboxCallee(p, ix, &(b.term as Terminator::Call).callee) {
+            hasBoxCall = true;
+        };
+    };
+    if !hasBoxCall { return f; };
+    cx = buildBoxUnboxContext(p, ix, f);
+    plan = findPeekBoxBlocks(p, ix, &cx);
+    if !plan.anyCand { return cx.function; };
+    newLocals = clone(cx.function.locals);
+    nextId = nextLocal(&newLocals);
+    newBlocks = [];
+    changedAny = false;
+    for bi in 0..size(cx.function.blocks) {
+        b = get(&cx.function.blocks, bi);
+        lowered = false;
+        if boolAt(&plan.candBlocks, bi) && b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if !boolAt(&plan.badDests, c.dest) && size(&c.args) = 1 {
+                bl = operandLocal(get(&c.args, 0));
+                dest = c.dest;
+                bTy = getLocal(&cx.function, bl).ty;
+                if bTy is Type::TNamed {
+                    boxName = typeNamedKey(&bTy);
+                    boxDefId = (bTy as Type::TNamed).defId;
+                    addrField = boxAddrFieldName(p, &boxName);
+                    destTy = getLocal(&cx.function, dest).ty;
+                    addrTy = Type::TAddr { inner: Box::new(destTy) };
+                    for fld in fieldsOf(p, &boxName) {
+                        if fld.name = addrField { addrTy = clone(fld.ty); };
+                    };
+                    addrId = nextId;
+                    nextId = nextId + 1;
+                    newLocals.push(LocalDecl { id: addrId, kind: LocalKind::Temp, named: false, name: "", ty: addrTy });
+                    stmts = clone(b.stmts);
+                    stmts.push(Statement::Assign { local: addrId, rv: Rvalue::ReadField { o: Operand::Copy { local: bl }, defId: boxDefId, name: boxName, field: addrField } });
+                    stmts.push(Statement::Assign { local: dest, rv: Rvalue::ListOp { op: MirIntrinsic::AddrGet, args: pair(Operand::Copy { local: addrId }, Operand::Const { value: Constant::CInt { n: 0 } }) } });
+                    newBlocks.push(MirBlock { id: b.id, stmts: stmts, term: Terminator::Goto { block: c.next } });
+                    lowered = true;
+                    changedAny = true;
+                };
+            };
+        };
+        if !lowered { newBlocks.push(clone(b)); };
+    };
+    if !changedAny { return cx.function; };
+    baseF = cx.function;
+    return Function { locals: sortLocals(&newLocals), blocks: newBlocks, ..baseF };
+};
+
 fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
     borrowed = clone(f.borrowed);
     if isDropFunction(p, &f.name) && size(f.params) > 0 {
@@ -548,12 +932,13 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
     };
     projected = []; isProjected = makeBools(span, false);
     borrowRoots = []; isBorrowRoot = makeBools(span, false);
+    isAnyBorrowRoot = makeBools(span, false);
     isMutated = makeBools(span, false);
     uses = [];
-    // Only single-def locals can become Statement::Peek aliases (readOnlyExcept/peekableIn require defCounts == 1).
     defCounts = definitionsFast(&f, span, true);
     skip = [];
     anyCand = false;
+    hasScrutineeOrMulti = false;
     for b in &f.blocks {
         row = [];
         for i in 0..size(b.stmts) {
@@ -563,20 +948,35 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
             row.push(cand);
             if st is Statement::Assign {
                 a = st as Statement::Assign;
-                if isProjection(&a.rv) && boolAt(&info.needsDrop, a.local) && intAtDef(&defCounts, a.local, 0) = 1 {
-                    projected = intSetInsert(projected, a.local);
-                    if a.local >= 0 && a.local < size(isProjected) { isProjected.set(a.local, true); };
+                if isProjection(&a.rv) && boolAt(&info.needsDrop, a.local) {
+                    if intAtDef(&defCounts, a.local, 0) = 1 {
+                        projected = intSetInsert(projected, a.local);
+                        if a.local >= 0 && a.local < size(isProjected) { isProjected.set(a.local, true); };
+                    } else {
+                        hasScrutineeOrMulti = true;
+                    };
+                };
+                if boolAt(&info.needsDrop, a.local) {
+                    dpos = intAtDef(&info.pos, a.local, 0 - 1);
+                    if dpos >= 0 && dpos < size(f.locals) {
+                        dk = get(&f.locals, dpos).kind;
+                        if dk = LocalKind::ForLoopSource || dk = LocalKind::MatchScrutinee { hasScrutineeOrMulti = true; };
+                    };
                 };
                 if a.rv is Rvalue::Borrow {
                     br = (a.rv as Rvalue::Borrow).root;
-                    borrowRoots = intSetInsert(borrowRoots, br);
-                    if br >= 0 && br < size(isBorrowRoot) { isBorrowRoot.set(br, true); };
+                    if br >= 0 && br < size(isAnyBorrowRoot) { isAnyBorrowRoot.set(br, true); };
+                    if (a.rv as Rvalue::Borrow).mutable {
+                        borrowRoots = intSetInsert(borrowRoots, br);
+                        if br >= 0 && br < size(isBorrowRoot) { isBorrowRoot.set(br, true); };
+                    };
                 };
             };
             if st is Statement::AssignRef {
                 ar = (st as Statement::AssignRef).local;
                 borrowRoots = intSetInsert(borrowRoots, ar);
                 if ar >= 0 && ar < size(isBorrowRoot) { isBorrowRoot.set(ar, true); };
+                if ar >= 0 && ar < size(isAnyBorrowRoot) { isAnyBorrowRoot.set(ar, true); };
                 if ar >= 0 && ar < size(isMutated) { isMutated.set(ar, true); };
             };
             for ro in statementRoles(st) {
@@ -586,9 +986,80 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
         };
         skip.push(row);
     };
+    peekScrutinees = makeBools(span, false);
+    allViewPeeks = makeBools(span, false);
+    anyPeekScrut = false;
+    haveLoans0 = false;
+    savedLoans0 = [];
+    savedAfters0 = [];
+    if hasScrutineeOrMulti {
+        loans0 = loanStates(p, ix, &f, &info);
+        afters0 = liveness(&f, &ix.names, &loans0);
+        cx0 = Context {
+            function: f,
+            info: info,
+            blockPos: blockPos,
+            projected: projected,
+            isProjected: isProjected,
+            defCounts: defCounts,
+            uses: uses,
+            afters: afters0,
+            takes: [],
+            taken: [],
+            isTaken: makeBools(span, false),
+            loans: loans0,
+            borrowRoots: borrowRoots,
+            isBorrowRoot: isBorrowRoot,
+            isAnyBorrowRoot: isAnyBorrowRoot,
+            isMutated: isMutated,
+            peekScrutinees: makeBools(span, false),
+            allViewPeeks: makeBools(span, false),
+        };
+        peekScrutinees = computePeekScrutinees(p, ix, &cx0, span);
+        allViewPeeks = computeAllViewPeeks(p, ix, &cx0, span);
+        savedLoans0 = cx0.loans;
+        savedAfters0 = cx0.afters;
+        haveLoans0 = true;
+        f = cx0.function;
+        info = cx0.info;
+        blockPos = cx0.blockPos;
+        projected = cx0.projected;
+        isProjected = cx0.isProjected;
+        defCounts = cx0.defCounts;
+        uses = cx0.uses;
+        borrowRoots = cx0.borrowRoots;
+        isBorrowRoot = cx0.isBorrowRoot;
+        isAnyBorrowRoot = cx0.isAnyBorrowRoot;
+        isMutated = cx0.isMutated;
+        for l in 0..span {
+            if boolAt(&peekScrutinees, l) { anyPeekScrut = true; };
+            if boolAt(&peekScrutinees, l) || boolAt(&allViewPeeks, l) {
+                projected = intSetInsert(projected, l);
+                if l >= 0 && l < size(isProjected) { isProjected.set(l, true); };
+            };
+        };
+        for bi in 0..size(f.blocks) {
+            if bi < size(&skip) {
+                b0 = &get(f.blocks, bi);
+                row0 = clone(get(&skip, bi));
+                rowChanged = false;
+                for si in 0..size((*b0).stmts) {
+                    if si < size(&row0) && get(&row0, si) {
+                        sd0 = stmtDef(&get((*b0).stmts, si));
+                        if boolAt(&peekScrutinees, sd0) || boolAt(&allViewPeeks, sd0) {
+                            row0.set(si, false);
+                            rowChanged = true;
+                        };
+                    };
+                };
+                if rowChanged { skip.set(bi, row0); };
+            };
+        };
+    };
     if !anyCand {
-        loans = loanStates(p, ix, &f, &info);
-        afters = liveness(&f, &ix.names, &loans);
+        emptySkip = [];
+        loans = if haveLoans0 && !anyPeekScrut { savedLoans0 } else { loanStatesFull(p, ix, &f, &info, &emptySkip, &peekScrutinees) };
+        afters = if haveLoans0 && !anyPeekScrut { savedAfters0 } else { liveness(&f, &ix.names, &loans) };
         return Context {
             function: f,
             info: info,
@@ -604,7 +1075,10 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
             loans: loans,
             borrowRoots: borrowRoots,
             isBorrowRoot: isBorrowRoot,
+            isAnyBorrowRoot: isAnyBorrowRoot,
             isMutated: isMutated,
+            peekScrutinees: peekScrutinees,
+            allViewPeeks: allViewPeeks,
         };
     };
     loans = [];
@@ -628,10 +1102,13 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
         loans: [],
         borrowRoots: borrowRoots,
         isBorrowRoot: isBorrowRoot,
+        isAnyBorrowRoot: isAnyBorrowRoot,
         isMutated: isMutated,
+        peekScrutinees: peekScrutinees,
+        allViewPeeks: allViewPeeks,
     };
     while !converged ~ {
-        loans = loanStatesWith(p, ix, &cx.function, &cx.info, &skip);
+        loans = loanStatesFull(p, ix, &cx.function, &cx.info, &skip, &cx.peekScrutinees);
         afters = liveness(&cx.function, &ix.names, &loans);
         cx = Context { loans: loans, afters: afters, ..cx };
         takes = [];
@@ -679,21 +1156,38 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
         };
         if same { converged = true; } else { skip = nextSkip; };
     };
+    cxPost = Context { takes: takes, taken: taken, isTaken: isTaken, ..cx };
+    finalPeekScrut = clone(cxPost.peekScrutinees);
+    finalAllView = clone(cxPost.allViewPeeks);
+    if hasScrutineeOrMulti && size(&cxPost.takes) > 0 {
+        rePeek = computePeekScrutinees(p, ix, &cxPost, span);
+        reAllView = computeAllViewPeeks(p, ix, &cxPost, span);
+        for l in 0..span {
+            if boolAt(&finalPeekScrut, l) && !boolAt(&rePeek, l) && l < size(finalPeekScrut) { finalPeekScrut.set(l, false); };
+            if boolAt(&finalAllView, l) && !boolAt(&reAllView, l) && l < size(finalAllView) { finalAllView.set(l, false); };
+        };
+    };
     finalProjected = [];
     finalIsProjected = makeBools(span, false);
-    for b in &cx.function.blocks [{ affirm size(finalIsProjected) = span; }] {
-        for i in 0..size(b.stmts) [{ affirm size(finalIsProjected) = span; }] {
+    for l in 0..span {
+        if boolAt(&finalPeekScrut, l) || boolAt(&finalAllView, l) {
+            finalProjected = intSetInsert(finalProjected, l);
+            if l >= 0 && l < size(finalIsProjected) { finalIsProjected.set(l, true); };
+        };
+    };
+    for b in &cxPost.function.blocks {
+        for i in 0..size(b.stmts) {
             st = get(&b.stmts, i);
-            if st is Statement::Assign && !takesInSites(&takes, b.id, i) {
+            if st is Statement::Assign && !takesInSites(&cxPost.takes, b.id, i) {
                 a = st as Statement::Assign;
-                if isProjection(&a.rv) && boolAt(&cx.info.needsDrop, a.local) {
+                if isProjection(&a.rv) && boolAt(&cxPost.info.needsDrop, a.local) && intAtDef(&cxPost.defCounts, a.local, 0) = 1 {
                     finalProjected = intSetInsert(finalProjected, a.local);
-                    if a.local >= 0 && a.local < span { finalIsProjected.set(a.local, true); };
+                    if a.local >= 0 && a.local < size(finalIsProjected) { finalIsProjected.set(a.local, true); };
                 };
             };
         };
     };
-    return Context { projected: finalProjected, isProjected: finalIsProjected, takes: takes, taken: taken, isTaken: isTaken, ..cx };
+    return Context { projected: finalProjected, isProjected: finalIsProjected, peekScrutinees: finalPeekScrut, allViewPeeks: finalAllView, ..cxPost };
 };
 
 fn sortLocals(locals: &List<LocalDecl>) -> List<LocalDecl> ~ {
@@ -723,7 +1217,20 @@ fn localText(f: &Function, l: Int) -> String ~ {
 struct ViewOwner { pub local: Int, pub field: String };
 impl Clone for ViewOwner { };
 
-fn viewOwners(f: &Function, sources: &List<Alias>, view: Int) -> List<ViewOwner> ~ {
+fn viewFieldTag(rv: &Rvalue, src: Int) -> String ~ {
+    if rv is Rvalue::ReadField && operandLocal((rv as Rvalue::ReadField).o) = src {
+        return "F:".concat((rv as Rvalue::ReadField).field);
+    };
+    if rv is Rvalue::TupleIndex && operandLocal((rv as Rvalue::TupleIndex).o) = src {
+        return "F:".concat(String::fromInt((rv as Rvalue::TupleIndex).index));
+    };
+    if projectionSource(rv) = src || (rv is Rvalue::Use && operandLocal((rv as Rvalue::Use).o) = src) || (rv is Rvalue::Borrow && (rv as Rvalue::Borrow).root = src) {
+        return "W";
+    };
+    return "";
+};
+
+fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sources: &List<Alias>, view: Int, includeAssignProj: Bool) -> List<ViewOwner> ~ {
     out = [];
     seen = singleton(view);
     todo = singleton(view);
@@ -732,47 +1239,251 @@ fn viewOwners(f: &Function, sources: &List<Alias>, view: Int) -> List<ViewOwner>
         todo.pop();
         found = [];
         for a in sources { if a.local = l && a.source >= 0 { found.push(a.source); }; };
+        lty = getLocal(f, l).ty;
+        lKind = getLocal(f, l).kind;
+        lIsRef = boolAt(&info.isRefType, l);
         for b in &f.blocks {
             for st in &b.stmts {
                 if st is Statement::Assign && (st as Statement::Assign).local = l {
                     rv = (st as Statement::Assign).rv;
                     if rv is Rvalue::Borrow { found.push((rv as Rvalue::Borrow).root); };
-                    if rv is Rvalue::Use && getLocal(f, l).ty is Type::TRef { r = operandLocal((rv as Rvalue::Use).o); if r >= 0 { found.push(r); }; };
+                    if lIsRef {
+                        for ro in roles(&rv) {
+                            r = operandLocal(&ro.operand);
+                            if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isRefType, r)) { found.push(r); };
+                        };
+                    };
+                    if includeAssignProj {
+                        if isProjection(&rv) { pr = projectionSource(&rv); if pr >= 0 { found.push(pr); }; };
+                        if rv is Rvalue::Use && (lKind = LocalKind::ForLoopSource || lKind = LocalKind::MatchScrutinee) {
+                            r = operandLocal((rv as Rvalue::Use).o); if r >= 0 { found.push(r); };
+                        };
+                    };
+                    if lty is Type::TAddr {
+                        if rv is Rvalue::ReadField { r = operandLocal((rv as Rvalue::ReadField).o); if r >= 0 { found.push(r); }; };
+                        if rv is Rvalue::Use { r = operandLocal((rv as Rvalue::Use).o); if r >= 0 { found.push(r); }; };
+                        if rv is Rvalue::ListOp {
+                            lo = rv as Rvalue::ListOp;
+                            if (lo.op is MirIntrinsic::AddrOffset || lo.op is MirIntrinsic::AddrGetRef) && size(lo.args) > 0 {
+                                r = operandLocal(get(&lo.args, 0)); if r >= 0 { found.push(r); };
+                            };
+                        };
+                    };
+                };
+                if lIsRef && st is Statement::AssignRef && (st as Statement::AssignRef).local = l {
+                    for ro in roles(&(st as Statement::AssignRef).rv) {
+                        r = operandLocal(&ro.operand);
+                        if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isRefType, r)) { found.push(r); };
+                    };
                 };
                 if st is Statement::Peek && (st as Statement::Peek).local = l {
                     prv = (st as Statement::Peek).rv;
-                    p = if prv is Rvalue::Use { operandLocal((prv as Rvalue::Use).o) } else { projectionSource(prv) };
-                    if p >= 0 { found.push(p); };
+                    pr = if prv is Rvalue::Use { operandLocal((prv as Rvalue::Use).o) } else { projectionSource(prv) };
+                    if pr >= 0 { found.push(pr); };
                 };
             };
-            if b.term is Terminator::Call && (b.term as Terminator::Call).dest = l && (getLocal(f, l).ty is Type::TRef || getLocal(f, l).ty is Type::TMutRef) {
-                for o in (b.term as Terminator::Call).args { r = operandLocal(o); if r >= 0 { found.push(r); }; };
+            if b.term is Terminator::Call && (b.term as Terminator::Call).dest = l {
+                c = b.term as Terminator::Call;
+                if lIsRef || (includeAssignProj && isBoxUnboxCallee(p, ix, &c.callee)) {
+                    for o in &c.args {
+                        r = operandLocal(o);
+                        if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isRefType, r)) { found.push(r); };
+                    };
+                };
             };
         };
         for src in &found {
             if !intSetHas(&seen, src) {
                 seen = intSetAdd(&seen, src);
                 field = "";
+                hasField = false;
+                widen = false;
                 for b in &f.blocks { for st in &b.stmts {
-                    if st is Statement::Assign && (st as Statement::Assign).local = l && (st as Statement::Assign).rv is Rvalue::ReadField {
-                        field = clone(((st as Statement::Assign).rv as Rvalue::ReadField).field);
-                    };
-                    if st is Statement::Peek && (st as Statement::Peek).local = l && (st as Statement::Peek).rv is Rvalue::ReadField {
-                        field = clone(((st as Statement::Peek).rv as Rvalue::ReadField).field);
-                    };
-                    if st is Statement::Assign && (st as Statement::Assign).local = l && (st as Statement::Assign).rv is Rvalue::TupleIndex {
-                        field = String::fromInt(((st as Statement::Assign).rv as Rvalue::TupleIndex).index);
-                    };
-                    if st is Statement::Peek && (st as Statement::Peek).local = l && (st as Statement::Peek).rv is Rvalue::TupleIndex {
-                        field = String::fromInt(((st as Statement::Peek).rv as Rvalue::TupleIndex).index);
+                    if (st is Statement::Assign || st is Statement::Peek) && stmtDef(st) = l {
+                        tag = "";
+                        if st is Statement::Assign { sa = st as Statement::Assign; tag = viewFieldTag(&sa.rv, src); }
+                        else if st is Statement::Peek { sp = st as Statement::Peek; tag = viewFieldTag(&sp.rv, src); };
+                        if tag = "W" { widen = true; }
+                        else if size(tag.bytes) > 2 {
+                            fnm = tag.slice(2, size(tag.bytes));
+                            if !hasField { field = fnm; hasField = true; } else if field != fnm { widen = true; };
+                        };
                     };
                 }; };
+                if widen { field = ""; };
                 out.push(ViewOwner { local: src, field: field });
                 todo.push(src);
             };
         };
     };
     return out;
+};
+
+fn viewOwners(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sources: &List<Alias>, view: Int) -> List<ViewOwner> ~ {
+    return viewOwnersAll(p, ix, f, info, sources, view, false);
+};
+
+fn viewDependents(p: &Program, ix: &OwnIndex, cx: &Context, root: Int) -> List<Int> ~ {
+    addrViews = addrGetLocals(&cx.function.blocks, &cx.info);
+    deps = singleton(root);
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for b in &cx.function.blocks {
+            for st in &b.stmts {
+                if st is Statement::Assign {
+                    a = st as Statement::Assign;
+                    d = a.local;
+                    if d >= 0 && !intSetHas(&deps, d) {
+                        dTy = getLocal(&cx.function, d).ty;
+                        allowAddr = !(dTy is Type::TAddr) || boolAt(&addrViews, d);
+                        if allowAddr {
+                            hit = false;
+                            if a.rv is Rvalue::Borrow && intSetHas(&deps, (a.rv as Rvalue::Borrow).root) { hit = true; };
+                            if !hit && isProjection(&a.rv) && intSetHas(&deps, projectionSource(&a.rv)) { hit = true; };
+                            if !hit && boolAt(&cx.info.isRefType, d) {
+                                for ro in roles(&a.rv) {
+                                    rl = operandLocal(&ro.operand);
+                                    if rl >= 0 && intSetHas(&deps, rl) { hit = true; };
+                                };
+                            };
+                            if !hit && a.rv is Rvalue::Use && intSetHas(&deps, operandLocal((a.rv as Rvalue::Use).o)) {
+                                dpos = intAtDef(&cx.info.pos, d, 0 - 1);
+                                if dpos >= 0 && dpos < size(cx.function.locals) {
+                                    decl = get(&cx.function.locals, dpos);
+                                    if decl.ty is Type::TRef || decl.ty is Type::TMutRef || decl.kind = LocalKind::ForLoopSource || decl.kind = LocalKind::MatchScrutinee || boolAt(&addrViews, d) { hit = true; };
+                                };
+                            };
+                            if hit { deps = intSetAdd(&deps, d); changed = true; };
+                        };
+                    };
+                };
+                if st is Statement::AssignRef {
+                    ar = st as Statement::AssignRef;
+                    if ar.local >= 0 && !intSetHas(&deps, ar.local) && boolAt(&cx.info.isRefType, ar.local) {
+                        for ro in roles(&ar.rv) {
+                            rl = operandLocal(&ro.operand);
+                            if rl >= 0 && intSetHas(&deps, rl) { deps = intSetAdd(&deps, ar.local); changed = true; };
+                        };
+                    };
+                };
+            };
+            if b.term is Terminator::Call {
+                c = b.term as Terminator::Call;
+                if c.dest >= 0 && !intSetHas(&deps, c.dest) && (boolAt(&cx.info.isRefType, c.dest) || isBoxUnboxCallee(p, ix, &c.callee)) {
+                    for arg in &c.args {
+                        al = operandLocal(arg);
+                        if al >= 0 && intSetHas(&deps, al) { deps = intSetAdd(&deps, c.dest); changed = true; };
+                    };
+                };
+            };
+        };
+    };
+    return deps;
+};
+
+fn selfDerivedViews(p: &Program, ix: &OwnIndex, cx: &Context, viewLocal: Int) -> List<Int> ~ {
+    selfViews = singleton(viewLocal);
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for b in &cx.function.blocks {
+            for st in &b.stmts {
+                if st is Statement::Assign {
+                    a = st as Statement::Assign;
+                    d = a.local;
+                    if d >= 0 && !intSetHas(&selfViews, d) && intAtDef(&cx.defCounts, d, 0) = 1 && !intSetHas(&cx.function.params, d) && !boolAt(&cx.isMutated, d) && !boolAt(&cx.isBorrowRoot, d) && readOnlyAnyDef(p, ix, cx, d) {
+                        dTy = getLocal(&cx.function, d).ty;
+                        hit = false;
+                        if a.rv is Rvalue::Borrow && !(a.rv as Rvalue::Borrow).mutable && intSetHas(&selfViews, (a.rv as Rvalue::Borrow).root) { hit = true; };
+                        if !hit && isProjection(&a.rv) && intSetHas(&selfViews, projectionSource(&a.rv)) { hit = true; };
+                        if !hit && (dTy is Type::TRef || dTy is Type::TAddr) && a.rv is Rvalue::Use && intSetHas(&selfViews, operandLocal((a.rv as Rvalue::Use).o)) { hit = true; };
+                        if hit { selfViews = intSetAdd(&selfViews, d); changed = true; };
+                    };
+                };
+            };
+            if b.term is Terminator::Call {
+                c = b.term as Terminator::Call;
+                d = c.dest;
+                if d >= 0 && !intSetHas(&selfViews, d) && intAtDef(&cx.defCounts, d, 0) = 1 && !intSetHas(&cx.function.params, d) && !boolAt(&cx.isMutated, d) && !boolAt(&cx.isBorrowRoot, d) && readOnlyAnyDef(p, ix, cx, d) && (getLocal(&cx.function, d).ty is Type::TRef || isBoxUnboxCallee(p, ix, &c.callee)) {
+                    if size(&c.args) > 0 && intSetHas(&selfViews, operandLocal(get(&c.args, 0))) {
+                        selfViews = intSetAdd(&selfViews, d); changed = true;
+                    };
+                };
+            };
+        };
+    };
+    return selfViews;
+};
+
+fn anyDepLive(keys: &List<Key>, deps: &List<Int>) -> Bool ~ {
+    for d in deps { if keysHaveLocal(keys, d) { return true; }; };
+    return false;
+};
+
+fn anyDepUsed(st: &Statement, deps: &List<Int>) -> Bool ~ {
+    for d in deps { if usesLocal(st, d) { return true; }; };
+    return false;
+};
+
+fn isNonOwningViewLocal(cx: &Context, l: Int) -> Bool ~ {
+    ty = getLocal(&cx.function, l).ty;
+    return ty is Type::TRef || ty is Type::TAddr || (intSetHas(&cx.function.borrowed, l) && !intSetHas(&cx.function.mutBorrowed, l)) || boolAt(&cx.allViewPeeks, l) || boolAt(&cx.peekScrutinees, l);
+};
+
+fn isViewUndisturbedCFG(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>, viewLocal: Int, source: Int, excludeSelf: Bool) -> Bool ~ {
+    deps = viewDependents(p, ix, cx, viewLocal);
+    selfViews = if excludeSelf { selfDerivedViews(p, ix, cx, viewLocal) } else { singleton(viewLocal) };
+    rawOwners = viewOwnersAll(p, ix, &cx.function, &cx.info, sources, viewLocal, true);
+    moreOwners = viewOwnersAll(p, ix, &cx.function, &cx.info, sources, source, true);
+    owners = [];
+    for o in &rawOwners {
+        if o.local != viewLocal && !isNonOwningViewLocal(cx, o.local) && (!excludeSelf || !intSetHas(&selfViews, o.local)) && !ownerIn(&owners, o.local) {
+            owners.push(clone(o));
+        };
+    };
+    for o in &moreOwners {
+        if o.local != viewLocal && !isNonOwningViewLocal(cx, o.local) && (!excludeSelf || !intSetHas(&selfViews, o.local)) && !ownerIn(&owners, o.local) {
+            owners.push(clone(o));
+        };
+    };
+    if source != viewLocal && !isNonOwningViewLocal(cx, source) && (!excludeSelf || !intSetHas(&selfViews, source)) && !ownerIn(&owners, source) {
+        owners.push(ViewOwner { local: source, field: "" });
+    };
+    if size(&owners) = 0 { return true; };
+    for bi in 0..size(cx.function.blocks) {
+        b = &get(cx.function.blocks, bi);
+        lives = if bi < size(cx.afters) && get(&cx.afters, bi).block = (*b).id { clone(get(&cx.afters, bi)) } else { livesAt(&cx.afters, (*b).id) };
+        for i in 0..size((*b).stmts) {
+            if i < size(&lives.afters) {
+                st = &get((*b).stmts, i);
+                sd = stmtDef(st);
+                skipDef = sd = viewLocal || (excludeSelf && sd >= 0 && intSetHas(&selfViews, sd));
+                if !skipDef && (anyDepLive(get(&lives.afters, i), &deps) || anyDepUsed(st, &deps)) {
+                    found = disturbance(cx, (*b).id, i, st, &owners);
+                    if found.owner >= 0 { return false; };
+                };
+            };
+        };
+        if (*b).term is Terminator::Call {
+            call = (*b).term as Terminator::Call;
+            skipBoxCall = call.dest = viewLocal && isBoxUnboxCallee(p, ix, &call.callee);
+            if !skipBoxCall {
+                passed = false;
+                cl = operandLocal(&call.callee);
+                if cl >= 0 && intSetHas(&deps, cl) { passed = true; };
+                for o in &call.args {
+                    ol = operandLocal(o);
+                    if ol >= 0 && intSetHas(&deps, ol) { passed = true; };
+                };
+                if anyDepLive(&lives.out, &deps) || passed {
+                    found = callDisturbance(p, ix, cx, (*b).id, size((*b).stmts), &(*b).term, &owners);
+                    if found.owner >= 0 { return false; };
+                };
+            };
+        };
+    };
+    return true;
 };
 
 fn ownerIn(owners: &List<ViewOwner>, l: Int) -> Bool ~ {
@@ -789,37 +1500,78 @@ struct Disturbed { pub how: String, pub owner: Int };
 impl Clone for Disturbed { };
 fn untouched() -> Disturbed { return Disturbed { how: "", owner: 0 - 1 }; };
 
+fn reachesOwner(cx: &Context, block: Int, index: Int, l: Int, owners: &List<ViewOwner>) -> Int ~ {
+    if l < 0 { return 0 - 1; };
+    if ownerIn(owners, l) { return l; };
+    for o in owners {
+        if reaches(&cx.loans, block, index, l, o.local, true) { return o.local; };
+    };
+    return 0 - 1;
+};
+
 fn disturbance(cx: &Context, block: Int, index: Int, st: &Statement, owners: &List<ViewOwner>) -> Disturbed ~ {
     d = stmtDef(st);
     if d >= 0 && ownerIn(owners, d) { return Disturbed { how: "is given another value", owner: d }; };
-    if st is Statement::AssignRef && ownerIn(owners, (st as Statement::AssignRef).local) { return Disturbed { how: "is changed through a reference", owner: (st as Statement::AssignRef).local }; };
+    if st is Statement::ScopeEnd {
+        se = st as Statement::ScopeEnd;
+        for l in &se.locals {
+            if ownerIn(owners, l) { return Disturbed { how: "leaves scope", owner: l }; };
+            for o in owners {
+                if reaches(&cx.loans, block, index, l, o.local, false) { return Disturbed { how: "leaves scope", owner: o.local }; };
+            };
+        };
+    };
+    if st is Statement::AssignRef {
+        ro = reachesOwner(cx, block, index, (st as Statement::AssignRef).local, owners);
+        if ro >= 0 { return Disturbed { how: "is changed through a reference", owner: ro }; };
+    };
     sr = swapRefRoot(st);
-    if sr >= 0 && ownerIn(owners, sr) { return Disturbed { how: "is changed through a reference", owner: sr }; };
+    if sr >= 0 {
+        sro = reachesOwner(cx, block, index, sr, owners);
+        if sro >= 0 { return Disturbed { how: "is changed through a reference", owner: sro }; };
+    };
     if st is Statement::Assign {
         rv = (st as Statement::Assign).rv;
-        if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable && ownerIn(owners, (rv as Rvalue::Borrow).root) { return Disturbed { how: "is lent for updating", owner: (rv as Rvalue::Borrow).root }; };
+        if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable {
+            bro = reachesOwner(cx, block, index, (rv as Rvalue::Borrow).root, owners);
+            if bro >= 0 { return Disturbed { how: "is lent for updating", owner: bro }; };
+        };
         if rv is Rvalue::ReadField && takesAt(cx, block, index) {
             read = rv as Rvalue::ReadField;
-            for o in owners { if o.local = operandLocal(&read.o) && o.field = read.field { return Disturbed { how: "has the part taken out", owner: o.local }; }; };
+            for o in owners { if o.local = operandLocal(&read.o) && (size(o.field.bytes) = 0 || o.field = read.field) { return Disturbed { how: "has the part taken out", owner: o.local }; }; };
         };
         if rv is Rvalue::TupleIndex && takesAt(cx, block, index) {
             read = rv as Rvalue::TupleIndex;
             fstr = String::fromInt(read.index);
-            for o in owners { if o.local = operandLocal(&read.o) && o.field = fstr { return Disturbed { how: "has the part taken out", owner: o.local }; }; };
+            for o in owners { if o.local = operandLocal(&read.o) && (size(o.field.bytes) = 0 || o.field = fstr) { return Disturbed { how: "has the part taken out", owner: o.local }; }; };
         };
-        for ro in roles(rv) { if ro.consume && ownerIn(owners, operandLocal(&ro.operand)) { return Disturbed { how: "is moved", owner: operandLocal(&ro.operand) }; }; };
+        if !(rv is Rvalue::Use && boolAt(&cx.peekScrutinees, d)) {
+            for ro in roles(rv) { if ro.consume && ownerIn(owners, operandLocal(&ro.operand)) { return Disturbed { how: "is moved", owner: operandLocal(&ro.operand) }; }; };
+        };
     };
     return untouched();
 };
 
-fn callDisturbance(p: &Program, ix: &OwnIndex, cx: &Context, term: &Terminator, owners: &List<ViewOwner>) -> Disturbed ~ {
+fn callDisturbance(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, termIdx: Int, term: &Terminator, owners: &List<ViewOwner>) -> Disturbed ~ {
     if !(term is Terminator::Call) { return untouched(); };
     call = term as Terminator::Call;
     if ownerIn(owners, call.dest) { return Disturbed { how: "is given another value", owner: call.dest }; };
+    cl = operandLocal(&call.callee);
+    if cl >= 0 {
+        if ownerIn(owners, cl) { return Disturbed { how: "is moved", owner: cl }; };
+        if boolAt(&cx.info.isMutRef, cl) || (boolAt(&cx.info.isRefType, cl) && !(getLocal(&cx.function, cl).ty is Type::TRef)) {
+            cro = reachesOwner(cx, block, termIdx, cl, owners);
+            if cro >= 0 { return Disturbed { how: "is changed through a reference", owner: cro }; };
+        };
+    };
     args = borrowedArguments(p, ix, cx, &call.callee, size(call.args));
     for i in 0..size(call.args) {
         l = operandLocal(get(&call.args, i));
         if ownerIn(owners, l) && (i >= size(args) || !get(&args, i)) { return Disturbed { how: "is moved", owner: l }; };
+        if l >= 0 && (boolAt(&cx.info.isMutRef, l) || (boolAt(&cx.info.isRefType, l) && !(getLocal(&cx.function, l).ty is Type::TRef))) {
+            mro = reachesOwner(cx, block, termIdx, l, owners);
+            if mro >= 0 { return Disturbed { how: "is changed through a reference", owner: mro }; };
+        };
     };
     return untouched();
 };
@@ -829,29 +1581,27 @@ fn viewErrors(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>) -
     if size(sources) = 0 { return out; };
     for a in sources {
         if a.source >= 0 && boolAt(&cx.info.holdsOwnDrop, a.local) {
-            owners = viewOwners(&cx.function, sources, a.local);
+            owners = viewOwners(p, ix, &cx.function, &cx.info, sources, a.local);
             hit = untouched(); at = 0 - 1;
             for bi in 0..size(cx.function.blocks) {
                 b = get(&cx.function.blocks, bi);
-                if bi < size(cx.afters) && get(&cx.afters, bi).block = b.id {
-                    lives = get(&cx.afters, bi);
-                    for i in 0..size(b.stmts) {
-                        if hit.owner < 0 && i < size(lives.afters) {
-                            st = get(&b.stmts, i);
-                            if stmtDef(st) != a.local && (keysHaveLocal(get(&lives.afters, i), a.local) || usesLocal(st, a.local)) {
-                                found = disturbance(cx, b.id, i, st, &owners);
-                                if found.owner >= 0 { hit = found; at = b.id; };
-                            };
-                        };
-                    };
-                    if hit.owner < 0 && b.term is Terminator::Call {
-                        call = b.term as Terminator::Call;
-                        passed = operandLocal(&call.callee) = a.local || reaches(&cx.loans, b.id, size(b.stmts), operandLocal(&call.callee), a.local, false);
-                        for o in &call.args { if operandLocal(o) = a.local { passed = true; }; };
-                        if keysHaveLocal(&lives.out, a.local) || passed {
-                            found = callDisturbance(p, ix, cx, &b.term, &owners);
+                lives = if bi < size(cx.afters) && get(&cx.afters, bi).block = b.id { clone(get(&cx.afters, bi)) } else { livesAt(&cx.afters, b.id) };
+                for i in 0..size(b.stmts) {
+                    if hit.owner < 0 && i < size(lives.afters) {
+                        st = get(&b.stmts, i);
+                        if stmtDef(st) != a.local && (keysHaveLocal(get(&lives.afters, i), a.local) || usesLocal(st, a.local)) {
+                            found = disturbance(cx, b.id, i, st, &owners);
                             if found.owner >= 0 { hit = found; at = b.id; };
                         };
+                    };
+                };
+                if hit.owner < 0 && b.term is Terminator::Call {
+                    call = b.term as Terminator::Call;
+                    passed = operandLocal(&call.callee) = a.local || reaches(&cx.loans, b.id, size(b.stmts), operandLocal(&call.callee), a.local, false);
+                    for o in &call.args { if operandLocal(o) = a.local { passed = true; }; };
+                    if keysHaveLocal(&lives.out, a.local) || passed {
+                        found = callDisturbance(p, ix, cx, b.id, size(b.stmts), &b.term, &owners);
+                        if found.owner >= 0 { hit = found; at = b.id; };
                     };
                 };
             };
@@ -879,7 +1629,7 @@ fn copyErrors(p: &Program, ix: &OwnIndex, f: &Function) -> List<String> ~ {
 };
 
 fn ownFunction(p: &Program, ix: &OwnIndex, original: &Function) -> OwnedFunction ~ {
-    f = fuseCasts(original);
+    f = lowerPeekBoxUnbox(p, ix, fuseCasts(original));
     cx = contextOf(p, ix, f);
     r = Rewrite { next: nextLocal(&cx.function.locals), locals: [], aliases: [], sources: [] };
     blocks = [];
