@@ -16,7 +16,40 @@ import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex, traitResultFrom };
 import elaborate::wire { wireTemplateFacts };
 import elaborate::calls { BoundCallInfo };
-import elaborate::state { isWordTypeName, wordNameOfTy, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundMethodWhere, BoundedParts, ConstEq, ConstInfo, DeclAttr, Defined, EqImplBody, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, TraitSuper, Ty, addTy, argAt, arrayTy, beginTry, builtinValueAt, drainPendingProjs, endTry, expect, fail, findAssocTraitInSuper, findConstTraitInSuper, firstText, fnTy, freshLifetime, freshRegion, freshSize, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noConstInfo, noGeneric, normalizeSize, normalizeTy, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, parseIntCount, projOwnerKey, projTy, protocolName, protocolIs, rParam, rSystem, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeConst, sizeText, traitDeclaresAssoc, traitDeclaresConst, tyAt, tyContainsVar, typeError, typeNameText, typesChanged, undoTry, unify, unifyArg, withTy, wrapTy, zonk, stubTraitParameter, GenericCall, isFloatTypeName, floatNameOfTy, floatTyOfName };
+import elaborate::state { isWordTypeName, wordNameOfTy, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundMethodWhere, BoundedParts, ConstEq, ConstInfo, CtorInfo, DeclAttr, Defined, EqImplBody, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, TraitSuper, Ty, addTy, argAt, arrayTy, beginTry, builtinValueAt, drainPendingProjs, endTry, expect, fail, findAssocTraitInSuper, findConstTraitInSuper, firstText, fnTy, freshLifetime, freshRegion, freshSize, freshVar, genericHasTrailingRegion, indexIn, instanceName, intText, isSize, joinWith, kindOf, nameOf, namedTy, noBoundedParts, noConstInfo, noGeneric, normalizeSize, normalizeTy, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, parseIntCount, patBindKey, projOwnerKey, projTy, protocolName, protocolIs, rParam, rSystem, rawInstanceName, Reference, render, resolve, sameTy, simpleTy, sizeConst, sizeText, substAssocTy, traitDeclaresAssoc, traitDeclaresConst, tyAt, tyContainsVar, typeError, typeNameText, typesChanged, undoTry, unify, unifyArg, withTy, wrapTy, zonk, stubTraitParameter, GenericCall, isFloatTypeName, floatNameOfTy, floatTyOfName };
+
+fn tyContainsRef(st: &St, t: Int, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 10 || x.kind = 11 { return true; };
+    if x.kind <= 3 || x.kind = 7 || x.kind = 12 || x.kind = 13 || x.kind = 14 || x.kind = 16 || x.kind = 19 || x.kind >= 20 { return false; };
+    for a in &x.args {
+        if kindOf(st, a) < 20 && tyContainsRef(st, a, depth - 1) { return true; };
+    };
+    if x.kind = 4 && size(&x.name.bytes) > 0 {
+        tIdx = st.types.lookupIndex(&x.name);
+        if tIdx >= 0 {
+            ctors = st.types.valueRefAt(tIdx);
+            for ciIdx in 0..size(ctors) {
+                cIdx = st.ctors.lookupIndex(&get(*ctors, ciIdx));
+                if cIdx >= 0 {
+                    ci = st.ctors.valueRefAt(cIdx);
+                    for fi in 0..size(&(*ci).types) {
+                        if tyContainsRef(st, get(&(*ci).types, fi), depth - 1) { return true; };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn isGatTypeParamName(s: &String) -> Bool ~ {
+    if size(&s.bytes) = 0 { return false; };
+    b = toInt(get(&s.bytes, 0));
+    return b >= 65 && b <= 90;
+};
 
 fn traitFnOf(st: &St, id: Int) -> AstTraitFn ~ {
     node = nodeIn(&st.nodes, id);
@@ -347,9 +380,6 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
             ttd = isStmt as AstStatement::TraitTypeDef;
             aname = nameText(&st.nodes, ttd.n);
             gparams = namesText(&st.nodes, ttd.ps);
-            if size(&gparams) > 0 {
-                return typeError(st, catStrings(catSStr(catStrS("trait ", clone(name)), "::"), catSStr(clone(aname), ": generic associated types (GATs) are deferred to Phase 8")));
-            };
             if indexIn(&assocNames, &aname) >= 0 {
                 return typeError(st, catStrings(catSStr(catStrS("trait ", clone(name)), " repeats associated type "), clone(aname)));
             };
@@ -479,22 +509,41 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     };
     // Validate any default associated types (checkType + NoRef) and associated type bounds
     for ta in &assocTypes {
+        savedGTS = clone(st.typeScope);
+        savedGSS = clone(st.sizeScope);
+        savedGRS = clone(st.regionScope);
+        for gp in &ta.gatParams {
+            if isRegionParamName(gp) {
+                rb = regionParamBase(gp);
+                if indexIn(&st.regionScope, &rb) < 0 { st.regionScope.push(rb); };
+            } else if isGatTypeParamName(gp) {
+                if indexIn(&st.typeScope, gp) < 0 { st.typeScope.push(clone(gp)); };
+            } else {
+                if indexIn(&st.sizeScope, gp) < 0 { st.sizeScope.push(clone(gp)); };
+            };
+        };
         if ta.hasDefault {
             dc = codecTypeAt(&st.nodes, ta.defaultTyNode);
             st = fromCodec(st, &dc);
             defTy = st.ty;
             st = checkType(st, defTy);
-            if st.status != 0 { return st; };
-            if kindOf(&st, defTy) = 10 || kindOf(&st, defTy) = 11 {
-                return typeError(st, catStrings(catSStr(catStrS("trait ", clone(name)), "::"), catSStr(clone(ta.name), ": borrowed associated types are not supported (NoRef)")));
+            if st.status != 0 { st.typeScope = savedGTS; st.sizeScope = savedGSS; st.regionScope = savedGRS; return st; };
+            if tyContainsRef(&st, defTy, 16) {
+                st = typeError(st, catStrings(catSStr(catStrS("trait ", clone(name)), "::"), catSStr(clone(ta.name), ": borrowed associated types are not supported (NoRef)")));
+                st.typeScope = savedGTS; st.sizeScope = savedGSS; st.regionScope = savedGRS; return st;
             };
         };
         st = boundsOf(st, ta.boundsNode);
-        if st.status != 0 { return st; };
+        if st.status != 0 { st.typeScope = savedGTS; st.sizeScope = savedGSS; st.regionScope = savedGRS; return st; };
         for ab in clone(st.boundsOut) {
+            if ab.p != ta.name {
+                st = typeError(st, catStrings(catSStr(catStrS("trait ", clone(name)), "::"), catSStr(clone(ta.name), ": bounds on generic associated type parameters are not yet supported")));
+                st.typeScope = savedGTS; st.sizeScope = savedGSS; st.regionScope = savedGRS; return st;
+            };
             st = checkBoundTrait(st, &ab, catStrS(" of associated type ", clone(ta.name)), catStrS(" of associated type ", clone(ta.name)), catStrS(" of associated type ", clone(ta.name)));
-            if st.status != 0 { return st; };
+            if st.status != 0 { st.typeScope = savedGTS; st.sizeScope = savedGSS; st.regionScope = savedGRS; return st; };
         };
+        st.typeScope = savedGTS; st.sizeScope = savedGSS; st.regionScope = savedGRS;
     };
     for tc in &assocConsts {
         tcc = codecTypeAt(&st.nodes, tc.tyNode);
@@ -5868,10 +5917,6 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
         itd = tdStmt as AstStatement::ImplTypeDef;
         aname = nameText(&st.nodes, itd.n);
         gparams = namesText(&st.nodes, itd.ps);
-        if size(&gparams) > 0 {
-            st = typeError(st, catStrS("generic associated types (GATs) are deferred to Phase 8: ", clone(aname)));
-            st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
-        };
         if !traitDeclaresAssoc(&st, tname, &aname, 16) {
             st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": trait has no associated type ", clone(aname)))));
             st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
@@ -5885,25 +5930,160 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
             st = typeError(st, catStrings(catStrS("associated type ", clone(aname)), catStrS(" collides with enum variant ", clone(vCand))));
             st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
         };
+        // Find matching trait GAT parameter list to check arity & kind
+        declGParams = [];
+        hasDeclTA = false;
+        for ra in &reqAssocs {
+            if !hasDeclTA && ra.name = aname { declGParams = clone(ra.gatParams); hasDeclTA = true; };
+        };
+        if hasDeclTA && size(&gparams) != size(&declGParams) {
+            st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": associated type ", catStrings(clone(aname), catStrS(" expects ", catStrings(intText(size(&declGParams)), catStrS(" generic parameters, got ", intText(size(&gparams))))))))));
+            st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+        };
+        if hasDeclTA {
+            for gi in 0..size(&gparams) {
+                if gi < size(&declGParams) {
+                    igp = get(&gparams, gi);
+                    tgp = get(&declGParams, gi);
+                    if isRegionParamName(&igp) != isRegionParamName(&tgp) || isGatTypeParamName(&igp) != isGatTypeParamName(&tgp) {
+                        st = typeError(st, catStrings(catStrS("associated type ", clone(aname)), catStrS(": generic parameter ", catStrings(clone(igp), catStrS(" does not match trait parameter kind of ", clone(tgp))))));
+                        st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+                    };
+                };
+            };
+        };
+        savedImplTS = clone(st.typeScope);
+        savedImplSS = clone(st.sizeScope);
+        savedImplRS = clone(st.regionScope);
+        for gp in &gparams {
+            if isRegionParamName(gp) {
+                rb = regionParamBase(gp);
+                if indexIn(&st.regionScope, &rb) < 0 { st.regionScope.push(rb); };
+            } else if isGatTypeParamName(gp) {
+                if indexIn(&st.typeScope, gp) < 0 { st.typeScope.push(clone(gp)); };
+            } else {
+                if indexIn(&st.sizeScope, gp) < 0 { st.sizeScope.push(clone(gp)); };
+            };
+        };
+        let selfTNs: List<String> = [];
+        let selfSNs: List<String> = [];
+        let selfRNs: List<String> = [];
+        let selfLNs: List<String> = [];
+        (selfTNs, selfSNs, selfRNs, selfLNs) = collectParamNamesInTy(&st, selfType, selfTNs, selfSNs, selfRNs, selfLNs);
+        for taArg in traitArgs {
+            (selfTNs, selfSNs, selfRNs, selfLNs) = collectParamNamesInTy(&st, taArg, selfTNs, selfSNs, selfRNs, selfLNs);
+        };
+        let hygGParams: List<String> = [];
+        let expRenNames: List<String> = [];
+        let expRenVals: List<Int> = [];
+        for egi in 0..size(&gparams) {
+            egp = get(&gparams, egi);
+            if isRegionParamName(&egp) {
+                erb = regionParamBase(&egp);
+                if indexIn(&selfTNs, &erb) >= 0 || indexIn(&selfSNs, &erb) >= 0 || indexIn(&selfRNs, &erb) >= 0 {
+                    efreshR = catStrings(catSStr(clone(erb), "$gat"), intText(egi));
+                    if indexIn(&st.regionScope, &efreshR) < 0 { st.regionScope.push(clone(efreshR)); };
+                    st = rParam(st, clone(efreshR));
+                    expRenNames.push(patBindKey(31, &erb));
+                    expRenVals.push(st.ty);
+                    hygGParams.push(catStrS("@", efreshR));
+                } else {
+                    hygGParams.push(clone(egp));
+                };
+            } else if isGatTypeParamName(&egp) {
+                if indexIn(&selfTNs, &egp) >= 0 || indexIn(&selfSNs, &egp) >= 0 || indexIn(&selfRNs, &egp) >= 0 {
+                    efreshT = catStrings(catSStr(clone(egp), "$gat"), intText(egi));
+                    if indexIn(&st.typeScope, &efreshT) < 0 { st.typeScope.push(clone(efreshT)); };
+                    st = addTy(st, Ty { kind: 12, name: clone(efreshT), args: [], n: 0, flag: false, sizes: [], types: [] });
+                    expRenNames.push(patBindKey(12, &egp));
+                    expRenVals.push(st.ty);
+                    hygGParams.push(efreshT);
+                } else {
+                    hygGParams.push(clone(egp));
+                };
+            } else {
+                if indexIn(&selfTNs, &egp) >= 0 || indexIn(&selfSNs, &egp) >= 0 || indexIn(&selfRNs, &egp) >= 0 {
+                    efreshS = catStrings(catSStr(clone(egp), "$gat"), intText(egi));
+                    if indexIn(&st.sizeScope, &efreshS) < 0 { st.sizeScope.push(clone(efreshS)); };
+                    st = addTy(st, Ty { kind: 22, name: clone(efreshS), args: [], n: 0, flag: false, sizes: [], types: [] });
+                    expRenNames.push(patBindKey(22, &egp));
+                    expRenVals.push(st.ty);
+                    hygGParams.push(efreshS);
+                } else {
+                    hygGParams.push(clone(egp));
+                };
+            };
+        };
         rhsC = codecTypeAt(&st.nodes, itd.ty);
         st = fromCodec(st, &rhsC);
+        if size(&expRenNames) > 0 {
+            st = substAssocTy(st, st.ty, &expRenNames, &expRenVals);
+        };
         st = substSelfAs(st, selfName, selfType, st.ty);
         rhsTy = st.ty;
         st = checkType(st, rhsTy);
         if st.status != 0 {
-            st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+            st.typeScope = outerTS; st.sizeScope = outerSS; st.regionScope = savedImplRS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
         };
         st = normalizeTy(st, rhsTy);
         if st.status != 0 {
-            st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+            st.typeScope = outerTS; st.sizeScope = outerSS; st.regionScope = savedImplRS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
         };
         rhsTy = st.ty;
-        if kindOf(&st, rhsTy) = 10 || kindOf(&st, rhsTy) = 11 {
+        st.typeScope = savedImplTS; st.sizeScope = savedImplSS; st.regionScope = savedImplRS;
+        if tyContainsRef(&st, rhsTy, 16) {
             st = typeError(st, catSStr(catStrS("associated type ", clone(aname)), ": borrowed associated types are not supported (NoRef)"));
             st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
         };
+        // Canonicalize impl GAT parameter names to trait's declared names when no impl param collides
+        canRename = hasDeclTA;
+        if canRename {
+            for gi in 0..size(&hygGParams) {
+                if gi < size(&declGParams) {
+                    igp = get(&hygGParams, gi);
+                    tgp = get(&declGParams, gi);
+                    if igp != tgp {
+                        tBase = if isRegionParamName(&tgp) { regionParamBase(&tgp) } else { clone(tgp) };
+                        if indexIn(&selfTNs, &tBase) >= 0 || indexIn(&selfSNs, &tBase) >= 0 || indexIn(&selfRNs, &tBase) >= 0 {
+                            canRename = false;
+                        };
+                    };
+                };
+            };
+        };
+        storedGParams = if canRename { clone(declGParams) } else { clone(hygGParams) };
+        if canRename && size(&hygGParams) > 0 {
+            let renNames: List<String> = [];
+            let renVals: List<Int> = [];
+            for gi in 0..size(&hygGParams) {
+                if gi < size(&declGParams) {
+                    igp = get(&hygGParams, gi);
+                    tgp = get(&declGParams, gi);
+                    if igp != tgp {
+                        if isRegionParamName(&igp) {
+                            st = rParam(st, regionParamBase(&tgp));
+                            igBase = regionParamBase(&igp);
+                            renNames.push(patBindKey(31, &igBase));
+                            renVals.push(st.ty);
+                        } else if isGatTypeParamName(&igp) {
+                            st = addTy(st, Ty { kind: 12, name: clone(tgp), args: [], n: 0, flag: false, sizes: [], types: [] });
+                            renNames.push(patBindKey(12, &igp));
+                            renVals.push(st.ty);
+                        } else {
+                            st = addTy(st, Ty { kind: 22, name: clone(tgp), args: [], n: 0, flag: false, sizes: [], types: [] });
+                            renNames.push(patBindKey(22, &igp));
+                            renVals.push(st.ty);
+                        };
+                    };
+                };
+            };
+            if size(&renNames) > 0 {
+                st = substAssocTy(st, rhsTy, &renNames, &renVals);
+                rhsTy = st.ty;
+            };
+        };
         definedNames.push(clone(aname));
-        definedAssocs.push(ImplAssocType { name: aname, gatParams: [], selfPatTy: selfType, rhsTy: rhsTy, rhsNode: itd.ty });
+        definedAssocs.push(ImplAssocType { name: aname, gatParams: storedGParams, selfPatTy: selfType, rhsTy: rhsTy, rhsNode: itd.ty });
         };
     };
     traitParams = HashMap::lookup(&st.traitParams, tname, []);
@@ -5913,26 +6093,96 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
                 st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(" lacks associated type ", clone(ta.name)))));
                 st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
             };
+            savedDefTS = clone(st.typeScope);
+            savedDefSS = clone(st.sizeScope);
+            savedDefRS = clone(st.regionScope);
+            let defArgTNs: List<String> = [];
+            let defArgSNs: List<String> = [];
+            let defArgRNs: List<String> = [];
+            let defArgLNs: List<String> = [];
+            (defArgTNs, defArgSNs, defArgRNs, defArgLNs) = collectParamNamesInTy(&st, selfType, defArgTNs, defArgSNs, defArgRNs, defArgLNs);
+            for da in traitArgs {
+                (defArgTNs, defArgSNs, defArgRNs, defArgLNs) = collectParamNamesInTy(&st, da, defArgTNs, defArgSNs, defArgRNs, defArgLNs);
+            };
+            let storedDefGParams: List<String> = [];
+            let defRenNames: List<String> = [];
+            let defRenVals: List<Int> = [];
+            for dgi in 0..size(&ta.gatParams) {
+                gp = get(&ta.gatParams, dgi);
+                if isRegionParamName(&gp) {
+                    rb = regionParamBase(&gp);
+                    if indexIn(&st.regionScope, &rb) < 0 { st.regionScope.push(clone(rb)); };
+                    if indexIn(&defArgTNs, &rb) >= 0 || indexIn(&defArgSNs, &rb) >= 0 || indexIn(&defArgRNs, &rb) >= 0 {
+                        freshR = catStrings(catSStr(clone(rb), "$gat"), intText(dgi));
+                        if indexIn(&st.regionScope, &freshR) < 0 { st.regionScope.push(clone(freshR)); };
+                        st = rParam(st, clone(freshR));
+                        defRenNames.push(patBindKey(31, &rb));
+                        defRenVals.push(st.ty);
+                        storedDefGParams.push(catStrS("@", freshR));
+                    } else {
+                        storedDefGParams.push(clone(gp));
+                    };
+                } else if isGatTypeParamName(&gp) {
+                    if indexIn(&st.typeScope, &gp) < 0 { st.typeScope.push(clone(gp)); };
+                    if indexIn(&defArgTNs, &gp) >= 0 || indexIn(&defArgSNs, &gp) >= 0 || indexIn(&defArgRNs, &gp) >= 0 {
+                        freshT = catStrings(catSStr(clone(gp), "$gat"), intText(dgi));
+                        if indexIn(&st.typeScope, &freshT) < 0 { st.typeScope.push(clone(freshT)); };
+                        st = addTy(st, Ty { kind: 12, name: clone(freshT), args: [], n: 0, flag: false, sizes: [], types: [] });
+                        defRenNames.push(patBindKey(12, &gp));
+                        defRenVals.push(st.ty);
+                        storedDefGParams.push(freshT);
+                    } else {
+                        storedDefGParams.push(clone(gp));
+                    };
+                } else {
+                    if indexIn(&st.sizeScope, &gp) < 0 { st.sizeScope.push(clone(gp)); };
+                    if indexIn(&defArgTNs, &gp) >= 0 || indexIn(&defArgSNs, &gp) >= 0 || indexIn(&defArgRNs, &gp) >= 0 {
+                        freshS = catStrings(catSStr(clone(gp), "$gat"), intText(dgi));
+                        if indexIn(&st.sizeScope, &freshS) < 0 { st.sizeScope.push(clone(freshS)); };
+                        st = addTy(st, Ty { kind: 22, name: clone(freshS), args: [], n: 0, flag: false, sizes: [], types: [] });
+                        defRenNames.push(patBindKey(22, &gp));
+                        defRenVals.push(st.ty);
+                        storedDefGParams.push(freshS);
+                    } else {
+                        storedDefGParams.push(clone(gp));
+                    };
+                };
+            };
             dc = codecTypeAt(&st.nodes, ta.defaultTyNode);
             st = fromCodec(st, &dc);
+            if size(&defRenNames) > 0 {
+                st = substAssocTy(st, st.ty, &defRenNames, &defRenVals);
+            };
             st = substSelfAs(st, selfName, selfType, st.ty);
-            st = substTraitArgs(st, &traitParams, traitArgs, st.ty);
+            let unshadowedTPs: List<String> = [];
+            let unshadowedTAs: List<Int> = [];
+            for ti in 0..size(&traitParams) {
+                if ti < size(traitArgs) {
+                    tpNm = get(&traitParams, ti);
+                    if indexIn(&ta.gatParams, &tpNm) < 0 {
+                        unshadowedTPs.push(clone(tpNm));
+                        unshadowedTAs.push(get(traitArgs, ti));
+                    };
+                };
+            };
+            st = substTraitArgs(st, &unshadowedTPs, &unshadowedTAs, st.ty);
             defTy = st.ty;
             st = checkType(st, defTy);
             if st.status != 0 {
-                st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+                st.typeScope = outerTS; st.sizeScope = outerSS; st.regionScope = savedDefRS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
             };
             st = normalizeTy(st, defTy);
             if st.status != 0 {
-                st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+                st.typeScope = outerTS; st.sizeScope = outerSS; st.regionScope = savedDefRS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
             };
             defTy = st.ty;
-            if kindOf(&st, defTy) = 10 || kindOf(&st, defTy) = 11 {
+            st.typeScope = savedDefTS; st.sizeScope = savedDefSS; st.regionScope = savedDefRS;
+            if tyContainsRef(&st, defTy, 16) {
                 st = typeError(st, catSStr(catStrS("default associated type ", clone(ta.name)), ": borrowed associated types are not supported (NoRef)"));
                 st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
             };
             definedNames.push(clone(ta.name));
-            definedAssocs.push(ImplAssocType { name: clone(ta.name), gatParams: [], selfPatTy: selfType, rhsTy: defTy, rhsNode: ta.defaultTyNode });
+            definedAssocs.push(ImplAssocType { name: clone(ta.name), gatParams: storedDefGParams, selfPatTy: selfType, rhsTy: defTy, rhsNode: ta.defaultTyNode });
         };
     };
     if size(&definedAssocs) > 0 {
@@ -6065,23 +6315,25 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
             if rhsFound >= 0 {
                 rhsKind = kindOf(&st, rhsFound);
                 for tb in &tBounds {
-                    if rhsKind != 12 && rhsKind != 18 {
-                        bLabel = catStrings(catSStr(clone(tname), "::"), clone(ta.name));
-                        let emptyS: List<String> = [];
-                        let emptyI: List<Int> = [];
-                        st = checkBound(st, &bLabel, &emptyS, &emptyI, &emptyS, &emptyI, tb, rhsFound);
-                        if st.status != 0 {
-                            st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
-                        };
-                    } else {
-                        rhsKey = projOwnerKey(&st, rhsFound);
-                        coveredB = false;
-                        for ib in bounds {
-                            if ib.p = rhsKey && ib.n = tb.n { coveredB = true; };
-                        };
-                        if !coveredB {
-                            st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": associated type ", catStrings(clone(ta.name), catStrS(" must satisfy ", clone(tb.n)))))));
-                            st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+                    if tb.p = ta.name {
+                        if rhsKind != 12 && rhsKind != 18 {
+                            bLabel = catStrings(catSStr(clone(tname), "::"), clone(ta.name));
+                            let emptyS: List<String> = [];
+                            let emptyI: List<Int> = [];
+                            st = checkBound(st, &bLabel, &emptyS, &emptyI, &emptyS, &emptyI, tb, rhsFound);
+                            if st.status != 0 {
+                                st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+                            };
+                        } else {
+                            rhsKey = projOwnerKey(&st, rhsFound);
+                            coveredB = false;
+                            for ib in bounds {
+                                if ib.p = rhsKey && ib.n = tb.n { coveredB = true; };
+                            };
+                            if !coveredB {
+                                st = typeError(st, catStrings(catSStr(catStrS("impl ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": associated type ", catStrings(clone(ta.name), catStrS(" must satisfy ", clone(tb.n)))))));
+                                st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
+                            };
                         };
                     };
                 };
