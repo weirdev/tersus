@@ -181,3 +181,278 @@ d3 = rawLeafStore(flag.rawAddr(), 42);
 return cnt.load(Ordering::SeqCst) * 100 + flag.load(Ordering::SeqCst) + d1 + d2 + d3;
 
 END
+CASE std::sync / Arc<Mutex<Int>> and Arc<Mutex<List<Int>>> concurrent &self withLock/set/replace/tryWithLock (busy & free)
+KIND run-eq
+EXPECT 4
+405
+
+SOURCE 1731
+import std::arc { Arc };
+import std::sync::locks { Mutex, unlockMutex };
+import std::thread { Thread };
+
+fn bumpOnce(m: &Mutex<Int>) -> Int ~ {
+    return m.withLock(fn(v: &mut Int) -> Int { *v = *v + 1; return *v; });
+};
+
+fn bump100(m: Arc<Mutex<Int>>) -> Int ~ {
+    i = 0;
+    while i < 100 [{ affirm i >= 0; affirm i <= 100; }] shrinks 100 - i {
+        d = bumpOnce(&*m);
+        i = i + 1;
+    };
+    return 1;
+};
+
+fn pushThree(lm: Arc<Mutex<List<Int>>>) -> Int ~ {
+    return (*lm).withLock(fn(xs: &mut List<Int>) -> Int { xs.push(3); return size(xs); });
+};
+
+m = Arc::new(Mutex::new(0));
+m1 = m.clone(); m2 = m.clone(); m3 = m.clone(); m4 = m.clone();
+t1 = Thread::spawn(move fn() -> Int ~ { return bump100(m1); });
+t2 = Thread::spawn(move fn() -> Int ~ { return bump100(m2); });
+t3 = Thread::spawn(move fn() -> Int ~ { return bump100(m3); });
+t4 = Thread::spawn(move fn() -> Int ~ { return bump100(m4); });
+r1 = t1.join(); r2 = t2.join(); r3 = t3.join(); r4 = t4.join();
+total = (*m).get();
+prev = (*m).replace(999);
+if prev != 400 || (*m).get() != 999 { return 0 - 1; };
+
+// Test tryWithLock busy path while rawLock is held
+tok = (*m).rawLock();
+busyRes = (*m).tryWithLock(0 - 77, fn(v: &mut Int) -> Int => *v);
+du = unlockMutex(tok);
+if busyRes != 0 - 77 { return 0 - 2; };
+
+// Non-Copy List<Int>: withLock + set (drops old List<Int> outside lock) + tryWithLock free path
+lm = Arc::new(Mutex::new([1, 2]));
+lm2 = lm.clone();
+tl = Thread::spawn(move fn() -> Int ~ => pushThree(lm2));
+rl = tl.join();
+if rl != 3 { return 0 - 3; };
+ds = (*lm).set([10, 20, 30, 40]);
+lenNow = (*lm).tryWithLock(0 - 1, fn(xs: &mut List<Int>) -> Int { xs.push(50); return size(xs); });
+if lenNow != 5 { return 0 - 4; };
+return total + lenNow;
+
+END
+CASE std::sync / Arc<RwLock<T>> multi-reader concurrency, &self withWrite, tryWithRead/Write busy paths, non-Copy intoInner
+KIND run-eq
+EXPECT 4
+145
+
+SOURCE 1744
+import std::arc { Arc };
+import std::sync::locks { RwLock, unlockRead, unlockWrite };
+import std::thread { Thread };
+
+fn readSum(rw: Arc<RwLock<Int>>) -> Int ~ {
+    return (*rw).withRead(fn(v: &Int) -> Int => *v);
+};
+
+rw = Arc::new(RwLock::new(10));
+rw1 = rw.clone(); rw2 = rw.clone(); rw3 = rw.clone(); rw4 = rw.clone(); rw5 = rw.clone();
+
+tw1 = Thread::spawn(move fn() -> Int ~ => (*rw1).withWrite(fn(v: &mut Int) -> Int { *v = *v + 16; return *v; }));
+tw2 = Thread::spawn(move fn() -> Int ~ => (*rw2).withWrite(fn(v: &mut Int) -> Int { *v = *v + 16; return *v; }));
+tr1 = Thread::spawn(move fn() -> Int ~ { return readSum(rw3); });
+tr2 = Thread::spawn(move fn() -> Int ~ { return readSum(rw4); });
+tr3 = Thread::spawn(move fn() -> Int ~ { return readSum(rw5); });
+
+a = tw1.join(); b = tw2.join();
+c1 = tr1.join(); c2 = tr2.join(); c3 = tr3.join();
+if c1 < 10 || c1 > 42 || c2 < 10 || c2 > 42 || c3 < 10 || c3 > 42 { return 0 - 1; };
+
+// Test busy paths for tryWithRead (while write-locked) and tryWithWrite (while read-locked)
+wt = (*rw).rawWriteLock();
+rb = (*rw).tryWithRead(0 - 11, fn(v: &Int) -> Int => *v);
+dw = unlockWrite(wt);
+if rb != 0 - 11 { return 0 - 2; };
+
+rt = (*rw).rawReadLock();
+wb = (*rw).tryWithWrite(0 - 22, fn(v: &mut Int) -> Int => *v);
+// Concurrent reader while another reader holds lock succeeds
+rf = (*rw).tryWithRead(0 - 33, fn(v: &Int) -> Int => *v);
+dr = unlockRead(rt);
+if wb != 0 - 22 || rf != 42 { return 0 - 3; };
+
+after = (*rw).tryWithWrite(0 - 1, fn(v: &mut Int) -> Int { *v = *v + 100; return *v; });
+
+// Non-Copy RwLock<List<Int>> intoInner
+rl = RwLock::new([7, 8]);
+dl = rl.withWrite(fn(xs: &mut List<Int>) -> Int { xs.push(9); return size(xs); });
+inner = rl.intoInner();
+return after + size(&inner);
+
+END
+CASE std::sync / CondVar::waitWhile wakes when another thread updates Mutex via &self and signals
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 465
+import std::arc { Arc };
+import std::sync::locks { Mutex, CondVar, unlockMutex };
+import std::thread { Thread };
+
+m = Arc::new(Mutex::new(0));
+cv = Arc::new(CondVar::new());
+m2 = m.clone();
+cv2 = cv.clone();
+
+t = Thread::spawn(move fn() -> Int ~ {
+    d1 = (*m2).set(42);
+    d2 = (*cv2).notifyOne();
+    return 1;
+});
+
+tok = (*m).rawLock();
+tok2 = (*cv).waitWhile(&*m, tok, fn(v: &Int) -> Bool => *v = 0);
+du = unlockMutex(tok2);
+rj = t.join();
+return (*m).get();
+
+END
+CASE std::sync / Arc<OnceCell<T>> contended getOrInit vs set, empty getCloned, and non-Copy intoInner
+KIND run-eq
+EXPECT 5
+1080
+
+SOURCE 1882
+import std::arc { Arc };
+import std::atomic { AtomicInt, Ordering };
+import std::sync::locks { OnceCell, OnceValue };
+import std::thread { Thread };
+
+fn initWorker(oc: Arc<OnceCell<Int>>, runs: Arc<AtomicInt>) -> Int ~ {
+    return (*oc).getOrInit(
+        move fn() -> Int {
+            d = (*runs).fetchAdd(1, Ordering::SeqCst);
+            return 77;
+        },
+        fn(v: &Int) -> Int => *v
+    );
+};
+
+fn setWorker(oc: Arc<OnceCell<Int>>, runs: Arc<AtomicInt>) -> Int {
+    if (*oc).set(77) {
+        d = (*runs).fetchAdd(1, Ordering::SeqCst);
+        return 1;
+    };
+    return 0;
+};
+
+let emptyOc: OnceCell<Int> = OnceCell::new();
+if !(emptyOc.getCloned() is OnceValue::Empty) { return 0 - 1; };
+if !(emptyOc.intoInner() is OnceValue::Empty) { return 0 - 2; };
+
+let oc0: OnceCell<Int> = OnceCell::new();
+oc = Arc::new(oc0);
+runs = Arc::new(AtomicInt::new(0));
+oc1 = oc.clone(); r1c = runs.clone();
+oc2 = oc.clone(); r2c = runs.clone();
+oc3 = oc.clone(); r3c = runs.clone();
+oc4 = oc.clone(); r4c = runs.clone();
+
+t1 = Thread::spawn(move fn() -> Int ~ => initWorker(oc1, r1c));
+t2 = Thread::spawn(move fn() -> Int ~ => initWorker(oc2, r2c));
+t3 = Thread::spawn(move fn() -> Int ~ => initWorker(oc3, r3c));
+t4 = Thread::spawn(move fn() -> Int => setWorker(oc4, r4c));
+
+v1 = t1.join(); v2 = t2.join(); v3 = t3.join(); s4 = t4.join();
+if v1 != 77 || v2 != 77 || v3 != 77 { return 0 - 3; };
+if (*oc).set(99) { return 0 - 4; };
+cl = (*oc).getCloned();
+if !(cl is OnceValue::Value) || (cl as OnceValue::Value).value != 77 { return 0 - 5; };
+initRuns = (*runs).load(Ordering::SeqCst);
+
+// Non-Copy OnceCell<List<Int>> set + intoInner
+let loc: OnceCell<List<Int>> = OnceCell::new();
+ok = loc.set([1, 2, 3]);
+if !ok { return 0 - 6; };
+ov = loc.intoInner();
+if !(ov is OnceValue::Value) { return 0 - 7; };
+xs = (ov as OnceValue::Value).value;
+return initRuns * 1000 + v1 + size(&xs);
+
+END
+CASE std::sync / @sharesInner rejects RwLock<Cell<Int>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 240
+import std::cell { Cell };
+import std::sync::locks { RwLock };
+import std::thread { Thread };
+
+rw = RwLock::new(Cell::new(1));
+t = Thread::spawn(move fn() -> Int ~ => rw.withRead(fn(c: &Cell<Int>) -> Int => c.replace(2)));
+return t.join();
+
+END
+CASE std::sync / @sharesInner rejects Arc<RwLock<Cell<Int>>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 297
+import std::arc { Arc };
+import std::cell { Cell };
+import std::sync::locks { RwLock };
+import std::thread { Thread };
+
+rw = Arc::new(RwLock::new(Cell::new(1)));
+rw2 = rw.clone();
+t = Thread::spawn(move fn() -> Int ~ => (*rw2).withRead(fn(c: &Cell<Int>) -> Int => c.replace(2)));
+return t.join();
+
+END
+CASE std::sync / @sharesInner rejects OnceCell<RefCell<Int>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 296
+import std::cell { RefCell };
+import std::sync::locks { OnceCell };
+import std::thread { Thread };
+
+oc = OnceCell::new();
+ok = oc.set(RefCell::new(5));
+t = Thread::spawn(move fn() -> Int => oc.withRef(0, fn(rc: &RefCell<Int>) -> Int => rc.withBorrow(fn(n: &Int) -> Int => *n)));
+return t.join();
+
+END
+CASE std::sync / @sharesInner rejects Arc<OnceCell<RefCell<Int>>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 395
+import std::arc { Arc };
+import std::cell { RefCell };
+import std::sync::locks { OnceCell };
+import std::thread { Thread };
+
+let oc0: OnceCell<RefCell<Int>> = OnceCell::new();
+oc = Arc::new(oc0);
+ok = (*oc).set(RefCell::new(5));
+oc2 = oc.clone();
+t = Thread::spawn(move fn() -> Int => (*oc2).withRef(0, fn(rc: &RefCell<Int>) -> Int => rc.withBorrow(fn(n: &Int) -> Int => *n)));
+return t.join();
+
+END
+CASE std::sync / @notSend rejects Arc<Mutex<Rc<Int>>> across Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 280
+import std::arc { Arc };
+import std::rc { Rc };
+import std::sync::locks { Mutex };
+import std::thread { Thread };
+
+m = Arc::new(Mutex::new(Rc::new(5)));
+m2 = m.clone();
+t = Thread::spawn(move fn() -> Int ~ => (*m2).withLock(fn(r: &mut Rc<Int>) -> Int => *(*r)));
+return t.join();
+
+END
