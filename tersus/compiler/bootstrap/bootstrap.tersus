@@ -1,13 +1,14 @@
 import std::sys::linux { nrFork, oRdonly, sysClose, sysExit, sysGetPid, sysOpenAt };
 import std::async::combinators { join2 };
-import compiler::elf { AuditResult, auditElfFd, auditElfPathAsync };
+import std::os::linux { Memfd, SealedMemfd };
+import compiler::elf { AuditResult, auditElfSealedMemfd, auditElfPathAsync };
 import compiler::os {
-    ExecOut, MaybeString, ReadBytes, createMemfd, dirName, ensureDir, ensureDirAsync,
+    ExecOut, MaybeString, ReadBytes, dirName, ensureDir, ensureDirAsync,
     execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured,
     getEnv, getExePath, isFile, isFileAsync, joinPath, monotonicMs, readFdAll,
     readFileAllAsync, renamePath, renamePathAsync, quiesceIoPoolBeforeFork,
-    sealMemfd, seekStart, sha256String, splitLines, strSlice, stringToMemfd,
-    trimAscii, unlinkPath, unlinkPathAsync, waitPidExit, writeFdString,
+    sha256String, splitLines, strSlice, stringToMemfd,
+    trimAscii, unlinkPath, unlinkPathAsync, waitPidExit,
     writeFileAtomicAsync, writeFileMode, writeFileModeAsync
 };
 
@@ -611,19 +612,16 @@ async fn buildAndRunIr(tc: Toolchain, ir: String, progArgs: List<String>, hosted
     rd = await readFileAllAsync(clone(exePath));
     d1 = await unlinkPathAsync(exePath);
     if !rd.ok { return statusErr("could not read built executable for sealed run"); };
-    mfd = createMemfd("tersus-run", true);
-    if mfd < 0 { return statusErr("kernel refused sealable memfd for run"); };
-    if !writeFdString(mfd, &rd.value) || !seekStart(mfd) || !sealMemfd(mfd) {
-        d2 = sysClose(mfd);
-        return statusErr("could not stage or seal executable memfd");
-    };
-    aud = auditElfFd(mfd);
+    mfdR = Memfd::fromString("tersus-run", &rd.value, true);
+    if mfdR is Result::Err { return statusErr("kernel refused sealable memfd for run"); };
+    sealedR = mfdR.unwrap().sealImmutable();
+    if sealedR is Result::Err { return statusErr("could not stage or seal executable memfd"); };
+    sealed = sealedR.unwrap();
+    aud = auditElfSealedMemfd(&sealed);
     if !aud.ok {
-        d3 = sysClose(mfd);
         return statusErr("sealed run audit failed: ".concat(&aud.error));
     };
-    rc = execSealedFd(mfd, "tersus-prog", &progArgs);
-    d4 = sysClose(mfd);
+    rc = execSealedFd(sealed.asRawFd(), "tersus-prog", &progArgs);
     if rc < 0 { return statusErr("could not execute sealed binary"); };
     return statusOk(String::fromInt(rc));
 };
@@ -653,24 +651,23 @@ async fn buildAndRunIrCaptured(tc: Toolchain, ir: String, progArgs: List<String>
         if inFd >= 0 { dC = sysClose(inFd); };
         return ExecOut { stderr: "could not read built executable", ..bad };
     };
-    mfd = createMemfd("tersus-trun", true);
-    if mfd < 0 {
+    mfdR = Memfd::fromString("tersus-trun", &rd.value, true);
+    if mfdR is Result::Err {
         if inFd >= 0 { dC = sysClose(inFd); };
         return ExecOut { stderr: "kernel refused sealable memfd", ..bad };
     };
-    if !writeFdString(mfd, &rd.value) || !seekStart(mfd) || !sealMemfd(mfd) {
-        d2 = sysClose(mfd);
+    sealedR = mfdR.unwrap().sealImmutable();
+    if sealedR is Result::Err {
         if inFd >= 0 { dC = sysClose(inFd); };
         return ExecOut { stderr: "could not stage or seal executable memfd", ..bad };
     };
-    aud = auditElfFd(mfd);
+    sealed = sealedR.unwrap();
+    aud = auditElfSealedMemfd(&sealed);
     if !aud.ok {
-        d3 = sysClose(mfd);
         if inFd >= 0 { dC = sysClose(inFd); };
         return ExecOut { stderr: "sealed run audit failed: ".concat(&aud.error), ..bad };
     };
-    res = execSealedFdCaptured(mfd, "tersus-prog", &progArgs, inFd, &workDir);
-    d4 = sysClose(mfd);
+    res = execSealedFdCaptured(sealed.asRawFd(), "tersus-prog", &progArgs, inFd, &workDir);
     if inFd >= 0 { dC = sysClose(inFd); };
     return res;
 };

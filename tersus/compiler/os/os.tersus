@@ -3,13 +3,14 @@ import std::sys::console { rtFlushStdout, rtFlushStderr };
 import std::sys::io { slotEnvp };
 import std::sys::mem { rtLoadWord };
 import std::sys::exit { rtShutdownDefaultIoPool };
-import std::sys::linux { errIntr, nrExecve, nrFork, nrWait4, oRdonly, pageAlloc, pageFree, sysClose, sysExit, sysGetPid, sysOpenAt, sysRead, sysWrite, sysWriteAll };
+import std::sys::linux { errIntr, nrExecve, nrFork, nrWait4, oRdonly, pageAlloc, pageFree, rlimitStack, sysClose, sysExit, sysGetPid, sysOpenAt, sysPrlimit64, sysRead, sysWrite, sysWriteAll };
 import std::sys::sha256 { Sha256State, sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
-import std::io::io { IoErrorKind, Read, writeStr };
+import std::io::io { IoErrorKind, Read, SeekFrom, readAll, writeStr };
 import std::fs::fs;
 import std::fs::fs { FileType, Metadata, OpenOptions };
 import std::env { var, currentDir, currentExe };
 import std::time { Instant };
+import std::os::linux { Memfd };
 
 struct MaybeString { pub ok: Bool, pub value: String };
 impl Clone for MaybeString { };
@@ -33,21 +34,13 @@ fn nrDup2() -> Int [{ }] [{ }] { return 33; };
 fn nrFcntl() -> Int [{ }] [{ }] { return 72; };
 fn nrChdir() -> Int [{ }] [{ }] { return 80; };
 fn nrPipe2() -> Int [{ }] [{ }] { return 293; };
-fn nrPrlimit64() -> Int [{ }] [{ }] { return 302; };
-fn nrMemfdCreate() -> Int [{ }] [{ }] { return 319; };
 fn nrExecveat() -> Int [{ }] [{ }] { return 322; };
 
 fn oCloexec() -> Int [{ }] [{ }] { return 524288; };
 fn oNonblock() -> Int [{ }] [{ }] { return 2048; };
 fn fGetfl() -> Int [{ }] [{ }] { return 3; };
 fn fSetfl() -> Int [{ }] [{ }] { return 4; };
-fn fAddSeals() -> Int [{ }] [{ }] { return 1033; };
-fn fGetSeals() -> Int [{ }] [{ }] { return 1034; };
-fn allSeals() -> Int [{ }] [{ }] { return 15; };
-fn mfdCloexec() -> Int [{ }] [{ }] { return 1; };
-fn mfdSealable() -> Int [{ }] [{ }] { return 3; };
 fn atEmptyPath() -> Int [{ }] [{ }] { return 4096; };
-fn rlimitStack() -> Int [{ }] [{ }] { return 3; };
 fn errAgain() -> Int [{ }] [{ }] { return 0 - 11; };
 
 fn copyStrToBuf(s: &String, dest: Int, cap: Int) -> Int [{ affirm cap > 0; }] [{ affirm return >= 0 - 1; affirm return < cap; }] ~ {
@@ -375,28 +368,6 @@ fn readFileAll(path: &String) -> ReadBytes ~ {
     return ReadBytes { ok: true, value: (r as Result::Ok).value };
 };
 
-fn writeFdString(fd: Int, data: &String) -> Bool ~ {
-    n = size(&data.bytes);
-    if n = 0 { return true; };
-    buf = pageAlloc(65536);
-    if buf = 0 { return false; };
-    off = 0;
-    ok = true;
-    while off < n && ok [{ affirm off >= 0; affirm off <= n; }] ~ {
-        rem = n - off;
-        chunk = if rem > 65536 { 65536 } else { rem };
-        if chunk > 0 && off + chunk <= size(&data.bytes) && off + chunk <= n {
-            d = copySliceToBuf(&data.bytes, off, chunk, buf);
-            if sysWriteAll(fd, buf, chunk) != 0 { ok = false; };
-            off = off + chunk;
-        } else {
-            ok = false;
-        };
-    };
-    d1 = pageFree(buf, 65536);
-    return ok;
-};
-
 fn writeFileMode(path: &String, data: &String, mode: Int) -> Bool ~ {
     opts = OpenOptions::new().write(true).create(true).truncate(true).mode(mode);
     fr = opts.open(path);
@@ -481,33 +452,19 @@ fn sha256FileStd(path: &String) -> MaybeString ~ {
 };
 
 fn createMemfd(name: &String, sealable: Bool) -> Int ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return 0 - 1; };
-    k = copyStrToBuf(name, buf, 256);
-    if k <= 0 { d0 = pageFree(buf, 4096); return 0 - 1; };
-    flags = if sealable { mfdSealable() } else { mfdCloexec() };
-    fd = intrinsic::syscall2(nrMemfdCreate(), buf, flags);
-    d1 = pageFree(buf, 4096);
-    return fd;
+    mr = Memfd::create(name, sealable);
+    if mr is Result::Err { return 0 - 1; };
+    return mr.unwrap().intoRawFd();
 };
 
 fn seekStart(fd: Int) -> Bool ~ {
     return intrinsic::syscall3(nrLseek(), fd, 0, 0) = 0;
 };
 
-fn sealMemfd(fd: Int) -> Bool ~ {
-    if intrinsic::syscall3(nrFcntl(), fd, fAddSeals(), allSeals()) != 0 { return false; };
-    return intrinsic::syscall3(nrFcntl(), fd, fGetSeals(), 0) = allSeals();
-};
-
 fn stringToMemfd(name: &String, data: &String) -> Int ~ {
-    fd = createMemfd(name, false);
-    if fd < 0 { return 0 - 1; };
-    if !writeFdString(fd, data) || !seekStart(fd) {
-        d = sysClose(fd);
-        return 0 - 1;
-    };
-    return fd;
+    mr = Memfd::fromString(name, data, false);
+    if mr is Result::Err { return 0 - 1; };
+    return mr.unwrap().intoRawFd();
 };
 
 fn waitStatusCode(statusWord: Int) -> Int ~ {
@@ -536,14 +493,13 @@ fn waitPidExit(pid: Int) -> Int ~ {
 };
 
 fn raiseStackInChild(scratch: Int) -> Int ~ {
-    // struct rlimit { rlim_cur, rlim_max } = { -1, -1 } (RLIM64_INFINITY)
-    // First query current hard limit, then raise soft to hard (or infinity if allowed)
-    rc0 = intrinsic::syscall4(nrPrlimit64(), 0, rlimitStack(), 0, scratch);
+    // Async-signal-safe between fork() and execve(): query hard limit and raise soft to hard.
+    rc0 = sysPrlimit64(0, rlimitStack(), 0, scratch);
     if rc0 = 0 {
         hard = intrinsic::rawLoadInt(scratch + 8);
         d0 = intrinsic::rawStoreInt(scratch, hard);
         d1 = intrinsic::rawStoreInt(scratch + 8, hard);
-        return intrinsic::syscall4(nrPrlimit64(), 0, rlimitStack(), scratch, 0);
+        return sysPrlimit64(0, rlimitStack(), scratch, 0);
     };
     return 0 - 1;
 };
@@ -573,15 +529,19 @@ fn execMemfdInDir(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool
     bad = ExecOut { ok: false, code: 0 - 1, stdout: "", stderr: "" };
     dFl = rtFlushStdout();
     dFe = rtFlushStderr();
-    outFd = createMemfd("t-out", false);
-    if outFd < 0 { return bad; };
-    errFd = createMemfd("t-err", false);
-    if errFd < 0 { d0 = sysClose(outFd); return bad; };
+    outR = Memfd::create("t-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("t-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    outFd = outM.asRawFd();
+    errFd = errM.asRawFd();
 
     argMem = pageAlloc(65536);
-    if argMem = 0 { d1 = sysClose(outFd); d2 = sysClose(errFd); return bad; };
+    if argMem = 0 { return bad; };
     if buildArgvBlock(exe, args, argMem, 57344) != 0 {
-        d3 = pageFree(argMem, 65536); d4 = sysClose(outFd); d5 = sysClose(errFd);
+        d3 = pageFree(argMem, 65536);
         return bad;
     };
     hasCwd = size(&workDir.bytes) > 0;
@@ -594,7 +554,7 @@ fn execMemfdInDir(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool
     envpVal = rtLoadWord(slotEnvp());
     pid = intrinsic::syscall0(nrFork());
     if pid < 0 {
-        d6 = pageFree(argMem, 65536); d7 = sysClose(outFd); d8 = sysClose(errFd);
+        d6 = pageFree(argMem, 65536);
         return bad;
     };
     if pid = 0 {
@@ -617,16 +577,17 @@ fn execMemfdInDir(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool
     };
     code = waitPidExit(pid);
     dFree = pageFree(argMem, 65536);
-    if !seekStart(outFd) || !seekStart(errFd) {
-        dC1 = sysClose(outFd); dC2 = sysClose(errFd);
+    outLenR = outM.len();
+    errLenR = errM.len();
+    if (outLenR is Result::Err) || (errLenR is Result::Err) { return bad; };
+    if (outLenR as Result::Ok).value > 134217728 || (errLenR as Result::Ok).value > 16777216 { return bad; };
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
         return bad;
     };
-    outRead = readFdAll(outFd, 134217728);
-    errRead = readFdAll(errFd, 16777216);
-    dC3 = sysClose(outFd);
-    dC4 = sysClose(errFd);
-    if !outRead.ok || !errRead.ok || code < 0 { return bad; };
-    return ExecOut { ok: true, code: code, stdout: outRead.value, stderr: errRead.value };
+    outRead = readAll(&mut outM, 134217728);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) || code < 0 { return bad; };
+    return ExecOut { ok: true, code: code, stdout: String::fromBytes((outRead as Result::Ok).value), stderr: String::fromBytes((errRead as Result::Ok).value) };
 };
 
 // One-shot execution with memfd stdin/stdout/stderr: zero temp files, zero pipe deadlocks.
@@ -704,14 +665,18 @@ fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, inFd
     bad = ExecOut { ok: false, code: 0 - 1, stdout: "", stderr: "" };
     dFl = rtFlushStdout();
     dFe = rtFlushStderr();
-    outFd = createMemfd("t-cap-out", false);
-    if outFd < 0 { return bad; };
-    errFd = createMemfd("t-cap-err", false);
-    if errFd < 0 { d0 = sysClose(outFd); return bad; };
+    outR = Memfd::create("t-cap-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("t-cap-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    outFd = outM.asRawFd();
+    errFd = errM.asRawFd();
     argMem = pageAlloc(65536);
-    if argMem = 0 { d1 = sysClose(outFd); d2 = sysClose(errFd); return bad; };
+    if argMem = 0 { return bad; };
     if buildArgvBlock(progName, args, argMem, 57344) != 0 {
-        d3 = pageFree(argMem, 65536); d4 = sysClose(outFd); d5 = sysClose(errFd);
+        d3 = pageFree(argMem, 65536);
         return bad;
     };
     hasCwd = size(&workDir.bytes) > 0;
@@ -725,7 +690,7 @@ fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, inFd
     envpVal = rtLoadWord(slotEnvp());
     pid = intrinsic::syscall0(nrFork());
     if pid < 0 {
-        d6 = pageFree(argMem, 65536); d7 = sysClose(outFd); d8 = sysClose(errFd);
+        d6 = pageFree(argMem, 65536);
         return bad;
     };
     if pid = 0 {
@@ -745,16 +710,17 @@ fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, inFd
     };
     code = waitPidExit(pid);
     dFree = pageFree(argMem, 65536);
-    if !seekStart(outFd) || !seekStart(errFd) {
-        dC1 = sysClose(outFd); dC2 = sysClose(errFd);
+    outLenR = outM.len();
+    errLenR = errM.len();
+    if (outLenR is Result::Err) || (errLenR is Result::Err) { return bad; };
+    if (outLenR as Result::Ok).value > 67108864 || (errLenR as Result::Ok).value > 16777216 { return bad; };
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
         return bad;
     };
-    outRead = readFdAll(outFd, 67108864);
-    errRead = readFdAll(errFd, 16777216);
-    dC3 = sysClose(outFd);
-    dC4 = sysClose(errFd);
-    if !outRead.ok || !errRead.ok || code < 0 { return bad; };
-    return ExecOut { ok: true, code: code, stdout: outRead.value, stderr: errRead.value };
+    outRead = readAll(&mut outM, 67108864);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) || code < 0 { return bad; };
+    return ExecOut { ok: true, code: code, stdout: String::fromBytes((outRead as Result::Ok).value), stderr: String::fromBytes((errRead as Result::Ok).value) };
 };
 
 fn removeTree(path: &String, depth: Int) -> Bool ~ {
