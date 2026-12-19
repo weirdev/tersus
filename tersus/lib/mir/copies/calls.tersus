@@ -11,6 +11,7 @@ import mir::instances::names { instanceNameAt };
 enum CopyTarget {
     Named { name: String, extras: List<List<Token>> },
     InlineCopy,
+    TupleClone,
     InlineEq,
     InlineBuiltin { builtinName: String, op: String }
 };
@@ -571,13 +572,51 @@ fn cloneTarget(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Stri
     return traitClone(program, cx, constants, caller, ty, args, dest);
 };
 
+fn tupleElementwiseClone(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>) -> CopyCall ~ {
+    k = integerAt(ty, 1).unwrapOr(0 - 1);
+    if k < 0 { return callError("internal compiler error: malformed tuple type in Clone"); };
+    allNeeds = [];
+    allDispatch = [];
+    let noArgs: List<List<Token>> = [];
+    at = 2;
+    i = 0;
+    while i < k [{ affirm i >= 0; }] shrinks k - i {
+        if at >= size(ty) { return callError("internal compiler error: malformed tuple type in Clone"); };
+        end = typeEnd(ty, at);
+        elem = sliceTokens(ty, at, end);
+        sub = cloneTarget(program, cx, constants, caller, &elem, &noArgs, Option::None);
+        if sub.error != "" { return sub; };
+        for nd in &sub.needs { allNeeds.push(clone(nd)); };
+        for dp in &sub.dispatch { allDispatch.push(clone(dp)); };
+        at = end;
+        i = i + 1;
+    };
+    return CopyCall { target: CopyTarget::TupleClone, error: "", needs: allNeeds, dispatch: allDispatch };
+};
+
 fn traitClone(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    destIsNonRef = false;
+    if dest is Option::Some {
+        destTy = localType(caller, String::fromInt((dest as Option::Some).value));
+        if !isReference(&destTy) { destIsNonRef = true; };
+    };
+    if inlineClone(ty) && !(wordIs(ty, 0, "ref") && destIsNonRef) {
+        return resolved(CopyTarget::InlineCopy);
+    };
     base = unref(ty);
-    if wordIs(&base, 0, "tuple") { return resolved(CopyTarget::InlineCopy); };
     if inlineClone(&base) { return resolved(CopyTarget::InlineCopy); };
     callee = checkedClone(program, &base);
     provider = copyProvider(program, "Clone");
     if wordIs(&base, 0, "array") && provider != "" { callee = "<Array as ".concat(&provider).concat(">::clone"); };
+    if wordIs(&base, 0, "tuple") && provider != "" {
+        k = integerAt(&base, 1).unwrapOr(0 - 1);
+        if k >= 0 && k <= 4 {
+            tOwner = tupleOwnerKey(k);
+            callee = "<".concat(&tOwner).concat(" as ").concat(&provider).concat(">::clone");
+        } else {
+            return tupleElementwiseClone(program, cx, constants, caller, &base);
+        };
+    };
     if callee != "" && instanceAtIndexed(program, &cx.instances, &callee) is Option::Some { return target(program, cx, constants, caller, &callee, args, dest); };
     if callee != "" && functionIndex(program, &callee) >= 0 {
         return callingCheck(program, cx, constants, caller, Option::Some { value: clone(*ty) }, &callee, args, dest);
