@@ -1,14 +1,15 @@
+import std::io { Write, writeAll };
 import data::codec::codec { Token };
 import data::reader::reader { tokenizeMir };
 import data::intrinsics::intrinsics { isGhostIntrinsic, mirIntrinsicFromWord };
 import data::meta::meta { FnKind, FnMeta, defaultFnMeta, fnMetaAt, fnMetaTokens };
-import data::defs::defs { DefEntry, defRecordAt, printDefs, defTypeIndexMap, defFnIndexMap, defIsTraitStub };
+import data::defs::defs { DefEntry, defRecordAt, pushDefs, defTypeIndexMap, defFnIndexMap, defIsTraitStub };
 import mir::erase::erase { eraseDecls, plainProgram, plainType, typeText };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::records { EnvEntry, envEnd, envEntries, envStart, envTokens, keyOrder, orderEntries };
-import mir::full::tokens { argEnd, intToken, integerAt, intsEnd, namesEnd, numberAt, quotedAt, sizeEnd, textAt, tokenLine, typeEnd, word, wordIs };
-import mir::full::write { FullOutput, emitFull, outputFull, sortFunctions, sortRecords };
+import mir::full::tokens { argEnd, intToken, integerAt, intsEnd, namesEnd, numberAt, pushTokenLine, quotedAt, sizeEnd, textAt, tokenLine, typeEnd, word, wordIs };
+import mir::full::write { FullOutput, outputFull, sortFunctions, sortRecords };
 import mir::instances::complete { completeInstances };
 import mir::ownership::mono { checkedMeta, ownershipRows };
 import mir::reader::reader { Field, Program, ProgramMeta, TypeDecl, declAt, noProgram, resolveDeclsDefIds };
@@ -487,54 +488,6 @@ fn sortLocalsNumeric(locals: &List<FullRecord>) -> List<FullRecord> ~ {
     return out;
 };
 
-fn printRow(row: &List<Token>) -> Int ~ {
-    n = tokenLine(row).print();
-    "\n".print();
-    return n + 1;
-};
-
-fn printFnMir(fun: &FullFunction, isMain: Bool, mode: Int) -> Int ~ {
-    // mode: 0 = MIR1 (strip ghosts), 1 = MIR2 for erase (dissolve L / ghost)
-    hdr = clone(fun.header);
-    if size(&hdr) > 0 {
-        if isMain { hdr.set(0, word("main")); } else { hdr.set(0, word("function")); };
-    };
-    n = printRow(&hdr);
-    mRow = fnMetaTokens(&fun.meta);
-    n = n + printRow(&mRow);
-    for l in sortLocalsNumeric(&fun.locals) {
-        n = n + printRow(&l.tokens);
-    };
-    for b in sortBlocksNumeric(&fun.blocks) {
-        bRow = [word("block"), intToken(b.id)];
-        n = n + printRow(&bRow);
-        for row in &b.lines {
-            if wordIs(row, 0, "ghost") {
-                if mode = 1 {
-                    if wordIs(row, 1, "dissolve") {
-                        at = envEnd(row, 2);
-                        loc = integerAt(row, at);
-                        if at >= 0 && loc is Option::Some {
-                            dRow = [word("dissolve"), intToken((loc as Option::Some).value)];
-                            n = n + printRow(&dRow);
-                        } else {
-                            gRow = [word("ghost")];
-                            n = n + printRow(&gRow);
-                        };
-                    } else {
-                        gRow = [word("ghost")];
-                        n = n + printRow(&gRow);
-                    };
-                };
-            } else {
-                n = n + printRow(row);
-            };
-        };
-    };
-    endRow = [word("end")];
-    return n + printRow(&endRow);
-};
-
 // Scoped pre-erasure guard for post-withoutGeneric programs (permits generics through
 // E0 pass erase only; keeps ABI identity, validator-only refusal, bounded/instances
 // refusal, packclosure refusal, and unsized-ref refusal fail-closed).
@@ -561,26 +514,6 @@ fn checkEraseScope(p: &FullProgram) -> String ~ {
     return "";
 };
 
-fn emitMirForErase(p: &FullProgram) -> Bool ~ {
-    "pass erase\ntersus-mir 2\n".print();
-    d0 = printDefs(&p.defs);
-    for r in sortRecords(clone(p.types)) { d = printRow(&r.tokens); };
-    for r in sortRecords(clone(p.ghostTypes)) { d = printRow(&r.tokens); };
-    for r in sortRecords(clone(p.ghostFns)) { d = printRow(&r.tokens); };
-    for f in sortFunctions(clone(p.functions)) { d = printFnMir(&f, false, 1); };
-    d = printFnMir(&p.entry, true, 1);
-    return true;
-};
-
-fn emitMirForVerify(p: &FullProgram) -> Bool ~ {
-    "pass verify\ntersus-mir 1\n".print();
-    d0 = printDefs(&p.defs);
-    for r in sortRecords(clone(p.types)) { d = printRow(&r.tokens); };
-    for f in sortFunctions(clone(p.functions)) { d = printFnMir(&f, false, 0); };
-    d = printFnMir(&p.entry, true, 0);
-    return true;
-};
-
 fn hasAnyGenericFn(p: &FullProgram) -> Bool ~ {
     for f in &p.functions {
         if functionIsGeneric(f) { return true; };
@@ -597,34 +530,109 @@ fn checkVerifyScope(p: &FullProgram) -> String ~ {
     return "";
 };
 
-fn emitOwnedMir1ForEmitter(p: &FullProgram) -> String ~ {
-    let metaRows: List<List<Token>> = [];
-    if p.checked {
-        m = checkedMeta(p);
-        if !m.ok { return m.message; };
-        metaRows = m.rows;
-    };
-    "tersus-mir 1\n".print();
-    d0 = printDefs(&p.defs);
-    for r in sortRecords(clone(p.types)) { d = printRow(&r.tokens); };
-    for mRow in &metaRows { d = printRow(mRow); };
-    for f in sortFunctions(clone(p.functions)) { d = printFnMir(&f, false, 0); };
-    d = printFnMir(&p.entry, true, 0);
-    return "";
+fn pushRow(buf: &mut String, row: &List<Token>) -> Int writes(buf) ~ {
+    d0 = pushTokenLine(buf, row);
+    d1 = buf.pushStr("\n");
+    return 0;
 };
 
-fn emitMirForOwnership(p: &FullProgram) -> String ~ {
+fn pushFnMir(buf: &mut String, fun: &FullFunction, isMain: Bool, mode: Int) -> Int writes(buf) ~ {
+    hdr = clone(fun.header);
+    if size(&hdr) > 0 {
+        if isMain { hdr.set(0, word("main")); } else { hdr.set(0, word("function")); };
+    };
+    d0 = pushRow(buf, &hdr);
+    mRow = fnMetaTokens(&fun.meta);
+    d1 = pushRow(buf, &mRow);
+    for l in sortLocalsNumeric(&fun.locals) {
+        d2 = pushRow(buf, &l.tokens);
+    };
+    for b in sortBlocksNumeric(&fun.blocks) {
+        bRow = [word("block"), intToken(b.id)];
+        d3 = pushRow(buf, &bRow);
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") {
+                if mode = 1 {
+                    if wordIs(row, 1, "dissolve") {
+                        at = envEnd(row, 2);
+                        loc = integerAt(row, at);
+                        if at >= 0 && loc is Option::Some {
+                            dRow = [word("dissolve"), intToken((loc as Option::Some).value)];
+                            d4 = pushRow(buf, &dRow);
+                        } else {
+                            gRow = [word("ghost")];
+                            d4 = pushRow(buf, &gRow);
+                        };
+                    } else {
+                        gRow = [word("ghost")];
+                        d4 = pushRow(buf, &gRow);
+                    };
+                };
+            } else {
+                d4 = pushRow(buf, row);
+            };
+        };
+    };
+    endRow = [word("end")];
+    return pushRow(buf, &endRow);
+};
+
+fn emitMirForEraseTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
+    buf = "pass erase\ntersus-mir 2\n";
+    d0 = pushDefs(&mut buf, &p.defs);
+    for r in sortRecords(clone(p.types)) { d = pushRow(&mut buf, &r.tokens); };
+    for r in sortRecords(clone(p.ghostTypes)) { d = pushRow(&mut buf, &r.tokens); };
+    for r in sortRecords(clone(p.ghostFns)) { d = pushRow(&mut buf, &r.tokens); };
+    for f in sortFunctions(clone(p.functions)) { d = pushFnMir(&mut buf, &f, false, 1); };
+    d = pushFnMir(&mut buf, &p.entry, true, 1);
+    r = writeAll(w, &buf.bytes);
+    if r is Result::Err { return Result::Err { error: "could not write erase prep MIR" }; };
+    return Result::Ok { value: () };
+};
+
+fn emitMirForVerifyTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
+    buf = "pass verify\ntersus-mir 1\n";
+    d0 = pushDefs(&mut buf, &p.defs);
+    for r in sortRecords(clone(p.types)) { d = pushRow(&mut buf, &r.tokens); };
+    for f in sortFunctions(clone(p.functions)) { d = pushFnMir(&mut buf, &f, false, 0); };
+    d = pushFnMir(&mut buf, &p.entry, true, 0);
+    r = writeAll(w, &buf.bytes);
+    if r is Result::Err { return Result::Err { error: "could not write verify prep MIR" }; };
+    return Result::Ok { value: () };
+};
+
+fn emitOwnedMir1ForEmitterTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
     let metaRows: List<List<Token>> = [];
     if p.checked {
         m = checkedMeta(p);
-        if !m.ok { return m.message; };
+        if !m.ok { return Result::Err { error: m.message }; };
+        metaRows = m.rows;
+    };
+    buf = "tersus-mir 1\n";
+    d0 = pushDefs(&mut buf, &p.defs);
+    for r in sortRecords(clone(p.types)) { d = pushRow(&mut buf, &r.tokens); };
+    for mRow in &metaRows { d = pushRow(&mut buf, mRow); };
+    for f in sortFunctions(clone(p.functions)) { d = pushFnMir(&mut buf, &f, false, 0); };
+    d = pushFnMir(&mut buf, &p.entry, true, 0);
+    r = writeAll(w, &buf.bytes);
+    if r is Result::Err { return Result::Err { error: "could not write emit prep MIR" }; };
+    return Result::Ok { value: () };
+};
+
+fn emitMirForOwnershipTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), String> writes(w) ~ {
+    let metaRows: List<List<Token>> = [];
+    if p.checked {
+        m = checkedMeta(p);
+        if !m.ok { return Result::Err { error: m.message }; };
         metaRows = m.rows;
     };
     receipt = outputFull(p);
     rows = ownershipRows(&receipt, &metaRows);
-    "pass ownership\n".print();
-    for row in &rows { d = printRow(row); };
-    return "";
+    buf = "pass ownership\n";
+    for row in &rows { d = pushRow(&mut buf, row); };
+    r = writeAll(w, &buf.bytes);
+    if r is Result::Err { return Result::Err { error: "could not write ownership prep MIR" }; };
+    return Result::Ok { value: () };
 };
 
 fn validOwnedRowTokens(row: &List<Token>) -> Bool ~ {

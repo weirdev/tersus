@@ -2,6 +2,7 @@ import std::env { args };
 import std::sys::linux { nrFork, sysClose, sysExit, sysGetPid };
 import std::sys::mem { rtWordAddr, slotDumpSeq };
 import std::sys::exit { rtEntryFinish };
+import std::io { Cursor };
 import std::future::future { blockOn };
 import std::async::combinators { join2 };
 import data::codec::codec { Token, isRegionParamName, regionParamBase };
@@ -13,20 +14,20 @@ import mir::full::full { FullFunction, FullProgram, fullAt, printFull };
 import mir::full::read { noFull };
 import mir::full::records { envEnd };
 import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
-import mir::full::write { emitFull, outputFull };
+import mir::full::write { outputFull, writeFull };
 import mir::instances::names { renderCopyType };
 import mir::ownership::mono { ownershipRows, protocolOf };
 import mir::ownership::refwrites { expandRefWrites };
 import mir::reachability::prune { payloadRefs, pruneProgram };
 import mir::reader::reader { ghostProgramAt };
-import mir::writer::writer { printProgramWithGhosts };
+import mir::writer::writer { writeProgramWithGhosts };
 
 import compiler::elf { AuditResult, auditElfPathAsync };
 import compiler::os {
-    DirListing, ExecOut, MaybeString, ReadBytes, StdoutCap, Worker, absPath,
-    captureStdoutBegin, captureStdoutEnd, closeWorker, countNewlines, dirName,
+    DirListing, ExecOut, MaybeString, ReadBytes, Worker, absPath,
+    closeWorker, countNewlines, dirName,
     ensureDir, ensureDirAsync, execMemfd, getCwd, getEnv, getExePath, isDirAsync, isFileAsync,
-    joinPath, listDirectoryAsync, monotonicMs, readFdAll, readFileAll, readFileAllAsync,
+    joinPath, listDirectoryAsync, monotonicMs, readFileAll, readFileAllAsync,
     removeTreeAsync, renamePathAsync, quiesceIoPoolBeforeFork, sha256FileAsync, sha256String,
     spawnAsync, splitLines, startWorker, strSlice, stringToMemfd, trimAscii,
     unlinkPathAsync, waitPidExit, writeFileAtomic, writeFileAtomicAsync,
@@ -36,7 +37,7 @@ import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildS
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply, parsePackageReplyWithIface };
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
-import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForErase, emitMirForOwnership, emitMirForVerify, emitOwnedMir1ForEmitter, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
+import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
 import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, profileBuildEnabled, runtimeImportSource, statusErr, statusOk };
 import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt };
 
@@ -214,72 +215,45 @@ fn parseFullText(text: &String) -> ParsedFull ~ {
 };
 
 fn captureFullMir(p: &FullProgram) -> StatusOut ~ {
-    cap = captureStdoutBegin();
-    if !cap.ok { return statusErr("could not capture stdout for MIR"); };
     out = outputFull(p);
-    d = emitFull(&out);
-    fd = captureStdoutEnd(cap);
-    if fd < 0 { return statusErr("could not finalize captured MIR"); };
-    rd = readFdAll(fd, 536870912);
-    dc = sysClose(fd);
-    if !rd.ok { return statusErr("could not read captured MIR"); };
-    return statusOk(rd.value);
+    cur = Cursor::new([]);
+    r = writeFull(&mut cur, &out);
+    if r is Result::Err { return statusErr("could not serialize MIR"); };
+    return statusOk(String::fromBytes(cur.intoInner()));
 };
 
 fn captureErasePrep(p: &FullProgram) -> StatusOut ~ {
     why = checkEraseScope(p);
     if size(&why.bytes) > 0 { return statusErr(why); };
-    cap = captureStdoutBegin();
-    if !cap.ok { return statusErr("could not capture stdout for erase prep"); };
-    ok = emitMirForErase(p);
-    fd = captureStdoutEnd(cap);
-    if fd < 0 { return statusErr("could not finalize erase prep"); };
-    rd = readFdAll(fd, 536870912);
-    dc = sysClose(fd);
-    if !ok || !rd.ok { return statusErr("could not emit erase prep MIR"); };
-    return statusOk(rd.value);
+    cur = Cursor::new([]);
+    r = emitMirForEraseTo(&mut cur, p);
+    if r is Result::Err { return statusErr((r as Result::Err).error); };
+    return statusOk(String::fromBytes(cur.intoInner()));
 };
 
 fn captureOwnershipPrep(p: &FullProgram) -> StatusOut ~ {
-    cap = captureStdoutBegin();
-    if !cap.ok { return statusErr("could not capture stdout for ownership prep"); };
-    err = emitMirForOwnership(p);
-    fd = captureStdoutEnd(cap);
-    if fd < 0 { return statusErr("could not finalize ownership prep"); };
-    rd = readFdAll(fd, 536870912);
-    dc = sysClose(fd);
-    if size(&err.bytes) > 0 { return statusErr(err); };
-    if !rd.ok { return statusErr("could not read ownership prep MIR"); };
-    return statusOk(rd.value);
+    cur = Cursor::new([]);
+    r = emitMirForOwnershipTo(&mut cur, p);
+    if r is Result::Err { return statusErr((r as Result::Err).error); };
+    return statusOk(String::fromBytes(cur.intoInner()));
 };
 
 fn captureVerifyPrep(p: &FullProgram) -> StatusOut ~ {
     why = checkVerifyScope(p);
     if size(&why.bytes) > 0 { return statusErr(why); };
-    cap = captureStdoutBegin();
-    if !cap.ok { return statusErr("could not capture stdout for verify prep"); };
-    ok = emitMirForVerify(p);
-    fd = captureStdoutEnd(cap);
-    if fd < 0 { return statusErr("could not finalize verify prep"); };
-    rd = readFdAll(fd, 536870912);
-    dc = sysClose(fd);
-    if !ok || !rd.ok { return statusErr("could not emit verify prep MIR"); };
-    return statusOk(rd.value);
+    cur = Cursor::new([]);
+    r = emitMirForVerifyTo(&mut cur, p);
+    if r is Result::Err { return statusErr((r as Result::Err).error); };
+    return statusOk(String::fromBytes(cur.intoInner()));
 };
 
 fn captureEmitPrep(p: &FullProgram) -> StatusOut ~ {
     why = checkVerifyScope(p);
     if size(&why.bytes) > 0 { return statusErr(why); };
-    cap = captureStdoutBegin();
-    if !cap.ok { return statusErr("could not capture stdout for emit prep"); };
-    err = emitOwnedMir1ForEmitter(p);
-    fd = captureStdoutEnd(cap);
-    if fd < 0 { return statusErr("could not finalize emit prep"); };
-    rd = readFdAll(fd, 536870912);
-    dc = sysClose(fd);
-    if size(&err.bytes) > 0 { return statusErr(err); };
-    if !rd.ok { return statusErr("could not read emit prep MIR"); };
-    return statusOk(rd.value);
+    cur = Cursor::new([]);
+    r = emitOwnedMir1ForEmitterTo(&mut cur, p);
+    if r is Result::Err { return statusErr((r as Result::Err).error); };
+    return statusOk(String::fromBytes(cur.intoInner()));
 };
 
 fn runE0(e0: &Worker, body: &String, label: &String) -> StatusOut ~ {
@@ -1995,15 +1969,11 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
         return ParsedFull { error: "the ownership input is not the MIR as data", ..bad };
     };
     expandedProg = expandRefWrites((runtime.out as Option::Some).value);
-    cap = captureStdoutBegin();
-    if !cap.ok { return ParsedFull { error: "could not capture expanded MIR12", ..bad }; };
-    dPr = printProgramWithGhosts(&expandedProg);
-    fd = captureStdoutEnd(cap);
-    if fd < 0 { return ParsedFull { error: "could not finalize captured expanded MIR12", ..bad }; };
-    rd = readFdAll(fd, 536870912);
-    dc = sysClose(fd);
-    if !rd.ok { return ParsedFull { error: "could not read captured expanded MIR12", ..bad }; };
-    expLines = splitLines(&rd.value);
+    cur = Cursor::new([]);
+    wr = writeProgramWithGhosts(&mut cur, &expandedProg);
+    if wr is Result::Err { return ParsedFull { error: "could not serialize expanded MIR12", ..bad }; };
+    expText = String::fromBytes(cur.intoInner());
+    expLines = splitLines(&expText);
     parsedExp = parseMir12(&expLines, 0, size(&expLines), "2");
     if !parsedExp.ok { return ParsedFull { error: parsedExp.error, ..bad }; };
     rest = restoreOwnershipProgram(subProg, &parsedExp);

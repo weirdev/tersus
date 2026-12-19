@@ -1,6 +1,13 @@
 import std::sys::linux { sysClose, sysGetPid };
 import std::sys::exit { rtEntryFinish };
-import std::sys::linux { sysGetPid };
+import std::io { Cursor, IoError, IoErrorKind, Write };
+import data::codec::codec { Token };
+import data::reader::reader { tokenizeMir };
+import mir::full::full { fullAt };
+import mir::full::write { outputFull, writeFull, writeProgram };
+import mir::reader::reader { ghostProgramAt };
+import mir::writer::writer { writeProgramWithGhosts };
+import compiler::backend { emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
     ForallTemplate, LimitHints, LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest,
@@ -12,7 +19,7 @@ import data::validator::validator {
     sameValidatorBuiltin, termOrigin, validatorBuiltinFromTag, validatorBuiltinToTag,
     viParseDecimalStr, viSmall, wireMaxScopeDepth
 };
-import compiler::os { ExecOut, MaybeString, Worker, callE0Worker, callF0Worker, closeWorker, dirName, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, startWorker, stringToMemfd, trimAscii, writeFileMode };
+import compiler::os { ExecOut, MaybeString, Worker, callE0Worker, callF0Worker, closeWorker, dirName, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, stringToMemfd, trimAscii, writeFileMode };
 import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
 import std::future::future { blockOn };
 import compiler::bootstrap { Toolchain, initToolchain };
@@ -31,6 +38,21 @@ fn replaceFirst(hay: &String, needle: &String, rep: &String) -> String ~ {
         i = i + 1;
     };
     return clone(hay);
+};
+
+struct FailWriter { pub hits: Int };
+impl Write for FailWriter {
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+        writes(self)
+        [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
+        [{ }] ~
+    {
+        self.hits = self.hits + 1;
+        return Result::Err { error: IoError::new(IoErrorKind::BrokenPipe) };
+    };
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return Result::Ok { value: 0 };
+    };
 };
 
 fn fail(msg: &String) -> Int ~ {
@@ -309,6 +331,90 @@ fn testAll() -> Int ~ {
     if size(&dec.value.initial.context.constants) != 3 || !(get(&dec.value.initial.context.constants, 2).value is ValInt::Big) {
         return fail("decoded Big ValInt constant mismatch");
     };
+
+    // 7. Test std::io::Write MIR printers via Cursor + failing Write error propagation
+    sampleMir3 = "tersus-mir 3\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" int\nblock 0\nassign 1 use const int 42\nghost dissolve none 0 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n";
+    sLines = splitLines(&sampleMir3);
+    let sRows: List<List<Token>> = [];
+    for sl in &sLines {
+        tk = tokenizeMir(sl);
+        if tk.out is Option::None { return fail("sample MIR3 tokenize failed"); };
+        sRows.push((tk.out as Option::Some).value);
+    };
+    parsedFull = fullAt(&sRows);
+    if parsedFull.out is Option::None { return fail("sample MIR3 parse failed"); };
+    fp = (parsedFull.out as Option::Some).value;
+
+    // Exact round-trip via writeFull and writeProgram + Ok byte count verification
+    fOut = outputFull(&fp);
+    cFull = Cursor::new([]);
+    wFull = writeFull(&mut cFull, &fOut);
+    if wFull is Result::Err { return fail("writeFull to Cursor failed"); };
+    fullText = String::fromBytes(cFull.intoInner());
+    if (wFull as Result::Ok).value != size(&fullText.bytes) { return fail("writeFull byte count mismatch"); };
+    if fullText != sampleMir3 { return fail("writeFull round-trip exact equality mismatch"); };
+
+    cProg = Cursor::new([]);
+    wProg = writeProgram(&mut cProg, &fp);
+    if wProg is Result::Err { return fail("writeProgram to Cursor failed"); };
+    progText = String::fromBytes(cProg.intoInner());
+    if progText != sampleMir3 { return fail("writeProgram round-trip mismatch"); };
+
+    // Backend *To printers: erase (incl. ghost dissolve -> dissolve 1), verify (strips ghost), emit, ownership
+    cErase = Cursor::new([]);
+    if emitMirForEraseTo(&mut cErase, &fp) is Result::Err { return fail("emitMirForEraseTo failed"); };
+    eraseText = String::fromBytes(cErase.intoInner());
+    if !eraseText.startsWith("pass erase\ntersus-mir 2\ndefs 1\n") || !eraseText.contains("dissolve 1\n") || !eraseText.contains("copy mono def 0\n") {
+        return fail("emitMirForEraseTo Cursor output mismatch");
+    };
+    cVerify = Cursor::new([]);
+    if emitMirForVerifyTo(&mut cVerify, &fp) is Result::Err { return fail("emitMirForVerifyTo failed"); };
+    verifyText = String::fromBytes(cVerify.intoInner());
+    if !verifyText.startsWith("pass verify\ntersus-mir 1\ndefs 1\n") || verifyText.contains("dissolve 1") || verifyText.contains("ghost") {
+        return fail("emitMirForVerifyTo Cursor output mismatch");
+    };
+    cEmit = Cursor::new([]);
+    if emitOwnedMir1ForEmitterTo(&mut cEmit, &fp) is Result::Err { return fail("emitOwnedMir1ForEmitterTo failed"); };
+    emitText = String::fromBytes(cEmit.intoInner());
+    if !emitText.startsWith("tersus-mir 1\ndefs 1\n") || !emitText.contains("assign 1 use const int 42\n") {
+        return fail("emitOwnedMir1ForEmitterTo Cursor output mismatch");
+    };
+    cOwn = Cursor::new([]);
+    if emitMirForOwnershipTo(&mut cOwn, &fp) is Result::Err { return fail("emitMirForOwnershipTo failed"); };
+    ownText = String::fromBytes(cOwn.intoInner());
+    if !ownText.startsWith("pass ownership\n") || !ownText.contains("tersus-mir 2\n") {
+        return fail("emitMirForOwnershipTo Cursor output mismatch");
+    };
+
+    // Exact round-trip via writeProgramWithGhosts + Ok byte count
+    sampleMir2 = "tersus-mir 2\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 42\nreturn\nend\n";
+    m2Lines = splitLines(&sampleMir2);
+    let m2Rows: List<List<Token>> = [];
+    for ml in &m2Lines {
+        tk2 = tokenizeMir(ml);
+        if tk2.out is Option::None { return fail("sample MIR2 tokenize failed"); };
+        m2Rows.push((tk2.out as Option::Some).value);
+    };
+    gp = ghostProgramAt(&m2Rows);
+    if gp.out is Option::None { return fail("sample MIR2 parse failed"); };
+    gProg = (gp.out as Option::Some).value;
+    cGhost = Cursor::new([]);
+    wGhost = writeProgramWithGhosts(&mut cGhost, &gProg);
+    if wGhost is Result::Err { return fail("writeProgramWithGhosts to Cursor failed"); };
+    ghostText = String::fromBytes(cGhost.intoInner());
+    if (wGhost as Result::Ok).value != size(&ghostText.bytes) { return fail("writeProgramWithGhosts byte count mismatch"); };
+    if ghostText != sampleMir2 { return fail("writeProgramWithGhosts round-trip exact equality mismatch"); };
+
+    // Failing Write error propagation check
+    fw = FailWriter { hits: 0 };
+    errW1 = writeFull(&mut fw, &fOut);
+    if !(errW1 is Result::Err) || (errW1 as Result::Err).error.kind != IoErrorKind::BrokenPipe || fw.hits = 0 {
+        return fail("writeFull did not propagate Write BrokenPipe error");
+    };
+    errW2 = emitMirForEraseTo(&mut fw, &fp);
+    if !(errW2 is Result::Err) { return fail("emitMirForEraseTo did not propagate Write error"); };
+    errW3 = writeProgramWithGhosts(&mut fw, &gProg);
+    if !(errW3 is Result::Err) { return fail("writeProgramWithGhosts did not propagate Write error"); };
 
     // 8. Persistent F0 worker isolates std.fileDecls on ineligible (<std> entry) requests
     f0 = startWorker(&tc.f0Path, true);
