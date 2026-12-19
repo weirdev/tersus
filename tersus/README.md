@@ -45,6 +45,10 @@ Opt-in compiler diagnostics (disabled by default with zero stderr output):
   ./tersus replay-pass <fe|em> <req-file> [-o <out-file>]
   ```
 
+See [PERFORMANCE.md](PERFORMANCE.md) for compiler performance guidelines (in-place field writes on large structs, zero-clone pass traversal, forked COW worker invariants, allocator pools) and `scripts/perf_guard.py` (`check-ir`, `check-alloc`, `lint`, and matched-hardware `ab` benchmarks against `bootstrap/perf_budgets.json`).
+
+**Future lowering roadmap:** lower owned `S { f: v, ..s }` struct updates directly to move + in-place `assignref` inside `lib/elaborate/lowerexpr.tersus` so large structs do not expand to `N` `takefield`s + `makedata` at the language level.
+
 ## Validator written in Tersus
 
 `lib/validation/` is the production validator written in Tersus. Its

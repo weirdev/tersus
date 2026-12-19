@@ -1,0 +1,94 @@
+# Tersus Compiler Performance Guidelines
+
+This document captures concrete compiler and runtime performance rules for Tersus (`compiler/`, `lib/elaborate/`, `lib/mir/`, `lib/std/sys/alloc.tersus`) and how performance regressions are guarded locally and in CI.
+
+## 1. Large Struct Updates (`St`, `LowSt`, `MoveState`, `Program`, `FullProgram`)
+
+**Avoid `S { f: v, ..s }` struct-update syntax on large structs.**
+
+- **Why:** `lib/elaborate/lowerexpr.tersus` currently lowers `S { f: v, ..s }` by emitting `N` `takefield` statements into `N` fresh temporary locals followed by an `N`-argument `makedata`. For `St` (`167` fields, `7,848` bytes), a single `St { ty: t, ..st }` update expands to ~919 LLVM IR lines and ~274 `llvm.memcpy` calls, inflating every downstream MIR pass (`moves_check`, `e0_link`, `val_encode`, `val_run`, `emit_mono`, `emit_ownership`, `ir_opt`, `ir_fns`) and runtime `memcpy` overhead. An in-place field write (`st.ty = t;`) compiles to ~33 IR lines and 1 `llvm.memcpy`.
+- **Rule:**
+  - Mutate fields in place (`st.field = val;`) instead of `st = St { field: val, ..st };`, and `st.field = val; return st;` instead of `return St { field: val, ..st };`.
+  - When `val` is a non-trivial expression (anything other than a bare identifier, integer literal, or bool literal), bind it to a local first (`tmp = expr; st.field = tmp;`) so the lowered `assignref` stays `Rvalue::Use` and does not trigger `expandRefWrites`.
+  - Pass `&mut St` to hot leaf helpers (`emitIn`, `addTyIn`) instead of taking and returning `St` by value.
+  - Only keep `St { ..., ..st }` when a field was previously partially moved out of `st` and is being restored (annotate the line with `// perf-lint: allow` so `perf_guard.py lint` permits it).
+
+## 2. Zero-Clone Traversal in MIR and Elaborator Passes
+
+- **Iterate lists by index with borrows**, not by value or via `clone(get(xs, i))`:
+  ```tersus
+  for i in 0..size(&p.functions) {
+      f = &get(p.functions, i);
+      ...
+  };
+  ```
+- **Read `HashMap` entries without cloning**: use `m.lookupRef(&k)` (guarded by `m.contains(&k)`) or iterate `ks = m.keys();` with `m.valueRefAt(i)` instead of `HashMap::lookup` (which clones the stored value on every hit).
+- **Avoid O(N²) linear scans**: build `HashMap` / `HashSet` indexes once per pass (`ctorOwner`, `fnIdx`, `defTypeIdx`, liveness bitsets/sets) rather than scanning `p.types`, `p.functions`, or `locals` inside per-statement or per-function loops.
+- **Process only the affected subset**: when a rewrite only applies to a few functions (e.g., `expandRefWritesInProc` via `hasExpandableWritesFn`), serialize/transform only matching functions and splice results back into `prog.functions` while preserving `defs`, `types`, `protocols`, `ownership`, `checked`, `arena`, and `shared`.
+
+## 3. Forked COW Parallel Passes
+
+Several heavy per-function MIR passes fork `workers = 4` copy-on-write children:
+- Memfd-serialized passes (`insertOwnership`, `opt_fns`, `eraseLines`, `ir_fns`) use `parCreateMemfd`, `parReadFd`, `parWaitPid`, and `lptFnOrder` in `lib/mir/writer/writer.tersus`.
+- Exit-code passes (`moves_check`, `verifyProgram`) fork directly without memfds (`moves_check` schedules via `lptMoveFnOrder` and waits via `moveWaitPidExit`).
+
+Every forked worker pass must preserve these invariants:
+
+1. **Worker count & scheduling:** Default to `workers = 4` (matching 4-vCPU `ubuntu-latest` GitHub CI runners and `TERSUS_VAL_WORKERS=4`). Schedule functions largest-first (`lptFnOrder` / `lptMoveFnOrder`) to prevent tail-straggler imbalance.
+2. **Restore `defId`s after parsing worker output:** `functionAt` leaves nested `Type::TNamed` `defId = -1`. Always pass `&p.defs` into `parseParallelFunctions` so it restores `fv.defId`/`fv.meta.defId` and runs `resolveFunctionDefIds(fv, &defTypeIdx, &defFnIdx, &defAllIdx)` matching `programFor` in `mir/reader/reader.tersus`. Omitting this silently breaks `Type` equality checks such as `sharedCloneReceiver` on boxed-closure `Clone` holders.
+3. **Do not round-trip `FullFunction` without `shared`/`arena`:** `functionAt(..., &emptyShared, true)` cannot expand `envref`s without the program's `shared` table.
+4. **Deterministic fixpoint output:** Write worker outputs with slot indices (`slot <fi>` / `@S <fi>`) and reassemble in exact original function order. Use worker-unique constant/symbol prefixes (`@.c<sym>w<w>_`) so emitted LLVM IR is byte-identical across runs (`T1 == T2`).
+5. **Honest allocation stats:** When adding or updating `TERSUS_ALLOC_STATS=1` logging on a forked pass, emit `(allocs=n/a; forked workers)` instead of misleading parent-only counts (as `moves_check` and `opt_fns` do).
+
+## 4. Allocator & Memory Discipline (`lib/std/sys/alloc.tersus`)
+
+- Size classes `1..39` (`<= 64 KiB`) use per-thread TLS caches when multi-threaded (`mt-alloc-cache`); size classes `40..43` (`128 KiB..1 MiB`) use global pools (`rtState` words `58..61`).
+- Allocations `> 1 MiB` bypass pools and hit raw `mmap`/`munmap` (reported as `large=<count>/<bytes>` under `TERSUS_ALLOC_STATS=1`). Avoid repeatedly allocating and freeing `> 1 MiB` scratch buffers in hot loops.
+- Keep single-threaded lock-skip (`rtLoadWord(slotThreadsStarted()) != 0`) and disabled-stats fast paths (`rtLoadWord(slotAllocStatsEnabled()) != 0`) on hot allocation paths.
+- Persistent `F0` worker caches (`std.fileDecls` in `lib/elaborate/units.tersus`) must only be reused when `eligible && (hit || loaded.ok)` so ineligible (`<std>` entry) or failed-load requests never see stale declarations.
+
+## 5. Move-Checker & Dataflow Discipline (`lib/mir/moves/`)
+
+- **Prune dead locals at block exits (`pruneDeadMoveState`):** compute per-block liveness (`localLiveness`, imported from `lib/mir/encode/analysis.tersus`) and prune temporaries outside the transitive closure of `liveOut` + return local `0` + params + held roots across `parents`, `through`, `reborrowedThrough`, `loans`, `extraLoans`, `fieldLoans`, `views`, `may`, and `exact`.
+- **Compare full state at control-flow joins:** always gate successor updates on `sameState` (which includes `consts` and `fnAlias`), never a shape-only comparison that could retain stale index constants or callee aliases across merging branches.
+- **Preserve `modelled` on fast paths:** any `assignStmt` fast path bypassing `assignLoanRule` (such as `use const`, `binary`, `isvariant`, `packclosure`, or constant `clone`/`asvariant`) must set `lrModelled = true` to match `makeNoneRule`, otherwise empty reference-bearing arrays (`Array<Wrap<'a>, 0> = #[]`) are wrongly rejected.
+
+## 6. Profiling, Replay, and Regression Guards
+
+### Profiling & Pass Isolation
+- `TERSUS_PROFILE=1`: per-phase `[PROF]`, `[PROF:F0]`, and `[PROF:E0]` timings.
+- `TERSUS_ALLOC_STATS=1`: adds deterministic `(allocs=... bytes=... frees=... large=.../...)` per non-forked phase.
+- `TERSUS_PROFILE_BUILD=1`: builds with `"frame-pointer"="all"` + `-g1` (cached under `-prof` suffixes) for `perf`/`gdb` stack sampling.
+- `TERSUS_DUMP_PASS_DIR=<dir>`: dumps standalone `<pid>_<seq>_<fe|em>_<label>.req` files replayable with `./tersus replay-pass <fe|em> <req>`.
+- Always benchmark with `TERSUS_VAL_WORKERS=4` to match GitHub CI runners.
+
+### Automated Regression Guards (`scripts/perf_guard.py`)
+
+CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero runner-timing flakiness):
+
+1. **IR size & `llvm.memcpy` budget (`bootstrap-verify`):**
+   ```sh
+   python3 scripts/perf_guard.py check-ir compiler.ll frontend.ll emitter.ll t1.ll
+   ```
+2. **Deterministic allocation & large-`mmap` budget (`integration`):**
+   ```sh
+   python3 scripts/perf_guard.py check-alloc ./tersus
+   ```
+3. **Bootstrap unit `[PROF]` summary & peak RSS guard (`bootstrap-*`):**
+   ```sh
+   python3 scripts/perf_guard.py summarize-unit frontend /tmp/boot-unit/prof.log
+   ```
+4. **Static anti-pattern lint (<1s):**
+   ```sh
+   python3 scripts/perf_guard.py lint --base origin/master
+   ```
+5. **Local matched-hardware A/B benchmark (~60–75s default, opt-in `--bootstrap`):**
+   ```sh
+   python3 scripts/perf_guard.py ab --base-bin /path/to/master-tersus --head-bin ./tersus
+   python3 scripts/perf_guard.py ab --base-bin /path/to/master-tersus --head-bin ./tersus --quick
+   python3 scripts/perf_guard.py ab --base-bin /path/to/master-tersus --head-bin ./tersus --bootstrap
+   ```
+
+### Updating `bootstrap/perf_budgets.json`
+- When an optimization reduces IR size or allocations significantly, tighten the baselines/ceilings in `bootstrap/perf_budgets.json` (typical headroom: +15% on IR bytes/`llvm.memcpy`/allocs/bytes, +25% with a +3 floor on `large`).
+- If a feature PR legitimately needs a higher budget, update `bootstrap/perf_budgets.json` in the same PR and explain the increase in the PR summary.

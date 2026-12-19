@@ -67,11 +67,24 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 ./tersus run tests/integration/os_threads_posix.tersus
 ./tersus --freestanding-checked run tests/integration/native_threads.tersus
 ./tersus run tests/integration/native_threads.tersus
+./tersus --freestanding-checked run tests/integration/mt_alloc_cache.tersus
+./tersus run tests/integration/mt_alloc_cache.tersus
+./tersus --freestanding-checked run tests/integration/parallel_passes_regression.tersus
 ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/elf_audit_test.tersus
 ./tersus --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" --freestanding-checked run tests/integration/parser_unicode.tersus
 ./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli.tersus
 ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+python3 scripts/perf_guard.py check-alloc ./tersus
+python3 scripts/perf_guard.py lint --base origin/master
 ```
 
+## Performance & Compiler Hygiene
+See `tersus/PERFORMANCE.md` for full details and profiling workflows. When changing `lib/elaborate/`, `lib/mir/`, `lib/std/sys/alloc.tersus`, or `compiler/`:
+- **Never use `..base` struct-update syntax on large structs** (`St`, `LowSt`, `MoveState`, `Program`, `FullProgram`): Tersus currently lowers `S { f: v, ..s }` to `N` `takefield`s + `N` temp locals + an `N`-arg `makedata` (for 167-field `St`, ~919 LLVM IR lines and 274 `llvm.memcpy`s per update vs 33 lines and 1 `llvm.memcpy` for in-place `s.f = v;`). Mutate fields in place (`tmp = expr; s.f = tmp;` when `expr` is non-trivial so `assignref` stays `Rvalue::Use`) and pass `&mut St` to hot helpers (`emitIn`, `addTyIn`). Only fall back to `..s` when a field was previously partially moved out of `s` (annotate with `// perf-lint: allow`).
+- **Borrow instead of cloning in passes**: iterate by index (`for i in 0..size(&xs) { x = &get(xs, i); ... }`) and read maps via `.keys()` + `.valueRefAt(i)` / `.lookupRef(&k)` instead of `HashMap::lookup` (which clones). Build `HashMap`/`HashSet` indexes once rather than linearly scanning `p.types`/`p.functions`/`locals` inside inner loops.
+- **Forked COW parallel passes**: default to `workers = 4` (`TERSUS_VAL_WORKERS=4` matches CI), schedule largest functions first (`lptFnOrder` / `lptMoveFnOrder`), ALWAYS pass `&p.defs` into `parseParallelFunctions` (so `resolveFunctionDefIds` restores nested `Type::TNamed` `defId`s), never round-trip `FullFunction` across workers without `p.shared`/`p.arena`, use deterministic slot ordering and worker-unique const prefixes (`@.c<sym>w<w>_`), and emit `(allocs=n/a; forked workers)` when adding `TERSUS_ALLOC_STATS=1` logging to forked passes (as `moves_check` and `opt_fns` do).
+- **Allocator & dataflow invariants**: allocations `<= 1 MiB` (`sizeClass 1..43`) are pooled and `> 1 MiB` hit raw `mmap` (`large=` in `TERSUS_ALLOC_STATS=1`); keep single-threaded / disabled-stats fast paths. In `lib/mir/moves/`, prune dead locals at block exits (`pruneDeadMoveState`), gate joins on `sameState` (never `sameShape`), and preserve `lrModelled = true` on fast paths matching `makeNoneRule`.
+- **Verify performance before submitting**: run `python3 scripts/perf_guard.py lint --base origin/master`, `python3 scripts/perf_guard.py check-alloc ./tersus`, and `python3 scripts/perf_guard.py ab --base-bin <master-tersus> --head-bin ./tersus` (~60–75s matched-hardware A/B at `TERSUS_VAL_WORKERS=4`). If a PR intentionally grows IR or allocations past `bootstrap/perf_budgets.json`, update that file explicitly and explain why in the PR description.
+
 ## Documentation Guidelines
-Keep `tersus/LANGUAGE.md`, `tersus/examples/README.md`, `tersus/README.md`, `tersus/REPLACING_HASKELL.md`, and the design documents (`MIR.md`, `DATA_MODEL.md`, `POINTERS.md`, `DROPS.md`, `REFERENCES.md`, `ALLOCATORS.md`, `CONCURRENCY_PROOFS.md`, `ASYNC.md`, `STEP31.md`) in sync with implementation changes.
+Keep `tersus/LANGUAGE.md`, `tersus/examples/README.md`, `tersus/README.md`, `tersus/REPLACING_HASKELL.md`, `tersus/PERFORMANCE.md`, and the design documents (`MIR.md`, `DATA_MODEL.md`, `POINTERS.md`, `DROPS.md`, `REFERENCES.md`, `ALLOCATORS.md`, `CONCURRENCY_PROOFS.md`, `ASYNC.md`, `STEP31.md`) in sync with implementation changes.

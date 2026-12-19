@@ -1,5 +1,6 @@
 import std::sys::linux { sysClose, sysGetPid };
 import std::sys::exit { rtEntryFinish };
+import std::sys::linux { sysGetPid };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
     ForallTemplate, LimitHints, LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest,
@@ -12,8 +13,25 @@ import data::validator::validator {
     viParseDecimalStr, viSmall, wireMaxScopeDepth
 };
 import compiler::os { ExecOut, MaybeString, Worker, callE0Worker, callF0Worker, closeWorker, dirName, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, startWorker, stringToMemfd, trimAscii, writeFileMode };
+import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
 import std::future::future { blockOn };
 import compiler::bootstrap { Toolchain, initToolchain };
+
+fn replaceFirst(hay: &String, needle: &String, rep: &String) -> String ~ {
+    hn = size(&hay.bytes);
+    nn = size(&needle.bytes);
+    if nn = 0 || nn > hn { return clone(hay); };
+    i = 0;
+    while i + nn <= hn [{ affirm i >= 0; affirm i + nn <= hn + 1; }] ~ {
+        if hay.slice(i, i + nn) = *needle {
+            head = hay.slice(0, i);
+            tail = hay.slice(i + nn, hn);
+            return head.concat(rep).concat(&tail);
+        };
+        i = i + 1;
+    };
+    return clone(hay);
+};
 
 fn fail(msg: &String) -> Int ~ {
     d1 = "FAIL mir_passes_and_cli: ".printError();
@@ -290,6 +308,61 @@ fn testAll() -> Int ~ {
     };
     if size(&dec.value.initial.context.constants) != 3 || !(get(&dec.value.initial.context.constants, 2).value is ValInt::Big) {
         return fail("decoded Big ValInt constant mismatch");
+    };
+
+    // 8. Persistent F0 worker isolates std.fileDecls on ineligible (<std> entry) requests
+    f0 = startWorker(&tc.f0Path, true);
+    if !f0.ok { return fail("could not start persistent F0 worker"); };
+    let noPkgs: List<PkgRoot> = [];
+    capOpts = CaptureOpts { noPrelude: false, stdRoot: clone(stdRoot), pkgRoots: noPkgs, catalog: "" };
+    warmCap = blockOn(captureSourceText(capOpts, "return 1;\n"));
+    if !warmCap.ok {
+        dcf = closeWorker(f0);
+        return fail("captureSourceText failed for F0 warm request: ".concat(&warmCap.error));
+    };
+    warmRes = callF0Worker(&f0, &warmCap.request);
+    if !warmRes.ok || warmRes.code != 0 || !warmRes.stdout.startsWith("tersus-elaborated 1\n") {
+        dcf = closeWorker(f0);
+        return fail("persistent F0 warm request failed: ".concat(&warmRes.stderr));
+    };
+    // Now send an ineligible request whose entry is inside <std> (`entry "<std>/iso_entry.tersus"`)
+    // and redefines `<std>/core/convert.tersus` (an actual key cached in std.fileDecls by the warm request)
+    // with a fresh function stdIsoProbe; stale cached std.fileDecls would fail to resolve it.
+    isoTs = String::fromInt(monotonicMs());
+    isoPid = String::fromInt(sysGetPid());
+    isoRoot = "/tmp/tersus-f0-iso-".concat(&isoPid).concat("-").concat(&isoTs);
+    isoCoreDir = joinPath(&isoRoot, "core");
+    dIso1 = ensureDir(&isoCoreDir);
+    isoPkgPath = joinPath(&isoRoot, "package.tersus");
+    isoConvPath = joinPath(&isoCoreDir, "convert.tersus");
+    isoEntryPath = joinPath(&isoCoreDir, "iso_entry.tersus");
+    isoPkg = "noPrelude = true;\n";
+    isoConv = "pub fn stdIsoProbe() -> Int [{ }] [{ }] { return 77; };\n";
+    isoEntry = "return stdIsoProbe();\n";
+    dIsoP = writeFileMode(&isoPkgPath, &isoPkg, 420);
+    dIso2 = writeFileMode(&isoConvPath, &isoConv, 420);
+    dIso3 = writeFileMode(&isoEntryPath, &isoEntry, 420);
+    let noPkgs2: List<PkgRoot> = [];
+    isoOpts = CaptureOpts { noPrelude: true, stdRoot: clone(isoRoot), pkgRoots: noPkgs2, catalog: "" };
+    isoCap = blockOn(captureFileEntry(isoOpts, clone(isoEntryPath)));
+    dIsoRm = removeTree(&isoRoot, 8);
+    if !isoCap.ok {
+        dcf = closeWorker(f0);
+        return fail("captureFileEntry failed for F0 std-isolation test: ".concat(&isoCap.error));
+    };
+    // Rewrite the captured entry path to "<std>/core/iso_entry.tersus" so isStdPath(&snap.entry) is true (eligible=false)
+    // while keeping the exact captured "<std>/core/convert.tersus" snapshot entry.
+    oldEntryLine = "entry \"".concat(&isoEntryPath).concat("\" file\n");
+    newEntryLine = "entry \"<std>/core/iso_entry.tersus\" file\n";
+    if !isoCap.request.contains(&oldEntryLine) || !isoCap.request.contains("file \"<std>/core/convert.tersus\"") {
+        dcf = closeWorker(f0);
+        return fail("unexpected captureFileEntry wire layout for F0 std-isolation test");
+    };
+    isoReq = replaceFirst(&isoCap.request, &oldEntryLine, &newEntryLine);
+    isoRes = callF0Worker(&f0, &isoReq);
+    dcf = closeWorker(f0);
+    if !isoRes.ok || isoRes.code != 0 || !isoRes.stdout.contains("stdIsoProbe") {
+        return fail("persistent F0 reused stale std.fileDecls for <std> entry request: ".concat(&isoRes.stderr).concat(" / ").concat(&isoRes.stdout));
     };
 
     return 0;
