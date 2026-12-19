@@ -1,14 +1,17 @@
-// Phase 3 (CONCURRENCY_PROOFS.md): Lock-ordered Mutex and RwLock with ghost lock-level
+// Phase 3 concurrency proofs: lock-ordered Mutex and RwLock with zero-cost linear ghost
 // tokens (Held) and linear guards, statically ruling out data races, invariant violations,
 // and AB/BA lock-cycle deadlocks across threads.
-import std::core::types { whole };
-import std::core::ownership { Clone, Copy, Drop };
-import std::atomic::atomic { AtomicU32 };
-import std::sys::mem { memCopy };
+//
+// Backed by verified `MutexCore<T>` and `RwCore<T>` from `std::sync::locks` (zero assumptions,
+// no `memCopy` or `T: Copy` restriction on writes). `OrderedRwLock<T>` carries `@sharesInner`
+// because multiple readers can hold `&T` concurrently across threads.
+
+import std::core::ownership { Clone, Drop };
+import std::atomic::atomic { AtomicU32, Ordering };
 import std::sync::park { WaitBackend, defaultBackend };
 import std::sync::locks {
-    MutexToken, mutexLockAddr, mutexTryLockAddr, TryMutexToken, unlockMutex,
-    ReadToken, WriteToken, rwReadLockAddr, rwWriteLockAddr, unlockRead, unlockWrite
+    MutexToken, MutexCore, mutexLockAddr, unlockMutex,
+    ReadToken, WriteToken, RwCore, rwReadLockAddr, rwWriteLockAddr, unlockRead, unlockWrite
 };
 
 // Per-thread ghost capability recording the highest lock level currently held.
@@ -53,7 +56,7 @@ impl Held {
     };
 };
 
-// ---- Lock-ordered Mutex<T> ----
+// ---- Lock-ordered Mutex<T> (any T, verified MutexCore<T>) ----
 
 // Linear guard proving exclusive ownership of an OrderedMutex<T> at a given lock level.
 // Must be passed back to OrderedMutex::unlock on every path (MirMoves rejects leaked guards).
@@ -67,53 +70,35 @@ linear struct OrderedMutexGuard<T> {
 struct OrderedMutex<T> {
     state: AtomicU32,
     pub data: Addr<T>,
+    core: MutexCore<T>,
     pub level: Int,
     backend: WaitBackend,
-    ghost blk: Block<T>,
 } invariant [{
-    affirm base(blk) = data;
-    affirm whole(blk);
-    affirm cap(blk) = 1;
-    affirm count(blk) = 1;
-    affirm filled(blk, 0) = true;
+    affirm data === core.dataPtr;
     affirm level > 0;
 }];
 
-impl<T> Drop for OrderedMutex<T> {
-    fn drop(self: Self) -> Int {
-        return Addr::free(self.data, Addr::dropValue(self.data, 0, self.blk));
-    };
-};
-
 impl<T> OrderedMutex<T> {
-    fn new(value: T, level: Int) -> Self
-        [{ affirm level > 0; }]
-        [{ affirm return.level = level; }]
-    {
-        (p, ghost b) = Addr::alloc(1);
-        ghost b = Addr::write(p, 0, value, b);
-        return Self {
-            state: AtomicU32::new(0),
-            data: p,
-            level: level,
-            backend: defaultBackend(),
-            blk: b,
-        };
-    };
-
     fn withBackend(value: T, level: Int, backend: WaitBackend) -> Self
         [{ affirm level > 0; }]
         [{ affirm return.level = level; }]
     {
-        (p, ghost b) = Addr::alloc(1);
-        ghost b = Addr::write(p, 0, value, b);
+        c = MutexCore::new(value);
+        dp = c.dataPtr;
         return Self {
             state: AtomicU32::new(0),
-            data: p,
+            data: dp,
+            core: c,
             level: level,
             backend: backend,
-            blk: b,
         };
+    };
+
+    fn new(value: T, level: Int) -> Self
+        [{ affirm level > 0; }]
+        [{ affirm return.level = level; }]
+    {
+        return Self::withBackend(value, level, defaultBackend());
     };
 
     fn addr(self: &Self) -> Addr<T> [{ }] [{ affirm return === self.data; }] {
@@ -154,8 +139,61 @@ impl<T> OrderedMutex<T> {
         [{ affirm return.maxLevel = guard.prev.value; }]
     {
         OrderedMutexGuard { tok: t, lockAddr: ignoredAddr, level: ignoredLvl, prev: prevTag } = guard;
+        if t.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
         d = unlockMutex(t);
         return ghost held.restore(prevTag.value);
+    };
+
+    // Overwrite the protected T (any T, no Copy bound) while holding the exclusive lock guard.
+    fn set(self: &Self, guard: &OrderedMutexGuard<T>, value: T) -> Int
+        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost db = self.core.acquireDataBlk();
+        (oldVal, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        return self.core.writeAndReleaseData(value, ghost eb);
+    };
+
+    // Swap in `value` and return the previous T while holding the exclusive lock guard.
+    fn replace(self: &Self, guard: &OrderedMutexGuard<T>, value: T) -> T
+        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost db = self.core.acquireDataBlk();
+        (oldVal, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        dr = self.core.writeAndReleaseData(value, ghost eb);
+        return oldVal;
+    };
+
+    // Mutate the protected T in place via `&mut T` while holding the exclusive lock guard.
+    fn withGuard<R, F: Fn(self, &mut T) -> R>(self: &Self, guard: &OrderedMutexGuard<T>, f: F) -> R
+        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost db = self.core.acquireDataBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        res = f(&mut val);
+        dr = self.core.writeAndReleaseData(val, ghost eb);
+        return res;
+    };
+
+    fn intoInner(self: Self) -> T [{ }] [{ }] {
+        OrderedMutex { state: st, data: ignoredData, core: c, level: ignoredLvl, backend: ignoredBackend } = self;
+        if st.load(Ordering::Acquire) != 0 {
+            return intrinsic::trap(102);
+        };
+        return c.intoInner();
     };
 };
 
@@ -165,31 +203,29 @@ impl<T: Clone> OrderedMutex<T> {
         [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
         [{ }]
     {
-        return clone(Addr::get(self.data, 0, self.blk));
-    };
-};
-
-impl<T: Copy> OrderedMutex<T> {
-    // Overwrite the protected T while holding the exclusive lock guard; T's struct invariant is
-    // checked on `value` before entering set().
-    fn set(self: &Self, guard: &OrderedMutexGuard<T>, value: T) -> Int
-        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
-        [{ }]
-    {
-        (tmp, ghost tb) = Addr::alloc(1);
-        ghost tb = Addr::write(tmp, 0, value, tb);
-        elemBytes = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
-        if elemBytes > 0 {
-            d0 = memCopy(Addr::toInt(self.data), Addr::toInt(tmp), elemBytes);
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
         };
-        ghost tb = Addr::dropValue(tmp, 0, tb);
-        return Addr::free(tmp, tb);
+        ghost db = self.core.acquireDataBlk();
+        r = Addr::getRef(self.core.dataPtr, 0, db);
+        out = (*r).clone();
+        dr = self.core.releaseDataBlk(ghost db);
+        return out;
     };
 };
 
-// ---- Lock-ordered RwLock<T> ----
+impl<T> Drop for OrderedMutex<T> {
+    fn drop(self: Self) -> Int {
+        if self.state.load(Ordering::Acquire) != 0 {
+            return intrinsic::trap(102);
+        };
+        return 0;
+    };
+};
 
-// Linear read guard: allows shared reads (readGet) and forbids writes (writeSet requires WriteGuard).
+// ---- Lock-ordered RwLock<T> (any T, @sharesInner, verified RwCore<T>) ----
+
+// Linear read guard: allows shared reads (readGet / withReadGuard) and forbids writes.
 linear struct OrderedReadGuard<T> {
     tok: ReadToken,
     pub lockAddr: Addr<T>,
@@ -197,7 +233,7 @@ linear struct OrderedReadGuard<T> {
     pub ghost prev: LevelTag,
 };
 
-// Linear write guard: allows both reads (writeGet) and exclusive writes (writeSet).
+// Linear write guard: allows both reads (writeGet) and exclusive writes (writeSet / withWriteGuard).
 linear struct OrderedWriteGuard<T> {
     tok: WriteToken,
     pub lockAddr: Addr<T>,
@@ -205,56 +241,39 @@ linear struct OrderedWriteGuard<T> {
     pub ghost prev: LevelTag,
 };
 
+@sharesInner
 struct OrderedRwLock<T> {
     state: AtomicU32,
     pub data: Addr<T>,
+    core: RwCore<T>,
     pub level: Int,
     backend: WaitBackend,
-    ghost blk: Block<T>,
 } invariant [{
-    affirm base(blk) = data;
-    affirm whole(blk);
-    affirm cap(blk) = 1;
-    affirm count(blk) = 1;
-    affirm filled(blk, 0) = true;
+    affirm data === core.dataPtr;
     affirm level > 0;
 }];
 
-impl<T> Drop for OrderedRwLock<T> {
-    fn drop(self: Self) -> Int {
-        return Addr::free(self.data, Addr::dropValue(self.data, 0, self.blk));
-    };
-};
-
 impl<T> OrderedRwLock<T> {
-    fn new(value: T, level: Int) -> Self
-        [{ affirm level > 0; }]
-        [{ affirm return.level = level; }]
-    {
-        (p, ghost b) = Addr::alloc(1);
-        ghost b = Addr::write(p, 0, value, b);
-        return Self {
-            state: AtomicU32::new(0),
-            data: p,
-            level: level,
-            backend: defaultBackend(),
-            blk: b,
-        };
-    };
-
     fn withBackend(value: T, level: Int, backend: WaitBackend) -> Self
         [{ affirm level > 0; }]
         [{ affirm return.level = level; }]
     {
-        (p, ghost b) = Addr::alloc(1);
-        ghost b = Addr::write(p, 0, value, b);
+        c = RwCore::new(value);
+        dp = c.dataPtr;
         return Self {
             state: AtomicU32::new(0),
-            data: p,
+            data: dp,
+            core: c,
             level: level,
             backend: backend,
-            blk: b,
         };
+    };
+
+    fn new(value: T, level: Int) -> Self
+        [{ affirm level > 0; }]
+        [{ affirm return.level = level; }]
+    {
+        return Self::withBackend(value, level, defaultBackend());
     };
 
     fn readLock(self: &Self, ghost held: Held) -> (OrderedReadGuard<T>, ghost Held)
@@ -288,6 +307,9 @@ impl<T> OrderedRwLock<T> {
         [{ affirm return.maxLevel = guard.prev.value; }]
     {
         OrderedReadGuard { tok: t, lockAddr: ignoredAddr, level: ignoredLvl, prev: prevTag } = guard;
+        if t.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
         d = unlockRead(t);
         return ghost held.restore(prevTag.value);
     };
@@ -323,8 +345,76 @@ impl<T> OrderedRwLock<T> {
         [{ affirm return.maxLevel = guard.prev.value; }]
     {
         OrderedWriteGuard { tok: t, lockAddr: ignoredAddr, level: ignoredLvl, prev: prevTag } = guard;
+        if t.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
         d = unlockWrite(t);
         return ghost held.restore(prevTag.value);
+    };
+
+    // Borrow `&T` concurrently while holding a read guard.
+    fn withReadGuard<R, F: Fn(self, &T) -> R>(self: &Self, guard: &OrderedReadGuard<T>, f: F) -> R
+        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost share = self.core.acquireReadShare();
+        r = Addr::getRef(self.core.dataPtr, 0, share);
+        res = f(r);
+        dr = self.core.releaseReadShare(ghost share);
+        return res;
+    };
+
+    // Mutate `&mut T` exclusively while holding a write guard (any T, no Copy bound).
+    fn withWriteGuard<R, F: Fn(self, &mut T) -> R>(self: &Self, guard: &OrderedWriteGuard<T>, f: F) -> R
+        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost db = self.core.acquireWriteBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        res = f(&mut val);
+        dr = self.core.writeAndReleaseWrite(val, ghost eb);
+        return res;
+    };
+
+    // Overwrite the protected T (any T, no Copy bound) while holding a write guard.
+    fn writeSet(self: &Self, guard: &OrderedWriteGuard<T>, value: T) -> Int
+        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost db = self.core.acquireWriteBlk();
+        (oldVal, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        return self.core.writeAndReleaseWrite(value, ghost eb);
+    };
+
+    // Swap in `value` and return the previous T while holding a write guard.
+    fn writeReplace(self: &Self, guard: &OrderedWriteGuard<T>, value: T) -> T
+        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
+        [{ }]
+    {
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost db = self.core.acquireWriteBlk();
+        (oldVal, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        dr = self.core.writeAndReleaseWrite(value, ghost eb);
+        return oldVal;
+    };
+
+    fn intoInner(self: Self) -> T [{ }] [{ }] {
+        OrderedRwLock { state: st, data: ignoredData, core: c, level: ignoredLvl, backend: ignoredBackend } = self;
+        if st.load(Ordering::Acquire) != 0 {
+            return intrinsic::trap(102);
+        };
+        return c.intoInner();
     };
 };
 
@@ -333,29 +423,36 @@ impl<T: Clone> OrderedRwLock<T> {
         [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
         [{ }]
     {
-        return clone(Addr::get(self.data, 0, self.blk));
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost share = self.core.acquireReadShare();
+        r = Addr::getRef(self.core.dataPtr, 0, share);
+        out = (*r).clone();
+        dr = self.core.releaseReadShare(ghost share);
+        return out;
     };
 
     fn writeGet(self: &Self, guard: &OrderedWriteGuard<T>) -> T
         [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
         [{ }]
     {
-        return clone(Addr::get(self.data, 0, self.blk));
+        if guard.tok.stateAddr != self.state.rawAddr() {
+            return intrinsic::trap(102);
+        };
+        ghost db = self.core.acquireWriteBlk();
+        r = Addr::getRef(self.core.dataPtr, 0, db);
+        out = (*r).clone();
+        dr = self.core.releaseWriteBlk(ghost db);
+        return out;
     };
 };
 
-impl<T: Copy> OrderedRwLock<T> {
-    fn writeSet(self: &Self, guard: &OrderedWriteGuard<T>, value: T) -> Int
-        [{ affirm guard.lockAddr = self.data; affirm guard.level = self.level; }]
-        [{ }]
-    {
-        (tmp, ghost tb) = Addr::alloc(1);
-        ghost tb = Addr::write(tmp, 0, value, tb);
-        elemBytes = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
-        if elemBytes > 0 {
-            d0 = memCopy(Addr::toInt(self.data), Addr::toInt(tmp), elemBytes);
+impl<T> Drop for OrderedRwLock<T> {
+    fn drop(self: Self) -> Int {
+        if self.state.load(Ordering::Acquire) != 0 {
+            return intrinsic::trap(102);
         };
-        ghost tb = Addr::dropValue(tmp, 0, tb);
-        return Addr::free(tmp, tb);
+        return 0;
     };
 };

@@ -1,12 +1,13 @@
 // Blocking synchronization primitives for std::sync, backed by WaitBackend (LinuxFutex / PortableSpin).
 //
-// Mutex<T>, RwLock<T>, and OnceCell<T> provide verified zero-assumption `&self` interior
-// mutability (Send + Sync, Arc<Mutex<T>> / Arc<RwLock<T>> / Arc<OnceCell<T>>-ready) via
-// private `atomic_invariant`-backed core structs (`MutexCore<T>` / `RwCore<T>`) owning
-// 1-slot heap allocations, paired with OS futex contention parking.
-// RwLock<T> and OnceCell<T> carry `@sharesInner` because they hand out concurrent `&T`
-// across threads, so !Sync payloads (`Cell`/`RefCell`) cannot be shared through them.
+// Mutex<T>, RwLock<T>, OnceCell<T>, and LazyLock<T, F> provide verified zero-assumption `&self`
+// interior mutability (Send + Sync, Arc<...>-ready) via private `atomic_invariant`-backed core
+// structs (`MutexCore<T>` / `RwCore<T>`) owning 1-slot heap allocations, paired with OS futex
+// contention parking. RwLock<T> and OnceCell<T> (embedded in LazyLock<T, F>) carry `@sharesInner`
+// because they hand out concurrent `&T` across threads, so !Sync payloads (`Cell`/`RefCell`)
+// cannot be shared through them.
 
+import std::core::types { Option };
 import std::core::ownership { Clone, Copy, Drop };
 import std::atomic::atomic { AtomicU32, Ordering, spinHint };
 import std::sys::linux { errTimedOut };
@@ -1606,5 +1607,96 @@ impl<T: Clone> OnceCell<T> {
             return OnceValue::Empty;
         };
         return onceReadCloned(&self.core);
+    };
+};
+
+// ---- Verified LazyLock<T, F> (&self, Send + Sync when T: Send + Sync and F: Send) ----
+//
+// Zero-boxing (unboxed `F`) lazy one-time initialization holding an initializer `F: Fn(self) -> T`
+// inside a private `MutexCore<Option<F>>` and caching the result in an `OnceCell<T>` (whose
+// `@sharesInner` attribute rejects !Sync `T` across threads while allowing `F` to capture an
+// owned !Sync value like `Cell<Int>` when moving `LazyLock` by value across threads).
+// Once initialized (`state = 2`), readers take fractional shares via `withRef` / `get`, and
+// `init` is consumed at most once outside every lock.
+
+fn lazyEnsureInit<T, F: Fn(self) -> T>(cell: &OnceCell<T>, init: &MutexCore<Option<F>>) -> Int [{ }] [{ }] ~ {
+    if cell.state.load(Ordering::Acquire) = 2 {
+        return 0;
+    };
+    c = cell.state.compareExchange(0, 1, Ordering::Acquire, Ordering::Acquire);
+    if c.ok {
+        ghost db = init.acquireDataBlk();
+        (opt, ghost eb) = Addr::take(init.dataPtr, 0, db);
+        dr = init.writeAndReleaseData(Option::None, ghost eb);
+        match opt {
+            Option::Some { value: initFn } => {
+                v = initFn();
+                ds = onceStoreValue(&cell.state, &cell.core, cell.backend, v);
+                return 0;
+            },
+            Option::None => {
+                return intrinsic::trap(102);
+            },
+        };
+        return intrinsic::trap(102);
+    };
+    cur = c.value;
+    while cur != 2 [{ }] ~ {
+        if cur = 1 {
+            m = cell.state.compareExchange(1, 3, Ordering::Acquire, Ordering::Acquire);
+            cur = if m.ok { 3 } else { m.value };
+        };
+        if cur = 3 {
+            dw = waitWordWith(cell.backend, cell.state.rawAddr(), 3);
+            cur = cell.state.load(Ordering::Acquire);
+        };
+    };
+    return 0;
+};
+
+struct LazyLock<T, F> {
+    cell: OnceCell<T>,
+    init: MutexCore<Option<F> >,
+};
+
+impl<T, F: Fn(self) -> T> LazyLock<T, F> {
+    fn withBackend(init: F, backend: WaitBackend) -> Self [{ }] [{ }] {
+        return Self {
+            cell: OnceCell::withBackend(backend),
+            init: MutexCore::new(Option::Some { value: init }),
+        };
+    };
+
+    fn new(init: F) -> Self [{ }] [{ }] {
+        return Self::withBackend(init, defaultBackend());
+    };
+
+    fn isInitialized(self: &Self) -> Bool [{ }] [{ }] {
+        return self.cell.isInitialized();
+    };
+
+    // Borrow `&T` via `&self`, running the stored initializer at most once on first access.
+    fn withRef<R, G: Fn(self, &T) -> R>(self: &Self, f: G) -> R [{ }] [{ }] ~ {
+        d = lazyEnsureInit(&self.cell, &self.init);
+        return onceReadTrap(&self.cell.core, f);
+    };
+
+    // Consume the LazyLock and return `OnceValue::Value` if already initialized, else `OnceValue::Empty`.
+    fn intoInner(self: Self) -> OnceValue<T> [{ }] [{ }] {
+        LazyLock { cell: cell, init: ignoredInit } = self;
+        return cell.intoInner();
+    };
+};
+
+impl<T: Clone, F: Fn(self) -> T> LazyLock<T, F> {
+    // Initialize if needed (publishing state = 2 before cloning) and return a clone of `T`.
+    fn get(self: &Self) -> T [{ }] [{ }] ~ {
+        d = lazyEnsureInit(&self.cell, &self.init);
+        ov = onceReadCloned(&self.cell.core);
+        match ov {
+            OnceValue::Value { value: v } => { return v; },
+            OnceValue::Empty => { return intrinsic::trap(102); },
+        };
+        return intrinsic::trap(102);
     };
 };
