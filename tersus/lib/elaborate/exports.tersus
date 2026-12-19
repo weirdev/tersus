@@ -2,7 +2,7 @@ import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstEntries, AstEntry, Ast
 import data::codec::codec { catStrS, catSStr, GenericArg, Region, Type, catStrings, isRegionParamName };
 import data::meta::meta { Span, localExternSymbol };
 import data::defs::defs { DefKind, DefEntry, FnTraitKind, LangItem, defKindTag, defFlagsPackFull, langItemFromAttrName, splitDefPath };
-import elaborate::asyncfn { asyncFutureName, asyncImplFnName, isAsyncDecl };
+import elaborate::asyncfn { asyncAssocFutureName, asyncFutureName, asyncImplFnName, emitAsyncAssocBoundsNode, isAsyncDecl, isHiddenAsyncAssocName };
 import elaborate::check { functionValue, stmtOf };
 import elaborate::core { baseNameOf };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitStatements, emitType, emitTypes, emitValidations };
@@ -163,14 +163,29 @@ fn computeImplicitRegions(st: St, stmts: &List<Int>) -> St ~ {
     return st;
 };
 
+fn peelPredeclareAttrs(st: &St, stmt0: AstStatement) -> (AstStatement, List<Int>) ~ {
+    stmt = stmt0;
+    let attrs: List<Int> = [];
+    peeling = true;
+    while peeling ~ {
+        if stmt is AstStatement::AttrDef {
+            ad0 = stmt as AstStatement::AttrDef;
+            attrs.push(ad0.attrs);
+            stmt = stmtOf(st, ad0.s);
+        } else if stmt is AstStatement::WhereDef {
+            stmt = stmtOf(st, (stmt as AstStatement::WhereDef).s);
+        } else {
+            peeling = false;
+        };
+    };
+    return (stmt, attrs);
+};
+
 // The declarations predeclared, the first of a name winning (predeclareOwn)
 fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
     i = size(stmts) - 1;
     while i >= 0 [{ affirm i < size(stmts); }] shrinks i + 1 {
-        stmt = stmtOf(st, get(stmts, i));
-        if stmt is AstStatement::AttrDef { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
-        if stmt is AstStatement::WhereDef { stmt = stmtOf(st, (stmt as AstStatement::WhereDef).s); };
-        if stmt is AstStatement::AttrDef { stmt = stmtOf(st, (stmt as AstStatement::AttrDef).s); };
+        (stmt, attrNodesPre) = peelPredeclareAttrs(&st, stmtOf(st, get(stmts, i)));
         if (stmt is AstStatement::StructDef) {
                 sd = stmt as AstStatement::StructDef;
                 n = sd.n; ps = sd.ps; fs = sd.fs;
@@ -276,6 +291,42 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                                 };
                             };
                             tcs.push(TraitAssocConst { name: nameText(&st.nodes, tcd.n), tyNode: tcd.ty, insNode: tcd.ins, hasDefault: hasDe, defaultExprNode: deId });
+                        };
+                    };
+                    if size(&attrNodesPre) > 0 {
+                        let preAsyncMs: List<String> = [];
+                        for aiPre in 0..size(&attrNodesPre) {
+                            aIdsPre = listItems(&st.nodes, get(&attrNodesPre, aiPre));
+                            for ajPre in 0..size(&aIdsPre) {
+                                aNodPre = nodeIn(&st.nodes, get(&aIdsPre, ajPre));
+                                if aNodPre is AstNode::Attr {
+                                    avPre = (aNodPre as AstNode::Attr).value;
+                                    if nameText(&st.nodes, avPre.n).eqStr("$asyncMethod") && avPre.arg is AstAttrArg::StrArg {
+                                        preAsyncMs.push(nameText(&st.nodes, (avPre.arg as AstAttrArg::StrArg).v));
+                                    };
+                                };
+                            };
+                        };
+                        if size(&preAsyncMs) > 0 {
+                            futProtoPre = protocolName(&st, "Future");
+                            if size(&futProtoPre.bytes) > 0 {
+                                for fiPre in 0..size(&traitFnIds) {
+                                    fnodPre = nodeIn(&st.nodes, get(&traitFnIds, fiPre));
+                                    if fnodPre is AstNode::TraitFn {
+                                        tfPre = (fnodPre as AstNode::TraitFn).value;
+                                        mNamePre = nameText(&st.nodes, tfPre.n);
+                                        if indexIn(&preAsyncMs, &mNamePre) >= 0 {
+                                            aFutNamePre = asyncAssocFutureName(&mNamePre);
+                                            tfSigPre = signatureOf(&st.nodes, tfPre.sig);
+                                            st = emitAsyncAssocBoundsNode(st, &aFutNamePre, &futProtoPre, tfSigPre.ret);
+                                            bsNodePre = st.nid;
+                                            dEm9 = emitIn(&mut st, AstNode::WherePreds { value: AstWherePreds::End });
+                                            whNodePre = st.nid;
+                                            tas.push(TraitAssocType { name: aFutNamePre, gatParams: [], boundsNode: bsNodePre, whereNode: whNodePre, hasDefault: false, defaultTyNode: 0 - 1 });
+                                        };
+                                    };
+                                };
+                            };
                         };
                     };
                     st.traits.insert(clone(name)); st.traitFns.insert(clone(name), traitFnIds); st.traitParams.insert(clone(name), traitParamNames); st.traitSupers.insert(clone(name), traitSuperRefs);
@@ -1020,6 +1071,44 @@ fn stripTraitFnBodies(st: St, fsNode: Int) -> St ~ {
     };
     return st;
 };
+fn appendHiddenTraitAssocItems(st: St, name: &String, tdItems: Int) -> St ~ {
+    taExpIdx = st.traitAssocTypes.lookupIndex(name);
+    if taExpIdx < 0 { st.nid = tdItems; return st; };
+    let hiddenTas: List<TraitAssocType> = [];
+    taExpList = st.traitAssocTypes.valueRefAt(taExpIdx);
+    nTaE = size(taExpList);
+    for taiE in 0..nTaE {
+        if taiE < size(*taExpList) {
+            taE = &get(*taExpList, taiE);
+            if isHiddenAsyncAssocName(&(*taE).name) {
+                hiddenTas.push(clone(*taE));
+            };
+        };
+    };
+    if size(&hiddenTas) = 0 { st.nid = tdItems; return st; };
+    origItemIds = listItems(&st.nodes, tdItems);
+    let allItemIds: List<Int> = [];
+    nOrig = size(&origItemIds);
+    for oii in 0..nOrig {
+        if oii < size(&origItemIds) { allItemIds.push(get(&origItemIds, oii)); };
+    };
+    noGPs = [];
+    st = emitNames(st, &noGPs);
+    emptyGPsNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::OptType { value: AstOptType::NoType });
+    noDefTyNode = st.nid;
+    nHid = size(&hiddenTas);
+    for hti in 0..nHid {
+        if hti < size(&hiddenTas) {
+            hta = &get(hiddenTas, hti);
+            st = emitName(st, clone((*hta).name));
+            htaNameNode = st.nid;
+            dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::TraitTypeDef { n: htaNameNode, ps: emptyGPsNode, bs: (*hta).boundsNode, wh: (*hta).whereNode, defTy: noDefTyNode } });
+            allItemIds.push(st.nid);
+        };
+    };
+    return emitStatements(st, &allItemIds);
+};
 fn traitsSection(st: St, original: &List<Int>) -> St ~ {
     traits = [];
     for s in original {
@@ -1034,8 +1123,10 @@ fn traitsSection(st: St, original: &List<Int>) -> St ~ {
             };
             st = stripTraitFnBodies(st, td.fs);
             fsStripped = st.nid;
+            st = appendHiddenTraitAssocItems(st, &name, td.items);
+            itemsOut = st.nid;
             st = emitName(st, clone(name));
-            ndEm9 = AstNode::Entry { value: AstEntry::TraitEntry { n: st.nid, supers: td.supers, wh: whNode, fs: fsStripped, items: td.items } }; dEm9 = emitIn(&mut st, ndEm9);
+            ndEm9 = AstNode::Entry { value: AstEntry::TraitEntry { n: st.nid, supers: td.supers, wh: whNode, fs: fsStripped, items: itemsOut } }; dEm9 = emitIn(&mut st, ndEm9);
             traits = replaceKeyed(traits, Keyed { a: name, b: String::new(), node: st.nid });
         };
     };
