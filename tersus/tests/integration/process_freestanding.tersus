@@ -1,0 +1,379 @@
+// Freestanding integration test for std::process and std::async::process.
+// Exercises Command, fromExecFd, Stdio (Inherit/Null/Piped/FromFd), Child pipes,
+// large (~101 KiB each, >200 KiB total) concurrent stdout+stderr without deadlock,
+// outputBounded fail-closed (stdout + stderr), currentDir, CLOEXEC exec-error
+// propagation, embedded-NUL & negative-fd rejection, kill/signal/ExitStatus edge
+// words, Child::drop, stackLimit, AsyncCommand/AsyncChild/AsyncChildStderr + join2
+// + early-dropped AsyncProcFuture, and strict /proc/self/fd conservation.
+import std::sys::exit { rtEntryFinish };
+import std::sys::linux { oCloexec, oRdonly, sysClose, sysOpenAt };
+import std::core::storage { listByteSlicePtr };
+import std::io { IoErrorKind, Read, Write, readAll, writeStr };
+import std::fs::fs { readDir };
+import std::future::future { blockOn };
+import std::async::combinators { join2 };
+import std::process {
+    Child, ChildStdin, ChildStdout, ChildStderr, Command, ExitStatus, Output, Stdio,
+    id, pollPipeEvents, setFdNonblocking, tryWaitPid, waitPid
+};
+import std::async::process {
+    AsyncChild, AsyncChildStderr, AsyncChildStdin, AsyncChildStdout, AsyncCommand
+};
+
+fn fail(msg: &String) -> Int ~ {
+    d0 = "FAIL process_freestanding: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn failStr(msg: Str) -> Int ~ {
+    s = String::fromStr(msg);
+    return fail(&s);
+};
+
+fn countOpenFds() -> Int ~ {
+    r = readDir(String::fromStr("/proc/self/fd"));
+    if r is Result::Err { return 0 - 1; };
+    return size(&(r as Result::Ok).value);
+};
+
+fn testUnwaitedChildDrop() -> Int ~ {
+    cr = Command::new(String::fromStr("/bin/true")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    if cr is Result::Err { return 1; };
+    c = cr.unwrap();
+    // Intentionally return without calling wait() so Child::drop closes all 3 pipe fds & non-blockingly reaps.
+    if c.id() <= 0 { return 2; };
+    return 0;
+};
+
+fn testSyncProcess() -> Int ~ {
+    // 1. id() > 0
+    if id() <= 0 { return failStr("id() must be > 0"); };
+
+    // 2. Basic Command::new + arg/args + output()
+    let extra: List<String> = [String::fromStr("hello"), String::fromStr("tersus")];
+    rEcho = Command::new(String::fromStr("/bin/echo")).args(&extra).output();
+    if rEcho is Result::Err { return failStr("/bin/echo output() failed"); };
+    oEcho = (rEcho as Result::Ok).value;
+    if !oEcho.status.success() { return failStr("/bin/echo status not success"); };
+    if !(oEcho.status.code() is Option::Some) || (oEcho.status.code() as Option::Some).value != 0 {
+        return failStr("/bin/echo code() != Some(0)");
+    };
+    if !(oEcho.status.signal() is Option::None) { return failStr("/bin/echo signal() must be None"); };
+    if !String::fromBytes(oEcho.stdout).eqStr("hello tersus\n") { return failStr("/bin/echo stdout mismatch"); };
+    if size(&oEcho.stderr) != 0 { return failStr("/bin/echo stderr not empty"); };
+
+    // 3. Non-zero exit + stderr capture
+    rErr = Command::new(String::fromStr("/bin/sh")).arg(String::fromStr("-c")).arg(String::fromStr("printf 'out-ok'; printf 'err-msg\\n' >&2; exit 7")).output();
+    if rErr is Result::Err { return failStr("sh non-zero output() failed"); };
+    oErr = (rErr as Result::Ok).value;
+    if oErr.status.success() || oErr.status.exitCodeCompat() != 7 { return failStr("expected exit code 7"); };
+    if !String::fromBytes(oErr.stdout).eqStr("out-ok") { return failStr("sh stdout mismatch"); };
+    if !String::fromBytes(oErr.stderr).eqStr("err-msg\n") { return failStr("sh stderr mismatch"); };
+
+    // 4. Piped stdin/stdout/stderr via Child::takeStdin/takeStdout/takeStderr + wait/tryWait
+    crCat = Command::new(String::fromStr("/bin/cat"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    if crCat is Result::Err { return failStr("cat spawn failed"); };
+    cCat = crCat.unwrap();
+    if cCat.id() <= 0 { return failStr("child id() must be > 0"); };
+    inOpt = cCat.takeStdin();
+    outOpt = cCat.takeStdout();
+    errOpt = cCat.takeStderr();
+    if (inOpt is Option::None) || (outOpt is Option::None) || (errOpt is Option::None) {
+        return failStr("takeStdin/Stdout/Stderr returned None");
+    };
+    if !(cCat.takeStdin() is Option::None) { return failStr("second takeStdin must be None"); };
+    cIn = inOpt.unwrap();
+    cOut = outOpt.unwrap();
+    cErr = errOpt.unwrap();
+    wRes = writeStr(&mut cIn, String::fromStr("piped-round-trip-123\n"));
+    if wRes is Result::Err { return failStr("ChildStdin writeStr failed"); };
+    clIn = cIn.close();
+    if clIn is Result::Err { return failStr("ChildStdin close failed"); };
+    gotOut = readAll(&mut cOut, 4096);
+    gotErr = readAll(&mut cErr, 4096);
+    if (gotOut is Result::Err) || (gotErr is Result::Err) { return failStr("ChildStdout/Stderr readAll failed"); };
+    if !String::fromBytes((gotOut as Result::Ok).value).eqStr("piped-round-trip-123\n") {
+        return failStr("piped cat stdout mismatch");
+    };
+    if size(&(gotErr as Result::Ok).value) != 0 { return failStr("piped cat stderr not empty"); };
+    wCat = cCat.wait();
+    if (wCat is Result::Err) || !(wCat as Result::Ok).value.success() { return failStr("cat wait failed"); };
+    // tryWait after reap returns cached ExitStatus
+    twCat = cCat.tryWait();
+    if (twCat is Result::Err) || !((twCat as Result::Ok).value is Option::Some) {
+        return failStr("tryWait after reap must return Some");
+    };
+
+    // 5. Large concurrent stdout (>96 KiB) + stderr (>96 KiB): proves poll(2) multiplexer has zero pipe deadlock
+    rBig = Command::new(String::fromStr("/bin/sh"))
+        .arg(String::fromStr("-c"))
+        .arg(String::fromStr("i=0; line='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'; while [ $i -lt 1600 ]; do printf '%s\\n' \"$line\"; printf '%s\\n' \"$line\" >&2; i=$((i+1)); done"))
+        .output();
+    if rBig is Result::Err { return failStr("large concurrent stdout+stderr output() failed"); };
+    oBig = (rBig as Result::Ok).value;
+    if !oBig.status.success() { return failStr("large concurrent sh did not exit 0"); };
+    if size(&oBig.stdout) != 104000 || size(&oBig.stderr) != 104000 {
+        return failStr("large concurrent stdout/stderr byte count mismatch");
+    };
+
+    // 6. outputBounded fail-closed when stdout or stderr exceeds cap
+    rCap = Command::new(String::fromStr("/bin/sh"))
+        .arg(String::fromStr("-c"))
+        .arg(String::fromStr("printf '0123456789abcdef0123456789abcdef'"))
+        .outputBounded(16, 1024);
+    if !(rCap is Result::Err) || (rCap as Result::Err).error.kind != IoErrorKind::InvalidInput {
+        return failStr("outputBounded must fail closed with InvalidInput when stdout cap exceeded");
+    };
+    rCapErr = Command::new(String::fromStr("/bin/sh"))
+        .arg(String::fromStr("-c"))
+        .arg(String::fromStr("printf '0123456789abcdef0123456789abcdef' >&2"))
+        .outputBounded(1024, 16);
+    if !(rCapErr is Result::Err) || (rCapErr as Result::Err).error.kind != IoErrorKind::InvalidInput {
+        return failStr("outputBounded must fail closed with InvalidInput when stderr cap exceeded");
+    };
+
+    // 7. currentDir("/tmp")
+    rPwd = Command::new(String::fromStr("/bin/pwd")).currentDir(String::fromStr("/tmp")).output();
+    if rPwd is Result::Err { return failStr("pwd with currentDir failed"); };
+    oPwd = (rPwd as Result::Ok).value;
+    if !oPwd.status.success() || !String::fromBytes(oPwd.stdout).eqStr("/tmp\n") {
+        return failStr("currentDir('/tmp') mismatch");
+    };
+
+    // 8. Missing executable -> IoErrorKind::NotFound via CLOEXEC error pipe
+    rMiss = Command::new(String::fromStr("/no/such/tersus-binary-999999")).spawn();
+    if !(rMiss is Result::Err) || (rMiss as Result::Err).error.kind != IoErrorKind::NotFound {
+        return failStr("missing executable must return Err(NotFound)");
+    };
+
+    // 9. Missing currentDir -> Err(NotFound) via CLOEXEC error pipe
+    rBadDir = Command::new(String::fromStr("/bin/true")).currentDir(String::fromStr("/no/such/tersus-dir-999999")).spawn();
+    if !(rBadDir is Result::Err) || (rBadDir as Result::Err).error.kind != IoErrorKind::NotFound {
+        return failStr("missing currentDir must return Err(NotFound)");
+    };
+
+    // 10. Embedded NUL rejection in program, arg, and currentDir
+    let nulBs: List<Byte> = [toByte(97), toByte(0), toByte(98)];
+    nulStr = String::fromBytes(nulBs);
+    rNul1 = Command::new(&nulStr).spawn();
+    rNul2 = Command::new(String::fromStr("/bin/true")).arg(&nulStr).spawn();
+    rNul3 = Command::new(String::fromStr("/bin/true")).currentDir(&nulStr).spawn();
+    if !(rNul1 is Result::Err) || !(rNul2 is Result::Err) || !(rNul3 is Result::Err) {
+        return failStr("embedded NUL in program/arg/cwd must be rejected");
+    };
+
+    // 11. kill() + wait() -> signal() == Some(9), code() == None, exitCodeCompat() == 137; kill() after wait() is Ok
+    crSlp = Command::new(String::fromStr("/bin/sleep")).arg(String::fromStr("60")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if crSlp is Result::Err { return failStr("sleep spawn failed"); };
+    cSlp = crSlp.unwrap();
+    kr = cSlp.kill();
+    if kr is Result::Err { return failStr("child kill() failed"); };
+    wrSlp = cSlp.wait();
+    if wrSlp is Result::Err { return failStr("killed child wait() failed"); };
+    stSlp = (wrSlp as Result::Ok).value;
+    if stSlp.success() || !(stSlp.code() is Option::None) { return failStr("killed child must have code() == None"); };
+    if !(stSlp.signal() is Option::Some) || (stSlp.signal() as Option::Some).value != 9 || stSlp.exitCodeCompat() != 137 {
+        return failStr("killed child signal() != Some(9) or exitCodeCompat != 137");
+    };
+    if cSlp.kill() is Result::Err { return failStr("kill() after wait() must be a no-op Ok"); };
+
+    // 11b. ExitStatus core-dump (0x80 | 11 = 139), stopped (0x137f), continued (0xffff)
+    stCore = ExitStatus::fromRaw(139);
+    if stCore.success() || !(stCore.code() is Option::None) || !(stCore.signal() is Option::Some)
+        || (stCore.signal() as Option::Some).value != 11 || stCore.exitCodeCompat() != 139
+    {
+        return failStr("ExitStatus core-dump bit 0x80 decoding mismatch");
+    };
+    stStop = ExitStatus::fromRaw(4991);
+    if stStop.success() || !(stStop.code() is Option::None) || !(stStop.signal() is Option::None) {
+        return failStr("ExitStatus stopped (0x137f) must have code=None and signal=None");
+    };
+    stCont = ExitStatus::fromRaw(65535);
+    if stCont.success() || !(stCont.code() is Option::None) || !(stCont.signal() is Option::None) {
+        return failStr("ExitStatus continued (0xffff) must have code=None and signal=None");
+    };
+
+    // 11c. Writing to ChildStdin after child exits returns Err(BrokenPipe) without SIGPIPE killing parent
+    crBp = Command::new(String::fromStr("/bin/true")).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if crBp is Result::Err { return failStr("BrokenPipe child spawn failed"); };
+    cBp = crBp.unwrap();
+    bpInOpt = cBp.takeStdin();
+    if bpInOpt is Option::None { return failStr("BrokenPipe child takeStdin None"); };
+    bpIn = bpInOpt.unwrap();
+    dWBp = cBp.wait();
+    wBp = writeStr(&mut bpIn, String::fromStr("should-return-epipe\n"));
+    if !(wBp is Result::Err) || (wBp as Result::Err).error.kind != IoErrorKind::BrokenPipe {
+        return failStr("ChildStdin write after child exit must return Err(BrokenPipe), not SIGPIPE");
+    };
+    dClBp = bpIn.close();
+
+    // 11d. Large (>128 KiB) write to child that reads 1 byte and closes stdin (exercises Linux pipe_write positive short-write SIGPIPE)
+    crShortBp = Command::new(String::fromStr("/bin/sh")).arg(String::fromStr("-c")).arg(String::fromStr("dd bs=1 count=1 >/dev/null 2>&1")).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if crShortBp is Result::Err { return failStr("short-write BrokenPipe child spawn failed"); };
+    cShortBp = crShortBp.unwrap();
+    sBpInOpt = cShortBp.takeStdin();
+    if sBpInOpt is Option::None { return failStr("short-write BrokenPipe takeStdin None"); };
+    sBpIn = sBpInOpt.unwrap();
+    let bigWriteBs: List<Byte> = [];
+    for bi in 0..262144 { bigWriteBs.push(toByte(65)); };
+    wShortBp = sBpIn.write(&bigWriteBs, 0, 262144);
+    // First write may return either Ok(partial) with SIGPIPE drained OR Err(BrokenPipe); subsequent write after wait must be Err(BrokenPipe) without terminating parent.
+    dWShort = cShortBp.wait();
+    wShortBp2 = sBpIn.write(&bigWriteBs, 0, 4096);
+    if !(wShortBp2 is Result::Err) || (wShortBp2 as Result::Err).error.kind != IoErrorKind::BrokenPipe {
+        return failStr("short-write BrokenPipe follow-up write must return Err(BrokenPipe)");
+    };
+    dClShort = sBpIn.close();
+
+    // 12. Command::fromExecFd (execveat AT_EMPTY_PATH), negative-fd rejection, Stdio::fromRawFd, Child::drop, stackLimit
+    rNegExec = Command::fromExecFd(0 - 1, String::fromStr("/bin/true")).spawn();
+    if !(rNegExec is Result::Err) || (rNegExec as Result::Err).error.kind != IoErrorKind::InvalidInput {
+        return failStr("Command::fromExecFd(-1, ...) must fail closed with InvalidInput");
+    };
+    rNegStdio = Command::new(String::fromStr("/bin/true")).stdin(Stdio::fromRawFd(0 - 1)).spawn();
+    if !(rNegStdio is Result::Err) || (rNegStdio as Result::Err).error.kind != IoErrorKind::InvalidInput {
+        return failStr("Stdio::fromRawFd(-1) must fail closed with InvalidInput");
+    };
+
+    // Stdio::fromRawFd piping child 1's stdout into child 2's stdin (caller keeps ownership of pOut)
+    crP1 = Command::new(String::fromStr("/bin/printf")).arg(String::fromStr("from-raw-fd-ok")).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    if crP1 is Result::Err { return failStr("Stdio::fromRawFd producer spawn failed"); };
+    cP1 = crP1.unwrap();
+    pOutOpt = cP1.takeStdout();
+    if pOutOpt is Option::None { return failStr("Stdio::fromRawFd producer takeStdout None"); };
+    pOut = pOutOpt.unwrap();
+    rP2 = Command::new(String::fromStr("/bin/cat")).stdin(Stdio::fromRawFd(pOut.asRawFd())).output();
+    dWP1 = cP1.wait();
+    if rP2 is Result::Err { return failStr("Stdio::fromRawFd consumer output() failed"); };
+    oP2 = (rP2 as Result::Ok).value;
+    if !oP2.status.success() || !String::fromBytes(oP2.stdout).eqStr("from-raw-fd-ok") {
+        return failStr("Stdio::fromRawFd piped content mismatch");
+    };
+    if pOut.close() is Result::Err { return failStr("Stdio::fromRawFd caller pOut.close() failed (double-closed?)"); };
+
+    // Child::drop on unwaited child closes all 3 pipe fds cleanly without leaking
+    if testUnwaitedChildDrop() != 0 { return failStr("testUnwaitedChildDrop failed"); };
+
+    let truePathBs: List<Byte> = [
+        toByte(47), toByte(98), toByte(105), toByte(110), toByte(47),
+        toByte(116), toByte(114), toByte(117), toByte(101), toByte(0)
+    ];
+    tFd = sysOpenAt(listByteSlicePtr(&truePathBs, 0, 10), intrinsic::bitOr(oRdonly(), oCloexec()), 0);
+    if tFd < 0 { return failStr("could not open /bin/true for fromExecFd test"); };
+    rExecFd = Command::fromExecFd(tFd, String::fromStr("true-fd")).raiseStackLimit(true).status();
+    dcT = sysClose(tFd);
+    if (rExecFd is Result::Err) || !(rExecFd as Result::Ok).value.success() {
+        return failStr("Command::fromExecFd(/bin/true) failed");
+    };
+    rStk = Command::new(String::fromStr("/bin/true")).stackLimit(16777216).status();
+    if (rStk is Result::Err) || !(rStk as Result::Ok).value.success() {
+        return failStr("Command::stackLimit(16 MiB) failed");
+    };
+
+    return 0;
+};
+
+async fn testAsyncProcess() -> Int ~ {
+    // 13. Concurrent join2(AsyncCommand::output(), AsyncCommand::output()) + outputBounded
+    c1 = AsyncCommand::new(String::fromStr("/bin/echo")).arg(String::fromStr("async-one"));
+    c2 = AsyncCommand::new(String::fromStr("/bin/echo")).arg(String::fromStr("async-two"));
+    (r1, r2) = await join2(c1.output(), c2.output());
+    if (r1 is Result::Err) || (r2 is Result::Err) { return failStr("concurrent AsyncCommand::output failed"); };
+    o1 = (r1 as Result::Ok).value;
+    o2 = (r2 as Result::Ok).value;
+    if !String::fromBytes(o1.stdout).eqStr("async-one\n") || !String::fromBytes(o2.stdout).eqStr("async-two\n") {
+        return failStr("concurrent AsyncCommand stdout mismatch");
+    };
+    rAsyncCap = await AsyncCommand::new(String::fromStr("/bin/printf")).arg(String::fromStr("0123456789abcdef")).outputBounded(4, 64);
+    if !(rAsyncCap is Result::Err) || (rAsyncCap as Result::Err).error.kind != IoErrorKind::InvalidInput {
+        return failStr("AsyncCommand::outputBounded must fail closed with InvalidInput");
+    };
+
+    // 14. AsyncChild piped stdin + stdout + stderr + wait() + early-dropped AsyncProcFuture
+    cr = await AsyncCommand::new(String::fromStr("/bin/sh"))
+        .arg(String::fromStr("-c"))
+        .arg(String::fromStr("cat; printf 'async-err-ok' >&2"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    if cr is Result::Err { return failStr("AsyncCommand::spawn failed"); };
+    ac = cr.unwrap();
+    inOpt = ac.takeStdin();
+    outOpt = ac.takeStdout();
+    errOpt = ac.takeStderr();
+    if (inOpt is Option::None) || (outOpt is Option::None) || (errOpt is Option::None) {
+        return failStr("AsyncChild takeStdin/Stdout/Stderr None");
+    };
+    aIn = inOpt.unwrap();
+    aOut = outOpt.unwrap();
+    aErr = errOpt.unwrap();
+    wR = await aIn.writeStrAsync(String::fromStr("async-pipe-ok\n"));
+    if wR is Result::Err { return failStr("AsyncChildStdin::writeStrAsync failed"); };
+    dCl = wR.unwrap().close();
+    (rOut, rErr) = await join2(aOut.readToEndAsync(4096), aErr.readToEndAsync(4096));
+    if (rOut is Result::Err) || (rErr is Result::Err) { return failStr("AsyncChildStdout/Stderr readToEndAsync failed"); };
+    if !String::fromBytes((rOut as Result::Ok).value).eqStr("async-pipe-ok\n") {
+        return failStr("AsyncChildStdout content mismatch");
+    };
+    if !String::fromBytes((rErr as Result::Ok).value).eqStr("async-err-ok") {
+        return failStr("AsyncChildStderr content mismatch");
+    };
+    wSt = await ac.wait();
+    if (wSt is Result::Err) || !(wSt as Result::Ok).value.success() {
+        return failStr("AsyncChild::wait failed");
+    };
+
+    // 14b. AsyncChildStdin::writeStrAsync after child exit returns Err(BrokenPipe) without SIGPIPE killing parent
+    crABp = await AsyncCommand::new(String::fromStr("/bin/true")).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    if crABp is Result::Err { return failStr("Async BrokenPipe child spawn failed"); };
+    acBp = crABp.unwrap();
+    aBpInOpt = acBp.takeStdin();
+    if aBpInOpt is Option::None { return failStr("Async BrokenPipe takeStdin None"); };
+    aBpIn = aBpInOpt.unwrap();
+    dWABp = await acBp.wait();
+    wABp = await aBpIn.writeStrAsync(String::fromStr("async-should-return-epipe\n"));
+    if !(wABp is Result::Err) || (wABp as Result::Err).error.kind != IoErrorKind::BrokenPipe {
+        return failStr("AsyncChildStdin writeStrAsync after child exit must return Err(BrokenPipe), not SIGPIPE");
+    };
+
+    // Drop an unpolled AsyncProcFuture (tests cancellation-safe cleanup without leaks),
+    // then run one quick status() so the pool settles before /proc/self/fd measurement.
+    droppedFut = AsyncCommand::new(String::fromStr("/bin/true")).status();
+    dSettle = await AsyncCommand::new(String::fromStr("/bin/true")).status();
+    return 0;
+};
+
+fn testAll() -> Int ~ {
+    // Warm up ioThreadPool before measuring fd baseline so pool internal fds are excluded.
+    warm = blockOn(AsyncCommand::new(String::fromStr("/bin/true")).status());
+    if warm is Result::Err { return failStr("warmup AsyncCommand::status failed"); };
+
+    fdBefore = countOpenFds();
+    if fdBefore <= 0 { return failStr("could not read /proc/self/fd"); };
+
+    rc1 = testSyncProcess();
+    if rc1 != 0 { return rc1; };
+
+    rc2 = blockOn(testAsyncProcess());
+    if rc2 != 0 { return rc2; };
+
+    fdAfter = countOpenFds();
+    if fdAfter != fdBefore {
+        sb = String::fromInt(fdBefore);
+        sa = String::fromInt(fdAfter);
+        msg = String::fromStr("fd leak detected: before=").concat(&sb).concatStr(" after=").concat(&sa);
+        return fail(&msg);
+    };
+
+    dOk = "PROCESS_FREESTANDING_OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());

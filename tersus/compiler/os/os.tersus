@@ -1,9 +1,6 @@
 import std::core::storage { listByteSlicePtr };
-import std::sys::console { rtFlushStdout, rtFlushStderr };
-import std::sys::io { slotEnvp };
-import std::sys::mem { rtLoadWord };
 import std::sys::exit { rtShutdownDefaultIoPool };
-import std::sys::linux { errIntr, nrExecve, nrFork, nrWait4, oRdonly, pageAlloc, pageFree, rlimitStack, sysClose, sysExit, sysGetPid, sysOpenAt, sysPrlimit64, sysRead, sysWrite, sysWriteAll };
+import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, seekSet, sysClose, sysLseek, sysRead, sysWait4, sysWrite, sysWriteAll, sysWriteNoSigpipe };
 import std::sys::sha256 { Sha256State, sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
 import std::io::io { IoErrorKind, Read, SeekFrom, readAll, writeStr };
 import std::fs::fs;
@@ -11,6 +8,7 @@ import std::fs::fs { FileType, Metadata, OpenOptions };
 import std::env { var, currentDir, currentExe };
 import std::time { Instant };
 import std::os::linux { Memfd };
+import std::process { Command, ExitStatus, Stdio, pollPipeEvents, setFdNonblocking, waitPid };
 
 struct MaybeString { pub ok: Bool, pub value: String };
 impl Clone for MaybeString { };
@@ -26,20 +24,6 @@ impl Clone for Worker { };
 
 struct DirListing { pub ok: Bool, pub dirs: List<String>, pub files: List<String> };
 impl Clone for DirListing { };
-fn nrFstat() -> Int [{ }] [{ }] { return 5; };
-fn nrPoll() -> Int [{ }] [{ }] { return 7; };
-fn nrLseek() -> Int [{ }] [{ }] { return 8; };
-fn nrDup2() -> Int [{ }] [{ }] { return 33; };
-fn nrFcntl() -> Int [{ }] [{ }] { return 72; };
-fn nrChdir() -> Int [{ }] [{ }] { return 80; };
-fn nrPipe2() -> Int [{ }] [{ }] { return 293; };
-fn nrExecveat() -> Int [{ }] [{ }] { return 322; };
-fn oCloexec() -> Int [{ }] [{ }] { return 524288; };
-fn oNonblock() -> Int [{ }] [{ }] { return 2048; };
-fn fGetfl() -> Int [{ }] [{ }] { return 3; };
-fn fSetfl() -> Int [{ }] [{ }] { return 4; };
-fn atEmptyPath() -> Int [{ }] [{ }] { return 4096; };
-fn errAgain() -> Int [{ }] [{ }] { return 0 - 11; };
 fn copyStrToBuf(s: &String, dest: Int, cap: Int) -> Int [{ affirm cap > 0; }] [{ affirm return >= 0 - 1; affirm return < cap; }] ~ {
     n = size(&s.bytes);
     if n >= cap { return 0 - 1; };
@@ -423,7 +407,7 @@ fn createMemfd(name: &String, sealable: Bool) -> Int ~ {
     return mr.unwrap().intoRawFd();
 };
 fn seekStart(fd: Int) -> Bool ~ {
-    return intrinsic::syscall3(nrLseek(), fd, 0, 0) = 0;
+    return sysLseek(fd, 0, seekSet()) = 0;
 };
 
 fn stringToMemfd(name: &String, data: &String) -> Int ~ {
@@ -432,37 +416,16 @@ fn stringToMemfd(name: &String, data: &String) -> Int ~ {
     return mr.unwrap().intoRawFd();
 };
 
-fn waitStatusCode(statusWord: Int) -> Int ~ {
-    sig = intrinsic::bitAnd(statusWord, 127);
-    if sig != 0 { return 128 + sig; };
-    return intrinsic::bitAnd(statusWord / 256, 255);
-};
 fn waitPidExit(pid: Int) -> Int ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return 0 - 1; };
-    w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
-    while w = errIntr() [{ }] ~ {
-        w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
-    };
-    if w != pid {
-        d0 = pageFree(buf, 4096);
-        return 0 - 1;
-    };
-    // status is 32-bit int at buf
-    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
-    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
-    st = lo + hi * 65536;
-    d1 = pageFree(buf, 4096);
-    return waitStatusCode(st);
+    wr = waitPid(pid);
+    if wr is Result::Err { return 0 - 1; };
+    return (wr as Result::Ok).value.exitCodeCompat();
 };
 
 fn waitAnyPidExit() -> (Int, Int) ~ {
     buf = pageAlloc(4096);
     if buf = 0 { return (0 - 1, 0 - 1); };
-    w = intrinsic::syscall4(nrWait4(), 0 - 1, buf, 0, 0);
-    while w = errIntr() [{ }] ~ {
-        w = intrinsic::syscall4(nrWait4(), 0 - 1, buf, 0, 0);
-    };
+    w = sysWait4(0 - 1, buf, 0, 0);
     if w <= 0 {
         d0 = pageFree(buf, 4096);
         return (w, 0 - 1);
@@ -471,92 +434,29 @@ fn waitAnyPidExit() -> (Int, Int) ~ {
     hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
     st = lo + hi * 65536;
     d1 = pageFree(buf, 4096);
-    return (w, waitStatusCode(st));
+    return (w, ExitStatus::fromRaw(st).exitCodeCompat());
 };
 
-fn raiseStackInChild(scratch: Int) -> Int ~ {
-    // Async-signal-safe between fork() and execve(): query hard limit and raise soft to hard.
-    rc0 = sysPrlimit64(0, rlimitStack(), 0, scratch);
-    if rc0 = 0 {
-        hard = intrinsic::rawLoadInt(scratch + 8);
-        d0 = intrinsic::rawStoreInt(scratch, hard);
-        d1 = intrinsic::rawStoreInt(scratch + 8, hard);
-        return sysPrlimit64(0, rlimitStack(), scratch, 0);
-    };
-    return 0 - 1;
-};
-fn buildArgvBlock(exe: &String, args: &List<String>, mem: Int, cap: Int) -> Int [{ affirm cap >= 16384; }] [{ }] ~ {
-    // argv pointers at mem[0 .. 4096), strings at mem[4096 .. cap)
-    nArgs = size(args);
-    if nArgs > 250 { return 0 - 1; };
-    strPos = 4096;
-    k0 = copyStrToBuf(exe, mem + strPos, cap - strPos);
-    if k0 < 0 { return 0 - 1; };
-    d0 = intrinsic::rawStoreInt(mem, mem + strPos);
-    strPos = strPos + k0 + 1;
-    for i in 0..nArgs {
-        if strPos >= cap { return 0 - 1; };
-        a = get(args, i);
-        ka = copyStrToBuf(a, mem + strPos, cap - strPos);
-        if ka < 0 { return 0 - 1; };
-        d1 = intrinsic::rawStoreInt(mem + (i + 1) * 8, mem + strPos);
-        strPos = strPos + ka + 1;
-    };
-    d2 = intrinsic::rawStoreInt(mem + (nArgs + 1) * 8, 0);
-    return 0;
-};
 fn execMemfdInDir(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool, workDir: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
-    dFl = rtFlushStdout();
-    dFe = rtFlushStderr();
     outR = Memfd::create(String::fromStr("t-out"), false);
     if outR is Result::Err { return bad; };
     outM = outR.unwrap();
     errR = Memfd::create(String::fromStr("t-err"), false);
     if errR is Result::Err { return bad; };
     errM = errR.unwrap();
-    outFd = outM.asRawFd();
-    errFd = errM.asRawFd();
 
-    argMem = pageAlloc(65536);
-    if argMem = 0 { return bad; };
-    if buildArgvBlock(exe, args, argMem, 57344) != 0 {
-        d3 = pageFree(argMem, 65536);
-        return bad;
-    };
-    hasCwd = size(&workDir.bytes) > 0;
-    cwdBuf = argMem + 57344;
-    if hasCwd {
-        kc = copyStrToBuf(workDir, cwdBuf, 4096);
-        if kc <= 0 { hasCwd = false; };
-    };
-    exePtr = intrinsic::rawLoadInt(argMem);
-    envpVal = rtLoadWord(slotEnvp());
-    pid = intrinsic::syscall0(nrFork());
-    if pid < 0 {
-        d6 = pageFree(argMem, 65536);
-        return bad;
-    };
-    if pid = 0 {
-        if hasCwd { dCh = intrinsic::syscall1(nrChdir(), cwdBuf); };
-        if raiseStack {
-            dr = raiseStackInChild(argMem + 61440);
-        };
-        if inFd >= 0 {
-            dIn = intrinsic::syscall2(nrDup2(), inFd, 0);
-        } else {
-            nullBuf = argMem + 61504;
-            kn = copyStrToBuf(String::fromStr("/dev/null"), nullBuf, 64);
-            nfd = sysOpenAt(nullBuf, oRdonly(), 0);
-            if nfd >= 0 { dIn0 = intrinsic::syscall2(nrDup2(), nfd, 0); dInC = sysClose(nfd); };
-        };
-        dOut = intrinsic::syscall2(nrDup2(), outFd, 1);
-        dErr = intrinsic::syscall2(nrDup2(), errFd, 2);
-        dEx = intrinsic::syscall3(nrExecve(), exePtr, argMem, envpVal);
-        dExit = sysExit(127);
-    };
-    code = waitPidExit(pid);
-    dFree = pageFree(argMem, 65536);
+    inCfg = if inFd >= 0 { Stdio::fromRawFd(inFd) } else { Stdio::null() };
+    cmd = Command::new(exe)
+        .args(args)
+        .currentDir(workDir)
+        .stdin(inCfg)
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()))
+        .raiseStackLimit(raiseStack);
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    code = (sr as Result::Ok).value.exitCodeCompat();
     outLenR = outM.len();
     errLenR = errM.len();
     if (outLenR is Result::Err) || (errLenR is Result::Err) { return bad; };
@@ -574,118 +474,45 @@ fn execMemfdInDir(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool
 fn execMemfd(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool) -> ExecOut ~ {
     return execMemfdInDir(exe, args, inFd, raiseStack, String::new());
 };
+
 fn spawnAsync(exe: &String, args: &List<String>) -> Int ~ {
-    dFl = rtFlushStdout();
-    dFe = rtFlushStderr();
-    argMem = pageAlloc(65536);
-    if argMem = 0 { return 0 - 1; };
-    if buildArgvBlock(exe, args, argMem, 61440) != 0 {
-        d0 = pageFree(argMem, 65536);
-        return 0 - 1;
-    };
-    exePtr = intrinsic::rawLoadInt(argMem);
-    envpVal = rtLoadWord(slotEnvp());
-    pid = intrinsic::syscall0(nrFork());
-    if pid < 0 { d1 = pageFree(argMem, 65536); return 0 - 1; };
-    if pid = 0 {
-        dEx = intrinsic::syscall3(nrExecve(), exePtr, argMem, envpVal);
-        dExit = sysExit(127);
-    };
-    d2 = pageFree(argMem, 65536);
+    cr = Command::new(exe).args(args).spawn();
+    if cr is Result::Err { return 0 - 1; };
+    (pid, inFd, outFd, errFd) = cr.unwrap().intoRawParts();
     return pid;
 };
+
 fn execInteractive(exe: &String, args: &List<String>) -> Int ~ {
-    dFl = rtFlushStdout();
-    dFe = rtFlushStderr();
-    argMem = pageAlloc(65536);
-    if argMem = 0 { return 0 - 1; };
-    if buildArgvBlock(exe, args, argMem, 61440) != 0 {
-        d0 = pageFree(argMem, 65536);
-        return 0 - 1;
-    };
-    exePtr = intrinsic::rawLoadInt(argMem);
-    envpVal = rtLoadWord(slotEnvp());
-    pid = intrinsic::syscall0(nrFork());
-    if pid < 0 { d1 = pageFree(argMem, 65536); return 0 - 1; };
-    if pid = 0 {
-        dEx = intrinsic::syscall3(nrExecve(), exePtr, argMem, envpVal);
-        dExit = sysExit(127);
-    };
-    code = waitPidExit(pid);
-    d2 = pageFree(argMem, 65536);
-    return code;
+    sr = Command::new(exe).args(args).status();
+    if sr is Result::Err { return 0 - 1; };
+    return (sr as Result::Ok).value.exitCodeCompat();
 };
+
 fn execSealedFd(memFd: Int, progName: &String, args: &List<String>) -> Int ~ {
-    dFl = rtFlushStdout();
-    dFe = rtFlushStderr();
-    argMem = pageAlloc(65536);
-    if argMem = 0 { return 0 - 1; };
-    if buildArgvBlock(progName, args, argMem, 61440) != 0 {
-        d0 = pageFree(argMem, 65536);
-        return 0 - 1;
-    };
-    emptyStr = argMem + 61440;
-    dE0 = intrinsic::rawStoreByte(emptyStr, toByte(0));
-    envpVal = rtLoadWord(slotEnvp());
-    pid = intrinsic::syscall0(nrFork());
-    if pid < 0 { d1 = pageFree(argMem, 65536); return 0 - 1; };
-    if pid = 0 {
-        dEx = intrinsic::syscall5(nrExecveat(), memFd, emptyStr, argMem, envpVal, atEmptyPath());
-        dExit = sysExit(127);
-    };
-    code = waitPidExit(pid);
-    d2 = pageFree(argMem, 65536);
-    return code;
+    sr = Command::fromExecFd(memFd, progName).args(args).status();
+    if sr is Result::Err { return 0 - 1; };
+    return (sr as Result::Ok).value.exitCodeCompat();
 };
+
 fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, inFd: Int, workDir: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
-    dFl = rtFlushStdout();
-    dFe = rtFlushStderr();
     outR = Memfd::create(String::fromStr("t-cap-out"), false);
     if outR is Result::Err { return bad; };
     outM = outR.unwrap();
     errR = Memfd::create(String::fromStr("t-cap-err"), false);
     if errR is Result::Err { return bad; };
     errM = errR.unwrap();
-    outFd = outM.asRawFd();
-    errFd = errM.asRawFd();
-    argMem = pageAlloc(65536);
-    if argMem = 0 { return bad; };
-    if buildArgvBlock(progName, args, argMem, 57344) != 0 {
-        d3 = pageFree(argMem, 65536);
-        return bad;
-    };
-    hasCwd = size(&workDir.bytes) > 0;
-    cwdBuf = argMem + 57344;
-    if hasCwd {
-        kc = copyStrToBuf(workDir, cwdBuf, 4096);
-        if kc <= 0 { hasCwd = false; };
-    };
-    emptyStr = argMem + 61440;
-    dE0 = intrinsic::rawStoreByte(emptyStr, toByte(0));
-    envpVal = rtLoadWord(slotEnvp());
-    pid = intrinsic::syscall0(nrFork());
-    if pid < 0 {
-        d6 = pageFree(argMem, 65536);
-        return bad;
-    };
-    if pid = 0 {
-        if hasCwd { dCh = intrinsic::syscall1(nrChdir(), cwdBuf); };
-        if inFd >= 0 {
-            dIn = intrinsic::syscall2(nrDup2(), inFd, 0);
-        } else {
-            nullBuf = argMem + 61504;
-            kn = copyStrToBuf(String::fromStr("/dev/null"), nullBuf, 64);
-            nfd = sysOpenAt(nullBuf, oRdonly(), 0);
-            if nfd >= 0 { dIn0 = intrinsic::syscall2(nrDup2(), nfd, 0); dInC = sysClose(nfd); };
-        };
-        dOut = intrinsic::syscall2(nrDup2(), outFd, 1);
-        dErr = intrinsic::syscall2(nrDup2(), errFd, 2);
-        dEx = intrinsic::syscall5(nrExecveat(), memFd, emptyStr, argMem, envpVal, atEmptyPath());
-        dExit = sysExit(127);
-    };
-    code = waitPidExit(pid);
-    dFree = pageFree(argMem, 65536);
+
+    inCfg = if inFd >= 0 { Stdio::fromRawFd(inFd) } else { Stdio::null() };
+    cmd = Command::fromExecFd(memFd, progName)
+        .args(args)
+        .currentDir(workDir)
+        .stdin(inCfg)
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    code = (sr as Result::Ok).value.exitCodeCompat();
     outLenR = outM.len();
     errLenR = errM.len();
     if (outLenR is Result::Err) || (errLenR is Result::Err) { return bad; };
@@ -715,33 +542,6 @@ fn isEntrySymlink(ft: FileType) -> Bool [{ }] [{ }] { return ft is FileType::Sym
 fn quiesceIoPoolBeforeFork() -> Int [{ }] [{ }] ~ {
     return rtShutdownDefaultIoPool();
 };
-fn setNonblock(fd: Int) -> Bool ~ {
-    fl = intrinsic::syscall3(nrFcntl(), fd, fGetfl(), 0);
-    if fl < 0 { return false; };
-    return intrinsic::syscall3(nrFcntl(), fd, fSetfl(), intrinsic::bitOr(fl, oNonblock())) = 0;
-};
-fn makePipePair(buf: Int) -> Bool ~ {
-    return intrinsic::syscall2(nrPipe2(), buf, oCloexec()) = 0;
-};
-fn loadInt32(buf: Int, off: Int) -> Int ~ {
-    b0 = toInt(intrinsic::rawLoadByte(buf + off));
-    b1 = toInt(intrinsic::rawLoadByte(buf + off + 1));
-    b2 = toInt(intrinsic::rawLoadByte(buf + off + 2));
-    b3 = toInt(intrinsic::rawLoadByte(buf + off + 3));
-    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
-};
-fn storeInt32(buf: Int, off: Int, val: Int) -> Int ~ {
-    d0 = intrinsic::rawStoreByte(buf + off, toByte(intrinsic::bitAnd(val, 255)));
-    d1 = intrinsic::rawStoreByte(buf + off + 1, toByte(intrinsic::bitAnd(val / 256, 255)));
-    d2 = intrinsic::rawStoreByte(buf + off + 2, toByte(intrinsic::bitAnd(val / 65536, 255)));
-    d3 = intrinsic::rawStoreByte(buf + off + 3, toByte(intrinsic::bitAnd(val / 16777216, 255)));
-    return 0;
-};
-fn storeInt16(buf: Int, off: Int, val: Int) -> Int ~ {
-    d0 = intrinsic::rawStoreByte(buf + off, toByte(intrinsic::bitAnd(val, 255)));
-    d1 = intrinsic::rawStoreByte(buf + off + 1, toByte(intrinsic::bitAnd(val / 256, 255)));
-    return 0;
-};
 fn readLineBlocking(fd: Int, cap: Int) -> MaybeString ~ {
     buf = pageAlloc(4096);
     if buf = 0 { return MaybeString { ok: false, value: String::new() }; };
@@ -766,61 +566,38 @@ fn readLineBlocking(fd: Int, cap: Int) -> MaybeString ~ {
     if !ok { return MaybeString { ok: false, value: String::new() }; };
     return MaybeString { ok: true, value: String::fromBytes(bs) };
 };
+
 fn startWorker(exe: &String, isF0: Bool) -> Worker ~ {
     bad = Worker { ok: false, pid: 0 - 1, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: String::new() };
-    dFl = rtFlushStdout();
-    dFe = rtFlushStderr();
-    mem = pageAlloc(65536);
-    if mem = 0 { return bad; };
-    pIn = mem + 61440;
-    pOut = mem + 61456;
-    pErr = mem + 61472;
-    if !makePipePair(pIn) || !makePipePair(pOut) || !makePipePair(pErr) {
-        d0 = pageFree(mem, 65536);
-        return bad;
-    };
-    inR = loadInt32(pIn, 0); inW = loadInt32(pIn, 4);
-    outR = loadInt32(pOut, 0); outW = loadInt32(pOut, 4);
-    errR = loadInt32(pErr, 0); errW = loadInt32(pErr, 4);
-
     modeTag = if isF0 { String::fromStr("__tersus_fe") } else { String::fromStr("__tersus_em") };
-    let args: List<String> = [modeTag, String::fromStr("worker")];
-    if buildArgvBlock(exe, &args, mem, 61000) != 0 {
-        d1 = pageFree(mem, 65536);
-        return bad;
-    };
-    exePtr = intrinsic::rawLoadInt(mem);
-    envpVal = rtLoadWord(slotEnvp());
-    pid = intrinsic::syscall0(nrFork());
-    if pid < 0 {
-        d2 = sysClose(inR); d3 = sysClose(inW); d4 = sysClose(outR); d5 = sysClose(outW); d6 = sysClose(errR); d7 = sysClose(errW);
-        d8 = pageFree(mem, 65536);
-        return bad;
-    };
-    if pid = 0 {
-        dr = raiseStackInChild(mem + 61504);
-        dA = intrinsic::syscall2(nrDup2(), inR, 0);
-        dB = intrinsic::syscall2(nrDup2(), outW, 1);
-        dC = intrinsic::syscall2(nrDup2(), errW, 2);
-        dEx = intrinsic::syscall3(nrExecve(), exePtr, mem, envpVal);
-        dExit = sysExit(127);
-    };
-    c1 = sysClose(inR); c2 = sysClose(outW); c3 = sysClose(errW);
-    dFree = pageFree(mem, 65536);
+    workerArg = String::fromStr("worker");
+    cmd = Command::new(exe)
+        .arg(&modeTag)
+        .arg(&workerArg)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .raiseStackLimit(true);
+    cr = cmd.spawn();
+    if cr is Result::Err { return bad; };
+    (pid, inW, outR, errR) = cr.unwrap().intoRawParts();
     ready = readLineBlocking(outR, 128);
     if !ready.ok || !ready.value.eqStr("tersus-worker 1") {
         c7 = sysClose(inW); c8 = sysClose(outR); c9 = sysClose(errR);
         dw2 = waitPidExit(pid);
         return bad;
     };
-    nb1 = setNonblock(inW); nb2 = setNonblock(outR); nb3 = setNonblock(errR);
-    if !nb1 || !nb2 || !nb3 {
+    if (setFdNonblocking(inW, true) is Result::Err)
+        || (setFdNonblocking(outR, true) is Result::Err)
+        || (setFdNonblocking(errR, true) is Result::Err)
+    {
         c10 = sysClose(inW); c11 = sysClose(outR); c12 = sysClose(errR);
         dw3 = waitPidExit(pid);
         return bad;
     };
     return Worker { ok: true, pid: pid, inFd: inW, outFd: outR, errFd: errR, exePath: exe.clone() };
 };
+
 fn closeWorker(w: Worker) -> Int ~ {
     if !w.ok { return 0; };
     c1 = sysClose(w.inFd);
@@ -846,6 +623,7 @@ fn findWorkerStdoutEnd(bs: &List<Byte>) -> Int ~ {
     };
     return 0 - 1;
 };
+
 fn parseSmallDec(bs: &List<Byte>, from: Int, to: Int) -> Int ~ {
     if from < 0 || from >= to || to > size(bs) { return 0 - 1; };
     val = 0;
@@ -856,6 +634,7 @@ fn parseSmallDec(bs: &List<Byte>, from: Int, to: Int) -> Int ~ {
     };
     return val;
 };
+
 fn copySliceToBuf(bs: &List<Byte>, off: Int, count: Int, dst: Int) -> Int
 [{ affirm off >= 0; affirm count >= 0; affirm off + count <= size(bs); }] [{ }] ~ {
     for i in 0..count [{ affirm off >= 0; affirm off + count <= size(bs); }] {
@@ -868,10 +647,8 @@ fn copySliceToBuf(bs: &List<Byte>, off: Int, count: Int, dst: Int) -> Int
 fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     if !w.ok { return bad; };
-    mem = pageAlloc(131072);
-    if mem = 0 { return bad; };
-    pollBuf = mem;          // 3 * 8 = 24 bytes
-    ioBuf = mem + 4096;     // 65536 bytes
+    ioBuf = pageAlloc(65536);
+    if ioBuf = 0 { return bad; };
     reqLen = size(&reqBytes.bytes);
     wOff = 0;
     let outBs: List<Byte> = [];
@@ -884,71 +661,70 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     keepRunning = true;
 
     while ok && keepRunning [{ affirm wOff >= 0; affirm wOff <= reqLen; }] ~ {
-        // Fill pollfd[3]: { fd: i32, events: i16, revents: i16 }
-        // POLLIN=1, POLLOUT=4
-        d0 = storeInt32(pollBuf, 0, if wOff < reqLen { w.inFd } else { 0 - 1 });
-        d1 = storeInt16(pollBuf, 4, 4);
-        d2 = storeInt16(pollBuf, 6, 0);
-        d3 = storeInt32(pollBuf, 8, if !outDone { w.outFd } else { 0 - 1 });
-        d4 = storeInt16(pollBuf, 12, 1);
-        d5 = storeInt16(pollBuf, 14, 0);
-        d6 = storeInt32(pollBuf, 16, if !errDone { w.errFd } else { 0 - 1 });
-        d7 = storeInt16(pollBuf, 20, 1);
-        d8 = storeInt16(pollBuf, 22, 0);
-
-        pr = intrinsic::syscall3(nrPoll(), pollBuf, 3, 1800000);
-        if pr = errIntr() {
-        } else if pr <= 0 {
+        pr = pollPipeEvents(
+            if wOff < reqLen { w.inFd } else { 0 - 1 },
+            if !outDone { w.outFd } else { 0 - 1 },
+            if !errDone { w.errFd } else { 0 - 1 },
+            1800000
+        );
+        if pr is Result::Err {
             ok = false;
         } else {
-            // 1. Write chunk if inFd writable
-            if wOff < reqLen {
-                rem = reqLen - wOff;
-                chunk = if rem > 65536 { 65536 } else { rem };
-                if chunk > 0 && wOff + chunk <= size(&reqBytes.bytes) {
-                    dCopy = copySliceToBuf(&reqBytes.bytes, wOff, chunk, ioBuf);
-                    nw = sysWrite(w.inFd, ioBuf, chunk);
-                    if nw > 0 && nw <= chunk && wOff + nw <= reqLen {
-                        wOff = wOff + nw;
-                    } else if nw < 0 && nw != errAgain() && nw != errIntr() {
+            ev = (pr as Result::Ok).value;
+            if ev = 0 {
+                ok = false;
+            } else {
+                // 1. Write chunk if inFd writable (check broken-pipe bit 3 before POLLOUT bit 0 to avoid SIGPIPE)
+                if wOff < reqLen && intrinsic::bitAnd(ev, 8) != 0 {
+                    ok = false;
+                } else if wOff < reqLen && intrinsic::bitAnd(ev, 1) != 0 {
+                    rem = reqLen - wOff;
+                    chunk = if rem > 65536 { 65536 } else { rem };
+                    if chunk > 0 && wOff + chunk <= size(&reqBytes.bytes) {
+                        ptr = listByteSlicePtr(&reqBytes.bytes, wOff, chunk);
+                        nw = sysWriteNoSigpipe(w.inFd, ptr, chunk);
+                        if nw > 0 && nw <= chunk && wOff + nw <= reqLen {
+                            wOff = wOff + nw;
+                        } else if nw < 0 && nw != errAgain() && nw != errIntr() {
+                            ok = false;
+                        };
+                    };
+                };
+                // 2. Drain stdout
+                if ok && !outDone && intrinsic::bitAnd(ev, 2) != 0 {
+                    nr = sysRead(w.outFd, ioBuf, 65536);
+                    if nr > 0 && nr <= 65536 {
+                        outBs = appendRawBytes(outBs, ioBuf, nr);
+                        mark = findWorkerStdoutEnd(&outBs);
+                        if mark >= 0 {
+                            code = parseSmallDec(&outBs, mark + 1, size(&outBs) - 1);
+                            outDone = true;
+                        };
+                    } else if nr = 0 {
+                        ok = false;
+                    } else if nr < 0 && nr != errAgain() && nr != errIntr() {
                         ok = false;
                     };
                 };
-            };
-            // 2. Drain stdout
-            if ok && !outDone {
-                nr = sysRead(w.outFd, ioBuf, 65536);
-                if nr > 0 && nr <= 65536 {
-                    outBs = appendRawBytes(outBs, ioBuf, nr);
-                    mark = findWorkerStdoutEnd(&outBs);
-                    if mark >= 0 {
-                        code = parseSmallDec(&outBs, mark + 1, size(&outBs) - 1);
-                        outDone = true;
+                // 3. Drain stderr
+                if ok && !errDone && intrinsic::bitAnd(ev, 4) != 0 {
+                    ne = sysRead(w.errFd, ioBuf, 65536);
+                    if ne > 0 && ne <= 65536 {
+                        errBs = appendRawBytes(errBs, ioBuf, ne);
+                        if size(&errBs) >= 2 && toInt(get(&errBs, size(&errBs) - 2)) = 30 && toInt(get(&errBs, size(&errBs) - 1)) = 10 {
+                            errDone = true;
+                        };
+                    } else if ne = 0 {
+                        ok = false;
+                    } else if ne < 0 && ne != errAgain() && ne != errIntr() {
+                        ok = false;
                     };
-                } else if nr = 0 {
-                    ok = false;
-                } else if nr < 0 && nr != errAgain() && nr != errIntr() {
-                    ok = false;
-                };
-            };
-            // 3. Drain stderr
-            if ok && !errDone {
-                ne = sysRead(w.errFd, ioBuf, 65536);
-                if ne > 0 && ne <= 65536 {
-                    errBs = appendRawBytes(errBs, ioBuf, ne);
-                    if size(&errBs) >= 2 && toInt(get(&errBs, size(&errBs) - 2)) = 30 && toInt(get(&errBs, size(&errBs) - 1)) = 10 {
-                        errDone = true;
-                    };
-                } else if ne = 0 {
-                    ok = false;
-                } else if ne < 0 && ne != errAgain() && ne != errIntr() {
-                    ok = false;
                 };
             };
         };
         keepRunning = !outDone || !errDone || wOff < reqLen;
     };
-    dFree = pageFree(mem, 131072);
+    dFree = pageFree(ioBuf, 65536);
     if !ok { return bad; };
     outStr = String::fromBytes(outBs);
     errStr = String::fromBytes(errBs);
