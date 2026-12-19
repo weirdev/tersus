@@ -283,6 +283,7 @@ struct St {
     pub currentTrait: String,
     pub currentImplTrait: String,
     pub currentImplOwner: String,
+    pub currentImplSelfParam: String,
     pub eqScopeId: Int,
     pub hasProjections: Bool,
     pub scopedCtors: HashMap<String, CtorInfo>,
@@ -302,6 +303,7 @@ struct St {
     pub implWhereNodes: HashMap<(String, String), Int>,
     pub implProjEqs: HashMap<(String, String), List<ProjEq>>,
     pub implSpecs: HashMap<(String, String), List<String>>,
+    pub blanketStack: List<String>,
     pub ownerViews: List<String>,
     pub logging: Bool,
     pub implDefined: List<Defined>,
@@ -462,6 +464,7 @@ fn copyState(st: &St) -> St ~ {
         currentTrait: clone(st.currentTrait),
         currentImplTrait: clone(st.currentImplTrait),
         currentImplOwner: clone(st.currentImplOwner),
+        currentImplSelfParam: clone(st.currentImplSelfParam),
         eqScopeId: st.eqScopeId,
         hasProjections: st.hasProjections,
         scopedCtors: clone(st.scopedCtors),
@@ -481,6 +484,7 @@ fn copyState(st: &St) -> St ~ {
         implWhereNodes: clone(st.implWhereNodes),
         implProjEqs: clone(st.implProjEqs),
         implSpecs: clone(st.implSpecs),
+        blanketStack: clone(st.blanketStack),
         ownerViews: clone(st.ownerViews),
         logging: clone(st.logging),
         implDefined: clone(st.implDefined),
@@ -1550,6 +1554,12 @@ fn findConstTraitInSuper(st: &St, trName: &String, cname: &String, depth: Int) -
     };
     return found;
 };
+fn isCurrentBlanketSelfParam(st: &St, t: Int) -> Bool ~ {
+    if !st.currentImplOwner.eqStr("$blanket") || size(&st.currentImplSelfParam.bytes) = 0 { return false; };
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    return (*(&get(st.tys, r))).kind = 12 && (*(&get(st.tys, r))).name = st.currentImplSelfParam;
+};
 fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ {
     sr = resolve(st, selfTy);
     sx = tyAt(st, sr);
@@ -1559,9 +1569,11 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ 
             if size(found.bytes) > 0 { return found; };
         };
     };
-    if size(st.currentImplTrait.bytes) > 0 && sx.kind != 12 {
+    if size(st.currentImplTrait.bytes) > 0 {
         h = headOwnerOfTy(st, sr);
-        if h = st.currentImplOwner || (sx.kind = 4 && sx.name.eqStr("Self")) {
+        isCurSelfC = (sx.kind != 12 && (h = st.currentImplOwner || (sx.kind = 4 && sx.name.eqStr("Self"))))
+            || isCurrentBlanketSelfParam(st, sr);
+        if isCurSelfC {
             baseCur = baseNameOf(&st.currentImplTrait);
             if traitDeclaresConst(st, &baseCur, cname, 1) { return clone(st.currentImplTrait); };
             found = findConstTraitInSuper(st, &baseCur, cname, 16);
@@ -1601,6 +1613,340 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ 
         if size(found.bytes) > 0 { return found; };
     };
     return String::new();
+};
+fn matchImplAssocArgs(st: &St, iaArgs: &List<Int>, xArgs: &List<Int>, nSTrait: Int, m: PatMatchOut, sysReg: Int, scopedLt: Int) -> PatMatchOut ~ {
+    if size(*iaArgs) != nSTrait { return PatMatchOut { ok: false, names: m.names, vals: m.vals }; };
+    ti = 0;
+    while m.ok && ti < nSTrait && ti < size(*iaArgs) && ti + 1 < size(*xArgs) [{ affirm ti >= 0; }] ~ {
+        m = matchTyPat(st, get(*iaArgs, ti), get(*xArgs, ti + 1), m.names, m.vals, sysReg, scopedLt);
+        ti = ti + 1;
+    };
+    return m;
+};
+fn traitHasSuperInState(st: &St, trName: &String, target: &String, depth: Int) -> Bool ~ {
+    if *trName = *target { return true; };
+    if depth <= 0 { return false; };
+    sIdx = st.traitSupers.lookupIndex(trName);
+    if sIdx >= 0 {
+        sups = st.traitSupers.valueRefAt(sIdx);
+        for i in 0..size(*sups) {
+            if i < size(*sups) && traitHasSuperInState(st, &(*(&get(*sups, i))).name, target, depth - 1) { return true; };
+        };
+    };
+    return false;
+};
+fn tyContainsProj(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    tx = &get(st.tys, r);
+    if (*tx).kind = 18 { return true; };
+    n = size(&(*tx).args);
+    for i in 0..n {
+        if i < size(&(*tx).args) && tyContainsProj(st, get(&(*tx).args, i)) { return true; };
+    };
+    return false;
+};
+fn findProjTyByKeyInState(st: &St, key: &String) -> Int ~ {
+    for i in 0..size(&st.tys) {
+        if i < size(&st.tys) && (*(&get(st.tys, i))).kind = 18 && projOwnerKey(st, i) = *key { return i; };
+    };
+    return 0 - 1;
+};
+fn tryNormalizeInState(st: St, t: Int, stack: &List<String>, fuel: Int) -> (St, Bool, Int) ~ {
+    if !st.hasProjections { return (st, true, resolve(&st, t)); };
+    if fuel <= 0 { return (st, false, t); };
+    savedOk = st.ok;
+    st = normalizeTyGo(st, t, clone(*stack), fuel);
+    if st.status != 0 {
+        st.status = 0;
+        emptyM = String::new();
+        st.msg = emptyM;
+        st.ok = savedOk;
+        return (st, false, t);
+    };
+    res = st.ty;
+    st.ok = savedOk;
+    return (st, true, res);
+};
+fn tyArgsMatchRigid(st: &St, haveArgs: &List<Int>, wantedArgs: &List<Int>) -> Bool ~ {
+    if size(wantedArgs) = 0 { return true; };
+    if size(haveArgs) = size(wantedArgs) {
+        for wi in 0..size(wantedArgs) {
+            if wi < size(haveArgs) && wi < size(wantedArgs) && !sameTy(st, get(*haveArgs, wi), get(*wantedArgs, wi)) { return false; };
+        };
+        return true;
+    };
+    let filtered: List<Int> = [];
+    for hi in 0..size(haveArgs) {
+        if hi < size(haveArgs) {
+            g = get(*haveArgs, hi);
+            if !isSize(st, g) { filtered.push(g); };
+        };
+    };
+    if size(&filtered) != size(wantedArgs) { return false; };
+    for wi in 0..size(wantedArgs) {
+        if wi < size(&filtered) && wi < size(wantedArgs) && !sameTy(st, get(&filtered, wi), get(*wantedArgs, wi)) { return false; };
+    };
+    return true;
+};
+fn specsSatisfyTraitInState(st: St, trName: &String, owner: &String, r: Int, wantedArgs: &List<Int>, isRigidOwner: Bool, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> (St, Bool) ~ {
+    spKey = (clone(*trName), clone(*owner));
+    spIdx = st.implSpecs.lookupIndex(&spKey);
+    if spIdx >= 0 {
+        specs = clone(*st.implSpecs.valueRefAt(spIdx));
+        for si in 0..size(&specs) {
+            if si < size(&specs) {
+                sp = &get(specs, si);
+                iaKey = (clone(*sp), clone(*owner));
+                iaIdx = st.implArgs.lookupIndex(&iaKey);
+                if iaIdx >= 0 {
+                    iaTy = (*st.implArgs.valueRefAt(iaIdx)).ty;
+                    iaArgs = clone((*st.implArgs.valueRefAt(iaIdx)).args);
+                    if isRigidOwner {
+                        if sameTy(&st, iaTy, r) && tyArgsMatchRigid(&st, &iaArgs, wantedArgs) {
+                            return (st, true);
+                        };
+                    } else {
+                        m = matchTyPat(&st, iaTy, r, [], [], sysReg, scopedLt);
+                        if m.ok && size(wantedArgs) > 0 {
+                            let matchArgs: List<Int> = [];
+                            if size(&iaArgs) = size(wantedArgs) {
+                                matchArgs = iaArgs;
+                            } else {
+                                for gi in 0..size(&iaArgs) {
+                                    if gi < size(&iaArgs) {
+                                        g = get(&iaArgs, gi);
+                                        if !isSize(&st, g) { matchArgs.push(g); };
+                                    };
+                                };
+                            };
+                            if size(&matchArgs) != size(wantedArgs) {
+                                m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                            } else {
+                                let projCheckIdxs: List<Int> = [];
+                                for wi in 0..size(wantedArgs) {
+                                    if m.ok && wi < size(&matchArgs) && wi < size(wantedArgs) {
+                                        pa = get(&matchArgs, wi);
+                                        wa = get(*wantedArgs, wi);
+                                        if st.hasProjections && tyContainsProj(&st, pa) {
+                                            projCheckIdxs.push(wi);
+                                        } else {
+                                            m = matchTyPat(&st, pa, wa, m.names, m.vals, sysReg, scopedLt);
+                                        };
+                                    };
+                                };
+                                if m.ok && size(&projCheckIdxs) > 0 {
+                                    for pi in 0..size(&projCheckIdxs) {
+                                        if m.ok && pi < size(&projCheckIdxs) {
+                                            wi = get(&projCheckIdxs, pi);
+                                            if wi >= 0 && wi < size(&matchArgs) && wi < size(wantedArgs) {
+                                                st = substAssocTy(st, get(&matchArgs, wi), &m.names, &m.vals);
+                                                (st, normOk, normPa) = tryNormalizeInState(st, st.ty, stack, fuel - 1);
+                                                if !normOk || !sameTy(&st, normPa, get(*wantedArgs, wi)) {
+                                                    m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                        if m.ok {
+                            (st, met) = implBoundsMetInState(st, &iaKey, &m.names, &m.vals, sysReg, scopedLt, depth - 1, stack, fuel);
+                            if met { return (st, true); };
+                        };
+                    };
+                };
+            };
+        };
+    } else if !isRigidOwner && size(wantedArgs) = 0 && !(*owner).eqStr("$blanket") && HashSet::contains(&st.impls, &spKey) {
+        let emptyN: List<String> = [];
+        let emptyV: List<Int> = [];
+        (st, met) = implBoundsMetInState(st, &spKey, &emptyN, &emptyV, sysReg, scopedLt, depth - 1, stack, fuel);
+        if met { return (st, true); };
+    };
+    return (st, false);
+};
+fn typeSatisfiesTraitInState(st: St, trName: &String, t: Int, wantedArgs: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> (St, Bool) ~ {
+    if depth <= 0 { return (st, false); };
+    r = resolve(&st, t);
+    if r < 0 || r >= size(&st.tys) { return (st, false); };
+    tk = (*(&get(st.tys, r))).kind;
+    tFlag = (*(&get(st.tys, r))).flag;
+    if tk = 15 { return (st, false); };
+    isPrimWord = tk = 0 || tk = 1 || tk = 2 || tk = 3;
+    isPrimFloat = tk = 19;
+    if size(wantedArgs) = 0 {
+        if (protocolIs(&st, "Eq", trName) || protocolIs(&st, "ExactEq", trName) || protocolIs(&st, "Clone", trName) || protocolIs(&st, "Copy", trName)) && isPrimWord { return (st, true); };
+        if (protocolIs(&st, "Eq", trName) || protocolIs(&st, "Clone", trName) || protocolIs(&st, "Copy", trName)) && isPrimFloat && !tFlag { return (st, true); };
+        if protocolIs(&st, "Clone", trName) && (tk = 14 || tk = 7 || isPrimFloat) { return (st, true); };
+    };
+    if tk = 12 || tk = 18 {
+        okKey = if tk = 12 { clone((*(&get(st.tys, r))).name) } else { projOwnerKey(&st, r) };
+        for ai in 0..size(&st.activeBounds) {
+            if ai < size(&st.activeBounds) {
+                ab = &get(st.activeBounds, ai);
+                if (*ab).p = okKey {
+                    if size(wantedArgs) = 0 {
+                        if traitHasSuperInState(&st, &(*ab).n, trName, 8) { return (st, true); };
+                    } else if (*ab).n = *trName && tyArgsMatchRigid(&st, &(*ab).ts, wantedArgs) {
+                        return (st, true);
+                    };
+                };
+            };
+        };
+        pOwner = if tk = 12 { parameterOwner(&okKey) } else { clone(okKey) };
+        (st, hitP) = specsSatisfyTraitInState(st, trName, &pOwner, r, wantedArgs, true, sysReg, scopedLt, depth, stack, fuel);
+        if hitP { return (st, true); };
+    };
+    h = headOwnerOfTy(&st, r);
+    if size(&h.bytes) > 0 {
+        (st, hitH) = specsSatisfyTraitInState(st, trName, &h, r, wantedArgs, false, sysReg, scopedLt, depth, stack, fuel);
+        if hitH { return (st, true); };
+    };
+    bOwner = String::fromStr("$blanket");
+    return specsSatisfyTraitInState(st, trName, &bOwner, r, wantedArgs, false, sysReg, scopedLt, depth, stack, fuel);
+};
+fn evalBoundWantedInState(st: St, ts: &List<Int>, bindNames: &List<String>, bindVals: &List<Int>, stack: &List<String>, fuel: Int) -> (St, Bool, List<Int>) ~ {
+    let wanted: List<Int> = [];
+    for wi in 0..size(ts) {
+        if wi < size(ts) {
+            st = substAssocTy(st, get(*ts, wi), bindNames, bindVals);
+            (st, normOk, normW) = tryNormalizeInState(st, st.ty, stack, fuel - 1);
+            if !normOk { return (st, false, []); };
+            wanted.push(normW);
+        };
+    };
+    return (st, true, wanted);
+};
+fn checkImplProjEqsInState(st: St, eIdx: Int, bindNames: &List<String>, bindVals: &List<Int>, stack: &List<String>, fuel: Int) -> (St, Bool) ~ {
+    if eIdx < 0 || eIdx >= st.implProjEqs.size() { return (st, true); };
+    eqs = clone(*st.implProjEqs.valueRefAt(eIdx));
+    for ei in 0..size(&eqs) {
+        if ei < size(&eqs) {
+            peLhs = (*(&get(eqs, ei))).lhs;
+            peRhs = (*(&get(eqs, ei))).rhs;
+            st = substAssocTy(st, peLhs, bindNames, bindVals);
+            (st, lhsOk, lhsNorm) = tryNormalizeInState(st, st.ty, stack, fuel - 1);
+            if !lhsOk { return (st, false); };
+            st = substAssocTy(st, peRhs, bindNames, bindVals);
+            (st, rhsOk, rhsNorm) = tryNormalizeInState(st, st.ty, stack, fuel - 1);
+            if !rhsOk { return (st, false); };
+            if !sameTy(&st, lhsNorm, rhsNorm) { return (st, false); };
+        };
+    };
+    return (st, true);
+};
+fn implBoundsMetInState(st: St, iaKey: &(String, String), bindNames: &List<String>, bindVals: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> (St, Bool) ~ {
+    bIdx = st.implBounds.lookupIndex(iaKey);
+    eIdx = st.implProjEqs.lookupIndex(iaKey);
+    hasB = bIdx >= 0 && size(st.implBounds.valueRefAt(bIdx)) > 0;
+    hasE = eIdx >= 0 && size(st.implProjEqs.valueRefAt(eIdx)) > 0;
+    if !hasB && !hasE { return (st, true); };
+    if (*iaKey).1.eqStr("$blanket") && size(bindVals) > 0 && isCurrentBlanketSelfParam(&st, get(*bindVals, 0)) {
+        if (*iaKey).0 = st.currentImplTrait || baseNameOf(&(*iaKey).0) = baseNameOf(&st.currentImplTrait) {
+            return (st, true);
+        };
+    };
+    if depth <= 0 { return (st, false); };
+    let bounds: List<BoundInfo> = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
+    // Pass 1: bare type-parameter bounds
+    for bi in 0..size(&bounds) {
+        if bi < size(&bounds) {
+            b = &get(bounds, bi);
+            if !(*b).p.startsWith("$proj ") {
+                at = indexIn(bindNames, &(*b).p);
+                if at < 0 || at >= size(bindVals) { return (st, false); };
+                subj = get(*bindVals, at);
+                (st, wOk, wanted) = evalBoundWantedInState(st, &(*b).ts, bindNames, bindVals, stack, fuel);
+                if !wOk { return (st, false); };
+                (st, okB) = typeSatisfiesTraitInState(st, &(*b).n, subj, &wanted, sysReg, scopedLt, depth - 1, stack, fuel);
+                if !okB { return (st, false); };
+            };
+        };
+    };
+    // Pass 2: projection bounds (`where T::Out: Tr` / `Trait<Out: Tr>`)
+    for bi in 0..size(&bounds) {
+        if bi < size(&bounds) {
+            b = &get(bounds, bi);
+            if (*b).p.startsWith("$proj ") {
+                pty = findProjTyByKeyInState(&st, &(*b).p);
+                if pty < 0 { return (st, false); };
+                st = substAssocTy(st, pty, bindNames, bindVals);
+                (st, normSubjOk, subj) = tryNormalizeInState(st, st.ty, stack, fuel - 1);
+                if !normSubjOk { return (st, false); };
+                (st, wOk, wanted) = evalBoundWantedInState(st, &(*b).ts, bindNames, bindVals, stack, fuel);
+                if !wOk { return (st, false); };
+                (st, okB) = typeSatisfiesTraitInState(st, &(*b).n, subj, &wanted, sysReg, scopedLt, depth - 1, stack, fuel);
+                if !okB { return (st, false); };
+            };
+        };
+    };
+    // Pass 3: associated-type equality constraints (`where T::Item = Ty` / `Trait<Item = Ty>`)
+    if eIdx >= 0 {
+        return checkImplProjEqsInState(st, eIdx, bindNames, bindVals, stack, fuel);
+    };
+    return (st, true);
+};
+fn matchAssocConstList(st: St, icIdx: Int, spec: &String, curOwnerC: &String, cname: &String, selfN: Int, xArgs: &List<Int>, nSTrait: Int, sysReg: Int, scopedLt: Int) -> (St, Bool, Int, Int) ~ {
+    if icIdx < 0 || icIdx >= st.implAssocConsts.size() { return (st, false, 0, 0); };
+    isBlanketC = (*curOwnerC).eqStr("$blanket");
+    nIcs = size(*st.implAssocConsts.valueRefAt(icIdx));
+    let emptyStack: List<String> = [];
+    for ici in 0..nIcs {
+        if icIdx >= 0 && icIdx < st.implAssocConsts.size() && ici < size(*st.implAssocConsts.valueRefAt(icIdx)) {
+            nameHit = (*(&get(*st.implAssocConsts.valueRefAt(icIdx), ici))).name = *cname;
+            if nameHit {
+                icRef0 = &get(*st.implAssocConsts.valueRefAt(icIdx), ici);
+                selfPatC = (*icRef0).selfPatTy;
+                hasIntC = (*icRef0).hasInt;
+                intValC = (*icRef0).intVal;
+                symSizeC = (*icRef0).symSize;
+                m = matchTyPat(&st, selfPatC, selfN, [], [], sysReg, scopedLt);
+                if m.ok && nSTrait > 0 {
+                    iaKeyC = (clone(spec), clone(curOwnerC));
+                    iaIdx = st.implArgs.lookupIndex(&iaKeyC);
+                    if iaIdx < 0 {
+                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                    } else {
+                        iaRefC = st.implArgs.valueRefAt(iaIdx);
+                        m = matchImplAssocArgs(&st, &(*iaRefC).args, xArgs, nSTrait, m, sysReg, scopedLt);
+                    };
+                };
+                if m.ok && isBlanketC {
+                    iaKeyChk = (clone(*spec), clone(*curOwnerC));
+                    (st, metC) = implBoundsMetInState(st, &iaKeyChk, &m.names, &m.vals, sysReg, scopedLt, 8, &emptyStack, 32);
+                    if !metC {
+                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                    };
+                };
+                if m.ok {
+                    if hasIntC && intValC >= 0 { return (st, true, 1, intValC); };
+                    if symSizeC >= 0 { return (st, true, 2, symSizeC); };
+                };
+            };
+        };
+    };
+    return (st, false, 0, 0);
+};
+fn lookupImplAssocConst(st: St, trName: &String, curOwnerC: &String, cname: &String, selfN: Int, xArgs: &List<Int>, nSTrait: Int, sysReg: Int, scopedLt: Int, fallbackBare: Bool) -> (St, Bool, Int, Int) ~ {
+    sKeyC = (clone(trName), clone(curOwnerC));
+    sIdxC = st.implSpecs.lookupIndex(&sKeyC);
+    let specs: List<String> = [];
+    if sIdxC >= 0 { specs = clone(*st.implSpecs.valueRefAt(sIdxC)); }
+    else if fallbackBare { specs.push(clone(trName)); };
+    for si in 0..size(&specs) {
+        if si < size(&specs) {
+            spec = &get(specs, si);
+            icKeyC = (clone(*spec), clone(curOwnerC));
+            icIdx = st.implAssocConsts.lookupIndex(&icKeyC);
+            if icIdx >= 0 {
+                (st, hit, kind, val) = matchAssocConstList(st, icIdx, spec, curOwnerC, cname, selfN, xArgs, nSTrait, sysReg, scopedLt);
+                if hit { return (st, hit, kind, val); };
+            };
+        };
+    };
+    return (st, false, 0, 0);
 };
 fn normalizeSize(st: St, s: Int) -> St ~ {
     r = resolve(&st, s);
@@ -1655,56 +2001,18 @@ fn normalizeSize(st: St, s: Int) -> St ~ {
             };
         };
         if size(trName.bytes) > 0 {
-            isKey = (clone(trName), clone(ownerHead));
-            isIdx = st.implSpecs.lookupIndex(&isKey);
-            specs = if isIdx >= 0 { clone(*st.implSpecs.valueRefAt(isIdx)) } else { [] };
-            if size(&specs) = 0 { specs = [clone(trName)]; };
             st = rSystem(st);
             sysReg = st.ty;
             st = lScoped(st);
             scopedLt = st.ty;
             nSTrait = if size(&x.args) > 1 { size(&x.args) - 1 } else { 0 };
-            for spec in &specs {
-                hitInt = 0 - 1;
-                hitSym = 0 - 1;
-                iacKey = (clone(spec), clone(ownerHead));
-                iacIdx = st.implAssocConsts.lookupIndex(&iacKey);
-                if iacIdx >= 0 {
-                    ics = st.implAssocConsts.valueRefAt(iacIdx);
-                    for ici in 0..size(ics) {
-                        if ici < size(ics) {
-                            ic = &get(*ics, ici);
-                            if hitInt < 0 && hitSym < 0 && (*ic).name = cname {
-                                m = matchTyPat(&st, (*ic).selfPatTy, selfN, [], [], sysReg, scopedLt);
-                                if m.ok && nSTrait > 0 {
-                                    iaKey = (clone(spec), clone(ownerHead));
-                                    iaIdx = st.implArgs.lookupIndex(&iaKey);
-                                    if iaIdx < 0 {
-                                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
-                                    } else {
-                                        iaRec = st.implArgs.valueRefAt(iaIdx);
-                                        if size(&(*iaRec).args) != nSTrait {
-                                            m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
-                                        } else {
-                                            ti = 0;
-                                            while m.ok && ti < nSTrait && ti + 1 < size(&x.args) [{ affirm ti >= 0; }] ~ {
-                                                m = matchTyPat(&st, get(&(*iaRec).args, ti), get(&x.args, ti + 1), m.names, m.vals, sysReg, scopedLt);
-                                                ti = ti + 1;
-                                            };
-                                        };
-                                    };
-                                };
-                                if m.ok {
-                                    if (*ic).hasInt && (*ic).intVal >= 0 { hitInt = (*ic).intVal; }
-                                    else if (*ic).symSize >= 0 { hitSym = (*ic).symSize; };
-                                };
-                            };
-                        };
-                    };
-                };
-                if hitInt >= 0 { return sizeConst(st, hitInt); };
-                if hitSym >= 0 { return normalizeSize(st, hitSym); };
+            (st, hitC, kindC, valC) = lookupImplAssocConst(st, &trName, &ownerHead, &cname, selfN, &x.args, nSTrait, sysReg, scopedLt, true);
+            if !hitC && !ownerHead.eqStr("$blanket") {
+                bOwnerC = String::fromStr("$blanket");
+                (st, hitC, kindC, valC) = lookupImplAssocConst(st, &trName, &bOwnerC, &cname, selfN, &x.args, nSTrait, sysReg, scopedLt, false);
             };
+            if hitC && kindC = 1 { return sizeConst(st, valC); };
+            if hitC && kindC = 2 { return normalizeSize(st, valC); };
         };
     };
     if selfN != get(&x.args, 0) || (size(&x.types) > 0 && trName != get(&x.types, 0)) {
@@ -1888,51 +2196,53 @@ fn headOwnerOfTy(st: &St, t: Int) -> String ~ {
     if x.kind = 17 { return catStrS("$tuple$", intText(size(&x.args))); };
     return String::new();
 };
-fn resolveShorthandProjTrait(st: &St, selfTy: Int, assoc: &String) -> String ~ {
-    sr = resolve(st, selfTy);
-    sx = tyAt(st, sr);
+fn resolveShorthandProjTrait(st: St, selfTy: Int, assoc: &String, stack: &List<String>, fuel: Int) -> (St, String) ~ {
+    sr = resolve(&st, selfTy);
+    sx = tyAt(&st, sr);
     if st.inTrait && ((sx.kind = 12 && sx.name.eqStr("Self")) || (sx.kind = 4 && sx.name.eqStr("Self"))) {
         if size(st.currentTrait.bytes) > 0 {
-            found = findAssocTraitInSuper(st, &st.currentTrait, assoc, 16);
-            if size(found.bytes) > 0 { return found; };
+            found = findAssocTraitInSuper(&st, &st.currentTrait, assoc, 16);
+            if size(found.bytes) > 0 { return (st, found); };
         };
     };
-    if size(st.currentImplTrait.bytes) > 0 && sx.kind != 12 {
-        h = headOwnerOfTy(st, sr);
-        if h = st.currentImplOwner || (sx.kind = 4 && sx.name.eqStr("Self")) {
+    if size(st.currentImplTrait.bytes) > 0 {
+        h = headOwnerOfTy(&st, sr);
+        isCurSelfP = (sx.kind != 12 && (h = st.currentImplOwner || (sx.kind = 4 && sx.name.eqStr("Self"))))
+            || isCurrentBlanketSelfParam(&st, sr);
+        if isCurSelfP {
             baseCur = baseNameOf(&st.currentImplTrait);
-            if traitDeclaresAssoc(st, &baseCur, assoc, 1) { return clone(st.currentImplTrait); };
-            found = findAssocTraitInSuper(st, &baseCur, assoc, 16);
-            if size(found.bytes) > 0 { return found; };
+            if traitDeclaresAssoc(&st, &baseCur, assoc, 1) { return (st, clone(st.currentImplTrait)); };
+            found = findAssocTraitInSuper(&st, &baseCur, assoc, 16);
+            if size(found.bytes) > 0 { return (st, found); };
         };
     };
     if sx.kind = 12 || sx.kind = 18 || (sx.kind = 4 && sx.name.eqStr("Self")) {
-        okKey = if sx.kind = 4 { String::fromStr("Self") } else { projOwnerKey(st, sr) };
+        okKey = if sx.kind = 4 { String::fromStr("Self") } else { projOwnerKey(&st, sr) };
         found = String::new();
         for b in &st.activeBounds {
             if b.p = okKey {
-                sub = findAssocTraitInSuper(st, &b.n, assoc, 16);
+                sub = findAssocTraitInSuper(&st, &b.n, assoc, 16);
                 if size(sub.bytes) > 0 {
                     if size(found.bytes) = 0 { found = sub; }
-                    else if found != sub { return String::fromStr("$ambig"); };
+                    else if found != sub { return (st, String::fromStr("$ambig")); };
                 };
             };
         };
         if size(found.bytes) = 0 && sx.kind = 12 && isPackTypeName(&sx.name) {
             for pb in &st.packBounds {
                 if pb.p = okKey {
-                    sub = findAssocTraitInSuper(st, &pb.n, assoc, 16);
+                    sub = findAssocTraitInSuper(&st, &pb.n, assoc, 16);
                     if size(sub.bytes) > 0 {
                         if size(found.bytes) = 0 { found = sub; }
-                        else if found != sub { return String::fromStr("$ambig"); };
+                        else if found != sub { return (st, String::fromStr("$ambig")); };
                     };
                 };
             };
         };
-        if size(found.bytes) > 0 { return found; };
+        if size(found.bytes) > 0 { return (st, found); };
     };
     // Concrete type outside impl: check if a single impl of any trait for headOwnerOfTy defines `assoc`
-    h2 = headOwnerOfTy(st, sr);
+    h2 = headOwnerOfTy(&st, sr);
     if size(h2.bytes) > 0 {
         found = String::new();
         for ei in 0..st.implAssocTypes.size() {
@@ -1942,17 +2252,59 @@ fn resolveShorthandProjTrait(st: &St, selfTy: Int, assoc: &String) -> String ~ {
                     for iai in 0..size(&(*e).value) {
                         if iai < size(&(*e).value) && get((*e).value, iai).name = *assoc {
                             if size(found.bytes) = 0 { found = clone((*e).key.0); }
-                            else if found != (*e).key.0 { return String::fromStr("$ambig"); };
+                            else if found != (*e).key.0 { return (st, String::fromStr("$ambig")); };
                         };
                     };
                 };
             };
         };
-        if size(found.bytes) > 0 { return found; };
+        if size(found.bytes) > 0 { return (st, found); };
+        (st, foundB) = resolveShorthandBlanketAssoc(st, sr, assoc, stack, fuel);
+        if size(foundB.bytes) > 0 { return (st, foundB); };
     };
-    return String::new();
+    return (st, String::new());
 };
 
+fn assocListHasName(ias: &List<ImplAssocType>, assoc: &String) -> Bool ~ {
+    for ii in 0..size(ias) {
+        if (*(&get(*ias, ii))).name = *assoc { return true; };
+    };
+    return false;
+};
+fn resolveShorthandBlanketAssoc(st: St, selfTy: Int, assoc: &String, stack: &List<String>, fuel: Int) -> (St, String) ~ {
+    found = String::new();
+    nEntries = st.implAssocTypes.size();
+    sysReg = 0 - 1;
+    scopedLt = 0 - 1;
+    for ki in 0..nEntries {
+        if ki < st.implAssocTypes.size() {
+            isBlanketHit = (*st.implAssocTypes.entryRef(ki)).key.1.eqStr("$blanket") && assocListHasName(&(*st.implAssocTypes.entryRef(ki)).value, assoc);
+            if isBlanketHit {
+                ekey = clone((*st.implAssocTypes.entryRef(ki)).key);
+                if sysReg < 0 {
+                    st = rSystem(st);
+                    sysReg = st.ty;
+                    st = lScoped(st);
+                    scopedLt = st.ty;
+                };
+                iaIdx = st.implArgs.lookupIndex(&ekey);
+                sat = false;
+                if iaIdx >= 0 {
+                    iaTy = (*st.implArgs.valueRefAt(iaIdx)).ty;
+                    m = matchTyPat(&st, iaTy, selfTy, [], [], sysReg, scopedLt);
+                    if m.ok {
+                        (st, sat) = implBoundsMetInState(st, &ekey, &m.names, &m.vals, sysReg, scopedLt, 8, stack, fuel);
+                    };
+                };
+                if sat {
+                    if size(found.bytes) = 0 { found = ekey.0; }
+                    else if found != ekey.0 { return (st, String::fromStr("$ambig")); };
+                };
+            };
+        };
+    };
+    return (st, found);
+};
 fn parseIntCount(s: &String) -> Int ~ {
     acc = 0;
     for i in 0..size(&s.bytes) {
@@ -1962,6 +2314,42 @@ fn parseIntCount(s: &String) -> Int ~ {
     return acc;
 };
 
+fn findMatchingImplAssoc(st: St, iatKey: &(String, String), assocName: &String, selfN: Int, nTrait: Int, hasAngle: Bool, projArgs: &List<Int>, isBlanketOwner: Bool, sysReg: Int, scopedLt: Int, stack: &List<String>, fuel: Int) -> (St, Bool, List<String>, Int, List<String>, List<Int>) ~ {
+    iatIdx = st.implAssocTypes.lookupIndex(iatKey);
+    if iatIdx < 0 { return (st, false, [], 0 - 1, [], []); };
+    nIas = size(*st.implAssocTypes.valueRefAt(iatIdx));
+    for ii in 0..nIas {
+        if iatIdx >= 0 && iatIdx < st.implAssocTypes.size() && ii < size(*st.implAssocTypes.valueRefAt(iatIdx)) {
+            iaNameHit = (*(&get(*st.implAssocTypes.valueRefAt(iatIdx), ii))).name = *assocName;
+            if iaNameHit {
+                iaRef0 = &get(*st.implAssocTypes.valueRefAt(iatIdx), ii);
+                iaSelfPat = (*iaRef0).selfPatTy;
+                iaRhsTy = (*iaRef0).rhsTy;
+                m = matchTyPat(&st, iaSelfPat, selfN, [], [], sysReg, scopedLt);
+                if m.ok && nTrait > 0 && !hasAngle {
+                    iaRecIdx = st.implArgs.lookupIndex(iatKey);
+                    if iaRecIdx < 0 {
+                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                    } else {
+                        iaRefN = st.implArgs.valueRefAt(iaRecIdx);
+                        m = matchImplAssocArgs(&st, &(*iaRefN).args, projArgs, nTrait, m, sysReg, scopedLt);
+                    };
+                };
+                if m.ok && isBlanketOwner {
+                    (st, metB) = implBoundsMetInState(st, iatKey, &m.names, &m.vals, sysReg, scopedLt, 8, stack, fuel);
+                    if !metB {
+                        m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                    };
+                };
+                if m.ok && iatIdx >= 0 && iatIdx < st.implAssocTypes.size() && ii < size(*st.implAssocTypes.valueRefAt(iatIdx)) {
+                    iaRefHit = &get(*st.implAssocTypes.valueRefAt(iatIdx), ii);
+                    return (st, true, clone((*iaRefHit).gatParams), iaRhsTy, m.names, m.vals);
+                };
+            };
+        };
+    };
+    return (st, false, [], 0 - 1, [], []);
+};
 fn normalizeTy(st: St, t: Int) -> St ~ {
     if !st.hasProjections { return withTy(st, resolve(&st, t)); };
     return normalizeTyGo(st, t, [], 64);
@@ -2017,7 +2405,7 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
     assocName = clone(x.name);
     trName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
     if size(trName.bytes) = 0 && !tyContainsVar(&st, selfN) {
-        resolvedTr = resolveShorthandProjTrait(&st, selfN, &assocName);
+        (st, resolvedTr) = resolveShorthandProjTrait(st, selfN, &assocName, &stack, fuel - 1);
         if resolvedTr.eqStr("$ambig") {
             return typeError(st, catStrings(catSStr(catStrS("ambiguous associated type ", render(&st, selfN)), "::"), catSStr(clone(assocName), ": disambiguate with <Type as Trait>::Assoc")));
         };
@@ -2065,76 +2453,76 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
     };
     // Step 5: Impl lookup in st.implAssocTypes
     ownerHead = headOwnerOfTy(&st, selfN);
-    if size(ownerHead.bytes) > 0 && size(trName.bytes) > 0 {
+    if size(trName.bytes) > 0 && kindOf(&st, selfN) != 15 {
+        let ownersToTry: List<String> = [];
+        if size(ownerHead.bytes) > 0 { ownersToTry.push(clone(ownerHead)); };
+        if !ownerHead.eqStr("$blanket") && (size(ownerHead.bytes) > 0 || isCurrentBlanketSelfParam(&st, selfN) || kindOf(&st, selfN) != 12) {
+            ownersToTry.push(String::fromStr("$blanket"));
+        };
         hasAngle = indexOfByteIn(&trName, 60) >= 0;
-        specs = if hasAngle { [clone(trName)] } else { HashMap::lookup(&st.implSpecs, (clone(trName), clone(ownerHead)), []) };
-        if size(&specs) = 0 { specs = [clone(trName)]; };
         st = rSystem(st);
         sysReg = st.ty;
         st = lScoped(st);
         scopedLt = st.ty;
-        for spec in &specs {
-            ias = HashMap::lookup(&st.implAssocTypes, (clone(spec), clone(ownerHead)), []);
-            for ia in &ias {
-                if ia.name = assocName {
-                    m = matchTyPat(&st, ia.selfPatTy, selfN, [], [], sysReg, scopedLt);
-                    if m.ok && nTrait > 0 && !hasAngle {
-                        iaRec = HashMap::lookup(&st.implArgs, (clone(spec), clone(ownerHead)), ImplArgs { ty: 0 - 1, args: [], tyNode: 0 - 1, argsNode: 0 - 1 });
-                        if size(&iaRec.args) != nTrait {
-                            m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
-                        } else {
-                            ti = 0;
-                            while m.ok && ti < nTrait && ti + 1 < size(&projArgs) [{ affirm ti >= 0; }] ~ {
-                                m = matchTyPat(&st, get(&iaRec.args, ti), get(&projArgs, ti + 1), m.names, m.vals, sysReg, scopedLt);
-                                ti = ti + 1;
+        for oi in 0..size(&ownersToTry) {
+            curOwner = clone(get(&ownersToTry, oi));
+            let specs: List<String> = [];
+            if hasAngle {
+                specs = [clone(trName)];
+            } else {
+                spKeyN = (clone(trName), clone(curOwner));
+                spIdx = st.implSpecs.lookupIndex(&spKeyN);
+                if spIdx >= 0 { specs = clone(*st.implSpecs.valueRefAt(spIdx)); };
+                if size(&specs) = 0 && !curOwner.eqStr("$blanket") { specs = [clone(trName)]; };
+            };
+            for si in 0..size(&specs) {
+                spec = clone(get(&specs, si));
+                iatKey = (clone(spec), clone(curOwner));
+                (st, hitIa, iaGatParams, iaRhsTy, mNames, mVals) = findMatchingImplAssoc(st, &iatKey, &assocName, selfN, nTrait, hasAngle, &projArgs, curOwner.eqStr("$blanket"), sysReg, scopedLt, &nextStack, fuel);
+                if hitIa {
+                    nAssoc = size(&projArgs) - 1 - nTrait;
+                    if nAssoc < 0 { nAssoc = 0; };
+                    if size(&iaGatParams) != nAssoc {
+                        return typeError(st, catStrings(catStrings(catStrS("associated type ", clone(assocName)), catStrS(" expects ", intText(size(&iaGatParams)))), catStrS(" generic arguments, got ", intText(nAssoc))));
+                    };
+                    // Put GAT bindings BEFORE impl bindings so GAT params shadow impl params of the same name;
+                    // also verify each GAT argument matches its parameter kind (region vs type vs size).
+                    let gNames: List<String> = [];
+                    let gVals: List<Int> = [];
+                    for gi in 0..nAssoc {
+                        pIdx = 1 + nTrait + gi;
+                        if gi >= 0 && gi < size(&iaGatParams) && pIdx >= 0 && pIdx < size(&projArgs) {
+                            rawGp = get(&iaGatParams, gi);
+                            argId = get(&projArgs, pIdx);
+                            isRegGp = size(&rawGp.bytes) > 0 && get(&rawGp.bytes, 0) = toByte(64);
+                            isTyGp = !isRegGp && size(&rawGp.bytes) > 0 && toInt(get(&rawGp.bytes, 0)) >= 65 && toInt(get(&rawGp.bytes, 0)) <= 90;
+                            if isRegGp && isSystemNamedTy(&st, argId) {
+                                argId = sysReg;
                             };
+                            if isRegGp && !isRegion(&st, argId) {
+                                rLabel = if size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
+                                return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a region argument for ", rLabel)));
+                            };
+                            if isTyGp && kindOf(&st, argId) >= 20 {
+                                return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a type argument for ", clone(rawGp))));
+                            };
+                            if !isRegGp && !isTyGp && !isSize(&st, argId) {
+                                return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a size argument for ", clone(rawGp))));
+                            };
+                            gpName = if isRegGp && size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
+                            gpKind = if isRegGp { 31 } else if isTyGp { 12 } else { 22 };
+                            gNames.push(patBindKey(gpKind, &gpName));
+                            gVals.push(argId);
                         };
                     };
-                    if m.ok {
-                        nAssoc = size(&projArgs) - 1 - nTrait;
-                        if nAssoc < 0 { nAssoc = 0; };
-                        if size(&ia.gatParams) != nAssoc {
-                            return typeError(st, catStrings(catStrings(catStrS("associated type ", clone(assocName)), catStrS(" expects ", intText(size(&ia.gatParams)))), catStrS(" generic arguments, got ", intText(nAssoc))));
+                    for mi in 0..size(&mNames) {
+                        if mi < size(&mVals) {
+                            gNames.push(clone(get(&mNames, mi)));
+                            gVals.push(get(&mVals, mi));
                         };
-                        // Put GAT bindings BEFORE impl bindings so GAT params shadow impl params of the same name;
-                        // also verify each GAT argument matches its parameter kind (region vs type vs size).
-                        let gNames: List<String> = [];
-                        let gVals: List<Int> = [];
-                        for gi in 0..nAssoc {
-                            pIdx = 1 + nTrait + gi;
-                            if gi >= 0 && gi < size(&ia.gatParams) && pIdx >= 0 && pIdx < size(&projArgs) {
-                                rawGp = get(&ia.gatParams, gi);
-                                argId = get(&projArgs, pIdx);
-                                isRegGp = size(&rawGp.bytes) > 0 && get(&rawGp.bytes, 0) = toByte(64);
-                                isTyGp = !isRegGp && size(&rawGp.bytes) > 0 && toInt(get(&rawGp.bytes, 0)) >= 65 && toInt(get(&rawGp.bytes, 0)) <= 90;
-                                if isRegGp && isSystemNamedTy(&st, argId) {
-                                    argId = sysReg;
-                                };
-                                if isRegGp && !isRegion(&st, argId) {
-                                    rLabel = if size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
-                                    return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a region argument for ", rLabel)));
-                                };
-                                if isTyGp && kindOf(&st, argId) >= 20 {
-                                    return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a type argument for ", clone(rawGp))));
-                                };
-                                if !isRegGp && !isTyGp && !isSize(&st, argId) {
-                                    return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a size argument for ", clone(rawGp))));
-                                };
-                                gpName = if isRegGp && size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
-                                gpKind = if isRegGp { 31 } else if isTyGp { 12 } else { 22 };
-                                gNames.push(patBindKey(gpKind, &gpName));
-                                gVals.push(argId);
-                            };
-                        };
-                        for mi in 0..size(&m.names) {
-                            if mi < size(&m.vals) {
-                                gNames.push(clone(get(&m.names, mi)));
-                                gVals.push(get(&m.vals, mi));
-                            };
-                        };
-                        st = substAssocTy(st, ia.rhsTy, &gNames, &gVals);
-                        return normalizeTyGo(st, st.ty, nextStack, fuel - 1);
                     };
+                    st = substAssocTy(st, iaRhsTy, &gNames, &gVals);
+                    return normalizeTyGo(st, st.ty, nextStack, fuel - 1);
                 };
             };
         };

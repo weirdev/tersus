@@ -4700,6 +4700,27 @@ fn checkProjBound(st: St, name: &String, sizes: &List<String>, sizeVars: &List<I
     };
     return checkBound(st, name, sizes, sizeVars, types, typeVars, b, t);
 };
+fn mentionsTypeOrSizeParameter(st: &St, t: Int) -> Bool ~ {
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    if (*x).kind = 12 { return true; };
+    if (*x).kind = 6 { return mentionsTypeOrSizeParameter(st, nth(&(*x).args, 0)) || kindOf(st, nth(&(*x).args, 1)) = 22; };
+    if (*x).kind = 4 {
+        for i in 0..size(&(*x).args) {
+            a = get(&(*x).args, i);
+            if isSize(st, a) { if kindOf(st, a) = 22 { return true; }; }
+            else if !isRegion(st, a) && !isLifetime(st, a) { if mentionsTypeOrSizeParameter(st, a) { return true; }; };
+        };
+        return false;
+    };
+    if (*x).kind = 14 || (*x).kind = 17 || ((*x).kind >= 7 && (*x).kind <= 11) {
+        for i in 0..size(&(*x).args) {
+            a = get(&(*x).args, i);
+            if !isRegion(st, a) && !isLifetime(st, a) && mentionsTypeOrSizeParameter(st, a) { return true; };
+        };
+    };
+    return false;
+};
 fn templateConcrete(st: St, name: &String, tm: &Template, concrete: &List<Int>) -> St ~ {
     i = 0;
     while i < size(tm.types) && i < size(concrete) [{ affirm i >= 0; }] ~ {
@@ -4710,7 +4731,7 @@ fn templateConcrete(st: St, name: &String, tm: &Template, concrete: &List<Int>) 
         if hasFunction(&st, t) {
             return typeError(st, catSStr(catStrings(catStrings(catSStr(catStrS("the type ", clone(get(tm.types, i))), " of "), clone(name)), catStrS(" would be ", render(st, t))), ", and a type parameter is not a function"));
         };
-        if mentionsParameter(st, t) && !st.defChecking {
+        if mentionsTypeOrSizeParameter(&st, t) && !st.defChecking {
             return typeError(st, catSStr(catStrings(catSStr(catStrings(catSStr(catStrS("the type ", clone(get(tm.types, i))), " of "), clone(name)), " would be "), render(st, t)), ", which is made of a type parameter of the function that calls: a function with bounds is made for types a call writes"));
         };
         // (as for a function written for any type: a copy may drop or keep a value of its type parameter)
@@ -4918,7 +4939,23 @@ fn checkBound(st: St, name: &String, sizes: &List<String>, sizeVars: &List<Int>,
         have = st.ty;
         st = zonk(st, get(wanted, i));
         want = st.ty;
+        nextCb = st.next;
+        st = beginTry(st);
         st = unify(st, have, want);
+        if !st.ok {
+            st = undoTry(st, nextCb);
+            st = rSystem(st);
+            sysRegCb = st.ty;
+            st = normalizeImplicitRegionParamToSystem(st, have, sysRegCb);
+            haveSys = st.ty;
+            st = normalizeImplicitRegionParamToSystem(st, want, sysRegCb);
+            wantSys = st.ty;
+            if haveSys != have || wantSys != want {
+                st = unify(st, haveSys, wantSys);
+            };
+        } else {
+            st = endTry(st);
+        };
         if !st.ok {
             return typeError(st, catSStr(catStrings(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(clone(name), " needs "), boundParameterText(&st, &b.p, t)), " to implement "), clone(b.n)), "<"), render(st, want)), ">, and "), render(st, t)), catStrings(catSStr(catStrS(" implements ", clone(b.n)), "<"), render(st, have))), ">"));
         };
@@ -4928,6 +4965,87 @@ fn checkBound(st: St, name: &String, sizes: &List<String>, sizeVars: &List<Int>,
 };
 
 // Parse "<Owner as TraitSpec>::method" into [Owner, TraitSpec, method], or [] if not an impl method path.
+fn displayImplOwner(owner: &String) -> String ~ {
+    if (*owner).eqStr("$blanket") { return String::fromStr("blanket type parameter"); };
+    return clone(*owner);
+};
+fn isImplicitRegionParam(st: &St, r: Int) -> Bool ~ {
+    rr = resolve(st, r);
+    if rr < 0 || rr >= size(&st.tys) { return false; };
+    tr = &get(st.tys, rr);
+    return (*tr).kind = 31 && ((*tr).name.eqStr("$r") || (*tr).name.eqStr("ctx"));
+};
+fn isSysOrImplicitRegion(st: &St, r: Int) -> Bool ~ {
+    rr = resolve(st, r);
+    k = kindOf(st, rr);
+    return k = 30 || k = 33 || isImplicitRegionParam(st, rr);
+};
+fn sameTyTraitArg(st: &St, a: Int, b: Int) -> Bool ~ {
+    if sameTy(st, a, b) { return true; };
+    ra = resolve(st, a);
+    rb = resolve(st, b);
+    if ra = rb { return true; };
+    if ra < 0 || ra >= size(&st.tys) || rb < 0 || rb >= size(&st.tys) { return false; };
+    ta = &get(st.tys, ra);
+    tb = &get(st.tys, rb);
+    ka = (*ta).kind;
+    kb = (*tb).kind;
+    // Allow matching ONLY RSystem (30) with implicit RParam ($r/ctx, 31) or RVar (33) — NEVER RLocal (32)
+    if (ka = 30 && (kb = 33 || isImplicitRegionParam(st, rb))) || (kb = 30 && (ka = 33 || isImplicitRegionParam(st, ra))) { return true; };
+    if ka = 10 && kb = 10 {
+        na = size(&(*ta).args);
+        nb = size(&(*tb).args);
+        if na = 0 || nb = 0 { return na = nb; };
+        if !sameTyTraitArg(st, get(&(*ta).args, 0), get(&(*tb).args, 0)) { return false; };
+        la = 40;
+        if na >= 2 { la = kindOf(st, resolve(st, get(&(*ta).args, 1))); };
+        lb = 40;
+        if nb >= 2 { lb = kindOf(st, resolve(st, get(&(*tb).args, 1))); };
+        if la != lb { return false; };
+        if (la = 42 || la = 43) && na >= 2 && nb >= 2 { return sameTy(st, get(&(*ta).args, 1), get(&(*tb).args, 1)); };
+        return true;
+    };
+    if ka != kb || (*ta).n != (*tb).n || (*ta).flag != (*tb).flag || (*ta).name != (*tb).name { return false; };
+    if (*ta).sizes != (*tb).sizes || (*ta).types != (*tb).types { return false; };
+    na = size(&(*ta).args);
+    nb = size(&(*tb).args);
+    if na != nb {
+        if ka = 4 && na + 1 = nb && isSysOrImplicitRegion(st, get(&(*tb).args, na)) {
+            nb = na;
+        } else if ka = 4 && nb + 1 = na && isSysOrImplicitRegion(st, get(&(*ta).args, nb)) {
+            na = nb;
+        } else {
+            return false;
+        };
+    };
+    for i in 0..na {
+        if i < size(&(*ta).args) && i < size(&(*tb).args) {
+            if !sameTyTraitArg(st, get(&(*ta).args, i), get(&(*tb).args, i)) { return false; };
+        };
+    };
+    return true;
+};
+fn normalizeImplicitRegionParamToSystem(st: St, t: Int, sysReg: Int) -> St ~ {
+    r = resolve(&st, t);
+    if r < 0 || r >= size(&st.tys) { st.ty = r; return st; };
+    if isImplicitRegionParam(&st, r) { st.ty = sysReg; return st; };
+    origArgs = clone((*(&get(st.tys, r))).args);
+    nArgs = size(&origArgs);
+    if nArgs = 0 { st.ty = r; return st; };
+    let newArgs: List<Int> = [];
+    changed = false;
+    for i in 0..nArgs {
+        a = get(&origArgs, i);
+        st = normalizeImplicitRegionParamToSystem(st, a, sysReg);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { st.ty = r; return st; };
+    if r < 0 || r >= size(&st.tys) { st.ty = r; return st; };
+    orig = clone(*(&get(st.tys, r)));
+    dAt9 = addTyIn(&mut st, Ty { args: newArgs, ..orig });
+    return st;
+};
 fn parseImplFnParts(name: &String) -> List<String> ~ {
     n = size(name.bytes);
     if n < 10 || get(&name.bytes, 0) != toByte(60) { return []; };
@@ -5322,20 +5440,140 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
 fn emptyTemplate() -> Template ~ {
     return Template { bounds: [], projEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1 };
 };
-fn resolveAssociatedForArgs(st: St, owner: &String, function: &String, argTys: &List<Int>) -> St ~ {
+fn popBlanketStack(xs: &mut List<String>) -> Int ~ {
+    if size(xs) > 0 { dropped = xs.pop(); };
+    return 0;
+};
+fn blanketOriginSatisfied(st: St, bSpec: &String, receiverTy: Int) -> (St, Bool) ~ {
+    if receiverTy < 0 || kindOf(&st, receiverTy) = 15 { return (st, true); };
+    t = unrefOf(&st, resolve(&st, receiverTy));
+    bOwner = String::fromStr("$blanket");
+    iaKey = pairKey(bSpec, &bOwner);
+    iaIdx = st.implArgs.lookupIndex(&iaKey);
+    if iaIdx < 0 { return (st, false); };
+    selfPat = (*st.implArgs.valueRefAt(iaIdx)).ty;
+    if kindOf(&st, selfPat) != 12 { return (st, false); };
+    pName = nameOf(&st, selfPat);
+    bIdx = st.implBounds.lookupIndex(&iaKey);
+    eIdx = st.implProjEqs.lookupIndex(&iaKey);
+    let bounds: List<BoundInfo> = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
+    let eqs: List<ProjEq> = if eIdx >= 0 { clone(*st.implProjEqs.valueRefAt(eIdx)) } else { [] };
+    if size(&bounds) = 0 && size(&eqs) = 0 { return (st, true); };
+    bKey = catStrings(catSStr(clone(bSpec), " | "), render(&st, t));
+    if size(&st.blanketStack) >= 16 || indexIn(&st.blanketStack, &bKey) >= 0 { return (st, false); };
+    st.blanketStack.push(bKey);
+    let bNames: List<String> = [pName];
+    let bVals: List<Int> = [t];
+    noSizes = Matched { ok: true, names: [], types: [] };
+    st = boundsMet(st, &bounds, &eqs, &bNames, &bVals, &noSizes);
+    dPop0 = popBlanketStack(&mut st.blanketStack);
+    if st.status != 0 { st.status = 0; st.msg = String::new(); return (st, false); };
+    return (st, st.ok);
+};
+fn matchConcreteMethodOrigins(st: &St, owner: &String, function: &String, hasArgs: Bool, argTys: &List<Int>) -> (Bool, Int, String) ~ {
     akey = assocKey(owner, function);
-    origins = HashMap::lookup(&st.assoc, &akey, []);
-    if size(&origins) <= 1 { return resolveAssociated(st, owner, function); };
-    matched = [];
-    for o in &origins {
-        cand = implFunctionName(owner, o, function);
-        if candidateFitsArgs(&st, &cand, argTys) {
-            matched.push(clone(o));
+    oIdx = st.assoc.lookupIndex(&akey);
+    if oIdx < 0 { return (false, 0, String::new()); };
+    originsRef = st.assoc.valueRefAt(oIdx);
+    if size(*originsRef) = 0 { return (false, 0, String::new()); };
+    if hasArgs {
+        let matchedC: List<String> = [];
+        for oi in 0..size(*originsRef) {
+            if oi < size(*originsRef) {
+                o = &get(*originsRef, oi);
+                cand = implFunctionName(owner, o, function);
+                if candidateFitsArgs(st, &cand, argTys) { matchedC.push(clone(*o)); };
+            };
+        };
+        if size(&matchedC) = 1 {
+            m0 = get(&matchedC, 0);
+            return (true, 1, implFunctionName(owner, &m0, function));
+        };
+        if size(&matchedC) > 1 { return (true, 2, String::new()); };
+        return (true, 0, String::new());
+    };
+    if size(*originsRef) = 1 {
+        o0 = clone(get(*originsRef, 0));
+        return (true, 1, implFunctionName(owner, &o0, function));
+    };
+    return (true, 0, String::new());
+};
+fn resolveBlanketMethodOrigins(st: St, owner: &String, bOwner: &String, bOrigins: &List<String>, receiverTy: Int, function: &String, hasArgs: Bool, argTys: &List<Int>) -> St ~ {
+    let matchedB: List<String> = [];
+    for bi in 0..size(bOrigins) {
+        bo = clone(get(*bOrigins, bi));
+        candB = implFunctionName(bOwner, &bo, function);
+        fits = if hasArgs { candidateFitsArgs(&st, &candB, argTys) } else { true };
+        if fits {
+            (st, sat) = blanketOriginSatisfied(st, &bo, receiverTy);
+            if sat { matchedB.push(bo); };
         };
     };
-    if size(&matched) = 1 {
-        m0 = get(&matched, 0);
-        stu40 = [implFunctionName(owner, &m0, function)]; st.names = stu40; return st;
+    if size(&matchedB) = 1 {
+        mb0 = get(&matchedB, 0);
+        st.names = [implFunctionName(bOwner, &mb0, function)]; return st;
+    };
+    if size(&matchedB) > 1 {
+        let namedB: List<String> = [];
+        for mi in 0..size(&matchedB) { namedB.push(catSStr(catStrings(catSStr(clone(get(&matchedB, mi)), "::"), clone(function)), "(...)")); };
+        pathB = catStrings(catSStr(displayImplOwner(owner), "::"), clone(function));
+        return typeError(st, catStrings(catSStr(pathB, " is ambiguous, several blanket impls define it. Call the one that is meant by its path: "), joinWith(&namedB, " or ")));
+    };
+    return resolveAssociated(st, owner, function);
+};
+fn resolveMethodAssociated(st: St, owner: &String, receiverTy: Int, function: &String, hasArgs: Bool, argTys: &List<Int>) -> St ~ {
+    bOwner = String::fromStr("$blanket");
+    bkey = assocKey(&bOwner, function);
+    bIdx = st.assoc.lookupIndex(&bkey);
+    if bIdx < 0 {
+        if hasArgs { return resolveAssociatedForArgs(st, owner, function, argTys); };
+        return resolveAssociated(st, owner, function);
+    };
+    bOrigins = clone(*st.assoc.valueRefAt(bIdx));
+    if size(&bOrigins) = 0 {
+        if hasArgs { return resolveAssociatedForArgs(st, owner, function, argTys); };
+        return resolveAssociated(st, owner, function);
+    };
+    (hasConc, concKind, concName) = matchConcreteMethodOrigins(&st, owner, function, hasArgs, argTys);
+    if concKind = 1 { st.names = [concName]; return st; };
+    if concKind = 2 { return resolveAssociated(st, owner, function); };
+    if !hasConc && size(&bOrigins) = 1 {
+        bo0 = get(&bOrigins, 0);
+        st.names = [implFunctionName(&bOwner, &bo0, function)]; return st;
+    };
+    return resolveBlanketMethodOrigins(st, owner, &bOwner, &bOrigins, receiverTy, function, hasArgs, argTys);
+};
+fn matchBlanketOriginsForArgs(st: St, bOwner: &String, bOrigins: &List<String>, recvTy: Int, function: &String, argTys: &List<Int>) -> (St, Bool, String) ~ {
+    let matchedB: List<String> = [];
+    for bi in 0..size(bOrigins) {
+        bo = clone(get(*bOrigins, bi));
+        candB = implFunctionName(bOwner, &bo, function);
+        if candidateFitsArgs(&st, &candB, argTys) {
+            (st, sat) = blanketOriginSatisfied(st, &bo, recvTy);
+            if sat { matchedB.push(bo); };
+        };
+    };
+    if size(&matchedB) = 1 {
+        mb0 = get(&matchedB, 0);
+        return (st, true, implFunctionName(bOwner, &mb0, function));
+    };
+    return (st, false, String::new());
+};
+fn resolveAssociatedForArgs(st: St, owner: &String, function: &String, argTys: &List<Int>) -> St ~ {
+    (hasConc, concKind, concName) = matchConcreteMethodOrigins(&st, owner, function, true, argTys);
+    if concKind = 1 { st.names = [concName]; return st; };
+    bOwner = String::fromStr("$blanket");
+    bKeyA = assocKey(&bOwner, function);
+    bIdx = st.assoc.lookupIndex(&bKeyA);
+    if bIdx >= 0 {
+        bOrigins = clone(*st.assoc.valueRefAt(bIdx));
+        if !hasConc && size(&bOrigins) = 1 {
+            bo0 = get(&bOrigins, 0);
+            st.names = [implFunctionName(&bOwner, &bo0, function)]; return st;
+        };
+        recvTy = if size(argTys) > 0 { get(argTys, 0) } else { 0 - 1 };
+        (st, okB, nameB) = matchBlanketOriginsForArgs(st, &bOwner, &bOrigins, recvTy, function, argTys);
+        if okB { st.names = [nameB]; return st; };
     };
     return resolveAssociated(st, owner, function);
 };
@@ -5358,16 +5596,25 @@ fn sameArgShape(st: &St, pt: Int, at: Int) -> Bool ~ {
             && sameSizeShape(st, nth(&px.args, 1), nth(&ax.args, 1));
     };
     if pk = 4 {
-        if px.name != ax.name || size(&px.args) != size(&ax.args) { return false; };
-        for i in 0..size(&px.args) {
-            pa = get(&px.args, i);
-            aa = get(&ax.args, i);
-            if isSize(st, pa) && isSize(st, aa) {
-                if !sameSizeShape(st, pa, aa) { return false; };
-            } else if isRegion(st, pa) && isRegion(st, aa) {
-                // regions do not distinguish overloaded trait impls
-            } else if !isSize(st, pa) && !isSize(st, aa) {
-                if !sameArgShape(st, resolve(st, pa), resolve(st, aa)) { return false; };
+        if px.name != ax.name { return false; };
+        npx = size(&px.args);
+        nax = size(&ax.args);
+        if npx != nax {
+            if npx + 1 = nax && isRegion(st, get(&ax.args, npx)) { nax = npx; }
+            else if nax + 1 = npx && isRegion(st, get(&px.args, nax)) { npx = nax; }
+            else { return false; };
+        };
+        for i in 0..npx {
+            if i < size(&px.args) && i < size(&ax.args) {
+                pa = get(&px.args, i);
+                aa = get(&ax.args, i);
+                if isSize(st, pa) && isSize(st, aa) {
+                    if !sameSizeShape(st, pa, aa) { return false; };
+                } else if (isRegion(st, pa) && isRegion(st, aa)) || (isLifetime(st, pa) && isLifetime(st, aa)) {
+                    // regions and lifetimes do not distinguish overloaded trait impls
+                } else if !isSize(st, pa) && !isSize(st, aa) {
+                    if !sameArgShape(st, resolve(st, pa), resolve(st, aa)) { return false; };
+                };
             };
         };
         return true;
@@ -5378,12 +5625,17 @@ fn candidateFitsArgs(st: &St, name: &String, argTys: &List<Int>) -> Bool ~ {
     fIdx = st.fns.lookupIndex(name);
     if fIdx >= 0 {
         ft = *st.fns.valueRefAt(fIdx);
-        fx = tyAt(st, ft);
-        if fx.kind = 13 && size(&fx.args) > 0 { fx = tyAt(st, nth(&fx.args, 0)); };
-        if fx.kind != 14 { return false; };
-        if size(&fx.args) != size(argTys) + 1 { return false; };
+        if ft < 0 || ft >= size(&st.tys) { return false; };
+        fx = &get(st.tys, ft);
+        if (*fx).kind = 13 && size(&(*fx).args) > 0 {
+            ft2 = nth(&(*fx).args, 0);
+            if ft2 < 0 || ft2 >= size(&st.tys) { return false; };
+            fx = &get(st.tys, ft2);
+        };
+        if (*fx).kind != 14 { return false; };
+        if size(&(*fx).args) != size(argTys) + 1 { return false; };
         for i in 0..size(argTys) {
-            pt = unrefOf(st, resolve(st, nth(&fx.args, i)));
+            pt = unrefOf(st, resolve(st, nth(&(*fx).args, i)));
             at = unrefOf(st, resolve(st, get(argTys, i)));
             if !sameArgShape(st, pt, at) { return false; };
         };
@@ -5399,6 +5651,20 @@ fn candidateFitsArgs(st: &St, name: &String, argTys: &List<Int>) -> Bool ~ {
             if !sameArgShape(st, pt, at) { return false; };
         };
         return true;
+    };
+    defName = lookupInheritedDefault(st, name);
+    if size(&defName.bytes) > 0 {
+        dtIdx = st.templates.lookupIndex(&defName);
+        if dtIdx >= 0 {
+            tm = st.templates.valueRefAt(dtIdx);
+            if size(&(*tm).ptys) != size(argTys) { return false; };
+            for i in 0..size(argTys) {
+                pt = unrefOf(st, resolve(st, get(&(*tm).ptys, i)));
+                at = unrefOf(st, resolve(st, get(argTys, i)));
+                if !sameArgShape(st, pt, at) { return false; };
+            };
+            return true;
+        };
     };
     return false;
 };
@@ -5484,17 +5750,51 @@ fn ownerThroughTrait(st: St, tname: &String, fns: &List<Int>, function: &String,
     };
     st = zonk(st, get(ats, at));
     argument = st.ty;
-    if kindOf(st, get(ptys, at)) = 11 { argument = unrefOf(st, argument); };
+    pAtKind = kindOf(st, get(ptys, at));
+    if pAtKind = 10 || pAtKind = 11 { argument = unrefOf(st, argument); };
     st = traitOwner(st, &path, argument);
     if st.status != 0 { return st; };
     owner = firstText(&st.names);
     parameter = ownedParameter(&owner);
     specs = implSpecsOf(&st, tname, &owner);
-    if size(&specs) = 0 && size(parameter.bytes) > 0 {
+    if size(&specs) > 0 {
+        for si in 0..size(&specs) {
+            sp = &get(specs, si);
+            cand = implFunctionName(&owner, sp, function);
+            if candidateFitsArgs(&st, &cand, ats) {
+                st.names = [owner, clone(*sp)]; return st;
+            };
+        };
+    };
+    bOwner = String::fromStr("$blanket");
+    bSpKey = pairKey(tname, &bOwner);
+    bSpIdx = st.implSpecs.lookupIndex(&bSpKey);
+    if bSpIdx >= 0 {
+        bSpecs = clone(*st.implSpecs.valueRefAt(bSpIdx));
+        if size(&specs) = 0 && size(&bSpecs) = 1 {
+            st.names = [bOwner, clone(get(&bSpecs, 0))]; return st;
+        };
+        for bi in 0..size(&bSpecs) {
+            bsp = clone(get(&bSpecs, bi));
+            candB = implFunctionName(&bOwner, &bsp, function);
+            if candidateFitsArgs(&st, &candB, ats) {
+                (st, sat) = blanketOriginSatisfied(st, &bsp, argument);
+                if sat {
+                    st.names = [bOwner, bsp]; return st;
+                };
+            };
+        };
+        if size(&specs) = 0 && size(&bSpecs) > 0 {
+            st.names = [bOwner, clone(get(&bSpecs, 0))]; return st;
+        };
+    };
+    if size(&specs) > 0 {
+        st.names = [owner, clone(get(&specs, 0))]; return st;
+    };
+    if size(parameter.bytes) > 0 {
         return typeError(st, catStrings(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(clone(st.current), " calls "), path), " on a "), clone(parameter)), ", and its bounds do not say "), parameter), catStrS(": ", clone(tname))));
     };
-    if size(&specs) = 0 { return typeError(st, catStrings(catSStr(owner, " does not implement "), clone(tname))); };
-    stu52 = [owner, clone(get(&specs, 0))]; st.names = stu52; return st;
+    return typeError(st, catStrings(catSStr(owner, " does not implement "), clone(tname)));
 };
 
 fn sameModuleFn(traitName: &String, fnName: &String) -> String ~ {
@@ -5771,19 +6071,20 @@ fn matchTyLifetimesPure(st: &St, pat: Int, conc: Int, keys: List<Int>, vals: Lis
         };
         return LtBindMatch { ok: true, keys: keys, vals: vals };
     };
-    if px.kind = 30 || px.kind = 31 || px.kind = 32 || px.kind = 33 {
-        if cx.kind = 30 || cx.kind = 31 || cx.kind = 32 || cx.kind = 33 {
-            return LtBindMatch { ok: true, keys: keys, vals: vals };
-        };
+    if (px.kind = 33 || cx.kind = 33) && (px.kind >= 30 && px.kind <= 33) && (cx.kind >= 30 && cx.kind <= 33) {
+        return LtBindMatch { ok: true, keys: keys, vals: vals };
+    };
+    if (px.kind = 30 && isImplicitRegionParam(st, c)) || (cx.kind = 30 && isImplicitRegionParam(st, p)) {
+        return LtBindMatch { ok: true, keys: keys, vals: vals };
     };
     if px.kind != cx.kind || px.n != cx.n || px.flag != cx.flag || px.name != cx.name { return LtBindMatch { ok: false, keys: keys, vals: vals }; };
     if px.sizes != cx.sizes || px.types != cx.types { return LtBindMatch { ok: false, keys: keys, vals: vals }; };
     na = size(&px.args);
     nb = size(&cx.args);
     if na != nb {
-        if px.kind = 4 && na + 1 = nb && isRegion(st, get(&cx.args, na)) {
+        if px.kind = 4 && na + 1 = nb && isSysOrImplicitRegion(st, get(&cx.args, na)) {
             nb = na;
-        } else if px.kind = 4 && nb + 1 = na && isRegion(st, get(&px.args, nb)) {
+        } else if px.kind = 4 && nb + 1 = na && isSysOrImplicitRegion(st, get(&px.args, nb)) {
             na = nb;
         } else {
             return LtBindMatch { ok: false, keys: keys, vals: vals };
@@ -5846,6 +6147,110 @@ fn traitArgumentsMatching(st: St, tname: String, t: Int, wantedArgs: &List<Int>)
     return traitArgumentsOf(st, tname, t, wantedArgs);
 };
 fn gives(st: St, ok: Bool, ts: List<Int>) -> St ~ { st.ok = ok; stu55 = TE { node: 0 - 1, types: ts }; st.te = stu55; return st; };
+fn tryOneBlanketSpec(st: St, bSpec: &String, bOwner: &String, t: Int, wantedArgs: &List<Int>, hasFirst: Bool) -> (St, Bool, Bool, List<Int>) ~ {
+    iaKey = pairKey(bSpec, bOwner);
+    iaIdx = st.implArgs.lookupIndex(&iaKey);
+    if iaIdx < 0 { return (st, false, false, []); };
+    selfPat = (*st.implArgs.valueRefAt(iaIdx)).ty;
+    rawArgs = clone((*st.implArgs.valueRefAt(iaIdx)).args);
+    if kindOf(&st, selfPat) != 12 { return (st, false, false, []); };
+    pName = nameOf(&st, selfPat);
+    let bNames: List<String> = [pName];
+    let bVals: List<Int> = [t];
+    let rawTypeArgs: List<Int> = [];
+    for gi in 0..size(&rawArgs) {
+        g = get(&rawArgs, gi);
+        if !isSize(&st, g) { rawTypeArgs.push(g); };
+    };
+    consistent = true;
+    if size(&rawTypeArgs) = size(wantedArgs) && size(wantedArgs) > 0 {
+        for wi in 0..size(&rawTypeArgs) {
+            mExtra = matchTypes(&st, get(&rawTypeArgs, wi), get(wantedArgs, wi));
+            if mExtra.ok {
+                for ei in 0..size(&mExtra.names) {
+                    if ei < size(&mExtra.types) {
+                        en = &get(mExtra.names, ei);
+                        ev = get(&mExtra.types, ei);
+                        prevAt = indexIn(&bNames, en);
+                        if prevAt < 0 {
+                            bNames.push(clone(*en));
+                            bVals.push(ev);
+                        } else if prevAt < size(&bVals) {
+                            pv = get(&bVals, prevAt);
+                            if kindOf(&st, ev) != 15 && kindOf(&st, pv) != 15 && !sameTyTraitArg(&st, ev, pv) {
+                                consistent = false;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    let noSN: List<String> = [];
+    let noSV: List<Int> = [];
+    let found: List<Int> = [];
+    for gi in 0..size(&rawTypeArgs) {
+        st = substitute(st, get(&rawTypeArgs, gi), &noSN, &noSV, &bNames, &bVals);
+        found.push(st.ty);
+    };
+    allMatch = size(wantedArgs) = 0;
+    if !allMatch && consistent && size(&found) = size(wantedArgs) {
+        allMatch = true;
+        wi = 0;
+        while allMatch && wi < size(&found) && wi < size(wantedArgs) [{ affirm wi >= 0; }] ~ {
+            st = zonk(st, get(&found, wi));
+            hv = st.ty;
+            st = zonk(st, get(wantedArgs, wi));
+            wv = st.ty;
+            if kindOf(&st, wv) != 15 && kindOf(&st, hv) != 15 && !sameTyTraitArg(&st, hv, wv) {
+                allMatch = false;
+            };
+            wi = wi + 1;
+        };
+    };
+    if !allMatch && hasFirst { return (st, false, false, []); };
+    bIdx = st.implBounds.lookupIndex(&iaKey);
+    eIdx = st.implProjEqs.lookupIndex(&iaKey);
+    let bounds: List<BoundInfo> = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
+    let eqs: List<ProjEq> = if eIdx >= 0 { clone(*st.implProjEqs.valueRefAt(eIdx)) } else { [] };
+    met = true;
+    if size(&bounds) > 0 || size(&eqs) > 0 {
+        bKey = catStrings(catSStr(clone(bSpec), " | "), render(&st, t));
+        if size(&st.blanketStack) >= 16 || indexIn(&st.blanketStack, &bKey) >= 0 { return (st, false, false, []); };
+        st.blanketStack.push(bKey);
+        noSizes = Matched { ok: true, names: [], types: [] };
+        st = boundsMet(st, &bounds, &eqs, &bNames, &bVals, &noSizes);
+        dPop1 = popBlanketStack(&mut st.blanketStack);
+        if st.status != 0 { return (st, false, false, []); };
+        met = st.ok;
+    };
+    return (st, met, allMatch, found);
+};
+fn tryBlanketTraitArguments(st: St, tname: &String, t: Int, wantedArgs: &List<Int>, hasFirst: Bool, firstFound: List<Int>, firstSpec: String) -> St ~ {
+    if kindOf(&st, t) = 15 {
+        if hasFirst { st.ok = true; st.te = TE { node: 0 - 1, types: firstFound }; st.names = [firstSpec]; return st; };
+        return gives(st, false, []);
+    };
+    bOwner = String::fromStr("$blanket");
+    bSpKey = pairKey(tname, &bOwner);
+    bSpIdx = st.implSpecs.lookupIndex(&bSpKey);
+    if bSpIdx >= 0 {
+        bSpecs = clone(*st.implSpecs.valueRefAt(bSpIdx));
+        for bi in 0..size(&bSpecs) {
+            bSpec = clone(get(&bSpecs, bi));
+            (st, met, allMatch, found) = tryOneBlanketSpec(st, &bSpec, &bOwner, t, wantedArgs, hasFirst);
+            if st.status != 0 { return st; };
+            if met {
+                if !hasFirst { hasFirst = true; firstFound = clone(found); firstSpec = clone(bSpec); };
+                if allMatch {
+                    st.ok = true; st.te = TE { node: 0 - 1, types: found }; st.names = [bSpec, bOwner]; return st;
+                };
+            };
+        };
+    };
+    if hasFirst { st.ok = true; st.te = TE { node: 0 - 1, types: firstFound }; st.names = [firstSpec]; return st; };
+    return gives(st, false, []);
+};
 fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St ~ {
     x = tyAt(st, t);
     if (protocolIs(&st, "Eq", &tname) || protocolIs(&st, "ExactEq", &tname) || protocolIs(&st, "Clone", &tname)) && primitiveEqRaw(&x) { return gives(st, true, []); };
@@ -5871,16 +6276,28 @@ fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St
                     if st.status != 0 { return st; };
                     base = clone(st.ctor.owner);
                 } else {
-                    if x.kind = 0 { base = String::fromStr("Int"); } else { if x.kind = 1 { base = String::fromStr("Byte"); } else { if x.kind = 2 { base = String::fromStr("Bool"); } else { if x.kind = 3 { base = wordNameOfTy(&x); } else { if x.kind = 19 { base = floatNameOfTy(&x); } else { return gives(st, false, []); }; }; }; }; };
+                    if x.kind = 0 { base = String::fromStr("Int"); } else { if x.kind = 1 { base = String::fromStr("Byte"); } else { if x.kind = 2 { base = String::fromStr("Bool"); } else { if x.kind = 3 { base = wordNameOfTy(&x); } else { if x.kind = 19 { base = floatNameOfTy(&x); }; }; }; }; };
                 };
             };
         };
     };
-    specs = implSpecsOf(&st, &tname, &base);
+    let specs: List<String> = [];
+    if size(&base.bytes) > 0 {
+        skeyT = pairKey(&tname, &base);
+        spIdxT = st.implSpecs.lookupIndex(&skeyT);
+        if spIdxT >= 0 {
+            spRefT = st.implSpecs.valueRefAt(spIdxT);
+            if size(*spRefT) > 0 { specs = clone(*spRefT); };
+        };
+        if size(&specs) = 0 && (st.implArgs.lookupIndex(&skeyT) >= 0 || HashSet::contains(&st.impls, &skeyT)) {
+            specs = [clone(tname)];
+        };
+    };
     hasFirst = false;
     firstFound = [];
     firstSpec = String::new();
-    for spec in &specs {
+    for si in 0..size(&specs) {
+        spec = &get(specs, si);
         st = ownImpl(st, spec, &base, &args);
         if st.status != 0 { return st; };
         if st.ok {
@@ -5888,20 +6305,22 @@ fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St
             boundNames = clone(st.names);
             boundTypes = clone(st.tes);
             key = pairKey(spec, &base);
-            bounds = HashMap::lookup(&st.implBounds, &key, []);
-            eqs = HashMap::lookup(&st.implProjEqs, &key, []);
+            bIdx = st.implBounds.lookupIndex(&key);
+            eIdx = st.implProjEqs.lookupIndex(&key);
+            let bounds: List<BoundInfo> = if bIdx >= 0 { clone(*st.implBounds.valueRefAt(bIdx)) } else { [] };
+            let eqs: List<ProjEq> = if eIdx >= 0 { clone(*st.implProjEqs.valueRefAt(eIdx)) } else { [] };
             met = true;
             if size(&bounds) > 0 || size(&eqs) > 0 {
                 sizes = ownSizeBindings(&st, key, &args);
                 boundVals = [];
-                for b in &boundTypes { boundVals.push(head(&b.types)); };
+                for bi in 0..size(&boundTypes) { boundVals.push(head(&(*(&get(boundTypes, bi))).types)); };
                 st = boundsMet(st, &bounds, &eqs, &boundNames, &boundVals, &sizes);
                 if st.status != 0 { return st; };
                 met = st.ok;
             };
             if met {
-                if !hasFirst { hasFirst = true; firstFound = clone(found); firstSpec = clone(spec); };
-                if size(wantedArgs) = 0 { st.ok = true; stu56 = TE { node: 0 - 1, types: found }; st.te = stu56; stu57 = [clone(spec)]; st.names = stu57; return st; };
+                if !hasFirst { hasFirst = true; firstFound = clone(found); firstSpec = clone(*spec); };
+                if size(wantedArgs) = 0 { st.ok = true; st.te = TE { node: 0 - 1, types: found }; st.names = [clone(*spec)]; return st; };
                 if size(&found) = size(wantedArgs) {
                     let ltKeys: List<Int> = [];
                     let ltVals: List<Int> = [];
@@ -5927,16 +6346,15 @@ fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St
                                 st = applyLtBindings(st, ft, &ltKeys, &ltVals);
                                 resolvedFound.push(st.ty);
                             };
-                            st.ok = true; stu58 = TE { node: 0 - 1, types: resolvedFound }; st.te = stu58; stu59 = [clone(spec)]; st.names = stu59; return st;
+                            st.ok = true; stu58 = TE { node: 0 - 1, types: resolvedFound }; st.te = stu58; stu59 = [clone(*spec)]; st.names = stu59; return st;
                         };
-                        st.ok = true; stu58 = TE { node: 0 - 1, types: found }; st.te = stu58; stu59 = [clone(spec)]; st.names = stu59; return st;
+                        st.ok = true; stu58 = TE { node: 0 - 1, types: found }; st.te = stu58; stu59 = [clone(*spec)]; st.names = stu59; return st;
                     };
                 };
             };
         };
     };
-    if hasFirst { st.ok = true; stu60 = TE { node: 0 - 1, types: firstFound }; st.te = stu60; stu61 = [firstSpec]; st.names = stu61; return st; };
-    return gives(st, false, []);
+    return tryBlanketTraitArguments(st, &tname, t, wantedArgs, hasFirst, firstFound, firstSpec);
 };
 
 // (traitArgumentsOf's bounds and associated-type equalities of an impl): st.ok
@@ -5968,7 +6386,7 @@ fn boundsMetOne(st: St, b: &BoundInfo, t: Int, boundNames: &List<String>, boundV
         st = zonk(st, get(given, i));
         st = normalizeTy(st, st.ty);
         if st.status != 0 { return st; };
-        if !sameTy(&st, st.ty, want) { st.ok = false; return st; };
+        if !sameTyTraitArg(&st, st.ty, want) { st.ok = false; return st; };
         i = i + 1;
     };
     st.ok = true; return st;
@@ -6353,7 +6771,22 @@ fn implFnSig(st: St, v: Int, selfName: &String, selfType: Int) -> St ~ {
     };
     st = substSelfAs(st, selfName, selfType, fs.rty);
     if st.ty != fs.rty { changed = true; };
-    return St { fnSig: FnSig { ptys: ptys, rty: st.ty, sizes: sizes, ..fs }, ok: changed, ..st };
+    types = clone(fs.types);
+    if sx.kind = 12 {
+        spIdx = indexIn(&types, &sx.name);
+        if spIdx > 0 {
+            reord = [clone(sx.name)];
+            for ti in 0..size(&types) {
+                if ti != spIdx { reord.push(clone(get(&types, ti))); };
+            };
+            types = reord;
+            changed = true;
+        };
+    };
+    fsOut = FnSig { ptys: ptys, rty: st.ty, sizes: sizes, types: types, ..fs };
+    st.fnSig = fsOut;
+    st.ok = changed;
+    return st;
 };
 fn isMayDiverge(st: &St, term: Int) -> Bool ~ {
     node = nodeIn(&st.nodes, term);
@@ -7430,7 +7863,6 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
             if size(&defRenNames) > 0 {
                 st = substAssocTy(st, st.ty, &defRenNames, &defRenVals);
             };
-            st = substSelfAs(st, selfName, selfType, st.ty);
             let unshadowedTPs: List<String> = [];
             let unshadowedTAs: List<Int> = [];
             for ti in 0..size(&traitParams) {
@@ -7443,6 +7875,7 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
                 };
             };
             st = substTraitArgs(st, &unshadowedTPs, &unshadowedTAs, st.ty);
+            st = substSelfAs(st, selfName, selfType, st.ty);
             defTy = st.ty;
             st = checkType(st, defTy);
             if st.status != 0 {
@@ -7499,8 +7932,8 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
                 if rc.name = cname {
                     rcc = codecTypeAt(&st.nodes, rc.tyNode);
                     st = fromCodec(st, &rcc);
-                    st = substSelfAs(st, selfName, selfType, st.ty);
                     st = substTraitArgs(st, &traitParams, traitArgs, st.ty);
+                    st = substSelfAs(st, selfName, selfType, st.ty);
                     st = normalizeTy(st, st.ty);
                     if st.status != 0 {
                         st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
@@ -7544,8 +7977,8 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
             };
             rcc = codecTypeAt(&st.nodes, rc.tyNode);
             st = fromCodec(st, &rcc);
-            st = substSelfAs(st, selfName, selfType, st.ty);
             st = substTraitArgs(st, &traitParams, traitArgs, st.ty);
+            st = substSelfAs(st, selfName, selfType, st.ty);
             st = normalizeTy(st, st.ty);
             if st.status != 0 {
                 st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
@@ -7947,6 +8380,15 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
     if hasImplReg {
         st = withCurrentRegion(st, outerImplReg);
     };
+    isBlanket = typeName.eqStr("$blanket") || kindOf(&st, selfInput) = 12;
+    if isBlanket {
+        if size(tname.bytes) = 0 {
+            return typeError(st, String::fromStr("cannot write an inherent blanket impl"));
+        };
+        if protocolIs(&st, "Copy", &tname) || protocolIs(&st, "Clone", &tname) || protocolIs(&st, "Drop", &tname) || protocolIs(&st, "Eq", &tname) || protocolIs(&st, "ExactEq", &tname) || protocolIs(&st, "Deref", &tname) || protocolIs(&st, "DerefMut", &tname) || protocolIs(&st, "Future", &tname) || isFnTrait(&st, &tname) {
+            return typeError(st, catStrS("cannot write a blanket impl for built-in trait ", clone(tname)));
+        };
+    };
     st = argListOf(st, argsNode);
     traitArgs = clone(st.te.types);
     st = boundsWithEqsOf(st, boundsNode);
@@ -7991,14 +8433,16 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
     functions = clone(st.outs);
     outerIT = clone(st.currentImplTrait);
     outerIO = clone(st.currentImplOwner);
+    outerISP = clone(st.currentImplSelfParam);
     outerPE = clone(st.projEqs);
     outerAB = clone(st.activeBounds);
     outerEqId = st.eqScopeId;
     nextEqId = if size(&projEqs) > 0 { st.eqScopeId + 1 } else { st.eqScopeId };
     curIT = if size(&tSpec.bytes) > 0 { clone(tSpec) } else { clone(tname) };
     curIO = clone(typeName);
+    curISP = if typeName.eqStr("$blanket") { clone(sName) } else { String::new() };
     curAB = clone(bounds);
-    st.currentImplTrait = curIT; st.currentImplOwner = curIO; st.projEqs = projEqs; st.activeBounds = curAB; st.eqScopeId = nextEqId;
+    st.currentImplTrait = curIT; st.currentImplOwner = curIO; st.currentImplSelfParam = curISP; st.projEqs = projEqs; st.activeBounds = curAB; st.eqScopeId = nextEqId;
     isBuiltinTarget = typeName.eqStr("Int") || typeName.eqStr("Byte") || typeName.eqStr("Bool") || isWordTypeName(&typeName) || isFloatTypeName(&typeName) || typeName.eqStr("Array") || isTupleOwnerKey(&typeName) || protocolIs(&st, "List", &typeName) || protocolIs(&st, "Box", &typeName);
     autoExactGeneric = false;
     autoExactFnNode = 0 - 1;
@@ -8113,7 +8557,7 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
         eqSpec = traitSpecOf(&st, &tname, &traitArgs);
         st = recordEqImplBody(st, &typeName, &eqSpec, selfInput, tyNode, argsNode, &bounds, &implProjEqs, boundsNode, whereNode, &functions);
     };
-    if size(bounds) > 0 {
+    if size(bounds) > 0 || isBlanket {
         st = checkBoundedImpl(st, tname, traitArgs, clone(typeName), selfInput, bounds, clone(implProjEqs), functions, tyNode, argsNode, boundsNode, whereNode);
     } else {
         st = checkImpl(st, tname, traitArgs, clone(typeName), nameNode, selfInput, functions, tyNode, argsNode);
@@ -8126,7 +8570,7 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
         if autoExactFnNode >= 0 { eqBody = EqImplBody { fnNode: autoExactFnNode, ..eqBody }; };
         st = emitBoundedExactEqChecker(st, &typeName, &aeSelfName, aeSelfType, &autoExactBounds, &implProjEqs, autoExactBoundsNode, whereNode, &eqBody);
     };
-    st.currentImplTrait = outerIT; st.currentImplOwner = outerIO; st.projEqs = outerPE; st.activeBounds = outerAB; st.eqScopeId = outerEqId; return st;
+    st.currentImplTrait = outerIT; st.currentImplOwner = outerIO; st.currentImplSelfParam = outerISP; st.projEqs = outerPE; st.activeBounds = outerAB; st.eqScopeId = outerEqId; return st;
 };
 
 fn collectParamNamesInTy(st: &St, t: Int, tnames: List<String>, snames: List<String>, rnames: List<String>, lnames: List<String>) -> (List<String>, List<String>, List<String>, List<String>) ~ {
@@ -8189,31 +8633,121 @@ fn freshenImplHeader(st: St, selfTy: Int, traitArgs: &List<Int>) -> (St, Int, Li
     return (st, newSelf, newArgs);
 };
 
-fn checkImplOverlap(st: St, tname: &String, traitSpec: &String, typeName: &String, selfInput: Int, traitArgs: &List<Int>) -> St ~ {
-    existing = implSpecsOf(&st, tname, typeName);
-    for prevSpec in &existing {
-        if prevSpec != traitSpec {
-            prev = HashMap::lookup(&st.implArgs, pairKey(prevSpec, typeName), ImplArgs { ty: 0 - 1, args: [], tyNode: 0 - 1, argsNode: 0 - 1 });
-            if prev.ty >= 0 && size(&prev.args) = size(traitArgs) {
-                next = st.next;
-                savedPending = clone(st.pendingProjEqs);
-                st = beginTry(st);
-                (st, newSelf, newArgs) = freshenImplHeader(st, selfInput, traitArgs);
-                (st, oldSelf, oldArgs) = freshenImplHeader(st, prev.ty, &prev.args);
-                st = unify(st, newSelf, oldSelf);
-                overlaps = st.ok;
-                i = 0;
-                while overlaps && i < size(&newArgs) && i < size(&oldArgs) [{ affirm i >= 0; }] ~ {
-                    st = unifyArg(st, get(&newArgs, i), get(&oldArgs, i));
-                    overlaps = st.ok;
-                    i = i + 1;
-                };
-                st = undoTry(st, next);
-                st.pendingProjEqs = savedPending;
-                if overlaps {
-                    return typeError(st, catStrings(catSStr(catStrS("conflicting implementations of trait ", clone(tname)), " for "), catStrings(clone(typeName), catStrS(": ", catStrings(clone(traitSpec), catStrS(" overlaps with ", clone(prevSpec)))))));
+fn containsProjTy(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    tr = &get(st.tys, r);
+    if (*tr).kind = 18 { return true; };
+    for i in 0..size(&(*tr).args) {
+        if containsProjTy(st, get(&(*tr).args, i)) { return true; };
+    };
+    return false;
+};
+
+fn implHeadersOverlap(st: St, selfA: Int, argsA: &List<Int>, selfB: Int, argsB: &List<Int>) -> (St, Bool) ~ {
+    if size(argsA) != size(argsB) { return (st, false); };
+    next = st.next;
+    savedPending = clone(st.pendingProjEqs);
+    prevIr = st.ignoreRegions;
+    st = beginTry(st);
+    st.ignoreRegions = true;
+    (st, newSelf, newArgs) = freshenImplHeader(st, selfA, argsA);
+    (st, oldSelf, oldArgs) = freshenImplHeader(st, selfB, argsB);
+    overlaps = true;
+    if !containsProjTy(&st, newSelf) && !containsProjTy(&st, oldSelf) {
+        st = unify(st, newSelf, oldSelf);
+        overlaps = st.ok;
+    };
+    i = 0;
+    while overlaps && i < size(&newArgs) && i < size(&oldArgs) [{ affirm i >= 0; }] ~ {
+        naI = get(&newArgs, i);
+        oaI = get(&oldArgs, i);
+        if !containsProjTy(&st, naI) && !containsProjTy(&st, oaI) {
+            st = unifyArg(st, naI, oaI);
+            overlaps = st.ok;
+        };
+        i = i + 1;
+    };
+    st = undoTry(st, next);
+    st.ignoreRegions = prevIr;
+    st.pendingProjEqs = savedPending;
+    return (st, overlaps);
+};
+
+struct OverlapCand { pub owner: String, pub spec: String, pub ty: Int, pub args: List<Int> };
+impl Clone for OverlapCand { };
+fn pushOverlapCandsForOwner(st: &St, otherOwner: &String, otherSpecs: &List<String>, skipOwner: &String, skipSpec: &String, nArgs: Int, cands: List<OverlapCand>) -> List<OverlapCand> ~ {
+    for osIdx in 0..size(otherSpecs) {
+        otherSpec = &get(*otherSpecs, osIdx);
+        if !(*otherOwner = *skipOwner && *otherSpec = *skipSpec) {
+            iaKeyO = pairKey(otherSpec, otherOwner);
+            iaIdx = st.implArgs.lookupIndex(&iaKeyO);
+            if iaIdx >= 0 {
+                iaRef = st.implArgs.valueRefAt(iaIdx);
+                if (*iaRef).ty >= 0 && size(&(*iaRef).args) = nArgs {
+                    cands.push(OverlapCand { owner: clone(*otherOwner), spec: clone(*otherSpec), ty: (*iaRef).ty, args: clone((*iaRef).args) });
                 };
             };
+        };
+    };
+    return cands;
+};
+fn collectBlanketOverlapCands(st: &St, tname: &String, traitSpec: &String, nArgs: Int) -> List<OverlapCand> ~ {
+    let cands: List<OverlapCand> = [];
+    bOwner = String::fromStr("$blanket");
+    for ki in 0..st.implSpecs.size() {
+        e = st.implSpecs.entryRef(ki);
+        if (*e).key.0 = *tname {
+            otherOwner = &(*e).key.1;
+            if !(*otherOwner).startsWith("$param ") && !(*otherOwner).startsWith("$proj ") {
+                cands = pushOverlapCandsForOwner(st, otherOwner, &(*e).value, &bOwner, traitSpec, nArgs, cands);
+            };
+        };
+    };
+    return cands;
+};
+fn collectConcreteOverlapCands(st: &St, tname: &String, traitSpec: &String, typeName: &String, nArgs: Int) -> List<OverlapCand> ~ {
+    let cands: List<OverlapCand> = [];
+    cSpKey = pairKey(tname, typeName);
+    cSpIdx = st.implSpecs.lookupIndex(&cSpKey);
+    hadConcrete = false;
+    if cSpIdx >= 0 {
+        cSpRef = st.implSpecs.valueRefAt(cSpIdx);
+        if size(*cSpRef) > 0 {
+            hadConcrete = true;
+            cands = pushOverlapCandsForOwner(st, typeName, cSpRef, typeName, traitSpec, nArgs, cands);
+        };
+    };
+    if !hadConcrete && (st.implArgs.lookupIndex(&cSpKey) >= 0 || HashSet::contains(&st.impls, &cSpKey)) {
+        let singleSpec: List<String> = [clone(*tname)];
+        cands = pushOverlapCandsForOwner(st, typeName, &singleSpec, typeName, traitSpec, nArgs, cands);
+    };
+    bOwner = String::fromStr("$blanket");
+    bSpKey2 = pairKey(tname, &bOwner);
+    bSpIdx = st.implSpecs.lookupIndex(&bSpKey2);
+    if bSpIdx >= 0 {
+        bSpecs = st.implSpecs.valueRefAt(bSpIdx);
+        noSkip = String::new();
+        cands = pushOverlapCandsForOwner(st, &bOwner, bSpecs, &noSkip, &noSkip, nArgs, cands);
+    };
+    return cands;
+};
+fn checkImplOverlap(st: St, tname: &String, traitSpec: &String, typeName: &String, selfInput: Int, traitArgs: &List<Int>) -> St ~ {
+    st = selfOf(st, typeName, selfInput);
+    newSelfNorm = st.ty;
+    nArgs = size(traitArgs);
+    cands = if (*typeName).eqStr("$blanket") {
+        collectBlanketOverlapCands(&st, tname, traitSpec, nArgs)
+    } else {
+        collectConcreteOverlapCands(&st, tname, traitSpec, typeName, nArgs)
+    };
+    for ci in 0..size(&cands) {
+        cand = &get(cands, ci);
+        st = selfOf(st, &(*cand).owner, (*cand).ty);
+        otherSelfNorm = st.ty;
+        (st, overlaps) = implHeadersOverlap(st, newSelfNorm, traitArgs, otherSelfNorm, &(*cand).args);
+        if overlaps {
+            return typeError(st, catStrings(catSStr(catStrS("conflicting implementations of trait ", clone(tname)), " for "), catStrings(displayImplOwner(typeName), catStrS(": ", catStrings(clone(traitSpec), catStrS(" overlaps with ", catStrings(clone((*cand).spec), catStrS(" for ", displayImplOwner(&(*cand).owner)))))))));
         };
     };
     return st;
@@ -8307,12 +8841,12 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
         fs = clone(st.fnSig);
         expected = [];
         for p in &fs.ptys {
-            st = substSelfAs(st, selfName, selfType, p);
-            st = substTraitArgs(st, traitParams, traitArgs, st.ty);
+            st = substTraitArgs(st, traitParams, traitArgs, p);
+            st = substSelfAs(st, selfName, selfType, st.ty);
             expected.push(st.ty);
         };
-        st = substSelfAs(st, selfName, selfType, fs.rty);
-        st = substTraitArgs(st, traitParams, traitArgs, st.ty);
+        st = substTraitArgs(st, traitParams, traitArgs, fs.rty);
+        st = substSelfAs(st, selfName, selfType, st.ty);
         expectedRet = st.ty;
         d = get(defined, at);
         trSpec0 = traitSpecOf(&st, tname, traitArgs);
@@ -9369,8 +9903,10 @@ fn rewrittenSignature(st: St, sigNode: Int, fs: &FnSig) -> St ~ {
     retNode = st.nid;
     st = emitNames(st, &fs.sizes);
     ssNode = st.nid;
+    st = emitNames(st, &fs.types);
+    psNode = st.nid;
     sig = signatureOf(&st.nodes, sigNode);
-    dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: sig.ps, ws: sig.ws, fs: sig.fs } }); return st;
+    dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: psNode, ws: sig.ws, fs: sig.fs } }); return st;
 };
 fn concatWhereNodes(st: St, a: Int, b: Int) -> St ~ {
     if a < 0 { st.nid = b; return st; };
@@ -9678,12 +10214,18 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
     if !HashMap::contains(&st.traitFns, tname) { return typeError(st, catStrS("unknown trait ", clone(tname))); };
     required = HashMap::lookup(&st.traitFns, tname, []);
     traitParams = HashMap::lookup(&st.traitParams, tname, []);
-    here = catStrings(catSStr(catStrS("impl ", clone(traitSpec)), " for "), clone(typeName));
-    if size(traitParams) != size(traitArgs) { return wrongTraitArity(st, tname, &traitParams, typeName, size(traitArgs)); };
-    if HashSet::contains(&st.impls, pairKey(traitSpec, typeName)) { return typeError(st, catStrings(catSStr(clone(typeName), " already implements "), clone(traitSpec))); };
+    ownerDisp = displayImplOwner(typeName);
+    here = catStrings(catSStr(catStrS("impl ", clone(traitSpec)), " for "), clone(ownerDisp));
+    if size(traitParams) != size(traitArgs) { return wrongTraitArity(st, tname, &traitParams, &ownerDisp, size(traitArgs)); };
+    if HashSet::contains(&st.impls, pairKey(traitSpec, typeName)) {
+        if (*typeName).eqStr("$blanket") {
+            return typeError(st, catStrings(catSStr(catStrS("conflicting implementations of trait ", clone(tname)), " for blanket type parameter: "), catSStr(clone(traitSpec), " is already implemented")));
+        };
+        return typeError(st, catStrings(catSStr(clone(ownerDisp), " already implements "), clone(traitSpec)));
+    };
     st = checkImplOverlap(st, tname, traitSpec, typeName, selfInput, traitArgs);
     if st.status != 0 { return st; };
-    if protocolIs(&st, "Deref", tname) && size(implSpecsOf(&st, tname, typeName)) > 0 { return typeError(st, catStrings(catSStr(clone(typeName), " already implements "), clone(tname))); };
+    if protocolIs(&st, "Deref", tname) && size(implSpecsOf(&st, tname, typeName)) > 0 { return typeError(st, catStrings(catSStr(clone(ownerDisp), " already implements "), clone(tname))); };
     st = verifyImplSupers(st, tname, traitArgs, typeName, selfType, bounds, projEqs);
     if st.status != 0 { return st; };
     if protocolIs(&st, "ExactEq", tname) {
@@ -9701,7 +10243,7 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
         st = emitBoundedExactEqChecker(st, typeName, selfName, selfType, bounds, projEqs, boundsNode, 0 - 1, &eqBody);
         return st;
     };
-    if size(required) = 0 { return typeError(st, catSStr(catStrings(catSStr(here, " has bounds, and "), clone(tname)), " has no functions: the bounds of a marker impl are not supported")); };
+    if size(required) = 0 && !(*typeName).eqStr("$blanket") { return typeError(st, catSStr(catStrings(catSStr(here, " has bounds, and "), clone(tname)), " has no functions: the bounds of a marker impl are not supported")); };
     if protocolIs(&st, "Drop", tname) { return typeError(st, catSStr(here, " has bounds: a Drop impl cannot have bounds on its type parameters")); };
     key = pairKey(traitSpec, typeName);
     st.impls.insert(clone(key)); st.implArgs.insert(clone(key), ImplArgs { ty: selfInput, args: clone(traitArgs), tyNode: tyNode, argsNode: argsNode }); st.implBounds.insert(clone(key), clone(bounds)); st.implBoundsNodes.insert(clone(key), boundsNode);
@@ -10650,6 +11192,7 @@ fn parameterTraitArguments(st: St, tname: &String, p: &String, wantedArgs: &List
             };
         };
     };
-    if hasFirst { return gives(st, true, firstOut); };
-    return gives(st, false, []);
+    st = addTy(st, Ty { kind: 12, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] });
+    pTy = st.ty;
+    return tryBlanketTraitArguments(st, tname, pTy, wantedArgs, hasFirst, firstOut, String::new());
 };
