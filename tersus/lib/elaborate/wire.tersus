@@ -62,24 +62,30 @@ fn wireLoad(st: St, iface: &AstProgram, root: &AstNode, collectBindings: Bool) -
         entry = entryValue as AstEntry::NamesEntry;
         owner = nameText(&iface.nodes, entry.n);
         facts = transportNames(&iface.nodes, entry.ns);
-        if st.wireOwnership.contains(&owner) && st.wireOwnership.lookup(&owner, []) != facts { return notModelled(st, catStrS("conflicting checked ownership for ", &owner)); };
+        woIdx = st.wireOwnership.lookupIndex(&owner);
+        if woIdx >= 0 && *st.wireOwnership.valueRefAt(woIdx) != facts { return notModelled(st, catStrS("conflicting checked ownership for ", &owner)); };
         st.wireOwnership.insert(owner, facts);
     };
     if collectBindings { st = wireValidateBindings(st); };
     return st;
 };
 fn wireValidateBindings(st: St) -> St ~ {
-    bindings = clone(st.wireProtocols);
-    for e in bindings.entries() {
-        if size(e.value) > 1 {
-            li = langItemFromRoleName(&e.key);
-            if li is Option::Some {
-                aname = langItemAttrName((li as Option::Some).value).toString();
-                return typeError(st, catStrings(catSStr(catStrings(catSStr(catStrS("conflicting ", &e.key), " providers (duplicate @lang(\""), &aname), "\")): "), joinWith(&e.value, ", ")));
+    err = String::new();
+    for wi in 0..st.wireProtocols.size() {
+        if wi < st.wireProtocols.size() {
+            e = st.wireProtocols.entryRef(wi);
+            if size(&(*e).value) > 1 && size(&err.bytes) = 0 {
+                li = langItemFromRoleName(&(*e).key);
+                if li is Option::Some {
+                    aname = langItemAttrName((li as Option::Some).value).toString();
+                    err = catStrings(catSStr(catStrings(catSStr(catStrS("conflicting ", &(*e).key), " providers (duplicate @lang(\""), &aname), "\")): "), joinWith(&(*e).value, ", "));
+                } else {
+                    err = catStrings(catSStr(catStrS("conflicting ", &(*e).key), " providers: "), joinWith(&(*e).value, ", "));
+                };
             };
-            return typeError(st, catStrings(catSStr(catStrS("conflicting ", &e.key), " providers: "), joinWith(&e.value, ", ")));
         };
     };
+    if size(&err.bytes) > 0 { return typeError(st, err); };
     return st;
 };
 fn wireOwnerBindings(st: St, iface: &AstProgram) -> St ~ {
@@ -222,8 +228,8 @@ fn wireBaseFacts(st: &St, owner: &String) -> List<String> [{ }] [{ affirm size(r
 fn wireSelect(st: St, t: Int, provider: &String, function0: &String) -> St ~ {
     if size(function0.bytes) = 0 { stu1 = [String::new(), String::new()]; st.names = stu1; return st; };
     function = clone(function0);
-    hasTemplate = st.templates.contains(&function);
-    tm = st.templates.lookup(&function, emptyTemplate());
+    tmIdx = st.templates.lookupIndex(&function);
+    hasTemplate = tmIdx >= 0;
     if !hasTemplate && !st.fns.contains(&function) { return notModelled(st, catStrS("the checked ownership target is absent: ", &function)); };
     st = traitArguments(st, clone(provider), t);
     if st.status != 0 { return st; };
@@ -231,6 +237,8 @@ fn wireSelect(st: St, t: Int, provider: &String, function0: &String) -> St ~ {
     if st.ok {
         selected = clone(function);
         if hasTemplate {
+            tmIdx2 = st.templates.lookupIndex(&function);
+            tm = if tmIdx2 >= 0 { clone(*st.templates.valueRefAt(tmIdx2)) } else { emptyTemplate() };
             argument = t;
             if size(tm.ptys) > 0 {
                 kind = kindOf(&st, get(tm.ptys, 0));
@@ -299,11 +307,12 @@ fn wireComplete(st: St) -> St ~ {
     original = clone(st.te);
     checked = clone(st.wireOwnership);
     bases = [];
-    for e in st.types.entries() { bases.push(clone(e.key)); };
-    for e in st.generics.entries() { if indexIn(&bases, &e.key) < 0 { bases.push(clone(e.key)); }; };
+    for ti in 0..st.types.size() { if ti < st.types.size() { bases.push(clone((*st.types.entryRef(ti)).key)); }; };
+    for gi in 0..st.generics.size() { if gi < st.generics.size() { e = st.generics.entryRef(gi); if !st.types.contains(&(*e).key) { bases.push(clone((*e).key)); }; }; };
     for owner in &bases {
         candidate = wireBaseFacts(&st, owner);
-        facts = st.wireOwnership.lookup(owner, wireNoFacts());
+        woIdx = st.wireOwnership.lookupIndex(owner);
+        facts = if woIdx >= 0 { clone(*st.wireOwnership.valueRefAt(woIdx)) } else { wireNoFacts() };
         if size(facts) != 7 { return notModelled(st, String::fromStr("ownership facts must have seven names")); };
         for slot in 0..7 [{ affirm size(facts) = 7; affirm size(candidate) = 7; }] {
             if size(get(facts, slot).bytes) = 0 && size(get(candidate, slot).bytes) > 0 { facts.set(slot, clone(get(candidate, slot))); };
@@ -327,19 +336,22 @@ fn wireComplete(st: St) -> St ~ {
         // (the facts are of declared types: the language's own, an array among them, have none)
         // (a generic's name alone is its declaration, whose row is its candidate impls, not an instance's selection)
         if ty.kind = 4 && !wireDeferred(&st, t) && wireDeclared(&st, &ty.name) && !(size(ty.args) = 0 && st.generics.contains(&ty.name)) {
-            if st.generics.contains(&ty.name) {
-                gw = HashMap::lookup(&st.generics, &ty.name, noGeneric());
-                if size(ty.args) + 1 = size(gw.params) {
-                    pLastW = get(&gw.params, size(ty.args));
-                    if isRegionParamName(&pLastW) {
-                        st = rSystem(st);
-                        paddedArgs = clone(ty.args);
-                        paddedArgs.push(st.ty);
-                        dAt9 = addTyIn(&mut st, Ty { args: paddedArgs, ..ty });
-                        t = st.ty;
-                        ty = tyAt(&st, t);
-                    };
+            gwIdx = st.generics.lookupIndex(&ty.name);
+            needPad = false;
+            if gwIdx >= 0 {
+                gw = st.generics.valueRefAt(gwIdx);
+                if size(ty.args) + 1 = size(&(*gw).params) {
+                    pLastW = &get((*gw).params, size(ty.args));
+                    if isRegionParamName(pLastW) { needPad = true; };
                 };
+            };
+            if needPad {
+                st = rSystem(st);
+                paddedArgs = clone(ty.args);
+                paddedArgs.push(st.ty);
+                dAt9 = addTyIn(&mut st, Ty { args: paddedArgs, ..ty });
+                t = st.ty;
+                ty = tyAt(&st, t);
             };
             owner = rawInstanceName(&st, t);
             if !seen.contains(&owner) && !checked.contains(&owner) {
@@ -377,7 +389,14 @@ fn wireInstantiations(st: St) -> St ~ {
                 return typeError(st, catSStr(clone(c.callee), " is called, through other functions, at a type made of its own type parameters: a copy of it is made for each type, and each would need one at a bigger type"));
             };
         } else {
-            range = st.genericBodies.lookup(&c.callee, []);
+            gbIdx = st.genericBodies.lookupIndex(&c.callee);
+            rStart = 0 - 1;
+            rEnd = 0 - 1;
+            hasRange = false;
+            if gbIdx >= 0 {
+                rv = st.genericBodies.valueRefAt(gbIdx);
+                if size(rv) = 2 { rStart = get(*rv, 0); rEnd = get(*rv, 1); hasRange = true; };
+            };
             values = [];
             ground = true;
             for v in &c.vars {
@@ -386,7 +405,7 @@ fn wireInstantiations(st: St) -> St ~ {
                 values.push(st.ty);
             };
             // (a body range starts at a type of the arena: one that does not is not a body, and makes no copies)
-            if ground && size(range) = 2 && get(range, 0) >= 0 && size(values) = size(c.sizeNames) + size(c.typeNames) {
+            if ground && hasRange && rStart >= 0 && size(values) = size(c.sizeNames) + size(c.typeNames) {
                 texts = [];
                 for v in &values { texts.push(typeTokenText(&st, v)); };
                 key = catStrings(catSStr(clone(c.callee), " "), joinWith(&texts, ";"));
@@ -428,11 +447,14 @@ fn wireInstantiations(st: St) -> St ~ {
                     for v in &values { if j < size(c.sizeNames) { sizes.push(v); } else { types.push(v); }; j = j + 1; };
                     // (a generic function in the body has its own parameters, which the outer one's are not)
                     inner = clone(st.genericNested);
-                    for e in HashMap::entries(&st.genericBodies) {
-                        if e.key != clone(c.callee) && size(e.value) = 2 && get(e.value, 0) >= get(range, 0) && get(e.value, 1) <= get(range, 1) { inner.push(get(e.value, 0)); inner.push(get(e.value, 1)); };
+                    for gi in 0..st.genericBodies.size() {
+                        if gi < st.genericBodies.size() {
+                            e = st.genericBodies.entryRef(gi);
+                            if (*e).key != c.callee && size(&(*e).value) = 2 && get(&(*e).value, 0) >= rStart && get(&(*e).value, 1) <= rEnd { inner.push(get(&(*e).value, 0)); inner.push(get(&(*e).value, 1)); };
+                        };
                     };
-                    t = get(range, 0);
-                    rangeEnd = get(range, 1);
+                    t = rStart;
+                    rangeEnd = rEnd;
                     while t < rangeEnd [{ affirm t >= 0; }] shrinks rangeEnd - t {
                         nested = false;
                         m = 0;
@@ -551,7 +573,8 @@ fn wireGround(st: &St, t: Int) -> Bool ~ {
 // st.ok is whether every role with a candidate impl was selected
 fn wireFactsOf(st: St, t: Int) -> St ~ {
     ty = tyAt(&st, t);
-    facts = st.wireOwnership.lookup(&ty.name, wireBaseFacts(&st, &ty.name));
+    woIdx = st.wireOwnership.lookupIndex(&ty.name);
+    facts = if woIdx >= 0 { clone(*st.wireOwnership.valueRefAt(woIdx)) } else { wireBaseFacts(&st, &ty.name) };
     if size(facts) != 7 { return notModelled(st, String::fromStr("ownership facts must have seven names")); };
     callerRoles = clone(st.wireProtocols);
     st = wireFactRoles(st, clone(get(facts, 0)), clone(get(facts, 1)), clone(get(facts, 3)), clone(get(facts, 5)));
@@ -624,13 +647,20 @@ fn wireUnknownIn(st: &St, t: Int) -> Bool ~ {
 };
 fn wireEntries(st: St, values: &HashMap<String, List<String>>) -> St ~ {
     keys = [];
-    for e in values.entries() { keys.push(clone(e.key)); };
+    for vi in 0..values.size() {
+        if vi < values.size() { keys.push(clone((*values.entryRef(vi)).key)); };
+    };
     entries = [];
     for key in sortTexts(keys) {
         st = emitName(st, clone(key));
         name = st.nid;
-        names = values.lookup(&key, []);
-        st = emitNames(st, &names);
+        vIdx = values.lookupIndex(&key);
+        if vIdx >= 0 {
+            st = emitNames(st, values.valueRefAt(vIdx));
+        } else {
+            emptyNames = [];
+            st = emitNames(st, &emptyNames);
+        };
         ndEm9 = AstNode::Entry { value: AstEntry::NamesEntry { n: name, ns: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
         entries.push(st.nid);
     };
@@ -666,10 +696,11 @@ fn wireWrapInterface(st: St, base: Int) -> St ~ {
     roles = clone(st.wireProtocols);
     st = wireEntries(st, &roles);
     protocols = st.nid;
-    facts = HashMap::new();
+    facts = HashMap::withCapacity(size(&owners));
     for owner in &owners {
-        if !st.wireOwnership.contains(owner) { return notModelled(st, String::fromStr("checked interface declaration has no ownership verdict")); };
-        facts.insert(clone(owner), st.wireOwnership.lookup(owner, wireNoFacts()));
+        woIdx = st.wireOwnership.lookupIndex(owner);
+        if woIdx < 0 { return notModelled(st, String::fromStr("checked interface declaration has no ownership verdict")); };
+        facts.insert(clone(owner), clone(*st.wireOwnership.valueRefAt(woIdx)));
     };
     st = wireEntries(st, &facts);
     ndEm9 = AstNode::OwnershipInterface { base: base, protocols: protocols, ownership: st.nid }; dEm9 = emitIn(&mut st, ndEm9); return st;
