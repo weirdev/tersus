@@ -1,6 +1,6 @@
 import std::core::types { Option };
-import mir::emit::types { Ctx, Held, LT, bytesIn, cloneHelperCallExtraArgs, cloneImplCallExtraArgs, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, derefAddrElem, dropCallExtraArgs, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, firstAddrElem, functionSymbolIn, global, globalWith, isArray, isListLayout, isNumberWord, isRegAggregate, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner, tupleElemOffset };
-import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate };
+import mir::emit::types { Ctx, Held, LT, bytesIn, cloneFieldKindsIn, cloneHelperCallExtraArgsAt, cloneImplCallExtraArgsAt, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, derefAddrElem, dropCallExtraArgs, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, firstAddrElem, functionSymbolIn, global, globalWith, isArray, isListLayout, isNumberWord, isRegAggregate, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner, tupleElemOffset };
+import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate, canonical };
 import data::codec::codec { Type, intKindOf, intKindLlvmType, parseInt, typeNamedKey, FloatKind, floatKindOf, floatKindBits, floatKindLlvmType };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
 
@@ -109,15 +109,57 @@ fn descriptor(g: Gen, cx: &Ctx, t: &Type) -> Gen ~ {
 // makes itself, which is its `Clone` impl when it has one (which is assumed to be a value that is made of
 // copies of its parts, as the impl the language makes for `impl Clone for T { };` is) and the made function
 // of the type when it does not
-fn cloneValue(g: Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &String, destLocal: Int) -> Gen ~ {
+fn needsCloneDispatch(cx: &Ctx, t: &Type) -> Bool ~ {
+    if !isAggregate(t) { return false; };
+    if ownsIn(cx, t) { return true; };
+    if cloneImplName(cx, t).ok { return true; };
+    if t is Type::TTuple {
+        es = (t as Type::TTuple).elems;
+        for i in 0..size(&es) {
+            et = canonical(&cx.types, get(&es, i));
+            if needsCloneDispatch(cx, &et) { return true; };
+        };
+        return false;
+    };
+    arr = sizedArray(t);
+    if arr.ok {
+        et = canonical(&cx.types, arr.elem);
+        return needsCloneDispatch(cx, &et);
+    };
+    return false;
+};
+
+fn cloneValueAt(g: Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &String, destLocal: Int, slotOffset: Int) -> Gen ~ {
     if t is Type::TBoxedClosure { return failG(g, "a boxed closure cannot be cloned"); };
+    if !isAggregate(t) { return copyWords(g, to, from, bytesIn(cx, t)); };
+    if t is Type::TTuple {
+        if !needsCloneDispatch(cx, t) { return copyWords(g, to, from, bytesIn(cx, t)); };
+        es = (t as Type::TTuple).elems;
+        cur = g;
+        curSlot = slotOffset;
+        for i in 0..size(&es) {
+            et = canonical(&cx.types, get(&es, i));
+            off = tupleElemOffset(cx, &es, i);
+            cur = ins(cur, "td", "getelementptr i8, ptr ".then(clone(to)).then(", i64 ").then(showInt(off)));
+            toElem = clone(cur.last);
+            cur = ins(cur, "ts", "getelementptr i8, ptr ".then(clone(from)).then(", i64 ").then(showInt(off)));
+            fromElem = clone(cur.last);
+            if needsCloneDispatch(cx, &et) {
+                cur = cloneValueAt(cur, cx, f, &et, &toElem, &fromElem, destLocal, curSlot);
+            } else {
+                cur = copyWords(cur, &toElem, &fromElem, bytesIn(cx, &et));
+            };
+            if isAggregate(&et) { curSlot = curSlot + size(cloneFieldKindsIn(cx, &et)); };
+        };
+        return cur;
+    };
     g1 = descriptor(g, cx, t);
     implName = cloneImplName(cx, t);
     // (a copy inside the `Clone` impl of the type itself is the copy the impl is made of, not the impl called
     // again: the impl of a Box copies the Box it makes, and the impl of a list the list it holds)
     if implName.ok && implName.text = f.name { implName = Res { ok: false, text: "" }; };
     if implName.ok {
-        extra = cloneImplCallExtraArgs(cx, f, &implName.text, destLocal);
+        extra = cloneImplCallExtraArgsAt(cx, f, &implName.text, destLocal, slotOffset);
         if isRegAggregate(cx, t) {
             rt = regAggregateText(cx, t);
             argText = "ptr ".then(clone(from));
@@ -132,9 +174,14 @@ fn cloneValue(g: Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &Stri
         };
         return emit(g1, "call void ".then(functionSymbolIn(cx, implName.text)).then("(ptr ").then(clone(to)).then(", ptr ").then(clone(from)).then(&extra).then(")"));
     };
+    if !ownsIn(cx, t) { return copyWords(g1, to, from, bytesIn(cx, t)); };
     if structuralCloneCopiesBoxedOwner(cx, t, [], false, true) { return failG(g1, "an implicit Clone of a boxed-closure holder needs a matching shared receiver"); };
-    hExtra = cloneHelperCallExtraArgs(cx, f, t, destLocal);
+    hExtra = cloneHelperCallExtraArgsAt(cx, f, t, destLocal, slotOffset);
     return emit(g1, "call void ".then(cloneSymbol(&cx.symbolPrefix, &cx.types, t)).then("(ptr ").then(clone(to)).then(", ptr ").then(clone(from)).then(&hExtra).then(")"));
+};
+
+fn cloneValue(g: Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &String, destLocal: Int) -> Gen ~ {
+    return cloneValueAt(g, cx, f, t, to, from, destLocal, 0);
 };
 
 // Frees what the value a local holds owns (nothing, if it holds none)
