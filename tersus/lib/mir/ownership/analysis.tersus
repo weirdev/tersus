@@ -53,11 +53,43 @@ fn placeOf(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, 
     l = operandLocal(o); if l < 0 { return []; }; return borrowRoots(locals, info, names, loans, l, steps);
 };
 
+fn addrGetArg(rv: &Rvalue) -> Int ~ {
+    if rv is Rvalue::ListOp {
+        lo = rv as Rvalue::ListOp;
+        if lo.op is MirIntrinsic::AddrGet && size(lo.args) > 0 { return operandLocal(get(&lo.args, 0)); };
+    };
+    return 0 - 1;
+};
+
+fn addrGetLocals(blocks: &List<MirBlock>, info: &LocalInfo) -> List<Bool> ~ {
+    span = info.span;
+    if span <= 0 { return []; };
+    out = makeBools(span, false);
+    for b in blocks [{ affirm size(out) = span; }] {
+        for st in &b.stmts [{ affirm size(out) = span; }] {
+            d = stmtDef(st);
+            if boolAt(&info.needsDrop, d) {
+                a = 0 - 1;
+                if st is Statement::Assign { sa = st as Statement::Assign; a = addrGetArg(&sa.rv); }
+                else if st is Statement::Peek { sp = st as Statement::Peek; a = addrGetArg(&sp.rv); };
+                if a >= 0 && a < span { out.set(a, true); };
+            };
+        };
+    };
+    return out;
+};
+
 fn loanStatement(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, st: &Statement) -> List<Loan> ~ {
-    return loanStatementMode(locals, info, names, loans, st, false);
+    empty = [];
+    return loanStatementFull(locals, info, names, loans, st, false, &empty, &empty);
 };
 
 fn loanStatementMode(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, st: &Statement, skipView: Bool) -> List<Loan> ~ {
+    empty = [];
+    return loanStatementFull(locals, info, names, loans, st, skipView, &empty, &empty);
+};
+
+fn loanStatementFull(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, st: &Statement, skipView: Bool, viewUses: &List<Bool>, addrViews: &List<Bool>) -> List<Loan> ~ {
     if st is Statement::AssignRef {
         a = st as Statement::AssignRef;
         incoming = [];
@@ -78,16 +110,22 @@ fn loanStatementMode(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<Fi
         };
         return loans;
     };
-    if st is Statement::Assign { return loanRvalueMode(locals, info, names, loans, (st as Statement::Assign).local, (st as Statement::Assign).rv, false, skipView); };
-    if st is Statement::Peek { return loanRvalueMode(locals, info, names, loans, (st as Statement::Peek).local, (st as Statement::Peek).rv, true, skipView); };
+    if st is Statement::Assign { return loanRvalueFull(locals, info, names, loans, (st as Statement::Assign).local, (st as Statement::Assign).rv, false, skipView, viewUses, addrViews); };
+    if st is Statement::Peek { return loanRvalueFull(locals, info, names, loans, (st as Statement::Peek).local, (st as Statement::Peek).rv, true, false, viewUses, addrViews); };
     return loans;
 };
 
 fn loanRvalue(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, dest: Int, rv: &Rvalue, peek: Bool) -> List<Loan> ~ {
-    return loanRvalueMode(locals, info, names, loans, dest, rv, peek, false);
+    empty = [];
+    return loanRvalueFull(locals, info, names, loans, dest, rv, peek, false, &empty, &empty);
 };
 
 fn loanRvalueMode(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, dest: Int, rv: &Rvalue, peek: Bool, skipView: Bool) -> List<Loan> ~ {
+    empty = [];
+    return loanRvalueFull(locals, info, names, loans, dest, rv, peek, skipView, &empty, &empty);
+};
+
+fn loanRvalueFull(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, dest: Int, rv: &Rvalue, peek: Bool, skipView: Bool, viewUses: &List<Bool>, addrViews: &List<Bool>) -> List<Loan> ~ {
     refs = [];
     if boolAt(&info.isRefType, dest) {
         if rv is Rvalue::Borrow {
@@ -110,11 +148,18 @@ fn loanRvalueMode(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<Field
         if rv is Rvalue::TupleIndex { r = rv as Rvalue::TupleIndex; view = placeOf(locals, info, names, &loans, &r.o, singleton(RefStep::TupleIndex { index: r.index })); };
         if rv is Rvalue::ListOp {
             r = rv as Rvalue::ListOp;
-            if (r.op is MirIntrinsic::First || r.op is MirIntrinsic::Last || r.op is MirIntrinsic::Get) && size(r.args) > 0 { view = placeOf(locals, info, names, &loans, get(&r.args, 0), []); };
+            if (r.op is MirIntrinsic::First || r.op is MirIntrinsic::Last || r.op is MirIntrinsic::Get || r.op is MirIntrinsic::AddrGet) && size(r.args) > 0 { view = placeOf(locals, info, names, &loans, get(&r.args, 0), []); };
         };
         if rv is Rvalue::Deref { view = placeOf(locals, info, names, &loans, (rv as Rvalue::Deref).o, []); };
         if rv is Rvalue::AsVariant { view = placeOf(locals, info, names, &loans, (rv as Rvalue::AsVariant).o, []); };
-        if peek && rv is Rvalue::Use { view = placeOf(locals, info, names, &loans, (rv as Rvalue::Use).o, []); };
+        if (peek || boolAt(viewUses, dest)) && rv is Rvalue::Use { view = placeOf(locals, info, names, &loans, (rv as Rvalue::Use).o, []); };
+    } else if !skipView && boolAt(addrViews, dest) {
+        if rv is Rvalue::ReadField { r = rv as Rvalue::ReadField; view = placeOf(locals, info, names, &loans, &r.o, []); };
+        if rv is Rvalue::Use { view = placeOf(locals, info, names, &loans, (rv as Rvalue::Use).o, []); };
+        if rv is Rvalue::ListOp {
+            r = rv as Rvalue::ListOp;
+            if r.op is MirIntrinsic::AddrOffset && size(r.args) > 0 { view = placeOf(locals, info, names, &loans, get(&r.args, 0), []); };
+        };
     };
     isView = size(view) > 0;
     return loanPut(loans, Loan { local: dest, refs: refs, view: view, isView: isView });
@@ -252,10 +297,12 @@ fn emptyLoanSlots(span: Int) -> List<LoanSlot> [{ affirm span >= 1; }] [{ affirm
 
 fn loanEntriesFast(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, borrowed: &List<Int>, mutBorrowed: &List<Int>, blocks: &List<MirBlock>) -> List<LoanSlot> ~ {
     emptySkip = [];
-    return loanEntriesWith(p, ix, locals, info, borrowed, mutBorrowed, blocks, &emptySkip);
+    emptyBools = [];
+    addrViews = addrGetLocals(blocks, info);
+    return loanEntriesWith(p, ix, locals, info, borrowed, mutBorrowed, blocks, &emptySkip, &emptyBools, &addrViews);
 };
 
-fn loanEntriesWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, borrowed: &List<Int>, mutBorrowed: &List<Int>, blocks: &List<MirBlock>, skipView: &List<List<Bool>>) -> List<LoanSlot> ~ {
+fn loanEntriesWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, borrowed: &List<Int>, mutBorrowed: &List<Int>, blocks: &List<MirBlock>, skipView: &List<List<Bool>>, viewUses: &List<Bool>, addrViews: &List<Bool>) -> List<LoanSlot> ~ {
     initial = [];
     for l in borrowed { initial = loanPut(initial, Loan { local: l, refs: singleton(whole(l)), view: [], isView: false }); };
     for l in mutBorrowed { initial = loanPut(initial, Loan { local: l, refs: singleton(whole(l)), view: [], isView: false }); };
@@ -282,7 +329,7 @@ fn loanEntriesWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &
                         row = &get(*skipView, bi);
                         if si < size(*row) { sv = get(*row, si); };
                     };
-                    loans = loanStatementMode(locals, info, &ix.names, loans, &get(b.stmts, si), sv);
+                    loans = loanStatementFull(locals, info, &ix.names, loans, &get(b.stmts, si), sv, viewUses, addrViews);
                 };
                 loans = loanTerminator(p, ix, locals, info, loans, &b.term);
                 oldOut = &get(outLoans, bid);
@@ -392,10 +439,16 @@ fn withLoanRootsVal(loans: &List<Loan>, live: List<Key>) -> List<Key> ~ {
 
 fn blockLoans(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, entries: &List<LoanSlot>, b: &MirBlock) -> BlockLoans ~ {
     emptyRow = [];
-    return blockLoansWith(p, ix, locals, info, entries, b, &emptyRow);
+    emptyBools = [];
+    return blockLoansFull(p, ix, locals, info, entries, b, &emptyRow, &emptyBools, &emptyBools);
 };
 
 fn blockLoansWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, entries: &List<LoanSlot>, b: &MirBlock, skipRow: &List<Bool>) -> BlockLoans ~ {
+    emptyBools = [];
+    return blockLoansFull(p, ix, locals, info, entries, b, skipRow, &emptyBools, &emptyBools);
+};
+
+fn blockLoansFull(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, entries: &List<LoanSlot>, b: &MirBlock, skipRow: &List<Bool>, viewUses: &List<Bool>, addrViews: &List<Bool>) -> BlockLoans ~ {
     loans = [];
     if b.id >= 0 && b.id < size(entries) {
         ent = &get(*entries, b.id);
@@ -405,7 +458,7 @@ fn blockLoansWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &L
     for si in 0..size(b.stmts) {
         states.push(clone(loans));
         sv = si < size(skipRow) && get(skipRow, si);
-        loans = loanStatementMode(locals, info, &ix.names, loans, get(&b.stmts, si), sv);
+        loans = loanStatementFull(locals, info, &ix.names, loans, get(&b.stmts, si), sv, viewUses, addrViews);
     };
     afterTerm = loanTerminator(p, ix, locals, info, clone(loans), &b.term);
     return BlockLoans { states: states, last: loans, afterTerm: afterTerm };
@@ -436,21 +489,29 @@ fn livesAt(lives: &List<BlockLives>, id: Int) -> BlockLives ~ { for b in lives {
 // The loans before each statement of each block, a slot per block number; they do not depend on liveness
 fn loanStates(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo) -> List<BlockLoans> ~ {
     emptySkip = [];
-    return loanStatesWith(p, ix, f, info, &emptySkip);
+    emptyUses = [];
+    return loanStatesFull(p, ix, f, info, &emptySkip, &emptyUses);
 };
 
 fn loanStatesWith(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, skipView: &List<List<Bool>>) -> List<BlockLoans> ~ {
-    entries = loanEntriesWith(p, ix, &f.locals, info, &f.borrowed, &f.mutBorrowed, &f.blocks, skipView);
+    emptyUses = [];
+    return loanStatesFull(p, ix, f, info, skipView, &emptyUses);
+};
+
+fn loanStatesFull(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, skipView: &List<List<Bool>>, viewUses: &List<Bool>) -> List<BlockLoans> ~ {
+    addrViews = addrGetLocals(&f.blocks, info);
+    entries = loanEntriesWith(p, ix, &f.locals, info, &f.borrowed, &f.mutBorrowed, &f.blocks, skipView, viewUses, &addrViews);
     span = size(entries);
     loans = [];
     for i in 0..span { loans.push(BlockLoans { states: [], last: [], afterTerm: [] }); };
+    emptyRow = [];
     for bi in 0..size(f.blocks) {
         b = get(&f.blocks, bi);
         if b.id >= 0 && b.id < size(loans) {
             if bi < size(skipView) {
-                loans.set(b.id, blockLoansWith(p, ix, &f.locals, info, &entries, b, get(skipView, bi)));
+                loans.set(b.id, blockLoansFull(p, ix, &f.locals, info, &entries, b, get(skipView, bi), viewUses, &addrViews));
             } else {
-                loans.set(b.id, blockLoans(p, ix, &f.locals, info, &entries, b));
+                loans.set(b.id, blockLoansFull(p, ix, &f.locals, info, &entries, b, &emptyRow, viewUses, &addrViews));
             };
         };
     };
