@@ -315,6 +315,9 @@ def cmd_summarize_unit(args: argparse.Namespace) -> int:
 
 
 LARGE_UPDATE_RE = re.compile(r"\b(?:St|LowSt)\s*\{[^;\n]*\.\.(?:st|ls)\b")
+VAL_LARGE_UPDATE_RE = re.compile(
+    r"\b(?:ValidatorContext|ExecutionState|GoalSlice|FloatStatus|FactIndex|HullIndex|HullForm|SweepWork|EntailmentCache|LoopFrame|HullFacts|Arrival|Trunk)\s*\{[^;}\n]*\.\."
+)
 HOT_CLONE_RE = re.compile(r"\bclone\s*\(\s*(?:p\.functions|p\.types|st\.tys|st\.nodes)\s*\)")
 PAR_CALL_START_RE = re.compile(r"\bparseParallelFunctions\s*\(")
 
@@ -385,6 +388,11 @@ def check_line_antipatterns(rel_path: str, lineno: int, line: str) -> list[str]:
             f"{rel_path}:{lineno}: large struct `..st`/`..ls` update — prefer in-place field writes "
             f"(`tmp = expr; st.field = tmp;`) or annotate with `// perf-lint: allow` if restoring partially moved fields"
         )
+    if rel_path.startswith("tersus/lib/validation/") and VAL_LARGE_UPDATE_RE.search(code):
+        issues.append(
+            f"{rel_path}:{lineno}: large validator struct `..base` update — prefer in-place field writes "
+            f"(with `mem::replace` on partial moves) or annotate with `// perf-lint: allow`"
+        )
     if (rel_path.startswith("tersus/lib/mir/") or rel_path.startswith("tersus/lib/elaborate/")) and HOT_CLONE_RE.search(code):
         issues.append(
             f"{rel_path}:{lineno}: full table/list clone (`clone(p.functions|p.types|st.tys|st.nodes)`) — borrow by index instead "
@@ -405,7 +413,12 @@ def cmd_lint(args: argparse.Namespace) -> int:
     issues: list[str] = []
 
     if args.all:
-        for base in [TERSUS_DIR / "lib" / "elaborate", TERSUS_DIR / "lib" / "mir", TERSUS_DIR / "compiler"]:
+        for base in [
+            TERSUS_DIR / "lib" / "elaborate",
+            TERSUS_DIR / "lib" / "mir",
+            TERSUS_DIR / "lib" / "validation",
+            TERSUS_DIR / "compiler",
+        ]:
             for path in sorted(base.rglob("*.tersus")):
                 rel = path.relative_to(repo_root).as_posix()
                 for idx, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
