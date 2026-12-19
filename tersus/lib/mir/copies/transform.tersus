@@ -1,7 +1,7 @@
 import data::codec::codec { Token };
 import data::ast::ast { AstNode };
 import data::meta::meta { FnMeta };
-import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeProjType };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, envEnd, keyOrder, mergeEntries, orderEntries, payloadSlots, replaceEnv };
 import mir::full::tokens { appendTokens, constantEnd, integerAt, intToken, intsEnd, name, namesEnd, numberAt, operandEnd, paramEnd, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
@@ -81,7 +81,7 @@ fn typeParamsOfCopy(header: &List<Token>, countAt: Int, cx: &CopyCx) -> List<Tok
     };
     return appendTokens([intToken(size(values))], &values);
 };
-fn copiedHeader(fun: &FullFunction, cx: &CopyCx, returns: Int, sizesAt: Int, typesAt: Int, finalize: Bool) -> List<Token> ~ {
+fn copiedHeader(program: &FullProgram, fun: &FullFunction, cx: &CopyCx, returns: Int, sizesAt: Int, typesAt: Int, finalize: Bool) -> List<Token> ~ {
     header = &fun.header;
     out = sliceTokens(header, 0, returns + 2);
     if finalize && !cx.copy.eqStr("") && size(out) > 1 {
@@ -91,7 +91,9 @@ fn copiedHeader(fun: &FullFunction, cx: &CopyCx, returns: Int, sizesAt: Int, typ
     };
     if wordIs(header, returns + 1, "some") {
         ty = sliceTokens(header, returns + 2, sizesAt - 1);
-        out = appendTokens(out, substituteType(&ty, &cx.sizes, &cx.types));
+        subRet = substituteType(&ty, &cx.sizes, &cx.types);
+        if size(&program.assocTypes) > 0 { subRet = normalizeProjType(&subRet, &program.assocTypes, 64); };
+        out = appendTokens(out, subRet);
     };
     if !finalize || cx.copy.eqStr("") { return appendTokens(out, sliceTokens(header, sizesAt - 1, size(header))); };
     out = appendTokens(out, sliceTokens(header, sizesAt - 1, typesAt));
@@ -177,13 +179,14 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
             for b in &own.types { extra.push(clone(b)); };
             ty = substituteType(&ty, &own.sizes, &extra);
         } else { ty = substituteType(&ty, &own.sizes, &own.types); };
+        if size(&program.assocTypes) > 0 { ty = normalizeProjType(&ty, &program.assocTypes, 64); };
         ty = renameVariantTokens(&ty, &renames);
         row = appendTokens(sliceTokens(&d.tokens, 0, start), &ty);
         locals.push(FullRecord { tokens: row, ..clone(d) });
     };
     for b in &fun.blocks { if b.id > maxBlock { maxBlock = b.id; }; };
     st = CopyWalk { needs: [], dispatch: [], error: String::new(), nextLocal: maxLocal + 1, nextBlock: maxBlock + 1, locals: [] };
-    body = FullFunction { header: renameVariantTokens(copiedHeader(&fun, own, returns, sizesAt, typesAt, false), &renames), locals: locals, ..clone(fun) };
+    body = FullFunction { header: renameVariantTokens(copiedHeader(program, &fun, own, returns, sizesAt, typesAt, false), &renames), locals: locals, ..clone(fun) };
     blocks = [];
     keys = []; for b in &fun.blocks { keys.push(String::fromInt(b.id)); };
     for i in keyOrder(&keys, true) {
@@ -230,7 +233,7 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
     env = transformEnv(program, own, &constants, &fun.env, []);
     locals = body.locals;
     for d in &st.locals { locals.push(clone(d)); };
-    header = renameVariantTokens(copiedHeader(&fun, own, returns, sizesAt, typesAt, true), &renames);
+    header = renameVariantTokens(copiedHeader(program, &fun, own, returns, sizesAt, typesAt, true), &renames);
     baseMeta = clone(fun.meta);
     outMeta = FnMeta {
         defId: 0 - 1,
@@ -329,11 +332,16 @@ fn transformEnv(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,Stri
                     found = instanceAtIndexed(program, &cx.instances, &n);
                     if found is Option::Some {
                         fv = (found as Option::Some).value;
-                        key = if size(cx.sizes) = 0 && size(cx.types) = 0 {
+                        key = if size(cx.sizes) = 0 && size(cx.types) = 0 && size(&program.assocTypes) = 0 {
                             concreteKey(&cx.fnDefs, &fv)
                         } else {
                             args = [];
-                            for arg in &fv.args { args.push(substituteArg(arg, &cx.sizes, &cx.types)); };
+                            hasAssocE = size(&program.assocTypes) > 0;
+                            for aiE in 0..size(&fv.args) {
+                                subE = substituteArg(get(&fv.args, aiE), &cx.sizes, &cx.types);
+                                if hasAssocE { subE = normalizeProjType(&subE, &program.assocTypes, 64); };
+                                args.push(subE);
+                            };
                             inst = CopyInstance { function: clone(fv.function), isBuiltin: fv.isBuiltin, args: args };
                             concreteKey(&cx.fnDefs, &inst)
                         };
@@ -609,6 +617,7 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
                     dest = integerAt(row, 1).unwrapOr(0);
                     a = operandWith(constants, sliceTokens(row, 3, size(row)));
                     concrete = substituteType(&ty, &bindings.sizes, &bindings.types);
+                    if size(&program.assocTypes) > 0 { concrete = normalizeProjType(&concrete, &program.assocTypes, 64); };
                     args = [clone(a)];
                     t = collectCall(cloneTarget(program, bindings, constants, fun, &concrete, &args, Option::Some { value: dest }), &mut *st);
                     if !(*st).error.eqStr("") { return WrittenBody { blocks: blocks, arena: arena }; };
