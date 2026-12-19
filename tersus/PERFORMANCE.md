@@ -70,7 +70,7 @@ CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero 
    ```sh
    python3 scripts/perf_guard.py check-ir compiler.ll frontend.ll emitter.ll t1.ll
    ```
-2. **Deterministic allocation & large-`mmap` budget (`integration`):**
+2. **Deterministic allocation & large-`mmap` budget (`integration-runtime`):**
    ```sh
    python3 scripts/perf_guard.py check-alloc ./tersus
    ```
