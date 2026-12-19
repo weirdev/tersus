@@ -5344,6 +5344,115 @@ fn implementsNoRefIn(st: St, tname: &String, t0: Int, seen: &HashSet<String>) ->
     st.ok = false; return st;
 };
 
+struct LtBindMatch { pub ok: Bool, pub keys: List<Int>, pub vals: List<Int> };
+fn lookupLtBind(keys: &List<Int>, vals: &List<Int>, k: Int) -> Int ~ {
+    for i in 0..size(keys) {
+        if get(keys, i) = k && i < size(vals) { return get(vals, i); };
+    };
+    return 0 - 1;
+};
+fn matchTyLifetimesPure(st: &St, pat: Int, conc: Int, keys: List<Int>, vals: List<Int>) -> LtBindMatch ~ {
+    p = resolve(st, pat);
+    c = resolve(st, conc);
+    px = tyAt(st, p);
+    cx = tyAt(st, c);
+    if px.kind = 43 {
+        prev = lookupLtBind(&keys, &vals, px.n);
+        if prev = 0 - 2 { return LtBindMatch { ok: kindOf(st, c) = 40, keys: keys, vals: vals }; };
+        if prev >= 0 { return LtBindMatch { ok: sameTy(st, prev, c), keys: keys, vals: vals }; };
+        if isLifetime(st, c) {
+            keys.push(px.n);
+            vals.push(c);
+            return LtBindMatch { ok: true, keys: keys, vals: vals };
+        };
+        return LtBindMatch { ok: false, keys: keys, vals: vals };
+    };
+    if px.kind = 15 || cx.kind = 15 { return LtBindMatch { ok: true, keys: keys, vals: vals }; };
+    if sameTy(st, p, c) { return LtBindMatch { ok: true, keys: keys, vals: vals }; };
+    if px.kind = 10 && cx.kind = 10 {
+        np = size(&px.args);
+        nc = size(&cx.args);
+        if np = 0 || nc = 0 { return LtBindMatch { ok: np = nc, keys: keys, vals: vals }; };
+        r0 = matchTyLifetimesPure(st, get(&px.args, 0), get(&cx.args, 0), keys, vals);
+        keys = r0.keys;
+        vals = r0.vals;
+        if !r0.ok { return LtBindMatch { ok: false, keys: keys, vals: vals }; };
+        if np >= 2 {
+            pl = resolve(st, get(&px.args, 1));
+            plx = tyAt(st, pl);
+            if plx.kind = 43 {
+                if nc >= 2 {
+                    return matchTyLifetimesPure(st, pl, get(&cx.args, 1), keys, vals);
+                };
+                // 1-arg &T has implicit scoped lifetime (kind 40): match against LVar only if unbound or bound to scoped
+                prev = lookupLtBind(&keys, &vals, plx.n);
+                if prev != 0 - 1 {
+                    if prev = 0 - 2 { return LtBindMatch { ok: true, keys: keys, vals: vals }; };
+                    return LtBindMatch { ok: kindOf(st, resolve(st, prev)) = 40, keys: keys, vals: vals };
+                };
+                // Bind to scoped lifetime (first kind-40 node in st.tys if present, else -2 sentinel for applyLtBindings)
+                keys.push(plx.n);
+                vals.push(0 - 2);
+                return LtBindMatch { ok: true, keys: keys, vals: vals };
+            };
+        };
+        la = 40;
+        if np >= 2 { la = kindOf(st, resolve(st, get(&px.args, 1))); };
+        lb = 40;
+        if nc >= 2 { lb = kindOf(st, resolve(st, get(&cx.args, 1))); };
+        if la != lb { return LtBindMatch { ok: false, keys: keys, vals: vals }; };
+        if (la = 42 || la = 43) && np >= 2 && nc >= 2 {
+            return matchTyLifetimesPure(st, get(&px.args, 1), get(&cx.args, 1), keys, vals);
+        };
+        return LtBindMatch { ok: true, keys: keys, vals: vals };
+    };
+    if px.kind = 30 || px.kind = 31 || px.kind = 32 || px.kind = 33 {
+        if cx.kind = 30 || cx.kind = 31 || cx.kind = 32 || cx.kind = 33 {
+            return LtBindMatch { ok: true, keys: keys, vals: vals };
+        };
+    };
+    if px.kind != cx.kind || px.n != cx.n || px.flag != cx.flag || px.name != cx.name { return LtBindMatch { ok: false, keys: keys, vals: vals }; };
+    if px.sizes != cx.sizes || px.types != cx.types { return LtBindMatch { ok: false, keys: keys, vals: vals }; };
+    na = size(&px.args);
+    nb = size(&cx.args);
+    if na != nb {
+        if px.kind = 4 && na + 1 = nb && isRegion(st, get(&cx.args, na)) {
+            nb = na;
+        } else if px.kind = 4 && nb + 1 = na && isRegion(st, get(&px.args, nb)) {
+            na = nb;
+        } else {
+            return LtBindMatch { ok: false, keys: keys, vals: vals };
+        };
+    };
+    for i in 0..na {
+        r = matchTyLifetimesPure(st, get(&px.args, i), get(&cx.args, i), keys, vals);
+        keys = r.keys;
+        vals = r.vals;
+        if !r.ok { return LtBindMatch { ok: false, keys: keys, vals: vals }; };
+    };
+    return LtBindMatch { ok: true, keys: keys, vals: vals };
+};
+fn applyLtBindings(st: St, t: Int, keys: &List<Int>, vals: &List<Int>) -> St ~ {
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = 43 {
+        b = lookupLtBind(keys, vals, x.n);
+        if b = 0 - 2 { return lScoped(st); };
+        if b >= 0 { st.ty = b; return st; };
+        st.ty = r; return st;
+    };
+    if size(&x.args) = 0 { st.ty = r; return st; };
+    newArgs = [];
+    changed = false;
+    for a in &x.args {
+        st = applyLtBindings(st, a, keys, vals);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { st.ty = r; return st; };
+    return addTy(st, Ty { args: newArgs, ..x });
+};
+
 // The types a type gives a trait that it implements (traitArguments): st.ok, and st.te.types
 fn traitArguments(st: St, tname: String, t: Int) -> St ~ {
     return traitArgumentsMatching(st, tname, t, []);
@@ -5434,6 +5543,8 @@ fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St
                 if !hasFirst { hasFirst = true; firstFound = clone(found); firstSpec = clone(spec); };
                 if size(wantedArgs) = 0 { st.ok = true; stu56 = TE { node: 0 - 1, types: found }; st.te = stu56; stu57 = [clone(spec)]; st.names = stu57; return st; };
                 if size(&found) = size(wantedArgs) {
+                    let ltKeys: List<Int> = [];
+                    let ltVals: List<Int> = [];
                     allMatch = true;
                     wi = 0;
                     while allMatch && wi < size(&found) && wi < size(wantedArgs) [{ affirm wi >= 0; }] ~ {
@@ -5441,14 +5552,25 @@ fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St
                         hv = st.ty;
                         st = zonk(st, get(wantedArgs, wi));
                         wv = st.ty;
-                        if kindOf(&st, wv) != 15 && kindOf(&st, hv) != 15 && !sameTy(&st, hv, wv) {
-                            st.ignoreRegions = true;
-                            if !sameTy(&st, hv, wv) { allMatch = false; };
-                            st.ignoreRegions = false;
+                        if kindOf(&st, wv) != 15 && kindOf(&st, hv) != 15 {
+                            lm = matchTyLifetimesPure(&st, hv, wv, ltKeys, ltVals);
+                            allMatch = lm.ok;
+                            ltKeys = lm.keys;
+                            ltVals = lm.vals;
                         };
                         wi = wi + 1;
                     };
-                    if allMatch { st.ok = true; stu58 = TE { node: 0 - 1, types: found }; st.te = stu58; stu59 = [clone(spec)]; st.names = stu59; return st; };
+                    if allMatch {
+                        if size(&ltKeys) > 0 {
+                            resolvedFound = [];
+                            for ft in &found {
+                                st = applyLtBindings(st, ft, &ltKeys, &ltVals);
+                                resolvedFound.push(st.ty);
+                            };
+                            st.ok = true; stu58 = TE { node: 0 - 1, types: resolvedFound }; st.te = stu58; stu59 = [clone(spec)]; st.names = stu59; return st;
+                        };
+                        st.ok = true; stu58 = TE { node: 0 - 1, types: found }; st.te = stu58; stu59 = [clone(spec)]; st.names = stu59; return st;
+                    };
                 };
             };
         };
@@ -5565,6 +5687,16 @@ fn primitiveEqRaw(x: &Ty) -> Bool ~ { return x.kind = 0 || x.kind = 1 || x.kind 
 
 // What an impl of the trait for the base type gives it, the type's arguments matched against the impl's (own):
 // st.ok, st.te.types the types it gives, st.names and st.tes the type parameters the match bound
+fn collectFreeLifetimeParamsInTy(st: &St, t: Int, bound: &List<String>, out: List<String>) -> List<String> ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = 42 {
+        if indexIn(bound, &x.name) < 0 && indexIn(&out, &x.name) < 0 { out.push(clone(x.name)); };
+        return out;
+    };
+    for a in &x.args { out = collectFreeLifetimeParamsInTy(st, a, bound, out); };
+    return out;
+};
 fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
     key = pairKey(tname, base);
     iaIdx = st.implArgs.lookupIndex(&key);
@@ -5579,7 +5711,27 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
         };
     };
     if sx.kind != 4 && sx.kind != 17 {
-        st.ok = true; stu65 = TE { node: 0 - 1, types: givenTypes }; st.te = stu65; stu66 = []; st.names = stu66; stu67 = []; st.tes = stu67; return st;
+        let ngEmpty: List<String> = [];
+        let ngFree: List<String> = [];
+        for g in &givenTypes { ngFree = collectFreeLifetimeParamsInTy(&st, g, &ngEmpty, ngFree); };
+        if size(&ngFree) = 0 {
+            st.ok = true; stu65 = TE { node: 0 - 1, types: givenTypes }; st.te = stu65; stu66 = []; st.names = stu66; stu67 = []; st.tes = stu67; return st;
+        };
+        let ngSNames: List<String> = [];
+        let ngSVals: List<Int> = [];
+        for ln in &ngFree {
+            st = freshLifetime(st);
+            ngSNames = concatFront([clone(ln)], ngSNames);
+            ngSVals = concatInts([st.ty], ngSVals);
+        };
+        let ngTNames: List<String> = [];
+        let ngTVals: List<Int> = [];
+        ngOut = [];
+        for g in &givenTypes {
+            st = substitute(st, g, &ngSNames, &ngSVals, &ngTNames, &ngTVals);
+            ngOut.push(st.ty);
+        };
+        st.ok = true; stu65 = TE { node: 0 - 1, types: ngOut }; st.te = stu65; stu66 = []; st.names = stu66; stu67 = []; st.tes = stu67; return st;
     };
     selfArgs = clone(sx.args);
     nSelf = size(selfArgs);
@@ -5631,6 +5783,13 @@ fn ownImpl(st: St, tname: &String, base: &String, args: &List<Int>) -> St ~ {
             typeVals = concatInts(m.types, typeVals);
         };
         i = i + 1;
+    };
+    let freeLts: List<String> = [];
+    for g in &givenTypes { freeLts = collectFreeLifetimeParamsInTy(&st, g, &sizeNames, freeLts); };
+    for ln in &freeLts {
+        st = freshLifetime(st);
+        sizeNames = concatFront([clone(ln)], sizeNames);
+        sizeVals = concatInts([st.ty], sizeVals);
     };
     out = [];
     for g in &givenTypes { st = substitute(st, g, &sizeNames, &sizeVals, &typeNames, &typeVals); out.push(st.ty); };

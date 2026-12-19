@@ -4,7 +4,8 @@ import std::set::set { HashSet };
 import data::codec::codec { Token };
 import data::meta::meta { LocalKind };
 import mir::full::records { beforeText };
-import mir::full::tokens { isPackParamAt, isRootPackParamAt, textAt, wordIs, numberAt, sliceTokens, typeEnd };
+import mir::full::tokens { isPackParamAt, isRootPackParamAt, textAt, textStrAt, wordIs, numberAt, sliceTokens, typeEnd };
+import mir::instances::names { instanceNameAt };
 import mir::encode::wire { FnInfo, LocalInfo, fnTableIndex };
 import mir::encode::types {
     FieldSpec, FieldStep, fieldPaths, referenceType, isMutRef, unref, typeKey, listHasString
@@ -16,7 +17,7 @@ import mir::moves::base {
     overlaps, containsPlace, concatSteps, filterNoDeref,
     unionInts, nubInts, sortInts, sameIntList, intListContains,
     MoveProgram, MoveCache,
-    isCopyType, ownsHeap, holdsDrop, isCellOrPermType, isCellOrPermOrGuardType,
+    isCopyType, ownsHeap, holdsDrop, mayHoldReference, mayHoldUpdate, isCellOrPermType, isCellOrPermOrGuardType, isHeapContainerFields,
     referenceFields, referenceQualifiers, referenceContentsBy,
     pointeeTypes, mutableReferenceReferents,
     cachedMayHoldRef, cachedHoldsDrop, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached,
@@ -1502,6 +1503,46 @@ fn boundaryHolders(
         };
     };
     direct = nubDirectHolders(&direct);
+    // Soundness guard: if the sole ref-holding arg is a single &mut receiver whose referent
+    // is a plain non-heap-container struct with exactly one reference-holding field (over ALL
+    // raw structFields including block/blockr), that field is &mut to a homogeneous container
+    // (List — no Deref, zero per-field fieldLoans) holding no &mut, then no second reference leaf
+    // or disjoint fieldLoans exist anywhere in the call.
+    if size(&sources) = 1 && size(&direct) = 1 {
+        d0 = get(&direct, 0);
+        if d0.hasVia && d0.via = get(&sources, 0) {
+            vTy = unref(localTypeOf(fnInfo, d0.via));
+            if wordIs(&vTy, 0, "named") {
+                vInst = instanceNameAt(&vTy, 0);
+                vdIdx = mp.table.decls.lookupIndex(&vInst);
+                if vdIdx >= 0 {
+                    vd = mp.table.decls.valueRefAt(vdIdx);
+                    if (*vd).isStruct && !isHeapContainerFields(&(*vd).structFields) {
+                        refCount = 0;
+                        singleRefTy = [];
+                        nSf = size(&(*vd).structFields);
+                        for fi in 0..nSf {
+                            if fi < size(&(*vd).structFields) {
+                                rf = get(&(*vd).structFields, fi);
+                                if mayHoldReference(mp, &rf.ty) || wordIs(&rf.ty, 0, "block") || wordIs(&rf.ty, 0, "blockr") {
+                                    refCount = refCount + 1;
+                                    singleRefTy = clone(rf.ty);
+                                };
+                            };
+                        };
+                        if refCount = 1 && isMutRef(&singleRefTy) {
+                            refTarget = unref(&singleRefTy);
+                            rtIsHomog = wordIs(&refTarget, 0, "list")
+                                || (wordIs(&refTarget, 0, "named") && textStrAt(&refTarget, 1).same("std$core$types$List"));
+                            if rtIsHomog && !mayHoldUpdate(mp, &refTarget) {
+                                return [];
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
 
     work = [];
     for d in &direct {
