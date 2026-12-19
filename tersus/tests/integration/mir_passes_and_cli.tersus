@@ -1,9 +1,17 @@
 import std::sys::linux { sysClose, sysGetPid };
+import std::sys::mem { rtStateWordCount, slotThreadsStarted };
 import std::sys::exit { rtEntryFinish };
 import std::io { Cursor, IoError, IoErrorKind, Write };
+import data::ast::ast {
+    AstArgs, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstProof, AstProofs,
+    AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields
+};
 import data::codec::codec { Token };
+import data::defs::defs { DefEntry, DefKind, emptyDefEntry };
+import data::meta::meta { FnKind, defaultFnMeta };
 import data::reader::reader { tokenizeMir };
-import mir::full::full { fullAt };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
+import mir::full::read { noFull };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::reader::reader { ghostProgramAt };
 import mir::writer::writer { writeProgramWithGhosts };
@@ -22,7 +30,8 @@ import data::validator::validator {
 import compiler::os { ExecOut, MaybeString, Worker, callE0Worker, callF0Worker, closeWorker, dirName, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, stringToMemfd, trimAscii, writeFileMode };
 import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
 import std::future::future { blockOn };
-import compiler::bootstrap { Toolchain, initToolchain };
+import compiler::bootstrap { Toolchain, initToolchain, runtimeAbiIr };
+import compiler::stddeps { addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimList };
 
 fn replaceFirst(hay: &String, needle: &String, rep: &String) -> String ~ {
     hn = size(&hay.bytes);
@@ -72,6 +81,673 @@ fn findRepo() -> String ~ {
         if isFile(&sub) { return joinPath(&cwd.value, String::fromStr("tersus")); };
     };
     return String::fromStr(".");
+};
+fn mirRow<'a>(line: &Str<'a>) -> List<Token> ~ {
+    s = line.toString();
+    tok = tokenizeMir(&s);
+    if tok.out is Option::Some { return (tok.out as Option::Some).value; };
+    return [];
+};
+
+fn testPhase15b() -> String ~ {
+    // 8. Phase 15E: runtimeAbiIr() shares rtStateWordCount() and slotThreadsStarted() from std::sys::mem
+    if rtStateWordCount() != 2048 || slotThreadsStarted() != 1796 {
+        return String::fromStr("std::sys::mem runtime state constants mismatch");
+    };
+    abiIr = runtimeAbiIr();
+    rtWords = String::fromInt(rtStateWordCount());
+    mtSlot = String::fromInt(slotThreadsStarted());
+    expectedGep = "    %p_mt = getelementptr [".concatString(&rtWords).concatStr(" x i64], ptr @tersus_rt_state, i64 0, i64 ").concat(&mtSlot).concatStr("\n");
+    if !abiIr.contains(expectedGep.asStr())
+        || !abiIr.contains("%p_mt = getelementptr [2048 x i64], ptr @tersus_rt_state, i64 0, i64 1796\n") {
+        return String::fromStr("runtimeAbiIr() did not emit expected shared TLS slot GEP");
+    };
+
+    // 9a. Phase 15D: extractStdUnitReverseDeps discovers cross-module impl owners & non-module-scoped fns automatically
+    baseDef = emptyDefEntry();
+    sliceProg = FullProgram {
+        defs: [
+            DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("std$core$types$Slice"), displayName: String::fromStr("Slice"), pkg: String::fromStr("std"), modu: String::fromStr("core"), fileStem: String::fromStr("types"), ..clone(baseDef) },
+            DefEntry { id: 1, kind: DefKind::Fn, canonicalName: String::fromStr("<std$core$types$Slice>::get"), displayName: String::fromStr("get"), pkg: String::fromStr("std"), modu: String::fromStr("slice"), fileStem: String::fromStr("slice"), owner: 0, ..clone(baseDef) }
+        ],
+        functions: [
+            FullFunction {
+                defId: 1,
+                header: mirRow("function \"<std$core$types$Slice>::get\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+                meta: defaultFnMeta(FnKind::Fn), spec: [], env: [], locals: [], loops: [], blocks: []
+            }
+        ],
+        ..noFull()
+    };
+    mSlice = String::fromStr("slice");
+    sliceRev = extractStdUnitReverseDeps(&mSlice, &sliceProg);
+    if size(&sliceRev.implOwners) != 1 || !get(&sliceRev.implOwners, 0).eqStr("std$core$types$Slice") {
+        return String::fromStr("extractStdUnitReverseDeps failed to discover cross-module Slice impl owner");
+    };
+
+    floatProg = FullProgram {
+        defs: [
+            DefEntry { id: 0, kind: DefKind::Other, canonicalName: String::fromStr("F64"), displayName: String::fromStr("F64"), ..clone(baseDef) },
+            DefEntry { id: 1, kind: DefKind::Fn, canonicalName: String::fromStr("<F64>::abs"), displayName: String::fromStr("abs"), pkg: String::fromStr("std"), modu: String::fromStr("float"), fileStem: String::fromStr("float"), owner: 0, ..clone(baseDef) }
+        ],
+        functions: [
+            FullFunction {
+                defId: 1,
+                header: mirRow("function \"<F64>::abs\" params 0 returns some f64 sizeparams 0 typeparams 0 borrowed 0"),
+                meta: defaultFnMeta(FnKind::Fn), spec: [], env: [], locals: [], loops: [], blocks: []
+            }
+        ],
+        ..noFull()
+    };
+    mFloat = String::fromStr("float");
+    floatRev = extractStdUnitReverseDeps(&mFloat, &floatProg);
+    if size(&floatRev.implOwners) != 1 || !get(&floatRev.implOwners, 0).eqStr("F64") {
+        return String::fromStr("extractStdUnitReverseDeps failed to discover primitive F64 impl owner");
+    };
+
+    eqProg = FullProgram {
+        defs: [
+            DefEntry { id: 0, kind: DefKind::Fn, canonicalName: String::fromStr("$exact_eq$std$core$types$List"), displayName: String::fromStr("$exact_eq$std$core$types$List"), pkg: String::fromStr("std"), modu: String::fromStr("eq"), fileStem: String::fromStr("eq"), ..clone(baseDef) }
+        ],
+        functions: [
+            FullFunction {
+                defId: 0,
+                header: mirRow("function \"$exact_eq$std$core$types$List\" params 0 returns some bool sizeparams 0 typeparams 0 borrowed 0"),
+                meta: defaultFnMeta(FnKind::Fn), spec: [], env: [], locals: [], loops: [], blocks: []
+            }
+        ],
+        ..noFull()
+    };
+    mEq = String::fromStr("eq");
+    eqRev = extractStdUnitReverseDeps(&mEq, &eqProg);
+    if size(&eqRev.extraSyms) != 1 || !get(&eqRev.extraSyms, 0).eqStr("$exact_eq$std$core$types$List") {
+        return String::fromStr("extractStdUnitReverseDeps failed to discover $exact_eq extra symbol");
+    };
+
+    idx = emptyStdModIndex();
+    let noList: List<String> = [];
+    wordOwners = [String::fromStr("Int")];
+    mCore = String::fromStr("core");
+    mWord = String::fromStr("word");
+    mOps = String::fromStr("ops");
+    mString = String::fromStr("string");
+    mMap = String::fromStr("map");
+    mEnv = String::fromStr("env");
+    mTime = String::fromStr("time");
+    mAlloc = String::fromStr("alloc");
+    d0 = addStdUnitToIndex(&mut idx, &mCore, &noList, &noList);
+    d1 = addStdUnitToIndex(&mut idx, &mWord, &wordOwners, &noList);
+    d2 = addStdUnitToIndex(&mut idx, &mSlice, &sliceRev.implOwners, &sliceRev.extraSyms);
+    d3 = addStdUnitToIndex(&mut idx, &mFloat, &floatRev.implOwners, &floatRev.extraSyms);
+    d4 = addStdUnitToIndex(&mut idx, &mEq, &eqRev.implOwners, &eqRev.extraSyms);
+    d5 = addStdUnitToIndex(&mut idx, &mOps, &noList, &noList);
+    d6 = addStdUnitToIndex(&mut idx, &mString, &noList, &noList);
+    d7 = addStdUnitToIndex(&mut idx, &mMap, &noList, &noList);
+    d8 = addStdUnitToIndex(&mut idx, &mEnv, &noList, &noList);
+    d9 = addStdUnitToIndex(&mut idx, &mTime, &noList, &noList);
+    d10 = addStdUnitToIndex(&mut idx, &mAlloc, &noList, &noList);
+
+    // 9b. Negative test: string literals, local/fn/field names, unreferenced prelude defs, and std instances must NOT pull in std modules
+    negArena = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("std$map$map$HashMap std$env$env$args"), tail: 0 } },
+        AstNode::Proof { value: AstProof::StringLit { v: 1 } },
+        AstNode::Validation { value: AstValidation::ProofAssert { p: 2 } },
+        AstNode::Statement { value: AstStatement::ValidationStatement { v: 3 } },
+        AstNode::Statements { value: AstStatements::End },
+        AstNode::Statements { value: AstStatements::Cons { head: 4, tail: 5 } },
+        AstNode::Statement { value: AstStatement::Block { xs: 6 } },
+        AstNode::Statement { value: AstStatement::Block { xs: 5 } }
+    ];
+    negProg = FullProgram {
+        defs: [
+            DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("std$map$map$HashMap"), displayName: String::fromStr("HashMap"), pkg: String::fromStr("std"), modu: String::fromStr("map"), fileStem: String::fromStr("map"), ..clone(baseDef) },
+            DefEntry { id: 1, kind: DefKind::Fn, canonicalName: String::fromStr("std$env$env$args"), displayName: String::fromStr("args"), pkg: String::fromStr("std"), modu: String::fromStr("env"), fileStem: String::fromStr("env"), ..clone(baseDef) },
+            DefEntry { id: 2, kind: DefKind::Struct, canonicalName: String::fromStr("std$time$time$Instant"), displayName: String::fromStr("Instant"), pkg: String::fromStr("std"), modu: String::fromStr("time"), fileStem: String::fromStr("time"), ..clone(baseDef) },
+            DefEntry { id: 3, kind: DefKind::Struct, canonicalName: String::fromStr("MyRec"), displayName: String::fromStr("MyRec"), ..clone(baseDef) },
+            DefEntry { id: 4, kind: DefKind::Fn, canonicalName: String::fromStr("myF64Helper"), displayName: String::fromStr("myF64Helper"), ..clone(baseDef) }
+        ],
+        types: [
+            FullRecord { name: String::fromStr("MyRec"), defId: 3, tokens: mirRow("struct \"MyRec\" 1 \"std$env$env$args\" int") }
+        ],
+        instances: [
+            FullRecord { name: String::fromStr("<std$core$types$Option as std$core$ownership$Clone>::clone[F64]"), defId: 0 - 1, tokens: mirRow("instance \"<std$core$types$Option as std$core$ownership$Clone>::clone[F64]\" \"<std$core$types$Option as std$core$ownership$Clone>::clone\" 1 type f64") }
+        ],
+        functions: [
+            FullFunction {
+                defId: 4,
+                header: mirRow("function \"myF64Helper\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+                meta: defaultFnMeta(FnKind::Fn),
+                spec: mirRow("spec requires 7 ensures 8 termination none writes 0 mutparams 0 from 0"),
+                env: [],
+                locals: [
+                    FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+                    FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"myF32Param\" int") },
+                    FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 user some \"std$map$map$HashMap\" int") },
+                    FullRecord { name: String::fromStr("3"), defId: 0 - 1, tokens: mirRow("local 3 temp none named \"MyRec\" 0") }
+                ],
+                loops: [],
+                blocks: [
+                    FullBlock {
+                        id: 0,
+                        lines: [
+                            mirRow("assign 3 makedata \"MyRec\" 1 \"std$env$env$args\" copy 1"),
+                            mirRow("assign 0 readfield copy 3 \"MyRec\" \"std$env$env$args\""),
+                            mirRow("return")
+                        ]
+                    }
+                ]
+            }
+        ],
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: negArena,
+        ..noFull()
+    };
+    let negOut: HashSet<String> = HashSet::new();
+    dn = collectProgramStdMods(&negProg, &idx, &mut negOut);
+    if hashSetContainsStr(&negOut, "map") || hashSetContainsStr(&negOut, "env")
+        || hashSetContainsStr(&negOut, "time") || hashSetContainsStr(&negOut, "float")
+        || hashSetContainsStr(&negOut, "slice") {
+        return String::fromStr("collectProgramStdMods falsely pulled in std module from string literal / identifier / std instance");
+    };
+
+    // 9c. Positive test: nested generic std types, Slice/F64 cross-module impls, direct std calls, BoundCall, trait impl defId, proof ATerm
+    posArena = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("std$string$string$String"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 1 } },
+        AstNode::Validation { value: AstValidation::ProofAssert { p: 2 } },
+        AstNode::Statement { value: AstStatement::ValidationStatement { v: 3 } },
+        AstNode::Statements { value: AstStatements::End },
+        AstNode::Statements { value: AstStatements::Cons { head: 4, tail: 5 } },
+        AstNode::Statement { value: AstStatement::Block { xs: 6 } },
+        AstNode::Statement { value: AstStatement::Block { xs: 5 } }
+    ];
+    posProg = FullProgram {
+        defs: [
+            DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("MyRec"), displayName: String::fromStr("MyRec"), ..clone(baseDef) },
+            DefEntry { id: 1, kind: DefKind::Trait, canonicalName: String::fromStr("std$eq$eq$Eq"), displayName: String::fromStr("Eq"), pkg: String::fromStr("std"), modu: String::fromStr("eq"), fileStem: String::fromStr("eq"), ..clone(baseDef) },
+            DefEntry { id: 2, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<MyRec as std$eq$eq$Eq>::eq"), displayName: String::fromStr("eq"), owner: 0, traitDef: 1, ..clone(baseDef) }
+        ],
+        functions: [
+            FullFunction {
+                defId: 2,
+                header: mirRow("function \"<MyRec as std$eq$eq$Eq>::eq\" params 0 returns some bool sizeparams 0 typeparams 0 borrowed 0"),
+                meta: defaultFnMeta(FnKind::TraitImpl),
+                spec: mirRow("spec requires 7 ensures 8 termination none writes 0 mutparams 0 from 0"),
+                env: [],
+                locals: [
+                    FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none bool") },
+                    FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none named \"std$core$types$List\" 1 type named \"std$time$time$Instant\" 0") },
+                    FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 temp none named \"std$core$types$Slice\" 1 type int") },
+                    FullRecord { name: String::fromStr("3"), defId: 0 - 1, tokens: mirRow("local 3 temp none f64") }
+                ],
+                loops: [],
+                blocks: [
+                    FullBlock {
+                        id: 0,
+                        lines: [
+                            mirRow("call const fn \"<std$core$types$Slice>::get[Int]\" 0 0 1"),
+                            mirRow("call const fn \"<F64>::abs\" 0 3 2"),
+                            mirRow("call const fn \"std$env$env$args\" 0 0 3"),
+                            mirRow("call const fn \"<$param S as std$ops$ops$Sequence>::size\" 0 0 4"),
+                            mirRow("return")
+                        ]
+                    }
+                ]
+            }
+        ],
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let posOut: HashSet<String> = HashSet::new();
+    dp = collectProgramStdMods(&posProg, &idx, &mut posOut);
+    if !hashSetContainsStr(&posOut, "core")
+        || !hashSetContainsStr(&posOut, "time")
+        || !hashSetContainsStr(&posOut, "slice")
+        || !hashSetContainsStr(&posOut, "float")
+        || !hashSetContainsStr(&posOut, "env")
+        || !hashSetContainsStr(&posOut, "ops")
+        || !hashSetContainsStr(&posOut, "eq")
+        || !hashSetContainsStr(&posOut, "string")
+        || hashSetContainsStr(&posOut, "map") {
+        return String::fromStr("collectProgramStdMods missed required std module or included unused map");
+    };
+
+    // 9d. Exact-eq extraSymMods resolution
+    eqCallProg = FullProgram {
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("call const fn \"$exact_eq$std$core$types$List\" 0 0 1"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let eqOut: HashSet<String> = HashSet::new();
+    deq = collectProgramStdMods(&eqCallProg, &idx, &mut eqOut);
+    if !hashSetContainsStr(&eqOut, "eq") || !hashSetContainsStr(&eqOut, "core") {
+        return String::fromStr("collectProgramStdMods missed extraSymMods resolution for $exact_eq");
+    };
+
+    // 9e. Regression checks for rendered fn/arrow/lifetime/semi-arg/assoc-tail/fnc-clause/tuple-self-assoctype forms
+    // (1) Option<fn(Int) -> Instant> (arrow `->` inside `<>`)
+    arrowProg = FullProgram {
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [
+                FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+                FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none named \"std$core$types$Option<fn(Int) -> std$time$time$Instant>\" 0") }
+            ],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let arrowOut: HashSet<String> = HashSet::new();
+    da1 = collectProgramStdMods(&arrowProg, &idx, &mut arrowOut);
+    if !hashSetContainsStr(&arrowOut, "core") || !hashSetContainsStr(&arrowOut, "time") {
+        return String::fromStr("collectProgramStdMods missed Option<fn(Int) -> Instant> arrow depth handling");
+    };
+
+    // (2) <fn(x: Int) -> Instant [{ ... }] as Eq>::eq (arrow inside `<... as ...>` + named param + contract suffix)
+    fnImplProg = FullProgram {
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("call const fn \"<fn(x: Int) -> std$time$time$Instant [{ x > 0 }] as std$eq$eq$Eq>::eq\" 0 0 1"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let fnImplOut: HashSet<String> = HashSet::new();
+    da2 = collectProgramStdMods(&fnImplProg, &idx, &mut fnImplOut);
+    if !hashSetContainsStr(&fnImplOut, "time") || !hashSetContainsStr(&fnImplOut, "eq") {
+        return String::fromStr("collectProgramStdMods missed <fn(Int) -> Instant as Eq>::eq");
+    };
+
+    // (3) &'static Instant + (4) fn[Instant;Arg] + (5) <Self as Trait>::Assoc<Instant> & Self::Assoc<Arg>
+    formsProg = FullProgram {
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [
+                FullBlock {
+                    id: 0,
+                    lines: [
+                        mirRow("call const fn \"myRef[&'static std$string$string$String]\" 0 0 1"),
+                        mirRow("call const fn \"myWire[std$time$time$Instant;std$env$env$args]\" 0 0 2"),
+                        mirRow("call const fn \"<MyRec as MyTrait>::Assoc<std$map$map$HashMap>\" 0 0 3"),
+                        mirRow("call const fn \"MyRec::Assoc<std$ops$ops$Sequence>\" 0 0 4"),
+                        mirRow("return")
+                    ]
+                }
+            ]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let formsOut: HashSet<String> = HashSet::new();
+    da3 = collectProgramStdMods(&formsProg, &idx, &mut formsOut);
+    if !hashSetContainsStr(&formsOut, "string")
+        || !hashSetContainsStr(&formsOut, "time")
+        || !hashSetContainsStr(&formsOut, "env")
+        || !hashSetContainsStr(&formsOut, "map")
+        || !hashSetContainsStr(&formsOut, "ops") {
+        return String::fromStr("collectProgramStdMods missed &'static / semi-delimited / Assoc<T> rendered forms");
+    };
+
+    // (6) fnc contract `name` tokens (keeps `time` from `name "std$time$time$Instant"`, ignores `str "std$map$map$HashMap"`)
+    fncProg = FullProgram {
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [
+                FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+                FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none fnc 1 int int 1 \"x\" 1 2 w name q \"std$time$time$Instant\" 1 2 w str q \"std$map$map$HashMap\"") }
+            ],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let fncOut: HashSet<String> = HashSet::new();
+    da4 = collectProgramStdMods(&fncProg, &idx, &mut fncOut);
+    if !hashSetContainsStr(&fncOut, "time") || hashSetContainsStr(&fncOut, "map") {
+        return String::fromStr("collectProgramStdMods mishandled fnc contract name/str tokens");
+    };
+
+    // (7) tuple-self assoctype keeps ops & time, while prelude Array assoctype does not falsely pull ops
+    assocProg = FullProgram {
+        assocTypes: [
+            FullRecord { name: String::fromStr("std$ops$ops$Sequence|Array|Elem"), defId: 0 - 1, tokens: mirRow("assoctype \"std$ops$ops$Sequence|Array|Elem\" \"std$ops$ops$Sequence\" \"Elem\" array param \"T\" type p \"n\" param \"T\" type") },
+            FullRecord { name: String::fromStr("std$ops$ops$Sequence|(MyRec,Int)|Elem"), defId: 0 - 1, tokens: mirRow("assoctype \"std$ops$ops$Sequence|(MyRec,Int)|Elem\" \"std$ops$ops$Sequence\" \"Elem\" tuple 2 named \"MyRec\" 0 int named \"std$time$time$Instant\" 0") }
+        ],
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let assocOut: HashSet<String> = HashSet::new();
+    da5 = collectProgramStdMods(&assocProg, &idx, &mut assocOut);
+    if !hashSetContainsStr(&assocOut, "ops") || !hashSetContainsStr(&assocOut, "time") {
+        return String::fromStr("collectProgramStdMods missed tuple-self assoctype");
+    };
+    preludeAssocOnly = FullProgram {
+        assocTypes: [
+            FullRecord { name: String::fromStr("std$ops$ops$Sequence|Array|Elem"), defId: 0 - 1, tokens: mirRow("assoctype \"std$ops$ops$Sequence|Array|Elem\" \"std$ops$ops$Sequence\" \"Elem\" array param \"T\" type p \"n\" param \"T\" type") }
+        ],
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let preAssocOut: HashSet<String> = HashSet::new();
+    da6 = collectProgramStdMods(&preludeAssocOnly, &idx, &mut preAssocOut);
+    if hashSetContainsStr(&preAssocOut, "ops") {
+        return String::fromStr("collectProgramStdMods falsely pulled ops from prelude Array assoctype");
+    };
+
+    // 9f. 2nd-review regressions:
+    // (a) Region::RKind in List<Int, Arena>, Block<Int, Arena> (`blockr`), and user-rkind `assoctype`
+    rkindListProg = FullProgram {
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [
+                FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+                FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none named \"std$core$types$List\" 2 type int region rkind \"std$alloc$alloc$Arena\"") }
+            ],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let rkListOut: HashSet<String> = HashSet::new();
+    drk1 = collectProgramStdMods(&rkindListProg, &idx, &mut rkListOut);
+    if !hashSetContainsStr(&rkListOut, "alloc") || !hashSetContainsStr(&rkListOut, "core") {
+        return String::fromStr("collectProgramStdMods missed rkind allocator in List<Int, Arena>");
+    };
+
+    rkindBlockProg = FullProgram {
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [
+                FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+                FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none blockr int rkind \"std$alloc$alloc$Arena\"") }
+            ],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let rkBlkOut: HashSet<String> = HashSet::new();
+    drk2 = collectProgramStdMods(&rkindBlockProg, &idx, &mut rkBlkOut);
+    if !hashSetContainsStr(&rkBlkOut, "alloc") {
+        return String::fromStr("collectProgramStdMods missed rkind allocator in blockr");
+    };
+
+    rkindAssocProg = FullProgram {
+        assocTypes: [
+            FullRecord {
+                name: String::fromStr("std$ops$ops$Sequence|List<Int,MyAlloc>|Elem"),
+                defId: 0 - 1,
+                tokens: mirRow("assoctype \"std$ops$ops$Sequence|List<Int,MyAlloc>|Elem\" \"std$ops$ops$Sequence\" \"Elem\" named \"std$core$types$List\" 2 type int region rkind \"MyAlloc\" named \"std$time$time$Instant\" 0")
+            }
+        ],
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: clone(posArena),
+        ..noFull()
+    };
+    let rkAssocOut: HashSet<String> = HashSet::new();
+    drk3 = collectProgramStdMods(&rkindAssocProg, &idx, &mut rkAssocOut);
+    if !hashSetContainsStr(&rkAssocOut, "ops") || !hashSetContainsStr(&rkAssocOut, "time") {
+        return String::fromStr("collectProgramStdMods missed user-rkind assoctype");
+    };
+
+    // (b) User trait impl on std/primitive type in bounded / boundedFacts / instances (while keeping std-owned Option::clone[F64] skipped)
+    userStdImplProg = FullProgram {
+        defs: [
+            DefEntry { id: 0, kind: DefKind::Trait, canonicalName: String::fromStr("MyTrait"), displayName: String::fromStr("MyTrait"), ..clone(baseDef) },
+            DefEntry { id: 1, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<Int as MyTrait>::m"), displayName: String::fromStr("m"), traitDef: 0, ..clone(baseDef) },
+            DefEntry { id: 2, kind: DefKind::Fn, canonicalName: String::fromStr("<std$core$types$Option as std$core$ownership$Clone>::clone[F64]"), displayName: String::fromStr("clone"), ..clone(baseDef) }
+        ],
+        bounded: [
+            FullRecord {
+                name: String::fromStr("<Int as MyTrait>::m"),
+                defId: 1,
+                tokens: mirRow("bounded \"<Int as MyTrait>::m\" 0 0 0 1 0 0 0 0 0 0 0 \"<$param T as std$env$env$EnvTrait>::go\" 0 0 none")
+            }
+        ],
+        boundedFacts: [
+            FullRecord {
+                name: String::fromStr("<Int as MyTrait>::m"),
+                defId: 1,
+                tokens: mirRow("boundedfacts \"<Int as MyTrait>::m\" named \"std$time$time$Instant\" 0 \"\" \"\" \"\" \"\" \"\" \"\" \"\"")
+            }
+        ],
+        instances: [
+            FullRecord {
+                name: String::fromStr("MyTrait for std$core$types$List::m[std$map$map$HashMap]"),
+                defId: 0 - 1,
+                tokens: mirRow("instance \"MyTrait for std$core$types$List::m[std$map$map$HashMap]\" \"MyTrait for std$core$types$List::m\" 1 type named \"std$map$map$HashMap\" 0")
+            },
+            FullRecord {
+                name: String::fromStr("<std$core$types$Option as std$core$ownership$Clone>::clone[F64]"),
+                defId: 2,
+                tokens: mirRow("instance \"<std$core$types$Option as std$core$ownership$Clone>::clone[F64]\" \"<std$core$types$Option as std$core$ownership$Clone>::clone\" 1 type f64")
+            }
+        ],
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 8 ensures 8 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: posArena,
+        ..noFull()
+    };
+    let userStdImplOut: HashSet<String> = HashSet::new();
+    dusi = collectProgramStdMods(&userStdImplProg, &idx, &mut userStdImplOut);
+    if !hashSetContainsStr(&userStdImplOut, "env")
+        || !hashSetContainsStr(&userStdImplOut, "time")
+        || !hashSetContainsStr(&userStdImplOut, "map")
+        || hashSetContainsStr(&userStdImplOut, "float") {
+        return String::fromStr("collectProgramStdMods misclassified user trait impl on std/primitive type");
+    };
+
+    // (c) Proof AST payload VData / AstBuiltin::Ctor / AstRule::UserRewrite
+    proofAstArena = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("std$time$time$Instant"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("std$env$env$args"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("std$alloc$alloc$Arena"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("std$map$map$rehashRule"), tail: 0 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("f"), tail: 0 } },
+        AstNode::Value { value: AstValue::VFnRef { n: 2 } },
+        AstNode::ValueField { value: AstValueField { n: 5, v: 6 } },
+        AstNode::ValueFields { value: AstValueFields::End },
+        AstNode::ValueFields { value: AstValueFields::Cons { head: 7, tail: 8 } },
+        AstNode::Value { value: AstValue::VData { n: 1, xs: 9 } },
+        AstNode::Proof { value: AstProof::CTerm { v: 10 } },
+        AstNode::Validation { value: AstValidation::ProofAssert { p: 11 } },
+        AstNode::Statement { value: AstStatement::ValidationStatement { v: 12 } },
+        AstNode::Statements { value: AstStatements::End },
+        AstNode::Statements { value: AstStatements::Cons { head: 13, tail: 14 } },
+        AstNode::Statement { value: AstStatement::Block { xs: 15 } },
+        AstNode::Statement { value: AstStatement::Block { xs: 14 } },
+        AstNode::Args { value: AstArgs::End },
+        AstNode::Builtin { value: AstBuiltin::Ctor { n: 3, args: 18, fs: 0 } },
+        AstNode::Body { value: AstBody::BuiltinFunct { b: 19 } },
+        AstNode::Value { value: AstValue::VFunct { ps: 0, ins: 0, outs: 0, body: 20, exports: 0 } },
+        AstNode::Expression { value: AstExpression::Val { v: 21 } },
+        AstNode::Validation { value: AstValidation::AssignProofVar { n: 5, e: 22 } },
+        AstNode::Statement { value: AstStatement::ValidationStatement { v: 23 } },
+        AstNode::Proofs { value: AstProofs::End },
+        AstNode::Rule { value: AstRule::UserRewrite { n: 4, xs: 25 } },
+        AstNode::Validation { value: AstValidation::Rewrite { r: 26 } },
+        AstNode::Statement { value: AstStatement::ValidationStatement { v: 27 } }
+    ];
+    proofAstProg = FullProgram {
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 16 ensures 17 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [
+                FullBlock {
+                    id: 0,
+                    lines: [
+                        mirRow("ghost validation none 0 24"),
+                        mirRow("ghost validation none 0 28"),
+                        mirRow("assign 0 use const int 0"),
+                        mirRow("return")
+                    ]
+                }
+            ]
+        },
+        arena: clone(proofAstArena),
+        ..noFull()
+    };
+    let proofAstOut: HashSet<String> = HashSet::new();
+    dpa = collectProgramStdMods(&proofAstProg, &idx, &mut proofAstOut);
+    if !hashSetContainsStr(&proofAstOut, "time")
+        || !hashSetContainsStr(&proofAstOut, "env")
+        || !hashSetContainsStr(&proofAstOut, "alloc")
+        || !hashSetContainsStr(&proofAstOut, "map")
+        || hashSetContainsStr(&proofAstOut, "string") {
+        return String::fromStr("collectProgramStdMods missed VData / Ctor / UserRewrite proof AST payload refs");
+    };
+
+    // (d) Manifest 0x1f list delimiter round-trip with comma-containing tuple/exact_eq names
+    let rtItems: List<String> = [String::fromStr("std$core$types$Slice"), String::fromStr("$exact_eq$(_,_)"), String::fromStr("(A, B)")];
+    sep = manifestListSep();
+    joined = joinDelimList(&rtItems, &sep);
+    splitBack = splitDelimList(&joined, manifestListSepByte());
+    if size(&splitBack) != 3
+        || !get(&splitBack, 0).eqStr("std$core$types$Slice")
+        || !get(&splitBack, 1).eqStr("$exact_eq$(_,_)")
+        || !get(&splitBack, 2).eqStr("(A, B)") {
+        return String::fromStr("manifestListSep round-trip failed for comma-containing symbols");
+    };
+
+    // (e) Std-owned instance base pulls its defining std module (required by link_copies splitFrames) without pulling unused type-arg modules
+    mSet = String::fromStr("set");
+    d11 = addStdUnitToIndex(&mut idx, &mSet, &noList, &noList);
+    stdInstProg = FullProgram {
+        instances: [
+            FullRecord {
+                name: String::fromStr("<std$set$set$HashSet as std$core$ownership$Clone>::clone[F64]"),
+                defId: 0 - 1,
+                tokens: mirRow("instance \"<std$set$set$HashSet as std$core$ownership$Clone>::clone[F64]\" \"<std$set$set$HashSet as std$core$ownership$Clone>::clone\" 1 type f64")
+            }
+        ],
+        entry: FullFunction {
+            defId: 0 - 1,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: mirRow("spec requires 16 ensures 17 termination none writes 0 mutparams 0 from 0"),
+            env: [],
+            locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+            loops: [],
+            blocks: [FullBlock { id: 0, lines: [mirRow("assign 0 use const int 0"), mirRow("return")] }]
+        },
+        arena: proofAstArena,
+        ..noFull()
+    };
+    let stdInstOut: HashSet<String> = HashSet::new();
+    dsi = collectProgramStdMods(&stdInstProg, &idx, &mut stdInstOut);
+    if !hashSetContainsStr(&stdInstOut, "set")
+        || !hashSetContainsStr(&stdInstOut, "core")
+        || hashSetContainsStr(&stdInstOut, "float") {
+        return String::fromStr("collectProgramStdMods misclassified std-owned instance base vs type args");
+    };
+
+    return String::new();
 };
 fn testAll() -> Int ~ {
     repo = findRepo();
@@ -434,8 +1110,11 @@ fn testAll() -> Int ~ {
     // with a fresh function stdIsoProbe; stale cached std.fileDecls would fail to resolve it.
     isoTs = String::fromInt(monotonicMs());
     isoPid = String::fromInt(sysGetPid());
-    isoRoot = "/tmp/tersus-f0-iso-".concatString(&isoPid).concatStr("-").concat(&isoTs);
+    isoParent = "/tmp/tersus-f0-iso-".concatString(&isoPid).concatStr("-").concat(&isoTs);
+    isoRoot = joinPath(&isoParent, String::fromStr("std"));
     isoCoreDir = joinPath(&isoRoot, String::fromStr("core"));
+    dIso0 = ensureDir(&isoParent);
+    dIsoR = ensureDir(&isoRoot);
     dIso1 = ensureDir(&isoCoreDir);
     isoPkgPath = joinPath(&isoRoot, String::fromStr("package.tersus"));
     isoConvPath = joinPath(&isoCoreDir, String::fromStr("convert.tersus"));
@@ -449,7 +1128,7 @@ fn testAll() -> Int ~ {
     let noPkgs2: List<PkgRoot> = [];
     isoOpts = CaptureOpts { noPrelude: true, stdRoot: clone(isoRoot), pkgRoots: noPkgs2, catalog: String::new() };
     isoCap = blockOn(captureFileEntry(isoOpts, clone(isoEntryPath)));
-    dIsoRm = removeTree(&isoRoot, 8);
+    dIsoRm = removeTree(&isoParent, 8);
     if !isoCap.ok {
         dcf = closeWorker(f0);
         return fail("captureFileEntry failed for F0 std-isolation test: ".concatString(&isoCap.error));
@@ -467,6 +1146,11 @@ fn testAll() -> Int ~ {
     dcf = closeWorker(f0);
     if !isoRes.ok || isoRes.code != 0 || !isoRes.stdout.contains("stdIsoProbe") {
         return fail("persistent F0 reused stale std.fileDecls for <std> entry request: ".concatString(&isoRes.stderr).concatStr(" / ").concat(&isoRes.stdout));
+    };
+
+    p15bErr = testPhase15b();
+    if size(&p15bErr.bytes) > 0 {
+        return fail(&p15bErr);
     };
 
     return 0;

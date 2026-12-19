@@ -16,13 +16,12 @@ import data::reader::reader { tokenizeMir };
 import data::validator::validator { LimitHints, ValidationOutcome };
 import mir::full::full { FullFunction, FullProgram, fullAt, printFull };
 import mir::full::read { noFull };
-import mir::full::records { envEnd };
 import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
 import mir::full::write { outputFull, writeFull };
 import mir::instances::names { renderCopyType };
 import mir::ownership::mono { ownershipRows, protocolOf };
 import mir::ownership::refwrites { expandRefWrites };
-import mir::reachability::prune { payloadRefs, pruneProgram };
+import mir::reachability::prune { pruneProgram };
 import mir::reader::reader { ghostProgramAt };
 import mir::writer::writer { writeProgramWithGhosts };
 
@@ -40,6 +39,7 @@ import compiler::os {
 import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntry, captureFileEntryWithStd, captureSourceText, captureSourceTextFromSnap, captureSourceTextWithStd, captureStdin, emptyStdSnapshot, quoteWire };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply, parsePackageReplyWithIface };
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
+import compiler::stddeps { StdModIndex, addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimList };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
 import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
 import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, profileBuildEnabled, runtimeImportSource, statusErr, statusOk };
@@ -500,6 +500,8 @@ struct CachedStdUnit {
     pub modu: String,
     pub key: String,
     pub deps: List<String>,
+    pub implOwners: List<String>,
+    pub extraSyms: List<String>,
     pub loaded: Bool,
     pub mirText: String,
     pub mirLines: Int,
@@ -514,7 +516,8 @@ struct StdLibCache {
     pub catalogPut: String,
     pub catalogUse: String,
     pub units: List<CachedStdUnit>,
-    pub byMod: HashMap<String, Int>
+    pub byMod: HashMap<String, Int>,
+    pub modIndex: StdModIndex
 };
 
 struct WorkerCacheState {
@@ -529,7 +532,8 @@ fn emptyStdCache() -> StdLibCache ~ {
         catalogPut: String::new(),
         catalogUse: String::new(),
         units: [],
-        byMod: HashMap::new()
+        byMod: HashMap::new(),
+        modIndex: emptyStdModIndex()
     };
 };
 fn emptyWorkerCache() -> WorkerCacheState ~ {
@@ -538,37 +542,6 @@ fn emptyWorkerCache() -> WorkerCacheState ~ {
 fn stdCacheDisabled() -> Bool ~ {
     ev = getEnvStr("TERSUS_NO_STD_CACHE");
     return ev.ok && (ev.value.eqStr("1") || ev.value.eqStr("true"));
-};
-fn splitCommaList(s: &String) -> List<String> ~ {
-    let out: List<String> = [];
-    n = size(&s.bytes);
-    if n = 0 { return out; };
-    start = 0;
-    i = 0;
-    while i <= n [{ affirm start >= 0; affirm start <= n + 1; affirm i >= start; affirm i <= n + 1; }] ~ {
-        atEnd = i = n;
-        isComma = if atEnd { false } else { toInt(get(&s.bytes, i)) = 44 };
-        if atEnd || isComma {
-            if i > start { out.push(strSlice(s, start, i)); };
-            start = i + 1;
-        };
-        i = i + 1;
-    };
-    return out;
-};
-fn joinCommaList(xs: &List<String>) -> String ~ {
-    total = 0;
-    for i in 0..size(xs) {
-        if i > 0 { total = total + 1; };
-        total = total + size(&get(xs, i).bytes);
-    };
-    if total < 0 { total = 0; };
-    out = String { bytes: List::withCapacity(total) };
-    for i in 0..size(xs) {
-        if i > 0 { d0 = out.pushByte(toByte(44)); };
-        d1 = out.pushStr(get(xs, i));
-    };
-    return out;
 };
 fn splitTabFields(s: &String) -> List<String> ~ {
     let out: List<String> = [];
@@ -619,6 +592,8 @@ async fn ensureStdUnitLoaded(sc0: StdLibCache, idx: Int) -> LoadedUnitResult ~ {
             modu: cur.modu,
             key: cur.key,
             deps: cur.deps,
+            implOwners: cur.implOwners,
+            extraSyms: cur.extraSyms,
             loaded: true,
             mirText: rd.value,
             mirLines: lc,
@@ -628,21 +603,27 @@ async fn ensureStdUnitLoaded(sc0: StdLibCache, idx: Int) -> LoadedUnitResult ~ {
     return LoadedUnitResult { ok: true, sc: sc };
 };
 fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: String, manText: &String) -> StdLibCache ~ {
+    modIndex = emptyStdModIndex();
     manLines = splitLines(manText);
     let units: List<CachedStdUnit> = List::withCapacity(size(&manLines));
     let byMod: HashMap<String, Int> = HashMap::withCapacity(size(&manLines));
     for ml in &manLines {
         if size(&ml.bytes) > 0 {
             fields = splitTabFields(ml);
-            if size(&fields) < 2 { return emptyStdCache(); };
+            if size(&fields) < 5 { return emptyStdCache(); };
             modu = get(&fields, 0).clone();
             key = get(&fields, 1).clone();
-            let deps: List<String> = if size(&fields) >= 3 { splitCommaList(get(&fields, 2)) } else { [] };
+            deps = splitDelimList(get(&fields, 2), 44);
+            implOwners = splitDelimList(get(&fields, 3), manifestListSepByte());
+            extraSyms = splitDelimList(get(&fields, 4), manifestListSepByte());
+            dIdx = addStdUnitToIndex(&mut modIndex, &modu, &implOwners, &extraSyms);
             byMod.insert(modu.clone(), size(&units));
             units.push(CachedStdUnit {
                 modu: modu,
                 key: key,
                 deps: deps,
+                implOwners: implOwners,
+                extraSyms: extraSyms,
                 loaded: false,
                 mirText: String::new(),
                 mirLines: 0,
@@ -658,7 +639,8 @@ fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: 
         catalogPut: catPut,
         catalogUse: catUse,
         units: units,
-        byMod: byMod
+        byMod: byMod,
+        modIndex: modIndex
     };
 };
 
@@ -682,10 +664,11 @@ struct BuiltStdCacheData {
     pub mirPaths: List<String>,
     pub mirBodies: List<String>,
     pub units: List<CachedStdUnit>,
-    pub byMod: HashMap<String, Int>
+    pub byMod: HashMap<String, Int>,
+    pub modIndex: StdModIndex
 };
 fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>, mirDir: &String) -> BuiltStdCacheData ~ {
-    bad = BuiltStdCacheData { ok: false, catPut: String::new(), catUse: String::new(), manifest: String::new(), mirPaths: [], mirBodies: [], units: [], byMod: HashMap::new() };
+    bad = BuiltStdCacheData { ok: false, catPut: String::new(), catUse: String::new(), manifest: String::new(), mirPaths: [], mirBodies: [], units: [], byMod: HashMap::new(), modIndex: emptyStdModIndex() };
     nStd = size(stdUnits);
     putStr = String { bytes: List::withCapacity(65536) };
     useStr = String { bytes: List::withCapacity(4096) };
@@ -700,12 +683,15 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
     let mirBodies: List<String> = List::withCapacity(nStd);
     let units: List<CachedStdUnit> = List::withCapacity(nStd);
     let byMod: HashMap<String, Int> = HashMap::withCapacity(nStd);
+    modIndex = emptyStdModIndex();
     for idx in 0..nStd {
         if idx < size(stdUnits) && idx < size(finMirs) {
             u = get(stdUnits, idx);
             finMir = get(finMirs, idx);
             fp = parseFullText(finMir);
             if !fp.ok { return bad; };
+            rev = extractStdUnitReverseDeps(&u.sub, &fp.program);
+            dIdx = addStdUnitToIndex(&mut modIndex, &u.sub, &rev.implOwners, &rev.extraSyms);
             ifTotal = 0;
             for il in &u.ifaceLines { ifTotal = ifTotal + size(&il.bytes) + 1; };
             if ifTotal < 0 { ifTotal = 0; };
@@ -733,18 +719,28 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
             mirFileName = u.sub.clone().concatStr(".mir");
             mirPaths.push(joinPath(mirDir, &mirFileName));
             mirBodies.push(finMir.clone());
-            depCsv = joinCommaList(&u.loweringStd);
+            comma = String::fromStr(",");
+            depCsv = joinDelimList(&u.loweringStd, &comma);
+            listSep = manifestListSep();
+            ownerField = joinDelimList(&rev.implOwners, &listSep);
+            symField = joinDelimList(&rev.extraSyms, &listSep);
             dM0 = manifest.pushStr(&u.sub);
             dM1 = manifest.pushByte(toByte(9));
             dM2 = manifest.pushStr(&key);
             dM3 = manifest.pushByte(toByte(9));
             dM4 = manifest.pushStr(&depCsv);
-            dM5 = manifest.pushByte(toByte(10));
+            dM5 = manifest.pushByte(toByte(9));
+            dM6 = manifest.pushStr(&ownerField);
+            dM7 = manifest.pushByte(toByte(9));
+            dM8 = manifest.pushStr(&symField);
+            dM9 = manifest.pushByte(toByte(10));
             byMod.insert(u.sub.clone(), size(&units));
             units.push(CachedStdUnit {
                 modu: u.sub.clone(),
                 key: key,
                 deps: clone(u.loweringStd),
+                implOwners: rev.implOwners,
+                extraSyms: rev.extraSyms,
                 loaded: true,
                 mirText: finMir.clone(),
                 mirLines: countNewlines(finMir),
@@ -760,7 +756,8 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
         mirPaths: mirPaths,
         mirBodies: mirBodies,
         units: units,
-        byMod: byMod
+        byMod: byMod,
+        modIndex: modIndex
     };
 };
 fn filterStdUnitsWithIface(parsedUnits: &List<ElaboratedUnit>) -> List<ElaboratedUnit> ~ {
@@ -848,7 +845,8 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
         catalogPut: built.catPut,
         catalogUse: built.catUse,
         units: built.units,
-        byMod: built.byMod
+        byMod: built.byMod,
+        modIndex: built.modIndex
     };
 };
 
@@ -890,85 +888,6 @@ async fn prewarmStdCache(tc: Toolchain, toolBin: String) -> Int ~ {
     dBuilt = await buildStdCacheOnDisk(tc, stdAbs, cacheDir, clone(fW), clone(eW));
     d1 = closeWorker(fW);
     d2 = closeWorker(eW);
-    return 0;
-};
-fn scanTokenTextStdMods(text: &String, stdMods: &HashSet<String>, out: &mut HashSet<String>) -> Int ~ {
-    n = size(&text.bytes);
-    if n < 3 { return 0; };
-    if text.eqStr("f32") || text.eqStr("f64") || text.eqStr("rawf32") || text.eqStr("rawf64")
-        || text.contains("F32") || text.contains("F64") {
-        if hashSetContainsStr(stdMods, "float") { out.insert(String::fromStr("float")); };
-    };
-    if n < 6 { return 0; };
-    if text.contains("std$core$types$Slice") || text.contains("std$core$types$MutSlice") {
-        if hashSetContainsStr(stdMods, "slice") { out.insert(String::fromStr("slice")); };
-    };
-    pos = 0;
-    while pos + 5 < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
-        found = text.findStr("std$", pos);
-        if found < 0 || found + 4 >= n { return 0; };
-        start = found + 4;
-        end = start;
-        while end < n && toInt(get(&text.bytes, end)) != 36 [{ affirm end >= start; affirm end <= n; }] shrinks n - end {
-            end = end + 1;
-        };
-        if end < n && end > start {
-            modu = strSlice(text, start, end);
-            if HashSet::contains(stdMods, &modu) { out.insert(modu); };
-        };
-        if end >= n { return 0; };
-        pos = end + 1;
-    };
-    return 0;
-};
-fn scanRowStdMods(row: &List<Token>, stdMods: &HashSet<String>, out: &mut HashSet<String>) -> Int ~ {
-    for tok in row {
-        d = scanTokenTextStdMods(&tok.text, stdMods, out);
-    };
-    return 0;
-};
-fn scanFnStdMods(p: &FullProgram, fun: &FullFunction, stdMods: &HashSet<String>, out: &mut HashSet<String>) -> Int ~ {
-    d1 = scanRowStdMods(&fun.header, stdMods, out);
-    d2 = scanRowStdMods(&fun.spec, stdMods, out);
-    for r in payloadRefs(&p.arena, integerAt(&fun.spec, 2).unwrapOr(0), false) { d0 = scanTokenTextStdMods(&r, stdMods, out); };
-    for r in payloadRefs(&p.arena, integerAt(&fun.spec, 4).unwrapOr(0), false) { d0 = scanTokenTextStdMods(&r, stdMods, out); };
-    for l in &fun.locals { d3 = scanRowStdMods(&l.tokens, stdMods, out); };
-    for lp in &fun.loops {
-        d4 = scanRowStdMods(&lp.tokens, stdMods, out);
-        for r in payloadRefs(&p.arena, integerAt(&lp.tokens, 5).unwrapOr(0), false) { d0 = scanTokenTextStdMods(&r, stdMods, out); };
-    };
-    for b in &fun.blocks {
-        for row in &b.lines {
-            d5 = scanRowStdMods(row, stdMods, out);
-            if wordIs(row, 0, "ghost") && (wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof")) {
-                for r in payloadRefs(&p.arena, integerAt(row, envEnd(row, 2)).unwrapOr(0), true) {
-                    d0 = scanTokenTextStdMods(&r, stdMods, out);
-                };
-            };
-        };
-    };
-    return 0;
-};
-fn scanProgramStdMods(p: &FullProgram, stdMods: &HashSet<String>, out: &mut HashSet<String>) -> Int ~ {
-    d0 = scanFnStdMods(p, &p.entry, stdMods, out);
-    for f in &p.functions { d1 = scanFnStdMods(p, f, stdMods, out); };
-    for r in &p.types {
-        if !r.name.startsWith("std$") { d2 = scanRowStdMods(&r.tokens, stdMods, out); };
-    };
-    for r in &p.invariants {
-        if !r.name.startsWith("std$") {
-            d3 = scanRowStdMods(&r.tokens, stdMods, out);
-            for pr in payloadRefs(&p.arena, integerAt(&r.tokens, 2).unwrapOr(0), false) {
-                d4 = scanTokenTextStdMods(&pr, stdMods, out);
-            };
-        };
-    };
-    for r in &p.bounded {
-        if !r.name.startsWith("std$") && !r.name.startsWith("<std$") { d5 = scanRowStdMods(&r.tokens, stdMods, out); };
-    };
-    for r in &p.instances {
-        d6 = scanRowStdMods(&r.tokens, stdMods, out);
-    };
     return 0;
 };
 fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, targetPath: &String) -> String ~ {
@@ -1059,16 +978,11 @@ fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<Str
 fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>, userUnits: &List<LinkUnit>, libUnits: &List<LinkUnit>) -> HashSet<String> ~ {
     neededStd = needed0;
     if hashSetContainsStr(&neededStd, "prelude") {
-        let stdMods: HashSet<String> = HashSet::withCapacity(size(&sc.units));
-        for ui in 0..size(&sc.units) {
-            m = get(&sc.units, ui).modu.clone();
-            if !m.eqStr("prelude") { stdMods.insert(m); };
-        };
         let trimmed: HashSet<String> = HashSet::new();
         trimmed.insert(String::fromStr("core"));
-        if hashSetContainsStr(&stdMods, "word") { trimmed.insert(String::fromStr("word")); };
-        for u in userUnits { d = scanProgramStdMods(&u.program, &stdMods, &mut trimmed); };
-        for u in libUnits { d = scanProgramStdMods(&u.program, &stdMods, &mut trimmed); };
+        if hashSetContainsStr(&sc.modIndex.stdMods, "word") { trimmed.insert(String::fromStr("word")); };
+        for u in userUnits { d = collectProgramStdMods(&u.program, &sc.modIndex, &mut trimmed); };
+        for u in libUnits { d = collectProgramStdMods(&u.program, &sc.modIndex, &mut trimmed); };
         neededStd = trimmed;
     };
     changed = true;
