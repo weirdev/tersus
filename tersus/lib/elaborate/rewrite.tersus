@@ -1687,6 +1687,72 @@ fn modulePrefix(key: &String) -> String ~ {
     return catStrings(catStrings(catStrings(&pkg, "$"), &modu), "$");
 };
 
+// Left-to-right preorder orphan check per ASSOC_TYPES_CONSTS.md §8.3:
+// returns 0 = foreign concrete, 1 = local type reached first (allowed), 2 = uncovered type param reached first (blocked).
+fn orphanScanType(ty: &Type, declared: &List<String>, prefix: &String) -> Int ~ {
+    v = clone(*ty);
+    if v is Type::TParam { return 2; };
+    if v is Type::TNamed {
+        tn = v as Type::TNamed;
+        base = baseNameOf(&tn.base);
+        if indexIn(declared, &base) >= 0 || nameInModule(prefix, &base) { return 1; };
+        for a in &tn.args {
+            if a is GenericArg::TypeArg {
+                r = orphanScanType(&(a as GenericArg::TypeArg).ty, declared, prefix);
+                if r != 0 { return r; };
+            };
+        };
+        return 0;
+    };
+    if v is Type::TTuple {
+        for e in &(v as Type::TTuple).elems {
+            r = orphanScanType(&e, declared, prefix);
+            if r != 0 { return r; };
+        };
+        return 0;
+    };
+    if v is Type::TArray { u = Box::unbox((v as Type::TArray).elem); return orphanScanType(&u, declared, prefix); };
+    if v is Type::TRef { u = Box::unbox((v as Type::TRef).inner); return orphanScanType(&u, declared, prefix); };
+    if v is Type::TMutRef { u = Box::unbox((v as Type::TMutRef).inner); return orphanScanType(&u, declared, prefix); };
+    if v is Type::TAddr { u = Box::unbox((v as Type::TAddr).inner); return orphanScanType(&u, declared, prefix); };
+    if v is Type::TBlock { u = Box::unbox((v as Type::TBlock).inner); return orphanScanType(&u, declared, prefix); };
+    if v is Type::TUninit { u = Box::unbox((v as Type::TUninit).inner); return orphanScanType(&u, declared, prefix); };
+    if v is Type::TForall { u = Box::unbox((v as Type::TForall).body); return orphanScanType(&u, declared, prefix); };
+    if v is Type::TFn {
+        tf = v as Type::TFn;
+        for a in &tf.args { r = orphanScanType(&a, declared, prefix); if r != 0 { return r; }; };
+        u = Box::unbox(tf.ret);
+        return orphanScanType(&u, declared, prefix);
+    };
+    if v is Type::TFnContract {
+        tfc = v as Type::TFnContract;
+        for a in &tfc.args { r = orphanScanType(&a, declared, prefix); if r != 0 { return r; }; };
+        u = Box::unbox(tfc.ret);
+        return orphanScanType(&u, declared, prefix);
+    };
+    if v is Type::TBoxedClosure { u = Box::unbox((v as Type::TBoxedClosure).signature); return orphanScanType(&u, declared, prefix); };
+    if v is Type::TProj {
+        tp = v as Type::TProj;
+        us = Box::unbox(tp.selfTy);
+        r = orphanScanType(&us, declared, prefix);
+        if r = 2 { return 2; };
+        for a in &tp.traitArgs {
+            if a is GenericArg::TypeArg {
+                ra = orphanScanType(&(a as GenericArg::TypeArg).ty, declared, prefix);
+                if ra = 2 { return 2; };
+            };
+        };
+        for a in &tp.assocArgs {
+            if a is GenericArg::TypeArg {
+                ra = orphanScanType(&(a as GenericArg::TypeArg).ty, declared, prefix);
+                if ra = 2 { return 2; };
+            };
+        };
+        return 0;
+    };
+    return 0;
+};
+
 fn orphanImpl(nodes: &List<AstNode>, ids: &List<Int>, key: &String) -> String ~ {
     declared = declaredTypeNames(nodes, ids);
     prefix = modulePrefix(key);
@@ -1702,6 +1768,29 @@ fn orphanImpl(nodes: &List<AstNode>, ids: &List<Int>, key: &String) -> String ~ 
                 typeName = nameText(nodes, a.n);
                 base = baseNameOf(&typeName);
                 ours = indexIn(&declared, &traitName) >= 0 || indexIn(&declared, &base) >= 0 || nameInModule(&prefix, &traitName) || nameInModule(&prefix, &base);
+                if !ours && a.ty >= 0 && a.args >= 0 {
+                    selfNode = nodeIn(nodes, a.ty);
+                    selfScan = if selfNode is AstNode::Type { orphanScanType(&(selfNode as AstNode::Type).value, &declared, &prefix) } else { 0 };
+                    if selfScan = 1 {
+                        ours = true;
+                    } else if selfScan = 0 {
+                        blocked = false;
+                        for argId in listItems(nodes, a.args) {
+                            if !ours && !blocked {
+                                rawArg = nodeIn(nodes, argId);
+                                if rawArg is AstNode::Arg && (rawArg as AstNode::Arg).value is AstArg::ArgType {
+                                    tid = ((rawArg as AstNode::Arg).value as AstArg::ArgType).t;
+                                    an = nodeIn(nodes, tid);
+                                    if an is AstNode::Type {
+                                        r = orphanScanType(&(an as AstNode::Type).value, &declared, &prefix);
+                                        if r = 1 { ours = true; }
+                                        else if r = 2 { blocked = true; };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
                 if !ours {
                     return catStrings(catStrings(catStrings(catStrings(catStrings("in module ", key), ": orphan impl: impl "), &traitName), catStrings(" for ", &typeName)), " defines neither a trait nor a type of this module; an impl must live in the module of its trait or of its type");
                 };

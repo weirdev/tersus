@@ -1436,6 +1436,13 @@ fn projTraitName(st: &St, t: Int) -> String ~ {
     return "";
 };
 
+fn renderArgText(st: &St, a: Int) -> String ~ {
+    if isSize(st, a) { return renderSize(st, a); };
+    if isRegion(st, a) { return regionText(st, a, true); };
+    if isLifetime(st, a) { return lifetimeText(st, a, true); };
+    return render(st, a);
+};
+
 fn projCanonicalInner(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
@@ -1443,12 +1450,32 @@ fn projCanonicalInner(st: &St, t: Int) -> String ~ {
     if x.kind = 18 && size(&x.args) > 0 {
         sText = projCanonicalInner(st, get(&x.args, 0));
         tr = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { "" };
-        if size(tr.bytes) > 0 {
-            return catStrings(catStrings(catStrings(catStrings(catStrings("<", sText), " as "), tr), ">::"), clone(x.name));
+        nTr = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
+        if nTr < 0 { nTr = 0; };
+        if nTr > 0 && 1 + nTr <= size(&x.args) && indexOfByteIn(&tr, 60) < 0 {
+            tParts = [];
+            for ti in 0..nTr {
+                tIdx = 1 + ti;
+                if tIdx >= 0 && tIdx < size(&x.args) { tParts.push(renderArgText(st, get(&x.args, tIdx))); };
+            };
+            tr = catStrings(catStrings(tr, "<"), catStrings(joinWith(&tParts, ", "), ">"));
         };
-        return catStrings(catStrings(sText, "::"), clone(x.name));
+        baseS = if size(tr.bytes) > 0 {
+            catStrings(catStrings(catStrings(catStrings(catStrings("<", sText), " as "), tr), ">::"), clone(x.name))
+        } else {
+            catStrings(catStrings(sText, "::"), clone(x.name))
+        };
+        startA = 1 + nTr;
+        if startA >= 0 && startA < size(&x.args) {
+            aParts = [];
+            for ai in startA..size(&x.args) {
+                if ai >= 0 && ai < size(&x.args) { aParts.push(renderArgText(st, get(&x.args, ai))); };
+            };
+            return catStrings(catStrings(baseS, "<"), catStrings(joinWith(&aParts, ", "), ">"));
+        };
+        return baseS;
     };
-    return render(st, r);
+    return renderArgText(st, r);
 };
 
 fn projOwnerKey(st: &St, t: Int) -> String ~ {
@@ -1597,7 +1624,9 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ 
     if size(st.currentImplTrait.bytes) > 0 && sx.kind != 12 {
         h = headOwnerOfTy(st, sr);
         if h = st.currentImplOwner || (sx.kind = 4 && sx.name = "Self") {
-            found = findConstTraitInSuper(st, &st.currentImplTrait, cname, 16);
+            baseCur = baseNameOf(&st.currentImplTrait);
+            if traitDeclaresConst(st, &baseCur, cname, 1) { return clone(st.currentImplTrait); };
+            found = findConstTraitInSuper(st, &baseCur, cname, 16);
             if size(found.bytes) > 0 { return found; };
         };
     };
@@ -1681,11 +1710,26 @@ fn normalizeSize(st: St, s: Int) -> St ~ {
             if size(&specs) = 0 { specs = [clone(trName)]; };
             st = rSystem(st);
             sysReg = st.ty;
+            st = lScoped(st);
+            scopedLt = st.ty;
+            nSTrait = if size(&x.args) > 1 { size(&x.args) - 1 } else { 0 };
             for spec in &specs {
                 ics = HashMap::lookup(&st.implAssocConsts, (clone(spec), clone(ownerHead)), []);
                 for ic in &ics {
                     if ic.name = cname {
-                        m = matchTyPat(&st, ic.selfPatTy, selfN, [], [], sysReg);
+                        m = matchTyPat(&st, ic.selfPatTy, selfN, [], [], sysReg, scopedLt);
+                        if m.ok && nSTrait > 0 {
+                            iaRec = HashMap::lookup(&st.implArgs, (clone(spec), clone(ownerHead)), ImplArgs { ty: 0 - 1, args: [], tyNode: 0 - 1, argsNode: 0 - 1 });
+                            if size(&iaRec.args) != nSTrait {
+                                m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                            } else {
+                                ti = 0;
+                                while m.ok && ti < nSTrait && ti + 1 < size(&x.args) [{ affirm ti >= 0; }] ~ {
+                                    m = matchTyPat(&st, get(&iaRec.args, ti), get(&x.args, ti + 1), m.names, m.vals, sysReg, scopedLt);
+                                    ti = ti + 1;
+                                };
+                            };
+                        };
                         if m.ok {
                             if ic.hasInt && ic.intVal >= 0 { return sizeConst(st, ic.intVal); };
                             if ic.symSize >= 0 { return normalizeSize(st, ic.symSize); };
@@ -1749,25 +1793,44 @@ fn findAssocTraitInSuper(st: &St, trName: &String, assoc: &String, depth: Int) -
 struct PatMatchOut { pub ok: Bool, pub names: List<String>, pub vals: List<Int> };
 impl Clone for PatMatchOut { };
 
-fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<Int>, sysReg: Int) -> PatMatchOut ~ {
+fn patBindKey(kind: Int, name: &String) -> String ~ {
+    if kind = 22 { return catStrings("$s$", clone(name)); };
+    if kind = 31 { return catStrings("$r$", clone(name)); };
+    if kind = 42 { return catStrings("$l$", clone(name)); };
+    return clone(name);
+};
+
+fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<Int>, sysReg: Int, scopedLt: Int) -> PatMatchOut ~ {
     p = resolve(st, pat);
     a = resolve(st, actual);
     px = tyAt(st, p);
     ax = tyAt(st, a);
-    if px.kind = 12 || px.kind = 22 || px.kind = 31 {
-        idx = indexIn(&names, &px.name);
+    if px.kind = 12 || px.kind = 22 || px.kind = 31 || px.kind = 42 {
+        bkey = patBindKey(px.kind, &px.name);
+        idx = indexIn(&names, &bkey);
         if idx >= 0 && idx < size(&vals) {
             return PatMatchOut { ok: sameTy(st, get(&vals, idx), a), names: names, vals: vals };
         };
-        names.push(clone(px.name));
+        names.push(bkey);
         vals.push(a);
         return PatMatchOut { ok: true, names: names, vals: vals };
     };
+    if (px.kind = 30 && ax.kind = 33) || (px.kind = 33 && ax.kind = 30) {
+        return PatMatchOut { ok: true, names: names, vals: vals };
+    };
     if px.kind != ax.kind { return PatMatchOut { ok: false, names: names, vals: vals }; };
-    if px.kind <= 2 { return PatMatchOut { ok: true, names: names, vals: vals }; };
-    if px.kind = 3 { return PatMatchOut { ok: px.n = ax.n && px.flag = ax.flag, names: names, vals: vals }; };
-    if px.kind = 20 { return PatMatchOut { ok: px.n = ax.n, names: names, vals: vals }; };
-    if px.kind = 30 { return PatMatchOut { ok: true, names: names, vals: vals }; };
+    if px.kind <= 2 || px.kind = 30 || px.kind = 40 || px.kind = 41 {
+        return PatMatchOut { ok: true, names: names, vals: vals };
+    };
+    if px.kind = 10 {
+        np10 = size(&px.args); na10 = size(&ax.args);
+        if np10 = 0 || na10 = 0 { return PatMatchOut { ok: np10 = na10, names: names, vals: vals }; };
+        m0 = matchTyPat(st, get(&px.args, 0), get(&ax.args, 0), names, vals, sysReg, scopedLt);
+        if !m0.ok { return m0; };
+        pLt = if np10 >= 2 { get(&px.args, 1) } else { scopedLt };
+        aLt = if na10 >= 2 { get(&ax.args, 1) } else { scopedLt };
+        return matchTyPat(st, pLt, aLt, m0.names, m0.vals, sysReg, scopedLt);
+    };
     if px.kind = 4 {
         if px.name != ax.name { return PatMatchOut { ok: false, names: names, vals: vals }; };
         np = size(&px.args); na = size(&ax.args);
@@ -1785,22 +1848,21 @@ fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<In
         common = if np < na { np } else { na };
         curN = names; curV = vals;
         for i in 0..common {
-            m = matchTyPat(st, get(&px.args, i), get(&ax.args, i), curN, curV, sysReg);
+            m = matchTyPat(st, get(&px.args, i), get(&ax.args, i), curN, curV, sysReg, scopedLt);
             if !m.ok { return m; };
             curN = m.names; curV = m.vals;
         };
         if np = na + 1 {
-            return matchTyPat(st, get(&px.args, np - 1), sysReg, curN, curV, sysReg);
+            return matchTyPat(st, get(&px.args, np - 1), sysReg, curN, curV, sysReg, scopedLt);
         };
         return PatMatchOut { ok: true, names: curN, vals: curV };
-    } else if px.kind = 5 || px.kind = 18 {
-        if px.name != ax.name || size(&px.args) != size(&ax.args) || px.types != ax.types { return PatMatchOut { ok: false, names: names, vals: vals }; };
-    } else if size(&px.args) != size(&ax.args) {
+    };
+    if px.n != ax.n || px.flag != ax.flag || px.name != ax.name || px.sizes != ax.sizes || px.types != ax.types || size(&px.args) != size(&ax.args) {
         return PatMatchOut { ok: false, names: names, vals: vals };
     };
     i = 0;
     while i < size(&px.args) && i < size(&ax.args) [{ affirm i >= 0; }] ~ {
-        m = matchTyPat(st, get(&px.args, i), get(&ax.args, i), names, vals, sysReg);
+        m = matchTyPat(st, get(&px.args, i), get(&ax.args, i), names, vals, sysReg, scopedLt);
         if !m.ok { return m; };
         names = m.names; vals = m.vals;
         i = i + 1;
@@ -1812,9 +1874,12 @@ fn substAssocTy(st: St, t: Int, names: &List<String>, vals: &List<Int>) -> St ~ 
     if size(names) = 0 { return withTy(st, t); };
     r = resolve(&st, t);
     x = tyAt(&st, r);
-    if x.kind = 12 || x.kind = 22 || x.kind = 31 {
-        idx = indexIn(names, &x.name);
+    if x.kind = 12 || x.kind = 22 || x.kind = 31 || x.kind = 42 {
+        bkey = patBindKey(x.kind, &x.name);
+        idx = indexIn(names, &bkey);
         if idx >= 0 && idx < size(vals) { return withTy(st, get(vals, idx)); };
+        idxRaw = indexIn(names, &x.name);
+        if idxRaw >= 0 && idxRaw < size(vals) { return withTy(st, get(vals, idxRaw)); };
         st.ty = r; return st;
     };
     if size(&x.args) = 0 { return withTy(st, r); };
@@ -1854,7 +1919,9 @@ fn resolveShorthandProjTrait(st: &St, selfTy: Int, assoc: &String) -> String ~ {
     if size(st.currentImplTrait.bytes) > 0 && sx.kind != 12 {
         h = headOwnerOfTy(st, sr);
         if h = st.currentImplOwner || (sx.kind = 4 && sx.name = "Self") {
-            found = findAssocTraitInSuper(st, &st.currentImplTrait, assoc, 16);
+            baseCur = baseNameOf(&st.currentImplTrait);
+            if traitDeclaresAssoc(st, &baseCur, assoc, 1) { return clone(st.currentImplTrait); };
+            found = findAssocTraitInSuper(st, &baseCur, assoc, 16);
             if size(found.bytes) > 0 { return found; };
         };
     };
@@ -1900,6 +1967,15 @@ fn resolveShorthandProjTrait(st: &St, selfTy: Int, assoc: &String) -> String ~ {
         if size(found.bytes) > 0 { return found; };
     };
     return "";
+};
+
+fn parseIntCount(s: &String) -> Int ~ {
+    acc = 0;
+    for i in 0..size(&s.bytes) {
+        b = toInt(get(&s.bytes, i));
+        if b >= 48 && b <= 57 { acc = acc * 10 + (b - 48); } else { return 0; };
+    };
+    return acc;
 };
 
 fn normalizeTy(st: St, t: Int) -> St ~ {
@@ -1964,10 +2040,12 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
         };
         if size(resolvedTr.bytes) > 0 { trName = resolvedTr; };
     };
+    nTrait = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
+    projArgs = clone(newArgs);
     dAt9 = addTyIn(&mut st, Ty { args: newArgs, types: [clone(trName)], ..x });
     projId = st.ty;
-    // Step 2: Pending projection (selfTy contains unresolved TVar)
-    if tyContainsVar(&st, selfN) { return withTy(st, projId); };
+    // Step 2: Pending projection (selfTy or traitArgs contain unresolved TVar/SVar)
+    if tyContainsVar(&st, projId) { return withTy(st, projId); };
     // Step 3: Cycle check
     key = render(&st, projId);
     if indexIn(&stack, &key) >= 0 {
@@ -1981,12 +2059,20 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
         if sameTy(&st, eqL, projId) {
             return normalizeTyGo(st, eq.rhs, nextStack, fuel - 1);
         };
-        // Also match if eq.lhs has empty traitName and same self + assoc
+        // Also match if one side has empty traitName and same self + assoc + args
         elx = tyAt(&st, eqL);
         if elx.kind = 18 && elx.name = assocName && size(&elx.args) > 0 && sameTy(&st, get(&elx.args, 0), selfN) {
             etr = if size(&elx.types) > 0 { clone(get(&elx.types, 0)) } else { "" };
             if size(etr.bytes) = 0 || size(trName.bytes) = 0 || etr = trName {
-                return normalizeTyGo(st, eq.rhs, nextStack, fuel - 1);
+                argsOk = size(&elx.args) = size(&projArgs);
+                if argsOk && size(&elx.args) > 1 {
+                    for ai in 1..size(&elx.args) {
+                        if ai < size(&projArgs) && !sameTy(&st, get(&elx.args, ai), get(&projArgs, ai)) { argsOk = false; };
+                    };
+                };
+                if argsOk {
+                    return normalizeTyGo(st, eq.rhs, nextStack, fuel - 1);
+                };
             };
         };
     };
@@ -1999,15 +2085,30 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
         };
     };
     if size(ownerHead.bytes) > 0 && size(trName.bytes) > 0 {
-        specs = HashMap::lookup(&st.implSpecs, (clone(trName), clone(ownerHead)), []);
+        hasAngle = indexOfByteIn(&trName, 60) >= 0;
+        specs = if hasAngle { [clone(trName)] } else { HashMap::lookup(&st.implSpecs, (clone(trName), clone(ownerHead)), []) };
         if size(&specs) = 0 { specs = [clone(trName)]; };
         st = rSystem(st);
         sysReg = st.ty;
+        st = lScoped(st);
+        scopedLt = st.ty;
         for spec in &specs {
             ias = HashMap::lookup(&st.implAssocTypes, (clone(spec), clone(ownerHead)), []);
             for ia in &ias {
                 if ia.name = assocName {
-                    m = matchTyPat(&st, ia.selfPatTy, selfN, [], [], sysReg);
+                    m = matchTyPat(&st, ia.selfPatTy, selfN, [], [], sysReg, scopedLt);
+                    if m.ok && nTrait > 0 && !hasAngle {
+                        iaRec = HashMap::lookup(&st.implArgs, (clone(spec), clone(ownerHead)), ImplArgs { ty: 0 - 1, args: [], tyNode: 0 - 1, argsNode: 0 - 1 });
+                        if size(&iaRec.args) != nTrait {
+                            m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
+                        } else {
+                            ti = 0;
+                            while m.ok && ti < nTrait && ti + 1 < size(&projArgs) [{ affirm ti >= 0; }] ~ {
+                                m = matchTyPat(&st, get(&iaRec.args, ti), get(&projArgs, ti + 1), m.names, m.vals, sysReg, scopedLt);
+                                ti = ti + 1;
+                            };
+                        };
+                    };
                     if m.ok {
                         st = substAssocTy(st, ia.rhsTy, &m.names, &m.vals);
                         return normalizeTyGo(st, st.ty, nextStack, fuel - 1);
@@ -2593,8 +2694,30 @@ fn render(st: &St, t: Int) -> String ~ {
     if k = 18 {
         stText = if size(x.args) > 0 { render(st, nth(&x.args, 0)) } else { "?" };
         trText = if size(x.types) > 0 { clone(get(&x.types, 0)) } else { "" };
-        if size(trText.bytes) = 0 { return catStrings(catStrings(stText, "::"), clone(x.name)); };
-        return catStrings(catStrings(catStrings(catStrings("<", stText), " as "), trText), catStrings(">::", clone(x.name)));
+        nTrR = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
+        if nTrR < 0 { nTrR = 0; };
+        if nTrR > 0 && 1 + nTrR <= size(&x.args) && indexOfByteIn(&trText, 60) < 0 {
+            tpR = [];
+            for ti in 0..nTrR {
+                tIdx = 1 + ti;
+                if tIdx >= 0 && tIdx < size(&x.args) { tpR.push(renderArgText(st, get(&x.args, tIdx))); };
+            };
+            trText = catStrings(catStrings(trText, "<"), catStrings(joinWith(&tpR, ", "), ">"));
+        };
+        baseR = if size(trText.bytes) = 0 {
+            catStrings(catStrings(stText, "::"), clone(x.name))
+        } else {
+            catStrings(catStrings(catStrings(catStrings("<", stText), " as "), trText), catStrings(">::", clone(x.name)))
+        };
+        startA = 1 + nTrR;
+        if startA >= 0 && startA < size(&x.args) {
+            apR = [];
+            for ai in startA..size(&x.args) {
+                if ai >= 0 && ai < size(&x.args) { apR.push(renderArgText(st, get(&x.args, ai))); };
+            };
+            return catStrings(catStrings(baseR, "<"), catStrings(joinWith(&apR, ", "), ">"));
+        };
+        return baseR;
     };
     if k = 12 {
         if isPackTypeName(&x.name) && size(st.pack.bytes) > 0 {
