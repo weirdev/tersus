@@ -365,7 +365,7 @@ fn specAtomToTokens<'a>(atom: &Str<'a>, depth: Int) -> List<Token> ~ {
     if s.same("Byte") { return [word(String::fromStr("byte"))]; };
     if s.same("Bool") { return [word(String::fromStr("bool"))]; };
     if s.same("Addr") { return [word(String::fromStr("addr"))]; };
-    if s.same("i8") || s.same("i16") || s.same("i32") || s.same("i128") || s.same("isize") || s.same("u16") || s.same("u32") || s.same("u64") || s.same("u128") || s.same("usize") { return [word(s.toString())]; };
+    if s.same("i8") || s.same("i16") || s.same("i32") || s.same("i128") || s.same("isize") || s.same("u16") || s.same("u32") || s.same("u64") || s.same("u128") || s.same("usize") || s.same("f32") || s.same("f64") || s.same("rawf32") || s.same("rawf64") { return [word(s.toString())]; };
     if n > 5 && s.startsWith("&mut ") {
         sub = s.sub(5, n);
         inner = specAtomToTokens(&sub, depth - 1);
@@ -502,12 +502,16 @@ fn renderSpecType(ty: &List<Token>) -> String ~ {
     if wordIs(ty, 0, "int") { return String::fromStr("Int"); };
     if wordIs(ty, 0, "byte") { return String::fromStr("Byte"); };
     if wordIs(ty, 0, "bool") { return String::fromStr("Bool"); };
-    if wordIs(ty, 0, "ref") {
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "sref") {
         inner = sliceTokens(ty, 1, size(ty));
         sub = renderSpecType(&inner);
         out = String { bytes: List::withCapacity(size(&sub.bytes) + 1) };
         d0 = out.pushByte(toByte(38)); d1 = out.pushStr(&sub);
         return out;
+    };
+    if wordIs(ty, 0, "lref") && size(ty) >= 2 {
+        inner = sliceTokens(ty, 2, size(ty));
+        return "&".concatString(renderSpecType(&inner));
     };
     if wordIs(ty, 0, "mutref") {
         inner = sliceTokens(ty, 1, size(ty));
@@ -548,50 +552,61 @@ fn renderSpecType(ty: &List<Token>) -> String ~ {
     if wordIs(ty, 0, "named") { return instanceNameAt(ty, 0); };
     return renderCopyType(ty);
 };
-fn specAtomMatches<'a, 'b>(pat: &Str<'a>, conc: &Str<'b>) -> Bool ~ {
-    if pat.same(conc) { return true; };
+struct SpecBind { pub name: String, pub val: String };
+impl Clone for SpecBind { };
+fn specAtomMatchBinds<'a, 'b>(pat: &Str<'a>, conc: &Str<'b>, binds: List<SpecBind>) -> (Bool, List<SpecBind>) ~ {
     pn = pat.bytes.len;
     cn = conc.bytes.len;
-    if pn > 1 && pat.get(0) = toByte(39) { return true; };
+    if pn > 1 && pat.get(0) = toByte(39) {
+        pname = pat.sub(1, pn);
+        for bi in 0..size(&binds) {
+            b = &get(binds, bi);
+            if pname.sameString(&(*b).name) { return (conc.sameString(&(*b).val), binds); };
+        };
+        binds.push(SpecBind { name: pname.toString(), val: conc.toString() });
+        return (true, binds);
+    };
+    if pat.same(conc) { return (true, binds); };
     if pn > 5 && pat.startsWith("&mut ") {
         if cn > 5 && conc.startsWith("&mut ") {
             pi = pat.sub(5, pn);
             ci = conc.sub(5, cn);
-            return specAtomMatches(&pi, &ci);
+            return specAtomMatchBinds(&pi, &ci, binds);
         };
-        return false;
+        return (false, binds);
     };
     if pn > 1 && pat.get(0) = toByte(38) {
         if cn > 1 && conc.get(0) = toByte(38) && !(cn > 5 && conc.startsWith("&mut ")) {
             pi = pat.sub(1, pn);
             ci = conc.sub(1, cn);
-            return specAtomMatches(&pi, &ci);
+            return specAtomMatchBinds(&pi, &ci, binds);
         };
-        return false;
+        return (false, binds);
     };
     if pn >= 2 && cn >= 2 && pat.get(0) = toByte(40) && pat.get(pn - 1) = toByte(41) && conc.get(0) = toByte(40) && conc.get(cn - 1) = toByte(41) {
         pInner = pat.sub(1, pn - 1);
         cInner = conc.sub(1, cn - 1);
         pSpans = splitAngleCommaSpans(&pInner);
         cSpans = splitAngleCommaSpans(&cInner);
-        if size(&pSpans) != size(&cSpans) { return false; };
+        if size(&pSpans) != size(&cSpans) { return (false, binds); };
         np = size(&pSpans) / 2;
         for i in 0..np {
             pp = subSpan(&pInner, &pSpans, i);
             cp = subSpan(&cInner, &cSpans, i);
-            if !specAtomMatches(&pp, &cp) { return false; };
+            (okP, binds) = specAtomMatchBinds(&pp, &cp, binds);
+            if !okP { return (false, binds); };
         };
-        return true;
+        return (true, binds);
     };
     plt = pat.find(toByte(60), 0);
     clt = conc.find(toByte(60), 0);
-    if plt >= pn && clt >= cn { return false; };
+    if plt >= pn && clt >= cn { return (false, binds); };
     pBase = if plt < pn { pat.sub(0, plt) } else { pat.sub(0, pn) };
     cBase = if clt < cn { conc.sub(0, clt) } else { conc.sub(0, cn) };
-    if !pBase.same(&cBase) { return false; };
+    if !pBase.same(&cBase) { return (false, binds); };
     let pIdx: List<Int> = [];
     pInner = if plt < pn {
-        if plt + 1 > pn - 1 || pat.get(pn - 1) != toByte(62) { return false; };
+        if plt + 1 > pn - 1 || pat.get(pn - 1) != toByte(62) { return (false, binds); };
         pat.sub(plt + 1, pn - 1)
     } else { pat.sub(0, 0) };
     pSpans = if plt < pn { splitAngleCommaSpans(&pInner) } else { [] };
@@ -602,7 +617,7 @@ fn specAtomMatches<'a, 'b>(pat: &Str<'a>, conc: &Str<'b>) -> Bool ~ {
     };
     let cIdx: List<Int> = [];
     cInner = if clt < cn {
-        if clt + 1 > cn - 1 || conc.get(cn - 1) != toByte(62) { return false; };
+        if clt + 1 > cn - 1 || conc.get(cn - 1) != toByte(62) { return (false, binds); };
         conc.sub(clt + 1, cn - 1)
     } else { conc.sub(0, 0) };
     cSpans = if clt < cn { splitAngleCommaSpans(&cInner) } else { [] };
@@ -611,13 +626,18 @@ fn specAtomMatches<'a, 'b>(pat: &Str<'a>, conc: &Str<'b>) -> Bool ~ {
         cp = subSpan(&cInner, &cSpans, i);
         if !isLifetimeSpecAtomStr(&cp) { cIdx.push(i); };
     };
-    if size(&pIdx) != size(&cIdx) { return false; };
+    if size(&pIdx) != size(&cIdx) { return (false, binds); };
     for i in 0..size(&pIdx) {
         pp = subSpan(&pInner, &pSpans, get(&pIdx, i));
         cp = subSpan(&cInner, &cSpans, get(&cIdx, i));
-        if !specAtomMatches(&pp, &cp) { return false; };
+        (okP, binds) = specAtomMatchBinds(&pp, &cp, binds);
+        if !okP { return (false, binds); };
     };
-    return true;
+    return (true, binds);
+};
+fn specAtomMatches<'a, 'b>(pat: &Str<'a>, conc: &Str<'b>) -> Bool ~ {
+    (ok, unusedBinds) = specAtomMatchBinds(pat, conc, []);
+    return ok;
 };
 fn isLifetimeSpecAtomStr<'a>(s: &Str<'a>) -> Bool ~ {
     n = s.bytes.len;
@@ -716,6 +736,194 @@ fn sameModuleHelper(traitName: &String, fnName: &String) -> String ~ {
     return prefix.concat(fnName);
 };
 
+fn localName(fun: &FullFunction, id: &String) -> String ~ {
+    iv = id.asStr();
+    for li in 0..size(&fun.locals) {
+        loc = &get(fun.locals, li);
+        if textStrAt(&(*loc).tokens, 1).same(&iv) {
+            if wordIs(&(*loc).tokens, 3, "some") { return textAt(&(*loc).tokens, 4); };
+            return String::new();
+        };
+    };
+    return String::new();
+};
+fn blanketSelfParamName(fun: &FullFunction) -> String ~ {
+    pids = itemsAt(&fun.header, 3);
+    if size(&pids) > 0 && localName(fun, &get(pids, 0)).eqStr("self") {
+        p0 = localType(fun, &get(pids, 0));
+        u0 = unref(&p0);
+        if wordIs(&u0, 0, "param") && size(&u0) >= 2 { return textAt(&u0, 1); };
+    };
+    tps = typeParams(&fun.header);
+    if size(&tps) > 0 { return clone(get(&tps, 0)); };
+    return String::new();
+};
+fn joinCommaBuilder(parts: &List<String>) -> String ~ {
+    out = String::new();
+    for i in 0..size(parts) {
+        if i > 0 { d0 = out.pushStrView(", "); };
+        d1 = out.pushStr(get(parts, i));
+    };
+    return out;
+};
+fn stripLifetimesInSpecStr<'a>(atom: &Str<'a>, depth: Int) -> String ~ {
+    if depth <= 0 { return atom.toString(); };
+    n = atom.bytes.len;
+    if n > 5 && atom.startsWith("&mut ") {
+        inner = atom.sub(5, n);
+        return "&mut ".concatString(stripLifetimesInSpecStr(&inner, depth - 1));
+    };
+    if n > 1 && atom.get(0) = toByte(38) {
+        inner = atom.sub(1, n);
+        return "&".concatString(stripLifetimesInSpecStr(&inner, depth - 1));
+    };
+    if n >= 2 && atom.get(0) = toByte(40) && atom.get(n - 1) = toByte(41) {
+        if n = 2 { return String::fromStr("()"); };
+        inner = atom.sub(1, n - 1);
+        spans = splitAngleCommaSpans(&inner);
+        np = size(&spans) / 2;
+        let out: List<String> = [];
+        for pi in 0..np {
+            p = subSpan(&inner, &spans, pi);
+            if p.bytes.len > 0 { out.push(stripLifetimesInSpecStr(&p, depth - 1)); };
+        };
+        if size(&out) = 1 { return "(".concatString(get(&out, 0)).concatStr(",)"); };
+        return "(".concatString(joinCommaBuilder(&out)).concatStr(")");
+    };
+    lt = atom.find(toByte(60), 0);
+    if lt > 0 && lt + 1 <= n - 1 && atom.get(n - 1) = toByte(62) {
+        base = atom.sub(0, lt);
+        inner = atom.sub(lt + 1, n - 1);
+        spans = splitAngleCommaSpans(&inner);
+        np = size(&spans) / 2;
+        let kept: List<String> = [];
+        for pi in 0..np {
+            p = subSpan(&inner, &spans, pi);
+            if !isLifetimeSpecAtomStr(&p) { kept.push(stripLifetimesInSpecStr(&p, depth - 1)); };
+        };
+        if size(&kept) = 0 { return base.toString(); };
+        res = base.toString();
+        d0 = res.pushByte(toByte(60));
+        for ki in 0..size(&kept) {
+            if ki > 0 { d1 = res.pushStrView(", "); };
+            d2 = res.pushStr(get(&kept, ki));
+        };
+        d3 = res.pushByte(toByte(62));
+        return res;
+    };
+    return atom.toString();
+};
+fn normalizeSpecForBlanket(s: &String) -> String ~ {
+    r = stripImplicitRegionCopy(s);
+    rv = r.asStr();
+    return stripLifetimesInSpecStr(&rv, 16);
+};
+fn substBlanketAtomStr<'a>(atom: &Str<'a>, selfParam: &String, selfRendered: &String, depth: Int) -> String ~ {
+    if depth <= 0 || size(selfParam.bytes) = 0 { return atom.toString(); };
+    n = atom.bytes.len;
+    if n > 5 && atom.startsWith("&mut ") {
+        inner = atom.sub(5, n);
+        return "&mut ".concatString(substBlanketAtomStr(&inner, selfParam, selfRendered, depth - 1));
+    };
+    if n > 1 && atom.get(0) = toByte(38) {
+        inner = atom.sub(1, n);
+        return "&".concatString(substBlanketAtomStr(&inner, selfParam, selfRendered, depth - 1));
+    };
+    if n >= 2 && atom.get(0) = toByte(40) && atom.get(n - 1) = toByte(41) {
+        if n = 2 { return String::fromStr("()"); };
+        inner = atom.sub(1, n - 1);
+        spans = splitAngleCommaSpans(&inner);
+        np = size(&spans) / 2;
+        let out: List<String> = [];
+        for pi in 0..np {
+            p = subSpan(&inner, &spans, pi);
+            if p.bytes.len > 0 { out.push(substBlanketAtomStr(&p, selfParam, selfRendered, depth - 1)); };
+        };
+        if size(&out) = 1 { return "(".concatString(get(&out, 0)).concatStr(",)"); };
+        return "(".concatString(joinCommaBuilder(&out)).concatStr(")");
+    };
+    lookupName = if n > 1 && atom.get(0) = toByte(39) { atom.sub(1, n) } else { atom.sub(0, n) };
+    if lookupName.sameString(selfParam) { return clone(selfRendered); };
+    lt = atom.find(toByte(60), 0);
+    if lt > 0 && lt + 1 <= n - 1 && atom.get(n - 1) = toByte(62) {
+        base = atom.sub(0, lt);
+        inner = atom.sub(lt + 1, n - 1);
+        spans = splitAngleCommaSpans(&inner);
+        np = size(&spans) / 2;
+        res = base.toString();
+        d0 = res.pushByte(toByte(60));
+        for pi in 0..np {
+            if pi > 0 { d1 = res.pushStrView(", "); };
+            p = subSpan(&inner, &spans, pi);
+            sp = substBlanketAtomStr(&p, selfParam, selfRendered, depth - 1);
+            d2 = res.pushStr(&sp);
+        };
+        d3 = res.pushByte(toByte(62));
+        return res;
+    };
+    return atom.toString();
+};
+struct BlanketMatch { pub callee: String, pub binds: List<SpecBind> };
+fn findBlanketTraitCallee<'a>(program: &FullProgram, baseTrait: &String, subSpec: &Str<'a>, method: &String, baseTy: &List<Token>) -> BlanketMatch ~ {
+    if subSpec.sameString(baseTrait) {
+        exact = String { bytes: List::withCapacity(size(&baseTrait.bytes) + size(&method.bytes) + 18) };
+        de0 = exact.pushStrView("<$blanket as ");
+        de1 = exact.pushStr(baseTrait);
+        de2 = exact.pushStrView(">::");
+        de3 = exact.pushStr(method);
+        if functionIndex(program, &exact) >= 0 { return BlanketMatch { callee: exact, binds: [] }; };
+        return BlanketMatch { callee: String::new(), binds: [] };
+    };
+    prefix = String { bytes: List::withCapacity(size(&baseTrait.bytes) + 16) };
+    dp0 = prefix.pushStrView("<$blanket as ");
+    dp1 = prefix.pushStr(baseTrait);
+    dp2 = prefix.pushByte(toByte(60));
+    prefView = prefix.asStr();
+    plen = prefView.bytes.len;
+    suffix = String { bytes: List::withCapacity(size(&method.bytes) + 4) };
+    ds0 = suffix.pushStrView(">>::");
+    ds1 = suffix.pushStr(method);
+    sufView = suffix.asStr();
+    slen = sufView.bytes.len;
+    rawSelfRendered = renderSpecType(baseTy);
+    selfRendered = normalizeSpecForBlanket(&rawSelfRendered);
+    normSubSpec = stripLifetimesInSpecStr(subSpec, 16);
+    normSubView = normSubSpec.asStr();
+    found = String::new();
+    let bestBinds: List<SpecBind> = [];
+    bestScore = 0 - 1;
+    for i in 0..size(program.functions) {
+        fun = &get(program.functions, i);
+        if size(&(*fun).header) > 1 {
+            fname = textStrAt(&(*fun).header, 1);
+            flen = fname.bytes.len;
+            if flen > plen + slen && fname.startsWith(&prefView) && fname.endsWith(&sufView) {
+                candArgs = fname.sub(plen, flen - slen);
+                candSpec = String { bytes: List::withCapacity(size(&baseTrait.bytes) + candArgs.bytes.len + 2) };
+                dc0 = candSpec.pushStr(baseTrait);
+                dc1 = candSpec.pushByte(toByte(60));
+                dc2 = candSpec.pushStrView(&candArgs);
+                dc3 = candSpec.pushByte(toByte(62));
+                candView = candSpec.asStr();
+                selfParam = blanketSelfParamName(fun);
+                rawSubstSpec = substBlanketAtomStr(&candView, &selfParam, &selfRendered, 16);
+                substSpec = normalizeSpecForBlanket(&rawSubstSpec);
+                substView = substSpec.asStr();
+                (okM, bindsM) = specAtomMatchBinds(&substView, &normSubView, []);
+                if okM {
+                    score = specSpecificity(&substView);
+                    if score > bestScore {
+                        bestScore = score;
+                        found = fname.toString();
+                        bestBinds = bindsM;
+                    };
+                };
+            };
+        };
+    };
+    return BlanketMatch { callee: found, binds: bestBinds };
+};
+
 fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, traitName: &String, method: &String, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     baseTrait = traitBaseOf(traitName);
     if copyRoleIs(program, String::fromStr("Clone"), &baseTrait) && method.eqStr("clone") { return traitClone(program, cx, constants, caller, ty, args, dest); };
@@ -749,11 +957,11 @@ fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Str
             };
         };
     };
+    rawSubSpec = substTraitSpec(program, cx, traitName);
+    subSpec = stripImplicitRegionCopy(&rawSubSpec);
+    subView = subSpec.asStr();
     owner = ownerOfType(program, &base);
     if !owner.eqStr("") {
-        rawSubSpec = substTraitSpec(program, cx, traitName);
-        subSpec = stripImplicitRegionCopy(&rawSubSpec);
-        subView = subSpec.asStr();
         callee = String { bytes: List::withCapacity(size(&owner.bytes) + subView.bytes.len + size(&method.bytes) + 8) };
         dc0 = callee.pushByte(toByte(60));
         dc1 = callee.pushStr(&owner);
@@ -779,26 +987,38 @@ fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Str
             witness = Option::Some { value: clone(ty) };
             return callingCheck(program, cx, constants, caller, witness, &callee, args, dest);
         };
-        defCallee = String { bytes: List::withCapacity(size(&baseTrait.bytes) + size(&method.bytes) + 12) };
-        dd0 = defCallee.pushStr(&baseTrait);
-        dd1 = defCallee.pushStrView("::$default::");
-        dd2 = defCallee.pushStr(method);
-        if functionIndex(program, &defCallee) >= 0 {
-            witness = Option::Some { value: clone(ty) };
-            specSeeds = [];
-            sn = subView.bytes.len;
-            slt = subView.find(toByte(60), 0);
-            if slt < sn && sn > 0 && slt + 1 <= sn - 1 && subView.get(sn - 1) = toByte(62) {
-                sInner = subView.sub(slt + 1, sn - 1);
-                sSpans = splitAngleCommaSpans(&sInner);
-                snp = size(&sSpans) / 2;
-                for sk in 0..snp {
-                    sa = subSpan(&sInner, &sSpans, sk);
-                    specSeeds.push(specAtomToTokens(&sa, 16));
-                };
-            };
-            return callingWithSeeds(program, cx, constants, caller, witness, &defCallee, args, dest, &specSeeds);
+    };
+    bm = findBlanketTraitCallee(program, &baseTrait, &subView, method, &base);
+    if !bm.callee.eqStr("") {
+        witnessB = Option::Some { value: clone(ty) };
+        let namedSeeds: List<CopyBinding> = [];
+        for bi in 0..size(&bm.binds) {
+            b = &get(bm.binds, bi);
+            bv = (*b).val.asStr();
+            toks = specAtomToTokens(&bv, 16);
+            if size(&toks) > 0 { namedSeeds.push(CopyBinding { name: clone((*b).name), tokens: toks }); };
         };
+        return callingCheckWithNamedSeeds(program, cx, constants, caller, witnessB, &bm.callee, args, dest, &namedSeeds);
+    };
+    defCallee = String { bytes: List::withCapacity(size(&baseTrait.bytes) + size(&method.bytes) + 12) };
+    dd0 = defCallee.pushStr(&baseTrait);
+    dd1 = defCallee.pushStrView("::$default::");
+    dd2 = defCallee.pushStr(method);
+    if functionIndex(program, &defCallee) >= 0 {
+        witness = Option::Some { value: clone(ty) };
+        specSeeds = [];
+        sn = subView.bytes.len;
+        slt = subView.find(toByte(60), 0);
+        if slt < sn && sn > 0 && slt + 1 <= sn - 1 && subView.get(sn - 1) = toByte(62) {
+            sInner = subView.sub(slt + 1, sn - 1);
+            sSpans = splitAngleCommaSpans(&sInner);
+            snp = size(&sSpans) / 2;
+            for sk in 0..snp {
+                sa = subSpan(&sInner, &sSpans, sk);
+                specSeeds.push(specAtomToTokens(&sa, 16));
+            };
+        };
+        return callingWithSeeds(program, cx, constants, caller, witness, &defCallee, args, dest, &specSeeds);
     };
     return callError("internal compiler error: ".concatString(traitName).concatStr("::").concat(method).concatStr(" is called on a ").concat(renderCopyType(ty)).concatStr(" in ").concat(&cx.copy).concatStr(", which has no impl of it"));
 };
@@ -860,19 +1080,25 @@ fn traitClone(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Strin
     return callError("internal compiler error: a copy of ".concatString(&cx.copy).concatStr(" clones a ").concat(renderCopyType(&base)).concatStr(", which has no checked Clone"));
 };
 fn callingCheck(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    let noNamed: List<CopyBinding> = [];
+    return callingCheckWithNamedSeeds(program, cx, constants, caller, witness, callee, args, dest, &noNamed);
+};
+fn callingCheckWithNamedSeeds(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>, namedSeeds: &List<CopyBinding>) -> CopyCall ~ {
+    let noPos: List<List<Token>> = [];
     check = companionCheckOf(&cx.checkForImpl, callee);
     if check is Option::Some {
         cv = (check as Option::Some).value;
-        if functionIndex(program, &cv) >= 0 { return calling(program, cx, constants, caller, witness, &cv, args, dest); };
+        if functionIndex(program, &cv) >= 0 { return callingWithAllSeeds(program, cx, constants, caller, witness, &cv, args, dest, &noPos, namedSeeds); };
     };
     if callee.contains("::$const$") && functionIndex(program, callee) >= 0 {
-        return calling(program, cx, constants, caller, witness, callee, args, dest);
+        return callingWithAllSeeds(program, cx, constants, caller, witness, callee, args, dest, &noPos, namedSeeds);
     };
     return callError("internal compiler error: ".concatString(callee).concatStr(" has no check function, which a call through a bound in ").concat(&cx.copy).concatStr(" calls"));
 };
-fn isReference(ty: &List<Token>) -> Bool ~ { return wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref"); };
+fn isReference(ty: &List<Token>) -> Bool ~ { return wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") || wordIs(ty, 0, "sref") || wordIs(ty, 0, "lref"); };
 fn unref(ty: &List<Token>) -> List<Token> ~ {
-    if isReference(ty) { return sliceTokens(ty, 1, size(ty)); };
+    if wordIs(ty, 0, "lref") && size(ty) >= 2 { return sliceTokens(ty, 2, size(ty)); };
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") || wordIs(ty, 0, "sref") { return sliceTokens(ty, 1, size(ty)); };
     return clone(ty);
 };
 fn wordType(ty: &List<Token>) -> Bool ~ {
@@ -1041,9 +1267,14 @@ fn missingArg(cx: &CopyCx, callee: &String, kind: &String, variable: &String) ->
 };
 fn calling(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     let noSeeds: List<List<Token>> = [];
-    return callingWithSeeds(program, cx, constants, caller, witness, callee, args, dest, &noSeeds);
+    let noNamed: List<CopyBinding> = [];
+    return callingWithAllSeeds(program, cx, constants, caller, witness, callee, args, dest, &noSeeds, &noNamed);
 };
 fn callingWithSeeds(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>, seedTypes: &List<List<Token>>) -> CopyCall ~ {
+    let noNamed: List<CopyBinding> = [];
+    return callingWithAllSeeds(program, cx, constants, caller, witness, callee, args, dest, seedTypes, &noNamed);
+};
+fn callingWithAllSeeds(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>, seedTypes: &List<List<Token>>, namedSeeds: &List<CopyBinding>) -> CopyCall ~ {
     idx = functionIndex(program, callee);
     if idx < 0 || idx >= size(program.functions) {
         return callError("internal compiler error: ".concatString(callee).concatStr(", which a copy of ").concat(&cx.copy).concatStr(" calls, is not a function of the program"));
@@ -1070,6 +1301,18 @@ fn callingWithSeeds(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,
         types.push(CopyBinding { name: String::fromStr("Self"), tokens: unref(&(witness as Option::Some).value) });
     };
     genTps = typeParams(&generic.header);
+    if witness is Option::Some && (callee.contains(" for $blanket::") || callee.startsWith("<$blanket as ")) && size(&genTps) > 0 {
+        bSelfP = blanketSelfParamName(generic);
+        if size(&bSelfP.bytes) > 0 && size(copyLookup(&types, &bSelfP)) = 0 {
+            types.push(CopyBinding { name: bSelfP, tokens: unref(&(witness as Option::Some).value) });
+        };
+    };
+    for ni in 0..size(namedSeeds) {
+        ns = &get(*namedSeeds, ni);
+        if size(&(*ns).tokens) > 0 && size(copyLookup(&types, &(*ns).name)) = 0 {
+            types.push(clone(*ns));
+        };
+    };
     if size(seedTypes) > 0 && size(&genTps) > 1 {
         sk = 0;
         while sk < size(seedTypes) && sk + 1 < size(&genTps) [{ affirm sk >= 0; }] shrinks size(seedTypes) - sk {

@@ -1,12 +1,12 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode };
-import data::codec::codec { Token, pushIntDigits };
+import data::codec::codec { Token, pushIntDigits, boxedClosureInSpan, boxedClosureKey };
 import data::defs::defs { DefEntry, DefKind, defCanonicalName, defBoundCallMap, defCheckNameForImplNameMap, defFnIndexMap };
 import data::meta::meta { Span };
 import mir::full::full { FullFunction, FullProgram };
-import mir::full::tokens { argEnd, decimalText, isPackParamAt, isWrapperTypeTag, name, normalizeType, numberAt, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs, appendTokens, intToken };
+import mir::full::tokens { argEnd, decimalText, isPackParamAt, isWrapperTypeTag, lifetimeEnd, name, normalizeType, numberAt, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs, appendTokens, intToken };
 import mir::instances as instances;
-import mir::mono::tokens { monoForallBody };
+import mir::mono::tokens { monoForallBody, monoRegionName, monoSizeName };
 
 struct CopyBinding { pub name: String, pub tokens: List<Token> };
 impl Clone for CopyBinding { };
@@ -124,6 +124,12 @@ fn stripRegionsInKeyTy(ts: &List<Token>) -> List<Token> ~ {
         } else if i + 1 < n && (wordIs(ts, i, "rparam") || wordIs(ts, i, "rvar")) {
             out.push(word(String::fromStr("rsys")));
             i = i + 2;
+        } else if i + 1 < n && wordIs(ts, i, "lparam") {
+            out.push(word(String::fromStr("lscoped")));
+            i = i + 2;
+        } else if i + 1 < n && wordIs(ts, i, "lref") {
+            out.push(word(String::fromStr("ref")));
+            i = i + 2;
         } else {
             out.push(clone(get(ts, i)));
             i = i + 1;
@@ -198,6 +204,93 @@ fn copyKeyId(key: &CopyKey) -> String ~ {
     };
     return out;
 };
+fn copyKeyNamedName(ts: &List<Token>, at: Int) -> String ~ {
+    base = textAt(ts, at + 1); n = numberAt(ts, at + 2);
+    if n <= 0 { return base; };
+    hasRegion = false;
+    allSys = true;
+    scan = at + 3;
+    for i in 0..n {
+        if wordIs(ts, scan, "region") {
+            hasRegion = true;
+            if !wordIs(ts, scan + 1, "rsys") { allSys = false; };
+        };
+        scan = argEnd(ts, scan);
+    };
+    hideSys = hasRegion && allSys;
+    parts = []; p = at + 3;
+    for i in 0..n {
+        if wordIs(ts, p, "type") {
+            end = typeEnd(ts, p + 1);
+            if boxedClosureInSpan(ts, p + 1, end) {
+                canonical = normalizeType(sliceTokens(ts, p + 1, end));
+                parts.push(boxedClosureKey(&canonical, 0, size(canonical)));
+            } else { parts.push(copyKeyTypeName(ts, p + 1)); };
+            p = end;
+        } else if wordIs(ts, p, "region") {
+            if !hideSys && !wordIs(ts, p + 1, "rvar") { parts.push(monoRegionName(ts, p + 1)); };
+            p = regionEnd(ts, p + 1);
+        } else if wordIs(ts, p, "lifetime") {
+            if wordIs(ts, p + 1, "lstatic") { parts.push(String::fromStr("'static")); };
+            p = lifetimeEnd(ts, p + 1);
+        } else {
+            parts.push(monoSizeName(ts, p + 1)); p = sizeEnd(ts, p + 1);
+        };
+    };
+    if size(parts) = 0 { return base; };
+    out = base; out.pushByte(toByte(60));
+    for j in 0..size(parts) { if j > 0 { out.pushStrView(", "); }; out.pushStr(get(&parts, j)); };
+    out.pushByte(toByte(62));
+    return out;
+};
+fn copyKeyTypeName(ts: &List<Token>, at: Int) -> String ~ {
+    if at < 0 || at >= size(ts) { return String::new(); };
+    tag = textStrAt(ts, at);
+    if tag.same("named") {
+        base = textStrAt(ts, at + 1); n = numberAt(ts, at + 2);
+        if n = 1 && (base.same("List") || base.same("Box")) && wordIs(ts, at + 3, "type") {
+            return base.toString().concatStr("<").concat(copyKeyTypeName(ts, at + 4)).concatStr(">");
+        };
+        return copyKeyNamedName(ts, at);
+    };
+    if tag.same("tuple") {
+        n = numberAt(ts, at + 1);
+        if n <= 0 { return String::fromStr("()"); };
+        p = at + 2;
+        if n = 1 { return "(".concatString(copyKeyTypeName(ts, p)).concatStr(",)"); };
+        out = String::fromStr("(");
+        for i in 0..n {
+            if i > 0 { d0 = out.pushStrView(", "); };
+            et = copyKeyTypeName(ts, p);
+            d1 = out.pushStr(&et);
+            p = typeEnd(ts, p);
+        };
+        d2 = out.pushByte(toByte(41));
+        return out;
+    };
+    if tag.same("blockr") {
+        inner = copyKeyTypeName(ts, at + 1);
+        rp = typeEnd(ts, at + 1);
+        if wordIs(ts, rp, "rsys") { return "Block<".concatString(inner).concatStr(">"); };
+        return "Block<".concatString(inner).concatStr(", ").concat(monoRegionName(ts, rp)).concatStr(">");
+    };
+    if tag.same("lref") {
+        return "&".concatString(textAt(ts, at + 1)).concatStr(" ").concat(copyKeyTypeName(ts, at + 2));
+    };
+    if isWrapperTypeTag(&tag) {
+        inner = copyKeyTypeName(ts, at + 1);
+        if tag.same("ref") { return "&".concatString(inner); };
+        if tag.same("sref") { return "&'static ".concatString(inner); };
+        if tag.same("mutref") { return "&mut ".concatString(inner); };
+        if tag.same("array") { return "Array<".concatString(inner).concatStr(", ").concat(monoSizeName(ts, typeEnd(ts, at + 1))).concatStr(">"); };
+        prefix = String::new();
+        if tag.same("addr") { prefix = String::fromStr("Addr"); };
+        if tag.same("block") { prefix = String::fromStr("Block"); };
+        if tag.same("uninit") { prefix = String::fromStr("Uninit"); };
+        return prefix.concatStr("<").concat(inner).concatStr(">");
+    };
+    return instances::names::renderCopyType(ts, at, true);
+};
 fn copyName(key: &CopyKey) -> String ~ {
     out = clone(key.function);
     d0 = out.pushStrView("[");
@@ -205,7 +298,7 @@ fn copyName(key: &CopyKey) -> String ~ {
     for ty in &key.types {
         if !first { d1 = out.pushStrView(", "); };
         first = false;
-        rt = instances::names::renderCopyType(ty, 0, true);
+        rt = copyKeyTypeName(ty, 0);
         d2 = out.pushStr(&rt);
     };
     for s in &key.sizes {
