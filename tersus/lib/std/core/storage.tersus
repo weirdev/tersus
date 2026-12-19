@@ -1,8 +1,9 @@
 // Ordinary List and Box storage operations inside std::core (Phase 7: replaces the former separate
 // lib/std/lists/lists.tersus and lib/std/box/box.tersus native storage modules).
 // All memory is managed through Addr::* and Block<T, r> with nothing assumed.
-import std::core::types { List, Box, Slice };
+import std::core::types { List, Box, Slice, SliceMut, Option };
 import std::core::ownership { Clone };
+import std::core::convert { From };
 
 @model(seqNew)
 fn listNew<T, r: Alloc>() -> List<T, r> [{ }] [{ affirm return.len = 0; affirm return.cap = 0; }] {
@@ -530,5 +531,204 @@ fn sliceWriteBytes<'a>(s: &Slice<'a, Byte>) -> Int [{ }] [{ affirm return = s.le
 fn sliceWriteErrorBytes<'a>(s: &Slice<'a, Byte>) -> Int [{ }] [{ affirm return = s.len; }] {
     if s.len > 0 { d = intrinsic::writeErrorBytes(s.addr, s.len); };
     return s.len;
+};
+
+fn listAsSliceMut<T, r: Alloc>(l: &mut List<T, r>) -> SliceMut<T, r> from l [{ }] [{
+    affirm return.len = size(old(*l));
+    affirm return.len >= 0;
+}] {
+    n = listLen(&*l);
+    return SliceMut<T, r> { xs: &mut *l, start: 0, len: n };
+};
+
+impl<T, r: Alloc> List<T, r> {
+    fn asSliceMut(self: &mut Self) -> SliceMut<T, r> from self [{ }] [{
+        affirm return.len = size(old(*self));
+        affirm return.len >= 0;
+    }] {
+        n = listLen(&*self);
+        return SliceMut<T, r> { xs: &mut *self, start: 0, len: n };
+    };
+};
+
+fn listSubSliceMut<T, r: Alloc>(l: &mut List<T, r>, start: Int, end: Int) -> SliceMut<T, r> from l [{
+    affirm start >= 0; affirm start <= end; affirm end <= size(*l);
+}] [{
+    affirm return.len = end - start;
+    affirm return.len >= 0;
+}] {
+    return SliceMut<T, r> { xs: &mut *l, start: start, len: end - start };
+};
+
+impl<T, r: Alloc> SliceMut<T, r> {
+    fn len(self: &mut Self) -> Int [{ }] [{ affirm return = (*self).len; affirm (*self).len = old((*self).len); }] {
+        return (*self).len;
+    };
+
+    fn isEmpty(self: &mut Self) -> Bool [{ }] [{ affirm return = ((*self).len = 0); affirm (*self).len = old((*self).len); }] {
+        return (*self).len = 0;
+    };
+
+    fn subMut(self: &mut Self, lo: Int, hi: Int) -> SliceMut<T, r> from self [{
+        affirm lo >= 0; affirm lo <= hi; affirm hi <= (*self).len;
+    }] [{
+        affirm return.len = hi - lo;
+        affirm return.len >= 0;
+        affirm (*self).len = old((*self).len);
+    }] {
+        return SliceMut<T, r> { xs: &mut *(*self).xs, start: (*self).start + lo, len: hi - lo };
+    };
+
+    fn replace(self: &mut Self, i: Int, x: T) -> T writes(self) [{
+        affirm i >= 0; affirm i < (*self).len;
+    }] [{
+        affirm (*self).len = old((*self).len);
+    }] {
+        n = (*self).len;
+        st = (*self).start;
+        cur = mem::replace((*self).xs, listNew());
+        if st >= 0 && st + i < listLen(&cur) {
+            (next, oldVal) = listReplace(cur, st + i, x);
+            *(*self).xs = next;
+            (*self).len = n;
+            (*self).start = st;
+            return oldVal;
+        };
+        *(*self).xs = cur;
+        (*self).len = n;
+        (*self).start = st;
+        return x;
+    };
+
+    fn set(self: &mut Self, i: Int, x: T) -> Int writes(self) [{
+        affirm i >= 0; affirm i < (*self).len;
+    }] [{
+        affirm (*self).len = old((*self).len);
+    }] {
+        n = (*self).len;
+        st = (*self).start;
+        cur = mem::replace((*self).xs, listNew());
+        if st >= 0 && st + i < listLen(&cur) {
+            cur = listSet(cur, st + i, x);
+        };
+        *(*self).xs = cur;
+        (*self).len = n;
+        (*self).start = st;
+        return 0;
+    };
+
+    fn swap(self: &mut Self, i: Int, j: Int) -> Int writes(self) [{
+        affirm i >= 0; affirm i < (*self).len;
+        affirm j >= 0; affirm j < (*self).len;
+    }] [{
+        affirm (*self).len = old((*self).len);
+    }] {
+        n = (*self).len;
+        st = (*self).start;
+        if i = j { return 0; };
+        cur = mem::replace((*self).xs, listNew());
+        cn = listLen(&cur);
+        if st >= 0 && st + i < cn && st + j < cn {
+            cur = listSwap(cur, st + i, st + j);
+        };
+        *(*self).xs = cur;
+        (*self).len = n;
+        (*self).start = st;
+        return 0;
+    };
+
+    fn reverse(self: &mut Self) -> Int writes(self) [{ }] [{
+        affirm (*self).len = old((*self).len);
+    }] {
+        n = (*self).len;
+        st = (*self).start;
+        cur = mem::replace((*self).xs, listNew());
+        cn = listLen(&cur);
+        if st >= 0 && n > 1 && st + n <= cn {
+            lo = 0;
+            hi = n - 1;
+            while lo < hi [{
+                affirm lo >= 0;
+                affirm hi < n;
+                affirm cur.len = cn;
+            }] shrinks hi - lo {
+                cur = listSwap(cur, st + lo, st + hi);
+                lo = lo + 1;
+                hi = hi - 1;
+            };
+        };
+        *(*self).xs = cur;
+        (*self).len = n;
+        (*self).start = st;
+        return 0;
+    };
+};
+
+impl<T: Clone, r: Alloc> SliceMut<T, r> {
+    fn get(self: &mut Self, i: Int) -> Option<T> [{ }] [{ affirm (*self).len = old((*self).len); }] {
+        if i >= 0 && i < (*self).len && (*self).start >= 0 && (*self).start + i < listLen(&*(*self).xs) {
+            return Option::Some { value: listGet(&*(*self).xs, (*self).start + i) };
+        };
+        return Option::None;
+    };
+
+    fn fill(self: &mut Self, val: T) -> Int writes(self) [{ }] [{
+        affirm (*self).len = old((*self).len);
+    }] {
+        n = (*self).len;
+        st = (*self).start;
+        cur = mem::replace((*self).xs, listNew());
+        cn = listLen(&cur);
+        if st >= 0 && n > 0 && st + n <= cn {
+            i = 0;
+            while i < n [{
+                affirm i >= 0;
+                affirm i <= n;
+                affirm cur.len = cn;
+            }] shrinks n - i {
+                cur = listSet(cur, st + i, clone(val));
+                i = i + 1;
+            };
+        };
+        *(*self).xs = cur;
+        (*self).len = n;
+        (*self).start = st;
+        return 0;
+    };
+
+    fn toList(self: &mut Self) -> List<T> [{ }] [{ affirm (*self).len = old((*self).len); }] {
+        n = (*self).len;
+        st = (*self).start;
+        if st < 0 || n <= 0 || st + n > listLen(&*(*self).xs) { return listNew(); };
+        out = listWithCapacity(n);
+        i = 0;
+        while i < n [{ affirm i >= 0; affirm i <= n; affirm out.len = i; }] shrinks n - i {
+            out = listPush(out, listGet(&*(*self).xs, st + i));
+            i = i + 1;
+        };
+        return out;
+    };
+};
+
+impl<T> SliceMut<T> {
+    fn asSlice(self: &mut Self) -> Slice<T> from self [{ }] [{ affirm (*self).len = old((*self).len); }] {
+        if (*self).start >= 0 && (*self).len >= 0 && (*self).start + (*self).len <= (*(*self).xs).len {
+            return Slice { addr: Addr::offset((*(*self).xs).addr, (*self).start), len: (*self).len, blk: &(*(*self).xs).blk };
+        };
+        return Slice { addr: (*(*self).xs).addr, len: 0, blk: &(*(*self).xs).blk };
+    };
+};
+
+impl<'a, E: Clone> From<Slice<'a, E>> for List<E> {
+    fn from(value: Slice<'a, E>) -> Self [{ }] [{ affirm return.len = value.len; }] {
+        n = value.len;
+        out = listWithCapacity(n);
+        i = 0;
+        while i < n [{ affirm i >= 0; affirm i <= n; affirm out.len = i; }] shrinks n - i {
+            out = listPush(out, sliceGet(&value, i));
+            i = i + 1;
+        };
+        return out;
+    };
 };
 
