@@ -7,9 +7,8 @@ import mir::full::records { keyOrder };
 import mir::full::tokens { appendTokens, intToken, isWrapperTypeTag, name, normalizeType, numberAt, operandEnd, regionEnd, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs, lifetimeEnd };
 import mir::full::write { sortRecords };
 import mir::mono::functions { monoReturn };
-import mir::mono::tokens { MonoBinding, monoForallBody, monoSubstitute };
+import mir::mono::tokens { MonoBinding, monoForallBody, monoSubstitute, monoSubstituteRaw };
 import mir::mono::types { monoFields, monoFieldTokens, monoRecordIndex };
-
 fn namedInType(ts: &List<Token>, at: Int, out: List<MonoBinding>) -> List<MonoBinding> ~ {
     if at < 0 || at >= size(ts) { return out; };
     if wordIs(ts, at, "named") {
@@ -61,7 +60,6 @@ fn namedInRecordType(ts: &List<Token>, at: Int, out: List<MonoBinding>) -> List<
     };
     return namedInType(ts, at, out);
 };
-
 fn namedInLocals(f: &FullFunction, out: List<MonoBinding>) -> List<MonoBinding> ~ {
     keys = [];
     for row in &f.locals { keys.push(clone(row.name)); };
@@ -74,12 +72,10 @@ fn namedInLocals(f: &FullFunction, out: List<MonoBinding>) -> List<MonoBinding> 
     };
     return out;
 };
-
 fn namedInFields(ts: &List<Token>, countAt: Int, out: List<MonoBinding>) -> List<MonoBinding> ~ {
     for field in monoFields(ts, countAt + 1, numberAt(ts, countAt)) { out = namedInRecordType(field.tokens, 0, out); };
     return out;
 };
-
 fn initialNamed(program: &FullProgram) -> List<MonoBinding> ~ {
     keys = [];
     for fi in 0..size(&program.functions) { keys.push(textAt(&(*(&get(program.functions, fi))).header, 1)); };
@@ -109,7 +105,6 @@ fn initialNamed(program: &FullProgram) -> List<MonoBinding> ~ {
     };
     return out;
 };
-
 fn namesInBody(f: &FullFunction, out: List<String>) -> List<String> ~ {
     for bi in 0..size(&f.blocks) {
         b = &get(f.blocks, bi);
@@ -128,13 +123,11 @@ fn namesInBody(f: &FullFunction, out: List<String>) -> List<String> ~ {
     };
     return out;
 };
-
 fn constantDataNames(row: &List<Token>, out: List<String>) -> List<String> ~ {
     // In these validated runtime rows, only a CData constructor has an unquoted `data` token.
     for i in 0..size(row) { if wordIs(row, i, "data") { out.push(textAt(row, i + 1)); }; };
     return out;
 };
-
 fn replaceInstVariantOwner(vname: &String, newOwner: &String) -> String ~ {
     n = size(vname.bytes);
     depth = 0;
@@ -150,7 +143,6 @@ fn replaceInstVariantOwner(vname: &String, newOwner: &String) -> String ~ {
     if lastColon < 0 { return clone(vname); };
     return clone(newOwner).concat(vname.slice(lastColon, n));
 };
-
 fn namedInEnum(ts: &List<Token>, out: List<MonoBinding>) -> List<MonoBinding> ~ {
     n = numberAt(ts, 2); p = 3;
     if n < 0 { return out; };
@@ -160,9 +152,8 @@ fn namedInEnum(ts: &List<Token>, out: List<MonoBinding>) -> List<MonoBinding> ~ 
     };
     return out;
 };
-
-fn instantiateFields(generics: &List<FullRecord>, key: &String, ts: &List<Token>) -> FullRecord ~ {
-    bad = FullRecord { name: "", defId: 0 - 1, tokens: [] };
+fn instantiateFieldsMode(generics: &List<FullRecord>, key: &String, ts: &List<Token>, keepLifetimes: Bool) -> FullRecord ~ {
+    bad = FullRecord { name: String::new(), defId: 0 - 1, tokens: [] };
     base = textAt(ts, 1); n = numberAt(ts, 2);
     if n < 0 { return bad; };
     i = monoRecordIndex(generics, &base);
@@ -174,11 +165,24 @@ fn instantiateFields(generics: &List<FullRecord>, key: &String, ts: &List<Token>
         if n = gCount + 1 { n = gCount; } else { return bad; };
     };
     sizes = []; types = []; p = 3;
+    pOff = 0;
+    skippingLt = !(p < size(ts) && wordIs(ts, p, "lifetime"));
+    while pOff < gCount && skippingLt [{ affirm pOff >= 0; }] ~ {
+        pNm = textAt(&g.tokens, 3 + 2 * pOff);
+        if wordIs(&g.tokens, 4 + 2 * pOff, "lifetime") || isLifetimeParamName(&pNm) {
+            sizes.push(MonoBinding { name: pNm, tokens: [word(String::fromStr("lscoped"))] });
+            pOff = pOff + 1;
+        } else {
+            skippingLt = false;
+        };
+    };
+    if pOff + n > gCount { return bad; };
     for j in 0..n {
-        param = textAt(&g.tokens, 3 + 2 * j);
-        isType = wordIs(&g.tokens, 4 + 2 * j, "type");
-        isRegion = wordIs(&g.tokens, 4 + 2 * j, "region") || isRegionParamName(&param);
-        isLifetime = wordIs(&g.tokens, 4 + 2 * j, "lifetime") || isLifetimeParamName(&param);
+        pi = pOff + j;
+        param = textAt(&g.tokens, 3 + 2 * pi);
+        isType = wordIs(&g.tokens, 4 + 2 * pi, "type");
+        isRegion = wordIs(&g.tokens, 4 + 2 * pi, "region") || isRegionParamName(&param);
+        isLifetime = wordIs(&g.tokens, 4 + 2 * pi, "lifetime") || isLifetimeParamName(&param);
         if isType && wordIs(ts, p, "type") {
             end = typeEnd(ts, p + 1);
             types.push(MonoBinding { name: param, tokens: sliceTokens(ts, p + 1, end) }); p = end;
@@ -189,31 +193,32 @@ fn instantiateFields(generics: &List<FullRecord>, key: &String, ts: &List<Token>
             end = lifetimeEnd(ts, p + 1);
             sizes.push(MonoBinding { name: param, tokens: sliceTokens(ts, p + 1, end) }); p = end;
         } else {
-            if isType || !wordIs(&g.tokens, 4 + 2 * j, "size") || !wordIs(ts, p, "size") { return bad; };
+            if isType || !wordIs(&g.tokens, 4 + 2 * pi, "size") || !wordIs(ts, p, "size") { return bad; };
             end = sizeEnd(ts, p + 1);
             sizes.push(MonoBinding { name: param, tokens: sliceTokens(ts, p + 1, end) }); p = end;
         };
     };
     // Fill omitted trailing region params with System (`rsys`)
-    jFill = n;
+    jFill = pOff + n;
     while jFill < gCount [{ affirm jFill >= 0; }] shrinks gCount - jFill {
         param = textAt(&g.tokens, 3 + 2 * jFill);
         if !wordIs(&g.tokens, 4 + 2 * jFill, "region") && !isRegionParamName(&param) { return bad; };
-        sizes.push(MonoBinding { name: param, tokens: [word("rsys")] });
+        sizes.push(MonoBinding { name: param, tokens: [word(String::fromStr("rsys"))] });
         jFill = jFill + 1;
     };
     bodyAt = 3 + 2 * gCount;
     if wordIs(&g.tokens, 0, "genericenum") {
         vc = numberAt(&g.tokens, bodyAt);
         if vc < 0 { return bad; };
-        out = [word("enum"), name(clone(key)), intToken(vc)];
+        out = [word(String::fromStr("enum")), name(clone(key)), intToken(vc)];
         vp = bodyAt + 1;
         for vi in 0..vc {
             rawV = textAt(&g.tokens, vp);
             vname = replaceInstVariantOwner(&rawV, key);
             fields = [];
             for f in monoFields(&g.tokens, vp + 2, numberAt(&g.tokens, vp + 1)) {
-                fields.push(MonoBinding { name: clone(f.name), tokens: monoSubstitute(f.tokens, &sizes, &types) });
+                sub = if keepLifetimes { monoSubstituteRaw(f.tokens, &sizes, &types) } else { monoSubstitute(f.tokens, &sizes, &types) };
+                fields.push(MonoBinding { name: clone(f.name), tokens: sub });
             };
             p4t0 = out; p4t0.push(name(vname)); out = appendTokens(p4t0, monoFieldTokens(&fields));
             vp = fieldsEnd(&g.tokens, vp + 1);
@@ -222,12 +227,18 @@ fn instantiateFields(generics: &List<FullRecord>, key: &String, ts: &List<Token>
     };
     fields = [];
     for f in monoFields(&g.tokens, bodyAt + 1, numberAt(&g.tokens, bodyAt)) {
-        fields.push(MonoBinding { name: clone(f.name), tokens: monoSubstitute(f.tokens, &sizes, &types) });
+        sub = if keepLifetimes { monoSubstituteRaw(f.tokens, &sizes, &types) } else { monoSubstitute(f.tokens, &sizes, &types) };
+        fields.push(MonoBinding { name: clone(f.name), tokens: sub });
     };
-    prefix = [word("struct"), name(clone(key))];
+    prefix = [word(String::fromStr("struct")), name(clone(key))];
     return FullRecord { name: clone(key), defId: 0 - 1, tokens: appendTokens(prefix, monoFieldTokens(&fields)) };
 };
-
+fn instantiateFields(generics: &List<FullRecord>, key: &String, ts: &List<Token>) -> FullRecord ~ {
+    return instantiateFieldsMode(generics, key, ts, false);
+};
+fn instantiateFieldsWithLifetimes(generics: &List<FullRecord>, key: &String, ts: &List<Token>) -> FullRecord ~ {
+    return instantiateFieldsMode(generics, key, ts, true);
+};
 fn completeInstances(program: FullProgram) -> FullProgram ~ {
     args = HashMap::new(); names = [];
     for occurrence in initialNamed(&program) {

@@ -52,8 +52,7 @@ fn listPop<T, r: Alloc>(l: List<T, r>) -> List<T, r> [{ affirm l.len > 0; }] [{ 
 
 @model(seqSet)
 fn listSet<T, r: Alloc>(l: List<T, r>, i: Int, x: T) -> List<T, r> [{ affirm i >= 0; affirm i < l.len; }] [{ affirm return.len = l.len; affirm at(return.blk, i) === x; affirm forall j where j >= 0, j < l.len, j != i: at(return.blk, j) === at(l.blk, j); }] {
-    owned = if l.cap = 0 { listMaterialize(l, 0) } else { l };
-    List { addr: a, len: n, cap: c, blk: k } = owned;
+    List { addr: a, len: n, cap: c, blk: k } = l;
     b = Addr::dropValue(a, i, k);
     return List<T, r> { addr: a, len: n, cap: c, blk: Addr::write(a, i, x, b) };
 };
@@ -71,14 +70,9 @@ fn listPushGrow<T, r: Alloc>(p: Addr<T>, n: Int, c: Int, x: T, ghost k: Block<T,
     affirm forall j in 0..n: at(return.blk, j) === at(k, j);
 }] {
     if c = 0 {
-        if n = 0 {
-            (a, b) = r.alloc(4);
-            ghost d = Block::discardEmpty(k);
-            return List<T, r> { addr: a, len: 1, cap: 4, blk: Addr::write(a, 0, x, b) };
-        };
-        cap = if n * 2 < 4 { 4 } else { n * 2 };
-        owned = listMaterialize(List<T, r> { addr: p, len: n, cap: c, blk: k }, cap - n);
-        return listPushReserved(owned, x);
+        (a, b) = r.alloc(4);
+        ghost d = Block::discardEmpty(k);
+        return List<T, r> { addr: a, len: 1, cap: 4, blk: Addr::write(a, 0, x, b) };
     };
     cap = c * 2;
     (a, b) = r.resize(p, cap, k);
@@ -156,8 +150,12 @@ fn listReserve<T, r: Alloc>(l: List<T, r>, additional: Int) -> List<T, r> [{
     affirm forall j in 0..l.len: at(return.blk, j) === at(l.blk, j);
 }] {
     if additional = 0 { return l; };
-    // An empty list can still point into a static literal after truncation.
-    if l.cap = 0 { return listMaterialize(l, additional); };
+    if l.cap = 0 {
+        List { addr: p, len: n, cap: c, blk: k } = l;
+        (a, b) = r.alloc(additional);
+        ghost d = Block::discardEmpty(k);
+        return List<T, r> { addr: a, len: 0, cap: additional, blk: b };
+    };
     required = l.len + additional;
     if required <= l.cap { return l; };
     newCap = if l.cap <= 4611686018427387903 && l.cap * 2 > required { l.cap * 2 } else { required };
@@ -200,8 +198,7 @@ fn listReplace<T, r: Alloc>(l: List<T, r>, i: Int, x: T) -> (List<T, r>, T) [{
     affirm return.1 === at(l.blk, i); affirm at(return.0.blk, i) === x;
     affirm forall j where j >= 0, j < l.len, j != i: at(return.0.blk, j) === at(l.blk, j);
 }] {
-    owned = if l.cap = 0 { listMaterialize(l, 0) } else { l };
-    List { addr: a, len: n, cap: c, blk: b } = owned;
+    List { addr: a, len: n, cap: c, blk: b } = l;
     (old, rest) = Addr::take(a, i, b);
     return (List<T, r> { addr: a, len: n, cap: c, blk: Addr::write(a, i, x, rest) }, old);
 };
@@ -226,9 +223,8 @@ fn listSwapOrdered<T, r: Alloc>(l: List<T, r>, i: Int, j: Int) -> List<T, r> [{
     affirm forall k where k >= 0, k < l.len, k != i, k != j: at(return.blk, k) === at(l.blk, k);
 }] {
     // Keeping the last element as scratch avoids exposing a block with two holes to the prover.
-    owned = if l.cap = 0 { listMaterialize(l, 0) } else { l };
-    last = owned.len - 1;
-    (prefix, tail) = listPopValue(owned);
+    last = l.len - 1;
+    (prefix, tail) = listPopValue(l);
     if j < last {
         (withTail, x) = listReplace(prefix, i, tail);
         (withX, y) = listReplace(withTail, j, x);
@@ -361,34 +357,6 @@ fn listSliceCopy<T: Clone, r: Alloc>(l: &List<T, r>, start: Int, end: Int) -> Li
     return List<T, r> { addr: a, len: limit, cap: c, blk: b };
 };
 
-fn listMaterialize<T, r: Alloc>(l: List<T, r>, additional: Int) -> List<T, r> [{
-    affirm additional >= 0; affirm additional <= 9223372036854775807 - l.len;
-    affirm l.len + additional > 0;
-}] [{
-    affirm return.len = l.len; affirm return.cap = l.len + additional;
-    affirm forall j in 0..l.len: at(return.blk, j) === at(l.blk, j);
-}] {
-    n = l.len;
-    c = n + additional;
-    (a, b) = r.alloc(c);
-    rest = l;
-    i = n;
-    while i > 0 [{
-        affirm i >= 0; affirm i <= n; affirm rest.len = i;
-        affirm base(b) = a; affirm whole(b); affirm cap(b) = c; affirm count(b) = n - i;
-        affirm forall j in 0..i: at(rest.blk, j) === at(l.blk, j);
-        affirm forall j in i..n: at(b, j) === at(l.blk, j);
-        affirm forall j in 0..i: filled(b, j) = false;
-        affirm forall j in i..n: filled(b, j) = true;
-        affirm forall j in n..c: filled(b, j) = false;
-    }] shrinks i {
-        (rest, value) = listPopValue(rest);
-        i = i - 1;
-        b = Addr::write(a, i, value, b);
-    };
-    return List<T, r> { addr: a, len: n, cap: c, blk: b };
-};
-
 @model(boxNew)
 fn boxNew<T, r: Alloc>(x: T) -> Box<T, r> [{ }] [{ affirm at(return.blk, 0) === x; }] {
     (a, b) = r.alloc(1);
@@ -488,6 +456,7 @@ fn listByteFillFrom<r: Alloc>(l: List<Byte, r>, maxBytes: Int, reader: ClosureOn
     return (List<Byte, r> { addr: a, len: n + got, cap: c, blk: b2 }, got);
 };
 
+@model(sliceFromSeq)
 fn listAsSlice<T>(l: &List<T>) -> Slice<T> from l [{ }] [{
     affirm return.len = l.len;
 }] {
@@ -509,6 +478,7 @@ fn listSubSlice<T>(l: &List<T>, start: Int, end: Int) -> Slice<T> from l [{
     return Slice { addr: Addr::offset(l.addr, l.len), len: 0, blk: &l.blk };
 };
 
+@model(sliceSub)
 fn sliceSub<'a, T>(s: &Slice<'a, T>, start: Int, end: Int) -> Slice<'a, T> from s [{
     affirm start >= 0; affirm start <= end; affirm end <= s.len;
 }] [{
@@ -517,6 +487,7 @@ fn sliceSub<'a, T>(s: &Slice<'a, T>, start: Int, end: Int) -> Slice<'a, T> from 
     return Slice { addr: Addr::offset(s.addr, start), len: end - start, blk: s.blk };
 };
 
+@model(sliceSub)
 fn sliceSubVal<'a, T>(s: Slice<'a, T>, start: Int, end: Int) -> Slice<'a, T> from s [{
     affirm start >= 0; affirm start <= end; affirm end <= s.len;
 }] [{
@@ -525,6 +496,7 @@ fn sliceSubVal<'a, T>(s: Slice<'a, T>, start: Int, end: Int) -> Slice<'a, T> fro
     return Slice { addr: Addr::offset(s.addr, start), len: end - start, blk: s.blk };
 };
 
+@model(sliceGet)
 fn sliceGet<T: Clone>(s: &Slice<T>, i: Int) -> T [{
     affirm i >= 0; affirm i < s.len;
 }] [{
@@ -533,6 +505,7 @@ fn sliceGet<T: Clone>(s: &Slice<T>, i: Int) -> T [{
     return clone(Addr::getAt(s.addr, i, *s.blk));
 };
 
+@model(sliceGet)
 fn sliceGetByte<'a>(s: &Slice<'a, Byte>, i: Int) -> Byte [{
     affirm i >= 0; affirm i < s.len;
 }] [{
@@ -545,3 +518,9 @@ fn sliceWriteBytes<'a>(s: &Slice<'a, Byte>) -> Int [{ }] [{ affirm return = s.le
     if s.len > 0 { d = intrinsic::writeBytes(s.addr, s.len); };
     return s.len;
 };
+
+fn sliceWriteErrorBytes<'a>(s: &Slice<'a, Byte>) -> Int [{ }] [{ affirm return = s.len; }] {
+    if s.len > 0 { d = intrinsic::writeErrorBytes(s.addr, s.len); };
+    return s.len;
+};
+
