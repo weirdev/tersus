@@ -1,0 +1,115 @@
+// Freestanding integration test for std::os::linux (Memfd, SealedMemfd, raiseStackLimit).
+import std::io { IoErrorKind, SeekFrom, readAll, writeStr };
+import std::os::linux { Memfd, SealedMemfd, raiseStackLimit };
+import std::sys::linux { sysWrite };
+import std::core::storage { listByteSlicePtr };
+
+fn fail(msg: &String) -> Int ~ {
+    "FAIL: ".print();
+    msg.print();
+    "\n".print();
+    return 1;
+};
+
+fn testMemfd() -> Int ~ {
+    // 1. Invalid names rejected
+    eEmpty = Memfd::create("", false);
+    if !(eEmpty is Result::Err) || (eEmpty as Result::Err).error.kind != IoErrorKind::InvalidInput {
+        return fail("empty memfd name must return InvalidInput");
+    };
+    let nulBytes: List<Byte> = [toByte(97), toByte(0), toByte(98)];
+    nulName = String::fromBytes(nulBytes);
+    eNul = Memfd::create(&nulName, false);
+    if !(eNul is Result::Err) || (eNul as Result::Err).error.kind != IoErrorKind::InvalidInput {
+        return fail("interior NUL memfd name must return InvalidInput");
+    };
+    let longBytes: List<Byte> = [];
+    for i in 0..250 { longBytes.push(toByte(97)); };
+    longName = String::fromBytes(longBytes);
+    eLong = Memfd::create(&longName, false);
+    if !(eLong is Result::Err) || (eLong as Result::Err).error.kind != IoErrorKind::InvalidInput {
+        return fail(">249 byte memfd name must return InvalidInput");
+    };
+
+    // 2. Write, Seek, Read, readAt, len
+    mr = Memfd::create("test-rw", false);
+    if mr is Result::Err { return fail("Memfd::create failed"); };
+    m = mr.unwrap();
+    w = writeStr(&mut m, "hello world!");
+    if w is Result::Err { return fail("Memfd writeStr failed"); };
+    lr = m.len();
+    if lr is Result::Err || (lr as Result::Ok).value != 12 { return fail("Memfd::len mismatch"); };
+    sr = m.seek(SeekFrom::Start { pos: 6 });
+    if sr is Result::Err || (sr as Result::Ok).value != 6 { return fail("Memfd::seek mismatch"); };
+    rr = readAll(&mut m, 64);
+    if rr is Result::Err { return fail("Memfd readAll failed"); };
+    if String::fromBytes((rr as Result::Ok).value) != "world!" { return fail("Memfd read mismatch"); };
+    let pre: List<Byte> = [];
+    pr = m.readAt(0, &mut pre, 5);
+    if pr is Result::Err || (pr as Result::Ok).value != 5 || String::fromBytes(pre) != "hello" {
+        return fail("Memfd::readAt mismatch");
+    };
+    cr = m.close();
+    if cr is Result::Err { return fail("Memfd::close failed"); };
+
+    // 3. Unsealable Memfd fails sealImmutable cleanly (without leaking fd)
+    unsealR = Memfd::fromString("test-unseal", "abc", false);
+    if unsealR is Result::Err { return fail("Memfd::fromString unsealable failed"); };
+    unsealM = unsealR.unwrap();
+    badSeal = unsealM.sealImmutable();
+    if !(badSeal is Result::Err) { return fail("sealImmutable on non-sealable memfd must fail"); };
+
+    // 4. Sealable Memfd -> SealedMemfd: len, readAt, and kernel rejects writes with EPERM
+    sr2 = Memfd::fromString("test-sealed", "immutable-payload", true);
+    if sr2 is Result::Err { return fail("Memfd::fromString sealable failed"); };
+    sealedR = sr2.unwrap().sealImmutable();
+    if sealedR is Result::Err { return fail("sealImmutable failed"); };
+    sealed = sealedR.unwrap();
+    sl = sealed.len();
+    if sl is Result::Err || (sl as Result::Ok).value != 17 { return fail("SealedMemfd::len mismatch"); };
+    let dst: List<Byte> = [];
+    sp = sealed.readAt(10, &mut dst, 7);
+    if sp is Result::Err || (sp as Result::Ok).value != 7 || String::fromBytes(dst) != "payload" {
+        return fail("SealedMemfd::readAt mismatch");
+    };
+    // Verify kernel enforces F_SEAL_WRITE on the underlying raw fd (-1 == -EPERM)
+    let one: List<Byte> = [toByte(88)];
+    wRc = sysWrite(sealed.asRawFd(), listByteSlicePtr(&one, 0, 1), 1);
+    if wRc >= 0 { return fail("kernel accepted write to SealedMemfd"); };
+    // Explicit SealedMemfd::close() check (in addition to Drop on a second sealed handle)
+    scr = sealed.close();
+    if scr is Result::Err { return fail("SealedMemfd::close failed"); };
+    srDrop = Memfd::fromString("test-sealed-drop", "drop-me", true);
+    if srDrop is Result::Err { return fail("Memfd::fromString for Drop check failed"); };
+    sDropR = srDrop.unwrap().sealImmutable();
+    if sDropR is Result::Err { return fail("sealImmutable for Drop check failed"); };
+    sDrop = sDropR.unwrap();
+    if sDrop.len().unwrapOr(0) != 7 { return fail("SealedMemfd Drop handle len mismatch"); };
+
+    return 0;
+};
+
+fn testRlimit() -> Int ~ {
+    r1 = raiseStackLimit(16777216);
+    if r1 is Result::Err { return fail("raiseStackLimit(16 MiB) failed"); };
+    v1 = (r1 as Result::Ok).value;
+    if v1 >= 0 && v1 < 8388608 { return fail("raiseStackLimit returned unexpectedly small limit"); };
+    r2 = raiseStackLimit(0);
+    if r2 is Result::Err { return fail("raiseStackLimit(0) failed"); };
+    v2 = (r2 as Result::Ok).value;
+    if v1 >= 0 && v2 >= 0 && v2 < v1 { return fail("raiseStackLimit(0) lowered soft limit"); };
+    // Smaller minBytes must never lower the soft limit
+    r3 = raiseStackLimit(1048576);
+    if r3 is Result::Err { return fail("raiseStackLimit(1 MiB) failed"); };
+    v3 = (r3 as Result::Ok).value;
+    if v2 < 0 && v3 >= 0 { return fail("raiseStackLimit(1 MiB) lowered unlimited soft limit"); };
+    if v2 >= 0 && v3 >= 0 && v3 < v2 { return fail("raiseStackLimit(1 MiB) lowered soft limit"); };
+    return 0;
+};
+
+r1 = testMemfd();
+if r1 != 0 { return r1; };
+r2 = testRlimit();
+if r2 != 0 { return r2; };
+"OS_LINUX_FREESTANDING_OK\n".print();
+return 0;

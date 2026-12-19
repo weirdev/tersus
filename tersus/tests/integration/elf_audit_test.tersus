@@ -1,9 +1,10 @@
-import std::sys::linux { oRdonly, pageAlloc, pageFree, sysClose, sysGetPid, sysOpenAt, sysWriteAll };
+import std::sys::linux { sysGetPid };
 import std::sys::exit { rtEntryFinish };
+import std::os::linux { Memfd, SealedMemfd };
 import std::future::future { blockOn };
 import std::async::combinators { join2 };
 import std::fs::fs { writeAtomic, removeFile };
-import compiler::elf { AuditResult, auditElfFd, auditElfPath, auditElfPathAsync };
+import compiler::elf { AuditResult, auditElfSealedMemfd, auditElfPath, auditElfPathAsync };
 import compiler::os { MaybeString, ReadBytes, readStdinAllAsync, sha256FileAsync, sha256FileStd, sha256String };
 
 fn fail(msg: &String) -> Int ~ {
@@ -13,25 +14,13 @@ fn fail(msg: &String) -> Int ~ {
     return 1;
 };
 
-fn memfdWith(bytes: &List<Byte>) -> Int ~ {
-    nb = pageAlloc(4096);
-    if nb = 0 { return 0 - 1; };
-    d0 = intrinsic::rawStoreByte(nb, toByte(101));
-    d1 = intrinsic::rawStoreByte(nb + 1, toByte(0));
-    fd = intrinsic::syscall2(319, nb, 1);
-    df = pageFree(nb, 4096);
-    if fd < 0 { return 0 - 1; };
-    n = size(bytes);
-    if n > 0 {
-        buf = pageAlloc(4096);
-        if buf = 0 { dc = sysClose(fd); return 0 - 1; };
-        for i in 0..n {
-            if i < 4096 { ds = intrinsic::rawStoreByte(buf + i, get(bytes, i)); };
-        };
-        dw = sysWriteAll(fd, buf, if n < 4096 { n } else { 4096 });
-        df2 = pageFree(buf, 4096);
-    };
-    return fd;
+fn auditBytes(bytes: &List<Byte>) -> AuditResult ~ {
+    mr = Memfd::fromBytes("elf-test", bytes, true);
+    if mr is Result::Err { return AuditResult { ok: false, code: 2, error: "memfd create failed" }; };
+    sr = mr.unwrap().sealImmutable();
+    if sr is Result::Err { return AuditResult { ok: false, code: 2, error: "memfd seal failed" }; };
+    sealed = sr.unwrap();
+    return auditElfSealedMemfd(&sealed);
 };
 
 fn put8(bs: List<Byte>, off: Int, v: Int) -> List<Byte> ~ {
@@ -73,12 +62,6 @@ fn minimalElfHeader() -> List<Byte> ~ {
 };
 
 fn elfWithSymbol(sym: &String, terminate: Bool) -> List<Byte> ~ {
-    // Layout:
-    //   0..64:    ELF64 header (phoff=64, phnum=1, shoff=128, shnum=3)
-    //   64..120:  1 PT_LOAD (R|X, off=0, filesz=64, memsz=64)
-    //   128..320: 3 section headers: [0]=SHT_NULL, [1]=SHT_SYMTAB (link=2), [2]=SHT_STRTAB
-    //   320..368: 2 Elf64_Sym entries ([0]=STN_UNDEF, [1]=st_name=1, st_shndx=1)
-    //   368..:    strtab = [0] + sym.bytes + (if terminate { [0] } else { [] })
     strLen = 1 + size(&sym.bytes) + (if terminate { 1 } else { 0 });
     total = 368 + strLen;
     let bs: List<Byte> = [];
@@ -132,84 +115,62 @@ fn testAll() -> Int ~ {
 
     // 2. Truncated file (< 64 bytes) rejected
     let tiny: List<Byte> = [toByte(127), toByte(69)];
-    fd1 = memfdWith(&tiny);
-    r1 = auditElfFd(fd1);
-    dc1 = sysClose(fd1);
+    r1 = auditBytes(&tiny);
     if r1.ok { return fail("truncated ELF was accepted"); };
 
     // 3. Bad magic rejected
     badMag = put8(minimalElfHeader(), 0, 0);
-    fd2 = memfdWith(&badMag);
-    r2 = auditElfFd(fd2);
-    dc2 = sysClose(fd2);
+    r2 = auditBytes(&badMag);
     if r2.ok { return fail("bad magic was accepted"); };
 
     // 4. PIE / ET_DYN (e_type = 3) rejected
     dynElf = put16(minimalElfHeader(), 16, 3);
-    fd3 = memfdWith(&dynElf);
-    r3 = auditElfFd(fd3);
-    dc3 = sysClose(fd3);
+    r3 = auditBytes(&dynElf);
     if r3.ok { return fail("ET_DYN executable was accepted"); };
 
     // 5. Wrong arch (e_machine = 183 ARM64) rejected
     armElf = put16(minimalElfHeader(), 18, 183);
-    fd4 = memfdWith(&armElf);
-    r4 = auditElfFd(fd4);
-    dc4 = sysClose(fd4);
+    r4 = auditBytes(&armElf);
     if r4.ok { return fail("non-x86_64 ELF was accepted"); };
 
     // 6. PT_INTERP (p_type = 3 at offset 64) rejected
     interpElf = put32(minimalElfHeader(), 64, 3);
-    fd5 = memfdWith(&interpElf);
-    r5 = auditElfFd(fd5);
-    dc5 = sysClose(fd5);
+    r5 = auditBytes(&interpElf);
     if r5.ok { return fail("PT_INTERP ELF was accepted"); };
 
     // 7. PT_DYNAMIC (p_type = 2 at offset 64) rejected
     ptDynElf = put32(minimalElfHeader(), 64, 2);
-    fd6 = memfdWith(&ptDynElf);
-    r6 = auditElfFd(fd6);
-    dc6 = sysClose(fd6);
+    r6 = auditBytes(&ptDynElf);
     if r6.ok { return fail("PT_DYNAMIC ELF was accepted"); };
 
     // 8. W+X PT_LOAD (p_type = 1, p_flags = 7 = R|W|X) rejected
     wxElf = put32(put32(minimalElfHeader(), 64, 1), 68, 7);
-    fd7 = memfdWith(&wxElf);
-    r7 = auditElfFd(fd7);
-    dc7 = sysClose(fd7);
+    r7 = auditBytes(&wxElf);
     if r7.ok { return fail("W+X PT_LOAD ELF was accepted"); };
 
     // 9. Missing symbol table rejected
     noSymElf = put32(put32(minimalElfHeader(), 64, 1), 68, 5);
-    fd8 = memfdWith(&noSymElf);
-    r8 = auditElfFd(fd8);
-    dc8 = sysClose(fd8);
+    r8 = auditBytes(&noSymElf);
     if r8.ok { return fail("ELF without symbol table was accepted"); };
 
-    // 10. Host libc binary (/bin/true or /usr/bin/clang) MUST be rejected as non-freestanding
+    // 10. Host libc binary (/usr/bin/clang) MUST be rejected as non-freestanding
     hostRes = auditElfPath("/usr/bin/clang");
     if hostRes.ok { return fail("dynamically linked /usr/bin/clang passed freestanding audit"); };
 
     // 11. Minimal valid ELF with >32-byte symbol name (64 bytes, NUL-terminated) MUST pass
     longName = "tersus_long_symbol_name_exceeding_thirty_two_bytes_audit_check_ok";
     longOkElf = elfWithSymbol(&longName, true);
-    fd9 = memfdWith(&longOkElf);
-    r9 = auditElfFd(fd9);
-    dc9 = sysClose(fd9);
+    r9 = auditBytes(&longOkElf);
     if !r9.ok { return fail("valid >32-byte symbol ELF was rejected: ".concat(&r9.error)); };
 
     // 12. Same >32-byte symbol name WITHOUT NUL terminator MUST be rejected (code 4)
     longBadElf = elfWithSymbol(&longName, false);
-    fd10 = memfdWith(&longBadElf);
-    r10 = auditElfFd(fd10);
-    dc10 = sysClose(fd10);
+    r10 = auditBytes(&longBadElf);
     if r10.ok || r10.code != 4 { return fail("unterminated >32-byte symbol ELF was not rejected with code 4"); };
 
     // 13. Forbidden C runtime symbol ("malloc") MUST be rejected (code 8)
     mallocElf = elfWithSymbol("malloc", true);
-    fd11 = memfdWith(&mallocElf);
-    r11 = auditElfFd(fd11);
-    dc11 = sysClose(fd11);
+    r11 = auditBytes(&mallocElf);
     if r11.ok || r11.code != 8 { return fail("forbidden malloc symbol ELF was not rejected with code 8"); };
 
     // 14. Path-based ELF audit (sync & async): missing, empty, forbidden, overflow offset, and >4096-byte symbol
@@ -292,6 +253,24 @@ fn testAll() -> Int ~ {
 
     badCap = blockOn(readStdinAllAsync(0));
     if badCap.ok { return fail("readStdinAllAsync(0) must fail closed"); };
+
+    // 16. SealedMemfd >4096-byte symbol name (4200 bytes) crossing nameChunk() boundary: terminated passes, unterminated fails with code 4
+    let mfdHugeBs: List<Byte> = [];
+    for hi in 0..4200 { mfdHugeBs.push(toByte(97)); };
+    mfdHugeSym = String::fromBytes(mfdHugeBs);
+    mfdHugeOkElf = elfWithSymbol(&mfdHugeSym, true);
+    r12 = auditBytes(&mfdHugeOkElf);
+    if !r12.ok { return fail("valid >4096-byte symbol ELF was rejected: ".concat(&r12.error)); };
+    mfdHugeBadElf = elfWithSymbol(&mfdHugeSym, false);
+    r13 = auditBytes(&mfdHugeBadElf);
+    if r13.ok || r13.code != 4 { return fail("unterminated >4096-byte symbol ELF was not rejected with code 4"); };
+
+    // 17. SealedMemfd overflow pOff + pFileSz (both 0x40000000_00000000) MUST return code 4, not trap
+    mfdOvfElf = put32(put32(minimalElfHeader(), 64, 1), 68, 5);
+    mfdOvfElf = put32(mfdOvfElf, 64 + 8 + 4, 1073741824);
+    mfdOvfElf = put32(mfdOvfElf, 64 + 32 + 4, 1073741824);
+    r14 = auditBytes(&mfdOvfElf);
+    if r14.ok || r14.code != 4 { return fail("overflow segment offset/size was not rejected with code 4"); };
 
     return 0;
 };
