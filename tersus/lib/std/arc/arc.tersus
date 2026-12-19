@@ -1,0 +1,1392 @@
+// Thread-safe, verified, zero-assumption atomic reference-counted smart pointers:
+// `Arc<T>` (strong handle) and `Weak<T>` (non-owning weak handle).
+//
+// Design (`Send + Sync`, zero `RawCell`, zero locking on `*arc`, zero deadlock on `T::drop`):
+// - `ArcInner<T>` owns a 1-word `atomic_invariant` (`ArcInv`) with 3 states:
+//     * `state = 0`: unlocked live control block; holds `ArcBag` containing:
+//         - `countsBlk: Block<Int>` (exclusive 1-slot packed word `s * 1073741824 + w`),
+//         - `dataBlk: Block<T>` (`frac = full - s` while `s >= 1`, empty when `s = 0`),
+//         - `ctrlBlk: Block<ArcInner<T>>` (`frac = full - (s + w)`).
+//     * `state = 1`: locked by one thread via `cas(0, 1, emptyDep)` (holds empty `ArcBag`);
+//       also used as the initial state inside `Arc::new` before publishing `state = 0`.
+//     * `state = 2`: torn down by the last `Weak` drop (holds empty `ArcBag`).
+// - `Arc<T>` holds its own fractional share (`frac = 1`) of `dataBlk` (`Block<T>`) and
+//   `ctrlBlk` (`Block<ArcInner<T>>`), so `Deref::deref(&self) -> &T` is a direct lock-free
+//   `Addr::getRef(self.dataPtr, 0, self.dataBlk)`.
+// - When the last strong `Arc<T>` drops while `Weak<T>` handles remain alive, `releaseStrong`
+//   withdraws the full `Block<T>` and releases the `ArcInv` lock BEFORE running `T::drop`
+//   and freeing `dataPtr` — preventing re-entrant deadlocks if `T::drop` touches another
+//   `Arc` or `Weak`.
+
+import std::core::ownership { Clone, Copy, Drop, Deref };
+import std::core::types { Option, Result };
+
+ghost struct ArcTag {
+    pub ctrlOrigin: Int,
+    pub dataOrigin: Int,
+    pub countsOrigin: Int,
+};
+impl Clone for ArcTag { };
+impl Copy for ArcTag { };
+
+ghost fn makeArcTag<S, T>(ctrlBlk: &Block<S>, dataBlk: &Block<T>, countsBlk: &Block<Int>) -> ArcTag
+    [{ }]
+    [{
+        affirm return.ctrlOrigin = origin(*ctrlBlk);
+        affirm return.dataOrigin = origin(*dataBlk);
+        affirm return.countsOrigin = origin(*countsBlk);
+    }]
+{
+    return ArcTag {
+        ctrlOrigin: origin(*ctrlBlk),
+        dataOrigin: origin(*dataBlk),
+        countsOrigin: origin(*countsBlk),
+    };
+};
+
+ghost struct ArcCounts {
+    pub s: Int,
+    pub w: Int,
+} invariant [{
+    affirm s >= 0;
+    affirm w >= 0;
+    affirm s + w < 1073741824;
+}];
+impl Clone for ArcCounts { };
+impl Copy for ArcCounts { };
+
+ghost fn lemmaArcDecode(cur: Int, sc: Int, wc: Int, cnt: ArcCounts) -> Int
+    [{ affirm cur = cnt.s * 1073741824 + cnt.w; affirm sc = cur / 1073741824; affirm wc = cur - sc * 1073741824; }]
+    [{ affirm sc = cnt.s; affirm wc = cnt.w; }]
+{
+    return 0;
+};
+
+ghost fn lemmaArcIncStrong(cur: Int, cnt: ArcCounts, newCnt: ArcCounts) -> Int
+    [{ affirm cur = cnt.s * 1073741824 + cnt.w; affirm newCnt.s = cnt.s + 1; affirm newCnt.w = cnt.w; }]
+    [{ affirm cur + 1073741824 = newCnt.s * 1073741824 + newCnt.w; }]
+{
+    return 0;
+};
+
+ghost fn lemmaArcWeakDropGe2(cur: Int, cnt: ArcCounts) -> Int
+    [{ affirm cur > 1; affirm cnt.w >= 1; affirm cur = cnt.s * 1073741824 + cnt.w; }]
+    [{ affirm cnt.s + cnt.w >= 2; }]
+{
+    if cnt.s = 0 { affirm cnt.w >= 2; };
+    return 0;
+};
+
+ghost linear struct ArcBag<S, T> {
+    pub s: Int,
+    pub w: Int,
+    pub countsBlk: Block<Int>,
+    pub dataBlk: Block<T>,
+    pub ctrlBlk: Block<S>,
+} invariant [{
+    affirm s >= 0;
+    affirm w >= 0;
+    affirm s + w < 1073741824;
+    affirm start(countsBlk) = 0;
+    affirm cap(countsBlk) = count(countsBlk);
+    affirm cap(countsBlk) = extent(origin(countsBlk));
+    affirm frac(countsBlk) = full(countsBlk);
+    affirm start(dataBlk) = 0;
+    affirm cap(dataBlk) = count(dataBlk);
+    affirm cap(dataBlk) = extent(origin(dataBlk));
+    affirm frac(dataBlk) = full(dataBlk) - s;
+    affirm start(ctrlBlk) = 0;
+    affirm cap(ctrlBlk) = count(ctrlBlk);
+    affirm cap(ctrlBlk) = extent(origin(ctrlBlk));
+    affirm frac(ctrlBlk) = full(ctrlBlk) - (s + w);
+    affirm s = 0 => cap(dataBlk) = 0;
+    affirm s = 0 => base(dataBlk) === Addr::null();
+}];
+
+ghost fn emptyBag<S, T>() -> ArcBag<S, T>
+    [{ }]
+    [{
+        affirm return.s = 0;
+        affirm return.w = 0;
+        affirm cap(return.countsBlk) = 0;
+        affirm base(return.countsBlk) === Addr::null();
+        affirm cap(return.dataBlk) = 0;
+        affirm base(return.dataBlk) === Addr::null();
+        affirm cap(return.ctrlBlk) = 0;
+        affirm base(return.ctrlBlk) === Addr::null();
+    }]
+{
+    return ArcBag {
+        s: 0,
+        w: 0,
+        countsBlk: Block::empty(),
+        dataBlk: Block::empty(),
+        ctrlBlk: Block::empty(),
+    };
+};
+
+ghost fn discardEmptyBag<S, T>(b: ArcBag<S, T>) -> Int
+    [{
+        affirm b.s = 0;
+        affirm b.w = 0;
+        affirm cap(b.countsBlk) = 0;
+        affirm base(b.countsBlk) === Addr::null();
+        affirm cap(b.ctrlBlk) = 0;
+        affirm base(b.ctrlBlk) === Addr::null();
+    }]
+    [{ }]
+{
+    ArcBag { s: s0, w: w0, countsBlk: cb, dataBlk: db, ctrlBlk: kb } = b;
+    d1 = Block::discardEmpty(cb);
+    d2 = Block::discardEmpty(db);
+    d3 = Block::discardEmpty(kb);
+    return 0;
+};
+
+atomic_invariant ArcInv<S, T>(
+    state: Int,
+    pub ghost tag: ArcTag,
+    ctrlBase: Addr<S>,
+    dataBase: Addr<T>,
+    countsBase: Addr<Int>,
+    ghost bag: ArcBag<S, T>
+) {
+    invariant [{
+        affirm state >= 0;
+        affirm state <= 2;
+        affirm state >= 1 => bag.s = 0;
+        affirm state >= 1 => bag.w = 0;
+        affirm state >= 1 => cap(bag.countsBlk) = 0;
+        affirm state >= 1 => base(bag.countsBlk) === Addr::null();
+        affirm state >= 1 => cap(bag.ctrlBlk) = 0;
+        affirm state >= 1 => base(bag.ctrlBlk) === Addr::null();
+        affirm state = 0 => bag.s + bag.w >= 1;
+        affirm state = 0 => origin(bag.countsBlk) = tag.countsOrigin;
+        affirm state = 0 => base(bag.countsBlk) === countsBase;
+        affirm state = 0 => cap(bag.countsBlk) = 1;
+        affirm state = 0 => filled(bag.countsBlk, 0) = true;
+        affirm state = 0 => at(bag.countsBlk, 0) = bag.s * 1073741824 + bag.w;
+        affirm state = 0 => origin(bag.ctrlBlk) = tag.ctrlOrigin;
+        affirm state = 0 => base(bag.ctrlBlk) === ctrlBase;
+        affirm state = 0 => cap(bag.ctrlBlk) = 1;
+        affirm state = 0 => filled(bag.ctrlBlk, 0) = true;
+        affirm bag.s >= 1 => origin(bag.dataBlk) = tag.dataOrigin;
+        affirm bag.s >= 1 => base(bag.dataBlk) === dataBase;
+        affirm bag.s >= 1 => cap(bag.dataBlk) = 1;
+        affirm bag.s >= 1 => filled(bag.dataBlk, 0) = true;
+    }];
+    step [{
+        affirm new >= 0;
+        affirm new <= 2;
+    }];
+};
+
+struct ArcInner<T> {
+    pub inv: ArcInv<ArcInner<T>, T>,
+    pub dataPtr: Addr<T>,
+    pub countsPtr: Addr<Int>,
+} invariant [{
+    affirm inv.dataBase === dataPtr;
+    affirm inv.countsBase === countsPtr;
+}];
+
+// ---- Ghost share bundles ----
+
+ghost linear struct ArcStrongShare<S, T> {
+    pub ghost tg: ArcTag,
+    pub cb: Addr<S>,
+    pub db: Addr<T>,
+    pub ghost ctrlBlk: Block<S>,
+    pub ghost dataBlk: Block<T>,
+} invariant [{
+    affirm origin(ctrlBlk) = tg.ctrlOrigin;
+    affirm base(ctrlBlk) === cb;
+    affirm start(ctrlBlk) = 0;
+    affirm cap(ctrlBlk) = 1;
+    affirm count(ctrlBlk) = 1;
+    affirm extent(origin(ctrlBlk)) = 1;
+    affirm filled(ctrlBlk, 0) = true;
+    affirm frac(ctrlBlk) = 1;
+    affirm origin(dataBlk) = tg.dataOrigin;
+    affirm base(dataBlk) === db;
+    affirm start(dataBlk) = 0;
+    affirm cap(dataBlk) = 1;
+    affirm count(dataBlk) = 1;
+    affirm extent(origin(dataBlk)) = 1;
+    affirm filled(dataBlk, 0) = true;
+    affirm frac(dataBlk) = 1;
+}];
+
+// ---- Verified spin-lock helpers on ArcInner<T> ----
+
+fn writeCountSlot(p: Addr<Int>, ghost cb: Block<Int>, nextVal: Int) -> ghost Block<Int>
+    [{
+        affirm base(cb) === p;
+        affirm start(cb) = 0;
+        affirm cap(cb) = 1;
+        affirm count(cb) = 1;
+        affirm extent(origin(cb)) = 1;
+        affirm filled(cb, 0) = true;
+        affirm frac(cb) = full(cb);
+    }]
+    [{
+        affirm origin(return) = origin(cb);
+        affirm base(return) === p;
+        affirm start(return) = 0;
+        affirm cap(return) = 1;
+        affirm count(return) = 1;
+        affirm extent(origin(return)) = 1;
+        affirm filled(return, 0) = true;
+        affirm frac(return) = full(return);
+        affirm at(return, 0) = nextVal;
+    }]
+{
+    ghost cb1 = Addr::dropValue(p, 0, cb);
+    return Addr::write(p, 0, nextVal, cb1);
+};
+
+fn freeCountSlot(p: Addr<Int>, ghost cb: Block<Int>) -> Int
+    [{
+        affirm base(cb) === p;
+        affirm start(cb) = 0;
+        affirm cap(cb) = 1;
+        affirm count(cb) = 1;
+        affirm extent(origin(cb)) = 1;
+        affirm filled(cb, 0) = true;
+        affirm frac(cb) = full(cb);
+    }]
+    [{ }]
+{
+    ghost cb1 = Addr::dropValue(p, 0, cb);
+    return Addr::free(p, cb1);
+};
+
+fn freeDataSlot<T>(p: Addr<T>, ghost db: Block<T>) -> Int
+    [{
+        affirm base(db) === p;
+        affirm start(db) = 0;
+        affirm cap(db) = 1;
+        affirm count(db) = 1;
+        affirm extent(origin(db)) = 1;
+        affirm filled(db, 0) = true;
+        affirm frac(db) = full(db);
+    }]
+    [{ }]
+{
+    ghost db1 = Addr::dropValue(p, 0, db);
+    return Addr::free(p, db1);
+};
+
+fn takeDataSlot<T>(p: Addr<T>, ghost db: Block<T>) -> T
+    [{
+        affirm base(db) === p;
+        affirm start(db) = 0;
+        affirm cap(db) = 1;
+        affirm count(db) = 1;
+        affirm extent(origin(db)) = 1;
+        affirm filled(db, 0) = true;
+        affirm frac(db) = full(db);
+    }]
+    [{ }]
+{
+    (val, ghost db1) = Addr::take(p, 0, db);
+    d = Addr::free(p, db1);
+    return val;
+};
+
+fn freeArcInner<T>(p: Addr<ArcInner<T>>, ghost fullBlk: Block<ArcInner<T>>) -> Int
+    [{
+        affirm base(fullBlk) === p;
+        affirm start(fullBlk) = 0;
+        affirm cap(fullBlk) = 1;
+        affirm count(fullBlk) = 1;
+        affirm extent(origin(fullBlk)) = 1;
+        affirm filled(fullBlk, 0) = true;
+        affirm frac(fullBlk) = full(fullBlk);
+    }]
+    [{ }]
+{
+    ghost fb1 = Addr::dropValue(p, 0, fullBlk);
+    return Addr::free(p, fb1);
+};
+
+// ---- Ghost state-construction helpers (keep each proof slice small) ----
+
+ghost fn discardEmptyState<S, T>(st: ArcInvState<S, T>) -> Int
+    [{ affirm st.state >= 1; }]
+    [{ }]
+{
+    ArcInvState { state: ps, tag: ptg, ctrlBase: pcb, dataBase: pdb, countsBase: pcntb, bag: pbag } = st;
+    affirm ps >= 1;
+    return discardEmptyBag(pbag);
+};
+
+ghost fn mkUnlockedState<S, T>(
+    tg: ArcTag,
+    cb: Addr<S>,
+    db: Addr<T>,
+    cntb: Addr<Int>,
+    cnt: ArcCounts,
+    countsBlk: Block<Int>,
+    dataBlk: Block<T>,
+    ctrlBlk: Block<S>
+) -> ArcInvState<S, T>
+    [{
+        affirm cnt.s + cnt.w >= 1;
+        affirm origin(countsBlk) = tg.countsOrigin;
+        affirm base(countsBlk) === cntb;
+        affirm start(countsBlk) = 0;
+        affirm cap(countsBlk) = 1;
+        affirm count(countsBlk) = 1;
+        affirm extent(origin(countsBlk)) = 1;
+        affirm filled(countsBlk, 0) = true;
+        affirm frac(countsBlk) = full(countsBlk);
+        affirm at(countsBlk, 0) = cnt.s * 1073741824 + cnt.w;
+        affirm origin(ctrlBlk) = tg.ctrlOrigin;
+        affirm base(ctrlBlk) === cb;
+        affirm start(ctrlBlk) = 0;
+        affirm cap(ctrlBlk) = 1;
+        affirm count(ctrlBlk) = 1;
+        affirm extent(origin(ctrlBlk)) = 1;
+        affirm filled(ctrlBlk, 0) = true;
+        affirm frac(ctrlBlk) = full(ctrlBlk) - (cnt.s + cnt.w);
+        affirm start(dataBlk) = 0;
+        affirm cap(dataBlk) = count(dataBlk);
+        affirm cap(dataBlk) = extent(origin(dataBlk));
+        affirm frac(dataBlk) = full(dataBlk) - cnt.s;
+        affirm cnt.s >= 1 => origin(dataBlk) = tg.dataOrigin;
+        affirm cnt.s >= 1 => base(dataBlk) === db;
+        affirm cnt.s >= 1 => cap(dataBlk) = 1;
+        affirm cnt.s >= 1 => filled(dataBlk, 0) = true;
+        affirm cnt.s = 0 => cap(dataBlk) = 0;
+        affirm cnt.s = 0 => base(dataBlk) === Addr::null();
+    }]
+    [{
+        affirm return.state = 0;
+        affirm return.tag === tg;
+        affirm return.ctrlBase === cb;
+        affirm return.dataBase === db;
+        affirm return.countsBase === cntb;
+    }]
+{
+    bag = ArcBag { s: cnt.s, w: cnt.w, countsBlk: countsBlk, dataBlk: dataBlk, ctrlBlk: ctrlBlk };
+    return ArcInvState { state: 0, tag: tg, ctrlBase: cb, dataBase: db, countsBase: cntb, bag: bag };
+};
+
+ghost fn ghostArcShareStrong<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: ArcTag,
+    cb: Addr<S>,
+    db: Addr<T>,
+    cntb: Addr<Int>,
+    cnt: ArcCounts,
+    cBlk2: Block<Int>,
+    dBlk: Block<T>,
+    kBlk: Block<S>
+) -> (ArcStrongShare<S, T>, ArcInvState<S, T>)
+    [{
+        affirm cur = cnt.s * 1073741824 + cnt.w;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm sc >= 1;
+        affirm sc + wc < 1073741823;
+        affirm origin(cBlk2) = tg.countsOrigin;
+        affirm base(cBlk2) === cntb;
+        affirm start(cBlk2) = 0;
+        affirm cap(cBlk2) = 1;
+        affirm count(cBlk2) = 1;
+        affirm extent(origin(cBlk2)) = 1;
+        affirm filled(cBlk2, 0) = true;
+        affirm frac(cBlk2) = full(cBlk2);
+        affirm at(cBlk2, 0) = cur + 1073741824;
+        affirm origin(dBlk) = tg.dataOrigin;
+        affirm base(dBlk) === db;
+        affirm start(dBlk) = 0;
+        affirm cap(dBlk) = 1;
+        affirm count(dBlk) = 1;
+        affirm extent(origin(dBlk)) = 1;
+        affirm filled(dBlk, 0) = true;
+        affirm frac(dBlk) = full(dBlk) - cnt.s;
+        affirm origin(kBlk) = tg.ctrlOrigin;
+        affirm base(kBlk) === cb;
+        affirm start(kBlk) = 0;
+        affirm cap(kBlk) = 1;
+        affirm count(kBlk) = 1;
+        affirm extent(origin(kBlk)) = 1;
+        affirm filled(kBlk, 0) = true;
+        affirm frac(kBlk) = full(kBlk) - (cnt.s + cnt.w);
+    }]
+    [{
+        affirm return.0.tg === tg;
+        affirm return.0.cb === cb;
+        affirm return.0.db === db;
+        affirm return.1.state = 0;
+        affirm return.1.tag === tg;
+        affirm return.1.ctrlBase === cb;
+        affirm return.1.dataBase === db;
+        affirm return.1.countsBase === cntb;
+    }]
+{
+    dDec = lemmaArcDecode(cur, sc, wc, cnt);
+    affirm cnt.s >= 1;
+    affirm cnt.s + cnt.w < 1073741823;
+    (shK, remK) = Block::share(kBlk, 1);
+    affirm filled(shK, 0) = true;
+    (shD, remD) = Block::share(dBlk, 1);
+    affirm filled(shD, 0) = true;
+    newCnt = ArcCounts { s: cnt.s + 1, w: cnt.w };
+    dInc = lemmaArcIncStrong(cur, cnt, newCnt);
+    affirm full(remK) = full(kBlk);
+    affirm frac(remK) = full(remK) - (newCnt.s + newCnt.w);
+    affirm full(remD) = full(dBlk);
+    affirm frac(remD) = full(remD) - newCnt.s;
+    nextSt = mkUnlockedState(tg, cb, db, cntb, newCnt, cBlk2, remD, remK);
+    sh = ArcStrongShare { tg: tg, cb: cb, db: db, ctrlBlk: shK, dataBlk: shD };
+    return (sh, nextSt);
+};
+
+ghost fn ghostArcWeakDropDec<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: ArcTag,
+    cb: Addr<S>,
+    db: Addr<T>,
+    cntb: Addr<Int>,
+    cnt: ArcCounts,
+    cBlk2: Block<Int>,
+    dBlk: Block<T>,
+    kBlk: Block<S>,
+    myBlk: Block<S>
+) -> ArcInvState<S, T>
+    [{
+        affirm cur > 1;
+        affirm wc >= 1;
+        affirm cur = cnt.s * 1073741824 + cnt.w;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm origin(cBlk2) = tg.countsOrigin;
+        affirm base(cBlk2) === cntb;
+        affirm start(cBlk2) = 0;
+        affirm cap(cBlk2) = 1;
+        affirm count(cBlk2) = 1;
+        affirm extent(origin(cBlk2)) = 1;
+        affirm filled(cBlk2, 0) = true;
+        affirm frac(cBlk2) = full(cBlk2);
+        affirm at(cBlk2, 0) = cur - 1;
+        affirm origin(kBlk) = tg.ctrlOrigin;
+        affirm base(kBlk) === cb;
+        affirm start(kBlk) = 0;
+        affirm cap(kBlk) = 1;
+        affirm count(kBlk) = 1;
+        affirm extent(origin(kBlk)) = 1;
+        affirm filled(kBlk, 0) = true;
+        affirm frac(kBlk) = full(kBlk) - (cnt.s + cnt.w);
+        affirm origin(myBlk) = tg.ctrlOrigin;
+        affirm base(myBlk) === cb;
+        affirm start(myBlk) = 0;
+        affirm cap(myBlk) = 1;
+        affirm count(myBlk) = 1;
+        affirm extent(origin(myBlk)) = 1;
+        affirm filled(myBlk, 0) = true;
+        affirm frac(myBlk) = 1;
+        affirm start(dBlk) = 0;
+        affirm cap(dBlk) = count(dBlk);
+        affirm cap(dBlk) = extent(origin(dBlk));
+        affirm frac(dBlk) = full(dBlk) - cnt.s;
+        affirm cnt.s >= 1 => origin(dBlk) = tg.dataOrigin;
+        affirm cnt.s >= 1 => base(dBlk) === db;
+        affirm cnt.s >= 1 => cap(dBlk) = 1;
+        affirm cnt.s >= 1 => filled(dBlk, 0) = true;
+        affirm cnt.s = 0 => cap(dBlk) = 0;
+        affirm cnt.s = 0 => base(dBlk) === Addr::null();
+    }]
+    [{
+        affirm return.state = 0;
+        affirm return.tag === tg;
+        affirm return.ctrlBase === cb;
+        affirm return.dataBase === db;
+        affirm return.countsBase === cntb;
+    }]
+{
+    dDec = lemmaArcDecode(cur, sc, wc, cnt);
+    dGe2 = lemmaArcWeakDropGe2(cur, cnt);
+    mergedK = Block::unshare(kBlk, myBlk);
+    newCnt = ArcCounts { s: cnt.s, w: cnt.w - 1 };
+    affirm cur - 1 = newCnt.s * 1073741824 + newCnt.w;
+    affirm full(mergedK) = full(kBlk);
+    affirm frac(mergedK) = full(mergedK) - (newCnt.s + newCnt.w);
+    return mkUnlockedState(tg, cb, db, cntb, newCnt, cBlk2, dBlk, mergedK);
+};
+
+ghost fn ghostArcReleaseLast<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: ArcTag,
+    cb: Addr<S>,
+    db: Addr<T>,
+    cntb: Addr<Int>,
+    cnt: ArcCounts,
+    cBlk2: Block<Int>,
+    dBlk: Block<T>,
+    myData: Block<T>,
+    kBlk: Block<S>
+) -> (Block<T>, ArcInvState<S, T>)
+    [{
+        affirm sc = 1;
+        affirm cur = cnt.s * 1073741824 + cnt.w;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm origin(cBlk2) = tg.countsOrigin;
+        affirm base(cBlk2) === cntb;
+        affirm start(cBlk2) = 0;
+        affirm cap(cBlk2) = 1;
+        affirm count(cBlk2) = 1;
+        affirm extent(origin(cBlk2)) = 1;
+        affirm filled(cBlk2, 0) = true;
+        affirm frac(cBlk2) = full(cBlk2);
+        affirm at(cBlk2, 0) = cur - 1073741824 + 1;
+        affirm origin(dBlk) = tg.dataOrigin;
+        affirm base(dBlk) === db;
+        affirm start(dBlk) = 0;
+        affirm cap(dBlk) = 1;
+        affirm count(dBlk) = 1;
+        affirm extent(origin(dBlk)) = 1;
+        affirm filled(dBlk, 0) = true;
+        affirm frac(dBlk) = full(dBlk) - cnt.s;
+        affirm origin(myData) = tg.dataOrigin;
+        affirm base(myData) === db;
+        affirm start(myData) = 0;
+        affirm cap(myData) = 1;
+        affirm count(myData) = 1;
+        affirm extent(origin(myData)) = 1;
+        affirm filled(myData, 0) = true;
+        affirm frac(myData) = 1;
+        affirm origin(kBlk) = tg.ctrlOrigin;
+        affirm base(kBlk) === cb;
+        affirm start(kBlk) = 0;
+        affirm cap(kBlk) = 1;
+        affirm count(kBlk) = 1;
+        affirm extent(origin(kBlk)) = 1;
+        affirm filled(kBlk, 0) = true;
+        affirm frac(kBlk) = full(kBlk) - (cnt.s + cnt.w);
+    }]
+    [{
+        affirm origin(return.0) = tg.dataOrigin;
+        affirm base(return.0) === db;
+        affirm start(return.0) = 0;
+        affirm cap(return.0) = 1;
+        affirm count(return.0) = 1;
+        affirm extent(origin(return.0)) = 1;
+        affirm filled(return.0, 0) = true;
+        affirm frac(return.0) = full(return.0);
+        affirm return.1.state = 0;
+        affirm return.1.tag === tg;
+        affirm return.1.ctrlBase === cb;
+        affirm return.1.dataBase === db;
+        affirm return.1.countsBase === cntb;
+    }]
+{
+    dDec = lemmaArcDecode(cur, sc, wc, cnt);
+    affirm cnt.s = 1;
+    affirm frac(dBlk) = full(dBlk) - 1;
+    fullD = Block::unshare(dBlk, myData);
+    affirm frac(fullD) = full(fullD);
+    newCnt = ArcCounts { s: 0, w: cnt.w + 1 };
+    affirm cur - 1073741824 + 1 = newCnt.s * 1073741824 + newCnt.w;
+    nextSt = mkUnlockedState(tg, cb, db, cntb, newCnt, cBlk2, Block::empty(), kBlk);
+    return (fullD, nextSt);
+};
+
+ghost fn ghostArcReleaseDec<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: ArcTag,
+    cb: Addr<S>,
+    db: Addr<T>,
+    cntb: Addr<Int>,
+    cnt: ArcCounts,
+    cBlk2: Block<Int>,
+    dBlk: Block<T>,
+    myData: Block<T>,
+    kBlk: Block<S>
+) -> ArcInvState<S, T>
+    [{
+        affirm sc > 1;
+        affirm cur = cnt.s * 1073741824 + cnt.w;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm origin(cBlk2) = tg.countsOrigin;
+        affirm base(cBlk2) === cntb;
+        affirm start(cBlk2) = 0;
+        affirm cap(cBlk2) = 1;
+        affirm count(cBlk2) = 1;
+        affirm extent(origin(cBlk2)) = 1;
+        affirm filled(cBlk2, 0) = true;
+        affirm frac(cBlk2) = full(cBlk2);
+        affirm at(cBlk2, 0) = cur - 1073741824 + 1;
+        affirm origin(dBlk) = tg.dataOrigin;
+        affirm base(dBlk) === db;
+        affirm start(dBlk) = 0;
+        affirm cap(dBlk) = 1;
+        affirm count(dBlk) = 1;
+        affirm extent(origin(dBlk)) = 1;
+        affirm filled(dBlk, 0) = true;
+        affirm frac(dBlk) = full(dBlk) - cnt.s;
+        affirm origin(myData) = tg.dataOrigin;
+        affirm base(myData) === db;
+        affirm start(myData) = 0;
+        affirm cap(myData) = 1;
+        affirm count(myData) = 1;
+        affirm extent(origin(myData)) = 1;
+        affirm filled(myData, 0) = true;
+        affirm frac(myData) = 1;
+        affirm origin(kBlk) = tg.ctrlOrigin;
+        affirm base(kBlk) === cb;
+        affirm start(kBlk) = 0;
+        affirm cap(kBlk) = 1;
+        affirm count(kBlk) = 1;
+        affirm extent(origin(kBlk)) = 1;
+        affirm filled(kBlk, 0) = true;
+        affirm frac(kBlk) = full(kBlk) - (cnt.s + cnt.w);
+    }]
+    [{
+        affirm return.state = 0;
+        affirm return.tag === tg;
+        affirm return.ctrlBase === cb;
+        affirm return.dataBase === db;
+        affirm return.countsBase === cntb;
+    }]
+{
+    dDec = lemmaArcDecode(cur, sc, wc, cnt);
+    affirm cnt.s > 1;
+    mergedD = Block::unshare(dBlk, myData);
+    newCnt = ArcCounts { s: cnt.s - 1, w: cnt.w + 1 };
+    affirm cur - 1073741824 + 1 = newCnt.s * 1073741824 + newCnt.w;
+    affirm full(mergedD) = full(dBlk);
+    affirm frac(mergedD) = full(mergedD) - newCnt.s;
+    return mkUnlockedState(tg, cb, db, cntb, newCnt, cBlk2, mergedD, kBlk);
+};
+
+ghost linear struct ArcWeakShare<S> {
+    pub ghost tg: ArcTag,
+    pub cb: Addr<S>,
+    pub ghost ctrlBlk: Block<S>,
+} invariant [{
+    affirm origin(ctrlBlk) = tg.ctrlOrigin;
+    affirm base(ctrlBlk) === cb;
+    affirm start(ctrlBlk) = 0;
+    affirm cap(ctrlBlk) = 1;
+    affirm count(ctrlBlk) = 1;
+    affirm extent(origin(ctrlBlk)) = 1;
+    affirm filled(ctrlBlk, 0) = true;
+    affirm frac(ctrlBlk) = 1;
+}];
+
+ghost fn ghostArcShareWeak<S, T>(
+    cur: Int,
+    sc: Int,
+    wc: Int,
+    tg: ArcTag,
+    cb: Addr<S>,
+    db: Addr<T>,
+    cntb: Addr<Int>,
+    cnt: ArcCounts,
+    cBlk2: Block<Int>,
+    dBlk: Block<T>,
+    kBlk: Block<S>
+) -> (ArcWeakShare<S>, ArcInvState<S, T>)
+    [{
+        affirm cur = cnt.s * 1073741824 + cnt.w;
+        affirm sc = cur / 1073741824;
+        affirm wc = cur - sc * 1073741824;
+        affirm sc + wc < 1073741823;
+        affirm origin(cBlk2) = tg.countsOrigin;
+        affirm base(cBlk2) === cntb;
+        affirm start(cBlk2) = 0;
+        affirm cap(cBlk2) = 1;
+        affirm count(cBlk2) = 1;
+        affirm extent(origin(cBlk2)) = 1;
+        affirm filled(cBlk2, 0) = true;
+        affirm frac(cBlk2) = full(cBlk2);
+        affirm at(cBlk2, 0) = cur + 1;
+        affirm origin(kBlk) = tg.ctrlOrigin;
+        affirm base(kBlk) === cb;
+        affirm start(kBlk) = 0;
+        affirm cap(kBlk) = 1;
+        affirm count(kBlk) = 1;
+        affirm extent(origin(kBlk)) = 1;
+        affirm filled(kBlk, 0) = true;
+        affirm frac(kBlk) = full(kBlk) - (cnt.s + cnt.w);
+        affirm start(dBlk) = 0;
+        affirm cap(dBlk) = count(dBlk);
+        affirm cap(dBlk) = extent(origin(dBlk));
+        affirm frac(dBlk) = full(dBlk) - cnt.s;
+        affirm cnt.s >= 1 => origin(dBlk) = tg.dataOrigin;
+        affirm cnt.s >= 1 => base(dBlk) === db;
+        affirm cnt.s >= 1 => cap(dBlk) = 1;
+        affirm cnt.s >= 1 => filled(dBlk, 0) = true;
+        affirm cnt.s = 0 => cap(dBlk) = 0;
+        affirm cnt.s = 0 => base(dBlk) === Addr::null();
+    }]
+    [{
+        affirm return.0.tg === tg;
+        affirm return.0.cb === cb;
+        affirm return.1.state = 0;
+        affirm return.1.tag === tg;
+        affirm return.1.ctrlBase === cb;
+        affirm return.1.dataBase === db;
+        affirm return.1.countsBase === cntb;
+    }]
+{
+    dDec = lemmaArcDecode(cur, sc, wc, cnt);
+    affirm cnt.s + cnt.w < 1073741823;
+    (shK, remK) = Block::share(kBlk, 1);
+    affirm filled(shK, 0) = true;
+    newCnt = ArcCounts { s: cnt.s, w: cnt.w + 1 };
+    affirm cur + 1 = newCnt.s * 1073741824 + newCnt.w;
+    affirm full(remK) = full(kBlk);
+    affirm frac(remK) = full(remK) - (newCnt.s + newCnt.w);
+    nextSt = mkUnlockedState(tg, cb, db, cntb, newCnt, cBlk2, dBlk, remK);
+    sh = ArcWeakShare { tg: tg, cb: cb, ctrlBlk: shK };
+    return (sh, nextSt);
+};
+
+impl<T> ArcInner<T> {
+    fn fromAddr(p: Addr<ArcInner<T>>, ghost blk: &Block<ArcInner<T>>) -> &ArcInner<T> from blk
+        [{
+            affirm base(*blk) === p;
+            affirm start(*blk) = 0;
+            affirm cap(*blk) = 1;
+            affirm count(*blk) = 1;
+            affirm filled(*blk, 0) = true;
+            affirm frac(*blk) > 0;
+        }]
+        [{ affirm *return === at(*blk, 0); }]
+    {
+        return Addr::getRef(p, 0, *blk);
+    };
+
+    fn tryAcquireState(self: &Self) -> (Int, ghost ArcInvState<ArcInner<T>, T>)
+        [{ }]
+        [{
+            affirm return.1.tag === (*self).inv.tag;
+            affirm return.1.ctrlBase === (*self).inv.ctrlBase;
+            affirm return.1.dataBase === (*self).inv.dataBase;
+            affirm return.1.countsBase === (*self).inv.countsBase;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state = 1;
+        }]
+    {
+        ghost lockDep = ArcInvState {
+            state: 1,
+            tag: self.inv.tag,
+            ctrlBase: self.inv.ctrlBase,
+            dataBase: self.inv.dataBase,
+            countsBase: self.inv.countsBase,
+            bag: emptyBag(),
+        };
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(0, 1, lockDep) };
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn acquireState(self: &Self) -> ghost ArcInvState<ArcInner<T>, T>
+        [{ }]
+        [{
+            affirm return.state = 0;
+            affirm return.tag === (*self).inv.tag;
+            affirm return.ctrlBase === (*self).inv.ctrlBase;
+            affirm return.dataBase === (*self).inv.dataBase;
+            affirm return.countsBase === (*self).inv.countsBase;
+        }]
+    {
+        tries = 0;
+        while tries < 1000000000 [{ affirm tries >= 0; affirm tries <= 1000000000; }] shrinks 1000000000 - tries {
+            if self.inv.load() = 0 {
+                (ok, ghost prev) = self.tryAcquireState();
+                if ok = 1 {
+                    return ghost prev;
+                };
+                ghost dDisc = discardEmptyState(prev);
+            };
+            dHint = intrinsic::spinHint();
+            tries = tries + 1;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn tryReleaseState(self: &Self, ghost nextSt: ArcInvState<ArcInner<T>, T>) -> (Int, ghost ArcInvState<ArcInner<T>, T>)
+        [{
+            affirm nextSt.state = 0;
+            affirm nextSt.tag === (*self).inv.tag;
+            affirm nextSt.ctrlBase === (*self).inv.ctrlBase;
+            affirm nextSt.dataBase === (*self).inv.dataBase;
+            affirm nextSt.countsBase === (*self).inv.countsBase;
+        }]
+        [{
+            affirm return.1.tag === (*self).inv.tag;
+            affirm return.1.ctrlBase === (*self).inv.ctrlBase;
+            affirm return.1.dataBase === (*self).inv.dataBase;
+            affirm return.1.countsBase === (*self).inv.countsBase;
+            affirm return.0 = 1 => return.1.state = 1;
+            affirm return.0 != 1 => return.1.state = 0;
+        }]
+    {
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(1, 0, nextSt) };
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn releaseState(self: &Self, ghost nextSt: ArcInvState<ArcInner<T>, T>) -> Int
+        [{
+            affirm nextSt.state = 0;
+            affirm nextSt.tag === (*self).inv.tag;
+            affirm nextSt.ctrlBase === (*self).inv.ctrlBase;
+            affirm nextSt.dataBase === (*self).inv.dataBase;
+            affirm nextSt.countsBase === (*self).inv.countsBase;
+        }]
+        [{ }]
+    {
+        (ok, ghost prev) = self.tryReleaseState(ghost nextSt);
+        if ok = 1 {
+            ghost dDisc = discardEmptyState(prev);
+            return 0;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn finishTeardown(self: &Self) -> Int [{ }] [{ }] {
+        ghost deadDep = ArcInvState {
+            state: 2,
+            tag: self.inv.tag,
+            ctrlBase: self.inv.ctrlBase,
+            dataBase: self.inv.dataBase,
+            countsBase: self.inv.countsBase,
+            bag: emptyBag(),
+        };
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(1, 2, deadDep) };
+        if ok {
+            ghost dDisc = discardEmptyState(prev);
+            return 0;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn readCounts(self: &Self) -> Int [{ }] [{ affirm return >= 1; }] {
+        ghost st = self.acquireState();
+        ArcInvState { state: s0, tag: tg, ctrlBase: cb, dataBase: db, countsBase: cntb, bag: bag } = st;
+        ArcBag { s: bs, w: bw, countsBlk: cBlk, dataBlk: dBlk, ctrlBlk: kBlk } = bag;
+        affirm s0 = 0;
+        affirm cap(cBlk) = 1;
+        ghost cnt = ArcCounts { s: bs, w: bw };
+        cur = Addr::get(self.countsPtr, 0, cBlk);
+        ghost nextSt = mkUnlockedState(tg, cb, db, cntb, cnt, cBlk, dBlk, kBlk);
+        dRel = self.releaseState(ghost nextSt);
+        return cur;
+    };
+
+    fn readStrong(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        cur = self.readCounts();
+        return cur / 1073741824;
+    };
+
+    fn readWeak(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        cur = self.readCounts();
+        sc = cur / 1073741824;
+        return cur - sc * 1073741824;
+    };
+
+    fn addStrong(self: &Self) -> ghost ArcStrongShare<ArcInner<T>, T>
+        [{ }]
+        [{
+            affirm return.tg === (*self).inv.tag;
+            affirm return.cb === (*self).inv.ctrlBase;
+            affirm return.db === (*self).inv.dataBase;
+        }]
+    {
+        ghost st = self.acquireState();
+        ArcInvState { state: s0, tag: tg, ctrlBase: cb, dataBase: db, countsBase: cntb, bag: bag } = st;
+        ArcBag { s: bs, w: bw, countsBlk: cBlk, dataBlk: dBlk, ctrlBlk: kBlk } = bag;
+        affirm s0 = 0;
+        affirm cap(cBlk) = 1;
+        ghost cnt = ArcCounts { s: bs, w: bw };
+        cur = Addr::get(self.countsPtr, 0, cBlk);
+        sc = cur / 1073741824;
+        wc = cur - sc * 1073741824;
+        ghost dDec = lemmaArcDecode(cur, sc, wc, cnt);
+        if sc >= 1 && sc + wc < 1073741823 {
+            affirm cnt.s >= 1;
+            ghost cBlk2 = writeCountSlot(self.countsPtr, ghost cBlk, cur + 1073741824);
+            (ghost sh, ghost nextSt) = ghostArcShareStrong(cur, sc, wc, tg, cb, db, cntb, cnt, cBlk2, dBlk, kBlk);
+            dRel = self.releaseState(ghost nextSt);
+            return ghost sh;
+        };
+        ghost keepSt = mkUnlockedState(tg, cb, db, cntb, cnt, cBlk, dBlk, kBlk);
+        dRel = self.releaseState(ghost keepSt);
+        return intrinsic::trap(102);
+    };
+
+    fn addWeak(self: &Self) -> ghost ArcWeakShare<ArcInner<T>>
+        [{ }]
+        [{
+            affirm return.tg === (*self).inv.tag;
+            affirm return.cb === (*self).inv.ctrlBase;
+        }]
+    {
+        ghost st = self.acquireState();
+        ArcInvState { state: s0, tag: tg, ctrlBase: cb, dataBase: db, countsBase: cntb, bag: bag } = st;
+        ArcBag { s: bs, w: bw, countsBlk: cBlk, dataBlk: dBlk, ctrlBlk: kBlk } = bag;
+        affirm s0 = 0;
+        affirm cap(cBlk) = 1;
+        ghost cnt = ArcCounts { s: bs, w: bw };
+        cur = Addr::get(self.countsPtr, 0, cBlk);
+        sc = cur / 1073741824;
+        wc = cur - sc * 1073741824;
+        if sc + wc < 1073741823 {
+            ghost cBlk2 = writeCountSlot(self.countsPtr, ghost cBlk, cur + 1);
+            (ghost sh, ghost nextSt) = ghostArcShareWeak(cur, sc, wc, tg, cb, db, cntb, cnt, cBlk2, dBlk, kBlk);
+            dRel = self.releaseState(ghost nextSt);
+            return ghost sh;
+        };
+        ghost keepSt = mkUnlockedState(tg, cb, db, cntb, cnt, cBlk, dBlk, kBlk);
+        dRel = self.releaseState(ghost keepSt);
+        return intrinsic::trap(102);
+    };
+
+    // Convert one strong reference to a weak reference (`s -> s - 1, w -> w + 1`).
+    // When `s == 1`, releases the lock BEFORE running `T::drop` and freeing `dataPtr`.
+    fn releaseStrong(self: &Self, ghost myData: Block<T>) -> Int
+        [{
+            affirm origin(myData) = (*self).inv.tag.dataOrigin;
+            affirm base(myData) === (*self).inv.dataBase;
+            affirm start(myData) = 0;
+            affirm cap(myData) = 1;
+            affirm count(myData) = 1;
+            affirm extent(origin(myData)) = 1;
+            affirm filled(myData, 0) = true;
+            affirm frac(myData) = 1;
+        }]
+        [{ }]
+    {
+        dp = self.dataPtr;
+        ghost st = self.acquireState();
+        ArcInvState { state: s0, tag: tg, ctrlBase: cb, dataBase: db, countsBase: cntb, bag: bag } = st;
+        ArcBag { s: bs, w: bw, countsBlk: cBlk, dataBlk: dBlk, ctrlBlk: kBlk } = bag;
+        affirm s0 = 0;
+        affirm cap(cBlk) = 1;
+        ghost cnt = ArcCounts { s: bs, w: bw };
+        cur = Addr::get(self.countsPtr, 0, cBlk);
+        sc = cur / 1073741824;
+        wc = cur - sc * 1073741824;
+        ghost dDec = lemmaArcDecode(cur, sc, wc, cnt);
+        if sc = 1 {
+            affirm cnt.s >= 1;
+            ghost cBlk2 = writeCountSlot(self.countsPtr, ghost cBlk, cur - 1073741824 + 1);
+            (ghost fullD, ghost nextSt) = ghostArcReleaseLast(cur, sc, wc, tg, cb, db, cntb, cnt, cBlk2, dBlk, myData, kBlk);
+            dRel = self.releaseState(ghost nextSt);
+            return freeDataSlot(dp, ghost fullD);
+        };
+        if sc > 1 {
+            affirm cnt.s >= 1;
+            ghost cBlk2 = writeCountSlot(self.countsPtr, ghost cBlk, cur - 1073741824 + 1);
+            ghost nextSt = ghostArcReleaseDec(cur, sc, wc, tg, cb, db, cntb, cnt, cBlk2, dBlk, myData, kBlk);
+            return self.releaseState(ghost nextSt);
+        };
+        return intrinsic::trap(102);
+    };
+};
+
+// ---- Public types: Arc<T> and Weak<T> (Send + Sync when T is Send + Sync) ----
+
+@sharesInner
+struct Weak<T> {
+    ptr: Addr<ArcInner<T>>,
+    ghost ctrlBlk: Block<ArcInner<T>>,
+} invariant [{
+    affirm base(ctrlBlk) === ptr;
+    affirm start(ctrlBlk) = 0;
+    affirm cap(ctrlBlk) = 1;
+    affirm count(ctrlBlk) = 1;
+    affirm extent(origin(ctrlBlk)) = 1;
+    affirm filled(ctrlBlk, 0) = true;
+    affirm frac(ctrlBlk) = 1;
+    affirm at(ctrlBlk, 0).inv.tag.ctrlOrigin = origin(ctrlBlk);
+    affirm at(ctrlBlk, 0).inv.ctrlBase === ptr;
+}];
+
+@sharesInner
+struct Arc<T> {
+    ptr: Addr<ArcInner<T>>,
+    dataPtr: Addr<T>,
+    ghost ctrlBlk: Block<ArcInner<T>>,
+    ghost dataBlk: Block<T>,
+} invariant [{
+    affirm base(ctrlBlk) === ptr;
+    affirm start(ctrlBlk) = 0;
+    affirm cap(ctrlBlk) = 1;
+    affirm count(ctrlBlk) = 1;
+    affirm extent(origin(ctrlBlk)) = 1;
+    affirm filled(ctrlBlk, 0) = true;
+    affirm frac(ctrlBlk) = 1;
+    affirm at(ctrlBlk, 0).inv.tag.ctrlOrigin = origin(ctrlBlk);
+    affirm at(ctrlBlk, 0).inv.ctrlBase === ptr;
+    affirm at(ctrlBlk, 0).inv.dataBase === dataPtr;
+    affirm origin(dataBlk) = at(ctrlBlk, 0).inv.tag.dataOrigin;
+    affirm base(dataBlk) === dataPtr;
+    affirm start(dataBlk) = 0;
+    affirm cap(dataBlk) = 1;
+    affirm count(dataBlk) = 1;
+    affirm extent(origin(dataBlk)) = 1;
+    affirm filled(dataBlk, 0) = true;
+    affirm frac(dataBlk) = 1;
+}];
+
+impl<T> Deref for Arc<T> {
+    type Target = T;
+    fn deref(self: &Self) -> &T from self [{ }] [{ }] {
+        return Addr::getRef(self.dataPtr, 0, self.dataBlk);
+    };
+};
+
+impl<T> Drop for Weak<T> {
+    fn drop(self: Self) -> Int {
+        p = self.ptr;
+        ghost myBlk = self.ctrlBlk;
+        inner = ArcInner::fromAddr(p, &myBlk);
+        cPtr = (*inner).countsPtr;
+        ghost st = (*inner).acquireState();
+        ArcInvState { state: s0, tag: tg, ctrlBase: cb, dataBase: db, countsBase: cntb, bag: bag } = st;
+        ArcBag { s: bs, w: bw, countsBlk: cBlk, dataBlk: dBlk, ctrlBlk: kBlk } = bag;
+        affirm s0 = 0;
+        affirm cap(cBlk) = 1;
+        ghost cnt = ArcCounts { s: bs, w: bw };
+        cur = Addr::get(cPtr, 0, cBlk);
+        sc = cur / 1073741824;
+        wc = cur - sc * 1073741824;
+        ghost dDec = lemmaArcDecode(cur, sc, wc, cnt);
+        if cur = 1 {
+            affirm cnt.s = 0;
+            affirm cnt.w = 1;
+            affirm frac(kBlk) = full(kBlk) - 1;
+            ghost dDropEmpty = Block::discardEmpty(dBlk);
+            ghost fullK = Block::unshare(kBlk, myBlk);
+            affirm frac(fullK) = full(fullK);
+            dFin = (*inner).finishTeardown();
+            dFreeC = freeCountSlot(cPtr, ghost cBlk);
+            return freeArcInner(p, ghost fullK);
+        };
+        if cur > 1 && wc >= 1 {
+            ghost cBlk2 = writeCountSlot(cPtr, ghost cBlk, cur - 1);
+            ghost nextSt = ghostArcWeakDropDec(cur, sc, wc, tg, cb, db, cntb, cnt, cBlk2, dBlk, kBlk, myBlk);
+            return (*inner).releaseState(ghost nextSt);
+        };
+        return intrinsic::trap(102);
+    };
+};
+
+impl<T> Drop for Arc<T> {
+    fn drop(self: Self) -> Int {
+        p = self.ptr;
+        ghost myCtrl = self.ctrlBlk;
+        ghost myData = self.dataBlk;
+        inner = ArcInner::fromAddr(p, &myCtrl);
+        dRel = (*inner).releaseStrong(ghost myData);
+        w = Weak { ptr: p, ctrlBlk: myCtrl };
+        return 0;
+    };
+};
+
+fn publishArc<T>(
+    p: Addr<ArcInner<T>>,
+    dp: Addr<T>,
+    ghost myCtrl: Block<ArcInner<T>>,
+    ghost myData: Block<T>,
+    ghost initSt: ArcInvState<ArcInner<T>, T>
+) -> Arc<T>
+    [{
+        affirm initSt.state = 0;
+        affirm base(myCtrl) === p;
+        affirm start(myCtrl) = 0;
+        affirm cap(myCtrl) = 1;
+        affirm count(myCtrl) = 1;
+        affirm extent(origin(myCtrl)) = 1;
+        affirm filled(myCtrl, 0) = true;
+        affirm frac(myCtrl) = 1;
+        affirm at(myCtrl, 0).inv.tag === initSt.tag;
+        affirm at(myCtrl, 0).inv.tag.ctrlOrigin = origin(myCtrl);
+        affirm at(myCtrl, 0).inv.ctrlBase === p;
+        affirm at(myCtrl, 0).inv.dataBase === dp;
+        affirm initSt.ctrlBase === p;
+        affirm initSt.dataBase === dp;
+        affirm initSt.countsBase === at(myCtrl, 0).inv.countsBase;
+        affirm origin(myData) = at(myCtrl, 0).inv.tag.dataOrigin;
+        affirm base(myData) === dp;
+        affirm start(myData) = 0;
+        affirm cap(myData) = 1;
+        affirm count(myData) = 1;
+        affirm extent(origin(myData)) = 1;
+        affirm filled(myData, 0) = true;
+        affirm frac(myData) = 1;
+    }]
+    [{ }]
+{
+    inner = ArcInner::fromAddr(p, &myCtrl);
+    dPub = (*inner).releaseState(ghost initSt);
+    return Arc { ptr: p, dataPtr: dp, ctrlBlk: myCtrl, dataBlk: myData };
+};
+
+fn finishArcNew<T>(
+    p: Addr<ArcInner<T>>,
+    dp: Addr<T>,
+    cp: Addr<Int>,
+    ghost tg: ArcTag,
+    ghost ctrlBlk1: Block<ArcInner<T>>,
+    ghost dataBlk1: Block<T>,
+    ghost countsBlk1: Block<Int>
+) -> Arc<T>
+    [{
+        affirm tg.ctrlOrigin = origin(ctrlBlk1);
+        affirm tg.dataOrigin = origin(dataBlk1);
+        affirm tg.countsOrigin = origin(countsBlk1);
+        affirm base(ctrlBlk1) === p;
+        affirm start(ctrlBlk1) = 0;
+        affirm cap(ctrlBlk1) = 1;
+        affirm count(ctrlBlk1) = 1;
+        affirm extent(origin(ctrlBlk1)) = 1;
+        affirm filled(ctrlBlk1, 0) = true;
+        affirm frac(ctrlBlk1) = full(ctrlBlk1);
+        affirm at(ctrlBlk1, 0).inv.tag === tg;
+        affirm at(ctrlBlk1, 0).inv.ctrlBase === p;
+        affirm at(ctrlBlk1, 0).inv.dataBase === dp;
+        affirm at(ctrlBlk1, 0).inv.countsBase === cp;
+        affirm base(dataBlk1) === dp;
+        affirm start(dataBlk1) = 0;
+        affirm cap(dataBlk1) = 1;
+        affirm count(dataBlk1) = 1;
+        affirm extent(origin(dataBlk1)) = 1;
+        affirm filled(dataBlk1, 0) = true;
+        affirm frac(dataBlk1) = full(dataBlk1);
+        affirm base(countsBlk1) === cp;
+        affirm start(countsBlk1) = 0;
+        affirm cap(countsBlk1) = 1;
+        affirm count(countsBlk1) = 1;
+        affirm extent(origin(countsBlk1)) = 1;
+        affirm filled(countsBlk1, 0) = true;
+        affirm frac(countsBlk1) = full(countsBlk1);
+        affirm at(countsBlk1, 0) = 1073741824;
+    }]
+    [{ }]
+{
+    (ghost myCtrl, ghost remCtrl) = Block::share(ctrlBlk1, 1);
+    affirm filled(myCtrl, 0) = true;
+    affirm at(myCtrl, 0).inv.tag === tg;
+    affirm at(myCtrl, 0).inv.ctrlBase === p;
+    affirm at(myCtrl, 0).inv.dataBase === dp;
+    affirm at(myCtrl, 0).inv.countsBase === cp;
+    affirm extent(origin(myCtrl)) = 1;
+    (ghost myData, ghost remData) = Block::share(dataBlk1, 1);
+    affirm filled(myData, 0) = true;
+    affirm extent(origin(myData)) = 1;
+    ghost initSt = mkUnlockedState(tg, p, dp, cp, ArcCounts { s: 1, w: 0 }, countsBlk1, remData, remCtrl);
+    return publishArc(p, dp, ghost myCtrl, ghost myData, ghost initSt);
+};
+
+fn makeArcInner<T>(
+    p: Addr<ArcInner<T>>,
+    dp: Addr<T>,
+    cp: Addr<Int>,
+    ghost tg: ArcTag
+) -> ArcInner<T>
+    [{ }]
+    [{
+        affirm return.inv.tag === tg;
+        affirm return.inv.ctrlBase === p;
+        affirm return.inv.dataBase === dp;
+        affirm return.inv.countsBase === cp;
+    }]
+{
+    ghost st1 = ArcInvState {
+        state: 1,
+        tag: tg,
+        ctrlBase: p,
+        dataBase: dp,
+        countsBase: cp,
+        bag: emptyBag(),
+    };
+    inv = ArcInv::new(1, ghost tg, p, dp, cp, ghost st1);
+    return ArcInner { inv: inv, dataPtr: dp, countsPtr: cp };
+};
+
+impl<T> Arc<T> {
+    fn new(value: T) -> Self [{ }] [{ }] {
+        (dp, ghost db0) = Addr::alloc(1);
+        affirm extent(origin(db0)) = 1;
+        ghost db1 = Addr::write(dp, 0, value, db0);
+        affirm extent(origin(db1)) = 1;
+        (cp, ghost cb0) = Addr::alloc(1);
+        affirm extent(origin(cb0)) = 1;
+        ghost cb1 = Addr::write(cp, 0, 1073741824, cb0);
+        affirm extent(origin(cb1)) = 1;
+        (p, ghost kb0) = Addr::alloc(1);
+        affirm extent(origin(kb0)) = 1;
+        ghost tg = makeArcTag(&kb0, &db1, &cb1);
+        innerVal = makeArcInner(p, dp, cp, ghost tg);
+        ghost kb1 = Addr::write(p, 0, innerVal, kb0);
+        affirm extent(origin(kb1)) = 1;
+        return finishArcNew(p, dp, cp, ghost tg, ghost kb1, ghost db1, ghost cb1);
+    };
+
+    fn clone(self: &Self) -> Self [{ }] [{ }] {
+        inner = ArcInner::fromAddr(self.ptr, &self.ctrlBlk);
+        ghost sh = (*inner).addStrong();
+        ArcStrongShare { tg: tg, cb: cb, db: db, ctrlBlk: shCtrl, dataBlk: shData } = sh;
+        ghost shCtrl = Block::disjoint(shCtrl, &self.ctrlBlk);
+        return Self { ptr: self.ptr, dataPtr: self.dataPtr, ctrlBlk: shCtrl, dataBlk: shData };
+    };
+
+    fn downgrade(self: &Self) -> Weak<T> [{ }] [{ }] {
+        inner = ArcInner::fromAddr(self.ptr, &self.ctrlBlk);
+        ghost sh = (*inner).addWeak();
+        ArcWeakShare { tg: tg, cb: cb, ctrlBlk: shCtrl } = sh;
+        ghost shCtrl = Block::disjoint(shCtrl, &self.ctrlBlk);
+        return Weak { ptr: self.ptr, ctrlBlk: shCtrl };
+    };
+
+    fn strongCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        inner = ArcInner::fromAddr(self.ptr, &self.ctrlBlk);
+        return (*inner).readStrong();
+    };
+
+    fn weakCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        inner = ArcInner::fromAddr(self.ptr, &self.ctrlBlk);
+        return (*inner).readWeak();
+    };
+
+    fn ptrEq(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+        return Addr::toInt(self.ptr) = Addr::toInt(other.ptr);
+    };
+
+    fn tryUnwrap(self: Self) -> Result<T, Self> [{ }] [{ }] {
+        Arc { ptr: p, dataPtr: dp, ctrlBlk: myCtrl, dataBlk: myData } = self;
+        inner = ArcInner::fromAddr(p, &myCtrl);
+        cPtr = (*inner).countsPtr;
+        ghost st = (*inner).acquireState();
+        ArcInvState { state: s0, tag: tg, ctrlBase: cb, dataBase: db, countsBase: cntb, bag: bag } = st;
+        ArcBag { s: bs, w: bw, countsBlk: cBlk, dataBlk: dBlk, ctrlBlk: kBlk } = bag;
+        affirm s0 = 0;
+        affirm cap(cBlk) = 1;
+        ghost cnt = ArcCounts { s: bs, w: bw };
+        cur = Addr::get(cPtr, 0, cBlk);
+        sc = cur / 1073741824;
+        wc = cur - sc * 1073741824;
+        ghost dDec = lemmaArcDecode(cur, sc, wc, cnt);
+        if sc = 1 {
+            affirm cnt.s >= 1;
+            ghost cBlk2 = writeCountSlot(cPtr, ghost cBlk, cur - 1073741824 + 1);
+            (ghost fullD, ghost nextSt) = ghostArcReleaseLast(cur, sc, wc, tg, cb, db, cntb, cnt, cBlk2, dBlk, myData, kBlk);
+            dRel = (*inner).releaseState(ghost nextSt);
+            val = takeDataSlot(dp, ghost fullD);
+            w = Weak { ptr: p, ctrlBlk: myCtrl };
+            return Result::Ok { value: val };
+        };
+        ghost keepSt = mkUnlockedState(tg, cb, db, cntb, cnt, cBlk, dBlk, kBlk);
+        dRel = (*inner).releaseState(ghost keepSt);
+        return Result::Err { error: Self { ptr: p, dataPtr: dp, ctrlBlk: myCtrl, dataBlk: myData } };
+    };
+};
+
+fn finishWeakUpgrade<T>(
+    p: Addr<ArcInner<T>>,
+    dp: Addr<T>,
+    ghost weakBlk: &Block<ArcInner<T>>,
+    ghost sh: ArcStrongShare<ArcInner<T>, T>
+) -> Option<Arc<T>>
+    [{
+        affirm base(*weakBlk) === p;
+        affirm start(*weakBlk) = 0;
+        affirm cap(*weakBlk) = 1;
+        affirm count(*weakBlk) = 1;
+        affirm extent(origin(*weakBlk)) = 1;
+        affirm filled(*weakBlk, 0) = true;
+        affirm frac(*weakBlk) = 1;
+        affirm at(*weakBlk, 0).inv.tag.ctrlOrigin = origin(*weakBlk);
+        affirm at(*weakBlk, 0).inv.ctrlBase === p;
+        affirm at(*weakBlk, 0).inv.dataBase === dp;
+        affirm sh.tg === at(*weakBlk, 0).inv.tag;
+        affirm sh.cb === p;
+        affirm sh.db === dp;
+    }]
+    [{ }]
+{
+    ArcStrongShare { tg: stg, cb: scb, db: sdb, ctrlBlk: shK, dataBlk: shD } = sh;
+    ghost shK = Block::disjoint(shK, weakBlk);
+    return Option::Some { value: Arc { ptr: p, dataPtr: dp, ctrlBlk: shK, dataBlk: shD } };
+};
+
+impl<T> Weak<T> {
+    fn upgrade(self: &Self) -> Option<Arc<T>> [{ }] [{ }] {
+        p = self.ptr;
+        inner = ArcInner::fromAddr(p, &self.ctrlBlk);
+        dp = (*inner).dataPtr;
+        cPtr = (*inner).countsPtr;
+        ghost st = (*inner).acquireState();
+        ArcInvState { state: s0, tag: tg, ctrlBase: cb, dataBase: db, countsBase: cntb, bag: bag } = st;
+        ArcBag { s: bs, w: bw, countsBlk: cBlk, dataBlk: dBlk, ctrlBlk: kBlk } = bag;
+        affirm s0 = 0;
+        affirm cap(cBlk) = 1;
+        ghost cnt = ArcCounts { s: bs, w: bw };
+        cur = Addr::get(cPtr, 0, cBlk);
+        sc = cur / 1073741824;
+        wc = cur - sc * 1073741824;
+        ghost dDec = lemmaArcDecode(cur, sc, wc, cnt);
+        if sc = 0 {
+            ghost keepSt = mkUnlockedState(tg, cb, db, cntb, cnt, cBlk, dBlk, kBlk);
+            dRel = (*inner).releaseState(ghost keepSt);
+            return Option::None;
+        };
+        if sc + wc < 1073741823 {
+            affirm cnt.s >= 1;
+            affirm cb === p;
+            affirm db === dp;
+            affirm cntb === cPtr;
+            ghost cBlk2 = writeCountSlot(cPtr, ghost cBlk, cur + 1073741824);
+            (ghost sh, ghost nextSt) = ghostArcShareStrong(cur, sc, wc, tg, p, dp, cPtr, cnt, cBlk2, dBlk, kBlk);
+            dRel = (*inner).releaseState(ghost nextSt);
+            return finishWeakUpgrade(p, dp, &self.ctrlBlk, ghost sh);
+        };
+        ghost keepSt = mkUnlockedState(tg, cb, db, cntb, cnt, cBlk, dBlk, kBlk);
+        dRel = (*inner).releaseState(ghost keepSt);
+        return intrinsic::trap(102);
+    };
+
+    fn clone(self: &Self) -> Self [{ }] [{ }] {
+        inner = ArcInner::fromAddr(self.ptr, &self.ctrlBlk);
+        ghost sh = (*inner).addWeak();
+        ArcWeakShare { tg: tg, cb: cb, ctrlBlk: shCtrl } = sh;
+        ghost shCtrl = Block::disjoint(shCtrl, &self.ctrlBlk);
+        return Self { ptr: self.ptr, ctrlBlk: shCtrl };
+    };
+
+    fn strongCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        inner = ArcInner::fromAddr(self.ptr, &self.ctrlBlk);
+        return (*inner).readStrong();
+    };
+
+    fn weakCount(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
+        inner = ArcInner::fromAddr(self.ptr, &self.ctrlBlk);
+        return (*inner).readWeak();
+    };
+
+    fn ptrEq(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+        return Addr::toInt(self.ptr) = Addr::toInt(other.ptr);
+    };
+};

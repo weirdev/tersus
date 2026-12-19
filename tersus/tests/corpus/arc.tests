@@ -1,0 +1,486 @@
+CASE arc / Arc<Int> new, deref, clone, strongCount, weakCount, ptrEq
+KIND run-eq
+EXPECT 3
+49
+SOURCE 304
+import std::arc { Arc };
+
+a1 = Arc::new(40);
+a2 = a1.clone();
+a3 = Arc::new(40);
+s1 = a1.strongCount();
+w1 = a1.weakCount();
+eq12 = if a1.ptrEq(&a2) { 1 } else { 0 };
+eq13 = if a1.ptrEq(&a3) { 1 } else { 0 };
+if s1 != 2 || w1 != 0 || eq12 != 1 || eq13 != 0 { return 0 - 1; };
+return *a1 + s1 + eq12 + 6;
+END
+CASE arc / Arc<List<Int>> non-Copy heap value shared across OS threads
+KIND run-eq
+EXPECT 4
+120
+SOURCE 516
+import std::arc { Arc };
+import std::thread { Thread };
+
+a1 = Arc::new([10, 20, 30]);
+a2 = a1.clone();
+a3 = a1.clone();
+t1 = Thread::spawn(move fn() -> Int {
+    xs = a2.deref();
+    if size(xs) < 3 { return 0 - 1; };
+    return xs.get(0) + xs.get(1);
+});
+t2 = Thread::spawn(move fn() -> Int {
+    xs = a3.deref();
+    if size(xs) < 3 { return 0 - 1; };
+    return xs.get(1) + xs.get(2);
+});
+r1 = t1.join();
+r2 = t2.join();
+xs = a1.deref();
+if size(xs) < 3 { return 0 - 2; };
+return r1 + r2 + xs.get(0) + xs.get(2);
+END
+CASE arc / multi-threaded Arc clone, deref, and drop across 4 OS threads
+KIND run-eq
+EXPECT 3
+84
+SOURCE 428
+import std::arc { Arc };
+import std::thread { Thread };
+
+a = Arc::new(21);
+c1 = a.clone();
+c2 = a.clone();
+c3 = a.clone();
+t1 = Thread::spawn(move fn() -> Int {
+    b = c1.clone();
+    return *b;
+});
+t2 = Thread::spawn(move fn() -> Int {
+    b = c2.clone();
+    return *b;
+});
+t3 = Thread::spawn(move fn() -> Int {
+    b = c3.clone();
+    return *b;
+});
+v1 = t1.join();
+v2 = t2.join();
+v3 = t3.join();
+return v1 + v2 + v3 + *a;
+END
+CASE arc / shared &Arc<Int> borrowed across Thread::spawn (Sync)
+KIND run-eq
+EXPECT 3
+66
+SOURCE 206
+import std::arc { Arc };
+import std::thread { Thread };
+
+a = Arc::new(22);
+t1 = Thread::spawn(fn() -> Int => *a);
+t2 = Thread::spawn(fn() -> Int => *a);
+v1 = t1.join();
+v2 = t2.join();
+return v1 + v2 + *a;
+END
+CASE arc / Weak upgrade across OS threads before and after last Arc drop
+KIND run-eq
+EXPECT 3
+87
+SOURCE 556
+import std::arc { Arc };
+import std::thread { Thread };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+a1 = Arc::new(42);
+w1 = a1.downgrade();
+w2 = w1.clone();
+if !w1.ptrEq(&w2) { return 0 - 1; };
+t = Thread::spawn(move fn() -> Int {
+    up = w2.upgrade();
+    if !(up is Option::Some) { return 0 - 1; };
+    a = up.unwrap();
+    return *a;
+});
+v = t.join();
+if v != 42 { return 0 - 2; };
+d1 = dropVal(a1);
+if w1.strongCount() != 0 || w1.weakCount() != 1 { return 0 - 3; };
+upAfter = w1.upgrade();
+if upAfter is Option::Some { return 0 - 4; };
+return v + 45;
+END
+CASE arc / eager drop of T outside lock while Weak stays alive (same-Arc re-entrant drop safe)
+KIND run-eq
+EXPECT 3
+20
+SOURCE 1215
+import std::arc { Arc, Weak };
+import std::cell { Cell, RefCell };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+// Drops while a Weak to the SAME Arc is inside DropWatcher; calling strongCount/weakCount/upgrade
+// on that Weak inside Drop proves ArcInv was released BEFORE running T::drop (no deadlock).
+struct SelfWeakArc {
+    pub log: Arc<Cell<Int>>,
+    pub back: Arc<RefCell<Option<Weak<SelfWeakArc>>>>,
+};
+
+impl Drop for SelfWeakArc {
+    fn drop(self: Self) -> Int {
+        opt = (*self.back).replace(Option::None);
+        match opt {
+            Option::Some { value: w } => {
+                sc = w.strongCount();
+                wc = w.weakCount();
+                up = w.upgrade();
+                upNone = if up is Option::Some { 0 } else { 1 };
+                old = (*self.log).replace(sc * 100 + wc * 10 + upNone - 1);
+                dw = dropVal(w);
+            },
+            Option::None => { },
+        };
+        return 0;
+    };
+};
+
+log = Arc::new(Cell::new(0));
+slot = Arc::new(RefCell::new(Option::None));
+a = Arc::new(SelfWeakArc { log: log.clone(), back: slot.clone() });
+wBack = a.downgrade();
+prev = (*slot).replace(Option::Some { value: wBack });
+da = dropVal(a);
+return (*log).get();
+END
+CASE arc / tryUnwrap succeeds on unique strong with live Weak, fails when shared
+KIND run-eq
+EXPECT 3
+99
+SOURCE 562
+import std::arc { Arc };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+a1 = Arc::new(99);
+a2 = a1.clone();
+w = a1.downgrade();
+resFail = a1.tryUnwrap();
+if !(resFail is Result::Err) { return 0 - 1; };
+a1b = resFail.unwrapErr();
+if a1b.strongCount() != 2 { return 0 - 2; };
+d2 = dropVal(a2);
+if a1b.strongCount() != 1 || w.weakCount() != 1 { return 0 - 3; };
+resOk = a1b.tryUnwrap();
+if !(resOk is Result::Ok) { return 0 - 4; };
+val = resOk.unwrap();
+if w.strongCount() != 0 { return 0 - 5; };
+up = w.upgrade();
+if up is Option::Some { return 0 - 6; };
+return val;
+END
+CASE arc / @sharesInner rejects moving Arc<RefCell<Int>> into Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 240
+import std::arc { Arc };
+import std::cell { RefCell };
+import std::thread { Thread };
+
+a = Arc::new(RefCell::new(1));
+a2 = a.clone();
+t = Thread::spawn(move fn() -> Int => (*a2).withBorrow(fn(self, x: &Int) -> Int => *x));
+return t.join();
+END
+CASE arc / @sharesInner rejects moving Arc<Cell<Int>> into Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 197
+import std::arc { Arc };
+import std::cell { Cell };
+import std::thread { Thread };
+
+a = Arc::new(Cell::new(1));
+a2 = a.clone();
+t = Thread::spawn(move fn() -> Int => (*a2).get());
+return t.join();
+END
+CASE arc / @sharesInner rejects moving Weak<RefCell<Int>> into Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 210
+import std::arc { Arc };
+import std::cell { RefCell };
+import std::thread { Thread };
+
+a = Arc::new(RefCell::new(1));
+w = a.downgrade();
+t = Thread::spawn(move fn() -> Int => w.strongCount());
+return t.join();
+END
+CASE arc / @sharesInner rejects returning Arc<RefCell<Int>> from Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 232
+import std::arc { Arc };
+import std::cell { RefCell };
+import std::thread { Thread };
+
+t = Thread::spawn(fn() -> Arc<RefCell<Int>> => Arc::new(RefCell::new(5)));
+a = t.join();
+return (*a).withBorrow(fn(self, x: &Int) -> Int => *x);
+END
+CASE arc / @notSend rejects moving Arc<Rc<Int>> into Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 167
+import std::arc { Arc };
+import std::rc { Rc };
+import std::thread { Thread };
+
+a = Arc::new(Rc::new(7));
+t = Thread::spawn(move fn() -> Int => **a);
+return t.join();
+END
+CASE arc / @sharesInner attribute rejects arguments
+KIND check-fail
+EXPECT 31
+@sharesInner takes no arguments
+SOURCE 57
+@sharesInner("bad")
+struct Bad { pub x: Int };
+return 0;
+END
+CASE arc / @sharesInner attribute rejects non-struct/enum items
+KIND check-fail
+EXPECT 52
+@sharesInner can only be applied to a struct or enum
+SOURCE 58
+@sharesInner
+fn bad() -> Int { return 0; };
+return bad();
+END
+CASE arc / zero assumptions on multi-threaded Arc<T> and Weak<T>
+KIND assumptions-eq
+EXPECT 15
+No assumptions
+SOURCE 400
+import std::arc { Arc };
+import std::thread { Thread };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+a1 = Arc::new([1, 2, 3]);
+a2 = a1.clone();
+w = a1.downgrade();
+w2 = w.clone();
+t = Thread::spawn(move fn() -> Int => size(a2.deref()));
+n = t.join();
+res = a1.tryUnwrap();
+v = if res is Result::Ok { size(res.unwrap()) } else { 0 };
+up = w2.upgrade();
+return n + v + w.strongCount() + w2.weakCount();
+END
+CASE arc / tryUnwrap with weakCount == 0 tears down control block cleanly
+KIND run-eq
+EXPECT 4
+123
+SOURCE 195
+import std::arc { Arc };
+
+a = Arc::new(123);
+if a.strongCount() != 1 || a.weakCount() != 0 { return 0 - 1; };
+res = a.tryUnwrap();
+if !(res is Result::Ok) { return 0 - 2; };
+return res.unwrap();
+END
+CASE arc / contended multi-threaded Weak::upgrade racing Arc::drop and concurrent Weak::drop
+KIND run-eq
+EXPECT 2
+1
+SOURCE 702
+import std::arc { Arc };
+import std::thread { Thread };
+
+fn dropVal<T>(x: T) -> Int { return 0; };
+
+a = Arc::new(42);
+w1 = a.downgrade();
+w2 = w1.clone();
+w3 = w1.clone();
+t1 = Thread::spawn(move fn() -> Int {
+    up = w1.upgrade();
+    v = if up is Option::Some { *(up.unwrap()) } else { 42 };
+    return if v = 42 { 1 } else { 0 };
+});
+t2 = Thread::spawn(move fn() -> Int {
+    up = w2.upgrade();
+    v = if up is Option::Some { *(up.unwrap()) } else { 42 };
+    return if v = 42 { 1 } else { 0 };
+});
+t3 = Thread::spawn(move fn() -> Int {
+    dw = dropVal(w3);
+    return 1;
+});
+da = dropVal(a);
+r1 = t1.join();
+r2 = t2.join();
+r3 = t3.join();
+return if r1 = 1 && r2 = 1 && r3 = 1 { 1 } else { 0 };
+END
+CASE arc / shared atomic_invariant with pub ghost context parameter
+KIND run-eq
+EXPECT 2
+7
+SOURCE 314
+ghost struct Meta { pub k: Int };
+impl Clone for Meta { };
+impl Copy for Meta { };
+
+atomic_invariant shared SharedMeta(state: Int, pub ghost meta: Meta) {
+    invariant [{ affirm state >= 0; }];
+    step [{ affirm new >= 0; }];
+};
+
+s1 = SharedMeta::new(7, ghost Meta { k: 99 });
+s2 = s1.share();
+return s2.load();
+END
+CASE arc / @sharesInner rejects narrowed enum variant holding Arc<RefCell<Int>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 370
+import std::arc { Arc };
+import std::cell { RefCell };
+import std::thread { Thread };
+
+enum Holder { A { x: Arc<RefCell<Int>> }, B };
+
+a = Arc::new(RefCell::new(1));
+h = Holder::A { x: a.clone() };
+if h is Holder::A {
+    v = h as Holder::A;
+    t = Thread::spawn(move fn() -> Int => (*v.x).withBorrow(fn(self, n: &Int) -> Int => *n));
+    return t.join();
+};
+return 0;
+END
+CASE arc / @sharesInner rejects &'a Arc<RefCell<Int>> (lref) in lifetime-generic struct across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 301
+import std::arc { Arc };
+import std::cell { RefCell };
+import std::thread { Thread };
+
+struct Tag<'a> { pub x: &'a Arc<RefCell<Int>> };
+
+a = Arc::new(RefCell::new(1));
+tag = Tag { x: &a };
+t = Thread::spawn(move fn() -> Int => (*(*tag.x)).withBorrow(fn(self, n: &Int) -> Int => *n));
+return t.join();
+END
+CASE arc / @sharesInner rejects boxing ClosureOnce capturing Arc<Cell<Int>>
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 169
+import std::arc { Arc };
+import std::cell { Cell };
+
+a = Arc::new(Cell::new(0));
+let f: ClosureOnce<fn() -> Int> = move fn(self) -> Int => (*a).replace(42);
+return f();
+END
+CASE arc / @sharesInner rejects Arc<Closure<fn() -> Int>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 281
+import std::arc { Arc };
+import std::cell { Cell };
+import std::thread { Thread };
+
+c = Cell::new(0);
+let f: Closure<fn() -> Int> = move fn(&self) -> Int => c.replace(c.get() + 1);
+a = Arc::new(f);
+a2 = a.clone();
+t = Thread::spawn(move fn() -> Int ~ => (*a2)());
+return t.join();
+END
+CASE arc / @sharesInner rejects generic Thread::spawn wrapper instantiated with Arc<Cell<Int>>
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 294
+import std::arc { Arc };
+import std::cell { Cell };
+import std::thread { Thread };
+
+fn wrapSpawn<T: NoRef, F: Fn(self) -> T>(f: F) -> Thread<T> {
+    return Thread::spawn(f);
+};
+
+a = Arc::new(Cell::new(0));
+a2 = a.clone();
+t = wrapSpawn(move fn() -> Int => (*a2).replace(42));
+return t.join();
+END
+CASE arc / @sharesInner rejects List<Arc<RefCell<Int>>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 188
+import std::arc { Arc };
+import std::cell { RefCell };
+import std::thread { Thread };
+
+xs = [Arc::new(RefCell::new(1))];
+t = Thread::spawn(move fn() -> Int => size(&xs));
+return t.join();
+END
+CASE arc / @sharesInner rejects returning Weak<RefCell<Int>> from Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 243
+import std::arc { Arc, Weak };
+import std::cell { RefCell };
+import std::thread { Thread };
+
+t = Thread::spawn(fn() -> Weak<RefCell<Int>> {
+    a = Arc::new(RefCell::new(5));
+    return a.downgrade();
+});
+w = t.join();
+return w.strongCount();
+END
+CASE arc / @sharesInner enum rejects holding RefCell<Int> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 271
+import std::cell { RefCell };
+import std::thread { Thread };
+
+@sharesInner
+enum SharedBox<T> {
+    Hold { v: T },
+    Empty,
+};
+
+b = SharedBox::Hold { v: RefCell::new(1) };
+t = Thread::spawn(move fn() -> Int => if b is SharedBox::Hold { 1 } else { 0 });
+return t.join();
+END

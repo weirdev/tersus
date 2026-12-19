@@ -1395,17 +1395,47 @@ fn mayHoldLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
         ty = clone(get(&queue, qi));
         qi = qi + 1;
         if size(&ty) > 0 {
-            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "sref") {
+                queue.push(sliceTokens(&ty, 1, size(&ty)));
+            } else if wordIs(&ty, 0, "lref") {
+                queue.push(sliceTokens(&ty, 2, size(&ty)));
+            } else if wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
                 queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
             } else if wordIs(&ty, 0, "tuple") {
                 for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if wordIs(&ty, 0, "closure") || wordIs(&ty, 0, "closuremut") || wordIs(&ty, 0, "closureonce") || wordIs(&ty, 0, "proj") {
+                return true;
+            } else if wordIs(&ty, 0, "variant") {
+                v = textAt(&ty, 1);
+                own = ownerOf(mp, &v);
+                if size(&own.bytes) > 0 {
+                    ownBase = baseNameOf(&own);
+                    if isLocalCellType(mp, &ownBase, &own) { return true; };
+                };
+                if !HashSet::contains(&seen, &v) {
+                    seen.insert(clone(v));
+                    if size(&own.bytes) > 0 && mp.table.decls.contains(&own) {
+                        d = mp.table.decls.lookupRef(&own);
+                        if !(*d).isStruct {
+                            vs = clone((*d).enumVariants);
+                            for vr in &vs {
+                                if vr.name = v {
+                                    for f in &vr.fields { queue.push(clone(f.ty)); };
+                                };
+                            };
+                        };
+                    };
+                };
             } else if wordIs(&ty, 0, "named") {
                 base = textAt(&ty, 1);
                 inst = instanceNameAt(&ty, 0);
                 if isLocalCellType(mp, &base, &inst) { return true; };
                 if !HashSet::contains(&seen, &inst) {
                     seen.insert(clone(inst));
-                    if mp.table.decls.contains(&inst) {
+                    ld = loanDeclaration(mp, &ty, &inst);
+                    if ld.found {
+                        for ft in &ld.fields { queue.push(clone(ft)); };
+                    } else if mp.table.decls.contains(&inst) {
                         d = mp.table.decls.lookupRef(&inst);
                         if (*d).isStruct {
                             fs = clone((*d).structFields);
@@ -1424,8 +1454,33 @@ fn mayHoldLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
     return false;
 };
 
-// Whether a type (e.g. a Thread::spawn closure capture) shares a reference to a !Sync
-// RawCell or local_invariant type.
+fn isSharesInnerDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    if tid < 0 || tid >= size(defs) { return false; };
+    d = get(defs, tid);
+    for a in &d.attrs {
+        if a.name = "sharesInner" { return true; };
+    };
+    return false;
+};
+
+fn isSharesInnerName(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
+    tid = HashMap::lookup(&mp.typeDefIds, inst, 0 - 1);
+    if tid >= 0 && isSharesInnerDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, base, 0 - 1);
+    if tid2 >= 0 && isSharesInnerDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+
+fn isSharesInnerType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if !wordIs(ty, 0, "named") || size(ty) < 2 { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    return isSharesInnerName(mp, &base, &inst);
+};
+
+// Whether a type (e.g. a Thread::spawn closure capture, return value, or boxed closure capture)
+// shares a reference (directly via `&`/`&mut`/`sref`/`lref` or through a `@sharesInner` handle
+// like `Arc`/`Weak`) to a !Sync RawCell, local_invariant, or opaque boxed closure.
 fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
     let seen: HashSet<String> = HashSet::new();
     queue = [clone(startTy)];
@@ -1434,18 +1489,52 @@ fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
         ty = clone(get(&queue, qi));
         qi = qi + 1;
         if size(&ty) > 0 {
-            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") {
+            if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "sref") {
                 inner = sliceTokens(&ty, 1, size(&ty));
+                if mayHoldLocalCell(mp, &inner) { return true; };
+            } else if wordIs(&ty, 0, "lref") {
+                inner = sliceTokens(&ty, 2, size(&ty));
                 if mayHoldLocalCell(mp, &inner) { return true; };
             } else if wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
                 queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
             } else if wordIs(&ty, 0, "tuple") {
                 for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if wordIs(&ty, 0, "proj") {
+                return true;
+            } else if wordIs(&ty, 0, "variant") {
+                v = textAt(&ty, 1);
+                own = ownerOf(mp, &v);
+                if size(&own.bytes) > 0 {
+                    ownBase = baseNameOf(&own);
+                    if isSharesInnerName(mp, &ownBase, &own) && mayHoldLocalCell(mp, &ty) {
+                        return true;
+                    };
+                };
+                if !HashSet::contains(&seen, &v) {
+                    seen.insert(clone(v));
+                    if size(&own.bytes) > 0 && mp.table.decls.contains(&own) {
+                        d = mp.table.decls.lookupRef(&own);
+                        if !(*d).isStruct {
+                            vs = clone((*d).enumVariants);
+                            for vr in &vs {
+                                if vr.name = v {
+                                    for f in &vr.fields { queue.push(clone(f.ty)); };
+                                };
+                            };
+                        };
+                    };
+                };
             } else if wordIs(&ty, 0, "named") {
+                if isSharesInnerType(mp, &ty) && mayHoldLocalCell(mp, &ty) {
+                    return true;
+                };
                 inst = instanceNameAt(&ty, 0);
                 if !HashSet::contains(&seen, &inst) {
                     seen.insert(clone(inst));
-                    if mp.table.decls.contains(&inst) {
+                    ld = loanDeclaration(mp, &ty, &inst);
+                    if ld.found {
+                        for ft in &ld.fields { queue.push(clone(ft)); };
+                    } else if mp.table.decls.contains(&inst) {
                         d = mp.table.decls.lookupRef(&inst);
                         if (*d).isStruct {
                             fs = clone((*d).structFields);
