@@ -1,9 +1,10 @@
 import validation::context { analyzeContext, contextDifferent, knownNonnegativeWith, signFacts };
 import std::interner::interner { Interner };
+import std::multimap::multimap { MultiMap };
 import validation::linear { linearEntails };
 import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, ForallTemplate, OrderFact, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef, VariantFact, fnBuiltin, isBuiltinFn, isHostTerm, isMintedTerm, sameConstantKind, sameValidatorFn };
 import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf };
-import validation::relations { applicationAt, emptyIntMap, emptyPositions, intAt, maxInt, minInt, sameIn, ufFind, ufUnion };
+import validation::relations { applicationAt, emptyIntMap, intAt, maxInt, minInt, sameIn, ufFind, ufUnion };
 import validation::saturation { withInstances };
 import validation::sequenceFacts { sizeTermOf };
 import validation::state { bindLocal, commonTemplates, emptyMergePairs, goalSides, lookupLocal, noTemplates };
@@ -199,7 +200,11 @@ fn freshAlloc(state: &ExecutionState, alloc: TermAllocator) -> TermAllocator {
 
 fn maxTermInUse(state: &ExecutionState) -> Int {
     hi = 0;
-    for binding in state.locals.entries() { if binding.value > hi { hi = binding.value; }; };
+    locEntries = state.locals.entryList();
+    for ei in 0..size(locEntries) {
+        v = get(locEntries, ei).value;
+        if v > hi { hi = v; };
+    };
     for factPosition in 0..size(state.context.equalities) {
         fact = get(state.context.equalities, factPosition);
         if fact.left > hi { hi = fact.left; };
@@ -474,25 +479,30 @@ impl JoinedFact for DifferenceFact {
     fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return self.left = other.left && self.right = other.right && viEq(&self.bound, &other.bound); };
 };
 
-fn factPositions<T: JoinedFact>(facts: &List<T>) -> HashMap<Int, List<Int>> {
-    byKey = emptyPositions();
+fn factPositions<T: JoinedFact>(facts: &List<T>) -> MultiMap<Int, Int> {
+    byKey = MultiMap::withCapacity(size(facts));
     for position in 0..size(facts) {
         key = JoinedFact::joinKey(get(facts, position));
-        prev = byKey.lookup(key, []);
-        p4t6 = prev; p4t6.push(position); byKey.insert(key, p4t6);
+        byKey.insert(key, position);
     };
     return byKey;
 };
 
-fn holdsFact<T: JoinedFact>(facts: &List<T>, byKey: &HashMap<Int, List<Int>>, fact: &T) -> Bool {
-    bi = byKey.lookupIndex(JoinedFact::joinKey(fact));
-    if bi < 0 { return false; };
-    bucket = byKey.valueRefAt(bi);
-    for cIdx in 0..size(bucket) {
-        candidate = get(bucket, cIdx);
+fn holdsFact<T: JoinedFact>(facts: &List<T>, byKey: &MultiMap<Int, Int>, fact: &T) -> Bool {
+    key = JoinedFact::joinKey(fact);
+    cur = byKey.headIndex(&key);
+    limit = byKey.totalValues();
+    nextLen = size(byKey.nextList());
+    steps = 0;
+    while cur >= 0 && cur < limit && steps < limit [{
+        affirm steps >= 0; affirm steps <= limit;
+    }] shrinks limit - steps {
+        candidate = *byKey.valueRefAt(cur);
         if candidate >= 0 && candidate < size(facts) {
             if JoinedFact::sameFact(fact, get(facts, candidate)) { return true; };
         };
+        if cur < nextLen { cur = byKey.nextIndex(cur); } else { cur = -1; };
+        steps = steps + 1;
     };
     return false;
 };
@@ -502,27 +512,34 @@ fn holdsFact<T: JoinedFact>(facts: &List<T>, byKey: &HashMap<Int, List<Int>>, fa
 // after it.) The facts of right are found by their key, not by a walk over
 // all of them for each fact of left.
 fn commonFacts<T: JoinedFact + Clone>(left: &List<T>, right: &List<T>) -> List<T> {
-    common = [];
+    if size(left) = 0 || size(right) = 0 { return []; };
+    cap = size(left);
+    if size(right) < cap { cap = size(right); };
+    common = List::withCapacity(cap);
     byKey = factPositions(right);
-    kept = emptyPositions();
+    let kept: MultiMap<Int, Int> = MultiMap::withCapacity(cap);
     for lPosition in 0..size(left) {
-        lKey = JoinedFact::joinKey(get(left, lPosition));
-        if holdsFact(right, byKey, get(left, lPosition)) {
+        lFact = get(left, lPosition);
+        if holdsFact(right, &byKey, lFact) {
+            lKey = JoinedFact::joinKey(lFact);
             already = false;
-            ki = kept.lookupIndex(lKey);
-            if ki >= 0 {
-                eb = kept.valueRefAt(ki);
-                for eIdx in 0..size(eb) {
-                    earlier = get(eb, eIdx);
-                    if already = false && earlier >= 0 && earlier < size(left) {
-                        if JoinedFact::sameFact(get(left, lPosition), get(left, earlier)) { already = true; };
-                    };
+            cur = kept.headIndex(&lKey);
+            limit = kept.totalValues();
+            nextLen = size(kept.nextList());
+            steps = 0;
+            while cur >= 0 && cur < limit && steps < limit && already = false [{
+                affirm steps >= 0; affirm steps <= limit;
+            }] shrinks limit - steps {
+                earlier = *kept.valueRefAt(cur);
+                if earlier >= 0 && earlier < size(left) {
+                    if JoinedFact::sameFact(lFact, get(left, earlier)) { already = true; };
                 };
+                if cur < nextLen { cur = kept.nextIndex(cur); } else { cur = -1; };
+                steps = steps + 1;
             };
             if already = false {
-                prev = kept.lookup(lKey, []);
-                p4t7 = prev; p4t7.push(lPosition); kept.insert(lKey, p4t7);
-                common.push(clone(get(left, lPosition)));
+                kept.insert(lKey, lPosition);
+                common.push(clone(lFact));
             };
         };
     };
@@ -674,25 +691,47 @@ fn withPrefixTerm(join: LocalsJoin, prefix: &FactIndex, term: Int) -> LocalsJoin
 
 fn joinOverlays(trunkLocals: &HashMap<Int, Int>, prefix: &FactIndex, left: &HashMap<Int, Int>, right: &HashMap<Int, Int>, alloc: TermAllocator) -> LocalsJoin {
     join = LocalsJoin { locals: emptyIntMap(), pairs: emptyMergePairs(), byLeft: noLinks(), alloc: alloc };
-    for binding in left.entries() {
-        join = withPrefixTerm(join, prefix, binding.value);
-        other = sideTerm(right, trunkLocals, binding.key);
+    nLeft = left.size();
+    nRight = right.size();
+    i = 0;
+    while i < nLeft [{ affirm i >= 0; affirm i <= nLeft; }] shrinks nLeft - i {
+        binding = left.entryRef(i);
+        bk = (*binding).key;
+        bv = (*binding).value;
+        join = withPrefixTerm(join, prefix, bv);
+        other = sideTerm(right, trunkLocals, bk);
         if other is ValueLookup::Found { join = withPrefixTerm(join, prefix, (other as ValueLookup::Found).term); };
+        i = i + 1;
     };
-    for binding in right.entries() {
-        join = withPrefixTerm(join, prefix, binding.value);
-        mine = sideTerm(left, trunkLocals, binding.key);
+    i = 0;
+    while i < nRight [{ affirm i >= 0; affirm i <= nRight; }] shrinks nRight - i {
+        binding = right.entryRef(i);
+        bk = (*binding).key;
+        bv = (*binding).value;
+        join = withPrefixTerm(join, prefix, bv);
+        mine = sideTerm(left, trunkLocals, bk);
         if mine is ValueLookup::Found { join = withPrefixTerm(join, prefix, (mine as ValueLookup::Found).term); };
+        i = i + 1;
     };
-    for binding in left.entries() {
-        other = sideTerm(right, trunkLocals, binding.key);
-        if other is ValueLookup::Found { join = joinLocal(join, binding.key, binding.value, (other as ValueLookup::Found).term); };
+    i = 0;
+    while i < nLeft [{ affirm i >= 0; affirm i <= nLeft; }] shrinks nLeft - i {
+        binding = left.entryRef(i);
+        bk = (*binding).key;
+        bv = (*binding).value;
+        other = sideTerm(right, trunkLocals, bk);
+        if other is ValueLookup::Found { join = joinLocal(join, bk, bv, (other as ValueLookup::Found).term); };
+        i = i + 1;
     };
-    for binding in right.entries() {
-        if left.contains(binding.key) = false {
-            mine = lookupLocal(trunkLocals, binding.key);
-            if mine is ValueLookup::Found { join = joinLocal(join, binding.key, (mine as ValueLookup::Found).term, binding.value); };
+    i = 0;
+    while i < nRight [{ affirm i >= 0; affirm i <= nRight; }] shrinks nRight - i {
+        binding = right.entryRef(i);
+        bk = (*binding).key;
+        bv = (*binding).value;
+        if left.contains(bk) = false {
+            mine = lookupLocal(trunkLocals, bk);
+            if mine is ValueLookup::Found { join = joinLocal(join, bk, (mine as ValueLookup::Found).term, bv); };
         };
+        i = i + 1;
     };
     return join;
 };
@@ -750,6 +789,17 @@ fn mergeAlloc(a: TermAllocator, b: TermAllocator) -> TermAllocator {
     return TermAllocator { hostLimit: hl, nextTerm: nt };
 };
 
+fn collectOverlayValues(into: HashSet<Int>, overlay: &HashMap<Int, Int>) -> HashSet<Int> {
+    n = overlay.size();
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        v = (*overlay.entryRef(i)).value;
+        into.insert(v);
+        i = i + 1;
+    };
+    return into;
+};
+
 fn mergeArrivals(trunk: &Trunk, left: Arrival, right: Arrival) -> Arrival {
     baseAlloc = mergeAlloc(left.alloc, right.alloc);
     mergedLocalLimit = maxInt(left.localLimit, right.localLimit);
@@ -773,10 +823,7 @@ fn mergeArrivals(trunk: &Trunk, left: Arrival, right: Arrival) -> Arrival {
     };
     suffix = ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
     keptFacts = keptRawFacts(rightSide, suffix, keptRawFacts(leftSide, suffix, HashSet::new()));
-    named = HashSet::new();
-    for binding in left.overlay.entries() { named.insert(binding.value); };
-    for binding in right.overlay.entries() { named.insert(binding.value); };
-    for binding in locals.entries() { named.insert(binding.value); };
+    named = collectOverlayValues(collectOverlayValues(collectOverlayValues(HashSet::withCapacity(locals.size()), &left.overlay), &right.overlay), &locals);
     hulled = addDifferenceHull(suffix, alloc, droppedDefinitions(rightSide.raw, keptFacts), pairs, hullSide(trunk, left.suffix, pairSources(pairs, true)), hullSide(trunk, right.suffix, pairSources(pairs, false)), named, trunk.index.valueAt);
     return Arrival { mark: clone(left.mark), suffix: hulled.context, overlay: locals, ownTemplates: ownTemplates, templates: templates, alloc: hulled.alloc, localLimit: mergedLocalLimit };
 };
@@ -909,12 +956,12 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
             } else { firstOfValue.insert(cv, c.id); };
         };
     };
-    values = emptyIntMap();
+    values = HashMap::withCapacity(size(context.constants));
     for position in 0..size(context.constants) {
         c = get(context.constants, position);
         if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) && hullSmall(viAsSmall(&c.value)) {
             k = ufFind(parent, c.id);
-            if values.contains(k) = false { values.insert(k, viAsSmall(&c.value)); };
+            values.insertIfAbsent(k, viAsSmall(&c.value));
         };
     };
     defs = emptyIntMap();
@@ -922,7 +969,7 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
         a = get(context.applications, position);
         if size(a.arguments) = 2 && (isBuiltinFn(a.function, ValidatorBuiltin::Add) || isBuiltinFn(a.function, ValidatorBuiltin::Sub)) {
             k = ufFind(parent, a.id);
-            if defs.contains(k) = false { defs.insert(k, position); };
+            defs.insertIfAbsent(k, position);
         };
     };
     lows = emptyIntMap();
@@ -936,17 +983,20 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
         if o.strict { step = 1; };
         p5i206 = values.lookupIndex(s);
         if p5i206 >= 0 {
-            v = clone(*values.valueRefAt(p5i206)) + step;
-            if lows.contains(g) = false || v > lows.lookup(g, 0) { lows.insert(g, v); };
+            v = *values.valueRefAt(p5i206) + step;
+            li = lows.lookupIndex(&g);
+            if li < 0 || v > *lows.valueRefAt(li) { lows.insert(g, v); };
         };
         p5i207 = values.lookupIndex(g);
         if p5i207 >= 0 {
-            v = clone(*values.valueRefAt(p5i207)) - step;
-            if highs.contains(s) = false || v < highs.lookup(s, 0) { highs.insert(s, v); };
+            v = *values.valueRefAt(p5i207) - step;
+            hiIdx = highs.lookupIndex(&s);
+            if hiIdx < 0 || v < *highs.valueRefAt(hiIdx) { highs.insert(s, v); };
         };
         if idSmall(s) && idSmall(g) {
             key = hullEdgeKey(s, g);
-            if edges.contains(key) = false || 0 - step < edges.lookup(key, 0) { edges.insert(key, 0 - step); };
+            ei = edges.lookupIndex(&key);
+            if ei < 0 || 0 - step < *edges.valueRefAt(ei) { edges.insert(key, 0 - step); };
         };
     };
     for position in 0..size(context.differences) {
@@ -956,30 +1006,31 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
         if idSmall(l) && idSmall(r) && viIsSmall(&d.bound) && hullSmall(viAsSmall(&d.bound)) {
             db = viAsSmall(&d.bound);
             key = hullEdgeKey(l, r);
-            if edges.contains(key) = false || db < edges.lookup(key, 0) { edges.insert(key, db); };
+            ei = edges.lookupIndex(&key);
+            if ei < 0 || db < *edges.valueRefAt(ei) { edges.insert(key, db); };
         };
     };
-    names = emptyIntMap();
-    anyNames = emptyIntMap();
+    names = HashMap::withCapacity(size(pairs));
+    anyNames = HashMap::withCapacity(size(pairs));
     for position in 0..size(pairs) {
         p = get(pairs, position);
         source = p.right;
         if leftSide { source = p.left; };
         k = ufFind(parent, source);
-        if isMintedTerm(alloc.hostLimit, source) && names.contains(k) = false { names.insert(k, p.joined); };
-        if anyNames.contains(k) = false { anyNames.insert(k, p.joined); };
+        if isMintedTerm(alloc.hostLimit, source) { names.insertIfAbsent(k, p.joined); };
+        anyNames.insertIfAbsent(k, p.joined);
     };
     return HullIndex { parent: parent, values: values, defs: defs, lows: lows, highs: highs, edges: edges, names: names, anyNames: anyNames, alloc: alloc };
 };
 
 fn hullRoots(index: &HullIndex, selected: &List<MergePair>, leftSide: Bool) -> HashMap<Int, Int> {
-    roots = emptyIntMap();
+    roots = HashMap::withCapacity(size(selected));
     for i in 0..size(selected) {
         p = get(selected, i);
         source = p.right;
         if leftSide { source = p.left; };
         k = ufFind(index.parent, source);
-        if roots.contains(k) = false { roots.insert(k, i); };
+        roots.insertIfAbsent(k, i);
     };
     return roots;
 };
@@ -1023,10 +1074,12 @@ fn hullName(index: &HullIndex, term: Int) -> Int {
 };
 
 fn hullRootEdge(links: HullLinks, index: &HullIndex, roots: &HashMap<Int, Int>, root: Int, other: Int, otherClass: Int) -> HullLinks {
-    if roots.contains(root) = false { return links; };
-    owner = roots.lookup(root, 0);
+    ri = roots.lookupIndex(&root);
+    if ri < 0 { return links; };
+    owner = *roots.valueRefAt(ri);
     result = links;
-    if index.anyNames.contains(otherClass) { result = linkAppend(result, owner, index.anyNames.lookup(otherClass, 0)); };
+    ai = index.anyNames.lookupIndex(&otherClass);
+    if ai >= 0 { result = linkAppend(result, owner, *index.anyNames.valueRefAt(ai)); };
     if isHostTerm(index.alloc.hostLimit, other) { return linkAppend(result, owner, other); };
     return linkAppend(result, owner, hullName(index, other));
 };
@@ -1085,8 +1138,10 @@ fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &Ha
             terms.push(intAt(a.arguments, 0, 0)); terms.push(intAt(a.arguments, 1, 0));
             if isBuiltinFn(a.function, ValidatorBuiltin::Add) { signs.push(c); signs.push(c); } else { signs.push(c); signs.push(0 - c); };
         } else {
-            if coeffs.contains(k) = false { leaves.push(k); leafTerms.push(t); };
-            n = coeffs.lookup(k, 0) + c;
+            ci = coeffs.lookupIndex(&k);
+            oldC = 0;
+            if ci < 0 { leaves.push(k); leafTerms.push(t); } else { oldC = *coeffs.valueRefAt(ci); };
+            n = oldC + c;
             if n >= 1048576 || n <= -1048576 { valid = false; n = 0; };
             coeffs.insert(k, n);
         };
@@ -1108,10 +1163,14 @@ fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &Ha
         if c != 0 {
             singleCount = singleCount + 1;
             single = k;
-            haveLow = index.lows.contains(k) && hullSmall(index.lows.lookup(k, 0));
-            haveHigh = index.highs.contains(k) && hullSmall(index.highs.lookup(k, 0));
-            low = index.lows.lookup(k, 0);
-            high = index.highs.lookup(k, 0);
+            li = index.lows.lookupIndex(&k);
+            low = 0;
+            haveLow = false;
+            if li >= 0 { low = *index.lows.valueRefAt(li); haveLow = hullSmall(low); };
+            hiIdx = index.highs.lookupIndex(&k);
+            high = 0;
+            haveHigh = false;
+            if hiIdx >= 0 { high = *index.highs.valueRefAt(hiIdx); haveHigh = hullSmall(high); };
             if c < 0 {
                 swapHave = haveLow;
                 haveLow = haveHigh;
@@ -1146,7 +1205,14 @@ fn hullResidual(index: &HullIndex, form: &HullForm, reading: Int) -> HullBound {
     if idSmall(m) && idSmall(form.root) {
         up = hullEdgeKey(form.root, m);
         down = hullEdgeKey(m, form.root);
-        direct = HullBound { hasLo: index.edges.contains(down), lo: 0 - index.edges.lookup(down, 0), hasHi: index.edges.contains(up), hi: index.edges.lookup(up, 0) };
+        di = index.edges.lookupIndex(&down);
+        ui = index.edges.lookupIndex(&up);
+        direct = HullBound {
+            hasLo: di >= 0,
+            lo: if di >= 0 { 0 - *index.edges.valueRefAt(di) } else { 0 },
+            hasHi: ui >= 0,
+            hi: if ui >= 0 { *index.edges.valueRefAt(ui) } else { 0 }
+        };
     };
     if form.valid = false { return direct; };
     k = form.constant;
@@ -1155,30 +1221,59 @@ fn hullResidual(index: &HullIndex, form: &HullForm, reading: Int) -> HullBound {
         // (identity: drop m's own share)
         uLo = form.unknownLo;
         lo = form.lo;
-        if form.partLo.contains(m) { lo = lo - form.partLo.lookup(m, 0); } else { uLo = uLo - 1; };
+        pli = form.partLo.lookupIndex(&m);
+        if pli >= 0 { lo = lo - *form.partLo.valueRefAt(pli); } else { uLo = uLo - 1; };
         uHi = form.unknownHi;
         hi = form.hi;
-        if form.partHi.contains(m) { hi = hi - form.partHi.lookup(m, 0); } else { uHi = uHi - 1; };
+        phi = form.partHi.lookupIndex(&m);
+        if phi >= 0 { hi = hi - *form.partHi.valueRefAt(phi); } else { uHi = uHi - 1; };
         residual = HullBound { hasLo: uLo = 0 && hullSmall(lo), lo: lo, hasHi: uHi = 0 && hullSmall(hi), hi: hi };
     } else if form.singleCount = 1 && form.coeffs.lookup(form.single, 0) = 1 && idSmall(m) && idSmall(form.single) {
         up = hullEdgeKey(form.single, m);
         down = hullEdgeKey(m, form.single);
-        residual = HullBound { hasLo: index.edges.contains(down), lo: k - index.edges.lookup(down, 0), hasHi: index.edges.contains(up), hi: k + index.edges.lookup(up, 0) };
-    } else if index.values.contains(m) {
-        v = index.values.lookup(m, 0);
-        residual = HullBound { hasLo: form.unknownLo = 0, lo: form.lo - v, hasHi: form.unknownHi = 0, hi: form.hi - v };
+        di = index.edges.lookupIndex(&down);
+        ui = index.edges.lookupIndex(&up);
+        residual = HullBound {
+            hasLo: di >= 0,
+            lo: if di >= 0 { k - *index.edges.valueRefAt(di) } else { k },
+            hasHi: ui >= 0,
+            hi: if ui >= 0 { k + *index.edges.valueRefAt(ui) } else { k }
+        };
     } else {
-        haveHigh = index.highs.contains(m) && hullSmall(index.highs.lookup(m, 0));
-        haveLow = index.lows.contains(m) && hullSmall(index.lows.lookup(m, 0));
-        residual = HullBound { hasLo: form.unknownLo = 0 && haveHigh, lo: form.lo - index.highs.lookup(m, 0), hasHi: form.unknownHi = 0 && haveLow, hi: form.hi - index.lows.lookup(m, 0) };
+        vi = index.values.lookupIndex(&m);
+        if vi >= 0 {
+            v = *index.values.valueRefAt(vi);
+            residual = HullBound { hasLo: form.unknownLo = 0, lo: form.lo - v, hasHi: form.unknownHi = 0, hi: form.hi - v };
+        } else {
+            hiIdx = index.highs.lookupIndex(&m);
+            hv = if hiIdx >= 0 { *index.highs.valueRefAt(hiIdx) } else { 0 };
+            haveHigh = hiIdx >= 0 && hullSmall(hv);
+            loIdx = index.lows.lookupIndex(&m);
+            lv = if loIdx >= 0 { *index.lows.valueRefAt(loIdx) } else { 0 };
+            haveLow = loIdx >= 0 && hullSmall(lv);
+            residual = HullBound { hasLo: form.unknownLo = 0 && haveHigh, lo: form.lo - hv, hasHi: form.unknownHi = 0 && haveLow, hi: form.hi - lv };
+        };
     };
     return hullTighter(direct, residual);
 };
 
 // The range of the root alone: its form's range, tightened by its own facts
 fn hullRange(index: &HullIndex, form: &HullForm) -> HullBound {
-    own = HullBound { hasLo: index.lows.contains(form.root), lo: index.lows.lookup(form.root, 0), hasHi: index.highs.contains(form.root), hi: index.highs.lookup(form.root, 0) };
-    if index.values.contains(form.root) { v = index.values.lookup(form.root, 0); own = HullBound { hasLo: true, lo: v, hasHi: true, hi: v }; };
+    vi = index.values.lookupIndex(&form.root);
+    own = HullBound { hasLo: false, lo: 0, hasHi: false, hi: 0 };
+    if vi >= 0 {
+        v = *index.values.valueRefAt(vi);
+        own = HullBound { hasLo: true, lo: v, hasHi: true, hi: v };
+    } else {
+        li = index.lows.lookupIndex(&form.root);
+        hiIdx = index.highs.lookupIndex(&form.root);
+        own = HullBound {
+            hasLo: li >= 0,
+            lo: if li >= 0 { *index.lows.valueRefAt(li) } else { 0 },
+            hasHi: hiIdx >= 0,
+            hi: if hiIdx >= 0 { *index.highs.valueRefAt(hiIdx) } else { 0 }
+        };
+    };
     if form.valid = false { return own; };
     return hullTighter(own, HullBound { hasLo: form.unknownLo = 0, lo: form.lo, hasHi: form.unknownHi = 0, hi: form.hi });
 };
@@ -1211,11 +1306,15 @@ struct HullFacts { pub orders: List<OrderFact>, pub differences: List<Difference
 // minting is allowed, else omitted
 fn hullRangeFact(facts: HullFacts, values: &HashMap<Int, Int>, value: Int, joined: Int, low: Bool) -> HullFacts {
     HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
-    present = constantOf.contains(value);
-    bound = constantOf.lookup(value, 0);
-    if present = false && values.contains(value) {
-        present = true;
-        bound = values.lookup(value, 0);
+    ci = constantOf.lookupIndex(&value);
+    present = ci >= 0;
+    bound = if ci >= 0 { *constantOf.valueRefAt(ci) } else { 0 };
+    if present = false {
+        vi = values.lookupIndex(&value);
+        if vi >= 0 {
+            present = true;
+            bound = *values.valueRefAt(vi);
+        };
     };
     if present = false && canMint {
         constantOf.insert(value, next);
@@ -1298,26 +1397,42 @@ fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &H
         p = get(selected, i);
         a = ufFind(li.parent, p.left);
         c = ufFind(ri.parent, p.right);
-        if li.values.contains(a) && ri.values.contains(c) && sums < 8 {
-            av = li.values.lookup(a, 0);
-            delta = av - ri.values.lookup(c, 0);
-            if delta != 0 && byDelta.contains(0 - delta) {
-                position = byDelta.lookup(0 - delta, 0);
-                if position >= 0 && position < size(selected) {
-                    q = get(selected, position);
-                    total = av + li.values.lookup(ufFind(li.parent, q.left), 0);
-                    known = constantOf.contains(total) || values.contains(total);
-                    totalTerm = values.lookup(total, 0);
-                    if constantOf.contains(total) { totalTerm = constantOf.lookup(total, 0); };
-                    if known && canMint {
-                        applications.push(ApplicationTerm { id: next, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [q.joined, p.joined] });
-                        equalities.push(EqualityFact { left: next, right: totalTerm });
-                        next = next + 1;
-                        sums = sums + 1;
+        ai = li.values.lookupIndex(&a);
+        ci = ri.values.lookupIndex(&c);
+        if ai >= 0 && ci >= 0 && sums < 8 {
+            av = *li.values.valueRefAt(ai);
+            delta = av - *ri.values.valueRefAt(ci);
+            if delta != 0 {
+                negD = 0 - delta;
+                di = byDelta.lookupIndex(&negD);
+                if di >= 0 {
+                    position = *byDelta.valueRefAt(di);
+                    if position >= 0 && position < size(selected) {
+                        q = get(selected, position);
+                        total = av + li.values.lookup(ufFind(li.parent, q.left), 0);
+                        tci = constantOf.lookupIndex(&total);
+                        known = false;
+                        totalTerm = 0;
+                        if tci >= 0 {
+                            known = true;
+                            totalTerm = *constantOf.valueRefAt(tci);
+                        } else {
+                            tvi = values.lookupIndex(&total);
+                            if tvi >= 0 {
+                                known = true;
+                                totalTerm = *values.valueRefAt(tvi);
+                            };
+                        };
+                        if known && canMint {
+                            applications.push(ApplicationTerm { id: next, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [q.joined, p.joined] });
+                            equalities.push(EqualityFact { left: next, right: totalTerm });
+                            next = next + 1;
+                            sums = sums + 1;
+                        };
                     };
                 };
+                byDelta.insertIfAbsent(delta, i);
             };
-            if delta != 0 && byDelta.contains(delta) = false { byDelta.insert(delta, i); };
         };
     };
     return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
@@ -1350,14 +1465,14 @@ fn addDifferenceHull(merged: ValidatorContext, alloc: TermAllocator, dropped: &L
     ri = hullIndex(right, alloc, pairs, false);
     selected = hullSelected(pairs, li, ri, hullReach(li, left, dropped), hullReach(ri, right, dropped));
     if size(selected) = 0 { return Hulled { context: merged, alloc: alloc }; };
-    leftSources = HashSet::new();
-    rightSources = HashSet::new();
-    byJoined = emptyIntMap();
+    leftSources = HashSet::withCapacity(size(pairs));
+    rightSources = HashSet::withCapacity(size(pairs));
+    byJoined = HashMap::withCapacity(size(pairs));
     for position in 0..size(pairs) {
         p = get(pairs, position);
         leftSources.insert(p.left);
         rightSources.insert(p.right);
-        if byJoined.contains(p.joined) = false { byJoined.insert(p.joined, position); };
+        byJoined.insertIfAbsent(p.joined, position);
     };
     edgeLinks = hullEdgeLinks(hullEdgeLinks(noLinks(), li, hullRoots(li, selected, true), left), ri, hullRoots(ri, selected, false), right);
     constantOf = emptyIntMap();
