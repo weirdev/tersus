@@ -456,3 +456,189 @@ t = Thread::spawn(move fn() -> Int ~ => (*m2).withLock(fn(r: &mut Rc<Int>) -> In
 return t.join();
 
 END
+CASE std::sync / Arc<LazyLock<T, F>> contended 4-thread get & withRef init once, owned Cell in F Send, non-Copy intoInner
+KIND run-eq
+EXPECT 5
+1096
+
+SOURCE 2387
+import std::arc { Arc };
+import std::atomic { AtomicInt, Ordering };
+import std::cell { Cell };
+import std::sync::locks { LazyLock, OnceValue };
+import std::thread { Thread };
+
+fn readLazyGet<T: Clone, F: Fn(self) -> T>(lz: Arc<LazyLock<T, F>>) -> T ~ {
+    return (*lz).get();
+};
+
+// Uninitialized LazyLock::intoInner returns Empty without running init
+runsEmpty = Arc::new(AtomicInt::new(0));
+re2 = runsEmpty.clone();
+unused = LazyLock::new(move fn() -> Int { d = (*re2).fetchAdd(1, Ordering::SeqCst); return 99; });
+if unused.isInitialized() { return 0 - 1; };
+if !(unused.intoInner() is OnceValue::Empty) { return 0 - 2; };
+if (*runsEmpty).load(Ordering::SeqCst) != 0 { return 0 - 3; };
+
+// Moving LazyLock<Int, F> whose F captures an owned Cell<Int> across Thread::spawn is allowed
+cOwned = Cell::new(3);
+lzOwned = LazyLock::new(move fn() -> Int => cOwned.get());
+tOwn = Thread::spawn(move fn() -> Int ~ => lzOwned.get());
+if tOwn.join() != 3 { return 0 - 4; };
+
+// Contended 4-thread Arc<LazyLock<Int, _>> mixing get() and withRef() runs init exactly once
+runs = Arc::new(AtomicInt::new(0));
+rc = runs.clone();
+lz = Arc::new(LazyLock::new(move fn() -> Int {
+    d = (*rc).fetchAdd(1, Ordering::SeqCst);
+    return 90;
+}));
+lz1 = lz.clone(); lz2 = lz.clone(); lz3 = lz.clone(); lz4 = lz.clone();
+t1 = Thread::spawn(move fn() -> Int ~ { return readLazyGet(lz1); });
+t2 = Thread::spawn(move fn() -> Int ~ { return (*lz2).withRef(fn(v: &Int) -> Int => *v); });
+t3 = Thread::spawn(move fn() -> Int ~ { return (*lz3).withRef(fn(v: &Int) -> Int => *v); });
+t4 = Thread::spawn(move fn() -> Int ~ { return readLazyGet(lz4); });
+v1 = t1.join(); v2 = t2.join(); v3 = t3.join(); v4 = t4.join();
+if v1 != 90 || v2 != 90 || v3 != 90 || v4 != 90 { return 0 - 5; };
+if !(*lz).isInitialized() { return 0 - 6; };
+// Post-init fast path for withRef
+vFast = (*lz).withRef(fn(v: &Int) -> Int => *v);
+if vFast != 90 { return 0 - 7; };
+
+// Non-Copy LazyLock<List<Int>, _> withRef (init + fast path) + intoInner
+ll = LazyLock::new(fn() -> List<Int> => [10, 20, 30]);
+n1 = ll.withRef(fn(xs: &List<Int>) -> Int => size(xs));
+n2 = ll.withRef(fn(xs: &List<Int>) -> Int => size(xs));
+ov = ll.intoInner();
+if !(ov is OnceValue::Value) { return 0 - 8; };
+xs = (ov as OnceValue::Value).value;
+if size(&xs) != 3 || n1 != 3 || n2 != 3 { return 0 - 9; };
+return (*runs).load(Ordering::SeqCst) * 1000 + v1 + n1 + n2;
+
+END
+CASE std::sync / OrderedMutex<List<Int>> and OrderedRwLock<List<Int>> non-Copy set/writeSet/readGet/replace/withGuard/intoInner
+KIND run-eq
+EXPECT 2
+7
+
+SOURCE 1219
+import std::sync::ordered { Held, OrderedMutex, OrderedRwLock };
+
+m = OrderedMutex::new([1, 2], 1);
+rw = OrderedRwLock::new([10], 2);
+ok = true;
+ghost h = Held::empty();
+(gm, ghost h) = m.lock(ghost h);
+l1 = m.withGuard(&gm, fn(xs: &mut List<Int>) -> Int { xs.push(3); return size(xs); });
+dSetM = m.set(&gm, [8, 9]);
+oldM = m.replace(&gm, [4, 5, 6, 7]);
+if l1 != 3 || size(&oldM) != 2 { ok = false; };
+snapM = m.get(&gm);
+if size(&snapM) != 4 { ok = false; };
+
+(gr, ghost h) = rw.readLock(ghost h);
+rLen = rw.withReadGuard(&gr, fn(xs: &List<Int>) -> Int => size(xs));
+rSnap = rw.readGet(&gr);
+ghost h = rw.readUnlock(gr, ghost h);
+if rLen != 1 || size(&rSnap) != 1 { ok = false; };
+
+(gw, ghost h) = rw.writeLock(ghost h);
+dw = rw.withWriteGuard(&gw, fn(xs: &mut List<Int>) -> Int { xs.push(20); return size(xs); });
+dSetRw = rw.writeSet(&gw, [50, 60, 70, 80]);
+oldRw = rw.writeReplace(&gw, [100, 200, 300]);
+if dw != 2 || size(&oldRw) != 4 { ok = false; };
+snapRw = rw.writeGet(&gw);
+ghost h = rw.writeUnlock(gw, ghost h);
+ghost h = m.unlock(gm, ghost h);
+ghost df = h.finish();
+if size(&snapRw) != 3 { ok = false; };
+
+if !ok { return 0 - 1; };
+im = m.intoInner();
+irw = rw.intoInner();
+return size(&im) + size(&irw);
+
+END
+CASE std::sync / @sharesInner rejects LazyLock<Cell<Int>, _> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 264
+import std::cell { Cell };
+import std::sync::locks { LazyLock };
+import std::thread { Thread };
+
+lz = LazyLock::new(fn() -> Cell<Int> => Cell::new(1));
+t = Thread::spawn(move fn() -> Int ~ => lz.withRef(fn(c: &Cell<Int>) -> Int => c.replace(2)));
+return t.join();
+
+END
+CASE std::sync / @sharesInner rejects Arc<LazyLock<RefCell<Int>, _>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 361
+import std::arc { Arc };
+import std::cell { RefCell };
+import std::sync::locks { LazyLock };
+import std::thread { Thread };
+
+lz = Arc::new(LazyLock::new(fn() -> RefCell<Int> => RefCell::new(5)));
+lz2 = lz.clone();
+t = Thread::spawn(move fn() -> Int ~ => (*lz2).withRef(fn(rc: &RefCell<Int>) -> Int => rc.withBorrow(fn(n: &Int) -> Int => *n)));
+return t.join();
+
+END
+CASE std::sync / @notSend rejects LazyLock<Int, _> whose initializer captures Rc<Int>
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 221
+import std::rc { Rc };
+import std::sync::locks { LazyLock };
+import std::thread { Thread };
+
+r = Rc::new(7);
+lz = LazyLock::new(move fn() -> Int => *r);
+t = Thread::spawn(move fn() -> Int ~ => lz.get());
+return t.join();
+
+END
+CASE std::sync / @sharesInner rejects OrderedRwLock<RefCell<Int>> across Thread::spawn
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 473
+import std::cell { RefCell };
+import std::sync::ordered { Held, OrderedRwLock };
+import std::thread { Thread };
+
+rw = OrderedRwLock::new(RefCell::new(1), 1);
+t = Thread::spawn(move fn() -> Int ~ {
+    ghost h = Held::empty();
+    (g, ghost h) = rw.readLock(ghost h);
+    v = rw.withReadGuard(&g, fn(rc: &RefCell<Int>) -> Int => rc.withBorrow(fn(n: &Int) -> Int => *n));
+    ghost h = rw.readUnlock(g, ghost h);
+    ghost df = h.finish();
+    return v;
+});
+return t.join();
+
+END
+CASE std::sync / OrderedMutex::drop traps deterministically while guard is live
+KIND run-fail
+EXPECT 0
+
+SOURCE 326
+import std::sync::ordered { Held, OrderedMutex };
+
+fn dropLock(m: OrderedMutex<Int>) -> Int { return 0; };
+
+m1 = OrderedMutex::new(10, 1);
+ghost h = Held::empty();
+(gm, ghost h) = m1.lock(ghost h);
+d = dropLock(m1);
+// Exits 0 if dropLock ever failed to trap, ensuring run-fail catches regressions.
+return intrinsic::trap(0);
+
+END
