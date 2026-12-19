@@ -1,4 +1,5 @@
 import std::sys::linux { nrFork, oRdonly, sysClose, sysExit, sysGetPid, sysOpenAt };
+import std::sys::console { rtFlushStdout, rtFlushStderr };
 import std::async::combinators { join2 };
 import std::os::linux { Memfd, SealedMemfd };
 import compiler::elf { AuditResult, auditElfSealedMemfd, auditElfPathAsync };
@@ -300,11 +301,18 @@ fn compileIrToObjectWithFlagSync(clangPath: &String, ir: &String, objPath: &Stri
         return statusErr("could not stage IR file: ".concatString(&irTmp));
     };
     let args: List<String> = [];
-    args.push(optLevel.clone());
-    if profBuild {
-        args.push(String::fromStr("-g1"));
+    if extraFlag.eqStr("-flto=thin") && !optLevel.eqStr("-O0") {
+        // Single-pass ThinLTO: emit bitcode at -O0 without optnone so ld.lld runs -O2 once in parallel.
+        args.push(String::fromStr("-O0"));
+        args.push(String::fromStr("-Xclang"));
+        args.push(String::fromStr("-disable-O0-optnone"));
+        if profBuild { args.push(String::fromStr("-g1")); };
+        args.push(String::fromStr("-flto=thin"));
+    } else {
+        args.push(optLevel.clone());
+        if profBuild { args.push(String::fromStr("-g1")); };
+        if size(&extraFlag.bytes) > 0 { args.push(extraFlag.clone()); };
     };
-    if size(&extraFlag.bytes) > 0 { args.push(extraFlag.clone()); };
     args.push(String::fromStr("-ffreestanding"));
     args.push(String::fromStr("-fno-builtin"));
     args.push(String::fromStr("-Wno-override-module"));
@@ -334,12 +342,23 @@ async fn compileIrToObjectWithFlag(clangPath: String, ir: String, objPath: Strin
     irName = "ir-".concatString(&tag).concatStr(".ll");
     irTmp = joinPath(&tmpDir, &irName);
     objTmp = clone(objPath).concatStr(".tmp.").concat(&tag);
-    if !(await writeFileModeAsync(clone(irTmp), ir, 384)) {
+    profBuild = profileBuildEnabled();
+    irToWrite = if profBuild { injectFramePointerAll(&ir) } else { ir };
+    if !(await writeFileModeAsync(clone(irTmp), irToWrite, 384)) {
         return statusErr("could not stage IR file: ".concatString(&irTmp));
     };
     let args: List<String> = [];
-    args.push(optLevel);
-    if size(&extraFlag.bytes) > 0 { args.push(extraFlag); };
+    if extraFlag.eqStr("-flto=thin") && !optLevel.eqStr("-O0") {
+        args.push(String::fromStr("-O0"));
+        args.push(String::fromStr("-Xclang"));
+        args.push(String::fromStr("-disable-O0-optnone"));
+        if profBuild { args.push(String::fromStr("-g1")); };
+        args.push(String::fromStr("-flto=thin"));
+    } else {
+        args.push(optLevel);
+        if profBuild { args.push(String::fromStr("-g1")); };
+        if size(&extraFlag.bytes) > 0 { args.push(extraFlag); };
+    };
     args.push(String::fromStr("-ffreestanding"));
     args.push(String::fromStr("-fno-builtin"));
     args.push(String::fromStr("-Wno-override-module"));
@@ -399,6 +418,38 @@ async fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, o
     return statusOk(outPath);
 };
 
+fn lptLineOrder(counts: &List<Int>) -> List<Int> ~ {
+    n = size(counts);
+    let order: List<Int> = [];
+    for i in 0..n { order.push(i); };
+    if n <= 1 { return order; };
+    // Shell sort (O(N log^2 N)) so 20k-function unified IR never hits O(N^2) insertion sort.
+    gap = n / 2;
+    while gap > 0 [{ affirm gap >= 0; affirm gap < n; affirm size(order) = n; }] ~ {
+        i = gap;
+        while i < n [{ affirm i >= gap; affirm i <= n; affirm gap > 0; affirm gap < n; affirm size(order) = n; }] ~ {
+            k = get(&order, i);
+            kw = if k >= 0 && k < size(counts) { get(counts, k) } else { 0 };
+            j = i;
+            shifting = true;
+            while j >= gap && shifting [{ affirm j >= 0; affirm j <= i; affirm i < n; affirm gap > 0; affirm gap < n; affirm size(order) = n; }] ~ {
+                prev = get(&order, j - gap);
+                pw = if prev >= 0 && prev < size(counts) { get(counts, prev) } else { 0 };
+                if pw < kw {
+                    order.set(j, prev);
+                    j = j - gap;
+                } else {
+                    shifting = false;
+                };
+            };
+            order.set(j, k);
+            i = i + 1;
+        };
+        gap = gap / 2;
+    };
+    return order;
+};
+
 // Partition mir/emit's structured chunked IR (`; @tersus-hdr-begin`..`; @tersus-hdr-end` and
 // `; @tersus-fn declare ...`..`; @tersus-fn-end`) into `nChunks` balanced translation units
 // with zero raw LLVM IR line rewriting.
@@ -453,7 +504,10 @@ fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
         ci0 = ci0 + 1;
     };
     let fnChunk: List<Int> = [];
-    for i in 0..nFns [{ affirm size(chunkLines) = nChunks; affirm nChunks > 1; }] {
+    for zi in 0..nFns { fnChunk.push(0); };
+    order = lptLineOrder(&fnLineCounts);
+    for pos in 0..nFns [{ affirm size(chunkLines) = nChunks; affirm nChunks > 1; }] {
+        i = if pos < size(&order) { get(&order, pos) } else { pos };
         best = 0;
         bestL = get(&chunkLines, 0);
         c = 1;
@@ -462,8 +516,8 @@ fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
             if cl < bestL { best = c; bestL = cl; };
             c = c + 1;
         };
-        fnChunk.push(best);
-        lc = if i < size(&fnLineCounts) { get(&fnLineCounts, i) } else { 1 };
+        if i >= 0 && i < size(&fnChunk) { fnChunk.set(i, best); };
+        lc = if i >= 0 && i < size(&fnLineCounts) { get(&fnLineCounts, i) } else { 1 };
         chunkLines.set(best, bestL + lc);
     };
 
@@ -504,17 +558,20 @@ fn appendEntryObjects(objs: List<String>, tc: &Toolchain, hosted: Bool, checked:
 async fn materializeExecutable(tc: Toolchain, ir: String, outPath: String, hosted: Bool, checked: Bool, optLevel: String) -> StatusOut ~ {
     tmpDir = joinPath(&tc.cacheDir, String::fromStr("tmp"));
 
-    // Large IR (> 2 MiB) at -O2: split into 8 chunks and compile in parallel with clang.
+    // Large IR (> 2 MiB) at -O2: split into LPT-balanced chunks and compile in parallel with clang.
     if size(&ir.bytes) > 2097152 && !optLevel.eqStr("-O0") {
-        chunks = splitIrIntoChunks(&ir, 8);
+        useThinLto = clangSupportsLld(&tc.clangPath);
+        targetChunks = if useThinLto { 12 } else { 8 };
+        chunks = splitIrIntoChunks(&ir, targetChunks);
         nCh = size(&chunks);
         if nCh > 1 {
-            useThinLto = clangSupportsLld(&tc.clangPath);
             ltoFlag = if useThinLto { String::fromStr("-flto=thin") } else { String::new() };
             tag = makeTag();
             let objPaths: List<String> = [];
             let pids: List<Int> = [];
             dQ = quiesceIoPoolBeforeFork();
+            dFlO = rtFlushStdout();
+            dFlE = rtFlushStderr();
             ci = 0;
             while ci < nCh ~ {
                 if ci >= 0 && ci < size(&chunks) {

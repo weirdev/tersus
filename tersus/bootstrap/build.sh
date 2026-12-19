@@ -69,85 +69,133 @@ if [ "$JOBS" -le 1 ]; then
     "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$TERSUS_INPUT" -o "$TMP/tersus.o"
     "$CLANG" -nostdlib -static -o "$OUT.tmp.$$" "$TMP/tersus.o" "$TMP/runtime.o" "$TMP/entry.o"
 else
-    # Compile runtime and entry in the background while splitting tersus.ll into $JOBS balanced chunks.
+    # Compile runtime and entry in the background while splitting tersus.ll into $CHUNKS balanced chunks.
     "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$RUNTIME_INPUT" -o "$TMP/runtime.o" &
     p_rt=$!
     "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$HERE/entry_fast.ll" -o "$TMP/entry.o" &
     p_en=$!
-
-    mkdir -p "$TMP/chunks"
-    awk -v outdir="$TMP/chunks" -v N="$JOBS" -v prof="$PROFILE_BUILD" '
-        BEGIN { hdr = ""; nfuncs = 0; pending = ""; in_fn = 0 }
-        /^declare / || /^@tersus_rt_state =/ || (/^@/ && index($0, "= private unnamed_addr constant ") > 0) { hdr = hdr $0 "\n"; next }
-        /^@/ { pending = pending $0 "\n"; next }
-        /^define / {
-            in_fn = 1
-            nfuncs++
-            line = $0
-            sub(/^define internal /, "define hidden ", line)
-            sig = line
-            sub(/ \{[ \t]*$/, "", sig)
-            sub(/^define /, "declare ", sig)
-            decls[nfuncs] = sig
-            if (prof == 1 && index(line, "\"frame-pointer\"") == 0) {
-                sub(/\{[ \t]*$/, "\"frame-pointer\"=\"all\" {", line)
-            }
-            bodies[nfuncs] = pending line "\n"
-            lines_of[nfuncs] = 1
-            pending = ""
-            next
-        }
-        in_fn {
-            bodies[nfuncs] = bodies[nfuncs] $0 "\n"
-            lines_of[nfuncs]++
-            if ($0 == "}") in_fn = 0
-            next
-        }
-        END {
-            if (pending != "") {
-                nfuncs++
-                decls[nfuncs] = ""
-                bodies[nfuncs] = pending
-                lines_of[nfuncs] = 1
-            }
-            for (c = 0; c < N; c++) chunk_lines[c] = 0
-            for (i = 1; i <= nfuncs; i++) {
-                best = 0
-                for (c = 1; c < N; c++) if (chunk_lines[c] < chunk_lines[best]) best = c
-                fn_chunk[i] = best
-                chunk_lines[best] += lines_of[i]
-            }
-            for (c = 0; c < N; c++) {
-                f = sprintf("%s/chunk_%02d.ll", outdir, c)
-                printf "%s\n", hdr > f
-                for (i = 1; i <= nfuncs; i++) {
-                    if (fn_chunk[i] != c && decls[i] != "") printf "%s\n", decls[i] > f
-                }
-                printf "\n" > f
-                for (i = 1; i <= nfuncs; i++) {
-                    if (fn_chunk[i] == c) printf "%s\n", bodies[i] > f
-                }
-                close(f)
-            }
-        }
-    ' "$TERSUS_SEED"
 
     use_thinlto=0
     if "$CLANG" -fuse-ld=lld -Wl,--version >/dev/null 2>&1; then
         use_thinlto=1
     fi
 
-    pids="$p_rt $p_en"
+    # With ThinLTO, 3x chunks per core (capped at 16) with LPT ordering eliminates tail-straggler
+    # threads in ld.lld without duplicating bitcode memory on the non-LTO fallback path.
+    if [ "$use_thinlto" -eq 1 ]; then
+        CHUNKS=$(( JOBS * 3 ))
+        if [ "$CHUNKS" -lt 8 ]; then CHUNKS=8; fi
+        if [ "$CHUNKS" -gt 16 ]; then CHUNKS=16; fi
+    else
+        CHUNKS="$JOBS"
+    fi
+
+    mkdir -p "$TMP/chunks"
+    # Two-pass streaming awk split (O(N) memory/time vs O(L^2) string concat) with LPT chunking.
+    awk -v outdir="$TMP/chunks" -v N="$CHUNKS" -v prof="$PROFILE_BUILD" '
+        FNR == NR {
+            if (/^declare / || /^@tersus_rt_state =/ || (/^@/ && index($0, "= private unnamed_addr constant ") > 0)) { next }
+            if (/^define /) {
+                in_fn = 1
+                nfuncs++
+                line = $0
+                sub(/^define internal /, "define hidden ", line)
+                sig = line
+                sub(/ \{[ \t]*$/, "", sig)
+                sub(/^define /, "declare ", sig)
+                decls[nfuncs] = sig
+                lines_of[nfuncs] = 1
+                next
+            }
+            if (in_fn) {
+                lines_of[nfuncs]++
+                if ($0 == "}") in_fn = 0
+            }
+            next
+        }
+        FNR == 1 {
+            if (nfuncs > 0 && nfuncs < N) N = nfuncs
+            for (i = 1; i <= nfuncs; i++) ord[i] = i
+            for (gap = int(nfuncs / 2); gap > 0; gap = int(gap / 2)) {
+                for (i = gap + 1; i <= nfuncs; i++) {
+                    v = ord[i]; vl = lines_of[v]; j = i
+                    while (j > gap && lines_of[ord[j - gap]] < vl) {
+                        ord[j] = ord[j - gap]
+                        j -= gap
+                    }
+                    ord[j] = v
+                }
+            }
+            for (c = 0; c < N; c++) {
+                chunk_lines[c] = 0
+                cf[c] = sprintf("%s/chunk_%02d.ll", outdir, c)
+            }
+            for (k = 1; k <= nfuncs; k++) {
+                i = ord[k]
+                best = 0
+                for (c = 1; c < N; c++) if (chunk_lines[c] < chunk_lines[best]) best = c
+                fn_chunk[i] = best
+                chunk_lines[best] += lines_of[i]
+            }
+            for (c = 0; c < N; c++) {
+                for (i = 1; i <= nfuncs; i++) {
+                    if (fn_chunk[i] != c && decls[i] != "") printf "%s\n", decls[i] > cf[c]
+                }
+                printf "\n" > cf[c]
+            }
+            cur_fn = 0
+            in_fn = 0
+            pending = ""
+        }
+        /^declare / || /^@tersus_rt_state =/ || (/^@/ && index($0, "= private unnamed_addr constant ") > 0) {
+            for (c = 0; c < N; c++) printf "%s\n", $0 > cf[c]
+            next
+        }
+        /^@/ { pending = pending $0 "\n"; next }
+        /^define / {
+            in_fn = 1
+            cur_fn++
+            target = cf[fn_chunk[cur_fn]]
+            line = $0
+            sub(/^define internal /, "define hidden ", line)
+            if (prof == 1 && index(line, "\"frame-pointer\"") == 0) {
+                sub(/\{[ \t]*$/, "\"frame-pointer\"=\"all\" {", line)
+            }
+            if (pending != "") { printf "%s", pending > target; pending = "" }
+            printf "%s\n", line > target
+            next
+        }
+        in_fn {
+            printf "%s\n", $0 > target
+            if ($0 == "}") in_fn = 0
+            next
+        }
+        END {
+            if (pending != "") printf "%s", pending > cf[0]
+            for (c = 0; c < N; c++) close(cf[c])
+        }
+    ' "$TERSUS_SEED" "$TERSUS_SEED"
+
+    fail=0
+    active=""
+    active_n=0
     for f in "$TMP/chunks"/chunk_*.ll; do
         if [ "$use_thinlto" -eq 1 ]; then
             "$CLANG" -O0 -Xclang -disable-O0-optnone $PROFILE_CFLAGS -flto=thin -ffreestanding -fno-builtin -Wno-override-module -c "$f" -o "${f%.ll}.o" &
         else
             "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$f" -o "${f%.ll}.o" &
         fi
-        pids="$pids $!"
+        active="$active $!"
+        active_n=$(( active_n + 1 ))
+        if [ "$active_n" -ge "$JOBS" ]; then
+            for p in $active; do
+                wait "$p" || fail=1
+            done
+            active=""
+            active_n=0
+        fi
     done
-    fail=0
-    for p in $pids; do
+    for p in $active $p_rt $p_en; do
         wait "$p" || fail=1
     done
     if [ "$fail" -ne 0 ]; then
