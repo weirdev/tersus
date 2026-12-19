@@ -1,0 +1,333 @@
+// Asynchronous subprocess execution and pipe I/O over ioThreadPool() (or any explicit ThreadPool).
+import std::core::types { List, Option, Result };
+import std::core::ownership { Clone, NoRef };
+import std::word { Byte };
+import std::string { String };
+import std::io::io { IoError, IoErrorKind, readAll, writeAll };
+import std::pool { PoolError, ThreadPool, ioThreadPool };
+import std::async::blocking { BlockingFuture, spawnBlocking };
+import std::task::task { Poll, Context };
+import std::future::future { Future };
+import std::process {
+    Child, ChildStdin, ChildStdout, ChildStderr, Command, ExitStatus, Output, Stdio
+};
+
+fn flattenProcResult<V>(r: Result<Result<V, IoError>, PoolError>) -> Result<V, IoError> [{ }] [{ }] {
+    return match r {
+        Result::Ok { value: inner } => inner,
+        Result::Err { error: e } => Result::Err { error: IoError::new(IoErrorKind::Other) },
+    };
+};
+
+// Future returned by std::async::process operations.
+struct AsyncProcFuture<V> {
+    inner: BlockingFuture<Result<V, IoError>>,
+};
+
+impl<V: NoRef> Future for AsyncProcFuture<V> {
+    type Output = Result<V, IoError>;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<V, IoError>> writes(self, cx) [{ }] [{ }] ~ {
+        pr = self.inner.poll(cx);
+        return match pr {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready { value: r } => Poll::Ready { value: flattenProcResult(r) },
+        };
+    };
+};
+
+// ---------------- Worker Helpers ----------------
+
+fn workerWriteStdinAll(h: ChildStdin, data: List<Byte>) -> Result<AsyncChildStdin, IoError> [{ }] [{ }] ~ {
+    wr = writeAll(&mut h, &data);
+    if wr is Result::Err { return Result::Err { error: (wr as Result::Err).error }; };
+    return Result::Ok { value: AsyncChildStdin::fromStd(h) };
+};
+
+fn workerReadStdoutAll(h: ChildStdout, maxBytes: Int) -> Result<List<Byte>, IoError> [{ }] [{ }] ~ {
+    if maxBytes < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    return readAll(&mut h, maxBytes);
+};
+
+fn workerReadStderrAll(h: ChildStderr, maxBytes: Int) -> Result<List<Byte>, IoError> [{ }] [{ }] ~ {
+    if maxBytes < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    return readAll(&mut h, maxBytes);
+};
+
+fn workerSpawnChild(cmd: Command) -> Result<AsyncChild, IoError> [{ }] [{ }] ~ {
+    cr = cmd.spawn();
+    if cr is Result::Err { return Result::Err { error: (cr as Result::Err).error }; };
+    return Result::Ok { value: AsyncChild::fromStd(cr.unwrap()) };
+};
+
+fn workerWaitChild(c: Child) -> Result<ExitStatus, IoError> [{ }] [{ }] ~ {
+    return c.wait();
+};
+
+// ---------------- Async Child Pipe Handles ----------------
+
+struct AsyncChildStdin {
+    inner: ChildStdin,
+};
+
+impl AsyncChildStdin {
+    fn fromStd(s: ChildStdin) -> Self [{ }] [{ }] { return Self { inner: s }; };
+
+    fn intoStd(self: Self) -> ChildStdin [{ }] [{ }] {
+        AsyncChildStdin { inner: inner } = self;
+        return inner;
+    };
+
+    fn asRawFd(self: &Self) -> Int [{ }] [{ }] { return self.inner.asRawFd(); };
+
+    fn writeAllOn<P: ThreadPool>(self: Self, pool: &P, data: List<Byte>) -> AsyncProcFuture<AsyncChildStdin> [{ }] [{ }] ~ {
+        AsyncChildStdin { inner: inner } = self;
+        return AsyncProcFuture<AsyncChildStdin> {
+            inner: spawnBlocking(pool, move fn(self) -> Result<AsyncChildStdin, IoError> ~ => workerWriteStdinAll(inner, data)),
+        };
+    };
+
+    fn writeAllAsync(self: Self, data: List<Byte>) -> AsyncProcFuture<AsyncChildStdin> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.writeAllOn(&p, data);
+    };
+
+    fn writeStrAsync(self: Self, text: String) -> AsyncProcFuture<AsyncChildStdin> [{ }] [{ }] ~ {
+        return self.writeAllAsync(text.bytes);
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+        AsyncChildStdin { inner: inner } = self;
+        return inner.close();
+    };
+};
+
+struct AsyncChildStdout {
+    inner: ChildStdout,
+};
+
+impl AsyncChildStdout {
+    fn fromStd(s: ChildStdout) -> Self [{ }] [{ }] { return Self { inner: s }; };
+
+    fn intoStd(self: Self) -> ChildStdout [{ }] [{ }] {
+        AsyncChildStdout { inner: inner } = self;
+        return inner;
+    };
+
+    fn asRawFd(self: &Self) -> Int [{ }] [{ }] { return self.inner.asRawFd(); };
+
+    fn readToEndOn<P: ThreadPool>(self: Self, pool: &P, maxBytes: Int) -> AsyncProcFuture<List<Byte>> [{ }] [{ }] ~ {
+        AsyncChildStdout { inner: inner } = self;
+        return AsyncProcFuture<List<Byte>> {
+            inner: spawnBlocking(pool, move fn(self) -> Result<List<Byte>, IoError> ~ => workerReadStdoutAll(inner, maxBytes)),
+        };
+    };
+
+    fn readToEndAsync(self: Self, maxBytes: Int) -> AsyncProcFuture<List<Byte>> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.readToEndOn(&p, maxBytes);
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+        AsyncChildStdout { inner: inner } = self;
+        return inner.close();
+    };
+};
+
+struct AsyncChildStderr {
+    inner: ChildStderr,
+};
+
+impl AsyncChildStderr {
+    fn fromStd(s: ChildStderr) -> Self [{ }] [{ }] { return Self { inner: s }; };
+
+    fn intoStd(self: Self) -> ChildStderr [{ }] [{ }] {
+        AsyncChildStderr { inner: inner } = self;
+        return inner;
+    };
+
+    fn asRawFd(self: &Self) -> Int [{ }] [{ }] { return self.inner.asRawFd(); };
+
+    fn readToEndOn<P: ThreadPool>(self: Self, pool: &P, maxBytes: Int) -> AsyncProcFuture<List<Byte>> [{ }] [{ }] ~ {
+        AsyncChildStderr { inner: inner } = self;
+        return AsyncProcFuture<List<Byte>> {
+            inner: spawnBlocking(pool, move fn(self) -> Result<List<Byte>, IoError> ~ => workerReadStderrAll(inner, maxBytes)),
+        };
+    };
+
+    fn readToEndAsync(self: Self, maxBytes: Int) -> AsyncProcFuture<List<Byte>> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.readToEndOn(&p, maxBytes);
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+        AsyncChildStderr { inner: inner } = self;
+        return inner.close();
+    };
+};
+
+// ---------------- AsyncChild ----------------
+
+struct AsyncChild {
+    inner: Child,
+};
+
+impl AsyncChild {
+    fn fromStd(c: Child) -> Self [{ }] [{ }] { return Self { inner: c }; };
+
+    fn intoStd(self: Self) -> Child [{ }] [{ }] {
+        AsyncChild { inner: inner } = self;
+        return inner;
+    };
+
+    fn id(self: &Self) -> Int [{ }] [{ }] { return self.inner.id(); };
+
+    fn takeStdin(self: &mut Self) -> Option<AsyncChildStdin> writes(self) [{ }] [{ }] {
+        opt = self.inner.takeStdin();
+        if opt is Option::None { return Option::None; };
+        return Option::Some { value: AsyncChildStdin::fromStd(opt.unwrap()) };
+    };
+
+    fn takeStdout(self: &mut Self) -> Option<AsyncChildStdout> writes(self) [{ }] [{ }] {
+        opt = self.inner.takeStdout();
+        if opt is Option::None { return Option::None; };
+        return Option::Some { value: AsyncChildStdout::fromStd(opt.unwrap()) };
+    };
+
+    fn takeStderr(self: &mut Self) -> Option<AsyncChildStderr> writes(self) [{ }] [{ }] {
+        opt = self.inner.takeStderr();
+        if opt is Option::None { return Option::None; };
+        return Option::Some { value: AsyncChildStderr::fromStd(opt.unwrap()) };
+    };
+
+    fn kill(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return self.inner.kill();
+    };
+
+    fn waitOn<P: ThreadPool>(self: Self, pool: &P) -> AsyncProcFuture<ExitStatus> [{ }] [{ }] ~ {
+        AsyncChild { inner: child } = self;
+        return AsyncProcFuture<ExitStatus> {
+            inner: spawnBlocking(pool, move fn(self) -> Result<ExitStatus, IoError> ~ => workerWaitChild(child)),
+        };
+    };
+
+    fn wait(self: Self) -> AsyncProcFuture<ExitStatus> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.waitOn(&p);
+    };
+
+    fn waitWithOutputBoundedOn<P: ThreadPool>(self: Self, pool: &P, maxStdout: Int, maxStderr: Int) -> AsyncProcFuture<Output> [{ }] [{ }] ~ {
+        AsyncChild { inner: child } = self;
+        return AsyncProcFuture<Output> {
+            inner: spawnBlocking(pool, move fn(self) -> Result<Output, IoError> ~ => child.waitWithOutputBounded(maxStdout, maxStderr)),
+        };
+    };
+
+    fn waitWithOutputOn<P: ThreadPool>(self: Self, pool: &P) -> AsyncProcFuture<Output> [{ }] [{ }] ~ {
+        return self.waitWithOutputBoundedOn(pool, 0 - 1, 0 - 1);
+    };
+
+    fn waitWithOutputBounded(self: Self, maxStdout: Int, maxStderr: Int) -> AsyncProcFuture<Output> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.waitWithOutputBoundedOn(&p, maxStdout, maxStderr);
+    };
+
+    fn waitWithOutput(self: Self) -> AsyncProcFuture<Output> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.waitWithOutputBoundedOn(&p, 0 - 1, 0 - 1);
+    };
+};
+
+// ---------------- AsyncCommand ----------------
+
+struct AsyncCommand {
+    inner: Command,
+};
+
+impl Clone for AsyncCommand { };
+
+impl AsyncCommand {
+    fn new(program: &String) -> Self [{ }] [{ }] {
+        return Self { inner: Command::new(program) };
+    };
+
+    fn fromExecFd(fd: Int, argv0: &String) -> Self [{ }] [{ }] {
+        return Self { inner: Command::fromExecFd(fd, argv0) };
+    };
+
+    fn arg(self: Self, a: &String) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.arg(a) };
+    };
+
+    fn args(self: Self, xs: &List<String>) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.args(xs) };
+    };
+
+    fn currentDir(self: Self, dir: &String) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.currentDir(dir) };
+    };
+
+    fn stdin(self: Self, cfg: Stdio) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.stdin(cfg) };
+    };
+
+    fn stdout(self: Self, cfg: Stdio) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.stdout(cfg) };
+    };
+
+    fn stderr(self: Self, cfg: Stdio) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.stderr(cfg) };
+    };
+
+    fn raiseStackLimit(self: Self, enable: Bool) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.raiseStackLimit(enable) };
+    };
+
+    fn stackLimit(self: Self, minBytes: Int) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.stackLimit(minBytes) };
+    };
+
+    fn spawnOn<P: ThreadPool>(self: &Self, pool: &P) -> AsyncProcFuture<AsyncChild> [{ }] [{ }] ~ {
+        cmd = self.inner.clone();
+        return AsyncProcFuture<AsyncChild> {
+            inner: spawnBlocking(pool, move fn(self) -> Result<AsyncChild, IoError> ~ => workerSpawnChild(cmd)),
+        };
+    };
+
+    fn spawn(self: &Self) -> AsyncProcFuture<AsyncChild> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.spawnOn(&p);
+    };
+
+    fn statusOn<P: ThreadPool>(self: &Self, pool: &P) -> AsyncProcFuture<ExitStatus> [{ }] [{ }] ~ {
+        cmd = self.inner.clone();
+        return AsyncProcFuture<ExitStatus> {
+            inner: spawnBlocking(pool, move fn(self) -> Result<ExitStatus, IoError> ~ => cmd.status()),
+        };
+    };
+
+    fn status(self: &Self) -> AsyncProcFuture<ExitStatus> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.statusOn(&p);
+    };
+
+    fn outputBoundedOn<P: ThreadPool>(self: &Self, pool: &P, maxStdout: Int, maxStderr: Int) -> AsyncProcFuture<Output> [{ }] [{ }] ~ {
+        cmd = self.inner.clone();
+        return AsyncProcFuture<Output> {
+            inner: spawnBlocking(pool, move fn(self) -> Result<Output, IoError> ~ => cmd.outputBounded(maxStdout, maxStderr)),
+        };
+    };
+
+    fn outputOn<P: ThreadPool>(self: &Self, pool: &P) -> AsyncProcFuture<Output> [{ }] [{ }] ~ {
+        return self.outputBoundedOn(pool, 0 - 1, 0 - 1);
+    };
+
+    fn outputBounded(self: &Self, maxStdout: Int, maxStderr: Int) -> AsyncProcFuture<Output> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.outputBoundedOn(&p, maxStdout, maxStderr);
+    };
+
+    fn output(self: &Self) -> AsyncProcFuture<Output> [{ }] [{ }] ~ {
+        p = ioThreadPool();
+        return self.outputBoundedOn(&p, 0 - 1, 0 - 1);
+    };
+};

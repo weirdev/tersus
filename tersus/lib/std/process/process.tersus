@@ -1,0 +1,1130 @@
+// Safe subprocess spawning, stdio redirection, non-deadlocking poll(2) pipe I/O, and process exit/id helpers.
+import std::core::types { List, Option, Result, whole };
+import std::core::ownership { Clone, Copy, Drop };
+import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::word { Byte, toByte, toInt };
+import std::eq { Eq };
+import std::string { String };
+import std::io::io { IoError, IoErrorKind, Read, Write };
+import std::sys::console { rtFlushStdout, rtFlushStderr };
+import std::sys::io { slotEnvp };
+import std::sys::mem { alignUp, rtLoadWord };
+import std::sys::linux {
+    nrFork, oRdonly, oWronly, oCloexec, oNonblock,
+    fSetfd, fGetfl, fSetfl, fDupfdCloexec,
+    atEmptyPath, wNoHang, sigKill, rlimitStack,
+    pollIn, pollOut, pollErr, pollHup, pollNval,
+    errIntr, errAgain,
+    pageAlloc, pageFree,
+    sysRead, sysWrite, sysWriteNoSigpipe, sysClose, sysOpenAt, sysDup2, sysFcntl,
+    sysChdir, sysPipe2, sysPoll, sysWait4, sysWait4Once, sysKill, sysPrlimit64,
+    sysExecve, sysExecveat, sysExit, sysGetPid
+};
+
+// ---------------- Process Identity & Exit ----------------
+
+// Return the calling process's OS process identifier (PID).
+fn id() -> Int [{ }] [{ affirm return >= 0; }] {
+    p = sysGetPid();
+    if p < 0 { return 0; };
+    return p;
+};
+
+// Flush standard output/error and terminate the calling process (all threads in its thread group) with `code`.
+fn exit(code: Int) -> Int [{ }] [{ }] ~ {
+    d0 = rtFlushStdout();
+    d1 = rtFlushStderr();
+    return sysExit(code);
+};
+
+// ---------------- ExitStatus & Output ----------------
+
+// Raw Linux wait4(2) status word for a terminated child process.
+struct ExitStatus {
+    pub raw: Int,
+};
+
+impl Clone for ExitStatus { };
+impl Copy for ExitStatus { };
+impl Eq for ExitStatus { };
+
+impl ExitStatus {
+    fn fromRaw(raw: Int) -> Self [{ }] [{ }] {
+        return Self { raw: raw };
+    };
+
+    // True iff the child exited normally with exit code 0.
+    fn success(self: &Self) -> Bool [{ }] [{ }] {
+        return intrinsic::bitAnd(self.raw, 127) = 0 && intrinsic::bitAnd(intrinsic::lshr(self.raw, 8), 255) = 0;
+    };
+
+    // Normal exit code (0..255), or Option::None if terminated by a signal or stopped/continued.
+    fn code(self: &Self) -> Option<Int> [{ }] [{ }] {
+        sig = intrinsic::bitAnd(self.raw, 127);
+        if sig != 0 { return Option::None; };
+        return Option::Some { value: intrinsic::bitAnd(intrinsic::lshr(self.raw, 8), 255) };
+    };
+
+    // Terminating signal number (1..126), or Option::None if exited normally or stopped/continued (0x7f).
+    fn signal(self: &Self) -> Option<Int> [{ }] [{ }] {
+        sig = intrinsic::bitAnd(self.raw, 127);
+        if sig = 0 || sig = 127 { return Option::None; };
+        return Option::Some { value: sig };
+    };
+
+    // Shell-compatible exit code: 0..255 for normal exit, 128 + signal if killed by a signal.
+    fn exitCodeCompat(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return <= 255; }] {
+        sig = intrinsic::bitAnd(self.raw, 127);
+        if sig != 0 && sig != 127 { return 128 + sig; };
+        if sig = 127 { return 0; };
+        return intrinsic::bitAnd(intrinsic::lshr(self.raw, 8), 255);
+    };
+};
+
+// Captured exit status, stdout bytes, and stderr bytes of a finished child process.
+struct Output {
+    pub status: ExitStatus,
+    pub stdout: List<Byte>,
+    pub stderr: List<Byte>,
+};
+
+impl Clone for Output { };
+
+// ---------------- Stdio Configuration ----------------
+
+// How to wire one standard stream (stdin, stdout, or stderr) of a child process.
+enum Stdio {
+    Inherit,
+    Null,
+    Piped,
+    // Borrow an existing open descriptor (caller retains ownership; dup2'd into the child).
+    FromFd { fd: Int },
+};
+
+impl Clone for Stdio { };
+impl Copy for Stdio { };
+impl Eq for Stdio { };
+
+impl Stdio {
+    fn inherit() -> Self [{ }] [{ }] { return Stdio::Inherit; };
+    fn null() -> Self [{ }] [{ }] { return Stdio::Null; };
+    fn piped() -> Self [{ }] [{ }] { return Stdio::Piped; };
+    fn fromRawFd(fd: Int) -> Self [{ }] [{ }] { return Stdio::FromFd { fd: fd }; };
+};
+
+// ---------------- Low-Level Byte / Pipe / Wait Helpers ----------------
+
+fn loadU16(addr: Int, off: Int) -> Int [{ affirm off >= 0; }] [{ affirm return >= 0; affirm return <= 65535; }] {
+    b0 = toInt(intrinsic::rawLoadByte(addr + off));
+    b1 = toInt(intrinsic::rawLoadByte(addr + off + 1));
+    return b0 + b1 * 256;
+};
+
+fn loadU32(addr: Int, off: Int) -> Int [{ affirm off >= 0; }] [{ affirm return >= 0; }] {
+    lo = loadU16(addr, off);
+    hi = loadU16(addr, off + 2);
+    return lo + hi * 65536;
+};
+
+fn loadI32(addr: Int, off: Int) -> Int [{ affirm off >= 0; }] [{ }] {
+    u = loadU32(addr, off);
+    if u >= 2147483648 { return u - 4294967296; };
+    return u;
+};
+
+fn storeI16(addr: Int, off: Int, val: Int) -> Int [{ affirm off >= 0; }] [{ }] {
+    d0 = intrinsic::rawStoreByte(addr + off, toByte(intrinsic::bitAnd(val, 255)));
+    d1 = intrinsic::rawStoreByte(addr + off + 1, toByte(intrinsic::bitAnd(intrinsic::lshr(val, 8), 255)));
+    return 0;
+};
+
+fn storeI32(addr: Int, off: Int, val: Int) -> Int [{ affirm off >= 0; }] [{ }] {
+    d0 = intrinsic::rawStoreByte(addr + off, toByte(intrinsic::bitAnd(val, 255)));
+    d1 = intrinsic::rawStoreByte(addr + off + 1, toByte(intrinsic::bitAnd(intrinsic::lshr(val, 8), 255)));
+    d2 = intrinsic::rawStoreByte(addr + off + 2, toByte(intrinsic::bitAnd(intrinsic::lshr(val, 16), 255)));
+    d3 = intrinsic::rawStoreByte(addr + off + 3, toByte(intrinsic::bitAnd(intrinsic::lshr(val, 24), 255)));
+    return 0;
+};
+
+fn hasNulByte(s: &String) -> Bool [{ }] [{ }] {
+    n = size(&s.bytes);
+    for i in 0..n {
+        if toInt(get(&s.bytes, i)) = 0 { return true; };
+    };
+    return false;
+};
+
+fn writeCString(s: &String, dest: Int) -> Int [{ }] [{ affirm return >= 0; }] {
+    n = size(&s.bytes);
+    for i in 0..n {
+        d = intrinsic::rawStoreByte(dest + i, get(&s.bytes, i));
+    };
+    d0 = intrinsic::rawStoreByte(dest + n, toByte(0));
+    return n;
+};
+
+// Toggle O_NONBLOCK on an open file descriptor.
+fn setFdNonblocking(fd: Int, enable: Bool) -> Result<Int, IoError> [{ }] [{ }] {
+    if fd < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    fl = sysFcntl(fd, fGetfl(), 0);
+    if fl < 0 { return Result::Err { error: IoError::fromErrno(fl) }; };
+    nextFl = if enable {
+        intrinsic::bitOr(fl, oNonblock())
+    } else {
+        intrinsic::bitAnd(fl, intrinsic::bitXor(0 - 1, oNonblock()))
+    };
+    rc = sysFcntl(fd, fSetfl(), nextFl);
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return Result::Ok { value: 0 };
+};
+
+// Blocking wait4(pid, &status, 0, 0) with EINTR retry and per-call thread-safe status storage.
+fn waitPid(pid: Int) -> Result<ExitStatus, IoError> [{ }] [{ }] ~ {
+    if pid <= 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    (stAddr, stBlk) = Addr::alloc(1);
+    stBlk = Addr::write(stAddr, 0, 0, stBlk);
+    affirm whole(stBlk);
+    affirm base(stBlk) = stAddr;
+    ptr = Addr::toInt(stAddr);
+    w = sysWait4(pid, ptr, 0, 0);
+    st = loadU32(ptr, 0);
+    stBlk = Addr::dropValue(stAddr, 0, stBlk);
+    d = Addr::free(stAddr, stBlk);
+    if w < 0 { return Result::Err { error: IoError::fromErrno(w) }; };
+    if w != pid { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+    return Result::Ok { value: ExitStatus::fromRaw(st) };
+};
+
+// Non-blocking wait4(pid, &status, WNOHANG, 0): returns Ok(None) if the child is still running.
+fn tryWaitPid(pid: Int) -> Result<Option<ExitStatus>, IoError> [{ }] [{ }] ~ {
+    if pid <= 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    (stAddr, stBlk) = Addr::alloc(1);
+    stBlk = Addr::write(stAddr, 0, 0, stBlk);
+    affirm whole(stBlk);
+    affirm base(stBlk) = stAddr;
+    ptr = Addr::toInt(stAddr);
+    w = sysWait4(pid, ptr, wNoHang(), 0);
+    st = loadU32(ptr, 0);
+    stBlk = Addr::dropValue(stAddr, 0, stBlk);
+    d = Addr::free(stAddr, stBlk);
+    if w < 0 { return Result::Err { error: IoError::fromErrno(w) }; };
+    if w = 0 { return Result::Ok { value: Option::None }; };
+    return Result::Ok { value: Option::Some { value: ExitStatus::fromRaw(st) } };
+};
+
+// Poll up to three pipe descriptors simultaneously (pass < 0 to ignore a slot).
+// Retries automatically on EINTR. Returns a readiness bitmask:
+//   bit 0 (1): inFd ready for writing (POLLOUT)
+//   bit 1 (2): outFd ready for reading/EOF (POLLIN | POLLHUP | POLLERR)
+//   bit 2 (4): errFd ready for reading/EOF (POLLIN | POLLHUP | POLLERR)
+//   bit 3 (8): inFd closed or errored (POLLERR | POLLHUP | POLLNVAL)
+//   0        : timed out
+fn pollRetry(ptr: Int, nfds: Int, timeoutMs: Int) -> Int [{ affirm nfds >= 0; }] [{ }] ~ {
+    pr = sysPoll(ptr, nfds, timeoutMs);
+    while pr = errIntr() [{ }] ~ {
+        for i in 0..nfds {
+            dR = storeI16(ptr, i * 8 + 6, 0);
+        };
+        pr = sysPoll(ptr, nfds, timeoutMs);
+    };
+    return pr;
+};
+
+fn pollPipeEvents(inFd: Int, outFd: Int, errFd: Int, timeoutMs: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    (pAddr, pBlk) = Addr::alloc(3);
+    ptr = Addr::toInt(pAddr);
+
+    d0 = storeI32(ptr, 0, if inFd >= 0 { inFd } else { 0 - 1 });
+    d1 = storeI16(ptr, 4, pollOut());
+    d2 = storeI16(ptr, 6, 0);
+    d3 = storeI32(ptr, 8, if outFd >= 0 { outFd } else { 0 - 1 });
+    d4 = storeI16(ptr, 12, pollIn());
+    d5 = storeI16(ptr, 14, 0);
+    d6 = storeI32(ptr, 16, if errFd >= 0 { errFd } else { 0 - 1 });
+    d7 = storeI16(ptr, 20, pollIn());
+    d8 = storeI16(ptr, 22, 0);
+
+    pr = pollRetry(ptr, 3, timeoutMs);
+    rIn = loadU16(ptr, 6);
+    rOut = loadU16(ptr, 14);
+    rErr = loadU16(ptr, 22);
+
+    dFree = Addr::free(pAddr, pBlk);
+
+    if pr < 0 { return Result::Err { error: IoError::fromErrno(pr) }; };
+    if pr = 0 { return Result::Ok { value: 0 }; };
+
+    mask = 0;
+    inErrMask = intrinsic::bitOr(intrinsic::bitOr(pollErr(), pollHup()), pollNval());
+    readMask = intrinsic::bitOr(intrinsic::bitOr(pollIn(), pollHup()), intrinsic::bitOr(pollErr(), pollNval()));
+    if inFd >= 0 && intrinsic::bitAnd(rIn, inErrMask) != 0 {
+        // Suppress POLLOUT when the write-end is broken so callers never write and trigger SIGPIPE.
+        mask = intrinsic::bitOr(mask, 8);
+    } else if inFd >= 0 && intrinsic::bitAnd(rIn, pollOut()) != 0 {
+        mask = intrinsic::bitOr(mask, 1);
+    };
+    if outFd >= 0 && intrinsic::bitAnd(rOut, readMask) != 0 { mask = intrinsic::bitOr(mask, 2); };
+    if errFd >= 0 && intrinsic::bitAnd(rErr, readMask) != 0 { mask = intrinsic::bitOr(mask, 4); };
+    return Result::Ok { value: mask };
+};
+
+fn readFdChunk(fd: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+writes(dst)
+[{ affirm maxBytes >= 0; }]
+[{ affirm size(*dst) >= old(size(*dst));
+   affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~ {
+    if fd < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    if maxBytes = 0 { return Result::Ok { value: 0 }; };
+    want = if maxBytes > 65536 { 65536 } else { maxBytes };
+    fdCopy = fd;
+    startLen = size(dst);
+    let empty: List<Byte> = [];
+    cur = mem::replace(dst, empty);
+    (updated, got) = listByteFillFrom(cur, want, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 { 0 } else { sysRead(fdCopy, ptr, cap) });
+    d0 = mem::replace(dst, updated);
+    newLen = size(dst);
+    if newLen < startLen || newLen > startLen + want {
+        while size(dst) < startLen [{ affirm startLen >= 0; }] ~ { dst.push(toByte(0)); };
+        while size(dst) > startLen + want [{ affirm startLen >= 0; affirm want >= 0; }] ~ { dp = dst.pop(); };
+        return Result::Err { error: IoError::new(IoErrorKind::Other) };
+    };
+    if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+    return Result::Ok { value: newLen - startLen };
+};
+
+fn writeFdChunk(fd: Int, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+[{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }] [{ }] ~ {
+    if fd < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    if len = 0 { return Result::Ok { value: 0 }; };
+    ptr = listByteSlicePtr(src, off, len);
+    nw = sysWriteNoSigpipe(fd, ptr, len);
+    if nw < 0 { return Result::Err { error: IoError::fromErrno(nw) }; };
+    return Result::Ok { value: nw };
+};
+
+fn appendBufBytes(bs: List<Byte>, buf: Int, n: Int) -> List<Byte> [{ affirm n >= 0; }] [{ }] ~ {
+    out = bs;
+    for i in 0..n { out.push(intrinsic::rawLoadByte(buf + i)); };
+    return out;
+};
+
+// Concurrently drain two non-blocking pipe fds until EOF without pipe deadlocks.
+// Pass maxStdout < 0 or maxStderr < 0 for unbounded capture; otherwise fails closed with InvalidInput if exceeded.
+fn pollPipesToEof(outFd: Int, errFd: Int, maxStdout: Int, maxStderr: Int) -> Result<(List<Byte>, List<Byte>), IoError> [{ }] [{ }] ~ {
+    if outFd >= 0 {
+        rNb0 = setFdNonblocking(outFd, true);
+        if rNb0 is Result::Err { return Result::Err { error: (rNb0 as Result::Err).error }; };
+    };
+    if errFd >= 0 {
+        rNb1 = setFdNonblocking(errFd, true);
+        if rNb1 is Result::Err { return Result::Err { error: (rNb1 as Result::Err).error }; };
+    };
+    let outBs: List<Byte> = [];
+    let errBs: List<Byte> = [];
+    outDone = outFd < 0;
+    errDone = errFd < 0;
+    buf = pageAlloc(65536);
+    if buf = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+    failed = false;
+    errVal = IoError::new(IoErrorKind::Other);
+    keepGoing = !outDone || !errDone;
+
+    while keepGoing && !failed [{ }] ~ {
+        pr = pollPipeEvents(0 - 1, if !outDone { outFd } else { 0 - 1 }, if !errDone { errFd } else { 0 - 1 }, 0 - 1);
+        if pr is Result::Err {
+            failed = true;
+            errVal = (pr as Result::Err).error;
+        } else {
+            ev = (pr as Result::Ok).value;
+            if !outDone && intrinsic::bitAnd(ev, 2) != 0 {
+                nr = sysRead(outFd, buf, 65536);
+                if nr > 0 && nr <= 65536 {
+                    if maxStdout >= 0 && nr > maxStdout - size(&outBs) {
+                        failed = true;
+                        errVal = IoError::new(IoErrorKind::InvalidInput);
+                    } else {
+                        outBs = appendBufBytes(outBs, buf, nr);
+                    };
+                } else if nr = 0 {
+                    outDone = true;
+                } else if nr < 0 && nr != errAgain() && nr != errIntr() {
+                    failed = true;
+                    errVal = IoError::fromErrno(nr);
+                };
+            };
+            if !failed && !errDone && intrinsic::bitAnd(ev, 4) != 0 {
+                ne = sysRead(errFd, buf, 65536);
+                if ne > 0 && ne <= 65536 {
+                    if maxStderr >= 0 && ne > maxStderr - size(&errBs) {
+                        failed = true;
+                        errVal = IoError::new(IoErrorKind::InvalidInput);
+                    } else {
+                        errBs = appendBufBytes(errBs, buf, ne);
+                    };
+                } else if ne = 0 {
+                    errDone = true;
+                } else if ne < 0 && ne != errAgain() && ne != errIntr() {
+                    failed = true;
+                    errVal = IoError::fromErrno(ne);
+                };
+            };
+        };
+        keepGoing = !outDone || !errDone;
+    };
+    dF = pageFree(buf, 65536);
+    if failed { return Result::Err { error: errVal }; };
+    return Result::Ok { value: (outBs, errBs) };
+};
+
+// ---------------- Affine Child Pipe Handles ----------------
+
+struct ChildStdin {
+    fd: Int,
+};
+
+impl Drop for ChildStdin {
+    fn drop(self: Self) -> Int {
+        if self.fd >= 0 {
+            dc = sysClose(self.fd);
+        };
+        return 0;
+    };
+};
+
+impl ChildStdin {
+    fn fromRawFd(fd: Int) -> Self [{ affirm fd >= 0; }] [{ }] {
+        return Self { fd: fd };
+    };
+
+    fn asRawFd(self: &Self) -> Int [{ }] [{ }] {
+        return self.fd;
+    };
+
+    fn intoRawFd(self: Self) -> Int [{ }] [{ }] {
+        ChildStdin { fd: fd } = self;
+        return fd;
+    };
+
+    fn setNonblocking(self: &Self, enable: Bool) -> Result<Int, IoError> [{ }] [{ }] {
+        return setFdNonblocking(self.fd, enable);
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+        ChildStdin { fd: fd } = self;
+        if fd < 0 { return Result::Ok { value: 0 }; };
+        rc = sysClose(fd);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+};
+
+impl Write for ChildStdin {
+    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+    writes(self) [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }] [{ }] ~ {
+        return writeFdChunk(self.fd, src, off, len);
+    };
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return Result::Ok { value: 0 };
+    };
+};
+
+struct ChildStdout {
+    fd: Int,
+};
+
+impl Drop for ChildStdout {
+    fn drop(self: Self) -> Int {
+        if self.fd >= 0 {
+            dc = sysClose(self.fd);
+        };
+        return 0;
+    };
+};
+
+impl ChildStdout {
+    fn fromRawFd(fd: Int) -> Self [{ affirm fd >= 0; }] [{ }] {
+        return Self { fd: fd };
+    };
+
+    fn asRawFd(self: &Self) -> Int [{ }] [{ }] {
+        return self.fd;
+    };
+
+    fn intoRawFd(self: Self) -> Int [{ }] [{ }] {
+        ChildStdout { fd: fd } = self;
+        return fd;
+    };
+
+    fn setNonblocking(self: &Self, enable: Bool) -> Result<Int, IoError> [{ }] [{ }] {
+        return setFdNonblocking(self.fd, enable);
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+        ChildStdout { fd: fd } = self;
+        if fd < 0 { return Result::Ok { value: 0 }; };
+        rc = sysClose(fd);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+};
+
+impl Read for ChildStdout {
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+    writes(self, dst)
+    [{ affirm maxBytes >= 0; }]
+    [{ affirm size(*dst) >= old(size(*dst));
+       affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~ {
+        return readFdChunk(self.fd, dst, maxBytes);
+    };
+};
+
+struct ChildStderr {
+    fd: Int,
+};
+
+impl Drop for ChildStderr {
+    fn drop(self: Self) -> Int {
+        if self.fd >= 0 {
+            dc = sysClose(self.fd);
+        };
+        return 0;
+    };
+};
+
+impl ChildStderr {
+    fn fromRawFd(fd: Int) -> Self [{ affirm fd >= 0; }] [{ }] {
+        return Self { fd: fd };
+    };
+
+    fn asRawFd(self: &Self) -> Int [{ }] [{ }] {
+        return self.fd;
+    };
+
+    fn intoRawFd(self: Self) -> Int [{ }] [{ }] {
+        ChildStderr { fd: fd } = self;
+        return fd;
+    };
+
+    fn setNonblocking(self: &Self, enable: Bool) -> Result<Int, IoError> [{ }] [{ }] {
+        return setFdNonblocking(self.fd, enable);
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+        ChildStderr { fd: fd } = self;
+        if fd < 0 { return Result::Ok { value: 0 }; };
+        rc = sysClose(fd);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+};
+
+impl Read for ChildStderr {
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+    writes(self, dst)
+    [{ affirm maxBytes >= 0; }]
+    [{ affirm size(*dst) >= old(size(*dst));
+       affirm size(*dst) <= old(size(*dst)) + maxBytes; }] ~ {
+        return readFdChunk(self.fd, dst, maxBytes);
+    };
+};
+
+// ---------------- Affine Child Process Handle ----------------
+
+struct Child {
+    pid: Int,
+    inFd: Int,
+    outFd: Int,
+    errFd: Int,
+    reaped: Bool,
+    statusRaw: Int,
+};
+
+impl Drop for Child {
+    fn drop(self: Self) -> Int {
+        if self.inFd >= 0 { d0 = sysClose(self.inFd); };
+        if self.outFd >= 0 { d1 = sysClose(self.outFd); };
+        if self.errFd >= 0 { d2 = sysClose(self.errFd); };
+        if !self.reaped && self.pid > 0 {
+            // Best-effort non-blocking reap so already-finished children leave no zombies
+            // while never hanging in Drop if a child is still running.
+            (stAddr, stBlk) = Addr::alloc(1);
+            stBlk = Addr::write(stAddr, 0, 0, stBlk);
+            affirm whole(stBlk);
+            affirm base(stBlk) = stAddr;
+            dw = sysWait4Once(self.pid, Addr::toInt(stAddr), wNoHang(), 0);
+            stBlk = Addr::dropValue(stAddr, 0, stBlk);
+            dF = Addr::free(stAddr, stBlk);
+        };
+        return 0;
+    };
+};
+
+impl Child {
+    fn id(self: &Self) -> Int [{ }] [{ }] {
+        return self.pid;
+    };
+
+    fn takeStdin(self: &mut Self) -> Option<ChildStdin> writes(self) [{ }] [{ }] {
+        if self.inFd < 0 { return Option::None; };
+        fd = self.inFd;
+        self.inFd = 0 - 1;
+        return Option::Some { value: ChildStdin { fd: fd } };
+    };
+
+    fn takeStdout(self: &mut Self) -> Option<ChildStdout> writes(self) [{ }] [{ }] {
+        if self.outFd < 0 { return Option::None; };
+        fd = self.outFd;
+        self.outFd = 0 - 1;
+        return Option::Some { value: ChildStdout { fd: fd } };
+    };
+
+    fn takeStderr(self: &mut Self) -> Option<ChildStderr> writes(self) [{ }] [{ }] {
+        if self.errFd < 0 { return Option::None; };
+        fd = self.errFd;
+        self.errFd = 0 - 1;
+        return Option::Some { value: ChildStderr { fd: fd } };
+    };
+
+    fn tryWait(self: &mut Self) -> Result<Option<ExitStatus>, IoError> writes(self) [{ }] [{ }] ~ {
+        if self.reaped {
+            return Result::Ok { value: Option::Some { value: ExitStatus::fromRaw(self.statusRaw) } };
+        };
+        r = tryWaitPid(self.pid);
+        if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
+        opt = (r as Result::Ok).value;
+        if opt is Option::Some {
+            st = (opt as Option::Some).value;
+            self.reaped = true;
+            self.statusRaw = st.raw;
+            return Result::Ok { value: Option::Some { value: st } };
+        };
+        return Result::Ok { value: Option::None };
+    };
+
+    fn wait(self: &mut Self) -> Result<ExitStatus, IoError> writes(self) [{ }] [{ }] ~ {
+        // Close owned stdin before waiting so a child blocked on stdin EOF can exit cleanly.
+        if self.inFd >= 0 {
+            dc = sysClose(self.inFd);
+            self.inFd = 0 - 1;
+        };
+        if self.reaped {
+            return Result::Ok { value: ExitStatus::fromRaw(self.statusRaw) };
+        };
+        r = waitPid(self.pid);
+        if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
+        st = (r as Result::Ok).value;
+        self.reaped = true;
+        self.statusRaw = st.raw;
+        return Result::Ok { value: st };
+    };
+
+    fn kill(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        if self.reaped { return Result::Ok { value: 0 }; };
+        if self.pid <= 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+        rc = sysKill(self.pid, sigKill());
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+
+    // Drain any still-owned stdout/stderr pipes concurrently via poll(2), close them, and wait for exit.
+    // Fails closed with InvalidInput if stdout/stderr exceeds maxStdout/maxStderr (negative = unbounded).
+    fn waitWithOutputBounded(self: Self, maxStdout: Int, maxStderr: Int) -> Result<Output, IoError> [{ }] [{ }] ~ {
+        Child { pid: pid, inFd: inFd, outFd: outFd, errFd: errFd, reaped: reaped, statusRaw: statusRaw } = self;
+        if inFd >= 0 { dIn = sysClose(inFd); };
+        dr = pollPipesToEof(outFd, errFd, maxStdout, maxStderr);
+        if outFd >= 0 { dOut = sysClose(outFd); };
+        if errFd >= 0 { dErr = sysClose(errFd); };
+        if dr is Result::Err {
+            if !reaped && pid > 0 {
+                // Reap child after closing pipes so bounded failure never leaks zombies.
+                dKill = sysKill(pid, sigKill());
+                dW = waitPid(pid);
+            };
+            return Result::Err { error: (dr as Result::Err).error };
+        };
+        (outBs, errBs) = (dr as Result::Ok).value;
+        if reaped {
+            return Result::Ok { value: Output { status: ExitStatus::fromRaw(statusRaw), stdout: outBs, stderr: errBs } };
+        };
+        wr = waitPid(pid);
+        if wr is Result::Err { return Result::Err { error: (wr as Result::Err).error }; };
+        return Result::Ok { value: Output { status: (wr as Result::Ok).value, stdout: outBs, stderr: errBs } };
+    };
+
+    fn waitWithOutput(self: Self) -> Result<Output, IoError> [{ }] [{ }] ~ {
+        return self.waitWithOutputBounded(0 - 1, 0 - 1);
+    };
+
+    // Consume `Child` and return raw `(pid, inFd, outFd, errFd)` without closing or reaping.
+    fn intoRawParts(self: Self) -> (Int, Int, Int, Int) [{ }] [{ }] {
+        Child { pid: pid, inFd: inFd, outFd: outFd, errFd: errFd, reaped: r, statusRaw: s } = self;
+        return (pid, inFd, outFd, errFd);
+    };
+};
+
+// ---------------- Async-Signal-Safe Child Helpers (No Heap Allocation) ----------------
+
+fn childReportErrno(errPipeW: Int, rawErr: Int, scratch: Int) -> Int [{ }] [{ }] ~ {
+    code = if rawErr < 0 { 0 - rawErr } else { rawErr };
+    d0 = storeI32(scratch, 0, code);
+    dw = sysWrite(errPipeW, scratch, 4);
+    return sysExit(127);
+};
+
+// Ensure `fd` is >= 3 via F_DUPFD_CLOEXEC(3) so wiring fds 0..2 cannot clobber it.
+fn childMoveAbove2(fd: Int, closeOld: Bool) -> Int [{ }] [{ }] {
+    if fd < 0 || fd >= 3 { return fd; };
+    nf = sysFcntl(fd, fDupfdCloexec(), 3);
+    if nf >= 0 && closeOld {
+        dc = sysClose(fd);
+    };
+    return nf;
+};
+
+fn childRaiseStackLimit(minBytes: Int, scratch: Int) -> Int [{ }] [{ }] {
+    rc0 = sysPrlimit64(0, rlimitStack(), 0, scratch);
+    if rc0 < 0 { return rc0; };
+    cur = intrinsic::rawLoadInt(scratch);
+    hard = intrinsic::rawLoadInt(scratch + 8);
+    needSet = false;
+    target = hard;
+    if minBytes > 0 {
+        if cur >= 0 {
+            if hard < 0 || minBytes < hard { target = minBytes; };
+            if cur < target || target < 0 { needSet = true; };
+        };
+    } else {
+        if cur != hard { needSet = true; };
+    };
+    if !needSet { return 0; };
+    d0 = intrinsic::rawStoreInt(scratch, target);
+    d1 = intrinsic::rawStoreInt(scratch + 8, hard);
+    return sysPrlimit64(0, rlimitStack(), scratch, 0);
+};
+
+fn childWireFd(srcFd: Int, targetFd: Int, isNull: Bool, nullPathAddr: Int, nullFlags: Int) -> Int [{ }] [{ }] ~ {
+    if isNull {
+        nfd = sysOpenAt(nullPathAddr, nullFlags, 0);
+        if nfd < 0 { return nfd; };
+        if nfd != targetFd {
+            rd = sysDup2(nfd, targetFd);
+            dc = sysClose(nfd);
+            if rd < 0 { return rd; };
+        } else {
+            rc = sysFcntl(targetFd, fSetfd(), 0);
+            if rc < 0 { return rc; };
+        };
+        return 0;
+    };
+    if srcFd < 0 { return 0; };
+    if srcFd = targetFd {
+        // Inherited/reused exact target fd: clear FD_CLOEXEC so it survives execve.
+        rc = sysFcntl(targetFd, fSetfd(), 0);
+        if rc < 0 { return rc; };
+        return 0;
+    };
+    rd = sysDup2(srcFd, targetFd);
+    if rd < 0 { return rd; };
+    return 0;
+};
+
+// ---------------- Command Builder ----------------
+
+struct Command {
+    program: String,
+    useExecFd: Bool,
+    execFd: Int,
+    args: List<String>,
+    cwd: String,
+    hasCwd: Bool,
+    stdinCfg: Stdio,
+    stdoutCfg: Stdio,
+    stderrCfg: Stdio,
+    useStackLimit: Bool,
+    stackMinBytes: Int,
+};
+
+impl Clone for Command { };
+
+fn stdioKindCode(cfg: Stdio) -> Int [{ }] [{ }] {
+    // 0 = Inherit, 1 = Null, 2 = Piped, 3 = FromFd
+    if cfg is Stdio::Inherit { return 0; };
+    if cfg is Stdio::Null { return 1; };
+    if cfg is Stdio::Piped { return 2; };
+    return 3;
+};
+
+fn stdioRawFd(cfg: Stdio) -> Int [{ }] [{ }] {
+    if cfg is Stdio::FromFd { return (cfg as Stdio::FromFd).fd; };
+    return 0 - 1;
+};
+
+fn closeIfOpen(fd: Int) -> Int [{ }] [{ }] {
+    if fd >= 0 { return sysClose(fd); };
+    return 0;
+};
+
+impl Command {
+    // Build a command executing `program` via execve(2).
+    fn new(program: &String) -> Self [{ }] [{ }] {
+        return Self {
+            program: program.clone(),
+            useExecFd: false,
+            execFd: 0 - 1,
+            args: [],
+            cwd: String::new(),
+            hasCwd: false,
+            stdinCfg: Stdio::Inherit,
+            stdoutCfg: Stdio::Inherit,
+            stderrCfg: Stdio::Inherit,
+            useStackLimit: false,
+            stackMinBytes: 0,
+        };
+    };
+
+    // Build a command executing an already-open executable fd (e.g. SealedMemfd) via execveat(AT_EMPTY_PATH).
+    fn fromExecFd(fd: Int, argv0: &String) -> Self [{ }] [{ }] {
+        return Self {
+            program: argv0.clone(),
+            useExecFd: true,
+            execFd: fd,
+            args: [],
+            cwd: String::new(),
+            hasCwd: false,
+            stdinCfg: Stdio::Inherit,
+            stdoutCfg: Stdio::Inherit,
+            stderrCfg: Stdio::Inherit,
+            useStackLimit: false,
+            stackMinBytes: 0,
+        };
+    };
+
+    fn arg(self: Self, a: &String) -> Self [{ }] [{ }] {
+        cmd = self;
+        cmd.args.push(a.clone());
+        return cmd;
+    };
+
+    fn args(self: Self, xs: &List<String>) -> Self [{ }] [{ }] {
+        cmd = self;
+        for x in xs { cmd.args.push(x.clone()); };
+        return cmd;
+    };
+
+    fn currentDir(self: Self, dir: &String) -> Self [{ }] [{ }] {
+        return Self { cwd: dir.clone(), hasCwd: size(&dir.bytes) > 0, ..self };
+    };
+
+    fn stdin(self: Self, cfg: Stdio) -> Self [{ }] [{ }] {
+        return Self { stdinCfg: cfg, ..self };
+    };
+
+    fn stdout(self: Self, cfg: Stdio) -> Self [{ }] [{ }] {
+        return Self { stdoutCfg: cfg, ..self };
+    };
+
+    fn stderr(self: Self, cfg: Stdio) -> Self [{ }] [{ }] {
+        return Self { stderrCfg: cfg, ..self };
+    };
+
+    // Raise child soft RLIMIT_STACK to its hard limit (rlim_max) before exec.
+    fn raiseStackLimit(self: Self, enable: Bool) -> Self [{ }] [{ }] {
+        return Self { useStackLimit: enable, stackMinBytes: 0, ..self };
+    };
+
+    // Raise child soft RLIMIT_STACK to at least `minBytes` (<= 0 raises to hard limit) before exec.
+    fn stackLimit(self: Self, minBytes: Int) -> Self [{ }] [{ }] {
+        return Self { useStackLimit: true, stackMinBytes: minBytes, ..self };
+    };
+
+    // Spawn the child process and return an affine `Child` handle.
+    fn spawn(self: &Self) -> Result<Child, IoError> [{ }] [{ }] ~ {
+        // 1. Validate inputs before allocating or forking.
+        if self.useExecFd && self.execFd < 0 {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        if !self.useExecFd && size(&self.program.bytes) = 0 {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        if hasNulByte(&self.program) {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        nArgs = size(&self.args);
+        totalStrBytes = size(&self.program.bytes) + 1;
+        for i in 0..nArgs {
+            a = get(&self.args, i);
+            if hasNulByte(a) {
+                return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+            };
+            totalStrBytes = totalStrBytes + size(&a.bytes) + 1;
+        };
+        cwdLen = if self.hasCwd { size(&self.cwd.bytes) } else { 0 };
+        if self.hasCwd && hasNulByte(&self.cwd) {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+        inKind = stdioKindCode(self.stdinCfg);
+        outKind = stdioKindCode(self.stdoutCfg);
+        errKind = stdioKindCode(self.stderrCfg);
+        inBorrowed = stdioRawFd(self.stdinCfg);
+        outBorrowed = stdioRawFd(self.stdoutCfg);
+        errBorrowed = stdioRawFd(self.stderrCfg);
+        if (inKind = 3 && inBorrowed < 0) || (outKind = 3 && outBorrowed < 0) || (errKind = 3 && errBorrowed < 0) {
+            return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+        };
+
+        // 2. Pre-allocate a single page-aligned block holding argv[], strings, cwd, "/dev/null", "", and scratch.
+        //    Layout:
+        //      [0 .. argvBytes)         : ptr argv[nArgs + 2]
+        //      [argvBytes .. strEnd)    : NUL-terminated argv[0..=nArgs] strings
+        //      [cwdOff .. cwdOff+cwd+1) : NUL-terminated cwd (if hasCwd)
+        //      [nullOff .. nullOff+16)  : "/dev/null\0"
+        //      [emptyOff .. emptyOff+8) : "\0" (for execveat AT_EMPTY_PATH)
+        //      [scratchOff .. +64)      : 8-byte aligned scratch (rlimit64, errPipe buf, pipe2 fds)
+        argvBytes = (nArgs + 2) * 8;
+        strStart = argvBytes;
+        cwdOff = strStart + totalStrBytes;
+        nullOff = alignUp(cwdOff + cwdLen + 1, 8);
+        if nullOff < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+        emptyOff = nullOff + 16;
+        scratchOff = emptyOff + 8;
+        blockSize = alignUp(scratchOff + 128, 4096);
+        if blockSize <= 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+        mem = pageAlloc(blockSize);
+        if mem = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+
+        strPos = mem + strStart;
+        k0 = writeCString(&self.program, strPos);
+        dA0 = intrinsic::rawStoreInt(mem, strPos);
+        strPos = strPos + k0 + 1;
+        for i in 0..nArgs {
+            a = get(&self.args, i);
+            ka = writeCString(a, strPos);
+            dAi = intrinsic::rawStoreInt(mem + (i + 1) * 8, strPos);
+            strPos = strPos + ka + 1;
+        };
+        dAn = intrinsic::rawStoreInt(mem + (nArgs + 1) * 8, 0);
+        if self.hasCwd {
+            kc = writeCString(&self.cwd, mem + cwdOff);
+        };
+        nullStr = String::fromStr("/dev/null");
+        dNull = writeCString(&nullStr, mem + nullOff);
+        dEmp = intrinsic::rawStoreByte(mem + emptyOff, toByte(0));
+
+        // 3. Create CLOEXEC error pipe + requested stdio pipes before fork().
+        pipeScratch = mem + scratchOff;
+        rcErrPipe = sysPipe2(pipeScratch, oCloexec());
+        if rcErrPipe < 0 {
+            dF0 = pageFree(mem, blockSize);
+            return Result::Err { error: IoError::fromErrno(rcErrPipe) };
+        };
+        errPipeR = loadI32(pipeScratch, 0);
+        errPipeW = loadI32(pipeScratch, 4);
+
+        inChildFd = if inKind = 3 { inBorrowed } else { 0 - 1 };
+        inParentFd = 0 - 1;
+        outChildFd = if outKind = 3 { outBorrowed } else { 0 - 1 };
+        outParentFd = 0 - 1;
+        errChildFd = if errKind = 3 { errBorrowed } else { 0 - 1 };
+        errParentFd = 0 - 1;
+
+        if inKind = 2 {
+            rcP0 = sysPipe2(pipeScratch, oCloexec());
+            if rcP0 < 0 {
+                d0 = closeIfOpen(errPipeR); d1 = closeIfOpen(errPipeW);
+                dF1 = pageFree(mem, blockSize);
+                return Result::Err { error: IoError::fromErrno(rcP0) };
+            };
+            inChildFd = loadI32(pipeScratch, 0);
+            inParentFd = loadI32(pipeScratch, 4);
+        };
+        if outKind = 2 {
+            rcP1 = sysPipe2(pipeScratch, oCloexec());
+            if rcP1 < 0 {
+                d0 = closeIfOpen(errPipeR); d1 = closeIfOpen(errPipeW);
+                if inKind = 2 { d2 = closeIfOpen(inChildFd); d3 = closeIfOpen(inParentFd); };
+                dF2 = pageFree(mem, blockSize);
+                return Result::Err { error: IoError::fromErrno(rcP1) };
+            };
+            outParentFd = loadI32(pipeScratch, 0);
+            outChildFd = loadI32(pipeScratch, 4);
+        };
+        if errKind = 2 {
+            rcP2 = sysPipe2(pipeScratch, oCloexec());
+            if rcP2 < 0 {
+                d0 = closeIfOpen(errPipeR); d1 = closeIfOpen(errPipeW);
+                if inKind = 2 { d2 = closeIfOpen(inChildFd); d3 = closeIfOpen(inParentFd); };
+                if outKind = 2 { d4 = closeIfOpen(outChildFd); d5 = closeIfOpen(outParentFd); };
+                dF3 = pageFree(mem, blockSize);
+                return Result::Err { error: IoError::fromErrno(rcP2) };
+            };
+            errParentFd = loadI32(pipeScratch, 0);
+            errChildFd = loadI32(pipeScratch, 4);
+        };
+
+        // 4. Flush parent stdout/stderr and fork().
+        dFl0 = rtFlushStdout();
+        dFl1 = rtFlushStderr();
+        exePtr = intrinsic::rawLoadInt(mem);
+        envpVal = rtLoadWord(slotEnvp());
+        useExecFdVal = self.useExecFd;
+        execFdVal = self.execFd;
+        hasCwdVal = self.hasCwd;
+        useStackVal = self.useStackLimit;
+        stackMinVal = self.stackMinBytes;
+
+        pid = intrinsic::syscall0(nrFork());
+        if pid < 0 {
+            d0 = closeIfOpen(errPipeR); d1 = closeIfOpen(errPipeW);
+            if inKind = 2 { d2 = closeIfOpen(inChildFd); d3 = closeIfOpen(inParentFd); };
+            if outKind = 2 { d4 = closeIfOpen(outChildFd); d5 = closeIfOpen(outParentFd); };
+            if errKind = 2 { d6 = closeIfOpen(errChildFd); d7 = closeIfOpen(errParentFd); };
+            dF4 = pageFree(mem, blockSize);
+            return Result::Err { error: IoError::fromErrno(pid) };
+        };
+
+        if pid = 0 {
+            // ---- Child process: strictly async-signal-safe, ZERO heap allocation ----
+            dCloseR = sysClose(errPipeR);
+            cErrW = childMoveAbove2(errPipeW, true);
+            if cErrW < 0 { dR00 = childReportErrno(errPipeW, cErrW, pipeScratch); };
+
+            cExecFd = execFdVal;
+            if useExecFdVal && cExecFd >= 0 && cExecFd < 3 {
+                cExecFd = childMoveAbove2(cExecFd, false);
+                if cExecFd < 0 { dR0 = childReportErrno(cErrW, cExecFd, pipeScratch); };
+            };
+
+            // Move any source fd that collides with another target slot in 0..2 above fd 2 first.
+            cIn = inChildFd;
+            cOut = outChildFd;
+            cErr = errChildFd;
+            if cOut = 0 {
+                cOut = childMoveAbove2(cOut, outKind = 2);
+                if cOut < 0 { dR1 = childReportErrno(cErrW, cOut, pipeScratch); };
+            };
+            if cErr = 0 || cErr = 1 {
+                cErr = childMoveAbove2(cErr, errKind = 2);
+                if cErr < 0 { dR2 = childReportErrno(cErrW, cErr, pipeScratch); };
+            };
+
+            if inKind = 1 || inKind = 2 || inKind = 3 {
+                rw0 = childWireFd(cIn, 0, inKind = 1, mem + nullOff, oRdonly());
+                if rw0 < 0 { dR3 = childReportErrno(cErrW, rw0, pipeScratch); };
+            };
+            if outKind = 1 || outKind = 2 || outKind = 3 {
+                rw1 = childWireFd(cOut, 1, outKind = 1, mem + nullOff, oWronly());
+                if rw1 < 0 { dR4 = childReportErrno(cErrW, rw1, pipeScratch); };
+            };
+            if errKind = 1 || errKind = 2 || errKind = 3 {
+                rw2 = childWireFd(cErr, 2, errKind = 1, mem + nullOff, oWronly());
+                if rw2 < 0 { dR5 = childReportErrno(cErrW, rw2, pipeScratch); };
+            };
+
+            if hasCwdVal {
+                rCh = sysChdir(mem + cwdOff);
+                if rCh < 0 { dR6 = childReportErrno(cErrW, rCh, pipeScratch); };
+            };
+            if useStackVal {
+                dStk = childRaiseStackLimit(stackMinVal, pipeScratch);
+            };
+
+            if useExecFdVal {
+                rExA = sysExecveat(cExecFd, mem + emptyOff, mem, envpVal, atEmptyPath());
+                dR7 = childReportErrno(cErrW, rExA, pipeScratch);
+            } else {
+                rEx = sysExecve(exePtr, mem, envpVal);
+                dR8 = childReportErrno(cErrW, rEx, pipeScratch);
+            };
+            dFail = sysExit(127);
+        };
+
+        // ---- Parent process ----
+        dCloseW = sysClose(errPipeW);
+        if inKind = 2 { dC0 = closeIfOpen(inChildFd); };
+        if outKind = 2 { dC1 = closeIfOpen(outChildFd); };
+        if errKind = 2 { dC2 = closeIfOpen(errChildFd); };
+
+        // Read CLOEXEC error pipe: 0 bytes + EOF = exec succeeded; 4 bytes = child errno; error/short read fails closed.
+        dZ0 = storeI32(pipeScratch, 0, 0);
+        errGot = 0;
+        readErr = 0;
+        reading = true;
+        while reading && errGot < 4 [{ affirm errGot >= 0; affirm errGot <= 4; }] ~ {
+            nr = sysRead(errPipeR, pipeScratch + errGot, 4 - errGot);
+            if nr > 0 && errGot + nr <= 4 {
+                errGot = errGot + nr;
+            } else if nr = 0 {
+                reading = false;
+            } else if nr != errIntr() {
+                readErr = nr;
+                reading = false;
+            };
+        };
+        childErrno = loadI32(pipeScratch, 0);
+        dCloseR = sysClose(errPipeR);
+        dFreeMem = pageFree(mem, blockSize);
+
+        if readErr < 0 {
+            dC3 = closeIfOpen(inParentFd);
+            dC4 = closeIfOpen(outParentFd);
+            dC5 = closeIfOpen(errParentFd);
+            dReap = waitPid(pid);
+            return Result::Err { error: IoError::fromErrno(readErr) };
+        };
+        if errGot = 4 {
+            dC3 = closeIfOpen(inParentFd);
+            dC4 = closeIfOpen(outParentFd);
+            dC5 = closeIfOpen(errParentFd);
+            dReap = waitPid(pid);
+            if childErrno != 0 {
+                return Result::Err { error: IoError::fromErrno(childErrno) };
+            };
+            return Result::Err { error: IoError::new(IoErrorKind::Other) };
+        };
+        if errGot != 0 {
+            dC3 = closeIfOpen(inParentFd);
+            dC4 = closeIfOpen(outParentFd);
+            dC5 = closeIfOpen(errParentFd);
+            dReap = waitPid(pid);
+            return Result::Err { error: IoError::new(IoErrorKind::Other) };
+        };
+
+        return Result::Ok {
+            value: Child {
+                pid: pid,
+                inFd: inParentFd,
+                outFd: outParentFd,
+                errFd: errParentFd,
+                reaped: false,
+                statusRaw: 0,
+            }
+        };
+    };
+
+    // Spawn the command, wait for completion, and return its ExitStatus.
+    fn status(self: &Self) -> Result<ExitStatus, IoError> [{ }] [{ }] ~ {
+        cr = self.spawn();
+        if cr is Result::Err { return Result::Err { error: (cr as Result::Err).error }; };
+        c = cr.unwrap();
+        return c.wait();
+    };
+
+    // Spawn with piped stdout/stderr (and /dev/null stdin unless explicitly configured),
+    // drain both pipes concurrently via poll(2), enforce fail-closed caps, and return Output.
+    fn outputBounded(self: &Self, maxStdout: Int, maxStderr: Int) -> Result<Output, IoError> [{ }] [{ }] ~ {
+        cmd = self.clone();
+        if cmd.stdinCfg is Stdio::Inherit { cmd = cmd.stdin(Stdio::Null); };
+        if cmd.stdoutCfg is Stdio::Inherit { cmd = cmd.stdout(Stdio::Piped); };
+        if cmd.stderrCfg is Stdio::Inherit { cmd = cmd.stderr(Stdio::Piped); };
+        cr = cmd.spawn();
+        if cr is Result::Err { return Result::Err { error: (cr as Result::Err).error }; };
+        c = cr.unwrap();
+        return c.waitWithOutputBounded(maxStdout, maxStderr);
+    };
+
+    // Spawn with piped stdout/stderr (and /dev/null stdin unless configured) and collect all output.
+    fn output(self: &Self) -> Result<Output, IoError> [{ }] [{ }] ~ {
+        return self.outputBounded(0 - 1, 0 - 1);
+    };
+};
