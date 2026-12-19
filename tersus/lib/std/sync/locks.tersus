@@ -1,9 +1,20 @@
-import std::core::ownership { Clone };
-import std::atomic::atomic { AtomicU32, Ordering, CmpXchg, spinHint };
+// Blocking synchronization primitives for std::sync, backed by WaitBackend (LinuxFutex / PortableSpin).
+//
+// Mutex<T>, RwLock<T>, and OnceCell<T> provide verified zero-assumption `&self` interior
+// mutability (Send + Sync, Arc<Mutex<T>> / Arc<RwLock<T>> / Arc<OnceCell<T>>-ready) via
+// private `atomic_invariant`-backed core structs (`MutexCore<T>` / `RwCore<T>`) owning
+// 1-slot heap allocations, paired with OS futex contention parking.
+// RwLock<T> and OnceCell<T> carry `@sharesInner` because they hand out concurrent `&T`
+// across threads, so !Sync payloads (`Cell`/`RefCell`) cannot be shared through them.
+
+import std::core::ownership { Clone, Copy, Drop };
+import std::atomic::atomic { AtomicU32, Ordering, spinHint };
 import std::sys::linux { errTimedOut };
 import std::sync::park { WaitBackend, defaultBackend, waitWordWith, waitWordTimeoutWith, wakeOneWith, wakeAllWith };
 
-// ---- Mutex<T> (3-state futex: 0 = unlocked, 1 = locked uncontended, 2 = locked contended) ----
+fn maxLockReaders() -> Int [{ }] [{ affirm return = 1073741823; }] { return 1073741823; };
+
+// ---- Low-level Mutex futex helpers (shared with std::sync::channel and std::sync::ordered) ----
 
 linear struct MutexToken {
     stateAddr: Int,
@@ -26,12 +37,10 @@ impl TryMutexToken {
 };
 
 fn mutexLockAddr(stateAddr: Int, backend: WaitBackend) -> MutexToken [{ }] [{ }] ~ {
-    // Fast path: 0 -> 1 with Acquire
     old = intrinsic::atomicCmpXchg32(stateAddr, 0, 1, 1, 0);
     if old = 0 {
         return MutexToken { stateAddr: stateAddr, backend: backend };
     };
-    // Short adaptive spin before parking in the OS/backend
     c = old;
     spins = 0;
     while c = 1 && spins < 40 [{ affirm spins >= 0; affirm spins <= 40; }] shrinks 40 - spins {
@@ -46,7 +55,6 @@ fn mutexLockAddr(stateAddr: Int, backend: WaitBackend) -> MutexToken [{ }] [{ }]
         };
         spins = spins + 1;
     };
-    // Contended path: mark state = 2 (waiters present) and park while state == 2
     if c != 2 {
         c = intrinsic::atomicRmw32(stateAddr, 0, 2, 1);
     };
@@ -65,7 +73,6 @@ fn mutexTryLockAddr(stateAddr: Int, backend: WaitBackend) -> TryMutexToken [{ }]
     return TryMutexToken::Busy;
 };
 
-// Release a MutexToken; wakes one waiter if the lock was marked contended (state == 2).
 fn unlockMutex(tok: MutexToken) -> Int [{ }] [{ }] {
     MutexToken { stateAddr: addr, backend: bk } = tok;
     prev = intrinsic::atomicRmw32(addr, 0, 0, 2);
@@ -75,19 +82,361 @@ fn unlockMutex(tok: MutexToken) -> Int [{ }] [{ }] {
     return 0;
 };
 
+// ---- Shared 1-slot heap helpers ----
+
+fn makeDataSlot<T>(value: T) -> (Addr<T>, ghost Block<T>)
+    [{ }]
+    [{
+        affirm base(return.1) === return.0;
+        affirm start(return.1) = 0;
+        affirm cap(return.1) = 1;
+        affirm count(return.1) = 1;
+        affirm filled(return.1, 0) = true;
+        affirm extent(origin(return.1)) = 1;
+        affirm frac(return.1) = full(return.1);
+    }]
+{
+    (dp, ghost db0) = Addr::alloc(1);
+    affirm extent(origin(db0)) = 1;
+    ghost db1 = Addr::write(dp, 0, value, db0);
+    return (dp, ghost db1);
+};
+
+fn allocMetaInit(initVal: Int) -> (Addr<Int>, ghost Block<Int>)
+    [{ }]
+    [{
+        affirm base(return.1) === return.0;
+        affirm start(return.1) = 0;
+        affirm cap(return.1) = 1;
+        affirm count(return.1) = 1;
+        affirm filled(return.1, 0) = true;
+        affirm extent(origin(return.1)) = 1;
+        affirm frac(return.1) = full(return.1);
+        affirm at(return.1, 0) = initVal;
+    }]
+{
+    (mp, ghost mb0) = Addr::alloc(1);
+    affirm extent(origin(mb0)) = 1;
+    ghost mb1 = Addr::write(mp, 0, initVal, mb0);
+    return (mp, ghost mb1);
+};
+
+fn writeMetaSlot(p: Addr<Int>, ghost mb: Block<Int>, nextVal: Int) -> ghost Block<Int>
+    [{
+        affirm base(mb) === p;
+        affirm start(mb) = 0;
+        affirm cap(mb) = 1;
+        affirm count(mb) = 1;
+        affirm extent(origin(mb)) = 1;
+        affirm filled(mb, 0) = true;
+        affirm frac(mb) = full(mb);
+    }]
+    [{
+        affirm origin(return) = origin(mb);
+        affirm base(return) === p;
+        affirm start(return) = 0;
+        affirm cap(return) = 1;
+        affirm count(return) = 1;
+        affirm extent(origin(return)) = 1;
+        affirm filled(return, 0) = true;
+        affirm frac(return) = full(return);
+        affirm at(return, 0) = nextVal;
+    }]
+{
+    ghost mb1 = Addr::dropValue(p, 0, mb);
+    return Addr::write(p, 0, nextVal, mb1);
+};
+
+fn freeMetaSlot(p: Addr<Int>, ghost mb: Block<Int>) -> Int
+    [{
+        affirm base(mb) === p;
+        affirm start(mb) = 0;
+        affirm cap(mb) = 1;
+        affirm count(mb) = 1;
+        affirm extent(origin(mb)) = 1;
+        affirm filled(mb, 0) = true;
+        affirm frac(mb) = full(mb);
+    }]
+    [{ }]
+{
+    ghost mb1 = Addr::dropValue(p, 0, mb);
+    return Addr::free(p, mb1);
+};
+
+fn freeDataSlot<T>(p: Addr<T>, ghost db: Block<T>) -> Int
+    [{
+        affirm base(db) === p;
+        affirm start(db) = 0;
+        affirm cap(db) = 1;
+        affirm count(db) = 1;
+        affirm extent(origin(db)) = 1;
+        affirm filled(db, 0) = true;
+        affirm frac(db) = full(db);
+    }]
+    [{ }]
+{
+    ghost db1 = Addr::dropValue(p, 0, db);
+    return Addr::free(p, db1);
+};
+
+// ---- Internal verified MutexCore<T> (stored in private field of Mutex<T>) ----
+
+ghost linear struct MutexBag<T> {
+    pub dataBlk: Block<T>,
+};
+
+atomic_invariant MutexInv<T>(state: Int, dataBase: Addr<T>, ghost bag: MutexBag<T>) {
+    invariant [{
+        affirm state >= 0;
+        affirm state <= 2;
+        affirm frac(bag.dataBlk) = full(bag.dataBlk);
+        affirm state = 0 => base(bag.dataBlk) === dataBase;
+        affirm state = 0 => start(bag.dataBlk) = 0;
+        affirm state = 0 => cap(bag.dataBlk) = 1;
+        affirm state = 0 => count(bag.dataBlk) = 1;
+        affirm state = 0 => filled(bag.dataBlk, 0) = true;
+        affirm state = 0 => extent(origin(bag.dataBlk)) = 1;
+        affirm state >= 1 => cap(bag.dataBlk) = 0;
+        affirm state >= 1 => count(bag.dataBlk) = 0;
+        affirm state >= 1 => start(bag.dataBlk) = 0;
+        affirm state >= 1 => extent(origin(bag.dataBlk)) = 0;
+        affirm state >= 1 => base(bag.dataBlk) === Addr::null();
+    }];
+    step [{
+        affirm new >= 0;
+        affirm new <= 2;
+    }];
+};
+
+ghost fn emptyMutexBag<T>() -> MutexBag<T>
+    [{ }]
+    [{
+        affirm cap(return.dataBlk) = 0;
+        affirm count(return.dataBlk) = 0;
+        affirm frac(return.dataBlk) = full(return.dataBlk);
+        affirm start(return.dataBlk) = 0;
+        affirm extent(origin(return.dataBlk)) = 0;
+        affirm base(return.dataBlk) === Addr::null();
+    }]
+{
+    return MutexBag { dataBlk: Block::empty() };
+};
+
+ghost fn discardEmptyMutexState<T>(st: MutexInvState<T>) -> Int
+    [{ affirm st.state >= 1; }]
+    [{ }]
+{
+    MutexInvState { state: ps, dataBase: pd, bag: b } = st;
+    affirm ps >= 1;
+    MutexBag { dataBlk: db } = b;
+    d1 = Block::discardEmpty(db);
+    return 0;
+};
+
+ghost fn extractMutexDataBlk<T>(st: MutexInvState<T>) -> Block<T>
+    [{ affirm st.state = 0; }]
+    [{
+        affirm base(return) === st.dataBase;
+        affirm start(return) = 0;
+        affirm cap(return) = 1;
+        affirm count(return) = 1;
+        affirm filled(return, 0) = true;
+        affirm extent(origin(return)) = 1;
+        affirm frac(return) = full(return);
+    }]
+{
+    MutexInvState { state: ps, dataBase: pd, bag: b } = st;
+    affirm ps = 0;
+    MutexBag { dataBlk: db } = b;
+    return db;
+};
+
+struct MutexCore<T> {
+    dataPtr: Addr<T>,
+    inv: MutexInv<T>,
+} invariant [{
+    affirm inv.dataBase === dataPtr;
+}];
+
+impl<T> MutexCore<T> {
+    fn new(value: T) -> Self [{ }] [{ }] {
+        (dp, ghost db1) = makeDataSlot(value);
+        ghost initSt = MutexInvState { state: 0, dataBase: dp, bag: MutexBag { dataBlk: db1 } };
+        inv = MutexInv::new(0, dp, ghost initSt);
+        return Self { dataPtr: dp, inv: inv };
+    };
+
+    fn tryAcquireDataBlk(self: &Self) -> (Int, ghost MutexInvState<T>)
+        [{ }]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state >= 1;
+        }]
+    {
+        ghost dep = MutexInvState { state: 1, dataBase: self.dataPtr, bag: emptyMutexBag() };
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(0, 1, dep) };
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn acquireDataBlk(self: &Self) -> ghost Block<T>
+        [{ }]
+        [{
+            affirm base(return) === (*self).dataPtr;
+            affirm start(return) = 0;
+            affirm cap(return) = 1;
+            affirm count(return) = 1;
+            affirm filled(return, 0) = true;
+            affirm extent(origin(return)) = 1;
+            affirm frac(return) = full(return);
+        }]
+    {
+        (ok0, ghost prev0) = self.tryAcquireDataBlk();
+        if ok0 = 1 {
+            return ghost extractMutexDataBlk(prev0);
+        };
+        ghost d0 = discardEmptyMutexState(prev0);
+        tries = 0;
+        while tries < 1000000000 [{ affirm tries >= 0; affirm tries <= 1000000000; }] shrinks 1000000000 - tries {
+            if self.inv.load() = 0 {
+                (ok, ghost prev) = self.tryAcquireDataBlk();
+                if ok = 1 {
+                    return ghost extractMutexDataBlk(prev);
+                };
+                ghost dDisc = discardEmptyMutexState(prev);
+            };
+            dHint = spinHint();
+            tries = tries + 1;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn tryReleaseDataBlk(self: &Self, ghost nextSt: MutexInvState<T>) -> (Int, ghost MutexInvState<T>)
+        [{
+            affirm nextSt.state = 0;
+            affirm nextSt.dataBase === (*self).dataPtr;
+        }]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.0 = 1 => return.1.state >= 1;
+            affirm return.0 != 1 => return.1.state = 0;
+        }]
+    {
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(1, 0, nextSt) };
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn releaseDataBlk(self: &Self, ghost db: Block<T>) -> Int
+        [{
+            affirm base(db) === (*self).dataPtr;
+            affirm start(db) = 0;
+            affirm cap(db) = 1;
+            affirm count(db) = 1;
+            affirm filled(db, 0) = true;
+            affirm extent(origin(db)) = 1;
+            affirm frac(db) = full(db);
+        }]
+        [{ }]
+    {
+        ghost nextSt = MutexInvState { state: 0, dataBase: self.dataPtr, bag: MutexBag { dataBlk: db } };
+        (ok, ghost prev) = self.tryReleaseDataBlk(ghost nextSt);
+        if ok = 1 {
+            ghost dDisc = discardEmptyMutexState(prev);
+            return 0;
+        };
+        ghost leaked = extractMutexDataBlk(prev);
+        dFree = freeDataSlot(self.dataPtr, ghost leaked);
+        return intrinsic::trap(102);
+    };
+
+    fn writeAndReleaseData(self: &Self, val: T, ghost eb: Block<T>) -> Int
+        [{
+            affirm base(eb) === (*self).dataPtr;
+            affirm start(eb) = 0;
+            affirm cap(eb) = 1;
+            affirm count(eb) = 0;
+            affirm filled(eb, 0) = false;
+            affirm extent(origin(eb)) = 1;
+            affirm frac(eb) = full(eb);
+        }]
+        [{ }]
+    {
+        ghost db2 = Addr::write(self.dataPtr, 0, val, eb);
+        return self.releaseDataBlk(ghost db2);
+    };
+
+    fn evalPred<P: Fn(&self, &T) -> Bool>(self: &Self, predicate: &P) -> Bool [{ }] [{ }] {
+        ghost db = self.acquireDataBlk();
+        r = Addr::getRef(self.dataPtr, 0, db);
+        ans = (*predicate)(r);
+        dr = self.releaseDataBlk(ghost db);
+        return ans;
+    };
+
+    fn tryTeardown(self: &Self) -> (Int, ghost MutexInvState<T>)
+        [{ }]
+        [{
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state >= 1;
+        }]
+    {
+        ghost dep = MutexInvState { state: 2, dataBase: self.dataPtr, bag: emptyMutexBag() };
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(0, 2, dep) };
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn intoInner(self: Self) -> T [{ }] [{ }] {
+        dp = self.dataPtr;
+        (ok, ghost st) = self.tryTeardown();
+        if ok = 1 {
+            ghost db = extractMutexDataBlk(st);
+            (val, ghost eb) = Addr::take(dp, 0, db);
+            dFree = Addr::free(dp, eb);
+            return val;
+        };
+        ghost dDisc = discardEmptyMutexState(st);
+        return intrinsic::trap(102);
+    };
+};
+
+impl<T> Drop for MutexCore<T> {
+    fn drop(self: Self) -> Int {
+        dp = self.dataPtr;
+        (ok, ghost st) = self.tryTeardown();
+        if ok = 1 {
+            ghost db = extractMutexDataBlk(st);
+            return freeDataSlot(dp, ghost db);
+        };
+        ghost dDisc = discardEmptyMutexState(st);
+        return 0;
+    };
+};
+
+// ---- Verified Mutex<T> (&self, Send + Sync, Arc<Mutex<T>>-ready) ----
+
 struct Mutex<T> {
     state: AtomicU32,
-    value: T,
+    core: MutexCore<T>,
     backend: WaitBackend,
 };
 
 impl<T> Mutex<T> {
-    fn new(value: T) -> Self [{ }] [{ }] {
-        return Self { state: AtomicU32::new(0), value: value, backend: defaultBackend() };
+    fn withBackend(value: T, backend: WaitBackend) -> Self [{ }] [{ }] {
+        return Self { state: AtomicU32::new(0), core: MutexCore::new(value), backend: backend };
     };
 
-    fn withBackend(value: T, backend: WaitBackend) -> Self [{ }] [{ }] {
-        return Self { state: AtomicU32::new(0), value: value, backend: backend };
+    fn new(value: T) -> Self [{ }] [{ }] {
+        return Self::withBackend(value, defaultBackend());
     };
 
     fn rawLock(self: &Self) -> MutexToken [{ }] [{ }] ~ {
@@ -98,38 +447,71 @@ impl<T> Mutex<T> {
         return mutexTryLockAddr(self.state.rawAddr(), self.backend);
     };
 
-    fn withLock<R, F: Fn(self, &mut T) -> R>(self: &mut Self, f: F) -> R [{ }] [{ }] ~ {
+    // Exclusive mutable access via `&self` (usable through `Arc<Mutex<T>>`).
+    fn withLock<R, F: Fn(self, &mut T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] ~ {
         tok = mutexLockAddr(self.state.rawAddr(), self.backend);
-        res = f(&mut (*self).value);
-        d = unlockMutex(tok);
+        ghost db = self.core.acquireDataBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        res = f(&mut val);
+        dr = self.core.writeAndReleaseData(val, ghost eb);
+        du = unlockMutex(tok);
         return res;
     };
 
-    fn set(self: &mut Self, value: T) -> Int [{ }] [{ }] ~ {
+    // Non-blocking exclusive mutable access via `&self`.
+    fn tryWithLock<R, F: Fn(self, &mut T) -> R>(self: &Self, onBusy: R, f: F) -> R [{ }] [{ }] {
+        addr = self.state.rawAddr();
+        old = intrinsic::atomicCmpXchg32(addr, 0, 1, 1, 0);
+        if old != 0 {
+            return onBusy;
+        };
+        ghost db = self.core.acquireDataBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        res = f(&mut val);
+        dr = self.core.writeAndReleaseData(val, ghost eb);
+        du = unlockMutex(MutexToken { stateAddr: addr, backend: self.backend });
+        return res;
+    };
+
+    fn set(self: &Self, value: T) -> Int [{ }] [{ }] ~ {
         tok = mutexLockAddr(self.state.rawAddr(), self.backend);
-        (*self).value = value;
+        ghost db = self.core.acquireDataBlk();
+        (oldVal, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        dr = self.core.writeAndReleaseData(value, ghost eb);
         return unlockMutex(tok);
     };
 
+    fn replace(self: &Self, value: T) -> T [{ }] [{ }] ~ {
+        tok = mutexLockAddr(self.state.rawAddr(), self.backend);
+        ghost db = self.core.acquireDataBlk();
+        (oldVal, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        dr = self.core.writeAndReleaseData(value, ghost eb);
+        du = unlockMutex(tok);
+        return oldVal;
+    };
+
     fn intoInner(self: Self) -> T [{ }] [{ }] {
-        Mutex { state: ignoredState, value: v, backend: ignoredBackend } = self;
-        return v;
+        Mutex { state: st, core: c, backend: ignoredBackend } = self;
+        if st.load(Ordering::Acquire) != 0 {
+            return intrinsic::trap(102);
+        };
+        return c.intoInner();
     };
 };
 
 impl<T: Clone> Mutex<T> {
     fn get(self: &Self) -> T [{ }] [{ }] ~ {
         tok = mutexLockAddr(self.state.rawAddr(), self.backend);
-        out = self.value.clone();
-        d = unlockMutex(tok);
+        ghost db = self.core.acquireDataBlk();
+        r = Addr::getRef(self.core.dataPtr, 0, db);
+        out = (*r).clone();
+        dr = self.core.releaseDataBlk(ghost db);
+        du = unlockMutex(tok);
         return out;
     };
 };
 
-// ---- RwLock<T> (writer-preferring single-word AtomicU32 futex) ----
-// Bit 31 (2147483648): WRITER_LOCKED
-// Bit 30 (1073741824): WRITER_WAITING (blocks new readers to prevent writer starvation)
-// Bits 0..29 (1073741823): active reader count
+// ---- Low-level RwLock futex helpers (shared with std::sync::ordered) ----
 
 fn rwWriterLocked() -> Int [{ }] [{ affirm return = 2147483648; }] { return 2147483648; };
 fn rwWriterWaiting() -> Int [{ }] [{ affirm return = 1073741824; }] { return 1073741824; };
@@ -215,7 +597,6 @@ fn rwReadLockAddr(stateAddr: Int, backend: WaitBackend) -> ReadToken [{ }] [{ }]
 fn unlockRead(tok: ReadToken) -> Int [{ }] [{ }] {
     ReadToken { stateAddr: addr, backend: bk } = tok;
     prev = intrinsic::atomicRmw32(addr, 2, 1, 2);
-    // If this was the last active reader and a writer is waiting, wake waiters
     if intrinsic::bitAnd(prev, rwReaderMask()) = 1 && intrinsic::bitAnd(prev, rwWriterWaiting()) != 0 {
         return wakeAllWith(bk, addr);
     };
@@ -231,7 +612,6 @@ fn rwTryWriteAddr(stateAddr: Int, backend: WaitBackend) -> TryWriteToken [{ }] [
 };
 
 fn rwWriteLockAddr(stateAddr: Int, backend: WaitBackend) -> WriteToken [{ }] [{ }] ~ {
-    // Fast path: uncontended 0 -> WRITER_LOCKED
     old = intrinsic::atomicCmpXchg32(stateAddr, 0, rwWriterLocked(), 1, 0);
     if old = 0 {
         return WriteToken { stateAddr: stateAddr, backend: backend };
@@ -265,19 +645,656 @@ fn unlockWrite(tok: WriteToken) -> Int [{ }] [{ }] {
     return wakeAllWith(bk, addr);
 };
 
+// ---- Internal verified RwCore<T> (stored in private field of RwLock<T> and OnceCell<T>) ----
+
+ghost struct RwTag {
+    pub dataOrigin: Int,
+};
+impl Clone for RwTag { };
+impl Copy for RwTag { };
+
+ghost fn makeRwTag<T>(db: &Block<T>) -> RwTag
+    [{ }]
+    [{ affirm return.dataOrigin = origin(*db); }]
+{
+    return RwTag { dataOrigin: origin(*db) };
+};
+
+ghost linear struct RwBag<T> {
+    pub k: Int,
+    pub metaBlk: Block<Int>,
+    pub dataBlk: Block<T>,
+};
+
+atomic_invariant RwLockInv<T>(state: Int, pub ghost tag: RwTag, dataBase: Addr<T>, metaBase: Addr<Int>, ghost bag: RwBag<T>) {
+    invariant [{
+        affirm state >= 0;
+        affirm state <= 2;
+        affirm start(bag.metaBlk) = 0;
+        affirm cap(bag.metaBlk) = extent(origin(bag.metaBlk));
+        affirm count(bag.metaBlk) = cap(bag.metaBlk);
+        affirm frac(bag.metaBlk) = full(bag.metaBlk);
+        affirm start(bag.dataBlk) = 0;
+        affirm cap(bag.dataBlk) = extent(origin(bag.dataBlk));
+        affirm count(bag.dataBlk) = cap(bag.dataBlk);
+        affirm state >= 1 => bag.k = 0 - 2;
+        affirm state >= 1 => cap(bag.metaBlk) = 0;
+        affirm state >= 1 => base(bag.metaBlk) === Addr::null();
+        affirm state = 0 => bag.k >= 0 - 1;
+        affirm state = 0 => bag.k <= 1073741823;
+        affirm state = 0 => base(bag.metaBlk) === metaBase;
+        affirm state = 0 => cap(bag.metaBlk) = 1;
+        affirm state = 0 => filled(bag.metaBlk, 0) = true;
+        affirm state = 0 => at(bag.metaBlk, 0) = bag.k;
+        affirm bag.k >= 0 => origin(bag.dataBlk) = tag.dataOrigin;
+        affirm bag.k >= 0 => base(bag.dataBlk) === dataBase;
+        affirm bag.k >= 0 => cap(bag.dataBlk) = 1;
+        affirm bag.k >= 0 => filled(bag.dataBlk, 0) = true;
+        affirm bag.k >= 0 => frac(bag.dataBlk) = full(bag.dataBlk) - bag.k;
+        affirm bag.k >= 0 => frac(bag.dataBlk) > 0;
+        affirm bag.k < 0 => cap(bag.dataBlk) = 0;
+        affirm bag.k < 0 => frac(bag.dataBlk) = full(bag.dataBlk);
+        affirm bag.k < 0 => base(bag.dataBlk) === Addr::null();
+    }];
+    step [{
+        affirm new >= 0;
+        affirm new <= 2;
+    }];
+};
+
+ghost fn emptyRwBag<T>() -> RwBag<T>
+    [{ }]
+    [{
+        affirm return.k = 0 - 2;
+        affirm cap(return.metaBlk) = 0;
+        affirm count(return.metaBlk) = 0;
+        affirm frac(return.metaBlk) = full(return.metaBlk);
+        affirm start(return.metaBlk) = 0;
+        affirm extent(origin(return.metaBlk)) = 0;
+        affirm base(return.metaBlk) === Addr::null();
+        affirm cap(return.dataBlk) = 0;
+        affirm count(return.dataBlk) = 0;
+        affirm frac(return.dataBlk) = full(return.dataBlk);
+        affirm start(return.dataBlk) = 0;
+        affirm extent(origin(return.dataBlk)) = 0;
+        affirm base(return.dataBlk) === Addr::null();
+    }]
+{
+    return RwBag { k: 0 - 2, metaBlk: Block::empty(), dataBlk: Block::empty() };
+};
+
+ghost fn discardEmptyRwBag<T>(b: RwBag<T>) -> Int
+    [{
+        affirm cap(b.metaBlk) = 0;
+        affirm count(b.metaBlk) = 0;
+        affirm frac(b.metaBlk) = full(b.metaBlk);
+        affirm start(b.metaBlk) = 0;
+        affirm extent(origin(b.metaBlk)) = 0;
+        affirm base(b.metaBlk) === Addr::null();
+        affirm cap(b.dataBlk) = 0;
+        affirm count(b.dataBlk) = 0;
+        affirm frac(b.dataBlk) = full(b.dataBlk);
+        affirm start(b.dataBlk) = 0;
+        affirm extent(origin(b.dataBlk)) = 0;
+        affirm base(b.dataBlk) === Addr::null();
+    }]
+    [{ }]
+{
+    RwBag { k: pk, metaBlk: mb, dataBlk: db } = b;
+    d1 = Block::discardEmpty(mb);
+    d2 = Block::discardEmpty(db);
+    return 0;
+};
+
+ghost fn discardEmptyRwState<T>(st: RwLockInvState<T>) -> Int
+    [{ affirm st.state >= 1; }]
+    [{ }]
+{
+    RwLockInvState { state: ps, tag: ptg, dataBase: pd, metaBase: pm, bag: b } = st;
+    affirm ps >= 1;
+    return discardEmptyRwBag(b);
+};
+
+ghost fn mkRwReadersState<T>(tg: RwTag, dp: Addr<T>, mp: Addr<Int>, k: Int, mb: Block<Int>, db: Block<T>) -> RwLockInvState<T>
+    [{
+        affirm origin(db) = tg.dataOrigin;
+        affirm k >= 0;
+        affirm k <= 1073741823;
+        affirm base(mb) === mp;
+        affirm start(mb) = 0;
+        affirm cap(mb) = 1;
+        affirm count(mb) = 1;
+        affirm filled(mb, 0) = true;
+        affirm extent(origin(mb)) = 1;
+        affirm frac(mb) = full(mb);
+        affirm at(mb, 0) = k;
+        affirm base(db) === dp;
+        affirm start(db) = 0;
+        affirm cap(db) = 1;
+        affirm count(db) = 1;
+        affirm filled(db, 0) = true;
+        affirm extent(origin(db)) = 1;
+        affirm frac(db) = full(db) - k;
+        affirm frac(db) > 0;
+    }]
+    [{
+        affirm return.state = 0;
+        affirm return.tag === tg;
+        affirm return.dataBase === dp;
+        affirm return.metaBase === mp;
+    }]
+{
+    return RwLockInvState { state: 0, tag: tg, dataBase: dp, metaBase: mp, bag: RwBag { k: k, metaBlk: mb, dataBlk: db } };
+};
+
+ghost fn mkRwWriterState<T>(tg: RwTag, dp: Addr<T>, mp: Addr<Int>, mb: Block<Int>) -> RwLockInvState<T>
+    [{
+        affirm base(mb) === mp;
+        affirm start(mb) = 0;
+        affirm cap(mb) = 1;
+        affirm count(mb) = 1;
+        affirm filled(mb, 0) = true;
+        affirm extent(origin(mb)) = 1;
+        affirm frac(mb) = full(mb);
+        affirm at(mb, 0) = 0 - 1;
+    }]
+    [{
+        affirm return.state = 0;
+        affirm return.tag === tg;
+        affirm return.dataBase === dp;
+        affirm return.metaBase === mp;
+    }]
+{
+    return RwLockInvState { state: 0, tag: tg, dataBase: dp, metaBase: mp, bag: RwBag { k: 0 - 1, metaBlk: mb, dataBlk: Block::empty() } };
+};
+
+struct RwCore<T> {
+    dataPtr: Addr<T>,
+    metaPtr: Addr<Int>,
+    inv: RwLockInv<T>,
+} invariant [{
+    affirm inv.dataBase === dataPtr;
+    affirm inv.metaBase === metaPtr;
+}];
+
+impl<T> RwCore<T> {
+    fn new(value: T) -> Self [{ }] [{ }] {
+        (dp, ghost db1) = makeDataSlot(value);
+        ghost tg = makeRwTag(&db1);
+        (mp, ghost mb1) = allocMetaInit(0);
+        ghost initSt = mkRwReadersState(tg, dp, mp, 0, mb1, db1);
+        inv = RwLockInv::new(0, ghost tg, dp, mp, ghost initSt);
+        return Self { dataPtr: dp, metaPtr: mp, inv: inv };
+    };
+
+    fn tryAcquireRwMeta(self: &Self) -> (Int, ghost RwLockInvState<T>)
+        [{ }]
+        [{
+            affirm return.1.tag === (*self).inv.tag;
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.1.metaBase === (*self).metaPtr;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state >= 1;
+        }]
+    {
+        ghost dep = RwLockInvState { state: 1, tag: self.inv.tag, dataBase: self.dataPtr, metaBase: self.metaPtr, bag: emptyRwBag() };
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(0, 1, dep) };
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn acquireRwMeta(self: &Self) -> ghost RwLockInvState<T>
+        [{ }]
+        [{
+            affirm return.state = 0;
+            affirm return.tag === (*self).inv.tag;
+            affirm return.dataBase === (*self).dataPtr;
+            affirm return.metaBase === (*self).metaPtr;
+        }]
+    {
+        (ok0, ghost prev0) = self.tryAcquireRwMeta();
+        if ok0 = 1 {
+            return ghost prev0;
+        };
+        ghost d0 = discardEmptyRwState(prev0);
+        tries = 0;
+        while tries < 1000000000 [{ affirm tries >= 0; affirm tries <= 1000000000; }] shrinks 1000000000 - tries {
+            if self.inv.load() = 0 {
+                (ok, ghost prev) = self.tryAcquireRwMeta();
+                if ok = 1 {
+                    return ghost prev;
+                };
+                ghost dDisc = discardEmptyRwState(prev);
+            };
+            dHint = spinHint();
+            tries = tries + 1;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn tryReleaseRwMeta(self: &Self, ghost nextSt: RwLockInvState<T>) -> (Int, ghost RwLockInvState<T>)
+        [{
+            affirm nextSt.state = 0;
+            affirm nextSt.tag === (*self).inv.tag;
+            affirm nextSt.dataBase === (*self).dataPtr;
+            affirm nextSt.metaBase === (*self).metaPtr;
+        }]
+        [{
+            affirm return.1.tag === (*self).inv.tag;
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.1.metaBase === (*self).metaPtr;
+            affirm return.0 = 1 => return.1.state >= 1;
+            affirm return.0 != 1 => return.1.state = 0;
+        }]
+    {
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(1, 0, nextSt) };
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn releaseRwMeta(self: &Self, ghost nextSt: RwLockInvState<T>) -> Int
+        [{
+            affirm nextSt.state = 0;
+            affirm nextSt.tag === (*self).inv.tag;
+            affirm nextSt.dataBase === (*self).dataPtr;
+            affirm nextSt.metaBase === (*self).metaPtr;
+        }]
+        [{ }]
+    {
+        (ok, ghost prev) = self.tryReleaseRwMeta(ghost nextSt);
+        if ok = 1 {
+            ghost dDisc = discardEmptyRwState(prev);
+            return 0;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn splitRwShare(self: &Self, k: Int, ghost mb: Block<Int>, ghost db: Block<T>) -> ghost Block<T>
+        [{
+            affirm k >= 0;
+            affirm k < 1073741823;
+            affirm base(mb) === (*self).metaPtr;
+            affirm start(mb) = 0;
+            affirm cap(mb) = 1;
+            affirm count(mb) = 1;
+            affirm filled(mb, 0) = true;
+            affirm extent(origin(mb)) = 1;
+            affirm frac(mb) = full(mb);
+            affirm origin(db) = (*self).inv.tag.dataOrigin;
+            affirm base(db) === (*self).dataPtr;
+            affirm start(db) = 0;
+            affirm cap(db) = 1;
+            affirm count(db) = 1;
+            affirm filled(db, 0) = true;
+            affirm extent(origin(db)) = 1;
+            affirm frac(db) = full(db) - k;
+            affirm frac(db) > 0;
+        }]
+        [{
+            affirm origin(return) = (*self).inv.tag.dataOrigin;
+            affirm base(return) === (*self).dataPtr;
+            affirm start(return) = 0;
+            affirm cap(return) = 1;
+            affirm count(return) = 1;
+            affirm filled(return, 0) = true;
+            affirm extent(origin(return)) = 1;
+            affirm frac(return) = 1;
+        }]
+    {
+        affirm full(db) = 1073741824;
+        (ghost share, ghost rem) = Block::share(db, 1);
+        affirm full(rem) = 1073741824;
+        affirm frac(rem) = 1073741824 - (k + 1);
+        ghost mb1 = writeMetaSlot(self.metaPtr, ghost mb, k + 1);
+        ghost nextSt = mkRwReadersState(self.inv.tag, self.dataPtr, self.metaPtr, k + 1, mb1, rem);
+        dr = self.releaseRwMeta(ghost nextSt);
+        return ghost share;
+    };
+
+    fn acquireReadShare(self: &Self) -> ghost Block<T>
+        [{ }]
+        [{
+            affirm origin(return) = (*self).inv.tag.dataOrigin;
+            affirm base(return) === (*self).dataPtr;
+            affirm start(return) = 0;
+            affirm cap(return) = 1;
+            affirm count(return) = 1;
+            affirm filled(return, 0) = true;
+            affirm extent(origin(return)) = 1;
+            affirm frac(return) = 1;
+        }]
+    {
+        ghost st = self.acquireRwMeta();
+        RwLockInvState { state: ps, tag: ptg, dataBase: pd, metaBase: pm, bag: b } = st;
+        affirm ps = 0;
+        RwBag { k: pk, metaBlk: mb, dataBlk: db } = b;
+        k = Addr::get(self.metaPtr, 0, mb);
+        if k >= 0 && k < maxLockReaders() {
+            return ghost self.splitRwShare(k, ghost mb, ghost db);
+        };
+        dFreeM = freeMetaSlot(self.metaPtr, ghost mb);
+        if k < 0 {
+            ghost dE = Block::discardEmpty(db);
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn mergeRwShare(self: &Self, k: Int, ghost mb: Block<Int>, ghost db: Block<T>, ghost share: Block<T>) -> Int
+        [{
+            affirm k > 0;
+            affirm k <= 1073741823;
+            affirm base(mb) === (*self).metaPtr;
+            affirm start(mb) = 0;
+            affirm cap(mb) = 1;
+            affirm count(mb) = 1;
+            affirm filled(mb, 0) = true;
+            affirm extent(origin(mb)) = 1;
+            affirm frac(mb) = full(mb);
+            affirm origin(db) = (*self).inv.tag.dataOrigin;
+            affirm base(db) === (*self).dataPtr;
+            affirm start(db) = 0;
+            affirm cap(db) = 1;
+            affirm count(db) = 1;
+            affirm filled(db, 0) = true;
+            affirm extent(origin(db)) = 1;
+            affirm frac(db) = full(db) - k;
+            affirm frac(db) > 0;
+            affirm origin(share) = (*self).inv.tag.dataOrigin;
+            affirm base(share) === (*self).dataPtr;
+            affirm start(share) = 0;
+            affirm cap(share) = 1;
+            affirm count(share) = 1;
+            affirm filled(share, 0) = true;
+            affirm extent(origin(share)) = 1;
+            affirm frac(share) = 1;
+        }]
+        [{ }]
+    {
+        affirm full(db) = 1073741824;
+        ghost merged = Block::unshare(db, share);
+        affirm full(merged) = 1073741824;
+        affirm frac(merged) = 1073741824 - (k - 1);
+        ghost mb1 = writeMetaSlot(self.metaPtr, ghost mb, k - 1);
+        ghost nextSt = mkRwReadersState(self.inv.tag, self.dataPtr, self.metaPtr, k - 1, mb1, merged);
+        return self.releaseRwMeta(ghost nextSt);
+    };
+
+    fn releaseReadShare(self: &Self, ghost share: Block<T>) -> Int
+        [{
+            affirm origin(share) = (*self).inv.tag.dataOrigin;
+            affirm base(share) === (*self).dataPtr;
+            affirm start(share) = 0;
+            affirm cap(share) = 1;
+            affirm count(share) = 1;
+            affirm filled(share, 0) = true;
+            affirm extent(origin(share)) = 1;
+            affirm frac(share) = 1;
+        }]
+        [{ }]
+    {
+        ghost st = self.acquireRwMeta();
+        RwLockInvState { state: ps, tag: ptg, dataBase: pd, metaBase: pm, bag: b } = st;
+        affirm ps = 0;
+        RwBag { k: pk, metaBlk: mb, dataBlk: db } = b;
+        k = Addr::get(self.metaPtr, 0, mb);
+        if k > 0 {
+            return self.mergeRwShare(k, ghost mb, ghost db, ghost share);
+        };
+        dFreeM = freeMetaSlot(self.metaPtr, ghost mb);
+        if k < 0 {
+            ghost dE = Block::discardEmpty(db);
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn finishWriteAcquire(self: &Self, ghost mb: Block<Int>, ghost db: Block<T>) -> ghost Block<T>
+        [{
+            affirm base(mb) === (*self).metaPtr;
+            affirm start(mb) = 0;
+            affirm cap(mb) = 1;
+            affirm count(mb) = 1;
+            affirm filled(mb, 0) = true;
+            affirm extent(origin(mb)) = 1;
+            affirm frac(mb) = full(mb);
+            affirm origin(db) = (*self).inv.tag.dataOrigin;
+            affirm base(db) === (*self).dataPtr;
+            affirm start(db) = 0;
+            affirm cap(db) = 1;
+            affirm count(db) = 1;
+            affirm filled(db, 0) = true;
+            affirm extent(origin(db)) = 1;
+            affirm frac(db) = full(db);
+        }]
+        [{
+            affirm origin(return) = (*self).inv.tag.dataOrigin;
+            affirm base(return) === (*self).dataPtr;
+            affirm start(return) = 0;
+            affirm cap(return) = 1;
+            affirm count(return) = 1;
+            affirm filled(return, 0) = true;
+            affirm extent(origin(return)) = 1;
+            affirm frac(return) = full(return);
+        }]
+    {
+        ghost mb1 = writeMetaSlot(self.metaPtr, ghost mb, 0 - 1);
+        ghost nextSt = mkRwWriterState(self.inv.tag, self.dataPtr, self.metaPtr, mb1);
+        dr = self.releaseRwMeta(ghost nextSt);
+        return ghost db;
+    };
+
+    fn acquireWriteBlk(self: &Self) -> ghost Block<T>
+        [{ }]
+        [{
+            affirm origin(return) = (*self).inv.tag.dataOrigin;
+            affirm base(return) === (*self).dataPtr;
+            affirm start(return) = 0;
+            affirm cap(return) = 1;
+            affirm count(return) = 1;
+            affirm filled(return, 0) = true;
+            affirm extent(origin(return)) = 1;
+            affirm frac(return) = full(return);
+        }]
+    {
+        ghost st = self.acquireRwMeta();
+        RwLockInvState { state: ps, tag: ptg, dataBase: pd, metaBase: pm, bag: b } = st;
+        affirm ps = 0;
+        RwBag { k: pk, metaBlk: mb, dataBlk: db } = b;
+        k = Addr::get(self.metaPtr, 0, mb);
+        if k = 0 {
+            return ghost self.finishWriteAcquire(ghost mb, ghost db);
+        };
+        dFreeM = freeMetaSlot(self.metaPtr, ghost mb);
+        if k < 0 {
+            ghost dE = Block::discardEmpty(db);
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn finishWriteRelease(self: &Self, ghost mb: Block<Int>, ghost oldDb: Block<T>, ghost db: Block<T>) -> Int
+        [{
+            affirm base(mb) === (*self).metaPtr;
+            affirm start(mb) = 0;
+            affirm cap(mb) = 1;
+            affirm count(mb) = 1;
+            affirm filled(mb, 0) = true;
+            affirm extent(origin(mb)) = 1;
+            affirm frac(mb) = full(mb);
+            affirm cap(oldDb) = 0;
+            affirm count(oldDb) = 0;
+            affirm frac(oldDb) = full(oldDb);
+            affirm start(oldDb) = 0;
+            affirm extent(origin(oldDb)) = 0;
+            affirm base(oldDb) === Addr::null();
+            affirm origin(db) = (*self).inv.tag.dataOrigin;
+            affirm base(db) === (*self).dataPtr;
+            affirm start(db) = 0;
+            affirm cap(db) = 1;
+            affirm count(db) = 1;
+            affirm filled(db, 0) = true;
+            affirm extent(origin(db)) = 1;
+            affirm frac(db) = full(db);
+        }]
+        [{ }]
+    {
+        ghost dE = Block::discardEmpty(oldDb);
+        ghost mb1 = writeMetaSlot(self.metaPtr, ghost mb, 0);
+        ghost nextSt = mkRwReadersState(self.inv.tag, self.dataPtr, self.metaPtr, 0, mb1, db);
+        return self.releaseRwMeta(ghost nextSt);
+    };
+
+    fn releaseWriteBlk(self: &Self, ghost db: Block<T>) -> Int
+        [{
+            affirm origin(db) = (*self).inv.tag.dataOrigin;
+            affirm base(db) === (*self).dataPtr;
+            affirm start(db) = 0;
+            affirm cap(db) = 1;
+            affirm count(db) = 1;
+            affirm filled(db, 0) = true;
+            affirm extent(origin(db)) = 1;
+            affirm frac(db) = full(db);
+        }]
+        [{ }]
+    {
+        ghost st = self.acquireRwMeta();
+        RwLockInvState { state: ps, tag: ptg, dataBase: pd, metaBase: pm, bag: b } = st;
+        affirm ps = 0;
+        RwBag { k: pk, metaBlk: mb, dataBlk: oldDb } = b;
+        k = Addr::get(self.metaPtr, 0, mb);
+        if k = 0 - 1 {
+            return self.finishWriteRelease(ghost mb, ghost oldDb, ghost db);
+        };
+        dFreeM = freeMetaSlot(self.metaPtr, ghost mb);
+        dFree = freeDataSlot(self.dataPtr, ghost db);
+        return intrinsic::trap(102);
+    };
+
+    fn writeAndReleaseWrite(self: &Self, val: T, ghost eb: Block<T>) -> Int
+        [{
+            affirm origin(eb) = (*self).inv.tag.dataOrigin;
+            affirm base(eb) === (*self).dataPtr;
+            affirm start(eb) = 0;
+            affirm cap(eb) = 1;
+            affirm count(eb) = 0;
+            affirm filled(eb, 0) = false;
+            affirm extent(origin(eb)) = 1;
+            affirm frac(eb) = full(eb);
+        }]
+        [{ }]
+    {
+        ghost db2 = Addr::write(self.dataPtr, 0, val, eb);
+        return self.releaseWriteBlk(ghost db2);
+    };
+
+    fn tryTeardown(self: &Self) -> (Int, ghost RwLockInvState<T>)
+        [{ }]
+        [{
+            affirm return.1.tag === (*self).inv.tag;
+            affirm return.1.dataBase === (*self).dataPtr;
+            affirm return.1.metaBase === (*self).metaPtr;
+            affirm return.0 = 1 => return.1.state = 0;
+            affirm return.0 != 1 => return.1.state >= 1;
+        }]
+    {
+        ghost dep = RwLockInvState { state: 2, tag: self.inv.tag, dataBase: self.dataPtr, metaBase: self.metaPtr, bag: emptyRwBag() };
+        (ok, cur, ghost prev) = atomic(self.inv) { self.inv.cas(0, 2, dep) };
+        if ok {
+            return (1, ghost prev);
+        };
+        return (0, ghost prev);
+    };
+
+    fn takeRwState(dp: Addr<T>, mp: Addr<Int>, ghost st: RwLockInvState<T>) -> T
+        [{
+            affirm st.state = 0;
+            affirm st.dataBase === dp;
+            affirm st.metaBase === mp;
+        }]
+        [{ }]
+    {
+        RwLockInvState { state: ps, tag: ptg, dataBase: pd, metaBase: pm, bag: b } = st;
+        affirm ps = 0;
+        RwBag { k: pk, metaBlk: mb, dataBlk: db } = b;
+        k = Addr::get(mp, 0, mb);
+        dFreeM = freeMetaSlot(mp, ghost mb);
+        if k = 0 {
+            (val, ghost ebD) = Addr::take(dp, 0, db);
+            dFreeD = Addr::free(dp, ebD);
+            return val;
+        };
+        if k < 0 {
+            ghost dE = Block::discardEmpty(db);
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn dropRwState(dp: Addr<T>, mp: Addr<Int>, ghost st: RwLockInvState<T>) -> Int
+        [{
+            affirm st.state = 0;
+            affirm st.dataBase === dp;
+            affirm st.metaBase === mp;
+        }]
+        [{ }]
+    {
+        RwLockInvState { state: ps, tag: ptg, dataBase: pd, metaBase: pm, bag: b } = st;
+        affirm ps = 0;
+        RwBag { k: pk, metaBlk: mb, dataBlk: db } = b;
+        k = Addr::get(mp, 0, mb);
+        dFreeM = freeMetaSlot(mp, ghost mb);
+        if k = 0 {
+            return freeDataSlot(dp, ghost db);
+        };
+        if k < 0 {
+            ghost dE = Block::discardEmpty(db);
+            return 0;
+        };
+        return intrinsic::trap(102);
+    };
+
+    fn intoInner(self: Self) -> T [{ }] [{ }] {
+        dp = self.dataPtr;
+        mp = self.metaPtr;
+        (ok, ghost st) = self.tryTeardown();
+        if ok = 1 {
+            return Self::takeRwState(dp, mp, ghost st);
+        };
+        ghost dDisc = discardEmptyRwState(st);
+        return intrinsic::trap(102);
+    };
+};
+
+impl<T> Drop for RwCore<T> {
+    fn drop(self: Self) -> Int {
+        dp = self.dataPtr;
+        mp = self.metaPtr;
+        (ok, ghost st) = self.tryTeardown();
+        if ok = 1 {
+            return RwCore::dropRwState(dp, mp, ghost st);
+        };
+        ghost dDisc = discardEmptyRwState(st);
+        return 0;
+    };
+};
+
+// ---- Verified RwLock<T> (&self, @sharesInner, Arc<RwLock<T>>-ready) ----
+
+@sharesInner
 struct RwLock<T> {
     state: AtomicU32,
-    value: T,
+    core: RwCore<T>,
     backend: WaitBackend,
 };
 
 impl<T> RwLock<T> {
-    fn new(value: T) -> Self [{ }] [{ }] {
-        return Self { state: AtomicU32::new(0), value: value, backend: defaultBackend() };
+    fn withBackend(value: T, backend: WaitBackend) -> Self [{ }] [{ }] {
+        return Self { state: AtomicU32::new(0), core: RwCore::new(value), backend: backend };
     };
 
-    fn withBackend(value: T, backend: WaitBackend) -> Self [{ }] [{ }] {
-        return Self { state: AtomicU32::new(0), value: value, backend: backend };
+    fn new(value: T) -> Self [{ }] [{ }] {
+        return Self::withBackend(value, defaultBackend());
     };
 
     fn rawReadLock(self: &Self) -> ReadToken [{ }] [{ }] ~ {
@@ -296,23 +1313,72 @@ impl<T> RwLock<T> {
         return rwTryWriteAddr(self.state.rawAddr(), self.backend);
     };
 
+    // Concurrent shared read access via `&self` (usable through `Arc<RwLock<T>>`).
     fn withRead<R, F: Fn(self, &T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] ~ {
         tok = rwReadLockAddr(self.state.rawAddr(), self.backend);
-        res = f(&self.value);
-        d = unlockRead(tok);
+        ghost share = self.core.acquireReadShare();
+        r = Addr::getRef(self.core.dataPtr, 0, share);
+        res = f(r);
+        dr = self.core.releaseReadShare(ghost share);
+        du = unlockRead(tok);
         return res;
     };
 
-    fn withWrite<R, F: Fn(self, &mut T) -> R>(self: &mut Self, f: F) -> R [{ }] [{ }] ~ {
+    // Non-blocking shared read access via `&self`.
+    fn tryWithRead<R, F: Fn(self, &T) -> R>(self: &Self, onBusy: R, f: F) -> R [{ }] [{ }] {
+        addr = self.state.rawAddr();
+        cur = intrinsic::atomicLoad32(addr, 0);
+        if intrinsic::bitAnd(cur, rwWriterLocked() + rwWriterWaiting()) != 0 {
+            return onBusy;
+        };
+        readers = intrinsic::bitAnd(cur, rwReaderMask());
+        if readers >= rwReaderMask() {
+            return onBusy;
+        };
+        old = intrinsic::atomicCmpXchg32(addr, cur, cur + 1, 1, 0);
+        if old != cur {
+            return onBusy;
+        };
+        ghost share = self.core.acquireReadShare();
+        r = Addr::getRef(self.core.dataPtr, 0, share);
+        res = f(r);
+        dr = self.core.releaseReadShare(ghost share);
+        du = unlockRead(ReadToken { stateAddr: addr, backend: self.backend });
+        return res;
+    };
+
+    // Exclusive mutable write access via `&self` (usable through `Arc<RwLock<T>>`).
+    fn withWrite<R, F: Fn(self, &mut T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] ~ {
         tok = rwWriteLockAddr(self.state.rawAddr(), self.backend);
-        res = f(&mut (*self).value);
-        d = unlockWrite(tok);
+        ghost db = self.core.acquireWriteBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        res = f(&mut val);
+        dr = self.core.writeAndReleaseWrite(val, ghost eb);
+        du = unlockWrite(tok);
+        return res;
+    };
+
+    // Non-blocking exclusive write access via `&self`.
+    fn tryWithWrite<R, F: Fn(self, &mut T) -> R>(self: &Self, onBusy: R, f: F) -> R [{ }] [{ }] {
+        addr = self.state.rawAddr();
+        old = intrinsic::atomicCmpXchg32(addr, 0, rwWriterLocked(), 1, 0);
+        if old != 0 {
+            return onBusy;
+        };
+        ghost db = self.core.acquireWriteBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        res = f(&mut val);
+        dr = self.core.writeAndReleaseWrite(val, ghost eb);
+        du = unlockWrite(WriteToken { stateAddr: addr, backend: self.backend });
         return res;
     };
 
     fn intoInner(self: Self) -> T [{ }] [{ }] {
-        RwLock { state: ignoredState, value: v, backend: ignoredBackend } = self;
-        return v;
+        RwLock { state: st, core: c, backend: ignoredBackend } = self;
+        if st.load(Ordering::Acquire) != 0 {
+            return intrinsic::trap(102);
+        };
+        return c.intoInner();
     };
 };
 
@@ -336,12 +1402,12 @@ struct CondVar {
 };
 
 impl CondVar {
-    fn new() -> Self [{ }] [{ }] {
-        return Self { seq: AtomicU32::new(0), backend: defaultBackend() };
-    };
-
     fn withBackend(backend: WaitBackend) -> Self [{ }] [{ }] {
         return Self { seq: AtomicU32::new(0), backend: backend };
+    };
+
+    fn new() -> Self [{ }] [{ }] {
+        return Self::withBackend(defaultBackend());
     };
 
     fn notifyOne(self: &Self) -> Int [{ }] [{ }] {
@@ -374,35 +1440,111 @@ impl CondVar {
     };
 
     fn waitWhile<T, P: Fn(&self, &T) -> Bool>(self: &Self, m: &Mutex<T>, tok: MutexToken, predicate: P) -> MutexToken [{ }] [{ }] ~ {
+        if tok.stateAddr != m.state.rawAddr() {
+            d = unlockMutex(tok);
+            return intrinsic::trap(102);
+        };
         cur = tok;
-        while predicate(&m.value) [{ }] ~ {
+        while m.core.evalPred(&predicate) [{ }] ~ {
             cur = self.wait(cur);
         };
         return cur;
     };
 };
 
-// ---- OnceCell<T> (lock-free Acquire-load fast path once initialized) ----
-// State: 0 = EMPTY, 1 = INIT, 2 = READY, 3 = INIT_CONTENDED
+// ---- Verified OnceCell<T> (&self, @sharesInner, Arc<OnceCell<T>>-ready) ----
+//
+// `state` (AtomicU32 futex): 0 = EMPTY, 1 = INIT, 2 = READY, 3 = INIT_CONTENDED.
+// Backed directly by a private `RwCore<OnceValue<T>>` (no redundant AtomicU32 allocation):
+// once `state = 2`, the slot is permanently immutable so concurrent readers take fractional
+// shares while the single winning `set`/`getOrInit` writer transitions `0 -> 1`, runs
+// `init()` outside every lock, writes `OnceValue::Value`, and publishes `state = 2` (Release).
 
 enum OnceValue<T> {
     Empty,
     Value { value: T },
 };
 
+fn onceStoreValue<T>(state: &AtomicU32, core: &RwCore<OnceValue<T>>, backend: WaitBackend, value: T) -> Int [{ }] [{ }] {
+    ghost db = core.acquireWriteBlk();
+    (oldOv, ghost eb) = Addr::take(core.dataPtr, 0, db);
+    dr = core.writeAndReleaseWrite(OnceValue::Value { value: value }, ghost eb);
+    prev = state.swap(2, Ordering::Release);
+    if prev = 3 {
+        dw = wakeAllWith(backend, state.rawAddr());
+    };
+    return 0;
+};
+
+fn onceReadOr<T, R, F: Fn(self, &T) -> R>(core: &RwCore<OnceValue<T>>, fallback: R, f: F) -> R [{ }] [{ }] {
+    ghost share = core.acquireReadShare();
+    r = Addr::getRef(core.dataPtr, 0, share);
+    match *r {
+        OnceValue::Value { value: v } => {
+            res = f(v);
+            dr = core.releaseReadShare(ghost share);
+            return res;
+        },
+        OnceValue::Empty => {
+            dr2 = core.releaseReadShare(ghost share);
+            return fallback;
+        },
+    };
+    return fallback;
+};
+
+fn onceReadTrap<T, R, F: Fn(self, &T) -> R>(core: &RwCore<OnceValue<T>>, f: F) -> R [{ }] [{ }] {
+    ghost share = core.acquireReadShare();
+    r = Addr::getRef(core.dataPtr, 0, share);
+    match *r {
+        OnceValue::Value { value: v } => {
+            res = f(v);
+            dr = core.releaseReadShare(ghost share);
+            return res;
+        },
+        OnceValue::Empty => {
+            dr2 = core.releaseReadShare(ghost share);
+            return intrinsic::trap(102);
+        },
+    };
+    return intrinsic::trap(102);
+};
+
+fn onceReadCloned<T: Clone>(core: &RwCore<OnceValue<T>>) -> OnceValue<T> [{ }] [{ }] {
+    ghost share = core.acquireReadShare();
+    r = Addr::getRef(core.dataPtr, 0, share);
+    match *r {
+        OnceValue::Value { value: v } => {
+            out = OnceValue::Value { value: v.clone() };
+            dr = core.releaseReadShare(ghost share);
+            return out;
+        },
+        OnceValue::Empty => {
+            dr2 = core.releaseReadShare(ghost share);
+            return OnceValue::Empty;
+        },
+    };
+    return OnceValue::Empty;
+};
+
+@sharesInner
 struct OnceCell<T> {
     state: AtomicU32,
-    slot: OnceValue<T>,
+    core: RwCore<OnceValue<T>>,
     backend: WaitBackend,
 };
 
 impl<T> OnceCell<T> {
-    fn new() -> Self [{ }] [{ }] {
-        return Self { state: AtomicU32::new(0), slot: OnceValue::Empty, backend: defaultBackend() };
+    fn withBackend(backend: WaitBackend) -> Self [{ }] [{ }] {
+        return Self {
+            state: AtomicU32::new(0),
+            core: RwCore::new(OnceValue::Empty),
+            backend: backend,
+        };
     };
 
-    fn withBackend(backend: WaitBackend) -> Self [{ }] [{ }] {
-        return Self { state: AtomicU32::new(0), slot: OnceValue::Empty, backend: backend };
+    fn new() -> Self [{ }] [{ }] {
+        return Self::withBackend(defaultBackend());
     };
 
     fn isInitialized(self: &Self) -> Bool [{ }] [{ }] {
@@ -413,70 +1555,48 @@ impl<T> OnceCell<T> {
         if self.state.load(Ordering::Acquire) != 2 {
             return fallback;
         };
-        match self.slot {
-            OnceValue::Value { value: v } => { return f(v); },
-            OnceValue::Empty => { return fallback; },
-        };
-        return fallback;
+        return onceReadOr(&self.core, fallback, f);
     };
 
-    fn set(self: &mut Self, value: T) -> Bool [{ }] [{ }] {
+    // One-time initialization via `&self` (usable through `Arc<OnceCell<T>>`).
+    fn set(self: &Self, value: T) -> Bool [{ }] [{ }] {
         c = self.state.compareExchange(0, 1, Ordering::Acquire, Ordering::Relaxed);
         if !c.ok {
             return false;
         };
-        (*self).slot = OnceValue::Value { value: value };
-        prev = self.state.swap(2, Ordering::Release);
-        if prev = 3 {
-            d = wakeAllWith(self.backend, self.state.rawAddr());
-        };
+        ds = onceStoreValue(&self.state, &self.core, self.backend, value);
         return true;
     };
 
-    fn getOrInit<R, I: Fn(self) -> T, F: Fn(self, &T) -> R>(self: &mut Self, init: I, f: F) -> R [{ }] [{ }] ~ {
-        // Lock-free fast path
+    // Lazy one-time initialization via `&self`; `init` runs outside any internal lock.
+    fn getOrInit<R, I: Fn(self) -> T, F: Fn(self, &T) -> R>(self: &Self, init: I, f: F) -> R [{ }] [{ }] ~ {
         if self.state.load(Ordering::Acquire) = 2 {
-            match self.slot {
-                OnceValue::Value { value: v } => { return f(v); },
-                OnceValue::Empty => { },
-            };
+            return onceReadTrap(&self.core, f);
         };
-        c = self.state.compareExchange(0, 1, Ordering::Acquire, Ordering::Relaxed);
+        // Acquire failure ordering establishes happens-before if another thread just published state = 2.
+        c = self.state.compareExchange(0, 1, Ordering::Acquire, Ordering::Acquire);
         if c.ok {
             v = init();
-            res = f(&v);
-            (*self).slot = OnceValue::Value { value: v };
-            prev = self.state.swap(2, Ordering::Release);
-            if prev = 3 {
-                d = wakeAllWith(self.backend, self.state.rawAddr());
-            };
-            return res;
+            ds = onceStoreValue(&self.state, &self.core, self.backend, v);
+            return onceReadTrap(&self.core, f);
         };
-        // Another thread is initializing; wait until state == 2
         cur = c.value;
         while cur != 2 [{ }] ~ {
             if cur = 1 {
-                m = self.state.compareExchange(1, 3, Ordering::Relaxed, Ordering::Relaxed);
+                m = self.state.compareExchange(1, 3, Ordering::Acquire, Ordering::Acquire);
                 cur = if m.ok { 3 } else { m.value };
             };
             if cur = 3 {
-                d = waitWordWith(self.backend, self.state.rawAddr(), 3);
+                dw = waitWordWith(self.backend, self.state.rawAddr(), 3);
+                cur = self.state.load(Ordering::Acquire);
             };
-            cur = self.state.load(Ordering::Acquire);
         };
-        match self.slot {
-            OnceValue::Value { value: val } => { return f(val); },
-            OnceValue::Empty => { },
-        };
-        v2 = init();
-        res2 = f(&v2);
-        (*self).slot = OnceValue::Value { value: v2 };
-        return res2;
+        return onceReadTrap(&self.core, f);
     };
 
     fn intoInner(self: Self) -> OnceValue<T> [{ }] [{ }] {
-        OnceCell { state: ignoredState, slot: s, backend: ignoredBackend } = self;
-        return s;
+        OnceCell { state: ignoredState, core: c, backend: ignoredBackend } = self;
+        return c.intoInner();
     };
 };
 
@@ -485,10 +1605,6 @@ impl<T: Clone> OnceCell<T> {
         if self.state.load(Ordering::Acquire) != 2 {
             return OnceValue::Empty;
         };
-        match self.slot {
-            OnceValue::Value { value: v } => { return OnceValue::Value { value: v.clone() }; },
-            OnceValue::Empty => { return OnceValue::Empty; },
-        };
-        return OnceValue::Empty;
+        return onceReadCloned(&self.core);
     };
 };
