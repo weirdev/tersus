@@ -1,12 +1,13 @@
-import std::core::types { Option };
+import std::core::types { Option, Result };
 import std::map::map { HashMap };
 import std::word { toByte, toInt };
 import std::sys::linux { errIntr, nrWait4, pageAlloc, pageFree, sysRead };
-import data::codec::codec { Token, isWord, parseInt, printInt, printWord, printName, printNames, printInts, newLine, printTypeWith, floatKindWire };
+import std::io { IoError, Write, writeAll };
+import data::codec::codec { Token, isWord, parseInt, printInt, printWord, printName, printNames, printInts, newLine, printTypeWith, floatKindWire, pushInt, pushWord, pushName, pushNames, pushInts, pushNewLine, pushTypeWith };
 import data::reader::reader { tokenizeMir };
 import data::intrinsics::intrinsics { mirBinOpWord, mirIntrinsicWord };
-import data::meta::meta { FnMeta, localKindWord, printFnMeta };
-import data::defs::defs { DefEntry, defAllIndexMap, defFnIndexMap, defTypeIndexMap, printDefs };
+import data::meta::meta { FnMeta, localKindWord, printFnMeta, pushFnMeta };
+import data::defs::defs { DefEntry, defAllIndexMap, defFnIndexMap, defTypeIndexMap, printDefs, pushDefs };
 import mir::reader::reader { ProgramMeta, Field, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, functionAt, resolveFunctionDefIds };
 
 
@@ -407,4 +408,292 @@ fn parseParallelFunctions(raw: &String, ghosts: Bool, defs: &List<DefEntry>, out
         };
     };
     return true;
+};
+
+// Buffer-appending MIR writers over std::io::Write (byte-for-byte equivalent to printProgram*).
+
+fn pushConstant(buf: &mut String, c: &Constant) -> Int writes(buf) ~ {
+    match c {
+        Constant::CInt { n: v } => { d0 = buf.pushStr(" int"); d1 = pushInt(buf, v); },
+        Constant::CBigInt { text: s } => { d0 = buf.pushStr(" int "); d1 = buf.pushStr(s); },
+        Constant::CFloat { kind: k, bits: b } => { d0 = buf.pushStr(" float "); fk = floatKindWire(k); d1 = buf.pushStr(&fk); d2 = pushInt(buf, b); },
+        Constant::CBool { b: b } => {
+            if b { d0 = buf.pushStr(" bool true"); } else { d0 = buf.pushStr(" bool false"); };
+        },
+        Constant::CArray { items: items } => {
+            d0 = buf.pushStr(" array"); d1 = pushInt(buf, size(items));
+            i = 0;
+            while i < size(items) [{ affirm i >= 0; affirm i <= size(items); }] ~ {
+                d2 = pushConstant(buf, get(items, i));
+                i = i + 1;
+            };
+        },
+        Constant::CData { name: name, fields: fields, values: values } => {
+            d0 = buf.pushStr(" data"); d1 = pushName(buf, name); d2 = pushInt(buf, size(fields));
+            i = 0;
+            while i < size(fields) && i < size(values) [{ affirm i >= 0; affirm i <= size(fields); affirm i <= size(values); }] ~ {
+                d3 = pushName(buf, get(fields, i));
+                d4 = pushConstant(buf, get(values, i));
+                i = i + 1;
+            };
+        },
+        Constant::CFn { name: name } => { d0 = buf.pushStr(" fn"); d1 = pushName(buf, name); },
+    };
+    return 0;
+};
+
+fn pushOperand(buf: &mut String, o: &Operand) -> Int writes(buf) ~ {
+    match o {
+        Operand::Copy { local: l } => { d0 = buf.pushStr(" copy"); d1 = pushInt(buf, l); },
+        Operand::Move { local: l } => { d0 = buf.pushStr(" move"); d1 = pushInt(buf, l); },
+        Operand::Const { value: c } => { d0 = buf.pushStr(" const"); d1 = pushConstant(buf, c); },
+    };
+    return 0;
+};
+
+fn pushOperands(buf: &mut String, os: &List<Operand>) -> Int writes(buf) ~ {
+    d0 = pushInt(buf, size(os));
+    i = 0;
+    while i < size(os) [{ affirm i >= 0; affirm i <= size(os); }] ~ {
+        d1 = pushOperand(buf, get(os, i));
+        i = i + 1;
+    };
+    return 0;
+};
+
+fn pushRefStep(buf: &mut String, step: &RefStep) -> Int writes(buf) ~ {
+    match step {
+        RefStep::Field { ctor: ctor, field: field } => { d0 = buf.pushStr(" field"); d1 = pushName(buf, ctor); d2 = pushName(buf, field); },
+        RefStep::TupleIndex { index: idx } => { d0 = buf.pushStr(" tupleindex"); d1 = pushInt(buf, idx); },
+        RefStep::Index { o: o } => { d0 = buf.pushStr(" index"); d1 = pushOperand(buf, o); },
+    };
+    return 0;
+};
+
+fn pushRvalue(buf: &mut String, rv: &Rvalue) -> Int writes(buf) ~ {
+    match rv {
+        Rvalue::Use { o: o } => { d0 = buf.pushStr(" use"); d1 = pushOperand(buf, o); },
+        Rvalue::BinaryOp { op: op, a: a, b: b } => {
+            d0 = buf.pushStr(" binary");
+            w = mirBinOpWord(op);
+            d1 = pushWord(buf, &w);
+            d2 = pushOperand(buf, a);
+            d3 = pushOperand(buf, b);
+        },
+        Rvalue::ListOp { op: op, args: args } => {
+            d0 = buf.pushStr(" listop");
+            w = mirIntrinsicWord(op);
+            d1 = pushWord(buf, &w);
+            d2 = pushOperands(buf, args);
+        },
+        Rvalue::MakeTuple { values: values } => { d0 = buf.pushStr(" maketuple"); d1 = pushOperands(buf, values); },
+        Rvalue::TupleIndex { o: o, index: idx } => { d0 = buf.pushStr(" tupleindex"); d1 = pushOperand(buf, o); d2 = pushInt(buf, idx); },
+        Rvalue::TakeTupleIndex { local: l, index: idx } => { d0 = buf.pushStr(" taketupleindex"); d1 = pushInt(buf, l); d2 = pushInt(buf, idx); },
+        Rvalue::PackClosure { env: env, thunk: thunk } => {
+            d0 = buf.pushStr(" packclosure");
+            d1 = pushOperand(buf, env);
+            cOp = Operand::Const { value: Constant::CFn { defId: 0 - 1, name: clone(thunk) } };
+            d2 = pushOperand(buf, &cOp);
+        },
+        Rvalue::MakeData { name: name, fields: fields, values: values } => {
+            d0 = buf.pushStr(" makedata"); d1 = pushName(buf, name); d2 = pushInt(buf, size(fields));
+            i = 0;
+            while i < size(fields) && i < size(values) [{ affirm i >= 0; affirm i <= size(fields); affirm i <= size(values); }] ~ {
+                d3 = pushName(buf, get(fields, i));
+                d4 = pushOperand(buf, get(values, i));
+                i = i + 1;
+            };
+        },
+        Rvalue::ReadField { o: o, name: name, field: field } => {
+            d0 = buf.pushStr(" readfield"); d1 = pushOperand(buf, o); d2 = pushName(buf, name); d3 = pushName(buf, field);
+        },
+        Rvalue::IsVariant { o: o, name: name } => { d0 = buf.pushStr(" isvariant"); d1 = pushOperand(buf, o); d2 = pushName(buf, name); },
+        Rvalue::AsVariant { o: o, name: name } => { d0 = buf.pushStr(" asvariant"); d1 = pushOperand(buf, o); d2 = pushName(buf, name); },
+        Rvalue::Copy { o: o } => { d0 = buf.pushStr(" clone"); d1 = pushOperand(buf, o); },
+        Rvalue::TakeField { local: l, name: name, field: field } => {
+            d0 = buf.pushStr(" takefield"); d1 = pushInt(buf, l); d2 = pushName(buf, name); d3 = pushName(buf, field);
+        },
+        Rvalue::Borrow { root: root, steps: steps, mutable: mutable } => {
+            if mutable { d0 = buf.pushStr(" borrowmut"); } else { d0 = buf.pushStr(" borrow"); };
+            d1 = pushInt(buf, root);
+            d2 = pushInt(buf, size(steps));
+            i = 0;
+            while i < size(steps) [{ affirm i >= 0; affirm i <= size(steps); }] ~ {
+                d3 = pushRefStep(buf, get(steps, i));
+                i = i + 1;
+            };
+        },
+        Rvalue::Deref { o: o } => { d0 = buf.pushStr(" deref"); d1 = pushOperand(buf, o); },
+    };
+    return 0;
+};
+
+fn pushStatement(buf: &mut String, st: &Statement) -> Int writes(buf) ~ {
+    match st {
+        Statement::Assign { local: l, rv: rv } => { d0 = buf.pushStr("assign"); d1 = pushInt(buf, l); d2 = pushRvalue(buf, rv); },
+        Statement::Peek { local: l, rv: rv } => { d0 = buf.pushStr("peek"); d1 = pushInt(buf, l); d2 = pushRvalue(buf, rv); },
+        Statement::Drop { local: l } => { d0 = buf.pushStr("drop"); d1 = pushInt(buf, l); },
+        Statement::Ghost { id: id } => { d0 = buf.pushStr("ghost"); if id >= 0 { d1 = pushInt(buf, id); }; },
+        Statement::Dissolve { local: l } => { d0 = buf.pushStr("dissolve"); d1 = pushInt(buf, l); },
+        Statement::ScopeEnd { guard: g, locals: ls } => {
+            d0 = buf.pushStr("scopeend"); d1 = pushInt(buf, g); d2 = pushInt(buf, size(ls));
+            for x in ls { d3 = pushInt(buf, x); };
+        },
+        Statement::AssignRef { local: l, steps: steps, rv: rv } => {
+            d0 = buf.pushStr("assignref"); d1 = pushInt(buf, l); d2 = pushInt(buf, size(steps));
+            i = 0;
+            while i < size(steps) [{ affirm i >= 0; affirm i <= size(steps); }] ~ {
+                d3 = pushRefStep(buf, get(steps, i));
+                i = i + 1;
+            };
+            d4 = pushRvalue(buf, rv);
+        },
+    };
+    return pushNewLine(buf);
+};
+
+fn pushTerminator(buf: &mut String, t: &Terminator) -> Int writes(buf) ~ {
+    match t {
+        Terminator::Goto { block: b } => { d0 = buf.pushStr("goto"); d1 = pushInt(buf, b); },
+        Terminator::Switch { cond: c, yes: yes, no: no } => { d0 = buf.pushStr("switch"); d1 = pushOperand(buf, c); d2 = pushInt(buf, yes); d3 = pushInt(buf, no); },
+        Terminator::Call { callee: callee, args: args, dest: dest, next: after } => {
+            d0 = buf.pushStr("call"); d1 = pushOperand(buf, callee); d2 = pushOperands(buf, args); d3 = pushInt(buf, dest); d4 = pushInt(buf, after);
+        },
+        Terminator::Return => { d0 = buf.pushStr("return"); },
+        Terminator::Unreachable => { d0 = buf.pushStr("unreachable"); },
+    };
+    return pushNewLine(buf);
+};
+
+fn pushBlock(buf: &mut String, b: &MirBlock) -> Int writes(buf) ~ {
+    d0 = buf.pushStr("block"); d1 = pushInt(buf, b.id); d2 = pushNewLine(buf);
+    i = 0;
+    while i < size(b.stmts) [{ affirm i >= 0; affirm i <= size(b.stmts); }] ~ {
+        d3 = pushStatement(buf, get(b.stmts, i));
+        i = i + 1;
+    };
+    return pushTerminator(buf, b.term);
+};
+
+fn pushLocal(buf: &mut String, d: &LocalDecl, listTokens: Bool) -> Int writes(buf) ~ {
+    d0 = buf.pushStr("local"); d1 = pushInt(buf, d.id);
+    kw = localKindWord(d.kind);
+    d2 = pushWord(buf, &kw);
+    if d.named { d3 = buf.pushStr(" some"); d4 = pushName(buf, d.name); } else { d3 = buf.pushStr(" none"); };
+    d5 = pushTypeWith(buf, d.ty, listTokens);
+    return pushNewLine(buf);
+};
+
+fn pushFunction(buf: &mut String, kind: &String, f: &Function, listTokens: Bool) -> Int writes(buf) ~ {
+    d0 = buf.pushStr(kind); d1 = pushName(buf, f.name);
+    d2 = buf.pushStr(" params"); d3 = pushInts(buf, f.params);
+    d4 = buf.pushStr(" returns");
+    if f.hasReturn { d5 = buf.pushStr(" some"); d6 = pushTypeWith(buf, f.returns, listTokens); } else { d5 = buf.pushStr(" none"); };
+    d7 = buf.pushStr(" sizeparams"); d8 = pushNames(buf, f.sizeParams);
+    d9 = buf.pushStr(" typeparams"); da = pushNames(buf, f.typeParams);
+    db = buf.pushStr(" borrowed"); dc = pushInts(buf, f.borrowed);
+    if size(f.mutBorrowed) + size(f.from) > 0 {
+        dd = buf.pushStr(" mutborrowed"); de = pushInts(buf, f.mutBorrowed);
+        df = buf.pushStr(" from"); dg = pushInts(buf, f.from);
+    };
+    dh = pushNewLine(buf);
+    di = pushFnMeta(buf, &f.meta);
+    i = 0;
+    while i < size(f.locals) [{ affirm i >= 0; affirm i <= size(f.locals); }] ~ {
+        dj = pushLocal(buf, get(f.locals, i), listTokens);
+        i = i + 1;
+    };
+    j = 0;
+    while j < size(f.blocks) [{ affirm j >= 0; affirm j <= size(f.blocks); }] ~ {
+        dk = pushBlock(buf, get(f.blocks, j));
+        j = j + 1;
+    };
+    dl = buf.pushStr("end");
+    return pushNewLine(buf);
+};
+
+fn pushFields(buf: &mut String, fields: &List<Field>, listTokens: Bool) -> Int writes(buf) ~ {
+    d0 = pushInt(buf, size(fields));
+    for f in fields {
+        d1 = pushName(buf, f.name);
+        d2 = pushTypeWith(buf, f.ty, listTokens);
+    };
+    return 0;
+};
+
+fn pushDecl(buf: &mut String, d: &TypeDecl, listTokens: Bool) -> Int writes(buf) ~ {
+    match d {
+        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
+            d0 = buf.pushStr("struct"); d1 = pushName(buf, name); d2 = pushFields(buf, fields, listTokens);
+        },
+        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
+            d0 = buf.pushStr("enum"); d1 = pushName(buf, name); d2 = pushInt(buf, size(variants));
+            for v in variants {
+                d3 = pushName(buf, v.name);
+                d4 = pushFields(buf, v.fields, listTokens);
+            };
+        },
+    };
+    return pushNewLine(buf);
+};
+
+fn pushMeta(buf: &mut String, meta: &ProgramMeta) -> Int writes(buf) ~ {
+    if !meta.checked { return 0; };
+    d0 = buf.pushStr("ownership"); d1 = pushInt(buf, size(meta.owned)); d2 = pushNewLine(buf);
+    for o in &meta.owned {
+        d3 = buf.pushStr("owned"); d4 = pushName(buf, o.owner);
+        for f in &o.facts { d5 = pushName(buf, f); };
+        d6 = pushNewLine(buf);
+    };
+    als = meta.allocators.elements();
+    if size(&als) > 0 {
+        d7 = buf.pushStr("allocators"); d8 = pushInt(buf, size(&als));
+        for an in &als { d9 = pushName(buf, an); };
+        da = pushNewLine(buf);
+    };
+    bfs = meta.bulkFree.elements();
+    if size(&bfs) > 0 {
+        db = buf.pushStr("bulkfree"); dc = pushInt(buf, size(&bfs));
+        for bn in &bfs { dd = pushName(buf, bn); };
+        de = pushNewLine(buf);
+    };
+    return 0;
+};
+
+fn pushProgramVersion(buf: &mut String, p: &Program, header: &String, listTokens: Bool) -> Int writes(buf) ~ {
+    d0 = buf.pushStr(header); d1 = pushNewLine(buf);
+    d2 = pushDefs(buf, &p.defs);
+    i = 0;
+    while i < size(&p.types) [{ affirm i >= 0; affirm i <= size(p.types); }] ~ {
+        d3 = pushDecl(buf, get(&p.types, i), listTokens);
+        i = i + 1;
+    };
+    d4 = pushMeta(buf, &p.meta);
+    j = 0;
+    while j < size(&p.functions) [{ affirm j >= 0; affirm j <= size(p.functions); }] ~ {
+        d5 = pushFunction(buf, "function", get(&p.functions, j), listTokens);
+        j = j + 1;
+    };
+    return pushFunction(buf, "main", &p.entry, listTokens);
+};
+
+fn writeProgramVersion<W: Write>(w: &mut W, p: &Program, header: &String, listTokens: Bool) -> Result<Int, IoError> writes(w) ~ {
+    buf = "";
+    d0 = pushProgramVersion(&mut buf, p, header, listTokens);
+    n = size(&buf.bytes);
+    r = writeAll(w, &buf.bytes);
+    if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
+    return Result::Ok { value: n };
+};
+
+fn writeProgram<W: Write>(w: &mut W, p: &Program) -> Result<Int, IoError> writes(w) ~ {
+    return writeProgramVersion(w, p, "tersus-mir 1", false);
+};
+
+fn writeProgramWithGhosts<W: Write>(w: &mut W, p: &Program) -> Result<Int, IoError> writes(w) ~ {
+    return writeProgramVersion(w, p, "tersus-mir 2", false);
+};
+
+fn writeProgramAsRead<W: Write>(w: &mut W, p: &Program) -> Result<Int, IoError> writes(w) ~ {
+    return writeProgramVersion(w, p, "tersus-mir 1", true);
 };
