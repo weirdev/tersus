@@ -1,6 +1,6 @@
 import std::core::types { Option, Result };
 import data::meta::meta { exportSymbolOfAttrs };
-import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
+import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
 import mir::emit::values { ConstPool, Gen, blockLabel, constructorG, copyWords, dataBase, emit, emptyConstPool, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, newGenWithPool, operandLocalType, operandValue, slot, typeText, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
@@ -146,7 +146,7 @@ fn callWithFree(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, ar
     if isAggregate(returnType) {
         // Only route sret through a scratch temp when an argument could alias `dest`:
         // either `dest` itself is passed as an argument, or `dest`'s address was taken (`localBorrowedIn` / `lentInline`).
-        destAliased = localBorrowedIn(f, dest) || lentInline(f, dest);
+        destAliased = localBorrowedIn(f, dest) || lentInline(cx, f, dest);
         aliasesDest = destAliased && size(args) > 0;
         if !aliasesDest {
             for a in args {
@@ -500,9 +500,11 @@ fn storageText(cx: &Ctx, t: &Type) -> Res ~ {
     return Res { ok: true, text: (r as Result::Ok).value.toString() };
 };
 
-// Whether a parameter is lent and held inline
-fn lentInline(f: &Function, l: Int) -> Bool ~ {
-    return hasInt(f.borrowed, l) || hasInt(f.mutBorrowed, l);
+// Whether a parameter is lent and held inline (including aggregate `self` of `Drop::drop`,
+// which must alias the caller's `%slot` in place so interior mutations like `RefCell::replace`
+// inside `Drop::drop` are observed by subsequent structural field drops).
+fn lentInline(cx: &Ctx, f: &Function, l: Int) -> Bool ~ {
+    return hasInt(f.borrowed, l) || hasInt(f.mutBorrowed, l) || dropSelfInPlace(cx, f, l);
 };
 
 // The declaration of a C function: its parameters and its result are words
@@ -613,6 +615,7 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
     for p in &f.params {
         lt = localTypeOf(f, p);
         if lt.ok {
+            if dropSelfInPlace(cx, f, p) { return 0; };
             if lt.ty is Type::TMutRef { return 0; };
             if (lt.ty is Type::TRef || hasInt(f.borrowed, p)) && isInteriorMutRefType(cx, &lt.ty) { return 0; };
             if lt.ty is Type::TRef || (isAggregate(lt.ty) && !isRegAggregate(cx, lt.ty)) { reads = true; };
@@ -687,7 +690,7 @@ fn emitFunctionWithPool(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, po
         if !lt.ok { return failedInFn(f, "Undeclared local ".thenString(showInt(p))); };
         r = llvmType(lt.ty);
         if r is Result::Err { return failedInFn(f, (r as Result::Err).error); };
-        if lentInline(f, p) { ptexts.push(String::fromStr("ptr")); } else { ptexts.push((r as Result::Ok).value.toString()); };
+        if lentInline(cx, f, p) { ptexts.push(String::fromStr("ptr")); } else { ptexts.push((r as Result::Ok).value.toString()); };
     };
     valueType = "void";
     if f.hasReturn {
@@ -730,6 +733,9 @@ fn emitFunctionWithPool(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, po
         if hasInt(f.mutBorrowed, p) {
             if lt.ok { params.push(ptrParamAttrs(cx, lt.ty, "noalias").concatStr(" ").then(slot(p))); }
             else { params.push("ptr noalias nonnull ".thenString(slot(p))); };
+        } else if dropSelfInPlace(cx, f, p) {
+            if lt.ok { params.push(ptrParamAttrs(cx, lt.ty, "").concatStr(" ").then(slot(p))); }
+            else { params.push("ptr nonnull ".thenString(slot(p))); };
         } else if hasInt(f.borrowed, p) {
             noReadonly = usesRefAddr || (lt.ok && isInteriorMutRefType(cx, &lt.ty));
             extra = if noReadonly { "" } else { "readonly" };
@@ -792,7 +798,7 @@ fn emitFunctionWithPool(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, po
     j = 0;
     while j < size(f.locals) && j < size(localTexts) [{ affirm j >= 0; affirm j <= size(f.locals); affirm j <= size(localTexts); }] ~ {
         d = get(f.locals, j);
-        if !lentInline(f, d.id) && !(directRet && d.id = 0) {
+        if !lentInline(cx, f, d.id) && !(directRet && d.id = 0) {
             lines.push("    ".thenString(slot(d.id)).concatStr(" = alloca ").then(get(localTexts, j)));
         };
         j = j + 1;
@@ -804,7 +810,7 @@ fn emitFunctionWithPool(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, po
         lt = localTypeOf(f, p);
         // (small 1..3-word aggregates arrive by value in registers; larger ones arrive by address)
         if lt.ok {
-            if !lentInline(f, p) {
+            if !lentInline(cx, f, p) {
                 if isRegAggregate(cx, lt.ty) {
                     lines.push("    store ".thenString(regAggregateText(cx, lt.ty)).concatStr(" %p.").then(showInt(p)).concatStr(", ptr ").then(slot(p)));
                 } else if isAggregate(lt.ty) {
