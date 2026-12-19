@@ -1,6 +1,7 @@
+import data::codec::codec { pushIntDigits };
 import compiler::os {
     DirListing, MaybeString, ReadBytes, absPath, baseName, countNewlines, dirName,
-    isDir, isFileAsync, joinPath, listDirectoryAsync, normalizePath, readFileAllAsync,
+    isDir, isFileAsync, joinPath, joinPathStr, listDirectoryAsync, normalizePath, readFileAllAsync,
     readStdinAllAsync, sortStrings
 };
 
@@ -24,16 +25,11 @@ fn captureErr(msg: String) -> CaptureOut ~ {
     return CaptureOut { ok: false, error: msg, request: String::new(), hasStd: false };
 };
 fn quoteWire(s: &String) -> String ~ {
-    let out: List<Byte> = [toByte(34)];
-    for b in &s.bytes {
-        c = toInt(b);
-        if c = 34 || c = 92 {
-            out.push(toByte(92));
-        };
-        out.push(b);
-    };
-    out.push(toByte(34));
-    return String::fromBytes(out);
+    n = size(&s.bytes);
+    cap = if n <= 9223372036854775805 { n + 2 } else { n };
+    out = String { bytes: List::withCapacity(cap) };
+    d = pushQuotedWire(&mut out, s);
+    return out;
 };
 fn pushQuotedWire(out: &mut String, s: &String) -> Int writes(out) ~ {
     out.pushByte(toByte(34));
@@ -100,7 +96,9 @@ async fn collectTersusTree(acc0: TreeAccum, realDir0: String, logicalDir0: Strin
             dPop = stack.pop();
             listing = await listDirectoryAsync(clone(item.realDir));
             if !listing.ok {
-                return TreeAccum { ok: false, error: String::fromStr("could not list directory: ").concat(&item.realDir), ..acc };
+                acc.ok = false;
+                acc.error = "could not list directory: ".concatString(&item.realDir);
+                return acc;
             };
             let tersusFiles: List<String> = [];
             nf = size(&listing.files);
@@ -113,10 +111,14 @@ async fn collectTersusTree(acc0: TreeAccum, realDir0: String, logicalDir0: Strin
                         fp = joinPath(&item.realDir, &f);
                         rd = await readFileAllAsync(clone(fp));
                         if !rd.ok {
-                            return TreeAccum { ok: false, error: String::fromStr("could not read source file: ").concat(&fp), ..acc };
+                            acc.ok = false;
+                            acc.error = "could not read source file: ".concatString(&fp);
+                            return acc;
                         };
                         if !validUtf8(&rd.value) {
-                            return TreeAccum { ok: false, error: String::fromStr("invalid UTF-8 in source file: ").concat(&fp), ..acc };
+                            acc.ok = false;
+                            acc.error = "invalid UTF-8 in source file: ".concatString(&fp);
+                            return acc;
                         };
                         acc.files.insert(joinPath(&item.logicalDir, &f), rd.value);
                     };
@@ -170,7 +172,7 @@ async fn findPackageRoot(startDir: String) -> MaybeString ~ {
     cur = normalizePath(&startDir);
     steps = 0;
     while steps < 32 ~ {
-        marker = joinPath(&cur, String::fromStr("package.tersus"));
+        marker = joinPathStr(&cur, "package.tersus");
         if await isFileAsync(marker) {
             return MaybeString { ok: true, value: cur };
         };
@@ -193,15 +195,22 @@ fn serializeRequest(
     dirs: &HashMap<String, DirNode>,
     files: &HashMap<String, String>
 ) -> CaptureOut ~ {
-    out = String::new();
+    est = 4096 + size(&opts.catalog.bytes);
+    for fi in 0..files.size() {
+        if fi < files.size() {
+            ent = files.entryRef(fi);
+            est = est + size(&(*ent).key.bytes) + size(&(*ent).value.bytes) + 32;
+        };
+    };
+    if est < 0 { est = 0; };
+    out = String { bytes: List::withCapacity(est) };
     out.pushStrView("tersus-elaborate 2\nload package\nprotocols 0\n");
     if opts.noPrelude { out.pushStrView("noPrelude true\n"); } else { out.pushStrView("noPrelude false\n"); };
     out.pushStrView("reserving false\n");
 
     // roots line
     out.pushStrView("roots ");
-    rCnt = String::fromInt(size(&opts.pkgRoots));
-    out.pushStr(&rCnt);
+    dR = pushIntDigits(&mut out, size(&opts.pkgRoots));
     for r in &opts.pkgRoots {
         out.pushByte(toByte(32));
         pushQuotedWire(&mut out, &r.name);
@@ -216,8 +225,7 @@ fn serializeRequest(
     if fromSource { out.pushStrView(" source\n"); } else { out.pushStrView(" file\n"); };
 
     out.pushStrView("canonical ");
-    cCnt = String::fromInt(size(canonKeys));
-    out.pushStr(&cCnt);
+    dC = pushIntDigits(&mut out, size(canonKeys));
     for i in 0..size(canonKeys) {
         if i < size(canonKeys) && i < size(canonVals) {
             ck = get(canonKeys, i);
@@ -231,7 +239,7 @@ fn serializeRequest(
     out.pushByte(toByte(10));
 
     // Sort dir keys for deterministic output
-    let dKeys: List<String> = [];
+    let dKeys: List<String> = List::withCapacity(dirs.size());
     for di in 0..dirs.size() {
         if di < dirs.size() {
             ent = dirs.entryRef(di);
@@ -240,8 +248,7 @@ fn serializeRequest(
     };
     dKeys = sortStrings(dKeys);
     out.pushStrView("dirs ");
-    dCnt = String::fromInt(size(&dKeys));
-    out.pushStr(&dCnt);
+    dD = pushIntDigits(&mut out, size(&dKeys));
     out.pushByte(toByte(10));
     for dk in &dKeys {
         out.pushStrView("dir ");
@@ -250,8 +257,7 @@ fn serializeRequest(
         if dIdx >= 0 && dIdx < dirs.size() {
             node = dirs.valueRefAt(dIdx);
             out.pushByte(toByte(32));
-            sn = String::fromInt(size(&(*node).subdirs));
-            out.pushStr(&sn);
+            dS = pushIntDigits(&mut out, size(&(*node).subdirs));
             for si in 0..size(&(*node).subdirs) {
                 if si < size(&(*node).subdirs) {
                     sv = &get((*node).subdirs, si);
@@ -260,8 +266,7 @@ fn serializeRequest(
                 };
             };
             out.pushByte(toByte(32));
-            fnm = String::fromInt(size(&(*node).files));
-            out.pushStr(&fnm);
+            dF = pushIntDigits(&mut out, size(&(*node).files));
             for fi in 0..size(&(*node).files) {
                 if fi < size(&(*node).files) {
                     fv = &get((*node).files, fi);
@@ -276,7 +281,7 @@ fn serializeRequest(
     };
 
     // Sort file keys for deterministic output
-    let fKeys: List<String> = [];
+    let fKeys: List<String> = List::withCapacity(files.size());
     for fi in 0..files.size() {
         if fi < files.size() {
             ent = files.entryRef(fi);
@@ -285,8 +290,7 @@ fn serializeRequest(
     };
     fKeys = sortStrings(fKeys);
     out.pushStrView("files ");
-    fCnt = String::fromInt(size(&fKeys));
-    out.pushStr(&fCnt);
+    dFc = pushIntDigits(&mut out, size(&fKeys));
     out.pushByte(toByte(10));
     for fk in &fKeys {
         out.pushStrView("file ");
@@ -295,8 +299,7 @@ fn serializeRequest(
         fIdx = files.lookupIndex(fk);
         if fIdx >= 0 && fIdx < files.size() {
             body = files.valueRefAt(fIdx);
-            bl = String::fromInt(size(&(*body).bytes));
-            out.pushStr(&bl);
+            dB = pushIntDigits(&mut out, size(&(*body).bytes));
             out.pushByte(toByte(10));
             out.pushStr(body);
             out.pushByte(toByte(10));
@@ -332,13 +335,12 @@ fn emptyStdSnapshot() -> StdSnapshot ~ {
 };
 fn mirrorStdEntries(acc0: TreeAccum, stdRoot: &String) -> TreeAccum ~ {
     acc = acc0;
-    stdTag = String::fromStr("<std>");
-    tagLen = size(&stdTag.bytes);
+    tagLen = 5;
     nDirs = acc.dirs.size();
     for di in 0..nDirs {
         if di < acc.dirs.size() {
             de = acc.dirs.entryRef(di);
-            if (*de).key = stdTag {
+            if (*de).key.eqStr("<std>") {
                 v = clone((*de).value);
                 acc.dirs.insert(stdRoot.clone(), v);
             } else if (*de).key.startsWith("<std>/") && size(&(*de).key.bytes) >= tagLen {
@@ -428,8 +430,8 @@ async fn captureFileEntryWithStd(opts: CaptureOpts, stdSnap: StdSnapshot, rawEnt
     hasUserStd = false;
     if pkgRoot.ok {
         parentDir0 = dirName(&pkgRoot.value);
-        userStdDir = joinPath(&parentDir0, String::fromStr("std"));
-        userStdMarker = joinPath(&userStdDir, String::fromStr("package.tersus"));
+        userStdDir = joinPathStr(&parentDir0, "std");
+        userStdMarker = joinPathStr(&userStdDir, "package.tersus");
         if userStdDir != stdAbs && (await isFileAsync(userStdMarker)) {
             hasUserStd = true;
         };
@@ -466,7 +468,7 @@ async fn captureFileEntryWithStd(opts: CaptureOpts, stdSnap: StdSnapshot, rawEnt
                 if si >= 0 && si < size(&sibs.dirs) {
                     sd = clone(get(&sibs.dirs, si));
                     sibPath = joinPath(&parentDir, &sd);
-                    sibMarker = joinPath(&sibPath, String::fromStr("package.tersus"));
+                    sibMarker = joinPathStr(&sibPath, "package.tersus");
                     if await isFileAsync(sibMarker) {
                         sibNames.push(clone(sd));
                         if sibPath != pkgRoot.value && (hasUserStd || sibPath != stdAbs) {
