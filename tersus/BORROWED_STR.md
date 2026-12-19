@@ -1,6 +1,6 @@
 # Borrowed `Str`, Userspace Fat Pointers, `'static` Lifetimes, and Trait Conversions (Design)
 
-> **Status: Design (revised after adversarial review).** Follow-up to the stdlib containers optimization series (Phases 1–6a landed on `master`). Replaces the unverified post-validation `cap = 0` copy-on-write literal hack on `List<Byte>` with verified userspace fat-pointer views (`Slice<'a, T>`, `Str<'a>`, `BoxSlice<T>`), a sound 2-state `'static` lifetime system, multi-target trait conversions (`From`/`Into`/`AsRef`), and compact deduplicated `.rodata` string literals.
+> **Status: Landed (Tracks 0–4 complete on `master`).** Follow-up to the stdlib containers optimization series (Phases 1–6a landed on `master`). Replaced the unverified post-validation `cap = 0` copy-on-write literal hack on `List<Byte>` with verified userspace fat-pointer views (`Slice<'a, T>`, `Str<'a>`, `BoxSlice<T>`), a sound 2-state `'static` lifetime system (`&'static T`, `<'a>`, `NoRef` for `&'static`), multi-target trait conversions (`From`/`Into`/`AsRef`), compact deduplicated `.rodata` `StaticBytes` string literals (`"..." : Str<'static>`), and borrowed `HashMap`/`HashSet` lookups (`hashMapLookupStr`, `hashMapContainsStr`, `hashSetContainsStr`). The `cap = 0` COW sentinel (`listMaterialize` and `if l.cap = 0` materialization branches) has been completely deleted from `lib/std/core/storage.tersus`, `lib/mir/opt/`, and `lib/mir/emit/`.
 
 ## Motivation
 
