@@ -33,12 +33,13 @@ import mir::writer::writer { writeProgramWithGhosts };
 import compiler::cliargs { CliArgs, parseCli };
 import compiler::clioutput { eprintLine, eprintStr, failLine, renderAssumptions };
 import compiler::singlefile { runSingleFileCommand };
+import compiler::corpus { runTestCommand };
 import compiler::elf { AuditResult, auditElfPath };
 import compiler::os {
-    DirListing, ExecOut, MaybeString, ReadBytes, Worker, absPath,
+    ExecOut, MaybeString, ReadBytes, Worker, absPath,
     countNewlines, dirName,
     ensureDir, execMemfd, getCwd, getEnvStr, getExePath, isDir, isFile,
-    joinPath, joinPathStr, listDirectory, listPackageDirectory, monotonicMs, readFileAll,
+    joinPath, joinPathStr, listPackageDirectory, monotonicMs, readFileAll,
     removeTree, renamePath, sha256FileStd, sha256String,
     sortStrings, startWorker, trimAscii, trimAsciiStr,
     unlinkPath, writeFileAtomic,
@@ -54,7 +55,7 @@ import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVer
 import compiler::bootstrap::abi { assembleRuntimeCoreIr, combineUnifiedSeed };
 import compiler::bootstrap { StatusOut, Toolchain, buildAndRunIrCaptured, combineUnifiedSeedFiles, materializeExecutable, runtimeImportSource, statusErr, statusOk };
 import compiler::bootstrap::toolchain { initToolchain, profileBuildEnabled };
-import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt, parseNonNegIntStr };
+import compiler::testrunner { TestCase, TestFile, parseNonNegInt };
 
 struct ParsedFull { pub ok: Bool, pub error: String, pub program: FullProgram };
 impl Clone for ParsedFull { };
@@ -3236,169 +3237,6 @@ fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &T
 
     return statusErr("unknown test kind: ".concatString(&c.kind));
 };
-fn collectMatchingFiles(p: &String, listing: &DirListing, out0: List<String>) -> List<String> ~ {
-    out = out0;
-    for f in &listing.files {
-        if f.endsWith(".tests") || f.endsWith(".tersus") {
-            out.push(joinPath(p, f));
-        };
-    };
-    return out;
-};
-
-fn collectTestPaths(inputs: List<String>) -> List<String> ~ {
-    let out: List<String> = [];
-    ni = size(&inputs);
-    ii = 0;
-    while ii < ni ~ {
-        if ii >= 0 && ii < size(&inputs) {
-            p = absPath(get(&inputs, ii));
-            if isFile(&p) {
-                out.push(p);
-            } else if isDir(&p) {
-                listing = listDirectory(&p);
-                if listing.ok {
-                    out = collectMatchingFiles(&p, &listing, out);
-                };
-            };
-        };
-        ii = ii + 1;
-    };
-    return out;
-};
-
-fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: &CliArgs) -> Int ~ {
-    shardIdx = 0;
-    shardTotal = 1;
-    filterSub = String::new();
-    let paths: List<String> = [];
-    n = size(&cli.extraArgs);
-    i = 0;
-    while i < n ~ {
-        if i >= 0 && i < size(&cli.extraArgs) {
-            a = clone(get(&cli.extraArgs, i));
-            if a.eqStr("--shard") && i + 1 < size(&cli.extraArgs) {
-                sp = clone(get(&cli.extraArgs, i + 1));
-                sl = sp.find(toByte(47), 0);
-                if sl > 0 && sl + 1 < size(&sp.bytes) {
-                    s1 = sp.sub(0, sl);
-                    s2 = sp.sub(sl + 1, size(&sp.bytes));
-                    p1 = parseNonNegIntStr(&s1);
-                    p2 = parseNonNegIntStr(&s2);
-                    if p1.ok && p2.ok && p1.value >= 1 && p2.value >= 1 && p1.value <= p2.value {
-                        shardIdx = p1.value - 1;
-                        shardTotal = p2.value;
-                    };
-                };
-                i = i + 2;
-            } else if a.eqStr("--filter") && i + 1 < size(&cli.extraArgs) {
-                filterSub = get(&cli.extraArgs, i + 1).clone();
-                i = i + 2;
-            } else {
-                paths.push(a);
-                i = i + 1;
-            };
-        } else {
-            i = i + 1;
-        };
-    };
-    if size(&paths) = 0 {
-        defTests = joinPathStr(&tc.repoDir, "tests/corpus");
-        paths.push(defTests);
-    };
-    files = collectTestPaths(paths);
-    if size(&files) = 0 {
-        d = eprintLine(String::fromStr("tersus test: no .tests or .tersus files found"));
-        return 1;
-    };
-
-    if shardTotal <= 0 { shardTotal = 1; };
-    stdSnap = buildStdSnapshot(&tc.stdRoot);
-    sc = RefCell::new(ensureStdCache(tc, &tc.e0Path, f0, e0, false));
-    ws = RefCell::new(emptyWorkerCache());
-    passed = 0;
-    failed = 0;
-    globalIdx = 0;
-    tStart = monotonicMs();
-
-    nFiles = size(&files);
-    fi = 0;
-    while fi < nFiles ~ {
-        if fi >= 0 && fi < size(&files) {
-            fpath = clone(get(&files, fi));
-            if fpath.endsWith(".tests") {
-                corp = loadCorpusFile(&fpath);
-                if !corp.ok {
-                    d = failLine("FAIL corpus load: ", &corp.error);
-                    failed = failed + 1;
-                } else {
-                    gStart = monotonicMs();
-                    gPass = 0;
-                    gFail = 0;
-                    nc = size(&corp.cases);
-                    ci = 0;
-                    while ci < nc ~ {
-                        if ci >= 0 && ci < size(&corp.cases) {
-                            inShard = if shardTotal > 0 { (globalIdx % shardTotal) = shardIdx } else { true };
-                            c = &get(corp.cases, ci);
-                            matchesFilter = size(&filterSub.bytes) = 0 || (*c).name.contains(filterSub.asStr());
-                            if inShard && matchesFilter {
-                                res = runOneTestCase(tc, f0, e0, val, c, globalIdx, cli.checked, &stdSnap, &sc, &ws);
-                                if res.ok {
-                                    gPass = gPass + 1;
-                                    passed = passed + 1;
-                                } else {
-                                    gFail = gFail + 1;
-                                    failed = failed + 1;
-                                    "[FAIL] ".print(); (*c).name.print(); ": ".print(); res.error.print(); "\n".print();
-                                };
-                            };
-                            globalIdx = globalIdx + 1;
-                        };
-                        ci = ci + 1;
-                    };
-                    if gPass + gFail > 0 {
-                        elapsed = (monotonicMs() - gStart) / 1000;
-                        "[GROUP] ".print(); fpath.print(); " ".print();
-                        String::fromInt(gPass).print(); " passed, ".print();
-                        String::fromInt(gFail).print(); " failed (".print();
-                        String::fromInt(elapsed).print(); "s)\n".print();
-                    };
-                };
-            } else if fpath.endsWith(".tersus") {
-                inShard = if shardTotal > 0 { (globalIdx % shardTotal) = shardIdx } else { true };
-                matchesFilter = size(&filterSub.bytes) = 0 || fpath.contains(filterSub.asStr());
-                if inShard && matchesFilter {
-                    opts = CaptureOpts { noPrelude: cli.noPrelude, stdRoot: tc.stdRoot.clone(), pkgRoots: clone((*cli).pkgRoots), catalog: String::new() };
-                    ir = compileEntryToIr(tc, f0, e0, val, opts, clone(fpath), false);
-                    if !ir.ok {
-                        failed = failed + 1;
-                        "[FAIL] ".print(); fpath.print(); ": ".print(); ir.error.print(); "\n".print();
-                    } else {
-                        let noArgs: List<String> = [];
-                        ran = buildAndRunIrCaptured(tc, ir.ir, noArgs, String::new(), String::new(), ir.hosted, true);
-                        if !ran.ok || ran.code != 0 {
-                            failed = failed + 1;
-                            "[FAIL] ".print(); fpath.print(); ": ".print(); ran.stderr.print(); "\n".print();
-                        } else {
-                            passed = passed + 1;
-                            "[PASS] ".print(); fpath.print(); "\n".print();
-                        };
-                    };
-                };
-                globalIdx = globalIdx + 1;
-            };
-        };
-        fi = fi + 1;
-    };
-
-    totalSec = (monotonicMs() - tStart) / 1000;
-    "Summary: ".print(); String::fromInt(passed).print(); " passed, ".print();
-    String::fromInt(failed).print(); " failed (".print();
-    String::fromInt(totalSec).print(); "s)\n".print();
-    return if failed = 0 { 0 } else { 1 };
-};
-
 fn compileEntryToIr(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, opts: CaptureOpts, target: String, skipCache: Bool) -> EmitOut ~ {
     cap = if target.eqStr("-") { captureStdinSync(&opts) } else { captureFileEntrySync(&opts, &target) };
     if !cap.ok { return emitErr(cap.error); };
