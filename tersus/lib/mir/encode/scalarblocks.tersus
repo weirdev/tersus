@@ -32,6 +32,10 @@ import mir::encode::contracts {
     RuleState, appendSteps, contractClauses, contractSteps, defineContractClauses, definitionEnvSplit, exprToProof,
     functionContract, functionRequiresContract, rewriteSteps, ruleAssertion
 };
+import mir::encode::lifetimes {
+    LifetimeModel, emptyLifetimeModel, encodeLifetimeValidationClause, initLifetimeModel,
+    isLifetimeValidationClause, lifetimeStepsBeforeTerminator, updateLifetimeAfterCall, updateLifetimeAfterRow
+};
 import mir::encode::literalfacts { placeBlockLiterals };
 import mir::encode::loops {
     CondEntry, LoopEncoding, VariantTestInfo, blockIndexById, compareRel, encodeLoop,
@@ -998,7 +1002,8 @@ struct ScalarContext {
     pub oldLocals: HashMap<Int, Int>,
     pub reassignedLocals: HashMap<Int, Int>,
     pub trackDefined: Bool,
-    pub trackLive: Bool
+    pub trackLive: Bool,
+    pub lifetimes: LifetimeModel
 };
 
 struct BuildCtxResult { pub ok: Bool, pub ctx: ScalarContext };
@@ -1115,6 +1120,12 @@ fn scalarCall(
     fxExtra = fx.extra;
     fxSteps = fx.steps;
     fxState = fx.state;
+    if ctx.lifetimes.enabled {
+        ltCall = updateLifetimeAfterCall(penv, &ctx.lifetimes, caller, row, fxSteps, fxState);
+        if !ltCall.ok { return rejectedBlock(fxExtra, ltCall.state); };
+        fxSteps = ltCall.steps;
+        fxState = ltCall.state;
+    };
     return BlockEncoding { ok: true, extra: fxExtra, value: blockWire(id, appendSteps(accSteps, &fxSteps), blockJump(target)), state: fxState };
 };
 fn boolOperand(value: Bool, state: BuildState) -> RefResult ~ {
@@ -1246,7 +1257,7 @@ fn finishLoopSwitch(
         if local is Option::None { return rejectedBlock(accExtra, accState); };
         if accConds.contains((local as Option::Some).value) {
             cond = accConds.lookup((local as Option::Some).value, CondEntry { relation: 0, leftLocal: 0, rightLocal: 0 });
-            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, cond.relation, localRef(cond.leftLocal), localRef(cond.rightLocal), noVariantTestInfo(), accExtra, accState);
+            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, cond.relation, localRef(cond.leftLocal), localRef(cond.rightLocal), noVariantTestInfo(), accExtra, accState);
             return finishLoopEncoding(headerId, accSteps, loopRes);
         };
         vtest = variantTestIn(block, (local as Option::Some).value);
@@ -1260,18 +1271,18 @@ fn finishLoopSwitch(
             trueRef = boolOperand(true, stObj);
             if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
             vinfo = VariantTestInfo { found: true, object: obj.refVal, familyId: famId, constructorId: varFnId };
-            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, vinfo, accExtra, trueRef.state);
+            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, vinfo, accExtra, trueRef.state);
             return finishLoopEncoding(headerId, accSteps, loopRes);
         };
         if (no as Option::Some).value = spec.body && (yes as Option::Some).value != spec.body {
             falseRef = boolOperand(false, accState);
             if !falseRef.ok { return rejectedBlock(accExtra, falseRef.state); };
-            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, fnInfo, headerId, spec, (no as Option::Some).value, (yes as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), falseRef.refVal, noVariantTestInfo(), accExtra, falseRef.state);
+            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (no as Option::Some).value, (yes as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), falseRef.refVal, noVariantTestInfo(), accExtra, falseRef.state);
             return finishLoopEncoding(headerId, accSteps, loopRes);
         };
         trueRef = boolOperand(true, accState);
         if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
-        loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, noVariantTestInfo(), accExtra, trueRef.state);
+        loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, noVariantTestInfo(), accExtra, trueRef.state);
         return finishLoopEncoding(headerId, accSteps, loopRes);
     };
     if wordIs(row, 1, "const") && wordIs(row, 2, "bool") {
@@ -1280,7 +1291,7 @@ fn finishLoopSwitch(
         if !boolRef.ok { return rejectedBlock(accExtra, boolRef.state); };
         trueRef = boolOperand(true, boolRef.state);
         if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
-        loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, 0, 0, boolRef.refVal, trueRef.refVal, noVariantTestInfo(), accExtra, trueRef.state);
+        loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, 0, 0, boolRef.refVal, trueRef.refVal, noVariantTestInfo(), accExtra, trueRef.state);
         return finishLoopEncoding(headerId, accSteps, loopRes);
     };
     return rejectedBlock(accExtra, accState);
@@ -1301,6 +1312,11 @@ fn finishScalarBlock(
     };
     id = block.id;
     if wordIs(row, 0, "call") { return scalarCall(penv, ctx, fnInfo, termInfo, id, row, endDefined, acc); };
+    if ctx.lifetimes.enabled && (wordIs(row, 0, "switch") || wordIs(row, 0, "goto")) {
+        ltTerm = lifetimeStepsBeforeTerminator(&ctx.lifetimes, id, row, acc.steps, acc.state);
+        if !ltTerm.ok { return rejectedBlock(acc.extra, ltTerm.state); };
+        acc = BlockSteps { ok: acc.ok, extra: acc.extra, steps: ltTerm.steps, state: ltTerm.state, conditions: acc.conditions };
+    };
     if size(row) = 1 && wordIs(row, 0, "return") {
         accExtra = acc.extra;
         accSteps = acc.steps;
@@ -1409,6 +1425,10 @@ fn scalarStatement(
             };
         };
         if !hasClause { return BlockSteps { ok: false, extra: accExtra, steps: accSteps, state: accState, conditions: accConds }; };
+        if ctx.lifetimes.enabled && isLifetimeValidationClause(&penv.baseArena, &accExtra, &clause) {
+            ltRes = encodeLifetimeValidationClause(penv, fnInfo, &ctx.lifetimes, &accExtra, &clause, accSteps, accState);
+            return BlockSteps { ok: ltRes.ok, extra: accExtra, steps: ltRes.steps, state: ltRes.state, conditions: accConds };
+        };
         env = definitionEnvSplit(penv, splitEnvOf(row), &accState);
         if clause is AstValidation::Rewrite {
             rewritten = rewriteSteps(penv, (clause as AstValidation::Rewrite).r, RuleState { ok: accOk, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 });
@@ -1546,6 +1566,10 @@ fn runBlockStatementNoLive(
     startLen = size(&acc.steps);
     stepped = scalarStatement(penv, ctx, fnInfo, row, acc);
     done = afterBlockStatement(penv, ctx, fnInfo, row, stepped);
+    if done.ok && ctx.lifetimes.enabled {
+        ltRow = updateLifetimeAfterRow(penv, &ctx.lifetimes, fnInfo, row, done.steps, done.state);
+        done = BlockSteps { ok: ltRow.ok, extra: done.extra, steps: ltRow.steps, state: ltRow.state, conditions: done.conditions };
+    };
     return tagLineSteps(done, startLen);
 };
 fn runBlockStatement(
@@ -1575,6 +1599,10 @@ fn runBlockStatement(
     withLive = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: st0, conditions: accConds };
     stepped = scalarStatement(penv, ctx, fnInfo, row, withLive);
     done = afterBlockStatement(penv, ctx, fnInfo, row, stepped);
+    if done.ok && ctx.lifetimes.enabled {
+        ltRow = updateLifetimeAfterRow(penv, &ctx.lifetimes, fnInfo, row, done.steps, done.state);
+        done = BlockSteps { ok: ltRow.ok, extra: done.extra, steps: ltRow.steps, state: ltRow.state, conditions: done.conditions };
+    };
     return tagLineSteps(done, startLen);
 };
 fn finishScalarBlockAcc(
@@ -1806,7 +1834,8 @@ fn buildScalarContextFrom(
             oldLocals: emptyOld,
             reassignedLocals: emptyReassigned,
             trackDefined: trackDefined,
-            trackLive: trackLive
+            trackLive: trackLive,
+            lifetimes: emptyLifetimeModel()
         }
     };
 };
@@ -1975,8 +2004,11 @@ fn encodeFunctionWire(
     snaps = entryOldAndReassignedSteps(info, &ctx.reassigned, varState);
     dOld = mem::replace(&mut ctx.oldLocals, snaps.oldLocals);
     dReas = mem::replace(&mut ctx.reassignedLocals, snaps.reassignedLocals);
-    entrySteps = appendSteps(appendSteps(reqSteps, &varSteps), &snaps.steps);
-    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: snaps.state };
+    ltInit = initLifetimeModel(penv, info, snaps.state);
+    if !ltInit.ok { return badFunctionWire(varExtra); };
+    dLtMod = mem::replace(&mut ctx.lifetimes, ltInit.model);
+    entrySteps = appendSteps(appendSteps(appendSteps(reqSteps, &varSteps), &snaps.steps), &ltInit.steps);
+    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: ltInit.state };
     for block in &info.blocks {
         acc = appendScalarBlock(penv, &ctx, info, &varTermInfo, block, acc);
     };

@@ -5,6 +5,7 @@ import data::codec::codec { Token };
 import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicFromStr, mirIntrinsicFromWord, isListMutationIntrinsic, mirIntrinsicIsPassThrough, mirIntrinsicIsCarry, mirIntrinsicIsSlotRead, mirIntrinsicIsReadOut };
 import data::meta::meta { LocalKind, FnKind, mirModelAttr };
 import mir::full::full { FullBlock };
+import mir::pack::proofs { ghostValidationAt };
 import mir::full::tokens { isPackParamAt, isRefAt, isSharedRefAt, refInnerAt, textAt, textStrAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd };
 import mir::instances::names { instanceNameAt };
 import mir::encode::wire { FnInfo, fnTableIndex };
@@ -3497,6 +3498,83 @@ fn ghostPositionAt(row: &List<Token>) -> Pos ~ {
     if line is Option::Some && col is Option::Some { return Pos { has: true, line: (line as Option::Some).value, col: (col as Option::Some).value }; };
     return noPos();
 };
+fn keepReboundOriginRoot(fnInfo: &FnInfo, root: Int) -> Bool ~ {
+    if !intListContains(&fnInfo.params, root) { return false; };
+    if intListContains(&fnInfo.mutBorrowed, root) { return true; };
+    if size(&fnInfo.fromLocals) > 0 { return intListContains(&fnInfo.fromLocals, root); };
+    return intListContains(&fnInfo.borrowed, root);
+};
+fn narrowRebindPlaceList(fnInfo: &FnInfo, ps: &List<Place>) -> List<Place> ~ {
+    let out: List<Place> = [];
+    for p in ps {
+        if keepReboundOriginRoot(fnInfo, p.root) { out.push(clone(p)); };
+    };
+    return out;
+};
+fn narrowRebindLoans(fnInfo: &FnInfo, stIn: MoveState, d: Int) -> MoveState ~ {
+    st = stIn;
+    removedPrimary = false;
+    primaryMut = false;
+    primaryPos = noPos();
+    lIdx = st.loans.lookupIndex(&d);
+    if lIdx >= 0 {
+        ln = clone(*st.loans.valueRefAt(lIdx));
+        if !keepReboundOriginRoot(fnInfo, ln.place.root) {
+            primaryMut = ln.mutable;
+            primaryPos = ln.pos;
+            st.loans.remove(&d);
+            removedPrimary = true;
+        };
+    };
+    eIdx = st.extraLoans.lookupIndex(&d);
+    if eIdx >= 0 {
+        keptE = narrowRebindPlaceList(fnInfo, st.extraLoans.valueRefAt(eIdx));
+        if removedPrimary && size(&keptE) > 0 {
+            st.loans.insert(d, Loan { place: clone(get(&keptE, 0)), mutable: primaryMut, pos: primaryPos });
+            let restE: List<Place> = [];
+            for ri in 1..size(&keptE) { restE.push(clone(get(&keptE, ri))); };
+            if size(&restE) > 0 { st.extraLoans.insert(d, restE); } else { st.extraLoans.remove(&d); };
+        } else if size(&keptE) > 0 {
+            st.extraLoans.insert(d, keptE);
+        } else {
+            st.extraLoans.remove(&d);
+        };
+    };
+    mIdx = st.may.lookupIndex(&d);
+    if mIdx >= 0 {
+        keptM = narrowRebindPlaceList(fnInfo, st.may.valueRefAt(mIdx));
+        if size(&keptM) > 0 { st.may.insert(d, keptM); } else { st.may.remove(&d); };
+    };
+    vIdx = st.views.lookupIndex(&d);
+    if vIdx >= 0 {
+        keptV = narrowRebindPlaceList(fnInfo, st.views.valueRefAt(vIdx));
+        if size(&keptV) > 0 { st.views.insert(d, keptV); } else { st.views.remove(&d); };
+    };
+    exIdx = st.exact.lookupIndex(&d);
+    if exIdx >= 0 {
+        exP = clone(*st.exact.valueRefAt(exIdx));
+        if !keepReboundOriginRoot(fnInfo, exP.root) { st.exact.remove(&d); };
+    };
+    if st.fieldLoans.size() > 0 {
+        let rmKeys: List<String> = [];
+        let updKeys: List<String> = [];
+        let updVals: List<FieldLoanEntry> = [];
+        for entry in st.fieldLoans.entries() {
+            if entry.value.local = d {
+                keptF = narrowRebindPlaceList(fnInfo, &entry.value.places);
+                if size(&keptF) = 0 {
+                    rmKeys.push(clone(entry.key));
+                } else if size(&keptF) != size(&entry.value.places) {
+                    updKeys.push(clone(entry.key));
+                    updVals.push(FieldLoanEntry { local: d, field: clone(entry.value.field), places: keptF });
+                };
+            };
+        };
+        for rk in &rmKeys { st.fieldLoans.remove(rk); };
+        for ui in 0..size(&updKeys) { st.fieldLoans.insert(clone(get(&updKeys, ui)), clone(get(&updVals, ui))); };
+    };
+    return st;
+};
 fn runBlock(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -3524,12 +3602,20 @@ fn runBlock(
     st = st0;
     pos = noPos();
     errs = [];
+    pendingRebindDest = 0 - 1;
     stmtCount = n - 1;
     if stmtCount > 0 {
         for i in 0..stmtCount {
             row = get(&block.lines, i);
             if wordIs(row, 0, "ghost") && wordIs(row, 1, "position") {
                 pos = ghostPositionAt(row);
+            } else if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                payId = ghostValidationAt(row);
+                if payId >= 0 && mp.rebindPayloadTarget.contains(&payId) {
+                    pendingRebindDest = mp.rebindPayloadTarget.lookup(&payId, 0 - 1);
+                } else {
+                    pendingRebindDest = 0 - 1;
+                };
             } else if wordIs(row, 0, "assign") {
                 d = integerAt(row, 1).unwrapOr(0);
                 if collectErrs && cx0.hasDropSelf && d = cx0.dropSelf {
@@ -3543,7 +3629,12 @@ fn runBlock(
                 };
                 st = res.st;
                 errs = appendErrs(errs, &res.errs);
+                if pendingRebindDest >= 0 && d = pendingRebindDest {
+                    st = narrowRebindLoans(fnInfo, st, d);
+                };
+                pendingRebindDest = 0 - 1;
             } else if wordIs(row, 0, "assignref") {
+                pendingRebindDest = 0 - 1;
                 root = integerAt(row, 1).unwrapOr(0);
                 pr = parseRefSteps(row, 2);
                 res = StateErrs { st: st, errs: [] };
@@ -3555,12 +3646,15 @@ fn runBlock(
                 st = res.st;
                 errs = appendErrs(errs, &res.errs);
             } else if wordIs(row, 0, "peek") {
+                pendingRebindDest = 0 - 1;
                 if collectErrs {
                     d = integerAt(row, 1).unwrapOr(0);
                     if cachedMayHoldRef(mp, cache, localTypeRefOr(fnInfo, d, &mp.intTy)) {
                         errs.push(unmodelledLoan(fnInfo, &pos, d));
                     };
                 };
+            } else {
+                pendingRebindDest = 0 - 1;
             };
         };
     };
