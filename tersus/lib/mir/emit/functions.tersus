@@ -1,15 +1,14 @@
 import std::core::types { Option, Result };
 import data::meta::meta { exportSymbolOfAttrs };
-import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, ctorIndex, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
+import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, ctorIndex, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn, typeHasInteriorMut };
 import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, giving, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, withPeekPtrs, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common { blockPosMap, safeSetBool, safeSetInt, stmtReadLocals, termReadLocals };
-import data::codec::codec { ClosureMode, Type, typeNamedKey, pushIntDigits };
-import data::defs::defs { LangItem };
-import data::intrinsics::intrinsics { MirIntrinsic, syscallArity };
+import data::codec::codec { ClosureMode, Type, pushIntDigits };
+import data::intrinsics::intrinsics { MirIntrinsic, syscallArity, isSyncOrInteriorMutIntrinsic };
 import mir::reader::reader { Constant, Operand, Terminator, MirBlock, Function, Program, Statement, Rvalue, TypeDecl, swapRefRoot };
 fn localBorrowedIn(f: &Function, l: Int) -> Bool ~ {
     for b in &f.blocks {
@@ -638,75 +637,8 @@ fn externDeclaration(cx: &Ctx, f: &Function) -> FnOut ~ {
     line = "declare ".concat(&ret).concatStr(" ").then(mangleFnSymbol(&cx.symbolPrefix, &cx.defs, f)).concatStr("(").then(joinWith(", ", ptexts)).concatStr(")");
     p4t0 = noStrings(); p4t0.push(line); return FnOut { ok: true, error: String::new(), lines: p4t0, types: noTypes() };
 };
-fn isInteriorMutDef(cx: &Ctx, name: &String) -> Bool ~ {
-    tid = HashMap::lookup(&cx.typeDefIds, name, 0 - 1);
-    if tid < 0 || tid >= size(&cx.defs) { return false; };
-    d = get(&cx.defs, tid);
-    if d.langItem is Option::Some {
-        if (d.langItem as Option::Some).value = LangItem::RawCell { return true; };
-    };
-    for a in &d.attrs {
-        if a.name.eqStr("localInvariant") { return true; };
-    };
-    return false;
-};
-fn containsInteriorMutGo(cx: &Ctx, t: &Type, seen: &HashSet<String>, depth: Int) -> Bool ~ {
-    if depth > 16 { return true; };
-    if t is Type::TRef { return containsInteriorMutGo(cx, Box::unbox((t as Type::TRef).inner), seen, depth + 1); };
-    if t is Type::TMutRef { return containsInteriorMutGo(cx, Box::unbox((t as Type::TMutRef).inner), seen, depth + 1); };
-    if t is Type::TAddr { return containsInteriorMutGo(cx, Box::unbox((t as Type::TAddr).inner), seen, depth + 1); };
-    if t is Type::TBlock { return containsInteriorMutGo(cx, Box::unbox((t as Type::TBlock).inner), seen, depth + 1); };
-    if t is Type::TUninit { return containsInteriorMutGo(cx, Box::unbox((t as Type::TUninit).inner), seen, depth + 1); };
-    if t is Type::TArray { return containsInteriorMutGo(cx, Box::unbox((t as Type::TArray).elem), seen, depth + 1); };
-    if t is Type::TTuple {
-        for e in &(t as Type::TTuple).elems {
-            if containsInteriorMutGo(cx, e, seen, depth + 1) { return true; };
-        };
-        return false;
-    };
-    if t is Type::TNamed {
-        nm = typeNamedKey(t);
-        base = (t as Type::TNamed).base;
-        if isInteriorMutDef(cx, &nm) || isInteriorMutDef(cx, &base) { return true; };
-        if HashSet::contains(seen, &nm) { return false; };
-        nextSeen = clone(seen);
-        nextSeen.insert(clone(nm));
-        idx = HashMap::lookup(&cx.nameIndex, &nm, 0 - 1);
-        if idx < 0 { idx = HashMap::lookup(&cx.nameIndex, &base, 0 - 1); };
-        if idx >= 0 && idx < size(&cx.types) {
-            td = get(&cx.types, idx);
-            if td is TypeDecl::DStruct {
-                for fld in &(td as TypeDecl::DStruct).fields {
-                    if containsInteriorMutGo(cx, &fld.ty, &nextSeen, depth + 1) { return true; };
-                };
-            } else if td is TypeDecl::DEnum {
-                for vr in &(td as TypeDecl::DEnum).variants {
-                    for fld in &vr.fields {
-                        if containsInteriorMutGo(cx, &fld.ty, &nextSeen, depth + 1) { return true; };
-                    };
-                };
-            };
-        };
-        return false;
-    };
-    return false;
-};
 fn isInteriorMutRefType(cx: &Ctx, t: &Type) -> Bool ~ {
-    if isAllocatorRefType(cx, t) { return true; };
-    let seen: HashSet<String> = HashSet::new();
-    return containsInteriorMutGo(cx, t, &seen, 0);
-};
-fn isAllocatorRefType(cx: &Ctx, t: &Type) -> Bool ~ {
-    inner = clone(t);
-    if inner is Type::TRef || inner is Type::TMutRef { inner = refTargetOf(inner); };
-    if inner is Type::TNamed {
-        nm = typeNamedKey(&inner);
-        base = (inner as Type::TNamed).base;
-        lt = nm.find(toByte(60), 0);
-        stem = if lt >= 0 && lt <= size(nm.bytes) { nm.sub(0, lt) } else { nm.asStr() };
-        return HashSet::contains(&cx.allocators, &nm) || HashSet::contains(&cx.allocators, &base) || hashSetContainsStr(&cx.allocators, &stem);
-    };
-    return false;
+    return typeHasInteriorMut(cx, t);
 };
 fn ptrParamAttrs<'a>(cx: &Ctx, t: &Type, extra: &Str<'a>) -> String ~ {
     target = clone(t);
@@ -770,12 +702,9 @@ fn leafPurity(cx: &Ctx, f: &Function) -> Int ~ {
                     op = (rv as Rvalue::ListOp).op;
                     if op is MirIntrinsic::WriteByte || op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteError || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::ReadByte || op is MirIntrinsic::ArgCount || op is MirIntrinsic::ArgByte || op is MirIntrinsic::PathByte || op is MirIntrinsic::FileLoad || op is MirIntrinsic::FileByte || op is MirIntrinsic::StoreByte || op is MirIntrinsic::FileStore || op is MirIntrinsic::FileLoadBytes || op is MirIntrinsic::FileCopyBytes || op is MirIntrinsic::FileWriteBytes
                         || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree || op is MirIntrinsic::AddrCopy
-                        || syscallArity(op) > 0 || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawStoreByte
+                        || syscallArity(op) > 0
                         || op is MirIntrinsic::SetMut || op is MirIntrinsic::Replace
-                        || op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32
-                        || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64
-                        || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint
-                        || op is MirIntrinsic::SwapRef || op is MirIntrinsic::ThreadSpawn || op is MirIntrinsic::ThreadJoin || op is MirIntrinsic::SpawnTask || op is MirIntrinsic::JoinTask || op is MirIntrinsic::RefAddr || op is MirIntrinsic::CellBorrow || op is MirIntrinsic::CellBorrowMut || op is MirIntrinsic::CellReplace {
+                        || (isSyncOrInteriorMutIntrinsic(op) && !(op is MirIntrinsic::RawLoadInt) && !(op is MirIntrinsic::RawLoadByte) && !(op is MirIntrinsic::AddrToInt) && !(op is MirIntrinsic::AddrFromInt) && !(op is MirIntrinsic::CellNew) && !(op is MirIntrinsic::CellIntoInner)) {
                         return 0;
                     };
                     if op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::RuntimeState || op is MirIntrinsic::RawLoadInt || op is MirIntrinsic::RawLoadByte { reads = true; };

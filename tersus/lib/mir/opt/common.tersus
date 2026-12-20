@@ -1,5 +1,6 @@
 import data::codec::codec { Type };
-import data::intrinsics::intrinsics { MirIntrinsic, isPureBinOp, isPureIntrinsic, isClonePureIntrinsic };
+import data::intrinsics::intrinsics { MirIntrinsic, isPureBinOp, isPureIntrinsic, isClonePureIntrinsic, isSyncOrInteriorMutIntrinsic };
+import data::defs::defs { DefEntry, LangItem, defTypeIndexMap };
 import data::meta::meta { FnKind };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
@@ -153,37 +154,25 @@ fn isDropPureIntrinsic(op: MirIntrinsic) -> Bool [{ }] [{ }] {
         || op is MirIntrinsic::AddrDropRange
         || op is MirIntrinsic::UninitDiscard;
 };
-fn isRawAddrOrSyncIntrinsic(op: MirIntrinsic) -> Bool [{ }] [{ }] {
-    return op is MirIntrinsic::AddrToInt
-        || op is MirIntrinsic::AddrFromInt
-        || op is MirIntrinsic::RefAddr
-        || op is MirIntrinsic::CellBorrow
-        || op is MirIntrinsic::CellBorrowMut
-        || op is MirIntrinsic::CellReplace
-        || op is MirIntrinsic::AtomicLoad32
-        || op is MirIntrinsic::AtomicStore32
-        || op is MirIntrinsic::AtomicRmw32
-        || op is MirIntrinsic::AtomicCmpXchg32
-        || op is MirIntrinsic::AtomicLoad64
-        || op is MirIntrinsic::AtomicStore64
-        || op is MirIntrinsic::AtomicRmw64
-        || op is MirIntrinsic::AtomicCmpXchg64
-        || op is MirIntrinsic::AtomicFence
-        || op is MirIntrinsic::ThreadSpawn
-        || op is MirIntrinsic::ThreadJoin;
+fn isRawAddrOrSyncForOpt(op: MirIntrinsic) -> Bool [{ }] [{ }] {
+    return isSyncOrInteriorMutIntrinsic(op)
+        && !(op is MirIntrinsic::RawLoadInt)
+        && !(op is MirIntrinsic::RawStoreInt)
+        && !(op is MirIntrinsic::RawLoadByte)
+        && !(op is MirIntrinsic::RawStoreByte);
 };
 fn fnUsesRawAddrOrSync(f: &Function) -> Bool ~ {
     for b in &f.blocks {
         for st in &b.stmts {
             if st is Statement::Assign {
                 a = st as Statement::Assign;
-                if a.rv is Rvalue::ListOp && isRawAddrOrSyncIntrinsic((a.rv as Rvalue::ListOp).op) { return true; };
+                if a.rv is Rvalue::ListOp && isRawAddrOrSyncForOpt((a.rv as Rvalue::ListOp).op) { return true; };
             } else if st is Statement::Peek {
                 pk = st as Statement::Peek;
-                if pk.rv is Rvalue::ListOp && isRawAddrOrSyncIntrinsic((pk.rv as Rvalue::ListOp).op) { return true; };
+                if pk.rv is Rvalue::ListOp && isRawAddrOrSyncForOpt((pk.rv as Rvalue::ListOp).op) { return true; };
             } else if st is Statement::AssignRef {
                 ar = st as Statement::AssignRef;
-                if ar.rv is Rvalue::ListOp && isRawAddrOrSyncIntrinsic((ar.rv as Rvalue::ListOp).op) { return true; };
+                if ar.rv is Rvalue::ListOp && isRawAddrOrSyncForOpt((ar.rv as Rvalue::ListOp).op) { return true; };
             };
         };
     };
@@ -291,10 +280,41 @@ fn fnStepDropPure(p: &Program, own: &OwnIndex, pureDrop: &List<Bool>, fnDropPure
     };
     return true;
 };
+fn isInteriorMutDefEntry(defs: &List<DefEntry>, tid: Int) -> Bool [{ }] [{ }] {
+    if tid < 0 || tid >= size(defs) { return false; };
+    d = &get(*defs, tid);
+    if (*d).langItem is Option::Some {
+        if ((*d).langItem as Option::Some).value = LangItem::RawCell { return true; };
+    };
+    for a in &(*d).attrs {
+        if a.name.eqStr("localInvariant") { return true; };
+    };
+    return false;
+};
 fn computePureDrops(p: &Program, own: &OwnIndex) -> List<Bool> ~ {
     nt = size(p.types);
     nf = size(p.functions);
     pureDrop = makeBools(nt, true);
+    typeDefIds = defTypeIndexMap(&p.defs);
+    for di in 0..nt [{ affirm size(pureDrop) = nt; }] {
+        td = &get(p.types, di);
+        tid = typeDeclDefId(td);
+        impure = isInteriorMutDefEntry(&p.defs, tid);
+        if !impure {
+            nm = declName(td);
+            tid2 = HashMap::lookup(&typeDefIds, &nm, 0 - 1);
+            if isInteriorMutDefEntry(&p.defs, tid2) { impure = true; };
+            if !impure {
+                lt = nm.find(toByte(60), 0);
+                if lt >= 0 && lt <= size(&nm.bytes) {
+                    stem = nm.sub(0, lt);
+                    tid3 = hashMapLookupStr(&typeDefIds, &stem, 0 - 1);
+                    if isInteriorMutDefEntry(&p.defs, tid3) { impure = true; };
+                };
+            };
+        };
+        if impure { pureDrop.set(di, false); };
+    };
     for i in 0..nf [{ affirm size(pureDrop) = nt; }] {
         f = &get(p.functions, i);
         if fnUsesRawAddrOrSync(f) {
@@ -312,7 +332,7 @@ fn computePureDrops(p: &Program, own: &OwnIndex) -> List<Bool> ~ {
     for i in 0..nf { fnDropPure.push(fnLocallyDropPure(p, own, &get(p.functions, i))); };
     changed = true;
     round = 0;
-    while changed && round < 32 [{ affirm round >= 0; affirm size(pureDrop) = nt; affirm size(fnDropPure) = nf; }] ~ {
+    while changed && round < nt + nf [{ affirm round >= 0; affirm size(pureDrop) = nt; affirm size(fnDropPure) = nf; }] ~ {
         changed = false;
         for i in 0..nf [{ affirm size(pureDrop) = nt; affirm size(fnDropPure) = nf; }] {
             if get(&fnDropPure, i) {
