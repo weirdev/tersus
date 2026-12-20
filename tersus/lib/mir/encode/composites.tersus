@@ -7,7 +7,7 @@ import data::meta::meta { LocalKind };
 import data::validator::validator { ExecutionEnd, ExecutionStep, ValidatorBuiltin, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock, FullProgram };
 import mir::full::records { EnvEntry, entryAt };
-import mir::full::tokens { argEnd, integerAt, intToken, isPackParamAt, numberAt, operandEnd, paramEnd, quotedAt, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
+import mir::full::tokens { argEnd, integerAt, intToken, isPackParamAt, isRefTag, isSharedRefAt, numberAt, operandEnd, paramEnd, quotedAt, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
 import mir::instances::names { instanceNameAt };
 import mir::encode::calls { indexInstances };
 import mir::encode::checks { localTypeOf };
@@ -82,10 +82,9 @@ fn wordTypeRange(ty: &List<Token>) -> WordRange ~ {
     return WordRange { isWord: false, low: 0, high: 0 };
 };
 fn proofPackElement(storage: &StorageInfo, ty: &List<Token>) -> Bool ~ {
-    if wordIs(ty, 0, "array") && wordIs(ty, 1, "param") {
-        pe = paramEnd(ty, 1);
-        if pe > 1 && wordIs(ty, pe, "any") && size(ty) = pe + 1 {
-            return size(storage.listName.bytes) = 0 && isPackParamAt(ty, 1);
+    if size(storage.listName.bytes) = 0 && wordIs(ty, 0, "named") && textStrAt(ty, 1).same("$packlist") && numberAt(ty, 2) = 1 && wordIs(ty, 3, "type") {
+        if wordIs(ty, 4, "param") && paramEnd(ty, 4) = size(ty) {
+            return isPackParamAt(ty, 4);
         };
     };
     le = listElement(storage, ty);
@@ -421,8 +420,8 @@ fn typeFacts(
     if asize.kind = 1 {
         return sizedSteps(local, asize.constSize, acc);
     };
-    if wordIs(ty, 0, "ref") {
-        inner = sliceTokens(ty, 1, size(ty));
+    if isSharedRefAt(ty, 0) {
+        inner = unwrapRefTokens(ty);
         return typeFacts(penv, fnInfo, local, &inner, acc);
     };
     if acc.state.physical && wordIs(ty, 0, "named") {
@@ -743,22 +742,20 @@ fn encodeSequenceListOp(
         acc.steps.push(assignStep(dest, src.refVal)); p4t = mem::replace(&mut acc.steps, []); steps = p4t;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: src.state });
     };
-    if op.eqStr("newArray") || op.eqStr("newBoxed") {
+    if op.eqStr("newArray") {
         if argc != 2 { return badComposite(acc.extra, acc.state); };
         mid = operandEnd(row, 5);
         end = operandEnd(row, mid);
         if end != size(row) || !validOperand(row, 5, mid) || !validOperand(row, mid, end) { return badComposite(acc.extra, acc.state); };
-        if op.eqStr("newArray") {
-            lt = localTypeOf(fnInfo, dest);
-            if lt is Option::None { return badComposite(acc.extra, acc.state); };
-            ltTy = (lt as Option::Some).value;
-            asize = arraySizeInfo(&ltTy);
-            if asize.kind = 2 {
-                found = findSizeParamLocal(fnInfo, &asize.paramName);
-                if !found.found || mid - 5 != 2 || !wordIs(row, 5, "copy") { return badComposite(acc.extra, acc.state); };
-                lenLocal = integerAt(row, 6);
-                if lenLocal is Option::None || (lenLocal as Option::Some).value != found.local { return badComposite(acc.extra, acc.state); };
-            };
+        lt = localTypeOf(fnInfo, dest);
+        if lt is Option::None { return badComposite(acc.extra, acc.state); };
+        ltTy = (lt as Option::Some).value;
+        asize = arraySizeInfo(&ltTy);
+        if asize.kind = 2 {
+            found = findSizeParamLocal(fnInfo, &asize.paramName);
+            if !found.found || mid - 5 != 2 || !wordIs(row, 5, "copy") { return badComposite(acc.extra, acc.state); };
+            lenLocal = integerAt(row, 6);
+            if lenLocal is Option::None || (lenLocal as Option::Some).value != found.local { return badComposite(acc.extra, acc.state); };
         };
         lenRef = operandAt(row, 5, mid, acc.state);
         if !lenRef.ok { return badComposite(acc.extra, lenRef.state); };
@@ -768,17 +765,6 @@ fn encodeSequenceListOp(
         if !res.ok { return badComposite(acc.extra, res.state); };
         steps = appendSteps(acc.steps, &res.steps);
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: res.state });
-    };
-    if op.eqStr("newEmptyBoxed") {
-        if argc != 0 || size(row) != 5 { return badComposite(acc.extra, acc.state); };
-        zero = literalInt(0, acc.state);
-        if !zero.ok { return badComposite(acc.extra, zero.state); };
-        alloc = freshLocal(zero.state);
-        sizeLocal = alloc.id;
-        acc.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::ArrayLit, [])); p4t12 = mem::replace(&mut acc.steps, []); steps = p4t12;
-        steps.push(applyBuiltinStep(sizeLocal, ValidatorBuiltin::Size, [localRef(dest)]));
-        steps.push(assumeStep(0, localRef(sizeLocal), termRef(zero.id)));
-        return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: alloc.state });
     };
     if op.eqStr("set") {
         if argc != 3 { return badComposite(acc.extra, acc.state); };
@@ -1281,7 +1267,9 @@ fn supportedValueType(storage: &StorageInfo, table: &TypeTable, startTy: &List<T
             if size(&t) != 1 { return false; };
         } else {
             tag = textStrAt(&t, 0);
-            if tag.same("addr") || tag.same("block") || tag.same("blockr") || tag.same("uninit") || tag.same("ref") || tag.same("mutref") {
+            if isRefTag(&tag) {
+                work.push(unwrapRefTokens(&t));
+            } else if tag.same("addr") || tag.same("block") || tag.same("blockr") || tag.same("uninit") {
                 work.push(sliceTokens(&t, 1, size(&t)));
             } else if tag.same("array") {
                 end = typeEnd(&t, 1);
@@ -1299,7 +1287,7 @@ fn supportedValueType(storage: &StorageInfo, table: &TypeTable, startTy: &List<T
                         e = typeEnd(&t, p);
                         if e <= p { return false; };
                         argTy = sliceTokens(&t, p, e);
-                        if wordIs(&argTy, 0, "ref") { argTy = sliceTokens(&argTy, 1, size(&argTy)); };
+                        if isSharedRefAt(&argTy, 0) { argTy = unwrapRefTokens(&argTy); };
                         work.push(argTy);
                         p = e;
                     };

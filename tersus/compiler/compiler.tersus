@@ -15,7 +15,7 @@ import std::process { Output, id };
 import std::async::process { AsyncCommand };
 import data::codec::codec { Token, isRegionParamName, regionParamBase, pushIntDigits };
 import data::defs::defs { logicalModulePath };
-import data::meta::meta { FnKind };
+import data::meta::meta { FnKind, mirModelAttr };
 import data::pathnames { importableModulePath };
 import data::prof::prof { profAllocIsEnabled };
 import data::reader::reader { tokenizeMirStr };
@@ -45,7 +45,7 @@ import compiler::os {
 };
 import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, quoteWire };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
-import compiler::receipt { LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, programHasPackClosure };
+import compiler::receipt { LangItemRow, LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, extractLangItems, programHasPackClosure };
 import compiler::stddeps { StdModIndex, addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimListStr };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
 import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
@@ -360,7 +360,7 @@ fn finishWorkersCount(nUnits: Int) -> Int ~ {
     return workers;
 };
 
-// Zero-copy typed synchronous call into emitter (E1) via @tersus_e0_direct_entry (mode = 10).
+// Zero-copy typed synchronous call into emitter (E1) via @__tersus_unit_e0_direct (mode = 10).
 // Runs directly on caller's thread with zero serialization, zero thread spawn, and zero futexes.
 fn callE0Direct(req: E0DirectReq) -> E0DirectResp ~ {
     op = req.op;
@@ -678,7 +678,7 @@ struct CachedStdUnit {
     pub mirText: String,
     pub mirLines: Int,
     pub checked: Bool,
-    pub protocols: List<FullRecord>,
+    pub langItems: List<LangItemRow>,
     pub hasProg: Bool,
     pub program: FullProgram
 };
@@ -735,7 +735,7 @@ fn getStdUnitLoadInfo(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> St
     return StdUnitLoadInfo { valid: true, loaded: false, mirPath: joinPath(&mirSubDir, &mirFile) };
 };
 
-fn storeLoadedStdUnit(sc: &RefCell<StdLibCache>, idx: Int, mirText: String, mirLines: Int, checked: Bool, protocols: List<FullRecord>, needProg: Bool, prog: FullProgram) -> Bool ~ {
+fn storeLoadedStdUnit(sc: &RefCell<StdLibCache>, idx: Int, mirText: String, mirLines: Int, checked: Bool, langItems: List<LangItemRow>, needProg: Bool, prog: FullProgram) -> Bool ~ {
     g = sc.borrowMut();
     s = g.getMut();
     if idx < 0 || idx >= size(&(*s).units) { return false; };
@@ -756,7 +756,7 @@ fn storeLoadedStdUnit(sc: &RefCell<StdLibCache>, idx: Int, mirText: String, mirL
         mirText: mirText,
         mirLines: mirLines,
         checked: checked,
-        protocols: protocols,
+        langItems: langItems,
         hasProg: keep,
         program: if keep { prog } else { noFull() }
     });
@@ -773,8 +773,8 @@ fn ensureStdUnitLoaded(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> B
     if !fp.ok { return false; };
     lc = countNewlines(&rd.value);
     checked = fp.program.checked;
-    protocols = clone(fp.program.protocols);
-    return storeLoadedStdUnit(sc, idx, rd.value, lc, checked, protocols, needProg, fp.program);
+    langItems = extractLangItems(&fp.program.defs);
+    return storeLoadedStdUnit(sc, idx, rd.value, lc, checked, langItems, needProg, fp.program);
 };
 fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: String, manText: &String) -> StdLibCache ~ {
     modIndex = emptyStdModIndex();
@@ -815,7 +815,7 @@ fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: 
                 mirText: String::new(),
                 mirLines: 0,
                 checked: false,
-                protocols: [],
+                langItems: [],
                 hasProg: false,
                 program: noFull()
             });
@@ -936,7 +936,7 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
             byMod.insert(u.sub.clone(), size(&units));
             keep = keepProg || u.sub.eqStr("core");
             checked = fp.program.checked;
-            protocols = clone(fp.program.protocols);
+            langItems = extractLangItems(&fp.program.defs);
             units.push(CachedStdUnit {
                 modu: u.sub.clone(),
                 key: key,
@@ -947,7 +947,7 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
                 mirText: finMir.clone(),
                 mirLines: countNewlines(finMir),
                 checked: checked,
-                protocols: protocols,
+                langItems: langItems,
                 hasProg: keep,
                 program: if keep { fp.program } else { noFull() }
             });
@@ -1217,13 +1217,13 @@ fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<Str
                 dScan = collectProgramStdModsCell(sc, &fp.program, &mut trimmedStd);
             };
             uChecked = fp.program.checked;
-            uProtocols = clone(fp.program.protocols);
+            uLangItems = extractLangItems(&fp.program.defs);
             if hasCompilerStd && (*u).pkg.eqStr("std") && (*u).hasSub && (*u).sub.eqStr("core") {
                 hasCore = true;
                 coreProg = fp.program;
                 coreMir = (*finMir).clone();
             };
-            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, protocols: uProtocols };
+            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, langItems: uLangItems };
             if hasCompilerStd && (*u).pkg.eqStr("std") {
                 if (*u).hasSub { returnedStd.insert((*u).sub.clone()); };
                 libUnits.push(lu);
@@ -1286,12 +1286,12 @@ fn parseFinishedUnitsDirect(parsedUnits: &List<ElaboratedUnit>, finProgsIn: List
                 dScan = collectProgramStdModsCell(sc, &fp, &mut trimmedStd);
             };
             uChecked = fp.checked;
-            uProtocols = clone(fp.protocols);
+            uLangItems = extractLangItems(&fp.defs);
             if hasCompilerStd && (*u).pkg.eqStr("std") && (*u).hasSub && (*u).sub.eqStr("core") {
                 hasCore = true;
                 coreProg = clone(fp);
             };
-            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, protocols: uProtocols };
+            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, langItems: uLangItems };
             if hasCompilerStd && (*u).pkg.eqStr("std") {
                 if (*u).hasSub { returnedStd.insert((*u).sub.clone()); };
                 libUnits.push(lu);
@@ -1645,7 +1645,7 @@ fn mergeCachedStdUnitsSync(
                 coreProg = clone(su.program);
                 coreMir = su.mirText.clone();
             };
-            cachedLibUnits.push(LinkUnit { pkg: String::fromStr("std"), hasSub: true, sub: su.modu.clone(), checked: su.checked, protocols: clone(su.protocols) });
+            cachedLibUnits.push(LinkUnit { pkg: String::fromStr("std"), hasSub: true, sub: su.modu.clone(), checked: su.checked, langItems: clone(su.langItems) });
             if useDirect {
                 cachedLibProgs.push(clone(su.program));
                 cachedLibMirs.push(String::new());
@@ -2445,8 +2445,19 @@ fn extractDataRowsFromMirText(text: &String) -> List<List<Token>> ~ {
     };
     return out;
 };
-fn filterBridgeFrames(framesIn: List<EncodedFrame>, hasCore: Bool) -> List<EncodedFrame> ~ {
-    if !hasCore { return framesIn; };
+fn collectPhysicalBridges(fns: &List<FullFunction>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for f in fns {
+        mtag = mirModelAttr(&f.meta.attrs);
+        if mtag.eqStr("physicalBridge") || mtag.eqStr("sliceFromSeq") {
+            fnm = textAt(&f.header, 1);
+            out.insert(fnm);
+        };
+    };
+    return out;
+};
+fn filterBridgeFrames(framesIn: List<EncodedFrame>, physBridges: &HashSet<String>) -> List<EncodedFrame> ~ {
+    if physBridges.size() = 0 { return framesIn; };
     frames = framesIn;
     let out: List<EncodedFrame> = [];
     nf = size(&frames);
@@ -2455,8 +2466,8 @@ fn filterBridgeFrames(framesIn: List<EncodedFrame>, hasCore: Bool) -> List<Encod
             fr = &get(frames, i);
             fname = &(*fr).name;
             ltAt = fname.find(toByte(60), 0);
-            fbase = (*fname).sub(0, ltAt);
-            skipBridge = fbase.same("std$core$storage$listAsSlice") || fbase.same("std$core$storage$listSubSlice");
+            fbase = if ltAt >= 0 { (*fname).sub(0, ltAt).toString() } else { (*fname).clone() };
+            skipBridge = physBridges.contains(&fbase);
             if !skipBridge { out.push(takeEncodedFrame(&mut frames, i)); };
         };
     };
@@ -2482,11 +2493,13 @@ fn directEntriesToFrames(entries: List<E0EncodedEntry>) -> List<EncodedFrame> ~ 
 
 fn validateLinkedProgram(e0: &Worker, valPath: &String, valHash16: &String, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofOut ~ {
     prof = profEnabled();
+    let physBridges: HashSet<String> = HashSet::new();
 
     tPhys = monotonicMs();
     if linked.hasCore {
         corePrep = extractModelStorage(linked.coreProg.clone());
         if !corePrep.ok { return ProofOut { ok: false, error: corePrep.error }; };
+        physBridges = collectPhysicalBridges(&corePrep.view.functions);
         sMirRes = captureFullMir(&corePrep.view);
         if !sMirRes.ok { return ProofOut { ok: false, error: sMirRes.error }; };
         physSha = sha256String(&sMirRes.value);
@@ -2578,7 +2591,7 @@ fn validateLinkedProgram(e0: &Worker, valPath: &String, valHash16: &String, cach
             rawFrames = batch.frames;
         };
         tRun = monotonicMs();
-        framesToCheck = filterBridgeFrames(rawFrames, linked.hasCore);
+        framesToCheck = filterBridgeFrames(rawFrames, &physBridges);
         vCheck = runValidatorFrames(valPath, valHash16, cacheDir, framesToCheck, skipCache, e0, prep.mono, &viewMirRes.value);
         dpRun = profLog(prof, "val_run", tRun);
         if !vCheck.ok { return ProofOut { ok: false, error: vCheck.error }; };
@@ -2635,7 +2648,6 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
     subProg = noFull();
     subProg.defs = clone(prog.defs);
     subProg.types = clone(prog.types);
-    subProg.protocols = clone(prog.protocols);
     subProg.ownership = clone(prog.ownership);
     subProg.checked = prog.checked;
     subProg.arena = clone(prog.arena);

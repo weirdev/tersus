@@ -143,11 +143,71 @@ fn emptyTrailer() -> List<List<Token>> ~ {
     out.push(zeroRow(String::fromStr("assumes")));
     return out;
 };
+fn variantOwnerBase(vname: &String) -> String ~ {
+    bn = baseNameOf(vname);
+    n = size(&bn.bytes);
+    i = n - 2;
+    while i >= 0 [{ affirm i <= n - 2; affirm n = size(bn.bytes); }] shrinks i + 1 {
+        if toInt(get(&bn.bytes, i)) = 58 && toInt(get(&bn.bytes, i + 1)) = 58 {
+            return bn.slice(0, i);
+        };
+        i = i - 1;
+    };
+    return bn;
+};
+fn collectTypeBasesInTokens(ts: &List<Token>, keepTypes: &mut HashSet<String>, typeWork: &mut List<String>) -> Int ~ {
+    n = size(ts);
+    for j in 0..n {
+        if j + 1 < n && quotedAt(ts, j + 1) {
+            if wordIs(ts, j, "named") {
+                nm = textAt(ts, j + 1);
+                bn = baseNameOf(&nm);
+                if size(&bn.bytes) > 0 && keepTypes.insert(clone(bn)) {
+                    typeWork.push(bn);
+                };
+            } else if wordIs(ts, j, "variant") {
+                vm = textAt(ts, j + 1);
+                bn = variantOwnerBase(&vm);
+                if size(&bn.bytes) > 0 && keepTypes.insert(clone(bn)) {
+                    typeWork.push(bn);
+                };
+            };
+        };
+    };
+    return 0;
+};
+struct RecordBaseIndex {
+    pub head: HashMap<String, Int>,
+    pub next: List<Int>
+};
+fn buildRecordBaseIndex(recs: &List<FullRecord>) -> RecordBaseIndex ~ {
+    n = size(recs);
+    let head: HashMap<String, Int> = HashMap::withCapacity(n);
+    let next: List<Int> = List::withCapacity(n);
+    for i in 0..n {
+        if i < size(recs) {
+            r = &get(recs, i);
+            bn = baseNameView(&(*r).name).toString();
+            hIdx = head.lookupIndex(&bn);
+            prev = if hIdx >= 0 { *head.valueRefAt(hIdx) } else { 0 - 1 };
+            next.push(prev);
+            head.insert(bn, i);
+        };
+    };
+    return RecordBaseIndex { head: head, next: next };
+};
 fn extractModelStorage(core: FullProgram) -> PrepResult ~ {
     let modelTypes: HashSet<String> = HashSet::new();
+    let keepTypes: HashSet<String> = HashSet::new();
+    let typeWork: List<String> = [];
     for de in &core.defs {
         m = mirModelAttr(&de.attrs);
-        if m.eqStr("sequence") || m.eqStr("box") || m.eqStr("slice") { modelTypes.insert(clone(de.canonicalName)); };
+        if m.eqStr("sequence") || m.eqStr("box") || m.eqStr("slice") {
+            modelTypes.insert(clone(de.canonicalName));
+            if keepTypes.insert(clone(de.canonicalName)) {
+                typeWork.push(clone(de.canonicalName));
+            };
+        };
     };
     let keepFns: HashSet<String> = HashSet::new();
     for rec in &core.ownership {
@@ -168,7 +228,7 @@ fn extractModelStorage(core: FullProgram) -> PrepResult ~ {
         f = get(&core.functions, i);
         fnm = textAt(&f.header, 1);
         byName.insert(clone(fnm), i);
-        if hasMirModelAttr(&f.meta.attrs) || keepFns.contains(&fnm) || fnm.eqStr("std$core$storage$listAsSlice") || fnm.eqStr("std$core$storage$listSubSlice") {
+        if hasMirModelAttr(&f.meta.attrs) || keepFns.contains(&fnm) {
             keepFns.insert(clone(fnm));
             work.push(fnm);
         };
@@ -194,22 +254,53 @@ fn extractModelStorage(core: FullProgram) -> PrepResult ~ {
     let keptFns: List<FullFunction> = [];
     for f in &core.functions {
         fnm = textStrAt(&f.header, 1);
-        if hashSetContainsStr(&keepFns, &fnm) { keptFns.push(clone(f)); };
+        if hashSetContainsStr(&keepFns, &fnm) {
+            d0 = collectTypeBasesInTokens(&f.header, &mut keepTypes, &mut typeWork);
+            for l in &f.locals { d1 = collectTypeBasesInTokens(&l.tokens, &mut keepTypes, &mut typeWork); };
+            for b in &f.blocks {
+                for row in &b.lines { d2 = collectTypeBasesInTokens(row, &mut keepTypes, &mut typeWork); };
+            };
+            keptFns.push(clone(f));
+        };
+    };
+    typesByBase = buildRecordBaseIndex(&core.types);
+    genericsByBase = buildRecordBaseIndex(&core.generics);
+    while size(&typeWork) > 0 [{ }] ~ {
+        curBase = clone(get(&typeWork, size(&typeWork) - 1));
+        typeWork.pop();
+        ti = typesByBase.head.lookupIndex(&curBase);
+        if ti >= 0 {
+            ri = *typesByBase.head.valueRefAt(ti);
+            while ri >= 0 && ri < size(&core.types) [{ }] ~ {
+                r = &get(core.types, ri);
+                d3 = collectTypeBasesInTokens(&(*r).tokens, &mut keepTypes, &mut typeWork);
+                ri = if ri < size(&typesByBase.next) { get(&typesByBase.next, ri) } else { 0 - 1 };
+            };
+        };
+        gi = genericsByBase.head.lookupIndex(&curBase);
+        if gi >= 0 {
+            ri = *genericsByBase.head.valueRefAt(gi);
+            while ri >= 0 && ri < size(&core.generics) [{ }] ~ {
+                r = &get(core.generics, ri);
+                d4 = collectTypeBasesInTokens(&(*r).tokens, &mut keepTypes, &mut typeWork);
+                ri = if ri < size(&genericsByBase.next) { get(&genericsByBase.next, ri) } else { 0 - 1 };
+            };
+        };
     };
     let keptTypes: List<FullRecord> = [];
     for r in &core.types {
         bn = baseNameView(&r.name);
-        if hashSetContainsStr(&modelTypes, &bn) || bn.same("std$core$types$Slice") { keptTypes.push(clone(r)); };
+        if hashSetContainsStr(&keepTypes, &bn) { keptTypes.push(clone(r)); };
     };
     let keptGenerics: List<FullRecord> = [];
     for r in &core.generics {
         bn = baseNameView(&r.name);
-        if hashSetContainsStr(&modelTypes, &bn) || bn.same("std$core$types$Slice") { keptGenerics.push(clone(r)); };
+        if hashSetContainsStr(&keepTypes, &bn) { keptGenerics.push(clone(r)); };
     };
     let keptInvs: List<FullRecord> = [];
     for r in &core.invariants {
         bn = baseNameView(&r.name);
-        if hashSetContainsStr(&modelTypes, &bn) || bn.same("std$core$types$Slice") { keptInvs.push(clone(r)); };
+        if hashSetContainsStr(&keepTypes, &bn) { keptInvs.push(clone(r)); };
     };
     view = core;
     view.types = keptTypes;

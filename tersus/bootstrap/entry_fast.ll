@@ -80,15 +80,15 @@ define weak dso_local i64 @tersus_inproc_worker_exited(i64 %mb) nounwind {
 entry:
     ret i64 0
 }
-define weak dso_local { ptr } @tersus_e0_direct_entry({ ptr } %pair) nounwind {
+define weak dso_local { ptr } @__tersus_unit_e0_direct({ ptr } %pair) nounwind {
 entry:
     ret { ptr } %pair
 }
-define weak dso_local i64 @tersus_f0_oneshot_entry() nounwind {
+define weak dso_local i64 @__tersus_unit_f0_oneshot() nounwind {
 entry:
     ret i64 -1
 }
-define weak dso_local i64 @tersus_e0_oneshot_entry() nounwind {
+define weak dso_local i64 @__tersus_unit_e0_oneshot() nounwind {
 entry:
     ret i64 -1
 }
@@ -198,7 +198,7 @@ do_e0:
 run_e0:
     %slot = inttoptr i64 %handle to ptr
     %old_box = load { ptr }, ptr %slot, align 8
-    %new_box = call { ptr } @tersus_e0_direct_entry({ ptr } %old_box)
+    %new_box = call { ptr } @__tersus_unit_e0_direct({ ptr } %old_box)
     store { ptr } %new_box, ptr %slot, align 8
     ret i64 0
 chk_f0:
@@ -219,10 +219,10 @@ call_oneshot:
     store i64 %handle, ptr %io_slot, align 8
     br i1 %is_f0, label %run_f0_one, label %run_e0_one
 run_f0_one:
-    %fr = call i64 @tersus_f0_oneshot_entry()
+    %fr = call i64 @__tersus_unit_f0_oneshot()
     br label %done_oneshot
 run_e0_one:
-    %er2 = call i64 @tersus_e0_oneshot_entry()
+    %er2 = call i64 @__tersus_unit_e0_oneshot()
     br label %done_oneshot
 done_oneshot:
     %one_rc = phi i64 [ %fr, %run_f0_one ], [ %er2, %run_e0_one ]
