@@ -288,6 +288,11 @@ struct EqImplBody {
 };
 impl Clone for EqImplBody { };
 
+struct LifetimeOutlivesBound { pub lhs: String, pub rhs: String };
+impl Clone for LifetimeOutlivesBound { };
+struct TypeOutlivesBound { pub ty: Int, pub lt: Int };
+impl Clone for TypeOutlivesBound { };
+
 struct St {
     pub nodes: List<AstNode>,
     pub tys: List<Ty>,
@@ -386,6 +391,11 @@ struct St {
     pub sizeScope: List<String>,
     pub typeScope: List<String>,
     pub regionScope: List<String>,
+    pub paramLifetimes: HashMap<String, Int>,
+    pub lifetimeOutlives: List<LifetimeOutlivesBound>,
+    pub typeOutlives: List<TypeOutlivesBound>,
+    pub pendingLtOutlives: List<ConstEq>,
+    pub pendingTyOutlives: List<TypeOutlivesBound>,
     pub currentRegion: Int,
     pub activeLocals: List<Int>,
     pub withTargets: List<String>,
@@ -564,6 +574,11 @@ fn copyState(st: &St) -> St ~ {
         sizeScope: clone(st.sizeScope),
         typeScope: clone(st.typeScope),
         regionScope: clone(st.regionScope),
+        paramLifetimes: clone(st.paramLifetimes),
+        lifetimeOutlives: clone(st.lifetimeOutlives),
+        typeOutlives: clone(st.typeOutlives),
+        pendingLtOutlives: clone(st.pendingLtOutlives),
+        pendingTyOutlives: clone(st.pendingTyOutlives),
         currentRegion: st.currentRegion,
         activeLocals: clone(st.activeLocals),
         withTargets: clone(st.withTargets),
@@ -1014,6 +1029,292 @@ fn isStaticRefTy(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, r);
     if x.kind != TyKind::Ref || size(&x.args) < 2 { return false; };
     return kindOf(st, resolve(st, nth(&x.args, 1))) = TyKind::LifetimeStatic;
+};
+fn refLifetimeOf(st: &St, t: Int) -> Int ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if (x.kind = TyKind::Ref || x.kind = TyKind::MutRef) && size(&x.args) >= 2 { return resolve(st, nth(&x.args, 1)); };
+    return 0 - 1;
+};
+fn lifetimeNameOutlivesGo(st: &St, cur: &String, target: &String, visited: &List<String>, depth: Int) -> Bool ~ {
+    if *cur = *target { return true; };
+    if cur.eqStr("'static") { return true; };
+    if depth >= 16 || indexIn(visited, cur) >= 0 { return false; };
+    nextVisited = clone(visited);
+    nextVisited.push(clone(cur));
+    for b in &st.lifetimeOutlives {
+        if b.lhs = *cur && !b.rhs.eqStr("'_") {
+            if b.rhs = *target || b.rhs.eqStr("'static") { return true; };
+            if lifetimeNameOutlivesGo(st, &b.rhs, target, &nextVisited, depth + 1) { return true; };
+        };
+    };
+    return false;
+};
+fn lifetimeNameOutlives(st: &St, longer: &String, shorter: &String) -> Bool ~ {
+    if longer.eqStr("'_") { return shorter.eqStr("'_"); };
+    return lifetimeNameOutlivesGo(st, longer, shorter, [], 0);
+};
+fn lifetimeOutlives(st: &St, longer: Int, shorter: Int) -> Bool ~ {
+    lxId = if longer >= 0 { resolve(st, longer) } else { 0 - 1 };
+    sxId = if shorter >= 0 { resolve(st, shorter) } else { 0 - 1 };
+    lk = if lxId >= 0 { kindOf(st, lxId) } else { TyKind::LifetimeScoped };
+    sk = if sxId >= 0 { kindOf(st, sxId) } else { TyKind::LifetimeScoped };
+    if lk = TyKind::LifetimeVar || sk = TyKind::LifetimeVar { return lk = TyKind::LifetimeVar && sk = TyKind::LifetimeVar && numberOf(st, lxId) = numberOf(st, sxId); };
+    if lk = TyKind::LifetimeStatic { return true; };
+    if lk = TyKind::LifetimeScoped && sk = TyKind::LifetimeScoped { return true; };
+    if lk = TyKind::LifetimeParam && sk = TyKind::LifetimeScoped { return true; };
+    if lk = TyKind::LifetimeParam && sk = TyKind::LifetimeParam {
+        ln = tyAt(st, lxId).name;
+        sn = tyAt(st, sxId).name;
+        return lifetimeNameOutlives(st, &ln, &sn);
+    };
+    if lk = TyKind::LifetimeParam && sk = TyKind::LifetimeStatic {
+        ln = tyAt(st, lxId).name;
+        return lifetimeNameOutlives(st, &ln, String::fromStr("'static"));
+    };
+    return false;
+};
+fn tyHasScopedLifetime(st: &St, t: Int, depth: Int) -> Bool ~ {
+    if depth > 16 || t < 0 { return false; };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::LifetimeScoped { return true; };
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
+        rl = refLifetimeOf(st, r);
+        if rl < 0 || kindOf(st, rl) = TyKind::LifetimeScoped { return true; };
+        return tyHasScopedLifetime(st, nth(&x.args, 0), depth + 1);
+    };
+    for a in &x.args {
+        if tyHasScopedLifetime(st, a, depth + 1) { return true; };
+    };
+    return false;
+};
+fn collectLifetimesInTy(st: &St, t: Int, acc: List<String>, depth: Int) -> List<String> ~ {
+    if depth > 16 || t < 0 { return acc; };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::LifetimeParam {
+        if indexIn(&acc, &x.name) < 0 { acc.push(clone(x.name)); };
+        return acc;
+    };
+    for a in &x.args {
+        acc = collectLifetimesInTy(st, a, acc, depth + 1);
+    };
+    return acc;
+};
+fn genericFieldTemplateOutlives(st: &St, fieldTy: Int, params: &List<String>, ltId: Int, depth: Int) -> Bool ~ {
+    if depth > 16 || fieldTy < 0 { return false; };
+    r = resolve(st, fieldTy);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Var || x.kind = TyKind::Proj { return false; };
+    if x.kind = TyKind::Param {
+        if indexIn(params, &x.name) >= 0 { return true; };
+        return typeOutlives(st, r, ltId, depth + 1);
+    };
+    if x.kind = TyKind::LifetimeParam && indexIn(params, &x.name) >= 0 { return true; };
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
+        rl = refLifetimeOf(st, r);
+        if rl < 0 { return false; };
+        rlx = tyAt(st, rl);
+        if rlx.kind = TyKind::LifetimeScoped { return false; };
+        if rlx.kind = TyKind::LifetimeParam && indexIn(params, &rlx.name) < 0 && !lifetimeOutlives(st, rl, ltId) { return false; };
+        return genericFieldTemplateOutlives(st, nth(&x.args, 0), params, ltId, depth + 1);
+    };
+    if x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word || x.kind = TyKind::Float || isNonTypeKind(x.kind) { return true; };
+    for a in &x.args {
+        if isLifetime(st, a) {
+            ax = tyAt(st, resolve(st, a));
+            if ax.kind = TyKind::LifetimeScoped { return false; };
+            if ax.kind = TyKind::LifetimeParam && indexIn(params, &ax.name) < 0 && !lifetimeOutlives(st, a, ltId) { return false; };
+        } else if !isSize(st, a) && !isRegion(st, a) {
+            if !genericFieldTemplateOutlives(st, a, params, ltId, depth + 1) { return false; };
+        };
+    };
+    if x.kind = TyKind::Named && size(&x.name.bytes) > 0 {
+        if size(&x.args) = 0 { return typeOutlives(st, r, ltId, depth + 1); };
+        gIdx = st.generics.lookupIndex(&x.name);
+        if gIdx >= 0 {
+            g = st.generics.valueRefAt(gIdx);
+            if (*g).isEnum {
+                for vfts in &(*g).variantFieldTypes {
+                    for ft in vfts {
+                        if !genericFieldTemplateOutlives(st, ft, &(*g).params, ltId, depth + 1) { return false; };
+                    };
+                };
+            } else {
+                for ft in &(*g).types {
+                    if !genericFieldTemplateOutlives(st, ft, &(*g).params, ltId, depth + 1) { return false; };
+                };
+            };
+        };
+    };
+    return true;
+};
+fn sameTyModuloRegions(st: &St, a: Int, b: Int) -> Bool ~ {
+    ra = resolve(st, a);
+    rb = resolve(st, b);
+    if ra = rb { return true; };
+    if isRegion(st, ra) && isRegion(st, rb) { return true; };
+    if ra < 0 || ra >= size(&st.tys) || rb < 0 || rb >= size(&st.tys) { return sameTy(st, ra, rb); };
+    ta = &get(st.tys, ra);
+    tb = &get(st.tys, rb);
+    ka = (*ta).kind;
+    kb = (*tb).kind;
+    if ka = TyKind::Ref && kb = TyKind::Ref {
+        na = size(&(*ta).args);
+        nb = size(&(*tb).args);
+        if na = 0 || nb = 0 { return na = nb; };
+        if !sameTyModuloRegions(st, get(&(*ta).args, 0), get(&(*tb).args, 0)) { return false; };
+        la = TyKind::LifetimeScoped;
+        if na >= 2 { la = kindOf(st, resolve(st, get(&(*ta).args, 1))); };
+        lb = TyKind::LifetimeScoped;
+        if nb >= 2 { lb = kindOf(st, resolve(st, get(&(*tb).args, 1))); };
+        if la != lb { return false; };
+        if (la = TyKind::LifetimeParam || la = TyKind::LifetimeVar) && na >= 2 && nb >= 2 { return sameTy(st, get(&(*ta).args, 1), get(&(*tb).args, 1)); };
+        return true;
+    };
+    if ka != kb || (*ta).n != (*tb).n || (*ta).flag != (*tb).flag || (*ta).name != (*tb).name { return false; };
+    if (*ta).sizes != (*tb).sizes || (*ta).types != (*tb).types { return false; };
+    na = size(&(*ta).args);
+    nb = size(&(*tb).args);
+    if na != nb {
+        if ka = TyKind::Named && na + 1 = nb && isRegion(st, get(&(*tb).args, na)) {
+            nb = na;
+        } else if ka = TyKind::Named && nb + 1 = na && isRegion(st, get(&(*ta).args, nb)) {
+            na = nb;
+        } else {
+            return false;
+        };
+    };
+    i = 0;
+    while i < na [{ affirm i >= 0; affirm na <= size((*ta).args); affirm na <= size((*tb).args); }] ~ {
+        if !sameTyModuloRegions(st, get(&(*ta).args, i), get(&(*tb).args, i)) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+fn typeOutlives(st: &St, tyId: Int, ltId: Int, depth: Int) -> Bool ~ {
+    return typeOutlivesGo(st, tyId, ltId, [], depth);
+};
+fn typeOutlivesGo(st: &St, tyId: Int, ltId: Int, seen: &List<String>, depth: Int) -> Bool ~ {
+    if depth > 16 || tyId < 0 { return false; };
+    sk = if ltId >= 0 { kindOf(st, resolve(st, ltId)) } else { TyKind::LifetimeScoped };
+    if sk = TyKind::LifetimeScoped { return true; };
+    r = resolve(st, tyId);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Var { return false; };
+    if x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word || x.kind = TyKind::Float || isNonTypeKind(x.kind) { return true; };
+    for ob in &st.typeOutlives {
+        if sameTyModuloRegions(st, ob.ty, r) && lifetimeOutlives(st, ob.lt, ltId) { return true; };
+    };
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
+        rl = refLifetimeOf(st, r);
+        if !lifetimeOutlives(st, rl, ltId) { return false; };
+        return typeOutlivesGo(st, nth(&x.args, 0), ltId, seen, depth + 1);
+    };
+    if x.kind = TyKind::Param {
+        for ob in &st.typeOutlives {
+            ox = tyAt(st, resolve(st, ob.ty));
+            if ox.kind = TyKind::Param && ox.name = x.name && lifetimeOutlives(st, ob.lt, ltId) { return true; };
+        };
+        for ab in &st.activeBounds {
+            if ab.p = x.name && protocolIs(st, "NoRef", &ab.n) { return true; };
+        };
+        return false;
+    };
+    if x.kind = TyKind::Proj {
+        for ob in &st.typeOutlives {
+            if sameTy(st, ob.ty, r) && lifetimeOutlives(st, ob.lt, ltId) { return true; };
+        };
+        return false;
+    };
+    for a in &x.args {
+        if isLifetime(st, a) {
+            if !lifetimeOutlives(st, a, ltId) { return false; };
+        } else if !isSize(st, a) && !isRegion(st, a) {
+            if !typeOutlivesGo(st, a, ltId, seen, depth + 1) { return false; };
+        };
+    };
+    if x.kind = TyKind::Named && size(&x.name.bytes) > 0 {
+        if size(&x.args) = 0 {
+            if indexIn(seen, &x.name) >= 0 { return true; };
+            nextSeen = clone(seen);
+            nextSeen.push(clone(x.name));
+            tIdx = st.types.lookupIndex(&x.name);
+            if tIdx >= 0 {
+                ctors = st.types.valueRefAt(tIdx);
+                for ciIdx in 0..size(ctors) {
+                    cIdx = st.ctors.lookupIndex(&get(*ctors, ciIdx));
+                    if cIdx >= 0 {
+                        ci = st.ctors.valueRefAt(cIdx);
+                        for fi in 0..size(&(*ci).types) {
+                            if !typeOutlivesGo(st, get(&(*ci).types, fi), ltId, &nextSeen, depth + 1) { return false; };
+                        };
+                    };
+                };
+            };
+        } else {
+            instNm = rawInstanceName(st, r);
+            if indexIn(seen, &instNm) >= 0 { return true; };
+            nextSeen2 = clone(seen);
+            nextSeen2.push(clone(instNm));
+            instIdx = st.types.lookupIndex(&instNm);
+            if instIdx >= 0 {
+                instCtors = st.types.valueRefAt(instIdx);
+                for ciIdx2 in 0..size(instCtors) {
+                    cIdx2 = st.ctors.lookupIndex(&get(*instCtors, ciIdx2));
+                    if cIdx2 >= 0 {
+                        ci2 = st.ctors.valueRefAt(cIdx2);
+                        for fi2 in 0..size(&(*ci2).types) {
+                            if !typeOutlivesGo(st, get(&(*ci2).types, fi2), ltId, &nextSeen2, depth + 1) { return false; };
+                        };
+                    };
+                };
+            } else {
+                gIdx = st.generics.lookupIndex(&x.name);
+                if gIdx >= 0 {
+                    g = st.generics.valueRefAt(gIdx);
+                    if (*g).isEnum {
+                        for vfts in &(*g).variantFieldTypes {
+                            for ft in vfts {
+                                if !genericFieldTemplateOutlives(st, ft, &(*g).params, ltId, depth + 1) { return false; };
+                            };
+                        };
+                    } else {
+                        for ft in &(*g).types {
+                            if !genericFieldTemplateOutlives(st, ft, &(*g).params, ltId, depth + 1) { return false; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return true;
+};
+fn drainPendingOutlives(st: St) -> St ~ {
+    ltQ = clone(st.pendingLtOutlives);
+    tyQ = clone(st.pendingTyOutlives);
+    st.pendingLtOutlives = [];
+    st.pendingTyOutlives = [];
+    for q in &ltQ {
+        l = resolve(&st, q.lhs);
+        r = resolve(&st, q.rhs);
+        if kindOf(&st, l) = TyKind::LifetimeVar { st = lScoped(st); l = st.ty; };
+        if kindOf(&st, r) = TyKind::LifetimeVar { st = lScoped(st); r = st.ty; };
+        if !lifetimeOutlives(&st, l, r) {
+            return typeError(st, catStrings(catStrS("lifetime bound not satisfied: ", lifetimeText(&st, l, true)), catStrS(" does not outlive ", lifetimeText(&st, r, true))));
+        };
+    };
+    for tq in &tyQ {
+        st = zonk(st, tq.ty);
+        tyZ = st.ty;
+        r = resolve(&st, tq.lt);
+        if kindOf(&st, r) = TyKind::LifetimeVar { st = lScoped(st); r = st.ty; };
+        if !typeOutlives(&st, tyZ, r, 0) {
+            return typeError(st, catStrings(catStrS("type outlives bound not satisfied: ", render(&st, tyZ)), catStrS(" does not outlive ", lifetimeText(&st, r, true))));
+        };
+    };
+    return st;
 };
 fn lifetimeText(st: &St, t: Int, deep: Bool) -> String ~ {
     r = t;
@@ -1470,7 +1771,7 @@ fn projOwnerKey(st: &St, t: Int) -> String ~ {
 fn tyContainsVar(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = TyKind::Var || x.kind = TyKind::SizeVar { return true; };
+    if x.kind = TyKind::Var || x.kind = TyKind::SizeVar || x.kind = TyKind::LifetimeVar { return true; };
     for a in &x.args { if tyContainsVar(st, a) { return true; }; };
     return false;
 };
@@ -2160,7 +2461,7 @@ fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<In
     if px.kind = TyKind::Int || px.kind = TyKind::Byte || px.kind = TyKind::Bool || px.kind = TyKind::RegionSystem || px.kind = TyKind::LifetimeScoped || px.kind = TyKind::LifetimeStatic {
         return PatMatchOut { ok: true, names: names, vals: vals };
     };
-    if px.kind = TyKind::Ref {
+    if px.kind = TyKind::Ref || px.kind = TyKind::MutRef {
         np10 = size(&px.args); na10 = size(&ax.args);
         if np10 = 0 || na10 = 0 { return PatMatchOut { ok: np10 = na10, names: names, vals: vals }; };
         m0 = matchTyPat(st, get(&px.args, 0), get(&ax.args, 0), names, vals, sysReg, scopedLt);
@@ -2676,8 +2977,15 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
             prev = st.ignoreRegions;
             ax0 = argAt(st, x, 0);
             ay0 = argAt(st, y, 0);
-            st = unify(St { ignoreRegions: true, ..st }, ax0, ay0);
-            st.ignoreRegions = prev; return st;
+            st.ignoreRegions = true;
+            st = unify(st, ax0, ay0);
+            st.ignoreRegions = prev;
+            if !st.ok { return st; };
+            xl = refLifetimeOf(&st, x);
+            yl = refLifetimeOf(&st, y);
+            if xl < 0 { st = lScoped(st); xl = st.ty; };
+            if yl < 0 { st = lScoped(st); yl = st.ty; };
+            return unifyLifetime(st, xl, yl);
         };
         st.ok = false; return st;
     };
@@ -2709,7 +3017,8 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         prev = st.ignoreRegions;
         ax0 = argAt(st, x, 0);
         ay0 = argAt(st, y, 0);
-        st = unify(St { ignoreRegions: true, ..st }, ax0, ay0);
+        st.ignoreRegions = true;
+        st = unify(st, ax0, ay0);
         st.ignoreRegions = prev;
         if !st.ok { return st; };
         ax = argsOf(st, x);
@@ -2719,7 +3028,17 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         if size(ay) >= 2 { st = lScoped(st); return unifyLifetime(st, st.ty, get(ay, 1)); };
         st.ok = true; return st;
     };
-    if kx = TyKind::Addr || kx = TyKind::Uninit || kx = TyKind::MutRef { return unify(st, argAt(st, x, 0), argAt(st, y, 0)); };
+    if kx = TyKind::MutRef {
+        st = unify(st, argAt(st, x, 0), argAt(st, y, 0));
+        if !st.ok { return st; };
+        ax11 = argsOf(st, x);
+        ay11 = argsOf(st, y);
+        if size(ax11) >= 2 && size(ay11) >= 2 { return unifyLifetime(st, get(ax11, 1), get(ay11, 1)); };
+        if size(ax11) >= 2 { st = lScoped(st); return unifyLifetime(st, get(ax11, 1), st.ty); };
+        if size(ay11) >= 2 { st = lScoped(st); return unifyLifetime(st, st.ty, get(ay11, 1)); };
+        st.ok = true; return st;
+    };
+    if kx = TyKind::Addr || kx = TyKind::Uninit { return unify(st, argAt(st, x, 0), argAt(st, y, 0)); };
     if kx = TyKind::Closure {
         if tyAt(st, x).n != tyAt(st, y).n || tyAt(st, x).flag != tyAt(st, y).flag { st.ok = false; return st; };
         if sameTy(&st, x, y) { st.ok = true; return st; };
@@ -3003,6 +3322,7 @@ fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
     if k = TyKind::Ref { return catStrS("&", typeNameText(st, nth(&x.args, 0), deep)); };
     if k = TyKind::MutRef { return catStrS("&mut ", typeNameText(st, nth(&x.args, 0), deep)); };
     if k = TyKind::Param { return catStrS("'", x.name); };
+    if isLifetimeKind(k) { return lifetimeText(st, r, deep); };
     if k = TyKind::Forall { return typeNameText(st, nth(&x.args, 0), deep); };
     if k = TyKind::Closure {
         tokens = tokenize(typeTokenText(st, r));
@@ -3123,8 +3443,23 @@ fn render(st: &St, t: Int) -> String ~ {
         return wrapped("Block<", render(st, nth(&x.args, 0)), ">");
     };
     if k = TyKind::Uninit { return wrapped("Uninit<", render(st, nth(&x.args, 0)), ">"); };
-    if k = TyKind::Ref { return catStrS("&", render(st, nth(&x.args, 0))); };
-    if k = TyKind::MutRef { return catStrS("&mut ", render(st, nth(&x.args, 0))); };
+    if k = TyKind::Ref {
+        if size(x.args) >= 2 {
+            rl10 = resolve(st, nth(&x.args, 1));
+            rk10 = kindOf(st, rl10);
+            if rk10 = TyKind::LifetimeStatic { return catStrS("&'static ", render(st, nth(&x.args, 0))); };
+            if rk10 = TyKind::LifetimeParam { return catStrings(catSStr(catStrS("&", clone(tyAt(st, rl10).name)), " "), render(st, nth(&x.args, 0))); };
+        };
+        return catStrS("&", render(st, nth(&x.args, 0)));
+    };
+    if k = TyKind::MutRef {
+        if size(x.args) >= 2 {
+            rl11 = resolve(st, nth(&x.args, 1));
+            rk11 = kindOf(st, rl11);
+            if rk11 = TyKind::LifetimeParam { return catStrings(catSStr(catStrS("&", clone(tyAt(st, rl11).name)), " mut "), render(st, nth(&x.args, 0))); };
+        };
+        return catStrS("&mut ", render(st, nth(&x.args, 0)));
+    };
     if k = TyKind::Closure {
         tag = "Closure<";
         if x.n = 1 { tag = "ClosureMut<"; } else if x.n = 2 { tag = "ClosureOnce<"; };

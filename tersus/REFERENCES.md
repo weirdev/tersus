@@ -710,15 +710,21 @@ those choices.
 
 ---
 
-## `'static` Lifetimes and Borrowed Fat-Pointer Views
+## Named Lifetimes, Outlives Bounds, and Borrowed Fat-Pointer Views
 
-Shared references and borrowed view structs support a 2-state compile-time lifetime (`'static` vs scoped `'_`, parameterized with `<'a>`):
+Shared references (`&'a T`, `&'static T`), mutable references (`&'a mut T`), generic structs/enums (`struct Slice<'a, T>`, `struct Str<'a>`), functions, traits, and impls support full named lifetime parameters and outlives bounds (`'a: 'b`, `T: 'a`, `T: 'static`):
 
-- **Syntax:** `&'static T`, `&'a T`, `struct Slice<'a, T>`, `struct Str<'a>`. Omitting a leading lifetime argument at use sites (`Str`, `Slice<T>`) defaults to scoped `'_` (never `'static`). Update references (`&mut T`) do not take explicit lifetimes.
-- **Erasure and layout:** Lifetimes and borrowed ghost blocks (`&'a Block<T>`) are erased before codegen, so `Slice<'a, T>` and `Str<'a>` compile to a single monomorphic 16-byte `{ ptr, i64 }` fat pointer shared by `'static` and scoped values.
+- **Syntax:**
+  - Reference types: `&T` (scoped `'_`), `&'static T`, `&'a T`, `&mut T` (scoped `'_`), and `&'a mut T`. Mutable `'static` references (`&'static mut T`, `&mut 'static T`) are rejected; writing `&mut 'a T` errors with a hint to write `&'a mut T`.
+  - Declarations: `<'a>`, `<'a, 'b>`, `<'a: 'b + 'c>`, `<'a, T: 'a>`, `<T: 'static>`, plus `where 'a: 'b, T: 'a + Clone` on functions, structs, enums, traits, trait methods, and impls. Neither `'static` nor `'_` may be declared as a lifetime parameter name; `'_` in type argument position means anonymous scoped lifetime `LScoped`.
+  - Trait lifetime parameters and impls: `trait View<'a> { fn get(self: &Self) -> &'a Int; }` and `impl<'a> View<'a> for MyType<'a>` (or `impl<'a> View<'a> for NonGenericStruct`).
+  - Automatic `from` derivation: when a function returns a type containing only named lifetimes (and no scoped `'_`), the compiler automatically derives its `from` provenance from parameters carrying a lifetime that outlives the returned lifetime. Functions returning scoped references or mixed named/scoped lifetimes still require explicit `from` when ambiguous.
+- **Erasure and layout:** Lifetimes (`lref`, `lmutref`, `sref`, `lparam`, `lstatic`, `lscoped`) and borrowed ghost blocks (`&'a Block<T>`) are erased before codegen, so `Slice<'a, T>` and `Str<'a>` compile to a single monomorphic 16-byte `{ ptr, i64 }` fat pointer shared by `'static`, named, and scoped values.
 - **Soundness rules:**
-  - **Variance:** `&'static T` and structurally covariant read-only view structs (whose fields use `'a` only in covariant shared-reference / covariant-view positions) may shorten to scoped `'_` at top-level value positions. `&mut T`, containers (`List`, `Box`, `BoxSlice`, `HashMap`, `HashSet`), function types (`fn(&'a T) -> ...`), and any struct with invariant/contravariant uses of `'a` remain strictly invariant.
-  - **Interior mutability:** `&'static T` is refused for types with interior mutability (`Atomic*` and structs transitively containing them).
+  - **Outlives & transitivity:** `'static` outlives every lifetime; every named lifetime `'a` outlives scoped `'_`; `'a: 'b` is checked transitively with cycle-safe traversal (`'a: 'b` and `'b: 'c` implies `'a: 'c`; `'_` cannot chain). `T: 'a` holds when every lifetime appearing in `T` (including instantiated generic fields) outlives `'a`, or when `T` is bounded by `T: 'b` with `'b: 'a` or `T: NoRef`. Uninstantiated type variables and rigid associated projections fail closed unless bounded.
+  - **Variance:** `&'a T` and structurally covariant read-only view structs (checked per lifetime parameter index) shorten along outlives (`'static -> 'a -> '_`, and `'a -> 'b` when `'a: 'b`) at top-level value positions; `&'a mut T` shortens its outer borrow lifetime along outlives while keeping its pointee `T` invariant. Containers (`List`, `Box`, `BoxSlice`, `HashMap`, `HashSet`), function types (`fn(&'a T) -> ...`), and structs with invariant/contravariant uses remain strictly invariant.
+  - **Interior mutability:** `&'static T` is refused for types with interior mutability (`Atomic*` and structs/enums transitively containing them), including when instantiated through generic types.
+  - **Borrow chains and reborrows:** Taking `&(*r).f` or `&mut (*r).f` walks the dereference chain to compute the enclosing borrow lifetime, bounding mutable reborrows by every enclosing lifetime in the chain.
   - **Escape and `from`:** Returning `&'static T` or a `'static`-only view needs no `from` clause and may escape across `Thread::spawn`; scoped by-value reference-holding parameters may be named in `from` clauses (`fn sub(self: &Self, ...) -> Slice<'a, T> from self`).
 - **Migration from the old `Str` layout:** `Str<'a>` replaces the old 24-byte `struct Str { pub base: &String, pub start: Int, pub end: Int }` with `struct Str<'a> { pub bytes: Slice<'a, Byte> }`. Use `size()`, `isEmpty()`, `get(i)`, `sub(from, to)`, and `toString()` instead of `base`/`start`/`end`.
 
@@ -726,5 +732,5 @@ Shared references and borrowed view structs support a 2-state compile-time lifet
 
 ## Associated Types, GATs, and `NoRef` (`ASSOC_TYPES_CONSTS.md`)
 
-- **Recursive `NoRef` on associated types and GATs:** Associated type definitions (`type Item = ...;`) and Generic Associated Types (`type Wrap<T> = ...;`, `type Buf<n> = ...;`, `type Slab<a: Alloc> = ...;`) enforce deep `NoRef` — top-level and nested borrowed types (`&T`, `&mut T`, `(&T, Int)`, structs holding references) are rejected in associated-type defaults and impl definitions until named lifetime parameters and lending GATs (`ASSOC_TYPES_CONSTS.md` Phases 10–11) land.
+- **Recursive `NoRef` on associated types and GATs:** Associated type definitions (`type Item = ...;`) and Generic Associated Types (`type Wrap<T> = ...;`, `type Buf<n> = ...;`, `type Slab<a: Alloc> = ...;`) enforce deep `NoRef` — top-level and nested borrowed types (`&T`, `&mut T`, `(&T, Int)`, structs holding references) are rejected in associated-type defaults and impl definitions until lending GATs (`ASSOC_TYPES_CONSTS.md` Phase 11) land.
 - **Borrowed returns from associated-type traits:** Trait methods themselves may return borrowed references to associated types using `from` provenance: `Deref::deref(self: &Self) -> &Self::Target from self`, `DerefMut::derefMut(self: &mut Self) -> &mut Self::Target from self`, and `Sequence::getRef(self: &Self, i: Int) -> &Self::Elem from self` (with postcondition `*return === Sequence::atSpec(self, i)` against `ghost fn atSpec`, keeping non-`Clone` containers borrowable in place).

@@ -471,3 +471,13 @@ Phases 1–8 are merged on `master` (including PR #475, PR #487, PR #494, and PR
 | `hashmap.tersus` | 36.05s (1,206 MB) | 35.25s (1,205 MB) | -2.2% | 8.83s (515 MB) | 8.83s (518 MB) | 0.0% | +0.60% |
 
 All measured workloads pass well within the ≤5% wall-time and RSS regression gate (max wall delta +0.8%, mean -2.0% fresh std / -0.6% warm std; max RSS delta +0.60%).
+
+## 11. Phase 10: Full Named Lifetime Support
+
+Phase 10 extends Tersus's 2-state `'static` / scoped `'_` lifetime representation to full named lifetime parameters and outlives bounds across AST/codec, parser, elaborator, and MIR passes:
+
+- **Named shared & mutable borrows:** `&'a T` and `&'a mut T` (`Type::TMutRef { inner, lt }`, MIR wire token `lmutref "'a"`), while rejecting `&'static mut T` / `&mut 'static T` and guiding `&mut 'a T` to `&'a mut T`.
+- **Outlives bounds & transitivity:** `AstWherePred::LifetimeOutlives` (`'a: 'b`, wire code 265) and `AstWherePred::TypeOutlives` (`T: 'a` / `T: 'static`, wire code 266) parsed inline (`<'a: 'b, T: 'a + Clone>`) and in `where` clauses across functions, structs, enums, traits, trait methods, and impls; cycle-safe transitive checking and fail-closed type-outlives checking with deferred outlives draining.
+- **Trait & impl lifetime parameters:** Lifetime parameters on traits (`trait View<'a>`), trait methods (`fn get<'b>`), trait bounds (`T: View<'a>`), default methods, stubs, and impls (`impl<'a> View<'a> for ...`), including cross-module interface export/import.
+- **Auto-`from` derivation & borrow-chain tracking:** Functions returning named-lifetime references auto-derive `from` provenance from carrying parameters (including `self` on trait methods); reborrows walk the full dereference chain and bound mutable reborrows by all enclosing lifetimes.
+- **Corpus coverage:** `tests/corpus/named_lifetimes.tests` exercises positive and negative cases for named `&'a` / `&'a mut`, multi-lifetime selection, outlives transitivity, `T: 'a` / `T: 'static`, variance & invariance, traits/impls/default methods, reborrow chains, generic struct/enum outlives, and `'static` interior mutability.

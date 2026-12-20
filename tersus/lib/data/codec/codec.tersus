@@ -184,7 +184,7 @@ enum Type {
     TForall { sizes: List<String>, types: List<String>, body: Box<Type> },
     TParam { name: String, kind: ParamKind },
     TRef { inner: Box<Type>, lt: Lifetime },
-    TMutRef { inner: Box<Type> },
+    TMutRef { inner: Box<Type>, lt: Lifetime },
     TAddr { inner: Box<Type> },
     TBlock { inner: Box<Type>, region: Region },
     TUninit { inner: Box<Type> },
@@ -838,7 +838,7 @@ impl Clone for Type {
             Type::TForall { sizes: sizes, types: types, body: body } => { return Type::TForall { sizes: clone(sizes), types: clone(types), body: Box::new(clone(Box::unbox(body))) }; },
             Type::TParam { name: name, kind: kind } => { return Type::TParam { name: clone(name), kind: kind }; },
             Type::TRef { inner: e, lt: lt } => { return Type::TRef { inner: Box::new(clone(Box::unbox(e))), lt: clone(lt) }; },
-            Type::TMutRef { inner: e } => { return Type::TMutRef { inner: Box::new(clone(Box::unbox(e))) }; },
+            Type::TMutRef { inner: e, lt: lt } => { return Type::TMutRef { inner: Box::new(clone(Box::unbox(e))), lt: clone(lt) }; },
             Type::TAddr { inner: e } => { return Type::TAddr { inner: Box::new(clone(Box::unbox(e))) }; },
             Type::TBlock { inner: e, region: rg } => { return Type::TBlock { inner: Box::new(clone(Box::unbox(e))), region: clone(rg) }; },
             Type::TUninit { inner: e } => { return Type::TUninit { inner: Box::new(clone(Box::unbox(e))) }; },
@@ -1021,6 +1021,7 @@ impl Eq for Type {
         if self is Type::TMutRef {
             if other is Type::TMutRef {
                 if (self as Type::TMutRef).inner != (other as Type::TMutRef).inner { return false; };
+                if (self as Type::TMutRef).lt != (other as Type::TMutRef).lt { return false; };
                 return true;
             };
             return false;
@@ -1700,7 +1701,7 @@ fn lifetimeAt(ts: &List<Token>, pos: Int) -> Parsed<Lifetime> [{ affirm pos >= 0
         return done(Lifetime::LParam { name: (s.out as Option::Some).value }, s.pos);
     };
     if wv.eqStr("lvar") {
-        k = countAt(ts, next);
+        k = intAt(ts, next);
         if k.out is Option::None { return failed(ts); };
         return done(Lifetime::LVar { n: (k.out as Option::Some).value }, k.pos);
     };
@@ -1953,7 +1954,10 @@ fn typeToTokensWith(t: &Type, fuel: Int) -> List<Token> [{ affirm fuel >= 0; }] 
             else if lt is Lifetime::LParam { out = pushTokens([Token { quoted: false, text: String::fromStr("lref") }, Token { quoted: true, text: clone((lt as Lifetime::LParam).name) }], typeToTokensWith(Box::unbox(e), fuel - 1)); }
             else { out = pushTokens([Token { quoted: false, text: String::fromStr("ref") }], typeToTokensWith(Box::unbox(e), fuel - 1)); };
         },
-        Type::TMutRef { inner: e } => { out = pushTokens([Token { quoted: false, text: String::fromStr("mutref") }], typeToTokensWith(Box::unbox(e), fuel - 1)); },
+        Type::TMutRef { inner: e, lt: lt } => {
+            if lt is Lifetime::LParam { out = pushTokens([Token { quoted: false, text: String::fromStr("lmutref") }, Token { quoted: true, text: clone((lt as Lifetime::LParam).name) }], typeToTokensWith(Box::unbox(e), fuel - 1)); }
+            else { out = pushTokens([Token { quoted: false, text: String::fromStr("mutref") }], typeToTokensWith(Box::unbox(e), fuel - 1)); };
+        },
         Type::TAddr { inner: e } => { out = pushTokens([Token { quoted: false, text: String::fromStr("addr") }], typeToTokensWith(Box::unbox(e), fuel - 1)); },
         Type::TBlock { inner: e, region: rg } => {
             if rg is Region::RSystem {
@@ -2235,9 +2239,16 @@ fn pushTypeForName(buf: &mut String, t: &Type, fuel: Int) -> Int writes(buf) [{ 
                 d1 = pushTypeForName(buf, Box::unbox(e), fuel - 1);
             };
         },
-        Type::TMutRef { inner: e } => {
-            d0 = buf.pushStrView("&mut ");
-            d1 = pushTypeForName(buf, Box::unbox(e), fuel - 1);
+        Type::TMutRef { inner: e, lt: lt } => {
+            if lt is Lifetime::LParam {
+                d0 = buf.pushByte(toByte(38));
+                d1 = buf.pushStr(&(lt as Lifetime::LParam).name);
+                d2 = buf.pushStrView(" mut ");
+                d3 = pushTypeForName(buf, Box::unbox(e), fuel - 1);
+            } else {
+                d0 = buf.pushStrView("&mut ");
+                d1 = pushTypeForName(buf, Box::unbox(e), fuel - 1);
+            };
         },
         Type::TAddr { inner: e } => {
             d0 = buf.pushStrView("Addr<");
@@ -2378,7 +2389,7 @@ fn typeAt(ts: &List<Token>, pos: Int) -> Parsed<Type> [{ affirm pos >= 0; affirm
         if e.out is Option::None { return failed(ts); };
         ev = (e.out as Option::Some).value;
         if kw.eqStr("addr") { return done(Type::TAddr { inner: Box::new(ev) }, e.pos); };
-        if kw.eqStr("mutref") { return done(Type::TMutRef { inner: Box::new(ev) }, e.pos); };
+        if kw.eqStr("mutref") { return done(Type::TMutRef { inner: Box::new(ev), lt: Lifetime::LScoped }, e.pos); };
         if kw.eqStr("block") { return done(Type::TBlock { inner: Box::new(ev), region: Region::RSystem }, e.pos); };
         if kw.eqStr("uninit") { return done(Type::TUninit { inner: Box::new(ev) }, e.pos); };
         if kw.eqStr("sref") { return done(Type::TRef { inner: Box::new(ev), lt: Lifetime::LStatic }, e.pos); };
@@ -2390,6 +2401,13 @@ fn typeAt(ts: &List<Token>, pos: Int) -> Parsed<Type> [{ affirm pos >= 0; affirm
         e = typeAt(ts, ln.pos);
         if e.out is Option::None { return failed(ts); };
         return done(Type::TRef { inner: Box::new((e.out as Option::Some).value), lt: Lifetime::LParam { name: (ln.out as Option::Some).value } }, e.pos);
+    };
+    if kw.eqStr("lmutref") {
+        ln = nameAt(ts, next);
+        if ln.out is Option::None || ln.pos >= size(ts) { return failed(ts); };
+        e = typeAt(ts, ln.pos);
+        if e.out is Option::None { return failed(ts); };
+        return done(Type::TMutRef { inner: Box::new((e.out as Option::Some).value), lt: Lifetime::LParam { name: (ln.out as Option::Some).value } }, e.pos);
     };
     if kw.eqStr("blockr") {
         e = typeAt(ts, next);
@@ -3075,7 +3093,16 @@ fn pushTypeWith(buf: &mut String, t: &Type, listTokens: Bool) -> Int writes(buf)
                 d1 = pushTypeWith(buf, Box::unbox(e), listTokens);
             };
         },
-        Type::TMutRef { inner: e } => { d0 = buf.pushStrView(" mutref"); d1 = pushTypeWith(buf, Box::unbox(e), listTokens); },
+        Type::TMutRef { inner: e, lt: lt } => {
+            if lt is Lifetime::LParam {
+                d0 = buf.pushStrView(" lmutref");
+                d1 = pushName(buf, &(lt as Lifetime::LParam).name);
+                d2 = pushTypeWith(buf, Box::unbox(e), listTokens);
+            } else {
+                d0 = buf.pushStrView(" mutref");
+                d1 = pushTypeWith(buf, Box::unbox(e), listTokens);
+            };
+        },
         Type::TAddr { inner: e } => { d0 = buf.pushStrView(" addr"); d1 = pushTypeWith(buf, Box::unbox(e), listTokens); },
         Type::TBlock { inner: e, region: rg } => {
             if rg is Region::RSystem {
@@ -3195,7 +3222,10 @@ fn printTypeWith(t: &Type, listTokens: Bool) -> Int ~ {
             else if lt is Lifetime::LParam { n = " lref".print() + printName(&(lt as Lifetime::LParam).name) + printTypeWith(Box::unbox(e), listTokens); }
             else { n = " ref".print() + printTypeWith(Box::unbox(e), listTokens); };
         },
-        Type::TMutRef { inner: e } => { n = " mutref".print() + printTypeWith(Box::unbox(e), listTokens); },
+        Type::TMutRef { inner: e, lt: lt } => {
+            if lt is Lifetime::LParam { n = " lmutref".print() + printName(&(lt as Lifetime::LParam).name) + printTypeWith(Box::unbox(e), listTokens); }
+            else { n = " mutref".print() + printTypeWith(Box::unbox(e), listTokens); };
+        },
         Type::TAddr { inner: e } => { n = " addr".print() + printTypeWith(Box::unbox(e), listTokens); },
         Type::TBlock { inner: e, region: rg } => {
             if rg is Region::RSystem { n = " block".print() + printTypeWith(Box::unbox(e), listTokens); }

@@ -116,7 +116,7 @@ struct OneParam { pub name: String, pub ty: Type };
 impl Clone for OneParam { };
 struct FnShape { pub kind: String, pub names: List<String>, pub types: List<Type>, pub ret: Type, pub ins: List<Int>, pub outs: List<Int>, pub canonical: String, pub traitParams: List<String>, pub traitArgTys: List<Type> };
 impl Clone for FnShape { };
-struct GenParam { pub name: String, pub boundTraits: List<String>, pub boundArgs: List<List<Type>>, pub boundShapes: List<FnShape>, pub boundConstraints: List<List<Int>> };
+struct GenParam { pub name: String, pub boundTraits: List<String>, pub boundArgs: List<List<Type>>, pub boundShapes: List<FnShape>, pub boundConstraints: List<List<Int>>, pub outlivesLts: List<Lifetime> };
 impl Clone for GenParam { };
 fn constraintsAtOr(xs: &List<List<Int>>, i: Int) -> List<Int> ~ {
     if i < 0 || i >= size(xs) { return []; };
@@ -988,8 +988,15 @@ fn renderTypeName(t: Type) -> String ~ {
             else { r = catStrings(cat3(String::fromStr("Block<"), renderTypeName(Box::unbox(e)), String::fromStr(", ")), catSStr(renderRegionForName(&rg), ">")); };
         },
         Type::TUninit { inner: e } => { r = cat3(String::fromStr("Uninit<"), renderTypeName(Box::unbox(e)), String::fromStr(">")); },
-        Type::TRef { inner: e } => { r = catStrS("&", renderTypeName(Box::unbox(e))); },
-        Type::TMutRef { inner: e } => { r = catStrS("&mut ", renderTypeName(Box::unbox(e))); },
+        Type::TRef { inner: e, lt: lt } => {
+            if lt is Lifetime::LStatic { r = catStrS("&'static ", renderTypeName(Box::unbox(e))); }
+            else if lt is Lifetime::LParam { r = catStrings(catSStr(catStrS("&", clone((lt as Lifetime::LParam).name)), " "), renderTypeName(Box::unbox(e))); }
+            else { r = catStrS("&", renderTypeName(Box::unbox(e))); };
+        },
+        Type::TMutRef { inner: e, lt: lt } => {
+            if lt is Lifetime::LParam { r = catStrings(catSStr(catStrS("&", clone((lt as Lifetime::LParam).name)), " mut "), renderTypeName(Box::unbox(e))); }
+            else { r = catStrS("&mut ", renderTypeName(Box::unbox(e))); };
+        },
         Type::TArray { elem: e, size: s } => { r = catStrings(cat3(String::fromStr("Array<"), renderTypeName(Box::unbox(e)), String::fromStr(", ")), catSStr(renderSizeName(s), ">")); },
         Type::TFn { args: args, ret: ret } => {
             parts = String::fromStr("fn(");
@@ -1816,6 +1823,7 @@ fn lifetimeArgument(sourceText: &lex::LexedSource, st: St) -> Res<Lifetime> ~ {
     if !t.same("'static") && !isLifetimeParamNameStr(&t) { return fail(st, "invalid lifetime name: ".concat(&t)); };
     s2 = st; s2.pos = s2.pos + 1;
     if t.same("'static") { return ok(s2, Lifetime::LStatic); };
+    if t.same("'_") { return ok(s2, Lifetime::LScoped); };
     return ok(s2, Lifetime::LParam { name: t.toString() });
 };
 fn regionArgument(sourceText: &lex::LexedSource, st: St) -> Res<Region> ~ {
@@ -1947,22 +1955,33 @@ fn typeInner(sourceText: &lex::LexedSource, st: St, allowContract: Bool) -> Res<
     if atKind(sourceText, s, lex::TokenKind::Amp) && atKindAt(sourceText, s, 1, lex::TokenKind::KwMut) {
         s2 = s; s2.pos = s2.pos + 2;
         if atKind(sourceText, s2, lex::TokenKind::Lifetime) {
-            return fail(s2, String::fromStr("&mut references do not support explicit lifetimes"));
+            badMutLt = lex::tokSlice(sourceText, s2.pos);
+            if badMutLt.eqStr("'static") {
+                return fail(s2, String::fromStr("&mut references do not support explicit lifetimes"));
+            };
+            return fail(s2, catStrings(catStrS("write &'a mut T instead of &mut ", badMutLt), String::fromStr(" T")));
         };
         inner = nonRefTypeAnnotation(sourceText, s2, allowContract); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
-        if resultPartsinnerOk is Option::Some { return ok(resultPartsinnerState, Type::TMutRef { inner: Box::new((resultPartsinnerOk as Option::Some).value) }); };
+        if resultPartsinnerOk is Option::Some { return ok(resultPartsinnerState, Type::TMutRef { inner: Box::new((resultPartsinnerOk as Option::Some).value), lt: Lifetime::LScoped }); };
         return Res<Type> { st: resultPartsinnerState, out: Option::None };
     };
     if atKind(sourceText, s, lex::TokenKind::Amp) {
         s2 = s; s2.pos = s2.pos + 1;
         if atKind(sourceText, s2, lex::TokenKind::Lifetime) {
-            if atKindAt(sourceText, s2, 1, lex::TokenKind::KwMut) {
-                return fail(s2, String::fromStr("&mut references do not support explicit lifetimes"));
-            };
             lt = lifetimeArgument(sourceText, s2); Res { st: ltState, out: ltOk } = lt;
             if ltOk is Option::None { return Res<Type> { st: ltState, out: Option::None }; };
+            ltVal = (ltOk as Option::Some).value;
+            if atKind(sourceText, ltState, lex::TokenKind::KwMut) {
+                if ltVal is Lifetime::LStatic {
+                    return fail(ltState, String::fromStr("&mut references do not support explicit 'static lifetimes"));
+                };
+                sMut = St { pos: ltState.pos + 1, ..ltState };
+                innerM = nonRefTypeAnnotation(sourceText, sMut, allowContract); Res { st: imState, out: imOk } = innerM;
+                if imOk is Option::Some { return ok(imState, Type::TMutRef { inner: Box::new((imOk as Option::Some).value), lt: ltVal }); };
+                return Res<Type> { st: imState, out: Option::None };
+            };
             inner = nonRefTypeAnnotation(sourceText, ltState, allowContract); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
-            if resultPartsinnerOk is Option::Some { return ok(resultPartsinnerState, Type::TRef { inner: Box::new((resultPartsinnerOk as Option::Some).value), lt: (ltOk as Option::Some).value }); };
+            if resultPartsinnerOk is Option::Some { return ok(resultPartsinnerState, Type::TRef { inner: Box::new((resultPartsinnerOk as Option::Some).value), lt: ltVal }); };
             return Res<Type> { st: resultPartsinnerState, out: Option::None };
         };
         inner = nonRefTypeAnnotation(sourceText, s2, allowContract); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
@@ -6109,7 +6128,7 @@ fn parameters(sourceText: &lex::LexedSource, st: St, allowSelf: Bool) -> Res<Par
                     selfTy = namedTypeOf(String::fromStr("Self"), []);
                     if s.hasSelfTy { selfTy = clone(s.selfTy); };
                     if mode.eqStr("ref") { selfTy = Type::TRef { inner: Box::new(selfTy), lt: Lifetime::LScoped }; }
-                    else if mode.eqStr("mut") { selfTy = Type::TMutRef { inner: Box::new(selfTy) }; };
+                    else if mode.eqStr("mut") { selfTy = Type::TMutRef { inner: Box::new(selfTy), lt: Lifetime::LScoped }; };
                     names.push(String::fromStr("self"));
                     tys.push(selfTy);
                     if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
@@ -9455,10 +9474,38 @@ fn structStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         while loop ~ {
             if atKind(sourceText, s, lex::TokenKind::Lifetime) {
                 ltn = lex::tokStr(sourceText, s.pos);
-                if ltn.same("'static") || !isLifetimeParamNameStr(&ltn) { okParams = false; loop = false; } else {
+                if ltn.same("'static") || ltn.same("'_") || !isLifetimeParamNameStr(&ltn) { okParams = false; loop = false; } else {
+                    ltnStr = ltn.toString();
                     s.pos = s.pos + 1;
-                    params.push(ltn.toString());
-                    if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+                    if atKind(sourceText, s, lex::TokenKind::Colon) {
+                        s.pos = s.pos + 1;
+                        oloop = true;
+                        while oloop && okParams ~ {
+                            rl = lifetimeArgument(sourceText, s); Res { st: rlS, out: rlO } = rl;
+                            if rlO is Option::None { okParams = false; s = rlS; oloop = false; }
+                            else {
+                                ln1 = putLifetimeNode(rlS, Lifetime::LParam { name: clone(ltnStr) }); Res { st: l1S, out: l1O } = ln1;
+                                if l1O is Option::None { okParams = false; s = l1S; oloop = false; }
+                                else {
+                                    ln2 = putLifetimeNode(l1S, (rlO as Option::Some).value); Res { st: l2S, out: l2O } = ln2;
+                                    if l2O is Option::None { okParams = false; s = l2S; oloop = false; }
+                                    else {
+                                        wpL = emit(l2S, AstNode::WherePred { value: AstWherePred::LifetimeOutlives { lhs: (l1O as Option::Some).value, rhs: (l2O as Option::Some).value } }); Res { st: wpLS, out: wpLO } = wpL;
+                                        if wpLO is Option::None { okParams = false; s = wpLS; oloop = false; }
+                                        else {
+                                            inlineWhereIds.push((wpLO as Option::Some).value);
+                                            s = wpLS;
+                                            if atKind(sourceText, s, lex::TokenKind::Plus) { s.pos = s.pos + 1; } else { oloop = false; };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    if okParams {
+                        params.push(ltnStr);
+                        if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+                    } else { loop = false; };
                 };
             } else {
                 w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
@@ -9478,21 +9525,11 @@ fn structStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                             if !isTypeParamName(&resultPartswValue) {
                                 okParams = false; loop = false;
                             } else {
-                                br = parseTraitBoundList(sourceText, s, &resultPartswValue); Res { st: bState, out: bOk } = br;
+                                br = parseTypeBoundAndOutlives(sourceText, s, Type::TParam { name: clone(resultPartswValue), kind: ParamKind::TypeParam }, &resultPartswValue); Res { st: bState, out: bOk } = br;
                                 if bOk is Option::None { okParams = false; s = bState; loop = false; }
                                 else {
-                                    bVal = (bOk as Option::Some).value;
-                                    bl = boundsList(bState, &bVal); Res { st: blState, out: blOk } = bl;
-                                    if blOk is Option::None { okParams = false; s = blState; loop = false; }
-                                    else {
-                                        pt = putTypeNode(blState, Type::TParam { name: clone(resultPartswValue), kind: ParamKind::TypeParam }); Res { st: ptState, out: ptOk } = pt;
-                                        if ptOk is Option::None { okParams = false; s = ptState; loop = false; }
-                                        else {
-                                            wp = emit(ptState, AstNode::WherePred { value: AstWherePred::TypeBound { ty: (ptOk as Option::Some).value, bs: (blOk as Option::Some).value } }); Res { st: wpState, out: wpOk } = wp;
-                                            if wpOk is Option::None { okParams = false; s = wpState; loop = false; }
-                                            else { inlineWhereIds.push((wpOk as Option::Some).value); s = wpState; };
-                                        };
-                                    };
+                                    for widB in (bOk as Option::Some).value { inlineWhereIds.push(widB); };
+                                    s = bState;
                                 };
                             };
                         };
@@ -9663,10 +9700,38 @@ fn enumStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         while ploop ~ {
             if atKind(sourceText, &s, lex::TokenKind::Lifetime) {
                 ltn = lex::tokStr(sourceText, s.pos);
-                if ltn.same("'static") || !isLifetimeParamNameStr(&ltn) { okParams = false; ploop = false; } else {
+                if ltn.same("'static") || ltn.same("'_") || !isLifetimeParamNameStr(&ltn) { okParams = false; ploop = false; } else {
+                    ltnStr = ltn.toString();
                     s.pos = s.pos + 1;
-                    params.push(ltn.toString());
-                    if atKind(sourceText, &s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { ploop = false; };
+                    if atKind(sourceText, &s, lex::TokenKind::Colon) {
+                        s.pos = s.pos + 1;
+                        oloop = true;
+                        while oloop && okParams ~ {
+                            rl = lifetimeArgument(sourceText, s); Res { st: rlS, out: rlO } = rl;
+                            if rlO is Option::None { okParams = false; s = rlS; oloop = false; }
+                            else {
+                                ln1 = putLifetimeNode(rlS, Lifetime::LParam { name: clone(ltnStr) }); Res { st: l1S, out: l1O } = ln1;
+                                if l1O is Option::None { okParams = false; s = l1S; oloop = false; }
+                                else {
+                                    ln2 = putLifetimeNode(l1S, (rlO as Option::Some).value); Res { st: l2S, out: l2O } = ln2;
+                                    if l2O is Option::None { okParams = false; s = l2S; oloop = false; }
+                                    else {
+                                        wpL = emit(l2S, AstNode::WherePred { value: AstWherePred::LifetimeOutlives { lhs: (l1O as Option::Some).value, rhs: (l2O as Option::Some).value } }); Res { st: wpLS, out: wpLO } = wpL;
+                                        if wpLO is Option::None { okParams = false; s = wpLS; oloop = false; }
+                                        else {
+                                            inlineWhereIds.push((wpLO as Option::Some).value);
+                                            s = wpLS;
+                                            if atKind(sourceText, &s, lex::TokenKind::Plus) { s.pos = s.pos + 1; } else { oloop = false; };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    if okParams {
+                        params.push(ltnStr);
+                        if atKind(sourceText, &s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { ploop = false; };
+                    } else { ploop = false; };
                 };
             } else {
                 pw = parseVariable(sourceText, s); Res { st: pwState, out: pwOk } = pw;
@@ -9684,23 +9749,13 @@ fn enumStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
                         } else {
                             s = restore(akState, akSave);
                             if !isTypeParamName(&pwValue) {
-                                okParams = false; pploop = false;
+                                okParams = false; ploop = false;
                             } else {
-                                br = parseTraitBoundList(sourceText, s, &pwValue); Res { st: bState, out: bOk } = br;
-                                if bOk is Option::None { okParams = false; s = bState; pploop = false; }
+                                br = parseTypeBoundAndOutlives(sourceText, s, Type::TParam { name: clone(pwValue), kind: ParamKind::TypeParam }, &pwValue); Res { st: bState, out: bOk } = br;
+                                if bOk is Option::None { okParams = false; s = bState; ploop = false; }
                                 else {
-                                    bVal = (bOk as Option::Some).value;
-                                    bl = boundsList(bState, &bVal); Res { st: blState, out: blOk } = bl;
-                                    if blOk is Option::None { okParams = false; s = blState; pploop = false; }
-                                    else {
-                                        pt = putTypeNode(blState, Type::TParam { name: clone(pwValue), kind: ParamKind::TypeParam }); Res { st: ptState, out: ptOk } = pt;
-                                        if ptOk is Option::None { okParams = false; s = ptState; ploop = false; }
-                                        else {
-                                            wp = emit(ptState, AstNode::WherePred { value: AstWherePred::TypeBound { ty: (ptOk as Option::Some).value, bs: (blOk as Option::Some).value } }); Res { st: wpState, out: wpOk } = wp;
-                                            if wpOk is Option::None { okParams = false; s = wpState; pploop = false; }
-                                            else { inlineWhereIds.push((wpOk as Option::Some).value); s = wpState; };
-                                        };
-                                    };
+                                    for widB in (bOk as Option::Some).value { inlineWhereIds.push(widB); };
+                                    s = bState;
                                 };
                             };
                         };
@@ -9878,6 +9933,13 @@ fn parseBoundArgList(sourceText: &lex::LexedSource, st: St) -> Res<BoundArgListO
             if acOk is Option::Some {
                 cs.push((acOk as Option::Some).value);
                 s = acState;
+            } else if atKind(sourceText, &acState, lex::TokenKind::Lifetime) {
+                ltA = lifetimeArgument(sourceText, acState); Res { st: ltAS, out: ltAO } = ltA;
+                if ltAO is Option::None { return Res<BoundArgListOut> { st: ltAS, out: Option::None }; };
+                ltV = (ltAO as Option::Some).value;
+                ltNm = if ltV is Lifetime::LStatic { String::fromStr("'static") } else if ltV is Lifetime::LParam { clone((ltV as Lifetime::LParam).name) } else { String::fromStr("'_") };
+                args.push(Type::TParam { name: ltNm, kind: ParamKind::TypeParam });
+                s = ltAS;
             } else {
                 ty = typeAnnotation(sourceText, acState); Res { st: resultPartstyState, out: resultPartstyOk } = ty;
                 if resultPartstyOk is Option::None { return Res<BoundArgListOut> { st: resultPartstyState, out: Option::None }; };
@@ -9950,7 +10012,13 @@ fn parseTraitRefItem(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = baState;
     argVs = [];
     for ty in &baVal.types {
-        argVs.push(ArgV { isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: clone(ty) });
+        if ty is Type::TParam && (ty as Type::TParam).name.startsWith("'") {
+            lnm = (ty as Type::TParam).name;
+            lv = if lnm.eqStr("'static") { Lifetime::LStatic } else if lnm.eqStr("'_") { Lifetime::LScoped } else { Lifetime::LParam { name: clone(lnm) } };
+            argVs.push(ArgV { isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: lv, ty: Type::TInt });
+        } else {
+            argVs.push(ArgV { isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: clone(ty) });
+        };
     };
     nn = putName(s, &trName); Res { st: nnState, out: nnOk } = nn;
     if nnOk is Option::None { return Res<Int> { st: nnState, out: Option::None }; };
@@ -9969,6 +10037,83 @@ fn atWhereStop(sourceText: &lex::LexedSource, s: &St) -> Bool ~ {
         || atKind(sourceText, s, lex::TokenKind::KwShrinks)
         || (atKind(sourceText, s, lex::TokenKind::Ident) && (lex::tokIsText(sourceText, s.pos, "counting") || lex::tokIsText(sourceText, s.pos, "parts")));
 };
+fn parseTypeBoundAndOutlives(sourceText: &lex::LexedSource, st: St, lhsTy: Type, targetName: &String) -> Res<List<Int>> ~ {
+    s = st;
+    boundIds = [];
+    outlivesLts = [];
+    loop = true;
+    while loop ~ {
+        if atKind(sourceText, &s, lex::TokenKind::Lifetime) {
+            ltR = lifetimeArgument(sourceText, s); Res { st: ltS, out: ltO } = ltR;
+            if ltO is Option::None { return Res<List<Int>> { st: ltS, out: Option::None }; };
+            outlivesLts.push((ltO as Option::Some).value);
+            s = ltS;
+        } else {
+            tr = qualifiedName(sourceText, s); Res { st: trState, out: trOk } = tr;
+            if trOk is Option::None { return Res<List<Int>> { st: trState, out: Option::None }; };
+            trName = (trOk as Option::Some).value;
+            s = trState;
+            targs = [];
+            csIds = [];
+            if isFnKind(&trName) && atKind(sourceText, &s, lex::TokenKind::LParen) {
+                sh = fnShape(sourceText, s, trName); Res { st: shState, out: shOk } = sh;
+                if shOk is Option::None { return Res<List<Int>> { st: shState, out: Option::None }; };
+                shVal = (shOk as Option::Some).value;
+                s = shState;
+                m = mintFnTrait(s, &shVal); Res { st: mState, out: mOk } = m;
+                if mOk is Option::None { return Res<List<Int>> { st: mState, out: Option::None }; };
+                s = mState;
+                trName = clone(shVal.canonical);
+                for ta in &shVal.traitArgTys { targs.push(clone(ta)); };
+            } else {
+                ba = parseBoundArgList(sourceText, s); Res { st: baState, out: baOk } = ba;
+                if baOk is Option::None { return Res<List<Int>> { st: baState, out: Option::None }; };
+                baVal = (baOk as Option::Some).value;
+                targs = baVal.types;
+                csIds = baVal.constraints;
+                s = baState;
+            };
+            pn = putName(s, targetName); Res { st: pnState, out: pnOk } = pn;
+            if pnOk is Option::None { return Res<List<Int>> { st: pnState, out: Option::None }; };
+            tn = putName(pnState, &trName); Res { st: tnState, out: tnOk } = tn;
+            if tnOk is Option::None { return Res<List<Int>> { st: tnState, out: Option::None }; };
+            ts = putTypesNodes(tnState, &targs); Res { st: tsState, out: tsOk } = ts;
+            if tsOk is Option::None { return Res<List<Int>> { st: tsState, out: Option::None }; };
+            csl = assocConstraintsList(tsState, &csIds); Res { st: csState, out: csOk } = csl;
+            if csOk is Option::None { return Res<List<Int>> { st: csState, out: Option::None }; };
+            bn = emit(csState, AstNode::Bound { value: AstBound { p: (pnOk as Option::Some).value, n: (tnOk as Option::Some).value, ts: (tsOk as Option::Some).value, cs: (csOk as Option::Some).value } });
+            Res { st: bnState, out: bnOk } = bn;
+            if bnOk is Option::None { return Res<List<Int>> { st: bnState, out: Option::None }; };
+            s = bnState;
+            boundIds.push((bnOk as Option::Some).value);
+        };
+        if atKind(sourceText, &s, lex::TokenKind::Plus) { s = St { pos: s.pos + 1, ..s }; } else { loop = false; };
+    };
+    outPreds = [];
+    if size(&boundIds) > 0 {
+        bl = boundsList(s, &boundIds); Res { st: blS, out: blO } = bl;
+        if blO is Option::None { return Res<List<Int>> { st: blS, out: Option::None }; };
+        tn = putTypeNode(blS, clone(lhsTy)); Res { st: tnS, out: tnO } = tn;
+        if tnO is Option::None { return Res<List<Int>> { st: tnS, out: Option::None }; };
+        wp = emit(tnS, AstNode::WherePred { value: AstWherePred::TypeBound { ty: (tnO as Option::Some).value, bs: (blO as Option::Some).value } });
+        Res { st: wpS, out: wpO } = wp;
+        if wpO is Option::None { return Res<List<Int>> { st: wpS, out: Option::None }; };
+        outPreds.push((wpO as Option::Some).value);
+        s = wpS;
+    };
+    for ol in &outlivesLts {
+        tn2 = putTypeNode(s, clone(lhsTy)); Res { st: tn2S, out: tn2O } = tn2;
+        if tn2O is Option::None { return Res<List<Int>> { st: tn2S, out: Option::None }; };
+        ln2 = putLifetimeNode(tn2S, clone(ol)); Res { st: ln2S, out: ln2O } = ln2;
+        if ln2O is Option::None { return Res<List<Int>> { st: ln2S, out: Option::None }; };
+        wp2 = emit(ln2S, AstNode::WherePred { value: AstWherePred::TypeOutlives { ty: (tn2O as Option::Some).value, lt: (ln2O as Option::Some).value } });
+        Res { st: wp2S, out: wp2O } = wp2;
+        if wp2O is Option::None { return Res<List<Int>> { st: wp2S, out: Option::None }; };
+        outPreds.push((wp2O as Option::Some).value);
+        s = wp2S;
+    };
+    return ok(s, outPreds);
+};
 fn parseOptWhereClause(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
     s = st;
     if !atKind(sourceText, &s, lex::TokenKind::KwWhere) { return ok(s, []); };
@@ -9979,25 +10124,43 @@ fn parseOptWhereClause(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> 
         while loop ~ {
             saveP = checkpoint(&s);
             parsedPred = false;
-            if !atKind(sourceText, &s, lex::TokenKind::KwConst) {
+            if atKind(sourceText, &s, lex::TokenKind::Lifetime) {
+                lhsLtR = lifetimeArgument(sourceText, s); Res { st: llS, out: llO } = lhsLtR;
+                if llO is Option::Some && atKind(sourceText, &llS, lex::TokenKind::Colon) {
+                    lhsLtVal = (llO as Option::Some).value;
+                    s2 = St { pos: llS.pos + 1, ..llS };
+                    oloop = true;
+                    while oloop ~ {
+                        rhsLtR = lifetimeArgument(sourceText, s2); Res { st: rlS, out: rlO } = rhsLtR;
+                        if rlO is Option::None { return Res<List<Int>> { st: rlS, out: Option::None }; };
+                        ln1 = putLifetimeNode(rlS, clone(lhsLtVal)); Res { st: l1S, out: l1O } = ln1;
+                        if l1O is Option::None { return Res<List<Int>> { st: l1S, out: Option::None }; };
+                        ln2 = putLifetimeNode(l1S, (rlO as Option::Some).value); Res { st: l2S, out: l2O } = ln2;
+                        if l2O is Option::None { return Res<List<Int>> { st: l2S, out: Option::None }; };
+                        wpL = emit(l2S, AstNode::WherePred { value: AstWherePred::LifetimeOutlives { lhs: (l1O as Option::Some).value, rhs: (l2O as Option::Some).value } });
+                        Res { st: wpLS, out: wpLO } = wpL;
+                        if wpLO is Option::None { return Res<List<Int>> { st: wpLS, out: Option::None }; };
+                        preds.push((wpLO as Option::Some).value);
+                        s2 = wpLS;
+                        if atKind(sourceText, &s2, lex::TokenKind::Plus) { s2 = St { pos: s2.pos + 1, ..s2 }; } else { oloop = false; };
+                    };
+                    s = s2;
+                    parsedPred = true;
+                } else {
+                    s = restore(llS, clone(saveP));
+                };
+            };
+            if !parsedPred && !atKind(sourceText, &s, lex::TokenKind::KwConst) {
                 lt = typeAnnotation(sourceText, s); Res { st: ltState, out: ltOk } = lt;
                 if ltOk is Option::Some {
                     lhsTy = (ltOk as Option::Some).value;
                     if atKind(sourceText, &ltState, lex::TokenKind::Colon) {
                         s2 = ltState; s2.pos = s2.pos + 1;
                         tname = renderTypeName(clone(lhsTy));
-                        br = parseTraitBoundList(sourceText, s2, &tname); Res { st: bState, out: bOk } = br;
+                        br = parseTypeBoundAndOutlives(sourceText, s2, lhsTy, &tname); Res { st: bState, out: bOk } = br;
                         if bOk is Option::None { return Res<List<Int>> { st: bState, out: Option::None }; };
-                        bVal = (bOk as Option::Some).value;
-                        bl = boundsList(bState, &bVal); Res { st: blState, out: blOk } = bl;
-                        if blOk is Option::None { return Res<List<Int>> { st: blState, out: Option::None }; };
-                        tn = putTypeNode(blState, lhsTy); Res { st: tnState, out: tnOk } = tn;
-                        if tnOk is Option::None { return Res<List<Int>> { st: tnState, out: Option::None }; };
-                        wp = emit(tnState, AstNode::WherePred { value: AstWherePred::TypeBound { ty: (tnOk as Option::Some).value, bs: (blOk as Option::Some).value } });
-                        Res { st: wpState, out: wpOk } = wp;
-                        if wpOk is Option::None { return Res<List<Int>> { st: wpState, out: Option::None }; };
-                        preds.push((wpOk as Option::Some).value);
-                        s = wpState;
+                        for pidB in (bOk as Option::Some).value { preds.push(pidB); };
+                        s = bState;
                         parsedPred = true;
                     } else if atKind(sourceText, &ltState, lex::TokenKind::Eq) && !atKindAt(sourceText, &ltState, 1, lex::TokenKind::Eq) {
                         s2 = ltState; s2.pos = s2.pos + 1;
@@ -10326,21 +10489,33 @@ fn traitStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         okParams = true;
         tmp = [];
         while loop ~ {
-            w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
-            if resultPartswOk is Option::None { okParams = false; s = resultPartswState; loop = false; }
-            else {
-                resultPartswValue = (resultPartswOk as Option::Some).value;
-                s = resultPartswState;
-                tmp.push(resultPartswValue);
-                if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+            if atKind(sourceText, s, lex::TokenKind::Lifetime) {
+                ltn = lex::tokStr(sourceText, s.pos);
+                if ltn.same("'static") || ltn.same("'_") || !isLifetimeParamNameStr(&ltn) { okParams = false; loop = false; }
+                else {
+                    s.pos = s.pos + 1;
+                    tmp.push(ltn.toString());
+                    if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+                };
+            } else {
+                w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
+                if resultPartswOk is Option::None { okParams = false; s = resultPartswState; loop = false; }
+                else {
+                    resultPartswValue = (resultPartswOk as Option::Some).value;
+                    s = resultPartswState;
+                    tmp.push(resultPartswValue);
+                    if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+                };
             };
         };
         if okParams && atKind(sourceText, s, lex::TokenKind::Gt) { s.pos = s.pos + 1; params = tmp; } else { s = restore(s, save); };
     };
     if isBuiltinTypeName(name) { return fail(s, cat3(name, String::fromStr(" is a builtin type and cannot be a trait name"), String::new())); };
-    for p in params { if !isTypeParamName(p) { return fail(s, cat3(cat3(String::fromStr("trait "), name, String::fromStr(" has a size parameter: a trait has types only")), String::new(), String::new())); }; };
+    for p in params { if !isTypeParamName(p) && !isLifetimeParamName(p) { return fail(s, cat3(cat3(String::fromStr("trait "), name, String::fromStr(" has a size parameter: a trait has types and lifetimes only")), String::new(), String::new())); }; };
     outerParams = clone(s.typeParams);
-    s = St { typeParams: clone(params), ..s };
+    trTypeParams = [];
+    for p in &params { if isTypeParamName(p) { trTypeParams.push(clone(p)); }; };
+    s = St { typeParams: trTypeParams, ..s };
     s = shadowCtors(s, name);
     s = removeTypeInfo(s, name);
     if size(params) > 0 { s = setGenerics(s, name, params); } else { s = removeGenerics(s, name); };
@@ -10471,8 +10646,10 @@ fn traitFunction(sourceText: &lex::LexedSource, st: St, isGhost: Bool) -> Res<In
     resultPartsvValue = (resultPartsvOk as Option::Some).value;
     fname = resultPartsvValue;
     s = resultPartsvState;
-    // optional generic type parameters on trait method, e.g. `fn alloc<T>(...)`
+    // optional generic type/lifetime parameters on trait method, e.g. `fn alloc<'a: 'b, 'b, T: 'a>(...)`
     methodTps = [];
+    methodSizes = [];
+    inlineTfWhereIds = [];
     outerTps = clone(s.typeParams);
     if atKind(sourceText, s, lex::TokenKind::Lt) {
         saveTp = checkpoint(s);
@@ -10480,22 +10657,94 @@ fn traitFunction(sourceText: &lex::LexedSource, st: St, isGhost: Bool) -> Res<In
         tloop = true;
         okTp = true;
         while tloop ~ {
-            tw = parseVariable(sourceText, sTp); Res { st: twState, out: twOk } = tw;
-            if twOk is Option::None { okTp = false; sTp = twState; tloop = false; }
-            else {
-                methodTps.push((twOk as Option::Some).value);
-                sTp = twState;
-                if atKind(sourceText, sTp, lex::TokenKind::Comma) { sTp.pos = sTp.pos + 1; } else { tloop = false; };
+            if atKind(sourceText, sTp, lex::TokenKind::Lifetime) {
+                mltn = lex::tokStr(sourceText, sTp.pos);
+                if mltn.same("'static") || mltn.same("'_") || !isLifetimeParamNameStr(&mltn) { okTp = false; tloop = false; }
+                else {
+                    mltnStr = mltn.toString();
+                    sTp.pos = sTp.pos + 1;
+                    if atKind(sourceText, sTp, lex::TokenKind::Colon) {
+                        sTp.pos = sTp.pos + 1;
+                        oloopM = true;
+                        while oloopM && okTp ~ {
+                            rlM = lifetimeArgument(sourceText, sTp); Res { st: rlMS, out: rlMO } = rlM;
+                            if rlMO is Option::None { okTp = false; sTp = rlMS; oloopM = false; }
+                            else {
+                                ln1M = putLifetimeNode(rlMS, Lifetime::LParam { name: clone(mltnStr) }); Res { st: l1MS, out: l1MO } = ln1M;
+                                if l1MO is Option::None { okTp = false; sTp = l1MS; oloopM = false; }
+                                else {
+                                    ln2M = putLifetimeNode(l1MS, (rlMO as Option::Some).value); Res { st: l2MS, out: l2MO } = ln2M;
+                                    if l2MO is Option::None { okTp = false; sTp = l2MS; oloopM = false; }
+                                    else {
+                                        wpLM = emit(l2MS, AstNode::WherePred { value: AstWherePred::LifetimeOutlives { lhs: (l1MO as Option::Some).value, rhs: (l2MO as Option::Some).value } }); Res { st: wpLMS, out: wpLMO } = wpLM;
+                                        if wpLMO is Option::None { okTp = false; sTp = wpLMS; oloopM = false; }
+                                        else {
+                                            inlineTfWhereIds.push((wpLMO as Option::Some).value);
+                                            sTp = wpLMS;
+                                            if atKind(sourceText, sTp, lex::TokenKind::Plus) { sTp.pos = sTp.pos + 1; } else { oloopM = false; };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    if okTp {
+                        methodSizes.push(mltnStr);
+                        if atKind(sourceText, sTp, lex::TokenKind::Comma) { sTp.pos = sTp.pos + 1; } else { tloop = false; };
+                    } else { tloop = false; };
+                };
+            } else {
+                tw = parseVariable(sourceText, sTp); Res { st: twState, out: twOk } = tw;
+                if twOk is Option::None { okTp = false; sTp = twState; tloop = false; }
+                else {
+                    tpNmM = (twOk as Option::Some).value;
+                    sTp = twState;
+                    if atKind(sourceText, sTp, lex::TokenKind::Colon) {
+                        sTp.pos = sTp.pos + 1;
+                        oloopT = true;
+                        while oloopT && okTp ~ {
+                            if atKind(sourceText, sTp, lex::TokenKind::Lifetime) {
+                                rlT = lifetimeArgument(sourceText, sTp); Res { st: rlTS, out: rlTO } = rlT;
+                                if rlTO is Option::None { okTp = false; sTp = rlTS; oloopT = false; }
+                                else {
+                                    tyNM = emit(rlTS, AstNode::Type { value: Type::TParam { name: clone(tpNmM), kind: ParamKind::TypeParam } }); Res { st: tyNMS, out: tyNMO } = tyNM;
+                                    if tyNMO is Option::None { okTp = false; sTp = tyNMS; oloopT = false; }
+                                    else {
+                                        ltNM = putLifetimeNode(tyNMS, (rlTO as Option::Some).value); Res { st: ltNMS, out: ltNMO } = ltNM;
+                                        if ltNMO is Option::None { okTp = false; sTp = ltNMS; oloopT = false; }
+                                        else {
+                                            wpTM = emit(ltNMS, AstNode::WherePred { value: AstWherePred::TypeOutlives { ty: (tyNMO as Option::Some).value, lt: (ltNMO as Option::Some).value } }); Res { st: wpTMS, out: wpTMO } = wpTM;
+                                            if wpTMO is Option::None { okTp = false; sTp = wpTMS; oloopT = false; }
+                                            else {
+                                                inlineTfWhereIds.push((wpTMO as Option::Some).value);
+                                                sTp = wpTMS;
+                                                if atKind(sourceText, sTp, lex::TokenKind::Plus) { sTp.pos = sTp.pos + 1; } else { oloopT = false; };
+                                            };
+                                        };
+                                    };
+                                };
+                            } else {
+                                okTp = false; oloopT = false;
+                            };
+                        };
+                    };
+                    if okTp {
+                        methodTps.push(tpNmM);
+                        if atKind(sourceText, sTp, lex::TokenKind::Comma) { sTp.pos = sTp.pos + 1; } else { tloop = false; };
+                    } else { tloop = false; };
+                };
             };
         };
         if okTp && atKind(sourceText, sTp, lex::TokenKind::Gt) {
             s = sTp; s.pos = s.pos + 1;
             newTps = clone(outerTps);
-            for tp in &methodTps { newTps.push(clone(tp)); };
+            for tp in &methodTps { if isTypeParamName(tp) { newTps.push(clone(tp)); }; };
             s.typeParams = newTps;
         } else {
             s = restore(sTp, saveTp);
             methodTps = [];
+            methodSizes = [];
+            inlineTfWhereIds = [];
         };
     };
     h = functHeaderWithSelf(sourceText, s, true); Res { st: resultPartshState, out: resultPartshOk } = h;
@@ -10530,7 +10779,7 @@ fn traitFunction(sourceText: &lex::LexedSource, st: St, isGhost: Bool) -> Res<In
     hnames = resultPartshValue.names;
     hins = resultPartshValue.ins;
     houts = resultPartshValue.outs;
-    sig = signatureNode(s, &resultPartshValue.types, resultPartshValue.ret, [], &methodTps, &resultPartshValue.writes, &resultPartshValue.froms); Res { st: resultPartssigState, out: resultPartssigOk } = sig;
+    sig = signatureNode(s, &resultPartshValue.types, resultPartshValue.ret, &methodSizes, &methodTps, &resultPartshValue.writes, &resultPartshValue.froms); Res { st: resultPartssigState, out: resultPartssigOk } = sig;
     if resultPartssigOk is Option::None { return Res<Int> { st: resultPartssigState, out: resultPartssigOk }; };
     resultPartssigValue = (resultPartssigOk as Option::Some).value;
     s = resultPartssigState;
@@ -10550,6 +10799,10 @@ fn traitFunction(sourceText: &lex::LexedSource, st: St, isGhost: Bool) -> Res<In
     if resultPartsolOk is Option::None { return Res<Int> { st: resultPartsolState, out: resultPartsolOk }; };
     resultPartsolValue = (resultPartsolOk as Option::Some).value;
     s = resultPartsolState;
+    if size(&inlineTfWhereIds) > 0 {
+        for twid in &tfWhereIds { inlineTfWhereIds.push(twid); };
+        tfWhereIds = inlineTfWhereIds;
+    };
     whL = wherePredsList(s, &tfWhereIds); Res { st: whLState, out: whLOk } = whL;
     if whLOk is Option::None { return Res<Int> { st: whLState, out: Option::None }; };
     whNode = (whLOk as Option::Some).value;
@@ -10697,8 +10950,10 @@ fn liftFnProjType(t: Type, params: List<String>, args: List<Type>) -> LiftFnOut 
         return LiftFnOut { ty: Type::TRef { inner: Box::new(r.ty), lt: trLt }, params: r.params, args: r.args };
     };
     if t is Type::TMutRef {
-        r = liftFnProjType(Box::unbox((t as Type::TMutRef).inner), params, args);
-        return LiftFnOut { ty: Type::TMutRef { inner: Box::new(r.ty) }, params: r.params, args: r.args };
+        tm = t as Type::TMutRef;
+        tmLt = clone(tm.lt);
+        r = liftFnProjType(clone(Box::unbox(tm.inner)), params, args);
+        return LiftFnOut { ty: Type::TMutRef { inner: Box::new(r.ty), lt: tmLt }, params: r.params, args: r.args };
     };
     if t is Type::TNamed {
         nt = t as Type::TNamed;
@@ -10865,7 +11120,7 @@ fn mintFnTrait(st: St, shape: &FnShape) -> Res<Int> ~ {
     };
     receiver = namedTypeOf(String::fromStr("Self"), []);
     if shape.kind.eqStr("ref") || shape.kind.eqStr("thin") { receiver = Type::TRef { inner: Box::new(namedTypeOf(String::fromStr("Self"), [])), lt: Lifetime::LScoped }; };
-    if shape.kind.eqStr("mut") { receiver = Type::TMutRef { inner: Box::new(namedTypeOf(String::fromStr("Self"), [])) }; };
+    if shape.kind.eqStr("mut") { receiver = Type::TMutRef { inner: Box::new(namedTypeOf(String::fromStr("Self"), [])), lt: Lifetime::LScoped }; };
     allTypes = [receiver];
     shapeTypes = clone(shape.types);
     for t in &shapeTypes { allTypes.push(clone(t)); };
@@ -10933,12 +11188,27 @@ fn mintFnTrait(st: St, shape: &FnShape) -> Res<Int> ~ {
     return ok(resultPartstdState, resultPartstdValue);
 };
 fn oneGenericParam(sourceText: &lex::LexedSource, st: St) -> Res<GenParam> ~ {
-    empty = GenParam { name: String::new(), boundTraits: [], boundArgs: [], boundShapes: [], boundConstraints: [] };
+    empty = GenParam { name: String::new(), boundTraits: [], boundArgs: [], boundShapes: [], boundConstraints: [], outlivesLts: [] };
     if atKind(sourceText, &st, lex::TokenKind::Lifetime) {
         ltn = lex::tokStr(sourceText, st.pos);
         if ltn.same("'static") { return fail(st, String::fromStr("cannot declare 'static as a lifetime parameter")); };
+        if ltn.same("'_") { return fail(st, String::fromStr("cannot declare '_ as a lifetime parameter")); };
         if !isLifetimeParamNameStr(&ltn) { return fail(st, "lifetime parameter must start with a lowercase letter: ".concat(&ltn)); };
-        st.pos = st.pos + 1; return ok(st, GenParam { name: ltn.toString(), boundTraits: [], boundArgs: [], boundShapes: [], boundConstraints: [] });
+        ltnStr = ltn.toString();
+        sL = st; sL.pos = sL.pos + 1;
+        olts = [];
+        if atKind(sourceText, &sL, lex::TokenKind::Colon) {
+            sL.pos = sL.pos + 1;
+            oloop = true;
+            while oloop ~ {
+                rl = lifetimeArgument(sourceText, sL); Res { st: rlState, out: rlOk } = rl;
+                if rlOk is Option::None { return Res<GenParam> { st: rlState, out: Option::None }; };
+                olts.push((rlOk as Option::Some).value);
+                sL = rlState;
+                if atKind(sourceText, &sL, lex::TokenKind::Plus) { sL.pos = sL.pos + 1; } else { oloop = false; };
+            };
+        };
+        return ok(sL, GenParam { name: ltnStr, boundTraits: [], boundArgs: [], boundShapes: [], boundConstraints: [], outlivesLts: olts });
     };
     dots = atKind(sourceText, &st, lex::TokenKind::DotDot);
     startPos = st.pos;
@@ -10953,6 +11223,7 @@ fn oneGenericParam(sourceText: &lex::LexedSource, st: St) -> Res<GenParam> ~ {
     argss = [];
     shapes = [];
     conss = [];
+    olts = [];
     if atKind(sourceText, s, lex::TokenKind::Colon) {
         // Region parameter `a: Alloc`
         if !dots && !isTypeParamName(&resultPartsvValue) {
@@ -10960,46 +11231,91 @@ fn oneGenericParam(sourceText: &lex::LexedSource, st: St) -> Res<GenParam> ~ {
             sReg = s; sReg.pos = sReg.pos + 1;
             ak = parseVariable(sourceText, sReg); Res { st: akState, out: akOk } = ak;
             if akOk is Option::Some && (akOk as Option::Some).value.eqStr("Alloc") {
-                return ok(akState, GenParam { name: catStrS("@", resultPartsvValue), boundTraits: [], boundArgs: [], boundShapes: [], boundConstraints: [] });
+                return ok(akState, GenParam { name: catStrS("@", resultPartsvValue), boundTraits: [], boundArgs: [], boundShapes: [], boundConstraints: [], outlivesLts: [] });
             };
             s = restore(akState, saveReg);
         };
         s = St { pos: s.pos + 1, inPackBound: dots, ..s };
         loop = true;
         while loop ~ {
-            t = qualifiedName(sourceText, s); Res { st: resultPartstState, out: resultPartstOk } = t;
-            if resultPartstOk is Option::None { return Res<GenParam> { st: St { inPackBound: false, ..resultPartstState }, out: Option::None }; };
-            resultPartstValue = (resultPartstOk as Option::Some).value;
-            s = resultPartstState;
-            retired = retiredFnKindError(&resultPartstValue);
-            if size(retired.bytes) > 0 { return fail(St { inPackBound: false, ..s }, retired); };
-            if isFnKind(&resultPartstValue) && atKind(sourceText, s, lex::TokenKind::LParen) {
-                sh = fnShape(sourceText, s, resultPartstValue); Res { st: resultPartsshState, out: resultPartsshOk } = sh;
-                if resultPartsshOk is Option::None { return Res<GenParam> { st: St { inPackBound: false, ..resultPartsshState }, out: Option::None }; };
-                resultPartsshValue = (resultPartsshOk as Option::Some).value;
-                s = resultPartsshState;
-                traits.push(clone(resultPartsshValue.canonical));
-                targs = [];
-                for ta in &resultPartsshValue.traitArgTys { targs.push(clone(ta)); };
-                argss.push(targs);
-                shapes.push(resultPartsshValue);
-                conss.push([]);
+            if atKind(sourceText, s, lex::TokenKind::Lifetime) {
+                rl2 = lifetimeArgument(sourceText, s); Res { st: rl2S, out: rl2O } = rl2;
+                if rl2O is Option::None { return Res<GenParam> { st: St { inPackBound: false, ..rl2S }, out: Option::None }; };
+                olts.push((rl2O as Option::Some).value);
+                s = rl2S;
                 if atKind(sourceText, s, lex::TokenKind::Plus) { s.pos = s.pos + 1; } else { loop = false; };
             } else {
-                ba = parseBoundArgList(sourceText, s); Res { st: baState, out: baOk } = ba;
-                if baOk is Option::None { return Res<GenParam> { st: St { inPackBound: false, ..baState }, out: Option::None }; };
-                baVal = (baOk as Option::Some).value;
-                s = baState;
-                traits.push(resultPartstValue);
-                argss.push(baVal.types);
-                shapes.push(emptyFnShape());
-                conss.push(baVal.constraints);
-                if atKind(sourceText, s, lex::TokenKind::Plus) { s.pos = s.pos + 1; } else { loop = false; };
+                t = qualifiedName(sourceText, s); Res { st: resultPartstState, out: resultPartstOk } = t;
+                if resultPartstOk is Option::None { return Res<GenParam> { st: St { inPackBound: false, ..resultPartstState }, out: Option::None }; };
+                resultPartstValue = (resultPartstOk as Option::Some).value;
+                s = resultPartstState;
+                retired = retiredFnKindError(&resultPartstValue);
+                if size(retired.bytes) > 0 { return fail(St { inPackBound: false, ..s }, retired); };
+                if isFnKind(&resultPartstValue) && atKind(sourceText, s, lex::TokenKind::LParen) {
+                    sh = fnShape(sourceText, s, resultPartstValue); Res { st: resultPartsshState, out: resultPartsshOk } = sh;
+                    if resultPartsshOk is Option::None { return Res<GenParam> { st: St { inPackBound: false, ..resultPartsshState }, out: Option::None }; };
+                    resultPartsshValue = (resultPartsshOk as Option::Some).value;
+                    s = resultPartsshState;
+                    traits.push(clone(resultPartsshValue.canonical));
+                    targs = [];
+                    for ta in &resultPartsshValue.traitArgTys { targs.push(clone(ta)); };
+                    argss.push(targs);
+                    shapes.push(resultPartsshValue);
+                    conss.push([]);
+                    if atKind(sourceText, s, lex::TokenKind::Plus) { s.pos = s.pos + 1; } else { loop = false; };
+                } else {
+                    ba = parseBoundArgList(sourceText, s); Res { st: baState, out: baOk } = ba;
+                    if baOk is Option::None { return Res<GenParam> { st: St { inPackBound: false, ..baState }, out: Option::None }; };
+                    baVal = (baOk as Option::Some).value;
+                    s = baState;
+                    traits.push(resultPartstValue);
+                    argss.push(baVal.types);
+                    shapes.push(emptyFnShape());
+                    conss.push(baVal.constraints);
+                    if atKind(sourceText, s, lex::TokenKind::Plus) { s.pos = s.pos + 1; } else { loop = false; };
+                };
             };
         };
         s.inPackBound = false;
     };
-    return ok(s, GenParam { name: resultPartsvValue, boundTraits: traits, boundArgs: argss, boundShapes: shapes, boundConstraints: conss });
+    return ok(s, GenParam { name: resultPartsvValue, boundTraits: traits, boundArgs: argss, boundShapes: shapes, boundConstraints: conss, outlivesLts: olts });
+};
+fn genParamOutlivesPreds(st: St, gps: &List<GenParam>) -> Res<List<Int>> ~ {
+    s = st;
+    out = [];
+    for gp in gps {
+        if size(&gp.outlivesLts) > 0 {
+            if !isLifetimeParamName(&gp.name) && !isTypeParamName(&gp.name) {
+                return fail(s, cat3(String::fromStr("size parameter "), clone(gp.name), String::fromStr(" cannot have a lifetime outlives bound")));
+            };
+            if isLifetimeParamName(&gp.name) {
+                for rl in &gp.outlivesLts {
+                    ln1 = putLifetimeNode(s, Lifetime::LParam { name: clone(gp.name) }); Res { st: l1S, out: l1O } = ln1;
+                    if l1O is Option::None { return Res<List<Int>> { st: l1S, out: Option::None }; };
+                    ln2 = putLifetimeNode(l1S, clone(rl)); Res { st: l2S, out: l2O } = ln2;
+                    if l2O is Option::None { return Res<List<Int>> { st: l2S, out: Option::None }; };
+                    wp = emit(l2S, AstNode::WherePred { value: AstWherePred::LifetimeOutlives { lhs: (l1O as Option::Some).value, rhs: (l2O as Option::Some).value } });
+                    Res { st: wpS, out: wpO } = wp;
+                    if wpO is Option::None { return Res<List<Int>> { st: wpS, out: Option::None }; };
+                    out.push((wpO as Option::Some).value);
+                    s = wpS;
+                };
+            } else {
+                for rl in &gp.outlivesLts {
+                    tn1 = putTypeNode(s, Type::TParam { name: clone(gp.name), kind: ParamKind::TypeParam }); Res { st: t1S, out: t1O } = tn1;
+                    if t1O is Option::None { return Res<List<Int>> { st: t1S, out: Option::None }; };
+                    ln2 = putLifetimeNode(t1S, clone(rl)); Res { st: l2S, out: l2O } = ln2;
+                    if l2O is Option::None { return Res<List<Int>> { st: l2S, out: Option::None }; };
+                    wp = emit(l2S, AstNode::WherePred { value: AstWherePred::TypeOutlives { ty: (t1O as Option::Some).value, lt: (l2O as Option::Some).value } });
+                    Res { st: wpS, out: wpO } = wp;
+                    if wpO is Option::None { return Res<List<Int>> { st: wpS, out: Option::None }; };
+                    out.push((wpO as Option::Some).value);
+                    s = wpS;
+                };
+            };
+        };
+    };
+    return ok(s, out);
 };
 fn boundsNodes(st: St, gps: &List<GenParam>) -> Res<List<Int>> ~ {
     s = st;
@@ -11159,6 +11475,10 @@ fn functStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if resultPartsassignOk is Option::None { return Res<Int> { st: resultPartsassignState, out: resultPartsassignOk }; };
     resultPartsassignValue = (resultPartsassignOk as Option::Some).value;
     s = resultPartsassignState;
+    olFnR = genParamOutlivesPreds(s, &gps); Res { st: olFnS, out: olFnO } = olFnR;
+    if olFnO is Option::None { return Res<Int> { st: olFnS, out: Option::None }; };
+    s = olFnS;
+    for olP in (olFnO as Option::Some).value { fnWhereIds.push(olP); };
     hasBounds = false;
     for gp in gps { if size(gp.boundTraits) > 0 { hasBounds = true; }; };
     if !hasBounds && size(packName.bytes) = 0 { return wrapWithWhere(s, &fnWhereIds, resultPartsassignValue); };
@@ -11653,7 +11973,10 @@ fn implStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     iwR = parseOptWhereClause(sourceText, s); Res { st: iwState, out: iwOk } = iwR;
     if iwOk is Option::None { return Res<Int> { st: St { typeParams: outerWhereParams, ..iwState }, out: Option::None }; };
     implWhereIds = (iwOk as Option::Some).value;
-    s = St { typeParams: outerWhereParams, ..iwState };
+    olImR = genParamOutlivesPreds(iwState, &implBoundsGps); Res { st: olImS, out: olImO } = olImR;
+    if olImO is Option::None { return Res<Int> { st: St { typeParams: outerWhereParams, ..olImS }, out: Option::None }; };
+    for olImP in (olImO as Option::Some).value { implWhereIds.push(olImP); };
+    s = St { typeParams: outerWhereParams, ..olImS };
     if !atKind(sourceText, s, lex::TokenKind::LBrace) { return fail(s, String::fromStr("expected {")); };
     s.pos = s.pos + 1;
     written = [];
@@ -12209,14 +12532,25 @@ fn fileTypeAt(ts: &List<Token>, pos: Int) -> Parsed<Type> [{ affirm pos >= 0; af
     prim = primitiveFromWire(&kw);
     if prim is Option::Some { return fileDone(primitiveToType((prim as Option::Some).value), next); };
     if next >= size(ts) { return fileFailed(ts); };
-    if kw.eqStr("ref") || kw.eqStr("mutref") || kw.eqStr("addr") || kw.eqStr("block") || kw.eqStr("uninit") {
+    if kw.eqStr("ref") || kw.eqStr("sref") || kw.eqStr("mutref") || kw.eqStr("addr") || kw.eqStr("block") || kw.eqStr("uninit") {
         e = fileTypeAt(ts, next);
         if e.out is Option::None { return fileFailed(ts); };
         if kw.eqStr("addr") { return fileDone(Type::TAddr { inner: Box::new((e.out as Option::Some).value) }, e.pos); };
-        if kw.eqStr("mutref") { return fileDone(Type::TMutRef { inner: Box::new((e.out as Option::Some).value) }, e.pos); };
+        if kw.eqStr("mutref") { return fileDone(Type::TMutRef { inner: Box::new((e.out as Option::Some).value), lt: Lifetime::LScoped }, e.pos); };
         if kw.eqStr("block") { return fileDone(Type::TBlock { inner: Box::new((e.out as Option::Some).value), region: Region::RSystem }, e.pos); };
         if kw.eqStr("uninit") { return fileDone(Type::TUninit { inner: Box::new((e.out as Option::Some).value) }, e.pos); };
+        if kw.eqStr("sref") { return fileDone(Type::TRef { inner: Box::new((e.out as Option::Some).value), lt: Lifetime::LStatic }, e.pos); };
         return fileDone(Type::TRef { inner: Box::new((e.out as Option::Some).value), lt: Lifetime::LScoped }, e.pos);
+    };
+    if kw.eqStr("lref") || kw.eqStr("lmutref") {
+        ln = fileNameAt(ts, next);
+        if ln.out is Option::None || ln.pos >= size(ts) { return fileFailed(ts); };
+        e = fileTypeAt(ts, ln.pos);
+        if e.out is Option::None { return fileFailed(ts); };
+        if kw.eqStr("lmutref") {
+            return fileDone(Type::TMutRef { inner: Box::new((e.out as Option::Some).value), lt: Lifetime::LParam { name: (ln.out as Option::Some).value } }, e.pos);
+        };
+        return fileDone(Type::TRef { inner: Box::new((e.out as Option::Some).value), lt: Lifetime::LParam { name: (ln.out as Option::Some).value } }, e.pos);
     };
     if kw.eqStr("blockr") {
         e = fileTypeAt(ts, next);

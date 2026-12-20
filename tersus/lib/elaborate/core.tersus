@@ -1,6 +1,8 @@
+import data::ast::ast { AstNode, AstWherePred };
 import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, pushIntDigits, regionParamBase, isLifetimeParamName };
 import elaborate::builtins { substitute };
-import elaborate::state { TyKind, isNonTypeKind, BoundInfo, CtorInfo, Generic, ProjEq, St, TE, Ty, addTy, allTrueFlags, enumGeneric, expect, fail, findAssocTraitInSuper, freshSize, freshVar, headOwnerOfTy, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isSystemNamedTy, isTypeName, joinWith, kindOf, namedTy, noConstInfo, noGeneric, normalizeSize, normalizeTy, nth, parameterOwner, parseIntCount, projOwnerKey, protocolIs, protocolName, rSystem, rawInstanceName, render, resolve, structGeneric, traitDeclaresAssoc, traitDeclaresConst, tupleTy, tyAt, tyContainsVar, typeError, typesChanged, unify, withTy, zonk, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped };
+import elaborate::records { codecLifetime, codecLifetimeAt, codecTypeAt, fromCodec, listItems, nodeIn };
+import elaborate::state { TyKind, isNonTypeKind, BoundInfo, ConstEq, CtorInfo, Generic, ProjEq, St, TE, Ty, TypeOutlivesBound, addTy, allTrueFlags, enumGeneric, expect, fail, findAssocTraitInSuper, freshSize, freshVar, headOwnerOfTy, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isSystemNamedTy, isTypeName, joinWith, kindOf, lifetimeOutlives, lifetimeText, namedTy, noConstInfo, noGeneric, normalizeSize, normalizeTy, nth, parameterOwner, parseIntCount, projOwnerKey, protocolIs, protocolName, rSystem, rawInstanceName, render, resolve, structGeneric, traitDeclaresAssoc, traitDeclaresConst, tupleTy, tyAt, tyContainsVar, typeError, typeOutlives, typesChanged, unify, withTy, zonk, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped };
 
 // The declaration of a struct with parameters, in st.gen (st.ok false when there is none)
 fn genericOf(st: St, base: &String) -> St ~ {
@@ -125,8 +127,17 @@ fn findProjTyByKeyCore(st: &St, key: &String) -> Int ~ {
     };
     return 0 - 1;
 };
-fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) -> St ~ {
-    if size(&g.bounds) = 0 && size(&g.projEqs) = 0 { return st; };
+fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>) -> St ~ {
+    if g.whereNode < 0 { return st; };
+    hasOutlives = false;
+    for pid0 in listItems(&st.nodes, g.whereNode) {
+        pn0 = nodeIn(&st.nodes, pid0);
+        if pn0 is AstNode::WherePred {
+            wp0 = (pn0 as AstNode::WherePred).value;
+            if wp0 is AstWherePred::LifetimeOutlives || wp0 is AstWherePred::TypeOutlives { hasOutlives = true; };
+        };
+    };
+    if !hasOutlives { return st; };
     let sizeNames: List<String> = [];
     let sizeVals: List<Int> = [];
     let typeNames: List<String> = [];
@@ -135,7 +146,68 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
     while i < size(&g.params) && i < size(args) [{ affirm i >= 0; }] ~ {
         p = get(&g.params, i);
         a = get(args, i);
-        if isSize(&st, a) || isRegion(&st, a) {
+        if isSize(&st, a) || isRegion(&st, a) || isLifetime(&st, a) {
+            sizeNames.push(clone(p)); sizeVals.push(a);
+        } else {
+            typeNames.push(clone(p)); typeVals.push(a);
+        };
+        i = i + 1;
+    };
+    for pid in listItems(&st.nodes, g.whereNode) {
+        pnode = nodeIn(&st.nodes, pid);
+        if pnode is AstNode::WherePred {
+            wp = (pnode as AstNode::WherePred).value;
+            if wp is AstWherePred::LifetimeOutlives {
+                lo = wp as AstWherePred::LifetimeOutlives;
+                lhsL = codecLifetimeAt(&st.nodes, lo.lhs);
+                rhsL = codecLifetimeAt(&st.nodes, lo.rhs);
+                st = codecLifetime(st, &lhsL);
+                st = substitute(st, st.ty, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                lhsI = resolve(&st, st.ty);
+                st = codecLifetime(st, &rhsL);
+                st = substitute(st, st.ty, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                rhsI = resolve(&st, st.ty);
+                if kindOf(&st, lhsI) = TyKind::LifetimeVar || kindOf(&st, rhsI) = TyKind::LifetimeVar {
+                    st.pendingLtOutlives.push(ConstEq { lhs: lhsI, rhs: rhsI });
+                } else if !lifetimeOutlives(&st, lhsI, rhsI) {
+                    return typeError(st, catStrings(catSStr(clone(instName), ": lifetime bound not satisfied: "), catStrings(catSStr(lifetimeText(&st, lhsI, true), " does not outlive "), lifetimeText(&st, rhsI, true))));
+                };
+            } else if wp is AstWherePred::TypeOutlives {
+                to = wp as AstWherePred::TypeOutlives;
+                tc = codecTypeAt(&st.nodes, to.ty);
+                st = fromCodec(st, &tc);
+                st = substitute(st, st.ty, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                tyI = st.ty;
+                if st.hasProjections {
+                    st = normalizeTy(st, tyI);
+                    if st.status != 0 { return st; };
+                    tyI = st.ty;
+                };
+                ltC = codecLifetimeAt(&st.nodes, to.lt);
+                st = codecLifetime(st, &ltC);
+                st = substitute(st, st.ty, &sizeNames, &sizeVals, &typeNames, &typeVals);
+                ltI = resolve(&st, st.ty);
+                if tyContainsVar(&st, tyI) || kindOf(&st, ltI) = TyKind::LifetimeVar {
+                    st.pendingTyOutlives.push(TypeOutlivesBound { ty: tyI, lt: ltI });
+                } else if !typeOutlives(&st, tyI, ltI, 0) {
+                    return typeError(st, catStrings(catSStr(clone(instName), ": type outlives bound not satisfied: "), catStrings(catSStr(render(&st, tyI), " does not outlive "), lifetimeText(&st, ltI, true))));
+                };
+            };
+        };
+    };
+    return st;
+};
+fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) -> St ~ {
+    if size(&g.bounds) = 0 && size(&g.projEqs) = 0 && g.whereNode < 0 { return st; };
+    let sizeNames: List<String> = [];
+    let sizeVals: List<Int> = [];
+    let typeNames: List<String> = [];
+    let typeVals: List<Int> = [];
+    i = 0;
+    while i < size(&g.params) && i < size(args) [{ affirm i >= 0; }] ~ {
+        p = get(&g.params, i);
+        a = get(args, i);
+        if isSize(&st, a) || isRegion(&st, a) || isLifetime(&st, a) {
             sizeNames.push(clone(p)); sizeVals.push(a);
         } else {
             typeNames.push(clone(p)); typeVals.push(a);
@@ -183,6 +255,36 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
             };
         };
     };
+    if g.whereNode >= 0 {
+        st = checkGenericOutlives(st, instName, g, args);
+        if st.status != 0 { return st; };
+    };
+    return st;
+};
+fn checkInstantiatedFieldTy(st: St, t: Int, seen: &List<String>, depth: Int) -> St ~ {
+    if st.status != 0 || depth > 16 || t < 0 { return st; };
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if x.kind = TyKind::MutRef && size(&x.args) >= 2 && kindOf(&st, resolve(&st, nth(&x.args, 1))) = TyKind::LifetimeStatic {
+        return typeError(st, String::fromStr("&mut references do not support 'static lifetimes"));
+    };
+    if x.kind = TyKind::Ref && isStaticRefTy(&st, r) {
+        st = checkNoInteriorMutability(st, nth(&x.args, 0));
+        if st.status != 0 { return st; };
+    };
+    if x.kind = TyKind::Named && size(&x.args) > 0 && !tyContainsVar(&st, r) {
+        rn = rawInstanceName(&st, r);
+        if indexIn(seen, &rn) < 0 {
+            st = ensureInstance(st, r);
+            if st.status != 0 { return st; };
+        };
+    };
+    for a in &x.args {
+        if !isSize(&st, a) && !isRegion(&st, a) && !isLifetime(&st, a) {
+            st = checkInstantiatedFieldTy(st, a, seen, depth + 1);
+            if st.status != 0 { return st; };
+        };
+    };
     return st;
 };
 
@@ -200,7 +302,16 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         if tIdx >= 0 {
             tVars = st.types.valueRefAt(tIdx);
             hasGlobalCtor = size(tVars) = 0 || HashMap::contains(&st.ctors, &get(*tVars, 0));
-            if hasGlobalCtor && (!HashMap::contains(&st.generics, &name) || HashMap::contains(&st.ctors, &name) || size(tVars) != 1) { return st; };
+            if hasGlobalCtor && (!HashMap::contains(&st.generics, &name) || HashMap::contains(&st.ctors, &name) || size(tVars) != 1) {
+                if size(&x.args) > 0 {
+                    cgIdx = st.generics.lookupIndex(&x.name);
+                    if cgIdx >= 0 && (*st.generics.valueRefAt(cgIdx)).whereNode >= 0 {
+                        cg = clone(*st.generics.valueRefAt(cgIdx));
+                        st = checkGenericOutlives(st, &name, &cg, &x.args);
+                    };
+                };
+                return st;
+            };
         };
     };
     st = genericOf(st, &x.name);
@@ -267,15 +378,29 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
             vi = vi + 1;
         };
         if st.eqScopeId > 0 && enumFieldsChangedByEq {
+            hadTypeE = HashMap::contains(&st.types, &name);
+            let addedScopedKeys: List<String> = [];
             vi = 0;
             while vi < size(instVariants) [{ affirm vi >= 0; }] ~ {
                 vname = get(&instVariants, vi);
                 vsk = catStrings(catSStr(intText(st.eqScopeId), " "), clone(vname));
+                addedScopedKeys.push(clone(vsk));
                 vfNames = clone(get(&instFieldNames, vi));
                 st.scopedCtors.insert(vsk, CtorInfo { owner: clone(name), ownerTy: t, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&instFieldTypes, vi)) });
                 vi = vi + 1;
             };
-            if !HashMap::contains(&st.types, &name) { st.types.insert(clone(name), instVariants); };
+            if !hadTypeE { st.types.insert(clone(name), clone(instVariants)); };
+            seenE1 = [clone(name)];
+            for vftList in &instFieldTypes {
+                for vftChk in vftList {
+                    st = checkInstantiatedFieldTy(st, vftChk, &seenE1, 0);
+                    if st.status != 0 {
+                        if !hadTypeE { st.types.remove(&name); };
+                        for skRm in &addedScopedKeys { st.scopedCtors.remove(skRm); };
+                        return st;
+                    };
+                };
+            };
             stu2 = HashMap::new(); st.storeCache = stu2; return st;
         };
         if st.trialRound && !HashMap::contains(&st.types, &name) { st.trialTypes.push(clone(name)); };
@@ -287,7 +412,18 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
             st.ctors.insert(clone(vname), CtorInfo { owner: clone(name), ownerTy: t, pubFlags: allTrueFlags(size(&vfNames)), imported: false, names: vfNames, types: clone(get(&instFieldTypes, vi)) });
             vi = vi + 1;
         };
-        st.types.insert(clone(name), instVariants);
+        st.types.insert(clone(name), clone(instVariants));
+        seenE2 = [clone(name)];
+        for vftList in &instFieldTypes {
+            for vftChk in vftList {
+                st = checkInstantiatedFieldTy(st, vftChk, &seenE2, 0);
+                if st.status != 0 {
+                    st.types.remove(&name);
+                    for rv in &instVariants { st.ctors.remove(rv); };
+                    return st;
+                };
+            };
+        };
         stu3 = HashMap::new(); st.storeCache = stu3; return st;
     };
     st = instanceFields(st, &g.params, &effArgs, &g.types);
@@ -311,8 +447,18 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         fields = normFields;
     };
     if st.eqScopeId > 0 && fieldsChangedByEq {
-        st.scopedCtors.insert(scopedKey, CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: fields, pubFlags: clone(g.pubFlags), imported: g.imported });
-        if !HashMap::contains(&st.types, &name) { st.types.insert(clone(name), [clone(name)]); };
+        hadTypeS = HashMap::contains(&st.types, &name);
+        st.scopedCtors.insert(clone(scopedKey), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
+        if !hadTypeS { st.types.insert(clone(name), [clone(name)]); };
+        seenS1 = [clone(name)];
+        for ftChkS in &fields {
+            st = checkInstantiatedFieldTy(st, ftChkS, &seenS1, 0);
+            if st.status != 0 {
+                st.scopedCtors.remove(&scopedKey);
+                if !hadTypeS { st.types.remove(&name); };
+                return st;
+            };
+        };
         stu4 = HashMap::new(); st.storeCache = stu4; return st;
     };
     if st.trialRound {
@@ -320,7 +466,16 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
         if !HashMap::contains(&st.ctors, &name) { st.trialCtors.push(clone(name)); };
     };
     st.types.insert(clone(name), [clone(name)]);
-    st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: fields, pubFlags: clone(g.pubFlags), imported: g.imported });
+    st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
+    seenS2 = [clone(name)];
+    for ftChk in &fields {
+        st = checkInstantiatedFieldTy(st, ftChk, &seenS2, 0);
+        if st.status != 0 {
+            st.types.remove(&name);
+            st.ctors.remove(&name);
+            return st;
+        };
+    };
     stu5 = HashMap::new(); st.storeCache = stu5; return st;
 };
 fn regionInScope(st: St, r: Int) -> St ~ {
@@ -1062,6 +1217,9 @@ fn checkType(st: St, t: Int) -> St ~ {
         return st;
     };
     if x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
+        if x.kind = TyKind::MutRef && size(&x.args) >= 2 && kindOf(&st, resolve(&st, nth(&x.args, 1))) = TyKind::LifetimeStatic {
+            return typeError(st, String::fromStr("&mut references do not support 'static lifetimes"));
+        };
         if x.kind = TyKind::Ref && isStaticRefTy(&st, t) {
             st = checkNoInteriorMutability(st, nth(&x.args, 0));
             if st.status != 0 { return st; };
