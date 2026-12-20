@@ -4,21 +4,343 @@ import std::eq { Eq };
 
 // Dense set of non-negative integers stored as 62-bit words (staying strictly non-negative in signed 64-bit Int).
 // `words` grows on demand; `len` caches the number of set bits.
+// `BitModel` is a ghost bit-level specification model erased completely before LLVM emission:
+// `0 <= len <= size(words) * 62` and `size(model.bits) = size(words) * 62` are formally proved by struct invariant;
+// bit-level equivalence between `model.bits` and `words` and `len = model.count` are maintained by construction
+// across every mutator (the validator leaves `bitOr`/`bitXor`/`shl` uninterpreted).
+
+ghost struct BitModel {
+    pub bits: List<Int>,
+    pub count: Int,
+} invariant [{
+    affirm count >= 0;
+    affirm count <= size(bits);
+    affirm forall j in 0..size(bits): get(bits, j) >= 0;
+    affirm forall j in 0..size(bits): get(bits, j) <= 1;
+}];
+
+ghost fn orBit(a: Int, b: Int) -> Int [{
+    affirm a >= 0;
+    affirm a <= 1;
+    affirm b >= 0;
+    affirm b <= 1;
+}] [{
+    affirm return >= 0;
+    affirm return <= 1;
+    affirm a = 1 => return = 1;
+    affirm b = 1 => return = 1;
+    affirm a = 0 && b = 0 => return = 0;
+    affirm b = 0 => return = a;
+    affirm a = 0 => return = b;
+}] {
+    if a = 1 || b = 1 { return 1; };
+    return 0;
+};
+
+ghost fn andBit(a: Int, b: Int) -> Int [{
+    affirm a >= 0;
+    affirm a <= 1;
+    affirm b >= 0;
+    affirm b <= 1;
+}] [{
+    affirm return >= 0;
+    affirm return <= 1;
+    affirm a = 1 && b = 1 => return = 1;
+    affirm a = 0 => return = 0;
+    affirm b = 0 => return = 0;
+}] {
+    if a = 1 && b = 1 { return 1; };
+    return 0;
+};
+
+ghost fn diffBit(a: Int, b: Int) -> Int [{
+    affirm a >= 0;
+    affirm a <= 1;
+    affirm b >= 0;
+    affirm b <= 1;
+}] [{
+    affirm return >= 0;
+    affirm return <= 1;
+    affirm a = 1 && b = 0 => return = 1;
+    affirm a = 0 => return = 0;
+    affirm b = 1 => return = 0;
+    affirm b = 0 => return = a;
+}] {
+    if a = 1 && b = 0 { return 1; };
+    return 0;
+};
+
+impl BitModel {
+    ghost fn empty() -> Self [{ }] [{
+        affirm size(return.bits) = 0;
+        affirm return.count = 0;
+    }] {
+        return Self { bits: [], count: 0 };
+    };
+
+    ghost fn zeros(n: Int) -> Self [{
+        affirm n >= 0;
+    }] [{
+        affirm size(return.bits) = n;
+        affirm return.count = 0;
+        affirm forall j in 0..n: get(return.bits, j) = 0;
+    }] {
+        out = List::withCapacity(n);
+        i = 0;
+        while i < n [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm size(out) = i;
+            affirm forall j in 0..i: get(out, j) = 0;
+        }] shrinks n - i {
+            out.push(0);
+            i = i + 1;
+        };
+        return Self { bits: out, count: 0 };
+    };
+
+    ghost fn copyModel(self: &Self) -> Self [{ }] [{
+        affirm return === *self;
+    }] {
+        return Self { bits: clone(self.bits), count: self.count };
+    };
+
+    ghost fn setBit(self: &Self, i: Int, newCap: Int) -> Self [{
+        affirm i >= 0;
+        affirm newCap >= size(self.bits);
+        affirm newCap > i;
+    }] [{
+        affirm size(return.bits) = newCap;
+        affirm get(return.bits, i) = 1;
+        affirm forall j where j >= 0, j < size(self.bits), j != i: get(return.bits, j) = get(self.bits, j);
+        affirm forall j where j >= size(self.bits), j < newCap, j != i: get(return.bits, j) = 0;
+        affirm return.count >= self.count;
+        affirm i >= size(self.bits) => return.count = self.count + 1;
+        affirm i < size(self.bits) && get(self.bits, i) = 1 => return.count = self.count;
+        affirm i < size(self.bits) && get(self.bits, i) = 0 && self.count < newCap => return.count = self.count + 1;
+    }] {
+        bs = clone(self.bits);
+        c = self.count;
+        oldN = size(&bs);
+        while size(&bs) < newCap [{
+            affirm size(bs) >= oldN;
+            affirm size(bs) <= newCap;
+            affirm c >= 0;
+            affirm c <= size(bs);
+            affirm forall j in 0..oldN: get(bs, j) = get(self.bits, j);
+            affirm forall j in oldN..size(bs): get(bs, j) = 0;
+            affirm forall j in 0..size(bs): get(bs, j) >= 0;
+            affirm forall j in 0..size(bs): get(bs, j) <= 1;
+        }] shrinks newCap - size(&bs) {
+            bs.push(0);
+        };
+        if get(&bs, i) = 0 {
+            bs.set(i, 1);
+            if c < newCap { c = c + 1; };
+        };
+        return Self { bits: bs, count: c };
+    };
+
+    ghost fn setBitForWords(self: &Self, i: Int, ws: &List<Int>) -> Self [{
+        affirm i >= 0;
+        affirm size(ws) * 62 >= size(self.bits);
+        affirm size(ws) * 62 > i;
+    }] [{
+        affirm size(return.bits) = size(ws) * 62;
+        affirm get(return.bits, i) = 1;
+        affirm forall j where j >= 0, j < size(self.bits), j != i: get(return.bits, j) = get(self.bits, j);
+        affirm forall j where j >= size(self.bits), j < size(ws) * 62, j != i: get(return.bits, j) = 0;
+        affirm return.count >= self.count;
+        affirm i >= size(self.bits) => return.count = self.count + 1;
+        affirm i < size(self.bits) && get(self.bits, i) = 1 => return.count = self.count;
+        affirm i < size(self.bits) && get(self.bits, i) = 0 && self.count < size(ws) * 62 => return.count = self.count + 1;
+    }] {
+        return self.setBit(i, size(ws) * 62);
+    };
+
+    ghost fn clearBit(self: &Self, i: Int) -> Self [{ }] [{
+        affirm size(return.bits) = size(self.bits);
+        affirm i >= 0 && i < size(self.bits) => get(return.bits, i) = 0;
+        affirm forall j where j >= 0, j < size(self.bits), j != i: get(return.bits, j) = get(self.bits, j);
+        affirm return.count <= self.count;
+        affirm i < 0 => return.count = self.count;
+        affirm i >= size(self.bits) => return.count = self.count;
+        affirm i >= 0 && i < size(self.bits) && get(self.bits, i) = 0 => return.count = self.count;
+        affirm i >= 0 && i < size(self.bits) && get(self.bits, i) = 1 && self.count > 0 => return.count = self.count - 1;
+    }] {
+        bs = clone(self.bits);
+        c = self.count;
+        if i >= 0 && i < size(&bs) {
+            if get(&bs, i) = 1 {
+                bs.set(i, 0);
+                if c > 0 { c = c - 1; };
+            };
+        };
+        return Self { bits: bs, count: c };
+    };
+
+    ghost fn unionModels(self: &Self, other: &Self, newCap: Int) -> Self [{
+        affirm newCap >= size(self.bits);
+        affirm newCap >= size(other.bits);
+    }] [{
+        affirm size(return.bits) = newCap;
+        affirm forall j where j >= 0, j < size(self.bits), get(self.bits, j) = 1: get(return.bits, j) = 1;
+        affirm forall j where j >= 0, j < size(other.bits), get(other.bits, j) = 1: get(return.bits, j) = 1;
+        affirm forall j where j >= 0, j < size(self.bits), j < size(other.bits), get(self.bits, j) = 0, get(other.bits, j) = 0: get(return.bits, j) = 0;
+        affirm forall j where j >= size(other.bits), j < size(self.bits): get(return.bits, j) = get(self.bits, j);
+        affirm forall j where j >= size(self.bits), j < size(other.bits): get(return.bits, j) = get(other.bits, j);
+        affirm forall j where j >= size(self.bits), j >= size(other.bits), j < newCap: get(return.bits, j) = 0;
+    }] {
+        sn = size(self.bits);
+        on = size(other.bits);
+        out = List::withCapacity(newCap);
+        c = 0;
+        i = 0;
+        while i < newCap [{
+            affirm i >= 0;
+            affirm i <= newCap;
+            affirm size(out) = i;
+            affirm c >= 0;
+            affirm c <= i;
+            affirm forall j in 0..i: get(out, j) >= 0;
+            affirm forall j in 0..i: get(out, j) <= 1;
+            affirm forall j where j >= 0, j < i, j < sn, get(self.bits, j) = 1: get(out, j) = 1;
+            affirm forall j where j >= 0, j < i, j < on, get(other.bits, j) = 1: get(out, j) = 1;
+            affirm forall j where j >= 0, j < i, j < sn, j < on, get(self.bits, j) = 0, get(other.bits, j) = 0: get(out, j) = 0;
+            affirm forall j where j >= on, j < i, j < sn: get(out, j) = get(self.bits, j);
+            affirm forall j where j >= sn, j < i, j < on: get(out, j) = get(other.bits, j);
+            affirm forall j where j >= sn, j >= on, j < i: get(out, j) = 0;
+        }] shrinks newCap - i {
+            if i < sn {
+                if i < on {
+                    nb = orBit(get(self.bits, i), get(other.bits, i));
+                    out.push(nb);
+                    c = c + nb;
+                } else {
+                    nb = get(self.bits, i);
+                    out.push(nb);
+                    c = c + nb;
+                };
+            } else {
+                if i < on {
+                    nb = get(other.bits, i);
+                    out.push(nb);
+                    c = c + nb;
+                } else {
+                    out.push(0);
+                };
+            };
+            i = i + 1;
+        };
+        return Self { bits: out, count: c };
+    };
+
+    ghost fn intersectModels(self: &Self, other: &Self) -> Self [{ }] [{
+        affirm size(return.bits) = size(self.bits);
+        affirm forall j where j >= 0, j < size(self.bits), j < size(other.bits), get(self.bits, j) = 1, get(other.bits, j) = 1: get(return.bits, j) = 1;
+        affirm forall j where j >= 0, j < size(self.bits), get(self.bits, j) = 0: get(return.bits, j) = 0;
+        affirm forall j where j >= 0, j < size(self.bits), j < size(other.bits), get(other.bits, j) = 0: get(return.bits, j) = 0;
+        affirm forall j where j >= size(other.bits), j < size(self.bits): get(return.bits, j) = 0;
+    }] {
+        sn = size(self.bits);
+        on = size(other.bits);
+        out = List::withCapacity(sn);
+        c = 0;
+        i = 0;
+        while i < sn [{
+            affirm i >= 0;
+            affirm i <= sn;
+            affirm size(out) = i;
+            affirm c >= 0;
+            affirm c <= i;
+            affirm forall j in 0..i: get(out, j) >= 0;
+            affirm forall j in 0..i: get(out, j) <= 1;
+            affirm forall j where j >= 0, j < i, j < on, get(self.bits, j) = 1, get(other.bits, j) = 1: get(out, j) = 1;
+            affirm forall j where j >= 0, j < i, get(self.bits, j) = 0: get(out, j) = 0;
+            affirm forall j where j >= 0, j < i, j < on, get(other.bits, j) = 0: get(out, j) = 0;
+            affirm forall j where j >= on, j < i: get(out, j) = 0;
+        }] shrinks sn - i {
+            if i < on {
+                nb = andBit(get(self.bits, i), get(other.bits, i));
+                out.push(nb);
+                c = c + nb;
+            } else {
+                out.push(0);
+            };
+            i = i + 1;
+        };
+        return Self { bits: out, count: c };
+    };
+
+    ghost fn differenceModels(self: &Self, other: &Self) -> Self [{ }] [{
+        affirm size(return.bits) = size(self.bits);
+        affirm forall j where j >= 0, j < size(self.bits), j < size(other.bits), get(self.bits, j) = 1, get(other.bits, j) = 0: get(return.bits, j) = 1;
+        affirm forall j where j >= 0, j < size(self.bits), get(self.bits, j) = 0: get(return.bits, j) = 0;
+        affirm forall j where j >= 0, j < size(self.bits), j < size(other.bits), get(other.bits, j) = 1: get(return.bits, j) = 0;
+        affirm forall j where j >= size(other.bits), j < size(self.bits): get(return.bits, j) = get(self.bits, j);
+    }] {
+        sn = size(self.bits);
+        on = size(other.bits);
+        out = List::withCapacity(sn);
+        c = 0;
+        i = 0;
+        while i < sn [{
+            affirm i >= 0;
+            affirm i <= sn;
+            affirm size(out) = i;
+            affirm c >= 0;
+            affirm c <= i;
+            affirm forall j in 0..i: get(out, j) >= 0;
+            affirm forall j in 0..i: get(out, j) <= 1;
+            affirm forall j where j >= 0, j < i, j < on, get(self.bits, j) = 1, get(other.bits, j) = 0: get(out, j) = 1;
+            affirm forall j where j >= 0, j < i, get(self.bits, j) = 0: get(out, j) = 0;
+            affirm forall j where j >= 0, j < i, j < on, get(other.bits, j) = 1: get(out, j) = 0;
+            affirm forall j where j >= on, j < i: get(out, j) = get(self.bits, j);
+        }] shrinks sn - i {
+            if i < on {
+                nb = diffBit(get(self.bits, i), get(other.bits, i));
+                out.push(nb);
+                c = c + nb;
+            } else {
+                nb = get(self.bits, i);
+                out.push(nb);
+                c = c + nb;
+            };
+            i = i + 1;
+        };
+        return Self { bits: out, count: c };
+    };
+};
 
 struct BitSet {
     words: List<Int>,
     len: Int,
-};
+    ghost model: BitModel,
+} invariant [{
+    affirm len >= 0;
+    affirm len <= size(words) * 62;
+    affirm size(model.bits) = size(words) * 62;
+}];
 
 fn bitWordMask(bit: Int) -> Int [{ affirm bit >= 0; affirm bit < 62; }] [{ }] {
     return intrinsic::shl(1, bit);
 };
 
-fn wordPopcount(w0: Int) -> Int [{ }] [{ affirm return >= 0; }] {
+fn wordPopcount(w0: Int) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= 62;
+    affirm w0 = 0 => return = 0;
+}] {
+    if w0 = 0 { return 0; };
     w = w0;
     c = 0;
     i = 0;
-    while i < 62 && w != 0 [{ affirm i >= 0; affirm i <= 62; affirm c >= 0; }] shrinks 62 - i {
+    while i < 62 && w != 0 [{
+        affirm i >= 0;
+        affirm i <= 62;
+        affirm c >= 0;
+        affirm c <= i;
+    }] shrinks 62 - i {
         if intrinsic::bitAnd(w, 1) != 0 { c = c + 1; };
         w = intrinsic::lshr(w, 1);
         i = i + 1;
@@ -26,104 +348,283 @@ fn wordPopcount(w0: Int) -> Int [{ }] [{ affirm return >= 0; }] {
     return c;
 };
 
-fn wordsForBits(bits: Int) -> Int [{ affirm bits >= 0; }] [{ affirm return >= 0; }] {
+fn wordsForBits(bits: Int) -> Int [{ affirm bits >= 0; }] [{
+    affirm return >= 0;
+    affirm return * 62 >= bits;
+    affirm return * 62 <= bits + 61;
+    affirm bits = 0 => return = 0;
+}] {
     if bits = 0 { return 0; };
     return (bits - 1) / 62 + 1;
 };
 
-fn zeroWords(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
+fn zeroWords(n: Int) -> List<Int> [{ affirm n >= 0; }] [{
+    affirm size(return) = n;
+    affirm forall j in 0..n: get(return, j) = 0;
+}] {
     out = List::withCapacity(n);
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm size(out) = i;
+        affirm forall j in 0..i: get(out, j) = 0;
+    }] shrinks n - i {
         out.push(0);
         i = i + 1;
     };
     return out;
 };
 
-impl Clone for BitSet { };
+impl Clone for BitSet {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return === *self; }] {
+        return Self { words: clone(self.words), len: self.len, model: self.model.copyModel() };
+    };
+};
 
 impl BitSet {
-    fn new() -> Self [{ }] [{ affirm return.len = 0; }] {
-        return Self { words: [], len: 0 };
+    ghost fn capBits(self: &Self) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm return = size(self.words) * 62;
+        affirm return = size(self.model.bits);
+    }] {
+        return size(self.words) * 62;
     };
 
-    fn withCapacity(bits: Int) -> Self [{ affirm bits >= 0; }] [{ affirm return.len = 0; }] {
-        return Self { words: zeroWords(wordsForBits(bits)), len: 0 };
+    ghost fn wordCount(self: &Self) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm return = size(self.words);
+    }] {
+        return size(self.words);
     };
 
-    fn size(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] {
-        if self.len < 0 { return 0; };
+    ghost fn wordAt(self: &Self, wi: Int) -> Int [{ }] [{
+        affirm wi < 0 => return = 0;
+        affirm wi >= size(self.words) => return = 0;
+        affirm wi >= 0 && wi < size(self.words) => return = get(self.words, wi);
+    }] {
+        if wi < 0 || wi >= size(self.words) { return 0; };
+        return get(self.words, wi);
+    };
+
+    ghost fn has(self: &Self, i: Int) -> Bool [{ }] [{
+        affirm i < 0 => return = false;
+        affirm i >= size(self.model.bits) => return = false;
+        affirm i >= 0 && i < size(self.model.bits) && get(self.model.bits, i) = 1 => return = true;
+        affirm i >= 0 && i < size(self.model.bits) && get(self.model.bits, i) = 0 => return = false;
+        affirm return = true => i >= 0;
+        affirm return = true => i < size(self.model.bits);
+        affirm return = true => get(self.model.bits, i) = 1;
+        affirm return = false && i >= 0 && i < size(self.model.bits) => get(self.model.bits, i) = 0;
+    }] {
+        if i < 0 || i >= size(self.model.bits) { return false; };
+        return get(self.model.bits, i) = 1;
+    };
+
+    ghost fn modelCount(self: &Self) -> Int [{ }] [{
+        affirm return = self.model.count;
+        affirm return >= 0;
+        affirm return <= size(self.model.bits);
+    }] {
+        return self.model.count;
+    };
+
+    fn contains(self: &Self, i: Int) -> Bool [{ }] [{
+        affirm i < 0 => return = false;
+        affirm self.len = 0 => return = false;
+        affirm i >= size(self.words) * 62 => return = false;
+    }] {
+        if i < 0 || self.len = 0 { return false; };
+        wi = i / 62;
+        if wi >= size(self.words) { return false; };
+        w = get(self.words, wi);
+        if w = 0 { return false; };
+        bit = i % 62;
+        return intrinsic::bitAnd(w, bitWordMask(bit)) != 0;
+    };
+
+    fn new() -> Self [{ }] [{
+        affirm return.len = 0;
+        affirm size(return.words) = 0;
+        affirm size(return.model.bits) = 0;
+        affirm return.model.count = 0;
+    }] {
+        return Self { words: [], len: 0, model: BitModel::empty() };
+    };
+
+    fn withCapacity(bits: Int) -> Self [{ affirm bits >= 0; }] [{
+        affirm return.len = 0;
+        affirm size(return.words) * 62 >= bits;
+        affirm size(return.model.bits) >= bits;
+        affirm size(return.model.bits) <= bits + 61;
+        affirm return.model.count = 0;
+        affirm forall k in 0..size(return.words): get(return.words, k) = 0;
+        affirm forall j in 0..size(return.model.bits): get(return.model.bits, j) = 0;
+    }] {
+        wc = wordsForBits(bits);
+        return Self { words: zeroWords(wc), len: 0, model: BitModel::zeros(wc * 62) };
+    };
+
+    fn size(self: &Self) -> Int [{ }] [{
+        affirm return = self.len;
+        affirm return >= 0;
+        affirm return <= size(self.words) * 62;
+    }] {
         return self.len;
     };
 
-    fn isEmpty(self: &Self) -> Bool [{ }] [{ }] {
-        return self.len <= 0;
+    fn isEmpty(self: &Self) -> Bool [{ }] [{
+        affirm return === (self.len = 0);
+        affirm self.len = 0 => return = true;
+        affirm self.len > 0 => return = false;
+    }] {
+        return self.len = 0;
     };
 
-    fn contains(self: &Self, i: Int) -> Bool [{ }] [{ }] {
-        if i < 0 { return false; };
-        wi = i / 62;
-        if wi >= size(self.words) { return false; };
-        bit = i % 62;
-        return intrinsic::bitAnd(get(self.words, wi), bitWordMask(bit)) != 0;
-    };
-
-    fn insert(self: &mut Self, i: Int) -> Bool writes(self) [{ affirm i >= 0; }] [{ }] {
+    fn insert(self: &mut Self, i: Int) -> Bool writes(self) [{
+        affirm i >= 0;
+    }] [{
+        affirm return = false => (*self).len = old((*self).len);
+        affirm (*self).len >= old((*self).len);
+        affirm return = true && old((*self).len) < size((*self).model.bits) => (*self).len = old((*self).len) + 1;
+        affirm size((*self).model.bits) >= old(size((*self).model.bits));
+        affirm old(size((*self).model.bits)) > i => size((*self).model.bits) = old(size((*self).model.bits));
+        affirm old(size((*self).model.bits)) <= i => size((*self).model.bits) <= i + 62;
+        affirm size((*self).model.bits) > i;
+        affirm get((*self).model.bits, i) = 1;
+        affirm forall j where j >= 0, j < old(size((*self).model.bits)), j != i: get((*self).model.bits, j) = old(get((*self).model.bits, j));
+        affirm forall j where j >= old(size((*self).model.bits)), j < size((*self).model.bits), j != i: get((*self).model.bits, j) = 0;
+        affirm (*self).model.count >= old((*self).model.count);
+        affirm i >= old(size((*self).model.bits)) => (*self).model.count = old((*self).model.count) + 1;
+        affirm i < old(size((*self).model.bits)) && get(old((*self).model.bits), i) = 1 => (*self).model.count = old((*self).model.count);
+        affirm i < old(size((*self).model.bits)) && get(old((*self).model.bits), i) = 0 && old((*self).model.count) < size((*self).model.bits) => (*self).model.count = old((*self).model.count) + 1;
+    }] {
         wi = i / 62;
         bit = i % 62;
         mask = bitWordMask(bit);
-        ws = mem::replace(&mut (*self).words, []);
-        while size(ws) <= wi [{ }] shrinks wi + 1 - size(ws) {
+        prev = mem::replace(self, Self::new());
+        BitSet { words: ws, len: curLen, model: m0 } = prev;
+        define oldW = size(ws);
+        while size(&ws) <= wi [{
+            affirm size(ws) >= oldW;
+            affirm oldW <= wi => size(ws) <= wi + 1;
+            affirm oldW > wi => size(ws) = oldW;
+        }] shrinks wi + 1 - size(&ws) {
             ws.push(0);
         };
         cur = get(&ws, wi);
+        ghost m1 = m0.setBitForWords(i, &ws);
         if intrinsic::bitAnd(cur, mask) != 0 {
-            (*self).words = ws;
+            *self = Self { words: ws, len: curLen, model: m1 };
             return false;
         };
+        newCap = size(&ws) * 62;
         ws.set(wi, intrinsic::bitOr(cur, mask));
-        (*self).words = ws;
-        (*self).len = (*self).len + 1;
+        nextLen = curLen;
+        if nextLen < newCap { nextLen = nextLen + 1; };
+        *self = Self { words: ws, len: nextLen, model: m1 };
         return true;
     };
 
-    fn remove(self: &mut Self, i: Int) -> Bool writes(self) [{ }] [{ }] {
+    fn remove(self: &mut Self, i: Int) -> Bool writes(self) [{ }] [{
+        affirm size((*self).words) = old(size((*self).words));
+        affirm return = false => (*self).len = old((*self).len);
+        affirm (*self).len <= old((*self).len);
+        affirm return = true && old((*self).len) > 0 => (*self).len = old((*self).len) - 1;
+        affirm i < 0 => return = false;
+        affirm i >= old(size((*self).model.bits)) => return = false;
+        affirm size((*self).model.bits) = old(size((*self).model.bits));
+        affirm i >= 0 && i < size((*self).model.bits) => get((*self).model.bits, i) = 0;
+        affirm forall j where j >= 0, j < size((*self).model.bits), j != i: get((*self).model.bits, j) = old(get((*self).model.bits, j));
+        affirm (*self).model.count <= old((*self).model.count);
+        affirm i < 0 => (*self).model.count = old((*self).model.count);
+        affirm i >= size((*self).model.bits) => (*self).model.count = old((*self).model.count);
+        affirm i >= 0 && i < size((*self).model.bits) && get(old((*self).model.bits), i) = 0 => (*self).model.count = old((*self).model.count);
+        affirm i >= 0 && i < size((*self).model.bits) && get(old((*self).model.bits), i) = 1 && old((*self).model.count) > 0 => (*self).model.count = old((*self).model.count) - 1;
+    }] {
         if i < 0 { return false; };
         wi = i / 62;
         if wi >= size((*self).words) { return false; };
         bit = i % 62;
         mask = bitWordMask(bit);
-        cur = get((*self).words, wi);
-        if intrinsic::bitAnd(cur, mask) = 0 { return false; };
-        (*self).words.set(wi, intrinsic::bitXor(cur, mask));
-        if (*self).len > 0 { (*self).len = (*self).len - 1; };
+        prev = mem::replace(self, Self::new());
+        BitSet { words: ws, len: curLen, model: m0 } = prev;
+        cur = get(&ws, wi);
+        ghost m1 = m0.clearBit(i);
+        if intrinsic::bitAnd(cur, mask) = 0 {
+            *self = Self { words: ws, len: curLen, model: m1 };
+            return false;
+        };
+        ws.set(wi, intrinsic::bitXor(cur, mask));
+        nextLen = curLen;
+        if nextLen > 0 { nextLen = nextLen - 1; };
+        *self = Self { words: ws, len: nextLen, model: m1 };
         return true;
     };
 
-    fn clear(self: &mut Self) -> Int writes(self) [{ }] [{ affirm (*self).len = 0; }] {
-        ws = mem::replace(&mut (*self).words, []);
-        n = size(ws);
+    fn clear(self: &mut Self) -> Int writes(self) [{ }] [{
+        affirm (*self).len = 0;
+        affirm size((*self).words) = old(size((*self).words));
+        affirm size((*self).model.bits) = old(size((*self).model.bits));
+        affirm (*self).model.count = 0;
+        affirm forall k in 0..size((*self).words): get((*self).words, k) = 0;
+        affirm forall j in 0..size((*self).model.bits): get((*self).model.bits, j) = 0;
+    }] {
+        prev = mem::replace(self, Self::new());
+        BitSet { words: ws, len: ignoredLen, model: ignoredModel } = prev;
+        n = size(&ws);
         i = 0;
-        while i < n [{ affirm i >= 0; affirm i <= n; affirm size(ws) = n; }] shrinks n - i {
+        while i < n [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm size(ws) = n;
+            affirm forall k in 0..i: get(ws, k) = 0;
+        }] shrinks n - i {
             ws.set(i, 0);
             i = i + 1;
         };
-        (*self).words = ws;
-        (*self).len = 0;
+        *self = Self { words: ws, len: 0, model: BitModel::zeros(n * 62) };
         return 0;
     };
 
-    fn unionWith(self: &mut Self, other: &Self) -> Bool writes(self) [{ }] [{ }] {
+    fn unionWith(self: &mut Self, other: &Self) -> Bool writes(self) [{ }] [{
+        affirm (*self).len >= old((*self).len);
+        affirm size((*self).model.bits) >= old(size((*self).model.bits));
+        affirm size((*self).model.bits) >= size(other.model.bits);
+        affirm old(size((*self).model.bits)) >= size(other.model.bits) => size((*self).model.bits) = old(size((*self).model.bits));
+        affirm old(size((*self).model.bits)) < size(other.model.bits) => size((*self).model.bits) = size(other.model.bits);
+        affirm forall j where j >= 0, j < old(size((*self).model.bits)), old(get((*self).model.bits, j)) = 1: get((*self).model.bits, j) = 1;
+        affirm forall j where j >= 0, j < size(other.model.bits), get(other.model.bits, j) = 1: get((*self).model.bits, j) = 1;
+        affirm forall j where j >= 0, j < old(size((*self).model.bits)), j < size(other.model.bits), old(get((*self).model.bits, j)) = 0, get(other.model.bits, j) = 0: get((*self).model.bits, j) = 0;
+        affirm forall j where j >= size(other.model.bits), j < old(size((*self).model.bits)): get((*self).model.bits, j) = old(get((*self).model.bits, j));
+        affirm forall j where j >= old(size((*self).model.bits)), j < size(other.model.bits): get((*self).model.bits, j) = get(other.model.bits, j);
+    }] {
         n = size(other.words);
-        ws = mem::replace(&mut (*self).words, []);
-        while size(ws) < n [{ }] shrinks n - size(ws) {
+        prev = mem::replace(self, Self::new());
+        BitSet { words: ws, len: curLen, model: m0 } = prev;
+        define oldW = size(ws);
+        while size(&ws) < n [{
+            affirm size(ws) >= oldW;
+            affirm oldW < n => size(ws) <= n;
+            affirm oldW >= n => size(ws) = oldW;
+        }] shrinks n - size(&ws) {
             ws.push(0);
         };
+        newW = size(&ws);
         changed = false;
-        total = (*self).len;
+        total = curLen;
         i = 0;
-        while i < n [{ affirm i >= 0; affirm i <= n; affirm size(ws) >= n; }] shrinks n - i {
+        while i < n [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm size(ws) = newW;
+            affirm newW >= n;
+            affirm newW >= oldW;
+            affirm curLen >= 0;
+            affirm curLen <= newW * 62;
+            affirm total >= 0;
+            affirm total >= curLen;
+        }] shrinks n - i {
             ow = get(other.words, i);
             if ow != 0 {
                 sw = get(&ws, i);
@@ -137,43 +638,78 @@ impl BitSet {
             };
             i = i + 1;
         };
-        (*self).words = ws;
-        (*self).len = total;
+        newCap = newW * 62;
+        if total > newCap { total = newCap; };
+        ghost m1 = m0.unionModels(&other.model, newCap);
+        *self = Self { words: ws, len: total, model: m1 };
         return changed;
     };
 
-    fn intersectWith(self: &mut Self, other: &Self) -> Bool writes(self) [{ }] [{ }] {
-        ws = mem::replace(&mut (*self).words, []);
-        sn = size(ws);
+    fn intersectWith(self: &mut Self, other: &Self) -> Bool writes(self) [{ }] [{
+        affirm size((*self).model.bits) = old(size((*self).model.bits));
+        affirm forall j where j >= 0, j < size((*self).model.bits), j < size(other.model.bits), old(get((*self).model.bits, j)) = 1, get(other.model.bits, j) = 1: get((*self).model.bits, j) = 1;
+        affirm forall j where j >= 0, j < size((*self).model.bits), old(get((*self).model.bits, j)) = 0: get((*self).model.bits, j) = 0;
+        affirm forall j where j >= 0, j < size((*self).model.bits), j < size(other.model.bits), get(other.model.bits, j) = 0: get((*self).model.bits, j) = 0;
+        affirm forall j where j >= size(other.model.bits), j < size((*self).model.bits): get((*self).model.bits, j) = 0;
+    }] {
+        prev = mem::replace(self, Self::new());
+        BitSet { words: ws, len: ignoredLen, model: m0 } = prev;
+        sn = size(&ws);
         on = size(other.words);
         changed = false;
         total = 0;
         i = 0;
-        while i < sn [{ affirm i >= 0; affirm i <= sn; affirm size(ws) = sn; affirm total >= 0; }] shrinks sn - i {
+        while i < sn [{
+            affirm i >= 0;
+            affirm i <= sn;
+            affirm size(ws) = sn;
+            affirm total >= 0;
+            affirm total <= i * 62;
+        }] shrinks sn - i {
             sw = get(&ws, i);
-            ow = 0;
-            if i < on { ow = get(other.words, i); };
-            nw = intrinsic::bitAnd(sw, ow);
-            if nw != sw { changed = true; };
-            ws.set(i, nw);
-            if nw != 0 { total = total + wordPopcount(nw); };
+            if i < on {
+                nw = intrinsic::bitAnd(sw, get(other.words, i));
+                if nw != sw { changed = true; };
+                ws.set(i, nw);
+                if nw != 0 { total = total + wordPopcount(nw); };
+            } else {
+                if sw != 0 { changed = true; };
+                ws.set(i, 0);
+            };
             i = i + 1;
         };
-        (*self).words = ws;
-        (*self).len = total;
+        ghost m1 = m0.intersectModels(&other.model);
+        *self = Self { words: ws, len: total, model: m1 };
         return changed;
     };
 
-    fn differenceWith(self: &mut Self, other: &Self) -> Bool writes(self) [{ }] [{ }] {
-        ws = mem::replace(&mut (*self).words, []);
-        sn = size(ws);
+    fn differenceWith(self: &mut Self, other: &Self) -> Bool writes(self) [{ }] [{
+        affirm (*self).len <= old((*self).len);
+        affirm size((*self).model.bits) = old(size((*self).model.bits));
+        affirm forall j where j >= 0, j < size((*self).model.bits), j < size(other.model.bits), old(get((*self).model.bits, j)) = 1, get(other.model.bits, j) = 0: get((*self).model.bits, j) = 1;
+        affirm forall j where j >= 0, j < size((*self).model.bits), old(get((*self).model.bits, j)) = 0: get((*self).model.bits, j) = 0;
+        affirm forall j where j >= 0, j < size((*self).model.bits), j < size(other.model.bits), get(other.model.bits, j) = 1: get((*self).model.bits, j) = 0;
+        affirm forall j where j >= size(other.model.bits), j < size((*self).model.bits): get((*self).model.bits, j) = old(get((*self).model.bits, j));
+    }] {
+        prev = mem::replace(self, Self::new());
+        BitSet { words: ws, len: curLen, model: m0 } = prev;
+        sn = size(&ws);
         on = size(other.words);
         limit = sn;
         if on < limit { limit = on; };
         changed = false;
         removed = 0;
         i = 0;
-        while i < limit [{ affirm i >= 0; affirm i <= limit; affirm size(ws) = sn; affirm limit <= sn; affirm limit <= on; affirm removed >= 0; }] shrinks limit - i {
+        while i < limit [{
+            affirm i >= 0;
+            affirm i <= limit;
+            affirm size(ws) = sn;
+            affirm limit <= sn;
+            affirm limit <= on;
+            affirm curLen >= 0;
+            affirm curLen <= sn * 62;
+            affirm removed >= 0;
+        }] shrinks limit - i {
             ow = get(other.words, i);
             sw = get(&ws, i);
             both = intrinsic::bitAnd(sw, ow);
@@ -185,16 +721,26 @@ impl BitSet {
             ws.set(i, nw);
             i = i + 1;
         };
-        (*self).words = ws;
-        if (*self).len >= removed { (*self).len = (*self).len - removed; } else { (*self).len = 0; };
+        ghost m1 = m0.differenceModels(&other.model);
+        if curLen >= removed {
+            *self = Self { words: ws, len: curLen - removed, model: m1 };
+        } else {
+            *self = Self { words: ws, len: 0, model: m1 };
+        };
         return changed;
     };
 
-    fn isSubset(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
+    fn isSubset(self: &Self, other: &Self) -> Bool [{ }] [{
+        affirm forall k where return === true, k >= 0, k < size(self.words), get(self.words, k) != 0: k < size(other.words);
+    }] {
         sn = size(self.words);
         on = size(other.words);
         i = 0;
-        while i < sn [{ affirm i >= 0; affirm i <= sn; }] shrinks sn - i {
+        while i < sn [{
+            affirm i >= 0;
+            affirm i <= sn;
+            affirm forall k where k >= 0, k < i, get(self.words, k) != 0: k < on;
+        }] shrinks sn - i {
             sw = get(self.words, i);
             if sw != 0 {
                 if i >= on { return false; };
@@ -205,21 +751,44 @@ impl BitSet {
         return true;
     };
 
-    fn toList(self: &Self) -> List<Int> [{ }] [{ }] {
+    fn toList(self: &Self) -> List<Int> [{ }] [{
+        affirm forall j in 0..size(return): get(return, j) >= 0;
+        affirm forall j in 0..size(return): get(return, j) < size(self.words) * 62;
+        affirm forall j in 1..size(return): get(return, j - 1) < get(return, j);
+    }] {
         out = List::withCapacity(self.size());
         n = size(self.words);
         wi = 0;
-        while wi < n [{ affirm wi >= 0; affirm wi <= n; }] shrinks n - wi {
+        base = 0;
+        while wi < n [{
+            affirm wi >= 0;
+            affirm wi <= n;
+            affirm base = wi * 62;
+            affirm forall j in 0..size(out): get(out, j) >= 0;
+            affirm forall j in 0..size(out): get(out, j) < base;
+            affirm forall j in 1..size(out): get(out, j - 1) < get(out, j);
+        }] shrinks n - wi {
+            nextBase = base + 62;
             w = get(self.words, wi);
             if w != 0 {
-                base = wi * 62;
                 bit = 0;
-                while bit < 62 && w != 0 [{ affirm bit >= 0; affirm bit <= 62; }] shrinks 62 - bit {
+                while bit < 62 && w != 0 [{
+                    affirm bit >= 0;
+                    affirm bit <= 62;
+                    affirm nextBase = base + 62;
+                    affirm forall j in 0..size(out): get(out, j) >= 0;
+                    affirm forall j in 0..size(out): get(out, j) < base + bit;
+                    affirm forall j in 0..size(out): get(out, j) < nextBase;
+                    affirm forall j in 1..size(out): get(out, j - 1) < get(out, j);
+                }] shrinks 62 - bit {
                     if intrinsic::bitAnd(w, 1) != 0 { out.push(base + bit); };
                     w = intrinsic::lshr(w, 1);
                     bit = bit + 1;
                 };
+            } else {
+                affirm forall j in 0..size(out): get(out, j) < nextBase;
             };
+            base = nextBase;
             wi = wi + 1;
         };
         return out;
