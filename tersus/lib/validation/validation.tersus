@@ -477,38 +477,136 @@ fn floatKnownZero(context: &ValidatorContext, classes: &HashMap<Int, Int>, term:
     return false;
 };
 
-// IEEE-754 §5.11: non-zero equal floats have identical bit patterns, and FloatEq with zero is transitive.
+fn floatKnownNonNan(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int) -> Bool {
+    tr = ufFind(classes, term);
+    for i in 0..size(context.constants) {
+        c = get(context.constants, i);
+        if (c.kind is ConstantKind::F32Const || c.kind is ConstantKind::F64Const) && viIsSmall(&c.value) && ufFind(classes, c.id) = tr {
+            bits = viAsSmall(&c.value);
+            is64 = c.kind is ConstantKind::F64Const;
+            exp = if is64 { intrinsic::bitAnd(intrinsic::lshr(bits, 52), 2047) } else { intrinsic::bitAnd(intrinsic::lshr(bits, 23), 255) };
+            mant = if is64 { intrinsic::bitAnd(bits, 4503599627370495) } else { intrinsic::bitAnd(bits, 8388607) };
+            allOnes = if is64 { 2047 } else { 255 };
+            if !(exp = allOnes && mant != 0) { return true; };
+        };
+    };
+    for i in 0..size(context.applications) {
+        app = get(context.applications, i);
+        if app.function is ValidatorFn::Builtin {
+            op = (app.function as ValidatorFn::Builtin).op;
+            if (op is ValidatorBuiltin::FloatIsNan) && size(app.arguments) = 1 {
+                if ufFind(classes, get(app.arguments, 0)) = tr && floatEqBoolVal(context, classes, app.id) = 0 { return true; };
+            };
+            if size(app.arguments) = 2 {
+                if (op is ValidatorBuiltin::FloatEq) || (op is ValidatorBuiltin::FloatNeq) {
+                    bv = floatEqBoolVal(context, classes, app.id);
+                    if bv >= 0 {
+                        eqHolds = ((op is ValidatorBuiltin::FloatEq) && bv = 1) || ((op is ValidatorBuiltin::FloatNeq) && bv = 0);
+                        if eqHolds {
+                            if ufFind(classes, get(app.arguments, 0)) = tr || ufFind(classes, get(app.arguments, 1)) = tr { return true; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn floatEqTransitive(context: &ValidatorContext, classes: &HashMap<Int, Int>, a: Int, b: Int) -> Bool {
+    ar = ufFind(classes, a);
+    br = ufFind(classes, b);
+    if ar = br { return floatKnownNonNan(context, classes, a); };
+    if hasFloatEqKnown(context, classes, a, b, true) { return true; };
+    for i in 0..size(context.applications) {
+        app = get(context.applications, i);
+        if size(app.arguments) = 2 && (app.function is ValidatorFn::Builtin) {
+            op = (app.function as ValidatorFn::Builtin).op;
+            if (op is ValidatorBuiltin::FloatEq) || (op is ValidatorBuiltin::FloatNeq) {
+                bv = floatEqBoolVal(context, classes, app.id);
+                if bv >= 0 {
+                    eqHolds = ((op is ValidatorBuiltin::FloatEq) && bv = 1) || ((op is ValidatorBuiltin::FloatNeq) && bv = 0);
+                    if eqHolds {
+                        x = get(app.arguments, 0);
+                        y = get(app.arguments, 1);
+                        xr = ufFind(classes, x);
+                        yr = ufFind(classes, y);
+                        if xr = ar && hasFloatEqKnown(context, classes, y, b, true) { return true; };
+                        if yr = ar && hasFloatEqKnown(context, classes, x, b, true) { return true; };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn floatContradictory(context: &ValidatorContext, classes: &HashMap<Int, Int>) -> Bool {
+    for i in 0..size(context.applications) {
+        app = get(context.applications, i);
+        if size(app.arguments) = 2 && (app.function is ValidatorFn::Builtin) {
+            op = (app.function as ValidatorFn::Builtin).op;
+            if (op is ValidatorBuiltin::FloatEq) || (op is ValidatorBuiltin::FloatNeq) {
+                bv = floatEqBoolVal(context, classes, app.id);
+                if bv >= 0 {
+                    eqHolds = ((op is ValidatorBuiltin::FloatEq) && bv = 1) || ((op is ValidatorBuiltin::FloatNeq) && bv = 0);
+                    if !eqHolds {
+                        a0 = get(app.arguments, 0);
+                        a1 = get(app.arguments, 1);
+                        if floatEqTransitive(context, classes, a0, a1) { return true; };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn floatDifferentFacts(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int) -> Bool {
+    if hasFloatEqKnown(context, classes, left, right, false) {
+        if floatKnownNonNan(context, classes, left) && floatKnownNonNan(context, classes, right) { return true; };
+    };
+    return false;
+};
+
+// IEEE-754 §5.11: non-zero equal floats have identical bit patterns, and FloatEq is an equivalence relation on non-NaN floats.
 fn floatEqualFacts(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int) -> Bool {
     if hasFloatEqKnown(context, classes, left, right, true) {
         if floatKnownNonZero(context, classes, left) || floatKnownNonZero(context, classes, right) { return true; };
     };
     lb = floatEqBoolVal(context, classes, left);
     rb = floatEqBoolVal(context, classes, right);
-    if lb = 1 || rb = 1 {
-        appTarget = if lb = 1 { ufFind(classes, right) } else { ufFind(classes, left) };
+    if (lb >= 0 && rb < 0) || (rb >= 0 && lb < 0) {
+        wantVal = if lb >= 0 { lb } else { rb };
+        appTarget = if lb >= 0 { ufFind(classes, right) } else { ufFind(classes, left) };
         for i in 0..size(context.applications) {
             app = get(context.applications, i);
             if ufFind(classes, app.id) = appTarget && size(app.arguments) = 2 && (app.function is ValidatorFn::Builtin) {
-                if (app.function as ValidatorFn::Builtin).op is ValidatorBuiltin::FloatEq {
+                op = (app.function as ValidatorFn::Builtin).op;
+                if (op is ValidatorBuiltin::FloatEq) || (op is ValidatorBuiltin::FloatNeq) {
                     a0 = get(app.arguments, 0);
                     a1 = get(app.arguments, 1);
-                    if isFloatZeroTerm(context, classes, a0) || isFloatZeroTerm(context, classes, a1) {
-                        otherArg = if isFloatZeroTerm(context, classes, a0) { a1 } else { a0 };
-                        if floatKnownZero(context, classes, otherArg) { return true; };
-                        oRoot = ufFind(classes, otherArg);
-                        for j in 0..size(context.applications) {
-                            app2 = get(context.applications, j);
-                            if size(app2.arguments) = 2 && (app2.function is ValidatorFn::Builtin) {
-                                op2 = (app2.function as ValidatorFn::Builtin).op;
-                                if (op2 is ValidatorBuiltin::FloatEq) || (op2 is ValidatorBuiltin::FloatNeq) {
-                                    bv2 = floatEqBoolVal(context, classes, app2.id);
-                                    if bv2 >= 0 {
-                                        eq2 = ((op2 is ValidatorBuiltin::FloatEq) && bv2 = 1) || ((op2 is ValidatorBuiltin::FloatNeq) && bv2 = 0);
-                                        if eq2 {
-                                            x2 = get(app2.arguments, 0);
-                                            y2 = get(app2.arguments, 1);
-                                            if ufFind(classes, x2) = oRoot && floatKnownZero(context, classes, y2) { return true; };
-                                            if ufFind(classes, y2) = oRoot && floatKnownZero(context, classes, x2) { return true; };
+                    wantEq = ((op is ValidatorBuiltin::FloatEq) && wantVal = 1) || ((op is ValidatorBuiltin::FloatNeq) && wantVal = 0);
+                    if wantEq {
+                        if floatEqTransitive(context, classes, a0, a1) { return true; };
+                        if isFloatZeroTerm(context, classes, a0) || isFloatZeroTerm(context, classes, a1) {
+                            otherArg = if isFloatZeroTerm(context, classes, a0) { a1 } else { a0 };
+                            if floatKnownZero(context, classes, otherArg) { return true; };
+                            oRoot = ufFind(classes, otherArg);
+                            for j in 0..size(context.applications) {
+                                app2 = get(context.applications, j);
+                                if size(app2.arguments) = 2 && (app2.function is ValidatorFn::Builtin) {
+                                    op2 = (app2.function as ValidatorFn::Builtin).op;
+                                    if (op2 is ValidatorBuiltin::FloatEq) || (op2 is ValidatorBuiltin::FloatNeq) {
+                                        bv2 = floatEqBoolVal(context, classes, app2.id);
+                                        if bv2 >= 0 {
+                                            eq2 = ((op2 is ValidatorBuiltin::FloatEq) && bv2 = 1) || ((op2 is ValidatorBuiltin::FloatNeq) && bv2 = 0);
+                                            if eq2 {
+                                                x2 = get(app2.arguments, 0);
+                                                y2 = get(app2.arguments, 1);
+                                                if ufFind(classes, x2) = oRoot && floatKnownZero(context, classes, y2) { return true; };
+                                                if ufFind(classes, y2) = oRoot && floatKnownZero(context, classes, x2) { return true; };
+                                            };
                                         };
                                     };
                                 };
@@ -524,6 +622,7 @@ fn floatEqualFacts(context: &ValidatorContext, classes: &HashMap<Int, Int>, left
 
 fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, goal: &ValidatorGoal) -> Bool {
     if analysis.contradictory { return true; };
+    if floatContradictory(context, analysis.classes) { return true; };
     if goal is ValidatorGoal::Equal {
         g = goal as ValidatorGoal::Equal;
         // (the analysis's classes hold what congruence gives and what orders
@@ -561,6 +660,7 @@ fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, g
         if contextWithinUnder(context, analysis.classes, g.left, g.right) { return true; };
         if contextWithinUnder(context, analysis.classes, g.right, g.left) { return true; };
         if entailsPartDisequality(context, analysis.classes, analysis.orders, g.left, g.right) { return true; };
+        if floatDifferentFacts(context, analysis.classes, g.left, g.right) { return true; };
         if forallDifferent(context, analysis, g.left, g.right) { return true; };
         return modDifferent(context, analysis, g.left, g.right);
     };
