@@ -1,0 +1,175 @@
+import data::codec::codec { Token, isRegionParamName, regionParamBase, pushIntDigits };
+import data::meta::meta { FnKind };
+import mir::full::full { FullProgram };
+import mir::full::tokens { numberAt, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, wordIs };
+import mir::instances::names { renderCopyType };
+
+import compiler::bootstrap { StatusOut, statusErr, statusOk };
+
+fn eprintLine(msg: &String) -> Int ~ {
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 0;
+};
+fn eprintStr<'a>(msg: &Str<'a>) -> Int ~ {
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 0;
+};
+fn failLine<'a>(prefix: &Str<'a>, msg: &String) -> Int ~ {
+    d1 = prefix.printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 0;
+};
+
+fn renderAssumptions(p: &FullProgram) -> String ~ {
+    res = String { bytes: List::withCapacity(256) };
+    for f in &p.functions {
+        if f.meta.kind = FnKind::ExternFn {
+            ln = if f.meta.spanLine > 0 { f.meta.spanLine } else { 1 };
+            cl = if f.meta.spanCol > 0 { f.meta.spanCol } else { 1 };
+            d0 = res.pushStrView("line ");
+            d1 = pushIntDigits(&mut res, ln);
+            d2 = res.pushByte(toByte(58));
+            d3 = pushIntDigits(&mut res, cl);
+            d4 = res.pushStrView(": extern fn ");
+            d5 = res.pushStr(&f.meta.externSymbol);
+            d6 = res.pushByte(toByte(10));
+        };
+        for b in &f.blocks {
+            for row in &b.lines {
+                if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
+                    tl = tokenLine(row);
+                    d0 = res.pushStr(&tl);
+                    d1 = res.pushByte(toByte(10));
+                };
+            };
+        };
+    };
+    for b in &p.entry.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
+                tl = tokenLine(row);
+                d0 = res.pushStr(&tl);
+                d1 = res.pushByte(toByte(10));
+            };
+        };
+    };
+    if size(&res.bytes) = 0 { return String::fromStr("No assumptions\n"); };
+    return res;
+};
+
+fn shortSigNameView<'a>(name: &Str<'a>) -> Str<'a> from name ~ {
+    n = name.bytes.len;
+    lastDollar = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = name.bytes.len; }] shrinks n - i {
+        if name.get(i) = toByte(36) { lastDollar = i; };
+        i = i + 1;
+    };
+    if lastDollar >= 0 && lastDollar + 1 < n { return name.sub(lastDollar + 1, n); };
+    return name.sub(0, n);
+};
+fn sigHeaderSection<'a>(ts: &List<Token>, label: &Str<'a>) -> List<String> ~ {
+    out = [];
+    i = 0;
+    while i + 1 < size(ts) [{ affirm i >= 0; }] ~ {
+        if wordIs(ts, i, label) {
+            c = numberAt(ts, i + 1);
+            if c >= 0 {
+                for j in 0..c {
+                    if i + 2 + j < size(ts) { out.push(textAt(ts, i + 2 + j)); };
+                };
+            };
+            return out;
+        };
+        i = i + 1;
+    };
+    return out;
+};
+fn sigHeaderReturn(ts: &List<Token>) -> List<Token> ~ {
+    i = 0;
+    while i + 1 < size(ts) [{ affirm i >= 0; }] ~ {
+        if wordIs(ts, i, "returns") {
+            if wordIs(ts, i + 1, "some") {
+                end = typeEnd(ts, i + 2);
+                if end > i + 2 { return sliceTokens(ts, i + 2, end); };
+            };
+            return [];
+        };
+        i = i + 1;
+    };
+    return [];
+};
+fn renderFunctionSig(prog: &FullProgram, query: &String) -> StatusOut ~ {
+    for f in &prog.functions {
+        fname = textStrAt(&f.header, 1);
+        short = shortSigNameView(&fname);
+        if fname.sameString(query) || short.sameString(query) {
+            tparams = sigHeaderSection(&f.header, "typeparams");
+            sparams = sigHeaderSection(&f.header, "sizeparams");
+            params = sigHeaderSection(&f.header, "params");
+            borrowed = sigHeaderSection(&f.header, "borrowed");
+            mBorrowed = sigHeaderSection(&f.header, "mutborrowed");
+            genParts = [];
+            for tp in &tparams { genParts.push(clone(tp)); };
+            realSizeCount = 0;
+            for sp in &sparams {
+                if isRegionParamName(sp) {
+                    genParts.push(regionParamBase(sp).concatStr(": Alloc"));
+                } else {
+                    genParts.push(clone(sp));
+                    realSizeCount = realSizeCount + 1;
+                };
+            };
+            head = String { bytes: List::withCapacity(128) };
+            d0 = head.pushStrView("fn ");
+            d1 = head.pushStrView(&short);
+            if size(genParts) > 0 {
+                d2 = head.pushByte(toByte(60));
+                for j in 0..size(genParts) {
+                    if j > 0 { d3 = head.pushStrView(", "); };
+                    d4 = head.pushStr(get(&genParts, j));
+                };
+                d5 = head.pushByte(toByte(62));
+            };
+            d6 = head.pushByte(toByte(40));
+            kept = size(params) - realSizeCount;
+            if kept < 0 { kept = 0; };
+            for pi in 0..kept {
+                if pi > 0 { d7 = head.pushStrView(", "); };
+                pid = get(&params, pi);
+                pname = clone(pid);
+                pty = String::fromStr("?");
+                for loc in &f.locals {
+                    if textAt(&loc.tokens, 1) = pid {
+                        tyStart = 4;
+                        if wordIs(&loc.tokens, 3, "some") {
+                            pname = textAt(&loc.tokens, 4);
+                            tyStart = 5;
+                        };
+                        pty = renderCopyType(&loc.tokens, tyStart, false);
+                    };
+                };
+                isMut = false;
+                for mb in &mBorrowed { if mb = pid { isMut = true; }; };
+                isBor = false;
+                for bo in &borrowed { if bo = pid { isBor = true; }; };
+                d8 = head.pushStr(&pname);
+                d9 = head.pushStrView(if isMut { ": &mut " } else if isBor { ": &" } else { ": " });
+                da = head.pushStr(&pty);
+            };
+            db = head.pushByte(toByte(41));
+            retToks = sigHeaderReturn(&f.header);
+            if size(retToks) > 0 {
+                rt = renderCopyType(&retToks, 0, false);
+                dc = head.pushStrView(" -> ");
+                dd = head.pushStr(&rt);
+            };
+            de = head.pushByte(toByte(10));
+            return statusOk(head);
+        };
+    };
+    return statusErr("function not found: ".concatString(query));
+};
