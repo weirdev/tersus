@@ -1304,6 +1304,7 @@ fn inferNamedCall(st: St, e: Int, funct: Int, args: &List<Int>, fname: &String, 
 };
 fn inferArrayCall(st: St, e: Int, funct: Int, args: &List<Int>, fname: &String, key: &String) -> St ~ {
     if fname.eqStr("Array::fromList") { return inferArrayFromList(st, args); };
+    if fname.eqStr("Array::filled") { return inferArrayFilled(st, args); };
     if headKey(st, funct).eqStr("NewArray") { return inferNewArray(st, funct, args); };
     if key.eqStr("ArrayFrom") && size(args) = 1 && listLiteral(st, nth(args, 0)) { return inferArrayLiteral(st, e, args); };
     return inferCallRest(st, funct, args);
@@ -1886,6 +1887,39 @@ fn inferArrayFromList(st: St, args: &List<Int>) -> St ~ {
     };
     return typeError(st, catStrS("Array::fromList takes a list, got ", render(st, xt)));
 };
+fn requireCopyForArray(st: St, t0: Int) -> St ~ {
+    if st.status != 0 { return st; };
+    st = zonk(st, t0);
+    t = st.ty;
+    st = implementsMarker(st, String::fromStr("Copy"), t);
+    if st.ok { return st; };
+    st = lackingMarker(st, String::fromStr("Copy"), t);
+    bad = st.ty;
+    return typeError(st, catSStr(catStrS("array(n, x) requires a Copy element type, got ", render(st, bad)), ": use Array::filled(n, x) for Clone types"));
+};
+fn inferArrayFilled(st: St, args: &List<Int>) -> St ~ {
+    if size(args) != 2 { return typeError(st, argsCountText(String::fromStr("Array::filled"), 2, size(args))); };
+    helperName = String::fromStr("std$core$clone$arrayFilled");
+    bareFilled = String::fromStr("arrayFilled");
+    if !HashMap::contains(&st.templates, &helperName) && !HashMap::contains(&st.fns, &helperName) && st.defState.unitPkg.eqStr("std") && (HashMap::contains(&st.templates, &bareFilled) || HashMap::contains(&st.fns, &bareFilled)) {
+        helperName = bareFilled;
+    };
+    if !HashMap::contains(&st.templates, &helperName) && !HashMap::contains(&st.fns, &helperName) {
+        return typeError(st, String::fromStr("Array::filled requires std::core::clone::arrayFilled (not available under --no-prelude)"));
+    };
+    let emptyIds: List<Int> = [];
+    st = emitExpressions(st, &emptyIds);
+    xsId = st.nid;
+    unitExpr = emitIn(&mut st, AstNode::Expression { value: AstExpression::TupleLit { xs: xsId } });
+    shapeArgs = [nth(args, 0), unitExpr];
+    st = emitBuiltinCall(st, "NewArray", &shapeArgs);
+    shapeExpr = st.nid;
+    st = emitVar(st, helperName);
+    helperVar = st.nid;
+    callArgs = [shapeExpr, nth(args, 1)];
+    st = emitCall(st, helperVar, &callArgs);
+    return inferExpr(st, st.nid);
+};
 fn inferNewArray(st: St, funct: Int, args: &List<Int>) -> St ~ {
     if size(args) != 2 { return typeError(st, argsCountText(String::fromStr("array"), 2, size(args))); };
     st = inferExpr(st, nth(args, 0));
@@ -1904,7 +1938,7 @@ fn inferNewArray(st: St, funct: Int, args: &List<Int>) -> St ~ {
     st = arrayTy(st, head(&x.types), sz);
     t = st.ty;
     st = arrayOk(st, t);
-    st = requireClone(st, head(&x.types));
+    st = requireCopyForArray(st, head(&x.types));
     callArgs = [sizeArg, x.node];
     st = emitCall(st, funct, &callArgs);
     parts = [TE { node: sizeArg, types: [intTy] }, x];
@@ -4018,10 +4052,11 @@ fn requireMarker(st: St, marker: String, t: Int) -> St ~ {
     return typeError(st, catStrings(catStrings(catSStr(render(st, lt), " does not implement "), clone(marker)), tail));
 };
 
-// (the type inside a list, a Box or an array that is the one without it)
+// (the type inside a list, a Box or an array that is the one without it; Copy only unwraps Array, since List/Box are never Copy)
 fn lackingMarker(st: St, marker: &String, t: Int) -> St ~ {
     x = tyAt(st, t);
-    if isListTy(st, t) || isBoxTy(st, t) || x.kind = 6 {
+    isCopy = marker.eqStr("Copy");
+    if x.kind = 6 || (!isCopy && (isListTy(st, t) || isBoxTy(st, t))) {
         e = nth(&x.args, 0);
         st = implementsMarker(st, clone(marker), e);
         if st.ok { return withTy(st, t); };

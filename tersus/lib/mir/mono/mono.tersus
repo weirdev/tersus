@@ -246,7 +246,7 @@ fn monoHasStrInList(xs: &List<String>, s: &String) -> Bool ~ {
     for x in xs { if x = s { return true; }; };
     return false;
 };
-fn monoAppendHeaderParams(header: &List<Token>, extra: &List<String>) -> List<Token> ~ {
+fn monoAppendHeaderParams(header: &List<Token>, extra: &List<String>, trailingSizes: Int) -> List<Token> ~ {
     out = [];
     i = 0;
     doneParams = false;
@@ -255,12 +255,18 @@ fn monoAppendHeaderParams(header: &List<Token>, extra: &List<String>) -> List<To
         if !doneParams && full::tokens::wordIs(header, i, "params") && i + 1 < size(header) {
             c = full::tokens::numberAt(header, i + 1);
             if c >= 0 && i + 2 + c <= size(header) {
+                insAt = c - trailingSizes;
+                if insAt < 0 { insAt = 0; };
+                if insAt > c { insAt = c; };
                 out.push(full::tokens::word(String::fromStr("params")));
                 out.push(full::tokens::word(String::fromInt(c + size(extra))));
-                for k in 0..c {
+                for k in 0..insAt {
                     if i + 2 + k < size(header) { out.push(clone(get(header, i + 2 + k))); };
                 };
                 for ep in extra { out.push(full::tokens::word(clone(ep))); };
+                for k in insAt..c {
+                    if i + 2 + k < size(header) { out.push(clone(get(header, i + 2 + k))); };
+                };
                 i = i + 2 + c;
                 doneParams = true;
             } else {
@@ -292,7 +298,8 @@ fn monoAppendHeaderParams(header: &List<Token>, extra: &List<String>) -> List<To
 fn monoRewriteLiftedCallsInFn(
     f: FullFunction,
     liftedVars: &HashMap<String, List<String>>,
-    liftedKinds: &HashMap<String, List<String>>
+    liftedKinds: &HashMap<String, List<String>>,
+    liftedSizes: &HashMap<String, Int>
 ) -> FullFunction ~ {
     hasCall = false;
     for b in &f.blocks {
@@ -333,6 +340,7 @@ fn monoRewriteLiftedCallsInFn(
                 if lvIdx >= 0 {
                     fvs = liftedVars.valueRefAt(lvIdx);
                     lkIdx = liftedKinds.lookupIndex(&cn);
+                    ns = liftedSizes.lookup(&cn, 0);
                     count = full::tokens::numberAt(line, 4);
                     if count >= 0 {
                         args = [];
@@ -356,9 +364,13 @@ fn monoRewriteLiftedCallsInFn(
                                     };
                                 };
                             };
+                            insAt = size(&args) - ns;
+                            if insAt < 0 { insAt = 0; };
+                            if insAt > size(&args) { insAt = size(&args); };
                             out = [full::tokens::word(String::fromStr("call")), full::tokens::word(String::fromStr("const")), full::tokens::word(String::fromStr("fn")), full::tokens::name(cn), full::tokens::word(String::fromInt(count + size(&extraArgs)))];
-                            for a in &args { out = full::tokens::appendTokens(out, a); };
+                            for ai in 0..insAt { out = full::tokens::appendTokens(out, get(&args, ai)); };
                             for ea in &extraArgs { out = full::tokens::appendTokens(out, ea); };
+                            for ai in insAt..size(&args) { out = full::tokens::appendTokens(out, get(&args, ai)); };
                             out = full::tokens::appendTokens(out, full::tokens::sliceTokens(line, at, size(line)));
                             lines.push(out);
                         } else {
@@ -379,8 +391,8 @@ fn monoRewriteLiftedCallsInFn(
     return FullFunction { blocks: blocks, ..f };
 };
 
-// Promote free `rlocal` region variables in non-generic functions (created when mir::copies specializes
-// a bounded generic function like `dup<T: Clone>` for a caller's local-region type) into hidden `&K` parameters.
+// Promote free `rlocal` region variables in non-type-generic functions (including size-only-generic functions like
+// `arrayFilled[W<sa#N>]<n>`) into hidden `&K` parameters inserted before any trailing size params.
 fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
     let rlocalKinds: HashMap<String, String> = HashMap::new();
     rlocalKinds = monoCollectRlocalKindsFromFn(&program.entry, rlocalKinds);
@@ -388,9 +400,10 @@ fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
     if rlocalKinds.size() = 0 { return program; };
     let liftedVars: HashMap<String, List<String>> = HashMap::new();
     let liftedKinds: HashMap<String, List<String>> = HashMap::new();
+    let liftedSizes: HashMap<String, Int> = HashMap::new();
     fns1 = [];
     for f in &program.functions {
-        if !monoGeneric(f) {
+        if size(monoSection(&f.header, "typeparams")) = 0 {
             fvs = [];
             fks = [];
             for d in &f.locals {
@@ -430,9 +443,14 @@ fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
                         newLocals.push(FullRecord { name: hidStr, defId: 0 - 1, tokens: ltoks });
                     };
                 };
-                newHeader = monoAppendHeaderParams(&f.header, &extraParams);
+                ns = 0;
+                for sn in monoSection(&f.header, "sizeparams") {
+                    if !isRegionParamName(&sn) && !isLifetimeParamName(&sn) { ns = ns + 1; };
+                };
+                newHeader = monoAppendHeaderParams(&f.header, &extraParams, ns);
                 liftedVars.insert(clone(fnName), fvs);
-                liftedKinds.insert(fnName, fks);
+                liftedKinds.insert(clone(fnName), fks);
+                liftedSizes.insert(fnName, ns);
                 fns1.push(FullFunction { header: newHeader, locals: newLocals, ..clone(f) });
             } else {
                 fns1.push(clone(f));
@@ -442,10 +460,10 @@ fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
         };
     };
     if liftedVars.size() = 0 { return program; };
-    entry2 = monoRewriteLiftedCallsInFn(program.entry, &liftedVars, &liftedKinds);
+    entry2 = monoRewriteLiftedCallsInFn(program.entry, &liftedVars, &liftedKinds, &liftedSizes);
     fns2 = [];
     for f in fns1 {
-        fns2.push(monoRewriteLiftedCallsInFn(clone(f), &liftedVars, &liftedKinds));
+        fns2.push(monoRewriteLiftedCallsInFn(clone(f), &liftedVars, &liftedKinds, &liftedSizes));
     };
     return FullProgram { entry: entry2, functions: fns2, ..program };
 };
