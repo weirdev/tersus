@@ -6,7 +6,7 @@ import data::intrinsics::intrinsics { MirIntrinsic, isListMutationIntrinsic };
 import data::meta::meta { LocalKind, mirModelAttr };
 import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, swapRefRoot };
 import mir::ownership::common {
-    Context, Rewrite, Key, FieldName, OwnIndex, LocalInfo,
+    BlockLives, Context, Rewrite, Key, FieldName, OwnIndex, LocalInfo,
     buildOwnIndex, buildLocalInfo, boolAt, intAtDef, makeBools, makeInts,
     needsDropFast, holdsOwnDropFast, ownDropFast,
     fieldNames, fieldsOf, blockIndex, Alias, Site, UseSite, RoleOperand, Count,
@@ -16,7 +16,7 @@ import mir::ownership::common {
     singleton, pair, noOwnershipLocals, localsOf, statementRoles, stmtDef, ownDrop, heldThrough,
     dissolvedLocal, holdsOwnDrop, dropHolders
 };
-import mir::ownership::analysis { countOf, countAdd, termUses, fuseCasts, definitionsFast, liveness, livesAt, loanStates, loanStatesWith, loanStatesFull, addrGetLocals, reaches, blockSpan };
+import mir::ownership::analysis { countOf, countAdd, termUses, fuseCasts, definitionsFast, liveness, livesAt, livesIndex, loanStates, loanStatesWith, loanStatesFull, addrGetLocals, reaches, blockSpan };
 import mir::ownership::drops { elaborateDrops };
 
 struct End { pub ok: Bool, pub index: Int };
@@ -816,12 +816,10 @@ fn findPeekBoxBlocks(p: &Program, ix: &OwnIndex, cx: &Context) -> BoxCandPlan ~ 
                 if size(&c.args) = 1 && get(&c.args, 0) is Operand::Copy {
                     bl = operandLocal(get(&c.args, 0));
                     blLiveOut = false;
-                    if bi < size(cx.afters) && get(&cx.afters, bi).block = (*b).id {
-                        blEntry = &get(cx.afters, bi);
+                    blIdx = livesIndex(&cx.afters, bi, (*b).id);
+                    if blIdx >= 0 && blIdx < size(cx.afters) {
+                        blEntry = &get(cx.afters, blIdx);
                         blLiveOut = keysHaveLocal(&(*blEntry).out, bl);
-                    } else {
-                        lv = livesAt(&cx.afters, (*b).id);
-                        blLiveOut = keysHaveLocal(&lv.out, bl);
                     };
                     blNotConsumable = boolAt(&cx.info.isBorrowed, bl) || boolAt(&cx.isProjected, bl) || blLiveOut;
                     if bl >= 0 && blNotConsumable && boxUnboxDestOk(p, ix, cx, &noSrc, dest, bl) {
@@ -1406,6 +1404,49 @@ fn isNonOwningViewLocal(cx: &Context, l: Int) -> Bool ~ {
     return ty is Type::TRef || ty is Type::TAddr || (intSetHas(&cx.function.borrowed, l) && !intSetHas(&cx.function.mutBorrowed, l)) || boolAt(&cx.allViewPeeks, l) || boolAt(&cx.peekScrutinees, l);
 };
 
+fn isViewBlockUndisturbed(
+    p: &Program,
+    ix: &OwnIndex,
+    cx: &Context,
+    b: &MirBlock,
+    lives: &BlockLives,
+    viewLocal: Int,
+    excludeSelf: Bool,
+    selfViews: &List<Int>,
+    deps: &List<Int>,
+    owners: &List<ViewOwner>
+) -> Bool ~ {
+    for i in 0..size((*b).stmts) {
+        if i < size(&(*lives).afters) {
+            st = &get((*b).stmts, i);
+            sd = stmtDef(st);
+            skipDef = sd = viewLocal || (excludeSelf && sd >= 0 && intSetHas(selfViews, sd));
+            if !skipDef && (anyDepLive(get(&(*lives).afters, i), deps) || anyDepUsed(st, deps)) {
+                found = disturbance(cx, (*b).id, i, st, owners);
+                if found.owner >= 0 { return false; };
+            };
+        };
+    };
+    if (*b).term is Terminator::Call {
+        call = (*b).term as Terminator::Call;
+        skipBoxCall = call.dest = viewLocal && isBoxUnboxCallee(p, ix, &call.callee);
+        if !skipBoxCall {
+            passed = false;
+            cl = operandLocal(&call.callee);
+            if cl >= 0 && intSetHas(deps, cl) { passed = true; };
+            for o in &call.args {
+                ol = operandLocal(o);
+                if ol >= 0 && intSetHas(deps, ol) { passed = true; };
+            };
+            if anyDepLive(&(*lives).out, deps) || passed {
+                found = callDisturbance(p, ix, cx, (*b).id, size((*b).stmts), &(*b).term, owners);
+                if found.owner >= 0 { return false; };
+            };
+        };
+    };
+    return true;
+};
+
 fn isViewUndisturbedCFG(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>, viewLocal: Int, source: Int, excludeSelf: Bool) -> Bool ~ {
     deps = viewDependents(p, ix, cx, viewLocal);
     selfViews = if excludeSelf { selfDerivedViews(p, ix, cx, viewLocal) } else { singleton(viewLocal) };
@@ -1426,37 +1467,16 @@ fn isViewUndisturbedCFG(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List
         owners.push(ViewOwner { local: source, field: String::new() });
     };
     if size(&owners) = 0 { return true; };
+    emptyLives = BlockLives { block: 0 - 1, entry: [], out: [], afters: [] };
     for bi in 0..size(cx.function.blocks) {
         b = &get(cx.function.blocks, bi);
-        lives = if bi < size(cx.afters) && get(&cx.afters, bi).block = (*b).id { clone(get(&cx.afters, bi)) } else { livesAt(&cx.afters, (*b).id) };
-        for i in 0..size((*b).stmts) {
-            if i < size(&lives.afters) {
-                st = &get((*b).stmts, i);
-                sd = stmtDef(st);
-                skipDef = sd = viewLocal || (excludeSelf && sd >= 0 && intSetHas(&selfViews, sd));
-                if !skipDef && (anyDepLive(get(&lives.afters, i), &deps) || anyDepUsed(st, &deps)) {
-                    found = disturbance(cx, (*b).id, i, st, &owners);
-                    if found.owner >= 0 { return false; };
-                };
-            };
+        lIdx = livesIndex(&cx.afters, bi, (*b).id);
+        okB = if lIdx >= 0 && lIdx < size(cx.afters) {
+            isViewBlockUndisturbed(p, ix, cx, b, &get(cx.afters, lIdx), viewLocal, excludeSelf, &selfViews, &deps, &owners)
+        } else {
+            isViewBlockUndisturbed(p, ix, cx, b, &emptyLives, viewLocal, excludeSelf, &selfViews, &deps, &owners)
         };
-        if (*b).term is Terminator::Call {
-            call = (*b).term as Terminator::Call;
-            skipBoxCall = call.dest = viewLocal && isBoxUnboxCallee(p, ix, &call.callee);
-            if !skipBoxCall {
-                passed = false;
-                cl = operandLocal(&call.callee);
-                if cl >= 0 && intSetHas(&deps, cl) { passed = true; };
-                for o in &call.args {
-                    ol = operandLocal(o);
-                    if ol >= 0 && intSetHas(&deps, ol) { passed = true; };
-                };
-                if anyDepLive(&lives.out, &deps) || passed {
-                    found = callDisturbance(p, ix, cx, (*b).id, size((*b).stmts), &(*b).term, &owners);
-                    if found.owner >= 0 { return false; };
-                };
-            };
-        };
+        if !okB { return false; };
     };
     return true;
 };
@@ -1550,6 +1570,36 @@ fn callDisturbance(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, termIdx
     };
     return untouched();
 };
+fn viewErrInBlock(
+    p: &Program,
+    ix: &OwnIndex,
+    cx: &Context,
+    b: &MirBlock,
+    lives: &BlockLives,
+    viewLocal: Int,
+    owners: &List<ViewOwner>
+) -> Disturbed ~ {
+    hit = untouched();
+    for i in 0..size(b.stmts) {
+        if hit.owner < 0 && i < size((*lives).afters) {
+            st = get(&b.stmts, i);
+            if stmtDef(st) != viewLocal && (keysHaveLocal(get(&(*lives).afters, i), viewLocal) || usesLocal(st, viewLocal)) {
+                found = disturbance(cx, b.id, i, st, owners);
+                if found.owner >= 0 { hit = found; };
+            };
+        };
+    };
+    if hit.owner < 0 && b.term is Terminator::Call {
+        call = b.term as Terminator::Call;
+        passed = operandLocal(&call.callee) = viewLocal || reaches(&cx.loans, b.id, size(b.stmts), operandLocal(&call.callee), viewLocal, false);
+        for o in &call.args { if operandLocal(o) = viewLocal { passed = true; }; };
+        if keysHaveLocal(&(*lives).out, viewLocal) || passed {
+            found = callDisturbance(p, ix, cx, b.id, size(b.stmts), &b.term, owners);
+            if found.owner >= 0 { hit = found; };
+        };
+    };
+    return hit;
+};
 fn viewErrors(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>) -> List<String> ~ {
     out = [];
     if size(sources) = 0 { return out; };
@@ -1563,26 +1613,17 @@ fn viewErrors(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>) -
                 };
             };
             hit = untouched(); at = 0 - 1;
+            emptyLivesV = BlockLives { block: 0 - 1, entry: [], out: [], afters: [] };
             for bi in 0..size(cx.function.blocks) {
-                b = get(&cx.function.blocks, bi);
-                lives = if bi < size(cx.afters) && get(&cx.afters, bi).block = b.id { clone(get(&cx.afters, bi)) } else { livesAt(&cx.afters, b.id) };
-                for i in 0..size(b.stmts) {
-                    if hit.owner < 0 && i < size(lives.afters) {
-                        st = get(&b.stmts, i);
-                        if stmtDef(st) != a.local && (keysHaveLocal(get(&lives.afters, i), a.local) || usesLocal(st, a.local)) {
-                            found = disturbance(cx, b.id, i, st, &owners);
-                            if found.owner >= 0 { hit = found; at = b.id; };
-                        };
+                if hit.owner < 0 {
+                    b = get(&cx.function.blocks, bi);
+                    lIdx = livesIndex(&cx.afters, bi, b.id);
+                    bh = if lIdx >= 0 && lIdx < size(cx.afters) {
+                        viewErrInBlock(p, ix, cx, b, &get(cx.afters, lIdx), a.local, &owners)
+                    } else {
+                        viewErrInBlock(p, ix, cx, b, &emptyLivesV, a.local, &owners)
                     };
-                };
-                if hit.owner < 0 && b.term is Terminator::Call {
-                    call = b.term as Terminator::Call;
-                    passed = operandLocal(&call.callee) = a.local || reaches(&cx.loans, b.id, size(b.stmts), operandLocal(&call.callee), a.local, false);
-                    for o in &call.args { if operandLocal(o) = a.local { passed = true; }; };
-                    if keysHaveLocal(&lives.out, a.local) || passed {
-                        found = callDisturbance(p, ix, cx, b.id, size(b.stmts), &b.term, &owners);
-                        if found.owner >= 0 { hit = found; at = b.id; };
-                    };
+                    if bh.owner >= 0 { hit = bh; at = b.id; };
                 };
             };
             if hit.owner >= 0 {
@@ -1720,7 +1761,14 @@ fn insertOwnership(p: &Program) -> OwnedProgram ~ {
     );
     if !s0.ok || !s1.ok || !s2.ok || !s3.ok { return insertOwnershipSerial(p, &ix); };
     let outFns: List<Function> = [];
-    for fi in 0..nFns { outFns.push(clone(entry.function)); };
+    for fi in 0..nFns {
+        outFns.push(Function {
+            defId: 0 - 1, name: String::new(), meta: clone(entry.function.meta),
+            params: [], hasReturn: false, returns: Type::TInt,
+            sizeParams: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [],
+            locals: [], blocks: []
+        });
+    };
     d0 = scatterOwnSlots(s0.items, &mut outFns);
     d1 = scatterOwnSlots(s1.items, &mut outFns);
     d2 = scatterOwnSlots(s2.items, &mut outFns);
