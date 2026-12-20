@@ -12,11 +12,11 @@ import std::async::process { AsyncCommand };
 import data::codec::codec { Token, isRegionParamName, regionParamBase, pushIntDigits };
 import data::meta::meta { FnKind };
 import data::prof::prof { profAllocIsEnabled };
-import data::reader::reader { tokenizeMir };
+import data::reader::reader { tokenizeMirStr };
 import data::validator::validator { LimitHints, ValidationOutcome };
 import mir::full::full { FullFunction, FullProgram, fullAt, printFull };
 import mir::full::read { noFull };
-import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, tokenLine, typeEnd, word, wordIs };
+import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
 import mir::full::write { outputFull, writeFull };
 import mir::instances::names { renderCopyType };
 import mir::ownership::mono { ownershipRows, protocolOf };
@@ -32,18 +32,18 @@ import compiler::os {
     ensureDir, ensureDirAsync, execMemfd, getCwd, getEnvStr, getExePath, isDirAsync, isFileAsync,
     joinPath, joinPathStr, listDirectoryAsync, monotonicMs, readFileAll, readFileAllAsync,
     removeTreeAsync, renamePathAsync, sha256FileAsync, sha256String,
-    splitLines, startWorker, strSlice, stringToMemfd, trimAscii,
+    startWorker, stringToMemfd, trimAscii, trimAsciiStr,
     unlinkPathAsync, writeFileAtomic, writeFileAtomicAsync,
     writeFileMode, writeFileModeAsync, callF0Worker, callE0Worker
 };
 import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntry, captureFileEntryWithStd, captureSourceText, captureSourceTextFromSnap, captureSourceTextWithStd, captureStdin, emptyStdSnapshot, quoteWire };
-import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReply, parsePackageReplyWithIface };
+import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
-import compiler::stddeps { StdModIndex, addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimList };
+import compiler::stddeps { StdModIndex, addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimListStr };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
-import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12, restoreMonoOwnershipStream, restoreOwnershipProgram, restorePruneExpandStream, withoutGenericProgram };
+import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
 import compiler::bootstrap { StatusOut, Toolchain, assembleRuntimeCoreIr, buildAndRunIr, buildAndRunIrCaptured, combineUnifiedSeed, combineUnifiedSeedFiles, initToolchain, materializeExecutable, profileBuildEnabled, runtimeImportSource, statusErr, statusOk };
-import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt };
+import compiler::testrunner { IntParsed, ParsedCorpus, TestCase, TestFile, loadCorpusFile, parseNonNegInt, parseNonNegIntStr };
 
 struct ParsedFull { pub ok: Bool, pub error: String, pub program: FullProgram };
 impl Clone for ParsedFull { };
@@ -129,9 +129,15 @@ fn profEnabled() -> Bool ~ {
     };
     return false;
 };
-fn dumpPassSanitize<'a>(label: &Str<'a>) -> String ~ {
+fn dumpPassSanitizeCow<'a>(label: &Str<'a>) -> CowStr<'a> from label ~ {
     n = label.bytes.len;
-    if n = 0 { return String::fromStr("req"); };
+    allSafe = true;
+    for i in 0..n {
+        c = toInt(label.get(i));
+        ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 45 || c = 95;
+        if !ok { allSafe = false; };
+    };
+    if allSafe { return CowStr::Borrowed { value: label.sub(0, n) }; };
     let out: List<Byte> = List::withCapacity(n);
     for i in 0..n {
         b = label.get(i);
@@ -139,7 +145,7 @@ fn dumpPassSanitize<'a>(label: &Str<'a>) -> String ~ {
         ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 45 || c = 95;
         if ok { out.push(b); } else { out.push(toByte(95)); };
     };
-    return String::fromBytes(out);
+    return CowStr::Owned { value: String::fromBytes(out) };
 };
 fn maybeDumpPass<'a, 'b>(kind: &Str<'a>, label: &Str<'b>, body: &String) -> Int ~ {
     ev = getEnvStr("TERSUS_DUMP_PASS_DIR");
@@ -148,7 +154,8 @@ fn maybeDumpPass<'a, 'b>(kind: &Str<'a>, label: &Str<'b>, body: &String) -> Int 
     if !ensureDir(&dir) { return 0; };
     pid = id();
     seq = intrinsic::atomicRmw64(rtWordAddr(slotDumpSeq()), 1, 1, 0) + 1;
-    safe = dumpPassSanitize(label);
+    safe = dumpPassSanitizeCow(label);
+    sv = safe.asStr();
     fname = String { bytes: List::withCapacity(64) };
     d0 = pushIntDigits(&mut fname, pid);
     d1 = fname.pushByte(toByte(95));
@@ -156,7 +163,7 @@ fn maybeDumpPass<'a, 'b>(kind: &Str<'a>, label: &Str<'b>, body: &String) -> Int 
     d3 = fname.pushByte(toByte(95));
     d4 = fname.pushStrView(kind);
     d5 = fname.pushByte(toByte(95));
-    d6 = fname.pushStr(&safe);
+    if sv.isEmpty() { d6 = fname.pushStrView("req"); } else { d6 = fname.pushStrView(&sv); };
     d7 = fname.pushStrView(".req");
     path = joinPath(&dir, &fname);
     dw = writeFileAtomic(&path, body, 384);
@@ -223,20 +230,20 @@ fn programNeedsSpawnCheck(p: &FullProgram) -> Bool ~ {
     };
     return true;
 };
-fn parseFullLines(lines: &List<String>) -> ParsedFull ~ {
-    let rows: List<List<Token>> = List::withCapacity(size(lines));
-    for l in lines {
-        tok = tokenizeMir(l);
+fn parseFullText(text: &String) -> ParsedFull ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    let rows: List<List<Token>> = [];
+    ls = Lines::new();
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = tv.bytes.len; }] ~ {
+        line = ls.nextLine(&tv);
+        tok = tokenizeMirStr(&line);
         if tok.out is Option::None { return ParsedFull { ok: false, error: String::fromStr("malformed MIR record line"), program: noFull() }; };
         rows.push((tok.out as Option::Some).value);
     };
     parsed = fullAt(&rows);
     if parsed.out is Option::None { return ParsedFull { ok: false, error: String::fromStr("could not parse MIR3 program"), program: noFull() }; };
     return ParsedFull { ok: true, error: String::new(), program: (parsed.out as Option::Some).value };
-};
-fn parseFullText(text: &String) -> ParsedFull ~ {
-    lines = splitLines(text);
-    return parseFullLines(&lines);
 };
 fn captureFullMir(p: &FullProgram) -> StatusOut ~ {
     out = outputFull(p);
@@ -281,7 +288,11 @@ fn runE0<'a>(e0: &Worker, body: &String, label: &Str<'a>) -> StatusOut ~ {
     if !res.ok { return statusErr("emitter worker failed during ".concat(label)); };
     if res.code != 0 {
         if size(&res.stderr.bytes) > 0 { return statusErr(trimAscii(&res.stderr)); };
-        return statusErr("emitter pass ".concat(label).concatStr(" exited nonzero"));
+        errMsg = String { bytes: List::withCapacity(28 + label.bytes.len) };
+        dE0 = errMsg.pushStrView("emitter pass ");
+        dE1 = errMsg.pushStrView(label);
+        dE2 = errMsg.pushStrView(" exited nonzero");
+        return statusErr(errMsg);
     };
     dp = forwardProfStderr(&res.stderr);
     return statusOk(res.stdout);
@@ -543,22 +554,6 @@ fn stdCacheDisabled() -> Bool ~ {
     ev = getEnvStr("TERSUS_NO_STD_CACHE");
     return ev.ok && (ev.value.eqStr("1") || ev.value.eqStr("true"));
 };
-fn splitTabFields(s: &String) -> List<String> ~ {
-    let out: List<String> = [];
-    n = size(&s.bytes);
-    start = 0;
-    i = 0;
-    while i <= n [{ affirm start >= 0; affirm start <= n + 1; affirm i >= start; affirm i <= n + 1; }] ~ {
-        atEnd = i = n;
-        isTab = if atEnd { false } else { toInt(get(&s.bytes, i)) = 9 };
-        if atEnd || isTab {
-            out.push(strSlice(s, start, i));
-            start = i + 1;
-        };
-        i = i + 1;
-    };
-    return out;
-};
 fn listingHasTersus(listing: &DirListing) -> Bool ~ {
     for f in &listing.files {
         if f.endsWith(".tersus") { return true; };
@@ -604,18 +599,31 @@ async fn ensureStdUnitLoaded(sc0: StdLibCache, idx: Int) -> LoadedUnitResult ~ {
 };
 fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: String, manText: &String) -> StdLibCache ~ {
     modIndex = emptyStdModIndex();
-    manLines = splitLines(manText);
-    let units: List<CachedStdUnit> = List::withCapacity(size(&manLines));
-    let byMod: HashMap<String, Int> = HashMap::withCapacity(size(&manLines));
-    for ml in &manLines {
-        if size(&ml.bytes) > 0 {
-            fields = splitTabFields(ml);
-            if size(&fields) < 5 { return emptyStdCache(); };
-            modu = get(&fields, 0).clone();
-            key = get(&fields, 1).clone();
-            deps = splitDelimList(get(&fields, 2), 44);
-            implOwners = splitDelimList(get(&fields, 3), manifestListSepByte());
-            extraSyms = splitDelimList(get(&fields, 4), manifestListSepByte());
+    mv = manText.asStr();
+    n = mv.bytes.len;
+    let units: List<CachedStdUnit> = [];
+    let byMod: HashMap<String, Int> = HashMap::new();
+    ls = Lines::new();
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = mv.bytes.len; }] ~ {
+        ml = ls.nextLine(&mv);
+        if !ml.isEmpty() {
+            sp = Split::new(toByte(9));
+            f0 = sp.next(&ml);
+            f1 = sp.next(&ml);
+            f2 = sp.next(&ml);
+            f3 = sp.next(&ml);
+            f4 = sp.next(&ml);
+            if f0 is Option::None || f1 is Option::None || f2 is Option::None || f3 is Option::None || f4 is Option::None {
+                return emptyStdCache();
+            };
+            modu = (f0 as Option::Some).value.toString();
+            key = (f1 as Option::Some).value.toString();
+            f2v = (f2 as Option::Some).value;
+            f3v = (f3 as Option::Some).value;
+            f4v = (f4 as Option::Some).value;
+            deps = splitDelimListStr(&f2v, 44);
+            implOwners = splitDelimListStr(&f3v, manifestListSepByte());
+            extraSyms = splitDelimListStr(&f4v, manifestListSepByte());
             dIdx = addStdUnitToIndex(&mut modIndex, &modu, &implOwners, &extraSyms);
             byMod.insert(modu.clone(), size(&units));
             units.push(CachedStdUnit {
@@ -701,8 +709,16 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
                 dI1 = ifaceBody.pushByte(toByte(10));
             };
             ifaceSha = sha256String(&ifaceBody);
-            keyHash = strSlice(&ifaceSha, 0, 16);
-            key = "std_".concatString(&u.sub).concatStr("_").concat(&keyHash);
+            kLen = if size(&ifaceSha.bytes) < 16 { size(&ifaceSha.bytes) } else { 16 };
+            keyHash = ifaceSha.sub(0, kLen);
+            uSubLen = size(&u.sub.bytes);
+            kCap = if uSubLen <= 1073741824 { 5 + uSubLen + keyHash.bytes.len } else { 0 };
+            if kCap < 0 { kCap = 0; };
+            key = String { bytes: List::withCapacity(kCap) };
+            dK0 = key.pushStrView("std_");
+            dK1 = key.pushStr(&u.sub);
+            dK2 = key.pushByte(toByte(95));
+            dK3 = key.pushStrView(&keyHash);
             dL0 = putStr.pushStrView("library \"");
             dL1 = putStr.pushStr(&u.sub);
             dL2 = putStr.pushStrView("\" 0\ndata-put ");
@@ -783,7 +799,9 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
             if !d.startsWith(".") {
                 subDir = joinPath(&stdAbs, &d);
                 if await dirHasTersusFile(subDir) {
-                    driver = driver.concatStr("import std::").concat(&d).concatStr(";\n");
+                    dDr0 = driver.pushStrView("import std::");
+                    dDr1 = driver.pushStr(&d);
+                    dDr2 = driver.pushStrView(";\n");
                     nMods = nMods + 1;
                 };
             };
@@ -791,7 +809,7 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
         di = di + 1;
     };
     if nMods = 0 { return emptyStdCache(); };
-    driver = driver.concatStr("x = 0;\n");
+    dDr3 = driver.pushStrView("x = 0;\n");
 
     let noRoots: List<PkgRoot> = [];
     opts = CaptureOpts { noPrelude: false, stdRoot: stdAbs.clone(), pkgRoots: noRoots, catalog: String::new() };
@@ -801,8 +819,7 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     f0Res = callF0Worker(&f0, &cap.request);
     dp0s = forwardProfStderr(&f0Res.stderr);
     if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) { return emptyStdCache(); };
-    replyLines = splitLines(&f0Res.stdout);
-    parsed = parsePackageReplyWithIface(&replyLines, true);
+    parsed = parsePackageReplyTextWithIface(&f0Res.stdout, true);
     if !parsed.ok { return emptyStdCache(); };
 
     stdUnits = filterStdUnitsWithIface(&parsed.units);
@@ -850,6 +867,24 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     };
 };
 
+fn stdCacheDirName(stdHash: &String, binHash: &String) -> String ~ {
+    n1 = size(&stdHash.bytes);
+    n2 = size(&binHash.bytes);
+    cCap = if n1 <= 1073741824 && n2 <= 1073741824 { n1 + 1 + n2 } else { 0 };
+    if cCap < 0 { cCap = 0; };
+    comb = String { bytes: List::withCapacity(cCap) };
+    d0 = comb.pushStr(stdHash);
+    d1 = comb.pushByte(toByte(58));
+    d2 = comb.pushStr(binHash);
+    combSha = sha256String(&comb);
+    kLen = if size(&combSha.bytes) < 16 { size(&combSha.bytes) } else { 16 };
+    key16 = combSha.sub(0, kLen);
+    out = String { bytes: List::withCapacity(10 + key16.bytes.len) };
+    d3 = out.pushStrView("std-cache-");
+    d4 = out.pushStrView(&key16);
+    return out;
+};
+
 async fn ensureStdCache(tc: Toolchain, toolBin: String, f0: Worker, e0: Worker, skipCache: Bool) -> StdLibCache ~ {
     if skipCache || stdCacheDisabled() { return emptyStdCache(); };
     stdAbs = absPath(&tc.stdRoot);
@@ -857,10 +892,7 @@ async fn ensureStdCache(tc: Toolchain, toolBin: String, f0: Worker, e0: Worker, 
     stdHash = await hashDirTree(clone(stdAbs), 4);
     binHash = await sha256FileAsync(clone(toolBin));
     if !binHash.ok || size(&stdHash.bytes) = 0 { return emptyStdCache(); };
-    comb = stdHash.concatStr(":").concat(&binHash.value);
-    combSha = sha256String(&comb);
-    key16 = strSlice(&combSha, 0, 16);
-    cName = "std-cache-".concatString(&key16);
+    cName = stdCacheDirName(&stdHash, &binHash.value);
     cacheDir = joinPath(&tc.cacheDir, &cName);
     disk = await loadStdCacheFromDisk(clone(stdAbs), clone(cacheDir));
     if disk.ready { return disk; };
@@ -874,10 +906,7 @@ async fn prewarmStdCache(tc: Toolchain, toolBin: String) -> Int ~ {
     stdHash = await hashDirTree(clone(stdAbs), 4);
     binHash = await sha256FileAsync(clone(toolBin));
     if !binHash.ok || size(&stdHash.bytes) = 0 { return 0; };
-    comb = stdHash.concatStr(":").concat(&binHash.value);
-    combSha = sha256String(&comb);
-    key16 = strSlice(&combSha, 0, 16);
-    cName = "std-cache-".concatString(&key16);
+    cName = stdCacheDirName(&stdHash, &binHash.value);
     cacheDir = joinPath(&tc.cacheDir, &cName);
     rdy = joinPathStr(&cacheDir, "READY");
     if await isFileAsync(rdy) { return 0; };
@@ -925,12 +954,14 @@ struct ParsedFinUnits {
     pub returnedStd: HashSet<String>,
     pub neededStd: HashSet<String>
 };
-fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<String>, hasCompilerStd: Bool) -> ParsedFinUnits ~ {
-    bad = ParsedFinUnits {
-        ok: false, error: String::new(), libUnits: [], libMirs: [], libKeys: [],
+fn parsedFinUnitsErr(msg: String) -> ParsedFinUnits ~ {
+    return ParsedFinUnits {
+        ok: false, error: msg, libUnits: [], libMirs: [], libKeys: [],
         userUnits: [], userMirs: [], hasCore: false, coreProg: noFull(), coreMir: String::new(),
         returnedStd: HashSet::new(), neededStd: HashSet::new()
     };
+};
+fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<String>, hasCompilerStd: Bool) -> ParsedFinUnits ~ {
     let libUnits: List<LinkUnit> = [];
     let libMirs: List<String> = [];
     let libKeys: List<String> = [];
@@ -949,8 +980,7 @@ fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<Str
             finMir = get(finMirs, idx);
             fp = parseFullText(finMir);
             if !fp.ok {
-                bad.error = fp.error;
-                return bad;
+                return parsedFinUnitsErr(fp.error);
             };
             if hasCompilerStd && u.pkg.eqStr("std") && u.hasSub && u.sub.eqStr("core") {
                 hasCore = true;
@@ -1251,8 +1281,7 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
         return CachedLinkOut { res: linkErr(msg), sc: sc, ws: ws };
     };
     t1 = monotonicMs();
-    replyLines = splitLines(&f0Res.stdout);
-    parsed = parsePackageReply(&replyLines);
+    parsed = parsePackageReplyText(&f0Res.stdout);
     dp1 = profLog(prof, "f0_parse", t1);
     if !parsed.ok { return CachedLinkOut { res: linkErr(parsed.error), sc: sc, ws: ws }; };
     nParsed = size(&parsed.units);
@@ -1306,12 +1335,16 @@ fn verdictMarkerPath(cacheDir: &String, valHash16: &String, frameSha: &String) -
     vDir = joinPath(cacheDir, &vDirName);
     return joinPath(&vDir, frameSha);
 };
-fn shownFrameName(frameName: &String) -> String ~ {
-    if frameName.endsWith("$contract") && size(&frameName.bytes) > 9 {
-        base = strSlice(frameName, 0, size(&frameName.bytes) - 9);
-        return "the contracts of ".concatString(&base);
+fn shownFrameNameCow(frameName: &String) -> CowStr from frameName ~ {
+    fv = frameName.asStr();
+    baseOpt = fv.stripSuffix("$contract");
+    if baseOpt is Option::Some {
+        base = (baseOpt as Option::Some).value;
+        if !base.isEmpty() {
+            return CowStr::Owned { value: "the contracts of ".concat(&base) };
+        };
     };
-    return frameName.clone();
+    return CowStr::Borrowed { value: fv };
 };
 fn formatHintReasons(hints: LimitHints) -> String ~ {
     if !hints.sliceCapped && !hints.satCapped && !hints.rowCapped && !hints.templateCapped {
@@ -1341,59 +1374,81 @@ fn formatHintReasons(hints: LimitHints) -> String ~ {
     return out;
 };
 fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, outcome: ValidationOutcome) -> String ~ {
-    shown = shownFrameName(frameName);
+    shownCow = shownFrameNameCow(frameName);
+    shown = shownCow.asStr();
     if outcome is ValidationOutcome::Malformed {
         uo = outcome as ValidationOutcome::Malformed;
-        bStr = String::fromInt(uo.block);
-        sStr = String::fromInt(uo.step);
-        detail = String::new();
-        if hasNote && noteText.startsWith("op:") && size(&noteText.bytes) > 3 {
-            op = strSlice(noteText, 3, size(&noteText.bytes));
-            detail = " (".concatString(&op).concatStr(")");
+        out = String::new();
+        d0 = out.pushStrView("the program uses a feature the Tersus validator does not model yet: an operation in ");
+        d1 = out.pushStr(frameName);
+        d2 = out.pushStrView(", block ");
+        d3 = pushIntDigits(&mut out, uo.block);
+        d4 = out.pushStrView(", step ");
+        d5 = pushIntDigits(&mut out, uo.step);
+        if hasNote {
+            nv = noteText.asStr();
+            opOpt = nv.stripPrefix("op:");
+            if opOpt is Option::Some {
+                op = (opOpt as Option::Some).value;
+                if !op.isEmpty() {
+                    d6 = out.pushStrView(" (");
+                    d7 = out.pushStrView(&op);
+                    d8 = out.pushByte(toByte(41));
+                };
+            };
         };
-        return "the program uses a feature the Tersus validator does not model yet: an operation in "
-            .concatString(frameName).concatStr(", block ").concat(&bStr).concatStr(", step ").concat(&sStr).concat(&detail);
+        return out;
     };
     if outcome is ValidationOutcome::InvalidGraph {
         return "the program uses a feature the Tersus validator does not model yet: the control flow of ".concatString(frameName);
     };
     if outcome is ValidationOutcome::UncheckedCycle {
         lf = outcome as ValidationOutcome::UncheckedCycle;
-        bStr = String::fromInt(lf.block);
-        return "the program uses a feature the Tersus validator does not model yet: a loop of ".concatString(frameName).concatStr(" at block ").concat(&bStr);
+        out = String::new();
+        d0 = out.pushStrView("the program uses a feature the Tersus validator does not model yet: a loop of ");
+        d1 = out.pushStr(frameName);
+        d2 = out.pushStrView(" at block ");
+        d3 = pushIntDigits(&mut out, lf.block);
+        return out;
     };
     if !(outcome is ValidationOutcome::Unproved) {
         return String::fromStr("Validation succeeded");
     };
     unp = outcome as ValidationOutcome::Unproved;
-    bStr = String::fromInt(unp.block);
-    sStr = String::fromInt(unp.step);
 
     // Split raw note: ignore "op:..." on unproved status; split optional "\t<ctx>" context suffix.
-    hasBody = false;
-    bodyText = String::new();
-    ctxText = String::new();
-    if hasNote && !noteText.startsWith("op:") {
-        tabPos = noteText.find(toByte(9), 0);
-        if tabPos >= 0 && tabPos < size(&noteText.bytes) {
-            bodyText = strSlice(noteText, 0, tabPos);
-            if tabPos + 1 < size(&noteText.bytes) {
-                ctxText = strSlice(noteText, tabPos + 1, size(&noteText.bytes));
+    nv = noteText.asStr();
+    hasBody = hasNote && !nv.startsWith("op:");
+    bodyText = nv.sub(0, 0);
+    ctxText = nv.sub(0, 0);
+    if hasBody {
+        tabPos = nv.find(toByte(9), 0);
+        if tabPos >= 0 && tabPos < nv.bytes.len {
+            bodyText = nv.sub(0, tabPos);
+            if tabPos + 1 < nv.bytes.len {
+                ctxText = nv.sub(tabPos + 1, nv.bytes.len);
             };
         } else {
-            bodyText = noteText.clone();
+            bodyText = nv.sub(0, nv.bytes.len);
         };
-        hasBody = true;
     };
 
     limitText = formatHintReasons(unp.hints);
     suffix = String::new();
-    if size(&ctxText.bytes) > 0 && size(&limitText.bytes) > 0 {
-        suffix = " [".concatString(&ctxText).concatStr("; ").concat(&limitText).concatStr("]");
-    } else if size(&ctxText.bytes) > 0 {
-        suffix = " [".concatString(&ctxText).concatStr("]");
+    if ctxText.bytes.len > 0 && size(&limitText.bytes) > 0 {
+        dS0 = suffix.pushStrView(" [");
+        dS1 = suffix.pushStrView(&ctxText);
+        dS2 = suffix.pushStrView("; ");
+        dS3 = suffix.pushStr(&limitText);
+        dS4 = suffix.pushByte(toByte(93));
+    } else if ctxText.bytes.len > 0 {
+        dS0 = suffix.pushStrView(" [");
+        dS1 = suffix.pushStrView(&ctxText);
+        dS2 = suffix.pushByte(toByte(93));
     } else if size(&limitText.bytes) > 0 {
-        suffix = " [".concatString(&limitText).concatStr("]");
+        dS0 = suffix.pushStrView(" [");
+        dS1 = suffix.pushStr(&limitText);
+        dS2 = suffix.pushByte(toByte(93));
     };
 
     if hasBody {
@@ -1402,18 +1457,43 @@ fn formatRefusalWithNote(hasNote: Bool, noteText: &String, frameName: &String, o
         if forPos > 0 && forPos + 5 <= size(&frameName.bytes) {
             ccPos = frameName.findStr("::", forPos + 5);
             if ccPos > forPos + 5 && ccPos + 2 < size(&frameName.bytes) {
-                traitName = strSlice(frameName, 0, forPos);
-                ownerName = strSlice(frameName, forPos + 5, ccPos);
-                fnName = strSlice(frameName, ccPos + 2, size(&frameName.bytes));
-                return "impl ".concatString(&traitName).concatStr(" for ").concat(&ownerName)
-                    .concatStr(": ").concat(&fnName).concatStr(" does not meet what ").concat(&traitName)
-                    .concatStr(" declares: could not prove ").concat(&bodyText).concat(&suffix);
+                traitName = frameName.sub(0, forPos);
+                ownerName = frameName.sub(forPos + 5, ccPos);
+                fnName = frameName.sub(ccPos + 2, size(&frameName.bytes));
+                out = String::new();
+                d0 = out.pushStrView("impl ");
+                d1 = out.pushStrView(&traitName);
+                d2 = out.pushStrView(" for ");
+                d3 = out.pushStrView(&ownerName);
+                d4 = out.pushStrView(": ");
+                d5 = out.pushStrView(&fnName);
+                d6 = out.pushStrView(" does not meet what ");
+                d7 = out.pushStrView(&traitName);
+                d8 = out.pushStrView(" declares: could not prove ");
+                d9 = out.pushStrView(&bodyText);
+                d10 = out.pushStr(&suffix);
+                return out;
             };
         };
-        return "Could not prove: ".concatString(&bodyText).concatStr(" (in ").concat(&shown).concatStr(")").concat(&suffix);
+        out = String::new();
+        d0 = out.pushStrView("Could not prove: ");
+        d1 = out.pushStrView(&bodyText);
+        d2 = out.pushStrView(" (in ");
+        d3 = out.pushStrView(&shown);
+        d4 = out.pushByte(toByte(41));
+        d5 = out.pushStr(&suffix);
+        return out;
     };
-    return "Could not prove: an obligation could not be proved by the Tersus validator (in "
-        .concatString(&shown).concatStr(", block ").concat(&bStr).concatStr(", step ").concat(&sStr).concatStr(")").concat(&suffix);
+    out = String::new();
+    d0 = out.pushStrView("Could not prove: an obligation could not be proved by the Tersus validator (in ");
+    d1 = out.pushStrView(&shown);
+    d2 = out.pushStrView(", block ");
+    d3 = pushIntDigits(&mut out, unp.block);
+    d4 = out.pushStrView(", step ");
+    d5 = pushIntDigits(&mut out, unp.step);
+    d6 = out.pushByte(toByte(41));
+    d7 = out.pushStr(&suffix);
+    return out;
 };
 fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &String, outcome: ValidationOutcome) -> String ~ {
     let block = 0 - 1;
@@ -1446,8 +1526,9 @@ fn fetchFailureNote(e0: &Worker, mono: Bool, viewMir: &String, frameName: &Strin
     d9 = req.pushStr(viewMir);
     res = callE0Worker(e0, &req);
     if res.ok && res.code = 0 && size(&res.stdout.bytes) > 0 {
-        raw = trimAscii(&res.stdout);
-        tok = tokenizeMir(&raw);
+        rv = res.stdout.asStr();
+        raw = trimAsciiStr(&rv);
+        tok = tokenizeMirStr(&raw);
         if tok.out is Option::Some {
             tv = (tok.out as Option::Some).value;
             if size(&tv) = 2 && wordIs(&tv, 0, "NOTE") && quotedAt(&tv, 1) {
@@ -1840,25 +1921,27 @@ async fn runValidatorFrames(
     return statusOk(String::fromStr("parallel-ok"));
 };
 fn extractDataRowsFromMirText(text: &String) -> List<List<Token>> ~ {
-    lines = splitLines(text);
-    n = size(&lines);
+    tv = text.asStr();
+    n = tv.bytes.len;
     let out: List<List<Token>> = [];
-    for i in 0..n {
-        l = get(&lines, i);
+    ls = Lines::new();
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = tv.bytes.len; }] ~ {
+        l = ls.nextLine(&tv);
         if l.startsWith("data ") {
-            tok = tokenizeMir(l);
+            tok = tokenizeMirStr(&l);
             if tok.out is Option::Some {
                 r = (tok.out as Option::Some).value;
                 if wordIs(&r, 0, "data") {
                     cnt = integerAt(&r, 1);
                     if cnt is Option::Some {
                         cv = (cnt as Option::Some).value;
-                        if cv >= 2 && i + 2 < n {
+                        if cv >= 2 && ls.pos < n {
+                            dHdr = ls.nextLine(&tv);
                             nodeCount = cv - 2;
                             for j in 0..nodeCount {
-                                idx = i + 2 + j;
-                                if idx >= 0 && idx < n {
-                                    dt = tokenizeMir(get(&lines, idx));
+                                if ls.pos < n {
+                                    dl = ls.nextLine(&tv);
+                                    dt = tokenizeMirStr(&dl);
                                     if dt.out is Option::Some {
                                         p4v0 = (dt.out as Option::Some).value;
                                         out.push(p4v0);
@@ -1877,10 +1960,9 @@ fn extractDataRowsFromMirText(text: &String) -> List<List<Token>> ~ {
 fn filterBridgeFrames(frames: &List<EncodedFrame>, hasCore: Bool) -> List<EncodedFrame> ~ {
     let out: List<EncodedFrame> = [];
     for fr in frames {
-        fbase = clone(fr.name);
-        ltAt = fbase.find(toByte(60), 0);
-        if ltAt >= 0 && ltAt <= size(&fbase.bytes) { fbase = fbase.slice(0, ltAt); };
-        skipBridge = hasCore && (fbase.eqStr("std$core$storage$listAsSlice") || fbase.eqStr("std$core$storage$listSubSlice"));
+        ltAt = fr.name.find(toByte(60), 0);
+        fbase = fr.name.sub(0, ltAt);
+        skipBridge = hasCore && (fbase.same("std$core$storage$listAsSlice") || fbase.same("std$core$storage$listSubSlice"));
         if !skipBridge { out.push(clone(fr)); };
     };
     return out;
@@ -1971,8 +2053,7 @@ fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
     if !prep.ok { return parsedFullErr(prep.error); };
     er = runE0(e0, &prep.value, "erase");
     if !er.ok { return parsedFullErr(er.error); };
-    erLines = splitLines(&er.value);
-    parsedEr = parseMir12(&erLines, 0, size(&erLines), "1");
+    parsedEr = parseMir12Text(&er.value, "1");
     if !parsedEr.ok { return parsedFullErr(parsedEr.error); };
     merged = mergeErasedProgram(prog, &parsedEr);
     if !merged.ok { return parsedFullErr(merged.error); };
@@ -1989,8 +2070,8 @@ fn spliceExpandedFns(origFns: &List<FullFunction>, expanded: &List<FullFunction>
     let outFns: List<FullFunction> = List::withCapacity(nOrig);
     for fi in 0..nOrig {
         f = &get(*origFns, fi);
-        fnName = textAt(&(*f).header, 1);
-        idx = byName.lookup(&fnName, 0 - 1);
+        fnName = textStrAt(&(*f).header, 1);
+        idx = hashMapLookupStr(&byName, &fnName, 0 - 1);
         if idx >= 0 && idx < nExp {
             outFns.push(clone(*(&get(*expanded, idx))));
         } else {
@@ -2028,8 +2109,7 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
     wr = writeProgramWithGhosts(&mut cur, &expandedProg);
     if wr is Result::Err { return parsedFullErr(String::fromStr("could not serialize expanded MIR12")); };
     expText = String::fromBytes(cur.intoInner());
-    expLines = splitLines(&expText);
-    parsedExp = parseMir12(&expLines, 0, size(&expLines), "2");
+    parsedExp = parseMir12Text(&expText, "2");
     if !parsedExp.ok { return parsedFullErr(parsedExp.error); };
     rest = restoreOwnershipProgram(subProg, &parsedExp);
     if !rest.ok { return parsedFullErr(rest.error); };
@@ -2144,15 +2224,16 @@ fn parseEmitReply(raw: &String) -> EmitOut ~ {
     if nl < 0 || nl >= size(&raw.bytes) {
         return emitErr(String::fromStr("emitter worker returned malformed emit metadata header"));
     };
-    hdr = strSlice(raw, 0, nl);
-    body = strSlice(raw, nl + 1, size(&raw.bytes));
-    if hdr.eqStr("tersus-emit 1 hosted 0") {
+    hdr = raw.sub(0, nl);
+    if hdr.same("tersus-emit 1 hosted 0") {
+        body = raw.sub(nl + 1, size(&raw.bytes)).toString();
         return EmitOut { ok: true, error: String::new(), ir: body, hosted: false };
     };
-    if hdr.eqStr("tersus-emit 1 hosted 1") {
+    if hdr.same("tersus-emit 1 hosted 1") {
+        body = raw.sub(nl + 1, size(&raw.bytes)).toString();
         return EmitOut { ok: true, error: String::new(), ir: body, hosted: true };
     };
-    return emitErr("emitter worker returned unexpected emit metadata header: ".concatString(&hdr));
+    return emitErr("emitter worker returned unexpected emit metadata header: ".concat(&hdr));
 };
 
 // Fast fused backend: mono + ownership + verify + prune + LLVM IR emit in one E0 round trip.
@@ -2201,8 +2282,7 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
         moReq = "pass mono-ownership\n".concatString(&m.value);
         mo = runE0(e0, &moReq, "mono-ownership");
         if !mo.ok { return mo; };
-        moLines = splitLines(&mo.value);
-        rest = restoreMonoOwnershipStream(&moLines, 0);
+        rest = restoreMonoOwnershipText(&mo.value);
         if !rest.ok { return statusErr(rest.error); };
         cur = rest.program;
     } else {
@@ -2210,8 +2290,7 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
         if !op.ok { return op; };
         ow = runE0(e0, &op.value, "ownership");
         if !ow.ok { return ow; };
-        owLines = splitLines(&ow.value);
-        pm = parseMir12(&owLines, 0, size(&owLines), "2");
+        pm = parseMir12Text(&ow.value, "2");
         if !pm.ok { return statusErr(pm.error); };
         rest = restoreOwnershipProgram(cur.clone(), &pm);
         if !rest.ok { return statusErr(rest.error); };
@@ -2223,7 +2302,8 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
     if !vp.ok { return vp; };
     vr = runE0(e0, &vp.value, "verify");
     if !vr.ok { return vr; };
-    if !trimAscii(&vr.value).eqStr("OK") {
+    vrv = vr.value.asStr();
+    if !trimAsciiStr(&vrv).same("OK") {
         return statusErr("MIR verify refused lowered program: ".concatString(&vr.value));
     };
 
@@ -2277,7 +2357,14 @@ async fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
                             sub = clone(get(&listing.dirs, di));
                             if !sub.startsWith(".") {
                                 sp = joinPath(&item.dir, &sub);
-                                nextPref = clone(item.prefix).concat(&sub).concatStr("/");
+                                np1 = size(&item.prefix.bytes);
+                                np2 = size(&sub.bytes);
+                                nCap = if np1 <= 1073741824 && np2 <= 1073741824 { np1 + np2 + 1 } else { 0 };
+                                if nCap < 0 { nCap = 0; };
+                                nextPref = String { bytes: List::withCapacity(nCap) };
+                                dP0 = nextPref.pushStr(&item.prefix);
+                                dP1 = nextPref.pushStr(&sub);
+                                dP2 = nextPref.pushByte(toByte(47));
                                 stack.push(HashWorkItem { dir: sp, prefix: nextPref, depth: item.depth - 1 });
                             };
                         };
@@ -2309,14 +2396,38 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
     if !f0H.ok || !e0H.ok || !rtH.ok {
         return valErr(String::fromStr("could not hash bootstrap artifacts for validator key"));
     };
-    keyInput = "val-v4\n".concatString(&valSrcHash).concatStr("\n").concat(&dataValSrcHash).concatStr("\n").concat(&stdSrcHash)
-        .concatStr("\n").concat(&f0H.value).concatStr("\n").concat(&e0H.value).concatStr("\n").concat(&rtH.value);
+    keyInput = String { bytes: List::withCapacity(416) };
+    dK0 = keyInput.pushStrView("val-v4\n");
+    dK1 = keyInput.pushStr(&valSrcHash);
+    dK2 = keyInput.pushByte(toByte(10));
+    dK3 = keyInput.pushStr(&dataValSrcHash);
+    dK4 = keyInput.pushByte(toByte(10));
+    dK5 = keyInput.pushStr(&stdSrcHash);
+    dK6 = keyInput.pushByte(toByte(10));
+    dK7 = keyInput.pushStr(&f0H.value);
+    dK8 = keyInput.pushByte(toByte(10));
+    dK9 = keyInput.pushStr(&e0H.value);
+    dKa = keyInput.pushByte(toByte(10));
+    dKb = keyInput.pushStr(&rtH.value);
     keySha = sha256String(&keyInput);
-    key16 = strSlice(&keySha, 0, 16);
+    kLen = if size(&keySha.bytes) < 16 { size(&keySha.bytes) } else { 16 };
+    key16 = keySha.sub(0, kLen).toString();
 
-    valProfSuf = if profileBuildEnabled() { String::fromStr("-prof") } else { String::new() };
-    binName = "validator-checked-".concatString(&key16).concat(&valProfSuf);
-    certName = "validator-checked-".concatString(&key16).concat(&valProfSuf).concatStr(".cert");
+    valProfBuild = profileBuildEnabled();
+    valProfSuf = if valProfBuild { "-prof" } else { "" };
+    binName = String { bytes: List::withCapacity(18 + size(&key16.bytes) + valProfSuf.bytes.len) };
+    dB0 = binName.pushStrView("validator-checked-");
+    dB1 = binName.pushStr(&key16);
+    dB2 = binName.pushStrView(&valProfSuf);
+    certName = String { bytes: List::withCapacity(size(&binName.bytes) + 5) };
+    dC0 = certName.pushStr(&binName);
+    dC1 = certName.pushStrView(".cert");
+    candName = String::new();
+    dN0 = candName.pushStrView("validator-unchecked-");
+    dN1 = candName.pushStr(&key16);
+    dN2 = candName.pushStrView(&valProfSuf);
+    dN3 = candName.pushByte(toByte(45));
+    dN4 = pushIntDigits(&mut candName, id());
     valBin = joinPath(&tc.cacheDir, &binName);
     certPath = joinPath(&tc.cacheDir, &certName);
 
@@ -2328,7 +2439,8 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
             if certRd.value.startsWith(expectedPrefix.asStr()) {
                 aud = await auditElfPathAsync(clone(valBin));
                 if aud.ok {
-                    return ValInfo { ok: true, error: String::new(), path: valBin, hash16: strSlice(&binSha.value, 0, 16) };
+                    bLen = if size(&binSha.value.bytes) < 16 { size(&binSha.value.bytes) } else { 16 };
+                    return ValInfo { ok: true, error: String::new(), path: valBin, hash16: binSha.value.sub(0, bLen).toString() };
                 };
             };
         };
@@ -2350,8 +2462,6 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
     valIr = lowerAndEmitFused(&e0, valLinked.linkedProg.clone(), false);
     if !valIr.ok { return valErr("validator emit failed: ".concatString(&valIr.error)); };
 
-    candPid = String::fromInt(id());
-    candName = "validator-unchecked-".concatString(&key16).concat(&valProfSuf).concatStr("-").concat(&candPid);
     candPath = joinPath(&tc.cacheDir, &candName);
     mat = await materializeExecutable(clone(tc), valIr.ir, clone(candPath), valIr.hosted, false, String::fromStr("-O2"));
     if !mat.ok { return valErr("validator link/audit failed: ".concatString(&mat.error)); };
@@ -2392,11 +2502,15 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
         du = await unlinkPathAsync(candPath);
         return valErr(String::fromStr("could not publish certified validator"));
     };
-    certBody = "checks-v4 ".concatString(&candSha.value).concatStr("\n");
+    certBody = String { bytes: List::withCapacity(11 + size(&candSha.value.bytes)) };
+    dCb0 = certBody.pushStrView("checks-v4 ");
+    dCb1 = certBody.pushStr(&candSha.value);
+    dCb2 = certBody.pushByte(toByte(10));
     if !(await writeFileAtomicAsync(certPath, certBody, 384)) {
         return valErr(String::fromStr("could not write validator certificate"));
     };
-    return ValInfo { ok: true, error: String::new(), path: valBin, hash16: strSlice(&candSha.value, 0, 16) };
+    cLen = if size(&candSha.value.bytes) < 16 { size(&candSha.value.bytes) } else { 16 };
+    return ValInfo { ok: true, error: String::new(), path: valBin, hash16: candSha.value.sub(0, cLen).toString() };
 };
 fn renderAssumptions(p: &FullProgram) -> String ~ {
     res = String { bytes: List::withCapacity(256) };
@@ -2441,9 +2555,22 @@ fn checkPostValidateErase(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
     if !er.ok { return statusErr(er.error); };
     return statusOk(String::new());
 };
+fn formatExpectedGot<'a>(head: &Str<'a>, exp: &String, got: &String) -> String ~ {
+    ne = size(&exp.bytes);
+    ng = size(&got.bytes);
+    cap = if ne <= 1073741824 && ng <= 1073741824 { head.bytes.len + ne + 8 + ng + 1 } else { 0 };
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView(head);
+    d1 = out.pushStr(exp);
+    d2 = out.pushStrView("], got [");
+    d3 = out.pushStr(got);
+    d4 = out.pushByte(toByte(93));
+    return out;
+};
 fn matchExpectedFail(c: &TestCase, err: &String) -> StatusOut ~ {
     if c.hasExpect && !err.contains(c.expect.asStr()) {
-        return statusErr("expected error containing [".concatString(&c.expect).concatStr("], got [").concat(err).concatStr("]"));
+        return statusErr(formatExpectedGot("expected error containing [", &c.expect, err));
     };
     return statusOk(String::new());
 };
@@ -2458,7 +2585,11 @@ struct TestCaseOut {
 async fn stageTestFiles(dir: String, files: List<TestFile>, kindLabel: String) -> StatusOut ~ {
     dRm0 = await removeTreeAsync(clone(dir), 8);
     if !(await ensureDirAsync(clone(dir))) {
-        return statusErr("could not create temp ".concatString(&kindLabel).concatStr(" dir"));
+        errMsg = String::new();
+        d0 = errMsg.pushStrView("could not create temp ");
+        d1 = errMsg.pushStr(&kindLabel);
+        d2 = errMsg.pushStrView(" dir");
+        return statusErr(errMsg);
     };
     nf = size(&files);
     fi = 0;
@@ -2470,7 +2601,12 @@ async fn stageTestFiles(dir: String, files: List<TestFile>, kindLabel: String) -
             dMk = await ensureDirAsync(fpDir);
             if !(await writeFileModeAsync(fp, clone(tf.content), 384)) {
                 dRm = await removeTreeAsync(dir, 8);
-                return statusErr("could not write ".concatString(&kindLabel).concatStr(" file: ").concat(&tf.relPath));
+                errMsg = String::new();
+                d0 = errMsg.pushStrView("could not write ");
+                d1 = errMsg.pushStr(&kindLabel);
+                d2 = errMsg.pushStrView(" file: ");
+                d3 = errMsg.pushStr(&tf.relPath);
+                return statusErr(errMsg);
             };
         };
         fi = fi + 1;
@@ -2479,9 +2615,11 @@ async fn stageTestFiles(dir: String, files: List<TestFile>, kindLabel: String) -
 };
 
 async fn capturePkgTestCase(tc: Toolchain, opts: CaptureOpts, stdSnap: StdSnapshot, files: List<TestFile>, caseIdx: Int) -> CaptureOut ~ {
-    pidStr = String::fromInt(id());
-    idxStr = String::fromInt(caseIdx);
-    pkgName = "tpkg-".concatString(&pidStr).concatStr("-").concat(&idxStr);
+    pkgName = String::new();
+    d0 = pkgName.pushStrView("tpkg-");
+    d1 = pushIntDigits(&mut pkgName, id());
+    d2 = pkgName.pushByte(toByte(45));
+    d3 = pushIntDigits(&mut pkgName, caseIdx);
     tmpBase = joinPathStr(&tc.cacheDir, "tmp");
     tmpPkgDir = joinPath(&tmpBase, &pkgName);
     st = await stageTestFiles(clone(tmpPkgDir), files, String::fromStr("package test"));
@@ -2498,9 +2636,11 @@ async fn capturePkgTestCase(tc: Toolchain, opts: CaptureOpts, stdSnap: StdSnapsh
 async fn runDataCaseCaptured(tc: Toolchain, ir: String, c: TestCase, caseIdx: Int, hosted: Bool, checked: Bool) -> StatusOut ~ {
     workDir = String::new();
     if size(&c.dataFiles) > 0 {
-        pidStr = String::fromInt(id());
-        idxStr = String::fromInt(caseIdx);
-        dName = "tdata-".concatString(&pidStr).concatStr("-").concat(&idxStr);
+        dName = String::new();
+        d0 = dName.pushStrView("tdata-");
+        d1 = pushIntDigits(&mut dName, id());
+        d2 = dName.pushByte(toByte(45));
+        d3 = pushIntDigits(&mut dName, caseIdx);
         tmpBase = joinPathStr(&tc.cacheDir, "tmp");
         workDir = joinPath(&tmpBase, &dName);
         st = await stageTestFiles(clone(workDir), clone(c.dataFiles), String::fromStr("DATA"));
@@ -2510,11 +2650,15 @@ async fn runDataCaseCaptured(tc: Toolchain, ir: String, c: TestCase, caseIdx: In
     if size(&workDir.bytes) > 0 { dRm = await removeTreeAsync(workDir, 8); };
     if !ran.ok { return statusErr("run harness error: ".concatString(&ran.stderr)); };
     if ran.code != 0 {
-        cStr = String::fromInt(ran.code);
-        return statusErr("program exited ".concatString(&cStr).concatStr(": ").concat(&ran.stderr));
+        errMsg = String::new();
+        d0 = errMsg.pushStrView("program exited ");
+        d1 = pushIntDigits(&mut errMsg, ran.code);
+        d2 = errMsg.pushStrView(": ");
+        d3 = errMsg.pushStr(&ran.stderr);
+        return statusErr(errMsg);
     };
     if ran.stdout != c.expect {
-        return statusErr("stdout mismatch: expected [".concatString(&c.expect).concatStr("], got [").concat(&ran.stdout).concatStr("]"));
+        return statusErr(formatExpectedGot("stdout mismatch: expected [", &c.expect, &ran.stdout));
     };
     return statusOk(String::new());
 };
@@ -2578,7 +2722,7 @@ async fn runOneTestCase(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, c: 
     if c.kind.eqStr("assumptions-eq") {
         got = renderAssumptions(&linked.linkedProg);
         if got != c.expect {
-            return TestCaseOut { res: statusErr("assumptions mismatch: expected [".concatString(&c.expect).concatStr("], got [").concat(&got).concatStr("]")), sc: sc, ws: ws, stdSnap: stdSnap };
+            return TestCaseOut { res: statusErr(formatExpectedGot("assumptions mismatch: expected [", &c.expect, &got)), sc: sc, ws: ws, stdSnap: stdSnap };
         };
         return TestCaseOut { res: statusOk(String::new()), sc: sc, ws: ws, stdSnap: stdSnap };
     };
@@ -2647,10 +2791,10 @@ async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli
                 sp = clone(get(&cli.extraArgs, i + 1));
                 sl = sp.find(toByte(47), 0);
                 if sl > 0 && sl + 1 < size(&sp.bytes) {
-                    s1 = strSlice(&sp, 0, sl);
-                    s2 = strSlice(&sp, sl + 1, size(&sp.bytes));
-                    p1 = parseNonNegInt(&s1);
-                    p2 = parseNonNegInt(&s2);
+                    s1 = sp.sub(0, sl);
+                    s2 = sp.sub(sl + 1, size(&sp.bytes));
+                    p1 = parseNonNegIntStr(&s1);
+                    p2 = parseNonNegIntStr(&s2);
                     if p1.ok && p2.ok && p1.value >= 1 && p2.value >= 1 && p1.value <= p2.value {
                         shardIdx = p1.value - 1;
                         shardTotal = p2.value;
@@ -2841,14 +2985,26 @@ fn buildEmitUnitCmd(toolBin: &String, tc: &Toolchain, unit: &String, outFile: &S
 
 fn checkUnitCmdResult<'a>(label: &Str<'a>, res: Result<Output, IoError>) -> StatusOut ~ {
     if res is Result::Err {
-        dE = eprintLine("bootstrap ".concat(label).concatStr(" failed: could not run --emit-unit subprocess"));
-        return statusErr("bootstrap ".concat(label).concatStr(" subprocess spawn failed"));
+        m0 = String::new();
+        d0 = m0.pushStrView("bootstrap ");
+        d1 = m0.pushStrView(label);
+        d2 = m0.pushStrView(" failed: could not run --emit-unit subprocess");
+        dE = eprintLine(&m0);
+        m1 = String::new();
+        d3 = m1.pushStrView("bootstrap ");
+        d4 = m1.pushStrView(label);
+        d5 = m1.pushStrView(" subprocess spawn failed");
+        return statusErr(m1);
     };
     out = (res as Result::Ok).value;
     if !out.status.success() {
         errTxt = String::fromBytes(out.stderr);
         if size(&errTxt.bytes) > 0 { dP = errTxt.printError(); };
-        return statusErr("bootstrap ".concat(label).concatStr(" failed"));
+        m2 = String::new();
+        d6 = m2.pushStrView("bootstrap ");
+        d7 = m2.pushStrView(label);
+        d8 = m2.pushStrView(" failed");
+        return statusErr(m2);
     };
     if size(&out.stderr) > 0 {
         errTxt = String::fromBytes(out.stderr);
@@ -2858,8 +3014,12 @@ fn checkUnitCmdResult<'a>(label: &Str<'a>, res: Result<Output, IoError>) -> Stat
 };
 
 async fn emitBootstrapStageParallel(tc: Toolchain, toolBin: String, stageTag: String, outPath: String) -> StatusOut ~ {
-    pidStr = String::fromInt(id());
-    parDir = joinPath(&tc.cacheDir, "boot-par-".concatString(&stageTag).concatStr("-").concat(&pidStr));
+    parName = String::new();
+    dP0 = parName.pushStrView("boot-par-");
+    dP1 = parName.pushStr(&stageTag);
+    dP2 = parName.pushByte(toByte(45));
+    dP3 = pushIntDigits(&mut parName, id());
+    parDir = joinPath(&tc.cacheDir, &parName);
     if !(await ensureDirAsync(clone(parDir))) { return statusErr(String::fromStr("could not create parallel bootstrap dir")); };
     cOut = joinPathStr(&parDir, "compiler.ll");
     fOut = joinPathStr(&parDir, "frontend.ll");
@@ -3093,7 +3253,7 @@ fn parsePkgRootArg(spec: &String) -> PkgRoot ~ {
     if eq <= 0 || eq + 1 >= size(&spec.bytes) {
         return PkgRoot { name: String::new(), path: String::new() };
     };
-    return PkgRoot { name: strSlice(spec, 0, eq), path: strSlice(spec, eq + 1, size(&spec.bytes)) };
+    return PkgRoot { name: spec.sub(0, eq).toString(), path: spec.sub(eq + 1, size(&spec.bytes)).toString() };
 };
 
 async fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
@@ -3350,16 +3510,16 @@ fn parseCli(argv: &List<String>) -> CliArgs ~ {
     out.error = "unknown command: ".concatString(&out.cmd);
     return out;
 };
-fn shortSigName(name: &String) -> String ~ {
-    n = size(name.bytes);
+fn shortSigNameView<'a>(name: &Str<'a>) -> Str<'a> from name ~ {
+    n = name.bytes.len;
     lastDollar = 0 - 1;
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if get(name.bytes, i) = toByte(36) { lastDollar = i; };
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = name.bytes.len; }] shrinks n - i {
+        if name.get(i) = toByte(36) { lastDollar = i; };
         i = i + 1;
     };
-    if lastDollar >= 0 && lastDollar + 1 < n { return name.slice(lastDollar + 1, n); };
-    return clone(name);
+    if lastDollar >= 0 && lastDollar + 1 < n { return name.sub(lastDollar + 1, n); };
+    return name.sub(0, n);
 };
 fn sigHeaderSection<'a>(ts: &List<Token>, label: &Str<'a>) -> List<String> ~ {
     out = [];
@@ -3394,9 +3554,9 @@ fn sigHeaderReturn(ts: &List<Token>) -> List<Token> ~ {
 };
 fn renderFunctionSig(prog: &FullProgram, query: &String) -> StatusOut ~ {
     for f in &prog.functions {
-        fname = textAt(&f.header, 1);
-        short = shortSigName(&fname);
-        if fname = query || short = query {
+        fname = textStrAt(&f.header, 1);
+        short = shortSigNameView(&fname);
+        if fname.sameString(query) || short.sameString(query) {
             tparams = sigHeaderSection(&f.header, "typeparams");
             sparams = sigHeaderSection(&f.header, "sizeparams");
             params = sigHeaderSection(&f.header, "params");
@@ -3415,7 +3575,7 @@ fn renderFunctionSig(prog: &FullProgram, query: &String) -> StatusOut ~ {
             };
             head = String { bytes: List::withCapacity(128) };
             d0 = head.pushStrView("fn ");
-            d1 = head.pushStr(&short);
+            d1 = head.pushStrView(&short);
             if size(genParts) > 0 {
                 d2 = head.pushByte(toByte(60));
                 for j in 0..size(genParts) {

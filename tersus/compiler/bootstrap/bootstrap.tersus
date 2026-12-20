@@ -11,8 +11,8 @@ import compiler::os {
     execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured,
     getEnv, getEnvStr, getExePath, isFile, isFileAsync, joinPath, joinPathStr, monotonicMs,
     readFileAllAsync, renamePath, renamePathAsync,
-    sha256String, splitLines, strSlice, stringToMemfd,
-    trimAscii, unlinkPath, unlinkPathAsync,
+    sha256String, stringToMemfd,
+    trimAsciiStr, unlinkPath, unlinkPathAsync,
     writeFileAtomicAsync, writeFileMode, writeFileModeAsync
 };
 
@@ -120,10 +120,10 @@ fn hostedEntryShimIr(checked: Bool) -> String ~ {
 fn runtimeImportSource() -> Str<'static> ~ {
     return "import std::sys::runtime;\n";
 };
-fn isValidSha256Hex(hex: &String) -> Bool ~ {
-    if size(&hex.bytes) < 64 { return false; };
+fn isValidSha256HexStr<'a>(hex: &Str<'a>) -> Bool ~ {
+    if hex.bytes.len < 64 { return false; };
     for i in 0..64 {
-        b = toInt(get(&hex.bytes, i));
+        b = toInt(hex.get(i));
         if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
             return false;
         };
@@ -134,24 +134,64 @@ fn isValidSha256Hex(hex: &String) -> Bool ~ {
 async fn readPinDigest(pinPath: String) -> StatusOut ~ {
     rd = await readFileAllAsync(clone(pinPath));
     if !rd.ok { return statusErr("could not read pin file: ".concatString(&pinPath)); };
-    trimmed = trimAscii(&rd.value);
-    if size(&trimmed.bytes) < 64 { return statusErr("malformed pin file: ".concatString(&pinPath)); };
-    hex = trimmed.slice(0, 64);
-    if !isValidSha256Hex(&hex) {
+    rv = rd.value.asStr();
+    trimmed = trimAsciiStr(&rv);
+    if trimmed.bytes.len < 64 { return statusErr("malformed pin file: ".concatString(&pinPath)); };
+    hex = trimmed.sub(0, 64);
+    if !isValidSha256HexStr(&hex) {
         return statusErr("invalid hex digest in pin file: ".concatString(&pinPath));
     };
-    return statusOk(hex);
+    return statusOk(hex.toString());
 };
 fn makeTag() -> String ~ {
-    p = String::fromInt(id());
-    m = String::fromInt(monotonicMs());
-    return p.concatStr("-").concat(&m);
+    pid = id();
+    ms = monotonicMs();
+    out = String::new();
+    d0 = Format::writeTo(pid, &mut out);
+    d1 = out.pushByte(toByte(45));
+    d2 = Format::writeTo(ms, &mut out);
+    return out;
+};
+fn joinWrapStr<'a, 'b>(pre: &Str<'a>, mid: &String, suf: &Str<'b>) -> String ~ {
+    nm = size(&mid.bytes);
+    cap = if nm <= 1073741824 { pre.bytes.len + nm + suf.bytes.len } else { 0 };
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView(pre);
+    d1 = out.pushStr(mid);
+    d2 = out.pushStrView(suf);
+    return out;
+};
+fn tmpSuffixed(base: &String, tag: &String) -> String ~ {
+    nb = size(&base.bytes);
+    nt = size(&tag.bytes);
+    cap = if nb <= 1073741824 && nt <= 1073741824 { nb + 5 + nt } else { 0 };
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStr(base);
+    d1 = out.pushStrView(".tmp.");
+    d2 = out.pushStr(tag);
+    return out;
+};
+fn cachedObjName<'a>(prefix: &Str<'a>, sha: &String, profBuild: Bool) -> String ~ {
+    ns = size(&sha.bytes);
+    kLen = if ns < 16 { ns } else { 16 };
+    key = sha.sub(0, kLen);
+    profSuffix = if profBuild { "-prof" } else { "" };
+    cap = prefix.bytes.len + key.bytes.len + profSuffix.bytes.len + 2;
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView(prefix);
+    d1 = out.pushStrView(&key);
+    d2 = out.pushStrView(&profSuffix);
+    d3 = out.pushStrView(".o");
+    return out;
 };
 
 // Reads seed bytes ONCE and verifies their SHA-256 against the pin. Zero network downloads.
 async fn loadVerifiedSeed(repoDir: String, name: String, envVar: String) -> StatusOut ~ {
     bootDir = joinPathStr(&repoDir, "bootstrap");
-    pinFile = clone(name).concatStr(".sha256");
+    pinFile = joinWrapStr("", &name, ".sha256");
     pinPath = joinPath(&bootDir, &pinFile);
     pin = await readPinDigest(pinPath);
     if !pin.ok { return pin; };
@@ -162,19 +202,43 @@ async fn loadVerifiedSeed(repoDir: String, name: String, envVar: String) -> Stat
     if ev.ok && size(&ev.value.bytes) > 0 {
         seedPath = ev.value;
     } else {
-        llFile = clone(name).concatStr(".ll");
+        llFile = joinWrapStr("", &name, ".ll");
         local = joinPath(&bootDir, &llFile);
         if await isFileAsync(clone(local)) {
             seedPath = local;
         } else {
-            return statusErr("missing seed ".concatString(&name).concatStr(": set ").concat(&envVar).concatStr(" or place ").concat(&local));
+            nn = size(&name.bytes);
+            ne = size(&envVar.bytes);
+            nl = size(&local.bytes);
+            eCap = if nn <= 1073741824 && ne <= 1073741824 && nl <= 1073741824 { 29 + nn + ne + nl } else { 0 };
+            if eCap < 0 { eCap = 0; };
+            errMsg = String { bytes: List::withCapacity(eCap) };
+            dE0 = errMsg.pushStrView("missing seed ");
+            dE1 = errMsg.pushStr(&name);
+            dE2 = errMsg.pushStrView(": set ");
+            dE3 = errMsg.pushStr(&envVar);
+            dE4 = errMsg.pushStrView(" or place ");
+            dE5 = errMsg.pushStr(&local);
+            return statusErr(errMsg);
         };
     };
     rd = await readFileAllAsync(clone(seedPath));
     if !rd.ok { return statusErr("could not read seed file: ".concatString(&seedPath)); };
     actual = sha256String(&rd.value);
     if actual != expected {
-        return statusErr("seed SHA-256 mismatch for ".concatString(&name).concatStr(": expected ").concat(&expected).concatStr(", got ").concat(&actual));
+        nn = size(&name.bytes);
+        nx = size(&expected.bytes);
+        na = size(&actual.bytes);
+        eCap = if nn <= 1073741824 && nx <= 1073741824 && na <= 1073741824 { 40 + nn + nx + na } else { 0 };
+        if eCap < 0 { eCap = 0; };
+        errMsg = String { bytes: List::withCapacity(eCap) };
+        dE0 = errMsg.pushStrView("seed SHA-256 mismatch for ");
+        dE1 = errMsg.pushStr(&name);
+        dE2 = errMsg.pushStrView(": expected ");
+        dE3 = errMsg.pushStr(&expected);
+        dE4 = errMsg.pushStrView(", got ");
+        dE5 = errMsg.pushStr(&actual);
+        return statusErr(errMsg);
     };
     return statusOk(rd.value);
 };
@@ -215,9 +279,9 @@ async fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLe
     parent = dirName(&objPath);
     if !(await ensureDirAsync(clone(parent))) { return statusErr("could not create object dir: ".concatString(&parent)); };
     tag = makeTag();
-    irName = "ir-".concatString(&tag).concatStr(".ll");
+    irName = joinWrapStr("ir-", &tag, ".ll");
     irTmp = joinPath(&tmpDir, &irName);
-    objTmp = clone(objPath).concatStr(".tmp.").concat(&tag);
+    objTmp = tmpSuffixed(&objPath, &tag);
     profBuild = profileBuildEnabled();
     irToWrite = if profBuild { injectFramePointerAll(&ir) } else { ir };
     if !(await writeFileModeAsync(clone(irTmp), irToWrite, 384)) {
@@ -256,7 +320,7 @@ async fn linkFreestandingObjects(clangPath: String, objs: List<String>, outPath:
     parent = dirName(&outPath);
     if !(await ensureDirAsync(parent)) || !(await ensureDirAsync(tmpDir)) { return statusErr(String::fromStr("could not create output dir")); };
     tag = makeTag();
-    exeTmp = clone(outPath).concatStr(".tmp.").concat(&tag);
+    exeTmp = tmpSuffixed(&outPath, &tag);
     let args: List<String> = [];
     if !hosted {
         args.push(String::fromStr("-nostdlib"));
@@ -297,9 +361,9 @@ fn compileIrChunkOnWorker(clangPath: &String, ir: &String, objPath: &String, opt
     if !ensureDir(tmpDir) { return statusErr("could not create temp dir: ".concatString(tmpDir)); };
     parent = dirName(objPath);
     if !ensureDir(&parent) { return statusErr("could not create object dir: ".concatString(&parent)); };
-    irName = "ir-".concatString(chunkTag).concatStr(".ll");
+    irName = joinWrapStr("ir-", chunkTag, ".ll");
     irTmp = joinPath(tmpDir, &irName);
-    objTmp = clone(objPath).concatStr(".tmp.").concat(chunkTag);
+    objTmp = tmpSuffixed(objPath, chunkTag);
     profBuild = profileBuildEnabled();
     stagedOk = if profBuild {
         irProf = injectFramePointerAll(ir);
@@ -379,8 +443,10 @@ fn compileChunksParallel(
     ci = 0;
     while ci < nCh [{ affirm ci >= 0; affirm ci <= nCh; }] ~ {
         if ci < size(objPaths) {
-            ciStr = String::fromInt(ci);
-            chunkTag = tag.clone().concatStr("-").concat(&ciStr);
+            chunkTag = String::new();
+            dT0 = chunkTag.pushStr(tag);
+            dT1 = chunkTag.pushByte(toByte(45));
+            dT2 = Format::writeTo(ci, &mut chunkTag);
             okSub = submitChunkTask(
                 &pool,
                 clangPath.clone(),
@@ -396,7 +462,10 @@ fn compileChunksParallel(
                 submitted = submitted + 1;
             } else {
                 fbObj = clone(get(objPaths, ci));
-                fbTag = tag.clone().concatStr("-f").concat(&ciStr);
+                fbTag = String::new();
+                dF0 = fbTag.pushStr(tag);
+                dF1 = fbTag.pushStrView("-f");
+                dF2 = Format::writeTo(ci, &mut fbTag);
                 cRes = compileIrChunkOnWorker(clangPath, get(chunks, ci), &fbObj, optLevel, ltoFlag, tmpDir, &fbTag);
                 dS2 = resCh.send(cRes);
                 submitted = submitted + 1;
@@ -429,7 +498,7 @@ async fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, o
     parent = dirName(&outPath);
     if !(await ensureDirAsync(parent)) || !(await ensureDirAsync(tmpDir)) { return statusErr(String::fromStr("could not create output dir")); };
     tag = makeTag();
-    exeTmp = clone(outPath).concatStr(".tmp.").concat(&tag);
+    exeTmp = tmpSuffixed(&outPath, &tag);
     let args: List<String> = [];
     if useThinLto {
         args.push(String::fromStr("-fuse-ld=lld"));
@@ -500,42 +569,47 @@ fn lptLineOrder(counts: &List<Int>) -> List<Int> ~ {
 // `; @tersus-fn declare ...`..`; @tersus-fn-end`) into `nChunks` balanced translation units
 // with zero raw LLVM IR line rewriting.
 fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
-    lines = splitLines(ir);
-    let hdr: List<Byte> = [];
+    iv = ir.asStr();
+    n = iv.bytes.len;
+    ls = Lines::new();
+    hdrStr = String::new();
     let fnDecls: List<String> = [];
     let fnBodies: List<String> = [];
     let fnLineCounts: List<Int> = [];
-    let curBody: List<Byte> = [];
+    curBody = String::new();
     inHdr = false;
     inFn = false;
     curLines = 0;
 
-    for line in &lines {
-        if line.eqStr("; @tersus-hdr-begin") {
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = iv.bytes.len; }] ~ {
+        line = ls.nextLine(&iv);
+        if line.same("; @tersus-hdr-begin") {
             inHdr = true;
-        } else if line.eqStr("; @tersus-hdr-end") {
+        } else if line.same("; @tersus-hdr-end") {
             inHdr = false;
         } else if inHdr {
-            hdr = appendBytes(hdr, line);
-            hdr.push(toByte(10));
-        } else if line.startsWith("; @tersus-fn ") {
-            declSig = strSlice(line, 13, size(&line.bytes));
-            fnDecls.push(declSig);
-            curBody = [];
-            curLines = 0;
-            inFn = true;
-        } else if line.eqStr("; @tersus-fn-end") {
+            dH0 = hdrStr.pushStrView(&line);
+            dH1 = hdrStr.pushByte(toByte(10));
+        } else if line.same("; @tersus-fn-end") {
             if inFn {
-                fnBodies.push(String::fromBytes(curBody));
+                fnBodies.push(curBody);
                 fnLineCounts.push(curLines);
-                curBody = [];
+                curBody = String::new();
                 curLines = 0;
                 inFn = false;
             };
-        } else if inFn {
-            curBody = appendBytes(curBody, line);
-            curBody.push(toByte(10));
-            curLines = curLines + 1;
+        } else {
+            fnOpt = line.stripPrefix("; @tersus-fn ");
+            if fnOpt is Option::Some {
+                fnDecls.push((fnOpt as Option::Some).value.toString());
+                curBody = String::new();
+                curLines = 0;
+                inFn = true;
+            } else if inFn {
+                dB0 = curBody.pushStrView(&line);
+                dB1 = curBody.pushByte(toByte(10));
+                curLines = curLines + 1;
+            };
         };
     };
 
@@ -567,7 +641,6 @@ fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
         chunkLines.set(best, bestL + lc);
     };
 
-    hdrStr = String::fromBytes(hdr);
     let out: List<String> = List::withCapacity(nChunks);
     for c in 0..nChunks {
         estBytes = size(&hdrStr.bytes) + 2;
@@ -626,8 +699,12 @@ async fn materializeExecutable(tc: Toolchain, ir: String, outPath: String, hoste
             tag = makeTag();
             let objPaths: List<String> = [];
             for ci in 0..nCh {
-                ciStr = String::fromInt(ci);
-                cName = "prog-".concatString(&tag).concatStr("-").concat(&ciStr).concatStr(".o");
+                cName = String::new();
+                dC0 = cName.pushStrView("prog-");
+                dC1 = cName.pushStr(&tag);
+                dC2 = cName.pushByte(toByte(45));
+                dC3 = Format::writeTo(ci, &mut cName);
+                dC4 = cName.pushStrView(".o");
                 objPaths.push(joinPath(&tmpDir, &cName));
             };
             parRes = compileChunksParallel(&tc.clangPath, &chunks, &objPaths, &optLevel, &ltoFlag, &tmpDir, &tag);
@@ -655,7 +732,7 @@ async fn materializeExecutable(tc: Toolchain, ir: String, outPath: String, hoste
     };
 
     tag = makeTag();
-    progName = "prog-".concatString(&tag).concatStr(".o");
+    progName = joinWrapStr("prog-", &tag, ".o");
     progObj = joinPath(&tmpDir, &progName);
     cRes = await compileIrToObject(clone(tc.clangPath), ir, clone(progObj), optLevel, clone(tmpDir));
     if !cRes.ok { return cRes; };
@@ -1030,9 +1107,8 @@ async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> To
     rtPinPath = joinPathStr(&bootDir, "runtime.sha256");
     rtPin = await readPinDigest(rtPinPath);
     if !rtPin.ok { return toolchainErr(rtPin.error); };
-    profSuffix = if profileBuildEnabled() { String::fromStr("-prof") } else { String::new() };
-    rtKey = strSlice(&rtPin.value, 0, 16);
-    rtObjName = "runtime-".concatString(&rtKey).concat(&profSuffix).concatStr(".o");
+    profBuild = profileBuildEnabled();
+    rtObjName = cachedObjName("runtime-", &rtPin.value, profBuild);
     rtObj = joinPath(&cacheDir, &rtObjName);
     if !(await isFileAsync(clone(rtObj))) {
         rtIr = await loadVerifiedSeed(clone(repoDir), String::fromStr("runtime"), String::fromStr("TERSUS_RUNTIME_SEED_FILE"));
@@ -1045,32 +1121,28 @@ async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> To
     efRd = await readFileAllAsync(clone(entryFastPath));
     if !efRd.ok { return toolchainErr("could not read freestanding entry shim: ".concatString(&entryFastPath)); };
     fastSha = sha256String(&efRd.value);
-    fastKey = strSlice(&fastSha, 0, 16);
-    efName = "entry-fast-".concatString(&fastKey).concat(&profSuffix).concatStr(".o");
+    efName = cachedObjName("entry-fast-", &fastSha, profBuild);
     entryFastObj = joinPath(&cacheDir, &efName);
     cEf = await compileIrToObject(clone(clangPath), efRd.value, clone(entryFastObj), String::fromStr("-O2"), clone(tmpDir));
     if !cEf.ok { return toolchainErr(cEf.error); };
 
     chkOverride = checkedFlagOverrideIr().toString();
     chkSha = sha256String(&chkOverride);
-    chkKey = strSlice(&chkSha, 0, 16);
-    ecName = "entry-checked-flag-".concatString(&chkKey).concat(&profSuffix).concatStr(".o");
+    ecName = cachedObjName("entry-checked-flag-", &chkSha, profBuild);
     entryCheckedObj = joinPath(&cacheDir, &ecName);
     cEc = await compileIrToObject(clone(clangPath), chkOverride, clone(entryCheckedObj), String::fromStr("-O2"), clone(tmpDir));
     if !cEc.ok { return toolchainErr(cEc.error); };
 
     hFastShim = hostedEntryShimIr(false);
     hfSha = sha256String(&hFastShim);
-    hfKey = strSlice(&hfSha, 0, 16);
-    hfName = "hosted-fast-".concatString(&hfKey).concat(&profSuffix).concatStr(".o");
+    hfName = cachedObjName("hosted-fast-", &hfSha, profBuild);
     hostedFastObj = joinPath(&cacheDir, &hfName);
     cHf = await compileIrToObject(clone(clangPath), hFastShim, clone(hostedFastObj), String::fromStr("-O2"), clone(tmpDir));
     if !cHf.ok { return toolchainErr(cHf.error); };
 
     hChkShim = hostedEntryShimIr(true);
     hcSha = sha256String(&hChkShim);
-    hcKey = strSlice(&hcSha, 0, 16);
-    hcName = "hosted-checked-".concatString(&hcKey).concat(&profSuffix).concatStr(".o");
+    hcName = cachedObjName("hosted-checked-", &hcSha, profBuild);
     hostedCheckedObj = joinPath(&cacheDir, &hcName);
     cHc = await compileIrToObject(clone(clangPath), hChkShim, clone(hostedCheckedObj), String::fromStr("-O2"), clone(tmpDir));
     if !cHc.ok { return toolchainErr(cHc.error); };
