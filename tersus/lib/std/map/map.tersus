@@ -1,7 +1,8 @@
 import std::string { String, Str };
 import std::core::types { List, Option };
 import std::core::ownership { Clone };
-import std::eq { Eq };
+import std::core::convert { ToOwned };
+import std::eq { Eq, Equivalent };
 import std::ops { Hash };
 
 // Compact open-addressed HashMap<K, V> with dense contiguous entries (IndexMap layout):
@@ -49,15 +50,14 @@ fn zeroInts(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n
     return out;
 };
 
-// The slot index in `index` holding key `k` with hash `h`, or -1 when absent.
-fn findSlot<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &K, h: Int) -> Int [{
+// The slot index in `index` holding a key equivalent to `k` with hash `h`, or -1 when absent.
+fn findSlot<K, V, Q: Equivalent<K>>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &Q, h: Int) -> Int [{
     affirm h >= 0;
 }] [{
     affirm return >= 0 - 1;
     affirm return < size(index);
     affirm return >= 0 => get(index, return) - 1 >= 0;
     affirm return >= 0 => get(index, return) - 1 < size(entries);
-    affirm return >= 0 => get(entries, get(index, return) - 1).key = k;
 }] {
     cap = size(index);
     if cap < 1 || size(hashes) != cap { return 0 - 1; };
@@ -74,7 +74,7 @@ fn findSlot<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entr
         if raw = 0 { return 0 - 1; };
         ei = raw - 1;
         if ei >= 0 && ei < size(entries) && get(hashes, idx) = h {
-            if get(entries, ei).key = k { return idx; };
+            if k.equivalent(&get(entries, ei).key) { return idx; };
         };
         if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
         step = step + 1;
@@ -82,13 +82,12 @@ fn findSlot<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entr
     return 0 - 1;
 };
 
-// The dense index in `entries` holding key `k` with hash `h`, or -1 when absent.
-fn findEntry<K: Eq, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &K, h: Int) -> Int [{
+// The dense index in `entries` holding a key equivalent to `k` with hash `h`, or -1 when absent.
+fn findEntry<K, V, Q: Equivalent<K>>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &Q, h: Int) -> Int [{
     affirm h >= 0;
 }] [{
     affirm return >= 0 - 1;
     affirm return < size(entries);
-    affirm return >= 0 => get(entries, return).key = k;
 }] {
     s = findSlot(index, hashes, entries, k, h);
     if s < 0 { return 0 - 1; };
@@ -299,6 +298,11 @@ impl<K, V> HashMap<K, V> {
         e = self.entryRef(idx);
         return &(*e).value;
     };
+
+    fn valueMutAt(self: &mut Self, idx: Int) -> &mut V from self [{ affirm idx >= 0; affirm idx < size((*self).entries); }] [{ }] {
+        e = &mut get((*self).entries, idx);
+        return &mut (*e).value;
+    };
 };
 
 // Higher-order functions over a map, over its dense contiguous `entries`.
@@ -337,30 +341,34 @@ fn hashMapRetainIf<K: Hash + Eq + Clone, V: Clone, F: Fn(&self, &K, &V) -> Bool>
 
 // Operations requiring no Clone bound on K or V
 impl<K: Hash + Eq, V> HashMap<K, V> {
-    fn contains(self: &Self, k: &K) -> Bool [{ }] [{
+    fn contains<Q>(self: &Self, k: &Q) -> Bool [{ }] [{
         affirm return = (findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0);
-    }] {
+    }] where Q: Hash + Equivalent<K> {
         return findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0;
     };
 
-    fn lookupIndex(self: &Self, k: &K) -> Int [{ }] [{
+    fn lookupIndex<Q>(self: &Self, k: &Q) -> Int [{ }] [{
         affirm return >= 0 - 1;
         affirm return < size(self.entries);
         affirm return = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-        affirm return >= 0 => get(self.entries, return).key = k;
-    }] {
+    }] where Q: Hash + Equivalent<K> {
         return findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
     };
 
-    fn lookupRef(self: &Self, k: &K) -> &V from self [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] {
+    fn lookupRef<Q>(self: &Self, k: &Q) -> &V from self [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] where Q: Hash + Equivalent<K> {
         i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
         return &get(self.entries, i).value;
     };
 
-    fn lookupRefOr(self: &Self, k: &K, fallback: &V) -> &V from (self, fallback) [{ }] [{ }] {
+    fn lookupRefOr<Q>(self: &Self, k: &Q, fallback: &V) -> &V from (self, fallback) [{ }] [{ }] where Q: Hash + Equivalent<K> {
         i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
         if i >= 0 { return self.valueRefAt(i); };
         return fallback;
+    };
+
+    fn lookupMut<Q>(self: &mut Self, k: &Q) -> &mut V from self [{ affirm findEntry((*self).index, (*self).hashes, (*self).entries, k, Hash::hash(k)) >= 0; }] [{ }] where Q: Hash + Equivalent<K> {
+        i = findEntry(&(*self).index, &(*self).hashes, &(*self).entries, k, Hash::hash(k));
+        return self.valueMutAt(i);
     };
 
     fn insert(self: &mut Self, k: K, v: V) -> Bool writes(self) [{ }] [{
@@ -424,6 +432,35 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         set(&mut (*self).hashes, slot, h);
         return true;
     };
+
+    fn insertIfAbsentBorrowed<Q>(self: &mut Self, k: &Q, v: V) -> Bool writes(self) [{ }] [{
+        affirm size((*self).entries) >= old(size((*self).entries));
+        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
+    }] where Q: Hash + Equivalent<K> + ToOwned<K> {
+        h = Hash::hash(k);
+        s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, k, h);
+        if s >= 0 { return false; };
+        ownedKey = k.toOwned();
+        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).entries) + 1) * 4 > size((*self).index) * 3 {
+            curCap = size((*self).index);
+            newCap = if curCap < 8 { 8 } else { curCap + curCap };
+            (ni, nh) = rehashIndex(&(*self).index, &(*self).hashes, newCap);
+            (*self).index = ni;
+            (*self).hashes = nh;
+            slot = findInsertSlot(&(*self).index, h);
+            pos = size((*self).entries);
+            push(&mut (*self).entries, Entry<K, V> { key: ownedKey, value: v });
+            set(&mut (*self).index, slot, pos + 1);
+            set(&mut (*self).hashes, slot, h);
+            return true;
+        };
+        slot = findInsertSlot(&(*self).index, h);
+        pos = size((*self).entries);
+        push(&mut (*self).entries, Entry<K, V> { key: ownedKey, value: v });
+        set(&mut (*self).index, slot, pos + 1);
+        set(&mut (*self).hashes, slot, h);
+        return true;
+    };
 };
 
 fn entryPairEq<K: Eq, V: Eq>(e: &Entry<K, V>, k: &K, v: &V) -> Bool [{ }] [{
@@ -482,7 +519,7 @@ fn mapPairIndex<K: Hash + Eq, V: Eq>(m: &HashMap<K, V>, k: &K, v: &V) -> Int [{ 
     affirm return < 0 => mapPairScanFrom(m.entries, k, v, 0) = size(m.entries);
 }] {
     oi = m.lookupIndex(k);
-    if oi >= 0 && get(m.entries, oi).value = v { return oi; };
+    if oi >= 0 && entryPairEq(&get(m.entries, oi), k, v) { return oi; };
     j = mapPairScanFrom(&m.entries, k, v, 0);
     if j < size(m.entries) { return j; };
     return 0 - 1;
@@ -622,24 +659,24 @@ impl<K: Hash + Eq, V: Clone> HashMap<K, V> {
         return clone(get(self.entries, idx).value);
     };
 
-    fn lookup(self: &Self, k: &K, fallback: V) -> V [{ }] [{ }] {
+    fn lookup<Q>(self: &Self, k: &Q, fallback: V) -> V [{ }] [{ }] where Q: Hash + Equivalent<K> {
         i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
         if i >= 0 { return clone(get(self.entries, i).value); };
         return fallback;
     };
 
-    fn get(self: &Self, k: &K) -> Option<V> [{ }] [{ }] {
+    fn get<Q>(self: &Self, k: &Q) -> Option<V> [{ }] [{ }] where Q: Hash + Equivalent<K> {
         i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
         if i >= 0 { return Option::Some { value: clone(get(self.entries, i).value) }; };
         return Option::None;
     };
 
-    fn fetch(self: &Self, k: &K) -> V [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] {
+    fn fetch<Q>(self: &Self, k: &Q) -> V [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] where Q: Hash + Equivalent<K> {
         r = self.lookupRef(k);
         return clone(*r);
     };
 
-    fn lookupOrElse<F: Fn(&self) -> V>(self: &Self, k: &K, fallback: &F) -> V [{ }] [{ }] {
+    fn lookupOrElse<Q, F: Fn(&self) -> V>(self: &Self, k: &Q, fallback: &F) -> V [{ }] [{ }] where Q: Hash + Equivalent<K> {
         i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
         if i >= 0 { return clone(get(self.entries, i).value); };
         return fallback();
@@ -671,10 +708,10 @@ impl<K, V: Clone> HashMap<K, V> {
 };
 
 impl<K: Hash + Eq + Clone, V: Clone> HashMap<K, V> {
-    fn remove(self: &mut Self, k: &K) -> Bool writes(self) [{ }] [{
+    fn remove<Q>(self: &mut Self, k: &Q) -> Bool writes(self) [{ }] [{
         affirm size((*self).entries) <= old(size((*self).entries));
         affirm size((*self).entries) >= old(size((*self).entries)) - 1;
-    }] {
+    }] where Q: Hash + Equivalent<K> {
         h = Hash::hash(k);
         s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, k, h);
         if s < 0 { return false; };
