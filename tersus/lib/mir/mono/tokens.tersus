@@ -8,6 +8,10 @@ fn monoLookup(bs: &List<MonoBinding>, key: &String) -> List<Token> ~ {
     for b in bs { if b.name = key { return clone(b.tokens); }; };
     return [];
 };
+fn monoLookupStr<'a>(bs: &List<MonoBinding>, key: &Str<'a>) -> List<Token> ~ {
+    for b in bs { if b.name.eqStr(key) { return clone(b.tokens); }; };
+    return [];
+};
 fn monoLastColons(name: &String) -> Int ~ {
     n = size(name.bytes);
     depth = 0;
@@ -35,15 +39,20 @@ fn monoRenameLookup(renames: &List<MonoBinding>, key: &String) -> List<Token> ~ 
     };
     at = monoLastColons(key);
     if at >= 0 && at + 2 <= size(key.bytes) {
-        owner = key.slice(0, at);
-        rep = monoLookup(renames, &owner);
-        if size(rep) = 0 {
-            sOwner = stripLifetimeFromName(&owner);
-            if sOwner != owner { rep = monoLookup(renames, &sOwner); };
+        owner = key.sub(0, at);
+        rep = monoLookupStr(renames, &owner);
+        if size(rep) = 0 && owner.contains("'") {
+            ownerOwned = owner.toString();
+            sOwner = stripLifetimeFromName(&ownerOwned);
+            if sOwner != ownerOwned { rep = monoLookup(renames, &sOwner); };
         };
         if size(rep) > 0 {
-            newOwner = full::tokens::textAt(&rep, 0);
-            return [full::tokens::name(newOwner.concat(key.slice(at, size(key.bytes))))];
+            newOwner = full::tokens::textStrAt(&rep, 0);
+            suf = key.sub(at, size(key.bytes));
+            out = String { bytes: List::withCapacity(newOwner.bytes.len + suf.bytes.len) };
+            d0 = out.pushStrView(&newOwner);
+            d1 = out.pushStrView(&suf);
+            return [full::tokens::name(out)];
         };
     };
     return [];
@@ -190,9 +199,14 @@ fn monoNamedName(ts: &List<Token>, p: Int, forInstance: Bool) -> String ~ {
         else { parts.push(monoSizeName(ts, at + 1)); at = full::tokens::sizeEnd(ts, at + 1); };
     };
     if size(parts) = 0 { return base; };
-    out = base.concatStr("<");
-    for j in 0..size(parts) { if j > 0 { out = out.concatStr(", "); }; out = out.concat(get(&parts, j)); };
-    return out.concatStr(">");
+    out = base;
+    d0 = out.pushByte(toByte(60));
+    for j in 0..size(parts) {
+        if j > 0 { ds = out.pushStrView(", "); };
+        dp = out.pushStr(get(&parts, j));
+    };
+    d1 = out.pushByte(toByte(62));
+    return out;
 };
 fn monoInstanceTypeName(ts: &List<Token>, p: Int) -> String ~ {
     if full::tokens::numberAt(ts, p + 2) <= 0 { return full::tokens::textAt(ts, p + 1); };
@@ -202,26 +216,43 @@ fn monoTupleTypeName(ts: &List<Token>, p: Int, forInstance: Bool) -> String ~ {
     n = full::tokens::numberAt(ts, p + 1);
     if n <= 0 { return String::fromStr("()"); };
     at = p + 2;
-    if n = 1 { return "(".concatString(monoTypeName(ts, at, forInstance)).concatStr(",)"); };
+    if n = 1 {
+        elem = monoTypeName(ts, at, forInstance);
+        out = String { bytes: List::withCapacity(size(&elem.bytes) + 3) };
+        d0 = out.pushByte(toByte(40));
+        d1 = out.pushStr(&elem);
+        d2 = out.pushStrView(",)");
+        return out;
+    };
     out = String::fromStr("(");
     for i in 0..n {
-        if i > 0 { out = out.concatStr(", "); };
-        out = out.concat(monoTypeName(ts, at, forInstance));
+        if i > 0 { ds = out.pushStrView(", "); };
+        part = monoTypeName(ts, at, forInstance);
+        dp = out.pushStr(&part);
         at = full::tokens::typeEnd(ts, at);
     };
-    return out.concatStr(")");
+    d1 = out.pushByte(toByte(41));
+    return out;
 };
 fn monoFnTypeName(ts: &List<Token>, p: Int, forInstance: Bool) -> String ~ {
-    out = String::fromStr("fn(");
     n = full::tokens::numberAt(ts, p + 1);
     if n < 0 { return String::new(); };
+    out = String::fromStr("fn(");
     at = p + 2;
-    for i in 0..n { if i > 0 { out = out.concatStr(", "); }; out = out.concat(monoTypeName(ts, at, forInstance)); at = full::tokens::typeEnd(ts, at); };
-    return out.concatStr(") -> ").concat(monoTypeName(ts, at, forInstance));
+    for i in 0..n {
+        if i > 0 { ds = out.pushStrView(", "); };
+        arg = monoTypeName(ts, at, forInstance);
+        da = out.pushStr(&arg);
+        at = full::tokens::typeEnd(ts, at);
+    };
+    d1 = out.pushStrView(") -> ");
+    ret = monoTypeName(ts, at, forInstance);
+    d2 = out.pushStr(&ret);
+    return out;
 };
 fn stripLifetimeFromName(s: &String) -> String ~ {
     n = size(s.bytes);
-    if n < 4 { return clone(s); };
+    if n < 4 || !s.contains("<'") { return clone(s); };
     pos = 0 - 1;
     i = 0;
     while i + 2 < n && pos < 0 [{ affirm i >= 0; affirm pos < n; }] ~ {
@@ -240,15 +271,19 @@ fn stripLifetimeFromName(s: &String) -> String ~ {
         else { scanning = false; };
     };
     if end2 < n && get(&s.bytes, end2) = toByte(62) {
-        head = s.slice(0, pos);
-        tail = s.slice(end2 + 1, n);
-        combined = head.concat(&tail);
+        head = s.sub(0, pos);
+        tail = s.sub(end2 + 1, n);
+        combined = String { bytes: List::withCapacity(head.bytes.len + tail.bytes.len) };
+        d0 = combined.pushStrView(&head);
+        d1 = combined.pushStrView(&tail);
         return stripLifetimeFromName(&combined);
     };
     if end2 + 1 < n && get(&s.bytes, end2) = toByte(44) && get(&s.bytes, end2 + 1) = toByte(32) {
-        head = s.slice(0, pos + 1);
-        tail = s.slice(end2 + 2, n);
-        combined = head.concat(&tail);
+        head = s.sub(0, pos + 1);
+        tail = s.sub(end2 + 2, n);
+        combined = String { bytes: List::withCapacity(head.bytes.len + tail.bytes.len) };
+        d0 = combined.pushStrView(&head);
+        d1 = combined.pushStrView(&tail);
         return stripLifetimeFromName(&combined);
     };
     return clone(s);
