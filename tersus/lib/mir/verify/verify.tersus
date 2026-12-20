@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import std::sync::parallel { parallel };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
-import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, Lifetime, FloatKind, floatKindOf, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
+import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, pushIntDigits, Lifetime, FloatKind, floatKindOf, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
 import data::meta::meta { FnKind };
 import data::defs::defs { defBaseName };
@@ -2056,10 +2056,10 @@ fn fnTypeAfterSizes(p: &Program, f: &Function, locals: &HashMap<Int, Int>, t: &T
     };
     return TyRes { ok: true, ty: clone(t) };
 };
-fn verifyTypeStem(name: &String) -> String ~ {
+fn verifyTypeStemView<'a>(name: &Str<'a>) -> Str<'a> from name ~ {
     lt = name.find(toByte(60), 0);
-    if lt >= 0 && lt <= size(name.bytes) { return name.slice(0, lt); };
-    return clone(name);
+    if lt >= 0 && lt <= name.bytes.len { return name.sub(0, lt); };
+    return name.sub(0, name.bytes.len);
 };
 fn sameErasedFieldList(p: &Program, af: &List<Field>, bf: &List<Field>, seen: &mut HashSet<String>) -> Bool ~ {
     if size(af) != size(bf) { return false; };
@@ -2091,7 +2091,11 @@ fn sameErasedNamedLayoutSeen(p: &Program, a: &Type, b: &Type, seen: &mut HashSet
     an = typeNamedKey(a);
     bn = typeNamedKey(b);
     if an = bn { return true; };
-    if verifyTypeStem(&an) != verifyTypeStem(&bn) { return false; };
+    anv = an.asStr();
+    bnv = bn.asStr();
+    aStem = verifyTypeStemView(&anv);
+    bStem = verifyTypeStemView(&bnv);
+    if !aStem.same(&bStem) { return false; };
     pk = clone(an).concatStr("\n").concat(&bn);
     if HashSet::contains(seen, &pk) { return true; };
     seen.insert(pk);
@@ -2127,15 +2131,22 @@ fn specializedCtorName(funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> 
     if !(ot is Type::TNamed) { return clone(name); };
     dKey = typeNamedKey(&ot);
     if dKey = *name { return clone(name); };
-    if verifyTypeStem(&dKey) = verifyTypeStem(name) {
+    dv = dKey.asStr();
+    nv = name.asStr();
+    dStem = verifyTypeStemView(&dv);
+    nStem = verifyTypeStemView(&nv);
+    if dStem.same(&nStem) {
         if funcs.ctorToDecl.contains(&dKey) { return dKey; };
     };
     col = name.findStr("::", 0);
     if col > 0 && col + 2 < size(&name.bytes) {
-        vStem = name.slice(0, col);
-        vSuf = name.slice(col, size(&name.bytes));
-        if verifyTypeStem(&dKey) = verifyTypeStem(&vStem) {
-            cand = dKey.concat(&vSuf);
+        vStem = name.sub(0, col);
+        vSuf = name.sub(col, size(&name.bytes));
+        vsStem = verifyTypeStemView(&vStem);
+        if dStem.same(&vsStem) {
+            cand = String { bytes: List::withCapacity(size(&dKey.bytes) + vSuf.bytes.len) };
+            dc0 = cand.pushStr(&dKey);
+            dc1 = cand.pushStrView(&vSuf);
             if funcs.ctorToDecl.contains(&cand) { return cand; };
         };
     };
@@ -2153,16 +2164,23 @@ fn specializedCtorInfo(p: &Program, name: &String, ownerTy: &Type) -> CtorInfo ~
     if !(ot is Type::TNamed) { return base; };
     dKey = typeNamedKey(&ot);
     if dKey = *name { return base; };
-    if verifyTypeStem(&dKey) = verifyTypeStem(name) {
+    dv = dKey.asStr();
+    nv = name.asStr();
+    dStem = verifyTypeStemView(&dv);
+    nStem = verifyTypeStemView(&nv);
+    if dStem.same(&nStem) {
         di = ctorInfo(p, &dKey);
         if di.ok { return di; };
     };
     col = name.findStr("::", 0);
     if col > 0 && col + 2 < size(&name.bytes) {
-        vStem = name.slice(0, col);
-        vSuf = name.slice(col, size(&name.bytes));
-        if verifyTypeStem(&dKey) = verifyTypeStem(&vStem) {
-            cand = dKey.concat(&vSuf);
+        vStem = name.sub(0, col);
+        vSuf = name.sub(col, size(&name.bytes));
+        vsStem = verifyTypeStemView(&vStem);
+        if dStem.same(&vsStem) {
+            cand = String { bytes: List::withCapacity(size(&dKey.bytes) + vSuf.bytes.len) };
+            dc0 = cand.pushStr(&dKey);
+            dc1 = cand.pushStrView(&vSuf);
             di2 = ctorInfo(p, &cand);
             if di2.ok { return di2; };
         };
@@ -2281,34 +2299,60 @@ fn terminatorFunctions(t: &Terminator) -> List<String> ~ {
     };
     return out;
 };
+fn fnProblemPrefix(fnName: &String) -> String ~ {
+    out = String { bytes: List::withCapacity(size(&fnName.bytes) + 5) };
+    d0 = out.pushStrView("In ");
+    d1 = out.pushStr(fnName);
+    d2 = out.pushStrView(": ");
+    return out;
+};
+fn blockProblemPrefix(fnName: &String, bid: Int) -> String ~ {
+    out = String::new();
+    d0 = out.pushStrView("In ");
+    d1 = out.pushStr(fnName);
+    d2 = out.pushStrView(": bb");
+    d3 = pushIntDigits(&mut out, bid);
+    d4 = out.pushStrView(": ");
+    return out;
+};
 fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>) -> List<String> ~ {
     out = [];
-    prefix = "In ".concatString(f.name).concatStr(": ");
-    if findBlock(f, 0) < 0 { out.push(clone(prefix).concatStr("no entry block bb0")); };
+    if findBlock(f, 0) < 0 {
+        m = fnProblemPrefix(&f.name); dm = m.pushStrView("no entry block bb0"); out.push(m);
+    };
     for d in &f.locals {
-        if isUnknown(&d.ty) { out.push(clone(prefix).concatStr("_").concat(String::fromInt(d.id)).concatStr(" has no known type")); };
-        if size(f.typeParams) = 0 && hasProjection(&d.ty) { out.push(clone(prefix).concatStr("_").concat(String::fromInt(d.id)).concatStr(" has unnormalized projection type ").concat(renderType(&d.ty))); };
+        if isUnknown(&d.ty) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushByte(toByte(95)); d1 = pushIntDigits(&mut m, d.id); d2 = m.pushStrView(" has no known type"); out.push(m);
+        };
+        if size(f.typeParams) = 0 && hasProjection(&d.ty) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushByte(toByte(95)); d1 = pushIntDigits(&mut m, d.id); d2 = m.pushStrView(" has unnormalized projection type "); rt = renderType(&d.ty); d3 = m.pushStr(&rt); out.push(m);
+        };
         if d.ty is Type::TArray && slotsOf(types, &d.ty) > 8192 {
-            out.push(clone(prefix).concatStr("_").concat(String::fromInt(d.id)).concatStr(" is ").concat(renderType(&d.ty)).concatStr(", which takes ").concat(String::fromInt(slotsOf(types, &d.ty))).concatStr(" words, more than the 8192 that an array held in a frame can have"));
+            m = fnProblemPrefix(&f.name); d0 = m.pushByte(toByte(95)); d1 = pushIntDigits(&mut m, d.id); d2 = m.pushStrView(" is "); rt = renderType(&d.ty); d3 = m.pushStr(&rt); d4 = m.pushStrView(", which takes "); d5 = pushIntDigits(&mut m, slotsOf(types, &d.ty)); d6 = m.pushStrView(" words, more than the 8192 that an array held in a frame can have"); out.push(m);
         };
     };
     for pid in &f.params {
-        if !declared(locals, pid) { out.push(clone(prefix).concatStr("parameter _").concat(String::fromInt(pid)).concatStr(" is not declared")); };
+        if !declared(locals, pid) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("parameter _"); d1 = pushIntDigits(&mut m, pid); d2 = m.pushStrView(" is not declared"); out.push(m);
+        };
     };
     if f.hasReturn {
-        if !declared(locals, 0) { out.push(clone(prefix).concatStr("_0 is not declared")); };
+        if !declared(locals, 0) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("_0 is not declared"); out.push(m);
+        };
         z = localTy(f, locals, 0);
         if z.ok && !typeEq(z.ty, f.returns) {
-            out.push(clone(prefix).concatStr("_0 is ").concat(renderType(z.ty)).concatStr(" but the function returns ").concat(renderType(f.returns)));
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("_0 is "); r1 = renderType(z.ty); d1 = m.pushStr(&r1); d2 = m.pushStrView(" but the function returns "); r2 = renderType(f.returns); d3 = m.pushStr(&r2); out.push(m);
         };
     };
     for b in &f.blocks {
-        bp = clone(prefix).concatStr("bb").concat(String::fromInt(b.id)).concatStr(": ");
         used = [];
         for st in &b.stmts { for l in statementLocals(st) { used.push(l); }; };
         for l in terminatorLocals(&b.term) { used.push(l); };
         for l in &used {
-            if !declared(locals, l) { out.push(clone(bp).concatStr("uses the undeclared _").concat(String::fromInt(l))); };
+            if !declared(locals, l) {
+                m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("uses the undeclared _"); d1 = pushIntDigits(&mut m, l); out.push(m);
+            };
         };
         fnames = [];
         for st in &b.stmts {
@@ -2326,7 +2370,9 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
         };
         for n in terminatorFunctions(&b.term) { fnames.push(clone(n)); };
         for n in &fnames {
-            if !functionKnown(funcs, n) { out.push(clone(bp).concatStr("names the function ").concat(n).concatStr(", which is not there")); };
+            if !functionKnown(funcs, n) {
+                m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("names the function "); d1 = m.pushStr(n); d2 = m.pushStrView(", which is not there"); out.push(m);
+            };
         };
         targets = [];
         match b.term {
@@ -2337,22 +2383,24 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
             Terminator::Unreachable => { },
         };
         for t in &targets {
-            if findBlock(f, t) < 0 { out.push(clone(bp).concatStr("jumps to bb").concat(String::fromInt(t)).concatStr(", which is not there")); };
+            if findBlock(f, t) < 0 {
+                m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("jumps to bb"); d1 = pushIntDigits(&mut m, t); d2 = m.pushStrView(", which is not there"); out.push(m);
+            };
         };
         for st in &b.stmts {
             match st {
-                Statement::Assign { local: dl, rv: rv } => { dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { out.push(clone(bp).concatStr("is ill typed: ").concat(w)); }; }; },
-                Statement::Peek { local: dl, rv: rv } => { if rv is Rvalue::PackClosure { out.push(clone(bp).concatStr("packclosure cannot be peeked")); }; if rv is Rvalue::ListOp && ((rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef || (rv as Rvalue::ListOp).op is MirIntrinsic::CellReplace) { out.push(clone(bp).concatStr("swapRef/cellReplace cannot be peeked")); }; dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { out.push(clone(bp).concatStr("is ill typed: ").concat(w)); }; }; },
+                Statement::Assign { local: dl, rv: rv } => { dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: "); d1 = m.pushStr(w); out.push(m); }; }; },
+                Statement::Peek { local: dl, rv: rv } => { if rv is Rvalue::PackClosure { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("packclosure cannot be peeked"); out.push(m); }; if rv is Rvalue::ListOp && ((rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef || (rv as Rvalue::ListOp).op is MirIntrinsic::CellReplace) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("swapRef/cellReplace cannot be peeked"); out.push(m); }; dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: "); d1 = m.pushStr(w); out.push(m); }; }; },
                 Statement::AssignRef { local: dl, steps: steps, rv: rv } => {
                     dst = placeWhy(p, f, locals, dl, &steps);
-                    if rv is Rvalue::PackClosure { out.push(clone(bp).concatStr("packclosure needs a local destination")); };
+                    if rv is Rvalue::PackClosure { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("packclosure needs a local destination"); out.push(m); };
                     if rv is Rvalue::ListOp && isListMutationIntrinsic((rv as Rvalue::ListOp).op) {
                         list = rv as Rvalue::ListOp;
-                        for w in listMutationWhy(p, funcs, f, locals, dl, &steps, list.op, &list.args) { out.push(clone(bp).concatStr("is ill typed: ").concat(w)); };
+                        for w in listMutationWhy(p, funcs, f, locals, dl, &steps, list.op, &list.args) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: "); d1 = m.pushStr(w); out.push(m); };
                     } else if dst.ok {
-                        for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { out.push(clone(bp).concatStr("is ill typed: ").concat(w)); };
+                        for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: "); d1 = m.pushStr(w); out.push(m); };
                         held = heldTy(p, f, locals, dl, &steps);
-                        if size(&steps) > 0 && held.ok && isReferenceType(&held.ty) && writesNonReference(p, funcs, f, locals, &rv) { out.push(clone(bp).concatStr("is ill typed: a value that is not a reference is written where a reference is held")); };
+                        if size(&steps) > 0 && held.ok && isReferenceType(&held.ty) && writesNonReference(p, funcs, f, locals, &rv) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: a value that is not a reference is written where a reference is held"); out.push(m); };
                     };
                 },
                 Statement::Drop { local: dl } => { },
@@ -2363,10 +2411,10 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
         };
         match b.term {
             Terminator::Switch { cond: c, yes: yes, no: no } => {
-                if !fits(p, funcs, f, locals, Type::TBool, &c) { out.push(clone(bp).concatStr("is ill typed: the test is not a Bool")); };
+                if !fits(p, funcs, f, locals, Type::TBool, &c) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: the test is not a Bool"); out.push(m); };
             },
             Terminator::Call { callee: callee, args: args, dest: dest, next: next } => {
-                for w in callWhy(p, funcs, f, locals, &callee, &args, dest) { out.push(clone(bp).concatStr("is ill typed: ").concat(w)); };
+                for w in callWhy(p, funcs, f, locals, &callee, &args, dest) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: "); d1 = m.pushStr(w); out.push(m); };
             },
             Terminator::Goto { block: t } => { },
             Terminator::Return => { },
@@ -2389,14 +2437,8 @@ fn capturesNeedProvenance(p: &Program, f: &Function, locals: &HashMap<Int, Int>)
 
 // The first problem of the program, or the empty string when it is well formed
 fn containsSubstr(hay: &String, needle: &String) -> Bool ~ {
-    n = size(needle.bytes);
-    m = size(hay.bytes);
-    if n = 0 { return true; };
-    if n > m { return false; };
-    for i in 0..(m - n + 1) {
-        if hay.slice(i, i + n) = *needle { return true; };
-    };
-    return false;
+    nv = needle.asStr();
+    return hay.contains(&nv);
 };
 fn isLocalOpenCallName(name: &String) -> Bool ~ {
     return name.endsWith("::localOpenInternal") || name.contains("::localOpenInternal<");

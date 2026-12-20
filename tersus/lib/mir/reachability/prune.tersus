@@ -328,7 +328,9 @@ fn declarationTypes(r: &FullRecord) -> List<String> ~ {
     return out;
 };
 fn addNames(set: HashSet<String>, ns: &List<String>) -> HashSet<String> ~ { for n in ns { set.insert(clone(n)); }; return set; };
-fn pruneStripImplicitRegion(s0: &String) -> String ~ {
+fn pruneStripImplicitRegion(s0: &String) -> CowStr from s0 ~ {
+    hasAny = s0.contains("<$r>") || s0.contains("<ctx>") || s0.contains(", $r") || s0.contains(", ctx");
+    if !hasAny { return CowStr::Borrowed { value: s0.asStr() }; };
     s = clone(s0);
     changed = true;
     while changed [{ }] ~ {
@@ -336,20 +338,22 @@ fn pruneStripImplicitRegion(s0: &String) -> String ~ {
         for pat in ["<$r>", "<ctx>", ", $r", ", ctx"] {
             at = s.findStr(&pat, 0);
             if at >= 0 && at + pat.bytes.len <= size(s.bytes) {
-                s = s.slice(0, at).concat(s.slice(at + pat.bytes.len, size(s.bytes)));
+                sn = size(&s.bytes);
+                next = String { bytes: List::withCapacity(sn - pat.bytes.len) };
+                pre = s.sub(0, at);
+                suf = s.sub(at + pat.bytes.len, sn);
+                d0 = next.pushStrView(&pre);
+                d1 = next.pushStrView(&suf);
+                s = next;
                 changed = true;
             };
         };
     };
-    return s;
+    return CowStr::Owned { value: s };
 };
-fn pruneBaseOf(ty: &String) -> String ~ {
-    i = 0;
-    for b in &ty.bytes {
-        if b = toByte(60) { return ty.slice(0, i); };
-        i = i + 1;
-    };
-    return clone(ty);
+fn pruneBaseView(ty: &String) -> Str from ty ~ {
+    lt = ty.find(toByte(60), 0);
+    return ty.sub(0, lt);
 };
 
 // A kept type keeps its impls and its base's impls that are not copies: a copy of a base's impl for another instance is
@@ -357,24 +361,38 @@ fn pruneBaseOf(ty: &String) -> String ~ {
 fn implRefsWith(idx: &ReachIndex, ty: &String) -> List<String> ~ {
     out = HashMap::lookup(&idx.exactImpls, ty, []);
     stripped = pruneStripImplicitRegion(ty);
-    if stripped != clone(ty) {
-        smore = HashMap::lookup(&idx.exactImpls, &stripped, []);
-        out = addTexts(out, &smore);
+    if stripped.isOwned() {
+        sv = stripped.asStr();
+        si = hashMapLookupIndexStr(&idx.exactImpls, &sv);
+        if si >= 0 {
+            out = addTexts(out, idx.exactImpls.valueRefAt(si));
+        };
     };
-    base = HashMap::lookup(&idx.baseOfType, ty, pruneBaseOf(ty));
-    more = HashMap::lookup(&idx.baseImpls, &base, []);
-    return addTexts(out, &more);
+    bi = HashMap::lookupIndex(&idx.baseOfType, ty);
+    if bi >= 0 {
+        bref = idx.baseOfType.valueRefAt(bi);
+        mi = HashMap::lookupIndex(&idx.baseImpls, bref);
+        if mi >= 0 { return addTexts(out, idx.baseImpls.valueRefAt(mi)); };
+        return out;
+    };
+    bv = pruneBaseView(ty);
+    mi = hashMapLookupIndexStr(&idx.baseImpls, &bv);
+    if mi >= 0 { return addTexts(out, idx.baseImpls.valueRefAt(mi)); };
+    return out;
 };
 // The functions a kept type's checked facts name: its Drop, Clone and Deref
 fn factRefsWith(p: &FullProgram, idx: &ReachIndex, ty: &String) -> List<String> ~ {
     out = []; i = HashMap::lookup(&idx.ownership, ty, 0 - 1);
     if i < 0 {
         stripped = pruneStripImplicitRegion(ty);
-        if stripped != clone(ty) { i = HashMap::lookup(&idx.ownership, &stripped, 0 - 1); };
+        if stripped.isOwned() {
+            sv = stripped.asStr();
+            i = hashMapLookupStr(&idx.ownership, &sv, 0 - 1);
+        };
     };
     if i < 0 {
-        base = pruneBaseOf(ty);
-        if base != clone(ty) { i = HashMap::lookup(&idx.ownership, &base, 0 - 1); };
+        bv = pruneBaseView(ty);
+        if bv.bytes.len != size(&ty.bytes) { i = hashMapLookupStr(&idx.ownership, &bv, 0 - 1); };
     };
     if i >= 0 && i < size(p.ownership) {
         row = clone(get(&p.ownership, i).tokens);
@@ -420,13 +438,25 @@ fn sizeText(ts: &List<Token>, p: Int) -> TypeText ~ {
     if wordIs(ts, p, "v") { return TypeText { text: catStrS("_", textAt(ts, p + 1)), end: end }; };
     if wordIs(ts, p, "sassoc") {
         st = typeText(ts, p + 1);
-        tr = textAt(ts, st.end);
+        tr = textStrAt(ts, st.end);
         n = numberAt(ts, st.end + 2);
         at = st.end + 3;
         if n > 0 { for i in 0..n { at = argEnd(ts, at); }; };
-        an = textAt(ts, at);
-        if size(tr.bytes) = 0 { return TypeText { text: catStrings(catSStr(st.text, "::"), an), end: end }; };
-        return TypeText { text: catStrings(catStrings(catSStr(catStrS("<", st.text), " as "), tr), catStrS(">::", an)), end: end };
+        an = textStrAt(ts, at);
+        if tr.isEmpty() {
+            out = st.text;
+            d0 = out.pushStrView("::");
+            d1 = out.pushStrView(&an);
+            return TypeText { text: out, end: end };
+        };
+        out = String { bytes: List::withCapacity(size(&st.text.bytes) + tr.bytes.len + an.bytes.len + 8) };
+        d0 = out.pushByte(toByte(60));
+        d1 = out.pushStr(&st.text);
+        d2 = out.pushStrView(" as ");
+        d3 = out.pushStrView(&tr);
+        d4 = out.pushStrView(">::");
+        d5 = out.pushStrView(&an);
+        return TypeText { text: out, end: end };
     };
     return TypeText { text: textAt(ts, p + 1), end: end };
 };
@@ -458,7 +488,7 @@ fn typeText(ts: &List<Token>, p: Int) -> TypeText ~ {
             };
             d2 = targs.pushStrView(">");
         };
-        an = textAt(ts, at);
+        an = textStrAt(ts, at);
         n2 = numberAt(ts, at + 1);
         at = at + 2;
         aargs = String::new();
@@ -472,12 +502,23 @@ fn typeText(ts: &List<Token>, p: Int) -> TypeText ~ {
             };
             d2 = aargs.pushStrView(">");
         };
-        base = if size(tr.bytes) = 0 {
-            catStrings(catSStr(st.text, "::"), an)
-        } else {
-            catStrings(catStrings(catSStr(catStrS("<", st.text), " as "), catStrings(tr, targs)), catStrS(">::", an))
+        if size(tr.bytes) = 0 {
+            out = st.text;
+            d0 = out.pushStrView("::");
+            d1 = out.pushStrView(&an);
+            d2 = out.pushStr(&aargs);
+            return TypeText { text: out, end: end };
         };
-        return TypeText { text: catStrings(base, aargs), end: end };
+        out = String { bytes: List::withCapacity(size(&st.text.bytes) + size(&tr.bytes) + size(&targs.bytes) + an.bytes.len + size(&aargs.bytes) + 8) };
+        d0 = out.pushByte(toByte(60));
+        d1 = out.pushStr(&st.text);
+        d2 = out.pushStrView(" as ");
+        d3 = out.pushStr(&tr);
+        d4 = out.pushStr(&targs);
+        d5 = out.pushStrView(">::");
+        d6 = out.pushStrView(&an);
+        d7 = out.pushStr(&aargs);
+        return TypeText { text: out, end: end };
     };
     if w.same("forall") { at = namesEnd(ts, p + 1); at = namesEnd(ts, at); inner = typeText(ts, at); return TypeText { text: inner.text, end: end }; };
     if w.same("fn") {
@@ -489,12 +530,41 @@ fn typeText(ts: &List<Token>, p: Int) -> TypeText ~ {
         return TypeText { text: out, end: end };
     };
     inner = typeText(ts, p + 1);
-    if w.same("array") { s = sizeText(ts, inner.end); return TypeText { text: catSStr(catStrings(catSStr(catStrS("Array<", inner.text), ", "), s.text), ">"), end: end }; };
-    if w.same("addr") { return TypeText { text: catSStr(catStrS("Addr<", inner.text), ">"), end: end }; };
-    if w.same("block") { return TypeText { text: catSStr(catStrS("Block<", inner.text), ">"), end: end }; };
-    if w.same("uninit") { return TypeText { text: catSStr(catStrS("Uninit<", inner.text), ">"), end: end }; };
-    if w.same("ref") { return TypeText { text: catStrS("&", inner.text), end: end }; };
-    if w.same("mutref") { return TypeText { text: catStrS("&mut ", inner.text), end: end }; };
+    if w.same("array") {
+        s = sizeText(ts, inner.end);
+        out = String { bytes: List::withCapacity(size(&inner.text.bytes) + size(&s.text.bytes) + 9) };
+        d0 = out.pushStrView("Array<");
+        d1 = out.pushStr(&inner.text);
+        d2 = out.pushStrView(", ");
+        d3 = out.pushStr(&s.text);
+        d4 = out.pushByte(toByte(62));
+        return TypeText { text: out, end: end };
+    };
+    if w.same("addr") {
+        out = String { bytes: List::withCapacity(size(&inner.text.bytes) + 6) };
+        d0 = out.pushStrView("Addr<"); d1 = out.pushStr(&inner.text); d2 = out.pushByte(toByte(62));
+        return TypeText { text: out, end: end };
+    };
+    if w.same("block") {
+        out = String { bytes: List::withCapacity(size(&inner.text.bytes) + 7) };
+        d0 = out.pushStrView("Block<"); d1 = out.pushStr(&inner.text); d2 = out.pushByte(toByte(62));
+        return TypeText { text: out, end: end };
+    };
+    if w.same("uninit") {
+        out = String { bytes: List::withCapacity(size(&inner.text.bytes) + 8) };
+        d0 = out.pushStrView("Uninit<"); d1 = out.pushStr(&inner.text); d2 = out.pushByte(toByte(62));
+        return TypeText { text: out, end: end };
+    };
+    if w.same("ref") {
+        out = String { bytes: List::withCapacity(size(&inner.text.bytes) + 1) };
+        d0 = out.pushByte(toByte(38)); d1 = out.pushStr(&inner.text);
+        return TypeText { text: out, end: end };
+    };
+    if w.same("mutref") {
+        out = String { bytes: List::withCapacity(size(&inner.text.bytes) + 5) };
+        d0 = out.pushStrView("&mut "); d1 = out.pushStr(&inner.text);
+        return TypeText { text: out, end: end };
+    };
     return TypeText { text: String::new(), end: end };
 };
 // The rendered name of the instance a named type at p is (Types.instanceName), its base for one with no arguments
