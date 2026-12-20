@@ -7,13 +7,22 @@ import data::defs::defs { DefEntry, DefKind, defKindTag, defFnIndexMap, defTypeI
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex, fnIndex };
 import mir::full::tokens { appendTokens, integerAt, intToken, name, namesEnd, intsEnd, quotedAt, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::full::records { EnvEntry, entryAt, envEnd, envEntries, envTokens, envStart, keyOrder, mapPayloadLine, payloadSlots, replaceEnv, mergeEntries, orderEntries, emptyEntries };
-import mir::full::write { mapProgramPayloads, mapProgramEnvRefs, mapFunctionEnvRefs, sortFunctions, sortRecords };
+import mir::full::write { mapFunctionPayloads, mapFunctionEnvRefs, sortFunctions, sortRecords };
 import mir::full::environments { sameEnv, withoutEnv, completeShared };
 import mir::full::read { noFull };
 import mir::full::equality { sameAst };
 
 struct LinkUnit { pub pkg: String, pub modu: String, pub hasModule: Bool, pub program: FullProgram };
 impl Clone for LinkUnit { };
+struct LinkUnitRef {
+    pub pkg: String,
+    pub modu: String,
+    pub hasModule: Bool,
+    pub fromCache: Bool,
+    pub cacheKey: String,
+    pub slot: Int
+};
+impl Clone for LinkUnitRef { };
 struct Linked { pub ok: Bool, pub message: String, pub program: FullProgram };
 impl Clone for Linked { };
 fn failedLink(message: String) -> Linked ~ { return Linked { ok: false, message: message, program: noFull() }; };
@@ -26,6 +35,35 @@ fn unitName(unit: &LinkUnit) -> String ~ {
         return out;
     };
     return clone(unit.pkg);
+};
+fn unitRefName(unit: &LinkUnitRef) -> String ~ {
+    if unit.hasModule {
+        out = String { bytes: List::withCapacity(size(&unit.pkg.bytes) + size(&unit.modu.bytes) + 2) };
+        d0 = out.pushStr(&unit.pkg);
+        d1 = out.pushStrView("::");
+        d2 = out.pushStr(&unit.modu);
+        return out;
+    };
+    return clone(unit.pkg);
+};
+fn unitRefProgram(
+    cache: &HashMap<String, FullProgram>,
+    ephemeral: &List<FullProgram>,
+    u: &LinkUnitRef,
+    fallback: &FullProgram
+) -> &FullProgram from (cache, ephemeral, fallback) ~ {
+    if u.fromCache {
+        if u.slot >= 0 && u.slot < cache.size() {
+            return cache.valueRefAt(u.slot);
+        };
+        idx = cache.lookupIndex(&u.cacheKey);
+        if idx >= 0 { return cache.valueRefAt(idx); };
+        return fallback;
+    };
+    if u.slot >= 0 && u.slot < size(ephemeral) {
+        return ephemeral.getRef(u.slot);
+    };
+    return fallback;
 };
 fn sameId(a: &LinkUnit, b: &LinkUnit) -> Bool ~ { return a.pkg = b.pkg && a.hasModule = b.hasModule && (!a.hasModule || a.modu = b.modu); };
 fn sameRow(a: &List<Token>, an: &List<AstNode>, b: &List<Token>, bn: &List<AstNode>) -> Bool ~ {
@@ -335,26 +373,29 @@ fn prependGhosts(root: FullFunction, units: &List<LinkUnit>) -> FullFunction ~ {
     };
     return FullFunction { blocks: blocks, ..root };
 };
-fn linkPrograms(input: &List<LinkUnit>) -> Linked ~ {
+fn linkPrograms(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>) -> Linked ~ {
     if size(input) = 0 { return failedLink(String::fromStr("link error: no modules to link")); };
+    emptyProg = noFull();
     // (the build's checked facts are every unit's or none: a unit written without them makes the others' unusable)
     anyChecked = false; anyUnchecked = false;
     for ui in 0..size(input) {
-        if (*(&get(*input, ui))).program.checked { anyChecked = true; } else { anyUnchecked = true; };
+        prog = unitRefProgram(cache, ephemeral, &get(*input, ui), &emptyProg);
+        if (*prog).checked { anyChecked = true; } else { anyUnchecked = true; };
     };
     if anyChecked && anyUnchecked { return failedLink(String::fromStr("link error: some modules have checked ownership facts and others do not")); };
     let seenUnitIdx: HashMap<String, Int> = HashMap::new();
     let keepIndices: List<Int> = [];
     for ui in 0..size(input) {
         unit = &get(*input, ui);
-        un = unitName(unit);
+        un = unitRefName(unit);
         ukey = String { bytes: List::withCapacity(size(&un.bytes) + 2) };
         du0 = ukey.pushStrView(if (*unit).hasModule { "1:" } else { "0:" });
         du1 = ukey.pushStr(&un);
         prev = HashMap::lookup(&seenUnitIdx, &ukey, 0 - 1);
         if prev >= 0 && prev < size(input) {
-            old = &get(*input, prev);
-            if !sameProgram(&(*unit).program, &(*old).program) {
+            prog = unitRefProgram(cache, ephemeral, unit, &emptyProg);
+            oldProg = unitRefProgram(cache, ephemeral, &get(*input, prev), &emptyProg);
+            if !sameProgram(prog, oldProg) {
                 msg = String::new();
                 dm0 = msg.pushStrView("link error: module ");
                 dm1 = msg.pushStr(&un);
@@ -371,15 +412,59 @@ fn linkPrograms(input: &List<LinkUnit>) -> Linked ~ {
         ui = get(&keepIndices, ki);
         if ui >= 0 && ui < size(input) {
             unit = &get(*input, ui);
+            prog = unitRefProgram(cache, ephemeral, unit, &emptyProg);
             shift = []; base = size(&nodes);
-            for i in 0..size(&(*unit).program.arena) { shift.push(base + i); };
-            for ni in 0..size(&(*unit).program.arena) { nodes.push(remapNode(clone(*(&get((*unit).program.arena, ni))), &shift)); };
-            p = mapProgramPayloads(clone((*unit).program), &shift);
+            for i in 0..size(&(*prog).arena) { shift.push(base + i); };
+            for ni in 0..size(&(*prog).arena) {
+                if ni < size(&(*prog).arena) { nodes.push(remapNode(clone(*(&get((*prog).arena, ni))), &shift)); };
+            };
             envShift = []; envBase = size(&shared);
-            for i in 0..size(&(*unit).program.shared) { envShift.push(envBase + i); };
-            for si in 0..size(&(*unit).program.shared) { shared.push(clone(*(&get((*unit).program.shared, si)))); };
-            p = mapProgramEnvRefs(p, &envShift, 0 - 1);
-            p = FullProgram { arena: [], shared: [], ..p };
+            for i in 0..size(&(*prog).shared) { envShift.push(envBase + i); };
+            for si in 0..size(&(*prog).shared) {
+                if si < size(&(*prog).shared) { shared.push(clone(*(&get((*prog).shared, si)))); };
+            };
+            invs = [];
+            for ii in 0..size(&(*prog).invariants) {
+                if ii < size(&(*prog).invariants) {
+                    row = &get((*prog).invariants, ii);
+                    invs.push(FullRecord { name: clone((*row).name), defId: (*row).defId, tokens: mapPayloadLine(clone((*row).tokens), &shift) });
+                };
+            };
+            fns = [];
+            for fi in 0..size(&(*prog).functions) {
+                if fi < size(&(*prog).functions) {
+                    f0 = mapFunctionPayloads(clone(*(&get((*prog).functions, fi))), &shift);
+                    fns.push(mapFunctionEnvRefs(f0, &envShift, 0 - 1, false));
+                };
+            };
+            tr = [];
+            for ti in 0..size(&(*prog).trailer) {
+                if ti < size(&(*prog).trailer) {
+                    row = &get((*prog).trailer, ti);
+                    tr.push(mapPayloadLine(clone(*row), &shift));
+                };
+            };
+            ent = mapFunctionEnvRefs(mapFunctionPayloads(clone((*prog).entry), &shift), &envShift, 0 - 1, false);
+            p = FullProgram {
+                defs: clone((*prog).defs),
+                types: clone((*prog).types),
+                functions: fns,
+                entry: ent,
+                generics: clone((*prog).generics),
+                invariants: invs,
+                bounded: clone((*prog).bounded),
+                boundedFacts: clone((*prog).boundedFacts),
+                instances: clone((*prog).instances),
+                ghostTypes: clone((*prog).ghostTypes),
+                ghostFns: clone((*prog).ghostFns),
+                assocTypes: clone((*prog).assocTypes),
+                protocols: clone((*prog).protocols),
+                ownership: clone((*prog).ownership),
+                checked: (*prog).checked,
+                trailer: tr,
+                arena: [],
+                shared: []
+            };
             globalUnits.push(LinkUnit { pkg: clone((*unit).pkg), modu: clone((*unit).modu), hasModule: (*unit).hasModule, program: p });
         };
     };

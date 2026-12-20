@@ -21,7 +21,7 @@ import mir::moves::base {
     MoveProgram, MoveCache,
     isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
-    cachedMayHoldRef, cachedHoldsDrop, cachedLinearParts, cachedRefContents, cachedRefFieldNames, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
+    cachedMayHoldRef, cachedHoldsDrop, cachedHasLinearParts, cachedLinearPartsIndex, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
     localTypeOf, placeTypeOf, projectedPlaceType
 };
 import mir::moves::domain {
@@ -1106,9 +1106,21 @@ fn holdState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, po
         };
     };
     if size(view) = 0 {
-        for steps in cachedLinearParts(mp, cache, &cx.linearTypes, &cx.drops, localTypeOf(fnInfo, d)) {
-            p = Place { root: d, steps: clone(steps) };
-            st.held.insert(placeKey(&p), HeldEntry { place: p, pos: clone(pos) });
+        dTy = localTypeOf(fnInfo, d);
+        lpIdx = cachedLinearPartsIndex(cache, &dTy);
+        if lpIdx >= 0 && lpIdx < cache.linearParts.size() {
+            lps = cache.linearParts.valueRefAt(lpIdx);
+            for li in 0..size(*lps) {
+                if li < size(*lps) {
+                    p = Place { root: d, steps: clone(*(&get(*lps, li))) };
+                    st.held.insert(placeKey(&p), HeldEntry { place: p, pos: clone(pos) });
+                };
+            };
+        } else if lpIdx < 0 - 1 {
+            for steps in linearParts(mp, &cx.linearTypes, &cx.drops, &dTy) {
+                p = Place { root: d, steps: clone(steps) };
+                st.held.insert(placeKey(&p), HeldEntry { place: p, pos: clone(pos) });
+            };
         };
     };
     return st;
@@ -1265,6 +1277,33 @@ fn transferFieldsMap(st1: &MoveState, clearedFields: HashMap<String, FieldLoanEn
     };
     return out;
 };
+fn putRefFieldLoans(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    ty: &List<Token>,
+    fl0: HashMap<String, FieldLoanEntry>,
+    local: Int,
+    places: &List<Place>
+) -> HashMap<String, FieldLoanEntry> ~ {
+    fl = fl0;
+    rfIdx = cachedRefFieldNamesIndex(cache, ty);
+    if rfIdx >= 0 && rfIdx < cache.refFieldNames.size() {
+        rfNames = cache.refFieldNames.valueRefAt(rfIdx);
+        for ri in 0..size(*rfNames) {
+            if ri < size(*rfNames) {
+                fl = putFieldLoan(fl, local, clone(*(&get(*rfNames, ri))), clone(places));
+            };
+        };
+    } else if rfIdx < 0 - 1 {
+        rfNames = refFieldNamesUncached(mp, ty);
+        for ri in 0..size(&rfNames) {
+            if ri < size(&rfNames) {
+                fl = putFieldLoan(fl, local, clone(*(&get(rfNames, ri))), clone(places));
+            };
+        };
+    };
+    return fl;
+};
 fn readOutLoanRule(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -1294,10 +1333,7 @@ fn readOutLoanRule(
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: ex0, fields: clone(clearedFields) };
     };
     if cachedMayHoldRef(mp, cache, ty) {
-        fl = clone(clearedFields);
-        for field in cachedRefFieldNames(mp, cache, ty) {
-            fl = putFieldLoan(fl, d, clone(field), clone(places));
-        };
+        fl = putRefFieldLoans(mp, cache, ty, clone(clearedFields), d, places);
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(baseExtras), d, clone(places)), fields: fl };
     };
     ex1 = clone(baseExtras); ex1.remove(&d);
@@ -1481,14 +1517,10 @@ fn assignListLoans(
             swapTargets = assignRefTargets(fnInfo, st1, srId, []);
             if isCoroutineSelfStateTargets(fnInfo, &swapTargets, ty)
                 && swapReplacementOnlyIncoming(st1, line, rvPos) {
-                fl = clone(clearedFields);
-                refFields = cachedRefFieldNames(mp, cache, ty);
-                for ci in 0..size(&refFields) {
-                    child = &get(refFields, ci);
-                    fl = putFieldLoan(fl, d, clone(*child), [incomingRoot()]);
-                };
+                inc = [incomingRoot()];
+                fl = putRefFieldLoans(mp, cache, ty, clone(clearedFields), d, &inc);
                 exI = clone(base.extraLoans);
-                exI.insert(d, [incomingRoot()]);
+                exI.insert(d, inc);
                 return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: exI, fields: fl };
             };
         };
@@ -1674,13 +1706,29 @@ fn assignLoanRule(
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::None) { return makeNoneRule(base, loansPrime, clearedFields, d); };
         src = (ol as Option::Some).value;
-        rfNames = cachedRefFieldNames(mp, cache, ty);
-        if !referenceType(ty) && fieldLoansHas(st1, src, &field) && size(&rfNames) > 0 {
-            places = fieldLoansLookup(st1, src, &field);
-            fl = clone(clearedFields);
-            for child in &rfNames { fl = putFieldLoan(fl, d, clone(child), clone(places)); };
-            exI = clone(base.extraLoans); exI.insert(d, places);
-            return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: exI, fields: fl };
+        if !referenceType(ty) && fieldLoansHas(st1, src, &field) {
+            rfIdx = cachedRefFieldNamesIndex(cache, ty);
+            if rfIdx >= 0 && rfIdx < cache.refFieldNames.size() {
+                rfNames = cache.refFieldNames.valueRefAt(rfIdx);
+                if size(*rfNames) > 0 {
+                    places = fieldLoansLookup(st1, src, &field);
+                    fl = clone(clearedFields);
+                    for ri in 0..size(*rfNames) {
+                        if ri < size(*rfNames) { fl = putFieldLoan(fl, d, clone(*(&get(*rfNames, ri))), clone(places)); };
+                    };
+                    exI = clone(base.extraLoans); exI.insert(d, places);
+                    return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: exI, fields: fl };
+                };
+            } else if rfIdx < 0 - 1 {
+                rfNames = refFieldNamesUncached(mp, ty);
+                if size(&rfNames) > 0 {
+                    places = fieldLoansLookup(st1, src, &field);
+                    fl = clone(clearedFields);
+                    for child in &rfNames { fl = putFieldLoan(fl, d, clone(child), clone(places)); };
+                    exI = clone(base.extraLoans); exI.insert(d, places);
+                    return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: exI, fields: fl };
+                };
+            };
         };
         flt = fieldLoansThrough(fnInfo, st1, src, &field);
         let fltPlaces: List<Place> = [];
@@ -1696,12 +1744,27 @@ fn assignLoanRule(
         if (ol is Option::Some) && cachedMayHoldRef(mp, cache, ty) {
             dps = derefPlacesOf(st1, (ol as Option::Some).value);
             fl = clone(clearedFields);
-            for field in cachedRefFieldNames(mp, cache, ty) {
-                raw = [];
-                for dp in &dps {
-                    for h in heldThroughField(st1, field, dp) { raw.push(clone(h)); };
+            rfIdx = cachedRefFieldNamesIndex(cache, ty);
+            if rfIdx >= 0 && rfIdx < cache.refFieldNames.size() {
+                rfNames = cache.refFieldNames.valueRefAt(rfIdx);
+                for ri in 0..size(*rfNames) {
+                    if ri < size(*rfNames) {
+                        field = &get(*rfNames, ri);
+                        raw = [];
+                        for dp in &dps {
+                            for h in heldThroughField(st1, field, dp) { raw.push(clone(h)); };
+                        };
+                        fl = putFieldLoan(fl, d, clone(*field), nubPlaces(&raw));
+                    };
                 };
-                fl = putFieldLoan(fl, d, clone(field), nubPlaces(&raw));
+            } else if rfIdx < 0 - 1 {
+                for field in refFieldNamesUncached(mp, ty) {
+                    raw = [];
+                    for dp in &dps {
+                        for h in heldThroughField(st1, field, dp) { raw.push(clone(h)); };
+                    };
+                    fl = putFieldLoan(fl, d, clone(field), nubPlaces(&raw));
+                };
             };
             return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, derefLoansOf(st1, (ol as Option::Some).value)), fields: fl };
         };
@@ -2674,7 +2737,7 @@ fn updatePlaceErrors(
                     tTyOpt = placeTypeOf(mp, fnInfo, t);
                     cellWrite = rootIsMutRef && (tTyOpt is Option::Some) && isCellOrPermOrGuardType(mp, &(tTyOpt as Option::Some).value) && size(&rootRefInner) > 0 && !isCellOrPermOrGuardType(mp, &rootRefInner);
                     if cellWrite {
-                        if size(cachedLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &rootRefInner)) > 0 { hitLost = true; };
+                        if cachedHasLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &rootRefInner) { hitLost = true; };
                     } else {
                         hitLost = true;
                     };
@@ -2682,7 +2745,7 @@ fn updatePlaceErrors(
                     tTy = placeTypeOf(mp, fnInfo, t);
                     if tTy is Option::Some {
                         tVal = (tTy as Option::Some).value;
-                        if size(cachedLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &tVal)) > 0 { hitLost = true; };
+                        if cachedHasLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &tVal) { hitLost = true; };
                     };
                 };
                 if hitLost {
@@ -3096,12 +3159,27 @@ fn callApplyResultState(
     };
 
     windowed = loaned;
-    destRefFields = cachedRefFieldNames(mp, cache, resultType);
-    if size(&destRefFields) > 0 && size(&resultPlaces) > 0 {
-        fl = removeFieldLoansFor(&windowed.fieldLoans, dest);
-        for f in &destRefFields { fl = putFieldLoan(fl, dest, clone(f), clone(resultPlaces)); };
-        dFl2 = mem::replace(&mut windowed.fieldLoans, fl);
-        windowed.extraLoans.insert(dest, clone(resultPlaces));
+    if size(&resultPlaces) > 0 {
+        rfIdx = cachedRefFieldNamesIndex(cache, resultType);
+        if rfIdx >= 0 && rfIdx < cache.refFieldNames.size() {
+            destRefFields = cache.refFieldNames.valueRefAt(rfIdx);
+            if size(*destRefFields) > 0 {
+                fl = removeFieldLoansFor(&windowed.fieldLoans, dest);
+                for ri in 0..size(*destRefFields) {
+                    if ri < size(*destRefFields) { fl = putFieldLoan(fl, dest, clone(*(&get(*destRefFields, ri))), clone(resultPlaces)); };
+                };
+                dFl2 = mem::replace(&mut windowed.fieldLoans, fl);
+                windowed.extraLoans.insert(dest, clone(resultPlaces));
+            };
+        } else if rfIdx < 0 - 1 {
+            destRefFields = refFieldNamesUncached(mp, resultType);
+            if size(&destRefFields) > 0 {
+                fl = removeFieldLoansFor(&windowed.fieldLoans, dest);
+                for f in &destRefFields { fl = putFieldLoan(fl, dest, clone(f), clone(resultPlaces)); };
+                dFl2 = mem::replace(&mut windowed.fieldLoans, fl);
+                windowed.extraLoans.insert(dest, clone(resultPlaces));
+            };
+        };
     };
 
     srcParents = [];
@@ -4903,9 +4981,21 @@ fn buildEntryState(
     let entryHeld: HashMap<String, HeldEntry> = HashMap::new();
     for p in &fnInfo.params {
         if !HashSet::contains(&cx.lent, &p) {
-            for steps in cachedLinearParts(mp, cache, linearTypes, drops, localTypeOf(fnInfo, p)) {
-                pl = Place { root: p, steps: clone(steps) };
-                entryHeld.insert(placeKey(&pl), HeldEntry { place: pl, pos: noPos() });
+            pTy = localTypeOf(fnInfo, p);
+            lpIdx = cachedLinearPartsIndex(cache, &pTy);
+            if lpIdx >= 0 && lpIdx < cache.linearParts.size() {
+                lps = cache.linearParts.valueRefAt(lpIdx);
+                for li in 0..size(*lps) {
+                    if li < size(*lps) {
+                        pl = Place { root: p, steps: clone(*(&get(*lps, li))) };
+                        entryHeld.insert(placeKey(&pl), HeldEntry { place: pl, pos: noPos() });
+                    };
+                };
+            } else if lpIdx < 0 - 1 {
+                for steps in linearParts(mp, linearTypes, drops, &pTy) {
+                    pl = Place { root: p, steps: clone(steps) };
+                    entryHeld.insert(placeKey(&pl), HeldEntry { place: pl, pos: noPos() });
+                };
             };
         };
     };
@@ -4920,13 +5010,12 @@ fn buildEntryState(
     };
     let incomingFields: HashMap<String, FieldLoanEntry> = HashMap::new();
     let incomingExtras: HashMap<Int, List<Place>> = HashMap::new();
+    incRoot = [incomingRoot()];
     for p in &fnInfo.params {
         pty = localTypeOf(fnInfo, p);
-        for f in cachedRefFieldNames(mp, cache, &pty) {
-            incomingFields = putFieldLoan(incomingFields, p, clone(f), [incomingRoot()]);
-        };
+        incomingFields = putRefFieldLoans(mp, cache, &pty, incomingFields, p, &incRoot);
         if cachedRefContents(mp, cache, &pty) {
-            incomingExtras.insert(p, [incomingRoot()]);
+            incomingExtras.insert(p, clone(incRoot));
         };
     };
     return MoveState {

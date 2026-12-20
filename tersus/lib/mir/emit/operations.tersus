@@ -1,5 +1,5 @@
 import mir::emit::types { Ctx, LT, assignRefType, bytesIn, constructedType, ctorAt, derefAddrElem, dropCallExtraArgs, dropRangeSymbol, dropSymbol, functionSymbolIn, fieldIndex, fieldIndex2, fieldOffset, firstAddrElem, isListLayout, isNumberWord, isRegAggregate, layoutIn, localTypeOf, needsDropIn, onceTrampolineSymbol, ownsIn, refTargetOf, regAggregateText, sharedType, sigIndex, slotsIn, threadTrampolineSymbol, tupleElemOffset };
-import mir::emit::values { Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
+import mir::emit::values { ConstPool, Gen, arrayLength, arrayPtr, cloneValue, constructorG, copyWords, dataBase, descriptor, dropElement, dropSlot, elementAddress, elementValue, emit, entryTemp, failG, freshLabel, giving, ins, isArrayOperand, label, lastIndex, loadAt, loadSlot, operandAddress, operandLocalType, operandPointer, operandValue, placeAddress, slot, storeAt, memcpyText, storeSlot, typeText, writeElement, zeroOf, zeroWords };
 import mir::emit::floats { floatBinary, floatIntrinsicOp };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
 import data::codec::codec { ClosureMode, GenericArg, IntKind, Size, Type, intKindOf, intKindBits, intKindSigned, intKindLlvmType, intKindMinDecimal, intKindMaxDecimal, typeNamedKey, floatKindOf };
@@ -172,11 +172,11 @@ fn binary(g: Gen, cx: &Ctx, op: MirBinOp, ty: &Type, x: &String, y: &String) -> 
 };
 
 // An element of an array that is a word, or its length
-fn arrayRead(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, os: &List<Operand>) -> Gen ~ {
+fn arrayRead(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, os: &List<Operand>) -> Gen ~ {
     n = size(os);
     if op is MirIntrinsic::Length && n = 1 { return arrayLength(g, cx, f, get(os, 0)); };
     if op is MirIntrinsic::First && n = 1 {
-        g1 = arrayPtr(g, cx, f, destType, get(os, 0));
+        g1 = arrayPtr(g, pool, cx, f, destType, get(os, 0));
         base = clone(g1.last);
         return loadAt(g1, destType, base);
     };
@@ -185,16 +185,16 @@ fn arrayRead(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, 
         length = clone(g1.last);
         g2 = lastIndex(g1, length);
         index = clone(g2.last);
-        g3 = arrayPtr(g2, cx, f, destType, get(os, 0));
+        g3 = arrayPtr(g2, pool, cx, f, destType, get(os, 0));
         base = clone(g3.last);
         g4 = elementAddress(g3, base, index, bytesIn(cx, destType));
         p = clone(g4.last);
         return loadAt(g4, destType, p);
     };
     if op is MirIntrinsic::Get && n = 2 {
-        g1 = arrayPtr(g, cx, f, destType, get(os, 0));
+        g1 = arrayPtr(g, pool, cx, f, destType, get(os, 0));
         base = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(os, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(os, 1));
         index = clone(g2.last);
         g3 = elementAddress(g2, base, index, bytesIn(cx, destType));
         p = clone(g3.last);
@@ -211,14 +211,14 @@ fn addressElement(f: &Function, o: &Operand) -> LT [{ }] [{ }] {
 };
 
 // The address of the slot i of the memory at p, as an LLVM ptr in `last` (using getelementptr inbounds, zero inttoptr)
-fn slotAddress(g: Gen, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> Gen ~ {
+fn slotAddress(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> Gen ~ {
     e = addressElement(f, p);
     if !e.ok { return failG(g, String::fromStr("Not an address")); };
     bytes = bytesIn(cx, e.ty);
     addrTy = Type::TAddr { inner: Box::new(clone(e.ty)) };
-    g1 = operandValue(g, cx, f, addrTy, p);
+    g1 = operandValue(g, pool, cx, f, addrTy, p);
     base = clone(g1.last);
-    g2 = operandValue(g1, cx, f, Type::TInt, i);
+    g2 = operandValue(g1, pool, cx, f, Type::TInt, i);
     x = clone(g2.last);
     if bytes = 1 {
         if x.eqStr("0") { return giving(g2, base); };
@@ -232,31 +232,31 @@ fn slotAddress(g: Gen, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> Gen 
 
 // The operations on addresses (POINTERS.md), whose permissions are erased: an address is an LLVM ptr,
 // the memory of an allocation is slots of the bytes of a value of the type one after another, and the runtime allocates, resizes and frees.
-fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
+fn addressOp(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     n = size(args);
     if op is MirIntrinsic::AddrNull && n = 0 { return giving(g, String::fromStr("null")); };
-    if op is MirIntrinsic::AddrOffset && n = 2 { return slotAddress(g, cx, f, get(args, 0), get(args, 1)); };
+    if op is MirIntrinsic::AddrOffset && n = 2 { return slotAddress(g, pool, cx, f, get(args, 0), get(args, 1)); };
     if op is MirIntrinsic::AddrCast && n = 1 {
         lt = operandLocalType(f, get(args, 0));
         srcTy = if lt.ok { lt.ty } else { clone(destType) };
-        return operandValue(g, cx, f, srcTy, get(args, 0));
+        return operandValue(g, pool, cx, f, srcTy, get(args, 0));
     };
     if op is MirIntrinsic::AddrToInt && n = 1 {
         lt = operandLocalType(f, get(args, 0));
         srcTy = if lt.ok { lt.ty } else { Type::TAddr { inner: Box::new(Type::TInt) } };
-        g1 = operandValue(g, cx, f, srcTy, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, srcTy, get(args, 0));
         v = clone(g1.last);
         return ins(g1, "ai", "ptrtoint ptr ".thenString(&v).concatStr(" to i64"));
     };
     if op is MirIntrinsic::AddrFromInt && n = 1 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         v = clone(g1.last);
         return ins(g1, "ap", "inttoptr i64 ".thenString(&v).concatStr(" to ptr"));
     };
     if op is MirIntrinsic::AddrAlloc && n = 1 {
         if !(destType is Type::TAddr) { return failG(g, String::fromStr("Addr::alloc gives an address")); };
         bytes = bytesIn(cx, Box::unbox((destType as Type::TAddr).inner));
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         x = clone(g1.last);
         return ins(g1, "m", "call ptr @tersus_addr_alloc(i64 ".thenString(&x).concatStr(", i64 ").then(showInt(bytes)).concatStr(")"));
     };
@@ -265,16 +265,16 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, 
         if !e.ok { return failG(g, String::fromStr("Not an address")); };
         bytes = bytesIn(cx, e.ty);
         addrTy = Type::TAddr { inner: Box::new(clone(e.ty)) };
-        g1 = operandValue(g, cx, f, addrTy, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, addrTy, get(args, 0));
         a = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         x = clone(g2.last);
         return ins(g2, "m", "call ptr @tersus_addr_resize(ptr ".thenString(&a).concatStr(", i64 ").then(&x).concatStr(", i64 ").then(showInt(bytes)).concatStr(")"));
     };
     if op is MirIntrinsic::AddrFree && n = 1 {
         lt = operandLocalType(f, get(args, 0));
         srcTy = if lt.ok { lt.ty } else { Type::TAddr { inner: Box::new(Type::TInt) } };
-        g1 = operandValue(g, cx, f, srcTy, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, srcTy, get(args, 0));
         a = clone(g1.last);
         return giving(emit(g1, "call void @tersus_addr_free(ptr ".thenString(&a).concatStr(")")), String::fromStr("0"));
     };
@@ -283,11 +283,11 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, 
         if !e.ok { return failG(g, String::fromStr("Not an address")); };
         bytes = bytesIn(cx, e.ty);
         if bytes = 0 { return giving(g, String::fromStr("0")); };
-        g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
+        g1 = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
         dstP = clone(g1.last);
-        g2 = slotAddress(g1, cx, f, get(args, 2), get(args, 3));
+        g2 = slotAddress(g1, pool, cx, f, get(args, 2), get(args, 3));
         srcP = clone(g2.last);
-        g3 = operandValue(g2, cx, f, Type::TInt, get(args, 4));
+        g3 = operandValue(g2, pool, cx, f, Type::TInt, get(args, 4));
         cnt = clone(g3.last);
         if bytes = 1 {
             return giving(emit(g3, "call void @llvm.memcpy.p0.p0.i64(ptr ".thenString(&dstP).concatStr(", ptr ").then(&srcP).concatStr(", i64 ").then(&cnt).concatStr(", i1 false)")), String::fromStr("0"));
@@ -297,19 +297,19 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, 
         return giving(emit(g4, "call void @llvm.memcpy.p0.p0.i64(ptr ".thenString(&dstP).concatStr(", ptr ").then(&srcP).concatStr(", i64 ").then(&nb).concatStr(", i1 false)")), String::fromStr("0"));
     };
     if (op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::AddrTake) && n = 2 {
-        g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
+        g1 = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
         p = clone(g1.last);
         return loadAt(g1, destType, p);
     };
     if op is MirIntrinsic::AddrGetRef && n = 2 {
-        return slotAddress(g, cx, f, get(args, 0), get(args, 1));
+        return slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
     };
     if op is MirIntrinsic::AddrWrite && n = 3 {
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, String::fromStr("Not an address")); };
-        g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
+        g1 = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
         at = clone(g1.last);
-        g2 = elementValue(g1, cx, f, e.ty, get(args, 2));
+        g2 = elementValue(g1, pool, cx, f, e.ty, get(args, 2));
         value = clone(g2.last);
         bytes = bytesIn(cx, e.ty);
         if isAggregate(e.ty) { return giving(copyWords(g2, at, value, bytes), String::fromStr("0")); };
@@ -319,7 +319,7 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, 
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, String::fromStr("Not an address")); };
             if !ownsIn(cx, e.ty) { return giving(g, String::fromStr("0")); };
-        g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
+        g1 = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
         at = clone(g1.last);
         g2 = descriptor(g1, cx, e.ty);
         return giving(emit(g2, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, e.ty)).concatStr("(ptr ").then(&at).then(dropCallExtraArgs(cx, f, e.ty, operandLocalId(get(args, 0)))).concatStr(")")), String::fromStr("0"));
@@ -328,9 +328,9 @@ fn addressOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, 
         e = addressElement(f, get(args, 0));
         if !e.ok { return failG(g, String::fromStr("Not an address")); };
             if !ownsIn(cx, e.ty) { return giving(g, String::fromStr("0")); };
-        g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
+        g1 = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
         at = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 2));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 2));
         count = clone(g2.last);
         g3 = descriptor(g2, cx, e.ty);
         return giving(emit(g3, "call void ".thenString(dropRangeSymbol(&cx.symbolPrefix, &cx.types, e.ty)).concatStr("(ptr ").then(&at).concatStr(", i64 ").then(&count).then(dropCallExtraArgs(cx, f, e.ty, operandLocalId(get(args, 0)))).concatStr(")")), String::fromStr("0"));
@@ -400,10 +400,10 @@ fn fenceOrdText(k: Int) -> Str<'static> [{ }] [{ }] {
     if k = 3 { return "acq_rel"; };
     return "seq_cst";
 };
-fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
+fn atomicIntrinsicOp(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     n = size(args);
     if op is MirIntrinsic::AtomicLoad32 && n = 2 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         ord = loadOrdText(constIntOr(get(args, 1), 4));
         a = clone(g1.last);
         g2 = ins(g1, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
@@ -413,9 +413,9 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &Li
         return ins(g3, "az", "zext i32 ".thenString(&v32).concatStr(" to i64"));
     };
     if op is MirIntrinsic::AtomicStore32 && n = 3 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         v = clone(g2.last);
         ord = storeOrdText(constIntOr(get(args, 2), 4));
         g3 = ins(g2, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
@@ -425,10 +425,10 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &Li
         return giving(emit(g4, "store atomic i32 ".thenString(&v32).concatStr(", ptr ").then(&p).concatStr(" ").concatStr(&ord).concatStr(", align 4")), String::fromStr("0"));
     };
     if op is MirIntrinsic::AtomicRmw32 && n = 4 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         opName = rmwOpText(constIntOr(get(args, 1), 0));
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 2));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 2));
         v = clone(g2.last);
         ord = rmwOrdText(constIntOr(get(args, 3), 4));
         g3 = ins(g2, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
@@ -440,11 +440,11 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &Li
         return ins(g5, "az", "zext i32 ".thenString(&r32).concatStr(" to i64"));
     };
     if op is MirIntrinsic::AtomicCmpXchg32 && n = 5 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         e = clone(g2.last);
-        g3 = operandValue(g2, cx, f, Type::TInt, get(args, 2));
+        g3 = operandValue(g2, pool, cx, f, Type::TInt, get(args, 2));
         d = clone(g3.last);
         okCode = constIntOr(get(args, 3), 4);
         failCode = constIntOr(get(args, 4), 4);
@@ -463,7 +463,7 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &Li
         return ins(g8, "az", "zext i32 ".thenString(&coVal).concatStr(" to i64"));
     };
     if op is MirIntrinsic::AtomicLoad64 && n = 2 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         ord = loadOrdText(constIntOr(get(args, 1), 4));
         a = clone(g1.last);
         g2 = ins(g1, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
@@ -471,9 +471,9 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &Li
         return ins(g2, "al", "load atomic i64, ptr ".thenString(&p).concatStr(" ").concatStr(&ord).concatStr(", align 8"));
     };
     if op is MirIntrinsic::AtomicStore64 && n = 3 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         v = clone(g2.last);
         ord = storeOrdText(constIntOr(get(args, 2), 4));
         g3 = ins(g2, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
@@ -481,10 +481,10 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &Li
         return giving(emit(g3, "store atomic i64 ".thenString(&v).concatStr(", ptr ").then(&p).concatStr(" ").concatStr(&ord).concatStr(", align 8")), String::fromStr("0"));
     };
     if op is MirIntrinsic::AtomicRmw64 && n = 4 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         opName = rmwOpText(constIntOr(get(args, 1), 0));
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 2));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 2));
         v = clone(g2.last);
         ord = rmwOrdText(constIntOr(get(args, 3), 4));
         g3 = ins(g2, "ap", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
@@ -492,11 +492,11 @@ fn atomicIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &Li
         return ins(g3, "ar", "atomicrmw ".concat(&opName).concatStr(" ptr ").then(&p).concatStr(", i64 ").then(&v).concatStr(" ").concatStr(&ord).concatStr(", align 8"));
     };
     if op is MirIntrinsic::AtomicCmpXchg64 && n = 5 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         e = clone(g2.last);
-        g3 = operandValue(g2, cx, f, Type::TInt, get(args, 2));
+        g3 = operandValue(g2, pool, cx, f, Type::TInt, get(args, 2));
         d = clone(g3.last);
         okCode = constIntOr(get(args, 3), 4);
         failCode = constIntOr(get(args, 4), 4);
@@ -528,13 +528,13 @@ fn convertIntWidth(g: Gen, srcBits: Int, srcSigned: Bool, dstBits: Int, val: &St
     how = if srcSigned { "sext" } else { "zext" };
     return ins(g, "cw", how.concat(" ").then(&srcT).concatStr(" ").then(val).concatStr(" to ").then(&dstT));
 };
-fn intIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
+fn intIntrinsicOp(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     n = size(args);
     if isIntBitCountMir(op) && n = 1 {
         a = get(args, 0);
         lt = operandLocalType(f, a);
         srcTy = if lt.ok { lt.ty } else { Type::TInt };
-        g1 = operandValue(g, cx, f, &srcTy, a);
+        g1 = operandValue(g, pool, cx, f, &srcTy, a);
         x = clone(g1.last);
         skOpt = intKindOf(&srcTy);
         if skOpt is Option::None { return failG(g1, String::fromStr("Bit-count intrinsic on non-integer")); };
@@ -558,7 +558,7 @@ fn intIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrin
     ds = intKindSigned(dk);
     dt = intKindLlvmType(dk);
     if isIntUnaryMir(op) && n = 1 {
-        g1 = operandValue(g, cx, f, destType, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, destType, get(args, 0));
         x = clone(g1.last);
         if op is MirIntrinsic::WrapNeg { return ins(g1, "wn", "sub ".concat(&dt).concatStr(" 0, ").then(&x)); };
         if op is MirIntrinsic::BitNot { return ins(g1, "bn", "xor ".concat(&dt).concatStr(" ").then(&x).concatStr(", -1")); };
@@ -566,9 +566,9 @@ fn intIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrin
         return ins(g1, "bs", "call ".concat(&dt).concatStr(" @llvm.bswap.").concatStr(&dt).concatStr("(").concatStr(&dt).concatStr(" ").then(&x).concatStr(")"));
     };
     if isIntBinOpMir(op) && n = 2 {
-        g1 = operandValue(g, cx, f, destType, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, destType, get(args, 0));
         x = clone(g1.last);
-        g2 = operandValue(g1, cx, f, destType, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, destType, get(args, 1));
         y = clone(g2.last);
         if op is MirIntrinsic::WrapAdd { return ins(g2, "wa", "add ".concat(&dt).concatStr(" ").then(&x).concatStr(", ").then(&y)); };
         if op is MirIntrinsic::WrapSub { return ins(g2, "ws", "sub ".concat(&dt).concatStr(" ").then(&x).concatStr(", ").then(&y)); };
@@ -610,12 +610,12 @@ fn intIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrin
         return ins(g8, "sr", "select i1 ".thenString(&ov).concatStr(", ").concatStr(&dt).concatStr(" ").then(&clamp).concatStr(", ").concatStr(&dt).concatStr(" ").then(&p));
     };
     if (isIntShiftMir(op) || isIntRotateMir(op)) && n = 2 {
-        g1 = operandValue(g, cx, f, destType, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, destType, get(args, 0));
         x = clone(g1.last);
         rhsOp = get(args, 1);
         rlt = operandLocalType(f, rhsOp);
         rhsTy = if rlt.ok { rlt.ty } else { Type::TInt };
-        g2 = operandValue(g1, cx, f, &rhsTy, rhsOp);
+        g2 = operandValue(g1, pool, cx, f, &rhsTy, rhsOp);
         rawY = clone(g2.last);
         rkOpt = intKindOf(&rhsTy);
         rb = if rkOpt is Option::Some { intKindBits((rkOpt as Option::Some).value) } else { 64 };
@@ -635,15 +635,15 @@ fn intIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, destType: &Type, op: MirIntrin
     };
     return failG(g, String::fromStr("Unsupported integer intrinsic arity"));
 };
-fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
+fn machineIntrinsicOp(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     if op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64 || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint {
-        return atomicIntrinsicOp(g, cx, f, op, args);
+        return atomicIntrinsicOp(g, pool, cx, f, op, args);
     };
     n = size(args);
     if (op is MirIntrinsic::BitAnd || op is MirIntrinsic::BitOr || op is MirIntrinsic::BitXor || op is MirIntrinsic::Shl || op is MirIntrinsic::Lshr) && n = 2 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         x = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         y = clone(g2.last);
         instr = "and";
         if op is MirIntrinsic::BitOr { instr = "or"; };
@@ -658,7 +658,7 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &L
         argList = String::new();
         i = 0;
         while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(args); }] shrinks n - i {
-            cur = operandValue(cur, cx, f, Type::TInt, get(args, i));
+            cur = operandValue(cur, pool, cx, f, Type::TInt, get(args, i));
             if i > 0 { argList.pushStrView(", "); };
             argList.pushStrView("i64 ");
             argList.pushStr(&cur.last);
@@ -670,32 +670,32 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &L
         return ins(g, "rt", String::fromStr("ptrtoint ptr @tersus_rt_state to i64"));
     };
     if op is MirIntrinsic::RawLoadInt && n = 1 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         g2 = ins(g1, "rp", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
         p = clone(g2.last);
         return ins(g2, "rv", "load i64, ptr ".thenString(&p));
     };
     if op is MirIntrinsic::RawStoreInt && n = 2 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         v = clone(g2.last);
         g3 = ins(g2, "rp", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
         p = clone(g3.last);
         return giving(emit(g3, "store i64 ".thenString(&v).concatStr(", ptr ").then(&p)), String::fromStr("0"));
     };
     if op is MirIntrinsic::RawLoadByte && n = 1 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
         g2 = ins(g1, "rp", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
         p = clone(g2.last);
         return ins(g2, "rb", "load i8, ptr ".thenString(&p));
     };
     if op is MirIntrinsic::RawStoreByte && n = 2 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         a = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TByte, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TByte, get(args, 1));
         v = clone(g2.last);
         g3 = ins(g2, "rp", "inttoptr i64 ".thenString(&a).concatStr(" to ptr"));
         p = clone(g3.last);
@@ -703,9 +703,9 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &L
     };
     if (op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::FileLoadBytes || op is MirIntrinsic::FileCopyBytes) && n = 2 {
         addrTy = Type::TAddr { inner: Box::new(Type::TByte) };
-        g1 = operandValue(g, cx, f, &addrTy, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, &addrTy, get(args, 0));
         p = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         k = clone(g2.last);
         sym = "@tersus_writeBytes";
         if op is MirIntrinsic::WriteErrorBytes { sym = "@tersus_writeErrorBytes"; }
@@ -715,30 +715,30 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &L
     };
     if op is MirIntrinsic::FileWriteBytes && n = 4 {
         addrTy = Type::TAddr { inner: Box::new(Type::TByte) };
-        g1 = operandValue(g, cx, f, &addrTy, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, &addrTy, get(args, 0));
         pp = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         pl = clone(g2.last);
-        g3 = operandValue(g2, cx, f, &addrTy, get(args, 2));
+        g3 = operandValue(g2, pool, cx, f, &addrTy, get(args, 2));
         dp = clone(g3.last);
-        g4 = operandValue(g3, cx, f, Type::TInt, get(args, 3));
+        g4 = operandValue(g3, pool, cx, f, Type::TInt, get(args, 3));
         dl = clone(g4.last);
         return ins(g4, "fw", "call i64 @tersus_fileWriteBytes(ptr ".thenString(&pp).concatStr(", i64 ").then(&pl).concatStr(", ptr ").then(&dp).concatStr(", i64 ").then(&dl).concatStr(")"));
     };
     if op is MirIntrinsic::ThreadSpawn && n = 3 {
         fnTy = Type::TFn { args: [Type::TInt], ret: Box::new(Type::TInt) };
-        g1 = operandValue(g, cx, f, &fnTy, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, &fnTy, get(args, 0));
         entry = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         arg = clone(g2.last);
-        g3 = operandValue(g2, cx, f, Type::TInt, get(args, 2));
+        g3 = operandValue(g2, pool, cx, f, Type::TInt, get(args, 2));
         mode = clone(g3.last);
         return ins(g3, "th", "call i64 @tersus_thread_spawn(ptr ".thenString(&entry).concatStr(", i64 ").then(&arg).concatStr(", i64 ").then(&mode).concatStr(")"));
     };
     if op is MirIntrinsic::ThreadJoin && n = 2 {
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         handle = clone(g1.last);
-        g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+        g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
         mode = clone(g2.last);
         return ins(g2, "tj", "call i64 @tersus_thread_join(i64 ".thenString(&handle).concatStr(", i64 ").then(&mode).concatStr(")"));
     };
@@ -753,14 +753,14 @@ fn machineIntrinsicOp(g: Gen, cx: &Ctx, f: &Function, op: MirIntrinsic, args: &L
         return giving(g, showInt(layoutIn(cx, e.ty).align));
     };
     if op is MirIntrinsic::RefAddr && n = 1 {
-        g1 = operandPointer(g, cx, f, get(args, 0));
+        g1 = operandPointer(g, pool, cx, f, get(args, 0));
         p = clone(g1.last);
         return ins(g1, "ra", "ptrtoint ptr ".thenString(&p).concatStr(" to i64"));
     };
     if op is MirIntrinsic::BlockRetire { return giving(g, String::fromStr("0")); };
     return failG(g, String::fromStr("Native code does not support this machine intrinsic"));
 };
-fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~ {
+fn rvalue(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~ {
     if rv is Rvalue::PackClosure {
         pack = rv as Rvalue::PackClosure;
         ty = operandLocalType(f, pack.env);
@@ -784,16 +784,16 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         g1 = emit(g1, "store ptr null, ptr ".thenString(&cloneSlotPtr));
         g1 = ins(g1, "capture", "getelementptr ptr, ptr ".thenString(&env).concatStr(", i64 3"));
         payload = clone(g1.last);
-        g1 = operandValue(g1, cx, f, ty.ty, pack.env);
+        g1 = operandValue(g1, pool, cx, f, ty.ty, pack.env);
         v = clone(g1.last);
         if isAggregate(ty.ty) { g1 = copyWords(g1, payload, v, bytes); }
         else { g1 = storeAt(g1, ty.ty, payload, v); };
         return giving(g1, env);
     };
-    if rv is Rvalue::Use { return operandValue(g, cx, f, destType, (rv as Rvalue::Use).o); };
+    if rv is Rvalue::Use { return operandValue(g, pool, cx, f, destType, (rv as Rvalue::Use).o); };
     if rv is Rvalue::Borrow {
         b = rv as Rvalue::Borrow;
-        g1 = placeAddress(g, cx, f, b.root, b.steps);
+        g1 = placeAddress(g, pool, cx, f, b.root, b.steps);
         pt = assignRefType(cx, f, b.root, b.steps);
         if derefAddrElem(cx, &pt).ok && (destType is Type::TRef || destType is Type::TMutRef) {
             wanted = refTargetOf(destType);
@@ -806,7 +806,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
     };
     if rv is Rvalue::Deref {
         o = (rv as Rvalue::Deref).o;
-        g1 = operandPointer(g, cx, f, o);
+        g1 = operandPointer(g, pool, cx, f, o);
         at = clone(g1.last);
         return loadAt(g1, destType, at);
     };
@@ -816,9 +816,9 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         b = (rv as Rvalue::BinaryOp).b;
         operands = [clone(a), clone(b)];
         ty = sharedType(cx, f, operands);
-        g1 = operandValue(g, cx, f, ty, a);
+        g1 = operandValue(g, pool, cx, f, ty, a);
         x = clone(g1.last);
-        g2 = operandValue(g1, cx, f, ty, b);
+        g2 = operandValue(g1, pool, cx, f, ty, b);
         y = clone(g2.last);
         return binary(g2, cx, op, ty, x, y);
     };
@@ -827,7 +827,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         args = (rv as Rvalue::ListOp).args;
         n = size(args);
         if op is MirIntrinsic::AddrNull || op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetRef || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree || op is MirIntrinsic::AddrCopy {
-            return addressOp(g, cx, f, destType, op, args);
+            return addressOp(g, pool, cx, f, destType, op, args);
         };
         if op is MirIntrinsic::UninitEmpty && n = 0 {
             g1 = typeText(g, destType);
@@ -835,15 +835,15 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
             g1.last = z;
             return g1;
         };
-        if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake) && n = 1 { return operandValue(g, cx, f, destType, get(args, 0)); };
+        if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake) && n = 1 { return operandValue(g, pool, cx, f, destType, get(args, 0)); };
         if op is MirIntrinsic::CellIntoInner && n = 1 {
-            g1 = operandPointer(g, cx, f, get(args, 0));
+            g1 = operandPointer(g, pool, cx, f, get(args, 0));
             return loadAt(g1, destType, clone(g1.last));
         };
-        if (op is MirIntrinsic::CellBorrow || op is MirIntrinsic::CellBorrowMut) && n = 1 { return operandPointer(g, cx, f, get(args, 0)); };
+        if (op is MirIntrinsic::CellBorrow || op is MirIntrinsic::CellBorrowMut) && n = 1 { return operandPointer(g, pool, cx, f, get(args, 0)); };
         if op is MirIntrinsic::UninitDiscard && n = 1 { return giving(g, String::fromStr("0")); };
         if (op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32) && n = 1 {
-            g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+            g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
             dk = intKindOf(destType);
             if dk is Option::Some {
                 v = clone(g1.last);
@@ -855,7 +855,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
             a = get(args, 0);
             lt = operandLocalType(f, a);
             srcTy = if lt.ok { lt.ty } else { clone(destType) };
-            g1 = operandValue(g, cx, f, &srcTy, a);
+            g1 = operandValue(g, pool, cx, f, &srcTy, a);
             skOpt = intKindOf(&srcTy);
             dkOpt = intKindOf(destType);
             if skOpt is Option::Some && dkOpt is Option::Some {
@@ -876,18 +876,18 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
             return g1;
         };
         if isIntBinOpMir(op) || isIntShiftMir(op) || isIntUnaryMir(op) || isIntBitCountMir(op) || isIntRotateMir(op) {
-            return intIntrinsicOp(g, cx, f, destType, op, args);
+            return intIntrinsicOp(g, pool, cx, f, destType, op, args);
         };
         if isFloatIntrinsicMir(op) {
-            return floatIntrinsicOp(g, cx, f, destType, op, args);
+            return floatIntrinsicOp(g, pool, cx, f, destType, op, args);
         };
         if syscallArity(op) > 0 || op is MirIntrinsic::RuntimeState || op is MirIntrinsic::RawLoadInt || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawLoadByte || op is MirIntrinsic::RawStoreByte || op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::FileLoadBytes || op is MirIntrinsic::FileCopyBytes || op is MirIntrinsic::FileWriteBytes || op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicLoad64 || op is MirIntrinsic::AtomicStore64 || op is MirIntrinsic::AtomicRmw64 || op is MirIntrinsic::AtomicCmpXchg64 || op is MirIntrinsic::AtomicFence || op is MirIntrinsic::SpinHint || op is MirIntrinsic::ThreadSpawn || op is MirIntrinsic::ThreadJoin || op is MirIntrinsic::SlotSize || op is MirIntrinsic::SlotAlign || op is MirIntrinsic::RefAddr || op is MirIntrinsic::BlockRetire {
-            return machineIntrinsicOp(g, cx, f, op, args);
+            return machineIntrinsicOp(g, pool, cx, f, op, args);
         };
         if op is MirIntrinsic::JoinTask && n = 2 {
-            g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+            g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
             h = clone(g1.last);
-            g2 = operandValue(g1, cx, f, Type::TAddr { inner: Box::new(clone(destType)) }, get(args, 1));
+            g2 = operandValue(g1, pool, cx, f, Type::TAddr { inner: Box::new(clone(destType)) }, get(args, 1));
             s = clone(g2.last);
             g3 = ins(g2, "tj", "call i64 @tersus_thread_join(i64 ".thenString(&h).concatStr(", i64 -1)"));
             g4 = loadAt(g3, destType, s);
@@ -904,7 +904,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
             if op is MirIntrinsic::FromByte {
                 lt = operandLocalType(f, a);
                 srcTy = if lt.ok { lt.ty } else { Type::TByte };
-                g1 = operandValue(g, cx, f, &srcTy, a);
+                g1 = operandValue(g, pool, cx, f, &srcTy, a);
                 skOpt = intKindOf(&srcTy);
                 if skOpt is Option::Some {
                     sk = (skOpt as Option::Some).value;
@@ -917,7 +917,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
                 return g1;
             };
             if op is MirIntrinsic::PathByte || op is MirIntrinsic::StoreByte || op is MirIntrinsic::WriteError || op is MirIntrinsic::WriteByte {
-                g1 = operandValue(g, cx, f, Type::TByte, a);
+                g1 = operandValue(g, pool, cx, f, Type::TByte, a);
                 bv = clone(g1.last);
                 g2 = ins(g1, "bz", "zext i8 ".thenString(&bv).concatStr(" to i64"));
                 x = clone(g2.last);
@@ -935,24 +935,24 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
                 return g3;
             };
             if op is MirIntrinsic::FileByte {
-                g1 = operandValue(g, cx, f, Type::TInt, a);
+                g1 = operandValue(g, pool, cx, f, Type::TInt, a);
                 x = clone(g1.last);
                 return ins(g1, "f", "call i64 @tersus_fileByte(i64 ".thenString(&x).concatStr(")"));
             };
             if op is MirIntrinsic::ToByte {
-                g1 = operandValue(g, cx, f, Type::TInt, a);
+                g1 = operandValue(g, pool, cx, f, Type::TInt, a);
                 v = clone(g1.last);
                 return ins(g1, "tb", "trunc i64 ".thenString(&v).concatStr(" to i8"));
             };
         };
         if op is MirIntrinsic::ArgByte && n = 2 {
-            g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+            g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
             x = clone(g1.last);
-            g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+            g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
             y = clone(g2.last);
             return ins(g2, "a", "call i64 @tersus_argByte(i64 ".thenString(&x).concatStr(", i64 ").then(&y).concatStr(")"));
         };
-        if n > 0 && isArrayOperand(cx, f, get(args, 0)) { return arrayRead(g, cx, f, destType, op, args); };
+        if n > 0 && isArrayOperand(cx, f, get(args, 0)) { return arrayRead(g, pool, cx, f, destType, op, args); };
         return failG(g, String::fromStr("Native code does not support this operation here"));
     };
     if rv is Rvalue::TupleIndex {
@@ -965,7 +965,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         if !(ty0 is Type::TTuple) { return failG(g, String::fromStr("Tuple index on non-tuple")); };
         es = (ty0 as Type::TTuple).elems;
         if idx < 0 || idx >= size(&es) { return failG(g, "Tuple has no part ".thenString(showInt(idx))); };
-        g1 = dataBase(g, cx, f, &ty0, (rv as Rvalue::TupleIndex).o);
+        g1 = dataBase(g, pool, cx, f, &ty0, (rv as Rvalue::TupleIndex).o);
         base = clone(g1.last);
         return loadSlot(g1, get(&es, idx), base, tupleElemOffset(cx, &es, idx));
     };
@@ -979,7 +979,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         if !(ty0 is Type::TTuple) { return failG(g, String::fromStr("Take tuple index on non-tuple")); };
         es = (ty0 as Type::TTuple).elems;
         if idx < 0 || idx >= size(&es) { return failG(g, "Tuple has no part ".thenString(showInt(idx))); };
-        g1 = dataBase(g, cx, f, &ty0, Operand::Copy { local: (rv as Rvalue::TakeTupleIndex).local });
+        g1 = dataBase(g, pool, cx, f, &ty0, Operand::Copy { local: (rv as Rvalue::TakeTupleIndex).local });
         base = clone(g1.last);
         return loadSlot(g1, get(&es, idx), base, tupleElemOffset(cx, &es, idx));
     };
@@ -991,7 +991,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         ctor = &get(cx.ctors, k.i);
         i = fieldIndex(&(*ctor).fields, field);
         if i < 0 || i >= size(&(*ctor).fields) { return failG(k.g, "Variant ".thenString(&name).concatStr(" has no field ").then(&field)); };
-        g1 = dataBase(k.g, cx, f, constructedType(cx, name), (rv as Rvalue::ReadField).o);
+        g1 = dataBase(k.g, pool, cx, f, constructedType(cx, name), (rv as Rvalue::ReadField).o);
         base = clone(g1.last);
         return loadSlot(g1, &(*(&get((*ctor).fields, i))).ty, base, fieldOffset(cx, ctor, i));
     };
@@ -1002,7 +1002,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         ctor = &get(cx.ctors, k.i);
         // (a struct has no tag, and a value of its type is that struct)
         if !(*ctor).tagged { return giving(k.g, String::fromStr("true")); };
-        g1 = dataBase(k.g, cx, f, constructedType(cx, name), (rv as Rvalue::IsVariant).o);
+        g1 = dataBase(k.g, pool, cx, f, constructedType(cx, name), (rv as Rvalue::IsVariant).o);
         base = clone(g1.last);
         g2 = ins(g1, "t", "load i32, ptr ".thenString(&base));
         found = clone(g2.last);
@@ -1017,7 +1017,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
         ctor = &get(cx.ctors, k.i);
         i = fieldIndex(&(*ctor).fields, field);
         if i < 0 || i >= size(&(*ctor).fields) { return failG(k.g, "Variant ".thenString(&name).concatStr(" has no field ").then(&field)); };
-        g1 = dataBase(k.g, cx, f, constructedType(cx, name), Operand::Copy { local: (rv as Rvalue::TakeField).local });
+        g1 = dataBase(k.g, pool, cx, f, constructedType(cx, name), Operand::Copy { local: (rv as Rvalue::TakeField).local });
         base = clone(g1.last);
         return loadSlot(g1, &(*(&get((*ctor).fields, i))).ty, base, fieldOffset(cx, ctor, i));
     };
@@ -1025,7 +1025,7 @@ fn rvalue(g: Gen, cx: &Ctx, f: &Function, destType: &Type, rv: &Rvalue) -> Gen ~
 };
 
 // n copies of a Copy element: one store of zeros when it is a zero, and a bitwise loop otherwise. `count` is the text of the number, known to be `n` when `isKnown`.
-fn fillElements(g: Gen, cx: &Ctx, f: &Function, target: &String, elementTy: &Type, count: &String, isKnown: Bool, n: Int, x: &Operand) -> Gen ~ {
+fn fillElements(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, target: &String, elementTy: &Type, count: &String, isKnown: Bool, n: Int, x: &Operand) -> Gen ~ {
     if needsDropIn(cx, elementTy) {
         return failG(g, String::fromStr("array(n, x) requires a Copy element type; non-Copy elements must use Array::filled(n, x)"));
     };
@@ -1049,7 +1049,7 @@ fn fillElements(g: Gen, cx: &Ctx, f: &Function, target: &String, elementTy: &Typ
         };
         return emit(g1, "call void @llvm.memset.p0.i64(ptr ".thenString(target).concatStr(", i8 0, i64 ").then(&bytes).concatStr(", i1 false)"));
     };
-    g1 = elementValue(g, cx, f, elementTy, x);
+    g1 = elementValue(g, pool, cx, f, elementTy, x);
     value = clone(g1.last);
     g2 = freshLabel(g1, "fill");
     k = clone(g2.last);
@@ -1097,26 +1097,26 @@ fn freeOld(g: Gen, cx: &Ctx, f: &Function, dropsOld: Bool, ty: &Type, dest: Int)
 };
 
 // The address of the element at an index of an array (or of a list of native code, whose address is that of its array), the element being the value that is made
-fn elementOf(g: Gen, cx: &Ctx, f: &Function, ty: &Type, container: &Operand, index: &String) -> Gen ~ {
-    g1 = arrayPtr(g, cx, f, ty, container);
+fn elementOf(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type, container: &Operand, index: &String) -> Gen ~ {
+    g1 = arrayPtr(g, pool, cx, f, ty, container);
     base = clone(g1.last);
     return elementAddress(g1, base, index, bytesIn(cx, ty));
 };
 
 // The statement that gives a value held inline to a local, made where the local is, with no pointer to it. What the local
 // held is dropped by the statements of the MIR before it (the ownership pass), never here. The contracts (an index in range) are assumed.
-fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: &Type, rv: &Rvalue) -> Gen ~ {
+fn assignAggregate(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: &Type, rv: &Rvalue) -> Gen ~ {
     dropsOld = false;
     bytes = bytesIn(cx, ty);
     owns = ownsIn(cx, ty);
     target = slot(dest);
     if rv is Rvalue::Use {
-        g1 = operandAddress(g, cx, f, ty, (rv as Rvalue::Use).o);
+        g1 = operandAddress(g, pool, cx, f, ty, (rv as Rvalue::Use).o);
         src = clone(g1.last);
         return fromPart(g1, cx, f, dropsOld, ty, dest, src);
     };
     if rv is Rvalue::Deref {
-        g1 = operandPointer(g, cx, f, (rv as Rvalue::Deref).o);
+        g1 = operandPointer(g, pool, cx, f, (rv as Rvalue::Deref).o);
         src = clone(g1.last);
         return fromPart(g1, cx, f, dropsOld, ty, dest, src);
     };
@@ -1132,7 +1132,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             return zeroWords(g1, target, bytes);
         };
         if (op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake || op is MirIntrinsic::CellIntoInner) && n = 1 {
-            g1 = operandAddress(g, cx, f, ty, get(args, 0));
+            g1 = operandAddress(g, pool, cx, f, ty, get(args, 0));
             src = clone(g1.last);
             return fromPart(g1, cx, f, dropsOld, ty, dest, src);
         };
@@ -1151,19 +1151,19 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
                 if lt0.ok { elemTy = lt0.ty; hasElem = true; };
             };
             if hasElem && !isAggregate(&elemTy) {
-                g1 = operandValue(g, cx, f, &elemTy, get(args, 0));
+                g1 = operandValue(g, pool, cx, f, &elemTy, get(args, 0));
                 val = clone(g1.last);
                 g2 = freeOld(g1, cx, f, dropsOld, ty, dest);
                 return storeAt(g2, &elemTy, target, val);
             };
             cellTy = if hasElem { elemTy } else { clone(ty) };
-            g1 = operandAddress(g, cx, f, &cellTy, get(args, 0));
+            g1 = operandAddress(g, pool, cx, f, &cellTy, get(args, 0));
             src = clone(g1.last);
             return fromPart(g1, cx, f, dropsOld, ty, dest, src);
         };
         // (the value held inline in a slot of memory, which is read or taken: the slot is empty after, which only the permission says)
         if (op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::AddrTake) && n = 2 {
-            g1 = slotAddress(g, cx, f, get(args, 0), get(args, 1));
+            g1 = slotAddress(g, pool, cx, f, get(args, 0), get(args, 1));
             at = clone(g1.last);
             return fromPart(g1, cx, f, dropsOld, ty, dest, at);
         };
@@ -1200,17 +1200,17 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             return label(g14, flDone);
         };
         if op is MirIntrinsic::NewArray && n = 2 && arr.ok {
-            return fillElements(g, cx, f, target, arr.elem, showInt(arr.length), true, arr.length, get(args, 1));
+            return fillElements(g, pool, cx, f, target, arr.elem, showInt(arr.length), true, arr.length, get(args, 1));
         };
         bhSet = derefAddrElem(cx, ty);
         if op is MirIntrinsic::Set && n = 3 && bhSet.ok {
             ba = sizedArray(&bhSet.ty);
             if !ba.ok { return failG(g, String::fromStr("set requires an element type")); };
-            g1 = operandAddress(g, cx, f, ty, get(args, 0));
+            g1 = operandAddress(g, pool, cx, f, ty, get(args, 0));
             src = clone(g1.last);
-            g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+            g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
             index = clone(g2.last);
-            g3 = elementValue(g2, cx, f, &ba.elem, get(args, 2));
+            g3 = elementValue(g2, pool, cx, f, &ba.elem, get(args, 2));
             value = clone(g3.last);
             g4 = freeOld(g3, cx, f, dropsOld, ty, dest);
             g5 = copyWords(g4, target, src, bytes);
@@ -1221,11 +1221,11 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         };
         if op is MirIntrinsic::Set && n = 3 && arr.ok {
             // (an array that owns something is moved to room of its own first, and what the destination held is freed)
-            g1 = operandAddress(g, cx, f, ty, get(args, 0));
+            g1 = operandAddress(g, pool, cx, f, ty, get(args, 0));
             src = clone(g1.last);
-            g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+            g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
             index = clone(g2.last);
-            g3 = elementValue(g2, cx, f, arr.elem, get(args, 2));
+            g3 = elementValue(g2, pool, cx, f, arr.elem, get(args, 2));
             value = clone(g3.last);
             g4 = freeOld(g3, cx, f, dropsOld, ty, dest);
             g5 = copyWords(g4, target, src, bytes);
@@ -1242,11 +1242,11 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             hArr = derefAddrElem(cx, &arrTy);
             isBoxArr = hArr.ok && sizedArray(&hArr.ty).ok;
             if !aInfo.ok && !isBoxArr { return failG(g, String::fromStr("replace requires a sized or boxed array in native code")); };
-            g1 = operandAddress(g, cx, f, &arrTy, get(args, 0));
+            g1 = operandAddress(g, pool, cx, f, &arrTy, get(args, 0));
             src = clone(g1.last);
-            g2 = operandValue(g1, cx, f, Type::TInt, get(args, 1));
+            g2 = operandValue(g1, pool, cx, f, Type::TInt, get(args, 1));
             index = clone(g2.last);
-            g3 = elementValue(g2, cx, f, &elemTy, get(args, 2));
+            g3 = elementValue(g2, pool, cx, f, &elemTy, get(args, 2));
             value = clone(g3.last);
             g4 = entryTemp(g3, (bytes + 7) / 8);
             room = clone(g4.last);
@@ -1298,12 +1298,12 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g5 = g4;
             if size(sig.params) > 0 {
                 if isAggregate(argTy) {
-                    g5 = operandAddress(g5, cx, f, argTy, get(args, 1));
+                    g5 = operandAddress(g5, pool, cx, f, argTy, get(args, 1));
                     srcAddr = clone(g5.last);
                     nb = bytesIn(cx, argTy);
                     if nb > 0 { g5 = copyWords(g5, payPtr, srcAddr, nb); };
                 } else {
-                    g5 = operandValue(g5, cx, f, argTy, get(args, 1));
+                    g5 = operandValue(g5, pool, cx, f, argTy, get(args, 1));
                     av = clone(g5.last);
                     g5 = storeAt(g5, argTy, payPtr, av);
                 };
@@ -1322,9 +1322,9 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             return emit(g11, "store ptr ".thenString(&slotPtr).concatStr(", ptr ").then(&p1));
         };
         if op is MirIntrinsic::JoinTask && n = 2 {
-            g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+            g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
             h = clone(g1.last);
-            g2 = operandValue(g1, cx, f, Type::TAddr { inner: Box::new(clone(ty)) }, get(args, 1));
+            g2 = operandValue(g1, pool, cx, f, Type::TAddr { inner: Box::new(clone(ty)) }, get(args, 1));
             s = clone(g2.last);
             g3 = ins(g2, "tj", "call i64 @tersus_thread_join(i64 ".thenString(&h).concatStr(", i64 -1)"));
             g4 = freeOld(g3, cx, f, dropsOld, ty, dest);
@@ -1332,14 +1332,14 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             return emit(g5, "call void @tersus_addr_free(ptr ".thenString(&s).concatStr(")"));
         };
         if op is MirIntrinsic::Get && n = 2 {
-            g1 = operandValue(g, cx, f, Type::TInt, get(args, 1));
+            g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 1));
             index = clone(g1.last);
-            g2 = elementOf(g1, cx, f, ty, get(args, 0), index);
+            g2 = elementOf(g1, pool, cx, f, ty, get(args, 0), index);
             p = clone(g2.last);
             return fromPart(g2, cx, f, dropsOld, ty, dest, p);
         };
         if op is MirIntrinsic::First && n = 1 {
-            g1 = elementOf(g, cx, f, ty, get(args, 0), String::fromStr("0"));
+            g1 = elementOf(g, pool, cx, f, ty, get(args, 0), String::fromStr("0"));
             p = clone(g1.last);
             return fromPart(g1, cx, f, dropsOld, ty, dest, p);
         };
@@ -1348,7 +1348,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             length = clone(g1.last);
             g2 = lastIndex(g1, length);
             index = clone(g2.last);
-            g3 = elementOf(g2, cx, f, ty, get(args, 0), index);
+            g3 = elementOf(g2, pool, cx, f, ty, get(args, 0), index);
             p = clone(g3.last);
             return fromPart(g3, cx, f, dropsOld, ty, dest, p);
         };
@@ -1363,7 +1363,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         if !(ty0 is Type::TTuple) { return failG(g, String::fromStr("Tuple index on non-tuple")); };
         es = (ty0 as Type::TTuple).elems;
         if idx < 0 || idx >= size(&es) { return failG(g, "Tuple has no part ".thenString(showInt(idx))); };
-        g1 = dataBase(g, cx, f, &ty0, (rv as Rvalue::TupleIndex).o);
+        g1 = dataBase(g, pool, cx, f, &ty0, (rv as Rvalue::TupleIndex).o);
         base = clone(g1.last);
         g2 = ins(g1, "p", "getelementptr i8, ptr ".thenString(&base).concatStr(", i64 ").then(showInt(tupleElemOffset(cx, &es, idx))));
         p = clone(g2.last);
@@ -1379,7 +1379,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         if !(ty0 is Type::TTuple) { return failG(g, String::fromStr("Take tuple index on non-tuple")); };
         es = (ty0 as Type::TTuple).elems;
         if idx < 0 || idx >= size(&es) { return failG(g, "Tuple has no part ".thenString(showInt(idx))); };
-        g1 = dataBase(g, cx, f, &ty0, Operand::Copy { local: (rv as Rvalue::TakeTupleIndex).local });
+        g1 = dataBase(g, pool, cx, f, &ty0, Operand::Copy { local: (rv as Rvalue::TakeTupleIndex).local });
         base = clone(g1.last);
         g2 = ins(g1, "p", "getelementptr i8, ptr ".thenString(&base).concatStr(", i64 ").then(showInt(tupleElemOffset(cx, &es, idx))));
         p = clone(g2.last);
@@ -1396,7 +1396,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         while i < size(&es) [{ affirm i >= 0; affirm i <= size(es); }] ~ {
             et = get(&es, i);
             valOp = get(values, i);
-            g1 = elementValue(g1, cx, f, et, valOp);
+            g1 = elementValue(g1, pool, cx, f, et, valOp);
             srcVal = clone(g1.last);
             if isAggregate(et) && srcVal = target {
                 fbytes = bytesIn(cx, et);
@@ -1425,7 +1425,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         ctor = &get(cx.ctors, k.i);
         i = fieldIndex(&(*ctor).fields, field);
         if i < 0 { return failG(k.g, "Variant ".thenString(&name).concatStr(" has no field ").then(&field)); };
-        g1 = dataBase(k.g, cx, f, constructedType(cx, name), (rv as Rvalue::ReadField).o);
+        g1 = dataBase(k.g, pool, cx, f, constructedType(cx, name), (rv as Rvalue::ReadField).o);
         base = clone(g1.last);
         g2 = ins(g1, "p", "getelementptr i8, ptr ".thenString(&base).concatStr(", i64 ").then(showInt(fieldOffset(cx, ctor, i))));
         p = clone(g2.last);
@@ -1440,7 +1440,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         ctor = &get(cx.ctors, k.i);
         i = fieldIndex(&(*ctor).fields, field);
         if i < 0 { return failG(k.g, "Variant ".thenString(&name).concatStr(" has no field ").then(&field)); };
-        g1 = dataBase(k.g, cx, f, constructedType(cx, name), Operand::Copy { local: (rv as Rvalue::TakeField).local });
+        g1 = dataBase(k.g, pool, cx, f, constructedType(cx, name), Operand::Copy { local: (rv as Rvalue::TakeField).local });
         base = clone(g1.last);
         g2 = ins(g1, "p", "getelementptr i8, ptr ".thenString(&base).concatStr(", i64 ").then(showInt(fieldOffset(cx, ctor, i))));
         p = clone(g2.last);
@@ -1461,7 +1461,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             j = fieldIndex2(names, &(*field).name);
             if j < 0 || j >= size(values) { return failG(g1, "A field is missing: ".thenString(&name).concatStr(".").then(&(*field).name)); };
             valOp = &get(values, j);
-            g1 = elementValue(g1, cx, f, &(*field).ty, valOp);
+            g1 = elementValue(g1, pool, cx, f, &(*field).ty, valOp);
             srcVal = clone(g1.last);
             if isAggregate(&(*field).ty) && srcVal = target {
                 fbytes = bytesIn(cx, &(*field).ty);
@@ -1500,7 +1500,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
             g2 = freeOld(g1, cx, f, dropsOld, ty, dest);
             return copyWords(g2, target, block, bytes);
         };
-        g1 = operandAddress(g, cx, f, ty, o);
+        g1 = operandAddress(g, pool, cx, f, ty, o);
         src = clone(g1.last);
         g2 = freeOld(g1, cx, f, dropsOld, ty, dest);
         return copyWords(g2, target, src, bytes);
@@ -1515,7 +1515,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         g1 = freeOld(g, cx, f, dropsOld, ty, dest);
         m = String::fromStr("null");
         if count > 0 {
-            g1 = operandAddress(g1, cx, f, Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: count } }, o);
+            g1 = operandAddress(g1, pool, cx, f, Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: count } }, o);
             m = clone(g1.last);
         };
         g6 = emit(g1, "store ptr ".thenString(&m).concatStr(", ptr ").then(&target));
@@ -1537,7 +1537,7 @@ fn assignAggregate(g: Gen, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: 
         m = String::fromStr("null");
         cap = 0;
         if count > 0 {
-            g1 = operandAddress(g1, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
+            g1 = operandAddress(g1, pool, cx, f, Type::TArray { elem: Box::new(clone(element.ty)), size: Size::SConst { n: count } }, o);
             src = clone(g1.last);
             if isPeek {
                 m = src;
@@ -1602,13 +1602,13 @@ fn cloneInto(g: Gen, cx: &Ctx, f: &Function, dest: Int, destType: &Type, o: &Ope
     };
     return cloneValue(g, cx, f, destType, slot(dest), source, dest);
 };
-fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, placeLocal: Int, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
+fn emitListMutation(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type, place: &String, placeLocal: Int, op: MirIntrinsic, args: &List<Operand>) -> Gen ~ {
     if op is MirIntrinsic::SetMut && size(args) = 2 && ty is Type::TArray {
         arr = sizedArray(ty);
         if !arr.ok { return failG(g, String::fromStr("mutable array set requires a sized array")); };
-        g1 = operandValue(g, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
         index = clone(g1.last);
-        g2 = elementValue(g1, cx, f, arr.elem, get(args, 1));
+        g2 = elementValue(g1, pool, cx, f, arr.elem, get(args, 1));
         value = clone(g2.last);
         g3 = dropElement(g2, cx, f, arr.elem, place, index, placeLocal);
         return writeElement(g3, cx, arr.elem, place, index, value);
@@ -1619,28 +1619,28 @@ fn emitListMutation(g: Gen, cx: &Ctx, f: &Function, ty: &Type, place: &String, p
         if !ba.ok { return failG(g, String::fromStr("mutable boxed array set requires an element type")); };
         g0 = ins(g, "p", "load ptr, ptr ".thenString(place));
         base = clone(g0.last);
-        g1 = operandValue(g0, cx, f, Type::TInt, get(args, 0));
+        g1 = operandValue(g0, pool, cx, f, Type::TInt, get(args, 0));
         index = clone(g1.last);
-        g2 = elementValue(g1, cx, f, &ba.elem, get(args, 1));
+        g2 = elementValue(g1, pool, cx, f, &ba.elem, get(args, 1));
         value = clone(g2.last);
         g3 = dropElement(g2, cx, f, &ba.elem, base, index, placeLocal);
         return writeElement(g3, cx, &ba.elem, base, index, value);
     };
     return failG(g, String::fromStr("unsupported mutable operation in native emission"));
 };
-fn emitSwapRef(g: Gen, cx: &Ctx, entry: Bool, f: &Function, dest: Int, ty: &Type, args: &List<Operand>) -> Gen ~ {
+fn emitSwapRef(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, dest: Int, ty: &Type, args: &List<Operand>) -> Gen ~ {
     if size(args) != 2 { return failG(g, String::fromStr("swapRef requires a reference and a replacement value")); };
     r = get(args, 0);
     root = 0 - 1;
     if r is Operand::Copy { root = (r as Operand::Copy).local; }
     else if r is Operand::Move { root = (r as Operand::Move).local; };
     if root < 0 { return failG(g, String::fromStr("swapRef requires a reference local")); };
-    g1 = placeAddress(g, cx, f, root, []);
+    g1 = placeAddress(g, pool, cx, f, root, []);
     if size(g1.error.bytes) > 0 { return g1; };
     place = clone(g1.last);
     if isAggregate(ty) {
         bytes = bytesIn(cx, ty);
-        g2 = operandAddress(g1, cx, f, ty, get(args, 1));
+        g2 = operandAddress(g1, pool, cx, f, ty, get(args, 1));
         newAddr = clone(g2.last);
         g3 = entryTemp(g2, (bytes + 7) / 8);
         tmp = clone(g3.last);
@@ -1650,22 +1650,22 @@ fn emitSwapRef(g: Gen, cx: &Ctx, entry: Bool, f: &Function, dest: Int, ty: &Type
         if entry && dest = 0 { return emit(g6, String::fromStr("store i1 true, ptr %returned")); };
         return g6;
     };
-    g2 = operandValue(g1, cx, f, ty, get(args, 1));
+    g2 = operandValue(g1, pool, cx, f, ty, get(args, 1));
     newVal = clone(g2.last);
     g3 = loadAt(g2, ty, place);
     oldVal = clone(g3.last);
     g4 = storeAt(g3, ty, place, newVal);
     return storeResult(g4, cx, entry, f, dest, oldVal);
 };
-fn emitAssignOrPeek(g: Gen, cx: &Ctx, entry: Bool, f: &Function, dest: Int, rv: &Rvalue, peek: Bool) -> Gen ~ {
+fn emitAssignOrPeek(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, dest: Int, rv: &Rvalue, peek: Bool) -> Gen ~ {
     lt = localTypeOf(f, dest);
     if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(dest))); };
     returned = entry && dest = 0 && !peek;
     // (a dissolve, told apart from Uninit::empty() as mir::ownership::common's dissolvedLocal says: what it takes apart is never read or dropped again)
     if peek && rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::UninitEmpty && size((rv as Rvalue::ListOp).args) = 0 { return g; };
     if peek {
-        if isAggregate(lt.ty) { return assignAggregate(g, cx, f, true, dest, lt.ty, rv); };
-        g1 = rvalue(g, cx, f, lt.ty, rv);
+        if isAggregate(lt.ty) { return assignAggregate(g, pool, cx, f, true, dest, lt.ty, rv); };
+        g1 = rvalue(g, pool, cx, f, lt.ty, rv);
         value = clone(g1.last);
         g2 = typeText(g1, lt.ty);
         t = clone(g2.last);
@@ -1677,18 +1677,18 @@ fn emitAssignOrPeek(g: Gen, cx: &Ctx, entry: Bool, f: &Function, dest: Int, rv: 
         return g1;
     };
     if rv is Rvalue::ListOp && ((rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef || (rv as Rvalue::ListOp).op is MirIntrinsic::CellReplace) {
-        return emitSwapRef(g, cx, entry, f, dest, lt.ty, (rv as Rvalue::ListOp).args);
+        return emitSwapRef(g, pool, cx, entry, f, dest, lt.ty, (rv as Rvalue::ListOp).args);
     };
     if isAggregate(lt.ty) {
-        g1 = assignAggregate(g, cx, f, false, dest, lt.ty, rv);
+        g1 = assignAggregate(g, pool, cx, f, false, dest, lt.ty, rv);
         if returned { return emit(g1, String::fromStr("store i1 true, ptr %returned")); };
         return g1;
     };
-    g1 = rvalue(g, cx, f, lt.ty, rv);
+    g1 = rvalue(g, pool, cx, f, lt.ty, rv);
     value = clone(g1.last);
     return storeResult(g1, cx, entry, f, dest, value);
 };
-fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) -> Gen ~ {
+fn emitStatement(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) -> Gen ~ {
     if st is Statement::Drop {
         l = (st as Statement::Drop).local;
         lt = localTypeOf(f, l);
@@ -1698,38 +1698,38 @@ fn emitStatement(g: Gen, cx: &Ctx, entry: Bool, f: &Function, st: &Statement) ->
     };
     if st is Statement::Peek {
         sp = st as Statement::Peek;
-        return emitAssignOrPeek(g, cx, entry, f, sp.local, &sp.rv, true);
+        return emitAssignOrPeek(g, pool, cx, entry, f, sp.local, &sp.rv, true);
     };
     if st is Statement::Assign {
         sa = st as Statement::Assign;
-        return emitAssignOrPeek(g, cx, entry, f, sa.local, &sa.rv, false);
+        return emitAssignOrPeek(g, pool, cx, entry, f, sa.local, &sa.rv, false);
     };
     if st is Statement::AssignRef {
         root = (st as Statement::AssignRef).local;
         steps = (st as Statement::AssignRef).steps;
         rv2 = (st as Statement::AssignRef).rv;
-        g1 = placeAddress(g, cx, f, root, steps);
+        g1 = placeAddress(g, pool, cx, f, root, steps);
         if size(g1.error.bytes) > 0 { return g1; };
         addr = clone(g1.last);
         ty = assignRefType(cx, f, root, steps);
         if rv2 is Rvalue::ListOp && isListMutationIntrinsic((rv2 as Rvalue::ListOp).op) {
             op = rv2 as Rvalue::ListOp;
-            return emitListMutation(g1, cx, f, &ty, &addr, root, op.op, op.args);
+            return emitListMutation(g1, pool, cx, f, &ty, &addr, root, op.op, op.args);
         };
         if isAggregate(ty) {
             if rv2 is Rvalue::Use {
-                g2 = operandAddress(g1, cx, f, ty, (rv2 as Rvalue::Use).o);
+                g2 = operandAddress(g1, pool, cx, f, ty, (rv2 as Rvalue::Use).o);
                 source = clone(g2.last);
                 return copyWords(g2, addr, source, bytesIn(cx, ty));
             };
             if rv2 is Rvalue::Deref {
-                g2 = operandValue(g1, cx, f, ty, (rv2 as Rvalue::Deref).o);
+                g2 = operandValue(g1, pool, cx, f, ty, (rv2 as Rvalue::Deref).o);
                 source = clone(g2.last);
                 return copyWords(g2, addr, source, bytesIn(cx, ty));
             };
             return failG(g1, String::fromStr("an assignment through a reference of this shape is not made by native code yet"));
         };
-        g2 = rvalue(g1, cx, f, ty, rv2);
+        g2 = rvalue(g1, pool, cx, f, ty, rv2);
         if size(g2.error.bytes) > 0 { return g2; };
         value = clone(g2.last);
         g3 = typeText(g2, ty);

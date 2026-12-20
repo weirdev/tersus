@@ -4,14 +4,40 @@ import data::prof::prof { profIsEnabled, profStart, profEnd };
 import mir::copies::worklist { makeCopiesWithPolicy };
 import mir::full::full { FullProgram, fullAt, printFull };
 import mir::full::tokens { integerAt, textAt, wordIs, quotedAt };
+import mir::full::read { noFull };
 import mir::instances::complete { completeInstances };
-import mir::link::merge { LinkUnit, linkPrograms };
+import mir::link::merge { LinkUnitRef, linkPrograms };
 import mir::reachability::prune { pruneProgramWithRoots };
-fn runFusedUnits(lines: &List<List<Token>>, at: Int, units: &List<LinkUnit>) -> String ~ {
+fn fusedUnitProgram(
+    cache: &HashMap<String, FullProgram>,
+    ephemeral: &List<FullProgram>,
+    u: &LinkUnitRef,
+    fallback: &FullProgram
+) -> &FullProgram from (cache, ephemeral, fallback) ~ {
+    if u.fromCache {
+        if u.slot >= 0 && u.slot < cache.size() {
+            return cache.valueRefAt(u.slot);
+        };
+        idx = cache.lookupIndex(&u.cacheKey);
+        if idx >= 0 { return cache.valueRefAt(idx); };
+        return fallback;
+    };
+    if u.slot >= 0 && u.slot < size(ephemeral) {
+        return ephemeral.getRef(u.slot);
+    };
+    return fallback;
+};
+fn runFusedUnits(
+    lines: &List<List<Token>>,
+    at: Int,
+    cache: &HashMap<String, FullProgram>,
+    ephemeral: &List<FullProgram>,
+    units: &List<LinkUnitRef>
+) -> String ~ {
     if at != size(lines) { return String::fromStr("the linking request has trailing data"); };
     prof = profIsEnabled();
     spMerge = profStart(prof);
-    linked = linkPrograms(units);
+    linked = linkPrograms(cache, ephemeral, units);
     dpMerge = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_merge"), &spMerge);
     if !linked.ok { return linked.message; };
     if size(*lines) < 2 { return String::fromStr("the linking request has no explicit library provenance or recording policy"); };
@@ -23,33 +49,60 @@ fn runFusedUnits(lines: &List<List<Token>>, at: Int, units: &List<LinkUnit>) -> 
         return String::fromStr("the linking request has invalid library provenance or recording policy");
     };
     libCount = (count as Option::Some).value;
+    emptyProg = noFull();
     library = HashSet::new();
-    for i in 0..libCount {
-        for row in &get(units, i).program.bounded { library.insert(clone(row.name)); };
+    for i in 0..libCount [{ affirm libCount <= size(*units); }] {
+        if i < size(*units) {
+            prog = fusedUnitProgram(cache, ephemeral, &get(*units, i), &emptyProg);
+            for bi in 0..size(&(*prog).bounded) {
+                if bi < size(&(*prog).bounded) {
+                    row = &get((*prog).bounded, bi);
+                    library.insert(clone((*row).name));
+                };
+            };
+        };
     };
     recording = wordIs(command, 3, "record");
     if pruneLibs && libCount > 0 && libCount < size(*units) {
         let libTypes: HashSet<String> = HashSet::new();
         for li in 0..libCount [{ affirm libCount <= size(*units); }] {
-            lu = get(units, li);
-            for r in &lu.program.types { libTypes.insert(clone(r.name)); };
+            if li < size(*units) {
+                luProg = fusedUnitProgram(cache, ephemeral, &get(*units, li), &emptyProg);
+                for ti in 0..size(&(*luProg).types) {
+                    if ti < size(&(*luProg).types) {
+                        r = &get((*luProg).types, ti);
+                        libTypes.insert(clone((*r).name));
+                    };
+                };
+            };
         };
         let userFnRoots: HashSet<String> = HashSet::new();
         let userTypeRoots: HashSet<String> = HashSet::new();
         for ui in libCount..size(*units) [{ affirm libCount >= 0; }] {
-            u = get(units, ui);
-            for f in &u.program.functions {
-                if size(&f.header) > 1 {
-                    fnm = textAt(&f.header, 1);
-                    userFnRoots.insert(clone(fnm).concatStr("$contract"));
-                    userFnRoots.insert(fnm);
+            if ui < size(*units) {
+                uProg = fusedUnitProgram(cache, ephemeral, &get(*units, ui), &emptyProg);
+                for fi in 0..size(&(*uProg).functions) {
+                    if fi < size(&(*uProg).functions) {
+                        f = &get((*uProg).functions, fi);
+                        if size(&(*f).header) > 1 {
+                            fnm = textAt(&(*f).header, 1);
+                            userFnRoots.insert(clone(fnm).concatStr("$contract"));
+                            userFnRoots.insert(fnm);
+                        };
+                    };
                 };
-            };
-            for r in &u.program.types {
-                if !HashSet::contains(&libTypes, &r.name) { userTypeRoots.insert(clone(r.name)); };
-            };
-            for r in &u.program.invariants {
-                if !HashSet::contains(&libTypes, &r.name) { userTypeRoots.insert(clone(r.name)); };
+                for ti in 0..size(&(*uProg).types) {
+                    if ti < size(&(*uProg).types) {
+                        r = &get((*uProg).types, ti);
+                        if !HashSet::contains(&libTypes, &(*r).name) { userTypeRoots.insert(clone((*r).name)); };
+                    };
+                };
+                for ii in 0..size(&(*uProg).invariants) {
+                    if ii < size(&(*uProg).invariants) {
+                        r = &get((*uProg).invariants, ii);
+                        if !HashSet::contains(&libTypes, &(*r).name) { userTypeRoots.insert(clone((*r).name)); };
+                    };
+                };
             };
         };
         return fusedLinkReplyPruned(&library, recording, linked.program, &userFnRoots, &userTypeRoots);
