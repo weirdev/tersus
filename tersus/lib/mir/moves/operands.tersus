@@ -1,0 +1,371 @@
+import std::core::types { Option };
+import std::map::map { HashMap };
+import data::codec::codec { Token };
+import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicFromWord };
+import mir::full::tokens { textAt, textStrAt, wordIs, integerAt, operandEnd };
+import mir::encode::analysis { RefStepVal, parseRefSteps, operandLocalAt, operandLocalTok, rvalueOperands };
+import mir::moves::base { Step };
+
+// Role: false = Read, true = Consume
+struct OpRole { pub op: List<Token>, pub consume: Bool };
+impl Clone for OpRole { };
+
+struct AccessItem { pub local: Int, pub steps: List<Step>, pub consume: Bool };
+impl Clone for AccessItem { };
+
+fn canonicalInt(raw: &String) -> Option<String> ~ {
+    n = size(raw.bytes);
+    if n = 0 { return Option::None; };
+    neg = false;
+    start = 0;
+    if toInt(get(raw.bytes, 0)) = 45 {
+        neg = true;
+        start = 1;
+    };
+    if start >= n { return Option::None; };
+    for i in start..n {
+        b = toInt(get(raw.bytes, i));
+        if b < 48 || b > 57 { return Option::None; };
+    };
+    firstNonZero = start;
+    while firstNonZero < n - 1 && toInt(get(raw.bytes, firstNonZero)) = 48 [{ affirm firstNonZero >= start; affirm firstNonZero < n; }] ~ {
+        firstNonZero = firstNonZero + 1;
+    };
+    if firstNonZero < 0 || firstNonZero >= n { return Option::None; };
+    digitsV = raw.sub(firstNonZero, n);
+    if digitsV.same("0") || !neg { return Option::Some { value: digitsV.toString() }; };
+    out = String { bytes: List::withCapacity(digitsV.bytes.len + 1) };
+    d0 = out.pushByte(toByte(45));
+    d1 = out.pushStrView(&digitsV);
+    return Option::Some { value: out };
+};
+fn constIntOf(op: &List<Token>) -> Option<String> ~ {
+    if wordIs(op, 0, "const") && wordIs(op, 1, "int") && size(op) >= 3 && !get(op, 2).quoted {
+        return canonicalInt(&get(op, 2).text);
+    };
+    return Option::None;
+};
+fn refStepOf(rs: &RefStepVal) -> Step ~ {
+    match rs {
+        RefStepVal::RefField { owner: o, field: f } => { return Step::SField { owner: clone(o), field: clone(f) }; },
+        RefStepVal::RefTupleIndex { index: idx } => { return Step::SField { owner: String::fromStr("$tuple"), field: String::fromInt(idx) }; },
+        RefStepVal::RefIndex { op: op } => {
+            ci = constIntOf(op);
+            if ci is Option::Some { return Step::SElem { hasIdx: true, idx: (ci as Option::Some).value }; };
+            return Step::SElem { hasIdx: false, idx: String::new() };
+        },
+    };
+};
+fn refStepConst(consts: &HashMap<Int, String>, rs: &RefStepVal) -> Step ~ {
+    match rs {
+        RefStepVal::RefField { owner: o, field: f } => { return Step::SField { owner: clone(o), field: clone(f) }; },
+        RefStepVal::RefTupleIndex { index: idx } => { return Step::SField { owner: String::fromStr("$tuple"), field: String::fromInt(idx) }; },
+        RefStepVal::RefIndex { op: op } => {
+            ci = constIntOf(op);
+            if ci is Option::Some { return Step::SElem { hasIdx: true, idx: (ci as Option::Some).value }; };
+            ol = operandLocalTok(op);
+            if (ol is Option::Some) && consts.contains((ol as Option::Some).value) {
+                return Step::SElem { hasIdx: true, idx: clone(*consts.lookupRef((ol as Option::Some).value)) };
+            };
+            return Step::SElem { hasIdx: false, idx: String::new() };
+        },
+    };
+};
+fn mapRefSteps(steps: &List<RefStepVal>) -> List<Step> ~ {
+    out = [];
+    for s in steps { out.push(refStepOf(s)); };
+    return out;
+};
+fn mapRefStepsConst(consts: &HashMap<Int, String>, steps: &List<RefStepVal>) -> List<Step> ~ {
+    out = [];
+    for s in steps { out.push(refStepConst(consts, s)); };
+    return out;
+};
+
+fn isConsumeTag<'a>(tag: &Str<'a>) -> Bool ~ {
+    if tag.same("use") { return true; };
+    if tag.same("packclosure") { return true; };
+    if tag.same("asvariant") { return true; };
+    if tag.same("maketuple") { return true; };
+    if tag.same("makedata") { return true; };
+    return false;
+};
+fn isReadTag<'a>(tag: &Str<'a>) -> Bool ~ {
+    if tag.same("binary") { return true; };
+    if tag.same("readfield") { return true; };
+    if tag.same("tupleindex") { return true; };
+    if tag.same("isvariant") { return true; };
+    if tag.same("clone") { return true; };
+    if tag.same("deref") { return true; };
+    return false;
+};
+
+fn isProjection(line: &List<Token>, rvPos: Int) -> Bool ~ {
+    tag = textStrAt(line, rvPos);
+    if tag.same("readfield") || tag.same("tupleindex") || tag.same("deref") { return true; };
+    if tag.same("listop") {
+        opWord = textAt(line, rvPos + 1);
+        opOpt = mirIntrinsicFromWord(&opWord);
+        if opOpt is Option::Some {
+            op = (opOpt as Option::Some).value;
+            return op is MirIntrinsic::First || op is MirIntrinsic::Last || op is MirIntrinsic::Get || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::UninitGet;
+        };
+        return false;
+    };
+    return false;
+};
+fn listOpRoles(op: MirIntrinsic, ops: &List<List<Token>>) -> List<OpRole> ~ {
+    n = size(ops);
+    if op is MirIntrinsic::SetMut && n = 2 {
+        return [OpRole { op: clone(get(ops, 0)), consume: false }, OpRole { op: clone(get(ops, 1)), consume: true }];
+    };
+    if (op is MirIntrinsic::FromList || op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitTake || op is MirIntrinsic::UninitDiscard) && n = 1 {
+        return [OpRole { op: clone(get(ops, 0)), consume: true }];
+    };
+    if (op is MirIntrinsic::StaticList || op is MirIntrinsic::StaticBytes) && n = 1 {
+        return [OpRole { op: clone(get(ops, 0)), consume: false }];
+    };
+    if (op is MirIntrinsic::Set || op is MirIntrinsic::Replace) && n = 3 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: true },
+            OpRole { op: clone(get(ops, 1)), consume: false },
+            OpRole { op: clone(get(ops, 2)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::SwapRef && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::SpawnTask && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::AddrWrite && n >= 3 {
+        out = [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: false },
+            OpRole { op: clone(get(ops, 2)), consume: true }
+        ];
+        for i in 3..n { out.push(OpRole { op: clone(get(ops, i)), consume: true }); };
+        return out;
+    };
+    if (op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::FileCopyBytes) && n = 3 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: false },
+            OpRole { op: clone(get(ops, 2)), consume: true }
+        ];
+    };
+    if (op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrFillRaw) && n = 4 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: false },
+            OpRole { op: clone(get(ops, 2)), consume: false },
+            OpRole { op: clone(get(ops, 3)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::AddrFree && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if (op is MirIntrinsic::BlockTaken || op is MirIntrinsic::BlockResized || op is MirIntrinsic::BlockSplitHi || op is MirIntrinsic::BlockShareHi || op is MirIntrinsic::BlockCast || op is MirIntrinsic::BlockRetire) && n >= 1 {
+        out = [OpRole { op: clone(get(ops, 0)), consume: true }];
+        for i in 1..n { out.push(OpRole { op: clone(get(ops, i)), consume: false }); };
+        return out;
+    };
+    if op is MirIntrinsic::BlockJoin || op is MirIntrinsic::BlockUnshare || op is MirIntrinsic::BlockDiscardEmpty {
+        out = [];
+        for o in ops { out.push(OpRole { op: clone(o), consume: true }); };
+        return out;
+    };
+    if (op is MirIntrinsic::AtomicGhostDeposit || op is MirIntrinsic::AtomicGhostSwap) && n >= 1 {
+        out = [OpRole { op: clone(get(ops, 0)), consume: true }];
+        for i in 1..n { out.push(OpRole { op: clone(get(ops, i)), consume: false }); };
+        return out;
+    };
+    if op is MirIntrinsic::CellNew && n = 1 {
+        return [OpRole { op: clone(get(ops, 0)), consume: false }];
+    };
+    if op is MirIntrinsic::CellPermNew && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::CellReplace && n = 3 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: false },
+            OpRole { op: clone(get(ops, 2)), consume: false }
+        ];
+    };
+    if op is MirIntrinsic::CellReplace && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: false },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if op is MirIntrinsic::CellPermReplaced && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: true },
+            OpRole { op: clone(get(ops, 1)), consume: true }
+        ];
+    };
+    if (op is MirIntrinsic::CellPermShareHi || op is MirIntrinsic::CellPermDisjoint || op is MirIntrinsic::BlockDisjoint) && n = 2 {
+        return [
+            OpRole { op: clone(get(ops, 0)), consume: true },
+            OpRole { op: clone(get(ops, 1)), consume: false }
+        ];
+    };
+    if (op is MirIntrinsic::CellIntoInner || op is MirIntrinsic::CellPermUnshare || op is MirIntrinsic::CellPermDiscardEmpty) && n >= 1 {
+        out = [];
+        for o in ops { out.push(OpRole { op: clone(o), consume: true }); };
+        return out;
+    };
+    out = [];
+    for o in ops { out.push(OpRole { op: clone(o), consume: false }); };
+    return out;
+};
+fn rvalueRoles(line: &List<Token>, rvPos: Int) -> List<OpRole> ~ {
+    tag = textStrAt(line, rvPos);
+    ops = rvalueOperands(line, rvPos);
+    if isConsumeTag(&tag) {
+        out = [];
+        for o in &ops { out.push(OpRole { op: clone(o), consume: true }); };
+        return out;
+    };
+    if isReadTag(&tag) {
+        out = [];
+        for o in &ops { out.push(OpRole { op: clone(o), consume: false }); };
+        return out;
+    };
+    if tag.same("takefield") || tag.same("taketupleindex") {
+        l = integerAt(line, rvPos + 1).unwrapOr(0);
+        return [OpRole { op: [Token { quoted: false, text: String::fromStr("copy") }, Token { quoted: false, text: String::fromInt(l) }], consume: false }];
+    };
+    if tag.same("borrow") || tag.same("borrowmut") {
+        root = integerAt(line, rvPos + 1).unwrapOr(0);
+        out = [OpRole { op: [Token { quoted: false, text: String::fromStr("copy") }, Token { quoted: false, text: String::fromInt(root) }], consume: false }];
+        for o in &ops { out.push(OpRole { op: clone(o), consume: false }); };
+        return out;
+    };
+    if tag.same("listop") {
+        opWord = textAt(line, rvPos + 1);
+        opOpt = mirIntrinsicFromWord(&opWord);
+        if opOpt is Option::Some { return listOpRoles((opOpt as Option::Some).value, &ops); };
+        out = [];
+        for o in &ops { out.push(OpRole { op: clone(o), consume: false }); };
+        return out;
+    };
+    return [];
+};
+fn rvalueAccesses(line: &List<Token>, rvPos: Int) -> List<AccessItem> ~ {
+    tag = textStrAt(line, rvPos);
+    if tag.same("borrow") || tag.same("borrowmut") {
+        root = integerAt(line, rvPos + 1).unwrapOr(0);
+        pr = parseRefSteps(line, rvPos + 2);
+        out = [AccessItem { local: root, steps: mapRefSteps(&pr.steps), consume: false }];
+        for s in &pr.steps {
+            if s is RefStepVal::RefIndex {
+                ri = s as RefStepVal::RefIndex;
+                ol = operandLocalTok(&ri.op);
+                if (ol is Option::Some) { out.push(AccessItem { local: (ol as Option::Some).value, steps: [], consume: false }); };
+            };
+        };
+        return out;
+    };
+    if tag.same("deref") || tag.same("asvariant") {
+        ol = operandLocalAt(line, rvPos + 1);
+        if (ol is Option::Some) { return [AccessItem { local: (ol as Option::Some).value, steps: [], consume: false }]; };
+        return [];
+    };
+    if tag.same("readfield") {
+        oe = operandEnd(line, rvPos + 1);
+        ol = operandLocalAt(line, rvPos + 1);
+        if (ol is Option::Some) {
+            return [AccessItem { local: (ol as Option::Some).value, steps: [Step::SField { owner: textAt(line, oe), field: textAt(line, oe + 1) }], consume: false }];
+        };
+        return [];
+    };
+    if tag.same("tupleindex") {
+        oe = operandEnd(line, rvPos + 1);
+        ol = operandLocalAt(line, rvPos + 1);
+        if (ol is Option::Some) {
+            return [AccessItem { local: (ol as Option::Some).value, steps: [Step::SField { owner: String::fromStr("$tuple"), field: textAt(line, oe) }], consume: false }];
+        };
+        return [];
+    };
+    if tag.same("isvariant") {
+        ol = operandLocalAt(line, rvPos + 1);
+        if (ol is Option::Some) { return [AccessItem { local: (ol as Option::Some).value, steps: [Step::STag], consume: false }]; };
+        return [];
+    };
+    if tag.same("listop") {
+        op = textStrAt(line, rvPos + 1);
+        ops = rvalueOperands(line, rvPos);
+        if op.same("newArray") && size(&ops) = 2 {
+            out = [];
+            l0 = operandLocalTok(get(&ops, 0));
+            if (l0 is Option::Some) { out.push(AccessItem { local: (l0 as Option::Some).value, steps: [], consume: false }); };
+            l1 = operandLocalTok(get(&ops, 1));
+            if (l1 is Option::Some) { out.push(AccessItem { local: (l1 as Option::Some).value, steps: [], consume: true }); };
+            return out;
+        };
+    };
+    out = [];
+    for r in rvalueRoles(line, rvPos) {
+        ol = operandLocalTok(&r.op);
+        if (ol is Option::Some) { out.push(AccessItem { local: (ol as Option::Some).value, steps: [], consume: r.consume }); };
+    };
+    return out;
+};
+fn rvalueUseLocals(line: &List<Token>, rvPos: Int) -> List<Int> ~ {
+    out = [];
+    for a in rvalueAccesses(line, rvPos) { out.push(a.local); };
+    if wordIs(line, rvPos, "borrow") || wordIs(line, rvPos, "borrowmut") {
+        out.push(integerAt(line, rvPos + 1).unwrapOr(0));
+    };
+    return out;
+};
+
+fn sourceLocalOf(line: &List<Token>, rvPos: Int) -> Option<Int> ~ {
+    tag = textStrAt(line, rvPos);
+    if tag.same("deref") || tag.same("readfield") || tag.same("tupleindex") { return operandLocalAt(line, rvPos + 1); };
+    if tag.same("listop") {
+        op = textStrAt(line, rvPos + 1);
+        ops = rvalueOperands(line, rvPos);
+        if size(&ops) = 0 { return Option::None; };
+        if op.same("addrGet") || op.same("addrGetAt") { return operandLocalTok(last(&ops)); };
+        return operandLocalTok(get(&ops, 0));
+    };
+    return Option::None;
+};
+fn stepOfRvalue(consts: &HashMap<Int, String>, line: &List<Token>, rvPos: Int) -> Step ~ {
+    tag = textStrAt(line, rvPos);
+    if tag.same("deref") { return Step::SDeref; };
+    if tag.same("readfield") {
+        oe = operandEnd(line, rvPos + 1);
+        return Step::SField { owner: textAt(line, oe), field: textAt(line, oe + 1) };
+    };
+    if tag.same("tupleindex") {
+        oe = operandEnd(line, rvPos + 1);
+        return Step::SField { owner: String::fromStr("$tuple"), field: textAt(line, oe) };
+    };
+    if tag.same("listop") {
+        op = textStrAt(line, rvPos + 1);
+        if op.same("addrGet") || op.same("addrGetAt") || op.same("uninitGet") { return Step::SSlot; };
+        if op.same("get") {
+            ops = rvalueOperands(line, rvPos);
+            if size(&ops) = 2 {
+                return refStepConst(consts, RefStepVal::RefIndex { op: clone(get(&ops, 1)) });
+            };
+        };
+    };
+    return Step::SElem { hasIdx: false, idx: String::new() };
+};
