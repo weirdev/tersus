@@ -8,17 +8,16 @@ The measurements and slices below describe the original emitter rewrite.
 ## Current source layout
 
 The LLVM emitter is now the Tersus module `mir::emit`, not `LlvmEmit.hs`.
-`lib/mir/emit/emit.tersus` keeps program assembly and stdin/mode/error handling.
-Its declaration-only sibling files separate model/layout/context (`types`),
-generation state and operands (`values`), rvalues/statements (`operations`),
-calls/control/function ABI (`functions`), and generated drop/clone/print functions
-(`helpers`). Every file imports the declarations it uses.
+`lib/mir/emit/emit.tersus` owns the direct and one-shot E0 exports, stdin, mode
+and error handling, and pass dispatch. It calls `assembly.tersus` to assemble LLVM
+IR. The other declaration-only siblings separate model/layout/context (`types`),
+generation state and operands (`values`), rvalues/statements (`operations`), float
+operations (`floats`), calls/control/function ABI (`functions`), and generated
+drop and print functions (`helpers`).
 
-File dependencies are `emit -> functions/helpers/types/values`,
-`functions -> operations/values/types`, `operations -> values/types`,
-and `values/helpers -> types`. This graph has no cross-file call cycle;
-self-recursive routines stay with their helpers. All files remain one build unit
-so emitter names stay bare and the single foreign `String.then` stays module-local.
+The entry imports `assembly`, whose construction helpers depend on `functions`,
+`helpers`, `types`, and `values`. Lower-level emitter helpers do not import the
+entry or program assembly. The single foreign `String.then` stays module-local.
 The codec, reader and phase-neutral support remain separate ordinary dependencies.
 The emitter imports the ownership dispatcher in `lib/mir/ownership/`.
 MIR v1 input still produces LLVM IR; `pass expand` or `pass ownership` followed

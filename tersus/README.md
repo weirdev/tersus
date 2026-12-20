@@ -180,15 +180,14 @@ owns Type/Size and the reader owns the MIR records. Each tool retains its
 full layout rules. The eraser writes its output with the shared MIR writer
 (`printProgramAsRead`, see MIR.md).
 
-The emitter is one six-file `mir::emit` module: `types.tersus` owns its model,
-layouts, names and context; `values.tersus` owns generation state and operands;
-`operations.tersus` lowers rvalues and statements; `functions.tersus` emits calls,
-control flow and function frames; `helpers.tersus` generates drop/clone/print
-functions. `emit.tersus` assembles the output and is the only executable file.
-Files import the declarations they use explicitly. Keeping one build unit retains
-bare emitter identities and the single module-local foreign `String.then` method.
-`PreludeSource.mirPackageFiles` embeds all six files; cache keys include their paths
-and contents. The CLI entry, MIR protocol and runtime ABI are unchanged.
+The emitter is one `mir::emit` module: `types.tersus` owns its model, layouts,
+names and context; `values.tersus` owns generation state and operands;
+`operations.tersus` lowers rvalues and statements; `floats.tersus` lowers float
+operations; `functions.tersus` emits calls, control flow and function frames;
+`helpers.tersus` generates drop and print functions. `assembly.tersus` assembles
+LLVM IR from MIR. `emit.tersus` owns the direct and one-shot E0 exports, request
+parsing, pass dispatch, and standalone and worker I/O. The CLI entry, MIR
+protocol and runtime ABI are unchanged.
 
 ## Linking host
 
@@ -325,7 +324,7 @@ The CLI in `app/Main.hs` drives these paths over a source file (logic in `src/Cl
 - `stack run -- mir <file>` validates the program, and only if that succeeds prints its MIR.
 - `stack run -- owned <file>` validates the program, and only if that succeeds prints the MIR that native code is made from, with the moves, copies and frees (the ownership pass, `lib/mir/ownership/`).
 - `stack run -- mir --data <file>` prints that MIR as data, in the line-oriented format of `MirData` that a program can read (what the emitter in Tersus of step 31 is given, see `STEP31.md` and MIR.md, The MIR as data); `lib/mir/mir_reader/mir_reader.tersus` reads it from the standard input into the types of the MIR, written in Tersus, and writes it again (`tersus mir --data p.tersus | tersus run lib/mir/mir_reader/mir_reader.tersus`); `stack run -- mir --ghost-data <file>` prints the MIR before its ghosts are erased instead (version 2 of the data), which `lib/mir/mir_erase/mir_erase.tersus` erases and writes as version 1, and `lib/mir/emit/emit.tersus` is the lowering to LLVM IR written in Tersus, which writes all of the IR of a program (`tersus mir --data p.tersus | tersus run lib/mir/emit/emit.tersus`; the arguments `outline` and `bodies` write the parts it was written in).
-- `./tersus llvm <file>` validates the program, and only if that succeeds prints its LLVM IR; `./tersus build <file> -o <output>` compiles that IR with the freestanding runtime (`runtime.ll`, pinned by `bootstrap/runtime.sha256`) and `clang`. Native code handles every type of the language. The IR is written by the emitter in Tersus, `lib/mir/emit/emit.tersus` (step 31, `STEP31.md`), which is compiled alongside the compiler CLI and frontend into the single unified `tersus.ll` seed pinned by `bootstrap/tersus.sha256` (provided via `$TERSUS_SEED_FILE` or local `bootstrap/tersus.ll`, alongside `$TERSUS_RUNTIME_SEED_FILE` / `bootstrap/runtime.ll`, and cold-built by `sh bootstrap/build.sh ./tersus`). Compiled runtime objects and validation verdicts are cached under `$TERSUS_CACHE_DIR` (or `~/.cache/tersus`).
+- `./tersus llvm <file>` validates the program, and only if that succeeds prints its LLVM IR; `./tersus build <file> -o <output>` compiles that IR with the freestanding runtime (`runtime.ll`, pinned by `bootstrap/runtime.sha256`) and `clang`. Native code handles every type of the language. The IR is assembled in `lib/mir/emit/assembly.tersus` (see `STEP31.md`). The emitter entry, `lib/mir/emit/emit.tersus`, is compiled alongside the compiler CLI and frontend into the single unified `tersus.ll` seed pinned by `bootstrap/tersus.sha256` (provided via `$TERSUS_SEED_FILE` or local `bootstrap/tersus.ll`, alongside `$TERSUS_RUNTIME_SEED_FILE` / `bootstrap/runtime.ll`, and cold-built by `sh bootstrap/build.sh ./tersus`). Compiled runtime objects and validation verdicts are cached under `$TERSUS_CACHE_DIR` (or `~/.cache/tersus`).
 - `stack run -- assumptions <file>` prints what the program takes on trust, which the validator does not prove: each `assume e;`, `Block::assumeRaw(p, n)`, `Block::assumeShared(p, n)` and `axiom`, with its line (`Pipeline.assumptionsOf`), or `No assumptions`.
 - Use `-` as the file to read the program from standard input.
 - Errors go to standard error, prefixed with `Parse error:`, `Validation failed:`, `Lowering failed:` (a bug: a program that type checks always lowers) or `Evaluation failed:`. The exit code is 1 for a failed program and 2 for bad command-line usage.
