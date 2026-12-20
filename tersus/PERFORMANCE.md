@@ -42,7 +42,7 @@ Every parallel pass must preserve these invariants:
 - Size classes `1..39` (`<= 64 KiB`) use per-thread TLS caches when multi-threaded (`mt-alloc-cache`, batch refill/drain `4..128x`: `128` for classes `1..24`, `64` for `25..32`, `16` for `33..36`, `8` for `37..38`, `4` for `39`); size classes `40..43` (`128 KiB..1 MiB`) use global pools (`rtState` words `58..61`).
 - Under `TERSUS_ALLOC_STATS=1`, TLS fast paths record `allocCalls`, `allocBytes`, and `freeCalls` in per-thread cache page header slots (`cache + 24/+32/+40`, relaxed atomic stores — zero `LOCK XADD` cache-line contention), flushing to global counters under `slotAllocLock()` on `allocThreadExit` and summing atomically under `slotAllocLock()` in `rtAllocStatsTotal`.
 - Allocations `> 1 MiB` bypass pools and hit raw `mmap`/`munmap` (reported as `large=<count>/<bytes>` under `TERSUS_ALLOC_STATS=1`). Avoid repeatedly allocating and freeing `> 1 MiB` scratch buffers in hot loops.
-- Keep single-threaded lock-skip (`rtLoadWord(slotThreadsStarted()) != 0`) and disabled-stats fast paths (`rtLoadWord(slotAllocStatsEnabled()) != 0`) on hot allocation paths.
+- Keep active-thread lock-skip (`rtHasActiveThreads()`), cache-line-isolated `slotAllocLock()` (word `1832`) / `slotActiveThreads()` (word `1824`), batched per-slab `refillThreadBin`, and disabled-stats fast paths (`rtLoadWord(slotAllocStatsEnabled()) != 0`) on hot allocation paths.
 - Persistent `F0` worker caches (`std.fileDecls` in `lib/elaborate/units.tersus`) must only be reused when `eligible && (hit || loaded.ok)` so ineligible (`<std>` entry) or failed-load requests never see stale declarations.
 
 ## 5. Move-Checker & Dataflow Discipline (`lib/mir/moves/`)
