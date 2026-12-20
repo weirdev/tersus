@@ -1,11 +1,10 @@
 import std::core::types { Option };
-import std::core::types { Option };
-import std::sys::console { rtFlushStdout };
-import std::sys::linux { nrFork, sysClose, sysExit };
+import std::core::storage { listPopValue };
+import std::sync::parallel { parallel };
 import data::codec::codec { Token, isWord };
-import data::prof::prof { profIsEnabled, profMonotonicMs, profStart, profEnd };
+import data::prof::prof { profIsEnabled, profStart, profEnd };
 import mir::reader::reader { Program, Function, programAt };
-import mir::writer::writer { printProgram, printFunction, parCreateMemfd, parReadFd, parWaitPid, lptFnOrder, parseParallelFunctions };
+import mir::writer::writer { printProgram, lptFnOrder };
 import mir::opt::common { OptIndex, buildOptIndex };
 import mir::opt::cfg { simplifyFunctionCfg };
 import mir::opt::earlydrop { earlyDropFunction };
@@ -30,6 +29,35 @@ fn optimizeFunction(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
     f7 = elideReadOnlyLiterals(p, ix, f6);
     return simplifyFunctionCfg(p, ix, f7);
 };
+struct OptSlot { pub idx: Int, pub func: Function };
+
+fn optimizeStripe(p: &Program, ix: &OptIndex, order: &List<Int>, workers: Int, w: Int) -> List<OptSlot> [{ affirm workers > 0; }] [{ }] ~ {
+    nFns = size(&p.functions);
+    let out: List<OptSlot> = [];
+    for pos in 0..nFns {
+        if (pos % workers) = w && pos < size(order) {
+            fi = get(order, pos);
+            if fi >= 0 && fi < nFns {
+                optF = optimizeFunction(p, ix, clone(*(&get(p.functions, fi))));
+                out.push(OptSlot { idx: fi, func: optF });
+            };
+        };
+    };
+    return out;
+};
+
+fn scatterOptSlots(items: List<OptSlot>, outFns: &mut List<Function>) -> Int ~ {
+    xs = items;
+    while size(&xs) > 0 [{ affirm size(xs) >= 0; }] shrinks size(xs) {
+        (xs2, it) = listPopValue(xs);
+        xs = xs2;
+        if it.idx >= 0 && it.idx < size(outFns) {
+            outFns.set(it.idx, it.func);
+        };
+    };
+    return 0;
+};
+
 fn optimizeProgram(p: Program) -> Program ~ {
     prof = profIsEnabled();
     spIdx = profStart(prof);
@@ -44,99 +72,27 @@ fn optimizeProgram(p: Program) -> Program ~ {
     spFns = profStart(prof);
     entry = optimizeFunction(&p2, &ix, clone(p2.entry));
     nFns = size(&p2.functions);
-    functions = [];
-    usedPar = false;
+    let functions: List<Function> = [];
     if nFns >= 64 {
-        workers = 4;
         order = lptFnOrder(&p2.functions);
-        let wFds: List<Int> = [];
-        let pids: List<Int> = [];
-        setupFailed = false;
-        for w in 0..workers {
-            fd = parCreateMemfd();
-            if fd < 0 { setupFailed = true; };
-            wFds.push(fd);
-        };
-        dFlP = rtFlushStdout();
-        for w in 0..workers {
-            if !setupFailed && w < size(&wFds) {
-                wFd = get(&wFds, w);
-                pid = intrinsic::syscall0(nrFork());
-                if pid = 0 {
-                    dDup = intrinsic::syscall2(33, wFd, 1);
-                    if dDup < 0 { dX2 = sysExit(2); };
-                    for ow in 0..size(&wFds) {
-                        ofd = get(&wFds, ow);
-                        if ofd >= 0 { dCl = sysClose(ofd); };
-                    };
-                    for pos in 0..nFns {
-                        if (pos % workers) = w && pos < size(&order) {
-                            fi = get(&order, pos);
-                            if fi >= 0 && fi < nFns {
-                                optF = optimizeFunction(&p2, &ix, clone(*(&get(p2.functions, fi))));
-                                fiStr = String::fromInt(fi);
-                                dS0 = "slot ".concatString(&fiStr).concatStr("\n").print();
-                                dS1 = printFunction("function", &optF, false);
-                            };
-                        };
-                    };
-                    dFlC = rtFlushStdout();
-                    dX0 = sysExit(0);
-                } else if pid > 0 {
-                    pids.push(pid);
-                } else {
-                    setupFailed = true;
-                };
-            };
-        };
-        allOk = !setupFailed;
-        for pid in &pids {
-            if parWaitPid(pid) != 0 { allOk = false; };
-        };
-        let outFns: List<Function> = [];
-        let outHas: List<Bool> = [];
-        for fi in 0..nFns {
-            outFns.push(clone(entry));
-            outHas.push(false);
-        };
-        for w in 0..size(&wFds) {
-            wFd = get(&wFds, w);
-            if wFd >= 0 {
-                if allOk {
-                    rd = parReadFd(wFd);
-                    if rd is Option::None {
-                        allOk = false;
-                    } else {
-                        raw = (rd as Option::Some).value;
-                        if !parseParallelFunctions(&raw, false, &p2.defs, &mut outFns, &mut outHas) { allOk = false; };
-                    };
-                };
-                dCl = sysClose(wFd);
-            };
-        };
-        if allOk {
-            for fi in 0..size(&outHas) {
-                if !get(&outHas, fi) { allOk = false; };
-            };
-        };
-        if allOk {
-            functions = outFns;
-            usedPar = true;
-        };
-    };
-    if !usedPar {
+        (s0, s1, s2, s3) = parallel(
+            fn(self) -> List<OptSlot> ~ => optimizeStripe(&p2, &ix, &order, 4, 0),
+            fn(self) -> List<OptSlot> ~ => optimizeStripe(&p2, &ix, &order, 4, 1),
+            fn(self) -> List<OptSlot> ~ => optimizeStripe(&p2, &ix, &order, 4, 2),
+            fn(self) -> List<OptSlot> ~ => optimizeStripe(&p2, &ix, &order, 4, 3)
+        );
+        for fi in 0..nFns { functions.push(clone(entry)); };
+        d0 = scatterOptSlots(s0, &mut functions);
+        d1 = scatterOptSlots(s1, &mut functions);
+        d2 = scatterOptSlots(s2, &mut functions);
+        d3 = scatterOptSlots(s3, &mut functions);
+    } else {
         for fi in 0..nFns {
             functions.push(optimizeFunction(&p2, &ix, clone(*(&get(p2.functions, fi)))));
         };
     };
     p3 = Program { functions: functions, entry: entry, ..p2 };
-    if usedPar && spFns.active && spFns.withAlloc {
-        dtFns = profMonotonicMs() - spFns.startMs;
-        dtFnsStr = String::fromInt(dtFns);
-        dLF = "[PROF:E0] opt_fns: ".concatString(&dtFnsStr).concatStr("ms (allocs=n/a; forked workers)\n").printError();
-    } else {
-        dpFns = profEnd(String::fromStr("PROF:E0"), String::fromStr("opt_fns"), &spFns);
-    };
+    dpFns = profEnd(String::fromStr("PROF:E0"), String::fromStr("opt_fns"), &spFns);
     spArith = profStart(prof);
     out = optimizeArithmetic(p3, &ix);
     dpArith = profEnd(String::fromStr("PROF:E0"), String::fromStr("opt_arith"), &spArith);

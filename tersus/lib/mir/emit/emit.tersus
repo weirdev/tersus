@@ -1,6 +1,6 @@
 import std::core::types { Option, Result };
-import std::sys::linux { nrFork, pageAlloc, pageFree, sysClose, sysExit };
-import mir::encode::program { encCreateMemfd, encWriteFd, encReadFd, encWaitPid, encParseNatUntil };
+import std::core::storage { listPopValue };
+import std::sync::parallel { parallel };
 import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, contextOfWithOpts, dropSymbol, functionSymbolIn, globalWith, helperLinkage, internalFunctionSymbol, mangleFnSymbol, onceTrampolineSymbol, storageOf, isNumberWord, isRegAggregate, llvmType, localTypeOf, needsDrop, noTypes, printSymbol, regAggregateText, resultStruct, sigIndex, slotsIn, slotsOf, threadTrampolineSymbol };
 import data::defs::defs { DefKind, defAt };
 import data::meta::meta { FnKind, exportSymbolOfAttrs, isRuntimeExportOwner, isRuntimeProvidedSymbol };
@@ -697,184 +697,78 @@ fn lptEmitOrder(fns: &List<Function>) -> List<Int> ~ {
 
 struct ParallelFnEmit {
     pub ok: Bool,
-    pub fallback: Bool,
     pub error: String,
     pub poolLines: List<String>,
     pub fnChunks: List<String>
 };
+struct EmitSlot { pub idx: Int, pub chunk: String };
+struct EmitStripeOut { pub ok: Bool, pub error: String, pub poolText: String, pub items: List<EmitSlot> };
+
+fn emitFunctionsStripe(opt: &Program, cx: &Ctx, opts: &EmitOpts, order: &List<Int>, workers: Int, w: Int) -> EmitStripeOut [{ affirm workers > 0; }] [{ }] ~ {
+    nFns = size(&opt.functions);
+    wStr = String::fromInt(w);
+    wPref = clone(opts.symbolPrefix).concatStr("w").concat(&wStr).concatStr("_");
+    wPool = emptyConstPoolWithPrefix(&wPref);
+    let items: List<EmitSlot> = [];
+    for pos in 0..nFns {
+        if (pos % workers) = w && pos < size(order) {
+            fi = get(order, pos);
+            if fi >= 0 && fi < nFns {
+                f = &get(opt.functions, fi);
+                if (*f).meta.kind = FnKind::ExternFn || isSkippedRuntimeExport(opts, f) {
+                    items.push(EmitSlot { idx: fi, chunk: String::new() });
+                } else {
+                    r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, wPool, false);
+                    wPool = r.constPool;
+                    if !r.ok {
+                        return EmitStripeOut { ok: false, error: r.error, poolText: String::new(), items: [] };
+                    };
+                    items.push(EmitSlot { idx: fi, chunk: joinLinesNl(&r.lines) });
+                };
+            };
+        };
+    };
+    pText = if size(&wPool.lines) > 0 { joinLinesNl(&wPool.lines) } else { String::new() };
+    return EmitStripeOut { ok: true, error: String::new(), poolText: pText, items: items };
+};
+
+fn scatterEmitSlots(items: List<EmitSlot>, outChunks: &mut List<String>) -> Int ~ {
+    xs = items;
+    while size(&xs) > 0 [{ affirm size(xs) >= 0; }] shrinks size(xs) {
+        (xs2, it) = listPopValue(xs);
+        xs = xs2;
+        if it.idx >= 0 && it.idx < size(outChunks) {
+            outChunks.set(it.idx, it.chunk);
+        };
+    };
+    return 0;
+};
+
 fn emitFunctionsParallel(opt: &Program, cx: &Ctx, opts: &EmitOpts) -> ParallelFnEmit ~ {
     nFns = size(&opt.functions);
-    workers = 4;
     order = lptEmitOrder(&opt.functions);
-    let pids: List<Int> = [];
-    let wFds: List<Int> = [];
-    setupFailed = false;
-    for w in 0..workers {
-        fd = encCreateMemfd();
-        if fd < 0 { setupFailed = true; };
-        wFds.push(fd);
-    };
-    for w in 0..workers {
-        if !setupFailed && w < size(&wFds) {
-            wFd = get(&wFds, w);
-            pid = intrinsic::syscall0(nrFork());
-            if pid = 0 {
-                for ow in 0..size(&wFds) {
-                    if ow != w {
-                        ofd = get(&wFds, ow);
-                        if ofd >= 0 { dCl = sysClose(ofd); };
-                    };
-                };
-                ioBuf = pageAlloc(65536);
-                if ioBuf = 0 { dX2 = sysExit(2); };
-                if !encWriteFd(wFd, ioBuf, String::fromStr("OK\n")) { dX2 = sysExit(2); };
-                wStr = String::fromInt(w);
-                wPref = clone(opts.symbolPrefix).concatStr("w").concat(&wStr).concatStr("_");
-                wPool = emptyConstPoolWithPrefix(&wPref);
-                hadErr = false;
-                errMsg = String::new();
-                for pos in 0..nFns {
-                    if !hadErr && (pos % workers) = w && pos < size(&order) {
-                        fi = get(&order, pos);
-                        if fi >= 0 && fi < nFns {
-                            f = &get(opt.functions, fi);
-                            if (*f).meta.kind = FnKind::ExternFn || isSkippedRuntimeExport(opts, f) {
-                                fiStr = String::fromInt(fi);
-                                hdr = "F ".concatString(&fiStr).concatStr(" 0\n");
-                                if !encWriteFd(wFd, ioBuf, &hdr) {
-                                    dX2 = sysExit(2);
-                                };
-                            } else {
-                                r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, wPool, false);
-                                wPool = r.constPool;
-                                if !r.ok {
-                                    hadErr = true;
-                                    errMsg = r.error;
-                                } else {
-                                    bodyText = joinLinesNl(&r.lines);
-                                    fiStr = String::fromInt(fi);
-                                    bLenStr = String::fromInt(size(&bodyText.bytes));
-                                    hdr = "F ".concatString(&fiStr).concatStr(" ").concat(&bLenStr).concatStr("\n");
-                                    if !encWriteFd(wFd, ioBuf, &hdr) || !encWriteFd(wFd, ioBuf, &bodyText) {
-                                        dX2 = sysExit(2);
-                                    };
-                                };
-                            };
-                        };
-                    };
-                };
-                if hadErr {
-                    dTr = intrinsic::syscall2(77, wFd, 0);
-                    dSk = intrinsic::syscall3(8, wFd, 0, 0);
-                    errOut = "ERR\n".concatString(&errMsg);
-                    dW = encWriteFd(wFd, ioBuf, &errOut);
-                    dX1 = sysExit(1);
-                };
-                if size(&wPool.lines) > 0 {
-                    pText = joinLinesNl(&wPool.lines);
-                    pLenStr = String::fromInt(size(&pText.bytes));
-                    pHdr = "P ".concatString(&pLenStr).concatStr("\n");
-                    if !encWriteFd(wFd, ioBuf, &pHdr) || !encWriteFd(wFd, ioBuf, &pText) {
-                        dX2 = sysExit(2);
-                    };
-                };
-                dX0 = sysExit(0);
-            } else if pid > 0 {
-                pids.push(pid);
-            } else {
-                setupFailed = true;
-            };
-        };
-    };
-
-    allRcOk = !setupFailed;
-    for p in &pids {
-        rc = encWaitPid(p);
-        if rc != 0 { allRcOk = false; };
-    };
-
-    let slotChunks: List<String> = [];
-    let slotHas: List<Bool> = [];
-    for fi in 0..nFns {
-        slotChunks.push(String::new());
-        slotHas.push(false);
-    };
+    (s0, s1, s2, s3) = parallel(
+        fn(self) -> EmitStripeOut ~ => emitFunctionsStripe(opt, cx, opts, &order, 4, 0),
+        fn(self) -> EmitStripeOut ~ => emitFunctionsStripe(opt, cx, opts, &order, 4, 1),
+        fn(self) -> EmitStripeOut ~ => emitFunctionsStripe(opt, cx, opts, &order, 4, 2),
+        fn(self) -> EmitStripeOut ~ => emitFunctionsStripe(opt, cx, opts, &order, 4, 3)
+    );
+    if !s0.ok { return ParallelFnEmit { ok: false, error: s0.error, poolLines: [], fnChunks: [] }; };
+    if !s1.ok { return ParallelFnEmit { ok: false, error: s1.error, poolLines: [], fnChunks: [] }; };
+    if !s2.ok { return ParallelFnEmit { ok: false, error: s2.error, poolLines: [], fnChunks: [] }; };
+    if !s3.ok { return ParallelFnEmit { ok: false, error: s3.error, poolLines: [], fnChunks: [] }; };
     let poolOut: List<String> = [];
-    firstErr = String::new();
-    parseOk = !setupFailed;
-
-    for w in 0..size(&wFds) {
-        wFd = get(&wFds, w);
-        if wFd < 0 {
-            parseOk = false;
-        } else {
-            rd = encReadFd(wFd);
-            dCl = sysClose(wFd);
-            if rd is Option::None {
-                parseOk = false;
-            } else {
-                raw = (rd as Option::Some).value;
-                if raw.startsWith("ERR\n") {
-                    if size(&firstErr.bytes) = 0 && size(&raw.bytes) >= 4 {
-                        firstErr = raw.slice(4, size(&raw.bytes));
-                    };
-                    parseOk = false;
-                } else if raw.startsWith("OK\n") && size(&raw.bytes) >= 3 {
-                    pos = 3;
-                    rawLen = size(&raw.bytes);
-                    while pos < rawLen && parseOk [{ affirm pos >= 0; affirm pos <= rawLen; affirm rawLen = size(raw.bytes); }] ~ {
-                        tagB = toInt(get(&raw.bytes, pos));
-                        if tagB = 70 && pos + 2 < rawLen && toInt(get(&raw.bytes, pos + 1)) = 32 {
-                            pFi = encParseNatUntil(&raw, pos + 2, 32);
-                            if !pFi.ok { parseOk = false; } else {
-                                pBl = encParseNatUntil(&raw, pFi.next, 10);
-                                if !pBl.ok { parseOk = false; } else {
-                                    bStart = pBl.next;
-                                    bEnd = bStart + pBl.value;
-                                    if bStart < 0 || bEnd < bStart || bEnd > rawLen || pFi.value < 0 || pFi.value >= size(&slotChunks) || pFi.value >= size(&slotHas) {
-                                        parseOk = false;
-                                    } else {
-                                        slotChunks.set(pFi.value, raw.slice(bStart, bEnd));
-                                        slotHas.set(pFi.value, true);
-                                        pos = bEnd;
-                                    };
-                                };
-                            };
-                        } else if tagB = 80 && pos + 2 < rawLen && toInt(get(&raw.bytes, pos + 1)) = 32 {
-                            pPl = encParseNatUntil(&raw, pos + 2, 10);
-                            if !pPl.ok { parseOk = false; } else {
-                                pStart = pPl.next;
-                                pEnd = pStart + pPl.value;
-                                if pStart < 0 || pEnd < pStart || pEnd > rawLen {
-                                    parseOk = false;
-                                } else {
-                                    poolOut.push(raw.slice(pStart, pEnd));
-                                    pos = pEnd;
-                                };
-                            };
-                        } else {
-                            parseOk = false;
-                        };
-                    };
-                } else {
-                    parseOk = false;
-                };
-            };
-        };
-    };
-
-    if size(&firstErr.bytes) > 0 {
-        return ParallelFnEmit { ok: false, fallback: false, error: firstErr, poolLines: [], fnChunks: [] };
-    };
-    if !allRcOk || !parseOk {
-        return ParallelFnEmit { ok: false, fallback: true, error: String::new(), poolLines: [], fnChunks: [] };
-    };
-    for fi in 0..size(&slotHas) {
-        if !get(&slotHas, fi) {
-            return ParallelFnEmit { ok: false, fallback: true, error: String::new(), poolLines: [], fnChunks: [] };
-        };
-    };
-    return ParallelFnEmit { ok: true, fallback: false, error: String::new(), poolLines: poolOut, fnChunks: slotChunks };
+    if size(&s0.poolText.bytes) > 0 { poolOut.push(s0.poolText); };
+    if size(&s1.poolText.bytes) > 0 { poolOut.push(s1.poolText); };
+    if size(&s2.poolText.bytes) > 0 { poolOut.push(s2.poolText); };
+    if size(&s3.poolText.bytes) > 0 { poolOut.push(s3.poolText); };
+    let slotChunks: List<String> = [];
+    for fi in 0..nFns { slotChunks.push(String::new()); };
+    d0 = scatterEmitSlots(s0.items, &mut slotChunks);
+    d1 = scatterEmitSlots(s1.items, &mut slotChunks);
+    d2 = scatterEmitSlots(s2.items, &mut slotChunks);
+    d3 = scatterEmitSlots(s3.items, &mut slotChunks);
+    return ParallelFnEmit { ok: true, error: String::new(), poolLines: poolOut, fnChunks: slotChunks };
 };
 
 // The whole IR of the program: the declarations, the functions in order,
@@ -952,7 +846,7 @@ fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
                     };
                 };
             };
-        } else if !par.fallback {
+        } else {
             return failedEntry(par.error);
         };
     };

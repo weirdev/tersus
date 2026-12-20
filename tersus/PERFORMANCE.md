@@ -26,19 +26,16 @@ This document captures concrete compiler and runtime performance rules for Tersu
 - **Avoid O(N²) linear scans**: build `HashMap` / `HashSet` indexes once per pass (`ctorOwner`, `fnIdx`, `defTypeIdx`, liveness bitsets/sets) rather than scanning `p.types`, `p.functions`, or `locals` inside per-statement or per-function loops.
 - **Process only the affected subset**: when a rewrite only applies to a few functions (e.g., `expandRefWritesInProc` via `hasExpandableWritesFn`), serialize/transform only matching functions and splice results back into `prog.functions` while preserving `defs`, `types`, `protocols`, `ownership`, `checked`, `arena`, and `shared`.
 
-## 3. Forked COW Parallel Passes
+## 3. Threaded Parallel Passes (`std::sync::parallel`)
 
-Several heavy per-function MIR passes fork `workers = 4` copy-on-write children:
-- Memfd-serialized passes (`insertOwnership`, `opt_fns`, `eraseLines`, `ir_fns`) use `parCreateMemfd`, `parReadFd`, `parWaitPid`, and `lptFnOrder` in `lib/mir/writer/writer.tersus`.
-- Exit-code passes (`moves_check`, `verifyProgram`) fork directly without memfds (`moves_check` schedules via `lptMoveFnOrder` and waits via `moveWaitPidExit`).
+Heavy per-module and per-function passes run on 4-way borrowing OS threads via `std::sync::parallel::parallel` (`lib/elaborate/units.tersus`, `lib/mir/moves/moves.tersus`, `lib/mir/verify/verify.tersus`, `lib/mir/opt/opt.tersus`, `lib/mir/ownership/rewrite.tersus`, `lib/mir/erase/erase.tersus`, `lib/mir/encode/program.tersus`, `lib/mir/emit/emit.tersus`) — with zero `fork()`-without-`exec` and zero `memfd` serialize/re-parse IPC.
 
-Every forked worker pass must preserve these invariants:
+Every parallel pass must preserve these invariants:
 
-1. **Worker count & scheduling:** Default to `workers = 4` (matching 4-vCPU `ubuntu-latest` GitHub CI runners and `TERSUS_VAL_WORKERS=4`). Schedule functions largest-first (`lptFnOrder` / `lptMoveFnOrder`) to prevent tail-straggler imbalance.
-2. **Restore `defId`s after parsing worker output:** `functionAt` leaves nested `Type::TNamed` `defId = -1`. Always pass `&p.defs` into `parseParallelFunctions` so it restores `fv.defId`/`fv.meta.defId` and runs `resolveFunctionDefIds(fv, &defTypeIdx, &defFnIdx, &defAllIdx)` matching `programFor` in `mir/reader/reader.tersus`. Omitting this silently breaks `Type` equality checks such as `sharedCloneReceiver` on boxed-closure `Clone` holders.
-3. **Do not round-trip `FullFunction` without `shared`/`arena`:** `functionAt(..., &emptyShared, true)` cannot expand `envref`s without the program's `shared` table.
-4. **Deterministic fixpoint output:** Write worker outputs with slot indices (`slot <fi>` / `@S <fi>`) and reassemble in exact original function order. Use worker-unique constant/symbol prefixes (`@.c<sym>w<w>_`) so emitted LLVM IR is byte-identical across runs (`T1 == T2`).
-5. **Honest allocation stats:** When adding or updating `TERSUS_ALLOC_STATS=1` logging on a forked pass, emit `(allocs=n/a; forked workers)` instead of misleading parent-only counts (as `moves_check` and `opt_fns` do).
+1. **Worker count & scheduling:** Default to `workers = 4` (matching 4-vCPU `ubuntu-latest` GitHub CI runners and `TERSUS_VAL_WORKERS=4`). Schedule functions largest-first (`lptFnOrder` / `lptMoveFnOrder` / `lptEncodeOrder` / `lptEmitOrder` / `lptVerifyOrder`) and modules heaviest-ready-first (`fePopHeaviestReady`) to prevent tail-straggler imbalance.
+2. **Read-only borrows & zero-clone scatter:** Worker closures borrow immutable shared state (`&Program`, `&Ctx`, `&MoveCache`, `&OptIndex`, `&OwnIndex`, `&FunctionIndex`, `&ProgramEnv`, `&LS`, `&Ifaces`) directly in memory (preserving all `defId`s without text round-tripping) and scatter owned results into deterministic `0..n` output slots via `listPopValue`.
+3. **Deterministic fixpoint & error output:** Reassemble outputs in exact original order (`0..nFns` / `ls.order`). Use worker-unique constant/symbol prefixes (`@"<sym>w<w>_const.ro.<i>"`) so emitted LLVM IR is byte-identical across runs (`T1 == T2`). Fall back to serial error reporting on error in checking passes (`moves_check`, `verifyProgram`, `insertOwnership`) or scan `s0..s3` deterministically.
+4. **Honest allocation stats & atomic stderr:** `profEnd` writes a single atomic newline-terminated line under `slotStderrLock()`. Post-join spans (`moves_check`, `opt_fns`, `ir_fns`) measure accurate atomic process-wide alloc deltas; concurrent per-module `inWave` spans in `F0` emit `(allocs=n/a; parallel wave)` instead of overlapping global deltas.
 
 ## 4. Allocator & Memory Discipline (`lib/std/sys/alloc.tersus`)
 

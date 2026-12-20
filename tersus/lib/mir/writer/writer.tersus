@@ -1,14 +1,10 @@
-import std::core::types { Option, Result };
-import std::map::map { HashMap };
-import std::word { toByte, toInt };
-import std::sys::linux { errIntr, nrWait4, pageAlloc, pageFree, sysRead };
+import std::core::types { Result };
 import std::io { IoError, Write, writeAll };
-import data::codec::codec { Token, isWord, parseInt, printInt, printWord, printName, printNames, printInts, newLine, printTypeWith, floatKindWire, pushInt, pushWord, pushName, pushNames, pushInts, pushNewLine, pushTypeWith };
-import data::reader::reader { tokenizeMir };
+import data::codec::codec { printInt, printWord, printName, printNames, printInts, newLine, printTypeWith, floatKindWire, pushInt, pushWord, pushName, pushNames, pushInts, pushNewLine, pushTypeWith };
 import data::intrinsics::intrinsics { mirBinOpWord, mirIntrinsicWord };
-import data::meta::meta { FnMeta, localKindWord, printFnMeta, pushFnMeta };
-import data::defs::defs { DefEntry, defAllIndexMap, defFnIndexMap, defTypeIndexMap, printDefs, pushDefs };
-import mir::reader::reader { ProgramMeta, Field, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, functionAt, resolveFunctionDefIds };
+import data::meta::meta { localKindWord, printFnMeta, pushFnMeta };
+import data::defs::defs { printDefs, pushDefs };
+import mir::reader::reader { ProgramMeta, Field, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program };
 
 
 // Writing. A token is written with a space before it, and a record starts with its word without one. Every function gives the number of bytes it wrote.
@@ -250,63 +246,6 @@ fn printProgramVersion<'a>(p: &Program, header: &Str<'a>, listTokens: Bool) -> I
     };
     return n + printFunction("main", &p.entry, listTokens);
 };
-fn parCreateMemfd() -> Int ~ {
-    pBuf = pageAlloc(4096);
-    if pBuf = 0 { return 0 - 1; };
-    d0 = intrinsic::rawStoreByte(pBuf, toByte(112));
-    d1 = intrinsic::rawStoreByte(pBuf + 1, toByte(97));
-    d2 = intrinsic::rawStoreByte(pBuf + 2, toByte(114));
-    d3 = intrinsic::rawStoreByte(pBuf + 3, toByte(0));
-    fd = intrinsic::syscall2(319, pBuf, 1);
-    df = pageFree(pBuf, 4096);
-    return fd;
-};
-fn parReadFd(fd: Int) -> Option<String> ~ {
-    if intrinsic::syscall3(8, fd, 0, 0) != 0 { return Option::None; };
-    buf = pageAlloc(65536);
-    if buf = 0 { return Option::None; };
-    let out: List<Byte> = [];
-    reading = true;
-    ok = true;
-    while reading [{ }] ~ {
-        r = sysRead(fd, buf, 65536);
-        if r = errIntr() {
-        } else if r < 0 {
-            ok = false;
-            reading = false;
-        } else if r = 0 {
-            reading = false;
-        } else {
-            j = 0;
-            while j < r [{ affirm j >= 0; affirm j <= r; }] shrinks r - j {
-                out.push(intrinsic::rawLoadByte(buf + j));
-                j = j + 1;
-            };
-        };
-    };
-    df = pageFree(buf, 65536);
-    if !ok { return Option::None; };
-    return Option::Some { value: String::fromBytes(out) };
-};
-fn parWaitPid(pid: Int) -> Int ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return 0 - 1; };
-    w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
-    while w = errIntr() [{ }] ~ {
-        w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
-    };
-    if w != pid {
-        d0 = pageFree(buf, 4096);
-        return 0 - 1;
-    };
-    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
-    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
-    st = lo + hi * 65536;
-    d1 = pageFree(buf, 4096);
-    sig = st % 128;
-    if sig != 0 { return 128 + sig; };
-    return (st / 256) % 256;
-};
 fn lptFnOrder(fns: &List<Function>) -> List<Int> ~ {
     n = size(fns);
     let order: List<Int> = [];
@@ -338,59 +277,6 @@ fn lptFnOrder(fns: &List<Function>) -> List<Int> ~ {
     };
     return order;
 };
-fn parseParallelFunctions(raw: &String, ghosts: Bool, defs: &List<DefEntry>, outFns: &mut List<Function>, outHas: &mut List<Bool>) -> Bool ~ {
-    let tokLines: List<List<Token>> = [];
-    nRaw = size(&raw.bytes);
-    pos = 0;
-    while pos < nRaw [{ affirm pos >= 0; affirm pos <= nRaw; affirm nRaw = size(raw.bytes); }] ~ {
-        start = pos;
-        while pos < nRaw && toInt(get(&raw.bytes, pos)) != 10 [{ affirm pos >= start; affirm pos <= nRaw; affirm nRaw = size(raw.bytes); }] ~ {
-            pos = pos + 1;
-        };
-        if pos > start {
-            line = raw.slice(start, pos);
-            ptok = tokenizeMir(&line);
-            if ptok.out is Option::None { return false; };
-            tokLines.push((ptok.out as Option::Some).value);
-        };
-        if pos < nRaw { pos = pos + 1; };
-    };
-    hasDefs = size(defs) > 0;
-    defTypeIdx = defTypeIndexMap(defs);
-    defFnIdx = defFnIndexMap(defs);
-    defAllIdx = defAllIndexMap(defs);
-    nLines = size(&tokLines);
-    li = 0;
-    while li < nLines [{ affirm li >= 0; affirm li <= nLines; affirm nLines = size(tokLines); }] ~ {
-        hdr = &get(tokLines, li);
-        if size(hdr) = 2 && isWord(hdr, 0, "slot") && li + 1 < nLines {
-            pt = parseInt(&(*(&get(*hdr, 1))).text);
-            if pt.out is Option::None { return false; };
-            fi = (pt.out as Option::Some).value;
-            pf = functionAt(&tokLines, li + 1, ghosts);
-            if pf.out is Option::None { return false; };
-            if fi < 0 || fi >= size(outFns) || fi >= size(outHas) { return false; };
-            pfPos = pf.pos;
-            pfOut = pf.out;
-            fv = (pfOut as Option::Some).value;
-            if fv.defId < 0 {
-                fd = HashMap::lookup(&defFnIdx, &fv.name, 0 - 1);
-                if fd >= 0 {
-                    fm = FnMeta { defId: fd, ..fv.meta };
-                    fv = Function { defId: fd, meta: fm, ..fv };
-                };
-            };
-            if hasDefs { fv = resolveFunctionDefIds(fv, &defTypeIdx, &defFnIdx, &defAllIdx); };
-            outFns.set(fi, fv);
-            outHas.set(fi, true);
-            li = pfPos;
-        } else {
-            return false;
-        };
-    };
-    return true;
-};
-
 // Buffer-appending MIR writers over std::io::Write (byte-for-byte equivalent to printProgram*).
 
 fn pushConstant(buf: &mut String, c: &Constant) -> Int writes(buf) ~ {

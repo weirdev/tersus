@@ -1,7 +1,7 @@
 import std::set::set { HashSet };
-import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysExit };
+import std::sync::parallel { parallel };
 import data::codec::codec { Token };
-import data::prof::prof { profIsEnabled, profMonotonicMs, profStart, profEnd };
+import data::prof::prof { profIsEnabled, profStart, profEnd };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { keyOrder };
 import mir::full::tokens { integerAt, numberAt, sliceTokens, textAt, textStrAt, wordIs };
@@ -44,25 +44,6 @@ fn copiesInFunction(mp: &MoveProgram, baseCopies: &HashSet<String>, fnInfo: &FnI
         };
     };
     return out;
-};
-fn moveWaitPidExit(pid: Int) -> Int ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return 0 - 1; };
-    w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
-    while w = errIntr() [{ }] ~ {
-        w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
-    };
-    if w != pid {
-        d0 = pageFree(buf, 4096);
-        return 0 - 1;
-    };
-    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
-    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
-    st = lo + hi * 65536;
-    d1 = pageFree(buf, 4096);
-    sig = st % 128;
-    if sig != 0 { return 128 + sig; };
-    return (st / 256) % 256;
 };
 fn lptMoveFnOrder(fns: &List<FnInfo>) -> List<Int> ~ {
     total = size(fns);
@@ -112,6 +93,33 @@ fn checkMovesSerial(
     };
     return allErrs;
 };
+fn checkMovesStripe(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    copies: &HashSet<String>,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    fns: &List<FnInfo>,
+    order: &List<Int>,
+    workers: Int,
+    w: Int
+) -> Bool [{ affirm workers > 0; }] [{ }] ~ {
+    nFns = size(fns);
+    for pos in 0..nFns {
+        if (pos % workers) = w && pos < size(order) {
+            idx = get(order, pos);
+            if idx >= 0 && idx < nFns {
+                fnInfo = &get(*fns, idx);
+                cs = copiesInFunction(mp, copies, fnInfo);
+                isBase = cs.size() = copies.size();
+                errs = checkFunction(mp, cache, &cs, isBase, linearTypes, drops, fnInfo);
+                if size(&errs) > 0 { return true; };
+            };
+        };
+    };
+    return false;
+};
+
 fn checkMovesExcluding(
     copies: &HashSet<String>,
     linearTypes: &HashSet<String>,
@@ -150,49 +158,15 @@ fn checkMovesExcluding(
         return outS;
     };
 
-    workers = 4;
     order = lptMoveFnOrder(&fns);
-    let pids: List<Int> = [];
-    forkFailed = false;
-    for w in 0..workers {
-        if !forkFailed {
-            pid = intrinsic::syscall0(nrFork());
-            if pid = 0 {
-                for pos in 0..nFns {
-                    if (pos % workers) = w && pos < size(&order) {
-                        idx = get(&order, pos);
-                        if idx >= 0 && idx < nFns {
-                            fnInfo = &get(fns, idx);
-                            cs = copiesInFunction(&mp, copies, fnInfo);
-                            isBase = cs.size() = copies.size();
-                            errs = checkFunction(&mp, &cache, &cs, isBase, linearTypes, drops, fnInfo);
-                            if size(&errs) > 0 { dX1 = sysExit(1); };
-                        };
-                    };
-                };
-                dX0 = sysExit(0);
-            } else if pid > 0 {
-                pids.push(pid);
-            } else {
-                forkFailed = true;
-            };
-        };
-    };
-    anyErr = forkFailed;
-    for p in &pids {
-        rc = moveWaitPidExit(p);
-        if rc != 0 { anyErr = true; };
-    };
-    if !anyErr {
-        if spChk.active {
-            if spChk.withAlloc {
-                dt = profMonotonicMs() - spChk.startMs;
-                dtStr = String::fromInt(dt);
-                dL = "[PROF:E0] moves_check: ".concatString(&dtStr).concatStr("ms (allocs=n/a; forked workers)\n").printError();
-            } else {
-                dpChkP = profEnd(String::fromStr("PROF:E0"), String::fromStr("moves_check"), &spChk);
-            };
-        };
+    (e0, e1, e2, e3) = parallel(
+        fn(self) -> Bool ~ => checkMovesStripe(&mp, &cache, copies, linearTypes, drops, &fns, &order, 4, 0),
+        fn(self) -> Bool ~ => checkMovesStripe(&mp, &cache, copies, linearTypes, drops, &fns, &order, 4, 1),
+        fn(self) -> Bool ~ => checkMovesStripe(&mp, &cache, copies, linearTypes, drops, &fns, &order, 4, 2),
+        fn(self) -> Bool ~ => checkMovesStripe(&mp, &cache, copies, linearTypes, drops, &fns, &order, 4, 3)
+    );
+    if !e0 && !e1 && !e2 && !e3 {
+        dpChkP = profEnd(String::fromStr("PROF:E0"), String::fromStr("moves_check"), &spChk);
         return [];
     };
     outP = checkMovesSerial(&mp, &cache, copies, linearTypes, drops, &fns);
