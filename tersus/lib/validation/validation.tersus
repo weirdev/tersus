@@ -1,8 +1,8 @@
-import validation::context { analyzeContext, analyzeContextWith, contextDifferent, contextEqual, contextWithin, contextWithinUnder, sumOrders, entailsConstructorDisequality, entailsPartDisequality, entailsVariantDisequality, hasOrderFact, integerValue, integerValueIn };
+import validation::context { analyzeContext, analyzeContextWith, analyzeContextWithClasses, contextDifferent, contextEqual, contextWithin, contextWithinUnder, sumOrders, entailsConstructorDisequality, entailsPartDisequality, entailsVariantDisequality, hasOrderFact, integerValue, integerValueIn };
 import std::bitset::bitset { BitSet };
 import validation::differences { isSizeTerm, semanticFacts };
 import validation::execution { firstRung, lastRung, sliceBudgets };
-import validation::linear { linearEntailsIn };
+import validation::linear { LinearCache, emptyLinearCache, linearEntailsEqualInCached, linearEntailsIn, linearEntailsInCached };
 import validation::joins { linkAppend, linkPop, linkedItems, noLinks };
 import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, EqualityFact, ExecutionState, OrderFact, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, isBuiltinFn, isComparisonBuiltin, sameValidatorBuiltin, sameValidatorFn };
 import validation::model { CachedAnswer, ContextAnalysis, EntailmentCache, FactIndex, GetFact, HullLinks, IntegerLookup, NearApplications, RelationFact, ValidatorGoal, ValueLookup };
@@ -620,7 +620,7 @@ fn floatEqualFacts(context: &ValidatorContext, classes: &HashMap<Int, Int>, left
     return false;
 };
 
-fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, goal: &ValidatorGoal) -> Bool {
+fn entailsGoalAnalyzedCached(context: &ValidatorContext, analysis: &ContextAnalysis, lc: &mut LinearCache, goal: &ValidatorGoal) -> Bool writes(lc) {
     if analysis.contradictory { return true; };
     if floatContradictory(context, analysis.classes) { return true; };
     if goal is ValidatorGoal::Equal {
@@ -645,8 +645,7 @@ fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, g
             if widerAnalysis.contradictory { return true; };
             if contextEqual(widerAnalysis.classes, widerAnalysis.differences, g.left, g.right) { return true; };
         };
-        if linearEntailsIn(context, analysis.classes, g.left, g.right, 0) { return linearEntailsIn(context, analysis.classes, g.right, g.left, 0); };
-        return false;
+        return linearEntailsEqualInCached(lc, context, analysis.classes, g.left, g.right);
     };
     if goal is ValidatorGoal::Different {
         g = goal as ValidatorGoal::Different;
@@ -673,7 +672,7 @@ fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, g
             };
         };
         if hasDifferenceIn(analysis.classes, analysis.differences, g.left, g.right, -1) { return true; };
-        return linearEntailsIn(context, analysis.classes, g.left, g.right, -1);
+        return linearEntailsInCached(lc, context, analysis.classes, g.left, g.right, -1);
     };
     if goal is ValidatorGoal::AtMost {
         g = goal as ValidatorGoal::AtMost;
@@ -685,7 +684,7 @@ fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, g
             };
         };
         if hasDifferenceIn(analysis.classes, analysis.differences, g.left, g.right, 0) { return true; };
-        return linearEntailsIn(context, analysis.classes, g.left, g.right, 0);
+        return linearEntailsInCached(lc, context, analysis.classes, g.left, g.right, 0);
     };
     if goal is ValidatorGoal::Difference {
         g = goal as ValidatorGoal::Difference;
@@ -696,6 +695,11 @@ fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, g
         return contextWithin(context, g.inner, g.outer);
     };
     return false;
+};
+
+fn entailsGoalAnalyzed(context: &ValidatorContext, analysis: &ContextAnalysis, goal: &ValidatorGoal) -> Bool {
+    lc = emptyLinearCache();
+    return entailsGoalAnalyzedCached(context, analysis, &mut lc, goal);
 };
 
 // Return the first unproved obligation; -1 means that every check succeeded.
@@ -748,11 +752,12 @@ fn entailsAnyWith(context: &ValidatorContext, semantic: &List<EqualityFact>, cla
             if entailsGoalDirectlyIn(context, classes, g) { return true; };
         };
     };
-    plainAnalysis = analyzeContextWith(context, semantic);
+    plainAnalysis = analyzeContextWithClasses(context, semantic, clone(classes));
+    plainLin = emptyLinearCache();
     for gPosition in 0..size(goals) {
         g = get(goals, gPosition);
         if recognizedGoal(g) {
-            if entailsGoalAnalyzed(context, plainAnalysis, g) { return true; };
+            if entailsGoalAnalyzedCached(context, plainAnalysis, &mut plainLin, g) { return true; };
         };
     };
     // (the derived context has more orders only: the classes of its
@@ -768,11 +773,12 @@ fn entailsAnyWith(context: &ValidatorContext, semantic: &List<EqualityFact>, cla
             if entailsGoalDirectlyIn(derived, classes, g) { return true; };
         };
     };
-    derivedAnalysis = analyzeContextWith(derived, semantic);
+    derivedAnalysis = analyzeContextWithClasses(derived, semantic, clone(classes));
+    derivedLin = emptyLinearCache();
     for gPosition in 0..size(goals) {
         g = get(goals, gPosition);
         if recognizedGoal(g) {
-            if entailsGoalAnalyzed(derived, derivedAnalysis, g) { return true; };
+            if entailsGoalAnalyzedCached(derived, derivedAnalysis, &mut derivedLin, g) { return true; };
         };
     };
     return false;
@@ -1157,130 +1163,161 @@ fn goalTerms(goal: &ValidatorGoal) -> List<Int> {
 struct GoalSlice { pub slice: ValidatorContext, pub reached: HashSet<Int>, pub next: List<Int>, pub equalities: BitSet, pub applications: BitSet, pub orders: BitSet, pub different: BitSet, pub variants: BitSet, pub differences: BitSet, pub admitted: Int, pub operations: Int, pub capped: Bool };
 
 // A constant is copied in with what reached it but links nothing further.
-fn sliceReach(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
-    if walk.reached.contains(term) { return walk; };
-    GoalSlice { slice: slice, reached: reached, next: next, equalities: equalities, applications: applications, orders: orders, different: different, variants: variants, differences: differences, admitted: admitted, operations: operations, capped: capped } = walk;
-    reached.insert(term);
-    operations = operations + 1;
+fn sliceReachMut(walk: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(walk) {
+    if !walk.reached.insert(term) { return 0; };
+    walk.operations = walk.operations + 1;
     at = index.constantAt.lookup(term, -1);
     if at >= 0 {
         if at < size(context.constants) {
-            slice.constants.push(clone(get(context.constants, at)));
-            operations = operations + 1;
+            walk.slice.constants.push(clone(get(context.constants, at)));
+            walk.operations = walk.operations + 1;
         };
     } else {
-        next.push(term);
+        walk.next.push(term);
     };
-    return GoalSlice { slice: slice, reached: reached, next: next, equalities: equalities, applications: applications, orders: orders, different: different, variants: variants, differences: differences, admitted: admitted, operations: operations, capped: capped };
+    return 0;
 };
 
-fn expandEqualities(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
+fn sliceReach(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
     w = walk;
-    positions = linkedItems(index.equalities, term);
-    for k in 0..size(positions) {
-        p = get(positions, k);
+    d = sliceReachMut(&mut w, context, index, term);
+    return w;
+};
+
+fn expandEqualitiesMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
+    at = index.equalities.first.lookup(term, -1);
+    walked = 0;
+    linkCount = size(index.equalities.items);
+    while at >= 0 && at < size(index.equalities.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        p = get(index.equalities.items, at);
         w.operations = w.operations + 1; w.admitted = w.admitted + 1;
         if p >= 0 && p < size(context.equalities) && w.equalities.contains(p) = false {
             f = get(context.equalities, p);
             w.slice.equalities.push(clone(f));
             w.admitted = w.admitted + 2 * termCost();
             w.equalities.insert(p);
-            w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+            d0 = sliceReachMut(w, context, index, f.left);
+            d1 = sliceReachMut(w, context, index, f.right);
         };
+        at = intAt(index.equalities.next, at, -1);
+        walked = walked + 1;
     };
-    return w;
+    return 0;
 };
 
-fn expandApplications(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
-    w = walk;
-    positions = linkedItems(index.applications, term);
-    for k in 0..size(positions) {
-        p = get(positions, k);
+fn expandApplicationsMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
+    at = index.applications.first.lookup(term, -1);
+    walked = 0;
+    linkCount = size(index.applications.items);
+    while at >= 0 && at < size(index.applications.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        p = get(index.applications.items, at);
         w.operations = w.operations + 1; w.admitted = w.admitted + 1;
         if p >= 0 && p < size(context.applications) && w.applications.contains(p) = false {
             a = get(context.applications, p);
             w.slice.applications.push(clone(a));
             w.admitted = w.admitted + (1 + size(a.arguments)) * termCost();
             w.applications.insert(p);
-            w = sliceReach(w, context, index, a.id);
-            for j in 0..size(a.arguments) { w = sliceReach(w, context, index, get(a.arguments, j)); };
+            d0 = sliceReachMut(w, context, index, a.id);
+            for j in 0..size(a.arguments) { dj = sliceReachMut(w, context, index, get(a.arguments, j)); };
         };
+        at = intAt(index.applications.next, at, -1);
+        walked = walked + 1;
     };
-    return w;
+    return 0;
 };
 
-fn expandOrders(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
-    w = walk;
-    positions = linkedItems(index.orders, term);
-    for k in 0..size(positions) {
-        p = get(positions, k);
+fn expandOrdersMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
+    at = index.orders.first.lookup(term, -1);
+    walked = 0;
+    linkCount = size(index.orders.items);
+    while at >= 0 && at < size(index.orders.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        p = get(index.orders.items, at);
         w.operations = w.operations + 1; w.admitted = w.admitted + 1;
         if p >= 0 && p < size(context.orders) && w.orders.contains(p) = false {
             f = get(context.orders, p);
             w.slice.orders.push(clone(f));
             w.admitted = w.admitted + 2 * termCost();
             w.orders.insert(p);
-            w = sliceReach(sliceReach(w, context, index, f.smaller), context, index, f.greater);
+            d0 = sliceReachMut(w, context, index, f.smaller);
+            d1 = sliceReachMut(w, context, index, f.greater);
         };
+        at = intAt(index.orders.next, at, -1);
+        walked = walked + 1;
     };
-    return w;
+    return 0;
 };
 
-fn expandDifferent(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
-    w = walk;
-    positions = linkedItems(index.different, term);
-    for k in 0..size(positions) {
-        p = get(positions, k);
+fn expandDifferentMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
+    at = index.different.first.lookup(term, -1);
+    walked = 0;
+    linkCount = size(index.different.items);
+    while at >= 0 && at < size(index.different.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        p = get(index.different.items, at);
         w.operations = w.operations + 1; w.admitted = w.admitted + 1;
         if p >= 0 && p < size(context.different) && w.different.contains(p) = false {
             f = get(context.different, p);
             w.slice.different.push(clone(f));
             w.admitted = w.admitted + 2 * termCost();
             w.different.insert(p);
-            w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+            d0 = sliceReachMut(w, context, index, f.left);
+            d1 = sliceReachMut(w, context, index, f.right);
         };
+        at = intAt(index.different.next, at, -1);
+        walked = walked + 1;
     };
-    return w;
+    return 0;
 };
 
-fn expandVariants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
-    w = walk;
-    positions = linkedItems(index.variants, term);
-    for k in 0..size(positions) {
-        p = get(positions, k);
+fn expandVariantsMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
+    at = index.variants.first.lookup(term, -1);
+    walked = 0;
+    linkCount = size(index.variants.items);
+    while at >= 0 && at < size(index.variants.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        p = get(index.variants.items, at);
         w.operations = w.operations + 1; w.admitted = w.admitted + 1;
         if p >= 0 && p < size(context.variants) && w.variants.contains(p) = false {
             f = get(context.variants, p);
             w.slice.variants.push(clone(f));
             w.admitted = w.admitted + termCost();
             w.variants.insert(p);
-            w = sliceReach(w, context, index, f.object);
+            d0 = sliceReachMut(w, context, index, f.object);
         };
+        at = intAt(index.variants.next, at, -1);
+        walked = walked + 1;
     };
-    return w;
+    return 0;
 };
 
-fn expandDifferences(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
-    w = walk;
-    positions = linkedItems(index.differences, term);
-    for k in 0..size(positions) {
-        p = get(positions, k);
+fn expandDifferencesMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
+    at = index.differences.first.lookup(term, -1);
+    walked = 0;
+    linkCount = size(index.differences.items);
+    while at >= 0 && at < size(index.differences.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        p = get(index.differences.items, at);
         w.operations = w.operations + 1; w.admitted = w.admitted + 1;
         if p >= 0 && p < size(context.differences) && w.differences.contains(p) = false {
             f = get(context.differences, p);
             w.slice.differences.push(clone(f));
             w.admitted = w.admitted + 2 * termCost();
             w.differences.insert(p);
-            w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+            d0 = sliceReachMut(w, context, index, f.left);
+            d1 = sliceReachMut(w, context, index, f.right);
         };
+        at = intAt(index.differences.next, at, -1);
+        walked = walked + 1;
     };
-    return w;
+    return 0;
 };
 
 fn expandTerm(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
-    w = expandApplications(expandEqualities(walk, context, index, term), context, index, term);
-    w = expandDifferent(expandOrders(w, context, index, term), context, index, term);
-    return expandDifferences(expandVariants(w, context, index, term), context, index, term);
+    w = walk;
+    d0 = expandEqualitiesMut(&mut w, context, index, term);
+    d1 = expandApplicationsMut(&mut w, context, index, term);
+    d2 = expandOrdersMut(&mut w, context, index, term);
+    d3 = expandDifferentMut(&mut w, context, index, term);
+    d4 = expandVariantsMut(&mut w, context, index, term);
+    d5 = expandDifferencesMut(&mut w, context, index, term);
+    return w;
 };
 
 // Two constants are never expanded, so a fact between them is admitted only

@@ -1,4 +1,5 @@
 import data::codec::codec { Token };
+import std::core::storage { listPopValue };
 import mir::copies::keys { copyStorageName };
 import std::core::types { Option };
 import data::ast::ast { AstNode };
@@ -592,10 +593,16 @@ fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &Ha
         };
     };
     invTargets = invariantRewriteTargets(&program, &ix, named);
-    generated = genericBodies(&program, &ix, named, &kept, clone(program.arena));
+    progArena = mem::replace(&mut program.arena, []);
+    generated = genericBodies(&program, &ix, named, &kept, progArena);
     generic = emptyFinishFunctions();
     usedStubs = stubClosure(&generated.funs, &program.invariants, &invTargets, &stubs, &generated.arena);
-    for f in generated.funs { generic.insert(functionName(f), clone(f)); };
+    genFuns = generated.funs;
+    while size(&genFuns) > 0 [{ affirm size(genFuns) >= 0; }] shrinks size(genFuns) {
+        (genFuns2, gf0) = listPopValue(genFuns);
+        genFuns = genFuns2;
+        generic.insert(functionName(&gf0), gf0);
+    };
     for n in orderedNames(&usedStubs) {
         sIdx = stubs.lookupIndex(n);
         if sIdx >= 0 { generic.insert(clone(n), clone(*stubs.valueRefAt(sIdx))); }
@@ -611,19 +618,18 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
         generic.insert(functionName(&cons.fun), cons.fun);
         generic.insert(functionName(&emptyT.fun), emptyT.fun);
     };
-    defs = clone(program.defs);
+    defs = mem::replace(&mut program.defs, []);
     fnDefIdx = defFnIndexMap(&defs);
-    outGhostFns = clone(program.ghostFns);
+    outGhostFns = mem::replace(&mut program.ghostFns, []);
     ghostFnNames = HashSet::new();
     for gf in &outGhostFns { ghostFnNames.insert(clone(gf.name)); };
-    let fnPool: List<FullFunction> = [];
-    let fnIdx: HashMap<String, Int> = HashMap::new();
-    markers = HashSet::new(); names = HashSet::new(); keptCopies = HashSet::new();
-    for fi in 0..size(&roots) {
-        f = &get(roots, fi);
+    fnPool = roots;
+    let fnIdx: HashMap<String, Int> = HashMap::withCapacity(size(&fnPool) + size(made) + 16);
+    markers = HashSet::new(); names = HashSet::withCapacity(size(&fnPool) + size(made) + 16); keptCopies = HashSet::new();
+    for fi in 0..size(&fnPool) {
+        f = &get(fnPool, fi);
         n = functionName(f);
-        fnIdx.insert(clone(n), size(&fnPool));
-        fnPool.push(clone(*f));
+        fnIdx.insert(clone(n), fi);
         names.insert(clone(n));
         if HashMap::contains(ix.bounded, &n) { markers.insert(n); };
     };
@@ -684,26 +690,52 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
     instanceKeys = HashSet::new(); for r in &program.instances { instanceKeys.insert(clone(r.name)); };
     shared = [envTokens(&globals)];
     ctx = buildFinishEnv(&defs, names, instanceKeys, mainName);
-    out = [];
-    for n in orderedNames(&ctx.alive) {
+    hasAssoc = size(&program.assocTypes) > 0;
+    aliveOrder = orderedNames(&ctx.alive);
+    nPool = size(&fnPool);
+    let slotOfFi: List<Int> = List::withCapacity(nPool);
+    for si in 0..nPool { slotOfFi.push(0 - 1); };
+    let out: List<FullFunction> = List::withCapacity(size(&aliveOrder));
+    for oi in 0..size(&aliveOrder) {
+        n = get(&aliveOrder, oi);
         fi = HashMap::lookup(&fnIdx, n, 0 - 1);
-        if fi >= 0 && fi < size(&fnPool) {
-            f = clone(*(&get(fnPool, fi)));
-            if HashSet::contains(&keptCopies, n) { f = markCovered(f); };
-            out.push(normalizeFunctionAssoc(completeEnvs(&defs, f, &ctx, false, true), &program.assocTypes));
+        if fi >= 0 && fi < nPool && fi < size(&slotOfFi) {
+            slotOfFi.set(fi, size(&out));
+            out.push(noFunction());
         } else {
             gi = generic.lookupIndex(n);
             if gi >= 0 {
                 gf = clone(*generic.valueRefAt(gi));
                 namedProofs = proofsNamed(arena, gf, &ctx.instances, &ctx.boundCalls);
                 arena = namedProofs.arena;
-                out.push(normalizeFunctionAssoc(closeStubDispatch(completeEnvs(&defs, namedProofs.fun, &ctx, true, true), &dispatch), &program.assocTypes));
+                cg = closeStubDispatch(completeEnvs(&defs, namedProofs.fun, &ctx, true, true), &dispatch);
+                out.push(if hasAssoc { normalizeFunctionAssoc(cg, &program.assocTypes) } else { cg });
             };
         };
     };
-    newEntry = normalizeFunctionAssoc(completeEntry(entry, ix, &markers, &markerEnv, &ctx), &program.assocTypes);
+    while size(&fnPool) > 0 [{ affirm size(fnPool) >= 0; }] shrinks size(fnPool) {
+        (fnPool2, f) = listPopValue(fnPool);
+        fnPool = fnPool2;
+        fi = size(&fnPool);
+        if fi >= 0 && fi < size(&slotOfFi) {
+            dst = get(&slotOfFi, fi);
+            if dst >= 0 && dst < size(&out) {
+                fnName = functionName(&f);
+                if HashSet::contains(&keptCopies, &fnName) { f = markCovered(f); };
+                cf = completeEnvs(&defs, f, &ctx, false, true);
+                out.set(dst, if hasAssoc { normalizeFunctionAssoc(cf, &program.assocTypes) } else { cf });
+            };
+        };
+    };
+    ce = completeEntry(entry, ix, &markers, &markerEnv, &ctx);
+    newEntry = if hasAssoc { normalizeFunctionAssoc(ce, &program.assocTypes) } else { ce };
     generics = HashSet::new(); for g in &program.generics { generics.insert(clone(g.name)); };
-    types = []; for t in &program.types { if !isDerived(&generics, &t.name) { types.push(normalizeRecordAssoc(clone(t), &program.assocTypes)); }; };
+    types = List::withCapacity(size(&program.types));
+    for t in &program.types {
+        if !isDerived(&generics, &t.name) {
+            types.push(if hasAssoc { normalizeRecordAssoc(clone(t), &program.assocTypes) } else { clone(t) });
+        };
+    };
     outInvs = [];
     seenInvs = HashSet::new();
     for invRow in &program.invariants {
@@ -718,5 +750,16 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
             outInvs.push(clone(mInv));
         };
     };
-    return FullProgram { defs: defs, types: types, invariants: outInvs, ghostFns: outGhostFns, arena: arena, functions: out, entry: newEntry, bounded: [], boundedFacts: [], instances: [], shared: shared, ..program };
+    program.defs = defs;
+    program.types = types;
+    program.invariants = outInvs;
+    program.ghostFns = outGhostFns;
+    program.arena = arena;
+    program.functions = out;
+    program.entry = newEntry;
+    program.bounded = [];
+    program.boundedFacts = [];
+    program.instances = [];
+    program.shared = shared;
+    return program;
 };

@@ -1,16 +1,16 @@
 import validation::context { canonicalContext, canonicalFacts, integerValueIn };
+import std::multimap::multimap { MultiMap };
 import validation::differences { semanticFacts };
 import data::validator::validator { ApplicationTerm, ConstantKind, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, isBuiltinFn, isLinearArithBuiltin };
-import validation::model { IntegerLookup, Joined, LinFact, LinPivot, LinTerm };
-import validation::relations { canonicalIn, containsValue, hasEquality, leastClasses };
-import validation::valint { viAdd, viEq, viFloorDiv, viFloorMod, viGcd, viGe, viGt, viIsNeg, viIsPos, viIsZero, viLimbCount, viLt, viMul, viNeg, viNegOne, viOne, viSmall, viSub, viZero };
+import validation::model { IntegerLookup, LinFact, LinPivot, LinTerm };
+import validation::relations { canonicalIn, hasEquality, leastClasses };
+import validation::valint { viAdd, viEq, viFloorDiv, viFloorMod, viGcd, viGe, viGt, viHashKey, viIsNeg, viIsPos, viIsZero, viLimbCount, viLt, viMul, viNeg, viNegOne, viOne, viSmall, viSub, viZero };
 
-fn linCoeff(terms: &List<LinTerm>, term: Int) -> ValInt {
+fn linCoeffIndex(terms: &List<LinTerm>, term: Int) -> Int {
     for tPosition in 0..size(terms) {
-        t = get(terms, tPosition);
-        if t.term = term { return clone(t.coeff); };
+        if get(terms, tPosition).term = term { return tPosition; };
     };
-    return viZero();
+    return -1;
 };
 
 // The terms with coeff added to term's: the position of a term already
@@ -34,54 +34,82 @@ fn linAddSmall(terms: List<LinTerm>, term: Int, coeff: Int) -> List<LinTerm> {
 };
 
 fn linDropTerm(terms: List<LinTerm>, term: Int) -> List<LinTerm> {
-    result = [];
-    for tPosition in 0..size(terms) {
-        t = get(terms, tPosition);
-        if t.term != term { result.push(clone(t)); };
+    n = size(terms);
+    for tPosition in 0..n {
+        if tPosition < size(terms) && get(terms, tPosition).term = term {
+            lastIdx = size(terms) - 1;
+            if tPosition < lastIdx && lastIdx >= 0 && lastIdx < size(terms) {
+                last = clone(get(terms, lastIdx));
+                terms.set(tPosition, last);
+            };
+            if size(terms) > 0 { terms.pop(); };
+            return terms;
+        };
     };
-    return result;
-};
-
-fn linScale(terms: &List<LinTerm>, factor: &ValInt) -> List<LinTerm> {
-    result = [];
-    for t in terms { result.push(LinTerm { term: t.term, coeff: viMul(&t.coeff, factor) }); };
-    return result;
+    return terms;
 };
 
 // Over integers a fact may be divided through by the gcd of its
 // coefficients, rounding the bound down: 2i - 2j <= 1 is i - j <= 0.
-fn linNormalize(fact: &LinFact) -> LinFact {
+fn linNormalizeOwn(fact: LinFact) -> LinFact {
     g = viZero();
-    for t in fact.terms { g = viGcd(&g, &t.coeff); };
     one = viOne();
-    if !viGt(&g, &one) { return clone(fact); };
-    terms = [];
-    for t in fact.terms { terms.push(LinTerm { term: t.term, coeff: viFloorDiv(&t.coeff, &g) }); };
+    unitGcd = false;
+    for tPosition in 0..size(fact.terms) {
+        if unitGcd = false {
+            g = viGcd(&g, &get(fact.terms, tPosition).coeff);
+            if viEq(&g, &one) { unitGcd = true; };
+        };
+    };
+    if unitGcd || !viGt(&g, &one) { return fact; };
+    terms = List::withCapacity(size(fact.terms));
+    for tPosition in 0..size(fact.terms) {
+        t = get(fact.terms, tPosition);
+        terms.push(LinTerm { term: t.term, coeff: viFloorDiv(&t.coeff, &g) });
+    };
     return LinFact { terms: terms, bound: viFloorDiv(&fact.bound, &g) };
 };
 
-fn linCombine(a: &LinFact, scaleA: &ValInt, b: &LinFact, scaleB: &ValInt) -> LinFact {
-    boundA = viMul(scaleA, &a.bound);
-    boundB = viMul(scaleB, &b.bound);
+fn linIsOne(x: &ValInt) -> Bool {
+    if x is ValInt::Small { return (x as ValInt::Small).v = 1; };
+    return false;
+};
+
+fn linCombineSkip(a: &LinFact, scaleA: &ValInt, b: &LinFact, scaleB: &ValInt, skipVar: Int) -> LinFact {
+    unitA = linIsOne(scaleA);
+    unitB = linIsOne(scaleB);
+    boundA = if unitA { clone(a.bound) } else { viMul(scaleA, &a.bound) };
+    boundB = if unitB { clone(b.bound) } else { viMul(scaleB, &b.bound) };
     bound = viAdd(&boundA, &boundB);
     // Guard against pathological exponential coefficient blowup (>960 bits) during elimination:
     // returning trivial `0 <= 1` is sound and drops only the over-large combination.
     if viLimbCount(&bound) > 32 { return LinFact { terms: [], bound: viOne() }; };
-    terms = [];
+    terms = List::withCapacity(size(a.terms) + size(b.terms));
     for tPosition in 0..size(a.terms) {
         t = get(a.terms, tPosition);
-        p = viMul(&t.coeff, scaleA);
-        if viLimbCount(&p) > 32 { return LinFact { terms: [], bound: viOne() }; };
-        terms = linAddTerm(terms, t.term, &p);
+        if t.term != skipVar {
+            if unitA {
+                if !viIsZero(&t.coeff) { terms.push(LinTerm { term: t.term, coeff: clone(t.coeff) }); };
+            } else {
+                p = viMul(&t.coeff, scaleA);
+                if viLimbCount(&p) > 32 { return LinFact { terms: [], bound: viOne() }; };
+                if !viIsZero(&p) { terms.push(LinTerm { term: t.term, coeff: p }); };
+            };
+        };
     };
     for tPosition in 0..size(b.terms) {
         t = get(b.terms, tPosition);
-        p = viMul(&t.coeff, scaleB);
-        if viLimbCount(&p) > 32 { return LinFact { terms: [], bound: viOne() }; };
-        terms = linAddTerm(terms, t.term, &p);
+        if t.term != skipVar {
+            if unitB {
+                terms = linAddTerm(terms, t.term, &t.coeff);
+            } else {
+                p = viMul(&t.coeff, scaleB);
+                if viLimbCount(&p) > 32 { return LinFact { terms: [], bound: viOne() }; };
+                terms = linAddTerm(terms, t.term, &p);
+            };
+        };
     };
-    combined = LinFact { terms: terms, bound: bound };
-    return linNormalize(&combined);
+    return linNormalizeOwn(LinFact { terms: terms, bound: bound });
 };
 
 fn linFact2(t1: Int, c1: Int, t2: Int, c2: Int, bound: ValInt) -> LinFact {
@@ -91,7 +119,18 @@ fn linFact2(t1: Int, c1: Int, t2: Int, c2: Int, bound: ValInt) -> LinFact {
 };
 
 fn linFacts(context: &ValidatorContext) -> List<LinFact> {
-    valueClasses = leastClasses(semanticFacts(context.equalities, context.applications, context.constants));
+    needValClasses = false;
+    for appPosition in 0..size(context.applications) {
+        if needValClasses = false {
+            app0 = get(context.applications, appPosition);
+            if size(app0.arguments) = 2 {
+                if isBuiltinFn(app0.function, ValidatorBuiltin::Div) || isBuiltinFn(app0.function, ValidatorBuiltin::Mod) || isBuiltinFn(app0.function, ValidatorBuiltin::Mul) {
+                    needValClasses = true;
+                };
+            };
+        };
+    };
+    let valueClasses: HashMap<Int, Int> = if needValClasses { leastClasses(semanticFacts(context.equalities, context.applications, context.constants)) } else { HashMap::new() };
     facts = [];
     one = viOne();
     for orderPosition in 0..size(context.orders) {
@@ -396,33 +435,39 @@ fn linSameFact(a: &LinFact, b: &LinFact) -> Bool {
     if size(a.terms) != size(b.terms) { return false; };
     for tPosition in 0..size(a.terms) {
         t = get(a.terms, tPosition);
-        bc = linCoeff(b.terms, t.term);
-        if !viEq(&bc, &t.coeff) { return false; };
+        bi = linCoeffIndex(b.terms, t.term);
+        if bi < 0 || bi >= size(b.terms) { return false; };
+        if !viEq(&get(b.terms, bi).coeff, &t.coeff) { return false; };
     };
     return true;
 };
 
 fn linDedup(facts: &List<LinFact>) -> List<LinFact> {
-    result = [];
+    result = List::withCapacity(size(facts));
+    let byKey: MultiMap<Int, Int> = MultiMap::withCapacity(size(facts));
     for fPosition in 0..size(facts) {
         f = get(facts, fPosition);
+        hk = intrinsic::bitXor(viHashKey(&f.bound), size(f.terms) * 65537);
         seen = false;
-        for gPosition in 0..size(result) {
-            if seen = false {
-                g = get(result, gPosition);
-                if linSameFact(f, g) { seen = true; };
+        cur = byKey.headIndex(&hk);
+        limit = byKey.totalValues();
+        nextLen = size(byKey.nextList());
+        steps = 0;
+        while cur >= 0 && cur < limit && steps < limit && seen = false [{
+            affirm steps >= 0; affirm steps <= limit;
+        }] shrinks limit - steps {
+            gIdx = *byKey.valueRefAt(cur);
+            if gIdx >= 0 && gIdx < size(result) {
+                if linSameFact(f, get(result, gIdx)) { seen = true; };
             };
+            if cur < nextLen { cur = byKey.nextIndex(cur); } else { cur = -1; };
+            steps = steps + 1;
         };
-        if seen = false { result.push(clone(f)); };
-    };
-    return result;
-};
-
-fn linRemoveTerm(values: &List<Int>, value: Int) -> List<Int> {
-    result = [];
-    for xPosition in 0..size(values) {
-        x = get(values, xPosition);
-        if x != value { result.push(x); };
+        if seen = false {
+            rIdx = size(result);
+            result.push(clone(f));
+            byKey.insert(hk, rIdx);
+        };
     };
     return result;
 };
@@ -431,6 +476,10 @@ fn linRemoveTerm(values: &List<Int>, value: Int) -> List<Int> {
 // eliminating every variable either derives 0 <= a negative bound, proving
 // the facts inconsistent, or it does not.
 fn linContradictionOrdered(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
+    for fPosition in 0..size(facts) {
+        f0 = get(facts, fPosition);
+        if size(f0.terms) = 0 && viIsNeg(&f0.bound) { return true; };
+    };
     current = clone(facts);
     for vPosition in 0..size(vars) {
         v = get(vars, vPosition);
@@ -440,10 +489,15 @@ fn linContradictionOrdered(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
         zero = [];
         for fPosition in 0..size(current) {
             f = get(current, fPosition);
-            c = linCoeff(f.terms, v);
-            if viIsPos(&c) { pos.push(LinPivot { fact: clone(f), coeff: c }); }
-            else if viIsNeg(&c) { neg.push(LinPivot { fact: clone(f), coeff: c }); }
-            else { zero.push(clone(f)); };
+            ci = linCoeffIndex(f.terms, v);
+            if ci >= 0 && ci < size(f.terms) {
+                c = &get(f.terms, ci).coeff;
+                if viIsPos(c) { pos.push(LinPivot { fact: clone(f), coeff: clone(*c) }); }
+                else if viIsNeg(c) { neg.push(LinPivot { fact: clone(f), coeff: clone(*c) }); }
+                else { zero.push(clone(f)); };
+            } else {
+                zero.push(clone(f));
+            };
         };
         next = zero;
         for fPosition in 0..size(pos) {
@@ -451,92 +505,161 @@ fn linContradictionOrdered(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
             for gPosition in 0..size(neg) {
                 g = get(neg, gPosition);
                 negG = viNeg(&g.coeff);
-                next.push(linCombine(&f.fact, &negG, &g.fact, &f.coeff));
-            };
-        };
-        current = next;
-        for fPosition in 0..size(current) {
-            f = get(current, fPosition);
-            if size(f.terms) = 0 {
-                if viIsNeg(&f.bound) { return true; };
-            };
-        };
-    };
-    return false;
-};
-
-fn linContradiction(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
-    if linContradictionOrdered(facts, vars) { return true; };
-    current = clone(facts);
-    remaining = clone(vars);
-    for round in 0..size(vars) {
-        if size(current) > 600 { return false; };
-        best = 0;
-        bestCost = 0;
-        found = false;
-        for vPosition in 0..size(remaining) {
-            v = get(remaining, vPosition);
-            posCount = 0;
-            negCount = 0;
-            for fPosition in 0..size(current) {
-                f = get(current, fPosition);
-                c = linCoeff(f.terms, v);
-                if viIsPos(&c) { posCount = posCount + 1; };
-                if viIsNeg(&c) { negCount = negCount + 1; };
-            };
-            if posCount + negCount > 0 {
-                cost = posCount * negCount;
-                if found = false || cost < bestCost {
-                    best = v;
-                    bestCost = cost;
-                    found = true;
+                comb = linCombineSkip(&f.fact, &negG, &g.fact, &f.coeff, v);
+                if size(comb.terms) = 0 {
+                    if viIsNeg(&comb.bound) { return true; };
+                } else {
+                    next.push(comb);
                 };
             };
         };
-        if found = false { return false; };
-        v = best;
-        pos = [];
-        neg = [];
-        zero = [];
-        for fPosition in 0..size(current) {
-            f = get(current, fPosition);
-            c = linCoeff(f.terms, v);
-            if viIsPos(&c) { pos.push(LinPivot { fact: clone(f), coeff: c }); }
-            else if viIsNeg(&c) { neg.push(LinPivot { fact: clone(f), coeff: c }); }
-            else { zero.push(clone(f)); };
-        };
-        next = zero;
-        for fPosition in 0..size(pos) {
-            f = get(pos, fPosition);
-            for gPosition in 0..size(neg) {
-                g = get(neg, gPosition);
-                negG = viNeg(&g.coeff);
-                next.push(linCombine(&f.fact, &negG, &g.fact, &f.coeff));
-            };
-        };
         current = next;
-        for fPosition in 0..size(current) {
-            f = get(current, fPosition);
-            if size(f.terms) = 0 {
-                if viIsNeg(&f.bound) { return true; };
-            };
-        };
-        nextVars = [];
-        for t in remaining { if t != v { nextVars.push(t); }; };
-        remaining = nextVars;
     };
     return false;
 };
 
-fn joinRelevant(relevant: HashSet<Int>, constantIds: &HashSet<Int>, a: Int, b: Int, throughConstants: Bool, constantPairsApart: Bool) -> Joined {
-    set = relevant;
-    if constantPairsApart && constantIds.contains(a) && constantIds.contains(b) { return Joined { set: set, grew: false }; };
+// Min-cost Fourier-Motzkin elimination: returns 1 = contradiction proved,
+// 0 = complete elimination with no budget cap and no non-unit integer rounding,
+// 2 = hit cap or saw non-unit coefficients (caller may try discovery order as fallback).
+fn linContradictionMinCost(facts: &List<LinFact>, vars: &List<Int>) -> Int {
+    allUnit = true;
+    for fPosition in 0..size(facts) {
+        f0 = get(facts, fPosition);
+        if size(f0.terms) = 0 && viIsNeg(&f0.bound) { return 1; };
+        if allUnit {
+            if size(f0.terms) > 2 || viLimbCount(&f0.bound) > 16 {
+                allUnit = false;
+            } else {
+                posT = 0;
+                negT = 0;
+                for ti in 0..size(f0.terms) {
+                    tc = &get(f0.terms, ti).coeff;
+                    if tc is ValInt::Small {
+                        tv = (tc as ValInt::Small).v;
+                        if tv = 1 { posT = posT + 1; }
+                        else if tv = -1 { negT = negT + 1; }
+                        else { allUnit = false; };
+                    } else {
+                        allUnit = false;
+                    };
+                };
+                if posT > 1 || negT > 1 { allUnit = false; };
+            };
+        };
+    };
+    current = clone(facts);
+    nVars = size(vars);
+    if nVars = 0 { return if allUnit { 0 } else { 2 }; };
+    let varIdx: HashMap<Int, Int> = HashMap::withCapacity(nVars * 2);
+    eliminated = List::withCapacity(nVars);
+    posCounts = List::withCapacity(nVars);
+    negCounts = List::withCapacity(nVars);
+    for vi in 0..nVars {
+        varIdx.insert(get(vars, vi), vi);
+        eliminated.push(false);
+        posCounts.push(0);
+        negCounts.push(0);
+    };
+    for round in 0..nVars {
+        if size(current) > 600 { return 2; };
+        for vi in 0..nVars {
+            if vi < size(posCounts) && vi < size(negCounts) {
+                posCounts.set(vi, 0);
+                negCounts.set(vi, 0);
+            };
+        };
+        for fPosition in 0..size(current) {
+            f = get(current, fPosition);
+            for tPosition in 0..size(f.terms) {
+                t = get(f.terms, tPosition);
+                ri = varIdx.lookup(t.term, -1);
+                if ri >= 0 && ri < nVars && ri < size(eliminated) && ri < size(posCounts) && ri < size(negCounts) {
+                    if get(eliminated, ri) = false {
+                        if viIsPos(&t.coeff) { prevP = get(posCounts, ri); posCounts.set(ri, prevP + 1); }
+                        else if viIsNeg(&t.coeff) { prevN = get(negCounts, ri); negCounts.set(ri, prevN + 1); };
+                    };
+                };
+            };
+        };
+        bestIdx = -1;
+        best = 0;
+        bestCost = 0;
+        for vPosition in 0..nVars {
+            if vPosition < size(eliminated) && vPosition < size(posCounts) && vPosition < size(negCounts) && get(eliminated, vPosition) = false {
+                pc = get(posCounts, vPosition);
+                nc = get(negCounts, vPosition);
+                if pc + nc > 0 {
+                    cost = pc * nc;
+                    if bestIdx < 0 || cost < bestCost {
+                        bestIdx = vPosition;
+                        best = get(vars, vPosition);
+                        bestCost = cost;
+                    };
+                };
+            };
+        };
+        if bestIdx < 0 { return if allUnit { 0 } else { 2 }; };
+        if bestIdx < size(eliminated) { eliminated.set(bestIdx, true); };
+        v = best;
+        // Free pure-sign projection when bestCost == 0: drop all facts mentioning v with zero combinations!
+        if bestCost = 0 {
+            zeroOnly = List::withCapacity(size(current));
+            for fPosition in 0..size(current) {
+                f = get(current, fPosition);
+                if linCoeffIndex(f.terms, v) < 0 { zeroOnly.push(clone(f)); };
+            };
+            current = zeroOnly;
+        } else {
+            pos = [];
+            neg = [];
+            zero = [];
+            for fPosition in 0..size(current) {
+                f = get(current, fPosition);
+                ci = linCoeffIndex(f.terms, v);
+                if ci >= 0 && ci < size(f.terms) {
+                    c = &get(f.terms, ci).coeff;
+                    if viIsPos(c) { pos.push(LinPivot { fact: clone(f), coeff: clone(*c) }); }
+                    else if viIsNeg(c) { neg.push(LinPivot { fact: clone(f), coeff: clone(*c) }); }
+                    else { zero.push(clone(f)); };
+                } else {
+                    zero.push(clone(f));
+                };
+            };
+            next = zero;
+            for fPosition in 0..size(pos) {
+                f = get(pos, fPosition);
+                for gPosition in 0..size(neg) {
+                    g = get(neg, gPosition);
+                    negG = viNeg(&g.coeff);
+                    comb = linCombineSkip(&f.fact, &negG, &g.fact, &f.coeff, v);
+                    if size(comb.terms) = 0 {
+                        if viIsNeg(&comb.bound) { return 1; };
+                    } else {
+                        next.push(comb);
+                    };
+                };
+            };
+            current = next;
+        };
+    };
+    return if allUnit { 0 } else { 2 };
+};
+
+fn linContradiction(facts: &List<LinFact>, vars: &List<Int>) -> Bool {
+    mc = linContradictionMinCost(facts, vars);
+    if mc = 1 { return true; };
+    if mc = 0 { return false; };
+    return linContradictionOrdered(facts, vars);
+};
+
+fn joinRelevantMut(relevant: &mut HashSet<Int>, constantIds: &HashSet<Int>, a: Int, b: Int, throughConstants: Bool, constantPairsApart: Bool) -> Bool writes(relevant) {
+    if constantPairsApart && constantIds.contains(a) && constantIds.contains(b) { return false; };
     grew = false;
-    aJoins = set.contains(a) && (throughConstants || constantIds.contains(a) = false);
-    bJoins = set.contains(b) && (throughConstants || constantIds.contains(b) = false);
-    if bJoins && set.contains(a) = false { set.insert(a); grew = true; };
-    if aJoins && set.contains(b) = false { set.insert(b); grew = true; };
-    return Joined { set: set, grew: grew };
+    aJoins = relevant.contains(a) && (throughConstants || constantIds.contains(a) = false);
+    bJoins = relevant.contains(b) && (throughConstants || constantIds.contains(b) = false);
+    if bJoins && relevant.insert(a) { grew = true; };
+    if aJoins && relevant.insert(b) { grew = true; };
+    return grew;
 };
 
 fn linearEntails(context: &ValidatorContext, left: Int, right: Int, bound: Int) -> Bool {
@@ -549,75 +672,127 @@ fn linearEntailsIn(context: &ValidatorContext, classes: &HashMap<Int, Int>, left
     return linearEntailsInVal(context, classes, left, right, &b);
 };
 
-fn linearEntailsInVal(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int, bound: &ValInt) -> Bool {
-    canon = canonicalContext(context, classes);
+struct LinearCache {
+    pub ready: Bool,
+    pub canon: ValidatorContext,
+    pub constantIds: HashSet<Int>,
+    pub allFacts: List<LinFact>
+};
+
+fn emptyLinearCache() -> LinearCache {
+    return LinearCache {
+        ready: false,
+        canon: ValidatorContext { equalities: [], applications: [], constants: [], orders: [], different: [], variants: [], fieldFunctions: [], constructorFunctions: [], constructorFields: [], differences: [] },
+        constantIds: HashSet::new(),
+        allFacts: []
+    };
+};
+
+fn ensureLinearCache(lc: &mut LinearCache, context: &ValidatorContext, classes: &HashMap<Int, Int>) -> Int writes(lc) {
+    if lc.ready { return 0; };
+    c = canonicalContext(context, classes);
+    let cIds: HashSet<Int> = HashSet::withCapacity(size(c.constants));
+    for ct in c.constants { if ct.kind is ConstantKind::IntConst { cIds.insert(ct.id); }; };
+    af = linFacts(&c);
+    lc.canon = c;
+    lc.constantIds = cIds;
+    lc.allFacts = af;
+    lc.ready = true;
+    return 0;
+};
+
+fn linearEntailsInValCached(lc: &mut LinearCache, context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int, bound: &ValInt) -> Bool writes(lc) {
+    d = ensureLinearCache(lc, context, classes);
     goalLeft = canonicalIn(classes, left);
     goalRight = canonicalIn(classes, right);
-    constantIds = HashSet::new();
-    for c in canon.constants { if c.kind is ConstantKind::IntConst { constantIds.insert(c.id); }; };
-    wideTerms = linearRelevant(canon, constantIds, goalLeft, goalRight, true);
-    wide = linearAttempt(canon, wideTerms, goalLeft, goalRight, bound);
+    wideTerms = linearRelevant(&lc.canon, &lc.constantIds, goalLeft, goalRight, true);
+    wide = linearAttemptFacts(&lc.allFacts, &wideTerms, goalLeft, goalRight, bound);
     if wide != 2 { return wide = 1; };
-    narrowTerms = linearRelevant(canon, constantIds, goalLeft, goalRight, false);
+    narrowTerms = linearRelevant(&lc.canon, &lc.constantIds, goalLeft, goalRight, false);
     if narrowTerms.size() >= wideTerms.size() { return false; };
-    return linearAttempt(canon, narrowTerms, goalLeft, goalRight, bound) = 1;
+    return linearAttemptFacts(&lc.allFacts, &narrowTerms, goalLeft, goalRight, bound) = 1;
+};
+
+fn linearEntailsInCached(lc: &mut LinearCache, context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int, bound: Int) -> Bool writes(lc) {
+    b = viSmall(bound);
+    return linearEntailsInValCached(lc, context, classes, left, right, &b);
+};
+
+fn linearEntailsEqualInCached(lc: &mut LinearCache, context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int) -> Bool writes(lc) {
+    d = ensureLinearCache(lc, context, classes);
+    goalLeft = canonicalIn(classes, left);
+    goalRight = canonicalIn(classes, right);
+    zero = viZero();
+    wideTerms = linearRelevant(&lc.canon, &lc.constantIds, goalLeft, goalRight, true);
+    wide1 = linearAttemptFacts(&lc.allFacts, &wideTerms, goalLeft, goalRight, &zero);
+    ok1 = if wide1 != 2 { wide1 = 1 } else {
+        narrowTerms = linearRelevant(&lc.canon, &lc.constantIds, goalLeft, goalRight, false);
+        if narrowTerms.size() >= wideTerms.size() { false } else { linearAttemptFacts(&lc.allFacts, &narrowTerms, goalLeft, goalRight, &zero) = 1 }
+    };
+    if !ok1 { return false; };
+    wide2 = linearAttemptFacts(&lc.allFacts, &wideTerms, goalRight, goalLeft, &zero);
+    if wide2 != 2 { return wide2 = 1; };
+    narrowTerms2 = linearRelevant(&lc.canon, &lc.constantIds, goalRight, goalLeft, false);
+    if narrowTerms2.size() >= wideTerms.size() { return false; };
+    return linearAttemptFacts(&lc.allFacts, &narrowTerms2, goalRight, goalLeft, &zero) = 1;
+};
+
+fn linearEntailsInVal(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int, bound: &ValInt) -> Bool {
+    lc = emptyLinearCache();
+    return linearEntailsInValCached(&mut lc, context, classes, left, right, bound);
 };
 
 fn linearRelevant(canon: &ValidatorContext, constantIds: &HashSet<Int>, goalLeft: Int, goalRight: Int, throughConstants: Bool) -> HashSet<Int> {
     relevant = HashSet::new();
     relevant.insert(goalLeft);
     relevant.insert(goalRight);
+    maxRounds = 2 * (size(canon.equalities) + size(canon.orders) + size(canon.differences)) + 2 * size(canon.applications) + 2;
+    round = 0;
     growing = true;
-    for round in 0..2 * (size(canon.equalities) + size(canon.orders) + size(canon.differences)) + 2 * size(canon.applications) + 2 {
-        if growing {
-            Joined { set: relevant, grew: growing } = relevantRound(canon, constantIds, relevant, throughConstants);
-        };
+    while growing && round < maxRounds [{ affirm round >= 0; affirm round <= maxRounds; }] shrinks maxRounds - round {
+        growing = relevantRoundMut(canon, constantIds, &mut relevant, throughConstants);
+        round = round + 1;
     };
     return relevant;
 };
 
-fn relevantRound(canon: &ValidatorContext, constantIds: &HashSet<Int>, given: HashSet<Int>, throughConstants: Bool) -> Joined {
-    relevant = given;
+fn relevantRoundMut(canon: &ValidatorContext, constantIds: &HashSet<Int>, relevant: &mut HashSet<Int>, throughConstants: Bool) -> Bool writes(relevant) {
     grew = false;
     for fPosition in 0..size(canon.equalities) {
-        Joined { set: relevant, grew: g } = joinRelevant(relevant, constantIds, get(canon.equalities, fPosition).left, get(canon.equalities, fPosition).right, throughConstants, false);
-        if g { grew = true; };
+        if joinRelevantMut(relevant, constantIds, get(canon.equalities, fPosition).left, get(canon.equalities, fPosition).right, throughConstants, false) { grew = true; };
     };
     for fPosition in 0..size(canon.orders) {
-        Joined { set: relevant, grew: g } = joinRelevant(relevant, constantIds, get(canon.orders, fPosition).smaller, get(canon.orders, fPosition).greater, throughConstants, true);
-        if g { grew = true; };
+        if joinRelevantMut(relevant, constantIds, get(canon.orders, fPosition).smaller, get(canon.orders, fPosition).greater, throughConstants, true) { grew = true; };
     };
     for fPosition in 0..size(canon.differences) {
-        Joined { set: relevant, grew: g } = joinRelevant(relevant, constantIds, get(canon.differences, fPosition).left, get(canon.differences, fPosition).right, throughConstants, true);
-        if g { grew = true; };
+        if joinRelevantMut(relevant, constantIds, get(canon.differences, fPosition).left, get(canon.differences, fPosition).right, throughConstants, true) { grew = true; };
     };
     for appPosition in 0..size(canon.applications) {
-        Joined { set: relevant, grew: g } = joinApplication(relevant, constantIds, get(canon.applications, appPosition), throughConstants);
-        if g { grew = true; };
+        if joinApplicationMut(relevant, constantIds, get(canon.applications, appPosition), throughConstants) { grew = true; };
     };
-    return Joined { set: relevant, grew: grew };
+    return grew;
 };
 
-fn joinApplication(given: HashSet<Int>, constantIds: &HashSet<Int>, app: &ApplicationTerm, throughConstants: Bool) -> Joined {
-    relevant = given;
-    if !(app.function is ValidatorFn::Builtin) { return Joined { set: relevant, grew: false }; };
-    if isLinearArithBuiltin((app.function as ValidatorFn::Builtin).op) = false { return Joined { set: relevant, grew: false }; };
+fn joinApplicationMut(relevant: &mut HashSet<Int>, constantIds: &HashSet<Int>, app: &ApplicationTerm, throughConstants: Bool) -> Bool writes(relevant) {
+    if !(app.function is ValidatorFn::Builtin) { return false; };
+    if isLinearArithBuiltin((app.function as ValidatorFn::Builtin).op) = false { return false; };
     hit = relevant.contains(app.id) && (throughConstants || constantIds.contains(app.id) = false);
     for arg in app.arguments {
         if relevant.contains(arg) && (throughConstants || constantIds.contains(arg) = false) { hit = true; };
     };
-    if hit = false { return Joined { set: relevant, grew: false }; };
+    if hit = false { return false; };
     grew = false;
-    if relevant.contains(app.id) = false { relevant.insert(app.id); grew = true; };
-    for arg in app.arguments { if relevant.contains(arg) = false { relevant.insert(arg); grew = true; }; };
-    return Joined { set: relevant, grew: grew };
+    if relevant.insert(app.id) { grew = true; };
+    for arg in app.arguments { if relevant.insert(arg) { grew = true; }; };
+    return grew;
 };
 
 // 1 when the facts over the relevant terms and the goal's negation are
 // contradictory, 0 when they are not, 2 when they are past the budget
-fn linearAttempt(canon: &ValidatorContext, relevant: &HashSet<Int>, goalLeft: Int, goalRight: Int, bound: &ValInt) -> Int {
+fn linearAttemptFacts(allFacts: &List<LinFact>, relevant: &HashSet<Int>, goalLeft: Int, goalRight: Int, bound: &ValInt) -> Int {
     kept = [];
-    for f in linFacts(canon) {
+    for fPosition in 0..size(allFacts) {
+        f = get(allFacts, fPosition);
         use = true;
         for t in f.terms { if relevant.contains(t.term) = false { use = false; }; };
         if use { kept.push(clone(f)); };
@@ -628,11 +803,12 @@ fn linearAttempt(canon: &ValidatorContext, relevant: &HashSet<Int>, goalLeft: In
     facts.push(linFact2(goalLeft, -1, goalRight, 1, viSub(&negBound, &one)));
     if size(facts) > 160 { return 2; };
     vars = [];
+    let seenVars: HashSet<Int> = HashSet::withCapacity(32);
     for fPosition in 0..size(facts) {
         f = get(facts, fPosition);
         for tPosition in 0..size(f.terms) {
             t = get(f.terms, tPosition);
-            if containsValue(vars, t.term) = false { vars.push(t.term); };
+            if seenVars.insert(t.term) { vars.push(t.term); };
         };
     };
     if size(vars) > 48 { return 2; };
