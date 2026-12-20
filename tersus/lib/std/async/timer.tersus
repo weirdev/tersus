@@ -1,0 +1,459 @@
+// Non-blocking async timers (Sleep, Timeout<F>, Elapsed) backed by a shared lazily-started
+// futex timer daemon thread (torn down cleanly on process exit in std::sys::exit).
+
+import std::core::types { List, Option, Result };
+import std::core::storage { listPopValue };
+import std::core::ownership { Clone, Copy, Drop };
+import std::eq { Eq };
+import std::string { String, Format };
+import std::time { Duration, Instant };
+import std::atomic::atomic { Ordering, load32Ord, load64Ord, store64Ord, rmw32Add, rmw64Add, cmpxchg64Raw };
+import std::sys::mem { rtWordAddr, slotTimerDriverState, rtThreadBackend };
+import std::sys::alloc { rtFreePtr };
+import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWaitTimeout, sysFutexWakeAll };
+import std::sync::channel { MpmcChannel, MpmcRing, RecvResult, SendResult };
+import std::sync::park { defaultBackend };
+import std::thread { JoinHandle };
+import std::task::task { Poll, Waker, Context };
+import std::future::future { Future };
+import std::async::waiter { wakeAllWakers };
+
+// Error returned by Timeout<F> when the deadline elapses before the inner future resolves.
+struct Elapsed { };
+impl Clone for Elapsed { };
+impl Copy for Elapsed { };
+impl Eq for Elapsed { };
+
+impl Format for Elapsed {
+    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }] {
+        return out.pushStrView("deadline has elapsed");
+    };
+};
+
+// ---------------- Shared Futex Timer Driver ----------------
+//
+// 4-state slot in @tersus_rt_state[slotTimerDriverState()]:
+//   0    = uninitialized
+//   1    = initializing (contending callers futex-wait until != 1)
+//   2    = permanently shut down (process exit)
+//   > 2  = live `meta` page (4096 bytes):
+//     +16   : closed (i64 atomic: 0 = open, 1 = shutting down)
+//     +24   : wakeSeq (u32 atomic futex word bumped on every new command / shutdown)
+//     +32   : daemon OS thread handle (i64)
+//     +40   : backendMode (i64: 0 = LinuxClone, 1 = PosixPthread, 2 = InlineSequential)
+//     +48   : daemon spawnTask slot ptr (i64, freed at exit teardown)
+//     +56   : nextTimerId (i64 atomic monotonic counter, ids start at 1)
+//     +88   : queueCtrlAddr (i64, cap-1 MpmcChannel<List<TimerCmd>> unbounded batch mailbox)
+//     +96   : queueCap (i64 = 1)
+//     +104  : ringWord (i64)
+//     +112  : ringPtr (i64)
+
+enum TimerCmd {
+    Register { id: Int, deadline: Instant, waker: Waker },
+    Cancel { id: Int },
+};
+
+struct TimerEntry {
+    pub id: Int,
+    pub deadline: Instant,
+    pub waker: Waker,
+};
+
+fn upsertTimerEntry(entries: &mut List<TimerEntry>, id: Int, deadline: Instant, waker: Waker) -> Int [{ }] [{ }] ~ {
+    old = mem::replace(entries, []);
+    n = size(&old);
+    let kept: List<TimerEntry> = List::withCapacity(n + 1);
+    replaced = false;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        cur = get(&old, i);
+        if cur.id = id {
+            kept.push(TimerEntry { id: id, deadline: deadline, waker: waker.clone() });
+            replaced = true;
+        } else {
+            kept.push(TimerEntry { id: cur.id, deadline: cur.deadline, waker: cur.waker.clone() });
+        };
+        i = i + 1;
+    };
+    if !replaced {
+        kept.push(TimerEntry { id: id, deadline: deadline, waker: waker });
+    };
+    dOld = mem::replace(entries, kept);
+    return 0;
+};
+
+fn cancelTimerEntry(entries: &mut List<TimerEntry>, id: Int) -> Int [{ }] [{ }] ~ {
+    old = mem::replace(entries, []);
+    n = size(&old);
+    let kept: List<TimerEntry> = List::withCapacity(n);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        cur = get(&old, i);
+        if cur.id != id {
+            kept.push(TimerEntry { id: cur.id, deadline: cur.deadline, waker: cur.waker.clone() });
+        };
+        i = i + 1;
+    };
+    dOld = mem::replace(entries, kept);
+    return 0;
+};
+
+struct FirePassOut {
+    pub hasNext: Bool,
+    pub nextDeadline: Instant,
+    pub toWake: List<Waker>,
+};
+
+fn partitionExpiredTimers(entries: &mut List<TimerEntry>, now: &Instant) -> FirePassOut [{ }] [{ }] ~ {
+    old = mem::replace(entries, []);
+    n = size(&old);
+    let kept: List<TimerEntry> = List::withCapacity(n);
+    let toWake: List<Waker> = [];
+    hasNext = false;
+    nextD = Instant { secs: 0, nanos: 0 };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        cur = get(&old, i);
+        if now.isAtOrAfter(&cur.deadline) {
+            toWake.push(cur.waker.clone());
+        } else {
+            if !hasNext || cur.deadline.isBefore(&nextD) {
+                hasNext = true;
+                nextD = cur.deadline;
+            };
+            kept.push(TimerEntry { id: cur.id, deadline: cur.deadline, waker: cur.waker.clone() });
+        };
+        i = i + 1;
+    };
+    dOld = mem::replace(entries, kept);
+    return FirePassOut { hasNext: hasNext, nextDeadline: nextD, toWake: toWake };
+};
+
+fn applyTimerBatch(entries: &mut List<TimerEntry>, batch: List<TimerCmd>) -> Int [{ }] [{ }] ~ {
+    // Reverse so listPopValue drains in original FIFO enqueue order without cloning Wakers.
+    let rev: List<TimerCmd> = List::withCapacity(size(&batch));
+    cur = batch;
+    while size(&cur) > 0 [{ }] shrinks size(cur) {
+        (cur2, cmd) = listPopValue(cur);
+        cur = cur2;
+        rev.push(cmd);
+    };
+    while size(&rev) > 0 [{ }] shrinks size(rev) {
+        (rev2, cmd) = listPopValue(rev);
+        rev = rev2;
+        match cmd {
+            TimerCmd::Register { id: id, deadline: dl, waker: w } => {
+                dU = upsertTimerEntry(entries, id, dl, w);
+            },
+            TimerCmd::Cancel { id: id } => {
+                dC = cancelTimerEntry(entries, id);
+            },
+        };
+    };
+    return 0;
+};
+
+fn runTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> Int [{ }] [{ }] ~ {
+    let entries: List<TimerEntry> = [];
+    running = true;
+    while running [{ }] ~ {
+        seq = load32Ord(meta + 24, Ordering::Acquire);
+        // Swap out the unbounded batch token and immediately return a fresh empty batch
+        // BEFORE applying commands or invoking wakers, so reentrant Waker callbacks on this
+        // daemon thread can enqueue unbounded Register/Cancel commands without ever blocking.
+        r = cmdCh.recv();
+        match r {
+            RecvResult::Value { value: batch } => {
+                let fresh: List<TimerCmd> = [];
+                sr = cmdCh.send(fresh);
+                if sr is SendResult::Closed {
+                    running = false;
+                } else {
+                    dA = applyTimerBatch(&mut entries, batch);
+                };
+            },
+            RecvResult::Closed => {
+                running = false;
+            },
+        };
+        if running && load64Ord(meta + 16, Ordering::Acquire) != 0 {
+            running = false;
+        };
+        if running {
+            now = Instant::now();
+            fp = partitionExpiredTimers(&mut entries, &now);
+            dW = wakeAllWakers(fp.toWake);
+            // Re-check closed & wakeSeq before parking on futex.
+            if load64Ord(meta + 16, Ordering::Acquire) != 0 {
+                running = false;
+            } else if load32Ord(meta + 24, Ordering::Acquire) = seq {
+                if !fp.hasNext {
+                    dw0 = sysFutexWait(meta + 24, seq);
+                } else {
+                    now2 = Instant::now();
+                    waitNs = fp.nextDeadline.durationSince(&now2).asNanos();
+                    if waitNs > 0 {
+                        dw1 = sysFutexWaitTimeout(meta + 24, seq, waitNs);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn spawnTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> JoinHandle [{ }] [{ }] ~ {
+    return JoinHandle::spawn(move fn(self) -> Int ~ => runTimerDaemon(cmdCh, meta));
+};
+
+fn attachTimerQueue(meta: Int) -> MpmcChannel<List<TimerCmd>> [{ }] [{ }] {
+    qCtrl = load64Ord(meta + 88, Ordering::Acquire);
+    qCap = load64Ord(meta + 96, Ordering::Acquire);
+    if qCap <= 0 { qCap = 1; };
+    ringWord = load64Ord(meta + 104, Ordering::Acquire);
+    ringPtr = load64Ord(meta + 112, Ordering::Acquire);
+    dAdd = rmw64Add(qCtrl + 64, 1, Ordering::Relaxed);
+    let ring: MpmcRing<List<TimerCmd>> = MpmcRing::attachShared(
+        Addr::fromInt(ringWord),
+        Addr::fromInt(ringPtr),
+        qCap,
+        Addr::fromInt(qCtrl)
+    );
+    return MpmcChannel::fromAttached(qCtrl, ring, qCap, defaultBackend());
+};
+
+fn ensureTimerDriver() -> Int [{ }] [{ }] ~ {
+    slotAddr = rtWordAddr(slotTimerDriverState());
+    cur = load64Ord(slotAddr, Ordering::Acquire);
+    if cur > 2 { return cur; };
+    if cur = 2 { return 0; };
+    bkMode = rtThreadBackend();
+    if bkMode = 2 { return 0; };
+    while cur = 0 || cur = 1 [{ }] ~ {
+        if cur = 0 {
+            prev = cmpxchg64Raw(slotAddr, 0, 1, Ordering::AcqRel, Ordering::Acquire);
+            if prev = 0 {
+                qCap = 1;
+                meta = pageAlloc(4096);
+                if meta = 0 {
+                    dFail0 = store64Ord(slotAddr, 0, Ordering::Release);
+                    dWkF0 = sysFutexWakeAll(slotAddr);
+                    return 0;
+                };
+                let q: MpmcChannel<List<TimerCmd>> = MpmcChannel::bounded(qCap);
+                let initBatch: List<TimerCmd> = [];
+                dSeed = q.send(initBatch);
+                qCtrl = q.ctrlAddr();
+                if qCtrl = 0 {
+                    dfM0 = pageFree(meta, 4096);
+                    dFail1 = store64Ord(slotAddr, 0, Ordering::Release);
+                    dWkF1 = sysFutexWakeAll(slotAddr);
+                    return 0;
+                };
+                d0 = store64Ord(meta + 16, 0, Ordering::Release);
+                d1 = store64Ord(meta + 24, 0, Ordering::Release);
+                d2 = store64Ord(meta + 32, 0, Ordering::Release);
+                d3 = store64Ord(meta + 40, bkMode, Ordering::Release);
+                d4 = store64Ord(meta + 48, 0, Ordering::Release);
+                d5 = store64Ord(meta + 56, 0, Ordering::Release);
+                (ringWord, ringPtr) = q.ringRawParts();
+                d6 = store64Ord(meta + 88, qCtrl, Ordering::Release);
+                d7 = store64Ord(meta + 96, qCap, Ordering::Release);
+                d8 = store64Ord(meta + 104, ringWord, Ordering::Release);
+                d9 = store64Ord(meta + 112, ringPtr, Ordering::Release);
+                jh = spawnTimerDaemon(q, meta);
+                (h, sPtr) = jh.intoRawParts();
+                if h = 0 {
+                    if sPtr != 0 { dfS = rtFreePtr(sPtr); };
+                    dfM1 = pageFree(meta, 4096);
+                    dFail2 = store64Ord(slotAddr, 0, Ordering::Release);
+                    dWkF2 = sysFutexWakeAll(slotAddr);
+                    return 0;
+                };
+                dH = store64Ord(meta + 32, h, Ordering::Release);
+                dS = store64Ord(meta + 48, sPtr, Ordering::Release);
+                dPub = store64Ord(slotAddr, meta, Ordering::Release);
+                dWk = sysFutexWakeAll(slotAddr);
+                return meta;
+            };
+        } else {
+            dw = sysFutexWait(slotAddr, 1);
+        };
+        cur = load64Ord(slotAddr, Ordering::Acquire);
+        if cur = 2 { return 0; };
+    };
+    return if cur > 2 { cur } else { 0 };
+};
+
+fn sendTimerCmd(meta: Int, cmdIn: TimerCmd) -> Bool [{ }] [{ }] ~ {
+    if meta <= 2 || load64Ord(meta + 16, Ordering::Acquire) != 0 { return false; };
+    q = attachTimerQueue(meta);
+    // Take the sole unbounded batch token, append cmdIn, and immediately return it.
+    // The daemon never holds this token across wakeAllWakers or futex waits, so even
+    // reentrant Waker callbacks on the daemon thread enqueue unbounded commands without deadlock.
+    rr = q.recv();
+    return match rr {
+        RecvResult::Value { value: batch0 } => {
+            batch = batch0;
+            batch.push(cmdIn);
+            sr = q.send(batch);
+            match sr {
+                SendResult::Sent => {
+                    dSeq = rmw32Add(meta + 24, 1, Ordering::Release);
+                    dWk = sysFutexWakeAll(meta + 24);
+                    true
+                },
+                SendResult::Closed { value: dropped } => false,
+            }
+        },
+        RecvResult::Closed => false,
+    };
+};
+
+fn cancelTimerIfActive(regId: Int) -> Int [{ }] [{ }] ~ {
+    if regId <= 0 { return 0; };
+    meta = load64Ord(rtWordAddr(slotTimerDriverState()), Ordering::Acquire);
+    if meta <= 2 { return 0; };
+    d = sendTimerCmd(meta, TimerCmd::Cancel { id: regId });
+    return 0;
+};
+
+// ---------------- Sleep Future ----------------
+
+// Affine async timer future that resolves when CLOCK_MONOTONIC reaches `deadline`.
+// Dropping before completion cancels its registration in the background timer daemon.
+struct Sleep {
+    deadline: Instant,
+    regId: Int,
+    fired: Bool,
+};
+
+impl Drop for Sleep {
+    fn drop(self: Self) -> Int ~ {
+        if !self.fired && self.regId > 0 {
+            d = cancelTimerIfActive(self.regId);
+        };
+        return 0;
+    };
+};
+
+impl Sleep {
+    fn deadline(self: &Self) -> Instant [{ }] [{ }] {
+        return self.deadline;
+    };
+
+    fn isElapsed(self: &Self) -> Bool [{ }] [{ }] {
+        return self.fired || Instant::now().isAtOrAfter(&self.deadline);
+    };
+
+    fn cancelNow(self: &mut Self) -> Int writes(self) [{ }] [{ }] ~ {
+        if (*self).regId > 0 {
+            d = cancelTimerIfActive((*self).regId);
+            (*self).regId = 0;
+        };
+        (*self).fired = true;
+        return 0;
+    };
+
+    fn reset(self: &mut Self, newDeadline: Instant) -> Int writes(self) [{ }] [{ }] ~ {
+        if (*self).regId > 0 {
+            d = cancelTimerIfActive((*self).regId);
+            (*self).regId = 0;
+        };
+        (*self).deadline = newDeadline;
+        (*self).fired = false;
+        return 0;
+    };
+};
+
+impl Future for Sleep {
+    type Output = Int;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Int> writes(self) [{ }] [{ }] ~ {
+        if (*self).fired || Instant::now().isAtOrAfter(&(*self).deadline) {
+            (*self).regId = 0;
+            (*self).fired = true;
+            return Poll::Ready { value: 0 };
+        };
+        meta = ensureTimerDriver();
+        if meta <= 2 {
+            // Driver unavailable (inline backend or process shutting down): resolve immediately.
+            (*self).fired = true;
+            return Poll::Ready { value: 0 };
+        };
+        if (*self).regId <= 0 {
+            (*self).regId = rmw64Add(meta + 56, 1, Ordering::Relaxed) + 1;
+        };
+        ok = sendTimerCmd(meta, TimerCmd::Register { id: (*self).regId, deadline: (*self).deadline, waker: cx.cloneWaker() });
+        if !ok || Instant::now().isAtOrAfter(&(*self).deadline) {
+            dC2 = cancelTimerIfActive((*self).regId);
+            (*self).regId = 0;
+            (*self).fired = true;
+            return Poll::Ready { value: 0 };
+        };
+        return Poll::Pending;
+    };
+};
+
+fn sleepUntil(deadline: Instant) -> Sleep [{ }] [{ }] {
+    return Sleep { deadline: deadline, regId: 0, fired: false };
+};
+
+fn sleep(dur: Duration) -> Sleep [{ }] [{ }] {
+    if dur.isZero() {
+        return Sleep { deadline: Instant::now(), regId: 0, fired: true };
+    };
+    return sleepUntil(Instant::now().saturatingAdd(dur));
+};
+
+// ---------------- Timeout<F> Combinator ----------------
+
+// Races inner future `F` against `Sleep`, polling `F` first so an already-ready future
+// succeeds even with Duration::zero(). Drops `F` cleanly on expiry and cancels `Sleep` on Ok.
+struct Timeout<F: Future> {
+    inner: Option<F>,
+    timer: Sleep,
+};
+
+impl<F: Future> Future for Timeout<F> {
+    type Output = Result<F::Output, Elapsed>;
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Result<F::Output, Elapsed>> [{ }] [{ }] ~ {
+        taken = mem::replace(&mut (*self).inner, Option::None);
+        match taken {
+            Option::Some { value: f0 } => {
+                f = f0;
+                rf = &mut f;
+                match rf.poll(&mut *cx) {
+                    Poll::Ready { value: v } => {
+                        dCancel = (*self).timer.cancelNow();
+                        return Poll::Ready { value: Result::Ok { value: v } };
+                    },
+                    Poll::Pending => {
+                        (*self).inner = Option::Some { value: f };
+                    },
+                };
+            },
+            Option::None => {
+                return Poll::Pending;
+            },
+        };
+        rt = &mut (*self).timer;
+        match rt.poll(&mut *cx) {
+            Poll::Ready { value: ignored } => {
+                // Drop inner future promptly once deadline has elapsed.
+                dDrop = mem::replace(&mut (*self).inner, Option::None);
+                return Poll::Ready { value: Result::Err { error: Elapsed {} } };
+            },
+            Poll::Pending => {
+                return Poll::Pending;
+            },
+        };
+    };
+};
+
+fn timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F> [{ }] [{ }] {
+    return Timeout<F> { inner: Option::Some { value: fut }, timer: sleepUntil(deadline) };
+};
+
+fn timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F> [{ }] [{ }] {
+    return Timeout<F> { inner: Option::Some { value: fut }, timer: sleep(dur) };
+};
