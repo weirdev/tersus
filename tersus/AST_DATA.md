@@ -1,13 +1,9 @@
 # AST as data
 
-`AstData` and `lib/ast_reader/ast_reader.tersus` exchange syntax without
-running the proof engine. The parsed format is the production parser boundary.
-The elaborated format remains a bridge for the MIR lowering port in
-`REPLACING_HASKELL.md`; elaboration remains in Haskell, while
-`ValidatorNative` runs the validator written in Tersus. The interface and
-builtin-table formats and the elaboration request (below) are the data an
-elaborator written in Tersus works from (`REPLACING_HASKELL.md`, "Moving
-elaboration into Tersus").
+The native frontend exchanges AST and interface data without running the proof
+engine. The current formats are described under [Versioned ownership transport](#versioned-ownership-transport)
+and [The parser written in Tersus](#the-parser-written-in-tersus). References to
+the former Haskell frontend and version-1 AST are historical.
 
 ## APIs
 
@@ -79,9 +75,12 @@ No `Iota`, solver, term table, rule environment or proof-engine execution state
 is serialized. Syntactic axioms and proofs are `AxiomDef` and `ProofDef`, not
 an execution `RuleContext`.
 
-## Version 1
+## Version 1 (historical)
 
-The first record is exactly one of:
+The original Haskell frontend used the headers below. The current native AST
+reader rejects version 1; one-shot parser replies use `tersus-ast 2 parsed`.
+
+The first record was exactly one of:
 
 ```
 tersus-ast 1 parsed
@@ -304,7 +303,10 @@ record exceeding the limit; they never wrap, truncate or emit unreadable
 data. Those cases are not supported by the exact MIR representation;
 integer **value** literals have no such numeric limit.
 
-## Elaboration requests
+## Elaboration requests (historical)
+
+This section describes the retired version-1 elaboration envelope. See
+[Versioned ownership transport](#versioned-ownership-transport) for the current protocol.
 
 An elaborator answers a request for one module (`ElaborateRequest`). The request
 is the module, whether it predeclares its own types (a package module does),
@@ -505,10 +507,9 @@ snapshot so its Unicode predicates match the serving Haskell compiler.
 
 ## The parser written in Tersus
 
-`lib/parser/parser.tersus` is a hand-written parser over bytes (in the manner of
-`lib/mir/mir_reader/mir_reader.tersus`) for the whole language. It builds the arena of
-this document directly and writes `tersus-ast 1 parsed` for it, byte for byte
-as `AstData.writeParsed` writes the decoded syntax,
+`lib/parser/syntax/syntax.tersus` builds the AST arena from lexer tokens.
+Its sibling `lib/parser/syntax/request.tersus` reads parser requests and
+serializes declaration seeds and replies. It writes `tersus-ast 2 parsed`,
 including every desugaring (a statement `match` becomes an `if` chain of `Is` and
 `Project`; an expression `match` keeps scoped bindings and a yielding `IfExpr`
 chain, and `if let` uses the same projections in its success branch; a `for`
@@ -537,8 +538,9 @@ a missing native executable is rebuilt through the existing cache lock.
 The pure cached library/program values are read after successful IO bootstrap,
 not used as a mutable-configuration or retry interface.
 
-The parser executables answer the file protocol in `src/FileParserProtocol.hs`
-(the compiler's loads parse in the elaborator's process instead):
+The frontend's one-shot `__tersus_fe parse` entry reads and writes these
+records through `lib/parser/syntax/request.tersus`. Package loads use the grammar
+in-process instead:
 
 ```
 tersus-file-parse 1
@@ -549,10 +551,10 @@ source <UTF-8 byte count>
 <exact source bytes, to EOF>
 ```
 
-The declarations carry all ten `ParsedFile.Decls` fields: constructors, types,
-Self name/type, type parameters, generics, impl parameters, own-Clone status,
-location mode and field types. Records require LF terminators; duplicate keys,
-invalid counts, unsupported types and invalid UTF-8 are rejected.
+The seed carries constructors, types, the `Self` name and type, type
+parameters, generics, impl parameters, own-Clone status, location mode, and
+field types. Records require LF terminators; duplicate keys, invalid counts,
+unsupported types, and invalid UTF-8 are rejected.
 
 A successful reply is:
 
@@ -564,14 +566,15 @@ decls
 ... final declarations ...
 endDecls
 ast
-tersus-ast 1 parsed
+tersus-ast 2 parsed
 ... AST records ...
 root <id>
 ```
 
-The AST suffix is decoded by the unchanged `AstData.readParsed`, including
-its single-use tree, stage, position and trailing-record checks. The parser
-returns no value on success: stdout ends at the AST root, with no extra `0`.
+Callers can decode the AST suffix with `parseAstLines` or `parseAstStr` in
+`lib/data/reader/reader.tersus`. The reader checks the stage and single-use tree
+and rejects trailing records. On success, stdout ends at the AST root with no
+extra `0`.
 A syntax refusal returns `1` and writes its diagnostic to stderr. The runtime
 prints `1\n`; its process exit may still be successful. A nonzero process exit
 is always a tool failure, even when stdout resembles an AST.
