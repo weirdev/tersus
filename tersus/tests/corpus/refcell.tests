@@ -558,3 +558,400 @@ s = S { xs: [3, 4] };
 return 0;
 
 END
+CASE refcell / in-place Peek views: match e, match &e, for c in &cells, field view, Cell & RawCell
+KIND run-eq
+EXPECT 3
+55
+
+SOURCE 2399
+import std::cell { Cell, RawCell, CellPerm, RefCell };
+
+enum HeldRef { Held { slot: RefCell<Option<List<Int>>> }, Empty };
+enum HeldCell { Held { c: Cell<Int> }, Empty };
+enum HeldRaw { Held { rc: RawCell<Int> } };
+struct SlotWrap { pub slot: RefCell<Option<List<Int>>>, pub n: Int };
+
+fn readWrap(s: &SlotWrap) -> Int { return s.n; };
+
+fn testRawMatch() -> Int {
+    (rc, ghost perm) = RawCell::new(10);
+    e = HeldRaw::Held { rc: rc };
+    match e {
+        HeldRaw::Held { rc: c } => { (old, ghost perm) = c.replace(20, ghost perm); },
+    };
+    match e {
+        HeldRaw::Held { rc: r } => { return r.intoInner(ghost perm); },
+    };
+};
+
+// 1. match e (with e live after) mutates inline RefCell in place (no double-free)
+e1 = HeldRef::Held { slot: RefCell::new(Option::Some { value: [1, 2, 3] }) };
+n1 = 0;
+match e1 {
+    HeldRef::Held { slot: sl } => {
+        opt = sl.replace(Option::None);
+        match opt { Option::Some { value: xs } => { n1 = size(&xs); }, Option::None => { }, };
+    },
+    HeldRef::Empty => { },
+};
+if !(e1 is HeldRef::Held) { return 0 - 1; };
+
+// 2. match &e mutates inline RefCell in place (no takefield on &E, no double-free)
+e2 = HeldRef::Held { slot: RefCell::new(Option::Some { value: [10, 20] }) };
+n2 = 0;
+match &e2 {
+    HeldRef::Held { slot: sl } => {
+        opt = sl.replace(Option::None);
+        match opt { Option::Some { value: xs } => { n2 = size(&xs); }, Option::None => { }, };
+    },
+    HeldRef::Empty => { },
+};
+
+// 3. for c in &cells mutates elements in place (no double-free)
+cells = [RefCell::new(Option::Some { value: [1, 2, 3] }), RefCell::new(Option::Some { value: [4, 5] })];
+n3 = 0;
+for c in &cells {
+    opt = c.replace(Option::None);
+    match opt { Option::Some { value: xs } => { n3 = n3 + size(&xs); }, Option::None => { }, };
+};
+
+// 4. x = s.slot view with &s live after mutates s.slot in place (no double-free)
+s = SlotWrap { slot: RefCell::new(Option::Some { value: [7, 8, 9] }), n: 5 };
+x = s.slot;
+opt4 = x.replace(Option::None);
+n4 = readWrap(&s);
+
+// 5. match e over inline Cell<Int> updates e in place
+ec = HeldCell::Held { c: Cell::new(10) };
+match ec {
+    HeldCell::Held { c: cell } => { old = cell.replace(20); },
+    HeldCell::Empty => { },
+};
+n5 = (ec as HeldCell::Held).c.get();
+
+// 6. match e over inline RawCell<Int> (needsDrop = false) updates e in place
+n6 = testRawMatch();
+
+return n1 + n2 + n3 + n4 + n5 + n6;
+
+END
+CASE refcell / match binding aliases live RefCell so conflicting replace traps at runtime
+KIND run-fail
+EXPECT 0
+
+SOURCE 511
+import std::cell { RefCell };
+
+enum E { Held { slot: RefCell<Int> }, Empty };
+
+fn boom(r: &E) -> Int {
+    match r {
+        E::Held { slot: sl } => {
+            return sl.withBorrow(fn(n: &Int) -> Int {
+                if r is E::Held {
+                    old = (r as E::Held).slot.replace(99);
+                    return *n + old;
+                };
+                return *n;
+            });
+        },
+        E::Empty => { return 0; },
+    };
+};
+
+e = E::Held { slot: RefCell::new(10) };
+return boom(&e);
+
+END
+CASE refcell / in-place Peek views: Box::unbox, real Array get/first/last, Uninit::get, *w & inlined *w, Addr::getAt, multi-def local_invariant, Mutex match & loop peekPtr
+KIND run-eq
+EXPECT 4
+438
+
+SOURCE 5583
+import std::cell { RefCell };
+import std::sync::locks { Mutex };
+
+local_invariant Counter(s: Int) {
+    invariant [{ affirm s >= 0; }];
+};
+
+struct BigOuter { pub c: Counter, pub a: Int, pub b: Int, pub d: Int, pub e: Int };
+struct CounterPair { pub a: Counter, pub b: Counter };
+struct HolderRef { pub slot: RefCell<Option<List<Int>>> };
+enum ListEnum { A { xs: List<Int> }, B };
+enum FourWay { F0 { slot: RefCell<Int> }, F1 { x: Int }, F2 { y: Int }, F3 };
+struct FourWrap { pub e: FourWay };
+enum HeldM { Held { m: Mutex<Int> }, Empty };
+
+fn derefRefParam(w: &RefCell<Option<List<Int>>>) -> Int {
+    c = *w;
+    opt = c.replace(Option::None);
+    match opt { Option::Some { value: xs } => { return size(&xs); }, Option::None => { return 0; }, };
+};
+
+fn derefMutParam(w: &mut RefCell<Option<List<Int>>>) -> Int {
+    c = *w;
+    opt = c.replace(Option::None);
+    match opt { Option::Some { value: xs } => { return size(&xs); }, Option::None => { return 0; }, };
+};
+
+// Small inlined &HolderRef helper with `h = *w` via auto-borrow
+fn clearViaDeref(w: &HolderRef) -> Option<List<Int>> {
+    h = *w;
+    return h.slot.replace(Option::None);
+};
+
+fn makeOuter(r: &Counter) -> BigOuter {
+    x = r.load();
+    return BigOuter { c: Counter::new(x + 1), a: x + 2, b: x + 3, d: x + 4, e: x + 5 };
+};
+
+fn switchOnPeek(w: &FourWrap) -> Int {
+    match w.e {
+        FourWay::F0 { slot: s } => { return s.replace(99); },
+        FourWay::F1 { x: x } => { return x; },
+        FourWay::F2 { y: y } => { return y; },
+        FourWay::F3 => { return 0; },
+    };
+};
+
+// 1. Box::unbox peek (with box live after)
+b = Box::new(RefCell::new(Option::Some { value: [1, 2, 3] }));
+bc = Box::unbox(b);
+optB = bc.replace(Option::None);
+n1 = 0;
+match optB { Option::Some { value: xs } => { n1 = size(&xs); }, Option::None => { }, };
+okB = (*b).withBorrow(fn(o: &Option<List<Int>>) -> Int => if (*o) is Option::None { 10 } else { 0 });
+
+// 2. True fixed-size Array<RefCell<...>, 2> get / first / last (MirIntrinsic::First/Last/Get)
+let arr: Array<RefCell<Option<List<Int>>>, 2> = Array::fromList([
+    RefCell::new(Option::Some { value: [1, 2] }),
+    RefCell::new(Option::Some { value: [3, 4, 5] }),
+]);
+a0 = first(arr);
+optA0 = a0.replace(Option::None);
+a1 = last(arr);
+optA1 = a1.replace(Option::None);
+a0again = get(arr, 0);
+n2 = a0again.withBorrow(fn(o: &Option<List<Int>>) -> Int => if (*o) is Option::None { 20 } else { 0 });
+match optA0 { Option::Some { value: xs } => { n2 = n2 + size(&xs); }, Option::None => { }, };
+match optA1 { Option::Some { value: xs } => { n2 = n2 + size(&xs); }, Option::None => { }, };
+
+// 3. Uninit::get peek
+u = Uninit::new(RefCell::new(Option::Some { value: [7, 8, 9, 10] }));
+uc = Uninit::get(u);
+optU = uc.replace(Option::None);
+n3 = 0;
+match optU { Option::Some { value: xs } => { n3 = size(&xs); }, Option::None => { }, };
+uTaken = Uninit::take(u);
+
+// 4. c = *w on &RefCell, &mut RefCell, and inlined auto-borrow clearViaDeref(x)
+r1 = RefCell::new(Option::Some { value: [1, 2, 3, 4, 5] });
+n4 = derefRefParam(&r1);
+r2 = RefCell::new(Option::Some { value: [6, 7, 8, 9, 10, 11] });
+n5 = derefMutParam(&mut r2);
+hr = HolderRef { slot: RefCell::new(Option::Some { value: [1, 2, 3, 4] }) };
+optHr = clearViaDeref(hr);
+okHr = hr.slot.withBorrow(fn(o: &Option<List<Int>>) -> Int => if (*o) is Option::None { 10 } else { 0 });
+
+// 5. match &e on non-RefCell non-Copy List<Int>
+le = ListEnum::A { xs: [1, 2, 3, 4, 5, 6, 7] };
+n6 = 0;
+match &le { ListEnum::A { xs: v } => { n6 = size(&v); }, ListEnum::B => { }, };
+
+// 6. sret call aliasing dest through Borrow(peekPtr)
+o = BigOuter { c: Counter::new(50), a: 1, b: 2, d: 3, e: 4 };
+p = o.c;
+rp = &p;
+o = makeOuter(rp);
+n7 = o.a;
+
+// 7. 4-way switch on peekPtr enum field + loop-reassigned multi-def peekPtr
+fw = FourWrap { e: FourWay::F0 { slot: RefCell::new(100) } };
+n8 = switchOnPeek(&fw);
+n9 = switchOnPeek(&fw);
+
+// 8. Multi-def local_invariant projection + multi-def Box::unbox + Addr::getAt on RefCell & Counter
+cp = CounterPair { a: Counter::new(10), b: Counter::new(20) };
+cv = cp.a;
+x1 = cv.load();
+cv = cp.b;
+dCv = local(cv) |s, ghost st| { CounterState { s: s0 } = st; (0, s + 5, ghost CounterState { s: s + 5 }) };
+n10 = x1 + cp.b.load();
+
+(pa, ghost b0) = Addr::alloc(1);
+affirm extent(origin(b0)) = 1;
+ghost b1 = Addr::write(pa, 0, RefCell::new(Option::Some { value: [1, 2, 3] }), b0);
+ac = Addr::getAt(pa, 0, b1);
+optAc = ac.replace(Option::None);
+ghost b2 = Addr::dropValue(pa, 0, b1);
+dPa = Addr::free(pa, b2);
+
+(pc, ghost c0) = Addr::alloc(1);
+affirm extent(origin(c0)) = 1;
+ghost c1 = Addr::write(pc, 0, Counter::new(10), c0);
+cc = Addr::getAt(pc, 0, c1);
+dCc = local(cc) |s, ghost st| { CounterState { s: s0 } = st; (0, s + 5, ghost CounterState { s: s + 5 }) };
+cc2 = Addr::getAt(pc, 0, c1);
+n11 = cc2.load();
+ghost c2 = Addr::dropValue(pc, 0, c1);
+dPc = Addr::free(pc, c2);
+
+// 9. Mutex<Int> match view mutates in place
+em = HeldM::Held { m: Mutex::new(10) };
+match em {
+    HeldM::Held { m: mx } => { dM = mx.withLock(fn(v: &mut Int) -> Int { *v = 42; return 0; }); },
+    HeldM::Empty => { },
+};
+n12 = if em is HeldM::Held { (em as HeldM::Held).m.withLock(fn(v: &mut Int) -> Int => *v) } else { 0 };
+
+// 10. Loop-reassigned peekPtr over Array elements
+n13 = 0;
+let loopArr: Array<RefCell<Int>, 2> = Array::fromList([RefCell::new(10), RefCell::new(15)]);
+li = 0;
+while li < 2 [{ affirm li >= 0; affirm li <= 2; }] shrinks 2 - li {
+    el = get(loopArr, li);
+    n13 = n13 + el.replace(0);
+    li = li + 1;
+};
+
+return n1 + okB + n2 + n3 + n4 + n5 + okHr + n6 + n7 + n8 + n9 + n10 + n11 + n12 + n13;
+
+END
+CASE refcell / overwriting enum holding local_invariant while projection is live is rejected
+KIND run-fail
+EXPECT 22
+while v still looks at
+SOURCE 331
+local_invariant Counter(s: Int) {
+    invariant [{ affirm s >= 0; }];
+};
+
+enum Maybe { Yes { c: Counter }, No { neg: Int } };
+
+fn unsound() -> Int [{ }] [{ affirm return >= 0; }] {
+    e = Maybe::Yes { c: Counter::new(10) };
+    v = (e as Maybe::Yes).c;
+    e = Maybe::No { neg: 0 - 42 };
+    return v.load();
+};
+return unsound();
+
+END
+CASE refcell / overwriting enum holding local_invariant while projection via method idRef is live is rejected
+KIND run-fail
+EXPECT 22
+while v still looks at
+SOURCE 429
+local_invariant Counter(s: Int) {
+    invariant [{ affirm s >= 0; }];
+};
+
+enum Maybe { Yes { c: Counter }, No { neg: Int } };
+impl Maybe { fn idRef(self: &Self) -> &Self from self { return &self; }; };
+
+fn unsound() -> Int [{ }] [{ affirm return >= 0; }] {
+    e = Maybe::Yes { c: Counter::new(10) };
+    r = e.idRef();
+    v = ((*r) as Maybe::Yes).c;
+    e = Maybe::No { neg: 0 - 42 };
+    return v.load();
+};
+return unsound();
+
+END
+CASE refcell / mixed owned + projected reassignment of local_invariant rejects shallow copy
+KIND run-fail
+EXPECT 52
+would be a shallow copy of an interior-mutable value
+SOURCE 393
+local_invariant Counter(s: Int) {
+    invariant [{ affirm s >= 0; }];
+};
+
+struct Wrap { pub c: Counter };
+
+fn testMixedDef() -> Int {
+    w = Wrap { c: Counter::new(20) };
+    v = Counter::new(10);
+    x1 = v.load();
+    v = w.c;
+    d = local(v) |s, ghost st| { CounterState { s: s0 } = st; (0, s + 5, ghost CounterState { s: s + 5 }) };
+    return x1 + w.c.load();
+};
+return testMixedDef();
+
+END
+CASE refcell / disturbed multi-def projection of local_invariant rejects shallow copy fallback
+KIND run-fail
+EXPECT 52
+would be a shallow copy of an interior-mutable value
+SOURCE 389
+local_invariant Counter(s: Int) {
+    invariant [{ affirm s >= 0; }];
+};
+
+struct Wrap { pub c: Counter };
+
+fn testDisturbedMulti() -> Int {
+    w1 = Wrap { c: Counter::new(10) };
+    w2 = Wrap { c: Counter::new(20) };
+    w3 = Wrap { c: Counter::new(30) };
+    v = w1.c;
+    x1 = v.load();
+    v = w2.c;
+    w1 = w3;
+    return x1 + v.load() + w1.c.load();
+};
+return testDisturbedMulti();
+
+END
+CASE refcell / mixed owned + projected local_invariant with Terminator::Call use of source rejects shallow copy
+KIND run-fail
+EXPECT 52
+would be a shallow copy of an interior-mutable value
+SOURCE 463
+local_invariant Counter(s: Int) {
+    invariant [{ affirm s >= 0; }];
+};
+
+struct Wrap { pub c: Counter };
+fn readWrap(w: &Wrap) -> Int { return w.c.load(); };
+
+fn exploitTerminatorUse() -> Int {
+    w = Wrap { c: Counter::new(20) };
+    v = Counter::new(10);
+    x1 = v.load();
+    v = w.c;
+    d = local(v) |s, ghost st| { CounterState { s: s0 } = st; (0, s + 5, ghost CounterState { s: s + 5 }) };
+    return x1 + readWrap(w);
+};
+return exploitTerminatorUse();
+
+END
+CASE refcell / loop-backedge mixed local_invariant projection rejects shallow copy
+KIND run-fail
+EXPECT 52
+would be a shallow copy of an interior-mutable value
+SOURCE 472
+local_invariant Counter(s: Int) {
+    invariant [{ affirm s >= 0; }];
+};
+
+struct Wrap { pub c: Counter };
+
+fn testLoop() -> Int {
+    w = Wrap { c: Counter::new(20) };
+    v = Counter::new(10);
+    i = 0;
+    while i < 2 [{ affirm i >= 0; affirm i <= 2; }] shrinks 2 - i {
+        v = w.c;
+        d = local(v) |s, ghost st| { CounterState { s: s0 } = st; (0, s + 5, ghost CounterState { s: s + 5 }) };
+        i = i + 1;
+    };
+    return v.load();
+};
+return testLoop();
+
+END
