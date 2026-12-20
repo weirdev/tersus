@@ -1,4 +1,5 @@
 import data::codec::codec { Token };
+import std::core::storage { listPopValue };
 import data::ast::ast { AstNode };
 import data::meta::meta { FnMeta };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeProjType };
@@ -166,27 +167,42 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
     constants = functionConstants(own, &fun.header, sizesAt);
     renames = renamesOf(program, own, &fun);
     locals = []; maxLocal = 0; maxBlock = 0; opaqueIds = [];
-    for d in &fun.locals {
-        id = integerAt(&d.tokens, 1).unwrapOr(0);
-        if id > maxLocal { maxLocal = id; };
-        start = localStart(&d.tokens);
-        ty = sliceTokens(&d.tokens, start, size(d.tokens));
-        if !own.copy.eqStr("") && opaqueType(program, own, &ty, 0) {
-            opaqueIds.push(id);
+    fastLocals = size(&own.sizes) = 0 && size(&own.types) = 0 && own.localTypes.size() = 0 && renames.size() = 0 && own.copy.eqStr("") && size(&program.assocTypes) = 0;
+    if fastLocals {
+        for d in &fun.locals {
+            id = integerAt(&d.tokens, 1).unwrapOr(0);
+            if id > maxLocal { maxLocal = id; };
         };
-        extra = HashMap::lookup(&own.localTypes, id, []);
-        if size(extra) > 0 {
-            for b in &own.types { extra.push(clone(b)); };
-            ty = substituteType(&ty, &own.sizes, &extra);
-        } else { ty = substituteType(&ty, &own.sizes, &own.types); };
-        if size(&program.assocTypes) > 0 { ty = normalizeProjType(&ty, &program.assocTypes, 64); };
-        ty = renameVariantTokens(&ty, &renames);
-        row = appendTokens(sliceTokens(&d.tokens, 0, start), &ty);
-        locals.push(FullRecord { tokens: row, ..clone(d) });
+        locals = clone(fun.locals);
+    } else {
+        for d in &fun.locals {
+            id = integerAt(&d.tokens, 1).unwrapOr(0);
+            if id > maxLocal { maxLocal = id; };
+            start = localStart(&d.tokens);
+            ty = sliceTokens(&d.tokens, start, size(d.tokens));
+            if !own.copy.eqStr("") && opaqueType(program, own, &ty, 0) {
+                opaqueIds.push(id);
+            };
+            extra = HashMap::lookup(&own.localTypes, id, []);
+            if size(extra) > 0 {
+                for b in &own.types { extra.push(clone(b)); };
+                ty = substituteType(&ty, &own.sizes, &extra);
+            } else { ty = substituteType(&ty, &own.sizes, &own.types); };
+            if size(&program.assocTypes) > 0 { ty = normalizeProjType(&ty, &program.assocTypes, 64); };
+            ty = renameVariantTokens(&ty, &renames);
+            row = appendTokens(sliceTokens(&d.tokens, 0, start), &ty);
+            locals.push(FullRecord { tokens: row, ..clone(d) });
+        };
     };
     for b in &fun.blocks { if b.id > maxBlock { maxBlock = b.id; }; };
     st = CopyWalk { needs: [], dispatch: [], error: String::new(), nextLocal: maxLocal + 1, nextBlock: maxBlock + 1, locals: [] };
-    body = FullFunction { header: renameVariantTokens(copiedHeader(program, &fun, own, returns, sizesAt, typesAt, false), &renames), locals: locals, ..clone(fun) };
+    body = FullFunction {
+        defId: fun.defId,
+        header: renameVariantTokens(copiedHeader(program, &fun, own, returns, sizesAt, typesAt, false), &renames),
+        meta: clone(fun.meta),
+        spec: [], env: [],
+        locals: locals, loops: [], blocks: []
+    };
     blocks = [];
     keys = []; for b in &fun.blocks { keys.push(String::fromInt(b.id)); };
     for i in keyOrder(&keys, true) {
@@ -264,9 +280,7 @@ fn transformPayloads(program: &FullProgram, cx: &CopyCx, renames: &HashMap<Strin
             result = rewriteCopyPayload(program, cx, renames, (id as Option::Some).value, arena);
             arena = result.arena;
             if !result.error.eqStr("") { (*st).error = result.error; return ProofRow { row: row, arena: arena }; };
-            needs = clone((*st).needs);
-            for need in &result.needs { needs.push(clone(need)); };
-            (*st).needs = needs;
+            for need in &result.needs { (*st).needs.push(clone(need)); };
             recordDispatch(&mut *st, &result.dispatch);
             row.set(at, intToken(result.node));
         };
@@ -274,6 +288,30 @@ fn transformPayloads(program: &FullProgram, cx: &CopyCx, renames: &HashMap<Strin
     return ProofRow { row: row, arena: arena };
 };
 fn mergeInlined(loops: &List<FullRecord>, blocks: List<WrittenBlock>) -> List<FullBlock> ~ {
+    anyInlined = false;
+    sorted = true;
+    prevId = 0 - 1;
+    for b in &blocks {
+        if b.inlined { anyInlined = true; };
+        if b.block.id < prevId { sorted = false; };
+        prevId = b.block.id;
+    };
+    if !anyInlined && sorted {
+        bs = blocks;
+        let rev: List<FullBlock> = List::withCapacity(size(&bs));
+        while size(&bs) > 0 [{ affirm size(bs) >= 0; }] shrinks size(bs) {
+            (bs2, wb) = listPopValue(bs);
+            bs = bs2;
+            rev.push(wb.block);
+        };
+        let fastOut: List<FullBlock> = List::withCapacity(size(&rev));
+        while size(&rev) > 0 [{ affirm size(rev) >= 0; }] shrinks size(rev) {
+            (rev2, fb) = listPopValue(rev);
+            rev = rev2;
+            fastOut.push(fb);
+        };
+        return fastOut;
+    };
     kept = HashSet::new();
     for l in loops {
         kept.insert(integerAt(&l.tokens, 1).unwrapOr(0));
@@ -633,7 +671,7 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
                         value = transformOperand(program, &cx, &a, &mut *st);
                         if !(*st).error.eqStr("") { return WrittenBody { blocks: blocks, arena: arena }; };
                         input = cloneInput(&cx, &before, &value, &mut *st);
-                        if size(input.before) > 0 { before = unread(fun, before, &value); };
+                        if size(input.before) > 0 { before = unread(generic, before, &value); };
                         before = appendRows(before, &input.before);
                         cloneArgs = [input.value];
                         before.push(callRow(functionOperand(clone(named.name)), &cloneArgs, &named.extras, dest, next));

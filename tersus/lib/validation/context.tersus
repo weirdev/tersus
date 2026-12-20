@@ -225,10 +225,11 @@ fn edgeComponents(edges: &List<DifferenceFact>) -> HashMap<Int, Int> {
     return result;
 };
 
-fn boundEqualities(equalities: &List<EqualityFact>, classes: &HashMap<Int, Int>, differences: &List<DifferenceFact>, nodes: &List<Int>) -> List<EqualityFact> {
+fn boundEqualitiesWithValid(equalities: &List<EqualityFact>, classes: &HashMap<Int, Int>, differences: &List<DifferenceFact>, nodes: &List<Int>) -> (List<EqualityFact>, Bool) {
+    if size(differences) = 0 { return (clone(equalities), true); };
     edges = canonicalDifferencesIn(classes, differences);
     potential = differencePotential(edges);
-    if potential.valid = false { return boundEqualitiesByTables(equalities, differences, nodes); };
+    if potential.valid = false { return (clone(equalities), false); };
     // (a tight path from a to b weighs p(b) - p(a), and every other path
     // more: the classes of one tight component with one potential are at
     // distance 0 from each other both ways, and so are one class)
@@ -263,6 +264,12 @@ fn boundEqualities(equalities: &List<EqualityFact>, classes: &HashMap<Int, Int>,
             if matched = false { first.insert(key, r); };
         };
     };
+    return (known, true);
+};
+
+fn boundEqualities(equalities: &List<EqualityFact>, classes: &HashMap<Int, Int>, differences: &List<DifferenceFact>, nodes: &List<Int>) -> List<EqualityFact> {
+    (known, valid) = boundEqualitiesWithValid(equalities, classes, differences, nodes);
+    if valid = false { return boundEqualitiesByTables(equalities, differences, nodes); };
     return known;
 };
 
@@ -373,11 +380,14 @@ fn closeContextFrom(context: &ValidatorContext, semantic: &List<EqualityFact>) -
     nodes = contextNodes(context);
     known = clone(semantic);
     chained = constantOrders(context.orders, context.constants);
+    noCtors = size(context.constructorFunctions) = 0 && size(context.constructorFields) = 0;
     for round in 0..size(nodes) + 2 * size(context.equalities) + 8 * size(context.applications) + 8 {
         classes = leastClasses(known);
         orders = refinedOrders(classes, chained, context.different);
         differences = constantDifferences(context.constants, comparisonDifferences(orders, context.differences));
-        next = applicationFactsWithConstructors(boundEqualities(known, classes, differences, nodes), context.applications, context.constructorFunctions, context.constructorFields);
+        withBounds = boundEqualities(known, classes, differences, nodes);
+        if (round > 0 || noCtors) && size(withBounds) = size(known) { return known; };
+        next = applicationFactsWithConstructors(withBounds, context.applications, context.constructorFunctions, context.constructorFields);
         if size(next) = size(known) { return next; };
         known = next;
     };
@@ -706,25 +716,69 @@ fn analyzeContext(context: &ValidatorContext) -> ContextAnalysis {
 // The same from the semantic facts of the context, which a caller that has
 // made them already does not make again.
 fn analyzeContextWith(context: &ValidatorContext, semantic: &List<EqualityFact>) -> ContextAnalysis {
-    equalities = closeContextFrom(context, semantic);
-    equalitiesClasses = leastClasses(equalities);
-    contradictory = false;
-    if contradictoryVariants(equalitiesClasses, context.variants) { contradictory = true; };
-    if contradictory = false {
-        if contradictoryConstructors(equalitiesClasses, context.applications, context.constructorFunctions) { contradictory = true; };
-    };
-    if contradictory = false {
-        if contradictoryConstants(equalitiesClasses, context.constants) { contradictory = true; };
-    };
-    if contradictory = false {
-        if contradictoryDisequalities(equalitiesClasses, context.different) { contradictory = true; };
-    };
-    orders = refinedOrders(equalitiesClasses, constantOrders(context.orders, context.constants), context.different);
+    return analyzeContextWithClasses(context, semantic, leastClasses(semantic));
+};
+
+fn analyzeContextWithClasses(context: &ValidatorContext, semantic: &List<EqualityFact>, initClasses: HashMap<Int, Int>) -> ContextAnalysis {
+    nodes = contextNodes(context);
+    known = clone(semantic);
+    chained = constantOrders(context.orders, context.constants);
+    noCtors = size(context.constructorFunctions) = 0 && size(context.constructorFields) = 0;
+    classes = initClasses;
+    orders = refinedOrders(classes, chained, context.different);
     differences = constantDifferences(context.constants, comparisonDifferences(orders, context.differences));
-    if contradictory = false {
-        if contradictoryDifferences(equalitiesClasses, differences) { contradictory = true; };
+    potValid = true;
+    done = false;
+    maxRounds = size(nodes) + 2 * size(context.equalities) + 8 * size(context.applications) + 8;
+    for round in 0..maxRounds {
+        if done = false {
+            if round > 0 {
+                classes = leastClasses(known);
+                orders = refinedOrders(classes, chained, context.different);
+                differences = constantDifferences(context.constants, comparisonDifferences(orders, context.differences));
+            };
+            (withBounds, valid) = boundEqualitiesWithValid(known, classes, differences, nodes);
+            potValid = valid;
+            if valid = false {
+                if (round > 0 || noCtors) && contradictoryDifferences(classes, differences) {
+                    return ContextAnalysis { classes: classes, equalities: known, orders: orders, differences: differences, contradictory: true };
+                };
+                withBounds = boundEqualitiesByTables(known, differences, nodes);
+            };
+            if (round > 0 || noCtors) && size(withBounds) = size(known) {
+                done = true;
+            } else {
+                next = applicationFactsWithConstructors(withBounds, context.applications, context.constructorFunctions, context.constructorFields);
+                if size(next) = size(known) {
+                    known = next;
+                    done = true;
+                } else {
+                    known = next;
+                };
+            };
+        };
     };
-    return ContextAnalysis { classes: equalitiesClasses, equalities: equalities, orders: orders, differences: differences, contradictory: contradictory };
+    if done = false {
+        classes = leastClasses(known);
+        orders = refinedOrders(classes, chained, context.different);
+        differences = constantDifferences(context.constants, comparisonDifferences(orders, context.differences));
+        potValid = false;
+    };
+    contradictory = false;
+    if contradictoryVariants(classes, context.variants) { contradictory = true; };
+    if contradictory = false {
+        if contradictoryConstructors(classes, context.applications, context.constructorFunctions) { contradictory = true; };
+    };
+    if contradictory = false {
+        if contradictoryConstants(classes, context.constants) { contradictory = true; };
+    };
+    if contradictory = false {
+        if contradictoryDisequalities(classes, context.different) { contradictory = true; };
+    };
+    if contradictory = false && potValid = false {
+        if contradictoryDifferences(classes, differences) { contradictory = true; };
+    };
+    return ContextAnalysis { classes: classes, equalities: known, orders: orders, differences: differences, contradictory: contradictory };
 };
 
 // Two values differ when some part of them differs: if f(a) and f(b) are
@@ -735,8 +789,9 @@ fn entailsPartDisequality(context: &ValidatorContext, classes: &HashMap<Int, Int
 
 // The classes of equalities, as union and find (ufFind names a class by its root)
 fn unionOf(equalities: &List<EqualityFact>) -> HashMap<Int, Int> {
-    uf = HashMap::withCapacity(size(equalities));
-    weight = HashMap::withCapacity(size(equalities));
+    cap = size(equalities) * 2;
+    uf = HashMap::withCapacity(cap);
+    weight = HashMap::withCapacity(cap);
     for fPosition in 0..size(equalities) {
         f = get(equalities, fPosition);
         UnionFind { parent: uf, weight: weight } = ufUnion(uf, weight, f.left, f.right);

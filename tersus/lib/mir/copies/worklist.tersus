@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::core::storage { listPopValue };
 import data::ast::ast { AstNode, AstTermination, AstOptTermination, AstStatement, AstStatements, AstValidations, AstValue, AstExpression };
 import data::codec::codec { Token, parseInt, utf8Point, isRegionParamName, isLifetimeParamName, pushIntDigits };
 import data::meta::meta { FnKind, FnMeta };
@@ -175,17 +176,34 @@ fn prepareCopies(program: FullProgram, lifted: &HashSet<String>, boundCalls: &Ha
     boundedBases = boundedCopyBases(&program, &sharedEntries, lifted, boundCalls);
     bounded = HashSet::new();
     for r in &program.bounded { bounded.insert(clone(r.name)); };
-    functions = [];
-    for f in &program.functions {
+    origFns = mem::replace(&mut program.functions, []);
+    revFns = List::withCapacity(size(&origFns));
+    while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
+        (origFns2, f) = listPopValue(origFns);
+        origFns = origFns2;
         n = textAt(&f.header, 1);
         if HashSet::contains(&bounded, &n) || HashSet::contains(lifted, &n) {
-            functions.push(prepareCopyFunction(clone(f), &boundedBases));
+            revFns.push(prepareCopyFunction(f, &boundedBases));
         } else {
-            functions.push(prepareCopyFunction(clone(f), &rootBases));
+            revFns.push(prepareCopyFunction(f, &rootBases));
         };
     };
-    entry = prepareCopyFunction(program.entry, &rootBases);
-    return FullProgram { functions: functions, entry: entry, shared: [], ..program };
+    functions = List::withCapacity(size(&revFns));
+    while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
+        (revFns2, rf) = listPopValue(revFns);
+        revFns = revFns2;
+        functions.push(rf);
+    };
+    entryMeta = clone(program.entry.meta);
+    origEntry = mem::replace(&mut program.entry, FullFunction {
+        defId: 0 - 1, header: [], meta: entryMeta,
+        spec: [], env: [], locals: [], loops: [], blocks: []
+    });
+    entry = prepareCopyFunction(origEntry, &rootBases);
+    program.functions = functions;
+    program.entry = entry;
+    program.shared = [];
+    return program;
 };
 fn copySources(program: &FullProgram) -> CopySources ~ {
     functions = HashMap::new(); bounded = HashMap::new(); names = [];
@@ -1804,6 +1822,47 @@ fn monomorphizeInvariantsMore(
     };
     return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: needs, dispatch: dispatch, arena: arena, error: String::new() };
 };
+// Lightweight clone of `program` for speculative `finishCopies`: only bounded, lifted,
+// and `$contract` functions keep full bodies (other functions keep header+meta stubs so
+// `finishIndex` sees all function names without cloning ~95% of function bodies), and
+// `arena`/`ownership`/`entry` are replaced directly by the caller's values.
+fn cloneProgramForFinish(
+    program: &FullProgram,
+    bounded: &HashMap<String, Int>,
+    lifted: &HashSet<String>,
+    arena: List<AstNode>,
+    ownership: List<FullRecord>
+) -> FullProgram ~ {
+    nFns = size(&program.functions);
+    let fnsOut: List<FullFunction> = List::withCapacity(nFns);
+    for fi in 0..nFns {
+        f = &get(program.functions, fi);
+        nm = textAt(&(*f).header, 1);
+        keepBody = HashMap::contains(bounded, &nm) || HashSet::contains(lifted, &nm) || nm.endsWith("$contract");
+        if keepBody {
+            fnsOut.push(clone(*f));
+        } else {
+            fnsOut.push(FullFunction {
+                defId: (*f).defId, header: clone((*f).header), meta: clone((*f).meta),
+                spec: [], env: [], locals: [], loops: [], blocks: []
+            });
+        };
+    };
+    emptyEntry = FullFunction {
+        defId: program.entry.defId, header: clone(program.entry.header), meta: clone(program.entry.meta),
+        spec: [], env: [], locals: [], loops: [], blocks: []
+    };
+    return FullProgram {
+        defs: clone(program.defs),
+        types: clone(program.types), generics: clone(program.generics), invariants: clone(program.invariants),
+        bounded: clone(program.bounded), boundedFacts: clone(program.boundedFacts), instances: clone(program.instances),
+        ghostTypes: clone(program.ghostTypes), ghostFns: clone(program.ghostFns), assocTypes: clone(program.assocTypes),
+        protocols: clone(program.protocols), ownership: ownership, checked: program.checked,
+        functions: fnsOut, entry: emptyEntry,
+        trailer: clone(program.trailer), arena: arena, shared: clone(program.shared)
+    };
+};
+
 fn makeCopiesWith(program: FullProgram, library: &HashSet<String>) -> CopiesResult ~ {
     return makeCopiesWithPolicy(program, library, false);
 };
@@ -1819,7 +1878,7 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
         split = splitFrames(&program);
         if !split.error.eqStr("") { return CopiesResult { value: program, error: split.error }; };
         frames = split.frames;
-        program = FullProgram { instances: split.instances, ..program };
+        program.instances = split.instances;
     };
     sources = copySources(&program); instMap = instanceIndexMap(&program); named = originalCopyNames(&program, &sources, &instMap);
     lifted = HashSet::new(); always = HashSet::new();
@@ -1874,11 +1933,14 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
             if copySetEqual(&used, &next) {
                 morePossible = recording && program.checked && hasUnbuiltRecordable(&recordable, &owners, &built.done);
                 if !morePossible {
-                    out = finishCopies(FullProgram { arena: built.arena, ownership: built.facts, ..program }, &named, &used, roots, entry.fun, &built.made, &madeInvs, appendDispatch(dispatch, &built.dispatch));
+                    program.arena = built.arena;
+                    program.ownership = built.facts;
+                    out = finishCopies(program, &named, &used, roots, entry.fun, &built.made, &madeInvs, appendDispatch(dispatch, &built.dispatch));
                     out = divergingCopies(completeInstances(out));
                     return checkCopyTermination(out);
                 };
-                out = finishCopies(FullProgram { arena: clone(built.arena), ownership: clone(built.facts), ..clone(program) }, &named, &used, clone(roots), clone(entry.fun), &built.made, &madeInvs, appendDispatch(clone(dispatch), &built.dispatch));
+                shell = cloneProgramForFinish(&program, &sources.bounded, &lifted, clone(built.arena), clone(built.facts));
+                out = finishCopies(shell, &named, &used, clone(roots), clone(entry.fun), &built.made, &madeInvs, appendDispatch(clone(dispatch), &built.dispatch));
                 out = divergingCopies(completeInstances(out));
                 idx = buildReachIndex(&out);
                 live = liveRootsWith(&out, &idx);
