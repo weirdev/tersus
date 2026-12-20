@@ -1,10 +1,10 @@
 // Safe subprocess spawning, stdio redirection, non-deadlocking poll(2) pipe I/O, and process exit/id helpers.
 import std::core::types { List, Option, Result, whole };
 import std::core::ownership { Clone, Copy, Drop };
-import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::core::storage { listByteSlicePtr, listByteFillFrom, sliceGetByte };
 import std::word { Byte, toByte, toInt };
 import std::eq { Eq };
-import std::string { String };
+import std::string { String, Str };
 import std::io::io { IoError, IoErrorKind, Read, Write };
 import std::sys::console { rtFlushStdout, rtFlushStderr };
 import std::sys::io { slotEnvp };
@@ -146,21 +146,95 @@ fn storeI32(addr: Int, off: Int, val: Int) -> Int [{ affirm off >= 0; }] [{ }] {
     return 0;
 };
 
-fn hasNulByte(s: &String) -> Bool [{ }] [{ }] {
-    n = size(&s.bytes);
-    for i in 0..n {
-        if toInt(get(&s.bytes, i)) = 0 { return true; };
+fn hasNulByteStr<'a>(s: &Str<'a>) -> Bool [{ }] [{ }] {
+    n = s.bytes.len;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = s.bytes.len; }] shrinks n - i {
+        if toInt(sliceGetByte(&s.bytes, i)) = 0 { return true; };
+        i = i + 1;
     };
     return false;
 };
 
-fn writeCString(s: &String, dest: Int) -> Int [{ }] [{ affirm return >= 0; }] {
-    n = size(&s.bytes);
-    for i in 0..n {
-        d = intrinsic::rawStoreByte(dest + i, get(&s.bytes, i));
+fn hasNulByte(s: &String) -> Bool [{ }] [{ }] {
+    v = s.asStr();
+    return hasNulByteStr(&v);
+};
+
+fn isInvalidEnvKeyStr<'a>(k: &Str<'a>) -> Bool [{ }] [{ }] {
+    n = k.bytes.len;
+    if n = 0 { return true; };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = k.bytes.len; }] shrinks n - i {
+        b = toInt(sliceGetByte(&k.bytes, i));
+        if b = 0 || b = 61 { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn writeCStringStr<'a>(s: &Str<'a>, dest: Int) -> Int [{ }] [{ affirm return >= 0; }] {
+    n = s.bytes.len;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = s.bytes.len; }] shrinks n - i {
+        d = intrinsic::rawStoreByte(dest + i, sliceGetByte(&s.bytes, i));
+        i = i + 1;
     };
     d0 = intrinsic::rawStoreByte(dest + n, toByte(0));
     return n;
+};
+
+fn writeCString(s: &String, dest: Int) -> Int [{ }] [{ affirm return >= 0; }] {
+    v = s.asStr();
+    return writeCStringStr(&v, dest);
+};
+
+fn writeEnvEntry(key: &String, val: &String, dest: Int) -> Int [{ }] [{ affirm return >= 1; }] {
+    kn = size(&key.bytes);
+    for i in 0..kn {
+        d = intrinsic::rawStoreByte(dest + i, get(&key.bytes, i));
+    };
+    dEq = intrinsic::rawStoreByte(dest + kn, toByte(61));
+    vn = size(&val.bytes);
+    for j in 0..vn {
+        d2 = intrinsic::rawStoreByte(dest + kn + 1 + j, get(&val.bytes, j));
+    };
+    dNul = intrinsic::rawStoreByte(dest + kn + 1 + vn, toByte(0));
+    return kn + 1 + vn;
+};
+
+fn rawEnvMatchesKey(entry: Int, key: &String) -> Bool [{ }] [{ }] {
+    kn = size(&key.bytes);
+    i = 0;
+    while i < kn [{ affirm i >= 0; affirm i <= kn; affirm kn = size(key.bytes); }] shrinks kn - i {
+        eb = toInt(intrinsic::rawLoadByte(entry + i));
+        if eb = 0 || eb != toInt(get(&key.bytes, i)) { return false; };
+        i = i + 1;
+    };
+    return toInt(intrinsic::rawLoadByte(entry + kn)) = 61;
+};
+
+fn envOverrideLater(envs: &List<(String, String)>, idx: Int) -> Bool [{ affirm idx >= 0; affirm idx < size(envs); }] [{ }] {
+    n = size(envs);
+    pair = &get(envs, idx);
+    j = idx + 1;
+    while j < n [{ affirm j >= idx + 1; affirm j <= n; affirm n = size(envs); }] shrinks n - j {
+        pj = &get(envs, j);
+        if (*pair).0 = (*pj).0 { return true; };
+        j = j + 1;
+    };
+    return false;
+};
+
+fn envOverridesRaw(envs: &List<(String, String)>, entry: Int) -> Bool [{ }] [{ }] {
+    n = size(envs);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(envs); }] shrinks n - i {
+        pi = &get(envs, i);
+        if rawEnvMatchesKey(entry, &(*pi).0) { return true; };
+        i = i + 1;
+    };
+    return false;
 };
 
 // Toggle O_NONBLOCK on an open file descriptor.
@@ -736,6 +810,7 @@ struct Command {
     useExecFd: Bool,
     execFd: Int,
     args: List<String>,
+    envs: List<(String, String)>,
     cwd: String,
     hasCwd: Bool,
     stdinCfg: Stdio,
@@ -767,12 +842,13 @@ fn closeIfOpen(fd: Int) -> Int [{ }] [{ }] {
 
 impl Command {
     // Build a command executing `program` via execve(2).
-    fn new(program: &String) -> Self [{ }] [{ }] {
+    fn newStr<'a>(program: &Str<'a>) -> Self [{ }] [{ }] {
         return Self {
-            program: program.clone(),
+            program: program.toString(),
             useExecFd: false,
             execFd: 0 - 1,
             args: [],
+            envs: [],
             cwd: String::new(),
             hasCwd: false,
             stdinCfg: Stdio::Inherit,
@@ -781,15 +857,21 @@ impl Command {
             useStackLimit: false,
             stackMinBytes: 0,
         };
+    };
+
+    fn new(program: &String) -> Self [{ }] [{ }] {
+        v = program.asStr();
+        return Self::newStr(&v);
     };
 
     // Build a command executing an already-open executable fd (e.g. SealedMemfd) via execveat(AT_EMPTY_PATH).
-    fn fromExecFd(fd: Int, argv0: &String) -> Self [{ }] [{ }] {
+    fn fromExecFdStr<'a>(fd: Int, argv0: &Str<'a>) -> Self [{ }] [{ }] {
         return Self {
-            program: argv0.clone(),
+            program: argv0.toString(),
             useExecFd: true,
             execFd: fd,
             args: [],
+            envs: [],
             cwd: String::new(),
             hasCwd: false,
             stdinCfg: Stdio::Inherit,
@@ -800,10 +882,20 @@ impl Command {
         };
     };
 
-    fn arg(self: Self, a: &String) -> Self [{ }] [{ }] {
+    fn fromExecFd(fd: Int, argv0: &String) -> Self [{ }] [{ }] {
+        v = argv0.asStr();
+        return Self::fromExecFdStr(fd, &v);
+    };
+
+    fn argStr<'a>(self: Self, a: &Str<'a>) -> Self [{ }] [{ }] {
         cmd = self;
-        cmd.args.push(a.clone());
+        cmd.args.push(a.toString());
         return cmd;
+    };
+
+    fn arg(self: Self, a: &String) -> Self [{ }] [{ }] {
+        v = a.asStr();
+        return self.argStr(&v);
     };
 
     fn args(self: Self, xs: &List<String>) -> Self [{ }] [{ }] {
@@ -812,8 +904,28 @@ impl Command {
         return cmd;
     };
 
+    fn envStr<'a, 'b>(self: Self, key: &Str<'a>, val: &Str<'b>) -> Self [{ }] [{ }] {
+        cmd = self;
+        cmd.envs.push((key.toString(), val.toString()));
+        return cmd;
+    };
+
+    fn env(self: Self, key: &String, val: &String) -> Self [{ }] [{ }] {
+        vk = key.asStr();
+        vv = val.asStr();
+        return self.envStr(&vk, &vv);
+    };
+
+    fn currentDirStr<'a>(self: Self, dir: &Str<'a>) -> Self [{ }] [{ }] {
+        cmd = self;
+        cmd.cwd = dir.toString();
+        cmd.hasCwd = dir.bytes.len > 0;
+        return cmd;
+    };
+
     fn currentDir(self: Self, dir: &String) -> Self [{ }] [{ }] {
-        return Self { cwd: dir.clone(), hasCwd: size(&dir.bytes) > 0, ..self };
+        v = dir.asStr();
+        return self.currentDirStr(&v);
     };
 
     fn stdin(self: Self, cfg: Stdio) -> Self [{ }] [{ }] {
@@ -863,6 +975,33 @@ impl Command {
         if self.hasCwd && hasNulByte(&self.cwd) {
             return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
         };
+        nEnvs = size(&self.envs);
+        envOverridesCount = 0;
+        envStrBytes = 0;
+        for i in 0..nEnvs {
+            ep = &get(self.envs, i);
+            ekv = (*ep).0.asStr();
+            if isInvalidEnvKeyStr(&ekv) || hasNulByte(&(*ep).1) {
+                return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+            };
+            if !envOverrideLater(&self.envs, i) {
+                envOverridesCount = envOverridesCount + 1;
+                envStrBytes = envStrBytes + size(&(*ep).0.bytes) + 1 + size(&(*ep).1.bytes) + 1;
+            };
+        };
+        parentEnvp = rtLoadWord(slotEnvp());
+        envInheritedCount = 0;
+        if nEnvs > 0 && parentEnvp != 0 {
+            eIdx = 0;
+            ePtr = intrinsic::rawLoadInt(parentEnvp);
+            while ePtr != 0 [{ affirm eIdx >= 0; affirm envInheritedCount >= 0; }] ~ {
+                if !envOverridesRaw(&self.envs, ePtr) {
+                    envInheritedCount = envInheritedCount + 1;
+                };
+                eIdx = eIdx + 1;
+                ePtr = intrinsic::rawLoadInt(parentEnvp + eIdx * 8);
+            };
+        };
         inKind = stdioKindCode(self.stdinCfg);
         outKind = stdioKindCode(self.stdoutCfg);
         errKind = stdioKindCode(self.stderrCfg);
@@ -873,14 +1012,16 @@ impl Command {
             return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
         };
 
-        // 2. Pre-allocate a single page-aligned block holding argv[], strings, cwd, "/dev/null", "", and scratch.
+        // 2. Pre-allocate a single page-aligned block holding argv[], strings, cwd, "/dev/null", "", scratch, and optional envp[].
         //    Layout:
         //      [0 .. argvBytes)         : ptr argv[nArgs + 2]
         //      [argvBytes .. strEnd)    : NUL-terminated argv[0..=nArgs] strings
         //      [cwdOff .. cwdOff+cwd+1) : NUL-terminated cwd (if hasCwd)
         //      [nullOff .. nullOff+16)  : "/dev/null\0"
         //      [emptyOff .. emptyOff+8) : "\0" (for execveat AT_EMPTY_PATH)
-        //      [scratchOff .. +64)      : 8-byte aligned scratch (rlimit64, errPipe buf, pipe2 fds)
+        //      [scratchOff .. +128)     : 8-byte aligned scratch (rlimit64, errPipe buf, pipe2 fds)
+        //      [envpOff .. envStrOff)   : ptr envp[envInheritedCount + envOverridesCount + 1] (if nEnvs > 0)
+        //      [envStrOff .. +envStr)   : NUL-terminated "KEY=VAL\0" override strings (if nEnvs > 0)
         argvBytes = (nArgs + 2) * 8;
         strStart = argvBytes;
         cwdOff = strStart + totalStrBytes;
@@ -888,7 +1029,10 @@ impl Command {
         if nullOff < 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
         emptyOff = nullOff + 16;
         scratchOff = emptyOff + 8;
-        blockSize = alignUp(scratchOff + 128, 4096);
+        envpOff = scratchOff + 128;
+        envpPtrCount = if nEnvs > 0 { envInheritedCount + envOverridesCount + 1 } else { 0 };
+        envStrOff = envpOff + envpPtrCount * 8;
+        blockSize = alignUp(envStrOff + envStrBytes, 4096);
         if blockSize <= 0 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
         mem = pageAlloc(blockSize);
         if mem = 0 { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
@@ -907,9 +1051,34 @@ impl Command {
         if self.hasCwd {
             kc = writeCString(&self.cwd, mem + cwdOff);
         };
-        nullStr = String::fromStr("/dev/null");
-        dNull = writeCString(&nullStr, mem + nullOff);
+        dNull = writeCStringStr("/dev/null", mem + nullOff);
         dEmp = intrinsic::rawStoreByte(mem + emptyOff, toByte(0));
+        if nEnvs > 0 {
+            envOutIdx = 0;
+            if parentEnvp != 0 {
+                eIdx2 = 0;
+                ePtr2 = intrinsic::rawLoadInt(parentEnvp);
+                while ePtr2 != 0 && envOutIdx < envInheritedCount [{ affirm eIdx2 >= 0; affirm envOutIdx >= 0; }] ~ {
+                    if !envOverridesRaw(&self.envs, ePtr2) {
+                        dEp = intrinsic::rawStoreInt(mem + envpOff + envOutIdx * 8, ePtr2);
+                        envOutIdx = envOutIdx + 1;
+                    };
+                    eIdx2 = eIdx2 + 1;
+                    ePtr2 = intrinsic::rawLoadInt(parentEnvp + eIdx2 * 8);
+                };
+            };
+            envStrPos = mem + envStrOff;
+            for i in 0..nEnvs {
+                if !envOverrideLater(&self.envs, i) {
+                    ep = &get(self.envs, i);
+                    ke = writeEnvEntry(&(*ep).0, &(*ep).1, envStrPos);
+                    dEo = intrinsic::rawStoreInt(mem + envpOff + envOutIdx * 8, envStrPos);
+                    envOutIdx = envOutIdx + 1;
+                    envStrPos = envStrPos + ke + 1;
+                };
+            };
+            dEn = intrinsic::rawStoreInt(mem + envpOff + envOutIdx * 8, 0);
+        };
 
         // 3. Create CLOEXEC error pipe + requested stdio pipes before fork().
         pipeScratch = mem + scratchOff;
@@ -966,7 +1135,7 @@ impl Command {
         dFl0 = rtFlushStdout();
         dFl1 = rtFlushStderr();
         exePtr = intrinsic::rawLoadInt(mem);
-        envpVal = rtLoadWord(slotEnvp());
+        envpVal = if nEnvs > 0 { mem + envpOff } else { parentEnvp };
         useExecFdVal = self.useExecFd;
         execFdVal = self.execFd;
         hasCwdVal = self.hasCwd;
