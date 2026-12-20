@@ -1,5 +1,5 @@
 import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
-import data::codec::codec { catStrS, catSStr, GenericArg, Lifetime, Size, Type, catStrings, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
+import data::codec::codec { catStrS, catSStr, GenericArg, Lifetime, Size, Type, catStrings, pushIntDigits, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord, wireOwnershipRole };
 import elaborate::asyncfn { asyncFutureName, asyncSanitizeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, traitHasAsyncMethod, traitMethodIsAsync };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, builtinValueOfStr, substitute };
@@ -124,29 +124,83 @@ fn implFunctionPart(name: &String) -> String ~ {
     if at < 0 || at + 3 > n { return String::new(); };
     return name.slice(at + 3, n);
 };
-fn stripImplicitRegionSuffix(s: String) -> String ~ {
-    out = s;
+fn stripImplicitRegionSuffixCow<'a>(s: &Str<'a>) -> CowStr<'a> from s ~ {
+    if !s.contains(", ctx>") && !s.contains(", $r>") && !s.contains("<ctx>") && !s.contains("<$r>") {
+        return CowStr::Borrowed { value: s.sub(0, s.bytes.len) };
+    };
+    out = s.toString();
     for pat in [", ctx>", ", $r>", "<ctx>", "<$r>"] {
         rep = if pat.startsWith(",") { ">" } else { "" };
         at = out.findStr(&pat, 0);
         while at >= 0 [{ }] ~ {
-            if at + pat.bytes.len <= size(&out.bytes) {
-                out = catStrings(catSStr(out.slice(0, at), &rep), out.slice(at + pat.bytes.len, size(&out.bytes)));
+            n = size(&out.bytes);
+            if at + pat.bytes.len <= n {
+                next = String::new();
+                v = out.asStr();
+                s0 = v.sub(0, at);
+                s1 = v.sub(at + pat.bytes.len, n);
+                d0 = next.pushStrView(&s0);
+                d1 = next.pushStrView(&rep);
+                d2 = next.pushStrView(&s1);
+                out = next;
                 at = out.findStr(&pat, 0);
             } else {
                 at = 0 - 1;
             };
         };
     };
-    return out;
+    return CowStr::Owned { value: out };
+};
+fn stripImplicitRegionSuffix(s: String) -> String ~ {
+    hasPat = false;
+    {
+        sv = s.asStr();
+        hasPat = sv.contains(", ctx>") || sv.contains(", $r>") || sv.contains("<ctx>") || sv.contains("<$r>");
+    };
+    if !hasPat { return s; };
+    sv2 = s.asStr();
+    return stripImplicitRegionSuffixCow(&sv2).intoOwned();
 };
 fn traitSpecOf(st: &St, tname: &String, traitArgs: &List<Int>) -> String ~ {
     if size(tname.bytes) = 0 || size(traitArgs) = 0 || fnTraitKindOf(st, tname) is Option::Some { return clone(tname); };
-    parts = [];
+    out = String::new();
+    d0 = out.pushStr(tname);
+    d1 = out.pushByte(toByte(60));
+    i = 0;
     for a in traitArgs {
-        if isSize(st, a) { parts.push(sizeText(st, a, false)); } else { parts.push(stripImplicitRegionSuffix(typeNameText(st, a, false))); };
+        if i > 0 { d2 = out.pushStrView(", "); };
+        if isSize(st, a) {
+            d3 = out.pushStr(sizeText(st, a, false));
+        } else {
+            tn = typeNameText(st, a, false);
+            tnv = tn.asStr();
+            cow = stripImplicitRegionSuffixCow(&tnv);
+            cv = cow.asStr();
+            d3 = out.pushStrView(&cv);
+        };
+        i = i + 1;
     };
-    return catSStr(catStrings(catSStr(clone(tname), "<"), joinWith(&parts, ", ")), ">");
+    d4 = out.pushByte(toByte(62));
+    return out;
+};
+fn isLocalPeekCaller(cur: &String, name: &String) -> Bool ~ {
+    if size(&name.bytes) < 19 || !name.endsWith("::localPeekInternal") { return false; };
+    ownerPfx = name.asStr().sub(0, size(&name.bytes) - 17);
+    curV = cur.asStr();
+    restOpt = curV.stripPrefix(&ownerPfx);
+    if !(restOpt is Option::Some) { return false; };
+    rv = (restOpt as Option::Some).value;
+    return rv.same("load") || rv.startsWith("load<")
+        || rv.same("localOpenInternal") || rv.startsWith("localOpenInternal<")
+        || rv.same("observe") || rv.startsWith("observe<")
+        || rv.same("loadAfter") || rv.startsWith("loadAfter<")
+        || rv.same("intoInner") || rv.startsWith("intoInner<");
+};
+fn isDropCheckContext(cur: &String, dropTrait: &String) -> Bool ~ {
+    curV = cur.asStr();
+    dtv = dropTrait.asStr();
+    dtS = curV.stripPrefix(&dtv);
+    return dtS is Option::Some && (dtS as Option::Some).value.startsWith(" for ");
 };
 fn recordImplSpec(st: St, tname: &String, spec: &String, typeName: &String) -> St ~ {
     skey = pairKey(tname, typeName);
@@ -1764,11 +1818,19 @@ fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
     fieldNames = [];
     captures = [];
     if direct {
-        wrapperName = catStrings(catSStr(clone(fnName), "$fn$"), clone(b.n));
-        for t in &traitArgs { wrapperName = catStrings(catSStr(wrapperName, "$a"), render(st, t)); };
+        d0 = wrapperName.pushStr(fnName);
+        d1 = wrapperName.pushStrView("$fn$");
+        d2 = wrapperName.pushStr(&b.n);
+        for t in &traitArgs {
+            d3 = wrapperName.pushStrView("$a");
+            d4 = wrapperName.pushStr(render(&st, t));
+        };
     } else {
-        wrapperName = catStrings(catSStr(catStrS("$fnvalue$", &st.unitKey), "$"), intText(st.next));
-        st = St { next: st.next + 1, ..st };
+        d0 = wrapperName.pushStrView("$fnvalue$");
+        d1 = wrapperName.pushStr(&st.unitKey);
+        d2 = wrapperName.pushByte(toByte(36));
+        d3 = pushIntDigits(&mut wrapperName, st.next);
+        st.next = st.next + 1;
         fieldNames = [String::fromStr("$target")];
         captures = [argTE];
     };
@@ -3625,18 +3687,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
         return typeError(st, catSStr(catStrS("cannot call ", clone(name)), " inside a local(...) invariant block (must be non-reentrant)"));
     };
     if size(&name.bytes) >= 19 && name.endsWith("::localPeekInternal") {
-        ownerPfx = name.slice(0, size(&name.bytes) - 17);
-        mLoad = catSStr(clone(ownerPfx), "load"); mLoadG = catSStr(clone(mLoad), "<");
-        mOpen = catSStr(clone(ownerPfx), "localOpenInternal"); mOpenG = catSStr(clone(mOpen), "<");
-        mObs = catSStr(clone(ownerPfx), "observe"); mObsG = catSStr(clone(mObs), "<");
-        mAfter = catSStr(clone(ownerPfx), "loadAfter"); mAfterG = catSStr(clone(mAfter), "<");
-        mInto = catSStr(clone(ownerPfx), "intoInner"); mIntoG = catSStr(clone(mInto), "<");
-        inOwn = st.current = mLoad || st.current.startsWith(mLoadG.asStr())
-            || st.current = mOpen || st.current.startsWith(mOpenG.asStr())
-            || st.current = mObs || st.current.startsWith(mObsG.asStr())
-            || st.current = mAfter || st.current.startsWith(mAfterG.asStr())
-            || st.current = mInto || st.current.startsWith(mIntoG.asStr());
-        if !inOwn {
+        if !isLocalPeekCaller(&st.current, &name) {
             return typeError(st, catSStr(clone(name), " is internal to local_invariant and cannot be called directly"));
         };
     };
@@ -4068,13 +4119,32 @@ fn packTemplate(st: St, tm: &Template, packAt: Int, n: Int, forwarding: Bool) ->
 fn boundParameterText(st: &St, p: &String, t: Int) -> String ~ {
     hash = indexOfByteIn(p, 35);
     if !isPackTypeName(p) || hash < 2 || hash >= size(p.bytes) { return clone(p); };
-    k = parsedInt(p.slice(hash + 1, size(p.bytes)));
-    return catStrings(catStrings(catSStr(p.slice(2, hash), " (argument "), intText(st.packCallOffset + k + 1)), catSStr(catStrS(", ", render(st, t)), ")"));
+    pv = p.asStr();
+    pDig = pv.sub(hash + 1, pv.bytes.len);
+    pName = pv.sub(2, hash);
+    k = parsedIntStr(&pDig);
+    out = String::new();
+    d0 = out.pushStrView(&pName);
+    d1 = out.pushStrView(" (argument ");
+    d2 = pushIntDigits(&mut out, st.packCallOffset + k + 1);
+    d3 = out.pushStrView(", ");
+    d4 = out.pushStr(render(st, t));
+    d5 = out.pushByte(toByte(41));
+    return out;
+};
+fn parsedIntStr<'a>(text: &Str<'a>) -> Int ~ {
+    n = 0;
+    tl = text.bytes.len;
+    i = 0;
+    while i < tl [{ affirm i >= 0; affirm i <= tl; affirm tl = text.bytes.len; }] shrinks tl - i {
+        n = n * 10 + (toInt(text.get(i)) - 48);
+        i = i + 1;
+    };
+    return n;
 };
 fn parsedInt(text: String) -> Int ~ {
-    n = 0;
-    for c in &text.bytes { n = n * 10 + (toInt(c) - 48); };
-    return n;
+    tv = text.asStr();
+    return parsedIntStr(&tv);
 };
 
 // The arguments of a call of a function with bounds coerced to its parameters (st.tes)
@@ -4758,29 +4828,25 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
         return typeError(st, catSStr(catStrS("cannot call ", clone(name)), " inside a local(...) invariant block (must be non-reentrant)"));
     };
     if size(&name.bytes) >= 19 && name.endsWith("::localPeekInternal") {
-        ownerPfx = name.slice(0, size(&name.bytes) - 17);
-        mLoad = catSStr(clone(ownerPfx), "load"); mLoadG = catSStr(clone(mLoad), "<");
-        mOpen = catSStr(clone(ownerPfx), "localOpenInternal"); mOpenG = catSStr(clone(mOpen), "<");
-        mObs = catSStr(clone(ownerPfx), "observe"); mObsG = catSStr(clone(mObs), "<");
-        mAfter = catSStr(clone(ownerPfx), "loadAfter"); mAfterG = catSStr(clone(mAfter), "<");
-        mInto = catSStr(clone(ownerPfx), "intoInner"); mIntoG = catSStr(clone(mInto), "<");
-        inOwn = st.current = mLoad || st.current.startsWith(mLoadG.asStr())
-            || st.current = mOpen || st.current.startsWith(mOpenG.asStr())
-            || st.current = mObs || st.current.startsWith(mObsG.asStr())
-            || st.current = mAfter || st.current.startsWith(mAfterG.asStr())
-            || st.current = mInto || st.current.startsWith(mIntoG.asStr());
-        if !inOwn {
+        if !isLocalPeekCaller(&st.current, &name) {
             return typeError(st, catSStr(clone(name), " is internal to local_invariant and cannot be called directly"));
         };
     };
     // (a drop is called by native code where a value goes out of scope, and by the check of its impl, and by nothing else)
-    dropTrait = protocolName(&st, "Drop");
-    suffix = catSStr(catStrS(" as ", &dropTrait), ">::drop");
-    checking = catSStr(&dropTrait, " for ");
-    sv = suffix.asStr();
-    if size(dropTrait.bytes) > 0 && name.endsWith(&sv) {
-        dropCheck = st.current.startsWith(checking.asStr());
-        if !dropCheck { return typeError(st, catSStr(clone(name), " is a drop, which is called where a value goes out of scope, and not by the program")); };
+    if name.endsWith(">::drop") {
+        dropTrait = protocolName(&st, "Drop");
+        if size(&dropTrait.bytes) > 0 {
+            nv = name.asStr();
+            dtv = dropTrait.asStr();
+            if nv.bytes.len >= 7 {
+                pre = nv.sub(0, nv.bytes.len - 7);
+                if pre.bytes.len >= dtv.bytes.len && pre.endsWith(&dtv) && pre.sub(0, pre.bytes.len - dtv.bytes.len).endsWith(" as ") {
+                    if !isDropCheckContext(&st.current, &dropTrait) {
+                        return typeError(st, catSStr(clone(name), " is a drop, which is called where a value goes out of scope, and not by the program"));
+                    };
+                };
+            };
+        };
     };
     if !HashMap::contains(&st.fns, &name) && !HashMap::contains(&st.templates, &name) && size(&name.bytes) > 0 && get(&name.bytes, 0) = toByte(60) {
         parts = parseImplFnParts(&name);
