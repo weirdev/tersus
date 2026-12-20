@@ -7,12 +7,16 @@ import data::ast::ast {
     AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields
 };
 import data::codec::codec { Token };
-import data::defs::defs { DefEntry, DefKind, emptyDefEntry };
+import data::defs::defs { DefEntry, DefKind, LangItem, emptyDefEntry };
 import data::meta::meta { FnKind, defaultFnMeta };
 import data::reader::reader { tokenizeMir };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull };
 import mir::full::write { outputFull, writeFull, writeProgram };
+import mir::mono::tokens { monoNamedName };
+import mir::copies::keys { CopyBinding, CopyCx };
+import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, inlineClone };
+import mir::copies::transform { opaqueType };
 import mir::reader::reader { ghostProgramAt };
 import mir::writer::writer { writeProgramWithGhosts };
 import compiler::backend { emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo };
@@ -755,6 +759,196 @@ fn testPhase15b() -> String ~ {
 
     return String::new();
 };
+
+fn testNamedCopies() -> String ~ {
+    // 1. monoNamedName: no literal List/Box branching; nested named args inherit forInstance rendering mode
+    vecParam = mirRow("named \"Vec\" 1 type param \"T\" type");
+    if !monoNamedName(&vecParam, 0, false).eqStr("Vec<T>") || !monoNamedName(&vecParam, 0, true).eqStr("Vec<'T>") {
+        return String::fromStr("monoNamedName failed on Vec<T>");
+    };
+    nestedPair = mirRow("named \"Pair\" 2 type param \"T\" type type named \"Vec\" 1 type param \"U\" type");
+    if !monoNamedName(&nestedPair, 0, false).eqStr("Pair<T, Vec<U>>") {
+        return String::fromStr("monoNamedName did not propagate forInstance=false to nested named arg");
+    };
+    if !monoNamedName(&nestedPair, 0, true).eqStr("Pair<'T, Vec<'U>>") {
+        return String::fromStr("monoNamedName did not propagate forInstance=true to nested named arg");
+    };
+    listSys = mirRow("named \"List\" 2 type param \"T\" type region rsys");
+    if !monoNamedName(&listSys, 0, false).eqStr("List<T>") || !monoNamedName(&listSys, 0, true).eqStr("List<'T>") {
+        return String::fromStr("monoNamedName failed to omit System region on List<T, System>");
+    };
+
+    // 2. opaqueType: recognizes declared LangItem::Box with optional trailing region (and rejects non-region 2nd arg / non-Box)
+    baseDef = emptyDefEntry();
+    boxProg = FullProgram {
+        defs: [
+            DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("MyHeap"), displayName: String::fromStr("MyHeap"), langItem: Option::Some { value: LangItem::Box }, ..clone(baseDef) },
+            DefEntry { id: 1, kind: DefKind::Struct, canonicalName: String::fromStr("OtherBox"), displayName: String::fromStr("OtherBox"), ..clone(baseDef) },
+            DefEntry { id: 2, kind: DefKind::Struct, canonicalName: String::fromStr("C"), displayName: String::fromStr("C"), ..clone(baseDef) }
+        ],
+        ..noFull()
+    };
+    cx = CopyCx {
+        named: HashMap::new(), instances: HashMap::new(), boundCalls: HashMap::new(),
+        checkForImpl: HashMap::new(), fnDefs: HashMap::new(),
+        types: [CopyBinding { name: String::fromStr("T"), tokens: mirRow("int") }],
+        sizes: [], lifted: HashMap::new(), copy: String::fromStr("testCopy"), chain: [],
+        blockTypes: HashMap::new(), localTypes: HashMap::new()
+    };
+    h1 = mirRow("named \"MyHeap\" 1 type param \"T\" type");
+    h2Sys = mirRow("named \"MyHeap\" 2 type param \"T\" type region rsys");
+    h2Reg = mirRow("named \"MyHeap\" 2 type param \"T\" type region rparam \"a\"");
+    h2Bad = mirRow("named \"MyHeap\" 2 type param \"T\" type type int");
+    otherH = mirRow("named \"OtherBox\" 1 type param \"T\" type");
+    if !opaqueType(&boxProg, &cx, &h1, 0) || !opaqueType(&boxProg, &cx, &h2Sys, 0) || !opaqueType(&boxProg, &cx, &h2Reg, 0) {
+        return String::fromStr("opaqueType failed to recognize LangItem::Box with optional region");
+    };
+    if opaqueType(&boxProg, &cx, &h2Bad, 0) || opaqueType(&boxProg, &cx, &otherH, 0) {
+        return String::fromStr("opaqueType falsely accepted non-region 2nd arg or non-Box struct");
+    };
+
+    // 3. inlineClone & boxedArray & cloneTarget boundaries (&C vs &mut C, Box<Array<Int, 4>, System>)
+    refC = mirRow("ref named \"C\" 0");
+    mutRefC = mirRow("mutref named \"C\" 0");
+    if !inlineClone(&refC) || inlineClone(&mutRefC) {
+        return String::fromStr("inlineClone must accept shared &T and reject &mut T");
+    };
+    boxArr2 = mirRow("named \"MyHeap\" 2 type array int c 4 region rsys");
+    baOut = boxedArray(&boxProg, &boxArr2);
+    if size(&baOut) != 4 || baOut != mirRow("array int c 4") {
+        return String::fromStr("boxedArray did not strip trailing region from Box<Array<Int, 4>, System>");
+    };
+    boxArrBad = mirRow("named \"MyHeap\" 2 type array int c 4 type int");
+    baBad = boxedArray(&boxProg, &boxArrBad);
+    if size(&baBad) != 0 {
+        return String::fromStr("boxedArray falsely accepted 2nd non-region arg");
+    };
+    callerRef = FullFunction {
+        defId: 0 - 1,
+        header: mirRow("function \"cloneBoxRef\" params 0 returns some ref named \"C\" 0 sizeparams 0 typeparams 0 borrowed 0"),
+        meta: defaultFnMeta(FnKind::Fn), spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none ref named \"C\" 0") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none named \"C\" 0") }
+        ],
+        loops: [], blocks: []
+    };
+    let noConsts: HashMap<Int, String> = HashMap::new();
+    let noArgs: List<List<Token>> = [];
+    ctRef = cloneTarget(&boxProg, &cx, &noConsts, &callerRef, &refC, &noArgs, Option::Some { value: 0 });
+    if !ctRef.error.eqStr("") || !(ctRef.target is CopyTarget::InlineCopy) {
+        return "cloneTarget failed to preserve Box<&C> shared ref as InlineCopy: ".concatString(&ctRef.error);
+    };
+    ctVal = cloneTarget(&boxProg, &cx, &noConsts, &callerRef, &refC, &noArgs, Option::Some { value: 1 });
+    if ctVal.target is CopyTarget::InlineCopy {
+        return String::fromStr("cloneTarget falsely returned InlineCopy when dest is non-ref C");
+    };
+
+    return String::new();
+};
+
+fn callE0Pass<'a>(e0: &Worker, hdr: &Str<'a>, body: &String) -> ExecOut ~ {
+    req = hdr.toString().concat(body);
+    return callE0Worker(e0, &req);
+};
+
+fn testStorageRoles(e0: &Worker) -> String ~ {
+    // 1. Coincidental { addr: Addr<Int>, len: Int, cap: Int } without @model(sequence)/@lang("list_literal")
+    //    must be rejected by BOTH pass verify AND pass emit for StaticList and Borrow [Index].
+    coincStatic = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 struct \"FakeList\" \"FakeList\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"FakeList\" 3 \"addr\" addr int \"len\" int \"cap\" int\nownership 1\nowned \"FakeList\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nlocal 1 temp none named \"FakeList\" 0\nblock 0\nassign 1 listop staticList 1 const array 1 int 7\nassign 0 readfield copy 1 \"FakeList\" \"len\"\nreturn\nend\n");
+    vCS = callE0Pass(e0, "pass verify\n", &coincStatic);
+    eCS = callE0Pass(e0, "pass emit\n", &coincStatic);
+    if !vCS.ok || vCS.code = 0 || vCS.stderr.contains("not the MIR") || !eCS.ok || eCS.code = 0 || eCS.stderr.contains("not the MIR") {
+        return "coincidental (Addr,Int,Int) struct was not refused for StaticList by both verify and emit: ".concatString(&vCS.stderr).concatStr(" / ").concat(&eCS.stderr);
+    };
+
+    coincIdx = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 struct \"FakeList\" \"FakeList\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"FakeList\" 3 \"addr\" addr int \"len\" int \"cap\" int\nownership 1\nowned \"FakeList\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nlocal 1 user some \"x\" named \"FakeList\" 0\nlocal 2 temp none ref int\nblock 0\nassign 2 borrow 1 1 index const int 0\nassign 0 deref copy 2\nreturn\nend\n");
+    vCI = callE0Pass(e0, "pass verify\n", &coincIdx);
+    eCI = callE0Pass(e0, "pass emit\n", &coincIdx);
+    if !vCI.ok || vCI.code = 0 || vCI.stderr.contains("not the MIR") || !eCI.ok || eCI.code = 0 || eCI.stderr.contains("not the MIR") {
+        return "coincidental (Addr,Int,Int) struct was not refused for Borrow[Index] by both verify and emit: ".concatString(&vCI.stderr).concatStr(" / ").concat(&eCI.stderr);
+    };
+
+    // 2. @model(sequence) with extra 4th runtime field fails exact physical layout in both verify and emit
+    extraSeq = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 struct \"ExtraSeq\" \"ExtraSeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\"\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"ExtraSeq\" 4 \"addr\" addr int \"len\" int \"cap\" int \"extra\" int\nownership 1\nowned \"ExtraSeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nlocal 1 temp none named \"ExtraSeq\" 0\nblock 0\nassign 1 listop staticList 1 const array 1 int 7\nassign 0 readfield copy 1 \"ExtraSeq\" \"len\"\nreturn\nend\n");
+    vES = callE0Pass(e0, "pass verify\n", &extraSeq);
+    eES = callE0Pass(e0, "pass emit\n", &extraSeq);
+    if !vES.ok || vES.code = 0 || vES.stderr.contains("not the MIR") || !eES.ok || eES.code = 0 || eES.stderr.contains("not the MIR") {
+        return "@model(sequence) with extra field was not refused by both verify and emit: ".concatString(&vES.stderr).concatStr(" / ").concat(&eES.stderr);
+    };
+
+    // 3. Valid @model(sequence) with exact (Addr,Int,Int) passes BOTH verify and emit
+    goodSeq = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 struct \"GoodSeq\" \"GoodSeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\"\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"GoodSeq\" 3 \"addr\" addr int \"len\" int \"cap\" int\nownership 1\nowned \"GoodSeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nlocal 1 temp none named \"GoodSeq\" 0\nlocal 2 temp none ref int\nblock 0\nassign 1 listop staticList 1 const array 1 int 9\nassign 2 borrow 1 1 index const int 0\nassign 0 deref copy 2\nreturn\nend\n");
+    vGS = callE0Pass(e0, "pass verify\n", &goodSeq);
+    eGS = callE0Pass(e0, "pass emit\n", &goodSeq);
+    if !vGS.ok || vGS.code != 0 || !eGS.ok || eGS.code != 0 {
+        return "valid @model(sequence) failed verify or emit: ".concatString(&vGS.stderr).concatStr(" / ").concat(&eGS.stderr);
+    };
+
+    // 4. Wrong allocator region (missing concrete instantiated decl MyBox<Array<Int, 2>, Arena> when only MyBox<Array<Int, 2>> is declared)
+    //    must be rejected by BOTH verify and emit (no unchecked first-type-arg fallback).
+    wrongRegBox = String::fromStr("tersus-mir 1\ndefs 3\ndef 0 struct \"MyBox\" \"MyBox\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 1 \"model\" ident \"box\"\ndef 1 struct \"MyBox<Array<Int, 2>>\" \"MyBox\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 2 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"MyBox<Array<Int, 2>>\" 1 \"addr\" addr array int c 2\nownership 1\nowned \"MyBox<Array<Int, 2>>\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"b\" named \"MyBox\" 2 type array int c 2 region rkind \"Arena\"\nlocal 2 temp none ref int\nblock 0\nassign 2 borrow 1 1 index const int 0\nassign 0 deref copy 2\nreturn\nend\n");
+    vWB = callE0Pass(e0, "pass verify\n", &wrongRegBox);
+    eWB = callE0Pass(e0, "pass emit\n", &wrongRegBox);
+    if !vWB.ok || vWB.code = 0 || vWB.stderr.contains("not the MIR") || !eWB.ok || eWB.code = 0 || eWB.stderr.contains("not the MIR") {
+        return "missing concrete region instantiation MyBox<Array<Int, 2>, Arena> was not refused by both verify and emit: ".concatString(&vWB.stderr).concatStr(" / ").concat(&eWB.stderr);
+    };
+
+    // 5. Ordinary single-Addr Deref + Drop wrapper:
+    //    (a) deref projection succeeds in BOTH verify and emit;
+    //    (b) ordinary Deref + Drop wrapper does NOT bypass Drop in moves (disturbed view is refused).
+    customDerefMir = String::fromStr("tersus-mir 1\ndefs 5\ndef 0 struct \"Inner\" \"Inner\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 struct \"Wrap\" \"Wrap\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 2 trait \"Deref\" \"Deref\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang deref\ndef 3 trait_impl \"<Wrap as Deref>::deref\" \"deref\" \"\" \"\" \"\" 1 1 1 2 -1 \"\" 0 0 0 0\ndef 4 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Inner\" 1 \"x\" int\nstruct \"Wrap\" 1 \"addr\" addr named \"Inner\" 0\nownership 2\nowned \"Inner\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"Wrap\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 4\nlocal 0 return none int\nlocal 1 user some \"w\" named \"Wrap\" 0\nblock 0\nassign 0 readfield copy 1 \"Inner\" \"x\"\nreturn\nend\n");
+    vCD = callE0Pass(e0, "pass verify\n", &customDerefMir);
+    eCD = callE0Pass(e0, "pass emit\n", &customDerefMir);
+    if !vCD.ok || vCD.code != 0 || !eCD.ok || eCD.code != 0 {
+        return "ordinary single-Addr Deref wrapper failed verify or emit: ".concatString(&vCD.stderr).concatStr(" / ").concat(&eCD.stderr);
+    };
+
+    // Disturbed view into a custom Deref + Drop wrapper must be refused by moves!
+    mvWire = String::fromStr("program 47\ntersus-mir 3\ndefs 7\ndef 0 struct \"WrapDrop\" \"WrapDrop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 struct \"Holder\" \"Holder\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 2 trait \"Deref\" \"Deref\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang deref\ndef 3 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 4 trait_impl \"<WrapDrop as Deref>::deref\" \"deref\" \"\" \"\" \"\" 1 1 0 2 -1 \"\" 0 0 0 0\ndef 5 trait_impl \"<WrapDrop as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 3 -1 \"\" 0 0 0 0\ndef 6 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"WrapDrop\" 1 \"addr\" addr int\nstruct \"Holder\" 1 \"w\" named \"WrapDrop\" 0\nownership 2\nowned \"WrapDrop\" \"\" \"Drop\" \"<WrapDrop as Drop>::drop\" \"\" \"\" \"Deref\" \"<WrapDrop as Deref>::deref\"\nowned \"Holder\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 6\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"h\" named \"Holder\" 0\nlocal 2 user some \"h2\" named \"Holder\" 0\nlocal 3 temp none named \"WrapDrop\" 0\nlocal 4 temp none int\nblock 0\nassign 3 readfield copy 1 \"Holder\" \"w\"\nassign 1 use copy 2\nassign 4 deref copy 3\nassign 0 use copy 4\nreturn\nend\ncopies 0\nlinear 0\ndrops 1 \"WrapDrop\"\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    mvRes = callE0Pass(e0, "pass moves\n", &mvWire);
+    if !mvRes.ok || mvRes.code = 0 || !mvRes.stderr.contains("holds a value with a drop") {
+        return "moves did not refuse disturbed view into ordinary Deref + Drop wrapper: ".concatString(&mvRes.stderr);
+    };
+
+    // 6. Normalized DefId registration in pass mono:
+    //    (a) MySeq<Item, ctx> only -> registers DefEntry for MySeq<Item> with originDef = MySeq root
+    //    (b) Existing MySeq<Item> metadata preserved verbatim in BOTH declaration orders
+    //    (c) Conflicting origins refused in BOTH declaration orders
+    monoBodyTail = String::fromStr("ownership 0\nshared 1 \"id\" const fn \"id\"\nfunction \"id\" params 1 1 returns some param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none param \"T\" type\nlocal 1 user some \"x\" param \"T\" type\nblock 0\nassign 0 use copy 1\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 0 0 extern none flags 0 0 attrs 0\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none int\nblock 0\ncall const fn \"id\" 1 const int 1 1 1\nblock 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 1 \"id\"\nnested 0\nassumes 0\ndata 15\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nroot 12\n");
+    mAWire = String::fromStr("tersus-mir 3\ndefs 2\ndef 0 struct \"MySeq\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 1 \"model\" ident \"sequence\"\ndef 1 struct \"MySeq<Item, ctx>\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\nstruct \"MySeq<Item, ctx>\" 3 \"addr\" addr int \"len\" int \"cap\" int\n").concat(&monoBodyTail);
+    mA = callE0Pass(e0, "pass mono\n", &mAWire);
+    if !mA.ok || mA.code != 0 { return "pass mono failed on MySeq<Item, ctx>: ".concatString(&mA.stderr); };
+    if !mA.stdout.contains("def 2 struct \"MySeq<Item>\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\" origin 0") {
+        return String::fromStr("pass mono did not register normalized DefId for MySeq<Item> with origin 0");
+    };
+
+    // (b) Existing same-origin DefEntry metadata (span 42 7) preserved verbatim in BOTH orders
+    bDefsHdr = String::fromStr("tersus-mir 3\ndefs 3\ndef 0 struct \"MySeq\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 1 \"model\" ident \"sequence\"\ndef 1 struct \"MySeq<Item, ctx>\" \"MySeq\" \"\" \"\" \"\" 9 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 2 struct \"MySeq<Item>\" \"MySeq\" \"\" \"\" \"\" 42 7 -1 -1 -1 \"\" 0 0 0 0 origin 0\n");
+    mB1Wire = clone(bDefsHdr).concatStr("struct \"MySeq<Item>\" 3 \"addr\" addr int \"len\" int \"cap\" int\nstruct \"MySeq<Item, ctx>\" 3 \"addr\" addr int \"len\" int \"cap\" int\n").concat(&monoBodyTail);
+    mB2Wire = clone(bDefsHdr).concatStr("struct \"MySeq<Item, ctx>\" 3 \"addr\" addr int \"len\" int \"cap\" int\nstruct \"MySeq<Item>\" 3 \"addr\" addr int \"len\" int \"cap\" int\n").concat(&monoBodyTail);
+    mB1 = callE0Pass(e0, "pass mono\n", &mB1Wire);
+    mB2 = callE0Pass(e0, "pass mono\n", &mB2Wire);
+    if !mB1.ok || mB1.code != 0 || !mB2.ok || mB2.code != 0 {
+        return "pass mono failed on same-origin duplicate orders: ".concatString(&mB1.stderr).concatStr(" / ").concat(&mB2.stderr);
+    };
+    if !mB1.stdout.contains("def 2 struct \"MySeq<Item>\" \"MySeq\" \"\" \"\" \"\" 42 7")
+        || !mB2.stdout.contains("def 2 struct \"MySeq<Item>\" \"MySeq\" \"\" \"\" \"\" 42 7") {
+        return String::fromStr("pass mono did not preserve existing same-origin DefEntry metadata verbatim across both orders");
+    };
+
+    // (c) Conflicting origins refused in BOTH orders
+    cDefsHdr = String::fromStr("tersus-mir 3\ndefs 4\ndef 0 struct \"RootA\" \"RootA\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 1 struct \"RootB\" \"RootB\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 2 struct \"Dup<Item, ctx>\" \"Dup\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 0\ndef 3 struct \"Dup<Item>\" \"Dup\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 1\n");
+    mC1Wire = clone(cDefsHdr).concatStr("struct \"Dup<Item>\" 1 \"x\" int\nstruct \"Dup<Item, ctx>\" 1 \"x\" int\n").concat(&monoBodyTail);
+    mC2Wire = clone(cDefsHdr).concatStr("struct \"Dup<Item, ctx>\" 1 \"x\" int\nstruct \"Dup<Item>\" 1 \"x\" int\n").concat(&monoBodyTail);
+    mC1 = callE0Pass(e0, "pass mono\n", &mC1Wire);
+    mC2 = callE0Pass(e0, "pass mono\n", &mC2Wire);
+    if !mC1.ok || mC1.code = 0 || !mC1.stderr.contains("conflicting originDef") || !mC2.ok || mC2.code = 0 || !mC2.stderr.contains("conflicting originDef") {
+        return String::fromStr("pass mono did not refuse conflicting originDef across both declaration orders");
+    };
+
+    return String::new();
+};
 fn testAll() -> Int ~ {
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
@@ -856,6 +1050,12 @@ fn testAll() -> Int ~ {
     mbRes = callE0Worker(&e0, &monoBadMir);
     if !mbRes.ok || mbRes.code = 0 || !mbRes.stderr.contains("MirMono: unresolved type parameter") {
         return fail("E0 pass mono did not fail hard on unresolved type parameter: ".concatString(&mbRes.stderr));
+    };
+
+    srErr = testStorageRoles(&e0);
+    if size(&srErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&srErr);
     };
 
     dcE = e0.close();
@@ -1131,6 +1331,11 @@ fn testAll() -> Int ~ {
     p15bErr = testPhase15b();
     if size(&p15bErr.bytes) > 0 {
         return fail(&p15bErr);
+    };
+
+    ncErr = testNamedCopies();
+    if size(&ncErr.bytes) > 0 {
+        return fail(&ncErr);
     };
 
     return 0;

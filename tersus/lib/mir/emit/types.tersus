@@ -2,8 +2,8 @@ import std::core::types { Option, Result };
 import mir::support::support { Res, Layout, noStrings, showInt, joinWith, escaped, pushEscaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
 import data::codec::codec { GenericArg, Parsed, Region, Size, Type, intKindOf, intKindLlvmType, wordKindBits, typeNamedKey, pushIntDigits, floatKindOf, floatKindLlvmType, taggedRegionVarsOf, taggedCloneVarsOf };
 import data::meta::meta { FnKind, exportSymbolOfAttrs };
-import data::defs::defs { DefEntry, DefKind, LangItem, defFnIndexMap, defTypeIndexMap, defOrigin, defBaseName, defBaseModelAttr, defBaseLangItem };
-import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, ProgramDropTable, cloneOf, dropOf, derefOf, isListLayoutStruct, computeProgramDropTable, typeNeedsDropWithFlags, isDropFnElidedIn, typeDeclDefId };
+import data::defs::defs { DefEntry, DefKind, LangItem, defFnIndexMap, defTypeIndexMap, defOrigin, defBaseDef, defBaseName };
+import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, ProgramDropTable, StorageRole, cloneOf, dropOf, derefOf, derefOwnerBaseDefs, declStorageRoleOf, computeProgramDropTable, typeNeedsDropWithFlags, isDropFnElidedIn, typeDeclDefId };
 
 impl String {
     fn then(self: Self, other: &String) -> Self [{ }] [{ }] {
@@ -392,6 +392,7 @@ struct Storage {
     pub printBases: HashMap<String, String>,
     pub derefTypes: HashSet<String>,
     pub seqTypes: HashSet<String>,
+    pub boxTypes: HashSet<String>,
 };
 
 impl Clone for Storage { };
@@ -399,53 +400,38 @@ fn storageOf(p: &Program) -> Storage ~ {
     printBases = HashMap::new();
     derefTypes = HashSet::new();
     seqTypes = HashSet::new();
-    seqBases = HashSet::new();
-    for de in &p.defs {
-        bm = defBaseModelAttr(&p.defs, de.id);
-        bl = defBaseLangItem(&p.defs, de.id);
-        if bm.eqStr("sequence") || (bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral) {
-            seqBases.insert(clone(de.canonicalName));
-        };
-    };
+    boxTypes = HashSet::new();
+    derefOwners = derefOwnerBaseDefs(p);
     for d in &p.types {
         dn = declName(d);
         did = typeDeclDefId(d);
-        if size(derefOf(p, &dn).bytes) > 0 { derefTypes.insert(clone(dn)); };
-        isSeq = false;
-        if did >= 0 {
-            bm = defBaseModelAttr(&p.defs, did);
-            bl = defBaseLangItem(&p.defs, did);
-            isSeq = bm.eqStr("sequence") || (bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral);
-            if defOrigin(&p.defs, did) >= 0 {
-                bn = defBaseName(&p.defs, did);
-                if size(&bn.bytes) > 0 { printBases.insert(clone(dn), bn); };
-            };
+        if size(derefOf(p, &dn).bytes) > 0 || (did >= 0 && HashSet::contains(&derefOwners, defBaseDef(&p.defs, did))) {
+            derefTypes.insert(clone(dn));
         };
-        if !isSeq || (d is TypeDecl::DStruct && !HashMap::contains(&printBases, &dn)) {
+        role = declStorageRoleOf(&p.defs, d);
+        if role = StorageRole::Sequence { seqTypes.insert(clone(dn)); }
+        else if role = StorageRole::Box { boxTypes.insert(clone(dn)); };
+        if did >= 0 && defOrigin(&p.defs, did) >= 0 {
+            bn = defBaseName(&p.defs, did);
+            if size(&bn.bytes) > 0 { printBases.insert(clone(dn), bn); };
+        };
+        if d is TypeDecl::DStruct && !HashMap::contains(&printBases, &dn) {
             lt = dn.find(toByte(60), 0);
-            bname = if lt > 0 && lt < size(&dn.bytes) { dn.sub(0, lt) } else { dn.asStr() };
-            if !isSeq && hashSetContainsStr(&seqBases, &bname) { isSeq = true; };
-            if d is TypeDecl::DStruct && lt > 0 && !HashMap::contains(&printBases, &dn) {
-                printBases.insert(clone(dn), bname.toString());
+            if lt > 0 && lt < size(&dn.bytes) {
+                printBases.insert(clone(dn), dn.slice(0, lt));
             };
         };
-        if isSeq { seqTypes.insert(clone(dn)); };
     };
-    return Storage { printBases: printBases, derefTypes: derefTypes, seqTypes: seqTypes };
+    return Storage { printBases: printBases, derefTypes: derefTypes, seqTypes: seqTypes, boxTypes: boxTypes };
 };
 fn isSeqDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
     return HashSet::contains(&st.seqTypes, name);
 };
-fn isDerefAddrDeclName(types: &List<TypeDecl>, st: &Storage, name: &String) -> Bool ~ {
-    if !HashSet::contains(&st.derefTypes, name) { return false; };
-    i = lookupDecl(types, name);
-    if i < 0 || i >= size(types) { return false; };
-    d = get(types, i);
-    if d is TypeDecl::DStruct {
-        fs = (d as TypeDecl::DStruct).fields;
-        return size(&fs) = 1 && get(&fs, 0).ty is Type::TAddr;
-    };
-    return false;
+fn isBoxDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
+    return HashSet::contains(&st.boxTypes, name);
+};
+fn isTrustedStorageDeclName(st: &Storage, name: &String) -> Bool [{ }] [{ }] {
+    return HashSet::contains(&st.seqTypes, name) || HashSet::contains(&st.boxTypes, name);
 };
 fn printVariantLabel(st: &Storage, ownerName: &String, vName: &String) -> String [{ }] [{ }] {
     if HashMap::contains(&st.printBases, ownerName) {
@@ -1267,7 +1253,7 @@ fn structuralCloneCopiesBoxedOwner(cx: &Ctx, t: &Type, seen: &List<String>, memb
     };
     n = declaredIn(cx, t);
     if !n.ok || containsName(seen, n.text) { return false; };
-    addrContainer = isSeqDeclName(&cx.storage, &n.text) || isDerefAddrDeclName(&cx.types, &cx.storage, &n.text);
+    addrContainer = isTrustedStorageDeclName(&cx.storage, &n.text);
     next = clone(seen); next.push(clone(n.text));
     for v in variantsOf(cx.types, n.text) {
         for f in v.fields {
@@ -1291,23 +1277,25 @@ fn isArray(t: &Type) -> Bool [{ }] [{ }] {
     return isSizedArray(t);
 };
 
-// Structural { addr: Addr<T>, len: Int, cap: Int } layout
+// Definition-backed sequence storage with exact { addr: Addr<T>, len: Int, cap: Int } layout
 fn isListLayout(cx: &Ctx, t: &Type) -> Bool ~ {
-    return isListLayoutStruct(&cx.types, t);
+    if !(t is Type::TNamed) { return false; };
+    k = typeNamedKey(t);
+    return isSeqDeclName(&cx.storage, &k);
 };
 
-// Element type behind a struct's leading Addr<T> field
-fn firstAddrElem(cx: &Ctx, t: &Type) -> Held ~ {
+// Element type of a verified sequence storage struct
+fn sequenceElem(cx: &Ctx, t: &Type) -> Held ~ {
     if !(t is Type::TNamed) { return Held { ok: false, ty: Type::TInt }; };
     k = typeNamedKey(t);
+    if !isSeqDeclName(&cx.storage, &k) { return Held { ok: false, ty: Type::TInt }; };
     i = declIndex(cx, &k);
     if i < 0 || i >= size(&cx.types) { return Held { ok: false, ty: Type::TInt }; };
     d = get(&cx.types, i);
     if d is TypeDecl::DStruct {
         fields = (d as TypeDecl::DStruct).fields;
-        if size(fields) > 0 {
-            first = get(fields, 0).ty;
-            if first is Type::TAddr { return Held { ok: true, ty: clone(Box::unbox((first as Type::TAddr).inner)) }; };
+        if size(fields) = 3 && get(fields, 0).ty is Type::TAddr {
+            return Held { ok: true, ty: clone(Box::unbox((get(fields, 0).ty as Type::TAddr).inner)) };
         };
     };
     return Held { ok: false, ty: Type::TInt };
@@ -1519,9 +1507,9 @@ fn assignRefType(cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> Ty
                 da = derefAddrElem(cx, &ty);
                 if da.ok {
                     arrD = sizedArray(&da.ty);
-                    if arrD.ok { elem = Held { ok: true, ty: clone(arrD.elem) }; } else { elem = da; };
+                    if arrD.ok { elem = Held { ok: true, ty: clone(arrD.elem) }; };
                 } else {
-                    elem = firstAddrElem(cx, &ty);
+                    elem = sequenceElem(cx, &ty);
                 };
             };
             if elem.ok { ty = clone(elem.ty); };

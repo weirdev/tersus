@@ -2,7 +2,7 @@ import std::core::types { Option };
 import std::core::storage { listPopValue };
 import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnMeta };
-import data::defs::defs { DefEntry, LangItem, defFnIndexMap, defKindFromFnKind, defNameByLangItem, registerMonoFnDef };
+import data::defs::defs { DefEntry, LangItem, defBaseDef, defCanonicalName, defFnIndexMap, defKindFromFnKind, defNameByLangItem, defTypeIndexMap, registerMonoFnDef };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram, fullAtFrom, printFull, clearFunctionMetadata, normalizeFunctionAssoc, normalizeRecordAssoc };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoBind, monoStripLifetimesOnly, stripLifetimeFromName };
@@ -653,6 +653,52 @@ fn normalizeProgramAssoc(program: FullProgram) -> FullProgram ~ {
     program.types = tys;
     return program;
 };
+struct NormTypeDefOut { pub ok: Bool, pub defId: Int, pub error: String };
+fn monoRegisterNormalizedTypeDef(
+    defs: &mut List<DefEntry>,
+    typeDefIdx: &mut HashMap<String, Int>,
+    etName: &String,
+    srcDefId: Int,
+    srcName: &String
+) -> NormTypeDefOut ~ {
+    resolvedSrcId = srcDefId;
+    if resolvedSrcId < 0 || resolvedSrcId >= size(defs) {
+        resolvedSrcId = HashMap::lookup(typeDefIdx, srcName, 0 - 1);
+    };
+    if resolvedSrcId < 0 || resolvedSrcId >= size(defs) {
+        ex0 = HashMap::lookup(typeDefIdx, etName, 0 - 1);
+        return NormTypeDefOut { ok: true, defId: ex0, error: String::new() };
+    };
+    srcRoot = defBaseDef(defs, resolvedSrcId);
+    if srcRoot < 0 || srcRoot >= size(defs) {
+        return NormTypeDefOut { ok: false, defId: 0 - 1, error: "monomorphize: normalized type ".concatString(etName).concatStr(" has invalid source originDef") };
+    };
+    existing = HashMap::lookup(typeDefIdx, etName, 0 - 1);
+    if existing >= 0 && existing < size(defs) {
+        exRoot = defBaseDef(defs, existing);
+        if exRoot != srcRoot {
+            return NormTypeDefOut {
+                ok: false,
+                defId: 0 - 1,
+                error: "monomorphize: conflicting originDef for normalized type ".concatString(etName)
+                    .concatStr(" (existing origin ").concat(defCanonicalName(defs, exRoot))
+                    .concatStr(", incoming origin ").concat(defCanonicalName(defs, srcRoot)).concatStr(")")
+            };
+        };
+        return NormTypeDefOut { ok: true, defId: existing, error: String::new() };
+    };
+    newId = size(defs);
+    orig = clone(get(defs, srcRoot));
+    orig.id = newId;
+    orig.canonicalName = clone(etName);
+    orig.originDef = srcRoot;
+    orig.isGeneric = false;
+    orig.langItem = Option::None;
+    defs.push(orig);
+    typeDefIdx.insert(clone(etName), newId);
+    return NormTypeDefOut { ok: true, defId: newId, error: String::new() };
+};
+
 fn monomorphize(program: FullProgram) -> MonoResult ~ {
     anyGeneric = false;
     for f in &program.functions { if monoGeneric(f) { anyGeneric = true; }; };
@@ -677,6 +723,8 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
     erasedGenerics = monoEraseGenerics(&program.generics);
     genericMap = monoBuildGenericMap(&erasedGenerics);
     rawErasedTypes = monoEraseDecls(&program.types);
+    normDefs = clone(program.defs);
+    normTypeDefIdx = defTypeIndexMap(&normDefs);
     erasedTypes = [];
     seenET = HashSet::new();
     let noLocs: List<FullRecord> = [];
@@ -685,11 +733,16 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
         nt1 = monoStripImplicitRegionTokens(&nt0);
         etName = full::tokens::textAt(&nt1, 1);
         if size(etName.bytes) = 0 { etName = clone(td.name); };
+        reg = monoRegisterNormalizedTypeDef(&mut normDefs, &mut normTypeDefIdx, &etName, td.defId, &td.name);
+        if !reg.ok {
+            return MonoResult { ok: false, error: reg.error, program: program };
+        };
         if !HashSet::contains(&seenET, &etName) {
             seenET.insert(clone(etName));
-            erasedTypes.push(FullRecord { name: etName, defId: td.defId, tokens: nt1 });
+            erasedTypes.push(FullRecord { name: etName, defId: reg.defId, tokens: nt1 });
         };
     };
+    program.defs = normDefs;
     skipTypeRegs = monoBuildSkipTypeRegions(&program.defs, &genericsOnly, &genericIdx);
     dropCtx = monoBuildDropCtx(&program.defs, &erasedGenerics, &erasedTypes, &program.ownership, &genericsOnly, &genericIdx, &skipTypeRegs, &program.trailer);
     monoErr = String::new();

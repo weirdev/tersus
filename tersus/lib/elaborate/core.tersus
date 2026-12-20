@@ -1,8 +1,10 @@
 import data::ast::ast { AstNode, AstWherePred };
 import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, pushIntDigits, regionParamBase, isLifetimeParamName };
 import elaborate::builtins { substitute };
+import elaborate::check { mentionsParameter };
 import elaborate::records { codecLifetime, codecLifetimeAt, codecTypeAt, fromCodec, listItems, nodeIn };
-import elaborate::state { TyKind, isNonTypeKind, BoundInfo, ConstEq, CtorInfo, Generic, ProjEq, St, TE, Ty, TypeOutlivesBound, addTy, allTrueFlags, enumGeneric, expect, fail, findAssocTraitInSuper, freshSize, freshVar, headOwnerOfTy, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isSystemNamedTy, isTypeName, joinWith, kindOf, lifetimeOutlives, lifetimeText, namedTy, noConstInfo, noGeneric, normalizeSize, normalizeTy, nth, parameterOwner, parseIntCount, projOwnerKey, protocolIs, protocolName, rSystem, rawInstanceName, render, resolve, structGeneric, traitDeclaresAssoc, traitDeclaresConst, tupleTy, tyAt, tyContainsVar, typeError, typeOutlives, typesChanged, unify, withTy, zonk, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped };
+import elaborate::traits { checkBound };
+import elaborate::state { TyKind, isNonTypeKind, BoundInfo, ConstEq, CtorInfo, Generic, ProjEq, St, TE, Ty, TypeOutlivesBound, addTy, allTrueFlags, enumGeneric, expect, fail, findAssocTraitInSuper, freshSize, freshVar, indexIn, instanceName, intText, isPackTypeName, isRegion, isSize, isStorageTy, isSystemNamedTy, isTypeName, joinWith, kindOf, lifetimeOutlives, lifetimeText, namedTy, noConstInfo, noGeneric, normalizeSize, normalizeTy, nth, parseIntCount, projOwnerKey, protocolName, rSystem, rawInstanceName, render, resolve, storageShape, structGeneric, traitDeclaresAssoc, traitDeclaresConst, tupleTy, tyAt, tyContainsVar, typeError, typeOutlives, typesChanged, unify, withTy, zonk, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped };
 
 // The declaration of a struct with parameters, in st.gen (st.ok false when there is none)
 fn genericOf(st: St, base: &String) -> St ~ {
@@ -85,41 +87,6 @@ fn genericVariantIndex(g: &Generic, suffix: &String) -> Int ~ {
         i = i + 1;
     };
     return 0 - 1;
-};
-fn genericBoundSatisfied(st: &St, tname: &String, subj: Int) -> Bool ~ {
-    r = resolve(st, subj);
-    x = tyAt(st, r);
-    if tyContainsVar(st, r) { return true; };
-    if (protocolIs(st, "Eq", tname) || protocolIs(st, "Clone", tname)) && (x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word || x.kind = TyKind::Addr) { return true; };
-    if protocolIs(st, "Clone", tname) && (x.kind = TyKind::Fn || x.kind = TyKind::Var) { return true; };
-    if x.kind = TyKind::Param {
-        po = parameterOwner(&x.name);
-        if HashSet::contains(&st.impls, (clone(tname), clone(po))) { return true; };
-        for ab in &st.activeBounds {
-            if ab.p = x.name && ab.n = *tname { return true; };
-        };
-        return false;
-    };
-    if x.kind = TyKind::Proj {
-        pk = projOwnerKey(st, r);
-        if HashSet::contains(&st.impls, (clone(tname), clone(pk))) { return true; };
-        for ab in &st.activeBounds {
-            if ab.p = pk && ab.n = *tname { return true; };
-        };
-        return false;
-    };
-    owner = headOwnerOfTy(st, r);
-    if size(owner.bytes) = 0 { return false; };
-    if HashSet::contains(&st.impls, (clone(tname), clone(owner))) { return true; };
-    sKey = (clone(tname), clone(owner));
-    sIdx = st.implSpecs.lookupIndex(&sKey);
-    if sIdx >= 0 {
-        spRef = st.implSpecs.valueRefAt(sIdx);
-        for si in 0..size(spRef) {
-            if si < size(spRef) && HashSet::contains(&st.impls, (clone(get(*spRef, si)), clone(owner))) { return true; };
-        };
-    };
-    return false;
 };
 fn findProjTyByKeyCore(st: &St, key: &String) -> Int ~ {
     for i in 0..size(&st.tys) {
@@ -232,8 +199,11 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
                 if st.status != 0 { return st; };
                 subj = st.ty;
             };
-            if !genericBoundSatisfied(&st, &b.n, subj) {
-                return typeError(st, catSStr(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(clone(instName), " needs "), clone(b.p)), " to implement "), clone(b.n)), ", and "), render(&st, subj)), " does not"));
+            st = zonk(st, subj);
+            subj = st.ty;
+            if !tyContainsVar(&st, subj) {
+                st = checkBound(st, instName, &sizeNames, &sizeVals, &typeNames, &typeVals, b, subj);
+                if st.status != 0 { return st; };
             };
         };
     };
@@ -290,29 +260,40 @@ fn checkInstantiatedFieldTy(st: St, t: Int, seen: &List<String>, depth: Int) -> 
 
 // A struct or enum with sizes and types is a type for each list of them, declared the first time it is looked at (ensureInstance)
 fn ensureInstance(st: St, t: Int) -> St ~ {
+    return ensureInstanceAt(st, t, false);
+};
+fn ensureInstanceAt(st: St, t: Int, sourceUse: Bool) -> St ~ {
+    savedTy = st.ty;
+    st = ensureInstanceAtCore(st, t, sourceUse);
+    st.ty = savedTy;
+    return st;
+};
+fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
     if st.status != 0 { return st; };
     x = tyAt(st, t);
     if x.kind != TyKind::Named { return st; };
     name = rawInstanceName(st, t);
     scopedKey = if st.eqScopeId > 0 { catStrings(catSStr(intText(st.eqScopeId), " "), clone(name)) } else { String::new() };
-    if st.eqScopeId > 0 && HashMap::contains(&st.scopedCtors, &scopedKey) { return st; };
+    cached = false;
+    if st.eqScopeId > 0 && HashMap::contains(&st.scopedCtors, &scopedKey) { cached = true; };
     // (a library's interface gives the constructor of its own body's instance, List<'T>, as a physical view without its type)
-    if st.eqScopeId = 0 {
+    if !cached && st.eqScopeId = 0 {
         tIdx = st.types.lookupIndex(&name);
         if tIdx >= 0 {
             tVars = st.types.valueRefAt(tIdx);
             hasGlobalCtor = size(tVars) = 0 || HashMap::contains(&st.ctors, &get(*tVars, 0));
-            if hasGlobalCtor && (!HashMap::contains(&st.generics, &name) || HashMap::contains(&st.ctors, &name) || size(tVars) != 1) {
-                if size(&x.args) > 0 {
-                    cgIdx = st.generics.lookupIndex(&x.name);
-                    if cgIdx >= 0 && (*st.generics.valueRefAt(cgIdx)).whereNode >= 0 {
-                        cg = clone(*st.generics.valueRefAt(cgIdx));
-                        st = checkGenericOutlives(st, &name, &cg, &x.args);
-                    };
-                };
-                return st;
+            if hasGlobalCtor && (!HashMap::contains(&st.generics, &name) || HashMap::contains(&st.ctors, &name) || size(tVars) != 1) { cached = true; };
+        };
+    };
+    if cached && !sourceUse && !mentionsParameter(&st, t) {
+        if size(&x.args) > 0 {
+            cgIdx = st.generics.lookupIndex(&x.name);
+            if cgIdx >= 0 && (*st.generics.valueRefAt(cgIdx)).whereNode >= 0 {
+                cg = clone(*st.generics.valueRefAt(cgIdx));
+                st = checkGenericOutlives(st, &name, &cg, &x.args);
             };
         };
+        return st;
     };
     st = genericOf(st, &x.name);
     if !st.ok { return st; };
@@ -333,13 +314,39 @@ fn ensureInstance(st: St, t: Int) -> St ~ {
     if size(effArgs) != size(g.params) {
         return typeError(st, catStrings(catSStr(catStrings(catStrings(catSStr(clone(x.name), " has "), intText(size(g.params))), catStrS(" parameters (", genericParamsText(&g.params))), "), got "), intText(size(x.args))));
     };
+    if cached {
+        if sourceUse {
+            i = 0;
+            while i < size(g.params) [{ affirm i >= 0; affirm size(g.params) = size(effArgs); }] ~ {
+                if i = 0 && isStorageTy(&st, t) {
+                    st = checkType(st, get(effArgs, i));
+                } else {
+                    st = argKnown(st, get(g.params, i), get(effArgs, i), &name);
+                };
+                if st.status != 0 { return st; };
+                i = i + 1;
+            };
+            if size(&g.bounds) > 0 || size(&g.projEqs) > 0 || g.whereNode >= 0 {
+                st = checkGenericBounds(st, &name, &g, &effArgs);
+            };
+            return st;
+        };
+        if mentionsParameter(&st, t) && (size(&g.bounds) > 0 || size(&g.projEqs) > 0 || g.whereNode >= 0) {
+            st = checkGenericBounds(st, &name, &g, &effArgs);
+        };
+        return st;
+    };
     i = 0;
     while i < size(g.params) [{ affirm i >= 0; affirm size(g.params) = size(effArgs); }] ~ {
-        st = argKnown(st, get(g.params, i), get(effArgs, i), &name);
+        if i = 0 && isStorageTy(&st, t) {
+            st = checkType(st, get(effArgs, i));
+        } else {
+            st = argKnown(st, get(g.params, i), get(effArgs, i), &name);
+        };
         if st.status != 0 { return st; };
         i = i + 1;
     };
-    st = checkGenericBounds(st, &name, &g, &x.args);
+    st = checkGenericBounds(st, &name, &g, &effArgs);
     if st.status != 0 { return st; };
     if g.isEnum {
         instVariants = [];
@@ -1031,7 +1038,8 @@ fn checkFinite(st: St, root: &String, variants: &List<List<Int>>) -> St ~ {
 fn hasFunction(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
     if x.kind = TyKind::Fn { return true; };
-    if isListTy(st, t) || isBoxTy(st, t) { return hasFunction(st, nth(&x.args, 0)); };
+    sh = storageShape(st, t);
+    if sh.ok { return hasFunction(st, sh.elem); };
     if x.kind = TyKind::Array || x.kind = TyKind::Addr || x.kind = TyKind::Block || x.kind = TyKind::Uninit || x.kind = TyKind::Ref || x.kind = TyKind::MutRef { return hasFunction(st, nth(&x.args, 0)); };
     if x.kind = TyKind::Tuple {
         for a in &x.args { if hasFunction(st, a) { return true; }; };
@@ -1039,36 +1047,22 @@ fn hasFunction(st: &St, t: Int) -> Bool ~ {
     };
     return false;
 };
-fn isListTy(st: &St, t: Int) -> Bool ~ {
-    if t < 0 || t >= size(st.tys) { return false; };
-    x = get(st.tys, t);
-    if x.kind != TyKind::Named || !isProtocolName(st, "List", &x.name) { return false; };
-    n = size(&x.args);
-    if n = 1 { return !isSize(st, get(&x.args, 0)) && !isRegion(st, get(&x.args, 0)); };
-    if n = 2 { return !isSize(st, get(&x.args, 0)) && !isRegion(st, get(&x.args, 0)) && isRegion(st, get(&x.args, 1)); };
-    return false;
-};
-fn isBoxTy(st: &St, t: Int) -> Bool ~ {
-    if t < 0 || t >= size(st.tys) { return false; };
-    x = get(st.tys, t);
-    if x.kind != TyKind::Named || !isProtocolName(st, "Box", &x.name) { return false; };
-    n = size(&x.args);
-    if n = 1 { return !isSize(st, get(&x.args, 0)) && !isRegion(st, get(&x.args, 0)); };
-    if n = 2 { return !isSize(st, get(&x.args, 0)) && !isRegion(st, get(&x.args, 0)) && isRegion(st, get(&x.args, 1)); };
-    return false;
-};
 fn checkType(st: St, t: Int) -> St ~ {
     if st.status != 0 { return st; };
     x = tyAt(st, t);
-    if isListTy(st, t) {
-        if size(x.args) >= 2 { st = regionInScope(st, nth(&x.args, 1)); if st.status != 0 { return st; }; };
-        st = noGhostIn(st, String::fromStr("a list"), nth(&x.args, 0));
-        return checkType(st, nth(&x.args, 0));
-    };
-    if isBoxTy(st, t) {
-        if size(x.args) >= 2 { st = regionInScope(st, nth(&x.args, 1)); if st.status != 0 { return st; }; };
-        st = noGhostIn(st, String::fromStr("a Box"), nth(&x.args, 0));
-        return checkType(st, nth(&x.args, 0));
+    sh = storageShape(&st, t);
+    if sh.ok {
+        if sh.hasRegion { st = regionInScope(st, sh.region); if st.status != 0 { return st; }; };
+        what = if sh.isList { String::fromStr("a list") } else { String::fromStr("a Box") };
+        st = noGhostIn(st, what, sh.elem);
+        if st.status != 0 { return st; };
+        if HashMap::contains(&st.generics, &x.name) {
+            st = ensureInstanceAt(st, t, true);
+            if st.status != 0 { return st; };
+            name = rawInstanceName(st, t);
+            return typeCtors(st, &name);
+        };
+        return checkType(st, sh.elem);
     };
     if x.kind = TyKind::Named {
         if x.name.eqStr("$packtuple") && size(x.args) = 1 {
@@ -1097,7 +1091,7 @@ fn checkType(st: St, t: Int) -> St ~ {
                 };
             };
         };
-        st = ensureInstance(st, t);
+        st = ensureInstanceAt(st, t, true);
         name = rawInstanceName(st, t);
         return typeCtors(st, &name);
     };
@@ -1233,6 +1227,8 @@ fn hasInteriorMutabilityGo(st: St, t0: Int) -> St ~ {
     st = zonk(st, t0);
     t = st.ty;
     x = tyAt(st, t);
+    shIm = storageShape(&st, t);
+    if shIm.ok { return hasInteriorMutabilityGo(st, shIm.elem); };
     if x.kind = TyKind::Named {
         if x.name.eqStr("AtomicU32") || x.name.eqStr("AtomicU64") || x.name.eqStr("AtomicI32") || x.name.eqStr("AtomicI64") || x.name.eqStr("AtomicInt") || x.name.eqStr("AtomicBool")
             || x.name.endsWith("$AtomicU32") || x.name.endsWith("$AtomicU64") || x.name.endsWith("$AtomicI32")
@@ -1256,7 +1252,7 @@ fn hasInteriorMutabilityGo(st: St, t0: Int) -> St ~ {
         };
         st.ok = false; return st;
     };
-    if x.kind = TyKind::Array || x.kind = TyKind::Tuple || isListTy(&st, t) || isBoxTy(&st, t) {
+    if x.kind = TyKind::Array || x.kind = TyKind::Tuple {
         for a in x.args {
             if !isSize(&st, a) && !isRegion(&st, a) && !isLifetime(&st, a) {
                 st = hasInteriorMutabilityGo(st, a);
@@ -1316,7 +1312,8 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
         if kindOf(st, nth(&x.args, 0)) = TyKind::Block { st.ok = false; return st; };
         return ghostGo(st, nth(&x.args, 0));
     };
-    if isListTy(st, t) || isBoxTy(st, t) { return ghostGo(st, nth(&x.args, 0)); };
+    shG = storageShape(&st, t);
+    if shG.ok { return ghostGo(st, shG.elem); };
     if x.kind = TyKind::Array { return ghostGo(st, nth(&x.args, 0)); };
     if x.kind = TyKind::Tuple {
         for a in x.args {
@@ -1420,7 +1417,7 @@ fn refGo(st: St, t0: Int, unknownCanHoldRef: Bool) -> St ~ {
         st.ok = true; return st;
     };
     if k = TyKind::MutRef || (unknownCanHoldRef && (k = TyKind::Param || k = TyKind::Var || k = TyKind::Proj)) { st.ok = true; return st; };
-    if isListTy(&st, t) || isBoxTy(&st, t) || k = TyKind::Array || k = TyKind::Uninit || (unknownCanHoldRef && k = TyKind::Block) {
+    if isStorageTy(&st, t) || k = TyKind::Array || k = TyKind::Uninit || (unknownCanHoldRef && k = TyKind::Block) {
         firstArg = nth(&get(st.tys, t).args, 0);
         return refGo(st, firstArg, unknownCanHoldRef);
     };
@@ -1483,7 +1480,7 @@ fn ownsGo(st: St, t0: Int, seen: List<String>) -> St ~ {
     st = zonk(st, t0);
     t = st.ty;
     x = tyAt(st, t);
-    if x.kind = TyKind::Closure || isListTy(st, t) || isBoxTy(st, t) { st.ok = true; return st; };
+    if x.kind = TyKind::Closure || isStorageTy(&st, t) { st.ok = true; return st; };
     if x.kind = TyKind::Array || x.kind = TyKind::Uninit { return ownsGo(st, nth(&x.args, 0), seen); };
     if x.kind = TyKind::Tuple {
         owns = false;

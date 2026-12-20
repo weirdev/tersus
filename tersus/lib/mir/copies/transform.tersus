@@ -2,13 +2,14 @@ import data::codec::codec { Token };
 import std::core::storage { listPopValue };
 import data::ast::ast { AstNode };
 import data::meta::meta { FnMeta };
+import data::defs::defs { LangItem, defNameByLangItem };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeProjType };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, envEnd, keyOrder, mergeEntries, orderEntries, payloadSlots, replaceEnv };
 import mir::full::tokens { appendTokens, constantEnd, integerAt, intToken, intsEnd, isRefAt, name, namesEnd, numberAt, operandEnd, paramEnd, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites, targets };
 import std::core::types { Option };
-import mir::copies::keys { CopyCx, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf, copyStorageName };
+import mir::copies::keys { CopyCx, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf };
 import mir::copies::types { renameVariantTokens, renamesOf, substituteArg, substituteType, typeNameIn };
 import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, functionIndex, isReference, ownerOfType, target, unref };
 import mir::copies::proofs { rewriteCopyPayload };
@@ -101,8 +102,18 @@ fn copiedHeader(program: &FullProgram, fun: &FullFunction, cx: &CopyCx, returns:
     out = appendTokens(out, typeParamsOfCopy(header, typesAt, cx));
     return appendTokens(out, sliceTokens(header, namesEnd(header, typesAt), size(header)));
 };
-fn namedUnary(ty: &List<Token>, at: Int, base: &String) -> Bool ~ {
-    return wordIs(ty, at, "named") && textStrAt(ty, at + 1).sameString(base) && numberAt(ty, at + 2) = 1 && wordIs(ty, at + 3, "type");
+fn namedBoxAt(program: &FullProgram, ty: &List<Token>, at: Int) -> Bool ~ {
+    if !wordIs(ty, at, "named") || !wordIs(ty, at + 3, "type") { return false; };
+    argc = numberAt(ty, at + 2);
+    if argc = 2 {
+        end0 = typeEnd(ty, at + 4);
+        if end0 <= at + 4 || !wordIs(ty, end0, "region") { return false; };
+    } else if argc != 1 {
+        return false;
+    };
+    boxName = defNameByLangItem(&program.defs, LangItem::Box);
+    if size(&boxName.bytes) = 0 { return false; };
+    return textStrAt(ty, at + 1).sameString(&boxName);
 };
 fn opaqueType(program: &FullProgram, cx: &CopyCx, ty: &List<Token>, at: Int) -> Bool ~ {
     if wordIs(ty, at, "param") {
@@ -112,7 +123,7 @@ fn opaqueType(program: &FullProgram, cx: &CopyCx, ty: &List<Token>, at: Int) -> 
         return substituteType(&original, &cx.sizes, &cx.types) != original;
     };
     if isRefAt(ty, at) { return opaqueType(program, cx, ty, refInnerAt(ty, at)); };
-    if namedUnary(ty, at, copyStorageName(program, String::fromStr("Box"))) && !textStrAt(ty, at + 1).isEmpty() { return opaqueType(program, cx, ty, at + 4); };
+    if namedBoxAt(program, ty, at) { return opaqueType(program, cx, ty, at + 4); };
     return false;
 };
 fn emptyCopyArgs() -> List<List<Token>> ~ { return []; };
@@ -650,9 +661,13 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
         if !bindings.copy.eqStr("") && wordIs(row, 0, "assign") && wordIs(row, 2, "clone") {
             id = operandLocal(row, 3);
             if id is Option::Some {
-                ty = localTypeOf(generic, (id as Option::Some).value);
+                dest = integerAt(row, 1).unwrapOr(0);
+                ty = localTypeOf(generic, dest);
+                if size(&ty) = 0 {
+                    idTy = localTypeOf(generic, (id as Option::Some).value);
+                    ty = unref(&idTy);
+                };
                 if mentionsParam(&ty) {
-                    dest = integerAt(row, 1).unwrapOr(0);
                     a = operandWith(constants, sliceTokens(row, 3, size(row)));
                     concrete = substituteType(&ty, &bindings.sizes, &bindings.types);
                     if size(&program.assocTypes) > 0 { concrete = normalizeProjType(&concrete, &program.assocTypes, 64); };
@@ -738,16 +753,6 @@ fn cloneByValue(program: &FullProgram, ty: &List<Token>) -> Bool ~ {
     base = unref(ty);
     return inlineClone(&base) && checkedClone(program, &base).eqStr("");
 };
-fn boxPayload(program: &FullProgram, ty: &List<Token>) -> List<Token> ~ {
-    if namedUnary(ty, 0, copyStorageName(program, String::fromStr("Box"))) && !textStrAt(ty, 1).isEmpty() { return sliceTokens(ty, 4, size(ty)); };
-    return [];
-};
-fn cloneElement(program: &FullProgram, ty: &List<Token>) -> List<Token> ~ {
-    if namedUnary(ty, 0, copyStorageName(program, String::fromStr("List"))) && !textStrAt(ty, 1).isEmpty() { return sliceTokens(ty, 4, size(ty)); };
-    if wordIs(ty, 0, "array") { return sliceTokens(ty, 1, typeEnd(ty, 1)); };
-    inner = boxedArray(program, ty);
-    return sliceTokens(&inner, 1, typeEnd(&inner, 1));
-};
 fn cloneField(program: &FullProgram, owner: &String, field: &String) -> List<Token> ~ {
     for d in &program.types {
         if d.name = owner && wordIs(&d.tokens, 0, "struct") {
@@ -777,8 +782,13 @@ fn placeRead(program: &FullProgram, root: Int, rootTy: &List<Token>, borrow: &Li
         rv = []; nextType = [];
         if wordIs(borrow, at, "index") {
             u = unref(&ty);
-            if !wordIs(&u, 0, "array") && size(boxedArray(program, &u)) = 0 { return InlineInput { before: [], value: [] }; };
-            nextType = cloneElement(program, &ty);
+            if wordIs(&u, 0, "array") {
+                nextType = sliceTokens(&u, 1, typeEnd(&u, 1));
+            } else {
+                inner = boxedArray(program, &u);
+                if size(&inner) = 0 { return InlineInput { before: [], value: [] }; };
+                nextType = sliceTokens(&inner, 1, typeEnd(&inner, 1));
+            };
             end = operandEnd(borrow, at + 1);
             rv = appendTokens([word(String::fromStr("listop")), word(String::fromStr("get")), intToken(2)], &value);
             rv = appendTokens(rv, sliceTokens(borrow, at + 1, end)); at = end;
@@ -842,7 +852,7 @@ fn materializeBoundClone(program: &FullProgram, cx: &CopyRowCx, call: CopyCallRo
     };
     return MaterializedClone { call: call, before: before };
 };
-struct ClonePlace { pub found: Bool, pub root: Int, pub steps: List<List<Token>>, pub boxed: Bool };
+struct ClonePlace { pub found: Bool, pub root: Int, pub steps: List<List<Token>> };
 fn placeOfClone(before: &List<List<Token>>, local: Int) -> ClonePlace ~ {
     n = size(before);
     for i in 0..n {
@@ -850,30 +860,30 @@ fn placeOfClone(before: &List<List<Token>>, local: Int) -> ClonePlace ~ {
         if (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) && integerAt(row, 1).unwrapOr(0) = local {
             if wordIs(row, 2, "readfield") && wordIs(row, 3, "copy") {
                 place = placeOfClone(before, integerAt(row, 4).unwrapOr(0));
-                if place.found && !place.boxed {
+                if place.found {
                     step = appendTokens([word(String::fromStr("field"))], sliceTokens(row, 5, 7));
                     place.steps.push(step); return place;
                 };
             };
             if wordIs(row, 2, "listop") && wordIs(row, 3, "get") && numberAt(row, 4) = 2 && wordIs(row, 5, "copy") && wordIs(row, 7, "const") {
                 place = placeOfClone(before, integerAt(row, 6).unwrapOr(0));
-                if place.found && !place.boxed {
+                if place.found {
                     step = appendTokens([word(String::fromStr("index"))], sliceTokens(row, 7, size(row)));
                     place.steps.push(step); return place;
                 };
             };
-            return ClonePlace { found: false, root: local, steps: [], boxed: false };
+            return ClonePlace { found: false, root: local, steps: [] };
         };
     };
-    return ClonePlace { found: true, root: local, steps: [], boxed: false };
+    return ClonePlace { found: true, root: local, steps: [] };
 };
 fn cloneInput(cx: &CopyRowCx, before: &List<List<Token>>, value: &List<Token>, st: &mut CopyWalk) -> InlineInput ~ {
     if wordIs(value, 0, "copy") {
         id = integerAt(value, 1).unwrapOr(0);
         place = placeOfClone(before, id);
-        if place.found && (size(place.steps) > 0 || place.boxed) {
+        if place.found && size(place.steps) > 0 {
             ty = localTypeOf(cx.fun, id);
-            if size(ty) > 0 && ((!place.boxed && size(place.steps) > 0) || (place.boxed && size(place.steps) = 0 && !wordIs(&ty, 0, "array"))) {
+            if size(ty) > 0 {
                 tmp = freshCopyLocal(&mut *st, appendTokens([word(String::fromStr("ref"))], &ty));
                 rv = [word(String::fromStr("borrow")), intToken(place.root), intToken(size(place.steps))];
                 for step in &place.steps { rv = appendTokens(rv, step); };

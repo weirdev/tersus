@@ -2,7 +2,7 @@ import std::core::types { Option };
 import data::codec::codec { Token, Parsed, Type, GenericArg, Region, FnContract, isValidSignedDecimal, failed, done, noNames, quoted, tokenize, wordAt, nameAt, intAt, countAt, namesAt, intsAt, typeAt, isWord, indexOf, namedTypeName, typeNamedKey, FloatKind, floatKindFromWire };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirBinOpFromWord, mirIntrinsicFromWord, isGhostIntrinsic };
 import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromWord, fnMetaAt };
-import data::defs::defs { DefEntry, LangItem, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap, defBaseDef, defBaseName, defBaseModelAttr, defBaseLangItem, defByLangItem, defCanonicalName, defIsLangTraitMethod, defNameByLangItem, defOwner, allocatorTypeNames, bulkFreeTypeNames };
+import data::defs::defs { DefEntry, DefKind, LangItem, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap, defBaseDef, defBaseName, defBaseModelAttr, defBaseLangItem, defByLangItem, defCanonicalName, defIsLangTraitMethod, defNameByLangItem, defOwner, allocatorTypeNames, bulkFreeTypeNames };
 
 // The MIR as data: its types, tokenizer and parsers, shared by the programs
 // that read it. This is a declarations-only module of the mir package; the
@@ -233,57 +233,120 @@ fn findTypeDeclIndex(types: &List<TypeDecl>, name: &String) -> Int [{ }] [{ }] {
     };
     return 0 - 1;
 };
-fn firstAddrInner(types: &List<TypeDecl>, t: &Type) -> Parsed<Type> ~ {
-    if !(t is Type::TNamed) { return Parsed<Type> { out: Option::None, pos: 0 }; };
-    k = typeNamedKey(t);
-    i = findTypeDeclIndex(types, &k);
-    if i < 0 || i >= size(types) { return Parsed<Type> { out: Option::None, pos: 0 }; };
-    d = &get(*types, i);
-    if (*d) is TypeDecl::DStruct {
-        fs = &((*d) as TypeDecl::DStruct).fields;
-        for fi in 0..size(fs) {
-            f = &get(*fs, fi);
-            if !((*f).ty is Type::TBlock) {
+enum StorageRole { None, Sequence, Box };
+impl Clone for StorageRole {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return === self; }] { return *self; };
+};
+impl Copy for StorageRole { };
+impl Eq for StorageRole { };
+
+// Exact runtime layout (Addr<T>, Int, Int), ignoring ghost Block fields.
+fn declSequenceLayoutElem(d: &TypeDecl) -> Parsed<Type> ~ {
+    if !((*d) is TypeDecl::DStruct) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    fs = &((*d) as TypeDecl::DStruct).fields;
+    rtCount = 0;
+    ok = true;
+    inner = Type::TInt;
+    for fi in 0..size(fs) {
+        f = &get(*fs, fi);
+        if !((*f).ty is Type::TBlock) {
+            if rtCount = 0 {
                 if (*f).ty is Type::TAddr {
-                    return done(clone(Box::unbox(((*f).ty as Type::TAddr).inner)), 1);
-                };
-                return Parsed<Type> { out: Option::None, pos: 0 };
+                    inner = clone(Box::unbox(((*f).ty as Type::TAddr).inner));
+                } else { ok = false; };
+            } else if rtCount = 1 || rtCount = 2 {
+                if !((*f).ty is Type::TInt) { ok = false; };
+            } else {
+                ok = false;
             };
+            rtCount = rtCount + 1;
         };
     };
+    if ok && rtCount = 3 { return done(inner, 1); };
     return Parsed<Type> { out: Option::None, pos: 0 };
 };
 
-// Sole non-Block field is Addr<Inner> (works identically pre- and post-ghost-erasure).
-fn singleAddrInner(types: &List<TypeDecl>, t: &Type) -> Parsed<Type> ~ {
-    if !(t is Type::TNamed) { return Parsed<Type> { out: Option::None, pos: 0 }; };
-    k = typeNamedKey(t);
-    i = findTypeDeclIndex(types, &k);
-    if i < 0 || i >= size(types) { return Parsed<Type> { out: Option::None, pos: 0 }; };
-    d = &get(*types, i);
-    if (*d) is TypeDecl::DStruct {
-        fs = &((*d) as TypeDecl::DStruct).fields;
-        rtCount = 0;
-        hasAddr = false;
-        inner = Type::TInt;
-        for fi in 0..size(fs) {
-            f = &get(*fs, fi);
-            if !((*f).ty is Type::TBlock) {
-                rtCount = rtCount + 1;
-                if rtCount = 1 && (*f).ty is Type::TAddr {
-                    hasAddr = true;
-                    inner = clone(Box::unbox(((*f).ty as Type::TAddr).inner));
-                };
+// Exact runtime layout (Addr<T>), ignoring ghost Block fields.
+fn declSingleAddrLayoutElem(d: &TypeDecl) -> Parsed<Type> ~ {
+    if !((*d) is TypeDecl::DStruct) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    fs = &((*d) as TypeDecl::DStruct).fields;
+    rtCount = 0;
+    hasAddr = false;
+    inner = Type::TInt;
+    for fi in 0..size(fs) {
+        f = &get(*fs, fi);
+        if !((*f).ty is Type::TBlock) {
+            rtCount = rtCount + 1;
+            if rtCount = 1 && (*f).ty is Type::TAddr {
+                hasAddr = true;
+                inner = clone(Box::unbox(((*f).ty as Type::TAddr).inner));
             };
         };
-        if rtCount = 1 && hasAddr { return done(inner, 1); };
     };
+    if rtCount = 1 && hasAddr { return done(inner, 1); };
     return Parsed<Type> { out: Option::None, pos: 0 };
 };
+
+fn declStorageRoleOf(defs: &List<DefEntry>, d: &TypeDecl) -> StorageRole ~ {
+    if !((*d) is TypeDecl::DStruct) { return StorageRole::None; };
+    did = ((*d) as TypeDecl::DStruct).defId;
+    if did < 0 { return StorageRole::None; };
+    bm = defBaseModelAttr(defs, did);
+    bl = defBaseLangItem(defs, did);
+    if bm.eqStr("sequence") || (bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral) {
+        if declSequenceLayoutElem(d).out is Option::Some { return StorageRole::Sequence; };
+        return StorageRole::None;
+    };
+    if bm.eqStr("box") || (bl is Option::Some && (bl as Option::Some).value = LangItem::Box) {
+        if declSingleAddrLayoutElem(d).out is Option::Some { return StorageRole::Box; };
+        return StorageRole::None;
+    };
+    return StorageRole::None;
+};
+
+fn isTrustedStorageDecl(defs: &List<DefEntry>, d: &TypeDecl) -> Bool ~ {
+    r = declStorageRoleOf(defs, d);
+    return r = StorageRole::Sequence || r = StorageRole::Box;
+};
+
+fn typeStorageRole(p: &Program, t: &Type) -> StorageRole ~ {
+    if !(t is Type::TNamed) { return StorageRole::None; };
+    k = typeNamedKey(t);
+    i = declIndex(p, &k);
+    if i < 0 || i >= size(&p.types) { return StorageRole::None; };
+    return declStorageRoleOf(&p.defs, &get(p.types, i));
+};
+
+fn isSequenceStorageStruct(p: &Program, t: &Type) -> Bool ~ {
+    return typeStorageRole(p, t) = StorageRole::Sequence;
+};
+
+fn sequenceElemOf(p: &Program, t: &Type) -> Parsed<Type> ~ {
+    if !(t is Type::TNamed) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    k = typeNamedKey(t);
+    i = declIndex(p, &k);
+    if i < 0 || i >= size(&p.types) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    d = &get(p.types, i);
+    if declStorageRoleOf(&p.defs, d) != StorageRole::Sequence { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    return declSequenceLayoutElem(d);
+};
+
+fn boxStorageElemOf(p: &Program, t: &Type) -> Parsed<Type> ~ {
+    if !(t is Type::TNamed) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    k = typeNamedKey(t);
+    i = declIndex(p, &k);
+    if i < 0 || i >= size(&p.types) { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    d = &get(p.types, i);
+    if declStorageRoleOf(&p.defs, d) != StorageRole::Box { return Parsed<Type> { out: Option::None, pos: 0 }; };
+    return declSingleAddrLayoutElem(d);
+};
+
 fn hasDerefDef(p: &Program, did: Int) -> Bool [{ }] [{ }] {
     if did < 0 { return false; };
     baseDid = defBaseDef(&p.defs, did);
     if defBaseModelAttr(&p.defs, baseDid).eqStr("box") { return true; };
+    bl = defBaseLangItem(&p.defs, baseDid);
+    if bl is Option::Some && (bl as Option::Some).value = LangItem::Box { return true; };
     derefTrait = defByLangItem(&p.defs, LangItem::Deref);
     if derefTrait < 0 { return false; };
     for di in 0..size(&p.defs) {
@@ -292,103 +355,39 @@ fn hasDerefDef(p: &Program, did: Int) -> Bool [{ }] [{ }] {
     };
     return false;
 };
-fn findTypeDefIdByName(defs: &List<DefEntry>, name: &String) -> Int [{ }] [{ }] {
-    i = 0;
-    while i < size(defs) [{ affirm i >= 0; affirm i <= size(defs); }] shrinks size(defs) - i {
-        d = &get(*defs, i);
-        if (*d).originDef < 0 && (*d).canonicalName = *name { return i; };
-        i = i + 1;
+
+fn derefOwnerBaseDefs(p: &Program) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    derefTrait = defByLangItem(&p.defs, LangItem::Deref);
+    for di in 0..size(&p.defs) {
+        de = &get(p.defs, di);
+        if (*de).kind = DefKind::Struct {
+            baseDid = defBaseDef(&p.defs, di);
+            bl = defBaseLangItem(&p.defs, baseDid);
+            if defBaseModelAttr(&p.defs, baseDid).eqStr("box")
+                || (bl is Option::Some && (bl as Option::Some).value = LangItem::Box) {
+                out.insert(baseDid);
+            };
+        };
+        if derefTrait >= 0 && (*de).traitDef = derefTrait && (*de).owner >= 0 {
+            out.insert(defBaseDef(&p.defs, (*de).owner));
+        };
     };
-    return 0 - 1;
+    return out;
 };
+
 fn derefAddrInner(p: &Program, t: &Type) -> Parsed<Type> ~ {
     if !(t is Type::TNamed) { return Parsed<Type> { out: Option::None, pos: 0 }; };
     k = typeNamedKey(t);
     i = declIndex(p, &k);
-    if i < 0 || i >= size(&p.types) {
-        nt = t as Type::TNamed;
-        if !p.meta.checked && size(&nt.args) >= 1 && (*(&get(nt.args, 0))) is GenericArg::TypeArg {
-            bd = if nt.defId >= 0 { defBaseDef(&p.defs, nt.defId) } else { findTypeDefIdByName(&p.defs, &nt.base) };
-            if hasDerefDef(p, bd) {
-                return done(clone(((*(&get(nt.args, 0))) as GenericArg::TypeArg).ty), 1);
-            };
-        };
-        return Parsed<Type> { out: Option::None, pos: 0 };
-    };
+    if i < 0 || i >= size(&p.types) { return Parsed<Type> { out: Option::None, pos: 0 }; };
     d = &get(p.types, i);
     hasDeref = size(derefOf(p, &k).bytes) > 0;
     if !hasDeref {
         hasDeref = hasDerefDef(p, typeDeclDefId(d));
     };
     if !hasDeref { return Parsed<Type> { out: Option::None, pos: 0 }; };
-    if (*d) is TypeDecl::DStruct {
-        fs = &((*d) as TypeDecl::DStruct).fields;
-        rtCount = 0;
-        hasAddr = false;
-        inner = Type::TInt;
-        for fi in 0..size(fs) {
-            f = &get(*fs, fi);
-            if !((*f).ty is Type::TBlock) {
-                rtCount = rtCount + 1;
-                if rtCount = 1 && (*f).ty is Type::TAddr {
-                    hasAddr = true;
-                    inner = clone(Box::unbox(((*f).ty as Type::TAddr).inner));
-                };
-            };
-        };
-        if rtCount = 1 && hasAddr { return done(inner, 1); };
-    };
-    return Parsed<Type> { out: Option::None, pos: 0 };
-};
-fn isStructuralCloneContainerDecl(p: &Program, d: &TypeDecl) -> Bool ~ {
-    if !(d is TypeDecl::DStruct) { return false; };
-    ds = d as TypeDecl::DStruct;
-    if ds.defId >= 0 {
-        bm = defBaseModelAttr(&p.defs, ds.defId);
-        if bm.eqStr("sequence") { return true; };
-        bl = defBaseLangItem(&p.defs, ds.defId);
-        if bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral { return true; };
-    } else {
-        lt = ds.name.find(toByte(60), 0);
-        baseN = if lt > 0 && lt < size(&ds.name.bytes) { ds.name.sub(0, lt) } else { ds.name.asStr() };
-        for de in &p.defs {
-            if de.canonicalName.eqStr(&baseN) {
-                bm = defBaseModelAttr(&p.defs, de.id);
-                if bm.eqStr("sequence") { return true; };
-                bl = defBaseLangItem(&p.defs, de.id);
-                if bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral { return true; };
-            };
-        };
-    };
-    hasDeref = size(derefOf(p, &ds.name).bytes) > 0;
-    if !hasDeref && !p.meta.checked { hasDeref = hasDerefDef(p, ds.defId); };
-    if hasDeref {
-        rtCount = 0;
-        hasAddr = false;
-        for f in &ds.fields {
-            if !(f.ty is Type::TBlock) {
-                rtCount = rtCount + 1;
-                if rtCount = 1 && f.ty is Type::TAddr { hasAddr = true; };
-            };
-        };
-        if rtCount = 1 && hasAddr { return true; };
-    };
-    return false;
-};
-fn isListLayoutStruct(types: &List<TypeDecl>, t: &Type) -> Bool ~ {
-    if !(t is Type::TNamed) { return false; };
-    k = typeNamedKey(t);
-    i = findTypeDeclIndex(types, &k);
-    if i < 0 || i >= size(types) { return false; };
-    d = get(types, i);
-    if !(d is TypeDecl::DStruct) { return false; };
-    fields = (d as TypeDecl::DStruct).fields;
-    rt = [];
-    for f in &fields {
-        if !(f.ty is Type::TBlock) { rt.push(clone(f.ty)); };
-    };
-    if size(&rt) < 3 { return false; };
-    return get(&rt, 0) is Type::TAddr && get(&rt, 1) is Type::TInt && get(&rt, 2) is Type::TInt;
+    return declSingleAddrLayoutElem(d);
 };
 fn isBulkFreeAllocatorName(bulkFree: &HashSet<String>, kName: &String) -> Bool [{ }] [{ }] {
     if HashSet::contains(bulkFree, kName) { return true; };
