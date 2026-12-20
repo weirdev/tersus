@@ -1,5 +1,6 @@
 import std::alloc { Arena };
 import std::core::types { Option };
+import std::sync::channel { MpmcChannel, RecvResult };
 import std::sync::parallel { parallel };
 import data::ast::ast { AstProgram, printAst };
 import data::codec::codec { catStrS, catSStr, catStrings };
@@ -597,7 +598,9 @@ struct FeWaveOut {
     pub ok: Bool,
     pub answer: Option<Answer>,
     pub depKeys: List<String>,
-    pub defining: List<List<String>>
+    pub defining: List<List<String>>,
+    pub preLowered: Bool,
+    pub lowering: List<String>
 };
 
 fn emptyFeWaveOut() -> FeWaveOut ~ {
@@ -606,8 +609,20 @@ fn emptyFeWaveOut() -> FeWaveOut ~ {
         ok: false,
         answer: Option::None,
         depKeys: [],
-        defining: []
+        defining: [],
+        preLowered: false,
+        lowering: []
     };
+};
+
+struct FeWorkTask {
+    pub oi: Int,
+    pub mTag: String,
+    pub unit: Unit,
+    pub depKeys: List<String>,
+    pub defining: List<List<String>>,
+    pub lowering: List<String>,
+    pub mirIfaces: List<AstProgram>
 };
 
 fn feElaborateOne(
@@ -638,13 +653,13 @@ fn feElaborateOne(
             dt = String::fromInt(profMonotonicMs() - t0);
             dL = "[PROF:F0] fe_elaborate:".concatString(&mTag).concatStr(": ").concat(&dt).concatStr("ms (allocs=n/a; parallel wave)\n").printError();
         };
-        return FeWaveOut { oi: oi, ok: true, answer: Option::Some { value: answer }, depKeys: depKeys, defining: defining };
+        return FeWaveOut { oi: oi, ok: true, answer: Option::Some { value: answer }, depKeys: depKeys, defining: defining, preLowered: false, lowering: [] };
     };
     spElab = profStart(prof);
     answer = elaborateUnit(table, pkg, unit);
     elabLbl = catStrS("fe_elaborate:", mTag);
     dpElab = profEnd(String::fromStr("PROF:F0"), &elabLbl, &spElab);
-    return FeWaveOut { oi: oi, ok: true, answer: Option::Some { value: answer }, depKeys: depKeys, defining: defining };
+    return FeWaveOut { oi: oi, ok: true, answer: Option::Some { value: answer }, depKeys: depKeys, defining: defining, preLowered: false, lowering: [] };
 };
 
 fn feRecordOkModule(
@@ -831,28 +846,286 @@ fn feFlushPrefixAnswers(
     return (p, 0, mirAr);
 };
 
-fn feWave2(ls: &LS, dag: &FeDag, compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, wire: &Wire, table: &AstProgram, pkg: &Pkg, b0: Int, b1: Int, prof: Bool) -> (FeWaveOut, FeWaveOut) ~ {
-    return parallel(
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b0, prof, true),
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b1, prof, true)
-    );
+fn feWorkerLoop(
+    table: &AstProgram,
+    pkg: &Pkg,
+    prof: Bool,
+    workCh: MpmcChannel<FeWorkTask>,
+    doneCh: MpmcChannel<FeWaveOut>,
+    workerId: Int
+) -> Int ~ {
+    dWid = workerId;
+    going = true;
+    while going ~ {
+        wr = workCh.recv();
+        if wr is RecvResult::Value {
+            task = (wr as RecvResult::Value).value;
+            t0 = if prof { profMonotonicMs() } else { 0 };
+            answer = elaborateUnit(table, pkg, task.unit);
+            if prof {
+                dt = String::fromInt(profMonotonicMs() - t0);
+                dL = "[PROF:F0] fe_elaborate:".concatString(&task.mTag).concatStr(": ").concat(&dt).concatStr("ms (allocs=n/a; parallel wave)\n").printError();
+            };
+            preLowered = false;
+            if answer.status = 0 {
+                tl0 = if prof { profMonotonicMs() } else { 0 };
+                answer = withMir(answer, &task.mirIfaces, table);
+                // Free the elaborated AST immediately on the worker thread now that MIR is built.
+                answer.out = noProgram(String::fromStr("dropped"));
+                preLowered = true;
+                if prof {
+                    dtl = String::fromInt(profMonotonicMs() - tl0);
+                    dLl = "[PROF:F0] fe_lower:".concatString(&task.mTag).concatStr(": ").concat(&dtl).concatStr("ms (allocs=n/a; parallel wave)\n").printError();
+                };
+            };
+            dS = doneCh.send(FeWaveOut {
+                oi: task.oi,
+                ok: true,
+                answer: Option::Some { value: answer },
+                depKeys: task.depKeys,
+                defining: task.defining,
+                preLowered: preLowered,
+                lowering: task.lowering
+            });
+        } else {
+            going = false;
+        };
+    };
+    return 0;
 };
 
-fn feWave3(ls: &LS, dag: &FeDag, compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, wire: &Wire, table: &AstProgram, pkg: &Pkg, b0: Int, b1: Int, b2: Int, prof: Bool) -> (FeWaveOut, FeWaveOut, FeWaveOut) ~ {
-    return parallel(
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b0, prof, true),
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b1, prof, true),
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b2, prof, true)
-    );
+fn feWorker0(table: &AstProgram, pkg: &Pkg, prof: Bool, workCh: MpmcChannel<FeWorkTask>, doneCh: MpmcChannel<FeWaveOut>) -> Int ~ { return feWorkerLoop(table, pkg, prof, workCh, doneCh, 0); };
+fn feWorker1(table: &AstProgram, pkg: &Pkg, prof: Bool, workCh: MpmcChannel<FeWorkTask>, doneCh: MpmcChannel<FeWaveOut>) -> Int ~ { return feWorkerLoop(table, pkg, prof, workCh, doneCh, 1); };
+fn feWorker2(table: &AstProgram, pkg: &Pkg, prof: Bool, workCh: MpmcChannel<FeWorkTask>, doneCh: MpmcChannel<FeWaveOut>) -> Int ~ { return feWorkerLoop(table, pkg, prof, workCh, doneCh, 2); };
+fn feWorker3(table: &AstProgram, pkg: &Pkg, prof: Bool, workCh: MpmcChannel<FeWorkTask>, doneCh: MpmcChannel<FeWaveOut>) -> Int ~ { return feWorkerLoop(table, pkg, prof, workCh, doneCh, 3); };
+
+fn feMakeWorkTask(
+    ls: &LS,
+    dag: &FeDag,
+    compiled: &List<Comp>,
+    compiledIdx: &HashMap<String, Int>,
+    t: &Ifaces,
+    wire: &Wire,
+    oi: Int
+) -> FeWorkTask [{ affirm oi >= 0; affirm oi < size(ls.order); affirm oi < size(dag.deps); }] [{ }] ~ {
+    id = &get(ls.order, oi);
+    deps = &get(dag.deps, oi);
+    (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
+    unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining);
+    lowering = [];
+    for k in &depKeys { lowering.push(clone(k)); };
+    for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
+    lowering = uniqueKeys(t, &lowering);
+    mirIfaces = programsOf(t, &lowering);
+    return FeWorkTask {
+        oi: oi,
+        mTag: modKey(id),
+        unit: unit,
+        depKeys: depKeys,
+        defining: defining,
+        lowering: lowering,
+        mirIfaces: mirIfaces
+    };
 };
 
-fn feWave4(ls: &LS, dag: &FeDag, compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, wire: &Wire, table: &AstProgram, pkg: &Pkg, b0: Int, b1: Int, b2: Int, b3: Int, prof: Bool) -> (FeWaveOut, FeWaveOut, FeWaveOut, FeWaveOut) ~ {
-    return parallel(
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b0, prof, true),
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b1, prof, true),
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b2, prof, true),
-        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b3, prof, true)
+// Flush completed pre-lowered prefix in exact ls.order (zero Arena needed).
+fn feFlushPreLowered(
+    printedUntil: Int,
+    nOrd: Int,
+    ls: &LS,
+    t: &Ifaces,
+    done: &List<Bool>,
+    savedStatus: &List<Int>,
+    savedWave: &mut List<FeWaveOut>
+) -> (Int, Int) ~ {
+    if printedUntil < 0 { return (0, 0); };
+    p = printedUntil;
+    flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+    while flushing ~ {
+        stP = if p < size(savedStatus) { get(savedStatus, p) } else { 0 };
+        if stP < 0 { return (p, 0 - 1); };
+        if p < size(savedWave) && p < size(&ls.order) {
+            w = &get(*savedWave, p);
+            if (*w).ok && ((*w).answer is Option::Some) {
+                id = &get(ls.order, p);
+                ans = &(((*w).answer as Option::Some).value);
+                if stP != 0 {
+                    dErr = printAnswered(id, noKeys(), t, ans);
+                    savedWave.set(p, emptyFeWaveOut());
+                    return (p, 1);
+                };
+                if !(*w).preLowered { return (p, 0 - 1); };
+                dPre = printAnswered(id, &(*w).lowering, t, ans);
+                savedWave.set(p, emptyFeWaveOut());
+            } else if stP != 0 {
+                return (p, 1);
+            };
+        };
+        p = p + 1;
+        flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+    };
+    return (p, 0);
+};
+
+// Barrier-free Kahn's DAG coordinator: keeps up to 4 worker threads continuously saturated
+// across both elaboration and MIR lowering without wave barriers, flushing stdout in ls.order.
+// Returns exit code (0 = normal, non-zero = malformed).
+fn feRunDagCoord(
+    ls: &LS,
+    dag: &FeDag,
+    catalog: &Catalog,
+    wire: &Wire,
+    tIn: Ifaces,
+    compiledIn: List<Comp>,
+    compiledIdxIn: HashMap<String, Int>,
+    inDegreeIn: List<Int>,
+    readyCachedIn: List<Int>,
+    readyUncachedIn: List<Int>,
+    startedIn: List<Bool>,
+    doneIn: List<Bool>,
+    savedStatusIn: List<Int>,
+    savedWaveIn: List<FeWaveOut>,
+    printedUntilIn: Int,
+    remainingIn: Int,
+    workCh: MpmcChannel<FeWorkTask>,
+    doneCh: MpmcChannel<FeWaveOut>
+) -> Int ~ {
+    t = tIn;
+    compiled = compiledIn;
+    compiledIdx = compiledIdxIn;
+    inDegree = inDegreeIn;
+    readyCached = readyCachedIn;
+    readyUncached = readyUncachedIn;
+    started = startedIn;
+    done = doneIn;
+    savedStatus = savedStatusIn;
+    savedWave = savedWaveIn;
+    printedUntil = printedUntilIn;
+    remaining = remainingIn;
+    nOrd = size(&ls.order);
+    inFlight = 0;
+    aborted = false;
+    malformedErr = false;
+
+    going = !aborted && (remaining > 0 || inFlight > 0);
+    while going ~ {
+        drained = feDrainCachedStd(ls, dag, catalog, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut started, &mut done, &mut savedStatus);
+        if drained > 0 {
+            remaining = if remaining > drained { remaining - drained } else { 0 };
+        };
+
+        (np, flRes) = feFlushPreLowered(printedUntil, nOrd, ls, &t, &done, &savedStatus, &mut savedWave);
+        printedUntil = if np >= 0 { np } else { printedUntil };
+        if flRes != 0 {
+            aborted = true;
+            if flRes < 0 { malformedErr = true; };
+        };
+
+        if !aborted {
+            dispatching = inFlight < 4 && size(&readyUncached) > 0;
+            while dispatching ~ {
+                bi = fePopHeaviestReady(&mut readyUncached, &dag.weights);
+                if bi >= 0 && bi < size(&started) && bi < size(&ls.order) && bi < size(&dag.deps) && !get(&started, bi) {
+                    started.set(bi, true);
+                    task = feMakeWorkTask(ls, dag, &compiled, &compiledIdx, &t, wire, bi);
+                    dSend = workCh.send(task);
+                    inFlight = inFlight + 1;
+                };
+                dispatching = inFlight < 4 && size(&readyUncached) > 0;
+            };
+
+            if inFlight = 0 {
+                if remaining = 0 {
+                    aborted = true;
+                } else {
+                    oi = 0 - 1;
+                    for fi in 0..nOrd {
+                        if oi < 0 && fi < size(&done) && !get(&done, fi) && fi < size(&started) && !get(&started, fi) { oi = fi; };
+                    };
+                    if oi < 0 || oi >= size(&started) || oi >= size(&ls.order) || oi >= size(&dag.deps) {
+                        aborted = true;
+                    } else {
+                        started.set(oi, true);
+                        task = feMakeWorkTask(ls, dag, &compiled, &compiledIdx, &t, wire, oi);
+                        dSend2 = workCh.send(task);
+                        inFlight = inFlight + 1;
+                    };
+                };
+            };
+
+            if !aborted && inFlight > 0 {
+                dr = doneCh.recv();
+                if dr is RecvResult::Value {
+                    wRes = (dr as RecvResult::Value).value;
+                    inFlight = inFlight - 1;
+                    remaining = feApplyWaveResult(wRes, ls, dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+                } else {
+                    aborted = true;
+                    malformedErr = true;
+                };
+            };
+        };
+        going = !aborted && (remaining > 0 || inFlight > 0);
+    };
+
+    // Close workCh first so idle workers exit, then drain any still-in-flight results cleanly.
+    dClW = workCh.close();
+    draining = inFlight > 0;
+    while draining ~ {
+        dr2 = doneCh.recv();
+        if dr2 is RecvResult::Value {
+            inFlight = inFlight - 1;
+            draining = inFlight > 0;
+        } else {
+            draining = false;
+        };
+    };
+    dClD = doneCh.close();
+
+    if malformedErr { return malformed(); };
+    if !aborted && printedUntil < nOrd {
+        (npE, flResE) = feFlushPreLowered(printedUntil, nOrd, ls, &t, &done, &savedStatus, &mut savedWave);
+        if flResE < 0 { return malformed(); };
+    };
+    "end\n".print();
+    return 0;
+};
+
+fn feRunPool5(
+    ls: &LS,
+    dag: &FeDag,
+    catalog: &Catalog,
+    wire: &Wire,
+    table: &AstProgram,
+    pkg: &Pkg,
+    prof: Bool,
+    t: Ifaces,
+    compiled: List<Comp>,
+    compiledIdx: HashMap<String, Int>,
+    inDegree: List<Int>,
+    readyCached: List<Int>,
+    readyUncached: List<Int>,
+    started: List<Bool>,
+    done: List<Bool>,
+    savedStatus: List<Int>,
+    savedWave: List<FeWaveOut>,
+    printedUntil: Int,
+    remaining: Int
+) -> Int ~ {
+    let workCh: MpmcChannel<FeWorkTask> = MpmcChannel::bounded(64);
+    let doneCh: MpmcChannel<FeWaveOut> = MpmcChannel::bounded(64);
+    w0 = workCh.share(); d0 = doneCh.share();
+    w1 = workCh.share(); d1 = doneCh.share();
+    w2 = workCh.share(); d2 = doneCh.share();
+    w3 = workCh.share(); d3 = doneCh.share();
+    (rc0, rc1, rc2, rc3, rcCoord) = parallel(
+        fn(self) -> Int ~ => feWorker0(table, pkg, prof, w0, d0),
+        fn(self) -> Int ~ => feWorker1(table, pkg, prof, w1, d1),
+        fn(self) -> Int ~ => feWorker2(table, pkg, prof, w2, d2),
+        fn(self) -> Int ~ => feWorker3(table, pkg, prof, w3, d3),
+        fn(self) -> Int ~ => feRunDagCoord(ls, dag, catalog, wire, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining, workCh, doneCh)
     );
+    return rcCoord;
 };
 
 fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire, cachedDecls: &HashMap<String, List<FileDecl>>) -> Int ~ {
@@ -940,44 +1213,7 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
             w0 = feElaborateOne(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, oi, prof, false);
             remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
         } else {
-            let batch: List<Int> = [];
-            while size(&batch) < 4 && size(&readyUncached) > 0 ~ {
-                bi = fePopHeaviestReady(&mut readyUncached, &dag.weights);
-                if bi >= 0 && bi < size(&started) && !get(&started, bi) {
-                    started.set(bi, true);
-                    batch.push(bi);
-                };
-            };
-            nb = size(&batch);
-            if nb = 1 {
-                b0 = get(&batch, 0);
-                w0 = feElaborateOne(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, b0, prof, false);
-                remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-            } else if nb = 2 {
-                b0 = get(&batch, 0);
-                b1 = get(&batch, 1);
-                (w0, w1) = feWave2(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, b0, b1, prof);
-                remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-                remaining = feApplyWaveResult(w1, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-            } else if nb = 3 {
-                b0 = get(&batch, 0);
-                b1 = get(&batch, 1);
-                b2 = get(&batch, 2);
-                (w0, w1, w2) = feWave3(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, b0, b1, b2, prof);
-                remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-                remaining = feApplyWaveResult(w1, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-                remaining = feApplyWaveResult(w2, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-            } else if nb >= 4 {
-                b0 = get(&batch, 0);
-                b1 = get(&batch, 1);
-                b2 = get(&batch, 2);
-                b3 = get(&batch, 3);
-                (w0, w1, w2, w3) = feWave4(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, b0, b1, b2, b3, prof);
-                remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-                remaining = feApplyWaveResult(w1, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-                remaining = feApplyWaveResult(w2, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-                remaining = feApplyWaveResult(w3, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
-            };
+            return feRunPool5(&ls, &dag, catalog, wire, table, &pkg, prof, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining);
         };
     };
     (npE, flResE, mirArE) = feFlushPrefixAnswers(printedUntil, nOrd, &ls, &t, table, prof, &done, &savedStatus, &mut savedWave, mirAr);
