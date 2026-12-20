@@ -1,8 +1,6 @@
 import std::alloc { Arena };
 import std::core::types { Option };
-import std::word { toByte, toInt };
-import std::sys::console { rtFlushStdout };
-import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysClose, sysExit, sysRead };
+import std::sync::parallel { parallel };
 import data::ast::ast { AstProgram, printAst };
 import data::codec::codec { catStrS, catSStr, catStrings };
 import data::reader::reader { parseAstLines };
@@ -350,130 +348,12 @@ fn printAnswered(id: &ModId, lowering: &List<String>, t: &Ifaces, answer: &Answe
     return n + "\n".print() + printAnswerBody(answer);
 };
 
-fn feCreateMemfd() -> Int ~ {
-    nameBuf = pageAlloc(4096);
-    if nameBuf = 0 { return 0 - 1; };
-    d0 = intrinsic::rawStoreByte(nameBuf, toByte(102));
-    d1 = intrinsic::rawStoreByte(nameBuf + 1, toByte(101));
-    d2 = intrinsic::rawStoreByte(nameBuf + 2, toByte(0));
-    fd = intrinsic::syscall2(319, nameBuf, 0);
-    d3 = pageFree(nameBuf, 4096);
-    return fd;
-};
-
-fn feReadMemfd(fd: Int) -> String ~ {
-    dSeek = intrinsic::syscall3(8, fd, 0, 0);
-    buf = pageAlloc(65536);
-    if buf = 0 { return String::new(); };
-    let out: List<Byte> = [];
-    reading = true;
-    readErr = false;
-    while reading [{ }] ~ {
-        n = sysRead(fd, buf, 65536);
-        if n > 0 {
-            i = 0;
-            while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
-                out.push(intrinsic::rawLoadByte(buf + i));
-                i = i + 1;
-            };
-        } else if n = errIntr() {
-            reading = true;
-        } else {
-            if n < 0 { readErr = true; };
-            reading = false;
-        };
-    };
-    dF = pageFree(buf, 65536);
-    if readErr { return String::new(); };
-    return String { bytes: out };
-};
-
-fn feWaitAnyChild() -> (Int, Int) ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return (0 - 1, 0 - 1); };
-    w = intrinsic::syscall4(nrWait4(), 0 - 1, buf, 0, 0);
-    while w = errIntr() [{ }] ~ {
-        w = intrinsic::syscall4(nrWait4(), 0 - 1, buf, 0, 0);
-    };
-    if w <= 0 {
-        d0 = pageFree(buf, 4096);
-        return (w, 0 - 1);
-    };
-    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
-    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
-    st = lo + hi * 65536;
-    d1 = pageFree(buf, 4096);
-    if (st % 128) = 0 { return (w, (st / 256) % 256); };
-    return (w, 128 + (st % 128));
-};
-
-fn feWaitChild(pid: Int) -> Int ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return 0 - 1; };
-    w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
-    while w = errIntr() [{ }] ~ {
-        w = intrinsic::syscall4(nrWait4(), pid, buf, 0, 0);
-    };
-    if w != pid {
-        d0 = pageFree(buf, 4096);
-        return 0 - 1;
-    };
-    lo = toInt(intrinsic::rawLoadByte(buf)) + toInt(intrinsic::rawLoadByte(buf + 1)) * 256;
-    hi = toInt(intrinsic::rawLoadByte(buf + 2)) + toInt(intrinsic::rawLoadByte(buf + 3)) * 256;
-    st = lo + hi * 65536;
-    d1 = pageFree(buf, 4096);
-    if (st % 128) = 0 { return (st / 256) % 256; };
-    return 128 + (st % 128);
-};
-
 fn feModuleWeight(pm: &PMod) -> Int ~ {
     w = 0;
     for lf in &pm.files {
         w = w + size(&lf.names) + 1;
     };
     return w;
-};
-
-struct FeParsedChild { pub ok: Bool, pub status: Int, pub iface: AstProgram, pub output: String };
-
-fn parseFeChildMemfd(raw: &String) -> FeParsedChild ~ {
-    bad = FeParsedChild { ok: false, status: 0 - 1, iface: noProgram(String::fromStr("interface")), output: String::new() };
-    n = size(&raw.bytes);
-    if n = 0 { return bad; };
-    nl0 = raw.find(toByte(10), 0);
-    if nl0 < 0 || nl0 >= n { return bad; };
-    hdr = raw.slice(0, nl0);
-    if hdr.eqStr("MALFORMED") {
-        return FeParsedChild { ok: true, status: 0 - 1, iface: noProgram(String::fromStr("interface")), output: String::new() };
-    };
-    if hdr.eqStr("ERR") {
-        return FeParsedChild { ok: true, status: 1, iface: noProgram(String::fromStr("interface")), output: raw.slice(nl0 + 1, n) };
-    };
-    if !hdr.eqStr("OK") { return bad; };
-    // Read AST lines until @@TERSUS_IFACE_END@@ sentinel.
-    let ifaceLines: List<String> = [];
-    pos = nl0 + 1;
-    foundEnd = false;
-    while pos < n && !foundEnd [{ affirm pos >= 0; affirm pos <= n; }] ~ {
-        nl = raw.find(toByte(10), pos);
-        endPos = if nl >= 0 && nl <= n { nl } else { n };
-        line = raw.slice(pos, endPos);
-        pos = if nl >= 0 && nl < n { nl + 1 } else { n };
-        if line.eqStr("@@TERSUS_IFACE_END@@") {
-            foundEnd = true;
-        } else {
-            ifaceLines.push(line);
-        };
-    };
-    if !foundEnd { return bad; };
-    parsed = parseAstLines(&ifaceLines);
-    if parsed.out is Option::None { return bad; };
-    return FeParsedChild {
-        ok: true,
-        status: 0,
-        iface: (parsed.out as Option::Some).value,
-        output: raw.slice(pos, n)
-    };
 };
 
 fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, depKeys: &List<String>, defining: &List<List<String>>) -> Unit ~ {
@@ -709,7 +589,25 @@ fn fePopSmallestReady(ready: &mut List<Int>) -> Int ~ {
     return bestOi;
 };
 
-fn feRunModuleChild(
+struct FeWaveOut {
+    pub oi: Int,
+    pub ok: Bool,
+    pub answer: Option<Answer>,
+    pub depKeys: List<String>,
+    pub defining: List<List<String>>
+};
+
+fn emptyFeWaveOut() -> FeWaveOut ~ {
+    return FeWaveOut {
+        oi: 0 - 1,
+        ok: false,
+        answer: Option::None,
+        depKeys: [],
+        defining: []
+    };
+};
+
+fn feElaborateOne(
     ls: &LS,
     dag: &FeDag,
     compiled: &List<Comp>,
@@ -718,83 +616,32 @@ fn feRunModuleChild(
     wire: &Wire,
     table: &AstProgram,
     pkg: &Pkg,
-    mFds: &List<Int>,
-    mFd: Int,
     oi: Int,
-    prof: Bool
-) -> Int ~ {
-    dDup = intrinsic::syscall2(33, mFd, 1);
-    if dDup < 0 { dX2 = sysExit(2); return 0; };
-    if mFd != 1 { dClSelf = sysClose(mFd); };
-    for ofd in mFds {
-        if ofd >= 0 { dCl = sysClose(ofd); };
+    prof: Bool,
+    inWave: Bool
+) -> FeWaveOut ~ {
+    if oi < 0 || oi >= size(&ls.order) || oi >= size(&dag.deps) {
+        return emptyFeWaveOut();
     };
-    if oi < 0 || oi >= size(&ls.order) || oi >= size(&dag.deps) { dX3 = sysExit(3); return 0; };
     id = &get(ls.order, oi);
     deps = &get(dag.deps, oi);
     (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
     unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining);
     mTag = modKey(id);
-    t0Elab = profMonotonicMs();
-    answer = elaborateUnit(table, pkg, unit);
-    if prof {
-        dtE = String::fromInt(profMonotonicMs() - t0Elab);
-        dLE = "[PROF:F0] fe_elaborate:".concatString(&mTag).concatStr(": ").concat(&dtE).concatStr("ms (allocs=n/a; forked workers)\n").printError();
-    };
-    if answer.status < 0 {
-        dM = "MALFORMED\n".print();
-        dFl1 = rtFlushStdout();
-        dX1 = sysExit(0);
-    };
-    if answer.status != 0 {
-        dE = "ERR\n".print();
-        dA = printAnswered(id, noKeys(), t, &answer);
-        dFl2 = rtFlushStdout();
-        dX2 = sysExit(0);
-    };
-    lowering = [];
-    for k in &depKeys { lowering.push(clone(k)); };
-    for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
-    lowering = uniqueKeys(t, &lowering);
-    mirIfaces = programsOf(t, &lowering);
-    dOk = "OK\n".print();
-    dAst = printAst(&answer.iface);
-    dSep = "@@TERSUS_IFACE_END@@\n".print();
-    t0Low = profMonotonicMs();
-    childAr = Arena::withChunkSize(262144, 16777216);
-    dMirAr = printAnsweredWithMir(id, &lowering, t, &answer, &mirIfaces, table, childAr);
-    if prof {
-        dtL = String::fromInt(profMonotonicMs() - t0Low);
-        dLL = "[PROF:F0] fe_lower:".concatString(&mTag).concatStr(": ").concat(&dtL).concatStr("ms (allocs=n/a; forked workers)\n").printError();
-    };
-    dFl3 = rtFlushStdout();
-    dX0 = sysExit(0);
-    return 0;
-};
-
-// Returns (newPrintedUntil, outcome: 0=continue, 1=done-with-err, -1=malformed)
-fn feFlushPrefix(
-    printedUntil: Int,
-    nOrd: Int,
-    done: &List<Bool>,
-    savedStatus: &List<Int>,
-    savedOut: &mut List<String>
-) -> (Int, Int) ~ {
-    if printedUntil < 0 { return (0, 0); };
-    p = printedUntil;
-    flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
-    while flushing [{ affirm p >= 0; }] ~ {
-        stP = if p < size(savedStatus) { get(savedStatus, p) } else { 0 };
-        if stP < 0 { return (p, 0 - 1); };
-        if p < size(savedOut) {
-            outP = get(savedOut, p);
-            if size(&outP.bytes) > 0 { dPr = outP.print(); savedOut.set(p, String::new()); };
+    if inWave {
+        t0 = if prof { profMonotonicMs() } else { 0 };
+        answer = elaborateUnit(table, pkg, unit);
+        if prof {
+            dt = String::fromInt(profMonotonicMs() - t0);
+            dL = "[PROF:F0] fe_elaborate:".concatString(&mTag).concatStr(": ").concat(&dt).concatStr("ms (allocs=n/a; parallel wave)\n").printError();
         };
-        if stP != 0 { return (p, 1); };
-        p = p + 1;
-        flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+        return FeWaveOut { oi: oi, ok: true, answer: Option::Some { value: answer }, depKeys: depKeys, defining: defining };
     };
-    return (p, 0);
+    spElab = profStart(prof);
+    answer = elaborateUnit(table, pkg, unit);
+    elabLbl = catStrS("fe_elaborate:", mTag);
+    dpElab = profEnd(String::fromStr("PROF:F0"), &elabLbl, &spElab);
+    return FeWaveOut { oi: oi, ok: true, answer: Option::Some { value: answer }, depKeys: depKeys, defining: defining };
 };
 
 fn feRecordOkModule(
@@ -882,28 +729,127 @@ fn feDrainCachedStd(
     return drained;
 };
 
-fn feReapOneChild(activePids: &mut List<Int>, activeOis: &mut List<Int>) -> (Int, Int) ~ {
-    if size(activePids) = 0 { return (0 - 1, 0 - 1); };
-    (donePid, rc) = feWaitAnyChild();
-    if donePid <= 0 {
-        donePid = get(activePids, 0);
-        rc = feWaitChild(donePid);
+
+fn feApplyWaveResult(
+    w: FeWaveOut,
+    ls: &LS,
+    dag: &FeDag,
+    t: &mut Ifaces,
+    compiled: &mut List<Comp>,
+    compiledIdx: &mut HashMap<String, Int>,
+    inDegree: &mut List<Int>,
+    readyCached: &mut List<Int>,
+    readyUncached: &mut List<Int>,
+    done: &mut List<Bool>,
+    savedStatus: &mut List<Int>,
+    savedWave: &mut List<FeWaveOut>,
+    remaining: Int
+) -> Int ~ {
+    oi = w.oi;
+    if oi < 0 || oi >= size(&ls.order) || oi >= size(done) || oi >= size(savedStatus) || oi >= size(savedWave) {
+        return remaining;
     };
-    doneOi = 0 - 1;
-    let nextPids: List<Int> = [];
-    let nextOis: List<Int> = [];
-    nA = size(activePids);
-    for ai in 0..nA {
-        if ai < size(activePids) {
-            ap = get(activePids, ai);
-            ao = if ai < size(activeOis) { get(activeOis, ai) } else { 0 - 1 };
-            if ap = donePid { doneOi = ao; }
-            else { nextPids.push(ap); nextOis.push(ao); };
+    if w.answer is Option::None {
+        done.set(oi, true);
+        savedStatus.set(oi, 0 - 1);
+        savedWave.set(oi, w);
+        return if remaining > 0 { remaining - 1 } else { 0 };
+    };
+    st = (w.answer as Option::Some).value.status;
+    if st < 0 {
+        done.set(oi, true);
+        savedStatus.set(oi, 0 - 1);
+        savedWave.set(oi, w);
+        return if remaining > 0 { remaining - 1 } else { 0 };
+    };
+    if st != 0 {
+        done.set(oi, true);
+        savedStatus.set(oi, 1);
+        savedWave.set(oi, w);
+        return if remaining > 0 { remaining - 1 } else { 0 };
+    };
+    dRec = feRecordOkModule(ls, dag, t, compiled, compiledIdx, oi, clone((w.answer as Option::Some).value.iface));
+    done.set(oi, true);
+    savedStatus.set(oi, 0);
+    savedWave.set(oi, w);
+    dU = feUnlockDependents(oi, dag, inDegree, readyCached, readyUncached);
+    return if remaining > 0 { remaining - 1 } else { 0 };
+};
+
+// Lower & print completed prefix in exact ls.order so wire output is 100% deterministic.
+// Returns (newPrintedUntil, outcome: 0=continue, 1=done-with-err, -1=malformed, mirAr)
+fn feFlushPrefixAnswers(
+    printedUntil: Int,
+    nOrd: Int,
+    ls: &LS,
+    t: &Ifaces,
+    table: &AstProgram,
+    prof: Bool,
+    done: &List<Bool>,
+    savedStatus: &List<Int>,
+    savedWave: &mut List<FeWaveOut>,
+    mirArIn: Arena
+) -> (Int, Int, Arena) ~ {
+    mirAr = mirArIn;
+    if printedUntil < 0 { return (0, 0, mirAr); };
+    p = printedUntil;
+    flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
+    while flushing [{ affirm p >= 0; }] ~ {
+        stP = if p < size(savedStatus) { get(savedStatus, p) } else { 0 };
+        if stP < 0 { return (p, 0 - 1, mirAr); };
+        if p < size(savedWave) && p < size(&ls.order) {
+            w = &get(*savedWave, p);
+            if (*w).ok && ((*w).answer is Option::Some) {
+                id = &get(ls.order, p);
+                ans = &(((*w).answer as Option::Some).value);
+                if stP != 0 {
+                    dErr = printAnswered(id, noKeys(), t, ans);
+                    savedWave.set(p, emptyFeWaveOut());
+                    return (p, 1, mirAr);
+                };
+                lowering = [];
+                for k in &(*w).depKeys { lowering.push(clone(k)); };
+                for ctx in &(*w).defining { for k in ctx { lowering.push(clone(k)); }; };
+                lowering = uniqueKeys(t, &lowering);
+                mirIfaces = programsOf(t, &lowering);
+                mTag = modKey(id);
+                spLow = profStart(prof);
+                mirAr = printAnsweredWithMir(id, &lowering, t, ans, &mirIfaces, table, mirAr);
+                lowLbl = catStrS("fe_lower:", mTag);
+                dpLow = profEnd(String::fromStr("PROF:F0"), &lowLbl, &spLow);
+                savedWave.set(p, emptyFeWaveOut());
+            } else if stP != 0 {
+                return (p, 1, mirAr);
+            };
         };
+        p = p + 1;
+        flushing = p >= 0 && p < nOrd && p < size(done) && get(done, p);
     };
-    *activePids = nextPids;
-    *activeOis = nextOis;
-    return (doneOi, rc);
+    return (p, 0, mirAr);
+};
+
+fn feWave2(ls: &LS, dag: &FeDag, compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, wire: &Wire, table: &AstProgram, pkg: &Pkg, b0: Int, b1: Int, prof: Bool) -> (FeWaveOut, FeWaveOut) ~ {
+    return parallel(
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b0, prof, true),
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b1, prof, true)
+    );
+};
+
+fn feWave3(ls: &LS, dag: &FeDag, compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, wire: &Wire, table: &AstProgram, pkg: &Pkg, b0: Int, b1: Int, b2: Int, prof: Bool) -> (FeWaveOut, FeWaveOut, FeWaveOut) ~ {
+    return parallel(
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b0, prof, true),
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b1, prof, true),
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b2, prof, true)
+    );
+};
+
+fn feWave4(ls: &LS, dag: &FeDag, compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, wire: &Wire, table: &AstProgram, pkg: &Pkg, b0: Int, b1: Int, b2: Int, b3: Int, prof: Bool) -> (FeWaveOut, FeWaveOut, FeWaveOut, FeWaveOut) ~ {
+    return parallel(
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b0, prof, true),
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b1, prof, true),
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b2, prof, true),
+        fn(self) -> FeWaveOut ~ => feElaborateOne(ls, dag, compiled, compiledIdx, t, wire, table, pkg, b3, prof, true)
+    );
 };
 
 fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire, cachedDecls: &HashMap<String, List<FileDecl>>) -> Int ~ {
@@ -940,14 +886,12 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
     let done: List<Bool> = [];
     let started: List<Bool> = [];
     let savedStatus: List<Int> = [];
-    let savedOut: List<String> = [];
-    let modFds: List<Int> = [];
+    let savedWave: List<FeWaveOut> = [];
     for oi in 0..nOrd {
         done.push(false);
         started.push(false);
         savedStatus.push(2);
-        savedOut.push(String::new());
-        modFds.push(0 - 1);
+        savedWave.push(emptyFeWaveOut());
         if oi < size(&inDegree) && get(&inDegree, oi) = 0 {
             if oi < size(&dag.isCachedStd) && get(&dag.isCachedStd, oi) {
                 readyCached.push(oi);
@@ -960,10 +904,6 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
     let compiledIdx: HashMap<String, Int> = HashMap::new();
     printedUntil = 0;
     remaining = nOrd;
-    workers = 4;
-    let activePids: List<Int> = [];
-    let activeOis: List<Int> = [];
-    forkBroken = false;
 
     while remaining > 0 [{ affirm printedUntil >= 0; }] ~ {
         drained = feDrainCachedStd(&ls, &dag, catalog, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut started, &mut done, &mut savedStatus);
@@ -971,11 +911,10 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
             remaining = if remaining > drained { remaining - drained } else { 0 };
         };
 
-        (np1, flRes1) = feFlushPrefix(printedUntil, nOrd, &done, &savedStatus, &mut savedOut);
+        (np1, flRes1, mirAr1) = feFlushPrefixAnswers(printedUntil, nOrd, &ls, &t, table, prof, &done, &savedStatus, &mut savedWave, mirAr);
+        mirAr = mirAr1;
         printedUntil = if np1 >= 0 { np1 } else { printedUntil };
         if flRes1 != 0 {
-            for ap in &activePids { dW = feWaitChild(ap); };
-            for fd in &modFds { if fd >= 0 { dCl = sysClose(fd); }; };
             if flRes1 < 0 { return malformed(); };
             "end\n".print();
             return 0;
@@ -985,112 +924,60 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
             return 0;
         };
 
-        if size(&activePids) = 0 && (size(&readyUncached) <= 1 || forkBroken) {
-            oi = if size(&readyUncached) > 0 { fePopSmallestReady(&mut readyUncached) } else { 0 - 1 };
+        nReady = size(&readyUncached);
+        if nReady <= 1 {
+            oi = if nReady > 0 { fePopSmallestReady(&mut readyUncached) } else { 0 - 1 };
             if oi < 0 {
-                // Safety fallback: pick first undone module in ls.order if an unexpected cycle leaves ready empty.
                 for fi in 0..nOrd {
                     if oi < 0 && fi < size(&done) && !get(&done, fi) { oi = fi; };
                 };
             };
             if oi < 0 { "end\n".print(); return 0; };
-            if oi >= 0 && oi < size(&ls.order) && oi < size(&dag.deps) {
-                id = &get(ls.order, oi);
-                deps = &get(dag.deps, oi);
-                (depKeys, defining) = computeModDeps(&compiled, &compiledIdx, &t, deps);
-                unit = buildUnitForModuleId(&ls, &t, wire, id, &depKeys, &defining);
-                mTag = modKey(id);
-                spElab = profStart(prof);
-                answer = elaborateUnit(table, &pkg, unit);
-                elabLbl = catStrS("fe_elaborate:", clone(mTag));
-                dpElab = profEnd(String::fromStr("PROF:F0"), &elabLbl, &spElab);
-                if answer.status < 0 { return malformed(); };
-                if answer.status != 0 {
-                    printAnswered(id, noKeys(), &t, &answer);
-                    "end\n".print();
-                    return 0;
-                };
-                dRec = feRecordOkModule(&ls, &dag, &mut t, &mut compiled, &mut compiledIdx, oi, clone(answer.iface));
-                lowering = [];
-                for k in &depKeys { lowering.push(clone(k)); };
-                for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
-                lowering = uniqueKeys(&t, &lowering);
-                mirIfaces = programsOf(&t, &lowering);
-                spLow = profStart(prof);
-                mirAr = printAnsweredWithMir(id, &lowering, &t, &answer, &mirIfaces, table, mirAr);
-                lowLbl = catStrS("fe_lower:", mTag);
-                dpLow = profEnd(String::fromStr("PROF:F0"), &lowLbl, &spLow);
-                if oi < size(&started) { started.set(oi, true); };
-                if oi < size(&done) { done.set(oi, true); };
-                if oi < size(&savedStatus) { savedStatus.set(oi, 0); };
-                if remaining > 0 { remaining = remaining - 1; };
-                if oi = printedUntil && printedUntil < nOrd { printedUntil = printedUntil + 1; };
-                dU1 = feUnlockDependents(oi, &dag, &mut inDegree, &mut readyCached, &mut readyUncached);
-            };
+            if oi < size(&started) { started.set(oi, true); };
+            w0 = feElaborateOne(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, oi, prof, false);
+            remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
         } else {
-            if !forkBroken && size(&readyUncached) > 0 && size(&activePids) < workers {
-                dFlP = rtFlushStdout();
-                spawning = !forkBroken && size(&readyUncached) > 0 && size(&activePids) < workers;
-                while spawning ~ {
-                    oi = fePopHeaviestReady(&mut readyUncached, &dag.weights);
-                    if oi >= 0 && oi < size(&ls.order) && oi < size(&started) && oi < size(&modFds) && !get(&started, oi) {
-                        mFd = feCreateMemfd();
-                        if mFd < 0 {
-                            readyUncached.push(oi);
-                            forkBroken = true;
-                        } else {
-                            pid = intrinsic::syscall0(nrFork());
-                            if pid = 0 {
-                                dCh = feRunModuleChild(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, &modFds, mFd, oi, prof);
-                            } else if pid > 0 {
-                                started.set(oi, true);
-                                modFds.set(oi, mFd);
-                                activePids.push(pid);
-                                activeOis.push(oi);
-                            } else {
-                                dClFail = sysClose(mFd);
-                                readyUncached.push(oi);
-                                forkBroken = true;
-                            };
-                        };
-                    };
-                    spawning = !forkBroken && size(&readyUncached) > 0 && size(&activePids) < workers;
+            let batch: List<Int> = [];
+            while size(&batch) < 4 && size(&readyUncached) > 0 ~ {
+                bi = fePopHeaviestReady(&mut readyUncached, &dag.weights);
+                if bi >= 0 && bi < size(&started) && !get(&started, bi) {
+                    started.set(bi, true);
+                    batch.push(bi);
                 };
             };
-
-            if size(&activePids) > 0 {
-                (doneOi, rc) = feReapOneChild(&mut activePids, &mut activeOis);
-                if doneOi >= 0 && doneOi < size(&ls.order) && doneOi < size(&modFds) && doneOi < size(&done) && doneOi < size(&savedStatus) && doneOi < size(&savedOut) {
-                    mFd = get(&modFds, doneOi);
-                    raw = if rc = 0 && mFd >= 0 { feReadMemfd(mFd) } else { String::new() };
-                    if mFd >= 0 { dClM = sysClose(mFd); modFds.set(doneOi, 0 - 1); };
-                    parsedC = if rc = 0 { parseFeChildMemfd(&raw) } else { FeParsedChild { ok: false, status: 0 - 1, iface: noProgram(String::fromStr("interface")), output: String::new() } };
-                    if !parsedC.ok {
-                        if doneOi < size(&started) { started.set(doneOi, false); };
-                        readyUncached.push(doneOi);
-                        forkBroken = true;
-                    } else if parsedC.status < 0 {
-                        done.set(doneOi, true);
-                        savedStatus.set(doneOi, 0 - 1);
-                        if remaining > 0 { remaining = remaining - 1; };
-                    } else if parsedC.status != 0 {
-                        done.set(doneOi, true);
-                        savedStatus.set(doneOi, 1);
-                        savedOut.set(doneOi, parsedC.output);
-                        if remaining > 0 { remaining = remaining - 1; };
-                    } else {
-                        dRec2 = feRecordOkModule(&ls, &dag, &mut t, &mut compiled, &mut compiledIdx, doneOi, parsedC.iface);
-                        done.set(doneOi, true);
-                        savedStatus.set(doneOi, 0);
-                        savedOut.set(doneOi, parsedC.output);
-                        if remaining > 0 { remaining = remaining - 1; };
-                        dU2 = feUnlockDependents(doneOi, &dag, &mut inDegree, &mut readyCached, &mut readyUncached);
-                    };
-                };
+            nb = size(&batch);
+            if nb = 1 {
+                b0 = get(&batch, 0);
+                w0 = feElaborateOne(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, b0, prof, false);
+                remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+            } else if nb = 2 {
+                b0 = get(&batch, 0);
+                b1 = get(&batch, 1);
+                (w0, w1) = feWave2(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, b0, b1, prof);
+                remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+                remaining = feApplyWaveResult(w1, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+            } else if nb = 3 {
+                b0 = get(&batch, 0);
+                b1 = get(&batch, 1);
+                b2 = get(&batch, 2);
+                (w0, w1, w2) = feWave3(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, b0, b1, b2, prof);
+                remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+                remaining = feApplyWaveResult(w1, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+                remaining = feApplyWaveResult(w2, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+            } else if nb >= 4 {
+                b0 = get(&batch, 0);
+                b1 = get(&batch, 1);
+                b2 = get(&batch, 2);
+                b3 = get(&batch, 3);
+                (w0, w1, w2, w3) = feWave4(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, b0, b1, b2, b3, prof);
+                remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+                remaining = feApplyWaveResult(w1, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+                remaining = feApplyWaveResult(w2, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
+                remaining = feApplyWaveResult(w3, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
             };
         };
     };
-    (npE, flResE) = feFlushPrefix(printedUntil, nOrd, &done, &savedStatus, &mut savedOut);
+    (npE, flResE, mirArE) = feFlushPrefixAnswers(printedUntil, nOrd, &ls, &t, table, prof, &done, &savedStatus, &mut savedWave, mirAr);
     if flResE < 0 { return malformed(); };
     "end\n".print();
     return 0;

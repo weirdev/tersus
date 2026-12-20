@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import std::sys::linux { errIntr, nrFork, nrWait4, pageAlloc, pageFree, sysExit };
+import std::sync::parallel { parallel };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
 import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, Lifetime, FloatKind, floatKindOf, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
@@ -2533,21 +2533,6 @@ fn localOpenHasUserDrop(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -
     };
     return false;
 };
-fn verifyWaitPidExit(pid: Int) -> Int ~ {
-    stBuf = pageAlloc(4096);
-    if stBuf = 0 { return 1; };
-    d0 = intrinsic::rawStoreInt(stBuf, 0);
-    rc = intrinsic::syscall4(nrWait4(), pid, stBuf, 0, 0);
-    while rc = 0 - errIntr() [{ }] ~ {
-        rc = intrinsic::syscall4(nrWait4(), pid, stBuf, 0, 0);
-    };
-    rawStatus = intrinsic::rawLoadInt(stBuf);
-    d1 = pageFree(stBuf, 4096);
-    if rc < 0 { return 1; };
-    lo = intrinsic::bitAnd(rawStatus, 127);
-    if lo != 0 { return 128 + lo; };
-    return intrinsic::bitAnd(intrinsic::shr(rawStatus, 8), 255);
-};
 fn lptVerifyOrder(fns: &List<Function>) -> List<Int> ~ {
     n = size(fns);
     let order: List<Int> = [];
@@ -2600,6 +2585,23 @@ fn verifyProgramSerial(p: &Program, funcs: &FunctionIndex) -> String ~ {
     };
     return String::new();
 };
+fn verifyStripeHasProblem(p: &Program, funcs: &FunctionIndex, order: &List<Int>, workers: Int, w: Int) -> Bool [{ affirm workers > 0; }] [{ }] ~ {
+    nFns = size(&p.functions);
+    for pos in 0..nFns {
+        if (pos % workers) = w && pos < size(order) {
+            fi = get(order, pos);
+            if fi >= 0 && fi < nFns && fi < size(&funcs.locals) {
+                fun = &get(p.functions, fi);
+                loc = &get(funcs.locals, fi);
+                ps = functionProblems(&p.types, p, funcs, fun, loc);
+                if size(&ps) > 0 { return true; };
+                if capturesNeedProvenance(p, fun, loc) { return true; };
+                if localOpenHasUserDrop(p, fun, loc) { return true; };
+            };
+        };
+    };
+    return false;
+};
 fn verifyProgram(p: &Program) -> String ~ {
     names = [];
     let byName: HashMap<String, Int> = HashMap::new();
@@ -2638,41 +2640,14 @@ fn verifyProgram(p: &Program) -> String ~ {
     if nFns < 64 || size(&funcs.locals) != nFns {
         return verifyProgramSerial(p, &funcs);
     };
-    workers = 4;
     order = lptVerifyOrder(&p.functions);
-    let pids: List<Int> = [];
-    forkFailed = false;
-    for w in 0..workers {
-        if !forkFailed {
-            pid = intrinsic::syscall0(nrFork());
-            if pid = 0 {
-                for pos in 0..nFns {
-                    if (pos % workers) = w && pos < size(&order) {
-                        fi = get(&order, pos);
-                        if fi >= 0 && fi < nFns && fi < size(&funcs.locals) {
-                            fun = &get(p.functions, fi);
-                            loc = &get(funcs.locals, fi);
-                            ps = functionProblems(&p.types, p, &funcs, fun, loc);
-                            if size(&ps) > 0 { dX1 = sysExit(1); };
-                            if capturesNeedProvenance(p, fun, loc) { dX2 = sysExit(1); };
-                            if localOpenHasUserDrop(p, fun, loc) { dX3 = sysExit(1); };
-                        };
-                    };
-                };
-                dX0 = sysExit(0);
-            } else if pid > 0 {
-                pids.push(pid);
-            } else {
-                forkFailed = true;
-            };
-        };
-    };
-    anyErr = forkFailed;
-    for pid in &pids {
-        rc = verifyWaitPidExit(pid);
-        if rc != 0 { anyErr = true; };
-    };
-    if !anyErr { return String::new(); };
+    (e0, e1, e2, e3) = parallel(
+        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 0),
+        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 1),
+        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 2),
+        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 3)
+    );
+    if !e0 && !e1 && !e2 && !e3 { return String::new(); };
     return verifyProgramSerial(p, &funcs);
 };
 fn verifyLines(lines: &List<List<Token>>) -> Int ~ {

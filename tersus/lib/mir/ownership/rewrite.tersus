@@ -1,8 +1,7 @@
 import data::codec::codec { ClosureMode, Type, typeNamedKey };
-import std::core::types { Option };
-import std::sys::console { rtFlushStdout };
-import std::sys::linux { nrFork, sysClose, sysExit };
-import mir::writer::writer { printFunction, parCreateMemfd, parReadFd, parWaitPid, lptFnOrder, parseParallelFunctions };
+import std::core::storage { listPopValue };
+import std::sync::parallel { parallel };
+import mir::writer::writer { lptFnOrder };
 import data::intrinsics::intrinsics { MirIntrinsic, isListMutationIntrinsic };
 import data::meta::meta { LocalKind, mirModelAttr };
 import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, swapRefRoot };
@@ -1675,85 +1674,56 @@ fn insertOwnershipSerial(p: &Program, ix: &OwnIndex) -> OwnedProgram ~ {
     for e in entry.errors { errors.push(clone(e)); };
     return OwnedProgram { program: Program { defs: clone(p.defs), functions: functions, entry: entry.function, types: clone(p.types), meta: clone(p.meta) }, errors: errors };
 };
+struct OwnSlot { pub idx: Int, pub func: Function };
+struct OwnStripeOut { pub ok: Bool, pub items: List<OwnSlot> };
+
+fn ownStripe(p: &Program, ix: &OwnIndex, order: &List<Int>, workers: Int, w: Int) -> OwnStripeOut [{ affirm workers > 0; }] [{ }] ~ {
+    nFns = size(&p.functions);
+    let out: List<OwnSlot> = [];
+    for pos in 0..nFns {
+        if (pos % workers) = w && pos < size(order) {
+            fi = get(order, pos);
+            if fi >= 0 && fi < nFns {
+                o = ownFunction(p, ix, &get(p.functions, fi));
+                if size(&o.errors) > 0 { return OwnStripeOut { ok: false, items: [] }; };
+                out.push(OwnSlot { idx: fi, func: o.function });
+            };
+        };
+    };
+    return OwnStripeOut { ok: true, items: out };
+};
+
+fn scatterOwnSlots(items: List<OwnSlot>, outFns: &mut List<Function>) -> Int ~ {
+    xs = items;
+    while size(&xs) > 0 [{ affirm size(xs) >= 0; }] shrinks size(xs) {
+        (xs2, it) = listPopValue(xs);
+        xs = xs2;
+        if it.idx >= 0 && it.idx < size(outFns) {
+            outFns.set(it.idx, it.func);
+        };
+    };
+    return 0;
+};
+
 fn insertOwnership(p: &Program) -> OwnedProgram ~ {
     ix = buildOwnIndex(p);
     nFns = size(&p.functions);
     if nFns < 64 { return insertOwnershipSerial(p, &ix); };
     entry = ownFunction(p, &ix, &p.entry);
     if size(&entry.errors) > 0 { return insertOwnershipSerial(p, &ix); };
-    workers = 4;
     order = lptFnOrder(&p.functions);
-    let wFds: List<Int> = [];
-    let pids: List<Int> = [];
-    setupFailed = false;
-    for w in 0..workers {
-        fd = parCreateMemfd();
-        if fd < 0 { setupFailed = true; };
-        wFds.push(fd);
-    };
-    dFlP = rtFlushStdout();
-    for w in 0..workers {
-        if !setupFailed && w < size(&wFds) {
-            wFd = get(&wFds, w);
-            pid = intrinsic::syscall0(nrFork());
-            if pid = 0 {
-                dDup = intrinsic::syscall2(33, wFd, 1);
-                if dDup < 0 { dX2 = sysExit(2); };
-                for ow in 0..size(&wFds) {
-                    ofd = get(&wFds, ow);
-                    if ofd >= 0 { dCl = sysClose(ofd); };
-                };
-                for pos in 0..nFns {
-                    if (pos % workers) = w && pos < size(&order) {
-                        fi = get(&order, pos);
-                        if fi >= 0 && fi < nFns {
-                            o = ownFunction(p, &ix, &get(p.functions, fi));
-                            if size(&o.errors) > 0 { dFlE = rtFlushStdout(); dX1 = sysExit(1); };
-                            fiStr = String::fromInt(fi);
-                            dS0 = "slot ".concatString(&fiStr).concatStr("\n").print();
-                            dS1 = printFunction("function", &o.function, false);
-                        };
-                    };
-                };
-                dFlC = rtFlushStdout();
-                dX0 = sysExit(0);
-            } else if pid > 0 {
-                pids.push(pid);
-            } else {
-                setupFailed = true;
-            };
-        };
-    };
-    allOk = !setupFailed;
-    for pid in &pids {
-        if parWaitPid(pid) != 0 { allOk = false; };
-    };
+    (s0, s1, s2, s3) = parallel(
+        fn(self) -> OwnStripeOut ~ => ownStripe(p, &ix, &order, 4, 0),
+        fn(self) -> OwnStripeOut ~ => ownStripe(p, &ix, &order, 4, 1),
+        fn(self) -> OwnStripeOut ~ => ownStripe(p, &ix, &order, 4, 2),
+        fn(self) -> OwnStripeOut ~ => ownStripe(p, &ix, &order, 4, 3)
+    );
+    if !s0.ok || !s1.ok || !s2.ok || !s3.ok { return insertOwnershipSerial(p, &ix); };
     let outFns: List<Function> = [];
-    let outHas: List<Bool> = [];
-    for fi in 0..nFns {
-        outFns.push(clone(entry.function));
-        outHas.push(false);
-    };
-    for w in 0..size(&wFds) {
-        wFd = get(&wFds, w);
-        if wFd >= 0 {
-            if allOk {
-                rd = parReadFd(wFd);
-                if rd is Option::None {
-                    allOk = false;
-                } else {
-                    raw = (rd as Option::Some).value;
-                    if !parseParallelFunctions(&raw, true, &p.defs, &mut outFns, &mut outHas) { allOk = false; };
-                };
-            };
-            dCl = sysClose(wFd);
-        };
-    };
-    if allOk {
-        for fi in 0..size(&outHas) {
-            if !get(&outHas, fi) { allOk = false; };
-        };
-    };
-    if !allOk { return insertOwnershipSerial(p, &ix); };
+    for fi in 0..nFns { outFns.push(clone(entry.function)); };
+    d0 = scatterOwnSlots(s0.items, &mut outFns);
+    d1 = scatterOwnSlots(s1.items, &mut outFns);
+    d2 = scatterOwnSlots(s2.items, &mut outFns);
+    d3 = scatterOwnSlots(s3.items, &mut outFns);
     return OwnedProgram { program: Program { defs: clone(p.defs), functions: outFns, entry: entry.function, types: clone(p.types), meta: clone(p.meta) }, errors: [] };
 };

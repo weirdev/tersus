@@ -398,13 +398,6 @@ def check_line_antipatterns(rel_path: str, lineno: int, line: str) -> list[str]:
             f"{rel_path}:{lineno}: full table/list clone (`clone(p.functions|p.types|st.tys|st.nodes)`) — borrow by index instead "
             f"(or annotate with `// perf-lint: allow` if required)"
         )
-    if not stripped.startswith("fn parseParallelFunctions"):
-        for m_par in PAR_CALL_START_RE.finditer(code):
-            argc = count_call_args_same_line(code, m_par.end() - 1)
-            if argc is not None and argc < 5:
-                issues.append(
-                    f"{rel_path}:{lineno}: `parseParallelFunctions` must take `&p.defs` (5 args, got {argc}) so `resolveFunctionDefIds` restores nested defIds"
-                )
     return issues
 
 

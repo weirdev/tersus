@@ -1,8 +1,8 @@
 import std::core::types { Option };
-import std::sys::console { rtFlushStdout };
-import std::sys::linux { nrFork, sysClose, sysExit };
+import std::core::storage { listPopValue };
+import std::sync::parallel { parallel };
 import mir::support::support { Layout, showInt, joinWith, renderSize, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout };
-import data::codec::codec { GenericArg, Region, Token, Size, Type, wordKindName, quoted, parseInt, isWord, isRegionParamName, regionParamBase, namedTypeName, typeNamedKey, Lifetime, newLine, floatKindName };
+import data::codec::codec { GenericArg, Region, Token, Size, Type, wordKindName, quoted, isWord, isRegionParamName, regionParamBase, namedTypeName, typeNamedKey, Lifetime, newLine, floatKindName };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic };
 import data::meta::meta { LocalKind };
 import data::defs::defs { DefEntry, defIsGhost, defBaseName, printDefs };
@@ -30,7 +30,7 @@ import data::defs::defs { DefEntry, defIsGhost, defBaseName, printDefs };
 // 48 (for `uninitEmpty`) and 42 (for `blockCast`), which are 46 to 53, 35 and 53 in the shared table.
 
 import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, ProgramMeta, derefAddrInner, ghostProgramAt, readLines };
-import mir::writer::writer { printProgramAsRead, printDecl, printMeta, printFunction, parCreateMemfd, parReadFd, parWaitPid, lptFnOrder };
+import mir::writer::writer { printProgramAsRead, printDecl, printMeta, printFunction, pushFunction, lptFnOrder };
 
 
 fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
@@ -1544,129 +1544,64 @@ fn castProblem(p: &Program, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex:
     };
     return String::new();
 };
-fn parseErasedSlotChunks(raw: &String, outTexts: &mut List<String>, outHas: &mut List<Bool>) -> Bool ~ {
-    nRaw = size(&raw.bytes);
-    pos = 0;
-    curSlot = 0 - 1;
-    bodyStart = 0;
-    while pos < nRaw [{ affirm pos >= 0; affirm pos <= nRaw; affirm nRaw = size(raw.bytes); }] ~ {
-        lineStart = pos;
-        while pos < nRaw && toInt(get(&raw.bytes, pos)) != 10 [{ affirm pos >= lineStart; affirm pos <= nRaw; affirm nRaw = size(raw.bytes); }] ~ {
-            pos = pos + 1;
-        };
-        lineEnd = pos;
-        if pos < nRaw { pos = pos + 1; };
-        if lineEnd - lineStart >= 4
-            && toInt(get(&raw.bytes, lineStart)) = 64
-            && toInt(get(&raw.bytes, lineStart + 1)) = 83
-            && toInt(get(&raw.bytes, lineStart + 2)) = 32 {
-            if curSlot >= 0 {
-                if curSlot >= size(outTexts) || curSlot >= size(outHas) { return false; };
-                if bodyStart <= lineStart {
-                    outTexts.set(curSlot, raw.slice(bodyStart, lineStart));
-                } else {
-                    outTexts.set(curSlot, String::new());
+struct ErasedSlot { pub idx: Int, pub text: String };
+
+fn eraseStripe(
+    prog: &Program,
+    ghostStructs: &HashSet<String>,
+    indexes: &List<HashMap<Int, LocalInfo>>,
+    order: &List<Int>,
+    workers: Int,
+    w: Int
+) -> List<ErasedSlot> [{ affirm workers > 0; }] [{ }] ~ {
+    nFns = size(&prog.functions);
+    let out: List<ErasedSlot> = [];
+    for pos in 0..nFns {
+        if (pos % workers) = w && pos < size(order) {
+            fi = get(order, pos);
+            if fi >= 0 && fi < nFns && fi < size(indexes) {
+                f = &get(prog.functions, fi);
+                if !isGhostFnName(&prog.defs, &prog.meta, (*f).defId, &(*f).name) {
+                    ef = eraseFunction(prog, ghostStructs, f, &get(*indexes, fi));
+                    pf = plainFunction(&ef);
+                    buf = String::new();
+                    dP = pushFunction(&mut buf, "function", &pf, true);
+                    out.push(ErasedSlot { idx: fi, text: buf });
                 };
-                outHas.set(curSlot, true);
             };
-            numStr = raw.slice(lineStart + 3, lineEnd);
-            pt = parseInt(&numStr);
-            if pt.out is Option::None { return false; };
-            curSlot = (pt.out as Option::Some).value;
-            bodyStart = pos;
         };
     };
-    if curSlot >= 0 {
-        if curSlot >= size(outTexts) || curSlot >= size(outHas) { return false; };
-        if bodyStart <= nRaw {
-            outTexts.set(curSlot, raw.slice(bodyStart, nRaw));
-        } else {
-            outTexts.set(curSlot, String::new());
-        };
-        outHas.set(curSlot, true);
-    };
-    return true;
+    return out;
 };
+
+fn scatterErasedSlots(items: List<ErasedSlot>, outTexts: &mut List<String>) -> Int ~ {
+    xs = items;
+    while size(&xs) > 0 [{ affirm size(xs) >= 0; }] shrinks size(xs) {
+        (xs2, it) = listPopValue(xs);
+        xs = xs2;
+        if it.idx >= 0 && it.idx < size(outTexts) {
+            outTexts.set(it.idx, it.text);
+        };
+    };
+    return 0;
+};
+
 fn eraseLinesParallel(prog: &Program, ghostStructs: &HashSet<String>, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Bool ~ {
     nFns = size(&prog.functions);
     if nFns < 64 || size(indexes) != nFns { return false; };
-    workers = 4;
     order = lptFnOrder(&prog.functions);
-    let wFds: List<Int> = [];
-    let pids: List<Int> = [];
-    setupFailed = false;
-    for w in 0..workers {
-        fd = parCreateMemfd();
-        if fd < 0 { setupFailed = true; };
-        wFds.push(fd);
-    };
-    dFlP = rtFlushStdout();
-    for w in 0..workers {
-        if !setupFailed && w < size(&wFds) {
-            wFd = get(&wFds, w);
-            pid = intrinsic::syscall0(nrFork());
-            if pid = 0 {
-                dDup = intrinsic::syscall2(33, wFd, 1);
-                if dDup < 0 { dX2 = sysExit(2); };
-                for ow in 0..size(&wFds) {
-                    ofd = get(&wFds, ow);
-                    if ofd >= 0 { dCl = sysClose(ofd); };
-                };
-                for pos in 0..nFns {
-                    if (pos % workers) = w && pos < size(&order) {
-                        fi = get(&order, pos);
-                        if fi >= 0 && fi < nFns && fi < size(indexes) {
-                            fiStr = String::fromInt(fi);
-                            dHdr = "@S ".concatString(&fiStr).concatStr("\n").print();
-                            f = &get(prog.functions, fi);
-                            if !isGhostFnName(&prog.defs, &prog.meta, (*f).defId, &(*f).name) {
-                                ef = eraseFunction(prog, ghostStructs, f, &get(*indexes, fi));
-                                pf = plainFunction(&ef);
-                                dFn = printFunction("function", &pf, true);
-                            };
-                        };
-                    };
-                };
-                dFlC = rtFlushStdout();
-                dX0 = sysExit(0);
-            } else if pid > 0 {
-                pids.push(pid);
-            } else {
-                setupFailed = true;
-            };
-        };
-    };
-    allOk = !setupFailed;
-    for pid in &pids {
-        if parWaitPid(pid) != 0 { allOk = false; };
-    };
+    (s0, s1, s2, s3) = parallel(
+        fn(self) -> List<ErasedSlot> ~ => eraseStripe(prog, ghostStructs, indexes, &order, 4, 0),
+        fn(self) -> List<ErasedSlot> ~ => eraseStripe(prog, ghostStructs, indexes, &order, 4, 1),
+        fn(self) -> List<ErasedSlot> ~ => eraseStripe(prog, ghostStructs, indexes, &order, 4, 2),
+        fn(self) -> List<ErasedSlot> ~ => eraseStripe(prog, ghostStructs, indexes, &order, 4, 3)
+    );
     let slotTexts: List<String> = [];
-    let slotHas: List<Bool> = [];
-    for fi in 0..nFns {
-        slotTexts.push(String::new());
-        slotHas.push(false);
-    };
-    for w in 0..size(&wFds) {
-        wFd = get(&wFds, w);
-        if wFd >= 0 {
-            if allOk {
-                rd = parReadFd(wFd);
-                if rd is Option::None {
-                    allOk = false;
-                } else {
-                    raw = (rd as Option::Some).value;
-                    if !parseErasedSlotChunks(&raw, &mut slotTexts, &mut slotHas) { allOk = false; };
-                };
-            };
-            dCl = sysClose(wFd);
-        };
-    };
-    if allOk {
-        for fi in 0..size(&slotHas) {
-            if !get(&slotHas, fi) { allOk = false; };
-        };
-    };
-    if !allOk { return false; };
+    for fi in 0..nFns { slotTexts.push(String::new()); };
+    dS0 = scatterErasedSlots(s0, &mut slotTexts);
+    dS1 = scatterErasedSlots(s1, &mut slotTexts);
+    dS2 = scatterErasedSlots(s2, &mut slotTexts);
+    dS3 = scatterErasedSlots(s3, &mut slotTexts);
     erasedTypes = eraseDeclsWith(&prog.defs, &prog.meta, ghostStructs, &prog.types);
     types = plainDecls(&erasedTypes);
     erasedEntry = eraseFunction(prog, ghostStructs, &prog.entry, entryIndex);
