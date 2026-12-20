@@ -8,7 +8,7 @@ import data::intrinsics::intrinsics { AstPrim, astPrimParams, astPrimProofName, 
 import data::unicode::unicode { parserUnicodeLower };
 import parser::lexer::lexer as lex;
 import parser::syntax::arena { nodeAt, setNodeAt, emit, putName, attrsList, putTypeNode, namesList, statementsList, expressionsList, validationsList, proofsList, valuesList, boundsList, traitRefsList, assocConstraintsList, wherePredsList, optTypeNode, optExprNode, traitFnsList, fieldsList, variantsList, valueFieldsList, putLifetimeNode, putArgsNodes, putTypesNodes, optNameNode, emptyValidations, emptyProofs, builtinValueOwned, builtinValue, primValue, relValue };
-import parser::syntax::types { sizeArgument, regionArgument, genericArguments, typeAnnotation, typeBeforeContract, ghostTypeOf, lifetimeArgument };
+import parser::syntax::types { sizeArgument, regionArgument, genericArguments, typeAnnotation, nonRefTypeAnnotation, typeBeforeContract, ghostTypeOf, lifetimeArgument };
 
 // The elaborator uses these grammar and declaration APIs in process.
 // The one-shot parser wire formats live in request.tersus.
@@ -2525,19 +2525,80 @@ fn isQualifiedValueName(name: &String) -> Bool ~ {
     if start = 0 || start >= n { return false; };
     return true;
 };
+fn parseRebindTargetType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
+    s = st;
+    if atKind(sourceText, &s, lex::TokenKind::Lifetime) {
+        ltText = lex::tokStr(sourceText, s.pos).toString();
+        if ltText.eqStr("'_") { return fail(s, String::fromStr("cannot rebind to anonymous lifetime '_")); };
+        ltVal = if ltText.eqStr("'static") { Lifetime::LStatic } else { Lifetime::LParam { name: ltText } };
+        s = St { pos: s.pos + 1, ..s };
+        return ok(s, Type::TNamed { base: String::fromStr("$lt_only"), args: [GenericArg::LifetimeArg { lt: ltVal }], defId: 0 - 1 });
+    };
+    if atKind(sourceText, &s, lex::TokenKind::Amp) {
+        saveAmp = checkpoint(&s);
+        s = St { pos: s.pos + 1, ..s };
+        if atKind(sourceText, &s, lex::TokenKind::Lifetime) {
+            ltTextA = lex::tokStr(sourceText, s.pos).toString();
+            if !ltTextA.eqStr("'_") {
+                ltValA = if ltTextA.eqStr("'static") { Lifetime::LStatic } else { Lifetime::LParam { name: ltTextA } };
+                s = St { pos: s.pos + 1, ..s };
+                isMutA = false;
+                if atKind(sourceText, &s, lex::TokenKind::KwMut) { isMutA = true; s = St { pos: s.pos + 1, ..s }; };
+                if (atKind(sourceText, &s, lex::TokenKind::Ident) || atKind(sourceText, &s, lex::TokenKind::Unknown)) && lex::tokStr(sourceText, s.pos).same("_") {
+                    s = St { pos: s.pos + 1, ..s };
+                    infInner = Type::TNamed { base: String::fromStr("$infer"), args: [], defId: 0 - 1 };
+                    if isMutA { return ok(s, Type::TMutRef { inner: Box::new(infInner), lt: ltValA }); };
+                    return ok(s, Type::TRef { inner: Box::new(infInner), lt: ltValA });
+                };
+            };
+        };
+        s = restore(s, saveAmp);
+        return typeAnnotation(sourceText, s);
+    };
+    return nonRefTypeAnnotation(sourceText, s, false);
+};
+fn emitRebindExpr(st: St, base: Int, tyVal: Type) -> Res<Int> ~ {
+    tn = emit(st, AstNode::Type { value: tyVal }); Res { st: tnState, out: tnOk } = tn;
+    if tnOk is Option::None { return Res<Int> { st: tnState, out: Option::None }; };
+    ns = emit(tnState, AstNode::Names { value: AstNames::End }); Res { st: nsState, out: nsOk } = ns;
+    if nsOk is Option::None { return Res<Int> { st: nsState, out: Option::None }; };
+    return exprNode(nsState, AstExpression::Rebind { e: base, ty: (tnOk as Option::Some).value, slots: (nsOk as Option::Some).value });
+};
 fn withFieldsExpr(sourceText: &lex::LexedSource, st: St, base: Int) -> Res<Int> ~ {
     s = st;
     k = eatKind(sourceText, s, lex::TokenKind::KwAs); Res { st: resultPartskState, out: resultPartskOk } = k;
     resultPartskValue = (resultPartskOk as Option::Some).value;
     if resultPartskValue {
         s2 = resultPartskState;
+        if atKind(sourceText, &s2, lex::TokenKind::Amp) || atKind(sourceText, &s2, lex::TokenKind::Lifetime) || atKind(sourceText, &s2, lex::TokenKind::Lt) {
+            rt = parseRebindTargetType(sourceText, s2); Res { st: rtState, out: rtOk } = rt;
+            if rtOk is Option::None { return Res<Int> { st: rtState, out: Option::None }; };
+            re = emitRebindExpr(rtState, base, (rtOk as Option::Some).value); Res { st: reState, out: reOk } = re;
+            if reOk is Option::None { return Res<Int> { st: reState, out: Option::None }; };
+            return withFieldsExpr(sourceText, reState, (reOk as Option::Some).value);
+        };
+        asSave = checkpoint(&s2);
         dc = declaredCtorNode(sourceText, s2); Res { st: resultPartsdcState, out: resultPartsdcOk } = dc;
-        if resultPartsdcOk is Option::None { return Res<Int> { st: resultPartsdcState, out: Option::None }; };
-        resultPartsdcValue = (resultPartsdcOk as Option::Some).value;
-        cast = castExprOf(resultPartsdcState, resultPartsdcValue, base); Res { st: resultPartscastState, out: resultPartscastOk } = cast;
-        if resultPartscastOk is Option::None { return Res<Int> { st: resultPartscastState, out: resultPartscastOk }; };
-        resultPartscastValue = (resultPartscastOk as Option::Some).value;
-        return withFieldsExpr(sourceText, resultPartscastState, resultPartscastValue);
+        if resultPartsdcOk is Option::Some {
+            resultPartsdcValue = (resultPartsdcOk as Option::Some).value;
+            dcGen = genericsForPath(&resultPartsdcState, &resultPartsdcValue);
+            isGenericTypeRebind = atKind(sourceText, &resultPartsdcState, lex::TokenKind::Lt)
+                && size(&dcGen) > 0;
+            if !isGenericTypeRebind {
+                cast = castExprOf(resultPartsdcState, resultPartsdcValue, base); Res { st: resultPartscastState, out: resultPartscastOk } = cast;
+                if resultPartscastOk is Option::None { return Res<Int> { st: resultPartscastState, out: resultPartscastOk }; };
+                resultPartscastValue = (resultPartscastOk as Option::Some).value;
+                return withFieldsExpr(sourceText, resultPartscastState, resultPartscastValue);
+            };
+        };
+        sBack = restore(resultPartsdcState, asSave);
+        rt2 = parseRebindTargetType(sourceText, sBack); Res { st: rt2State, out: rt2Ok } = rt2;
+        if rt2Ok is Option::Some {
+            re2 = emitRebindExpr(rt2State, base, (rt2Ok as Option::Some).value); Res { st: re2State, out: re2Ok } = re2;
+            if re2Ok is Option::None { return Res<Int> { st: re2State, out: Option::None }; };
+            return withFieldsExpr(sourceText, re2State, (re2Ok as Option::Some).value);
+        };
+        return Res<Int> { st: rt2State, out: Option::None };
     };
     s = resultPartskState;
     if atKind(sourceText, s, lex::TokenKind::LParen) {
@@ -2658,6 +2719,7 @@ fn exprParts(st: &St, id: Int) -> List<Int> ~ {
             AstExpression::Ascribed { e: e, ty: ty } => { return []; },
             AstExpression::MatchExpr { subject: subject, arms: arms } => { return []; },
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return []; },
+            AstExpression::Rebind { e: e, ty: ty, slots: slots } => { return []; },
         };
     };
     return [];
@@ -2679,6 +2741,7 @@ fn exprVarName(st: &St, id: Int) -> String ~ {
             AstExpression::Ascribed { e: e, ty: ty } => { return String::new(); },
             AstExpression::MatchExpr { subject: subject, arms: arms } => { return String::new(); },
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return String::new(); },
+            AstExpression::Rebind { e: e, ty: ty, slots: slots } => { return String::new(); },
         };
     };
     return String::new();
@@ -4460,6 +4523,55 @@ fn validationStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         k = eatKind(sourceText, s, lex::TokenKind::KwAffirm); Res { st: resultPartskState, out: resultPartskOk } = k;
         resultPartskValue = (resultPartskOk as Option::Some).value;
         s = resultPartskState;
+        // Proof-gated lifetime outlives assertion: `affirm 'a: 'b;`
+        if atKind(sourceText, &s, lex::TokenKind::Lifetime) && atKindAt(sourceText, &s, 1, lex::TokenKind::Colon) {
+            lhsLtText = lex::tokStr(sourceText, s.pos).toString();
+            if lhsLtText.eqStr("'_") { return fail(s, String::fromStr("cannot use anonymous lifetime '_ in affirm outlives")); };
+            s = St { pos: s.pos + 2, ..s };
+            if !atKind(sourceText, &s, lex::TokenKind::Lifetime) { return fail(s, String::fromStr("expected lifetime after : in affirm outlives")); };
+            rhsLtText = lex::tokStr(sourceText, s.pos).toString();
+            if rhsLtText.eqStr("'_") { return fail(s, String::fromStr("cannot use anonymous lifetime '_ in affirm outlives")); };
+            s = St { pos: s.pos + 1, ..s };
+            hdR = atermProof(s, String::fromStr("$outlives")); Res { st: hdSt, out: hdOk } = hdR;
+            if hdOk is Option::None { return Res<Int> { st: hdSt, out: Option::None }; };
+            n1R = putName(hdSt, &lhsLtText); Res { st: n1St, out: n1Ok } = n1R;
+            if n1Ok is Option::None { return Res<Int> { st: n1St, out: Option::None }; };
+            p1R = proofNode(n1St, AstProof::ATerm { n: (n1Ok as Option::Some).value }); Res { st: p1St, out: p1Ok } = p1R;
+            if p1Ok is Option::None { return Res<Int> { st: p1St, out: Option::None }; };
+            n2R = putName(p1St, &rhsLtText); Res { st: n2St, out: n2Ok } = n2R;
+            if n2Ok is Option::None { return Res<Int> { st: n2St, out: Option::None }; };
+            p2R = proofNode(n2St, AstProof::ATerm { n: (n2Ok as Option::Some).value }); Res { st: p2St, out: p2Ok } = p2R;
+            if p2Ok is Option::None { return Res<Int> { st: p2St, out: Option::None }; };
+            plR = proofsList(p2St, [(p1Ok as Option::Some).value, (p2Ok as Option::Some).value]); Res { st: plSt, out: plOk } = plR;
+            if plOk is Option::None { return Res<Int> { st: plSt, out: Option::None }; };
+            faR = proofNode(plSt, AstProof::FApp { f: (hdOk as Option::Some).value, xs: (plOk as Option::Some).value }); Res { st: faSt, out: faOk } = faR;
+            if faOk is Option::None { return Res<Int> { st: faSt, out: Option::None }; };
+            return validationNode(faSt, AstValidation::ProofAssert { p: (faOk as Option::Some).value });
+        };
+        // Proof-gated type outlives assertion: `affirm T: 'a;` or `affirm Self: 'a;`
+        if (atKind(sourceText, &s, lex::TokenKind::KwSelf) || atKind(sourceText, &s, lex::TokenKind::Ident))
+            && atKindAt(sourceText, &s, 1, lex::TokenKind::Colon)
+            && atKindAt(sourceText, &s, 2, lex::TokenKind::Lifetime) {
+            lhsTyName = if atKind(sourceText, &s, lex::TokenKind::KwSelf) { String::fromStr("Self") } else { lex::tokStr(sourceText, s.pos).toString() };
+            rhsLtTextT = lex::tokStr(sourceText, s.pos + 2).toString();
+            if rhsLtTextT.eqStr("'_") { return fail(s, String::fromStr("cannot use anonymous lifetime '_ in affirm outlives")); };
+            s = St { pos: s.pos + 3, ..s };
+            hdRT = atermProof(s, String::fromStr("$ty_outlives")); Res { st: hdStT, out: hdOkT } = hdRT;
+            if hdOkT is Option::None { return Res<Int> { st: hdStT, out: Option::None }; };
+            n1RT = putName(hdStT, &lhsTyName); Res { st: n1StT, out: n1OkT } = n1RT;
+            if n1OkT is Option::None { return Res<Int> { st: n1StT, out: Option::None }; };
+            p1RT = proofNode(n1StT, AstProof::ATerm { n: (n1OkT as Option::Some).value }); Res { st: p1StT, out: p1OkT } = p1RT;
+            if p1OkT is Option::None { return Res<Int> { st: p1StT, out: Option::None }; };
+            n2RT = putName(p1StT, &rhsLtTextT); Res { st: n2StT, out: n2OkT } = n2RT;
+            if n2OkT is Option::None { return Res<Int> { st: n2StT, out: Option::None }; };
+            p2RT = proofNode(n2StT, AstProof::ATerm { n: (n2OkT as Option::Some).value }); Res { st: p2StT, out: p2OkT } = p2RT;
+            if p2OkT is Option::None { return Res<Int> { st: p2StT, out: Option::None }; };
+            plRT = proofsList(p2StT, [(p1OkT as Option::Some).value, (p2OkT as Option::Some).value]); Res { st: plStT, out: plOkT } = plRT;
+            if plOkT is Option::None { return Res<Int> { st: plStT, out: Option::None }; };
+            faRT = proofNode(plStT, AstProof::FApp { f: (hdOkT as Option::Some).value, xs: (plOkT as Option::Some).value }); Res { st: faStT, out: faOkT } = faRT;
+            if faOkT is Option::None { return Res<Int> { st: faStT, out: Option::None }; };
+            return validationNode(faStT, AstValidation::ProofAssert { p: (faOkT as Option::Some).value });
+        };
         p = parseProof(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
         if resultPartspOk is Option::None { return Res<Int> { st: resultPartspState, out: resultPartspOk }; };
         resultPartspValue = (resultPartspOk as Option::Some).value;
@@ -6708,6 +6820,7 @@ fn nodeIsVar(st: &St, id: Int) -> Bool ~ {
             AstExpression::Ascribed { e: e, ty: ty } => { out = false; },
             AstExpression::MatchExpr { subject: subject, arms: arms } => { out = false; },
             AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { out = false; },
+            AstExpression::Rebind { e: e, ty: ty, slots: slots } => { out = false; },
         };
         return out;
     };

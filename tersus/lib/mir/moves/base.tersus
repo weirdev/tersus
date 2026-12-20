@@ -1,6 +1,7 @@
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
+import data::ast::ast { AstName, AstNode, AstProof, AstProofs, AstStatement, AstValidation };
 import data::codec::codec { Token, parseInt, pushIntDigits, isLifetimeParamName };
 import data::meta::meta { LocalKind };
 import data::defs::defs { DefEntry, DefKind, LangItem, defByLangItem, defOwner, defCanonicalName, defTypeIndexMap, defBaseModelAttr, defBaseLangItem, defIsGhost };
@@ -445,7 +446,8 @@ struct MoveProgram {
     pub derefTypes: HashSet<String>,
     pub cloned: HashSet<String>,
     pub instTypeArgs: HashMap<String, List<List<Token>>>,
-    pub intTy: LocalInfo
+    pub intTy: LocalInfo,
+    pub rebindPayloadTarget: HashMap<Int, Int>
 };
 fn parseBoundedInfo(rec: &FullRecord) -> BoundedInfo ~ {
     ts = &rec.tokens;
@@ -793,6 +795,80 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
             lifetimeDecls.insert(curKey, ld);
         };
     };
+    let rebindPayloadTarget: HashMap<Int, Int> = HashMap::new();
+    for nid in 0..size(&program.arena) {
+        nd = get(&program.arena, nid);
+        if nd is AstNode::Statement && (nd as AstNode::Statement).value is AstStatement::ValidationStatement {
+            vid = ((nd as AstNode::Statement).value as AstStatement::ValidationStatement).v;
+            if vid >= 0 && vid < size(&program.arena) {
+                vn = get(&program.arena, vid);
+                if vn is AstNode::Validation && (vn as AstNode::Validation).value is AstValidation::ProofAssert {
+                    pid = ((vn as AstNode::Validation).value as AstValidation::ProofAssert).p;
+                    if pid >= 0 && pid < size(&program.arena) {
+                        pn = get(&program.arena, pid);
+                        if pn is AstNode::Proof && (pn as AstNode::Proof).value is AstProof::FApp {
+                            fapp = (pn as AstNode::Proof).value as AstProof::FApp;
+                            fid = fapp.f;
+                            if fid >= 0 && fid < size(&program.arena) {
+                                fnNd = get(&program.arena, fid);
+                                if fnNd is AstNode::Proof && (fnNd as AstNode::Proof).value is AstProof::ATerm {
+                                    nmId = ((fnNd as AstNode::Proof).value as AstProof::ATerm).n;
+                                    if nmId >= 0 && nmId < size(&program.arena) {
+                                        nmNd = get(&program.arena, nmId);
+                                        if nmNd is AstNode::Name {
+                                            nmV = (nmNd as AstNode::Name).value;
+                                            if nmV is AstName::Part {
+                                                ptText = clone((nmV as AstName::Part).text);
+                                                ptTail = (nmV as AstName::Part).tail;
+                                                tailOk = false;
+                                                if ptTail >= 0 && ptTail < size(&program.arena) {
+                                                    tNd = get(&program.arena, ptTail);
+                                                    tailOk = tNd is AstNode::Name && (tNd as AstNode::Name).value is AstName::End;
+                                                };
+                                                isExact = ptText.eqStr("$rebind_lt") && tailOk;
+                                                if isExact {
+                                                    // Extract arg 1 (dstLocal) from fapp.xs: $rebind_lt(srcLocal, dstLocal, slots...)
+                                                    xsCur = fapp.xs;
+                                                    argIdx = 0;
+                                                    dstLoc = 0 - 1;
+                                                    for steps in 0..4 {
+                                                        if xsCur >= 0 && xsCur < size(&program.arena) {
+                                                            xnd = get(&program.arena, xsCur);
+                                                            if xnd is AstNode::Proofs && (xnd as AstNode::Proofs).value is AstProofs::Cons {
+                                                                cn = (xnd as AstNode::Proofs).value as AstProofs::Cons;
+                                                                if argIdx = 1 && cn.head >= 0 && cn.head < size(&program.arena) {
+                                                                    hnd = get(&program.arena, cn.head);
+                                                                    if hnd is AstNode::Proof && (hnd as AstNode::Proof).value is AstProof::ATerm {
+                                                                        anId = ((hnd as AstNode::Proof).value as AstProof::ATerm).n;
+                                                                        if anId >= 0 && anId < size(&program.arena) {
+                                                                            anNd = get(&program.arena, anId);
+                                                                            if anNd is AstNode::Name && (anNd as AstNode::Name).value is AstName::Part {
+                                                                                dstOpt = parseInt(&((anNd as AstNode::Name).value as AstName::Part).text).out;
+                                                                                if dstOpt is Option::Some { dstLoc = (dstOpt as Option::Some).value; };
+                                                                            };
+                                                                        };
+                                                                    };
+                                                                };
+                                                                argIdx = argIdx + 1;
+                                                                xsCur = cn.tail;
+                                                            } else {
+                                                                xsCur = 0 - 1;
+                                                            };
+                                                        };
+                                                    };
+                                                    if dstLoc >= 0 { rebindPayloadTarget.insert(nid, dstLoc); };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
     return MoveProgram {
         defs: clone(program.defs),
         boundCalls: boundCalls,
@@ -819,7 +895,8 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         derefTypes: derefTypes,
         cloned: cloned,
         instTypeArgs: instTypeArgs,
-        intTy: LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: String::new(), ty: [Token { quoted: false, text: String::fromStr("int") }] }
+        intTy: LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: String::new(), ty: [Token { quoted: false, text: String::fromStr("int") }] },
+        rebindPayloadTarget: rebindPayloadTarget
     };
 };
 fn baseNameOfStr<'a>(n: Str<'a>) -> Str<'a> from n ~ {
