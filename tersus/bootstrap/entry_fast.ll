@@ -66,6 +66,7 @@ done:
 }
 
 declare i64 @tersus_rt_mark_threads_started() nounwind
+declare i64 @tersus_rt_mark_thread_exited() nounwind
 declare i64 @tersus_linux_thread_alloc_stack() nounwind
 declare i64 @tersus_linux_thread_free_stack(i64) nounwind
 declare i64 @tersus_linux_thread_join(i64) nounwind
@@ -157,11 +158,11 @@ entry:
     %use_linux = or i1 %use_linux0, %is_inproc
     br i1 %use_linux, label %do_linux, label %fail
 do_linux:
-    %dm = call i64 @tersus_rt_mark_threads_started()
     %ctrl = call i64 @tersus_linux_thread_alloc_stack()
     %ok = icmp ne i64 %ctrl, 0
     br i1 %ok, label %launch, label %fail
 launch:
+    %dm = call i64 @tersus_rt_mark_threads_started()
     %actual_fn = select i1 %is_inproc, ptr @tersus_inproc_worker_trampoline, ptr %fn
     %p = inttoptr i64 %ctrl to ptr
     %p_fn = getelementptr i64, ptr %p, i64 1
@@ -178,6 +179,7 @@ launch:
     %bad = icmp slt i64 %tid, 0
     br i1 %bad, label %clone_failed, label %done
 clone_failed:
+    %de = call i64 @tersus_rt_mark_thread_exited()
     %df = call i64 @tersus_linux_thread_free_stack(i64 %ctrl)
     ret i64 0
 done:

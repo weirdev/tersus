@@ -4,7 +4,12 @@
 // 3. Repeated short-lived thread waves verifying clean ThreadCache teardown on thread exit
 // 4. Main-thread heavy allocation after threads started (exercises TLS fast path)
 import std::sync::channel { MpmcChannel, RecvResult };
-import std::sys::alloc { isCheckedMode, rtSetAllocStats, rtAllocStatsReset, rtAllocStatsCalls, rtAllocStatsBytes, rtAllocStatsFrees };
+import std::sys::mem { rtActiveThreads };
+import std::sys::alloc {
+    isCheckedMode, rtAllocStatsEnabled, rtSetAllocStats, rtAllocStatsReset,
+    rtAllocStatsCalls, rtAllocStatsBytes, rtAllocStatsFrees,
+    rtAllocStatsLargeCalls, rtAllocStatsLargeBytes, systemTrimHeap
+};
 
 fn makePayload(seed: Int, sz: Int) -> List<Byte> ~ {
     let b: List<Byte> = [];
@@ -159,32 +164,70 @@ lr2 = lp2.join();
 lr3 = lp3.join();
 if lr0 <= 0 || lr1 <= 0 || lr2 <= 0 || lr3 <= 0 { return 10; };
 
-// 6. Per-thread TLS alloc stats: verify worker thread counts flush on exit and survive reset/read
-dSt0 = rtSetAllocStats(true);
-dSt1 = rtAllocStatsReset();
-fn runStatWorker(n: Int) -> Int ~ {
-    acc = 0;
+// 6. Active-thread count transitions (0 -> >0 -> 0 -> >0 -> 0), single-threaded trimHeap, and per-thread TLS alloc stats
+if rtActiveThreads() != 0 { return 11; };
+// Zero-allocation worker must still decrement activeThreads cleanly on exit (both checked and fast modes).
+tZero = Thread::spawn(move fn() -> Int => 42);
+if tZero.join() != 42 { return 12; };
+if rtActiveThreads() != 0 { return 13; };
+dTrim = systemTrimHeap();
+
+fn runStatsWorker(tid: Int) -> Int [{ affirm tid >= 0; affirm tid <= 255; }] [{ }] ~ {
+    let bag: List<String> = [];
+    tStr = String::fromInt(tid);
     i = 0;
-    while i < n ~ {
-        si = String::fromInt(i);
-        s = "stat-worker-".concatString(&si);
-        acc = acc + size(&s.bytes);
+    while i < 300 ~ {
+        iStr = String::fromInt(i);
+        bag.push("st-".concatString(&tStr).concatStr("-").concat(&iStr));
         i = i + 1;
     };
-    return acc;
+    // One >1 MiB allocation per worker to exercise largeCalls/largeBytes alongside per-thread TLS stats flush on exit.
+    let big: List<Byte> = List::withCapacity(1100000);
+    big.push(toByte(tid));
+    return size(&bag) + size(&big);
 };
-st0 = Thread::spawn(move fn() -> Int ~ { return runStatWorker(200); });
-st1 = Thread::spawn(move fn() -> Int ~ { return runStatWorker(200); });
-sr0 = st0.join();
-sr1 = st1.join();
-callsAfter = rtAllocStatsCalls();
-bytesAfter = rtAllocStatsBytes();
-freesAfter = rtAllocStatsFrees();
-dSt2 = rtSetAllocStats(false);
-if sr0 <= 0 || sr1 <= 0 { return 11; };
-if !isCheckedMode() && (callsAfter < 400 || bytesAfter <= 0 || freesAfter < 400) { return 12; };
-dSt3 = rtAllocStatsReset();
-if rtAllocStatsCalls() != 0 || rtAllocStatsBytes() != 0 || rtAllocStatsFrees() != 0 { return 13; };
+
+if !isCheckedMode() {
+    prevStats = rtAllocStatsEnabled();
+    dsOn = rtSetAllocStats(true);
+    dsR0 = rtAllocStatsReset();
+    if rtAllocStatsCalls() != 0 || rtAllocStatsBytes() != 0 || rtAllocStatsFrees() != 0
+        || rtAllocStatsLargeCalls() != 0 || rtAllocStatsLargeBytes() != 0 {
+        dsOff0 = rtSetAllocStats(prevStats);
+        return 14;
+    };
+    // Single-threaded post-wave allocations (activeThreads == 0) + 4-thread parallel wave (activeThreads: 0 -> 4 -> 0)
+    if runStatsWorker(9) != 301 { dsOff1 = rtSetAllocStats(prevStats); return 15; };
+    s0 = Thread::spawn(move fn() -> Int ~ => runStatsWorker(0));
+    s1 = Thread::spawn(move fn() -> Int ~ => runStatsWorker(1));
+    s2 = Thread::spawn(move fn() -> Int ~ => runStatsWorker(2));
+    s3 = Thread::spawn(move fn() -> Int ~ => runStatsWorker(3));
+    sr0 = s0.join();
+    sr1 = s1.join();
+    sr2 = s2.join();
+    sr3 = s3.join();
+    if sr0 != 301 || sr1 != 301 || sr2 != 301 || sr3 != 301 {
+        dsOff2 = rtSetAllocStats(prevStats);
+        return 16;
+    };
+    if rtActiveThreads() != 0 { dsOff3 = rtSetAllocStats(prevStats); return 17; };
+    calls = rtAllocStatsCalls();
+    bytes = rtAllocStatsBytes();
+    frees = rtAllocStatsFrees();
+    lCalls = rtAllocStatsLargeCalls();
+    lBytes = rtAllocStatsLargeBytes();
+    if calls < 1500 || frees < 1500 || bytes < 5500000 || lCalls != 5 || lBytes < 5500000 {
+        dsOff4 = rtSetAllocStats(prevStats);
+        return 18;
+    };
+    dsR1 = rtAllocStatsReset();
+    if rtAllocStatsCalls() != 0 || rtAllocStatsBytes() != 0 || rtAllocStatsFrees() != 0
+        || rtAllocStatsLargeCalls() != 0 || rtAllocStatsLargeBytes() != 0 {
+        dsOff5 = rtSetAllocStats(prevStats);
+        return 19;
+    };
+    dsRestore = rtSetAllocStats(prevStats);
+};
 
 d = "MT_ALLOC_CACHE_OK\n".print();
 return 0;

@@ -11,7 +11,7 @@
 //   - Arena: local bump allocator over raw mmap chunks (reclaims/grows last block, bulk reset & destroy).
 //   - Fixed: local bump allocator over caller-supplied fixed storage (zero syscalls, explicit tryAlloc failure).
 import std::word { toByte, toInt };
-import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, rtThreadsStarted, slotThreadsStarted, slotAllocLock, slotAllocCacheList, slotAllocStatsEnabled, slotAllocCalls, slotAllocBytes, slotFreeCalls, slotLargeAllocCalls, slotLargeAllocBytes };
+import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, rtHasActiveThreads, rtMarkThreadExited, slotAllocLock, slotAllocCacheList, slotAllocStatsEnabled, slotAllocCalls, slotAllocBytes, slotFreeCalls, slotLargeAllocCalls, slotLargeAllocBytes };
 import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, pageRemap, rtLockAcquire, rtLockRelease };
 import std::sys::console { slotStopped, rtFailOutOfMemory, rtMemoryCheckFailedCode, rtMemoryLeakFailed };
 
@@ -109,7 +109,8 @@ fn failOutOfMemory() -> Int [{ }] [{ }] ~ {
 //   +32 tlsAllocBytes (per-thread alloc-bytes counter; flushed on thread exit)
 //   +40 tlsFreeCalls  (per-thread free counter; flushed on thread exit)
 //   +64 + sizeClass * 16: { head: i64, count: i64 } for sizeClass 1..39 (bytes 80..703).
-// Fast-path alloc/free does zero atomic RMWs; refill/drain batches amortize slotAllocLock() by 4-128x.
+// Fast-path alloc/free does zero atomic RMWs; refill/drain batches amortize slotAllocLock() by 4-128x
+// and skip locking completely whenever rtHasActiveThreads() is false.
 
 fn batchForClass(c: Int) -> Int [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 4; affirm return <= 128; }] {
     if c <= 24 { return 128; };
@@ -128,7 +129,8 @@ fn allocThreadCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     cache = pageAlloc(4096);
     if cache = 0 { return 0; };
     dT = intrinsic::rawStoreInt(cache + 16, tlsSlot);
-    dl0 = rtLockAcquire(slotAllocLock());
+    threaded = rtHasActiveThreads();
+    if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
     oldHead = rtLoadWord(slotAllocCacheList());
     d0 = intrinsic::rawStoreInt(cache, 0);
     d1 = intrinsic::rawStoreInt(cache + 8, oldHead);
@@ -136,7 +138,7 @@ fn allocThreadCache(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
         d2 = intrinsic::rawStoreInt(oldHead, cache);
     };
     d3 = rtStoreWord(slotAllocCacheList(), cache);
-    du0 = rtLockRelease(slotAllocLock());
+    if threaded { du0 = rtLockRelease(slotAllocLock()); };
     d4 = intrinsic::rawStoreInt(tlsSlot, cache);
     return cache;
 };
@@ -392,23 +394,60 @@ fn slabReturnOneLocked(blk: Int, c: Int, unmapHead: Int) -> Int [{ affirm c >= 1
 fn refillThreadBin(cache: Int, sizeClass: Int, req: Int) -> Int [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
     batch = batchForClass(sizeClass);
     bin = cache + 64 + sizeClass * 16;
+    slot = classSlot(sizeClass);
+    total = 16 + classCapacity(sizeClass);
+    slabSz = slabBytesForClass(sizeClass);
     localHead = 0;
     got = 0;
-    i = 0;
+    done = false;
 
-    dl0 = rtLockAcquire(slotAllocLock());
-    while i < batch [{ affirm i >= 0; affirm i <= batch; affirm got >= 0; }] shrinks batch - i {
-        blk = slabPopOneLocked(sizeClass);
-        if blk = 0 {
-            i = batch;
-        } else {
-            dL = intrinsic::rawStoreInt(blk, localHead);
-            localHead = blk;
-            got = got + 1;
-            i = i + 1;
+    threaded = rtHasActiveThreads();
+    if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
+    while got < batch && !done [{ affirm got >= 0; affirm got <= batch; }] ~ {
+        slab = rtLoadWord(slot);
+        if slab = 0 {
+            slab = warmSlabTake(sizeClass);
+            if slab = 0 {
+                slab = slabCreateLocked(sizeClass);
+                if slab = 0 {
+                    done = true;
+                };
+            };
+        };
+        if !done && slab != 0 {
+            endAddr = slab + slabSz;
+            fHead = intrinsic::rawLoadInt(slab + 32);
+            bNext = intrinsic::rawLoadInt(slab + 40);
+            taken = 0;
+            while fHead != 0 && got < batch [{ affirm got >= 0; affirm got <= batch; affirm taken >= 0; }] ~ {
+                nxt = intrinsic::rawLoadInt(fHead);
+                dL = intrinsic::rawStoreInt(fHead, localHead);
+                localHead = fHead;
+                fHead = nxt;
+                taken = taken + 1;
+                got = got + 1;
+            };
+            while got < batch && bNext + total <= endAddr [{ affirm got >= 0; affirm got <= batch; affirm taken >= 0; }] shrinks batch - got {
+                dTag = intrinsic::rawStoreInt(bNext, slab + sizeClass);
+                blk = bNext + 16;
+                dL2 = intrinsic::rawStoreInt(blk, localHead);
+                localHead = blk;
+                bNext = bNext + total;
+                taken = taken + 1;
+                got = got + 1;
+            };
+            if taken > 0 {
+                dFH = intrinsic::rawStoreInt(slab + 32, fHead);
+                dBN = intrinsic::rawStoreInt(slab + 40, bNext);
+                live = intrinsic::rawLoadInt(slab + 48);
+                dLV = intrinsic::rawStoreInt(slab + 48, live + taken);
+            };
+            if fHead = 0 && bNext + total > endAddr {
+                dFull = slabAvailUnlink(slab, sizeClass);
+            };
         };
     };
-    du0 = rtLockRelease(slotAllocLock());
+    if threaded { du0 = rtLockRelease(slotAllocLock()); };
 
     if localHead = 0 { return 0; };
     rest = intrinsic::rawLoadInt(localHead);
@@ -442,64 +481,91 @@ fn drainThreadBin(bin: Int, sizeClass: Int) -> Int [{ affirm sizeClass >= 1; aff
     dB1 = intrinsic::rawStoreInt(bin + 8, remCnt);
 
     unmapHead = 0;
-    dl0 = rtLockAcquire(slotAllocLock());
+    threaded = rtHasActiveThreads();
+    if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
     p = head;
     while p != 0 [{ }] ~ {
         nxt = intrinsic::rawLoadInt(p);
         unmapHead = slabReturnOneLocked(p, sizeClass, unmapHead);
         p = nxt;
     };
-    du0 = rtLockRelease(slotAllocLock());
+    if threaded { du0 = rtLockRelease(slotAllocLock()); };
     return unmapSlabList(unmapHead);
 };
 
 fn allocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
-    if tlsSlot = 0 { return 0; };
-    cache = intrinsic::rawLoadInt(tlsSlot);
-    if cache = 0 { return 0; };
-    dZ = intrinsic::rawStoreInt(tlsSlot, 0);
+    if tlsSlot != 0 {
+        cache = intrinsic::rawLoadInt(tlsSlot);
+        if cache != 0 {
+            dZ = intrinsic::rawStoreInt(tlsSlot, 0);
 
-    unmapHead = 0;
-    dl0 = rtLockAcquire(slotAllocLock());
-    cCalls = intrinsic::atomicLoad64(cache + 24, 0);
-    cBytes = intrinsic::atomicLoad64(cache + 32, 0);
-    cFrees = intrinsic::atomicLoad64(cache + 40, 0);
-    if cCalls != 0 { dSc = intrinsic::atomicRmw64(rtWordAddr(slotAllocCalls()), 1, cCalls, 0); };
-    if cBytes != 0 { dSb = intrinsic::atomicRmw64(rtWordAddr(slotAllocBytes()), 1, cBytes, 0); };
-    if cFrees != 0 { dSf = intrinsic::atomicRmw64(rtWordAddr(slotFreeCalls()), 1, cFrees, 0); };
-    c = 1;
-    while c <= 39 [{ affirm c >= 1; affirm c <= 40; }] shrinks 40 - c {
-        bin = cache + 64 + c * 16;
-        p = intrinsic::rawLoadInt(bin);
-        while p != 0 [{ }] ~ {
-            nxt = intrinsic::rawLoadInt(p);
-            unmapHead = slabReturnOneLocked(p, c, unmapHead);
-            p = nxt;
+            unmapHead = 0;
+            dl0 = rtLockAcquire(slotAllocLock());
+            cCalls = intrinsic::atomicLoad64(cache + 24, 0);
+            cBytes = intrinsic::atomicLoad64(cache + 32, 0);
+            cFrees = intrinsic::atomicLoad64(cache + 40, 0);
+            if cCalls != 0 { dSc = intrinsic::atomicRmw64(rtWordAddr(slotAllocCalls()), 1, cCalls, 0); };
+            if cBytes != 0 { dSb = intrinsic::atomicRmw64(rtWordAddr(slotAllocBytes()), 1, cBytes, 0); };
+            if cFrees != 0 { dSf = intrinsic::atomicRmw64(rtWordAddr(slotFreeCalls()), 1, cFrees, 0); };
+            c = 1;
+            while c <= 39 [{ affirm c >= 1; affirm c <= 40; }] shrinks 40 - c {
+                bin = cache + 64 + c * 16;
+                p = intrinsic::rawLoadInt(bin);
+                while p != 0 [{ }] ~ {
+                    nxt = intrinsic::rawLoadInt(p);
+                    unmapHead = slabReturnOneLocked(p, c, unmapHead);
+                    p = nxt;
+                };
+                c = c + 1;
+            };
+            prevC = intrinsic::rawLoadInt(cache);
+            nextC = intrinsic::rawLoadInt(cache + 8);
+            if prevC != 0 {
+                dP = intrinsic::rawStoreInt(prevC + 8, nextC);
+            } else {
+                dH = rtStoreWord(slotAllocCacheList(), nextC);
+            };
+            if nextC != 0 {
+                dN = intrinsic::rawStoreInt(nextC, prevC);
+            };
+            du0 = rtLockRelease(slotAllocLock());
+
+            df = pageFree(cache, 4096);
+            duM = unmapSlabList(unmapHead);
         };
-        c = c + 1;
     };
-    prevC = intrinsic::rawLoadInt(cache);
-    nextC = intrinsic::rawLoadInt(cache + 8);
-    if prevC != 0 {
-        dP = intrinsic::rawStoreInt(prevC + 8, nextC);
-    } else {
-        dH = rtStoreWord(slotAllocCacheList(), nextC);
-    };
-    if nextC != 0 {
-        dN = intrinsic::rawStoreInt(nextC, prevC);
-    };
-    du0 = rtLockRelease(slotAllocLock());
-
-    df = pageFree(cache, 4096);
-    return unmapSlabList(unmapHead);
+    // Decrement active thread count AFTER flushing TLS bins/stats and releasing slotAllocLock
+    // so main thread observing activeThreads == 0 with Acquire sees all worker slab updates.
+    return rtMarkThreadExited();
 };
 
 // Unmap all globally cached warm empty slabs across classes 1..43 back to the OS.
-// Note: active threads retain their own lock-free per-thread cache bins until drained or thread exit (allocThreadExit).
+// When single-threaded (no live worker threads), also drains the main thread's TLS cache bins first.
 fn systemTrimHeap() -> Int [{ }] [{ }] ~ {
     unmapHead = 0;
-    threaded = rtLoadWord(slotThreadsStarted()) != 0;
+    threaded = rtHasActiveThreads();
     if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
+    if !threaded {
+        cache = rtLoadWord(slotAllocCacheList());
+        while cache != 0 [{ }] ~ {
+            c0 = 1;
+            while c0 <= 39 [{ affirm c0 >= 1; affirm c0 <= 40; }] shrinks 40 - c0 {
+                bin = cache + 64 + c0 * 16;
+                p = intrinsic::rawLoadInt(bin);
+                if p != 0 {
+                    dz0 = intrinsic::rawStoreInt(bin, 0);
+                    dz1 = intrinsic::rawStoreInt(bin + 8, 0);
+                    while p != 0 [{ }] ~ {
+                        nxt = intrinsic::rawLoadInt(p);
+                        unmapHead = slabReturnOneLocked(p, c0, unmapHead);
+                        p = nxt;
+                    };
+                };
+                c0 = c0 + 1;
+            };
+            cache = intrinsic::rawLoadInt(cache + 8);
+        };
+    };
     tbl = rtLoadWord(slotWarmTable());
     if tbl != 0 {
         c = 1;
@@ -529,7 +595,7 @@ fn systemTrimHeap() -> Int [{ }] [{ }] ~ {
 
 // Total OS-mapped bytes currently held in pooled System slabs (diagnostic / test helper).
 fn systemLiveSlabBytes() -> Int [{ }] [{ }] ~ {
-    threaded = rtLoadWord(slotThreadsStarted()) != 0;
+    threaded = rtHasActiveThreads();
     if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
     total = 0;
     cur = rtLoadWord(slotAllSlabs());
@@ -556,7 +622,7 @@ fn rtAllocStatsEnabled() -> Bool [{ }] [{ }] {
 };
 
 fn rtAllocStatsReset() -> Int [{ }] [{ }] ~ {
-    threaded = rtLoadWord(slotThreadsStarted()) != 0;
+    threaded = rtHasActiveThreads();
     if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
     cur = rtLoadWord(slotAllocCacheList());
     while cur != 0 [{ }] ~ {
@@ -575,7 +641,7 @@ fn rtAllocStatsReset() -> Int [{ }] [{ }] ~ {
 };
 
 fn rtAllocStatsTotal(globalAddr: Int, cacheOffset: Int) -> Int [{ }] [{ }] ~ {
-    threaded = rtLoadWord(slotThreadsStarted()) != 0;
+    threaded = rtHasActiveThreads();
     if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
     total = intrinsic::atomicLoad64(globalAddr, 1);
     cur = rtLoadWord(slotAllocCacheList());
@@ -629,8 +695,7 @@ fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
     if req <= 0 { return 0; };
     sizeClass = classForSize(req);
     if sizeClass >= 1 && sizeClass <= 43 {
-        threaded = rtLoadWord(slotThreadsStarted()) != 0;
-        if sizeClass <= 39 && tlsSlot != 0 && threaded {
+        if sizeClass <= 39 && tlsSlot != 0 {
             cache = intrinsic::rawLoadInt(tlsSlot);
             if cache = 0 {
                 cache = allocThreadCache(tlsSlot);
@@ -658,6 +723,7 @@ fn systemTryAllocTls(size: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
                 return pRef;
             };
         };
+        threaded = rtHasActiveThreads();
         if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
         blk = slabPopOneLocked(sizeClass);
         if threaded { du0 = rtLockRelease(slotAllocLock()); };
@@ -710,8 +776,7 @@ fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
         return 0;
     };
     if sizeClass >= 1 && sizeClass <= 43 {
-        threaded = rtLoadWord(slotThreadsStarted()) != 0;
-        if sizeClass <= 39 && tlsSlot != 0 && threaded {
+        if sizeClass <= 39 && tlsSlot != 0 {
             cache = intrinsic::rawLoadInt(tlsSlot);
             if cache = 0 {
                 cache = allocThreadCache(tlsSlot);
@@ -734,6 +799,7 @@ fn systemFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ {
             };
         };
         if rtLoadWord(slotAllocStatsEnabled()) != 0 { dsfG = rtRecordFreeStat(); };
+        threaded = rtHasActiveThreads();
         if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
         unmapHead = slabReturnOneLocked(addr, sizeClass, 0);
         if threaded { du0 = rtLockRelease(slotAllocLock()); };
