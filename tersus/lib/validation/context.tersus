@@ -1,4 +1,4 @@
-import validation::differences { canonicalDifferences, canonicalDifferencesIn, canonicalDistances, comparisonDifferences, constantDifferences, constantOrders, contradictoryConstants, contradictoryDifferences, differencePotential, hasDifference, isSizeTerm, refinedOrders, semanticFacts, tableDistanceAtMost, tightEdges };
+import validation::differences { canonicalDifferences, canonicalDifferencesIn, canonicalDistances, comparisonDifferences, constantDifferences, constantOrders, contradictoryConstants, contradictoryDifferences, differenceTightPotential, hasDifference, isSizeTerm, refinedOrders, semanticFacts, tableDistanceAtMost };
 import std::multimap::multimap { MultiMap };
 import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, DifferenceFact, DisequalityFact, EqualityFact, OrderFact, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, VariantFact, isBuiltinFn, sameValidatorFn };
 import validation::model { ContextAnalysis, DistanceTable, EdgeGraph, IntegerLookup, Representative, SignFacts, UnionFind, VariantObjectLookup };
@@ -140,6 +140,46 @@ fn edgeGraph(edges: &List<DifferenceFact>, index: &HashMap<Int, Int>, count: Int
     return EdgeGraph { starts: starts, targets: targets };
 };
 
+fn edgeGraphDense(eLeft: &List<Int>, eRight: &List<Int>, count: Int, reverse: Bool) -> EdgeGraph [{ affirm count >= 0; }] [{ }] {
+    nEdges = size(eLeft);
+    counts = List::withCapacity(count);
+    for k in 0..count { counts.push(0); };
+    for ei in 0..nEdges {
+        if ei < size(eRight) {
+            from = if reverse { get(eRight, ei) } else { get(eLeft, ei) };
+            if from >= 0 && from < size(counts) { prevC = get(counts, from); counts.set(from, prevC + 1); };
+        };
+    };
+    starts = List::withCapacity(count + 1);
+    fill = List::withCapacity(count);
+    offset = 0;
+    for k in 0..count [{ affirm offset >= 0; }] {
+        starts.push(offset);
+        fill.push(offset);
+        if k < size(counts) {
+            ck = get(counts, k);
+            if ck > 0 { offset = offset + ck; };
+        };
+    };
+    starts.push(offset);
+    targets = List::withCapacity(offset);
+    for k in 0..offset { targets.push(-1); };
+    for ei in 0..nEdges {
+        if ei < size(eRight) {
+            from = if reverse { get(eRight, ei) } else { get(eLeft, ei) };
+            to = if reverse { get(eLeft, ei) } else { get(eRight, ei) };
+            if from >= 0 && from < size(fill) {
+                place = get(fill, from);
+                if place >= 0 && place < size(targets) {
+                    targets.set(place, to);
+                    fill.set(from, place + 1);
+                };
+            };
+        };
+    };
+    return EdgeGraph { starts: starts, targets: targets };
+};
+
 // (the node indexes in the order a depth-first walk from each of them in turn
 // finishes them)
 fn finishOrder(graph: &EdgeGraph, count: Int, steps: Int) -> List<Int> [{ affirm count >= 0; affirm steps >= 0; }] [{ }] {
@@ -151,8 +191,9 @@ fn finishOrder(graph: &EdgeGraph, count: Int, steps: Int) -> List<Int> [{ affirm
             visited.set(start, true);
             stack = [start];
             next = [intAt(graph.starts, start, 0)];
-            for step in 0..steps {
-                if size(stack) > 0 && size(next) = size(stack) {
+            step = 0;
+            while size(stack) > 0 && step < steps [{ affirm step >= 0; affirm step <= steps; }] shrinks steps - step {
+                if size(next) = size(stack) {
                     top = last(stack);
                     i = last(next);
                     if i < intAt(graph.starts, top + 1, 0) {
@@ -170,11 +211,50 @@ fn finishOrder(graph: &EdgeGraph, count: Int, steps: Int) -> List<Int> [{ affirm
                         stack.pop();
                         next.pop();
                     };
+                } else {
+                    stack.pop();
                 };
+                step = step + 1;
             };
         };
     };
     return order;
+};
+
+fn edgeComponentsDense(eLeft: &List<Int>, eRight: &List<Int>, count: Int) -> List<Int> [{ affirm count >= 0; }] [{ }] {
+    steps = 2 * size(eLeft) + 2 * count + 2;
+    order = finishOrder(edgeGraphDense(eLeft, eRight, count, false), count, steps);
+    reversed = edgeGraphDense(eLeft, eRight, count, true);
+    component = List::withCapacity(count);
+    for k in 0..count { component.push(-1); };
+    for back in 0..size(order) {
+        start = intAt(order, size(order) - 1 - back, -1);
+        if start >= 0 && start < size(component) {
+            if get(component, start) < 0 {
+                component.set(start, start);
+                stack = [start];
+                step = 0;
+                while size(stack) > 0 && step < steps [{ affirm step >= 0; affirm step <= steps; }] shrinks steps - step {
+                    top = last(stack);
+                    stack.pop();
+                    lo = intAt(reversed.starts, top, 0);
+                    hi = intAt(reversed.starts, top + 1, 0);
+                    if hi < lo { hi = lo; };
+                    for i in lo..hi {
+                        to = intAt(reversed.targets, i, -1);
+                        if to >= 0 && to < size(component) {
+                            if get(component, to) < 0 {
+                                component.set(to, start);
+                                stack.push(to);
+                            };
+                        };
+                    };
+                    step = step + 1;
+                };
+            };
+        };
+    };
+    return component;
 };
 
 // The strongly connected components of the difference edges, by Kosaraju's
@@ -196,23 +276,23 @@ fn edgeComponents(edges: &List<DifferenceFact>) -> HashMap<Int, Int> {
             if get(component, start) < 0 {
                 component.set(start, start);
                 stack = [start];
-                for step in 0..steps {
-                    if size(stack) > 0 {
-                        top = last(stack);
-                        stack.pop();
-                        lo = intAt(reversed.starts, top, 0);
-                        hi = intAt(reversed.starts, top + 1, 0);
-                        if hi < lo { hi = lo; };
-                        for i in lo..hi {
-                            to = intAt(reversed.targets, i, -1);
-                            if to >= 0 && to < size(component) {
-                                if get(component, to) < 0 {
-                                    component.set(to, start);
-                                    stack.push(to);
-                                };
+                step = 0;
+                while size(stack) > 0 && step < steps [{ affirm step >= 0; affirm step <= steps; }] shrinks steps - step {
+                    top = last(stack);
+                    stack.pop();
+                    lo = intAt(reversed.starts, top, 0);
+                    hi = intAt(reversed.starts, top + 1, 0);
+                    if hi < lo { hi = lo; };
+                    for i in lo..hi {
+                        to = intAt(reversed.targets, i, -1);
+                        if to >= 0 && to < size(component) {
+                            if get(component, to) < 0 {
+                                component.set(to, start);
+                                stack.push(to);
                             };
                         };
                     };
+                    step = step + 1;
                 };
             };
         };
@@ -225,26 +305,46 @@ fn edgeComponents(edges: &List<DifferenceFact>) -> HashMap<Int, Int> {
     return result;
 };
 
+fn potHash(pot: &List<ValInt>, idx: Int) -> Int {
+    if idx >= 0 && idx < size(pot) { return viHashKey(get(pot, idx)); };
+    z = viZero();
+    return viHashKey(&z);
+};
+
+fn potEq(pot: &List<ValInt>, a: Int, b: Int) -> Bool {
+    if a >= 0 && a < size(pot) {
+        if b >= 0 && b < size(pot) { return viEq(get(pot, a), get(pot, b)); };
+        z = viZero();
+        return viEq(get(pot, a), &z);
+    };
+    if b >= 0 && b < size(pot) {
+        z = viZero();
+        return viEq(&z, get(pot, b));
+    };
+    return true;
+};
+
 fn boundEqualitiesWithValid(equalities: &List<EqualityFact>, classes: &HashMap<Int, Int>, differences: &List<DifferenceFact>, nodes: &List<Int>) -> (List<EqualityFact>, Bool) {
     if size(differences) = 0 { return (clone(equalities), true); };
     edges = canonicalDifferencesIn(classes, differences);
-    potential = differencePotential(edges);
-    if potential.valid = false { return (clone(equalities), false); };
+    tp = differenceTightPotential(edges);
+    if tp.valid = false { return (clone(equalities), false); };
+    // A tight graph with fewer than 2 edges has no strongly connected component of size >= 2.
+    if size(tp.tLeft) < 2 { return (clone(equalities), true); };
     // (a tight path from a to b weighs p(b) - p(a), and every other path
     // more: the classes of one tight component with one potential are at
     // distance 0 from each other both ways, and so are one class)
-    component = edgeComponents(tightEdges(edges, potential.potential));
+    nNodes = size(tp.pot);
+    compDense = edgeComponentsDense(&tp.tLeft, &tp.tRight, nNodes);
     known = clone(equalities);
     let first: MultiMap<Int, Int> = MultiMap::withCapacity(size(nodes));
     joined = HashSet::withCapacity(size(nodes));
-    zero = viZero();
     for nodePosition in 0..size(nodes) {
         r = canonicalIn(classes, get(nodes, nodePosition));
-        ci = component.lookupIndex(&r);
-        if ci >= 0 && joined.insert(r) {
-            compR = *component.valueRefAt(ci);
-            pr = potential.potential.lookupRefOr(&r, &zero);
-            key = pairKey(compR, viHashKey(pr));
+        ri = tp.nodeIdx.lookup(r, -1);
+        if ri >= 0 && ri < size(compDense) && joined.insert(r) {
+            compR = get(compDense, ri);
+            key = pairKey(compR, potHash(&tp.pot, ri));
             matched = false;
             cur = first.headIndex(&key);
             limit = first.totalValues();
@@ -254,9 +354,12 @@ fn boundEqualitiesWithValid(equalities: &List<EqualityFact>, classes: &HashMap<I
                 affirm steps >= 0; affirm steps <= limit;
             }] shrinks limit - steps {
                 other = *first.valueRefAt(cur);
-                if component.lookup(other, other) = compR && viEq(potential.potential.lookupRefOr(&other, &zero), pr) {
-                    known.push(EqualityFact { left: other, right: r });
-                    matched = true;
+                oi = tp.nodeIdx.lookup(other, -1);
+                if oi >= 0 && oi < size(compDense) && get(compDense, oi) = compR {
+                    if potEq(&tp.pot, oi, ri) {
+                        known.push(EqualityFact { left: other, right: r });
+                        matched = true;
+                    };
                 };
                 if cur < nextLen { cur = first.nextIndex(cur); } else { cur = -1; };
                 steps = steps + 1;

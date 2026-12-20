@@ -1028,8 +1028,8 @@ fn findPeekBoxBlocks(p: &Program, ix: &OwnIndex, cx: &Context) -> BoxCandPlan ~ 
                     };
                     blNotConsumable = boolAt(&cx.info.isBorrowed, bl) || boolAt(&cx.isProjected, bl) || blLiveOut;
                     if bl >= 0 && blNotConsumable && boxUnboxDestOk(p, ix, cx, &noSrc, dest, bl) {
-                        bTy = getLocal(&cx.function, bl).ty;
-                        if bTy is Type::TNamed { okHere = true; };
+                        blPos = intAtDef(&cx.info.pos, bl, 0 - 1);
+                        if blPos >= 0 && blPos < size(&cx.function.locals) && get(&cx.function.locals, blPos).ty is Type::TNamed { okHere = true; };
                     };
                 };
                 if okHere {
@@ -1435,8 +1435,9 @@ fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sou
         found = [];
         foundRef = [];
         for a in sources { if a.local = l && a.source >= 0 { found.push(a.source); }; };
-        lty = getLocal(f, l).ty;
-        lKind = getLocal(f, l).kind;
+        lPos = intAtDef(&info.pos, l, 0 - 1);
+        lIsAddr = lPos >= 0 && lPos < size(&f.locals) && get(&f.locals, lPos).ty is Type::TAddr;
+        lKind = if lPos >= 0 && lPos < size(&f.locals) { get(&f.locals, lPos).kind } else { LocalKind::Temp };
         lIsActualRef = boolAt(&info.isRef, l);
         lIsRef = lIsActualRef || (followRefs && boolAt(&info.isRefType, l));
         for b in &f.blocks {
@@ -1459,7 +1460,7 @@ fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sou
                             r = operandLocal((rv as Rvalue::Use).o); if r >= 0 { found.push(r); };
                         };
                     };
-                    if lty is Type::TAddr {
+                    if lIsAddr {
                         if rv is Rvalue::ReadField { r = operandLocal((rv as Rvalue::ReadField).o); if r >= 0 { found.push(r); }; };
                         if rv is Rvalue::Use { r = operandLocal((rv as Rvalue::Use).o); if r >= 0 { found.push(r); }; };
                         if rv is Rvalue::ListOp {
@@ -1543,12 +1544,13 @@ fn viewDependents(p: &Program, ix: &OwnIndex, cx: &Context, root: Int) -> List<I
                     a = st as Statement::Assign;
                     d = a.local;
                     if d >= 0 && !intSetHas(&deps, d) {
-                        dTy = getLocal(&cx.function, d).ty;
-                        allowAddr = !(dTy is Type::TAddr) || boolAt(&addrViews, d);
+                        dPos = intAtDef(&cx.info.pos, d, 0 - 1);
+                        dIsAddr = dPos >= 0 && dPos < size(&cx.function.locals) && get(&cx.function.locals, dPos).ty is Type::TAddr;
+                        allowAddr = !dIsAddr || boolAt(&addrViews, d);
                         if allowAddr {
                             hit = false;
                             if a.rv is Rvalue::Borrow && intSetHas(&deps, (a.rv as Rvalue::Borrow).root) { hit = true; };
-                            if !hit && isProjection(&a.rv) && intSetHas(&deps, projectionSource(&a.rv)) && (boolAt(&cx.info.needsDrop, d) || boolAt(&cx.info.isInteriorMut, d) || boolAt(&cx.info.isRefType, d) || (dTy is Type::TAddr && boolAt(&addrViews, d))) { hit = true; };
+                            if !hit && isProjection(&a.rv) && intSetHas(&deps, projectionSource(&a.rv)) && (boolAt(&cx.info.needsDrop, d) || boolAt(&cx.info.isInteriorMut, d) || boolAt(&cx.info.isRefType, d) || (dIsAddr && boolAt(&addrViews, d))) { hit = true; };
                             if !hit && boolAt(&cx.info.isRefType, d) {
                                 for ro in roles(&a.rv) {
                                     rl = operandLocal(&ro.operand);
@@ -1601,11 +1603,12 @@ fn selfDerivedViews(p: &Program, ix: &OwnIndex, cx: &Context, viewLocal: Int) ->
                     a = st as Statement::Assign;
                     d = a.local;
                     if d >= 0 && !intSetHas(&selfViews, d) && intAtDef(&cx.defCounts, d, 0) = 1 && !intSetHas(&cx.function.params, d) && !boolAt(&cx.isMutated, d) && !boolAt(&cx.isBorrowRoot, d) && blReadOnlyExceptBoxUnbox(p, ix, cx, d, viewLocal) {
-                        dTy = getLocal(&cx.function, d).ty;
+                        dPos = intAtDef(&cx.info.pos, d, 0 - 1);
+                        dRefOrAddr = dPos >= 0 && dPos < size(&cx.function.locals) && (get(&cx.function.locals, dPos).ty is Type::TRef || get(&cx.function.locals, dPos).ty is Type::TAddr);
                         hit = false;
                         if a.rv is Rvalue::Borrow && !(a.rv as Rvalue::Borrow).mutable && intSetHas(&selfViews, (a.rv as Rvalue::Borrow).root) { hit = true; };
                         if !hit && isProjection(&a.rv) && intSetHas(&selfViews, projectionSource(&a.rv)) { hit = true; };
-                        if !hit && (dTy is Type::TRef || dTy is Type::TAddr) && a.rv is Rvalue::Use && intSetHas(&selfViews, operandLocal((a.rv as Rvalue::Use).o)) { hit = true; };
+                        if !hit && dRefOrAddr && a.rv is Rvalue::Use && intSetHas(&selfViews, operandLocal((a.rv as Rvalue::Use).o)) { hit = true; };
                         if hit { selfViews = intSetAdd(&selfViews, d); changed = true; };
                     };
                 };
@@ -1613,7 +1616,9 @@ fn selfDerivedViews(p: &Program, ix: &OwnIndex, cx: &Context, viewLocal: Int) ->
             if b.term is Terminator::Call {
                 c = b.term as Terminator::Call;
                 d = c.dest;
-                if d >= 0 && !intSetHas(&selfViews, d) && intAtDef(&cx.defCounts, d, 0) = 1 && !intSetHas(&cx.function.params, d) && !boolAt(&cx.isMutated, d) && !boolAt(&cx.isBorrowRoot, d) && blReadOnlyExceptBoxUnbox(p, ix, cx, d, viewLocal) && (getLocal(&cx.function, d).ty is Type::TRef || isBoxUnboxCallee(p, ix, &c.callee)) {
+                dPos = intAtDef(&cx.info.pos, d, 0 - 1);
+                dIsRef = dPos >= 0 && dPos < size(&cx.function.locals) && get(&cx.function.locals, dPos).ty is Type::TRef;
+                if d >= 0 && !intSetHas(&selfViews, d) && intAtDef(&cx.defCounts, d, 0) = 1 && !intSetHas(&cx.function.params, d) && !boolAt(&cx.isMutated, d) && !boolAt(&cx.isBorrowRoot, d) && blReadOnlyExceptBoxUnbox(p, ix, cx, d, viewLocal) && (dIsRef || isBoxUnboxCallee(p, ix, &c.callee)) {
                     if size(&c.args) > 0 && intSetHas(&selfViews, operandLocal(get(&c.args, 0))) {
                         selfViews = intSetAdd(&selfViews, d); changed = true;
                     };
@@ -1635,8 +1640,9 @@ fn anyDepUsed(st: &Statement, deps: &List<Int>) -> Bool ~ {
 };
 
 fn isNonOwningViewLocal(cx: &Context, l: Int) -> Bool ~ {
-    ty = getLocal(&cx.function, l).ty;
-    return ty is Type::TRef || ty is Type::TAddr || (intSetHas(&cx.function.borrowed, l) && !intSetHas(&cx.function.mutBorrowed, l)) || boolAt(&cx.allViewPeeks, l) || boolAt(&cx.peekScrutinees, l);
+    lPos = intAtDef(&cx.info.pos, l, 0 - 1);
+    isRefOrAddr = lPos >= 0 && lPos < size(&cx.function.locals) && (get(&cx.function.locals, lPos).ty is Type::TRef || get(&cx.function.locals, lPos).ty is Type::TAddr);
+    return isRefOrAddr || (intSetHas(&cx.function.borrowed, l) && !intSetHas(&cx.function.mutBorrowed, l)) || boolAt(&cx.allViewPeeks, l) || boolAt(&cx.peekScrutinees, l);
 };
 
 fn isViewBlockUndisturbed(

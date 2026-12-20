@@ -394,7 +394,8 @@ fn loanTerminator(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &L
 
 // Both are sorted by local, so they are merged in one walk; a loan on one side only is joined with no loan
 fn joinLoans(a: &List<Loan>, b: &List<Loan>) -> List<Loan> ~ {
-    out = []; i = 0; j = 0;
+    if size(a) = 0 && size(b) = 0 { return []; };
+    out = List::withCapacity(size(a) + size(b)); i = 0; j = 0;
     while i + j < size(a) + size(b) [{ affirm i >= 0; affirm j >= 0; affirm i <= size(a); affirm j <= size(b); }] ~ {
         if j >= size(b) { out.push(loneLoan(get(a, i))); i = i + 1; }
         else { if i < size(a) && get(a, i).local < get(b, j).local { out.push(loneLoan(get(a, i))); i = i + 1; }
@@ -474,6 +475,17 @@ fn loanEntriesFast(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &
     return loanEntriesWith(p, ix, locals, info, borrowed, mutBorrowed, blocks, &emptySkip, &emptyBools, &addrViews);
 };
 
+fn stmtSkipsLoan(info: &LocalInfo, loans: &List<Loan>, st: &Statement, addrViews: &List<Bool>) -> Bool ~ {
+    d = 0 - 1;
+    if st is Statement::Assign { d = (st as Statement::Assign).local; }
+    else if st is Statement::Peek { d = (st as Statement::Peek).local; }
+    else if st is Statement::AssignRef { return false; }
+    else { return true; };
+    if d < 0 { return true; };
+    if boolAt(&info.isRefType, d) || boolAt(&info.needsDrop, d) || boolAt(&info.isInteriorMut, d) || boolAt(addrViews, d) { return false; };
+    return loanFindPos(loans, d) < 0;
+};
+
 fn loanEntriesWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, borrowed: &List<Int>, mutBorrowed: &List<Int>, blocks: &List<MirBlock>, skipView: &List<List<Bool>>, viewUses: &List<Bool>, addrViews: &List<Bool>) -> List<LoanSlot> ~ {
     initial = [];
     for l in borrowed { initial = loanPut(initial, Loan { local: l, refs: singleton(whole(l)), view: [], isView: false }); };
@@ -496,12 +508,15 @@ fn loanEntriesWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &
                 loans = clone((*(&get(known, bid))).loans);
                 hasSkip = bi < size(skipView);
                 for si in 0..size(b.stmts) {
-                    sv = false;
-                    if hasSkip {
-                        row = &get(*skipView, bi);
-                        if si < size(*row) { sv = get(*row, si); };
+                    st = &get(b.stmts, si);
+                    if !stmtSkipsLoan(info, &loans, st, addrViews) {
+                        sv = false;
+                        if hasSkip {
+                            row = &get(*skipView, bi);
+                            if si < size(*row) { sv = get(*row, si); };
+                        };
+                        loans = loanStatementWith(p, ix, locals, info, loans, st, sv, viewUses, addrViews);
                     };
-                    loans = loanStatementWith(p, ix, locals, info, loans, &get(b.stmts, si), sv, viewUses, addrViews);
                 };
                 loans = loanTerminator(p, ix, locals, info, loans, &b.term);
                 oldOut = &get(outLoans, bid);
@@ -518,22 +533,40 @@ fn loanEntriesWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &
         if anyJoin {
             for v in 0..span [{ affirm size(known) = span; affirm size(outLoans) = span; affirm size(nextChanged) = span; affirm size(needJoin) = span; affirm size(preds) = span; }] {
                 if get(&needJoin, v) {
-                    acc = LoanSlot { present: false, loans: [] };
+                    firstPid = 0 - 1;
+                    nPresent = 0;
                     for pid in &get(preds, v) {
                         if pid >= 0 && pid < span && (*(&get(outLoans, pid))).present {
-                            pLoans = &(*(&get(outLoans, pid))).loans;
-                            if !acc.present { acc = LoanSlot { present: true, loans: clone(*pLoans) }; }
-                            else { acc = LoanSlot { present: true, loans: joinLoans(&acc.loans, pLoans) }; };
+                            if nPresent = 0 { firstPid = pid; };
+                            nPresent = nPresent + 1;
                         };
                     };
-                    if v = 0 {
-                        if !acc.present { acc = LoanSlot { present: true, loans: clone(initial) }; }
-                        else { acc = LoanSlot { present: true, loans: joinLoans(&acc.loans, &initial) }; };
-                    };
-                    if acc != *(&get(known, v)) {
-                        known.set(v, acc);
-                        nextChanged.set(v, true);
-                        anyChanged = true;
+                    if nPresent = 1 && v != 0 && firstPid >= 0 && firstPid < span {
+                        pLoans = &(*(&get(outLoans, firstPid))).loans;
+                        kv = &get(known, v);
+                        if !(*kv).present || (*kv).loans != *pLoans {
+                            known.set(v, LoanSlot { present: true, loans: clone(*pLoans) });
+                            nextChanged.set(v, true);
+                            anyChanged = true;
+                        };
+                    } else {
+                        acc = LoanSlot { present: false, loans: [] };
+                        for pid in &get(preds, v) {
+                            if pid >= 0 && pid < span && (*(&get(outLoans, pid))).present {
+                                pLoans = &(*(&get(outLoans, pid))).loans;
+                                if !acc.present { acc = LoanSlot { present: true, loans: clone(*pLoans) }; }
+                                else { acc = LoanSlot { present: true, loans: joinLoans(&acc.loans, pLoans) }; };
+                            };
+                        };
+                        if v = 0 {
+                            if !acc.present { acc = LoanSlot { present: true, loans: clone(initial) }; }
+                            else { acc = LoanSlot { present: true, loans: joinLoans(&acc.loans, &initial) }; };
+                        };
+                        if acc != *(&get(known, v)) {
+                            known.set(v, acc);
+                            nextChanged.set(v, true);
+                            anyChanged = true;
+                        };
                     };
                 };
             };
@@ -625,25 +658,45 @@ fn blockLoansFull(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &L
         ent = &get(*entries, b.id);
         if (*ent).present { loans = clone((*ent).loans); };
     };
-    states = [];
-    for si in 0..size(b.stmts) {
-        states.push(clone(loans));
-        sv = si < size(skipRow) && get(skipRow, si);
-        loans = loanStatementWith(p, ix, locals, info, loans, get(&b.stmts, si), sv, viewUses, addrViews);
+    nStmts = size(b.stmts);
+    uniqueStates = [];
+    stateIdx = List::withCapacity(nStmts);
+    if nStmts > 0 {
+        uniqueStates.push(clone(loans));
+        curIdx = 0;
+        for si in 0..nStmts {
+            stateIdx.push(curIdx);
+            st = get(&b.stmts, si);
+            if !stmtSkipsLoan(info, &loans, st, addrViews) {
+                sv = si < size(skipRow) && get(skipRow, si);
+                loans = loanStatementWith(p, ix, locals, info, loans, st, sv, viewUses, addrViews);
+                if si + 1 < nStmts && curIdx >= 0 && curIdx < size(&uniqueStates) && loans != *(&get(uniqueStates, curIdx)) {
+                    uniqueStates.push(clone(loans));
+                    curIdx = size(&uniqueStates) - 1;
+                };
+            };
+        };
     };
-    afterTerm = loanTerminator(p, ix, locals, info, clone(loans), &b.term);
-    return BlockLoans { states: states, last: loans, afterTerm: afterTerm };
+    if b.term is Terminator::Call {
+        afterTerm = loanTerminator(p, ix, locals, info, clone(loans), &b.term);
+        return BlockLoans { uniqueStates: uniqueStates, stateIdx: stateIdx, last: loans, afterTerm: afterTerm, afterTermSame: false };
+    };
+    return BlockLoans { uniqueStates: uniqueStates, stateIdx: stateIdx, last: loans, afterTerm: [], afterTermSame: true };
 };
 fn blockLiveness(names: &List<FieldName>, fieldHoldsRef: &List<Bool>, info: &LocalInfo, bl: &BlockLoans, b: &MirBlock, out: &List<Key>, withAfters: Bool) -> BlockLives ~ {
-    live = withLoanRootsVal(&bl.last, fieldHoldsRef, keySetUnionLeft(termUses(&b.term), forgetLocalVal(withLoanRootsVal(&bl.afterTerm, fieldHoldsRef, clone(out)), termDef(&b.term))));
+    afterTermLoans = if bl.afterTermSame { &bl.last } else { &bl.afterTerm };
+    live = withLoanRootsVal(&bl.last, fieldHoldsRef, keySetUnionLeft(termUses(&b.term), forgetLocalVal(withLoanRootsVal(afterTermLoans, fieldHoldsRef, clone(out)), termDef(&b.term))));
     backwards = [];
     i = size(b.stmts);
     while i > 0 [{ affirm i >= 0; affirm i <= size(b.stmts); }] ~ {
         i = i - 1;
         if withAfters { backwards.push(clone(live)); };
-        if i < size(bl.states) {
-            st = &get(b.stmts, i);
-            live = withLoanRootsVal(&get(bl.states, i), fieldHoldsRef, keySetUnionLeft(stmtUses(names, info, st), forgetLocalVal(live, stmtDef(st))));
+        if i < size(&bl.stateIdx) {
+            uidx = get(&bl.stateIdx, i);
+            if uidx >= 0 && uidx < size(&bl.uniqueStates) {
+                st = &get(b.stmts, i);
+                live = withLoanRootsVal(&get(bl.uniqueStates, uidx), fieldHoldsRef, keySetUnionLeft(stmtUses(names, info, st), forgetLocalVal(live, stmtDef(st))));
+            };
         };
     };
     afters = [];
@@ -680,7 +733,7 @@ fn loanStatesFull(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sk
     entries = loanEntriesWith(p, ix, &f.locals, info, &f.borrowed, &f.mutBorrowed, &f.blocks, skipView, viewUses, &addrViews);
     span = size(entries);
     loans = [];
-    for i in 0..span { loans.push(BlockLoans { states: [], last: [], afterTerm: [] }); };
+    for i in 0..span { loans.push(BlockLoans { uniqueStates: [], stateIdx: [], last: [], afterTerm: [], afterTermSame: true }); };
     emptyRow = [];
     for bi in 0..size(f.blocks) {
         b = get(&f.blocks, bi);
@@ -758,7 +811,10 @@ fn liveness(f: &Function, names: &List<FieldName>, fieldHoldsRef: &List<Bool>, i
 fn reaches(loans: &List<BlockLoans>, info: &LocalInfo, block: Int, index: Int, local: Int, source: Int, through: Bool) -> Bool ~ {
     if block < 0 || block >= size(loans) { return false; };
     bl = &get(*loans, block);
-    if index >= 0 && index < size(&(*bl).states) { return reachesIn(&get((*bl).states, index), info, local, source, through); };
+    if index >= 0 && index < size(&(*bl).stateIdx) {
+        uidx = get(&(*bl).stateIdx, index);
+        if uidx >= 0 && uidx < size(&(*bl).uniqueStates) { return reachesIn(&get((*bl).uniqueStates, uidx), info, local, source, through); };
+    };
     return reachesIn(&(*bl).last, info, local, source, through);
 };
 fn reachesIn(loans: &List<Loan>, info: &LocalInfo, local: Int, source: Int, through: Bool) -> Bool ~ {

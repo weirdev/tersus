@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::core::storage { listPopValue };
 import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnMeta };
 import data::defs::defs { DefEntry, defFnIndexMap, defKindFromFnKind, registerMonoFnDef };
@@ -401,19 +402,19 @@ fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
     let liftedVars: HashMap<String, List<String>> = HashMap::new();
     let liftedKinds: HashMap<String, List<String>> = HashMap::new();
     let liftedSizes: HashMap<String, Int> = HashMap::new();
-    fns1 = [];
-    for f in &program.functions {
-        if size(monoSection(&f.header, "typeparams")) = 0 {
+    for fi in 0..size(&program.functions) {
+        f = &get(program.functions, fi);
+        if size(monoSection(&(*f).header, "typeparams")) = 0 {
             fvs = [];
             fks = [];
-            for d in &f.locals {
+            for d in &(*f).locals {
                 ts = &d.tokens;
                 i = 0;
                 while i + 2 < size(ts) [{ affirm i >= 0; }] shrinks size(ts) - i {
                     if full::tokens::wordIs(ts, i, "rlocal") {
                         rid = full::tokens::textAt(ts, i + 1);
                         vn = full::tokens::textAt(ts, i + 2);
-                        if size(monoLocalKindByName(&f.locals, &vn).bytes) = 0 && !monoHasStrInList(&fvs, &vn) {
+                        if size(monoLocalKindByName(&(*f).locals, &vn).bytes) = 0 && !monoHasStrInList(&fvs, &vn) {
                             kIdx = rlocalKinds.lookupIndex(&rid);
                             if kIdx < 0 { kIdx = rlocalKinds.lookupIndex(&vn); };
                             if kIdx >= 0 {
@@ -428,46 +429,69 @@ fn monoLiftFreeRegions(program: FullProgram) -> FullProgram ~ {
                 };
             };
             if size(&fvs) > 0 {
-                fnName = full::tokens::textAt(&f.header, 1);
-                nextLid = monoNextLocalId(&f.locals);
-                newLocals = clone(f.locals);
-                extraParams = [];
-                for fi in 0..size(&fvs) {
-                    if fi < size(&fks) {
-                        vn = get(&fvs, fi);
-                        kn = get(&fks, fi);
+                fnName = full::tokens::textAt(&(*f).header, 1);
+                ns = 0;
+                for sn in monoSection(&(*f).header, "sizeparams") {
+                    if !isRegionParamName(&sn) && !isLifetimeParamName(&sn) { ns = ns + 1; };
+                };
+                liftedVars.insert(clone(fnName), fvs);
+                liftedKinds.insert(clone(fnName), fks);
+                liftedSizes.insert(fnName, ns);
+            };
+        };
+    };
+    if liftedVars.size() = 0 { return program; };
+    entryMeta = clone(program.entry.meta);
+    origEntry = mem::replace(&mut program.entry, FullFunction {
+        defId: 0 - 1, header: [], meta: entryMeta, spec: [], env: [], locals: [], loops: [], blocks: []
+    });
+    entry2 = monoRewriteLiftedCallsInFn(origEntry, &liftedVars, &liftedKinds, &liftedSizes);
+    origFns = mem::replace(&mut program.functions, []);
+    revFns = List::withCapacity(size(&origFns));
+    while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
+        (origFns2, f) = listPopValue(origFns);
+        origFns = origFns2;
+        fnName = full::tokens::textAt(&f.header, 1);
+        vIdx = liftedVars.lookupIndex(&fnName);
+        if vIdx >= 0 && size(monoSection(&f.header, "typeparams")) = 0 {
+            fvsRef = liftedVars.valueRefAt(vIdx);
+            kIdx = liftedKinds.lookupIndex(&fnName);
+            ns = liftedSizes.lookup(&fnName, 0);
+            nextLid = monoNextLocalId(&f.locals);
+            extraParams = [];
+            if kIdx >= 0 {
+                fksRef = liftedKinds.valueRefAt(kIdx);
+                for li in 0..size(*fvsRef) {
+                    if li < size(*fvsRef) && li < size(*fksRef) {
+                        vn = get(*fvsRef, li);
+                        kn = get(*fksRef, li);
                         hidStr = String::fromInt(nextLid);
                         nextLid = nextLid + 1;
                         extraParams.push(clone(hidStr));
                         ltoks = [full::tokens::word(String::fromStr("local")), full::tokens::word(clone(hidStr)), full::tokens::word(String::fromStr("user")), full::tokens::word(String::fromStr("some")), full::tokens::name(clone(vn)), full::tokens::word(String::fromStr("named")), full::tokens::name(clone(kn)), full::tokens::word(String::fromStr("0"))];
-                        newLocals.push(FullRecord { name: hidStr, defId: 0 - 1, tokens: ltoks });
+                        f.locals.push(FullRecord { name: hidStr, defId: 0 - 1, tokens: ltoks });
                     };
                 };
-                ns = 0;
-                for sn in monoSection(&f.header, "sizeparams") {
-                    if !isRegionParamName(&sn) && !isLifetimeParamName(&sn) { ns = ns + 1; };
-                };
-                newHeader = monoAppendHeaderParams(&f.header, &extraParams, ns);
-                liftedVars.insert(clone(fnName), fvs);
-                liftedKinds.insert(clone(fnName), fks);
-                liftedSizes.insert(fnName, ns);
-                fns1.push(FullFunction { header: newHeader, locals: newLocals, ..clone(f) });
-            } else {
-                fns1.push(clone(f));
             };
-        } else {
-            fns1.push(clone(f));
+            newHeader = monoAppendHeaderParams(&f.header, &extraParams, ns);
+            f.header = newHeader;
         };
+        revFns.push(monoRewriteLiftedCallsInFn(f, &liftedVars, &liftedKinds, &liftedSizes));
     };
-    if liftedVars.size() = 0 { return program; };
-    entry2 = monoRewriteLiftedCallsInFn(program.entry, &liftedVars, &liftedKinds, &liftedSizes);
-    fns2 = [];
-    for f in fns1 {
-        fns2.push(monoRewriteLiftedCallsInFn(clone(f), &liftedVars, &liftedKinds, &liftedSizes));
+    fns2 = List::withCapacity(size(&revFns));
+    while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
+        (revFns2, rf) = listPopValue(revFns);
+        revFns = revFns2;
+        fns2.push(rf);
     };
-    return FullProgram { entry: entry2, functions: fns2, ..program };
+    program.entry = entry2;
+    program.functions = fns2;
+    return program;
 };
 fn monoQuotedHasLifetime(s: &String) -> Bool ~ {
+    hasQuote = false;
+    for b in &s.bytes { if toInt(b) = 39 { hasQuote = true; }; };
+    if !hasQuote { return false; };
     return s.contains("<'") && (s.contains("'_") || s.contains("'static") || s.contains("'a") || s.contains("'b") || s.contains("'c") || s.contains("'d") || s.contains("'e") || s.contains("'l") || s.contains("'s"));
 };
 fn monoTokensHaveLifetime(ts: &List<Token>) -> Bool ~ {
@@ -534,36 +558,88 @@ fn monoStripTypesLifetimes(types: List<FullRecord>) -> List<FullRecord> ~ {
 fn monoStripProgramLifetimes(p: FullProgram) -> FullProgram ~ {
     anyLt = monoFnHasLifetime(&p.entry);
     if !anyLt {
-        for f in &p.functions { if monoFnHasLifetime(f) { anyLt = true; }; };
+        for fi in 0..size(&p.functions) {
+            if !anyLt && monoFnHasLifetime(&get(p.functions, fi)) { anyLt = true; };
+        };
     };
     if !anyLt {
         for r in &p.types {
-            if stripLifetimeFromName(&r.name) != r.name || monoTokensHaveLifetime(&r.tokens) { anyLt = true; };
+            if !anyLt && (stripLifetimeFromName(&r.name) != r.name || monoTokensHaveLifetime(&r.tokens)) { anyLt = true; };
         };
     };
     if !anyLt {
         for r in &p.ownership {
-            if stripLifetimeFromName(&r.name) != r.name { anyLt = true; };
+            if !anyLt && stripLifetimeFromName(&r.name) != r.name { anyLt = true; };
         };
     };
     if !anyLt { return p; };
-    entry = monoStripFnLifetimes(p.entry);
-    fns = [];
-    for f in &p.functions { fns.push(monoStripFnLifetimes(clone(f))); };
-    tys = monoStripTypesLifetimes(p.types);
-    own = monoStripOwnershipLifetimes(p.ownership);
-    return FullProgram { entry: entry, functions: fns, types: tys, ownership: own, ..p };
+    entryMeta = clone(p.entry.meta);
+    origEntry = mem::replace(&mut p.entry, FullFunction {
+        defId: 0 - 1, header: [], meta: entryMeta, spec: [], env: [], locals: [], loops: [], blocks: []
+    });
+    entry = monoStripFnLifetimes(origEntry);
+    origFns = mem::replace(&mut p.functions, []);
+    revFns = List::withCapacity(size(&origFns));
+    while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
+        (origFns2, f) = listPopValue(origFns);
+        origFns = origFns2;
+        revFns.push(monoStripFnLifetimes(f));
+    };
+    fns = List::withCapacity(size(&revFns));
+    while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
+        (revFns2, rf) = listPopValue(revFns);
+        revFns = revFns2;
+        fns.push(rf);
+    };
+    origTypes = mem::replace(&mut p.types, []);
+    origOwn = mem::replace(&mut p.ownership, []);
+    tys = monoStripTypesLifetimes(origTypes);
+    own = monoStripOwnershipLifetimes(origOwn);
+    p.entry = entry;
+    p.functions = fns;
+    p.types = tys;
+    p.ownership = own;
+    return p;
 };
 
 fn normalizeProgramAssoc(program: FullProgram) -> FullProgram ~ {
     if size(&program.assocTypes) = 0 { return program; };
-    assoc = clone(program.assocTypes);
-    entry = normalizeFunctionAssoc(program.entry, &assoc);
-    let fns: List<FullFunction> = [];
-    for f in &program.functions { fns.push(normalizeFunctionAssoc(clone(f), &assoc)); };
-    let tys: List<FullRecord> = [];
-    for t in &program.types { tys.push(normalizeRecordAssoc(clone(t), &assoc)); };
-    return FullProgram { entry: entry, functions: fns, types: tys, assocTypes: [], ..program };
+    assoc = mem::replace(&mut program.assocTypes, []);
+    entryMeta = clone(program.entry.meta);
+    origEntry = mem::replace(&mut program.entry, FullFunction {
+        defId: 0 - 1, header: [], meta: entryMeta, spec: [], env: [], locals: [], loops: [], blocks: []
+    });
+    entry = normalizeFunctionAssoc(origEntry, &assoc);
+    origFns = mem::replace(&mut program.functions, []);
+    revFns = List::withCapacity(size(&origFns));
+    while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
+        (origFns2, f) = listPopValue(origFns);
+        origFns = origFns2;
+        revFns.push(normalizeFunctionAssoc(f, &assoc));
+    };
+    fns = List::withCapacity(size(&revFns));
+    while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
+        (revFns2, rf) = listPopValue(revFns);
+        revFns = revFns2;
+        fns.push(rf);
+    };
+    origTys = mem::replace(&mut program.types, []);
+    revTys = List::withCapacity(size(&origTys));
+    while size(&origTys) > 0 [{ affirm size(origTys) >= 0; }] shrinks size(origTys) {
+        (origTys2, t) = listPopValue(origTys);
+        origTys = origTys2;
+        revTys.push(normalizeRecordAssoc(t, &assoc));
+    };
+    tys = List::withCapacity(size(&revTys));
+    while size(&revTys) > 0 [{ affirm size(revTys) >= 0; }] shrinks size(revTys) {
+        (revTys2, rt) = listPopValue(revTys);
+        revTys = revTys2;
+        tys.push(rt);
+    };
+    program.entry = entry;
+    program.functions = fns;
+    program.types = tys;
+    return program;
 };
 fn monomorphize(program: FullProgram) -> MonoResult ~ {
     anyGeneric = false;
