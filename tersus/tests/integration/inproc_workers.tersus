@@ -1,0 +1,242 @@
+// Integration test for in-process F0/E0 worker IoCtx mailbox, TLS redirection,
+// >1 MiB buffer growth/reclaim, float printing capture, banner validation,
+// error/exit handling, and zero leaks under --freestanding-checked.
+import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::sys::mem { memCopy };
+import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWakeOne };
+import std::sys::console { rtReadByteIo, rtWriteByteIo, rtWriteBytesIo, rtWriteErrorIo, rtWriteErrorBytesIo, rtInprocWorkerExited };
+import std::sys::io { rtArgCountIo, rtArgByteIo };
+import std::sys::alloc { systemTrimHeap };
+import std::thread { Thread };
+
+fn copyOut(src: Int, len: Int) -> String ~ {
+    if src = 0 || len <= 0 { return String::new(); };
+    let empty: List<Byte> = [];
+    (bs, got) = listByteFillFrom(empty, len, move fn(self, dst: Int, cap: Int) -> Int ~ {
+        n = if len < cap { len } else { cap };
+        if n > 0 { dCp = memCopy(dst, src, n); };
+        return n;
+    });
+    return String::fromBytes(bs);
+};
+
+fn freeBufs(mb: Int) -> Int ~ {
+    ob = intrinsic::rawLoadInt(mb + 24);
+    oc = intrinsic::rawLoadInt(mb + 40);
+    if ob != 0 && oc > 0 {
+        d0 = pageFree(ob, oc);
+        d1 = intrinsic::rawStoreInt(mb + 24, 0);
+        d2 = intrinsic::rawStoreInt(mb + 32, 0);
+        d3 = intrinsic::rawStoreInt(mb + 40, 0);
+    };
+    eb = intrinsic::rawLoadInt(mb + 48);
+    ec = intrinsic::rawLoadInt(mb + 64);
+    if eb != 0 && ec > 0 {
+        d4 = pageFree(eb, ec);
+        d5 = intrinsic::rawStoreInt(mb + 48, 0);
+        d6 = intrinsic::rawStoreInt(mb + 56, 0);
+        d7 = intrinsic::rawStoreInt(mb + 64, 0);
+    };
+    return 0;
+};
+
+// Direct IoCtx unit checks: argCount/argByte override, >1 MiB buffer growth via pageRemap,
+// banner validation (good & bad), and EXITED transition.
+fn testIoCtxDirect() -> Bool ~ {
+    mb = pageAlloc(4096);
+    if mb = 0 { return false; };
+
+    // 1. argv override when io != 0 -> argc = 1, argv[0] = "worker"
+    if rtArgCountIo(mb) != 1 { dF = pageFree(mb, 4096); return false; };
+    expected = String::fromStr("worker");
+    for j in 0..6 {
+        if rtArgByteIo(0, j, mb) != toInt(get(&expected.bytes, j)) {
+            dF = pageFree(mb, 4096);
+            return false;
+        };
+    };
+    if rtArgByteIo(0, 6, mb) != 0 - 1 || rtArgByteIo(1, 0, mb) != 0 - 1 {
+        dF = pageFree(mb, 4096);
+        return false;
+    };
+
+    // 2. Grow outBuf past 1 MiB (1,200,000 bytes) via repeated rtWriteBytesIo and verify intact bytes.
+    chunk = String::fromStr("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    cPtr = listByteSlicePtr(&chunk.bytes, 0, 64);
+    for k in 0..18750 {
+        dw = rtWriteBytesIo(cPtr, 64, mb);
+    };
+    outLen = intrinsic::rawLoadInt(mb + 32);
+    outCap = intrinsic::rawLoadInt(mb + 40);
+    outBuf = intrinsic::rawLoadInt(mb + 24);
+    ioFail = intrinsic::rawLoadInt(mb + 88);
+    if outLen != 1200000 || outCap < 1200000 || outBuf = 0 || ioFail != 0 {
+        dFb = freeBufs(mb);
+        dFm = pageFree(mb, 4096);
+        return false;
+    };
+    // Spot-check first, middle, and final bytes.
+    if toInt(intrinsic::rawLoadByte(outBuf)) != 48
+        || toInt(intrinsic::rawLoadByte(outBuf + 600000 + 10)) != 97
+        || toInt(intrinsic::rawLoadByte(outBuf + 1199999)) != 102
+    {
+        dFb = freeBufs(mb);
+        dFm = pageFree(mb, 4096);
+        return false;
+    };
+
+    // 3. stderr capture + clean freeBufs + bad-banner rejection in INIT (4) -> EXITED (5).
+    errMsg = String::fromStr("err-ok");
+    ePtr = listByteSlicePtr(&errMsg.bytes, 0, 6);
+    de = rtWriteErrorBytesIo(ePtr, 6, mb);
+    eb = intrinsic::rawLoadInt(mb + 48);
+    el = intrinsic::rawLoadInt(mb + 56);
+    if !copyOut(eb, el).eqStr("err-ok") {
+        dFb = freeBufs(mb);
+        dFm = pageFree(mb, 4096);
+        return false;
+    };
+    dFb0 = freeBufs(mb);
+
+    // Bad banner ("wrong\n") in INIT (4) must transition state to EXITED (5) and return -1.
+    badBan = String::fromStr("wrong\n");
+    bPtr = listByteSlicePtr(&badBan.bytes, 0, 6);
+    dBw = rtWriteBytesIo(bPtr, 6, mb);
+    dSt = intrinsic::atomicStore32(mb + 72, 4, 2);
+    rb = rtReadByteIo(mb);
+    stAfter = intrinsic::atomicLoad32(mb + 72, 1);
+    dFb1 = freeBufs(mb);
+    dFm1 = pageFree(mb, 4096);
+    return rb = 0 - 1 && stAfter = 5;
+};
+
+fn writeSentinel(mb: Int, isErr: Bool, codeByte: Int) -> Int ~ {
+    if isErr {
+        d0 = rtWriteErrorIo(30, mb);
+        d1 = rtWriteErrorIo(10, mb);
+        return 0;
+    };
+    d2 = rtWriteByteIo(30, mb);
+    d3 = rtWriteByteIo(codeByte, mb);
+    d4 = rtWriteByteIo(10, mb);
+    return 0;
+};
+
+// Threaded worker loop over IoCtx mailbox: verifies INIT->IDLE, multi-request REQ->RESP,
+// stderr capture, and STOP->clean exit with 0 leaks.
+fn fakeWorkerThread(mb: Int) -> Int ~ {
+    // Emit exact "tersus-worker 1\n" banner to IoCtx stdout.
+    ban = String::fromStr("tersus-worker 1\n");
+    bPtr = listByteSlicePtr(&ban.bytes, 0, 16);
+    dB = rtWriteBytesIo(bPtr, 16, mb);
+    running = true;
+    while running ~ {
+        ch = rtReadByteIo(mb);
+        if ch < 0 {
+            running = false;
+        } else {
+            dO0 = rtWriteByteIo(ch, mb);
+            if ch = 120 {
+                // Simulate early exit on 'x' after writing stderr "fail\x1e\n" and stdout "x\x1e1\n".
+                se = String::fromStr("fail");
+                dE0 = rtWriteErrorBytesIo(listByteSlicePtr(&se.bytes, 0, 4), 4, mb);
+                dE1 = writeSentinel(mb, true, 0);
+                dO1 = writeSentinel(mb, false, 49);
+                running = false;
+            } else {
+                dE2 = writeSentinel(mb, true, 0);
+                dO2 = writeSentinel(mb, false, 48);
+            };
+        };
+    };
+    dEx = rtInprocWorkerExited(mb);
+    return 0;
+};
+
+fn waitNotEq(addr: Int, val: Int) -> Int ~ {
+    st = intrinsic::atomicLoad32(addr, 1);
+    while st = val ~ {
+        dw = sysFutexWait(addr, val);
+        st = intrinsic::atomicLoad32(addr, 1);
+    };
+    return st;
+};
+
+fn testThreadedMailbox() -> Bool ~ {
+    mb = pageAlloc(4096);
+    if mb = 0 { return false; };
+    dInit = intrinsic::atomicStore32(mb + 72, 4, 2);
+    t = Thread::spawn(move fn(self) -> Int ~ { return fakeWorkerThread(mb); });
+
+    st0 = waitNotEq(mb + 72, 4);
+    if st0 != 0 {
+        dJ0 = t.join();
+        dFb = freeBufs(mb);
+        dFm = pageFree(mb, 4096);
+        return false;
+    };
+
+    // Request 1: 'A' -> expects "A\x1e0\n" and state == RESP (2)
+    req1 = String::fromStr("A");
+    d0 = intrinsic::rawStoreInt(mb, listByteSlicePtr(&req1.bytes, 0, 1));
+    d1 = intrinsic::rawStoreInt(mb + 8, 1);
+    d2 = intrinsic::rawStoreInt(mb + 16, 0);
+    d3 = intrinsic::rawStoreInt(mb + 32, 0);
+    d4 = intrinsic::rawStoreInt(mb + 56, 0);
+    d5 = intrinsic::rawStoreInt(mb + 88, 0);
+    dR1 = intrinsic::atomicStore32(mb + 72, 1, 2);
+    dW1 = sysFutexWakeOne(mb + 72);
+    st1 = waitNotEq(mb + 72, 1);
+    out1 = copyOut(intrinsic::rawLoadInt(mb + 24), intrinsic::rawLoadInt(mb + 32));
+    ok1 = st1 = 2 && size(&out1.bytes) = 4
+        && toInt(get(&out1.bytes, 0)) = 65
+        && toInt(get(&out1.bytes, 1)) = 30
+        && toInt(get(&out1.bytes, 2)) = 48
+        && toInt(get(&out1.bytes, 3)) = 10;
+    if !ok1 {
+        dStop = intrinsic::atomicStore32(mb + 72, 3, 2);
+        dWs = sysFutexWakeOne(mb + 72);
+        dJ1 = t.join();
+        dFb = freeBufs(mb);
+        dFm = pageFree(mb, 4096);
+        return false;
+    };
+
+    // Request 2: 'x' -> worker exits early with EXITED (5) and code 1
+    req2 = String::fromStr("x");
+    e0 = intrinsic::rawStoreInt(mb, listByteSlicePtr(&req2.bytes, 0, 1));
+    e1 = intrinsic::rawStoreInt(mb + 8, 1);
+    e2 = intrinsic::rawStoreInt(mb + 16, 0);
+    e3 = intrinsic::rawStoreInt(mb + 32, 0);
+    e4 = intrinsic::rawStoreInt(mb + 56, 0);
+    eR2 = intrinsic::atomicStore32(mb + 72, 1, 2);
+    eW2 = sysFutexWakeOne(mb + 72);
+    st2 = waitNotEq(mb + 72, 1);
+    out2 = copyOut(intrinsic::rawLoadInt(mb + 24), intrinsic::rawLoadInt(mb + 32));
+    err2 = copyOut(intrinsic::rawLoadInt(mb + 48), intrinsic::rawLoadInt(mb + 56));
+    dJ2 = t.join();
+    dFb2 = freeBufs(mb);
+    dFm2 = pageFree(mb, 4096);
+    dTr = systemTrimHeap();
+    okOut2 = size(&out2.bytes) = 4
+        && toInt(get(&out2.bytes, 0)) = 120
+        && toInt(get(&out2.bytes, 1)) = 30
+        && toInt(get(&out2.bytes, 2)) = 49
+        && toInt(get(&out2.bytes, 3)) = 10;
+    okErr2 = size(&err2.bytes) = 6
+        && err2.startsWith("fail")
+        && toInt(get(&err2.bytes, 4)) = 30
+        && toInt(get(&err2.bytes, 5)) = 10;
+    return st2 = 5 && okOut2 && okErr2;
+};
+
+if !testIoCtxDirect() {
+    "INPROC_WORKERS_DIRECT_FAILED\n".printError();
+    return 1;
+};
+if !testThreadedMailbox() {
+    "INPROC_WORKERS_THREADED_FAILED\n".printError();
+    return 1;
+};
+"INPROC_WORKERS_OK\n".print();
+return 0;

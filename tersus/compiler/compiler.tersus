@@ -1,6 +1,7 @@
 import std::env { args };
 import std::sys::linux { sysClose };
 import std::sys::mem { rtWordAddr, slotDumpSeq };
+import std::sys::alloc { systemTrimHeap };
 import std::sys::exit { rtEntryFinish };
 import std::io { Cursor, IoError };
 import std::future::future { blockOn };
@@ -38,7 +39,7 @@ import compiler::os {
 };
 import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntry, captureFileEntryWithStd, captureSourceText, captureSourceTextFromSnap, captureSourceTextWithStd, captureStdin, emptyStdSnapshot, quoteWire };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
-import compiler::receipt { LinkUnit, ReceiptResult, checkLinkReceipt, programHasPackClosure };
+import compiler::receipt { LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, programHasPackClosure };
 import compiler::stddeps { StdModIndex, addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimListStr };
 import compiler::proof { EncodedBatch, EncodedFrame, PrepResult, Verdict, extractModelStorage, packFramesBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
 import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
@@ -375,7 +376,7 @@ fn finishUnitsSeq(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnitsOut ~
 };
 struct FinishWork {
     pub idx: Int,
-    pub unit: ElaboratedUnit,
+    pub req: String,
 };
 
 struct FinishItem {
@@ -399,17 +400,11 @@ fn runFinishThreadWorker(exePath: &String, workCh: MpmcChannel<FinishWork>, resC
         wr = workCh.recv();
         if wr is RecvResult::Value {
             item = (wr as RecvResult::Value).value;
-            uMir = captureFullMir(&item.unit.program);
-            if !uMir.ok {
-                dS1 = resCh.send(FinishItem { idx: item.idx, ok: false, error: uMir.error, mir: String::new(), workerDone: false });
+            fin = runE0(&cw, &item.req, "finish-lowered");
+            if !fin.ok {
+                dS2 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&fin.error), mir: String::new(), workerDone: false });
             } else {
-                finReq = buildFinishLoweredReq(&uMir.value);
-                fin = runE0(&cw, &finReq, "finish-lowered");
-                if !fin.ok {
-                    dS2 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&fin.error), mir: String::new(), workerDone: false });
-                } else {
-                    dS3 = resCh.send(FinishItem { idx: item.idx, ok: true, error: String::new(), mir: fin.value, workerDone: false });
-                };
+                dS3 = resCh.send(FinishItem { idx: item.idx, ok: true, error: String::new(), mir: fin.value, workerDone: false });
             };
         } else {
             going = false;
@@ -427,7 +422,20 @@ fn submitFinishWorker(pool: &FixedThreadPool, wExe: String, wIn: MpmcChannel<Fin
     return pool.execute(task) is Result::Ok;
 };
 
-fn runFinishUnitsPool(e0: &Worker, units: &List<ElaboratedUnit>, workers: Int) -> FinishUnitsOut ~ {
+fn finishReqsSeq(e0: &Worker, reqs: &List<String>) -> FinishUnitsOut ~ {
+    let out: List<String> = [];
+    let empty: List<String> = [];
+    for i in 0..size(reqs) {
+        fin = runE0(e0, get(reqs, i), "finish-lowered");
+        if !fin.ok {
+            return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty };
+        };
+        out.push(fin.value);
+    };
+    return FinishUnitsOut { ok: true, error: String::new(), mirs: out };
+};
+
+fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: Int) -> FinishUnitsOut ~ {
     nUnits = size(units);
     let empty: List<String> = [];
     if nUnits <= 0 || workers <= 1 { return finishUnitsSeq(e0, units); };
@@ -435,14 +443,24 @@ fn runFinishUnitsPool(e0: &Worker, units: &List<ElaboratedUnit>, workers: Int) -
     order = lptUnitOrder(units);
     let workCh: MpmcChannel<FinishWork> = MpmcChannel::bounded(nUnits);
     let resCh: MpmcChannel<FinishItem> = MpmcChannel::bounded(nUnits + workers);
+    let reqs: List<String> = [];
+    for ri in 0..nUnits { reqs.push(String::new()); };
     pushed = 0;
     for pos in 0..size(&order) {
         idx = get(&order, pos);
         if idx >= 0 && idx < nUnits {
-            dP = workCh.send(FinishWork { idx: idx, unit: clone(get(units, idx)) });
+            uRef = get(units, idx);
+            uMir = captureFullMir(&uRef.program);
+            if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty }; };
+            finReq = buildFinishLoweredReq(&uMir.value);
+            reqs.set(idx, finReq.clone());
+            uMeta = ElaboratedUnit { pkg: uRef.pkg.clone(), hasSub: uRef.hasSub, sub: uRef.sub.clone(), program: noFull(), loweringStd: clone(uRef.loweringStd), ifaceLines: clone(uRef.ifaceLines) };
+            units.set(idx, uMeta);
+            dP = workCh.send(FinishWork { idx: idx, req: finReq });
             pushed = pushed + 1;
         };
     };
+    dTrimFin = systemTrimHeap();
     dCloseWork = workCh.close();
 
     pool = FixedThreadPool::new(workers, workers);
@@ -454,7 +472,7 @@ fn runFinishUnitsPool(e0: &Worker, units: &List<ElaboratedUnit>, workers: Int) -
     };
     if launched = 0 {
         dSh0 = pool.shutdown();
-        return finishUnitsSeq(e0, units);
+        return finishReqsSeq(e0, &reqs);
     };
 
     let out: List<String> = [];
@@ -493,12 +511,12 @@ fn runFinishUnitsPool(e0: &Worker, units: &List<ElaboratedUnit>, workers: Int) -
         return FinishUnitsOut { ok: false, error: firstErr, mirs: empty };
     };
     if received < pushed {
-        return finishUnitsSeq(e0, units);
+        return finishReqsSeq(e0, &reqs);
     };
     return FinishUnitsOut { ok: true, error: String::new(), mirs: out };
 };
 
-fn finishUnitsParallel(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnitsOut ~ {
+fn finishUnitsParallel(e0: &Worker, units: &mut List<ElaboratedUnit>) -> FinishUnitsOut ~ {
     nUnits = size(units);
     workers = finishWorkersCount(nUnits);
     if nUnits < 4 || workers <= 1 || size(&e0.exePath.bytes) = 0 {
@@ -826,7 +844,7 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     nStd = size(&stdUnits);
     if nStd = 0 { return emptyStdCache(); };
 
-    finAll = finishUnitsParallel(&e0, &stdUnits);
+    finAll = finishUnitsParallel(&e0, &mut stdUnits);
     if !finAll.ok || size(&finAll.mirs) != nStd { return emptyStdCache(); };
 
     mirDir = joinPathStr(&cacheDir, "mir");
@@ -1033,13 +1051,66 @@ fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>, userUnits: &Li
 };
 
 struct LinkFinishOut { pub res: LinkOut, pub ws: WorkerCacheState };
+fn pushLinkUnitReq(
+    linkReq: &mut String,
+    lu: &LinkUnit,
+    fm: &String,
+    fk: &String,
+    selfContainedDump: Bool,
+    ws: &mut WorkerCacheState
+) -> Int ~ {
+    if size(&fk.bytes) > 0 && !selfContainedDump {
+        if HashSet::contains(&ws.e0UnitKeys, fk) {
+            uhdr = [word(String::fromStr("unit-use")), name(fk.clone()), name(lu.pkg.clone())];
+            if lu.hasSub {
+                uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
+            } else {
+                uhdr.push(word(String::fromStr("none")));
+            };
+            uLine = tokenLine(&uhdr);
+            dU0 = linkReq.pushStr(&uLine);
+            dU1 = linkReq.pushByte(toByte(10));
+        } else {
+            lc = countNewlines(fm);
+            uhdr = [word(String::fromStr("unit-put")), name(fk.clone()), name(lu.pkg.clone())];
+            if lu.hasSub {
+                uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
+            } else {
+                uhdr.push(word(String::fromStr("none")));
+            };
+            uLine = tokenLine(&uhdr);
+            dP0 = linkReq.pushStr(&uLine);
+            dP1 = linkReq.pushByte(toByte(32));
+            dP2 = pushIntDigits(linkReq, lc);
+            dP3 = linkReq.pushByte(toByte(10));
+            dP4 = linkReq.pushStr(fm);
+            ws.e0UnitKeys.insert(fk.clone());
+        };
+    } else {
+        lc = countNewlines(fm);
+        uhdr = [word(String::fromStr("unit")), name(lu.pkg.clone())];
+        if lu.hasSub {
+            uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
+        } else {
+            uhdr.push(word(String::fromStr("none")));
+        };
+        uLine = tokenLine(&uhdr);
+        dR0 = linkReq.pushStr(&uLine);
+        dR1 = linkReq.pushByte(toByte(32));
+        dR2 = pushIntDigits(linkReq, lc);
+        dR3 = linkReq.pushByte(toByte(10));
+        dR4 = linkReq.pushStr(fm);
+    };
+    return 0;
+};
+
 fn finishLinkAndCheckSync(
     e0: &Worker,
-    libUnits: &List<LinkUnit>,
-    libMirs: &List<String>,
-    libKeys: &List<String>,
-    userUnits: &List<LinkUnit>,
-    userMirs: &List<String>,
+    libUnitsIn: List<LinkUnit>,
+    libMirsIn: List<String>,
+    libKeysIn: List<String>,
+    userUnitsIn: List<LinkUnit>,
+    userMirsIn: List<String>,
     hasCore: Bool,
     coreProg: FullProgram,
     coreMir: String,
@@ -1048,36 +1119,31 @@ fn finishLinkAndCheckSync(
     prof: Bool
 ) -> LinkFinishOut ~ {
     ws = ws0;
+    libUnits = libUnitsIn;
+    libMirs = libMirsIn;
+    libKeys = libKeysIn;
+    userUnits = userUnitsIn;
+    userMirs = userMirsIn;
     t2 = monotonicMs();
-    libCount = size(libUnits);
-    totalUnits = libCount + size(userUnits);
-    if totalUnits < 0 { totalUnits = 0; };
-    let linkUnits: List<LinkUnit> = List::withCapacity(totalUnits);
-    let finMirs: List<String> = List::withCapacity(totalUnits);
-    let finKeys: List<String> = List::withCapacity(totalUnits);
-    for i in 0..size(libUnits) {
-        if i < size(libMirs) && i < size(libKeys) {
-            linkUnits.push(clone(get(libUnits, i)));
-            finMirs.push(get(libMirs, i).clone());
-            finKeys.push(get(libKeys, i).clone());
-        };
-    };
-    for i in 0..size(userUnits) {
-        if i < size(userMirs) {
-            linkUnits.push(clone(get(userUnits, i)));
-            finMirs.push(get(userMirs, i).clone());
-            finKeys.push(String::new());
-        };
-    };
-    nUnits = size(&linkUnits);
+    libCount = size(&libUnits);
+    userCount = size(&userUnits);
+    nUnits = libCount + userCount;
+    exp = captureLinkReceiptExpect(&libUnits, &userUnits);
     dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
     selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
     estBytes = 128;
-    for i in 0..nUnits {
-        if i < size(&finMirs) && i < size(&finKeys) {
-            fk = get(&finKeys, i);
+    for i in 0..libCount {
+        if i < size(&libMirs) && i < size(&libKeys) {
+            fk = get(&libKeys, i);
             useCached = size(&fk.bytes) > 0 && !selfContainedDump && HashSet::contains(&ws.e0UnitKeys, fk);
-            estBytes = estBytes + 128 + (if useCached { 0 } else { size(&get(finMirs, i).bytes) });
+            lm = get(&libMirs, i);
+            estBytes = estBytes + 128 + (if useCached { 0 } else { size(&lm.bytes) });
+        };
+    };
+    for i in 0..userCount {
+        if i < size(&userMirs) {
+            um = get(&userMirs, i);
+            estBytes = estBytes + 128 + size(&um.bytes);
         };
     };
     if estBytes < 0 { estBytes = 0; };
@@ -1087,58 +1153,28 @@ fn finishLinkAndCheckSync(
     dLr2 = linkReq.pushByte(toByte(32));
     dLr3 = pushIntDigits(&mut linkReq, libCount);
     dLr4 = linkReq.pushStrView(if usedCatalog && libCount > 0 && libCount < nUnits { " record prune-libs\n" } else { " record\n" });
-    for i in 0..nUnits {
-        if i < size(&linkUnits) && i < size(&finMirs) && i < size(&finKeys) {
-            lu = get(&linkUnits, i);
-            fm = get(&finMirs, i);
-            fk = get(&finKeys, i);
-            if size(&fk.bytes) > 0 && !selfContainedDump {
-                if HashSet::contains(&ws.e0UnitKeys, fk) {
-                    uhdr = [word(String::fromStr("unit-use")), name(fk.clone()), name(lu.pkg.clone())];
-                    if lu.hasSub {
-                        uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
-                    } else {
-                        uhdr.push(word(String::fromStr("none")));
-                    };
-                    uLine = tokenLine(&uhdr);
-                    dU0 = linkReq.pushStr(&uLine);
-                    dU1 = linkReq.pushByte(toByte(10));
-                } else {
-                    lc = countNewlines(fm);
-                    uhdr = [word(String::fromStr("unit-put")), name(fk.clone()), name(lu.pkg.clone())];
-                    if lu.hasSub {
-                        uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
-                    } else {
-                        uhdr.push(word(String::fromStr("none")));
-                    };
-                    uLine = tokenLine(&uhdr);
-                    dP0 = linkReq.pushStr(&uLine);
-                    dP1 = linkReq.pushByte(toByte(32));
-                    dP2 = pushIntDigits(&mut linkReq, lc);
-                    dP3 = linkReq.pushByte(toByte(10));
-                    dP4 = linkReq.pushStr(fm);
-                    ws.e0UnitKeys.insert(fk.clone());
-                };
-            } else {
-                lc = countNewlines(fm);
-                uhdr = [word(String::fromStr("unit")), name(lu.pkg.clone())];
-                if lu.hasSub {
-                    uhdr.push(word(String::fromStr("some"))); uhdr.push(name(lu.sub.clone()));
-                } else {
-                    uhdr.push(word(String::fromStr("none")));
-                };
-                uLine = tokenLine(&uhdr);
-                dR0 = linkReq.pushStr(&uLine);
-                dR1 = linkReq.pushByte(toByte(32));
-                dR2 = pushIntDigits(&mut linkReq, lc);
-                dR3 = linkReq.pushByte(toByte(10));
-                dR4 = linkReq.pushStr(fm);
-            };
+    for i in 0..libCount {
+        if i < size(&libUnits) && i < size(&libMirs) && i < size(&libKeys) {
+            dPu = pushLinkUnitReq(&mut linkReq, get(&libUnits, i), get(&libMirs, i), get(&libKeys, i), selfContainedDump, &mut ws);
         };
     };
+    emptyKey = String::new();
+    for i in 0..userCount {
+        if i < size(&userUnits) && i < size(&userMirs) {
+            dPu2 = pushLinkUnitReq(&mut linkReq, get(&userUnits, i), get(&userMirs, i), &emptyKey, selfContainedDump, &mut ws);
+        };
+    };
+    // Release all per-unit FullPrograms and MIR strings before invoking E0 link in-process.
+    libUnits = [];
+    userUnits = [];
+    libMirs = [];
+    userMirs = [];
+    libKeys = [];
+    dTrim0 = systemTrimHeap();
     dp3 = profLog(prof, "link_req_build", t2);
     t3 = monotonicMs();
     linked = runE0(e0, &linkReq, "link");
+    linkReq = String::new();
     dp4 = profLog(prof, "e0_link", t3);
     if !linked.ok { return LinkFinishOut { res: linkErr(linked.error), ws: ws }; };
     t4 = monotonicMs();
@@ -1146,7 +1182,7 @@ fn finishLinkAndCheckSync(
     dp5 = profLog(prof, "link_parse", t4);
     if !lp.ok { return LinkFinishOut { res: linkErr(lp.error), ws: ws }; };
     t5 = monotonicMs();
-    rcpt = checkLinkReceipt(&linkUnits, libCount, lp.program);
+    rcpt = checkLinkReceiptExpect(&exp, libCount, lp.program);
     dp6 = profLog(prof, "link_receipt", t5);
     if !rcpt.ok { return LinkFinishOut { res: linkErr(rcpt.error), ws: ws }; };
     t6 = monotonicMs();
@@ -1263,13 +1299,14 @@ fn mergeCachedStdUnitsSync(
     };
 };
 
-async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompilerStd: Bool, sc0: StdLibCache, ws0: WorkerCacheState, usedCatalog: Bool) -> CachedLinkOut ~ {
+async fn elaborateAndLinkCachedWithClose(f0: Worker, e0: Worker, req: String, hasCompilerStd: Bool, sc0: StdLibCache, ws0: WorkerCacheState, usedCatalog: Bool, closeF0Early: Bool) -> CachedLinkOut ~ {
     sc = sc0;
     ws = ws0;
     prof = profEnabled();
     t0 = monotonicMs();
     ddF = maybeDumpPass("fe", "elaborate", &req);
     f0Res = callF0Worker(&f0, &req);
+    if closeF0Early { dCf0 = closeWorker(f0); };
     dpF0s = forwardProfStderr(&f0Res.stderr);
     dp0 = profLog(prof, "f0_call", t0);
     if !f0Res.ok { return CachedLinkOut { res: linkErr(String::fromStr("elaborator worker crashed or closed")), sc: sc, ws: ws }; };
@@ -1282,6 +1319,7 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
     };
     t1 = monotonicMs();
     parsed = parsePackageReplyText(&f0Res.stdout);
+    f0Res = ExecOut { ok: true, code: 0, stdout: String::new(), stderr: String::new() };
     dp1 = profLog(prof, "f0_parse", t1);
     if !parsed.ok { return CachedLinkOut { res: linkErr(parsed.error), sc: sc, ws: ws }; };
     nParsed = size(&parsed.units);
@@ -1291,13 +1329,15 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
     finAll = if nParsed < 4 {
         finishUnitsSeq(&e0, &parsed.units)
     } else {
-        finishUnitsParallel(&e0, &parsed.units)
+        finishUnitsParallel(&e0, &mut parsed.units)
     };
     dp2b = profLog(prof, "finish_lowered_e0", tFin);
     if !finAll.ok { return CachedLinkOut { res: linkErr(finAll.error), sc: sc, ws: ws }; };
 
     tFinParse = monotonicMs();
     pf = parseFinishedUnitsSync(&parsed.units, &finAll.mirs, hasCompilerStd);
+    parsed = ReplyParseResult { ok: true, error: String::new(), units: [] };
+    finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [] };
     ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;
     if !pfOk { return CachedLinkOut { res: linkErr(pfError), sc: sc, ws: ws }; };
 
@@ -1320,8 +1360,12 @@ async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompiler
         coreMir = merged.coreMir;
     };
     dp2c = profLog(prof, "finish_lowered_parse", tFinParse);
-    lf = finishLinkAndCheckSync(&e0, &libUnits, &libMirs, &libKeys, &pfUserUnits, &pfUserMirs, hasCore, coreProg, coreMir, ws, usedCatalog, prof);
+    lf = finishLinkAndCheckSync(&e0, libUnits, libMirs, libKeys, pfUserUnits, pfUserMirs, hasCore, coreProg, coreMir, ws, usedCatalog, prof);
     return CachedLinkOut { res: lf.res, sc: sc, ws: lf.ws };
+};
+
+async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompilerStd: Bool, sc0: StdLibCache, ws0: WorkerCacheState, usedCatalog: Bool) -> CachedLinkOut ~ {
+    return await elaborateAndLinkCachedWithClose(f0, e0, req, hasCompilerStd, sc0, ws0, usedCatalog, false);
 };
 
 async fn elaborateAndLink(f0: Worker, e0: Worker, req: String, hasCompilerStd: Bool) -> LinkOut ~ {
@@ -2925,8 +2969,8 @@ async fn compileCapturedToIrIsolatedWithOpts(tc: Toolchain, toolBin: String, val
     if !fW.ok { return emitErr(String::fromStr("could not start frontend worker")); };
     eW = startWorker(&toolBin, false);
     if !eW.ok { d0 = closeWorker(fW); return emitErr(String::fromStr("could not start emitter worker")); };
-    linked = await elaborateAndLink(clone(fW), clone(eW), cap.request, cap.hasStd);
-    dF = closeWorker(fW);
+    loC = await elaborateAndLinkCachedWithClose(fW, clone(eW), cap.request, cap.hasStd, emptyStdCache(), emptyWorkerCache(), false, true);
+    linked = loC.res;
     if !linked.ok { dE = closeWorker(eW); return emitErr(linked.error); };
     proved = await validateLinkedProgram(clone(eW), val.path, val.hash16, tc.cacheDir, clone(linked), skipCache);
     dE1 = closeWorker(eW);
@@ -2959,9 +3003,8 @@ async fn compileEntryToIrIsolatedWithOpts(tc: Toolchain, toolBin: String, val: V
     cap = if target.eqStr("-") { await captureStdin(effOpts) } else { await captureFileEntry(effOpts, target) };
     dpCap = profLog(prof, "capture", tCap);
     if !cap.ok { d1 = closeWorker(fW); d2 = closeWorker(eW); return emitErr(cap.error); };
-    lo = await elaborateAndLinkCached(clone(fW), clone(eW), cap.request, cap.hasStd, sc, ws, usedCat);
+    lo = await elaborateAndLinkCachedWithClose(fW, clone(eW), cap.request, cap.hasStd, sc, ws, usedCat, true);
     linked = lo.res;
-    dF = closeWorker(fW);
     if !linked.ok { dE = closeWorker(eW); return emitErr(linked.error); };
     proved = await validateLinkedProgram(clone(eW), val.path, val.hash16, tc.cacheDir, clone(linked), skipCache);
     dE1 = closeWorker(eW);

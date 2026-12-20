@@ -1,16 +1,17 @@
 // Pure-Tersus freestanding runtime entry points (backing @tersus_* symbols with zero C runtime or libc).
 // Compiled through the normal Tersus pipeline and linked against freestanding Linux x86-64 executables.
-import std::sys::mem { rtMarkThreadsStarted, rtSetThreadBackend, rtStoreWord, rtWordAddr, slotMainTlsSelf, slotMainTlsCache };
+import std::sys::mem { rtMarkThreadsStarted, rtSetThreadBackend, rtStoreWord, rtWordAddr, slotMainTlsSelf, slotMainTlsCache, slotMainTlsIo };
 import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysArchSetFs };
-import std::sys::console { rtWriteByte, rtWriteBytes, rtWriteError, rtWriteErrorBytes, rtReadByte, rtFailOverflow };
+import std::sys::console { rtWriteByteIo, rtWriteBytesIo, rtWriteErrorIo, rtWriteErrorBytesIo, rtReadByteIo, rtInprocWorkerExited, rtFailOverflow };
 import std::sys::alloc { setCheckedMode, allocThreadExit, rtAllocBytesTls, rtAllocSlotsTls, rtResizeSlotsTls, rtFreePtrTls };
-import std::sys::io { rtInitFromStack, rtInitArgs, rtRawArgc, rtRawArgv, rtArgCount, rtArgByte, rtPathByte, rtFileLoad, rtFileByte, rtStoreByte, rtFileStore, rtFileLoadBytes, rtFileCopyBytes, rtFileWriteBytes };
+import std::sys::io { rtInitFromStack, rtInitArgs, rtRawArgc, rtRawArgv, rtArgCountIo, rtArgByteIo, rtPathByte, rtFileLoad, rtFileByte, rtStoreByte, rtFileStore, rtFileLoadBytes, rtFileCopyBytes, rtFileWriteBytes };
 import std::sys::exit { sysFinishNoExit, sysFinish, sysLinuxThreadJoin };
 
 fn rtInitMainTls() -> Int [{ }] [{ }] {
     selfAddr = rtWordAddr(slotMainTlsSelf());
     d0 = rtStoreWord(slotMainTlsSelf(), selfAddr);
     d1 = rtStoreWord(slotMainTlsCache(), 0);
+    d2 = rtStoreWord(slotMainTlsIo(), 0);
     return sysArchSetFs(selfAddr);
 };
 
@@ -57,20 +58,22 @@ fn rtEntryFinish(exitCode: Int) -> Int [{ }] [{ }] ~ {
 // Runtime symbols matching LlvmRuntime's ABI (direct @export("c_name") where signature matches)
 @export
 fn rtSymOverflow() -> Int [{ }] [{ }] ~ { return rtFailOverflow(); };
-@export("tersus_writeByte")
-fn rtSymWriteByte(byte: Int) -> Int [{ }] [{ }] ~ { return rtWriteByte(byte); };
-@export("tersus_writeBytes")
-fn rtSymWriteBytes(p: Addr<Byte>, n: Int) -> Int [{ }] [{ }] ~ { return rtWriteBytes(Addr::toInt(p), n); };
-@export("tersus_writeError")
-fn rtSymWriteError(byte: Int) -> Int [{ }] [{ }] ~ { return rtWriteError(byte); };
-@export("tersus_writeErrorBytes")
-fn rtSymWriteErrorBytes(p: Addr<Byte>, n: Int) -> Int [{ }] [{ }] ~ { return rtWriteErrorBytes(Addr::toInt(p), n); };
-@export("tersus_readByte")
-fn rtSymReadByte() -> Int [{ }] [{ }] ~ { return rtReadByte(); };
-@export("tersus_argCount")
-fn rtSymArgCount() -> Int [{ }] [{ }] { return rtArgCount(); };
-@export("tersus_argByte")
-fn rtSymArgByte(i: Int, j: Int) -> Int [{ }] [{ }] ~ { return rtArgByte(i, j); };
+@export
+fn rtSymWriteByteIo(byte: Int, io: Int) -> Int [{ }] [{ }] ~ { return rtWriteByteIo(byte, io); };
+@export
+fn rtSymWriteBytesIo(p: Addr<Byte>, n: Int, io: Int) -> Int [{ }] [{ }] ~ { return rtWriteBytesIo(Addr::toInt(p), n, io); };
+@export
+fn rtSymWriteErrorIo(byte: Int, io: Int) -> Int [{ }] [{ }] ~ { return rtWriteErrorIo(byte, io); };
+@export
+fn rtSymWriteErrorBytesIo(p: Addr<Byte>, n: Int, io: Int) -> Int [{ }] [{ }] ~ { return rtWriteErrorBytesIo(Addr::toInt(p), n, io); };
+@export
+fn rtSymReadByteIo(io: Int) -> Int [{ }] [{ }] ~ { return rtReadByteIo(io); };
+@export
+fn rtSymArgCountIo(io: Int) -> Int [{ }] [{ }] { return rtArgCountIo(io); };
+@export
+fn rtSymArgByteIo(i: Int, j: Int, io: Int) -> Int [{ }] [{ }] ~ { return rtArgByteIo(i, j, io); };
+@export
+fn rtSymInprocWorkerExited(mb: Int) -> Int [{ }] [{ }] ~ { return rtInprocWorkerExited(mb); };
 @export("tersus_pathByte")
 fn rtSymPathByte(byte: Int) -> Int [{ }] [{ }] ~ { return rtPathByte(byte); };
 @export("tersus_fileLoad")
@@ -117,7 +120,7 @@ fn rtSymLinuxThreadAllocStack() -> Int [{ }] [{ }] {
         df = pageFree(base, total);
         return 0;
     };
-    // 64-byte control block in the top 64 bytes of the mapped region (64-byte aligned):
+    // 128-byte control block in the top 128 bytes of the mapped region (64-byte aligned):
     //   +0  tid (u32 futex word cleared by CLONE_CHILD_CLEARTID)
     //   +8  entry fn ptr
     //   +16 arg (i64)
@@ -125,14 +128,16 @@ fn rtSymLinuxThreadAllocStack() -> Int [{ }] [{ }] {
     //   +32 stackBase
     //   +40 stackTotal
     //   +48 tlsSelf (ctrl + 48; %fs:0 points here via CLONE_SETTLS)
-    //   +56 tlsCache (i64 per-thread allocator cache page ptr, initialized to 0)
-    ctrl = base + total - 64;
+    //   +56 tlsCache (%fs:8 per-thread allocator cache page ptr, initialized to 0)
+    //   +64 tlsIoCtx (%fs:16 per-thread in-process worker IoCtx ptr, initialized to 0)
+    ctrl = base + total - 128;
     d0 = intrinsic::atomicStore32(ctrl, 1, 0);
     d1 = intrinsic::rawStoreInt(ctrl + 24, 0);
     d2 = intrinsic::rawStoreInt(ctrl + 32, base);
     d3 = intrinsic::rawStoreInt(ctrl + 40, total);
     d4 = intrinsic::rawStoreInt(ctrl + 48, ctrl + 48);
     d5 = intrinsic::rawStoreInt(ctrl + 56, 0);
+    d6 = intrinsic::rawStoreInt(ctrl + 64, 0);
     return ctrl;
 };
 
@@ -316,14 +321,14 @@ fn rtSymFmodF32(aBitsIn: Int, bBitsIn: Int) -> Int ~ {
     return intrinsic::bitOr(intrinsic::bitOr(signMask, intrinsic::shl(e, 23)), intrinsic::bitAnd(am, 8388607));
 };
 
-fn rtPrintUnsigned(v: Int) -> Int ~ {
-    if v = 0 { return rtSymWriteByte(48); };
+fn rtPrintUnsigned(v: Int, io: Int) -> Int ~ {
+    if v = 0 { return rtWriteByteIo(48, io); };
     div = 1;
     while v / 10 >= div ~ { div = div * 10; };
     rem = v;
     while div > 0 ~ {
         d = rem / div;
-        x = rtSymWriteByte(48 + d);
+        x = rtWriteByteIo(48 + d, io);
         rem = rem % div;
         div = div / 10;
     };
@@ -332,22 +337,22 @@ fn rtPrintUnsigned(v: Int) -> Int ~ {
 
 // Freestanding decimal printer for IEEE-754 binary64 bit pattern (zero libc/libm/alloc).
 @export
-fn rtSymPrintF64(bits: Int) -> Int ~ {
+fn rtSymPrintF64Io(bits: Int, io: Int) -> Int ~ {
     neg = bits < 0;
     exp = intrinsic::bitAnd(intrinsic::lshr(bits, 52), 2047);
     mant = intrinsic::bitAnd(bits, 4503599627370495);
     if exp = 2047 {
         if mant != 0 {
-            d0 = rtSymWriteByte(78); d1 = rtSymWriteByte(97); d2 = rtSymWriteByte(78);
+            d0 = rtWriteByteIo(78, io); d1 = rtWriteByteIo(97, io); d2 = rtWriteByteIo(78, io);
             return 0;
         };
-        if neg { dn = rtSymWriteByte(45); };
-        d0 = rtSymWriteByte(105); d1 = rtSymWriteByte(110); d2 = rtSymWriteByte(102);
+        if neg { dn = rtWriteByteIo(45, io); };
+        d0 = rtWriteByteIo(105, io); d1 = rtWriteByteIo(110, io); d2 = rtWriteByteIo(102, io);
         return 0;
     };
-    if neg { dn = rtSymWriteByte(45); };
+    if neg { dn = rtWriteByteIo(45, io); };
     if exp = 0 && mant = 0 {
-        d0 = rtSymWriteByte(48); d1 = rtSymWriteByte(46); d2 = rtSymWriteByte(48);
+        d0 = rtWriteByteIo(48, io); d1 = rtWriteByteIo(46, io); d2 = rtWriteByteIo(48, io);
         return 0;
     };
     m = if exp = 0 { mant } else { intrinsic::bitOr(mant, 4503599627370496) };
@@ -355,17 +360,17 @@ fn rtSymPrintF64(bits: Int) -> Int ~ {
     // Exact fast path for numbers whose integer part fits in 53 bits and decimal fraction is clean
     if e2 >= -52 && e2 <= 10 {
         intPart = if e2 >= 0 { intrinsic::shl(m, e2) } else { intrinsic::lshr(m, 0 - e2) };
-        d0 = rtPrintUnsigned(intPart);
-        d1 = rtSymWriteByte(46);
+        d0 = rtPrintUnsigned(intPart, io);
+        d1 = rtWriteByteIo(46, io);
         if e2 >= 0 {
-            d2 = rtSymWriteByte(48);
+            d2 = rtWriteByteIo(48, io);
             return 0;
         };
         fBits = 0 - e2;
         mask = intrinsic::shl(1, fBits) - 1;
         frac = intrinsic::bitAnd(m, mask);
         if frac = 0 {
-            d2 = rtSymWriteByte(48);
+            d2 = rtWriteByteIo(48, io);
             return 0;
         };
         // Emit up to 15 significant fractional digits, stopping as soon as exact remainder hits 0
@@ -373,7 +378,7 @@ fn rtSymPrintF64(bits: Int) -> Int ~ {
         while frac != 0 && digits < 15 ~ {
             frac = frac * 10;
             dig = intrinsic::lshr(frac, fBits);
-            dw = rtSymWriteByte(48 + dig);
+            dw = rtWriteByteIo(48 + dig, io);
             frac = intrinsic::bitAnd(frac, mask);
             digits = digits + 1;
         };
@@ -406,42 +411,42 @@ fn rtSymPrintF64(bits: Int) -> Int ~ {
     lead = m / 100000000000000;
     tail = m % 100000000000000;
     expOut = e10 + 14;
-    dl = rtSymWriteByte(48 + lead);
-    dd = rtSymWriteByte(46);
+    dl = rtWriteByteIo(48 + lead, io);
+    dd = rtWriteByteIo(46, io);
     if tail = 0 {
-        dz = rtSymWriteByte(48);
+        dz = rtWriteByteIo(48, io);
     } else {
         ddiv = 10000000000000;
         remT = tail;
         while remT > 0 && ddiv > 0 ~ {
             dig = remT / ddiv;
-            dw = rtSymWriteByte(48 + dig);
+            dw = rtWriteByteIo(48 + dig, io);
             remT = remT % ddiv;
             ddiv = ddiv / 10;
         };
     };
-    de = rtSymWriteByte(101);
+    de = rtWriteByteIo(101, io);
     if expOut < 0 {
-        dm = rtSymWriteByte(45);
-        dp = rtPrintUnsigned(0 - expOut);
+        dm = rtWriteByteIo(45, io);
+        dp = rtPrintUnsigned(0 - expOut, io);
     } else {
-        dp = rtPrintUnsigned(expOut);
+        dp = rtPrintUnsigned(expOut, io);
     };
     return 0;
 };
 
 @export
-fn rtSymPrintF32(bitsIn: Int) -> Int ~ {
+fn rtSymPrintF32Io(bitsIn: Int, io: Int) -> Int ~ {
     b32 = intrinsic::bitAnd(bitsIn, 4294967295);
     neg = intrinsic::bitAnd(b32, 2147483648) != 0;
     exp = intrinsic::bitAnd(intrinsic::lshr(b32, 23), 255);
     mant = intrinsic::bitAnd(b32, 8388607);
     sign64 = if neg { -9223372036854775808 } else { 0 };
     if exp = 255 {
-        if mant != 0 { return rtSymPrintF64(9221120237041090560); };
-        return rtSymPrintF64(intrinsic::bitOr(sign64, 9218868437227405312));
+        if mant != 0 { return rtSymPrintF64Io(9221120237041090560, io); };
+        return rtSymPrintF64Io(intrinsic::bitOr(sign64, 9218868437227405312), io);
     };
-    if exp = 0 && mant = 0 { return rtSymPrintF64(sign64); };
+    if exp = 0 && mant = 0 { return rtSymPrintF64Io(sign64, io); };
     // Widen exact f32 value to f64 bits and format cleanly
     e64 = 0;
     m64 = 0;
@@ -455,5 +460,5 @@ fn rtSymPrintF32(bitsIn: Int) -> Int ~ {
         e64 = exp - 127 + 1023;
         m64 = intrinsic::shl(mant, 29);
     };
-    return rtSymPrintF64(intrinsic::bitOr(intrinsic::bitOr(sign64, intrinsic::shl(e64, 52)), m64));
+    return rtSymPrintF64Io(intrinsic::bitOr(intrinsic::bitOr(sign64, intrinsic::shl(e64, 52)), m64), io);
 };

@@ -89,3 +89,12 @@ CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero 
 ### Updating `bootstrap/perf_budgets.json`
 - When an optimization reduces IR size or allocations significantly, tighten the baselines/ceilings in `bootstrap/perf_budgets.json` (typical headroom: +15% on IR bytes/`llvm.memcpy`/allocs/bytes, +25% with a +3 floor on `large`).
 - If a feature PR legitimately needs a higher budget, update `bootstrap/perf_budgets.json` in the same PR and explain the increase in the PR summary.
+
+## In-Process `F0`/`E0` Worker Threads
+
+Same-binary compiler runs (`startWorker` when `exe == currentExe()` and `TERSUS_INPROC_WORKERS != 0`) run `@__tersus_unit_frontend` (`F0`) and `@__tersus_unit_emitter` (`E0`) on dedicated in-process OS threads rather than `fork`/`exec` pipes:
+
+- `bootstrap/entry_fast.ll` spawns `mode = 2` worker threads via `@tersus_inproc_worker_trampoline`, storing the thread's private 4 KiB futex `IoCtx` mailbox pointer in freestanding `%fs:16` (`ctrl + 64`) before calling the unit entry point and clearing it on exit (`@tersus_inproc_worker_exited`).
+- `runtimeAbiIr()` gates inline `%fs:0` / `%fs:16` TLS reads on `@tersus_rt_state[slotThreadsStarted()] != 0` **and** `@tersus_rt_state[slotThreadBackend()] == 0` (freestanding Linux x86-64 only), so hosted (`extern fn`) glibc binaries keep using `hostedEntryShimIr`'s `@tersus_tls_cache_slot()` without touching glibc's `tcbhead_t`.
+- `lib/std/sys/console.tersus` (`rtReadByteIo` / `rtWrite*Io`), `lib/std/sys/io.tersus` (`rtArgCountIo` / `rtArgByteIo`), and `lib/std/sys/runtime.tersus` (`rtSymPrintF64Io` / `rtSymPrintF32Io`) capture stdout/stderr/floats in-memory with `pageAlloc`/`pageRemap`, validate the `"tersus-worker 1\n"` banner, record OOM/overflow failures in `mb + 88`, and reclaim `> 1 MiB` capture buffers after each request.
+- `closeWorker` stops and joins the thread (draining its TLS allocator cache via `tersus_alloc_thread_exit()`), unmaps the mailbox, and calls `systemTrimHeap()` to return empty slabs to the OS. Cross-binary Stage-2 fixpoints (`exe != currentExe()`) and `TERSUS_INPROC_WORKERS=0` fall back transparently to `std::process::Command` pipes.
