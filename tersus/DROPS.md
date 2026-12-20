@@ -39,7 +39,7 @@ used after replacement.
 | **affine** | no | only if the type says it has `Clone` | yes, at the end of its life, running its `Drop` | `impl Drop for T` |
 | **linear** | no | no | no: it has to be consumed | `linear struct`, `linear enum` |
 
-"Moved" is the old "plain / owning" row without the implicit copy; affine is moved plus a `Drop`. A type with a `Drop` is never Copy (the checker refuses `impl Copy` for it), and a type with a drop cannot be built by `array(n, x)` or `Array::boxed(n, x)` unless it is Clone, which is the container rule below arriving for free.
+"Moved" is the old "plain / owning" row without the implicit copy; affine is moved plus a `Drop`. A type with a `Drop` is never Copy (the checker refuses `impl Copy` for it), so it cannot be passed to the Copy-only `array(n, x)` builtin; instead use `Array::filled(n, x)` or `BoxSlice::filled(n, x)`, which require `Clone`.
 
 The kind of a type is that of its most restrictive part: a struct, enum, array or `Box` that holds a linear value is linear, one that holds an affine value is affine (the same walk as `needsDrop`, which is where it is computed). `List<T>` and `Array<T, N>` of such a type are refused for now (see Containers).
 
