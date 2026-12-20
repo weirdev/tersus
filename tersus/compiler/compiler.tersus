@@ -12,9 +12,9 @@ import std::pool { FixedThreadPool, ThreadPool };
 import std::sync::channel { MpmcChannel, RecvResult };
 import std::process { Output, id };
 import std::async::process { AsyncCommand };
-import data::codec::codec { Token, isRegionParamName, regionParamBase, pushIntDigits };
+import data::codec::codec { Token, pushIntDigits };
 import data::defs::defs { logicalModulePath };
-import data::meta::meta { FnKind, mirModelAttr };
+import data::meta::meta { mirModelAttr };
 import data::pathnames { importableModulePath };
 import data::prof::prof { profAllocIsEnabled };
 import data::reader::reader { tokenizeMirStr };
@@ -22,15 +22,16 @@ import data::validator::validator { LimitHints, ValidationOutcome };
 import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt, printFull };
 import mir::full::handoff { E0DirectUnit, E0EncodedEntry, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqProgram, e0ReqUnits, e0ReqEncode, e0ReqEmit };
 import mir::full::read { noFull };
-import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
+import mir::full::tokens { integerAt, name, quotedAt, regionEnd, sizeEnd, textAt, textStrAt, tokenLine, word, wordIs };
 import mir::full::write { compactProgramArena, outputFull, writeFull };
-import mir::instances::names { renderCopyType };
 import mir::ownership::mono { ownershipRows, protocolOf };
 import mir::ownership::refwrites { expandRefWrites };
 import mir::reachability::prune { pruneProgram };
 import mir::reader::reader { ghostProgramAt };
 import mir::writer::writer { writeProgramWithGhosts };
 
+import compiler::cliargs { CliArgs, parseCli };
+import compiler::clioutput { eprintLine, eprintStr, failLine, renderAssumptions, renderFunctionSig };
 import compiler::elf { AuditResult, auditElfPath };
 import compiler::os {
     DirListing, ExecOut, MaybeString, ReadBytes, Worker, absPath,
@@ -79,39 +80,6 @@ struct ValInfo {
 };
 impl Clone for ValInfo { };
 
-struct CliArgs {
-    pub ok: Bool,
-    pub error: String,
-    pub cmd: String,
-    pub target: String,
-    pub output: String,
-    pub stdRoot: String,
-    pub repoRoot: String,
-    pub cacheDir: String,
-    pub noPrelude: Bool,
-    pub checked: Bool,
-    pub mirGhostData: Bool,
-    pub checkFixpoints: Bool,
-    pub pkgRoots: List<PkgRoot>,
-    pub extraArgs: List<String>
-};
-impl Clone for CliArgs { };
-fn eprintLine(msg: &String) -> Int ~ {
-    d1 = msg.printError();
-    d2 = "\n".printError();
-    return 0;
-};
-fn eprintStr<'a>(msg: &Str<'a>) -> Int ~ {
-    d1 = msg.printError();
-    d2 = "\n".printError();
-    return 0;
-};
-fn failLine<'a>(prefix: &Str<'a>, msg: &String) -> Int ~ {
-    d1 = prefix.printError();
-    d2 = msg.printError();
-    d3 = "\n".printError();
-    return 0;
-};
 fn parsedFullErr(msg: String) -> ParsedFull ~ {
     return ParsedFull { ok: false, error: msg, program: noFull() };
 };
@@ -3082,42 +3050,6 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
     cLen = if size(&candSha.value.bytes) < 16 { size(&candSha.value.bytes) } else { 16 };
     return ValInfo { ok: true, error: String::new(), path: valBin, hash16: candSha.value.sub(0, cLen).toString() };
 };
-fn renderAssumptions(p: &FullProgram) -> String ~ {
-    res = String { bytes: List::withCapacity(256) };
-    for f in &p.functions {
-        if f.meta.kind = FnKind::ExternFn {
-            ln = if f.meta.spanLine > 0 { f.meta.spanLine } else { 1 };
-            cl = if f.meta.spanCol > 0 { f.meta.spanCol } else { 1 };
-            d0 = res.pushStrView("line ");
-            d1 = pushIntDigits(&mut res, ln);
-            d2 = res.pushByte(toByte(58));
-            d3 = pushIntDigits(&mut res, cl);
-            d4 = res.pushStrView(": extern fn ");
-            d5 = res.pushStr(&f.meta.externSymbol);
-            d6 = res.pushByte(toByte(10));
-        };
-        for b in &f.blocks {
-            for row in &b.lines {
-                if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
-                    tl = tokenLine(row);
-                    d0 = res.pushStr(&tl);
-                    d1 = res.pushByte(toByte(10));
-                };
-            };
-        };
-    };
-    for b in &p.entry.blocks {
-        for row in &b.lines {
-            if wordIs(row, 0, "assumes") || (wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom")) {
-                tl = tokenLine(row);
-                d0 = res.pushStr(&tl);
-                d1 = res.pushByte(toByte(10));
-            };
-        };
-    };
-    if size(&res.bytes) = 0 { return String::fromStr("No assumptions\n"); };
-    return res;
-};
 fn checkPostValidateErase(e0: &Worker, prog: FullProgram) -> StatusOut ~ {
     wg = withoutGenericProgram(prog);
     if !wg.ok { return statusErr(wg.error); };
@@ -3797,14 +3729,6 @@ fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emit
     };
     return runBootstrapSequentialMode(tc, val, &bp, checkFixpoints, emitSeedOut);
 };
-fn parsePkgRootArg(spec: &String) -> PkgRoot ~ {
-    eq = spec.find(toByte(61), 0);
-    if eq <= 0 || eq + 1 >= size(&spec.bytes) {
-        return PkgRoot { name: String::new(), path: String::new() };
-    };
-    return PkgRoot { name: spec.sub(0, eq).toString(), path: spec.sub(eq + 1, size(&spec.bytes)).toString() };
-};
-
 fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
     if size(&explicit.bytes) > 0 { return absPath(&explicit); };
     if size(&stdExplicit.bytes) > 0 {
@@ -3854,323 +3778,6 @@ fn defaultCacheDir() -> String ~ {
     ev3 = getEnvStr("HOME");
     if ev3.ok && size(&ev3.value.bytes) > 0 { return joinPathStr(&ev3.value, ".cache/tersus-native"); };
     return String::fromStr("/tmp/tersus-native-cache");
-};
-fn parseCli(argv: &List<String>) -> CliArgs ~ {
-    let emptyRoots: List<PkgRoot> = [];
-    let emptyExtra: List<String> = [];
-    out = CliArgs {
-        ok: true, error: String::new(), cmd: String::new(), target: String::new(), output: String::new(),
-        stdRoot: String::new(), repoRoot: String::new(), cacheDir: String::new(),
-        noPrelude: false, checked: false, mirGhostData: false,
-        checkFixpoints: false, pkgRoots: emptyRoots, extraArgs: emptyExtra
-    };
-    n = size(argv);
-    i = 0;
-    // Global flags before subcommand
-    while i < n && size(&out.cmd.bytes) = 0 [{ affirm i >= 0; affirm i <= n; }] ~ {
-        a = get(argv, i);
-        if a.eqStr("--no-prelude") {
-            out.noPrelude = true;
-            i = i + 1;
-        } else if a.eqStr("--freestanding-checked") {
-            out.checked = true;
-            i = i + 1;
-        } else if a.eqStr("--std-root") && i + 1 < n {
-            out.stdRoot = get(argv, i + 1).clone();
-            i = i + 2;
-        } else if a.eqStr("--repo-root") && i + 1 < n {
-            out.repoRoot = get(argv, i + 1).clone();
-            i = i + 2;
-        } else if a.eqStr("--cache-dir") && i + 1 < n {
-            out.cacheDir = get(argv, i + 1).clone();
-            i = i + 2;
-        } else if a.eqStr("--package-root") && i + 1 < n {
-            pr = parsePkgRootArg(get(argv, i + 1));
-            if size(&pr.name.bytes) = 0 {
-                out.ok = false;
-                out.error = String::fromStr("invalid --package-root (expected name=dir)");
-                return out;
-            };
-            out.pkgRoots.push(pr);
-            i = i + 2;
-        } else if a.startsWith("-") && !a.eqStr("-") {
-            out.ok = false;
-            out.error = "unknown option: ".concatString(a);
-            return out;
-        } else {
-            out.cmd = a.clone();
-            i = i + 1;
-        };
-    };
-
-    if size(&out.cmd.bytes) = 0 {
-        out.ok = false;
-        out.error = String::fromStr("usage: tersus [options] <check|llvm|build|run|mir|owned|assumptions|bootstrap|validate-self> ...");
-        return out;
-    };
-
-    // Command-specific arguments
-    if out.cmd.eqStr("replay-pass") {
-        if i + 1 < n {
-            out.target = get(argv, i).clone();
-            out.extraArgs = [get(argv, i + 1).clone()];
-            i = i + 2;
-        } else {
-            out.ok = false;
-            out.error = String::fromStr("usage: tersus replay-pass <fe|em> <req-file> [-o <out-file>]");
-            return out;
-        };
-        while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
-            a = get(argv, i);
-            if a.eqStr("-o") && i + 1 < n {
-                out.output = get(argv, i + 1).clone();
-                i = i + 2;
-            } else {
-                i = i + 1;
-            };
-        };
-        return out;
-    };
-    if out.cmd.eqStr("bootstrap") || out.cmd.eqStr("validate-self") {
-        while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
-            a = get(argv, i);
-            if a.eqStr("--check-fixpoints") {
-                out.checkFixpoints = true;
-                i = i + 1;
-            } else if a.eqStr("--parallel") {
-                out.extraArgs.push(String::fromStr("--parallel"));
-                i = i + 1;
-            } else if a.eqStr("--emit-seed") && i + 1 < n {
-                out.output = get(argv, i + 1).clone();
-                i = i + 2;
-            } else if a.eqStr("--emit-unit") && i + 2 < n {
-                out.target = get(argv, i + 1).clone();
-                out.output = get(argv, i + 2).clone();
-                i = i + 3;
-            } else if a.eqStr("--combine-seed") && i + 4 < n {
-                let files: List<String> = [get(argv, i + 1).clone(), get(argv, i + 2).clone(), get(argv, i + 3).clone()];
-                out.target = String::fromStr("combine");
-                out.extraArgs = files;
-                out.output = get(argv, i + 4).clone();
-                i = i + 5;
-            } else {
-                i = i + 1;
-            };
-        };
-        return out;
-    };
-
-    if out.cmd.eqStr("mir") {
-        while i < n && size(&out.target.bytes) = 0 [{ affirm i >= 0; affirm i <= n; }] ~ {
-            a = get(argv, i);
-            if a.eqStr("--ghost-data") {
-                out.mirGhostData = true;
-                i = i + 1;
-            } else {
-                out.target = a.clone();
-                i = i + 1;
-            };
-        };
-        if size(&out.target.bytes) = 0 {
-            out.ok = false;
-            out.error = String::fromStr("missing input file for mir");
-            return out;
-        };
-        return out;
-    };
-
-    if out.cmd.eqStr("build") {
-        while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
-            a = get(argv, i);
-            if a.eqStr("-o") && i + 1 < n {
-                out.output = get(argv, i + 1).clone();
-                i = i + 2;
-            } else if a.eqStr("--freestanding-checked") {
-                out.checked = true;
-                i = i + 1;
-            } else if size(&out.target.bytes) = 0 {
-                out.target = a.clone();
-                i = i + 1;
-            } else {
-                out.ok = false;
-                out.error = "unexpected argument to build: ".concatString(a);
-                return out;
-            };
-        };
-        if size(&out.target.bytes) = 0 || size(&out.output.bytes) = 0 {
-            out.ok = false;
-            out.error = String::fromStr("usage: tersus build <file|-> -o <output>");
-            return out;
-        };
-        return out;
-    };
-
-    if out.cmd.eqStr("run") {
-        if i >= n {
-            out.ok = false;
-            out.error = String::fromStr("usage: tersus run <file|-> [args...]");
-            return out;
-        };
-        out.target = get(argv, i).clone();
-        i = i + 1;
-        while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            out.extraArgs.push(get(argv, i).clone());
-            i = i + 1;
-        };
-        return out;
-    };
-
-    if out.cmd.eqStr("test") {
-        while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            out.extraArgs.push(get(argv, i).clone());
-            i = i + 1;
-        };
-        return out;
-    };
-
-    if out.cmd.eqStr("sig") {
-        if i >= n {
-            out.ok = false;
-            out.error = String::fromStr("missing input file");
-            return out;
-        };
-        out.target = get(argv, i).clone();
-        i = i + 1;
-        if i >= n {
-            out.ok = false;
-            out.error = String::fromStr("missing function name");
-            return out;
-        };
-        out.extraArgs.push(get(argv, i).clone());
-        return out;
-    };
-
-    if out.cmd.eqStr("check") || out.cmd.eqStr("llvm") || out.cmd.eqStr("owned") || out.cmd.eqStr("assumptions") {
-        if i >= n {
-            out.ok = false;
-            out.error = String::fromStr("missing input file");
-            return out;
-        };
-        out.target = get(argv, i).clone();
-        return out;
-    };
-
-    out.ok = false;
-    out.error = "unknown command: ".concatString(&out.cmd);
-    return out;
-};
-fn shortSigNameView<'a>(name: &Str<'a>) -> Str<'a> from name ~ {
-    n = name.bytes.len;
-    lastDollar = 0 - 1;
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = name.bytes.len; }] shrinks n - i {
-        if name.get(i) = toByte(36) { lastDollar = i; };
-        i = i + 1;
-    };
-    if lastDollar >= 0 && lastDollar + 1 < n { return name.sub(lastDollar + 1, n); };
-    return name.sub(0, n);
-};
-fn sigHeaderSection<'a>(ts: &List<Token>, label: &Str<'a>) -> List<String> ~ {
-    out = [];
-    i = 0;
-    while i + 1 < size(ts) [{ affirm i >= 0; }] ~ {
-        if wordIs(ts, i, label) {
-            c = numberAt(ts, i + 1);
-            if c >= 0 {
-                for j in 0..c {
-                    if i + 2 + j < size(ts) { out.push(textAt(ts, i + 2 + j)); };
-                };
-            };
-            return out;
-        };
-        i = i + 1;
-    };
-    return out;
-};
-fn sigHeaderReturn(ts: &List<Token>) -> List<Token> ~ {
-    i = 0;
-    while i + 1 < size(ts) [{ affirm i >= 0; }] ~ {
-        if wordIs(ts, i, "returns") {
-            if wordIs(ts, i + 1, "some") {
-                end = typeEnd(ts, i + 2);
-                if end > i + 2 { return sliceTokens(ts, i + 2, end); };
-            };
-            return [];
-        };
-        i = i + 1;
-    };
-    return [];
-};
-fn renderFunctionSig(prog: &FullProgram, query: &String) -> StatusOut ~ {
-    for f in &prog.functions {
-        fname = textStrAt(&f.header, 1);
-        short = shortSigNameView(&fname);
-        if fname.sameString(query) || short.sameString(query) {
-            tparams = sigHeaderSection(&f.header, "typeparams");
-            sparams = sigHeaderSection(&f.header, "sizeparams");
-            params = sigHeaderSection(&f.header, "params");
-            borrowed = sigHeaderSection(&f.header, "borrowed");
-            mBorrowed = sigHeaderSection(&f.header, "mutborrowed");
-            genParts = [];
-            for tp in &tparams { genParts.push(clone(tp)); };
-            realSizeCount = 0;
-            for sp in &sparams {
-                if isRegionParamName(sp) {
-                    genParts.push(regionParamBase(sp).concatStr(": Alloc"));
-                } else {
-                    genParts.push(clone(sp));
-                    realSizeCount = realSizeCount + 1;
-                };
-            };
-            head = String { bytes: List::withCapacity(128) };
-            d0 = head.pushStrView("fn ");
-            d1 = head.pushStrView(&short);
-            if size(genParts) > 0 {
-                d2 = head.pushByte(toByte(60));
-                for j in 0..size(genParts) {
-                    if j > 0 { d3 = head.pushStrView(", "); };
-                    d4 = head.pushStr(get(&genParts, j));
-                };
-                d5 = head.pushByte(toByte(62));
-            };
-            d6 = head.pushByte(toByte(40));
-            kept = size(params) - realSizeCount;
-            if kept < 0 { kept = 0; };
-            for pi in 0..kept {
-                if pi > 0 { d7 = head.pushStrView(", "); };
-                pid = get(&params, pi);
-                pname = clone(pid);
-                pty = String::fromStr("?");
-                for loc in &f.locals {
-                    if textAt(&loc.tokens, 1) = pid {
-                        tyStart = 4;
-                        if wordIs(&loc.tokens, 3, "some") {
-                            pname = textAt(&loc.tokens, 4);
-                            tyStart = 5;
-                        };
-                        pty = renderCopyType(&loc.tokens, tyStart, false);
-                    };
-                };
-                isMut = false;
-                for mb in &mBorrowed { if mb = pid { isMut = true; }; };
-                isBor = false;
-                for bo in &borrowed { if bo = pid { isBor = true; }; };
-                d8 = head.pushStr(&pname);
-                d9 = head.pushStrView(if isMut { ": &mut " } else if isBor { ": &" } else { ": " });
-                da = head.pushStr(&pty);
-            };
-            db = head.pushByte(toByte(41));
-            retToks = sigHeaderReturn(&f.header);
-            if size(retToks) > 0 {
-                rt = renderCopyType(&retToks, 0, false);
-                dc = head.pushStrView(" -> ");
-                dd = head.pushStr(&rt);
-            };
-            de = head.pushByte(toByte(10));
-            return statusOk(head);
-        };
-    };
-    return statusErr("function not found: ".concatString(query));
 };
 fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
     code = 0;
