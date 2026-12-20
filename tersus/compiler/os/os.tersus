@@ -1,9 +1,10 @@
 import std::cell { Cell };
+import std::core::types { Option };
 import std::core::storage { listByteFillFrom, listByteSlicePtr };
 import std::sys::mem { memCopy, rtLoadWord, slotFeUnitFn, slotEmUnitFn };
 import std::sys::alloc { systemTrimHeap };
 import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, rlimitStack, sysClose, sysFutexWait, sysFutexWakeOne, sysPrlimit64, sysRead, sysWriteNoSigpipe };
-import std::sys::sha256 { Sha256State, sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
+import std::sys::sha256 { sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
 import std::io::io { IoErrorKind, Read, SeekFrom, readAll, writeStr };
 import std::fs::fs;
 import std::fs::fs { FileType, Metadata, OpenOptions };
@@ -454,28 +455,29 @@ fn sha256FileStd(path: &String) -> MaybeString ~ {
     return MaybeString { ok: true, value: out };
 };
 
-fn stringToMemfd(name: &String, data: &String) -> Int ~ {
-    mr = Memfd::fromString(name, data, false);
-    if mr is Result::Err { return 0 - 1; };
-    return mr.unwrap().intoRawFd();
-};
-
 fn waitPidExit(pid: Int) -> Int ~ {
     wr = waitPid(pid);
     if wr is Result::Err { return 0 - 1; };
     return (wr as Result::Ok).value.exitCodeCompat();
 };
 
-fn execMemfdInDir(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool, workDir: &String) -> ExecOut ~ {
+fn execMemfdInDir(exe: &String, args: &List<String>, stdinText: &String, raiseStack: Bool, workDir: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    let inHold: Option<Memfd> = Option::None;
+    inCfg = Stdio::null();
+    if size(&stdinText.bytes) > 0 {
+        inR = Memfd::fromString(String::fromStr("t-stdin"), stdinText, false);
+        if inR is Result::Err { return bad; };
+        inM = inR.unwrap();
+        inCfg = Stdio::fromRawFd(inM.asRawFd());
+        inHold = Option::Some { value: inM };
+    };
     outR = Memfd::create(String::fromStr("t-out"), false);
     if outR is Result::Err { return bad; };
     outM = outR.unwrap();
     errR = Memfd::create(String::fromStr("t-err"), false);
     if errR is Result::Err { return bad; };
     errM = errR.unwrap();
-
-    inCfg = if inFd >= 0 { Stdio::fromRawFd(inFd) } else { Stdio::null() };
     cmd = Command::new(exe)
         .args(args)
         .currentDir(workDir)
@@ -500,8 +502,8 @@ fn execMemfdInDir(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool
 };
 
 // One-shot execution with memfd stdin/stdout/stderr: zero temp files, zero pipe deadlocks.
-fn execMemfd(exe: &String, args: &List<String>, inFd: Int, raiseStack: Bool) -> ExecOut ~ {
-    return execMemfdInDir(exe, args, inFd, raiseStack, String::new());
+fn execMemfd(exe: &String, args: &List<String>, stdinText: &String, raiseStack: Bool) -> ExecOut ~ {
+    return execMemfdInDir(exe, args, stdinText, raiseStack, String::new());
 };
 
 fn execInteractive(exe: &String, args: &List<String>) -> Int ~ {
@@ -516,16 +518,23 @@ fn execSealedFd(memFd: Int, progName: &String, args: &List<String>) -> Int ~ {
     return (sr as Result::Ok).value.exitCodeCompat();
 };
 
-fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, inFd: Int, workDir: &String) -> ExecOut ~ {
+fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, stdinText: &String, workDir: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    let inHold: Option<Memfd> = Option::None;
+    inCfg = Stdio::null();
+    if size(&stdinText.bytes) > 0 {
+        inR = Memfd::fromString(String::fromStr("t-cap-stdin"), stdinText, false);
+        if inR is Result::Err { return bad; };
+        inM = inR.unwrap();
+        inCfg = Stdio::fromRawFd(inM.asRawFd());
+        inHold = Option::Some { value: inM };
+    };
     outR = Memfd::create(String::fromStr("t-cap-out"), false);
     if outR is Result::Err { return bad; };
     outM = outR.unwrap();
     errR = Memfd::create(String::fromStr("t-cap-err"), false);
     if errR is Result::Err { return bad; };
     errM = errR.unwrap();
-
-    inCfg = if inFd >= 0 { Stdio::fromRawFd(inFd) } else { Stdio::null() };
     cmd = Command::fromExecFd(memFd, progName)
         .args(args)
         .currentDir(workDir)

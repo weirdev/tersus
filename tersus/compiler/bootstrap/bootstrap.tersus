@@ -1,7 +1,6 @@
 import std::core::storage { listReplace };
 import std::future::future { blockOn };
 import std::async::fs { readToString };
-import std::sys::linux { sysClose };
 import std::sys::mem { rtStateWordCount, slotThreadsStarted, slotThreadBackend, slotFeUnitFn, slotEmUnitFn, slotInprocIoActive };
 import std::async::combinators { join2 };
 import std::pool { FixedThreadPool, ThreadPool };
@@ -15,7 +14,7 @@ import compiler::os {
     execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured,
     getEnv, getEnvStr, getExePath, isFile, isFileAsync, joinPath, joinPathStr, monotonicMs,
     readFileAll, readFileAllAsync, renamePath,
-    sha256String, stringToMemfd,
+    sha256String,
     trimAsciiStr, unlinkPath,
     writeFileAtomic, writeFileMode
 };
@@ -324,7 +323,7 @@ fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLevel: S
     args.push(String::fromStr("-o"));
     args.push(clone(objTmp));
     args.push(clone(irTmp));
-    res = execMemfd(&clangPath, &args, 0 - 1, false);
+    res = execMemfd(&clangPath, &args, String::new(), false);
     d0 = unlinkPath(&irTmp);
     if !res.ok || res.code != 0 {
         d1 = unlinkPath(&objTmp);
@@ -356,7 +355,7 @@ fn linkFreestandingObjects(clangPath: String, objs: List<String>, outPath: Strin
     args.push(String::fromStr("-o"));
     args.push(clone(exeTmp));
     args = appendStrings(args, &objs);
-    res = execMemfd(&clangPath, &args, 0 - 1, false);
+    res = execMemfd(&clangPath, &args, String::new(), false);
     if !res.ok || res.code != 0 {
         d0 = unlinkPath(&exeTmp);
         return statusErr("clang link failed: ".concatString(&res.stderr));
@@ -376,7 +375,7 @@ fn linkFreestandingObjects(clangPath: String, objs: List<String>, outPath: Strin
 };
 fn clangSupportsLld(clangPath: &String) -> Bool ~ {
     let args: List<String> = [String::fromStr("-fuse-ld=lld"), String::fromStr("-Wl,--version")];
-    res = execMemfd(clangPath, &args, 0 - 1, false);
+    res = execMemfd(clangPath, &args, String::new(), false);
     return res.ok && res.code = 0;
 };
 
@@ -419,7 +418,7 @@ fn compileIrChunkOnWorker(clangPath: &String, ir: &String, objPath: &String, opt
     args.push(String::fromStr("-o"));
     args.push(clone(objTmp));
     args.push(clone(irTmp));
-    res = execMemfd(clangPath, &args, 0 - 1, false);
+    res = execMemfd(clangPath, &args, String::new(), false);
     d0 = unlinkPath(&irTmp);
     if !res.ok || res.code != 0 {
         d1 = unlinkPath(&objTmp);
@@ -597,7 +596,7 @@ fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, outPath
     args.push(String::fromStr("-o"));
     args.push(clone(exeTmp));
     args = appendStrings(args, &objs);
-    res = execMemfd(&clangPath, &args, 0 - 1, false);
+    res = execMemfd(&clangPath, &args, String::new(), false);
     if !res.ok || res.code != 0 {
         d0 = unlinkPath(&exeTmp);
         return statusErr("clang link failed: ".concatString(&res.stderr));
@@ -869,11 +868,8 @@ fn buildAndRunIrCaptured(tc: &Toolchain, ir: String, progArgs: List<String>, std
     built = materializeExecutable(tc, ir, clone(exePath), hosted, checked, String::fromStr("-O0"));
     if !built.ok { return execErr(built.error); };
 
-    inFd = if size(&stdinText.bytes) > 0 { stringToMemfd(String::fromStr("t-stdin"), &stdinText) } else { 0 - 1 };
-
     if hosted {
-        res = execMemfdInDir(&exePath, &progArgs, inFd, false, &workDir);
-        if inFd >= 0 { dC = sysClose(inFd); };
+        res = execMemfdInDir(&exePath, &progArgs, &stdinText, false, &workDir);
         d0 = unlinkPath(&exePath);
         return res;
     };
@@ -881,28 +877,22 @@ fn buildAndRunIrCaptured(tc: &Toolchain, ir: String, progArgs: List<String>, std
     rd = readFileAll(&exePath);
     d1 = unlinkPath(&exePath);
     if !rd.ok {
-        if inFd >= 0 { dC = sysClose(inFd); };
         return execErr(String::fromStr("could not read built executable"));
     };
     mfdR = Memfd::fromString(String::fromStr("tersus-trun"), &rd.value, true);
     if mfdR is Result::Err {
-        if inFd >= 0 { dC = sysClose(inFd); };
         return execErr(String::fromStr("kernel refused sealable memfd"));
     };
     sealedR = mfdR.unwrap().sealImmutable();
     if sealedR is Result::Err {
-        if inFd >= 0 { dC = sysClose(inFd); };
         return execErr(String::fromStr("could not stage or seal executable memfd"));
     };
     sealed = sealedR.unwrap();
     aud = auditElfSealedMemfd(&sealed);
     if !aud.ok {
-        if inFd >= 0 { dC = sysClose(inFd); };
         return execErr("sealed run audit failed: ".concatString(&aud.error));
     };
-    res = execSealedFdCaptured(sealed.asRawFd(), String::fromStr("tersus-prog"), &progArgs, inFd, &workDir);
-    if inFd >= 0 { dC = sysClose(inFd); };
-    return res;
+    return execSealedFdCaptured(sealed.asRawFd(), String::fromStr("tersus-prog"), &progArgs, &stdinText, &workDir);
 };
 fn appendBytes(out: List<Byte>, text: &String) -> List<Byte> ~ {
     res = out;
