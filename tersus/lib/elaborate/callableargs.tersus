@@ -1,0 +1,510 @@
+import data::ast::ast { AstBody, AstBounds, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstStatement, AstValue };
+import data::codec::codec { GenericArg, Type, catSStr, catStrS, catStrings, pushIntDigits };
+import data::defs::defs { FnTraitKind };
+import elaborate::calls { argsOfFn, scopeLookup, teHead };
+import elaborate::check { fnSigOf, mentionsParameter };
+import elaborate::core { holdsRef, unrefOf };
+import elaborate::expr { emitCtorValue, nodesOf, typed, typesHeads };
+import elaborate::out { emitBuiltinCall, emitCall, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitVal, emitValidations, emitVar };
+import elaborate::records { codecTypeAt, codecTypesAt, exprOf, listItems, nameText, nativeFn, signatureOf };
+import elaborate::state { BoundInfo, FnSig, ImplArgs, St, TE, Template, TyKind, argAt, firstText, indexIn, intText, isSize, isWholePackName, kindOf, namedTy, nth, render, tyAt, typeError, wrapTy, zonk };
+import elaborate::traits { ClosureCap, closureAbsorb, closureCaptureExpr, closureHasUnknown, closureKindRank, directFnArgRecord, emitSignature, emitTraitArgs, fnTraitKindOf, implFunctionNameStr, isFnTrait, matchTraitArg, namedFnRecord, ownerOfValue, pairKey, substSelfAs, substTraitArgs, traitFnNamed, traitFnOf };
+
+fn wrapperValue(st: St, wrapperName: &String, wrapperTy: Int, expected: Int, captures: &List<TE>, fields: &List<String>) -> St ~ {
+    noArgs = [];
+    st = emitCtorValue(st, clone(wrapperName), &noArgs, fields);
+    st = emitVal(st, st.nid);
+    fieldNodes = nodesOf(captures);
+    st = emitCall(st, st.nid, &fieldNodes);
+    st = typed(st, st.nid, wrapperTy, captures);
+    value = clone(st.te);
+    st = zonk(st, expected);
+    ek = kindOf(st, st.ty);
+    if ek = TyKind::Ref || ek = TyKind::MutRef {
+        key = "BorrowOf";
+        if ek = TyKind::MutRef { key = "BorrowMutOf"; };
+        borrowArgs = [value.node];
+        st = emitBuiltinCall(st, &key, &borrowArgs);
+        borrowNode = st.nid;
+        st = wrapTy(st, ek, wrapperTy);
+        values = [value];
+        st.ok = true;
+        return typed(st, borrowNode, st.ty, &values);
+    };
+    st.ok = true; st.te = value; return st;
+};
+
+fn sameCodecTypeModParams(a: &Type, aParams: &List<String>, b: &Type, bParams: &List<String>) -> Bool ~ {
+    if a is Type::TParam && b is Type::TParam {
+        an = (a as Type::TParam).name;
+        bn = (b as Type::TParam).name;
+        ai = indexIn(aParams, &an);
+        bi = indexIn(bParams, &bn);
+        if ai >= 0 || bi >= 0 { return ai = bi; };
+        return an = bn;
+    };
+    if a is Type::TRef && b is Type::TRef {
+        ar = a as Type::TRef; br = b as Type::TRef;
+        if ar.lt != br.lt { return false; };
+        return sameCodecTypeModParams(Box::unbox(ar.inner), aParams, Box::unbox(br.inner), bParams);
+    };
+    if a is Type::TMutRef && b is Type::TMutRef {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TMutRef).inner), aParams, Box::unbox((b as Type::TMutRef).inner), bParams);
+    };
+    if a is Type::TAddr && b is Type::TAddr {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TAddr).inner), aParams, Box::unbox((b as Type::TAddr).inner), bParams);
+    };
+    if a is Type::TBlock && b is Type::TBlock {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TBlock).inner), aParams, Box::unbox((b as Type::TBlock).inner), bParams);
+    };
+    if a is Type::TUninit && b is Type::TUninit {
+        return sameCodecTypeModParams(Box::unbox((a as Type::TUninit).inner), aParams, Box::unbox((b as Type::TUninit).inner), bParams);
+    };
+    if a is Type::TArray && b is Type::TArray {
+        aa = a as Type::TArray;
+        ba = b as Type::TArray;
+        return aa.size = ba.size && sameCodecTypeModParams(Box::unbox(aa.elem), aParams, Box::unbox(ba.elem), bParams);
+    };
+    if a is Type::TNamed && b is Type::TNamed {
+        an = a as Type::TNamed;
+        bn = b as Type::TNamed;
+        if an.base != bn.base || size(&an.args) != size(&bn.args) { return false; };
+        for i in 0..size(&an.args) {
+            la = get(&an.args, i);
+            ra = get(&bn.args, i);
+            if la is GenericArg::TypeArg && ra is GenericArg::TypeArg {
+                lt = (la as GenericArg::TypeArg).ty;
+                rt = (ra as GenericArg::TypeArg).ty;
+                if !sameCodecTypeModParams(&lt, aParams, &rt, bParams) { return false; };
+            } else if la is GenericArg::SizeArg && ra is GenericArg::SizeArg {
+                if (la as GenericArg::SizeArg).sz != (ra as GenericArg::SizeArg).sz { return false; };
+            } else {
+                return false;
+            };
+        };
+        return true;
+    };
+    if a is Type::TTuple && b is Type::TTuple {
+        at = a as Type::TTuple;
+        bt = b as Type::TTuple;
+        if size(&at.elems) != size(&bt.elems) { return false; };
+        for i in 0..size(&at.elems) {
+            if !sameCodecTypeModParams(get(&at.elems, i), aParams, get(&bt.elems, i), bParams) { return false; };
+        };
+        return true;
+    };
+    return a = b;
+};
+fn matchingFnTraitForOwner(st: &St, owner: &String, targetTrait: &String, targetTfAt: Int, targetParams: &List<String>) -> String ~ {
+    tk = fnTraitKindOf(st, targetTrait);
+    if tk is Option::None { return String::new(); };
+    if (tk as Option::Some).value = FnTraitKind::Fn {
+        if HashMap::contains(&st.implArgs, pairKey(targetTrait, owner)) { return clone(targetTrait); };
+        return String::new();
+    };
+    targetTf = traitFnOf(st, targetTfAt);
+    targetSig = signatureOf(&st.nodes, targetTf.sig);
+    targetPtys = codecTypesAt(&st.nodes, targetSig.ts);
+    targetRet = codecTypeAt(&st.nodes, targetSig.ret);
+    targetHasContract = size(listItems(&st.nodes, targetTf.ins)) > 0 || size(listItems(&st.nodes, targetTf.outs)) > 0;
+    for fi in 0..st.defState.fnTraitKinds.size() {
+        if fi < st.defState.fnTraitKinds.size() {
+            e = st.defState.fnTraitKinds.entryRef(fi);
+            if ((*e).value = FnTraitKind::Fn || (*e).value = FnTraitKind::FnThin) && HashMap::contains(&st.implArgs, pairKey(&(*e).key, owner)) {
+                cpIdx = st.traitParams.lookupIndex(&(*e).key);
+                cfIdx = st.traitFns.lookupIndex(&(*e).key);
+                candTfAt = if cfIdx >= 0 { traitFnNamed(st, st.traitFns.valueRefAt(cfIdx), "call") } else { 0 - 1 };
+                candParamsLen = if cpIdx >= 0 { size(st.traitParams.valueRefAt(cpIdx)) } else { 0 };
+                if candParamsLen = size(targetParams) && candTfAt >= 0 {
+                    candParams = if cpIdx >= 0 { clone(*st.traitParams.valueRefAt(cpIdx)) } else { [] };
+                    candTf = traitFnOf(st, candTfAt);
+                    candHasContract = size(listItems(&st.nodes, candTf.ins)) > 0 || size(listItems(&st.nodes, candTf.outs)) > 0;
+                    candSig = signatureOf(&st.nodes, candTf.sig);
+                    candPtys = codecTypesAt(&st.nodes, candSig.ts);
+                    candRet = codecTypeAt(&st.nodes, candSig.ret);
+                    if !targetHasContract && !candHasContract && size(&candPtys) = size(&targetPtys) && sameCodecTypeModParams(&candRet, &candParams, &targetRet, targetParams) {
+                        okAll = true;
+                        j = 1;
+                        while j < size(&candPtys) && j < size(&targetPtys) && okAll [{ affirm j >= 1; }] shrinks size(candPtys) - j {
+                            if !sameCodecTypeModParams(get(&candPtys, j), &candParams, get(&targetPtys, j), targetParams) { okAll = false; };
+                            j = j + 1;
+                        };
+                        if okAll { return clone((*e).key); };
+                    };
+                };
+            };
+        };
+    };
+    return String::new();
+};
+fn wrapRefFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE, refTy: Int) -> St ~ {
+    st = zonk(st, expected);
+    ek = kindOf(&st, st.ty);
+    if ek = TyKind::Ref || ek = TyKind::MutRef { st.ok = false; return st; };
+    if st.defChecking || mentionsParameter(&st, refTy) || closureHasUnknown(&st, refTy) { st.ok = false; return st; };
+    tk = fnTraitKindOf(&st, &b.n);
+    if tk is Option::None || (tk as Option::Some).value = FnTraitKind::FnThin { st.ok = false; return st; };
+    innerTy = argAt(&st, refTy, 0);
+    st = ownerOfValue(st, String::fromStr("call"), innerTy);
+    if st.status != 0 { st.ok = false; st.status = 0; stu18 = String::new(); st.msg = stu18; return st; };
+    owner = firstText(&st.names);
+    if size(owner.bytes) = 0 { st.ok = false; return st; };
+    traitFnsList = HashMap::lookup(&st.traitFns, &b.n, []);
+    tfAt = traitFnNamed(st, &traitFnsList, "call");
+    if tfAt < 0 { st.ok = false; return st; };
+    tf = traitFnOf(st, tfAt);
+    traitParams = HashMap::lookup(&st.traitParams, &b.n, []);
+    fnTrait = matchingFnTraitForOwner(&st, &owner, &b.n, tfAt, &traitParams);
+    st = fnSigOf(st, tf.ps, tf.sig);
+    if st.status != 0 { st.ok = false; st.status = 0; stu19 = String::new(); st.msg = stu19; return st; };
+    callFs = clone(st.fnSig);
+    traitArgs = [];
+    callFnName = String::new();
+    term = 0 - 1;
+    bodyName = catSStr(clone(owner), "$body");
+    if size(fnTrait.bytes) > 0 && HashMap::contains(&st.implArgs, pairKey(&fnTrait, &owner)) {
+        ia = HashMap::lookup(&st.implArgs, pairKey(&fnTrait, &owner), ImplArgs { ty: 0, args: [], tyNode: 0 - 1, argsNode: 0 - 1 });
+        for g in &ia.args {
+            if !isSize(&st, g) {
+                if mentionsParameter(&st, g) { st.ok = false; return st; };
+                traitArgs.push(g);
+            };
+        };
+        if size(&traitArgs) != size(&traitParams) { st.ok = false; return st; };
+        callFnName = implFunctionNameStr(&owner, &fnTrait, "call");
+        rec = directFnArgRecord(&st, &callFnName);
+        if rec.ok { term = rec.term; };
+    } else if HashMap::contains(&st.fns, &bodyName) {
+        rec = namedFnRecord(&st, &bodyName);
+        if !rec.ok { st.ok = false; return st; };
+        st = fnSigOf(st, rec.ps, rec.sig);
+        if st.status != 0 { st.ok = false; st.status = 0; stu20 = String::new(); st.msg = stu20; return st; };
+        bodyFs = clone(st.fnSig);
+        if size(bodyFs.ptys) != size(callFs.ptys) || size(callFs.ptys) = 0 || closureKindRank(&st, &bodyFs, false) > 1 {
+            st.ok = false; return st;
+        };
+        argNames = [];
+        argVals = [];
+        j = 1;
+        while j < size(callFs.ptys) [{ affirm j >= 1; affirm j <= size(callFs.ptys); affirm j <= size(bodyFs.ptys); }] shrinks size(callFs.ptys) - j {
+            st = matchTraitArg(st, &traitParams, get(callFs.ptys, j), get(bodyFs.ptys, j), argNames, argVals);
+            if !st.ok { st.ok = false; st.status = 0; stu21 = String::new(); st.msg = stu21; return st; };
+            argNames = clone(st.names);
+            argVals = typesHeads(&st.tes);
+            j = j + 1;
+        };
+        st = matchTraitArg(st, &traitParams, callFs.rty, bodyFs.rty, argNames, argVals);
+        if !st.ok { st.ok = false; st.status = 0; stu22 = String::new(); st.msg = stu22; return st; };
+        argNames = clone(st.names);
+        argVals = typesHeads(&st.tes);
+        for p in &traitParams {
+            at = indexIn(&argNames, p);
+            if at < 0 || at >= size(argVals) { st.ok = false; return st; };
+            traitArgs.push(get(argVals, at));
+        };
+        callFnName = bodyName;
+        term = rec.term;
+    } else {
+        st.ok = false; return st;
+    };
+    wrapperName = catStrings(catSStr(catStrS("$fnref$", &st.unitKey), "$"), intText(st.next));
+    p9v2 = st.next + 1; st.next = p9v2;
+    st = namedTy(st, clone(wrapperName), []);
+    wrapperTy = st.ty;
+    wrapperParams = clone(callFs.params);
+    wrapperPtys = [];
+    i = 0;
+    while i < size(callFs.ptys) [{ affirm i >= 0; affirm i <= size(callFs.ptys); }] shrinks size(callFs.ptys) - i {
+        st = substSelfAs(st, &wrapperName, wrapperTy, get(callFs.ptys, i));
+        st = substTraitArgs(st, &traitParams, &traitArgs, st.ty);
+        wrapperPtys.push(st.ty);
+        i = i + 1;
+    };
+    st = substSelfAs(st, &wrapperName, wrapperTy, callFs.rty);
+    st = substTraitArgs(st, &traitParams, &traitArgs, st.ty);
+    wrapperFs = FnSig { params: wrapperParams, ptys: clone(wrapperPtys), rty: st.ty, sizes: [], types: [], writes: [], froms: [] };
+    noNames = [];
+    noVals = [];
+    noProofs = [];
+    st = emitName(st, clone(wrapperName));
+    structName = st.nid;
+    st = emitNames(st, &noNames);
+    structParams = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Fields { value: AstFields::End });
+    structFields = st.nid;
+    st = emitName(st, String::fromStr("$target"));
+    targetName = st.nid;
+    st = emitType(st, refTy);
+    ndEm9 = AstNode::Field { value: AstField { n: targetName, ty: st.nid, isPub: false } }; dEm9 = emitIn(&mut st, ndEm9);
+    ndEm9 = AstNode::Fields { value: AstFields::Cons { head: st.nid, tail: structFields } }; dEm9 = emitIn(&mut st, ndEm9);
+    structFields = st.nid;
+    st = emitValidations(st, &noVals);
+    ndEm9 = AstNode::Statement { value: AstStatement::StructDef { n: structName, ps: structParams, fs: structFields, vs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    st = closureAbsorb(st, st.nid);
+    if st.status != 0 { return st; };
+    if term < 0 {
+        dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+        term = st.nid;
+    };
+    target = ClosureCap { name: String::fromStr("$target"), ty: innerTy, field: refTy, updated: false, moved: false, isLinear: false };
+    st = closureCaptureExpr(st, &target, false);
+    recvNode = st.nid;
+    callArgs = [recvNode];
+    at = 1;
+    while at < size(wrapperFs.params) [{ affirm at >= 1; }] shrinks size(wrapperFs.params) - at {
+        st = emitVar(st, clone(get(wrapperFs.params, at)));
+        callArgs.push(st.nid);
+        at = at + 1;
+    };
+    st = emitVar(st, callFnName);
+    callFunct = st.nid;
+    st = emitCall(st, callFunct, &callArgs);
+    ndEm9 = AstNode::Statement { value: AstStatement::Return { e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    bodyStmts = [st.nid];
+    st = emitStatements(st, &bodyStmts);
+    bodyNode = st.nid;
+    st = emitSignature(st, &wrapperFs);
+    sigNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: term, stmts: bodyNode } });
+    fnBody = st.nid;
+    st = emitNames(st, &wrapperFs.params);
+    fnParams = st.nid;
+    st = emitProofs(st, &noProofs);
+    fnExports = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: fnParams, ins: tf.ins, outs: tf.outs, body: fnBody, exports: fnExports } });
+    fnValue = st.nid;
+    st = emitVal(st, fnValue);
+    fnExpr = st.nid;
+    st = emitName(st, implFunctionNameStr(&wrapperName, &b.n, "call"));
+    fnNameNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
+    fnStmt = st.nid;
+    implFns = [fnStmt];
+    st = emitStatements(st, &implFns);
+    implFnsNode = st.nid;
+    st = emitName(st, clone(b.n));
+    traitNameNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::OptName { value: AstOptName::SomeName { n: traitNameNode } });
+    traitNode = st.nid;
+    st = emitTraitArgs(st, &traitArgs);
+    implArgsNode = st.nid;
+    st = emitName(st, clone(wrapperName));
+    implName = st.nid;
+    st = emitType(st, wrapperTy);
+    implTy = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
+    ndEm9 = AstNode::Statement { value: AstStatement::ImplDef { traitName: traitNode, args: implArgsNode, n: implName, ty: implTy, bs: st.nid, xs: implFnsNode } }; dEm9 = emitIn(&mut st, ndEm9);
+    st = closureAbsorb(st, st.nid);
+    if st.status != 0 { return st; };
+    captures = [argTE];
+    fieldNames = [String::fromStr("$target")];
+    return wrapperValue(st, &wrapperName, wrapperTy, expected, &captures, &fieldNames);
+};
+fn wrapFnArg(st: St, b: &BoundInfo, expected: Int, argTE: TE) -> St ~ {
+    st = zonk(st, teHead(&argTE));
+    valueTy = st.ty;
+    value = tyAt(&st, valueTy);
+    if value.kind = TyKind::Ref { return wrapRefFnArg(st, b, expected, argTE, valueTy); };
+    if value.kind != TyKind::Fn { st.ok = false; return st; };
+    ex = exprOf(&st, argTE.node);
+    fnName = String::new();
+    if ex is AstExpression::Var { fnName = nameText(&st.nodes, (ex as AstExpression::Var).n); };
+    inScopeTy = scopeLookup(&st, &fnName);
+    direct = HashMap::contains(&st.fns, &fnName) && (inScopeTy < 0 || (size(st.current.bytes) = 0 && inScopeTy = HashMap::lookup(&st.fns, &fnName, 0 - 1)));
+    rec = nativeFn(&st.nodes, 0 - 1);
+    valuePtys = argsOfFn(&value);
+    valueRty = nth(&value.args, size(value.args) - 1);
+    sourceParams = [];
+    if direct {
+        if st.defChecking || HashMap::contains(&st.templates, &fnName) { st.ok = false; return st; };
+        rec = directFnArgRecord(&st, &fnName);
+        if !rec.ok { st.ok = false; return st; };
+        st = fnSigOf(st, rec.ps, rec.sig);
+        if st.status != 0 { st.ok = false; st.status = 0; stu23 = String::new(); st.msg = stu23; return st; };
+        namedFs = clone(st.fnSig);
+        if size(namedFs.sizes) > 0 || size(namedFs.types) > 0 || size(namedFs.writes) > 0 || size(namedFs.froms) > 0 { st.ok = false; return st; };
+        valuePtys = namedFs.ptys;
+        valueRty = namedFs.rty;
+        sourceParams = namedFs.params;
+    } else {
+        if st.defChecking || mentionsParameter(&st, valueTy) || closureHasUnknown(&st, valueTy) { return typeError(st, String::fromStr("adapting a function value to a function trait requires a concrete signature outside a bounded function body")); };
+        for t in &valuePtys {
+            if kindOf(&st, t) = TyKind::MutRef { return typeError(st, String::fromStr("a function value with an update parameter cannot satisfy a function-trait bound")); };
+        };
+        st = holdsRef(st, valueRty);
+        if st.status != 0 { return st; };
+        if st.ok { return typeError(st, String::fromStr("a function value returning a reference cannot satisfy a function-trait bound")); };
+    };
+    traitFnsList = HashMap::lookup(&st.traitFns, &b.n, []);
+    tfAt = traitFnNamed(st, &traitFnsList, "call");
+    if tfAt < 0 { st.ok = false; return st; };
+    tf = traitFnOf(st, tfAt);
+    traitParams = HashMap::lookup(&st.traitParams, &b.n, []);
+    st = fnSigOf(st, tf.ps, tf.sig);
+    if st.status != 0 { st.ok = false; st.status = 0; stu24 = String::new(); st.msg = stu24; return st; };
+    callFs = clone(st.fnSig);
+    if size(valuePtys) + 1 != size(callFs.ptys) { st.ok = false; return st; };
+    argNames = [];
+    argVals = [];
+    j = 1;
+    while j < size(callFs.ptys) [{ affirm j >= 1; affirm j <= size(callFs.ptys); affirm j - 1 <= size(valuePtys); }] shrinks size(callFs.ptys) - j {
+        st = matchTraitArg(st, &traitParams, get(callFs.ptys, j), get(valuePtys, j - 1), argNames, argVals);
+        if !st.ok { st.ok = false; st.status = 0; stu25 = String::new(); st.msg = stu25; return st; };
+        argNames = clone(st.names);
+        argVals = typesHeads(&st.tes);
+        j = j + 1;
+    };
+    st = matchTraitArg(st, &traitParams, callFs.rty, valueRty, argNames, argVals);
+    if !st.ok { st.ok = false; st.status = 0; stu26 = String::new(); st.msg = stu26; return st; };
+    argNames = clone(st.names);
+    argVals = typesHeads(&st.tes);
+    traitArgs = [];
+    for p in &traitParams {
+        at = indexIn(&argNames, p);
+        if at < 0 || at >= size(argVals) { st.ok = false; return st; };
+        traitArgs.push(get(argVals, at));
+    };
+    wrapperName = String::new();
+    fieldNames = [];
+    captures = [];
+    if direct {
+        d0 = wrapperName.pushStr(fnName);
+        d1 = wrapperName.pushStrView("$fn$");
+        d2 = wrapperName.pushStr(&b.n);
+        for t in &traitArgs {
+            d3 = wrapperName.pushStrView("$a");
+            d4 = wrapperName.pushStr(render(&st, t));
+        };
+    } else {
+        d0 = wrapperName.pushStrView("$fnvalue$");
+        d1 = wrapperName.pushStr(&st.unitKey);
+        d2 = wrapperName.pushByte(toByte(36));
+        d3 = pushIntDigits(&mut wrapperName, st.next);
+        st.next = st.next + 1;
+        fieldNames = [String::fromStr("$target")];
+        captures = [argTE];
+    };
+    st = namedTy(st, clone(wrapperName), []);
+    wrapperTy = st.ty;
+    if !HashSet::contains(&st.impls, pairKey(&b.n, &wrapperName)) {
+        wrapperParams = clone(callFs.params);
+        if direct {
+            wrapperParams = [];
+            if size(callFs.params) > 0 { wrapperParams.push(clone(get(callFs.params, 0))); };
+            for p in &sourceParams { wrapperParams.push(clone(p)); };
+        };
+        wrapperPtys = [];
+        i = 0;
+        while i < size(callFs.ptys) [{ affirm i >= 0; affirm i <= size(callFs.ptys); }] shrinks size(callFs.ptys) - i {
+            st = substSelfAs(st, &wrapperName, wrapperTy, get(callFs.ptys, i));
+            st = substTraitArgs(st, &traitParams, &traitArgs, st.ty);
+            wrapperPtys.push(st.ty);
+            i = i + 1;
+        };
+        st = substSelfAs(st, &wrapperName, wrapperTy, callFs.rty);
+        st = substTraitArgs(st, &traitParams, &traitArgs, st.ty);
+        wrapperFs = FnSig { params: wrapperParams, ptys: clone(wrapperPtys), rty: st.ty, sizes: [], types: [], writes: [], froms: [] };
+        noNames = [];
+        noVals = [];
+        noProofs = [];
+        st = emitName(st, clone(wrapperName));
+        structName = st.nid;
+        st = emitNames(st, &noNames);
+        structParams = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Fields { value: AstFields::End });
+        structFields = st.nid;
+        if !direct {
+            st = emitName(st, String::fromStr("$target"));
+            targetName = st.nid;
+            st = emitType(st, valueTy);
+            ndEm9 = AstNode::Field { value: AstField { n: targetName, ty: st.nid, isPub: false } }; dEm9 = emitIn(&mut st, ndEm9);
+            ndEm9 = AstNode::Fields { value: AstFields::Cons { head: st.nid, tail: structFields } }; dEm9 = emitIn(&mut st, ndEm9);
+            structFields = st.nid;
+        };
+        st = emitValidations(st, &noVals);
+        ndEm9 = AstNode::Statement { value: AstStatement::StructDef { n: structName, ps: structParams, fs: structFields, vs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        st = closureAbsorb(st, st.nid);
+        if st.status != 0 { return st; };
+        term = rec.term;
+        ins = rec.ins;
+        outs = rec.outs;
+        if direct {
+            st = emitVar(st, clone(fnName));
+        } else {
+            dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+            term = st.nid;
+            ins = tf.ins;
+            outs = tf.outs;
+            target = ClosureCap { name: String::fromStr("$target"), ty: valueTy, field: valueTy, updated: false, moved: false, isLinear: false };
+            st = closureCaptureExpr(st, &target, true);
+        };
+        callFunct = st.nid;
+        callArgs = [];
+        at = 1;
+        while at < size(wrapperFs.params) [{ affirm at >= 1; }] shrinks size(wrapperFs.params) - at {
+            st = emitVar(st, clone(get(wrapperFs.params, at)));
+            callArgs.push(st.nid);
+            at = at + 1;
+        };
+        st = emitCall(st, callFunct, &callArgs);
+        ndEm9 = AstNode::Statement { value: AstStatement::Return { e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        bodyStmts = [st.nid];
+        st = emitStatements(st, &bodyStmts);
+        bodyNode = st.nid;
+        st = emitSignature(st, &wrapperFs);
+        sigNode = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: term, stmts: bodyNode } });
+        fnBody = st.nid;
+        st = emitNames(st, &wrapperFs.params);
+        fnParams = st.nid;
+        st = emitProofs(st, &noProofs);
+        fnExports = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: fnParams, ins: ins, outs: outs, body: fnBody, exports: fnExports } });
+        fnValue = st.nid;
+        st = emitVal(st, fnValue);
+        fnExpr = st.nid;
+        st = emitName(st, implFunctionNameStr(&wrapperName, &b.n, "call"));
+        fnNameNode = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
+        fnStmt = st.nid;
+        implFns = [fnStmt];
+        st = emitStatements(st, &implFns);
+        implFnsNode = st.nid;
+        st = emitName(st, clone(b.n));
+        traitNameNode = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::OptName { value: AstOptName::SomeName { n: traitNameNode } });
+        traitNode = st.nid;
+        st = emitTraitArgs(st, &traitArgs);
+        implArgsNode = st.nid;
+        st = emitName(st, clone(wrapperName));
+        implName = st.nid;
+        st = emitType(st, wrapperTy);
+        implTy = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
+        ndEm9 = AstNode::Statement { value: AstStatement::ImplDef { traitName: traitNode, args: implArgsNode, n: implName, ty: implTy, bs: st.nid, xs: implFnsNode } }; dEm9 = emitIn(&mut st, ndEm9);
+        st = closureAbsorb(st, st.nid);
+        if st.status != 0 { return st; };
+    };
+    return wrapperValue(st, &wrapperName, wrapperTy, expected, &captures, &fieldNames);
+};
+fn wrapFnArgs(st: St, tm: &Template, pts: &List<Int>, inferred: &List<TE>) -> St ~ {
+    args = clone(inferred);
+    for b in &tm.bounds {
+        if isFnTrait(&st, &b.n) && !isWholePackName(&b.p) {
+            found = 0 - 1;
+            i = 0;
+            while i < size(tm.ptys) && i < size(args) [{ affirm i >= 0; affirm i <= size(tm.ptys); affirm i <= size(args); }] shrinks size(tm.ptys) - i {
+                st = zonk(st, get(tm.ptys, i));
+                u = unrefOf(st, st.ty);
+                if kindOf(st, u) = TyKind::Param && tyAt(st, u).name = clone(b.p) { found = i; };
+                i = i + 1;
+            };
+            if found >= 0 && found < size(args) && found < size(pts) {
+                st = wrapFnArg(st, b, get(pts, found), clone(get(args, found)));
+                if st.status != 0 { return st; };
+                if st.ok { args.set(found, clone(st.te)); };
+            };
+        };
+    };
+    st.tes = args; return st;
+};
