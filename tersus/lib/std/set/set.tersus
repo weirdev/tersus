@@ -1,7 +1,8 @@
 import std::string { String, Str };
 import std::core::types { List };
 import std::core::ownership { Clone };
-import std::eq { Eq };
+import std::core::convert { ToOwned };
+import std::eq { Eq, Equivalent };
 import std::ops { Hash };
 
 // Dedicated open-addressed HashSet<K> with dense contiguous keys:
@@ -40,14 +41,13 @@ fn zeroIntsSet(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) 
     return out;
 };
 
-fn findSetSlot<K: Eq>(index: &List<Int>, hashes: &List<Int>, keys: &List<K>, k: &K, h: Int) -> Int [{
+fn findSetSlot<K, Q: Equivalent<K>>(index: &List<Int>, hashes: &List<Int>, keys: &List<K>, k: &Q, h: Int) -> Int [{
     affirm h >= 0;
 }] [{
     affirm return >= 0 - 1;
     affirm return < size(index);
     affirm return >= 0 => get(index, return) - 1 >= 0;
     affirm return >= 0 => get(index, return) - 1 < size(keys);
-    affirm return >= 0 => get(keys, get(index, return) - 1) = k;
 }] {
     cap = size(index);
     if cap < 1 || size(hashes) != cap { return 0 - 1; };
@@ -64,7 +64,7 @@ fn findSetSlot<K: Eq>(index: &List<Int>, hashes: &List<Int>, keys: &List<K>, k: 
         if raw = 0 { return 0 - 1; };
         ki = raw - 1;
         if ki >= 0 && ki < size(keys) && get(hashes, idx) = h {
-            if get(keys, ki) = k { return idx; };
+            if k.equivalent(&get(keys, ki)) { return idx; };
         };
         if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
         step = step + 1;
@@ -303,7 +303,7 @@ fn hashSetRetainIf<K: Hash + Eq + Clone, F: Fn(&self, &K) -> Bool>(s: &HashSet<K
 
 // Operations requiring no Clone bound on K
 impl<K: Hash + Eq> HashSet<K> {
-    fn contains(self: &Self, k: &K) -> Bool [{ }] [{ }] {
+    fn contains<Q>(self: &Self, k: &Q) -> Bool [{ }] [{ }] where Q: Hash + Equivalent<K> {
         return findSetSlot(self.index, self.hashes, self.keys, k, Hash::hash(k)) >= 0;
     };
 
@@ -329,6 +329,34 @@ impl<K: Hash + Eq> HashSet<K> {
         slot = findSetInsertSlot(&(*self).index, h);
         pos = size((*self).keys);
         push(&mut (*self).keys, k);
+        set(&mut (*self).index, slot, pos + 1);
+        set(&mut (*self).hashes, slot, h);
+        return true;
+    };
+
+    fn insertBorrowed<Q>(self: &mut Self, k: &Q) -> Bool writes(self) [{ }] [{
+        affirm size((*self).keys) >= old(size((*self).keys));
+        affirm size((*self).keys) <= old(size((*self).keys)) + 1;
+    }] where Q: Hash + Equivalent<K> + ToOwned<K> {
+        h = Hash::hash(k);
+        if findSetSlot(&(*self).index, &(*self).hashes, &(*self).keys, k, h) >= 0 { return false; };
+        ownedKey = k.toOwned();
+        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).keys) + 1) * 4 > size((*self).index) * 3 {
+            curCap = size((*self).index);
+            newCap = if curCap < 8 { 8 } else { curCap + curCap };
+            (ni, nh) = rehashSetIndex(&(*self).index, &(*self).hashes, newCap);
+            (*self).index = ni;
+            (*self).hashes = nh;
+            slot = findSetInsertSlot(&(*self).index, h);
+            pos = size((*self).keys);
+            push(&mut (*self).keys, ownedKey);
+            set(&mut (*self).index, slot, pos + 1);
+            set(&mut (*self).hashes, slot, h);
+            return true;
+        };
+        slot = findSetInsertSlot(&(*self).index, h);
+        pos = size((*self).keys);
+        push(&mut (*self).keys, ownedKey);
         set(&mut (*self).index, slot, pos + 1);
         set(&mut (*self).hashes, slot, h);
         return true;
@@ -380,7 +408,10 @@ fn setKeyIndex<K: Hash + Eq>(s: &HashSet<K>, k: &K) -> Int [{ }] [{
     affirm return < 0 => setKeyScanFrom(s.keys, k, 0) = size(s.keys);
 }] {
     slot = findSetSlot(&s.index, &s.hashes, &s.keys, k, Hash::hash(k));
-    if slot >= 0 { return get(s.index, slot) - 1; };
+    if slot >= 0 {
+        ki = get(s.index, slot) - 1;
+        if ki >= 0 && ki < size(s.keys) && get(s.keys, ki) = k { return ki; };
+    };
     j = setKeyScanFrom(&s.keys, k, 0);
     if j < size(s.keys) { return j; };
     return 0 - 1;
@@ -512,10 +543,10 @@ impl<K: Hash + Eq> Eq for HashSet<K> {
 };
 
 impl<K: Hash + Eq + Clone> HashSet<K> {
-    fn remove(self: &mut Self, k: &K) -> Bool writes(self) [{ }] [{
+    fn remove<Q>(self: &mut Self, k: &Q) -> Bool writes(self) [{ }] [{
         affirm size((*self).keys) <= old(size((*self).keys));
         affirm size((*self).keys) >= old(size((*self).keys)) - 1;
-    }] {
+    }] where Q: Hash + Equivalent<K> {
         h = Hash::hash(k);
         s = findSetSlot(&(*self).index, &(*self).hashes, &(*self).keys, k, h);
         if s < 0 { return false; };
