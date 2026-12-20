@@ -8,6 +8,12 @@ unless the task explicitly requires it. Update affected library code, examples,
 tests, documentation, and bootstrap artifacts as appropriate, and explain the
 resulting behavior and migration when a change is user-visible.
 
+## No Implicit Clones Invariant
+Every clone of a non-`Copy` value in Tersus must be explicit (`clone(x)`, `x.clone()`, `..clone(base)`, `Array::filled`, `BoxSlice::filled`, or stdlib cloning methods).
+- Never insert compiler-synthesized `Rvalue::Copy` fallbacks in `lib/mir/ownership/`, `lib/elaborate/`, `lib/mir/copies/`, or `lib/mir/pack/`. Reaching the fallback paths in `ownership/rewrite.tersus` is a hard error.
+- Never generate structural `clone.*` helpers in `lib/mir/emit/`. Runtime copies dispatch to checked `Clone::clone` impls (or bitwise `copyWords` for `Copy`/non-`Clone`-dispatch types); `tersus.ll` must contain zero `define .*@.*clone\.` helper definitions.
+- Views of non-`Copy` values must be `Peek`ed in place with undisturbed owners enforced uniformly by `MirMoves` (`viewsDisturbed`) and `ownership` (`viewErrors`), never silently copied.
+
 ## Project Structure & Module Organization
 Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementation or MIR interpreter (`MirEval` and `TERSUS_PARSER=interpreted` are retired; the only non-lowered MIR evaluation is the validator in `lib/validation/`).
 
