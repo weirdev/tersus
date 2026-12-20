@@ -16,8 +16,8 @@ import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitState
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { TyKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, ImplArgs, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lifetimeNameOutlives, mentionsLocalRegion, noConstInfo, noGeneric, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo };
-import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, pairKey, templateOf, wherePredsOf, implSpecsOf };
+import elaborate::state { TyKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, ImplArgs, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lifetimeNameOutlives, loadImpliedParamOutlives, mentionsLocalRegion, noConstInfo, noGeneric, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo };
+import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, implSpecsOf, isClosureExpr, isClosureValue, isMayDiverge, loadOutlivesFromWhere, pairKey, templateOf, wherePredsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     node = nodeIn(&st.nodes, s);
     if node is AstNode::Statement { return clone((node as AstNode::Statement).value); };
@@ -2447,6 +2447,8 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     outerActive = clone(st.activeLocals);
     outerWithTargets = clone(st.withTargets);
     outerParamLifetimes = clone(st.paramLifetimes);
+    outerFnLtOut = clone(st.lifetimeOutlives);
+    outerFnTyOut = clone(st.typeOutlives);
     outerPendingLt = clone(st.pendingLtOutlives);
     outerPendingTy = clone(st.pendingTyOutlives);
     st.pendingLtOutlives = [];
@@ -2485,13 +2487,14 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
         i = i + 1;
     };
     if !distinct { return typeError(st, catSStr(catStrS("function ", clone(name)), " names a size twice, or the same as a parameter")); };
-    st = refResultFrom(st, name, &params, &ptys, rty, &froms);
-    if st.status != 0 { return st; };
-    from = clone(st.names);
-    rk = kindOf(st, rty);
+    st = loadImpliedParamOutlives(st, &ptys);
     for p in &ptys { st = checkType(st, p); };
     st = checkType(st, rty);
-    if st.status != 0 { return st; };
+    if st.status != 0 { st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
+    st = refResultFrom(st, name, &params, &ptys, rty, &froms);
+    if st.status != 0 { st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
+    from = clone(st.names);
+    rk = kindOf(st, rty);
     if size(params) != size(ptys) {
         return typeError(st, catStrings(catSStr(catStrings(catSStr(catStrS("function ", clone(name)), " has "), intText(size(params))), " parameters but "), catSStr(intText(size(ptys)), " types")));
     };
@@ -2641,7 +2644,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if size(realSizes) + size(types) > 0 {
         if st.templates.contains(name) || !bodyFunction(&st, name) { st.genericBodies.insert(clone(name), [bodyStart, size(st.tys)]); } else { st.genericNested.push(bodyStart); st.genericNested.push(size(st.tys)); };
     };
-    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.paramLifetimes = outerParamLifetimes; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.oldParams = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.paramLifetimes = outerParamLifetimes; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.oldParams = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
     stu58 = [insNode, outsNode, termNode, bodyTE.node]; st.outs = stu58; st.te = bodyTE; st.names = from; return st;
 };
 fn proofExpression(st: &St, e: Int) -> Bool ~ {
@@ -2850,9 +2853,12 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
     outerRegions = clone(st.regionScope);
+    outerGsLtOut = clone(st.lifetimeOutlives);
+    outerGsTyOut = clone(st.typeOutlives);
     st.sizeScope = sizes; st.typeScope = typeNames; st.regionScope = regions;
+    st = loadImpliedParamOutlives(st, types);
     for t in types { st = checkFieldType(st, t); };
-    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions;
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeOutlives = outerGsLtOut; st.typeOutlives = outerGsTyOut;
     variantTypes = [clone(types)];
     return checkFinite(st, name, &variantTypes);
 };
@@ -2898,9 +2904,12 @@ fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames
     outerSizes = clone(st.sizeScope);
     outerTypes = clone(st.typeScope);
     outerRegions = clone(st.regionScope);
+    outerGeLtOut = clone(st.lifetimeOutlives);
+    outerGeTyOut = clone(st.typeOutlives);
     st.sizeScope = sizes; st.typeScope = typeNames; st.regionScope = regions;
+    for tys in variantFieldTypes { st = loadImpliedParamOutlives(st, tys); };
     for tys in variantFieldTypes { for t in tys { st = checkFieldType(st, t); }; };
-    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions;
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeOutlives = outerGeLtOut; st.typeOutlives = outerGeTyOut;
     return checkFinite(st, name, variantFieldTypes);
 };
 fn selfExpands(st: &St, name: &String, t: Int) -> Bool ~ {
