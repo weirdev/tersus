@@ -3,7 +3,7 @@ import std::core::types { Option, whole };
 import std::core::ownership { Clone, Copy };
 import std::eq { Eq };
 import std::string { String, Format };
-import std::sys::linux { clockMonotonic, sysClockGettime };
+import std::sys::linux { clockMonotonic, errIntr, sysClockGettime, sysClockNanosleep, timerAbstime };
 
 fn nsPerMicro() -> Int [{ }] [{ affirm return = 1000; }] { return 1000; };
 fn nsPerMilli() -> Int [{ }] [{ affirm return = 1000000; }] { return 1000000; };
@@ -217,4 +217,89 @@ impl Instant {
         if ms > maxDurationNanos() - base { return maxDurationNanos(); };
         return base + ms;
     };
+
+    // Ordering helpers over monotonic clock instants.
+    fn isBefore(self: &Self, other: &Instant) -> Bool [{ }] [{ }] {
+        if self.secs < other.secs { return true; };
+        if self.secs > other.secs { return false; };
+        return self.nanos < other.nanos;
+    };
+
+    fn isAtOrAfter(self: &Self, other: &Instant) -> Bool [{ }] [{ }] {
+        return !self.isBefore(other);
+    };
+
+    // Advance `self` by `dur`, returning Option::None on 64-bit seconds overflow.
+    fn checkedAdd(self: &Self, dur: Duration) -> Option<Instant> [{ }] [{ }] {
+        dSec = dur.asSecs();
+        dNs = dur.subsecNanos();
+        ns = self.nanos + dNs;
+        carry = 0;
+        if ns >= nsPerSec() {
+            ns = ns - nsPerSec();
+            carry = 1;
+        };
+        if ns < 0 || ns >= nsPerSec() { return Option::None; };
+        if dSec > maxDurationNanos() - carry { return Option::None; };
+        addSec = dSec + carry;
+        if addSec > maxDurationNanos() - self.secs { return Option::None; };
+        return Option::Some { value: Instant { secs: self.secs + addSec, nanos: ns } };
+    };
+
+    // Advance `self` by `dur`, saturating at (INT64_MAX, 999_999_999).
+    fn saturatingAdd(self: &Self, dur: Duration) -> Instant [{ }] [{ }] {
+        r = self.checkedAdd(dur);
+        if r is Option::Some { return (r as Option::Some).value; };
+        return Instant { secs: maxDurationNanos(), nanos: nsPerSec() - 1 };
+    };
+
+    // Subtract `dur` from `self`, returning Option::None if the result would precede epoch 0.
+    fn checkedSub(self: &Self, dur: Duration) -> Option<Instant> [{ }] [{ }] {
+        dSec = dur.asSecs();
+        dNs = dur.subsecNanos();
+        ns = self.nanos - dNs;
+        borrow = 0;
+        if ns < 0 {
+            ns = ns + nsPerSec();
+            borrow = 1;
+        };
+        if ns < 0 || ns >= nsPerSec() { return Option::None; };
+        if dSec > maxDurationNanos() - borrow { return Option::None; };
+        subSec = dSec + borrow;
+        if subSec > self.secs { return Option::None; };
+        return Option::Some { value: Instant { secs: self.secs - subSec, nanos: ns } };
+    };
+
+    // Subtract `dur` from `self`, saturating at (0, 0).
+    fn saturatingSub(self: &Self, dur: Duration) -> Instant [{ }] [{ }] {
+        r = self.checkedSub(dur);
+        if r is Option::Some { return (r as Option::Some).value; };
+        return Instant { secs: 0, nanos: 0 };
+    };
+};
+
+// Block the calling OS thread until monotonic clock instant `deadline`, retrying EINTR without drift.
+fn sleepUntil(deadline: Instant) -> Int [{ }] [{ }] ~ {
+    if Instant::now().isAtOrAfter(&deadline) { return 0; };
+    (tsAddr, tsBlk) = Addr::alloc(2);
+    tsBlk = Addr::write(tsAddr, 0, deadline.secs, tsBlk);
+    tsBlk = Addr::write(tsAddr, 1, deadline.nanos, tsBlk);
+    affirm whole(tsBlk);
+    affirm base(tsBlk) = tsAddr;
+    ptr = Addr::toInt(tsAddr);
+    rc = sysClockNanosleep(clockMonotonic(), timerAbstime(), ptr, 0);
+    while rc = errIntr() [{ }] ~ {
+        rc = sysClockNanosleep(clockMonotonic(), timerAbstime(), ptr, 0);
+    };
+    tsBlk = Addr::dropValue(tsAddr, 0, tsBlk);
+    affirm whole(tsBlk);
+    tsBlk = Addr::dropValue(tsAddr, 1, tsBlk);
+    d = Addr::free(tsAddr, tsBlk);
+    return 0;
+};
+
+// Block the calling OS thread for at least `dur` using CLOCK_MONOTONIC.
+fn sleep(dur: Duration) -> Int [{ }] [{ }] ~ {
+    if dur.isZero() { return 0; };
+    return sleepUntil(Instant::now().saturatingAdd(dur));
 };

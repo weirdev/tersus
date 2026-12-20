@@ -331,3 +331,10 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 2. **PR 2**: Parser, AST, elaborator, and `lib/elaborate/lowercoroutine.tersus` for `async fn` + prefix `await`, `tests/corpus/async_await.tests`, and `examples/async_await.tersus`.
 3. **PR 3**: `async { ... }` / `async move { ... }` blocks and stdlib async combinators (`join`, `select`, async `Oneshot`).
 4. **Follow-ups**: Automatic `Box<T>` promotion for self-borrows across `await`, richer symbolic state invariants, and `linear async fn`.
+
+## Async Timers (`std::async::timer`)
+
+`std::async::timer` provides non-blocking `Sleep` and `Timeout<F>` futures backed by a single lazily-started futex timer daemon thread (torn down cleanly before leak checking at process exit in `std::sys::exit`):
+
+- `sleep(dur: Duration) -> Sleep` and `sleepUntil(deadline: Instant) -> Sleep`: affine `Future<Output = Int>` with `Drop` cancellation, `deadline()`, `isElapsed()`, and `reset(newDeadline)`. Zero-duration sleeps resolve immediately without spawning the timer daemon.
+- `timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F>` and `timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F>`: `Future<Output = Result<F::Output, Elapsed>>` that polls `fut` first (so an already-ready future succeeds even with `Duration::zero()`), drops `fut` promptly on `Elapsed`, and cancels `Sleep` on `Ok`.

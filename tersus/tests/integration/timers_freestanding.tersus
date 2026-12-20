@@ -1,0 +1,211 @@
+// Integration test for sync std::time::{sleep, sleepUntil, Instant arithmetic} and
+// async std::async::timer::{sleep, sleepUntil, timeout, timeoutAt, Sleep, Timeout, Elapsed}
+// under both freestanding and --freestanding-checked (exiting via normal `return 0;` so
+// runtime.ll's automatic rtShutdownDefaultTimerDriver runs before checkedCheckLeaks!).
+
+import std::core::types { Option, Result };
+import std::string { String };
+import std::time { Duration, Instant, sleep, sleepUntil };
+import std::async::timer as timer;
+import std::async::combinators { join2 };
+import std::future::future { Future, Pending, blockOn, ready, pending };
+import std::task::task { Poll, RawWakerVTable, RawWaker, Waker, Context };
+import std::atomic::atomic { Ordering, load32Ord, store32Ord };
+import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWakeAll };
+import std::sys::mem { rtLoadWord, slotTimerDriverState };
+
+fn failStr<'a>(msg: &Str<'a>) -> Int ~ {
+    d0 = "FAIL timers_freestanding: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn testSyncInstantAndSleep() -> Int ~ {
+    base = Instant { secs: 100, nanos: 750000000 };
+    plus = base.checkedAdd(Duration::fromMillis(500));
+    if plus is Option::None { return failStr("Instant::checkedAdd returned None"); };
+    p = (plus as Option::Some).value;
+    if p.secs != 101 || p.nanos != 250000000 { return failStr("Instant::checkedAdd carry mismatch"); };
+    if !base.isBefore(&p) || base.isAtOrAfter(&p) || !p.isAtOrAfter(&base) || !p.isAtOrAfter(&p) {
+        return failStr("Instant ordering mismatch");
+    };
+
+    sub = p.checkedSub(Duration::fromMillis(500));
+    if sub is Option::None { return failStr("Instant::checkedSub returned None"); };
+    sv = (sub as Option::Some).value;
+    if sv.secs != 100 || sv.nanos != 750000000 { return failStr("Instant::checkedSub borrow mismatch"); };
+
+    if base.checkedSub(Duration::fromSecs(200)) is Option::Some { return failStr("Instant::checkedSub underflow should be None"); };
+    satSub = base.saturatingSub(Duration::fromSecs(200));
+    if satSub.secs != 0 || satSub.nanos != 0 { return failStr("Instant::saturatingSub mismatch"); };
+
+    huge = Instant { secs: 9223372036854775800, nanos: 500000000 };
+    if huge.checkedAdd(Duration::fromSecs(100)) is Option::Some { return failStr("Instant::checkedAdd overflow should be None"); };
+    satAdd = huge.saturatingAdd(Duration::fromSecs(100));
+    if satAdd.secs != 9223372036854775807 || satAdd.nanos != 999999999 { return failStr("Instant::saturatingAdd mismatch"); };
+
+    // Sync sleep(Duration::zero()) fast path
+    d0 = sleep(Duration::zero());
+
+    // Sync sleep(25ms)
+    t0 = Instant::now();
+    d1 = sleep(Duration::fromMillis(25));
+    e1 = t0.elapsed().asMillis();
+    if e1 < 20 || e1 > 5000 { return failStr("sync sleep(25ms) elapsed out of range"); };
+
+    // Sync sleepUntil(now + 20ms)
+    t1 = Instant::now();
+    d2 = sleepUntil(t1.saturatingAdd(Duration::fromMillis(20)));
+    e2 = t1.elapsed().asMillis();
+    if e2 < 15 || e2 > 5000 { return failStr("sync sleepUntil(20ms) elapsed out of range"); };
+    return 0;
+};
+
+async fn asyncTimerChecks() -> Int ~ {
+    // 1. Zero-duration async sleep must resolve immediately without spawning the timer daemon!
+    zSl = timer::sleep(Duration::zero());
+    if zSl.deadline().asMillis() <= 0 { return failStr("zero-duration Sleep::deadline() should be Instant::now()"); };
+    dZero = await zSl;
+    if rtLoadWord(slotTimerDriverState()) != 0 {
+        return failStr("zero-duration async sleep spawned timer daemon unnecessarily");
+    };
+
+    // 2. timeout(Duration::zero(), ready(42)) polls inner future first -> Ok(42)!
+    rImm = await timer::timeout(Duration::zero(), ready(42));
+    if (rImm is Result::Err) || (rImm as Result::Ok).value != 42 {
+        return failStr("timeout(0, ready(42)) did not return Ok(42)");
+    };
+
+    // 3. Real async sleep(30ms) & sleepUntil(now + 25ms)
+    t0 = Instant::now();
+    dS1 = await timer::sleep(Duration::fromMillis(30));
+    e1 = t0.elapsed().asMillis();
+    if e1 < 20 || e1 > 5000 { return failStr("async sleep(30ms) elapsed out of range"); };
+
+    t1 = Instant::now();
+    dS2 = await timer::sleepUntil(t1.saturatingAdd(Duration::fromMillis(25)));
+    e2 = t1.elapsed().asMillis();
+    if e2 < 15 || e2 > 5000 { return failStr("async sleepUntil(25ms) elapsed out of range"); };
+
+    // 4. Concurrent join2(sleep(60ms), sleep(20ms)) runs concurrently
+    t2 = Instant::now();
+    (a1, a2) = await join2(timer::sleep(Duration::fromMillis(60)), timer::sleep(Duration::fromMillis(20)));
+    e3 = t2.elapsed().asMillis();
+    if e3 < 50 || e3 > 5000 { return failStr("concurrent join2 sleeps elapsed out of range"); };
+
+    // 5. timeout succeeds when inner completes before deadline
+    rOk = await timer::timeout(Duration::fromMillis(400), async ~ {
+        d = await timer::sleep(Duration::fromMillis(20));
+        return 77;
+    });
+    if (rOk is Result::Err) || (rOk as Result::Ok).value != 77 {
+        return failStr("timeout(400ms, sleep(20ms)) did not return Ok(77)");
+    };
+
+    // 6. timeout expires cleanly on pending future & formats Elapsed
+    t3 = Instant::now();
+    let pFut: Pending<Int> = pending();
+    rErr = await timer::timeout(Duration::fromMillis(25), pFut);
+    e4 = t3.elapsed().asMillis();
+    if !(rErr is Result::Err) { return failStr("timeout(25ms, pending) did not return Err(Elapsed)"); };
+    if e4 < 15 || e4 > 5000 { return failStr("timeout(25ms, pending) elapsed out of range"); };
+    errFmt = String::new();
+    dF = (rErr as Result::Err).error.writeTo(&mut errFmt);
+    if !errFmt.eqStr("deadline has elapsed") { return failStr("Elapsed Format mismatch"); };
+
+    // 7. timeout cancels a long inner Sleep promptly without waiting for the 10s deadline
+    t4 = Instant::now();
+    rCancel = await timer::timeout(Duration::fromMillis(25), timer::sleep(Duration::fromSecs(10)));
+    e5 = t4.elapsed().asMillis();
+    if !(rCancel is Result::Err) || e5 >= 3000 {
+        return failStr("timeout did not cancel long inner Sleep promptly");
+    };
+
+    // 8. Sleep::reset re-arms a Sleep for a new deadline
+    sl = timer::sleep(Duration::fromMillis(15));
+    dR0 = await sl;
+    sl2 = timer::sleep(Duration::zero());
+    dR1 = sl2.reset(Instant::now().saturatingAdd(Duration::fromMillis(20)));
+    t5 = Instant::now();
+    dR2 = await sl2;
+    if t5.elapsed().asMillis() < 12 { return failStr("Sleep::reset did not wait for new deadline"); };
+
+    return 0;
+};
+
+// Exercise 80 registered-then-immediately-dropped Sleep futures (> channel cap 64!) to verify
+// TrySendResult::Full backpressure wake + Drop cancellation + zero leaks under --freestanding-checked.
+fn testDropCancellationStress() -> Int ~ {
+    nw = Waker::noop();
+    cx = Context::fromWaker(nw);
+    far = Instant::now().saturatingAdd(Duration::fromSecs(60));
+    i = 0;
+    while i < 200 [{ affirm i >= 0; affirm i <= 200; }] shrinks 200 - i {
+        s = timer::sleepUntil(far);
+        p = s.poll(&mut cx);
+        if !(p is Poll::Pending) { return failStr("60s Sleep resolved early during stress test"); };
+        // `s` drops here -> sends TimerCmd::Cancel!
+        i = i + 1;
+    };
+    // Confirm the driver is still healthy and responsive after 80 register+cancel pairs!
+    t0 = Instant::now();
+    d = blockOn(timer::sleep(Duration::fromMillis(15)));
+    if t0.elapsed().asMillis() < 10 { return failStr("timer driver unhealthy after drop stress"); };
+    return 0;
+};
+
+rc0 = testSyncInstantAndSleep();
+if rc0 != 0 { return rc0; };
+
+rc1 = blockOn(asyncTimerChecks());
+if rc1 != 0 { return rc1; };
+
+rc2 = testDropCancellationStress();
+if rc2 != 0 { return rc2; };
+
+fn reentrantNoop(data: Addr<Byte>) -> Int [{ }] [{ }] { return 0; };
+
+fn reentrantWake(data: Addr<Byte>) -> Int [{ }] [{ }] {
+    flagAddr = Addr::toInt(data);
+    dS = store32Ord(flagAddr, 1, Ordering::Release);
+    dW = sysFutexWakeAll(flagAddr);
+    return 0;
+};
+
+fn testReentrantWakerEnqueue() -> Int ~ {
+    flagPage = pageAlloc(4096);
+    if flagPage = 0 { return failStr("pageAlloc failed in reentrant test"); };
+    dInit = store32Ord(flagPage, 0, Ordering::Release);
+    vt = RawWakerVTable {
+        tag: 991234,
+        cloneFn: reentrantNoop,
+        wakeFn: reentrantWake,
+        wakeByRefFn: reentrantWake,
+        dropFn: reentrantNoop,
+    };
+    rw = RawWaker { data: Addr::fromInt(flagPage), vtable: vt };
+    w = Waker::fromRaw(rw);
+    cx = Context::fromWaker(w);
+    sl = timer::sleep(Duration::fromMillis(15));
+    p = sl.poll(&mut cx);
+    if !(p is Poll::Pending) {
+        df0 = pageFree(flagPage, 4096);
+        return failStr("reentrant 15ms Sleep resolved before registering");
+    };
+    while load32Ord(flagPage, Ordering::Acquire) = 0 [{ }] ~ {
+        dw = sysFutexWait(flagPage, 0);
+    };
+    df1 = pageFree(flagPage, 4096);
+    // Verify the timer daemon stays responsive after reentrant 200-command burst.
+    t0 = Instant::now();
+    dAfter = blockOn(timer::sleep(Duration::fromMillis(15)));
+    if t0.elapsed().asMillis() < 10 { return failStr("timer daemon stalled after reentrant callback"); };
+    return 0;
+};
+
+rc3 = testReentrantWakerEnqueue();
+if rc3 != 0 { return rc3; };
+
+dOk = "TIMERS_FREESTANDING_OK\n".print();
+return 0;
