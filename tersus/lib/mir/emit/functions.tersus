@@ -1,7 +1,7 @@
 import std::core::types { Option, Result };
 import data::meta::meta { exportSymbolOfAttrs };
-import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
-import mir::emit::values { ConstPool, Gen, blockLabel, constructorG, copyWords, dataBase, emit, emptyConstPool, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, newGenWithPool, operandLocalType, operandValue, slot, typeText, zeroOf };
+import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, ctorIndex, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
+import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
@@ -64,10 +64,10 @@ fn returnSlotDirect(entry: Bool, f: &Function) -> Bool ~ {
 };
 
 // A call of a function, given its symbol or the address of it, the types of its parameters and of its result
-fn call(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String) -> Gen ~ {
-    return callWithFree(g, cx, entry, f, target, argTypes, ptrs, returnType, args, dest, next, receiver, String::new());
+fn call(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String) -> Gen ~ {
+    return callWithFree(g, pool, cx, entry, f, target, argTypes, ptrs, returnType, args, dest, next, receiver, String::new());
 };
-fn callWithFree(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String, freeEnv: &String) -> Gen ~ {
+fn callWithFree(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String, freeEnv: &String) -> Gen ~ {
     values = noStrings();
     g1 = g;
     i = 0;
@@ -78,12 +78,12 @@ fn callWithFree(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, ar
         // (a local that is a reference to what the parameter wants is given what it is to: the value itself, or for a value held inline the address of its words, which is the pointer the reference holds)
         if i < size(ptrs) && get(ptrs, i) {
             if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) {
-                g1 = operandValue(g1, cx, f, given.ty, argument);
+                g1 = operandValue(g1, pool, cx, f, given.ty, argument);
             } else {
                 if argument is Operand::Copy { g1 = giving(g1, slot((argument as Operand::Copy).local)); };
                 if argument is Operand::Move { g1 = giving(g1, slot((argument as Operand::Move).local)); };
                 if !(argument is Operand::Copy) && !(argument is Operand::Move) {
-                    g1 = operandValue(g1, cx, f, wanted, argument);
+                    g1 = operandValue(g1, pool, cx, f, wanted, argument);
                     if isAggregate(wanted) {
                         address = clone(g1.last);
                         g1 = giving(g1, address);
@@ -99,7 +99,7 @@ fn callWithFree(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, ar
                 };
             };
         } else if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) && refTargetOf(given.ty) = wanted {
-            g1 = operandValue(g1, cx, f, given.ty, argument);
+            g1 = operandValue(g1, pool, cx, f, given.ty, argument);
             if !isAggregate(wanted) {
                 address = clone(g1.last);
                 g1 = loadAt(g1, wanted, address);
@@ -108,7 +108,7 @@ fn callWithFree(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, ar
                 g1 = ins(g1, "rv", "load ".thenString(regAggregateText(cx, wanted)).concatStr(", ptr ").then(&address));
             };
         } else {
-            g1 = operandValue(g1, cx, f, wanted, argument);
+            g1 = operandValue(g1, pool, cx, f, wanted, argument);
             if isRegAggregate(cx, wanted) {
                 address = clone(g1.last);
                 g1 = ins(g1, "rv", "load ".thenString(regAggregateText(cx, wanted)).concatStr(", ptr ").then(&address));
@@ -177,10 +177,10 @@ fn callWithFree(g: Gen, cx: &Ctx, entry: Bool, f: &Function, target: &String, ar
     if size(freeEnv.bytes) > 0 { g4 = emit(g4, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
     return emit(g4, "br label %".thenString(blockLabel(next)));
 };
-fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -> Gen ~ {
+fn emitTerminator(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -> Gen ~ {
     if t is Terminator::Goto { return emit(g, "br label %".thenString(blockLabel((t as Terminator::Goto).block))); };
     if t is Terminator::Switch {
-        g1 = operandValue(g, cx, f, Type::TBool, (t as Terminator::Switch).cond);
+        g1 = operandValue(g, pool, cx, f, Type::TBool, (t as Terminator::Switch).cond);
         v = clone(g1.last);
         return emit(g1, "br i1 ".thenString(&v).concatStr(", label %").then(blockLabel((t as Terminator::Switch).yes)).concatStr(", label %").then(blockLabel((t as Terminator::Switch).no)));
     };
@@ -199,7 +199,7 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
                 target = get(cx.sigs, i);
                 if !target.paramsOk { return failG(g, "Undeclared local of ".thenString(name)); };
                 if !target.hasReturn { return failG(g, "Function without a result: ".thenString(name)); };
-                return call(g, cx, entry, f, functionSymbolIn(cx, name), target.params, target.ptrs, target.returns, args, dest, next, String::new());
+                return call(g, pool, cx, entry, f, functionSymbolIn(cx, name), target.params, target.ptrs, target.returns, args, dest, next, String::new());
             };
         };
         // a function value: the address of a function, with the types its type says
@@ -228,7 +228,7 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
                 if lent { abi.push(refTargetOf(a)); }
                 else { abi.push(clone(a)); };
             };
-            g1 = operandValue(g, cx, f, ty, callee);
+            g1 = operandValue(g, pool, cx, f, ty, callee);
             env = clone(g1.last);
             if !isOnce {
                 g1 = loadAt(g1, owner, env);
@@ -239,10 +239,10 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
             g1 = ins(g1, "capture", "getelementptr ptr, ptr ".thenString(&env).concatStr(", i64 3"));
             capture = clone(g1.last);
             freeEnv = if isOnce { env } else { String::new() };
-            return callWithFree(g1, cx, entry, f, thunk, abi, ptrs, ret, args, dest, next, capture, freeEnv);
+            return callWithFree(g1, pool, cx, entry, f, thunk, abi, ptrs, ret, args, dest, next, capture, freeEnv);
         };
         if ty is Type::TFn {
-            g1 = operandValue(g, cx, f, ty, callee);
+            g1 = operandValue(g, pool, cx, f, ty, callee);
             address = clone(g1.last);
             shape = ty as Type::TFn;
             params = noTypes();
@@ -253,7 +253,7 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
                 if lent { params.push(refTargetOf(a)); }
                 else { params.push(clone(a)); };
             };
-            return call(g1, cx, entry, f, address, params, ptrs, Box::unbox(shape.ret), args, dest, next, String::new());
+            return call(g1, pool, cx, entry, f, address, params, ptrs, Box::unbox(shape.ret), args, dest, next, String::new());
         };
         return failG(g, String::fromStr("Call of something that is not a function"));
     };
@@ -292,10 +292,10 @@ fn emitTerminator(g: Gen, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -
     };
     return emit(g2, "ret ".thenString(&tt).concatStr(" ").then(&v));
 };
-fn emitBlock(g: Gen, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock) -> Gen ~ {
+fn emitBlock(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock) -> Gen ~ {
     g1 = label(g, blockLabel(b.id));
-    for st in &b.stmts { g1 = emitStatement(g1, cx, entry, f, st); };
-    return emitTerminator(g1, cx, entry, f, &b.term);
+    for st in &b.stmts { g1 = emitStatement(g1, pool, cx, entry, f, st); };
+    return emitTerminator(g1, pool, cx, entry, f, &b.term);
 };
 fn blockPredCounts(f: &Function, bspan: Int) -> List<Int> [{ affirm bspan >= 1; }] [{ }] ~ {
     preds = makeInts(bspan, 0);
@@ -334,14 +334,14 @@ fn tagSwitchEnumLocal(cx: &Ctx, rreads: &List<Int>, b: &MirBlock) -> Int ~ {
     if a.local != cl || !(a.rv is Rvalue::IsVariant) { return 0 - 1; };
     iv = a.rv as Rvalue::IsVariant;
     if !(iv.o is Operand::Copy) { return 0 - 1; };
-    k = constructorG(newGen(String::new()), cx, iv.name);
-    if size(k.g.error.bytes) > 0 || k.i < 0 || k.i >= size(&cx.ctors) || !(*(&get(cx.ctors, k.i))).tagged { return 0 - 1; };
+    ki = ctorIndex(cx, &iv.name);
+    if ki < 0 || ki >= size(&cx.ctors) || !(*(&get(cx.ctors, ki))).tagged { return 0 - 1; };
     return (iv.o as Operand::Copy).local;
 };
 
 // The lines of the blocks of a function, lowering 3+ IsVariant chains on the same enum local to LLVM `switch i32`
-fn emitBodyWithPool(cx: &Ctx, entry: Bool, f: &Function, pool: ConstPool) -> Gen ~ {
-    g = newGenWithPool(f.name, pool);
+fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ {
+    g = newGen(f.name);
     if size(f.blocks) = 0 { return g; };
     span = localSpan(&f.locals);
     bspan = blockSpan(&f.blocks);
@@ -376,9 +376,9 @@ fn emitBodyWithPool(cx: &Ctx, entry: Bool, f: &Function, pool: ConstPool) -> Gen
             st0 = get(&b.stmts, size(b.stmts) - 1);
             if st0 is Statement::Assign && (st0 as Statement::Assign).rv is Rvalue::IsVariant {
                 vname0 = ((st0 as Statement::Assign).rv as Rvalue::IsVariant).name;
-                k0 = constructorG(newGen(String::new()), cx, vname0);
-                if size(k0.g.error.bytes) = 0 && k0.i >= 0 && k0.i < size(&cx.ctors) {
-                    seenTags = [(*(&get(cx.ctors, k0.i))).tag];
+                k0 = ctorIndex(cx, &vname0);
+                if k0 >= 0 && k0 < size(&cx.ctors) {
+                    seenTags = [(*(&get(cx.ctors, k0))).tag];
                     chainIds = [];
                     cur = (b.term as Terminator::Switch).no;
                     steps = 0;
@@ -389,9 +389,9 @@ fn emitBodyWithPool(cx: &Ctx, entry: Bool, f: &Function, pool: ConstPool) -> Gen
                             if size(&(*nb).stmts) = 1 && (*nb).term is Terminator::Switch {
                                 stn = get(&(*nb).stmts, 0);
                                 if stn is Statement::Assign && (stn as Statement::Assign).rv is Rvalue::IsVariant {
-                                    kn = constructorG(newGen(String::new()), cx, ((stn as Statement::Assign).rv as Rvalue::IsVariant).name);
-                                    if size(kn.g.error.bytes) = 0 && kn.i >= 0 && kn.i < size(&cx.ctors) {
-                                        tn = (*(&get(cx.ctors, kn.i))).tag;
+                                    kn = ctorIndex(cx, &((stn as Statement::Assign).rv as Rvalue::IsVariant).name);
+                                    if kn >= 0 && kn < size(&cx.ctors) {
+                                        tn = (*(&get(cx.ctors, kn))).tag;
                                         if !hasInt(&seenTags, tn) {
                                             seenTags.push(tn);
                                             chainIds.push(cur);
@@ -419,9 +419,9 @@ fn emitBodyWithPool(cx: &Ctx, entry: Bool, f: &Function, pool: ConstPool) -> Gen
                 st0 = get(&b.stmts, size(b.stmts) - 1);
                 if st0 is Statement::Assign && (st0 as Statement::Assign).rv is Rvalue::IsVariant {
                     vname0 = ((st0 as Statement::Assign).rv as Rvalue::IsVariant).name;
-                    k0 = constructorG(newGen(String::new()), cx, vname0);
-                    if size(k0.g.error.bytes) = 0 && k0.i >= 0 && k0.i < size(&cx.ctors) {
-                        armTags = [(*(&get(cx.ctors, k0.i))).tag];
+                    k0 = ctorIndex(cx, &vname0);
+                    if k0 >= 0 && k0 < size(&cx.ctors) {
+                        armTags = [(*(&get(cx.ctors, k0))).tag];
                         armTargets = [(b.term as Terminator::Switch).yes];
                         cur = (b.term as Terminator::Switch).no;
                         steps = 0;
@@ -432,9 +432,9 @@ fn emitBodyWithPool(cx: &Ctx, entry: Bool, f: &Function, pool: ConstPool) -> Gen
                                 if size(&(*nb).stmts) = 1 && (*nb).term is Terminator::Switch {
                                     stn = get(&(*nb).stmts, 0);
                                     if stn is Statement::Assign && (stn as Statement::Assign).rv is Rvalue::IsVariant {
-                                        kn = constructorG(newGen(String::new()), cx, ((stn as Statement::Assign).rv as Rvalue::IsVariant).name);
-                                        if size(kn.g.error.bytes) = 0 && kn.i >= 0 && kn.i < size(&cx.ctors) {
-                                            tn = (*(&get(cx.ctors, kn.i))).tag;
+                                        kn = ctorIndex(cx, &((stn as Statement::Assign).rv as Rvalue::IsVariant).name);
+                                        if kn >= 0 && kn < size(&cx.ctors) {
+                                            tn = (*(&get(cx.ctors, kn))).tag;
                                             if !hasInt(&armTags, tn) {
                                                 armTags.push(tn);
                                                 armTargets.push(((*nb).term as Terminator::Switch).yes);
@@ -449,9 +449,9 @@ fn emitBodyWithPool(cx: &Ctx, entry: Bool, f: &Function, pool: ConstPool) -> Gen
                         if size(armTags) >= 3 {
                             g = label(g, blockLabel(b.id));
                             for i in 0..(size(b.stmts) - 1) {
-                                g = emitStatement(g, cx, entry, f, get(&b.stmts, i));
+                                g = emitStatement(g, pool, cx, entry, f, get(&b.stmts, i));
                             };
-                            g = dataBase(g, cx, f, constructedType(cx, vname0), Operand::Copy { local: el });
+                            g = dataBase(g, pool, cx, f, constructedType(cx, vname0), Operand::Copy { local: el });
                             base = clone(g.last);
                             g = ins(g, "t", "load i32, ptr ".thenString(&base));
                             tagVal = clone(g.last);
@@ -470,21 +470,18 @@ fn emitBodyWithPool(cx: &Ctx, entry: Bool, f: &Function, pool: ConstPool) -> Gen
                     };
                 };
             };
-            if !emittedSwitch { g = emitBlock(g, cx, entry, f, b); };
+            if !emittedSwitch { g = emitBlock(g, pool, cx, entry, f, b); };
         };
     };
     return g;
-};
-fn emitBody(cx: &Ctx, entry: Bool, f: &Function) -> Gen ~ {
-    return emitBodyWithPool(cx, entry, f, emptyConstPool());
 };
 
 // The function around its blocks
 
 // What a function is as text: its lines, and the types its code makes a function for (the newest first), or why there is none
-struct FnOut { pub ok: Bool, pub error: String, pub lines: List<String>, pub types: List<Type>, pub constPool: ConstPool };
+struct FnOut { pub ok: Bool, pub error: String, pub lines: List<String>, pub types: List<Type> };
 fn failedFn(message: &String) -> FnOut [{ }] [{ }] {
-    return FnOut { ok: false, error: clone(message), lines: noStrings(), types: noTypes(), constPool: emptyConstPool() };
+    return FnOut { ok: false, error: clone(message), lines: noStrings(), types: noTypes() };
 };
 
 fn failedInFn(f: &Function, message: &String) -> FnOut [{ }] [{ }] {
@@ -523,7 +520,7 @@ fn externDeclaration(cx: &Ctx, f: &Function) -> FnOut ~ {
         ret = (r as Result::Ok).value;
     };
     line = "declare ".concat(&ret).concatStr(" ").then(mangleFnSymbol(&cx.symbolPrefix, &cx.defs, f)).concatStr("(").then(joinWith(", ", ptexts)).concatStr(")");
-    p4t0 = noStrings(); p4t0.push(line); return FnOut { ok: true, error: String::new(), lines: p4t0, types: noTypes(), constPool: emptyConstPool() };
+    p4t0 = noStrings(); p4t0.push(line); return FnOut { ok: true, error: String::new(), lines: p4t0, types: noTypes() };
 };
 fn isInteriorMutDef(cx: &Ctx, name: &String) -> Bool ~ {
     tid = HashMap::lookup(&cx.typeDefIds, name, 0 - 1);
@@ -689,7 +686,7 @@ fn fnUsesRefAddr(f: &Function) -> Bool ~ {
     };
     return false;
 };
-fn emitFunctionWithPool(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: ConstPool, inlineGlobals: Bool) -> FnOut ~ {
+fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut ConstPool, inlineGlobals: Bool) -> FnOut ~ {
     ptexts = noStrings();
     for p in f.params {
         lt = localTypeOf(f, p);
@@ -722,7 +719,7 @@ fn emitFunctionWithPool(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, po
         if !r.ok { return failedInFn(f, &r.text); };
         localTexts.push(r.text);
     };
-    body = emitBodyWithPool(cx, entry, f, pool);
+    body = emitBody(cx, entry, f, pool);
     if size(body.error.bytes) > 0 { return failedInFn(f, &body.error); };
     // a parameter that is lent and held inline is the caller's words, which the function reads where they are: it has no room of its own
     directRet = returnsSret && returnSlotDirect(entry, f);
@@ -854,8 +851,5 @@ fn emitFunctionWithPool(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, po
         m = m - 1;
         newest.push(clone(get(body.types, m)));
     };
-    return FnOut { ok: true, error: String::new(), lines: lines, types: newest, constPool: body.constPool };
-};
-fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function) -> FnOut ~ {
-    return emitFunctionWithPool(cx, entry, symbol, f, emptyConstPool(), true);
+    return FnOut { ok: true, error: String::new(), lines: lines, types: newest };
 };

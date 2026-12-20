@@ -26,14 +26,11 @@ fn emptyConstPool() -> ConstPool [{ }] [{ }] {
     return emptyConstPoolWithPrefix(String::new());
 };
 
-struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub constPool: ConstPool, pub temps: List<String>, pub error: String, pub last: String, pub owner: String, pub hasOverflow: Bool };
+struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub temps: List<String>, pub error: String, pub last: String, pub owner: String, pub hasOverflow: Bool };
 
 impl Clone for Gen { };
-fn newGenWithPool(owner: &String, pool: ConstPool) -> Gen [{ }] [{ }] {
-    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), constPool: pool, temps: noStrings(), error: String::new(), last: String::new(), owner: clone(owner), hasOverflow: false };
-};
 fn newGen(owner: &String) -> Gen [{ }] [{ }] {
-    return newGenWithPool(owner, emptyConstPool());
+    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), temps: noStrings(), error: String::new(), last: String::new(), owner: clone(owner), hasOverflow: false };
 };
 
 // The first error is the one that is kept
@@ -375,7 +372,7 @@ fn formatLlvmByteString(ws: &List<String>) -> String ~ {
 };
 
 // The words of a constant array of elements of a type as a deduplicated `.rodata` global: its name in `last`
-fn constantWords(g: Gen, elementTy: &Type, cs: &List<Constant>) -> Gen ~ {
+fn constantWords(g: Gen, pool: &mut ConstPool, elementTy: &Type, cs: &List<Constant>) -> Gen ~ {
     ws = noStrings();
     for c in cs { ws = flattenConstant(ws, c); };
     inner = innermostElement(elementTy);
@@ -400,22 +397,23 @@ fn constantWords(g: Gen, elementTy: &Type, cs: &List<Constant>) -> Gen ~ {
         };
     };
     decl = "[".thenString(showInt(size(ws))).concatStr(" x ").concatStr(&element).concatStr("] ").then(&body);
-    if HashMap::contains(&g.constPool.defs, &decl) {
-        existing = HashMap::lookup(&g.constPool.defs, &decl, String::new());
+    idx = pool.defs.lookupIndex(&decl);
+    if idx >= 0 {
+        existing = clone(*pool.defs.valueRefAt(idx));
         g.last = existing;
         return g;
     };
-    k = globalWith(&g.constPool.symbolPrefix, "const.ro.", showInt(size(&g.constPool.lines)));
+    k = globalWith(&pool.symbolPrefix, "const.ro.", showInt(size(&pool.lines)));
     line = k.thenStr(" = private unnamed_addr constant ").then(&decl);
-    g.constPool.defs.insert(decl, clone(k));
-    g.constPool.lines.push(clone(line));
+    pool.defs.insert(decl, clone(k));
+    pool.lines.push(clone(line));
     g.globals.push(line);
     g.last = k;
     return g;
 };
 
 // Writes a constant into the words at an address, of the type that it is
-fn writeConstant(g: Gen, cx: &Ctx, ty: &Type, at: &String, c: &Constant) -> Gen ~ {
+fn writeConstant(g: Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &String, c: &Constant) -> Gen ~ {
     if c is Constant::CInt { return emit(g, "store ".concat(memoryType(ty)).concatStr(" ").then(showInt((c as Constant::CInt).n)).concatStr(", ptr ").then(at)); };
     if c is Constant::CBigInt { return emit(g, "store ".concat(memoryType(ty)).concatStr(" ").then(&(c as Constant::CBigInt).text).concatStr(", ptr ").then(at)); };
     if c is Constant::CFloat {
@@ -433,7 +431,7 @@ fn writeConstant(g: Gen, cx: &Ctx, ty: &Type, at: &String, c: &Constant) -> Gen 
     };
     if c is Constant::CArray {
         elementTy = arrayElement(ty);
-        g1 = constantWords(g, &elementTy, (c as Constant::CArray).items);
+        g1 = constantWords(g, pool, &elementTy, (c as Constant::CArray).items);
         from = clone(g1.last);
         return copyWords(g1, at, from, bytesIn(cx, ty));
     };
@@ -454,7 +452,7 @@ fn writeConstant(g: Gen, cx: &Ctx, ty: &Type, at: &String, c: &Constant) -> Gen 
         offset = fieldOffset(cx, ctor, i);
         g2 = ins(g1, "p", "getelementptr i8, ptr ".thenString(at).concatStr(", i64 ").then(showInt(offset)));
         p = clone(g2.last);
-        g1 = writeConstant(g2, cx, &(*field).ty, p, &get(values, j));
+        g1 = writeConstant(g2, pool, cx, &(*field).ty, p, &get(values, j));
         i = i + 1;
     };
     return g1;
@@ -462,19 +460,19 @@ fn writeConstant(g: Gen, cx: &Ctx, ty: &Type, at: &String, c: &Constant) -> Gen 
 
 // A constant that is held inline: an array literal is a global, and a struct or an enum is built in room of its own each time it is wanted (it can hold a list, which is
 // made then); its address in `last`
-fn constantAggregate(g: Gen, cx: &Ctx, ty: &Type, c: &Constant) -> Gen ~ {
+fn constantAggregate(g: Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &Constant) -> Gen ~ {
     if c is Constant::CArray {
         elementTy = arrayElement(ty);
-        return constantWords(g, &elementTy, (c as Constant::CArray).items);
+        return constantWords(g, pool, &elementTy, (c as Constant::CArray).items);
     };
     g1 = entryTemp(g, slotsIn(cx, ty));
     room = clone(g1.last);
-    g2 = writeConstant(g1, cx, ty, room, c);
+    g2 = writeConstant(g1, pool, cx, ty, room, c);
     return giving(g2, room);
 };
 
 // The text of a constant, in `last`
-fn constantValue(g: Gen, cx: &Ctx, ty: &Type, c: &Constant) -> Gen ~ {
+fn constantValue(g: Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &Constant) -> Gen ~ {
     if c is Constant::CInt { return giving(g, showInt((c as Constant::CInt).n)); };
     if c is Constant::CBigInt { return giving(g, clone((c as Constant::CBigInt).text)); };
     if c is Constant::CFloat {
@@ -491,14 +489,14 @@ fn constantValue(g: Gen, cx: &Ctx, ty: &Type, c: &Constant) -> Gen ~ {
         if HashSet::contains(&cx.dropFns, fnName) { return failG(g, String::fromStr("Drop::drop cannot be used as a function value")); };
         return giving(g, functionSymbolIn(cx, clone(fnName)));
     };
-    if c is Constant::CArray || c is Constant::CData { return constantAggregate(g, cx, ty, c); };
+    if c is Constant::CArray || c is Constant::CData { return constantAggregate(g, pool, cx, ty, c); };
     return failG(g, "A constant of the wrong type is not a ".thenString(renderType(ty)));
 };
 
 // The address of the words of a value held inline that an operand is, ready for something to take.
 // A constant is built in room of its own; locals are already in disjoint frame slots.
-fn operandAddress(g: Gen, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
-    if o is Operand::Const { return constantAggregate(g, cx, ty, (o as Operand::Const).value); };
+fn operandAddress(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
+    if o is Operand::Const { return constantAggregate(g, pool, cx, ty, (o as Operand::Const).value); };
     if o is Operand::Copy { return giving(g, slot((o as Operand::Copy).local)); };
     if o is Operand::Move {
         l = (o as Operand::Move).local;
@@ -511,8 +509,8 @@ fn operandAddress(g: Gen, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen
 
 // The text that stands for an operand where a value of the type is wanted, in `last`: the value loaded from the slot of a local, a number or a Bool, or the address of a value
 // held inline
-fn operandValue(g: Gen, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
-    if o is Operand::Const { return constantValue(g, cx, ty, (o as Operand::Const).value); };
+fn operandValue(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
+    if o is Operand::Const { return constantValue(g, pool, cx, ty, (o as Operand::Const).value); };
     l = 0;
     moved = false;
     if o is Operand::Copy { l = (o as Operand::Copy).local; };
@@ -526,7 +524,7 @@ fn operandValue(g: Gen, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~
     t = clone(g1.last);
     // (a value held inline is the address of the words it is made of)
     if isAggregate(lt.ty) {
-        if moved { return operandAddress(g1, cx, f, lt.ty, o); };
+        if moved { return operandAddress(g1, pool, cx, f, lt.ty, o); };
         return giving(g1, slot(l));
     };
     return ins(g1, "v", "load ".thenString(&t).concatStr(", ptr ").then(slot(l)));
@@ -540,8 +538,8 @@ fn operandLocalType(f: &Function, o: &Operand) -> LT [{ }] [{ }] {
 };
 
 // The address of the words of a struct or an enum value that an operand is: a local holds them, and a Box holds a pointer to them; in `last`
-fn dataBase(g: Gen, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
-    if o is Operand::Const { return constantAggregate(g, cx, ty, (o as Operand::Const).value); };
+fn dataBase(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
+    if o is Operand::Const { return constantAggregate(g, pool, cx, ty, (o as Operand::Const).value); };
     l = 0;
     if o is Operand::Copy { l = (o as Operand::Copy).local; };
     if o is Operand::Move { l = (o as Operand::Move).local; };
@@ -590,10 +588,10 @@ fn isArrayOperand(cx: &Ctx, f: &Function, o: &Operand) -> Bool ~ {
 };
 
 // The address of the words of an array operand of elements of a type: a local, or a constant that is a global; in `last`
-fn arrayPtr(g: Gen, cx: &Ctx, f: &Function, elementTy: &Type, o: &Operand) -> Gen ~ {
+fn arrayPtr(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, elementTy: &Type, o: &Operand) -> Gen ~ {
     if o is Operand::Const {
         c = (o as Operand::Const).value;
-        if c is Constant::CArray { return constantWords(g, elementTy, (c as Constant::CArray).items); };
+        if c is Constant::CArray { return constantWords(g, pool, elementTy, (c as Constant::CArray).items); };
         return failG(g, String::fromStr("Not an array"));
     };
     lt = operandLocalType(f, o);
@@ -615,9 +613,9 @@ fn arrayPtr(g: Gen, cx: &Ctx, f: &Function, elementTy: &Type, o: &Operand) -> Ge
 };
 
 // What an element of a list or an array is, ready to be written: the word, or for a value held inline the address of its words
-fn elementValue(g: Gen, cx: &Ctx, f: &Function, elementTy: &Type, o: &Operand) -> Gen ~ {
-    if isAggregate(elementTy) { return operandAddress(g, cx, f, elementTy, o); };
-    return operandValue(g, cx, f, elementTy, o);
+fn elementValue(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, elementTy: &Type, o: &Operand) -> Gen ~ {
+    if isAggregate(elementTy) { return operandAddress(g, pool, cx, f, elementTy, o); };
+    return operandValue(g, pool, cx, f, elementTy, o);
 };
 
 // Frees what an element owns, before another is written over it
@@ -666,7 +664,7 @@ fn lastIndex(g: Gen, count: &String) -> Gen [{ }] [{ }] {
     if n.out is Option::Some { return giving(g, showInt((n.out as Option::Some).value - 1)); };
     return ins(g, "i", "sub i64 ".thenString(count).concatStr(", 1"));
 };
-fn placeAddress(g: Gen, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> Gen ~ {
+fn placeAddress(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> Gen ~ {
     lt = localTypeOf(f, root);
     if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(root))); };
     g1 = g;
@@ -741,7 +739,7 @@ fn placeAddress(g: Gen, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>
                 };
             };
             if !elem.ok { return failG(g1, String::fromStr("A reference to an element of this is not made by native code")); };
-            g1 = operandValue(g1, cx, f, Type::TInt, o);
+            g1 = operandValue(g1, pool, cx, f, Type::TInt, o);
             index = clone(g1.last);
             base = clone(at);
             if loadAddr {
@@ -756,14 +754,14 @@ fn placeAddress(g: Gen, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>
     };
     return giving(g1, at);
 };
-fn operandPointer(g: Gen, cx: &Ctx, f: &Function, o: &Operand) -> Gen ~ {
+fn operandPointer(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, o: &Operand) -> Gen ~ {
     l = 0;
     isLocal = false;
     if o is Operand::Copy { l = (o as Operand::Copy).local; isLocal = true; };
     if o is Operand::Move { l = (o as Operand::Move).local; isLocal = true; };
-    if !isLocal { return operandValue(g, cx, f, Type::TInt, o); };
+    if !isLocal { return operandValue(g, pool, cx, f, Type::TInt, o); };
     lt = localTypeOf(f, l);
     if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(l))); };
-    if lt.ty is Type::TRef || lt.ty is Type::TMutRef { return operandValue(g, cx, f, lt.ty, o); };
+    if lt.ty is Type::TRef || lt.ty is Type::TMutRef { return operandValue(g, pool, cx, f, lt.ty, o); };
     return giving(g, slot(l));
 };

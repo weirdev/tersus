@@ -5,7 +5,7 @@ import mir::emit::types { Ctx, bytesIn, closeTypes, contextOf, contextOfWithOpts
 import data::defs::defs { DefKind, defAt };
 import data::meta::meta { FnKind, exportSymbolOfAttrs, isRuntimeExportOwner, isRuntimeProvidedSymbol };
 import mir::emit::values { ConstPool, Gen, emptyConstPool, emptyConstPoolWithPrefix, operandLocalType };
-import mir::emit::functions { emitBody, emitFunction, emitFunctionWithPool, externDeclaration, failedFn };
+import mir::emit::functions { emitBody, emitFunction, externDeclaration, failedFn };
 import mir::emit::helpers { cloneFunctions, dropFunctions, dropOnlyFunctions, dropRangeFunctions, printFunctions };
 import mir::support::support { noStrings, showInt, joinWith, renderType, isAggregate, sizedArray, runtimeTypeKey };
 import data::codec::codec { ClosureMode, Type, Token, Parsed, intKindOf, intKindBits, intKindSigned, intKindLlvmType, tokenize, isWord, pushIntDigits, floatKindOf, floatKindBits };
@@ -337,7 +337,8 @@ fn bodies(program: &Program) -> List<String> ~ {
     out = noStrings();
     index = 0;
     for f in program.functions {
-        g = emitBody(cx, false, f);
+        p = emptyConstPool();
+        g = emitBody(&cx, false, f, &mut p);
         if size(g.error.bytes) > 0 {
             out.push("; function ".thenString(showInt(index)));
             out.push(String::fromStr("; unsupported"));
@@ -346,7 +347,8 @@ fn bodies(program: &Program) -> List<String> ~ {
         };
         index = index + 1;
     };
-    g = emitBody(cx, true, program.entry);
+    pEntry = emptyConstPool();
+    g = emitBody(&cx, true, program.entry, &mut pEntry);
     if size(g.error.bytes) > 0 {
         out.push("; function ".thenString(showInt(index)));
         out.push(String::fromStr("; unsupported"));
@@ -693,7 +695,7 @@ struct ParallelFnEmit {
     pub fnChunks: List<String>
 };
 struct EmitSlot { pub idx: Int, pub chunk: String };
-struct EmitStripeOut { pub ok: Bool, pub error: String, pub poolText: String, pub items: List<EmitSlot> };
+struct EmitStripeOut { pub ok: Bool, pub errFi: Int, pub error: String, pub poolText: String, pub items: List<EmitSlot> };
 
 fn emitFunctionsStripe(opt: &Program, cx: &Ctx, opts: &EmitOpts, order: &List<Int>, workers: Int, w: Int) -> EmitStripeOut [{ affirm workers > 0; }] [{ }] ~ {
     nFns = size(&opt.functions);
@@ -701,26 +703,34 @@ fn emitFunctionsStripe(opt: &Program, cx: &Ctx, opts: &EmitOpts, order: &List<In
     wPref = clone(opts.symbolPrefix).concatStr("w").concat(&wStr).concatStr("_");
     wPool = emptyConstPoolWithPrefix(&wPref);
     let items: List<EmitSlot> = [];
+    hasErr = false;
+    bestFi = nFns;
+    bestErr = String::new();
     for pos in 0..nFns {
         if (pos % workers) = w && pos < size(order) {
             fi = get(order, pos);
-            if fi >= 0 && fi < nFns {
+            if fi >= 0 && fi < nFns && (!hasErr || fi < bestFi) {
                 f = &get(opt.functions, fi);
                 if (*f).meta.kind = FnKind::ExternFn || isSkippedRuntimeExport(opts, f) {
-                    items.push(EmitSlot { idx: fi, chunk: String::new() });
+                    if !hasErr { items.push(EmitSlot { idx: fi, chunk: String::new() }); };
                 } else {
-                    r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, wPool, false);
-                    wPool = r.constPool;
+                    r = emitFunction(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, &mut wPool, false);
                     if !r.ok {
-                        return EmitStripeOut { ok: false, error: r.error, poolText: String::new(), items: [] };
+                        hasErr = true;
+                        bestFi = fi;
+                        bestErr = r.error;
+                    } else if !hasErr {
+                        items.push(EmitSlot { idx: fi, chunk: joinLinesNl(&r.lines) });
                     };
-                    items.push(EmitSlot { idx: fi, chunk: joinLinesNl(&r.lines) });
                 };
             };
         };
     };
+    if hasErr {
+        return EmitStripeOut { ok: false, errFi: bestFi, error: bestErr, poolText: String::new(), items: [] };
+    };
     pText = if size(&wPool.lines) > 0 { joinLinesNl(&wPool.lines) } else { String::new() };
-    return EmitStripeOut { ok: true, error: String::new(), poolText: pText, items: items };
+    return EmitStripeOut { ok: true, errFi: nFns, error: String::new(), poolText: pText, items: items };
 };
 
 fn scatterEmitSlots(items: List<EmitSlot>, outChunks: &mut List<String>) -> Int ~ {
@@ -744,10 +754,15 @@ fn emitFunctionsParallel(opt: &Program, cx: &Ctx, opts: &EmitOpts) -> ParallelFn
         fn(self) -> EmitStripeOut ~ => emitFunctionsStripe(opt, cx, opts, &order, 4, 2),
         fn(self) -> EmitStripeOut ~ => emitFunctionsStripe(opt, cx, opts, &order, 4, 3)
     );
-    if !s0.ok { return ParallelFnEmit { ok: false, error: s0.error, poolLines: [], fnChunks: [] }; };
-    if !s1.ok { return ParallelFnEmit { ok: false, error: s1.error, poolLines: [], fnChunks: [] }; };
-    if !s2.ok { return ParallelFnEmit { ok: false, error: s2.error, poolLines: [], fnChunks: [] }; };
-    if !s3.ok { return ParallelFnEmit { ok: false, error: s3.error, poolLines: [], fnChunks: [] }; };
+    if !s0.ok || !s1.ok || !s2.ok || !s3.ok {
+        bestFi = nFns;
+        bestErr = String::new();
+        if !s0.ok && s0.errFi < bestFi { bestFi = s0.errFi; bestErr = s0.error; };
+        if !s1.ok && s1.errFi < bestFi { bestFi = s1.errFi; bestErr = s1.error; };
+        if !s2.ok && s2.errFi < bestFi { bestFi = s2.errFi; bestErr = s2.error; };
+        if !s3.ok && s3.errFi < bestFi { bestFi = s3.errFi; bestErr = s3.error; };
+        return ParallelFnEmit { ok: false, error: bestErr, poolLines: [], fnChunks: [] };
+    };
     let poolOut: List<String> = [];
     if size(&s0.poolText.bytes) > 0 { poolOut.push(s0.poolText); };
     if size(&s1.poolText.bytes) > 0 { poolOut.push(s1.poolText); };
@@ -845,9 +860,8 @@ fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
         for fi in 0..size(&opt.functions) {
             f = &get(opt.functions, fi);
             if (*f).meta.kind != FnKind::ExternFn && !isSkippedRuntimeExport(opts, f) {
-                r = emitFunctionWithPool(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, pool, false);
+                r = emitFunction(&cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, &mut pool, false);
                 if !r.ok { return failedEntry(r.error); };
-                pool = r.constPool;
                 for l in &r.lines { fnLines.push(clone(l)); };
                 fnLines.push(String::new());
                 for t in r.types { roots.push(clone(t)); };
@@ -861,9 +875,8 @@ fn irWithOpts(programIn: &Program, opts: &EmitOpts) -> EmitResult ~ {
     eLines = noStrings();
     printRoots = noTypes();
     if !opts.runtimeUnit {
-        m = emitFunctionWithPool(cx, true, &mainSym, opt.entry, pool, false);
+        m = emitFunction(&cx, true, &mainSym, opt.entry, &mut pool, false);
         if !m.ok { return failedEntry(m.error); };
-        pool = m.constPool;
         mLines = m.lines;
         for t in m.types { roots.push(clone(t)); };
         e = entryPoint(opt.types, &opt, opt.entry, &opts.symbolPrefix, &opts.entrySymbol, &mainSym);
@@ -1059,9 +1072,7 @@ if mode.eqStr("worker") {
             } else {
                 rows = frame.rows;
                 if isLinkRequest(&rows) {
-                    res = runLinkWorker(&rows, linkCache);
-                    linkCache = res.cache;
-                    if !res.ok { code = 1; };
+                    if !runLinkWorker(&rows, &mut linkCache) { code = 1; };
                 } else { if isFusedEmitRequest(&rows) {
                     prepared = prepareFusedEmit(&rows);
                     if prepared.status != 0 {
