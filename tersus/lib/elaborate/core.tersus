@@ -4,9 +4,174 @@ import elaborate::builtins { substitute };
 import elaborate::check { mentionsParameter };
 import elaborate::records { codecLifetime, codecLifetimeAt, codecTypeAt, fromCodec, listItems, nodeIn };
 import elaborate::traits { checkBound };
-import elaborate::state { TyKind, isNonTypeKind, BoundInfo, ConstEq, CtorInfo, Generic, ProjEq, St, TE, Ty, TypeOutlivesBound, addTy, allTrueFlags, enumGeneric, expect, fail, findAssocTraitInSuper, freshSize, freshVar, indexIn, instanceName, intText, isPackTypeName, isRegion, isSize, isStorageTy, isSystemNamedTy, isTypeName, joinWith, kindOf, lifetimeOutlives, lifetimeText, namedTy, noConstInfo, noGeneric, normalizeSize, normalizeTy, nth, parseIntCount, projOwnerKey, protocolName, rSystem, rawInstanceName, render, resolve, storageShape, structGeneric, traitDeclaresAssoc, traitDeclaresConst, tupleTy, tyAt, tyContainsVar, typeError, typeOutlives, typesChanged, unify, withTy, zonk, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped };
+import elaborate::state { TyKind, isNonTypeKind, BoundInfo, ConstEq, CtorInfo, Generic, ProjEq, St, TE, Ty, TypeOutlivesBound, addTy, allTrueFlags, checkRefWellFormed, enumGeneric, expect, fail, findAssocTraitInSuper, freshSize, freshVar, headOwnerOfTy, indexIn, instanceName, intText, isPackTypeName, isProtocolName, isRegion, isSize, isStorageTy, isSystemNamedTy, isTypeName, joinWith, kindOf, lifetimeOutlives, lifetimeText, namedTy, noConstInfo, noGeneric, normalizeSize, normalizeTy, nth, parameterOwner, parseIntCount, patBindKey, projOwnerKey, protocolIs, protocolName, rSystem, rawInstanceName, refLifetimeOf, render, resolve, resolveShorthandProjTrait, storageShape, structGeneric, substAssocTy, traitDeclaresAssoc, traitDeclaresConst, tupleTy, tyAt, tyContainsVar, typeError, typeOutlives, typesChanged, unify, withTy, zonk, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped };
 
-// The declaration of a struct with parameters, in st.gen (st.ok false when there is none)
+fn substSelfNamed(st: St, selfTy: Int, t: Int) -> St ~ {
+    r = resolve(&st, t);
+    x = tyAt(&st, r);
+    if (x.kind = TyKind::Named || x.kind = TyKind::Param) && x.name.eqStr("Self") { return withTy(st, selfTy); };
+    if size(&x.args) = 0 { return withTy(st, r); };
+    newArgs = [];
+    changed = false;
+    for a in &x.args {
+        st = substSelfNamed(st, selfTy, a);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { return withTy(st, r); };
+    return addTy(st, Ty { args: newArgs, ..x });
+};
+fn checkGatWhereOutlives(st: St, projLabel: &String, whNode: Int, selfTy: Int, trName: &String, traitArgs: &List<Int>, gatParams: &List<String>, assocArgs: &List<Int>) -> St ~ {
+    if whNode < 0 { return st; };
+    hasOut = false;
+    for pid0 in listItems(&st.nodes, whNode) {
+        pn0 = nodeIn(&st.nodes, pid0);
+        if pn0 is AstNode::WherePred {
+            wp0 = (pn0 as AstNode::WherePred).value;
+            if wp0 is AstWherePred::LifetimeOutlives || wp0 is AstWherePred::TypeOutlives { hasOut = true; };
+        };
+    };
+    if !hasOut { return st; };
+    let subKeys: List<String> = [];
+    let subVals: List<Int> = [];
+    for gi in 0..size(gatParams) {
+        if gi < size(assocArgs) {
+            rawGp = get(gatParams, gi);
+            argId = get(assocArgs, gi);
+            isRegGp = size(&rawGp.bytes) > 0 && get(&rawGp.bytes, 0) = toByte(64);
+            isLtGp = isLifetimeParamName(&rawGp);
+            isTyGp = !isRegGp && !isLtGp && size(&rawGp.bytes) > 0 && toInt(get(&rawGp.bytes, 0)) >= 65 && toInt(get(&rawGp.bytes, 0)) <= 90;
+            gpName = if isRegGp && size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
+            gpKind = if isRegGp { TyKind::RegionParam } else if isLtGp { TyKind::LifetimeParam } else if isTyGp { TyKind::Param } else { TyKind::SizeParam };
+            subKeys.push(patBindKey(gpKind, &gpName));
+            subVals.push(argId);
+        };
+    };
+    tpIdx = st.traitParams.lookupIndex(trName);
+    if tpIdx >= 0 {
+        trPs = clone(*st.traitParams.valueRefAt(tpIdx));
+        for ti in 0..size(&trPs) {
+            if ti < size(traitArgs) {
+                tpN = get(&trPs, ti);
+                taV = get(traitArgs, ti);
+                tpK = if isLifetimeParamName(&tpN) { TyKind::LifetimeParam } else { TyKind::Param };
+                bk = patBindKey(tpK, &tpN);
+                if indexIn(&subKeys, &bk) < 0 {
+                    subKeys.push(bk);
+                    subVals.push(taV);
+                };
+            };
+        };
+    };
+    for pid in listItems(&st.nodes, whNode) {
+        pnode = nodeIn(&st.nodes, pid);
+        if pnode is AstNode::WherePred {
+            wp = (pnode as AstNode::WherePred).value;
+            if wp is AstWherePred::LifetimeOutlives {
+                lo = wp as AstWherePred::LifetimeOutlives;
+                lhsL = codecLifetimeAt(&st.nodes, lo.lhs);
+                rhsL = codecLifetimeAt(&st.nodes, lo.rhs);
+                st = codecLifetime(st, &lhsL);
+                st = substAssocTy(st, st.ty, &subKeys, &subVals);
+                lhsI = resolve(&st, st.ty);
+                st = codecLifetime(st, &rhsL);
+                st = substAssocTy(st, st.ty, &subKeys, &subVals);
+                rhsI = resolve(&st, st.ty);
+                if kindOf(&st, lhsI) = TyKind::LifetimeVar || kindOf(&st, rhsI) = TyKind::LifetimeVar {
+                    st.pendingLtOutlives.push(ConstEq { lhs: lhsI, rhs: rhsI });
+                } else if !lifetimeOutlives(&st, lhsI, rhsI) {
+                    return typeError(st, catStrings(catSStr(clone(projLabel), ": lifetime bound not satisfied: "), catStrings(catSStr(lifetimeText(&st, lhsI, true), " does not outlive "), lifetimeText(&st, rhsI, true))));
+                };
+            } else if wp is AstWherePred::TypeOutlives {
+                to = wp as AstWherePred::TypeOutlives;
+                tc = codecTypeAt(&st.nodes, to.ty);
+                st = fromCodec(st, &tc);
+                st = substAssocTy(st, st.ty, &subKeys, &subVals);
+                st = substSelfNamed(st, selfTy, st.ty);
+                tyI = st.ty;
+                if st.hasProjections {
+                    st = normalizeTy(st, tyI);
+                    if st.status != 0 { return st; };
+                    tyI = st.ty;
+                };
+                ltC = codecLifetimeAt(&st.nodes, to.lt);
+                st = codecLifetime(st, &ltC);
+                st = substAssocTy(st, st.ty, &subKeys, &subVals);
+                ltI = resolve(&st, st.ty);
+                if tyContainsVar(&st, tyI) || kindOf(&st, ltI) = TyKind::LifetimeVar {
+                    st.pendingTyOutlives.push(TypeOutlivesBound { ty: tyI, lt: ltI });
+                } else if !typeOutlives(&st, tyI, ltI, 0) {
+                    return typeError(st, catStrings(catSStr(clone(projLabel), ": type outlives bound not satisfied: "), catStrings(catSStr(render(&st, tyI), " does not outlive "), lifetimeText(&st, ltI, true))));
+                };
+            };
+        };
+    };
+    return st;
+};
+fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String) -> St ~ {
+    if size(&px.args) = 0 { return st; };
+    nTrR = if size(&px.sizes) > 0 { parseIntCount(get(&px.sizes, 0)) } else { 0 };
+    if nTrR < 0 { nTrR = 0; };
+    nAssocR = size(&px.args) - 1 - nTrR;
+    if nAssocR < 0 { nAssocR = 0; };
+    declTrR = findAssocTraitInSuper(&st, trName, &px.name, 16);
+    lookTrR = if size(&declTrR.bytes) > 0 && !declTrR.eqStr("$ambig") { declTrR } else { clone(trName) };
+    taMapIdxR = st.traitAssocTypes.lookupIndex(&lookTrR);
+    if taMapIdxR < 0 { return st; };
+    taListR = clone(*st.traitAssocTypes.valueRefAt(taMapIdxR));
+    for taiR in 0..size(&taListR) {
+        taR = &get(taListR, taiR);
+        if (*taR).name = px.name {
+            if size(&(*taR).gatParams) != nAssocR {
+                return typeError(st, catStrings(catStrings(catStrS("associated type ", clone(px.name)), catStrS(" expects ", intText(size(&(*taR).gatParams)))), catStrS(" generic arguments, got ", intText(nAssocR))));
+            };
+            let gatTraitArgsR: List<Int> = [];
+            for tiR in 0..nTrR {
+                if 1 + tiR < size(&px.args) { gatTraitArgsR.push(get(&px.args, 1 + tiR)); };
+            };
+            if nTrR = 0 {
+                selfR0 = resolve(&st, get(&px.args, 0));
+                srx0 = tyAt(&st, selfR0);
+                oKeyR0 = if srx0.kind = TyKind::Param { clone(srx0.name) } else if srx0.kind = TyKind::Named && srx0.name.eqStr("Self") { String::fromStr("Self") } else { projOwnerKey(&st, selfR0) };
+                for abR in &st.activeBounds {
+                    if size(&gatTraitArgsR) = 0 && abR.p = oKeyR0 && abR.n = lookTrR {
+                        for taAb in &abR.ts { gatTraitArgsR.push(taAb); };
+                    };
+                };
+            };
+            let gatAssocArgsR: List<Int> = [];
+            for giR in 0..nAssocR {
+                pIdxR = 1 + nTrR + giR;
+                if giR >= 0 && giR < size(&(*taR).gatParams) && pIdxR >= 0 && pIdxR < size(&px.args) {
+                    rawGpR = &get((*taR).gatParams, giR);
+                    argIdR = get(&px.args, pIdxR);
+                    gatAssocArgsR.push(argIdR);
+                    isRegGpR = size(&(*rawGpR).bytes) > 0 && get(&(*rawGpR).bytes, 0) = toByte(64);
+                    isLtGpR = isLifetimeParamName(rawGpR);
+                    isTyGpR = !isRegGpR && !isLtGpR && size(&(*rawGpR).bytes) > 0 && toInt(get(&(*rawGpR).bytes, 0)) >= 65 && toInt(get(&(*rawGpR).bytes, 0)) <= 90;
+                    if isRegGpR && !isRegion(&st, argIdR) && !isSystemNamedTy(&st, argIdR) {
+                        rLabelR = if size(&(*rawGpR).bytes) >= 1 { (*rawGpR).slice(1, size(&(*rawGpR).bytes)) } else { clone(*rawGpR) };
+                        return typeError(st, catStrings(catStrS("associated type ", clone(px.name)), catStrS(": expected a region argument for ", rLabelR)));
+                    };
+                    if isLtGpR && !isLifetime(&st, argIdR) {
+                        return typeError(st, catStrings(catStrS("associated type ", clone(px.name)), catStrS(": expected a lifetime argument for ", clone(*rawGpR))));
+                    };
+                    if isTyGpR && isNonTypeKind(kindOf(&st, argIdR)) {
+                        return typeError(st, catStrings(catStrS("associated type ", clone(px.name)), catStrS(": expected a type argument for ", clone(*rawGpR))));
+                    };
+                    if !isRegGpR && !isLtGpR && !isTyGpR && !isSize(&st, argIdR) {
+                        return typeError(st, catStrings(catStrS("associated type ", clone(px.name)), catStrS(": expected a size argument for ", clone(*rawGpR))));
+                    };
+                };
+            };
+            if (*taR).whereNode >= 0 {
+                st = checkGatWhereOutlives(st, &px.name, (*taR).whereNode, get(&px.args, 0), &lookTrR, &gatTraitArgsR, &(*taR).gatParams, &gatAssocArgsR);
+                if st.status != 0 { return st; };
+            };
+        };
+    };
+    return st;
+};
 fn genericOf(st: St, base: &String) -> St ~ {
     gIdx = st.generics.lookupIndex(base);
     if gIdx >= 0 {
@@ -240,6 +405,10 @@ fn checkInstantiatedFieldTy(st: St, t: Int, seen: &List<String>, depth: Int) -> 
     };
     if x.kind = TyKind::Ref && isStaticRefTy(&st, r) {
         st = checkNoInteriorMutability(st, nth(&x.args, 0));
+        if st.status != 0 { return st; };
+    };
+    if (x.kind = TyKind::Ref || x.kind = TyKind::MutRef) && size(&x.args) >= 2 {
+        st = checkRefWellFormed(st, r, 0);
         if st.status != 0 { return st; };
     };
     if x.kind = TyKind::Named && size(&x.args) > 0 && !tyContainsVar(&st, r) {
@@ -1143,6 +1312,19 @@ fn checkType(st: St, t: Int) -> St ~ {
         return st;
     };
     if x.kind = TyKind::Proj {
+        checkedRawGat = false;
+        if size(&x.args) > 0 {
+            rawTrName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
+            if size(&rawTrName.bytes) = 0 {
+                let noStackRaw: List<String> = [];
+                (st, rawTrName) = resolveShorthandProjTrait(st, get(&x.args, 0), &x.name, &noStackRaw, 16);
+            };
+            if size(&rawTrName.bytes) > 0 && !rawTrName.eqStr("$ambig") && HashSet::contains(&st.traits, &rawTrName) && traitDeclaresAssoc(&st, &rawTrName, &x.name, 16) {
+                st = checkProjGatArgsAndWhere(st, &x, &rawTrName);
+                if st.status != 0 { return st; };
+                checkedRawGat = true;
+            };
+        };
         st = normalizeTy(st, t);
         if st.status != 0 { return st; };
         nt = st.ty;
@@ -1170,43 +1352,9 @@ fn checkType(st: St, t: Int) -> St ~ {
         if !traitDeclaresAssoc(&st, &trName, &nx.name, 16) {
             return typeError(st, catStrings(catSStr(catStrS("trait ", clone(trName)), " has no associated type "), clone(nx.name)));
         };
-        // Check rigid GAT arity & per-parameter kind against declared TraitAssocType
-        nTrC = if size(&nx.sizes) > 0 { parseIntCount(get(&nx.sizes, 0)) } else { 0 };
-        if nTrC < 0 { nTrC = 0; };
-        nAssocC = size(&nx.args) - 1 - nTrC;
-        if nAssocC < 0 { nAssocC = 0; };
-        declTr = findAssocTraitInSuper(&st, &trName, &nx.name, 16);
-        lookTr = if size(&declTr.bytes) > 0 && !declTr.eqStr("$ambig") { declTr } else { clone(trName) };
-        taMapIdx = st.traitAssocTypes.lookupIndex(&lookTr);
-        if taMapIdx >= 0 {
-            taList = st.traitAssocTypes.valueRefAt(taMapIdx);
-            for tai in 0..size(taList) {
-                ta = &get(*taList, tai);
-                if (*ta).name = nx.name {
-                    if size(&(*ta).gatParams) != nAssocC {
-                        return typeError(st, catStrings(catStrings(catStrS("associated type ", clone(nx.name)), catStrS(" expects ", intText(size(&(*ta).gatParams)))), catStrS(" generic arguments, got ", intText(nAssocC))));
-                    };
-                    for gi in 0..nAssocC {
-                        pIdx = 1 + nTrC + gi;
-                        if gi >= 0 && gi < size(&(*ta).gatParams) && pIdx >= 0 && pIdx < size(&nx.args) {
-                            rawGp = &get((*ta).gatParams, gi);
-                            argId = get(&nx.args, pIdx);
-                            isRegGp = size(&(*rawGp).bytes) > 0 && get(&(*rawGp).bytes, 0) = toByte(64);
-                            isTyGp = !isRegGp && size(&(*rawGp).bytes) > 0 && toInt(get(&(*rawGp).bytes, 0)) >= 65 && toInt(get(&(*rawGp).bytes, 0)) <= 90;
-                            if isRegGp && !isRegion(&st, argId) && !isSystemNamedTy(&st, argId) {
-                                rLabel = if size(&(*rawGp).bytes) >= 1 { (*rawGp).slice(1, size(&(*rawGp).bytes)) } else { clone(*rawGp) };
-                                return typeError(st, catStrings(catStrS("associated type ", clone(nx.name)), catStrS(": expected a region argument for ", rLabel)));
-                            };
-                            if isTyGp && isNonTypeKind(kindOf(&st, argId)) {
-                                return typeError(st, catStrings(catStrS("associated type ", clone(nx.name)), catStrS(": expected a type argument for ", clone(*rawGp))));
-                            };
-                            if !isRegGp && !isTyGp && !isSize(&st, argId) {
-                                return typeError(st, catStrings(catStrS("associated type ", clone(nx.name)), catStrS(": expected a size argument for ", clone(*rawGp))));
-                            };
-                        };
-                    };
-                };
-            };
+        if !checkedRawGat {
+            st = checkProjGatArgsAndWhere(st, &nx, &trName);
+            if st.status != 0 { return st; };
         };
         return st;
     };
@@ -1216,6 +1364,10 @@ fn checkType(st: St, t: Int) -> St ~ {
         };
         if x.kind = TyKind::Ref && isStaticRefTy(&st, t) {
             st = checkNoInteriorMutability(st, nth(&x.args, 0));
+            if st.status != 0 { return st; };
+        };
+        if size(&x.args) >= 2 {
+            st = checkRefWellFormed(st, t, 0);
             if st.status != 0 { return st; };
         };
         return checkType(st, nth(&x.args, 0));
@@ -1403,6 +1555,30 @@ fn refNamed(st: St, t: Int, hasArgs: Bool, n: &String, unknownCanHoldRef: Bool) 
     };
     st.ok = false; return st;
 };
+fn projTraitHasLifetime(st: &St, tr18r: &String) -> Bool ~ {
+    if size(&tr18r.bytes) = 0 || tr18r.eqStr("$ambig") { return false; };
+    tpIdx18r = st.traitParams.lookupIndex(tr18r);
+    if tpIdx18r < 0 { return false; };
+    for tp18s in st.traitParams.valueRefAt(tpIdx18r) {
+        if isLifetimeParamName(tp18s) { return true; };
+    };
+    return false;
+};
+fn projGatHasLifetime(st: &St, tr18r: &String, assocNm: &String) -> Bool ~ {
+    if size(&tr18r.bytes) = 0 || tr18r.eqStr("$ambig") { return false; };
+    declTr18r = findAssocTraitInSuper(st, tr18r, assocNm, 16);
+    lookTr18r = if size(&declTr18r.bytes) > 0 && !declTr18r.eqStr("$ambig") { declTr18r } else { clone(tr18r) };
+    taIdx18r = st.traitAssocTypes.lookupIndex(&lookTr18r);
+    if taIdx18r < 0 { return false; };
+    for ta18r in st.traitAssocTypes.valueRefAt(taIdx18r) {
+        if ta18r.name = *assocNm {
+            for gp18r in &ta18r.gatParams {
+                if isLifetimeParamName(gp18r) { return true; };
+            };
+        };
+    };
+    return false;
+};
 fn refGo(st: St, t0: Int, unknownCanHoldRef: Bool) -> St ~ {
     if st.status != 0 { st.ok = false; return st; };
     t = t0;
@@ -1416,7 +1592,31 @@ fn refGo(st: St, t0: Int, unknownCanHoldRef: Bool) -> St ~ {
         if isStaticRefTy(&st, t) { st.ok = false; return st; };
         st.ok = true; return st;
     };
-    if k = TyKind::MutRef || (unknownCanHoldRef && (k = TyKind::Param || k = TyKind::Var || k = TyKind::Proj)) { st.ok = true; return st; };
+    if k = TyKind::MutRef || (unknownCanHoldRef && (k = TyKind::Param || k = TyKind::Var)) { st.ok = true; return st; };
+    if k = TyKind::Proj {
+        px18 = tyAt(&st, t);
+        pArgs18 = clone(px18.args);
+        tr18r = if size(&px18.types) > 0 { clone(get(&px18.types, 0)) } else { String::new() };
+        if size(&tr18r.bytes) = 0 && size(&pArgs18) > 0 {
+            let noStack18: List<String> = [];
+            (st, tr18r) = resolveShorthandProjTrait(st, get(&pArgs18, 0), &px18.name, &noStack18, 16);
+        };
+        traitHasLt18 = projTraitHasLifetime(&st, &tr18r);
+        gatHasLt18 = projGatHasLifetime(&st, &tr18r, &px18.name);
+        if !traitHasLt18 && !gatHasLt18 { st.ok = false; return st; };
+        for pa18 in &pArgs18 {
+            if isLifetime(&st, pa18) && kindOf(&st, resolve(&st, pa18)) != TyKind::LifetimeStatic {
+                st.ok = true; return st;
+            };
+            if !isNonTypeKind(kindOf(&st, pa18)) {
+                st = refGo(st, pa18, unknownCanHoldRef);
+                if st.ok { return st; };
+            };
+        };
+        nTr18r = if size(&px18.sizes) > 0 { parseIntCount(get(&px18.sizes, 0)) } else { 0 };
+        if nTr18r = 0 && traitHasLt18 { st.ok = true; return st; };
+        st.ok = false; return st;
+    };
     if isStorageTy(&st, t) || k = TyKind::Array || k = TyKind::Uninit || (unknownCanHoldRef && k = TyKind::Block) {
         firstArg = nth(&get(st.tys, t).args, 0);
         return refGo(st, firstArg, unknownCanHoldRef);

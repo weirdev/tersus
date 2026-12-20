@@ -1,9 +1,9 @@
 # Associated Types, Associated Constants, and Multi-Impl Traits (Design Specification)
 
-> **Status: Phases 0–9 Complete (Core Non-Borrowing Associated Types, Associated Constants, Stdlib Migration, Multi-Impl Coherence, Non-Borrowing GATs, and Performance Audit).**
+> **Status: Phases 0–11 Complete (Core Associated Types & Constants, Stdlib Migration, Multi-Impl Coherence, Non-Borrowing GATs, Performance Audit, Full Named Lifetimes, and Lending GATs).**
 > Baseline: `origin/master` `491db71` (2026-12-12). Sections 1–9 preserve the original Phase 0 specification against baseline `491db71`; Section 10 summarizes the completed Phases 1–9 implementation and performance audit.
 > Master plan: `~/notes/users/wweirather/.claude/plans/tersus-associated-types-constants-master-plan.md`.
-> Phases 10–11 (full named lifetime parameters and lending/borrowing GATs) remain future follow-ups.
+> Phases 10–11 (full named lifetime parameters and lending/borrowing GATs) are now implemented (see Sections 11–12).
 
 ---
 
@@ -481,3 +481,16 @@ Phase 10 extends Tersus's 2-state `'static` / scoped `'_` lifetime representatio
 - **Trait & impl lifetime parameters:** Lifetime parameters on traits (`trait View<'a>`), trait methods (`fn get<'b>`), trait bounds (`T: View<'a>`), default methods, stubs, and impls (`impl<'a> View<'a> for ...`), including cross-module interface export/import.
 - **Auto-`from` derivation & borrow-chain tracking:** Functions returning named-lifetime references auto-derive `from` provenance from carrying parameters (including `self` on trait methods); reborrows walk the full dereference chain and bound mutable reborrows by all enclosing lifetimes.
 - **Corpus coverage:** `tests/corpus/named_lifetimes.tests` exercises positive and negative cases for named `&'a` / `&'a mut`, multi-lifetime selection, outlives transitivity, `T: 'a` / `T: 'static`, variance & invariance, traits/impls/default methods, reborrow chains, generic struct/enum outlives, and `'static` interior mutability.
+
+## 12. Phase 11: Lending GATs (Borrowing Generic Associated Types)
+
+Phase 11 builds on Phase 10's named lifetimes and outlives bounds to support borrowing Generic Associated Types (`type Item<'a> where Self: 'a;`):
+
+- **Parser (`lib/parser/syntax/syntax.tersus`):** Parses lifetime parameters (with inline outlives bounds `'a: 'b` and `T: 'a`) on trait GAT declarations (`parseTraitTypeItem`), lifetime parameters on impl GAT definitions (`parseImplTypeItem`), and lifetime arguments in type projections (`parseProjectionArgs`, e.g. `Self::Item<'a>`, `Self::Win<'a, Int>`, `<T as LendingIter>::Item<'static>`). Rejects `'static` and `'_` as declared GAT lifetime parameter names.
+- **Elaborator (`lib/elaborate/{state,core,out,traits}.tersus`):**
+  - Allows borrowed RHS (`&'a T`, `&'a mut T`, `Slice<'a, T>`, `Str<'a>`, borrowed view structs) on associated types/GATs that declare lifetime parameters (or inherit them from their enclosing trait/impl), while rejecting anonymous `'_` lifetimes, undeclared lifetimes, `&'static mut`, and borrowed RHS on plain non-lifetime associated types (`NoRef` preserved).
+  - Enforces trait GAT `where` outlives bounds (`where Self: 'a`, `where 'a: 'b`, `where T: 'a`) at projection use sites (`checkGatWhereOutlives`) and verifies impl GAT `where` clauses are no stricter than the trait's.
+  - Normalizes lending GAT projections even when GAT arguments contain unresolved `LVar`s (`kind = 43`), supports rigid projection outlives well-formedness (`typeOutlivesGo`), and marks lifetime-carrying projections in `holdsRef` so `fn next<'a>(self: &'a mut Self) -> Option<Self::Item<'a>>` automatically derives `from self`.
+  - Emits `lifetime` tokens properly in `out.tersus:typeTokenText` for `Type::TProj`.
+- **MIR Passes (`lib/mir/{copies,moves,reachability}/`):** Substitutes `lifetime` projection args in `copies/types.tersus:substituteArg`, renders `lifetime` projection args in `reachability/prune.tersus:typeText`, and tracks lifetime-carrying rigid `proj` values in `moves/base.tersus` (`referenceReach`, `referenceContentsBy`, `refQualsGo`).
+- **Corpus coverage:** `tests/corpus/lending_gat.tests` exercises lending iterators (`&'a Int`, `&'a mut Int`), borrowed view GATs (`Str<'a>`, `Slice<'a, T>`, custom `PairView<'a>` / `RefAnd<'a, T>`), multi-parameter lifetime+type GATs, bounded and unbounded generic callers, GAT `where` outlives enforcement (`where Self: 'a`, `where 'a: 'b`), default lending GATs, impl parameter renaming and `where Self: 'a` repetition, implied outlives well-formedness, and negative soundness checks (anonymous `'_`, undeclared lifetime, `&'static mut`, `&'static` interior mutability, stricter impl `where`, aliasing borrow rejection, non-borrowing `NoRef` preservation).
