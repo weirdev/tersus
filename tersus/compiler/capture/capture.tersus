@@ -1,7 +1,7 @@
 import data::codec::codec { pushIntDigits };
 import compiler::os {
     DirListing, MaybeString, ReadBytes, absPath, baseName, countNewlines, dirName,
-    isDir, isFile, joinPath, joinPathStr, listDirectory, normalizePath, readFileAll,
+    isDir, isFile, joinPath, joinPathStr, listDirectory, listPackageDirectory, normalizePath, readFileAll,
     readStdinBlocking, sortStrings
 };
 
@@ -82,68 +82,66 @@ fn validUtf8(s: &String) -> Bool ~ {
 struct TreeAccum { pub ok: Bool, pub error: String, pub dirs: HashMap<String, DirNode>, pub files: HashMap<String, String> };
 impl Clone for TreeAccum { };
 
-struct TreeWorkItem { pub realDir: String, pub logicalDir: String, pub depth: Int };
+struct TreeWorkItem { pub realDir: String, pub logicalDir: String, pub isRoot: Bool };
 impl Clone for TreeWorkItem { };
 
-fn collectTersusTree(acc0: TreeAccum, realDir0: String, logicalDir0: String, depth0: Int) -> TreeAccum ~ {
+fn collectTersusTree(acc0: TreeAccum, realDir0: String, logicalDir0: String) -> TreeAccum ~ {
     acc = acc0;
-    if !acc.ok || depth0 < 0 { return acc; };
-    let stack: List<TreeWorkItem> = [TreeWorkItem { realDir: realDir0, logicalDir: logicalDir0, depth: depth0 }];
+    if !acc.ok { return acc; };
+    let stack: List<TreeWorkItem> = [TreeWorkItem { realDir: realDir0, logicalDir: logicalDir0, isRoot: true }];
     while size(&stack) > 0 ~ {
         sLen = size(&stack);
         if sLen > 0 {
             item = clone(get(&stack, sLen - 1));
             dPop = stack.pop();
-            listing = listDirectory(&item.realDir);
-            if !listing.ok {
+            listing = listPackageDirectory(&item.realDir);
+            if !listing.ok && item.isRoot {
                 acc.ok = false;
                 acc.error = "could not list directory: ".concatString(&item.realDir);
                 return acc;
             };
-            let tersusFiles: List<String> = [];
-            nf = size(&listing.files);
-            fi = 0;
-            while fi < nf ~ {
-                if fi >= 0 && fi < size(&listing.files) {
-                    f = clone(get(&listing.files, fi));
-                    if f.endsWith(".tersus") {
-                        tersusFiles.push(clone(f));
-                        fp = joinPath(&item.realDir, &f);
-                        rd = readFileAll(&fp);
-                        if !rd.ok {
-                            acc.ok = false;
-                            acc.error = "could not read source file: ".concatString(&fp);
-                            return acc;
+            if listing.ok {
+                let tersusFiles: List<String> = [];
+                nf = size(&listing.files);
+                fi = 0;
+                while fi < nf ~ {
+                    if fi >= 0 && fi < size(&listing.files) {
+                        f = clone(get(&listing.files, fi));
+                        if f.endsWith(".tersus") {
+                            tersusFiles.push(clone(f));
+                            fp = joinPath(&item.realDir, &f);
+                            rd = readFileAll(&fp);
+                            if rd.ok && validUtf8(&rd.value) {
+                                acc.files.insert(joinPath(&item.logicalDir, &f), rd.value);
+                            } else if f.eqStr("package.tersus") {
+                                acc.ok = false;
+                                acc.error = "could not capture package marker (unreadable or invalid UTF-8): ".concatString(&fp);
+                                return acc;
+                            };
                         };
-                        if !validUtf8(&rd.value) {
-                            acc.ok = false;
-                            acc.error = "invalid UTF-8 in source file: ".concatString(&fp);
-                            return acc;
-                        };
-                        acc.files.insert(joinPath(&item.logicalDir, &f), rd.value);
                     };
+                    fi = fi + 1;
                 };
-                fi = fi + 1;
-            };
-            let keptSubdirs: List<String> = [];
-            if item.depth > 0 {
-                nd = size(&listing.dirs);
-                di = 0;
-                while di < nd ~ {
+                let keptSubdirs: List<String> = [];
+                dirCount = size(&listing.dirs);
+                for di in 0..dirCount {
                     if di >= 0 && di < size(&listing.dirs) {
                         sub = clone(get(&listing.dirs, di));
-                        if !sub.startsWith(".") {
-                            keptSubdirs.push(clone(sub));
+                        if !sub.startsWith(".") && !sub.contains(":") {
                             subReal = joinPath(&item.realDir, &sub);
-                            subLog = joinPath(&item.logicalDir, &sub);
-                            stack.push(TreeWorkItem { realDir: subReal, logicalDir: subLog, depth: item.depth - 1 });
+                            // An inner package owns its own source tree.
+                            marker = joinPathStr(&subReal, "package.tersus");
+                            if !isFile(&marker) {
+                                keptSubdirs.push(clone(sub));
+                                subLog = joinPath(&item.logicalDir, &sub);
+                                stack.push(TreeWorkItem { realDir: subReal, logicalDir: subLog, isRoot: false });
+                            };
                         };
                     };
-                    di = di + 1;
                 };
+                node = DirNode { subdirs: keptSubdirs, files: tersusFiles };
+                acc.dirs.insert(clone(item.logicalDir), node);
             };
-            node = DirNode { subdirs: keptSubdirs, files: tersusFiles };
-            acc.dirs.insert(clone(item.logicalDir), node);
         };
     };
     return acc;
@@ -170,8 +168,7 @@ fn addAncestorDirs(acc: TreeAccum, path: &String) -> TreeAccum ~ {
 
 fn findPackageRoot(startDir: String) -> MaybeString ~ {
     cur = normalizePath(&startDir);
-    steps = 0;
-    while steps < 32 ~ {
+    while true ~ {
         marker = joinPathStr(&cur, "package.tersus");
         if isFile(&marker) {
             return MaybeString { ok: true, value: cur };
@@ -181,7 +178,6 @@ fn findPackageRoot(startDir: String) -> MaybeString ~ {
             return MaybeString { ok: false, value: String::new() };
         };
         cur = parent;
-        steps = steps + 1;
     };
     return MaybeString { ok: false, value: String::new() };
 };
@@ -424,7 +420,7 @@ fn mirrorStdEntries(acc0: TreeAccum, stdRoot: &String) -> TreeAccum ~ {
 };
 
 fn mountStd(acc0: TreeAccum, stdRoot: String) -> TreeAccum ~ {
-    acc = collectTersusTree(acc0, clone(stdRoot), String::fromStr("<std>"), 4);
+    acc = collectTersusTree(acc0, clone(stdRoot), String::fromStr("<std>"));
     if !acc.ok { return acc; };
     return mirrorStdEntries(acc, &stdRoot);
 };
@@ -445,7 +441,7 @@ fn collectPkgRoots(acc0: TreeAccum, pkgRoots: List<PkgRoot>, cKeys0: List<String
         if ri >= 0 && ri < size(&pkgRoots) {
             rItem = &get(pkgRoots, ri);
             rAbs = absPath(&(*rItem).path);
-            acc = collectTersusTree(acc, clone(rAbs), clone(rAbs), 3);
+            acc = collectTersusTree(acc, clone(rAbs), clone(rAbs));
             if !acc.ok { return PkgCollectOut { acc: acc, cKeys: cKeys, cVals: cVals }; };
             cKeys.push(rAbs.clone());
             cVals.push(rAbs);
@@ -453,6 +449,28 @@ fn collectPkgRoots(acc0: TreeAccum, pkgRoots: List<PkgRoot>, cKeys0: List<String
         ri = ri + 1;
     };
     return PkgCollectOut { acc: acc, cKeys: cKeys, cVals: cVals };
+};
+
+fn captureStdInventory(opts: &CaptureOpts, stdSnap: &StdSnapshot, modules: &List<String>) -> CaptureOut ~ {
+    root = String::fromStr("<catalog>");
+    entry = joinPathStr(&root, "main.tersus");
+    let dirs: HashMap<String, DirNode> = HashMap::new();
+    let files: HashMap<String, String> = HashMap::new();
+    files.insert(joinPathStr(&root, "package.tersus"), String::fromStr("noPrelude = true;"));
+    files.insert(entry.clone(), String::fromStr("return 0;"));
+    let names: List<String> = [String::fromStr("package.tersus"), String::fromStr("main.tersus")];
+    // Separate file scopes keep unrelated std exports from colliding in the catalog.
+    i = 0;
+    for m in modules {
+        name = "load".concatString(String::fromInt(i)).concatStr(".tersus");
+        files.insert(joinPath(&root, &name), "import std::".concatString(m).concatStr(";"));
+        names.push(name);
+        i = i + 1;
+    };
+    dirs.insert(root, DirNode { subdirs: [], files: names });
+    let cKeys: List<String> = [stdSnap.stdAbs.clone(), String::fromStr("<std>")];
+    let cVals: List<String> = [String::fromStr("<std>"), String::fromStr("<std>")];
+    return serializeRequest(opts, true, &entry, false, &cKeys, &cVals, &stdSnap.dirs, &stdSnap.files, &dirs, &files);
 };
 
 fn captureSourceTextFromSnap(opts: &CaptureOpts, stdSnap: &StdSnapshot, sourceText: &String) -> CaptureOut ~ {
@@ -525,6 +543,7 @@ fn collectFileEntryOverlay(
     entryAbs: String,
     entryDir: String,
     pkgRoot: MaybeString,
+    discoverSiblings: Bool,
     cKeys0: List<String>,
     cVals0: List<String>
 ) -> PkgCollectOut ~ {
@@ -532,12 +551,12 @@ fn collectFileEntryOverlay(
     cKeys = cKeys0;
     cVals = cVals0;
     if pkgRoot.ok {
-        acc = collectTersusTree(acc, clone(pkgRoot.value), clone(pkgRoot.value), 3);
+        acc = collectTersusTree(acc, clone(pkgRoot.value), clone(pkgRoot.value));
         if !acc.ok { return PkgCollectOut { acc: acc, cKeys: cKeys, cVals: cVals }; };
         cKeys.push(pkgRoot.value.clone());
         cVals.push(pkgRoot.value.clone());
         parentDir = dirName(&pkgRoot.value);
-        sibs = listDirectory(&parentDir);
+        sibs = if discoverSiblings { listDirectory(&parentDir) } else { DirListing { ok: false, dirs: [], files: [] } };
         if sibs.ok {
             let sibNames: List<String> = [];
             ns = size(&sibs.dirs);
@@ -550,7 +569,7 @@ fn collectFileEntryOverlay(
                     if isFile(&sibMarker) {
                         sibNames.push(clone(sd));
                         if sibPath != pkgRoot.value && (hasUserStd || sibPath != stdAbs) {
-                            acc = collectTersusTree(acc, clone(sibPath), clone(sibPath), 3);
+                            acc = collectTersusTree(acc, clone(sibPath), clone(sibPath));
                             if !acc.ok { return PkgCollectOut { acc: acc, cKeys: cKeys, cVals: cVals }; };
                             cKeys.push(sibPath.clone());
                             cVals.push(sibPath);
@@ -582,6 +601,10 @@ fn collectFileEntryOverlay(
 };
 
 fn captureFileEntryWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: &String) -> CaptureOut ~ {
+    return captureFileEntryWithRoots(opts, stdSnap, rawEntry, true);
+};
+
+fn captureFileEntryWithRoots(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: &String, discoverSiblings: Bool) -> CaptureOut ~ {
     entryAbs = absPath(rawEntry);
     if !isFile(&entryAbs) {
         return captureErr("could not open file: ".concatString(rawEntry));
@@ -591,7 +614,7 @@ fn captureFileEntryWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: 
     entryDir = dirName(&entryAbs);
     pkgRoot = findPackageRoot(clone(entryDir));
     hasUserStd = false;
-    if pkgRoot.ok {
+    if discoverSiblings && pkgRoot.ok {
         parentDir0 = dirName(&pkgRoot.value);
         userStdDir = joinPathStr(&parentDir0, "std");
         userStdMarker = joinPathStr(&userStdDir, "package.tersus");
@@ -617,7 +640,7 @@ fn captureFileEntryWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: 
         acc.dirs.insert(String::fromStr("/"), DirNode { subdirs: [], files: [] });
     };
 
-    col = collectFileEntryOverlay(acc, clone((*opts).pkgRoots), hasUserStd, stdAbs, clone(entryAbs), entryDir, pkgRoot, cKeys, cVals);
+    col = collectFileEntryOverlay(acc, clone((*opts).pkgRoots), hasUserStd, stdAbs, clone(entryAbs), entryDir, pkgRoot, discoverSiblings, cKeys, cVals);
     if !col.acc.ok { return captureErr(col.acc.error); };
     if useBaseSnap {
         return serializeRequest(opts, !hasUserStd, &entryAbs, false, &col.cKeys, &col.cVals, &stdSnap.dirs, &stdSnap.files, &col.acc.dirs, &col.acc.files);
