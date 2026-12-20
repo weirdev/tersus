@@ -3,7 +3,6 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token };
 import data::meta::meta { LocalKind };
-import mir::full::records { beforeText };
 import mir::full::tokens { isPackParamAt, isRootPackParamAt, textAt, textStrAt, wordIs, numberAt, sliceTokens, typeEnd };
 import mir::instances::names { instanceNameAt };
 import mir::encode::wire { FnInfo, LocalInfo, fnTableIndex };
@@ -62,7 +61,11 @@ fn incomingRoot() -> Place ~ {
     return Place { root: 0 - 1, steps: [] };
 };
 fn fieldLoanKey(local: Int, field: &String) -> String ~ {
-    return String::fromInt(local).concatStr("|").concat(field);
+    out = String { bytes: List::withCapacity(size(&field.bytes) + 12) };
+    d0 = Format::writeTo(local, &mut out);
+    d1 = out.pushByte(toByte(124));
+    d2 = out.pushStr(field);
+    return out;
 };
 
 struct MovedEntry { pub place: Place, pub pos: Pos, pub hasVia: Bool, pub via: String };
@@ -496,91 +499,139 @@ fn joinState(a: &MoveState, b: &MoveState) -> MoveState ~ {
     };
 };
 
-// Deterministic sorted iteration helpers matching Haskell Map.toList.
-fn mergeSortedMoved(left: &List<MovedEntry>, right: &List<MovedEntry>) -> List<MovedEntry> ~ {
-    out = []; i = 0; j = 0; active = true;
-    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
-        if i >= size(left) && j >= size(right) { active = false; }
-        else if j >= size(right) { if i < size(left) { out.push(clone(get(left, i))); i = i + 1; }; }
-        else if i >= size(left) { if j < size(right) { out.push(clone(get(right, j))); j = j + 1; }; }
-        else if placeBefore(get(right, j).place, get(left, i).place) { out.push(clone(get(right, j))); j = j + 1; }
-        else { out.push(clone(get(left, i))); i = i + 1; };
+// Deterministic sorted iteration helpers matching Haskell Map.toList (zero-clone in-place).
+fn siftDownMoved(xs: &mut List<MovedEntry>, start: Int, end: Int) -> Int writes(xs) [{
+    affirm start >= 0;
+    affirm start < end;
+    affirm end <= size(*xs);
+}] [{
+    affirm size(*xs) = old(size(*xs));
+}] ~ {
+    n = size(*xs);
+    root = start;
+    while root < end - 1 - root [{ affirm root >= 0; affirm root < end; affirm end <= n; affirm size(*xs) = n; }] ~ {
+        child = root + root + 1;
+        right = child + 1;
+        best = child;
+        if right < end && placeBefore(get(*xs, child).place, get(*xs, right).place) { best = right; };
+        if best < 0 || best >= end || !placeBefore(get(*xs, root).place, get(*xs, best).place) { return 0; };
+        d = (*xs).swap(root, best);
+        root = best;
     };
-    return out;
-};
-fn sortMovedRange(xs: &List<MovedEntry>, lo: Int, hi: Int) -> List<MovedEntry> ~ {
-    if lo < 0 || hi <= lo || hi > size(xs) { return []; };
-    if hi - lo = 1 { return [clone(get(xs, lo))]; };
-    mid = lo + (hi - lo) / 2;
-    return mergeSortedMoved(sortMovedRange(xs, lo, mid), sortMovedRange(xs, mid, hi));
+    return 0;
 };
 fn sortedMovedEntries(st: &MoveState) -> List<MovedEntry> ~ {
-    raw = [];
-    for i in 0..st.moved.size() { if i < st.moved.size() { raw.push(clone((*st.moved.entryRef(i)).value)); }; };
-    return sortMovedRange(&raw, 0, size(&raw));
-};
-fn mergeSortedHeld(left: &List<HeldEntry>, right: &List<HeldEntry>) -> List<HeldEntry> ~ {
-    out = []; i = 0; j = 0; active = true;
-    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
-        if i >= size(left) && j >= size(right) { active = false; }
-        else if j >= size(right) { if i < size(left) { out.push(clone(get(left, i))); i = i + 1; }; }
-        else if i >= size(left) { if j < size(right) { out.push(clone(get(right, j))); j = j + 1; }; }
-        else if placeBefore(get(right, j).place, get(left, i).place) { out.push(clone(get(right, j))); j = j + 1; }
-        else { out.push(clone(get(left, i))); i = i + 1; };
+    n = st.moved.size();
+    raw = List::withCapacity(n);
+    for i in 0..n { if i < st.moved.size() { raw.push(clone((*st.moved.entryRef(i)).value)); }; };
+    m = size(&raw);
+    if m <= 1 { return raw; };
+    if m <= 16 {
+        i = 1;
+        while i < m [{ affirm i >= 1; affirm i <= m; affirm size(raw) = m; }] ~ {
+            j = i;
+            while j > 0 && placeBefore(get(&raw, j).place, get(&raw, j - 1).place) [{ affirm j >= 0; affirm j <= i; affirm i < m; affirm size(raw) = m; }] ~ {
+                d = raw.swap(j - 1, j);
+                j = j - 1;
+            };
+            i = i + 1;
+        };
+        return raw;
     };
-    return out;
+    start = m / 2;
+    while start > 0 [{ affirm start >= 0; affirm start <= m / 2; affirm size(raw) = m; }] ~ {
+        start = start - 1;
+        d0 = siftDownMoved(&mut raw, start, m);
+    };
+    end = m;
+    while end > 1 [{ affirm end >= 1; affirm end <= m; affirm size(raw) = m; }] ~ {
+        end = end - 1;
+        d1 = raw.swap(0, end);
+        d2 = siftDownMoved(&mut raw, 0, end);
+    };
+    return raw;
 };
-fn sortHeldRange(xs: &List<HeldEntry>, lo: Int, hi: Int) -> List<HeldEntry> ~ {
-    if lo < 0 || hi <= lo || hi > size(xs) { return []; };
-    if hi - lo = 1 { return [clone(get(xs, lo))]; };
-    mid = lo + (hi - lo) / 2;
-    return mergeSortedHeld(sortHeldRange(xs, lo, mid), sortHeldRange(xs, mid, hi));
+fn siftDownHeld(xs: &mut List<HeldEntry>, start: Int, end: Int) -> Int writes(xs) [{
+    affirm start >= 0;
+    affirm start < end;
+    affirm end <= size(*xs);
+}] [{
+    affirm size(*xs) = old(size(*xs));
+}] ~ {
+    n = size(*xs);
+    root = start;
+    while root < end - 1 - root [{ affirm root >= 0; affirm root < end; affirm end <= n; affirm size(*xs) = n; }] ~ {
+        child = root + root + 1;
+        right = child + 1;
+        best = child;
+        if right < end && placeBefore(get(*xs, child).place, get(*xs, right).place) { best = right; };
+        if best < 0 || best >= end || !placeBefore(get(*xs, root).place, get(*xs, best).place) { return 0; };
+        d = (*xs).swap(root, best);
+        root = best;
+    };
+    return 0;
 };
 fn sortedHeldEntries(st: &MoveState) -> List<HeldEntry> ~ {
-    raw = [];
-    for i in 0..st.held.size() { if i < st.held.size() { raw.push(clone((*st.held.entryRef(i)).value)); }; };
-    return sortHeldRange(&raw, 0, size(&raw));
-};
-fn fieldLoanBefore(a: &FieldLoanEntry, b: &FieldLoanEntry) -> Bool ~ {
-    if a.local != b.local { return a.local < b.local; };
-    return beforeText(&a.field, &b.field);
-};
-fn mergeSortedFieldLoans(left: &List<FieldLoanEntry>, right: &List<FieldLoanEntry>) -> List<FieldLoanEntry> ~ {
-    out = []; i = 0; j = 0; active = true;
-    while active [{ affirm i >= 0; affirm j >= 0; }] ~ {
-        if i >= size(left) && j >= size(right) { active = false; }
-        else if j >= size(right) { if i < size(left) { out.push(clone(get(left, i))); i = i + 1; }; }
-        else if i >= size(left) { if j < size(right) { out.push(clone(get(right, j))); j = j + 1; }; }
-        else if fieldLoanBefore(get(right, j), get(left, i)) { out.push(clone(get(right, j))); j = j + 1; }
-        else { out.push(clone(get(left, i))); i = i + 1; };
+    n = st.held.size();
+    raw = List::withCapacity(n);
+    for i in 0..n { if i < st.held.size() { raw.push(clone((*st.held.entryRef(i)).value)); }; };
+    m = size(&raw);
+    if m <= 1 { return raw; };
+    if m <= 16 {
+        i = 1;
+        while i < m [{ affirm i >= 1; affirm i <= m; affirm size(raw) = m; }] ~ {
+            j = i;
+            while j > 0 && placeBefore(get(&raw, j).place, get(&raw, j - 1).place) [{ affirm j >= 0; affirm j <= i; affirm i < m; affirm size(raw) = m; }] ~ {
+                d = raw.swap(j - 1, j);
+                j = j - 1;
+            };
+            i = i + 1;
+        };
+        return raw;
     };
-    return out;
-};
-fn sortFieldLoansRange(xs: &List<FieldLoanEntry>, lo: Int, hi: Int) -> List<FieldLoanEntry> ~ {
-    if lo < 0 || hi <= lo || hi > size(xs) { return []; };
-    if hi - lo = 1 { return [clone(get(xs, lo))]; };
-    mid = lo + (hi - lo) / 2;
-    return mergeSortedFieldLoans(sortFieldLoansRange(xs, lo, mid), sortFieldLoansRange(xs, mid, hi));
+    start = m / 2;
+    while start > 0 [{ affirm start >= 0; affirm start <= m / 2; affirm size(raw) = m; }] ~ {
+        start = start - 1;
+        d0 = siftDownHeld(&mut raw, start, m);
+    };
+    end = m;
+    while end > 1 [{ affirm end >= 1; affirm end <= m; affirm size(raw) = m; }] ~ {
+        end = end - 1;
+        d1 = raw.swap(0, end);
+        d2 = siftDownHeld(&mut raw, 0, end);
+    };
+    return raw;
 };
 fn sortedFieldLoanEntries(st: &MoveState) -> List<FieldLoanEntry> ~ {
-    raw = [];
-    for i in 0..st.fieldLoans.size() { if i < st.fieldLoans.size() { raw.push(clone((*st.fieldLoans.entryRef(i)).value)); }; };
-    return sortFieldLoansRange(&raw, 0, size(&raw));
+    n = st.fieldLoans.size();
+    raw = List::withCapacity(n);
+    for i in 0..n { if i < st.fieldLoans.size() { raw.push(clone((*st.fieldLoans.entryRef(i)).value)); }; };
+    d = sortByInPlace(&mut raw, fn(a: &FieldLoanEntry, b: &FieldLoanEntry) -> Bool {
+        if (*a).local != (*b).local { return (*a).local < (*b).local; };
+        return (*a).field.cmp(&(*b).field) < 0;
+    });
+    return raw;
 };
 fn sortedLoanKeys(st: &MoveState) -> List<Int> ~ {
-    ks = [];
-    for i in 0..st.loans.size() { if i < st.loans.size() { ks.push((*st.loans.entryRef(i)).key); }; };
-    return sortInts(&ks);
+    n = st.loans.size();
+    ks = List::withCapacity(n);
+    for i in 0..n { if i < st.loans.size() { ks.push((*st.loans.entryRef(i)).key); }; };
+    d = sortIntsInPlace(&mut ks);
+    return ks;
 };
 fn sortedExtraLoanKeys(st: &MoveState) -> List<Int> ~ {
-    ks = [];
-    for i in 0..st.extraLoans.size() { if i < st.extraLoans.size() { ks.push((*st.extraLoans.entryRef(i)).key); }; };
-    return sortInts(&ks);
+    n = st.extraLoans.size();
+    ks = List::withCapacity(n);
+    for i in 0..n { if i < st.extraLoans.size() { ks.push((*st.extraLoans.entryRef(i)).key); }; };
+    d = sortIntsInPlace(&mut ks);
+    return ks;
 };
 fn sortedViewKeys(st: &MoveState) -> List<Int> ~ {
-    ks = [];
-    for i in 0..st.views.size() { if i < st.views.size() { ks.push((*st.views.entryRef(i)).key); }; };
-    return sortInts(&ks);
+    n = st.views.size();
+    ks = List::withCapacity(n);
+    for i in 0..n { if i < st.views.size() { ks.push((*st.views.entryRef(i)).key); }; };
+    d = sortIntsInPlace(&mut ks);
+    return ks;
 };
 fn fieldLoansLookup(st: &MoveState, local: Int, field: &String) -> List<Place> ~ {
     k = fieldLoanKey(local, field);
@@ -792,9 +843,11 @@ fn carriedBy(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveStat
     while head < size(&queue) [{ affirm head >= 0; }] ~ {
         row = clone(get(&queue, head));
         head = head + 1;
-        uTag = String::fromStr("0");
-        if row.updating { uTag = String::fromStr("1"); };
-        key = placeKey(&row.place).concatStr("#").concat(String::fromInt(row.holder)).concatStr("#").concat(&uTag);
+        key = placeKey(&row.place);
+        dk0 = key.pushByte(toByte(35));
+        dk1 = Format::writeTo(row.holder, &mut key);
+        dk2 = key.pushByte(toByte(35));
+        dk3 = key.pushByte(toByte(if row.updating { 49 } else { 48 }));
         if !HashSet::contains(&seen, &key) {
             seen.insert(key);
             out.push(clone(row));
@@ -1685,45 +1738,65 @@ fn describeLocal(fnInfo: &FnInfo, l: Int) -> String ~ {
             if !nv.startsWith("$") { return nv; };
         };
     };
-    return "the value in _".concatString(String::fromInt(l));
+    out = String { bytes: List::withCapacity(24) };
+    d0 = out.pushStrView("the value in _");
+    d1 = Format::writeTo(l, &mut out);
+    return out;
 };
-fn describeStep(s: &Step) -> String ~ {
+fn pushDescribeStep(out: &mut String, s: &Step) -> Int writes(out) ~ {
     match s {
-        Step::SField { owner: uo, field: f } => { return ".".concatString(f); },
-        Step::SElem { hasIdx: h, idx: i } => {
-            if h { return "[".concatString(i).concatStr("]"); };
-            return String::fromStr("[..]");
+        Step::SField { owner: uo, field: f } => {
+            d0 = (*out).pushByte(toByte(46));
+            d1 = (*out).pushStr(f);
+            return 0;
         },
-        Step::SSlot => { return String::fromStr("[slot]"); },
-        Step::STag => { return String::new(); },
-        Step::SDeref => { return String::fromStr(" (through a reference)"); },
+        Step::SElem { hasIdx: h, idx: i } => {
+            if h {
+                d0 = (*out).pushByte(toByte(91));
+                d1 = (*out).pushStr(i);
+                d2 = (*out).pushByte(toByte(93));
+                return 0;
+            };
+            d3 = (*out).pushStrView("[..]");
+            return 0;
+        },
+        Step::SSlot => { d0 = (*out).pushStrView("[slot]"); return 0; },
+        Step::STag => { return 0; },
+        Step::SDeref => { d0 = (*out).pushStrView(" (through a reference)"); return 0; },
     };
 };
 fn describePlace(fnInfo: &FnInfo, place: &Place) -> String ~ {
     rootDesc = describeLocal(fnInfo, place.root);
-    if size(&place.steps) > 0 {
+    nSteps = size(&place.steps);
+    if nSteps > 0 {
         s0 = get(&place.steps, 0);
         if s0 is Step::SField {
             sf = s0 as Step::SField;
             if sf.owner.eqStr("$pack") {
-                rest = [];
-                for i in 1..size(&place.steps) { rest.push(clone(get(&place.steps, i))); };
-                tail = String::new();
-                for st in &rest { tail = tail.concat(describeStep(st)); };
-                return "get(".concatString(&rootDesc).concatStr(", ").concat(&sf.field).concatStr(")").concat(&tail);
+                out = String { bytes: List::withCapacity(size(&rootDesc.bytes) + size(&sf.field.bytes) + 16) };
+                d0 = out.pushStrView("get(");
+                d1 = out.pushStr(&rootDesc);
+                d2 = out.pushStrView(", ");
+                d3 = out.pushStr(&sf.field);
+                d4 = out.pushByte(toByte(41));
+                for i in 1..nSteps { d5 = pushDescribeStep(&mut out, get(&place.steps, i)); };
+                return out;
             };
         };
         if s0 is Step::SElem {
             ty = localTypeOf(fnInfo, place.root);
             if isPackParamAt(&ty, 0) {
-                tail = String::new();
-                for i in 1..size(&place.steps) { tail = tail.concat(describeStep(get(&place.steps, i))); };
-                return "get(".concatString(&rootDesc).concatStr(", i)").concat(&tail);
+                out = String { bytes: List::withCapacity(size(&rootDesc.bytes) + 16) };
+                d0 = out.pushStrView("get(");
+                d1 = out.pushStr(&rootDesc);
+                d2 = out.pushStrView(", i)");
+                for i in 1..nSteps { d3 = pushDescribeStep(&mut out, get(&place.steps, i)); };
+                return out;
             };
         };
     };
     out = rootDesc;
-    for s in &place.steps { out = out.concat(describeStep(s)); };
+    for s in &place.steps { d0 = pushDescribeStep(&mut out, s); };
     return out;
 };
 fn describeHeld(fnInfo: &FnInfo, place: &Place) -> String ~ {
@@ -1744,36 +1817,64 @@ fn describeStoreRoot(fnInfo: &FnInfo, st: &MoveState, root: Int) -> String ~ {
     };
     return describeLocal(fnInfo, root);
 };
+fn pushPos<'a>(out: &mut String, prefix: &Str<'a>, pos: &Pos) -> Int writes(out) ~ {
+    if !pos.has { return 0; };
+    d0 = (*out).pushStrView(prefix);
+    d1 = Format::writeTo(pos.line, out);
+    d2 = (*out).pushByte(toByte(58));
+    d3 = Format::writeTo(pos.col, out);
+    return 0;
+};
 fn formatPos(pos: &Pos) -> String ~ {
     if !pos.has { return String::new(); };
-    return ", line ".concatString(String::fromInt(pos.line)).concatStr(":").concat(String::fromInt(pos.col));
+    out = String { bytes: List::withCapacity(24) };
+    d = pushPos(&mut out, ", line ", pos);
+    return out;
 };
 fn formatAtPos(pos: &Pos) -> String ~ {
     if !pos.has { return String::new(); };
-    return " at line ".concatString(String::fromInt(pos.line)).concatStr(":").concat(String::fromInt(pos.col));
+    out = String { bytes: List::withCapacity(24) };
+    d = pushPos(&mut out, " at line ", pos);
+    return out;
 };
 fn formatGivenPos(pos: &Pos) -> String ~ {
     if !pos.has { return String::new(); };
-    return " given at line ".concatString(String::fromInt(pos.line)).concatStr(":").concat(String::fromInt(pos.col));
+    out = String { bytes: List::withCapacity(28) };
+    d = pushPos(&mut out, " given at line ", pos);
+    return out;
 };
 fn message(fnInfo: &FnInfo, pos: &Pos, text: &String) -> String ~ {
-    return "in ".concatString(&fnInfo.name).concat(formatPos(pos)).concatStr(": ").concat(text);
+    out = String { bytes: List::withCapacity(size(&fnInfo.name.bytes) + size(&text.bytes) + 32) };
+    d0 = out.pushStrView("in ");
+    d1 = out.pushStr(&fnInfo.name);
+    d2 = pushPos(&mut out, ", line ", pos);
+    d3 = out.pushStrView(": ");
+    d4 = out.pushStr(text);
+    return out;
 };
 fn sharedPathError(fnInfo: &FnInfo, pos: &Pos, l: Int, action: &String) -> String ~ {
-    return message(fnInfo, pos, describeLocal(fnInfo, l).concatStr(" may be reached through a shared reference or a parameter lent to be read (&T), so nothing can be changed through it: it cannot be ").concat(action));
+    txt = describeLocal(fnInfo, l);
+    d0 = txt.pushStrView(" may be reached through a shared reference or a parameter lent to be read (&T), so nothing can be changed through it: it cannot be ");
+    d1 = txt.pushStr(action);
+    return message(fnInfo, pos, &txt);
 };
 fn unmodelledLoan(fnInfo: &FnInfo, pos: &Pos, d: Int) -> String ~ {
-    return message(fnInfo, pos, "the loans of ".concatString(describeLocal(fnInfo, d)).concatStr(" are not modelled for this operation, and it can hold a reference"));
+    ld = describeLocal(fnInfo, d);
+    txt = String { bytes: List::withCapacity(size(&ld.bytes) + 80) };
+    d0 = txt.pushStrView("the loans of ");
+    d1 = txt.pushStr(&ld);
+    d2 = txt.pushStrView(" are not modelled for this operation, and it can hold a reference");
+    return message(fnInfo, pos, &txt);
 };
 fn unusedText(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, q: &Place, given: &Pos) -> String ~ {
     pt = placeTypeOf(mp, fnInfo, q);
     isPerm = false;
     if pt is Option::Some { pv = (pt as Option::Some).value; isPerm = wordIs(&pv, 0, "block") || wordIs(&pv, 0, "blockr"); };
-    what = String::fromStr(" is a value of a linear type");
-    how = String::fromStr("a value of a linear type is used exactly once, by giving it on or by a function of its impl that takes it apart");
-    if isPerm {
-        what = String::fromStr(" is a permission");
-        how = String::fromStr("a permission is used exactly once, by the operation that frees or changes its memory (Addr::free, Addr::write, ...) or by giving it on");
+    what = if isPerm { " is a permission" } else { " is a value of a linear type" };
+    how = if isPerm {
+        "a permission is used exactly once, by the operation that frees or changes its memory (Addr::free, Addr::write, ...) or by giving it on"
+    } else {
+        "a value of a linear type is used exactly once, by giving it on or by a function of its impl that takes it apart"
     };
     let viewSrc: Option<String> = Option::None;
     for l in sortedViewKeys(st) {
@@ -1785,21 +1886,32 @@ fn unusedText(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, q: &Place, give
             };
         };
     };
-    prefix = String::new();
+    useViewSrc = false;
+    out = String::new();
     if viewSrc is Option::Some && localSource(fnInfo, q.root) is Option::None {
-        prefix = (viewSrc as Option::Some).value.concat(&what);
-    } else if size(&q.steps) = 0 {
-        prefix = describePlace(fnInfo, q).concat(&what);
+        useViewSrc = true;
+        out = (viewSrc as Option::Some).value;
     } else {
-        prefix = describePlace(fnInfo, q).concat(&what).concatStr(" (in ").concat(describeLocal(fnInfo, q.root)).concatStr(")");
+        out = describePlace(fnInfo, q);
     };
-    return prefix.concat(formatGivenPos(given)).concatStr(" that is not used: ").concat(&how);
+    d0 = out.pushStrView(&what);
+    if !useViewSrc && size(&q.steps) > 0 {
+        d1 = out.pushStrView(" (in ");
+        d2 = out.pushStr(describeLocal(fnInfo, q.root));
+        d3 = out.pushByte(toByte(41));
+    };
+    d4 = pushPos(&mut out, " given at line ", given);
+    d5 = out.pushStrView(" that is not used: ");
+    d6 = out.pushStrView(&how);
+    return out;
 };
 fn lostErrors(mp: &MoveProgram, fnInfo: &FnInfo, pos: &Pos, st: &MoveState, d: Int) -> List<String> ~ {
     for h in sortedHeldEntries(st) {
         if h.place.root = d {
-            txt = unusedText(mp, fnInfo, st, &h.place, &h.pos)
-                .concatStr(", and ").concat(describeLocal(fnInfo, d)).concatStr(" is given another value here");
+            txt = unusedText(mp, fnInfo, st, &h.place, &h.pos);
+            d0 = txt.pushStrView(", and ");
+            d1 = txt.pushStr(describeLocal(fnInfo, d));
+            d2 = txt.pushStrView(" is given another value here");
             return [message(fnInfo, pos, &txt)];
         };
     };
@@ -1892,14 +2004,22 @@ fn viewsDisturbed(
                     };
                     if directMatch || ownerMatch {
                         vDesc = describeLocal(fnInfo, v);
-                        why = if isDrop {
-                            ", which holds a value with a drop and cannot be copied: use ".concatString(&vDesc).concatStr(" before that, or take the value apart")
+                        txt = describePlace(fnInfo, place);
+                        d0 = txt.pushByte(toByte(32));
+                        d1 = txt.pushStr(how);
+                        d2 = txt.pushStrView(" here while ");
+                        d3 = txt.pushStr(&vDesc);
+                        d4 = txt.pushStrView(" still looks at ");
+                        d5 = txt.pushStr(describePlace(fnInfo, &matchedPlace));
+                        if isDrop {
+                            d6 = txt.pushStrView(", which holds a value with a drop and cannot be copied: use ");
+                            d7 = txt.pushStr(&vDesc);
+                            d8 = txt.pushStrView(" before that, or take the value apart");
                         } else {
-                            ", which cannot be copied implicitly: write clone(...) or use ".concatString(&vDesc).concatStr(" before that")
+                            d6 = txt.pushStrView(", which cannot be copied implicitly: write clone(...) or use ");
+                            d7 = txt.pushStr(&vDesc);
+                            d8 = txt.pushStrView(" before that");
                         };
-                        txt = describePlace(fnInfo, place).concatStr(" ").concat(how)
-                            .concatStr(" here while ").concat(&vDesc).concatStr(" still looks at ")
-                            .concat(describePlace(fnInfo, &matchedPlace)).concat(&why);
                         out.push(message(fnInfo, pos, &txt));
                     };
                 };
