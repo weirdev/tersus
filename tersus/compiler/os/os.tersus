@@ -1,5 +1,7 @@
-import std::core::storage { listByteSlicePtr };
-import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, seekSet, sysClose, sysLseek, sysRead, sysWrite, sysWriteAll, sysWriteNoSigpipe };
+import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::sys::mem { memCopy, rtLoadWord, slotFeUnitFn, slotEmUnitFn };
+import std::sys::alloc { systemTrimHeap };
+import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, seekSet, sysClose, sysFutexWait, sysFutexWakeOne, sysLseek, sysRead, sysWrite, sysWriteAll, sysWriteNoSigpipe };
 import std::sys::sha256 { Sha256State, sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
 import std::io::io { IoErrorKind, Read, SeekFrom, readAll, writeStr };
 import std::fs::fs;
@@ -18,7 +20,17 @@ impl Clone for ReadBytes { };
 struct ExecOut { pub ok: Bool, pub code: Int, pub stdout: String, pub stderr: String };
 impl Clone for ExecOut { };
 
-struct Worker { pub ok: Bool, pub pid: Int, pub inFd: Int, pub outFd: Int, pub errFd: Int, pub exePath: String };
+struct Worker {
+    pub ok: Bool,
+    pub pid: Int,
+    pub inFd: Int,
+    pub outFd: Int,
+    pub errFd: Int,
+    pub exePath: String,
+    pub inproc: Bool,
+    pub mailbox: Int,
+    pub threadHandle: Int
+};
 impl Clone for Worker { };
 
 struct DirListing { pub ok: Bool, pub dirs: List<String>, pub files: List<String> };
@@ -565,8 +577,85 @@ fn readLineBlocking(fd: Int, cap: Int) -> MaybeString ~ {
     return MaybeString { ok: true, value: String::fromBytes(bs) };
 };
 
+fn inprocDummyEntry(x: Int) -> Int [{ }] [{ }] {
+    return x;
+};
+
+fn copyRawBufToString(src: Int, len: Int) -> String ~ {
+    if src = 0 || len <= 0 { return String::new(); };
+    let empty: List<Byte> = [];
+    (bs, got) = listByteFillFrom(empty, len, move fn(self, dst: Int, cap: Int) -> Int ~ {
+        n = if len < cap { len } else { cap };
+        if n > 0 { dCp = memCopy(dst, src, n); };
+        return n;
+    });
+    return String::fromBytes(bs);
+};
+
+fn freeMailboxBuffers(mb: Int, minCap: Int) -> Int ~ {
+    if mb = 0 { return 0; };
+    ob = intrinsic::rawLoadInt(mb + 24);
+    oc = intrinsic::rawLoadInt(mb + 40);
+    if ob != 0 && oc > minCap {
+        d0 = pageFree(ob, oc);
+        d1 = intrinsic::rawStoreInt(mb + 24, 0);
+        d2 = intrinsic::rawStoreInt(mb + 32, 0);
+        d3 = intrinsic::rawStoreInt(mb + 40, 0);
+    };
+    eb = intrinsic::rawLoadInt(mb + 48);
+    ec = intrinsic::rawLoadInt(mb + 64);
+    if eb != 0 && ec > minCap {
+        d4 = pageFree(eb, ec);
+        d5 = intrinsic::rawStoreInt(mb + 48, 0);
+        d6 = intrinsic::rawStoreInt(mb + 56, 0);
+        d7 = intrinsic::rawStoreInt(mb + 64, 0);
+    };
+    return 0;
+};
+
+fn startInprocWorker(exe: &String, unitFn: Int) -> Worker ~ {
+    bad = Worker { ok: false, pid: 0 - 1, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: String::new(), inproc: false, mailbox: 0, threadHandle: 0 };
+    mb = pageAlloc(4096);
+    if mb = 0 { return bad; };
+    d0 = intrinsic::rawStoreInt(mb + 80, unitFn);
+    // INIT (4): worker prints "tersus-worker 1\n", enters readByte(), discards banner and transitions to IDLE (0).
+    d1 = intrinsic::atomicStore32(mb + 72, 4, 2);
+    ctrl = intrinsic::threadSpawn(inprocDummyEntry, mb, 2);
+    if ctrl = 0 {
+        df = pageFree(mb, 4096);
+        return bad;
+    };
+    st = intrinsic::atomicLoad32(mb + 72, 1);
+    while st = 4 [{ }] ~ {
+        dw = sysFutexWait(mb + 72, 4);
+        st = intrinsic::atomicLoad32(mb + 72, 1);
+    };
+    if st != 0 {
+        dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
+        dWk = sysFutexWakeOne(mb + 72);
+        dJ = intrinsic::threadJoin(ctrl, 0);
+        dFb = freeMailboxBuffers(mb, 0);
+        dFm = pageFree(mb, 4096);
+        return bad;
+    };
+    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: mb, threadHandle: ctrl };
+};
+
 fn startWorker(exe: &String, isF0: Bool) -> Worker ~ {
-    bad = Worker { ok: false, pid: 0 - 1, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: String::new() };
+    bad = Worker { ok: false, pid: 0 - 1, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: String::new(), inproc: false, mailbox: 0, threadHandle: 0 };
+    // Dispatch same-binary F0/E0 workers to in-process threads over a futex mailbox (zero pipes/poll/copies);
+    // fall back to std::process::Command whenever exe != currentExe() (e.g. Stage-2 T1 fixpoint checks).
+    inprocEnv = getEnv(String::fromStr("TERSUS_INPROC_WORKERS"));
+    allowInproc = !inprocEnv.ok || !inprocEnv.value.eqStr("0");
+    if allowInproc {
+        unitFn = rtLoadWord(if isF0 { slotFeUnitFn() } else { slotEmUnitFn() });
+        if unitFn != 0 {
+            selfExe = getExePath();
+            if selfExe.ok && selfExe.value = *exe {
+                return startInprocWorker(exe, unitFn);
+            };
+        };
+    };
     modeTag = if isF0 { String::fromStr("__tersus_fe") } else { String::fromStr("__tersus_em") };
     workerArg = String::fromStr("worker");
     cmd = Command::new(exe)
@@ -593,11 +682,26 @@ fn startWorker(exe: &String, isF0: Bool) -> Worker ~ {
         dw3 = waitPidExit(pid);
         return bad;
     };
-    return Worker { ok: true, pid: pid, inFd: inW, outFd: outR, errFd: errR, exePath: exe.clone() };
+    return Worker { ok: true, pid: pid, inFd: inW, outFd: outR, errFd: errR, exePath: exe.clone(), inproc: false, mailbox: 0, threadHandle: 0 };
 };
 
 fn closeWorker(w: Worker) -> Int ~ {
     if !w.ok { return 0; };
+    if w.inproc {
+        mb = w.mailbox;
+        if mb != 0 {
+            dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
+            dWk = sysFutexWakeOne(mb + 72);
+        };
+        rc = if w.threadHandle != 0 { intrinsic::threadJoin(w.threadHandle, 0) } else { 0 };
+        if mb != 0 {
+            dFb = freeMailboxBuffers(mb, 0);
+            dFm = pageFree(mb, 4096);
+        };
+        // Reclaim empty worker slabs back to the OS right after worker state drops and allocThreadExit runs.
+        dTr = systemTrimHeap();
+        return rc;
+    };
     c1 = sysClose(w.inFd);
     c2 = sysClose(w.outFd);
     c3 = sysClose(w.errFd);
@@ -641,10 +745,79 @@ fn copySliceToBuf(bs: &List<Byte>, off: Int, count: Int, dst: Int) -> Int
     return 0;
 };
 
+fn poisonInprocMailbox(mb: Int) -> Int ~ {
+    if mb != 0 {
+        dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
+        dWk = sysFutexWakeOne(mb + 72);
+    };
+    return 0;
+};
+
+fn callInprocWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
+    bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    mb = w.mailbox;
+    reqLen = size(&reqBytes.bytes);
+    if !w.ok || mb = 0 || reqLen <= 0 { return bad; };
+    // Atomically claim IDLE (0) or RESP (2) -> BUSY (6) so concurrent calls on cloned handles never race.
+    st0 = intrinsic::atomicLoad32(mb + 72, 1);
+    if st0 != 0 && st0 != 2 { return bad; };
+    if intrinsic::atomicCmpXchg32(mb + 72, st0, 6, 3, 1) != st0 { return bad; };
+    inPtr = listByteSlicePtr(&reqBytes.bytes, 0, reqLen);
+    d0 = intrinsic::rawStoreInt(mb, inPtr);
+    d1 = intrinsic::rawStoreInt(mb + 8, reqLen);
+    d2 = intrinsic::rawStoreInt(mb + 16, 0);
+    d3 = intrinsic::rawStoreInt(mb + 32, 0);
+    d4 = intrinsic::rawStoreInt(mb + 56, 0);
+    d5 = intrinsic::rawStoreInt(mb + 88, 0);
+    dReq = intrinsic::atomicStore32(mb + 72, 1, 2);
+    dWk = sysFutexWakeOne(mb + 72);
+    st = intrinsic::atomicLoad32(mb + 72, 1);
+    while st = 1 [{ }] ~ {
+        dWt = sysFutexWait(mb + 72, 1);
+        st = intrinsic::atomicLoad32(mb + 72, 1);
+    };
+    // Clear borrowed input pointer immediately once worker stops reading it.
+    dC0 = intrinsic::rawStoreInt(mb, 0);
+    dC1 = intrinsic::rawStoreInt(mb + 8, 0);
+    dC2 = intrinsic::rawStoreInt(mb + 16, 0);
+    ioFailed = intrinsic::rawLoadInt(mb + 88);
+    if (st != 2 && st != 5) || ioFailed != 0 {
+        dP0 = poisonInprocMailbox(mb);
+        return bad;
+    };
+    outBuf = intrinsic::rawLoadInt(mb + 24);
+    outLen = intrinsic::rawLoadInt(mb + 32);
+    errBuf = intrinsic::rawLoadInt(mb + 48);
+    errLen = intrinsic::rawLoadInt(mb + 56);
+    outStr = copyRawBufToString(outBuf, outLen);
+    errStr = copyRawBufToString(errBuf, errLen);
+    // Reclaim large response capture buffers (>1 MiB) immediately after copying out.
+    dFb = freeMailboxBuffers(mb, 1048576);
+    mark = findWorkerStdoutEnd(&outStr.bytes);
+    if mark < 0 || mark > size(&outStr.bytes) {
+        dP1 = poisonInprocMailbox(mb);
+        return bad;
+    };
+    code = parseSmallDec(&outStr.bytes, mark + 1, size(&outStr.bytes) - 1);
+    if code < 0 {
+        dP2 = poisonInprocMailbox(mb);
+        return bad;
+    };
+    eLen = size(&errStr.bytes);
+    if eLen < 2 || toInt(get(&errStr.bytes, eLen - 2)) != 30 || toInt(get(&errStr.bytes, eLen - 1)) != 10 {
+        dP3 = poisonInprocMailbox(mb);
+        return bad;
+    };
+    outStr = outStr.slice(0, mark);
+    errStr = errStr.slice(0, eLen - 2);
+    return ExecOut { ok: true, code: code, stdout: outStr, stderr: errStr };
+};
+
 // Poll-driven duplex exchange with a persistent F0 or E0 worker. Zero pipe deadlocks for any payload size.
 fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     if !w.ok { return bad; };
+    if w.inproc { return callInprocWorkerRaw(w, reqBytes); };
     ioBuf = pageAlloc(65536);
     if ioBuf = 0 { return bad; };
     reqLen = size(&reqBytes.bytes);

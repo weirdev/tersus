@@ -1,8 +1,8 @@
 // Buffered stdin/stdout/stderr and zero-allocation diagnostics (OOM, overflow, memory checks).
 // Depends only on std::word, std::sys::mem, and std::sys::linux (zero allocator or container dependencies).
 import std::word { toByte, toInt };
-import std::sys::mem { memCopy, rtLoadWord, rtStoreWord, rtStdoutBuf, rtStdinBuf, rtScratchBuf, rtStderrBuf, slotStdoutLock, slotStderrLock, slotStdinLock, slotFailLock };
-import std::sys::linux { sysRead, sysWrite, sysWriteAll, sysExit, rtLockAcquire, rtLockRelease };
+import std::sys::mem { alignUp, maxAllocBytes, memCopy, rtLoadWord, rtStoreWord, rtStdoutBuf, rtStdinBuf, rtScratchBuf, rtStderrBuf, slotStdoutLock, slotStderrLock, slotStdinLock, slotFailLock };
+import std::sys::linux { pageAlloc, pageFree, pageRemap, sysRead, sysWrite, sysWriteAll, sysExit, sysFutexWait, sysFutexWakeOne, rtLockAcquire, rtLockRelease };
 
 fn slotStopped() -> Int [{ }] [{ affirm return = 38; }] { return 38; };
 fn slotStdoutLen() -> Int [{ }] [{ affirm return = 42; }] { return 42; };
@@ -182,6 +182,195 @@ fn rtReadStdinRange(ptr: Int, cap: Int) -> Int [{ affirm cap >= 0; }] [{ }] ~ {
     got = sysRead(0, ptr, cap);
     du1 = rtLockRelease(slotStdinLock());
     return got;
+};
+
+// ---------------- Per-thread in-memory IoCtx mailbox (in-process F0/E0 workers) ----------------
+//
+// Mailbox layout (4096-byte page allocated by startWorker):
+//   +0  inPtr     (borrowed request bytes pointer)
+//   +8  inLen     (request byte length)
+//   +16 inPos     (worker read cursor)
+//   +24 outBuf    (pageAlloc/pageRemap stdout capture buffer)
+//   +32 outLen
+//   +40 outCap
+//   +48 errBuf    (pageAlloc/pageRemap stderr capture buffer)
+//   +56 errLen
+//   +64 errCap
+//   +72 state     (u32 futex: 0=IDLE, 1=REQ, 2=RESP, 3=STOP, 4=INIT, 5=EXITED, 6=BUSY)
+//   +80 unitFnPtr (@__tersus_unit_frontend or @__tersus_unit_emitter)
+//   +88 ioFailed  (non-zero if ioBufGrow failed on OOM/overflow)
+
+fn ioBufGrow(io: Int, bufOff: Int, need: Int) -> Int [{ affirm need > 0; }] [{ }] ~ {
+    buf = intrinsic::rawLoadInt(io + bufOff);
+    len = intrinsic::rawLoadInt(io + bufOff + 8);
+    cap = intrinsic::rawLoadInt(io + bufOff + 16);
+    if len < 0 || cap < 0 || need > maxAllocBytes() - len {
+        dF0 = intrinsic::rawStoreInt(io + 88, 1);
+        return 0;
+    };
+    target = len + need;
+    if buf != 0 && target <= cap { return buf; };
+    halfMax = maxAllocBytes() / 2;
+    newCap = if cap >= 65536 {
+        if cap > halfMax { target } else { cap * 2 }
+    } else {
+        65536
+    };
+    while newCap < target [{ affirm newCap > 0; }] ~ {
+        if newCap > halfMax {
+            newCap = target;
+        } else {
+            newCap = newCap * 2;
+        };
+    };
+    aligned = alignUp(newCap, 4096);
+    if aligned <= 0 || aligned > maxAllocBytes() {
+        dF1 = intrinsic::rawStoreInt(io + 88, 1);
+        return 0;
+    };
+    if buf = 0 {
+        nb = pageAlloc(aligned);
+        if nb = 0 {
+            dF2 = intrinsic::rawStoreInt(io + 88, 1);
+            return 0;
+        };
+        d0 = intrinsic::rawStoreInt(io + bufOff, nb);
+        d1 = intrinsic::rawStoreInt(io + bufOff + 16, aligned);
+        return nb;
+    };
+    remapped = pageRemap(buf, cap, aligned);
+    if remapped != 0 {
+        d2 = intrinsic::rawStoreInt(io + bufOff, remapped);
+        d3 = intrinsic::rawStoreInt(io + bufOff + 16, aligned);
+        return remapped;
+    };
+    nb2 = pageAlloc(aligned);
+    if nb2 = 0 {
+        dF3 = intrinsic::rawStoreInt(io + 88, 1);
+        return 0;
+    };
+    if len > 0 { dCp = memCopy(nb2, buf, len); };
+    dFr = pageFree(buf, cap);
+    d4 = intrinsic::rawStoreInt(io + bufOff, nb2);
+    d5 = intrinsic::rawStoreInt(io + bufOff + 16, aligned);
+    return nb2;
+};
+
+fn ioAppendByte(io: Int, bufOff: Int, byte: Int) -> Int [{ }] [{ }] ~ {
+    if intrinsic::rawLoadInt(io + 88) != 0 { return byte; };
+    buf = ioBufGrow(io, bufOff, 1);
+    if buf = 0 { return byte; };
+    len = intrinsic::rawLoadInt(io + bufOff + 8);
+    d0 = intrinsic::rawStoreByte(buf + len, toByte(intrinsic::bitAnd(byte, 255)));
+    d1 = intrinsic::rawStoreInt(io + bufOff + 8, len + 1);
+    return byte;
+};
+
+fn ioAppendRange(io: Int, bufOff: Int, ptr: Int, n: Int) -> Int [{ }] [{ }] ~ {
+    if n <= 0 || ptr = 0 { return 0; };
+    if intrinsic::rawLoadInt(io + 88) != 0 { return 0; };
+    buf = ioBufGrow(io, bufOff, n);
+    if buf = 0 { return 0; };
+    len = intrinsic::rawLoadInt(io + bufOff + 8);
+    d0 = memCopy(buf + len, ptr, n);
+    d1 = intrinsic::rawStoreInt(io + bufOff + 8, len + n);
+    return n;
+};
+
+fn ioHasWorkerBanner(io: Int) -> Bool [{ }] [{ }] ~ {
+    outBuf = intrinsic::rawLoadInt(io + 24);
+    outLen = intrinsic::rawLoadInt(io + 32);
+    if outBuf = 0 || outLen != 16 { return false; };
+    // Exact 16-byte banner: "tersus-worker 1\n"
+    return toInt(intrinsic::rawLoadByte(outBuf + 0)) = 116
+        && toInt(intrinsic::rawLoadByte(outBuf + 1)) = 101
+        && toInt(intrinsic::rawLoadByte(outBuf + 2)) = 114
+        && toInt(intrinsic::rawLoadByte(outBuf + 3)) = 115
+        && toInt(intrinsic::rawLoadByte(outBuf + 4)) = 117
+        && toInt(intrinsic::rawLoadByte(outBuf + 5)) = 115
+        && toInt(intrinsic::rawLoadByte(outBuf + 6)) = 45
+        && toInt(intrinsic::rawLoadByte(outBuf + 7)) = 119
+        && toInt(intrinsic::rawLoadByte(outBuf + 8)) = 111
+        && toInt(intrinsic::rawLoadByte(outBuf + 9)) = 114
+        && toInt(intrinsic::rawLoadByte(outBuf + 10)) = 107
+        && toInt(intrinsic::rawLoadByte(outBuf + 11)) = 101
+        && toInt(intrinsic::rawLoadByte(outBuf + 12)) = 114
+        && toInt(intrinsic::rawLoadByte(outBuf + 13)) = 32
+        && toInt(intrinsic::rawLoadByte(outBuf + 14)) = 49
+        && toInt(intrinsic::rawLoadByte(outBuf + 15)) = 10;
+};
+
+fn rtWriteByteIo(byte: Int, io: Int) -> Int [{ }] [{ }] ~ {
+    if io = 0 { return rtWriteByte(byte); };
+    return ioAppendByte(io, 24, byte);
+};
+
+fn rtWriteBytesIo(ptr: Int, n: Int, io: Int) -> Int [{ }] [{ }] ~ {
+    if io = 0 { return rtWriteBytes(ptr, n); };
+    return ioAppendRange(io, 24, ptr, n);
+};
+
+fn rtWriteErrorIo(byte: Int, io: Int) -> Int [{ }] [{ }] ~ {
+    if io = 0 { return rtWriteError(byte); };
+    return ioAppendByte(io, 48, byte);
+};
+
+fn rtWriteErrorBytesIo(ptr: Int, n: Int, io: Int) -> Int [{ }] [{ }] ~ {
+    if io = 0 { return rtWriteErrorBytes(ptr, n); };
+    return ioAppendRange(io, 48, ptr, n);
+};
+
+fn rtReadByteIo(io: Int) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] ~ {
+    if io = 0 { return rtReadByte(); };
+    pos = intrinsic::rawLoadInt(io + 16);
+    len = intrinsic::rawLoadInt(io + 8);
+    inPtr = intrinsic::rawLoadInt(io);
+    if pos >= 0 && pos < len && inPtr != 0 {
+        b = toInt(intrinsic::rawLoadByte(inPtr + pos));
+        d0 = intrinsic::rawStoreInt(io + 16, pos + 1);
+        return b;
+    };
+    st = intrinsic::atomicLoad32(io + 72, 1);
+    if st = 4 {
+        // Initial handshake: require exact "tersus-worker 1\n" banner before signaling IDLE (0).
+        bannerOk = ioHasWorkerBanner(io);
+        dZ0 = intrinsic::rawStoreInt(io + 32, 0);
+        dZ1 = intrinsic::rawStoreInt(io + 56, 0);
+        if !bannerOk {
+            dFail = intrinsic::atomicStore32(io + 72, 5, 2);
+            dWf = sysFutexWakeOne(io + 72);
+            return 0 - 1;
+        };
+        dS0 = intrinsic::atomicStore32(io + 72, 0, 2);
+        dW0 = sysFutexWakeOne(io + 72);
+    } else if st = 1 {
+        // Completed previous request: signal RESP (2) to caller.
+        dS1 = intrinsic::atomicStore32(io + 72, 2, 2);
+        dW1 = sysFutexWakeOne(io + 72);
+    };
+    // Wait for next REQ (1) or STOP (3).
+    cur = intrinsic::atomicLoad32(io + 72, 1);
+    while cur != 1 && cur != 3 [{ }] ~ {
+        dWt = sysFutexWait(io + 72, cur);
+        cur = intrinsic::atomicLoad32(io + 72, 1);
+    };
+    if cur = 3 { return 0 - 1; };
+    len2 = intrinsic::rawLoadInt(io + 8);
+    inPtr2 = intrinsic::rawLoadInt(io);
+    if len2 <= 0 || inPtr2 = 0 { return 0 - 1; };
+    b2 = toInt(intrinsic::rawLoadByte(inPtr2));
+    d1 = intrinsic::rawStoreInt(io + 16, 1);
+    return b2;
+};
+
+fn rtInprocWorkerExited(mb: Int) -> Int [{ }] [{ }] ~ {
+    if mb = 0 { return 0; };
+    st = intrinsic::atomicLoad32(mb + 72, 1);
+    if st != 3 {
+        d0 = intrinsic::atomicStore32(mb + 72, 5, 2);
+        d1 = sysFutexWakeOne(mb + 72);
+    };
+    return 0;
 };
 
 // ---------------- Diagnostics (zero allocation, safe under OOM) ----------------

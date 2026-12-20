@@ -73,6 +73,10 @@ define weak dso_local void @tersus_alloc_thread_exit() nounwind {
 entry:
     ret void
 }
+define weak dso_local i64 @tersus_inproc_worker_exited(i64 %mb) nounwind {
+entry:
+    ret i64 0
+}
 
 define ptr @tersus_tls_cache_slot() nounwind {
 entry:
@@ -80,6 +84,37 @@ entry:
     %slot = add i64 %self, 8
     %p = inttoptr i64 %slot to ptr
     ret ptr %p
+}
+
+define ptr @tersus_tls_io_slot() nounwind {
+entry:
+    %self = call i64 asm "movq %fs:0, %rax", "={rax}"()
+    %slot = add i64 %self, 16
+    %p = inttoptr i64 %slot to ptr
+    ret ptr %p
+}
+
+define internal i64 @tersus_inproc_worker_trampoline(i64 %mb) nounwind {
+entry:
+    %io_slot = call ptr @tersus_tls_io_slot()
+    store i64 %mb, ptr %io_slot, align 8
+    %fn_off = add i64 %mb, 80
+    %fn_ptr_p = inttoptr i64 %fn_off to ptr
+    %fn_i = load i64, ptr %fn_ptr_p, align 8
+    %has_fn = icmp ne i64 %fn_i, 0
+    br i1 %has_fn, label %call_unit, label %done
+call_unit:
+    %unit_fn = inttoptr i64 %fn_i to ptr
+    %rc32 = call i32 %unit_fn(i32 0, ptr null)
+    %rc64 = sext i32 %rc32 to i64
+    br label %finish
+done:
+    br label %finish
+finish:
+    %res = phi i64 [ %rc64, %call_unit ], [ 1, %done ]
+    store i64 0, ptr %io_slot, align 8
+    %d_ex = call i64 @tersus_inproc_worker_exited(i64 %mb)
+    ret i64 %res
 }
 
 define internal void @tersus_linux_thread_trampoline(i64 %ctrl) nounwind {
@@ -100,7 +135,9 @@ define i64 @tersus_thread_spawn(ptr %fn, i64 %arg, i64 %mode) nounwind {
 entry:
     %is_linux = icmp eq i64 %mode, 0
     %is_auto = icmp eq i64 %mode, -1
-    %use_linux = or i1 %is_linux, %is_auto
+    %is_inproc = icmp eq i64 %mode, 2
+    %use_linux0 = or i1 %is_linux, %is_auto
+    %use_linux = or i1 %use_linux0, %is_inproc
     br i1 %use_linux, label %do_linux, label %fail
 do_linux:
     %dm = call i64 @tersus_rt_mark_threads_started()
@@ -108,9 +145,10 @@ do_linux:
     %ok = icmp ne i64 %ctrl, 0
     br i1 %ok, label %launch, label %fail
 launch:
+    %actual_fn = select i1 %is_inproc, ptr @tersus_inproc_worker_trampoline, ptr %fn
     %p = inttoptr i64 %ctrl to ptr
     %p_fn = getelementptr i64, ptr %p, i64 1
-    store ptr %fn, ptr %p_fn, align 8
+    store ptr %actual_fn, ptr %p_fn, align 8
     %p_arg = getelementptr i64, ptr %p, i64 2
     store i64 %arg, ptr %p_arg, align 8
     %sp0 = sub i64 %ctrl, 16
@@ -135,7 +173,9 @@ define i64 @tersus_thread_join(i64 %handle, i64 %mode) nounwind {
 entry:
     %is_linux = icmp eq i64 %mode, 0
     %is_auto = icmp eq i64 %mode, -1
-    %use_linux = or i1 %is_linux, %is_auto
+    %is_inproc = icmp eq i64 %mode, 2
+    %use_linux0 = or i1 %is_linux, %is_auto
+    %use_linux = or i1 %use_linux0, %is_inproc
     %ok = icmp ne i64 %handle, 0
     %go = and i1 %use_linux, %ok
     br i1 %go, label %do_join, label %zero
