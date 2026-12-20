@@ -14,7 +14,9 @@ import std::sync::channel { MpmcChannel, RecvResult };
 import std::process { Output, id };
 import std::async::process { AsyncCommand };
 import data::codec::codec { Token, isRegionParamName, regionParamBase, pushIntDigits };
+import data::defs::defs { logicalModulePath };
 import data::meta::meta { FnKind };
+import data::pathnames { importableModulePath };
 import data::prof::prof { profAllocIsEnabled };
 import data::reader::reader { tokenizeMirStr };
 import data::validator::validator { LimitHints, ValidationOutcome };
@@ -35,13 +37,13 @@ import compiler::os {
     DirListing, ExecOut, MaybeString, ReadBytes, Worker, absPath,
     countNewlines, dirName,
     ensureDir, execMemfd, getCwd, getEnvStr, getExePath, isDir, isFile,
-    joinPath, joinPathStr, listDirectory, monotonicMs, readFileAll,
+    joinPath, joinPathStr, listDirectory, listPackageDirectory, monotonicMs, readFileAll,
     removeTree, renamePath, sha256FileStd, sha256String,
-    startWorker, stringToMemfd, trimAscii, trimAsciiStr,
+    sortStrings, startWorker, stringToMemfd, trimAscii, trimAsciiStr,
     unlinkPath, writeFileAtomic,
     writeFileMode, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
 };
-import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdinSync, emptyStdSnapshot, quoteWire };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, quoteWire };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, programHasPackClosure };
 import compiler::stddeps { StdModIndex, addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimListStr };
@@ -716,19 +718,6 @@ fn stdCacheDisabled() -> Bool ~ {
     ev = getEnvStr("TERSUS_NO_STD_CACHE");
     return ev.ok && (ev.value.eqStr("1") || ev.value.eqStr("true"));
 };
-fn listingHasTersus(listing: &DirListing) -> Bool ~ {
-    for f in &listing.files {
-        if f.endsWith(".tersus") { return true; };
-    };
-    return false;
-};
-
-fn dirHasTersusFile(dir: &String) -> Bool ~ {
-    listing = listDirectory(dir);
-    if !listing.ok { return false; };
-    return listingHasTersus(&listing);
-};
-
 struct StdUnitLoadInfo { pub valid: Bool, pub loaded: Bool, pub mirPath: String };
 
 fn getStdUnitLoadInfo(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> StdUnitLoadInfo ~ {
@@ -996,34 +985,25 @@ fn renderFinishedProgsToMirs(progs: &List<FullProgram>) -> (Bool, List<String>) 
     return (true, out);
 };
 
-fn buildStdCacheOnDisk(tc: &Toolchain, stdAbs: String, cacheDir: String, f0: &Worker, e0: &Worker) -> StdLibCache ~ {
-    listing = listDirectory(&stdAbs);
-    if !listing.ok { return emptyStdCache(); };
-    driver = String::new();
-    nMods = 0;
-    nd = size(&listing.dirs);
-    di = 0;
-    while di < nd ~ {
-        if di >= 0 && di < size(&listing.dirs) {
-            d = clone(get(&listing.dirs, di));
-            if !d.startsWith(".") {
-                subDir = joinPath(&stdAbs, &d);
-                if dirHasTersusFile(&subDir) {
-                    dDr0 = driver.pushStrView("import std::");
-                    dDr1 = driver.pushStr(&d);
-                    dDr2 = driver.pushStrView(";\n");
-                    nMods = nMods + 1;
-                };
-            };
+fn stdCatalogModules(snap: &StdSnapshot) -> List<String> ~ {
+    let names: List<String> = [];
+    for i in 0..snap.dirs.size() {
+        d = snap.dirs.entryRef(i);
+        if (*d).key.startsWith("<std>/") && size(&(*d).key.bytes) >= 6 && size(&(*d).value.files) > 0 {
+            path = (*d).key.slice(6, size(&(*d).key.bytes));
+            if importableModulePath(&path) { names.push(logicalModulePath(path)); };
         };
-        di = di + 1;
     };
-    if nMods = 0 { return emptyStdCache(); };
-    dDr3 = driver.pushStrView("x = 0;\n");
+    return sortStrings(names);
+};
 
-    let noRoots: List<PkgRoot> = [];
-    opts = CaptureOpts { noPrelude: false, stdRoot: stdAbs.clone(), pkgRoots: noRoots, catalog: String::new() };
-    cap = captureSourceTextSync(&opts, driver);
+fn buildStdCacheOnDisk(tc: &Toolchain, stdAbs: String, cacheDir: String, f0: &Worker, e0: &Worker) -> StdLibCache ~ {
+    snap = buildStdSnapshot(&stdAbs);
+    if !snap.ok { return emptyStdCache(); };
+    modules = stdCatalogModules(&snap);
+    if size(&modules) = 0 { return emptyStdCache(); };
+    opts = CaptureOpts { noPrelude: false, stdRoot: stdAbs.clone(), pkgRoots: [], catalog: String::new() };
+    cap = captureStdInventory(&opts, &snap, &modules);
     if !cap.ok { return emptyStdCache(); };
     dd0 = maybeDumpPass("fe", "std-cache", &cap.request);
     f0Res = callF0Worker(f0, &cap.request);
@@ -1109,7 +1089,7 @@ fn ensureStdCache(tc: &Toolchain, toolBin: &String, f0: &Worker, e0: &Worker, sk
     if skipCache || stdCacheDisabled() { return emptyStdCache(); };
     stdAbs = absPath(&tc.stdRoot);
     if !isDir(&stdAbs) { return emptyStdCache(); };
-    stdHash = hashDirTree(clone(stdAbs), 4);
+    stdHash = hashDirTree(clone(stdAbs));
     binHash = sha256FileStd(toolBin);
     if !binHash.ok || size(&stdHash.bytes) = 0 { return emptyStdCache(); };
     cName = stdCacheDirName(&stdHash, &binHash.value);
@@ -1123,7 +1103,7 @@ fn prewarmStdCache(tc: &Toolchain, toolBin: &String) -> Int ~ {
     if stdCacheDisabled() { return 0; };
     stdAbs = absPath(&tc.stdRoot);
     if !isDir(&stdAbs) { return 0; };
-    stdHash = hashDirTree(clone(stdAbs), 4);
+    stdHash = hashDirTree(clone(stdAbs));
     binHash = sha256FileStd(toolBin);
     if !binHash.ok || size(&stdHash.bytes) = 0 { return 0; };
     cName = stdCacheDirName(&stdHash, &binHash.value);
@@ -2899,19 +2879,18 @@ fn emitLlvmFromOwned(e0: &Worker, ownedMir1: &String) -> StatusOut ~ {
     return runE0(e0, ownedMir1, "emit");
 };
 
-struct HashWorkItem { pub dir: String, pub prefix: String, pub depth: Int };
+struct HashWorkItem { pub dir: String, pub prefix: String };
 impl Clone for HashWorkItem { };
 
-fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
-    if depth0 <= 0 { return String::new(); };
-    let stack: List<HashWorkItem> = [HashWorkItem { dir: dir0, prefix: String::new(), depth: depth0 }];
+fn hashDirTree(dir0: String) -> String ~ {
+    let stack: List<HashWorkItem> = [HashWorkItem { dir: dir0, prefix: String::new() }];
     acc = String { bytes: List::withCapacity(4096) };
     while size(&stack) > 0 ~ {
         sLen = size(&stack);
         if sLen > 0 {
             item = clone(get(&stack, sLen - 1));
             dPop = stack.pop();
-            listing = listDirectory(&item.dir);
+            listing = listPackageDirectory(&item.dir);
             if listing.ok {
                 nf = size(&listing.files);
                 fi = 0;
@@ -2933,27 +2912,25 @@ fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
                     };
                     fi = fi + 1;
                 };
-                if item.depth > 1 {
-                    nd = size(&listing.dirs);
-                    di = nd - 1;
-                    while di >= 0 ~ {
-                        if di >= 0 && di < size(&listing.dirs) {
-                            sub = clone(get(&listing.dirs, di));
-                            if !sub.startsWith(".") {
-                                sp = joinPath(&item.dir, &sub);
-                                np1 = size(&item.prefix.bytes);
-                                np2 = size(&sub.bytes);
-                                nCap = if np1 <= 1073741824 && np2 <= 1073741824 { np1 + np2 + 1 } else { 0 };
-                                if nCap < 0 { nCap = 0; };
-                                nextPref = String { bytes: List::withCapacity(nCap) };
-                                dP0 = nextPref.pushStr(&item.prefix);
-                                dP1 = nextPref.pushStr(&sub);
-                                dP2 = nextPref.pushByte(toByte(47));
-                                stack.push(HashWorkItem { dir: sp, prefix: nextPref, depth: item.depth - 1 });
-                            };
+                nd = size(&listing.dirs);
+                di = nd - 1;
+                while di >= 0 ~ {
+                    if di >= 0 && di < size(&listing.dirs) {
+                        sub = clone(get(&listing.dirs, di));
+                        if !sub.startsWith(".") && !sub.contains(":") {
+                            sp = joinPath(&item.dir, &sub);
+                            np1 = size(&item.prefix.bytes);
+                            np2 = size(&sub.bytes);
+                            nCap = if np1 <= 1073741824 && np2 <= 1073741824 { np1 + np2 + 1 } else { 0 };
+                            if nCap < 0 { nCap = 0; };
+                            nextPref = String { bytes: List::withCapacity(nCap) };
+                            dP0 = nextPref.pushStr(&item.prefix);
+                            dP1 = nextPref.pushStr(&sub);
+                            dP2 = nextPref.pushByte(toByte(47));
+                            stack.push(HashWorkItem { dir: sp, prefix: nextPref });
                         };
-                        di = di - 1;
                     };
+                    di = di - 1;
                 };
             };
         };
@@ -2965,15 +2942,25 @@ fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
 fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -> ValInfo ~ {
     libDir = joinPathStr(&tc.repoDir, "lib");
     dataDir = joinPathStr(&libDir, "data");
-    dataValDir = joinPathStr(&dataDir, "validator");
     valDir = joinPathStr(&libDir, "validation");
     valEntry = joinPathStr(&valDir, "driver.tersus");
     if !isFile(&valEntry) {
         return valErr("could not find validator source at ".concatString(&valEntry));
     };
-    valSrcHash = hashDirTree(valDir, 3);
-    dataValSrcHash = hashDirTree(dataValDir, 3);
-    stdSrcHash = hashDirTree(tc.stdRoot.clone(), 4);
+    // Only these roots are eligible for the validator, and the key covers the exact snapshot it will check.
+    let valRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir }];
+    valOpts = CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: valRoots, catalog: String::new() };
+    stdSnap = buildStdSnapshot(&tc.stdRoot);
+    if !stdSnap.ok { return valErr("validator std capture failed: ".concatString(&stdSnap.error)); };
+    capVal = captureFileEntryWithRoots(&valOpts, &stdSnap, &valEntry, false);
+    if !capVal.ok { return valErr("validator capture failed: ".concatString(&capVal.error)); };
+    // The validator and runtime checks must consume the same captured std sources.
+    rtOpts = CaptureOpts { noPrelude: true, stdRoot: tc.stdRoot.clone(), pkgRoots: [], catalog: String::new() };
+    rtSrc = runtimeImportSource().toString();
+    capRt = captureSourceTextFromSnap(&rtOpts, &stdSnap, &rtSrc);
+    if !capRt.ok { return valErr("validator runtime capture failed: ".concatString(&capRt.error)); };
+    srcHash = sha256String(&capVal.request);
+    rtSrcHash = sha256String(&capRt.request);
     f0H = sha256FileStd(&f0.exePath);
     e0H = sha256FileStd(&e0.exePath);
     rtH = sha256FileStd(&tc.runtimeObj);
@@ -2981,18 +2968,16 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
         return valErr(String::fromStr("could not hash bootstrap artifacts for validator key"));
     };
     keyInput = String { bytes: List::withCapacity(416) };
-    dK0 = keyInput.pushStrView("val-v4\n");
-    dK1 = keyInput.pushStr(&valSrcHash);
+    dK0 = keyInput.pushStrView("val-v5\n");
+    dK1 = keyInput.pushStr(&srcHash);
     dK2 = keyInput.pushByte(toByte(10));
-    dK3 = keyInput.pushStr(&dataValSrcHash);
+    dK3 = keyInput.pushStr(&rtSrcHash);
     dK4 = keyInput.pushByte(toByte(10));
-    dK5 = keyInput.pushStr(&stdSrcHash);
+    dK5 = keyInput.pushStr(&f0H.value);
     dK6 = keyInput.pushByte(toByte(10));
-    dK7 = keyInput.pushStr(&f0H.value);
+    dK7 = keyInput.pushStr(&e0H.value);
     dK8 = keyInput.pushByte(toByte(10));
-    dK9 = keyInput.pushStr(&e0H.value);
-    dKa = keyInput.pushByte(toByte(10));
-    dKb = keyInput.pushStr(&rtH.value);
+    dK9 = keyInput.pushStr(&rtH.value);
     keySha = sha256String(&keyInput);
     kLen = if size(&keySha.bytes) < 16 { size(&keySha.bytes) } else { 16 };
     key16 = keySha.sub(0, kLen).toString();
@@ -3030,15 +3015,6 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
         };
     };
 
-    let valRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir.clone() }];
-    valOpts = CaptureOpts {
-        noPrelude: false,
-        stdRoot: tc.stdRoot.clone(),
-        pkgRoots: valRoots,
-        catalog: String::new()
-    };
-    capVal = captureFileEntrySync(&valOpts, &valEntry);
-    if !capVal.ok { return valErr("validator capture failed: ".concatString(&capVal.error)); };
     valLinked = elaborateAndLink(f0, e0, capVal.request, capVal.hasStd);
     if !valLinked.ok { return valErr("validator link failed: ".concatString(&valLinked.error)); };
     if !valLinked.hasCore { return valErr(String::fromStr("validator link missing std::core")); };
@@ -3059,19 +3035,6 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
         return valErr("validator self-check failed (side 1/2): ".concatString(&s12.error));
     };
 
-    let rtNoRoots: List<PkgRoot> = [];
-    rtOpts = CaptureOpts {
-        noPrelude: true,
-        stdRoot: tc.stdRoot.clone(),
-        pkgRoots: rtNoRoots,
-        catalog: String::new()
-    };
-    rtSrc = runtimeImportSource().toString();
-    capRt = captureSourceTextSync(&rtOpts, rtSrc);
-    if !capRt.ok {
-        du = unlinkPath(&candPath);
-        return valErr("validator self-check side 3 capture failed: ".concatString(&capRt.error));
-    };
     rtLinked = elaborateAndLink(f0, e0, capRt.request, capRt.hasStd);
     if !rtLinked.ok {
         du = unlinkPath(&candPath);
