@@ -1,8 +1,8 @@
-import data::ast::ast { AstArg, AstBuiltin, AstExpression, AstNode, AstOptName, AstProof, AstValidation, AstValue };
+import data::ast::ast { AstArg, AstBuiltin, AstExpression, AstNode, AstOptName, AstProof, AstStatement, AstValidation, AstValue };
 import data::codec::codec { catStrS, catSStr, IntKind, Lifetime, catStrings, floatKindBits, floatKindIsRaw };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, builtinValueOfStr };
 import elaborate::calls { bindInner, builtinIndexType, builtinRecord, checkCall, ctorArgTypes, emitIntValue, inScope, keyType, lookupProofVar, lookupVar, popScope, pushScope, teHead, valueInt, valueType };
-import elaborate::check { fnSigOf };
+import elaborate::check { fnSigOf, stmtOf };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, ctorInfo, ensureInstance, fieldOf, holdsGhost, isBoxTy, isListTy, literalOk, readField, readTupleIndex, splitVariantName, unrefOf };
 import elaborate::expr { StringLitTarget, stringLiteralTarget, elementTypeNamed, freshElementType, Folded, argsCountText, arrayCall, constantArithmetic, derefOwner, derefTarget, emitCtorValue, emitFieldValue, emitVariantBuiltinValue, functionOf, genericCall, isLookThroughKey, noConstantSize, nodesOf, pathOf, permissionType, primitiveEq, takesNoPermission, traitPath, unwrapVariantOwnerTy };
 import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
@@ -1444,4 +1444,74 @@ fn rewriteOldStatements(st: St, outs: Int) -> St ~ {
     };
     if !changed { st.nid = outs; return st; };
     return emitValidations(st, &out);
+};
+
+// Convert a checked pure expression into an equivalent proof node (for synthesizing `affirm return = <expr>;` on 1-return ghost fns).
+fn exprToProofOpt(st: St, e: Int) -> St ~ {
+    ex = exprOf(&st, e);
+    if ex is AstExpression::Var {
+        return emit(st, AstNode::Proof { value: AstProof::ATerm { n: (ex as AstExpression::Var).n } });
+    };
+    if ex is AstExpression::Val {
+        return emit(st, AstNode::Proof { value: AstProof::CTerm { v: (ex as AstExpression::Val).v } });
+    };
+    if ex is AstExpression::StringLit {
+        return emit(st, AstNode::Proof { value: AstProof::StringLit { v: (ex as AstExpression::StringLit).v } });
+    };
+    if ex is AstExpression::Ascribed {
+        return exprToProofOpt(st, (ex as AstExpression::Ascribed).e);
+    };
+    if ex is AstExpression::TupleIndex {
+        ti = ex as AstExpression::TupleIndex;
+        st = exprToProofOpt(st, ti.target);
+        if !st.ok { return st; };
+        return emit(st, AstNode::Proof { value: AstProof::TupleIndex { target: st.nid, index: ti.index } });
+    };
+    if ex is AstExpression::F {
+        fc = ex as AstExpression::F;
+        st = exprToProofOpt(st, fc.f);
+        if !st.ok { return st; };
+        fnProof = st.nid;
+        argProofs = [];
+        for a in listItems(&st.nodes, fc.xs) {
+            st = exprToProofOpt(st, a);
+            if !st.ok { return st; };
+            argProofs.push(st.nid);
+        };
+        st = emitFApp(st, fnProof, &argProofs);
+        st.ok = true;
+        return st;
+    };
+    st.ok = false;
+    return st;
+};
+
+fn synthesizeGhostReturnEnsures(st: St, bodyNode: Int) -> St ~ {
+    bodyNodes = listItems(&st.nodes, bodyNode);
+    let realStmts: List<Int> = [];
+    for bn in &bodyNodes {
+        bs = stmtOf(&st, bn);
+        if !(bs is AstStatement::Mark) && !(bs is AstStatement::Instance) { realStmts.push(bn); };
+    };
+    if size(&realStmts) != 1 { st.ok = false; return st; };
+    s0 = stmtOf(&st, get(&realStmts, 0));
+    if !(s0 is AstStatement::Return) { st.ok = false; return st; };
+    st.ok = true;
+    st = exprToProofOpt(st, (s0 as AstStatement::Return).e);
+    if !st.ok { return st; };
+    rhsProof = st.nid;
+    st = bareRelValue(st, String::fromStr("Rel 0"));
+    if st.status != 0 { st.status = 0; st.msg = String::new(); st.ok = false; return st; };
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    eqHead = st.nid;
+    st = emitATerm(st, String::fromStr("return"));
+    retProof = st.nid;
+    eqArgs = [retProof, rhsProof];
+    st = emitFApp(st, eqHead, &eqArgs);
+    eqProof = st.nid;
+    st = emit(st, AstNode::Validation { value: AstValidation::ProofAssert { p: eqProof } });
+    vs = [st.nid];
+    st = emitValidations(st, &vs);
+    st.ok = true;
+    return st;
 };

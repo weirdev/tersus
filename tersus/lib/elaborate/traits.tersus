@@ -1,7 +1,8 @@
 import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
 import data::codec::codec { catStrS, catSStr, GenericArg, Lifetime, Size, Type, catStrings, pushIntDigits, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord, wireOwnershipRole };
-import elaborate::asyncfn { asyncFutureName, asyncSanitizeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, traitHasAsyncMethod, traitMethodIsAsync };
+import data::intrinsics::intrinsics { AstPrim };
+import elaborate::asyncfn { asyncAllTrueFlags, asyncFutureName, asyncImplFnName, asyncOptionTypeName, asyncSanitizeName, asyncSpecFields, asyncSpecName, attrsHaveAsync, emitPublicFields, isAsyncDecl, preRegisterAsyncFn, preRegisterAsyncFnWith, traitHasAsyncMethod, traitMethodIsAsync };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, builtinValueOfStr, substitute };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
 import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, emitConstInitFn, fnSigOf, fnTypeOf, functionValue, mentionsParameter, refResultFrom, stmtOf };
@@ -647,6 +648,8 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     outerTrBoundStubs = clone(st.boundStubs);
     outerTrBoundStubSigs = clone(st.boundStubSigs);
     outerTrBoundCalls = clone(st.defState.boundCalls);
+    outerTrTraitFns = clone(st.traitFns);
+    outerTrTraitParams = clone(st.traitParams);
     // Register traitFns/traitParams temporarily and expand Self: <name> (which transitively expands supertraits
     // via st.traitSupers) so method contracts can reference sibling and supertrait methods.
     st.traitFns.insert(clone(name), clone(fns));
@@ -669,6 +672,27 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     st.defChecking = true; st.activeBounds = contractAB;
     let trImpliedVis: HashSet<String> = HashSet::new();
     st = expandImpliedBound(st, String::fromStr("Self"), selfParamTy, &name, &selfTrParamTys, &mut trImpliedVis, 16);
+    traitBoundsSnap = clone(st.activeBounds);
+    for tb0 in &traitBoundsSnap {
+        if !tb0.p.eqStr("Self") {
+            tbTy0 = 0 - 1;
+            if tb0.p.startsWith("$proj ") {
+                st = reconstructProjTy(st, &tb0.p);
+                if st.ty >= 0 { tbTy0 = st.ty; };
+            } else {
+                st = addTy(st, Ty { kind: 12, name: clone(tb0.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                tbTy0 = st.ty;
+            };
+            if tbTy0 >= 0 {
+                st = boundAsImpl(st, &tb0.p, tbTy0, &tb0.n, &tb0.ts);
+                if st.status != 0 {
+                    st.defState.boundCalls = outerTrBoundCalls;
+                    st.fns = outerFns; st.implSpecs = outerTrImplSpecs; st.impls = outerTrImpls; st.assoc = outerTrAssoc; st.implArgs = outerTrImplArgs; st.ghostFns = outerTrGhostFns; st.boundMethodWhere = outerTrBMW; st.refResultNames = outerTrRefNames; st.refResultParams = outerTrRefParams; st.refResultFroms = outerTrRefFroms; st.boundStubs = outerTrBoundStubs; st.boundStubSigs = outerTrBoundStubSigs; st.traitFns = outerTrTraitFns; st.traitParams = outerTrTraitParams; st.defChecking = outerTrDefChk; st.activeBounds = outerTraitAB; st.inTrait = false; st.currentTrait = outerCurrentTrait;
+                    return st;
+                };
+            };
+        };
+    };
     refNames = [];
     refParams = [];
     refFroms = [];
@@ -677,9 +701,6 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         tfName = nameText(&st.nodes, tf.n);
         if tf.isGhost && isMayDiverge(&st, tf.term) {
             return typeError(st, catStrings(catSStr(catStrS("ghost function ", clone(name)), "::"), catSStr(tfName, " must terminate and cannot be marked ~")));
-        };
-        if traitMethodIsAsync(&st, &name, &tfName) && size(listItems(&st.nodes, tf.outs)) > 0 {
-            return typeError(st, catStrings(catSStr(clone(name), "::"), catSStr(tfName, ": postcondition contracts on async fn trait methods are not yet supported")));
         };
         st = fnSigOf(st, tf.ps, tf.sig);
         fs = clone(st.fnSig);
@@ -2654,8 +2675,14 @@ fn specializeAsyncTemplate(st: St, name: &String, tm: &Template, instance: &Stri
         mayDiv = isMayDiverge(&st, tm.term);
 
         structNode = 0 - 1;
+        hasSpecSp = false;
+        hasPostSp = false;
         if isAsync {
-            st = preRegisterAsyncFn(st, clone(instFn), &fsConcrete, mayDiv);
+            hasInsSp = size(listItems(&st.nodes, tm.ins)) > 0;
+            hasPostSp = size(listItems(&st.nodes, tm.outs)) > 0;
+            hasSpecSp = hasInsSp || hasPostSp;
+            spPredSpec = if hasPostSp { asyncSpecPredSpec(&st, resultTy) } else { String::new() };
+            st = preRegisterAsyncFnWith(st, clone(instFn), &fsConcrete, mayDiv, hasSpecSp, hasPostSp, spPredSpec);
             if st.status != 0 { return st; };
             structNode = st.nid;
         } else {
@@ -2710,6 +2737,17 @@ fn specializeAsyncTemplate(st: St, name: &String, tm: &Template, instance: &Stri
         if isAsync {
             st = emitAsyncBlockDecl(st, &instFn, &fsConcrete, &parts, structNode, &bodyTypes);
             if st.status != 0 { return st; };
+            if hasSpecSp && size(&parts) >= 2 {
+                st = emitAsyncSpecDefs(st, &instFn, &fsConcrete, get(&parts, 1), hasSpecSp, hasPostSp);
+                if st.status != 0 { return st; };
+                spOut = clone(st.outs);
+                spTys = clone(st.te.types);
+                genOutSp = clone(st.genericOut);
+                genTysSp = clone(st.genericTypes);
+                for so in &spOut { genOutSp.push(so); };
+                for st0 in &spTys { genTysSp.push(st0); };
+                st.genericOut = genOutSp; st.genericTypes = genTysSp;
+            };
         } else {
             if size(&parts) < 4 { return typeError(st, String::fromStr("specialized function check failed")); };
             st = emitSignature(st, &fsConcrete);
@@ -5059,7 +5097,7 @@ fn ownerOfValue(st: St, function: &String, ty: Int) -> St ~ {
     };
     if x.kind = 15 { return typeError(st, catSStr(catStrS("the type of the value whose function ", clone(function)), " is called is not known yet; annotate it")); };
     if x.kind = 12 && st.defChecking && !stubTraitParameter(&st, &x.name) { stu49 = [parameterOwner(&x.name)]; st.names = stu49; return st; };
-    if x.kind = 18 && st.defChecking {
+    if x.kind = 18 && (st.defChecking || st.inTrait) {
         st = normalizeTy(st, t);
         if st.status != 0 { return st; };
         pk = projOwnerKey(&st, st.ty);
@@ -5446,6 +5484,8 @@ fn boundsMetOne(st: St, b: &BoundInfo, t: Int, boundNames: &List<String>, boundV
     while i < size(given) && i < size(&wanted) [{ affirm i >= 0; }] ~ {
         want = get(&wanted, i);
         st = zonk(st, get(given, i));
+        st = normalizeTy(st, st.ty);
+        if st.status != 0 { return st; };
         if !sameTy(&st, st.ty, want) { st.ok = false; return st; };
         i = i + 1;
     };
@@ -5810,14 +5850,557 @@ fn asyncDefaultMissingCrossModule(st: &St, tname: &String, fname: &String) -> Bo
     dname = defaultFnName(&baseTr, fname);
     return !HashMap::contains(&st.templates, &dname);
 };
+fn asyncSpecPredSpec(st: &St, outputTy: Int) -> String ~ {
+    futureProto = protocolName(st, "Future");
+    fpLen = size(&futureProto.bytes);
+    fpPrefix = if fpLen >= 6 { futureProto.slice(0, fpLen - 6) } else { String::new() };
+    specPredBase = catSStr(fpPrefix, "SpecPred");
+    spArgs = [outputTy];
+    return traitSpecOf(st, &specPredBase, &spArgs);
+};
+
+fn asyncSelfFieldProof(st: St, fieldName: &String) -> St ~ {
+    st = emitFieldValue(st, String::new(), clone(*fieldName));
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    fHead = st.nid;
+    st = emitName(st, String::fromStr("self"));
+    st = emit(st, AstNode::Proof { value: AstProof::ATerm { n: st.nid } });
+    selfP = st.nid;
+    args = [selfP];
+    st = emitProofs(st, &args);
+    return emit(st, AstNode::Proof { value: AstProof::FApp { f: fHead, xs: st.nid } });
+};
+
+fn asyncRewriteProofForSpec(st: St, p: Int, params: &List<String>, refParams: &List<String>) -> St ~ {
+    nd = nodeIn(&st.nodes, p);
+    if !(nd is AstNode::Proof) { st.nid = p; return st; };
+    pr = (nd as AstNode::Proof).value;
+    match pr {
+        AstProof::ATerm { n: n } => {
+            nm = nameText(&st.nodes, n);
+            if nm.eqStr("return") {
+                st = emitName(st, String::fromStr("$out"));
+                return emit(st, AstNode::Proof { value: AstProof::ATerm { n: st.nid } });
+            };
+            if indexIn(params, &nm) >= 0 {
+                return asyncSelfFieldProof(st, &nm);
+            };
+            st.nid = p; return st;
+        },
+        AstProof::CTerm { v: v } => { st.nid = p; return st; },
+        AstProof::StringLit { v: v } => { st.nid = p; return st; },
+        AstProof::BVar { n: n } => { st.nid = p; return st; },
+        AstProof::OldTerm { n: n } => { st.nid = p; return st; },
+        AstProof::Forall { n: n, gs: gs, b: b } => {
+            return typeError(st, String::fromStr("forall quantifiers in async fn postconditions are not yet supported"));
+        },
+        AstProof::Implies { lhs: lhs, rhs: rhs } => {
+            st = asyncRewriteProofForSpec(st, lhs, params, refParams);
+            if st.status != 0 { return st; };
+            ln = st.nid;
+            st = asyncRewriteProofForSpec(st, rhs, params, refParams);
+            if st.status != 0 { return st; };
+            rn = st.nid;
+            return emit(st, AstNode::Proof { value: AstProof::Implies { lhs: ln, rhs: rn } });
+        },
+        AstProof::TupleIndex { target: target, index: index } => {
+            st = asyncRewriteProofForSpec(st, target, params, refParams);
+            if st.status != 0 { return st; };
+            return emit(st, AstNode::Proof { value: AstProof::TupleIndex { target: st.nid, index: index } });
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            args = listItems(&st.nodes, xs);
+            fnNd = nodeIn(&st.nodes, f);
+            if size(&args) = 1 && fnNd is AstNode::Proof && (fnNd as AstNode::Proof).value is AstProof::CTerm {
+                bId = builtinOfValue(&st, ((fnNd as AstNode::Proof).value as AstProof::CTerm).v);
+                if bId >= 0 && builtinKey(&st, bId).eqStr("DerefOf") {
+                    a0Nd = nodeIn(&st.nodes, get(&args, 0));
+                    if a0Nd is AstNode::Proof && (a0Nd as AstNode::Proof).value is AstProof::ATerm {
+                        rnm = nameText(&st.nodes, ((a0Nd as AstNode::Proof).value as AstProof::ATerm).n);
+                        if indexIn(refParams, &rnm) >= 0 {
+                            return asyncSelfFieldProof(st, &rnm);
+                        };
+                    };
+                };
+            };
+            st = asyncRewriteProofForSpec(st, f, params, refParams);
+            if st.status != 0 { return st; };
+            nf = st.nid;
+            newArgs = [];
+            for a in &args {
+                st = asyncRewriteProofForSpec(st, a, params, refParams);
+                if st.status != 0 { return st; };
+                newArgs.push(st.nid);
+            };
+            st = emitProofs(st, &newArgs);
+            return emit(st, AstNode::Proof { value: AstProof::FApp { f: nf, xs: st.nid } });
+        },
+    };
+    st.nid = p; return st;
+};
+
+fn asyncProofToExpr(st: St, p: Int) -> St ~ {
+    nd = nodeIn(&st.nodes, p);
+    if !(nd is AstNode::Proof) { return typeError(st, String::fromStr("unsupported proof term in async fn postcondition")); };
+    pr = (nd as AstNode::Proof).value;
+    match pr {
+        AstProof::ATerm { n: n } => {
+            return emit(st, AstNode::Expression { value: AstExpression::Var { n: n } });
+        },
+        AstProof::CTerm { v: v } => {
+            return emit(st, AstNode::Expression { value: AstExpression::Val { v: v } });
+        },
+        AstProof::StringLit { v: v } => {
+            return emit(st, AstNode::Expression { value: AstExpression::StringLit { v: v } });
+        },
+        AstProof::TupleIndex { target: target, index: index } => {
+            st = asyncProofToExpr(st, target);
+            if st.status != 0 { return st; };
+            return emit(st, AstNode::Expression { value: AstExpression::TupleIndex { target: st.nid, index: index } });
+        },
+        AstProof::Implies { lhs: lhs, rhs: rhs } => {
+            st = asyncProofToExpr(st, lhs);
+            if st.status != 0 { return st; };
+            le = st.nid;
+            st = asyncProofToExpr(st, rhs);
+            if st.status != 0 { return st; };
+            re = st.nid;
+            st = emit(st, AstNode::Value { value: AstValue::VBool { b: true } });
+            st = emitVal(st, st.nid);
+            tExpr = st.nid;
+            return emit(st, AstNode::Expression { value: AstExpression::IfExpr { c: le, a: re, b: tExpr } });
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            fnNd = nodeIn(&st.nodes, f);
+            nf = 0 - 1;
+            if fnNd is AstNode::Proof && (fnNd as AstNode::Proof).value is AstProof::CTerm {
+                bId = builtinOfValue(&st, ((fnNd as AstNode::Proof).value as AstProof::CTerm).v);
+                if bId >= 0 && builtinKey(&st, bId).eqStr("Rel 6") {
+                    st = bareRelValue(st, String::fromStr("Rel 0"));
+                    if st.status != 0 { return st; };
+                    st = emitVal(st, st.nid);
+                    nf = st.nid;
+                } else if bId >= 0 && builtinKey(&st, bId).eqStr("Rel 7") {
+                    st = bareRelValue(st, String::fromStr("Rel 1"));
+                    if st.status != 0 { return st; };
+                    st = emitVal(st, st.nid);
+                    nf = st.nid;
+                };
+            };
+            if nf < 0 {
+                st = asyncProofToExpr(st, f);
+                if st.status != 0 { return st; };
+                nf = st.nid;
+            };
+            newArgs = [];
+            for a in listItems(&st.nodes, xs) {
+                st = asyncProofToExpr(st, a);
+                if st.status != 0 { return st; };
+                newArgs.push(st.nid);
+            };
+            return emitCall(st, nf, &newArgs);
+        },
+        AstProof::Forall { n: n, gs: gs, b: b } => {
+            return typeError(st, String::fromStr("forall quantifiers in async fn postconditions are not yet supported"));
+        },
+        AstProof::BVar { n: n } => {
+            return typeError(st, String::fromStr("bound variables in async fn postconditions are not yet supported"));
+        },
+        AstProof::OldTerm { n: n } => {
+            return typeError(st, String::fromStr("old(...) is not supported in async fn postconditions"));
+        },
+    };
+    return typeError(st, String::fromStr("unsupported proof term in async fn postcondition"));
+};
+
+fn asyncCheckAssertChain(st: St, clauses: &List<Int>, idx: Int) -> St ~ {
+    if idx < 0 || idx >= size(clauses) {
+        st = emit(st, AstNode::Value { value: AstValue::VBool { b: true } });
+        st = emitVal(st, st.nid);
+        return emit(st, AstNode::Statement { value: AstStatement::Return { e: st.nid } });
+    };
+    st = asyncCheckAssertChain(st, clauses, idx + 1);
+    if st.status != 0 { return st; };
+    restStmt = st.nid;
+    return asyncWrapAssertStmt(st, get(clauses, idx), restStmt);
+};
+
+fn asyncWrapAssertStmt(st: St, p: Int, restStmt: Int) -> St ~ {
+    nd = nodeIn(&st.nodes, p);
+    if nd is AstNode::Proof && (nd as AstNode::Proof).value is AstProof::Implies {
+        imp = (nd as AstNode::Proof).value as AstProof::Implies;
+        st = asyncProofToExpr(st, imp.lhs);
+        if st.status != 0 { return st; };
+        condE = st.nid;
+        st = asyncWrapAssertStmt(st, imp.rhs, restStmt);
+        if st.status != 0 { return st; };
+        thenStmts = [st.nid];
+        st = emitStatements(st, &thenStmts);
+        thenNode = st.nid;
+        elseStmts = [restStmt];
+        st = emitStatements(st, &elseStmts);
+        elseNode = st.nid;
+        return emit(st, AstNode::Statement { value: AstStatement::If { e: condE, a: thenNode, b: elseNode } });
+    };
+    st = asyncProofToExpr(st, p);
+    if st.status != 0 { return st; };
+    condE = st.nid;
+    thenStmts = [restStmt];
+    st = emitStatements(st, &thenStmts);
+    thenNode = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VBool { b: false } });
+    st = emitVal(st, st.nid);
+    st = emit(st, AstNode::Statement { value: AstStatement::Return { e: st.nid } });
+    elseStmts = [st.nid];
+    st = emitStatements(st, &elseStmts);
+    elseNode = st.nid;
+    return emit(st, AstNode::Statement { value: AstStatement::If { e: condE, a: thenNode, b: elseNode } });
+};
+
+fn asyncEmitRetEqTrue(st: St) -> St ~ {
+    st = bareRelValue(st, String::fromStr("Rel 0"));
+    if st.status != 0 { return st; };
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    eqHead = st.nid;
+    st = emitName(st, String::fromStr("return"));
+    st = emit(st, AstNode::Proof { value: AstProof::ATerm { n: st.nid } });
+    retP = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VBool { b: true } });
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    trueP = st.nid;
+    retEqArgs = [retP, trueP];
+    st = emitProofs(st, &retEqArgs);
+    return emit(st, AstNode::Proof { value: AstProof::FApp { f: eqHead, xs: st.nid } });
+};
+
+fn asyncNegateProof(st: St, p: Int) -> St ~ {
+    nd = nodeIn(&st.nodes, p);
+    if nd is AstNode::Proof && (nd as AstNode::Proof).value is AstProof::FApp {
+        fa = (nd as AstNode::Proof).value as AstProof::FApp;
+        fnd = nodeIn(&st.nodes, fa.f);
+        if fnd is AstNode::Proof && (fnd as AstNode::Proof).value is AstProof::CTerm {
+            bId = builtinOfValue(&st, ((fnd as AstNode::Proof).value as AstProof::CTerm).v);
+            if bId >= 0 {
+                bname = builtinKey(&st, bId);
+                negRel = String::new();
+                if bname.eqStr("Rel 0") { negRel = String::fromStr("Rel 1"); }
+                else if bname.eqStr("Rel 1") { negRel = String::fromStr("Rel 0"); }
+                else if bname.eqStr("Rel 2") { negRel = String::fromStr("Rel 5"); }
+                else if bname.eqStr("Rel 3") { negRel = String::fromStr("Rel 4"); }
+                else if bname.eqStr("Rel 4") { negRel = String::fromStr("Rel 3"); }
+                else if bname.eqStr("Rel 5") { negRel = String::fromStr("Rel 2"); }
+                else if bname.eqStr("Rel 6") { negRel = String::fromStr("Rel 7"); }
+                else if bname.eqStr("Rel 7") { negRel = String::fromStr("Rel 6"); };
+                if size(&negRel.bytes) > 0 {
+                    st = bareRelValue(st, negRel);
+                    if st.status != 0 { return st; };
+                    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+                    return emit(st, AstNode::Proof { value: AstProof::FApp { f: st.nid, xs: fa.xs } });
+                };
+            };
+        };
+    };
+    st = bareRelValue(st, String::fromStr("Rel 0"));
+    if st.status != 0 { return st; };
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    eqHead = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VBool { b: false } });
+    st = emit(st, AstNode::Proof { value: AstProof::CTerm { v: st.nid } });
+    fNode = st.nid;
+    negArgs = [p, fNode];
+    st = emitProofs(st, &negArgs);
+    return emit(st, AstNode::Proof { value: AstProof::FApp { f: eqHead, xs: st.nid } });
+};
+
+fn asyncPrependImpliesTail(st: St, clause: Int, tails: &List<Int>) -> St ~ {
+    nd = nodeIn(&st.nodes, clause);
+    if nd is AstNode::Proof && (nd as AstNode::Proof).value is AstProof::Implies {
+        imp = (nd as AstNode::Proof).value as AstProof::Implies;
+        st = asyncNegateProof(st, imp.lhs);
+        if st.status != 0 { return st; };
+        notA = st.nid;
+        out = [];
+        for tl in tails {
+            st = emit(st, AstNode::Proof { value: AstProof::Implies { lhs: notA, rhs: tl } });
+            out.push(st.nid);
+            if size(&out) > 64 { return typeError(st, String::fromStr("too many implication clauses in async fn postcondition")); };
+        };
+        st = asyncPrependImpliesTail(st, imp.rhs, tails);
+        if st.status != 0 { return st; };
+        rhsOuts = clone(st.outs);
+        for ro in &rhsOuts {
+            out.push(ro);
+            if size(&out) > 64 { return typeError(st, String::fromStr("too many implication clauses in async fn postcondition")); };
+        };
+        st.outs = out; return st;
+    };
+    out = [];
+    for tl in tails {
+        st = emit(st, AstNode::Proof { value: AstProof::Implies { lhs: clause, rhs: tl } });
+        out.push(st.nid);
+        if size(&out) > 64 { return typeError(st, String::fromStr("too many implication clauses in async fn postcondition")); };
+    };
+    st.outs = out; return st;
+};
+
+fn asyncReverseProofs(st: St, clauses: &List<Int>, idx: Int) -> St ~ {
+    if idx < 0 || idx >= size(clauses) {
+        st = asyncEmitRetEqTrue(st);
+        if st.status != 0 { return st; };
+        st.outs = [st.nid]; return st;
+    };
+    st = asyncReverseProofs(st, clauses, idx + 1);
+    if st.status != 0 { return st; };
+    tails = clone(st.outs);
+    return asyncPrependImpliesTail(st, get(clauses, idx), &tails);
+};
+
+fn emitAsyncSpecDefs(st: St, name: &String, fs: &FnSig, outsNode: Int, hasSpec: Bool, hasPost: Bool) -> St ~ {
+    if !hasSpec { st.outs = []; st.te = TE { node: 0 - 1, types: [] }; return st; };
+    emitted = [];
+    emittedTys = [];
+    specName = asyncSpecName(name);
+    futName = asyncFutureName(name);
+    futureProto = protocolName(&st, "Future");
+    sf = asyncSpecFields(&st, &fs.params, &fs.ptys);
+    st.ctors.insert(clone(specName), CtorInfo { owner: clone(specName), ownerTy: 0 - 1, names: clone(sf.names), types: clone(sf.types), pubFlags: asyncAllTrueFlags(size(&sf.types)), imported: false });
+
+    st = emitName(st, clone(specName));
+    specNameNode = st.nid;
+    noParams = [];
+    st = emitNames(st, &noParams);
+    psNode = st.nid;
+    st = emitPublicFields(st, &sf.names, &sf.types);
+    fsNode = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    emptyVs = st.nid;
+    st = emit(st, AstNode::Statement { value: AstStatement::StructDef { n: specNameNode, ps: psNode, fs: fsNode, vs: emptyVs } });
+    emitted.push(st.nid);
+    st = emit(st, AstNode::Statement { value: AstStatement::GhostDef { n: specNameNode } });
+    emitted.push(st.nid);
+
+    if !hasPost {
+        st.outs = emitted; st.te = TE { node: 0 - 1, types: emittedTys }; return st;
+    };
+
+    st = namedTy(st, clone(futName), []);
+    futTy = st.ty;
+    st = namedTy(st, clone(specName), []);
+    specTy = st.ty;
+    optName = asyncOptionTypeName(&st);
+    st = namedTy(st, clone(optName), [specTy]);
+    optSpecTy = st.ty;
+    st = addTy(st, Ty { kind: 10, name: String::new(), args: [futTy], n: 0, flag: false, sizes: [], types: [] });
+    futRefTy = st.ty;
+
+    specFnName = asyncImplFnName(&futName, &futureProto, String::fromStr("spec"));
+    specFs = FnSig { params: [String::fromStr("self")], ptys: [futRefTy], rty: optSpecTy, sizes: [], types: [], writes: [], froms: [] };
+    st = emitSignature(st, &specFs);
+    specSigNode = st.nid;
+    st = emitNames(st, &specFs.params);
+    specPsNode = st.nid;
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    noTermNode = st.nid;
+
+    st = emitFieldValue(st, String::new(), String::fromStr("spec"));
+    st = emitVal(st, st.nid);
+    specFieldHead = st.nid;
+    st = emitVar(st, String::fromStr("self"));
+    selfVarArgs = [st.nid];
+    st = emitCall(st, specFieldHead, &selfVarArgs);
+    selfSpecExpr = st.nid;
+    someCtorName = catSStr(clone(optName), "::Some");
+    noCtorTys = [];
+    someFields = [String::fromStr("value")];
+    st = emitCtorValue(st, someCtorName, &noCtorTys, &someFields);
+    st = emitVal(st, st.nid);
+    someHead = st.nid;
+    someArgs = [selfSpecExpr];
+    st = emitCall(st, someHead, &someArgs);
+    st = emit(st, AstNode::Statement { value: AstStatement::Return { e: st.nid } });
+    specBodyStmts = [st.nid];
+    st = emitStatements(st, &specBodyStmts);
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: specSigNode, term: noTermNode, stmts: st.nid } });
+    specBodyNode = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    specInsVs = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    specOutsVs = st.nid;
+    noProofs = [];
+    st = emitProofs(st, &noProofs);
+    specExp = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: specPsNode, ins: specInsVs, outs: specOutsVs, body: specBodyNode, exports: specExp } });
+    specValNode = st.nid;
+    st = emitName(st, clone(specFnName));
+    specFnNameNode = st.nid;
+    st = checkFunctionDef(st, true, clone(specFnName), specFnNameNode, specValNode);
+    if st.status != 0 { return st; };
+    emitted.push(st.nid);
+    for t in &st.te.types { emittedTys.push(t); };
+    st = emit(st, AstNode::Statement { value: AstStatement::GhostFnDef { n: specFnNameNode } });
+    emitted.push(st.nid);
+
+    // 1b. Trait check wrapper `Future for <fn>$Future::spec`
+    specCheckName = catSStr(catStrings(catSStr(clone(futureProto), " for "), clone(futName)), "::spec");
+    st = emitSignature(st, &specFs);
+    scSigNode = st.nid;
+    st = emitNames(st, &specFs.params);
+    scPsNode = st.nid;
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    scTermNode = st.nid;
+    st = emitVar(st, clone(specFnName));
+    scHead = st.nid;
+    st = emitVar(st, String::fromStr("self"));
+    scArgs = [st.nid];
+    st = emitCall(st, scHead, &scArgs);
+    st = emit(st, AstNode::Statement { value: AstStatement::Return { e: st.nid } });
+    scStmts = [st.nid];
+    st = emitStatements(st, &scStmts);
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: scSigNode, term: scTermNode, stmts: st.nid } });
+    scBody = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    scIns = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    scOuts = st.nid;
+    st = emitProofs(st, &noProofs);
+    scExp = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: scPsNode, ins: scIns, outs: scOuts, body: scBody, exports: scExp } });
+    scVal = st.nid;
+    st = emitName(st, clone(specCheckName));
+    scNameNode = st.nid;
+    st = checkFunctionDef(st, true, clone(specCheckName), scNameNode, scVal);
+    if st.status != 0 { return st; };
+    emitted.push(st.nid);
+    for t in &st.te.types { emittedTys.push(t); };
+    st = emit(st, AstNode::Statement { value: AstStatement::GhostFnDef { n: scNameNode } });
+    emitted.push(st.nid);
+
+    let refParams: List<String> = [];
+    ri = 0;
+    while ri < size(&fs.params) && ri < size(&fs.ptys) [{ affirm ri >= 0; }] shrinks size(fs.params) - ri {
+        if kindOf(&st, get(&fs.ptys, ri)) = 10 { refParams.push(clone(get(&fs.params, ri))); };
+        ri = ri + 1;
+    };
+    rewrittenPs = [];
+    for vid in listItems(&st.nodes, outsNode) {
+        vnd = nodeIn(&st.nodes, vid);
+        if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
+            rawP = ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p;
+            st = asyncRewriteProofForSpec(st, rawP, &fs.params, &refParams);
+            if st.status != 0 { return st; };
+            rewrittenPs.push(st.nid);
+        } else {
+            return typeError(st, String::fromStr("only affirm assertions are supported in async fn postconditions"));
+        };
+    };
+    if size(&rewrittenPs) = 0 {
+        st.outs = emitted; st.te = TE { node: 0 - 1, types: emittedTys }; return st;
+    };
+
+    holdsEnsList = [];
+    for rp in &rewrittenPs {
+        st = asyncEmitRetEqTrue(st);
+        if st.status != 0 { return st; };
+        retEqTrue1 = st.nid;
+        st = emit(st, AstNode::Proof { value: AstProof::Implies { lhs: retEqTrue1, rhs: rp } });
+        st = emit(st, AstNode::Validation { value: AstValidation::ProofAssert { p: st.nid } });
+        holdsEnsList.push(st.nid);
+    };
+    st = asyncReverseProofs(st, &rewrittenPs, 0);
+    if st.status != 0 { return st; };
+    revPs = clone(st.outs);
+    for revP in &revPs {
+        st = emit(st, AstNode::Validation { value: AstValidation::ProofAssert { p: revP } });
+        holdsEnsList.push(st.nid);
+    };
+    st = emitValidations(st, &holdsEnsList);
+    holdsOutsNode = st.nid;
+
+    st = asyncCheckAssertChain(st, &rewrittenPs, 0);
+    if st.status != 0 { return st; };
+    holdsStmts = [st.nid];
+    st = emitStatements(st, &holdsStmts);
+    holdsStmtsNode = st.nid;
+
+    st = addTy(st, Ty { kind: 10, name: String::new(), args: [specTy], n: 0, flag: false, sizes: [], types: [] });
+    specRefTy = st.ty;
+    st = addTy(st, Ty { kind: 2, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] });
+    boolTy = st.ty;
+    holdsFs = FnSig { params: [String::fromStr("self"), String::fromStr("$out")], ptys: [specRefTy, fs.rty], rty: boolTy, sizes: [], types: [], writes: [], froms: [] };
+    st = emitSignature(st, &holdsFs);
+    holdsSigNode = st.nid;
+    st = emitNames(st, &holdsFs.params);
+    holdsPsNode = st.nid;
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    holdsTermNode = st.nid;
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: holdsSigNode, term: holdsTermNode, stmts: holdsStmtsNode } });
+    holdsBodyNode = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    holdsInsVs = st.nid;
+    st = emitProofs(st, &noProofs);
+    holdsExp = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: holdsPsNode, ins: holdsInsVs, outs: holdsOutsNode, body: holdsBodyNode, exports: holdsExp } });
+    holdsValNode = st.nid;
+
+    specPredSpec = asyncSpecPredSpec(&st, fs.rty);
+    holdsName = asyncImplFnName(&specName, &specPredSpec, String::fromStr("holds"));
+    st = emitName(st, clone(holdsName));
+    holdsNameNode = st.nid;
+    st = checkFunctionDef(st, true, clone(holdsName), holdsNameNode, holdsValNode);
+    if st.status != 0 { return st; };
+    emitted.push(st.nid);
+    for t in &st.te.types { emittedTys.push(t); };
+    st = emit(st, AstNode::Statement { value: AstStatement::GhostFnDef { n: holdsNameNode } });
+    emitted.push(st.nid);
+
+    // 2b. Trait check wrapper `SpecPred<Out> for <fn>$Spec::holds`
+    holdsCheckName = catSStr(catStrings(catSStr(clone(specPredSpec), " for "), clone(specName)), "::holds");
+    st = emitSignature(st, &holdsFs);
+    hcSigNode = st.nid;
+    st = emitNames(st, &holdsFs.params);
+    hcPsNode = st.nid;
+    st = emit(st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    hcTermNode = st.nid;
+    st = emitVar(st, clone(holdsName));
+    hcHead = st.nid;
+    st = emitVar(st, String::fromStr("self"));
+    hcA0 = st.nid;
+    st = emitVar(st, String::fromStr("$out"));
+    hcA1 = st.nid;
+    hcArgs = [hcA0, hcA1];
+    st = emitCall(st, hcHead, &hcArgs);
+    st = emit(st, AstNode::Statement { value: AstStatement::Return { e: st.nid } });
+    hcStmts = [st.nid];
+    st = emitStatements(st, &hcStmts);
+    st = emit(st, AstNode::Body { value: AstBody::NativeFunct { sig: hcSigNode, term: hcTermNode, stmts: st.nid } });
+    hcBody = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    hcIns = st.nid;
+    st = emit(st, AstNode::Validations { value: AstValidations::End });
+    hcOuts = st.nid;
+    st = emitProofs(st, &noProofs);
+    hcExp = st.nid;
+    st = emit(st, AstNode::Value { value: AstValue::VFunct { ps: hcPsNode, ins: hcIns, outs: hcOuts, body: hcBody, exports: hcExp } });
+    hcVal = st.nid;
+    st = emitName(st, clone(holdsCheckName));
+    hcNameNode = st.nid;
+    st = checkFunctionDef(st, true, clone(holdsCheckName), hcNameNode, hcVal);
+    if st.status != 0 { return st; };
+    emitted.push(st.nid);
+    for t in &st.te.types { emittedTys.push(t); };
+    st = emit(st, AstNode::Statement { value: AstStatement::GhostFnDef { n: hcNameNode } });
+    emitted.push(st.nid);
+
+    st.outs = emitted; st.te = TE { node: 0 - 1, types: emittedTys }; return st;
+};
+
 fn asyncTraitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitFn, params: &List<String>, sigNode: Int) -> St ~ {
     fname = nameText(&st.nodes, tf.n);
     implFn = implFunctionName(owner, tname, &fname);
     futName = asyncFutureName(&implFn);
+    hasPostW = size(listItems(&st.nodes, tf.outs)) > 0;
     st = emitNames(st, params);
     paramsNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
-    termNode = st.nid;
     implementation = signatureOf(&st.nodes, sigNode);
     implParamTypes = codecTypesAt(&st.nodes, implementation.ts);
     let refFroms: List<String> = [];
@@ -5834,21 +6417,58 @@ fn asyncTraitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitF
         argNodes.push(argNode);
         ai = ai + 1;
     };
+    st = emitVar(st, clone(implFn));
+    functNode = st.nid;
+    st = emitCall(st, functNode, &argNodes);
+    callExpr = st.nid;
+    noWrites = [];
+    st = emitNames(st, &noWrites);
+    writesNode = st.nid;
+    if hasPostW {
+        dEm9 = emitIn(&mut st, AstNode::Termination { value: AstTermination::MayDiverge });
+        ndEm9 = AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        termNode = st.nid;
+        noFroms = [];
+        st = emitNames(st, &noFroms);
+        fromsNode = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ws: writesNode, fs: fromsNode, ..implementation } });
+        wrapperSig = st.nid;
+        futureProtoW = protocolName(&st, "Future");
+        fpLenW = size(&futureProtoW.bytes);
+        fpPrefixW = if fpLenW >= 6 { futureProtoW.slice(0, fpLenW - 6) } else { String::new() };
+        blockOnName = catSStr(fpPrefixW, "blockOn");
+        st = emitVar(st, blockOnName);
+        boHead = st.nid;
+        boArgs = [callExpr];
+        st = emitCall(st, boHead, &boArgs);
+        ndEm9 = AstNode::Statement { value: AstStatement::Return { e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        bodyStmts = [st.nid];
+        st = emitStatements(st, &bodyStmts);
+        ndEm9 = AstNode::Body { value: AstBody::NativeFunct { sig: wrapperSig, term: termNode, stmts: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        bodyNode = st.nid;
+        noProofs = [];
+        st = emitProofs(st, &noProofs);
+        ndEm9 = AstNode::Value { value: AstValue::VFunct { ps: paramsNode, ins: tf.ins, outs: tf.outs, body: bodyNode, exports: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+        valueNode = st.nid;
+        wrapperName = catStrings(catSStr(catStrings(catSStr(clone(tname), " for "), clone(owner)), "::"), fname);
+        st = emitName(st, clone(wrapperName));
+        st.defState.traitWrappers.insert(clone(wrapperName));
+        st.defState.fnOwnerName.insert(clone(wrapperName), clone(owner));
+        st.defState.fnTraitName.insert(clone(wrapperName), clone(tname));
+        st.defState.fnTargetName.insert(clone(wrapperName), implFn);
+        st.n = st.nid; st.nid = valueNode; return st;
+    };
+    dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    termNode = st.nid;
     st = namedTy(st, futName, []);
     futTy = st.ty;
     st = emitType(st, futTy);
     futTyNode = st.nid;
     st = emitNames(st, &refFroms);
     fromsNode = st.nid;
-    noWrites = [];
-    st = emitNames(st, &noWrites);
-    writesNode = st.nid;
     dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ret: futTyNode, ws: writesNode, fs: fromsNode, ..implementation } });
     wrapperSig = st.nid;
-    st = emitVar(st, clone(implFn));
-    functNode = st.nid;
-    st = emitCall(st, functNode, &argNodes);
-    ndEm9 = AstNode::Statement { value: AstStatement::Return { e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    ndEm9 = AstNode::Statement { value: AstStatement::Return { e: callExpr } }; dEm9 = emitIn(&mut st, ndEm9);
     bodyStmts = [st.nid];
     st = emitStatements(st, &bodyStmts);
     ndEm9 = AstNode::Body { value: AstBody::NativeFunct { sig: wrapperSig, term: termNode, stmts: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
@@ -5865,7 +6485,7 @@ fn asyncTraitCheckWrapper(st: St, tname: &String, owner: &String, tf: &AstTraitF
     st.defState.fnOwnerName.insert(clone(wrapperName), clone(owner));
     st.defState.fnTraitName.insert(clone(wrapperName), clone(tname));
     st.defState.fnTargetName.insert(clone(wrapperName), implFn);
-    return St { n: st.nid, nid: valueNode, ..st };
+    st.n = st.nid; st.nid = valueNode; return st;
 };
 
 // function (traitCheckWrapper). st.nid is the VFunct value, st.n its name record.
@@ -6220,6 +6840,11 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
         };
     };
     traitParams = HashMap::lookup(&st.traitParams, tname, []);
+    // Publish explicit associated types before evaluating defaults so defaults referencing `Self::<OtherAssoc>` normalize cleanly.
+    if size(&definedAssocs) > 0 {
+        st.implAssocTypes.insert((clone(traitSpec), clone(typeName)), clone(definedAssocs));
+        st.hasProjections = true;
+    };
     for ta in &reqAssocs {
         if indexIn(&definedNames, &ta.name) < 0 {
             if !ta.hasDefault {
@@ -7714,7 +8339,11 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
     for s0 in functions {
         st0 = stmtOf(st, s0);
         if st0 is AstStatement::GhostFnDef {
-            st.ghostFns.insert(nameText(&st.nodes, (st0 as AstStatement::GhostFnDef).n));
+            gn0 = nameText(&st.nodes, (st0 as AstStatement::GhostFnDef).n);
+            st.ghostFns.insert(clone(gn0));
+            if size(tname.bytes) > 0 {
+                st.ghostFns.insert(implFunctionName(typeName, tname, &gn0));
+            };
         };
     };
     checked = [];
@@ -7785,7 +8414,11 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                         v = 0 - 1;
                         bounded = true;
                     } else {
-                        st = preRegisterAsyncFn(st, clone(name), &fs, isMayDiverge(&st, native.term));
+                        hasInsM = size(listItems(&st.nodes, native.ins)) > 0;
+                        hasPostM = size(listItems(&st.nodes, native.outs)) > 0;
+                        hasSpecM = hasInsM || hasPostM;
+                        spPredM = if hasPostM { asyncSpecPredSpec(&st, fs.rty) } else { String::new() };
+                        st = preRegisterAsyncFnWith(st, clone(name), &fs, isMayDiverge(&st, native.term), hasSpecM, hasPostM, spPredM);
                         if st.status != 0 { return st; };
                         asyncStructM = st.nid;
                     };
@@ -7793,8 +8426,19 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                 if v >= 0 {
                     st = checkFunctionWith(st, true, clone(name), a.n, v, clone(fs), rewritten);
                     if st.status != 0 { return st; };
+                    fnOutNodeM = st.nid;
+                    fnOutTysM = clone(st.te.types);
+                    fnSigOutM = st.sigNode;
                     if isAsyncM && asyncStructM >= 0 { checked.push(asyncStructM); };
-                    defined.push(Defined { name: part, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: native.term, sigNode: st.sigNode });
+                    defined.push(Defined { name: part, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: native.term, sigNode: fnSigOutM });
+                    if isAsyncM && (size(listItems(&st.nodes, native.ins)) > 0 || size(listItems(&st.nodes, native.outs)) > 0) {
+                        hasPostM2 = size(listItems(&st.nodes, native.outs)) > 0;
+                        st = emitAsyncSpecDefs(st, &name, &fs, native.outs, true, hasPostM2);
+                        if st.status != 0 { return st; };
+                        for soM in &st.outs { checked.push(soM); };
+                        for stM in &st.te.types { types.push(stM); };
+                    };
+                    st.nid = fnOutNodeM; st.te = TE { node: 0 - 1, types: fnOutTysM };
                 };
             };
         };
@@ -7835,13 +8479,21 @@ fn implCheckFunctions(st: St, tname: &String, typeName: &String, required: &List
                 wrapperName = nameText(&st.nodes, wrapperNameNode);
                 if tf.isGhost { st.ghostFns.insert(clone(wrapperName)); };
                 implFull = implFunctionName(typeName, tname, &fname);
+                wVal = nativeFn(&st.nodes, valueNode);
+                st = fnSigOf(st, wVal.ps, wVal.sig);
+                wfs = clone(st.fnSig);
                 if HashMap::contains(&st.templates, &implFull) {
                     implTm = HashMap::lookup(&st.templates, &implFull, emptyTemplate());
-                    wVal = nativeFn(&st.nodes, valueNode);
-                    st = fnSigOf(st, wVal.ps, wVal.sig);
-                    wfs = clone(st.fnSig);
                     wtm = templateOf(st, valueNode, &implTm.bounds, implTm.boundsNode, &wfs, 0 - 1);
                     wtm = Template { projEqs: clone(implTm.projEqs), whereNode: implTm.whereNode, ..wtm };
+                    if size(wtm.from) > 0 { st = putRefResult(st, clone(wrapperName), clone(wtm.params), clone(wtm.from)); };
+                    st.templates.insert(clone(wrapperName), wtm);
+                    st.defQueue.push(wrapperName);
+                } else if size(&wfs.types) > 0 {
+                    st = emit(st, AstNode::Bounds { value: AstBounds::End });
+                    emptyBsW = st.nid;
+                    let noBsW: List<BoundInfo> = [];
+                    wtm = templateOf(st, valueNode, &noBsW, emptyBsW, &wfs, 0 - 1);
                     if size(wtm.from) > 0 { st = putRefResult(st, clone(wrapperName), clone(wtm.params), clone(wtm.from)); };
                     st.templates.insert(clone(wrapperName), wtm);
                     st.defQueue.push(wrapperName);
@@ -7855,9 +8507,13 @@ fn implCheckFunctions(st: St, tname: &String, typeName: &String, required: &List
                     };
                     for t in &st.te.types { types.push(t); };
                 };
-            } else if size(listItems(&st.nodes, tf.ins)) > 0 {
+            } else if size(listItems(&st.nodes, tf.ins)) > 0 || size(listItems(&st.nodes, tf.outs)) > 0 {
                 implFullA = implFunctionName(typeName, tname, &fname);
-                if !HashMap::contains(&st.templates, &implFullA) {
+                if HashMap::contains(&st.templates, &implFullA) {
+                    if size(listItems(&st.nodes, tf.outs)) > 0 {
+                        return typeError(st, String::fromStr("postcondition contracts on generic async fn trait methods are not yet supported"));
+                    };
+                } else {
                     paramsA = wrapperParams(st, &tf, &d);
                     st = asyncTraitCheckWrapper(st, tname, typeName, &tf, &paramsA, d.sigNode);
                     valueNodeA = st.nid;
@@ -8320,6 +8976,9 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
     for f in &required {
         tf = traitFnOf(st, f);
         fname = nameText(&st.nodes, tf.n);
+        if traitMethodIsAsync(&st, tname, &fname) && size(listItems(&st.nodes, tf.outs)) > 0 {
+            return typeError(st, String::fromStr("postcondition contracts on bounded async fn trait impls are not yet supported"));
+        };
         at = indexIn(&names, &fname);
         if at < 0 || at >= size(parts.defined) {
             if tf.hasDefault {

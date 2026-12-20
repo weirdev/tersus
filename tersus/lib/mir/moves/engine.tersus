@@ -7,7 +7,7 @@ import data::meta::meta { LocalKind, FnKind, mirModelAttr };
 import mir::full::full { FullBlock };
 import mir::full::tokens { isPackParamAt, textAt, wordIs, numberAt, integerAt, sliceTokens, operandEnd };
 import mir::encode::wire { FnInfo, fnTableIndex };
-import mir::encode::types { baseNameOf, referenceType, isMutRef, listHasString };
+import mir::encode::types { baseNameOf, referenceType, isMutRef, typeKey, listHasString };
 import mir::encode::analysis {
     RefStepVal, ParsedRefSteps, parseRefSteps, operandLocalAt, operandLocalTok,
     blockTermLine, termSuccessors, ParsedCall, parseCallTerm, rvalueOperands,
@@ -19,9 +19,10 @@ import mir::moves::base {
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache,
-    isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee,
+    isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldReference, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, singleAddrDerefInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee,
+    mayContainLinearGo, isNonLinearGhostType, isNonLinearGhostCopyGo,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
-    cachedMayHoldRef, cachedHoldsDrop, cachedHasLinearParts, cachedLinearPartsIndex, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
+    cachedMayHoldRef, cachedMayHoldUpdate, cachedHoldsDrop, cachedHasLinearParts, cachedLinearPartsIndex, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
     localTypeOf, placeTypeOf, projectedPlaceType
 };
 import mir::moves::domain {
@@ -462,7 +463,7 @@ fn sharedTransfer(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnC
     if tag.eqStr("clone") {
         if size(&ops) > 0 {
             ol = operandLocalTok(get(&ops, 0));
-            if (ol is Option::Some) && mayHoldUpdate(mp, localTypeOf(fnInfo, (ol as Option::Some).value)) {
+            if (ol is Option::Some) && HashSet::contains(&cx.mayHoldUpdateLocals, &(ol as Option::Some).value) {
                 return carriesOps(mp, cache, fnInfo, cx, st, moved, &ops);
             };
         };
@@ -1512,7 +1513,7 @@ fn assignListLoans(
     };
     if op.eqStr("swapRef") {
         sr = operandLocalAt(line, rvPos + 3);
-        if sr is Option::Some && isCoroutinePollState(mp, fnInfo, ty) {
+        if sr is Option::Some && isCoroutinePollState(mp, cache, fnInfo, ty) {
             srId = (sr as Option::Some).value;
             swapTargets = assignRefTargets(fnInfo, st1, srId, []);
             if isCoroutineSelfStateTargets(fnInfo, &swapTargets, ty)
@@ -1541,12 +1542,12 @@ fn isFieldStep<'a>(s: &Step, owner: &String, field: &Str<'a>) -> Bool ~ {
 
 // Compiler-generated coroutine `$State` enum inside its own `<prefix>$Future::poll`
 // holding only read-only `&T` loans derived from `self`'s outer `&T` parameters.
-fn isCoroutinePollState(mp: &MoveProgram, fnInfo: &FnInfo, ty: &List<Token>) -> Bool ~ {
+fn isCoroutinePollState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, ty: &List<Token>) -> Bool ~ {
     if size(ty) < 2 || !wordIs(ty, 0, "named") { return false; };
     stateName = &(*(&get(ty, 1))).text;
     nLen = size(&(*stateName).bytes);
     if nLen <= 6 || !(*stateName).endsWith("$State") { return false; };
-    if mayHoldUpdate(mp, ty) { return false; };
+    if cachedMayHoldUpdate(mp, cache, ty) { return false; };
     futName = (*stateName).slice(0, nLen - 6).concatStr("$Future");
     if size(&fnInfo.params) = 0 { return false; };
     selfP = get(&fnInfo.params, 0);
@@ -2233,7 +2234,7 @@ fn assignTailErrors(
     if !modelled && cachedMayHoldRef(mp, cache, ty) {
         outErrs.push(unmodelledLoan(fnInfo, pos, d));
     };
-    if tag.eqStr("listop") && (textAt(line, rvPos + 1).eqStr("addrGet") || textAt(line, rvPos + 1).eqStr("addrGetRef") || textAt(line, rvPos + 1).eqStr("addrGetAt")) && mayHoldUpdate(mp, ty) {
+    if tag.eqStr("listop") && (textAt(line, rvPos + 1).eqStr("addrGet") || textAt(line, rvPos + 1).eqStr("addrGetRef") || textAt(line, rvPos + 1).eqStr("addrGetAt")) && HashSet::contains(&cx.mayHoldUpdateLocals, &d) {
         outErrs.push(message(fnInfo, pos, String::fromStr("Addr::get cannot read a slot that may hold an update reference yet: take the slot instead")));
     };
     if tag.eqStr("listop") && textAt(line, rvPos + 1).eqStr("newArray") && !isCopyType(&cx.copies, mp, ty) {
@@ -2318,6 +2319,13 @@ fn assignStmt(
         };
     };
 
+    ghostSnap = false;
+    if tag.eqStr("makedata") || tag.eqStr("readfield") || tag.eqStr("use") {
+        if HashSet::contains(&cx.nonLinearGhostLocals, &d) {
+            ghostSnap = true;
+        };
+    };
+
     rawAcc = rvalueAccesses(line, rvPos);
     used = [];
     if !packSize && !(tag.eqStr("asvariant") && cx.fusedCasts.contains(&d)) {
@@ -2325,8 +2333,18 @@ fn assignStmt(
             for a in &rawAcc { used.push(AccessItem { local: a.local, steps: clone(a.steps), consume: false }); };
         } else if tuplePart {
             for a in &rawAcc { used.push(AccessItem { local: a.local, steps: clone(a.steps), consume: true }); };
+        } else if ghostSnap {
+            for ai in 0..size(&rawAcc) {
+                a = get(&rawAcc, ai);
+                aCons = a.consume && HashSet::contains(&cx.ghostSnapUnsafeLocals, &a.local);
+                used.push(AccessItem { local: a.local, steps: clone(a.steps), consume: aCons });
+            };
         } else {
-            used = rawAcc;
+            for ai in 0..size(&rawAcc) {
+                a = get(&rawAcc, ai);
+                aCons = a.consume && !HashSet::contains(&cx.nonLinearGhostLocals, &a.local);
+                used.push(AccessItem { local: a.local, steps: clone(a.steps), consume: aCons });
+            };
         };
     };
 
@@ -2494,7 +2512,7 @@ fn assignStmt(
                 };
             };
             if collectErrs {
-                coroStateSwap = isCoroutinePollState(mp, fnInfo, &ty)
+                coroStateSwap = isCoroutinePollState(mp, cache, fnInfo, &ty)
                     && isCoroutineSelfStateTargets(fnInfo, &swapTargets, &ty)
                     && swapReplacementOnlyIncoming(&st1, line, rvPos);
                 if cachedRefContents(mp, cache, &ty) && !coroStateSwap {
@@ -2773,7 +2791,7 @@ fn updatePlaceErrors(
                 else {
                     pv = (pt as Option::Some).value;
                     coroSwapOk = isSwap
-                        && isCoroutinePollState(mp, fnInfo, &pv)
+                        && isCoroutinePollState(mp, cache, fnInfo, &pv)
                         && isCoroutineSelfStateTargets(fnInfo, targets, &pv)
                         && swapReplacementOnlyIncoming(st1, line, rvPos);
                     if cachedMayHoldRef(mp, cache, &pv) && !coroSwapOk { anyHolds = true; };
@@ -2789,7 +2807,7 @@ fn updatePlaceErrors(
         if sIdx >= 0 {
             srcTy = &(*fnInfo.locals.valueRefAt(sIdx)).ty;
             if cachedMayHoldRef(mp, cache, srcTy) {
-                coroStateWrite = isCoroutinePollState(mp, fnInfo, srcTy)
+                coroStateWrite = isCoroutinePollState(mp, cache, fnInfo, srcTy)
                     && isCoroutineSelfStateTargets(fnInfo, targets, srcTy)
                     && loansOnlyIncoming(st1, srcId);
                 if !coroStateWrite {
@@ -3456,7 +3474,7 @@ fn checkCallTerminator(
         || modelTag.eqStr("seqGet") || modelTag.eqStr("seqGetRef") || modelTag.eqStr("seqFirst")
         || modelTag.eqStr("seqFirstRef") || modelTag.eqStr("seqLast") || modelTag.eqStr("seqLastRef")
         || modelTag.eqStr("seqPop");
-    boundary = if noBoundaryModel { [] } else { boundaryHolders(mp, fnInfo, &st, &callName, &call.args, &lent, &updFlags) };
+    boundary = if noBoundaryModel { [] } else { boundaryHolders(mp, cache, fnInfo, cx, &st, &callName, &call.args, &lent, &updFlags) };
     let boundaryKeep: List<Bool> = [];
     for bi in 0..size(&boundary) {
         bh = &get(boundary, bi);
@@ -3505,7 +3523,7 @@ fn checkCallTerminator(
             };
         };
         returnedFieldsF = stPrimeF;
-        if storingCallee(mp, &callName) {
+        if storingCallee(mp, cache, &callName) {
             returnedFieldsF = returnedArgumentLoans(mp, cache, fnInfo, &returnedFieldsF, &call.calleeOp, &call.args, &lent, &updFlags);
         };
         finalStF = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFieldsF, call.dest, &resultTypeF, &declaredF, &sourcesF, &boundary, &boundaryKeep);
@@ -3585,7 +3603,7 @@ fn checkCallTerminator(
         };
     };
     returnedFields = stPrime;
-    if storingCallee(mp, &callName) {
+    if storingCallee(mp, cache, &callName) {
         returnedFields = returnedArgumentLoans(mp, cache, fnInfo, &returnedFields, &call.calleeOp, &call.args, &lent, &updFlags);
     };
     finalSt = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFields, call.dest, &resultType, &declared, &sources, &boundary, &boundaryKeep);
@@ -5217,9 +5235,64 @@ fn checkFunction(
     if hasDropSelf { lent.insert(dropSelf); };
 
     liveMap = localLiveness(&fnInfo.blocks);
+    let nonCopyLocals: HashSet<Int> = HashSet::new();
+    let nonLinearGhostLocals: HashSet<Int> = HashSet::new();
+    let ghostSnapUnsafeLocals: HashSet<Int> = HashSet::new();
+    let mayHoldUpdateLocals: HashSet<Int> = HashSet::new();
+    let mayHoldRefLocals: HashSet<Int> = HashSet::new();
+    for li in 0..size(&fnInfo.localIds) {
+        lid = get(&fnInfo.localIds, li);
+        lIdx = fnInfo.locals.lookupIndex(&lid);
+        if lIdx >= 0 {
+            lInfo = fnInfo.locals.valueRefAt(lIdx);
+            k = typeKey(&(*lInfo).ty);
+            fIdx = cache.flags.lookupIndex(&k);
+            if fIdx >= 0 {
+                fb = *cache.flags.valueRefAt(fIdx);
+                if intrinsic::bitAnd(fb, 1) != 0 { mayHoldRefLocals.insert(lid); };
+                if intrinsic::bitAnd(fb, 512) != 0 { mayHoldUpdateLocals.insert(lid); };
+                if intrinsic::bitAnd(fb, 1024) != 0 { ghostSnapUnsafeLocals.insert(lid); };
+                if intrinsic::bitAnd(fb, 256) != 0 {
+                    nonLinearGhostLocals.insert(lid);
+                } else if baseCopies {
+                    if intrinsic::bitAnd(fb, 4) = 0 { nonCopyLocals.insert(lid); };
+                } else {
+                    isCp = if wordIs(&(*lInfo).ty, 0, "named") {
+                        isCopyType(copies, mp, &(*lInfo).ty) || isNonLinearGhostCopyGo(copies, mp, linearTypes, &(*lInfo).ty, 0)
+                    } else {
+                        isCopyType(copies, mp, &(*lInfo).ty)
+                    };
+                    if !isCp { nonCopyLocals.insert(lid); };
+                };
+            } else {
+                isMhr = mayHoldReference(mp, &(*lInfo).ty);
+                if isMhr { mayHoldRefLocals.insert(lid); };
+                isMhu = if isMhr { mayHoldUpdate(mp, &(*lInfo).ty) } else { false };
+                if isMhu { mayHoldUpdateLocals.insert(lid); };
+                isGsu = isMhu || mayContainLinearGo(mp, linearTypes, &(*lInfo).ty, 0);
+                if isGsu { ghostSnapUnsafeLocals.insert(lid); };
+                isNlg = isNonLinearGhostType(mp, linearTypes, &(*lInfo).ty);
+                if isNlg {
+                    nonLinearGhostLocals.insert(lid);
+                } else {
+                    isCp = if wordIs(&(*lInfo).ty, 0, "named") {
+                        isCopyType(copies, mp, &(*lInfo).ty) || isNonLinearGhostCopyGo(copies, mp, linearTypes, &(*lInfo).ty, 0)
+                    } else {
+                        isCopyType(copies, mp, &(*lInfo).ty)
+                    };
+                    if !isCp { nonCopyLocals.insert(lid); };
+                };
+            };
+        };
+    };
     cx = FnCx {
         copies: clone(copies),
         baseCopies: baseCopies,
+        nonCopyLocals: nonCopyLocals,
+        nonLinearGhostLocals: nonLinearGhostLocals,
+        ghostSnapUnsafeLocals: ghostSnapUnsafeLocals,
+        mayHoldUpdateLocals: mayHoldUpdateLocals,
+        mayHoldRefLocals: mayHoldRefLocals,
         linearTypes: clone(linearTypes),
         drops: clone(drops),
         lent: lent,
