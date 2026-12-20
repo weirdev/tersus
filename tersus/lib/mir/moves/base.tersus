@@ -10,12 +10,12 @@ import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::instances::complete { instantiateFields, instantiateFieldsWithLifetimes };
 import mir::copies::keys { copyFind };
 import mir::encode::wire {
-    StorageInfo, FnInfo, FnTable, LocalInfo, buildFnTable, fnTableIndex, parseNameList, protocolStorageOf
+    StorageInfo, FnInfo, FnTable, LocalInfo, buildFnTable, fnTableIndex, parseFnInfo, parseNameList, protocolStorageOf
 };
 import mir::encode::types {
     TypeTable, TypeDeclInfo, FieldSpec, VariantSpec,
     buildTypeTable, parseFieldList, baseNameOf, referenceType, isMutRef,
-    typeKey, listHasString, scalarType, listElement, boxContent
+    typeKey, listHasString, scalarType, listElement, boxContent, pushDeclFieldsByKey
 };
 
 enum Step {
@@ -430,7 +430,8 @@ struct MoveProgram {
     pub ownership: List<OwnershipRow>,
     pub dropOwnerByFn: HashMap<String, String>,
     pub derefTypes: HashSet<String>,
-    pub cloned: HashSet<String>
+    pub cloned: HashSet<String>,
+    pub instTypeArgs: HashMap<String, List<List<Token>>>
 };
 fn parseBoundedInfo(rec: &FullRecord) -> BoundedInfo ~ {
     ts = &rec.tokens;
@@ -500,6 +501,19 @@ fn buildCloneBases(
         };
     };
     return out;
+};
+fn collectNamedArgsFromTokens(out: &mut HashMap<String, List<List<Token>>>, ts: &List<Token>) -> Int ~ {
+    n = size(ts);
+    for i in 0..n {
+        if wordIs(ts, i, "named") && i + 2 < n && numberAt(ts, i + 2) > 0 {
+            inst = instanceNameAt(ts, i);
+            if !(*out).contains(&inst) {
+                targs = namedTypeArgTokensAt(ts, i);
+                if size(&targs) > 0 { (*out).insert(inst, targs); };
+            };
+        };
+    };
+    return 0;
 };
 fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
     storage = protocolStorageOf(program);
@@ -593,13 +607,33 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         };
         if d.kind = DefKind::Fn && d.canonicalName.endsWith("::localCloseInternal") {
             nCn = size(&d.canonicalName.bytes);
-            if nCn > 20 {
-                own = d.canonicalName.sub(0, nCn - 20);
-                tid = hashMapLookupStr(&typeDefIds, &own, 0 - 1);
-                if tid >= 0 && isLocalCellDef(&program.defs, tid) {
-                    localCloseFns.insert(clone(d.canonicalName));
-                };
+            if nCn > 20 && d.owner >= 0 && isLocalCellDef(&program.defs, d.owner) {
+                localCloseFns.insert(clone(d.canonicalName));
             };
+        };
+    };
+    let instTypeArgs: HashMap<String, List<List<Token>>> = HashMap::new();
+    for fi in 0..size(&fns.items) {
+        fnInfo = &get(fns.items, fi);
+        fLocs = &(*fnInfo).locals;
+        for lid in &(*fnInfo).localIds {
+            pLoc = fLocs.lookupIndex(lid);
+            if pLoc >= 0 {
+                dLa = collectNamedArgsFromTokens(&mut instTypeArgs, &(*fLocs.valueRefAt(pLoc)).ty);
+            };
+        };
+    };
+    entryInfo = parseFnInfo(&program.entry);
+    for lid in &entryInfo.localIds {
+        pLoc = entryInfo.locals.lookupIndex(lid);
+        if pLoc >= 0 {
+            dEa = collectNamedArgsFromTokens(&mut instTypeArgs, &(*entryInfo.locals.valueRefAt(pLoc)).ty);
+        };
+    };
+    for fk in fieldTypes.keys() {
+        fIdx = fieldTypes.lookupIndex(&fk);
+        if fIdx >= 0 {
+            dFa = collectNamedArgsFromTokens(&mut instTypeArgs, fieldTypes.valueRefAt(fIdx));
         };
     };
     return MoveProgram {
@@ -622,7 +656,8 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         ownership: ownership,
         dropOwnerByFn: dropOwnerByFn,
         derefTypes: derefTypes,
-        cloned: cloned
+        cloned: cloned,
+        instTypeArgs: instTypeArgs
     };
 };
 fn ownerOf(mp: &MoveProgram, v: &String) -> String ~ {
@@ -1394,47 +1429,103 @@ fn mayHoldLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
                 if size(&own.bytes) > 0 {
                     ownBase = baseNameOf(&own);
                     if isLocalCellType(mp, &ownBase, &own) { return true; };
+                    ownArgs = ownerTypeArgs(mp, &own);
+                    dVa = pushTokenLists(&mut queue, &ownArgs);
                 };
-                if !HashSet::contains(&seen, &v) {
-                    seen.insert(clone(v));
-                    if size(&own.bytes) > 0 && mp.table.decls.contains(&own) {
-                        d = mp.table.decls.lookupRef(&own);
-                        if !(*d).isStruct {
-                            vs = clone((*d).enumVariants);
-                            for vr in &vs {
-                                if vr.name = v {
-                                    for f in &vr.fields { queue.push(clone(f.ty)); };
-                                };
-                            };
-                        };
-                    };
-                };
+                queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
             } else if wordIs(&ty, 0, "named") {
                 base = textAt(&ty, 1);
                 inst = instanceNameAt(&ty, 0);
                 if isLocalCellType(mp, &base, &inst) { return true; };
-                if !HashSet::contains(&seen, &inst) {
-                    seen.insert(clone(inst));
-                    ld = loanDeclaration(mp, &ty, &inst);
-                    if ld.found {
-                        for ft in &ld.fields { queue.push(clone(ft)); };
-                    } else if mp.table.decls.contains(&inst) {
-                        d = mp.table.decls.lookupRef(&inst);
-                        if (*d).isStruct {
-                            fs = clone((*d).structFields);
-                            for f in &fs { queue.push(clone(f.ty)); };
-                        } else {
-                            vs = clone((*d).enumVariants);
-                            for v in &vs {
-                                for f in &v.fields { queue.push(clone(f.ty)); };
-                            };
-                        };
-                    };
-                };
+                targs = namedTypeArgTokens(&ty);
+                dTa = pushTokenLists(&mut queue, &targs);
+                queue = pushNamedFields(mp, &ty, &inst, &mut seen, queue);
             };
         };
     };
     return false;
+};
+
+fn namedTypeArgTokensAt(ty: &List<Token>, at: Int) -> List<List<Token>> ~ {
+    let out: List<List<Token>> = [];
+    if at < 0 || !wordIs(ty, at, "named") || at + 2 >= size(ty) { return out; };
+    n = numberAt(ty, at + 2);
+    if n <= 0 { return out; };
+    p = at + 3;
+    for i in 0..n {
+        if p >= 0 && p < size(ty) {
+            if wordIs(ty, p, "type") {
+                end = typeEnd(ty, p + 1);
+                if end > p + 1 { out.push(sliceTokens(ty, p + 1, end)); };
+                p = end;
+            } else {
+                p = argEnd(ty, p);
+            };
+        };
+    };
+    return out;
+};
+
+fn namedTypeArgTokens(ty: &List<Token>) -> List<List<Token>> ~ {
+    return namedTypeArgTokensAt(ty, 0);
+};
+
+fn ownerTypeArgs(mp: &MoveProgram, own: &String) -> List<List<Token>> ~ {
+    pIdx = mp.instTypeArgs.lookupIndex(own);
+    if pIdx >= 0 { return clone(*mp.instTypeArgs.valueRefAt(pIdx)); };
+    return [];
+};
+
+fn anyTypeArgHoldsLocalCell(mp: &MoveProgram, targs: &List<List<Token>>) -> Bool ~ {
+    for ta in targs {
+        if mayHoldLocalCell(mp, ta) { return true; };
+    };
+    return false;
+};
+
+fn pushTokenLists(dst: &mut List<List<Token>>, src: &List<List<Token>>) -> Int ~ {
+    for t in src { (*dst).push(clone(t)); };
+    return 0;
+};
+
+fn pushNamedFields(mp: &MoveProgram, ty: &List<Token>, inst: &String, seen: &mut HashSet<String>, queueIn: List<List<Token>>) -> List<List<Token>> ~ {
+    queue = queueIn;
+    if !HashSet::contains(seen, inst) {
+        (*seen).insert(clone(inst));
+        ld = loanDeclaration(mp, ty, inst);
+        if ld.found {
+            for ft in &ld.fields { queue.push(clone(ft)); };
+        } else {
+            queue = pushDeclFieldsByKey(queue, &mp.table.decls, inst);
+        };
+    };
+    return queue;
+};
+
+fn pushVariantFieldsFromDecl(queueIn: List<List<Token>>, d: &TypeDeclInfo, v: &String) -> List<List<Token>> ~ {
+    queue = queueIn;
+    if !d.isStruct {
+        for vr in &d.enumVariants {
+            if vr.name = *v {
+                for f in &vr.fields { queue.push(clone(f.ty)); };
+            };
+        };
+    };
+    return queue;
+};
+
+fn pushVariantFields(mp: &MoveProgram, own: &String, v: &String, seen: &mut HashSet<String>, queueIn: List<List<Token>>) -> List<List<Token>> ~ {
+    queue = queueIn;
+    if !HashSet::contains(seen, v) {
+        (*seen).insert(clone(v));
+        if size(&own.bytes) > 0 {
+            pIdx = mp.table.decls.lookupIndex(own);
+            if pIdx >= 0 {
+                queue = pushVariantFieldsFromDecl(queue, mp.table.decls.valueRefAt(pIdx), v);
+            };
+        };
+    };
+    return queue;
 };
 
 fn isSharesInnerDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
@@ -1475,9 +1566,11 @@ fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
             if wordIs(&ty, 0, "ref") || wordIs(&ty, 0, "mutref") || wordIs(&ty, 0, "sref") {
                 inner = sliceTokens(&ty, 1, size(&ty));
                 if mayHoldLocalCell(mp, &inner) { return true; };
+                queue.push(inner);
             } else if wordIs(&ty, 0, "lref") {
                 inner = sliceTokens(&ty, 2, size(&ty));
                 if mayHoldLocalCell(mp, &inner) { return true; };
+                queue.push(inner);
             } else if wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
                 queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
             } else if wordIs(&ty, 0, "tuple") {
@@ -1489,47 +1582,21 @@ fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
                 own = ownerOf(mp, &v);
                 if size(&own.bytes) > 0 {
                     ownBase = baseNameOf(&own);
-                    if isSharesInnerName(mp, &ownBase, &own) && mayHoldLocalCell(mp, &ty) {
+                    ownArgs = ownerTypeArgs(mp, &own);
+                    if isSharesInnerName(mp, &ownBase, &own) && (mayHoldLocalCell(mp, &ty) || anyTypeArgHoldsLocalCell(mp, &ownArgs)) {
                         return true;
                     };
+                    dVa = pushTokenLists(&mut queue, &ownArgs);
                 };
-                if !HashSet::contains(&seen, &v) {
-                    seen.insert(clone(v));
-                    if size(&own.bytes) > 0 && mp.table.decls.contains(&own) {
-                        d = mp.table.decls.lookupRef(&own);
-                        if !(*d).isStruct {
-                            vs = clone((*d).enumVariants);
-                            for vr in &vs {
-                                if vr.name = v {
-                                    for f in &vr.fields { queue.push(clone(f.ty)); };
-                                };
-                            };
-                        };
-                    };
-                };
+                queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
             } else if wordIs(&ty, 0, "named") {
-                if isSharesInnerType(mp, &ty) && mayHoldLocalCell(mp, &ty) {
+                targs = namedTypeArgTokens(&ty);
+                if isSharesInnerType(mp, &ty) && (mayHoldLocalCell(mp, &ty) || anyTypeArgHoldsLocalCell(mp, &targs)) {
                     return true;
                 };
+                dTa = pushTokenLists(&mut queue, &targs);
                 inst = instanceNameAt(&ty, 0);
-                if !HashSet::contains(&seen, &inst) {
-                    seen.insert(clone(inst));
-                    ld = loanDeclaration(mp, &ty, &inst);
-                    if ld.found {
-                        for ft in &ld.fields { queue.push(clone(ft)); };
-                    } else if mp.table.decls.contains(&inst) {
-                        d = mp.table.decls.lookupRef(&inst);
-                        if (*d).isStruct {
-                            fs = clone((*d).structFields);
-                            for f in &fs { queue.push(clone(f.ty)); };
-                        } else {
-                            vs = clone((*d).enumVariants);
-                            for v in &vs {
-                                for f in &v.fields { queue.push(clone(f.ty)); };
-                            };
-                        };
-                    };
-                };
+                queue = pushNamedFields(mp, &ty, &inst, &mut seen, queue);
             };
         };
     };
@@ -1628,43 +1695,17 @@ fn mayHoldNotSend(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
                 if size(&own.bytes) > 0 {
                     ownBase = baseNameOf(&own);
                     if isNotSendType(mp, &ownBase, &own) { return true; };
+                    ownArgs = ownerTypeArgs(mp, &own);
+                    dVa = pushTokenLists(&mut queue, &ownArgs);
                 };
-                if !HashSet::contains(&seen, &v) {
-                    seen.insert(clone(v));
-                    if size(&own.bytes) > 0 && mp.table.decls.contains(&own) {
-                        d = mp.table.decls.lookupRef(&own);
-                        if !(*d).isStruct {
-                            vs = clone((*d).enumVariants);
-                            for vr in &vs {
-                                if vr.name = v {
-                                    for f in &vr.fields { queue.push(clone(f.ty)); };
-                                };
-                            };
-                        };
-                    };
-                };
+                queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
             } else if wordIs(&ty, 0, "named") {
                 base = textAt(&ty, 1);
                 inst = instanceNameAt(&ty, 0);
                 if isNotSendType(mp, &base, &inst) { return true; };
-                if !HashSet::contains(&seen, &inst) {
-                    seen.insert(clone(inst));
-                    ld = loanDeclaration(mp, &ty, &inst);
-                    if ld.found {
-                        for ft in &ld.fields { queue.push(clone(ft)); };
-                    } else if mp.table.decls.contains(&inst) {
-                        d = mp.table.decls.lookupRef(&inst);
-                        if (*d).isStruct {
-                            fs = clone((*d).structFields);
-                            for f in &fs { queue.push(clone(f.ty)); };
-                        } else {
-                            vs = clone((*d).enumVariants);
-                            for v in &vs {
-                                for f in &v.fields { queue.push(clone(f.ty)); };
-                            };
-                        };
-                    };
-                };
+                targs = namedTypeArgTokens(&ty);
+                dTa = pushTokenLists(&mut queue, &targs);
+                queue = pushNamedFields(mp, &ty, &inst, &mut seen, queue);
             };
         };
     };

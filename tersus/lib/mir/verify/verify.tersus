@@ -4,7 +4,7 @@ import mir::support::support { Layout, escaped, renderType, declName, lookupDecl
 import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, pushIntDigits, Lifetime, FloatKind, floatKindOf, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
 import data::meta::meta { FnKind };
-import data::defs::defs { defBaseName };
+import data::defs::defs { DefEntry, DefKind, defBaseName };
 
 // The MIR as data, checked for well-formedness by a program in Tersus: what MirVerify checks of a
 // program in the form `tersus mir --data` prints, or a pre-erasure program written by MirData: its
@@ -133,7 +133,7 @@ fn noTy() -> TyRes [{ }] [{ }] {
 
 // Per-function positions are built once and shared by local typing and callee signatures.
 // Preserve the first declaration of duplicate IDs; never put recursive Type values in the index.
-struct FunctionIndex { pub names: List<String>, pub byName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int> };
+struct FunctionIndex { pub names: List<String>, pub byName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int>, pub hasLocalOpenDef: Bool, pub localOpenFns: HashSet<String>, pub localCloseFns: HashSet<String> };
 fn emptyLocalIndex() -> HashMap<Int, Int> [{ }] [{ }] {
     return HashMap::new();
 };
@@ -2435,16 +2435,15 @@ fn capturesNeedProvenance(p: &Program, f: &Function, locals: &HashMap<Int, Int>)
     return false;
 };
 
-// The first problem of the program, or the empty string when it is well formed
-fn containsSubstr(hay: &String, needle: &String) -> Bool ~ {
-    nv = needle.asStr();
-    return hay.contains(&nv);
-};
-fn isLocalOpenCallName(name: &String) -> Bool ~ {
-    return name.endsWith("::localOpenInternal") || name.contains("::localOpenInternal<");
-};
-fn isLocalCloseCallName(name: &String) -> Bool ~ {
-    return name.endsWith("::localCloseInternal") || name.contains("::localCloseInternal<");
+// Strictly identify parser-synthesized `localOpenInternal` / `localCloseInternal` calls
+// belonging to a genuine `@localInvariant` struct via `d.owner` in `p.defs` (immune to suffix spoofing).
+fn isLocalInvariantDef(defs: &List<DefEntry>, tid: Int) -> Bool [{ }] [{ }] {
+    if tid < 0 || tid >= size(defs) { return false; };
+    d = &get(*defs, tid);
+    for a in &(*d).attrs {
+        if a.name.eqStr("localInvariant") { return true; };
+    };
+    return false;
 };
 fn typeHasUserDropGo(p: &Program, t: &Type, seen: &HashSet<String>, depth: Int) -> Bool ~ {
     if depth > 16 { return true; };
@@ -2493,7 +2492,8 @@ fn typeHasUserDropGo(p: &Program, t: &Type, seen: &HashSet<String>, depth: Int) 
     };
     return false;
 };
-fn localOpenHasUserDrop(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -> Bool ~ {
+fn localOpenHasUserDrop(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>) -> Bool ~ {
+    if !funcs.hasLocalOpenDef { return false; };
     let openBlocks: HashSet<Int> = HashSet::new();
     hasOpen = false;
     for b in &f.blocks {
@@ -2501,7 +2501,7 @@ fn localOpenHasUserDrop(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -
             c = b.term as Terminator::Call;
             if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
                 cname = ((c.callee as Operand::Const).value as Constant::CFn).name;
-                if isLocalOpenCallName(&cname) {
+                if HashSet::contains(&funcs.localOpenFns, &cname) {
                     openBlocks.insert(c.next);
                     hasOpen = true;
                 };
@@ -2526,7 +2526,7 @@ fn localOpenHasUserDrop(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -
                         closes = false;
                         if callee is Operand::Const && (callee as Operand::Const).value is Constant::CFn {
                             cname = ((callee as Operand::Const).value as Constant::CFn).name;
-                            if isLocalCloseCallName(&cname) { closes = true; };
+                            if HashSet::contains(&funcs.localCloseFns, &cname) { closes = true; };
                         };
                         if !closes && !HashSet::contains(&openBlocks, &tgt) { openBlocks.insert(tgt); changed = true; };
                     },
@@ -2599,10 +2599,10 @@ fn verifyProgramSerial(p: &Program, funcs: &FunctionIndex) -> String ~ {
         if capturesNeedProvenance(p, &get(p.functions, i), &get(funcs.locals, i)) { return String::fromStr("boxed capture effects require source provenance"); };
         i = i + 1;
     };
-    if localOpenHasUserDrop(p, &p.entry, &funcs.entry) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
+    if localOpenHasUserDrop(p, funcs, &p.entry, &funcs.entry) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
     i = 0;
     while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
-        if localOpenHasUserDrop(p, &get(p.functions, i), &get(funcs.locals, i)) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
+        if localOpenHasUserDrop(p, funcs, &get(p.functions, i), &get(funcs.locals, i)) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
         i = i + 1;
     };
     return String::new();
@@ -2618,7 +2618,7 @@ fn verifyStripeHasProblem(p: &Program, funcs: &FunctionIndex, order: &List<Int>,
                 ps = functionProblems(&p.types, p, funcs, fun, loc);
                 if size(&ps) > 0 { return true; };
                 if capturesNeedProvenance(p, fun, loc) { return true; };
-                if localOpenHasUserDrop(p, fun, loc) { return true; };
+                if localOpenHasUserDrop(p, funcs, fun, loc) { return true; };
             };
         };
     };
@@ -2653,11 +2653,26 @@ fn verifyProgram(p: &Program) -> String ~ {
             };
         };
     };
-    funcs = FunctionIndex { names: names, byName: byName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry) };
+    let localOpenFns: HashSet<String> = HashSet::new();
+    let localCloseFns: HashSet<String> = HashSet::new();
+    hasLocalOpenDef = false;
+    for d in &p.defs {
+        if d.kind = DefKind::Fn && d.owner >= 0 && isLocalInvariantDef(&p.defs, d.owner) {
+            bn = &d.displayName;
+            nBn = size(&(*bn).bytes);
+            if nBn > 19 && (*bn).endsWith("::localOpenInternal") {
+                localOpenFns.insert(clone(d.canonicalName));
+                hasLocalOpenDef = true;
+            } else if nBn > 20 && (*bn).endsWith("::localCloseInternal") {
+                localCloseFns.insert(clone(d.canonicalName));
+            };
+        };
+    };
+    funcs = FunctionIndex { names: names, byName: byName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry), hasLocalOpenDef: hasLocalOpenDef, localOpenFns: localOpenFns, localCloseFns: localCloseFns };
     all = functionProblems(p.types, p, funcs, &p.entry, &funcs.entry);
     if size(all) > 0 { return clone(get(all, 0)); };
     if capturesNeedProvenance(p, &p.entry, &funcs.entry) { return String::fromStr("boxed capture effects require source provenance"); };
-    if localOpenHasUserDrop(p, &p.entry, &funcs.entry) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
+    if localOpenHasUserDrop(p, &funcs, &p.entry, &funcs.entry) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
     nFns = size(&p.functions);
     if nFns < 64 || size(&funcs.locals) != nFns {
         return verifyProgramSerial(p, &funcs);
