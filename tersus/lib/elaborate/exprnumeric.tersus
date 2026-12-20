@@ -1,0 +1,332 @@
+import data::ast::ast { AstExpression, AstNode, AstValue };
+import data::codec::codec { IntKind, catSStr, catStrS };
+import data::intrinsics::intrinsics { AstPrim, isIntBinOpPrim, isIntBitCountPrim, isIntUnaryPrim };
+import elaborate::calls { coerce, teHead };
+import elaborate::expr { argsCountText, defaultUnknown, inferAll, inferExpr, typed, zonkNorm };
+import elaborate::out { emitBuiltinCall, emitIn, emitVal };
+import elaborate::records { nameText, nodeIn };
+import elaborate::state { St, TE, TyKind, expect, floatKindOfTy, intKindOfTy, intKindTy, nth, render, simpleTy, tyAt, typeError, zonk };
+
+fn inferCheckedArith(st: St, key: String, args: &List<Int>) -> St ~ {
+    st = inferAll(st, args);
+    if st.status != 0 { return st; };
+    inferred = clone(st.tes);
+    if size(&inferred) < 2 { return typeError(st, argsCountText(key, 2, size(&inferred))); };
+    a0 = clone(get(&inferred, 0));
+    b0 = clone(get(&inferred, 1));
+    st = zonkNorm(st, teHead(&a0)); if st.status != 0 { return st; }; at = st.ty;
+    st = zonkNorm(st, teHead(&b0)); if st.status != 0 { return st; }; bt = st.ty;
+    ax = tyAt(&st, at); bx = tyAt(&st, bt);
+    if st.inGhost {
+        aNum = intKindOfTy(&ax) is Option::Some || floatKindOfTy(&ax) is Option::Some;
+        bNum = intKindOfTy(&bx) is Option::Some || floatKindOfTy(&bx) is Option::Some;
+        if !aNum || !bNum {
+            return typeError(st, catSStr(key, " expects numeric operands"));
+        };
+        if floatKindOfTy(&ax) is Option::Some || floatKindOfTy(&bx) is Option::Some {
+            if key.eqStr("Minus") && ax.kind = TyKind::Int && floatKindOfTy(&bx) is Option::Some {
+                a0Ng = nodeIn(&st.nodes, a0.node);
+                if a0Ng is AstNode::Expression && (a0Ng as AstNode::Expression).value is AstExpression::Val {
+                    avNg = nodeIn(&st.nodes, ((a0Ng as AstNode::Expression).value as AstExpression::Val).v);
+                    if avNg is AstNode::Value && (avNg as AstNode::Value).value is AstValue::VInt {
+                        if nameText(&st.nodes, ((avNg as AstNode::Value).value as AstValue::VInt).n).eqStr("0") {
+                            argNodes = [b0.node];
+                            parts = [b0];
+                            st = emitBuiltinCall(st, "FloatNeg", &argNodes);
+                            return typed(st, st.nid, bt, &parts);
+                        };
+                    };
+                };
+            };
+            st = expect(st, catStrS("argument 2 of ", clone(key)), at, bt);
+            if st.status != 0 { return st; };
+            st = zonk(st, at);
+            resTy = st.ty;
+            fKey = "FloatAdd";
+            if key.eqStr("Minus") { fKey = "FloatSub"; }
+            else if key.eqStr("Times") { fKey = "FloatMul"; }
+            else if key.eqStr("Div") { fKey = "FloatDiv"; }
+            else if key.eqStr("Mod") { fKey = "FloatRem"; };
+            argNodes = [a0.node, b0.node];
+            parts = [a0, b0];
+            st = emitBuiltinCall(st, &fKey, &argNodes);
+            return typed(st, st.nid, resTy, &parts);
+        };
+        st = simpleTy(st, TyKind::Int);
+        resTy = st.ty;
+        argNodes = [a0.node, b0.node];
+        parts = [a0, b0];
+        kv = key.asStr();
+    st = emitBuiltinCall(st, &kv, &argNodes);
+        return typed(st, st.nid, resTy, &parts);
+    };
+    // Unary checked negation `-x` on float expressions (desugared by parser as `0 - x`) -> FloatNeg(x)
+    if key.eqStr("Minus") && ax.kind = TyKind::Int && bx.kind = TyKind::Float {
+        aNode = nodeIn(&st.nodes, a0.node);
+        if aNode is AstNode::Expression && (aNode as AstNode::Expression).value is AstExpression::Val {
+            avNode = nodeIn(&st.nodes, ((aNode as AstNode::Expression).value as AstExpression::Val).v);
+            if avNode is AstNode::Value && (avNode as AstNode::Value).value is AstValue::VInt {
+                if nameText(&st.nodes, ((avNode as AstNode::Value).value as AstValue::VInt).n).eqStr("0") {
+                    argNodes = [b0.node];
+                    parts = [b0];
+                    st = emitBuiltinCall(st, "FloatNeg", &argNodes);
+                    return typed(st, st.nid, bt, &parts);
+                };
+            };
+        };
+    };
+    if ax.kind = TyKind::Float || bx.kind = TyKind::Float {
+        if ax.kind = TyKind::Float && bx.kind = TyKind::Float {
+            st = coerce(st, at, b0);
+            if st.status != 0 { return st; };
+            b0 = clone(st.te);
+            st = zonk(st, teHead(&b0)); bt = st.ty;
+            st = coerce(st, bt, a0);
+            if st.status != 0 { return st; };
+            a0 = clone(st.te);
+            st = zonk(st, teHead(&a0)); at = st.ty;
+        };
+        st = expect(st, catStrS("argument 2 of ", clone(key)), at, bt);
+        if st.status != 0 { return st; };
+        st = zonk(st, at);
+        resTy = st.ty;
+        argNodes = [a0.node, b0.node];
+        parts = [a0, b0];
+        kv = key.asStr();
+    st = emitBuiltinCall(st, &kv, &argNodes);
+        return typed(st, st.nid, resTy, &parts);
+    };
+    if ax.kind != TyKind::Var && intKindOfTy(&ax) is Option::None {
+        return typeError(st, catStrS("expected Int, got ", render(st, at)));
+    };
+    if bx.kind != TyKind::Var && intKindOfTy(&bx) is Option::None {
+        return typeError(st, catStrS("expected Int, got ", render(st, bt)));
+    };
+    if (ax.kind = TyKind::Byte || ax.kind = TyKind::Word) && bx.kind = TyKind::Int {
+        st = coerce(st, at, b0);
+        if st.status != 0 { return st; };
+        b0 = clone(st.te);
+        st = zonkNorm(st, teHead(&b0)); if st.status != 0 { return st; }; bt = st.ty;
+    } else if (bx.kind = TyKind::Byte || bx.kind = TyKind::Word) && ax.kind = TyKind::Int {
+        st = coerce(st, bt, a0);
+        if st.status != 0 { return st; };
+        a0 = clone(st.te);
+        st = zonkNorm(st, teHead(&a0)); if st.status != 0 { return st; }; at = st.ty;
+    };
+    st = expect(st, catStrS("argument 2 of ", clone(key)), at, bt);
+    if st.status != 0 { return st; };
+    st = zonkNorm(st, at); if st.status != 0 { return st; };
+    st = defaultUnknown(st, st.ty);
+    st = zonkNorm(st, at); if st.status != 0 { return st; };
+    resTy = st.ty;
+    rx = tyAt(&st, resTy);
+    if intKindOfTy(&rx) is Option::None {
+        return typeError(st, catStrS("expected Int, got ", render(st, resTy)));
+    };
+    argNodes = [a0.node, b0.node];
+    parts = [a0, b0];
+    kv = key.asStr();
+    st = emitBuiltinCall(st, &kv, &argNodes);
+    return typed(st, st.nid, resTy, &parts);
+};
+fn inferOrdering(st: St, key: String, args: &List<Int>) -> St ~ {
+    st = inferAll(st, args);
+    if st.status != 0 { return st; };
+    inferred = clone(st.tes);
+    if size(&inferred) < 2 { return typeError(st, argsCountText(key, 2, size(&inferred))); };
+    a0 = clone(get(&inferred, 0));
+    b0 = clone(get(&inferred, 1));
+    st = zonkNorm(st, teHead(&a0)); if st.status != 0 { return st; }; at = st.ty;
+    st = zonkNorm(st, teHead(&b0)); if st.status != 0 { return st; }; bt = st.ty;
+    ax = tyAt(&st, at); bx = tyAt(&st, bt);
+    if st.inGhost {
+        aNum = intKindOfTy(&ax) is Option::Some || floatKindOfTy(&ax) is Option::Some;
+        bNum = intKindOfTy(&bx) is Option::Some || floatKindOfTy(&bx) is Option::Some;
+        if !aNum || !bNum {
+            return typeError(st, String::fromStr("ordering comparison expects numeric operands"));
+        };
+        st = simpleTy(st, TyKind::Bool);
+        boolTy = st.ty;
+        argNodes = [a0.node, b0.node];
+        parts = [a0, b0];
+        if floatKindOfTy(&ax) is Option::Some || floatKindOfTy(&bx) is Option::Some {
+            st = expect(st, String::fromStr("argument 2 of the comparison"), at, bt);
+            if st.status != 0 { return st; };
+            if key.eqStr("Rel 2") { st = emitBuiltinCall(st, "FloatLt", &argNodes); }
+            else if key.eqStr("Rel 3") { st = emitBuiltinCall(st, "FloatGt", &argNodes); }
+            else if key.eqStr("Rel 4") { st = emitBuiltinCall(st, "FloatLe", &argNodes); }
+            else if key.eqStr("Rel 5") { st = emitBuiltinCall(st, "FloatGe", &argNodes); }
+            else { kv = key.asStr(); st = emitBuiltinCall(st, &kv, &argNodes); };
+        } else {
+            kv = key.asStr();
+            st = emitBuiltinCall(st, &kv, &argNodes);
+        };
+        return typed(st, st.nid, boolTy, &parts);
+    };
+    if ax.kind = TyKind::Float || bx.kind = TyKind::Float {
+        if ax.kind = TyKind::Float && bx.kind = TyKind::Float {
+            st = coerce(st, at, b0);
+            if st.status != 0 { return st; };
+            b0 = clone(st.te);
+            st = zonk(st, teHead(&b0)); bt = st.ty;
+            st = coerce(st, bt, a0);
+            if st.status != 0 { return st; };
+            a0 = clone(st.te);
+            st = zonk(st, teHead(&a0)); at = st.ty;
+        };
+        st = expect(st, String::fromStr("argument 2 of the comparison"), at, bt);
+        if st.status != 0 { return st; };
+        st = simpleTy(st, TyKind::Bool);
+        boolTy = st.ty;
+        argNodes = [a0.node, b0.node];
+        parts = [a0, b0];
+        kv = key.asStr();
+    st = emitBuiltinCall(st, &kv, &argNodes);
+        return typed(st, st.nid, boolTy, &parts);
+    };
+    if ax.kind != TyKind::Var && intKindOfTy(&ax) is Option::None {
+        return typeError(st, catStrS("expected Int, got ", render(st, at)));
+    };
+    if bx.kind != TyKind::Var && intKindOfTy(&bx) is Option::None {
+        return typeError(st, catStrS("expected Int, got ", render(st, bt)));
+    };
+    if (ax.kind = TyKind::Byte || ax.kind = TyKind::Word) && bx.kind = TyKind::Int {
+        st = coerce(st, at, b0);
+        if st.status != 0 { return st; };
+        b0 = clone(st.te);
+        st = zonkNorm(st, teHead(&b0)); if st.status != 0 { return st; }; bt = st.ty;
+    } else if (bx.kind = TyKind::Byte || bx.kind = TyKind::Word) && ax.kind = TyKind::Int {
+        st = coerce(st, bt, a0);
+        if st.status != 0 { return st; };
+        a0 = clone(st.te);
+        st = zonkNorm(st, teHead(&a0)); if st.status != 0 { return st; }; at = st.ty;
+    };
+    st = expect(st, String::fromStr("argument 2 of the comparison"), at, bt);
+    if st.status != 0 { return st; };
+    st = zonkNorm(st, at); if st.status != 0 { return st; };
+    st = defaultUnknown(st, st.ty);
+    st = zonkNorm(st, at); if st.status != 0 { return st; };
+    rx = tyAt(&st, st.ty);
+    if intKindOfTy(&rx) is Option::None {
+        return typeError(st, catStrS("expected Int, got ", render(st, st.ty)));
+    };
+    st = simpleTy(st, TyKind::Bool);
+    boolTy = st.ty;
+    argNodes = [a0.node, b0.node];
+    parts = [a0, b0];
+    kv = key.asStr();
+    st = emitBuiltinCall(st, &kv, &argNodes);
+    return typed(st, st.nid, boolTy, &parts);
+};
+fn inferNotOp(st: St, funct: Int, args: &List<Int>) -> St ~ {
+    st = inferExpr(st, nth(args, 0));
+    if st.status != 0 { return st; };
+    a0 = clone(st.te);
+    st = zonk(st, teHead(&a0));
+    at = st.ty;
+    ax = tyAt(&st, at);
+    if intKindOfTy(&ax) is Option::Some {
+        argNodes = [a0.node];
+        parts = [a0];
+        st = emitBuiltinCall(st, "BitNot", &argNodes);
+        return typed(st, st.nid, at, &parts);
+    };
+    st = simpleTy(st, TyKind::Bool);
+    boolTy = st.ty;
+    st = expect(st, String::fromStr("argument 1 of !"), boolTy, at);
+    if st.status != 0 { return st; };
+    if st.inGhost {
+        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VBool { b: false } });
+        st = emitVal(st, st.nid);
+        falseNode = st.nid;
+        relArgs = [a0.node, falseNode];
+        parts = [a0, TE { node: falseNode, types: [boolTy] }];
+        st = emitBuiltinCall(st, "Rel 0", &relArgs);
+        return typed(st, st.nid, boolTy, &parts);
+    };
+    argNodes = [a0.node];
+    parts = [a0];
+    st = emitBuiltinCall(st, "Not", &argNodes);
+    return typed(st, st.nid, boolTy, &parts);
+};
+fn inferIntOp(st: St, key: String, prim: AstPrim, args: &List<Int>) -> St ~ {
+    if isIntUnaryPrim(prim) || isIntBitCountPrim(prim) {
+        if size(args) != 1 { return typeError(st, argsCountText(key, 1, size(args))); };
+        st = inferExpr(st, nth(args, 0));
+        if st.status != 0 { return st; };
+        a0 = clone(st.te);
+        st = zonk(st, teHead(&a0));
+        at = st.ty;
+        ax = tyAt(&st, at);
+        if intKindOfTy(&ax) is Option::None {
+            return typeError(st, catSStr(key, " expects an integer operand"));
+        };
+        resTy = at;
+        if isIntBitCountPrim(prim) {
+            st = intKindTy(st, IntKind::U32);
+            resTy = st.ty;
+        };
+        argNodes = [a0.node];
+        parts = [a0];
+        kv = key.asStr();
+    st = emitBuiltinCall(st, &kv, &argNodes);
+        return typed(st, st.nid, resTy, &parts);
+    };
+    if isIntBinOpPrim(prim) {
+        if size(args) != 2 { return typeError(st, argsCountText(key, 2, size(args))); };
+        st = inferAll(st, args);
+        if st.status != 0 { return st; };
+        inferred = clone(st.tes);
+        if size(&inferred) < 2 { return typeError(st, argsCountText(key, 2, size(&inferred))); };
+        a0 = clone(get(&inferred, 0));
+        b0 = clone(get(&inferred, 1));
+        st = zonk(st, teHead(&a0)); at = st.ty;
+        st = zonk(st, teHead(&b0)); bt = st.ty;
+        ax = tyAt(&st, at); bx = tyAt(&st, bt);
+        if (ax.kind = TyKind::Byte || ax.kind = TyKind::Word) && bx.kind = TyKind::Int {
+            st = coerce(st, at, b0);
+            if st.status != 0 { return st; };
+            b0 = clone(st.te);
+            st = zonk(st, teHead(&b0)); bt = st.ty;
+        } else if (bx.kind = TyKind::Byte || bx.kind = TyKind::Word) && ax.kind = TyKind::Int {
+            st = coerce(st, bt, a0);
+            if st.status != 0 { return st; };
+            a0 = clone(st.te);
+            st = zonk(st, teHead(&a0)); at = st.ty;
+        };
+        st = expect(st, catStrS("argument 2 of ", clone(key)), at, bt);
+        if st.status != 0 { return st; };
+        st = zonk(st, at);
+        resTy = st.ty;
+        rx = tyAt(&st, resTy);
+        if intKindOfTy(&rx) is Option::None {
+            return typeError(st, catSStr(key, " expects integer operands"));
+        };
+        argNodes = [a0.node, b0.node];
+        parts = [a0, b0];
+        kv = key.asStr();
+    st = emitBuiltinCall(st, &kv, &argNodes);
+        return typed(st, st.nid, resTy, &parts);
+    };
+    if size(args) != 2 { return typeError(st, argsCountText(key, 2, size(args))); };
+    st = inferAll(st, args);
+    if st.status != 0 { return st; };
+    inferred = clone(st.tes);
+    if size(&inferred) < 2 { return typeError(st, argsCountText(key, 2, size(&inferred))); };
+    a0 = clone(get(&inferred, 0));
+    b0 = clone(get(&inferred, 1));
+    st = zonk(st, teHead(&a0)); at = st.ty;
+    st = zonk(st, teHead(&b0)); bt = st.ty;
+    ax = tyAt(&st, at); bx = tyAt(&st, bt);
+    if intKindOfTy(&ax) is Option::None {
+        return typeError(st, catSStr(key, " expects an integer left operand"));
+    };
+    if intKindOfTy(&bx) is Option::None {
+        return typeError(st, catSStr(key, " expects an integer shift/rotate count"));
+    };
+    argNodes = [a0.node, b0.node];
+    parts = [a0, b0];
+    kv = key.asStr();
+    st = emitBuiltinCall(st, &kv, &argNodes);
+    return typed(st, st.nid, at, &parts);
+};
