@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::core::storage { listPopValue };
 import data::codec::codec { GenericArg, Region, Type, Size, Token, Parsed, namedTypeName, typeNamedKey };
 import data::defs::defs { LangItem, defTypeIndexMap, defNameByLangItem, defBaseDef, defBaseModelAttr };
 import data::intrinsics::intrinsics { MirIntrinsic };
@@ -44,7 +45,7 @@ struct LocalKinds { pub references: List<Int>, pub owners: List<Int> };
 impl Clone for LocalKinds { };
 struct RefSearch { pub found: Bool, pub seen: List<String> };
 impl Clone for RefSearch { };
-struct BlockLoans { pub states: List<List<Loan>>, pub last: List<Loan>, pub afterTerm: List<Loan> };
+struct BlockLoans { pub uniqueStates: List<List<Loan>>, pub stateIdx: List<Int>, pub last: List<Loan>, pub afterTerm: List<Loan>, pub afterTermSame: Bool };
 impl Clone for BlockLoans { };
 fn emptyKeys() -> List<Key> { return []; };
 struct BlockLives { pub block: Int, pub entry: List<Key>, pub out: List<Key>, pub afters: List<List<Key>> };
@@ -256,7 +257,7 @@ fn keySetAdd(xs: &List<Key>, x: Key) -> List<Key> ~ {
 fn keySetUnion(a: &List<Key>, b: &List<Key>) -> List<Key> ~ {
     if size(a) = 0 { return clone(b); };
     if size(b) = 0 { return clone(a); };
-    out = []; i = 0; j = 0;
+    out = List::withCapacity(size(a) + size(b)); i = 0; j = 0;
     while i + j < size(a) + size(b) [{ affirm i >= 0; affirm j >= 0; affirm i <= size(a); affirm j <= size(b); }] ~ {
         if j >= size(b) { out.push(clone(get(a, i))); i = i + 1; }
         else { if i < size(a) && keyLess(get(a, i), get(b, j)) { out.push(clone(get(a, i))); i = i + 1; }
@@ -422,7 +423,7 @@ fn nextBlock(blocks: &List<MirBlock>) -> Int ~ {
 fn freshLocal(r: &mut Rewrite, ty: Type) -> Int ~ {
     n = (*r).next;
     (*r).next = n + 1;
-    p4t0 = clone((*r).locals); p4t0.push(LocalDecl { id: n, kind: LocalKind::Temp, named: false, name: String::new(), ty: ty }); (*r).locals = p4t0;
+    (*r).locals.push(LocalDecl { id: n, kind: LocalKind::Temp, named: false, name: String::new(), ty: ty });
     return n;
 };
 fn isDropFunction(p: &Program, name: &String) -> Bool ~ { return isDropOf(p, name); };
@@ -682,22 +683,53 @@ fn loanFindPos(loans: &List<Loan>, l: Int) -> Int [{ }] [{ affirm return >= 0 - 
     if lo < size(loans) && get(loans, lo).local = l { return lo; };
     return 0 - 1;
 };
-// (by value: a loan that is replaced in place, added after the last, or not kept and not there, copies nothing)
+// (by value: binary search + zero-clone in-place shift via listPopValue)
 fn loanPut(loans: List<Loan>, value: Loan) -> List<Loan> ~ {
     keep = size(value.refs) + size(value.view) > 0;
-    i = 0;
-    while i < size(loans) && get(loans, i).local < value.local ~ { i = i + 1; };
-    present = i < size(loans) && get(loans, i).local = value.local;
-    if present && keep && i < size(loans) { loans.set(i, value); return loans; };
-    if !present && !keep { return loans; };
-    if !present && i >= size(loans) { loans.push(value); return loans; };
-    out = []; added = false;
-    for x in loans {
-        if !added && x.local >= value.local { if keep { out.push(clone(value)); }; added = true; };
-        if x.local != value.local { out.push(clone(x)); };
+    n = size(&loans);
+    lo = 0; hi = n;
+    while lo < hi [{ affirm lo >= 0; affirm hi <= n; }] ~ {
+        mid = (lo + hi) / 2;
+        if get(&loans, mid).local < value.local { lo = mid + 1; } else { hi = mid; };
     };
-    if !added && keep { out.push(value); };
-    return out;
+    i = lo;
+    present = i < n && get(&loans, i).local = value.local;
+    if present && keep && i < n { loans.set(i, value); return loans; };
+    if !present && !keep { return loans; };
+    if !present && i >= n { loans.push(value); return loans; };
+    if present && !keep && i < n {
+        // Remove element at i without cloning any Loan/Key.
+        tail = List::withCapacity(n - i - 1);
+        while size(&loans) > i + 1 [{ affirm size(loans) >= 0; }] shrinks size(loans) {
+            (loans2, item) = listPopValue(loans);
+            loans = loans2;
+            tail.push(item);
+        };
+        if size(&loans) > 0 {
+            (loans3, dropped) = listPopValue(loans);
+            loans = loans3;
+        };
+        while size(&tail) > 0 [{ affirm size(tail) >= 0; }] shrinks size(tail) {
+            (tail2, item) = listPopValue(tail);
+            tail = tail2;
+            loans.push(item);
+        };
+        return loans;
+    };
+    // Insert value at i without cloning any Loan/Key.
+    tail = List::withCapacity(n - i);
+    while size(&loans) > i [{ affirm size(loans) >= 0; }] shrinks size(loans) {
+        (loans2, item) = listPopValue(loans);
+        loans = loans2;
+        tail.push(item);
+    };
+    loans.push(value);
+    while size(&tail) > 0 [{ affirm size(tail) >= 0; }] shrinks size(tail) {
+        (tail2, item) = listPopValue(tail);
+        tail = tail2;
+        loans.push(item);
+    };
+    return loans;
 };
 fn concatStatements(a: List<Statement>, b: &List<Statement>) -> List<Statement> ~ { out = a; for st in b { out.push(clone(st)); }; return out; };
 fn blockIn(blocks: &List<MirBlock>, id: Int) -> MirBlock ~ { for b in blocks { if b.id = id { return clone(b); }; }; return MirBlock { id: id, stmts: [], term: Terminator::Unreachable }; };

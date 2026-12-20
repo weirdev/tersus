@@ -1,4 +1,5 @@
 import std::word { toByte, toInt };
+import std::core::storage { listPopValue };
 import std::core::types { Option };
 import data::arena::arena { remapNode };
 import data::ast::ast { AstBuiltin, AstName, AstNode };
@@ -517,10 +518,50 @@ fn winners(plain: &List<FullFunction>, done: &List<ValidationInstance>) -> List<
     };
     return sortFunctions(fs);
 };
+fn winnersOwn(plain: List<FullFunction>, done: List<ValidationInstance>) -> List<FullFunction> ~ {
+    indexes = HashMap::new();
+    for i in 0..size(&done) {
+        item = &get(done, i); label = textAt(&(*item).function.header, 1);
+        j = indexes.lookup(&label, 0 - 1);
+        keep = true;
+        if j >= 0 && j < size(&done) {
+            prev = &get(done, j);
+            keep = compareKeys(&(*item).key, &(*prev).key) > 0;
+        };
+        if keep { indexes.insert(label, i); };
+    };
+    let winIdx: HashSet<Int> = HashSet::withCapacity(indexes.size());
+    for ii in 0..indexes.size() { winIdx.insert(*indexes.valueRefAt(ii)); };
+    fs = List::withCapacity(size(&plain) + indexes.size());
+    pRem = plain;
+    while size(&pRem) > 0 [{ affirm size(pRem) >= 0; }] shrinks size(pRem) {
+        (pRem2, f) = listPopValue(pRem);
+        pRem = pRem2;
+        keep = size(&f.header) <= 1;
+        if !keep {
+            tok1 = &get(f.header, 1);
+            keep = !indexes.contains(&(*tok1).text);
+        };
+        if keep { fs.push(f); };
+    };
+    dRem = done;
+    while size(&dRem) > 0 [{ affirm size(dRem) >= 0; }] shrinks size(dRem) {
+        (dRem2, item) = listPopValue(dRem);
+        dRem = dRem2;
+        di = size(&dRem);
+        if winIdx.contains(di) { fs.push(item.function); };
+    };
+    return sortFunctions(fs);
+};
 fn completed(p: FullProgram, named: &HashMap<String, List<Token>>) -> FullProgram ~ {
-    p = completeInstances(p); types = [];
-    for d in &p.types { if !symbolic(named.lookup(&d.name, []), 0) { types.push(clone(d)); }; };
-    return FullProgram { types: types, ..p };
+    p = completeInstances(p);
+    types = List::withCapacity(size(&p.types));
+    for d in &p.types {
+        nIdx = named.lookupIndex(&d.name);
+        if nIdx < 0 || !symbolic(named.valueRefAt(nIdx), 0) { types.push(clone(d)); };
+    };
+    p.types = types;
+    return p;
 };
 fn tokensHaveRegionOrAllocCall(allocTrait: &String, ts: &List<Token>) -> Bool ~ {
     for t in ts {
@@ -983,10 +1024,11 @@ fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
             plain.push(clone(*f));
         };
     };
-    originals = p.functions;
-    ownership = clone(p.ownership);
-    startArena = clone(p.arena);
-    base = FullProgram { entry: main.function, functions: [], ..p };
+    originals = mem::replace(&mut p.functions, []);
+    ownership = mem::replace(&mut p.ownership, []);
+    startArena = mem::replace(&mut p.arena, []);
+    p.entry = main.function;
+    base = p;
     work = build(&originals, &fnIdx, pending, Work { seen: HashSet::new(), copies: [], arena: startArena }, &shared);
     ownershipIdx = emptyIntMap();
     nOwn = size(&ownership);
@@ -1003,7 +1045,11 @@ fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
     owners = []; roleDone = HashSet::new(); roleTags = ["0", "1", "2"];
     round = 0;
     while round < 5 [{ affirm round >= 0; affirm round <= 5; }] ~ {
-        current = completed(FullProgram { functions: winners(&plain, &work.copies), ..clone(base) }, &named);
+        // `base.arena` and `base.ownership` are empty here, so cloning `base` skips the AST arena.
+        curBase = clone(base);
+        curFns = winners(&plain, &work.copies);
+        curBase.functions = curFns;
+        current = completed(curBase, &named);
         held = originalNames(&current);
         pending = [];
         for d in &current.types {
@@ -1037,22 +1083,70 @@ fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
         if size(pending) = 0 || round = 4 { round = 5; }
         else { work = build(&originals, &fnIdx, pending, work, &shared); round = round + 1; };
     };
-    defs = clone(base.defs);
+    defs = mem::replace(&mut base.defs, []);
     fnDefIdx = defFnIndexMap(&defs);
-    let taggedCopies: List<ValidationInstance> = [];
-    for item in &work.copies {
+    origCopies = work.copies;
+    revCopies = List::withCapacity(size(&origCopies));
+    while size(&origCopies) > 0 [{ affirm size(origCopies) >= 0; }] shrinks size(origCopies) {
+        (origCopies2, item) = listPopValue(origCopies);
+        origCopies = origCopies2;
+        revCopies.push(item);
+    };
+    let taggedCopies: List<ValidationInstance> = List::withCapacity(size(&revCopies));
+    while size(&revCopies) > 0 [{ affirm size(revCopies) >= 0; }] shrinks size(revCopies) {
+        (revCopies2, item) = listPopValue(revCopies);
+        revCopies = revCopies2;
         label = textAt(&item.function.header, 1);
         did = registerMonoFnDef(&mut defs, &mut fnDefIdx, &label, &item.key.name, defKindFromFnKind(item.function.meta.kind));
-        fm = FnMeta { defId: did, isMono: true, ..clone(item.function.meta) };
-        taggedCopies.push(ValidationInstance { key: clone(item.key), function: FullFunction { defId: did, meta: fm, ..clone(item.function) } });
+        f = item.function;
+        f.defId = did;
+        f.meta.defId = did;
+        f.meta.isMono = true;
+        taggedCopies.push(ValidationInstance { key: item.key, function: f });
     };
-    base = FullProgram { defs: defs, ownership: retarget(&ownership, &owners), arena: work.arena, ..base };
-    outProg = completed(FullProgram { functions: winners(&plain, &taggedCopies), ..base }, &named);
+    base.defs = defs;
+    retargetedOwn = retarget(&ownership, &owners);
+    base.ownership = retargetedOwn;
+    base.arena = work.arena;
+    winFns = winnersOwn(plain, taggedCopies);
+    base.functions = winFns;
+    outProg = completed(base, &named);
     if size(&outProg.assocTypes) = 0 { return outProg; };
-    assoc = clone(outProg.assocTypes);
-    let nfns: List<FullFunction> = [];
-    for f in &outProg.functions { nfns.push(normalizeFunctionAssoc(clone(f), &assoc)); };
-    let ntys: List<FullRecord> = [];
-    for t in &outProg.types { ntys.push(normalizeRecordAssoc(clone(t), &assoc)); };
-    return FullProgram { entry: normalizeFunctionAssoc(outProg.entry, &assoc), functions: nfns, types: ntys, ..outProg };
+    assoc = mem::replace(&mut outProg.assocTypes, []);
+    origOutFns = mem::replace(&mut outProg.functions, []);
+    revOutFns = List::withCapacity(size(&origOutFns));
+    while size(&origOutFns) > 0 [{ affirm size(origOutFns) >= 0; }] shrinks size(origOutFns) {
+        (origOutFns2, f) = listPopValue(origOutFns);
+        origOutFns = origOutFns2;
+        revOutFns.push(normalizeFunctionAssoc(f, &assoc));
+    };
+    nfns = List::withCapacity(size(&revOutFns));
+    while size(&revOutFns) > 0 [{ affirm size(revOutFns) >= 0; }] shrinks size(revOutFns) {
+        (revOutFns2, rf) = listPopValue(revOutFns);
+        revOutFns = revOutFns2;
+        nfns.push(rf);
+    };
+    origOutTys = mem::replace(&mut outProg.types, []);
+    revOutTys = List::withCapacity(size(&origOutTys));
+    while size(&origOutTys) > 0 [{ affirm size(origOutTys) >= 0; }] shrinks size(origOutTys) {
+        (origOutTys2, t) = listPopValue(origOutTys);
+        origOutTys = origOutTys2;
+        revOutTys.push(normalizeRecordAssoc(t, &assoc));
+    };
+    ntys = List::withCapacity(size(&revOutTys));
+    while size(&revOutTys) > 0 [{ affirm size(revOutTys) >= 0; }] shrinks size(revOutTys) {
+        (revOutTys2, rt) = listPopValue(revOutTys);
+        revOutTys = revOutTys2;
+        ntys.push(rt);
+    };
+    entryMeta = clone(outProg.entry.meta);
+    origEntry = mem::replace(&mut outProg.entry, FullFunction {
+        defId: 0 - 1, header: [], meta: entryMeta, spec: [], env: [], locals: [], loops: [], blocks: []
+    });
+    normEntry = normalizeFunctionAssoc(origEntry, &assoc);
+    outProg.entry = normEntry;
+    outProg.functions = nfns;
+    outProg.types = ntys;
+    outProg.assocTypes = assoc;
+    return outProg;
 };
