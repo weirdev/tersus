@@ -28,7 +28,7 @@ This document captures concrete compiler and runtime performance rules for Tersu
 
 ## 3. Threaded Parallel Passes (`std::sync::parallel`)
 
-Heavy per-module and per-function passes run on 4-way borrowing OS threads via `std::sync::parallel::parallel` (`lib/elaborate/units.tersus`, `lib/mir/moves/moves.tersus`, `lib/mir/verify/verify.tersus`, `lib/mir/opt/opt.tersus`, `lib/mir/ownership/rewrite.tersus`, `lib/mir/erase/erase.tersus`, `lib/mir/encode/program.tersus`, `lib/mir/emit/emit.tersus`) — with zero `fork()`-without-`exec` and zero `memfd` serialize/re-parse IPC.
+Heavy per-module and per-function passes run on 4-way borrowing OS threads via `std::sync::parallel::parallel` (`lib/elaborate/units.tersus`, `lib/mir/moves/moves.tersus`, `lib/mir/verify/verify.tersus`, `lib/mir/opt/opt.tersus`, `lib/mir/ownership/rewrite.tersus`, `lib/mir/erase/erase.tersus`, `lib/mir/encode/program.tersus`, `lib/mir/emit/assembly.tersus`) — with zero `fork()`-without-`exec` and zero `memfd` serialize/re-parse IPC.
 
 Every parallel pass must preserve these invariants:
 
