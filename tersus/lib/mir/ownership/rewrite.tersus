@@ -8,7 +8,7 @@ import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, 
 import mir::ownership::common {
     BlockLives, Context, Rewrite, Key, FieldName, OwnIndex, LocalInfo,
     buildOwnIndex, buildLocalInfo, boolAt, intAtDef, makeBools, makeInts,
-    needsDropFast, holdsOwnDropFast, ownDropFast,
+    needsDropFast, holdsOwnDropFast, interiorMutFast, ownDropFast,
     fieldNames, fieldsOf, blockIndex, Alias, Site, UseSite, RoleOperand, Count,
     getLocal, needsDrop, stepsType, forgetLocal, role, intSetHas, intSetAdd, intSetInsert,
     keySetHas, whole, fieldKey, operandLocal, roles, freshLocal, projectionSource,
@@ -112,7 +112,7 @@ fn takesField(p: &Program, ix: &OwnIndex, cx: &Context, isTaken: &List<Bool>, st
     if !boolAt(&cx.info.needsDrop, a.local) { return false; };
     if boolAt(&cx.allViewPeeks, a.local) || boolAt(&cx.peekScrutinees, a.local) { return false; };
     if isAnonReadOnlyTempOwn(p, ix, cx, a.local) { return false; };
-    if (boolAt(&cx.isProjected, s) && !boolAt(isTaken, s)) || boolAt(&cx.info.isBorrowed, s) { return false; };
+    if (boolAt(&cx.isProjected, s) && !boolAt(isTaken, s)) || boolAt(&cx.info.isBorrowed, s) || boolAt(&cx.info.isRef, s) { return false; };
     spos = intAtDef(&cx.info.pos, s, 0 - 1);
     hasOwnDrop = false;
     if spos >= 0 && spos < size(cx.function.locals) {
@@ -142,7 +142,7 @@ fn stableChain(cx: &Context, sources: &List<Alias>, local: Int) -> Bool ~ {
 fn markAlias(r: &mut Rewrite, local: Int) -> Int ~ { (*r).aliases = intSetAdd(&(*r).aliases, local); return 0; };
 fn markAliasOf(r: &mut Rewrite, local: Int, block: Int, source: Int) -> Int ~ {
     markAlias(&mut *r, local);
-    kept = []; for s in &(*r).sources { if s.local != local { kept.push(clone(s)); }; };
+    kept = []; for s in &(*r).sources { if !(s.local = local && s.source = source) { kept.push(clone(s)); }; };
     p4t0 = kept; p4t0.push(Alias { local: local, block: block, source: source }); (*r).sources = p4t0;
     return 0;
 };
@@ -397,15 +397,131 @@ fn localDirectlyUsedAfter(cx: &Context, block: Int, index: Int, target: Int) -> 
     };
     return false;
 };
+fn blockInLoop(f: &Function, target: Int) -> Bool ~ {
+    seen = [];
+    work = [];
+    for b in &f.blocks {
+        if b.id = target {
+            for nxt in successors(&b.term) { work.push(nxt); };
+        };
+    };
+    head = 0;
+    while head < size(&work) [{ affirm head >= 0; }] ~ {
+        cur = get(&work, head);
+        head = head + 1;
+        if cur = target { return true; };
+        if !intSetHas(&seen, cur) {
+            seen = intSetAdd(&seen, cur);
+            for b in &f.blocks {
+                if b.id = cur {
+                    for nxt in successors(&b.term) { work.push(nxt); };
+                };
+            };
+        };
+    };
+    return false;
+};
 fn rewriteAssign(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: Int, after: &List<Key>, st: &Statement, r: &mut Rewrite) -> List<Statement> ~ {
     if !(st is Statement::Assign) { return singleton(clone(st)); };
     a = st as Statement::Assign; d = a.local; rv = a.rv;
     afters = forgetLocal(after, d);
-    if rv is Rvalue::Use && (rv as Rvalue::Use).o is Operand::Copy && boolAt(&cx.info.needsDrop, d) {
+    if rv is Rvalue::Use && (rv as Rvalue::Use).o is Operand::Copy && (boolAt(&cx.info.needsDrop, d) || boolAt(&cx.info.isInteriorMut, d)) {
         src = operandLocal((rv as Rvalue::Use).o);
         if isDropFunction(p, &cx.function.name) && size(cx.function.params) > 0 && src = get(&cx.function.params, 0) && readOnlyEverywhere(p, ix, cx, d) {
             markAliasOf(&mut *r, d, block, src);
             return singleton(Statement::Peek { local: d, rv: clone(rv) });
+        };
+    };
+    if isProjection(rv) && !boolAt(&cx.info.needsDrop, d) && boolAt(&cx.info.isInteriorMut, d) && !takesAt(cx, block, index) {
+        source = projectionSource(rv);
+        sourceIsCopy = false;
+        if rv is Rvalue::ReadField { sourceIsCopy = (rv as Rvalue::ReadField).o is Operand::Copy; };
+        if rv is Rvalue::TupleIndex { sourceIsCopy = (rv as Rvalue::TupleIndex).o is Operand::Copy; };
+        if rv is Rvalue::Deref { sourceIsCopy = (rv as Rvalue::Deref).o is Operand::Copy; };
+        if rv is Rvalue::AsVariant { sourceIsCopy = (rv as Rvalue::AsVariant).o is Operand::Copy; };
+        if rv is Rvalue::ListOp && size((rv as Rvalue::ListOp).args) > 0 { sourceIsCopy = get((rv as Rvalue::ListOp).args, 0) is Operand::Copy; };
+        if sourceIsCopy && source >= 0 && (readOnlyEverywhere(p, ix, cx, d) || boolAt(&cx.allViewPeeks, d)) {
+            markAliasOf(&mut *r, d, block, source);
+            return singleton(Statement::Peek { local: d, rv: clone(rv) });
+        };
+        if sourceIsCopy && source >= 0 {
+            // Allow falling through to a moving Assign only for a sole-owner move out of source
+            // (or moving a RawCell/@localInvariant field out of Drop::drop's self during teardown);
+            // otherwise reject with a hard ownership error instead of silently shallow-copying.
+            isDropSelf = isDropFunction(p, &cx.function.name) && size(cx.function.params) > 0 && source = get(&cx.function.params, 0);
+            soleOwner = !boolAt(&cx.info.isBorrowed, source) && !boolAt(&cx.info.isRef, source) && (!boolAt(&cx.isProjected, source) || boolAt(&cx.isTaken, source));
+            srcUsedElsewhere = false;
+            if soleOwner && !isDropSelf {
+                for u in &cx.uses {
+                    if u.local = source && !(u.block = block && u.index = index) { srcUsedElsewhere = true; };
+                };
+                if !srcUsedElsewhere {
+                    for tb in &cx.function.blocks {
+                        if keysHaveLocal(termUses(&tb.term), source) { srcUsedElsewhere = true; };
+                    };
+                };
+            };
+            isDissolved = false;
+            if soleOwner && srcUsedElsewhere && (rv is Rvalue::ReadField || rv is Rvalue::TupleIndex) {
+                bi = intAtDef(&cx.blockPos, block, 0 - 1);
+                if bi >= 0 && bi < size(cx.function.blocks) {
+                    blkRef = &get(cx.function.blocks, bi);
+                    bstmts = &(*blkRef).stmts;
+                    if dissolvedAfter(bstmts, index + 1, source) && index + 1 >= 0 && index + 1 <= size(bstmts) {
+                        sameField = false;
+                        for j in (index + 1)..size(bstmts) {
+                            sj = get(bstmts, j);
+                            if sj is Statement::Assign {
+                                srv = (sj as Statement::Assign).rv;
+                                if rv is Rvalue::ReadField && srv is Rvalue::ReadField {
+                                    rf1 = rv as Rvalue::ReadField;
+                                    rf2 = srv as Rvalue::ReadField;
+                                    if operandLocal(&rf2.o) = source && rf2.field = rf1.field { sameField = true; };
+                                } else if rv is Rvalue::TupleIndex && srv is Rvalue::TupleIndex {
+                                    ti1 = rv as Rvalue::TupleIndex;
+                                    ti2 = srv as Rvalue::TupleIndex;
+                                    if operandLocal(&ti2.o) = source && ti2.index = ti1.index { sameField = true; };
+                                };
+                            };
+                        };
+                        if !sameField { isDissolved = true; };
+                    };
+                };
+            };
+            canMove = false;
+            inLoop = blockInLoop(&cx.function, block);
+            if !inLoop && isDropSelf && (rv is Rvalue::ReadField || rv is Rvalue::TupleIndex) {
+                // Allow moving a RawCell/@localInvariant field out of Drop::drop's self only when
+                // self is never used as a whole and this field is not read at any other site.
+                dropFieldConflict = false;
+                for db in &cx.function.blocks {
+                    if keysHaveLocal(termUses(&db.term), source) { dropFieldConflict = true; };
+                    for di in 0..size(&db.stmts) {
+                        if !(db.id = block && di = index) {
+                            dst = get(&db.stmts, di);
+                            if dst is Statement::Assign {
+                                drv = (dst as Statement::Assign).rv;
+                                if drv is Rvalue::ReadField && operandLocal(&(drv as Rvalue::ReadField).o) = source {
+                                    if rv is Rvalue::ReadField && (drv as Rvalue::ReadField).field = (rv as Rvalue::ReadField).field { dropFieldConflict = true; };
+                                } else if drv is Rvalue::TupleIndex && operandLocal(&(drv as Rvalue::TupleIndex).o) = source {
+                                    if rv is Rvalue::TupleIndex && (drv as Rvalue::TupleIndex).index = (rv as Rvalue::TupleIndex).index { dropFieldConflict = true; };
+                                } else {
+                                    for ro in statementRoles(dst) { if operandLocal(&ro.operand) = source { dropFieldConflict = true; }; };
+                                };
+                            } else {
+                                for ro in statementRoles(dst) { if operandLocal(&ro.operand) = source { dropFieldConflict = true; }; };
+                            };
+                        };
+                    };
+                };
+                if !dropFieldConflict { canMove = true; };
+            } else if !inLoop && soleOwner && (!srcUsedElsewhere || isDissolved) && (rv is Rvalue::ReadField || rv is Rvalue::TupleIndex || rv is Rvalue::AsVariant) {
+                canMove = true;
+            };
+            if !canMove {
+                (*r).errors.push("in ".concatString(&cx.function.name).concatStr(", block ").concat(String::fromInt(block)).concatStr(": ").concat(localText(&cx.function, d)).concatStr(" would be a shallow copy of an interior-mutable value that cannot be copied"));
+                return singleton(Statement::Peek { local: d, rv: clone(rv) });
+            };
         };
     };
     if isProjection(rv) && boolAt(&cx.info.needsDrop, d) {
@@ -436,7 +552,7 @@ fn rewriteAssign(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: In
                 markAliasOf(&mut *r, d, block, source); return singleton(Statement::Peek { local: d, rv: clone(rv) });
             };
         };
-        if rv is Rvalue::AsVariant && sourceIsCopy && source >= 0 && !boolAt(&cx.info.isBorrowed, source) && (!boolAt(&cx.isProjected, source) || boolAt(&cx.isTaken, source)) && !localDirectlyUsedAfter(cx, block, index, source) {
+        if rv is Rvalue::AsVariant && sourceIsCopy && source >= 0 && !boolAt(&cx.info.isBorrowed, source) && !boolAt(&cx.info.isRef, source) && (!boolAt(&cx.isProjected, source) || boolAt(&cx.isTaken, source)) && !localDirectlyUsedAfter(cx, block, index, source) {
             av = rv as Rvalue::AsVariant;
             return singleton(Statement::Assign { local: d, rv: Rvalue::AsVariant { o: Operand::Move { local: source }, defId: av.defId, name: clone(av.name) } });
         };
@@ -509,7 +625,7 @@ fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index:
     };
     if st is Statement::Assign {
         a = st as Statement::Assign;
-        if boolAt(&cx.info.needsDrop, a.local) && boolAt(&cx.peekScrutinees, a.local) {
+        if (boolAt(&cx.info.needsDrop, a.local) || boolAt(&cx.info.isInteriorMut, a.local)) && boolAt(&cx.peekScrutinees, a.local) {
             src = 0 - 1;
             if a.rv is Rvalue::Use { src = operandLocal((a.rv as Rvalue::Use).o); };
             if a.rv is Rvalue::ReadField { src = operandLocal((a.rv as Rvalue::ReadField).o); };
@@ -619,7 +735,7 @@ fn isCandidateTake(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, s
         if !(ti.o is Operand::Copy) { return false; };
         s = operandLocal(&ti.o);
     } else { return false; };
-    if s < 0 || !boolAt(&info.needsDrop, a.local) || boolAt(&info.isBorrowed, s) { return false; };
+    if s < 0 || !boolAt(&info.needsDrop, a.local) || boolAt(&info.isBorrowed, s) || boolAt(&info.isRef, s) { return false; };
     spos = intAtDef(&info.pos, s, 0 - 1);
     hasOwnDrop = false;
     if spos >= 0 && spos < size(f.locals) {
@@ -652,7 +768,7 @@ fn matchBindingsAllReadOnlyDepth(p: &Program, ix: &OwnIndex, cx: &Context, peekS
         for st in &b.stmts {
             if st is Statement::Assign {
                 a = st as Statement::Assign;
-                if isProjection(&a.rv) && projectionSource(&a.rv) = scrutinee && boolAt(&cx.info.needsDrop, a.local) {
+                if isProjection(&a.rv) && projectionSource(&a.rv) = scrutinee && (boolAt(&cx.info.needsDrop, a.local) || boolAt(&cx.info.isInteriorMut, a.local)) {
                     if !readOnlyAnyDefWith(p, ix, cx, peekSet, a.local) { return false; };
                     if !matchBindingsAllReadOnlyDepth(p, ix, cx, peekSet, a.local, depth - 1) { return false; };
                 };
@@ -678,7 +794,7 @@ fn computePeekScrutinees(p: &Program, ix: &OwnIndex, cx: &Context, span: Int) ->
                     if st is Statement::Assign {
                         a = st as Statement::Assign;
                         d = a.local;
-                        if d > 0 && d < size(out) && !get(&out, d) && boolAt(&cx.info.needsDrop, d) && intAtDef(&cx.defCounts, d, 0) = 1 && !boolAt(&cx.isBorrowRoot, d) && !boolAt(&cx.isMutated, d) {
+                        if d > 0 && d < size(out) && !get(&out, d) && (boolAt(&cx.info.needsDrop, d) || boolAt(&cx.info.isInteriorMut, d)) && intAtDef(&cx.defCounts, d, 0) = 1 && !boolAt(&cx.isBorrowRoot, d) && !boolAt(&cx.isMutated, d) {
                             dpos = intAtDef(&cx.info.pos, d, 0 - 1);
                             if dpos >= 0 && dpos < size(cx.function.locals) {
                                 dk = get(&cx.function.locals, dpos).kind;
@@ -689,7 +805,7 @@ fn computePeekScrutinees(p: &Program, ix: &OwnIndex, cx: &Context, span: Int) ->
                                     if a.rv is Rvalue::ReadField { src = operandLocal((a.rv as Rvalue::ReadField).o); srcIsCopy = (a.rv as Rvalue::ReadField).o is Operand::Copy; };
                                     if a.rv is Rvalue::TupleIndex { src = operandLocal((a.rv as Rvalue::TupleIndex).o); srcIsCopy = (a.rv as Rvalue::TupleIndex).o is Operand::Copy; };
                                     srcLiveAfter = srcIsCopy && src >= 0 && i < size((*al).afters) && keysHaveLocal(get(&(*al).afters, i), src);
-                                    needPeek = srcIsCopy && src >= 0 && (boolAt(&cx.info.isBorrowed, src) || boolAt(&cx.isProjected, src) || srcLiveAfter);
+                                    needPeek = srcIsCopy && src >= 0 && (boolAt(&cx.info.isBorrowed, src) || boolAt(&cx.isProjected, src) || srcLiveAfter || boolAt(&cx.info.isInteriorMut, d));
                                     if needPeek {
                                         bindingsOk = dk != LocalKind::MatchScrutinee || matchBindingsAllReadOnlyDepth(p, ix, cx, &out, d, 16);
                                         if bindingsOk && readOnlyAnyDefWith(p, ix, cx, &out, d) && isViewUndisturbedCFG(p, ix, cx, &noSrc, d, src, false) {
@@ -712,7 +828,7 @@ fn computeAllViewPeeks(p: &Program, ix: &OwnIndex, cx: &Context, span: Int) -> L
     out = makeBools(span, false);
     let noSrc: List<Alias> = [];
     for d in 1..span {
-        if d < size(out) && boolAt(&cx.info.needsDrop, d) && intAtDef(&cx.defCounts, d, 0) > 1 && !intSetHas(&cx.function.params, d) && !boolAt(&cx.isMutated, d) && !boolAt(&cx.isBorrowRoot, d) && readOnlyAnyDef(p, ix, cx, d) {
+        if d < size(out) && (boolAt(&cx.info.needsDrop, d) || boolAt(&cx.info.isInteriorMut, d)) && intAtDef(&cx.defCounts, d, 0) > 1 && !intSetHas(&cx.function.params, d) && !boolAt(&cx.isMutated, d) && !boolAt(&cx.isBorrowRoot, d) && readOnlyAnyDef(p, ix, cx, d) {
             allProj = true;
             anyDef = false;
             srcs = [];
@@ -768,7 +884,7 @@ fn blReadOnlyExceptBoxUnbox(p: &Program, ix: &OwnIndex, cx: &Context, bl: Int, b
 };
 
 fn boxUnboxDestOk(p: &Program, ix: &OwnIndex, cx: &Context, noSrc: &List<Alias>, dest: Int, bl: Int) -> Bool ~ {
-    if !boolAt(&cx.info.needsDrop, dest) { return true; };
+    if !boolAt(&cx.info.needsDrop, dest) && !boolAt(&cx.info.isInteriorMut, dest) { return true; };
     if dest <= 0 || intSetHas(&cx.function.params, dest) || boolAt(&cx.isMutated, dest) || boolAt(&cx.isBorrowRoot, dest) || !readOnlyAnyDef(p, ix, cx, dest) {
         return false;
     };
@@ -825,7 +941,7 @@ fn buildBoxUnboxContext(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
             if st is Statement::Assign {
                 a = st as Statement::Assign;
                 if a.local >= 0 && a.local < size(hasProjDef) {
-                    if isProjection(&a.rv) && boolAt(&info.needsDrop, a.local) {
+                    if isProjection(&a.rv) && (boolAt(&info.needsDrop, a.local) || boolAt(&info.isInteriorMut, a.local)) {
                         hasProjDef.set(a.local, true);
                     } else if a.local < size(hasNonProjDef) {
                         hasNonProjDef.set(a.local, true);
@@ -919,7 +1035,7 @@ fn findPeekBoxBlocks(p: &Program, ix: &OwnIndex, cx: &Context) -> BoxCandPlan ~ 
                 if okHere {
                     if bi < size(candBlocks) { candBlocks.set(bi, true); };
                     anyCandBox = true;
-                } else if boolAt(&cx.info.needsDrop, dest) && dest >= 0 && dest < size(badDests) {
+                } else if (boolAt(&cx.info.needsDrop, dest) || boolAt(&cx.info.isInteriorMut, dest)) && dest >= 0 && dest < size(badDests) {
                     badDests.set(dest, true);
                 };
             };
@@ -1012,7 +1128,7 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
             row.push(cand);
             if st is Statement::Assign {
                 a = st as Statement::Assign;
-                if isProjection(&a.rv) && boolAt(&info.needsDrop, a.local) {
+                if isProjection(&a.rv) && (boolAt(&info.needsDrop, a.local) || boolAt(&info.isInteriorMut, a.local)) {
                     if intAtDef(&defCounts, a.local, 0) = 1 {
                         projected = intSetInsert(projected, a.local);
                         if a.local >= 0 && a.local < size(isProjected) { isProjected.set(a.local, true); };
@@ -1020,7 +1136,7 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
                         hasScrutineeOrMulti = true;
                     };
                 };
-                if boolAt(&info.needsDrop, a.local) {
+                if boolAt(&info.needsDrop, a.local) || boolAt(&info.isInteriorMut, a.local) {
                     dpos = intAtDef(&info.pos, a.local, 0 - 1);
                     if dpos >= 0 && dpos < size(f.locals) {
                         dk = get(&f.locals, dpos).kind;
@@ -1244,7 +1360,7 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
             st = get(&b.stmts, i);
             if st is Statement::Assign && !takesInSites(&cxPost.takes, b.id, i) {
                 a = st as Statement::Assign;
-                if isProjection(&a.rv) && boolAt(&cxPost.info.needsDrop, a.local) && intAtDef(&cxPost.defCounts, a.local, 0) = 1 {
+                if isProjection(&a.rv) && (boolAt(&cxPost.info.needsDrop, a.local) || boolAt(&cxPost.info.isInteriorMut, a.local)) && intAtDef(&cxPost.defCounts, a.local, 0) = 1 {
                     finalProjected = intSetInsert(finalProjected, a.local);
                     if a.local >= 0 && a.local < size(finalIsProjected) { finalIsProjected.set(a.local, true); };
                 };
@@ -1334,7 +1450,7 @@ fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sou
                     if lIsRef {
                         for ro in roles(&rv) {
                             r = operandLocal(&ro.operand);
-                            if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isRefType, r)) { found.push(r); foundRef.push(r); };
+                            if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isInteriorMut, r) || boolAt(&info.isRefType, r)) { found.push(r); foundRef.push(r); };
                         };
                     };
                     if includeAssignProj {
@@ -1357,7 +1473,7 @@ fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sou
                 if lIsRef && st is Statement::AssignRef && (st as Statement::AssignRef).local = l {
                     for ro in roles(&(st as Statement::AssignRef).rv) {
                         r = operandLocal(&ro.operand);
-                        if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isRefType, r)) { found.push(r); foundRef.push(r); };
+                        if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isInteriorMut, r) || boolAt(&info.isRefType, r)) { found.push(r); foundRef.push(r); };
                     };
                 };
                 if st is Statement::Peek && (st as Statement::Peek).local = l {
@@ -1371,7 +1487,7 @@ fn viewOwnersAll(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, sou
                 if lIsRef || (includeAssignProj && isBoxUnboxCallee(p, ix, &c.callee)) {
                     for o in &c.args {
                         r = operandLocal(o);
-                        if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isRefType, r)) {
+                        if r >= 0 && (boolAt(&info.needsDrop, r) || boolAt(&info.isInteriorMut, r) || boolAt(&info.isRefType, r)) {
                             found.push(r);
                             if lIsRef { foundRef.push(r); };
                         };
@@ -1432,7 +1548,7 @@ fn viewDependents(p: &Program, ix: &OwnIndex, cx: &Context, root: Int) -> List<I
                         if allowAddr {
                             hit = false;
                             if a.rv is Rvalue::Borrow && intSetHas(&deps, (a.rv as Rvalue::Borrow).root) { hit = true; };
-                            if !hit && isProjection(&a.rv) && intSetHas(&deps, projectionSource(&a.rv)) && (boolAt(&cx.info.needsDrop, d) || boolAt(&cx.info.isRefType, d) || (dTy is Type::TAddr && boolAt(&addrViews, d))) { hit = true; };
+                            if !hit && isProjection(&a.rv) && intSetHas(&deps, projectionSource(&a.rv)) && (boolAt(&cx.info.needsDrop, d) || boolAt(&cx.info.isInteriorMut, d) || boolAt(&cx.info.isRefType, d) || (dTy is Type::TAddr && boolAt(&addrViews, d))) { hit = true; };
                             if !hit && boolAt(&cx.info.isRefType, d) {
                                 for ro in roles(&a.rv) {
                                     rl = operandLocal(&ro.operand);
@@ -1826,7 +1942,7 @@ fn viewErrors(p: &Program, ix: &OwnIndex, cx: &Context, sources: &List<Alias>) -
     out = [];
     if size(sources) = 0 { return out; };
     for a in sources {
-        if a.source >= 0 && boolAt(&cx.info.needsDrop, a.local) && !boolAt(&cx.allViewPeeks, a.local) {
+        if a.source >= 0 && (boolAt(&cx.info.needsDrop, a.local) || boolAt(&cx.info.isInteriorMut, a.local)) && !boolAt(&cx.allViewPeeks, a.local) {
             rawOwners = viewOwners(p, ix, &cx.function, &cx.info, sources, a.local);
             owners = [];
             for o in &rawOwners {
@@ -1868,8 +1984,11 @@ fn copyErrors(p: &Program, ix: &OwnIndex, f: &Function) -> List<String> ~ {
     for b in &f.blocks { for st in &b.stmts {
         if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Copy {
             d = (st as Statement::Assign).local;
-            if holdsOwnDropFast(p, ix, getLocal(f, d).ty) {
+            dty = getLocal(f, d).ty;
+            if holdsOwnDropFast(p, ix, &dty) {
                 out.push("in ".concatString(&f.name).concatStr(", block ").concat(String::fromInt(b.id)).concatStr(": ").concat(localText(f, d)).concatStr(" would be a copy of a value with a drop that has no Clone of its own, which frees it twice"));
+            } else if interiorMutFast(p, ix, &dty) {
+                out.push("in ".concatString(&f.name).concatStr(", block ").concat(String::fromInt(b.id)).concatStr(": ").concat(localText(f, d)).concatStr(" would be a shallow copy of an interior-mutable value that cannot be copied"));
             };
         };
     }; };

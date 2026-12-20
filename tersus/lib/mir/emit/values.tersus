@@ -1,6 +1,6 @@
 import std::core::types { Option, Result };
 import std::set::set { HashSet };
-import mir::emit::types { Ctx, Held, LT, bytesIn, cloneFieldKindsIn, cloneHelperCallExtraArgsAt, cloneImplCallExtraArgsAt, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, derefAddrElem, dropCallExtraArgs, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, firstAddrElem, functionSymbolIn, global, globalWith, isArray, isListLayout, isNumberWord, isRegAggregate, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, slotsIn, structuralCloneCopiesBoxedOwner, tupleElemOffset };
+import mir::emit::types { Ctx, Held, LT, bytesIn, cloneFieldKindsIn, cloneImplKindsIn, cloneImplName, cloneSymbol, cloneTakesPtr, ctorAt, ctorIndex, derefAddrElem, dropKindsIn, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, firstAddrElem, functionSymbolIn, global, globalWith, isArray, isListLayout, isNumberWord, isRegAggregate, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, resolveAllocLocalWith, slotsIn, structuralCloneCopiesBoxedOwner, tupleElemOffset };
 import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate, canonical };
 import data::codec::codec { Type, intKindOf, intKindLlvmType, parseInt, typeNamedKey, pushIntDigits, FloatKind, floatKindOf, floatKindBits, floatKindLlvmType };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
@@ -26,11 +26,24 @@ fn emptyConstPool() -> ConstPool [{ }] [{ }] {
     return emptyConstPoolWithPrefix(String::new());
 };
 
-struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub temps: List<String>, pub error: String, pub last: String, pub owner: String, pub hasOverflow: Bool };
+struct Gen { pub count: Int, pub lines: List<String>, pub types: List<Type>, pub globals: List<String>, pub temps: List<String>, pub error: String, pub last: String, pub owner: String, pub hasOverflow: Bool, pub peekPtrs: List<Bool> };
 
 impl Clone for Gen { };
 fn newGen(owner: &String) -> Gen [{ }] [{ }] {
-    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), temps: noStrings(), error: String::new(), last: String::new(), owner: clone(owner), hasOverflow: false };
+    return Gen { count: 0, lines: noStrings(), types: noTypes(), globals: noStrings(), temps: noStrings(), error: String::new(), last: String::new(), owner: clone(owner), hasOverflow: false, peekPtrs: [] };
+};
+fn withPeekPtrs(g: Gen, peekPtrs: List<Bool>) -> Gen [{ }] [{ }] {
+    g.peekPtrs = peekPtrs;
+    return g;
+};
+fn isPeekPtr(g: &Gen, l: Int) -> Bool [{ }] [{ }] {
+    return l >= 0 && l < size(&g.peekPtrs) && get(&g.peekPtrs, l);
+};
+fn localAddress(g: Gen, l: Int) -> Gen ~ {
+    if isPeekPtr(&g, l) {
+        return ins(g, "pk", "load ptr, ptr ".thenString(slot(l)));
+    };
+    return giving(g, slot(l));
 };
 
 // The first error is the one that is kept
@@ -150,6 +163,28 @@ fn needsCloneDispatch(cx: &Ctx, t: &Type) -> Bool ~ {
     return false;
 };
 
+fn emitAllocExtraArgs(g: Gen, f: &Function, ks: &List<String>, l: Int, slotOffset: Int, forClone: Bool) -> Gen ~ {
+    g1 = g;
+    out = String::new();
+    ki = 0;
+    while ki < size(ks) [{ affirm ki >= 0; }] shrinks size(ks) - ki {
+        aid = resolveAllocLocalWith(f, l, slotOffset + ki, get(ks, ki), forClone);
+        if aid >= 0 {
+            g1 = localAddress(g1, aid);
+            addr = clone(g1.last);
+            out.pushStrView(", ptr ");
+            out.pushStr(&addr);
+        } else {
+            out.pushStrView(", ptr null");
+        };
+        ki = ki + 1;
+    };
+    return giving(g1, out);
+};
+fn emitDropCallExtraArgs(g: Gen, cx: &Ctx, f: &Function, t: &Type, l: Int) -> Gen ~ {
+    ks = dropKindsIn(cx, t);
+    return emitAllocExtraArgs(g, f, &ks, l, 0, false);
+};
 fn cloneValueAt(g: Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &String, destLocal: Int, slotOffset: Int) -> Gen ~ {
     if t is Type::TBoxedClosure { return failG(g, String::fromStr("a boxed closure cannot be cloned")); };
     if !isAggregate(t) { return copyWords(g, to, from, bytesIn(cx, t)); };
@@ -214,7 +249,9 @@ fn cloneValueAt(g: Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &St
     implName = cloneImplName(cx, t);
     if implName.ok && implName.text = f.name { implName = Res { ok: false, text: String::new() }; };
     if implName.ok {
-        extra = cloneImplCallExtraArgsAt(cx, f, &implName.text, destLocal, slotOffset);
+        iks = cloneImplKindsIn(cx, &implName.text);
+        g1 = emitAllocExtraArgs(g1, f, &iks, destLocal, slotOffset, true);
+        extra = clone(g1.last);
         if isRegAggregate(cx, t) {
             rt = regAggregateText(cx, t);
             argText = "ptr ".thenString(from);
@@ -241,7 +278,9 @@ fn cloneValue(g: Gen, cx: &Ctx, f: &Function, t: &Type, to: &String, from: &Stri
 fn dropSlot(g: Gen, cx: &Ctx, f: &Function, t: &Type, l: Int) -> Gen ~ {
     if !ownsIn(cx, t) { return g; };
     g1 = descriptor(g, cx, t);
-    return emit(g1, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, t)).concatStr("(ptr ").then(slot(l)).then(dropCallExtraArgs(cx, f, t, l)).concatStr(")"));
+    g2 = emitDropCallExtraArgs(g1, cx, f, t, l);
+    dExtra = clone(g2.last);
+    return emit(g2, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, t)).concatStr("(ptr ").then(slot(l)).then(&dExtra).concatStr(")"));
 };
 fn memcpyText(to: &String, from: &String, bytes: Int) -> String [{ }] [{ }] {
     return "call void @llvm.memcpy.p0.p0.i64(ptr ".thenString(to).concatStr(", ptr ").then(from).concatStr(", i64 ").then(showInt(bytes)).concatStr(", i1 false)");
@@ -529,12 +568,12 @@ fn constantValue(g: Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &Constant
 // A constant is built in room of its own; locals are already in disjoint frame slots.
 fn operandAddress(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type, o: &Operand) -> Gen ~ {
     if o is Operand::Const { return constantAggregate(g, pool, cx, ty, (o as Operand::Const).value); };
-    if o is Operand::Copy { return giving(g, slot((o as Operand::Copy).local)); };
+    if o is Operand::Copy { return localAddress(g, (o as Operand::Copy).local); };
     if o is Operand::Move {
         l = (o as Operand::Move).local;
         lt = localTypeOf(f, l);
         if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(l))); };
-        return giving(g, slot(l));
+        return localAddress(g, l);
     };
     return g;
 };
@@ -557,7 +596,7 @@ fn operandValue(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type,
     // (a value held inline is the address of the words it is made of)
     if isAggregate(lt.ty) {
         if moved { return operandAddress(g1, pool, cx, f, lt.ty, o); };
-        return giving(g1, slot(l));
+        return localAddress(g1, l);
     };
     return ins(g1, "v", "load ".thenString(&t).concatStr(", ptr ").then(slot(l)));
 };
@@ -578,8 +617,8 @@ fn dataBase(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Type, o: 
     lt = localTypeOf(f, l);
     if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(l))); };
     // (a Box of the library is the address of what it holds, as a Box is: lib/std/core/types.tersus; its own field is read from it)
-    g1 = g;
-    at = slot(l);
+    g1 = localAddress(g, l);
+    at = clone(g1.last);
     curTy = clone(lt.ty);
     if curTy is Type::TRef || curTy is Type::TMutRef {
         g1 = ins(g1, "b", "load ptr, ptr ".thenString(&at));
@@ -631,9 +670,11 @@ fn arrayPtr(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, elementTy: &Ty
     if o is Operand::Copy { l = (o as Operand::Copy).local; };
     if o is Operand::Move { l = (o as Operand::Move).local; };
     if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(l))); };
-    if isListLayout(cx, &lt.ty) || derefAddrElem(cx, &lt.ty).ok { return ins(g, "a", "load ptr, ptr ".thenString(slot(l))); };
+    g0 = localAddress(g, l);
+    slotAddr = clone(g0.last);
+    if isListLayout(cx, &lt.ty) || derefAddrElem(cx, &lt.ty).ok { return ins(g0, "a", "load ptr, ptr ".thenString(&slotAddr)); };
     if lt.ty is Type::TRef || lt.ty is Type::TMutRef {
-        g1 = ins(g, "a", "load ptr, ptr ".thenString(slot(l)));
+        g1 = ins(g0, "a", "load ptr, ptr ".thenString(&slotAddr));
         at = clone(g1.last);
         inner = Type::TInt;
         if lt.ty is Type::TRef { inner = Box::unbox((lt.ty as Type::TRef).inner); }
@@ -641,7 +682,7 @@ fn arrayPtr(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, elementTy: &Ty
         if isListLayout(cx, &inner) || derefAddrElem(cx, &inner).ok { return ins(g1, "a", "load ptr, ptr ".thenString(&at)); };
         return g1;
     };
-    return giving(g, slot(l));
+    return giving(g0, slotAddr);
 };
 
 // What an element of a list or an array is, ready to be written: the word, or for a value held inline the address of its words
@@ -657,7 +698,9 @@ fn dropElement(g: Gen, cx: &Ctx, f: &Function, elementTy: &Type, base: &String, 
     g1 = elementAddress(g, base, index, bytes);
     p = clone(g1.last);
     g2 = descriptor(g1, cx, elementTy);
-    return emit(g2, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, elementTy)).concatStr("(ptr ").then(&p).then(dropCallExtraArgs(cx, f, elementTy, holderLocal)).concatStr(")"));
+    g3 = emitDropCallExtraArgs(g2, cx, f, elementTy, holderLocal);
+    dExtra = clone(g3.last);
+    return emit(g3, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, elementTy)).concatStr("(ptr ").then(&p).then(&dExtra).concatStr(")"));
 };
 fn writeElement(g: Gen, cx: &Ctx, elementTy: &Type, base: &String, index: &String, value: &String) -> Gen ~ {
     bytes = bytesIn(cx, elementTy);
@@ -699,8 +742,8 @@ fn lastIndex(g: Gen, count: &String) -> Gen [{ }] [{ }] {
 fn placeAddress(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, root: Int, steps: &List<RefStep>) -> Gen ~ {
     lt = localTypeOf(f, root);
     if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(root))); };
-    g1 = g;
-    at = slot(root);
+    g1 = localAddress(g, root);
+    at = clone(g1.last);
     ty = clone(lt.ty);
     // (the root may itself be a reference: a reborrow is to what the reference is to)
     if ty is Type::TRef || ty is Type::TMutRef {
@@ -795,5 +838,5 @@ fn operandPointer(g: Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, o: &Oper
     lt = localTypeOf(f, l);
     if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(l))); };
     if lt.ty is Type::TRef || lt.ty is Type::TMutRef { return operandValue(g, pool, cx, f, lt.ty, o); };
-    return giving(g, slot(l));
+    return localAddress(g, l);
 };

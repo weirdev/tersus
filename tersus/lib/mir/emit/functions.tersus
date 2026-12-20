@@ -1,7 +1,7 @@
 import std::core::types { Option, Result };
 import data::meta::meta { exportSymbolOfAttrs };
 import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, ctorIndex, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn };
-import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, giving, ins, label, loadAt, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, zeroOf };
+import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, giving, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, withPeekPtrs, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
@@ -16,6 +16,19 @@ fn localBorrowedIn(f: &Function, l: Int) -> Bool ~ {
         for st in &b.stmts {
             if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Borrow {
                 if ((st as Statement::Assign).rv as Rvalue::Borrow).root = l { return true; };
+            };
+            if st is Statement::Peek {
+                prv = (st as Statement::Peek).rv;
+                if prv is Rvalue::Use && operandMentionsLocal((prv as Rvalue::Use).o, l) { return true; };
+                if prv is Rvalue::ReadField && operandMentionsLocal((prv as Rvalue::ReadField).o, l) { return true; };
+                if prv is Rvalue::TupleIndex && operandMentionsLocal((prv as Rvalue::TupleIndex).o, l) { return true; };
+                if prv is Rvalue::AsVariant && operandMentionsLocal((prv as Rvalue::AsVariant).o, l) { return true; };
+                if prv is Rvalue::Deref && operandMentionsLocal((prv as Rvalue::Deref).o, l) { return true; };
+                if prv is Rvalue::ListOp {
+                    for o in &(prv as Rvalue::ListOp).args {
+                        if operandMentionsLocal(o, l) { return true; };
+                    };
+                };
             };
         };
     };
@@ -80,8 +93,8 @@ fn callWithFree(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Functio
             if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) {
                 g1 = operandValue(g1, pool, cx, f, given.ty, argument);
             } else {
-                if argument is Operand::Copy { g1 = giving(g1, slot((argument as Operand::Copy).local)); };
-                if argument is Operand::Move { g1 = giving(g1, slot((argument as Operand::Move).local)); };
+                if argument is Operand::Copy { g1 = localAddress(g1, (argument as Operand::Copy).local); };
+                if argument is Operand::Move { g1 = localAddress(g1, (argument as Operand::Move).local); };
                 if !(argument is Operand::Copy) && !(argument is Operand::Move) {
                     g1 = operandValue(g1, pool, cx, f, wanted, argument);
                     if isAggregate(wanted) {
@@ -146,10 +159,12 @@ fn callWithFree(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Functio
         // Only route sret through a scratch temp when an argument could alias `dest`:
         // either `dest` itself is passed as an argument, or `dest`'s address was taken (`localBorrowedIn` / `lentInline`).
         destAliased = localBorrowedIn(f, dest) || lentInline(cx, f, dest);
-        aliasesDest = destAliased && size(args) > 0;
+        aliasesDest = destAliased && (size(args) > 0 || size(receiver.bytes) > 0);
         if !aliasesDest {
             for a in args {
                 if operandMentionsLocal(a, dest) { aliasesDest = true; };
+                if a is Operand::Copy && isPeekPtr(&g2, (a as Operand::Copy).local) { aliasesDest = true; };
+                if a is Operand::Move && isPeekPtr(&g2, (a as Operand::Move).local) { aliasesDest = true; };
             };
         };
         g3 = g2;
@@ -339,9 +354,110 @@ fn tagSwitchEnumLocal(cx: &Ctx, rreads: &List<Int>, b: &MirBlock) -> Int ~ {
     return (iv.o as Operand::Copy).local;
 };
 
+// Identify aggregate locals that are defined exclusively by in-place Statement::Peek projections.
+// Representing these as 8-byte `alloca ptr` views into their source place avoids shallow stack
+// memcpy copies (preventing double-free / lost mutations on RawCell, RefCell, Cell, Mutex, etc.).
+fn isAddressablePeekRv(cx: &Ctx, f: &Function, dest: Int, rv: &Rvalue) -> Bool ~ {
+    if rv is Rvalue::Use {
+        o = (rv as Rvalue::Use).o;
+        if o is Operand::Copy {
+            s = (o as Operand::Copy).local;
+            if s = dest { return false; };
+            slt = localTypeOf(f, s);
+            return slt.ok && isAggregate(&slt.ty);
+        };
+        return false;
+    };
+    if rv is Rvalue::ReadField {
+        o = (rv as Rvalue::ReadField).o;
+        return o is Operand::Copy && (o as Operand::Copy).local != dest;
+    };
+    if rv is Rvalue::TupleIndex {
+        o = (rv as Rvalue::TupleIndex).o;
+        return o is Operand::Copy && (o as Operand::Copy).local != dest;
+    };
+    if rv is Rvalue::AsVariant {
+        o = (rv as Rvalue::AsVariant).o;
+        return o is Operand::Copy && (o as Operand::Copy).local != dest;
+    };
+    if rv is Rvalue::Deref {
+        o = (rv as Rvalue::Deref).o;
+        if o is Operand::Copy {
+            s = (o as Operand::Copy).local;
+            if s = dest { return false; };
+            slt = localTypeOf(f, s);
+            return slt.ok && (slt.ty is Type::TRef || slt.ty is Type::TMutRef || lentInline(cx, f, s) || isAggregate(&slt.ty));
+        };
+        return false;
+    };
+    if rv is Rvalue::ListOp {
+        lo = rv as Rvalue::ListOp;
+        op = lo.op;
+        n = size(&lo.args);
+        if n > 0 && ((op is MirIntrinsic::Get && n = 2)
+            || ((op is MirIntrinsic::First || op is MirIntrinsic::Last) && n = 1)
+            || ((op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt) && n = 2)
+            || (op is MirIntrinsic::UninitGet && n = 1)) {
+            a0 = get(&lo.args, 0);
+            return a0 is Operand::Copy && (a0 as Operand::Copy).local != dest;
+        };
+        return false;
+    };
+    return false;
+};
+fn computePeekPtrLocals(cx: &Ctx, f: &Function) -> List<Bool> ~ {
+    span = localSpan(&f.locals);
+    if span <= 1 { return []; };
+    ok = makeBools(span, false);
+    hasPeek = makeBools(span, false);
+    for d in &f.locals {
+        if d.id > 0 && d.id < span && isAggregate(&d.ty) && bytesIn(cx, &d.ty) > 0 {
+            ok = safeSetBool(ok, d.id, true);
+        };
+    };
+    for p in &f.params {
+        if p >= 0 && p < span { ok = safeSetBool(ok, p, false); };
+    };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Peek {
+                pk = st as Statement::Peek;
+                if pk.local > 0 && pk.local < span {
+                    if isAddressablePeekRv(cx, f, pk.local, &pk.rv) {
+                        hasPeek = safeSetBool(hasPeek, pk.local, true);
+                    } else {
+                        ok = safeSetBool(ok, pk.local, false);
+                    };
+                };
+            } else if st is Statement::Assign {
+                d = (st as Statement::Assign).local;
+                if d >= 0 && d < span { ok = safeSetBool(ok, d, false); };
+            } else if st is Statement::AssignRef {
+                d = (st as Statement::AssignRef).local;
+                if d >= 0 && d < span { ok = safeSetBool(ok, d, false); };
+            } else if st is Statement::Drop {
+                d = (st as Statement::Drop).local;
+                if d >= 0 && d < span { ok = safeSetBool(ok, d, false); };
+            } else if st is Statement::Dissolve {
+                d = (st as Statement::Dissolve).local;
+                if d >= 0 && d < span { ok = safeSetBool(ok, d, false); };
+            };
+        };
+        if b.term is Terminator::Call {
+            cd = (b.term as Terminator::Call).dest;
+            if cd >= 0 && cd < span { ok = safeSetBool(ok, cd, false); };
+        };
+    };
+    out = makeBools(span, false);
+    for i in 1..span {
+        if boolAt(&ok, i) && boolAt(&hasPeek, i) { out = safeSetBool(out, i, true); };
+    };
+    return out;
+};
+
 // The lines of the blocks of a function, lowering 3+ IsVariant chains on the same enum local to LLVM `switch i32`
 fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ {
-    g = newGen(f.name);
+    g = withPeekPtrs(newGen(f.name), computePeekPtrLocals(cx, f));
     if size(f.blocks) = 0 { return g; };
     span = localSpan(&f.locals);
     bspan = blockSpan(&f.blocks);
@@ -802,7 +918,11 @@ fn emitFunction(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, pool: &mut
     while j < size(f.locals) && j < size(localTexts) [{ affirm j >= 0; affirm j <= size(f.locals); affirm j <= size(localTexts); }] ~ {
         d = get(f.locals, j);
         if !lentInline(cx, f, d.id) && !(directRet && d.id = 0) {
-            lines.push("    ".thenString(slot(d.id)).concatStr(" = alloca ").then(get(localTexts, j)));
+            if boolAt(&body.peekPtrs, d.id) {
+                lines.push("    ".thenString(slot(d.id)).concatStr(" = alloca ptr"));
+            } else {
+                lines.push("    ".thenString(slot(d.id)).concatStr(" = alloca ").then(get(localTexts, j)));
+            };
         };
         j = j + 1;
     };

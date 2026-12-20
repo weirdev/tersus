@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::codec::codec { GenericArg, Region, Type, Size, Token, Parsed, namedTypeName, typeNamedKey };
-import data::defs::defs { defBaseDef, defBaseModelAttr };
+import data::defs::defs { LangItem, defTypeIndexMap, defNameByLangItem, defBaseDef, defBaseModelAttr };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::meta::meta { LocalKind };
 import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, derefAddrInner, firstAddrInner, isStructuralCloneContainerDecl, computeProgramDropTable, typeNeedsDropWithFlags, typeDeclDefId, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, Field, Variant, TypeDecl };
@@ -61,6 +61,7 @@ struct OwnIndex {
     pub typeHasRef: List<Bool>,
     pub typeHasMutRef: List<Bool>,
     pub fieldHoldsRef: List<Bool>,
+    pub typeInteriorMut: List<Bool>,
 };
 struct LocalInfo {
     pub span: Int,
@@ -68,6 +69,7 @@ struct LocalInfo {
     pub isRef: List<Bool>,
     pub isMutRef: List<Bool>,
     pub needsDrop: List<Bool>,
+    pub isInteriorMut: List<Bool>,
     pub isRefType: List<Bool>,
     pub mayHoldMutRef: List<Bool>,
     pub holdsOwnDrop: List<Bool>,
@@ -641,7 +643,7 @@ fn stepsType(p: &Program, start: &Type, steps: &List<RefStep>) -> Type ~ {
 };
 fn isProjection(rv: &Rvalue) -> Bool {
     if rv is Rvalue::ReadField || rv is Rvalue::TupleIndex || rv is Rvalue::Deref || rv is Rvalue::AsVariant { return true; };
-    if rv is Rvalue::ListOp { op = (rv as Rvalue::ListOp).op; return op is MirIntrinsic::First || op is MirIntrinsic::Last || op is MirIntrinsic::Get || op is MirIntrinsic::AddrGet || op is MirIntrinsic::UninitGet; };
+    if rv is Rvalue::ListOp { op = (rv as Rvalue::ListOp).op; return op is MirIntrinsic::First || op is MirIntrinsic::Last || op is MirIntrinsic::Get || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::UninitGet; };
     return false;
 };
 fn projectionSource(rv: &Rvalue) -> Int ~ {
@@ -887,6 +889,93 @@ fn ownClonesIndexed(p: &Program, fnIdx: &HashMap<String, Int>) -> List<OwnClone>
     };
     return out;
 };
+fn isInteriorMutDefId(p: &Program, defId: Int) -> Bool ~ {
+    bd = defBaseDef(&p.defs, defId);
+    if bd < 0 || bd >= size(&p.defs) { return false; };
+    d = get(&p.defs, bd);
+    if d.langItem is Option::Some {
+        if (d.langItem as Option::Some).value = LangItem::RawCell { return true; };
+    };
+    for a in &d.attrs {
+        if a.name.eqStr("localInvariant") { return true; };
+    };
+    return false;
+};
+fn isInteriorMutDefOwn(p: &Program, typeDefIds: &HashMap<String, Int>, name: &String) -> Bool ~ {
+    tid = HashMap::lookup(typeDefIds, name, 0 - 1);
+    if tid < 0 || tid >= size(&p.defs) { return false; };
+    return isInteriorMutDefId(p, tid);
+};
+fn typeIsInteriorMutStep(p: &Program, ctorOwner: &HashMap<String, Int>, typeDefIds: &HashMap<String, Int>, rawCellPrefix: &String, flags: &List<Bool>, t: &Type) -> Bool ~ {
+    if t is Type::TUninit { return typeIsInteriorMutStep(p, ctorOwner, typeDefIds, rawCellPrefix, flags, Box::unbox((t as Type::TUninit).inner)); };
+    if t is Type::TArray { return typeIsInteriorMutStep(p, ctorOwner, typeDefIds, rawCellPrefix, flags, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TTuple {
+        for e in &(t as Type::TTuple).elems {
+            if typeIsInteriorMutStep(p, ctorOwner, typeDefIds, rawCellPrefix, flags, e) { return true; };
+        };
+        return false;
+    };
+    if t is Type::TNamed {
+        n = t as Type::TNamed;
+        if isInteriorMutDefId(p, n.defId) { return true; };
+        nm = typeNamedKey(t);
+        base = n.base;
+        if isInteriorMutDefOwn(p, typeDefIds, &nm) || isInteriorMutDefOwn(p, typeDefIds, &base) { return true; };
+        if size(&rawCellPrefix.bytes) > 0 && nm.startsWith(rawCellPrefix.asStr()) { return true; };
+        at = declIndex(p, &nm);
+        if at < 0 { at = declIndex(p, &base); };
+        return at >= 0 && at < size(flags) && get(flags, at);
+    };
+    if t is Type::TVariant {
+        at = HashMap::lookup(ctorOwner, &(t as Type::TVariant).name, 0 - 1);
+        return at >= 0 && at < size(flags) && get(flags, at);
+    };
+    return false;
+};
+fn declIsInteriorMutStep(p: &Program, ctorOwner: &HashMap<String, Int>, typeDefIds: &HashMap<String, Int>, rawCellPrefix: &String, flags: &List<Bool>, d: &TypeDecl) -> Bool ~ {
+    if isInteriorMutDefId(p, typeDeclDefId(d)) { return true; };
+    dn = declName(d);
+    if isInteriorMutDefOwn(p, typeDefIds, &dn) { return true; };
+    if size(&rawCellPrefix.bytes) > 0 && dn.startsWith(rawCellPrefix.asStr()) { return true; };
+    if d is TypeDecl::DStruct {
+        for f in &(d as TypeDecl::DStruct).fields {
+            if typeIsInteriorMutStep(p, ctorOwner, typeDefIds, rawCellPrefix, flags, &f.ty) { return true; };
+        };
+        return false;
+    };
+    for v in &(d as TypeDecl::DEnum).variants {
+        for f in &v.fields {
+            if typeIsInteriorMutStep(p, ctorOwner, typeDefIds, rawCellPrefix, flags, &f.ty) { return true; };
+        };
+    };
+    return false;
+};
+// Tracks inline interior-mutable payloads (`RawCell` / `@localInvariant`) that cannot be
+// shallow-copied; heap-indirect `Addr`/`Block` are intentionally excluded here (unlike emitter's
+// `containsInteriorMutGo`, which also checks `Addr`/`Block` for LLVM `readonly` param attributes).
+fn interiorMutFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
+    if t is Type::TUninit { return interiorMutFast(p, ix, Box::unbox((t as Type::TUninit).inner)); };
+    if t is Type::TArray { return interiorMutFast(p, ix, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TTuple {
+        for e in &(t as Type::TTuple).elems {
+            if interiorMutFast(p, ix, e) { return true; };
+        };
+        return false;
+    };
+    if t is Type::TNamed {
+        n = t as Type::TNamed;
+        if isInteriorMutDefId(p, n.defId) { return true; };
+        nm = typeNamedKey(t);
+        at = declIndex(p, &nm);
+        if at < 0 { at = declIndex(p, &n.base); };
+        return at >= 0 && at < size(&ix.typeInteriorMut) && get(&ix.typeInteriorMut, at);
+    };
+    if t is Type::TVariant {
+        at = HashMap::lookup(&ix.ctorOwner, &(t as Type::TVariant).name, 0 - 1);
+        return at >= 0 && at < size(&ix.typeInteriorMut) && get(&ix.typeInteriorMut, at);
+    };
+    return false;
+};
 fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
     fnIdx = emptyOwnIntMap();
     for i in 0..size(p.functions) {
@@ -939,6 +1028,22 @@ fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
             };
         };
     };
+    typeDefIds = defTypeIndexMap(&p.defs);
+    rawCellBase = defNameByLangItem(&p.defs, LangItem::RawCell);
+    rawCellPrefix = if size(&rawCellBase.bytes) > 0 { clone(rawCellBase).concatStr("<") } else { String::new() };
+    typeInteriorMut = makeBools(nt, false);
+    imChanged = true;
+    while imChanged [{ affirm size(typeInteriorMut) = nt; }] ~ {
+        imChanged = false;
+        for i in 0..nt [{ affirm size(typeInteriorMut) = nt; }] {
+            if !get(&typeInteriorMut, i) {
+                if declIsInteriorMutStep(p, &ctorOwner, &typeDefIds, &rawCellPrefix, &typeInteriorMut, get(&p.types, i)) {
+                    typeInteriorMut.set(i, true);
+                    imChanged = true;
+                };
+            };
+        };
+    };
     holders = dropHoldersIndexed(p, &fnIdx);
     holderSet = HashSet::new();
     for h in &holders { holderSet.insert(clone(h)); };
@@ -955,6 +1060,7 @@ fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
         typeHasRef: typeHasRef,
         typeHasMutRef: typeHasMutRef,
         fieldHoldsRef: fieldHoldsRef,
+        typeInteriorMut: typeInteriorMut,
     };
 };
 fn setBoolAt(xs: List<Bool>, idx: Int, val: Bool) -> List<Bool> [{ }] [{ affirm size(return) = size(xs); }] {
@@ -971,6 +1077,7 @@ fn buildLocalInfo(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, borrowed
     isRef = makeBools(span, false);
     isMutRef = makeBools(span, false);
     nd = makeBools(span, false);
+    im = makeBools(span, false);
     rt = makeBools(span, false);
     mrt = makeBools(span, false);
     hod = makeBools(span, false);
@@ -984,6 +1091,7 @@ fn buildLocalInfo(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, borrowed
             if d.ty is Type::TRef { isRef = setBoolAt(isRef, id, true); };
             if d.ty is Type::TMutRef { isRef = setBoolAt(isRef, id, true); isMutRef = setBoolAt(isMutRef, id, true); };
             if needsDropFast(p, ix, &d.ty) { nd = setBoolAt(nd, id, true); };
+            if interiorMutFast(p, ix, &d.ty) { im = setBoolAt(im, id, true); };
             if referenceTypeFast(p, ix, &d.ty) { rt = setBoolAt(rt, id, true); };
             if mayHoldMutRefFast(p, ix, &d.ty) { mrt = setBoolAt(mrt, id, true); };
             if holdsOwnDropFast(p, ix, &d.ty) { hod = setBoolAt(hod, id, true); };
@@ -997,6 +1105,7 @@ fn buildLocalInfo(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, borrowed
         isRef: isRef,
         isMutRef: isMutRef,
         needsDrop: nd,
+        isInteriorMut: im,
         isRefType: rt,
         mayHoldMutRef: mrt,
         holdsOwnDrop: hod,
