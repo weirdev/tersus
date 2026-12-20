@@ -5,7 +5,7 @@ import mir::support::support { Layout, showInt, joinWith, renderSize, lookupDecl
 import data::codec::codec { GenericArg, Region, Token, Size, Type, wordKindName, quoted, isWord, isRegionParamName, regionParamBase, namedTypeName, typeNamedKey, Lifetime, newLine, floatKindName };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic };
 import data::meta::meta { LocalKind };
-import data::defs::defs { DefEntry, defIsGhost, defBaseName, printDefs };
+import data::defs::defs { DefEntry, DefKind, defIsGhost, defBaseName, defCanonicalName, printDefs };
 
 // The ghosts of a program, erased by a program in Tersus. The host runs this on every program (MirHousekeeping) after validation and before anything else. It is checked against the erasure it replaced by TestMirErase.
 // It reads the MIR as data before its ghosts are erased (`tersus mir --ghost-data`, version 2 of the data in MirData: the types
@@ -176,12 +176,12 @@ fn noLocalInfo() -> LocalInfo [{ }] [{ }] {
     return LocalInfo { ghostBool: false, position: -1 };
 };
 fn isGhostTypeName(defs: &List<DefEntry>, meta: &ProgramMeta, defId: Int, name: &String) -> Bool ~ {
-    if defId >= 0 && defIsGhost(defs, defId) { return true; };
-    if HashSet::contains(&meta.ghostTypes, name) { return true; };
     if defId >= 0 {
+        if defIsGhost(defs, defId) { return true; };
         base = defBaseName(defs, defId);
         if size(&base.bytes) > 0 && HashSet::contains(&meta.ghostTypes, &base) { return true; };
     };
+    if HashSet::contains(&meta.ghostTypes, name) { return true; };
     return false;
 };
 fn stripBracketCopyBase(name: &String) -> String ~ {
@@ -201,14 +201,14 @@ fn stripBracketCopyBase(name: &String) -> String ~ {
     return String::new();
 };
 fn isGhostFnName(defs: &List<DefEntry>, meta: &ProgramMeta, defId: Int, name: &String) -> Bool ~ {
-    if defId >= 0 && defIsGhost(defs, defId) { return true; };
-    if HashSet::contains(&meta.ghostFns, name) { return true; };
-    baseCopy = stripBracketCopyBase(name);
-    if size(&baseCopy.bytes) > 0 && HashSet::contains(&meta.ghostFns, &baseCopy) { return true; };
     if defId >= 0 {
+        if defIsGhost(defs, defId) { return true; };
         base = defBaseName(defs, defId);
         if size(&base.bytes) > 0 && HashSet::contains(&meta.ghostFns, &base) { return true; };
     };
+    if HashSet::contains(&meta.ghostFns, name) { return true; };
+    baseCopy = stripBracketCopyBase(name);
+    if size(&baseCopy.bytes) > 0 && HashSet::contains(&meta.ghostFns, &baseCopy) { return true; };
     return false;
 };
 fn isGhostCallee(defs: &List<DefEntry>, meta: &ProgramMeta, callee: &Operand) -> Bool ~ {
@@ -221,6 +221,20 @@ fn isGhostCallee(defs: &List<DefEntry>, meta: &ProgramMeta, callee: &Operand) ->
     };
     return false;
 };
+struct GhostIndex { pub structs: HashSet<String>, pub variantOwners: HashMap<String, Int> };
+fn buildVariantOwners(defs: &List<DefEntry>) -> HashMap<String, Int> [{ }] [{ }] {
+    let out: HashMap<String, Int> = HashMap::new();
+    i = 0;
+    n = size(defs);
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(defs); }] shrinks n - i {
+        d = &get(defs, i);
+        if (*d).kind = DefKind::Variant && (*d).owner >= 0 {
+            out.insert(clone((*d).canonicalName), (*d).owner);
+        };
+        i = i + 1;
+    };
+    return out;
+};
 fn beforeColon(s: &String) -> String [{ }] [{ }] {
     i = 0;
     n = size(s.bytes);
@@ -232,20 +246,27 @@ fn beforeColon(s: &String) -> String [{ }] [{ }] {
 };
 
 // Whether a type is only for the validator, using a precomputed set of all-ghost struct names.
-fn isGhostTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, t: &Type, depth: Int) -> Bool ~ {
+fn isGhostTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, t: &Type, depth: Int) -> Bool ~ {
     if depth > 16 { return false; };
     if t is Type::TBlock { return true; };
     if t is Type::TRef { return isGhostTypeIn(defs, meta, ghostStructs, Box::unbox((t as Type::TRef).inner), depth + 1); };
     if t is Type::TMutRef { return isGhostTypeIn(defs, meta, ghostStructs, Box::unbox((t as Type::TMutRef).inner), depth + 1); };
     if t is Type::TVariant {
-        vowner = beforeColon((t as Type::TVariant).name);
+        vname = (t as Type::TVariant).name;
+        vIdx = ghostStructs.variantOwners.lookupIndex(&vname);
+        if vIdx >= 0 {
+            ownerId = *ghostStructs.variantOwners.valueRefAt(vIdx);
+            ownerName = defCanonicalName(defs, ownerId);
+            return isGhostTypeName(defs, meta, ownerId, &ownerName);
+        };
+        vowner = beforeColon(&vname);
         return isGhostTypeName(defs, meta, 0 - 1, &vowner);
     };
     if t is Type::TNamed {
         nt = t as Type::TNamed;
         nm = typeNamedKey(t);
         if isGhostTypeName(defs, meta, nt.defId, &nm) { return true; };
-        return HashSet::contains(ghostStructs, &nm);
+        return HashSet::contains(&ghostStructs.structs, &nm);
     };
     if t is Type::TTuple {
         es = (t as Type::TTuple).elems;
@@ -255,7 +276,7 @@ fn isGhostTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashS
     };
     return false;
 };
-fn eraseTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, t: &Type, depth: Int) -> Type ~ {
+fn eraseTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, t: &Type, depth: Int) -> Type ~ {
     if depth > 24 { return clone(t); };
     r = clone(t);
     match clone(t) {
@@ -336,7 +357,7 @@ fn unwrapTupleProjectionType(p: &Program, tupleTy: &Type) -> Type ~ {
     };
     return ty;
 };
-fn remapTupleIndex(p: &Program, ghostStructs: &HashSet<String>, tupleTy: &Type, index: Int) -> Int ~ {
+fn remapTupleIndex(p: &Program, ghostStructs: &GhostIndex, tupleTy: &Type, index: Int) -> Int ~ {
     ty = unwrapTupleProjectionType(p, tupleTy);
     if !(ty is Type::TTuple) || index <= 0 { return index; };
     es = (ty as Type::TTuple).elems;
@@ -360,7 +381,7 @@ fn unErasedOperandType(f: &Function, locals: &HashMap<Int, LocalInfo>, o: &Opera
     if o is Operand::Move { return unErasedLocalType(f, locals, (o as Operand::Move).local); };
     return Type::TInt;
 };
-fn refTargetIsGhost(p: &Program, ghostStructs: &HashSet<String>, rootTy: &Type, steps: &List<RefStep>) -> Bool ~ {
+fn refTargetIsGhost(p: &Program, ghostStructs: &GhostIndex, rootTy: &Type, steps: &List<RefStep>) -> Bool ~ {
     types = &p.types;
     ty = clone(rootTy);
     for s in steps {
@@ -409,7 +430,7 @@ fn refTargetIsGhost(p: &Program, ghostStructs: &HashSet<String>, rootTy: &Type, 
     };
     return isGhostTypeIn(&p.defs, &p.meta, ghostStructs, &ty, 0);
 };
-fn eraseRefSteps(p: &Program, ghostStructs: &HashSet<String>, rootTy: &Type, steps: &List<RefStep>) -> List<RefStep> ~ {
+fn eraseRefSteps(p: &Program, ghostStructs: &GhostIndex, rootTy: &Type, steps: &List<RefStep>) -> List<RefStep> ~ {
     hasTupleIdx = false;
     for si in 0..size(steps) {
         if (*(&get(*steps, si))) is RefStep::TupleIndex { hasTupleIdx = true; };
@@ -478,8 +499,8 @@ fn eraseRefSteps(p: &Program, ghostStructs: &HashSet<String>, rootTy: &Type, ste
     };
     return out;
 };
-fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>) -> HashSet<String> ~ {
-    let out: HashSet<String> = HashSet::new();
+fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>) -> GhostIndex ~ {
+    gi = GhostIndex { structs: HashSet::new(), variantOwners: buildVariantOwners(defs) };
     changed = true;
     round = 0;
     while changed && round < 16 [{ affirm round >= 0; affirm round <= 16; }] shrinks 16 - round {
@@ -487,13 +508,13 @@ fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<Typ
         for d in types {
             if d is TypeDecl::DStruct {
                 sd = d as TypeDecl::DStruct;
-                if size(&sd.fields) > 0 && !HashSet::contains(&out, &sd.name) && !isGhostTypeName(defs, meta, sd.defId, &sd.name) {
+                if size(&sd.fields) > 0 && !HashSet::contains(&gi.structs, &sd.name) && !isGhostTypeName(defs, meta, sd.defId, &sd.name) {
                     allGhost = true;
                     for fd in &sd.fields {
-                        if allGhost && !isGhostTypeIn(defs, meta, &out, &fd.ty, 0) { allGhost = false; };
+                        if allGhost && !isGhostTypeIn(defs, meta, &gi, &fd.ty, 0) { allGhost = false; };
                     };
                     if allGhost {
-                        out.insert(clone(sd.name));
+                        gi.structs.insert(clone(sd.name));
                         changed = true;
                     };
                 };
@@ -501,7 +522,7 @@ fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<Typ
         };
         round = round + 1;
     };
-    return out;
+    return gi;
 };
 
 // Whether a type is only for the validator: a permission, a ghost struct/enum, a reference to one, or a struct made only of them
@@ -518,7 +539,7 @@ fn ghostType(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>, 
 fn emptyLocalIndex() -> HashMap<Int, LocalInfo> [{ }] [{ }] {
     return HashMap::new();
 };
-fn localInfo(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, d: &LocalDecl, position: Int) -> LocalInfo ~ {
+fn localInfo(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, d: &LocalDecl, position: Int) -> LocalInfo ~ {
     return LocalInfo { ghostBool: isGhostTypeIn(defs, meta, ghostStructs, &d.ty, 0), position: position };
 };
 fn rvalueUsesGhostLocal(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~ {
@@ -539,7 +560,7 @@ fn rvalueUsesGhostLocal(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~
     if rv is Rvalue::ListOp { return isGhostIntrinsic((rv as Rvalue::ListOp).op); };
     return false;
 };
-fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, f: &Function) -> HashMap<Int, LocalInfo> ~ {
+fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, f: &Function) -> HashMap<Int, LocalInfo> ~ {
     locals = emptyLocalIndex();
     nLocs = size(&f.locals);
     i = 0;
@@ -610,7 +631,7 @@ fn runtimeOperands(locals: &HashMap<Int, LocalInfo>, os: &List<Operand>) -> List
     };
     return out;
 };
-fn eraseRvalue(p: &Program, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
+fn eraseRvalue(p: &Program, ghostStructs: &GhostIndex, f: &Function, locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Rvalue ~ {
     if rv is Rvalue::ListOp {
         lo = rv as Rvalue::ListOp;
         if lo.op is MirIntrinsic::BlockRetire { return Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } }; };
@@ -659,7 +680,7 @@ fn eraseRvalue(p: &Program, ghostStructs: &HashSet<String>, f: &Function, locals
     };
     return clone(rv);
 };
-fn eraseStatement(p: &Program, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Statement> ~ {
+fn eraseStatement(p: &Program, ghostStructs: &GhostIndex, f: &Function, locals: &HashMap<Int, LocalInfo>, st: &Statement) -> List<Statement> ~ {
     out = [];
     if st is Statement::Assign {
         a = st as Statement::Assign;
@@ -849,7 +870,7 @@ fn ghostCallRegionHints(allFns: &List<Function>, f: &Function, locals: &HashMap<
     if !anyNonEmpty { return []; };
     return hints;
 };
-fn eraseFunction(p: &Program, ghostStructs: &HashSet<String>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
+fn eraseFunction(p: &Program, ghostStructs: &GhostIndex, f: &Function, locals: &HashMap<Int, LocalInfo>) -> Function ~ {
     allFns = &p.functions;
     defs = &p.defs;
     meta = &p.meta;
@@ -951,7 +972,7 @@ fn eraseFunction(p: &Program, ghostStructs: &HashSet<String>, f: &Function, loca
         locals: keptLocals, blocks: blocks,
     };
 };
-fn eraseDeclsWith(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &HashSet<String>, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
+fn eraseDeclsWith(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, types: &List<TypeDecl>) -> List<TypeDecl> ~ {
     out = [];
     for d in types {
         match clone(d) {
@@ -1427,7 +1448,7 @@ fn plainProgram(p: &Program) -> Program ~ {
     for fi in 0..size(&p.functions) { functions.push(plainFunction(&get(p.functions, fi))); };
     return Program { defs: clone(p.defs), types: types, functions: functions, entry: plainFunction(&p.entry), meta: clone(p.meta) };
 };
-fn eraseProgram(p: &Program, ghostStructs: &HashSet<String>, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Program ~ {
+fn eraseProgram(p: &Program, ghostStructs: &GhostIndex, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Program ~ {
     types = eraseDeclsWith(&p.defs, &p.meta, ghostStructs, &p.types);
     functions = [];
     nFns = size(&p.functions);
@@ -1566,7 +1587,7 @@ struct ErasedSlot { pub idx: Int, pub text: String };
 
 fn eraseStripe(
     prog: &Program,
-    ghostStructs: &HashSet<String>,
+    ghostStructs: &GhostIndex,
     indexes: &List<HashMap<Int, LocalInfo>>,
     order: &List<Int>,
     workers: Int,
@@ -1604,7 +1625,7 @@ fn scatterErasedSlots(items: List<ErasedSlot>, outTexts: &mut List<String>) -> I
     return 0;
 };
 
-fn eraseLinesParallel(prog: &Program, ghostStructs: &HashSet<String>, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Bool ~ {
+fn eraseLinesParallel(prog: &Program, ghostStructs: &GhostIndex, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Bool ~ {
     nFns = size(&prog.functions);
     if nFns < 64 || size(indexes) != nFns { return false; };
     order = lptFnOrder(&prog.functions);
