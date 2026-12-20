@@ -1,11 +1,11 @@
 import std::core::types { Option };
 import data::codec::codec { catStrS, catSStr, Token, Type, catStrings, typeAt, typeNamedKey, primitiveFromWire, primitiveName };
-import data::defs::defs { DefKind, defAt, defCanonicalName, defBaseName, defFnIndexMap };
+import data::defs::defs { DefKind, defAt, defCanonicalName, defBaseName, defFnIndexMap, defNameByLangItem, langItemFromRoleName };
 import data::meta::meta { hasMirAttr };
 import data::ast::ast { AstNode, AstProof, AstExpression, AstValue, AstValidation, AstRule, AstStatement };
 import data::reader::reader { nodeKind, nodeRefs, nameValue };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex };
-import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intsEnd, intToken, isWrapperTypeTag, name, numberAt, operandEnd, namesEnd, runtimeRefs, sizeEnd, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, wordIs, word, quotedAt };
+import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intsEnd, intToken, isRefAt, isWrapperTypeTag, name, numberAt, operandEnd, namesEnd, refInnerAt, runtimeRefs, sizeEnd, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, wordIs, word, quotedAt };
 import mir::full::records { nodeAt, statementAt, envStart, envEnd, envEntries, envTokens, replaceEnv, EnvEntry };
 import mir::full::environments { replaceEnvBase };
 import mir::instances::names { instanceNameAt };
@@ -255,6 +255,7 @@ fn typePositions(ts: &List<Token>, pos: Int) -> List<Int> ~ {
         return out;
     };
     if wordIs(ts, pos, "forall") { return typePositions(ts, namesEnd(ts, namesEnd(ts, pos + 1))); };
+    if isRefAt(ts, pos) { return typePositions(ts, refInnerAt(ts, pos)); };
     tag = textStrAt(ts, pos);
     if !quotedAt(ts, pos) && isWrapperTypeTag(&tag) { return typePositions(ts, pos + 1); };
     return [];
@@ -425,8 +426,8 @@ fn keptFunctions(functions: &List<FullFunction>, kept: &HashSet<String>) -> List
 };
 // The provider the program's checked protocols give a role ("" for none: data written without them)
 fn storageRole(p: &FullProgram, role: &String) -> String ~ {
-    i = rowIndex(&p.protocols, role);
-    if i >= 0 && i < size(p.protocols) { return textAt(&get(p.protocols, i).tokens, 2); };
+    li = langItemFromRoleName(role);
+    if li is Option::Some { return defNameByLangItem(&p.defs, (li as Option::Some).value); };
     return String::new();
 };
 struct TypeText { pub text: String, pub end: Int };
@@ -434,7 +435,6 @@ impl Clone for TypeText { };
 // A size as the rendered name of an instance writes it (Types.renderSizeForName)
 fn sizeText(ts: &List<Token>, p: Int) -> TypeText ~ {
     end = sizeEnd(ts, p);
-    if wordIs(ts, p, "any") { return TypeText { text: String::fromStr("?"), end: end }; };
     if wordIs(ts, p, "v") { return TypeText { text: catStrS("_", textAt(ts, p + 1)), end: end }; };
     if wordIs(ts, p, "sassoc") {
         st = typeText(ts, p + 1);
@@ -529,6 +529,13 @@ fn typeText(ts: &List<Token>, p: Int) -> TypeText ~ {
         d3 = out.pushStr(&r.text);
         return TypeText { text: out, end: end };
     };
+    if w.same("lref") {
+        innerL = typeText(ts, p + 2);
+        lt = textStrAt(ts, p + 1);
+        out = String { bytes: List::withCapacity(lt.bytes.len + size(&innerL.text.bytes) + 2) };
+        d0 = out.pushByte(toByte(38)); d1 = out.pushStrView(&lt); d2 = out.pushByte(toByte(32)); d3 = out.pushStr(&innerL.text);
+        return TypeText { text: out, end: end };
+    };
     inner = typeText(ts, p + 1);
     if w.same("array") {
         s = sizeText(ts, inner.end);
@@ -558,6 +565,11 @@ fn typeText(ts: &List<Token>, p: Int) -> TypeText ~ {
     if w.same("ref") {
         out = String { bytes: List::withCapacity(size(&inner.text.bytes) + 1) };
         d0 = out.pushByte(toByte(38)); d1 = out.pushStr(&inner.text);
+        return TypeText { text: out, end: end };
+    };
+    if w.same("sref") {
+        out = String { bytes: List::withCapacity(size(&inner.text.bytes) + 9) };
+        d0 = out.pushStrView("&'static "); d1 = out.pushStr(&inner.text);
         return TypeText { text: out, end: end };
     };
     if w.same("mutref") {
@@ -591,7 +603,8 @@ fn listImage(ts: &List<Token>, p: Int, list: &String, box: &String) -> List<Toke
         return out;
     };
     if w.same("array") { at = typeEnd(ts, p + 1); inner = listImage(ts, p + 1, list, box); sizeTokens = sliceTokens(ts, at, end); return appendTokens(appendTokens([word(String::fromStr("array"))], &inner), &sizeTokens); };
-    if w.same("addr") || w.same("uninit") || w.same("ref") || w.same("mutref") { inner = listImage(ts, p + 1, list, box); return appendTokens([word(w.toString())], &inner); };
+    if w.same("lref") && p >= 0 && p + 1 < size(ts) { inner = listImage(ts, p + 2, list, box); return appendTokens([word(String::fromStr("lref")), clone(get(ts, p + 1))], &inner); };
+    if w.same("addr") || w.same("uninit") || w.same("ref") || w.same("sref") || w.same("mutref") { inner = listImage(ts, p + 1, list, box); return appendTokens([word(w.toString())], &inner); };
     if w.same("fn") {
         n = numberAt(ts, p + 1); out = sliceTokens(ts, p, p + 2); at = p + 2;
         if n > 0 { for i in 0..n { a = listImage(ts, at, list, box); out = appendTokens(out, &a); at = typeEnd(ts, at); }; };
@@ -684,11 +697,11 @@ fn localTypeOf(f: &FullFunction, local: Int) -> List<Token> ~ {
 // The starts of the operands of an rvalue at p
 fn rvalueOperands(ts: &List<Token>, p: Int) -> List<Int> ~ {
     w = textStrAt(ts, p);
-    if w.same("use") || w.same("makebox") || w.same("unbox") || w.same("unsize") || w.same("clone") || w.same("deref") || w.same("readfield") || w.same("tupleindex") || w.same("isvariant") || w.same("asvariant") { return [p + 1]; };
+    if w.same("use") || w.same("clone") || w.same("deref") || w.same("readfield") || w.same("tupleindex") || w.same("isvariant") || w.same("asvariant") { return [p + 1]; };
     out = []; at = 0; n = 0;
     if w.same("binary") { at = p + 2; n = 2; };
     if w.same("listop") { at = p + 3; n = numberAt(ts, p + 2); };
-    if w.same("makelist") || w.same("maketuple") { at = p + 2; n = numberAt(ts, p + 1); };
+    if w.same("maketuple") { at = p + 2; n = numberAt(ts, p + 1); };
     if w.same("makedata") { at = p + 3; n = numberAt(ts, p + 2); if n > 0 { for i in 0..n { out.push(at + 1); at = operandEnd(ts, at + 1); }; }; return out; };
     if n > 0 { for i in 0..n { out.push(at); at = operandEnd(ts, at); }; };
     return out;
@@ -720,9 +733,7 @@ fn constantRootsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> Lis
                             out = addTexts(out, constOperandNames(row, get(&operands, 0), &expected, list));
                             for i in 1..size(operands) { out = addTexts(out, constOperandNames(row, get(&operands, i), &none, list)); };
                         } else {
-                            element = [];
-                            if wordIs(row, 2, "makelist") && size(dest) > 4 && wordIs(&dest, 0, "named") && textStrAt(&dest, 1).sameString(list) && numberAt(&dest, 2) = 1 && wordIs(&dest, 3, "type") { element = sliceTokens(&dest, 4, size(dest)); };
-                            for o in &operands { out = addTexts(out, constOperandNames(row, o, &element, list)); };
+                            for o in &operands { out = addTexts(out, constOperandNames(row, o, &none, list)); };
                         };
                     };
                 };
