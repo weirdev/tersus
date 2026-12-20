@@ -1,7 +1,7 @@
 // Synchronous byte-stream IO traits, error types, adapters, and locked console handles.
-import std::core::types { List, Option, Result };
+import std::core::types { List, Option, Result, Slice };
 import std::core::ownership { Clone, Copy };
-import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::core::storage { listByteSlicePtr, listByteFillFrom, sliceGetByte };
 import std::word { Byte, toByte, toInt };
 import std::eq { Eq };
 import std::string { String, Str, Format };
@@ -228,6 +228,74 @@ fn writeAll<W: Write>(w: &mut W, src: &List<Byte>) -> Result<Int, IoError>
     return writeSliceAll(w, src, 0, size(src));
 };
 
+// Write all bytes of a borrowed Slice<'a, Byte> through `Write`, staging at most 4 KiB
+// per chunk since `Write::write` takes `&List<Byte>` and `Slice`'s backing pointer is private to `std::core`.
+fn writeSlice<'a, W: Write>(w: &mut W, s: &Slice<'a, Byte>) -> Result<Int, IoError>
+    writes(w)
+    [{ }]
+    [{ }] ~
+{
+    n = s.len;
+    if n <= 0 {
+        return Result::Ok { value: 0 };
+    };
+    chunkCap = n;
+    if chunkCap > 4096 { chunkCap = 4096; };
+    let buf: List<Byte> = List::withCapacity(chunkCap);
+    i = 0;
+    while i < chunkCap [{
+        affirm i >= 0; affirm i <= chunkCap;
+        affirm chunkCap <= n; affirm n = s.len;
+        affirm size(buf) = i;
+    }] shrinks chunkCap - i {
+        buf.push(sliceGetByte(s, i));
+        i = i + 1;
+    };
+    res0 = writeSliceAll(w, &buf, 0, chunkCap);
+    if res0 is Result::Err {
+        return Result::Err { error: (res0 as Result::Err).error };
+    };
+    off = chunkCap;
+    while off < n [{
+        affirm off >= 0;
+        affirm off <= n;
+        affirm n = s.len;
+        affirm chunkCap > 0;
+        affirm size(buf) = chunkCap;
+    }] ~ {
+        rem = n - off;
+        chunk = rem;
+        if chunk > chunkCap { chunk = chunkCap; };
+        if chunk <= 0 {
+            return Result::Ok { value: n };
+        };
+        j = 0;
+        while j < chunk [{
+            affirm j >= 0; affirm j <= chunk;
+            affirm off + chunk <= n; affirm n = s.len;
+            affirm chunk <= size(buf);
+            affirm size(buf) = chunkCap;
+        }] shrinks chunk - j {
+            buf.set(j, sliceGetByte(s, off + j));
+            j = j + 1;
+        };
+        res = writeSliceAll(w, &buf, 0, chunk);
+        if res is Result::Err {
+            return Result::Err { error: (res as Result::Err).error };
+        };
+        off = off + chunk;
+    };
+    return Result::Ok { value: n };
+};
+
+fn writeStrView<'a, W: Write>(w: &mut W, s: &Str<'a>) -> Result<Int, IoError>
+    writes(w)
+    [{ }]
+    [{ }] ~
+{
+    return writeSlice(w, &s.bytes);
+};
+
 fn writeStr<W: Write>(w: &mut W, s: &String) -> Result<Int, IoError>
     writes(w)
     [{ }]
@@ -298,6 +366,37 @@ impl Cursor {
 
     fn intoInner(self: Self) -> List<Byte> [{ }] [{ }] {
         return self.data;
+    };
+
+    fn writeSlice<'a>(self: &mut Self, s: &Slice<'a, Byte>) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        n = s.len;
+        if n = 0 {
+            return Result::Ok { value: 0 };
+        };
+        while size(&self.data) < self.pos [{ affirm self.pos >= 0; }] shrinks self.pos - size(self.data) {
+            self.data.push(toByte(0));
+        };
+        i = 0;
+        while i < n [{
+            affirm i >= 0; affirm i <= n;
+            affirm n = s.len;
+            affirm self.pos <= size(self.data);
+        }] shrinks n - i {
+            b = sliceGetByte(s, i);
+            p = self.pos;
+            if p < size(&self.data) {
+                self.data.set(p, b);
+            } else {
+                self.data.push(b);
+            };
+            self.pos = p + 1;
+            i = i + 1;
+        };
+        return Result::Ok { value: n };
+    };
+
+    fn writeStrView<'a>(self: &mut Self, s: &Str<'a>) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+        return self.writeSlice(&s.bytes);
     };
 };
 
@@ -588,6 +687,32 @@ impl<W: Write> BufWriter<W> {
             return Result::Err { error: (w, (fres as Result::Err).error) };
         };
         return Result::Ok { value: w };
+    };
+
+    fn writeSlice<'a>(self: &mut Self, s: &Slice<'a, Byte>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        n = s.len;
+        if n = 0 {
+            return Result::Ok { value: 0 };
+        };
+        if size(&self.buf) + n > self.cap {
+            fres = self.flushBuf();
+            if fres is Result::Err {
+                return Result::Err { error: (fres as Result::Err).error };
+            };
+        };
+        if n >= self.cap {
+            return writeSlice(&mut self.inner, s);
+        };
+        i = 0;
+        while i < n [{ affirm i >= 0; affirm i <= n; affirm n = s.len; }] shrinks n - i {
+            self.buf.push(sliceGetByte(s, i));
+            i = i + 1;
+        };
+        return Result::Ok { value: n };
+    };
+
+    fn writeStrView<'a>(self: &mut Self, s: &Str<'a>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        return self.writeSlice(&s.bytes);
     };
 };
 
