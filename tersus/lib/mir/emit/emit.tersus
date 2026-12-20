@@ -14,14 +14,22 @@ import data::reader::reader { readRecord, readRecords, tokenizeMir };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 import mir::reader::reader { Constant, Operand, TypeDecl, Function, Program, Statement, Rvalue, programAt, readLines };
 import mir::ownership::ownership { isOwnershipRequest, runOwnership };
-import mir::ownership::fused { isPruneExpandRequest, runPruneExpand, isFusedEmitRequest, prepareFusedEmit };
+import mir::ownership::fused { isPruneExpandRequest, runPruneExpand, isFusedEmitRequest, prepareFusedEmit, prepareFusedEmitDirect };
 import mir::opt::opt { optimizeProgram, isOptimizeRequest, runOptimize };
 import mir::mono::mono { isMonoRequest, runMono };
 import mir::validationmono::request { isValidationMonoRequest, runValidationMono };
-import mir::encode::request { isValidationEncodeRequest, runValidationEncode };
+import mir::encode::request { isValidationEncodeRequest, runValidationEncode, encodeValidationDirect };
 import mir::moves::request { isMovesRequest, runMoves };
+import mir::moves::moves { finishLowered, checkSpawns };
 import mir::ownership::mono { isMonoOwnershipRequest, runMonoOwnership };
 import mir::link::link { isLinkRequest, runLink, emptyLinkCache, readWorkerFrame, runLinkWorker };
+import mir::link::merge { LinkUnitRef };
+import mir::full::full { FullProgram };
+import mir::full::write { compactProgramArena };
+import mir::link::fused { runFusedUnitsDirect };
+import mir::full::read { noFull };
+import mir::full::handoff { E0DirectUnit, E0EncodedEntry, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectReq, emptyE0DirectResp };
+import std::core::ownership { System };
 import mir::verify::verify { isVerifyRequest, runVerify };
 import mir::erase::erase { isEraseRequest, runErase };
 
@@ -1053,6 +1061,220 @@ fn dispatchMirPass(rows: &List<List<Token>>) -> Int ~ {
     if isOptimizeRequest(rows) { return if runOptimize(rows) { 0 } else { 1 }; };
     if isOwnershipRequest(rows) { return if runOwnership(rows) { 0 } else { 1 }; };
     return 0 - 1;
+};
+
+// Zero-copy typed in-process entry point called synchronously from compiler (C1) via mode=10.
+// Takes Box<E0DirectPair> by value (zero generic/lifetime params) and returns Box<E0DirectPair>.
+fn runE0DirectDispatch(reqIn: E0DirectReq) -> E0DirectResp ~ {
+    req = reqIn;
+    resp = emptyE0DirectResp();
+    op = req.op;
+    if op = 1 {
+        res = finishLowered(req.program);
+        if !res.ok {
+            resp.ok = false;
+            resp.code = 1;
+            resp.error = res.error;
+            return resp;
+        };
+        resp.ok = true;
+        resp.code = 0;
+        resp.program = compactProgramArena(res.program);
+        return resp;
+    };
+    if op = 2 {
+        res = checkSpawns(req.program);
+        if !res.ok {
+            resp.ok = false;
+            resp.code = 1;
+            resp.error = res.error;
+            return resp;
+        };
+        resp.ok = true;
+        resp.code = 0;
+        resp.program = res.program;
+        return resp;
+    };
+    if op = 3 {
+        rawUnits = req.units;
+        let revUnits: List<E0DirectUnit> = [];
+        while size(&rawUnits) > 0 ~ {
+            (remU, du) = listPopValue(rawUnits);
+            rawUnits = remU;
+            revUnits.push(du);
+        };
+        let ephemeral: List<FullProgram> = [];
+        let unitRefs: List<LinkUnitRef> = [];
+        while size(&revUnits) > 0 ~ {
+            (remR, du2) = listPopValue(revUnits);
+            revUnits = remR;
+            slot = size(&ephemeral);
+            ephemeral.push(du2.program);
+            unitRefs.push(LinkUnitRef { pkg: du2.pkg, modu: du2.modu, hasModule: du2.hasModule, fromCache: false, cacheKey: String::new(), slot: slot });
+        };
+        let emptyCache: HashMap<String, FullProgram> = HashMap::new();
+        lRes = runFusedUnitsDirect(&emptyCache, &ephemeral, &unitRefs, req.modeInt, req.flagA, req.flagB);
+        if !lRes.ok {
+            resp.ok = false;
+            resp.code = 1;
+            resp.error = lRes.error;
+            return resp;
+        };
+        resp.ok = true;
+        resp.code = 0;
+        resp.program = lRes.program;
+        return resp;
+    };
+    if op = 4 {
+        enc = encodeValidationDirect(req.program, req.flagA, req.flagB);
+        if !enc.ok {
+            resp.ok = false;
+            resp.code = 1;
+            resp.error = enc.error;
+            return resp;
+        };
+        rawE = enc.entries;
+        let revE: List<E0EncodedEntry> = [];
+        while size(&rawE) > 0 ~ {
+            (remE, item) = listPopValue(rawE);
+            rawE = remE;
+            revE.push(E0EncodedEntry { name: item.name, text: item.text });
+        };
+        let outE: List<E0EncodedEntry> = [];
+        while size(&revE) > 0 ~ {
+            (remR2, e2) = listPopValue(revE);
+            revE = remR2;
+            outE.push(e2);
+        };
+        resp.ok = true;
+        resp.code = 0;
+        resp.entries = outE;
+        return resp;
+    };
+    if op = 6 {
+        prepared = prepareFusedEmitDirect(req.program, req.modeInt, req.flagA);
+        if prepared.status != 0 {
+            resp.ok = false;
+            resp.code = prepared.status;
+            resp.error = prepared.error;
+            return resp;
+        };
+        emitOpts = EmitOpts {
+            symbolPrefix: req.strA,
+            entrySymbol: req.strB,
+            externalRtState: req.flagB,
+            omitDecls: req.flagC,
+            runtimeUnit: req.flagD
+        };
+        result = irWithOpts(&prepared.program, &emitOpts);
+        if !result.ok {
+            resp.ok = false;
+            resp.code = 3;
+            resp.error = result.error;
+            return resp;
+        };
+        resp.ok = true;
+        resp.code = 0;
+        resp.hosted = result.hosted;
+        resp.text = if size(&result.lines) > 0 { joinLinesNl(&result.lines).concatStr("\n") } else { String::new() };
+        return resp;
+    };
+    resp.ok = false;
+    resp.code = 1;
+    resp.error = String::fromStr("unknown direct E0 opcode");
+    return resp;
+};
+
+@export("tersus_e0_direct_entry")
+fn tersusE0DirectEntry(pairIn: Box<E0DirectPair<System>, System>) -> Box<E0DirectPair<System>, System> ~ {
+    p = Box::unbox(pairIn);
+    resp = runE0DirectDispatch(p.req);
+    return Box::new(E0DirectPair { req: emptyE0DirectReq(), resp: resp });
+};
+
+// Synchronous one-shot text-pass entry point for fallback passes (erase, ownership, mono-ownership).
+@export("tersus_e0_oneshot_entry")
+fn tersusE0OneShotEntry() -> Int ~ {
+    read = readEmitterInput();
+    if read.out is Option::None {
+        "the input is not the MIR as data: a bad name\n".printError();
+        return 1;
+    };
+    readVal = (read.out as Option::Some).value;
+    if isLinkRequest(&readVal) {
+        return if runLink(&readVal) { 0 } else { 1 };
+    };
+    if isFusedEmitRequest(&readVal) {
+        prepared = prepareFusedEmit(&readVal);
+        if prepared.status != 0 {
+            prepared.error.printError();
+            "\n".printError();
+            return prepared.status;
+        };
+        hdr0 = headerRowOf(&readVal);
+        wOpts = parseEmitWireOpts(&hdr0, prepared.optStart);
+        if !wOpts.ok {
+            wOpts.error.printError();
+            "\n".printError();
+            return 1;
+        };
+        result = irWithOpts(&prepared.program, &wOpts.emitOpts);
+        if !result.ok {
+            result.error.printError();
+            "\n".printError();
+            return 3;
+        };
+        dEm = emitWithMetaOutput(&result, wOpts.withMeta);
+        return 0;
+    };
+    if isEmitPassRequest(&readVal) {
+        hdr0 = headerRowOf(&readVal);
+        wOpts = parseEmitWireOpts(&hdr0, 2);
+        if !wOpts.ok {
+            wOpts.error.printError();
+            "\n".printError();
+            return 1;
+        };
+        mirRows = tailRowsOf(&readVal);
+        program = programAt(&mirRows);
+        if program.out is Option::None {
+            "the input is not the MIR as data\n".printError();
+            return 1;
+        };
+        progVal = (program.out as Option::Some).value;
+        result = irWithOpts(&progVal, &wOpts.emitOpts);
+        if !result.ok {
+            result.error.printError();
+            "\n".printError();
+            return 1;
+        };
+        dEm2 = emitWithMetaOutput(&result, wOpts.withMeta);
+        return 0;
+    };
+    rc = dispatchMirPass(&readVal);
+    if rc >= 0 { return rc; };
+    program = programAt(&readVal);
+    if program.out is Option::None {
+        "the input is not the MIR as data\n".printError();
+        return 1;
+    };
+    progVal2 = (program.out as Option::Some).value;
+    defOpts = defaultEmitOpts();
+    result2 = irWithOpts(&progVal2, &defOpts);
+    if !result2.ok {
+        result2.error.printError();
+        "\n".printError();
+        return 1;
+    };
+    dEm3 = emitWithMetaOutput(&result2, false);
+    return 0;
+};
+
+// Keep @export direct entries reachable through pruneProgram / monomorphize.
+if argCount() < 0 {
+    dPair = Box::new(E0DirectPair { req: emptyE0DirectReq(), resp: emptyE0DirectResp() });
+    dKeep = tersusE0DirectEntry(dPair);
+    dKeepOne = tersusE0OneShotEntry();
 };
 
 mode = String::arg(0, 100);

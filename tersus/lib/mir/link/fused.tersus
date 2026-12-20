@@ -5,6 +5,7 @@ import mir::copies::worklist { makeCopiesWithPolicy };
 import mir::full::full { FullProgram, fullAt, printFull };
 import mir::full::tokens { integerAt, textAt, wordIs, quotedAt };
 import mir::full::read { noFull };
+import mir::full::write { compactProgramArena };
 import mir::instances::complete { completeInstances };
 import mir::link::merge { LinkUnitRef, linkPrograms };
 import mir::reachability::prune { pruneProgramWithRoots };
@@ -157,4 +158,100 @@ fn standaloneReply(lines: &List<List<Token>>) -> String ~ {
     if !copies.error.eqStr("") { return copies.error; };
     printFull(&copies.value);
     return String::new();
+};
+
+struct FusedLinkDirect {
+    pub ok: Bool,
+    pub error: String,
+    pub program: FullProgram
+};
+
+// Zero-copy direct entry point for C1 <-> E1 in-process linking (matches runFusedUnits on fd9e50f8 + compacts arena without printFull).
+fn runFusedUnitsDirect(
+    cache: &HashMap<String, FullProgram>,
+    ephemeral: &List<FullProgram>,
+    units: &List<LinkUnitRef>,
+    libCount: Int,
+    recording: Bool,
+    pruneLibs: Bool
+) -> FusedLinkDirect ~ {
+    prof = profIsEnabled();
+    spMerge = profStart(prof);
+    linked = linkPrograms(cache, ephemeral, units);
+    dpMerge = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_merge"), &spMerge);
+    if !linked.ok { return FusedLinkDirect { ok: false, error: linked.message, program: noFull() }; };
+    if libCount < 0 || libCount > size(*units) {
+        return FusedLinkDirect { ok: false, error: String::fromStr("the linking request has invalid library provenance or recording policy"), program: noFull() };
+    };
+    emptyProg = noFull();
+    library = HashSet::new();
+    for i in 0..libCount [{ affirm libCount <= size(*units); }] {
+        if i < size(*units) {
+            prog = fusedUnitProgram(cache, ephemeral, &get(*units, i), &emptyProg);
+            for bi in 0..size(&(*prog).bounded) {
+                if bi < size(&(*prog).bounded) {
+                    row = &get((*prog).bounded, bi);
+                    library.insert(clone((*row).name));
+                };
+            };
+        };
+    };
+    if pruneLibs && libCount > 0 && libCount < size(*units) {
+        let libTypes: HashSet<String> = HashSet::new();
+        for li in 0..libCount [{ affirm libCount <= size(*units); }] {
+            if li < size(*units) {
+                luProg = fusedUnitProgram(cache, ephemeral, &get(*units, li), &emptyProg);
+                for ti in 0..size(&(*luProg).types) {
+                    if ti < size(&(*luProg).types) {
+                        r = &get((*luProg).types, ti);
+                        libTypes.insert(clone((*r).name));
+                    };
+                };
+            };
+        };
+        let userFnRoots: HashSet<String> = HashSet::new();
+        let userTypeRoots: HashSet<String> = HashSet::new();
+        for ui in libCount..size(*units) [{ affirm libCount >= 0; }] {
+            if ui < size(*units) {
+                uProg = fusedUnitProgram(cache, ephemeral, &get(*units, ui), &emptyProg);
+                for fi in 0..size(&(*uProg).functions) {
+                    if fi < size(&(*uProg).functions) {
+                        f = &get((*uProg).functions, fi);
+                        if size(&(*f).header) > 1 {
+                            fnm = textAt(&(*f).header, 1);
+                            userFnRoots.insert(clone(fnm).concatStr("$contract"));
+                            userFnRoots.insert(fnm);
+                        };
+                    };
+                };
+                for ti in 0..size(&(*uProg).types) {
+                    if ti < size(&(*uProg).types) {
+                        r = &get((*uProg).types, ti);
+                        if !HashSet::contains(&libTypes, &(*r).name) { userTypeRoots.insert(clone((*r).name)); };
+                    };
+                };
+                for ii in 0..size(&(*uProg).invariants) {
+                    if ii < size(&(*uProg).invariants) {
+                        r = &get((*uProg).invariants, ii);
+                        if !HashSet::contains(&libTypes, &(*r).name) { userTypeRoots.insert(clone((*r).name)); };
+                    };
+                };
+            };
+        };
+        spCop = profStart(prof);
+        program = completeInstances(linked.program);
+        copies = makeCopiesWithPolicy(program, &library, recording);
+        dpCop = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_copies"), &spCop);
+        if !copies.error.eqStr("") { return FusedLinkDirect { ok: false, error: "Validation failed: ".concatString(&copies.error), program: noFull() }; };
+        spPr = profStart(prof);
+        pruned = pruneProgramWithRoots(copies.value, &userFnRoots, &userTypeRoots, false);
+        dpPr = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_prune"), &spPr);
+        return FusedLinkDirect { ok: true, error: String::new(), program: compactProgramArena(pruned) };
+    };
+    spCop2 = profStart(prof);
+    program2 = completeInstances(linked.program);
+    copies2 = makeCopiesWithPolicy(program2, &library, recording);
+    dpCop2 = profEnd(String::fromStr("PROF:E0"), String::fromStr("link_copies"), &spCop2);
+    if !copies2.error.eqStr("") { return FusedLinkDirect { ok: false, error: "Validation failed: ".concatString(&copies2.error), program: noFull() }; };
+    return FusedLinkDirect { ok: true, error: String::new(), program: compactProgramArena(copies2.value) };
 };

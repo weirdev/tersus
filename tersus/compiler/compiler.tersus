@@ -1,6 +1,7 @@
 import std::env { args };
 import std::sys::linux { sysClose };
 import std::sys::mem { rtWordAddr, slotDumpSeq };
+import std::core::storage { listDataAddr, listPopValue };
 import std::sys::alloc { systemTrimHeap };
 import std::sys::exit { rtEntryFinish };
 import std::io { Cursor, IoError };
@@ -15,10 +16,12 @@ import data::meta::meta { FnKind };
 import data::prof::prof { profAllocIsEnabled };
 import data::reader::reader { tokenizeMirStr };
 import data::validator::validator { LimitHints, ValidationOutcome };
+import std::core::storage { listPopValue };
 import mir::full::full { FullFunction, FullProgram, fullAt, printFull };
+import mir::full::handoff { E0DirectUnit, E0EncodedEntry, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqProgram, e0ReqUnits, e0ReqEncode, e0ReqEmit };
 import mir::full::read { noFull };
 import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
-import mir::full::write { outputFull, writeFull };
+import mir::full::write { compactProgramArena, outputFull, writeFull };
 import mir::instances::names { renderCopyType };
 import mir::ownership::mono { ownershipRows, protocolOf };
 import mir::ownership::refwrites { expandRefWrites };
@@ -35,7 +38,7 @@ import compiler::os {
     removeTreeAsync, renamePathAsync, sha256FileAsync, sha256String,
     startWorker, stringToMemfd, trimAscii, trimAsciiStr,
     unlinkPathAsync, writeFileAtomic, writeFileAtomicAsync,
-    writeFileMode, writeFileModeAsync, callF0Worker, callE0Worker
+    writeFileMode, writeFileModeAsync, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
 };
 import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntry, captureFileEntryWithStd, captureSourceText, captureSourceTextFromSnap, captureSourceTextWithStd, captureStdin, emptyStdSnapshot, quoteWire };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
@@ -360,23 +363,56 @@ fn finishWorkersCount(nUnits: Int) -> Int ~ {
     return workers;
 };
 
-struct FinishUnitsOut { ok: Bool, error: String, mirs: List<String> };
+// Zero-copy typed synchronous call into emitter (E1) via @tersus_e0_direct_entry (mode = 10).
+// Runs directly on caller's thread with zero serialization, zero thread spawn, and zero futexes.
+fn callE0Direct(req: E0DirectReq) -> E0DirectResp ~ {
+    op = req.op;
+    let boxList: List<Box<E0DirectPair>> = [Box::new(E0DirectPair { req: req, resp: emptyE0DirectResp() })];
+    slotPtr = listDataAddr(&mut boxList);
+    dCall = intrinsic::threadJoin(slotPtr, 10);
+    if size(&boxList) = 0 { return emptyE0DirectResp(); };
+    (rem, resBox) = listPopValue(boxList);
+    outPair = Box::unbox(resBox);
+    resp = outPair.resp;
+    if !resp.ok && size(&resp.error.bytes) = 0 {
+        resp.error = String::fromStr("direct E0 entry unavailable");
+    };
+    if op = 3 || op = 4 || op = 6 {
+        dTr = systemTrimHeap();
+    };
+    return resp;
+};
+
+
+struct FinishUnitsOut { ok: Bool, error: String, mirs: List<String>, progs: List<FullProgram>, hasProgs: Bool };
 fn finishUnitsSeq(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnitsOut ~ {
     let empty: List<String> = [];
+    let emptyP: List<FullProgram> = [];
+    if e0.directE0 {
+        let outP: List<FullProgram> = List::withCapacity(size(units));
+        for u in units {
+            req = e0ReqProgram(1, clone(u.program));
+            resp = callE0Direct(req);
+            if !resp.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&resp.error), mirs: empty, progs: emptyP, hasProgs: false }; };
+            outP.push(resp.program);
+        };
+        return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
+    };
     let out: List<String> = List::withCapacity(size(units));
     for u in units {
         uMir = captureFullMir(&u.program);
-        if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty }; };
+        if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty, progs: emptyP, hasProgs: false }; };
         finReq = buildFinishLoweredReq(&uMir.value);
         fin = runE0(e0, &finReq, "finish-lowered");
-        if !fin.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty }; };
+        if !fin.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty, progs: emptyP, hasProgs: false }; };
         out.push(fin.value);
     };
-    return FinishUnitsOut { ok: true, error: String::new(), mirs: out };
+    return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
 };
 struct FinishWork {
     pub idx: Int,
     pub req: String,
+    pub prog: FullProgram,
 };
 
 struct FinishItem {
@@ -384,11 +420,33 @@ struct FinishItem {
     pub ok: Bool,
     pub error: String,
     pub mir: String,
+    pub prog: FullProgram,
+    pub hasProg: Bool,
     pub workerDone: Bool,
 };
 
-fn runFinishThreadWorker(exePath: &String, workCh: MpmcChannel<FinishWork>, resCh: MpmcChannel<FinishItem>) -> Int ~ {
-    doneMsg = FinishItem { idx: 0 - 1, ok: true, error: String::new(), mir: String::new(), workerDone: true };
+fn runFinishThreadWorker(exePath: &String, useDirectE0: Bool, workCh: MpmcChannel<FinishWork>, resCh: MpmcChannel<FinishItem>) -> Int ~ {
+    doneMsg = FinishItem { idx: 0 - 1, ok: true, error: String::new(), mir: String::new(), prog: noFull(), hasProg: false, workerDone: true };
+    if useDirectE0 {
+        goingD = true;
+        while goingD ~ {
+            wr = workCh.recv();
+            if wr is RecvResult::Value {
+                item = (wr as RecvResult::Value).value;
+                req = e0ReqProgram(1, item.prog);
+                resp = callE0Direct(req);
+                if !resp.ok {
+                    dSd1 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&resp.error), mir: String::new(), prog: noFull(), hasProg: false, workerDone: false });
+                } else {
+                    dSd2 = resCh.send(FinishItem { idx: item.idx, ok: true, error: String::new(), mir: String::new(), prog: resp.program, hasProg: true, workerDone: false });
+                };
+            } else {
+                goingD = false;
+            };
+        };
+        dDoneD = resCh.send(doneMsg);
+        return 0;
+    };
     cw = startWorker(exePath, false);
     if !cw.ok {
         // Do not drain or poison workCh so other healthy workers can still process all units.
@@ -402,9 +460,9 @@ fn runFinishThreadWorker(exePath: &String, workCh: MpmcChannel<FinishWork>, resC
             item = (wr as RecvResult::Value).value;
             fin = runE0(&cw, &item.req, "finish-lowered");
             if !fin.ok {
-                dS2 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&fin.error), mir: String::new(), workerDone: false });
+                dS2 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&fin.error), mir: String::new(), prog: noFull(), hasProg: false, workerDone: false });
             } else {
-                dS3 = resCh.send(FinishItem { idx: item.idx, ok: true, error: String::new(), mir: fin.value, workerDone: false });
+                dS3 = resCh.send(FinishItem { idx: item.idx, ok: true, error: String::new(), mir: fin.value, prog: noFull(), hasProg: false, workerDone: false });
             };
         } else {
             going = false;
@@ -415,9 +473,9 @@ fn runFinishThreadWorker(exePath: &String, workCh: MpmcChannel<FinishWork>, resC
     return 0;
 };
 
-fn submitFinishWorker(pool: &FixedThreadPool, wExe: String, wIn: MpmcChannel<FinishWork>, wOut: MpmcChannel<FinishItem>) -> Bool ~ {
+fn submitFinishWorker(pool: &FixedThreadPool, wExe: String, useDirect: Bool, wIn: MpmcChannel<FinishWork>, wOut: MpmcChannel<FinishItem>) -> Bool ~ {
     let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
-        return runFinishThreadWorker(&wExe, wIn, wOut);
+        return runFinishThreadWorker(&wExe, useDirect, wIn, wOut);
     };
     return pool.execute(task) is Result::Ok;
 };
@@ -425,38 +483,70 @@ fn submitFinishWorker(pool: &FixedThreadPool, wExe: String, wIn: MpmcChannel<Fin
 fn finishReqsSeq(e0: &Worker, reqs: &List<String>) -> FinishUnitsOut ~ {
     let out: List<String> = [];
     let empty: List<String> = [];
+    let emptyP: List<FullProgram> = [];
     for i in 0..size(reqs) {
         fin = runE0(e0, get(reqs, i), "finish-lowered");
         if !fin.ok {
-            return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty };
+            return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty, progs: emptyP, hasProgs: false };
         };
         out.push(fin.value);
     };
-    return FinishUnitsOut { ok: true, error: String::new(), mirs: out };
+    return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
+};
+
+fn drainDirectFinishWork(workCh: &MpmcChannel<FinishWork>, outP: &mut List<FullProgram>) -> StatusOut ~ {
+    going = true;
+    while going ~ {
+        wr = workCh.recv();
+        if wr is RecvResult::Value {
+            item = (wr as RecvResult::Value).value;
+            resp = callE0Direct(e0ReqProgram(1, item.prog));
+            if !resp.ok {
+                return statusErr("Lowering failed: ".concatString(&resp.error));
+            };
+            if item.idx >= 0 && item.idx < size(outP) {
+                outP.set(item.idx, resp.program);
+            };
+        } else {
+            going = false;
+        };
+    };
+    return statusOk(String::new());
 };
 
 fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: Int) -> FinishUnitsOut ~ {
     nUnits = size(units);
     let empty: List<String> = [];
+    let emptyP: List<FullProgram> = [];
     if nUnits <= 0 || workers <= 1 { return finishUnitsSeq(e0, units); };
 
+    useDirect = e0.directE0;
     order = lptUnitOrder(units);
     let workCh: MpmcChannel<FinishWork> = MpmcChannel::bounded(nUnits);
     let resCh: MpmcChannel<FinishItem> = MpmcChannel::bounded(nUnits + workers);
     let reqs: List<String> = [];
-    for ri in 0..nUnits { reqs.push(String::new()); };
+    if !useDirect {
+        for ri in 0..nUnits { reqs.push(String::new()); };
+    };
     pushed = 0;
     for pos in 0..size(&order) {
         idx = get(&order, pos);
-        if idx >= 0 && idx < nUnits {
+        if idx >= 0 && idx < size(units) {
             uRef = get(units, idx);
-            uMir = captureFullMir(&uRef.program);
-            if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty }; };
-            finReq = buildFinishLoweredReq(&uMir.value);
-            reqs.set(idx, finReq.clone());
-            uMeta = ElaboratedUnit { pkg: uRef.pkg.clone(), hasSub: uRef.hasSub, sub: uRef.sub.clone(), program: noFull(), loweringStd: clone(uRef.loweringStd), ifaceLines: clone(uRef.ifaceLines) };
-            units.set(idx, uMeta);
-            dP = workCh.send(FinishWork { idx: idx, req: finReq });
+            if useDirect {
+                pClone = clone(uRef.program);
+                uMetaD = ElaboratedUnit { pkg: uRef.pkg.clone(), hasSub: uRef.hasSub, sub: uRef.sub.clone(), program: noFull(), loweringStd: clone(uRef.loweringStd), ifaceLines: clone(uRef.ifaceLines) };
+                units.set(idx, uMetaD);
+                dPd = workCh.send(FinishWork { idx: idx, req: String::new(), prog: pClone });
+            } else {
+                uMir = captureFullMir(&uRef.program);
+                if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+                finReq = buildFinishLoweredReq(&uMir.value);
+                if idx < size(&reqs) { reqs.set(idx, finReq.clone()); };
+                uMeta = ElaboratedUnit { pkg: uRef.pkg.clone(), hasSub: uRef.hasSub, sub: uRef.sub.clone(), program: noFull(), loweringStd: clone(uRef.loweringStd), ifaceLines: clone(uRef.ifaceLines) };
+                units.set(idx, uMeta);
+                dP = workCh.send(FinishWork { idx: idx, req: finReq, prog: noFull() });
+            };
             pushed = pushed + 1;
         };
     };
@@ -466,17 +556,29 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
     pool = FixedThreadPool::new(workers, workers);
     launched = 0;
     for w in 0..workers {
-        if submitFinishWorker(&pool, e0.exePath.clone(), workCh.share(), resCh.share()) {
+        if submitFinishWorker(&pool, e0.exePath.clone(), useDirect, workCh.share(), resCh.share()) {
             launched = launched + 1;
         };
     };
     if launched = 0 {
         dSh0 = pool.shutdown();
+        if useDirect {
+            let outP0: List<FullProgram> = [];
+            for zi in 0..nUnits { outP0.push(noFull()); };
+            dr0 = drainDirectFinishWork(&workCh, &mut outP0);
+            if !dr0.ok { return FinishUnitsOut { ok: false, error: dr0.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+            return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP0, hasProgs: true };
+        };
         return finishReqsSeq(e0, &reqs);
     };
 
     let out: List<String> = [];
-    for zi in 0..nUnits { out.push(String::new()); };
+    let outP: List<FullProgram> = [];
+    if useDirect {
+        for zi in 0..nUnits { outP.push(noFull()); };
+    } else {
+        for zi in 0..nUnits { out.push(String::new()); };
+    };
     allOk = true;
     firstErr = String::new();
     activeWorkers = launched;
@@ -494,6 +596,8 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
                         allOk = false;
                         firstErr = if size(&it.error.bytes) > 0 { it.error } else { String::fromStr("finish-lowered worker failed") };
                     };
+                } else if useDirect {
+                    if it.idx >= 0 && it.idx < size(&outP) { outP.set(it.idx, it.prog); };
                 } else if it.idx >= 0 && it.idx < size(&out) {
                     out.set(it.idx, it.mir);
                 };
@@ -508,12 +612,20 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
     };
     dSh = pool.shutdown();
     if !allOk {
-        return FinishUnitsOut { ok: false, error: firstErr, mirs: empty };
+        return FinishUnitsOut { ok: false, error: firstErr, mirs: empty, progs: emptyP, hasProgs: false };
     };
     if received < pushed {
+        if useDirect {
+            dr1 = drainDirectFinishWork(&workCh, &mut outP);
+            if !dr1.ok { return FinishUnitsOut { ok: false, error: dr1.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+            return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
+        };
         return finishReqsSeq(e0, &reqs);
     };
-    return FinishUnitsOut { ok: true, error: String::new(), mirs: out };
+    if useDirect {
+        return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
+    };
+    return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
 };
 
 fn finishUnitsParallel(e0: &Worker, units: &mut List<ElaboratedUnit>) -> FinishUnitsOut ~ {
@@ -804,6 +916,16 @@ fn filterStdUnitsWithIface(parsedUnits: &List<ElaboratedUnit>) -> List<Elaborate
     return stdUnits;
 };
 
+fn renderFinishedProgsToMirs(progs: &List<FullProgram>) -> (Bool, List<String>) ~ {
+    let out: List<String> = [];
+    for si in 0..size(progs) {
+        cm = captureFullMir(get(progs, si));
+        if !cm.ok { return (false, []); };
+        out.push(cm.value);
+    };
+    return (true, out);
+};
+
 async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0: Worker, e0: Worker) -> StdLibCache ~ {
     listing = await listDirectoryAsync(clone(stdAbs));
     if !listing.ok { return emptyStdCache(); };
@@ -845,12 +967,22 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     if nStd = 0 { return emptyStdCache(); };
 
     finAll = finishUnitsParallel(&e0, &mut stdUnits);
-    if !finAll.ok || size(&finAll.mirs) != nStd { return emptyStdCache(); };
+    if !finAll.ok { return emptyStdCache(); };
+    let stdMirs: List<String> = [];
+    if finAll.hasProgs {
+        if size(&finAll.progs) != nStd { return emptyStdCache(); };
+        (okR, rMirs) = renderFinishedProgsToMirs(&finAll.progs);
+        if !okR { return emptyStdCache(); };
+        stdMirs = rMirs;
+    } else {
+        if size(&finAll.mirs) != nStd { return emptyStdCache(); };
+        stdMirs = finAll.mirs;
+    };
 
     mirDir = joinPathStr(&cacheDir, "mir");
     if !(await ensureDirAsync(clone(cacheDir))) || !(await ensureDirAsync(clone(mirDir))) { return emptyStdCache(); };
 
-    built = assembleStdCacheFiles(&stdUnits, &finAll.mirs, &mirDir);
+    built = assembleStdCacheFiles(&stdUnits, &stdMirs, &mirDir);
     if !built.ok { return emptyStdCache(); };
 
     nm = size(&built.mirPaths);
@@ -1023,6 +1155,51 @@ fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<Str
         returnedStd: returnedStd, neededStd: neededStd
     };
 };
+fn parseFinishedUnitsDirect(parsedUnits: &List<ElaboratedUnit>, finProgs: List<FullProgram>, hasCompilerStd: Bool) -> ParsedFinUnits ~ {
+    let libUnits: List<LinkUnit> = [];
+    let libMirs: List<String> = [];
+    let libKeys: List<String> = [];
+    let userUnits: List<LinkUnit> = [];
+    let userMirs: List<String> = [];
+    hasCore = false;
+    coreProg = noFull();
+    let returnedStd: HashSet<String> = HashSet::new();
+    let neededStd: HashSet<String> = HashSet::new();
+    let revP: List<FullProgram> = [];
+    while size(&finProgs) > 0 ~ {
+        (rem, fp) = listPopValue(finProgs);
+        finProgs = rem;
+        revP.push(fp);
+    };
+    nParsed = size(parsedUnits);
+    for idx in 0..nParsed {
+        if size(&revP) > 0 {
+            (rem2, fp) = listPopValue(revP);
+            revP = rem2;
+            u = get(parsedUnits, idx);
+            for sm in &u.loweringStd { neededStd.insert(sm.clone()); };
+            if hasCompilerStd && u.pkg.eqStr("std") && u.hasSub && u.sub.eqStr("core") {
+                hasCore = true;
+                coreProg = clone(fp);
+            };
+            lu = LinkUnit { pkg: u.pkg.clone(), hasSub: u.hasSub, sub: u.sub.clone(), program: fp };
+            if hasCompilerStd && u.pkg.eqStr("std") {
+                if u.hasSub { returnedStd.insert(u.sub.clone()); };
+                libUnits.push(lu);
+                libMirs.push(String::new());
+                libKeys.push(String::new());
+            } else {
+                userUnits.push(lu);
+                userMirs.push(String::new());
+            };
+        };
+    };
+    return ParsedFinUnits {
+        ok: true, error: String::new(), libUnits: libUnits, libMirs: libMirs, libKeys: libKeys,
+        userUnits: userUnits, userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: String::new(),
+        returnedStd: returnedStd, neededStd: neededStd
+    };
+};
 fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>, userUnits: &List<LinkUnit>, libUnits: &List<LinkUnit>) -> HashSet<String> ~ {
     neededStd = needed0;
     if hashSetContainsStr(&neededStd, "prelude") {
@@ -1131,6 +1308,56 @@ fn finishLinkAndCheckSync(
     exp = captureLinkReceiptExpect(&libUnits, &userUnits);
     dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
     selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
+    if e0.directE0 && !selfContainedDump {
+        // Move LinkUnits into E0DirectUnit in exact [libUnits..., userUnits...] order via listPopValue (zero FullProgram clones).
+        let revUnits: List<E0DirectUnit> = List::withCapacity(nUnits);
+        while size(&userUnits) > 0 [{ }] shrinks size(&userUnits) {
+            (userUnits, lu) = listPopValue(userUnits);
+            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: lu.program });
+        };
+        while size(&libUnits) > 0 [{ }] shrinks size(&libUnits) {
+            (libUnits, lu) = listPopValue(libUnits);
+            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: lu.program });
+        };
+        let dirUnits: List<E0DirectUnit> = List::withCapacity(nUnits);
+        while size(&revUnits) > 0 [{ }] shrinks size(&revUnits) {
+            (revUnits, du) = listPopValue(revUnits);
+            dirUnits.push(du);
+        };
+        libMirs = [];
+        userMirs = [];
+        libKeys = [];
+        dTrimD = systemTrimHeap();
+        pruneLibsD = usedCatalog && libCount > 0 && libCount < nUnits;
+        dp3D = profLog(prof, "link_req_build", t2);
+        t3D = monotonicMs();
+        lResp = callE0Direct(e0ReqUnits(dirUnits, libCount, true, pruneLibsD));
+        dp4D = profLog(prof, "e0_link", t3D);
+        if !lResp.ok { return LinkFinishOut { res: linkErr(lResp.error), ws: ws }; };
+        t5D = monotonicMs();
+        rcptD = checkLinkReceiptExpect(&exp, libCount, lResp.program);
+        dp6D = profLog(prof, "link_receipt", t5D);
+        if !rcptD.ok { return LinkFinishOut { res: linkErr(rcptD.error), ws: ws }; };
+        t6D = monotonicMs();
+        linkedProgD = rcptD.program;
+        if programNeedsSpawnCheck(&linkedProgD) {
+            spResp = callE0Direct(e0ReqProgram(2, linkedProgD));
+            if !spResp.ok { return LinkFinishOut { res: linkErr(spResp.error), ws: ws }; };
+            linkedProgD = spResp.program;
+        };
+        dp7D = profLog(prof, "check_spawns", t6D);
+        return LinkFinishOut {
+            res: LinkOut {
+                ok: true, error: String::new(),
+                linkedMir: String::new(),
+                linkedProg: linkedProgD,
+                hasCore: hasCore,
+                coreProg: coreProg,
+                coreMir: coreMir
+            },
+            ws: ws
+        };
+    };
     estBytes = 128;
     for i in 0..libCount {
         if i < size(&libMirs) && i < size(&libKeys) {
@@ -1305,12 +1532,13 @@ async fn elaborateAndLinkCachedWithClose(f0: Worker, e0: Worker, req: String, ha
     prof = profEnabled();
     t0 = monotonicMs();
     ddF = maybeDumpPass("fe", "elaborate", &req);
+    isDirectF0 = f0.directF0;
     f0Res = callF0Worker(&f0, &req);
     if closeF0Early { dCf0 = closeWorker(f0); };
     dpF0s = forwardProfStderr(&f0Res.stderr);
     dp0 = profLog(prof, "f0_call", t0);
     if !f0Res.ok { return CachedLinkOut { res: linkErr(String::fromStr("elaborator worker crashed or closed")), sc: sc, ws: ws }; };
-    if usedCatalog && hasCompilerStd && sc.ready {
+    if !isDirectF0 && usedCatalog && hasCompilerStd && sc.ready {
         ws.f0StdLoaded.insert(String::fromStr("ok"));
     };
     if f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0 {
@@ -1335,9 +1563,13 @@ async fn elaborateAndLinkCachedWithClose(f0: Worker, e0: Worker, req: String, ha
     if !finAll.ok { return CachedLinkOut { res: linkErr(finAll.error), sc: sc, ws: ws }; };
 
     tFinParse = monotonicMs();
-    pf = parseFinishedUnitsSync(&parsed.units, &finAll.mirs, hasCompilerStd);
+    pf = if finAll.hasProgs {
+        parseFinishedUnitsDirect(&parsed.units, finAll.progs, hasCompilerStd)
+    } else {
+        parseFinishedUnitsSync(&parsed.units, &finAll.mirs, hasCompilerStd)
+    };
     parsed = ReplyParseResult { ok: true, error: String::new(), units: [] };
-    finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [] };
+    finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: [], hasProgs: false };
     ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;
     if !pfOk { return CachedLinkOut { res: linkErr(pfError), sc: sc, ws: ws }; };
 
@@ -2012,6 +2244,23 @@ fn filterBridgeFrames(frames: &List<EncodedFrame>, hasCore: Bool) -> List<Encode
     return out;
 };
 
+fn directEntriesToFrames(entries: List<E0EncodedEntry>) -> List<EncodedFrame> ~ {
+    let rev: List<EncodedFrame> = [];
+    raw = entries;
+    while size(&raw) > 0 ~ {
+        (rem, en) = listPopValue(raw);
+        raw = rem;
+        rev.push(EncodedFrame { name: en.name, payload: en.text });
+    };
+    let out: List<EncodedFrame> = [];
+    while size(&rev) > 0 ~ {
+        (rem2, fr) = listPopValue(rev);
+        rev = rem2;
+        out.push(fr);
+    };
+    return out;
+};
+
 async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: String, cacheDir: String, linked: LinkOut, skipCache: Bool) -> ProofKeep ~ {
     prof = profEnabled();
 
@@ -2025,18 +2274,36 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
         physKey = "phys-".concatString(&physSha);
         physMark = verdictMarkerPath(&cacheDir, &valHash16, &physKey);
         if skipCache || !(await isFileAsync(clone(physMark))) {
-            sN = size(&sMirRes.value.bytes);
-            sCap = if sN <= 9223372036854775730 { sN + 64 } else { sN };
-            sEncReq = String { bytes: List::withCapacity(sCap) };
-            dS0 = sEncReq.pushStrView("pass validation-mono-encode physical\nprogram ");
-            dS1 = pushIntDigits(&mut sEncReq, countNewlines(&sMirRes.value));
-            dS2 = sEncReq.pushByte(toByte(10));
-            dS3 = sEncReq.pushStr(&sMirRes.value);
-            sEnc = runE0(&e0, &sEncReq, "validation-mono-encode physical");
-            if !sEnc.ok { return ProofKeep { ok: false, error: "Validation failed: ".concatString(&sEnc.error), linked: linked }; };
-            sBatch = parseEncodedFrames(&sEnc.value);
-            if !sBatch.ok { return ProofKeep { ok: false, error: sBatch.error, linked: linked }; };
-            sCheck = await runValidatorFrames(clone(valPath), clone(valHash16), clone(cacheDir), sBatch.frames, skipCache, clone(e0), true, sMirRes.value);
+            let sFrames: List<EncodedFrame> = [];
+            if e0.directE0 {
+                seResp = callE0Direct(e0ReqEncode(compactProgramArena(corePrep.view), true, true));
+                if !seResp.ok {
+                    eMsg = if size(&seResp.error.bytes) > 0 {
+                        String::fromStr("Validation failed: the program uses a feature the Tersus validator does not model yet: ").concat(&seResp.error)
+                    } else {
+                        String::fromStr("Validation failed: emitter worker failed during validation-mono-encode physical")
+                    };
+                    return ProofKeep { ok: false, error: eMsg, linked: linked };
+                };
+                if size(&seResp.entries) = 0 {
+                    return ProofKeep { ok: false, error: String::fromStr("malformed validation encoder OK header"), linked: linked };
+                };
+                sFrames = directEntriesToFrames(seResp.entries);
+            } else {
+                sN = size(&sMirRes.value.bytes);
+                sCap = if sN <= 9223372036854775730 { sN + 64 } else { sN };
+                sEncReq = String { bytes: List::withCapacity(sCap) };
+                dS0 = sEncReq.pushStrView("pass validation-mono-encode physical\nprogram ");
+                dS1 = pushIntDigits(&mut sEncReq, countNewlines(&sMirRes.value));
+                dS2 = sEncReq.pushByte(toByte(10));
+                dS3 = sEncReq.pushStr(&sMirRes.value);
+                sEnc = runE0(&e0, &sEncReq, "validation-mono-encode physical");
+                if !sEnc.ok { return ProofKeep { ok: false, error: "Validation failed: ".concatString(&sEnc.error), linked: linked }; };
+                sBatch = parseEncodedFrames(&sEnc.value);
+                if !sBatch.ok { return ProofKeep { ok: false, error: sBatch.error, linked: linked }; };
+                sFrames = sBatch.frames;
+            };
+            sCheck = await runValidatorFrames(clone(valPath), clone(valHash16), clone(cacheDir), sFrames, skipCache, clone(e0), true, sMirRes.value);
             if !sCheck.ok { return ProofKeep { ok: false, error: sCheck.error, linked: linked }; };
             if !skipCache {
                 vDirName1 = "verdicts-".concatString(&valHash16);
@@ -2060,20 +2327,39 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
     progMark = verdictMarkerPath(&cacheDir, &valHash16, &progKey);
     if skipCache || !(await isFileAsync(clone(progMark))) {
         tEnc = monotonicMs();
-        vN = size(&viewMirRes.value.bytes);
-        vCap = if vN <= 9223372036854775730 { vN + 64 } else { vN };
-        encReq = String { bytes: List::withCapacity(vCap) };
-        dV0 = encReq.pushStrView(if prep.mono { "pass validation-mono-encode\nprogram " } else { "pass validation-encode\nprogram " });
-        dV1 = pushIntDigits(&mut encReq, countNewlines(&viewMirRes.value));
-        dV2 = encReq.pushByte(toByte(10));
-        dV3 = encReq.pushStr(&viewMirRes.value);
-        enc = runE0(&e0, &encReq, "validation-encode");
-        if !enc.ok { return ProofKeep { ok: false, error: "Validation failed: ".concatString(&enc.error), linked: linked }; };
-        batch = parseEncodedFrames(&enc.value);
-        dpEnc = profLog(prof, "val_encode", tEnc);
-        if !batch.ok { return ProofKeep { ok: false, error: batch.error, linked: linked }; };
+        let rawFrames: List<EncodedFrame> = [];
+        if e0.directE0 {
+            eResp = callE0Direct(e0ReqEncode(compactProgramArena(prep.view), prep.mono, false));
+            dpEnc = profLog(prof, "val_encode", tEnc);
+            if !eResp.ok {
+                eMsg2 = if size(&eResp.error.bytes) > 0 {
+                    String::fromStr("Validation failed: the program uses a feature the Tersus validator does not model yet: ").concat(&eResp.error)
+                } else {
+                    String::fromStr("Validation failed: emitter worker failed during validation-encode")
+                };
+                return ProofKeep { ok: false, error: eMsg2, linked: linked };
+            };
+            if size(&eResp.entries) = 0 {
+                return ProofKeep { ok: false, error: String::fromStr("malformed validation encoder OK header"), linked: linked };
+            };
+            rawFrames = directEntriesToFrames(eResp.entries);
+        } else {
+            vN = size(&viewMirRes.value.bytes);
+            vCap = if vN <= 9223372036854775730 { vN + 64 } else { vN };
+            encReq = String { bytes: List::withCapacity(vCap) };
+            dV0 = encReq.pushStrView(if prep.mono { "pass validation-mono-encode\nprogram " } else { "pass validation-encode\nprogram " });
+            dV1 = pushIntDigits(&mut encReq, countNewlines(&viewMirRes.value));
+            dV2 = encReq.pushByte(toByte(10));
+            dV3 = encReq.pushStr(&viewMirRes.value);
+            enc = runE0(&e0, &encReq, "validation-encode");
+            if !enc.ok { return ProofKeep { ok: false, error: "Validation failed: ".concatString(&enc.error), linked: linked }; };
+            batch = parseEncodedFrames(&enc.value);
+            dpEnc = profLog(prof, "val_encode", tEnc);
+            if !batch.ok { return ProofKeep { ok: false, error: batch.error, linked: linked }; };
+            rawFrames = batch.frames;
+        };
         tRun = monotonicMs();
-        framesToCheck = filterBridgeFrames(&batch.frames, linked.hasCore);
+        framesToCheck = filterBridgeFrames(&rawFrames, linked.hasCore);
         vCheck = await runValidatorFrames(valPath, clone(valHash16), clone(cacheDir), framesToCheck, skipCache, e0, prep.mono, viewMirRes.value);
         dpRun = profLog(prof, "val_run", tRun);
         if !vCheck.ok { return ProofKeep { ok: false, error: vCheck.error, linked: linked }; };
@@ -2289,6 +2575,26 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     tSer = monotonicMs();
     why2 = checkEraseScope(&cur);
     if size(&why2.bytes) > 0 { return emitErr(why2); };
+    dumpEnvE = getEnvStr("TERSUS_DUMP_PASS_DIR");
+    dumpPassE = dumpEnvE.ok && size(&dumpEnvE.value.bytes) > 0;
+    if e0.directE0 && !dumpPassE {
+        vMode = if programHasPackClosure(&cur) { 2 } else { 1 };
+        dpSer = profLog(prof, "emit_ser", tSer);
+        tE0 = monotonicMs();
+        feResp = callE0Direct(e0ReqEmit(
+            cur,
+            vMode,
+            true,
+            opts.externalRtState,
+            opts.omitDecls,
+            opts.runtimeUnit,
+            opts.symbolPrefix.clone(),
+            opts.entrySymbol.clone()
+        ));
+        dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
+        if !feResp.ok { return emitErr(feResp.error); };
+        return EmitOut { ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted };
+    };
     m = captureFullMir(&cur);
     if !m.ok { return emitErr(m.error); };
     optSuffix = formatEmitWireOpts(opts);
@@ -3744,7 +4050,7 @@ async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValI
     if cli.cmd.eqStr("mir") {
         if cli.mirGhostData {
             dc2 = closeWorker(e0);
-            linked.linkedMir.print();
+            if size(&linked.linkedMir.bytes) > 0 { linked.linkedMir.print(); } else { dPf = printFull(&linked.linkedProg); };
             return 0;
         };
         owned = lowerToOwnedMir1(&e0, linked.linkedProg, false);
@@ -3873,7 +4179,7 @@ async fn runMain() -> Int ~ {
         return 1;
     };
 
-    f0 = startWorker(&tc.f0Path, true);
+    f0 = if cli.cmd.eqStr("test") { startPersistentWorker(&tc.f0Path, true) } else { startWorker(&tc.f0Path, true) };
     if !f0.ok {
         d = eprintStr("could not start persistent frontend worker");
         return 1;
@@ -3919,4 +4225,5 @@ async fn runMain() -> Int ~ {
     return await runSingleFileCommand(tc, f0, e0, val, cli, stdRoot);
 };
 
+dStk = raiseSelfStack();
 rtEntryFinish(blockOn(runMain()));
