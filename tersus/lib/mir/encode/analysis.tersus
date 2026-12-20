@@ -23,7 +23,7 @@ import mir::encode::wire {
 };
 import mir::encode::types {
     SharedEnvData, TypeTable, TypeDeclInfo, FieldSpec, FieldStep,
-    buildSharedEnvData, splitEnvLookup,
+    buildSharedEnvData, splitEnvLookup, typeKey,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
     fieldsOf, fieldTypeLookup, fieldPaths, holdsMutRef, holdsRef, holdsRefStored,
     tupleElemTypes, typeContainsReferences, listHasString
@@ -2529,7 +2529,316 @@ fn candidateCallUnknown(fnInfo: &FnInfo, places: &CandidatePlacesState, args: &L
     };
     return points;
 };
-fn candidateInvalidateParam(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, callee: &FnInfo, param: Int, arg: &List<Token>, unknown: &List<CandidatePoint>) -> CandidatePlacesState ~ {
+fn enumMayContainTarget(storage: &StorageInfo, table: &TypeTable, seen: List<String>, depth: Int, key: &String, decl: &TypeDeclInfo, targetKey: &String) -> Bool ~ {
+    if listHasString(&seen, key) { return false; };
+    nextSeen = seen; nextSeen.push(clone(*key));
+    for vi in 0..size(&(*decl).enumVariants) {
+        v = &get((*decl).enumVariants, vi);
+        for fi in 0..size(&(*v).fields) {
+            f = &get((*v).fields, fi);
+            if typeMayContainTargetGo(storage, table, clone(nextSeen), depth + 1, &(*f).ty, targetKey) { return true; };
+        };
+    };
+    return false;
+};
+
+fn tokensHaveTypevar(ts: &List<Token>) -> Bool ~ {
+    for i in 0..size(ts) {
+        t = &get(ts, i);
+        if !(*t).quoted && (*t).text.eqStr("typevar") { return true; };
+    };
+    return false;
+};
+
+fn typeMayContainTargetGo(storage: &StorageInfo, table: &TypeTable, seen: List<String>, depth: Int, ty: &List<Token>, targetKey: &String) -> Bool ~ {
+    if depth >= 16 { return true; };
+    if typeKey(ty) = targetKey { return true; };
+    if scalarType(ty) || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") || wordIs(ty, 0, "addr") { return false; };
+    if wordIs(ty, 0, "typevar") || wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") { return true; };
+    if typeContainsReferences(storage, table, ty) { return true; };
+    le = listElement(storage, ty);
+    if le is Option::Some {
+        elem = (le as Option::Some).value;
+        return typeMayContainTargetGo(storage, table, seen, depth + 1, &elem, targetKey);
+    };
+    be = boxContent(storage, ty);
+    if be is Option::Some {
+        inner = (be as Option::Some).value;
+        return typeMayContainTargetGo(storage, table, seen, depth + 1, &inner, targetKey);
+    };
+    if wordIs(ty, 0, "uninit") && size(ty) > 1 {
+        inner = sliceTokens(ty, 1, size(ty));
+        return typeMayContainTargetGo(storage, table, seen, depth + 1, &inner, targetKey);
+    };
+    if wordIs(ty, 0, "array") && size(ty) > 2 {
+        endElem = typeEnd(ty, 1);
+        if endElem > 1 && endElem <= size(ty) {
+            elem = sliceTokens(ty, 1, endElem);
+            return typeMayContainTargetGo(storage, table, seen, depth + 1, &elem, targetKey);
+        };
+        return true;
+    };
+    if wordIs(ty, 0, "tuple") {
+        elems = tupleElemTypes(ty);
+        for ei in 0..size(&elems) {
+            if typeMayContainTargetGo(storage, table, clone(seen), depth + 1, get(&elems, ei), targetKey) { return true; };
+        };
+        return false;
+    };
+    fr = fieldsOf(table, ty);
+    if fr.found {
+        if listHasString(&seen, &fr.owner) { return false; };
+        nextSeen = seen; nextSeen.push(clone(fr.owner));
+        for fi in 0..size(&fr.fields) {
+            f = &get(fr.fields, fi);
+            if typeMayContainTargetGo(storage, table, clone(nextSeen), depth + 1, &(*f).ty, targetKey) { return true; };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "named") {
+        inst = instanceNameAt(ty, 0);
+        base = textAt(ty, 1);
+        key = clone(inst);
+        if !table.decls.contains(&key) && table.decls.contains(&base) { key = clone(base); };
+        di = table.decls.lookupIndex(&key);
+        if di >= 0 {
+            return enumMayContainTarget(storage, table, seen, depth, &key, table.decls.valueRefAt(di), targetKey);
+        };
+        return true;
+    };
+    return true;
+};
+
+fn candidateUnknownForLeaf(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, ownerRoot: Int, leafTy: &List<Token>, unknown: &List<CandidatePoint>) -> List<CandidatePoint> ~ {
+    targetTy = unref(leafTy);
+    if tokensHaveTypevar(&targetTy) { return clone(unknown); };
+    targetKey = typeKey(&targetTy);
+    out = [];
+    for pi in 0..size(unknown) {
+        pt = &get(unknown, pi);
+        if (*pt).root = ownerRoot {
+            out.push(clone(*pt));
+        } else if fnInfo.locals.contains(&(*pt).root) {
+            rTy = unref(&(*fnInfo.locals.lookupRef(&(*pt).root)).ty);
+            if typeMayContainTargetGo(storage, table, [], 0, &rTy, &targetKey) {
+                out.push(clone(*pt));
+            };
+        } else {
+            out.push(clone(*pt));
+        };
+    };
+    return out;
+};
+
+struct CalleeParamMutSummary {
+    pub allMutated: Bool,
+    pub hasMut: Bool,
+    pub singleOwner: String,
+    pub mutatedFields: HashSet<String>
+};
+fn allMutatedSummary() -> CalleeParamMutSummary ~ {
+    return CalleeParamMutSummary {
+        allMutated: true,
+        hasMut: true,
+        singleOwner: String::new(),
+        mutatedFields: HashSet::new()
+    };
+};
+fn calleeParamMutKey(calleeIdx: Int, param: Int) -> Int ~ {
+    return calleeIdx * 1000000000 + param;
+};
+fn computeCalleeParamMutSummary(callee: &FnInfo, param: Int) -> CalleeParamMutSummary ~ {
+    if size(&callee.blocks) = 0 { return allMutatedSummary(); };
+    hasMut = false;
+    singleOwner = String::new();
+    let mutatedFields: HashSet<String> = HashSet::new();
+    for bi in 0..size(&callee.blocks) {
+        blk = &get(callee.blocks, bi);
+        n = size(&(*blk).lines);
+        if n > 0 {
+            for si in 0..n - 1 {
+                row = get(&(*blk).lines, si);
+                if wordIs(row, 0, "assign") {
+                    d = integerAt(row, 1).unwrapOr(0 - 1);
+                    if d = param { return allMutatedSummary(); };
+                    uses = localRvalueUses(row, 2);
+                    if intListHas(&uses, param) {
+                        rtag = textStrAt(row, 2);
+                        if rtag.same("borrowmut") {
+                            br = integerAt(row, 3).unwrapOr(0 - 1);
+                            if br = param {
+                                pr = parseRefSteps(row, 4);
+                                if size(&pr.steps) = 0 { return allMutatedSummary(); };
+                                match get(&pr.steps, 0) {
+                                    RefStepVal::RefField { owner: owner, field: field } => {
+                                        if !hasMut {
+                                            hasMut = true;
+                                            singleOwner = clone(owner);
+                                            mutatedFields.insert(clone(field));
+                                        } else if singleOwner != owner {
+                                            return allMutatedSummary();
+                                        } else if !HashSet::contains(&mutatedFields, field) {
+                                            mutatedFields.insert(clone(field));
+                                        };
+                                    },
+                                    RefStepVal::RefTupleIndex { index: idx } => { return allMutatedSummary(); },
+                                    RefStepVal::RefIndex { op: op } => { return allMutatedSummary(); },
+                                };
+                            } else {
+                                return allMutatedSummary();
+                            };
+                        } else if !rtag.same("deref") && !rtag.same("readfield") && !rtag.same("borrow") && !rtag.same("isvariant") && !rtag.same("asvariant") && !rtag.same("tupleindex") {
+                            return allMutatedSummary();
+                        };
+                    };
+                } else if wordIs(row, 0, "assignref") {
+                    ar = integerAt(row, 1).unwrapOr(0 - 1);
+                    pr = parseRefSteps(row, 2);
+                    rhsUses = localRvalueUses(row, pr.next);
+                    if intListHas(&rhsUses, param) { return allMutatedSummary(); };
+                    if ar = param {
+                        if size(&pr.steps) = 0 { return allMutatedSummary(); };
+                        match get(&pr.steps, 0) {
+                            RefStepVal::RefField { owner: owner, field: field } => {
+                                if !hasMut {
+                                    hasMut = true;
+                                    singleOwner = clone(owner);
+                                    mutatedFields.insert(clone(field));
+                                } else if singleOwner != owner {
+                                    return allMutatedSummary();
+                                } else if !HashSet::contains(&mutatedFields, field) {
+                                    mutatedFields.insert(clone(field));
+                                };
+                            },
+                            RefStepVal::RefTupleIndex { index: idx } => { return allMutatedSummary(); },
+                            RefStepVal::RefIndex { op: op } => { return allMutatedSummary(); },
+                        };
+                    };
+                } else if !wordIs(row, 0, "ghost") && !wordIs(row, 0, "scopeend") {
+                    tfr = localStmtTransfer(row);
+                    if intListHas(&tfr.uses, param) { return allMutatedSummary(); };
+                    if (tfr.def is Option::Some) && (tfr.def as Option::Some).value = param { return allMutatedSummary(); };
+                };
+            };
+            term = get(&(*blk).lines, n - 1);
+            if wordIs(term, 0, "call") {
+                call = parseCallTerm(term);
+                if call.isCall {
+                    for ai in 0..size(&call.args) {
+                        ol = operandLocalTok(get(&call.args, ai));
+                        if (ol is Option::Some) && (ol as Option::Some).value = param { return allMutatedSummary(); };
+                    };
+                };
+            };
+        };
+    };
+    return CalleeParamMutSummary {
+        allMutated: false,
+        hasMut: hasMut,
+        singleOwner: singleOwner,
+        mutatedFields: mutatedFields
+    };
+};
+fn calleeSummaryMutatesLeaf(summary: &CalleeParamMutSummary, leafPath: &List<RefStepVal>) -> Bool ~ {
+    if summary.allMutated || size(leafPath) = 0 { return true; };
+    match get(leafPath, 0) {
+        RefStepVal::RefField { owner: targetOwner, field: targetField } => {
+            if !summary.hasMut { return false; };
+            if summary.singleOwner != targetOwner { return true; };
+            return HashSet::contains(&summary.mutatedFields, targetField);
+        },
+        RefStepVal::RefTupleIndex { index: idx } => { return true; },
+        RefStepVal::RefIndex { op: op } => { return true; },
+    };
+};
+fn buildCalleeMutSummaries(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fns: &FnTable,
+    fnInfo: &FnInfo
+) -> HashMap<Int, CalleeParamMutSummary> ~ {
+    let summaries: HashMap<Int, CalleeParamMutSummary> = HashMap::new();
+    for bi in 0..size(&fnInfo.blocks) {
+        blk = &get(fnInfo.blocks, bi);
+        n = size(&(*blk).lines);
+        if n > 0 {
+            term = get(&(*blk).lines, n - 1);
+            if wordIs(term, 0, "call") && wordIs(term, 1, "const") && wordIs(term, 2, "fn") {
+                cname = textAt(term, 3);
+                fi = fnTableIndex(fns, &cname);
+                if fi >= 0 && fi < size(&fns.items) {
+                    callee = &get(fns.items, fi);
+                    if size(&(*callee).mutBorrowed) > 0 {
+                        call = parseCallTerm(term);
+                        if call.isCall && call.isDirectFn {
+                            for i in 0..size(&(*callee).params) {
+                                if i < size(&call.args) {
+                                    param = get(&(*callee).params, i);
+                                    if param >= 0 && param < 1000000000 && intListHas(&(*callee).mutBorrowed, param) && (*callee).locals.contains(&param) {
+                                        key = calleeParamMutKey(fi, param);
+                                        if !summaries.contains(&key) {
+                                            source = operandLocalTok(get(&call.args, i));
+                                            if source is Option::Some {
+                                                decl = (*callee).locals.lookupRef(&param);
+                                                ty = unref(&(*decl).ty);
+                                                sv = (source as Option::Some).value;
+                                                if size(&(*callee).typeParams) > 0 && fnInfo.locals.contains(&sv) {
+                                                    ty = unref(&(*fnInfo.locals.lookupRef(&sv)).ty);
+                                                };
+                                                if typeContainsReferences(storage, table, &ty) {
+                                                    summaries.insert(key, computeCalleeParamMutSummary(callee, param));
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return summaries;
+};
+fn candidateInvalidateParamWithSummary(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fnInfo: &FnInfo,
+    state: CandidatePlacesState,
+    roots: &List<CandidatePoint>,
+    leaves: &List<RefLeaf>,
+    unknown: &List<CandidatePoint>,
+    summary: &CalleeParamMutSummary
+) -> CandidatePlacesState ~ {
+    places = state;
+    for pi in 0..size(roots) {
+        point = get(roots, pi);
+        if point.known {
+            for li in 0..size(leaves) {
+                leaf = get(leaves, li);
+                if calleeSummaryMutatesLeaf(summary, &leaf.path) {
+                    path = concatRefPaths(&point.path, &leaf.path);
+                    filtered = candidateUnknownForLeaf(storage, table, fnInfo, point.root, &leaf.ty, unknown);
+                    places = CandidatePlacesState { members: candidateMemberInsert(places.members, point.root, path, &filtered), ..places };
+                };
+            };
+        };
+    };
+    return places;
+};
+fn candidateInvalidateParam(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    fnInfo: &FnInfo,
+    state: CandidatePlacesState,
+    calleeIdx: Int,
+    callee: &FnInfo,
+    param: Int,
+    arg: &List<Token>,
+    unknown: &List<CandidatePoint>,
+    mutSummaries: &HashMap<Int, CalleeParamMutSummary>
+) -> CandidatePlacesState ~ {
     if !intListHas(&callee.mutBorrowed, param) || !callee.locals.contains(&param) { return state; };
     source = operandLocalTok(arg);
     if (source is Option::None) { return state; };
@@ -2542,25 +2851,24 @@ fn candidateInvalidateParam(storage: &StorageInfo, table: &TypeTable, fnInfo: &F
     if !typeContainsReferences(storage, table, &ty) { return state; };
     leaves = referenceLeaves(storage, table, &ty);
     if !leaves.ok { return state; };
-    roots = candidateRoots(fnInfo, &state, (source as Option::Some).value);
-    places = state;
-    for point in &roots {
-        if point.known {
-            for leaf in &leaves.leaves {
-                path = concatRefPaths(&point.path, &leaf.path);
-                places = CandidatePlacesState { members: candidateMemberInsert(places.members, point.root, path, unknown), ..places };
-            };
+    roots = candidateRoots(fnInfo, &state, sv);
+    if param >= 0 && param < 1000000000 {
+        key = calleeParamMutKey(calleeIdx, param);
+        sIdx = mutSummaries.lookupIndex(&key);
+        if sIdx >= 0 {
+            return candidateInvalidateParamWithSummary(storage, table, fnInfo, state, &roots, &leaves.leaves, unknown, mutSummaries.valueRefAt(sIdx));
         };
     };
-    return places;
+    fallback = computeCalleeParamMutSummary(callee, param);
+    return candidateInvalidateParamWithSummary(storage, table, fnInfo, state, &roots, &leaves.leaves, unknown, &fallback);
 };
-fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, callee: &FnInfo, call: &ParsedCall) -> CandidatePlacesState ~ {
+fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, state: CandidatePlacesState, calleeIdx: Int, callee: &FnInfo, call: &ParsedCall, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
     points = candidateCallPoints(storage, table, fnInfo, &state, callee, &call.args);
     unknown = candidateCallUnknown(fnInfo, &state, &call.args);
     places = state;
     for i in 0..size(&callee.params) {
         if i < size(&call.args) {
-            places = candidateInvalidateParam(storage, table, fnInfo, places, callee, get(&callee.params, i), get(&call.args, i), &unknown);
+            places = candidateInvalidateParam(storage, table, fnInfo, places, calleeIdx, callee, get(&callee.params, i), get(&call.args, i), &unknown, mutSummaries);
         };
     };
     if candidateIsRef(fnInfo, call.dest) { return addCandidateTargets(places, call.dest, points); };
@@ -2572,25 +2880,26 @@ fn candidateApplyCall(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo,
     };
     return places;
 };
-fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState, call: &ParsedCall) -> CandidatePlacesState ~ {
+fn candidateTransferCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState, call: &ParsedCall, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
     if !call.isCall || !call.isDirectFn { return state; };
     fi = fnTableIndex(fns, &call.calleeName);
     if fi < 0 || fi >= size(&fns.items) { return state; };
-    return candidateApplyCall(storage, table, fnInfo, state, &get(fns.items, fi), call);
+    return candidateApplyCall(storage, table, fnInfo, state, fi, &get(fns.items, fi), call, mutSummaries);
 };
 fn candidateRound(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> CandidatePassResult ~ {
     sweep = candidateStatementSweep(storage, table, fns, fnInfo);
     if !sweep.ok { return sweep; };
-    return CandidatePassResult { ok: true, places: candidateCallSweep(storage, table, fns, fnInfo, sweep.places) };
+    mutSummaries = buildCalleeMutSummaries(storage, table, fns, fnInfo);
+    return CandidatePassResult { ok: true, places: candidateCallSweep(storage, table, fns, fnInfo, sweep.places, &mutSummaries) };
 };
-fn candidateCallSweep(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState) -> CandidatePlacesState ~ {
+fn candidateCallSweep(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, state: CandidatePlacesState, mutSummaries: &HashMap<Int, CalleeParamMutSummary>) -> CandidatePlacesState ~ {
     places = state;
     for index in candidateBlockOrder(fnInfo) {
         if index >= 0 && index < size(&fnInfo.blocks) {
             blk = get(&fnInfo.blocks, index);
             term = blockTermLine(blk);
             call = parseCallTerm(&term);
-            places = candidateTransferCall(storage, table, fns, fnInfo, places, &call);
+            places = candidateTransferCall(storage, table, fns, fnInfo, places, &call, mutSummaries);
         };
     };
     return places;
@@ -2942,10 +3251,11 @@ fn candidatePlaces(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnIn
     seed = candidateSeed(storage, table, fnInfo, &held);
     if !seed.ok { return seed; };
     unstable = unstableIndexLocals(fnInfo);
+    mutSummaries = buildCalleeMutSummaries(storage, table, fns, fnInfo);
     places = seed.places;
     for count in 0..101 {
         stmt = candidateStatementsFrom(storage, table, fnInfo, clone(places));
-        round = candidateCallSweep(storage, table, fns, fnInfo, stmt);
+        round = candidateCallSweep(storage, table, fns, fnInfo, stmt, &mutSummaries);
         next = candidateCanonicalize(&round, &unstable);
         for ni in 0..next.targets.size() { if ni < next.targets.size() { entry = next.targets.entryRef(ni); if !candidatePathsFit(&(*entry).value) { return candidateRefusal(); }; }; };
         for row in &next.members { if !candidatePathsFit(&row.points) { return candidateRefusal(); }; };

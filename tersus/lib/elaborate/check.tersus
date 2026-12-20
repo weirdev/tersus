@@ -3,18 +3,18 @@ import data::codec::codec { catStrS, catSStr, Type, catStrings, isRegionParamNam
 import data::intrinsics::intrinsics { AstPrim, astPrimFromWord, isImpureGhostPrim, isCollectionPrim, isPureOpPrim, isBlockResultPrim, isAddrPermPrim };
 import data::defs::defs { splitDefPath };
 import data::meta::meta { Span, isRuntimeExportOwner, isRuntimeProvidedSymbol };
-import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn };
+import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, preRegisterAsyncFnWith };
 import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, evalConstExpr };
 import elaborate::builtins { isMutatingBuiltin };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild, withType };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, isBoxTy, isListTy, noCtor, readField, registerCtors, unrefOf };
 import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds };
 import elaborate::out { emit, emitIn, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations };
-import elaborate::proofs { inferProof, rewriteOldStatements };
+import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
 import elaborate::state { ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, ImplArgs, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, addTyIn, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noConstInfo, noGeneric, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, tyMentionsNamedRegion, typeError, typesChanged, zonk, isLifetime, isStaticRefTy };
-import elaborate::traits { boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, expandImpliedBound, implSpecsOf, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf, wherePredsOf };
+import elaborate::traits { asyncSpecPredSpec, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, implSpecsOf, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf, wherePredsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     node = nodeIn(&st.nodes, s);
     if node is AstNode::Statement { return clone((node as AstNode::Statement).value); };
@@ -522,7 +522,11 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                         st = declareTemplate(st, clone(target), noBs, tm);
                         stu6 = []; st.outs = stu6; stu7 = TE { node: 0 - 1, types: [] }; st.te = stu7; return st;
                     };
-                    st = preRegisterAsyncFn(st, clone(target), &afs, isMayDiverge(&st, aval.term));
+                    hasInsA = size(listItems(&st.nodes, aval.ins)) > 0;
+                    hasPostA = size(listItems(&st.nodes, aval.outs)) > 0;
+                    hasSpecA = hasInsA || hasPostA;
+                    spPredA = if hasPostA { asyncSpecPredSpec(&st, afs.rty) } else { String::new() };
+                    st = preRegisterAsyncFnWith(st, clone(target), &afs, isMayDiverge(&st, aval.term), hasSpecA, hasPostA, spPredA);
                     if st.status != 0 { return st; };
                     asyncStructNode = st.nid;
                 };
@@ -539,7 +543,24 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                 if isAsync && asyncStructNode >= 0 {
                     withStruct = [asyncStructNode];
                     for o in &outs { withStruct.push(o); };
-                    st.outs = withStruct; return st;
+                    fnTeTys = clone(st.te.types);
+                    if innerStmt is AstStatement::Assign {
+                        av2 = functionValue(&st, (innerStmt as AstStatement::Assign).e);
+                        if av2 >= 0 {
+                            aval2 = nativeFn(&st.nodes, av2);
+                            hasInsA2 = size(listItems(&st.nodes, aval2.ins)) > 0;
+                            hasPostA2 = size(listItems(&st.nodes, aval2.outs)) > 0;
+                            if hasInsA2 || hasPostA2 {
+                                st = fnSigOf(st, aval2.ps, aval2.sig);
+                                afs2 = clone(st.fnSig);
+                                st = emitAsyncSpecDefs(st, &target, &afs2, aval2.outs, true, hasPostA2);
+                                if st.status != 0 { return st; };
+                                for soA in &st.outs { withStruct.push(soA); };
+                                for stA in &st.te.types { fnTeTys.push(stA); };
+                            };
+                        };
+                    };
+                    st.outs = withStruct; st.te = TE { node: 0 - 1, types: fnTeTys }; return st;
                 };
                 st.outs = outs; return st;
             };
@@ -2279,6 +2300,10 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     if st.status != 0 { return st; };
     bodyTE = clone(st.te);
     isGhostFn = HashSet::contains(&st.ghostFns, name);
+    if isGhostFn && size(listItems(&st.nodes, outsNode)) = 0 && !HashSet::contains(&st.defState.traitWrappers, name) {
+        st = synthesizeGhostReturnEnsures(st, bodyTE.node);
+        if st.ok { outsNode = st.nid; };
+    };
     if isGhostFn {
         if isMayDiverge(&st, term) {
             return typeError(st, catSStr(catStrS("ghost function ", clone(name)), " must terminate and cannot be marked ~"));
@@ -2387,12 +2412,15 @@ fn resolveTermination(st: St, t: Int) -> St ~ {
     return st;
 };
 fn checkValidations(st: St, vs: Int) -> St ~ {
+    savedIgn = st.ignoreRegions;
+    st.ignoreRegions = true;
     out = [];
     for v in listItems(&st.nodes, vs) {
         st = checkValidation(st, v);
-        if st.status != 0 { return st; };
+        if st.status != 0 { st.ignoreRegions = savedIgn; return st; };
         out.push(st.nid);
     };
+    st.ignoreRegions = savedIgn;
     return emitValidations(st, &out);
 };
 

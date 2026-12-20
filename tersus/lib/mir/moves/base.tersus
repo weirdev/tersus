@@ -2,7 +2,7 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token, parseInt, pushIntDigits };
-import data::defs::defs { DefEntry, DefKind, LangItem, defOwner, defCanonicalName, defTypeIndexMap, defBaseModelAttr, defBaseLangItem };
+import data::defs::defs { DefEntry, DefKind, LangItem, defOwner, defCanonicalName, defTypeIndexMap, defBaseModelAttr, defBaseLangItem, defIsGhost };
 import mir::full::full { FullProgram, FullFunction, FullRecord };
 import mir::full::records { beforeText, keyOrder };
 import mir::full::tokens { textAt, textStrAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, namesEnd, sizeEnd };
@@ -15,7 +15,7 @@ import mir::encode::wire {
 import mir::encode::types {
     TypeTable, TypeDeclInfo, FieldSpec, VariantSpec,
     buildTypeTable, parseFieldList, baseNameOf, referenceType, isMutRef,
-    typeKey, listHasString
+    typeKey, listHasString, scalarType, listElement, boxContent
 };
 
 enum Step {
@@ -2005,10 +2005,132 @@ fn implOwnerOf(mp: &MoveProgram, defId: Int) -> String ~ {
     return String::new();
 };
 
+fn mayContainLinearGo(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>, depth: Int) -> Bool ~ {
+    if depth > 8 || size(ty) = 0 { return true; };
+    tag = textStrAt(ty, 0);
+    if tag.same("var") || tag.same("typevar") || tag.same("block") || tag.same("blockr") || tag.same("mutref") {
+        return true;
+    };
+    if isCellOrPermOrGuardType(mp, ty) { return true; };
+    if scalarType(ty) || tag.same("addr") || tag.same("fn") || tag.same("fnc") || tag.same("ref") || tag.same("sref") || tag.same("lref") {
+        return false;
+    };
+    if tag.same("tuple") {
+        ets = tupleElementTypes(ty);
+        for ei in 0..size(&ets) {
+            if mayContainLinearGo(mp, linearTypes, get(&ets, ei), depth + 1) { return true; };
+        };
+        return false;
+    };
+    if tag.same("uninit") || tag.same("list") || tag.same("box") {
+        if size(ty) <= 1 { return true; };
+        inner = sliceTokens(ty, 1, size(ty));
+        return mayContainLinearGo(mp, linearTypes, &inner, depth + 1);
+    };
+    if tag.same("array") {
+        endElem = typeEnd(ty, 1);
+        if endElem <= 1 || endElem > size(ty) { return true; };
+        elem = sliceTokens(ty, 1, endElem);
+        return mayContainLinearGo(mp, linearTypes, &elem, depth + 1);
+    };
+    le = listElement(&mp.storage, ty);
+    if le is Option::Some {
+        elem = (le as Option::Some).value;
+        return mayContainLinearGo(mp, linearTypes, &elem, depth + 1);
+    };
+    be = boxContent(&mp.storage, ty);
+    if be is Option::Some {
+        inner = (be as Option::Some).value;
+        return mayContainLinearGo(mp, linearTypes, &inner, depth + 1);
+    };
+    if tag.same("named") {
+        nm = textAt(ty, 1);
+        base = baseNameOf(&nm);
+        inst = instanceNameAt(ty, 0);
+        if HashSet::contains(linearTypes, &base) || isThreadHandleType(mp, &base, &inst) { return true; };
+        meIdx = mp.table.modelElems.lookupIndex(&inst);
+        if meIdx < 0 { meIdx = mp.table.modelElems.lookupIndex(&base); };
+        if meIdx >= 0 {
+            return mayContainLinearGo(mp, linearTypes, mp.table.modelElems.valueRefAt(meIdx), depth + 1);
+        };
+        decl = loanDeclaration(mp, ty, &inst);
+        if !decl.found { return true; };
+        for fi in 0..size(&decl.fields) {
+            if mayContainLinearGo(mp, linearTypes, get(&decl.fields, fi), depth + 1) { return true; };
+        };
+        return false;
+    };
+    if tag.same("variant") {
+        v = textAt(ty, 1);
+        own = ownerOf(mp, &v);
+        if size(own.bytes) = 0 { return true; };
+        base = baseNameOf(&own);
+        if HashSet::contains(linearTypes, &base) || isThreadHandleType(mp, &base, &own) { return true; };
+        dIdx = mp.table.decls.lookupIndex(&own);
+        if dIdx < 0 { return true; };
+        fts = declFieldTypes(mp.table.decls.valueRefAt(dIdx));
+        for fi in 0..size(&fts) {
+            if mayContainLinearGo(mp, linearTypes, get(&fts, fi), depth + 1) { return true; };
+        };
+        return false;
+    };
+    return true;
+};
+
+fn isGhostNamedBase(mp: &MoveProgram, base: &String) -> Bool ~ {
+    dIdx = mp.typeDefIds.lookupIndex(base);
+    if dIdx < 0 { return false; };
+    dId = *mp.typeDefIds.valueRefAt(dIdx);
+    return dId >= 0 && defIsGhost(&mp.defs, dId);
+};
+
+// Check O(1) ghost declaration membership before any referenceReach/linear traversal.
+fn isNonLinearGhostType(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if !wordIs(ty, 0, "named") { return false; };
+    nm = textAt(ty, 1);
+    base = baseNameOf(&nm);
+    if !isGhostNamedBase(mp, &base) { return false; };
+    if HashSet::contains(linearTypes, &base) { return false; };
+    if mayHoldUpdate(mp, ty) { return false; };
+    return !mayContainLinearGo(mp, linearTypes, ty, 0);
+};
+
+fn isNonLinearGhostCopyGo(
+    copies: &HashSet<String>,
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    ty: &List<Token>,
+    depth: Int
+) -> Bool ~ {
+    if depth > 8 || !wordIs(ty, 0, "named") { return false; };
+    nm = textAt(ty, 1);
+    base = baseNameOf(&nm);
+    if isGhostNamedBase(mp, &base) {
+        if HashSet::contains(linearTypes, &base) { return false; };
+        if mayHoldUpdate(mp, ty) { return false; };
+        return !mayContainLinearGo(mp, linearTypes, ty, 0);
+    };
+    if !HashSet::contains(copies, &base) { return false; };
+    args = namedTypeArgs(ty);
+    if size(&args) = 0 { return false; };
+    hasGhostArg = false;
+    for ai in 0..size(&args) {
+        a = get(&args, ai);
+        if isNonLinearGhostCopyGo(copies, mp, linearTypes, a, depth + 1) {
+            hasGhostArg = true;
+        } else if !isCopyType(copies, mp, a) {
+            return false;
+        };
+    };
+    if !hasGhostArg { return false; };
+    return !mayHoldUpdate(mp, ty);
+};
+
 // MoveCache.flags bitmask:
 //   1 = mayHoldRef, 2 = refContents, 4 = copy, 8 = holdsDrop,
 //   16 = mayHoldThread, 32 = holdsPermRef,
-//   64 = non-empty linearParts entry, 128 = non-empty refFieldNames entry.
+//   64 = non-empty linearParts entry, 128 = non-empty refFieldNames entry,
+//   256 = nonLinearGhost, 512 = mayHoldUpdate, 1024 = ghostSnapUnsafe.
 struct MoveCache {
     pub flags: HashMap<String, Int>,
     pub linearParts: HashMap<String, List<List<Step>>>,
@@ -2034,9 +2156,25 @@ fn buildMoveCache(
                 k = typeKey(&(*d).ty);
                 if flags.lookupIndex(&k) < 0 {
                     bits = 0;
-                    if mayHoldReference(mp, &(*d).ty) { bits = bits + 1; };
+                    mhrVal = mayHoldReference(mp, &(*d).ty);
+                    if mhrVal { bits = bits + 1; };
                     if referenceContentsBy(false, mp, &(*d).ty) { bits = bits + 2; };
-                    if isCopyType(copies, mp, &(*d).ty) { bits = bits + 4; };
+                    mhuVal = if mhrVal { mayHoldUpdate(mp, &(*d).ty) } else { false };
+                    if mhuVal { bits = bits + 512; };
+                    gsuVal = mhuVal || mayContainLinearGo(mp, linearTypes, &(*d).ty, 0);
+                    if gsuVal { bits = bits + 1024; };
+                    nlg = false;
+                    if !gsuVal && wordIs(&(*d).ty, 0, "named") {
+                        dNm = textAt(&(*d).ty, 1);
+                        dBase = baseNameOf(&dNm);
+                        if isGhostNamedBase(mp, &dBase) && !HashSet::contains(linearTypes, &dBase) {
+                            nlg = true;
+                        };
+                    };
+                    if nlg { bits = bits + 256; };
+                    if nlg || isCopyType(copies, mp, &(*d).ty) || isNonLinearGhostCopyGo(copies, mp, linearTypes, &(*d).ty, 0) {
+                        bits = bits + 4;
+                    };
                     if holdsDrop(mp, drops, &(*d).ty) { bits = bits + 8; };
                     if mayHoldThreadHandle(mp, &(*d).ty) { bits = bits + 16; };
                     if holdsPermissionReferences(mp, &(*d).ty) { bits = bits + 32; };
@@ -2060,6 +2198,19 @@ fn buildMoveCache(
         linearParts: lp,
         refFieldNames: rfn
     };
+};
+fn cachedIsNonLinearGhostType(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if !wordIs(ty, 0, "named") { return false; };
+    k = typeKey(ty);
+    p = cache.flags.lookupIndex(&k);
+    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 256) != 0; };
+    return isNonLinearGhostType(mp, linearTypes, ty);
+};
+fn cachedMayHoldUpdate(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
+    k = typeKey(ty);
+    p = cache.flags.lookupIndex(&k);
+    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 512) != 0; };
+    return mayHoldUpdate(mp, ty);
 };
 fn cachedMayHoldThreadHandle(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
     k = typeKey(ty);

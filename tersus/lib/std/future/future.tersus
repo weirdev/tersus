@@ -5,12 +5,33 @@ import std::sync::park { waitWord, wakeOne };
 import std::sys::linux { pageAlloc, pageFree };
 import std::task::task { Poll, RawWakerVTable, RawWaker, Waker, Context };
 
+// Generic postcondition predicate over an output value `Out`, usable by any trait (e.g. `Future`, `Iterator`, `Stream`).
+trait SpecPred<Out> {
+    ghost fn holds(self: &Self, out: Out) -> Bool [{ }] [{ }];
+};
+
+// Zero-sized default specification for implementations that do not declare a custom postcondition.
+ghost struct TrivialSpec<Out> { };
+
+impl<Out> SpecPred<Out> for TrivialSpec<Out> {
+    ghost fn holds(self: &Self, out: Out) -> Bool [{ }] [{ affirm return = true; }] {
+        return true;
+    };
+};
+
 // Asynchronous computation that resolves to a value of type `Self::Output`.
 // Movable futures take `self: &mut Self` directly without `Pin`.
 @lang("future")
-trait Future {
+trait Future where Self::Spec: SpecPred<Self::Output> {
     type Output;
-    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Self::Output> [{ }] [{ }];
+    type Spec = TrivialSpec<Self::Output>;
+    ghost fn spec(self: &Self) -> Option<Self::Spec> [{ }] [{ }] {
+        return Option::None;
+    };
+    fn poll(self: &mut Self, cx: &mut Context) -> Poll<Self::Output> [{ }] [{
+        affirm Future::spec(*self) === old(Future::spec(*self));
+        affirm return is Poll::Ready => Future::spec(*self) is Option::Some => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value) = true;
+    }];
 };
 
 // Leaf future that resolves immediately on its first poll and returns `Pending` thereafter.
@@ -136,7 +157,9 @@ impl Drop for ParkerGuard {
 
 // Drive a future to completion on the current thread, parking via `std::sync::park`
 // whenever `poll` returns `Poll::Pending`.
-fn blockOn<F: Future>(f: F) -> F::Output [{ }] [{ }] ~ {
+fn blockOn<F: Future>(f: F) -> F::Output [{ }] [{
+    affirm Future::spec(f) is Option::Some => SpecPred::holds((Future::spec(f) as Option::Some).value, return) = true;
+}] ~ {
     base = pageAlloc(4096);
     d1 = store32Ord(base, 0, Ordering::Relaxed);
     d2 = store64Ord(base + 8, 2, Ordering::Relaxed);
@@ -153,7 +176,7 @@ fn blockOn<F: Future>(f: F) -> F::Output [{ }] [{ }] ~ {
     });
     cx = Context::fromWaker(waker);
     fut = f;
-    while true [{ }] ~ {
+    while true [{ affirm Future::spec(fut) === Future::spec(f); }] ~ {
         res = fut.poll(&mut cx);
         match res {
             Poll::Ready { value: v } => { return v; },

@@ -1,5 +1,5 @@
 import data::ast::ast { AstNode };
-import data::validator::validator { ExecutionStep, ForallTemplate, TemplateRelation };
+import data::validator::validator { ExecutionStep, ForallTemplate, TemplateNode, TemplateNodeKind, TemplateRelation, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnSymbol };
 import mir::full::records { EnvEntry, entryAt };
 import mir::full::tokens { word, intToken };
 import mir::encode::proofs { forallFactSteps, isVariantProofName, proofCheck, proofOperand, proofValue };
@@ -7,9 +7,9 @@ import mir::encode::sequencefacts { addFreeNames, binaryProof, indexedRead };
 import mir::encode::types { ProgramEnv, SharedEnvData, splitEnvLookup };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, EncStep, SplitEnv, assignStep, checkStep, encStep, fresh, freshLocal,
-    isFnConstTokens, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems
+    isFnConstTokens, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, termRef
 };
-import mir::encode::templatenodes { TemplateStep, templateStart, addTemplateStep, templateRelation };
+import mir::encode::templatenodes { TemplateNodes, TemplateStep, templateStart, addTemplateStep, templateRef, templateRelation };
 
 struct Capture { pub ok: Bool, pub state: BuildState, pub env: List<EnvEntry>, pub steps: List<EncStep> };
 fn copyFreeName(penv: &ProgramEnv, env: &SplitEnv, name: &String, acc: Capture) -> Capture ~ {
@@ -93,7 +93,14 @@ fn assumedForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: 
 };
 fn registerForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, hasBinder: Bool, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> ArenaStepsResult ~ {
     if state.inlineDepth > 0 && (hasBinder || state.inlineDepth > 1) { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
-    attempted = buildForallTemplate(penv, extra, env, hasBinder, index, guardIds, body, clone(state));
+    if !hasBinder && !state.inTemplate {
+        attempted0 = buildForallTemplate(penv, extra, env, false, false, index, guardIds, body, clone(state));
+        if !attempted0.omitted { return attempted0.result; };
+        attempted1 = buildForallTemplate(penv, attempted0.result.extra, env, hasBinder, true, index, guardIds, body, clone(state));
+        if attempted1.omitted { return ArenaStepsResult { ok: true, extra: attempted1.result.extra, steps: [], state: state }; };
+        return attempted1.result;
+    };
+    attempted = buildForallTemplate(penv, extra, env, hasBinder, true, index, guardIds, body, clone(state));
     if attempted.omitted { return ArenaStepsResult { ok: true, extra: attempted.result.extra, steps: [], state: state }; };
     return attempted.result;
 };
@@ -133,7 +140,7 @@ fn buildForallBoundEnv(penv: &ProgramEnv, env: &SplitEnv, hasBinder: Bool, index
     };
     return SplitEnv { own: own, oldOwn: clone(env.oldOwn), sharedIdx: 0 - 1, onlyFnShared: false };
 };
-fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, hasBinder: Bool, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> TemplateAttempt ~ {
+fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, hasBinder: Bool, setInTemplate: Bool, index: &String, guardIds: &List<Int>, body: Int, state: BuildState) -> TemplateAttempt ~ {
     names = addFreeNames(penv, &extra, env, body, []);
     for id in guardIds { names = addFreeNames(penv, &extra, env, id, names); };
     capture = Capture { ok: true, state: state, env: [], steps: [] };
@@ -145,8 +152,11 @@ fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
     marker = allocated.id;
     bound = buildForallBoundEnv(penv, env, hasBinder, index, marker, &capture.env);
     tState = allocated.state;
-    savedInTpl = mem::replace(&mut tState.inTemplate, true);
+    nextInTpl = setInTemplate || tState.inTemplate;
+    savedInTpl = mem::replace(&mut tState.inTemplate, nextInTpl);
     checked = Relations { ok: true, extra: extra, state: tState, steps: [], checks: [] };
+    stepGuards = [];
+    gi = 0;
     for id in guardIds {
         checked = addRelation(penv, &bound, id, checked);
         if !checked.ok {
@@ -154,6 +164,8 @@ fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
             dT0 = mem::replace(&mut rs0.inTemplate, savedInTpl);
             return unsupportedTemplate(checked.extra, rs0);
         };
+        while size(&stepGuards) < size(&checked.steps) ~ { stepGuards.push(gi); };
+        gi = gi + 1;
     };
     result = addRelation(penv, &bound, body, checked);
     if !result.ok {
@@ -161,9 +173,13 @@ fn buildForallTemplate(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, 
         dT1 = mem::replace(&mut rs1.inTemplate, savedInTpl);
         return unsupportedTemplate(result.extra, rs1);
     };
+    while size(&stepGuards) < size(&result.steps) ~ { stepGuards.push(gi); };
     finState = result.state;
     dT2 = mem::replace(&mut finState.inTemplate, savedInTpl);
-    return finishForall(result.extra, marker, capture.steps, &result.checks, &result.steps, finState);
+    if nextInTpl {
+        return finishForall(result.extra, hasBinder, marker, capture.steps, &result.checks, &result.steps, finState);
+    };
+    return finishForallGuarded(result.extra, hasBinder, marker, capture.steps, &result.checks, &result.steps, &stepGuards, finState);
 };
 
 struct TemplateGuards { pub current: TemplateStep, pub guards: List<TemplateRelation> };
@@ -171,25 +187,226 @@ fn putGuard(acc: TemplateGuards, check: &EncStep) -> TemplateGuards ~ {
     relation = templateRelation(acc.current.state, check);
     acc.guards.push(relation.value); p4t3 = mem::replace(&mut acc.guards, []); return TemplateGuards { current: TemplateStep { ok: relation.ok, state: relation.state }, guards: p4t3 };
 };
-fn finishForall(extra: List<AstNode>, marker: Int, copies: List<EncStep>, checks: &List<EncStep>, apps: &List<EncStep>, state: BuildState) -> TemplateAttempt ~ {
+
+fn isPureImpliesAppStep(s: &EncStep, guardCount: Int) -> Bool ~ {
+    if s.step is ExecutionStep::Assign || s.step is ExecutionStep::Assume || s.step is ExecutionStep::AssumeForall {
+        return true;
+    };
+    if guardCount > 0 && s.step is ExecutionStep::RequireVariant {
+        return true;
+    };
+    if s.step is ExecutionStep::ApplyFresh {
+        af = s.step as ExecutionStep::ApplyFresh;
+        if af.function is ValidatorFn::Symbol {
+            return true;
+        };
+        if af.function is ValidatorFn::Builtin {
+            bi = (af.function as ValidatorFn::Builtin).op;
+            return bi is ValidatorBuiltin::Add
+                || bi is ValidatorBuiltin::Sub
+                || bi is ValidatorBuiltin::Mul
+                || bi is ValidatorBuiltin::Eq
+                || bi is ValidatorBuiltin::Neq
+                || bi is ValidatorBuiltin::Lt
+                || bi is ValidatorBuiltin::Le
+                || bi is ValidatorBuiltin::Gt
+                || bi is ValidatorBuiltin::Ge
+                || bi is ValidatorBuiltin::ListLit
+                || bi is ValidatorBuiltin::Size
+                || bi is ValidatorBuiltin::Get
+                || bi is ValidatorBuiltin::ArrayLit
+                || bi is ValidatorBuiltin::BitAnd;
+        };
+    };
+    return false;
+};
+
+fn isArraySizeAssume(apps: &List<EncStep>, si: Int, blockcapSym: Int) -> Bool ~ {
+    if blockcapSym < 0 || si < 2 || si >= size(apps) { return false; };
+    s2 = &get(apps, si);
+    if !((*s2).step is ExecutionStep::Assume) { return false; };
+    asm = (*s2).step as ExecutionStep::Assume;
+    if !(asm.relation is ValidatorRelation::Equal) { return false; };
+    if !(asm.left is ValueRef::Local) || !(asm.right is ValueRef::Local) { return false; };
+    szLoc = (asm.left as ValueRef::Local).local;
+    capLoc = (asm.right as ValueRef::Local).local;
+    s1 = &get(apps, si - 1);
+    if !((*s1).step is ExecutionStep::ApplyFresh) { return false; };
+    af1 = (*s1).step as ExecutionStep::ApplyFresh;
+    if af1.local != szLoc || !(af1.function is ValidatorFn::Builtin) { return false; };
+    if !((af1.function as ValidatorFn::Builtin).op is ValidatorBuiltin::Size) { return false; };
+    s0 = &get(apps, si - 2);
+    if !((*s0).step is ExecutionStep::ApplyFresh) { return false; };
+    af0 = (*s0).step as ExecutionStep::ApplyFresh;
+    if af0.local != capLoc || !(af0.function is ValidatorFn::Symbol) { return false; };
+    return (af0.function as ValidatorFn::Symbol).id = blockcapSym;
+};
+
+fn isAssumeImpliesAppStep(apps: &List<EncStep>, si: Int, inGuard: Bool, blockcapSym: Int) -> Bool ~ {
+    if si < 0 || si >= size(apps) { return false; };
+    s = &get(apps, si);
+    if (*s).step is ExecutionStep::AssumeForall {
+        return true;
+    };
+    if (*s).step is ExecutionStep::Assume {
+        return !isArraySizeAssume(apps, si, blockcapSym);
+    };
+    if inGuard && (*s).step is ExecutionStep::ApplyFresh {
+        af = (*s).step as ExecutionStep::ApplyFresh;
+        if af.function is ValidatorFn::Builtin {
+            bi = (af.function as ValidatorFn::Builtin).op;
+            return bi is ValidatorBuiltin::Add || bi is ValidatorBuiltin::Sub || bi is ValidatorBuiltin::Mul;
+        };
+    };
+    return false;
+};
+
+fn templateNodeIsIndex(t: &ForallTemplate, idx: Int) -> Bool ~ {
+    return idx >= 0 && idx < size(&t.nodes) && get(&t.nodes, idx).kind is TemplateNodeKind::Index;
+};
+
+fn templateUsesBoundIndex(t: &ForallTemplate) -> Bool ~ {
+    for i in 0..size(&t.nodes) {
+        nd = &get(t.nodes, i);
+        if (*nd).kind is TemplateNodeKind::Call {
+            for ai in 0..size(&(*nd).arguments) {
+                if templateNodeIsIndex(t, get(&(*nd).arguments, ai)) { return true; };
+            };
+        };
+    };
+    for gi in 0..size(&t.guards) {
+        gr = &get(t.guards, gi);
+        if templateNodeIsIndex(t, (*gr).left) || templateNodeIsIndex(t, (*gr).right) { return true; };
+    };
+    return templateNodeIsIndex(t, t.body.left) || templateNodeIsIndex(t, t.body.right);
+};
+
+fn finishForall(extra: List<AstNode>, hasBinder: Bool, marker: Int, copies: List<EncStep>, checks: &List<EncStep>, apps: &List<EncStep>, state: BuildState) -> TemplateAttempt ~ {
+    emptyGuards = [];
+    return finishForallGuarded(extra, hasBinder, marker, copies, checks, apps, &emptyGuards, state);
+};
+
+fn finishForallGuarded(extra: List<AstNode>, hasBinder: Bool, marker: Int, copies: List<EncStep>, checks: &List<EncStep>, apps: &List<EncStep>, stepGuards: &List<Int>, state: BuildState) -> TemplateAttempt ~ {
     nodes = TemplateStep { ok: true, state: templateStart(marker) };
-    for s in apps {
-        nodes = addTemplateStep(nodes.state, s);
-        if !nodes.ok {
-            return TemplateAttempt { omitted: true, result: ArenaStepsResult { ok: true, extra: extra, steps: [], state: state } };
+    hoistedApps = [];
+    hoistAll = false;
+    curState = state;
+    if !hasBinder && size(stepGuards) = size(apps) {
+        hasAssume = false;
+        allPure = true;
+        guardLimit = size(checks) - 1;
+        blockcapKey = String::fromStr("blockcap");
+        bcIdx = curState.symbols.ops.lookupIndex(&blockcapKey);
+        blockcapSym = if bcIdx >= 0 { *curState.symbols.ops.valueRefAt(bcIdx) } else { 0 - 1 };
+        for si in 0..size(apps) {
+            s = &get(apps, si);
+            gc = get(stepGuards, si);
+            if !isPureImpliesAppStep(s, gc) { allPure = false; };
+            if isAssumeImpliesAppStep(apps, si, gc < guardLimit, blockcapSym) { hasAssume = true; };
+            if (*s).step is ExecutionStep::AssumeForall && gc > 0 {
+                innerT = ((*s).step as ExecutionStep::AssumeForall).template;
+                if templateUsesBoundIndex(&innerT) { allPure = false; };
+            };
+        };
+        if !allPure {
+            return TemplateAttempt { omitted: true, result: ArenaStepsResult { ok: true, extra: extra, steps: [], state: curState } };
+        };
+        if hasAssume && allPure { hoistAll = true; };
+    };
+    if hoistAll && size(stepGuards) = size(apps) {
+        for si in 0..size(apps) {
+            s = get(apps, si);
+            gc = get(stepGuards, si);
+            if s.step is ExecutionStep::RequireVariant {
+                // Already verified under guards 0..gc-1 in checkImplies; all subsequent Assume* steps are guarded by 0..gc-1.
+            } else if s.step is ExecutionStep::Assume && gc > 0 {
+                asm = s.step as ExecutionStep::Assume;
+                tNodes = [TemplateNode { kind: TemplateNodeKind::Index, function: fnSymbol(0), value: termRef(0), arguments: [] }];
+                tGuards = [];
+                okG = gc <= size(checks);
+                if gc <= size(checks) {
+                    for gi in 0..gc {
+                        if gi < size(checks) {
+                            cs = get(checks, gi);
+                            if cs.step is ExecutionStep::Check {
+                                ck = cs.step as ExecutionStep::Check;
+                                lId = size(&tNodes);
+                                tNodes.push(TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ck.left, arguments: [] });
+                                rId = size(&tNodes);
+                                tNodes.push(TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ck.right, arguments: [] });
+                                tGuards.push(TemplateRelation { relation: ck.relation, left: lId, right: rId });
+                            } else {
+                                okG = false;
+                            };
+                        } else {
+                            okG = false;
+                        };
+                    };
+                };
+                if !okG { return unsupportedTemplate(extra, curState); };
+                alId = size(&tNodes);
+                tNodes.push(TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: asm.left, arguments: [] });
+                arId = size(&tNodes);
+                tNodes.push(TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: asm.right, arguments: [] });
+                aBody = TemplateRelation { relation: asm.relation, left: alId, right: arId };
+                allocA = fresh(curState);
+                curState = allocA.state;
+                hoistedApps.push(encStep(ExecutionStep::AssumeForall { template: ForallTemplate { id: allocA.id, nodes: tNodes, guards: tGuards, body: aBody } }));
+            } else if s.step is ExecutionStep::AssumeForall && gc > 0 {
+                innerT = clone((s.step as ExecutionStep::AssumeForall).template);
+                tNodes = innerT.nodes;
+                tGuards = [];
+                okG = gc <= size(checks);
+                if gc <= size(checks) {
+                    for gi in 0..gc {
+                        if gi < size(checks) {
+                            cs = get(checks, gi);
+                            if cs.step is ExecutionStep::Check {
+                                ck = cs.step as ExecutionStep::Check;
+                                lId = size(&tNodes);
+                                tNodes.push(TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ck.left, arguments: [] });
+                                rId = size(&tNodes);
+                                tNodes.push(TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ck.right, arguments: [] });
+                                tGuards.push(TemplateRelation { relation: ck.relation, left: lId, right: rId });
+                            } else {
+                                okG = false;
+                            };
+                        } else {
+                            okG = false;
+                        };
+                    };
+                };
+                if !okG { return unsupportedTemplate(extra, curState); };
+                for ig in &innerT.guards { tGuards.push(clone(ig)); };
+                allocF = fresh(curState);
+                curState = allocF.state;
+                hoistedApps.push(encStep(ExecutionStep::AssumeForall { template: ForallTemplate { id: allocF.id, nodes: tNodes, guards: tGuards, body: innerT.body } }));
+            } else {
+                hoistedApps.push(clone(s));
+            };
+        };
+    } else {
+        for s in apps {
+            nodes = addTemplateStep(nodes.state, s);
+            if !nodes.ok {
+                return TemplateAttempt { omitted: true, result: ArenaStepsResult { ok: true, extra: extra, steps: [], state: curState } };
+            };
         };
     };
     count = size(checks);
-    if count = 0 { return unsupportedTemplate(extra, state); };
+    if count = 0 { return unsupportedTemplate(extra, curState); };
     guards = TemplateGuards { current: nodes, guards: [] };
     for i in 0..count - 1 {
         guards = putGuard(guards, get(checks, i));
-        if !guards.current.ok { return unsupportedTemplate(extra, state); };
+        if !guards.current.ok { return unsupportedTemplate(extra, curState); };
     };
     body = templateRelation(guards.current.state, get(checks, count - 1));
-    if !body.ok { return unsupportedTemplate(extra, state); };
-    allocated = fresh(state);
+    if !body.ok { return unsupportedTemplate(extra, curState); };
+    allocated = fresh(curState);
     template = ForallTemplate { id: allocated.id, nodes: body.state.nodes, guards: guards.guards, body: body.value };
-    p4t4 = copies; p4t4.push(encStep(ExecutionStep::AssumeForall { template: template })); result = ArenaStepsResult { ok: true, extra: extra, steps: p4t4, state: allocated.state };
+    p4t4 = copies;
+    for hs in &hoistedApps { p4t4.push(clone(hs)); };
+    p4t4.push(encStep(ExecutionStep::AssumeForall { template: template }));
+    result = ArenaStepsResult { ok: true, extra: extra, steps: p4t4, state: allocated.state };
     return TemplateAttempt { omitted: false, result: result };
 };

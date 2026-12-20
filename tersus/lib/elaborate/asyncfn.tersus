@@ -3,7 +3,7 @@ import data::codec::codec { catStrS, catSStr, catStrings };
 import elaborate::out { emit, emitName, emitNames, emitType, emitTypes, emitVar };
 import elaborate::records { listItems, nameText, nativeFn, nodeIn };
 import elaborate::refs { putRefResult };
-import elaborate::state { CtorInfo, DeclAttr, FnSig, ImplArgs, ImplAssocType, St, TE, Ty, addTy, argAt, fnTy, indexIn, isStaticRefTy, kindOf, namedTy, notModelled, nth, protocolName, render, resolve, structGenericWith, tyAt, typeError, zonk };
+import elaborate::state { CtorInfo, DeclAttr, FnSig, ImplArgs, ImplAssocType, St, TE, Ty, addTy, argAt, fnTy, indexIn, instanceName, isStaticRefTy, kindOf, namedTy, notModelled, nth, protocolName, render, resolve, structGenericWith, tyAt, typeError, zonk };
 fn asyncNoFacts() -> List<String> ~ { return [String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new()]; };
 fn asyncSanitizeName(name: &String) -> String ~ {
     out = [];
@@ -19,6 +19,7 @@ fn asyncSanitizeName(name: &String) -> String ~ {
 };
 fn asyncFutureName(name: &String) -> String ~ { return catSStr(asyncSanitizeName(name), "$Future"); };
 fn asyncStateName(name: &String) -> String ~ { return catSStr(asyncSanitizeName(name), "$State"); };
+fn asyncSpecName(name: &String) -> String ~ { return catSStr(asyncSanitizeName(name), "$Spec"); };
 fn asyncPairKey(a: &String, b: &String) -> (String, String) ~ { return (clone(*a), clone(*b)); };
 fn asyncImplFnName(owner: &String, traitName: &String, method: &String) -> String ~ {
     return catStrings(catStrings(catSStr(catStrS("<", clone(*owner)), " as "), clone(*traitName)), catStrS(">::", clone(*method)));
@@ -28,6 +29,148 @@ fn allFalseFlags(n: Int) -> List<Bool> ~ {
     if n <= 0 { return out; };
     for i in 0..n { out.push(false); };
     return out;
+};
+fn asyncAllTrueFlags(n: Int) -> List<Bool> ~ {
+    out = [];
+    if n <= 0 { return out; };
+    for i in 0..n { out.push(true); };
+    return out;
+};
+
+struct AsyncSpecFields { pub names: List<String>, pub types: List<Int> };
+
+fn asyncLinearFieldList(st: &St, fts: &List<Int>, seen: &mut HashSet<String>) -> Bool writes(seen) ~ {
+    for i in 0..size(fts) {
+        if i < size(fts) && asyncTypeIsLinearGo(st, get(fts, i), seen) { return true; };
+    };
+    return false;
+};
+
+fn asyncTypeIsLinearGo(st: &St, t0: Int, seen: &mut HashSet<String>) -> Bool writes(seen) ~ {
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    k = (*x).kind;
+    if k = 8 || k = 9 { return true; };
+    if k = 6 {
+        if size(&(*x).args) > 0 { return asyncTypeIsLinearGo(st, nth(&(*x).args, 0), seen); };
+        return false;
+    };
+    if k = 17 {
+        for i in 0..size(&(*x).args) {
+            if i < size(&(*x).args) && asyncTypeIsLinearGo(st, get(&(*x).args, i), seen) { return true; };
+        };
+        return false;
+    };
+    if k = 5 {
+        if HashSet::contains(seen, &(*x).name) { return false; };
+        seen.insert(clone((*x).name));
+        cIdx = st.ctors.lookupIndex(&(*x).name);
+        if cIdx >= 0 && cIdx < st.ctors.size() {
+            return asyncLinearFieldList(st, &(*st.ctors.valueRefAt(cIdx)).types, seen);
+        };
+        return false;
+    };
+    if k = 4 {
+        base = &(*x).name;
+        n = instanceName(st, t);
+        if HashSet::contains(&st.linearTypes, base) || HashSet::contains(&st.linearTypes, &n) { return true; };
+        if HashSet::contains(seen, &n) { return false; };
+        seen.insert(clone(n));
+        for i in 0..size(&(*x).args) {
+            if i < size(&(*x).args) {
+                a = get(&(*x).args, i);
+                ak = kindOf(st, a);
+                if ak < 20 || ak > 23 {
+                    if asyncTypeIsLinearGo(st, a, seen) { return true; };
+                };
+            };
+        };
+        if !HashSet::contains(&st.drops, base) && !HashSet::contains(&st.drops, &n) {
+            tIdx = st.types.lookupIndex(&n);
+            if tIdx < 0 { tIdx = st.types.lookupIndex(base); };
+            if tIdx >= 0 && tIdx < st.types.size() {
+                ctors = st.types.valueRefAt(tIdx);
+                for ci in 0..size(ctors) {
+                    if ci < size(ctors) {
+                        c = &get(*ctors, ci);
+                        cIdx = st.ctors.lookupIndex(c);
+                        if cIdx >= 0 && cIdx < st.ctors.size() {
+                            if asyncLinearFieldList(st, &(*st.ctors.valueRefAt(cIdx)).types, seen) { return true; };
+                        };
+                    };
+                };
+            };
+            gIdx = st.generics.lookupIndex(base);
+            if gIdx >= 0 && gIdx < st.generics.size() {
+                g = st.generics.valueRefAt(gIdx);
+                if (*g).isEnum {
+                    for vi in 0..size(&(*g).variantFieldTypes) {
+                        if vi < size(&(*g).variantFieldTypes) {
+                            if asyncLinearFieldList(st, &get((*g).variantFieldTypes, vi), seen) { return true; };
+                        };
+                    };
+                } else {
+                    if asyncLinearFieldList(st, &(*g).types, seen) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn asyncTypeIsLinear(st: &St, t: Int) -> Bool ~ {
+    seen = HashSet::new();
+    return asyncTypeIsLinearGo(st, t, &mut seen);
+};
+
+fn asyncSpecFields(st: &St, params: &List<String>, ptys: &List<Int>) -> AsyncSpecFields ~ {
+    let names: List<String> = [];
+    let types: List<Int> = [];
+    i = 0;
+    while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] shrinks size(params) - i {
+        r = resolve(st, get(ptys, i));
+        ft = r;
+        if r >= 0 && r < size(&st.tys) {
+            x = &get(st.tys, r);
+            if (*x).kind = 10 && size(&(*x).args) > 0 { ft = nth(&(*x).args, 0); };
+        };
+        if !asyncTypeIsLinear(st, ft) {
+            names.push(clone(get(params, i)));
+            types.push(ft);
+        };
+        i = i + 1;
+    };
+    return AsyncSpecFields { names: names, types: types };
+};
+
+fn emitPublicFields(st: St, names: &List<String>, tys: &List<Int>) -> St ~ {
+    fieldNodes = [];
+    i = 0;
+    while i < size(names) && i < size(tys) [{ affirm i >= 0; }] shrinks size(names) - i {
+        st = emitName(st, clone(get(names, i)));
+        fnNode = st.nid;
+        st = emitType(st, get(tys, i));
+        ftNode = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Field { value: AstField { n: fnNode, ty: ftNode, isPub: true } });
+        fieldNodes.push(st.nid);
+        i = i + 1;
+    };
+    dEm9 = emitIn(&mut st, AstNode::Fields { value: AstFields::End });
+    tail = st.nid;
+    j = size(fieldNodes) - 1;
+    while j >= 0 [{ affirm j < size(fieldNodes); }] shrinks j + 1 {
+        dEm9 = emitIn(&mut st, AstNode::Fields { value: AstFields::Cons { head: get(&fieldNodes, j), tail: tail } });
+        tail = st.nid;
+        j = j - 1;
+    };
+    return st;
+};
+
+fn asyncOptionTypeName(st: &St) -> String ~ {
+    optName = String::fromStr("std$core$types$Option");
+    if HashMap::contains(&st.types, &optName) { return optName; };
+    return String::fromStr("Option");
 };
 fn attrsHaveAsync(nodes: &List<AstNode>, attrsNode: Int) -> Bool ~ {
     if attrsNode < 0 { return false; };
@@ -118,7 +261,12 @@ fn emitPrivateFields(st: St, names: &List<String>, tys: &List<Int>) -> St ~ {
 // and `<fn>`'s external return type `<fn>$Future` (with `from` loans for any `&T` params).
 // Leaves the emitted `AstStatement::StructDef` node id in `st.nid` with zero new fields on `St`.
 fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ {
+    return preRegisterAsyncFnWith(st, name, fs, diverges, false, false, String::new());
+};
+
+fn preRegisterAsyncFnWith(st: St, name: String, fs: &FnSig, diverges: Bool, hasSpec: Bool, hasPost: Bool, specPredSpec: String) -> St ~ {
     futName = asyncFutureName(&name);
+    specName = asyncSpecName(&name);
     futureProto = protocolName(&st, "Future");
     pollProto = protocolName(&st, "Poll");
     ctxProto = protocolName(&st, "Context");
@@ -160,6 +308,11 @@ fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ 
 
     st = namedTy(st, clone(stateName), []);
     stateTy = st.ty;
+    specTy = 0 - 1;
+    if hasSpec {
+        st = namedTy(st, clone(specName), []);
+        specTy = st.ty;
+    };
     fNames = [];
     fTys = [];
     j = 0;
@@ -167,6 +320,10 @@ fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ 
         fNames.push(clone(get(&refParams, j)));
         fTys.push(get(&refParamTys, j));
         j = j + 1;
+    };
+    if hasSpec {
+        fNames.push(String::fromStr("spec"));
+        fTys.push(specTy);
     };
     fNames.push(String::fromStr("state"));
     fTys.push(stateTy);
@@ -187,6 +344,15 @@ fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ 
         st.nid = structNode; return st;
     };
 
+    if hasSpec {
+        sf = asyncSpecFields(&st, &fs.params, &fs.ptys);
+        st.types.insert(clone(specName), [clone(specName)]);
+        st.ctors.insert(clone(specName), CtorInfo { owner: clone(specName), ownerTy: 0 - 1, names: sf.names, types: sf.types, pubFlags: asyncAllTrueFlags(size(&sf.types)), imported: false });
+        st.ownTypes.insert(clone(specName));
+        st.ghostTypes.insert(clone(specName));
+        st.wireOwnership.insert(clone(specName), asyncNoFacts());
+    };
+
     startCtor = catSStr(&stateName, "::Start");
     doneCtor = catSStr(clone(stateName), "::Done");
     st.types.insert(clone(stateName), [clone(startCtor), clone(doneCtor)]);
@@ -204,6 +370,18 @@ fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ 
     st.ownTypes.insert(clone(futName));
     st.wireOwnership.insert(clone(futName), asyncNoFacts());
 
+    fpLen = size(&futureProto.bytes);
+    fpPrefix = if fpLen >= 6 { futureProto.slice(0, fpLen - 6) } else { String::new() };
+    specAssocTy = 0 - 1;
+    if hasPost && hasSpec && size(&specPredSpec.bytes) > 0 {
+        specAssocTy = specTy;
+    } else {
+        trivialSpecName = catSStr(clone(fpPrefix), "TrivialSpec");
+        st = namedTy(st, clone(trivialSpecName), [outputTy]);
+        specAssocTy = st.ty;
+    };
+    st = emitType(st, specAssocTy);
+    specAssocNode = st.nid;
     st = emitType(st, futTy);
     futTyNode = st.nid;
     st = emitType(st, outputTy);
@@ -212,13 +390,82 @@ fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ 
     dEm9 = emitIn(&mut st, AstNode::Args { value: AstArgs::End });
     emptyArgsNode = st.nid;
     st.implArgs.insert(asyncPairKey(&futureProto, &futName), ImplArgs { ty: futTy, args: [], tyNode: futTyNode, argsNode: emptyArgsNode });
-    st.implAssocTypes.insert(asyncPairKey(&futureProto, &futName), [ImplAssocType { name: String::fromStr("Output"), gatParams: [], selfPatTy: futTy, rhsTy: outputTy, rhsNode: outTyNode }]);
+    st.implAssocTypes.insert(asyncPairKey(&futureProto, &futName), [
+        ImplAssocType { name: String::fromStr("Output"), gatParams: [], selfPatTy: futTy, rhsTy: outputTy, rhsNode: outTyNode },
+        ImplAssocType { name: String::fromStr("Spec"), gatParams: [], selfPatTy: futTy, rhsTy: specAssocTy, rhsNode: specAssocNode }
+    ]);
     st.hasProjections = true;
     st.implSpecs.insert(asyncPairKey(&futureProto, &futName), [clone(futureProto)]);
     assocK = catSStr(clone(futName), " poll");
     existingAssoc = HashMap::lookup(&st.assoc, &assocK, []);
     if indexIn(&existingAssoc, &futureProto) < 0 { existingAssoc.push(clone(futureProto)); };
     st.assoc.insert(assocK, existingAssoc);
+    assocKSpec = catSStr(clone(futName), " spec");
+    existingAssocSpec = HashMap::lookup(&st.assoc, &assocKSpec, []);
+    if indexIn(&existingAssocSpec, &futureProto) < 0 { existingAssocSpec.push(clone(futureProto)); };
+    st.assoc.insert(assocKSpec, existingAssocSpec);
+
+    if hasPost && hasSpec && size(&specPredSpec.bytes) > 0 {
+        specPredBase = catSStr(fpPrefix, "SpecPred");
+        st = emitType(st, specTy);
+        specTyNode = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Args { value: AstArgs::Cons { head: outTyNode, tail: emptyArgsNode } });
+        spArgsNode = st.nid;
+        st.impls.insert(asyncPairKey(&specPredSpec, &specName));
+        st.implArgs.insert(asyncPairKey(&specPredSpec, &specName), ImplArgs { ty: specTy, args: [outputTy], tyNode: specTyNode, argsNode: spArgsNode });
+        st.implSpecs.insert(asyncPairKey(&specPredBase, &specName), [clone(specPredSpec)]);
+        assocKHolds = catSStr(clone(specName), " holds");
+        existingHolds = HashMap::lookup(&st.assoc, &assocKHolds, []);
+        if indexIn(&existingHolds, &specPredBase) < 0 { existingHolds.push(clone(specPredBase)); };
+        st.assoc.insert(assocKHolds, existingHolds);
+
+        dAt9 = addTyIn(&mut st, Ty { kind: 10, name: String::new(), args: [specTy], n: 0, flag: false, sizes: [], types: [] });
+        specRefTy = st.ty;
+        dAt9 = addTyIn(&mut st, Ty { kind: 2, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] });
+        boolTy = st.ty;
+        st = fnTy(st, [specRefTy, outputTy], boolTy);
+        holdsFnTy = st.ty;
+        holdsName = asyncImplFnName(&specName, &specPredSpec, String::fromStr("holds"));
+        holdsCheckName = catSStr(catStrings(catSStr(clone(specPredSpec), " for "), clone(specName)), "::holds");
+        st.fns.insert(clone(holdsCheckName), holdsFnTy);
+        st.ghostFns.insert(clone(holdsCheckName));
+        st.derivedFns.push(clone(holdsCheckName));
+        st.defState.traitWrappers.insert(clone(holdsCheckName));
+        st.defState.fnOwnerName.insert(clone(holdsCheckName), clone(specName));
+        st.defState.fnTraitName.insert(clone(holdsCheckName), clone(specPredSpec));
+        st.defState.fnTargetName.insert(clone(holdsCheckName), clone(holdsName));
+        st.fns.insert(clone(holdsName), holdsFnTy);
+        st.ghostFns.insert(clone(holdsName));
+        st.derivedFns.push(clone(holdsName));
+        st.defState.traitImplFns.insert(clone(holdsName));
+        st.defState.fnOwnerName.insert(clone(holdsName), clone(specName));
+        st.defState.fnTraitName.insert(clone(holdsName), clone(specPredSpec));
+        st.defState.fnTargetName.insert(clone(holdsName), catSStr(clone(specPredBase), "::holds"));
+
+        dAt9 = addTyIn(&mut st, Ty { kind: 10, name: String::new(), args: [futTy], n: 0, flag: false, sizes: [], types: [] });
+        futRefTy = st.ty;
+        optName = asyncOptionTypeName(&st);
+        st = namedTy(st, optName, [specTy]);
+        optSpecTy = st.ty;
+        st = fnTy(st, [futRefTy], optSpecTy);
+        specFnTy = st.ty;
+        specFnName = asyncImplFnName(&futName, &futureProto, String::fromStr("spec"));
+        specCheckName = catSStr(catStrings(catSStr(clone(futureProto), " for "), clone(futName)), "::spec");
+        st.fns.insert(clone(specCheckName), specFnTy);
+        st.ghostFns.insert(clone(specCheckName));
+        st.derivedFns.push(clone(specCheckName));
+        st.defState.traitWrappers.insert(clone(specCheckName));
+        st.defState.fnOwnerName.insert(clone(specCheckName), clone(futName));
+        st.defState.fnTraitName.insert(clone(specCheckName), clone(futureProto));
+        st.defState.fnTargetName.insert(clone(specCheckName), clone(specFnName));
+        st.fns.insert(clone(specFnName), specFnTy);
+        st.ghostFns.insert(clone(specFnName));
+        st.derivedFns.push(clone(specFnName));
+        st.defState.traitImplFns.insert(clone(specFnName));
+        st.defState.fnOwnerName.insert(clone(specFnName), clone(futName));
+        st.defState.fnTraitName.insert(clone(specFnName), clone(futureProto));
+        st.defState.fnTargetName.insert(clone(specFnName), catSStr(clone(futureProto), "::spec"));
+    };
 
     dAt9 = addTyIn(&mut st, Ty { kind: 11, name: String::new(), args: [futTy], n: 0, flag: false, sizes: [], types: [] });
     selfMutTy = st.ty;

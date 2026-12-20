@@ -1129,6 +1129,26 @@ fn readHolderPointee(
 };
 
 // Matches SelfHostedMir.holderUpdates.
+fn sameRefStep(a: &RefStepVal, b: &RefStepVal) -> Bool ~ {
+    if a is RefStepVal::RefField && b is RefStepVal::RefField {
+        af = a as RefStepVal::RefField;
+        bf = b as RefStepVal::RefField;
+        return af.owner = bf.owner && af.field = bf.field;
+    };
+    if a is RefStepVal::RefTupleIndex && b is RefStepVal::RefTupleIndex {
+        return (a as RefStepVal::RefTupleIndex).index = (b as RefStepVal::RefTupleIndex).index;
+    };
+    return false;
+};
+
+fn sameRefSteps(a: &List<RefStepVal>, b: &List<RefStepVal>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !sameRefStep(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+
 fn holderUpdates(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -1156,24 +1176,32 @@ fn holderUpdates(
     curState = b0;
     for entry in &entries {
         holder = entry.owner;
-        leaves = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, holder);
-        if !leaves.ok || size(&leaves.leaves) != 1 { return badTypedSteps(curExtra, curState); };
-        refTy = clone(get(&leaves.leaves, 0).ty);
         // `candidateSeed` tags an external reference field inside a struct parameter `root`
         // with `CandidatePoint { root: root, known: false, path: [] }`. Updating `root`'s own
-        // fields does not mutate the disjoint external object behind an immutable `&T` leaf.
+        // fields does not mutate the disjoint external object behind an immutable `&T` leaf —
+        // whether `holder` is a struct with multiple `&T` leaves or a `&mut` reference to `root`.
         skipExternalSharedLeaf = false;
-        if wordIs(&refTy, 0, "ref") && size(&entry.points) = 1 && intListHas(&fnInfo.params, root) {
+        if size(&entry.points) = 1 && size(&entry.path) > 0 && intListHas(&fnInfo.params, root) {
             ep0 = get(&entry.points, 0);
             rootTyOpt = localTypeOf(fnInfo, root);
             if !ep0.known && ep0.root = root && (rootTyOpt is Option::Some) {
                 rootTyVal = (rootTyOpt as Option::Some).value;
                 if !wordIs(&rootTyVal, 0, "ref") && !wordIs(&rootTyVal, 0, "mutref") {
-                    skipExternalSharedLeaf = true;
+                    rootLeaves = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, root);
+                    if rootLeaves.ok {
+                        for rl in &rootLeaves.leaves {
+                            if sameRefSteps(&rl.path, &entry.path) && wordIs(&rl.ty, 0, "ref") {
+                                skipExternalSharedLeaf = true;
+                            };
+                        };
+                    };
                 };
             };
         };
         if !skipExternalSharedLeaf {
+            leaves = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, holder);
+            if !leaves.ok || size(&leaves.leaves) != 1 { return badTypedSteps(curExtra, curState); };
+            refTy = clone(get(&leaves.leaves, 0).ty);
             rd = readHolderPointee(penv, fnInfo, entry, root, newRoot, &refTy, curExtra, curState);
             if !rd.ok { return badTypedSteps(rd.extra, rd.state); };
             holderTy = localTypeOf(fnInfo, holder).unwrapOr(emptyTokens());
@@ -1350,6 +1378,27 @@ fn isCellOrPermLocal(penv: &ProgramEnv, fnInfo: &FnInfo, l: Int) -> Bool ~ {
     if lt is Option::None { return false; };
     return isCellOrPermStorageTy(penv, &(lt as Option::Some).value);
 };
+fn paramMayPointToLocal(ctx: &RefContext, local: Int, target: Int) -> Bool ~ {
+    if !ctx.candidates.ok { return true; };
+    tIdx = ctx.candidates.places.targets.lookupIndex(&local);
+    if tIdx >= 0 {
+        pts = ctx.candidates.places.targets.valueRefAt(tIdx);
+        for pi in 0..size(pts) {
+            pt = &get(pts, pi);
+            if (*pt).root = target || (!(*pt).known && (*pt).root != local) { return true; };
+        };
+    };
+    for mi in 0..size(&ctx.candidates.places.members) {
+        mem = &get(ctx.candidates.places.members, mi);
+        if (*mem).owner = local {
+            for pi in 0..size(&(*mem).points) {
+                pt = &get((*mem).points, pi);
+                if (*pt).root = target || (!(*pt).known && (*pt).root != local) { return true; };
+            };
+        };
+    };
+    return false;
+};
 fn afterChangeChecked(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -1364,9 +1413,12 @@ fn afterChangeChecked(
 ) -> TypedStepsAcc ~ {
     rawStale = staleAfter(&ctx.alias, placed, root);
     cellInnerWrite = isCellInnerMutRef(penv, fnInfo, root);
+    topRoot = writeTarget(&ctx.alias, root).place.root;
+    topIsMutParam = intListHas(&fnInfo.mutBorrowed, topRoot);
     stale = [];
     for sl in &rawStale {
-        if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, sl)) { stale.push(sl); };
+        skipMutDisjoint = topIsMutParam && intListHas(&fnInfo.params, sl) && sl != topRoot && !paramMayPointToLocal(ctx, sl, topRoot);
+        if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, sl)) && !skipMutDisjoint { stale.push(sl); };
     };
     reach = [root];
     if !placed {
@@ -1379,7 +1431,8 @@ fn afterChangeChecked(
             };
         } else {
             for e in sortedIntSet(&ctx.alias.mutEscaped) {
-                if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, e)) {
+                skipReachDisj = topIsMutParam && intListHas(&fnInfo.params, e) && e != topRoot && !paramMayPointToLocal(ctx, e, topRoot);
+                if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, e)) && !skipReachDisj {
                     reach = pushUniqueInt(reach, e);
                 };
             };
@@ -2112,9 +2165,80 @@ fn finishCallEffects(
             if al >= 0 && (isCellInnerMutRef(penv, caller, al) || isCellOrPermMutRef(penv, caller, al)) { hasCellInnerMutArg = true; };
         };
     };
+    versionedOwners = [];
+    callMutOwners = [];
+    callMutAllKnown = false;
+    if callIsDirect {
+        fiM = fnTableIndex(&penv.functions, &callCallee);
+        if fiM >= 0 && fiM < size(&penv.functions.items) {
+            calleeM = &get(penv.functions.items, fiM);
+            callMutAllKnown = size(&callArgs) = size(&(*calleeM).params);
+            nM = size(&(*calleeM).params);
+            if size(&callArgs) < nM { nM = size(&callArgs); };
+            for iM in 0..nM {
+                pM = get(&(*calleeM).params, iM);
+                locM = operandLocalTok(get(&callArgs, iM));
+                if locM is Option::Some {
+                    lvArgH = (locM as Option::Some).value;
+                    if HashSet::contains(&ctx.alias.holders, &lvArgH) {
+                        callMutAllKnown = false;
+                    };
+                };
+                if intListHas(&(*calleeM).mutBorrowed, pM) {
+                    inPostsM = false;
+                    if (*calleeM).locals.contains(&pM) {
+                        dM = (*calleeM).locals.lookupRef(&pM);
+                        if (*dM).hasName {
+                            for poM in &callPosts {
+                                if poM.name = (*dM).name { inPostsM = true; };
+                            };
+                        };
+                    };
+                    if locM is Option::Some {
+                        lvM = (locM as Option::Some).value;
+                        ctM = completeTargets(ctx, lvM);
+                        if ctM.ok {
+                            if size(&ctM.points) = 1 {
+                                pt0M = get(&ctM.points, 0);
+                                owM = pt0M.root;
+                                callMutOwners = pushUniqueInt(callMutOwners, owM);
+                                if inPostsM && size(&pt0M.steps) = 0 {
+                                    versionedOwners = pushUniqueInt(versionedOwners, owM);
+                                };
+                            } else {
+                                callMutAllKnown = false;
+                            };
+                        } else {
+                            wtM = writeTarget(&ctx.alias, lvM);
+                            owM = wtM.place.root;
+                            if intListHas(&caller.mutBorrowed, owM) || wtM.placed {
+                                callMutOwners = pushUniqueInt(callMutOwners, owM);
+                                if inPostsM && size(&wtM.place.steps) = 0 {
+                                    versionedOwners = pushUniqueInt(versionedOwners, owM);
+                                };
+                            } else {
+                                callMutAllKnown = false;
+                            };
+                        };
+                    } else {
+                        callMutAllKnown = false;
+                    };
+                };
+            };
+        };
+    };
     stale = [];
     for l in &rawStale {
-        if l != callDest && !(hasCellInnerMutArg && isCellOrPermLocal(penv, caller, l)) { stale.push(l); };
+        skipVer = intListHas(&versionedOwners, l);
+        skipDisjParam = false;
+        if !skipVer && callMutAllKnown && intListHas(&caller.params, l) {
+            allDisj = true;
+            for owM in &callMutOwners {
+                if owM = l || paramMayPointToLocal(ctx, l, owM) { allDisj = false; };
+            };
+            skipDisjParam = allDisj;
+        };
+        if l != callDest && !(hasCellInnerMutArg && isCellOrPermLocal(penv, caller, l)) && !skipVer && !skipDisjParam { stale.push(l); };
     };
     staleRoots = sortedIntSet(&ctx.alias.mutEscaped);
     for w in &checked { staleRoots.push(w); };

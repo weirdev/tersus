@@ -16,16 +16,21 @@ import mir::moves::base {
     overlaps, containsPlace, concatSteps, filterNoDeref,
     unionInts, nubInts, sortInts, sameIntList, intListContains,
     MoveProgram, MoveCache,
-    isCopyType, ownsHeap, holdsDrop, mayHoldReference, mayHoldUpdate, isCellOrPermType, isCellOrPermOrGuardType,
+    isCopyType, ownsHeap, holdsDrop, isCellOrPermType, isCellOrPermOrGuardType,
     referenceFields, referenceQualifiers, referenceContentsBy,
     pointeeTypes, mutableReferenceReferents,
-    cachedMayHoldRef, cachedHoldsDrop, cachedRefContents, cachedIsCopy, cachedRefFieldNamesIndex, refFieldNamesUncached,
+    cachedMayHoldRef, cachedHoldsDrop, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached,
     localTypeOf, placeTypeOf
 };
 
 struct FnCx {
     pub copies: HashSet<String>,
     pub baseCopies: Bool,
+    pub nonCopyLocals: HashSet<Int>,
+    pub nonLinearGhostLocals: HashSet<Int>,
+    pub ghostSnapUnsafeLocals: HashSet<Int>,
+    pub mayHoldUpdateLocals: HashSet<Int>,
+    pub mayHoldRefLocals: HashSet<Int>,
     pub linearTypes: HashSet<String>,
     pub drops: HashSet<String>,
     pub lent: HashSet<Int>,
@@ -37,12 +42,9 @@ struct FnCx {
     pub fusedCasts: HashSet<Int>,
     pub consumingBoxBlocks: HashSet<Int>
 };
+
 fn isCopyLocal(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, local: Int) -> Bool ~ {
-    ty = localTypeOf(fnInfo, local);
-    if cx.baseCopies {
-        return cachedIsCopy(mp, cache, &cx.copies, &ty);
-    };
-    return isCopyType(&cx.copies, mp, &ty);
+    return !HashSet::contains(&cx.nonCopyLocals, &local);
 };
 fn isReferenceLocal(fnInfo: &FnInfo, local: Int) -> Bool ~ {
     ty = localTypeOf(fnInfo, local);
@@ -1358,14 +1360,14 @@ fn genericCallee(mp: &MoveProgram, callName: &Option<String>) -> Bool ~ {
     };
     return false;
 };
-fn storingCallee(mp: &MoveProgram, callName: &Option<String>) -> Bool ~ {
+fn storingCallee(mp: &MoveProgram, cache: &MoveCache, callName: &Option<String>) -> Bool ~ {
     if callName is Option::None { return true; };
     cn = (callName as Option::Some).value;
     p5i157 = mp.instances.lookupIndex(&cn);
     if p5i157 >= 0 {
         inst = mp.instances.valueRefAt(p5i157);
-        loopListt = clone((*inst).typeArgs); for t in &loopListt {
-            if mayHoldReference(mp, t) { return true; };
+        for ti in 0..size(&(*inst).typeArgs) {
+            if cachedMayHoldRef(mp, cache, &get((*inst).typeArgs, ti)) { return true; };
         };
         return false;
     };
@@ -1410,14 +1412,16 @@ fn ownPlacesOf(st: &MoveState, l: Int) -> List<Place> ~ {
 };
 fn boundaryHolders(
     mp: &MoveProgram,
+    cache: &MoveCache,
     fnInfo: &FnInfo,
+    cx: &FnCx,
     st: &MoveState,
     callName: &Option<String>,
     args: &List<List<Token>>,
     lent: &List<Bool>,
     updFlags: &List<Bool>
 ) -> List<BoundaryHolder> ~ {
-    if !storingCallee(mp, callName) { return []; };
+    if !storingCallee(mp, cache, callName) { return []; };
     flSorted = sortedFieldLoanEntries(st);
     argLocals = [];
     for i in 0..size(args) {
@@ -1490,7 +1494,7 @@ fn boundaryHolders(
             argInner = if isMutRef(argTy) && size(argTy) > 1 { sliceTokens(argTy, 1, size(argTy)) } else { clone(argTy) };
             if !isCellOrPermType(mp, &argInner) && !wordIs(&argInner, 0, "block") && !wordIs(&argInner, 0, "blockr") {
                 for p in ownPlacesOf(st, a.local) {
-                    if p.root = 0 - 1 || mayHoldReference(mp, localTypeOf(fnInfo, p.root)) {
+                    if p.root = 0 - 1 || HashSet::contains(&cx.mayHoldRefLocals, &p.root) {
                         direct.push(DirectHolder { root: p.root, hasVia: true, via: a.local });
                     };
                 };
@@ -1501,12 +1505,12 @@ fn boundaryHolders(
 
     work = [];
     for d in &direct {
-        if d.root != 0 - 1 && mayHoldUpdate(mp, localTypeOf(fnInfo, d.root)) {
+        if d.root != 0 - 1 && HashSet::contains(&cx.mayHoldUpdateLocals, &d.root) {
             for p in loansOfState(st, d.root) { work.push(p.root); };
         };
     };
     for a in &argLocals {
-        if !a.isLent && !isReferenceLocal(fnInfo, a.local) && mayHoldUpdate(mp, localTypeOf(fnInfo, a.local)) {
+        if !a.isLent && !isReferenceLocal(fnInfo, a.local) && HashSet::contains(&cx.mayHoldUpdateLocals, &a.local) {
             for p in loansOfState(st, a.local) { work.push(p.root); };
         };
     };
@@ -1524,9 +1528,9 @@ fn boundaryHolders(
         rWork.pop();
         if !HashSet::contains(&seenR, &r) {
             seenR.insert(r);
-            if r = 0 - 1 || mayHoldReference(mp, localTypeOf(fnInfo, r)) {
+            if r = 0 - 1 || HashSet::contains(&cx.mayHoldRefLocals, &r) {
                 reached.push(r);
-                if r != 0 - 1 && mayHoldUpdate(mp, localTypeOf(fnInfo, r)) {
+                if r != 0 - 1 && HashSet::contains(&cx.mayHoldUpdateLocals, &r) {
                     nexts = loansOfState(st, r);
                     ni = size(&nexts);
                     while ni > 0 [{ affirm ni >= 0; affirm ni <= size(nexts); }] ~ {
