@@ -20,7 +20,7 @@ import data::defs::defs { DefEntry, DefKind, defBaseName };
 // over the owned MIR go through again before native code is made of a program (MirVerify.verifyProgram
 // in Haskell, which has to agree with this on every program the format can carry).
 
-import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, dropOf, derefAddrInner, firstAddrInner, isListLayoutStruct, typeDeclDefId, programAt, readLines };
+import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, StorageRole, dropOf, derefAddrInner, sequenceElemOf, isSequenceStorageStruct, typeStorageRole, typeDeclDefId, programAt, readLines };
 
 
 // ---- the emitter ----
@@ -359,29 +359,20 @@ fn hasProjection(t: &Type) -> Bool ~ {
     };
     return r;
 };
-fn storageArgument(t: &Type) -> TyRes ~ {
-    if !(t is Type::TNamed) { return noTy(); };
-    named = t as Type::TNamed;
-    if size(named.args) >= 1 && size(named.args) <= 2 && get(&named.args, 0) is GenericArg::TypeArg {
-        return TyRes { ok: true, ty: clone((get(&named.args, 0) as GenericArg::TypeArg).ty) };
-    };
-    return noTy();
-};
 fn listElemOf(p: &Program, t: &Type) -> TyRes ~ {
-    if !isListLayoutStruct(&p.types, t) { return noTy(); };
-    fa = firstAddrInner(&p.types, t);
-    if fa.out is Option::Some { return TyRes { ok: true, ty: (fa.out as Option::Some).value }; };
+    se = sequenceElemOf(p, t);
+    if se.out is Option::Some { return TyRes { ok: true, ty: (se.out as Option::Some).value }; };
     return noTy();
 };
 
-// The pointee of a single-Addr Deref wrapper (e.g. Box<T>)
+// The pointee of a single-Addr Deref wrapper (e.g. Box<T> or ordinary Deref wrapper)
 fn boxInnerOf(p: &Program, t: &Type) -> TyRes ~ {
     da = derefAddrInner(p, t);
     if da.out is Option::Some { return TyRes { ok: true, ty: (da.out as Option::Some).value }; };
     return noTy();
 };
 fn isListTy(p: &Program, t: &Type) -> Bool ~ {
-    return isListLayoutStruct(&p.types, t);
+    return isSequenceStorageStruct(p, t);
 };
 
 // An Int, a Byte, a Bool, a fixed-width integer or an address: the values that are compared as they are
@@ -1652,23 +1643,12 @@ fn placeTy(p: &Program, f: &Function, locals: &HashMap<Int, Int>, root: Int, ste
         if step is RefStep::Index {
             if ty is Type::TArray { ty = Box::unbox((ty as Type::TArray).elem); }
             else if ty is Type::TNamed {
-                // Native containers declare the exact slot type in addr, including nested Boxes.
-                tyKey = typeNamedKey(&ty);
                 bt = boxInnerOf(p, &ty);
-                boxed = bt.ok;
-                if boxed && bt.ty is Type::TArray {
+                if bt.ok && bt.ty is Type::TArray {
                     ty = Box::unbox((bt.ty as Type::TArray).elem);
                 } else {
-                    fields = ctorFields(p, &tyKey);
-                    found = false;
-                    for fd in fields {
-                        if fd.name.eqStr("addr") && fd.ty is Type::TAddr {
-                            ty = clone(Box::unbox((fd.ty as Type::TAddr).inner));
-                            found = true;
-                        };
-                    };
-                    if !found { return noTy(); };
-                    if boxed && ty is Type::TArray { ty = Box::unbox((ty as Type::TArray).elem); };
+                    le = listElemOf(p, &ty);
+                    if le.ok { ty = le.ty; } else { return noTy(); };
                 };
             } else { return noTy(); };
         };
@@ -2447,7 +2427,8 @@ fn typeHasUserDropGo(p: &Program, t: &Type, seen: &HashSet<String>, depth: Int) 
     if t is Type::TNamed {
         nm = typeNamedKey(t);
         base = (t as Type::TNamed).base;
-        isStorage = isListLayoutStruct(&p.types, t) || (derefAddrInner(p, t).out is Option::Some);
+        role = typeStorageRole(p, t);
+        isStorage = role = StorageRole::Sequence || role = StorageRole::Box;
         if !isStorage && size(dropOf(p, &nm).bytes) > 0 { return true; };
         if isStorage {
             for ga in &(t as Type::TNamed).args {
