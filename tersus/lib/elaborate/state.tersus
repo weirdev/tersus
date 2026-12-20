@@ -15,8 +15,11 @@ struct DefState {
     pub closureThunks: HashSet<String>,
     pub closureStructs: HashSet<String>,
     pub fnOwnerName: HashMap<String, String>,
+    pub fnMethodName: HashMap<String, String>,
     pub fnTraitName: HashMap<String, String>,
     pub fnTargetName: HashMap<String, String>,
+    pub localInvObsOwner: HashMap<String, String>,
+    pub localInvMethodRole: HashMap<String, String>,
     pub boundCalls: HashMap<String, BoundCallInfo>,
     pub importedDefs: HashMap<String, DefEntry>,
     pub fnTraitKinds: HashMap<String, FnTraitKind>,
@@ -32,24 +35,76 @@ fn emptyDefState() -> DefState ~ {
         closureThunks: HashSet::new(),
         closureStructs: HashSet::new(),
         fnOwnerName: HashMap::new(),
+        fnMethodName: HashMap::new(),
         fnTraitName: HashMap::new(),
         fnTargetName: HashMap::new(),
+        localInvObsOwner: HashMap::new(),
+        localInvMethodRole: HashMap::new(),
         boundCalls: HashMap::new(),
         importedDefs: HashMap::new(),
         fnTraitKinds: HashMap::new(),
     };
 };
 
-// A type. kind: 0 Int, 1 Byte, 2 Bool, 3 a word (flag signed, n bits), 4 a named type (name, args: its arguments,
-// a size kind among them an ArgSize), 5 a variant (name), 6 an array (args: element, size), 7 Addr, 8 Block,
-// 9 Uninit, 10 &, 11 &mut (args: what it is of), 12 a type parameter (name), 13 a function with parameters (sizes,
-// types, args: its type), 14 a function (args: parameters, then the result; name: the fnc wire suffix or empty),
-// 15 an unknown (n), and the sizes: 20 a constant (n), 22 a size parameter (name), 23 an unknown size (n), 24 an associated size.
+enum TyKind {
+    Int,
+    Byte,
+    Bool,
+    Word,
+    Named,
+    Variant,
+    Array,
+    Addr,
+    Block,
+    Uninit,
+    Ref,
+    MutRef,
+    Param,
+    Forall,
+    Fn,
+    Var,
+    Closure,
+    Tuple,
+    Proj,
+    Float,
+    SizeConst,
+    SizeParam,
+    SizeVar,
+    SizeAssoc,
+    RegionSystem,
+    RegionParam,
+    RegionLocal,
+    RegionVar,
+    RegionKind,
+    LifetimeScoped,
+    LifetimeStatic,
+    LifetimeParam,
+    LifetimeVar,
+    ValueError,
+    Dynamic,
+    Invalid,
+};
+impl Clone for TyKind { };
+impl Copy for TyKind { };
+impl Eq for TyKind { };
+fn isSizeKind(k: TyKind) -> Bool [{ }] [{ }] {
+    return k = TyKind::SizeConst || k = TyKind::SizeParam || k = TyKind::SizeVar;
+};
+fn isRegionKind(k: TyKind) -> Bool [{ }] [{ }] {
+    return k = TyKind::RegionSystem || k = TyKind::RegionParam || k = TyKind::RegionLocal || k = TyKind::RegionVar || k = TyKind::RegionKind;
+};
+fn isLifetimeKind(k: TyKind) -> Bool [{ }] [{ }] {
+    return k = TyKind::LifetimeScoped || k = TyKind::LifetimeStatic || k = TyKind::LifetimeParam || k = TyKind::LifetimeVar;
+};
+fn isNonTypeKind(k: TyKind) -> Bool [{ }] [{ }] {
+    return isSizeKind(k) || k = TyKind::SizeAssoc || isRegionKind(k) || isLifetimeKind(k);
+};
+
 // A function of an impl, as the checks against its trait read it
 struct Defined { pub name: String, pub params: List<String>, pub ptys: List<Int>, pub rty: Int, pub sizes: Int, pub term: Int, pub sigNode: Int };
 impl Clone for Defined { };
 
-struct Ty { pub kind: Int, pub name: String, pub args: List<Int>, pub n: Int, pub flag: Bool, pub sizes: List<String>, pub types: List<String> };
+struct Ty { pub kind: TyKind, pub name: String, pub args: List<Int>, pub n: Int, pub flag: Bool, pub sizes: List<String>, pub types: List<String> };
 impl Clone for Ty { };
 
 // An expression with the types of it and of the expressions inside it, in the order the lowering visits them
@@ -602,7 +657,7 @@ fn isWholePackName(name: &String) -> Bool ~ {
 };
 fn isPackTupleTy(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
-    return x.kind = 4 && x.name.eqStr("$packtuple") && size(x.args) = 1;
+    return x.kind = TyKind::Named && x.name.eqStr("$packtuple") && size(x.args) = 1;
 };
 fn recordPackTupleNodeLo(st: St, nid: Int, lo: String) -> St ~ {
     pt = clone(st.packTuples);
@@ -649,11 +704,11 @@ fn typeError(st: St, what: String) -> St ~ {
 // clones none.
 fn unclonedParameter(st: &St, t: Int) -> String ~ {
     x = tyAt(st, resolve(st, t));
-    if x.kind = 12 {
+    if x.kind = TyKind::Param {
         if st.defChecking && (HashSet::contains(&st.impls, (protocolName(st, "Clone"), parameterOwner(&x.name))) || HashSet::contains(&st.impls, (protocolName(st, "Copy"), parameterOwner(&x.name)))) { return String::new(); };
         return clone(x.name);
     };
-    if x.kind = 18 {
+    if x.kind = TyKind::Proj {
         pk = projOwnerKey(st, resolve(st, t));
         if st.defChecking && (HashSet::contains(&st.impls, (protocolName(st, "Clone"), clone(pk))) || HashSet::contains(&st.impls, (protocolName(st, "Copy"), clone(pk)))) { return String::new(); };
         return pk;
@@ -680,14 +735,14 @@ fn withTy(st: St, t: Int) -> St ~ {
     st.ty = t; return st;
 };
 fn noTy() -> Ty ~ {
-    return Ty { kind: 0 - 1, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] };
+    return Ty { kind: TyKind::Invalid, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] };
 };
 fn tyAt(st: &St, t: Int) -> Ty ~ {
     if t < 0 || t >= size(st.tys) { return noTy(); };
     return clone(get(st.tys, t));
 };
-fn kindOf(st: &St, t: Int) -> Int ~ {
-    if t < 0 || t >= size(&st.tys) { return 0 - 1; };
+fn kindOf(st: &St, t: Int) -> TyKind ~ {
+    if t < 0 || t >= size(&st.tys) { return TyKind::Invalid; };
     return (*(&get(st.tys, t))).kind;
 };
 fn nameOf(st: &St, t: Int) -> String ~ {
@@ -743,17 +798,17 @@ fn addTyIn(st: &mut St, t: Ty) -> Int ~ {
     st.ty = id;
     return id;
 };
-fn simpleTy(st: St, kind: Int) -> St ~ {
+fn simpleTy(st: St, kind: TyKind) -> St ~ {
     dAt9 = addTyIn(&mut st, Ty { kind: kind, name: String::new(), args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
-fn wrapTy(st: St, kind: Int, inner: Int) -> St ~ {
+fn wrapTy(st: St, kind: TyKind, inner: Int) -> St ~ {
     dAt9 = addTyIn(&mut st, Ty { kind: kind, name: String::new(), args: [inner], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn namedTy(st: St, base: String, args: List<Int>) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 4, name: base, args: args, n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Named, name: base, args: args, n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn tupleTy(st: St, elems: List<Int>) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 17, name: String::new(), args: elems, n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Tuple, name: String::new(), args: elems, n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn protocolName<'a>(st: &St, role: &Str<'a>) -> String ~ {
     p5i29 = hashMapLookupIndexStr(&st.wireProtocols, role);
@@ -825,7 +880,7 @@ fn fnTy(st: St, params: List<Int>, ret: Int) -> St ~ {
     return fnTyWithContract(st, params, ret, String::new());
 };
 fn fnTyWithContract(st: St, params: List<Int>, ret: Int, suffix: String) -> St ~ {
-    p4t0 = params; p4t0.push(ret); return addTy(st, Ty { kind: 14, name: suffix, args: p4t0, n: 0, flag: false, sizes: [], types: [] });
+    p4t0 = params; p4t0.push(ret); return addTy(st, Ty { kind: TyKind::Fn, name: suffix, args: p4t0, n: 0, flag: false, sizes: [], types: [] });
 };
 fn fnContractSuffix(c: &FnContract) -> String ~ {
     out = String::new();
@@ -858,10 +913,10 @@ fn pushFnClauseTokens(out: &mut String, clauses: &List<List<Token>>) -> Int writ
     return 0;
 };
 fn arrayTy(st: St, elem: Int, sz: Int) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 6, name: String::new(), args: [elem, sz], n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Array, name: String::new(), args: [elem, sz], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn wordTy(st: St, k: WordKind) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 3, name: wordKindName(k).toString(), args: [], n: wordKindTag(k), flag: wordKindSigned(k), sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Word, name: wordKindName(k).toString(), args: [], n: wordKindTag(k), flag: wordKindSigned(k), sizes: [], types: [] }); return st;
 };
 fn wordKindOfTy(x: &Ty) -> WordKind ~ {
     wk = wordKindFromTag(x.n);
@@ -869,15 +924,15 @@ fn wordKindOfTy(x: &Ty) -> WordKind ~ {
     return WordKind::I8;
 };
 fn intKindOfTy(x: &Ty) -> Option<IntKind> ~ {
-    if x.kind = 0 { return Option::Some { value: IntKind::I64 }; };
-    if x.kind = 1 { return Option::Some { value: IntKind::U8 }; };
-    if x.kind = 3 { return Option::Some { value: wordKindToIntKind(wordKindOfTy(x)) }; };
+    if x.kind = TyKind::Int { return Option::Some { value: IntKind::I64 }; };
+    if x.kind = TyKind::Byte { return Option::Some { value: IntKind::U8 }; };
+    if x.kind = TyKind::Word { return Option::Some { value: wordKindToIntKind(wordKindOfTy(x)) }; };
     return Option::None;
 };
 fn intKindTy(st: St, k: IntKind) -> St ~ {
     match k {
-        IntKind::I64 => { return simpleTy(st, 0); },
-        IntKind::U8 => { return simpleTy(st, 1); },
+        IntKind::I64 => { return simpleTy(st, TyKind::Int); },
+        IntKind::U8 => { return simpleTy(st, TyKind::Byte); },
         IntKind::I8 => { return wordTy(st, WordKind::I8); },
         IntKind::I16 => { return wordTy(st, WordKind::I16); },
         IntKind::I32 => { return wordTy(st, WordKind::I32); },
@@ -894,10 +949,10 @@ fn wordNameOfTy(x: &Ty) -> String ~ {
     return wordKindName(wordKindOfTy(x)).toString();
 };
 fn floatTy(st: St, k: FloatKind) -> St ~ {
-    return addTy(st, Ty { kind: 19, name: floatKindName(k).toString(), args: [], n: floatKindTag(k), flag: floatKindIsRaw(k), sizes: [], types: [] });
+    return addTy(st, Ty { kind: TyKind::Float, name: floatKindName(k).toString(), args: [], n: floatKindTag(k), flag: floatKindIsRaw(k), sizes: [], types: [] });
 };
 fn floatKindOfTy(x: &Ty) -> Option<FloatKind> ~ {
-    if x.kind = 19 { return floatKindFromTag(x.n); };
+    if x.kind = TyKind::Float { return floatKindFromTag(x.n); };
     return Option::None;
 };
 fn floatNameOfTy(x: &Ty) -> String ~ {
@@ -914,7 +969,7 @@ fn floatTyOfName(st: St, name: &String) -> St ~ {
     return typeError(st, catStrS("unknown floating-point type: ", clone(name)));
 };
 fn sizeConst(st: St, n: Int) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 20, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::SizeConst, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
 };
 
 // (in a trait's stub, as in the trait, a value of one of the trait's own type parameters is not one a bound tells of)
@@ -924,70 +979,67 @@ fn stubTraitParameter(st: &St, name: &String) -> Bool ~ {
 fn freshVar(st: St) -> St ~ {
     n = st.next;
     stu4 = n + 1; st.next = stu4;
-    dAt9 = addTyIn(&mut st, Ty { kind: 15, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Var, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
 };
 fn freshSize(st: St) -> St ~ {
     n = st.next;
     stu5 = n + 1; st.next = stu5;
-    dAt9 = addTyIn(&mut st, Ty { kind: 23, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::SizeVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
 };
 fn isSize(st: &St, t: Int) -> Bool ~ {
-    k = kindOf(st, t);
-    return k >= 20 && k <= 23;
+    return isSizeKind(kindOf(st, t));
 };
 fn isRegion(st: &St, t: Int) -> Bool ~ {
-    k = kindOf(st, t);
-    return k >= 30 && k <= 34;
+    return isRegionKind(kindOf(st, t));
 };
 fn isLifetime(st: &St, t: Int) -> Bool ~ {
-    k = kindOf(st, t);
-    return k >= 40 && k <= 43;
+    return isLifetimeKind(kindOf(st, t));
 };
 fn lScoped(st: St) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 40, name: String::fromStr("'_"), args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::LifetimeScoped, name: String::fromStr("'_"), args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn lStatic(st: St) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 41, name: String::fromStr("'static"), args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::LifetimeStatic, name: String::fromStr("'static"), args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn lParam(st: St, name: String) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 42, name: name, args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::LifetimeParam, name: name, args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn freshLifetime(st: St) -> St ~ {
     n = st.next;
     stu6 = n + 1; st.next = stu6;
-    dAt9 = addTyIn(&mut st, Ty { kind: 43, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::LifetimeVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
 };
 fn isStaticRefTy(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind != 10 || size(&x.args) < 2 { return false; };
-    return kindOf(st, resolve(st, nth(&x.args, 1))) = 41;
+    if x.kind != TyKind::Ref || size(&x.args) < 2 { return false; };
+    return kindOf(st, resolve(st, nth(&x.args, 1))) = TyKind::LifetimeStatic;
 };
 fn lifetimeText(st: &St, t: Int, deep: Bool) -> String ~ {
     r = t;
     if deep { r = resolve(st, t); };
     x = tyAt(st, r);
-    if x.kind = 40 { return String::fromStr("'_"); };
-    if x.kind = 41 { return String::fromStr("'static"); };
-    if x.kind = 42 { return clone(x.name); };
+    if x.kind = TyKind::LifetimeScoped { return String::fromStr("'_"); };
+    if x.kind = TyKind::LifetimeStatic { return String::fromStr("'static"); };
+    if x.kind = TyKind::LifetimeParam { return clone(x.name); };
     return catStrS("?l", intText(x.n));
 };
 fn rSystem(st: St) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 30, name: String::fromStr("System"), args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::RegionSystem, name: String::fromStr("System"), args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn rParam(st: St, name: String) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 31, name: name, args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::RegionParam, name: name, args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn rLocal(st: St, id: Int, name: String, kindTy: Int) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 32, name: name, args: [kindTy], n: id, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::RegionLocal, name: name, args: [kindTy], n: id, flag: false, sizes: [], types: [] }); return st;
 };
 fn freshRegion(st: St) -> St ~ {
     n = st.next;
     stu7 = n + 1; st.next = stu7;
-    dAt9 = addTyIn(&mut st, Ty { kind: 33, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::RegionVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
 };
 fn rKind(st: St, name: String) -> St ~ {
-    dAt9 = addTyIn(&mut st, Ty { kind: 34, name: name, args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::RegionKind, name: name, args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
 fn activeContextRegion(st: St) -> St ~ {
     if st.currentRegion >= 0 { return withTy(st, st.currentRegion); };
@@ -995,8 +1047,8 @@ fn activeContextRegion(st: St) -> St ~ {
 };
 fn tyMentionsNamedRegion(st: &St, t: Int, target: &String) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
-    if x.kind = 31 { return x.name = *target; };
-    if x.kind = 4 || x.kind = 6 || x.kind = 14 || x.kind = 17 || x.kind = 13 || (x.kind >= 7 && x.kind <= 11) {
+    if x.kind = TyKind::RegionParam { return x.name = *target; };
+    if x.kind = TyKind::Named || x.kind = TyKind::Array || x.kind = TyKind::Fn || x.kind = TyKind::Tuple || x.kind = TyKind::Forall || x.kind = TyKind::Addr || x.kind = TyKind::Block || x.kind = TyKind::Uninit || x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
         for a in x.args { if tyMentionsNamedRegion(st, a, target) { return true; }; };
     };
     return false;
@@ -1030,7 +1082,7 @@ fn freshenRegions(st: St, t: Int) -> St ~ {
 fn defaultRegions(st: St, t: Int, fallback: Int) -> St ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = 33 {
+    if x.kind = TyKind::RegionVar {
         nx = x.n;
         if st.logging { st.regionUndo.push(nx); };
         stu8 = HashMap::new(); st.storeCache = stu8; st.ty = fallback;
@@ -1048,8 +1100,8 @@ fn defaultRegions(st: St, t: Int, fallback: Int) -> St ~ {
 fn mentionsLocalRegion(st: &St, t: Int, targetId: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = 32 { return targetId < 0 || x.n = targetId; };
-    if x.kind = 10 { return false; };
+    if x.kind = TyKind::RegionLocal { return targetId < 0 || x.n = targetId; };
+    if x.kind = TyKind::Ref { return false; };
     for a in &x.args {
         if !isSize(st, a) && mentionsLocalRegion(st, a, targetId) { return true; };
     };
@@ -1060,15 +1112,15 @@ fn mentionsLocalRegion(st: &St, t: Int, targetId: Int) -> Bool ~ {
 fn firstLocalRegionNameSeen(st: &St, t: Int, targetId: Int, seen: &List<String>) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = 32 && (targetId < 0 || x.n = targetId) { return clone(x.name); };
-    if x.kind = 10 { return String::new(); };
+    if x.kind = TyKind::RegionLocal && (targetId < 0 || x.n = targetId) { return clone(x.name); };
+    if x.kind = TyKind::Ref { return String::new(); };
     for a in &x.args {
         if !isSize(st, a) {
             found = firstLocalRegionNameSeen(st, a, targetId, seen);
             if size(found.bytes) > 0 { return found; };
         };
     };
-    if x.kind = 4 {
+    if x.kind = TyKind::Named {
         nm = if size(x.args) = 0 { clone(x.name) } else { instanceName(st, r) };
         if indexIn(seen, &nm) < 0 {
             ti = st.types.lookupIndex(&nm);
@@ -1101,29 +1153,29 @@ fn typeRegionLabel(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
     if isRegion(st, r) { return regionText(st, r, true); };
-    if x.kind = 4 {
+    if x.kind = TyKind::Named {
         for a in &x.args {
             if isRegion(st, a) { return regionText(st, a, true); };
         };
     };
-    if x.kind = 8 && size(x.args) >= 2 { return regionText(st, get(x.args, 1), true); };
+    if x.kind = TyKind::Block && size(x.args) >= 2 { return regionText(st, get(x.args, 1), true); };
     return String::new();
 };
 fn regionText(st: &St, t: Int, deep: Bool) -> String ~ {
     r = t;
     if deep { r = resolve(st, t); };
     x = tyAt(st, r);
-    if x.kind = 30 { return String::fromStr("System"); };
-    if x.kind = 31 || x.kind = 32 || x.kind = 34 { return clone(x.name); };
+    if x.kind = TyKind::RegionSystem { return String::fromStr("System"); };
+    if x.kind = TyKind::RegionParam || x.kind = TyKind::RegionLocal || x.kind = TyKind::RegionKind { return clone(x.name); };
     return catStrS("?r", intText(x.n));
 };
 fn regionKeyText(st: &St, t: Int, deep: Bool) -> String ~ {
     r = t;
     if deep { r = resolve(st, t); };
     x = tyAt(st, r);
-    if x.kind = 30 { return String::fromStr("System"); };
-    if x.kind = 32 { return catStrings(catSStr(clone(x.name), "#"), intText(x.n)); };
-    if x.kind = 31 || x.kind = 34 { return clone(x.name); };
+    if x.kind = TyKind::RegionSystem { return String::fromStr("System"); };
+    if x.kind = TyKind::RegionLocal { return catStrings(catSStr(clone(x.name), "#"), intText(x.n)); };
+    if x.kind = TyKind::RegionParam || x.kind = TyKind::RegionKind { return clone(x.name); };
     return catStrS("?r", intText(x.n));
 };
 
@@ -1136,16 +1188,16 @@ fn resolve(st: &St, t: Int) -> Int ~ {
         if r < 0 || r >= size(&st.tys) { return r; };
         tr = &get(st.tys, r);
         k = (*tr).kind;
-        if k = 15 && st.subst.size() > 0 {
+        if k = TyKind::Var && st.subst.size() > 0 {
             next = HashMap::lookup(&st.subst, (*tr).n, 0 - 1);
             if next >= 0 { r = next; } else { going = false; };
-        } else if k = 23 && st.sizeSubst.size() > 0 {
+        } else if k = TyKind::SizeVar && st.sizeSubst.size() > 0 {
             next = HashMap::lookup(&st.sizeSubst, (*tr).n, 0 - 1);
             if next >= 0 { r = next; } else { going = false; };
-        } else if k = 33 && st.regionSubst.size() > 0 {
+        } else if k = TyKind::RegionVar && st.regionSubst.size() > 0 {
             next = HashMap::lookup(&st.regionSubst, (*tr).n, 0 - 1);
             if next >= 0 { r = next; } else { going = false; };
-        } else if k = 43 && st.lifetimeSubst.size() > 0 {
+        } else if k = TyKind::LifetimeVar && st.lifetimeSubst.size() > 0 {
             next = HashMap::lookup(&st.lifetimeSubst, (*tr).n, 0 - 1);
             if next >= 0 { r = next; } else { going = false; };
         } else {
@@ -1202,28 +1254,28 @@ fn sameTy(st: &St, a: Int, b: Int) -> Bool ~ {
     tb = &get(st.tys, rb);
     ka = (*ta).kind;
     kb = (*tb).kind;
-    if ka = 10 && kb = 10 {
+    if ka = TyKind::Ref && kb = TyKind::Ref {
         na = size(&(*ta).args);
         nb = size(&(*tb).args);
         if na = 0 || nb = 0 { return na = nb; };
         if !sameTy(st, get(&(*ta).args, 0), get(&(*tb).args, 0)) { return false; };
-        la = 40;
+        la = TyKind::LifetimeScoped;
         if na >= 2 { la = kindOf(st, resolve(st, get(&(*ta).args, 1))); };
-        lb = 40;
+        lb = TyKind::LifetimeScoped;
         if nb >= 2 { lb = kindOf(st, resolve(st, get(&(*tb).args, 1))); };
         if la != lb { return false; };
-        if (la = 42 || la = 43) && na >= 2 && nb >= 2 { return sameTy(st, get(&(*ta).args, 1), get(&(*tb).args, 1)); };
+        if (la = TyKind::LifetimeParam || la = TyKind::LifetimeVar) && na >= 2 && nb >= 2 { return sameTy(st, get(&(*ta).args, 1), get(&(*tb).args, 1)); };
         return true;
     };
-    if (ka = 30 && kb = 33) || (ka = 33 && kb = 30) { return true; };
+    if (ka = TyKind::RegionSystem && kb = TyKind::RegionVar) || (ka = TyKind::RegionVar && kb = TyKind::RegionSystem) { return true; };
     if ka != kb || (*ta).n != (*tb).n || (*ta).flag != (*tb).flag || (*ta).name != (*tb).name { return false; };
     if (*ta).sizes != (*tb).sizes || (*ta).types != (*tb).types { return false; };
     na = size(&(*ta).args);
     nb = size(&(*tb).args);
     if na != nb {
-        if ka = 4 && na + 1 = nb && isRegion(st, get(&(*tb).args, na)) {
+        if ka = TyKind::Named && na + 1 = nb && isRegion(st, get(&(*tb).args, na)) {
             nb = na;
-        } else if ka = 4 && nb + 1 = na && isRegion(st, get(&(*ta).args, nb)) {
+        } else if ka = TyKind::Named && nb + 1 = na && isRegion(st, get(&(*ta).args, nb)) {
             na = nb;
         } else {
             return false;
@@ -1240,11 +1292,11 @@ fn occurs(st: &St, v: Int, t: Int) -> Bool ~ {
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
     tr = &get(st.tys, r);
-    if (*tr).kind = 15 { return (*tr).n = v; };
+    if (*tr).kind = TyKind::Var { return (*tr).n = v; };
     n = size(&(*tr).args);
     for i in 0..n {
         a = get(&(*tr).args, i);
-        if kindOf(st, a) < 20 && occurs(st, v, a) { return true; };
+        if !isNonTypeKind(kindOf(st, a)) && occurs(st, v, a) { return true; };
     };
     return false;
 };
@@ -1258,14 +1310,14 @@ fn unifySize(st: St, a: Int, b: Int) -> St ~ {
     y = resolve(st, b);
     kx = kindOf(st, x);
     ky = kindOf(st, y);
-    if kx = 23 && ky = 23 && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
-    if kx = 23 {
+    if kx = TyKind::SizeVar && ky = TyKind::SizeVar && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
+    if kx = TyKind::SizeVar {
         nx = numberOf(st, x);
         if st.logging { st.sizeUndo.push(nx); };
         st.sizeSubst.insert(nx, y);
         stu10 = HashMap::new(); st.storeCache = stu10; st.ok = true; return st;
     };
-    if ky = 23 {
+    if ky = TyKind::SizeVar {
         ny = numberOf(st, y);
         if st.logging { st.sizeUndo.push(ny); };
         st.sizeSubst.insert(ny, x);
@@ -1283,15 +1335,15 @@ fn unifyRegion(st: St, a: Int, b: Int) -> St ~ {
     y = resolve(st, b);
     kx = kindOf(st, x);
     ky = kindOf(st, y);
-    if kx = 33 && ky = 33 && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
-    if kx = 33 {
+    if kx = TyKind::RegionVar && ky = TyKind::RegionVar && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
+    if kx = TyKind::RegionVar {
         nx = numberOf(st, x);
         if st.logging { st.regionUndo.push(nx); };
         st = clearStoreCacheOk(st);
         st.regionSubst.insert(nx, y);
         return st;
     };
-    if ky = 33 {
+    if ky = TyKind::RegionVar {
         ny = numberOf(st, y);
         if st.logging { st.regionUndo.push(ny); };
         st = clearStoreCacheOk(st);
@@ -1299,8 +1351,8 @@ fn unifyRegion(st: St, a: Int, b: Int) -> St ~ {
         return st;
     };
     if kx != ky { st.ok = false; return st; };
-    if kx = 30 { st.ok = true; return st; };
-    if kx = 32 {
+    if kx = TyKind::RegionSystem { st.ok = true; return st; };
+    if kx = TyKind::RegionLocal {
         same = numberOf(&st, x) = numberOf(&st, y);
         st.ok = same; return st;
     };
@@ -1312,15 +1364,15 @@ fn unifyLifetime(st: St, a: Int, b: Int) -> St ~ {
     y = resolve(st, b);
     kx = kindOf(st, x);
     ky = kindOf(st, y);
-    if kx = 43 && ky = 43 && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
-    if kx = 43 {
+    if kx = TyKind::LifetimeVar && ky = TyKind::LifetimeVar && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
+    if kx = TyKind::LifetimeVar {
         nx = numberOf(st, x);
         if st.logging { st.lifetimeUndo.push(nx); };
         st = clearStoreCacheOk(st);
         st.lifetimeSubst.insert(nx, y);
         return st;
     };
-    if ky = 43 {
+    if ky = TyKind::LifetimeVar {
         ny = numberOf(st, y);
         if st.logging { st.lifetimeUndo.push(ny); };
         st = clearStoreCacheOk(st);
@@ -1328,7 +1380,7 @@ fn unifyLifetime(st: St, a: Int, b: Int) -> St ~ {
         return st;
     };
     if kx != ky { st.ok = false; return st; };
-    if kx = 42 { eq42 = nameOf(st, x) = nameOf(st, y); st.ok = eq42; return st; };
+    if kx = TyKind::LifetimeParam { eq42 = nameOf(st, x) = nameOf(st, y); st.ok = eq42; return st; };
     st.ok = true; return st;
 };
 fn unifyArg(st: St, a: Int, b: Int) -> St ~ {
@@ -1358,7 +1410,7 @@ fn projTy(st: St, selfTy: Int, traitName: String, traitDef: Int, traitArgs: List
     allArgs = [selfTy];
     for a in &traitArgs { allArgs.push(a); };
     for a in &assocArgs { allArgs.push(a); };
-    dAt9 = addTyIn(&mut st, Ty { kind: 18, name: assoc, args: allArgs, n: traitDef, flag: false, sizes: [intText(size(&traitArgs))], types: [traitName] });
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Proj, name: assoc, args: allArgs, n: traitDef, flag: false, sizes: [intText(size(&traitArgs))], types: [traitName] });
     st.hasProjections = true; return st;
 };
 fn projTraitName(st: &St, t: Int) -> String ~ {
@@ -1377,8 +1429,8 @@ fn renderArgText(st: &St, a: Int) -> String ~ {
 fn projCanonicalInner(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = 12 { return clone(x.name); };
-    if x.kind = 18 && size(&x.args) > 0 {
+    if x.kind = TyKind::Param { return clone(x.name); };
+    if x.kind = TyKind::Proj && size(&x.args) > 0 {
         sText = projCanonicalInner(st, get(&x.args, 0));
         tr = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
         nTr = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
@@ -1411,14 +1463,14 @@ fn projCanonicalInner(st: &St, t: Int) -> String ~ {
 fn projOwnerKey(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = 12 { return clone(x.name); };
-    if x.kind = 18 { return catStrS("$proj ", projCanonicalInner(st, r)); };
+    if x.kind = TyKind::Param { return clone(x.name); };
+    if x.kind = TyKind::Proj { return catStrS("$proj ", projCanonicalInner(st, r)); };
     return render(st, r);
 };
 fn tyContainsVar(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = 15 || x.kind = 23 { return true; };
+    if x.kind = TyKind::Var || x.kind = TyKind::SizeVar { return true; };
     for a in &x.args { if tyContainsVar(st, a) { return true; }; };
     return false;
 };
@@ -1552,12 +1604,12 @@ fn isCurrentBlanketSelfParam(st: &St, t: Int) -> Bool ~ {
     if !st.currentImplOwner.eqStr("$blanket") || size(&st.currentImplSelfParam.bytes) = 0 { return false; };
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
-    return (*(&get(st.tys, r))).kind = 12 && (*(&get(st.tys, r))).name = st.currentImplSelfParam;
+    return (*(&get(st.tys, r))).kind = TyKind::Param && (*(&get(st.tys, r))).name = st.currentImplSelfParam;
 };
 fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ {
     sr = resolve(st, selfTy);
     sx = tyAt(st, sr);
-    if st.inTrait && ((sx.kind = 12 && sx.name.eqStr("Self")) || (sx.kind = 4 && sx.name.eqStr("Self"))) {
+    if st.inTrait && ((sx.kind = TyKind::Param && sx.name.eqStr("Self")) || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))) {
         if size(st.currentTrait.bytes) > 0 {
             found = findConstTraitInSuper(st, &st.currentTrait, cname, 16);
             if size(found.bytes) > 0 { return found; };
@@ -1565,7 +1617,7 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ 
     };
     if size(st.currentImplTrait.bytes) > 0 {
         h = headOwnerOfTy(st, sr);
-        isCurSelfC = (sx.kind != 12 && (h = st.currentImplOwner || (sx.kind = 4 && sx.name.eqStr("Self"))))
+        isCurSelfC = (sx.kind != TyKind::Param && (h = st.currentImplOwner || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))))
             || isCurrentBlanketSelfParam(st, sr);
         if isCurSelfC {
             baseCur = baseNameOf(&st.currentImplTrait);
@@ -1574,7 +1626,7 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ 
             if size(found.bytes) > 0 { return found; };
         };
     };
-    if sx.kind = 12 || sx.kind = 18 {
+    if sx.kind = TyKind::Param || sx.kind = TyKind::Proj {
         okKey = projOwnerKey(st, sr);
         found = String::new();
         for b in &st.activeBounds {
@@ -1633,7 +1685,7 @@ fn tyContainsProj(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
     tx = &get(st.tys, r);
-    if (*tx).kind = 18 { return true; };
+    if (*tx).kind = TyKind::Proj { return true; };
     n = size(&(*tx).args);
     for i in 0..n {
         if i < size(&(*tx).args) && tyContainsProj(st, get(&(*tx).args, i)) { return true; };
@@ -1642,7 +1694,7 @@ fn tyContainsProj(st: &St, t: Int) -> Bool ~ {
 };
 fn findProjTyByKeyInState(st: &St, key: &String) -> Int ~ {
     for i in 0..size(&st.tys) {
-        if i < size(&st.tys) && (*(&get(st.tys, i))).kind = 18 && projOwnerKey(st, i) = *key { return i; };
+        if i < size(&st.tys) && (*(&get(st.tys, i))).kind = TyKind::Proj && projOwnerKey(st, i) = *key { return i; };
     };
     return 0 - 1;
 };
@@ -1767,16 +1819,16 @@ fn typeSatisfiesTraitInState(st: St, trName: &String, t: Int, wantedArgs: &List<
     if r < 0 || r >= size(&st.tys) { return (st, false); };
     tk = (*(&get(st.tys, r))).kind;
     tFlag = (*(&get(st.tys, r))).flag;
-    if tk = 15 { return (st, false); };
-    isPrimWord = tk = 0 || tk = 1 || tk = 2 || tk = 3;
-    isPrimFloat = tk = 19;
+    if tk = TyKind::Var { return (st, false); };
+    isPrimWord = tk = TyKind::Int || tk = TyKind::Byte || tk = TyKind::Bool || tk = TyKind::Word;
+    isPrimFloat = tk = TyKind::Float;
     if size(wantedArgs) = 0 {
         if (protocolIs(&st, "Eq", trName) || protocolIs(&st, "ExactEq", trName) || protocolIs(&st, "Clone", trName) || protocolIs(&st, "Copy", trName)) && isPrimWord { return (st, true); };
         if (protocolIs(&st, "Eq", trName) || protocolIs(&st, "Clone", trName) || protocolIs(&st, "Copy", trName)) && isPrimFloat && !tFlag { return (st, true); };
-        if protocolIs(&st, "Clone", trName) && (tk = 14 || tk = 7 || isPrimFloat) { return (st, true); };
+        if protocolIs(&st, "Clone", trName) && (tk = TyKind::Fn || tk = TyKind::Addr || isPrimFloat) { return (st, true); };
     };
-    if tk = 12 || tk = 18 {
-        okKey = if tk = 12 { clone((*(&get(st.tys, r))).name) } else { projOwnerKey(&st, r) };
+    if tk = TyKind::Param || tk = TyKind::Proj {
+        okKey = if tk = TyKind::Param { clone((*(&get(st.tys, r))).name) } else { projOwnerKey(&st, r) };
         for ai in 0..size(&st.activeBounds) {
             if ai < size(&st.activeBounds) {
                 ab = &get(st.activeBounds, ai);
@@ -1789,7 +1841,7 @@ fn typeSatisfiesTraitInState(st: St, trName: &String, t: Int, wantedArgs: &List<
                 };
             };
         };
-        pOwner = if tk = 12 { parameterOwner(&okKey) } else { clone(okKey) };
+        pOwner = if tk = TyKind::Param { parameterOwner(&okKey) } else { clone(okKey) };
         (st, hitP) = specsSatisfyTraitInState(st, trName, &pOwner, r, wantedArgs, true, sysReg, scopedLt, depth, stack, fuel);
         if hitP { return (st, true); };
     };
@@ -1945,7 +1997,7 @@ fn lookupImplAssocConst(st: St, trName: &String, curOwnerC: &String, cname: &Str
 fn normalizeSize(st: St, s: Int) -> St ~ {
     r = resolve(&st, s);
     x = tyAt(&st, r);
-    if x.kind = 22 {
+    if x.kind = TyKind::SizeParam {
         cIdx = st.consts.lookupIndex(&x.name);
         if cIdx >= 0 {
             ci = st.consts.valueRefAt(cIdx);
@@ -1956,7 +2008,7 @@ fn normalizeSize(st: St, s: Int) -> St ~ {
         };
         st.ty = r; return st;
     };
-    if x.kind != 24 { return withTy(st, r); };
+    if x.kind != TyKind::SizeAssoc { return withTy(st, r); };
     if size(&x.args) = 0 { return withTy(st, r); };
     st = normalizeTy(st, get(&x.args, 0));
     if st.status != 0 { return st; };
@@ -1976,7 +2028,7 @@ fn normalizeSize(st: St, s: Int) -> St ~ {
             ceRhs = get(&st.constEqs, cei).rhs;
             cl = resolve(&st, ceLhs);
             cx = tyAt(&st, cl);
-            if cx.kind = 24 && cx.name = cname && size(&cx.args) > 0 && sameTy(&st, get(&cx.args, 0), selfN) {
+            if cx.kind = TyKind::SizeAssoc && cx.name = cname && size(&cx.args) > 0 && sameTy(&st, get(&cx.args, 0), selfN) {
                 ctr = if size(&cx.types) > 0 { clone(get(&cx.types, 0)) } else { String::new() };
                 if size(ctr.bytes) = 0 || size(trName.bytes) = 0 || ctr = trName {
                     return normalizeSize(st, ceRhs);
@@ -2076,13 +2128,13 @@ impl Clone for PatMatchOut { };
 fn isSystemNamedTy(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    return x.kind = 4 && size(&x.args) = 0 && (x.name.eqStr("System") || protocolIs(st, "SystemAllocator", &x.name));
+    return x.kind = TyKind::Named && size(&x.args) = 0 && (x.name.eqStr("System") || protocolIs(st, "SystemAllocator", &x.name));
 };
 
-fn patBindKey(kind: Int, name: &String) -> String ~ {
-    if kind = 22 { return catStrS("$s$", clone(name)); };
-    if kind = 31 { return catStrS("$r$", clone(name)); };
-    if kind = 42 { return catStrS("$l$", clone(name)); };
+fn patBindKey(kind: TyKind, name: &String) -> String ~ {
+    if kind = TyKind::SizeParam { return catStrS("$s$", clone(name)); };
+    if kind = TyKind::RegionParam { return catStrS("$r$", clone(name)); };
+    if kind = TyKind::LifetimeParam { return catStrS("$l$", clone(name)); };
     return clone(name);
 };
 
@@ -2091,7 +2143,7 @@ fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<In
     a = resolve(st, actual);
     px = tyAt(st, p);
     ax = tyAt(st, a);
-    if px.kind = 12 || px.kind = 22 || px.kind = 31 || px.kind = 42 {
+    if px.kind = TyKind::Param || px.kind = TyKind::SizeParam || px.kind = TyKind::RegionParam || px.kind = TyKind::LifetimeParam {
         bkey = patBindKey(px.kind, &px.name);
         idx = indexIn(&names, &bkey);
         if idx >= 0 && idx < size(&vals) {
@@ -2101,14 +2153,14 @@ fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<In
         vals.push(a);
         return PatMatchOut { ok: true, names: names, vals: vals };
     };
-    if (px.kind = 30 && ax.kind = 33) || (px.kind = 33 && ax.kind = 30) {
+    if (px.kind = TyKind::RegionSystem && ax.kind = TyKind::RegionVar) || (px.kind = TyKind::RegionVar && ax.kind = TyKind::RegionSystem) {
         return PatMatchOut { ok: true, names: names, vals: vals };
     };
     if px.kind != ax.kind { return PatMatchOut { ok: false, names: names, vals: vals }; };
-    if px.kind <= 2 || px.kind = 30 || px.kind = 40 || px.kind = 41 {
+    if px.kind = TyKind::Int || px.kind = TyKind::Byte || px.kind = TyKind::Bool || px.kind = TyKind::RegionSystem || px.kind = TyKind::LifetimeScoped || px.kind = TyKind::LifetimeStatic {
         return PatMatchOut { ok: true, names: names, vals: vals };
     };
-    if px.kind = 10 {
+    if px.kind = TyKind::Ref {
         np10 = size(&px.args); na10 = size(&ax.args);
         if np10 = 0 || na10 = 0 { return PatMatchOut { ok: np10 = na10, names: names, vals: vals }; };
         m0 = matchTyPat(st, get(&px.args, 0), get(&ax.args, 0), names, vals, sysReg, scopedLt);
@@ -2117,16 +2169,16 @@ fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<In
         aLt = if na10 >= 2 { get(&ax.args, 1) } else { scopedLt };
         return matchTyPat(st, pLt, aLt, m0.names, m0.vals, sysReg, scopedLt);
     };
-    if px.kind = 4 {
+    if px.kind = TyKind::Named {
         if px.name != ax.name { return PatMatchOut { ok: false, names: names, vals: vals }; };
         np = size(&px.args); na = size(&ax.args);
         if np != na {
             if np = na + 1 {
                 pk = kindOf(st, get(&px.args, np - 1));
-                if pk != 30 && pk != 31 && pk != 33 { return PatMatchOut { ok: false, names: names, vals: vals }; };
+                if pk != TyKind::RegionSystem && pk != TyKind::RegionParam && pk != TyKind::RegionVar { return PatMatchOut { ok: false, names: names, vals: vals }; };
             } else if na = np + 1 {
                 ak = kindOf(st, get(&ax.args, na - 1));
-                if ak != 30 && ak != 33 { return PatMatchOut { ok: false, names: names, vals: vals }; };
+                if ak != TyKind::RegionSystem && ak != TyKind::RegionVar { return PatMatchOut { ok: false, names: names, vals: vals }; };
             } else {
                 return PatMatchOut { ok: false, names: names, vals: vals };
             };
@@ -2159,7 +2211,7 @@ fn substAssocTy(st: St, t: Int, names: &List<String>, vals: &List<Int>) -> St ~ 
     if size(names) = 0 { return withTy(st, t); };
     r = resolve(&st, t);
     x = tyAt(&st, r);
-    if x.kind = 12 || x.kind = 22 || x.kind = 31 || x.kind = 42 {
+    if x.kind = TyKind::Param || x.kind = TyKind::SizeParam || x.kind = TyKind::RegionParam || x.kind = TyKind::LifetimeParam {
         bkey = patBindKey(x.kind, &x.name);
         idx = indexIn(names, &bkey);
         if idx >= 0 && idx < size(vals) { return withTy(st, get(vals, idx)); };
@@ -2181,19 +2233,19 @@ fn substAssocTy(st: St, t: Int, names: &List<String>, vals: &List<Int>) -> St ~ 
 fn headOwnerOfTy(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = 0 { return String::fromStr("Int"); };
-    if x.kind = 1 { return String::fromStr("Byte"); };
-    if x.kind = 2 { return String::fromStr("Bool"); };
-    if x.kind = 3 { return render(st, r); };
-    if x.kind = 4 { return clone(x.name); };
-    if x.kind = 6 { return String::fromStr("Array"); };
-    if x.kind = 17 { return catStrS("$tuple$", intText(size(&x.args))); };
+    if x.kind = TyKind::Int { return String::fromStr("Int"); };
+    if x.kind = TyKind::Byte { return String::fromStr("Byte"); };
+    if x.kind = TyKind::Bool { return String::fromStr("Bool"); };
+    if x.kind = TyKind::Word { return render(st, r); };
+    if x.kind = TyKind::Named { return clone(x.name); };
+    if x.kind = TyKind::Array { return String::fromStr("Array"); };
+    if x.kind = TyKind::Tuple { return catStrS("$tuple$", intText(size(&x.args))); };
     return String::new();
 };
 fn resolveShorthandProjTrait(st: St, selfTy: Int, assoc: &String, stack: &List<String>, fuel: Int) -> (St, String) ~ {
     sr = resolve(&st, selfTy);
     sx = tyAt(&st, sr);
-    if st.inTrait && ((sx.kind = 12 && sx.name.eqStr("Self")) || (sx.kind = 4 && sx.name.eqStr("Self"))) {
+    if st.inTrait && ((sx.kind = TyKind::Param && sx.name.eqStr("Self")) || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))) {
         if size(st.currentTrait.bytes) > 0 {
             found = findAssocTraitInSuper(&st, &st.currentTrait, assoc, 16);
             if size(found.bytes) > 0 { return (st, found); };
@@ -2201,7 +2253,7 @@ fn resolveShorthandProjTrait(st: St, selfTy: Int, assoc: &String, stack: &List<S
     };
     if size(st.currentImplTrait.bytes) > 0 {
         h = headOwnerOfTy(&st, sr);
-        isCurSelfP = (sx.kind != 12 && (h = st.currentImplOwner || (sx.kind = 4 && sx.name.eqStr("Self"))))
+        isCurSelfP = (sx.kind != TyKind::Param && (h = st.currentImplOwner || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))))
             || isCurrentBlanketSelfParam(&st, sr);
         if isCurSelfP {
             baseCur = baseNameOf(&st.currentImplTrait);
@@ -2210,8 +2262,8 @@ fn resolveShorthandProjTrait(st: St, selfTy: Int, assoc: &String, stack: &List<S
             if size(found.bytes) > 0 { return (st, found); };
         };
     };
-    if sx.kind = 12 || sx.kind = 18 || (sx.kind = 4 && sx.name.eqStr("Self")) {
-        okKey = if sx.kind = 4 { String::fromStr("Self") } else { projOwnerKey(&st, sr) };
+    if sx.kind = TyKind::Param || sx.kind = TyKind::Proj || (sx.kind = TyKind::Named && sx.name.eqStr("Self")) {
+        okKey = if sx.kind = TyKind::Named { String::fromStr("Self") } else { projOwnerKey(&st, sr) };
         found = String::new();
         for b in &st.activeBounds {
             if b.p = okKey {
@@ -2222,7 +2274,7 @@ fn resolveShorthandProjTrait(st: St, selfTy: Int, assoc: &String, stack: &List<S
                 };
             };
         };
-        if size(found.bytes) = 0 && sx.kind = 12 && isPackTypeName(&sx.name) {
+        if size(found.bytes) = 0 && sx.kind = TyKind::Param && isPackTypeName(&sx.name) {
             for pb in &st.packBounds {
                 if pb.p = okKey {
                     sub = findAssocTraitInSuper(&st, &pb.n, assoc, 16);
@@ -2355,18 +2407,18 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
         return typeError(st, catStrS("normalization depth limit (64) exceeded for ", render(&st, r)));
     };
     x = tyAt(&st, r);
-    if x.kind != 18 {
+    if x.kind != TyKind::Proj {
         if size(&x.args) = 0 { return withTy(st, r); };
         newArgs = [];
         changed = false;
         for a in &x.args {
             ak = kindOf(&st, a);
-            if ak < 20 {
+            if !isNonTypeKind(ak) {
                 st = normalizeTyGo(st, a, clone(stack), fuel);
                 if st.status != 0 { return st; };
                 if st.ty != a { changed = true; };
                 newArgs.push(st.ty);
-            } else if ak = 22 || ak = 24 {
+            } else if ak = TyKind::SizeParam || ak = TyKind::SizeAssoc {
                 st = normalizeSize(st, a);
                 if st.status != 0 { return st; };
                 if st.ty != a { changed = true; };
@@ -2387,7 +2439,7 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
     i = 1;
     while i < size(&x.args) [{ affirm i >= 1; }] ~ {
         a = get(&x.args, i);
-        if kindOf(&st, a) < 20 {
+        if !isNonTypeKind(kindOf(&st, a)) {
             st = normalizeTyGo(st, a, clone(stack), fuel);
             if st.status != 0 { return st; };
             newArgs.push(st.ty);
@@ -2429,7 +2481,7 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
             };
             // Also match if one side has empty traitName and same self + assoc + args
             elx = tyAt(&st, eqL);
-            if elx.kind = 18 && elx.name = assocName && size(&elx.args) > 0 && sameTy(&st, get(&elx.args, 0), selfN) {
+            if elx.kind = TyKind::Proj && elx.name = assocName && size(&elx.args) > 0 && sameTy(&st, get(&elx.args, 0), selfN) {
                 etr = if size(&elx.types) > 0 { clone(get(&elx.types, 0)) } else { String::new() };
                 if size(etr.bytes) = 0 || size(trName.bytes) = 0 || etr = trName {
                     argsOk = size(&elx.args) = size(&projArgs);
@@ -2447,10 +2499,10 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
     };
     // Step 5: Impl lookup in st.implAssocTypes
     ownerHead = headOwnerOfTy(&st, selfN);
-    if size(trName.bytes) > 0 && kindOf(&st, selfN) != 15 {
+    if size(trName.bytes) > 0 && kindOf(&st, selfN) != TyKind::Var {
         let ownersToTry: List<String> = [];
         if size(ownerHead.bytes) > 0 { ownersToTry.push(clone(ownerHead)); };
-        if !ownerHead.eqStr("$blanket") && (size(ownerHead.bytes) > 0 || isCurrentBlanketSelfParam(&st, selfN) || kindOf(&st, selfN) != 12) {
+        if !ownerHead.eqStr("$blanket") && (size(ownerHead.bytes) > 0 || isCurrentBlanketSelfParam(&st, selfN) || kindOf(&st, selfN) != TyKind::Param) {
             ownersToTry.push(String::fromStr("$blanket"));
         };
         hasAngle = indexOfByteIn(&trName, 60) >= 0;
@@ -2497,14 +2549,14 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
                                 rLabel = if size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
                                 return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a region argument for ", rLabel)));
                             };
-                            if isTyGp && kindOf(&st, argId) >= 20 {
+                            if isTyGp && isNonTypeKind(kindOf(&st, argId)) {
                                 return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a type argument for ", clone(rawGp))));
                             };
                             if !isRegGp && !isTyGp && !isSize(&st, argId) {
                                 return typeError(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a size argument for ", clone(rawGp))));
                             };
                             gpName = if isRegGp && size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
-                            gpKind = if isRegGp { 31 } else if isTyGp { 12 } else { 22 };
+                            gpKind = if isRegGp { TyKind::RegionParam } else if isTyGp { TyKind::Param } else { TyKind::SizeParam };
                             gNames.push(patBindKey(gpKind, &gpName));
                             gVals.push(argId);
                         };
@@ -2538,9 +2590,9 @@ fn drainPendingProjs(st: St) -> St ~ {
             st = normalizeTy(st, pe.rhs);
             if st.status != 0 { return st; };
             nr = st.ty;
-            if kindOf(&st, nl) = 18 && tyContainsVar(&st, nl) {
+            if kindOf(&st, nl) = TyKind::Proj && tyContainsVar(&st, nl) {
                 st.pendingProjEqs.push(ProjEq { lhs: nl, rhs: nr });
-            } else if kindOf(&st, nr) = 18 && tyContainsVar(&st, nr) {
+            } else if kindOf(&st, nr) = TyKind::Proj && tyContainsVar(&st, nr) {
                 st.pendingProjEqs.push(ProjEq { lhs: nl, rhs: nr });
             } else {
                 progressed = true;
@@ -2569,29 +2621,29 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
     y = resolve(st, b);
     kx = kindOf(st, x);
     ky = kindOf(st, y);
-    if kx = 18 && tyContainsVar(&st, x) && ky != 15 {
+    if kx = TyKind::Proj && tyContainsVar(&st, x) && ky != TyKind::Var {
         st.pendingProjEqs.push(ProjEq { lhs: x, rhs: y });
         st.ok = true; return st;
     };
-    if ky = 18 && tyContainsVar(&st, y) && kx != 15 {
+    if ky = TyKind::Proj && tyContainsVar(&st, y) && kx != TyKind::Var {
         st.pendingProjEqs.push(ProjEq { lhs: y, rhs: x });
         st.ok = true; return st;
     };
-    if kx = 15 && ky = 15 && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
-    if kx = 15 && !occurs(st, numberOf(st, x), y) {
+    if kx = TyKind::Var && ky = TyKind::Var && numberOf(st, x) = numberOf(st, y) { st.ok = true; return st; };
+    if kx = TyKind::Var && !occurs(st, numberOf(st, x), y) {
         return bindVar(st, numberOf(st, x), y);
     };
-    if ky = 15 && !occurs(st, numberOf(st, y), x) {
+    if ky = TyKind::Var && !occurs(st, numberOf(st, y), x) {
         return bindVar(st, numberOf(st, y), x);
     };
-    if (kx = 12 || ky = 12) && st.inTrait {
-        if kx = 12 && ky = 12 {
+    if (kx = TyKind::Param || ky = TyKind::Param) && st.inTrait {
+        if kx = TyKind::Param && ky = TyKind::Param {
             sameParam = nameOf(st, x) = nameOf(st, y);
             st.ok = sameParam; return st;
         };
         st.ok = true; return st;
     };
-    if kx = 4 && ky = 4 {
+    if kx = TyKind::Named && ky = TyKind::Named {
         xs = argsOf(st, x);
         ys = argsOf(st, y);
         if nameOf(st, x) = nameOf(st, y) {
@@ -2610,7 +2662,7 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         };
         st.ok = false; return st;
     };
-    if kx = 4 && ky = 5 {
+    if kx = TyKind::Named && ky = TyKind::Variant {
         variant = nameOf(st, y);
         whole = instanceName(st, x);
         tIdx = st.types.lookupIndex(&whole);
@@ -2619,8 +2671,8 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
     };
     if kx != ky {
         // (&mut T and &T unify as their referents do; &'static T never unifies with &mut T)
-        if (kx = 10 || kx = 11) && (ky = 10 || ky = 11) {
-            if (kx = 10 && isStaticRefTy(&st, x)) || (ky = 10 && isStaticRefTy(&st, y)) { st.ok = false; return st; };
+        if (kx = TyKind::Ref || kx = TyKind::MutRef) && (ky = TyKind::Ref || ky = TyKind::MutRef) {
+            if (kx = TyKind::Ref && isStaticRefTy(&st, x)) || (ky = TyKind::Ref && isStaticRefTy(&st, y)) { st.ok = false; return st; };
             prev = st.ignoreRegions;
             ax0 = argAt(st, x, 0);
             ay0 = argAt(st, y, 0);
@@ -2629,21 +2681,21 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         };
         st.ok = false; return st;
     };
-    if kx <= 2 { st.ok = true; return st; };
-    if kx = 3 || kx = 19 {
+    if kx = TyKind::Int || kx = TyKind::Byte || kx = TyKind::Bool { st.ok = true; return st; };
+    if kx = TyKind::Word || kx = TyKind::Float {
         sameWord = numberOf(st, x) = numberOf(st, y) && tyAt(st, x).flag = tyAt(st, y).flag;
         st.ok = sameWord; return st;
     };
-    if kx = 5 || kx = 12 {
+    if kx = TyKind::Variant || kx = TyKind::Param {
         sameName = nameOf(st, x) = nameOf(st, y);
         st.ok = sameName; return st;
     };
-    if kx = 6 {
+    if kx = TyKind::Array {
         st = unifySize(st, argAt(st, x, 1), argAt(st, y, 1));
         if !st.ok { return st; };
         return unify(st, argAt(st, x, 0), argAt(st, y, 0));
     };
-    if kx = 8 {
+    if kx = TyKind::Block {
         st = unify(st, argAt(st, x, 0), argAt(st, y, 0));
         if !st.ok { return st; };
         ax = argsOf(st, x);
@@ -2653,7 +2705,7 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         if size(ay) >= 2 { st = rSystem(st); return unifyRegion(st, st.ty, get(ay, 1)); };
         st.ok = true; return st;
     };
-    if kx = 10 {
+    if kx = TyKind::Ref {
         prev = st.ignoreRegions;
         ax0 = argAt(st, x, 0);
         ay0 = argAt(st, y, 0);
@@ -2667,19 +2719,19 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         if size(ay) >= 2 { st = lScoped(st); return unifyLifetime(st, st.ty, get(ay, 1)); };
         st.ok = true; return st;
     };
-    if kx = 7 || kx = 9 || kx = 11 { return unify(st, argAt(st, x, 0), argAt(st, y, 0)); };
-    if kx = 16 {
+    if kx = TyKind::Addr || kx = TyKind::Uninit || kx = TyKind::MutRef { return unify(st, argAt(st, x, 0), argAt(st, y, 0)); };
+    if kx = TyKind::Closure {
         if tyAt(st, x).n != tyAt(st, y).n || tyAt(st, x).flag != tyAt(st, y).flag { st.ok = false; return st; };
         if sameTy(&st, x, y) { st.ok = true; return st; };
         return unify(st, argAt(st, x, 0), argAt(st, y, 0));
     };
-    if kx = 17 {
+    if kx = TyKind::Tuple {
         xs = argsOf(st, x);
         ys = argsOf(st, y);
         if size(xs) = size(ys) { return unifyAll(st, &xs, &ys, false); };
         st.ok = false; return st;
     };
-    if kx = 18 {
+    if kx = TyKind::Proj {
         tx = tyAt(&st, x);
         ty2 = tyAt(&st, y);
         if tx.name != ty2.name || size(&tx.args) != size(&ty2.args) { st.ok = false; return st; };
@@ -2688,7 +2740,7 @@ fn unify(st: St, a: Int, b: Int) -> St ~ {
         if size(trX.bytes) > 0 && size(trY.bytes) > 0 && trX != trY { st.ok = false; return st; };
         return unifyAll(st, &tx.args, &ty2.args, true);
     };
-    if kx = 14 {
+    if kx = TyKind::Fn {
         if nameOf(st, x) != nameOf(st, y) { st.ok = false; return st; };
         xs = argsOf(st, x);
         ys = argsOf(st, y);
@@ -2795,8 +2847,8 @@ fn sizeText(st: &St, t: Int, deep: Bool) -> String ~ {
     r = t;
     if deep { r = resolve(st, t); };
     x = tyAt(st, r);
-    if x.kind = 20 { return intText(x.n); };
-    if x.kind = 22 { return clone(x.name); };
+    if x.kind = TyKind::SizeConst { return intText(x.n); };
+    if x.kind = TyKind::SizeParam { return clone(x.name); };
     return catStrS("_", intText(x.n));
 };
 fn isUpperByte(c: Int) -> Bool ~ { return c >= 65 && c <= 90; };
@@ -2822,7 +2874,7 @@ fn allRegionsSystem(st: &St, args: &List<Int>, deep: Bool) -> Bool ~ {
             hasAny = true;
             ra = a;
             if deep { ra = resolve(st, a); };
-            if kindOf(st, ra) != 30 { return false; };
+            if kindOf(st, ra) != TyKind::RegionSystem { return false; };
         };
     };
     return hasAny;
@@ -2863,10 +2915,10 @@ fn instanceArgNameWith(st: &St, t: Int, deep: Bool, includeLocalId: Bool) -> Str
         r = t;
         if deep { r = resolve(st, t); };
         x = tyAt(st, r);
-        if x.kind = 4 { return instanceTextWith(st, r, deep, false); };
-        if x.kind = 8 && size(x.args) >= 2 {
+        if x.kind = TyKind::Named { return instanceTextWith(st, r, deep, false); };
+        if x.kind = TyKind::Block && size(x.args) >= 2 {
             rg = resolve(st, nth(&x.args, 1));
-            if kindOf(st, rg) != 30 {
+            if kindOf(st, rg) != TyKind::RegionSystem {
                 return wrapped("Block<", catStrings(catSStr(instanceArgNameWith(st, nth(&x.args, 0), deep, false), ", "), regionText(st, rg, deep)), ">");
             };
         };
@@ -2877,7 +2929,7 @@ fn hasBoxedType(st: &St, t: Int, deep: Bool) -> Bool ~ {
     r = t;
     if deep { r = resolve(st, t); };
     x = tyAt(st, r);
-    if x.kind = 16 { return true; };
+    if x.kind = TyKind::Closure { return true; };
     for arg in x.args { if hasBoxedType(st, arg, deep) { return true; }; };
     return false;
 };
@@ -2926,33 +2978,33 @@ fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
     if deep { r = resolve(st, t); };
     x = tyAt(st, r);
     k = x.kind;
-    if k = 0 { return String::fromStr("Int"); };
-    if k = 1 { return String::fromStr("Byte"); };
-    if k = 2 { return String::fromStr("Bool"); };
-    if k = 3 { return wordNameOfTy(&x); };
-    if k = 19 { return floatNameOfTy(&x); };
-    if k = 4 {
+    if k = TyKind::Int { return String::fromStr("Int"); };
+    if k = TyKind::Byte { return String::fromStr("Byte"); };
+    if k = TyKind::Bool { return String::fromStr("Bool"); };
+    if k = TyKind::Word { return wordNameOfTy(&x); };
+    if k = TyKind::Float { return floatNameOfTy(&x); };
+    if k = TyKind::Named {
         return instanceText(st, r, deep);
     };
-    if k = 5 { return clone(x.name); };
-    if k = 6 { return wrapped("Array<", catStrings(catSStr(typeNameText(st, nth(&x.args, 0), deep), ", "), sizeText(st, nth(&x.args, 1), deep)), ">"); };
-    if k = 7 { return wrapped("Addr<", typeNameText(st, nth(&x.args, 0), deep), ">"); };
-    if k = 8 {
+    if k = TyKind::Variant { return clone(x.name); };
+    if k = TyKind::Array { return wrapped("Array<", catStrings(catSStr(typeNameText(st, nth(&x.args, 0), deep), ", "), sizeText(st, nth(&x.args, 1), deep)), ">"); };
+    if k = TyKind::Addr { return wrapped("Addr<", typeNameText(st, nth(&x.args, 0), deep), ">"); };
+    if k = TyKind::Block {
         if size(x.args) >= 2 {
             rg = nth(&x.args, 1);
             if deep { rg = resolve(st, rg); };
-            if kindOf(st, rg) != 30 {
+            if kindOf(st, rg) != TyKind::RegionSystem {
                 return wrapped("Block<", catStrings(catSStr(typeNameText(st, nth(&x.args, 0), deep), ", "), regionKeyText(st, rg, deep)), ">");
             };
         };
         return wrapped("Block<", typeNameText(st, nth(&x.args, 0), deep), ">");
     };
-    if k = 9 { return wrapped("Uninit<", typeNameText(st, nth(&x.args, 0), deep), ">"); };
-    if k = 10 { return catStrS("&", typeNameText(st, nth(&x.args, 0), deep)); };
-    if k = 11 { return catStrS("&mut ", typeNameText(st, nth(&x.args, 0), deep)); };
-    if k = 12 { return catStrS("'", x.name); };
-    if k = 13 { return typeNameText(st, nth(&x.args, 0), deep); };
-    if k = 16 {
+    if k = TyKind::Uninit { return wrapped("Uninit<", typeNameText(st, nth(&x.args, 0), deep), ">"); };
+    if k = TyKind::Ref { return catStrS("&", typeNameText(st, nth(&x.args, 0), deep)); };
+    if k = TyKind::MutRef { return catStrS("&mut ", typeNameText(st, nth(&x.args, 0), deep)); };
+    if k = TyKind::Param { return catStrS("'", x.name); };
+    if k = TyKind::Forall { return typeNameText(st, nth(&x.args, 0), deep); };
+    if k = TyKind::Closure {
         tokens = tokenize(typeTokenText(st, r));
         if tokens.out is Option::Some {
             tOut = tokens.out;
@@ -2962,14 +3014,14 @@ fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
         let emptyTv: List<Token> = [];
         return boxedClosureKey(&emptyTv, 0, 0);
     };
-    if k = 17 {
+    if k = TyKind::Tuple {
         if size(x.args) = 0 { return String::fromStr("()"); };
         if size(x.args) = 1 { return wrapped("(", instanceArgName(st, get(x.args, 0), deep), ",)"); };
         parts = [];
         for a in x.args { parts.push(instanceArgName(st, a, deep)); };
         return wrapped("(", joinWith(&parts, ", "), ")");
     };
-    if k = 14 {
+    if k = TyKind::Fn {
         parts = [];
         i = 0;
         while i + 1 < size(x.args) [{ affirm i >= 0; }] ~ {
@@ -2978,7 +3030,7 @@ fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
         };
         return fnNameWithContract(parts, typeNameText(st, nth(&x.args, size(x.args) - 1), deep), &x.name);
     };
-    if k = 18 {
+    if k = TyKind::Proj {
         stText = if size(x.args) > 0 { typeNameText(st, nth(&x.args, 0), deep) } else { String::fromStr("?") };
         trText = if size(x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
         trArgCount = if size(x.sizes) > 0 { parseInt(get(&x.sizes, 0)).out.unwrapOr(0) } else { 0 };
@@ -3010,8 +3062,8 @@ fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
 fn isImplicitRenderRegion(st: &St, rg: Int) -> Bool ~ {
     r = resolve(st, rg);
     k = kindOf(st, r);
-    if k = 30 || k = 33 { return true; };
-    if k = 31 {
+    if k = TyKind::RegionSystem || k = TyKind::RegionVar { return true; };
+    if k = TyKind::RegionParam {
         nm = nameOf(st, r);
         return nm.eqStr("ctx") || nm.eqStr("$r");
     };
@@ -3028,7 +3080,7 @@ fn renderInstanceText(st: &St, t: Int) -> String ~ {
             if !isImplicitRenderRegion(st, a) { parts.push(regionText(st, a, true)); };
         }
         else if isLifetime(st, a) { parts.push(lifetimeText(st, a, true)); }
-        else if kindOf(st, resolve(st, a)) = 12 { parts.push(catStrS("'", render(st, a))); }
+        else if kindOf(st, resolve(st, a)) = TyKind::Param { parts.push(catStrS("'", render(st, a))); }
         else { parts.push(render(st, a)); };
     };
     if size(parts) = 0 { return clone(x.name); };
@@ -3040,12 +3092,12 @@ fn render(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
     k = x.kind;
-    if k = 0 { return String::fromStr("Int"); };
-    if k = 1 { return String::fromStr("Byte"); };
-    if k = 2 { return String::fromStr("Bool"); };
-    if k = 3 { return wordNameOfTy(&x); };
-    if k = 19 { return floatNameOfTy(&x); };
-    if k = 4 {
+    if k = TyKind::Int { return String::fromStr("Int"); };
+    if k = TyKind::Byte { return String::fromStr("Byte"); };
+    if k = TyKind::Bool { return String::fromStr("Bool"); };
+    if k = TyKind::Word { return wordNameOfTy(&x); };
+    if k = TyKind::Float { return floatNameOfTy(&x); };
+    if k = TyKind::Named {
         if isProtocolName(st, "List", &x.name) && size(x.args) = 1 && !isSize(st, nth(&x.args, 0)) { return wrapped("List<", render(st, nth(&x.args, 0)), ">"); };
         if isProtocolName(st, "List", &x.name) && size(x.args) = 2 && isRegion(st, nth(&x.args, 1)) {
             rg = resolve(st, nth(&x.args, 1));
@@ -3060,32 +3112,32 @@ fn render(st: &St, t: Int) -> String ~ {
         };
         return renderInstanceText(st, r);
     };
-    if k = 5 { return clone(x.name); };
-    if k = 6 { return wrapped("Array<", catStrings(catSStr(render(st, nth(&x.args, 0)), ", "), renderSize(st, nth(&x.args, 1))), ">"); };
-    if k = 7 { return wrapped("Addr<", render(st, nth(&x.args, 0)), ">"); };
-    if k = 8 {
+    if k = TyKind::Variant { return clone(x.name); };
+    if k = TyKind::Array { return wrapped("Array<", catStrings(catSStr(render(st, nth(&x.args, 0)), ", "), renderSize(st, nth(&x.args, 1))), ">"); };
+    if k = TyKind::Addr { return wrapped("Addr<", render(st, nth(&x.args, 0)), ">"); };
+    if k = TyKind::Block {
         if size(x.args) >= 2 {
             rg = resolve(st, nth(&x.args, 1));
-            if kindOf(st, rg) != 30 { return wrapped("Block<", catStrings(catSStr(render(st, nth(&x.args, 0)), ", "), regionText(st, rg, true)), ">"); };
+            if kindOf(st, rg) != TyKind::RegionSystem { return wrapped("Block<", catStrings(catSStr(render(st, nth(&x.args, 0)), ", "), regionText(st, rg, true)), ">"); };
         };
         return wrapped("Block<", render(st, nth(&x.args, 0)), ">");
     };
-    if k = 9 { return wrapped("Uninit<", render(st, nth(&x.args, 0)), ">"); };
-    if k = 10 { return catStrS("&", render(st, nth(&x.args, 0))); };
-    if k = 11 { return catStrS("&mut ", render(st, nth(&x.args, 0))); };
-    if k = 16 {
+    if k = TyKind::Uninit { return wrapped("Uninit<", render(st, nth(&x.args, 0)), ">"); };
+    if k = TyKind::Ref { return catStrS("&", render(st, nth(&x.args, 0))); };
+    if k = TyKind::MutRef { return catStrS("&mut ", render(st, nth(&x.args, 0))); };
+    if k = TyKind::Closure {
         tag = "Closure<";
         if x.n = 1 { tag = "ClosureMut<"; } else if x.n = 2 { tag = "ClosureOnce<"; };
         return wrapped(&tag, render(st, nth(&x.args, 0)), ">");
     };
-    if k = 17 {
+    if k = TyKind::Tuple {
         if size(x.args) = 0 { return String::fromStr("()"); };
         if size(x.args) = 1 { return wrapped("(", render(st, get(x.args, 0)), ",)"); };
         parts = [];
         for a in x.args { parts.push(render(st, a)); };
         return wrapped("(", joinWith(&parts, ", "), ")");
     };
-    if k = 18 {
+    if k = TyKind::Proj {
         stText = if size(x.args) > 0 { render(st, nth(&x.args, 0)) } else { String::fromStr("?") };
         trText = if size(x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
         nTrR = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
@@ -3113,7 +3165,7 @@ fn render(st: &St, t: Int) -> String ~ {
         };
         return baseR;
     };
-    if k = 12 {
+    if k = TyKind::Param {
         if isPackTypeName(&x.name) && size(st.pack.bytes) > 0 {
             hash = indexOfByteIn(&x.name, 35);
             if hash > 0 && hash < size(x.name.bytes) {
@@ -3137,12 +3189,12 @@ fn render(st: &St, t: Int) -> String ~ {
         };
         return clone(x.name);
     };
-    if k = 13 {
+    if k = TyKind::Forall {
         names = clone(x.types);
         for s in x.sizes { names.push(clone(s)); };
         return catStrings(wrapped("<", joinWith(&names, ", "), ">"), render(st, nth(&x.args, 0)));
     };
-    if k = 14 {
+    if k = TyKind::Fn {
         parts = [];
         i = 0;
         while i + 1 < size(x.args) [{ affirm i >= 0; }] ~ {

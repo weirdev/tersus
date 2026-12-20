@@ -1,4 +1,4 @@
-import data::ast::ast { AstAttr, AstAttrArg, AstBody, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue, AstVariant, AstVariants };
+import data::ast::ast { AstAttr, AstAttrArg, AstBody, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptName, AstOptTermination, AstProof, AstRel, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue, AstVariant, AstVariants };
 import data::codec::codec { catStrS, catSStr, Type, catStrings, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::intrinsics::intrinsics { AstPrim, astPrimFromWord, isImpureGhostPrim, isCollectionPrim, isPureOpPrim, isBlockResultPrim, isAddrPermPrim };
 import data::defs::defs { splitDefPath };
@@ -13,7 +13,7 @@ import elaborate::out { emit, emitIn, emitExpressions, emitName, emitNames, emit
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs, varName, mentionsVariable };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, ImplArgs, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, addTyIn, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noConstInfo, noGeneric, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, tyMentionsNamedRegion, typeError, typesChanged, zonk, isLifetime, isStaticRefTy };
+import elaborate::state { TyKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, ImplArgs, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, activeContextRegion, addTy, addTyIn, defaultRegions, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, mentionsLocalRegion, noConstInfo, noGeneric, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, render, resolve, argAt, copyState, simpleTy, structGeneric, tyAt, tyMentionsNamedRegion, typeError, typesChanged, zonk, isLifetime, isStaticRefTy };
 import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, implSpecsOf, isClosureExpr, isClosureValue, isMayDiverge, pairKey, templateOf, wherePredsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     node = nodeIn(&st.nodes, s);
@@ -501,7 +501,14 @@ fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
         return typeError(st, String::fromStr("@runtimeProvided requires a named @export(\"...\") attribute"));
     };
     existing = HashMap::lookup(&st.declAttrs, targetName, []);
-    for a in &parsed { existing.push(clone(a)); };
+    for a in &parsed {
+        if a.name.eqStr("localInvariantObs") && a.argKind = 1 && size(&a.arg.bytes) > 0 {
+            st.defState.localInvObsOwner.insert(clone(targetName), clone(a.arg));
+        } else if a.name.eqStr("localInvariantGen") && a.argKind = 2 && size(&a.arg.bytes) > 0 {
+            st.defState.localInvMethodRole.insert(clone(targetName), clone(a.arg));
+        };
+        existing.push(clone(a));
+    };
     st.declAttrs.insert(clone(targetName), existing);
     return st;
 };
@@ -826,7 +833,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             if st.status != 0 { return st; };
             if enforceFieldPrivacy() {
                 st = zonk(st, st.ty);
-                if kindOf(st, st.ty) = 4 {
+                if kindOf(st, st.ty) = TyKind::Named {
                     st = ensureInstance(st, st.ty);
                     if st.status != 0 { return st; };
                     dName = instanceName(st, st.ty);
@@ -888,9 +895,9 @@ fn typeMayHaveUserDrop(st: &St, t0: Int, depth: Int) -> Bool ~ {
     if depth > 12 || t0 < 0 { return true; };
     t = resolve(st, t0);
     x = tyAt(st, t);
-    if x.kind = 12 { return true; };
-    if x.kind = 6 || x.kind = 9 { return typeMayHaveUserDrop(st, nth(&x.args, 0), depth + 1); };
-    if x.kind = 14 {
+    if x.kind = TyKind::Param { return true; };
+    if x.kind = TyKind::Array || x.kind = TyKind::Uninit { return typeMayHaveUserDrop(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = TyKind::Fn {
         for a in &x.args { if typeMayHaveUserDrop(st, a, depth + 1) { return true; }; };
         return false;
     };
@@ -898,7 +905,7 @@ fn typeMayHaveUserDrop(st: &St, t0: Int, depth: Int) -> Bool ~ {
         if size(&x.args) > 0 { return typeMayHaveUserDrop(st, nth(&x.args, 0), depth + 1); };
         return false;
     };
-    if x.kind = 4 {
+    if x.kind = TyKind::Named {
         if HashSet::contains(&st.drops, &x.name) { return true; };
         inst = rawInstanceName(st, t);
         if HashSet::contains(&st.drops, &inst) { return true; };
@@ -955,7 +962,7 @@ fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes:
         retTerm = st.nid;
         dEm9 = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: retTerm } });
         retProof = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Rel { r: 0 } });
+        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } });
         relB = st.nid;
         dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: relB } });
         relBody = st.nid;
@@ -1019,7 +1026,7 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     st = normalizeTy(st, cty);
     if st.status != 0 { return st; };
     cty = st.ty;
-    if kindOf(&st, cty) = 10 || kindOf(&st, cty) = 11 {
+    if kindOf(&st, cty) = TyKind::Ref || kindOf(&st, cty) = TyKind::MutRef {
         return typeError(st, catSStr(catStrS("const ", cname), ": borrowed reference types are not allowed in const"));
     };
     st = inferExpected(st, String::fromStr("const initializer"), cty, eNode, false);
@@ -1049,10 +1056,10 @@ fn checkConstFnDefItem(st: St, n: Int) -> St ~ {
     if HashMap::contains(&st.fns, &fname) {
         ft = HashMap::lookup(&st.fns, &fname, 0 - 1);
         fx = tyAt(&st, resolve(&st, ft));
-        if fx.kind = 14 {
+        if fx.kind = TyKind::Fn {
             i = 0;
             while i + 1 < size(&fx.args) [{ affirm i >= 0; }] shrinks size(fx.args) - i {
-                if kindOf(&st, get(&fx.args, i)) = 11 {
+                if kindOf(&st, get(&fx.args, i)) = TyKind::MutRef {
                     return typeError(st, catSStr(catStrS("const fn ", fname), " cannot take &mut parameters"));
                 };
                 i = i + 1;
@@ -1156,7 +1163,7 @@ fn exprRefFreeReturn(st: St, e: Int) -> St ~ {
         if st.status != 0 { st.ok = false; return st; };
         aty = head(&st.te.types);
         k = kindOf(st, aty);
-        if k = 10 || k = 11 { st.ok = false; return st; };
+        if k = TyKind::Ref || k = TyKind::MutRef { st.ok = false; return st; };
         st = holdsRef(st, aty);
         if st.status != 0 || st.ok { st.ok = false; return st; };
     };
@@ -1186,7 +1193,7 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
             if size(own) > 0 { return typeError(st, String::fromStr("a reference to a by-value parameter's own storage cannot escape the function")); };
             st = holdsRef(st, rty);
             if st.status != 0 { return st; };
-            retHoldsRef = kindOf(st, rty) = 10 || kindOf(st, rty) = 11 || st.ok;
+            retHoldsRef = kindOf(st, rty) = TyKind::Ref || kindOf(st, rty) = TyKind::MutRef || st.ok;
             if retHoldsRef {
                 st = exprRefOrigins(st, texpr.node);
                 if st.status != 0 { return st; };
@@ -1219,7 +1226,7 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
     };
     t = head(&inferred.types);
     k = kindOf(st, t);
-    if k = 10 || k = 11 { return fail(st, String::fromStr("Type error: the program cannot return a reference: a reference is from a place in the program, and no place outlives it")); };
+    if k = TyKind::Ref || k = TyKind::MutRef { return fail(st, String::fromStr("Type error: the program cannot return a reference: a reference is from a place in the program, and no place outlives it")); };
     if st.programReturn < 0 { st.programReturn = t; } else { st = expect(st, String::fromStr("returned value of the program"), st.programReturn, t); };
     if st.status != 0 { return st; };
     dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: inferred.node } });
@@ -1340,7 +1347,7 @@ fn checkStatementStructDef(st: St, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
             let invVis: HashSet<String> = HashSet::new();
             for ab in clone(st.activeBounds) {
                 if !ab.p.startsWith("$proj ") && !isPackTypeName(&ab.p) {
-                    dAt9 = addTyIn(&mut st, Ty { kind: 12, name: clone(ab.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(ab.p), args: [], n: 0, flag: false, sizes: [], types: [] });
                     st = expandImpliedBound(st, &ab.p, st.ty, &ab.n, &ab.ts, &mut invVis, 16);
                 };
             };
@@ -1557,7 +1564,7 @@ fn checkStatementIf(st: St, e: Int, a: Int, b: Int) -> St ~ {
     st = inferExpr(st, e);
     if st.status != 0 { return st; };
     cond = clone(st.te);
-    st = simpleTy(st, 2);
+    st = simpleTy(st, TyKind::Bool);
     st = expect(st, String::fromStr("condition of if"), st.ty, head(&cond.types));
     beforeBranches = refsOf(&st);
     st = pushScope(st);
@@ -1587,7 +1594,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     st = inferExpr(st, e);
     if st.status != 0 { return st; };
     cond = clone(st.te);
-    st = simpleTy(st, 2);
+    st = simpleTy(st, TyKind::Bool);
     st = expect(st, String::fromStr("condition of while"), st.ty, head(&cond.types));
     // (what the invariant defines is only its own)
     st = pushScope(st);
@@ -1661,14 +1668,14 @@ fn loopNeedsRefFixpoint(st: St) -> St ~ {
             if st.status != 0 { return st; };
             zt = st.ty;
             vk = kindOf(st, zt);
-            if vk != 3 && vk != 13 {
-                if (vk = 10 || vk = 11) && isRoParam {
+            if vk != TyKind::Word && vk != TyKind::Forall {
+                if (vk = TyKind::Ref || vk = TyKind::MutRef) && isRoParam {
                     // Read-only &T / &mut T binding cannot be reassigned; it can only update
                     // origin roots if its pointee T may itself hold a reference (e.g. &mut fields).
                     st = mayHoldRef(st, argAt(st, zt, 0));
                     if st.status != 0 { return st; };
                     if st.ok { needRefFix = true; };
-                } else if (vk = 10 || vk = 11) && !isRoParam {
+                } else if (vk = TyKind::Ref || vk = TyKind::MutRef) && !isRoParam {
                     // Mutable outer reference binding (including &'static T) can be reassigned.
                     needRefFix = true;
                 } else {
@@ -2054,7 +2061,7 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
 fn fnTypeOf(st: St, fs: &FnSig) -> St ~ {
     st = fnTy(st, clone(fs.ptys), fs.rty);
     if size(fs.sizes) = 0 && size(fs.types) = 0 { return st; };
-    tyAt9 = Ty { kind: 13, name: String::new(), args: [st.ty], n: 0, flag: false, sizes: clone(fs.sizes), types: clone(fs.types) }; dAt9 = addTyIn(&mut st, tyAt9); return st;
+    tyAt9 = Ty { kind: TyKind::Forall, name: String::new(), args: [st.ty], n: 0, flag: false, sizes: clone(fs.sizes), types: clone(fs.types) }; dAt9 = addTyIn(&mut st, tyAt9); return st;
 };
 
 // Elaborate a function signature with unannotated container regions defaulting to System
@@ -2118,7 +2125,7 @@ fn fnSigOf(st: St, ps: Int, sigNode: Int) -> St ~ {
 fn isLoanCarryingHandleTy(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = 4 {
+    if x.kind = TyKind::Named {
         tp = protocolName(st, "Thread");
         if size(tp.bytes) > 0 {
             return x.name = tp || baseNameOf(&x.name) = tp;
@@ -2131,16 +2138,16 @@ fn isLoanCarryingHandleTy(st: &St, t: Int) -> Bool ~ {
 fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>, rty: Int, froms: &List<String>) -> St ~ {
     rk = kindOf(st, rty);
     isRefResult = false;
-    if rk = 10 || rk = 11 {
+    if rk = TyKind::Ref || rk = TyKind::MutRef {
         st = checkType(st, argAt(st, rty, 0));
-        isRefResult = !(rk = 10 && isStaticRefTy(&st, rty));
+        isRefResult = !(rk = TyKind::Ref && isStaticRefTy(&st, rty));
     } else {
         st = holdsRef(st, rty);
         isRefResult = st.ok;
     };
     if st.status != 0 { return st; };
     rRes = resolve(&st, rty);
-    isHiddenAsyncProj = rRes >= 0 && rRes < size(&st.tys) && (*(&get(st.tys, rRes))).kind = 18 && isHiddenAsyncAssocName(&(*(&get(st.tys, rRes))).name);
+    isHiddenAsyncProj = rRes >= 0 && rRes < size(&st.tys) && (*(&get(st.tys, rRes))).kind = TyKind::Proj && isHiddenAsyncAssocName(&(*(&get(st.tys, rRes))).name);
     loanHandle = !isRefResult && (isLoanCarryingHandleTy(&st, rty) || isHiddenAsyncProj);
     from = [];
     if !isRefResult && !loanHandle {
@@ -2156,8 +2163,8 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
                     pt = get(ptys, at);
                     pk = kindOf(st, pt);
                     pRes = resolve(&st, pt);
-                    ptHiddenAsyncProj = pRes >= 0 && pRes < size(&st.tys) && (*(&get(st.tys, pRes))).kind = 18 && isHiddenAsyncAssocName(&(*(&get(st.tys, pRes))).name);
-                    if pk = 10 || pk = 11 || pk = 12 || isLoanCarryingHandleTy(&st, pt) || ptHiddenAsyncProj {
+                    ptHiddenAsyncProj = pRes >= 0 && pRes < size(&st.tys) && (*(&get(st.tys, pRes))).kind = TyKind::Proj && isHiddenAsyncAssocName(&(*(&get(st.tys, pRes))).name);
+                    if pk = TyKind::Ref || pk = TyKind::MutRef || pk = TyKind::Param || isLoanCarryingHandleTy(&st, pt) || ptHiddenAsyncProj {
                         ok = true;
                     } else {
                         st = mayHoldRef(st, pt);
@@ -2177,7 +2184,7 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
                 if at >= 0 && at < size(ptys) {
                     pt = get(ptys, at);
                     pk = kindOf(st, pt);
-                    if (pk = 10 && !isStaticRefTy(&st, pt)) || pk = 11 { ok = true; }
+                    if (pk = TyKind::Ref && !isStaticRefTy(&st, pt)) || pk = TyKind::MutRef { ok = true; }
                     else { st = holdsRef(st, pt); if st.status != 0 { return st; }; ok = st.ok; };
                 };
                 if !ok { return typeError(st, catSStr(catStrings(catSStr(clone(name), " is written from "), clone(p)), ", which is not a reference parameter of it")); };
@@ -2189,7 +2196,7 @@ fn refResultFrom(st: St, name: &String, params: &List<String>, ptys: &List<Int>,
             while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
                 pt = get(ptys, i);
                 pk = kindOf(st, pt);
-                isRefParam = (pk = 10 && !isStaticRefTy(&st, pt)) || pk = 11;
+                isRefParam = (pk = TyKind::Ref && !isStaticRefTy(&st, pt)) || pk = TyKind::MutRef;
                 if !isRefParam { st = holdsRef(st, pt); if st.status != 0 { return st; }; isRefParam = st.ok; };
                 if isRefParam { refParams.push(clone(get(params, i))); };
                 i = i + 1;
@@ -2212,7 +2219,7 @@ fn checkWriteTargets(st: St, name: &String, params: &List<String>, ptys: &List<I
         dot = indexOfByte(w, 46);
         if dot >= 0 && dot < size(w.bytes) { root = w.slice(0, dot); field = w.slice(dot + 1, size(w.bytes)); };
         at = indexIn(params, &root);
-        if at < 0 || at >= size(ptys) || kindOf(st, get(ptys, at)) != 11 {
+        if at < 0 || at >= size(ptys) || kindOf(st, get(ptys, at)) != TyKind::MutRef {
             return typeError(st, catSStr(catStrings(catSStr(catStrS("writes(", clone(w)), ") in "), clone(name)), " does not name an update parameter (&mut T) of the function"));
         };
         if dot >= 0 {
@@ -2227,7 +2234,7 @@ fn bindOldParams(st: St, params: &List<String>, ptys: &List<Int>) -> St ~ {
     oldMap = HashMap::new();
     i = 0;
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
-        if kindOf(st, get(ptys, i)) = 11 {
+        if kindOf(st, get(ptys, i)) = TyKind::MutRef {
             oldMap.insert(clone(get(params, i)), unrefOf(st, get(ptys, i)));
         };
         i = i + 1;
@@ -2292,7 +2299,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     from = clone(st.names);
     rk = kindOf(st, rty);
     for p in &ptys { st = checkType(st, p); };
-    if rk = 10 { st = checkType(st, argAt(st, rty, 0)); } else { st = checkType(st, rty); };
+    if rk = TyKind::Ref { st = checkType(st, argAt(st, rty, 0)); } else { st = checkType(st, rty); };
     if st.status != 0 { return st; };
     if size(params) != size(ptys) {
         return typeError(st, catStrings(catSStr(catStrings(catSStr(catStrS("function ", clone(name)), " has "), intText(size(params))), " parameters but "), catSStr(intText(size(ptys)), " types")));
@@ -2302,8 +2309,8 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     i = 0;
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
         pk = kindOf(st, get(ptys, i));
-        if pk = 10 { readOnly.push(clone(get(params, i))); };
-        if pk = 11 { mutParams.push(clone(get(params, i))); };
+        if pk = TyKind::Ref { readOnly.push(clone(get(params, i))); };
+        if pk = TyKind::MutRef { mutParams.push(clone(get(params, i))); };
         i = i + 1;
     };
     // (the pack of a variadic function is its last parameter whose type is a pack of types: a function nested in its body has
@@ -2323,8 +2330,8 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
         px = tyAt(st, get(ptys, i));
         lent = false;
-        if px.kind = 10 { px = tyAt(st, nth(&px.args, 0)); lent = true; };
-        if px.kind = 12 && isPackTypeName(&px.name) { packName = clone(get(params, i)); packType = clone(px.name); packLent = lent; };
+        if px.kind = TyKind::Ref { px = tyAt(st, nth(&px.args, 0)); lent = true; };
+        if px.kind = TyKind::Param && isPackTypeName(&px.name) { packName = clone(get(params, i)); packType = clone(px.name); packLent = lent; };
         i = i + 1;
     };
     packResults = [];
@@ -2351,7 +2358,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
             param = get(params, i);
             root = clone(param);
             k = kindOf(st, ty);
-            if k != 10 && k != 11 { root = parameterContents(&param); };
+            if k != TyKind::Ref && k != TyKind::MutRef { root = parameterContents(&param); };
             st = putOrigins(st, &param, [root]);
         };
         i = i + 1;
@@ -2402,7 +2409,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
         pi = 0;
         while pi < size(ptys) [{ affirm pi >= 0; }] shrinks size(ptys) - pi {
             pTy = get(&ptys, pi);
-            if kindOf(&st, pTy) = 11 && !isGhostTy(&st, argAt(&st, pTy, 0)) {
+            if kindOf(&st, pTy) = TyKind::MutRef && !isGhostTy(&st, argAt(&st, pTy, 0)) {
                 return typeError(st, catSStr(catStrS("ghost function ", clone(name)), " cannot take a mutable reference to a runtime value"));
             };
             pi = pi + 1;
@@ -2490,10 +2497,10 @@ fn resolveTermination(st: St, t: Int) -> St ~ {
     st = zonk(st, head(&v0.types));
     ty = st.ty;
     k = kindOf(st, ty);
-    if k = 0 {
+    if k = TyKind::Int {
         dEm9 = emitIn(&mut st, AstNode::Termination { value: AstTermination::Counting { e: v0.node } });
     } else {
-        if k = 4 || k = 5 {
+        if k = TyKind::Named || k = TyKind::Variant {
             dEm9 = emitIn(&mut st, AstNode::Termination { value: AstTermination::Parts { e: v0.node } });
         } else {
             return typeError(st, catStrS("shrinks needs an Int, an enum or a struct, got ", render(st, ty)));
@@ -2543,7 +2550,7 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             if st.status != 0 { return st; };
             checked = st.nid;
             t = st.ty;
-            st = simpleTy(st, 2);
+            st = simpleTy(st, TyKind::Bool);
             st = expect(st, String::fromStr("affirmed proof"), st.ty, t);
             dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: checked } });
             return st;
@@ -2553,7 +2560,7 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             if st.status != 0 { return st; };
             checked = st.nid;
             t = st.ty;
-            st = simpleTy(st, 2);
+            st = simpleTy(st, TyKind::Bool);
             st = expect(st, String::fromStr("assumed proof"), st.ty, t);
             dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::Assume { p: checked } });
             return st;
@@ -2700,30 +2707,30 @@ fn selfExpands(st: &St, name: &String, t: Int) -> Bool ~ {
     x = tyAt(st, t);
     // (a list and a Box are looked into before their names are, as Haskell's TList and TBox patterns are)
     if isListTy(st, t) || isBoxTy(st, t) { return selfExpands(st, name, nth(&x.args, 0)); };
-    if x.kind = 4 {
+    if x.kind = TyKind::Named {
         if x.name = clone(name) {
             for a in x.args {
-                if !isSize(st, a) && !isRegion(st, a) && kindOf(st, a) != 12 && mentionsParameter(st, a) { return true; };
+                if !isSize(st, a) && !isRegion(st, a) && kindOf(st, a) != TyKind::Param && mentionsParameter(st, a) { return true; };
             };
         };
         for a in x.args { if !isSize(st, a) && !isRegion(st, a) && selfExpands(st, name, a) { return true; }; };
         return false;
     };
-    if x.kind = 6 || (x.kind >= 7 && x.kind <= 10) { return selfExpands(st, name, nth(&x.args, 0)); };
-    if x.kind = 14 || x.kind = 17 { for a in x.args { if selfExpands(st, name, a) { return true; }; }; };
+    if x.kind = TyKind::Array || x.kind = TyKind::Addr || x.kind = TyKind::Block || x.kind = TyKind::Uninit || x.kind = TyKind::Ref { return selfExpands(st, name, nth(&x.args, 0)); };
+    if x.kind = TyKind::Fn || x.kind = TyKind::Tuple { for a in x.args { if selfExpands(st, name, a) { return true; }; }; };
     return false;
 };
 fn mentionsParameter(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, t);
-    if x.kind = 12 || x.kind = 42 { return true; };
-    if x.kind = 6 { return mentionsParameter(st, nth(&x.args, 0)) || kindOf(st, nth(&x.args, 1)) = 22; };
-    if x.kind = 4 {
+    if x.kind = TyKind::Param || x.kind = TyKind::LifetimeParam { return true; };
+    if x.kind = TyKind::Array { return mentionsParameter(st, nth(&x.args, 0)) || kindOf(st, nth(&x.args, 1)) = TyKind::SizeParam; };
+    if x.kind = TyKind::Named {
         for a in x.args {
-            if isSize(st, a) { if kindOf(st, a) = 22 { return true; }; } else { if mentionsParameter(st, a) { return true; }; };
+            if isSize(st, a) { if kindOf(st, a) = TyKind::SizeParam { return true; }; } else { if mentionsParameter(st, a) { return true; }; };
         };
         return false;
     };
-    if x.kind = 14 || x.kind = 17 || (x.kind >= 7 && x.kind <= 11) { for a in x.args { if mentionsParameter(st, a) { return true; }; }; };
+    if x.kind = TyKind::Fn || x.kind = TyKind::Tuple || x.kind = TyKind::Addr || x.kind = TyKind::Block || x.kind = TyKind::Uninit || x.kind = TyKind::Ref || x.kind = TyKind::MutRef { for a in x.args { if mentionsParameter(st, a) { return true; }; }; };
     return false;
 };
 fn indexOfByte(text: &String, b: Int) -> Int ~ {
@@ -2766,7 +2773,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             reference = typedChild(st, &lhsT, refExpr);
             if reference.node < 0 || size(reference.types) = 0 { return typeError(st, String::fromStr("an assignment reference has no recorded expression type")); };
             st = zonk(st, teHead(&reference));
-            mutable = kindOf(st, st.ty) = 11;
+            mutable = kindOf(st, st.ty) = TyKind::MutRef;
         };
         if !mutable { return fail(st, String::fromStr("Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut")); };
         places = expressionPlaces(st, refExpr);
@@ -2796,12 +2803,12 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
             return typeError(st, catSStr(clone(root), " is a size parameter of the function and cannot be mutated"));
         };
         existing = scopeLookup(st, &root);
-        rootKind = 0 - 1;
+        rootKind = TyKind::Invalid;
         if existing >= 0 {
             st = zonk(st, existing);
             existing = st.ty;
             rootKind = kindOf(st, existing);
-            if rootKind = 10 {
+            if rootKind = TyKind::Ref {
                 return fail(st, String::fromStr("Type error: assignment is through a read reference (&T), which does not allow updating what it is to: borrow the place with &mut"));
             };
             for locReg in &st.activeLocals {
@@ -2814,7 +2821,7 @@ fn checkAssignDeref(st: St, lhs: Int, value: Int) -> St ~ {
                 };
             };
         };
-        if rootKind = 11 {
+        if rootKind = TyKind::MutRef {
             resolved = resolveRefPlaces(&st, clone(root), clone(place.steps));
             for rp in &resolved {
                 if size(st.writes) > 0 && indexIn(&st.mutParams, &rp.root) >= 0 && !withinWrites(&st.writes, rp) {
@@ -2848,7 +2855,7 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     st = inferExpr(st, lo);
     if st.status != 0 { return st; };
     loTE = clone(st.te);
-    st = simpleTy(st, 0);
+    st = simpleTy(st, TyKind::Int);
     intTy = st.ty;
     st = expect(st, String::fromStr("the start of a for loop over a pack"), intTy, head(&loTE.types));
     st = inferExpr(st, hi);
@@ -2920,7 +2927,7 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
 // of the pack in its body)
 fn heldElement(st: &St, t: Int, from: Int) -> Bool ~ {
     x = tyAt(st, resolve(st, t));
-    if x.kind = 12 {
+    if x.kind = TyKind::Param {
         xn = x.name.asStr();
         ptv = st.packType.asStr();
         ptLen = ptv.bytes.len;
@@ -2944,14 +2951,14 @@ fn heldElement(st: &St, t: Int, from: Int) -> Bool ~ {
 fn isGhostTyAt(st: &St, t: Int, depth: Int) -> Bool ~ {
     if depth > 16 || t < 0 { return false; };
     x = tyAt(st, resolve(st, t));
-    if x.kind = 8 { return true; };
-    if x.kind = 10 || x.kind = 11 { return isGhostTyAt(st, nth(&x.args, 0), depth + 1); };
-    if x.kind = 17 {
+    if x.kind = TyKind::Block { return true; };
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef { return isGhostTyAt(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = TyKind::Tuple {
         if size(&x.args) = 0 { return false; };
         for a in &x.args { if !isGhostTyAt(st, a, depth + 1) { return false; }; };
         return true;
     };
-    if x.kind = 4 {
+    if x.kind = TyKind::Named {
         if HashSet::contains(&st.ghostTypes, &x.name) { return true; };
         tIdx = st.types.lookupIndex(&x.name);
         if tIdx >= 0 {
@@ -2973,7 +2980,7 @@ fn isGhostTyAt(st: &St, t: Int, depth: Int) -> Bool ~ {
         };
         return false;
     };
-    if x.kind = 5 {
+    if x.kind = TyKind::Variant {
         cIdx = st.ctors.lookupIndex(&x.name);
         if cIdx >= 0 {
             ciRef = st.ctors.valueRefAt(cIdx);
@@ -3137,7 +3144,7 @@ fn checkGhostStmts(st: &St, inGhostFn: Bool, returnsGhost: Bool, stmts: &List<In
 };
 fn staticDerefTarget(st: &St, t: Int) -> Int ~ {
     x = tyAt(st, t);
-    if x.kind != 4 { return 0 - 1; };
+    if x.kind != TyKind::Named { return 0 - 1; };
     derefProto = protocolName(st, "Deref");
     if size(&derefProto.bytes) = 0 { return 0 - 1; };
     specs = implSpecsOf(st, &derefProto, &x.name);
@@ -3149,13 +3156,13 @@ fn staticDerefTarget(st: &St, t: Int) -> Int ~ {
             if size(&(*ia).args) = 1 {
                 target = get(&(*ia).args, 0);
                 tx = tyAt(st, resolve(st, target));
-                if tx.kind = 12 {
+                if tx.kind = TyKind::Param {
                     selfX = tyAt(st, resolve(st, (*ia).ty));
-                    if selfX.kind = 4 {
+                    if selfX.kind = TyKind::Named {
                         ai = 0;
                         while ai < size(&selfX.args) && ai < size(&x.args) [{ affirm ai >= 0; }] ~ {
                             pa = tyAt(st, resolve(st, get(&selfX.args, ai)));
-                            if pa.kind = 12 && pa.name = tx.name { return get(&x.args, ai); };
+                            if pa.kind = TyKind::Param && pa.name = tx.name { return get(&x.args, ai); };
                             ai = ai + 1;
                         };
                     };
@@ -3172,8 +3179,8 @@ fn fieldTypeInStaticTy(st: &St, ty0: Int, fieldName: &String) -> Int ~ {
     if ty0 < 0 { return 0 - 1; };
     t = resolve(st, ty0);
     x = tyAt(st, t);
-    if x.kind = 10 || x.kind = 11 { return fieldTypeInStaticTy(st, nth(&x.args, 0), fieldName); };
-    if x.kind = 4 {
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef { return fieldTypeInStaticTy(st, nth(&x.args, 0), fieldName); };
+    if x.kind = TyKind::Named {
         nm = instanceName(st, t);
         tIdx = st.types.lookupIndex(&nm);
         if tIdx < 0 { tIdx = st.types.lookupIndex(&x.name); };
@@ -3196,7 +3203,7 @@ fn fieldTypeInStaticTy(st: &St, ty0: Int, fieldName: &String) -> Int ~ {
         };
         dt = staticDerefTarget(st, t);
         if dt >= 0 && dt != t { return fieldTypeInStaticTy(st, dt, fieldName); };
-    } else if x.kind = 5 {
+    } else if x.kind = TyKind::Variant {
         cIdx = st.ctors.lookupIndex(&x.name);
         if cIdx >= 0 {
             ci = st.ctors.valueRefAt(cIdx);
@@ -3224,7 +3231,7 @@ fn ghostExprStaticTy(st: &St, e: Int) -> Int ~ {
         steps = 0;
         while steps < 16 [{ affirm steps >= 0; }] ~ {
             steps = steps + 1;
-            if x.kind = 10 || x.kind = 11 {
+            if x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
                 t = resolve(st, nth(&x.args, 0));
                 x = tyAt(st, t);
             } else {
@@ -3232,7 +3239,7 @@ fn ghostExprStaticTy(st: &St, e: Int) -> Int ~ {
                 if dt >= 0 && dt != t { t = resolve(st, dt); x = tyAt(st, t); } else { steps = 16; };
             };
         };
-        if x.kind = 17 && ti.index >= 0 && ti.index < size(&x.args) { return get(&x.args, ti.index); };
+        if x.kind = TyKind::Tuple && ti.index >= 0 && ti.index < size(&x.args) { return get(&x.args, ti.index); };
         return 0 - 1;
     };
     if ex is AstExpression::F {
@@ -3257,7 +3264,7 @@ fn ghostExprStaticTy(st: &St, e: Int) -> Int ~ {
                             if rt >= 0 {
                                 t = resolve(st, rt);
                                 x = tyAt(st, t);
-                                if x.kind = 10 || x.kind = 11 { return nth(&x.args, 0); };
+                                if x.kind = TyKind::Ref || x.kind = TyKind::MutRef { return nth(&x.args, 0); };
                                 return t;
                             };
                         };
@@ -3505,8 +3512,8 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: 
             p5i3 = st.fns.lookupIndex(&fname);
             if p5i3 >= 0 {
                 ft = tyAt(st, resolve(st, clone(*st.fns.valueRefAt(p5i3))));
-                if ft.kind = 13 && size(&ft.args) >= 1 { ft = tyAt(st, resolve(st, get(&ft.args, 0))); };
-                if ft.kind = 14 && size(&ft.args) >= 1 {
+                if ft.kind = TyKind::Forall && size(&ft.args) >= 1 { ft = tyAt(st, resolve(st, get(&ft.args, 0))); };
+                if ft.kind = TyKind::Fn && size(&ft.args) >= 1 {
                     retTy = get(&ft.args, size(&ft.args) - 1);
                     if !inGhostFn {
                         pi = 0;
