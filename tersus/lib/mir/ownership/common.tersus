@@ -38,7 +38,7 @@ impl Clone for UseSite { };
 struct Alias { pub local: Int, pub block: Int, pub source: Int };
 impl Clone for Alias { };
 fn noOwnershipAliases() -> List<Alias> { return []; };
-struct Rewrite { pub next: Int, pub locals: List<LocalDecl>, pub aliases: List<Int>, pub sources: List<Alias> };
+struct Rewrite { pub next: Int, pub locals: List<LocalDecl>, pub aliases: List<Int>, pub sources: List<Alias>, pub errors: List<String> };
 impl Clone for Rewrite { };
 struct LocalKinds { pub references: List<Int>, pub owners: List<Int> };
 impl Clone for LocalKinds { };
@@ -59,6 +59,8 @@ struct OwnIndex {
     pub typeNeedsDrop: List<Bool>,
     pub dropFnElided: List<Bool>,
     pub typeHasRef: List<Bool>,
+    pub typeHasMutRef: List<Bool>,
+    pub fieldHoldsRef: List<Bool>,
 };
 struct LocalInfo {
     pub span: Int,
@@ -67,6 +69,7 @@ struct LocalInfo {
     pub isMutRef: List<Bool>,
     pub needsDrop: List<Bool>,
     pub isRefType: List<Bool>,
+    pub mayHoldMutRef: List<Bool>,
     pub holdsOwnDrop: List<Bool>,
     pub isBorrowed: List<Bool>,
     pub isMutBorrowed: List<Bool>,
@@ -761,6 +764,76 @@ fn declHasRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bo
 fn needsDropFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
     return typeNeedsDropWithFlags(p, &ix.ctorOwner, &ix.typeNeedsDrop, t);
 };
+fn typeHasMutRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, t: &Type) -> Bool ~ {
+    if t is Type::TMutRef || t is Type::TParam || t is Type::TVar { return true; };
+    if t is Type::TBoxedClosure { return true; };
+    if t is Type::TArray { return typeHasMutRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TAddr { return typeHasMutRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TAddr).inner)); };
+    if t is Type::TUninit { return typeHasMutRefStep(p, ctorOwner, flags, Box::unbox((t as Type::TUninit).inner)); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if typeHasMutRefStep(p, ctorOwner, flags, e) { return true; }; };
+        return false;
+    };
+    if t is Type::TNamed {
+        n = t as Type::TNamed;
+        at = declIndex(p, namedTypeName(&n.base, &n.args));
+        if at < 0 { return true; };
+        if at < size(flags) { return get(flags, at); };
+        return false;
+    };
+    if t is Type::TVariant {
+        at = HashMap::lookup(ctorOwner, (t as Type::TVariant).name, 0 - 1);
+        if at < 0 { return true; };
+        if at < size(flags) { return get(flags, at); };
+        return false;
+    };
+    return false;
+};
+fn declHasMutRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, d: &TypeDecl) -> Bool ~ {
+    if d is TypeDecl::DStruct {
+        for f in (d as TypeDecl::DStruct).fields { if typeHasMutRefStep(p, ctorOwner, flags, &f.ty) { return true; }; };
+        return false;
+    };
+    for v in (d as TypeDecl::DEnum).variants {
+        for f in &v.fields { if typeHasMutRefStep(p, ctorOwner, flags, &f.ty) { return true; }; };
+    };
+    return false;
+};
+fn mayHoldMutRefFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
+    return typeHasMutRefStep(p, &ix.ctorOwner, &ix.typeHasMutRef, t);
+};
+fn fieldMayHoldRef(ix: &OwnIndex, ctor: &String, field: &String) -> Bool ~ {
+    idx = fieldNameId(&ix.names, ctor, field);
+    if idx <= 0 || idx >= size(&ix.fieldHoldsRef) { return true; };
+    return get(&ix.fieldHoldsRef, idx);
+};
+fn buildFieldHoldsRef(p: &Program, ctorOwner: &HashMap<String, Int>, typeHasRef: &List<Bool>, names: &List<FieldName>) -> List<Bool> ~ {
+    out = [true];
+    for nm in names {
+        holds = true;
+        at = HashMap::lookup(ctorOwner, &nm.ctor, 0 - 1);
+        if at >= 0 && at < size(&p.types) {
+            d = get(&p.types, at);
+            if d is TypeDecl::DStruct {
+                s = d as TypeDecl::DStruct;
+                for f in &s.fields {
+                    if f.name = nm.field { holds = typeHasRefStep(p, ctorOwner, typeHasRef, &f.ty); };
+                };
+            } else {
+                e = d as TypeDecl::DEnum;
+                for v in &e.variants {
+                    if v.name = nm.ctor {
+                        for f in &v.fields {
+                            if f.name = nm.field { holds = typeHasRefStep(p, ctorOwner, typeHasRef, &f.ty); };
+                        };
+                    };
+                };
+            };
+        };
+        out.push(holds);
+    };
+    return out;
+};
 fn referenceTypeFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
     return typeHasRefStep(p, &ix.ctorOwner, &ix.typeHasRef, t);
 };
@@ -853,11 +926,26 @@ fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
             };
         };
     };
+    typeHasMutRef = makeBools(nt, false);
+    changed = true;
+    while changed [{ affirm size(typeHasMutRef) = nt; }] ~ {
+        changed = false;
+        for i in 0..nt [{ affirm size(typeHasMutRef) = nt; }] {
+            if !get(&typeHasMutRef, i) {
+                if declHasMutRefStep(p, &ctorOwner, &typeHasMutRef, get(&p.types, i)) {
+                    typeHasMutRef.set(i, true);
+                    changed = true;
+                };
+            };
+        };
+    };
     holders = dropHoldersIndexed(p, &fnIdx);
     holderSet = HashSet::new();
     for h in &holders { holderSet.insert(clone(h)); };
+    names = fieldNames(p);
+    fieldHoldsRef = buildFieldHoldsRef(p, &ctorOwner, &typeHasRef, &names);
     return OwnIndex {
-        names: fieldNames(p),
+        names: names,
         holders: holders,
         holderSet: holderSet,
         fnIdx: fnIdx,
@@ -865,6 +953,8 @@ fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
         typeNeedsDrop: typeNeedsDrop,
         dropFnElided: dropFnElided,
         typeHasRef: typeHasRef,
+        typeHasMutRef: typeHasMutRef,
+        fieldHoldsRef: fieldHoldsRef,
     };
 };
 fn setBoolAt(xs: List<Bool>, idx: Int, val: Bool) -> List<Bool> [{ }] [{ affirm size(return) = size(xs); }] {
@@ -882,6 +972,7 @@ fn buildLocalInfo(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, borrowed
     isMutRef = makeBools(span, false);
     nd = makeBools(span, false);
     rt = makeBools(span, false);
+    mrt = makeBools(span, false);
     hod = makeBools(span, false);
     bor = makeBools(span, false);
     mbor = makeBools(span, false);
@@ -894,6 +985,7 @@ fn buildLocalInfo(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, borrowed
             if d.ty is Type::TMutRef { isRef = setBoolAt(isRef, id, true); isMutRef = setBoolAt(isMutRef, id, true); };
             if needsDropFast(p, ix, &d.ty) { nd = setBoolAt(nd, id, true); };
             if referenceTypeFast(p, ix, &d.ty) { rt = setBoolAt(rt, id, true); };
+            if mayHoldMutRefFast(p, ix, &d.ty) { mrt = setBoolAt(mrt, id, true); };
             if holdsOwnDropFast(p, ix, &d.ty) { hod = setBoolAt(hod, id, true); };
         };
     };
@@ -906,6 +998,7 @@ fn buildLocalInfo(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, borrowed
         isMutRef: isMutRef,
         needsDrop: nd,
         isRefType: rt,
+        mayHoldMutRef: mrt,
         holdsOwnDrop: hod,
         isBorrowed: bor,
         isMutBorrowed: mbor,

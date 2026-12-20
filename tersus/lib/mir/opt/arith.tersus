@@ -438,6 +438,92 @@ impl Clone for FnRangeSummary { };
 
 struct FlowOut { pub envs: List<BlockEnv>, pub visited: List<Bool>, pub retRange: Range, pub hasRet: Bool };
 impl Clone for FlowOut { };
+struct BlockStmtRangeOut {
+    pub cur: BlockEnv,
+    pub cmpLocal: Int,
+    pub cmpOp: MirBinOp,
+    pub cmpA: Operand,
+    pub cmpB: Operand,
+    pub addDest: Int,
+    pub addBase: Int,
+    pub addK: Int
+};
+impl Clone for BlockStmtRangeOut { };
+
+fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut: BlockStmtRangeOut) -> BlockStmtRangeOut [{ affirm nInt >= 0; }] [{ }] ~ {
+    cur = stOut.cur;
+    cmpLocal = stOut.cmpLocal;
+    cmpOp = stOut.cmpOp;
+    cmpA = stOut.cmpA;
+    cmpB = stOut.cmpB;
+    addDest = stOut.addDest;
+    addBase = stOut.addBase;
+    addK = stOut.addK;
+    if st is Statement::Assign {
+        sa = st as Statement::Assign;
+        slot = intAtDef(&ii.map, sa.local, 0 - 1);
+        if slot >= 0 {
+            r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa.rv);
+            cur = setSlotRange(cur, slot, r);
+            if sa.rv is Rvalue::BinaryOp {
+                bo1 = sa.rv as Rvalue::BinaryOp;
+                if (bo1.op is MirBinOp::Add || bo1.op is MirBinOp::AddNsw) && bo1.b is Operand::Const {
+                    c1 = (bo1.b as Operand::Const).value;
+                    if c1 is Constant::CInt && (c1 as Constant::CInt).n > 0 {
+                        addDest = sa.local;
+                        addBase = opLocalId(&bo1.a);
+                        addK = (c1 as Constant::CInt).n;
+                    };
+                };
+            };
+        } else if sa.rv is Rvalue::BinaryOp {
+            bo2 = sa.rv as Rvalue::BinaryOp;
+            if isCmpBinOp(bo2.op) && isIntOperandIdx(&ii.map, &bo2.a) && isIntOperandIdx(&ii.map, &bo2.b) {
+                cmpLocal = sa.local;
+                cmpOp = bo2.op;
+                cmpA = clone(bo2.a);
+                cmpB = clone(bo2.b);
+            };
+        };
+        if swapRefRoot(st) >= 0 {
+            cur = topEnv(nInt);
+            cmpLocal = 0 - 1;
+            addDest = 0 - 1;
+            addBase = 0 - 1;
+            addK = 0;
+        };
+    } else if st is Statement::Peek {
+        sp = st as Statement::Peek;
+        slot = intAtDef(&ii.map, sp.local, 0 - 1);
+        if slot >= 0 {
+            r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
+            cur = setSlotRange(cur, slot, r);
+        };
+    } else if st is Statement::AssignRef {
+        ar = st as Statement::AssignRef;
+        slot = intAtDef(&ii.map, ar.local, 0 - 1);
+        if slot >= 0 { cur = setSlotRange(cur, slot, topRange()); };
+    };
+    return BlockStmtRangeOut { cur: cur, cmpLocal: cmpLocal, cmpOp: cmpOp, cmpA: cmpA, cmpB: cmpB, addDest: addDest, addBase: addBase, addK: addK };
+};
+
+fn evalBlockStmtsRange(p: &Program, ii: &IntIndex, nInt: Int, blk: &MirBlock, cur0: BlockEnv) -> BlockStmtRangeOut [{ affirm nInt >= 0; }] [{ }] ~ {
+    acc = BlockStmtRangeOut {
+        cur: cur0,
+        cmpLocal: 0 - 1,
+        cmpOp: MirBinOp::Add,
+        cmpA: Operand::Const { value: Constant::CInt { n: 0 } },
+        cmpB: Operand::Const { value: Constant::CInt { n: 0 } },
+        addDest: 0 - 1,
+        addBase: 0 - 1,
+        addK: 0
+    };
+    for i in 0..size(&blk.stmts) {
+        acc = evalOneStmtRange(p, ii, nInt, get(&blk.stmts, i), acc);
+    };
+    return acc;
+};
+
 fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<Int>, sum: &FnRangeSummary, useParamSeed: Bool) -> FlowOut ~ {
     nb = size(f.blocks);
     nInt = ii.count;
@@ -490,62 +576,16 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
             visits = safeSetInt(visits, bi, vCount);
 
             cur = clone(get(&envs, bi));
-            cmpLocal = 0 - 1;
-            cmpOp = MirBinOp::Add;
-            cmpA = Operand::Const { value: Constant::CInt { n: 0 } };
-            cmpB = Operand::Const { value: Constant::CInt { n: 0 } };
-            addDest = 0 - 1;
-            addBase = 0 - 1;
-            addK = 0;
-
             blk = &get(f.blocks, bi);
-            for st in &(*blk).stmts {
-                if st is Statement::Assign {
-                    sa = st as Statement::Assign;
-                    slot = intAtDef(&ii.map, sa.local, 0 - 1);
-                    if slot >= 0 {
-                        r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa.rv);
-                        cur = setSlotRange(cur, slot, r);
-                        if sa.rv is Rvalue::BinaryOp {
-                            bo = sa.rv as Rvalue::BinaryOp;
-                            if (bo.op is MirBinOp::Add || bo.op is MirBinOp::AddNsw) && bo.b is Operand::Const {
-                                c = (bo.b as Operand::Const).value;
-                                if c is Constant::CInt && (c as Constant::CInt).n > 0 {
-                                    addDest = sa.local;
-                                    addBase = opLocalId(&bo.a);
-                                    addK = (c as Constant::CInt).n;
-                                };
-                            };
-                        };
-                    } else if sa.rv is Rvalue::BinaryOp {
-                        bo = sa.rv as Rvalue::BinaryOp;
-                        if isCmpBinOp(bo.op) && isIntOperandIdx(&ii.map, &bo.a) && isIntOperandIdx(&ii.map, &bo.b) {
-                            cmpLocal = sa.local;
-                            cmpOp = bo.op;
-                            cmpA = clone(bo.a);
-                            cmpB = clone(bo.b);
-                        };
-                    };
-                    if swapRefRoot(st) >= 0 {
-                        cur = topEnv(nInt);
-                        cmpLocal = 0 - 1;
-                        addDest = 0 - 1;
-                        addBase = 0 - 1;
-                        addK = 0;
-                    };
-                } else if st is Statement::Peek {
-                    sp = st as Statement::Peek;
-                    slot = intAtDef(&ii.map, sp.local, 0 - 1);
-                    if slot >= 0 {
-                        r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
-                        cur = setSlotRange(cur, slot, r);
-                    };
-                } else if st is Statement::AssignRef {
-                    ar = st as Statement::AssignRef;
-                    slot = intAtDef(&ii.map, ar.local, 0 - 1);
-                    if slot >= 0 { cur = setSlotRange(cur, slot, topRange()); };
-                };
-            };
+            bsr = evalBlockStmtsRange(p, ii, nInt, *blk, cur);
+            cur = bsr.cur;
+            cmpLocal = bsr.cmpLocal;
+            cmpOp = bsr.cmpOp;
+            cmpA = bsr.cmpA;
+            cmpB = bsr.cmpB;
+            addDest = bsr.addDest;
+            addBase = bsr.addBase;
+            addK = bsr.addK;
 
             if (*blk).term is Terminator::Goto {
                 ti = intAtDef(&bpos, ((*blk).term as Terminator::Goto).block, 0 - 1);
@@ -631,19 +671,19 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                 blk = &get(f.blocks, bi);
                 if (*blk).term is Terminator::Return {
                     cur = clone(get(&envs, bi));
-                    for st in &(*blk).stmts {
-                        if st is Statement::Assign {
-                            sa = st as Statement::Assign;
-                            slot = intAtDef(&ii.map, sa.local, 0 - 1);
+                    for st2 in &(*blk).stmts {
+                        if st2 is Statement::Assign {
+                            sa2 = st2 as Statement::Assign;
+                            slot = intAtDef(&ii.map, sa2.local, 0 - 1);
                             if slot >= 0 {
-                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa.rv);
+                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa2.rv);
                                 cur = setSlotRange(cur, slot, r);
                             };
-                        } else if st is Statement::Peek {
-                            sp = st as Statement::Peek;
-                            slot = intAtDef(&ii.map, sp.local, 0 - 1);
+                        } else if st2 is Statement::Peek {
+                            sp2 = st2 as Statement::Peek;
+                            slot = intAtDef(&ii.map, sp2.local, 0 - 1);
                             if slot >= 0 {
-                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
+                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp2.rv);
                                 cur = setSlotRange(cur, slot, r);
                             };
                         };
