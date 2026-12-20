@@ -7,15 +7,16 @@ import std::sync::channel { MpmcChannel, RecvResult };
 import std::sync::locks { OnceCell };
 import std::process { id };
 import std::os::linux { Memfd, SealedMemfd };
-import compiler::bootstrap::abi { checkedFlagOverrideIr, combineUnifiedSeed, hostedEntryShimIr };
+import compiler::bootstrap::abi { combineUnifiedSeed };
+import compiler::bootstrap::toolchain { profileBuildEnabled };
 import compiler::elf { AuditResult, auditElfPath, auditElfSealedMemfd };
 import compiler::os {
-    ExecOut, MaybeString, ReadBytes, dirName, ensureDir, ensureDirAsync,
+    ExecOut, MaybeString, ReadBytes, dirName, ensureDir,
     execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured,
-    getEnv, getEnvStr, getExePath, isFile, isFileAsync, joinPath, joinPathStr, monotonicMs,
-    readFileAll, readFileAllAsync, renamePath,
+    isFile, joinPath, joinPathStr, monotonicMs,
+    readFileAll, renamePath,
     sha256String,
-    trimAsciiStr, unlinkPath,
+    unlinkPath,
     writeFileAtomic, writeFileMode
 };
 
@@ -53,14 +54,6 @@ struct StatusOut { pub ok: Bool, pub error: String, pub value: String };
 impl Clone for StatusOut { };
 fn statusOk(val: String) -> StatusOut ~ { return StatusOut { ok: true, error: String::new(), value: val }; };
 fn statusErr(msg: String) -> StatusOut ~ { return StatusOut { ok: false, error: msg, value: String::new() }; };
-fn toolchainErr(msg: String) -> Toolchain ~ {
-    return Toolchain {
-        ok: false, error: msg, repoDir: String::new(), stdRoot: String::new(), cacheDir: String::new(),
-        clangPath: String::new(), f0Path: String::new(), e0Path: String::new(), runtimeObj: String::new(), entryFastObj: String::new(),
-        entryCheckedObj: String::new(), hostedFastObj: String::new(), hostedCheckedObj: String::new(),
-        lldCached: OnceCell::new()
-    };
-};
 fn execErr(msg: String) -> ExecOut ~ {
     return ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: msg };
 };
@@ -68,29 +61,7 @@ fn execErr(msg: String) -> ExecOut ~ {
 fn runtimeImportSource() -> Str<'static> ~ {
     return "import std::sys::runtime;\n";
 };
-fn isValidSha256HexStr<'a>(hex: &Str<'a>) -> Bool ~ {
-    if hex.bytes.len < 64 { return false; };
-    for i in 0..64 {
-        b = toInt(hex.get(i));
-        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
-            return false;
-        };
-    };
-    return true;
-};
 
-async fn readPinDigest(pinPath: String) -> StatusOut ~ {
-    rd = await readFileAllAsync(clone(pinPath));
-    if !rd.ok { return statusErr("could not read pin file: ".concatString(&pinPath)); };
-    rv = rd.value.asStr();
-    trimmed = trimAsciiStr(&rv);
-    if trimmed.bytes.len < 64 { return statusErr("malformed pin file: ".concatString(&pinPath)); };
-    hex = trimmed.sub(0, 64);
-    if !isValidSha256HexStr(&hex) {
-        return statusErr("invalid hex digest in pin file: ".concatString(&pinPath));
-    };
-    return statusOk(hex.toString());
-};
 fn makeTag() -> String ~ {
     pid = id();
     ms = monotonicMs();
@@ -121,79 +92,7 @@ fn tmpSuffixed(base: &String, tag: &String) -> String ~ {
     d2 = out.pushStr(tag);
     return out;
 };
-fn cachedObjName<'a>(prefix: &Str<'a>, sha: &String, profBuild: Bool) -> String ~ {
-    ns = size(&sha.bytes);
-    kLen = if ns < 16 { ns } else { 16 };
-    key = sha.sub(0, kLen);
-    profSuffix = if profBuild { "-prof" } else { "" };
-    cap = prefix.bytes.len + key.bytes.len + profSuffix.bytes.len + 2;
-    if cap < 0 { cap = 0; };
-    out = String { bytes: List::withCapacity(cap) };
-    d0 = out.pushStrView(prefix);
-    d1 = out.pushStrView(&key);
-    d2 = out.pushStrView(&profSuffix);
-    d3 = out.pushStrView(".o");
-    return out;
-};
 
-// Reads seed bytes ONCE and verifies their SHA-256 against the pin. Zero network downloads.
-async fn loadVerifiedSeed(repoDir: String, name: String, envVar: String) -> StatusOut ~ {
-    bootDir = joinPathStr(&repoDir, "bootstrap");
-    pinFile = joinWrapStr("", &name, ".sha256");
-    pinPath = joinPath(&bootDir, &pinFile);
-    pin = await readPinDigest(pinPath);
-    if !pin.ok { return pin; };
-    expected = pin.value;
-
-    seedPath = String::new();
-    ev = getEnv(&envVar);
-    if ev.ok && size(&ev.value.bytes) > 0 {
-        seedPath = ev.value;
-    } else {
-        llFile = joinWrapStr("", &name, ".ll");
-        local = joinPath(&bootDir, &llFile);
-        if await isFileAsync(clone(local)) {
-            seedPath = local;
-        } else {
-            nn = size(&name.bytes);
-            ne = size(&envVar.bytes);
-            nl = size(&local.bytes);
-            eCap = if nn <= 1073741824 && ne <= 1073741824 && nl <= 1073741824 { 29 + nn + ne + nl } else { 0 };
-            if eCap < 0 { eCap = 0; };
-            errMsg = String { bytes: List::withCapacity(eCap) };
-            dE0 = errMsg.pushStrView("missing seed ");
-            dE1 = errMsg.pushStr(&name);
-            dE2 = errMsg.pushStrView(": set ");
-            dE3 = errMsg.pushStr(&envVar);
-            dE4 = errMsg.pushStrView(" or place ");
-            dE5 = errMsg.pushStr(&local);
-            return statusErr(errMsg);
-        };
-    };
-    rd = await readFileAllAsync(clone(seedPath));
-    if !rd.ok { return statusErr("could not read seed file: ".concatString(&seedPath)); };
-    actual = sha256String(&rd.value);
-    if actual != expected {
-        nn = size(&name.bytes);
-        nx = size(&expected.bytes);
-        na = size(&actual.bytes);
-        eCap = if nn <= 1073741824 && nx <= 1073741824 && na <= 1073741824 { 40 + nn + nx + na } else { 0 };
-        if eCap < 0 { eCap = 0; };
-        errMsg = String { bytes: List::withCapacity(eCap) };
-        dE0 = errMsg.pushStrView("seed SHA-256 mismatch for ");
-        dE1 = errMsg.pushStr(&name);
-        dE2 = errMsg.pushStrView(": expected ");
-        dE3 = errMsg.pushStr(&expected);
-        dE4 = errMsg.pushStrView(", got ");
-        dE5 = errMsg.pushStr(&actual);
-        return statusErr(errMsg);
-    };
-    return statusOk(rd.value);
-};
-fn profileBuildEnabled() -> Bool ~ {
-    ev = getEnvStr("TERSUS_PROFILE_BUILD");
-    return ev.ok && (ev.value.eqStr("1") || ev.value.eqStr("true"));
-};
 fn injectFramePointerAll(ir: &String) -> String ~ {
     n = size(&ir.bytes);
     cap = if n <= 9223372036854774783 { n + 1024 } else { n };
@@ -844,83 +743,4 @@ fn combineUnifiedSeedFiles(cPath: String, fPath: String, ePath: String, outPath:
         return statusErr("could not write unified seed: ".concatString(&outPath));
     };
     return statusOk(sha);
-};
-
-async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> Toolchain ~ {
-    if !(await ensureDirAsync(clone(cacheDir))) { return toolchainErr("could not create cache dir: ".concatString(&cacheDir)); };
-    tmpDir = joinPathStr(&cacheDir, "tmp");
-    if !(await ensureDirAsync(clone(tmpDir))) { return toolchainErr(String::fromStr("could not create cache tmp dir")); };
-
-    clangPath = String::fromStr("/usr/bin/clang");
-    evClang = getEnvStr("TERSUS_CLANG");
-    if evClang.ok && size(&evClang.value.bytes) > 0 { clangPath = evClang.value; };
-
-    bootDir = joinPathStr(&repoDir, "bootstrap");
-    rtPinPath = joinPathStr(&bootDir, "runtime.sha256");
-    rtPin = await readPinDigest(rtPinPath);
-    if !rtPin.ok { return toolchainErr(rtPin.error); };
-    profBuild = profileBuildEnabled();
-    rtObjName = cachedObjName("runtime-", &rtPin.value, profBuild);
-    rtObj = joinPath(&cacheDir, &rtObjName);
-    if !(await isFileAsync(clone(rtObj))) {
-        rtIr = await loadVerifiedSeed(clone(repoDir), String::fromStr("runtime"), String::fromStr("TERSUS_RUNTIME_SEED_FILE"));
-        if !rtIr.ok { return toolchainErr(rtIr.error); };
-        cRt = compileIrToObject(clone(clangPath), rtIr.value, clone(rtObj), String::fromStr("-O2"), clone(tmpDir));
-        if !cRt.ok { return toolchainErr(cRt.error); };
-    };
-
-    entryFastPath = joinPathStr(&bootDir, "entry_fast.ll");
-    efRd = await readFileAllAsync(clone(entryFastPath));
-    if !efRd.ok { return toolchainErr("could not read freestanding entry shim: ".concatString(&entryFastPath)); };
-    fastSha = sha256String(&efRd.value);
-    efName = cachedObjName("entry-fast-", &fastSha, profBuild);
-    entryFastObj = joinPath(&cacheDir, &efName);
-    cEf = compileIrToObject(clone(clangPath), efRd.value, clone(entryFastObj), String::fromStr("-O2"), clone(tmpDir));
-    if !cEf.ok { return toolchainErr(cEf.error); };
-
-    chkOverride = checkedFlagOverrideIr().toString();
-    chkSha = sha256String(&chkOverride);
-    ecName = cachedObjName("entry-checked-flag-", &chkSha, profBuild);
-    entryCheckedObj = joinPath(&cacheDir, &ecName);
-    cEc = compileIrToObject(clone(clangPath), chkOverride, clone(entryCheckedObj), String::fromStr("-O2"), clone(tmpDir));
-    if !cEc.ok { return toolchainErr(cEc.error); };
-
-    hFastShim = hostedEntryShimIr(false);
-    hfSha = sha256String(&hFastShim);
-    hfName = cachedObjName("hosted-fast-", &hfSha, profBuild);
-    hostedFastObj = joinPath(&cacheDir, &hfName);
-    cHf = compileIrToObject(clone(clangPath), hFastShim, clone(hostedFastObj), String::fromStr("-O2"), clone(tmpDir));
-    if !cHf.ok { return toolchainErr(cHf.error); };
-
-    hChkShim = hostedEntryShimIr(true);
-    hcSha = sha256String(&hChkShim);
-    hcName = cachedObjName("hosted-checked-", &hcSha, profBuild);
-    hostedCheckedObj = joinPath(&cacheDir, &hcName);
-    cHc = compileIrToObject(clone(clangPath), hChkShim, clone(hostedCheckedObj), String::fromStr("-O2"), clone(tmpDir));
-    if !cHc.ok { return toolchainErr(cHc.error); };
-
-    selfExe = getExePath();
-    toolExe = selfExe.value;
-    if !selfExe.ok || !(await isFileAsync(clone(toolExe))) {
-        evBin = getEnvStr("TERSUS_BIN");
-        if evBin.ok && size(&evBin.value.bytes) > 0 && (await isFileAsync(clone(evBin.value))) {
-            toolExe = evBin.value;
-        } else {
-            candBin = joinPathStr(&repoDir, "tersus");
-            if await isFileAsync(clone(candBin)) { toolExe = candBin; };
-        };
-    };
-    if !(await isFileAsync(clone(toolExe))) {
-        return toolchainErr(String::fromStr("could not locate unified tersus binary for internal workers"));
-    };
-
-    return Toolchain {
-        ok: true, error: String::new(),
-        repoDir: repoDir, stdRoot: stdRoot,
-        cacheDir: cacheDir, clangPath: clangPath,
-        f0Path: toolExe.clone(), e0Path: toolExe,
-        runtimeObj: rtObj, entryFastObj: entryFastObj, entryCheckedObj: entryCheckedObj,
-        hostedFastObj: hostedFastObj, hostedCheckedObj: hostedCheckedObj,
-        lldCached: OnceCell::new()
-    };
 };
