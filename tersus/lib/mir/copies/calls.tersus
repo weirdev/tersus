@@ -1,12 +1,13 @@
 import data::codec::codec { Token, wordKindFromWire, wordKindName, isRegionParamName, tupleOwnerKey, isLifetimeParamName, floatKindFromWire, floatKindName };
 import mir::full::full { FullProgram, FullFunction, normalizeProjType };
 import mir::full::read { fieldsEnd };
-import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, name, namesEnd, numberAt, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, argsEnd, decimalText, integerAt, intToken, isClosureTypeTag, isPrimitiveTypeTag, name, namesEnd, numberAt, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
 import std::core::types { Option };
 import data::defs::defs { defCanonicalName };
-import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtIndexed, concreteKey, nameOf, renderCopyType, copyLookup, copyProvider, copyStorageName, traitBaseOf, stripRegionsInKeyTy };
+import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtIndexed, concreteKey, nameOf, renderCopyType, copyLookup, copyProvider, copyStorageName, traitBaseOf, sameTokens, stripRegionsInKeyTy };
 import mir::copies::types { substituteArg };
 import mir::instances::names { instanceNameAt };
+import mir::mono::tokens { monoSizeName };
 
 enum CopyTarget {
     Named { name: String, extras: List<List<Token>> },
@@ -679,7 +680,318 @@ fn specSpecificity<'a>(pat: &Str<'a>) -> Int ~ {
     };
     return score;
 };
-fn findGenericTraitCallee<'a>(program: &FullProgram, owner: &String, baseTrait: &String, subSpec: &Str<'a>, method: &String) -> String ~ {
+struct SelfMatch { pub ok: Bool, pub binds: List<SpecBind> };
+
+fn bindSelfSpec(binds: List<SpecBind>, bname: String, val: String) -> SelfMatch ~ {
+    for bi in 0..size(&binds) {
+        b = &get(binds, bi);
+        if (*b).name = bname {
+            return SelfMatch { ok: (*b).val = val, binds: binds };
+        };
+    };
+    binds.push(SpecBind { name: bname, val: val });
+    return SelfMatch { ok: true, binds: binds };
+};
+
+fn matchSelfSize(pat: &List<Token>, p: Int, actual: &List<Token>, a: Int, binds: List<SpecBind>) -> SelfMatch ~ {
+    if p < 0 || p >= size(pat) || a < 0 || a >= size(actual) {
+        return SelfMatch { ok: false, binds: binds };
+    };
+    if wordIs(pat, p, "p") {
+        sname = textAt(pat, p + 1);
+        sval = if wordIs(actual, a, "c") && a + 1 < size(actual) { decimalText(&get(actual, a + 1).text) } else { monoSizeName(actual, a) };
+        return bindSelfSpec(binds, sname, sval);
+    };
+    if wordIs(pat, p, "c") {
+        if !wordIs(actual, a, "c") || p + 1 >= size(pat) || a + 1 >= size(actual) {
+            return SelfMatch { ok: false, binds: binds };
+        };
+        pVal = decimalText(&get(pat, p + 1).text);
+        aVal = decimalText(&get(actual, a + 1).text);
+        return SelfMatch { ok: pVal = aVal, binds: binds };
+    };
+    if wordIs(pat, p, "any") { return SelfMatch { ok: true, binds: binds }; };
+    return SelfMatch { ok: monoSizeName(pat, p) = monoSizeName(actual, a), binds: binds };
+};
+
+fn matchSelfArgList(pat: &List<Token>, p0: Int, pn: Int, actual: &List<Token>, a0: Int, an: Int, binds: List<SpecBind>) -> SelfMatch ~ {
+    if pn < 0 || an < 0 { return SelfMatch { ok: false, binds: binds }; };
+    let pStarts: List<Int> = [];
+    let pEnds: List<Int> = [];
+    p = p0;
+    for pi in 0..pn {
+        pe = argEnd(pat, p);
+        if pe <= p || pe > size(pat) { return SelfMatch { ok: false, binds: binds }; };
+        if !wordIs(pat, p, "region") && !wordIs(pat, p, "lifetime") {
+            pStarts.push(p);
+            pEnds.push(pe);
+        };
+        p = pe;
+    };
+    let aStarts: List<Int> = [];
+    let aEnds: List<Int> = [];
+    a = a0;
+    for ai in 0..an {
+        ae = argEnd(actual, a);
+        if ae <= a || ae > size(actual) { return SelfMatch { ok: false, binds: binds }; };
+        if !wordIs(actual, a, "region") && !wordIs(actual, a, "lifetime") {
+            aStarts.push(a);
+            aEnds.push(ae);
+        };
+        a = ae;
+    };
+    if size(&pStarts) != size(&aStarts) { return SelfMatch { ok: false, binds: binds }; };
+    for ki in 0..size(&pStarts) {
+        ps = get(&pStarts, ki); pe = get(&pEnds, ki);
+        as0 = get(&aStarts, ki); ae0 = get(&aEnds, ki);
+        if wordIs(pat, ps, "type") && wordIs(actual, as0, "type") {
+            pt = sliceTokens(pat, ps + 1, pe);
+            at = sliceTokens(actual, as0 + 1, ae0);
+            m = matchSelfPattern(&pt, &at, binds);
+            if !m.ok { return m; };
+            binds = m.binds;
+        } else if wordIs(pat, ps, "size") && wordIs(actual, as0, "size") {
+            m = matchSelfSize(pat, ps + 1, actual, as0 + 1, binds);
+            if !m.ok { return m; };
+            binds = m.binds;
+        } else {
+            return SelfMatch { ok: false, binds: binds };
+        };
+    };
+    return SelfMatch { ok: true, binds: binds };
+};
+
+fn matchSelfPattern(pat: &List<Token>, actual: &List<Token>, binds: List<SpecBind>) -> SelfMatch ~ {
+    if size(pat) = 0 || size(actual) = 0 { return SelfMatch { ok: false, binds: binds }; };
+    if wordIs(pat, 0, "param") {
+        if size(pat) < 2 { return SelfMatch { ok: false, binds: binds }; };
+        pname = textAt(pat, 1);
+        cleanAct = stripRegionsInKeyTy(actual);
+        rawVal = renderSpecType(&cleanAct);
+        val = normalizeSpecForBlanket(&rawVal);
+        return bindSelfSpec(binds, pname, val);
+    };
+    if wordIs(pat, 0, "mutref") {
+        if !wordIs(actual, 0, "mutref") { return SelfMatch { ok: false, binds: binds }; };
+        pi = sliceTokens(pat, 1, size(pat));
+        ai = sliceTokens(actual, 1, size(actual));
+        return matchSelfPattern(&pi, &ai, binds);
+    };
+    if wordIs(pat, 0, "ref") || wordIs(pat, 0, "sref") || wordIs(pat, 0, "lref") {
+        if !(wordIs(actual, 0, "ref") || wordIs(actual, 0, "sref") || wordIs(actual, 0, "lref")) {
+            return SelfMatch { ok: false, binds: binds };
+        };
+        pOff = if wordIs(pat, 0, "lref") { 2 } else { 1 };
+        aOff = if wordIs(actual, 0, "lref") { 2 } else { 1 };
+        if pOff >= size(pat) || aOff >= size(actual) { return SelfMatch { ok: false, binds: binds }; };
+        pi = sliceTokens(pat, pOff, size(pat));
+        ai = sliceTokens(actual, aOff, size(actual));
+        return matchSelfPattern(&pi, &ai, binds);
+    };
+    tag = textStrAt(pat, 0);
+    actTag = textStrAt(actual, 0);
+    if !tag.same(&actTag) { return SelfMatch { ok: false, binds: binds }; };
+    if isPrimitiveTypeTag(&tag) {
+        return SelfMatch { ok: size(pat) = 1 && size(actual) = 1, binds: binds };
+    };
+    if tag.same("variant") {
+        if size(pat) < 2 || size(actual) < 2 { return SelfMatch { ok: false, binds: binds }; };
+        p1 = textStrAt(pat, 1);
+        a1 = textStrAt(actual, 1);
+        return SelfMatch { ok: p1.same(&a1), binds: binds };
+    };
+    if tag.same("addr") || tag.same("uninit") || tag.same("block") || tag.same("blockr") || isClosureTypeTag(&tag) {
+        pe = typeEnd(pat, 1); ae = typeEnd(actual, 1);
+        if pe <= 1 || ae <= 1 || pe > size(pat) || ae > size(actual) {
+            return SelfMatch { ok: false, binds: binds };
+        };
+        pt = sliceTokens(pat, 1, pe);
+        at = sliceTokens(actual, 1, ae);
+        return matchSelfPattern(&pt, &at, binds);
+    };
+    if tag.same("array") {
+        pe = typeEnd(pat, 1); ae = typeEnd(actual, 1);
+        if pe <= 1 || ae <= 1 || pe >= size(pat) || ae >= size(actual) {
+            return SelfMatch { ok: false, binds: binds };
+        };
+        pt = sliceTokens(pat, 1, pe);
+        at = sliceTokens(actual, 1, ae);
+        m1 = matchSelfPattern(&pt, &at, binds);
+        if !m1.ok { return m1; };
+        return matchSelfSize(pat, pe, actual, ae, m1.binds);
+    };
+    if tag.same("tuple") {
+        pn = numberAt(pat, 1);
+        an = numberAt(actual, 1);
+        if pn < 0 || pn != an { return SelfMatch { ok: false, binds: binds }; };
+        p = 2; a = 2;
+        for i in 0..pn {
+            pe = typeEnd(pat, p); ae = typeEnd(actual, a);
+            if pe <= p || ae <= a || pe > size(pat) || ae > size(actual) {
+                return SelfMatch { ok: false, binds: binds };
+            };
+            pt = sliceTokens(pat, p, pe);
+            at = sliceTokens(actual, a, ae);
+            m = matchSelfPattern(&pt, &at, binds);
+            if !m.ok { return m; };
+            binds = m.binds;
+            p = pe; a = ae;
+        };
+        return SelfMatch { ok: true, binds: binds };
+    };
+    if tag.same("fn") || tag.same("fnc") {
+        pn = numberAt(pat, 1);
+        an = numberAt(actual, 1);
+        if pn < 0 || pn != an { return SelfMatch { ok: false, binds: binds }; };
+        p = 2; a = 2;
+        for i in 0..pn + 1 {
+            pe = typeEnd(pat, p); ae = typeEnd(actual, a);
+            if pe <= p || ae <= a || pe > size(pat) || ae > size(actual) {
+                return SelfMatch { ok: false, binds: binds };
+            };
+            pt = sliceTokens(pat, p, pe);
+            at = sliceTokens(actual, a, ae);
+            m = matchSelfPattern(&pt, &at, binds);
+            if !m.ok { return m; };
+            binds = m.binds;
+            p = pe; a = ae;
+        };
+        if tag.same("fn") {
+            return SelfMatch { ok: p = size(pat) && a = size(actual), binds: binds };
+        };
+        pTail = sliceTokens(pat, p, size(pat));
+        aTail = sliceTokens(actual, a, size(actual));
+        return SelfMatch { ok: sameTokens(&pTail, &aTail), binds: binds };
+    };
+    if tag.same("proj") {
+        pse = typeEnd(pat, 1); ase = typeEnd(actual, 1);
+        if pse <= 1 || ase <= 1 || pse + 2 >= size(pat) || ase + 2 >= size(actual) {
+            return SelfMatch { ok: false, binds: binds };
+        };
+        ptName = textStrAt(pat, pse); atName = textStrAt(actual, ase);
+        if !ptName.same(&atName) { return SelfMatch { ok: false, binds: binds }; };
+        ps = sliceTokens(pat, 1, pse);
+        as0 = sliceTokens(actual, 1, ase);
+        ms = matchSelfPattern(&ps, &as0, binds);
+        if !ms.ok { return ms; };
+        binds = ms.binds;
+        pn1 = numberAt(pat, pse + 2); an1 = numberAt(actual, ase + 2);
+        if pn1 < 0 || an1 < 0 { return SelfMatch { ok: false, binds: binds }; };
+        pae = argsEnd(pat, pse + 3, pn1); aae = argsEnd(actual, ase + 3, an1);
+        if pae < 0 || aae < 0 || pae + 1 >= size(pat) || aae + 1 >= size(actual) {
+            return SelfMatch { ok: false, binds: binds };
+        };
+        m1 = matchSelfArgList(pat, pse + 3, pn1, actual, ase + 3, an1, binds);
+        if !m1.ok { return m1; };
+        binds = m1.binds;
+        paName = textStrAt(pat, pae); aaName = textStrAt(actual, aae);
+        if !paName.same(&aaName) { return SelfMatch { ok: false, binds: binds }; };
+        pn2 = numberAt(pat, pae + 1); an2 = numberAt(actual, aae + 1);
+        return matchSelfArgList(pat, pae + 2, pn2, actual, aae + 2, an2, binds);
+    };
+    if tag.same("named") {
+        if size(pat) < 3 || size(actual) < 3 { return SelfMatch { ok: false, binds: binds }; };
+        p1 = textStrAt(pat, 1);
+        a1 = textStrAt(actual, 1);
+        if !p1.same(&a1) { return SelfMatch { ok: false, binds: binds }; };
+        pn = numberAt(pat, 2);
+        an = numberAt(actual, 2);
+        return matchSelfArgList(pat, 3, pn, actual, 3, an, binds);
+    };
+    return SelfMatch { ok: sameTokens(pat, actual), binds: binds };
+};
+
+fn substSpecBindsStr<'a>(atom: &Str<'a>, binds: &List<SpecBind>, depth: Int) -> String ~ {
+    if depth <= 0 || size(binds) = 0 { return atom.toString(); };
+    n = atom.bytes.len;
+    if n > 5 && atom.startsWith("&mut ") {
+        inner = atom.sub(5, n);
+        sub = substSpecBindsStr(&inner, binds, depth - 1);
+        out = String { bytes: List::withCapacity(size(&sub.bytes) + 5) };
+        d0 = out.pushStrView("&mut ");
+        d1 = out.pushStr(&sub);
+        return out;
+    };
+    if n > 1 && atom.get(0) = toByte(38) {
+        inner = atom.sub(1, n);
+        sub = substSpecBindsStr(&inner, binds, depth - 1);
+        out = String { bytes: List::withCapacity(size(&sub.bytes) + 1) };
+        d0 = out.pushByte(toByte(38));
+        d1 = out.pushStr(&sub);
+        return out;
+    };
+    if n >= 2 && atom.get(0) = toByte(40) && atom.get(n - 1) = toByte(41) {
+        if n = 2 { return String::fromStr("()"); };
+        inner = atom.sub(1, n - 1);
+        spans = splitAngleCommaSpans(&inner);
+        np = size(&spans) / 2;
+        let out: List<String> = [];
+        for pi in 0..np {
+            p = subSpan(&inner, &spans, pi);
+            if p.bytes.len > 0 { out.push(substSpecBindsStr(&p, binds, depth - 1)); };
+        };
+        if size(&out) = 1 {
+            elem = get(&out, 0);
+            res = String { bytes: List::withCapacity(size(&elem.bytes) + 3) };
+            d0 = res.pushByte(toByte(40)); d1 = res.pushStr(elem); d2 = res.pushStrView(",)");
+            return res;
+        };
+        res = String::fromStr("(");
+        for i in 0..size(&out) {
+            if i > 0 { ds = res.pushStrView(", "); };
+            de = res.pushStr(get(&out, i));
+        };
+        d2 = res.pushByte(toByte(41));
+        return res;
+    };
+    lt = atom.find(toByte(60), 0);
+    if lt > 0 && lt + 1 <= n - 1 && atom.get(n - 1) = toByte(62) {
+        base = atom.sub(0, lt);
+        inner = atom.sub(lt + 1, n - 1);
+        spans = splitAngleCommaSpans(&inner);
+        np = size(&spans) / 2;
+        res = base.toString();
+        d0 = res.pushByte(toByte(60));
+        for pi in 0..np {
+            if pi > 0 { d1 = res.pushStrView(", "); };
+            p = subSpan(&inner, &spans, pi);
+            sp = substSpecBindsStr(&p, binds, depth - 1);
+            d2 = res.pushStr(&sp);
+        };
+        d3 = res.pushByte(toByte(62));
+        return res;
+    };
+    if n > 1 && atom.get(0) = toByte(39) {
+        pname = atom.sub(1, n);
+        for bi in 0..size(binds) {
+            b = &get(*binds, bi);
+            if pname.sameString(&(*b).name) { return clone((*b).val); };
+        };
+        return atom.toString();
+    };
+    if n > 0 {
+        b0 = toInt(atom.get(0));
+        if b0 = 95 || (b0 >= 97 && b0 <= 122) {
+            for bi in 0..size(binds) {
+                b = &get(*binds, bi);
+                if atom.sameString(&(*b).name) { return clone((*b).val); };
+            };
+        };
+    };
+    return atom.toString();
+};
+
+fn localNameIs<'a, 'b>(fun: &FullFunction, id: &Str<'a>, want: &Str<'b>) -> Bool ~ {
+    for li in 0..size(&fun.locals) {
+        loc = &get(fun.locals, li);
+        if textStrAt(&(*loc).tokens, 1).same(id) {
+            return wordIs(&(*loc).tokens, 3, "some") && textStrAt(&(*loc).tokens, 4).same(want);
+        };
+    };
+    return false;
+};
+
+fn findGenericTraitCallee<'a>(program: &FullProgram, owner: &String, baseTrait: &String, subSpec: &Str<'a>, method: &String, baseTy: &List<Token>) -> String ~ {
     prefix = String { bytes: List::withCapacity(size(&owner.bytes) + size(&baseTrait.bytes) + 6) };
     dp0 = prefix.pushByte(toByte(60));
     dp1 = prefix.pushStr(owner);
@@ -694,24 +1006,61 @@ fn findGenericTraitCallee<'a>(program: &FullProgram, owner: &String, baseTrait: 
     sufView = suffix.asStr();
     slen = sufView.bytes.len;
     bare = subSpec.sameString(baseTrait);
+    normSubSpec = stripLifetimesInSpecStr(subSpec, 16);
+    normSubView = normSubSpec.asStr();
     found = String::new();
     bestScore = 0 - 1;
     for i in 0..size(program.functions) {
-        fname = textStrAt(&get(program.functions, i).header, 1);
-        flen = fname.bytes.len;
-        if flen > plen + slen && fname.startsWith(&prefView) && fname.endsWith(&sufView) {
-            candArgs = fname.sub(plen, flen - slen);
-            candSpec = String { bytes: List::withCapacity(size(&baseTrait.bytes) + candArgs.bytes.len + 2) };
-            dc0 = candSpec.pushStr(baseTrait);
-            dc1 = candSpec.pushByte(toByte(60));
-            dc2 = candSpec.pushStrView(&candArgs);
-            dc3 = candSpec.pushByte(toByte(62));
-            candView = candSpec.asStr();
-            if bare || specAtomMatches(&candView, subSpec) {
-                score = specSpecificity(&candView);
-                if score > bestScore {
-                    bestScore = score;
-                    found = fname.toString();
+        fun = &get(program.functions, i);
+        if size(&(*fun).header) > 1 {
+            fname = textStrAt(&(*fun).header, 1);
+            flen = fname.bytes.len;
+            if flen > plen + slen && fname.startsWith(&prefView) && fname.endsWith(&sufView) {
+                candArgs = fname.sub(plen, flen - slen);
+                candSpec = String { bytes: List::withCapacity(size(&baseTrait.bytes) + candArgs.bytes.len + 2) };
+                dc0 = candSpec.pushStr(baseTrait);
+                dc1 = candSpec.pushByte(toByte(60));
+                dc2 = candSpec.pushStrView(&candArgs);
+                dc3 = candSpec.pushByte(toByte(62));
+                candView = candSpec.asStr();
+                // Bind Self's type/size parameters from `self` (or return type for static methods)
+                // before matching trait args so e.g. `impl<T> Borrow<T> for Box<T>` does not falsely
+                // match `Borrow<Box<X>>`.
+                let selfBinds: List<SpecBind> = [];
+                selfOk = true;
+                hasSelf = false;
+                nParams = numberAt(&(*fun).header, 3);
+                if nParams > 0 && size(&(*fun).header) > 4 {
+                    p0Id = textStrAt(&(*fun).header, 4);
+                    if localNameIs(fun, &p0Id, "self") {
+                        hasSelf = true;
+                        p0 = localTypeStr(fun, &p0Id);
+                        u0 = unref(&p0);
+                        sm = matchSelfPattern(&u0, baseTy, []);
+                        selfOk = sm.ok;
+                        selfBinds = sm.binds;
+                    };
+                };
+                if !hasSelf {
+                    ret = returnType(fun);
+                    if size(&ret) > 0 && sameOwner(&ret, baseTy) {
+                        uRet = unref(&ret);
+                        sm = matchSelfPattern(&uRet, baseTy, []);
+                        selfOk = sm.ok;
+                        selfBinds = sm.binds;
+                    };
+                };
+                if selfOk {
+                    substCand = substSpecBindsStr(&candView, &selfBinds, 16);
+                    normCand = normalizeSpecForBlanket(&substCand);
+                    normCandView = normCand.asStr();
+                    if bare || specAtomMatches(&normCandView, &normSubView) {
+                        score = specSpecificity(&candView);
+                        if score > bestScore {
+                            bestScore = score;
+                            found = fname.toString();
+                        };
+                    };
                 };
             };
         };
@@ -979,7 +1328,7 @@ fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Str
             da5 = alt.pushStr(method);
             if !subView.sameString(&baseTrait) && functionIndex(program, &alt) >= 0 { callee = alt; }
             else {
-                gen = findGenericTraitCallee(program, &owner, &baseTrait, &subView, method);
+                gen = findGenericTraitCallee(program, &owner, &baseTrait, &subView, method, &base);
                 if !gen.eqStr("") { callee = gen; };
             };
         };
@@ -1366,14 +1715,14 @@ fn matchBindings(bs: List<CopyBinding>, pat: &List<Token>, actual: &List<Token>,
     tag = textStrAt(pat, 0);
     actTag = textStrAt(actual, 0);
     if !tag.same(&actTag) { return bs; };
-    if tag.same("addr") || tag.same("uninit") || tag.same("block") || tag.same("array") {
+    if tag.same("addr") || tag.same("uninit") || tag.same("block") || tag.same("blockr") || tag.same("array") || isClosureTypeTag(&tag) {
         p = typeEnd(pat, 1); a = typeEnd(actual, 1);
         if sizes && tag.same("array") { bs = matchSize(bs, pat, p, actual, a); };
         return matchBindings(bs, sliceTokens(pat, 1, p), sliceTokens(actual, 1, a), sizes);
     };
     if tag.same("named") { return matchNamed(bs, pat, actual, sizes); };
     if tag.same("tuple") { return matchTuple(bs, pat, actual, sizes); };
-    if !sizes && tag.same("fn") { return matchFunction(bs, pat, actual); };
+    if !sizes && (tag.same("fn") || tag.same("fnc")) { return matchFunction(bs, pat, actual); };
     return bs;
 };
 fn matchTuple(bs: List<CopyBinding>, pat: &List<Token>, actual: &List<Token>, sizes: Bool) -> List<CopyBinding> ~ {
@@ -1417,12 +1766,15 @@ fn functionTypes(ty: &List<Token>) -> List<List<Token>> ~ {
         params.push(sliceTokens(ty, p, end));
         p = end;
     };
-    out = [sliceTokens(ty, p, size(ty))];
+    retEnd = typeEnd(ty, p);
+    if retEnd <= p || retEnd > size(ty) { return []; };
+    out = [sliceTokens(ty, p, retEnd)];
     for param in params { out.push(clone(param)); };
     return out;
 };
 fn matchFunction(bs: List<CopyBinding>, pat: &List<Token>, actual: &List<Token>) -> List<CopyBinding> ~ {
     ps = functionTypes(pat); actuals = functionTypes(actual);
+    if size(&ps) != size(&actuals) { return bs; };
     for i in 0..size(ps) {
         if i < size(actuals) { bs = matchBindings(bs, get(&ps, i), get(&actuals, i), false); };
     };
