@@ -3,15 +3,15 @@ import std::core::types { Option };
 import std::core::storage { listByteFillFrom, listByteSlicePtr };
 import std::sys::mem { memCopy, rtLoadWord, slotFeUnitFn, slotEmUnitFn };
 import std::sys::alloc { systemTrimHeap };
-import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, rlimitStack, sysClose, sysFutexWait, sysFutexWakeOne, sysPrlimit64, sysRead, sysWriteNoSigpipe };
+import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, sysClose, sysFutexWait, sysFutexWakeOne, sysRead };
 import std::sys::sha256 { sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
 import std::io::io { IoErrorKind, Read, SeekFrom, readAll, writeStr };
 import std::fs::fs;
 import std::fs::fs { FileType, Metadata, OpenOptions };
 import std::env { var, currentDir, currentExe };
 import std::time { Instant };
-import std::os::linux { Memfd };
-import std::process { Command, Stdio, pollPipeEvents, setFdNonblocking, waitPid };
+import std::os::linux { Memfd, raiseStackLimit };
+import std::process { Command, Stdio, pollPipeEvents, setFdNonblocking, waitPid, writeFdChunk };
 
 struct MaybeString { pub ok: Bool, pub value: String };
 impl Clone for MaybeString { };
@@ -455,6 +455,7 @@ fn sha256FileStd(path: &String) -> MaybeString ~ {
     return MaybeString { ok: true, value: out };
 };
 
+
 fn waitPidExit(pid: Int) -> Int ~ {
     wr = waitPid(pid);
     if wr is Result::Err { return 0 - 1; };
@@ -466,16 +467,16 @@ fn execMemfdInDir(exe: &String, args: &List<String>, stdinText: &String, raiseSt
     let inHold: Option<Memfd> = Option::None;
     inCfg = Stdio::null();
     if size(&stdinText.bytes) > 0 {
-        inR = Memfd::fromString(String::fromStr("t-stdin"), stdinText, false);
+        inR = Memfd::fromString("t-stdin", stdinText, false);
         if inR is Result::Err { return bad; };
         inM = inR.unwrap();
         inCfg = Stdio::fromRawFd(inM.asRawFd());
         inHold = Option::Some { value: inM };
     };
-    outR = Memfd::create(String::fromStr("t-out"), false);
+    outR = Memfd::create("t-out", false);
     if outR is Result::Err { return bad; };
     outM = outR.unwrap();
-    errR = Memfd::create(String::fromStr("t-err"), false);
+    errR = Memfd::create("t-err", false);
     if errR is Result::Err { return bad; };
     errM = errR.unwrap();
     cmd = Command::new(exe)
@@ -523,16 +524,16 @@ fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, stdi
     let inHold: Option<Memfd> = Option::None;
     inCfg = Stdio::null();
     if size(&stdinText.bytes) > 0 {
-        inR = Memfd::fromString(String::fromStr("t-cap-stdin"), stdinText, false);
+        inR = Memfd::fromString("t-cap-stdin", stdinText, false);
         if inR is Result::Err { return bad; };
         inM = inR.unwrap();
         inCfg = Stdio::fromRawFd(inM.asRawFd());
         inHold = Option::Some { value: inM };
     };
-    outR = Memfd::create(String::fromStr("t-cap-out"), false);
+    outR = Memfd::create("t-cap-out", false);
     if outR is Result::Err { return bad; };
     outM = outR.unwrap();
-    errR = Memfd::create(String::fromStr("t-cap-err"), false);
+    errR = Memfd::create("t-cap-err", false);
     if errR is Result::Err { return bad; };
     errM = errR.unwrap();
     cmd = Command::fromExecFd(memFd, progName)
@@ -896,12 +897,17 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
                     rem = reqLen - wOff;
                     chunk = if rem > 65536 { 65536 } else { rem };
                     if chunk > 0 && wOff + chunk <= size(&reqBytes.bytes) {
-                        ptr = listByteSlicePtr(&reqBytes.bytes, wOff, chunk);
-                        nw = sysWriteNoSigpipe(w.inFd, ptr, chunk);
-                        if nw > 0 && nw <= chunk && wOff + nw <= reqLen {
-                            wOff = wOff + nw;
-                        } else if nw < 0 && nw != errAgain() && nw != errIntr() {
-                            ok = false;
+                        wr = writeFdChunk(w.inFd, &reqBytes.bytes, wOff, chunk);
+                        if wr is Result::Ok {
+                            nw = (wr as Result::Ok).value;
+                            if nw > 0 && nw <= chunk && wOff + nw <= reqLen {
+                                wOff = wOff + nw;
+                            };
+                        } else {
+                            wErr = (wr as Result::Err).error;
+                            if !(wErr.kind is IoErrorKind::WouldBlock) && !(wErr.kind is IoErrorKind::Interrupted) {
+                                ok = false;
+                            };
                         };
                     };
                 };
@@ -958,21 +964,7 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
 // Raise the main thread's RLIMIT_STACK to 256 MiB (capped by rlim_max) so synchronous
 // one-shot F0 elaboration on the main thread has the same stack headroom as worker threads.
 fn raiseSelfStack() -> Int ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return 0; };
-    g = sysPrlimit64(0, rlimitStack(), 0, buf);
-    if g = 0 {
-        cur = intrinsic::rawLoadInt(buf);
-        mx = intrinsic::rawLoadInt(buf + 8);
-        want = 268435456;
-        target = if mx >= 0 && mx < want { mx } else { want };
-        if cur >= 0 && cur < target {
-            d0 = intrinsic::rawStoreInt(buf, target);
-            d1 = intrinsic::rawStoreInt(buf + 8, mx);
-            s = sysPrlimit64(0, rlimitStack(), buf, 0);
-        };
-    };
-    df = pageFree(buf, 4096);
+    dR = raiseStackLimit(268435456);
     return 0;
 };
 
