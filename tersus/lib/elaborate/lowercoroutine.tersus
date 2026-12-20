@@ -1,11 +1,11 @@
 import data::ast::ast { AstArgs, AstBody, AstBuiltin, AstExpression, AstName, AstNames, AstNode, AstOptName, AstOptTermination, AstProof, AstProofs, AstStatement, AstStatements, AstTermination, AstTypes, AstValidation, AstValidations, AstValue };
-import data::codec::codec { Token, pushIntDigits, pushQuotedBytes, tokenize };
+import data::codec::codec { Lifetime, ParamKind, Region, Token, isLifetimeParamName, isRegionParamName, isUpperName, pushIntDigits, pushQuotedBytes, regionParamBase, tokenize };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { FnKind, LocalKind, defaultFnMeta };
 import elaborate::asyncfn { asyncFutureName, asyncImplFnName, asyncSpecName, asyncStateName, attrsHaveAsync };
 import elaborate::records { nameText };
 import elaborate::state { intText };
-import elaborate::lowerstate { EnvRec, LangProviders, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, hasInt, intAt, lfail, lwBaseName, lwCat, lwCat3, lwCatStr, lwKind, lwSort, lwSp, lwSpStr, lwStrCat, lwStrSp, namedType, pushTyText, quote, simpleType, tyOf, typeNameOf, variantType, wrapType };
+import elaborate::lowerstate { BoundedRec, EnvRec, GenericRec, LangProviders, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, forNameOf, hasInt, intAt, lfail, lwBaseName, lwCat, lwCat3, lwCatStr, lwKind, lwLifetimeArg, lwRegionArg, lwSort, lwSp, lwSpStr, lwStrCat, lwStrSp, namedType, paramType, pushTyText, quote, simpleType, tyOf, tyText, typeNameOf, variantType, wrapType };
 import elaborate::lowerbuild { addName, addNode, emptyBlockPayload, ghostStmt, gotoTerm, returnTerm, statementsList, stmtAt, unreachableTerm };
 
 // Lowers every `async fn` into:
@@ -1434,7 +1434,6 @@ fn coroEmitCtor(ls: LowSt, fnName: &String, futName: &String, specName: &String,
     ls.functions.insert(clone(*fnName), ctorFn);
     return ls;
 };
-
 fn coroPollEnv(ls: LowSt, baseEnv: Int, selfL: Int, cxL: Int) -> LowSt ~ {
     baseContent = if baseEnv >= 0 && baseEnv < size(ls.envs) { get(&ls.envs, baseEnv).content } else { 0 - 1 };
     id = size(ls.envs);
@@ -1510,7 +1509,7 @@ fn coroEmitAwaitFutSpecAffirm(ls: LowSt, f: &LFn, callIdx: &CoroCallIndex, futur
     ls.id = fSid; return ls;
 };
 
-fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroCallIndex, futureProto: &String, futName: &String, specName: &String, stateName: &String, pollName: &String, startVariant: &String, doneVariant: &String, futTy: Int, stateTy: Int, ctxTy: Int, pollRetTy: Int, outputTy: Int, hasSpec: Bool, hasPost: Bool, f: &LFn, ownedParams: &List<Int>, specParams: &List<Int>, unmod: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>, awaits: &List<CoroAwait>, savedPerAwait: &List<List<Int>>, loopHeaders: &List<Int>, savedPerLoop: &List<List<Int>>) -> LowSt ~ {
+fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroCallIndex, futureProto: &String, futBaseName: &String, futName: &String, specName: &String, stateName: &String, pollName: &String, startVariant: &String, doneVariant: &String, futTy: Int, stateTy: Int, ctxTy: Int, pollRetTy: Int, outputTy: Int, hasSpec: Bool, hasPost: Bool, f: &LFn, ownedParams: &List<Int>, specParams: &List<Int>, unmod: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>, awaits: &List<CoroAwait>, savedPerAwait: &List<List<Int>>, loopHeaders: &List<Int>, savedPerLoop: &List<List<Int>>, isBoundedFn: Bool) -> LowSt ~ {
     ls = wrapType(ls, 11, stateTy);
     stateMutRefTy = ls.ty;
     ls = wrapType(ls, 11, ctxTy);
@@ -1965,6 +1964,9 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
     pollEns = 0 - 1;
     chkEns = 0 - 1;
     hIdx = if hasPost { holdsIndex.lookupIndex(specName) } else { 0 - 1 };
+    if hasPost && (hIdx < 0 || hIdx >= holdsIndex.size()) {
+        return lfail(ls, String::fromStr("Type error: async fn postcondition missing SpecPred::holds implementation"));
+    };
     if hasPost && hIdx >= 0 && hIdx < holdsIndex.size() {
         holdsFnName = holdsIndex.valueRefAt(hIdx);
         specFnName = asyncImplFnName(futName, futureProto, String::fromStr("spec"));
@@ -2103,7 +2105,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
     ls.fnKeys.insert(clone(*pollName));
     ls.names.insert(clone(*pollName));
 
-    checkName = lwCat3(lwCat(clone(*futureProto), String::fromStr(" for ")), futName, String::fromStr("::poll"));
+    checkName = lwCat3(lwCat(clone(*futureProto), String::fromStr(" for ")), futBaseName, String::fromStr("::poll"));
     ls = wrapType(ls, 11, futTy);
     selfMutRefTy = ls.ty;
     chkLocals = [
@@ -2118,7 +2120,73 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
     chkStmts.push(ls.id);
     ls = addRawStmt(ls, String::fromStr("assign 4 borrowmut 2 0"));
     chkStmts.push(ls.id);
-    chkCallTxt = lwSp(lwSp(String::fromStr("const fn"), quote(pollName)), String::fromStr("2 copy 3 copy 4 0"));
+    chkTarget = clone(*pollName);
+    if isBoundedFn {
+        instNamesStr = String::new();
+        instCount = 0;
+        instArgsTok = intText(size(&f.typeParams) + size(&f.sizes));
+        for tpi in 0..size(&f.typeParams) {
+            tpNm = &get(f.typeParams, tpi);
+            ls = paramType(ls, clone(*tpNm), ParamKind::TypeParam);
+            tpTyId = ls.ty;
+            if instCount > 0 { instNamesStr = lwCat(instNamesStr, String::fromStr(", ")); };
+            instNamesStr = lwCat(instNamesStr, forNameOf(&ls, tpTyId));
+            instArgsTok = lwSp(lwSp(instArgsTok, String::fromStr("type")), tyText(&ls, tpTyId));
+            instCount = instCount + 1;
+        };
+        for si in 0..size(&f.sizes) {
+            sp = &get(f.sizes, si);
+            if instCount > 0 { instNamesStr = lwCat(instNamesStr, String::fromStr(", ")); };
+            instNamesStr = lwCat(instNamesStr, sp);
+            if isLifetimeParamName(sp) {
+                instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("lifetime lparam"), quote(sp)));
+            } else if isRegionParamName(sp) {
+                rbase = regionParamBase(sp);
+                instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("region rparam"), quote(&rbase)));
+            } else {
+                instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("size p"), quote(sp)));
+            };
+            instCount = instCount + 1;
+        };
+        chkTarget = lwCat3(clone(*pollName), String::fromStr("["), lwCat(instNamesStr, String::fromStr("]")));
+        ls.instances.insert(clone(chkTarget), lwSp(quote(pollName), &instArgsTok));
+        ls = emptyValidationsPayload(ls);
+        stubReq = ls.id;
+        ls = emptyValidationsPayload(ls);
+        stubEns = ls.id;
+        stubLocals = [
+            LDecl { present: true, kind: LocalKind::Return, ty: pollRetTy, hasName: false, name: String::new() },
+            LDecl { present: true, kind: LocalKind::User, ty: futTy, hasName: true, name: String::fromStr("self") },
+            LDecl { present: true, kind: LocalKind::User, ty: ctxTy, hasName: true, name: String::fromStr("cx") }
+        ];
+        stubFn = LFn {
+            name: clone(chkTarget),
+            meta: defaultFnMeta(FnKind::Fn),
+            params: [1, 2],
+            hasReturns: true,
+            returns: pollRetTy,
+            locals: stubLocals,
+            sizes: [],
+            typeParams: [],
+            borrowed: [1, 2],
+            mutBorrowed: [1, 2],
+            from: [],
+            blocks: [LBlock { present: true, stmts: [], term: unreachableTerm() }],
+            requires: stubReq,
+            ensures: stubEns,
+            term: pollTerm,
+            loops: [],
+            env: 0 - 1,
+            writes: [String::fromStr("self"), String::fromStr("cx")],
+            mutParams: [String::fromStr("self"), String::fromStr("cx")],
+            specFrom: []
+        };
+        ls.functions.insert(clone(chkTarget), stubFn);
+        ls.fnKeys.insert(clone(chkTarget));
+        ls.names.insert(clone(chkTarget));
+        ls.stubs.insert(clone(chkTarget));
+    };
+    chkCallTxt = lwSp(lwSp(String::fromStr("const fn"), quote(&chkTarget)), String::fromStr("2 copy 3 copy 4 0"));
     ls = emptyValidationsPayload(ls);
     chkReq = ls.id;
     ls = coroPollEnv(ls, f.env, 1, 2);
@@ -2143,7 +2211,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
         ensures: chkEns,
         term: pollTerm,
         loops: [],
-        env: chkEnvId,
+        env: if hasPost { chkEnvId } else { 0 - 1 },
         writes: [String::fromStr("self"), String::fromStr("cx")],
         mutParams: [String::fromStr("self"), String::fromStr("cx")],
         specFrom: []
@@ -2155,15 +2223,40 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
     ls = addMainGhostFn(ls, &checkName);
     return ls;
 };
-
+fn coroParamRefTy(ls: &LowSt, fnName: &String, paramPos: Int) -> Int ~ {
+    gIdx = ls.globalTys.lookupIndex(fnName);
+    if gIdx < 0 { return 0 - 1; };
+    ft = *ls.globalTys.valueRefAt(gIdx);
+    if lwKind(ls, ft) = 13 && ft >= 0 && ft < size(&ls.tys) {
+        ft = intAt(&(*(&get(ls.tys, ft))).args, 0);
+    };
+    if lwKind(ls, ft) = 14 && ft >= 0 && ft < size(&ls.tys) {
+        fx = &get(ls.tys, ft);
+        if paramPos >= 0 && paramPos + 1 < size(&(*fx).args) {
+            pt = intAt(&(*fx).args, paramPos);
+            if lwKind(ls, pt) = 10 { return pt; };
+        };
+    };
+    return 0 - 1;
+};
+fn pushCoroGenericParamHeader(out: &mut String, params: &List<String>) -> Int ~ {
+    d0 = pushIntDigits(out, size(params));
+    for i in 0..size(params) {
+        p = &get(*params, i);
+        d1 = (*out).pushByte(toByte(32));
+        d2 = pushQuotedBytes(out, p);
+        if isUpperName(p) { d3 = (*out).pushStrView(" type"); }
+        else if isRegionParamName(p) { d3 = (*out).pushStrView(" region"); }
+        else if isLifetimeParamName(p) { d3 = (*out).pushStrView(" lifetime"); }
+        else { d3 = (*out).pushStrView(" size"); };
+    };
+    return 0;
+};
 fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List<AstNode>, fnName: String, futureProto: &String, pollProto: &String, ctxProto: &String) -> LowSt ~ {
-    if !HashMap::contains(&ls.functions, &fnName) { return ls; };
-    f = HashMap::lookup(&ls.functions, &fnName, LFn {
-        name: String::new(), meta: defaultFnMeta(FnKind::Fn), params: [], hasReturns: false, returns: 0 - 1, locals: [], sizes: [], typeParams: [],
-        borrowed: [], mutBorrowed: [], from: [], blocks: [], requires: 0 - 1, ensures: 0 - 1, term: 0 - 1,
-        loops: [], env: 0 - 1, writes: [], mutParams: [], specFrom: []
-    });
-    if size(futureProto.bytes) = 0 || size(pollProto.bytes) = 0 || size(ctxProto.bytes) = 0 {
+    fIdx = ls.functions.lookupIndex(&fnName);
+    if fIdx < 0 { return ls; };
+    f = clone(*ls.functions.valueRefAt(fIdx));
+    if size(&futureProto.bytes) = 0 || size(&pollProto.bytes) = 0 || size(&ctxProto.bytes) = 0 {
         return lfail(ls, String::fromStr("Type error: async fn requires Future, Poll, and Context protocols"));
     };
 
@@ -2171,38 +2264,84 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
     specName = asyncSpecName(&fnName);
     stateName = asyncStateName(&fnName);
     pollName = lwCat3(lwCat(String::fromStr("<"), &futName), String::fromStr(" as "), lwCat(clone(*futureProto), String::fromStr(">::poll")));
+    checkName = lwCat3(lwCat(clone(*futureProto), String::fromStr(" for ")), &futName, String::fromStr("::poll"));
     outputTy = f.returns;
+    hasRawPost = lsHasValidations(&ls, src, f.ensures);
     hasSpec = HashMap::contains(&ls.types, &specName);
-    hasPost = hasSpec && lsHasValidations(&ls, src, f.ensures);
+    hasPost = hasSpec && hasRawPost;
 
-    ls = namedType(ls, clone(stateName), []);
+    isPoly = HashMap::contains(&ls.generics, &futName);
+    let genParams: List<String> = [];
+    let genArgTys: List<Int> = [];
+    if isPoly {
+        for si in 0..size(&f.sizes) {
+            sp = &get(f.sizes, si);
+            if isLifetimeParamName(sp) {
+                genParams.push(clone(*sp));
+                ls = lwLifetimeArg(ls, Lifetime::LParam { name: clone(*sp) });
+                genArgTys.push(ls.ty);
+            };
+        };
+        for ti in 0..size(&f.typeParams) {
+            tp = &get(f.typeParams, ti);
+            genParams.push(clone(*tp));
+            ls = paramType(ls, clone(*tp), ParamKind::TypeParam);
+            genArgTys.push(ls.ty);
+        };
+        for si in 0..size(&f.sizes) {
+            sp = &get(f.sizes, si);
+            if isRegionParamName(sp) {
+                genParams.push(clone(*sp));
+                ls = lwRegionArg(ls, Region::RParam { name: regionParamBase(sp) });
+                genArgTys.push(ls.ty);
+            };
+        };
+        isPoly = size(&genParams) > 0;
+    };
+    isBoundedFn = HashMap::contains(&ls.bounded, &fnName) || isPoly;
+
+    if isPoly || isBoundedFn {
+        if hasRawPost {
+            return lfail(ls, String::fromStr("Type error: postconditions on generic async fn are not yet supported"));
+        };
+        hasSpec = false;
+        hasPost = false;
+    } else if hasRawPost && !hasSpec {
+        return lfail(ls, String::fromStr("Type error: async fn postcondition missing spec type"));
+    };
+
+    ls = namedType(ls, clone(stateName), clone(genArgTys));
     stateTy = ls.ty;
-    ls = namedType(ls, clone(futName), []);
+    ls = namedType(ls, clone(futName), clone(genArgTys));
     futTy = ls.ty;
     specTy = 0 - 1;
     if hasSpec {
         ls = namedType(ls, clone(specName), []);
         specTy = ls.ty;
     };
+    stateInstName = typeNameOf(&ls, stateTy);
+    futInstName = typeNameOf(&ls, futTy);
     ls = namedType(ls, clone(*ctxProto), []);
     ctxTy = ls.ty;
     ls = namedType(ls, clone(*pollProto), [outputTy]);
     pollRetTy = ls.ty;
 
-    refParams = [];
-    ownedParams = [];
-    specParams = [];
-    for p in &f.params {
-        if hasInt(&f.borrowed, p) { refParams.push(p); } else { ownedParams.push(p); };
+    let refParams: List<Int> = [];
+    let refParamPos: List<Int> = [];
+    let ownedParams: List<Int> = [];
+    let specParams: List<Int> = [];
+    for pi in 0..size(&f.params) {
+        p = get(&f.params, pi);
+        if hasInt(&f.borrowed, p) { refParams.push(p); refParamPos.push(pi); } else { ownedParams.push(p); };
         if !isLinearLTy(&ls, localTyAt(&f.locals, p)) { specParams.push(p); };
     };
 
-    awaits = [];
-    numBlocks = size(f.blocks);
+    let awaits: List<CoroAwait> = [];
+    numBlocks = size(&f.blocks);
     for b in 0..numBlocks {
-        blk = get(&f.blocks, b);
-        if blk.present && blk.term.k = 5 {
-            awaits.push(CoroAwait { blockId: b, siteIdx: blk.term.y, nextBlock: blk.term.x });
+        blk = &get(f.blocks, b);
+        if (*blk).present && (*blk).term.k = 5 {
+            awaits.push(CoroAwait { blockId: b, siteIdx: (*blk).term.y, nextBlock: (*blk).term.x });
         };
     };
     numAwaits = size(&awaits);
@@ -2212,16 +2351,17 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
     let savedPerAwait: List<List<Int>> = [];
     for k in 0..numAwaits {
         ca = coroAwaitAt(&awaits, k);
-        if ca.siteIdx < 0 || ca.siteIdx >= size(ls.stmts) {
+        if ca.siteIdx < 0 || ca.siteIdx >= size(&ls.stmts) {
             return lfail(ls, String::fromStr("Lowering: invalid await site index"));
         };
         site = awaitSiteAt(&ls, ca.siteIdx);
         if mentionsFutureDirectly(&ls, site.futTy, &futName) {
             return lfail(ls, lwCat3(String::fromStr("Type error: recursive async fn "), &fnName, String::fromStr(" has infinite future size")));
         };
-        saved = [];
+        let saved: List<Int> = [];
         nextLive = intsAt(&liveIn, ca.nextBlock);
-        for v in &nextLive {
+        for vi in 0..size(&nextLive) {
+            v = get(&nextLive, vi);
             if v > 0 && v != site.dest && !hasInt(&refParams, v) && localPresentAt(&f.locals, v) {
                 vty = localTyAt(&f.locals, v);
                 vk = lwKind(&ls, vty);
@@ -2237,15 +2377,17 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
         savedPerAwait.push(sortInts(saved));
     };
 
-    loopHeaders = [];
+    let loopHeaders: List<Int> = [];
     let savedPerLoop: List<List<Int>> = [];
-    if numAwaits > 0 && size(f.loops) > 0 {
-        for lp in &f.loops {
-            if !hasInt(&loopHeaders, lp.header) {
-                loopHeaders.push(lp.header);
-                savedL = [];
-                hdrLive = intsAt(&liveIn, lp.header);
-                for v in &hdrLive {
+    if numAwaits > 0 && size(&f.loops) > 0 {
+        for lpi in 0..size(&f.loops) {
+            lp = &get(f.loops, lpi);
+            if !hasInt(&loopHeaders, (*lp).header) {
+                loopHeaders.push((*lp).header);
+                let savedL: List<Int> = [];
+                hdrLive = intsAt(&liveIn, (*lp).header);
+                for vi in 0..size(&hdrLive) {
+                    v = get(&hdrLive, vi);
                     if v > 0 && !hasInt(&refParams, v) && localPresentAt(&f.locals, v) {
                         vty = localTyAt(&f.locals, v);
                         vk = lwKind(&ls, vty);
@@ -2263,20 +2405,27 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
         };
     };
 
-    startVariant = lwCat(clone(stateName), String::fromStr("::Start"));
-    doneVariant = lwCat(clone(stateName), String::fromStr("::Done"));
+    declStartVariant = lwCat(clone(stateName), String::fromStr("::Start"));
+    declDoneVariant = lwCat(clone(stateName), String::fromStr("::Done"));
     totalVariants = 2 + numAwaits + size(&loopHeaders);
-    enumLine = String::fromStr("enum ");
+    enumLine = if isPoly { String::fromStr("genericenum ") } else { String::fromStr("enum ") };
     de0 = pushQuotedBytes(&mut enumLine, &stateName);
+    if isPoly {
+        deP0 = enumLine.pushByte(toByte(32));
+        deP1 = pushCoroGenericParamHeader(&mut enumLine, &genParams);
+    };
     de1 = enumLine.pushByte(toByte(32));
     de2 = pushIntDigits(&mut enumLine, totalVariants);
-    variantNames = [clone(startVariant)];
+    variantNames = [clone(declStartVariant)];
+    let allStateFieldTys: List<Int> = [];
     de3 = enumLine.pushByte(toByte(32));
-    de4 = pushQuotedBytes(&mut enumLine, &startVariant);
+    de4 = pushQuotedBytes(&mut enumLine, &declStartVariant);
     de5 = enumLine.pushByte(toByte(32));
     de6 = pushIntDigits(&mut enumLine, size(&ownedParams));
-    for p in &ownedParams {
+    for oi in 0..size(&ownedParams) {
+        p = get(&ownedParams, oi);
         pty = localTyAt(&f.locals, p);
+        allStateFieldTys.push(pty);
         dp0 = enumLine.pushStrView(" \"p");
         dp1 = pushIntDigits(&mut enumLine, p);
         dp2 = enumLine.pushStrView("\" ");
@@ -2295,13 +2444,16 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
         dk2 = enumLine.pushByte(toByte(32));
         dk3 = pushIntDigits(&mut enumLine, size(&saved) + 1);
         variantNames.push(avName);
-        for v in &saved {
+        for si in 0..size(&saved) {
+            v = get(&saved, si);
             vty = localTyAt(&f.locals, v);
+            allStateFieldTys.push(vty);
             dv0 = enumLine.pushStrView(" \"l");
             dv1 = pushIntDigits(&mut enumLine, v);
             dv2 = enumLine.pushStrView("\" ");
             dv3 = pushTyText(&mut enumLine, &ls, vty);
         };
+        allStateFieldTys.push(site.futTy);
         dk4 = enumLine.pushStrView(" \"fut\" ");
         dk5 = pushTyText(&mut enumLine, &ls, site.futTy);
     };
@@ -2316,8 +2468,10 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
         dl2 = enumLine.pushByte(toByte(32));
         dl3 = pushIntDigits(&mut enumLine, size(&savedL));
         variantNames.push(lpName);
-        for v in &savedL {
+        for si in 0..size(&savedL) {
+            v = get(&savedL, si);
             vty = localTyAt(&f.locals, v);
+            allStateFieldTys.push(vty);
             dv0 = enumLine.pushStrView(" \"l");
             dv1 = pushIntDigits(&mut enumLine, v);
             dv2 = enumLine.pushStrView("\" ");
@@ -2325,22 +2479,38 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
         };
     };
     de7 = enumLine.pushByte(toByte(32));
-    de8 = pushQuotedBytes(&mut enumLine, &doneVariant);
+    de8 = pushQuotedBytes(&mut enumLine, &declDoneVariant);
     de9 = enumLine.pushStrView(" 0");
-    variantNames.push(clone(doneVariant));
-    ls.types.insert(clone(stateName), TDecl { isStruct: false, fieldNames: [], fieldTypes: [], variants: variantNames, line: enumLine });
+    variantNames.push(clone(declDoneVariant));
+    if isPoly {
+        ls.genericFields.insert(clone(stateName), allStateFieldTys);
+        ls.generics.insert(clone(stateName), GenericRec { line: enumLine });
+    } else {
+        ls.types.insert(clone(stateName), TDecl { isStruct: false, fieldNames: [], fieldTypes: [], variants: variantNames, line: enumLine });
+    };
 
     futStructCount = size(&refParams) + 1 + (if hasSpec { 1 } else { 0 });
-    structLine = String::fromStr("struct ");
+    structLine = if isPoly { String::fromStr("generic ") } else { String::fromStr("struct ") };
     ds0 = pushQuotedBytes(&mut structLine, &futName);
+    if isPoly {
+        dsP0 = structLine.pushByte(toByte(32));
+        dsP1 = pushCoroGenericParamHeader(&mut structLine, &genParams);
+    };
     ds1 = structLine.pushByte(toByte(32));
     ds2 = pushIntDigits(&mut structLine, futStructCount);
-    refFieldTys = [];
-    for rp in &refParams {
-        u = localTyAt(&f.locals, rp);
-        ls = wrapType(ls, 10, u);
-        rty = ls.ty;
+    let refFieldTys: List<Int> = [];
+    let futFieldTys: List<Int> = [];
+    for ri in 0..size(&refParams) {
+        rp = get(&refParams, ri);
+        pPos = if ri < size(&refParamPos) { get(&refParamPos, ri) } else { 0 - 1 };
+        rty = coroParamRefTy(&ls, &fnName, pPos);
+        if rty < 0 {
+            u = localTyAt(&f.locals, rp);
+            ls = wrapType(ls, 10, u);
+            rty = ls.ty;
+        };
         refFieldTys.push(rty);
+        futFieldTys.push(rty);
         rname = localDisplayName(&f.locals, rp);
         dr0 = structLine.pushByte(toByte(32));
         dr1 = pushQuotedBytes(&mut structLine, &rname);
@@ -2348,12 +2518,19 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
         dr3 = pushTyText(&mut structLine, &ls, rty);
     };
     if hasSpec {
+        futFieldTys.push(specTy);
         dsS0 = structLine.pushStrView(" \"spec\" ");
         dsS1 = pushTyText(&mut structLine, &ls, specTy);
     };
+    futFieldTys.push(stateTy);
     ds3 = structLine.pushStrView(" \"state\" ");
     ds4 = pushTyText(&mut structLine, &ls, stateTy);
-    ls.types.insert(clone(futName), TDecl { isStruct: true, fieldNames: [], fieldTypes: [], variants: [], line: structLine });
+    if isPoly {
+        ls.genericFields.insert(clone(futName), futFieldTys);
+        ls.generics.insert(clone(futName), GenericRec { line: structLine });
+    } else {
+        ls.types.insert(clone(futName), TDecl { isStruct: true, fieldNames: [], fieldTypes: [], variants: [], line: structLine });
+    };
 
     unmod = coroUnmodifiedOwnedParams(&ls, &f, &ownedParams);
     callIdx = if hasSpec && numAwaits > 0 { buildCoroCallIndex(&ls, &f) } else { emptyCoroCallIndex() };
@@ -2389,10 +2566,10 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
                 pnm = localDisplayName(&f.locals, p);
                 pfield = lwCat(String::fromStr("p"), intText(p));
                 ls = lsATerm(ls, String::fromStr("state"));
-                ls = lsIsVariant(ls, &startVariant, ls.id);
+                ls = lsIsVariant(ls, &declStartVariant, ls.id);
                 isSt = ls.id;
                 ls = lsATerm(ls, String::fromStr("state"));
-                ls = lsProject(ls, &startVariant, &pfield, ls.id);
+                ls = lsProject(ls, &declStartVariant, &pfield, ls.id);
                 stFld = ls.id;
                 ls = lsATerm(ls, String::fromStr("spec"));
                 ls = lsField(ls, &specName, &pnm, ls.id);
@@ -2535,17 +2712,33 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
         };
     };
 
-    ls = coroEmitCtor(ls, &fnName, &futName, &specName, futureProto, &startVariant, futTy, stateTy, specTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &refParams, &refFieldTys);
-    return coroEmitPoll(ls, holdsIndex, &callIdx, futureProto, &futName, &specName, &stateName, &pollName, &startVariant, &doneVariant, futTy, stateTy, ctxTy, pollRetTy, outputTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &unmod, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop);
+    startInstVariant = lwCat(clone(stateInstName), String::fromStr("::Start"));
+    doneInstVariant = lwCat(clone(stateInstName), String::fromStr("::Done"));
+    ls = coroEmitCtor(ls, &fnName, &futInstName, &specName, futureProto, &startInstVariant, futTy, stateTy, specTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &refParams, &refFieldTys);
+    ls = coroEmitPoll(ls, holdsIndex, &callIdx, futureProto, &futName, &futInstName, &specName, &stateInstName, &pollName, &startInstVariant, &doneInstVariant, futTy, stateTy, ctxTy, pollRetTy, outputTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &unmod, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop, isBoundedFn);
+    if isBoundedFn {
+        bIdx = ls.bounded.lookupIndex(&fnName);
+        bSizes = if bIdx >= 0 { clone((*ls.bounded.valueRefAt(bIdx)).sizes) } else { [] };
+        bCopies = if bIdx >= 0 { clone((*ls.bounded.valueRefAt(bIdx)).copyParams) } else { [] };
+        bLifted = if bIdx >= 0 { clone((*ls.bounded.valueRefAt(bIdx)).lifted) } else { [] };
+        bPacks = if bIdx >= 0 { clone((*ls.bounded.valueRefAt(bIdx)).packLoops) } else { [] };
+        ls.bounded.insert(clone(pollName), BoundedRec { sizes: clone(bSizes), copyParams: clone(bCopies), lifted: bLifted, packLoops: bPacks });
+        ls.bounded.insert(clone(checkName), BoundedRec { sizes: clone(bSizes), copyParams: clone(bCopies), lifted: [], packLoops: [] });
+        ls.bounded.insert(clone(fnName), BoundedRec { sizes: bSizes, copyParams: bCopies, lifted: [], packLoops: [] });
+    };
+    return ls;
 };
 fn collectAsyncFnNames(src: &List<AstNode>, stmts: &List<Int>) -> List<String> ~ {
     seen = HashSet::new();
-    for s in stmts {
-        stmt = stmtAt(src, s);
+    for si in 0..size(stmts) {
+        stmt = stmtAt(src, get(stmts, si));
         if stmt is AstStatement::AttrDef {
             ad = stmt as AstStatement::AttrDef;
             if attrsHaveAsync(src, ad.attrs) {
                 inner = stmtAt(src, ad.s);
+                if inner is AstStatement::BoundedDef {
+                    inner = stmtAt(src, (inner as AstStatement::BoundedDef).s);
+                };
                 if inner is AstStatement::Assign {
                     seen.insert(nameText(src, (inner as AstStatement::Assign).n));
                 };

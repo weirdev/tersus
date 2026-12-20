@@ -4,15 +4,16 @@ import data::codec::codec { Token, pushIntDigits };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { keyOrder };
-import mir::full::tokens { integerAt, numberAt, sliceTokens, textAt, textStrAt, wordIs };
+import mir::full::tokens { argEnd, integerAt, numberAt, sliceTokens, textAt, textStrAt, typeEnd, wordIs };
 import mir::instances::complete { completeInstances };
 import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::mono::mono { monomorphize };
-import mir::encode::wire { FnInfo, parseFnInfo, parseNameList };
-import mir::encode::types { listHasString };
+import mir::encode::wire { FnInfo, isModelBoxName, isModelSequenceName, parseFnInfo, parseNameList };
+import mir::encode::types { baseNameOf, listHasString };
 import mir::moves::base {
     MoveProgram, MoveCache, buildMoveProgram, buildMoveCache,
-    parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, localTypeOf
+    ownerOf, ownsHeap, holdsDrop,
+    linearParts, parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, localTypeOf
 };
 import mir::moves::engine { checkFunction };
 
@@ -381,8 +382,260 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
     };
     return errs;
 };
-fn programNeedsSpawnCheckInMoves(program: &FullProgram) -> Bool ~ {
-    if programHasSpawnOrPack(program) { return true; };
+fn coroBaseEndsWith<'a>(name: &String, suffix: &Str<'a>) -> Bool ~ {
+    bs = &name.bytes;
+    n = size(bs);
+    cut = n;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm cut >= 0; affirm cut <= n; }] shrinks n - i {
+        if get(bs, i) = toByte(60) { cut = i; i = n; } else { i = i + 1; };
+    };
+    return name.sub(0, cut).endsWith(suffix);
+};
+fn isCoroStateOrFutureBase(name: &String) -> Bool ~ {
+    return coroBaseEndsWith(name, "$State") || coroBaseEndsWith(name, "$Future");
+};
+fn programHasCoroTypes(program: &FullProgram) -> Bool ~ {
+    for ti in 0..size(&program.types) {
+        if isCoroStateOrFutureBase(&(*(&get(program.types, ti))).name) { return true; };
+    };
+    for gi in 0..size(&program.generics) {
+        if isCoroStateOrFutureBase(&(*(&get(program.generics, gi))).name) { return true; };
+    };
+    return false;
+};
+fn coroTypeHasValueCycle(mp: &MoveProgram, ty: &List<Token>, color: &mut HashMap<String, Int>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = &(*(&get(*ty, 0))).text;
+    if (*tag).eqStr("ref") || (*tag).eqStr("sref") || (*tag).eqStr("lref") || (*tag).eqStr("mutref") || (*tag).eqStr("addr") || (*tag).eqStr("block") || (*tag).eqStr("blockr") || (*tag).eqStr("fn") || (*tag).eqStr("fnc") || (*tag).eqStr("closure") || (*tag).eqStr("closuremut") || (*tag).eqStr("closureonce") {
+        return false;
+    };
+    if (*tag).eqStr("array") {
+        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+        return coroTypeHasValueCycle(mp, &elem, color);
+    };
+    if (*tag).eqStr("uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return coroTypeHasValueCycle(mp, &inner, color);
+    };
+    if (*tag).eqStr("tuple") {
+        n = numberAt(ty, 1);
+        at = 2;
+        if n > 0 {
+            for i in 0..n {
+                end = typeEnd(ty, at);
+                if end > at {
+                    et = sliceTokens(ty, at, end);
+                    if coroTypeHasValueCycle(mp, &et, color) { return true; };
+                    at = end;
+                };
+            };
+        };
+        return false;
+    };
+    if (*tag).eqStr("variant") {
+        if size(ty) < 2 { return false; };
+        v = &(*(&get(*ty, 1))).text;
+        own = ownerOf(mp, v);
+        if size(&own.bytes) = 0 { return false; };
+        vbase = baseNameOf(&own);
+        if isModelBoxName(&mp.storage, &vbase) || isModelSequenceName(&mp.storage, &vbase) { return false; };
+        return coroDeclHasValueCycle(mp, &own, color);
+    };
+    if (*tag).eqStr("named") {
+        if size(ty) < 2 { return false; };
+        base = &(*(&get(*ty, 1))).text;
+        if isModelBoxName(&mp.storage, base) || isModelSequenceName(&mp.storage, base) { return false; };
+        inst = instanceNameAt(ty, 0);
+        return coroDeclHasValueCycle(mp, &inst, color);
+    };
+    return false;
+};
+fn coroDeclHasValueCycle(mp: &MoveProgram, name: &String, color: &mut HashMap<String, Int>) -> Bool ~ {
+    cIdx = color.lookupIndex(name);
+    if cIdx >= 0 {
+        c = *color.valueRefAt(cIdx);
+        if c = 1 { return true; };
+        if c = 2 { return false; };
+    };
+    dIdx = mp.table.decls.lookupIndex(name);
+    if dIdx < 0 { return false; };
+    color.insert(clone(*name), 1);
+    d = mp.table.decls.valueRefAt(dIdx);
+    if (*d).isStruct {
+        nF = size(&(*d).structFields);
+        for fi in 0..nF {
+            if fi < size(&(*d).structFields) {
+                f = &get((*d).structFields, fi);
+                if coroTypeHasValueCycle(mp, &(*f).ty, color) { color.remove(name); return true; };
+            };
+        };
+    } else {
+        nV = size(&(*d).enumVariants);
+        for vi in 0..nV {
+            if vi < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, vi);
+                nVF = size(&(*vr).fields);
+                for fi in 0..nVF {
+                    if fi < size(&(*vr).fields) {
+                        f = &get((*vr).fields, fi);
+                        if coroTypeHasValueCycle(mp, &(*f).ty, color) { color.remove(name); return true; };
+                    };
+                };
+            };
+        };
+    };
+    color.insert(clone(*name), 2);
+    return false;
+};
+fn coroTypeHasLinear(mp: &MoveProgram, linearSet: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>, seen: &mut HashSet<String>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = &(*(&get(*ty, 0))).text;
+    if (*tag).eqStr("block") || (*tag).eqStr("blockr") { return true; };
+    if (*tag).eqStr("ref") || (*tag).eqStr("sref") || (*tag).eqStr("lref") || (*tag).eqStr("mutref") || (*tag).eqStr("addr") || (*tag).eqStr("fn") || (*tag).eqStr("fnc") || (*tag).eqStr("closure") || (*tag).eqStr("closuremut") || (*tag).eqStr("closureonce") {
+        return false;
+    };
+    if (*tag).eqStr("array") {
+        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+        return coroTypeHasLinear(mp, linearSet, drops, &elem, seen);
+    };
+    if (*tag).eqStr("uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || coroTypeHasLinear(mp, linearSet, drops, &inner, seen);
+    };
+    if (*tag).eqStr("tuple") {
+        n = numberAt(ty, 1);
+        at = 2;
+        if n > 0 {
+            for i in 0..n {
+                end = typeEnd(ty, at);
+                if end > at {
+                    et = sliceTokens(ty, at, end);
+                    if coroTypeHasLinear(mp, linearSet, drops, &et, seen) { return true; };
+                    at = end;
+                };
+            };
+        };
+        return false;
+    };
+    if (*tag).eqStr("variant") {
+        if size(ty) < 2 { return false; };
+        v = &(*(&get(*ty, 1))).text;
+        own = ownerOf(mp, v);
+        if size(&own.bytes) = 0 { return false; };
+        vbase = baseNameOf(&own);
+        if HashSet::contains(linearSet, &vbase) { return true; };
+        if isModelBoxName(&mp.storage, &vbase) || isModelSequenceName(&mp.storage, &vbase) || HashSet::contains(drops, &vbase) {
+            return false;
+        };
+        return coroDeclHasLinear(mp, linearSet, drops, &own, seen);
+    };
+    if (*tag).eqStr("named") {
+        if size(ty) < 2 { return false; };
+        base = &(*(&get(*ty, 1))).text;
+        if HashSet::contains(linearSet, base) { return true; };
+        if isModelBoxName(&mp.storage, base) || isModelSequenceName(&mp.storage, base) || HashSet::contains(drops, base) {
+            nA = numberAt(ty, 2);
+            p = 3;
+            if nA > 0 {
+                for ai in 0..nA {
+                    if wordIs(ty, p, "type") {
+                        te = typeEnd(ty, p + 1);
+                        if te > p + 1 {
+                            argTy = sliceTokens(ty, p + 1, te);
+                            if coroTypeHasLinear(mp, linearSet, drops, &argTy, seen) { return true; };
+                        };
+                    };
+                    p = argEnd(ty, p);
+                };
+            };
+            return false;
+        };
+        inst = instanceNameAt(ty, 0);
+        return coroDeclHasLinear(mp, linearSet, drops, &inst, seen);
+    };
+    return false;
+};
+fn coroDeclHasLinear(mp: &MoveProgram, linearSet: &HashSet<String>, drops: &HashSet<String>, name: &String, seen: &mut HashSet<String>) -> Bool ~ {
+    if HashSet::contains(seen, name) { return false; };
+    dIdx = mp.table.decls.lookupIndex(name);
+    if dIdx < 0 { return false; };
+    seen.insert(clone(*name));
+    d = mp.table.decls.valueRefAt(dIdx);
+    if (*d).isStruct {
+        nF = size(&(*d).structFields);
+        for fi in 0..nF {
+            if fi < size(&(*d).structFields) {
+                f = &get((*d).structFields, fi);
+                if coroTypeHasLinear(mp, linearSet, drops, &(*f).ty, seen) { return true; };
+            };
+        };
+    } else {
+        nV = size(&(*d).enumVariants);
+        for vi in 0..nV {
+            if vi < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, vi);
+                nVF = size(&(*vr).fields);
+                for fi in 0..nVF {
+                    if fi < size(&(*vr).fields) {
+                        f = &get((*vr).fields, fi);
+                        if coroTypeHasLinear(mp, linearSet, drops, &(*f).ty, seen) { return true; };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, errs: List<String>) -> List<String> ~ {
+    linearSet = trailerNameSet(&program.trailer, 1);
+    drops = trailerNameSet(&program.trailer, 2);
+    let color: HashMap<String, Int> = HashMap::new();
+    nTypes = size(&program.types);
+    for ti in 0..nTypes {
+        if ti < size(&program.types) {
+            tname = &(*(&get(program.types, ti))).name;
+            if isCoroStateOrFutureBase(tname) {
+                if coroDeclHasValueCycle(mp, tname, &mut color) {
+                    errs.push("recursive async fn future ".concatString(tname).concatStr(" has infinite size (cyclic value containment)"));
+                };
+            };
+        };
+    };
+    for ti in 0..nTypes {
+        if ti < size(&program.types) {
+            tname = &(*(&get(program.types, ti))).name;
+            if coroBaseEndsWith(tname, "$State") {
+                dIdx = mp.table.decls.lookupIndex(tname);
+                if dIdx >= 0 {
+                    d = mp.table.decls.valueRefAt(dIdx);
+                    if !(*d).isStruct {
+                        nV = size(&(*d).enumVariants);
+                        for vi in 0..nV {
+                            if vi < size(&(*d).enumVariants) {
+                                vr = &get((*d).enumVariants, vi);
+                                if !(*vr).name.endsWith("::Done") {
+                                    nF = size(&(*vr).fields);
+                                    for fi in 0..nF {
+                                        if fi < size(&(*vr).fields) {
+                                            f = &get((*vr).fields, fi);
+                                            let seenLin: HashSet<String> = HashSet::new();
+                                            if coroTypeHasLinear(mp, &linearSet, &drops, &(*f).ty, &mut seenLin) {
+                                                errs.push("linear value cannot be held across await in ".concatString(tname));
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return errs;
+};
+fn entryMayHoldThreadHandle(program: &FullProgram) -> Bool ~ {
     entryInfo = parseFnInfo(&program.entry);
     if !entryInfo.hasReturn { return false; };
     if size(&entryInfo.retType) = 1 && (wordIs(&entryInfo.retType, 0, "int") || wordIs(&entryInfo.retType, 0, "bool") || wordIs(&entryInfo.retType, 0, "byte")) {
@@ -396,32 +649,43 @@ fn hasGenericFunctionInMoves(fns: &List<FullFunction>) -> Bool ~ {
     };
     return false;
 };
-fn checkSpawnsOnProgram(program: &FullProgram) -> List<String> ~ {
-    mp = buildMoveProgram(program);
+fn checkSpawnsOnProgramWith(program: &FullProgram, mp: &MoveProgram) -> List<String> ~ {
     names = [];
     for fi in 0..size(&program.functions) { names.push(textAt(&(*(&get(program.functions, fi))).header, 1)); };
     errs = [];
     for idx in keyOrder(&names, false) {
         if idx >= 0 && idx < size(&program.functions) {
-            errs = checkSpawnsInFn(&mp, get(&program.functions, idx), errs);
+            errs = checkSpawnsInFn(mp, get(&program.functions, idx), errs);
         };
     };
-    errs = checkSpawnsInFn(&mp, &program.entry, errs);
+    errs = checkSpawnsInFn(mp, &program.entry, errs);
     entryInfo = parseFnInfo(&program.entry);
-    if entryInfo.hasReturn && mayHoldThreadHandle(&mp, &entryInfo.retType) {
+    if entryInfo.hasReturn && mayHoldThreadHandle(mp, &entryInfo.retType) {
         errs.push(String::fromStr("The program cannot return a live thread handle; join it before returning"));
     };
     return errs;
 };
 fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
-    if !programNeedsSpawnCheckInMoves(&program) {
+    hasCoro = programHasCoroTypes(&program);
+    hasSpawn = programHasSpawnOrPack(&program);
+    if !hasCoro && !hasSpawn && !entryMayHoldThreadHandle(&program) {
         return MoveCheckResult { ok: true, program: program, error: String::new() };
     };
-    errs = checkSpawnsOnProgram(&program);
-    if size(&errs) = 0 && programHasSpawnOrPack(&program) && hasGenericFunctionInMoves(&program.functions) {
+    mp = buildMoveProgram(&program);
+    errs = checkSpawnsOnProgramWith(&program, &mp);
+    if hasCoro {
+        errs = checkCoroStateSafetyWith(&program, &mp, errs);
+    };
+    if size(&errs) = 0 && (hasSpawn || hasCoro) && hasGenericFunctionInMoves(&program.functions) {
         monoRes = monomorphize(clone(program));
-        if monoRes.ok {
-            errs = checkSpawnsOnProgram(&monoRes.program);
+        if !monoRes.ok {
+            return MoveCheckResult { ok: false, program: program, error: monoRes.error };
+        };
+        monoProg = if hasCoro { completeInstances(monoRes.program) } else { monoRes.program };
+        mpMono = buildMoveProgram(&monoProg);
+        errs = checkSpawnsOnProgramWith(&monoProg, &mpMono);
+        if hasCoro {
+            errs = checkCoroStateSafetyWith(&monoProg, &mpMono, errs);
         };
     };
     if size(&errs) = 0 {
