@@ -1,10 +1,10 @@
-import data::ast::ast { AstNode, AstEntries, AstEntry };
-import data::codec::codec { Token };
-import data::reader::reader { nameValue, parseAstLines, tokenizeMir, transportNames };
+import data::ast::ast { AstNode, AstEntries, AstEntry, AstProgram };
+import data::codec::codec { Parsed, Token };
+import data::reader::reader { nameValue, parseAstLines, parseAstStr, tokenizeMir, tokenizeMirStr, transportNames };
 import mir::full::full { FullRecord, FullProgram, fullAt };
 import mir::full::read { noFull };
 import mir::full::records { keyOrder };
-import mir::full::tokens { integerAt, name, quotedAt, textAt, word, wordIs };
+import mir::full::tokens { integerAt, name, quotedAt, textAt, textStrAt, word, wordIs };
 
 struct ElaboratedUnit {
     pub pkg: String,
@@ -84,13 +84,7 @@ fn sortStrings(xs: &List<String>) -> List<String> ~ {
     };
     return out;
 };
-fn applyOwnershipHandoff(modLabel: &String, mirLines: &List<String>, hasOwnership: Bool, ownershipLines: &List<String>) -> HandoffResult ~ {
-    let mirRows: List<List<Token>> = List::withCapacity(size(mirLines));
-    for line in mirLines {
-        tok = tokenizeMir(line);
-        if tok.out is Option::None { return handoffErr(String::fromStr("ownership handoff: could not tokenize MIR3")); };
-        mirRows.push((tok.out as Option::Some).value);
-    };
+fn applyOwnershipHandoffCore<'a>(modLabel: &Str<'a>, mirRows: List<List<Token>>, hasOwnership: Bool, ast: Parsed<AstProgram>) -> HandoffResult ~ {
     parsed = fullAt(&mirRows);
     if parsed.out is Option::None { return handoffErr(String::fromStr("ownership handoff: could not read lowered MIR3")); };
     program = (parsed.out as Option::Some).value;
@@ -103,7 +97,6 @@ fn applyOwnershipHandoff(modLabel: &String, mirLines: &List<String>, hasOwnershi
     if !hasOwnership {
         return HandoffResult { ok: true, error: String::new(), program: program };
     };
-    ast = parseAstLines(ownershipLines);
     if ast.out is Option::None {
         return handoffErr(String::fromStr("AstData: malformed ownership facts"));
     };
@@ -126,7 +119,14 @@ fn applyOwnershipHandoff(modLabel: &String, mirLines: &List<String>, hasOwnershi
     let protoRows: List<FullRecord> = [];
     for entry in &protoEntries {
         if size(entry.values) > 1 {
-            return handoffErr("Type error: the protocol ".concatString(&entry.key).concatStr(" has more than one provider"));
+            ek = size(&entry.key.bytes);
+            eCap = if ek <= 1073741824 { 52 + ek } else { 0 };
+            if eCap < 0 { eCap = 0; };
+            errMsg = String { bytes: List::withCapacity(eCap) };
+            dE0 = errMsg.pushStrView("Type error: the protocol ");
+            dE1 = errMsg.pushStr(&entry.key);
+            dE2 = errMsg.pushStrView(" has more than one provider");
+            return handoffErr(errMsg);
         };
         if size(entry.values) != 1 {
             return handoffErr(String::fromStr("AstData: malformed protocol providers"));
@@ -158,7 +158,17 @@ fn applyOwnershipHandoff(modLabel: &String, mirLines: &List<String>, hasOwnershi
         };
     };
     if size(missing) > 0 {
-        return handoffErr("in module ".concatString(modLabel).concatStr(": the ownership facts omit the declared types ").concat(joinWithSpace(&missing)));
+        joined = joinWithSpace(&missing);
+        ml = modLabel.bytes.len;
+        jl = size(&joined.bytes);
+        eCap = if ml <= 1073741824 && jl <= 1073741824 { 56 + ml + jl } else { 0 };
+        if eCap < 0 { eCap = 0; };
+        errMsg = String { bytes: List::withCapacity(eCap) };
+        dE0 = errMsg.pushStrView("in module ");
+        dE1 = errMsg.pushStrView(modLabel);
+        dE2 = errMsg.pushStrView(": the ownership facts omit the declared types ");
+        dE3 = errMsg.pushStr(&joined);
+        return handoffErr(errMsg);
     };
 
     // Lowering.withFacts: keep only instances ('<' in name), declared, or nested types.
@@ -182,6 +192,17 @@ fn applyOwnershipHandoff(modLabel: &String, mirLines: &List<String>, hasOwnershi
     program.checked = true;
     return HandoffResult { ok: true, error: String::new(), program: program };
 };
+fn applyOwnershipHandoff(modLabel: &String, mirLines: &List<String>, hasOwnership: Bool, ownershipLines: &List<String>) -> HandoffResult ~ {
+    let mirRows: List<List<Token>> = List::withCapacity(size(mirLines));
+    for line in mirLines {
+        tok = tokenizeMir(line);
+        if tok.out is Option::None { return handoffErr(String::fromStr("ownership handoff: could not tokenize MIR3")); };
+        mirRows.push((tok.out as Option::Some).value);
+    };
+    ast = if hasOwnership { parseAstLines(ownershipLines) } else { Parsed<AstProgram> { out: Option::None, pos: 0 } };
+    mlv = modLabel.asStr();
+    return applyOwnershipHandoffCore(&mlv, mirRows, hasOwnership, ast);
+};
 fn sliceReplyLines(lines: &List<String>, start: Int, count: Int) -> List<String> ~ {
     if count <= 0 { return []; };
     cap = if count <= size(lines) { count } else { size(lines) };
@@ -194,8 +215,8 @@ fn sliceReplyLines(lines: &List<String>, start: Int, count: Int) -> List<String>
     };
     return out;
 };
-fn renderModLabel(pkg: &String, hasSub: Bool, sub: &String) -> String ~ {
-    if !hasSub { return clone(pkg); };
+fn renderModLabelCow(pkg: &String, hasSub: Bool, sub: &String) -> CowStr from pkg ~ {
+    if !hasSub { return CowStr::Borrowed { value: pkg.asStr() }; };
     np = size(&pkg.bytes);
     ns = size(&sub.bytes);
     cap = if ns <= 9223372036854775805 - np { np + 2 + ns } else { np };
@@ -204,31 +225,44 @@ fn renderModLabel(pkg: &String, hasSub: Bool, sub: &String) -> String ~ {
     d0 = out.pushStr(pkg);
     d1 = out.pushStrView("::");
     d2 = out.pushStr(sub);
-    return out;
+    return CowStr::Owned { value: out };
+};
+fn renderModLabel(pkg: &String, hasSub: Bool, sub: &String) -> String ~ {
+    return renderModLabelCow(pkg, hasSub, sub).intoOwned();
 };
 fn replyErr(msg: String) -> ReplyParseResult ~ {
     return ReplyParseResult { ok: false, error: msg, units: [] };
 };
-fn extractQuotedError(line: &String) -> String ~ {
-    tok = tokenizeMir(line);
-    msg = clone(line);
+fn extractQuotedErrorStr<'a>(line: &Str<'a>) -> String ~ {
+    tok = tokenizeMirStr(line);
     if tok.out is Option::Some {
         tv = (tok.out as Option::Some).value;
         if size(&tv) >= 2 && quotedAt(&tv, 1) {
-            msg = textAt(&tv, 1);
+            mv = textStrAt(&tv, 1);
+            sp = mv.stripPrefix("parse error ");
+            if sp is Option::Some {
+                rest = (sp as Option::Some).value;
+                return "Parse error ".concat(&rest);
+            };
+            return mv.toString();
         };
     };
-    if msg.startsWith("parse error ") && size(&msg.bytes) >= 12 {
-        rest = msg.slice(12, size(&msg.bytes));
-        return "Parse error ".concatString(&rest);
+    sp2 = line.stripPrefix("parse error ");
+    if sp2 is Option::Some {
+        rest2 = (sp2 as Option::Some).value;
+        return "Parse error ".concat(&rest2);
     };
-    return msg;
+    return line.toString();
+};
+fn extractQuotedError(line: &String) -> String ~ {
+    lv = line.asStr();
+    return extractQuotedErrorStr(&lv);
 };
 
 // Parses F0's `tersus-elaborated 1` reply in memory into checked ElaboratedUnits.
-fn parseLoweringStd(line: &String) -> List<String> ~ {
+fn parseLoweringStdStr<'a>(line: &Str<'a>) -> List<String> ~ {
     let out: List<String> = [];
-    tok = tokenizeMir(line);
+    tok = tokenizeMirStr(line);
     if tok.out is Option::None { return out; };
     ts = (tok.out as Option::Some).value;
     if size(&ts) < 2 || !wordIs(&ts, 0, "lowering") { return out; };
@@ -240,16 +274,212 @@ fn parseLoweringStd(line: &String) -> List<String> ~ {
     at = 2;
     for i in 0..n {
         if at + 1 < size(&ts) {
-            if quotedAt(&ts, at) && textAt(&ts, at).eqStr("std") && quotedAt(&ts, at + 1) {
-                sub = textAt(&ts, at + 1);
-                if seen.insert(sub.clone()) {
-                    out.push(sub);
+            if quotedAt(&ts, at) && textStrAt(&ts, at).same("std") && quotedAt(&ts, at + 1) {
+                subView = textStrAt(&ts, at + 1);
+                if hashSetInsertStr(&mut seen, &subView) {
+                    out.push(subView.toString());
                 };
             };
             at = at + 2;
         };
     };
     return out;
+};
+fn parseLoweringStd(line: &String) -> List<String> ~ {
+    lv = line.asStr();
+    return parseLoweringStdStr(&lv);
+};
+fn formatModuleErr<'a>(label: &Str<'a>, errText: &String) -> String ~ {
+    nl = label.bytes.len;
+    ne = size(&errText.bytes);
+    cap = if nl <= 1073741824 && ne <= 1073741824 { 12 + nl + ne } else { 0 };
+    if cap < 0 { cap = 0; };
+    out = String { bytes: List::withCapacity(cap) };
+    d0 = out.pushStrView("in module ");
+    d1 = out.pushStrView(label);
+    d2 = out.pushStrView(": ");
+    d3 = out.pushStr(errText);
+    return out;
+};
+fn parsePackageReplyText(text: &String) -> ReplyParseResult ~ {
+    return parsePackageReplyTextWithIface(text, false);
+};
+fn parsePackageReplyTextWithIface(text: &String, keepIface: Bool) -> ReplyParseResult ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    ls = Lines::new();
+    if ls.pos >= n {
+        return replyErr(String::fromStr("elaborator returned empty reply"));
+    };
+    firstLine = ls.nextLine(&tv);
+    if ls.pos >= n {
+        if !firstLine.same("tersus-elaborated 1") {
+            return replyErr("elaborator error: ".concat(&firstLine));
+        };
+        return replyErr(String::fromStr("elaborator returned empty reply"));
+    };
+    if !firstLine.same("tersus-elaborated 1") {
+        return replyErr("elaborator error: ".concat(&firstLine));
+    };
+    let units: List<ElaboratedUnit> = [];
+    while ls.pos < n [{ affirm n = tv.bytes.len; }] ~ {
+        line = ls.nextLine(&tv);
+        if line.same("end") {
+            if ls.pos < n { return replyErr(String::fromStr("ownership handoff: trailing lines after end")); };
+            return ReplyParseResult { ok: true, error: String::new(), units: units };
+        };
+        if line.startsWith("notLoaded ") || line.startsWith("refused ") || line.startsWith("unmodelled ") {
+            return replyErr(extractQuotedErrorStr(&line));
+        };
+        modTok = tokenizeMirStr(&line);
+        if modTok.out is Option::None { return replyErr(String::fromStr("ownership handoff: malformed module line")); };
+        mt = (modTok.out as Option::Some).value;
+        if size(&mt) != 3 || !wordIs(&mt, 0, "module") || !quotedAt(&mt, 1) {
+            return replyErr("ownership handoff: expected module header, got ".concat(&line));
+        };
+        pkg = textAt(&mt, 1);
+        hasSub = false;
+        sub = String::new();
+        if wordIs(&mt, 2, "none") {
+            hasSub = false;
+        } else if quotedAt(&mt, 2) {
+            hasSub = true;
+            sub = textAt(&mt, 2);
+        } else {
+            return replyErr(String::fromStr("ownership handoff: malformed module submodule"));
+        };
+        if ls.pos >= n {
+            return replyErr(String::fromStr("ownership handoff: missing lowering line"));
+        };
+        lowLine = ls.nextLine(&tv);
+        if !lowLine.startsWith("lowering ") {
+            return replyErr(String::fromStr("ownership handoff: missing lowering line"));
+        };
+        loweringStd = parseLoweringStdStr(&lowLine);
+        if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: truncated after lowering")); };
+        statusLine = ls.nextLine(&tv);
+        if !statusLine.same("accepted") {
+            errText = extractQuotedErrorStr(&statusLine);
+            labelCow = renderModLabelCow(&pkg, hasSub, &sub);
+            lv = labelCow.asStr();
+            if lv.bytes.len > 0 {
+                return replyErr(formatModuleErr(&lv, &errText));
+            };
+            return replyErr(errText);
+        };
+        if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: missing interface block")); };
+        let ifaceLines: List<String> = [];
+        ifaceHdr = ls.nextLine(&tv);
+        if ifaceHdr.same("interface none") {
+        } else if ifaceHdr.same("interface") {
+            if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: missing interface data header")); };
+            ihLine = ls.nextLine(&tv);
+            ihTok = tokenizeMirStr(&ihLine);
+            if ihTok.out is Option::None { return replyErr(String::fromStr("ownership handoff: malformed interface data header")); };
+            ih = (ihTok.out as Option::Some).value;
+            inN = integerAt(&ih, 1);
+            if size(&ih) != 2 || !wordIs(&ih, 0, "data") || inN is Option::None {
+                return replyErr(String::fromStr("ownership handoff: malformed interface data count"));
+            };
+            inNV = (inN as Option::Some).value;
+            if inNV < 0 || inNV > n - ls.pos {
+                return replyErr(String::fromStr("ownership handoff: malformed interface data count"));
+            };
+            if keepIface && inNV > 0 {
+                ifaceLines = List::withCapacity(inNV);
+            };
+            for ii in 0..inNV {
+                if ls.pos >= n {
+                    return replyErr(String::fromStr("ownership handoff: malformed interface data count"));
+                };
+                il = ls.nextLine(&tv);
+                if keepIface { ifaceLines.push(il.toString()); };
+            };
+        } else {
+            return replyErr(String::fromStr("ownership handoff: unexpected interface section"));
+        };
+
+        if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: missing mir block")); };
+        mirHdrLine = ls.nextLine(&tv);
+        if mirHdrLine.startsWith("mir refused ") {
+            return replyErr(extractQuotedErrorStr(&mirHdrLine));
+        };
+        mhTok = tokenizeMirStr(&mirHdrLine);
+        if mhTok.out is Option::None { return replyErr(String::fromStr("ownership handoff: malformed mir header")); };
+        mh = (mhTok.out as Option::Some).value;
+        mirN = integerAt(&mh, 1);
+        if size(&mh) != 2 || !wordIs(&mh, 0, "mir") || mirN is Option::None {
+            return replyErr(String::fromStr("ownership handoff: malformed mir count"));
+        };
+        mirNV = (mirN as Option::Some).value;
+        if mirNV <= 0 || mirNV > n - ls.pos {
+            return replyErr(String::fromStr("ownership handoff: malformed mir count"));
+        };
+        let mirRows: List<List<Token>> = List::withCapacity(mirNV);
+        for mi in 0..mirNV {
+            if ls.pos >= n {
+                return replyErr(String::fromStr("ownership handoff: malformed mir count"));
+            };
+            ml = ls.nextLine(&tv);
+            mtok = tokenizeMirStr(&ml);
+            if mtok.out is Option::None { return replyErr(String::fromStr("ownership handoff: could not tokenize MIR3")); };
+            mirRows.push((mtok.out as Option::Some).value);
+        };
+
+        hasOwnership = false;
+        ownStart = ls.pos;
+        ownEnd = ls.pos;
+        if ls.pos < n {
+            peekPos = ls.pos;
+            peekLine = ls.nextLine(&tv);
+            if peekLine.same("ownership") {
+                if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: missing ownership data header")); };
+                ohLine = ls.nextLine(&tv);
+                ohTok = tokenizeMirStr(&ohLine);
+                if ohTok.out is Option::None { return replyErr(String::fromStr("ownership handoff: malformed ownership data header")); };
+                oh = (ohTok.out as Option::Some).value;
+                ownN = integerAt(&oh, 1);
+                if size(&oh) != 2 || !wordIs(&oh, 0, "data") || ownN is Option::None {
+                    return replyErr(String::fromStr("ownership handoff: malformed ownership data count"));
+                };
+                ownNV = (ownN as Option::Some).value;
+                if ownNV <= 0 || ownNV > n - ls.pos {
+                    return replyErr(String::fromStr("ownership handoff: malformed ownership data count"));
+                };
+                hasOwnership = true;
+                ownStart = ls.pos;
+                for oi in 0..ownNV {
+                    if ls.pos >= n {
+                        return replyErr(String::fromStr("ownership handoff: malformed ownership data count"));
+                    };
+                    dSkip = ls.nextLine(&tv);
+                };
+                ownEnd = ls.pos;
+            } else {
+                if peekPos >= 0 { ls.pos = peekPos; };
+            };
+        };
+        if ls.pos < n {
+            peekPos2 = ls.pos;
+            peekLine2 = ls.nextLine(&tv);
+            if !peekLine2.startsWith("libraries ") {
+                if peekPos2 >= 0 { ls.pos = peekPos2; };
+            };
+        };
+
+        ast = if hasOwnership && ownStart >= 0 && ownStart <= ownEnd && ownEnd <= n {
+            ownSlice = tv.sub(ownStart, ownEnd);
+            parseAstStr(&ownSlice)
+        } else {
+            Parsed<AstProgram> { out: Option::None, pos: 0 }
+        };
+        labelCow = renderModLabelCow(&pkg, hasSub, &sub);
+        lv = labelCow.asStr();
+        res = applyOwnershipHandoffCore(&lv, mirRows, hasOwnership, ast);
+        if !res.ok { return replyErr(res.error); };
+        units.push(ElaboratedUnit { pkg: pkg, hasSub: hasSub, sub: sub, program: res.program, loweringStd: loweringStd, ifaceLines: ifaceLines });
+    };
+    return replyErr(String::fromStr("ownership handoff: package reply missing end"));
 };
 fn parsePackageReply(lines: &List<String>) -> ReplyParseResult ~ {
     return parsePackageReplyWithIface(lines, false);
@@ -299,9 +529,10 @@ fn parsePackageReplyWithIface(lines: &List<String>, keepIface: Bool) -> ReplyPar
         statusLine = get(lines, pos);
         if !statusLine.eqStr("accepted") {
             errText = extractQuotedError(statusLine);
-            label = renderModLabel(&pkg, hasSub, &sub);
-            if size(&label.bytes) > 0 {
-                return replyErr("in module ".concatString(&label).concatStr(": ").concat(&errText));
+            labelCow = renderModLabelCow(&pkg, hasSub, &sub);
+            lv = labelCow.asStr();
+            if lv.bytes.len > 0 {
+                return replyErr(formatModuleErr(&lv, &errText));
             };
             return replyErr(errText);
         };
