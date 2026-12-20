@@ -1,7 +1,8 @@
-import std::core::storage { listByteSlicePtr, listByteFillFrom };
+import std::cell { Cell };
+import std::core::storage { listByteFillFrom, listByteSlicePtr };
 import std::sys::mem { memCopy, rtLoadWord, slotFeUnitFn, slotEmUnitFn };
 import std::sys::alloc { systemTrimHeap };
-import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, rlimitStack, seekSet, sysClose, sysFutexWait, sysFutexWakeOne, sysLseek, sysPrlimit64, sysRead, sysWrite, sysWriteAll, sysWriteNoSigpipe };
+import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, rlimitStack, sysClose, sysFutexWait, sysFutexWakeOne, sysPrlimit64, sysRead, sysWriteNoSigpipe };
 import std::sys::sha256 { Sha256State, sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
 import std::io::io { IoErrorKind, Read, SeekFrom, readAll, writeStr };
 import std::fs::fs;
@@ -20,6 +21,7 @@ impl Clone for ReadBytes { };
 struct ExecOut { pub ok: Bool, pub code: Int, pub stdout: String, pub stderr: String };
 impl Clone for ExecOut { };
 
+@notSend
 struct Worker {
     pub ok: Bool,
     pub pid: Int,
@@ -31,23 +33,54 @@ struct Worker {
     pub mailbox: Int,
     pub threadHandle: Int,
     pub directE0: Bool,
-    pub directF0: Bool
+    pub directF0: Bool,
+    closed: Cell<Bool>
 };
-impl Clone for Worker { };
+
+fn teardownWorkerHandles(w: &Worker) -> Int ~ {
+    if w.directE0 || w.directF0 { return 0; };
+    if w.inproc {
+        mb = w.mailbox;
+        if mb != 0 {
+            dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
+            dWk = sysFutexWakeOne(mb + 72);
+        };
+        rc = if w.threadHandle != 0 { intrinsic::threadJoin(w.threadHandle, 0) } else { 0 };
+        if mb != 0 {
+            dFb = freeMailboxBuffers(mb, 0);
+            dFm = pageFree(mb, 4096);
+        };
+        // Reclaim empty worker slabs back to the OS right after worker state drops and allocThreadExit runs.
+        dTr = systemTrimHeap();
+        return rc;
+    };
+    c1 = sysClose(w.inFd);
+    c2 = sysClose(w.outFd);
+    c3 = sysClose(w.errFd);
+    return waitPidExit(w.pid);
+};
+
+impl Worker {
+    fn close(self: &Self) -> Int ~ {
+        if !self.ok { return 0; };
+        if !self.closed.replace(true) {
+            return teardownWorkerHandles(self);
+        };
+        return 0;
+    };
+};
+
+impl Drop for Worker {
+    fn drop(self: Self) -> Int ~ {
+        if self.ok && !self.closed.replace(true) {
+            dw = teardownWorkerHandles(&self);
+        };
+        return 0;
+    };
+};
 
 struct DirListing { pub ok: Bool, pub dirs: List<String>, pub files: List<String> };
 impl Clone for DirListing { };
-fn copyStrToBuf(s: &String, dest: Int, cap: Int) -> Int [{ affirm cap > 0; }] [{ affirm return >= 0 - 1; affirm return < cap; }] ~ {
-    n = size(&s.bytes);
-    if n >= cap { return 0 - 1; };
-    for i in 0..n {
-        b = get(&s.bytes, i);
-        if toInt(b) = 0 { return 0 - 1; };
-        d = intrinsic::rawStoreByte(dest + i, b);
-    };
-    d0 = intrinsic::rawStoreByte(dest + n, toByte(0));
-    return n;
-};
 fn bufToString(buf: Int, len: Int) -> String [{ affirm len >= 0; }] [{ }] ~ {
     let bs: List<Byte> = List::withCapacity(len);
     for i in 0..len {
@@ -322,39 +355,6 @@ fn listDirectory(path: &String) -> DirListing ~ {
     };
     return DirListing { ok: true, dirs: sortStrings(dirs), files: sortStrings(files) };
 };
-fn appendRawBytes(bs: List<Byte>, buf: Int, count: Int) -> List<Byte> [{ affirm count >= 0; }] [{ }] ~ {
-    for i in 0..count {
-        bs.push(intrinsic::rawLoadByte(buf + i));
-    };
-    return bs;
-};
-fn readFdAll(fd: Int, cap: Int) -> ReadBytes [{ affirm cap > 0; }] [{ }] ~ {
-    buf = pageAlloc(65536);
-    if buf = 0 { return ReadBytes { ok: false, value: String::new() }; };
-    let bs: List<Byte> = [];
-    total = 0;
-    going = true;
-    ok = true;
-    while going [{ affirm total >= 0; affirm total <= cap; }] ~ {
-        got = sysRead(fd, buf, 65536);
-        if got = errIntr() {
-        } else if got < 0 || got > 65536 {
-            ok = false;
-            going = false;
-        } else if got = 0 {
-            going = false;
-        } else if got > cap - total {
-            ok = false;
-            going = false;
-        } else {
-            bs = appendRawBytes(bs, buf, got);
-            total = total + got;
-        };
-    };
-    d = pageFree(buf, 65536);
-    if !ok { return ReadBytes { ok: false, value: String::new() }; };
-    return ReadBytes { ok: true, value: String::fromBytes(bs) };
-};
 fn readFileAll(path: &String) -> ReadBytes ~ {
     r = fs::readToString(path, 536870912);
     if r is Result::Err { return ReadBytes { ok: false, value: String::new() }; };
@@ -375,9 +375,15 @@ fn writeFileAtomic(path: &String, data: &String, mode: Int) -> Bool ~ {
     if !ensureDir(&parent) { return false; };
     return fs::writeAtomic(path, &data.bytes, mode) is Result::Ok;
 };
+fn allocSha256Scratch() -> (Addr<Byte>, ghost Block<Byte>)
+    [{ }]
+    [{ affirm base(return.1) = return.0; affirm whole(return.1); affirm cap(return.1) = 1088; affirm count(return.1) = 0; }]
+{
+    return Addr::alloc(1088);
+};
 fn sha256String(data: &String) -> String ~ {
-    scratch = pageAlloc(4096);
-    if scratch = 0 { return String::new(); };
+    (sAddr, ghost sBlk) = allocSha256Scratch();
+    scratch = Addr::toInt(sAddr);
     blockAddr = scratch;
     schedAddr = scratch + 128;
     hexAddr = scratch + 1024;
@@ -388,20 +394,20 @@ fn sha256String(data: &String) -> String ~ {
         st = sha256UpdateRawWith(st, ptr, n, blockAddr, schedAddr);
     };
     if st.bufLen < 0 || st.bufLen >= 64 || st.totalBytes < 0 {
-        d0 = pageFree(scratch, 4096);
+        d0 = Addr::free(sAddr, sBlk);
         return String::new();
     };
     rc = sha256FinalHexWith(st, blockAddr, schedAddr, hexAddr);
     out = if rc = 0 { bufToString(hexAddr, 64) } else { String::new() };
-    d1 = pageFree(scratch, 4096);
+    d1 = Addr::free(sAddr, sBlk);
     return out;
 };
 fn sha256FileStd(path: &String) -> MaybeString ~ {
     fr = fs::File::open(path);
     if fr is Result::Err { return MaybeString { ok: false, value: String::new() }; };
     f = fr.unwrap();
-    scratch = pageAlloc(4096);
-    if scratch = 0 { return MaybeString { ok: false, value: String::new() }; };
+    (sAddr, ghost sBlk) = allocSha256Scratch();
+    scratch = Addr::toInt(sAddr);
     blockAddr = scratch;
     schedAddr = scratch + 128;
     hexAddr = scratch + 1024;
@@ -428,25 +434,17 @@ fn sha256FileStd(path: &String) -> MaybeString ~ {
         };
     };
     if failed {
-        d0 = pageFree(scratch, 4096);
+        d0 = Addr::free(sAddr, sBlk);
         return MaybeString { ok: false, value: String::new() };
     };
     rc = sha256FinalHexWith(st, blockAddr, schedAddr, hexAddr);
     if rc != 0 {
-        d1 = pageFree(scratch, 4096);
+        d1 = Addr::free(sAddr, sBlk);
         return MaybeString { ok: false, value: String::new() };
     };
     out = bufToString(hexAddr, 64);
-    d2 = pageFree(scratch, 4096);
+    d2 = Addr::free(sAddr, sBlk);
     return MaybeString { ok: true, value: out };
-};
-fn createMemfd(name: &String, sealable: Bool) -> Int ~ {
-    mr = Memfd::create(name, sealable);
-    if mr is Result::Err { return 0 - 1; };
-    return mr.unwrap().intoRawFd();
-};
-fn seekStart(fd: Int) -> Bool ~ {
-    return sysLseek(fd, 0, seekSet()) = 0;
 };
 
 fn stringToMemfd(name: &String, data: &String) -> Int ~ {
@@ -554,29 +552,38 @@ fn isMetaSymlink(m: &Metadata) -> Bool [{ }] [{ }] { return m.fileType is FileTy
 fn isEntryDir(ft: FileType) -> Bool [{ }] [{ }] { return ft is FileType::Directory; };
 fn isEntrySymlink(ft: FileType) -> Bool [{ }] [{ }] { return ft is FileType::Symlink; };
 
+fn fillBytesFromFd(bs: List<Byte>, fd: Int, maxBytes: Int) -> (List<Byte>, Int) [{ affirm maxBytes >= 0; }] [{ }] ~ {
+    return listByteFillFrom(bs, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 { 0 } else { sysRead(fd, ptr, cap) });
+};
+
 fn readLineBlocking(fd: Int, cap: Int) -> MaybeString ~ {
-    buf = pageAlloc(4096);
-    if buf = 0 { return MaybeString { ok: false, value: String::new() }; };
     let bs: List<Byte> = [];
     going = true;
     ok = false;
     while going && size(&bs) < cap [{ }] ~ {
-        got = sysRead(fd, buf, 1);
-        if got = 1 {
-            b = intrinsic::rawLoadByte(buf);
+        (bs2, got) = fillBytesFromFd(bs, fd, 1);
+        bs = bs2;
+        if got = 1 && size(&bs) > 0 {
+            b = get(&bs, size(&bs) - 1);
             if toInt(b) = 10 {
+                dp = bs.pop();
                 ok = true;
                 going = false;
-            } else {
-                bs.push(b);
             };
-        } else {
+        } else if got != errIntr() {
             going = false;
         };
     };
-    d = pageFree(buf, 4096);
     if !ok { return MaybeString { ok: false, value: String::new() }; };
     return MaybeString { ok: true, value: String::fromBytes(bs) };
+};
+
+fn failedWorker() -> Worker ~ {
+    return Worker {
+        ok: false, pid: 0 - 1, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1,
+        exePath: String::new(), inproc: false, mailbox: 0, threadHandle: 0,
+        directE0: false, directF0: false, closed: Cell::new(true)
+    };
 };
 
 fn inprocDummyEntry(x: Int) -> Int [{ }] [{ }] {
@@ -616,16 +623,15 @@ fn freeMailboxBuffers(mb: Int, minCap: Int) -> Int ~ {
 };
 
 fn startInprocWorker(exe: &String, unitFn: Int) -> Worker ~ {
-    bad = Worker { ok: false, pid: 0 - 1, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: String::new(), inproc: false, mailbox: 0, threadHandle: 0, directE0: false, directF0: false };
     mb = pageAlloc(4096);
-    if mb = 0 { return bad; };
+    if mb = 0 { return failedWorker(); };
     d0 = intrinsic::rawStoreInt(mb + 80, unitFn);
     // INIT (4): worker prints "tersus-worker 1\n", enters readByte(), discards banner and transitions to IDLE (0).
     d1 = intrinsic::atomicStore32(mb + 72, 4, 2);
     ctrl = intrinsic::threadSpawn(inprocDummyEntry, mb, 2);
     if ctrl = 0 {
         df = pageFree(mb, 4096);
-        return bad;
+        return failedWorker();
     };
     st = intrinsic::atomicLoad32(mb + 72, 1);
     while st = 4 [{ }] ~ {
@@ -638,9 +644,9 @@ fn startInprocWorker(exe: &String, unitFn: Int) -> Worker ~ {
         dJ = intrinsic::threadJoin(ctrl, 0);
         dFb = freeMailboxBuffers(mb, 0);
         dFm = pageFree(mb, 4096);
-        return bad;
+        return failedWorker();
     };
-    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: mb, threadHandle: ctrl, directE0: false, directF0: false };
+    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: mb, threadHandle: ctrl, directE0: false, directF0: false, closed: Cell::new(false) };
 };
 
 // Synchronous one-shot in-process call into @tersus_f0_oneshot_entry (mode = 11) or
@@ -677,7 +683,6 @@ fn callDirectOneShot(mode: Int, reqBytes: &String) -> ExecOut ~ {
 };
 
 fn startWorkerImpl(exe: &String, isF0: Bool, persistent: Bool) -> Worker ~ {
-    bad = Worker { ok: false, pid: 0 - 1, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: String::new(), inproc: false, mailbox: 0, threadHandle: 0, directE0: false, directF0: false };
     // Same-binary execution (when TERSUS_INPROC_WORKERS != 0):
     //   - E0: always direct zero-copy typed handoff (directE0 = true, zero worker thread!)
     //   - F0 (single-compile): synchronous one-shot direct call (directF0 = true, zero worker thread, keeps slotThreadsStarted == 0!)
@@ -694,12 +699,12 @@ fn startWorkerImpl(exe: &String, isF0: Bool, persistent: Bool) -> Worker ~ {
                     dumpEnv = getEnv(String::fromStr("TERSUS_DUMP_PASS_DIR"));
                     dumping = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
                     if !dumping {
-                        return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: 0, threadHandle: 0, directE0: true, directF0: false };
+                        return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: 0, threadHandle: 0, directE0: true, directF0: false, closed: Cell::new(false) };
                     };
                     return startInprocWorker(exe, unitFn);
                 };
                 if !persistent {
-                    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: 0, threadHandle: 0, directE0: false, directF0: true };
+                    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: 0, threadHandle: 0, directE0: false, directF0: true, closed: Cell::new(false) };
                 };
                 return startInprocWorker(exe, unitFn);
             };
@@ -715,13 +720,13 @@ fn startWorkerImpl(exe: &String, isF0: Bool, persistent: Bool) -> Worker ~ {
         .stderr(Stdio::piped())
         .raiseStackLimit(true);
     cr = cmd.spawn();
-    if cr is Result::Err { return bad; };
+    if cr is Result::Err { return failedWorker(); };
     (pid, inW, outR, errR) = cr.unwrap().intoRawParts();
     ready = readLineBlocking(outR, 128);
     if !ready.ok || !ready.value.eqStr("tersus-worker 1") {
         c7 = sysClose(inW); c8 = sysClose(outR); c9 = sysClose(errR);
         dw2 = waitPidExit(pid);
-        return bad;
+        return failedWorker();
     };
     if (setFdNonblocking(inW, true) is Result::Err)
         || (setFdNonblocking(outR, true) is Result::Err)
@@ -729,9 +734,9 @@ fn startWorkerImpl(exe: &String, isF0: Bool, persistent: Bool) -> Worker ~ {
     {
         c10 = sysClose(inW); c11 = sysClose(outR); c12 = sysClose(errR);
         dw3 = waitPidExit(pid);
-        return bad;
+        return failedWorker();
     };
-    return Worker { ok: true, pid: pid, inFd: inW, outFd: outR, errFd: errR, exePath: exe.clone(), inproc: false, mailbox: 0, threadHandle: 0, directE0: false, directF0: false };
+    return Worker { ok: true, pid: pid, inFd: inW, outFd: outR, errFd: errR, exePath: exe.clone(), inproc: false, mailbox: 0, threadHandle: 0, directE0: false, directF0: false, closed: Cell::new(false) };
 };
 
 fn startWorker(exe: &String, isF0: Bool) -> Worker ~ {
@@ -740,30 +745,6 @@ fn startWorker(exe: &String, isF0: Bool) -> Worker ~ {
 
 fn startPersistentWorker(exe: &String, isF0: Bool) -> Worker ~ {
     return startWorkerImpl(exe, isF0, true);
-};
-
-fn closeWorker(w: Worker) -> Int ~ {
-    if !w.ok { return 0; };
-    if w.directE0 || w.directF0 { return 0; };
-    if w.inproc {
-        mb = w.mailbox;
-        if mb != 0 {
-            dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
-            dWk = sysFutexWakeOne(mb + 72);
-        };
-        rc = if w.threadHandle != 0 { intrinsic::threadJoin(w.threadHandle, 0) } else { 0 };
-        if mb != 0 {
-            dFb = freeMailboxBuffers(mb, 0);
-            dFm = pageFree(mb, 4096);
-        };
-        // Reclaim empty worker slabs back to the OS right after worker state drops and allocThreadExit runs.
-        dTr = systemTrimHeap();
-        return rc;
-    };
-    c1 = sysClose(w.inFd);
-    c2 = sysClose(w.outFd);
-    c3 = sysClose(w.errFd);
-    return waitPidExit(w.pid);
 };
 
 // Check if byte buffer ends with worker marker "\x1e<code>\n".
@@ -795,14 +776,6 @@ fn parseSmallDec(bs: &List<Byte>, from: Int, to: Int) -> Int ~ {
     return val;
 };
 
-fn copySliceToBuf(bs: &List<Byte>, off: Int, count: Int, dst: Int) -> Int
-[{ affirm off >= 0; affirm count >= 0; affirm off + count <= size(bs); }] [{ }] ~ {
-    for i in 0..count [{ affirm off >= 0; affirm off + count <= size(bs); }] {
-        dS = intrinsic::rawStoreByte(dst + i, get(bs, off + i));
-    };
-    return 0;
-};
-
 fn poisonInprocMailbox(mb: Int) -> Int ~ {
     if mb != 0 {
         dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
@@ -815,7 +788,7 @@ fn callInprocWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     mb = w.mailbox;
     reqLen = size(&reqBytes.bytes);
-    if !w.ok || mb = 0 || reqLen <= 0 { return bad; };
+    if !w.ok || w.closed.get() || mb = 0 || reqLen <= 0 { return bad; };
     // Atomically claim IDLE (0) or RESP (2) -> BUSY (6) so concurrent calls on cloned handles never race.
     st0 = intrinsic::atomicLoad32(mb + 72, 1);
     if st0 != 0 && st0 != 2 { return bad; };
@@ -874,10 +847,8 @@ fn callInprocWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
 // Poll-driven duplex exchange with a persistent F0 or E0 worker. Zero pipe deadlocks for any payload size.
 fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
-    if !w.ok { return bad; };
+    if !w.ok || w.closed.get() { return bad; };
     if w.inproc { return callInprocWorkerRaw(w, reqBytes); };
-    ioBuf = pageAlloc(65536);
-    if ioBuf = 0 { return bad; };
     reqLen = size(&reqBytes.bytes);
     wOff = 0;
     let outBs: List<Byte> = [];
@@ -919,11 +890,11 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
                         };
                     };
                 };
-                // 2. Drain stdout
+                // 2. Drain stdout directly into outBs spare capacity (zero intermediate buffer/copy)
                 if ok && !outDone && intrinsic::bitAnd(ev, 2) != 0 {
-                    nr = sysRead(w.outFd, ioBuf, 65536);
+                    (outBs2, nr) = fillBytesFromFd(outBs, w.outFd, 65536);
+                    outBs = outBs2;
                     if nr > 0 && nr <= 65536 {
-                        outBs = appendRawBytes(outBs, ioBuf, nr);
                         mark = findWorkerStdoutEnd(&outBs);
                         if mark >= 0 {
                             code = parseSmallDec(&outBs, mark + 1, size(&outBs) - 1);
@@ -935,11 +906,11 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
                         ok = false;
                     };
                 };
-                // 3. Drain stderr
+                // 3. Drain stderr directly into errBs spare capacity
                 if ok && !errDone && intrinsic::bitAnd(ev, 4) != 0 {
-                    ne = sysRead(w.errFd, ioBuf, 65536);
+                    (errBs2, ne) = fillBytesFromFd(errBs, w.errFd, 65536);
+                    errBs = errBs2;
                     if ne > 0 && ne <= 65536 {
-                        errBs = appendRawBytes(errBs, ioBuf, ne);
                         if size(&errBs) >= 2 && toInt(get(&errBs, size(&errBs) - 2)) = 30 && toInt(get(&errBs, size(&errBs) - 1)) = 10 {
                             errDone = true;
                         };
@@ -953,7 +924,6 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
         };
         keepRunning = !outDone || !errDone || wOff < reqLen;
     };
-    dFree = pageFree(ioBuf, 65536);
     if !ok { return bad; };
     // Strip worker sentinels in place to avoid cloning multi-MB stdout/stderr buffers.
     mark = findWorkerStdoutEnd(&outBs);
@@ -992,6 +962,9 @@ fn raiseSelfStack() -> Int ~ {
 };
 
 fn callF0Worker(w: &Worker, req: &String) -> ExecOut ~ {
+    if !w.ok || w.closed.get() {
+        return ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    };
     n = size(&req.bytes);
     cap = if n <= 9223372036854775795 { n + 12 } else { n };
     framed = String { bytes: List::withCapacity(cap) };
@@ -1003,6 +976,9 @@ fn callF0Worker(w: &Worker, req: &String) -> ExecOut ~ {
     return callWorkerRaw(w, &framed);
 };
 fn callE0Worker(w: &Worker, body: &String) -> ExecOut ~ {
+    if !w.ok || w.closed.get() {
+        return ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    };
     if w.directE0 {
         return callDirectOneShot(12, body);
     };

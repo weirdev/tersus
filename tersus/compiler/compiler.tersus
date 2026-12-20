@@ -1,12 +1,14 @@
+import std::cell { RefCell };
 import std::env { args };
 import std::sys::linux { sysClose };
 import std::sys::mem { rtWordAddr, slotDumpSeq };
-import std::core::storage { listDataAddr, listPopValue };
+import std::core::storage { listDataAddr, listPopValue, listReplace };
 import std::sys::alloc { systemTrimHeap };
 import std::sys::exit { rtEntryFinish };
 import std::io { Cursor, IoError };
 import std::future::future { blockOn };
 import std::async::combinators { join2 };
+import std::async::fs { readToString };
 import std::pool { FixedThreadPool, ThreadPool };
 import std::sync::channel { MpmcChannel, RecvResult };
 import std::process { Output, id };
@@ -16,8 +18,7 @@ import data::meta::meta { FnKind };
 import data::prof::prof { profAllocIsEnabled };
 import data::reader::reader { tokenizeMirStr };
 import data::validator::validator { LimitHints, ValidationOutcome };
-import std::core::storage { listPopValue };
-import mir::full::full { FullFunction, FullProgram, fullAt, printFull };
+import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt, printFull };
 import mir::full::handoff { E0DirectUnit, E0EncodedEntry, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqProgram, e0ReqUnits, e0ReqEncode, e0ReqEmit };
 import mir::full::read { noFull };
 import mir::full::tokens { integerAt, name, numberAt, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
@@ -29,18 +30,18 @@ import mir::reachability::prune { pruneProgram };
 import mir::reader::reader { ghostProgramAt };
 import mir::writer::writer { writeProgramWithGhosts };
 
-import compiler::elf { AuditResult, auditElfPathAsync };
+import compiler::elf { AuditResult, auditElfPath };
 import compiler::os {
     DirListing, ExecOut, MaybeString, ReadBytes, Worker, absPath,
-    closeWorker, countNewlines, dirName,
-    ensureDir, ensureDirAsync, execMemfd, getCwd, getEnvStr, getExePath, isDirAsync, isFileAsync,
-    joinPath, joinPathStr, listDirectoryAsync, monotonicMs, readFileAll, readFileAllAsync,
-    removeTreeAsync, renamePathAsync, sha256FileAsync, sha256String,
+    countNewlines, dirName,
+    ensureDir, execMemfd, getCwd, getEnvStr, getExePath, isDir, isFile,
+    joinPath, joinPathStr, listDirectory, monotonicMs, readFileAll,
+    removeTree, renamePath, sha256FileStd, sha256String,
     startWorker, stringToMemfd, trimAscii, trimAsciiStr,
-    unlinkPathAsync, writeFileAtomic, writeFileAtomicAsync,
-    writeFileMode, writeFileModeAsync, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
+    unlinkPath, writeFileAtomic,
+    writeFileMode, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
 };
-import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntry, captureFileEntryWithStd, captureSourceText, captureSourceTextFromSnap, captureSourceTextWithStd, captureStdin, emptyStdSnapshot, quoteWire };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdinSync, emptyStdSnapshot, quoteWire };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, programHasPackClosure };
 import compiler::stddeps { StdModIndex, addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimListStr };
@@ -68,12 +69,6 @@ struct ProofOut {
     pub error: String
 };
 impl Clone for ProofOut { };
-
-struct ProofKeep {
-    pub ok: Bool,
-    pub error: String,
-    pub linked: LinkOut
-};
 
 struct ValInfo {
     pub ok: Bool,
@@ -385,27 +380,47 @@ fn callE0Direct(req: E0DirectReq) -> E0DirectResp ~ {
 
 
 struct FinishUnitsOut { ok: Bool, error: String, mirs: List<String>, progs: List<FullProgram>, hasProgs: Bool };
-fn finishUnitsSeq(e0: &Worker, units: &List<ElaboratedUnit>) -> FinishUnitsOut ~ {
+
+fn takeUnitProgram(units: &mut List<ElaboratedUnit>, idx: Int) -> FullProgram writes(units) ~ {
+    cur = mem::replace(units, []);
+    if idx < 0 || idx >= size(&cur) {
+        d0 = mem::replace(units, cur);
+        return noFull();
+    };
+    emptyUnit = ElaboratedUnit { pkg: String::new(), hasSub: false, sub: String::new(), program: noFull(), loweringStd: [], ifaceLines: [] };
+    (cur2, u) = listReplace(cur, idx, emptyUnit);
+    prog = mem::replace(&mut u.program, noFull());
+    (cur3, ignoredEmpty) = listReplace(cur2, idx, u);
+    d1 = mem::replace(units, cur3);
+    return prog;
+};
+
+fn finishUnitsSeq(e0: &Worker, units: &mut List<ElaboratedUnit>) -> FinishUnitsOut ~ {
+    nUnits = size(units);
     let empty: List<String> = [];
     let emptyP: List<FullProgram> = [];
     if e0.directE0 {
-        let outP: List<FullProgram> = List::withCapacity(size(units));
-        for u in units {
-            req = e0ReqProgram(1, clone(u.program));
+        let outP: List<FullProgram> = List::withCapacity(nUnits);
+        for i in 0..nUnits {
+            prog = takeUnitProgram(units, i);
+            req = e0ReqProgram(1, prog);
             resp = callE0Direct(req);
             if !resp.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&resp.error), mirs: empty, progs: emptyP, hasProgs: false }; };
             outP.push(resp.program);
         };
         return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
     };
-    let out: List<String> = List::withCapacity(size(units));
-    for u in units {
-        uMir = captureFullMir(&u.program);
-        if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty, progs: emptyP, hasProgs: false }; };
-        finReq = buildFinishLoweredReq(&uMir.value);
-        fin = runE0(e0, &finReq, "finish-lowered");
-        if !fin.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty, progs: emptyP, hasProgs: false }; };
-        out.push(fin.value);
+    let out: List<String> = List::withCapacity(nUnits);
+    for i in 0..nUnits {
+        if i < size(units) {
+            u = &get(*units, i);
+            uMir = captureFullMir(&(*u).program);
+            if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+            finReq = buildFinishLoweredReq(&uMir.value);
+            fin = runE0(e0, &finReq, "finish-lowered");
+            if !fin.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty, progs: emptyP, hasProgs: false }; };
+            out.push(fin.value);
+        };
     };
     return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
 };
@@ -423,6 +438,12 @@ struct FinishItem {
     pub prog: FullProgram,
     pub hasProg: Bool,
     pub workerDone: Bool,
+};
+
+struct DrainFinishOut {
+    pub ok: Bool,
+    pub error: String,
+    pub drained: Int,
 };
 
 fn runFinishThreadWorker(exePath: &String, useDirectE0: Bool, workCh: MpmcChannel<FinishWork>, resCh: MpmcChannel<FinishItem>) -> Int ~ {
@@ -468,7 +489,6 @@ fn runFinishThreadWorker(exePath: &String, useDirectE0: Bool, workCh: MpmcChanne
             going = false;
         };
     };
-    dC = closeWorker(cw);
     dDone1 = resCh.send(doneMsg);
     return 0;
 };
@@ -480,21 +500,30 @@ fn submitFinishWorker(pool: &FixedThreadPool, wExe: String, useDirect: Bool, wIn
     return pool.execute(task) is Result::Ok;
 };
 
-fn finishReqsSeq(e0: &Worker, reqs: &List<String>) -> FinishUnitsOut ~ {
-    let out: List<String> = [];
-    let empty: List<String> = [];
-    let emptyP: List<FullProgram> = [];
-    for i in 0..size(reqs) {
-        fin = runE0(e0, get(reqs, i), "finish-lowered");
-        if !fin.ok {
-            return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), mirs: empty, progs: emptyP, hasProgs: false };
+fn drainTextFinishWork(e0: &Worker, workCh: &MpmcChannel<FinishWork>, out: &mut List<String>) -> DrainFinishOut ~ {
+    drained = 0;
+    going = true;
+    while going ~ {
+        wr = workCh.recv();
+        if wr is RecvResult::Value {
+            item = (wr as RecvResult::Value).value;
+            fin = runE0(e0, &item.req, "finish-lowered");
+            if !fin.ok {
+                return DrainFinishOut { ok: false, error: "Lowering failed: ".concatString(&fin.error), drained: drained };
+            };
+            if item.idx >= 0 && item.idx < size(out) {
+                out.set(item.idx, fin.value);
+            };
+            drained = drained + 1;
+        } else {
+            going = false;
         };
-        out.push(fin.value);
     };
-    return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
+    return DrainFinishOut { ok: true, error: String::new(), drained: drained };
 };
 
-fn drainDirectFinishWork(workCh: &MpmcChannel<FinishWork>, outP: &mut List<FullProgram>) -> StatusOut ~ {
+fn drainDirectFinishWork(workCh: &MpmcChannel<FinishWork>, outP: &mut List<FullProgram>) -> DrainFinishOut ~ {
+    drained = 0;
     going = true;
     while going ~ {
         wr = workCh.recv();
@@ -502,16 +531,17 @@ fn drainDirectFinishWork(workCh: &MpmcChannel<FinishWork>, outP: &mut List<FullP
             item = (wr as RecvResult::Value).value;
             resp = callE0Direct(e0ReqProgram(1, item.prog));
             if !resp.ok {
-                return statusErr("Lowering failed: ".concatString(&resp.error));
+                return DrainFinishOut { ok: false, error: "Lowering failed: ".concatString(&resp.error), drained: drained };
             };
             if item.idx >= 0 && item.idx < size(outP) {
                 outP.set(item.idx, resp.program);
             };
+            drained = drained + 1;
         } else {
             going = false;
         };
     };
-    return statusOk(String::new());
+    return DrainFinishOut { ok: true, error: String::new(), drained: drained };
 };
 
 fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: Int) -> FinishUnitsOut ~ {
@@ -524,27 +554,18 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
     order = lptUnitOrder(units);
     let workCh: MpmcChannel<FinishWork> = MpmcChannel::bounded(nUnits);
     let resCh: MpmcChannel<FinishItem> = MpmcChannel::bounded(nUnits + workers);
-    let reqs: List<String> = [];
-    if !useDirect {
-        for ri in 0..nUnits { reqs.push(String::new()); };
-    };
     pushed = 0;
     for pos in 0..size(&order) {
         idx = get(&order, pos);
         if idx >= 0 && idx < size(units) {
-            uRef = get(units, idx);
             if useDirect {
-                pClone = clone(uRef.program);
-                uMetaD = ElaboratedUnit { pkg: uRef.pkg.clone(), hasSub: uRef.hasSub, sub: uRef.sub.clone(), program: noFull(), loweringStd: clone(uRef.loweringStd), ifaceLines: clone(uRef.ifaceLines) };
-                units.set(idx, uMetaD);
-                dPd = workCh.send(FinishWork { idx: idx, req: String::new(), prog: pClone });
+                prog = takeUnitProgram(units, idx);
+                dPd = workCh.send(FinishWork { idx: idx, req: String::new(), prog: prog });
             } else {
-                uMir = captureFullMir(&uRef.program);
+                prog = takeUnitProgram(units, idx);
+                uMir = captureFullMir(&prog);
                 if !uMir.ok { return FinishUnitsOut { ok: false, error: uMir.error, mirs: empty, progs: emptyP, hasProgs: false }; };
                 finReq = buildFinishLoweredReq(&uMir.value);
-                if idx < size(&reqs) { reqs.set(idx, finReq.clone()); };
-                uMeta = ElaboratedUnit { pkg: uRef.pkg.clone(), hasSub: uRef.hasSub, sub: uRef.sub.clone(), program: noFull(), loweringStd: clone(uRef.loweringStd), ifaceLines: clone(uRef.ifaceLines) };
-                units.set(idx, uMeta);
                 dP = workCh.send(FinishWork { idx: idx, req: finReq, prog: noFull() });
             };
             pushed = pushed + 1;
@@ -552,6 +573,14 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
     };
     dTrimFin = systemTrimHeap();
     dCloseWork = workCh.close();
+
+    let out: List<String> = [];
+    let outP: List<FullProgram> = [];
+    if useDirect {
+        for zi in 0..nUnits { outP.push(noFull()); };
+    } else {
+        for zi in 0..nUnits { out.push(String::new()); };
+    };
 
     pool = FixedThreadPool::new(workers, workers);
     launched = 0;
@@ -563,22 +592,15 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
     if launched = 0 {
         dSh0 = pool.shutdown();
         if useDirect {
-            let outP0: List<FullProgram> = [];
-            for zi in 0..nUnits { outP0.push(noFull()); };
-            dr0 = drainDirectFinishWork(&workCh, &mut outP0);
+            dr0 = drainDirectFinishWork(&workCh, &mut outP);
             if !dr0.ok { return FinishUnitsOut { ok: false, error: dr0.error, mirs: empty, progs: emptyP, hasProgs: false }; };
-            return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP0, hasProgs: true };
+            return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
         };
-        return finishReqsSeq(e0, &reqs);
+        drT0 = drainTextFinishWork(e0, &workCh, &mut out);
+        if !drT0.ok { return FinishUnitsOut { ok: false, error: drT0.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+        return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
     };
 
-    let out: List<String> = [];
-    let outP: List<FullProgram> = [];
-    if useDirect {
-        for zi in 0..nUnits { outP.push(noFull()); };
-    } else {
-        for zi in 0..nUnits { out.push(String::new()); };
-    };
     allOk = true;
     firstErr = String::new();
     activeWorkers = launched;
@@ -618,9 +640,17 @@ fn runFinishUnitsPool(e0: &Worker, units: &mut List<ElaboratedUnit>, workers: In
         if useDirect {
             dr1 = drainDirectFinishWork(&workCh, &mut outP);
             if !dr1.ok { return FinishUnitsOut { ok: false, error: dr1.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+            if received + dr1.drained < pushed {
+                return FinishUnitsOut { ok: false, error: String::fromStr("finish-lowered worker stopped early"), mirs: empty, progs: emptyP, hasProgs: false };
+            };
             return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
         };
-        return finishReqsSeq(e0, &reqs);
+        drT1 = drainTextFinishWork(e0, &workCh, &mut out);
+        if !drT1.ok { return FinishUnitsOut { ok: false, error: drT1.error, mirs: empty, progs: emptyP, hasProgs: false }; };
+        if received + drT1.drained < pushed {
+            return FinishUnitsOut { ok: false, error: String::fromStr("finish-lowered worker stopped early"), mirs: empty, progs: emptyP, hasProgs: false };
+        };
+        return FinishUnitsOut { ok: true, error: String::new(), mirs: out, progs: emptyP, hasProgs: false };
     };
     if useDirect {
         return FinishUnitsOut { ok: true, error: String::new(), mirs: empty, progs: outP, hasProgs: true };
@@ -646,6 +676,9 @@ struct CachedStdUnit {
     pub loaded: Bool,
     pub mirText: String,
     pub mirLines: Int,
+    pub checked: Bool,
+    pub protocols: List<FullRecord>,
+    pub hasProg: Bool,
     pub program: FullProgram
 };
 impl Clone for CachedStdUnit { };
@@ -691,41 +724,69 @@ fn listingHasTersus(listing: &DirListing) -> Bool ~ {
     return false;
 };
 
-async fn dirHasTersusFile(dir: String) -> Bool ~ {
-    listing = await listDirectoryAsync(dir);
+fn dirHasTersusFile(dir: &String) -> Bool ~ {
+    listing = listDirectory(dir);
     if !listing.ok { return false; };
     return listingHasTersus(&listing);
 };
 
-struct LoadedUnitResult { pub ok: Bool, pub sc: StdLibCache };
+struct StdUnitLoadInfo { pub valid: Bool, pub loaded: Bool, pub mirPath: String };
 
-async fn ensureStdUnitLoaded(sc0: StdLibCache, idx: Int) -> LoadedUnitResult ~ {
-    sc = sc0;
-    if idx < 0 || idx >= size(&sc.units) { return LoadedUnitResult { ok: false, sc: sc }; };
-    if get(&sc.units, idx).loaded { return LoadedUnitResult { ok: true, sc: sc }; };
-    cur = get(&sc.units, idx).clone();
-    mirSubDir = joinPathStr(&sc.cacheDir, "mir");
-    mirFile = cur.modu.clone().concatStr(".mir");
-    mirPath = joinPath(&mirSubDir, &mirFile);
-    rd = await readFileAllAsync(mirPath);
-    if !rd.ok { return LoadedUnitResult { ok: false, sc: sc }; };
-    fp = parseFullText(&rd.value);
-    if !fp.ok { return LoadedUnitResult { ok: false, sc: sc }; };
-    lc = countNewlines(&rd.value);
-    if idx >= 0 && idx < size(&sc.units) {
-        sc.units.set(idx, CachedStdUnit {
-            modu: cur.modu,
-            key: cur.key,
-            deps: cur.deps,
-            implOwners: cur.implOwners,
-            extraSyms: cur.extraSyms,
-            loaded: true,
-            mirText: rd.value,
-            mirLines: lc,
-            program: fp.program
-        });
+fn getStdUnitLoadInfo(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> StdUnitLoadInfo ~ {
+    g = sc.borrow();
+    scRef = &*g;
+    if idx < 0 || idx >= size(&(*scRef).units) {
+        return StdUnitLoadInfo { valid: false, loaded: false, mirPath: String::new() };
     };
-    return LoadedUnitResult { ok: true, sc: sc };
+    u = &get((*scRef).units, idx);
+    if (*u).loaded && (!needProg || (*u).hasProg) {
+        return StdUnitLoadInfo { valid: true, loaded: true, mirPath: String::new() };
+    };
+    mirSubDir = joinPathStr(&(*scRef).cacheDir, "mir");
+    mirFile = (*u).modu.clone().concatStr(".mir");
+    return StdUnitLoadInfo { valid: true, loaded: false, mirPath: joinPath(&mirSubDir, &mirFile) };
+};
+
+fn storeLoadedStdUnit(sc: &RefCell<StdLibCache>, idx: Int, mirText: String, mirLines: Int, checked: Bool, protocols: List<FullRecord>, needProg: Bool, prog: FullProgram) -> Bool ~ {
+    g = sc.borrowMut();
+    s = g.getMut();
+    if idx < 0 || idx >= size(&(*s).units) { return false; };
+    u = &get((*s).units, idx);
+    keep = needProg || (*u).modu.eqStr("core");
+    modu = (*u).modu.clone();
+    key = (*u).key.clone();
+    deps = clone((*u).deps);
+    implOwners = clone((*u).implOwners);
+    extraSyms = clone((*u).extraSyms);
+    (*s).units.set(idx, CachedStdUnit {
+        modu: modu,
+        key: key,
+        deps: deps,
+        implOwners: implOwners,
+        extraSyms: extraSyms,
+        loaded: true,
+        mirText: mirText,
+        mirLines: mirLines,
+        checked: checked,
+        protocols: protocols,
+        hasProg: keep,
+        program: if keep { prog } else { noFull() }
+    });
+    return true;
+};
+
+fn ensureStdUnitLoaded(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> Bool ~ {
+    info = getStdUnitLoadInfo(sc, idx, needProg);
+    if !info.valid { return false; };
+    if info.loaded { return true; };
+    rd = readFileAll(&info.mirPath);
+    if !rd.ok { return false; };
+    fp = parseFullText(&rd.value);
+    if !fp.ok { return false; };
+    lc = countNewlines(&rd.value);
+    checked = fp.program.checked;
+    protocols = clone(fp.program.protocols);
+    return storeLoadedStdUnit(sc, idx, rd.value, lc, checked, protocols, needProg, fp.program);
 };
 fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: String, manText: &String) -> StdLibCache ~ {
     modIndex = emptyStdModIndex();
@@ -765,6 +826,9 @@ fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: 
                 loaded: false,
                 mirText: String::new(),
                 mirLines: 0,
+                checked: false,
+                protocols: [],
+                hasProg: false,
                 program: noFull()
             });
         };
@@ -782,16 +846,17 @@ fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: 
     };
 };
 
-async fn loadStdCacheFromDisk(stdAbs: String, cacheDir: String) -> StdLibCache ~ {
+fn loadStdCacheFromDisk(stdAbs: String, cacheDir: String) -> StdLibCache ~ {
     readyPath = joinPathStr(&cacheDir, "READY");
-    if !(await isFileAsync(readyPath)) { return emptyStdCache(); };
+    if !isFile(&readyPath) { return emptyStdCache(); };
     catPutPath = joinPathStr(&cacheDir, "catalog-put.txt");
     catUsePath = joinPathStr(&cacheDir, "catalog-use.txt");
     manPath = joinPathStr(&cacheDir, "manifest.txt");
-    (puRd, manRd) = await join2(join2(readFileAllAsync(catPutPath), readFileAllAsync(catUsePath)), readFileAllAsync(manPath));
+    (puRd, manRd) = blockOn(join2(join2(readToString(catPutPath, 536870912), readToString(catUsePath, 536870912)), readToString(manPath, 536870912)));
     (catPutRd, catUseRd) = puRd;
-    if !catPutRd.ok || !catUseRd.ok || !manRd.ok { return emptyStdCache(); };
-    return parseStdManifest(&stdAbs, &cacheDir, catPutRd.value, catUseRd.value, &manRd.value);
+    if (catPutRd is Result::Err) || (catUseRd is Result::Err) || (manRd is Result::Err) { return emptyStdCache(); };
+    manVal = (manRd as Result::Ok).value;
+    return parseStdManifest(&stdAbs, &cacheDir, (catPutRd as Result::Ok).value, (catUseRd as Result::Ok).value, &manVal);
 };
 
 struct BuiltStdCacheData {
@@ -805,7 +870,7 @@ struct BuiltStdCacheData {
     pub byMod: HashMap<String, Int>,
     pub modIndex: StdModIndex
 };
-fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>, mirDir: &String) -> BuiltStdCacheData ~ {
+fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>, mirDir: &String, keepProg: Bool) -> BuiltStdCacheData ~ {
     bad = BuiltStdCacheData { ok: false, catPut: String::new(), catUse: String::new(), manifest: String::new(), mirPaths: [], mirBodies: [], units: [], byMod: HashMap::new(), modIndex: emptyStdModIndex() };
     nStd = size(stdUnits);
     putStr = String { bytes: List::withCapacity(65536) };
@@ -881,6 +946,9 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
             dM8 = manifest.pushStr(&symField);
             dM9 = manifest.pushByte(toByte(10));
             byMod.insert(u.sub.clone(), size(&units));
+            keep = keepProg || u.sub.eqStr("core");
+            checked = fp.program.checked;
+            protocols = clone(fp.program.protocols);
             units.push(CachedStdUnit {
                 modu: u.sub.clone(),
                 key: key,
@@ -890,7 +958,10 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
                 loaded: true,
                 mirText: finMir.clone(),
                 mirLines: countNewlines(finMir),
-                program: fp.program
+                checked: checked,
+                protocols: protocols,
+                hasProg: keep,
+                program: if keep { fp.program } else { noFull() }
             });
         };
     };
@@ -926,8 +997,8 @@ fn renderFinishedProgsToMirs(progs: &List<FullProgram>) -> (Bool, List<String>) 
     return (true, out);
 };
 
-async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0: Worker, e0: Worker) -> StdLibCache ~ {
-    listing = await listDirectoryAsync(clone(stdAbs));
+fn buildStdCacheOnDisk(tc: &Toolchain, stdAbs: String, cacheDir: String, f0: &Worker, e0: &Worker) -> StdLibCache ~ {
+    listing = listDirectory(&stdAbs);
     if !listing.ok { return emptyStdCache(); };
     driver = String::new();
     nMods = 0;
@@ -938,7 +1009,7 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
             d = clone(get(&listing.dirs, di));
             if !d.startsWith(".") {
                 subDir = joinPath(&stdAbs, &d);
-                if await dirHasTersusFile(subDir) {
+                if dirHasTersusFile(&subDir) {
                     dDr0 = driver.pushStrView("import std::");
                     dDr1 = driver.pushStr(&d);
                     dDr2 = driver.pushStrView(";\n");
@@ -953,10 +1024,10 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
 
     let noRoots: List<PkgRoot> = [];
     opts = CaptureOpts { noPrelude: false, stdRoot: stdAbs.clone(), pkgRoots: noRoots, catalog: String::new() };
-    cap = await captureSourceText(opts, driver);
+    cap = captureSourceTextSync(&opts, driver);
     if !cap.ok { return emptyStdCache(); };
     dd0 = maybeDumpPass("fe", "std-cache", &cap.request);
-    f0Res = callF0Worker(&f0, &cap.request);
+    f0Res = callF0Worker(f0, &cap.request);
     dp0s = forwardProfStderr(&f0Res.stderr);
     if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) { return emptyStdCache(); };
     parsed = parsePackageReplyTextWithIface(&f0Res.stdout, true);
@@ -966,7 +1037,7 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     nStd = size(&stdUnits);
     if nStd = 0 { return emptyStdCache(); };
 
-    finAll = finishUnitsParallel(&e0, &mut stdUnits);
+    finAll = finishUnitsParallel(e0, &mut stdUnits);
     if !finAll.ok { return emptyStdCache(); };
     let stdMirs: List<String> = [];
     if finAll.hasProgs {
@@ -980,16 +1051,16 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     };
 
     mirDir = joinPathStr(&cacheDir, "mir");
-    if !(await ensureDirAsync(clone(cacheDir))) || !(await ensureDirAsync(clone(mirDir))) { return emptyStdCache(); };
+    if !ensureDir(&cacheDir) || !ensureDir(&mirDir) { return emptyStdCache(); };
 
-    built = assembleStdCacheFiles(&stdUnits, &stdMirs, &mirDir);
+    built = assembleStdCacheFiles(&stdUnits, &stdMirs, &mirDir, e0.directE0);
     if !built.ok { return emptyStdCache(); };
 
     nm = size(&built.mirPaths);
     mi = 0;
     while mi < nm ~ {
         if mi >= 0 && mi < size(&built.mirPaths) && mi < size(&built.mirBodies) {
-            if !(await writeFileAtomicAsync(clone(get(&built.mirPaths, mi)), clone(get(&built.mirBodies, mi)), 420)) {
+            if !writeFileAtomic(&get(built.mirPaths, mi), &get(built.mirBodies, mi), 420) {
                 return emptyStdCache();
             };
         };
@@ -1000,10 +1071,10 @@ async fn buildStdCacheOnDisk(tc: Toolchain, stdAbs: String, cacheDir: String, f0
     cuPath = joinPathStr(&cacheDir, "catalog-use.txt");
     mnPath = joinPathStr(&cacheDir, "manifest.txt");
     rdPath = joinPathStr(&cacheDir, "READY");
-    if !(await writeFileAtomicAsync(cpPath, clone(built.catPut), 420)) { return emptyStdCache(); };
-    if !(await writeFileAtomicAsync(cuPath, clone(built.catUse), 420)) { return emptyStdCache(); };
-    if !(await writeFileAtomicAsync(mnPath, clone(built.manifest), 420)) { return emptyStdCache(); };
-    if !(await writeFileAtomicAsync(rdPath, String::fromStr("ok\n"), 420)) { return emptyStdCache(); };
+    if !writeFileAtomic(&cpPath, &built.catPut, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&cuPath, &built.catUse, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&mnPath, &built.manifest, 420) { return emptyStdCache(); };
+    if !writeFileAtomic(&rdPath, String::fromStr("ok\n"), 420) { return emptyStdCache(); };
 
     return StdLibCache {
         ready: true,
@@ -1035,38 +1106,36 @@ fn stdCacheDirName(stdHash: &String, binHash: &String) -> String ~ {
     return out;
 };
 
-async fn ensureStdCache(tc: Toolchain, toolBin: String, f0: Worker, e0: Worker, skipCache: Bool) -> StdLibCache ~ {
+fn ensureStdCache(tc: &Toolchain, toolBin: &String, f0: &Worker, e0: &Worker, skipCache: Bool) -> StdLibCache ~ {
     if skipCache || stdCacheDisabled() { return emptyStdCache(); };
     stdAbs = absPath(&tc.stdRoot);
-    if !(await isDirAsync(clone(stdAbs))) { return emptyStdCache(); };
-    stdHash = await hashDirTree(clone(stdAbs), 4);
-    binHash = await sha256FileAsync(clone(toolBin));
+    if !isDir(&stdAbs) { return emptyStdCache(); };
+    stdHash = hashDirTree(clone(stdAbs), 4);
+    binHash = sha256FileStd(toolBin);
     if !binHash.ok || size(&stdHash.bytes) = 0 { return emptyStdCache(); };
     cName = stdCacheDirName(&stdHash, &binHash.value);
     cacheDir = joinPath(&tc.cacheDir, &cName);
-    disk = await loadStdCacheFromDisk(clone(stdAbs), clone(cacheDir));
+    disk = loadStdCacheFromDisk(clone(stdAbs), clone(cacheDir));
     if disk.ready { return disk; };
-    return await buildStdCacheOnDisk(tc, stdAbs, cacheDir, f0, e0);
+    return buildStdCacheOnDisk(tc, stdAbs, cacheDir, f0, e0);
 };
 
-async fn prewarmStdCache(tc: Toolchain, toolBin: String) -> Int ~ {
+fn prewarmStdCache(tc: &Toolchain, toolBin: &String) -> Int ~ {
     if stdCacheDisabled() { return 0; };
     stdAbs = absPath(&tc.stdRoot);
-    if !(await isDirAsync(clone(stdAbs))) { return 0; };
-    stdHash = await hashDirTree(clone(stdAbs), 4);
-    binHash = await sha256FileAsync(clone(toolBin));
+    if !isDir(&stdAbs) { return 0; };
+    stdHash = hashDirTree(clone(stdAbs), 4);
+    binHash = sha256FileStd(toolBin);
     if !binHash.ok || size(&stdHash.bytes) = 0 { return 0; };
     cName = stdCacheDirName(&stdHash, &binHash.value);
     cacheDir = joinPath(&tc.cacheDir, &cName);
     rdy = joinPathStr(&cacheDir, "READY");
-    if await isFileAsync(rdy) { return 0; };
-    fW = startWorker(&toolBin, true);
+    if isFile(&rdy) { return 0; };
+    fW = startWorker(toolBin, true);
     if !fW.ok { return 0; };
-    eW = startWorker(&toolBin, false);
-    if !eW.ok { d0 = closeWorker(fW); return 0; };
-    dBuilt = await buildStdCacheOnDisk(tc, stdAbs, cacheDir, clone(fW), clone(eW));
-    d1 = closeWorker(fW);
-    d2 = closeWorker(eW);
+    eW = startWorker(toolBin, false);
+    if !eW.ok { return 0; };
+    dBuilt = buildStdCacheOnDisk(tc, stdAbs, cacheDir, &fW, &eW);
     return 0;
 };
 fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, targetPath: &String) -> String ~ {
@@ -1084,19 +1153,38 @@ fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, 
     return sc.catalogPut.clone();
 };
 
-struct CachedLinkOut {
-    pub res: LinkOut,
-    pub sc: StdLibCache,
-    pub ws: WorkerCacheState
+fn selectCatalogFromCells(sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>, noPrelude: Bool, targetPath: &String) -> String ~ {
+    scRef = sc.borrow();
+    wsRef = ws.borrow();
+    return selectCatalogForF0(&*scRef, &*wsRef, noPrelude, targetPath);
+};
+fn isStdCacheReady(sc: &RefCell<StdLibCache>) -> Bool ~ {
+    g = sc.borrow();
+    return (*g).ready;
+};
+fn markF0StdLoaded(ws: &RefCell<WorkerCacheState>) -> Int ~ {
+    g = ws.borrowMut();
+    (*g.getMut()).f0StdLoaded.insert(String::fromStr("ok"));
+    return 0;
+};
+fn hasWordStdMod(sc: &RefCell<StdLibCache>) -> Bool ~ {
+    g = sc.borrow();
+    return hashSetContainsStr(&(*g).modIndex.stdMods, "word");
+};
+fn collectProgramStdModsCell(sc: &RefCell<StdLibCache>, prog: &FullProgram, out: &mut HashSet<String>) -> Int ~ {
+    g = sc.borrow();
+    return collectProgramStdMods(prog, &(*g).modIndex, out);
 };
 
 struct ParsedFinUnits {
     pub ok: Bool,
     pub error: String,
     pub libUnits: List<LinkUnit>,
+    pub libProgs: List<FullProgram>,
     pub libMirs: List<String>,
     pub libKeys: List<String>,
     pub userUnits: List<LinkUnit>,
+    pub userProgs: List<FullProgram>,
     pub userMirs: List<String>,
     pub hasCore: Bool,
     pub coreProg: FullProgram,
@@ -1106,12 +1194,12 @@ struct ParsedFinUnits {
 };
 fn parsedFinUnitsErr(msg: String) -> ParsedFinUnits ~ {
     return ParsedFinUnits {
-        ok: false, error: msg, libUnits: [], libMirs: [], libKeys: [],
-        userUnits: [], userMirs: [], hasCore: false, coreProg: noFull(), coreMir: String::new(),
+        ok: false, error: msg, libUnits: [], libProgs: [], libMirs: [], libKeys: [],
+        userUnits: [], userProgs: [], userMirs: [], hasCore: false, coreProg: noFull(), coreMir: String::new(),
         returnedStd: HashSet::new(), neededStd: HashSet::new()
     };
 };
-fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<String>, hasCompilerStd: Bool) -> ParsedFinUnits ~ {
+fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<String>, hasCompilerStd: Bool, useStd: Bool, sc: &RefCell<StdLibCache>) -> ParsedFinUnits ~ {
     let libUnits: List<LinkUnit> = [];
     let libMirs: List<String> = [];
     let libKeys: List<String> = [];
@@ -1123,100 +1211,137 @@ fn parseFinishedUnitsSync(parsedUnits: &List<ElaboratedUnit>, finMirs: &List<Str
     let returnedStd: HashSet<String> = HashSet::new();
     let neededStd: HashSet<String> = HashSet::new();
     nParsed = size(parsedUnits);
+    needsPreludeScan = false;
+    for idx0 in 0..nParsed {
+        if idx0 < size(parsedUnits) {
+            u0 = &get(*parsedUnits, idx0);
+            for sm in &(*u0).loweringStd {
+                if useStd && sm.eqStr("prelude") { needsPreludeScan = true; };
+                neededStd.insert(sm.clone());
+            };
+        };
+    };
+    let trimmedStd: HashSet<String> = HashSet::new();
+    if needsPreludeScan {
+        trimmedStd.insert(String::fromStr("core"));
+        if hasWordStdMod(sc) { trimmedStd.insert(String::fromStr("word")); };
+    };
     for idx in 0..nParsed {
         if idx < size(parsedUnits) && idx < size(finMirs) {
-            u = get(parsedUnits, idx);
-            for sm in &u.loweringStd { neededStd.insert(sm.clone()); };
-            finMir = get(finMirs, idx);
+            u = &get(*parsedUnits, idx);
+            finMir = &get(*finMirs, idx);
             fp = parseFullText(finMir);
             if !fp.ok {
                 return parsedFinUnitsErr(fp.error);
             };
-            if hasCompilerStd && u.pkg.eqStr("std") && u.hasSub && u.sub.eqStr("core") {
-                hasCore = true;
-                coreProg = clone(fp.program);
-                coreMir = finMir.clone();
+            if needsPreludeScan {
+                dScan = collectProgramStdModsCell(sc, &fp.program, &mut trimmedStd);
             };
-            lu = LinkUnit { pkg: u.pkg.clone(), hasSub: u.hasSub, sub: u.sub.clone(), program: fp.program };
-            if hasCompilerStd && u.pkg.eqStr("std") {
-                if u.hasSub { returnedStd.insert(u.sub.clone()); };
+            uChecked = fp.program.checked;
+            uProtocols = clone(fp.program.protocols);
+            if hasCompilerStd && (*u).pkg.eqStr("std") && (*u).hasSub && (*u).sub.eqStr("core") {
+                hasCore = true;
+                coreProg = fp.program;
+                coreMir = (*finMir).clone();
+            };
+            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, protocols: uProtocols };
+            if hasCompilerStd && (*u).pkg.eqStr("std") {
+                if (*u).hasSub { returnedStd.insert((*u).sub.clone()); };
                 libUnits.push(lu);
-                libMirs.push(finMir.clone());
+                libMirs.push((*finMir).clone());
                 libKeys.push(String::new());
             } else {
                 userUnits.push(lu);
-                userMirs.push(finMir.clone());
+                userMirs.push((*finMir).clone());
             };
         };
     };
+    finalNeeded = if needsPreludeScan { trimmedStd } else { neededStd };
     return ParsedFinUnits {
-        ok: true, error: String::new(), libUnits: libUnits, libMirs: libMirs, libKeys: libKeys,
-        userUnits: userUnits, userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir,
-        returnedStd: returnedStd, neededStd: neededStd
+        ok: true, error: String::new(), libUnits: libUnits, libProgs: [], libMirs: libMirs, libKeys: libKeys,
+        userUnits: userUnits, userProgs: [], userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir,
+        returnedStd: returnedStd, neededStd: finalNeeded
     };
 };
-fn parseFinishedUnitsDirect(parsedUnits: &List<ElaboratedUnit>, finProgs: List<FullProgram>, hasCompilerStd: Bool) -> ParsedFinUnits ~ {
+fn parseFinishedUnitsDirect(parsedUnits: &List<ElaboratedUnit>, finProgsIn: List<FullProgram>, hasCompilerStd: Bool, useStd: Bool, sc: &RefCell<StdLibCache>) -> ParsedFinUnits ~ {
+    finProgs = finProgsIn;
     let libUnits: List<LinkUnit> = [];
+    let libProgs: List<FullProgram> = [];
     let libMirs: List<String> = [];
     let libKeys: List<String> = [];
     let userUnits: List<LinkUnit> = [];
+    let userProgs: List<FullProgram> = [];
     let userMirs: List<String> = [];
     hasCore = false;
     coreProg = noFull();
     let returnedStd: HashSet<String> = HashSet::new();
     let neededStd: HashSet<String> = HashSet::new();
+    nParsed = size(parsedUnits);
+    needsPreludeScan = false;
+    for idx0 in 0..nParsed {
+        if idx0 < size(parsedUnits) {
+            u0 = &get(*parsedUnits, idx0);
+            for sm in &(*u0).loweringStd {
+                if useStd && sm.eqStr("prelude") { needsPreludeScan = true; };
+                neededStd.insert(sm.clone());
+            };
+        };
+    };
+    let trimmedStd: HashSet<String> = HashSet::new();
+    if needsPreludeScan {
+        trimmedStd.insert(String::fromStr("core"));
+        if hasWordStdMod(sc) { trimmedStd.insert(String::fromStr("word")); };
+    };
     let revP: List<FullProgram> = [];
     while size(&finProgs) > 0 ~ {
         (rem, fp) = listPopValue(finProgs);
         finProgs = rem;
         revP.push(fp);
     };
-    nParsed = size(parsedUnits);
     for idx in 0..nParsed {
         if size(&revP) > 0 {
             (rem2, fp) = listPopValue(revP);
             revP = rem2;
-            u = get(parsedUnits, idx);
-            for sm in &u.loweringStd { neededStd.insert(sm.clone()); };
-            if hasCompilerStd && u.pkg.eqStr("std") && u.hasSub && u.sub.eqStr("core") {
+            u = &get(*parsedUnits, idx);
+            if needsPreludeScan {
+                dScan = collectProgramStdModsCell(sc, &fp, &mut trimmedStd);
+            };
+            uChecked = fp.checked;
+            uProtocols = clone(fp.protocols);
+            if hasCompilerStd && (*u).pkg.eqStr("std") && (*u).hasSub && (*u).sub.eqStr("core") {
                 hasCore = true;
                 coreProg = clone(fp);
             };
-            lu = LinkUnit { pkg: u.pkg.clone(), hasSub: u.hasSub, sub: u.sub.clone(), program: fp };
-            if hasCompilerStd && u.pkg.eqStr("std") {
-                if u.hasSub { returnedStd.insert(u.sub.clone()); };
+            lu = LinkUnit { pkg: (*u).pkg.clone(), hasSub: (*u).hasSub, sub: (*u).sub.clone(), checked: uChecked, protocols: uProtocols };
+            if hasCompilerStd && (*u).pkg.eqStr("std") {
+                if (*u).hasSub { returnedStd.insert((*u).sub.clone()); };
                 libUnits.push(lu);
+                libProgs.push(fp);
                 libMirs.push(String::new());
                 libKeys.push(String::new());
             } else {
                 userUnits.push(lu);
+                userProgs.push(fp);
                 userMirs.push(String::new());
             };
         };
     };
+    finalNeeded = if needsPreludeScan { trimmedStd } else { neededStd };
     return ParsedFinUnits {
-        ok: true, error: String::new(), libUnits: libUnits, libMirs: libMirs, libKeys: libKeys,
-        userUnits: userUnits, userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: String::new(),
-        returnedStd: returnedStd, neededStd: neededStd
+        ok: true, error: String::new(), libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys,
+        userUnits: userUnits, userProgs: userProgs, userMirs: userMirs, hasCore: hasCore, coreProg: coreProg, coreMir: String::new(),
+        returnedStd: returnedStd, neededStd: finalNeeded
     };
 };
-fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>, userUnits: &List<LinkUnit>, libUnits: &List<LinkUnit>) -> HashSet<String> ~ {
+fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>) -> HashSet<String> ~ {
     neededStd = needed0;
-    if hashSetContainsStr(&neededStd, "prelude") {
-        let trimmed: HashSet<String> = HashSet::new();
-        trimmed.insert(String::fromStr("core"));
-        if hashSetContainsStr(&sc.modIndex.stdMods, "word") { trimmed.insert(String::fromStr("word")); };
-        for u in userUnits { d = collectProgramStdMods(&u.program, &sc.modIndex, &mut trimmed); };
-        for u in libUnits { d = collectProgramStdMods(&u.program, &sc.modIndex, &mut trimmed); };
-        neededStd = trimmed;
-    };
     changed = true;
     while changed [{ }] ~ {
         changed = false;
         for ui in 0..size(&sc.units) {
-            su = get(&sc.units, ui);
-            if HashSet::contains(&neededStd, &su.modu) {
-                for dep in &su.deps {
+            su = &get(sc.units, ui);
+            if HashSet::contains(&neededStd, &(*su).modu) {
+                for dep in &(*su).deps {
                     if neededStd.insert(dep.clone()) {
                         changed = true;
                     };
@@ -1226,8 +1351,11 @@ fn closeNeededStdSync(sc: &StdLibCache, needed0: HashSet<String>, userUnits: &Li
     };
     return neededStd;
 };
+fn closeNeededStdCell(sc: &RefCell<StdLibCache>, needed0: HashSet<String>) -> HashSet<String> ~ {
+    g = sc.borrow();
+    return closeNeededStdSync(&*g, needed0);
+};
 
-struct LinkFinishOut { pub res: LinkOut, pub ws: WorkerCacheState };
 fn pushLinkUnitReq(
     linkReq: &mut String,
     lu: &LinkUnit,
@@ -1284,22 +1412,25 @@ fn pushLinkUnitReq(
 fn finishLinkAndCheckSync(
     e0: &Worker,
     libUnitsIn: List<LinkUnit>,
+    libProgsIn: List<FullProgram>,
     libMirsIn: List<String>,
     libKeysIn: List<String>,
     userUnitsIn: List<LinkUnit>,
+    userProgsIn: List<FullProgram>,
     userMirsIn: List<String>,
     hasCore: Bool,
     coreProg: FullProgram,
     coreMir: String,
-    ws0: WorkerCacheState,
+    ws: &mut WorkerCacheState,
     usedCatalog: Bool,
     prof: Bool
-) -> LinkFinishOut ~ {
-    ws = ws0;
+) -> LinkOut ~ {
     libUnits = libUnitsIn;
+    libProgs = libProgsIn;
     libMirs = libMirsIn;
     libKeys = libKeysIn;
     userUnits = userUnitsIn;
+    userProgs = userProgsIn;
     userMirs = userMirsIn;
     t2 = monotonicMs();
     libCount = size(&libUnits);
@@ -1308,16 +1439,18 @@ fn finishLinkAndCheckSync(
     exp = captureLinkReceiptExpect(&libUnits, &userUnits);
     dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
     selfContainedDump = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
-    if e0.directE0 && !selfContainedDump {
-        // Move LinkUnits into E0DirectUnit in exact [libUnits..., userUnits...] order via listPopValue (zero FullProgram clones).
+    if e0.directE0 && !selfContainedDump && size(&libProgs) = libCount && size(&userProgs) = userCount {
+        // Move LinkUnits + FullPrograms into E0DirectUnit in exact [libUnits..., userUnits...] order via listPopValue (zero FullProgram clones).
         let revUnits: List<E0DirectUnit> = List::withCapacity(nUnits);
-        while size(&userUnits) > 0 [{ }] shrinks size(&userUnits) {
+        while size(&userUnits) > 0 && size(&userProgs) > 0 [{ }] shrinks size(&userUnits) {
             (userUnits, lu) = listPopValue(userUnits);
-            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: lu.program });
+            (userProgs, up) = listPopValue(userProgs);
+            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: up });
         };
-        while size(&libUnits) > 0 [{ }] shrinks size(&libUnits) {
+        while size(&libUnits) > 0 && size(&libProgs) > 0 [{ }] shrinks size(&libUnits) {
             (libUnits, lu) = listPopValue(libUnits);
-            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: lu.program });
+            (libProgs, lp) = listPopValue(libProgs);
+            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: lp });
         };
         let dirUnits: List<E0DirectUnit> = List::withCapacity(nUnits);
         while size(&revUnits) > 0 [{ }] shrinks size(&revUnits) {
@@ -1333,29 +1466,26 @@ fn finishLinkAndCheckSync(
         t3D = monotonicMs();
         lResp = callE0Direct(e0ReqUnits(dirUnits, libCount, true, pruneLibsD));
         dp4D = profLog(prof, "e0_link", t3D);
-        if !lResp.ok { return LinkFinishOut { res: linkErr(lResp.error), ws: ws }; };
+        if !lResp.ok { return linkErr(lResp.error); };
         t5D = monotonicMs();
         rcptD = checkLinkReceiptExpect(&exp, libCount, lResp.program);
         dp6D = profLog(prof, "link_receipt", t5D);
-        if !rcptD.ok { return LinkFinishOut { res: linkErr(rcptD.error), ws: ws }; };
+        if !rcptD.ok { return linkErr(rcptD.error); };
         t6D = monotonicMs();
         linkedProgD = rcptD.program;
         if programNeedsSpawnCheck(&linkedProgD) {
             spResp = callE0Direct(e0ReqProgram(2, linkedProgD));
-            if !spResp.ok { return LinkFinishOut { res: linkErr(spResp.error), ws: ws }; };
+            if !spResp.ok { return linkErr(spResp.error); };
             linkedProgD = spResp.program;
         };
         dp7D = profLog(prof, "check_spawns", t6D);
-        return LinkFinishOut {
-            res: LinkOut {
-                ok: true, error: String::new(),
-                linkedMir: String::new(),
-                linkedProg: linkedProgD,
-                hasCore: hasCore,
-                coreProg: coreProg,
-                coreMir: coreMir
-            },
-            ws: ws
+        return LinkOut {
+            ok: true, error: String::new(),
+            linkedMir: String::new(),
+            linkedProg: linkedProgD,
+            hasCore: hasCore,
+            coreProg: coreProg,
+            coreMir: coreMir
         };
     };
     estBytes = 128;
@@ -1382,18 +1512,20 @@ fn finishLinkAndCheckSync(
     dLr4 = linkReq.pushStrView(if usedCatalog && libCount > 0 && libCount < nUnits { " record prune-libs\n" } else { " record\n" });
     for i in 0..libCount {
         if i < size(&libUnits) && i < size(&libMirs) && i < size(&libKeys) {
-            dPu = pushLinkUnitReq(&mut linkReq, get(&libUnits, i), get(&libMirs, i), get(&libKeys, i), selfContainedDump, &mut ws);
+            dPu = pushLinkUnitReq(&mut linkReq, get(&libUnits, i), get(&libMirs, i), get(&libKeys, i), selfContainedDump, ws);
         };
     };
     emptyKey = String::new();
     for i in 0..userCount {
         if i < size(&userUnits) && i < size(&userMirs) {
-            dPu2 = pushLinkUnitReq(&mut linkReq, get(&userUnits, i), get(&userMirs, i), &emptyKey, selfContainedDump, &mut ws);
+            dPu2 = pushLinkUnitReq(&mut linkReq, get(&userUnits, i), get(&userMirs, i), &emptyKey, selfContainedDump, ws);
         };
     };
     // Release all per-unit FullPrograms and MIR strings before invoking E0 link in-process.
     libUnits = [];
+    libProgs = [];
     userUnits = [];
+    userProgs = [];
     libMirs = [];
     userMirs = [];
     libKeys = [];
@@ -1403,50 +1535,68 @@ fn finishLinkAndCheckSync(
     linked = runE0(e0, &linkReq, "link");
     linkReq = String::new();
     dp4 = profLog(prof, "e0_link", t3);
-    if !linked.ok { return LinkFinishOut { res: linkErr(linked.error), ws: ws }; };
+    if !linked.ok { return linkErr(linked.error); };
     t4 = monotonicMs();
     lp = parseFullText(&linked.value);
     dp5 = profLog(prof, "link_parse", t4);
-    if !lp.ok { return LinkFinishOut { res: linkErr(lp.error), ws: ws }; };
+    if !lp.ok { return linkErr(lp.error); };
     t5 = monotonicMs();
     rcpt = checkLinkReceiptExpect(&exp, libCount, lp.program);
     dp6 = profLog(prof, "link_receipt", t5);
-    if !rcpt.ok { return LinkFinishOut { res: linkErr(rcpt.error), ws: ws }; };
+    if !rcpt.ok { return linkErr(rcpt.error); };
     t6 = monotonicMs();
     if programNeedsSpawnCheck(&rcpt.program) {
         spReq = buildCheckSpawnsReq(&linked.value);
         sp = runE0(e0, &spReq, "check-spawns");
-        if !sp.ok { return LinkFinishOut { res: linkErr(sp.error), ws: ws }; };
+        if !sp.ok { return linkErr(sp.error); };
     };
     dp7 = profLog(prof, "check_spawns", t6);
-    return LinkFinishOut {
-        res: LinkOut {
-            ok: true, error: String::new(),
-            linkedMir: linked.value,
-            linkedProg: rcpt.program,
-            hasCore: hasCore,
-            coreProg: coreProg,
-            coreMir: coreMir
-        },
-        ws: ws
+    return LinkOut {
+        ok: true, error: String::new(),
+        linkedMir: linked.value,
+        linkedProg: rcpt.program,
+        hasCore: hasCore,
+        coreProg: coreProg,
+        coreMir: coreMir
     };
+};
+
+fn finishLinkAndCheckCell(
+    e0: &Worker,
+    libUnits: List<LinkUnit>,
+    libProgs: List<FullProgram>,
+    libMirs: List<String>,
+    libKeys: List<String>,
+    userUnits: List<LinkUnit>,
+    userProgs: List<FullProgram>,
+    userMirs: List<String>,
+    hasCore: Bool,
+    coreProg: FullProgram,
+    coreMir: String,
+    ws: &RefCell<WorkerCacheState>,
+    usedCatalog: Bool,
+    prof: Bool
+) -> LinkOut ~ {
+    g = ws.borrowMut();
+    return finishLinkAndCheckSync(e0, libUnits, libProgs, libMirs, libKeys, userUnits, userProgs, userMirs, hasCore, coreProg, coreMir, g.getMut(), usedCatalog, prof);
 };
 
 struct MergedStdOut {
     pub libUnits: List<LinkUnit>,
+    pub libProgs: List<FullProgram>,
     pub libMirs: List<String>,
     pub libKeys: List<String>,
     pub hasCore: Bool,
     pub coreProg: FullProgram,
     pub coreMir: String
 };
-fn findFirstUnloadedStdIdx(sc: &StdLibCache, neededStd: &HashSet<String>, returnedStd: &HashSet<String>) -> Int ~ {
+fn findFirstUnloadedStdIdx(sc: &StdLibCache, neededStd: &HashSet<String>, returnedStd: &HashSet<String>, needProg: Bool) -> Int ~ {
     nSc = size(&sc.units);
     ui = 0;
     while ui < nSc [{ affirm ui >= 0; }] ~ {
         if ui < size(&sc.units) {
-            su = get(&sc.units, ui);
-            if !su.loaded && HashSet::contains(neededStd, &su.modu) && !HashSet::contains(returnedStd, &su.modu) {
+            su = &get(sc.units, ui);
+            if (!(*su).loaded || (needProg && !(*su).hasProg)) && HashSet::contains(neededStd, &(*su).modu) && !HashSet::contains(returnedStd, &(*su).modu) {
                 return ui;
             };
         };
@@ -1454,41 +1604,56 @@ fn findFirstUnloadedStdIdx(sc: &StdLibCache, neededStd: &HashSet<String>, return
     };
     return 0 - 1;
 };
+fn findFirstUnloadedStdIdxCell(sc: &RefCell<StdLibCache>, neededStd: &HashSet<String>, returnedStd: &HashSet<String>, needProg: Bool) -> Int ~ {
+    g = sc.borrow();
+    return findFirstUnloadedStdIdx(&*g, neededStd, returnedStd, needProg);
+};
+fn stdCacheUnitsLen(sc: &RefCell<StdLibCache>) -> Int ~ {
+    g = sc.borrow();
+    return size(&(*g).units);
+};
+fn unloadedStdModAt(sc: &RefCell<StdLibCache>, ui: Int, neededStd: &HashSet<String>, returnedStd: &HashSet<String>, needProg: Bool) -> String ~ {
+    g = sc.borrow();
+    scRef = &*g;
+    if ui < 0 || ui >= size(&(*scRef).units) { return String::new(); };
+    su = &get((*scRef).units, ui);
+    if (!(*su).loaded || (needProg && !(*su).hasProg)) && HashSet::contains(neededStd, &(*su).modu) && !HashSet::contains(returnedStd, &(*su).modu) {
+        return (*su).modu.clone();
+    };
+    return String::new();
+};
 
-struct PreloadStdOut { pub ok: Bool, pub error: String, pub sc: StdLibCache };
-
-async fn preloadNeededStdAsync(sc0: StdLibCache, neededStd: HashSet<String>, returnedStd: HashSet<String>) -> PreloadStdOut ~ {
-    sc = sc0;
-    nSc = size(&sc.units);
+fn preloadNeededStd(sc: &RefCell<StdLibCache>, neededStd: &HashSet<String>, returnedStd: &HashSet<String>, needProg: Bool) -> StatusOut ~ {
+    nSc = stdCacheUnitsLen(sc);
     ui = 0;
     while ui < nSc ~ {
-        if ui >= 0 && ui < size(&sc.units) {
-            su = get(&sc.units, ui);
-            if !su.loaded && HashSet::contains(&neededStd, &su.modu) && !HashSet::contains(&returnedStd, &su.modu) {
-                modu = su.modu.clone();
-                lr = await ensureStdUnitLoaded(sc, ui);
-                sc = lr.sc;
-                if !lr.ok {
-                    return PreloadStdOut { ok: false, error: String::fromStr("could not load cached std module: ").concat(&modu), sc: sc };
-                };
+        modu = unloadedStdModAt(sc, ui, neededStd, returnedStd, needProg);
+        if size(&modu.bytes) > 0 {
+            ok = ensureStdUnitLoaded(sc, ui, needProg);
+            if !ok {
+                return statusErr("could not load cached std module: ".concatString(&modu));
             };
         };
         ui = ui + 1;
     };
-    return PreloadStdOut { ok: true, error: String::new(), sc: sc };
+    return statusOk(String::new());
 };
 fn mergeCachedStdUnitsSync(
     sc: &StdLibCache,
     neededStd: &HashSet<String>,
     returnedStd: &HashSet<String>,
     libUnits0: List<LinkUnit>,
+    libProgs0In: List<FullProgram>,
     libMirs0: List<String>,
     libKeys0: List<String>,
     hasCore0: Bool,
     coreProg0: FullProgram,
-    coreMir0: String
+    coreMir0: String,
+    useDirect: Bool
 ) -> MergedStdOut ~ {
+    libProgs0 = libProgs0In;
     let cachedLibUnits: List<LinkUnit> = [];
+    let cachedLibProgs: List<FullProgram> = [];
     let cachedLibMirs: List<String> = [];
     let cachedLibKeys: List<String> = [];
     hasCore = hasCore0;
@@ -1501,9 +1666,15 @@ fn mergeCachedStdUnitsSync(
                 coreProg = clone(su.program);
                 coreMir = su.mirText.clone();
             };
-            cachedLibUnits.push(LinkUnit { pkg: String::fromStr("std"), hasSub: true, sub: su.modu.clone(), program: clone(su.program) });
-            cachedLibMirs.push(su.mirText.clone());
-            cachedLibKeys.push(su.key.clone());
+            cachedLibUnits.push(LinkUnit { pkg: String::fromStr("std"), hasSub: true, sub: su.modu.clone(), checked: su.checked, protocols: clone(su.protocols) });
+            if useDirect {
+                cachedLibProgs.push(clone(su.program));
+                cachedLibMirs.push(String::new());
+                cachedLibKeys.push(String::new());
+            } else {
+                cachedLibMirs.push(su.mirText.clone());
+                cachedLibKeys.push(su.key.clone());
+            };
         };
     };
     nLu = size(&libUnits0);
@@ -1516,8 +1687,22 @@ fn mergeCachedStdUnitsSync(
         };
         li = li + 1;
     };
+    if useDirect {
+        let revLP: List<FullProgram> = [];
+        while size(&libProgs0) > 0 ~ {
+            (rem, p) = listPopValue(libProgs0);
+            libProgs0 = rem;
+            revLP.push(p);
+        };
+        while size(&revLP) > 0 ~ {
+            (rem2, p) = listPopValue(revLP);
+            revLP = rem2;
+            cachedLibProgs.push(p);
+        };
+    };
     return MergedStdOut {
         libUnits: cachedLibUnits,
+        libProgs: cachedLibProgs,
         libMirs: cachedLibMirs,
         libKeys: cachedLibKeys,
         hasCore: hasCore,
@@ -1525,66 +1710,82 @@ fn mergeCachedStdUnitsSync(
         coreMir: coreMir
     };
 };
+fn mergeCachedStdUnitsCell(
+    sc: &RefCell<StdLibCache>,
+    neededStd: &HashSet<String>,
+    returnedStd: &HashSet<String>,
+    libUnits0: List<LinkUnit>,
+    libProgs0: List<FullProgram>,
+    libMirs0: List<String>,
+    libKeys0: List<String>,
+    hasCore0: Bool,
+    coreProg0: FullProgram,
+    coreMir0: String,
+    useDirect: Bool
+) -> MergedStdOut ~ {
+    g = sc.borrow();
+    return mergeCachedStdUnitsSync(&*g, neededStd, returnedStd, libUnits0, libProgs0, libMirs0, libKeys0, hasCore0, coreProg0, coreMir0, useDirect);
+};
 
-async fn elaborateAndLinkCachedWithClose(f0: Worker, e0: Worker, req: String, hasCompilerStd: Bool, sc0: StdLibCache, ws0: WorkerCacheState, usedCatalog: Bool, closeF0Early: Bool) -> CachedLinkOut ~ {
-    sc = sc0;
-    ws = ws0;
+fn elaborateAndLinkCachedWithClose(f0: &Worker, e0: &Worker, req: String, hasCompilerStd: Bool, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>, usedCatalog: Bool, closeF0Early: Bool) -> LinkOut ~ {
     prof = profEnabled();
     t0 = monotonicMs();
     ddF = maybeDumpPass("fe", "elaborate", &req);
     isDirectF0 = f0.directF0;
-    f0Res = callF0Worker(&f0, &req);
-    if closeF0Early { dCf0 = closeWorker(f0); };
+    f0Res = callF0Worker(f0, &req);
+    if closeF0Early { dCf0 = f0.close(); };
     dpF0s = forwardProfStderr(&f0Res.stderr);
     dp0 = profLog(prof, "f0_call", t0);
-    if !f0Res.ok { return CachedLinkOut { res: linkErr(String::fromStr("elaborator worker crashed or closed")), sc: sc, ws: ws }; };
-    if !isDirectF0 && usedCatalog && hasCompilerStd && sc.ready {
-        ws.f0StdLoaded.insert(String::fromStr("ok"));
+    if !f0Res.ok { return linkErr(String::fromStr("elaborator worker crashed or closed")); };
+    useStd = usedCatalog && hasCompilerStd && isStdCacheReady(sc);
+    if !isDirectF0 && useStd {
+        dMark = markF0StdLoaded(ws);
     };
     if f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0 {
         msg = if size(&f0Res.stderr.bytes) > 0 { trimAscii(&f0Res.stderr) } else { String::fromStr("elaborator exited nonzero") };
-        return CachedLinkOut { res: linkErr(msg), sc: sc, ws: ws };
+        return linkErr(msg);
     };
     t1 = monotonicMs();
     parsed = parsePackageReplyText(&f0Res.stdout);
     f0Res = ExecOut { ok: true, code: 0, stdout: String::new(), stderr: String::new() };
     dp1 = profLog(prof, "f0_parse", t1);
-    if !parsed.ok { return CachedLinkOut { res: linkErr(parsed.error), sc: sc, ws: ws }; };
+    if !parsed.ok { return linkErr(parsed.error); };
     nParsed = size(&parsed.units);
-    if nParsed = 0 { return CachedLinkOut { res: linkErr(String::fromStr("elaborator returned zero units")), sc: sc, ws: ws }; };
+    if nParsed = 0 { return linkErr(String::fromStr("elaborator returned zero units")); };
 
     tFin = monotonicMs();
     finAll = if nParsed < 4 {
-        finishUnitsSeq(&e0, &parsed.units)
+        finishUnitsSeq(e0, &mut parsed.units)
     } else {
-        finishUnitsParallel(&e0, &mut parsed.units)
+        finishUnitsParallel(e0, &mut parsed.units)
     };
     dp2b = profLog(prof, "finish_lowered_e0", tFin);
-    if !finAll.ok { return CachedLinkOut { res: linkErr(finAll.error), sc: sc, ws: ws }; };
+    if !finAll.ok { return linkErr(finAll.error); };
 
     tFinParse = monotonicMs();
-    pf = if finAll.hasProgs {
-        parseFinishedUnitsDirect(&parsed.units, finAll.progs, hasCompilerStd)
+    hasProgs = finAll.hasProgs;
+    pf = if hasProgs {
+        parseFinishedUnitsDirect(&parsed.units, finAll.progs, hasCompilerStd, useStd, sc)
     } else {
-        parseFinishedUnitsSync(&parsed.units, &finAll.mirs, hasCompilerStd)
+        parseFinishedUnitsSync(&parsed.units, &finAll.mirs, hasCompilerStd, useStd, sc)
     };
     parsed = ReplyParseResult { ok: true, error: String::new(), units: [] };
     finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: [], hasProgs: false };
-    ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;
-    if !pfOk { return CachedLinkOut { res: linkErr(pfError), sc: sc, ws: ws }; };
+    ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userProgs: pfUserProgs, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;
+    if !pfOk { return linkErr(pfError); };
 
-    if usedCatalog && hasCompilerStd && sc.ready {
-        neededStd = closeNeededStdSync(&sc, pfNeededStd, &pfUserUnits, &libUnits);
-        unloadedIdx = findFirstUnloadedStdIdx(&sc, &neededStd, &pfReturnedStd);
+    if useStd {
+        neededStd = closeNeededStdCell(sc, pfNeededStd);
+        unloadedIdx = findFirstUnloadedStdIdxCell(sc, &neededStd, &pfReturnedStd, hasProgs);
         if unloadedIdx >= 0 {
-            pr = await preloadNeededStdAsync(sc, clone(neededStd), clone(pfReturnedStd));
-            sc = pr.sc;
+            pr = preloadNeededStd(sc, &neededStd, &pfReturnedStd, hasProgs);
             if !pr.ok {
-                return CachedLinkOut { res: linkErr(pr.error), sc: sc, ws: ws };
+                return linkErr(pr.error);
             };
         };
-        merged = mergeCachedStdUnitsSync(&sc, &neededStd, &pfReturnedStd, libUnits, libMirs, libKeys, hasCore, coreProg, coreMir);
+        merged = mergeCachedStdUnitsCell(sc, &neededStd, &pfReturnedStd, libUnits, libProgs, libMirs, libKeys, hasCore, coreProg, coreMir, hasProgs);
         libUnits = merged.libUnits;
+        libProgs = merged.libProgs;
         libMirs = merged.libMirs;
         libKeys = merged.libKeys;
         hasCore = merged.hasCore;
@@ -1592,19 +1793,17 @@ async fn elaborateAndLinkCachedWithClose(f0: Worker, e0: Worker, req: String, ha
         coreMir = merged.coreMir;
     };
     dp2c = profLog(prof, "finish_lowered_parse", tFinParse);
-    lf = finishLinkAndCheckSync(&e0, libUnits, libMirs, libKeys, pfUserUnits, pfUserMirs, hasCore, coreProg, coreMir, ws, usedCatalog, prof);
-    return CachedLinkOut { res: lf.res, sc: sc, ws: lf.ws };
+    return finishLinkAndCheckCell(e0, libUnits, libProgs, libMirs, libKeys, pfUserUnits, pfUserProgs, pfUserMirs, hasCore, coreProg, coreMir, ws, usedCatalog, prof);
 };
 
-async fn elaborateAndLinkCached(f0: Worker, e0: Worker, req: String, hasCompilerStd: Bool, sc0: StdLibCache, ws0: WorkerCacheState, usedCatalog: Bool) -> CachedLinkOut ~ {
-    return await elaborateAndLinkCachedWithClose(f0, e0, req, hasCompilerStd, sc0, ws0, usedCatalog, false);
+fn elaborateAndLinkCached(f0: &Worker, e0: &Worker, req: String, hasCompilerStd: Bool, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>, usedCatalog: Bool) -> LinkOut ~ {
+    return elaborateAndLinkCachedWithClose(f0, e0, req, hasCompilerStd, sc, ws, usedCatalog, false);
 };
 
-async fn elaborateAndLink(f0: Worker, e0: Worker, req: String, hasCompilerStd: Bool) -> LinkOut ~ {
-    sc = emptyStdCache();
-    ws = emptyWorkerCache();
-    out = await elaborateAndLinkCached(f0, e0, req, hasCompilerStd, sc, ws, false);
-    return out.res;
+fn elaborateAndLink(f0: &Worker, e0: &Worker, req: String, hasCompilerStd: Bool) -> LinkOut ~ {
+    sc = RefCell::new(emptyStdCache());
+    ws = RefCell::new(emptyWorkerCache());
+    return elaborateAndLinkCached(f0, e0, req, hasCompilerStd, &sc, &ws, false);
 };
 fn verdictMarkerPath(cacheDir: &String, valHash16: &String, frameSha: &String) -> String ~ {
     vDirName = "verdicts-".concatString(valHash16);
@@ -1908,23 +2107,51 @@ fn submitValidatorWorker(
     return pool.execute(task) is Result::Ok;
 };
 
-async fn runValidatorChunk(
-    valPath: String,
-    valHash16: String,
-    cacheDir: String,
+fn takeEncodedFrame(frames: &mut List<EncodedFrame>, idx: Int) -> EncodedFrame writes(frames) ~ {
+    cur = mem::replace(frames, []);
+    if idx < 0 || idx >= size(&cur) {
+        d0 = mem::replace(frames, cur);
+        return EncodedFrame { name: String::new(), payload: String::new() };
+    };
+    (cur2, fr) = listReplace(cur, idx, EncodedFrame { name: String::new(), payload: String::new() });
+    d1 = mem::replace(frames, cur2);
+    return fr;
+};
+
+fn takeStringAt(xs: &mut List<String>, idx: Int) -> String writes(xs) ~ {
+    cur = mem::replace(xs, []);
+    if idx < 0 || idx >= size(&cur) {
+        d0 = mem::replace(xs, cur);
+        return String::new();
+    };
+    (cur2, s) = listReplace(cur, idx, String::new());
+    d1 = mem::replace(xs, cur2);
+    return s;
+};
+
+fn framePayloadSha256(frames: &List<EncodedFrame>, fi: Int) -> String ~ {
+    if fi < 0 || fi >= size(frames) { return String::new(); };
+    f = &get(*frames, fi);
+    return sha256String(&(*f).payload);
+};
+
+fn runValidatorChunk(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
     chunk: List<EncodedFrame>,
     chunkHashes: List<String>,
     skipCache: Bool,
-    e0: Worker,
+    e0: &Worker,
     mono: Bool,
-    viewMir: String,
+    viewMir: &String,
     fetchNote: Bool
 ) -> StatusOut ~ {
     batch = packFramesBatch(&chunk);
     bFd = stringToMemfd(String::fromStr("val-batch"), &batch);
     if bFd < 0 { return statusErr(String::fromStr("could not stage validator batch memfd")); };
     let noArgs: List<String> = [];
-    vRes = execMemfd(&valPath, &noArgs, bFd, true);
+    vRes = execMemfd(valPath, &noArgs, bFd, true);
     dClose = sysClose(bFd);
     if !vRes.ok { return statusErr(String::fromStr("could not run certified validator")); };
     verdict = parseValidatorVerdict(&vRes.stdout, &vRes.stderr);
@@ -1935,7 +2162,7 @@ async fn runValidatorChunk(
         if verdict.index >= 0 && verdict.index < size(&chunk) {
             fName = get(&chunk, verdict.index).name.clone();
         };
-        note = fetchFailureNote(&e0, mono, &viewMir, &fName, verdict.outcome);
+        note = fetchFailureNote(e0, mono, viewMir, &fName, verdict.outcome);
         return statusErr("Validation failed: ".concatString(&note));
     };
 
@@ -1944,15 +2171,15 @@ async fn runValidatorChunk(
         hi = 0;
         while hi < nh ~ {
             if hi >= 0 && hi < size(&chunkHashes) {
-                mp = verdictMarkerPath(&cacheDir, &valHash16, get(&chunkHashes, hi));
-                dw = await writeFileAtomicAsync(mp, String::fromStr("ok\n"), 384);
+                mp = verdictMarkerPath(cacheDir, valHash16, get(&chunkHashes, hi));
+                dw = writeFileAtomic(&mp, String::fromStr("ok\n"), 384);
             };
             hi = hi + 1;
         };
     };
     return statusOk(sha256String(&batch));
 };
-fn sliceValidatorBatch(uncached: &List<EncodedFrame>, uncachedHashes: &List<String>, pos: Int, end: Int) -> (List<EncodedFrame>, List<String>) ~ {
+fn sliceValidatorBatch(uncached: &mut List<EncodedFrame>, uncachedHashes: &mut List<String>, pos: Int, end: Int) -> (List<EncodedFrame>, List<String>) writes(uncached, uncachedHashes) ~ {
     let subF: List<EncodedFrame> = [];
     let subH: List<String> = [];
     n = size(uncached);
@@ -1960,26 +2187,28 @@ fn sliceValidatorBatch(uncached: &List<EncodedFrame>, uncachedHashes: &List<Stri
     lo = if pos < 0 { 0 } else { pos };
     if lo > hi { return (subF, subH); };
     i = lo;
-    while i < hi [{ affirm i >= 0; affirm hi <= size(uncached); affirm i <= hi; }] shrinks hi - i {
-        subF.push(clone(get(uncached, i)));
-        if i < size(uncachedHashes) { subH.push(get(uncachedHashes, i).clone()); };
+    while i < hi [{ affirm i >= 0; affirm hi <= n; affirm i <= hi; }] shrinks hi - i {
+        subF.push(takeEncodedFrame(uncached, i));
+        if i < size(uncachedHashes) { subH.push(takeStringAt(uncachedHashes, i)); };
         i = i + 1;
     };
     return (subF, subH);
 };
 
-async fn runOneValidatorBatch(valPath: String, valHash16: String, cacheDir: String, uncached: List<EncodedFrame>, uncachedHashes: List<String>, skipCache: Bool, e0: Worker, mono: Bool, viewMir: String, fetchNote: Bool) -> StatusOut ~ {
+fn runOneValidatorBatch(valPath: &String, valHash16: &String, cacheDir: &String, uncachedIn: List<EncodedFrame>, uncachedHashesIn: List<String>, skipCache: Bool, e0: &Worker, mono: Bool, viewMir: &String, fetchNote: Bool) -> StatusOut ~ {
+    uncached = uncachedIn;
+    uncachedHashes = uncachedHashesIn;
     n = size(&uncached);
     if n <= 24 {
-        return await runValidatorChunk(valPath, valHash16, cacheDir, uncached, uncachedHashes, skipCache, e0, mono, viewMir, fetchNote);
+        return runValidatorChunk(valPath, valHash16, cacheDir, uncached, uncachedHashes, skipCache, e0, mono, viewMir, fetchNote);
     };
     pos = 0;
     lastDigest = String::new();
     while pos < n ~ {
         end = pos + 24;
         if end > n { end = n; };
-        (subF, subH) = sliceValidatorBatch(&uncached, &uncachedHashes, pos, end);
-        res = await runValidatorChunk(clone(valPath), clone(valHash16), clone(cacheDir), subF, subH, skipCache, clone(e0), mono, clone(viewMir), fetchNote);
+        (subF, subH) = sliceValidatorBatch(&mut uncached, &mut uncachedHashes, pos, end);
+        res = runValidatorChunk(valPath, valHash16, cacheDir, subF, subH, skipCache, e0, mono, viewMir, fetchNote);
         if !res.ok { return res; };
         lastDigest = res.value;
         pos = end;
@@ -1992,8 +2221,8 @@ fn lptFrameOrder(frames: &List<EncodedFrame>) -> List<Int> ~ {
     let sizes: List<Int> = [];
     for i in 0..total {
         order.push(i);
-        uf = get(frames, i);
-        sizes.push(size(&uf.payload.bytes));
+        uf = &get(*frames, i);
+        sizes.push(size(&(*uf).payload.bytes));
     };
     if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
     oi = 1;
@@ -2018,7 +2247,7 @@ fn lptFrameOrder(frames: &List<EncodedFrame>) -> List<Int> ~ {
     return order;
 };
 
-fn buildValidatorChunkSlice(uncached: &List<EncodedFrame>, uncachedHashes: &List<String>, order: &List<Int>, start: Int, end: Int) -> (List<EncodedFrame>, List<String>) ~ {
+fn buildValidatorChunkSlice(uncached: &mut List<EncodedFrame>, uncachedHashes: &mut List<String>, order: &List<Int>, start: Int, end: Int) -> (List<EncodedFrame>, List<String>) writes(uncached, uncachedHashes) ~ {
     let subF: List<EncodedFrame> = [];
     let subH: List<String> = [];
     total = size(uncached);
@@ -2027,8 +2256,8 @@ fn buildValidatorChunkSlice(uncached: &List<EncodedFrame>, uncachedHashes: &List
         if pos >= 0 && pos < size(order) {
             idx = get(order, pos);
             if idx >= 0 && idx < total && idx < size(uncachedHashes) {
-                subF.push(clone(get(uncached, idx)));
-                subH.push(get(uncachedHashes, idx).clone());
+                subF.push(takeEncodedFrame(uncached, idx));
+                subH.push(takeStringAt(uncachedHashes, idx));
             };
         };
     };
@@ -2056,14 +2285,16 @@ fn runValidatorPool(
     valPath: &String,
     valHash16: &String,
     cacheDir: &String,
-    uncached: &List<EncodedFrame>,
-    uncachedHashes: &List<String>,
+    uncachedIn: List<EncodedFrame>,
+    uncachedHashesIn: List<String>,
     order: &List<Int>,
     cStarts: &List<Int>,
     cEnds: &List<Int>,
     workers: Int,
     skipCache: Bool
 ) -> StripeVerdict ~ {
+    uncached = uncachedIn;
+    uncachedHashes = uncachedHashesIn;
     okV = StripeVerdict { ok: true, error: String::new(), hasFailFrame: false, failName: String::new(), outcome: ValidationOutcome::Valid, workerDone: false };
     if workers <= 0 {
         return stripeErr(String::fromStr("Validation failed: invalid validator worker count"));
@@ -2077,7 +2308,7 @@ fn runValidatorPool(
     for ci in 0..nChunks {
         stPos = get(cStarts, ci);
         enPos = if ci < size(cEnds) { get(cEnds, ci) } else { stPos };
-        (subF, subH) = buildValidatorChunkSlice(uncached, uncachedHashes, order, stPos, enPos);
+        (subF, subH) = buildValidatorChunkSlice(&mut uncached, &mut uncachedHashes, order, stPos, enPos);
         if size(&subF) > 0 {
             dP = workCh.send(ValChunkWork { frames: subF, hashes: subH });
             pushed = pushed + 1;
@@ -2095,13 +2326,15 @@ fn runValidatorPool(
     };
     if launched = 0 {
         dSh0 = pool.shutdown();
-        for ci in 0..nChunks {
-            stPos = get(cStarts, ci);
-            enPos = if ci < size(cEnds) { get(cEnds, ci) } else { stPos };
-            (fbF, fbH) = buildValidatorChunkSlice(uncached, uncachedHashes, order, stPos, enPos);
-            if size(&fbF) > 0 {
-                svI = runValidatorChunkOnWorker(valPath, valHash16, cacheDir, &fbF, &fbH, skipCache);
+        goingFb = true;
+        while goingFb ~ {
+            wrFb = workCh.recv();
+            if wrFb is RecvResult::Value {
+                wFb = (wrFb as RecvResult::Value).value;
+                svI = runValidatorChunkOnWorker(valPath, valHash16, cacheDir, &wFb.frames, &wFb.hashes, skipCache);
                 if !svI.ok { return svI; };
+            } else {
+                goingFb = false;
             };
         };
         return okV;
@@ -2140,31 +2373,31 @@ fn runValidatorPool(
     return okV;
 };
 
-async fn runValidatorFrames(
-    valPath: String,
-    valHash16: String,
-    cacheDir: String,
-    frames: List<EncodedFrame>,
+fn runValidatorFrames(
+    valPath: &String,
+    valHash16: &String,
+    cacheDir: &String,
+    framesIn: List<EncodedFrame>,
     skipCache: Bool,
-    e0: Worker,
+    e0: &Worker,
     mono: Bool,
-    viewMir: String
+    viewMir: &String
 ) -> StatusOut ~ {
+    frames = framesIn;
     let uncached: List<EncodedFrame> = [];
     let uncachedHashes: List<String> = [];
     nf = size(&frames);
     fi = 0;
     while fi < nf ~ {
         if fi >= 0 && fi < size(&frames) {
-            f = clone(get(&frames, fi));
-            fh = sha256String(&f.payload);
+            fh = framePayloadSha256(&frames, fi);
             hit = false;
             if !skipCache && size(&cacheDir.bytes) > 0 && size(&valHash16.bytes) > 0 {
-                mp = verdictMarkerPath(&cacheDir, &valHash16, &fh);
-                if await isFileAsync(mp) { hit = true; };
+                mp = verdictMarkerPath(cacheDir, valHash16, &fh);
+                if isFile(&mp) { hit = true; };
             };
             if !hit {
-                uncached.push(f);
+                uncached.push(takeEncodedFrame(&mut frames, fi));
                 uncachedHashes.push(fh);
             };
         };
@@ -2174,7 +2407,7 @@ async fn runValidatorFrames(
     if total = 0 { return statusOk(String::new()); };
 
     if total <= 16 {
-        return await runOneValidatorBatch(valPath, valHash16, cacheDir, uncached, uncachedHashes, skipCache, e0, mono, viewMir, true);
+        return runOneValidatorBatch(valPath, valHash16, cacheDir, uncached, uncachedHashes, skipCache, e0, mono, viewMir, true);
     };
 
     workers = 4;
@@ -2185,10 +2418,10 @@ async fn runValidatorFrames(
     };
     order = lptFrameOrder(&uncached);
     (cStarts, cEnds) = buildValidatorWorkQueue(total);
-    firstFail = runValidatorPool(&valPath, &valHash16, &cacheDir, &uncached, &uncachedHashes, &order, &cStarts, &cEnds, workers, skipCache);
+    firstFail = runValidatorPool(valPath, valHash16, cacheDir, uncached, uncachedHashes, &order, &cStarts, &cEnds, workers, skipCache);
     if !firstFail.ok {
         if firstFail.hasFailFrame {
-            note = fetchFailureNote(&e0, mono, &viewMir, &firstFail.failName, firstFail.outcome);
+            note = fetchFailureNote(e0, mono, viewMir, &firstFail.failName, firstFail.outcome);
             return statusErr("Validation failed: ".concatString(&note));
         };
         if size(&firstFail.error.bytes) > 0 { return statusErr(firstFail.error); };
@@ -2233,13 +2466,20 @@ fn extractDataRowsFromMirText(text: &String) -> List<List<Token>> ~ {
     };
     return out;
 };
-fn filterBridgeFrames(frames: &List<EncodedFrame>, hasCore: Bool) -> List<EncodedFrame> ~ {
+fn filterBridgeFrames(framesIn: List<EncodedFrame>, hasCore: Bool) -> List<EncodedFrame> ~ {
+    if !hasCore { return framesIn; };
+    frames = framesIn;
     let out: List<EncodedFrame> = [];
-    for fr in frames {
-        ltAt = fr.name.find(toByte(60), 0);
-        fbase = fr.name.sub(0, ltAt);
-        skipBridge = hasCore && (fbase.same("std$core$storage$listAsSlice") || fbase.same("std$core$storage$listSubSlice"));
-        if !skipBridge { out.push(clone(fr)); };
+    nf = size(&frames);
+    for i in 0..nf {
+        if i < size(&frames) {
+            fr = &get(frames, i);
+            fname = &(*fr).name;
+            ltAt = fname.find(toByte(60), 0);
+            fbase = (*fname).sub(0, ltAt);
+            skipBridge = fbase.same("std$core$storage$listAsSlice") || fbase.same("std$core$storage$listSubSlice");
+            if !skipBridge { out.push(takeEncodedFrame(&mut frames, i)); };
+        };
     };
     return out;
 };
@@ -2261,19 +2501,19 @@ fn directEntriesToFrames(entries: List<E0EncodedEntry>) -> List<EncodedFrame> ~ 
     return out;
 };
 
-async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: String, cacheDir: String, linked: LinkOut, skipCache: Bool) -> ProofKeep ~ {
+fn validateLinkedProgram(e0: &Worker, valPath: &String, valHash16: &String, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofOut ~ {
     prof = profEnabled();
 
     tPhys = monotonicMs();
     if linked.hasCore {
         corePrep = extractModelStorage(linked.coreProg.clone());
-        if !corePrep.ok { return ProofKeep { ok: false, error: corePrep.error, linked: linked }; };
+        if !corePrep.ok { return ProofOut { ok: false, error: corePrep.error }; };
         sMirRes = captureFullMir(&corePrep.view);
-        if !sMirRes.ok { return ProofKeep { ok: false, error: sMirRes.error, linked: linked }; };
+        if !sMirRes.ok { return ProofOut { ok: false, error: sMirRes.error }; };
         physSha = sha256String(&sMirRes.value);
         physKey = "phys-".concatString(&physSha);
-        physMark = verdictMarkerPath(&cacheDir, &valHash16, &physKey);
-        if skipCache || !(await isFileAsync(clone(physMark))) {
+        physMark = verdictMarkerPath(cacheDir, valHash16, &physKey);
+        if skipCache || !isFile(&physMark) {
             let sFrames: List<EncodedFrame> = [];
             if e0.directE0 {
                 seResp = callE0Direct(e0ReqEncode(compactProgramArena(corePrep.view), true, true));
@@ -2283,10 +2523,10 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
                     } else {
                         String::fromStr("Validation failed: emitter worker failed during validation-mono-encode physical")
                     };
-                    return ProofKeep { ok: false, error: eMsg, linked: linked };
+                    return ProofOut { ok: false, error: eMsg };
                 };
                 if size(&seResp.entries) = 0 {
-                    return ProofKeep { ok: false, error: String::fromStr("malformed validation encoder OK header"), linked: linked };
+                    return ProofOut { ok: false, error: String::fromStr("malformed validation encoder OK header") };
                 };
                 sFrames = directEntriesToFrames(seResp.entries);
             } else {
@@ -2297,35 +2537,35 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
                 dS1 = pushIntDigits(&mut sEncReq, countNewlines(&sMirRes.value));
                 dS2 = sEncReq.pushByte(toByte(10));
                 dS3 = sEncReq.pushStr(&sMirRes.value);
-                sEnc = runE0(&e0, &sEncReq, "validation-mono-encode physical");
-                if !sEnc.ok { return ProofKeep { ok: false, error: "Validation failed: ".concatString(&sEnc.error), linked: linked }; };
+                sEnc = runE0(e0, &sEncReq, "validation-mono-encode physical");
+                if !sEnc.ok { return ProofOut { ok: false, error: "Validation failed: ".concatString(&sEnc.error) }; };
                 sBatch = parseEncodedFrames(&sEnc.value);
-                if !sBatch.ok { return ProofKeep { ok: false, error: sBatch.error, linked: linked }; };
+                if !sBatch.ok { return ProofOut { ok: false, error: sBatch.error }; };
                 sFrames = sBatch.frames;
             };
-            sCheck = await runValidatorFrames(clone(valPath), clone(valHash16), clone(cacheDir), sFrames, skipCache, clone(e0), true, sMirRes.value);
-            if !sCheck.ok { return ProofKeep { ok: false, error: sCheck.error, linked: linked }; };
+            sCheck = runValidatorFrames(valPath, valHash16, cacheDir, sFrames, skipCache, e0, true, &sMirRes.value);
+            if !sCheck.ok { return ProofOut { ok: false, error: sCheck.error }; };
             if !skipCache {
-                vDirName1 = "verdicts-".concatString(&valHash16);
-                vDir = joinPath(&cacheDir, &vDirName1);
-                dMkP = await ensureDirAsync(vDir);
-                dWrP = await writeFileAtomicAsync(physMark, String::fromStr("VERIFIED\n"), 420);
+                vDirName1 = "verdicts-".concatString(valHash16);
+                vDir = joinPath(cacheDir, &vDirName1);
+                dMkP = ensureDir(&vDir);
+                dWrP = writeFileAtomic(&physMark, String::fromStr("VERIFIED\n"), 420);
             };
         };
     };
     dpPhys = profLog(prof, "val_phys", tPhys);
 
     prep = prepareProofView(linked.linkedProg.clone());
-    if !prep.ok { return ProofKeep { ok: false, error: prep.error, linked: linked }; };
+    if !prep.ok { return ProofOut { ok: false, error: prep.error }; };
 
     tSer = monotonicMs();
     viewMirRes = captureFullMir(&prep.view);
-    if !viewMirRes.ok { return ProofKeep { ok: false, error: viewMirRes.error, linked: linked }; };
+    if !viewMirRes.ok { return ProofOut { ok: false, error: viewMirRes.error }; };
     progSha = sha256String(&viewMirRes.value);
     dpSer = profLog(prof, "val_prep_ser_sha", tSer);
     progKey = if prep.mono { "prog-mono-".concatString(&progSha) } else { "prog-plain-".concatString(&progSha) };
-    progMark = verdictMarkerPath(&cacheDir, &valHash16, &progKey);
-    if skipCache || !(await isFileAsync(clone(progMark))) {
+    progMark = verdictMarkerPath(cacheDir, valHash16, &progKey);
+    if skipCache || !isFile(&progMark) {
         tEnc = monotonicMs();
         let rawFrames: List<EncodedFrame> = [];
         if e0.directE0 {
@@ -2337,10 +2577,10 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
                 } else {
                     String::fromStr("Validation failed: emitter worker failed during validation-encode")
                 };
-                return ProofKeep { ok: false, error: eMsg2, linked: linked };
+                return ProofOut { ok: false, error: eMsg2 };
             };
             if size(&eResp.entries) = 0 {
-                return ProofKeep { ok: false, error: String::fromStr("malformed validation encoder OK header"), linked: linked };
+                return ProofOut { ok: false, error: String::fromStr("malformed validation encoder OK header") };
             };
             rawFrames = directEntriesToFrames(eResp.entries);
         } else {
@@ -2351,32 +2591,27 @@ async fn validateLinkedProgramKeep(e0: Worker, valPath: String, valHash16: Strin
             dV1 = pushIntDigits(&mut encReq, countNewlines(&viewMirRes.value));
             dV2 = encReq.pushByte(toByte(10));
             dV3 = encReq.pushStr(&viewMirRes.value);
-            enc = runE0(&e0, &encReq, "validation-encode");
-            if !enc.ok { return ProofKeep { ok: false, error: "Validation failed: ".concatString(&enc.error), linked: linked }; };
+            enc = runE0(e0, &encReq, "validation-encode");
+            if !enc.ok { return ProofOut { ok: false, error: "Validation failed: ".concatString(&enc.error) }; };
             batch = parseEncodedFrames(&enc.value);
             dpEnc = profLog(prof, "val_encode", tEnc);
-            if !batch.ok { return ProofKeep { ok: false, error: batch.error, linked: linked }; };
+            if !batch.ok { return ProofOut { ok: false, error: batch.error }; };
             rawFrames = batch.frames;
         };
         tRun = monotonicMs();
-        framesToCheck = filterBridgeFrames(&rawFrames, linked.hasCore);
-        vCheck = await runValidatorFrames(valPath, clone(valHash16), clone(cacheDir), framesToCheck, skipCache, e0, prep.mono, viewMirRes.value);
+        framesToCheck = filterBridgeFrames(rawFrames, linked.hasCore);
+        vCheck = runValidatorFrames(valPath, valHash16, cacheDir, framesToCheck, skipCache, e0, prep.mono, &viewMirRes.value);
         dpRun = profLog(prof, "val_run", tRun);
-        if !vCheck.ok { return ProofKeep { ok: false, error: vCheck.error, linked: linked }; };
+        if !vCheck.ok { return ProofOut { ok: false, error: vCheck.error }; };
         if !skipCache {
-            vDirName2 = "verdicts-".concatString(&valHash16);
-            vDir2 = joinPath(&cacheDir, &vDirName2);
-            dMkV = await ensureDirAsync(vDir2);
-            dWrV = await writeFileAtomicAsync(progMark, String::fromStr("VERIFIED\n"), 420);
+            vDirName2 = "verdicts-".concatString(valHash16);
+            vDir2 = joinPath(cacheDir, &vDirName2);
+            dMkV = ensureDir(&vDir2);
+            dWrV = writeFileAtomic(&progMark, String::fromStr("VERIFIED\n"), 420);
         };
     };
 
-    return ProofKeep { ok: true, error: String::new(), linked: linked };
-};
-
-async fn validateLinkedProgram(e0: Worker, valPath: String, valHash16: String, cacheDir: String, linked: LinkOut, skipCache: Bool) -> ProofOut ~ {
-    pk = await validateLinkedProgramKeep(e0, valPath, valHash16, cacheDir, linked, skipCache);
-    return ProofOut { ok: pk.ok, error: pk.error };
+    return ProofOut { ok: true, error: String::new() };
 };
 fn eraseProgram(e0: &Worker, prog: FullProgram) -> ParsedFull ~ {
     prep = captureErasePrep(&prog);
@@ -2668,7 +2903,7 @@ fn emitLlvmFromOwned(e0: &Worker, ownedMir1: &String) -> StatusOut ~ {
 struct HashWorkItem { pub dir: String, pub prefix: String, pub depth: Int };
 impl Clone for HashWorkItem { };
 
-async fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
+fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
     if depth0 <= 0 { return String::new(); };
     let stack: List<HashWorkItem> = [HashWorkItem { dir: dir0, prefix: String::new(), depth: depth0 }];
     acc = String { bytes: List::withCapacity(4096) };
@@ -2677,7 +2912,7 @@ async fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
         if sLen > 0 {
             item = clone(get(&stack, sLen - 1));
             dPop = stack.pop();
-            listing = await listDirectoryAsync(clone(item.dir));
+            listing = listDirectory(&item.dir);
             if listing.ok {
                 nf = size(&listing.files);
                 fi = 0;
@@ -2686,7 +2921,7 @@ async fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
                         f = clone(get(&listing.files, fi));
                         if f.endsWith(".tersus") {
                             fp = joinPath(&item.dir, &f);
-                            rd = await readFileAllAsync(fp);
+                            rd = readFileAll(&fp);
                             if rd.ok {
                                 fh = sha256String(&rd.value);
                                 dA0 = acc.pushStr(&item.prefix);
@@ -2728,21 +2963,21 @@ async fn hashDirTree(dir0: String, depth0: Int) -> String ~ {
 };
 
 // REQ-008: Build the validator from lib/validation/ and prove ALL THREE fresh sides before caching or trusting it.
-async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool) -> ValInfo ~ {
+fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -> ValInfo ~ {
     libDir = joinPathStr(&tc.repoDir, "lib");
     dataDir = joinPathStr(&libDir, "data");
     dataValDir = joinPathStr(&dataDir, "validator");
     valDir = joinPathStr(&libDir, "validation");
     valEntry = joinPathStr(&valDir, "driver.tersus");
-    if !(await isFileAsync(clone(valEntry))) {
+    if !isFile(&valEntry) {
         return valErr("could not find validator source at ".concatString(&valEntry));
     };
-    valSrcHash = await hashDirTree(valDir, 3);
-    dataValSrcHash = await hashDirTree(dataValDir, 3);
-    stdSrcHash = await hashDirTree(clone(tc.stdRoot), 4);
-    f0H = await sha256FileAsync(clone(tc.f0Path));
-    e0H = await sha256FileAsync(clone(tc.e0Path));
-    rtH = await sha256FileAsync(clone(tc.runtimeObj));
+    valSrcHash = hashDirTree(valDir, 3);
+    dataValSrcHash = hashDirTree(dataValDir, 3);
+    stdSrcHash = hashDirTree(tc.stdRoot.clone(), 4);
+    f0H = sha256FileStd(&f0.exePath);
+    e0H = sha256FileStd(&e0.exePath);
+    rtH = sha256FileStd(&tc.runtimeObj);
     if !f0H.ok || !e0H.ok || !rtH.ok {
         return valErr(String::fromStr("could not hash bootstrap artifacts for validator key"));
     };
@@ -2781,13 +3016,13 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
     valBin = joinPath(&tc.cacheDir, &binName);
     certPath = joinPath(&tc.cacheDir, &certName);
 
-    if !forceFresh && (await isFileAsync(clone(valBin))) && (await isFileAsync(clone(certPath))) {
-        certRd = await readFileAllAsync(clone(certPath));
-        binSha = await sha256FileAsync(clone(valBin));
+    if !forceFresh && isFile(&valBin) && isFile(&certPath) {
+        certRd = readFileAll(&certPath);
+        binSha = sha256FileStd(&valBin);
         if certRd.ok && binSha.ok {
             expectedPrefix = "checks-v4 ".concatString(&binSha.value);
             if certRd.value.startsWith(expectedPrefix.asStr()) {
-                aud = await auditElfPathAsync(clone(valBin));
+                aud = auditElfPath(&valBin);
                 if aud.ok {
                     bLen = if size(&binSha.value.bytes) < 16 { size(&binSha.value.bytes) } else { 16 };
                     return ValInfo { ok: true, error: String::new(), path: valBin, hash16: binSha.value.sub(0, bLen).toString() };
@@ -2803,24 +3038,25 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
         pkgRoots: valRoots,
         catalog: String::new()
     };
-    capVal = await captureFileEntry(valOpts, valEntry);
+    capVal = captureFileEntrySync(&valOpts, &valEntry);
     if !capVal.ok { return valErr("validator capture failed: ".concatString(&capVal.error)); };
-    valLinked = await elaborateAndLink(clone(f0), clone(e0), capVal.request, capVal.hasStd);
+    valLinked = elaborateAndLink(f0, e0, capVal.request, capVal.hasStd);
     if !valLinked.ok { return valErr("validator link failed: ".concatString(&valLinked.error)); };
     if !valLinked.hasCore { return valErr(String::fromStr("validator link missing std::core")); };
 
-    valIr = lowerAndEmitFused(&e0, valLinked.linkedProg.clone(), false);
+    valIr = lowerAndEmitFused(e0, valLinked.linkedProg.clone(), false);
     if !valIr.ok { return valErr("validator emit failed: ".concatString(&valIr.error)); };
 
     candPath = joinPath(&tc.cacheDir, &candName);
-    mat = await materializeExecutable(clone(tc), valIr.ir, clone(candPath), valIr.hosted, false, String::fromStr("-O2"));
+    mat = materializeExecutable(tc, valIr.ir, clone(candPath), valIr.hosted, false, String::fromStr("-O2"));
     if !mat.ok { return valErr("validator link/audit failed: ".concatString(&mat.error)); };
-    candSha = await sha256FileAsync(clone(candPath));
+    candSha = sha256FileStd(&candPath);
     if !candSha.ok { return valErr(String::fromStr("could not hash candidate validator")); };
 
-    s12 = await validateLinkedProgram(clone(e0), clone(candPath), String::new(), String::new(), valLinked, true);
+    emptyStr = String::new();
+    s12 = validateLinkedProgram(e0, &candPath, &emptyStr, &emptyStr, &valLinked, true);
     if !s12.ok {
-        du = await unlinkPathAsync(candPath);
+        du = unlinkPath(&candPath);
         return valErr("validator self-check failed (side 1/2): ".concatString(&s12.error));
     };
 
@@ -2832,31 +3068,31 @@ async fn ensureValidator(tc: Toolchain, f0: Worker, e0: Worker, forceFresh: Bool
         catalog: String::new()
     };
     rtSrc = runtimeImportSource().toString();
-    capRt = await captureSourceText(rtOpts, rtSrc);
+    capRt = captureSourceTextSync(&rtOpts, rtSrc);
     if !capRt.ok {
-        du = await unlinkPathAsync(candPath);
+        du = unlinkPath(&candPath);
         return valErr("validator self-check side 3 capture failed: ".concatString(&capRt.error));
     };
-    rtLinked = await elaborateAndLink(f0, clone(e0), capRt.request, capRt.hasStd);
+    rtLinked = elaborateAndLink(f0, e0, capRt.request, capRt.hasStd);
     if !rtLinked.ok {
-        du = await unlinkPathAsync(candPath);
+        du = unlinkPath(&candPath);
         return valErr("validator self-check side 3 link failed: ".concatString(&rtLinked.error));
     };
-    s3 = await validateLinkedProgram(e0, clone(candPath), String::new(), String::new(), rtLinked, true);
+    s3 = validateLinkedProgram(e0, &candPath, &emptyStr, &emptyStr, &rtLinked, true);
     if !s3.ok {
-        du = await unlinkPathAsync(candPath);
+        du = unlinkPath(&candPath);
         return valErr("validator self-check failed (side 3 runtime): ".concatString(&s3.error));
     };
 
-    if !(await renamePathAsync(clone(candPath), clone(valBin))) {
-        du = await unlinkPathAsync(candPath);
+    if !renamePath(&candPath, &valBin) {
+        du = unlinkPath(&candPath);
         return valErr(String::fromStr("could not publish certified validator"));
     };
     certBody = String { bytes: List::withCapacity(11 + size(&candSha.value.bytes)) };
     dCb0 = certBody.pushStrView("checks-v4 ");
     dCb1 = certBody.pushStr(&candSha.value);
     dCb2 = certBody.pushByte(toByte(10));
-    if !(await writeFileAtomicAsync(certPath, certBody, 384)) {
+    if !writeFileAtomic(&certPath, &certBody, 384) {
         return valErr(String::fromStr("could not write validator certificate"));
     };
     cLen = if size(&candSha.value.bytes) < 16 { size(&candSha.value.bytes) } else { 16 };
@@ -2925,37 +3161,30 @@ fn matchExpectedFail(c: &TestCase, err: &String) -> StatusOut ~ {
     return statusOk(String::new());
 };
 
-struct TestCaseOut {
-    pub res: StatusOut,
-    pub sc: StdLibCache,
-    pub ws: WorkerCacheState,
-    pub stdSnap: StdSnapshot
-};
-
-async fn stageTestFiles(dir: String, files: List<TestFile>, kindLabel: String) -> StatusOut ~ {
-    dRm0 = await removeTreeAsync(clone(dir), 8);
-    if !(await ensureDirAsync(clone(dir))) {
+fn stageTestFiles(dir: String, files: &List<TestFile>, kindLabel: String) -> StatusOut ~ {
+    dRm0 = removeTree(&dir, 8);
+    if !ensureDir(&dir) {
         errMsg = String::new();
         d0 = errMsg.pushStrView("could not create temp ");
         d1 = errMsg.pushStr(&kindLabel);
         d2 = errMsg.pushStrView(" dir");
         return statusErr(errMsg);
     };
-    nf = size(&files);
+    nf = size(files);
     fi = 0;
     while fi < nf ~ {
-        if fi >= 0 && fi < size(&files) {
-            tf = clone(get(&files, fi));
-            fp = joinPath(&dir, &tf.relPath);
+        if fi >= 0 && fi < size(files) {
+            tf = &get(*files, fi);
+            fp = joinPath(&dir, &(*tf).relPath);
             fpDir = dirName(&fp);
-            dMk = await ensureDirAsync(fpDir);
-            if !(await writeFileModeAsync(fp, clone(tf.content), 384)) {
-                dRm = await removeTreeAsync(dir, 8);
+            dMk = ensureDir(&fpDir);
+            if !writeFileMode(&fp, &(*tf).content, 384) {
+                dRm = removeTree(&dir, 8);
                 errMsg = String::new();
                 d0 = errMsg.pushStrView("could not write ");
                 d1 = errMsg.pushStr(&kindLabel);
                 d2 = errMsg.pushStrView(" file: ");
-                d3 = errMsg.pushStr(&tf.relPath);
+                d3 = errMsg.pushStr(&(*tf).relPath);
                 return statusErr(errMsg);
             };
         };
@@ -2964,7 +3193,7 @@ async fn stageTestFiles(dir: String, files: List<TestFile>, kindLabel: String) -
     return statusOk(dir);
 };
 
-async fn capturePkgTestCase(tc: Toolchain, opts: CaptureOpts, stdSnap: StdSnapshot, files: List<TestFile>, caseIdx: Int) -> CaptureOut ~ {
+fn capturePkgTestCase(tc: &Toolchain, opts: &CaptureOpts, stdSnap: &StdSnapshot, files: &List<TestFile>, caseIdx: Int) -> CaptureOut ~ {
     pkgName = String::new();
     d0 = pkgName.pushStrView("tpkg-");
     d1 = pushIntDigits(&mut pkgName, id());
@@ -2972,18 +3201,18 @@ async fn capturePkgTestCase(tc: Toolchain, opts: CaptureOpts, stdSnap: StdSnapsh
     d3 = pushIntDigits(&mut pkgName, caseIdx);
     tmpBase = joinPathStr(&tc.cacheDir, "tmp");
     tmpPkgDir = joinPath(&tmpBase, &pkgName);
-    st = await stageTestFiles(clone(tmpPkgDir), files, String::fromStr("package test"));
+    st = stageTestFiles(clone(tmpPkgDir), files, String::fromStr("package test"));
     if !st.ok { return CaptureOut { ok: false, error: st.error, request: String::new(), hasStd: false }; };
     entryPath = joinPathStr(&tmpPkgDir, "app/main.tersus");
-    if !(await isFileAsync(clone(entryPath))) {
+    if !isFile(&entryPath) {
         entryPath = joinPathStr(&tmpPkgDir, "main.tersus");
     };
-    cap = await captureFileEntryWithStd(opts, stdSnap, entryPath);
-    dRm = await removeTreeAsync(tmpPkgDir, 8);
+    cap = captureFileEntryWithStd(opts, stdSnap, &entryPath);
+    dRm = removeTree(&tmpPkgDir, 8);
     return cap;
 };
 
-async fn runDataCaseCaptured(tc: Toolchain, ir: String, c: TestCase, caseIdx: Int, hosted: Bool, checked: Bool) -> StatusOut ~ {
+fn runDataCaseCaptured(tc: &Toolchain, ir: String, c: &TestCase, caseIdx: Int, hosted: Bool, checked: Bool) -> StatusOut ~ {
     workDir = String::new();
     if size(&c.dataFiles) > 0 {
         dName = String::new();
@@ -2993,11 +3222,11 @@ async fn runDataCaseCaptured(tc: Toolchain, ir: String, c: TestCase, caseIdx: In
         d3 = pushIntDigits(&mut dName, caseIdx);
         tmpBase = joinPathStr(&tc.cacheDir, "tmp");
         workDir = joinPath(&tmpBase, &dName);
-        st = await stageTestFiles(clone(workDir), clone(c.dataFiles), String::fromStr("DATA"));
+        st = stageTestFiles(clone(workDir), &c.dataFiles, String::fromStr("DATA"));
         if !st.ok { return st; };
     };
-    ran = await buildAndRunIrCaptured(tc, ir, clone(c.args), clone(c.stdinText), clone(workDir), hosted, checked);
-    if size(&workDir.bytes) > 0 { dRm = await removeTreeAsync(workDir, 8); };
+    ran = buildAndRunIrCaptured(tc, ir, clone((*c).args), c.stdinText.clone(), clone(workDir), hosted, checked);
+    if size(&workDir.bytes) > 0 { dRm = removeTree(&workDir, 8); };
     if !ran.ok { return statusErr("run harness error: ".concatString(&ran.stderr)); };
     if ran.code != 0 {
         errMsg = String::new();
@@ -3013,12 +3242,10 @@ async fn runDataCaseCaptured(tc: Toolchain, ir: String, c: TestCase, caseIdx: In
     return statusOk(String::new());
 };
 
-async fn runOneTestCase(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, c: TestCase, caseIdx: Int, checked: Bool, stdSnap: StdSnapshot, sc0: StdLibCache, ws0: WorkerCacheState) -> TestCaseOut ~ {
-    sc = sc0;
-    ws = ws0;
+fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &TestCase, caseIdx: Int, checked: Bool, stdSnap: &StdSnapshot, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>) -> StatusOut ~ {
     isPkg = c.kind.startsWith("pkg-");
     let noRoots: List<PkgRoot> = [];
-    catStr = selectCatalogForF0(&sc, &ws, c.noPrelude, String::new());
+    catStr = selectCatalogFromCells(sc, ws, c.noPrelude, String::new());
     usedCat = size(&catStr.bytes) > 0;
     opts = CaptureOpts {
         noPrelude: c.noPrelude,
@@ -3028,73 +3255,66 @@ async fn runOneTestCase(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, c: 
     };
 
     cap = if isPkg {
-        await capturePkgTestCase(clone(tc), opts, clone(stdSnap), clone(c.files), caseIdx)
+        capturePkgTestCase(tc, &opts, stdSnap, &c.files, caseIdx)
     } else if stdSnap.ok {
-        captureSourceTextFromSnap(&opts, &stdSnap, &c.source)
+        captureSourceTextFromSnap(&opts, stdSnap, &c.source)
     } else {
-        await captureSourceTextWithStd(opts, clone(stdSnap), clone(c.source))
+        captureSourceTextWithStd(opts, stdSnap, c.source.clone())
     };
 
     if c.kind.eqStr("check-fail") || c.kind.eqStr("pkg-check-fail") {
-        if !cap.ok { return TestCaseOut { res: matchExpectedFail(&c, &cap.error), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        lo = await elaborateAndLinkCached(f0, clone(e0), cap.request, cap.hasStd, sc, ws, usedCat);
-        sc = lo.sc; ws = lo.ws; linked = lo.res;
-        if !linked.ok { return TestCaseOut { res: matchExpectedFail(&c, &linked.error), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        pk = await validateLinkedProgramKeep(clone(e0), val.path, val.hash16, tc.cacheDir, linked, false);
-        linked = pk.linked;
-        if !pk.ok { return TestCaseOut { res: matchExpectedFail(&c, &pk.error), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        erChk = checkPostValidateErase(&e0, linked.linkedProg);
-        if !erChk.ok { return TestCaseOut { res: matchExpectedFail(&c, &erChk.error), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        return TestCaseOut { res: statusErr(String::fromStr("expected failure, but check succeeded")), sc: sc, ws: ws, stdSnap: stdSnap };
+        if !cap.ok { return matchExpectedFail(c, &cap.error); };
+        linked = elaborateAndLinkCached(f0, e0, cap.request, cap.hasStd, sc, ws, usedCat);
+        if !linked.ok { return matchExpectedFail(c, &linked.error); };
+        pk = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
+        if !pk.ok { return matchExpectedFail(c, &pk.error); };
+        erChk = checkPostValidateErase(e0, linked.linkedProg);
+        if !erChk.ok { return matchExpectedFail(c, &erChk.error); };
+        return statusErr(String::fromStr("expected failure, but check succeeded"));
     };
 
     if c.kind.eqStr("run-fail") {
-        if !cap.ok { return TestCaseOut { res: matchExpectedFail(&c, &cap.error), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        lo = await elaborateAndLinkCached(f0, clone(e0), cap.request, cap.hasStd, sc, ws, usedCat);
-        sc = lo.sc; ws = lo.ws; linked = lo.res;
-        if !linked.ok { return TestCaseOut { res: matchExpectedFail(&c, &linked.error), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        pk = await validateLinkedProgramKeep(clone(e0), val.path, val.hash16, clone(tc.cacheDir), linked, false);
-        linked = pk.linked;
-        if !pk.ok { return TestCaseOut { res: matchExpectedFail(&c, &pk.error), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        ir = lowerAndEmitFused(&e0, linked.linkedProg, false);
-        if !ir.ok { return TestCaseOut { res: matchExpectedFail(&c, &ir.error), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        ran = await buildAndRunIrCaptured(tc, ir.ir, clone(c.args), clone(c.stdinText), String::new(), ir.hosted, checked);
-        if !ran.ok { return TestCaseOut { res: matchExpectedFail(&c, &ran.stderr), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        if ran.code = 0 { return TestCaseOut { res: statusErr(String::fromStr("expected runtime failure, but exited 0")), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        return TestCaseOut { res: matchExpectedFail(&c, &ran.stderr), sc: sc, ws: ws, stdSnap: stdSnap };
+        if !cap.ok { return matchExpectedFail(c, &cap.error); };
+        linked = elaborateAndLinkCached(f0, e0, cap.request, cap.hasStd, sc, ws, usedCat);
+        if !linked.ok { return matchExpectedFail(c, &linked.error); };
+        pk = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
+        if !pk.ok { return matchExpectedFail(c, &pk.error); };
+        ir = lowerAndEmitFused(e0, linked.linkedProg, false);
+        if !ir.ok { return matchExpectedFail(c, &ir.error); };
+        ran = buildAndRunIrCaptured(tc, ir.ir, clone((*c).args), c.stdinText.clone(), String::new(), ir.hosted, checked);
+        if !ran.ok { return matchExpectedFail(c, &ran.stderr); };
+        if ran.code = 0 { return statusErr(String::fromStr("expected runtime failure, but exited 0")); };
+        return matchExpectedFail(c, &ran.stderr);
     };
 
-    if !cap.ok { return TestCaseOut { res: statusErr("capture failed: ".concatString(&cap.error)), sc: sc, ws: ws, stdSnap: stdSnap }; };
-    lo = await elaborateAndLinkCached(f0, clone(e0), cap.request, cap.hasStd, sc, ws, usedCat);
-    sc = lo.sc; ws = lo.ws; linked = lo.res;
-    if !linked.ok { return TestCaseOut { res: statusErr("elaborate/link failed: ".concatString(&linked.error)), sc: sc, ws: ws, stdSnap: stdSnap }; };
+    if !cap.ok { return statusErr("capture failed: ".concatString(&cap.error)); };
+    linked = elaborateAndLinkCached(f0, e0, cap.request, cap.hasStd, sc, ws, usedCat);
+    if !linked.ok { return statusErr("elaborate/link failed: ".concatString(&linked.error)); };
 
     if c.kind.eqStr("assumptions-eq") {
         got = renderAssumptions(&linked.linkedProg);
         if got != c.expect {
-            return TestCaseOut { res: statusErr(formatExpectedGot("assumptions mismatch: expected [", &c.expect, &got)), sc: sc, ws: ws, stdSnap: stdSnap };
+            return statusErr(formatExpectedGot("assumptions mismatch: expected [", &c.expect, &got));
         };
-        return TestCaseOut { res: statusOk(String::new()), sc: sc, ws: ws, stdSnap: stdSnap };
+        return statusOk(String::new());
     };
 
-    pk = await validateLinkedProgramKeep(clone(e0), val.path, val.hash16, clone(tc.cacheDir), linked, false);
-    linked = pk.linked;
-    if !pk.ok { return TestCaseOut { res: statusErr("validation failed: ".concatString(&pk.error)), sc: sc, ws: ws, stdSnap: stdSnap }; };
+    pk = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
+    if !pk.ok { return statusErr("validation failed: ".concatString(&pk.error)); };
 
     if c.kind.eqStr("check-pass") || c.kind.eqStr("pkg-check-pass") {
-        erChk = checkPostValidateErase(&e0, linked.linkedProg);
-        if !erChk.ok { return TestCaseOut { res: statusErr("erase check failed: ".concatString(&erChk.error)), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        return TestCaseOut { res: statusOk(String::new()), sc: sc, ws: ws, stdSnap: stdSnap };
+        erChk = checkPostValidateErase(e0, linked.linkedProg);
+        if !erChk.ok { return statusErr("erase check failed: ".concatString(&erChk.error)); };
+        return statusOk(String::new());
     };
 
     if c.kind.eqStr("run-eq") || c.kind.eqStr("pkg-run-eq") {
-        ir = lowerAndEmitFused(&e0, linked.linkedProg, false);
-        if !ir.ok { return TestCaseOut { res: statusErr("backend failed: ".concatString(&ir.error)), sc: sc, ws: ws, stdSnap: stdSnap }; };
-        resRun = await runDataCaseCaptured(tc, ir.ir, c, caseIdx, ir.hosted, checked);
-        return TestCaseOut { res: resRun, sc: sc, ws: ws, stdSnap: stdSnap };
+        ir = lowerAndEmitFused(e0, linked.linkedProg, false);
+        if !ir.ok { return statusErr("backend failed: ".concatString(&ir.error)); };
+        return runDataCaseCaptured(tc, ir.ir, c, caseIdx, ir.hosted, checked);
     };
 
-    return TestCaseOut { res: statusErr("unknown test kind: ".concatString(&c.kind)), sc: sc, ws: ws, stdSnap: stdSnap };
+    return statusErr("unknown test kind: ".concatString(&c.kind));
 };
 fn collectMatchingFiles(p: &String, listing: &DirListing, out0: List<String>) -> List<String> ~ {
     out = out0;
@@ -3106,17 +3326,17 @@ fn collectMatchingFiles(p: &String, listing: &DirListing, out0: List<String>) ->
     return out;
 };
 
-async fn collectTestPaths(inputs: List<String>) -> List<String> ~ {
+fn collectTestPaths(inputs: List<String>) -> List<String> ~ {
     let out: List<String> = [];
     ni = size(&inputs);
     ii = 0;
     while ii < ni ~ {
         if ii >= 0 && ii < size(&inputs) {
             p = absPath(get(&inputs, ii));
-            if await isFileAsync(clone(p)) {
+            if isFile(&p) {
                 out.push(p);
-            } else if await isDirAsync(clone(p)) {
-                listing = await listDirectoryAsync(clone(p));
+            } else if isDir(&p) {
+                listing = listDirectory(&p);
                 if listing.ok {
                     out = collectMatchingFiles(&p, &listing, out);
                 };
@@ -3127,7 +3347,7 @@ async fn collectTestPaths(inputs: List<String>) -> List<String> ~ {
     return out;
 };
 
-async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli: CliArgs) -> Int ~ {
+fn runTestCommand(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, cli: &CliArgs) -> Int ~ {
     shardIdx = 0;
     shardTotal = 1;
     filterSub = String::new();
@@ -3166,16 +3386,16 @@ async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli
         defTests = joinPathStr(&tc.repoDir, "tests/corpus");
         paths.push(defTests);
     };
-    files = await collectTestPaths(paths);
+    files = collectTestPaths(paths);
     if size(&files) = 0 {
         d = eprintLine(String::fromStr("tersus test: no .tests or .tersus files found"));
         return 1;
     };
 
     if shardTotal <= 0 { shardTotal = 1; };
-    stdSnap = await buildStdSnapshot(clone(tc.stdRoot));
-    sc = await ensureStdCache(clone(tc), clone(tc.e0Path), clone(f0), clone(e0), false);
-    ws = emptyWorkerCache();
+    stdSnap = buildStdSnapshot(&tc.stdRoot);
+    sc = RefCell::new(ensureStdCache(tc, &tc.e0Path, f0, e0, false));
+    ws = RefCell::new(emptyWorkerCache());
     passed = 0;
     failed = 0;
     globalIdx = 0;
@@ -3187,7 +3407,7 @@ async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli
         if fi >= 0 && fi < size(&files) {
             fpath = clone(get(&files, fi));
             if fpath.endsWith(".tests") {
-                corp = await loadCorpusFile(clone(fpath));
+                corp = loadCorpusFile(&fpath);
                 if !corp.ok {
                     d = failLine("FAIL corpus load: ", &corp.error);
                     failed = failed + 1;
@@ -3199,19 +3419,18 @@ async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli
                     ci = 0;
                     while ci < nc ~ {
                         if ci >= 0 && ci < size(&corp.cases) {
-                            c = clone(get(&corp.cases, ci));
                             inShard = if shardTotal > 0 { (globalIdx % shardTotal) = shardIdx } else { true };
-                            matchesFilter = size(&filterSub.bytes) = 0 || c.name.contains(filterSub.asStr());
+                            c = &get(corp.cases, ci);
+                            matchesFilter = size(&filterSub.bytes) = 0 || (*c).name.contains(filterSub.asStr());
                             if inShard && matchesFilter {
-                                out = await runOneTestCase(clone(tc), clone(f0), clone(e0), clone(val), clone(c), globalIdx, cli.checked, stdSnap, sc, ws);
-                                sc = out.sc; ws = out.ws; stdSnap = out.stdSnap; res = out.res;
+                                res = runOneTestCase(tc, f0, e0, val, c, globalIdx, cli.checked, &stdSnap, &sc, &ws);
                                 if res.ok {
                                     gPass = gPass + 1;
                                     passed = passed + 1;
                                 } else {
                                     gFail = gFail + 1;
                                     failed = failed + 1;
-                                    "[FAIL] ".print(); c.name.print(); ": ".print(); res.error.print(); "\n".print();
+                                    "[FAIL] ".print(); (*c).name.print(); ": ".print(); res.error.print(); "\n".print();
                                 };
                             };
                             globalIdx = globalIdx + 1;
@@ -3230,14 +3449,14 @@ async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli
                 inShard = if shardTotal > 0 { (globalIdx % shardTotal) = shardIdx } else { true };
                 matchesFilter = size(&filterSub.bytes) = 0 || fpath.contains(filterSub.asStr());
                 if inShard && matchesFilter {
-                    opts = CaptureOpts { noPrelude: cli.noPrelude, stdRoot: tc.stdRoot.clone(), pkgRoots: clone(cli.pkgRoots), catalog: String::new() };
-                    ir = await compileEntryToIr(clone(tc), clone(f0), clone(e0), clone(val), opts, clone(fpath), false);
+                    opts = CaptureOpts { noPrelude: cli.noPrelude, stdRoot: tc.stdRoot.clone(), pkgRoots: clone((*cli).pkgRoots), catalog: String::new() };
+                    ir = compileEntryToIr(tc, f0, e0, val, opts, clone(fpath), false);
                     if !ir.ok {
                         failed = failed + 1;
                         "[FAIL] ".print(); fpath.print(); ": ".print(); ir.error.print(); "\n".print();
                     } else {
                         let noArgs: List<String> = [];
-                        ran = await buildAndRunIrCaptured(clone(tc), ir.ir, noArgs, String::new(), String::new(), ir.hosted, true);
+                        ran = buildAndRunIrCaptured(tc, ir.ir, noArgs, String::new(), String::new(), ir.hosted, true);
                         if !ran.ok || ran.code != 0 {
                             failed = failed + 1;
                             "[FAIL] ".print(); fpath.print(); ": ".print(); ran.stderr.print(); "\n".print();
@@ -3260,65 +3479,62 @@ async fn runTestCommand(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, cli
     return if failed = 0 { 0 } else { 1 };
 };
 
-async fn compileEntryToIr(tc: Toolchain, f0: Worker, e0: Worker, val: ValInfo, opts: CaptureOpts, target: String, skipCache: Bool) -> EmitOut ~ {
-    cap = if target.eqStr("-") { await captureStdin(opts) } else { await captureFileEntry(opts, target) };
+fn compileEntryToIr(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, opts: CaptureOpts, target: String, skipCache: Bool) -> EmitOut ~ {
+    cap = if target.eqStr("-") { captureStdinSync(&opts) } else { captureFileEntrySync(&opts, &target) };
     if !cap.ok { return emitErr(cap.error); };
-    linked = await elaborateAndLink(f0, clone(e0), cap.request, cap.hasStd);
+    linked = elaborateAndLink(f0, e0, cap.request, cap.hasStd);
     if !linked.ok { return emitErr(linked.error); };
-    proved = await validateLinkedProgram(clone(e0), val.path, val.hash16, tc.cacheDir, clone(linked), skipCache);
+    proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
     if !proved.ok { return emitErr(proved.error); };
-    return lowerAndEmitFused(&e0, linked.linkedProg, false);
+    return lowerAndEmitFused(e0, linked.linkedProg, false);
 };
 
-async fn compileCapturedToIrIsolatedWithOpts(tc: Toolchain, toolBin: String, val: ValInfo, cap: CaptureOut, skipCache: Bool, emitOpts: EmitUnitOpts) -> EmitOut ~ {
-    fW = startWorker(&toolBin, true);
+fn compileCapturedToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValInfo, cap: CaptureOut, skipCache: Bool, emitOpts: &EmitUnitOpts) -> EmitOut ~ {
+    fW = startWorker(toolBin, true);
     if !fW.ok { return emitErr(String::fromStr("could not start frontend worker")); };
-    eW = startWorker(&toolBin, false);
-    if !eW.ok { d0 = closeWorker(fW); return emitErr(String::fromStr("could not start emitter worker")); };
-    loC = await elaborateAndLinkCachedWithClose(fW, clone(eW), cap.request, cap.hasStd, emptyStdCache(), emptyWorkerCache(), false, true);
-    linked = loC.res;
-    if !linked.ok { dE = closeWorker(eW); return emitErr(linked.error); };
-    proved = await validateLinkedProgram(clone(eW), val.path, val.hash16, tc.cacheDir, clone(linked), skipCache);
-    dE1 = closeWorker(eW);
+    eW = startWorker(toolBin, false);
+    if !eW.ok { return emitErr(String::fromStr("could not start emitter worker")); };
+    sc = RefCell::new(emptyStdCache());
+    ws = RefCell::new(emptyWorkerCache());
+    linked = elaborateAndLinkCachedWithClose(&fW, &eW, cap.request, cap.hasStd, &sc, &ws, false, true);
+    if !linked.ok { return emitErr(linked.error); };
+    proved = validateLinkedProgram(&eW, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
+    dE1 = eW.close();
     if !proved.ok { return emitErr(proved.error); };
-    eW2 = startWorker(&toolBin, false);
+    eW2 = startWorker(toolBin, false);
     if !eW2.ok { return emitErr(String::fromStr("could not restart emitter worker")); };
-    ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &emitOpts);
-    dE2 = closeWorker(eW2);
-    return ir;
+    return lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, emitOpts);
 };
 
-async fn compileEntryToIrIsolatedWithOpts(tc: Toolchain, toolBin: String, val: ValInfo, opts: CaptureOpts, target: String, skipCache: Bool, emitOpts: EmitUnitOpts) -> EmitOut ~ {
+fn compileEntryToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValInfo, opts: &CaptureOpts, target: &String, skipCache: Bool, emitOpts: &EmitUnitOpts) -> EmitOut ~ {
     prof = profEnabled();
     tAll = monotonicMs();
-    fW = startWorker(&toolBin, true);
+    fW = startWorker(toolBin, true);
     if !fW.ok { return emitErr(String::fromStr("could not start frontend worker")); };
-    eW = startWorker(&toolBin, false);
-    if !eW.ok { d0 = closeWorker(fW); return emitErr(String::fromStr("could not start emitter worker")); };
-    sc = await ensureStdCache(clone(tc), clone(toolBin), clone(fW), clone(eW), skipCache);
-    ws = emptyWorkerCache();
-    catStr = selectCatalogForF0(&sc, &ws, opts.noPrelude, &target);
+    eW = startWorker(toolBin, false);
+    if !eW.ok { return emitErr(String::fromStr("could not start emitter worker")); };
+    sc = RefCell::new(ensureStdCache(tc, toolBin, &fW, &eW, skipCache));
+    ws = RefCell::new(emptyWorkerCache());
+    catStr = selectCatalogFromCells(&sc, &ws, opts.noPrelude, target);
     usedCat = size(&catStr.bytes) > 0;
     effOpts = CaptureOpts {
         noPrelude: opts.noPrelude,
         stdRoot: opts.stdRoot.clone(),
-        pkgRoots: clone(opts.pkgRoots),
+        pkgRoots: clone((*opts).pkgRoots),
         catalog: catStr
     };
     tCap = monotonicMs();
-    cap = if target.eqStr("-") { await captureStdin(effOpts) } else { await captureFileEntry(effOpts, target) };
+    cap = if target.eqStr("-") { captureStdinSync(&effOpts) } else { captureFileEntrySync(&effOpts, target) };
     dpCap = profLog(prof, "capture", tCap);
-    if !cap.ok { d1 = closeWorker(fW); d2 = closeWorker(eW); return emitErr(cap.error); };
-    lo = await elaborateAndLinkCachedWithClose(fW, clone(eW), cap.request, cap.hasStd, sc, ws, usedCat, true);
-    linked = lo.res;
-    if !linked.ok { dE = closeWorker(eW); return emitErr(linked.error); };
-    proved = await validateLinkedProgram(clone(eW), val.path, val.hash16, tc.cacheDir, clone(linked), skipCache);
-    dE1 = closeWorker(eW);
+    if !cap.ok { return emitErr(cap.error); };
+    linked = elaborateAndLinkCachedWithClose(&fW, &eW, cap.request, cap.hasStd, &sc, &ws, usedCat, true);
+    if !linked.ok { return emitErr(linked.error); };
+    proved = validateLinkedProgram(&eW, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
+    dE1 = eW.close();
     if !proved.ok { return emitErr(proved.error); };
-    eW2 = startWorker(&toolBin, false);
+    eW2 = startWorker(toolBin, false);
     if !eW2.ok { return emitErr(String::fromStr("could not restart emitter worker")); };
-    ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &emitOpts);
-    dE2 = closeWorker(eW2);
+    ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, emitOpts);
     dpAll = profLog(prof, "compile_unit_total", tAll);
     return ir;
 };
@@ -3362,39 +3578,39 @@ fn checkUnitCmdResult<'a>(label: &Str<'a>, res: Result<Output, IoError>) -> Stat
     return statusOk(String::new());
 };
 
-async fn emitBootstrapStageParallel(tc: Toolchain, toolBin: String, stageTag: String, outPath: String) -> StatusOut ~ {
+fn emitBootstrapStageParallel(tc: &Toolchain, toolBin: &String, stageTag: String, outPath: String) -> StatusOut ~ {
     parName = String::new();
     dP0 = parName.pushStrView("boot-par-");
     dP1 = parName.pushStr(&stageTag);
     dP2 = parName.pushByte(toByte(45));
     dP3 = pushIntDigits(&mut parName, id());
     parDir = joinPath(&tc.cacheDir, &parName);
-    if !(await ensureDirAsync(clone(parDir))) { return statusErr(String::fromStr("could not create parallel bootstrap dir")); };
+    if !ensureDir(&parDir) { return statusErr(String::fromStr("could not create parallel bootstrap dir")); };
     cOut = joinPathStr(&parDir, "compiler.ll");
     fOut = joinPathStr(&parDir, "frontend.ll");
     eOut = joinPathStr(&parDir, "emitter.ll");
 
-    cmdC = buildEmitUnitCmd(&toolBin, &tc, String::fromStr("compiler"), &cOut);
-    cmdF = buildEmitUnitCmd(&toolBin, &tc, String::fromStr("frontend"), &fOut);
-    cmdE = buildEmitUnitCmd(&toolBin, &tc, String::fromStr("emitter"), &eOut);
-    (rCF, rE) = await join2(join2(cmdC.output(), cmdF.output()), cmdE.output());
+    cmdC = buildEmitUnitCmd(toolBin, tc, String::fromStr("compiler"), &cOut);
+    cmdF = buildEmitUnitCmd(toolBin, tc, String::fromStr("frontend"), &fOut);
+    cmdE = buildEmitUnitCmd(toolBin, tc, String::fromStr("emitter"), &eOut);
+    (rCF, rE) = blockOn(join2(join2(cmdC.output(), cmdF.output()), cmdE.output()));
     (rC, rF) = rCF;
 
     stC = checkUnitCmdResult("compiler", rC);
     stF = checkUnitCmdResult("frontend", rF);
     stE = checkUnitCmdResult("emitter", rE);
     if !stC.ok || !stF.ok || !stE.ok {
-        dRm1 = await removeTreeAsync(parDir, 4);
+        dRm1 = removeTree(&parDir, 4);
         if !stC.ok { return stC; };
         if !stF.ok { return stF; };
         return stE;
     };
-    comb = await combineUnifiedSeedFiles(cOut, fOut, eOut, outPath);
-    dRm2 = await removeTreeAsync(parDir, 4);
+    comb = combineUnifiedSeedFiles(cOut, fOut, eOut, outPath);
+    dRm2 = removeTree(&parDir, 4);
     return comb;
 };
 
-async fn compileRuntimeToIrIsolated(tc: Toolchain, toolBin: String, val: ValInfo, skipCache: Bool) -> StatusOut ~ {
+fn compileRuntimeToIrIsolated(tc: &Toolchain, toolBin: &String, val: &ValInfo, skipCache: Bool) -> StatusOut ~ {
     let rtNoRoots: List<PkgRoot> = [];
     rtOpts = CaptureOpts {
         noPrelude: true,
@@ -3403,10 +3619,10 @@ async fn compileRuntimeToIrIsolated(tc: Toolchain, toolBin: String, val: ValInfo
         catalog: String::new()
     };
     rtSrc = runtimeImportSource().toString();
-    cap = await captureSourceText(rtOpts, rtSrc);
+    cap = captureSourceTextSync(&rtOpts, rtSrc);
     if !cap.ok { return statusErr(cap.error); };
     rtEmitOpts = bootstrapUnitEmitOpts("runtime");
-    ir = await compileCapturedToIrIsolatedWithOpts(tc, toolBin, val, cap, skipCache, rtEmitOpts);
+    ir = compileCapturedToIrIsolatedWithOpts(tc, toolBin, val, cap, skipCache, &rtEmitOpts);
     if !ir.ok { return statusErr(ir.error); };
     return statusOk(assembleRuntimeCoreIr(&ir.ir));
 };
@@ -3441,25 +3657,28 @@ fn makeBootstrapPaths(tc: &Toolchain) -> BootstrapPaths ~ {
     };
 };
 
-async fn runBootstrapEmitUnit(tc: Toolchain, val: ValInfo, bp: BootstrapPaths, emitSeedOut: String, modeTarget: String) -> Int ~ {
+fn runBootstrapEmitUnit(tc: &Toolchain, val: &ValInfo, bp: &BootstrapPaths, emitSeedOut: &String, modeTarget: &String) -> Int ~ {
     uIr = if modeTarget.eqStr("compiler") {
-        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.compOpts), clone(bp.compEntry), false, bootstrapUnitEmitOpts("compiler"));
+        eo = bootstrapUnitEmitOpts("compiler");
+        er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &bp.compOpts, &bp.compEntry, false, &eo);
         if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
     } else if modeTarget.eqStr("frontend") {
-        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.elabOpts), clone(bp.elabEntry), false, bootstrapUnitEmitOpts("frontend"));
+        eo = bootstrapUnitEmitOpts("frontend");
+        er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &bp.elabOpts, &bp.elabEntry, false, &eo);
         if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
     } else if modeTarget.eqStr("emitter") {
-        er = await compileEntryToIrIsolatedWithOpts(tc, clone(tc.e0Path), val, clone(bp.emitOpts), clone(bp.emitEntry), false, bootstrapUnitEmitOpts("emitter"));
+        eo = bootstrapUnitEmitOpts("emitter");
+        er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &bp.emitOpts, &bp.emitEntry, false, &eo);
         if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
     } else {
-        await compileRuntimeToIrIsolated(tc, clone(tc.e0Path), val, false)
+        compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false)
     };
     if !uIr.ok { d = failLine("bootstrap unit failed: ", &uIr.error); return 1; };
     uSha = sha256String(&uIr.value);
     modeTarget.print(); ".ll: ".print(); uSha.print(); "\n".print();
     if size(&emitSeedOut.bytes) > 0 {
-        outAbs = absPath(&emitSeedOut);
-        if !(await writeFileAtomicAsync(clone(outAbs), uIr.value, 420)) {
+        outAbs = absPath(emitSeedOut);
+        if !writeFileAtomic(&outAbs, &uIr.value, 420) {
             d = failLine("could not write unit IR: ", &outAbs);
             return 1;
         };
@@ -3468,53 +3687,47 @@ async fn runBootstrapEmitUnit(tc: Toolchain, val: ValInfo, bp: BootstrapPaths, e
     return 0;
 };
 
-async fn prewarmValidatorForBin(tc: Toolchain, toolBin: String) -> ValInfo ~ {
+fn prewarmValidatorForBin(tc: &Toolchain, toolBin: &String) -> ValInfo ~ {
     bad = valErr(String::fromStr("could not start validator prewarm workers"));
-    fW = startWorker(&toolBin, true);
+    fW = startWorker(toolBin, true);
     if !fW.ok { return bad; };
-    eW = startWorker(&toolBin, false);
-    if !eW.ok { d0 = closeWorker(fW); return bad; };
-    tcBin = tc;
-    tcBin.f0Path = clone(toolBin);
-    tcBin.e0Path = toolBin;
-    res = await ensureValidator(tcBin, clone(fW), clone(eW), false);
-    d1 = closeWorker(fW);
-    d2 = closeWorker(eW);
-    return res;
+    eW = startWorker(toolBin, false);
+    if !eW.ok { return bad; };
+    return ensureValidator(tc, &fW, &eW, false);
 };
 
-async fn runBootstrapParallelMode(tc: Toolchain, val: ValInfo, checkFixpoints: Bool, emitSeedOut: String) -> Int ~ {
+fn runBootstrapParallelMode(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String) -> Int ~ {
     pidStr = String::fromInt(id());
     bootTmp = joinPath(&tc.cacheDir, "boot-fixpoint-".concatString(&pidStr));
-    dMk = await ensureDirAsync(clone(bootTmp));
-    t1Out = if size(&emitSeedOut.bytes) > 0 { absPath(&emitSeedOut) } else { joinPathStr(&bootTmp, "T1.ll") };
-    dPre1 = await prewarmStdCache(clone(tc), clone(tc.e0Path));
-    s1 = await emitBootstrapStageParallel(clone(tc), clone(tc.e0Path), String::fromStr("s1"), clone(t1Out));
-    if !s1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap stage 1 failed: ", &s1.error); return 1; };
+    dMk = ensureDir(&bootTmp);
+    t1Out = if size(&emitSeedOut.bytes) > 0 { absPath(emitSeedOut) } else { joinPathStr(&bootTmp, "T1.ll") };
+    dPre1 = prewarmStdCache(tc, &tc.e0Path);
+    s1 = emitBootstrapStageParallel(tc, &tc.e0Path, String::fromStr("s1"), clone(t1Out));
+    if !s1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 1 failed: ", &s1.error); return 1; };
     t1Sha = s1.value;
     "T1.ll: ".print(); t1Sha.print(); "\n".print();
     if !checkFixpoints {
-        dRm = await removeTreeAsync(bootTmp, 4);
+        dRm = removeTree(&bootTmp, 4);
         "BOOTSTRAP_OK\n".print();
         return 0;
     };
-    r1Ir = await compileRuntimeToIrIsolated(clone(tc), clone(tc.e0Path), clone(val), false);
-    if !r1Ir.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
+    r1Ir = compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false);
+    if !r1Ir.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
     r1Sha = sha256String(&r1Ir.value);
     "R1.ll: ".print(); r1Sha.print(); "\n".print();
-    t1Rd = await readFileAllAsync(t1Out);
-    if !t1Rd.ok { dRm = await removeTreeAsync(bootTmp, 4); d = eprintStr("bootstrap could not read T1.ll"); return 1; };
+    t1Rd = readFileAll(&t1Out);
+    if !t1Rd.ok { dRm = removeTree(&bootTmp, 4); d = eprintStr("bootstrap could not read T1.ll"); return 1; };
     t1Bin = joinPathStr(&bootTmp, "T1");
-    mT1 = await materializeExecutable(clone(tc), t1Rd.value, clone(t1Bin), false, false, String::fromStr("-O2"));
-    if !mT1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
+    mT1 = materializeExecutable(tc, t1Rd.value, clone(t1Bin), false, false, String::fromStr("-O2"));
+    if !mT1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
     t2Out = joinPathStr(&bootTmp, "T2.ll");
-    vT1 = await prewarmValidatorForBin(clone(tc), clone(t1Bin));
-    if !vT1.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap T1 validator certification failed: ", &vT1.error); return 1; };
-    dPre2 = await prewarmStdCache(clone(tc), clone(t1Bin));
-    s2 = await emitBootstrapStageParallel(clone(tc), clone(t1Bin), String::fromStr("s2"), t2Out);
-    if !s2.ok { dRm = await removeTreeAsync(bootTmp, 4); d = failLine("bootstrap stage 2 failed: ", &s2.error); return 1; };
-    r2Ir = await compileRuntimeToIrIsolated(tc, t1Bin, val, false);
-    dRm = await removeTreeAsync(bootTmp, 4);
+    vT1 = prewarmValidatorForBin(tc, &t1Bin);
+    if !vT1.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap T1 validator certification failed: ", &vT1.error); return 1; };
+    dPre2 = prewarmStdCache(tc, &t1Bin);
+    s2 = emitBootstrapStageParallel(tc, &t1Bin, String::fromStr("s2"), t2Out);
+    if !s2.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 2 failed: ", &s2.error); return 1; };
+    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, val, false);
+    dRm = removeTree(&bootTmp, 4);
     if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
     t2Sha = s2.value;
     "T2.ll: ".print(); t2Sha.print(); "\n".print();
@@ -3526,29 +3739,32 @@ async fn runBootstrapParallelMode(tc: Toolchain, val: ValInfo, checkFixpoints: B
     return 0;
 };
 
-async fn runBootstrapSeqStage(tc: Toolchain, toolBin: String, val: ValInfo, bp: BootstrapPaths, stageNum: String, logUnits: Bool) -> StatusOut ~ {
-    cIr = await compileEntryToIrIsolatedWithOpts(clone(tc), clone(toolBin), clone(val), clone(bp.compOpts), clone(bp.compEntry), false, bootstrapUnitEmitOpts("compiler"));
-    if !cIr.ok { return statusErr("bootstrap C".concatString(&stageNum).concatStr(" failed: ").concat(&cIr.error)); };
+fn runBootstrapSeqStage(tc: &Toolchain, toolBin: &String, val: &ValInfo, bp: &BootstrapPaths, stageNum: &String, logUnits: Bool) -> StatusOut ~ {
+    cEo = bootstrapUnitEmitOpts("compiler");
+    cIr = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, &bp.compOpts, &bp.compEntry, false, &cEo);
+    if !cIr.ok { return statusErr("bootstrap C".concatString(stageNum).concatStr(" failed: ").concat(&cIr.error)); };
     if logUnits { cSha = sha256String(&cIr.ir); "C1.ll: ".print(); cSha.print(); "\n".print(); };
-    fIr = await compileEntryToIrIsolatedWithOpts(clone(tc), clone(toolBin), clone(val), clone(bp.elabOpts), clone(bp.elabEntry), false, bootstrapUnitEmitOpts("frontend"));
-    if !fIr.ok { return statusErr("bootstrap F".concatString(&stageNum).concatStr(" failed: ").concat(&fIr.error)); };
+    fEo = bootstrapUnitEmitOpts("frontend");
+    fIr = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, &bp.elabOpts, &bp.elabEntry, false, &fEo);
+    if !fIr.ok { return statusErr("bootstrap F".concatString(stageNum).concatStr(" failed: ").concat(&fIr.error)); };
     if logUnits { fSha = sha256String(&fIr.ir); "F1.ll: ".print(); fSha.print(); "\n".print(); };
-    eIr = await compileEntryToIrIsolatedWithOpts(tc, toolBin, val, clone(bp.emitOpts), clone(bp.emitEntry), false, bootstrapUnitEmitOpts("emitter"));
-    if !eIr.ok { return statusErr("bootstrap E".concatString(&stageNum).concatStr(" failed: ").concat(&eIr.error)); };
+    eEo = bootstrapUnitEmitOpts("emitter");
+    eIr = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, &bp.emitOpts, &bp.emitEntry, false, &eEo);
+    if !eIr.ok { return statusErr("bootstrap E".concatString(stageNum).concatStr(" failed: ").concat(&eIr.error)); };
     if logUnits { eSha = sha256String(&eIr.ir); "E1.ll: ".print(); eSha.print(); "\n".print(); };
     return statusOk(combineUnifiedSeed(&cIr.ir, &fIr.ir, &eIr.ir));
 };
 
-async fn runBootstrapSequentialMode(tc: Toolchain, val: ValInfo, bp: BootstrapPaths, checkFixpoints: Bool, emitSeedOut: String) -> Int ~ {
-    s1 = await runBootstrapSeqStage(clone(tc), clone(tc.e0Path), clone(val), clone(bp), String::fromStr("1"), true);
+fn runBootstrapSequentialMode(tc: &Toolchain, val: &ValInfo, bp: &BootstrapPaths, checkFixpoints: Bool, emitSeedOut: &String) -> Int ~ {
+    s1 = runBootstrapSeqStage(tc, &tc.e0Path, val, bp, String::fromStr("1"), true);
     if !s1.ok { d = eprintLine(&s1.error); return 1; };
     t1Ir = s1.value;
     t1Sha = sha256String(&t1Ir);
     "T1.ll: ".print(); t1Sha.print(); "\n".print();
 
     if size(&emitSeedOut.bytes) > 0 {
-        outAbs = absPath(&emitSeedOut);
-        if !(await writeFileAtomicAsync(clone(outAbs), clone(t1Ir), 420)) {
+        outAbs = absPath(emitSeedOut);
+        if !writeFileAtomic(&outAbs, &t1Ir, 420) {
             d = failLine("could not write unified seed: ", &outAbs);
             return 1;
         };
@@ -3559,20 +3775,20 @@ async fn runBootstrapSequentialMode(tc: Toolchain, val: ValInfo, bp: BootstrapPa
         return 0;
     };
 
-    r1Ir = await compileRuntimeToIrIsolated(clone(tc), clone(tc.e0Path), clone(val), false);
+    r1Ir = compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false);
     if !r1Ir.ok { d = failLine("bootstrap R1 failed: ", &r1Ir.error); return 1; };
     r1Sha = sha256String(&r1Ir.value);
     "R1.ll: ".print(); r1Sha.print(); "\n".print();
 
     bootTmp = joinPathStr(&tc.cacheDir, "boot-fixpoint");
-    dMk = await ensureDirAsync(clone(bootTmp));
+    dMk = ensureDir(&bootTmp);
     t1Bin = joinPathStr(&bootTmp, "T1");
-    mT1 = await materializeExecutable(clone(tc), t1Ir, clone(t1Bin), false, false, String::fromStr("-O2"));
+    mT1 = materializeExecutable(tc, t1Ir, clone(t1Bin), false, false, String::fromStr("-O2"));
     if !mT1.ok { d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
 
-    s2 = await runBootstrapSeqStage(clone(tc), clone(t1Bin), clone(val), bp, String::fromStr("2"), false);
+    s2 = runBootstrapSeqStage(tc, &t1Bin, val, bp, String::fromStr("2"), false);
     if !s2.ok { d = eprintLine(&s2.error); return 1; };
-    r2Ir = await compileRuntimeToIrIsolated(tc, t1Bin, val, false);
+    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, val, false);
     if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
 
     t2Sha = sha256String(&s2.value);
@@ -3586,16 +3802,16 @@ async fn runBootstrapSequentialMode(tc: Toolchain, val: ValInfo, bp: BootstrapPa
     return 0;
 };
 
-async fn runBootstrapCommand(tc: Toolchain, val: ValInfo, checkFixpoints: Bool, emitSeedOut: String, modeTarget: String, extra: List<String>) -> Int ~ {
+fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String, modeTarget: &String, extra: &List<String>) -> Int ~ {
     "validator: ".print(); val.hash16.print(); " (3-side certified)\n".print();
-    if size(&extra) > 0 && get(&extra, 0).eqStr("--parallel") && !(modeTarget.eqStr("compiler") || modeTarget.eqStr("frontend") || modeTarget.eqStr("emitter") || modeTarget.eqStr("runtime")) {
-        return await runBootstrapParallelMode(tc, val, checkFixpoints, emitSeedOut);
+    if size(extra) > 0 && get(extra, 0).eqStr("--parallel") && !(modeTarget.eqStr("compiler") || modeTarget.eqStr("frontend") || modeTarget.eqStr("emitter") || modeTarget.eqStr("runtime")) {
+        return runBootstrapParallelMode(tc, val, checkFixpoints, emitSeedOut);
     };
-    bp = makeBootstrapPaths(&tc);
+    bp = makeBootstrapPaths(tc);
     if modeTarget.eqStr("compiler") || modeTarget.eqStr("frontend") || modeTarget.eqStr("emitter") || modeTarget.eqStr("runtime") {
-        return await runBootstrapEmitUnit(tc, val, bp, emitSeedOut, modeTarget);
+        return runBootstrapEmitUnit(tc, val, &bp, emitSeedOut, modeTarget);
     };
-    return await runBootstrapSequentialMode(tc, val, bp, checkFixpoints, emitSeedOut);
+    return runBootstrapSequentialMode(tc, val, &bp, checkFixpoints, emitSeedOut);
 };
 fn parsePkgRootArg(spec: &String) -> PkgRoot ~ {
     eq = spec.find(toByte(61), 0);
@@ -3605,14 +3821,14 @@ fn parsePkgRootArg(spec: &String) -> PkgRoot ~ {
     return PkgRoot { name: spec.sub(0, eq).toString(), path: spec.sub(eq + 1, size(&spec.bytes)).toString() };
 };
 
-async fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
+fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
     if size(&explicit.bytes) > 0 { return absPath(&explicit); };
     if size(&stdExplicit.bytes) > 0 {
         stdA = absPath(&stdExplicit);
         p1 = dirName(&stdA);
         p2 = dirName(&p1);
         b2 = joinPathStr(&p2, "bootstrap/tersus.sha256");
-        if await isFileAsync(b2) { return p2; };
+        if isFile(&b2) { return p2; };
     };
     ev = getEnvStr("TERSUS_ROOT");
     if ev.ok && size(&ev.value.bytes) > 0 { return absPath(&ev.value); };
@@ -3622,9 +3838,9 @@ async fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
         step = 0;
         while step < 8 ~ {
             cand = joinPathStr(&cur, "bootstrap/tersus.sha256");
-            if await isFileAsync(cand) { return cur; };
+            if isFile(&cand) { return cur; };
             sub = joinPathStr(&cur, "tersus/bootstrap/tersus.sha256");
-            if await isFileAsync(sub) { return joinPathStr(&cur, "tersus"); };
+            if isFile(&sub) { return joinPathStr(&cur, "tersus"); };
             parent = dirName(&cur);
             if parent != cur { cur = parent; };
             step = step + 1;
@@ -3636,9 +3852,9 @@ async fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
         step = 0;
         while step < 8 ~ {
             cand = joinPathStr(&cur, "bootstrap/tersus.sha256");
-            if await isFileAsync(cand) { return cur; };
+            if isFile(&cand) { return cur; };
             sub = joinPathStr(&cur, "tersus/bootstrap/tersus.sha256");
-            if await isFileAsync(sub) { return joinPathStr(&cur, "tersus"); };
+            if isFile(&sub) { return joinPathStr(&cur, "tersus"); };
             parent = dirName(&cur);
             if parent != cur { cur = parent; };
             step = step + 1;
@@ -3981,37 +4197,32 @@ fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
     return code;
 };
 
-async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValInfo, cli: CliArgs, stdRoot: String) -> Int ~ {
+fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
     e0 = e0In;
-    sc = await ensureStdCache(clone(tc), clone(tc.e0Path), clone(f0), clone(e0), false);
-    ws = emptyWorkerCache();
-    catStr = selectCatalogForF0(&sc, &ws, cli.noPrelude, &cli.target);
+    sc = RefCell::new(ensureStdCache(tc, &tc.e0Path, &f0, &e0, false));
+    ws = RefCell::new(emptyWorkerCache());
+    catStr = selectCatalogFromCells(&sc, &ws, cli.noPrelude, &cli.target);
     usedCat = size(&catStr.bytes) > 0;
     opts = CaptureOpts {
         noPrelude: cli.noPrelude,
         stdRoot: stdRoot,
-        pkgRoots: clone(cli.pkgRoots),
+        pkgRoots: clone((*cli).pkgRoots),
         catalog: catStr
     };
 
-    cap = if cli.target.eqStr("-") { await captureStdin(opts) } else { await captureFileEntry(opts, clone(cli.target)) };
+    cap = if cli.target.eqStr("-") { captureStdinSync(&opts) } else { captureFileEntrySync(&opts, &cli.target) };
     if !cap.ok {
-        dc1 = closeWorker(f0); dc2 = closeWorker(e0);
         d = eprintLine(&cap.error);
         return 1;
     };
 
-    lo = await elaborateAndLinkCached(clone(f0), clone(e0), cap.request, cap.hasStd, sc, ws, usedCat);
-    linked = lo.res;
-    dcF0 = closeWorker(f0);
+    linked = elaborateAndLinkCachedWithClose(&f0, &e0, cap.request, cap.hasStd, &sc, &ws, usedCat, true);
     if !linked.ok {
-        dc2 = closeWorker(e0);
         d = eprintLine(&linked.error);
         return 1;
     };
 
     if cli.cmd.eqStr("sig") {
-        dc2 = closeWorker(e0);
         q = if size(&cli.extraArgs) > 0 { clone(get(&cli.extraArgs, 0)) } else { String::new() };
         sigOut = renderFunctionSig(&linked.linkedProg, &q);
         if !sigOut.ok { d = eprintLine(&sigOut.error); return 1; };
@@ -4020,19 +4231,17 @@ async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValI
     };
 
     if cli.cmd.eqStr("assumptions") {
-        dc2 = closeWorker(e0);
         text = renderAssumptions(&linked.linkedProg);
         text.print();
         return 0;
     };
 
-    proved = await validateLinkedProgram(clone(e0), val.path, val.hash16, clone(tc.cacheDir), clone(linked), false);
+    proved = validateLinkedProgram(&e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
     if !proved.ok {
-        dc2 = closeWorker(e0);
         d = eprintLine(&proved.error);
         return 1;
     };
-    dcE0Pre = closeWorker(e0);
+    dcE0Pre = e0.close();
     e0 = startWorker(&tc.e0Path, false);
     if !e0.ok {
         d = eprintStr("could not restart emitter worker");
@@ -4041,7 +4250,6 @@ async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValI
 
     if cli.cmd.eqStr("check") {
         erChk = checkPostValidateErase(&e0, linked.linkedProg);
-        dc2 = closeWorker(e0);
         if !erChk.ok { d = eprintLine(&erChk.error); return 1; };
         "OK\n".print();
         return 0;
@@ -4049,12 +4257,10 @@ async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValI
 
     if cli.cmd.eqStr("mir") {
         if cli.mirGhostData {
-            dc2 = closeWorker(e0);
             if size(&linked.linkedMir.bytes) > 0 { linked.linkedMir.print(); } else { dPf = printFull(&linked.linkedProg); };
             return 0;
         };
         owned = lowerToOwnedMir1(&e0, linked.linkedProg, false);
-        dc2 = closeWorker(e0);
         if !owned.ok { d = eprintLine(&owned.error); return 1; };
         owned.value.print();
         return 0;
@@ -4062,14 +4268,13 @@ async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValI
 
     if cli.cmd.eqStr("owned") {
         owned = lowerToOwnedMir1(&e0, linked.linkedProg, false);
-        dc2 = closeWorker(e0);
         if !owned.ok { d = eprintLine(&owned.error); return 1; };
         owned.value.print();
         return 0;
     };
 
     ir = lowerAndEmitFused(&e0, linked.linkedProg, false);
-    dc2 = closeWorker(e0);
+    dc2 = e0.close();
     if !ir.ok {
         d = eprintLine(&ir.error);
         return 1;
@@ -4082,13 +4287,13 @@ async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValI
 
     if cli.cmd.eqStr("build") {
         outAbs = absPath(&cli.output);
-        built = await materializeExecutable(tc, ir.ir, outAbs, ir.hosted, cli.checked, String::fromStr("-O2"));
+        built = materializeExecutable(tc, ir.ir, outAbs, ir.hosted, cli.checked, String::fromStr("-O2"));
         if !built.ok { d = eprintLine(&built.error); return 1; };
         return 0;
     };
 
     if cli.cmd.eqStr("run") {
-        ran = await buildAndRunIr(tc, ir.ir, cli.extraArgs, ir.hosted, cli.checked);
+        ran = buildAndRunIr(tc, ir.ir, clone((*cli).extraArgs), ir.hosted, cli.checked);
         if !ran.ok { d = eprintLine(&ran.error); return 1; };
         return parseExitCodeDigits(&ran.value);
     };
@@ -4096,7 +4301,7 @@ async fn runSingleFileCommand(tc: Toolchain, f0: Worker, e0In: Worker, val: ValI
     return 2;
 };
 
-async fn runMain() -> Int ~ {
+fn runMain() -> Int ~ {
     argv = args();
     cli = parseCli(&argv);
     if !cli.ok {
@@ -4130,7 +4335,7 @@ async fn runMain() -> Int ~ {
         t0 = monotonicMs();
         res = if isFe { callF0Worker(&w, &rd.value) } else { callE0Worker(&w, &rd.value) };
         dt = monotonicMs() - t0;
-        dc = closeWorker(w);
+        dc = w.close();
         if size(&res.stderr.bytes) > 0 { dse = res.stderr.printError(); };
         msg = String { bytes: List::withCapacity(128) };
         dM0 = msg.pushStrView("[REPLAY] ");
@@ -4159,7 +4364,7 @@ async fn runMain() -> Int ~ {
 
     if cli.cmd.eqStr("bootstrap") && cli.target.eqStr("combine") && size(&cli.extraArgs) = 3 && size(&cli.output.bytes) > 0 {
         outAbs = absPath(&cli.output);
-        comb = await combineUnifiedSeedFiles(clone(get(&cli.extraArgs, 0)), clone(get(&cli.extraArgs, 1)), clone(get(&cli.extraArgs, 2)), outAbs);
+        comb = combineUnifiedSeedFiles(clone(get(&cli.extraArgs, 0)), clone(get(&cli.extraArgs, 1)), clone(get(&cli.extraArgs, 2)), outAbs);
         if !comb.ok {
             d = failLine("bootstrap --combine-seed failed: ", &comb.error);
             return 1;
@@ -4169,11 +4374,11 @@ async fn runMain() -> Int ~ {
         return 0;
     };
 
-    repoRoot = await discoverRepoRoot(clone(cli.repoRoot), clone(cli.stdRoot));
+    repoRoot = discoverRepoRoot(clone(cli.repoRoot), clone(cli.stdRoot));
     stdRoot = if size(&cli.stdRoot.bytes) > 0 { absPath(&cli.stdRoot) } else { joinPathStr(&repoRoot, "lib/std") };
     cacheDir = if size(&cli.cacheDir.bytes) > 0 { absPath(&cli.cacheDir) } else { defaultCacheDir() };
 
-    tc = await initToolchain(repoRoot, clone(stdRoot), cacheDir);
+    tc = blockOn(initToolchain(repoRoot, clone(stdRoot), cacheDir));
     if !tc.ok {
         d = eprintLine(&tc.error);
         return 1;
@@ -4186,23 +4391,18 @@ async fn runMain() -> Int ~ {
     };
     e0 = startWorker(&tc.e0Path, false);
     if !e0.ok {
-        dc = closeWorker(f0);
         d = eprintStr("could not start persistent emitter worker");
         return 1;
     };
 
     forceVal = cli.cmd.eqStr("validate-self");
-    val = await ensureValidator(clone(tc), clone(f0), clone(e0), forceVal);
+    val = ensureValidator(&tc, &f0, &e0, forceVal);
     if !val.ok {
-        dc1 = closeWorker(f0);
-        dc2 = closeWorker(e0);
         d = eprintLine(&val.error);
         return 1;
     };
 
     if cli.cmd.eqStr("validate-self") {
-        dc1 = closeWorker(f0);
-        dc2 = closeWorker(e0);
         "VALIDATOR_SELF_CHECK_OK ".print();
         val.hash16.print();
         "\n".print();
@@ -4210,20 +4410,17 @@ async fn runMain() -> Int ~ {
     };
 
     if cli.cmd.eqStr("bootstrap") {
-        dc1 = closeWorker(f0);
-        dc2 = closeWorker(e0);
-        return await runBootstrapCommand(tc, val, cli.checkFixpoints, cli.output, cli.target, cli.extraArgs);
+        dc1 = f0.close();
+        dc2 = e0.close();
+        return runBootstrapCommand(&tc, &val, cli.checkFixpoints, &cli.output, &cli.target, &cli.extraArgs);
     };
 
     if cli.cmd.eqStr("test") {
-        rc = await runTestCommand(tc, clone(f0), clone(e0), val, cli);
-        dc1 = closeWorker(f0);
-        dc2 = closeWorker(e0);
-        return rc;
+        return runTestCommand(&tc, &f0, &e0, &val, &cli);
     };
 
-    return await runSingleFileCommand(tc, f0, e0, val, cli, stdRoot);
+    return runSingleFileCommand(&tc, f0, e0, &val, &cli, stdRoot);
 };
 
 dStk = raiseSelfStack();
-rtEntryFinish(blockOn(runMain()));
+rtEntryFinish(runMain());
