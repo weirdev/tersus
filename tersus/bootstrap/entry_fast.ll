@@ -69,6 +69,8 @@ declare i64 @tersus_rt_mark_threads_started() nounwind
 declare i64 @tersus_linux_thread_alloc_stack() nounwind
 declare i64 @tersus_linux_thread_free_stack(i64) nounwind
 declare i64 @tersus_linux_thread_join(i64) nounwind
+@tersus_rt_state = external global [2048 x i64], align 16
+
 define weak dso_local void @tersus_alloc_thread_exit() nounwind {
 entry:
     ret void
@@ -76,6 +78,18 @@ entry:
 define weak dso_local i64 @tersus_inproc_worker_exited(i64 %mb) nounwind {
 entry:
     ret i64 0
+}
+define weak dso_local { ptr } @tersus_e0_direct_entry({ ptr } %pair) nounwind {
+entry:
+    ret { ptr } %pair
+}
+define weak dso_local i64 @tersus_f0_oneshot_entry() nounwind {
+entry:
+    ret i64 -1
+}
+define weak dso_local i64 @tersus_e0_oneshot_entry() nounwind {
+entry:
+    ret i64 -1
 }
 
 define ptr @tersus_tls_cache_slot() nounwind {
@@ -96,6 +110,8 @@ entry:
 
 define internal i64 @tersus_inproc_worker_trampoline(i64 %mb) nounwind {
 entry:
+    %p_act = getelementptr [2048 x i64], ptr @tersus_rt_state, i64 0, i64 1821
+    %prev_act = atomicrmw add ptr %p_act, i64 1 acq_rel
     %io_slot = call ptr @tersus_tls_io_slot()
     store i64 %mb, ptr %io_slot, align 8
     %fn_off = add i64 %mb, 80
@@ -113,6 +129,7 @@ done:
 finish:
     %res = phi i64 [ %rc64, %call_unit ], [ 1, %done ]
     store i64 0, ptr %io_slot, align 8
+    %prev_dec = atomicrmw sub ptr %p_act, i64 1 acq_rel
     %d_ex = call i64 @tersus_inproc_worker_exited(i64 %mb)
     ret i64 %res
 }
@@ -171,6 +188,46 @@ fail:
 
 define i64 @tersus_thread_join(i64 %handle, i64 %mode) nounwind {
 entry:
+    %is_e0 = icmp eq i64 %mode, 10
+    br i1 %is_e0, label %do_e0, label %chk_f0
+do_e0:
+    %e0_ok = icmp ne i64 %handle, 0
+    br i1 %e0_ok, label %run_e0, label %zero
+run_e0:
+    %slot = inttoptr i64 %handle to ptr
+    %old_box = load { ptr }, ptr %slot, align 8
+    %new_box = call { ptr } @tersus_e0_direct_entry({ ptr } %old_box)
+    store { ptr } %new_box, ptr %slot, align 8
+    ret i64 0
+chk_f0:
+    %is_f0 = icmp eq i64 %mode, 11
+    %is_e0_one = icmp eq i64 %mode, 12
+    %is_one = or i1 %is_f0, %is_e0_one
+    br i1 %is_one, label %do_oneshot, label %chk_linux
+do_oneshot:
+    %one_ok = icmp ne i64 %handle, 0
+    br i1 %one_ok, label %call_oneshot, label %fail_oneshot
+fail_oneshot:
+    ret i64 -1
+call_oneshot:
+    %p_act = getelementptr [2048 x i64], ptr @tersus_rt_state, i64 0, i64 1821
+    %prev_a = atomicrmw add ptr %p_act, i64 1 acq_rel
+    %io_slot = call ptr @tersus_tls_io_slot()
+    %old_io = load i64, ptr %io_slot, align 8
+    store i64 %handle, ptr %io_slot, align 8
+    br i1 %is_f0, label %run_f0_one, label %run_e0_one
+run_f0_one:
+    %fr = call i64 @tersus_f0_oneshot_entry()
+    br label %done_oneshot
+run_e0_one:
+    %er2 = call i64 @tersus_e0_oneshot_entry()
+    br label %done_oneshot
+done_oneshot:
+    %one_rc = phi i64 [ %fr, %run_f0_one ], [ %er2, %run_e0_one ]
+    store i64 %old_io, ptr %io_slot, align 8
+    %prev_d = atomicrmw sub ptr %p_act, i64 1 acq_rel
+    ret i64 %one_rc
+chk_linux:
     %is_linux = icmp eq i64 %mode, 0
     %is_auto = icmp eq i64 %mode, -1
     %is_inproc = icmp eq i64 %mode, 2
