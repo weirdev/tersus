@@ -12,7 +12,7 @@ import mir::ownership::common {
 };
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common {
-    OptIndex, typePureDropFast, stmtReadLocals, termReadLocals, rvalueHasMove,
+    OptIndex, typePureDropFast, cloneDropIsElidable, stmtReadLocals, termReadLocals, rvalueHasMove,
     localPosMap, blockPosMap, replaceStmtReadLocal, replaceTermReadLocal, isExternFn,
     safeSetBool, safeSetInt
 };
@@ -67,14 +67,28 @@ fn isCallParamBorrowed(p: &Program, ix: &OptIndex, f: &Function, lpos: &List<Int
     };
     return false;
 };
+fn builtinCloneIsBitwise(t: &Type) -> Bool ~ {
+    // A tuple or array clone can call a user provider even when the element is Copy.
+    if t is Type::TTuple {
+        tuple = t as Type::TTuple;
+        for e in &tuple.elems { if !builtinCloneIsBitwise(e) { return false; }; };
+        return true;
+    };
+    if t is Type::TArray {
+        elem = Box::unbox((t as Type::TArray).elem);
+        return builtinCloneIsBitwise(&elem);
+    };
+    return t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TFloat;
+};
 fn isCloneCallee(p: &Program, ix: &OptIndex, f: &Function, lpos: &List<Int>, callee: &Operand, src: Int, dest: Int) -> Bool ~ {
     if !(callee is Operand::Const) || !((callee as Operand::Const).value is Constant::CFn) { return false; };
     name = ((callee as Operand::Const).value as Constant::CFn).name;
-    if !HashMap::contains(&ix.cloneFns, &name) { return false; };
+    if !HashSet::contains(&ix.elidableCloneFns, &name) { return false; };
     sp = intAtDef(lpos, src, 0 - 1);
     dp = intAtDef(lpos, dest, 0 - 1);
     if sp < 0 || sp >= size(f.locals) || dp < 0 || dp >= size(f.locals) { return false; };
-    return sameType(get(&f.locals, sp).ty, get(&f.locals, dp).ty);
+    ty = &get(f.locals, sp).ty;
+    return sameType(ty, &get(f.locals, dp).ty) && cloneDropIsElidable(p, &ix.own, ty);
 };
 
 struct LocalFlags {
@@ -791,6 +805,7 @@ fn elideCloneToMove(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
                             dp = intAtDef(&lpos, a.local, 0 - 1);
                             if sp >= 0 && dp >= 0 && sp < size(f.locals) && dp < size(f.locals)
                                 && sameType(get(&f.locals, sp).ty, get(&f.locals, dp).ty)
+                                && builtinCloneIsBitwise(&get(f.locals, sp).ty)
                                 && typePureDropFast(p, ix, get(&f.locals, sp).ty) {
                                 dropJ = 0 - 1;
                                 blocked = false;
@@ -968,6 +983,7 @@ fn elideCloneToPeek(p: &Program, ix: &OptIndex, f: Function) -> Function ~ {
                     if x >= 0 && x < span && x != y
                         && yp >= 0 && xp >= 0 && yp < size(f.locals) && xp < size(f.locals)
                         && sameType(get(&f.locals, xp).ty, get(&f.locals, yp).ty)
+                        && builtinCloneIsBitwise(&get(f.locals, yp).ty)
                         && typePureDropFast(p, ix, get(&f.locals, yp).ty) {
                         canPeek = boolAt(&undisturbed, x);
                         if !canPeek && !boolAt(&lf.isPeek, x) && !boolAt(&lf.isMutBorrowed, x)

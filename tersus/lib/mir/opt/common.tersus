@@ -17,7 +17,8 @@ import mir::ownership::analysis { blockSpan };
 struct OptIndex {
     pub own: OwnIndex,
     pub typePureDrop: List<Bool>,
-    pub cloneFns: HashMap<String, String>,
+    pub cloneFns: HashSet<String>,
+    pub elidableCloneFns: HashSet<String>,
 };
 fn rvalueIsPure(rv: &Rvalue) -> Bool [{ }] [{ }] {
     if rv is Rvalue::Use { return true; };
@@ -381,84 +382,169 @@ fn endsWithText(s: &String, suffix: &String) -> Bool [{ }] [{ }] {
     sv = suffix.asStr();
     return s.endsWith(sv);
 };
-fn fnLocallyPure(p: &Program, own: &OwnIndex, pureDrop: &List<Bool>, f: &Function) -> Bool ~ {
-    if isExternFn(f) { return false; };
-    span = localSpan(&f.locals);
-    lpos = localPosMap(&f.locals, span);
-    for b in &f.blocks {
-        for st in &b.stmts {
-            if st is Statement::Assign {
-                rv = (st as Statement::Assign).rv;
-                if rv is Rvalue::ListOp && !isClonePureIntrinsic((rv as Rvalue::ListOp).op) { return false; };
-            } else if st is Statement::Peek {
-                rv = (st as Statement::Peek).rv;
-                if rv is Rvalue::ListOp && !isClonePureIntrinsic((rv as Rvalue::ListOp).op) { return false; };
-            } else if st is Statement::AssignRef {
-                rv = (st as Statement::AssignRef).rv;
-                if rv is Rvalue::ListOp && !isClonePureIntrinsic((rv as Rvalue::ListOp).op) { return false; };
-            } else if st is Statement::Drop {
-                dl = (st as Statement::Drop).local;
-                dp = intAtDef(&lpos, dl, 0 - 1);
-                if dp >= 0 && dp < size(f.locals) {
-                    if !typePureDropWith(p, pureDrop, get(&f.locals, dp).ty) { return false; };
-                };
-            };
-        };
-        if b.term is Terminator::Call {
-            c = b.term as Terminator::Call;
-            if !(c.callee is Operand::Const) || !((c.callee as Operand::Const).value is Constant::CFn) { return false; };
-            cn = ((c.callee as Operand::Const).value as Constant::CFn).name;
-            ci = HashMap::lookup(&own.fnIdx, &cn, 0 - 1);
-            if ci >= 0 && ci < size(p.functions) && isExternFn(&get(p.functions, ci)) { return false; };
-        };
+fn cloneRvalueIsElidable(rv: &Rvalue) -> Bool [{ }] [{ }] {
+    // The broader purity tables include operations with runtime effects or traps.
+    if rv is Rvalue::ListOp { return false; };
+    if rv is Rvalue::Borrow { return !(rv as Rvalue::Borrow).mutable; };
+    return rvalueIsPure(rv);
+};
+fn cloneDropIsScalar(t: &Type) -> Bool [{ }] [{ }] {
+    return t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TFloat;
+};
+fn cloneDropIsElidable(p: &Program, own: &OwnIndex, t: &Type) -> Bool ~ {
+    if cloneDropIsScalar(t) { return true; };
+    if !(t is Type::TNamed) { return false; };
+    n = declaredName(&p.types, t);
+    if !n.ok { return false; };
+    di = declIndex(p, &n.text);
+    if di < 0 || di >= size(&p.types) { return false; };
+    d = &get(p.types, di);
+    if (*d) is TypeDecl::DStruct {
+        ds = (*d) as TypeDecl::DStruct;
+        for fld in &ds.fields { if !cloneDropIsScalar(&fld.ty) { return false; }; };
+    } else { return false; };
+    name = dropOf(p, &n.text);
+    if size(&name.bytes) = 0 { return true; };
+    fi = HashMap::lookup(&own.fnIdx, &name, 0 - 1);
+    if fi < 0 || fi >= size(&p.functions) { return false; };
+    f = &get(p.functions, fi);
+    if isExternFn(f) || size(&(*f).blocks) != 1 { return false; };
+    b = &get((*f).blocks, 0);
+    if (*b).id != 0 || !((*b).term is Terminator::Return) { return false; };
+    // Only a leaf destructor for scalar fields can be skipped here.
+    for st in &(*b).stmts {
+        if !(st is Statement::Assign) || !cloneRvalueIsElidable(&(st as Statement::Assign).rv) { return false; };
     };
     return true;
 };
-fn computePureFunctions(p: &Program, own: &OwnIndex, pureDrop: &List<Bool>) -> List<Bool> ~ {
-    n = size(p.functions);
-    pure = [];
-    for i in 0..n { pure.push(fnLocallyPure(p, own, pureDrop, &get(p.functions, i))); };
-    changed = true;
-    round = 0;
-    while changed && round < 32 [{ affirm round >= 0; affirm size(pure) = n; }] ~ {
-        changed = false;
-        for i in 0..n [{ affirm size(pure) = n; }] {
-            if get(&pure, i) {
-                f = &get(p.functions, i);
-                ok = true;
-                for b in &(*f).blocks {
-                    if ok && b.term is Terminator::Call {
-                        c = b.term as Terminator::Call;
-                        if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
-                            cn = ((c.callee as Operand::Const).value as Constant::CFn).name;
-                            ci = HashMap::lookup(&own.fnIdx, &cn, 0 - 1);
-                            if ci < 0 || ci >= n || !get(&pure, ci) { ok = false; };
-                        } else { ok = false; };
-                    };
-                };
-                if !ok { pure.set(i, false); changed = true; };
+fn cloneBlockGraphIsAcyclic(f: &Function) -> Bool ~ {
+    n = size(&f.blocks);
+    if n = 0 { return false; };
+    if n = 1 {
+        b = &get(f.blocks, 0);
+        return (*b).id = 0 && (*b).term is Terminator::Return;
+    };
+    bspan = blockSpan(&f.blocks);
+    pos = blockPosMap(&f.blocks, bspan);
+    if intAtDef(&pos, 0, 0 - 1) < 0 { return false; };
+    incoming = makeInts(n, 0);
+    for b in &f.blocks {
+        for succ in successors(&b.term) {
+            i = intAtDef(&pos, succ, 0 - 1);
+            if i < 0 || i >= n || i >= size(&incoming) { return false; };
+            count = get(&incoming, i) + 1;
+            incoming.set(i, count);
+        };
+    };
+    let ready: List<Int> = [];
+    for i in 0..size(&incoming) { if get(&incoming, i) = 0 { ready.push(i); }; };
+    at = 0;
+    while at < size(&ready) [{ affirm at >= 0; }] ~ {
+        i = get(&ready, at);
+        at = at + 1;
+        if i < 0 || i >= size(&f.blocks) { return false; };
+        b = &get(f.blocks, i);
+        for succ in successors(&(*b).term) {
+            j = intAtDef(&pos, succ, 0 - 1);
+            if j < 0 || j >= size(&incoming) { return false; };
+            left = get(&incoming, j) - 1;
+            incoming.set(j, left);
+            if left = 0 { ready.push(j); };
+        };
+    };
+    return at = n;
+};
+fn cloneCallDependencies(p: &Program, own: &OwnIndex, pureDrop: &List<Bool>, f: &Function) -> Option<List<Int>> ~ {
+    if isExternFn(f) || size(&f.mutBorrowed) > 0 { return Option::None; };
+    span = localSpan(&f.locals);
+    lpos = localPosMap(&f.locals, span);
+    let deps: List<Int> = [];
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                if !cloneRvalueIsElidable(&(st as Statement::Assign).rv) { return Option::None; };
+            } else if st is Statement::Peek {
+                if !cloneRvalueIsElidable(&(st as Statement::Peek).rv) { return Option::None; };
+            } else if st is Statement::Drop {
+                dp = intAtDef(&lpos, (st as Statement::Drop).local, 0 - 1);
+                if dp < 0 || dp >= size(&f.locals) { return Option::None; };
+                ty = &get(f.locals, dp).ty;
+                if !typePureDropWith(p, pureDrop, ty) || !cloneDropIsElidable(p, own, ty) { return Option::None; };
+            } else { return Option::None; };
+        };
+        if b.term is Terminator::Unreachable { return Option::None; };
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if !(c.callee is Operand::Const) || !((c.callee as Operand::Const).value is Constant::CFn) { return Option::None; };
+            cn = ((c.callee as Operand::Const).value as Constant::CFn).name;
+            ci = HashMap::lookup(&own.fnIdx, &cn, 0 - 1);
+            if ci < 0 || ci >= size(&p.functions) { return Option::None; };
+            deps.push(ci);
+        };
+    };
+    if !cloneBlockGraphIsAcyclic(f) { return Option::None; };
+    return Option::Some { value: deps };
+};
+struct CloneCaller { pub caller: Int, pub next: Int };
+fn computeElidableCloneBodies(p: &Program, own: &OwnIndex, pureDrop: &List<Bool>) -> List<Bool> ~ {
+    n = size(&p.functions);
+    head = makeInts(n, 0 - 1);
+    pending = makeInts(n, 0 - 1);
+    let callers: List<CloneCaller> = [];
+    let ready: List<Int> = [];
+    for i in 0..n {
+        if i < 0 || i >= size(&pending) || i >= size(&p.functions) { return makeBools(n, false); };
+        d = cloneCallDependencies(p, own, pureDrop, &get(p.functions, i));
+        if d is Option::Some {
+            deps = (d as Option::Some).value;
+            pending.set(i, size(&deps));
+            if size(&deps) = 0 { ready.push(i); };
+            for callee in &deps {
+                if callee < 0 || callee >= size(&head) { return makeBools(n, false); };
+                old = get(&head, callee);
+                edge = size(&callers);
+                callers.push(CloneCaller { caller: i, next: old });
+                head.set(callee, edge);
             };
         };
-        round = round + 1;
     };
-    return pure;
+    // Only proved leaves seed the worklist. Cycles and unsupported leaves never acquire a proof.
+    ok = makeBools(n, false);
+    at = 0;
+    while at < size(&ready) [{ affirm at >= 0; }] ~ {
+        callee = get(&ready, at);
+        at = at + 1;
+        if callee < 0 || callee >= size(&ok) || callee >= size(&head) { return makeBools(n, false); };
+        ok.set(callee, true);
+        edge = get(&head, callee);
+        while edge >= 0 && edge < size(&callers) ~ {
+            e = &get(callers, edge);
+            i = (*e).caller;
+            if i < 0 || i >= size(&pending) { return makeBools(n, false); };
+            left = get(&pending, i) - 1;
+            pending.set(i, left);
+            if left = 0 { ready.push(i); };
+            edge = (*e).next;
+        };
+    };
+    return ok;
 };
 fn buildOptIndex(p: &Program) -> OptIndex ~ {
     own = buildOwnIndex(p);
     pureDrop = computePureDrops(p, &own);
-    pureFns = computePureFunctions(p, &own, &pureDrop);
-    cloneFns = HashMap::new();
+    elidableBodies = computeElidableCloneBodies(p, &own, &pureDrop);
+    cloneFns = HashSet::new();
+    elidableCloneFns = HashSet::new();
     for d in &p.types {
         nm = declName(d);
         cf = cloneOf(p, &nm);
-        if size(cf.bytes) > 0 {
+        if size(&cf.bytes) > 0 {
             ci = HashMap::lookup(&own.fnIdx, &cf, 0 - 1);
-            if ci >= 0 && ci < size(pureFns) && get(&pureFns, ci) {
-                cloneFns.insert(cf, nm);
-            };
+            if boolAt(&elidableBodies, ci) { elidableCloneFns.insert(clone(cf)); };
+            cloneFns.insert(cf);
         };
     };
-    return OptIndex { own: own, typePureDrop: pureDrop, cloneFns: cloneFns };
+    return OptIndex { own: own, typePureDrop: pureDrop, cloneFns: cloneFns, elidableCloneFns: elidableCloneFns };
 };
 fn replaceOperandLocal(o: &Operand, from: Int, to: Int) -> Operand [{ }] [{ }] {
     match o {
