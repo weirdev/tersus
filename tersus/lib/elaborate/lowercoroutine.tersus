@@ -1190,6 +1190,43 @@ fn emptyCoroCallIndex() -> CoroCallIndex ~ {
     return CoroCallIndex { borrowOrigins: HashMap::new(), useOrigins: HashMap::new(), callByDest: HashMap::new() };
 };
 
+fn coroSkipConstTok(toks: &List<Token>, p: Int) -> Int ~ {
+    n = size(toks);
+    if p < 0 || p >= n { return 0 - 1; };
+    if get(*toks, p).quoted { return 0 - 1; };
+    tag = &get(*toks, p).text;
+    if tag.eqStr("int") || tag.eqStr("bool") || tag.eqStr("fn") {
+        if p + 1 < n { return p + 2; };
+        return 0 - 1;
+    };
+    if tag.eqStr("float") {
+        if p + 2 < n { return p + 3; };
+        return 0 - 1;
+    };
+    isData = tag.eqStr("data");
+    if !(isData || tag.eqStr("list") || tag.eqStr("array")) { return 0 - 1; };
+    at = p + 1;
+    if isData {
+        if at >= n { return 0 - 1; };
+        at = at + 1;
+    };
+    if at >= n { return 0 - 1; };
+    cnt = parseNonNegInt(&get(*toks, at).text);
+    if cnt < 0 { return 0 - 1; };
+    at = at + 1;
+    i = 0;
+    while i < cnt [{ affirm i >= 0; }] ~ {
+        if isData {
+            if at >= n { return 0 - 1; };
+            at = at + 1;
+        };
+        at = coroSkipConstTok(toks, at);
+        if at < 0 { return 0 - 1; };
+        i = i + 1;
+    };
+    return at;
+};
+
 fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
     let borrowOrigins: HashMap<Int, Int> = HashMap::new();
     let useOrigins: HashMap<Int, Int> = HashMap::new();
@@ -1253,6 +1290,15 @@ fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
                                     al = parseNonNegInt(&(*tkAl).text);
                                     if al >= 0 { args.push(al); } else { ok = false; };
                                     pos = pos + 2;
+                                } else if pos < size(&toks) && get(&toks, pos).text.eqStr("const") {
+                                    nxtP = coroSkipConstTok(&toks, pos + 1);
+                                    if nxtP > pos && nxtP <= n - 1 {
+                                        args.push(0 - 1);
+                                        pos = nxtP;
+                                    } else {
+                                        ok = false;
+                                        pos = n;
+                                    };
                                 } else {
                                     ok = false;
                                     pos = n;
@@ -1301,7 +1347,7 @@ fn findAwaitFutCallIdx(cidx: &CoroCallIndex, futLocal: Int) -> Int ~ {
     return 0 - 1;
 };
 
-fn coroEmitCtor(ls: LowSt, fnName: &String, futName: &String, specName: &String, futureProto: &String, startVariant: &String, futTy: Int, stateTy: Int, specTy: Int, hasSpec: Bool, hasPost: Bool, f: &LFn, ownedParams: &List<Int>, specParams: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>) -> LowSt ~ {
+fn coroEmitCtor(ls: LowSt, fnName: &String, futName: &String, specName: &String, specCallName: &String, startVariant: &String, futTy: Int, stateTy: Int, specTy: Int, hasSpec: Bool, hasPost: Bool, f: &LFn, ownedParams: &List<Int>, specParams: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>) -> LowSt ~ {
     ctorLocals = [LDecl { present: true, kind: LocalKind::Return, ty: futTy, hasName: false, name: String::new() }];
     ci = 1;
     while ci < size(f.locals) [{ affirm ci >= 1; }] ~ {
@@ -1385,9 +1431,8 @@ fn coroEmitCtor(ls: LowSt, fnName: &String, futName: &String, specName: &String,
     ctorStmts.push(ls.id);
     ctorEns = 0 - 1;
     if hasPost && hasSpec {
-        specFnName = asyncImplFnName(futName, futureProto, String::fromStr("spec"));
         optSomeName = findOptionSomeName(&ls);
-        ls = lsATerm(ls, &specFnName);
+        ls = lsATerm(ls, specCallName);
         sfHead = ls.id;
         ls = lsATerm(ls, String::fromStr("return"));
         retArgC = [ls.id];
@@ -1473,31 +1518,160 @@ fn coroSpecFieldNames(ls: &LowSt, specName: &String) -> List<String> ~ {
     return [];
 };
 
-fn coroEmitAwaitFutSpecAffirm(ls: LowSt, f: &LFn, callIdx: &CoroCallIndex, futureProto: &String, futName: &String, specName: &String, selfL: Int, futLocal: Int, specParams: &List<Int>, unmod: &List<Int>, refParams: &List<Int>) -> LowSt ~ {
+fn resolveCoroCalleeBase(ls: &LowSt, callee: &String) -> String ~ {
+    iIdx = ls.instances.lookupIndex(callee);
+    if iIdx >= 0 && iIdx < ls.instances.size() {
+        toks = coroTokens(ls.instances.valueRefAt(iIdx));
+        if size(&toks) >= 1 && !get(&toks, 0).text.eqStr("builtin") {
+            return clone(get(&toks, 0).text);
+        };
+    };
+    return clone(*callee);
+};
+
+fn coroDeriveCalleeSpecInst(ls: LowSt, cFutBase: &String, cSpecBase: &String, siteFutTy: Int) -> LowSt ~ {
+    if siteFutTy >= 0 && HashMap::contains(&ls.generics, cSpecBase) {
+        ft = tyOf(&ls, siteFutTy);
+        if ft.kind = TyKind::Named && ft.name = *cFutBase && size(&ft.args) > 0 {
+            ls = namedType(ls, clone(*cSpecBase), clone(ft.args));
+            ls.name = typeNameOf(&ls, ls.ty);
+            return ls;
+        };
+    };
+    ls.name = clone(*cSpecBase);
+    return ls;
+};
+
+fn coroEmitPolyInstance(
+    ls: LowSt,
+    baseFnName: &String,
+    typeParams: &List<String>,
+    sizes: &List<String>,
+    paramNames: &List<String>,
+    paramTys: &List<Int>,
+    retTy: Int,
+    borrowed: &List<Int>,
+    mutBorrowed: &List<Int>,
+    writes: &List<String>,
+    term: Int
+) -> LowSt ~ {
+    if size(typeParams) = 0 && size(sizes) = 0 {
+        ls.name = clone(*baseFnName);
+        return ls;
+    };
+    instNamesStr = String::new();
+    instCount = 0;
+    instArgsTok = intText(size(typeParams) + size(sizes));
+    for tpi in 0..size(typeParams) {
+        tpNm = &get(*typeParams, tpi);
+        ls = paramType(ls, clone(*tpNm), ParamKind::TypeParam);
+        tpTyId = ls.ty;
+        if instCount > 0 { instNamesStr = lwCat(instNamesStr, String::fromStr(", ")); };
+        instNamesStr = lwCat(instNamesStr, forNameOf(&ls, tpTyId));
+        instArgsTok = lwSp(lwSp(instArgsTok, String::fromStr("type")), tyText(&ls, tpTyId));
+        instCount = instCount + 1;
+    };
+    for si in 0..size(sizes) {
+        sp = &get(*sizes, si);
+        if instCount > 0 { instNamesStr = lwCat(instNamesStr, String::fromStr(", ")); };
+        instNamesStr = lwCat(instNamesStr, sp);
+        if isLifetimeParamName(sp) {
+            instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("lifetime lparam"), quote(sp)));
+        } else if isRegionParamName(sp) {
+            rbase = regionParamBase(sp);
+            instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("region rparam"), quote(&rbase)));
+        } else {
+            instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("size p"), quote(sp)));
+        };
+        instCount = instCount + 1;
+    };
+    instTarget = lwCat3(clone(*baseFnName), String::fromStr("["), lwCat(instNamesStr, String::fromStr("]")));
+    if !HashMap::contains(&ls.instances, &instTarget) {
+        ls.instances.insert(clone(instTarget), lwSp(quote(baseFnName), &instArgsTok));
+    };
+    if !HashSet::contains(&ls.names, &instTarget) {
+        ls = emptyValidationsPayload(ls);
+        stubReq = ls.id;
+        ls = emptyValidationsPayload(ls);
+        stubEns = ls.id;
+        stubLocals = [LDecl { present: true, kind: LocalKind::Return, ty: retTy, hasName: false, name: String::new() }];
+        let stubParams: List<Int> = [];
+        pi = 0;
+        while pi < size(paramNames) && pi < size(paramTys) [{ affirm pi >= 0; }] shrinks size(paramNames) - pi {
+            stubLocals.push(LDecl { present: true, kind: LocalKind::User, ty: get(paramTys, pi), hasName: true, name: clone(*(&get(*paramNames, pi))) });
+            stubParams.push(pi + 1);
+            pi = pi + 1;
+        };
+        stubFn = LFn {
+            name: clone(instTarget),
+            meta: defaultFnMeta(FnKind::Fn),
+            params: stubParams,
+            hasReturns: true,
+            returns: retTy,
+            locals: stubLocals,
+            sizes: [],
+            typeParams: [],
+            borrowed: clone(*borrowed),
+            mutBorrowed: clone(*mutBorrowed),
+            from: [],
+            blocks: [LBlock { present: true, stmts: [], term: unreachableTerm() }],
+            requires: stubReq,
+            ensures: stubEns,
+            term: term,
+            loops: [],
+            env: 0 - 1,
+            writes: clone(*writes),
+            mutParams: clone(*writes),
+            specFrom: []
+        };
+        ls.functions.insert(clone(instTarget), stubFn);
+        ls.fnKeys.insert(clone(instTarget));
+        ls.names.insert(clone(instTarget));
+        ls.stubs.insert(clone(instTarget));
+    };
+    ls.name = instTarget;
+    return ls;
+};
+
+fn coroEmitAwaitFutSpecAffirm(ls: LowSt, f: &LFn, callIdx: &CoroCallIndex, futureProto: &String, futName: &String, specName: &String, selfL: Int, futLocal: Int, siteFutTy: Int, specParams: &List<Int>, unmod: &List<Int>, refParams: &List<Int>) -> LowSt ~ {
     cIdx = findAwaitFutCallIdx(callIdx, futLocal);
     if cIdx < 0 || cIdx >= callIdx.callByDest.size() { ls.id = 0 - 1; return ls; };
     cinfoR = callIdx.callByDest.valueRefAt(cIdx);
-    cSpecR = asyncSpecName(&(*cinfoR).callee);
-    cFutR = asyncFutureName(&(*cinfoR).callee);
-    cSpecFnR = asyncImplFnName(&cFutR, futureProto, String::fromStr("spec"));
-    cFnIdxR = ls.functions.lookupIndex(&(*cinfoR).callee);
-    if (!HashMap::contains(&ls.types, &cSpecR) && !HashMap::contains(&ls.generics, &cSpecR)) || !HashMap::contains(&ls.functions, &cSpecFnR) || cFnIdxR < 0 {
+    calleeBaseR = resolveCoroCalleeBase(&ls, &(*cinfoR).callee);
+    cSpecBaseR = asyncSpecName(&calleeBaseR);
+    cFutBaseR = asyncFutureName(&calleeBaseR);
+    cSpecFnR = asyncImplFnName(&cFutBaseR, futureProto, String::fromStr("spec"));
+    cFnIdxR = ls.functions.lookupIndex(&calleeBaseR);
+    if cFnIdxR < 0 { cFnIdxR = ls.functions.lookupIndex(&(*cinfoR).callee); };
+    if (!HashMap::contains(&ls.types, &cSpecBaseR) && !HashMap::contains(&ls.generics, &cSpecBaseR)) || (!HashMap::contains(&ls.functions, &cSpecFnR) && !HashSet::contains(&ls.importedSpecFns, &cSpecFnR)) || cFnIdxR < 0 {
         ls.id = 0 - 1; return ls;
     };
-    cSpecFieldsR = coroSpecFieldNames(&ls, &cSpecR);
+    cFutInstR = clone(cFutBaseR);
+    if siteFutTy >= 0 {
+        ftR = tyOf(&ls, siteFutTy);
+        if ftR.kind != TyKind::Named || ftR.name != cFutBaseR {
+            ls.id = 0 - 1; return ls;
+        };
+        cFutInstR = typeNameOf(&ls, siteFutTy);
+    };
+    ls = coroDeriveCalleeSpecInst(ls, &cFutBaseR, &cSpecBaseR, siteFutTy);
+    cSpecInstR = clone(ls.name);
+    cSpecFieldsR = coroSpecFieldNames(&ls, &cSpecBaseR);
     let cParamNamesR: List<String> = [];
     let cParamInSpecR: List<Bool> = [];
     cArityOkR = false;
     {
-        cFnRefR = ls.functions.valueRefAt(cFnIdxR);
-        if size(&(*cFnRefR).params) = size(&(*cinfoR).argLocals) {
-            cArityOkR = true;
-            for piR in 0..size(&(*cFnRefR).params) {
-                if piR < size(&(*cFnRefR).params) {
-                    cpR = get(&(*cFnRefR).params, piR);
-                    cpNameR = localDisplayName(&(*cFnRefR).locals, cpR);
-                    cParamInSpecR.push(hasText(&cSpecFieldsR, &cpNameR));
-                    cParamNamesR.push(cpNameR);
+        if cFnIdxR >= 0 && cFnIdxR < ls.functions.size() {
+            cFnRefR = ls.functions.valueRefAt(cFnIdxR);
+            if size(&(*cFnRefR).params) = size(&(*cinfoR).argLocals) {
+                cArityOkR = true;
+                for piR in 0..size(&(*cFnRefR).params) {
+                    if piR < size(&(*cFnRefR).params) {
+                        cpR = get(&(*cFnRefR).params, piR);
+                        cpNameR = localDisplayName(&(*cFnRefR).locals, cpR);
+                        cParamInSpecR.push(hasText(&cSpecFieldsR, &cpNameR));
+                        cParamNamesR.push(cpNameR);
+                    };
                 };
             };
         };
@@ -1529,9 +1703,9 @@ fn coroEmitAwaitFutSpecAffirm(ls: LowSt, f: &LFn, callIdx: &CoroCallIndex, futur
     ls = coroTwoVarEnv(ls, f.env, String::fromStr("$fut"), futLocal, String::fromStr("$self"), selfL);
     fEnvId = ls.id;
     ls = lsATerm(ls, String::fromStr("$fut"));
-    ls = lsField(ls, &cFutR, String::fromStr("spec"), ls.id);
+    ls = lsField(ls, &cFutInstR, String::fromStr("spec"), ls.id);
     lhsFR = ls.id;
-    ls = lsCtorCall(ls, &cSpecR, &cFldsR, &cArgsR);
+    ls = lsCtorCall(ls, &cSpecInstR, &cFldsR, &cArgsR);
     rhsFR = ls.id;
     ls = lsRelEq(ls, lhsFR, rhsFR);
     ls = lsProofAssert(ls, ls.id);
@@ -1542,7 +1716,7 @@ fn coroEmitAwaitFutSpecAffirm(ls: LowSt, f: &LFn, callIdx: &CoroCallIndex, futur
     ls.id = fSid; return ls;
 };
 
-fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroCallIndex, futureProto: &String, futBaseName: &String, futName: &String, specName: &String, stateName: &String, pollName: &String, startVariant: &String, doneVariant: &String, futTy: Int, stateTy: Int, specTy: Int, ctxTy: Int, pollRetTy: Int, outputTy: Int, hasSpec: Bool, hasPost: Bool, f: &LFn, ownedParams: &List<Int>, specParams: &List<Int>, unmod: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>, awaits: &List<CoroAwait>, savedPerAwait: &List<List<Int>>, loopHeaders: &List<Int>, savedPerLoop: &List<List<Int>>, isBoundedFn: Bool) -> LowSt ~ {
+fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, futBaseName: &String, futName: &String, specName: &String, specCallName: &String, holdsCallName: &String, stateName: &String, pollName: &String, startVariant: &String, doneVariant: &String, futTy: Int, stateTy: Int, specTy: Int, ctxTy: Int, pollRetTy: Int, outputTy: Int, hasSpec: Bool, hasPost: Bool, f: &LFn, ownedParams: &List<Int>, specParams: &List<Int>, unmod: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>, awaits: &List<CoroAwait>, savedPerAwait: &List<List<Int>>, loopHeaders: &List<Int>, savedPerLoop: &List<List<Int>>, isBoundedFn: Bool) -> LowSt ~ {
     ls = wrapType(ls, TyKind::MutRef, stateTy);
     stateMutRefTy = ls.ty;
     ls = wrapType(ls, TyKind::MutRef, ctxTy);
@@ -1703,7 +1877,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
                 if hasSpec && ak >= 0 && ak < numAwaits {
                     caE = coroAwaitAt(awaits, ak);
                     siteE = awaitSiteAt(&ls, caE.siteIdx);
-                    ls = coroEmitAwaitFutSpecAffirm(ls, f, callIdx, futureProto, futName, specName, selfL, siteE.fut, specParams, unmod, refParams);
+                    ls = coroEmitAwaitFutSpecAffirm(ls, f, callIdx, futureProto, futName, specName, selfL, siteE.fut, siteE.futTy, specParams, unmod, refParams);
                     if ls.id >= 0 { newStmts.push(ls.id); };
                 };
                 newTerm = gotoTerm(baseAwaitB + awaitStride * ak + 2);
@@ -1800,7 +1974,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
         ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(site.fut), lwCat(String::fromStr(" use copy "), intText(tmpFut))));
         resStmts.push(ls.id);
         if hasSpec {
-            ls = coroEmitAwaitFutSpecAffirm(ls, f, callIdx, futureProto, futName, specName, selfL, site.fut, specParams, unmod, refParams);
+            ls = coroEmitAwaitFutSpecAffirm(ls, f, callIdx, futureProto, futName, specName, selfL, site.fut, site.futTy, specParams, unmod, refParams);
             if ls.id >= 0 { resStmts.push(ls.id); };
         };
         if size(refParams) > 0 {
@@ -2014,13 +2188,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
     pollReq = ls.id;
     pollEns = 0 - 1;
     chkEns = 0 - 1;
-    hIdx = if hasPost { holdsIndex.lookupIndex(specName) } else { 0 - 1 };
-    if hasPost && (hIdx < 0 || hIdx >= holdsIndex.size()) {
-        return lfail(ls, String::fromStr("Type error: async fn postcondition missing SpecPred::holds implementation"));
-    };
-    if hasPost && hIdx >= 0 && hIdx < holdsIndex.size() {
-        holdsFnName = holdsIndex.valueRefAt(hIdx);
-        specFnName = asyncImplFnName(futName, futureProto, String::fromStr("spec"));
+    if hasPost && size(&holdsCallName.bytes) > 0 && size(&specCallName.bytes) > 0 {
         optSomeName = findOptionSomeName(&ls);
         ls = lsATerm(ls, String::fromStr("self"));
         ls = lsDeref(ls, ls.id);
@@ -2045,7 +2213,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
         ls = lsDeref(ls, ls.id);
         ls = lsField(ls, futName, String::fromStr("spec"), ls.id);
         curSpecP2 = ls.id;
-        ls = lsATerm(ls, holdsFnName);
+        ls = lsATerm(ls, holdsCallName);
         hArgs1 = [curSpecP2, rdyValP1];
         ls = lsFApp(ls, ls.id, &hArgs1);
         ls = lsBoolEqTrue(ls, ls.id);
@@ -2072,14 +2240,14 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
         ls = lsValidationsBlock(ls, &pollEnsList);
         pollEns = ls.id;
 
-        ls = lsATerm(ls, &specFnName);
+        ls = lsATerm(ls, specCallName);
         sfH1 = ls.id;
         ls = lsATerm(ls, String::fromStr("self"));
         ls = lsDeref(ls, ls.id);
         sfA1 = [ls.id];
         ls = lsFApp(ls, sfH1, &sfA1);
         specCurC = ls.id;
-        ls = lsATerm(ls, &specFnName);
+        ls = lsATerm(ls, specCallName);
         sfH2 = ls.id;
         ls = lsOldTerm(ls, String::fromStr("self"));
         sfA2 = [ls.id];
@@ -2092,7 +2260,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
         ls = lsATerm(ls, String::fromStr("return"));
         ls = lsIsVariant(ls, &pollReadyName, ls.id);
         isRdyC = ls.id;
-        ls = lsATerm(ls, &specFnName);
+        ls = lsATerm(ls, specCallName);
         sfH3 = ls.id;
         ls = lsATerm(ls, String::fromStr("self"));
         ls = lsDeref(ls, ls.id);
@@ -2101,7 +2269,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
         specCurC2 = ls.id;
         ls = lsIsVariant(ls, &optSomeName, specCurC2);
         isSomeC = ls.id;
-        ls = lsATerm(ls, &specFnName);
+        ls = lsATerm(ls, specCallName);
         sfH4 = ls.id;
         ls = lsATerm(ls, String::fromStr("self"));
         ls = lsDeref(ls, ls.id);
@@ -2112,7 +2280,7 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
         ls = lsATerm(ls, String::fromStr("return"));
         ls = lsProject(ls, &pollReadyName, String::fromStr("value"), ls.id);
         rdyValC = ls.id;
-        ls = lsATerm(ls, holdsFnName);
+        ls = lsATerm(ls, holdsCallName);
         hArgsC = [someValC, rdyValC];
         ls = lsFApp(ls, ls.id, &hArgsC);
         ls = lsBoolEqTrue(ls, ls.id);
@@ -2175,69 +2343,12 @@ fn coroEmitPoll(ls: LowSt, holdsIndex: &HashMap<String, String>, callIdx: &CoroC
     chkStmts.push(ls.id);
     chkTarget = clone(*pollName);
     if isBoundedFn {
-        instNamesStr = String::new();
-        instCount = 0;
-        instArgsTok = intText(size(&f.typeParams) + size(&f.sizes));
-        for tpi in 0..size(&f.typeParams) {
-            tpNm = &get(f.typeParams, tpi);
-            ls = paramType(ls, clone(*tpNm), ParamKind::TypeParam);
-            tpTyId = ls.ty;
-            if instCount > 0 { instNamesStr = lwCat(instNamesStr, String::fromStr(", ")); };
-            instNamesStr = lwCat(instNamesStr, forNameOf(&ls, tpTyId));
-            instArgsTok = lwSp(lwSp(instArgsTok, String::fromStr("type")), tyText(&ls, tpTyId));
-            instCount = instCount + 1;
-        };
-        for si in 0..size(&f.sizes) {
-            sp = &get(f.sizes, si);
-            if instCount > 0 { instNamesStr = lwCat(instNamesStr, String::fromStr(", ")); };
-            instNamesStr = lwCat(instNamesStr, sp);
-            if isLifetimeParamName(sp) {
-                instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("lifetime lparam"), quote(sp)));
-            } else if isRegionParamName(sp) {
-                rbase = regionParamBase(sp);
-                instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("region rparam"), quote(&rbase)));
-            } else {
-                instArgsTok = lwSp(instArgsTok, lwSp(String::fromStr("size p"), quote(sp)));
-            };
-            instCount = instCount + 1;
-        };
-        chkTarget = lwCat3(clone(*pollName), String::fromStr("["), lwCat(instNamesStr, String::fromStr("]")));
-        ls.instances.insert(clone(chkTarget), lwSp(quote(pollName), &instArgsTok));
-        ls = emptyValidationsPayload(ls);
-        stubReq = ls.id;
-        ls = emptyValidationsPayload(ls);
-        stubEns = ls.id;
-        stubLocals = [
-            LDecl { present: true, kind: LocalKind::Return, ty: pollRetTy, hasName: false, name: String::new() },
-            LDecl { present: true, kind: LocalKind::User, ty: futTy, hasName: true, name: String::fromStr("self") },
-            LDecl { present: true, kind: LocalKind::User, ty: ctxTy, hasName: true, name: String::fromStr("cx") }
-        ];
-        stubFn = LFn {
-            name: clone(chkTarget),
-            meta: defaultFnMeta(FnKind::Fn),
-            params: [1, 2],
-            hasReturns: true,
-            returns: pollRetTy,
-            locals: stubLocals,
-            sizes: [],
-            typeParams: [],
-            borrowed: [1, 2],
-            mutBorrowed: [1, 2],
-            from: [],
-            blocks: [LBlock { present: true, stmts: [], term: unreachableTerm() }],
-            requires: stubReq,
-            ensures: stubEns,
-            term: pollTerm,
-            loops: [],
-            env: 0 - 1,
-            writes: [String::fromStr("self"), String::fromStr("cx")],
-            mutParams: [String::fromStr("self"), String::fromStr("cx")],
-            specFrom: []
-        };
-        ls.functions.insert(clone(chkTarget), stubFn);
-        ls.fnKeys.insert(clone(chkTarget));
-        ls.names.insert(clone(chkTarget));
-        ls.stubs.insert(clone(chkTarget));
+        chkPNames = [String::fromStr("self"), String::fromStr("cx")];
+        chkPTys = [futTy, ctxTy];
+        chkBor = [1, 2];
+        chkWrites = [String::fromStr("self"), String::fromStr("cx")];
+        ls = coroEmitPolyInstance(ls, pollName, &f.typeParams, &f.sizes, &chkPNames, &chkPTys, pollRetTy, &chkBor, &chkBor, &chkWrites, pollTerm);
+        chkTarget = clone(ls.name);
     };
     chkCallTxt = lwSp(lwSp(String::fromStr("const fn"), quote(&chkTarget)), String::fromStr("2 copy 3 copy 4 0"));
     ls = emptyValidationsPayload(ls);
@@ -2353,12 +2464,7 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
     };
     isBoundedFn = HashMap::contains(&ls.bounded, &fnName) || isPoly;
 
-    if isPoly || isBoundedFn {
-        if hasRawPost {
-            return lfail(ls, String::fromStr("Type error: postconditions on generic async fn are not yet supported"));
-        };
-        hasPost = false;
-    } else if hasRawPost && !hasSpec {
+    if hasRawPost && !hasSpec {
         return lfail(ls, String::fromStr("Type error: async fn postcondition missing spec type"));
     };
 
@@ -2682,25 +2788,41 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
             cCallIdx = findAwaitFutCallIdx(&callIdx, site.fut);
             if cCallIdx >= 0 && cCallIdx < callIdx.callByDest.size() {
                 cinfo = callIdx.callByDest.valueRefAt(cCallIdx);
-                calleeSpecName = asyncSpecName(&(*cinfo).callee);
-                calleeFutName = asyncFutureName(&(*cinfo).callee);
-                calleeSpecFn = asyncImplFnName(&calleeFutName, futureProto, String::fromStr("spec"));
-                cFnIdx2 = ls.functions.lookupIndex(&(*cinfo).callee);
-                if (HashMap::contains(&ls.types, &calleeSpecName) || HashMap::contains(&ls.generics, &calleeSpecName)) && HashMap::contains(&ls.functions, &calleeSpecFn) && cFnIdx2 >= 0 {
-                    cSpecFields2 = coroSpecFieldNames(&ls, &calleeSpecName);
+                calleeBase2 = resolveCoroCalleeBase(&ls, &(*cinfo).callee);
+                calleeSpecBase = asyncSpecName(&calleeBase2);
+                calleeFutBase = asyncFutureName(&calleeBase2);
+                calleeSpecFn = asyncImplFnName(&calleeFutBase, futureProto, String::fromStr("spec"));
+                cFnIdx2 = ls.functions.lookupIndex(&calleeBase2);
+                if cFnIdx2 < 0 { cFnIdx2 = ls.functions.lookupIndex(&(*cinfo).callee); };
+                cFutTyOk2 = true;
+                calleeFutInst = clone(calleeFutBase);
+                if site.futTy >= 0 {
+                    ft2 = tyOf(&ls, site.futTy);
+                    if ft2.kind != TyKind::Named || ft2.name != calleeFutBase {
+                        cFutTyOk2 = false;
+                    } else {
+                        calleeFutInst = typeNameOf(&ls, site.futTy);
+                    };
+                };
+                if cFutTyOk2 && (HashMap::contains(&ls.types, &calleeSpecBase) || HashMap::contains(&ls.generics, &calleeSpecBase)) && (HashMap::contains(&ls.functions, &calleeSpecFn) || HashSet::contains(&ls.importedSpecFns, &calleeSpecFn)) && cFnIdx2 >= 0 {
+                    ls = coroDeriveCalleeSpecInst(ls, &calleeFutBase, &calleeSpecBase, site.futTy);
+                    calleeSpecInst = clone(ls.name);
+                    cSpecFields2 = coroSpecFieldNames(&ls, &calleeSpecBase);
                     let cParamNames2: List<String> = [];
                     let cParamInSpec2: List<Bool> = [];
                     cArityOk2 = false;
                     {
-                        calleeFnRef = ls.functions.valueRefAt(cFnIdx2);
-                        if size(&(*calleeFnRef).params) = size(&(*cinfo).argLocals) {
-                            cArityOk2 = true;
-                            for pi2 in 0..size(&(*calleeFnRef).params) {
-                                if pi2 < size(&(*calleeFnRef).params) {
-                                    cp2 = get(&(*calleeFnRef).params, pi2);
-                                    cpName2 = localDisplayName(&(*calleeFnRef).locals, cp2);
-                                    cParamInSpec2.push(hasText(&cSpecFields2, &cpName2));
-                                    cParamNames2.push(cpName2);
+                        if cFnIdx2 >= 0 && cFnIdx2 < ls.functions.size() {
+                            calleeFnRef = ls.functions.valueRefAt(cFnIdx2);
+                            if size(&(*calleeFnRef).params) = size(&(*cinfo).argLocals) {
+                                cArityOk2 = true;
+                                for pi2 in 0..size(&(*calleeFnRef).params) {
+                                    if pi2 < size(&(*calleeFnRef).params) {
+                                        cp2 = get(&(*calleeFnRef).params, pi2);
+                                        cpName2 = localDisplayName(&(*calleeFnRef).locals, cp2);
+                                        cParamInSpec2.push(hasText(&cSpecFields2, &cpName2));
+                                        cParamNames2.push(cpName2);
+                                    };
                                 };
                             };
                         };
@@ -2733,9 +2855,9 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
                             isAv = ls.id;
                             ls = lsATerm(ls, String::fromStr("state"));
                             ls = lsProject(ls, &avName, String::fromStr("fut"), ls.id);
-                            ls = lsField(ls, &calleeFutName, String::fromStr("spec"), ls.id);
+                            ls = lsField(ls, &calleeFutInst, String::fromStr("spec"), ls.id);
                             lhsCS = ls.id;
-                            ls = lsCtorCall(ls, &calleeSpecName, &cFieldNames, &cArgProofs);
+                            ls = lsCtorCall(ls, &calleeSpecInst, &cFieldNames, &cArgProofs);
                             rhsCS = ls.id;
                             ls = lsRelEq(ls, lhsCS, rhsCS);
                             ls = lsImplies(ls, isAv, ls.id);
@@ -2775,8 +2897,41 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
         };
     };
 
-    ls = coroEmitCtor(ls, &fnName, &futInstName, &specInstName, futureProto, &startInstVariant, futTy, stateTy, specTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &refParams, &refFieldTys);
-    ls = coroEmitPoll(ls, holdsIndex, &callIdx, futureProto, &futName, &futInstName, &specInstName, &stateInstName, &pollName, &startInstVariant, &doneInstVariant, futTy, stateTy, specTy, ctxTy, pollRetTy, outputTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &unmod, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop, isBoundedFn);
+    specCallName = String::new();
+    holdsCallName = String::new();
+    if hasPost && hasSpec {
+        hIdx = holdsIndex.lookupIndex(&specName);
+        if hIdx < 0 || hIdx >= holdsIndex.size() {
+            return lfail(ls, String::fromStr("Type error: async fn postcondition missing SpecPred::holds implementation"));
+        };
+        holdsBaseFnName = clone(*holdsIndex.valueRefAt(hIdx));
+        specBaseFnName = asyncImplFnName(&futName, futureProto, String::fromStr("spec"));
+        if isBoundedFn {
+            optStdBase = String::fromStr("std$core$types$Option");
+            optBase = if HashMap::contains(&ls.generics, &optStdBase) || HashMap::contains(&ls.types, &optStdBase) { optStdBase } else { String::fromStr("Option") };
+            ls = namedType(ls, optBase, [specTy]);
+            optSpecTy = ls.ty;
+            ls = simpleType(ls, TyKind::Bool);
+            boolTyS = ls.ty;
+            specPNames = [String::fromStr("self")];
+            specPTys = [futTy];
+            specBor = [1];
+            let noMutBor: List<Int> = [];
+            let noWritesS: List<String> = [];
+            ls = coroEmitPolyInstance(ls, &specBaseFnName, &f.typeParams, &f.sizes, &specPNames, &specPTys, optSpecTy, &specBor, &noMutBor, &noWritesS, 0 - 1);
+            specCallName = clone(ls.name);
+            holdsPNames = [String::fromStr("self"), String::fromStr("$out")];
+            holdsPTys = [specTy, outputTy];
+            ls = coroEmitPolyInstance(ls, &holdsBaseFnName, &f.typeParams, &f.sizes, &holdsPNames, &holdsPTys, boolTyS, &specBor, &noMutBor, &noWritesS, 0 - 1);
+            holdsCallName = clone(ls.name);
+        } else {
+            specCallName = specBaseFnName;
+            holdsCallName = holdsBaseFnName;
+        };
+    };
+
+    ls = coroEmitCtor(ls, &fnName, &futInstName, &specInstName, &specCallName, &startInstVariant, futTy, stateTy, specTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &refParams, &refFieldTys);
+    ls = coroEmitPoll(ls, &callIdx, futureProto, &futName, &futInstName, &specInstName, &specCallName, &holdsCallName, &stateInstName, &pollName, &startInstVariant, &doneInstVariant, futTy, stateTy, specTy, ctxTy, pollRetTy, outputTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &unmod, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop, isBoundedFn);
     if isBoundedFn {
         bIdx = ls.bounded.lookupIndex(&fnName);
         bSizes = if bIdx >= 0 { clone((*ls.bounded.valueRefAt(bIdx)).sizes) } else { [] };
