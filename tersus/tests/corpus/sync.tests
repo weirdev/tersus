@@ -66,7 +66,7 @@ KIND run-eq
 EXPECT 7
 100100
 
-SOURCE 2924
+SOURCE 2912
 import std::sync::park { WaitBackend };
 import std::sync::channel { Oneshot, OneshotTx, OneshotTryRecv, Channel, RecvResult, TryRecvResult, SendResult, TrySendResult };
 fn testOneshot(bk: WaitBackend) -> Int ~ {
@@ -82,7 +82,7 @@ fn testOneshot(bk: WaitBackend) -> Int ~ {
     dc0 = tx0.close();
     if !(os2.recv() is RecvResult::Closed) { return 9; };
     (osS, txS) = Oneshot::withBackend(bk);
-    (osS, sr) = txS.send(osS, [10, 20, 30]);
+    sr = txS.send([10, 20, 30]);
     if !(sr is SendResult::Sent) { return 4; };
     if !osS.isReady() { return 5; };
     rr1 = osS.recv();
@@ -848,5 +848,118 @@ h = Thread::spawn(move fn(self) -> Int ~ {
     });
 });
 return h.join();
+
+END
+CASE std::sync::channel / cross-thread non-Copy Oneshot<String> send/recv and dropped-receiver Closed return
+KIND run-eq
+EXPECT 4
+100
+
+SOURCE 1747
+import std::sync::channel { Oneshot, OneshotTx, RecvResult, SendResult };
+import std::thread { Thread };
+
+fn dropReceiver(rx: Oneshot<String>) -> Int { return 0; };
+
+// 1. Cross-thread independent OneshotTx<String>::send while child thread blocks in rx.recv()
+let pair: (Oneshot<String>, OneshotTx<String>) = Oneshot::new();
+(rx, tx) = pair;
+t = Thread::spawn(move fn(self) -> Int ~ {
+    got = rx.recv();
+    if !(got is RecvResult::Value) { return 0 - 1; };
+    s = (got as RecvResult::Value).value;
+    if !s.eqStr("cross-thread-oneshot") { return 0 - 2; };
+    return size(&s.bytes);
+});
+sr = tx.send(String::fromStr("cross-thread-oneshot"));
+nRecv = t.join();
+if !(sr is SendResult::Sent) || nRecv != 20 { return 1; };
+
+// 2. Cross-thread tx.close() wakes blocked rx.recv() with RecvResult::Closed
+let pairC: (Oneshot<String>, OneshotTx<String>) = Oneshot::new();
+(rxC, txC) = pairC;
+tC = Thread::spawn(move fn(self) -> Int ~ {
+    got = rxC.recv();
+    return if got is RecvResult::Closed { 1 } else { 0 };
+});
+dc = txC.close();
+if tC.join() != 1 || dc < 0 { return 2; };
+
+// 3. Receiver dropped before tx.send() returns SendResult::Closed with value intact (zero leaks)
+let pair2: (Oneshot<String>, OneshotTx<String>) = Oneshot::new();
+(rx2, tx2) = pair2;
+dd = dropReceiver(rx2);
+sr2 = tx2.send(String::fromStr("returned-on-close"));
+if !(sr2 is SendResult::Closed) { return 3; };
+if !(sr2 as SendResult::Closed).value.eqStr("returned-on-close") { return 4; };
+
+// 4. Sender sends before receiver drops without calling recv (Oneshot::drop frees value cleanly)
+let pair3: (Oneshot<List<Int>>, OneshotTx<List<Int>>) = Oneshot::new();
+(rx3, tx3) = pair3;
+sr3 = tx3.send([1, 2, 3, 4]);
+if !(sr3 is SendResult::Sent) { return 5; };
+
+return 100;
+
+END
+CASE std::sync::channel / @notSend rejects Oneshot<Rc<Int>> across Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 373
+import std::rc { Rc };
+import std::sync::channel { Oneshot, OneshotTx, RecvResult };
+import std::thread { Thread };
+
+let pair: (Oneshot<Rc<Int>>, OneshotTx<Rc<Int>>) = Oneshot::new();
+(rx, tx) = pair;
+t = Thread::spawn(move fn(self) -> Int ~ {
+    r = rx.recv();
+    return if r is RecvResult::Value { 1 } else { 0 };
+});
+d = tx.send(Rc::new(7));
+dj = t.join();
+return dj;
+
+END
+CASE std::sync::channel / MpmcChannel<Cell<Int>> transfers !Sync value across threads
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 412
+import std::cell { Cell };
+import std::sync::channel { MpmcChannel, RecvResult };
+import std::thread { Thread };
+
+let ch: MpmcChannel<Cell<Int>> = MpmcChannel::bounded(2);
+tx = ch.share();
+t = Thread::spawn(move fn() -> Int ~ {
+    d = tx.send(Cell::new(42));
+    return 0;
+});
+got = ch.recv();
+dj = t.join();
+if !(got is RecvResult::Value) { return 0 - 1; };
+return (got as RecvResult::Value).value.get() + dj;
+
+END
+CASE std::sync::channel / @notSend rejects MpmcChannel<Rc<Int>> across Thread::spawn
+KIND check-fail
+EXPECT 8
+@notSend
+SOURCE 283
+import std::rc { Rc };
+import std::sync::channel { MpmcChannel };
+import std::thread { Thread };
+
+let ch: MpmcChannel<Rc<Int>> = MpmcChannel::bounded(2);
+tx = ch.share();
+t = Thread::spawn(move fn() -> Int ~ {
+    d = tx.send(Rc::new(7));
+    return 0;
+});
+dj = t.join();
+return dj;
 
 END

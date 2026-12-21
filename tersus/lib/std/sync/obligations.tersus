@@ -1,11 +1,9 @@
 // Phase 4 (CONCURRENCY_PROOFS.md): Linear ghost obligations for channels and condition
 // variables (blocking liveness & deadlock freedom via Chalice / Leino-Muller wait-order).
-import std::core::types { whole };
-import std::core::ownership { Clone, Copy, Drop };
+import std::core::ownership { Clone };
 import std::atomic::atomic { AtomicU32, Ordering };
-import std::sys::mem { memCopy };
 import std::sync::park { WaitBackend, defaultBackend, waitWordWith, wakeAllWith };
-import std::sync::locks { CondVar };
+import std::sync::locks { CondVar, RwCore, OnceValue, onceReadTrap, onceReadCloned };
 import std::sync::ordered { Held, LevelTag, OrderedMutex, OrderedMutexGuard };
 
 // ---- Wait-order obligation debt tracker (zero runtime cost) ----
@@ -75,105 +73,127 @@ ghost linear struct MustSend<T> {
     pub level: Int,
 };
 
-// State: 0 = EMPTY, 1 = READY, 2 = WAITING
+// State: 0 = EMPTY, 1 = WAITING, 2 = WRITING, 3 = WAITING_WRITING, 4 = READY.
+// Backed by private `RwCore<OnceValue<T>>` + `AtomicU32` futex with `@sharesInner` (zero
+// assumptions, no dummy placeholder, works for any non-Copy `T`, and terminating `send`).
 @sharesInner
 struct OblOneshot<T> {
     state: AtomicU32,
-    pub data: Addr<T>,
+    core: RwCore<OnceValue<T>>,
+    pub chId: Int,
     pub level: Int,
     backend: WaitBackend,
-    ghost blk: Block<T>,
 } invariant [{
-    affirm base(blk) = data;
-    affirm whole(blk);
-    affirm cap(blk) = 1;
-    affirm count(blk) = 1;
-    affirm filled(blk, 0) = true;
+    affirm chId = Addr::toInt(state.addr);
     affirm level > 0;
 }];
-
-impl<T> Drop for OblOneshot<T> {
-    fn drop(self: Self) -> Int {
-        return Addr::free(self.data, Addr::dropValue(self.data, 0, self.blk));
-    };
-};
 
 impl<T> OblOneshot<T> {
     // Create an obligation-tracked oneshot channel at wait level `level > 0`, returning
     // both the shared channel handle and the linear ghost `MustSend<T>` obligation.
-    fn new(placeholder: T, level: Int) -> (Self, ghost MustSend<T>)
+    fn withBackend(level: Int, backend: WaitBackend) -> (Self, ghost MustSend<T>)
         [{ affirm level > 0; }]
         [{
             affirm return.0.level = level;
-            affirm return.1.chId = Addr::toInt(return.0.data);
+            affirm return.1.chId = return.0.chId;
             affirm return.1.level = level;
         }]
     {
-        (p, ghost b) = Addr::alloc(1);
-        ghost b = Addr::write(p, 0, placeholder, b);
+        st = AtomicU32::new(0);
+        cid = Addr::toInt(st.addr);
         ch = Self {
-            state: AtomicU32::new(0),
-            data: p,
-            level: level,
-            backend: defaultBackend(),
-            blk: b,
-        };
-        ghost obl = MustSend<T> { chId: Addr::toInt(p), level: level };
-        return (ch, ghost obl);
-    };
-
-    fn withBackend(placeholder: T, level: Int, backend: WaitBackend) -> (Self, ghost MustSend<T>)
-        [{ affirm level > 0; }]
-        [{
-            affirm return.0.level = level;
-            affirm return.1.chId = Addr::toInt(return.0.data);
-            affirm return.1.level = level;
-        }]
-    {
-        (p, ghost b) = Addr::alloc(1);
-        ghost b = Addr::write(p, 0, placeholder, b);
-        ch = Self {
-            state: AtomicU32::new(0),
-            data: p,
+            state: st,
+            core: RwCore::new(OnceValue::Empty),
+            chId: cid,
             level: level,
             backend: backend,
-            blk: b,
         };
-        ghost obl = MustSend<T> { chId: Addr::toInt(p), level: level };
+        ghost obl = MustSend<T> { chId: cid, level: level };
         return (ch, ghost obl);
     };
 
-    fn id(self: &Self) -> Int [{ }] [{ affirm return = Addr::toInt(self.data); }] {
-        return Addr::toInt(self.data);
+    fn new(level: Int) -> (Self, ghost MustSend<T>)
+        [{ affirm level > 0; }]
+        [{
+            affirm return.0.level = level;
+            affirm return.1.chId = return.0.chId;
+            affirm return.1.level = level;
+        }]
+    {
+        return Self::withBackend(level, defaultBackend());
     };
-};
 
-impl<T: Copy> OblOneshot<T> {
-    // Send `val` and discharge the linear `MustSend<T>` obligation (terminating: no `~`).
+    fn id(self: &Self) -> Int [{ }] [{ affirm return = self.chId; }] {
+        return self.chId;
+    };
+
+    // Send `val` (any non-Copy T) and discharge the linear `MustSend<T>` obligation (terminating: no `~`).
     fn send(self: &Self, val: T, ghost obl: MustSend<T>) -> Int
-        [{ affirm obl.chId = Addr::toInt(self.data); affirm obl.level = self.level; }]
+        [{ affirm obl.chId = self.chId; affirm obl.level = self.level; }]
         [{ }]
     {
         MustSend { chId: ignoredId, level: ignoredLvl } = obl;
-        (tmp, ghost tb) = Addr::alloc(1);
-        ghost tb = Addr::write(tmp, 0, val, tb);
-        elemBytes = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
-        if elemBytes > 0 {
-            d0 = memCopy(Addr::toInt(self.data), Addr::toInt(tmp), elemBytes);
+        claimed = false;
+        c0 = self.state.compareExchange(0, 2, Ordering::Acquire, Ordering::Acquire);
+        if c0.ok {
+            claimed = true;
+        } else if c0.value = 1 {
+            c1 = self.state.compareExchange(1, 3, Ordering::Acquire, Ordering::Acquire);
+            if c1.ok { claimed = true; };
         };
-        ghost tb = Addr::dropValue(tmp, 0, tb);
-        d1 = Addr::free(tmp, tb);
-        prev = self.state.swap(1, Ordering::Release);
-        if prev = 2 {
-            d2 = wakeAllWith(self.backend, self.state.rawAddr());
-            return d1 + d2;
+        if !claimed { return 0; };
+        ghost db = self.core.acquireWriteBlk();
+        (oldOv, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        dr = self.core.writeAndReleaseWrite(OnceValue::Value { value: val }, ghost eb);
+        prev = self.state.swap(4, Ordering::Release);
+        if prev = 3 {
+            return wakeAllWith(self.backend, self.state.rawAddr());
         };
-        return d1;
+        return 0;
+    };
+
+    fn waitReady(self: &Self) -> Int [{ }] [{ }] ~ {
+        s = self.state.load(Ordering::Acquire);
+        while s != 4 [{ }] ~ {
+            if s = 0 {
+                m = self.state.compareExchange(0, 1, Ordering::Acquire, Ordering::Acquire);
+                s = if m.ok { 1 } else { m.value };
+            } else if s = 2 {
+                m = self.state.compareExchange(2, 3, Ordering::Acquire, Ordering::Acquire);
+                s = if m.ok { 3 } else { m.value };
+            };
+            if s = 1 || s = 3 {
+                d = waitWordWith(self.backend, self.state.rawAddr(), s);
+                s = self.state.load(Ordering::Acquire);
+            };
+        };
+        return 0;
+    };
+
+    // Wait for the value in strict wait-order and borrow `&T` (no `T: Clone` required):
+    //   1. `self.level > held.maxLevel` (cannot block while holding a lock at >= self.level)
+    //   2. `debt.pending > 0 => self.level < debt.minLevel` (cannot self-deadlock or form a wait cycle)
+    fn withRecv<R, F: Fn(self, &T) -> R>(self: &Self, ghost held: Held, ghost debt: OblDebt, f: F) -> (R, ghost Held, ghost OblDebt)
+        [{
+            affirm held.maxLevel >= 0;
+            affirm debt.pending >= 0;
+            affirm self.level > held.maxLevel;
+            affirm debt.pending > 0 => self.level < debt.minLevel;
+        }]
+        [{
+            affirm return.1.maxLevel = held.maxLevel;
+            affirm return.2.pending = debt.pending;
+            affirm return.2.minLevel = debt.minLevel;
+        }] ~
+    {
+        dw = self.waitReady();
+        res = onceReadTrap(&self.core, f);
+        return (res, ghost held, ghost debt);
     };
 };
 
 impl<T: Clone> OblOneshot<T> {
-    // Wait for the value in strict wait-order:
+    // Wait for the value in strict wait-order and return a clone:
     //   1. `self.level > held.maxLevel` (cannot block while holding a lock at >= self.level)
     //   2. `debt.pending > 0 => self.level < debt.minLevel` (cannot self-deadlock or form a wait cycle)
     fn recv(self: &Self, ghost held: Held, ghost debt: OblDebt) -> (T, ghost Held, ghost OblDebt)
@@ -189,19 +209,13 @@ impl<T: Clone> OblOneshot<T> {
             affirm return.2.minLevel = debt.minLevel;
         }] ~
     {
-        s = self.state.load(Ordering::Acquire);
-        while s = 0 || s = 2 [{ }] ~ {
-            if s = 0 {
-                m = self.state.compareExchange(0, 2, Ordering::Relaxed, Ordering::Acquire);
-                s = if m.ok { 2 } else { m.value };
-            };
-            if s = 2 {
-                d = waitWordWith(self.backend, self.state.rawAddr(), 2);
-                s = self.state.load(Ordering::Acquire);
-            };
+        dw = self.waitReady();
+        ov = onceReadCloned(&self.core);
+        match ov {
+            OnceValue::Value { value: v } => { return (v, ghost held, ghost debt); },
+            OnceValue::Empty => { return intrinsic::trap(102); },
         };
-        val = clone(Addr::get(self.data, 0, self.blk));
-        return (val, ghost held, ghost debt);
+        return intrinsic::trap(102);
     };
 };
 

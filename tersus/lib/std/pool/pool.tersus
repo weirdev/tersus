@@ -2,15 +2,17 @@
 // FixedThreadPool, InlinePool, SpawnPerTaskPool, and lazy DefaultIoPool / ioThreadPool().
 // Zero Block::assumeRaw, zero Block::retire, zero leaks under --freestanding-checked.
 import std::core::types { List, Option, Result, whole };
+import std::core::storage { listPopValue };
 import std::core::ownership { Clone, Copy, Drop, NoRef };
 import std::eq { Eq };
-import std::atomic::atomic { Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub, cmpxchg64Raw };
+import std::arc { Arc };
+import std::atomic::atomic { AtomicU32, Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub, cmpxchg64Raw };
 import std::sys::mem { rtWordAddr, slotIoPoolState, rtThreadBackend };
-import std::sys::alloc { rtFreePtr };
 import std::sys::linux { pageAlloc, pageFree, sysGettid, sysFutexWait, sysFutexWakeAll };
 import std::sync::park { defaultBackend, waitWordWith, wakeAllWith };
+import std::sync::locks { Mutex };
 import std::sync::thread { ThreadBackend, defaultThreadBackend };
-import std::sync::channel { MpmcChannel, RingSlot, SendResult, TrySendResult, RecvResult };
+import std::sync::channel { MpmcChannel, MpmcRing, SendResult, TrySendResult, RecvResult };
 import std::thread { JoinHandle };
 
 // ---------------- PoolError & ThreadPool trait ----------------
@@ -317,16 +319,17 @@ impl ThreadPool for InlinePool {
 
 // ---------------- Worker metadata helpers (FixedThreadPool & DefaultIoPool) ----------------
 //
-// Pool metadata page (`meta`, 4096 bytes) — also read by std::sys::runtime::rtShutdownDefaultIoPool:
+// Pool metadata page (`meta`, 4096 bytes) — also read by std::sys::exit::rtShutdownDefaultIoPool:
 //   +64  : nWorkers (i64, <= 48)
 //   +72  : backendMode (i64: 0 = LinuxClone, 1 = PosixPthread, 2 = InlineSequential)
 //   +80  : activeWorkers (i64 atomic)
-//   +88  : queueCtrlAddr (i64, MpmcChannel's ctrl page)
-//   +96  : queueCap (i64, <= 64 for DefaultIoPool)
+//   +88  : queueCtrlAddr (i64, MpmcChannel's pooled ctrl block address)
+//   +96  : queueCap (i64, 64 for DefaultIoPool)
+//   +104 : queueRingWordAddr (i64, MpmcRing atomic_invariant shared word address)
+//   +112 : queueRingPtrAddr (i64, MpmcRing Option<T> buffer address)
 //   +128..+511 : workerHandles[0..47] (i64 OS thread handles for rtShutdownDefaultIoPool)
 //   +512..+895 : workerTids[0..47] (i64 Linux TIDs for worker reentrancy & self-shutdown guards)
 //   +904..+1287: workerSlotPtrs[0..47] (i64 spawnTask result slot pointers freed by rtShutdownDefaultIoPool)
-//   +1536..    : DefaultIoPool slot descriptors [wordAddr (i64), pAddr (i64)] * queueCap
 
 fn isPoolWorker(meta: Int) -> Bool [{ }] [{ }] {
     if meta = 0 { return false; };
@@ -366,10 +369,10 @@ fn spawnPoolWorker(wq: MpmcChannel<ClosureOnce<fn() -> Int>>, meta: Int, idx: In
     return JoinHandle::spawn(move fn(self) -> Int ~ => poolWorkerLoop(wq, meta, idx));
 };
 
-fn spawnOneShotTask(task: ClosureOnce<fn() -> Int>, donePage: Int) -> JoinHandle [{ }] [{ }] ~ {
+fn spawnOneShotTask(task: ClosureOnce<fn() -> Int>, done: Arc<AtomicU32>) -> JoinHandle [{ }] [{ }] ~ {
     return JoinHandle::spawn(move fn(self) -> Int ~ {
         d = task();
-        dDone = store64Ord(donePage, 1, Ordering::Release);
+        dDone = (*done).store(1, Ordering::Release);
         return 0;
     });
 };
@@ -460,176 +463,72 @@ impl ThreadPool for FixedThreadPool {
     };
 };
 
-// ---------------- SpawnPerTaskPool (100% zero-assumption via JoinHandle::intoRawParts + eager reaping) ----------------
-//
-// Control page (`ctrl`, 4096 bytes):
-//   +0 : spinlock (u32)
-//   +8 : closed (i64)
-//   +16: backendMode (i64)
-//   +24: count (i64, <= 128 active entries)
-//   +64 + i*24: [osHandle (i64), slotPtr (i64), donePage (i64)]
+// ---------------- SpawnPerTaskPool (Mutex<SpawnPoolState> + pooled Arc<AtomicU32>, zero pageAlloc) ----------------
 
-fn reapFinishedSpawnTasks(ctrl: Int) -> Int [{ }] [{ }] ~ {
-    bkMode = load64Ord(ctrl + 16, Ordering::Relaxed);
-    let toJoin: List<Int> = [];
-    let toFreeSlots: List<Int> = [];
-    let toFreeDone: List<Int> = [];
-    dL = slotSpinLock(ctrl);
-    cnt = load64Ord(ctrl + 24, Ordering::Relaxed);
-    if cnt < 0 { cnt = 0; };
-    if cnt > 128 { cnt = 128; };
-    keep = 0;
-    i = 0;
-    while i < cnt [{ affirm i >= 0; affirm i <= cnt; affirm keep >= 0; affirm keep <= i; }] shrinks cnt - i {
-        slotAddr = ctrl + 64 + i * 24;
-        h = load64Ord(slotAddr, Ordering::Relaxed);
-        sPtr = load64Ord(slotAddr + 8, Ordering::Relaxed);
-        donePtr = load64Ord(slotAddr + 16, Ordering::Relaxed);
-        if donePtr != 0 && load64Ord(donePtr, Ordering::Acquire) != 0 {
-            toJoin.push(h);
-            toFreeSlots.push(sPtr);
-            toFreeDone.push(donePtr);
-        } else {
-            if keep != i {
-                dst = ctrl + 64 + keep * 24;
-                d1 = store64Ord(dst, h, Ordering::Relaxed);
-                d2 = store64Ord(dst + 8, sPtr, Ordering::Relaxed);
-                d3 = store64Ord(dst + 16, donePtr, Ordering::Relaxed);
-            };
-            keep = keep + 1;
-        };
-        i = i + 1;
-    };
-    dC = store64Ord(ctrl + 24, keep, Ordering::Release);
-    dU = slotSpinUnlock(ctrl);
-    j = 0;
-    nj = size(&toJoin);
-    while j < nj [{ affirm j >= 0; affirm j <= nj; affirm nj = size(toJoin); }] shrinks nj - j {
-        h = get(&toJoin, j);
-        if h != 0 { dj = intrinsic::threadJoin(h, bkMode); };
-        if j < size(&toFreeSlots) {
-            sp = get(&toFreeSlots, j);
-            if sp != 0 { df = rtFreePtr(sp); };
-        };
-        if j < size(&toFreeDone) {
-            dp = get(&toFreeDone, j);
-            if dp != 0 { dfd = pageFree(dp, 4096); };
-        };
-        j = j + 1;
-    };
-    return 0;
+struct SpawnEntry {
+    handle: JoinHandle,
+    done: Arc<AtomicU32>,
 };
 
-fn joinAllSpawnTasks(ctrl: Int) -> Int [{ }] [{ }] ~ {
-    bkMode = load64Ord(ctrl + 16, Ordering::Relaxed);
-    let toJoin: List<Int> = [];
-    let toFreeSlots: List<Int> = [];
-    let toFreeDone: List<Int> = [];
-    dL = slotSpinLock(ctrl);
-    dCl = store64Ord(ctrl + 8, 1, Ordering::Release);
-    cnt = load64Ord(ctrl + 24, Ordering::Relaxed);
-    if cnt < 0 { cnt = 0; };
-    if cnt > 128 { cnt = 128; };
-    i = 0;
-    while i < cnt [{ affirm i >= 0; affirm i <= cnt; }] shrinks cnt - i {
-        slotAddr = ctrl + 64 + i * 24;
-        h = load64Ord(slotAddr, Ordering::Relaxed);
-        sPtr = load64Ord(slotAddr + 8, Ordering::Relaxed);
-        donePtr = load64Ord(slotAddr + 16, Ordering::Relaxed);
-        toJoin.push(h);
-        toFreeSlots.push(sPtr);
-        toFreeDone.push(donePtr);
-        i = i + 1;
-    };
-    dC = store64Ord(ctrl + 24, 0, Ordering::Release);
-    dU = slotSpinUnlock(ctrl);
-    j = 0;
-    nj = size(&toJoin);
-    while j < nj [{ affirm j >= 0; affirm j <= nj; affirm nj = size(toJoin); }] shrinks nj - j {
-        h = get(&toJoin, j);
-        if h != 0 { dj = intrinsic::threadJoin(h, bkMode); };
-        if j < size(&toFreeSlots) {
-            sp = get(&toFreeSlots, j);
-            if sp != 0 { df = rtFreePtr(sp); };
-        };
-        if j < size(&toFreeDone) {
-            dp = get(&toFreeDone, j);
-            if dp != 0 { dfd = pageFree(dp, 4096); };
-        };
-        j = j + 1;
-    };
-    return 0;
+struct SpawnPoolState {
+    active: List<SpawnEntry>,
 };
 
 struct SpawnPerTaskPool {
-    ctrl: Int,
-};
-
-impl Drop for SpawnPerTaskPool {
-    fn drop(self: Self) -> Int ~ {
-        if self.ctrl != 0 {
-            dJ = joinAllSpawnTasks(self.ctrl);
-            dP = pageFree(self.ctrl, 4096);
-        };
-        return 0;
-    };
+    state: Mutex<SpawnPoolState>,
 };
 
 impl SpawnPerTaskPool {
     fn new() -> Self [{ }] [{ }] {
-        ctrl = pageAlloc(4096);
-        d0 = store32Ord(ctrl, 0, Ordering::Relaxed);
-        d1 = store64Ord(ctrl + 8, 0, Ordering::Relaxed);
-        d2 = store64Ord(ctrl + 16, rtThreadBackend(), Ordering::Relaxed);
-        d3 = store64Ord(ctrl + 24, 0, Ordering::Relaxed);
-        return Self { ctrl: ctrl };
+        return Self {
+            state: Mutex::new(SpawnPoolState { active: [] }),
+        };
     };
 
     fn shutdown(self: Self) -> Result<Int, PoolError> [{ }] [{ }] ~ {
-        SpawnPerTaskPool { ctrl: ctrl } = self;
-        if ctrl != 0 {
-            dJ = joinAllSpawnTasks(ctrl);
-            dP = pageFree(ctrl, 4096);
-        };
+        SpawnPerTaskPool { state: stMutex } = self;
+        st = stMutex.intoInner();
+        // `st.active` drops here, joining every remaining JoinHandle and releasing every Arc<AtomicU32>.
         return Result::Ok { value: 0 };
     };
 };
 
 impl ThreadPool for SpawnPerTaskPool {
     fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
-        dr = reapFinishedSpawnTasks(self.ctrl);
-        if load64Ord(self.ctrl + 8, Ordering::Acquire) != 0 {
-            return Result::Err { error: PoolError::Shutdown };
+        finished = self.state.withLock(fn(st: &mut SpawnPoolState) -> List<SpawnEntry> {
+            cur = mem::replace(&mut st.active, []);
+            let kept: List<SpawnEntry> = [];
+            let doneList: List<SpawnEntry> = [];
+            while size(&cur) > 0 [{ affirm size(cur) >= 0; }] shrinks size(cur) {
+                (cur2, e) = listPopValue(cur);
+                cur = cur2;
+                if (*e.done).load(Ordering::Acquire) != 0 {
+                    doneList.push(e);
+                } else {
+                    kept.push(e);
+                };
+            };
+            dSet = mem::replace(&mut st.active, kept);
+            return doneList;
+        });
+        // Join reaped threads outside the mutex so concurrent callers never contend on joinTask.
+        while size(&finished) > 0 [{ affirm size(finished) >= 0; }] shrinks size(finished) {
+            dReaped = finished.pop();
         };
         if defaultThreadBackend() is ThreadBackend::InlineSequential {
             d = task();
             return Result::Ok { value: 0 };
         };
-        donePage = pageAlloc(4096);
-        d0 = store64Ord(donePage, 0, Ordering::Relaxed);
-        jh = spawnOneShotTask(task, donePage);
-        (h, sPtr) = jh.intoRawParts();
-        if h = 0 {
-            if sPtr != 0 { df = rtFreePtr(sPtr); };
-            dp = pageFree(donePage, 4096);
+        done = Arc::new(AtomicU32::new(0));
+        jh = spawnOneShotTask(task, done.clone());
+        if !jh.isValid() {
             return Result::Err { error: PoolError::SpawnFailed };
         };
-        dL = slotSpinLock(self.ctrl);
-        cnt = load64Ord(self.ctrl + 24, Ordering::Relaxed);
-        if cnt < 128 {
-            slotAddr = self.ctrl + 64 + cnt * 24;
-            d1 = store64Ord(slotAddr, h, Ordering::Relaxed);
-            d2 = store64Ord(slotAddr + 8, sPtr, Ordering::Relaxed);
-            d3 = store64Ord(slotAddr + 16, donePage, Ordering::Relaxed);
-            d4 = store64Ord(self.ctrl + 24, cnt + 1, Ordering::Release);
-            dU = slotSpinUnlock(self.ctrl);
-            return Result::Ok { value: 0 };
-        };
-        dU = slotSpinUnlock(self.ctrl);
-        bkMode = load64Ord(self.ctrl + 16, Ordering::Relaxed);
-        dj = intrinsic::threadJoin(h, bkMode);
-        if sPtr != 0 { df = rtFreePtr(sPtr); };
-        dp2 = pageFree(donePage, 4096);
+        entry = SpawnEntry { handle: jh, done: done };
+        dPush = self.state.withLock(move fn(self, st: &mut SpawnPoolState) -> Int {
+            st.active.push(entry);
+            return 0;
+        });
         return Result::Ok { value: 0 };
     };
 };
@@ -639,13 +538,13 @@ impl ThreadPool for SpawnPerTaskPool {
 // 3-state lazy initialization in @tersus_rt_state[slotIoPoolState()]:
 //   0    = uninitialized
 //   1    = initializing (contending callers futex-wait until > 1)
-//   ptr  = ready `meta` page (torndown cleanly in std::sys::runtime::rtEntryFinishNoExit)
+//   ptr  = ready `meta` page (torndown cleanly in std::sys::exit::rtShutdownDefaultIoPool)
 //
 // Zero Block::assumeRaw: workers own the shared MpmcChannel<ClosureOnce<fn() -> Int>> directly
-// (via JoinHandle::spawn), and meta + 1536.. stores each RingSlot's (wordAddr, pAddr) so
-// DefaultIoPool::execute attaches a temporary MpmcChannel view (via RingSlot::attachShared)
-// that drops cleanly at the end of execute(); when rtEntryFinishNoExit closes qCtrl and joins
-// the workers, the last exiting worker's MpmcChannel::drop frees qCtrl and every RingSlot!
+// (via JoinHandle::spawn), and meta + 88/96/104/112 stores (qCtrl, qCap, ringWord, ringPtr) so
+// DefaultIoPool::execute attaches a temporary MpmcChannel view in O(1) via MpmcRing::attachShared
+// with zero allocations; when rtShutdownDefaultIoPool closes qCtrl and joins all workers,
+// the last exiting worker's MpmcChannel::drop frees the Option<T> ring buffer and qCtrl!
 
 struct DefaultIoPool { };
 
@@ -657,17 +556,16 @@ fn attachIoPoolQueue(meta: Int) -> MpmcChannel<ClosureOnce<fn() -> Int>> [{ }] [
     qCtrl = load64Ord(meta + 88, Ordering::Acquire);
     qCap = load64Ord(meta + 96, Ordering::Acquire);
     if qCap <= 0 { qCap = 1; };
+    ringWord = load64Ord(meta + 104, Ordering::Acquire);
+    ringPtr = load64Ord(meta + 112, Ordering::Acquire);
     dAdd = rmw64Add(qCtrl + 64, 1, Ordering::Relaxed);
-    let slots: List<RingSlot<ClosureOnce<fn() -> Int>>> = [];
-    i = 0;
-    while i < qCap [{ affirm i >= 0; affirm i <= qCap; affirm size(slots) = i; }] shrinks qCap - i {
-        wInt = load64Ord(meta + 1536 + i * 16, Ordering::Acquire);
-        pInt = load64Ord(meta + 1536 + i * 16 + 8, Ordering::Acquire);
-        let rs: RingSlot<ClosureOnce<fn() -> Int>> = RingSlot::attachShared(Addr::fromInt(wInt), Addr::fromInt(pInt));
-        slots.push(rs);
-        i = i + 1;
-    };
-    return MpmcChannel::fromAttached(qCtrl, slots, qCap, defaultBackend());
+    let ring: MpmcRing<ClosureOnce<fn() -> Int>> = MpmcRing::attachShared(
+        Addr::fromInt(ringWord),
+        Addr::fromInt(ringPtr),
+        qCap,
+        Addr::fromInt(qCtrl)
+    );
+    return MpmcChannel::fromAttached(qCtrl, ring, qCap, defaultBackend());
 };
 
 fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
@@ -684,19 +582,14 @@ fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
                 meta = pageAlloc(4096);
                 let q: MpmcChannel<ClosureOnce<fn() -> Int>> = MpmcChannel::bounded(qCap);
                 qCtrl = q.ctrlAddr();
+                (ringWord, ringPtr) = q.ringRawParts();
                 d0 = store64Ord(meta + 64, nWorkers, Ordering::Release);
                 d1 = store64Ord(meta + 72, bkMode, Ordering::Release);
                 d2 = store64Ord(meta + 80, nWorkers, Ordering::Release);
                 d3 = store64Ord(meta + 88, qCtrl, Ordering::Release);
                 d4 = store64Ord(meta + 96, qCap, Ordering::Release);
-                // Publish each RingSlot's (wordAddr, pAddr) into meta + 1536 + i*16
-                si = 0;
-                while si < qCap [{ affirm si >= 0; affirm si <= qCap; }] shrinks qCap - si {
-                    (wAddr, pAddr) = q.slotRawParts(si);
-                    dW = store64Ord(meta + 1536 + si * 16, wAddr, Ordering::Release);
-                    dP = store64Ord(meta + 1536 + si * 16 + 8, pAddr, Ordering::Release);
-                    si = si + 1;
-                };
+                d5 = store64Ord(meta + 104, ringWord, Ordering::Release);
+                d6 = store64Ord(meta + 112, ringPtr, Ordering::Release);
                 z = 0;
                 while z < nWorkers [{ affirm z >= 0; affirm z <= nWorkers; }] shrinks nWorkers - z {
                     dH = store64Ord(meta + 128 + z * 8, 0, Ordering::Relaxed);
@@ -712,8 +605,8 @@ fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
                     dS = store64Ord(meta + 904 + i * 8, sPtr, Ordering::Release);
                     i = i + 1;
                 };
-                // Local `q` drops here; the 4 workers hold the 4 live refs, and when rtEntryFinishNoExit
-                // closes qCtrl and joins all 4 workers, the last exiting worker frees qCtrl + every RingSlot!
+                // Local `q` drops here; the 4 workers hold the 4 live refs, and when rtShutdownDefaultIoPool
+                // closes qCtrl and joins all 4 workers, the last exiting worker frees qCtrl + the ring buffer!
                 dPub = store64Ord(slotAddr, meta, Ordering::Release);
                 dWake = sysFutexWakeAll(slotAddr);
                 return meta;
