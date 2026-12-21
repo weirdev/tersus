@@ -1,12 +1,12 @@
 import std::core::types { Option };
 import std::core::storage { listPopValue };
-import mir::emit::assembly { EmitOpts, EmitResult, bodies, defaultEmitOpts, failedEntry, ir, irWithOpts, joinLinesNl, outline };
+import mir::emit::assembly { EmitOpts, EmitResult, assembleOwnedIr, bodies, defaultEmitOpts, failedEntry, ir, irWithOpts, joinLinesNl, optimizeOwnedForEmit, outline };
 import mir::support::support { showInt };
 import data::codec::codec { Token, Parsed, tokenize, isWord };
 import data::reader::reader { readRecord, readRecords, tokenizeMir };
-import mir::reader::reader { programAt, readLines };
+import mir::reader::reader { Program, programAt, readLines };
 import mir::ownership::ownership { isOwnershipRequest, runOwnership };
-import mir::ownership::fused { isPruneExpandRequest, runPruneExpand, isFusedEmitRequest, prepareFusedEmit, prepareFusedEmitDirect };
+import mir::ownership::fused { FusedEmit, isPruneExpandRequest, runPruneExpand, isFusedEmitRequest, prepareFusedEmit, prepareFusedEmitDirect };
 import mir::opt::opt { isOptimizeRequest, runOptimize };
 import mir::mono::mono { isMonoRequest, runMono };
 import mir::validationmono::request { isValidationMonoRequest, runValidationMono };
@@ -21,7 +21,7 @@ import mir::full::write { compactProgramArena };
 import mir::link::fused { runFusedUnitsDirect };
 import mir::full::handoff { E0DirectUnit, E0EncodedEntry, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectReq, emptyE0DirectResp };
 import std::core::ownership { System };
-import mir::verify::verify { isVerifyRequest, runVerify };
+import mir::verify::verify { isVerifyRequest, runVerify, verifyProgram };
 import mir::erase::erase { isEraseRequest, runErase };
 
 // The E0 entry reads MIR from stdin. The standalone modes emit `ir`, `outline`,
@@ -102,6 +102,44 @@ fn emitWithMetaOutput(result: &EmitResult, withMeta: Bool) -> Int [{ }] [{ }] {
         hdr.print();
     };
     return printLines(&result.lines);
+};
+
+fn assembleForReplay(program: &Program, opts: &EmitOpts) -> EmitResult ~ {
+    problem = verifyProgram(program);
+    if size(&problem.bytes) > 0 {
+        return failedEntry("cannot replay emission: ".concatString(&problem));
+    };
+    return assembleOwnedIr(program, opts);
+};
+
+fn emitPreparedRequest(prepared: &FusedEmit, header: &List<Token>) -> Int ~ {
+    // Only captured, verified production requests can opt into this comparison.
+    canReplay = isWord(header, 1, "mono-ownership-emit")
+        && (isWord(header, 2, "verify-pruned") || isWord(header, 2, "verify-pack-pruned"));
+    checkOpt = canReplay && isWord(header, prepared.optStart, "replay-check-opt");
+    noOpt = canReplay && isWord(header, prepared.optStart, "replay-no-opt");
+    start = if checkOpt || noOpt { prepared.optStart + 1 } else { prepared.optStart };
+    opts = parseEmitWireOpts(header, start);
+    if !opts.ok {
+        opts.error.printError();
+        "\n".printError();
+        return 1;
+    };
+    result = if checkOpt {
+        optimized = optimizeOwnedForEmit(&prepared.program);
+        assembleForReplay(&optimized, &opts.emitOpts)
+    } else if noOpt {
+        assembleForReplay(&prepared.program, &opts.emitOpts)
+    } else {
+        irWithOpts(&prepared.program, &opts.emitOpts)
+    };
+    if !result.ok {
+        result.error.printError();
+        "\n".printError();
+        return 3;
+    };
+    emitWithMetaOutput(&result, opts.withMeta);
+    return 0;
 };
 
 // The program is read from the standard input and its IR is written. The first argument says what: `ir` (or none) is all of it, `outline` the
@@ -297,20 +335,7 @@ fn tersusE0OneShotEntry() -> Int ~ {
             return prepared.status;
         };
         hdr0 = headerRowOf(&readVal);
-        wOpts = parseEmitWireOpts(&hdr0, prepared.optStart);
-        if !wOpts.ok {
-            wOpts.error.printError();
-            "\n".printError();
-            return 1;
-        };
-        result = irWithOpts(&prepared.program, &wOpts.emitOpts);
-        if !result.ok {
-            result.error.printError();
-            "\n".printError();
-            return 3;
-        };
-        dEm = emitWithMetaOutput(&result, wOpts.withMeta);
-        return 0;
+        return emitPreparedRequest(&prepared, &hdr0);
     };
     if isEmitPassRequest(&readVal) {
         hdr0 = headerRowOf(&readVal);
@@ -388,21 +413,7 @@ if mode.eqStr("worker") {
                         code = prepared.status;
                     } else {
                         hdr0 = headerRowOf(&rows);
-                        wOpts = parseEmitWireOpts(&hdr0, prepared.optStart);
-                        if !wOpts.ok {
-                            wOpts.error.printError();
-                            "\n".printError();
-                            code = 1;
-                        } else {
-                            result = irWithOpts(&prepared.program, &wOpts.emitOpts);
-                            if !result.ok {
-                                result.error.printError();
-                                "\n".printError();
-                                code = 3;
-                            } else {
-                                emitWithMetaOutput(&result, wOpts.withMeta);
-                            };
-                        };
+                        code = emitPreparedRequest(&prepared, &hdr0);
                     };
                 } else { if isEmitPassRequest(&rows) {
                     hdr0 = headerRowOf(&rows);
@@ -511,19 +522,8 @@ if isLinkRequest(&readVal) {
         return prepared.status;
     };
     hdr0 = headerRowOf(&readVal);
-    wOpts = parseEmitWireOpts(&hdr0, prepared.optStart);
-    if !wOpts.ok {
-        wOpts.error.printError();
-        "\n".printError();
-        return 1;
-    };
-    result = irWithOpts(&prepared.program, &wOpts.emitOpts);
-    if !result.ok {
-        result.error.printError();
-        "\n".printError();
-        return 3;
-    };
-    emitWithMetaOutput(&result, wOpts.withMeta);
+    code = emitPreparedRequest(&prepared, &hdr0);
+    if code != 0 { return code; };
 } else { if isEmitPassRequest(&readVal) {
     hdr0 = headerRowOf(&readVal);
     wOpts = parseEmitWireOpts(&hdr0, 2);
