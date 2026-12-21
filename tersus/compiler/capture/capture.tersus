@@ -2,7 +2,7 @@ import data::codec::codec { pushIntDigits };
 import compiler::os {
     DirListing, MaybeString, ReadBytes, absPath, baseName, countNewlines, dirName,
     isDir, isFile, joinPath, joinPathStr, listDirectory, listPackageDirectory, normalizePath, readFileAll,
-    readStdinBlocking, sortStrings
+    readStdinBlocking, sameFileOrDir, sortStrings
 };
 
 struct PkgRoot { pub name: String, pub path: String };
@@ -243,9 +243,15 @@ fn serializeRequest(
     out.pushStrView("reserving false\n");
 
     // roots line
-    out.pushStrView("roots ");
-    dR = pushIntDigits(&mut out, size(&opts.pkgRoots));
+    let wireRoots: List<PkgRoot> = [];
     for r in &opts.pkgRoots {
+        if !(hasStd && r.name.eqStr("std")) {
+            wireRoots.push(PkgRoot { name: clone(r.name), path: absPath(&r.path) });
+        };
+    };
+    out.pushStrView("roots ");
+    dR = pushIntDigits(&mut out, size(&wireRoots));
+    for r in &wireRoots {
         out.pushByte(toByte(32));
         pushQuotedWire(&mut out, &r.name);
         out.pushByte(toByte(32));
@@ -431,7 +437,44 @@ struct PkgCollectOut {
     pub cVals: List<String>
 };
 
-fn collectPkgRoots(acc0: TreeAccum, pkgRoots: List<PkgRoot>, cKeys0: List<String>, cVals0: List<String>) -> PkgCollectOut ~ {
+struct StdRootResolution {
+    pub stdAbs: String,
+    pub hasUserStd: Bool
+};
+impl Clone for StdRootResolution { };
+
+fn resolveStdRoot(opts: &CaptureOpts, stdSnap: &StdSnapshot, pkgRoot: &MaybeString, discoverSiblings: Bool) -> StdRootResolution ~ {
+    stdAbs = if stdSnap.ok { stdSnap.stdAbs.clone() } else { absPath(&opts.stdRoot) };
+    sawExplicitStd = false;
+    hasUserStd = false;
+    for ri in 0..size(&opts.pkgRoots) {
+        rItem = &get(opts.pkgRoots, ri);
+        if (*rItem).name.eqStr("std") {
+            sawExplicitStd = true;
+            rAbs = absPath(&(*rItem).path);
+            if !sameFileOrDir(&rAbs, &stdAbs) {
+                hasUserStd = true;
+            };
+        };
+    };
+    if pkgRoot.ok {
+        if baseName(&pkgRoot.value).eqStr("std") {
+            if !sameFileOrDir(&pkgRoot.value, &stdAbs) {
+                hasUserStd = true;
+            };
+        } else if !sawExplicitStd && discoverSiblings {
+            parentDir0 = dirName(&pkgRoot.value);
+            userStdDir = joinPathStr(&parentDir0, "std");
+            userStdMarker = joinPathStr(&userStdDir, "package.tersus");
+            if !sameFileOrDir(&userStdDir, &stdAbs) && isFile(&userStdMarker) {
+                hasUserStd = true;
+            };
+        };
+    };
+    return StdRootResolution { stdAbs: stdAbs, hasUserStd: hasUserStd };
+};
+
+fn collectPkgRoots(acc0: TreeAccum, pkgRoots: List<PkgRoot>, hasUserStd: Bool, stdAbs: &String, cKeys0: List<String>, cVals0: List<String>) -> PkgCollectOut ~ {
     acc = acc0;
     cKeys = cKeys0;
     cVals = cVals0;
@@ -441,10 +484,15 @@ fn collectPkgRoots(acc0: TreeAccum, pkgRoots: List<PkgRoot>, cKeys0: List<String
         if ri >= 0 && ri < size(&pkgRoots) {
             rItem = &get(pkgRoots, ri);
             rAbs = absPath(&(*rItem).path);
-            acc = collectTersusTree(acc, clone(rAbs), clone(rAbs));
-            if !acc.ok { return PkgCollectOut { acc: acc, cKeys: cKeys, cVals: cVals }; };
-            cKeys.push(rAbs.clone());
-            cVals.push(rAbs);
+            if (*rItem).name.eqStr("std") && !hasUserStd && sameFileOrDir(&rAbs, stdAbs) {
+                cKeys.push(rAbs);
+                cVals.push(String::fromStr("<std>"));
+            } else {
+                acc = collectTersusTree(acc, clone(rAbs), clone(rAbs));
+                if !acc.ok { return PkgCollectOut { acc: acc, cKeys: cKeys, cVals: cVals }; };
+                cKeys.push(rAbs.clone());
+                cVals.push(rAbs);
+            };
         };
         ri = ri + 1;
     };
@@ -474,6 +522,9 @@ fn captureStdInventory(opts: &CaptureOpts, stdSnap: &StdSnapshot, modules: &List
 };
 
 fn captureSourceTextFromSnap(opts: &CaptureOpts, stdSnap: &StdSnapshot, sourceText: &String) -> CaptureOut ~ {
+    if size(&opts.pkgRoots) > 0 {
+        return captureSourceTextWithStd(clone(opts), stdSnap, sourceText.clone());
+    };
     if !validUtf8(sourceText) {
         return captureErr(String::fromStr("invalid UTF-8 in source input"));
     };
@@ -490,45 +541,43 @@ fn captureSourceTextWithStd(opts: CaptureOpts, stdSnap: &StdSnapshot, sourceText
         return captureErr(String::fromStr("invalid UTF-8 in source input"));
     };
     useSnap = stdSnap.ok;
-    stdAbs = if useSnap { stdSnap.stdAbs.clone() } else { absPath(&opts.stdRoot) };
-    acc = if useSnap {
-        TreeAccum { ok: true, error: String::new(), dirs: HashMap::new(), files: HashMap::new() }
+    noPkg = MaybeString { ok: false, value: String::new() };
+    stdRes = resolveStdRoot(&opts, stdSnap, &noPkg, false);
+    stdAbs = stdRes.stdAbs;
+    hasUserStd = stdRes.hasUserStd;
+    acc = TreeAccum { ok: true, error: String::new(), dirs: HashMap::new(), files: HashMap::new() };
+    let cKeys: List<String> = [];
+    let cVals: List<String> = [];
+    useBaseSnap = false;
+    if !hasUserStd {
+        if useSnap {
+            useBaseSnap = true;
+        } else {
+            acc = mountStd(acc, clone(stdAbs));
+            if !acc.ok { return captureErr(acc.error); };
+        };
+        cKeys.push(stdAbs.clone()); cKeys.push(String::fromStr("<std>"));
+        cVals.push(String::fromStr("<std>")); cVals.push(String::fromStr("<std>"));
     } else {
-        mountStd(TreeAccum { ok: true, error: String::new(), dirs: HashMap::new(), files: HashMap::new() }, clone(stdAbs))
+        acc.dirs.insert(String::fromStr("/"), DirNode { subdirs: [], files: [] });
     };
-    if !acc.ok { return captureErr(acc.error); };
 
-    let cKeys: List<String> = [stdAbs.clone(), String::fromStr("<std>")];
-    let cVals: List<String> = [String::fromStr("<std>"), String::fromStr("<std>")];
-    col = collectPkgRoots(acc, clone(opts.pkgRoots), cKeys, cVals);
+    col = collectPkgRoots(acc, clone(opts.pkgRoots), hasUserStd, &stdAbs, cKeys, cVals);
     acc = col.acc;
     if !acc.ok { return captureErr(acc.error); };
 
     acc.files.insert(String::fromStr("<source>"), sourceText);
-    if useSnap {
-        return serializeRequest(&opts, true, String::fromStr("<source>"), true, &col.cKeys, &col.cVals, &stdSnap.dirs, &stdSnap.files, &acc.dirs, &acc.files);
+    if useBaseSnap {
+        return serializeRequest(&opts, !hasUserStd, String::fromStr("<source>"), true, &col.cKeys, &col.cVals, &stdSnap.dirs, &stdSnap.files, &acc.dirs, &acc.files);
     };
     let emptyDirs: HashMap<String, DirNode> = HashMap::new();
     let emptyFiles: HashMap<String, String> = HashMap::new();
-    return serializeRequest(&opts, true, String::fromStr("<source>"), true, &col.cKeys, &col.cVals, &emptyDirs, &emptyFiles, &acc.dirs, &acc.files);
+    return serializeRequest(&opts, !hasUserStd, String::fromStr("<source>"), true, &col.cKeys, &col.cVals, &emptyDirs, &emptyFiles, &acc.dirs, &acc.files);
 };
 
 fn captureSourceTextSync(opts: &CaptureOpts, sourceText: String) -> CaptureOut ~ {
-    if !validUtf8(&sourceText) {
-        return captureErr(String::fromStr("invalid UTF-8 in source input"));
-    };
-    stdAbs = absPath(&opts.stdRoot);
-    acc = mountStd(TreeAccum { ok: true, error: String::new(), dirs: HashMap::new(), files: HashMap::new() }, clone(stdAbs));
-    if !acc.ok { return captureErr(acc.error); };
-    let cKeys: List<String> = [stdAbs.clone(), String::fromStr("<std>")];
-    let cVals: List<String> = [String::fromStr("<std>"), String::fromStr("<std>")];
-    col = collectPkgRoots(acc, clone((*opts).pkgRoots), cKeys, cVals);
-    acc = col.acc;
-    if !acc.ok { return captureErr(acc.error); };
-    acc.files.insert(String::fromStr("<source>"), sourceText);
-    let emptyDirs: HashMap<String, DirNode> = HashMap::new();
-    let emptyFiles: HashMap<String, String> = HashMap::new();
-    return serializeRequest(opts, true, String::fromStr("<source>"), true, &col.cKeys, &col.cVals, &emptyDirs, &emptyFiles, &acc.dirs, &acc.files);
+    empty = emptyStdSnapshot();
+    return captureSourceTextWithStd(clone(opts), &empty, sourceText);
 };
 
 async fn captureSourceText(opts: CaptureOpts, sourceText: String) -> CaptureOut ~ {
@@ -554,7 +603,11 @@ fn collectFileEntryOverlay(
         acc = collectTersusTree(acc, clone(pkgRoot.value), clone(pkgRoot.value));
         if !acc.ok { return PkgCollectOut { acc: acc, cKeys: cKeys, cVals: cVals }; };
         cKeys.push(pkgRoot.value.clone());
-        cVals.push(pkgRoot.value.clone());
+        if !hasUserStd && sameFileOrDir(&pkgRoot.value, &stdAbs) {
+            cVals.push(String::fromStr("<std>"));
+        } else {
+            cVals.push(pkgRoot.value.clone());
+        };
         parentDir = dirName(&pkgRoot.value);
         sibs = if discoverSiblings { listDirectory(&parentDir) } else { DirListing { ok: false, dirs: [], files: [] } };
         if sibs.ok {
@@ -568,7 +621,7 @@ fn collectFileEntryOverlay(
                     sibMarker = joinPathStr(&sibPath, "package.tersus");
                     if isFile(&sibMarker) {
                         sibNames.push(clone(sd));
-                        if sibPath != pkgRoot.value && (hasUserStd || sibPath != stdAbs) {
+                        if !sameFileOrDir(&sibPath, &pkgRoot.value) && (hasUserStd || !sameFileOrDir(&sibPath, &stdAbs)) {
                             acc = collectTersusTree(acc, clone(sibPath), clone(sibPath));
                             if !acc.ok { return PkgCollectOut { acc: acc, cKeys: cKeys, cVals: cVals }; };
                             cKeys.push(sibPath.clone());
@@ -597,7 +650,7 @@ fn collectFileEntryOverlay(
         cKeys.push(entryDir.clone());
         cVals.push(entryDir.clone());
     };
-    return collectPkgRoots(acc, pkgRoots, cKeys, cVals);
+    return collectPkgRoots(acc, pkgRoots, hasUserStd, &stdAbs, cKeys, cVals);
 };
 
 fn captureFileEntryWithStd(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry: &String) -> CaptureOut ~ {
@@ -610,18 +663,11 @@ fn captureFileEntryWithRoots(opts: &CaptureOpts, stdSnap: &StdSnapshot, rawEntry
         return captureErr("could not open file: ".concatString(rawEntry));
     };
     useSnap = stdSnap.ok;
-    stdAbs = if useSnap { stdSnap.stdAbs.clone() } else { absPath(&opts.stdRoot) };
     entryDir = dirName(&entryAbs);
     pkgRoot = findPackageRoot(clone(entryDir));
-    hasUserStd = false;
-    if discoverSiblings && pkgRoot.ok {
-        parentDir0 = dirName(&pkgRoot.value);
-        userStdDir = joinPathStr(&parentDir0, "std");
-        userStdMarker = joinPathStr(&userStdDir, "package.tersus");
-        if userStdDir != stdAbs && isFile(&userStdMarker) {
-            hasUserStd = true;
-        };
-    };
+    stdRes = resolveStdRoot(opts, stdSnap, &pkgRoot, discoverSiblings);
+    stdAbs = stdRes.stdAbs;
+    hasUserStd = stdRes.hasUserStd;
 
     acc = TreeAccum { ok: true, error: String::new(), dirs: HashMap::new(), files: HashMap::new() };
     let cKeys: List<String> = [];

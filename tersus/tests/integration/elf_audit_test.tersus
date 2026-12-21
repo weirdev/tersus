@@ -5,7 +5,7 @@ import std::future::future { blockOn };
 import std::async::combinators { join2 };
 import std::fs::fs { writeAtomic, removeFile };
 import compiler::elf { AuditResult, auditElfSealedMemfd, auditElfPath, auditElfPathAsync };
-import compiler::os { MaybeString, ReadBytes, readStdinAllAsync, sha256FileAsync, sha256FileStd, sha256String };
+import compiler::os { MaybeString, ReadBytes, getEnv, joinPath, readStdinAllAsync, sha256FileAsync, sha256FileStd, sha256String };
 
 fn fail(msg: &String) -> Int ~ {
     d1 = "FAIL elf_audit_test: ".printError();
@@ -105,7 +105,100 @@ fn elfWithSymbolAtOffset(sym: &String, stName: Int, terminate: Bool) -> List<Byt
 fn elfWithSymbol(sym: &String, terminate: Bool) -> List<Byte> ~ {
     return elfWithSymbolAtOffset(sym, 1, terminate);
 };
+fn elfWithExtraPhdr(extraType: Int, extraFlags: Int) -> List<Byte> ~ {
+    // 2 phdrs at 64..176, 3 shdrs at 176..368, 2 symtab entries at 368..416, strtab "\0ok\0" at 416..420
+    let bs: List<Byte> = [];
+    for i in 0..420 { bs.push(toByte(0)); };
+    bs = put8(bs, 0, 127);
+    bs = put8(bs, 1, 69);
+    bs = put8(bs, 2, 76);
+    bs = put8(bs, 3, 70);
+    bs = put8(bs, 4, 2);
+    bs = put8(bs, 5, 1);
+    bs = put8(bs, 6, 1);
+    bs = put16(bs, 16, 2);
+    bs = put16(bs, 18, 62);
+    bs = put32(bs, 20, 1);
+    bs = put32(bs, 32, 64);
+    bs = put32(bs, 40, 176);
+    bs = put16(bs, 52, 64);
+    bs = put16(bs, 54, 56);
+    bs = put16(bs, 56, 2);
+    bs = put16(bs, 58, 64);
+    bs = put16(bs, 60, 3);
+    // Phdr 0: PT_LOAD R|X
+    bs = put32(bs, 64, 1);
+    bs = put32(bs, 68, 5);
+    bs = put32(bs, 64 + 32, 64);
+    bs = put32(bs, 64 + 40, 64);
+    // Phdr 1: extra segment (offset 120)
+    bs = put32(bs, 120, extraType);
+    bs = put32(bs, 124, extraFlags);
+    // Shdr 1 (offset 240): SHT_SYMTAB
+    bs = put32(bs, 240 + 4, 2);
+    bs = put32(bs, 240 + 24, 368);
+    bs = put32(bs, 240 + 32, 48);
+    bs = put32(bs, 240 + 40, 2);
+    bs = put32(bs, 240 + 56, 24);
+    // Shdr 2 (offset 304): SHT_STRTAB
+    bs = put32(bs, 304 + 4, 3);
+    bs = put32(bs, 304 + 24, 416);
+    bs = put32(bs, 304 + 32, 4);
+    // Symbol 1 (offset 392): st_name=1, st_shndx=1
+    bs = put32(bs, 392, 1);
+    bs = put16(bs, 392 + 6, 1);
+    bs = put8(bs, 417, 111);
+    bs = put8(bs, 418, 107);
+    return bs;
+};
+fn elfWithExtraSection(extraType: Int) -> List<Byte> ~ {
+    // 1 phdr at 64..120, 4 shdrs at 128..384, 2 symtab entries at 384..432, strtab "\0ok\0" at 432..436
+    let bs: List<Byte> = [];
+    for i in 0..436 { bs.push(toByte(0)); };
+    bs = put8(bs, 0, 127);
+    bs = put8(bs, 1, 69);
+    bs = put8(bs, 2, 76);
+    bs = put8(bs, 3, 70);
+    bs = put8(bs, 4, 2);
+    bs = put8(bs, 5, 1);
+    bs = put8(bs, 6, 1);
+    bs = put16(bs, 16, 2);
+    bs = put16(bs, 18, 62);
+    bs = put32(bs, 20, 1);
+    bs = put32(bs, 32, 64);
+    bs = put32(bs, 40, 128);
+    bs = put16(bs, 52, 64);
+    bs = put16(bs, 54, 56);
+    bs = put16(bs, 56, 1);
+    bs = put16(bs, 58, 64);
+    bs = put16(bs, 60, 4);
+    // Phdr 0: PT_LOAD R|X
+    bs = put32(bs, 64, 1);
+    bs = put32(bs, 68, 5);
+    bs = put32(bs, 64 + 32, 64);
+    bs = put32(bs, 64 + 40, 64);
+    // Shdr 1 (offset 192): SHT_SYMTAB
+    bs = put32(bs, 192 + 4, 2);
+    bs = put32(bs, 192 + 24, 384);
+    bs = put32(bs, 192 + 32, 48);
+    bs = put32(bs, 192 + 40, 2);
+    bs = put32(bs, 192 + 56, 24);
+    // Shdr 2 (offset 256): SHT_STRTAB
+    bs = put32(bs, 256 + 4, 3);
+    bs = put32(bs, 256 + 24, 432);
+    bs = put32(bs, 256 + 32, 4);
+    // Shdr 3 (offset 320): extra section type
+    bs = put32(bs, 320 + 4, extraType);
+    // Symbol 1 (offset 408): st_name=1, st_shndx=1
+    bs = put32(bs, 408, 1);
+    bs = put16(bs, 408 + 6, 1);
+    bs = put8(bs, 433, 111);
+    bs = put8(bs, 434, 107);
+    return bs;
+};
 fn testAll() -> Int ~ {
+    evTmp = getEnv(String::fromStr("TMPDIR"));
+    tmpBase = if evTmp.ok && size(&evTmp.value.bytes) > 0 { evTmp.value } else { String::fromStr("/tmp") };
     // 1. Self binary (/proc/self/exe) MUST pass freestanding audit!
     selfRes = auditElfPath(String::fromStr("/proc/self/exe"));
     if !selfRes.ok { return fail("self binary failed audit: ".concatString(&selfRes.error)); };
@@ -170,19 +263,19 @@ fn testAll() -> Int ~ {
     r11 = auditBytes(&mallocElf);
     if r11.ok || r11.code != 8 { return fail(String::fromStr("forbidden malloc symbol ELF was not rejected with code 8")); };
 
-    // 14. Path-based ELF audit (sync & async): missing, empty, forbidden, overflow offset, and >4096-byte symbol
+    // 14. Path-based ELF audit (sync & async): missing, empty, forbidden, overflow offset, and nameChunk() boundary
     pidStr = String::fromInt(id());
-    missRes = auditElfPath("/tmp/tersus-elf-missing-".concatString(&pidStr));
+    missRes = auditElfPath(joinPath(&tmpBase, "tersus-elf-missing-".concatString(&pidStr)));
     if missRes.ok || missRes.code != 2 { return fail(String::fromStr("missing path should fail audit with code 2")); };
 
-    emptyPath = "/tmp/tersus-elf-empty-".concatString(&pidStr);
+    emptyPath = joinPath(&tmpBase, "tersus-elf-empty-".concatString(&pidStr));
     let emptyBs: List<Byte> = [];
     dw0 = writeAtomic(&emptyPath, &emptyBs, 420);
     emptyRes = auditElfPath(&emptyPath);
     dr0 = removeFile(&emptyPath);
     if emptyRes.ok || emptyRes.code != 4 { return fail(String::fromStr("empty ELF path should fail audit with code 4")); };
 
-    badPath = "/tmp/tersus-elf-bad-".concatString(&pidStr);
+    badPath = joinPath(&tmpBase, "tersus-elf-bad-".concatString(&pidStr));
     dw1 = writeAtomic(&badPath, &mallocElf, 420);
     badAsyncRes = blockOn(auditElfPathAsync(clone(badPath)));
     dr1 = removeFile(&badPath);
@@ -197,32 +290,39 @@ fn testAll() -> Int ~ {
     ovfElf = put32(ovfElf, 68, 5);
     ovfElf = put32(ovfElf, 64 + 8 + 4, 1073741824);
     ovfElf = put32(ovfElf, 64 + 32 + 4, 1073741824);
-    ovfPath = "/tmp/tersus-elf-ovf-".concatString(&pidStr);
+    ovfPath = joinPath(&tmpBase, "tersus-elf-ovf-".concatString(&pidStr));
     dw2 = writeAtomic(&ovfPath, &ovfElf, 420);
     ovfRes = auditElfPath(&ovfPath);
     dr2 = removeFile(&ovfPath);
     if ovfRes.ok || ovfRes.code != 4 { return fail(String::fromStr("overflow segment offset/size was not rejected with code 4")); };
 
-    // >4096-byte symbol name (4200 bytes) crossing nameChunk() boundary: terminated passes, unterminated fails with code 4
+    // Symbol length boundary at nameChunk() (4096): 4095-byte NUL-terminated passes, >=4096 fails closed with code 4
+    let maxOkSymBytes: List<Byte> = [];
+    for mi in 0..4095 { maxOkSymBytes.push(toByte(97)); };
+    maxOkSym = String::fromBytes(maxOkSymBytes);
+    maxOkElf = elfWithSymbol(&maxOkSym, true);
     let hugeSymBytes: List<Byte> = [];
     for hi in 0..4200 { hugeSymBytes.push(toByte(97)); };
     hugeSym = String::fromBytes(hugeSymBytes);
     hugeOkElf = elfWithSymbol(&hugeSym, true);
     hugeBadElf = elfWithSymbol(&hugeSym, false);
-    hugePath = "/tmp/tersus-elf-huge-".concatString(&pidStr);
+    hugePath = joinPath(&tmpBase, "tersus-elf-huge-".concatString(&pidStr));
+    dw3a = writeAtomic(&hugePath, &maxOkElf, 420);
+    maxOkRes = auditElfPath(&hugePath);
     dw3 = writeAtomic(&hugePath, &hugeOkElf, 420);
     hugeOkRes = auditElfPath(&hugePath);
     dw4 = writeAtomic(&hugePath, &hugeBadElf, 420);
     hugeBadRes = auditElfPath(&hugePath);
     dr3 = removeFile(&hugePath);
-    if !hugeOkRes.ok { return fail("valid >4096-byte symbol ELF path rejected: ".concatString(&hugeOkRes.error)); };
+    if !maxOkRes.ok { return fail("valid 4095-byte symbol ELF path rejected: ".concatString(&maxOkRes.error)); };
+    if hugeOkRes.ok || hugeOkRes.code != 4 { return fail(String::fromStr(">=4096-byte symbol ELF path did not fail closed with code 4")); };
     if hugeBadRes.ok || hugeBadRes.code != 4 { return fail(String::fromStr("unterminated >4096-byte symbol ELF path not rejected with code 4")); };
 
     // 15. Reentrant thread-safe sha256FileStd & concurrent join2(sha256FileAsync(a), sha256FileAsync(b))
     // on empty file + >64 KiB file, plus readStdinAllAsync(0) invalid-cap guard.
-    pEmpty = "/tmp/tersus-sha-empty-".concatString(&pidStr);
-    pBig1 = "/tmp/tersus-sha-big1-".concatString(&pidStr);
-    pBig2 = "/tmp/tersus-sha-big2-".concatString(&pidStr);
+    pEmpty = joinPath(&tmpBase, "tersus-sha-empty-".concatString(&pidStr));
+    pBig1 = joinPath(&tmpBase, "tersus-sha-big1-".concatString(&pidStr));
+    pBig2 = joinPath(&tmpBase, "tersus-sha-big2-".concatString(&pidStr));
     dwE = writeAtomic(&pEmpty, &emptyBs, 420);
     let big1Bs: List<Byte> = [];
     let big2Bs: List<Byte> = [];
@@ -239,7 +339,7 @@ fn testAll() -> Int ~ {
     expBig2 = sha256String(&big2Str);
     sEmpty = sha256FileStd(&pEmpty);
     (a1, a2) = blockOn(join2(sha256FileAsync(clone(pBig1)), sha256FileAsync(clone(pBig2))));
-    sMiss = sha256FileStd("/tmp/tersus-sha-missing-".concatString(&pidStr));
+    sMiss = sha256FileStd(joinPath(&tmpBase, "tersus-sha-missing-".concatString(&pidStr)));
     drE = removeFile(&pEmpty);
     drB1 = removeFile(&pBig1);
     drB2 = removeFile(&pBig2);
@@ -251,15 +351,18 @@ fn testAll() -> Int ~ {
     badCap = blockOn(readStdinAllAsync(0));
     if badCap.ok { return fail(String::fromStr("readStdinAllAsync(0) must fail closed")); };
 
-    // 16. SealedMemfd >4096-byte symbol name (4200 bytes) crossing nameChunk() boundary: terminated passes, unterminated fails with code 4
-    let mfdHugeBs: List<Byte> = [];
-    for hi in 0..4200 { mfdHugeBs.push(toByte(97)); };
-    mfdHugeSym = String::fromBytes(mfdHugeBs);
-    mfdHugeOkElf = elfWithSymbol(&mfdHugeSym, true);
-    r12 = auditBytes(&mfdHugeOkElf);
-    if !r12.ok { return fail("valid >4096-byte symbol ELF was rejected: ".concatString(&r12.error)); };
-    mfdHugeBadElf = elfWithSymbol(&mfdHugeSym, false);
-    r13 = auditBytes(&mfdHugeBadElf);
+    // 16. SealedMemfd symbol length boundary at nameChunk() (4096): 4095 passes, 4096 and 4200 fail closed with code 4
+    r12ok = auditBytes(&maxOkElf);
+    if !r12ok.ok { return fail("valid 4095-byte symbol ELF was rejected: ".concatString(&r12ok.error)); };
+    let eqChunkBs: List<Byte> = [];
+    for ei in 0..4096 { eqChunkBs.push(toByte(97)); };
+    eqChunkSym = String::fromBytes(eqChunkBs);
+    eqChunkElf = elfWithSymbol(&eqChunkSym, true);
+    r12eq = auditBytes(&eqChunkElf);
+    if r12eq.ok || r12eq.code != 4 { return fail(String::fromStr("4096-byte symbol ELF did not fail closed with code 4")); };
+    r12 = auditBytes(&hugeOkElf);
+    if r12.ok || r12.code != 4 { return fail(String::fromStr("4200-byte symbol ELF did not fail closed with code 4")); };
+    r13 = auditBytes(&hugeBadElf);
     if r13.ok || r13.code != 4 { return fail(String::fromStr("unterminated >4096-byte symbol ELF was not rejected with code 4")); };
 
     // 17. SealedMemfd overflow pOff + pFileSz (both 0x40000000_00000000) MUST return code 4, not trap
@@ -275,7 +378,7 @@ fn testAll() -> Int ~ {
     straddleMalloc = elfWithSymbolAtOffset(String::fromStr("malloc"), straddleOff, true);
     r15 = auditBytes(&straddleMalloc);
     if r15.ok || r15.code != 8 { return fail(String::fromStr("straddling forbidden malloc symbol (memfd) not rejected with code 8")); };
-    straddlePath = "/tmp/tersus-elf-straddle-".concatString(&pidStr);
+    straddlePath = joinPath(&tmpBase, "tersus-elf-straddle-".concatString(&pidStr));
     dwS0 = writeAtomic(&straddlePath, &straddleMalloc, 420);
     r15f = auditElfPath(&straddlePath);
     drS0 = removeFile(&straddlePath);
@@ -288,6 +391,34 @@ fn testAll() -> Int ~ {
     straddleUnterm = elfWithSymbolAtOffset(String::fromStr("tersus_straddle_unterm"), straddleOff, false);
     r17 = auditBytes(&straddleUnterm);
     if r17.ok || r17.code != 4 { return fail(String::fromStr("unterminated straddling symbol ELF not rejected with code 4")); };
+
+    // 19. Phase 16b S3: stName == 0 undefined symbol at idx > 0 MUST be rejected (code 7); defined stName == 0 (STT_FILE) passes
+    undefAnonElf = put16(put32(elfWithSymbol(String::fromStr("ok"), true), 344, 0), 344 + 6, 0);
+    r18 = auditBytes(&undefAnonElf);
+    if r18.ok || r18.code != 7 { return fail(String::fromStr("stName==0 undefined symbol at idx>0 was not rejected with code 7")); };
+    defAnonElf = put16(put32(elfWithSymbol(String::fromStr("ok"), true), 344, 0), 344 + 6, 65521);
+    r18ok = auditBytes(&defAnonElf);
+    if !r18ok.ok { return fail("defined stName==0 symbol (SHN_ABS) was rejected: ".concatString(&r18ok.error)); };
+
+    // 20. Phase 16b S3: SHT_RELA (4), SHT_REL (9), SHT_INIT_ARRAY (14), SHT_FINI_ARRAY (15), SHT_PREINIT_ARRAY (16) rejected (code 5)
+    for badSecType in [4, 9, 14, 15, 16] {
+        secElf = elfWithExtraSection(badSecType);
+        rSec = auditBytes(&secElf);
+        if rSec.ok || rSec.code != 5 {
+            return fail("forbidden ELF section type was not rejected with code 5: ".concatString(String::fromInt(badSecType)));
+        };
+    };
+
+    // 21. Phase 16b S3: executable PT_GNU_STACK (0x6474e551 with PF_X) rejected (code 6); RW PT_GNU_STACK accepted
+    execStackElf = elfWithExtraPhdr(1685382481, 7);
+    rExecStk = auditBytes(&execStackElf);
+    if rExecStk.ok || rExecStk.code != 6 { return fail(String::fromStr("executable PT_GNU_STACK (R|W|X) was not rejected with code 6")); };
+    xOnlyStackElf = elfWithExtraPhdr(1685382481, 1);
+    rXStk = auditBytes(&xOnlyStackElf);
+    if rXStk.ok || rXStk.code != 6 { return fail(String::fromStr("executable PT_GNU_STACK (X) was not rejected with code 6")); };
+    rwStackElf = elfWithExtraPhdr(1685382481, 6);
+    rRwStk = auditBytes(&rwStackElf);
+    if !rRwStk.ok { return fail("non-executable RW PT_GNU_STACK was rejected: ".concatString(&rRwStk.error)); };
 
     return 0;
 };
