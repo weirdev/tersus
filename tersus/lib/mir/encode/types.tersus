@@ -6,7 +6,7 @@ import data::codec::codec { ClosureMode, Token, closureModeFromWord, pushIntDigi
 import data::defs::defs { DefKind, defBaseName, defCanonicalName, defKindIsType };
 import mir::full::full { FullProgram, FullRecord };
 import mir::full::records { EnvEntry, entryAt, envEntries };
-import mir::full::tokens { isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, refInnerAt, textAt, textStrAt, quotedAt, unwrapRefTokens, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
+import mir::full::tokens { genericParamsEnd, isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, refInnerAt, textAt, textStrAt, quotedAt, unwrapRefTokens, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::encode::wire { EnvLookup, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, isFnConstTokens, isModelBoxName, isModelSequenceName, noStorage, ownSplitEnv, protocolStorageOf, sourceSuffix, isModelSliceName };
@@ -20,6 +20,9 @@ impl Clone for FieldSpec { };
 struct VariantSpec { pub name: String, pub fields: List<FieldSpec> };
 impl Clone for VariantSpec { };
 
+struct VariantFields { pub name: String, pub fields: List<String> };
+impl Clone for VariantFields { };
+
 struct TypeDeclInfo {
     pub name: String,
     pub isStruct: Bool,
@@ -30,6 +33,7 @@ impl Clone for TypeDeclInfo { };
 
 struct TypeTable {
     pub decls: HashMap<String, TypeDeclInfo>,
+    pub baseEnumDecls: HashMap<String, List<VariantFields>>,
     pub order: List<String>,
     pub cacheStorage: StorageInfo,
     pub modelElems: HashMap<String, List<Token>>,
@@ -44,6 +48,7 @@ struct TypeTable {
 fn emptyTypeTable() -> TypeTable ~ {
     return TypeTable {
         decls: HashMap::new(),
+        baseEnumDecls: HashMap::new(),
         order: [],
         cacheStorage: noStorage(),
         modelElems: HashMap::new(),
@@ -229,10 +234,63 @@ fn isModelStorageTypeName(storage: &StorageInfo, tname: &String) -> Bool ~ {
     b = baseNameOf(tname);
     return isModelStorageBaseName(storage, &b);
 };
+fn bareVariantSuffix(name: &String) -> String ~ {
+    n = size(name.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; }] ~ {
+        b = toInt(get(&name.bytes, i));
+        if b = 60 { depth = depth + 1; }
+        else if b = 62 && depth > 0 { depth = depth - 1; }
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&name.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        i = i + 1;
+    };
+    if lastColon < 0 || lastColon + 2 > n { return clone(name); };
+    return name.slice(lastColon + 2, n);
+};
+struct ParsedFieldNames { pub names: List<String>, pub next: Int };
+fn parseFieldNameList(ts: &List<Token>, start: Int) -> Option<ParsedFieldNames> ~ {
+    if start < 0 || start >= size(ts) { return Option::None; };
+    n = numberAt(ts, start);
+    if n < 0 { return Option::None; };
+    out = [];
+    p = start + 1;
+    for i in 0..n {
+        if p >= size(ts) || !quotedAt(ts, p) { return Option::None; };
+        fname = textAt(ts, p);
+        te = typeEnd(ts, p + 1);
+        if te <= p + 1 || te > size(ts) { return Option::None; };
+        out.push(fname);
+        p = te;
+    };
+    return Option::Some { value: ParsedFieldNames { names: out, next: p } };
+};
+fn parseVariantFieldsList(ts: &List<Token>, start: Int) -> Option<List<VariantFields>> ~ {
+    if start < 0 || start >= size(ts) { return Option::None; };
+    vn = numberAt(ts, start);
+    if vn < 0 { return Option::None; };
+    variants = [];
+    p = start + 1;
+    if vn > 0 {
+        for i in 0..vn {
+            if p >= size(ts) || !quotedAt(ts, p) { return Option::None; };
+            vname = textAt(ts, p);
+            pfOpt = parseFieldNameList(ts, p + 1);
+            if pfOpt is Option::None { return Option::None; };
+            pf = (pfOpt as Option::Some).value;
+            variants.push(VariantFields { name: bareVariantSuffix(&vname), fields: pf.names });
+            p = pf.next;
+        };
+    };
+    if p != size(ts) { return Option::None; };
+    return Option::Some { value: variants };
+};
 // Keeps declaration order and storage metadata, but leaves all four reference
 // caches empty. Encoders needing those facts must use buildTypeTableFiltered.
 fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeModelStructs: Bool) -> TypeTable ~ {
     let decls: HashMap<String, TypeDeclInfo> = HashMap::new();
+    let baseEnumDecls: HashMap<String, List<VariantFields>> = HashMap::new();
     let modelElems: HashMap<String, List<Token>> = HashMap::new();
     let typeBaseNames: HashMap<String, String> = HashMap::new();
     let variantOwners: HashMap<String, String> = HashMap::new();
@@ -245,6 +303,18 @@ fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeMo
         };
     };
     order = [];
+    for rec in &program.generics {
+        ts = &rec.tokens;
+        if wordIs(ts, 0, "genericenum") && !baseEnumDecls.contains(&rec.name) {
+            at = genericParamsEnd(ts, 2);
+            if at >= 0 && at < size(ts) {
+                gvarsOpt = parseVariantFieldsList(ts, at);
+                if gvarsOpt is Option::Some {
+                    baseEnumDecls.insert(clone(rec.name), (gvarsOpt as Option::Some).value);
+                };
+            };
+        };
+    };
     for rec in &program.types {
         ts = &rec.tokens;
         tname = rec.name;
@@ -275,6 +345,17 @@ fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeMo
                 p = pf.next;
             };
             };
+            base = baseNameOf(&tname);
+            if !baseEnumDecls.contains(&base) {
+                vfields = [];
+                for vi in 0..size(&variants) {
+                    v = get(&variants, vi);
+                    fnames = [];
+                    for fi in 0..size(&v.fields) { fnames.push(clone(get(&v.fields, fi).name)); };
+                    vfields.push(VariantFields { name: bareVariantSuffix(&v.name), fields: fnames });
+                };
+                baseEnumDecls.insert(base, vfields);
+            };
             decls.insert(clone(tname), TypeDeclInfo {
                 name: clone(tname), isStruct: false, structFields: [], enumVariants: variants
             });
@@ -292,6 +373,7 @@ fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeMo
     };
     return TypeTable {
         decls: decls,
+        baseEnumDecls: baseEnumDecls,
         order: order,
         cacheStorage: clone(storage),
         modelElems: modelElems,
@@ -1001,6 +1083,7 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
     };
     midTable = TypeTable {
         decls: baseTable.decls,
+        baseEnumDecls: baseTable.baseEnumDecls,
         order: baseTable.order,
         cacheStorage: baseTable.cacheStorage,
         modelElems: baseTable.modelElems,
@@ -1026,6 +1109,7 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
     };
     return TypeTable {
         decls: midTable.decls,
+        baseEnumDecls: midTable.baseEnumDecls,
         order: midTable.order,
         cacheStorage: midTable.cacheStorage,
         modelElems: midTable.modelElems,

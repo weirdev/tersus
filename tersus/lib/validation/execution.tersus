@@ -1,12 +1,13 @@
+import std::bitset::bitset { BitSet };
 import validation::context { closeContext, knownVariant };
 import validation::evaluation { addOffsetFacts, builtinFacts, contextWithApplication, readThroughSequence, recordEvaluatedSize, recordEvaluatedValue, stateWithApplication, stateWithConstant };
 import validation::joins { mint, splitReadOverWrite };
-import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, DisequalityFact, EqualityFact, ExecutionState, ExecutionStep, ForallTemplate, LimitHints, OrderFact, StepOutcome, TemplateNode, TemplateRelation, TermAllocator, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef, VariantFact, emptyValidatorContext, fnBuiltin, isBuiltinFn, noLimitHints, sameRelation, sameTemplateNodeKind, sameValidatorFn, wireMaxScopeDepth };
+import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, DisequalityFact, EqualityFact, ExecutionState, ExecutionStep, ForallTemplate, LimitHints, OrderFact, StepOutcome, TemplateNode, TemplateNodeKind, TemplateRelation, TermAllocator, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef, VariantFact, emptyValidatorContext, fnBuiltin, isBuiltinFn, noLimitHints, sameRelation, sameTemplateNodeKind, sameValidatorFn, wireMaxScopeDepth };
 import validation::model { ArgumentsLookup, ExecutionResult, FactIndex, IntegerLookup, Minted, NearApplications, Saturation, Stepped, StepsRun, ValidatorGoal, ValueLookup };
 import validation::relations { boolAt, containsValue, emptyIntMap, equalArguments, hasEquality, intAt, leastClasses, sameSymbolId };
-import validation::saturation { noBlocked, noClosed, noDoneKeys, proveBySaturation };
+import validation::saturation { noBlocked, noClosed, noDoneKeys, proveBySaturation, templateDepends, templateUsesIndex };
 import validation::state { assumesForall, bindLocal, booleanCheck, localsUndone, stateLocalsBefore, noTemplates, resolveArguments, resolveValue, termInUse };
-import validation::validation { GoalSlice, Truncated, chainSlice, entailsGoal, goalSlice, goalTerms, indexFacts, linkedWithin, nearApplications, noFactIndex, termOfValInt, termOfValue, truncatedState, valueNear };
+import validation::validation { GoalSlice, Truncated, chainWalk, entailsGoal, extendGoalSlice, goalSlice, goalTerms, inContextOrder, indexFacts, linkedWithin, nearApplications, noFactIndex, termOfValInt, termOfValue, truncatedState, valueNear };
 import validation::valint { viAdd, viAsSmall, viEq, viIsNonNeg, viIsSmall, viIsZero, viLt, viNegOne, viOne, viSmall, viSub };
 
 
@@ -917,6 +918,285 @@ fn variantInSlices(context: &ValidatorContext, index: &FactIndex, term: Int, fam
     return false;
 };
 
+struct GuardSeeds { pub seeds: List<Int>, pub constSeeds: List<Int> };
+struct TemplateSides { pub inBody: BitSet, pub inGuard: BitSet };
+struct RelationCheck { pub holds: Bool, pub hints: LimitHints };
+
+fn sameIntArgs(a: &List<Int>, b: &List<Int>) -> Bool {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if get(a, i) != get(b, i) { return false; };
+    };
+    return true;
+};
+
+fn lookupExistingApp(context: &ValidatorContext, index: &FactIndex, function: &ValidatorFn, args: &List<Int>) -> ValueLookup {
+    if size(args) > 0 {
+        firstArg = get(args, 0);
+        at = index.applications.first.lookup(firstArg, -1);
+        walked = 0;
+        linkCount = size(index.applications.items);
+        while at >= 0 && at < size(index.applications.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+            p = get(index.applications.items, at);
+            if p >= 0 && p < size(context.applications) {
+                app = get(context.applications, p);
+                if sameValidatorFn(app.function, function) && sameIntArgs(app.arguments, args) {
+                    return ValueLookup::Found { term: app.id };
+                };
+            };
+            at = intAt(index.applications.next, at, -1);
+            walked = walked + 1;
+        };
+        return ValueLookup::Missing;
+    };
+    for p in 0..size(context.applications) {
+        app = get(context.applications, p);
+        if size(app.arguments) = 0 && sameValidatorFn(app.function, function) {
+            return ValueLookup::Found { term: app.id };
+        };
+    };
+    return ValueLookup::Missing;
+};
+
+fn markTemplateSides(template: &ForallTemplate) -> TemplateSides {
+    n = size(template.nodes);
+    inBody = BitSet::new();
+    inGuard = BitSet::new();
+    if template.body.left >= 0 && template.body.left < n { d0 = inBody.insert(template.body.left); };
+    if template.body.right >= 0 && template.body.right < n { d1 = inBody.insert(template.body.right); };
+    for gi in 0..size(template.guards) {
+        g = get(template.guards, gi);
+        if g.left >= 0 && g.left < n { d2 = inGuard.insert(g.left); };
+        if g.right >= 0 && g.right < n { d3 = inGuard.insert(g.right); };
+    };
+    for k in 0..n {
+        idx = n - 1 - k;
+        node = get(template.nodes, idx);
+        if node.kind is TemplateNodeKind::Call {
+            markB = inBody.contains(idx);
+            markG = inGuard.contains(idx);
+            if markB || markG {
+                for ai in 0..size(node.arguments) {
+                    arg = get(node.arguments, ai);
+                    if arg >= 0 && arg < idx {
+                        if markB { d4 = inBody.insert(arg); };
+                        if markG { d5 = inGuard.insert(arg); };
+                    };
+                };
+            };
+        };
+    };
+    return TemplateSides { inBody: inBody, inGuard: inGuard };
+};
+
+struct ResolvedTemplateNodes { pub ok: Bool, pub terms: List<Int>, pub has: List<Bool> };
+
+fn resolveTemplateNodes(state: &ExecutionState, index: &FactIndex, t: &ForallTemplate, inBody: &BitSet) -> ResolvedTemplateNodes [{ }] [{ affirm size(return.terms) = size(t.nodes); affirm size(return.has) = size(t.nodes); }] {
+    n = size(t.nodes);
+    nodeTerm = [];
+    nodeHas = [];
+    allOk = true;
+    for ni in 0..n [{ affirm size(nodeTerm) = ni; affirm size(nodeHas) = ni; }] {
+        node = get(t.nodes, ni);
+        term = 0;
+        has = false;
+        if allOk {
+            if node.kind is TemplateNodeKind::Value {
+                v = resolveValue(state, node.value);
+                if v is ValueLookup::Found {
+                    term = (v as ValueLookup::Found).term;
+                    has = true;
+                } else {
+                    allOk = false;
+                };
+            } else if (node.kind is TemplateNodeKind::Call) && inBody.contains(ni) {
+                args = [];
+                argsOk = true;
+                for ai in 0..size(node.arguments) {
+                    arg = get(node.arguments, ai);
+                    if arg >= 0 && arg < ni && get(nodeHas, arg) {
+                        args.push(get(nodeTerm, arg));
+                    } else {
+                        argsOk = false;
+                    };
+                };
+                if argsOk {
+                    foundApp = lookupExistingApp(state.context, index, node.function, args);
+                    if foundApp is ValueLookup::Found {
+                        term = (foundApp as ValueLookup::Found).term;
+                        has = true;
+                    };
+                };
+            };
+        };
+        nodeTerm.push(term);
+        nodeHas.push(has);
+    };
+    return ResolvedTemplateNodes { ok: allOk, terms: nodeTerm, has: nodeHas };
+};
+
+fn templateBodyRelevant(index: &FactIndex, known: &HashSet<Int>, inBody: &BitSet, terms: &List<Int>, has: &List<Bool>) -> Bool [{ affirm size(terms) = size(has); }] [{ }] {
+    n = size(terms);
+    for ni in 0..n {
+        if inBody.contains(ni) && get(has, ni) {
+            term = get(terms, ni);
+            if known.contains(term) && !index.constantAt.contains(term) {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+fn hasAnyZeroBinderTemplate(templates: &List<ForallTemplate>) -> Bool {
+    for i in 0..size(templates) {
+        t = get(templates, i);
+        if templateUsesIndex(t, templateDepends(t)) = false { return true; };
+    };
+    return false;
+};
+
+struct ZeroBinderCandidate { pub tplIdx: Int, pub sides: TemplateSides, pub terms: List<Int>, pub has: List<Bool> };
+
+fn collectZeroBinderCandidates(state: &ExecutionState, index: &FactIndex) -> List<ZeroBinderCandidate> {
+    out = [];
+    count = size(state.templates);
+    matchedZeroBinder = 0;
+    for back in 0..count {
+        if matchedZeroBinder < 96 {
+            tplIdx = count - 1 - back;
+            t = get(state.templates, tplIdx);
+            if templateUsesIndex(t, templateDepends(t)) = false {
+                matchedZeroBinder = matchedZeroBinder + 1;
+                sides = markTemplateSides(t);
+                res = resolveTemplateNodes(state, index, t, sides.inBody);
+                if res.ok {
+                    out.push(ZeroBinderCandidate { tplIdx: tplIdx, sides: sides, terms: res.terms, has: res.has });
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn templateGuardSeeds(state: &ExecutionState, index: &FactIndex, chainedWalk: &GoalSlice) -> GuardSeeds {
+    if hasAnyZeroBinderTemplate(state.templates) = false {
+        return GuardSeeds { seeds: [], constSeeds: [] };
+    };
+    candidates = collectZeroBinderCandidates(state, index);
+    if size(candidates) = 0 {
+        return GuardSeeds { seeds: [], constSeeds: [] };
+    };
+    known = clone(chainedWalk.reached);
+    for li in 0..size(chainedWalk.next) {
+        dRm = known.remove(get(chainedWalk.next, li));
+    };
+    wasCapped = chainedWalk.capped;
+    seeds = [];
+    seedSet = HashSet::new();
+    constSeeds = [];
+    constSet = HashSet::new();
+    fired = BitSet::new();
+    keepGoing = true;
+    for pass in 0..3 {
+        if keepGoing && size(seeds) < 32 {
+            added = 0;
+            for ci in 0..size(candidates) {
+                if size(seeds) < 32 && fired.contains(ci) = false {
+                    cand = get(candidates, ci);
+                    if cand.tplIdx >= 0 && cand.tplIdx < size(state.templates) && size(cand.terms) = size(cand.has) {
+                        if templateBodyRelevant(index, known, cand.sides.inBody, cand.terms, cand.has) {
+                            dFired = fired.insert(ci);
+                            t = get(state.templates, cand.tplIdx);
+                            n = size(t.nodes);
+                            for ni in 0..n {
+                                if ni < size(cand.terms) && ni < size(cand.has) {
+                                    if (cand.sides.inGuard.contains(ni) || cand.sides.inBody.contains(ni)) && get(cand.has, ni) {
+                                        node = get(t.nodes, ni);
+                                        if node.kind is TemplateNodeKind::Value {
+                                            term = get(cand.terms, ni);
+                                            if index.constantAt.contains(term) {
+                                                if !chainedWalk.reached.contains(term) && constSet.insert(term) { constSeeds.push(term); };
+                                            } else if size(seeds) < 32 {
+                                                if !known.contains(term) {
+                                                    dK = known.insert(term);
+                                                    if seedSet.insert(term) {
+                                                        seeds.push(term);
+                                                        added = added + 1;
+                                                    };
+                                                } else if wasCapped && cand.sides.inGuard.contains(ni) && seedSet.insert(term) {
+                                                    seeds.push(term);
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            if added = 0 { keepGoing = false; };
+        };
+    };
+    return GuardSeeds { seeds: seeds, constSeeds: constSeeds };
+};
+
+fn proveRelation(state: &ExecutionState, index: &FactIndex, relation: ValidatorRelation, a: Int, b: Int, quiet: Bool) -> RelationCheck {
+    sliced = checkInSlices(state.context, index, relation, a, b);
+    SliceAnswer { holds: ok, budget: rung, admitted: admitted, operations: operations, walk: walk } = sliced;
+    sliceCapped = walk.capped;
+    satCapped = false;
+    rowCapped = false;
+    if ok = false && quiet = false {
+        alloc = state.alloc;
+        chained = chainWalk(state.context, index, [a, b], lastRung(), walk);
+        sliceCapped = sliceCapped || chained.capped;
+        nearCtx = inContextOrder(state.context, chained);
+        ok = entailsGoal(nearCtx, localGoal(relation, a, b)) || booleanCheck(nearCtx, relation, a, b);
+        if ok = false {
+            near = ExecutionState { context: nearCtx, locals: clone(state.locals), templates: clone(state.templates), alloc: state.alloc, localLimit: state.localLimit };
+            if size(near.templates) > 0 {
+                saturations = 40;
+                if size(near.context.applications) > 250 { saturations = 24; };
+                satRes = proveBySaturation(Saturation { state: clone(near), births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, 8, saturations, noBlocked(), alloc);
+                ok = satRes.holds;
+                if ok = false && satRes.used >= saturations { satCapped = true; };
+                if ok = false {
+                    gs = templateGuardSeeds(state, index, chained);
+                    if size(gs.seeds) > 0 || size(gs.constSeeds) > 0 {
+                        extended = extendGoalSlice(chained, state.context, index, gs.seeds, gs.constSeeds, 512, 4);
+                        sliceCapped = sliceCapped || extended.capped;
+                        satNear = ExecutionState { context: inContextOrder(state.context, extended), locals: clone(state.locals), templates: clone(state.templates), alloc: state.alloc, localLimit: state.localLimit };
+                        extSaturations = 40;
+                        if size(satNear.context.applications) > 250 { extSaturations = 24; };
+                        extRes = proveBySaturation(Saturation { state: satNear, births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, 8, extSaturations, noBlocked(), alloc);
+                        ok = extRes.holds;
+                        if ok = false && extRes.used >= extSaturations { satCapped = true; };
+                    };
+                };
+            };
+            if ok = false {
+                budget = 16;
+                if size(near.context.applications) < 250 { budget = 24; };
+                rowRes = splitReadOverWrite(near, localGoal(relation, a, b), 3, budget, alloc);
+                ok = rowRes.holds;
+                if ok = false && rowRes.used >= budget { rowCapped = true; };
+            };
+        };
+    };
+    hints = noLimitHints();
+    if ok = false && quiet = false {
+        hints = LimitHints {
+            sliceCapped: sliceCapped,
+            satCapped: satCapped,
+            rowCapped: rowCapped,
+            templateCapped: size(state.templates) > 96,
+        };
+    };
+    return RelationCheck { holds: ok, hints: hints };
+};
+
 fn stepCheck(initial: ExecutionState, step: &ExecutionStep, i: Int, index: FactIndex) -> Stepped {
     state = initial;
     if step is ExecutionStep::Check {
@@ -929,41 +1209,9 @@ fn stepCheck(initial: ExecutionState, step: &ExecutionStep, i: Int, index: FactI
             if right is ValueLookup::Found {
                 a = (left as ValueLookup::Found).term;
                 b = (right as ValueLookup::Found).term;
-                sliced = checkInSlices(state.context, index, relation, a, b);
-                SliceAnswer { holds: ok, budget: rung, admitted: admitted, operations: operations, walk: walk } = sliced;
-                sliceCapped = walk.capped;
-                satCapped = false;
-                rowCapped = false;
-                if ok = false && quiet = false {
-                    alloc = state.alloc;
-                    near = nearState(state, index, a, b, walk);
-                    ok = entailsGoal(near.context, localGoal(relation, a, b)) || booleanCheck(near.context, relation, a, b);
-                    if ok = false && size(near.templates) > 0 {
-                        saturations = satBudgetDefault();
-                        if size(near.context.applications) > largeContextAppThreshold() { saturations = satBudgetLargeContext(); };
-                        satRes = proveBySaturation(Saturation { state: clone(near), births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, satMaxDepth(), saturations, noBlocked(), alloc);
-                        ok = satRes.holds;
-                        if ok = false && satRes.used >= saturations { satCapped = true; };
-                    };
-                    if ok = false {
-                        budget = rowSplitBudgetDefault();
-                        if size(near.context.applications) < largeContextAppThreshold() { budget = rowSplitBudgetSmallContext(); };
-                        rowRes = splitReadOverWrite(near, localGoal(relation, a, b), rowSplitMaxDepth(), budget, alloc);
-                        ok = rowRes.holds;
-                        if ok = false && rowRes.used >= budget { rowCapped = true; };
-                    };
-                };
-                if ok = false {
-                    hints = noLimitHints();
-                    if quiet = false {
-                        hints = LimitHints {
-                            sliceCapped: sliceCapped,
-                            satCapped: satCapped,
-                            rowCapped: rowCapped,
-                            templateCapped: size(state.templates) > templateHintThreshold(),
-                        };
-                    };
-                    return stepped(StepOutcome::Unproved { step: i, hints: hints }, state, index);
+                checkedRel = proveRelation(state, index, relation, a, b, quiet);
+                if checkedRel.holds = false {
+                    return stepped(StepOutcome::Unproved { step: i, hints: checkedRel.hints }, state, index);
                 };
                 checked = assumedState(state, index, relation, a, b);
                 return stepOk(checked, index);
@@ -971,10 +1219,6 @@ fn stepCheck(initial: ExecutionState, step: &ExecutionStep, i: Int, index: FactI
         };
     };
     return stepMalformed(i, state, index);
-};
-
-fn nearState(state: &ExecutionState, index: &FactIndex, a: Int, b: Int, walk: GoalSlice) -> ExecutionState {
-    return ExecutionState { context: chainSlice(state.context, index, [a, b], lastRung(), walk), locals: clone(state.locals), templates: clone(state.templates), alloc: state.alloc, localLimit: state.localLimit };
 };
 
 fn assumedState(state: ExecutionState, index: &FactIndex, relation: ValidatorRelation, a: Int, b: Int) -> ExecutionState {
