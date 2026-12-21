@@ -69,6 +69,17 @@ def corpus_case(file, name):
     return kind, body[:n], source[:int(source_len[7:])]
 
 
+def check_borrow_work(stderr, expected):
+    prefix = b'[PROF:E0] opt_borrow_work: '
+    lines = [line for line in stderr.splitlines() if line.startswith(prefix)]
+    if expected is None:
+        assert not lines, ('unoptimized replay ran borrow inference', lines)
+    else:
+        rounds, changed_rounds, params, calls = expected
+        fields = f'rounds={rounds} changed={changed_rounds} params={params} calls={calls}'.encode()
+        assert lines == [prefix + fields], (expected, lines)
+
+
 def exercise(tersus, clang, root):
     env = os.environ.copy()
     env.pop('TERSUS_DUMP_PASS_DIR', None)
@@ -95,7 +106,7 @@ def exercise(tersus, clang, root):
                 raise
             return None, exc.stdout or b'', exc.stderr or b''
 
-    def compare(name, source, expected, *, pack=False, changed=False, nonreturn=False, trap=False):
+    def compare(name, source, expected, *, pack=False, changed=False, nonreturn=False, trap=False, borrow_work=None):
         directory = root / name
         directory.mkdir()
         file = directory / 'input.tersus'
@@ -114,7 +125,14 @@ def exercise(tersus, clang, root):
             replay_req = directory / (mode + '.req')
             replay_req.write_bytes(b' '.join([*words[:3], mode.encode(), words[3]]) + nl + body)
             replay_env = env | {'TERSUS_INPROC_WORKERS': '0'} if framed else env
-            out = succeed([tersus, 'replay-pass', 'em', replay_req, '-o', '-'], env=replay_env)
+            args = [tersus, 'replay-pass', 'em', replay_req, '-o', '-']
+            if borrow_work is None:
+                out = succeed(args, env=replay_env)
+            else:
+                proc = command(args, env=replay_env | {'TERSUS_PROFILE': '1'})
+                assert proc.returncode == 0, proc.stderr
+                check_borrow_work(proc.stderr, borrow_work if mode == 'replay-check-opt' else None)
+                out = proc.stdout
             assert out.startswith(META), f'{name}/{mode}: wrong emission metadata'
             return out[len(META):]
 
@@ -154,6 +172,7 @@ def exercise(tersus, clang, root):
         else:
             assert a == (None if nonreturn else 0, expected, b''), (name, a)
         print(f'{name}: replay and behavior agree', flush=True)
+        return optimized, plain
 
     kind, expected, source = corpus_case('copies.tests', 'testCopies / peeks / immutable borrow of projection across owner overwrite stays sound')
     assert kind == b'KIND run-eq'
@@ -165,6 +184,44 @@ def exercise(tersus, clang, root):
     assert kind == b'KIND run-fail'
     compare('trap', source, expected, trap=True)
     compare('nonreturn', NONRETURN.encode(), b'', nonreturn=True)
+    compare('borrow-noop', b'return 42;\n', b'42\n', borrow_work=(1, 0, 0, 0))
+    # Signature changes alone unlock the next caller, even with no Move rewrites.
+    cascade = b'''struct Row { a: Int, b: Int, c: Int, d: Int };
+@noinline
+fn leaf(x: Row) -> Int { return x.a; };
+@noinline
+fn relay(x: Row) -> Int { return leaf(x); };
+@noinline
+fn outer(x: Row) -> Int { return relay(x); };
+return outer(Row { a: 42, b: 0, c: 0, d: 0 });
+'''
+    optimized, plain = compare('borrow-cascade', cascade, b'42\n', borrow_work=(3, 3, 3, 0))
+    outer = b'define hidden i64 @"fn.outer"('
+    assert b'%l.1' in next(line for line in optimized.splitlines() if line.startswith(outer))
+    assert b'%p.1' in next(line for line in plain.splitlines() if line.startswith(outer))
+
+    # A targeted owned-MIR test puts the leaf's pure Drop in its return block.
+    # The source normally lowers that Drop to a separate block, which is ineligible.
+    drop_src = root / 'borrow-drop-cascade.tersus'
+    row, sep, body = cascade.partition(b'\n')
+    drop_src.write_bytes(row + sep + b'impl Drop for Row { fn drop(self: Self) -> Int { return 0; }; };\n' + body)
+    owned = succeed([tersus, 'owned', drop_src], env=env)
+    read = b'assign 0 readfield copy 1 "Row" "a"\n'
+    chain = read + b'goto 2\nblock 1\nreturn\nblock 2\ndrop 1\ngoto 1\nend\n'
+    assert owned.count(chain) == 1, 'unexpected Drop lowering in the test fixture'
+    owned = owned.replace(chain, read + b'drop 1\nreturn\nend\n')
+    req = root / 'borrow-drop-cascade.req'
+    req.write_bytes(b'pass verify\n' + owned)
+    succeed([tersus, 'replay-pass', 'em', req], env=env)
+    req.write_bytes(b'pass optimize\n' + owned)
+    result = command([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env | {'TERSUS_PROFILE': '1'})
+    assert result.returncode == 0, result.stderr
+    check_borrow_work(result.stderr, (3, 3, 3, 3))
+    for callee in (b'leaf', b'relay', b'outer'):
+        assert b'call const fn "' + callee + b'" 1 copy 1 ' in result.stdout
+    assert result.stdout.splitlines().count(b'drop 1') == 1, 'expected one remaining caller Drop'
+    req.write_bytes(b'pass verify\n' + result.stdout)
+    succeed([tersus, 'replay-pass', 'em', req], env=env)
 
     req = root / 'ordinary-emit.req'
     req.write_bytes(b'pass emit replay-no-opt\n')
