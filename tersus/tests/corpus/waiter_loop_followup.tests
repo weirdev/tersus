@@ -1,0 +1,70 @@
+CASE waiter_loop_followup / cancellation and leading-kind pop preserve FIFO waker ownership
+KIND run-eq
+EXPECT 2
+0
+
+SOURCE 2601
+import std::async::waiter { WaitQueue };
+import std::atomic::atomic { AtomicInt, Ordering, load64Ord, rmw64Add };
+import std::task::task { RawWakerVTable, RawWaker, Waker };
+
+fn recordClone(p: Addr<Byte>) -> Int { return rmw64Add(Addr::toInt(p), 100, Ordering::Relaxed); };
+fn recordWake(p: Addr<Byte>) -> Int { return rmw64Add(Addr::toInt(p), 1000, Ordering::Relaxed); };
+fn inspectWaker(p: Addr<Byte>) -> Int { return load64Ord(Addr::toInt(p), Ordering::Relaxed); };
+fn recordDrop(p: Addr<Byte>) -> Int { return rmw64Add(Addr::toInt(p), 1, Ordering::Relaxed); };
+
+fn taggedWaker(p: Int) -> Waker [{ }] [{ }] {
+    return Waker::fromRaw(RawWaker {
+        data: Addr::fromInt(p),
+        vtable: RawWakerVTable { tag: 1, cloneFn: recordClone, wakeFn: recordWake, wakeByRefFn: inspectWaker, dropFn: recordDrop },
+    });
+};
+
+fn checkPair(q: &mut WaitQueue) -> Bool [{ }] [{ }] {
+    pair = q.popLeadingKind(1);
+    if size(&pair) != 2 { return false; };
+    return get(&pair, 0).wakeByRef() = 10 && get(&pair, 1).wakeByRef() = 30;
+};
+
+fn checkSingle(q: &mut WaitQueue, kind: Int, label: Int) -> Bool [{ }] [{ }] {
+    one = q.popLeadingKind(kind);
+    if size(&one) != 1 { return false; };
+    return get(&one, 0).wakeByRef() = label;
+};
+
+// This queue is private to the test, so calls need no owning spinlock.
+a = AtomicInt::new(10);
+b = AtomicInt::new(20);
+c = AtomicInt::new(30);
+d = AtomicInt::new(40);
+e = AtomicInt::new(50);
+q = WaitQueue::new();
+idA = q.registerKind(0, 1, taggedWaker(a.rawAddr()));
+idB = q.registerKind(0, 1, taggedWaker(b.rawAddr()));
+idC = q.registerKind(0, 1, taggedWaker(c.rawAddr()));
+idD = q.registerKind(0, 2, taggedWaker(d.rawAddr()));
+idE = q.registerKind(0, 1, taggedWaker(e.rawAddr()));
+
+cancelled = q.cancel(idB);
+dropped = b.load(Ordering::Relaxed);
+cancelledAgain = q.cancel(idB);
+afterCancel = q.len();
+pairOk = checkPair(&mut q);
+afterPair = q.len();
+
+// The first nonmatch remains at the front, even though a later waiter matches.
+missed = q.popLeadingKind(1);
+afterMiss = q.len();
+frontOk = checkSingle(&mut q, 2, 40);
+afterFront = q.len();
+tailOk = checkSingle(&mut q, 1, 50);
+afterTail = q.len();
+
+if !cancelled || cancelledAgain || dropped != 21 || afterCancel != 4 { return 1; };
+if !pairOk || afterPair != 2 { return 2; };
+if size(&missed) != 0 || afterMiss != 2 || !frontOk || afterFront != 1 { return 3; };
+if !tailOk || afterTail != 0 { return 4; };
+if a.load(Ordering::Relaxed) != 11 || b.load(Ordering::Relaxed) != 21 || c.load(Ordering::Relaxed) != 31 || d.load(Ordering::Relaxed) != 41 || e.load(Ordering::Relaxed) != 51 { return 5; };
+return 0;
+
+END
