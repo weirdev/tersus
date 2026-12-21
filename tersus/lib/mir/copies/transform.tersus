@@ -12,7 +12,7 @@ import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites,
 import std::core::types { Option };
 import mir::copies::keys { CopyCx, CopyKey, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf, traitBaseOf };
 import mir::copies::types { renameVariantTokens, renamesOf, substituteArg, substituteType, typeNameIn };
-import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, functionIndex, isReference, ownerOfType, resolveBound, target, unref };
+import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, isReference, ownerOfType, resolveBound, target, unref };
 import mir::copies::proofs { rewriteCopyPayload };
 
 struct CopyWalk {
@@ -36,14 +36,9 @@ fn shadowBindings(bindings: &List<CopyBinding>, header: &List<Token>, countAt: I
     for b in bindings { if !HashSet::contains(&hidden, &b.name) { out.push(clone(b)); }; };
     return out;
 };
-fn copyTypeContext(cx: &CopyCx, extra: List<CopyBinding>) -> CopyCx ~ {
+fn mergeExtraTypes(cx: &CopyCx, extra: List<CopyBinding>) -> List<CopyBinding> ~ {
     for b in &cx.types { extra.push(clone(b)); };
-    return CopyCx { types: extra, ..clone(cx) };
-};
-fn extraBlockTypes(cx: &CopyCx, id: Int) -> CopyCx ~ {
-    extra = HashMap::lookup(&cx.blockTypes, id, []);
-    if size(extra) = 0 { return clone(cx); };
-    return copyTypeContext(cx, extra);
+    return extra;
 };
 fn localStart(row: &List<Token>) -> Int ~ {
     if wordIs(row, 3, "some") { return 5; };
@@ -159,6 +154,27 @@ fn appendRows(rows: List<List<Token>>, more: &List<List<Token>>) -> List<List<To
 fn failedCopy(fun: FullFunction, arena: List<AstNode>, st: CopyWalk) -> CopiedFunction ~ {
     return CopiedFunction { fun: fun, needs: [], dispatch: [], arena: arena, error: st.error };
 };
+fn transformBlockWithExtra(program: &FullProgram, own: &CopyCx, extra: List<CopyBinding>, constants: &HashMap<Int,String>, fun: &FullFunction, body: &FullFunction, b: &FullBlock, blocks: List<WrittenBlock>, arena: List<AstNode>, st: &mut CopyWalk) -> WrittenBody ~ {
+    bc = CopyCx {
+        sh: own.sh, types: mergeExtraTypes(own, extra), sizes: clone(own.sizes),
+        lifted: clone(own.lifted), copy: clone(own.copy), chain: clone(own.chain),
+        blockTypes: HashMap::new(), localTypes: HashMap::new()
+    };
+    br = renamesOf(program, &bc, fun);
+    return transformBlock(program, &bc, &br, constants, fun, body, b, blocks, arena, st);
+};
+fn transformLoopWithExtra(program: &FullProgram, own: &CopyCx, extra: List<CopyBinding>, constants: &HashMap<Int,String>, fun: &FullFunction, loopTokens: List<Token>, arena: List<AstNode>, st: &mut CopyWalk) -> ProofRow ~ {
+    lc = CopyCx {
+        sh: own.sh, types: mergeExtraTypes(own, extra), sizes: clone(own.sizes),
+        lifted: clone(own.lifted), copy: clone(own.copy), chain: clone(own.chain),
+        blockTypes: HashMap::new(), localTypes: HashMap::new()
+    };
+    lr = renamesOf(program, &lc, fun);
+    payloads = transformPayloads(program, &lc, &lr, loopTokens, arena, st);
+    if !(*st).error.eqStr("") { return payloads; };
+    row = transformEnv(program, &lc, constants, &payloads.row, []);
+    return ProofRow { row: row, arena: payloads.arena };
+};
 fn transformFunction(program: &FullProgram, cx: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
     originalName = textAt(&fun.header, 1);
     if HashMap::contains(&cx.lifted, &originalName) {
@@ -167,7 +183,13 @@ fn transformFunction(program: &FullProgram, cx: &CopyCx, fun: FullFunction, aren
         if wordIs(&fun.header, returns + 1, "some") { end = typeEnd(&fun.header, end); };
         sizesAt = end + 1;
         typesAt = namesEnd(&fun.header, sizesAt) + 1;
-        own = CopyCx { types: shadowBindings(&cx.types, &fun.header, typesAt), sizes: shadowBindings(&cx.sizes, &fun.header, sizesAt), blockTypes: HashMap::new(), localTypes: HashMap::new(), ..clone(cx) };
+        own = CopyCx {
+            sh: cx.sh,
+            types: shadowBindings(&cx.types, &fun.header, typesAt),
+            sizes: shadowBindings(&cx.sizes, &fun.header, sizesAt),
+            lifted: clone(cx.lifted), copy: clone(cx.copy), chain: clone(cx.chain),
+            blockTypes: HashMap::new(), localTypes: HashMap::new()
+        };
         return transformFunctionWith(program, &own, fun, arena);
     };
     return transformFunctionWith(program, cx, fun, arena);
@@ -199,7 +221,9 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
             };
             extra = HashMap::lookup(&own.localTypes, id, []);
             if size(extra) > 0 {
-                for b in &own.types { extra.push(clone(b)); };
+                for bi in 0..size(&own.types) {
+                    if bi < size(&own.types) { extra.push(clone(get(&own.types, bi))); };
+                };
                 ty = substituteType(&ty, &own.sizes, &extra);
             } else { ty = substituteType(&ty, &own.sizes, &own.types); };
             if size(&program.assocTypes) > 0 { ty = normalizeProjType(&ty, &program.assocTypes, 64); };
@@ -227,9 +251,7 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
                 result = transformBlock(program, own, &renames, &constants, &fun, &body, b, blocks, arena, &mut st);
                 blocks = result.blocks; arena = result.arena;
             } else {
-                bc = copyTypeContext(own, extra);
-                br = renamesOf(program, &bc, &fun);
-                result = transformBlock(program, &bc, &br, &constants, &fun, &body, b, blocks, arena, &mut st);
+                result = transformBlockWithExtra(program, own, extra, &constants, &fun, &body, b, blocks, arena, &mut st);
                 blocks = result.blocks; arena = result.arena;
             };
             if !st.error.eqStr("") { return failedCopy(fun, arena, st); };
@@ -250,13 +272,10 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
                 row = transformEnv(program, own, &constants, &payloads.row, []);
                 loops.push(FullRecord { tokens: row, ..clone(loop) });
             } else {
-                lc = copyTypeContext(own, extra);
-                lr = renamesOf(program, &lc, &fun);
-                payloads = transformPayloads(program, &lc, &lr, clone(loop.tokens), arena, &mut st);
-                arena = payloads.arena;
+                lrOut = transformLoopWithExtra(program, own, extra, &constants, &fun, clone(loop.tokens), arena, &mut st);
+                arena = lrOut.arena;
                 if !st.error.eqStr("") { return failedCopy(fun, arena, st); };
-                row = transformEnv(program, &lc, &constants, &payloads.row, []);
-                loops.push(FullRecord { tokens: row, ..clone(loop) });
+                loops.push(FullRecord { tokens: lrOut.row, ..clone(loop) });
             };
         };
     };
@@ -710,12 +729,12 @@ fn transformEnv(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,Stri
             if p5i35 >= 0 {
                 entries.push(EnvEntry { name: clone(e.name), value: functionOperand(clone(*cx.lifted.valueRefAt(p5i35))) });
             } else {
-                if boundCallOf(&program.defs, &cx.boundCalls, &n) is Option::None {
-                    found = instanceAtIndexed(program, &cx.instances, &n);
+                if boundCallOf(&program.defs, (*cx.sh).boundCalls, &n) is Option::None {
+                    found = instanceAtIndexed(program, (*cx.sh).instances, &n);
                     if found is Option::Some {
                         fv = (found as Option::Some).value;
                         key = if size(cx.sizes) = 0 && size(cx.types) = 0 && size(&program.assocTypes) = 0 {
-                            concreteKey(&cx.fnDefs, &fv)
+                            concreteKey((*cx.sh).fnDefs, &fv)
                         } else {
                             args = [];
                             hasAssocE = size(&program.assocTypes) > 0;
@@ -725,11 +744,11 @@ fn transformEnv(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,Stri
                                 args.push(subE);
                             };
                             inst = CopyInstance { function: clone(fv.function), isBuiltin: fv.isBuiltin, args: args };
-                            concreteKey(&cx.fnDefs, &inst)
+                            concreteKey((*cx.sh).fnDefs, &inst)
                         };
                         if key is Option::Some {
                             kv = (key as Option::Some).value;
-                            entries.push(EnvEntry { name: clone(e.name), value: functionOperand(nameOf(&cx.named, &kv)) });
+                            entries.push(EnvEntry { name: clone(e.name), value: functionOperand(nameOf((*cx.sh).named, &kv)) });
                         };
                     } else { entries.push(clone(e)); };
                 };
