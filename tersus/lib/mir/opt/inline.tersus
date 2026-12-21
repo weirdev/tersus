@@ -1,19 +1,19 @@
-import data::codec::codec { Type };
+import data::codec::codec { GenericArg, Region, Type, typeNamedKey, taggedRegionVarsOf, taggedCloneVarsOf };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::meta::meta { FnKind, LocalKind, hasMirAttr };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, RefStep, swapRefRoot
+    Operand, Constant, Rvalue, RefStep, TypeDecl, declIndex, swapRefRoot
 };
-import mir::support::support { isAggregate, runtimeTypeKey };
+import mir::support::support { declName, isAggregate, declaredName, sizedArray, runtimeTypeKey };
 import mir::ownership::common {
-    needsDropFast, boolAt, intAtDef, makeBools, makeInts,
+    needsDropFast, interiorMutFast, boolAt, intAtDef, makeBools, makeInts,
     localSpan, intSetHas, intSetAdd, intSetInsert, operandLocal, successors,
     stmtDef, termDef, nextLocal, nextBlock, sortBlocks, isDropFunction
 };
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common {
-    OptIndex, typePureDropFast, stmtReadLocals, termReadLocals, fnUsesRawAddrOrSync,
+    OptIndex, typePureDropFast, stmtReadLocals, termReadLocals, isRawAddrOrSyncForOpt,
     localPosMap, blockPosMap, isExternFn, emptyIntList, emptyBoolList,
     safeSetIntList
 };
@@ -267,56 +267,285 @@ fn inferBorrowedParams(p: Program, ix: &OptIndex) -> Program ~ {
 };
 
 // ---- Small-function & trait-wrapper inlining ----
-fn isInlineCandidate(p: &Program, ix: &OptIndex, f: &Function) -> Bool ~ {
+// Conservative subset of emitter's `bytesIn(cx, t) > 0` so inlined borrowed aggregate
+// params are guaranteed to lower as 8-byte `alloca ptr` peek views (never stack copies).
+fn typeHasNonZeroBytesWith(p: &Program, nonEmptyDecl: &List<Bool>, t: &Type, depth: Int) -> Bool ~ {
+    if depth <= 0 { return false; };
+    if t is Type::TBlock { return false; };
+    if t is Type::TUninit { return typeHasNonZeroBytesWith(p, nonEmptyDecl, Box::unbox((t as Type::TUninit).inner), depth - 1); };
+    arr = sizedArray(t);
+    if arr.ok { return arr.length > 0 && typeHasNonZeroBytesWith(p, nonEmptyDecl, &arr.elem, depth - 1); };
+    if t is Type::TTuple {
+        for e in &(t as Type::TTuple).elems {
+            if typeHasNonZeroBytesWith(p, nonEmptyDecl, e, depth - 1) { return true; };
+        };
+        return false;
+    };
+    if t is Type::TNamed || t is Type::TVariant {
+        n = declaredName(&p.types, t);
+        if !n.ok { return false; };
+        di = declIndex(p, &n.text);
+        return di >= 0 && di < size(nonEmptyDecl) && get(nonEmptyDecl, di);
+    };
+    return true;
+};
+fn computeNonEmptyDecls(p: &Program) -> List<Bool> ~ {
+    nt = size(&p.types);
+    out = makeBools(nt, false);
+    for di in 0..nt [{ affirm size(out) = nt; }] {
+        if get(&p.types, di) is TypeDecl::DEnum { out.set(di, true); };
+    };
+    changed = true;
+    round = 0;
+    while changed && round < 16 [{ affirm round >= 0; affirm size(out) = nt; }] ~ {
+        changed = false;
+        for di in 0..nt [{ affirm size(out) = nt; }] {
+            if !get(&out, di) {
+                td = &get(p.types, di);
+                if (*td) is TypeDecl::DStruct {
+                    ds = (*td) as TypeDecl::DStruct;
+                    nz = false;
+                    for fld in &ds.fields {
+                        if !nz && typeHasNonZeroBytesWith(p, &out, &fld.ty, 8) { nz = true; };
+                    };
+                    if nz { out.set(di, true); changed = true; };
+                };
+            };
+        };
+        round = round + 1;
+    };
+    return out;
+};
+fn isNonEmptyAggregate(p: &Program, nonEmptyDecl: &List<Bool>, t: &Type) -> Bool ~ {
+    return isAggregate(t) && typeHasNonZeroBytesWith(p, nonEmptyDecl, t, 8);
+};
+fn findLocalPos(locals: &List<LocalDecl>, id: Int) -> Int [{ }] [{ }] {
+    for i in 0..size(locals) {
+        if get(locals, i).id = id { return i; };
+    };
+    return 0 - 1;
+};
+fn isUnsafeInlineIntrinsic(op: MirIntrinsic) -> Bool [{ }] [{ }] {
+    // Allow RawCell construction/unwrapping/borrowing wrappers while keeping atomics,
+    // raw pointer-int casts, refAddr (which preserves localOpen/localClose boundaries
+    // and caller readonly attributes), swap/replace, and thread/task spawns out-of-line.
+    if op is MirIntrinsic::CellNew || op is MirIntrinsic::CellIntoInner
+        || op is MirIntrinsic::CellBorrow || op is MirIntrinsic::CellBorrowMut {
+        return false;
+    };
+    return isRawAddrOrSyncForOpt(op);
+};
+fn isCustomAllocName(allocs: &HashSet<String>, nm: &String) -> Bool ~ {
+    if HashSet::contains(allocs, nm) { return true; };
+    n = size(&nm.bytes);
+    lt = nm.find(toByte(60), 0);
+    if lt > 0 && lt < n {
+        stem = nm.slice(0, lt);
+        return HashSet::contains(allocs, &stem);
+    };
+    return false;
+};
+fn genericArgsUseCustomAlloc(p: &Program, customAllocDecl: &List<Bool>, args: &List<GenericArg<Type>>, depth: Int) -> Bool ~ {
+    for arg in args {
+        match arg {
+            GenericArg::RegionArg { rg: rg } => {
+                if !(rg is Region::RSystem) { return true; };
+            },
+            GenericArg::TypeArg { ty: ty } => {
+                if typeUsesCustomAllocatorWith(p, customAllocDecl, ty, depth - 1) { return true; };
+            },
+            GenericArg::SizeArg { sz: sz } => { },
+            GenericArg::LifetimeArg { lt: lt } => { },
+        };
+    };
+    return false;
+};
+fn typeUsesCustomAllocatorWith(p: &Program, customAllocDecl: &List<Bool>, t: &Type, depth: Int) -> Bool ~ {
+    if depth <= 0 { return true; };
+    match t {
+        Type::TInt => { return false; },
+        Type::TByte => { return false; },
+        Type::TBool => { return false; },
+        Type::TWord { kind: k } => { return false; },
+        Type::TFloat { kind: k } => { return false; },
+        Type::TVar { n: n } => { return false; },
+        Type::TParam { name: nm, kind: k } => { return false; },
+        Type::TRef { inner: inner, lt: lt } => { return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(inner), depth - 1); },
+        Type::TMutRef { inner: inner, lt: lt } => { return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(inner), depth - 1); },
+        Type::TAddr { inner: inner } => { return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(inner), depth - 1); },
+        Type::TUninit { inner: inner } => { return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(inner), depth - 1); },
+        Type::TArray { elem: elem, size: sz } => { return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(elem), depth - 1); },
+        Type::TBlock { inner: inner, region: rg } => {
+            if !(rg is Region::RSystem) { return true; };
+            return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(inner), depth - 1);
+        },
+        Type::TTuple { elems: elems } => {
+            for e in elems {
+                if typeUsesCustomAllocatorWith(p, customAllocDecl, e, depth - 1) { return true; };
+            };
+            return false;
+        },
+        Type::TFn { args: args, ret: ret } => {
+            for a in args {
+                if typeUsesCustomAllocatorWith(p, customAllocDecl, a, depth - 1) { return true; };
+            };
+            return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(ret), depth - 1);
+        },
+        Type::TFnContract { args: args, ret: ret, contract: ct } => {
+            for a in args {
+                if typeUsesCustomAllocatorWith(p, customAllocDecl, a, depth - 1) { return true; };
+            };
+            return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(ret), depth - 1);
+        },
+        Type::TBoxedClosure { mode: mode, signature: sig, key: key } => {
+            return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(sig), depth - 1);
+        },
+        Type::TForall { sizes: szs, types: tys, body: body } => {
+            return typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(body), depth - 1);
+        },
+        Type::TProj { selfTy: sty, traitDef: td, traitName: tn, traitArgs: targs, assoc: assoc, assocArgs: aargs } => {
+            if typeUsesCustomAllocatorWith(p, customAllocDecl, Box::unbox(sty), depth - 1) { return true; };
+            if genericArgsUseCustomAlloc(p, customAllocDecl, targs, depth) { return true; };
+            return genericArgsUseCustomAlloc(p, customAllocDecl, aargs, depth);
+        },
+        Type::TNamed { defId: defId, base: base, args: args } => {
+            if isCustomAllocName(&p.meta.allocators, base) { return true; };
+            if size(args) > 0 {
+                if genericArgsUseCustomAlloc(p, customAllocDecl, args, depth) { return true; };
+                tnk = typeNamedKey(t);
+                if isCustomAllocName(&p.meta.allocators, &tnk) { return true; };
+            };
+            n = declaredName(&p.types, t);
+            if n.ok {
+                di = declIndex(p, &n.text);
+                if di >= 0 && di < size(customAllocDecl) && get(customAllocDecl, di) { return true; };
+            };
+            return false;
+        },
+        Type::TVariant { name: name } => {
+            n = declaredName(&p.types, t);
+            if n.ok {
+                if isCustomAllocName(&p.meta.allocators, &n.text) { return true; };
+                di = declIndex(p, &n.text);
+                if di >= 0 && di < size(customAllocDecl) && get(customAllocDecl, di) { return true; };
+            };
+            return false;
+        },
+    };
+};
+fn computeCustomAllocDecls(p: &Program) -> List<Bool> ~ {
+    nt = size(&p.types);
+    out = makeBools(nt, false);
+    for di in 0..nt [{ affirm size(out) = nt; }] {
+        dn = declName(&get(p.types, di));
+        if isCustomAllocName(&p.meta.allocators, &dn) { out.set(di, true); };
+    };
+    changed = true;
+    round = 0;
+    while changed && round < nt [{ affirm round >= 0; affirm size(out) = nt; }] ~ {
+        changed = false;
+        for di in 0..nt [{ affirm size(out) = nt; }] {
+            if !get(&out, di) {
+                td = &get(p.types, di);
+                uses = false;
+                if (*td) is TypeDecl::DStruct {
+                    ds = (*td) as TypeDecl::DStruct;
+                    for fld in &ds.fields {
+                        if !uses && typeUsesCustomAllocatorWith(p, &out, &fld.ty, 16) { uses = true; };
+                    };
+                } else {
+                    ed = (*td) as TypeDecl::DEnum;
+                    for v in &ed.variants {
+                        for fld in &v.fields {
+                            if !uses && typeUsesCustomAllocatorWith(p, &out, &fld.ty, 16) { uses = true; };
+                        };
+                    };
+                };
+                if uses { out.set(di, true); changed = true; };
+            };
+        };
+        round = round + 1;
+    };
+    return out;
+};
+fn localHasAllocTag(name: &String) -> Bool ~ {
+    n = size(&name.bytes);
+    if n < 2 { return false; };
+    at = name.find(toByte(64), 0);
+    if at < n {
+        rvs = taggedRegionVarsOf(name);
+        if size(&rvs) > 0 { return true; };
+    };
+    tilde = name.find(toByte(126), 0);
+    if tilde < n {
+        cvs = taggedCloneVarsOf(name);
+        if size(&cvs) > 0 { return true; };
+    };
+    return false;
+};
+fn borrowRootOfStmt(st: &Statement) -> Int [{ }] [{ }] {
+    if st is Statement::Assign {
+        if (st as Statement::Assign).rv is Rvalue::Borrow {
+            return ((st as Statement::Assign).rv as Rvalue::Borrow).root;
+        };
+    } else if st is Statement::Peek {
+        if (st as Statement::Peek).rv is Rvalue::Borrow {
+            return ((st as Statement::Peek).rv as Rvalue::Borrow).root;
+        };
+    };
+    return 0 - 1;
+};
+fn isInlineCandidate(p: &Program, ix: &OptIndex, nonEmptyDecl: &List<Bool>, customAllocDecl: &List<Bool>, f: &Function) -> Bool ~ {
     if isExternFn(f) || !f.hasReturn || size(f.blocks) = 0 { return false; };
     for a in &f.meta.attrs {
         if a.name.eqStr("noinline") || a.name.eqStr("cold") || (a.name.eqStr("inline") && a.hasArg && a.arg.eqStr("never")) {
             return false;
         };
     };
-    if size(f.mutBorrowed) > 0 || size(f.from) > 0 { return false; };
-    if fnUsesRawAddrOrSync(f) { return false; };
     if isDropFunction(p, &f.name) || HashMap::contains(&ix.cloneFns, &f.name) { return false; };
     isWrapper = f.meta.kind = FnKind::TraitCheck;
     maxBlocks = 3;
     maxStmts = 10;
     if isWrapper { maxBlocks = 4; maxStmts = 16; };
     if size(f.blocks) > maxBlocks { return false; };
-    // Never inline a callee whose borrowed param may hold interior mutability (or takes a borrowed
-    // param's address via `refAddr` / `Borrow`), since inlining binds borrowed params into a temp `Peek`.
-    for pid in &f.borrowed {
-        for d in &f.locals {
-            if d.id = pid && !typePureDropFast(p, ix, &d.ty) { return false; };
-        };
-    };
-    for blk in &f.blocks {
-        for st in &blk.stmts {
-            if st is Statement::Assign {
-                rv = (st as Statement::Assign).rv;
-                if rv is Rvalue::Borrow && intSetHas(&f.borrowed, (rv as Rvalue::Borrow).root) { return false; };
-                if rv is Rvalue::ListOp {
-                    op = (rv as Rvalue::ListOp).op;
-                    if op is MirIntrinsic::RefAddr { return false; };
-                };
-            };
-        };
-    };
+    if findLocalPos(&f.locals, 0) < 0 { return false; };
+
+    hasBorrowed = size(&f.borrowed) > 0;
     totalStmts = 0;
     totalCalls = 0;
     hasZeroBlock = false;
-    hasZeroLocal = false;
-    for d in &f.locals { if d.id = 0 { hasZeroLocal = true; }; };
-    if !hasZeroLocal { return false; };
+    hasBorrowOfBorrowed = false;
+    hasCallArgOfBorrowed = false;
     for b in &f.blocks {
         if b.id = 0 { hasZeroBlock = true; };
         totalStmts = totalStmts + size(b.stmts);
         if totalStmts > maxStmts { return false; };
         for st in &b.stmts {
             if st is Statement::Ghost || st is Statement::AssignRef || swapRefRoot(st) >= 0 { return false; };
+            if hasBorrowed {
+                sd = stmtDef(st);
+                if sd >= 0 && intSetHas(&f.borrowed, sd) { return false; };
+                if st is Statement::Drop && intSetHas(&f.borrowed, (st as Statement::Drop).local) { return false; };
+                if st is Statement::Dissolve && intSetHas(&f.borrowed, (st as Statement::Dissolve).local) { return false; };
+            };
             if st is Statement::Assign {
                 rv = (st as Statement::Assign).rv;
                 if rv is Rvalue::PackClosure || rv is Rvalue::Copy { return false; };
+                if rv is Rvalue::ListOp && isUnsafeInlineIntrinsic((rv as Rvalue::ListOp).op) { return false; };
+                if hasBorrowed && rv is Rvalue::Borrow && intSetHas(&f.borrowed, (rv as Rvalue::Borrow).root) {
+                    hasBorrowOfBorrowed = true;
+                };
+            } else if st is Statement::Peek {
+                rv = (st as Statement::Peek).rv;
+                if rv is Rvalue::ListOp && isUnsafeInlineIntrinsic((rv as Rvalue::ListOp).op) { return false; };
+                if hasBorrowed && rv is Rvalue::Borrow && intSetHas(&f.borrowed, (rv as Rvalue::Borrow).root) {
+                    hasBorrowOfBorrowed = true;
+                };
             };
+        };
+        if hasBorrowed {
+            td = termDef(&b.term);
+            if td >= 0 && intSetHas(&f.borrowed, td) { return false; };
         };
         if b.term is Terminator::Call {
             totalCalls = totalCalls + 1;
@@ -325,9 +554,83 @@ fn isInlineCandidate(p: &Program, ix: &OptIndex, f: &Function) -> Bool ~ {
             if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
                 if ((c.callee as Operand::Const).value as Constant::CFn).name = f.name { return false; };
             };
+            if hasBorrowed {
+                for ca in &c.args {
+                    cal = operandLocal(ca);
+                    if cal >= 0 && intSetHas(&f.borrowed, cal) {
+                        hasCallArgOfBorrowed = true;
+                    };
+                };
+            };
         };
     };
-    return hasZeroBlock;
+    if !hasZeroBlock { return false; };
+
+    // Never inline callees with custom-allocator locals, non-System region types, or
+    // `@region`/`~clone` local tags: inlineIntoFunction strips local names, which would
+    // break emit's resolveAllocLocalWith across nested `with alloc` scopes.
+    for d in &f.locals {
+        if d.named && localHasAllocTag(&d.name) { return false; };
+        if typeUsesCustomAllocatorWith(p, customAllocDecl, &d.ty, 16) { return false; };
+    };
+
+    // Borrowed non-empty aggregate params lower as 8-byte `alloca ptr` peek views in-place,
+    // so interior-mutable types, `&self` field borrows, `from` returns, and `&mut self`
+    // delegation wrappers are sound as long as the param itself is never reassigned/dropped.
+    // Scalar and ZST borrowed params still copy on `Peek`, so keep strict guards for them
+    // (including disallowing forwarding them to any sub-call where their address could be taken).
+    if hasBorrowed {
+        for pid in &f.borrowed {
+            lp = findLocalPos(&f.locals, pid);
+            if lp < 0 || lp >= size(&f.locals) { return false; };
+            pty = &get(f.locals, lp).ty;
+            if !isNonEmptyAggregate(p, nonEmptyDecl, pty) {
+                if !typePureDropFast(p, ix, pty) { return false; };
+                if intSetHas(&f.mutBorrowed, pid) || intSetHas(&f.from, pid) { return false; };
+            };
+        };
+        if hasBorrowOfBorrowed {
+            for b in &f.blocks {
+                for st in &b.stmts {
+                    br = borrowRootOfStmt(st);
+                    if br >= 0 && intSetHas(&f.borrowed, br) {
+                        lp = findLocalPos(&f.locals, br);
+                        if lp < 0 || lp >= size(&f.locals) || !isNonEmptyAggregate(p, nonEmptyDecl, &get(f.locals, lp).ty) {
+                            return false;
+                        };
+                    };
+                };
+            };
+        };
+        if hasCallArgOfBorrowed {
+            for b in &f.blocks {
+                if b.term is Terminator::Call {
+                    c = b.term as Terminator::Call;
+                    for ca in &c.args {
+                        cal = operandLocal(ca);
+                        if cal >= 0 && intSetHas(&f.borrowed, cal) {
+                            lp = findLocalPos(&f.locals, cal);
+                            if lp < 0 || lp >= size(&f.locals) || !isNonEmptyAggregate(p, nonEmptyDecl, &get(f.locals, lp).ty) {
+                                return false;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    for mpid in &f.mutBorrowed {
+        if !intSetHas(&f.borrowed, mpid) { return false; };
+    };
+    for fpid in &f.from {
+        if !intSetHas(&f.borrowed, fpid) {
+            lp = findLocalPos(&f.locals, fpid);
+            if lp < 0 || lp >= size(&f.locals) { return false; };
+            pty = &get(f.locals, lp).ty;
+            if !(pty is Type::TRef) && !(pty is Type::TMutRef) { return false; };
+        };
+    };
+    return true;
 };
 fn shiftOperand(o: &Operand, loff: Int) -> Operand [{ }] [{ }] {
     match o {
@@ -349,7 +652,14 @@ fn shiftSteps(steps: &List<RefStep>, loff: Int) -> List<RefStep> ~ {
     };
     return out;
 };
-fn shiftRvalue(rv: &Rvalue, loff: Int) -> Rvalue ~ {
+fn isBorrowedNonRefLocal(callee: &Function, l: Int) -> Bool ~ {
+    if !intSetHas(&callee.borrowed, l) { return false; };
+    lp = findLocalPos(&callee.locals, l);
+    if lp < 0 || lp >= size(&callee.locals) { return false; };
+    ty = &get(callee.locals, lp).ty;
+    return !(ty is Type::TRef) && !(ty is Type::TMutRef);
+};
+fn shiftRvalue(rv: &Rvalue, loff: Int, callee: &Function) -> Rvalue ~ {
     match rv {
         Rvalue::Use { o: o } => { return Rvalue::Use { o: shiftOperand(o, loff) }; },
         Rvalue::BinaryOp { op: op, a: a, b: b } => { return Rvalue::BinaryOp { op: op, a: shiftOperand(a, loff), b: shiftOperand(b, loff) }; },
@@ -365,13 +675,18 @@ fn shiftRvalue(rv: &Rvalue, loff: Int) -> Rvalue ~ {
         Rvalue::TakeField { local: l, defId: defId, name: n, field: f } => { return Rvalue::TakeField { local: l + loff, defId: defId, name: clone(n), field: clone(f) }; },
         Rvalue::TakeTupleIndex { local: l, index: index } => { return Rvalue::TakeTupleIndex { local: l + loff, index: index }; },
         Rvalue::Borrow { root: r, steps: steps, mutable: m } => { return Rvalue::Borrow { root: r + loff, steps: shiftSteps(steps, loff), mutable: m }; },
-        Rvalue::Deref { o: o } => { return Rvalue::Deref { o: shiftOperand(o, loff) }; },
+        Rvalue::Deref { o: o } => {
+            if o is Operand::Copy && isBorrowedNonRefLocal(callee, (o as Operand::Copy).local) {
+                return Rvalue::Use { o: shiftOperand(o, loff) };
+            };
+            return Rvalue::Deref { o: shiftOperand(o, loff) };
+        },
     };
 };
-fn shiftStmt(st: &Statement, loff: Int) -> Statement ~ {
+fn shiftStmt(st: &Statement, loff: Int, callee: &Function) -> Statement ~ {
     match st {
-        Statement::Assign { local: d, rv: rv } => { return Statement::Assign { local: d + loff, rv: shiftRvalue(rv, loff) }; },
-        Statement::Peek { local: d, rv: rv } => { return Statement::Peek { local: d + loff, rv: shiftRvalue(rv, loff) }; },
+        Statement::Assign { local: d, rv: rv } => { return Statement::Assign { local: d + loff, rv: shiftRvalue(rv, loff, callee) }; },
+        Statement::Peek { local: d, rv: rv } => { return Statement::Peek { local: d + loff, rv: shiftRvalue(rv, loff, callee) }; },
         Statement::Drop { local: l } => { return Statement::Drop { local: l + loff }; },
         Statement::Ghost { id: id } => { return Statement::Ghost { id: id }; },
         Statement::Dissolve { local: l } => { return Statement::Dissolve { local: l + loff }; },
@@ -382,36 +697,79 @@ fn shiftStmt(st: &Statement, loff: Int) -> Statement ~ {
             for x in ls { nls.push(x + loff); };
             return Statement::ScopeEnd { guard: ng, locals: nls };
         },
-        Statement::AssignRef { local: l, steps: steps, rv: rv } => { return Statement::AssignRef { local: l + loff, steps: shiftSteps(steps, loff), rv: shiftRvalue(rv, loff) }; },
+        Statement::AssignRef { local: l, steps: steps, rv: rv } => { return Statement::AssignRef { local: l + loff, steps: shiftSteps(steps, loff), rv: shiftRvalue(rv, loff, callee) }; },
     };
+};
+fn sameTypeFast(a: &Type, b: &Type) -> Bool ~ {
+    if a is Type::TInt { return b is Type::TInt; };
+    if a is Type::TBool { return b is Type::TBool; };
+    if a is Type::TByte { return b is Type::TByte; };
+    if a is Type::TRef {
+        if !(b is Type::TRef) { return false; };
+        return sameTypeFast(Box::unbox((a as Type::TRef).inner), Box::unbox((b as Type::TRef).inner));
+    };
+    if a is Type::TMutRef {
+        if !(b is Type::TMutRef) { return false; };
+        return sameTypeFast(Box::unbox((a as Type::TMutRef).inner), Box::unbox((b as Type::TMutRef).inner));
+    };
+    if a is Type::TAddr {
+        if !(b is Type::TAddr) { return false; };
+        return sameTypeFast(Box::unbox((a as Type::TAddr).inner), Box::unbox((b as Type::TAddr).inner));
+    };
+    if a is Type::TNamed {
+        if !(b is Type::TNamed) { return false; };
+        na = a as Type::TNamed;
+        nb = b as Type::TNamed;
+        if na.base != nb.base || size(&na.args) != size(&nb.args) { return false; };
+        if size(&na.args) = 0 { return true; };
+    };
+    return sameType(a, b);
+};
+// 0 = incompatible, 1 = direct value (`Peek Use`), 2 = reference arg (`Peek Deref`)
+fn borrowedArgMatchKind(aty: &Type, pty: &Type, isMutParam: Bool) -> Int ~ {
+    if isMutParam {
+        if aty is Type::TMutRef && sameTypeFast(Box::unbox((aty as Type::TMutRef).inner), pty) { return 2; };
+        return 0;
+    };
+    if aty is Type::TRef {
+        if sameTypeFast(Box::unbox((aty as Type::TRef).inner), pty) { return 2; };
+        if sameTypeFast(aty, pty) { return 1; };
+        return 0;
+    };
+    if aty is Type::TMutRef {
+        if sameTypeFast(Box::unbox((aty as Type::TMutRef).inner), pty) { return 2; };
+        if sameTypeFast(aty, pty) { return 1; };
+        return 0;
+    };
+    if sameTypeFast(aty, pty) { return 1; };
+    return 0;
 };
 fn canInlineCallSite(caller: &Function, callerLpos: &List<Int>, callee: &Function, args: &List<Operand>, dest: Int) -> Bool ~ {
     if caller.name = callee.name || size(args) != size(callee.params) { return false; };
     if intSetHas(&caller.mutBorrowed, dest) { return false; };
     dp = intAtDef(callerLpos, dest, 0 - 1);
     if dp < 0 || dp >= size(caller.locals) { return false; };
-    if !sameType(get(&caller.locals, dp).ty, &callee.returns) { return false; };
+    if !sameTypeFast(&get(caller.locals, dp).ty, &callee.returns) { return false; };
 
-    cspan = localSpan(&callee.locals);
-    clpos = localPosMap(&callee.locals, cspan);
     for k in 0..size(callee.params) {
         pid = get(&callee.params, k);
         arg = get(args, k);
-        pp = intAtDef(&clpos, pid, 0 - 1);
+        pp = findLocalPos(&callee.locals, pid);
         if pp < 0 || pp >= size(callee.locals) { return false; };
-        pty = get(&callee.locals, pp).ty;
+        pty = &get(callee.locals, pp).ty;
         if intSetHas(&callee.borrowed, pid) {
             if !(arg is Operand::Copy) { return false; };
             al = (arg as Operand::Copy).local;
             ap = intAtDef(callerLpos, al, 0 - 1);
             if ap < 0 || ap >= size(caller.locals) { return false; };
-            if !sameType(get(&caller.locals, ap).ty, &pty) { return false; };
+            aty = &get(caller.locals, ap).ty;
+            if borrowedArgMatchKind(aty, pty, intSetHas(&callee.mutBorrowed, pid)) = 0 { return false; };
         } else {
             al = operandLocal(arg);
             if al >= 0 {
                 ap = intAtDef(callerLpos, al, 0 - 1);
                 if ap < 0 || ap >= size(caller.locals) { return false; };
-                if !sameType(get(&caller.locals, ap).ty, &pty) { return false; };
+                if !sameTypeFast(&get(caller.locals, ap).ty, pty) { return false; };
             };
         };
     };
@@ -419,6 +777,19 @@ fn canInlineCallSite(caller: &Function, callerLpos: &List<Int>, callee: &Functio
 };
 fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: &HashMap<String, Int>) -> Function ~ {
     if isExternFn(&caller) || size(caller.blocks) = 0 { return caller; };
+    hasCand = false;
+    for b in &caller.blocks {
+        if !hasCand && b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                if ((c.callee as Operand::Const).value as Constant::CFn).name != caller.name
+                    && HashMap::contains(candidates, &((c.callee as Operand::Const).value as Constant::CFn).name) {
+                    hasCand = true;
+                };
+            };
+        };
+    };
+    if !hasCand { return caller; };
     span = localSpan(&caller.locals);
     callerLpos = localPosMap(&caller.locals, span);
     nLocal = nextLocal(&caller.locals);
@@ -456,7 +827,20 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
                                 pid = get(&(*callee).params, k);
                                 arg = get(&c.args, k);
                                 if intSetHas(&(*callee).borrowed, pid) {
-                                    stmts.push(Statement::Peek { local: pid + loff, rv: Rvalue::Use { o: clone(arg) } });
+                                    mk = 1;
+                                    if arg is Operand::Copy {
+                                        al = (arg as Operand::Copy).local;
+                                        ap = intAtDef(&callerLpos, al, 0 - 1);
+                                        pp = findLocalPos(&(*callee).locals, pid);
+                                        if ap >= 0 && ap < size(&caller.locals) && pp >= 0 && pp < size(&(*callee).locals) {
+                                            mk = borrowedArgMatchKind(&get(caller.locals, ap).ty, &get((*callee).locals, pp).ty, intSetHas(&(*callee).mutBorrowed, pid));
+                                        };
+                                    };
+                                    if mk = 2 {
+                                        stmts.push(Statement::Peek { local: pid + loff, rv: Rvalue::Deref { o: clone(arg) } });
+                                    } else {
+                                        stmts.push(Statement::Peek { local: pid + loff, rv: Rvalue::Use { o: clone(arg) } });
+                                    };
                                 } else {
                                     stmts.push(Statement::Assign { local: pid + loff, rv: Rvalue::Use { o: clone(arg) } });
                                 };
@@ -465,10 +849,10 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
                         blocks.push(MirBlock { id: b.id, stmts: stmts, term: Terminator::Goto { block: boff } });
 
                         // Emit shifted callee blocks
-                        retOwns = needsDropFast(p, &ix.own, &(*callee).returns);
+                        retMoves = needsDropFast(p, &ix.own, &(*callee).returns) || interiorMutFast(p, &ix.own, &(*callee).returns);
                         for cb in &(*callee).blocks {
                             cstmts = [];
-                            for st in &cb.stmts { cstmts.push(shiftStmt(st, loff)); };
+                            for st in &cb.stmts { cstmts.push(shiftStmt(st, loff, callee)); };
                             cterm = Terminator::Unreachable;
                             match cb.term {
                                 Terminator::Goto { block: t } => { cterm = Terminator::Goto { block: t + boff }; },
@@ -480,7 +864,7 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
                                 },
                                 Terminator::Return => {
                                     retOp = Operand::Copy { local: loff };
-                                    if retOwns { retOp = Operand::Move { local: loff }; };
+                                    if retMoves { retOp = Operand::Move { local: loff }; };
                                     cstmts.push(Statement::Assign { local: c.dest, rv: Rvalue::Use { o: retOp } });
                                     cterm = Terminator::Goto { block: c.next };
                                 },
@@ -501,14 +885,17 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
     return Function { locals: locals, blocks: sortBlocks(&blocks), ..caller };
 };
 fn inlineSmallFunctions(p: Program, ix: &OptIndex) -> Program ~ {
+    if size(&p.functions) = 0 { return p; };
+    nonEmptyDecl = computeNonEmptyDecls(&p);
+    customAllocDecl = computeCustomAllocDecls(&p);
     candidates = HashMap::new();
     for i in 0..size(&p.functions) {
         f = &get(p.functions, i);
-        if isInlineCandidate(&p, ix, f) {
+        if isInlineCandidate(&p, ix, &nonEmptyDecl, &customAllocDecl, f) {
             candidates.insert(clone((*f).name), i);
         };
     };
-    if size(p.functions) = 0 { return p; };
+    if candidates.size() = 0 { return p; };
     newFns = [];
     for f in &p.functions {
         newFns.push(inlineIntoFunction(&p, ix, clone(f), &candidates));
