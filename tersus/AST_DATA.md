@@ -328,6 +328,9 @@ plain function signature.
 
 `Type TYPE` and `Size SIZE` use the exact MIR recursive codecs and Tersus
 `Type`/`Size` enums, including the MIR `TNamed`'s preserved argument tokens.
+A builtin-scheme lang-item or model placeholder (`TNamed` with an empty base
+and `defId <= -2`) is written `namedid <defId> <count> <args>...` instead of
+`named`, so its identity survives the builtins round trip.
 The builtin's `Arg` is structural even when its type contains such a named
 type. `DataCodec` shares Haskell quoting, token parsing and type/size output
 with `MirData`; the AST reader adds strict numeric, count and UTF-8 checks.

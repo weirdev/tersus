@@ -18,7 +18,7 @@ import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, ch
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings, patFields, patternLineCol };
 import elaborate::refs { CallView, assignPlaceForm, callViewOf, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
+import elaborate::state { StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
 import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, templateOf, wherePredsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     nr = nodeRef(&st.nodes, s);
@@ -2732,16 +2732,9 @@ fn fnSigOfSystemRegion(st: &mut St, ps: Int, sigNode: Int) -> FnSig writes(st) ~
 fn fnSigOf(st: &mut St, ps: Int, sigNode: Int) -> FnSig writes(st) ~ {
     sig = signatureOf(&st.nodes, sigNode);
     sizes = namesText(&st.nodes, sig.ss);
-    addCtx = false;
-    if !st.inTrait && st.currentRegion < 0 {
-        lp = protocolStr(st, "List");
-        gIdx = st.generics.lookupIndex(&lp);
-        if gIdx >= 0 {
-            g = st.generics.valueRefAt(gIdx);
-            gn = size(&(*g).params);
-            addCtx = gn > 0 && isRegionParamName(&get((*g).params, gn - 1));
-        };
-    };
+    allocProto = protocolStr(st, "Allocator");
+    hasAlloc = !st.implicitRegions.isEmpty() || !allocProto.isEmpty();
+    addCtx = !st.inTrait && st.currentRegion < 0 && hasAlloc;
     outerSigReg = st.currentRegion;
     pushedCtx = false;
     if addCtx {
@@ -2778,14 +2771,18 @@ fn fnSigOf(st: &mut St, ps: Int, sigNode: Int) -> FnSig writes(st) ~ {
     return FnSig { params: namesText(&st.nodes, ps), ptys: ptys, rty: retTy, sizes: sizes, types: namesText(&st.nodes, sig.ps), writes: namesText(&st.nodes, sig.ws), froms: namesText(&st.nodes, sig.fs) };
 };
 
-// Whether a non-reference return type can carry transitive loans (currently @lang("thread"))
+// Whether a non-reference return type carries a non-'static lifetime parameter and can carry transitive loans (`from(...)`)
 fn isLoanCarryingHandleTy(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
     if x.kind = TyKind::Named {
-        tp = protocolStr(st, "Thread");
-        if !tp.isEmpty() {
-            return tp.sameString(&x.name) || baseNameOf(&x.name).same(tp);
+        for i in 0..size(&x.args) {
+            if i < size(&x.args) {
+                a = resolve(st, get(&x.args, i));
+                if isLifetime(st, a) && kindOf(st, a) != TyKind::LifetimeStatic {
+                    return true;
+                };
+            };
         };
     };
     return false;

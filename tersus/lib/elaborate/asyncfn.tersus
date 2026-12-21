@@ -1,8 +1,9 @@
-import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptTermination, AstProof, AstProofs, AstRule, AstSignature, AstStatement, AstTypes, AstValidation, AstValidations, AstValue, AstVariant, AstVariants };
-import data::codec::codec { catStrS, catSStr, catStrings, isLifetimeParamName, isRegionParamName, regionParamBase };
+import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptTermination, AstProof, AstProofs, AstRule, AstSignature, AstStatement, AstTypes, AstValidation, AstValidations, AstValue, AstVariant, AstVariants, AstWherePred };
+import data::codec::codec { GenericArg, Type, catStrS, catSStr, catStrings, isLifetimeParamName, isRegionParamName, regionParamBase };
+import data::defs::defs { DefKind };
 import data::intrinsics::intrinsics { AstPrim };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitType, emitTypes, emitVar };
-import elaborate::records { childRefs, listItems, nameText, nativeFn, nodeIn };
+import elaborate::records { childRefs, codecInterface, codecLifetime, codecRegion, codecSize, codecTypeAt, fromCodec, listItems, nameText, nativeFn, nodeIn, signatureOf };
 import elaborate::refs { putRefResult };
 import elaborate::state { StrPair, TyKind, isSizeKind, BoundInfo, CtorInfo, DeclAttr, FnSig, ImplArgs, ImplAssocType, ProjEq, St, TE, Template, Ty, addTyIn, enumGeneric, fnTy, indexIn, instanceName, isStaticRefTy, kindOf, lParam, namedTy, nth, protocolName, protocolStr, rParam, resolve, structGenericWith, typeError, takeNames, takeTeTypes };
 fn asyncNoFacts() -> List<String> ~ { return [String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new()]; };
@@ -598,9 +599,149 @@ fn emitPublicFields(st: St, names: &List<String>, tys: &List<Int>) -> St ~ {
     return st;
 };
 
+fn isSelfCodecType(t: &Type) -> Bool ~ {
+    if t is Type::TParam { return (t as Type::TParam).name.eqStr("Self"); };
+    if t is Type::TNamed { return (t as Type::TNamed).base.eqStr("Self"); };
+    return false;
+};
+
+fn asyncSpecPredBase(st: &St, futureProto: &String) -> String ~ {
+    if size(&futureProto.bytes) = 0 { return String::new(); };
+    whNode = HashMap::lookup(&st.traitWhere, futureProto, 0 - 1);
+    if whNode >= 0 {
+        for pid in listItems(&st.nodes, whNode) {
+            pnode = nodeIn(&st.nodes, pid);
+            if pnode is AstNode::WherePred && (pnode as AstNode::WherePred).value is AstWherePred::TypeBound {
+                tb = (pnode as AstNode::WherePred).value as AstWherePred::TypeBound;
+                tc = codecTypeAt(&st.nodes, tb.ty);
+                if tc is Type::TProj {
+                    tp = tc as Type::TProj;
+                    if tp.assoc.eqStr("Spec") && isSelfCodecType(&*tp.selfTy) {
+                        for bid in listItems(&st.nodes, tb.bs) {
+                            bnode = nodeIn(&st.nodes, bid);
+                            if bnode is AstNode::Bound {
+                                return nameText(&st.nodes, (bnode as AstNode::Bound).value.n);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    taIdx = st.traitAssocTypes.lookupIndex(futureProto);
+    if taIdx >= 0 {
+        tas = st.traitAssocTypes.valueRefAt(taIdx);
+        for i in 0..size(tas) {
+            if i < size(tas) {
+                ta = &get(*tas, i);
+                if (*ta).name.eqStr("Spec") && (*ta).boundsNode >= 0 {
+                    for bid in listItems(&st.nodes, (*ta).boundsNode) {
+                        bnode = nodeIn(&st.nodes, bid);
+                        if bnode is AstNode::Bound {
+                            return nameText(&st.nodes, (bnode as AstNode::Bound).value.n);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return String::new();
+};
+
+fn asyncSubstOutputCodec(st: St, t: &Type, outputTy: Int) -> St ~ {
+    if t is Type::TProj {
+        tp = t as Type::TProj;
+        if tp.assoc.eqStr("Output") && isSelfCodecType(&*tp.selfTy) {
+            st.ty = outputTy;
+            return st;
+        };
+    };
+    if t is Type::TNamed {
+        tn = t as Type::TNamed;
+        let outArgs: List<Int> = [];
+        for arg in &tn.args {
+            match arg {
+                GenericArg::SizeArg { sz: sv } => { outArgs.push(codecSize(&mut st, sv)); },
+                GenericArg::RegionArg { rg: rgv } => { outArgs.push(codecRegion(&mut st, rgv)); },
+                GenericArg::LifetimeArg { lt: ltv } => { outArgs.push(codecLifetime(&mut st, ltv)); },
+                GenericArg::InterfaceArg { iface: ifv } => { outArgs.push(codecInterface(&mut st, ifv)); },
+                GenericArg::TypeArg { ty: av } => { st = asyncSubstOutputCodec(st, av, outputTy); outArgs.push(st.ty); },
+            };
+        };
+        return namedTy(st, clone(tn.base), outArgs);
+    };
+    plain = fromCodec(&mut st, t);
+    st.ty = plain;
+    return st;
+};
+
+fn asyncDefaultSpecTy(st: St, futureProto: &String, outputTy: Int) -> St ~ {
+    taIdx = st.traitAssocTypes.lookupIndex(futureProto);
+    defNode = 0 - 1;
+    if taIdx >= 0 {
+        tas = st.traitAssocTypes.valueRefAt(taIdx);
+        for i in 0..size(tas) {
+            if i < size(tas) {
+                ta = &get(*tas, i);
+                if (*ta).name.eqStr("Spec") && (*ta).hasDefault && (*ta).defaultTyNode >= 0 {
+                    defNode = (*ta).defaultTyNode;
+                };
+            };
+        };
+    };
+    if defNode >= 0 {
+        defC = codecTypeAt(&st.nodes, defNode);
+        return asyncSubstOutputCodec(st, &defC, outputTy);
+    };
+    st.ty = 0 - 1;
+    return st;
+};
+
+fn asyncBlockOnName(st: &St, futureProto: &String) -> String ~ {
+    if size(&futureProto.bytes) > 0 {
+        fpIdx = st.defState.importedDefs.lookupIndex(futureProto);
+        if fpIdx >= 0 {
+            fpDef = st.defState.importedDefs.valueRefAt(fpIdx);
+            futPkg = clone((*fpDef).pkg);
+            futModu = clone((*fpDef).modu);
+            for di in 0..st.defState.importedDefs.size() {
+                if di < st.defState.importedDefs.size() {
+                    e = st.defState.importedDefs.entryRef(di);
+                    de = &(*e).value;
+                    if (*de).kind = DefKind::Fn && (*de).owner < 0 && (*de).displayName.eqStr("blockOn") && (*de).pkg = futPkg && (*de).modu = futModu {
+                        cand = &(*e).key;
+                        if HashMap::contains(&st.templates, cand) || HashMap::contains(&st.fns, cand) {
+                            return clone(*cand);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return String::fromStr("blockOn");
+};
+
 fn asyncOptionTypeName(st: &St) -> String ~ {
-    optName = String::fromStr("std$core$types$Option");
-    if HashMap::contains(&st.types, &optName) { return optName; };
+    futureProto = protocolName(st, "Future");
+    tfIdx = st.traitFns.lookupIndex(&futureProto);
+    if tfIdx >= 0 {
+        fns = st.traitFns.valueRefAt(tfIdx);
+        for fi in 0..size(fns) {
+            if fi < size(fns) {
+                fnode = nodeIn(&st.nodes, get(*fns, fi));
+                if fnode is AstNode::TraitFn {
+                    tf = (fnode as AstNode::TraitFn).value;
+                    if nameText(&st.nodes, tf.n).eqStr("spec") {
+                        sig = signatureOf(&st.nodes, tf.sig);
+                        retc = codecTypeAt(&st.nodes, sig.ret);
+                        if retc is Type::TNamed {
+                            return clone((retc as Type::TNamed).base);
+                        };
+                    };
+                };
+            };
+        };
+    };
     return String::fromStr("Option");
 };
 fn attrsHaveAsync(nodes: &List<AstNode>, attrsNode: Int) -> Bool ~ {
@@ -889,18 +1030,18 @@ fn preRegisterAsyncFnWithBoundsFull(
         st.wireOwnership.insert(clone(futName), asyncNoFacts());
     };
 
-    fpLen = size(&futureProto.bytes);
-    fpPrefix = if fpLen >= 6 { futureProto.slice(0, fpLen - 6) } else { String::new() };
     specAssocTy = 0 - 1;
     if effHasPost && effHasSpec && size(&specPredSpec.bytes) > 0 {
         specAssocTy = specTy;
     } else {
-        trivialSpecName = catSStr(clone(fpPrefix), "TrivialSpec");
-        st = namedTy(st, clone(trivialSpecName), [outputTy]);
+        st = asyncDefaultSpecTy(st, &futureProto, outputTy);
         specAssocTy = st.ty;
     };
-    dP4v10 = emitType(&mut st, specAssocTy);
-    specAssocNode = st.nid;
+    specAssocNode = 0 - 1;
+    if specAssocTy >= 0 {
+        dP4v10 = emitType(&mut st, specAssocTy);
+        specAssocNode = st.nid;
+    };
     dP4v11 = emitType(&mut st, futTy);
     futTyNode = st.nid;
     dP4v12 = emitType(&mut st, outputTy);
@@ -926,10 +1067,13 @@ fn preRegisterAsyncFnWithBoundsFull(
             st.implWhereNodes.insert(asyncPairKey(&futureProto, &futName), whereNode);
         };
     };
-    st.implAssocTypes.insert(asyncPairKey(&futureProto, &futName), [
-        ImplAssocType { name: String::fromStr("Output"), gatParams: [], selfPatTy: futTy, rhsTy: outputTy, rhsNode: outTyNode },
-        ImplAssocType { name: String::fromStr("Spec"), gatParams: [], selfPatTy: futTy, rhsTy: specAssocTy, rhsNode: specAssocNode }
-    ]);
+    let assocBindings: List<ImplAssocType> = [
+        ImplAssocType { name: String::fromStr("Output"), gatParams: [], selfPatTy: futTy, rhsTy: outputTy, rhsNode: outTyNode }
+    ];
+    if specAssocTy >= 0 {
+        assocBindings.push(ImplAssocType { name: String::fromStr("Spec"), gatParams: [], selfPatTy: futTy, rhsTy: specAssocTy, rhsNode: specAssocNode });
+    };
+    st.implAssocTypes.insert(asyncPairKey(&futureProto, &futName), assocBindings);
     st.hasProjections = true;
     st.implSpecs.insert(asyncPairKey(&futureProto, &futName), [clone(futureProto)]);
     assocK = catSStr(clone(futName), " poll");
@@ -944,7 +1088,7 @@ fn preRegisterAsyncFnWithBoundsFull(
     st.assoc.insert(assocKSpec, existingAssocSpec);
 
     if effHasPost && effHasSpec && size(&specPredSpec.bytes) > 0 {
-        specPredBase = catSStr(fpPrefix, "SpecPred");
+        specPredBase = asyncSpecPredBase(&st, &futureProto);
         dP4v13 = emitType(&mut st, specTy);
         specTyNode = st.nid;
         ndEmArg = AstNode::Arg { value: AstArg::ArgType { t: outTyNode } }; dEm9 = emitIn(&mut st, ndEmArg);
