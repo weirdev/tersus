@@ -102,10 +102,10 @@ struct Res<T> { pub st: St, pub out: Option<T> };
 impl<T: Clone> Clone for Res<T> { };
 struct LitOut { pub name: String, pub ctorArgs: List<ArgV>, pub declared: List<String>, pub isVariant: Bool };
 impl Clone for LitOut { };
-struct Arm { pub name: String, pub fields: List<String>, pub vars: List<String>, pub body: List<Int> };
+struct FlatArmInput { pub pattern: Int, pub body: Int };
+impl Clone for FlatArmInput { };
 struct IdPair { pub a: Int, pub b: Int };
 impl Clone for IdPair { };
-impl Clone for Arm { };
 struct MatchHead { pub scrutinee: Int };
 impl Clone for MatchHead { };
 struct HeaderOut { pub names: List<String>, pub types: List<Type>, pub ret: Type, pub ins: List<Int>, pub outs: List<Int>, pub writes: List<String>, pub froms: List<String> };
@@ -164,10 +164,6 @@ fn ok<T>(st: St, v: T) -> Res<T> [{ }] [{ affirm return.out is Option::Some; }] 
 fn nameAtOr<'a>(xs: &List<String>, i: Int, fallback: &Str<'a>) -> String ~ {
     if i < 0 || i >= size(xs) { return fallback.toString(); };
     return clone(get(xs, i));
-};
-fn armAt(arms: &List<Arm>, i: Int) -> Arm ~ {
-    if i < 0 || i >= size(arms) { return Arm { name: String::new(), fields: [], vars: [], body: [] }; };
-    return clone(get(arms, i));
 };
 fn intAtOr(xs: &List<Int>, i: Int, fallback: Int) -> Int ~ {
     if i < 0 || i >= size(xs) { return fallback; };
@@ -1771,173 +1767,93 @@ fn letStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     return stmtNode(next, AstStatement::Let { n: nameId, e: result });
 };
 fn matchExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
-    Res { st: headState, out: headOk } = matchHead(sourceText, st);
-    if headOk is Option::None { return Res<Int> { st: headState, out: Option::None }; };
-    matchedHead = (headOk as Option::Some).value;
-    s = headState;
-    arms = [];
-    while !atKind(sourceText, s, lex::TokenKind::RBrace) ~ {
-        Res { st: armState, out: armOk } = matchArmExpr(sourceText, s);
-        if armOk is Option::None { return Res<Int> { st: armState, out: Option::None }; };
-        arm = (armOk as Option::Some).value;
-        s = armState;
-        arms.push(arm);
-    };
-    s.pos = s.pos + 1;
-    Res { st: checkedState, out: coverageOk } = matchCoverage(s, arms);
-    if coverageOk is Option::None { return Res<Int> { st: checkedState, out: Option::None }; };
-    Res { st: chainState, out: chainOk } = matchExpressionChain(checkedState, arms, 0);
-    if chainOk is Option::None { return Res<Int> { st: chainState, out: Option::None }; };
-    chain = (chainOk as Option::Some).value;
-    Res { st: nameState, out: nameOk } = putName(chainState, String::fromStr("$match"));
-    if nameOk is Option::None { return Res<Int> { st: nameState, out: Option::None }; };
-    name = (nameOk as Option::Some).value;
-    Res { st: letState, out: letOk } = stmtNode(nameState, AstStatement::Let { n: name, e: matchedHead.scrutinee });
-    if letOk is Option::None { return Res<Int> { st: letState, out: Option::None }; };
-    binding = (letOk as Option::Some).value;
-    return scopedExpr(letState, [binding], chain);
+    return parseFlatMatch(sourceText, st, true);
 };
-fn matchExpressionChain(st: St, arms: &List<Arm>, index: Int) -> Res<Int> ~ {
-    a = armAt(arms, index);
-    Res { st: bindingState, out: bindingOk } = matchBindings(st, clone(a));
-    if bindingOk is Option::None { return Res<Int> { st: bindingState, out: Option::None }; };
-    bindings = (bindingOk as Option::Some).value;
-    Res { st: yesState, out: yesOk } = scopedExpr(bindingState, bindings, intAtOr(&a.body, 0, 0));
-    if yesOk is Option::None { return Res<Int> { st: yesState, out: Option::None }; };
-    yes = (yesOk as Option::Some).value;
-    if index = size(arms) - 1 { return ok(yesState, yes); };
-    Res { st: noState, out: noOk } = matchExpressionChain(yesState, arms, index + 1);
-    if noOk is Option::None { return Res<Int> { st: noState, out: Option::None }; };
-    no = (noOk as Option::Some).value;
-    Res { st: subjectState, out: subjectOk } = varExprNode(noState, String::fromStr("$match"));
-    if subjectOk is Option::None { return Res<Int> { st: subjectState, out: Option::None }; };
-    subject = (subjectOk as Option::Some).value;
-    Res { st: condState, out: condOk } = isExprOf(subjectState, &a.name, subject);
-    if condOk is Option::None { return Res<Int> { st: condState, out: Option::None }; };
-    cond = (condOk as Option::Some).value;
-    return exprNode(condState, AstExpression::IfExpr { c: cond, a: yes, b: no });
-};
-fn conditionPattern(sourceText: &lex::LexedSource, st: St) -> Res<Arm> ~ {
-    Res { st: ctorState, out: ctorOk } = declaredCtorNode(sourceText, st);
-    if ctorOk is Option::None { return Res<Arm> { st: ctorState, out: Option::None }; };
+struct ParsedFlatBinding { pub field: String, pub binder: String, pub line: Int, pub col: Int };
+impl Clone for ParsedFlatBinding { };
+
+fn parseFlatPattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    pos = st.pos;
+    Res { st: s, out: ctorOk } = declaredCtorNode(sourceText, st);
+    if ctorOk is Option::None { return Res<Int> { st: s, out: Option::None }; };
     ctor = (ctorOk as Option::Some).value;
-    s = ctorState;
-    fields = [];
-    vars = [];
+    let fields: List<ParsedFlatBinding> = [];
     if atKind(sourceText, s, lex::TokenKind::LBrace) {
         s.pos = s.pos + 1;
         while !atKind(sourceText, s, lex::TokenKind::RBrace) ~ {
-            Res { st: fieldState, out: fieldOk } = parseVariable(sourceText, s);
-            if fieldOk is Option::None { return Res<Arm> { st: fieldState, out: Option::None }; };
-            field = (fieldOk as Option::Some).value;
-            s = fieldState;
+            lc = inputLineCol(sourceText, s.pos);
+            Res { st: next, out: f } = parseVariable(sourceText, s);
+            if f is Option::None { return Res<Int> { st: next, out: Option::None }; };
+            s = next;
             if !atKind(sourceText, s, lex::TokenKind::Colon) { return fail(s, String::fromStr("expected :")); };
             s.pos = s.pos + 1;
-            Res { st: varState, out: varOk } = parseVariable(sourceText, s);
-            if varOk is Option::None { return Res<Arm> { st: varState, out: Option::None }; };
-            var = (varOk as Option::Some).value;
-            s = varState;
-            fields.push(field);
-            vars.push(var);
+            Res { st: bound, out: b } = parseVariable(sourceText, s);
+            if b is Option::None { return Res<Int> { st: bound, out: Option::None }; };
+            s = bound;
+            fields.push(ParsedFlatBinding { field: (f as Option::Some).value, binder: (b as Option::Some).value, line: intAtOr(&lc, 0, 1), col: intAtOr(&lc, 1, 1) });
             if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; }
-            else { if !atKind(sourceText, s, lex::TokenKind::RBrace) { return fail(s, String::fromStr("expected }")); }; };
+            else if !atKind(sourceText, s, lex::TokenKind::RBrace) { return fail(s, String::fromStr("expected }")); };
         };
         s.pos = s.pos + 1;
     };
-    declared = findCtorPath(s, ctor);
-    for field in fields {
-        if !containsName(declared, field) { return fail(s, cat3(String::fromStr("Variant "), ctor, String::fromStr(" has no field in the pattern"))); };
+    Res { st: ended, out: last } = emit(s, AstNode::FlatBindingEnd);
+    s = ended;
+    tail = (last as Option::Some).value;
+    i = size(&fields) - 1;
+    while i >= 0 [{ affirm i < size(fields); affirm i >= -1; }] shrinks i + 1 {
+        f = &get(fields, i);
+        Res { st: fs, out: fid } = putName(s, (*f).field);
+        if fid is Option::None { return Res<Int> { st: fs, out: Option::None }; };
+        Res { st: bs, out: bid } = putName(fs, (*f).binder);
+        if bid is Option::None { return Res<Int> { st: bs, out: Option::None }; };
+        Res { st: next, out: item } = emit(bs, AstNode::FlatBinding { field: (fid as Option::Some).value, binder: (bid as Option::Some).value, tail: tail, line: (*f).line, col: (*f).col });
+        s = next;
+        tail = (item as Option::Some).value;
+        i = i - 1;
     };
-    if hasDupStrings(fields) || hasDupStrings(vars) { return fail(s, String::fromStr("a pattern repeats a field or binding")); };
-    return ok(s, Arm { name: ctor, fields: fields, vars: vars, body: [] });
+    Res { st: ns, out: n } = putName(s, ctor);
+    if n is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+    lc = inputLineCol(sourceText, pos);
+    return emit(ns, AstNode::FlatPattern { ctor: (n as Option::Some).value, bindings: tail, line: intAtOr(&lc, 0, 1), col: intAtOr(&lc, 1, 1) });
 };
+
 fn ifLet(sourceText: &lex::LexedSource, st: St, valueForm: Bool) -> Res<Int> ~ {
-    Res { st: keywordState, out: keywordOk } = eatKind(sourceText, st, lex::TokenKind::KwLet);
-    Res { st: patternState, out: patternOk } = conditionPattern(sourceText, keywordState);
-    if patternOk is Option::None { return Res<Int> { st: patternState, out: Option::None }; };
-    pattern = (patternOk as Option::Some).value;
-    s = patternState;
+    Res { st: kw, out: kwOk } = eatKind(sourceText, st, lex::TokenKind::KwLet);
+    Res { st: s, out: p } = parseFlatPattern(sourceText, kw);
+    if p is Option::None { return Res<Int> { st: s, out: Option::None }; };
     if !atKind(sourceText, s, lex::TokenKind::Eq) { return fail(s, String::fromStr("expected = in if let")); };
     s.pos = s.pos + 1;
-    Res { st: subjectState, out: subjectOk } = expression(sourceText, s);
-    if subjectOk is Option::None { return Res<Int> { st: subjectState, out: Option::None }; };
-    subject = (subjectOk as Option::Some).value;
-    s = subjectState;
-    yes = 0;
-    yesBody = [];
+    Res { st: init, out: subj } = expression(sourceText, s);
+    if subj is Option::None { return Res<Int> { st: init, out: Option::None }; };
+    subject = (subj as Option::Some).value;
+    pattern = (p as Option::Some).value;
     if valueForm {
-        Res { st: next, out: valid } = valueBlock(sourceText, s);
-        if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
-        value = (valid as Option::Some).value;
-        s = next;
-        yes = value;
-    } else {
-        Res { st: next, out: valid } = curlyBlock(sourceText, s);
-        if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
-        body = (valid as Option::Some).value;
-        s = next;
-        yesBody = body;
+        Res { st: ys, out: y } = valueBlock(sourceText, init);
+        if y is Option::None { return Res<Int> { st: ys, out: Option::None }; };
+        Res { st: es, out: hasElse } = eatKind(sourceText, ys, lex::TokenKind::KwElse);
+        if !(hasElse as Option::Some).value { return fail(es, String::fromStr("an if expression needs else")); };
+        Res { st: ns, out: n } = valueBlock(sourceText, es);
+        if n is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+        Res { st: ts, out: tail } = emit(ns, AstNode::FlatExprArmEnd);
+        Res { st: asState, out: arm } = emit(ts, AstNode::FlatExprArm { pattern: pattern, body: (y as Option::Some).value, tail: (tail as Option::Some).value });
+        return exprNode(asState, AstExpression::IfLetExpr { subject: subject, arm: (arm as Option::Some).value, no: (n as Option::Some).value });
     };
-    Res { st: elseState, out: elseOk } = eatKind(sourceText, s, lex::TokenKind::KwElse);
-    hasElse = (elseOk as Option::Some).value;
-    s = elseState;
-    no = 0;
-    noBody = [];
-    if valueForm && !hasElse { return fail(s, String::fromStr("an if expression needs else")); };
-    if hasElse {
-        if valueForm {
-            Res { st: next, out: valid } = valueBlock(sourceText, s);
-            if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
-            value = (valid as Option::Some).value;
-            s = next;
-            no = value;
-        } else {
-            Res { st: next, out: valid } = curlyBlock(sourceText, s);
-            if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
-            body = (valid as Option::Some).value;
-            s = next;
-            noBody = body;
-        };
+    Res { st: ys, out: y } = curlyBlock(sourceText, init);
+    if y is Option::None { return Res<Int> { st: ys, out: Option::None }; };
+    Res { st: yesState, out: yes } = statementsList(ys, (y as Option::Some).value);
+    if yes is Option::None { return Res<Int> { st: yesState, out: Option::None }; };
+    Res { st: es, out: hasElse } = eatKind(sourceText, yesState, lex::TokenKind::KwElse);
+    noStmts = [];
+    s = es;
+    if (hasElse as Option::Some).value {
+        Res { st: ns, out: n } = curlyBlock(sourceText, s);
+        if n is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+        s = ns;
+        noStmts = (n as Option::Some).value;
     };
-    Res { st: bindingState, out: bindingOk } = matchBindings(s, clone(pattern));
-    if bindingOk is Option::None { return Res<Int> { st: bindingState, out: Option::None }; };
-    bindings = (bindingOk as Option::Some).value;
-    Res { st: variableState, out: variableOk } = varExprNode(bindingState, String::fromStr("$match"));
-    if variableOk is Option::None { return Res<Int> { st: variableState, out: Option::None }; };
-    variable = (variableOk as Option::Some).value;
-    Res { st: conditionState, out: conditionOk } = isExprOf(variableState, &pattern.name, variable);
-    if conditionOk is Option::None { return Res<Int> { st: conditionState, out: Option::None }; };
-    condition = (conditionOk as Option::Some).value;
-    Res { st: nameState, out: nameOk } = putName(conditionState, String::fromStr("$match"));
-    if nameOk is Option::None { return Res<Int> { st: nameState, out: Option::None }; };
-    name = (nameOk as Option::Some).value;
-    Res { st: letState, out: letOk } = stmtNode(nameState, AstStatement::Let { n: name, e: subject });
-    if letOk is Option::None { return Res<Int> { st: letState, out: Option::None }; };
-    binding = (letOk as Option::Some).value;
-    if valueForm {
-        Res { st: successState, out: successOk } = scopedExpr(letState, bindings, yes);
-        if successOk is Option::None { return Res<Int> { st: successState, out: Option::None }; };
-        success = (successOk as Option::Some).value;
-        Res { st: resultState, out: resultOk } = exprNode(successState, AstExpression::IfExpr { c: condition, a: success, b: no });
-        if resultOk is Option::None { return Res<Int> { st: resultState, out: Option::None }; };
-        result = (resultOk as Option::Some).value;
-        return scopedExpr(resultState, [binding], result);
-    };
-    body = bindings;
-    for item in yesBody { body.push(item); };
-    Res { st: successState, out: successOk } = statementsList(letState, body);
-    if successOk is Option::None { return Res<Int> { st: successState, out: Option::None }; };
-    success = (successOk as Option::Some).value;
-    Res { st: failureState, out: failureOk } = statementsList(successState, noBody);
-    if failureOk is Option::None { return Res<Int> { st: failureState, out: Option::None }; };
-    failure = (failureOk as Option::Some).value;
-    Res { st: ifState, out: ifOk } = stmtNode(failureState, AstStatement::If { e: condition, a: success, b: failure });
-    if ifOk is Option::None { return Res<Int> { st: ifState, out: Option::None }; };
-    branch = (ifOk as Option::Some).value;
-    Res { st: bodyState, out: bodyOk } = statementsList(ifState, [binding, branch]);
-    if bodyOk is Option::None { return Res<Int> { st: bodyState, out: Option::None }; };
-    whole = (bodyOk as Option::Some).value;
-    return stmtNode(bodyState, AstStatement::Block { xs: whole });
+    Res { st: ns, out: no } = statementsList(s, noStmts);
+    if no is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+    return stmtNode(ns, AstStatement::IfLet { subject: subject, pattern: pattern, yes: (yes as Option::Some).value, no: (no as Option::Some).value });
 };
 fn parseInternalAtomicGhost(sourceText: &lex::LexedSource, st: St, prim: AstPrim, arity: Int) -> Res<Int> ~ {
     s = st; s.pos = s.pos + 1;
@@ -2702,15 +2618,6 @@ fn castExprOf(st: St, variant: &String, of: Int) -> Res<Int> ~ {
     resultPartsnValue = (resultPartsnOk as Option::Some).value;
     return builtinExpr(resultPartsnState, AstBuiltin::Cast { n: resultPartsnValue }, ["value"], [of]);
 };
-fn projectExprOf(st: St, variant: &String, fname: &String, of: Int) -> Res<Int> ~ {
-    n = putName(st, variant); Res { st: resultPartsnState, out: resultPartsnOk } = n;
-    if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
-    resultPartsnValue = (resultPartsnOk as Option::Some).value;
-    fn2 = putName(resultPartsnState, fname); Res { st: resultPartsfn2State, out: resultPartsfn2Ok } = fn2;
-    if resultPartsfn2Ok is Option::None { return Res<Int> { st: resultPartsfn2State, out: resultPartsfn2Ok }; };
-    resultPartsfn2Value = (resultPartsfn2Ok as Option::Some).value;
-    return builtinExpr(resultPartsfn2State, AstBuiltin::Project { n: resultPartsnValue, f: resultPartsfn2Value }, ["value"], [of]);
-};
 
 // arena inspection helpers
 fn nodeIs(st: &St, id: Int, kind: Int) -> Bool ~ {
@@ -2749,6 +2656,8 @@ fn exprParts(st: &St, id: Int) -> List<Int> ~ {
             AstExpression::IfExpr { c: c, a: a, b: b } => { return []; },
             AstExpression::BlockExpr { xs: xs, e: e } => { return []; },
             AstExpression::Ascribed { e: e, ty: ty } => { return []; },
+            AstExpression::MatchExpr { subject: subject, arms: arms } => { return []; },
+            AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return []; },
         };
     };
     return [];
@@ -2768,6 +2677,8 @@ fn exprVarName(st: &St, id: Int) -> String ~ {
             AstExpression::IfExpr { c: c, a: a, b: b } => { return String::new(); },
             AstExpression::BlockExpr { xs: xs, e: e } => { return String::new(); },
             AstExpression::Ascribed { e: e, ty: ty } => { return String::new(); },
+            AstExpression::MatchExpr { subject: subject, arms: arms } => { return String::new(); },
+            AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return String::new(); },
         };
     };
     return String::new();
@@ -6328,6 +6239,8 @@ fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
             AstStatement::BoundedDef { bs: a, s: b } => { isStruct = false; },
             AstStatement::Instance { n: a, f: b, args: c, ps: d, sig: e, isBuiltin: bi } => { isStruct = false; },
             AstStatement::PackLoop { i: a, a: b, p: c, lo: d, hi: e, take: f, inv: h, xs: g } => { isStruct = false; },
+            AstStatement::Match { subject: subject, arms: arms } => { isStruct = false; },
+            AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { isStruct = false; },
             AstStatement::Mark { line: a, col: b } => { isStruct = false; },
             AstStatement::CopyDef { n: a } => { isStruct = false; },
             AstStatement::LinearDef { n: a } => { isStruct = false; },
@@ -6793,6 +6706,8 @@ fn nodeIsVar(st: &St, id: Int) -> Bool ~ {
             AstExpression::IfExpr { c: c, a: a, b: b } => { out = false; },
             AstExpression::BlockExpr { xs: xs, e: e } => { out = false; },
             AstExpression::Ascribed { e: e, ty: ty } => { out = false; },
+            AstExpression::MatchExpr { subject: subject, arms: arms } => { out = false; },
+            AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { out = false; },
         };
         return out;
     };
@@ -7217,10 +7132,6 @@ fn fieldAssignBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
 
 // ---- match ----
 
-fn matchArmsHead(st: St) -> Res<Int> ~ {
-    // consumes `match scrutinee {`; returns the scrutinee expression node; arms parsed by matchArmsRest
-    return ok(st, 0);
-};
 
 fn matchHead(sourceText: &lex::LexedSource, st: St) -> Res<MatchHead> ~ {
     k = eatKind(sourceText, st, lex::TokenKind::KwMatch); Res { st: resultPartskState, out: resultPartskOk } = k;
@@ -7235,308 +7146,106 @@ fn matchHead(sourceText: &lex::LexedSource, st: St) -> Res<MatchHead> ~ {
     s.pos = s.pos + 1;
     return ok(s, MatchHead { scrutinee: resultPartsscValue });
 };
-fn matchArmBlock(sourceText: &lex::LexedSource, st: St) -> Res<Arm> ~ {
-    // Variant { field: var, ... } => { statements }
-    dc = declaredCtorNode(sourceText, st); Res { st: resultPartsdcState, out: resultPartsdcOk } = dc;
-    if resultPartsdcOk is Option::None { return Res<Arm> { st: resultPartsdcState, out: Option::None }; };
-    resultPartsdcValue = (resultPartsdcOk as Option::Some).value;
-    s = resultPartsdcState;
-    fields = [];
-    vars = [];
-    if atKind(sourceText, s, lex::TokenKind::LBrace) {
+fn parseFlatMatch(sourceText: &lex::LexedSource, st: St, valueForm: Bool) -> Res<Int> ~ {
+    Res { st: s, out: head } = matchHead(sourceText, st);
+    if head is Option::None { return Res<Int> { st: s, out: Option::None }; };
+    subject = (head as Option::Some).value.scrutinee;
+    let arms: List<FlatArmInput> = [];
+    while !atKind(sourceText, s, lex::TokenKind::RBrace) ~ {
+        Res { st: ps, out: p } = parseFlatPattern(sourceText, s);
+        if p is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+        if !atKind(sourceText, ps, lex::TokenKind::FatArrow) { return fail(ps, String::fromStr("expected =>")); };
+        s = ps;
         s.pos = s.pos + 1;
-        if !atKind(sourceText, s, lex::TokenKind::RBrace) {
-            loop = true;
-            while loop ~ {
-                f = parseVariable(sourceText, s); Res { st: resultPartsfState, out: resultPartsfOk } = f;
-                if resultPartsfOk is Option::None { return Res<Arm> { st: resultPartsfState, out: Option::None }; };
-                resultPartsfValue = (resultPartsfOk as Option::Some).value;
-                s = resultPartsfState;
-                if !atKind(sourceText, s, lex::TokenKind::Colon) { return fail(s, String::fromStr("expected :")); };
-                s.pos = s.pos + 1;
-                v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
-                if resultPartsvOk is Option::None { return Res<Arm> { st: resultPartsvState, out: Option::None }; };
-                resultPartsvValue = (resultPartsvOk as Option::Some).value;
-                s = resultPartsvState;
-                fields.push(resultPartsfValue);
-                vars.push(resultPartsvValue);
-                if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; if atKind(sourceText, s, lex::TokenKind::RBrace) { loop = false; }; } else { loop = false; };
-            };
+        body = -1;
+        if valueForm {
+            Res { st: es, out: e } = expression(sourceText, s);
+            if e is Option::None { return Res<Int> { st: es, out: Option::None }; };
+            s = es;
+            body = (e as Option::Some).value;
+        } else {
+            Res { st: bs, out: xs } = curlyBlock(sourceText, s);
+            if xs is Option::None { return Res<Int> { st: bs, out: Option::None }; };
+            Res { st: ss, out: lst } = statementsList(bs, (xs as Option::Some).value);
+            if lst is Option::None { return Res<Int> { st: ss, out: Option::None }; };
+            s = ss;
+            body = (lst as Option::Some).value;
         };
-        if !atKind(sourceText, s, lex::TokenKind::RBrace) { return fail(s, String::fromStr("expected }")); };
-        s.pos = s.pos + 1;
+        arms.push(FlatArmInput { pattern: (p as Option::Some).value, body: body });
+        if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; };
     };
-    declared = findCtorPath(s, resultPartsdcValue);
-    for f in fields { if !containsName(declared, f) { return fail(s, cat3(cat3(String::fromStr("Variant "), resultPartsdcValue, String::fromStr(" has no field ")), f, String::new())); }; };
-    if hasDupStrings(fields) { return fail(s, cat3(String::fromStr("Pattern "), resultPartsdcValue, String::fromStr(" repeats a field"))); };
-    if !atKind(sourceText, s, lex::TokenKind::FatArrow) { return fail(s, String::fromStr("expected =>")); };
     s.pos = s.pos + 1;
-    body = curlyBlock(sourceText, s); Res { st: resultPartsbodyState, out: resultPartsbodyOk } = body;
-    if resultPartsbodyOk is Option::None { return Res<Arm> { st: resultPartsbodyState, out: Option::None }; };
-    resultPartsbodyValue = (resultPartsbodyOk as Option::Some).value;
-    s = resultPartsbodyState;
-    if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; };
-    return ok(s, Arm { name: resultPartsdcValue, fields: fields, vars: vars, body: resultPartsbodyValue });
+    if size(&arms) = 0 { return fail(s, String::fromStr("A match needs at least one arm")); };
+    end = if valueForm { AstNode::FlatExprArmEnd } else { AstNode::FlatStmtArmEnd };
+    Res { st: es, out: endId } = emit(s, end);
+    s = es;
+    tail = (endId as Option::Some).value;
+    i = size(&arms) - 1;
+    while i >= 0 [{ affirm i < size(arms); affirm i >= -1; }] shrinks i + 1 {
+        a = &get(arms, i);
+        arm = if valueForm { AstNode::FlatExprArm { pattern: (*a).pattern, body: (*a).body, tail: tail } }
+              else { AstNode::FlatStmtArm { pattern: (*a).pattern, body: (*a).body, tail: tail } };
+        Res { st: ns, out: n } = emit(s, arm);
+        s = ns;
+        tail = (n as Option::Some).value;
+        i = i - 1;
+    };
+    if valueForm { return exprNode(s, AstExpression::MatchExpr { subject: subject, arms: tail }); };
+    return stmtNode(s, AstStatement::Match { subject: subject, arms: tail });
 };
 fn matchStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
-    head = matchHead(sourceText, st); Res { st: resultPartsheadState, out: resultPartsheadOk } = head;
-    if resultPartsheadOk is Option::None { return Res<List<Int>> { st: resultPartsheadState, out: Option::None }; };
-    resultPartsheadValue = (resultPartsheadOk as Option::Some).value;
-    s = resultPartsheadState;
-    arms = [];
-    loop = true;
-    while loop ~ {
-        if atKind(sourceText, s, lex::TokenKind::RBrace) { s.pos = s.pos + 1; loop = false; }
-        else {
-            a = matchArmBlock(sourceText, s); Res { st: resultPartsaState, out: resultPartsaOk } = a;
-            if resultPartsaOk is Option::None { return Res<List<Int>> { st: resultPartsaState, out: Option::None }; };
-            resultPartsaValue = (resultPartsaOk as Option::Some).value;
-            s = resultPartsaState;
-            arms.push(resultPartsaValue);
-        };
-    };
-    return desugarMatch(s, resultPartsheadValue.scrutinee, arms);
-};
-fn variantIdentity(st: &St, name: &String) -> String ~ {
-    plain = stripVariantGenericArgs(name);
-    matched = matchedCtorName(st, &plain);
-    if size(matched.bytes) = 0 { return String::new(); };
-    if hasTypeNamed(st, baseNameOf(matched)) {
-        variants = typeVariantsOf(st, baseNameOf(matched));
-        if size(variants) = 1 {
-            identity = clone(get(variants, 0));
-            if matched != plain && containsText(identity, "$") { return String::new(); };
-            return identity;
-        };
-    };
-    parts = splitPath(matched);
-    if size(parts) < 2 { return String::new(); };
-    ownerParts = [];
-    for i in 0..(size(parts) - 1) { ownerParts.push(clone(get(parts, i))); };
-    owner = joinFrom(ownerParts, 0);
-    variant = clone(get(parts, size(parts) - 1));
-    for identity in typeVariantsOf(st, owner) {
-        identityParts = splitPath(identity);
-        if size(identityParts) > 0 && get(identityParts, size(identityParts) - 1) = variant {
-            if matched != plain && containsText(identity, "$") { return String::new(); };
-            return clone(identity);
-        };
-    };
-    return String::new();
-};
-fn matchCoverage(st: St, arms: &List<Arm>) -> Res<Bool> ~ {
-    if size(arms) = 0 { return fail(st, String::fromStr("A match needs at least one arm")); };
-    first = clone(get(arms, 0).name);
-    identities = [];
-    for a in arms { identities.push(variantIdentity(st, a.name)); };
-    firstIdentity = clone(get(identities, 0));
-    typeName = String::new();
-    variants = [];
-    for c in currentTypes(st) {
-        for v in c.variants {
-            if firstIdentity = v { typeName = clone(c.name); variants = clone(c.variants); };
-        };
-    };
-    if size(typeName.bytes) = 0 { return fail(st, cat3(String::fromStr("Unknown variant "), first, String::new())); };
-    for identity in identities {
-        if !containsName(variants, identity) { return fail(st, cat3(String::fromStr("A match over "), typeName, String::fromStr(" has an arm of another type"))); };
-    };
-    if hasDupStrings(identities) { return fail(st, cat3(String::fromStr("A match over "), typeName, String::fromStr(" repeats a variant"))); };
-    missing = [];
-    for v in variants { if !containsName(identities, v) { missing.push(clone(v)); }; };
-    if size(missing) > 0 {
-        msg = String::fromStr("A match over ");
-        d0 = msg.pushStr(typeName);
-        d1 = msg.pushStrView(" does not cover ");
-        j = 0;
-        for m in missing { if j > 0 { d2 = msg.pushByte(toByte(32)); }; d3 = msg.pushStr(&m); j = j + 1; };
-        return fail(st, msg);
-    };
-    return ok(st, true);
-};
-fn desugarMatch(st: St, scrutinee: Int, arms: &List<Arm>) -> Res<List<Int>> ~ {
-    Res { st: checkedState, out: coverageOk } = matchCoverage(st, arms);
-    if coverageOk is Option::None { return Res<List<Int>> { st: checkedState, out: Option::None }; };
-    s = checkedState;
-    if size(arms) = 1 {
-        a = clone(get(arms, 0));
-        return desugarSingle(s, scrutinee, a);
-    };
-    hidden = putName(s, String::fromStr("$match")); Res { st: resultPartshiddenState, out: resultPartshiddenOk } = hidden;
-    if resultPartshiddenOk is Option::None { return Res<List<Int>> { st: resultPartshiddenState, out: Option::None }; };
-    resultPartshiddenValue = (resultPartshiddenOk as Option::Some).value;
-    s = resultPartshiddenState;
-    chain = matchChainRest(s, arms, 0); Res { st: resultPartschainState, out: resultPartschainOk } = chain;
-    if resultPartschainOk is Option::None { return Res<List<Int>> { st: resultPartschainState, out: resultPartschainOk }; };
-    resultPartschainValue = (resultPartschainOk as Option::Some).value;
-    s = resultPartschainState;
-    // the chain was built against a subject variable node built inside matchChain; rebuild the Let now
-    letNode = stmtNode(s, AstStatement::Let { n: resultPartshiddenValue, e: scrutinee }); Res { st: resultPartsletNodeState, out: resultPartsletNodeOk } = letNode;
-    if resultPartsletNodeOk is Option::None { return Res<List<Int>> { st: resultPartsletNodeState, out: Option::None }; };
-    resultPartsletNodeValue = (resultPartsletNodeOk as Option::Some).value;
-    s = resultPartsletNodeState;
-    out = [resultPartsletNodeValue];
-    for x in resultPartschainValue { out.push(x); };
-    return ok(s, out);
-};
-fn desugarSingle(st: St, scrutinee: Int, a: Arm) -> Res<List<Int>> ~ {
-    s = st;
-    binds = matchBindings(s, clone(a)); Res { st: resultPartsbindsState, out: resultPartsbindsOk } = binds;
-    if resultPartsbindsOk is Option::None { return Res<List<Int>> { st: resultPartsbindsState, out: resultPartsbindsOk }; };
-    resultPartsbindsValue = (resultPartsbindsOk as Option::Some).value;
-    s = resultPartsbindsState;
-    inner = clone(resultPartsbindsValue);
-    for x in a.body { inner.push(x); };
-    // Block(Let $match scrutinee : bindings ++ body); the Let name node
-    hidden = putName(s, String::fromStr("$match")); Res { st: resultPartshiddenState, out: resultPartshiddenOk } = hidden;
-    if resultPartshiddenOk is Option::None { return Res<List<Int>> { st: resultPartshiddenState, out: Option::None }; };
-    resultPartshiddenValue = (resultPartshiddenOk as Option::Some).value;
-    s = resultPartshiddenState;
-    letNode = stmtNode(s, AstStatement::Let { n: resultPartshiddenValue, e: scrutinee }); Res { st: resultPartsletNodeState, out: resultPartsletNodeOk } = letNode;
-    if resultPartsletNodeOk is Option::None { return Res<List<Int>> { st: resultPartsletNodeState, out: Option::None }; };
-    resultPartsletNodeValue = (resultPartsletNodeOk as Option::Some).value;
-    s = resultPartsletNodeState;
-    all = [resultPartsletNodeValue];
-    for x in inner { all.push(x); };
-    lst = statementsList(s, all); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
-    if resultPartslstOk is Option::None { return Res<List<Int>> { st: resultPartslstState, out: Option::None }; };
-    resultPartslstValue = (resultPartslstOk as Option::Some).value;
-    blk = stmtNode(resultPartslstState, AstStatement::Block { xs: resultPartslstValue }); Res { st: resultPartsblkState, out: resultPartsblkOk } = blk;
-    if resultPartsblkOk is Option::None { return Res<List<Int>> { st: resultPartsblkState, out: Option::None }; };
-    resultPartsblkValue = (resultPartsblkOk as Option::Some).value;
-    return ok(resultPartsblkState, [resultPartsblkValue]);
-};
-fn matchBindings(st: St, a: Arm) -> Res<List<Int>> ~ {
-    s = st;
-    out = [];
-    i = 0;
-    for field in a.fields {
-        var = nameAtOr(&a.vars, i, "");
-        subj = varExprNode(s, String::fromStr("$match")); Res { st: resultPartssubjState, out: resultPartssubjOk } = subj;
-        if resultPartssubjOk is Option::None { return Res<List<Int>> { st: resultPartssubjState, out: Option::None }; };
-        resultPartssubjValue = (resultPartssubjOk as Option::Some).value;
-        s = resultPartssubjState;
-        proj = projectExprOf(s, &a.name, field, resultPartssubjValue); Res { st: resultPartsprojState, out: resultPartsprojOk } = proj;
-        if resultPartsprojOk is Option::None { return Res<List<Int>> { st: resultPartsprojState, out: Option::None }; };
-        resultPartsprojValue = (resultPartsprojOk as Option::Some).value;
-        s = resultPartsprojState;
-        nn = putName(s, var); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
-        if resultPartsnnOk is Option::None { return Res<List<Int>> { st: resultPartsnnState, out: Option::None }; };
-        resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
-        s = resultPartsnnState;
-        letNode = stmtNode(s, AstStatement::Let { n: resultPartsnnValue, e: resultPartsprojValue }); Res { st: resultPartsletNodeState, out: resultPartsletNodeOk } = letNode;
-        if resultPartsletNodeOk is Option::None { return Res<List<Int>> { st: resultPartsletNodeState, out: Option::None }; };
-        resultPartsletNodeValue = (resultPartsletNodeOk as Option::Some).value;
-        s = resultPartsletNodeState;
-        out.push(resultPartsletNodeValue);
-        i = i + 1;
-    };
-    return ok(s, out);
-};
-fn matchChain(st: St, arms: &List<Arm>, index: Int) -> Res<List<Int>> ~ {
-    a = armAt(arms, index);
-    if index = size(arms) - 1 {
-        return matchBindings(st, a);
-        // plus body appended by caller? Haskell chain last = bindings ++ body
-    };
-    return matchChainRest(st, arms, index);
-};
-fn matchChainRest(st: St, arms: &List<Arm>, index: Int) -> Res<List<Int>> ~ {
-    a = armAt(arms, index);
-    s = st;
-    if index = size(arms) - 1 {
-        binds = matchBindings(s, clone(a)); Res { st: resultPartsbindsState, out: resultPartsbindsOk } = binds;
-        if resultPartsbindsOk is Option::None { return Res<List<Int>> { st: resultPartsbindsState, out: resultPartsbindsOk }; };
-        resultPartsbindsValue = (resultPartsbindsOk as Option::Some).value;
-        s = resultPartsbindsState;
-        out = clone(resultPartsbindsValue);
-        for x in a.body { out.push(x); };
-        return ok(s, out);
-    };
-    binds = matchBindings(s, clone(a)); Res { st: resultPartsbindsState, out: resultPartsbindsOk } = binds;
-    if resultPartsbindsOk is Option::None { return Res<List<Int>> { st: resultPartsbindsState, out: resultPartsbindsOk }; };
-    resultPartsbindsValue = (resultPartsbindsOk as Option::Some).value;
-    s = resultPartsbindsState;
-    thenStmts = clone(resultPartsbindsValue);
-    for x in a.body { thenStmts.push(x); };
-    rest = matchChainRest(s, arms, index + 1); Res { st: resultPartsrestState, out: resultPartsrestOk } = rest;
-    if resultPartsrestOk is Option::None { return Res<List<Int>> { st: resultPartsrestState, out: resultPartsrestOk }; };
-    resultPartsrestValue = (resultPartsrestOk as Option::Some).value;
-    s = resultPartsrestState;
-    subj = varExprNode(s, String::fromStr("$match")); Res { st: resultPartssubjState, out: resultPartssubjOk } = subj;
-    if resultPartssubjOk is Option::None { return Res<List<Int>> { st: resultPartssubjState, out: Option::None }; };
-    resultPartssubjValue = (resultPartssubjOk as Option::Some).value;
-    s = resultPartssubjState;
-    isN = isExprOf(s, &a.name, resultPartssubjValue); Res { st: resultPartsisNState, out: resultPartsisNOk } = isN;
-    if resultPartsisNOk is Option::None { return Res<List<Int>> { st: resultPartsisNState, out: Option::None }; };
-    resultPartsisNValue = (resultPartsisNOk as Option::Some).value;
-    s = resultPartsisNState;
-    aL = statementsList(s, thenStmts); Res { st: resultPartsaLState, out: resultPartsaLOk } = aL;
-    if resultPartsaLOk is Option::None { return Res<List<Int>> { st: resultPartsaLState, out: Option::None }; };
-    resultPartsaLValue = (resultPartsaLOk as Option::Some).value;
-    s = resultPartsaLState;
-    bL = statementsList(s, resultPartsrestValue); Res { st: resultPartsbLState, out: resultPartsbLOk } = bL;
-    if resultPartsbLOk is Option::None { return Res<List<Int>> { st: resultPartsbLState, out: Option::None }; };
-    resultPartsbLValue = (resultPartsbLOk as Option::Some).value;
-    s = resultPartsbLState;
-    ifNode = stmtNode(s, AstStatement::If { e: resultPartsisNValue, a: resultPartsaLValue, b: resultPartsbLValue }); Res { st: resultPartsifNodeState, out: resultPartsifNodeOk } = ifNode;
-    if resultPartsifNodeOk is Option::None { return Res<List<Int>> { st: resultPartsifNodeState, out: Option::None }; };
-    resultPartsifNodeValue = (resultPartsifNodeOk as Option::Some).value;
-    return ok(resultPartsifNodeState, [resultPartsifNodeValue]);
-};
-fn matchArmExpr(sourceText: &lex::LexedSource, st: St) -> Res<Arm> ~ {
-    dc = declaredCtorNode(sourceText, st); Res { st: resultPartsdcState, out: resultPartsdcOk } = dc;
-    if resultPartsdcOk is Option::None { return Res<Arm> { st: resultPartsdcState, out: Option::None }; };
-    resultPartsdcValue = (resultPartsdcOk as Option::Some).value;
-    s = resultPartsdcState;
-    fields = [];
-    vars = [];
-    if atKind(sourceText, s, lex::TokenKind::LBrace) {
-        s.pos = s.pos + 1;
-        if !atKind(sourceText, s, lex::TokenKind::RBrace) {
-            loop = true;
-            while loop ~ {
-                f = parseVariable(sourceText, s); Res { st: resultPartsfState, out: resultPartsfOk } = f;
-                if resultPartsfOk is Option::None { return Res<Arm> { st: resultPartsfState, out: Option::None }; };
-                resultPartsfValue = (resultPartsfOk as Option::Some).value;
-                s = resultPartsfState;
-                if !atKind(sourceText, s, lex::TokenKind::Colon) { return fail(s, String::fromStr("expected :")); };
-                s.pos = s.pos + 1;
-                v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
-                if resultPartsvOk is Option::None { return Res<Arm> { st: resultPartsvState, out: Option::None }; };
-                resultPartsvValue = (resultPartsvOk as Option::Some).value;
-                s = resultPartsvState;
-                fields.push(resultPartsfValue);
-                vars.push(resultPartsvValue);
-                if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; if atKind(sourceText, s, lex::TokenKind::RBrace) { loop = false; }; } else { loop = false; };
-            };
-        };
-        if !atKind(sourceText, s, lex::TokenKind::RBrace) { return fail(s, String::fromStr("expected }")); };
-        s.pos = s.pos + 1;
-    };
-    declared = findCtorPath(s, resultPartsdcValue);
-    for f in fields { if !containsName(declared, f) { return fail(s, cat3(cat3(String::fromStr("Variant "), resultPartsdcValue, String::fromStr(" has no field ")), f, String::new())); }; };
-    if hasDupStrings(fields) { return fail(s, cat3(String::fromStr("Pattern "), resultPartsdcValue, String::fromStr(" repeats a field"))); };
-    if !atKind(sourceText, s, lex::TokenKind::FatArrow) { return fail(s, String::fromStr("expected =>")); };
-    s.pos = s.pos + 1;
-    body = expression(sourceText, s); Res { st: resultPartsbodyState, out: resultPartsbodyOk } = body;
-    if resultPartsbodyOk is Option::None { return Res<Arm> { st: resultPartsbodyState, out: Option::None }; };
-    resultPartsbodyValue = (resultPartsbodyOk as Option::Some).value;
-    s = resultPartsbodyState;
-    if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; };
-    return ok(s, Arm { name: resultPartsdcValue, fields: fields, vars: vars, body: [resultPartsbodyValue] });
+    Res { st: s, out: m } = parseFlatMatch(sourceText, st, false);
+    if m is Option::None { return Res<List<Int>> { st: s, out: Option::None }; };
+    return ok(s, [(m as Option::Some).value]);
 };
 
 // ---- for loops ----
 fn assignsVar(st: &St, var: &String, stmts: &List<Int>) -> Bool ~ {
     return assignsScope(st, var, stmts, -1);
 };
+fn flatBindsName(st: &St, pat: Int, name: &String) -> Bool ~ {
+    nd = nodeAt(st, pat);
+    if !(nd is AstNode::FlatPattern) { return false; };
+    i = (nd as AstNode::FlatPattern).bindings;
+    while i >= 0 ~ {
+        b = nodeAt(st, i);
+        if !(b is AstNode::FlatBinding) { return false; };
+        f = b as AstNode::FlatBinding;
+        if nameText(st, f.binder) = name { return true; };
+        i = f.tail;
+    };
+    return false;
+};
+fn flatArmsAssign(st: &St, subject: Int, arms: Int, var: &String) -> Bool ~ {
+    if assignsNode(st, var, subject) { return true; };
+    i = arms;
+    while i >= 0 ~ {
+        n = nodeAt(st, i);
+        if n is AstNode::FlatStmtArm {
+            a = n as AstNode::FlatStmtArm;
+            if !flatBindsName(st, a.pattern, var) && assignsNode(st, var, a.body) { return true; };
+            i = a.tail;
+        } else if n is AstNode::FlatExprArm {
+            a = n as AstNode::FlatExprArm;
+            if !flatBindsName(st, a.pattern, var) && assignsNode(st, var, a.body) { return true; };
+            i = a.tail;
+        } else { return false; };
+    };
+    return false;
+};
 fn assignsScope(st: &St, var: &String, stmts: &List<Int>, result: Int) -> Bool ~ {
     for id in stmts {
         n = nodeAt(st, id);
         if n is AstNode::Statement {
             v = (n as AstNode::Statement).value;
-            if v is AstStatement::Let {
+            if v is AstStatement::IfLet {
+                f = v as AstStatement::IfLet;
+                if assignsNode(st, var, f.subject) || assignsNode(st, var, f.no) { return true; };
+                if !flatBindsName(st, f.pattern, var) && assignsNode(st, var, f.yes) { return true; };
+            } else if v is AstStatement::Match {
+                m = v as AstStatement::Match;
+                if flatArmsAssign(st, m.subject, m.arms, var) { return true; };
+            } else if v is AstStatement::Let {
                 binding = v as AstStatement::Let;
                 if assignsNode(st, var, binding.e) { return true; };
                 if nameText(st, binding.n) = var { return false; };
@@ -7581,6 +7290,14 @@ fn assignsNode(st: &St, var: &String, id: Int) -> Bool ~ {
                     };
                 };
             };
+        };
+        if value is AstExpression::MatchExpr {
+            m = value as AstExpression::MatchExpr;
+            return flatArmsAssign(st, m.subject, m.arms, var);
+        };
+        if value is AstExpression::IfLetExpr {
+            f = value as AstExpression::IfLetExpr;
+            return flatArmsAssign(st, f.subject, f.arm, var) || assignsNode(st, var, f.no);
         };
         if value is AstExpression::BlockExpr {
             block = value as AstExpression::BlockExpr;
@@ -10947,6 +10664,8 @@ fn statementAssignParts(st: &St, id: Int) -> List<Int> ~ {
             AstStatement::BoundedDef { bs: a, s: b } => { return statementAssignParts(st, b); },
             AstStatement::Instance { n: a, f: b, args: c, ps: d, sig: e, isBuiltin: bi } => { out = []; },
             AstStatement::PackLoop { i: a, a: b, p: c, lo: d, hi: e, take: f, inv: h, xs: g } => { out = []; },
+            AstStatement::Match { subject: subject, arms: arms } => { out = []; },
+            AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { out = []; },
             AstStatement::Mark { line: a, col: b } => { out = []; },
             AstStatement::CopyDef { n: a } => { out = []; },
             AstStatement::LinearDef { n: a } => { out = []; },

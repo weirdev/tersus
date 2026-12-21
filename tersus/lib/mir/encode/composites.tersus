@@ -17,7 +17,7 @@ import mir::encode::proofs { proofCheck };
 import mir::encode::quantifiers { finishForall };
 import mir::encode::sequence { applyStep, arraySteps, firstSteps, getSteps, popSteps, pushSteps, setSteps };
 import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, boxContent, fieldsOf, invariantSplitEnv, listElement, listHasString, lookupInvariantClauses, scalarType, splitEnvHas, typeKey };
-import mir::encode::variants { assumeVariantPredSteps, canonicalVariantFamily, canonicalVariantName, variantFamily, variantPredicate, variantRequirement };
+import mir::encode::variants { assumeVariantPredSteps, canonicalVariantFamily, canonicalVariantName, variantFamily, variantPredicate, variantRequirement, assumeInputVariant, isEnumVariantName, narrowedValueParam };
 import mir::encode::wire {
     BuildState, CtorFieldId, EncStep, FnInfo, LocalInfo, ProofRule, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, assignStep, assumeStep, checkStep, encStep, fieldSymbol, freshLocal,
@@ -884,6 +884,18 @@ fn encodeSequenceListOp(
     };
     return CompositeStmtResult { handled: false, ok: acc.ok, extra: acc.extra, steps: acc.steps, state: acc.state };
 };
+fn narrowedInputFacts(info: &FnInfo, param: Int, acc: TypedSteps) -> TypedSteps ~ {
+    if !acc.ok { return acc; };
+    narrowed = narrowedValueParam(info, param);
+    if narrowed is Option::None { return acc; };
+    // Calls prove the tag of the incoming value, not of the slot after a write.
+    name = (narrowed as Option::Some).value;
+    fact = assumeInputVariant(&name, localRef(param), acc.state);
+    steps = acc.steps;
+    steps.push(fact.value);
+    return TypedSteps { ok: true, extra: acc.extra, steps: steps, state: fact.state };
+};
+
 fn encodeCompositeAssignment(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
@@ -979,8 +991,24 @@ fn encodeCompositeAssignment(
             acc.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::Size, [src.refVal])); p4t = mem::replace(&mut acc.steps, []);
             return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: p4t, state: src.state });
         };
-        sym = fieldSymbol(&penv.storage, &src.state, true, &owner, &field);
-        fnRes = internSymbol(sym, src.state);
+        state = src.state;
+        if isEnumVariantName(&owner) {
+            family = variantFamily(&owner);
+            fi = penv.table.decls.lookupIndex(&family);
+            // The sole constructor of a closed family has no dynamic payload choice.
+            unique = false;
+            if fi >= 0 {
+                decl = penv.table.decls.valueRefAt(fi);
+                unique = !(*decl).isStruct && size(&(*decl).enumVariants) = 1;
+            };
+            if !unique {
+                req = variantRequirement(&owner, clone(src.refVal), state);
+                acc.steps.push(maybeWithNote(req.state.keepNotes, "value is ".concatString(&owner), req.value));
+                state = req.state;
+            };
+        };
+        sym = fieldSymbol(&penv.storage, &state, true, &owner, &field);
+        fnRes = internSymbol(sym, state);
         acc.steps.push(applySymStep(dest, fnRes.id, [src.refVal])); p4t16 = mem::replace(&mut acc.steps, []); steps = p4t16;
         return finishTypedComposite(penv, fnInfo, dest, TypedSteps { ok: true, extra: acc.extra, steps: steps, state: fnRes.state });
     };

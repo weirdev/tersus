@@ -40,6 +40,7 @@ import mir::encode::types {
     BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, holdsRefStored,
     listElement, listHasString, pushDeclFields, splitEnvLookup, unref, variantFamily
 };
+import mir::encode::variants { argumentVariantRequirement, narrowedValueParam, narrowedVariantType, requireNarrowedProofArgs };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, encStep,
@@ -285,24 +286,27 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
             return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
         };
     };
-    if state.inTemplate {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    tags = requireNarrowedProofArgs(fnInfo, refs, state);
+    tagSteps = tags.steps;
+    state = tags.state;
+    if !tags.ok || state.inTemplate {
+        return ArenaStepsResult { ok: tags.ok, extra: extra, steps: tagSteps, state: state };
     };
     implName0 = validatorSymbol(&penv.checkToImpl, callee);
     maxDepth = if implName0 != callee { 2 } else { 1 };
     if state.inlineDepth >= maxDepth {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
     };
     argOps = [];
     for r in refs {
         tok = refOperandTokens(&state, r);
-        if !tok.found { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
+        if !tok.found { return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state }; };
         argOps.push(tok.tokens);
     };
     paramCount = size(&fnInfo.params) - realSizeParamCount(&fnInfo.sizeParams);
     bindCount = if size(refs) = size(&fnInfo.params) { size(&fnInfo.params) } else { paramCount };
     if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
     };
     let bindings: HashMap<Int, List<Token>> = HashMap::new();
     for i in 0..bindCount {
@@ -313,7 +317,7 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
     savedDepth = state.inlineDepth;
     deeper = withInlineDepthState(state, savedDepth + 1);
-    required = functionContract(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: [], state: deeper, env: env, nextLocal: 0 });
+    required = functionContract(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: tagSteps, state: deeper, env: env, nextLocal: 0 });
     if !required.ok {
         return ArenaStepsResult { ok: false, extra: required.extra, steps: [], state: withInlineDepthState(required.state, savedDepth) };
     };
@@ -813,28 +817,32 @@ fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTab
 };
 
 struct CallSnapshots { pub ok: Bool, pub state: BuildState, pub steps: List<EncStep>, pub locals: List<Int>, pub refs: List<ValueRef> };
-fn snapshotOperand(arg: &List<Token>, snap: CallSnapshots) -> CallSnapshots ~ {
+fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapshots) -> CallSnapshots ~ {
     if !snap.ok { return snap; };
     snapState = snap.state;
-    snapSteps = snap.steps;
-    snapLocals = snap.locals;
-    snapRefs = snap.refs;
+    steps = snap.steps;
+    locals = snap.locals;
+    refs = snap.refs;
     if !validOperand(arg, 0, size(arg)) {
-        return CallSnapshots { ok: false, state: snapState, steps: snapSteps, locals: snapLocals, refs: snapRefs };
+        return CallSnapshots { ok: false, state: snapState, steps: steps, locals: locals, refs: refs };
     };
     val = operandAt(arg, 0, size(arg), snapState);
     if !val.ok {
-        return CallSnapshots { ok: false, state: val.state, steps: snapSteps, locals: snapLocals, refs: snapRefs };
+        return CallSnapshots { ok: false, state: val.state, steps: steps, locals: locals, refs: refs };
     };
     alloc = freshLocal(val.state);
     local = alloc.id;
-    p4t3 = snapSteps; p4t3.push(assignStep(local, val.refVal)); p4t4 = snapLocals; p4t4.push(local); p4t5 = snapRefs; p4t5.push(localRef(local)); return CallSnapshots {
-        ok: true,
-        state: alloc.state,
-        steps: p4t3,
-        locals: p4t4,
-        refs: p4t5
+    steps.push(assignStep(local, val.refVal));
+    locals.push(local);
+    refs.push(localRef(local));
+    state = alloc.state;
+    if narrowed is Option::Some {
+        constructor = (narrowed as Option::Some).value;
+        req = argumentVariantRequirement(&constructor, localRef(local), state);
+        state = req.state;
+        steps.push(req.value);
     };
+    return CallSnapshots { ok: true, state: state, steps: steps, locals: locals, refs: refs };
 };
 fn indirectCall(
     penv: &ProgramEnv,
@@ -861,8 +869,9 @@ fn indirectCall(
     sigEnsures = sig.ensures;
     if !sigOk || size(args) != size(&sigArgs) { return badCallProof(sigExtra, state); };
     snap = CallSnapshots { ok: true, state: state, steps: [], locals: [], refs: [] };
-    for arg in args {
-        snap = snapshotOperand(arg, snap);
+    for i in 0..size(args) {
+        narrowed = narrowedVariantType(get(&sigArgs, i));
+        snap = snapshotOperand(get(args, i), narrowed, snap);
     };
     if !snap.ok { return badCallProof(sigExtra, snap.state); };
     snapState = snap.state;
@@ -1544,8 +1553,9 @@ fn directCall(
 
     // 1. Snapshot arguments.
     snap = CallSnapshots { ok: true, state: state, steps: [], locals: [], refs: [] };
-    for arg in args {
-        snap = snapshotOperand(arg, snap);
+    for i in 0..size(args) {
+        narrowed = narrowedValueParam(callee, get(&callee.params, i));
+        snap = snapshotOperand(get(args, i), narrowed, snap);
     };
     if !snap.ok { return badCallProof(extra, snap.state); };
     snapState = snap.state;
@@ -2049,6 +2059,10 @@ fn callProof(
                     mtag = String::fromStr("boxDeref");
                 };
                 if size(&mtag.bytes) > 0 && !mtag.eqStr("physicalBridge") {
+                    // Model shortcuts do not use the ordinary argument snapshots.
+                    for p in &(*calleeFn).params {
+                        if narrowedValueParam(calleeFn, p) is Option::Some { return badCallProof(extra, state); };
+                    };
                     return modelCallProof(penv, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                 };
             };
