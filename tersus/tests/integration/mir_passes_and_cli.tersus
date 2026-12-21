@@ -1,4 +1,5 @@
 import std::process { id };
+import std::fs::fs { symlink };
 import std::sys::mem { rtStateWordCount, slotThreadsStarted };
 import std::sys::exit { rtEntryFinish };
 import std::io { Cursor, IoError, IoErrorKind, Write };
@@ -12,6 +13,7 @@ import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classif
 import data::reader::reader { tokenizeMir };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull };
+import mir::full::tokens { tokenLine };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::mono::tokens { monoNamedName };
 import mir::copies::keys { CopyBinding, CopyCx, CopyShared };
@@ -20,7 +22,7 @@ import mir::copies::transform { opaqueType };
 import mir::reader::reader { Constant, MirBlock, Operand, Terminator, ghostProgramAt, programAt };
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
-import compiler::backend { emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo };
+import compiler::backend { buildGhostStructNames, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, mergeErasedProgram, parseMir12Text, scrubPermissionFieldsInRecord };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
     LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest,
@@ -191,6 +193,293 @@ fn mirRow<'a>(line: Str<'a>) -> List<Token> ~ {
     tok = tokenizeMir(&s);
     if tok.out is Option::Some { return (tok.out as Option::Some).value; };
     return [];
+};
+
+fn extractInterfaceBlock(text: &String) -> String ~ {
+    lines = splitLines(text);
+    n = size(&lines);
+    out = String::new();
+    mi = 0;
+    while mi + 1 < n [{ affirm mi >= 0; affirm n = size(lines); }] ~ {
+        l0 = get(&lines, mi);
+        l1 = get(&lines, mi + 1);
+        if l0.startsWith("data ") && l1.eqStr("tersus-ast 2 interface") {
+            dC0 = out.pushStr(l0);
+            dC1 = out.pushByte(toByte(10));
+            mj = mi + 1;
+            inBlk = true;
+            while mj < n && inBlk [{ affirm mj >= 0; affirm n = size(lines); }] ~ {
+                lj = get(&lines, mj);
+                dC2 = out.pushStr(lj);
+                dC3 = out.pushByte(toByte(10));
+                if lj.startsWith("root ") { inBlk = false; };
+                mj = mj + 1;
+            };
+            return out;
+        };
+        mi = mi + 1;
+    };
+    return out;
+};
+
+fn testPhase16b(e0Path: &String, f0: &Worker, stdRoot: &String, isoTmpBase: &String, isoPid: &String, isoTs: &String) -> String ~ {
+    // 9. Phase 16b S4: scrubPermissionFieldsInRecord scrubs ref/sref/mutref/lref/lmutref block/blockr fields in genericenum
+    // while keeping non-permission lmutref fields intact
+    geRec = FullRecord {
+        name: String::fromStr("BoxedPerm"),
+        defId: 0,
+        tokens: mirRow("genericenum \"BoxedPerm\" 1 \"T\" type 2 \"RefPerm\" 6 \"val\" param \"T\" type \"p0\" block int \"p1\" ref block int \"p2\" mutref blockr int rsys \"p3\" lref \"'a\" block int \"p4\" lmutref \"'a\" block int \"Keep\" 3 \"k\" int \"s\" sref block int \"m\" lmutref \"'a\" int")
+    };
+    geScrub = scrubPermissionFieldsInRecord(&geRec);
+    geExp = mirRow("genericenum \"BoxedPerm\" 1 \"T\" type 2 \"RefPerm\" 1 \"val\" param \"T\" type \"Keep\" 2 \"k\" int \"m\" lmutref \"'a\" int");
+    if size(&geScrub.tokens) != size(&geExp) {
+        return String::fromStr("Phase 16b S4: genericenum ref-wrapped permission fields were not scrubbed");
+    };
+    for gi in 0..size(&geExp) {
+        if get(&geScrub.tokens, gi) != get(&geExp, gi) {
+            return String::fromStr("Phase 16b S4: scrubbed genericenum token mismatch");
+        };
+    };
+
+    // 10. Phase 16b V1: O(N+E) buildGhostStructNames AND E0 pass erase + mergeErasedProgram agree on 18 reverse-sorted ghost structs (G00 -> ... -> G17 -> (ref block int, blockr int rsys))
+    let deepDefs: List<DefEntry> = [];
+    let deepTypes: List<FullRecord> = [];
+    v1BaseDef = emptyDefEntry();
+    for vi in 0..17 {
+        nm = if vi < 10 { "G0".concatString(String::fromInt(vi)) } else { "G".concatString(String::fromInt(vi)) };
+        nxt = vi + 1;
+        nxtNm = if nxt < 10 { "G0".concatString(String::fromInt(nxt)) } else { "G".concatString(String::fromInt(nxt)) };
+        rowLine = "struct \"".concatString(&nm).concatStr("\" 1 \"inner\" named \"").concat(&nxtNm).concatStr("\" 0");
+        tk = tokenizeMir(&rowLine);
+        if tk.out is Option::None { return String::fromStr("Phase 16b V1: tokenize deep ghost struct failed"); };
+        deepDefs.push(DefEntry { id: vi, kind: DefKind::Struct, canonicalName: nm.clone(), displayName: nm.clone(), ..clone(v1BaseDef) });
+        deepTypes.push(FullRecord { name: nm, defId: vi, tokens: (tk.out as Option::Some).value });
+    };
+    deepDefs.push(DefEntry { id: 17, kind: DefKind::Struct, canonicalName: String::fromStr("G17"), displayName: String::fromStr("G17"), ..clone(v1BaseDef) });
+    deepTypes.push(FullRecord { name: String::fromStr("G17"), defId: 17, tokens: mirRow("struct \"G17\" 1 \"p\" tuple 2 ref block int blockr int rsys") });
+    deepDefs.push(DefEntry { id: 18, kind: DefKind::Struct, canonicalName: String::fromStr("NonGhost"), displayName: String::fromStr("NonGhost"), ..clone(v1BaseDef) });
+    deepTypes.push(FullRecord { name: String::fromStr("NonGhost"), defId: 18, tokens: mirRow("struct \"NonGhost\" 1 \"x\" int") });
+    deepDefs.push(DefEntry { id: 19, kind: DefKind::Struct, canonicalName: String::fromStr("Mixed"), displayName: String::fromStr("Mixed"), ..clone(v1BaseDef) });
+    deepTypes.push(FullRecord { name: String::fromStr("Mixed"), defId: 19, tokens: mirRow("struct \"Mixed\" 2 \"g\" named \"G00\" 0 \"x\" int") });
+    deepDefs.push(DefEntry { id: 20, kind: DefKind::Entry, canonicalName: String::fromStr("main"), displayName: String::fromStr("main"), ..clone(v1BaseDef) });
+    let noSeedGhosts: List<FullRecord> = [];
+    deepGhosts = buildGhostStructNames(&deepTypes, &noSeedGhosts);
+    if deepGhosts.size() != 18
+        || !deepGhosts.contains(String::fromStr("G00"))
+        || !deepGhosts.contains(String::fromStr("G01"))
+        || !deepGhosts.contains(String::fromStr("G17"))
+        || deepGhosts.contains(String::fromStr("NonGhost"))
+        || deepGhosts.contains(String::fromStr("Mixed")) {
+        return String::fromStr("Phase 16b V1: buildGhostStructNames failed on 18-level reverse-sorted ref/tuple ghost chain");
+    };
+    deepProg = FullProgram {
+        defs: deepDefs,
+        types: deepTypes,
+        entry: FullFunction {
+            defId: 20,
+            header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Entry),
+            spec: [],
+            env: mirRow("env none 2 \"g\" copy 1 \"keep\" copy 0"),
+            locals: [
+                FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+                FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 ghost none named \"G00\" 0") }
+            ],
+            loops: [],
+            blocks: [
+                FullBlock {
+                    id: 0,
+                    lines: [
+                        mirRow("assign 0 use const int 42"),
+                        mirRow("return")
+                    ]
+                }
+            ]
+        },
+        ..noFull()
+    };
+    cDeep = Cursor::new([]);
+    wDeep = emitMirForEraseTo(&mut cDeep, &deepProg);
+    if wDeep is Result::Err { return String::fromStr("Phase 16b V1: emitMirForEraseTo failed"); };
+    deepErReq = String::fromBytes(cDeep.intoInner());
+
+    // 11. Phase 16b V1 + S1 E0 checks: erase/merge agreement + E0 fail-closed default, trusted-std, untrusted-std, CLI --untrusted-std
+    e0b = startWorker(e0Path, false);
+    if !e0b.ok { return String::fromStr("Phase 16b: could not start E0 worker"); };
+    deepErRes = callE0Worker(&e0b, &deepErReq);
+    if !deepErRes.ok || deepErRes.code != 0
+        || !deepErRes.stdout.contains("struct \"G00\" 0\n")
+        || !deepErRes.stdout.contains("struct \"G01\" 0\n")
+        || !deepErRes.stdout.contains("struct \"G17\" 0\n")
+        || !deepErRes.stdout.contains("struct \"Mixed\" 1 \"x\" int\n")
+        || !deepErRes.stdout.contains("struct \"NonGhost\" 1 \"x\" int\n")
+        || deepErRes.stdout.contains("local 1 ") {
+        dcV1 = e0b.close();
+        return "Phase 16b V1: E0 pass erase failed to erase 18-level reverse-sorted ghost chain: ".concatString(&deepErRes.stderr);
+    };
+    parsedDeep = parseMir12Text(&deepErRes.stdout, "1");
+    if !parsedDeep.ok {
+        dcV1b = e0b.close();
+        return "Phase 16b V1: parseMir12Text on erased 18-level program failed: ".concatString(&parsedDeep.error);
+    };
+    mergedDeep = mergeErasedProgram(deepProg, &parsedDeep);
+    if !mergedDeep.ok {
+        dcV1c = e0b.close();
+        return "Phase 16b V1: mergeErasedProgram disagreed with pass erase on 18-level ghost chain: ".concatString(&mergedDeep.error);
+    };
+    mergedEnvLine = tokenLine(&mergedDeep.program.entry.env);
+    if mergedEnvLine.contains("\"g\"") || !mergedEnvLine.contains("\"keep\"") {
+        dcV1d = e0b.close();
+        return "Phase 16b V1: mergeErasedProgram did not scrub ref/tuple-rooted G00 env entry: ".concatString(&mergedEnvLine);
+    };
+
+    rtBodyMir = String::fromStr("tersus-mir 1\ndefs 2\ndef 0 fn \"std$sys$runtime$spoof\" \"spoof\" \"std\" \"sys\" \"runtime\" 1 1 -1 -1 -1 \"\" 0 0 0 2 \"runtimeProvided\" none \"export\" str \"tersus_spoof\"\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstorage \"\" \"\"\nownership 0\nfunction \"std$sys$runtime$spoof\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 2 \"runtimeProvided\" none \"export\" str \"tersus_spoof\" def 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\n");
+    omittedRtRes = callE0Worker(&e0b, "pass emit\n".concatString(&rtBodyMir));
+    if !omittedRtRes.ok || omittedRtRes.code = 0 || !omittedRtRes.stderr.contains("runtime exports are reserved for std::sys::runtime") {
+        dcB0 = e0b.close();
+        return "Phase 16b S1: E0 pass emit without trusted-std did not fail closed: ".concatString(&omittedRtRes.stderr);
+    };
+    untrustRtRes = callE0Worker(&e0b, "pass emit untrusted-std\n".concatString(&rtBodyMir));
+    if !untrustRtRes.ok || untrustRtRes.code = 0 || !untrustRtRes.stderr.contains("runtime exports are reserved for std::sys::runtime") {
+        dcB1 = e0b.close();
+        return "Phase 16b S1: E0 untrusted-std did not reject spoofed @runtimeProvided: ".concatString(&untrustRtRes.stderr);
+    };
+    bothRtRes = callE0Worker(&e0b, "pass emit untrusted-std trusted-std\n".concatString(&rtBodyMir));
+    if !bothRtRes.ok || bothRtRes.code = 0 || !bothRtRes.stderr.contains("runtime exports are reserved for std::sys::runtime") {
+        dcB2 = e0b.close();
+        return "Phase 16b S1: E0 untrusted-std was relaxed by trusted-std: ".concatString(&bothRtRes.stderr);
+    };
+    trustedRtReq = "pass emit trusted-std\n".concatString(&rtBodyMir);
+    trustedRtRes = callE0Worker(&e0b, &trustedRtReq);
+    if !trustedRtRes.ok || trustedRtRes.code != 0 || !trustedRtRes.stdout.contains("declare i64 @tersus_spoof()") {
+        dcB3 = e0b.close();
+        return "Phase 16b S1: E0 trusted-std rejected valid std::sys::runtime @runtimeProvided: ".concatString(&trustedRtRes.stderr);
+    };
+    spoofSymMir = String::fromStr("pass emit\ntersus-mir 1\ndefs 2\ndef 0 fn \"std$sys$runtime$spoof2\" \"spoof2\" \"std\" \"sys\" \"runtime\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"export\" str \"tersus_spoof2\"\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstorage \"\" \"\"\nownership 0\nfunction \"std$sys$runtime$spoof2\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"export\" str \"tersus_spoof2\" def 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\n");
+    spoofSymRes = callE0Worker(&e0b, &spoofSymMir);
+    dcB4 = e0b.close();
+    if !spoofSymRes.ok || spoofSymRes.code = 0 || !spoofSymRes.stderr.contains("runtime exports are reserved for std::sys::runtime") {
+        return "Phase 16b S1: E0 omitted trust did not reject spoofed tersus_* @export: ".concatString(&spoofSymRes.stderr);
+    };
+    let emCliArgs: List<String> = [String::fromStr("__tersus_em"), String::fromStr("--untrusted-std")];
+    cliUntrustRes = execMemfd(e0Path, &emCliArgs, &trustedRtReq, false);
+    if !cliUntrustRes.ok || !trimAscii(&cliUntrustRes.stdout).eqStr("1") || !cliUntrustRes.stderr.contains("runtime exports are reserved for std::sys::runtime") {
+        return "Phase 16b S1: standalone --untrusted-std was relaxed by header trusted-std: ".concatString(&cliUntrustRes.stderr);
+    };
+
+    // 12. Phase 16b S1: persistent F0 worker provenance + aliased std entry catalog non-draining
+    f0ProvBase = joinPath(isoTmpBase, "tersus-f0-prov-".concatString(isoPid).concatStr("-").concat(isoTs));
+    f0LocalStd = joinPath(&f0ProvBase, String::fromStr("std"));
+    f0LocalSys = joinPath(&f0LocalStd, String::fromStr("sys"));
+    f0SymBase = joinPath(&f0ProvBase, String::fromStr("sym-root"));
+    f0SymStd = joinPath(&f0SymBase, String::fromStr("std"));
+    f0ProbeDir = joinPath(&f0SymBase, String::fromStr("probe"));
+    if !ensureDir(&f0LocalSys) || !ensureDir(&f0ProbeDir) || symlink(stdRoot, &f0SymStd) is Result::Err {
+        dRmP0 = removeTree(&f0ProvBase, 8);
+        return String::fromStr("Phase 16b S1: could not stage persistent F0 provenance fixture");
+    };
+    f0LocalRt = joinPath(&f0LocalSys, String::fromStr("runtime.tersus"));
+    f0ProbeMain = joinPath(&f0ProbeDir, String::fromStr("main.tersus"));
+    dP1 = writeFileMode(joinPath(&f0LocalStd, String::fromStr("package.tersus")), String::fromStr("noPrelude = true;\n"), 420);
+    dP2 = writeFileMode(&f0LocalRt, String::fromStr("@runtimeProvided\n@export(\"tersus_f0_spoof\")\nfn localSpoof() -> Int { return 0; };\nreturn localSpoof();\n"), 420);
+    dP3 = writeFileMode(joinPath(&f0ProbeDir, String::fromStr("package.tersus")), String::fromStr("noPrelude = true;\n"), 420);
+    dP4 = writeFileMode(&f0ProbeMain, String::fromStr("import std::sys::runtime { rtGetArgc };\nreturn 0;\n"), 420);
+    let instPkgRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("std"), path: clone(stdRoot) }];
+    localSpoofOpts = CaptureOpts { noPrelude: true, stdRoot: clone(stdRoot), pkgRoots: instPkgRoots, catalog: String::new() };
+    localSpoofCap = blockOn(captureFileEntry(localSpoofOpts, clone(f0LocalRt)));
+    if !localSpoofCap.ok || localSpoofCap.hasStd {
+        dRmP1 = removeTree(&f0ProvBase, 8);
+        return String::fromStr("Phase 16b S1: local std entry with --package-root std=<installed> must set hasStd=false");
+    };
+    localSpoofF0 = callF0Worker(f0, &localSpoofCap.request);
+    if !localSpoofF0.ok
+        || localSpoofF0.stdout.contains("tersus_f0_spoof")
+        || (!localSpoofF0.stdout.contains("conflicting roots for package")
+            && !localSpoofF0.stdout.contains("runtime exports are reserved for std::sys::runtime")) {
+        dRmP2 = removeTree(&f0ProvBase, 8);
+        return "Phase 16b S1: persistent F0 did not reject spoofed local std entry with expected diagnostic: ".concatString(&localSpoofF0.stdout);
+    };
+    dP5 = writeFileMode(&f0LocalRt, String::fromStr("pub fn localStdProbe() -> Int { return 99; };\nreturn localStdProbe();\n"), 420);
+    let noLocalPkgs: List<PkgRoot> = [];
+    localOkOpts = CaptureOpts { noPrelude: true, stdRoot: clone(stdRoot), pkgRoots: noLocalPkgs, catalog: String::new() };
+    localOkCap = blockOn(captureFileEntry(localOkOpts, clone(f0LocalRt)));
+    localOkF0 = callF0Worker(f0, &localOkCap.request);
+    if !localOkCap.ok || localOkCap.hasStd || !localOkF0.ok || localOkF0.code != 0 || !localOkF0.stdout.contains("localStdProbe") {
+        dRmP3 = removeTree(&f0ProvBase, 8);
+        return "Phase 16b S1: persistent F0 served stale cached <std> for local std/sys/runtime.tersus: ".concatString(&localOkF0.stderr);
+    };
+    let noSymPkgs: List<PkgRoot> = [];
+    symStdOpts = CaptureOpts { noPrelude: true, stdRoot: clone(f0SymStd), pkgRoots: noSymPkgs, catalog: String::new() };
+    symStdCap = blockOn(captureFileEntry(symStdOpts, clone(f0ProbeMain)));
+    if !symStdCap.ok || !symStdCap.hasStd {
+        dRmP4a = removeTree(&f0ProvBase, 8);
+        return String::fromStr("Phase 16b S1: symlinked --std-root capture did not preserve hasStd=true");
+    };
+    symStdF0 = callF0Worker(f0, &symStdCap.request);
+    if !symStdF0.ok || symStdF0.code != 0 || !symStdF0.stdout.contains("tersus_get_argc") || symStdF0.stdout.contains("runtime exports are reserved") {
+        dRmP4b = removeTree(&f0ProvBase, 8);
+        return "Phase 16b S1: symlinked --std-root failed trusted elaboration on persistent F0: ".concatString(&symStdF0.stderr);
+    };
+    miniParent = joinPath(&f0ProvBase, String::fromStr("mini-parent"));
+    miniStd = joinPath(&miniParent, String::fromStr("std"));
+    miniCore = joinPath(&miniStd, String::fromStr("core"));
+    miniLink = joinPath(&miniParent, String::fromStr("std-link"));
+    if !ensureDir(&miniCore) || symlink(&miniStd, &miniLink) is Result::Err {
+        dRmP4c = removeTree(&f0ProvBase, 8);
+        return String::fromStr("Phase 16b S1: could not stage aliased std catalog fixture");
+    };
+    miniEntry = joinPath(&miniCore, String::fromStr("entry.tersus"));
+    dM1 = writeFileMode(joinPath(&miniStd, String::fromStr("package.tersus")), String::fromStr("noPrelude = true;\n"), 420);
+    dM2 = writeFileMode(&miniEntry, String::fromStr("pub fn stdEntryCatalogProbe() -> Int { return 55; };\nreturn stdEntryCatalogProbe();\n"), 420);
+    let noMiniPkgs1: List<PkgRoot> = [];
+    miniRawOpts = CaptureOpts { noPrelude: true, stdRoot: clone(miniStd), pkgRoots: noMiniPkgs1, catalog: String::new() };
+    miniRawCap = blockOn(captureFileEntry(miniRawOpts, clone(miniEntry)));
+    miniRawF0 = callF0Worker(f0, &miniRawCap.request);
+    ifaceBlk = extractInterfaceBlock(&miniRawF0.stdout);
+    if size(&ifaceBlk.bytes) = 0 {
+        dRmP4d = removeTree(&f0ProvBase, 8);
+        return String::fromStr("Phase 16b S1: could not extract interface block for aliased std catalog test");
+    };
+    miniCat = "libraries 1\nlibrary \"core\" 0\n".concatString(&ifaceBlk);
+    let noMiniPkgs2: List<PkgRoot> = [];
+    miniCatOpts = CaptureOpts { noPrelude: true, stdRoot: clone(miniLink), pkgRoots: noMiniPkgs2, catalog: miniCat };
+    miniCatCap = blockOn(captureFileEntry(miniCatOpts, clone(miniEntry)));
+    if !miniCatCap.ok || !miniCatCap.hasStd || !miniCatCap.request.contains("libraries 1\n") {
+        dRmP4 = removeTree(&f0ProvBase, 8);
+        return String::fromStr("Phase 16b S1: aliased std catalog capture failed");
+    };
+    miniCatF0 = callF0Worker(f0, &miniCatCap.request);
+    if !miniCatF0.ok || miniCatF0.code != 0
+        || !miniCatF0.stdout.contains("module \"std\" \"core\"")
+        || !miniCatF0.stdout.contains("stdEntryCatalogProbe") {
+        dRmP4 = removeTree(&f0ProvBase, 8);
+        return "Phase 16b S1: populated catalog drained direct real-path std entry under symlinked --std-root: ".concatString(&miniCatF0.stdout);
+    };
+    // Trusted --std-root sys/runtime.tersus (imported by an app) with @runtimeProvided missing @export still gets the specific diagnostic
+    miniSys = joinPath(&miniStd, String::fromStr("sys"));
+    miniRt = joinPath(&miniSys, String::fromStr("runtime.tersus"));
+    miniApp = joinPath(&miniParent, String::fromStr("mini-app"));
+    miniAppMain = joinPath(&miniApp, String::fromStr("main.tersus"));
+    if !ensureDir(&miniSys) || !ensureDir(&miniApp)
+        || !writeFileMode(&miniRt, String::fromStr("@runtimeProvided\nfn badRt() -> Int { return 0; };\n"), 420)
+        || !writeFileMode(joinPath(&miniApp, String::fromStr("package.tersus")), String::fromStr("noPrelude = true;\n"), 420)
+        || !writeFileMode(&miniAppMain, String::fromStr("import std::sys::runtime { badRt };\nreturn badRt();\n"), 420) {
+        dRmP4 = removeTree(&f0ProvBase, 8);
+        return String::fromStr("Phase 16b S1: could not stage trusted std missing-export fixture");
+    };
+    let noMiniPkgs3: List<PkgRoot> = [];
+    miniRtOpts = CaptureOpts { noPrelude: true, stdRoot: clone(miniStd), pkgRoots: noMiniPkgs3, catalog: String::new() };
+    miniRtCap = blockOn(captureFileEntry(miniRtOpts, clone(miniAppMain)));
+    dRmP4 = removeTree(&f0ProvBase, 8);
+    if !miniRtCap.ok || !miniRtCap.hasStd {
+        return String::fromStr("Phase 16b S1: trusted std missing-export capture failed");
+    };
+    miniRtF0 = callF0Worker(f0, &miniRtCap.request);
+    if !miniRtF0.ok || miniRtF0.code != 0
+        || !miniRtF0.stdout.contains("@runtimeProvided requires a named @export") {
+        return "Phase 16b S1: trusted std @runtimeProvided without @export did not emit expected diagnostic: ".concatString(&miniRtF0.stderr).concatStr(" / ").concat(&miniRtF0.stdout);
+    };
+    return String::new();
 };
 
 fn testPhase15b() -> String ~ {
@@ -1573,7 +1862,9 @@ fn testAll() -> Int ~ {
     // with a fresh function stdIsoProbe; stale cached std.fileDecls would fail to resolve it.
     isoTs = String::fromInt(monotonicMs());
     isoPid = String::fromInt(id());
-    isoParent = "/tmp/tersus-f0-iso-".concatString(&isoPid).concatStr("-").concat(&isoTs);
+    evTmp = getEnv(String::fromStr("TMPDIR"));
+    isoTmpBase = if evTmp.ok && size(&evTmp.value.bytes) > 0 { evTmp.value } else { String::fromStr("/tmp") };
+    isoParent = joinPath(&isoTmpBase, "tersus-f0-iso-".concatString(&isoPid).concatStr("-").concat(&isoTs));
     isoRoot = joinPath(&isoParent, String::fromStr("std"));
     isoCoreDir = joinPath(&isoRoot, String::fromStr("core"));
     dIso0 = ensureDir(&isoParent);
@@ -1766,6 +2057,11 @@ fn testAll() -> Int ~ {
     srefCallErr = verifyProgram(&(srefCallParsed.out as Option::Some).value);
     if size(&srefCallErr.bytes) = 0 {
         return fail(String::fromStr("mir/verify accepted scoped ref for sref parameter"));
+    };
+
+    p16bErr = testPhase16b(&tc.e0Path, &f0, &stdRoot, &isoTmpBase, &isoPid, &isoTs);
+    if size(&p16bErr.bytes) > 0 {
+        return fail(&p16bErr);
     };
 
     return 0;

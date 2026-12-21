@@ -9,9 +9,9 @@ import data::prof::prof { profIsEnabled, profMonotonicMs, profStart, profEnd };
 import elaborate::decls { FileDecl, fileDeclarations };
 import elaborate::elaborate { Answer, Program, Unit, Wire, elaborateUnit, joinBlock, malformed, noProgram, printAnswerBody, printIntWord, printQuoted, readProtocols, withMir };
 import elaborate::libraries { Catalog, libIndex, readBuiltinsWith, readCatalogWith };
-import elaborate::load { LFile, LS, Loaded, ModId, PMod, RImp, StdCache, dependenciesOf, emptyMod, isStdPath, layoutNames, lsFromStdCache, newStdCache, reexportCoveredBy, soloLayout, stateOfLoad, loadEntry, modKey, newLS, resolvedKey, sameId, sortNames, statementsOfProgram, stdCacheFrom, stdCacheMatches };
+import elaborate::load { LFile, LS, Loaded, ModId, PMod, RImp, StdCache, dependenciesOf, emptyMod, entryIsStdPackage, layoutNames, lsFromStdCache, newStdCache, reexportCoveredBy, soloLayout, stateOfLoad, loadEntry, modKey, newLS, resolvedKey, sameId, sortNames, statementsOfProgram, stdCacheFrom, stdCacheMatches };
 import elaborate::resolve { Decl, Imp, Line, PFile, Pkg, finishPackage, moduleLeaf, readLine, textAt, wordIs };
-import elaborate::snapshot { Snap, hasFile, joinPath, readSnapshot };
+import elaborate::snapshot { Snap, canonicalRoot, hasFile, joinPath, readSnapshot };
 import elaborate::state { indexIn };
 
 // A load request (AST_DATA.md, "Loading"): the snapshot is loaded, parsed in process and answered as a whole: either
@@ -50,18 +50,18 @@ fn answerLoadFromCached(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, As
     if !snap.kind.eqStr("graph") && !snap.kind.eqStr("package") { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
     // A package load over the exact installed std, entered outside it, may start from the std the last such request
     // parsed; everything else starts from an empty LS.
-    eligible = keepStdCache && snap.kind.eqStr("package") && snap.hasStd && snap.std.eqStr("<std>") && !isStdPath(&snap.entry);
+    eligible = keepStdCache && snap.kind.eqStr("package") && snap.hasStd && snap.std.eqStr("<std>") && !entryIsStdPackage(&snap);
     hit = eligible && stdCacheMatches(&std, &snap);
     start = ls;
     if hit { start = lsFromStdCache(&std); };
     loaded = loadEntry(start, &snap);
-    if eligible && !hit && loaded.ok { std = stdCacheFrom(&loaded.ls, &snap); };
+    if eligible && !hit && loaded.ok && !loaded.name.eqStr("std") { std = stdCacheFrom(&loaded.ls, &snap); };
     "tersus-elaborated 1\n".print();
     code = 0;
     tableVal = (table.out as Option::Some).value;
     if snap.kind.eqStr("graph") {
         code = answerGraph(loaded, &snap);
-    } else if eligible && (hit || loaded.ok) {
+    } else if eligible && (hit || loaded.ok) && !loaded.name.eqStr("std") {
         code = answerPackage(loaded, &snap, &tableVal, &catalog, &wire, &std.fileDecls);
     } else {
         let noDecls: HashMap<String, List<FileDecl>> = HashMap::new();
@@ -386,7 +386,7 @@ fn feModuleWeight(pm: &PMod) -> Int ~ {
     return w;
 };
 
-fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, depKeys: &List<String>, defining: &List<List<String>>) -> Unit ~ {
+fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, depKeys: &List<String>, defining: &List<List<String>>, trustedStd: Bool) -> Unit ~ {
     seenDef = HashSet::new();
     for k in depKeys { seenDef.insert(clone(k)); };
     uniqueDefKeys = [];
@@ -408,6 +408,7 @@ fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, d
         pkgName: clone(id.pkg),
         modu: clone(id.modu),
         hasModule: id.has,
+        isTrustedStd: trustedStd,
         predeclaring: pm.layout.isPackage,
         viewing: false,
         extracting: true,
@@ -421,13 +422,13 @@ fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, d
     };
 };
 
-fn buildUnitForModuleId(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, depKeys: &List<String>, defining: &List<List<String>>) -> Unit ~ {
+fn buildUnitForModuleId(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, depKeys: &List<String>, defining: &List<List<String>>, trustedStd: Bool) -> Unit ~ {
     mk = modKey(id);
     if ls.parsed.contains(&mk) {
-        return buildUnitForModule(ls, t, wire, id, ls.parsed.lookupRef(&mk), depKeys, defining);
+        return buildUnitForModule(ls, t, wire, id, ls.parsed.lookupRef(&mk), depKeys, defining, trustedStd);
     };
     empty = emptyMod(soloLayout(String::new(), false), id);
-    return buildUnitForModule(ls, t, wire, id, &empty, depKeys, defining);
+    return buildUnitForModule(ls, t, wire, id, &empty, depKeys, defining, trustedStd);
 };
 
 struct FeDag {
@@ -437,10 +438,11 @@ struct FeDag {
     pub depOffsets: List<Int>,
     pub depTargets: List<Int>,
     pub isCachedStd: List<Bool>,
-    pub cacheIdx: List<Int>
+    pub cacheIdx: List<Int>,
+    pub isTrustedStd: List<Bool>
 };
 
-fn fePrecomputeDag(ls: &LS, catalog: &Catalog, cachedStd: Bool) -> FeDag ~ {
+fn fePrecomputeDag(ls: &LS, snap: &Snap, catalog: &Catalog, cachedStd: Bool) -> FeDag ~ {
     nOrd = size(&ls.order);
     let modIdx: HashMap<String, Int> = HashMap::new();
     for oi in 0..nOrd {
@@ -452,15 +454,10 @@ fn fePrecomputeDag(ls: &LS, catalog: &Catalog, cachedStd: Bool) -> FeDag ~ {
     let outCount: List<Int> = [];
     let isCachedStd: List<Bool> = [];
     let cacheIdx: List<Int> = [];
+    let isTrustedStd: List<Bool> = [];
     for oi in 0..nOrd {
         inDegree.push(0);
         outCount.push(0);
-        id = &get(ls.order, oi);
-        ci = 0 - 1;
-        if cachedStd && (*id).pkg.eqStr("std") && (*id).has { ci = libIndex(&catalog.libs, &(*id).modu); };
-        isC = ci >= 0 && ci < size(catalog.libs);
-        isCachedStd.push(isC);
-        cacheIdx.push(ci);
     };
     let edgeFrom: List<Int> = [];
     let edgeTo: List<Int> = [];
@@ -469,15 +466,23 @@ fn fePrecomputeDag(ls: &LS, catalog: &Catalog, cachedStd: Bool) -> FeDag ~ {
         mk = modKey(id);
         let dList: List<ModId> = [];
         w = 1;
+        trusted = false;
         if ls.parsed.contains(&mk) {
             pm = ls.parsed.lookupRef(&mk);
             dList = dependenciesOf(ls, pm);
             w = feModuleWeight(pm);
+            trusted = snap.hasStd && canonicalRoot(snap, &(*pm).layout.root).eqStr("<std>");
         } else {
             empty = emptyMod(soloLayout(String::new(), false), id);
             dList = dependenciesOf(ls, &empty);
             w = feModuleWeight(&empty);
         };
+        isTrustedStd.push(trusted);
+        ci = 0 - 1;
+        if cachedStd && trusted && (*id).pkg.eqStr("std") && (*id).has { ci = libIndex(&catalog.libs, &(*id).modu); };
+        isC = ci >= 0 && ci < size(catalog.libs);
+        isCachedStd.push(isC);
+        cacheIdx.push(ci);
         // Deduplicate intra-order dependency indices so inDegree matches unique reverse edges.
         let seenEdge: HashSet<Int> = HashSet::new();
         deg = 0;
@@ -525,7 +530,7 @@ fn fePrecomputeDag(ls: &LS, catalog: &Catalog, cachedStd: Bool) -> FeDag ~ {
             };
         };
     };
-    return FeDag { deps: deps, weights: weights, inDegree: inDegree, depOffsets: depOffsets, depTargets: depTargets, isCachedStd: isCachedStd, cacheIdx: cacheIdx };
+    return FeDag { deps: deps, weights: weights, inDegree: inDegree, depOffsets: depOffsets, depTargets: depTargets, isCachedStd: isCachedStd, cacheIdx: cacheIdx, isTrustedStd: isTrustedStd };
 };
 
 fn computeModDeps(compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, deps: &List<ModId>) -> (List<String>, List<List<String>>) ~ {
@@ -670,7 +675,8 @@ fn feElaborateOne(
     id = &get(ls.order, oi);
     deps = &get(dag.deps, oi);
     (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
-    unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining);
+    trusted = oi < size(&dag.isTrustedStd) && get(&dag.isTrustedStd, oi);
+    unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining, trusted);
     mTag = modKey(id);
     if inWave {
         t0 = if prof { profMonotonicMs() } else { 0 };
@@ -938,7 +944,8 @@ fn feMakeWorkTask(
     id = &get(ls.order, oi);
     deps = &get(dag.deps, oi);
     (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
-    unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining);
+    trusted = oi < size(&dag.isTrustedStd) && get(&dag.isTrustedStd, oi);
+    unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining, trusted);
     lowering = [];
     for k in &depKeys { lowering.push(clone(k)); };
     for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
@@ -1170,7 +1177,7 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
     dpPkg = profEnd(String::fromStr("PROF:F0"), String::fromStr("fe_pkg_decls"), &spPkg);
     t = Ifaces { programs: HashMap::new(), ids: HashMap::new() };
     mirAr = Arena::withChunkSize(262144, 16777216);
-    cachedStd = snap.hasStd && snap.std.eqStr("<std>") && size(catalog.libs) > 0;
+    cachedStd = snap.hasStd && snap.std.eqStr("<std>") && size(catalog.libs) > 0 && !entryIsStdPackage(snap);
     if cachedStd {
         for lib in &catalog.libs {
             if !lib.cached {
@@ -1181,7 +1188,7 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
             };
         };
     };
-    dag = fePrecomputeDag(&ls, catalog, cachedStd);
+    dag = fePrecomputeDag(&ls, snap, catalog, cachedStd);
     nOrd = size(&ls.order);
     let inDegree: List<Int> = clone(dag.inDegree);
     let readyCached: List<Int> = [];

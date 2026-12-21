@@ -527,28 +527,117 @@ fn eraseRefSteps(p: &Program, ghostStructs: &GhostIndex, rootTy: &Type, steps: &
     };
     return out;
 };
+fn collectGhostFieldDeps(defs: &List<DefEntry>, meta: &ProgramMeta, variantOwners: &HashMap<String, Int>, t: &Type, depth: Int, depsOut: &mut List<String>) -> Bool writes(depsOut) ~ {
+    if depth > 16 { return false; };
+    if t is Type::TBlock { return true; };
+    if t is Type::TRef { return collectGhostFieldDeps(defs, meta, variantOwners, Box::unbox((t as Type::TRef).inner), depth + 1, depsOut); };
+    if t is Type::TMutRef { return collectGhostFieldDeps(defs, meta, variantOwners, Box::unbox((t as Type::TMutRef).inner), depth + 1, depsOut); };
+    if t is Type::TVariant {
+        vname = (t as Type::TVariant).name;
+        vIdx = variantOwners.lookupIndex(&vname);
+        if vIdx >= 0 {
+            ownerId = *variantOwners.valueRefAt(vIdx);
+            ownerName = defCanonicalName(defs, ownerId);
+            return isGhostTypeName(defs, meta, ownerId, &ownerName);
+        };
+        vowner = beforeColon(&vname);
+        return isGhostTypeName(defs, meta, 0 - 1, &vowner);
+    };
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        nm = typeNamedKey(t);
+        if isGhostTypeName(defs, meta, nt.defId, &nm) || isGhostTypeName(defs, meta, nt.defId, &nt.base) { return true; };
+        depsOut.push(nm);
+        return true;
+    };
+    if t is Type::TTuple {
+        es = (t as Type::TTuple).elems;
+        if size(&es) = 0 { return false; };
+        for e in &es {
+            if !collectGhostFieldDeps(defs, meta, variantOwners, e, depth + 1, depsOut) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
 fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>) -> GhostIndex ~ {
     gi = GhostIndex { structs: HashSet::new(), variantOwners: buildVariantOwners(defs) };
-    changed = true;
-    round = 0;
-    while changed && round < 16 [{ affirm round >= 0; affirm round <= 16; }] shrinks 16 - round {
-        changed = false;
-        for d in types {
-            if d is TypeDecl::DStruct {
-                sd = d as TypeDecl::DStruct;
-                if size(&sd.fields) > 0 && !HashSet::contains(&gi.structs, &sd.name) && !isGhostTypeName(defs, meta, sd.defId, &sd.name) {
-                    allGhost = true;
-                    for fd in &sd.fields {
-                        if allGhost && !isGhostTypeIn(defs, meta, &gi, &fd.ty, 0) { allGhost = false; };
+    let structNames: List<String> = [];
+    let remaining: List<Int> = [];
+    let depNameToId: HashMap<String, Int> = HashMap::new();
+    let revHead: List<Int> = [];
+    let edgeTo: List<Int> = [];
+    let edgeNext: List<Int> = [];
+    let worklist: List<String> = [];
+
+    for d in types {
+        if d is TypeDecl::DStruct {
+            sd = d as TypeDecl::DStruct;
+            if size(&sd.fields) > 0 && !HashSet::contains(&gi.structs, &sd.name) && !isGhostTypeName(defs, meta, sd.defId, &sd.name) {
+                possible = true;
+                let fDeps: List<String> = [];
+                for fd in &sd.fields {
+                    if possible && !collectGhostFieldDeps(defs, meta, &gi.variantOwners, &fd.ty, 0, &mut fDeps) {
+                        possible = false;
                     };
-                    if allGhost {
-                        gi.structs.insert(clone(sd.name));
-                        changed = true;
+                };
+                if possible {
+                    if size(&fDeps) = 0 {
+                        if gi.structs.insert(clone(sd.name)) {
+                            worklist.push(clone(sd.name));
+                        };
+                    } else {
+                        sIdx = size(&structNames);
+                        structNames.push(clone(sd.name));
+                        remaining.push(size(&fDeps));
+                        for depName in &fDeps {
+                            di = depNameToId.lookupIndex(depName);
+                            depId = if di >= 0 {
+                                *depNameToId.valueRefAt(di)
+                            } else {
+                                nid = size(&revHead);
+                                depNameToId.insert(clone(depName), nid);
+                                revHead.push(0 - 1);
+                                nid
+                            };
+                            if depId >= 0 && depId < size(&revHead) {
+                                eIdx = size(&edgeTo);
+                                edgeTo.push(sIdx);
+                                edgeNext.push(get(&revHead, depId));
+                                revHead.set(depId, eIdx);
+                            };
+                        };
                     };
                 };
             };
         };
-        round = round + 1;
+    };
+
+    head = 0;
+    while head < size(&worklist) ~ {
+        nm = clone(get(&worklist, head));
+        head = head + 1;
+        di = depNameToId.lookupIndex(&nm);
+        if di >= 0 {
+            depId = *depNameToId.valueRefAt(di);
+            if depId >= 0 && depId < size(&revHead) {
+                e = get(&revHead, depId);
+                while e >= 0 && e < size(&edgeTo) && e < size(&edgeNext) ~ {
+                    sIdx = get(&edgeTo, e);
+                    if sIdx >= 0 && sIdx < size(&remaining) && sIdx < size(&structNames) {
+                        rem = get(&remaining, sIdx) - 1;
+                        remaining.set(sIdx, rem);
+                        if rem = 0 {
+                            sName = clone(get(&structNames, sIdx));
+                            if gi.structs.insert(clone(sName)) {
+                                worklist.push(sName);
+                            };
+                        };
+                    };
+                    e = get(&edgeNext, e);
+                };
+            };
+        };
     };
     return gi;
 };

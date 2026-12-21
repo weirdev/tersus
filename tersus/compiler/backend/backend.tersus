@@ -8,7 +8,7 @@ import mir::erase::erase { eraseDecls, plainProgram, plainType, typeText };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::records { EnvEntry, envEnd, envEntries, envStart, envTokens, orderEntries };
-import mir::full::tokens { argEnd, intToken, integerAt, intsEnd, namesEnd, numberAt, pushTokenLine, quotedAt, sizeEnd, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
+import mir::full::tokens { argEnd, intToken, integerAt, intsEnd, namesEnd, numberAt, pushTokenLine, quotedAt, refPrefixLen, sizeEnd, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
 import mir::full::write { FullOutput, outputFull, sortFunctions, sortRecords };
 import mir::instances::complete { completeInstances };
 import mir::ownership::mono { checkedMeta, ownershipRows };
@@ -766,48 +766,148 @@ fn parseMir12Text<'a>(text: &String, expectVer: Str<'a>) -> ParsedMir12 ~ {
     tv = text.asStr();
     return parseMir12Str(tv, expectVer);
 };
-fn isGhostTokenType(ghostStructs: &HashSet<String>, row: &List<Token>, pos: Int) -> Bool ~ {
-    if pos < 0 || pos >= size(row) { return false; };
+fn isGhostTokenTypeAt(ghostStructs: &HashSet<String>, row: &List<Token>, pos: Int, depth: Int) -> Bool ~ {
+    if depth > 16 || pos < 0 || pos >= size(row) { return false; };
+    pref = refPrefixLen(row, pos);
+    if pref > 0 {
+        return isGhostTokenTypeAt(ghostStructs, row, pos + pref, depth + 1);
+    };
     if wordIs(row, pos, "block") || wordIs(row, pos, "blockr") { return true; };
     if wordIs(row, pos, "named") && quotedAt(row, pos + 1) {
         tname = textStrAt(row, pos + 1);
         return isGhostNameInStr(ghostStructs, tname);
     };
+    if wordIs(row, pos, "tuple") {
+        n = numberAt(row, pos + 1);
+        if n <= 0 { return false; };
+        at = pos + 2;
+        for i in 0..n {
+            if !isGhostTokenTypeAt(ghostStructs, row, at, depth + 1) { return false; };
+            at = typeEnd(row, at);
+            if at < 0 { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+fn isGhostTokenType(ghostStructs: &HashSet<String>, row: &List<Token>, pos: Int) -> Bool ~ {
+    return isGhostTokenTypeAt(ghostStructs, row, pos, 0);
+};
+fn collectGhostTokenDeps(seedGhosts: &HashSet<String>, row: &List<Token>, pos: Int, depth: Int, depsOut: &mut List<String>) -> Bool writes(depsOut) ~ {
+    if depth > 16 || pos < 0 || pos >= size(row) { return false; };
+    pref = refPrefixLen(row, pos);
+    if pref > 0 {
+        return collectGhostTokenDeps(seedGhosts, row, pos + pref, depth + 1, depsOut);
+    };
+    if wordIs(row, pos, "block") || wordIs(row, pos, "blockr") { return true; };
+    if wordIs(row, pos, "named") && quotedAt(row, pos + 1) {
+        tname = textStrAt(row, pos + 1);
+        if isGhostNameInStr(seedGhosts, tname) { return true; };
+        depsOut.push(textAt(row, pos + 1));
+        return true;
+    };
+    if wordIs(row, pos, "tuple") {
+        n = numberAt(row, pos + 1);
+        if n <= 0 { return false; };
+        at = pos + 2;
+        for i in 0..n {
+            if !collectGhostTokenDeps(seedGhosts, row, at, depth + 1, depsOut) { return false; };
+            at = typeEnd(row, at);
+            if at < 0 { return false; };
+        };
+        return true;
+    };
     return false;
 };
 fn buildGhostStructNames(types: &List<FullRecord>, seedGhosts: &List<FullRecord>) -> HashSet<String> ~ {
-    let out: HashSet<String> = HashSet::new();
-    for gt in seedGhosts { out.insert(clone(gt.name)); };
-    changed = true;
-    round = 0;
-    while changed && round < 16 [{ affirm round >= 0; affirm round <= 16; }] shrinks 16 - round {
-        changed = false;
-        for tr in types {
-            if wordIs(&tr.tokens, 0, "struct") && !out.contains(&tr.name) {
-                fCount = numberAt(&tr.tokens, 2);
-                if fCount > 0 {
-                    allGhost = true;
-                    p = 3;
-                    for fi in 0..fCount {
-                        if allGhost {
-                            if p + 1 >= size(&tr.tokens) {
-                                allGhost = false;
-                            } else if !isGhostTokenType(&out, &tr.tokens, p + 1) {
-                                allGhost = false;
-                            } else {
-                                p = typeEnd(&tr.tokens, p + 1);
-                                if p < 0 { allGhost = false; };
-                            };
+    let seedSet: HashSet<String> = HashSet::withCapacity(size(seedGhosts));
+    let out: HashSet<String> = HashSet::withCapacity(size(seedGhosts));
+    for gt in seedGhosts {
+        seedSet.insert(clone(gt.name));
+        out.insert(clone(gt.name));
+    };
+    let structNames: List<String> = [];
+    let remaining: List<Int> = [];
+    let depNameToId: HashMap<String, Int> = HashMap::new();
+    let revHead: List<Int> = [];
+    let edgeTo: List<Int> = [];
+    let edgeNext: List<Int> = [];
+    let worklist: List<String> = [];
+
+    for tr in types {
+        if wordIs(&tr.tokens, 0, "struct") && !out.contains(&tr.name) {
+            fCount = numberAt(&tr.tokens, 2);
+            if fCount > 0 {
+                possible = true;
+                let fDeps: List<String> = [];
+                p = 3;
+                for fi in 0..fCount {
+                    if possible {
+                        if p + 1 >= size(&tr.tokens) || !collectGhostTokenDeps(&seedSet, &tr.tokens, p + 1, 0, &mut fDeps) {
+                            possible = false;
+                        } else {
+                            p = typeEnd(&tr.tokens, p + 1);
+                            if p < 0 { possible = false; };
                         };
                     };
-                    if allGhost {
-                        out.insert(clone(tr.name));
-                        changed = true;
+                };
+                if possible {
+                    if size(&fDeps) = 0 {
+                        if out.insert(clone(tr.name)) {
+                            worklist.push(clone(tr.name));
+                        };
+                    } else {
+                        sIdx = size(&structNames);
+                        structNames.push(clone(tr.name));
+                        remaining.push(size(&fDeps));
+                        for depName in &fDeps {
+                            di = depNameToId.lookupIndex(depName);
+                            depId = if di >= 0 {
+                                *depNameToId.valueRefAt(di)
+                            } else {
+                                nid = size(&revHead);
+                                depNameToId.insert(clone(depName), nid);
+                                revHead.push(0 - 1);
+                                nid
+                            };
+                            if depId >= 0 && depId < size(&revHead) {
+                                eIdx = size(&edgeTo);
+                                edgeTo.push(sIdx);
+                                edgeNext.push(get(&revHead, depId));
+                                revHead.set(depId, eIdx);
+                            };
+                        };
                     };
                 };
             };
         };
-        round = round + 1;
+    };
+
+    head = 0;
+    while head < size(&worklist) ~ {
+        nm = clone(get(&worklist, head));
+        head = head + 1;
+        di = depNameToId.lookupIndex(&nm);
+        if di >= 0 {
+            depId = *depNameToId.valueRefAt(di);
+            if depId >= 0 && depId < size(&revHead) {
+                e = get(&revHead, depId);
+                while e >= 0 && e < size(&edgeTo) && e < size(&edgeNext) ~ {
+                    sIdx = get(&edgeTo, e);
+                    if sIdx >= 0 && sIdx < size(&remaining) && sIdx < size(&structNames) {
+                        rem = get(&remaining, sIdx) - 1;
+                        remaining.set(sIdx, rem);
+                        if rem = 0 {
+                            sName = clone(get(&structNames, sIdx));
+                            if out.insert(clone(sName)) {
+                                worklist.push(sName);
+                            };
+                        };
+                    };
+                    e = get(&edgeNext, e);
+                };
+            };
+        };
     };
     return out;
 };
@@ -1234,10 +1334,8 @@ fn restoreOneFn(orig: &FullFunction, owned: &FullFunction, startId: Int) -> Rest
 // Mirrors Mir.completeErasedInstances: drops TBlock permission fields from progTypes & progGenerics,
 // then reuses mir::instances::complete::completeInstances.
 fn isPermissionFieldAt(ts: &List<Token>, at: Int) -> Bool ~ {
-    if wordIs(ts, at, "block") || wordIs(ts, at, "blockr") { return true; };
-    if (wordIs(ts, at, "ref") || wordIs(ts, at, "sref") || wordIs(ts, at, "mutref")) && (wordIs(ts, at + 1, "block") || wordIs(ts, at + 1, "blockr")) { return true; };
-    if wordIs(ts, at, "lref") && (wordIs(ts, at + 2, "block") || wordIs(ts, at + 2, "blockr")) { return true; };
-    return false;
+    inner = at + refPrefixLen(ts, at);
+    return wordIs(ts, inner, "block") || wordIs(ts, inner, "blockr");
 };
 fn scrubPermissionFieldsInRecord(rec: &FullRecord) -> FullRecord ~ {
     ts = &rec.tokens;
@@ -1362,7 +1460,7 @@ fn scrubPermissionFieldsInRecord(rec: &FullRecord) -> FullRecord ~ {
                         if fp + 1 < size(ts) {
                             tyEnd = typeEnd(ts, fp + 1);
                             if tyEnd > fp + 1 && tyEnd <= size(ts) {
-                                if !wordIs(ts, fp + 1, "block") && !wordIs(ts, fp + 1, "blockr") {
+                                if !isPermissionFieldAt(ts, fp + 1) {
                                     keptToks.push(clone(get(ts, fp)));
                                     for j in (fp + 1)..tyEnd [{ affirm tyEnd <= size(ts); }] {
                                         keptToks.push(clone(get(ts, j)));

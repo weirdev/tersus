@@ -40,12 +40,12 @@ import compiler::os {
     countNewlines, dirName,
     ensureDir, execMemfd, getCwd, getEnvStr, getExePath, isDir, isFile,
     joinPath, joinPathStr, listPackageDirectory, monotonicMs, readFileAll,
-    removeTree, renamePath, sha256FileStd, sha256Str, sha256String,
+    removeTree, renamePath, sameFileOrDir, sha256FileStd, sha256Str, sha256String,
     sortStrings, startWorker, trimAscii, trimAsciiStr,
     unlinkPath, writeFileAtomic,
     writeFileMode, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
 };
-import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, quoteWire };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, findPackageRoot, quoteWire };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LangItemRow, LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, extractLangItems, programHasPackClosure };
 import compiler::stddeps::index { StdModIndex, addStdUnitToIndex, emptyStdModIndex, extractStdUnitReverseDeps };
@@ -1112,6 +1112,10 @@ fn selectCatalogForF0(sc: &StdLibCache, ws: &WorkerCacheState, noPrelude: Bool, 
         tAbs = absPath(targetPath);
         stdPrefix = sc.stdAbs.clone().concatStr("/");
         if tAbs = sc.stdAbs || tAbs.startsWith(stdPrefix.asStr()) {
+            return String::new();
+        };
+        tPkg = findPackageRoot(dirName(&tAbs));
+        if tPkg.ok && sameFileOrDir(&tPkg.value, &sc.stdAbs) {
             return String::new();
         };
     };
@@ -2985,7 +2989,8 @@ struct EmitUnitOpts {
     pub entrySymbol: String,
     pub externalRtState: Bool,
     pub omitDecls: Bool,
-    pub runtimeUnit: Bool
+    pub runtimeUnit: Bool,
+    pub trustedStd: Bool
 };
 impl Clone for EmitUnitOpts { };
 
@@ -3002,21 +3007,22 @@ fn defaultEmitUnitOpts() -> EmitUnitOpts ~ {
         entrySymbol: String::new(),
         externalRtState: false,
         omitDecls: false,
-        runtimeUnit: false
+        runtimeUnit: false,
+        trustedStd: false
     };
 };
 fn bootstrapUnitEmitOpts<'a>(unit: Str<'a>) -> EmitUnitOpts ~ {
     if unit.same("compiler") {
-        return EmitUnitOpts { symbolPrefix: String::fromStr("c1_"), entrySymbol: String::fromStr("__tersus_unit_compiler"), externalRtState: false, omitDecls: false, runtimeUnit: false };
+        return EmitUnitOpts { symbolPrefix: String::fromStr("c1_"), entrySymbol: String::fromStr("__tersus_unit_compiler"), externalRtState: false, omitDecls: false, runtimeUnit: false, trustedStd: false };
     };
     if unit.same("frontend") {
-        return EmitUnitOpts { symbolPrefix: String::fromStr("f1_"), entrySymbol: String::fromStr("__tersus_unit_frontend"), externalRtState: true, omitDecls: true, runtimeUnit: false };
+        return EmitUnitOpts { symbolPrefix: String::fromStr("f1_"), entrySymbol: String::fromStr("__tersus_unit_frontend"), externalRtState: true, omitDecls: true, runtimeUnit: false, trustedStd: false };
     };
     if unit.same("emitter") {
-        return EmitUnitOpts { symbolPrefix: String::fromStr("e1_"), entrySymbol: String::fromStr("__tersus_unit_emitter"), externalRtState: true, omitDecls: true, runtimeUnit: false };
+        return EmitUnitOpts { symbolPrefix: String::fromStr("e1_"), entrySymbol: String::fromStr("__tersus_unit_emitter"), externalRtState: true, omitDecls: true, runtimeUnit: false, trustedStd: false };
     };
     if unit.same("runtime") {
-        return EmitUnitOpts { symbolPrefix: String::new(), entrySymbol: String::new(), externalRtState: false, omitDecls: false, runtimeUnit: true };
+        return EmitUnitOpts { symbolPrefix: String::new(), entrySymbol: String::new(), externalRtState: false, omitDecls: false, runtimeUnit: true, trustedStd: false };
     };
     return defaultEmitUnitOpts();
 };
@@ -3039,6 +3045,7 @@ fn formatEmitWireOpts(opts: &EmitUnitOpts) -> String ~ {
     if opts.externalRtState { d5 = out.pushStrView(" external-rt-state"); };
     if opts.omitDecls { d6 = out.pushStrView(" no-decls"); };
     if opts.runtimeUnit { d7 = out.pushStrView(" runtime-unit"); };
+    if opts.trustedStd { d8 = out.pushStrView(" trusted-std"); };
     return out;
 };
 fn parseEmitReply(raw: &String) -> EmitOut ~ {
@@ -3080,6 +3087,7 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
             opts.externalRtState,
             opts.omitDecls,
             opts.runtimeUnit,
+            opts.trustedStd,
             opts.symbolPrefix.clone(),
             opts.entrySymbol.clone()
         ));
@@ -3106,8 +3114,9 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     if !out.ok { return emitErr(out.error); };
     return parseEmitReply(&out.value);
 };
-fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> EmitOut ~ {
+fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, trustedStd: Bool) -> EmitOut ~ {
     opts = defaultEmitUnitOpts();
+    opts.trustedStd = trustedStd;
     return lowerAndEmitFusedWithOpts(e0, prog, skipGeneralErase, &opts);
 };
 fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
@@ -3242,11 +3251,13 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
     f0H = sha256FileStd(&f0.exePath);
     e0H = sha256FileStd(&e0.exePath);
     rtH = sha256FileStd(&tc.runtimeObj);
-    if !f0H.ok || !e0H.ok || !rtH.ok {
+    efH = sha256FileStd(&tc.entryFastObj);
+    clangH = sha256FileStd(&tc.clangPath);
+    if !f0H.ok || !e0H.ok || !rtH.ok || !efH.ok || !clangH.ok || size(&tc.entryFastSha.bytes) = 0 {
         return valErr(String::fromStr("could not hash bootstrap artifacts for validator key"));
     };
-    keyInput = String { bytes: List::withCapacity(416) };
-    dK0 = keyInput.pushStrView("val-v5\n");
+    keyInput = String { bytes: List::withCapacity(640) };
+    dK0 = keyInput.pushStrView("val-v6\n");
     dK1 = keyInput.pushStr(&srcHash);
     dK2 = keyInput.pushByte(toByte(10));
     dK3 = keyInput.pushStr(&rtSrcHash);
@@ -3256,6 +3267,14 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
     dK7 = keyInput.pushStr(&e0H.value);
     dK8 = keyInput.pushByte(toByte(10));
     dK9 = keyInput.pushStr(&rtH.value);
+    dK10 = keyInput.pushByte(toByte(10));
+    dK11 = keyInput.pushStr(&tc.entryFastSha);
+    dK12 = keyInput.pushByte(toByte(10));
+    dK13 = keyInput.pushStr(&efH.value);
+    dK14 = keyInput.pushByte(toByte(10));
+    dK15 = keyInput.pushStr(&tc.clangPath);
+    dK16 = keyInput.pushByte(toByte(10));
+    dK17 = keyInput.pushStr(&clangH.value);
     keySha = sha256String(&keyInput);
     kLen = if size(&keySha.bytes) < 16 { size(&keySha.bytes) } else { 16 };
     key16 = keySha.sub(0, kLen).toString();
@@ -3297,7 +3316,7 @@ fn ensureValidator(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bool) -
     if !valLinked.ok { return valErr("validator link failed: ".concatString(&valLinked.error)); };
     if !valLinked.hasCore { return valErr(String::fromStr("validator link missing std::core")); };
 
-    valIr = lowerAndEmitFused(e0, valLinked.linkedProg.clone(), false);
+    valIr = lowerAndEmitFused(e0, valLinked.linkedProg.clone(), false, capVal.hasStd);
     if !valIr.ok { return valErr("validator emit failed: ".concatString(&valIr.error)); };
 
     candPath = joinPath(&tc.cacheDir, &candName);
@@ -3483,7 +3502,7 @@ fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &T
         if !linked.ok { return matchExpectedFail(c, &linked.error); };
         pk = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
         if !pk.ok { return matchExpectedFail(c, &pk.error); };
-        ir = lowerAndEmitFused(e0, linked.linkedProg, false);
+        ir = lowerAndEmitFused(e0, linked.linkedProg, false, cap.hasStd);
         if !ir.ok { return matchExpectedFail(c, &ir.error); };
         ran = buildAndRunIrCaptured(tc, ir.ir, clone((*c).args), c.stdinText.clone(), String::new(), ir.hosted, checked);
         if !ran.ok { return matchExpectedFail(c, &ran.stderr); };
@@ -3513,7 +3532,7 @@ fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &T
     };
 
     if c.kind.eqStr("run-eq") || c.kind.eqStr("pkg-run-eq") {
-        ir = lowerAndEmitFused(e0, linked.linkedProg, false);
+        ir = lowerAndEmitFused(e0, linked.linkedProg, false, cap.hasStd);
         if !ir.ok { return statusErr("backend failed: ".concatString(&ir.error)); };
         return runDataCaseCaptured(tc, ir.ir, c, caseIdx, ir.hosted, checked);
     };
@@ -3527,7 +3546,7 @@ fn compileEntryToIr(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, opt
     if !linked.ok { return emitErr(linked.error); };
     proved = validateLinkedProgram(e0, &val.path, &val.hash16, &tc.cacheDir, &linked, skipCache);
     if !proved.ok { return emitErr(proved.error); };
-    return lowerAndEmitFused(e0, linked.linkedProg, false);
+    return lowerAndEmitFused(e0, linked.linkedProg, false, cap.hasStd);
 };
 
 fn compileCapturedToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValInfo, cap: CaptureOut, skipCache: Bool, emitOpts: &EmitUnitOpts) -> EmitOut ~ {
@@ -3544,7 +3563,9 @@ fn compileCapturedToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &V
     if !proved.ok { return emitErr(proved.error); };
     eW2 = startWorker(toolBin, false);
     if !eW2.ok { return emitErr(String::fromStr("could not restart emitter worker")); };
-    return lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, emitOpts);
+    effEmitOpts = clone(emitOpts);
+    effEmitOpts.trustedStd = cap.hasStd;
+    return lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &effEmitOpts);
 };
 
 fn compileEntryToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValInfo, opts: &CaptureOpts, target: &String, skipCache: Bool, emitOpts: &EmitUnitOpts) -> EmitOut ~ {
@@ -3575,7 +3596,9 @@ fn compileEntryToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValI
     if !proved.ok { return emitErr(proved.error); };
     eW2 = startWorker(toolBin, false);
     if !eW2.ok { return emitErr(String::fromStr("could not restart emitter worker")); };
-    ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, emitOpts);
+    effEmitOpts = clone(emitOpts);
+    effEmitOpts.trustedStd = cap.hasStd;
+    ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &effEmitOpts);
     dpAll = profLog(prof, "compile_unit_total", tAll);
     return ir;
 };
@@ -3767,7 +3790,7 @@ fn runBootstrapParallelMode(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool,
     dPre2 = prewarmStdCache(tc, &t1Bin);
     s2 = emitBootstrapStageParallel(tc, &t1Bin, String::fromStr("s2"), t2Out);
     if !s2.ok { dRm = removeTree(&bootTmp, 4); d = failLine("bootstrap stage 2 failed: ", &s2.error); return 1; };
-    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, val, false);
+    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, &vT1, false);
     dRm = removeTree(&bootTmp, 4);
     if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
     t2Sha = s2.value;
@@ -3827,9 +3850,11 @@ fn runBootstrapSequentialMode(tc: &Toolchain, val: &ValInfo, bp: &BootstrapPaths
     mT1 = materializeExecutable(tc, t1Ir, clone(t1Bin), false, false, String::fromStr("-O2"));
     if !mT1.ok { d = failLine("bootstrap T1 link failed: ", &mT1.error); return 1; };
 
-    s2 = runBootstrapSeqStage(tc, &t1Bin, val, bp, String::fromStr("2"), false);
+    vT1 = prewarmValidatorForBin(tc, &t1Bin);
+    if !vT1.ok { d = failLine("bootstrap T1 validator certification failed: ", &vT1.error); return 1; };
+    s2 = runBootstrapSeqStage(tc, &t1Bin, &vT1, bp, String::fromStr("2"), false);
     if !s2.ok { d = eprintLine(&s2.error); return 1; };
-    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, val, false);
+    r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, &vT1, false);
     if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
 
     t2Sha = sha256String(&s2.value);

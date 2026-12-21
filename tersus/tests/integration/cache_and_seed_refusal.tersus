@@ -1,12 +1,41 @@
 import std::process { id };
+import std::fs::fs { symlink };
 import std::sys::exit { rtEntryFinish };
-import compiler::os { ExecOut, MaybeString, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, readFileAll, removeTree, trimAscii, unlinkPath, writeFileMode };
+import compiler::os { ExecOut, MaybeString, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, joinPathStr, listDirectory, monotonicMs, readFileAll, removeTree, trimAscii, unlinkPath, writeFileMode };
 import compiler::elf { AuditResult, auditElfPath };
 fn fail(msg: &String) -> Int ~ {
     d1 = "FAIL cache_and_seed_refusal: ".printError();
     d2 = msg.printError();
     d3 = "\n".printError();
     return 1;
+};
+fn findRepoDir() -> String ~ {
+    ev = getEnv(String::fromStr("TERSUS_ROOT"));
+    if ev.ok && size(&ev.value.bytes) > 0 { return ev.value; };
+    cwd = getCwd();
+    if cwd.ok {
+        cand = joinPathStr(&cwd.value, "bootstrap/tersus.sha256");
+        if isFile(&cand) { return cwd.value; };
+        sub = joinPathStr(&cwd.value, "tersus/bootstrap/tersus.sha256");
+        if isFile(&sub) { return joinPathStr(&cwd.value, "tersus"); };
+    };
+    return String::fromStr(".");
+};
+fn countValCerts(dir: &String) -> List<String> ~ {
+    let out: List<String> = [];
+    ls = listDirectory(dir);
+    if !ls.ok { return out; };
+    for f in &ls.files {
+        if f.startsWith("validator-checked-") && f.endsWith(".cert") {
+            out.push(clone(f));
+        };
+    };
+    return out;
+};
+fn copyFile(src: &String, dst: &String) -> Bool ~ {
+    rd = readFileAll(src);
+    if !rd.ok { return false; };
+    return writeFileMode(dst, &rd.value, 384);
 };
 fn testAll() -> Int ~ {
     evBin = getEnv(String::fromStr("TERSUS_BIN"));
@@ -21,7 +50,9 @@ fn testAll() -> Int ~ {
     pidStr = String::fromInt(id());
     tStr = String::fromInt(monotonicMs());
     tmpName = "cli-int-".concatString(&pidStr).concatStr("-").concat(&tStr);
-    tmpDir = joinPath(String::fromStr("/tmp"), &tmpName);
+    evTmp = getEnv(String::fromStr("TMPDIR"));
+    tmpBase = if evTmp.ok && size(&evTmp.value.bytes) > 0 { evTmp.value } else { String::fromStr("/tmp") };
+    tmpDir = joinPath(&tmpBase, &tmpName);
     if !ensureDir(&tmpDir) { return fail(String::fromStr("could not create temp dir")); };
 
     // 1. check stdin (valid)
@@ -153,9 +184,183 @@ fn testAll() -> Int ~ {
         return fail(String::fromStr("could not add import of invalid UTF-8 fixture"));
     };
     r9 = execMemfd(&bin, &a8, String::new(), false);
-    dr = removeTree(&tmpDir, 8);
     if !r9.ok || r9.code = 0 || !r9.stderr.contains("unreadable or invalid UTF-8") {
+        dr = removeTree(&tmpDir, 8);
         return fail("selected invalid UTF-8 was not refused: ".concatString(&r9.stderr));
+    };
+
+    // 9. Phase 16b S2: editing bootstrap/entry_fast.ll must invalidate the validator cache
+    repoDir = findRepoDir();
+    fakeRepo = joinPathStr(&tmpDir, "s2-repo");
+    fakeBoot = joinPathStr(&fakeRepo, "bootstrap");
+    valCache = joinPathStr(&tmpDir, "s2-cache");
+    if !ensureDir(&fakeBoot) || !ensureDir(&valCache) {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("could not create S2 fake repo/cache dirs"));
+    };
+    realLib = joinPathStr(&repoDir, "lib");
+    fakeLib = joinPathStr(&fakeRepo, "lib");
+    if symlink(&realLib, &fakeLib) is Result::Err {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("could not symlink lib into S2 fake repo"));
+    };
+    realBoot = joinPathStr(&repoDir, "bootstrap");
+    fakeEf = joinPathStr(&fakeBoot, "entry_fast.ll");
+    if !copyFile(joinPathStr(&realBoot, "tersus.sha256"), joinPathStr(&fakeBoot, "tersus.sha256"))
+        || !copyFile(joinPathStr(&realBoot, "runtime.sha256"), joinPathStr(&fakeBoot, "runtime.sha256"))
+        || !copyFile(joinPathStr(&realBoot, "entry_fast.ll"), &fakeEf) {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("could not copy bootstrap files into S2 fake repo"));
+    };
+    realRtSeed = joinPathStr(&realBoot, "runtime.ll");
+    if isFile(&realRtSeed) {
+        dSymRt = symlink(&realRtSeed, joinPathStr(&fakeBoot, "runtime.ll"));
+    };
+    // Pre-populate runtime-*.o from cacheDir when available so initToolchain works without runtime.ll
+    cacheLs = listDirectory(&cacheDir);
+    if cacheLs.ok {
+        for cf in &cacheLs.files {
+            if cf.startsWith("runtime-") && cf.endsWith(".o") {
+                dCpRt = copyFile(joinPath(&cacheDir, cf), joinPath(&valCache, cf));
+            };
+        };
+    };
+    s2Src = String::fromStr("return 1;\n");
+    let aS2: List<String> = [
+        String::fromStr("--repo-root"), fakeRepo.clone(),
+        String::fromStr("--cache-dir"), valCache.clone(),
+        String::fromStr("check"), String::fromStr("-")
+    ];
+    rS2a = execMemfd(&bin, &aS2, &s2Src, false);
+    if !rS2a.ok || rS2a.code != 0 || !trimAscii(&rS2a.stdout).eqStr("OK") {
+        dr = removeTree(&tmpDir, 8);
+        return fail("S2 initial validator check failed: ".concatString(&rS2a.stderr));
+    };
+    certs1 = countValCerts(&valCache);
+    if size(&certs1) != 1 {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("S2 expected exactly 1 validator cert after first check"));
+    };
+    efOrig = readFileAll(&fakeEf);
+    if !efOrig.ok || !writeFileMode(&fakeEf, efOrig.value.concatStr("\n; s2-entry-fast-cache-invalidation\n"), 384) {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("S2 could not update fake entry_fast.ll"));
+    };
+    rS2b = execMemfd(&bin, &aS2, &s2Src, false);
+    if !rS2b.ok || rS2b.code != 0 || !trimAscii(&rS2b.stdout).eqStr("OK") {
+        dr = removeTree(&tmpDir, 8);
+        return fail("S2 post-edit validator check failed: ".concatString(&rS2b.stderr));
+    };
+    certs2 = countValCerts(&valCache);
+    if size(&certs2) != 2 {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("S2 editing entry_fast.ll did not invalidate validator cache"));
+    };
+
+    // 10. Phase 16b S1: local std/sys/runtime.tersus spoof rejected; --package-root std=... honored; symlinked --std-root trusted
+    spoofBase = joinPathStr(&tmpDir, "s1-spoof");
+    spoofStd = joinPathStr(&spoofBase, "std");
+    spoofStdSys = joinPathStr(&spoofStd, "sys");
+    spoofApp = joinPathStr(&spoofBase, "app");
+    if !ensureDir(&spoofStdSys) || !ensureDir(&spoofApp) {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("S1 could not create spoof fixture dirs"));
+    };
+    spoofRtFile = joinPathStr(&spoofStdSys, "runtime.tersus");
+    spoofOkFile = joinPathStr(&spoofStd, "ok.tersus");
+    spoofAppMain = joinPathStr(&spoofApp, "main.tersus");
+    spoofRtSrc = String::fromStr("@runtimeProvided\n@export(\"tersus_spoof_test\")\nfn spoofRt() -> Int { return 0; };\n");
+    if !writeFileMode(joinPathStr(&spoofStd, "package.tersus"), String::fromStr("noPrelude = true;\n"), 384)
+        || !writeFileMode(&spoofRtFile, &spoofRtSrc, 384)
+        || !writeFileMode(&spoofOkFile, String::fromStr("fn okVal() -> Int { return 7; };\n"), 384)
+        || !writeFileMode(joinPathStr(&spoofApp, "package.tersus"), String::fromStr("noPrelude = true;\n"), 384)
+        || !writeFileMode(&spoofAppMain, String::fromStr("import std::sys::runtime { spoofRt }; return spoofRt();\n"), 384) {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("S1 could not write spoof fixture files"));
+    };
+    // 10a: sibling std/sys/runtime.tersus attempting @runtimeProvided @export("tersus_*") is rejected
+    let aS1a: List<String> = [String::fromStr("check"), spoofAppMain.clone()];
+    rS1a = execMemfd(&bin, &aS1a, String::new(), false);
+    if !rS1a.ok || rS1a.code = 0 || !rS1a.stderr.contains("runtime exports are reserved for std::sys::runtime") {
+        dr = removeTree(&tmpDir, 8);
+        return fail("S1 sibling std/sys/runtime.tersus spoof was not rejected: ".concatString(&rS1a.stderr));
+    };
+    // 10b: direct entry inside local std/sys/runtime.tersus is rejected
+    let aS1b: List<String> = [String::fromStr("check"), spoofRtFile.clone()];
+    rS1b = execMemfd(&bin, &aS1b, String::new(), false);
+    if !rS1b.ok || rS1b.code = 0 || !rS1b.stderr.contains("runtime exports are reserved for std::sys::runtime") {
+        dr = removeTree(&tmpDir, 8);
+        return fail("S1 direct local std/sys/runtime.tersus entry spoof was not rejected: ".concatString(&rS1b.stderr));
+    };
+    // 10c: explicit --package-root std=... attempting @runtimeProvided @export("tersus_*") is rejected
+    pkgStdArg = "std=".concatString(&spoofStd);
+    let aS1c: List<String> = [
+        String::fromStr("--no-prelude"),
+        String::fromStr("--package-root"), pkgStdArg.clone(),
+        String::fromStr("check"), String::fromStr("-")
+    ];
+    rS1c = execMemfd(&bin, &aS1c, String::fromStr("import std::sys::runtime { spoofRt }; return spoofRt();\n"), false);
+    if !rS1c.ok || rS1c.code = 0 || !rS1c.stderr.contains("runtime exports are reserved for std::sys::runtime") {
+        dr = removeTree(&tmpDir, 8);
+        return fail("S1 --package-root std=... spoof was not rejected: ".concatString(&rS1c.stderr));
+    };
+    // 10d: non-spoof --package-root std=... works cleanly without conflicting roots
+    let aS1d: List<String> = [
+        String::fromStr("--no-prelude"),
+        String::fromStr("--package-root"), pkgStdArg.clone(),
+        String::fromStr("run"), String::fromStr("-")
+    ];
+    rS1d = execMemfd(&bin, &aS1d, String::fromStr("import std::ok { okVal }; return okVal();\n"), false);
+    if !rS1d.ok || rS1d.code != 0 || !rS1d.stdout.eqStr("7\n") {
+        dr = removeTree(&tmpDir, 8);
+        return fail("S1 non-spoof --package-root std=... failed: ".concatString(&rS1d.stderr));
+    };
+    // 10e: symlinked sibling std / symlinked --std-root pointing to real lib/std remains trusted
+    symBase = joinPathStr(&tmpDir, "s1-sym");
+    symProbe = joinPathStr(&symBase, "probe");
+    symStd = joinPathStr(&symBase, "std");
+    realStd = joinPathStr(&realLib, "std");
+    if !ensureDir(&symProbe) || symlink(&realStd, &symStd) is Result::Err {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("S1 could not stage symlinked std fixture"));
+    };
+    symProbeMain = joinPathStr(&symProbe, "main.tersus");
+    if !writeFileMode(joinPathStr(&symProbe, "package.tersus"), String::fromStr("noPrelude = true;\n"), 384)
+        || !writeFileMode(&symProbeMain, String::fromStr("import std::sys::runtime { rtGetArgc }; return 0;\n"), 384) {
+        dr = removeTree(&tmpDir, 8);
+        return fail(String::fromStr("S1 could not write symlinked std probe"));
+    };
+    let aS1e: List<String> = [
+        String::fromStr("--std-root"), realStd.clone(),
+        String::fromStr("check"), symProbeMain.clone()
+    ];
+    rS1e = execMemfd(&bin, &aS1e, String::new(), false);
+    if !rS1e.ok || rS1e.code != 0 || !trimAscii(&rS1e.stdout).eqStr("OK") {
+        dr = removeTree(&tmpDir, 8);
+        return fail("S1 symlinked sibling std falsely triggered hasUserStd: ".concatString(&rS1e.stderr));
+    };
+    let aS1f: List<String> = [
+        String::fromStr("--std-root"), realStd.clone(),
+        String::fromStr("--package-root"), "std=".concatString(&symStd),
+        String::fromStr("run"), String::fromStr("-")
+    ];
+    rS1f = execMemfd(&bin, &aS1f, String::fromStr("return 42;\n"), false);
+    if !rS1f.ok || rS1f.code != 0 || !rS1f.stdout.eqStr("42\n") {
+        dr = removeTree(&tmpDir, 8);
+        return fail("S1 --std-root + symlinked --package-root std=... failed: ".concatString(&rS1f.stderr));
+    };
+    // 10g: explicit --package-root std=<installed> with entry inside a different local std/ package must be refused
+    let aS1g: List<String> = [
+        String::fromStr("--std-root"), realStd.clone(),
+        String::fromStr("--package-root"), "std=".concatString(&realStd),
+        String::fromStr("check"), spoofRtFile.clone()
+    ];
+    rS1g = execMemfd(&bin, &aS1g, String::new(), false);
+    dr = removeTree(&tmpDir, 8);
+    if !rS1g.ok || rS1g.code = 0
+        || (!rS1g.stderr.contains("conflicting roots for package")
+            && !rS1g.stderr.contains("runtime exports are reserved for std::sys::runtime")) {
+        return fail("S1 --package-root std=<installed> with local std entry was not refused with expected diagnostic: ".concatString(&rS1g.stderr));
     };
     return 0;
 };
