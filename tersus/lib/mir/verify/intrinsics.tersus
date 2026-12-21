@@ -1,0 +1,810 @@
+import std::core::types { Option };
+import mir::support::support { renderType };
+import data::codec::codec { Size, Type, WordKind, wordKindToType, intKindOf, intKindBits, Lifetime, floatKindOf, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
+import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
+import mir::reader::reader { Constant, Operand, RefStep, Function, Program, sequenceElemOf, isSequenceStorageStruct };
+import mir::verify::verify { TyRes, FunctionIndex, noTy, localTy, typeEq, boxInnerOf, sub, constantFits, operandTy, fits, renderOperand, one, expectedWhy, resultWhy };
+
+fn listElemOf(p: &Program, t: &Type) -> TyRes ~ {
+    se = sequenceElemOf(p, t);
+    if se.out is Option::Some { return TyRes { ok: true, ty: (se.out as Option::Some).value }; };
+    return noTy();
+};
+
+fn isListTy(p: &Program, t: &Type) -> Bool ~ {
+    return isSequenceStorageStruct(p, t);
+};
+
+fn single<T: Clone>(x: &T) -> List<T> [{ }] [{ affirm size(return) = 1; }] {
+    return [clone(x)];
+};
+fn pairOf<T: Clone>(x: &T, y: &T) -> List<T> [{ }] [{ affirm size(return) = 2; }] {
+    return [clone(x), clone(y)];
+};
+fn intWhys(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, os: &List<Operand>) -> List<String> ~ {
+    out = [];
+    for o in os {
+        if !fits(p, funcs, f, locals, Type::TInt, o) { out.push(renderOperand(p, f, locals, o).concatStr(" is not Int")); };
+    };
+    return out;
+};
+fn sequenceFits(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, e: &Type, o: &Operand) -> Bool ~ {
+    ot = operandTy(p, funcs, f, locals, o);
+    if ot.ok {
+        t = if ot.ty is Type::TRef { clone(Box::unbox((ot.ty as Type::TRef).inner)) }
+            else if ot.ty is Type::TMutRef { clone(Box::unbox((ot.ty as Type::TMutRef).inner)) }
+            else { ot.ty };
+        if t is Type::TArray && sub(p, e, Box::unbox((t as Type::TArray).elem)) { return true; };
+        bt = boxInnerOf(p, t);
+        if bt.ok {
+            inner = bt.ty;
+            if inner is Type::TArray && sub(p, e, Box::unbox((inner as Type::TArray).elem)) { return true; };
+        };
+        le = listElemOf(p, &t);
+        if le.ok && sub(p, e, &le.ty) { return true; };
+    };
+    r = false;
+    match o {
+        Operand::Const { value: c } => {
+            if c is Constant::CArray {
+                r = true;
+                for v in (c as Constant::CArray).items { if !constantFits(p, funcs, e, v) { r = false; }; };
+            };
+        },
+        Operand::Copy { local: l } => { },
+        Operand::Move { local: l } => { },
+    };
+    return r;
+};
+fn listLike(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, o: &Operand) -> Bool ~ {
+    ot = operandTy(p, funcs, f, locals, o);
+    if ot.ok {
+        inner = if ot.ty is Type::TRef { clone(Box::unbox((ot.ty as Type::TRef).inner)) }
+            else if ot.ty is Type::TMutRef { clone(Box::unbox((ot.ty as Type::TMutRef).inner)) }
+            else { ot.ty };
+        bi = boxInnerOf(p, inner);
+        return isListTy(p, inner) || inner is Type::TArray || (bi.ok && bi.ty is Type::TArray);
+    };
+    r = false;
+    match o {
+        Operand::Const { value: c } => { r = c is Constant::CArray; },
+        Operand::Copy { local: l } => { },
+        Operand::Move { local: l } => { },
+    };
+    return r;
+};
+fn narrowType(op: MirIntrinsic) -> Option<Type> [{ }] [{ }] {
+    if op is MirIntrinsic::NarrowI8 { return Option::Some { value: wordKindToType(WordKind::I8) }; };
+    if op is MirIntrinsic::NarrowI16 { return Option::Some { value: wordKindToType(WordKind::I16) }; };
+    if op is MirIntrinsic::NarrowI32 { return Option::Some { value: wordKindToType(WordKind::I32) }; };
+    if op is MirIntrinsic::NarrowU16 { return Option::Some { value: wordKindToType(WordKind::U16) }; };
+    if op is MirIntrinsic::NarrowU32 { return Option::Some { value: wordKindToType(WordKind::U32) }; };
+    return Option::None;
+};
+fn addressWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, o: &Operand, d: &Type, rest: Int, resultCheck: Int) -> List<String> ~ {
+    // resultCheck: 0 none, 1 result is Int, 2 result sub element, 3 result fits address
+    ot = operandTy(p, funcs, f, locals, o);
+    if !ot.ok || !(ot.ty is Type::TAddr) { return one(renderOperand(p, f, locals, o).concatStr(" is not an address")); };
+    elem = Box::unbox((ot.ty as Type::TAddr).inner);
+    out = [];
+    if resultCheck = 1 { out = resultWhy(d, Type::TInt); };
+    if resultCheck = 2 && !sub(p, d, elem) { out = one("the result is ".concatString(renderType(elem)).concatStr(", not ").concat(renderType(d))); };
+    if resultCheck = 3 && !fits(p, funcs, f, locals, d, o) { out = one(renderOperand(p, f, locals, o).concatStr(" is not ").concat(renderType(d))); };
+    return out;
+};
+fn permissionOrZero(d: &Type, rest: Int) -> List<String> ~ {
+    if rest = 1 { return []; };
+    if rest = 0 && d is Type::TInt { return []; };
+    return one("the result is ".concatString(renderType(d)).concatStr(", not Int"));
+};
+fn argAt(args: &List<Operand>, i: Int) -> Operand [{ }] [{ }] {
+    if i >= 0 && i < size(args) { return clone(get(args, i)); };
+    return Operand::Const { value: Constant::CInt { n: 0 } };
+};
+fn pointerWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, d: &Type, op: MirIntrinsic, args: &List<Operand>) -> List<String> ~ {
+    n = size(args);
+    out = [];
+    if op is MirIntrinsic::AddrOffset {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 3);
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrCast {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 0);
+        if !(d is Type::TAddr) { out.push("the result is ".concatString(renderType(d)).concatStr(", not an address")); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrToInt {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 1);
+        return out;
+    };
+    if op is MirIntrinsic::AddrFromInt {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        if !(d is Type::TAddr) { out.push("the result is ".concatString(renderType(d)).concatStr(", not an address")); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrAlloc {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        if !(d is Type::TAddr) { out.push("the result is ".concatString(renderType(d)).concatStr(", not an address")); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::AddrTake {
+        if n < 2 || n > 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 2);
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrGetRef {
+        if n < 2 || n > 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        ot = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !ot.ok || !(ot.ty is Type::TAddr) { return one(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not an address")); };
+        elem = Box::unbox((ot.ty as Type::TAddr).inner);
+        wantRef = Type::TRef { inner: Box::new(clone(elem)), lt: Lifetime::LScoped };
+        if !sub(p, d, &wantRef) { out = one("the result is ".concatString(renderType(&wantRef)).concatStr(", not ").concat(renderType(d))); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrWrite {
+        if n < 3 || n > 4 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        ot = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !ot.ok || !(ot.ty is Type::TAddr) { return one(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not an address")); };
+        elem = Box::unbox((ot.ty as Type::TAddr).inner);
+        if !fits(p, funcs, f, locals, elem, argAt(args, 2)) { out = one(renderOperand(p, f, locals, argAt(args, 2)).concatStr(" is not ").concat(renderType(elem))); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        for w in permissionOrZero(d, n - 3) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrDropValue {
+        if n < 2 || n > 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 0);
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        for w in permissionOrZero(d, n - 2) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrDropRange {
+        if n < 3 || n > 4 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 0);
+        for w in intWhys(p, funcs, f, locals, pairOf(argAt(args, 1), argAt(args, 2))) { out.push(clone(w)); };
+        for w in permissionOrZero(d, n - 3) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrFillRaw {
+        if n != 4 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = [];
+        at0 = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if at0.ok && (!(at0.ty is Type::TAddr) || !(Box::unbox((at0.ty as Type::TAddr).inner) is Type::TByte)) { out.push(String::fromStr("addrFillRaw address must be Addr<Byte>")); };
+        for w in intWhys(p, funcs, f, locals, pairOf(argAt(args, 1), argAt(args, 2))) { out.push(clone(w)); };
+        bt3 = operandTy(p, funcs, f, locals, argAt(args, 3));
+        if bt3.ok && (!(bt3.ty is Type::TBlock) || !(Box::unbox((bt3.ty as Type::TBlock).inner) is Type::TByte)) { out.push(String::fromStr("addrFillRaw permission must be Block<Byte>")); };
+        if !(d is Type::TBlock) || !(Box::unbox((d as Type::TBlock).inner) is Type::TByte) { out.push(String::fromStr("addrFillRaw result must be Block<Byte>")); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrResize {
+        if n < 2 || n > 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 3);
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrFree {
+        if n < 1 || n > 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = addressWhy(p, funcs, f, locals, argAt(args, 0), d, 0, 1);
+        return out;
+    };
+    return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands"));
+};
+fn exactOperandWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, wanted: &Type, o: &Operand) -> List<String> ~ {
+    actual = operandTy(p, funcs, f, locals, o);
+    if actual.ok && typeEq(wanted, actual.ty) { return []; };
+    return expectedWhy(p, f, locals, wanted, o);
+};
+fn sharedScalarElement(elem: &Type) -> Bool ~ {
+    if !(elem is Type::TRef) { return false; };
+    inner = Box::unbox((elem as Type::TRef).inner);
+    return inner is Type::TInt || inner is Type::TByte || inner is Type::TBool || inner is Type::TWord || inner is Type::TFloat;
+};
+fn blockOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, d: &Type, op: MirIntrinsic, args: &List<Operand>) -> List<String> ~ {
+    n = size(args);
+    if op is MirIntrinsic::BlockEmpty {
+        if n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !(d is Type::TBlock) { return one("the result is ".concatString(renderType(clone(d))).concatStr(", not a Block")); };
+        return [];
+    };
+    if op is MirIntrinsic::BlockDiscardEmpty {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        actual = operandTy(p, funcs, f, locals, argAt(args, 0));
+        out = [];
+        if !actual.ok || !(actual.ty is Type::TBlock) { out.push(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not a Block")); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::BlockFrac || op is MirIntrinsic::BlockFull || op is MirIntrinsic::BlockOrigin {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        actual = operandTy(p, funcs, f, locals, argAt(args, 0));
+        out = [];
+        if !actual.ok || !(actual.ty is Type::TBlock) { out.push(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not a Block")); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AtomicGhostDeposit {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::AtomicGhostSwap {
+        if n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, [clone(argAt(args, 1)), clone(argAt(args, 2))]);
+        if !fits(p, funcs, f, locals, d, argAt(args, 0)) {
+            for w in expectedWhy(p, f, locals, d, argAt(args, 0)) { out.push(clone(w)); };
+        };
+        return out;
+    };
+    if op is MirIntrinsic::AtomicGhostRead {
+        if n != 4 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return intWhys(p, funcs, f, locals, [clone(argAt(args, 1)), clone(argAt(args, 2)), clone(argAt(args, 3))]);
+    };
+    wantN = 2;
+    if op is MirIntrinsic::BlockResized { wantN = 3; };
+    if op is MirIntrinsic::BlockCast { wantN = 1; };
+    if n != wantN { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+    if !(d is Type::TBlock) { return one("the result is ".concatString(renderType(clone(d))).concatStr(", not a Block")); };
+    elem = Box::unbox((d as Type::TBlock).inner);
+    if op is MirIntrinsic::BlockCast {
+        actual = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if actual.ok && actual.ty is Type::TBlock { return []; };
+        return one(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not a Block"));
+    };
+    if op is MirIntrinsic::BlockAssumeShared && !sharedScalarElement(elem) {
+        return one("Block::assumeShared gives ".concatString(renderType(clone(d))).concatStr(", not a Block of shared references to Int, Byte, Bool or a fixed-width integer"));
+    };
+    firstType = clone(d);
+    if op is MirIntrinsic::BlockNew || op is MirIntrinsic::BlockAssume || op is MirIntrinsic::BlockAssumeShared { firstType = Type::TAddr { inner: Box::new(clone(elem)) }; };
+    out = exactOperandWhy(p, funcs, f, locals, firstType, argAt(args, 0));
+    secondType = Type::TInt;
+    if op is MirIntrinsic::BlockResized { secondType = Type::TAddr { inner: Box::new(clone(elem)) }; };
+    if op is MirIntrinsic::BlockJoin || op is MirIntrinsic::BlockUnshare { secondType = clone(d); };
+    for w in exactOperandWhy(p, funcs, f, locals, secondType, argAt(args, 1)) { out.push(clone(w)); };
+    if op is MirIntrinsic::BlockResized {
+        for w in exactOperandWhy(p, funcs, f, locals, Type::TInt, argAt(args, 2)) { out.push(clone(w)); };
+    };
+    return out;
+};
+fn listMutationWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>, op: MirIntrinsic, args: &List<Operand>) -> List<String> ~ {
+    lt = localTy(f, locals, root);
+    if !lt.ok { return []; };
+    if size(steps) != 0 { return one(String::fromStr("mutable array operations need a reborrow of the destination place")); };
+    ty = lt.ty;
+    if ty is Type::TMutRef {
+        ty = Box::unbox((ty as Type::TMutRef).inner);
+    } else {
+        mutable = false;
+        borrowed = false;
+        parameter = false;
+        for id in f.mutBorrowed { if id = root { mutable = true; }; };
+        for id in f.borrowed { if id = root { borrowed = true; }; };
+        for id in f.params { if id = root { parameter = true; }; };
+        if !mutable || !borrowed || !parameter { return one(String::fromStr("mutable array operations need a mutable reference or a mutable borrowed parameter")); };
+    };
+    elem = noTy();
+    if op is MirIntrinsic::SetMut {
+        if ty is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((ty as Type::TArray).elem)) }; }
+        else {
+            bi = boxInnerOf(p, ty);
+            if bi.ok && bi.ty is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((bi.ty as Type::TArray).elem)) }; };
+        };
+    };
+    if !elem.ok { return one(String::fromStr("mutable array set needs an Array or Box<Array> referent")); };
+    want = listMutationArity(op);
+    if size(args) != want { return one(mirIntrinsicWord(op).concat(" has the wrong number of operands")); };
+    out = intWhys(p, funcs, f, locals, single(argAt(args, 0)));
+    x = argAt(args, 1);
+    if !fits(p, funcs, f, locals, elem.ty, x) {
+        out.push(renderOperand(p, f, locals, x).concatStr(" is not ").concat(renderType(elem.ty)));
+    };
+    return out;
+};
+fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, d: &Type, op: MirIntrinsic, args: &List<Operand>, inSet: Bool) -> List<String> ~ {
+    if isListMutationIntrinsic(op) { return one(String::fromStr("mutable list operations need an assignref destination")); };
+    out = [];
+    n = size(args);
+    if op is MirIntrinsic::Length {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !listLike(p, funcs, f, locals, argAt(args, 0)) { out = one(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not a list")); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::First || op is MirIntrinsic::Last {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !sequenceFits(p, funcs, f, locals, d, argAt(args, 0)) { out = one(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not a sequence of ").concat(renderType(d))); };
+        return out;
+    };
+    if op is MirIntrinsic::Get {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !sequenceFits(p, funcs, f, locals, d, argAt(args, 0)) { out = one(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not a sequence of ").concat(renderType(d))); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::Set {
+        if n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        elem = noTy();
+        if d is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((d as Type::TArray).elem)) }; };
+        db4 = boxInnerOf(p, d);
+        if !elem.ok && db4.ok {
+            inner = db4.ty;
+            if inner is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((inner as Type::TArray).elem)) }; };
+        };
+        if !elem.ok { return one("the result is ".concatString(renderType(d)).concatStr(", not an array")); };
+        if !fits(p, funcs, f, locals, d, argAt(args, 0)) { out = expectedWhy(p, f, locals, d, argAt(args, 0)); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        if !fits(p, funcs, f, locals, elem.ty, argAt(args, 2)) { out.push(renderOperand(p, f, locals, argAt(args, 2)).concatStr(" is not ").concat(renderType(elem.ty))); };
+        return out;
+    };
+    if op is MirIntrinsic::NewArray {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if d is Type::TArray {
+            e = Box::unbox((d as Type::TArray).elem);
+            sz = (d as Type::TArray).size;
+            given = argAt(args, 0);
+            sizeOk = false;
+            match given {
+                Operand::Const { value: c } => {
+                    if c is Constant::CInt && sz is Size::SConst && (c as Constant::CInt).n = (sz as Size::SConst).n { sizeOk = true; };
+                },
+                Operand::Copy { local: l } => { if sz is Size::SParam { sizeOk = true; }; },
+                Operand::Move { local: l } => { if sz is Size::SParam { sizeOk = true; }; },
+            };
+            if !sizeOk { return one(String::fromStr("array needs a result that is an array and a size that is a constant")); };
+            if !fits(p, funcs, f, locals, e, argAt(args, 1)) { out = expectedWhy(p, f, locals, e, argAt(args, 1)); };
+            return out;
+        };
+        return one(String::fromStr("array needs a result that is an array and a size that is a constant"));
+    };
+    if op is MirIntrinsic::WriteByte || op is MirIntrinsic::WriteError {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !fits(p, funcs, f, locals, Type::TByte, argAt(args, 0)) { out = expectedWhy(p, f, locals, Type::TByte, argAt(args, 0)); };
+        for w in resultWhy(d, Type::TByte) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::ReadByte || op is MirIntrinsic::ArgCount || op is MirIntrinsic::FileLoad || op is MirIntrinsic::FileStore {
+        if n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::ArgByte {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::PathByte || op is MirIntrinsic::StoreByte {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !fits(p, funcs, f, locals, Type::TByte, argAt(args, 0)) { out = expectedWhy(p, f, locals, Type::TByte, argAt(args, 0)); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::FileByte {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::ToByte {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TByte) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::FromByte {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        okFrom = fits(p, funcs, f, locals, Type::TByte, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::I8 }, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::I16 }, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::I32 }, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::U16 }, argAt(args, 0))
+            || fits(p, funcs, f, locals, Type::TWord { kind: WordKind::U32 }, argAt(args, 0));
+        if !okFrom { out = expectedWhy(p, f, locals, Type::TByte, argAt(args, 0)); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::IntCast || op is MirIntrinsic::IntBitCast {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        dstKind = intKindOf(d);
+        if dstKind is Option::None { return one("intCast result must be an integer type, got ".concatString(renderType(d))); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok { return one(String::fromStr("intCast operand has no type")); };
+        srcKind = intKindOf(&srcTy.ty);
+        if srcKind is Option::None { return one("intCast operand must be an integer type, got ".concatString(renderType(&srcTy.ty))); };
+        if op is MirIntrinsic::IntBitCast && intKindBits((srcKind as Option::Some).value) != intKindBits((dstKind as Option::Some).value) {
+            return one(String::fromStr("intBitCast requires equal bit widths"));
+        };
+        return [];
+    };
+    if op is MirIntrinsic::FloatNeg || op is MirIntrinsic::FloatAbs || op is MirIntrinsic::FloatSqrt {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if floatKindOf(d) is Option::None { return one(mirIntrinsicWord(op).concat(" result must be a float type")); };
+        if !fits(p, funcs, f, locals, d, argAt(args, 0)) { return expectedWhy(p, f, locals, d, argAt(args, 0)); };
+        return [];
+    };
+    if op is MirIntrinsic::FloatIsNan || op is MirIntrinsic::FloatIsInf || op is MirIntrinsic::FloatIsFinite {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = resultWhy(d, Type::TBool);
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || floatKindOf(&srcTy.ty) is Option::None { out.push(mirIntrinsicWord(op).concat(" expects a float operand")); };
+        return out;
+    };
+    if op is MirIntrinsic::FloatToBits {
+        if n != 1 { return one(String::fromStr("floatToBits expects 1 operand")); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || floatKindOf(&srcTy.ty) is Option::None { return one(String::fromStr("floatToBits expects a float operand")); };
+        wantDst = if floatKindBits((floatKindOf(&srcTy.ty) as Option::Some).value) = 32 { Type::TWord { kind: WordKind::U32 } } else { Type::TWord { kind: WordKind::U64 } };
+        return resultWhy(d, &wantDst);
+    };
+    if op is MirIntrinsic::FloatFromBits {
+        if n != 1 { return one(String::fromStr("floatFromBits expects 1 operand")); };
+        dk = floatKindOf(d);
+        if dk is Option::None || !floatKindIsRaw((dk as Option::Some).value) { return one(String::fromStr("floatFromBits result must be RawF32 or RawF64")); };
+        wantSrc = if floatKindBits((dk as Option::Some).value) = 32 { Type::TWord { kind: WordKind::U32 } } else { Type::TWord { kind: WordKind::U64 } };
+        if !fits(p, funcs, f, locals, &wantSrc, argAt(args, 0)) { return expectedWhy(p, f, locals, &wantSrc, argAt(args, 0)); };
+        return [];
+    };
+    if op is MirIntrinsic::FloatToRaw {
+        if n != 1 { return one(String::fromStr("floatToRaw expects 1 operand")); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || floatKindOf(&srcTy.ty) is Option::None { return one(String::fromStr("floatToRaw expects F32 or F64")); };
+        sk = (floatKindOf(&srcTy.ty) as Option::Some).value;
+        if floatKindIsRaw(sk) { return one(String::fromStr("floatToRaw expects non-raw float")); };
+        return resultWhy(d, Type::TFloat { kind: floatKindToRaw(sk) });
+    };
+    if op is MirIntrinsic::FloatFromRaw {
+        if n != 1 { return one(String::fromStr("floatFromRaw expects 1 operand")); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || floatKindOf(&srcTy.ty) is Option::None { return one(String::fromStr("floatFromRaw expects RawF32 or RawF64")); };
+        sk = (floatKindOf(&srcTy.ty) as Option::Some).value;
+        if !floatKindIsRaw(sk) { return one(String::fromStr("floatFromRaw expects raw float")); };
+        return resultWhy(d, Type::TFloat { kind: floatKindFromRaw(sk) });
+    };
+    if op is MirIntrinsic::FloatCast {
+        if n != 1 { return one(String::fromStr("floatCast expects 1 operand")); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok { return one(String::fromStr("floatCast operand has no type")); };
+        srcOk = intKindOf(&srcTy.ty) is Option::Some || floatKindOf(&srcTy.ty) is Option::Some;
+        dstOk = intKindOf(d) is Option::Some || floatKindOf(d) is Option::Some;
+        if !srcOk || !dstOk { return one(String::fromStr("floatCast requires numeric source and destination")); };
+        return [];
+    };
+    if op is MirIntrinsic::NarrowI8 || op is MirIntrinsic::NarrowI16 || op is MirIntrinsic::NarrowI32 || op is MirIntrinsic::NarrowU16 || op is MirIntrinsic::NarrowU32 {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        nt = narrowType(op);
+        if nt is Option::Some {
+            for w in resultWhy(d, (nt as Option::Some).value) { out.push(clone(w)); };
+        } else {
+            out.push("unknown narrow intrinsic ".concat(mirIntrinsicWord(op)));
+        };
+        return out;
+    };
+    if op is MirIntrinsic::AddrNull {
+        if n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if d is Type::TAddr { return []; };
+        return one("the result is ".concatString(renderType(d)).concatStr(", not an address"));
+    };
+    if op is MirIntrinsic::AddrOffset || op is MirIntrinsic::AddrCast || op is MirIntrinsic::AddrToInt || op is MirIntrinsic::AddrFromInt || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetRef || op is MirIntrinsic::AddrGetAt || op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange || op is MirIntrinsic::AddrFillRaw || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree {
+        return pointerWhy(p, funcs, f, locals, d, op, args);
+    };
+    if op is MirIntrinsic::UninitEmpty || op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet || op is MirIntrinsic::UninitTake {
+        if n != 1 && !(op is MirIntrinsic::UninitEmpty) { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if op is MirIntrinsic::UninitEmpty && n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::UninitDiscard {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::FromList {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if d is Type::TArray {
+            e = clone(Box::unbox((d as Type::TArray).elem));
+            if !sequenceFits(p, funcs, f, locals, e, argAt(args, 0)) { return one(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not a list of ").concat(renderType(&e))); };
+            return out;
+        };
+        return one(String::fromStr("Array::fromList needs a result that is an array"));
+    };
+    if isGhostIntrinsic(op) { return blockOpWhy(p, funcs, f, locals, d, op, args); };
+    if isIntBinOpMir(op) {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if intKindOf(d) is Option::None { return one(mirIntrinsicWord(op).concat(" result must be an integer type, got ").concat(renderType(d))); };
+        if !fits(p, funcs, f, locals, clone(d), argAt(args, 0)) { return expectedWhy(p, f, locals, clone(d), argAt(args, 0)); };
+        if !fits(p, funcs, f, locals, clone(d), argAt(args, 1)) { return expectedWhy(p, f, locals, clone(d), argAt(args, 1)); };
+        return [];
+    };
+    if isIntShiftMir(op) || isIntRotateMir(op) {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if intKindOf(d) is Option::None { return one(mirIntrinsicWord(op).concat(" result must be an integer type, got ").concat(renderType(d))); };
+        if !fits(p, funcs, f, locals, clone(d), argAt(args, 0)) { return expectedWhy(p, f, locals, clone(d), argAt(args, 0)); };
+        rhsTy = operandTy(p, funcs, f, locals, argAt(args, 1));
+        if !rhsTy.ok || intKindOf(&rhsTy.ty) is Option::None { return one(mirIntrinsicWord(op).concat(" count must be an integer")); };
+        return [];
+    };
+    if isIntUnaryMir(op) {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if intKindOf(d) is Option::None { return one(mirIntrinsicWord(op).concat(" result must be an integer type, got ").concat(renderType(d))); };
+        if !fits(p, funcs, f, locals, clone(d), argAt(args, 0)) { return expectedWhy(p, f, locals, clone(d), argAt(args, 0)); };
+        return [];
+    };
+    if isIntBitCountMir(op) {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        srcTy = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !srcTy.ok || intKindOf(&srcTy.ty) is Option::None { return one(mirIntrinsicWord(op).concat(" operand must be an integer")); };
+        return resultWhy(d, wordKindToType(WordKind::U32));
+    };
+    scArity = syscallArity(op);
+    if scArity > 0 {
+        if n != scArity { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::RuntimeState {
+        if n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::RawLoadInt {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::RawStoreInt {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::RawLoadByte {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TByte) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::RawStoreByte {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !fits(p, funcs, f, locals, Type::TInt, argAt(args, 0)) { out = expectedWhy(p, f, locals, Type::TInt, argAt(args, 0)); };
+        if !fits(p, funcs, f, locals, Type::TByte, argAt(args, 1)) {
+            for w in expectedWhy(p, f, locals, Type::TByte, argAt(args, 1)) { out.push(clone(w)); };
+        };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteErrorBytes || op is MirIntrinsic::FileLoadBytes {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        at0 = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if at0.ok && !(at0.ty is Type::TAddr) { out.push(mirIntrinsicWord(op).concat(" address is not an Addr")); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::FileCopyBytes {
+        if n < 2 || n > 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        at0 = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if at0.ok && !(at0.ty is Type::TAddr) { out.push(String::fromStr("fileCopyBytes address is not an Addr")); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        for w in permissionOrZero(d, n - 2) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::FileWriteBytes {
+        if n != 4 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        at0 = operandTy(p, funcs, f, locals, argAt(args, 0));
+        at2 = operandTy(p, funcs, f, locals, argAt(args, 2));
+        if at0.ok && !(at0.ty is Type::TAddr) { out.push(String::fromStr("fileWriteBytes path address is not an Addr")); };
+        if at2.ok && !(at2.ty is Type::TAddr) { out.push(String::fromStr("fileWriteBytes data address is not an Addr")); };
+        for w in intWhys(p, funcs, f, locals, pairOf(argAt(args, 1), argAt(args, 3))) { out.push(clone(w)); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AddrCopy {
+        if n != 5 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        dt = operandTy(p, funcs, f, locals, argAt(args, 0));
+        st = operandTy(p, funcs, f, locals, argAt(args, 2));
+        if dt.ok && !(dt.ty is Type::TAddr) { out.push(String::fromStr("addrCopy destination is not an Addr")); };
+        if st.ok && !(st.ty is Type::TAddr) { out.push(String::fromStr("addrCopy source is not an Addr")); };
+        for w in intWhys(p, funcs, f, locals, [clone(argAt(args, 1)), clone(argAt(args, 3)), clone(argAt(args, 4))]) { out.push(clone(w)); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AtomicLoad32 || op is MirIntrinsic::AtomicLoad64 {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AtomicStore32 || op is MirIntrinsic::AtomicStore64 {
+        if n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AtomicRmw32 || op is MirIntrinsic::AtomicRmw64 {
+        if n != 4 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AtomicCmpXchg32 || op is MirIntrinsic::AtomicCmpXchg64 {
+        if n != 5 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::AtomicFence {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::SpinHint {
+        if n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::StaticList {
+        if n != 1 { return one(String::fromStr("staticList expects 1 operand")); };
+        if !listElemOf(p, d).ok { return one(String::fromStr("staticList destination is not a list")); };
+        a0 = argAt(args, 0);
+        if !(a0 is Operand::Const) || !((a0 as Operand::Const).value is Constant::CArray) { return one(String::fromStr("staticList expects a constant array")); };
+        return [];
+    };
+    if op is MirIntrinsic::StaticBytes {
+        if n != 1 { return one(String::fromStr("staticBytes expects 1 operand")); };
+        if !(d is Type::TNamed) { return one(String::fromStr("staticBytes destination is not a byte slice")); };
+        a0 = argAt(args, 0);
+        if !(a0 is Operand::Const) || !((a0 as Operand::Const).value is Constant::CArray) { return one(String::fromStr("staticBytes expects a constant array")); };
+        for it in &((a0 as Operand::Const).value as Constant::CArray).items {
+            if !(it is Constant::CInt) { return one(String::fromStr("staticBytes elements must be byte constants")); };
+            iv = (it as Constant::CInt).n;
+            if iv < 0 || iv > 255 { return one(String::fromStr("staticBytes elements must be in 0..255")); };
+        };
+        return [];
+    };
+    if op is MirIntrinsic::Replace {
+        if n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !(d is Type::TTuple) { return one(String::fromStr("replace destination is not a pair")); };
+        elems = (d as Type::TTuple).elems;
+        if size(&elems) != 2 { return one(String::fromStr("replace destination is not a pair")); };
+        container = clone(get(&elems, 0));
+        elem = noTy();
+        le = listElemOf(p, &container);
+        if le.ok { elem = le; };
+        if !elem.ok && container is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((container as Type::TArray).elem)) }; };
+        db = boxInnerOf(p, &container);
+        if !elem.ok && db.ok && db.ty is Type::TArray { elem = TyRes { ok: true, ty: clone(Box::unbox((db.ty as Type::TArray).elem)) }; };
+        if !elem.ok { return one(String::fromStr("replace destination does not hold a list or array")); };
+        if !typeEq(&elem.ty, get(&elems, 1)) { out.push(String::fromStr("replace destination element type does not match its container")); };
+        if !fits(p, funcs, f, locals, &container, argAt(args, 0)) { out.push(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not ").concat(renderType(&container))); };
+        for w in intWhys(p, funcs, f, locals, single(argAt(args, 1))) { out.push(clone(w)); };
+        if !fits(p, funcs, f, locals, &elem.ty, argAt(args, 2)) { out.push(renderOperand(p, f, locals, argAt(args, 2)).concatStr(" is not ").concat(renderType(&elem.ty))); };
+        return out;
+    };
+    if op is MirIntrinsic::SwapRef {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        r = argAt(args, 0);
+        root = 0 - 1;
+        if r is Operand::Copy { root = (r as Operand::Copy).local; }
+        else if r is Operand::Move { root = (r as Operand::Move).local; };
+        if root < 0 { return one(String::fromStr("swapRef needs a mutable reference local")); };
+        lt = localTy(f, locals, root);
+        if !lt.ok { return []; };
+        ty = lt.ty;
+        if ty is Type::TMutRef {
+            ty = Box::unbox((ty as Type::TMutRef).inner);
+        } else {
+            mutable = false;
+            borrowed = false;
+            parameter = false;
+            for id in f.mutBorrowed { if id = root { mutable = true; }; };
+            for id in f.borrowed { if id = root { borrowed = true; }; };
+            for id in f.params { if id = root { parameter = true; }; };
+            if !mutable || !borrowed || !parameter { return one(String::fromStr("swapRef needs a mutable reference or a mutable borrowed parameter")); };
+        };
+        if !fits(p, funcs, f, locals, &ty, argAt(args, 1)) { out.push(renderOperand(p, f, locals, argAt(args, 1)).concatStr(" is not ").concat(renderType(&ty))); };
+        for w in resultWhy(d, &ty) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::ThreadSpawn {
+        if n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        entryTy = Type::TFn { args: [Type::TInt], ret: Box::new(Type::TInt) };
+        if !fits(p, funcs, f, locals, &entryTy, argAt(args, 0)) { out.push(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not fn(Int) -> Int")); };
+        for w in intWhys(p, funcs, f, locals, [clone(argAt(args, 1)), clone(argAt(args, 2))]) { out.push(clone(w)); };
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::ThreadJoin {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        out = intWhys(p, funcs, f, locals, args);
+        for w in resultWhy(d, Type::TInt) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::SpawnTask {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        c0 = argAt(args, 0);
+        if !(c0 is Operand::Const) || !((c0 as Operand::Const).value is Constant::CFn) {
+            return one(mirIntrinsicWord(op).concat(" needs a constant function callee"));
+        };
+        return [];
+    };
+    if op is MirIntrinsic::JoinTask {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        for w in intWhys(p, funcs, f, locals, [clone(argAt(args, 0))]) { out.push(clone(w)); };
+        st = operandTy(p, funcs, f, locals, argAt(args, 1));
+        if !st.ok || !(st.ty is Type::TAddr) { out.push(String::fromStr("joinTask slot operand is not an Addr")); return out; };
+        resTy = Box::unbox((st.ty as Type::TAddr).inner);
+        for w in resultWhy(d, &resTy) { out.push(clone(w)); };
+        return out;
+    };
+    if op is MirIntrinsic::SlotSize || op is MirIntrinsic::SlotAlign {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        ot = operandTy(p, funcs, f, locals, argAt(args, 0));
+        if !ot.ok || !(ot.ty is Type::TAddr) { return one(mirIntrinsicWord(op).concat(" requires an address operand")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::RefAddr {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::CellNew {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellPermNew || op is MirIntrinsic::CellPermReplaced
+        || op is MirIntrinsic::CellPermShareLo || op is MirIntrinsic::CellPermShareHi
+        || op is MirIntrinsic::CellPermUnshare {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellId || op is MirIntrinsic::CellPermFrac || op is MirIntrinsic::CellPermFull {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::CellPermAt {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellPermEmpty {
+        if n != 0 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellPermDiscardEmpty {
+        if n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    if op is MirIntrinsic::CellPermDisjoint || op is MirIntrinsic::BlockDisjoint {
+        if n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellBorrow {
+        if n != 1 && n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !(d is Type::TRef) { return one(String::fromStr("cellBorrow result must be a shared reference")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellBorrowMut {
+        if n != 1 && n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !(d is Type::TMutRef) { return one(String::fromStr("cellBorrowMut result must be a mutable reference")); };
+        return [];
+    };
+    if op is MirIntrinsic::CellReplace {
+        if n != 2 && n != 3 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        if !fits(p, funcs, f, locals, d, argAt(args, 1)) {
+            out.push(renderOperand(p, f, locals, argAt(args, 1)).concatStr(" is not ").concat(renderType(d)));
+        };
+        return out;
+    };
+    if op is MirIntrinsic::CellIntoInner {
+        if n != 1 && n != 2 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return [];
+    };
+    if op is MirIntrinsic::BlockRetire {
+        if n != 0 && n != 1 { return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands")); };
+        return resultWhy(d, Type::TInt);
+    };
+    return one(mirIntrinsicWord(op).concat(" is applied to ").concat(String::fromInt(n)).concatStr(" operands"));
+};
