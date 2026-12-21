@@ -2,7 +2,7 @@
 import std::core::types { List, Result, whole };
 import std::core::ownership { Drop };
 import std::core::storage { listByteSlicePtr, listByteFillFrom };
-import std::word { Byte, toByte, toInt };
+import std::word { U8, toByte, toInt };
 import std::string { String };
 import std::io { IoError, IoErrorKind, SeekFrom, Read, Write, Seek, writeAll };
 import std::sys::linux {
@@ -14,22 +14,31 @@ import std::sys::linux {
     sysMemfdCreate, sysFcntl, sysPrlimit64
 };
 
-fn immutableSealsMask() -> Int [{ }] [{ }] {
+fn immutableSealsMask() -> I64 [{ }] [{ }] {
     return intrinsic::bitOr(
         intrinsic::bitOr(fSealSeal(), fSealShrink()),
         intrinsic::bitOr(fSealGrow(), fSealWrite())
     );
 };
 
-fn makeMemfdName(name: &String) -> Result<List<Byte>, IoError> [{ }] [{ }] {
+fn osU2I(x: USize) -> I64 [{ }] [{ affirm return >= 0; affirm return <= x; affirm x <= 9223372036854775807 => return = x; affirm x > 9223372036854775807 => return = 9223372036854775807; }] {
+    if x <= 9223372036854775807usize { return intrinsic::castI64(x); };
+    return 9223372036854775807;
+};
+
+fn osI2U(x: I64) -> USize [{ affirm x >= 0; }] [{ affirm return = x; }] {
+    return intrinsic::castUSize(x);
+};
+
+fn makeMemfdName(name: &String) -> Result<List<U8>, IoError> [{ }] [{ }] {
     n = size(&name.bytes);
     // Linux kernel MEMFD_NAME_MAX is 249 bytes (255 minus "memfd:" prefix).
     if n = 0 || n > 249 {
         return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
     };
-    let out: List<Byte> = [];
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(name.bytes); }] shrinks n - i {
+    let out: List<U8> = [];
+    i = 0usize;
+    while i < n [{ affirm i <= n; affirm n = size(name.bytes); }] shrinks n - i {
         b = get(&name.bytes, i);
         if toInt(b) = 0 {
             return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
@@ -41,7 +50,7 @@ fn makeMemfdName(name: &String) -> Result<List<Byte>, IoError> [{ }] [{ }] {
     return Result::Ok { value: out };
 };
 
-fn fdLen(fd: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn fdLen(fd: I64) -> Result<I64, IoError> [{ }] [{ }] ~ {
     stMem = pageAlloc(4096);
     if stMem = 0 {
         return Result::Err { error: IoError::new(IoErrorKind::Other) };
@@ -59,7 +68,7 @@ fn fdLen(fd: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: sz };
 };
 
-fn fdReadAt(fd: Int, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+fn fdReadAt(fd: I64, offset: I64, dst: &mut List<U8>, maxBytes: I64) -> Result<I64, IoError>
     writes(dst)
     [{ affirm offset >= 0; affirm maxBytes >= 0; }]
     [{ affirm size(*dst) >= old(size(*dst));
@@ -69,30 +78,31 @@ fn fdReadAt(fd: Int, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result
         return Result::Ok { value: 0 };
     };
     startLen = size(dst);
-    let empty: List<Byte> = [];
+    maxU = osI2U(maxBytes);
+    let empty: List<U8> = [];
     cur = mem::replace(dst, empty);
-    (updated, got) = listByteFillFrom(cur, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 || offset < 0 { 0 } else { sysPread(fd, ptr, cap, offset) });
+    (updated, got) = listByteFillFrom(cur, maxU, move fn(self, ptr: I64, cap: I64) -> I64 ~ => if cap <= 0 || offset < 0 { 0 } else { sysPread(fd, ptr, cap, offset) });
     d0 = mem::replace(dst, updated);
     newLen = size(dst);
-    if newLen < startLen || newLen > startLen + maxBytes {
-        while size(dst) < startLen [{ affirm startLen >= 0; }] ~ { dst.push(toByte(0)); };
-        while size(dst) > startLen + maxBytes [{ affirm startLen >= 0; affirm maxBytes >= 0; }] ~ { dp = dst.pop(); };
+    if newLen < startLen || newLen - startLen > maxU {
+        while size(dst) < startLen [{ }] ~ { dst.push(toByte(0)); };
+        while size(dst) > startLen + maxU [{ }] ~ { dp = dst.pop(); };
         return Result::Err { error: IoError::new(IoErrorKind::Other) };
     };
     if got < 0 {
         return Result::Err { error: IoError::fromErrno(got) };
     };
-    return Result::Ok { value: newLen - startLen };
+    return Result::Ok { value: osU2I(newLen - startLen) };
 };
 
 // ---------------- Affine SealedMemfd (read-only immutable descriptor) ----------------
 
 struct SealedMemfd {
-    fd: Int,
+    fd: I64,
 };
 
 impl Drop for SealedMemfd {
-    fn drop(self: Self) -> Int {
+    fn drop(self: Self) -> I64 {
         if self.fd >= 0 {
             d = sysClose(self.fd);
         };
@@ -101,11 +111,11 @@ impl Drop for SealedMemfd {
 };
 
 impl SealedMemfd {
-    fn asRawFd(self: &Self) -> Int [{ }] [{ }] {
+    fn asRawFd(self: &Self) -> I64 [{ }] [{ }] {
         return self.fd;
     };
 
-    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+    fn close(self: Self) -> Result<I64, IoError> [{ }] [{ }] {
         SealedMemfd { fd: fd } = self;
         rc = sysClose(fd);
         if rc < 0 {
@@ -114,11 +124,11 @@ impl SealedMemfd {
         return Result::Ok { value: 0 };
     };
 
-    fn len(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fn len(self: &Self) -> Result<I64, IoError> [{ }] [{ }] ~ {
         return fdLen(self.fd);
     };
 
-    fn readAt(self: &Self, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+    fn readAt(self: &Self, offset: I64, dst: &mut List<U8>, maxBytes: I64) -> Result<I64, IoError>
         writes(dst)
         [{ affirm offset >= 0; affirm maxBytes >= 0; }]
         [{ affirm size(*dst) >= old(size(*dst));
@@ -131,11 +141,11 @@ impl SealedMemfd {
 // ---------------- Affine Memfd (anonymous Linux memory-backed file) ----------------
 
 struct Memfd {
-    fd: Int,
+    fd: I64,
 };
 
 impl Drop for Memfd {
-    fn drop(self: Self) -> Int {
+    fn drop(self: Self) -> I64 {
         if self.fd >= 0 {
             d = sysClose(self.fd);
         };
@@ -144,7 +154,7 @@ impl Drop for Memfd {
 };
 
 impl Read for Memfd {
-    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+    fn read(self: &mut Self, dst: &mut List<U8>, maxBytes: I64) -> Result<I64, IoError>
         writes(self, dst)
         [{ affirm maxBytes >= 0; }]
         [{ affirm size(*dst) >= old(size(*dst));
@@ -155,44 +165,45 @@ impl Read for Memfd {
         };
         fd = self.fd;
         startLen = size(dst);
-        let empty: List<Byte> = [];
+        maxU = osI2U(maxBytes);
+        let empty: List<U8> = [];
         cur = mem::replace(dst, empty);
-        (updated, got) = listByteFillFrom(cur, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 { 0 } else { sysRead(fd, ptr, cap) });
+        (updated, got) = listByteFillFrom(cur, maxU, move fn(self, ptr: I64, cap: I64) -> I64 ~ => if cap <= 0 { 0 } else { sysRead(fd, ptr, cap) });
         d0 = mem::replace(dst, updated);
         newLen = size(dst);
-        if newLen < startLen || newLen > startLen + maxBytes {
-            while size(dst) < startLen [{ affirm startLen >= 0; }] ~ { dst.push(toByte(0)); };
-            while size(dst) > startLen + maxBytes [{ affirm startLen >= 0; affirm maxBytes >= 0; }] ~ { dp = dst.pop(); };
+        if newLen < startLen || newLen - startLen > maxU {
+            while size(dst) < startLen [{ }] ~ { dst.push(toByte(0)); };
+            while size(dst) > startLen + maxU [{ }] ~ { dp = dst.pop(); };
             return Result::Err { error: IoError::new(IoErrorKind::Other) };
         };
         if got < 0 {
             return Result::Err { error: IoError::fromErrno(got) };
         };
-        return Result::Ok { value: newLen - startLen };
+        return Result::Ok { value: osU2I(newLen - startLen) };
     };
 };
 
 impl Write for Memfd {
-    fn write(self: &mut Self, src: &List<Byte>, off: Int, len: Int) -> Result<Int, IoError>
+    fn write(self: &mut Self, src: &List<U8>, off: I64, len: I64) -> Result<I64, IoError>
         writes(self)
         [{ affirm off >= 0; affirm len >= 0; affirm off + len <= size(src); }]
         [{ }] ~
     {
         if len = 0 { return Result::Ok { value: 0 }; };
-        ptr = listByteSlicePtr(src, off, len);
+        ptr = listByteSlicePtr(src, osI2U(off), osI2U(len));
         got = sysWrite(self.fd, ptr, len);
         if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
         if got > len { return Result::Ok { value: len }; };
         return Result::Ok { value: got };
     };
 
-    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+    fn flush(self: &mut Self) -> Result<I64, IoError> writes(self) [{ }] [{ }] {
         return Result::Ok { value: 0 };
     };
 };
 
 impl Seek for Memfd {
-    fn seek(self: &mut Self, pos: SeekFrom) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
+    fn seek(self: &mut Self, pos: SeekFrom) -> Result<I64, IoError> writes(self) [{ }] [{ }] {
         rc = match pos {
             SeekFrom::Start { pos: p } => sysLseek(self.fd, p, seekSet()),
             SeekFrom::Current { delta: d } => sysLseek(self.fd, d, seekCur()),
@@ -219,7 +230,7 @@ impl Memfd {
         return Result::Ok { value: Self { fd: fd } };
     };
 
-    fn fromBytes(name: &String, data: &List<Byte>, allowSealing: Bool) -> Result<Self, IoError> [{ }] [{ }] ~ {
+    fn fromBytes(name: &String, data: &List<U8>, allowSealing: Bool) -> Result<Self, IoError> [{ }] [{ }] ~ {
         mr = Self::create(name, allowSealing);
         if mr is Result::Err { return mr; };
         m = mr.unwrap();
@@ -236,17 +247,17 @@ impl Memfd {
         return Self::fromBytes(name, &data.bytes, allowSealing);
     };
 
-    fn asRawFd(self: &Self) -> Int [{ }] [{ }] {
+    fn asRawFd(self: &Self) -> I64 [{ }] [{ }] {
         return self.fd;
     };
 
     // Release ownership of the raw fd without closing it (for legacy fd-based FFI/exec helpers).
-    fn intoRawFd(self: Self) -> Int [{ }] [{ }] {
+    fn intoRawFd(self: Self) -> I64 [{ }] [{ }] {
         Memfd { fd: fd } = self;
         return fd;
     };
 
-    fn close(self: Self) -> Result<Int, IoError> [{ }] [{ }] {
+    fn close(self: Self) -> Result<I64, IoError> [{ }] [{ }] {
         Memfd { fd: fd } = self;
         rc = sysClose(fd);
         if rc < 0 {
@@ -255,11 +266,11 @@ impl Memfd {
         return Result::Ok { value: 0 };
     };
 
-    fn len(self: &Self) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fn len(self: &Self) -> Result<I64, IoError> [{ }] [{ }] ~ {
         return fdLen(self.fd);
     };
 
-    fn readAt(self: &Self, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+    fn readAt(self: &Self, offset: I64, dst: &mut List<U8>, maxBytes: I64) -> Result<I64, IoError>
         writes(dst)
         [{ affirm offset >= 0; affirm maxBytes >= 0; }]
         [{ affirm size(*dst) >= old(size(*dst));
@@ -301,7 +312,7 @@ impl Memfd {
 // Raise the calling process's soft RLIMIT_STACK up to at least `minBytes` (capped at rlim_max).
 // Passing `minBytes <= 0` raises the soft limit all the way to the current hard limit (`rlim_max`).
 // Returns the effective soft limit (or negative for unsigned u64 >= 2^63 / RLIM64_INFINITY = -1).
-fn raiseStackLimit(minBytes: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn raiseStackLimit(minBytes: I64) -> Result<I64, IoError> [{ }] [{ }] ~ {
     // Mutable 8-byte-aligned 2-word buffer for Linux struct rlimit64 { u64 rlim_cur; u64 rlim_max; }.
     (rlAddr, rlBlk) = Addr::alloc(2);
     rlBlk = Addr::write(rlAddr, 0, 0, rlBlk);

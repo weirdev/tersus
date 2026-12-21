@@ -4,7 +4,7 @@ import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstNode, AstStatement, AstStatements, AstTermination, AstValidation, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { LocalKind, FnKind, defaultFnMeta, mirModelAttr };
-import data::codec::codec { ClosureMode, Token, closureModeTag, parseInt };
+import data::codec::codec { u2i, i2u, ClosureMode, IntKind, Token, closureModeTag, intKindFromWire, intKindMaxPlusOneDecimal, intKindMinDecimal, parseInt };
 import data::defs::defs { parseRegionAllocCall };
 import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
@@ -20,7 +20,7 @@ import mir::encode::analysis {
     HeldParam, heldParams, identityResult, intListHas
 };
 import mir::encode::checks { FnConversion, callNamesOf, fnConversions, localTypeOf, reachesNameGraph };
-import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
+import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, structHasBoundedIntField, typeFacts, typeIntKindBounded, validOperand };
 import mir::encode::contracts {
     RuleState, appendSteps, appendTermSteps, bindRuleLocal, calleeEnsuresContract, contractClauses,
     contractSteps, defineContractClauses, definitionEnvSplit, functionContract
@@ -43,16 +43,16 @@ import mir::encode::types {
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, encStep,
-    fnTableContains, fnTableIndex, fresh, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, isStubInTable,
-    literalInt, localRef, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
+    fnTableContains, fnTableIndex, fresh, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, isModelBoxName, isModelSequenceName, isModelSliceName, isStubInTable,
+    literalBigInt, literalInt, localRef, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
     splitAddPayload, splitNameValue, splitNodeAt, splitTermItems, splitTermView, termRef, validatorSymbol
 };
 
 // ---- Lambda instantiation (SelfHostedMir.hs:618-670, 775-791) ----
-fn lambdaName(base: &List<AstNode>, extra: &List<AstNode>, index: &String, id: Int) -> String ~ {
+fn lambdaName(base: &List<AstNode>, extra: &List<AstNode>, index: &String, id: I64) -> String ~ {
     return lambdaNameKey(base, extra, index, id);
 };
-fn lambdaFree(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int) -> List<String> ~ {
+fn lambdaFree(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: I64) -> List<String> ~ {
     return addFreeNames(penv, extra, env, id, []);
 };
 
@@ -67,7 +67,7 @@ fn addLambdaFreeArg(penv: &ProgramEnv, env: &SplitEnv, varName: &String, acc: La
     if !val.ok { return LambdaFreeAcc { ok: false, refs: accRefs, state: val.state }; };
     p4t0 = accRefs; p4t0.push(val.value); return LambdaFreeAcc { ok: true, refs: p4t0, state: val.state };
 };
-fn lambdaOf(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, id: Int, state: BuildState) -> ProofResult ~ {
+fn lambdaOf(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, id: I64, state: BuildState) -> ProofResult ~ {
     key = lambdaName(&penv.baseArena, &extra, index, id);
     lamFn = internSymbol(ValidatorSymbol::Lambda { key: key }, state);
     freeNames = lambdaFree(penv, &extra, env, id);
@@ -87,7 +87,7 @@ fn instantiateLambda(penv: &ProgramEnv, extra: List<AstNode>, info: &LambdaInfo,
     envWithK = bindSplitEnv(clone(info.env), clone(info.param), clone(kToks));
     sT = proofOperand(penv, sM.extra, &envWithK, info.bodyNode, sM.state);
     if !sT.ok { return ArenaStepsResult { ok: false, extra: sT.extra, steps: [], state: sT.state }; };
-    refK = operandAt(kToks, 0, size(kToks), sT.state);
+    refK = operandAt(kToks, 0, u2i(size(kToks)), sT.state);
     if !refK.ok { return ArenaStepsResult { ok: false, extra: sT.extra, steps: [], state: refK.state }; };
     alloc = freshLocal(refK.state);
     local = alloc.id;
@@ -117,16 +117,16 @@ fn indexInstances(penv: &ProgramEnv, extra: List<AstNode>, kToks: &List<Token>, 
 };
 fn tailAfterColon(s: &String) -> String ~ {
     n = size(s.bytes);
-    i = n - 1;
-    while i >= 0 [{ affirm i >= 0 - 1; }] ~ {
-        if i < n && get(s.bytes, i) = toByte(58) {
+    i = n;
+    while i > 0 [{ affirm i <= n; }] ~ {
+        i = i - 1;
+        if get(s.bytes, i) = toByte(58) {
             return s.slice(i + 1, n);
         };
-        i = i - 1;
     };
     return clone(s);
 };
-fn proofIndexOf(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int, out: List<List<Token>>) -> List<List<Token>> ~ {
+fn proofIndexOf(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: I64, out: List<List<Token>>) -> List<List<Token>> ~ {
     t = splitTermView(&penv.baseArena, extra, id);
     if t is PackTerm::Constant {
         vNode = splitNodeAt(&penv.baseArena, extra, (t as PackTerm::Constant).v);
@@ -152,7 +152,7 @@ fn proofIndexOf(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: In
     };
     return out;
 };
-fn proofIndexesInto(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int, out: List<List<Token>>) -> List<List<Token>> ~ {
+fn proofIndexesInto(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: I64, out: List<List<Token>>) -> List<List<Token>> ~ {
     t = splitTermView(&penv.baseArena, extra, id);
     if t is PackTerm::TupleIndex { return proofIndexesInto(penv, extra, env, (t as PackTerm::TupleIndex).target, out); };
     if !(t is PackTerm::Call) { return out; };
@@ -188,7 +188,7 @@ fn proofIndexesInto(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id
     };
     return out;
 };
-fn proofIndexes(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int) -> List<List<Token>> ~ {
+fn proofIndexes(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: I64) -> List<List<Token>> ~ {
     return proofIndexesInto(penv, extra, env, id, []);
 };
 fn dedupOperands(ops: &List<List<Token>>) -> List<List<Token>> ~ {
@@ -232,7 +232,7 @@ fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String) -> 
     return Option::None;
 };
 
-struct SuffixMatchAcc { pub matches: Int, pub target: String };
+struct SuffixMatchAcc { pub matches: I64, pub target: String };
 fn scanSuffixBucket(fns: &FnTable, own: &List<EnvEntry>, bucket: &List<SuffixFnEntry>, acc: SuffixMatchAcc) -> SuffixMatchAcc ~ {
     matches = acc.matches;
     foundTarget = acc.target;
@@ -268,17 +268,197 @@ fn uniqueSuffixFn(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Option<St
         };
     };
     acc = SuffixMatchAcc { matches: matches, target: foundTarget };
-    if env.sharedIdx >= 0 && env.sharedIdx < size(&penv.sharedData) {
-        acc = scanSharedSuffixBucket(&penv.functions, &get(penv.sharedData, env.sharedIdx), &env.own, name, acc);
+    if env.sharedIdx >= 0 && env.sharedIdx < u2i(size(&penv.sharedData)) {
+        acc = scanSharedSuffixBucket(&penv.functions, &get(penv.sharedData, i2u(env.sharedIdx)), &env.own, name, acc);
     };
     if acc.matches = 1 { return Option::Some { value: acc.target }; };
     return Option::None;
 };
-fn withInlineDepthState(state: BuildState, depth: Int) -> BuildState ~ {
+fn withInlineDepthState(state: BuildState, depth: I64) -> BuildState ~ {
     dId = mem::replace(&mut state.inlineDepth, depth);
     return state;
 };
-fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+fn assumeStructFieldBounds(penv: &ProgramEnv, decl: &TypeDeclInfo, targetLocal: I64, depth: I64, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    if depth <= 0 || !(*decl).isStruct { return StepsResult { ok: true, steps: steps, state: state }; };
+    st = state;
+    for f in &(*decl).structFields {
+        fbk = typeIntKindBounded(&f.ty);
+        if fbk is Option::Some {
+            fr = internSymbol(ValidatorSymbol::Field { name: clone(f.name) }, st);
+            fAlloc = freshLocal(fr.state);
+            floc = fAlloc.id;
+            k = (fbk as Option::Some).value;
+            low = literalBigInt(intKindMinDecimal(k).toString(), fAlloc.state);
+            if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
+            high = literalBigInt(intKindMaxPlusOneDecimal(k).toString(), low.state);
+            if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
+            st = high.state;
+            steps.push(applySymStep(floc, fr.id, [localRef(targetLocal)]));
+            steps.push(assumeStep(3, termRef(low.id), localRef(floc)));
+            steps.push(assumeStep(2, localRef(floc), termRef(high.id)));
+        } else if depth > 1 && wordIs(&f.ty, 0, "named") {
+            fbase = textAt(&f.ty, 1);
+            if st.physical || (!isModelSequenceName(&penv.storage, &fbase) && !isModelBoxName(&penv.storage, &fbase) && !isModelSliceName(&penv.storage, &fbase)) {
+                finst = instanceNameAt(&f.ty, 0);
+                fdi1 = penv.table.decls.lookupIndex(&finst);
+                if fdi1 >= 0 {
+                    subDecl = penv.table.decls.valueRefAt(fdi1);
+                    if structHasBoundedIntField(subDecl) {
+                        fr = internSymbol(ValidatorSymbol::Field { name: clone(f.name) }, st);
+                        fAlloc = freshLocal(fr.state);
+                        floc = fAlloc.id;
+                        steps.push(applySymStep(floc, fr.id, [localRef(targetLocal)]));
+                        sub = assumeStructFieldBounds(penv, subDecl, floc, depth - 1, steps, fAlloc.state);
+                        if !sub.ok { return sub; };
+                        steps = sub.steps;
+                        st = sub.state;
+                    };
+                } else {
+                    fdi2 = penv.table.decls.lookupIndex(&fbase);
+                    if fdi2 >= 0 {
+                        subDecl = penv.table.decls.valueRefAt(fdi2);
+                        if structHasBoundedIntField(subDecl) {
+                            fr = internSymbol(ValidatorSymbol::Field { name: clone(f.name) }, st);
+                            fAlloc = freshLocal(fr.state);
+                            floc = fAlloc.id;
+                            steps.push(applySymStep(floc, fr.id, [localRef(targetLocal)]));
+                            sub = assumeStructFieldBounds(penv, subDecl, floc, depth - 1, steps, fAlloc.state);
+                            if !sub.ok { return sub; };
+                            steps = sub.steps;
+                            st = sub.state;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: st };
+};
+fn assumeTypeIntAndFieldBounds(penv: &ProgramEnv, ty: &List<Token>, targetLocal: I64, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    rt = clone(ty);
+    if wordIs(&rt, 0, "ref") || wordIs(&rt, 0, "mutref") { rt = sliceTokens(&rt, 1, u2i(size(&rt))); };
+    bk = typeIntKindBounded(&rt);
+    if bk is Option::Some {
+        k = (bk as Option::Some).value;
+        low = literalBigInt(intKindMinDecimal(k).toString(), state);
+        if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
+        high = literalBigInt(intKindMaxPlusOneDecimal(k).toString(), low.state);
+        if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
+        steps.push(assumeStep(3, termRef(low.id), localRef(targetLocal)));
+        steps.push(assumeStep(2, localRef(targetLocal), termRef(high.id)));
+        return StepsResult { ok: true, steps: steps, state: high.state };
+    };
+    if wordIs(&rt, 0, "named") {
+        base = textAt(&rt, 1);
+        if !state.physical && (isModelSequenceName(&penv.storage, &base) || isModelBoxName(&penv.storage, &base) || isModelSliceName(&penv.storage, &base)) {
+            return StepsResult { ok: true, steps: steps, state: state };
+        };
+        inst = instanceNameAt(&rt, 0);
+        di1 = penv.table.decls.lookupIndex(&inst);
+        if di1 >= 0 {
+            return assumeStructFieldBounds(penv, penv.table.decls.valueRefAt(di1), targetLocal, 2, steps, state);
+        };
+        di2 = penv.table.decls.lookupIndex(&base);
+        if di2 >= 0 {
+            return assumeStructFieldBounds(penv, penv.table.decls.valueRefAt(di2), targetLocal, 2, steps, state);
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: state };
+};
+fn assumeReturnIntBounds(penv: &ProgramEnv, fnInfo: &FnInfo, destLocal: I64, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    if !fnInfo.hasReturn { return StepsResult { ok: true, steps: steps, state: state }; };
+    return assumeTypeIntAndFieldBounds(penv, &fnInfo.retType, destLocal, steps, state);
+};
+fn checkStructFieldBounds(penv: &ProgramEnv, decl: &TypeDeclInfo, argRef: &ValueRef, depth: I64, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    if depth <= 0 || !(*decl).isStruct { return StepsResult { ok: true, steps: steps, state: state }; };
+    st = state;
+    for f in &(*decl).structFields {
+        fbk = typeIntKindBounded(&f.ty);
+        if fbk is Option::Some {
+            fr = internSymbol(ValidatorSymbol::Field { name: clone(f.name) }, st);
+            fAlloc = freshLocal(fr.state);
+            floc = fAlloc.id;
+            k = (fbk as Option::Some).value;
+            low = literalBigInt(intKindMinDecimal(k).toString(), fAlloc.state);
+            if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
+            high = literalBigInt(intKindMaxPlusOneDecimal(k).toString(), low.state);
+            if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
+            st = high.state;
+            steps.push(applySymStep(floc, fr.id, [clone(*argRef)]));
+            steps.push(checkStep(3, termRef(low.id), localRef(floc)));
+            steps.push(checkStep(2, localRef(floc), termRef(high.id)));
+        } else if depth > 1 && wordIs(&f.ty, 0, "named") {
+            fbase = textAt(&f.ty, 1);
+            if st.physical || (!isModelSequenceName(&penv.storage, &fbase) && !isModelBoxName(&penv.storage, &fbase) && !isModelSliceName(&penv.storage, &fbase)) {
+                finst = instanceNameAt(&f.ty, 0);
+                fdi1 = penv.table.decls.lookupIndex(&finst);
+                if fdi1 >= 0 {
+                    subDecl = penv.table.decls.valueRefAt(fdi1);
+                    if structHasBoundedIntField(subDecl) {
+                        fr = internSymbol(ValidatorSymbol::Field { name: clone(f.name) }, st);
+                        fAlloc = freshLocal(fr.state);
+                        floc = fAlloc.id;
+                        steps.push(applySymStep(floc, fr.id, [clone(*argRef)]));
+                        fref = localRef(floc);
+                        sub = checkStructFieldBounds(penv, subDecl, &fref, depth - 1, steps, fAlloc.state);
+                        if !sub.ok { return sub; };
+                        steps = sub.steps;
+                        st = sub.state;
+                    };
+                } else {
+                    fdi2 = penv.table.decls.lookupIndex(&fbase);
+                    if fdi2 >= 0 {
+                        subDecl = penv.table.decls.valueRefAt(fdi2);
+                        if structHasBoundedIntField(subDecl) {
+                            fr = internSymbol(ValidatorSymbol::Field { name: clone(f.name) }, st);
+                            fAlloc = freshLocal(fr.state);
+                            floc = fAlloc.id;
+                            steps.push(applySymStep(floc, fr.id, [clone(*argRef)]));
+                            fref = localRef(floc);
+                            sub = checkStructFieldBounds(penv, subDecl, &fref, depth - 1, steps, fAlloc.state);
+                            if !sub.ok { return sub; };
+                            steps = sub.steps;
+                            st = sub.state;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: st };
+};
+fn checkProofArgBounds(penv: &ProgramEnv, ty: &List<Token>, argRef: &ValueRef, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+    pt = clone(ty);
+    if wordIs(&pt, 0, "ref") { pt = sliceTokens(&pt, 1, u2i(size(&pt))); };
+    bk = typeIntKindBounded(&pt);
+    if bk is Option::Some {
+        k = (bk as Option::Some).value;
+        low = literalBigInt(intKindMinDecimal(k).toString(), state);
+        if !low.ok { return StepsResult { ok: false, steps: [], state: low.state }; };
+        high = literalBigInt(intKindMaxPlusOneDecimal(k).toString(), low.state);
+        if !high.ok { return StepsResult { ok: false, steps: [], state: high.state }; };
+        steps.push(checkStep(3, termRef(low.id), clone(*argRef)));
+        steps.push(checkStep(2, clone(*argRef), termRef(high.id)));
+        return StepsResult { ok: true, steps: steps, state: high.state };
+    };
+    if wordIs(&pt, 0, "named") {
+        inst = instanceNameAt(&pt, 0);
+        base = textAt(&pt, 1);
+        if !state.physical && (isModelSequenceName(&penv.storage, &base) || isModelBoxName(&penv.storage, &base) || isModelSliceName(&penv.storage, &base)) {
+            return StepsResult { ok: true, steps: steps, state: state };
+        };
+        di1 = penv.table.decls.lookupIndex(&inst);
+        if di1 >= 0 {
+            return checkStructFieldBounds(penv, penv.table.decls.valueRefAt(di1), argRef, 2, steps, state);
+        };
+        di2 = penv.table.decls.lookupIndex(&base);
+        if di2 >= 0 {
+            return checkStructFieldBounds(penv, penv.table.decls.valueRefAt(di2), argRef, 2, steps, state);
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: state };
+};
+fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: I64, state: BuildState) -> ArenaStepsResult ~ {
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
@@ -299,13 +479,13 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
         if !tok.found { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
         argOps.push(tok.tokens);
     };
-    paramCount = size(&fnInfo.params) - realSizeParamCount(&fnInfo.sizeParams);
-    bindCount = if size(refs) = size(&fnInfo.params) { size(&fnInfo.params) } else { paramCount };
-    if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
+    paramCount = u2i(size(&fnInfo.params)) - realSizeParamCount(&fnInfo.sizeParams);
+    bindCount = if size(refs) = size(&fnInfo.params) { u2i(size(&fnInfo.params)) } else { paramCount };
+    if (paramCount != u2i(size(refs)) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
         return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
     };
-    let bindings: HashMap<Int, List<Token>> = HashMap::new();
-    for i in 0..bindCount {
+    let bindings: HashMap<I64, List<Token>> = HashMap::new();
+    for i in 0..i2u(bindCount) {
         if i < size(&argOps) && i < size(&fnInfo.params) {
             bindings.insert(get(&fnInfo.params, i), clone(get(&argOps, i)));
         };
@@ -313,11 +493,28 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
     savedDepth = state.inlineDepth;
     deeper = withInlineDepthState(state, savedDepth + 1);
-    required = functionContract(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: [], state: deeper, env: env, nextLocal: 0 });
+    let rangeSteps: List<EncStep> = [];
+    for i in 0..i2u(bindCount) {
+        if i < size(refs) && i < size(&fnInfo.params) {
+            lt = localTypeOf(fnInfo, get(&fnInfo.params, i));
+            if lt is Option::Some {
+                pt = (lt as Option::Some).value;
+                chk = checkProofArgBounds(penv, &pt, get(refs, i), rangeSteps, deeper);
+                if !chk.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: withInlineDepthState(chk.state, savedDepth) }; };
+                rangeSteps = chk.steps;
+                deeper = chk.state;
+            };
+        };
+    };
+    required = functionContract(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: rangeSteps, state: deeper, env: env, nextLocal: 0 });
     if !required.ok {
         return ArenaStepsResult { ok: false, extra: required.extra, steps: [], state: withInlineDepthState(required.state, savedDepth) };
     };
-    promised = calleeEnsuresContract(penv, fnInfo.requiresNode, fnInfo.ensuresNode, RuleState { ok: true, extra: required.extra, steps: required.steps, state: required.state, env: required.env, nextLocal: 0 });
+    withRet = assumeReturnIntBounds(penv, fnInfo, resultLocal, required.steps, required.state);
+    if !withRet.ok {
+        return ArenaStepsResult { ok: false, extra: required.extra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
+    };
+    promised = calleeEnsuresContract(penv, fnInfo.requiresNode, fnInfo.ensuresNode, RuleState { ok: true, extra: required.extra, steps: withRet.steps, state: withRet.state, env: required.env, nextLocal: 0 });
     if !promised.ok {
         return ArenaStepsResult { ok: false, extra: promised.extra, steps: [], state: withInlineDepthState(promised.state, savedDepth) };
     };
@@ -334,12 +531,12 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     };
     return ArenaStepsResult { ok: true, extra: pExtra, steps: pSteps, state: withInlineDepthState(pState, savedDepth) };
 };
-fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<ValueRef>, resultLocal: I64, state: BuildState) -> ArenaStepsResult ~ {
     fi = fnTableIndex(&penv.functions, callee);
-    if fi < 0 || fi >= size(&penv.functions.items) {
+    if fi < 0 || fi >= u2i(size(&penv.functions.items)) {
         return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
     };
-    return proofCallFactsFor(penv, extra, callee, &get(penv.functions.items, fi), refs, resultLocal, state);
+    return proofCallFactsFor(penv, extra, callee, &get(penv.functions.items, i2u(fi)), refs, resultLocal, state);
 };
 
 // ---- Builtin & indirect calls (SelfHostedMir.hs:1073-1181, 1810-1844) ----
@@ -347,16 +544,16 @@ fn stripBuiltin(name: &String) -> String ~ {
     if !name.startsWith("builtin::") || size(name.bytes) < 9 { return clone(name); };
     rest = name.slice(9, size(name.bytes));
     hash = copyFind(&rest, String::fromStr("#"), 0);
-    if hash >= 0 && hash <= size(rest.bytes) {
-        return rest.slice(0, hash);
+    if hash >= 0 && hash <= u2i(size(rest.bytes)) {
+        return rest.slice(0, i2u(hash));
     };
     return rest;
 };
-fn builtinCall(name: &String, args: &List<List<Token>>, dest: Int, state: BuildState) -> StepsResult ~ {
+fn builtinCall(name: &String, args: &List<List<Token>>, dest: I64, state: BuildState) -> StepsResult ~ {
     if name.eqStr("size") {
         if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
         a0 = get(args, 0);
-        val = operandAt(a0, 0, size(a0), state);
+        val = operandAt(a0, 0, u2i(size(a0)), state);
         if !val.ok { return StepsResult { ok: false, steps: [], state: val.state }; };
         return StepsResult { ok: true, steps: [applyBuiltinStep(dest, ValidatorBuiltin::Size, [val.refVal])], state: val.state };
     };
@@ -364,9 +561,9 @@ fn builtinCall(name: &String, args: &List<List<Token>>, dest: Int, state: BuildS
         if size(args) != 2 { return StepsResult { ok: false, steps: [], state: state }; };
         a0 = get(args, 0);
         a1 = get(args, 1);
-        listRef = operandAt(a0, 0, size(a0), state);
+        listRef = operandAt(a0, 0, u2i(size(a0)), state);
         if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        idxRef = operandAt(a1, 0, size(a1), listRef.state);
+        idxRef = operandAt(a1, 0, u2i(size(a1)), listRef.state);
         if !idxRef.ok { return StepsResult { ok: false, steps: [], state: idxRef.state }; };
         return getSteps(dest, listRef.refVal, idxRef.refVal, idxRef.state);
     };
@@ -374,9 +571,9 @@ fn builtinCall(name: &String, args: &List<List<Token>>, dest: Int, state: BuildS
         if size(args) != 2 { return StepsResult { ok: false, steps: [], state: state }; };
         a0 = get(args, 0);
         a1 = get(args, 1);
-        listRef = operandAt(a0, 0, size(a0), state);
+        listRef = operandAt(a0, 0, u2i(size(a0)), state);
         if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        valRef = operandAt(a1, 0, size(a1), listRef.state);
+        valRef = operandAt(a1, 0, u2i(size(a1)), listRef.state);
         if !valRef.ok { return StepsResult { ok: false, steps: [], state: valRef.state }; };
         return pushSteps(dest, listRef.refVal, valRef.refVal, valRef.state);
     };
@@ -385,32 +582,32 @@ fn builtinCall(name: &String, args: &List<List<Token>>, dest: Int, state: BuildS
         a0 = get(args, 0);
         a1 = get(args, 1);
         a2 = get(args, 2);
-        listRef = operandAt(a0, 0, size(a0), state);
+        listRef = operandAt(a0, 0, u2i(size(a0)), state);
         if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
-        idxRef = operandAt(a1, 0, size(a1), listRef.state);
+        idxRef = operandAt(a1, 0, u2i(size(a1)), listRef.state);
         if !idxRef.ok { return StepsResult { ok: false, steps: [], state: idxRef.state }; };
-        valRef = operandAt(a2, 0, size(a2), idxRef.state);
+        valRef = operandAt(a2, 0, u2i(size(a2)), idxRef.state);
         if !valRef.ok { return StepsResult { ok: false, steps: [], state: valRef.state }; };
         return setSteps(dest, listRef.refVal, idxRef.refVal, valRef.refVal, valRef.state);
     };
     if name.eqStr("pop") {
         if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
         a0 = get(args, 0);
-        listRef = operandAt(a0, 0, size(a0), state);
+        listRef = operandAt(a0, 0, u2i(size(a0)), state);
         if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
         return popSteps(dest, listRef.refVal, listRef.state);
     };
     if name.eqStr("last") {
         if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
         a0 = get(args, 0);
-        listRef = operandAt(a0, 0, size(a0), state);
+        listRef = operandAt(a0, 0, u2i(size(a0)), state);
         if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
         return lastSteps(dest, listRef.refVal, listRef.state);
     };
     if name.eqStr("first") {
         if size(args) != 1 { return StepsResult { ok: false, steps: [], state: state }; };
         a0 = get(args, 0);
-        listRef = operandAt(a0, 0, size(a0), state);
+        listRef = operandAt(a0, 0, u2i(size(a0)), state);
         if !listRef.ok { return StepsResult { ok: false, steps: [], state: listRef.state }; };
         return firstSteps(dest, listRef.refVal, listRef.state);
     };
@@ -420,21 +617,21 @@ fn builtinCall(name: &String, args: &List<List<Token>>, dest: Int, state: BuildS
 struct FnClauseTok { pub isWord: Bool, pub text: String };
 impl Clone for FnClauseTok { };
 
-struct ParsedClauses { pub ok: Bool, pub clauses: List<List<FnClauseTok>>, pub next: Int };
-fn parseFnClauses(ty: &List<Token>, start: Int) -> ParsedClauses ~ {
+struct ParsedClauses { pub ok: Bool, pub clauses: List<List<FnClauseTok>>, pub next: I64 };
+fn parseFnClauses(ty: &List<Token>, start: I64) -> ParsedClauses ~ {
     bad = ParsedClauses { ok: false, clauses: [], next: start };
     n = numberAt(ty, start);
     if n < 0 { return bad; };
     p = start + 1;
     out = [];
     if n > 0 {
-        for i in 0..n {
+        for i in 0..i2u(n) {
             tc = numberAt(ty, p);
             if tc <= 0 { return bad; };
             p = p + 1;
             toks = [];
-            for j in 0..tc {
-                if wordIs(ty, p, "w") && p + 1 < size(ty) && !quotedAt(ty, p + 1) {
+            for j in 0..i2u(tc) {
+                if wordIs(ty, p, "w") && p + 1 < u2i(size(ty)) && !quotedAt(ty, p + 1) {
                     toks.push(FnClauseTok { isWord: true, text: textAt(ty, p + 1) });
                     p = p + 2;
                 } else if wordIs(ty, p, "q") && quotedAt(ty, p + 1) {
@@ -470,7 +667,7 @@ fn fnValueType(ty: &List<Token>) -> FnValueTypeInfo ~ {
     p = 2;
     args = [];
     if arity > 0 {
-        for i in 0..arity {
+        for i in 0..i2u(arity) {
             e = typeEnd(ty, p);
             if e <= p { return noFnValueType(); };
             args.push(sliceTokens(ty, p, e));
@@ -482,9 +679,9 @@ fn fnValueType(ty: &List<Token>) -> FnValueTypeInfo ~ {
     retTy = sliceTokens(ty, p, re);
     p = re;
     if isPlain {
-        if p != size(ty) { return noFnValueType(); };
+        if p != u2i(size(ty)) { return noFnValueType(); };
         names = [];
-        if arity > 0 { for i in 0..arity { names.push(String::new()); }; };
+        if arity > 0 { for i in 0..i2u(arity) { names.push(String::new()); }; };
         return FnValueTypeInfo { found: true, args: args, result: retTy, paramNames: names, requires: [], ensures: [] };
     };
     nameCount = numberAt(ty, p);
@@ -492,7 +689,7 @@ fn fnValueType(ty: &List<Token>) -> FnValueTypeInfo ~ {
     p = p + 1;
     names = [];
     if nameCount > 0 {
-        for i in 0..nameCount {
+        for i in 0..i2u(nameCount) {
             if !quotedAt(ty, p) { return noFnValueType(); };
             names.push(textAt(ty, p));
             p = p + 1;
@@ -501,7 +698,7 @@ fn fnValueType(ty: &List<Token>) -> FnValueTypeInfo ~ {
     reqs = parseFnClauses(ty, p);
     if !reqs.ok { return noFnValueType(); };
     enss = parseFnClauses(ty, reqs.next);
-    if !enss.ok || enss.next != size(ty) { return noFnValueType(); };
+    if !enss.ok || enss.next != u2i(size(ty)) { return noFnValueType(); };
     return FnValueTypeInfo {
         found: true, args: args, result: retTy, paramNames: names,
         requires: reqs.clauses, ensures: enss.clauses
@@ -511,16 +708,16 @@ fn fnValueType(ty: &List<Token>) -> FnValueTypeInfo ~ {
 // Matches SelfHostedMir.boxedLoan (TRef (TBoxedClosure 0 sig) | TMutRef (TBoxedClosure 0/1 sig) | TBoxedClosure 2 sig).
 fn boxedLoanRef(ty: &List<Token>) -> BoxedLoanInfo ~ {
     if wordIs(ty, 0, "ref") && wordIs(ty, 1, "closure") {
-        return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, u2i(size(ty))) };
     };
     if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closure") {
-        return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, u2i(size(ty))) };
     };
     if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closuremut") {
-        return BoxedLoanInfo { found: true, mode: ClosureMode::Mut, signature: sliceTokens(ty, 2, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Mut, signature: sliceTokens(ty, 2, u2i(size(ty))) };
     };
     if wordIs(ty, 0, "closureonce") {
-        return BoxedLoanInfo { found: true, mode: ClosureMode::Once, signature: sliceTokens(ty, 1, size(ty)) };
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Once, signature: sliceTokens(ty, 1, u2i(size(ty))) };
     };
     return BoxedLoanInfo { found: false, mode: ClosureMode::Ref, signature: [] };
 };
@@ -532,10 +729,10 @@ fn mentionsParameter(startTy: &List<Token>) -> Bool ~ {
         tag = textAt(&t, 0);
         if tag.eqStr("param") || tag.eqStr("proj") { return true; };
         if isUnaryTypeTag(&tag) || tag.eqStr("blockr") {
-            work.push(sliceTokens(&t, 1, size(&t)));
+            work.push(sliceTokens(&t, 1, u2i(size(&t))));
         } else if tag.eqStr("array") {
             ee = typeEnd(&t, 1);
-            if ee > 1 && ee < size(&t) {
+            if ee > 1 && ee < u2i(size(&t)) {
                 if wordIs(&t, ee, "p") || wordIs(&t, ee, "sassoc") { return true; };
                 work.push(sliceTokens(&t, 1, ee));
             };
@@ -549,7 +746,7 @@ fn mentionsParameter(startTy: &List<Token>) -> Bool ~ {
             n = numberAt(&t, 2);
             p = 3;
             if n > 0 {
-                for i in 0..n {
+                for i in 0..i2u(n) {
                     if wordIs(&t, p, "size") && (wordIs(&t, p + 1, "p") || wordIs(&t, p + 1, "sassoc")) { return true; };
                     if wordIs(&t, p, "type") {
                         te = typeEnd(&t, p + 1);
@@ -572,7 +769,7 @@ fn permissionFree(storage: &StorageInfo, table: &TypeTable, initial: &List<List<
         tag = textAt(&t, 0);
         if tag.eqStr("block") || tag.eqStr("blockr") { return false; };
         if tag.eqStr("uninit") {
-            work.push(sliceTokens(&t, 1, size(&t)));
+            work.push(sliceTokens(&t, 1, u2i(size(&t))));
         } else if tag.eqStr("array") {
             ee = typeEnd(&t, 1);
             if ee > 1 { work.push(sliceTokens(&t, 1, ee)); };
@@ -585,7 +782,7 @@ fn permissionFree(storage: &StorageInfo, table: &TypeTable, initial: &List<List<
                 n = numberAt(&t, 2);
                 p = 3;
                 if n > 0 {
-                    for i in 0..n {
+                    for i in 0..i2u(n) {
                         if wordIs(&t, p, "type") {
                             te = typeEnd(&t, p + 1);
                             if te > p + 1 { work.push(sliceTokens(&t, p + 1, te)); };
@@ -623,7 +820,7 @@ fn isSizedContractType(storage: &StorageInfo, ty: &List<Token>) -> Bool ~ {
     if bc is Option::Some { bv = (bc as Option::Some).value; return wordIs(&bv, 0, "array"); };
     return false;
 };
-fn relCodeByName(name: &String) -> Int ~ {
+fn relCodeByName(name: &String) -> I64 ~ {
     if name.eqStr("Eq") { return 0; };
     if name.eqStr("NotEq") { return 1; };
     if name.eqStr("Lt") { return 2; };
@@ -635,8 +832,8 @@ fn relCodeByName(name: &String) -> Int ~ {
     return 0 - 1;
 };
 
-struct FnTermResult { pub ok: Bool, pub ty: List<Token>, pub id: Int, pub isRel: Bool, pub next: Int, pub extra: List<AstNode> };
-fn badFnTerm(extra: List<AstNode>, pos: Int) -> FnTermResult ~ {
+struct FnTermResult { pub ok: Bool, pub ty: List<Token>, pub id: I64, pub isRel: Bool, pub next: I64, pub extra: List<AstNode> };
+fn badFnTerm(extra: List<AstNode>, pos: I64) -> FnTermResult ~ {
     return FnTermResult { ok: false, ty: [], id: 0 - 1, isRel: false, next: pos, extra: extra };
 };
 fn parseFnClauseTerm(
@@ -644,22 +841,22 @@ fn parseFnClauseTerm(
     storage: &StorageInfo,
     env: &HashMap<String, List<Token>>,
     toks: &List<FnClauseTok>,
-    pos: Int,
+    pos: I64,
     extra: List<AstNode>
 ) -> FnTermResult ~ {
-    n = size(toks);
+    n = u2i(size(toks));
     if pos < 0 || pos >= n { return badFnTerm(extra, pos); };
-    t0 = get(toks, pos);
+    t0 = get(toks, i2u(pos));
     if !t0.isWord { return badFnTerm(extra, pos); };
     if t0.text.eqStr("name") && pos + 1 < n {
-        t1 = get(toks, pos + 1);
+        t1 = get(toks, i2u(pos + 1));
         if t1.isWord || !env.contains(&t1.text) { return badFnTerm(extra, pos); };
         ty = env.lookup(&t1.text, []);
         built = mkAtom(base, extra, clone(t1.text));
         return FnTermResult { ok: true, ty: ty, id: built.id, isRel: false, next: pos + 2, extra: built.extra };
     };
     if t0.text.eqStr("int") && pos + 1 < n {
-        t1 = get(toks, pos + 1);
+        t1 = get(toks, i2u(pos + 1));
         if !t1.isWord { return badFnTerm(extra, pos); };
         parsed = parseInt(&t1.text);
         if parsed.out is Option::None { return badFnTerm(extra, pos); };
@@ -667,15 +864,15 @@ fn parseFnClauseTerm(
         return FnTermResult { ok: true, ty: [word(String::fromStr("int"))], id: built.id, isRel: false, next: pos + 2, extra: built.extra };
     };
     if t0.text.eqStr("bool") && pos + 1 < n {
-        t1 = get(toks, pos + 1);
+        t1 = get(toks, i2u(pos + 1));
         if !t1.isWord { return badFnTerm(extra, pos); };
         if !t1.text.eqStr("true") && !t1.text.eqStr("false") { return badFnTerm(extra, pos); };
         built = mkBool(base, extra, t1.text.eqStr("true"));
         return FnTermResult { ok: true, ty: [word(String::fromStr("bool"))], id: built.id, isRel: false, next: pos + 2, extra: built.extra };
     };
     if t0.text.eqStr("app") && pos + 2 < n {
-        t1 = get(toks, pos + 1);
-        t2 = get(toks, pos + 2);
+        t1 = get(toks, i2u(pos + 1));
+        t2 = get(toks, i2u(pos + 2));
         if !t1.isWord || !t2.isWord { return badFnTerm(extra, pos); };
         if t1.text.eqStr("Size") && t2.text.eqStr("1") {
             arg = parseFnClauseTerm(base, storage, env, toks, pos + 3, extra);
@@ -689,8 +886,18 @@ fn parseFnClauseTerm(
             if !lhs.ok { return lhs; };
             rhs = parseFnClauseTerm(base, storage, env, toks, lhs.next, lhs.extra);
             if !rhs.ok { return rhs; };
-            if !sameTokens(&lhs.ty, &rhs.ty) { return badFnTerm(rhs.extra, rhs.next); };
-            isInt = size(&lhs.ty) = 1 && wordIs(&lhs.ty, 0, "int");
+            lhsIsInt = false;
+            if size(&lhs.ty) = 1 && !get(&lhs.ty, 0).quoted {
+                lt0 = get(&lhs.ty, 0).text;
+                lhsIsInt = intKindFromWire(&lt0) is Option::Some;
+            };
+            rhsIsInt = false;
+            if size(&rhs.ty) = 1 && !get(&rhs.ty, 0).quoted {
+                rt0 = get(&rhs.ty, 0).text;
+                rhsIsInt = intKindFromWire(&rt0) is Option::Some;
+            };
+            isInt = lhsIsInt && rhsIsInt;
+            if !isInt && !sameTokens(&lhs.ty, &rhs.ty) { return badFnTerm(rhs.extra, rhs.next); };
             isBool = size(&lhs.ty) = 1 && wordIs(&lhs.ty, 0, "bool");
             rel = relCodeByName(&t1.text);
             if rel >= 0 {
@@ -711,7 +918,7 @@ fn parseFnClauseTerm(
     return badFnTerm(extra, pos);
 };
 
-struct FnClausesSpec { pub ok: Bool, pub items: List<Int>, pub extra: List<AstNode> };
+struct FnClausesSpec { pub ok: Bool, pub items: List<I64>, pub extra: List<AstNode> };
 fn parseOneFnClause(
     base: &List<AstNode>,
     storage: &StorageInfo,
@@ -722,7 +929,7 @@ fn parseOneFnClause(
     if !acc.ok { return acc; };
     res = parseFnClauseTerm(base, storage, env, toks, 0, acc.extra);
     isBool = size(&res.ty) = 1 && wordIs(&res.ty, 0, "bool");
-    if !res.ok || !isBool || !res.isRel || res.next != size(toks) {
+    if !res.ok || !isBool || !res.isRel || res.next != u2i(size(toks)) {
         return FnClausesSpec { ok: false, items: [], extra: res.extra };
     };
     built = mkAssert(base, res.extra, res.id);
@@ -742,7 +949,7 @@ fn parseFnClauseList(
     return acc;
 };
 
-struct FnContractSpecResult { pub ok: Bool, pub requires: List<Int>, pub ensures: List<Int>, pub extra: List<AstNode> };
+struct FnContractSpecResult { pub ok: Bool, pub requires: List<I64>, pub ensures: List<I64>, pub extra: List<AstNode> };
 fn fnContractSpec(
     base: &List<AstNode>,
     storage: &StorageInfo,
@@ -783,8 +990,8 @@ struct FnValueSigResult {
     pub args: List<List<Token>>,
     pub result: List<Token>,
     pub paramNames: List<String>,
-    pub requires: List<Int>,
-    pub ensures: List<Int>,
+    pub requires: List<I64>,
+    pub ensures: List<I64>,
     pub extra: List<AstNode>
 };
 fn badFnValueSig(extra: List<AstNode>) -> FnValueSigResult ~ {
@@ -817,17 +1024,17 @@ fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTab
     };
 };
 
-struct CallSnapshots { pub ok: Bool, pub state: BuildState, pub steps: List<EncStep>, pub locals: List<Int>, pub refs: List<ValueRef> };
+struct CallSnapshots { pub ok: Bool, pub state: BuildState, pub steps: List<EncStep>, pub locals: List<I64>, pub refs: List<ValueRef> };
 fn snapshotOperand(arg: &List<Token>, snap: CallSnapshots) -> CallSnapshots ~ {
     if !snap.ok { return snap; };
     snapState = snap.state;
     snapSteps = snap.steps;
     snapLocals = snap.locals;
     snapRefs = snap.refs;
-    if !validOperand(arg, 0, size(arg)) {
+    if !validOperand(arg, 0, u2i(size(arg))) {
         return CallSnapshots { ok: false, state: snapState, steps: snapSteps, locals: snapLocals, refs: snapRefs };
     };
-    val = operandAt(arg, 0, size(arg), snapState);
+    val = operandAt(arg, 0, u2i(size(arg)), snapState);
     if !val.ok {
         return CallSnapshots { ok: false, state: val.state, steps: snapSteps, locals: snapLocals, refs: snapRefs };
     };
@@ -844,10 +1051,10 @@ fn snapshotOperand(arg: &List<Token>, snap: CallSnapshots) -> CallSnapshots ~ {
 fn indirectCall(
     penv: &ProgramEnv,
     caller: &FnInfo,
-    calleeLocal: Int,
+    calleeLocal: I64,
     args: &List<List<Token>>,
-    dest: Int,
-    target: Int,
+    dest: I64,
+    target: I64,
     extra: List<AstNode>,
     state: BuildState
 ) -> CallProofResult ~ {
@@ -958,27 +1165,27 @@ fn sameStringList(a: &List<String>, b: &List<String>) -> Bool ~ {
     };
     return true;
 };
-fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool ~ {
+fn sameIntList(a: &List<I64>, b: &List<I64>) -> Bool ~ {
     if size(a) != size(b) { return false; };
     for i in 0..size(a) {
         if get(a, i) != get(b, i) { return false; };
     };
     return true;
 };
-fn sameIntSetKeys(a: &List<Int>, b: &List<Int>) -> Bool ~ {
-    let sa: HashSet<Int> = HashSet::new();
+fn sameIntSetKeys(a: &List<I64>, b: &List<I64>) -> Bool ~ {
+    let sa: HashSet<I64> = HashSet::new();
     for x in a { sa.insert(x); };
-    let sb: HashSet<Int> = HashSet::new();
+    let sb: HashSet<I64> = HashSet::new();
     for x in b { sb.insert(x); };
     if sa.size() != sb.size() { return false; };
     for x in a { if !HashSet::contains(&sb, &x) { return false; }; };
     return true;
 };
-fn prependValidationStmt(base: &List<AstNode>, cid: Int, chain: SplitPayload) -> SplitPayload ~ {
+fn prependValidationStmt(base: &List<AstNode>, cid: I64, chain: SplitPayload) -> SplitPayload ~ {
     vs = splitAddPayload(base, chain.extra, AstNode::Statement { value: AstStatement::ValidationStatement { v: cid } });
     return splitAddPayload(base, vs.extra, AstNode::Statements { value: AstStatements::Cons { head: vs.id, tail: chain.id } });
 };
-fn wrapContractBlock(base: &List<AstNode>, extra: List<AstNode>, clauses: &List<Int>) -> SplitPayload ~ {
+fn wrapContractBlock(base: &List<AstNode>, extra: List<AstNode>, clauses: &List<I64>) -> SplitPayload ~ {
     chain = splitAddPayload(base, extra, AstNode::Statements { value: AstStatements::End });
     n = size(clauses);
     for i in 0..n {
@@ -996,7 +1203,7 @@ fn conversionWitnessFor(
     storage: &StorageInfo,
     table: &TypeTable,
     callee: &FnInfo,
-    index: Int,
+    index: I64,
     conv: &FnConversion,
     sig: FnValueSigResult
 ) -> WitnessResult ~ {
@@ -1036,9 +1243,9 @@ fn conversionWitnessFor(
         return badWitness(sig.extra);
     };
     arity = size(&sig.args);
-    selfLocal = arity + 1;
+    selfLocal = u2i(arity) + 1;
     params = [];
-    if arity > 0 { for i in 0..arity { params.push(i + 1); }; };
+    if arity > 0 { for i in 0..arity { params.push(u2i(i) + 1); }; };
     receiverParams = [];
     mutations = [];
     specMut = [];
@@ -1062,7 +1269,7 @@ fn conversionWitnessFor(
     reqBlk = wrapContractBlock(base, sig.extra, &sig.requires);
     ensBlk = wrapContractBlock(base, reqBlk.extra, &sig.ensures);
     localIds = [0];
-    let locs: HashMap<Int, LocalInfo> = HashMap::new();
+    let locs: HashMap<I64, LocalInfo> = HashMap::new();
     locs.insert(0, LocalInfo { id: 0, kind: LocalKind::Return, hasName: false, name: String::new(), ty: clone(sig.result) });
     borrowed = [];
     if conv.isBoxed && conv.mode != ClosureMode::Once { borrowed = clone(receiverParams); };
@@ -1097,7 +1304,7 @@ fn conversionWitnessFor(
     };
     allParams = clone(receiverParams);
     for p in &params { allParams.push(p); };
-    callLine = [word(String::fromStr("call")), word(String::fromStr("const")), word(String::fromStr("fn")), name(clone(conv.name)), intToken(size(&allParams))];
+    callLine = [word(String::fromStr("call")), word(String::fromStr("const")), word(String::fromStr("fn")), name(clone(conv.name)), intToken(u2i(size(&allParams)))];
     for p in &allParams {
         callLine.push(word(String::fromStr("copy"))); callLine.push(intToken(p));
     };
@@ -1126,15 +1333,15 @@ fn conversionWitness(
     storage: &StorageInfo,
     table: &TypeTable,
     functions: &FnTable,
-    index: Int,
+    index: I64,
     conv: &FnConversion,
     extra: List<AstNode>
 ) -> WitnessResult ~ {
     sig = fnValueSignature(base, storage, table, &conv.targetType, extra);
     if !sig.ok { return badWitness(sig.extra); };
     fi = fnTableIndex(functions, &conv.name);
-    if fi < 0 || fi >= size(&functions.items) { return badWitness(sig.extra); };
-    return conversionWitnessFor(base, storage, table, &get(functions.items, fi), index, conv, sig);
+    if fi < 0 || fi >= u2i(size(&functions.items)) { return badWitness(sig.extra); };
+    return conversionWitnessFor(base, storage, table, &get(functions.items, i2u(fi)), index, conv, sig);
 };
 fn sameConversion(a: &FnConversion, b: &FnConversion) -> Bool ~ {
     return a.isBoxed = b.isBoxed && a.name = b.name && a.mode = b.mode
@@ -1246,7 +1453,7 @@ fn entryVariantSteps(
     };
     return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
 };
-fn realSizeParamCount(sp: &List<String>) -> Int [{ }] [{ affirm return >= 0; }] ~ {
+fn realSizeParamCount(sp: &List<String>) -> I64 [{ }] [{ affirm return >= 0; }] ~ {
     n = 0;
     for s in sp [{ affirm n >= 0; }] {
         if !(size(s.bytes) > 1 && get(s.bytes, 0) = toByte(64)) { n = n + 1; };
@@ -1256,16 +1463,16 @@ fn realSizeParamCount(sp: &List<String>) -> Int [{ }] [{ affirm return >= 0; }] 
 fn validDirectSizeArgs(caller: &FnInfo, callee: &FnInfo, args: &List<List<Token>>) -> Bool ~ {
     nCalleeSizes = realSizeParamCount(&callee.sizeParams);
     if nCalleeSizes = 0 { return true; };
-    if nCalleeSizes > size(args) { return false; };
+    if nCalleeSizes > u2i(size(args)) { return false; };
     nCallerParams = size(&caller.params);
     nCallerSizes = realSizeParamCount(&caller.sizeParams);
     callerSizeParams = [];
-    if nCallerSizes > 0 && nCallerSizes <= nCallerParams {
-        for i in nCallerParams - nCallerSizes..nCallerParams {
+    if nCallerSizes > 0 && nCallerSizes <= u2i(nCallerParams) {
+        for i in nCallerParams - i2u(nCallerSizes)..nCallerParams {
             callerSizeParams.push(get(&caller.params, i));
         };
     };
-    start = size(args) - nCalleeSizes;
+    start = size(args) - i2u(nCalleeSizes);
     for i in start..size(args) {
         arg = get(args, i);
         isConstInt = size(arg) = 3 && wordIs(arg, 0, "const") && wordIs(arg, 1, "int") && integerAt(arg, 2) is Option::Some;
@@ -1278,7 +1485,7 @@ fn validDirectSizeArgs(caller: &FnInfo, callee: &FnInfo, args: &List<List<Token>
     };
     return true;
 };
-fn remapOneCalleeEntry(callee: &FnInfo, saved: &List<Int>, e: &EnvEntry, out: List<EnvEntry>) -> List<EnvEntry> ~ {
+fn remapOneCalleeEntry(callee: &FnInfo, saved: &List<I64>, e: &EnvEntry, out: List<EnvEntry>) -> List<EnvEntry> ~ {
     if wordIs(&e.value, 0, "const") { out.push(clone(e)); return out; };
     if wordIs(&e.value, 0, "copy") {
         local = integerAt(&e.value, 1);
@@ -1293,7 +1500,7 @@ fn remapOneCalleeEntry(callee: &FnInfo, saved: &List<Int>, e: &EnvEntry, out: Li
     };
     return out;
 };
-fn isKeptCalleeEntry(callee: &FnInfo, saved: &List<Int>, e: &EnvEntry) -> Bool ~ {
+fn isKeptCalleeEntry(callee: &FnInfo, saved: &List<I64>, e: &EnvEntry) -> Bool ~ {
     if wordIs(&e.value, 0, "const") { return true; };
     if wordIs(&e.value, 0, "copy") {
         local = integerAt(&e.value, 1);
@@ -1306,7 +1513,7 @@ fn isKeptCalleeEntry(callee: &FnInfo, saved: &List<Int>, e: &EnvEntry) -> Bool ~
     };
     return false;
 };
-fn remapCalleeSharedEnv(sd: &SharedEnvData, callee: &FnInfo, saved: &List<Int>, own: List<EnvEntry>) -> SplitEnv ~ {
+fn remapCalleeSharedEnv(sd: &SharedEnvData, callee: &FnInfo, saved: &List<I64>, own: List<EnvEntry>) -> SplitEnv ~ {
     if !sd.hasNonConst {
         droppedShadows = false;
         for e in &callee.env.own {
@@ -1325,31 +1532,34 @@ fn remapCalleeSharedEnv(sd: &SharedEnvData, callee: &FnInfo, saved: &List<Int>, 
     };
     return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
-fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<Int>) -> SplitEnv ~ {
+fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<I64>) -> SplitEnv ~ {
     own = [];
     for e in &callee.env.own {
         own = remapOneCalleeEntry(callee, saved, e, own);
     };
-    if callee.env.sharedIdx >= 0 && callee.env.sharedIdx < size(&penv.sharedData) {
-        return remapCalleeSharedEnv(&get(penv.sharedData, callee.env.sharedIdx), callee, saved, own);
+    if callee.env.sharedIdx >= 0 && callee.env.sharedIdx < u2i(size(&penv.sharedData)) {
+        return remapCalleeSharedEnv(&get(penv.sharedData, i2u(callee.env.sharedIdx)), callee, saved, own);
     };
     return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
 
 struct MutPostAcc { pub state: BuildState, pub steps: List<EncStep>, pub entries: List<PostLocalEntry> };
-fn addMutPost(callee: &FnInfo, snapLocals: &List<Int>, idx: Int, acc: MutPostAcc) -> MutPostAcc ~ {
-    if idx < 0 || idx >= size(&callee.params) { return acc; };
-    p = get(&callee.params, idx);
+fn addMutPost(penv: &ProgramEnv, callee: &FnInfo, snapLocals: &List<I64>, idx: I64, acc: MutPostAcc) -> MutPostAcc ~ {
+    if idx < 0 || idx >= u2i(size(&callee.params)) { return acc; };
+    p = get(&callee.params, i2u(idx));
     if !callee.locals.contains(&p) { return acc; };
     d = callee.locals.lookup(&p, LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: String::new(), ty: [] });
     if !d.hasName || !listHasString(&callee.specMutParams, &d.name) { return acc; };
     alloc = freshLocal(acc.state);
     postLocal = alloc.id;
     snapLocal = p;
-    if idx < size(snapLocals) { snapLocal = get(snapLocals, idx); };
-    acc.steps.push(havocStep(postLocal)); p4t7 = mem::replace(&mut acc.steps, []); acc.entries.push(PostLocalEntry { name: d.name, postLocal: postLocal, snapLocal: snapLocal }); p4t8 = mem::replace(&mut acc.entries, []); return MutPostAcc {
-        state: alloc.state,
-        steps: p4t7,
+    if idx < u2i(size(snapLocals)) { snapLocal = get(snapLocals, i2u(idx)); };
+    acc.steps.push(havocStep(postLocal)); p4t7 = mem::replace(&mut acc.steps, []);
+    pb = assumeTypeIntAndFieldBounds(penv, &d.ty, postLocal, p4t7, alloc.state);
+    postSteps2 = if pb.ok { pb.steps } else { [] };
+    acc.entries.push(PostLocalEntry { name: d.name, postLocal: postLocal, snapLocal: snapLocal }); p4t8 = mem::replace(&mut acc.entries, []); return MutPostAcc {
+        state: pb.state,
+        steps: postSteps2,
         entries: p4t8
     };
 };
@@ -1358,7 +1568,7 @@ struct HeldPostAcc { pub ok: Bool, pub extra: List<AstNode>, pub state: BuildSta
 fn addHeldPost(
     penv: &ProgramEnv,
     callee: &FnInfo,
-    snapLocals: &List<Int>,
+    snapLocals: &List<I64>,
     h: &HeldParam,
     acc: HeldPostAcc
 ) -> HeldPostAcc ~ {
@@ -1368,14 +1578,14 @@ fn addHeldPost(
     accSteps = acc.steps;
     accEntries = acc.entries;
     pIdx = lookupParamIndex(&callee.params, h.localId);
-    if pIdx < 0 || pIdx >= size(snapLocals) || !callee.locals.contains(&h.localId) {
+    if pIdx < 0 || pIdx >= u2i(size(snapLocals)) || !callee.locals.contains(&h.localId) {
         return HeldPostAcc { ok: false, extra: accExtra, state: accState, steps: accSteps, entries: accEntries };
     };
     d = callee.locals.lookup(&h.localId, LocalInfo { id: 0, kind: LocalKind::Temp, hasName: false, name: String::new(), ty: [] });
     if !d.hasName {
         return HeldPostAcc { ok: false, extra: accExtra, state: accState, steps: accSteps, entries: accEntries };
     };
-    snapLocal = get(snapLocals, pIdx);
+    snapLocal = get(snapLocals, i2u(pIdx));
     valAlloc = freshLocal(accState);
     valLocal = valAlloc.id;
     valRef = localRef(valLocal);
@@ -1401,9 +1611,9 @@ fn addHeldPost(
 fn encodeCalleeOutputClauses(
     penv: &ProgramEnv,
     hasHeld: Bool,
-    requiresNode: Int,
-    ensuresNode: Int,
-    ensClauses: &List<Int>,
+    requiresNode: I64,
+    ensuresNode: I64,
+    ensClauses: &List<I64>,
     extra: List<AstNode>,
     state: BuildState,
     env: SplitEnv
@@ -1419,7 +1629,7 @@ fn maybeHeldRequiresDefs(
     penv: &ProgramEnv,
     hasHeld: Bool,
     env: &SplitEnv,
-    clauses: &List<Int>,
+    clauses: &List<I64>,
     extra: List<AstNode>,
     state: BuildState
 ) -> HeldDefsStep ~ {
@@ -1485,13 +1695,13 @@ fn directCallVariantSteps(
     };
     return HeldDefsStep { ok: true, extra: extra, steps: [], state: state };
 };
-fn localIsExactEq(caller: &FnInfo, local: Int) -> Bool ~ {
+fn localIsExactEq(caller: &FnInfo, local: I64) -> Bool ~ {
     for l in &caller.meta.exactEqLocals {
         if l = local { return true; };
     };
     return false;
 };
-fn maybeExactEqSteps(caller: &FnInfo, dest: Int, snapRefs: &List<ValueRef>, state: BuildState) -> StepsResult ~ {
+fn maybeExactEqSteps(caller: &FnInfo, dest: I64, snapRefs: &List<ValueRef>, state: BuildState) -> StepsResult ~ {
     if !localIsExactEq(caller, dest) || size(snapRefs) < 2 {
         return StepsResult { ok: true, steps: [], state: state };
     };
@@ -1509,8 +1719,8 @@ fn directCall(
     caller: &FnInfo,
     callee: &FnInfo,
     args: &List<List<Token>>,
-    dest: Int,
-    target: Int,
+    dest: I64,
+    target: I64,
     termInfo: &TermInfo,
     recursiveCall: Bool,
     extra: List<AstNode>,
@@ -1568,7 +1778,7 @@ fn directCall(
     // 2. addPost for mutParams.
     mutAcc = MutPostAcc { state: snapState, steps: [], entries: [] };
     for i in 0..size(&callee.params) {
-        mutAcc = addMutPost(callee, &snapLocals, i, mutAcc);
+        mutAcc = addMutPost(penv, callee, &snapLocals, u2i(i), mutAcc);
     };
     mutState = mutAcc.state;
     postSteps = mutAcc.steps;
@@ -1680,6 +1890,9 @@ fn directCall(
         };
     };
 
+    retBound = assumeReturnIntBounds(penv, callee, dest, [], afterCall);
+    if !retBound.ok { return badCallProof(expExtra, retBound.state); };
+    afterCall = retBound.state;
     allSteps = appendSteps(snapSteps, &postSteps);
     allSteps = appendSteps(allSteps, &sizedSteps);
     allSteps = appendSteps(allSteps, &reqSteps);
@@ -1688,6 +1901,7 @@ fn directCall(
     allSteps = appendSteps(allSteps, &heldSteps);
     allSteps.push(resultStep);
     allSteps = appendSteps(allSteps, &exactEqRes.steps);
+    allSteps = appendSteps(allSteps, &retBound.steps);
     allSteps = appendSteps(allSteps, &expSteps);
 
     postsOut = [];
@@ -1718,8 +1932,8 @@ fn modelCallProof(
     callee: &FnInfo,
     mtag: &String,
     args: &List<List<Token>>,
-    dest: Int,
-    target: Int,
+    dest: I64,
+    target: I64,
     extra: List<AstNode>,
     state: BuildState
 ) -> CallProofResult ~ {
@@ -1728,7 +1942,7 @@ fn modelCallProof(
     if mtag.eqStr("boxNew") || mtag.eqStr("boxUnbox") || mtag.eqStr("boxDeref") {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
         return CallProofResult {
             ok: true, extra: extra, steps: [assignStep(dest, r0.refVal)],
@@ -1756,7 +1970,7 @@ fn modelCallProof(
     if mtag.eqStr("seqWithCapacity") {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
-        c0 = operandAt(a0, 0, size(a0), state);
+        c0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !c0.ok { return badCallProof(extra, c0.state); };
         zero = literalInt(0, c0.state);
         if !zero.ok { return badCallProof(extra, zero.state); };
@@ -1777,7 +1991,7 @@ fn modelCallProof(
     if mtag.eqStr("seqLen") {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
         zero = literalInt(0, r0.state);
         if !zero.ok { return badCallProof(extra, zero.state); };
@@ -1795,9 +2009,9 @@ fn modelCallProof(
         if n != 2 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         a1 = get(args, 1);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
-        r1 = operandAt(a1, 0, size(a1), r0.state);
+        r1 = operandAt(a1, 0, u2i(size(a1)), r0.state);
         if !r1.ok { return badCallProof(extra, r1.state); };
         res = getSteps(dest, r0.refVal, r1.refVal, r1.state);
         if !res.ok { return badCallProof(extra, res.state); };
@@ -1811,7 +2025,7 @@ fn modelCallProof(
     if mtag.eqStr("seqFirstRef") || mtag.eqStr("seqFirst") {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
         res = firstSteps(dest, r0.refVal, r0.state);
         if !res.ok { return badCallProof(extra, res.state); };
@@ -1826,7 +2040,7 @@ fn modelCallProof(
     if mtag.eqStr("seqLastRef") || mtag.eqStr("seqLast") {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
         listRefCopy = clone(r0.refVal);
         res = lastSteps(dest, r0.refVal, r0.state);
@@ -1855,9 +2069,9 @@ fn modelCallProof(
         if n != 2 { return badCallProof(extra, state); };
         a0 = get(args, 0);
         a1 = get(args, 1);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
-        r1 = operandAt(a1, 0, size(a1), r0.state);
+        r1 = operandAt(a1, 0, u2i(size(a1)), r0.state);
         if !r1.ok { return badCallProof(extra, r1.state); };
         res = pushSteps(dest, r0.refVal, r1.refVal, r1.state);
         if !res.ok { return badCallProof(extra, res.state); };
@@ -1870,7 +2084,7 @@ fn modelCallProof(
     if mtag.eqStr("seqPop") {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
         res = popSteps(dest, r0.refVal, r0.state);
         if !res.ok { return badCallProof(extra, res.state); };
@@ -1885,11 +2099,11 @@ fn modelCallProof(
         a0 = get(args, 0);
         a1 = get(args, 1);
         a2 = get(args, 2);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
-        r1 = operandAt(a1, 0, size(a1), r0.state);
+        r1 = operandAt(a1, 0, u2i(size(a1)), r0.state);
         if !r1.ok { return badCallProof(extra, r1.state); };
-        r2 = operandAt(a2, 0, size(a2), r1.state);
+        r2 = operandAt(a2, 0, u2i(size(a2)), r1.state);
         if !r2.ok { return badCallProof(extra, r2.state); };
         res = setSteps(dest, r0.refVal, r1.refVal, r2.refVal, r2.state);
         if !res.ok { return badCallProof(extra, res.state); };
@@ -1904,11 +2118,11 @@ fn modelCallProof(
         a0 = get(args, 0);
         a1 = get(args, 1);
         a2 = get(args, 2);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
-        r1 = operandAt(a1, 0, size(a1), r0.state);
+        r1 = operandAt(a1, 0, u2i(size(a1)), r0.state);
         if !r1.ok { return badCallProof(extra, r1.state); };
-        r2 = operandAt(a2, 0, size(a2), r1.state);
+        r2 = operandAt(a2, 0, u2i(size(a2)), r1.state);
         if !r2.ok { return badCallProof(extra, r2.state); };
         aOld = freshLocal(r2.state);
         oldLocal = aOld.id;
@@ -1946,20 +2160,20 @@ fn modelCallProof(
         if size(&pNames) = 0 || n = 0 { return badCallProof(extra, state); };
         p0Name = clone(get(&pNames, 0).name);
         a0 = get(args, 0);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
         pa = freshLocal(r0.state);
         postLocal = pa.id;
         res = if mtag.eqStr("seqPushMut") && n = 2 {
             a1 = get(args, 1);
-            r1 = operandAt(a1, 0, size(a1), pa.state);
+            r1 = operandAt(a1, 0, u2i(size(a1)), pa.state);
             if !r1.ok { StepsResult { ok: false, steps: [], state: r1.state } } else { pushSteps(postLocal, r0.refVal, r1.refVal, r1.state) }
         } else if mtag.eqStr("seqSetMut") && n = 3 {
             a1 = get(args, 1);
             a2 = get(args, 2);
-            r1 = operandAt(a1, 0, size(a1), pa.state);
+            r1 = operandAt(a1, 0, u2i(size(a1)), pa.state);
             if !r1.ok { StepsResult { ok: false, steps: [], state: r1.state } } else {
-                r2 = operandAt(a2, 0, size(a2), r1.state);
+                r2 = operandAt(a2, 0, u2i(size(a2)), r1.state);
                 if !r2.ok { StepsResult { ok: false, steps: [], state: r2.state } } else { setSteps(postLocal, r0.refVal, r1.refVal, r2.refVal, r2.state) }
             }
         } else if mtag.eqStr("seqPopMut") && n = 1 {
@@ -1982,7 +2196,7 @@ fn modelCallProof(
     if mtag.eqStr("sliceFromSeq") || mtag.eqStr("sliceClone") {
         if n != 1 { return badCallProof(extra, state); };
         a0 = get(args, 0);
-        r0 = operandAt(a0, 0, size(a0), state);
+        r0 = operandAt(a0, 0, u2i(size(a0)), state);
         if !r0.ok { return badCallProof(extra, r0.state); };
         return CallProofResult {
             ok: true, extra: extra, steps: [assignStep(dest, r0.refVal)],
@@ -1992,9 +2206,9 @@ fn modelCallProof(
     };
     if mtag.eqStr("seqExtend") || mtag.eqStr("seqSliceCopy") || mtag.eqStr("sliceSub") {
         opName = if mtag.eqStr("seqExtend") { String::fromStr("listExtend") } else { String::fromStr("listSliceCopy") };
-        synRow = [word(String::fromStr("assign")), intToken(dest), word(String::fromStr("listop")), word(clone(opName)), intToken(n)];
+        synRow = [word(String::fromStr("assign")), intToken(dest), word(String::fromStr("listop")), word(clone(opName)), intToken(u2i(n))];
         for a in args { synRow = appendTokens(synRow, a); };
-        ps = pointerStatement(penv, &opName, dest, &synRow, 5, n, extra, state);
+        ps = pointerStatement(penv, &opName, dest, &synRow, 5, u2i(n), extra, state);
         if !ps.ok { return badCallProof(ps.extra, ps.state); };
         return CallProofResult {
             ok: true, extra: ps.extra, steps: ps.steps,
@@ -2014,20 +2228,20 @@ fn callProof(
 ) -> CallProofResult ~ {
     if !wordIs(row, 0, "call") { return badCallProof(extra, state); };
     ce = operandEnd(row, 1);
-    if ce <= 1 || ce >= size(row) || !validOperand(row, 1, ce) { return badCallProof(extra, state); };
+    if ce <= 1 || ce >= u2i(size(row)) || !validOperand(row, 1, ce) { return badCallProof(extra, state); };
     argc = numberAt(row, ce);
     if argc < 0 { return badCallProof(extra, state); };
     args = [];
     p = ce + 1;
     if argc > 0 {
-        for i in 0..argc {
+        for i in 0..i2u(argc) {
             ae = operandEnd(row, p);
             if ae <= p || !validOperand(row, p, ae) { return badCallProof(extra, state); };
             args.push(sliceTokens(row, p, ae));
             p = ae;
         };
     };
-    if p + 2 != size(row) { return badCallProof(extra, state); };
+    if p + 2 != u2i(size(row)) { return badCallProof(extra, state); };
     dest = integerAt(row, p);
     target = integerAt(row, p + 1);
     if dest is Option::None || target is Option::None || (target as Option::Some).value < 0 || !caller.locals.contains((dest as Option::Some).value) {
@@ -2036,8 +2250,8 @@ fn callProof(
     if wordIs(row, 1, "const") && wordIs(row, 2, "fn") && quotedAt(row, 3) && ce = 4 {
         cname = textAt(row, 3);
         fi = fnTableIndex(&penv.functions, &cname);
-        if fi >= 0 && fi < size(&penv.functions.items) && get(penv.functions.items, fi).meta.kind != FnKind::BuiltinWrapper {
-            calleeFn = &get(penv.functions.items, fi);
+        if fi >= 0 && fi < u2i(size(&penv.functions.items)) && get(penv.functions.items, i2u(fi)).meta.kind != FnKind::BuiltinWrapper {
+            calleeFn = &get(penv.functions.items, i2u(fi));
             if !state.physical {
                 mtag = mirModelAttr(&(*calleeFn).meta.attrs);
                 if size(&mtag.bytes) = 0 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &(*calleeFn).name)) {
@@ -2058,11 +2272,11 @@ fn callProof(
                 else { clone(penv.storage.sysFreeFn) };
             if size(&sysFn.bytes) > 0 {
                 sfi = fnTableIndex(&penv.functions, &sysFn);
-                if sfi >= 0 && sfi < size(&penv.functions.items) {
+                if sfi >= 0 && sfi < u2i(size(&penv.functions.items)) {
                     sysSelf = [word(String::fromStr("const")), word(String::fromStr("data")), name(clone(penv.storage.sysAllocName)), word(String::fromStr("0"))];
                     withSelf = [sysSelf];
                     for a in &args { withSelf.push(clone(a)); };
-                    return directCall(penv, caller, &get(penv.functions.items, sfi), &withSelf, (dest as Option::Some).value, (target as Option::Some).value, termInfo, false, extra, state);
+                    return directCall(penv, caller, &get(penv.functions.items, i2u(sfi)), &withSelf, (dest as Option::Some).value, (target as Option::Some).value, termInfo, false, extra, state);
                 };
             };
         };

@@ -78,17 +78,17 @@ A `Waker` is a type-erased, clonable, droppable handle that notifies an executor
 // `cloneFn` registers another handle (for example, increments a refcount) while
 // preserving the same `data` address.
 struct RawWakerVTable {
-    cloneFn: fn(Addr<Byte>) -> Int,
-    wakeFn: fn(Addr<Byte>) -> Int,
-    wakeByRefFn: fn(Addr<Byte>) -> Int,
-    dropFn: fn(Addr<Byte>) -> Int,
+    cloneFn: fn(Addr<U8>) -> I64,
+    wakeFn: fn(Addr<U8>) -> I64,
+    wakeByRefFn: fn(Addr<U8>) -> I64,
+    dropFn: fn(Addr<U8>) -> I64,
 };
 impl Clone for RawWakerVTable { };
 impl Copy for RawWakerVTable { };
 
 // Inline vtable (32 bytes, Copy) avoids needing `&'static` references.
 struct RawWaker {
-    data: Addr<Byte>,
+    data: Addr<U8>,
     vtable: RawWakerVTable,
 };
 impl Clone for RawWaker { };
@@ -121,14 +121,14 @@ impl Waker {
     };
 
     // Consumes the waker and notifies the task without also running `dropFn`.
-    fn wake(self: Self) -> Int {
+    fn wake(self: Self) -> I64 {
         Waker { raw: r } = self;   // dissolves self, suppressing Waker::drop
         f = r.vtable.wakeFn;
         return f(r.data);
     };
 
     // Notifies the task without consuming the waker.
-    fn wakeByRef(self: &Self) -> Int {
+    fn wakeByRef(self: &Self) -> I64 {
         f = self.raw.vtable.wakeByRefFn;
         return f(self.raw.data);
     };
@@ -143,16 +143,16 @@ impl Clone for Waker {
 };
 
 impl Drop for Waker {
-    fn drop(self: Self) -> Int {
+    fn drop(self: Self) -> I64 {
         f = self.raw.vtable.dropFn;
         return f(self.raw.data);
     };
 };
 
-fn noopWakerOp(data: Addr<Byte>) -> Int { return 0; };
+fn noopWakerOp(data: Addr<U8>) -> I64 { return 0; };
 ```
 
-*(Void-like methods return `Int` (`0`), matching `Drop::drop`, `Addr::free`, and `std::sync`. If empty tuples `()` are adopted later, these signatures can switch to `-> ()`.)*
+*(Void-like methods return `I64` (`0`), matching `Drop::drop`, `Addr::free`, and `std::sync`. If empty tuples `()` are adopted later, these signatures can switch to `-> ()`.)*
 
 #### `Context`
 
@@ -209,7 +209,7 @@ In Tersus today, a Rust-style `Pin<P>` library wrapper hits four structural gaps
 
 Meanwhile, Tersus has cleaner paths for borrows across `.await`:
 
-- **External borrows** (for example `async fn sum(xs: &List<Int>) -> Int`) point outside the future frame and are **not** self-referential. Moving the future struct never moves `xs`, so Tersus's existing reference-bearing structs and `from` provenance handle them soundly without `Pin`.
+- **External borrows** (for example `async fn sum(xs: &List<I64>) -> I64`) point outside the future frame and are **not** self-referential. Moving the future struct never moves `xs`, so Tersus's existing reference-bearing structs and `from` provenance handle them soundly without `Pin`.
 - **Internal self-borrows** (borrowing a local created inside an `async fn` across an `.await`) can be lowered later by placing only the self-borrowed local in a `Box<T>` (whose heap `Addr<T>` stays stable when the `Box` handle moves), keeping every future movable.
 - **Intrusive stack waiters** already have no `&local -> Addr<T>` conversion in Tersus (`POINTERS.md`); waiter nodes naturally live in a `Box` or slab (`Addr<Node>` + `Block<Node>`).
 
@@ -229,11 +229,11 @@ Owning `waker: Waker` inside `Context` makes `Context` completely reference-free
 
 *(Alternative: if `Context { waker: &Waker }` is preferred, `Future::poll` can take `cx: &Context` read-only instead of `&mut Context`, which also avoids the `MirMoves` `&mut` holder check.)*
 
-### 3. Handle-preserving `RawWakerVTable` and why not `Closure<fn() -> Int>`
+### 3. Handle-preserving `RawWakerVTable` and why not `Closure<fn() -> I64>`
 
-- **Why `RawWakerVTable` over `Closure<fn() -> Int>`**: boxed `Closure` in Tersus is neither `Clone` nor `Copy` and always heap-allocates (`LANGUAGE.md`, Boxed closures). A `Waker` must be clonable so futures can store it in timers, channels, and reactors, and a noop waker should not allocate.
-- **Why `cloneFn: fn(Addr<Byte>) -> Int` instead of `-> RawWaker`**: Tersus's `Clone` trait requires proving `affirm return = self;`. Real waker implementations (refcounted `Arc`-like task handles, task IDs, and noop wakers) keep the same `data` handle on clone and only bump a refcount or do nothing. Returning `Self { raw: self.raw }` after calling `cloneFn(self.raw.data)` proves `return = self` automatically without `assume` and avoids any type recursion between `RawWakerVTable` and `RawWaker`.
-- **Why `Addr<Byte>` instead of `Addr<Opaque>`**: `Opaque` is documented in `POINTERS.md` as design-only and is not yet a concrete type. `Addr<Byte>` is Tersus's implemented untyped address word; `Waker` can switch to `Addr<Opaque>` if `Opaque` is added later.
+- **Why `RawWakerVTable` over `Closure<fn() -> I64>`**: boxed `Closure` in Tersus is neither `Clone` nor `Copy` and always heap-allocates (`LANGUAGE.md`, Boxed closures). A `Waker` must be clonable so futures can store it in timers, channels, and reactors, and a noop waker should not allocate.
+- **Why `cloneFn: fn(Addr<U8>) -> I64` instead of `-> RawWaker`**: Tersus's `Clone` trait requires proving `affirm return = self;`. Real waker implementations (refcounted `Arc`-like task handles, task IDs, and noop wakers) keep the same `data` handle on clone and only bump a refcount or do nothing. Returning `Self { raw: self.raw }` after calling `cloneFn(self.raw.data)` proves `return = self` automatically without `assume` and avoids any type recursion between `RawWakerVTable` and `RawWaker`.
+- **Why `Addr<U8>` instead of `Addr<Opaque>`**: `Opaque` is documented in `POINTERS.md` as design-only and is not yet a concrete type. `Addr<U8>` is Tersus's implemented untyped address word; `Waker` can switch to `Addr<Opaque>` if `Opaque` is added later.
 - **Why `Waker { raw: r } = self;` in `wake`**: Tersus's dissolve statement consumes `self` into its fields without running `Waker::drop`, giving Rust's `ManuallyDrop` behavior natively so `wakeFn` is not followed by a duplicate `dropFn`.
 - **Indirect-call cycles**: Tersus refuses potential recursion cycles through `fn` pointers (`LANGUAGE.md`, Function values). Because waker vtable callbacks only enqueue a task ID or signal a ready flag and never call back into `Future::poll`, they form no cycle.
 
@@ -282,7 +282,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 
 1. **No `Pin` in `Future::poll` (`fn poll(self: &mut Self, cx: &mut Context) -> Poll<Self::Output>`)**: box only self-borrowed locals later if needed; revisit immovable types only if zero-allocation self-referential stack futures become a requirement.
 2. **`Waker::fromRaw` trust boundary**: ordinary function (runtime unsafe ops already surface in `tersus assumptions`); `Waker.raw` is private so callers go through `fromRaw`.
-3. **Void return convention**: keep `-> Int` (`0`) on `wake` / `wakeByRef` / vtable callbacks for consistency with `Drop::drop` and `std::sync`.
+3. **Void return convention**: keep `-> I64` (`0`) on `wake` / `wakeByRef` / vtable callbacks for consistency with `Drop::drop` and `std::sync`.
 4. **Post-completion polling**: total (`Done -> Poll::Pending`), since Tersus has no `panic!`.
 
 ---
@@ -307,7 +307,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 - Every `async fn foo<...>(params...) -> T` synthesizes a sealed nominal struct `foo$Future<...>` (private `state` field) and an `impl<...> Future for foo$Future<...>` with `type Output = T;`.
 - `foo` lowers to `fn foo<...>(params...) -> foo$Future<...>` (lazy: calling `foo` stores arguments in `Start` and runs no body code until first `poll`).
 - Cross-module interfaces export `foo$Future` as a sealed type (public name, private fields) plus `impl Future for foo$Future` (`type Output = T;`), avoiding any `impl Trait` prerequisite.
-- External borrowed parameters (`xs: &List<Int>`) automatically infer `-> foo$Future from xs` via Tersus's existing reference-holding structs and `from` provenance.
+- External borrowed parameters (`xs: &List<I64>`) automatically infer `-> foo$Future from xs` via Tersus's existing reference-holding structs and `from` provenance.
 
 ### 3. Pipeline placement: purely valid existing `tersus-mir 3`
 
