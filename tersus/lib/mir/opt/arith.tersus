@@ -1,9 +1,10 @@
 import data::codec::codec { Type };
+import data::defs::defs { DefEntry, defBaseModelAttr };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirBinOpTag };
 import data::meta::meta { hasMirAttr };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, StorageRole, declIndex, declStorageRoleOf, swapRefRoot
+    Operand, Constant, Rvalue, StorageRole, TypeDecl, declIndex, declStorageRoleOf, swapRefRoot
 };
 import mir::ownership::common {
     intAtDef, makeInts, makeBools, boolAt, localSpan
@@ -233,17 +234,64 @@ fn setSlotRange(env: BlockEnv, slot: Int, r: Range) -> BlockEnv [{ }] [{ }] {
     if slot < 0 || slot >= size(env.lo) || slot >= size(env.hi) { return env; };
     return BlockEnv { lo: safeSetInt(env.lo, slot, r.lo), hi: safeSetInt(env.hi, slot, r.hi) };
 };
+fn isGhostBlockFieldTy(t: &Type) -> Bool ~ {
+    if (*t) is Type::TBlock { return true; };
+    if (*t) is Type::TRef {
+        inner = Box::unbox(((*t) as Type::TRef).inner);
+        return inner is Type::TBlock;
+    };
+    return false;
+};
+fn isSliceStorageDecl(defs: &List<DefEntry>, d: &TypeDecl) -> Bool ~ {
+    if !((*d) is TypeDecl::DStruct) { return false; };
+    did = ((*d) as TypeDecl::DStruct).defId;
+    if did < 0 || !defBaseModelAttr(defs, did).eqStr("slice") { return false; };
+    fs = &((*d) as TypeDecl::DStruct).fields;
+    rtCount = 0;
+    ok = true;
+    for fi in 0..size(fs) {
+        f = &get(*fs, fi);
+        if !isGhostBlockFieldTy(&(*f).ty) {
+            if rtCount = 0 {
+                if !((*f).ty is Type::TAddr) { ok = false; };
+            } else if rtCount = 1 {
+                if !((*f).ty is Type::TInt) { ok = false; };
+            } else {
+                ok = false;
+            };
+            rtCount = rtCount + 1;
+        };
+    };
+    return ok && rtCount = 2;
+};
+fn isNonNegModelSlot(p: &Program, declName: &String, fieldName: &String) -> Bool ~ {
+    di = declIndex(p, declName);
+    if di < 0 || di >= size(&p.types) { return false; };
+    d = &get(p.types, di);
+    if !((*d) is TypeDecl::DStruct) { return false; };
+    isSeq = declStorageRoleOf(&p.defs, d) = StorageRole::Sequence;
+    isSlice = !isSeq && isSliceStorageDecl(&p.defs, d);
+    if !isSeq && !isSlice { return false; };
+    fs = &((*d) as TypeDecl::DStruct).fields;
+    rtIdx = 0;
+    for fi in 0..size(fs) {
+        f = &get(*fs, fi);
+        if !isGhostBlockFieldTy(&(*f).ty) {
+            if (*f).name = *fieldName {
+                if isSeq { return rtIdx = 1 || rtIdx = 2; };
+                return rtIdx = 1;
+            };
+            rtIdx = rtIdx + 1;
+        };
+    };
+    return false;
+};
 fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, rv: &Rvalue) -> Range ~ {
     if rv is Rvalue::Use { ru = rv as Rvalue::Use; return opRange(imap, lo, hi, &ru.o); };
     if rv is Rvalue::Copy { rc = rv as Rvalue::Copy; return opRange(imap, lo, hi, &rc.o); };
     if rv is Rvalue::ReadField {
         rf = rv as Rvalue::ReadField;
-        if rf.field.eqStr("len") || rf.field.eqStr("cap") {
-            di = declIndex(p, &rf.name);
-            if di >= 0 && di < size(&p.types) {
-                if declStorageRoleOf(&p.defs, &get(p.types, di)) = StorageRole::Sequence { return nonNegRange(); };
-            };
-        };
+        if isNonNegModelSlot(p, &rf.name, &rf.field) { return nonNegRange(); };
         return topRange();
     };
     if rv is Rvalue::BinaryOp {

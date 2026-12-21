@@ -5,7 +5,7 @@ import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnMeta };
 import data::defs::defs { DefEntry, DefKind, LangItem, defBaseDef, defBaseName, defCanonicalName, defFnIndexMap, defKindFromFnKind, defLangTraitImplMap, defNameByLangItem, defTypeIndexMap, registerMonoFnDef, registerMonoTypeDef };
 import mir::full::equality { sameAst };
-import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram, fullAtFrom, printFull, clearFunctionMetadata, normalizeFunctionAssoc, normalizeRecordAssoc };
+import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram, fullAtFrom, printFull, clearFunctionMetadata, normalizeFunctionAssocWithSys, normalizeRecordAssocWithSys };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoBind, monoStripLifetimesOnly, stripLifetimeFromName };
 import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiateWithDefs, monoBuildSkipTypeRegions, monoInstanceName, monoNamedTypes, monoNamedTypesInto, monoKeyCompare, monoLocalKindByName, monoLocalVarName, monoNextLocalId, monoResolveCallerHandle, monoStackPopGuard, monoRefLocalKind, normalizeRlocalTokens };
@@ -845,18 +845,19 @@ fn monoStripProgramLifetimes(p: FullProgram) -> MonoResult ~ {
 
 fn normalizeProgramAssoc(program: FullProgram) -> FullProgram ~ {
     if size(&program.assocTypes) = 0 { return program; };
+    sysAlloc = defNameByLangItem(&program.defs, LangItem::SystemAllocator);
     assoc = mem::replace(&mut program.assocTypes, []);
     entryMeta = clone(program.entry.meta);
     origEntry = mem::replace(&mut program.entry, FullFunction {
         defId: 0 - 1, header: [], meta: entryMeta, spec: [], env: [], locals: [], loops: [], blocks: []
     });
-    entry = normalizeFunctionAssoc(origEntry, &assoc);
+    entry = normalizeFunctionAssocWithSys(origEntry, &assoc, &sysAlloc);
     origFns = mem::replace(&mut program.functions, []);
     revFns = List::withCapacity(size(&origFns));
     while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
         (origFns2, f) = listPopValue(origFns);
         origFns = origFns2;
-        revFns.push(normalizeFunctionAssoc(f, &assoc));
+        revFns.push(normalizeFunctionAssocWithSys(f, &assoc, &sysAlloc));
     };
     fns = List::withCapacity(size(&revFns));
     while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
@@ -869,7 +870,7 @@ fn normalizeProgramAssoc(program: FullProgram) -> FullProgram ~ {
     while size(&origTys) > 0 [{ affirm size(origTys) >= 0; }] shrinks size(origTys) {
         (origTys2, t) = listPopValue(origTys);
         origTys = origTys2;
-        revTys.push(normalizeRecordAssoc(t, &assoc));
+        revTys.push(normalizeRecordAssocWithSys(t, &assoc, &sysAlloc));
     };
     tys = List::withCapacity(size(&revTys));
     while size(&revTys) > 0 [{ affirm size(revTys) >= 0; }] shrinks size(revTys) {
@@ -962,25 +963,41 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
     normDefs = clone(program.defs);
     normTypeDefIdx = defTypeIndexMap(&normDefs);
     erasedTypes = [];
+    rawNormTypes = [];
     seenET = HashSet::new();
     let noLocs: List<FullRecord> = [];
-    for td in &rawErasedTypes {
-        nt0 = normalizeRlocalTokens(&noLocs, &td.tokens);
+    for ti in 0..size(&rawErasedTypes) {
+        td = &get(rawErasedTypes, ti);
+        nt0 = normalizeRlocalTokens(&noLocs, &(*td).tokens);
         nt1 = monoStripImplicitRegionTokens(&nt0);
         etName = full::tokens::textAt(&nt1, 1);
-        if size(etName.bytes) = 0 { etName = clone(td.name); };
-        reg = monoRegisterNormalizedTypeDef(&mut normDefs, &mut normTypeDefIdx, &etName, td.defId, &td.name);
+        if size(etName.bytes) = 0 { etName = clone((*td).name); };
+        reg = monoRegisterNormalizedTypeDef(&mut normDefs, &mut normTypeDefIdx, &etName, (*td).defId, &(*td).name);
         if !reg.ok {
             return MonoResult { ok: false, error: reg.error, program: program };
         };
         if !HashSet::contains(&seenET, &etName) {
             seenET.insert(clone(etName));
+            if ti < size(&program.types) {
+                rtd = &get(program.types, ti);
+                rnt0 = normalizeRlocalTokens(&noLocs, &(*rtd).tokens);
+                rnt1 = monoStripImplicitRegionTokens(&rnt0);
+                rawNormTypes.push(FullRecord { name: clone(etName), defId: reg.defId, tokens: rnt1 });
+            };
             erasedTypes.push(FullRecord { name: etName, defId: reg.defId, tokens: nt1 });
         };
     };
+    normOwnedElems = [];
+    for oe in &program.ownedElems {
+        ont0 = normalizeRlocalTokens(&noLocs, &oe.tokens);
+        ont1 = monoStripImplicitRegionTokens(&ont0);
+        oeName = full::tokens::textAt(&ont1, 1);
+        if size(&oeName.bytes) = 0 { oeName = clone(oe.name); };
+        normOwnedElems.push(FullRecord { name: oeName, defId: oe.defId, tokens: ont1 });
+    };
     program.defs = normDefs;
     skipTypeRegs = monoBuildSkipTypeRegions(&program.defs, &genericsOnly, &genericIdx);
-    dropCtx = monoBuildDropCtx(&program.defs, &erasedGenerics, &erasedTypes, &program.ownership, &genericsOnly, &genericIdx, &skipTypeRegs, &program.trailer);
+    dropCtx = monoBuildDropCtx(&program.defs, &erasedGenerics, &erasedTypes, &program.generics, &rawNormTypes, &normOwnedElems, &program.ownership, &genericsOnly, &genericIdx, &skipTypeRegs, &program.trailer);
     monoErr = String::new();
     main = monoRedirectWith(&program.defs, clone(program.entry), &genericsOnly, &genericIdx, &skipTypeRegs);
     if size(monoErr.bytes) = 0 && size(main.error.bytes) > 0 { monoErr = clone(main.error); };
@@ -1071,11 +1088,12 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
     };
     finalFns = monoFinalFunctions(plain, &monoItems);
     if size(&rewritten.assocTypes) > 0 {
+        sysAllocM = defNameByLangItem(&rewritten.defs, LangItem::SystemAllocator);
         revFinalFns = List::withCapacity(size(&finalFns));
         while size(&finalFns) > 0 [{ affirm size(finalFns) >= 0; }] shrinks size(finalFns) {
             (finalFns2, fN) = listPopValue(finalFns);
             finalFns = finalFns2;
-            revFinalFns.push(normalizeFunctionAssoc(fN, &rewritten.assocTypes));
+            revFinalFns.push(normalizeFunctionAssocWithSys(fN, &rewritten.assocTypes, &sysAllocM));
         };
         normFinalFns = List::withCapacity(size(&revFinalFns));
         while size(&revFinalFns) > 0 [{ affirm size(revFinalFns) >= 0; }] shrinks size(revFinalFns) {
@@ -1088,7 +1106,7 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
         origEntryM = mem::replace(&mut rewritten.entry, FullFunction {
             defId: 0 - 1, header: [], meta: entryMetaM, spec: [], env: [], locals: [], loops: [], blocks: []
         });
-        normEntryM = normalizeFunctionAssoc(origEntryM, &rewritten.assocTypes);
+        normEntryM = normalizeFunctionAssocWithSys(origEntryM, &rewritten.assocTypes, &sysAllocM);
         rewritten.entry = normEntryM;
     };
     finalAcc = monoNamedEmpty();
@@ -1130,8 +1148,9 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
     finalCompleted = monoCompleteWithDefs(finalAcc, &erasedGenerics, &genericMap, &erasedTypes, defs);
     finalTypes = monoFilterTypes(&finalCompleted.types, &origNamedMap);
     if size(&rewritten.assocTypes) > 0 {
+        sysAllocFinal = defNameByLangItem(&finalCompleted.defs, LangItem::SystemAllocator);
         let normFinalTypes: List<FullRecord> = [];
-        for t in &finalTypes { normFinalTypes.push(normalizeRecordAssoc(clone(t), &rewritten.assocTypes)); };
+        for t in &finalTypes { normFinalTypes.push(normalizeRecordAssocWithSys(clone(t), &rewritten.assocTypes, &sysAllocFinal)); };
         finalTypes = normFinalTypes;
     };
     finalOwnership = monoEnsureRegionOwnership(&finalCompleted.defs, clone(rewritten.ownership), &finalTypes, &finalFns);

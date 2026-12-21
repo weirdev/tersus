@@ -1,10 +1,11 @@
 import std::set::set { HashSet };
 import data::codec::codec { Token, Parsed, catStrings, catStrS, catSStr };
+import std::core::types { Option };
 import data::ast::ast { AstNode };
 import data::meta::meta { FnMeta };
 import data::defs::defs { DefEntry };
 import mir::full::read { parseFull, parseFullFrom };
-import mir::full::tokens { appendTokens, argEnd, integerAt, numberAt, quotedAt, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, genericParamsEnd, integerAt, intToken, name, numberAt, quotedAt, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::full::write { emitProgram, clearMetadata };
 fn fullAt(lines: &List<List<Token>>) -> Parsed<FullProgram> ~ { return parseFull(lines, true); };
 fn fullAtFrom(lines: &List<List<Token>>, start: Int) -> Parsed<FullProgram> ~ { return parseFullFrom(lines, start, true); };
@@ -35,6 +36,7 @@ struct FullProgram {
     pub types: List<FullRecord>, pub generics: List<FullRecord>, pub invariants: List<FullRecord>,
     pub bounded: List<FullRecord>, pub boundedFacts: List<FullRecord>, pub instances: List<FullRecord>,
     pub ghostTypes: List<FullRecord>, pub ghostFns: List<FullRecord>, pub assocTypes: List<FullRecord>,
+    pub ownedElems: List<FullRecord>,
     pub ownership: List<FullRecord>, pub checked: Bool,
     pub functions: List<FullFunction>, pub entry: FullFunction,
     pub trailer: List<List<Token>>, pub arena: List<AstNode>, pub shared: List<List<Token>>
@@ -371,8 +373,6 @@ fn renderTokTypeForSpec(ts: &List<Token>, lo: Int, hi: Int) -> String ~ {
     };
     if tag.same("addr") && lo + 1 < hi { return catSStr(catStrS("Addr<", renderTokTypeForSpec(ts, lo + 1, hi)), ">"); };
     if tag.same("uninit") && lo + 1 < hi { return catSStr(catStrS("Uninit<", renderTokTypeForSpec(ts, lo + 1, hi)), ">"); };
-    if tag.same("list") && lo + 1 < hi { return catSStr(catStrS("List<", renderTokTypeForSpec(ts, lo + 1, hi)), ">"); };
-    if tag.same("box") && lo + 1 < hi { return catSStr(catStrS("Box<", renderTokTypeForSpec(ts, lo + 1, hi)), ">"); };
     if tag.same("block") && lo + 1 < hi { return catSStr(catStrS("Block<", renderTokTypeForSpec(ts, lo + 1, hi)), ">"); };
     if tag.same("fn") && lo + 1 < hi {
         arity = numberAt(ts, lo + 1);
@@ -639,9 +639,7 @@ fn assocMatchSpecNamed<'a, 'b>(pHead: Str<'a>, inner: Str<'b>, subSpans: &List<I
     if nPat = 1 && size(body) > 1 {
         if (pHead.same("Addr") && wordIs(body, 0, "addr"))
             || (pHead.same("Uninit") && wordIs(body, 0, "uninit"))
-            || (pHead.same("Block") && wordIs(body, 0, "block"))
-            || ((pHead.same("List") || pHead.same("std$core$types$List")) && wordIs(body, 0, "list"))
-            || ((pHead.same("Box") || pHead.same("std$core$types$Box")) && wordIs(body, 0, "box")) {
+            || (pHead.same("Block") && wordIs(body, 0, "block")) {
             subToks = sliceTokens(body, 1, size(body));
             s0 = subSpecSpan(inner, subSpans, 0);
             return assocMatchSpecType(s0, &subToks, bs, false, false, false);
@@ -869,7 +867,7 @@ fn assocMatchTraitSpec<'a>(rTr: Str<'a>, trName: &String, wantSpec: &String, n1:
     return AssocMatch { ok: true, binds: bs };
 };
 
-fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int) -> List<Token> ~ {
+fn normalizeProjTypeWithSys(ty: &List<Token>, assocTypes: &List<FullRecord>, sysAlloc: &String, fuel: Int) -> List<Token> ~ {
     if size(assocTypes) = 0 || fuel <= 0 || size(ty) = 0 { return clone(ty); };
     hasP = false;
     for i in 0..size(ty) { if !quotedAt(ty, i) && (wordIs(ty, i, "proj") || wordIs(ty, i, "sassoc")) { hasP = true; }; };
@@ -883,7 +881,7 @@ fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int)
             else {
                 se = typeEnd(ty, i + 1);
                 rawSelf = sliceTokens(ty, i + 1, se);
-                selfToks = normalizeProjType(&rawSelf, assocTypes, fuel - 1);
+                selfToks = normalizeProjTypeWithSys(&rawSelf, assocTypes, sysAlloc, fuel - 1);
                 trName = textAt(ty, se);
                 n1 = numberAt(ty, se + 2);
                 at = se + 3;
@@ -893,7 +891,7 @@ fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int)
                         ae = argEnd(ty, at);
                         if ae > at {
                             rawArg = sliceTokens(ty, at, ae);
-                            normArg = normalizeProjType(&rawArg, assocTypes, fuel - 1);
+                            normArg = normalizeProjTypeWithSys(&rawArg, assocTypes, sysAlloc, fuel - 1);
                             sArgsToks = appendTokens(sArgsToks, &normArg);
                             at = ae;
                         };
@@ -949,7 +947,7 @@ fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int)
             else {
                 se = typeEnd(ty, i + 1);
                 rawSelf = sliceTokens(ty, i + 1, se);
-                selfToks = normalizeProjType(&rawSelf, assocTypes, fuel - 1);
+                selfToks = normalizeProjTypeWithSys(&rawSelf, assocTypes, sysAlloc, fuel - 1);
                 trName = textAt(ty, se);
                 n1 = numberAt(ty, se + 2);
                 at = se + 3;
@@ -959,7 +957,7 @@ fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int)
                         ae = argEnd(ty, at);
                         if ae > at {
                             rawArg = sliceTokens(ty, at, ae);
-                            normArg = normalizeProjType(&rawArg, assocTypes, fuel - 1);
+                            normArg = normalizeProjTypeWithSys(&rawArg, assocTypes, sysAlloc, fuel - 1);
                             tArgsToks = appendTokens(tArgsToks, &normArg);
                             at = ae;
                         };
@@ -974,7 +972,7 @@ fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int)
                         ae2 = argEnd(ty, at2);
                         if ae2 > at2 {
                             rawArg2 = sliceTokens(ty, at2, ae2);
-                            normArg2 = normalizeProjType(&rawArg2, assocTypes, fuel - 1);
+                            normArg2 = normalizeProjTypeWithSys(&rawArg2, assocTypes, sysAlloc, fuel - 1);
                             aArgsToks = appendTokens(aArgsToks, &normArg2);
                             at2 = ae2;
                         };
@@ -1019,7 +1017,7 @@ fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int)
                                                                 gval = sliceTokens(&aArgsToks, ap2 + 1, ae2);
                                                                 if size(&gname.bytes) > 0 && get(&gname.bytes, 0) = toByte(64) && wordIs(&gval, 0, "named") {
                                                                     gnm = textStrAt(&gval, 1);
-                                                                    if gnm.same("System") || gnm.same("std$core$ownership$System") {
+                                                                    if size(&sysAlloc.bytes) > 0 && gnm.sameString(sysAlloc) {
                                                                         gval = [word(String::fromStr("rsys"))];
                                                                     };
                                                                 };
@@ -1034,13 +1032,13 @@ fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int)
                                                         if gOk {
                                                             rhs = sliceTokens(&(*rec).tokens, rse + 1 + ng, size(&(*rec).tokens));
                                                             subRhs = assocSubstTokens(&rhs, &gBinds);
-                                                            resolved = normalizeProjType(&subRhs, assocTypes, fuel - 1);
+                                                            resolved = normalizeProjTypeWithSys(&subRhs, assocTypes, sysAlloc, fuel - 1);
                                                         };
                                                     };
                                                 } else if n2 = 0 {
                                                     rhs = sliceTokens(&(*rec).tokens, rse, size(&(*rec).tokens));
                                                     subRhs = assocSubstTokens(&rhs, &m.binds);
-                                                    resolved = normalizeProjType(&subRhs, assocTypes, fuel - 1);
+                                                    resolved = normalizeProjTypeWithSys(&subRhs, assocTypes, sysAlloc, fuel - 1);
                                                 };
                                             };
                                         };
@@ -1073,22 +1071,104 @@ fn normalizeProjType(ty: &List<Token>, assocTypes: &List<FullRecord>, fuel: Int)
     };
     return out;
 };
-fn normalizeFunctionAssoc(f: FullFunction, assocTypes: &List<FullRecord>) -> FullFunction ~ {
+fn blockFieldElemAt(ts: &List<Token>, at: Int, end: Int) -> Option<List<Token>> ~ {
+    if wordIs(ts, at, "block") && at + 1 < end && end <= size(ts) {
+        return Option::Some { value: sliceTokens(ts, at + 1, end) };
+    };
+    if wordIs(ts, at, "blockr") && at + 2 < end && end <= size(ts) {
+        ee = typeEnd(ts, at + 1);
+        if ee > at + 1 && ee < end {
+            return Option::Some { value: sliceTokens(ts, at + 1, ee) };
+        };
+    };
+    return Option::None;
+};
+fn structOwnedElemsOf(ts: &List<Token>, fCountAt: Int) -> List<List<Token>> ~ {
+    let elems: List<List<Token>> = [];
+    fCount = numberAt(ts, fCountAt);
+    if fCount <= 0 { return elems; };
+    p = fCountAt + 1;
+    for fi in 0..fCount {
+        if p + 1 < size(ts) {
+            tyEnd = typeEnd(ts, p + 1);
+            if tyEnd > p + 1 && tyEnd <= size(ts) {
+                be = blockFieldElemAt(ts, p + 1, tyEnd);
+                if be is Option::Some { elems.push((be as Option::Some).value); };
+                p = tyEnd;
+            } else {
+                return elems;
+            };
+        };
+    };
+    return elems;
+};
+fn extractOwnedElemRecords(types: &List<FullRecord>, generics: &List<FullRecord>, existing: &List<FullRecord>) -> List<FullRecord> ~ {
+    out = clone(existing);
+    let seen: HashSet<String> = HashSet::new();
+    for er in &out {
+        if wordIs(&er.tokens, 0, "genericownedelem") {
+            seen.insert("g:".concatString(&er.name));
+        } else {
+            seen.insert("c:".concatString(&er.name));
+        };
+    };
+    for r in types {
+        if wordIs(&r.tokens, 0, "struct") {
+            key = "c:".concatString(&r.name);
+            if !HashSet::contains(&seen, &key) {
+                elems = structOwnedElemsOf(&r.tokens, 2);
+                if size(&elems) > 0 {
+                    seen.insert(key);
+                    toks = [word(String::fromStr("ownedelem")), name(clone(r.name)), intToken(size(&elems))];
+                    for e in &elems { toks = appendTokens(toks, e); };
+                    out.push(FullRecord { name: clone(r.name), defId: r.defId, tokens: toks });
+                };
+            };
+        };
+    };
+    for g in generics {
+        if wordIs(&g.tokens, 0, "generic") || wordIs(&g.tokens, 0, "genericstruct") {
+            key = "g:".concatString(&g.name);
+            if !HashSet::contains(&seen, &key) {
+                fp = genericParamsEnd(&g.tokens, 2);
+                if fp > 2 && fp < size(&g.tokens) {
+                    elems = structOwnedElemsOf(&g.tokens, fp);
+                    if size(&elems) > 0 {
+                        seen.insert(key);
+                        toks = [word(String::fromStr("genericownedelem"))];
+                        hdr = sliceTokens(&g.tokens, 1, fp);
+                        toks = appendTokens(toks, &hdr);
+                        toks.push(intToken(size(&elems)));
+                        for e in &elems { toks = appendTokens(toks, e); };
+                        out.push(FullRecord { name: clone(g.name), defId: g.defId, tokens: toks });
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+fn normalizeFunctionAssocWithSys(f: FullFunction, assocTypes: &List<FullRecord>, sysAlloc: &String) -> FullFunction ~ {
     if size(assocTypes) = 0 { return f; };
-    newHeader = normalizeProjType(&f.header, assocTypes, 64);
+    newHeader = normalizeProjTypeWithSys(&f.header, assocTypes, sysAlloc, 64);
     let newLocals: List<FullRecord> = [];
     for d in &f.locals {
-        newLocals.push(FullRecord { tokens: normalizeProjType(&d.tokens, assocTypes, 64), ..clone(d) });
+        newLocals.push(FullRecord { name: clone(d.name), defId: d.defId, tokens: normalizeProjTypeWithSys(&d.tokens, assocTypes, sysAlloc, 64) });
     };
     let newBlocks: List<FullBlock> = [];
     for b in &f.blocks {
         let newLines: List<List<Token>> = [];
-        for ln in &b.lines { newLines.push(normalizeProjType(ln, assocTypes, 64)); };
+        for ln in &b.lines { newLines.push(normalizeProjTypeWithSys(ln, assocTypes, sysAlloc, 64)); };
         newBlocks.push(FullBlock { id: b.id, lines: newLines });
     };
-    return FullFunction { header: newHeader, locals: newLocals, blocks: newBlocks, ..f };
+    f.header = newHeader;
+    f.locals = newLocals;
+    f.blocks = newBlocks;
+    return f;
 };
-fn normalizeRecordAssoc(r: FullRecord, assocTypes: &List<FullRecord>) -> FullRecord ~ {
+fn normalizeRecordAssocWithSys(r: FullRecord, assocTypes: &List<FullRecord>, sysAlloc: &String) -> FullRecord ~ {
     if size(assocTypes) = 0 { return r; };
-    return FullRecord { tokens: normalizeProjType(&r.tokens, assocTypes, 64), ..r };
+    newToks = normalizeProjTypeWithSys(&r.tokens, assocTypes, sysAlloc, 64);
+    r.tokens = newToks;
+    return r;
 };
