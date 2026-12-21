@@ -1,0 +1,124 @@
+import std::cell { RefCell };
+import mir::full::full { printFull };
+import compiler::bootstrap { Toolchain, buildAndRunIr, materializeExecutable };
+import compiler::capture { CaptureOpts, captureFileEntrySync, captureStdinSync };
+import compiler::cliargs { CliArgs };
+import compiler::clioutput { eprintLine, eprintStr, renderAssumptions, renderFunctionSig };
+import compiler::compiler {
+    ValInfo, checkPostValidateErase, elaborateAndLinkCachedWithClose, emptyWorkerCache,
+    ensureStdCache, lowerAndEmitFused, lowerToOwnedMir1, selectCatalogFromCells, validateLinkedProgram
+};
+import compiler::os { Worker, absPath, startWorker };
+
+fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
+    code = 0;
+    for b in &codeStr.bytes {
+        c = toInt(b);
+        if c >= 48 && c <= 57 { code = code * 10 + (c - 48); };
+    };
+    return code;
+};
+
+fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
+    e0 = e0In;
+    sc = RefCell::new(ensureStdCache(tc, &tc.e0Path, &f0, &e0, false));
+    ws = RefCell::new(emptyWorkerCache());
+    catStr = selectCatalogFromCells(&sc, &ws, cli.noPrelude, &cli.target);
+    usedCat = size(&catStr.bytes) > 0;
+    opts = CaptureOpts {
+        noPrelude: cli.noPrelude,
+        stdRoot: stdRoot,
+        pkgRoots: clone((*cli).pkgRoots),
+        catalog: catStr
+    };
+
+    cap = if cli.target.eqStr("-") { captureStdinSync(&opts) } else { captureFileEntrySync(&opts, &cli.target) };
+    if !cap.ok {
+        d = eprintLine(&cap.error);
+        return 1;
+    };
+
+    linked = elaborateAndLinkCachedWithClose(&f0, &e0, cap.request, cap.hasStd, &sc, &ws, usedCat, true);
+    if !linked.ok {
+        d = eprintLine(&linked.error);
+        return 1;
+    };
+
+    if cli.cmd.eqStr("sig") {
+        q = if size(&cli.extraArgs) > 0 { clone(get(&cli.extraArgs, 0)) } else { String::new() };
+        sigOut = renderFunctionSig(&linked.linkedProg, &q);
+        if !sigOut.ok { d = eprintLine(&sigOut.error); return 1; };
+        sigOut.value.print();
+        return 0;
+    };
+
+    if cli.cmd.eqStr("assumptions") {
+        text = renderAssumptions(&linked.linkedProg);
+        text.print();
+        return 0;
+    };
+
+    proved = validateLinkedProgram(&e0, &val.path, &val.hash16, &tc.cacheDir, &linked, false);
+    if !proved.ok {
+        d = eprintLine(&proved.error);
+        return 1;
+    };
+    dcE0Pre = e0.close();
+    e0 = startWorker(&tc.e0Path, false);
+    if !e0.ok {
+        d = eprintStr("could not restart emitter worker");
+        return 1;
+    };
+
+    if cli.cmd.eqStr("check") {
+        erChk = checkPostValidateErase(&e0, linked.linkedProg);
+        if !erChk.ok { d = eprintLine(&erChk.error); return 1; };
+        "OK\n".print();
+        return 0;
+    };
+
+    if cli.cmd.eqStr("mir") {
+        if cli.mirGhostData {
+            if size(&linked.linkedMir.bytes) > 0 { linked.linkedMir.print(); } else { dPf = printFull(&linked.linkedProg); };
+            return 0;
+        };
+        owned = lowerToOwnedMir1(&e0, linked.linkedProg, false);
+        if !owned.ok { d = eprintLine(&owned.error); return 1; };
+        owned.value.print();
+        return 0;
+    };
+
+    if cli.cmd.eqStr("owned") {
+        owned = lowerToOwnedMir1(&e0, linked.linkedProg, false);
+        if !owned.ok { d = eprintLine(&owned.error); return 1; };
+        owned.value.print();
+        return 0;
+    };
+
+    ir = lowerAndEmitFused(&e0, linked.linkedProg, false);
+    dc2 = e0.close();
+    if !ir.ok {
+        d = eprintLine(&ir.error);
+        return 1;
+    };
+
+    if cli.cmd.eqStr("llvm") {
+        ir.ir.print();
+        return 0;
+    };
+
+    if cli.cmd.eqStr("build") {
+        outAbs = absPath(&cli.output);
+        built = materializeExecutable(tc, ir.ir, outAbs, ir.hosted, cli.checked, String::fromStr("-O2"));
+        if !built.ok { d = eprintLine(&built.error); return 1; };
+        return 0;
+    };
+
+    if cli.cmd.eqStr("run") {
+        ran = buildAndRunIr(tc, ir.ir, clone((*cli).extraArgs), ir.hosted, cli.checked);
+        if !ran.ok { d = eprintLine(&ran.error); return 1; };
+        return parseExitCodeDigits(&ran.value);
+    };
+
+    return 2;
+};
