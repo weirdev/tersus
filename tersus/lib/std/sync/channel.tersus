@@ -1,10 +1,14 @@
 // Synchronized bounded MPMC channels and linear oneshot channels.
-// MpmcChannel<T> uses generic refcounted atomic_invariant RingSlot<T> for zero-assumption
-// multi-thread ownership handoff of arbitrary non-Copy T (including ClosureOnce and List<Byte>).
-import std::core::types { List, Option, whole };
+// MpmcChannel<T> owns its contiguous Option<T> ring buffer and 9-word control block inside a
+// single refcounted `atomic_invariant shared MpmcRing<T>` so `share()` and DefaultIoPool attach
+// are O(1) with zero allocations and zero assumptions for arbitrary non-Copy T.
+// Oneshot<T> + linear OneshotTx<T> share an `atomic_invariant shared OneshotSlot<T>` and
+// `Arc<AtomicU32>` futex state word so `OneshotTx::send(self, value)` works independently across threads.
+import std::core::types { Option, whole };
 import std::core::ownership { Clone, Copy, Drop };
+import std::arc { Arc };
 import std::atomic::atomic { AtomicU32, Ordering, fence, load64Ord, store64Ord, rmw64Add, rmw64Sub };
-import std::sys::linux { errTimedOut, pageAlloc, pageFree };
+import std::sys::linux { errTimedOut };
 import std::sync::park { WaitBackend, defaultBackend, waitWordWith, waitWordTimeoutWith, wakeOneWith, wakeAllWith };
 import std::sync::locks { MutexToken, mutexLockAddr, unlockMutex };
 
@@ -32,157 +36,28 @@ enum TrySendResult<T> {
     Closed { value: T },
 };
 
-enum ChannelSlot<T> {
-    Empty,
-    Item { value: T },
-};
-
-// ---- Oneshot<T> (single-use channel with linear sender token) ----
-// State: 0 = EMPTY, 1 = READY, 2 = CLOSED, 3 = WAITING
-
-linear struct OneshotTx<T> {
-    stateAddr: Int,
-    backend: WaitBackend,
-};
-
-struct Oneshot<T> {
-    state: AtomicU32,
-    slot: ChannelSlot<T>,
-    backend: WaitBackend,
-};
-
-enum OneshotTryRecv<T> {
-    Value { value: T },
-    Empty { channel: Oneshot<T> },
-    Closed,
-};
-
-impl<T> Oneshot<T> {
-    fn withBackend(backend: WaitBackend) -> (Self, OneshotTx<T>) [{ }] [{ }] {
-        st = AtomicU32::new(0);
-        addr = st.rawAddr();
-        ch = Self { state: st, slot: ChannelSlot::Empty, backend: backend };
-        tx = OneshotTx<T> { stateAddr: addr, backend: backend };
-        return (ch, tx);
-    };
-
-    fn new() -> (Self, OneshotTx<T>) [{ }] [{ }] {
-        return Self::withBackend(defaultBackend());
-    };
-
-    fn isReady(self: &Self) -> Bool [{ }] [{ }] {
-        return self.state.load(Ordering::Acquire) = 1;
-    };
-
-    fn isClosed(self: &Self) -> Bool [{ }] [{ }] {
-        return self.state.load(Ordering::Acquire) = 2;
-    };
-
-    fn tryRecv(self: Self) -> OneshotTryRecv<T> [{ }] [{ }] {
-        s = self.state.load(Ordering::Acquire);
-        if s = 1 {
-            Oneshot { state: st, slot: prev, backend: bk } = self;
-            d = st.store(2, Ordering::Release);
-            match prev {
-                ChannelSlot::Item { value: v } => { return OneshotTryRecv::Value { value: v }; },
-                ChannelSlot::Empty => { return OneshotTryRecv::Closed; },
-            };
-        };
-        if s = 2 {
-            return OneshotTryRecv::Closed;
-        };
-        return OneshotTryRecv::Empty { channel: self };
-    };
-
-    fn recv(self: Self) -> RecvResult<T> [{ }] [{ }] ~ {
-        s = self.state.load(Ordering::Acquire);
-        while s = 0 || s = 3 [{ }] ~ {
-            if s = 0 {
-                m = self.state.compareExchange(0, 3, Ordering::Relaxed, Ordering::Acquire);
-                s = if m.ok { 3 } else { m.value };
-            };
-            if s = 3 {
-                d = waitWordWith(self.backend, self.state.rawAddr(), 3);
-                s = self.state.load(Ordering::Acquire);
-            };
-        };
-        if s = 1 {
-            Oneshot { state: st, slot: prev, backend: bk } = self;
-            d = st.store(2, Ordering::Release);
-            match prev {
-                ChannelSlot::Item { value: v } => { return RecvResult::Value { value: v }; },
-                ChannelSlot::Empty => { return RecvResult::Closed; },
-            };
-        };
-        return RecvResult::Closed;
-    };
-
-    fn recvTimeout(self: Self, timeoutNs: Int) -> OneshotTryRecv<T> [{ affirm timeoutNs >= 0; }] [{ }] {
-        s = self.state.load(Ordering::Acquire);
-        if s = 0 {
-            m = self.state.compareExchange(0, 3, Ordering::Relaxed, Ordering::Acquire);
-            s = if m.ok { 3 } else { m.value };
-        };
-        if s = 3 {
-            r = waitWordTimeoutWith(self.backend, self.state.rawAddr(), 3, timeoutNs);
-            s = self.state.load(Ordering::Acquire);
-            if r = errTimedOut() && (s = 0 || s = 3) {
-                return OneshotTryRecv::Empty { channel: self };
-            };
-        };
-        if s = 1 {
-            Oneshot { state: st, slot: prev, backend: bk } = self;
-            d = st.store(2, Ordering::Release);
-            match prev {
-                ChannelSlot::Item { value: v } => { return OneshotTryRecv::Value { value: v }; },
-                ChannelSlot::Empty => { return OneshotTryRecv::Closed; },
-            };
-        };
-        if s = 2 {
-            return OneshotTryRecv::Closed;
-        };
-        return OneshotTryRecv::Empty { channel: self };
-    };
-};
-
-impl<T> OneshotTx<T> {
-    fn send(self: Self, ch: Oneshot<T>, value: T) -> (Oneshot<T>, SendResult<T>) [{ }] [{ }] {
-        OneshotTx { stateAddr: addr, backend: bk } = self;
-        Oneshot { state: st, slot: oldSlot, backend: chBk } = ch;
-        cur = intrinsic::atomicLoad32(addr, 1);
-        if cur = 2 {
-            return (Oneshot { state: st, slot: oldSlot, backend: chBk }, SendResult::Closed { value: value });
-        };
-        outCh = Oneshot { state: st, slot: ChannelSlot::Item { value: value }, backend: chBk };
-        prev = intrinsic::atomicRmw32(addr, 0, 1, 2);
-        if prev = 3 {
-            d = wakeAllWith(bk, addr);
-        };
-        return (outCh, SendResult::Sent);
-    };
-
-    fn close(self: Self) -> Int [{ }] [{ }] {
-        OneshotTx { stateAddr: addr, backend: bk } = self;
-        prev = intrinsic::atomicRmw32(addr, 0, 2, 2);
-        if prev = 3 {
-            return wakeAllWith(bk, addr);
-        };
-        return 0;
-    };
-};
-
-// ---- Shared multi-thread MPMC RingSlot<T> & MpmcChannel<T> ----
+// ---- Oneshot<T> (single-use cross-thread channel with linear sender token) ----
 //
-// Each ring slot owns its 1-element Block<T> inside a generic refcounted atomic_invariant:
-//   state 0 = Empty  (invariant holds unfilled 1-slot Block<T> at p)
-//   state 1 = Busy   (invariant holds Block::empty() while caller writes/takes/frees p)
-//   state 2 = Filled (invariant holds filled 1-slot Block<T> at p)
+// `state` (`Arc<AtomicU32>` futex): 0 = EMPTY, 1 = READY, 2 = CLOSED, 3 = WAITING.
+// `OneshotSlot<T>` (`atomic_invariant shared`):
+//   state 0 = Empty          (invariant holds unfilled 1-slot Block<T> at p)
+//   state 1 = Writing/Freed  (invariant holds Block::empty())
+//   state 2 = Ready          (invariant holds filled 1-slot Block<T> at p)
+//
+// Protocol ownership of `slot`:
+//   - Receiver only touches `slot` after observing `state = 1` (Acquire) — either in recv/tryRecv
+//     or in `Oneshot::drop` when `state.swap(2, AcqRel)` returns `1`.
+//   - `OneshotTx::send` writes `value` (`slot: 0 -> 1 -> 2`), then tries `state: 0 -> 1` or
+//     `3 -> 1` (Release). If receiver already closed (`state = 2`), sender reclaims `value`
+//     from `slot` (`2 -> 1`), frees `p`, and returns `SendResult::Closed { value }`.
+//   - `OneshotTx::close` never sets `state = 1`, so it solely frees the empty `slot` (`0 -> 1`)
+//     and swaps `state -> 2` (waking any waiter).
 
-ghost linear struct RingSlotBlk<T> {
+ghost linear struct OneshotSlotBlk<T> {
     pub blk: Block<T>,
 };
 
-atomic_invariant shared RingSlot<T>(state: Int, p: Addr<T>, ghost slot: RingSlotBlk<T>) {
+atomic_invariant shared OneshotSlot<T>(state: Int, p: Addr<T>, ghost slot: OneshotSlotBlk<T>) {
     invariant [{
         affirm state >= 0; affirm state <= 2;
         affirm whole(slot.blk);
@@ -201,105 +76,244 @@ atomic_invariant shared RingSlot<T>(state: Int, p: Addr<T>, ghost slot: RingSlot
     step [{ affirm new >= 0; affirm new <= 2; }];
 };
 
-fn ringSlotNew<T>() -> RingSlot<T> [{ }] [{ }] {
+fn oneshotSlotNew<T>() -> OneshotSlot<T> [{ }] [{ }] {
     (p, ghost b) = Addr::alloc(1);
-    ghost st = RingSlotState<T> { state: 0, p: p, slot: RingSlotBlk<T> { blk: b } };
-    return RingSlot::new(0, p, st);
+    ghost st = OneshotSlotState<T> { state: 0, p: p, slot: OneshotSlotBlk<T> { blk: b } };
+    return OneshotSlot::new(0, p, st);
 };
 
-fn ringSlotPublishFilled<T>(rs: &RingSlot<T>, ghost blk: Block<T>) -> Int
-    [{ affirm base(blk) = rs.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 1; affirm filled(blk, 0) = true; }]
+fn oneshotSlotPublishReady<T>(sl: &OneshotSlot<T>, ghost blk: Block<T>) -> Int
+    [{ affirm base(blk) = sl.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 1; affirm filled(blk, 0) = true; }]
     [{ }]
 {
-    ghost dep = RingSlotState<T> { state: 2, p: rs.p, slot: RingSlotBlk<T> { blk: blk } };
-    (ok, cur, ghost prev) = atomic(rs) { rs.cas(1, 2, dep) };
-    RingSlotState { state: ps, p: pp, slot: got } = prev;
-    RingSlotBlk { blk: b2 } = got;
+    ghost dep = OneshotSlotState<T> { state: 2, p: sl.p, slot: OneshotSlotBlk<T> { blk: blk } };
+    (ok, cur, ghost prev) = atomic(sl) { sl.cas(1, 2, dep) };
+    OneshotSlotState { state: ps, p: pp, slot: got } = prev;
+    OneshotSlotBlk { blk: b2 } = got;
     if ok {
-        d0 = Block::discardEmpty(b2);
+        ghost d0 = Block::discardEmpty(b2);
         return 1;
     };
-    ghost b2 = Addr::dropValue(rs.p, 0, b2);
-    d1 = Addr::free(rs.p, b2);
+    ghost b2 = Addr::dropValue(sl.p, 0, b2);
+    d1 = Addr::free(sl.p, b2);
     return 0;
 };
 
-fn ringSlotPut<T>(rs: &RingSlot<T>, val: T) -> SendResult<T> [{ }] [{ }] {
-    ghost dep1 = RingSlotState<T> { state: 1, p: rs.p, slot: RingSlotBlk<T> { blk: Block::empty() } };
-    (ok1, cur1, ghost prev1) = atomic(rs) { rs.cas(0, 1, dep1) };
-    RingSlotState { state: ps1, p: pp1, slot: got1 } = prev1;
-    RingSlotBlk { blk: blk } = got1;
+fn oneshotSlotWrite<T>(sl: &OneshotSlot<T>, val: T) -> SendResult<T> [{ }] [{ }] {
+    ghost dep1 = OneshotSlotState<T> { state: 1, p: sl.p, slot: OneshotSlotBlk<T> { blk: Block::empty() } };
+    (ok1, cur1, ghost prev1) = atomic(sl) { sl.cas(0, 1, dep1) };
+    OneshotSlotState { state: ps1, p: pp1, slot: got1 } = prev1;
+    OneshotSlotBlk { blk: blk } = got1;
     if !ok1 {
         ghost d0 = Block::discardEmpty(blk);
         return SendResult::Closed { value: val };
     };
-    ghost blk = Addr::write(rs.p, 0, val, blk);
-    dp = ringSlotPublishFilled(rs, blk);
+    ghost blk = Addr::write(sl.p, 0, val, blk);
+    dp = oneshotSlotPublishReady(sl, blk);
     return SendResult::Sent;
 };
 
-fn ringSlotPublishEmpty<T>(rs: &RingSlot<T>, ghost blk: Block<T>) -> Int
-    [{ affirm base(blk) = rs.p; affirm whole(blk); affirm cap(blk) = 1; affirm count(blk) = 0; affirm filled(blk, 0) = false; }]
-    [{ }]
-{
-    ghost dep = RingSlotState<T> { state: 0, p: rs.p, slot: RingSlotBlk<T> { blk: blk } };
-    (ok, cur, ghost prev) = atomic(rs) { rs.cas(1, 0, dep) };
-    RingSlotState { state: ps, p: pp, slot: got } = prev;
-    RingSlotBlk { blk: b2 } = got;
+fn oneshotSlotTakeReady<T>(sl: &OneshotSlot<T>) -> RecvResult<T> [{ }] [{ }] {
+    ghost dep = OneshotSlotState<T> { state: 1, p: sl.p, slot: OneshotSlotBlk<T> { blk: Block::empty() } };
+    (ok, cur, ghost prev) = atomic(sl) { sl.cas(2, 1, dep) };
+    OneshotSlotState { state: ps, p: pp, slot: got } = prev;
+    OneshotSlotBlk { blk: blk } = got;
     if ok {
-        d0 = Block::discardEmpty(b2);
-        return 1;
+        (val, ghost blk) = Addr::take(sl.p, 0, blk);
+        df = Addr::free(sl.p, blk);
+        return RecvResult::Value { value: val };
     };
-    d1 = Addr::free(rs.p, b2);
+    ghost dd = Block::discardEmpty(blk);
+    return RecvResult::Closed;
+};
+
+fn oneshotSlotDropReady<T>(sl: &OneshotSlot<T>) -> Int [{ }] [{ }] {
+    ghost dep = OneshotSlotState<T> { state: 1, p: sl.p, slot: OneshotSlotBlk<T> { blk: Block::empty() } };
+    (ok, cur, ghost prev) = atomic(sl) { sl.cas(2, 1, dep) };
+    OneshotSlotState { state: ps, p: pp, slot: got } = prev;
+    OneshotSlotBlk { blk: blk } = got;
+    if ok {
+        ghost blk = Addr::dropValue(sl.p, 0, blk);
+        return Addr::free(sl.p, blk);
+    };
+    ghost dd = Block::discardEmpty(blk);
     return 0;
 };
 
-fn ringSlotTake<T>(rs: &RingSlot<T>) -> RecvResult<T> [{ }] [{ }] {
-    ghost dep1 = RingSlotState<T> { state: 1, p: rs.p, slot: RingSlotBlk<T> { blk: Block::empty() } };
-    (ok1, cur1, ghost prev1) = atomic(rs) { rs.cas(2, 1, dep1) };
-    RingSlotState { state: ps1, p: pp1, slot: got1 } = prev1;
-    RingSlotBlk { blk: blk } = got1;
-    if !ok1 {
-        ghost d0 = Block::discardEmpty(blk);
+fn oneshotSlotFreeEmpty<T>(sl: &OneshotSlot<T>) -> Int [{ }] [{ }] {
+    ghost dep = OneshotSlotState<T> { state: 1, p: sl.p, slot: OneshotSlotBlk<T> { blk: Block::empty() } };
+    (ok, cur, ghost prev) = atomic(sl) { sl.cas(0, 1, dep) };
+    OneshotSlotState { state: ps, p: pp, slot: got } = prev;
+    OneshotSlotBlk { blk: blk } = got;
+    if ok {
+        return Addr::free(sl.p, blk);
+    };
+    ghost dd = Block::discardEmpty(blk);
+    return 0;
+};
+
+linear struct OneshotTx<T> {
+    state: Arc<AtomicU32>,
+    slot: OneshotSlot<T>,
+    backend: WaitBackend,
+};
+
+struct Oneshot<T> {
+    state: Arc<AtomicU32>,
+    slot: OneshotSlot<T>,
+    backend: WaitBackend,
+};
+
+impl<T> Drop for Oneshot<T> {
+    fn drop(self: Self) -> Int {
+        prev = (*self.state).swap(2, Ordering::AcqRel);
+        if prev = 1 {
+            d = oneshotSlotDropReady(&self.slot);
+        };
+        return 0;
+    };
+};
+
+enum OneshotTryRecv<T> {
+    Value { value: T },
+    Empty { channel: Oneshot<T> },
+    Closed,
+};
+
+impl<T> Oneshot<T> {
+    fn withBackend(backend: WaitBackend) -> (Self, OneshotTx<T>) [{ }] [{ }] {
+        st = Arc::new(AtomicU32::new(0));
+        sl = oneshotSlotNew();
+        rx = Self { state: st.clone(), slot: sl.share(), backend: backend };
+        tx = OneshotTx<T> { state: st, slot: sl, backend: backend };
+        return (rx, tx);
+    };
+
+    fn new() -> (Self, OneshotTx<T>) [{ }] [{ }] {
+        return Self::withBackend(defaultBackend());
+    };
+
+    fn isReady(self: &Self) -> Bool [{ }] [{ }] {
+        return (*self.state).load(Ordering::Acquire) = 1;
+    };
+
+    fn isClosed(self: &Self) -> Bool [{ }] [{ }] {
+        return (*self.state).load(Ordering::Acquire) = 2;
+    };
+
+    fn tryRecv(self: Self) -> OneshotTryRecv<T> [{ }] [{ }] {
+        s = (*self.state).load(Ordering::Acquire);
+        if s = 1 {
+            Oneshot { state: st, slot: sl, backend: bk } = self;
+            got = oneshotSlotTakeReady(&sl);
+            match got {
+                RecvResult::Value { value: v } => { return OneshotTryRecv::Value { value: v }; },
+                RecvResult::Closed => { return OneshotTryRecv::Closed; },
+            };
+        };
+        if s = 2 {
+            Oneshot { state: st, slot: sl, backend: bk } = self;
+            return OneshotTryRecv::Closed;
+        };
+        return OneshotTryRecv::Empty { channel: self };
+    };
+
+    fn recv(self: Self) -> RecvResult<T> [{ }] [{ }] ~ {
+        Oneshot { state: st, slot: sl, backend: bk } = self;
+        s = (*st).load(Ordering::Acquire);
+        while s = 0 || s = 3 [{ }] ~ {
+            if s = 0 {
+                m = (*st).compareExchange(0, 3, Ordering::Acquire, Ordering::Acquire);
+                s = if m.ok { 3 } else { m.value };
+            };
+            if s = 3 {
+                d = waitWordWith(bk, (*st).rawAddr(), 3);
+                s = (*st).load(Ordering::Acquire);
+            };
+        };
+        if s = 1 {
+            return oneshotSlotTakeReady(&sl);
+        };
         return RecvResult::Closed;
     };
-    (val, ghost blk) = Addr::take(rs.p, 0, blk);
-    dp = ringSlotPublishEmpty(rs, blk);
-    return RecvResult::Value { value: val };
-};
 
-fn ringSlotTryDropFilled<T>(rs: &RingSlot<T>) -> Bool [{ }] [{ }] {
-    ghost dep1 = RingSlotState<T> { state: 1, p: rs.p, slot: RingSlotBlk<T> { blk: Block::empty() } };
-    (ok1, cur1, ghost prev1) = atomic(rs) { rs.cas(2, 1, dep1) };
-    RingSlotState { state: ps1, p: pp1, slot: got1 } = prev1;
-    RingSlotBlk { blk: b1 } = got1;
-    if ok1 {
-        ghost b1 = Addr::dropValue(rs.p, 0, b1);
-        df = Addr::free(rs.p, b1);
-        return true;
+    fn recvTimeout(self: Self, timeoutNs: Int) -> OneshotTryRecv<T> [{ affirm timeoutNs >= 0; }] [{ }] {
+        s = (*self.state).load(Ordering::Acquire);
+        if s = 0 {
+            m = (*self.state).compareExchange(0, 3, Ordering::Acquire, Ordering::Acquire);
+            s = if m.ok { 3 } else { m.value };
+        };
+        if s = 3 {
+            r = waitWordTimeoutWith(self.backend, (*self.state).rawAddr(), 3, timeoutNs);
+            s = (*self.state).load(Ordering::Acquire);
+            if r = errTimedOut() && (s = 0 || s = 3) {
+                return OneshotTryRecv::Empty { channel: self };
+            };
+        };
+        if s = 1 {
+            Oneshot { state: st, slot: sl, backend: bk } = self;
+            got = oneshotSlotTakeReady(&sl);
+            match got {
+                RecvResult::Value { value: v } => { return OneshotTryRecv::Value { value: v }; },
+                RecvResult::Closed => { return OneshotTryRecv::Closed; },
+            };
+        };
+        if s = 2 {
+            Oneshot { state: st, slot: sl, backend: bk } = self;
+            return OneshotTryRecv::Closed;
+        };
+        return OneshotTryRecv::Empty { channel: self };
     };
-    ghost d0 = Block::discardEmpty(b1);
-    return false;
 };
 
-fn ringSlotTryFreeEmpty<T>(rs: &RingSlot<T>) -> Int [{ }] [{ }] {
-    ghost dep2 = RingSlotState<T> { state: 1, p: rs.p, slot: RingSlotBlk<T> { blk: Block::empty() } };
-    (ok2, cur2, ghost prev2) = atomic(rs) { rs.cas(0, 1, dep2) };
-    RingSlotState { state: ps2, p: pp2, slot: got2 } = prev2;
-    RingSlotBlk { blk: b2 } = got2;
-    if ok2 {
-        return Addr::free(rs.p, b2);
+impl<T> OneshotTx<T> {
+    // Deliver `value` independently across threads and consume this linear sender (terminating).
+    // Returns `SendResult::Closed { value }` without losing ownership if the receiver already dropped.
+    fn send(self: Self, value: T) -> SendResult<T> [{ }] [{ }] {
+        OneshotTx { state: st, slot: sl, backend: bk } = self;
+        if (*st).load(Ordering::Acquire) = 2 {
+            df = oneshotSlotFreeEmpty(&sl);
+            return SendResult::Closed { value: value };
+        };
+        wr = oneshotSlotWrite(&sl, value);
+        if wr is SendResult::Closed {
+            return wr;
+        };
+        c0 = (*st).compareExchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+        if c0.ok {
+            return SendResult::Sent;
+        };
+        if c0.value = 3 {
+            c1 = (*st).compareExchange(3, 1, Ordering::AcqRel, Ordering::Acquire);
+            if c1.ok {
+                dw = wakeAllWith(bk, (*st).rawAddr());
+                return SendResult::Sent;
+            };
+        };
+        // Receiver closed (`state = 2`) concurrently before we published `1`; reclaim `value` and free slot.
+        got = oneshotSlotTakeReady(&sl);
+        match got {
+            RecvResult::Value { value: vBack } => { return SendResult::Closed { value: vBack }; },
+            RecvResult::Closed => { return intrinsic::trap(102); },
+        };
+        return intrinsic::trap(102);
     };
-    ghost d1 = Block::discardEmpty(b2);
-    return 0;
+
+    fn close(self: Self) -> Int [{ }] [{ }] {
+        OneshotTx { state: st, slot: sl, backend: bk } = self;
+        df = oneshotSlotFreeEmpty(&sl);
+        prev = (*st).swap(2, Ordering::Release);
+        if prev = 3 {
+            return wakeAllWith(bk, (*st).rawAddr());
+        };
+        return 0;
+    };
 };
 
-fn ringSlotDrainFree<T>(rs: &RingSlot<T>) -> Int [{ }] [{ }] {
-    if ringSlotTryDropFilled(rs) { return 0; };
-    return ringSlotTryFreeEmpty(rs);
-};
-
-// Control page layout (4096 bytes):
+// ---- Shared multi-thread MPMC MpmcRing<T> & MpmcChannel<T> ----
+//
+// Control block layout (`ctrl`, 9 x i64 = 72 bytes pooled slab; ABI-compatible with
+// std::sys::exit::rtShutdownDefaultIoPool):
 //   +0 : lock (u32 futex mutex)
 //   +8 : notEmptySeq (u32 futex condvar)
 //   +16: notFullSeq (u32 futex condvar)
@@ -309,36 +323,288 @@ fn ringSlotDrainFree<T>(rs: &RingSlot<T>) -> Int [{ }] [{ }] {
 //   +48: closed (i64, guarded by lock: 0 = open, 1 = closed)
 //   +56: cap (i64, immutable)
 //   +64: refs (i64 atomic handle refcount)
+//
+// `MpmcRing<T>` is a single refcounted `atomic_invariant shared` owning both the contiguous
+// `cap`-element `Option<T>` buffer (`p`) and the 9-word control block (`ctrl`), so
+// `MpmcChannel::share()` and `DefaultIoPool` attach are O(1) with zero allocations.
+//   state 0 = Idle (invariant holds full Block<Option<T>> of cap slots at p and full 9-word ctrlBlk at ctrl)
+//   state 1 = Busy (invariant holds empty blocks while mutex holder mutates a slot or last dropper frees both)
 
-fn makeRingSlots<T>(cap: Int) -> List<RingSlot<T>> [{ affirm cap > 0; }] [{ affirm size(return) = cap; }] {
-    let out: List<RingSlot<T>> = [];
-    i = 0;
-    while i < cap [{ affirm i >= 0; affirm i <= cap; affirm size(out) = i; }] shrinks cap - i {
-        out.push(ringSlotNew());
-        i = i + 1;
-    };
-    return out;
+ghost linear struct FilledOptionBuf<T> {
+    pub p: Addr<Option<T>>,
+    pub cap: Int,
+    pub blk: Block<Option<T>>,
+} invariant [{
+    affirm cap >= 0;
+    affirm whole(blk);
+    affirm cap = 0 => base(blk) = Addr::null();
+    affirm cap = 0 => cap(blk) = 0;
+    affirm cap = 0 => count(blk) = 0;
+    affirm cap > 0 => base(blk) = p;
+    affirm cap > 0 => cap(blk) = cap;
+    affirm cap > 0 => count(blk) = cap;
+    affirm forall j in 0..cap: filled(blk, j) = true;
+}];
+
+ghost linear struct FilledCtrlBuf {
+    pub ctrl: Addr<Int>,
+    pub len: Int,
+    pub blk: Block<Int>,
+} invariant [{
+    affirm len >= 0;
+    affirm whole(blk);
+    affirm len = 0 => base(blk) = Addr::null();
+    affirm len = 0 => cap(blk) = 0;
+    affirm len = 0 => count(blk) = 0;
+    affirm len > 0 => base(blk) = ctrl;
+    affirm len > 0 => cap(blk) = len;
+    affirm len > 0 => count(blk) = len;
+    affirm forall k in 0..len: filled(blk, k) = true;
+}];
+
+ghost linear struct MpmcRingBlk<T> {
+    pub ring: FilledOptionBuf<T>,
+    pub ctrl: FilledCtrlBuf,
 };
 
-fn shareRingSlots<T>(src: &List<RingSlot<T>>) -> List<RingSlot<T>> [{ }] [{ affirm size(return) = size(src); }] {
-    n = size(src);
-    let out: List<RingSlot<T>> = [];
+ghost fn emptyMpmcRingBlk<T>() -> MpmcRingBlk<T>
+    [{ }]
+    [{ affirm return.ring.cap = 0; affirm return.ctrl.len = 0; }]
+{
+    return MpmcRingBlk<T> {
+        ring: FilledOptionBuf<T> { p: Addr::null(), cap: 0, blk: Block::empty() },
+        ctrl: FilledCtrlBuf { ctrl: Addr::null(), len: 0, blk: Block::empty() },
+    };
+};
+
+ghost fn discardEmptyMpmcRingBlk<T>(b: MpmcRingBlk<T>) -> Int
+    [{ affirm b.ring.cap = 0; affirm b.ctrl.len = 0; }]
+    [{ }]
+{
+    MpmcRingBlk { ring: r, ctrl: c } = b;
+    FilledOptionBuf { p: rp, cap: rc, blk: rb } = r;
+    FilledCtrlBuf { ctrl: cp, len: cl, blk: cb } = c;
+    d1 = Block::discardEmpty(rb);
+    d2 = Block::discardEmpty(cb);
+    return 0;
+};
+
+atomic_invariant shared MpmcRing<T>(state: Int, p: Addr<Option<T>>, cap: Int, ctrl: Addr<Int>, ghost slot: MpmcRingBlk<T>) {
+    invariant [{
+        affirm state >= 0; affirm state <= 1;
+        affirm cap > 0;
+        affirm state = 0 => slot.ring.cap = cap;
+        affirm state = 0 => slot.ring.p === p;
+        affirm state = 0 => slot.ctrl.len = 9;
+        affirm state = 0 => slot.ctrl.ctrl === ctrl;
+        affirm state = 1 => slot.ring.cap = 0;
+        affirm state = 1 => slot.ctrl.len = 0;
+    }];
+    step [{ affirm new >= 0; affirm new <= 1; }];
+};
+
+fn mpmcRingNew<T>(cap: Int) -> MpmcRing<T>
+    [{ affirm cap > 0; }]
+    [{ affirm return.cap = cap; }]
+{
+    (p, ghost b) = Addr::alloc(cap);
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(src); affirm size(out) = i; }] shrinks n - i {
-        out.push(get(src, i).share());
+    while i < cap [{
+        affirm i >= 0; affirm i <= cap;
+        affirm base(b) = p; affirm whole(b); affirm cap(b) = cap; affirm count(b) = i;
+        affirm forall j in 0..i: filled(b, j) = true;
+        affirm forall j in i..cap: filled(b, j) = false;
+    }] shrinks cap - i {
+        ghost b = Addr::write(p, i, Option::None, b);
         i = i + 1;
     };
-    return out;
+    (ctrlP, ghost cb) = Addr::alloc(9);
+    ci = 0;
+    while ci < 9 [{
+        affirm ci >= 0; affirm ci <= 9;
+        affirm base(cb) = ctrlP; affirm whole(cb); affirm cap(cb) = 9; affirm count(cb) = ci;
+        affirm forall k in 0..ci: filled(cb, k) = true;
+        affirm forall k in ci..9: filled(cb, k) = false;
+    }] shrinks 9 - ci {
+        v = if ci = 7 { cap } else if ci = 8 { 1 } else { 0 };
+        ghost cb = Addr::write(ctrlP, ci, v, cb);
+        ci = ci + 1;
+    };
+    ghost st = MpmcRingState<T> {
+        state: 0,
+        p: p,
+        cap: cap,
+        ctrl: ctrlP,
+        slot: MpmcRingBlk<T> {
+            ring: FilledOptionBuf<T> { p: p, cap: cap, blk: b },
+            ctrl: FilledCtrlBuf { ctrl: ctrlP, len: 9, blk: cb },
+        },
+    };
+    return MpmcRing::new(0, p, cap, ctrlP, st);
+};
+
+fn freeMpmcRingBufs<T>(p: Addr<Option<T>>, cap: Int, ctrl: Addr<Int>, ghost rbuf: FilledOptionBuf<T>, ghost cbuf: FilledCtrlBuf) -> Int
+    [{
+        affirm cap > 0;
+        affirm rbuf.cap = cap;
+        affirm rbuf.p === p;
+        affirm cbuf.len = 9;
+        affirm cbuf.ctrl === ctrl;
+    }]
+    [{ }]
+{
+    FilledOptionBuf { p: rp, cap: rcap, blk: blk } = rbuf;
+    affirm base(blk) = p;
+    affirm cap(blk) = cap;
+    affirm count(blk) = cap;
+    ghost blk = Addr::dropRange(p, 0, cap, blk);
+    d1 = Addr::free(p, blk);
+    FilledCtrlBuf { ctrl: cp, len: cl, blk: ctrlBlk } = cbuf;
+    affirm base(ctrlBlk) = ctrl;
+    affirm cap(ctrlBlk) = 9;
+    affirm count(ctrlBlk) = 9;
+    ghost ctrlBlk = Addr::dropRange(ctrl, 0, 9, ctrlBlk);
+    d2 = Addr::free(ctrl, ctrlBlk);
+    return d1 + d2;
+};
+
+fn mpmcRingPublishIdle<T>(ring: &MpmcRing<T>, ghost rbuf: FilledOptionBuf<T>, ghost cbuf: FilledCtrlBuf) -> Int
+    [{
+        affirm ring.cap > 0;
+        affirm rbuf.cap = ring.cap;
+        affirm rbuf.p === ring.p;
+        affirm cbuf.len = 9;
+        affirm cbuf.ctrl === ring.ctrl;
+    }]
+    [{ }]
+{
+    ghost dep = MpmcRingState<T> {
+        state: 0,
+        p: ring.p,
+        cap: ring.cap,
+        ctrl: ring.ctrl,
+        slot: MpmcRingBlk<T> { ring: rbuf, ctrl: cbuf },
+    };
+    (ok, cur, ghost prev) = atomic(ring) { ring.cas(1, 0, dep) };
+    MpmcRingState { state: ps, p: pp, cap: pc, ctrl: pctrl, slot: got } = prev;
+    if ok {
+        ghost d0 = discardEmptyMpmcRingBlk(got);
+        return 1;
+    };
+    MpmcRingBlk { ring: r2, ctrl: c2 } = got;
+    df = freeMpmcRingBufs(ring.p, ring.cap, ring.ctrl, ghost r2, ghost c2);
+    return 0;
+};
+
+fn swapOptionBufSlot<T>(p: Addr<Option<T>>, cap: Int, idx: Int, nextVal: Option<T>, ghost rbuf: FilledOptionBuf<T>) -> (Option<T>, ghost FilledOptionBuf<T>)
+    [{
+        affirm cap > 0;
+        affirm idx >= 0;
+        affirm idx < cap;
+        affirm rbuf.cap = cap;
+        affirm rbuf.p === p;
+    }]
+    [{
+        affirm return.1.cap = cap;
+        affirm return.1.p === p;
+    }]
+{
+    FilledOptionBuf { p: rp, cap: rcap, blk: blk } = rbuf;
+    affirm base(blk) = p;
+    affirm cap(blk) = cap;
+    affirm count(blk) = cap;
+    affirm filled(blk, idx) = true;
+    (oldVal, ghost blk1) = Addr::take(p, idx, blk);
+    affirm base(blk1) = p;
+    affirm cap(blk1) = cap;
+    affirm count(blk1) = cap - 1;
+    ghost blk2 = Addr::write(p, idx, nextVal, blk1);
+    affirm base(blk2) = p;
+    affirm cap(blk2) = cap;
+    affirm count(blk2) = cap;
+    return (oldVal, ghost FilledOptionBuf<T> { p: p, cap: cap, blk: blk2 });
+};
+
+fn mpmcRingPut<T>(ring: &MpmcRing<T>, idx: Int, val: T) -> SendResult<T>
+    [{ affirm ring.cap > 0; affirm idx >= 0; affirm idx < ring.cap; }]
+    [{ }]
+{
+    ghost dep1 = MpmcRingState<T> {
+        state: 1,
+        p: ring.p,
+        cap: ring.cap,
+        ctrl: ring.ctrl,
+        slot: emptyMpmcRingBlk(),
+    };
+    (ok1, cur1, ghost prev1) = atomic(ring) { ring.cas(0, 1, dep1) };
+    MpmcRingState { state: ps1, p: pp1, cap: pc1, ctrl: pctrl1, slot: got1 } = prev1;
+    if !ok1 {
+        ghost d0 = discardEmptyMpmcRingBlk(got1);
+        return SendResult::Closed { value: val };
+    };
+    MpmcRingBlk { ring: rbuf, ctrl: cbuf } = got1;
+    (oldOpt, ghost rbuf2) = swapOptionBufSlot(ring.p, ring.cap, idx, Option::Some { value: val }, ghost rbuf);
+    dp = mpmcRingPublishIdle(ring, rbuf2, cbuf);
+    return SendResult::Sent;
+};
+
+fn mpmcRingTake<T>(ring: &MpmcRing<T>, idx: Int) -> RecvResult<T>
+    [{ affirm ring.cap > 0; affirm idx >= 0; affirm idx < ring.cap; }]
+    [{ }]
+{
+    ghost dep1 = MpmcRingState<T> {
+        state: 1,
+        p: ring.p,
+        cap: ring.cap,
+        ctrl: ring.ctrl,
+        slot: emptyMpmcRingBlk(),
+    };
+    (ok1, cur1, ghost prev1) = atomic(ring) { ring.cas(0, 1, dep1) };
+    MpmcRingState { state: ps1, p: pp1, cap: pc1, ctrl: pctrl1, slot: got1 } = prev1;
+    if !ok1 {
+        ghost d0 = discardEmptyMpmcRingBlk(got1);
+        return RecvResult::Closed;
+    };
+    MpmcRingBlk { ring: rbuf, ctrl: cbuf } = got1;
+    (optVal, ghost rbuf2) = swapOptionBufSlot(ring.p, ring.cap, idx, Option::None, ghost rbuf);
+    dp = mpmcRingPublishIdle(ring, rbuf2, cbuf);
+    match optVal {
+        Option::Some { value: v } => { return RecvResult::Value { value: v }; },
+        Option::None => { return RecvResult::Closed; },
+    };
+    return RecvResult::Closed;
+};
+
+fn mpmcRingDrainFree<T>(ring: &MpmcRing<T>) -> Int
+    [{ affirm ring.cap > 0; }]
+    [{ }]
+{
+    ghost dep = MpmcRingState<T> {
+        state: 1,
+        p: ring.p,
+        cap: ring.cap,
+        ctrl: ring.ctrl,
+        slot: emptyMpmcRingBlk(),
+    };
+    (ok, cur, ghost prev) = atomic(ring) { ring.cas(0, 1, dep) };
+    MpmcRingState { state: ps, p: pp, cap: pc, ctrl: pctrl, slot: got } = prev;
+    if ok {
+        MpmcRingBlk { ring: rbuf, ctrl: cbuf } = got;
+        df = freeMpmcRingBufs(ring.p, ring.cap, ring.ctrl, ghost rbuf, ghost cbuf);
+        return 0;
+    };
+    ghost d0 = discardEmptyMpmcRingBlk(got);
+    return 0;
 };
 
 struct MpmcChannel<T> {
     ctrl: Int,
-    slots: List<RingSlot<T>>,
+    ring: MpmcRing<T>,
     cap: Int,
     backend: WaitBackend,
 } invariant [{
     affirm cap > 0;
-    affirm size(slots) = cap;
+    affirm ring.cap = cap;
 }];
 
 impl<T> Drop for MpmcChannel<T> {
@@ -346,13 +612,7 @@ impl<T> Drop for MpmcChannel<T> {
         prev = rmw64Sub(self.ctrl + 64, 1, Ordering::Release);
         if prev = 1 {
             dF = fence(Ordering::Acquire);
-            n = size(&self.slots);
-            i = 0;
-            while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(self.slots); }] shrinks n - i {
-                dd = ringSlotDrainFree(&get(self.slots, i));
-                i = i + 1;
-            };
-            dp = pageFree(self.ctrl, 4096);
+            dd = mpmcRingDrainFree(&self.ring);
         };
         return 0;
     };
@@ -360,29 +620,21 @@ impl<T> Drop for MpmcChannel<T> {
 
 impl<T> MpmcChannel<T> {
     fn boundedWithBackend(cap: Int, backend: WaitBackend) -> Self [{ affirm cap > 0; }] [{ affirm return.cap = cap; }] {
-        ctrl = pageAlloc(4096);
-        d0 = intrinsic::atomicStore32(ctrl, 0, 0);
-        d1 = intrinsic::atomicStore32(ctrl + 8, 0, 0);
-        d2 = intrinsic::atomicStore32(ctrl + 16, 0, 0);
-        d3 = store64Ord(ctrl + 24, 0, Ordering::Relaxed);
-        d4 = store64Ord(ctrl + 32, 0, Ordering::Relaxed);
-        d5 = store64Ord(ctrl + 40, 0, Ordering::Relaxed);
-        d6 = store64Ord(ctrl + 48, 0, Ordering::Relaxed);
-        d7 = store64Ord(ctrl + 56, cap, Ordering::Relaxed);
-        d8 = store64Ord(ctrl + 64, 1, Ordering::Relaxed);
-        return Self { ctrl: ctrl, slots: makeRingSlots(cap), cap: cap, backend: backend };
+        ring = mpmcRingNew(cap);
+        ctrl = Addr::toInt(ring.ctrl);
+        return Self { ctrl: ctrl, ring: ring, cap: cap, backend: backend };
     };
 
     fn bounded(cap: Int) -> Self [{ affirm cap > 0; }] [{ affirm return.cap = cap; }] {
         return Self::boundedWithBackend(cap, defaultBackend());
     };
 
-    // Clone an owned NoRef handle sharing the same underlying MPMC channel across threads.
+    // O(1) handle clone sharing the underlying MPMC channel across threads (zero allocations).
     fn share(self: &Self) -> Self [{ }] [{ affirm return.cap = self.cap; }] {
         d0 = rmw64Add(self.ctrl + 64, 1, Ordering::Relaxed);
         return Self {
             ctrl: self.ctrl,
-            slots: shareRingSlots(&self.slots),
+            ring: self.ring.share(),
             cap: self.cap,
             backend: self.backend,
         };
@@ -392,17 +644,15 @@ impl<T> MpmcChannel<T> {
         return self.ctrl;
     };
 
-    fn slotRawParts(self: &Self, idx: Int) -> (Int, Int) [{ affirm idx >= 0; }] [{ }] {
-        if idx >= size(&self.slots) { return (0, 0); };
-        s = &get(self.slots, idx);
-        return (Addr::toInt((*s).rawWordAddr()), Addr::toInt((*s).p));
+    fn ringRawParts(self: &Self) -> (Int, Int) [{ }] [{ }] {
+        return (Addr::toInt(self.ring.rawWordAddr()), Addr::toInt(self.ring.p));
     };
 
-    fn fromAttached(ctrl: Int, slots: List<RingSlot<T>>, cap: Int, backend: WaitBackend) -> Self
-        [{ affirm cap > 0; affirm size(slots) = cap; }]
+    fn fromAttached(ctrl: Int, ring: MpmcRing<T>, cap: Int, backend: WaitBackend) -> Self
+        [{ affirm cap > 0; affirm ring.cap = cap; }]
         [{ affirm return.cap = cap; }]
     {
-        return Self { ctrl: ctrl, slots: slots, cap: cap, backend: backend };
+        return Self { ctrl: ctrl, ring: ring, cap: cap, backend: backend };
     };
 
     fn capacity(self: &Self) -> Int [{ }] [{ affirm return = self.cap; affirm return > 0; }] {
@@ -456,7 +706,7 @@ impl<T> MpmcChannel<T> {
             du = unlockMutex(tok);
             return TrySendResult::Full { value: value };
         };
-        back = ringSlotPut(&get(self.slots, tl), value);
+        back = mpmcRingPut(&self.ring, tl, value);
         match back {
             SendResult::Closed { value: v } => {
                 du = unlockMutex(tok);
@@ -489,7 +739,7 @@ impl<T> MpmcChannel<T> {
             if ln < self.cap {
                 tl = load64Ord(self.ctrl + 32, Ordering::Relaxed);
                 if tl >= 0 && tl < self.cap {
-                    back = ringSlotPut(&get(self.slots, tl), v);
+                    back = mpmcRingPut(&self.ring, tl, v);
                     match back {
                         SendResult::Sent => {
                             nextTail = tl + 1;
@@ -550,7 +800,7 @@ impl<T> MpmcChannel<T> {
             du = unlockMutex(tok);
             return TryRecvResult::Empty;
         };
-        got = ringSlotTake(&get(self.slots, hd));
+        got = mpmcRingTake(&self.ring, hd);
         match got {
             RecvResult::Closed => {
                 du = unlockMutex(tok);
@@ -577,7 +827,7 @@ impl<T> MpmcChannel<T> {
             if ln > 0 {
                 hd = load64Ord(self.ctrl + 24, Ordering::Relaxed);
                 if hd >= 0 && hd < self.cap {
-                    got = ringSlotTake(&get(self.slots, hd));
+                    got = mpmcRingTake(&self.ring, hd);
                     match got {
                         RecvResult::Value { value: v } => {
                             nextHead = hd + 1;
