@@ -1,7 +1,8 @@
 import std::core::types { Option };
 import std::sync::parallel { parallel };
+import std::set::set { HashSet };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
-import data::codec::codec { ClosureMode, GenericArg, Interface, Token, Size, Type, intKindOf, decimalInIntKindRange, quoted, isWord, namedTypeName, typeNamedKey, pushIntDigits, Lifetime, renderInterfaceForName, floatKindOf };
+import data::codec::codec { closureModeConsumes, ClosureMode, GenericArg, Interface, Token, Size, Type, intKindOf, decimalInIntKindRange, quoted, isWord, namedTypeName, typeNamedKey, pushIntDigits, Lifetime, renderInterfaceForName, floatKindOf };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic };
 import mir::verify::intrinsics { listElemOf, single, pairOf, listMutationWhy, listOpWhy };
 import data::meta::meta { FnKind };
@@ -956,7 +957,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         bmode = (d as Type::TBoxedClosure).mode;
         if bmode = ClosureMode::Mut {
             if !(receiver is Type::TMutRef) || !typeEq(Box::unbox((receiver as Type::TMutRef).inner), capture.ty) { return one(String::fromStr("boxed closure thunk needs an exclusive capture receiver")); };
-        } else if bmode = ClosureMode::Once {
+        } else if closureModeConsumes(bmode) {
             if !typeEq(receiver, capture.ty) { return one(String::fromStr("boxed ClosureOnce thunk needs a by-value capture receiver")); };
         } else {
             if !(receiver is Type::TRef) || !typeEq(Box::unbox((receiver as Type::TRef).inner), capture.ty) { return one(String::fromStr("boxed closure thunk needs a shared capture receiver")); };
@@ -1675,8 +1676,8 @@ fn callWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<In
         if inner is Type::TBoxedClosure && (inner as Type::TBoxedClosure).mode = ClosureMode::Ref { ctt = closureSignature(inner); };
     } else if ct.ty is Type::TMutRef {
         inner = Box::unbox((ct.ty as Type::TMutRef).inner);
-        if inner is Type::TBoxedClosure && (inner as Type::TBoxedClosure).mode != ClosureMode::Once { ctt = closureSignature(inner); };
-    } else if ct.ty is Type::TBoxedClosure && (ct.ty as Type::TBoxedClosure).mode = ClosureMode::Once {
+        if inner is Type::TBoxedClosure && !closureModeConsumes((inner as Type::TBoxedClosure).mode) { ctt = closureSignature(inner); };
+    } else if ct.ty is Type::TBoxedClosure && closureModeConsumes((ct.ty as Type::TBoxedClosure).mode) {
         ctt = closureSignature(ct.ty);
     } else { ctt = fnTypeAfterSizes(p, f, locals, ct.ty, args); };
     if !ctt.ok { return one(String::fromStr("the callee is not a function")); };
@@ -1887,15 +1888,57 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
     };
     return out;
 };
-fn capturesNeedProvenance(p: &Program, f: &Function, locals: &HashMap<Int, Int>) -> Bool ~ {
+fn capturesNeedProvenance(p: &Program, f: &Function, locals: &HashMap<Int, Int>, legacy: Bool, worker: Bool) -> Bool ~ {
     for block in &f.blocks { for st in &block.stmts {
         if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::PackClosure {
-            pack = (st as Statement::Assign).rv as Rvalue::PackClosure;
-            if !(pack.env is Operand::Move) { return true; };
-            ty = localTy(f, locals, (pack.env as Operand::Move).local);
-            if !ty.ok || !packable(p, ty.ty, []) { return true; };
+            a = st as Statement::Assign;
+            dest = localTy(f, locals, a.local);
+            // The erased layout cannot establish the worker box's transfer check.
+            if dest.ok && dest.ty is Type::TBoxedClosure && (dest.ty as Type::TBoxedClosure).mode = ClosureMode::SendOnce {
+                if !worker { return true; };
+            } else if !legacy {
+                pack = a.rv as Rvalue::PackClosure;
+                if !(pack.env is Operand::Move) { return true; };
+                ty = localTy(f, locals, (pack.env as Operand::Move).local);
+                if !ty.ok || !packable(p, ty.ty, []) { return true; };
+            };
         };
     }; };
+    return false;
+};
+
+fn duplicateLocalIn(f: &Function) -> Bool ~ {
+    let ids: HashSet<Int> = HashSet::new();
+    for local in &f.locals {
+        if ids.contains(&local.id) { return true; };
+        ids.insert(local.id);
+    };
+    return false;
+};
+fn programHasDuplicateLocal(p: &Program) -> Bool ~ {
+    if duplicateLocalIn(&p.entry) { return true; };
+    for f in &p.functions { if duplicateLocalIn(f) { return true; }; };
+    return false;
+};
+fn functionHasMisplacedPack(f: &Function) -> Bool ~ {
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Peek && (st as Statement::Peek).rv is Rvalue::PackClosure { return true; };
+            if st is Statement::AssignRef && (st as Statement::AssignRef).rv is Rvalue::PackClosure { return true; };
+        };
+    };
+    return false;
+};
+fn programHasMisplacedPack(p: &Program) -> Bool ~ {
+    if functionHasMisplacedPack(&p.entry) { return true; };
+    for f in &p.functions { if functionHasMisplacedPack(f) { return true; }; };
+    return false;
+};
+fn workerCaptureNeedsProvenance(p: &Program) -> Bool ~ {
+    if capturesNeedProvenance(p, &p.entry, indexLocals(&p.entry), true, false) { return true; };
+    for f in &p.functions {
+        if capturesNeedProvenance(p, f, indexLocals(f), true, false) { return true; };
+    };
     return false;
 };
 
@@ -2055,17 +2098,17 @@ fn lptVerifyOrder(fns: &List<Function>) -> List<Int> ~ {
     };
     return order;
 };
-fn verifyProgramSerial(p: &Program, funcs: &FunctionIndex) -> String ~ {
+fn verifyProgramSerial(p: &Program, funcs: &FunctionIndex, legacy: Bool, worker: Bool) -> String ~ {
     i = 0;
     while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); affirm i <= size(funcs.locals); }] shrinks size(p.functions) - i {
         ps = functionProblems(p.types, p, funcs, &get(p.functions, i), &get(funcs.locals, i));
         if size(ps) > 0 { return clone(get(ps, 0)); };
         i = i + 1;
     };
-    if capturesNeedProvenance(p, &p.entry, &funcs.entry) { return String::fromStr("boxed capture effects require source provenance"); };
+    if capturesNeedProvenance(p, &p.entry, &funcs.entry, legacy, worker) { return String::fromStr("boxed capture effects require source provenance"); };
     i = 0;
     while i < size(p.functions) && i < size(funcs.locals) [{ affirm i >= 0; affirm i <= size(p.functions); }] shrinks size(p.functions) - i {
-        if capturesNeedProvenance(p, &get(p.functions, i), &get(funcs.locals, i)) { return String::fromStr("boxed capture effects require source provenance"); };
+        if capturesNeedProvenance(p, &get(p.functions, i), &get(funcs.locals, i), legacy, worker) { return String::fromStr("boxed capture effects require source provenance"); };
         i = i + 1;
     };
     if localOpenHasUserDrop(p, funcs, &p.entry, &funcs.entry) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
@@ -2076,7 +2119,7 @@ fn verifyProgramSerial(p: &Program, funcs: &FunctionIndex) -> String ~ {
     };
     return String::new();
 };
-fn verifyStripeHasProblem(p: &Program, funcs: &FunctionIndex, order: &List<Int>, workers: Int, w: Int) -> Bool [{ affirm workers > 0; }] [{ }] ~ {
+fn verifyStripeHasProblem(p: &Program, funcs: &FunctionIndex, order: &List<Int>, workers: Int, w: Int, legacy: Bool, worker: Bool) -> Bool [{ affirm workers > 0; }] [{ }] ~ {
     nFns = size(&p.functions);
     for pos in 0..nFns {
         if (pos % workers) = w && pos < size(order) {
@@ -2086,14 +2129,15 @@ fn verifyStripeHasProblem(p: &Program, funcs: &FunctionIndex, order: &List<Int>,
                 loc = &get(funcs.locals, fi);
                 ps = functionProblems(&p.types, p, funcs, fun, loc);
                 if size(&ps) > 0 { return true; };
-                if capturesNeedProvenance(p, fun, loc) { return true; };
+                if capturesNeedProvenance(p, fun, loc, legacy, worker) { return true; };
                 if localOpenHasUserDrop(p, funcs, fun, loc) { return true; };
             };
         };
     };
     return false;
 };
-fn verifyProgram(p: &Program) -> String ~ {
+fn verifyProgramWithCaptureCheck(p: &Program, legacy: Bool, worker: Bool) -> String ~ {
+    if programHasDuplicateLocal(p) { return String::fromStr("duplicate local id"); };
     names = [];
     let byName: HashMap<String, Int> = HashMap::new();
     indexes = [];
@@ -2123,21 +2167,23 @@ fn verifyProgram(p: &Program) -> String ~ {
     funcs = FunctionIndex { names: names, byName: byName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry), hasLocalOpen: hasLocalOpen, defByName: defByName };
     all = functionProblems(p.types, p, funcs, &p.entry, &funcs.entry);
     if size(all) > 0 { return clone(get(all, 0)); };
-    if capturesNeedProvenance(p, &p.entry, &funcs.entry) { return String::fromStr("boxed capture effects require source provenance"); };
     if localOpenHasUserDrop(p, &funcs, &p.entry, &funcs.entry) { return String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)"); };
     nFns = size(&p.functions);
     if nFns < 64 || size(&funcs.locals) != nFns {
-        return verifyProgramSerial(p, &funcs);
+        return verifyProgramSerial(p, &funcs, legacy, worker);
     };
     order = lptVerifyOrder(&p.functions);
     (e0, e1, e2, e3) = parallel(
-        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 0),
-        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 1),
-        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 2),
-        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 3)
+        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 0, legacy, worker),
+        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 1, legacy, worker),
+        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 2, legacy, worker),
+        fn(self) -> Bool ~ => verifyStripeHasProblem(p, &funcs, &order, 4, 3, legacy, worker)
     );
-    if !e0 && !e1 && !e2 && !e3 { return String::new(); };
-    return verifyProgramSerial(p, &funcs);
+    if !e0 && !e1 && !e2 && !e3 && !capturesNeedProvenance(p, &p.entry, &funcs.entry, legacy, worker) { return String::new(); };
+    return verifyProgramSerial(p, &funcs, legacy, worker);
+};
+fn verifyProgram(p: &Program) -> String ~ {
+    return verifyProgramWithCaptureCheck(p, false, false);
 };
 fn verifyLines(lines: &List<List<Token>>) -> Int ~ {
     program = programAt(lines);

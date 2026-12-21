@@ -326,6 +326,16 @@ clone it, and dropping the closure drops its captures. See
 [`stored_callbacks.tersus`](examples/stored_callbacks.tersus) for list, field,
 and return storage.
 
+`ClosureOnce<fn(...) -> R>` and `SendClosureOnce<fn(...) -> R>` consume the
+box when called. Dropping either without a call drops its environment instead.
+`SendClosureOnce` is a distinct type for owned jobs. The compiler checks its
+capture while that capture is still typed, before erasing it into the box.
+It refuses `Rc<Int>` and `Arc<Cell<Int>>`, and conservatively refuses
+unclassified generated invariant state, including in owned `Cell` values.
+It cannot be made from an already boxed `ClosureOnce`. This type does not
+promise that a reference to the box can be shared across threads. Existing
+thread and pool APIs keep their current types and capture rules.
+
 ```tersus
 fn scale(values: List<Int>, factor: Int) -> List<Int> {
     out = [];

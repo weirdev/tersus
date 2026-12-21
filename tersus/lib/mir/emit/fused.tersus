@@ -1,0 +1,189 @@
+import std::core::types { Option };
+import data::codec::codec { Token, isWord };
+import data::prof::prof { profIsEnabled, profStart, profEnd };
+import mir::full::full { FullProgram, fullAtFrom, programHasSendPack, programHasDuplicateFullLocal };
+import mir::full::read { noFull };
+import mir::full::write { outputFull };
+import mir::mono::mono { monomorphize };
+import mir::moves::moves { checkConcreteSendPacks };
+import mir::moves::base { captureDefinitionEvidence };
+import mir::ownership::common { blocksWellFormed };
+import mir::ownership::fused { FusedEmit, failedFused, refusedOwnership, storageMeta, stripProgramGhosts, pruneOwnedForEmit };
+import mir::ownership::mono { checkedMeta, ownershipRows };
+import mir::ownership::rewrite { insertOwnership };
+import mir::reader::reader { ghostProgramAt, noProgram };
+import mir::verify::verify { verifyProgramWithCaptureCheck, programHasMisplacedPack, programHasDuplicateLocal };
+import mir::writer::writer { printProgramAsRead };
+
+fn isFusedEmitRequest(lines: &List<List<Token>>) -> Bool ~ {
+    if size(lines) = 0 { return false; };
+    header = get(lines, 0);
+    return size(header) >= 2
+        && isWord(&header, 0, "pass")
+        && (isWord(&header, 1, "mono-ownership-emit") || isWord(&header, 1, "ownership-emit"));
+};
+fn isFusedOwnedRequest(lines: &List<List<Token>>) -> Bool ~ {
+    if size(lines) = 0 { return false; };
+    header = get(lines, 0);
+    return size(header) = 2 && isWord(header, 0, "pass") && isWord(header, 1, "mono-ownership-verify");
+};
+fn runFusedOwned(lines: &List<List<Token>>) -> Int ~ {
+    prepared = prepareFusedEmit(lines);
+    if prepared.status != 0 {
+        prepared.error.printError();
+        "\n".printError();
+        return prepared.status;
+    };
+    dp = printProgramAsRead(&prepared.program);
+    return 0;
+};
+fn prepareFusedEmit(lines: &List<List<Token>>) -> FusedEmit ~ {
+    if size(lines) < 2 { return failedFused(1, String::fromStr("the fused emit input is empty")); };
+    header = get(lines, 0);
+    ownedOnly = isFusedOwnedRequest(lines);
+    verifyMode = if ownedOnly { 2 } else { 0 };
+    prune = ownedOnly;
+    optStart = 2;
+    if size(header) >= 3 {
+        if isWord(&header, 2, "verify") || isWord(&header, 2, "verify-pruned") {
+            verifyMode = 1;
+            prune = isWord(&header, 2, "verify-pruned");
+            optStart = 3;
+        } else if isWord(&header, 2, "verify-pack") || isWord(&header, 2, "verify-pack-pruned") {
+            verifyMode = 2;
+            prune = isWord(&header, 2, "verify-pack-pruned");
+            optStart = 3;
+        };
+    };
+    prof = profIsEnabled();
+    program = noProgram();
+    full = noFull();
+    sendChecked = false;
+    if ownedOnly || isWord(&header, 1, "mono-ownership-emit") {
+        spMono = profStart(prof);
+        parsed = fullAtFrom(lines, 1);
+        if parsed.out is Option::None { return failedFused(1, String::fromStr("the input is not full MIR version 3")); };
+        preMono = (parsed.out as Option::Some).value;
+        if programHasDuplicateFullLocal(&preMono) { return failedFused(2, String::fromStr("duplicate local id")); };
+        original = captureDefinitionEvidence(&preMono);
+        monoRes = monomorphize(preMono);
+        if !monoRes.ok { return failedFused(1, &monoRes.error); };
+        specialized = monoRes.program;
+        sendChecked = programHasSendPack(&specialized);
+        if sendChecked {
+            issue = checkConcreteSendPacks(&specialized, &original);
+            if size(&issue.bytes) != 0 { return failedFused(2, &issue); };
+        };
+        meta = [];
+        if specialized.checked {
+            m = checkedMeta(&specialized);
+            if !m.ok { return failedFused(1, &m.message); };
+            meta = m.rows;
+        } else {
+            meta = storageMeta(&specialized);
+        };
+        receipt = outputFull(&specialized);
+        runtime = ghostProgramAt(ownershipRows(&receipt, &meta));
+        if runtime.out is Option::None { return failedFused(1, String::fromStr("the ownership input is not the MIR as data")); };
+        if prune { full = specialized; };
+        rtOut = runtime.out;
+        program = (rtOut as Option::Some).value;
+        dpMono = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_mono"), &spMono);
+    } else {
+        if prune { return failedFused(1, String::fromStr("post-ownership pruning requires full MIR version 3")); };
+        input = [];
+        for i in 1..size(lines) { input.push(clone(get(lines, i))); };
+        runtime = ghostProgramAt(input);
+        if runtime.out is Option::None { return failedFused(1, String::fromStr("the ownership input is not the MIR as data")); };
+        rtOut = runtime.out;
+        program = (rtOut as Option::Some).value;
+    };
+    if programHasDuplicateLocal(&program) { return failedFused(2, String::fromStr("duplicate local id")); };
+    if programHasMisplacedPack(&program) { return failedFused(2, String::fromStr("packclosure needs an assignment to a local")); };
+    if !blocksWellFormed(&program) {
+        return refusedOwnership(String::fromStr("the ownership input has a negative block id, no block 0, or a jump to a block that is not there"), prune);
+    };
+    spOwn = profStart(prof);
+    owned = insertOwnership(program);
+    dpOwn = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_ownership"), &spOwn);
+    if size(owned.errors) > 0 {
+        err = String::new();
+        for i in 0..size(owned.errors) {
+            if i > 0 { dn = err.pushByte(toByte(10)); };
+            de = err.pushStr(get(&owned.errors, i));
+        };
+        return refusedOwnership(&err, prune);
+    };
+    spStrip = profStart(prof);
+    native = stripProgramGhosts(owned.program);
+    dpStrip = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_strip"), &spStrip);
+    spVer = profStart(prof);
+    problem = verifyProgramWithCaptureCheck(&native, verifyMode = 2, sendChecked);
+    dpVer = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_verify"), &spVer);
+    if size(problem.bytes) > 0 { return failedFused(2, &problem); };
+    if prune {
+        spPrune = profStart(prof);
+        native = pruneOwnedForEmit(full, native);
+        dpPrune = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_prune"), &spPrune);
+    };
+    return FusedEmit { status: 0, error: String::new(), program: native, sendChecked: sendChecked, optStart: optStart };
+};
+
+// Zero-copy typed mono + ownership + verify + prune directly on an owned FullProgram (no fullAtFrom parse).
+fn prepareFusedEmitDirect(progIn: FullProgram, verifyMode: Int, prune: Bool) -> FusedEmit ~ {
+    prof = profIsEnabled();
+    spMono = profStart(prof);
+    if programHasDuplicateFullLocal(&progIn) { return failedFused(2, String::fromStr("duplicate local id")); };
+    original = captureDefinitionEvidence(&progIn);
+    monoRes = monomorphize(progIn);
+    if !monoRes.ok { return failedFused(1, &monoRes.error); };
+    specialized = monoRes.program;
+    sendChecked = programHasSendPack(&specialized);
+    if sendChecked {
+        issue = checkConcreteSendPacks(&specialized, &original);
+        if size(&issue.bytes) != 0 { return failedFused(2, &issue); };
+    };
+    meta = [];
+    if specialized.checked {
+        m = checkedMeta(&specialized);
+        if !m.ok { return failedFused(1, &m.message); };
+        meta = m.rows;
+    } else {
+        meta = storageMeta(&specialized);
+    };
+    receipt = outputFull(&specialized);
+    runtime = ghostProgramAt(ownershipRows(&receipt, &meta));
+    if runtime.out is Option::None { return failedFused(1, String::fromStr("the ownership input is not the MIR as data")); };
+    full = if prune { specialized } else { noFull() };
+    program = (runtime.out as Option::Some).value;
+    dpMono = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_mono"), &spMono);
+    if programHasDuplicateLocal(&program) { return failedFused(2, String::fromStr("duplicate local id")); };
+    if programHasMisplacedPack(&program) { return failedFused(2, String::fromStr("packclosure needs an assignment to a local")); };
+    if !blocksWellFormed(&program) {
+        return refusedOwnership(String::fromStr("the ownership input has a negative block id, no block 0, or a jump to a block that is not there"), prune);
+    };
+    spOwn = profStart(prof);
+    owned = insertOwnership(program);
+    dpOwn = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_ownership"), &spOwn);
+    if size(owned.errors) > 0 {
+        err = String::new();
+        for i in 0..size(owned.errors) {
+            if i > 0 { err = err.concatStr("\n"); };
+            err = err.concat(get(&owned.errors, i));
+        };
+        return refusedOwnership(&err, prune);
+    };
+    spStrip = profStart(prof);
+    native = stripProgramGhosts(owned.program);
+    dpStrip = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_strip"), &spStrip);
+    spVer = profStart(prof);
+    problem = verifyProgramWithCaptureCheck(&native, verifyMode = 2, sendChecked);
+    dpVer = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_verify"), &spVer);
+    if size(problem.bytes) > 0 { return failedFused(2, &problem); };
+    if prune {
+        spPrune = profStart(prof);
+        native = pruneOwnedForEmit(full, native);
+        dpPrune = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_prune"), &spPrune);
+    };
+    return FusedEmit { status: 0, error: String::new(), program: native, sendChecked: sendChecked, optStart: 2 };
+};
