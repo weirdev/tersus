@@ -19,7 +19,7 @@ import mir::pack::body { PackSpread, movesClosureCaptures, operandLocal };
 import mir::pack::expand { expandPack };
 import mir::pack::numbers { decimalFits };
 import mir::copies::keys { CopyBinding, CopyInstance, CopyKey, boundCallOf, companionCheckOf, concreteKey, copyKeyId, instanceAt, instanceAtIndexed, instanceIndexMap, nameOf, renderCopyType, typeBigness, withPackBoundCallDefs };
-import mir::copies::keys { CopiesResult, CopyAncestor, CopyCx, CopyMade, CopyNeed, DispatchEdge, appendDispatch, copyFind };
+import mir::copies::keys { CopiesResult, CopyAncestor, CopyCx, CopyMade, CopyNeed, CopyShared, DispatchEdge, appendDispatch, copyFind };
 import mir::copies::calls { stripImplicitRegionCopy };
 import mir::copies::transform { ForwardedBoundCall, PlainCopyHeader, ResolvedGhostCalls, plainCopyHeader, resolveGhostBoundCalls, transformFunction, transformGhostContractFunction };
 import mir::copies::finish { finishCopies, finishIndex, retained, usedNames };
@@ -32,7 +32,7 @@ import mir::mono::functions { MonoKey, monoGeneric, monoSection, monoInstantiate
 
 struct ForwardedFact { pub factIdx: Int, pub rootShape: List<Token> };
 struct GhostElideInfo { pub canElide: Bool, pub bodyBoundCalls: List<ForwardedBoundCall>, pub extraFacts: List<ForwardedFact> };
-struct CopySources { pub functions: HashMap<String, Int>, pub bounded: HashMap<String, Int>, pub order: List<String>, pub boundCalls: HashMap<String, Int>, pub checkForImpl: HashMap<String, String>, pub fnDefs: HashMap<String, Int>, pub ghostFns: HashSet<String>, pub lifted: HashSet<String>, pub boundedFactIdxs: HashMap<String, List<Int>> };
+struct CopySources { pub functions: HashMap<String, Int>, pub bounded: HashMap<String, Int>, pub order: List<String>, pub boundCalls: HashMap<String, Int>, pub checkForImpl: HashMap<String, String>, pub fnDefs: HashMap<String, Int>, pub ghostFns: HashSet<String>, pub lifted: HashSet<String>, pub boundedFactIdxs: HashMap<String, List<Int>>, pub traitImplFns: List<Int>, pub blanketFns: List<Int> };
 struct CopyBuild { pub done: HashSet<String>, pub facts: List<FullRecord>, pub factIdx: HashMap<String, Int>, pub made: List<CopyMade>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub elideCache: HashMap<String, GhostElideInfo>, pub error: String };
 struct RecordableOwner { pub owner: String, pub needs: List<CopyNeed> };
 struct CopyBody {
@@ -215,14 +215,20 @@ fn prepareCopies(program: FullProgram, lifted: &HashSet<String>, boundCalls: &Ha
 };
 fn copySources(program: &FullProgram) -> CopySources ~ {
     functions = HashMap::new(); bounded = HashMap::new(); names = [];
+    let traitImplFns: List<Int> = [];
+    let blanketFns: List<Int> = [];
     for i in 0..size(&program.functions) {
         fun = &get(program.functions, i); n = textAt(&(*fun).header, 1);
-        names.push(clone(n)); functions.insert(n, i);
+        if n.startsWith("<") && n.contains(">>::") {
+            traitImplFns.push(i);
+            if n.startsWith("<$blanket as ") { blanketFns.push(i); };
+        };
+        names.push(clone(n)); functions.insertIfAbsent(n, i);
     };
     lifted = HashSet::new();
     for i in 0..size(&program.bounded) {
         br = &get(program.bounded, i);
-        bounded.insert(clone((*br).name), i);
+        bounded.insertIfAbsent(clone((*br).name), i);
         for ln in boundedLifted(br) { lifted.insert(clone(ln)); };
     };
     ghostFns = HashSet::new();
@@ -235,7 +241,7 @@ fn copySources(program: &FullProgram) -> CopySources ~ {
         boundedFactIdxs.insert(clone((*bfRec).name), prev);
     };
     dSn = sortStringsInPlace(&mut names);
-    return CopySources { functions: functions, bounded: bounded, order: names, boundCalls: defBoundCallMap(&program.defs), checkForImpl: defCheckNameForImplNameMap(&program.defs), fnDefs: defFnIndexMap(&program.defs), ghostFns: ghostFns, lifted: lifted, boundedFactIdxs: boundedFactIdxs };
+    return CopySources { functions: functions, bounded: bounded, order: names, boundCalls: defBoundCallMap(&program.defs), checkForImpl: defCheckNameForImplNameMap(&program.defs), fnDefs: defFnIndexMap(&program.defs), ghostFns: ghostFns, lifted: lifted, boundedFactIdxs: boundedFactIdxs, traitImplFns: traitImplFns, blanketFns: blanketFns };
 };
 fn originalCopyNames(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>) -> HashMap<String, String> ~ {
     names = [];
@@ -1298,6 +1304,87 @@ fn appendExtraFacts(program: &FullProgram, cx: &CopyCx, extraFacts: &List<Forwar
     };
     return factRows;
 };
+fn finishGhostElided(
+    program: &FullProgram,
+    sources: &CopySources,
+    elideInfo: &GhostElideInfo,
+    generic: &FullFunction,
+    key: &CopyKey,
+    lifted: &List<String>,
+    cx: &CopyCx,
+    hdrRef: &List<Token>,
+    arena: List<AstNode>,
+    resolved: ResolvedGhostCalls
+) -> CopyStep ~ {
+    copied = transformGhostContractFunction(program, cx, generic, hdrRef, arena, resolved);
+    if !copied.error.eqStr("") { return failedCopyStep(program, copied.error); };
+    ferr = frameRefusal(program, &key.function, &cx.copy, generic, &copied.fun);
+    if !ferr.eqStr("") { return failedCopyStep(program, ferr); };
+    needs = copied.needs;
+    companion = companionCheckOf(&sources.checkForImpl, &key.function);
+    if companion is Option::Some {
+        cn = (companion as Option::Some).value;
+        if HashMap::contains(&sources.bounded, &cn) {
+            needs.push(CopyNeed { key: CopyKey { defId: HashMap::lookup(&sources.fnDefs, &cn, 0 - 1), function: cn, ..clone(*key) }, chain: clone(cx.chain) });
+        };
+    };
+    facts = copyBodyFacts(program, sources, cx, key, lifted, needs);
+    if !facts.error.eqStr("") { return failedCopyStep(program, facts.error); };
+    factRows = appendExtraFacts(program, cx, &elideInfo.extraFacts, facts.rows);
+    return CopyStep { facts: factRows, made: CopyMade { generic: clone(key.function), implCopyName: String::new(), fun: copied.fun, lifted: [], liftedOrigNames: [] }, needs: facts.needs, dispatch: copied.dispatch, arena: copied.arena, error: String::new() };
+};
+fn copyOneElidedWithCx(
+    program: &FullProgram,
+    sources: &CopySources,
+    elideInfo: &GhostElideInfo,
+    generic: &FullFunction,
+    key: &CopyKey,
+    lifted: &List<String>,
+    cx: &CopyCx,
+    headerChanged: Bool,
+    header: List<Token>,
+    arena: List<AstNode>
+) -> CopyStep ~ {
+    if headerChanged {
+        resolvedCalls = resolveGhostBoundCalls(program, &sources.functions, cx, generic, &header, &elideInfo.bodyBoundCalls);
+        if resolvedCalls is Option::Some {
+            return finishGhostElided(program, sources, elideInfo, generic, key, lifted, cx, &header, arena, (resolvedCalls as Option::Some).value);
+        };
+        bodyFun = clone(*generic);
+        bodyFun.header = header;
+        return transformCopyFamily(program, program, sources, cx, key, lifted, bodyFun, arena);
+    };
+    resolvedCalls = resolveGhostBoundCalls(program, &sources.functions, cx, generic, &generic.header, &elideInfo.bodyBoundCalls);
+    if resolvedCalls is Option::Some {
+        return finishGhostElided(program, sources, elideInfo, generic, key, lifted, cx, &generic.header, arena, (resolvedCalls as Option::Some).value);
+    };
+    return transformCopyFamily(program, program, sources, cx, key, lifted, clone(*generic), arena);
+};
+fn copyOneElided(
+    program: &FullProgram,
+    sources: &CopySources,
+    named: &HashMap<String, String>,
+    instMap: &HashMap<String, Int>,
+    elideInfo: &GhostElideInfo,
+    generic: &FullFunction,
+    params: &List<String>,
+    key: &CopyKey,
+    lifted: &List<String>,
+    sizeArgs: List<CopyBinding>,
+    copy: String,
+    chain: List<CopyAncestor>,
+    arena: List<AstNode>
+) -> CopyStep ~ {
+    ph = plainCopyHeader(program, generic, params, key);
+    ghostSh = CopyShared {
+        named: &*named, instances: &*instMap, boundCalls: &sources.boundCalls,
+        checkForImpl: &sources.checkForImpl, fnDefs: &sources.fnDefs,
+        functions: &sources.functions, bounded: &sources.bounded,
+        traitImplFns: &sources.traitImplFns, blanketFns: &sources.blanketFns
+    };
+    ghostCx = CopyCx { sh: &ghostSh, types: ph.types, sizes: sizeArgs, lifted: HashMap::new(), copy: copy, chain: chain, blockTypes: HashMap::new(), localTypes: HashMap::new() };
+    return copyOneElidedWithCx(program, sources, elideInfo, generic, key, lifted, &ghostCx, ph.headerChanged, ph.header, arena);
+};
 fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, need: &CopyNeed, arena: List<AstNode>, elideCache: &mut HashMap<String, GhostElideInfo>) -> CopyStep ~ {
     key = clone(need.key); f = &key.function; copy = nameOf(named, &key);
     gi = HashMap::lookup(&sources.functions, f, -1); bi = HashMap::lookup(&sources.bounded, f, -1);
@@ -1346,33 +1433,7 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
         };
         eIdx = elideCache.lookupIndex(f);
         if eIdx >= 0 && (*elideCache.valueRefAt(eIdx)).canElide {
-            ph = plainCopyHeader(program, generic, &params, &key);
-            cx = CopyCx { named: clone(*named), instances: clone(*instMap), boundCalls: clone(sources.boundCalls), checkForImpl: clone(sources.checkForImpl), fnDefs: clone(sources.fnDefs), types: ph.types, sizes: sizeArgs, lifted: HashMap::new(), copy: copy, chain: chain, blockTypes: HashMap::new(), localTypes: HashMap::new() };
-            hdrRef = if ph.headerChanged { &ph.header } else { &generic.header };
-            eRef0 = elideCache.valueRefAt(eIdx);
-            resolvedCalls = resolveGhostBoundCalls(program, &sources.functions, &cx, generic, hdrRef, &(*eRef0).bodyBoundCalls);
-            if resolvedCalls is Option::Some {
-                copied = transformGhostContractFunction(program, &cx, generic, hdrRef, arena, (resolvedCalls as Option::Some).value);
-                if !copied.error.eqStr("") { return failedCopyStep(program, copied.error); };
-                ferr = frameRefusal(program, &key.function, &cx.copy, generic, &copied.fun);
-                if !ferr.eqStr("") { return failedCopyStep(program, ferr); };
-                needs = copied.needs;
-                companion = companionCheckOf(&sources.checkForImpl, &key.function);
-                if companion is Option::Some {
-                    cn = (companion as Option::Some).value;
-                    if HashMap::contains(&sources.bounded, &cn) {
-                        needs.push(CopyNeed { key: CopyKey { defId: HashMap::lookup(&sources.fnDefs, &cn, 0 - 1), function: cn, ..clone(key) }, chain: clone(cx.chain) });
-                    };
-                };
-                facts = copyBodyFacts(program, sources, &cx, &key, &lifted, needs);
-                if !facts.error.eqStr("") { return failedCopyStep(program, facts.error); };
-                eRef = elideCache.valueRefAt(eIdx);
-                factRows = appendExtraFacts(program, &cx, &(*eRef).extraFacts, facts.rows);
-                return CopyStep { facts: factRows, made: CopyMade { generic: clone(key.function), implCopyName: String::new(), fun: copied.fun, lifted: [], liftedOrigNames: [] }, needs: facts.needs, dispatch: copied.dispatch, arena: copied.arena, error: String::new() };
-            };
-            bodyFun = clone(generic);
-            if ph.headerChanged { bodyFun.header = ph.header; };
-            return transformCopyFamily(program, program, sources, &cx, &key, &lifted, bodyFun, arena);
+            return copyOneElided(program, sources, named, instMap, elideCache.valueRefAt(eIdx), generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
         };
     };
     body = if size(packs) >= 1 {
@@ -1390,12 +1451,26 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
         liftedNames.insert(clone(n), ln);
     };
     if size(packs) = 0 {
-        cx = CopyCx { named: clone(*named), instances: clone(*instMap), boundCalls: clone(sources.boundCalls), checkForImpl: clone(sources.checkForImpl), fnDefs: clone(sources.fnDefs), types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
+        sh = CopyShared {
+            named: &*named, instances: &*instMap, boundCalls: &sources.boundCalls,
+            checkForImpl: &sources.checkForImpl, fnDefs: &sources.fnDefs,
+            functions: &sources.functions, bounded: &sources.bounded,
+            traitImplFns: &sources.traitImplFns, blanketFns: &sources.blanketFns
+        };
+        cx = CopyCx { sh: &sh, types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
         return transformCopyFamily(program, program, sources, &cx, &key, &lifted, body.fun, body.arena);
     };
     extraDefs = withPackBoundCallDefs(&program.defs, get(&packs, 0), size(key.types) - size(fixed));
     expanded = withPackInstances(program, body.spreads, extraDefs);
-    cx = CopyCx { named: clone(*named), instances: instanceIndexMap(&expanded), boundCalls: defBoundCallMap(&expanded.defs), checkForImpl: clone(sources.checkForImpl), fnDefs: clone(sources.fnDefs), types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
+    expInstances = instanceIndexMap(&expanded);
+    expBoundCalls = defBoundCallMap(&expanded.defs);
+    expSh = CopyShared {
+        named: &*named, instances: &expInstances, boundCalls: &expBoundCalls,
+        checkForImpl: &sources.checkForImpl, fnDefs: &sources.fnDefs,
+        functions: &sources.functions, bounded: &sources.bounded,
+        traitImplFns: &sources.traitImplFns, blanketFns: &sources.blanketFns
+    };
+    cx = CopyCx { sh: &expSh, types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
     return transformCopyFamily(program, &expanded, sources, &cx, &key, &lifted, body.fun, body.arena);
 };
 struct LiftedCopies { pub funs: List<FullFunction>, pub originals: List<Int>, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub error: String };
@@ -1459,7 +1534,7 @@ fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &
             origImplName = defCanonicalName(&program.defs, kd.targetDef);
             if size(&origImplName.bytes) > 0 {
                 implKey = CopyKey { defId: kd.targetDef, function: origImplName, types: clone(key.types), sizes: clone(key.sizes) };
-                implCopyName = nameOf(&cx.named, &implKey);
+                implCopyName = nameOf((*cx.sh).named, &implKey);
             };
         };
     };
@@ -1570,7 +1645,7 @@ fn copyBodyFacts(program: &FullProgram, sources: &CopySources, cx: &CopyCx, key:
                                 target = concreteKey(&sources.fnDefs, &instance);
                                 if target is Option::None { return CopiedFacts { rows: [], needs: [], error: String::fromStr("internal compiler error: a copy of ").concat(&key.function).concatStr(" makes ").concat(&callee).concatStr(" for types that are not all known") }; };
                                 tv = (target as Option::Some).value;
-                                if at < size(owned) { owned.set(at, name(nameOf(&cx.named, &tv))); };
+                                if at < size(owned) { owned.set(at, name(nameOf((*cx.sh).named, &tv))); };
                                 needs.push(CopyNeed { key: tv, chain: clone(cx.chain) });
                             } else {
                                 if !HashMap::contains(&sources.functions, &callee) { return CopiedFacts { rows: [], needs: [], error: String::fromStr("internal compiler error: the checked facts of ").concat(&key.function).concatStr(" name ").concat(&callee).concatStr(", which the program does not have") }; };
@@ -1968,9 +2043,14 @@ fn monomorphizeInvariantsMore(
                         bindsOpt = genericStructCopyBindings(gRow, ts);
                         if pidOpt is Option::Some && bindsOpt is Option::Some {
                             (bTypes, bSizes) = (bindsOpt as Option::Some).value;
+                            invSh = CopyShared {
+                                named: &*named, instances: &*instMap, boundCalls: &sources.boundCalls,
+                                checkForImpl: &sources.checkForImpl, fnDefs: &sources.fnDefs,
+                                functions: &sources.functions, bounded: &sources.bounded,
+                                traitImplFns: &sources.traitImplFns, blanketFns: &sources.blanketFns
+                            };
                             invCx = CopyCx {
-                                named: clone(named), instances: clone(instMap), boundCalls: clone(sources.boundCalls),
-                                checkForImpl: clone(sources.checkForImpl), fnDefs: clone(sources.fnDefs),
+                                sh: &invSh,
                                 types: bTypes, sizes: bSizes, lifted: HashMap::new(), copy: clone(inst),
                                 chain: [], blockTypes: HashMap::new(), localTypes: HashMap::new()
                             };
@@ -2166,7 +2246,13 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
     program = prepareCopies(program, &sources.lifted, &sources.boundCalls);
     fIdx = finishIndex(&program);
     retainedSet = retained(&program, &fIdx, &allBounded, &allMade);
-    rootCx = CopyCx { named: clone(named), instances: clone(instMap), boundCalls: clone(sources.boundCalls), checkForImpl: clone(sources.checkForImpl), fnDefs: clone(sources.fnDefs), types: [], sizes: [], lifted: HashMap::new(), copy: String::new(), chain: [], blockTypes: HashMap::new(), localTypes: HashMap::new() };
+    rootSh = CopyShared {
+        named: &named, instances: &instMap, boundCalls: &sources.boundCalls,
+        checkForImpl: &sources.checkForImpl, fnDefs: &sources.fnDefs,
+        functions: &sources.functions, bounded: &sources.bounded,
+        traitImplFns: &sources.traitImplFns, blanketFns: &sources.blanketFns
+    };
+    rootCx = CopyCx { sh: &rootSh, types: [], sizes: [], lifted: HashMap::new(), copy: String::new(), chain: [], blockTypes: HashMap::new(), localTypes: HashMap::new() };
     roots = []; arena = clone(program.arena); needs = []; dispatch = [];
     for n in &sources.order {
         if !HashMap::contains(&sources.bounded, n) && !HashSet::contains(&sources.lifted, n) {
