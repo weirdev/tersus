@@ -298,3 +298,429 @@ flags = if !before && (emptyTry is Option::None) && after && setOk = 1 { 1 } els
 return flags * 1000 + a + b + gotTry;
 
 END
+CASE async_locks / AsyncMutex / non-Copy String and List<Int> across OS threads
+KIND run-eq
+EXPECT 5
+1106
+
+SOURCE 1162
+import std::future::future { blockOn };
+import std::async::locks { AsyncMutex };
+
+ms = AsyncMutex::new(String::fromStr("hello"));
+ms2 = ms.clone();
+ts = Thread::spawn(move fn() -> Int ~ {
+    g = blockOn(ms2.lock());
+    d = g.withMut(fn(s: &mut String) -> Int {
+        *s = (*s).clone().concatStr("-world");
+        return size(&(*s).bytes);
+    });
+    du = g.unlock();
+    return d;
+});
+ds = ts.join();
+gs = blockOn(ms.lock());
+okStr = gs.withRef(fn(s: &String) -> Bool => s.eqStr("hello-world"));
+oldStr = gs.replace(String::fromStr("replaced"));
+okOld = oldStr.eqStr("hello-world");
+curStr = gs.get();
+okCur = curStr.eqStr("replaced");
+dus = gs.unlock();
+
+ml = AsyncMutex::new([1, 2]);
+ml2 = ml.clone();
+tl = Thread::spawn(move fn() -> Int ~ {
+    g = blockOn(ml2.lock());
+    d = g.withMut(fn(xs: &mut List<Int>) -> Int { xs.push(3); return size(xs); });
+    du = g.unlock();
+    return d;
+});
+dl = tl.join();
+gl = blockOn(ml.lock());
+sum = gl.withRef(fn(xs: &List<Int>) -> Int {
+    s = 0;
+    for x in xs { s = s + x; };
+    return s;
+});
+dul = gl.unlock();
+ok = if okStr && okOld && okCur && ds = 11 && dl = 3 { 1 } else { 0 };
+return ok * 1100 + sum;
+
+END
+CASE async_locks / AsyncRwLock / non-Copy String and List<Int> concurrent reads and exclusive write
+KIND run-eq
+EXPECT 5
+1130
+
+SOURCE 993
+import std::future::future { blockOn };
+import std::async::locks { AsyncRwLock };
+
+rw = AsyncRwLock::new([10, 20]);
+r1 = blockOn(rw.read());
+r2 = blockOn(rw.read());
+n1 = r1.withRef(fn(xs: &List<Int>) -> Int => size(xs));
+got2 = r2.get();
+n2 = size(&got2);
+dr1 = r1.unlock();
+dr2 = r2.unlock();
+
+rw2 = rw.clone();
+t = Thread::spawn(move fn() -> Int ~ {
+    w = blockOn(rw2.write());
+    d = w.withMut(fn(xs: &mut List<Int>) -> Int { xs.push(100); return size(xs); });
+    du = w.unlock();
+    return d;
+});
+dt = t.join();
+r3 = blockOn(rw.read());
+tot = r3.withRef(fn(xs: &List<Int>) -> Int {
+    s = 0;
+    for x in xs { s = s + x; };
+    return s;
+});
+dr3 = r3.unlock();
+
+rws = AsyncRwLock::new(String::fromStr("init"));
+ws = blockOn(rws.write());
+prev = ws.replace(String::fromStr("next"));
+dws = ws.unlock();
+rs = blockOn(rws.read());
+okS = prev.eqStr("init") && rs.get().eqStr("next");
+drs = rs.unlock();
+ok = if n1 = 2 && n2 = 2 && dt = 3 && okS { 1 } else { 0 };
+return ok * 1000 + tot;
+
+END
+CASE async_locks / AsyncOnceCell / non-Copy String wait, tryGet, and withRef across threads
+KIND run-eq
+EXPECT 5
+1011
+
+SOURCE 860
+import std::core::types { Option };
+import std::future::future { blockOn };
+import std::async::combinators { join2 };
+import std::async::locks { AsyncOnceCell };
+
+let cell: AsyncOnceCell<String> = AsyncOnceCell::new();
+c2 = cell.clone();
+t = Thread::spawn(move fn() -> Int ~ {
+    first = c2.set(String::fromStr("config-v1"));
+    second = c2.set(String::fromStr("ignored"));
+    return if first && !second { 1 } else { 0 };
+});
+(a, b) = blockOn(join2(cell.wait(), cell.wait()));
+setOk = t.join();
+dInit = blockOn(cell.waitInitialized());
+lenRef = cell.withRef(0, fn(s: &String) -> Int => size(&s.bytes));
+gotTry = match cell.tryGet() {
+    Option::Some { value: s } => s.eqStr("config-v1"),
+    Option::None => false,
+};
+ok = if a.eqStr("config-v1") && b.eqStr("config-v1") && setOk = 1 && dInit = 0 && gotTry { 1 } else { 0 };
+return ok * 1000 + lenRef + 2;
+
+END
+CASE async_locks / AsyncRwLock / @sharesInner refuses sending Cell<Int> across Thread::spawn
+KIND check-fail
+EXPECT 13
+Thread::spawn
+SOURCE 222
+import std::cell { Cell };
+import std::async::locks { AsyncRwLock };
+
+rw = AsyncRwLock::new(Cell::new(1));
+rw2 = rw.clone();
+t = Thread::spawn(move fn() -> Int ~ {
+    g = rw2.tryRead();
+    return 0;
+});
+return t.join();
+
+END
+CASE async_locks / MutexValGuard / dropping Mutex while guard is live is refused
+KIND check-fail
+EXPECT 8
+borrowed
+SOURCE 176
+import std::sync::locks { Mutex };
+
+fn dropM(m: Mutex<Int>) -> Int [{ }] [{ }] { return 0; };
+m = Mutex::new(1);
+g = m.lockVal();
+d = dropM(m);
+du = g.unlock();
+return d + du;
+
+END
+CASE async_locks / AsyncRwLock / reader-barge drop wakes leading queued reader
+KIND run-eq
+EXPECT 4
+110
+
+SOURCE 1816
+import std::core::types { Option };
+import std::atomic::atomic { AtomicInt, Ordering, rmw64Add };
+import std::task::task { Poll, RawWakerVTable, RawWaker, Waker, Context };
+import std::future::future { pollOnce, blockOn };
+import std::async::locks { AsyncRwLock };
+
+fn noOp(d: Addr<Byte>) -> Int [{ }] [{ }] { return 0; };
+fn bumpW(d: Addr<Byte>) -> Int [{ }] [{ }] {
+    x = rmw64Add(Addr::toInt(d), 1, Ordering::SeqCst);
+    return 0;
+};
+
+woke = AtomicInt::new(0);
+r2Waker = Waker::fromRaw(RawWaker {
+    data: Addr::fromInt(woke.rawAddr()),
+    vtable: RawWakerVTable { tag: 401, cloneFn: noOp, wakeFn: bumpW, wakeByRefFn: bumpW, dropFn: noOp },
+});
+cxNoop = Context::fromWaker(Waker::noop());
+cxR2 = Context::fromWaker(r2Waker);
+
+rw = AsyncRwLock::new(10);
+r1 = blockOn(rw.read());
+w1 = rw.write();
+pw1 = pollOnce(&mut w1, &mut cxNoop);   // wq = [W1]
+r2 = rw.read();
+pr2 = pollOnce(&mut r2, &mut cxR2);     // wq = [W1, R2]
+dr1 = r1.unlock();                      // pops W1 -> wq = [R2], readers = 0, writer = false
+// A barging reader acquires before W1 polls, then drops while R2 is at head of wq!
+bargeOpt = rw.tryRead();
+gotBarge = match bargeOpt {
+    Option::Some { value: bg } => { d = bg.unlock(); 1 },
+    Option::None => 0,
+};
+// R2's waker must have been woken by bg.unlock(), and both R2 and W1 must poll Ready!
+wokeCnt = woke.load(Ordering::SeqCst);
+r2Poll = pollOnce(&mut r2, &mut cxR2);
+val = match r2Poll {
+    Poll::Ready { value: r2G } => { v = r2G.get(); d = r2G.unlock(); v },
+    Poll::Pending => 0,
+};
+w1Poll = pollOnce(&mut w1, &mut cxNoop);
+w1Ready = match w1Poll {
+    Poll::Ready { value: w1G } => { d = w1G.unlock(); true },
+    Poll::Pending => false,
+};
+ok = if pw1.isPending() && pr2.isPending() && gotBarge = 1 && wokeCnt >= 1 && w1Ready { 1 } else { 0 };
+return ok * 100 + val;
+
+END
+CASE async_locks / AsyncNotify / double notifyOne wakes both waiters and stolen permit emits no phantom permit
+KIND run-eq
+EXPECT 4
+111
+
+SOURCE 1260
+import std::task::task { Waker, Context };
+import std::future::future { ready, pollOnce, blockOn };
+import std::async::combinators { select2 };
+import std::async::locks { AsyncNotify };
+
+cx = Context::fromWaker(Waker::noop());
+
+// 1. Double notifyOne() with two queued waiters must deliver permits to BOTH waiters
+n = AsyncNotify::new();
+f1 = n.notified();
+f2 = n.notified();
+p1 = pollOnce(&mut f1, &mut cx);
+p2 = pollOnce(&mut f2, &mut cx);
+dn1 = n.notifyOne();
+dn2 = n.notifyOne();
+r1 = pollOnce(&mut f1, &mut cx);
+r2 = pollOnce(&mut f2, &mut cx);
+okDouble = p1.isPending() && p2.isPending() && r1.isReady() && r2.isReady();
+
+// 2. Stolen permit + cancelled waiter must NOT fabricate a phantom permit
+n2 = AsyncNotify::new();
+g1 = n2.notified();
+pg1 = pollOnce(&mut g1, &mut cx);
+dn3 = n2.notifyOne(); // pops g1, permits = 1
+stealer = n2.notified();
+pSteal = pollOnce(&mut stealer, &mut cx); // steals permit -> permits = 0
+sel = blockOn(select2(ready(1), g1)); // g1 drops after permit already consumed
+after = n2.notified();
+pAfter = pollOnce(&mut after, &mut cx); // must stay Pending!
+okNoPhantom = pg1.isPending() && pSteal.isReady() && sel.isLeft() && pAfter.isPending();
+
+return (if okDouble { 100 } else { 0 }) + (if okNoPhantom { 11 } else { 0 });
+
+END
+CASE async_locks / AsyncRwWriteGuard / re-entrant withRef calling get does not trap
+KIND run-eq
+EXPECT 3
+12
+
+SOURCE 307
+import std::future::future { blockOn };
+import std::async::locks { AsyncRwLock };
+
+rw = AsyncRwLock::new(String::fromStr("abcdef"));
+w = blockOn(rw.write());
+tot = w.withRef(fn(s: &String) -> Int {
+    nested = w.get();
+    return size(&s.bytes) + size(&nested.bytes);
+});
+du = w.unlock();
+return tot + du;
+
+END
+CASE async_locks / AsyncRwLock / W1 -> R1 -> W2 popped reader acquires ahead of queued W2
+KIND run-eq
+EXPECT 4
+177
+
+SOURCE 1631
+import std::atomic::atomic { AtomicInt, Ordering, rmw64Add };
+import std::task::task { Poll, RawWakerVTable, RawWaker, Waker, Context };
+import std::future::future { pollOnce, blockOn };
+import std::async::locks { AsyncRwLock };
+
+fn noOp(d: Addr<Byte>) -> Int [{ }] [{ }] { return 0; };
+fn bumpW(d: Addr<Byte>) -> Int [{ }] [{ }] {
+    x = rmw64Add(Addr::toInt(d), 1, Ordering::SeqCst);
+    return 0;
+};
+
+w2Woke = AtomicInt::new(0);
+cxNoop = Context::fromWaker(Waker::noop());
+cxW2 = Context::fromWaker(Waker::fromRaw(RawWaker {
+    data: Addr::fromInt(w2Woke.rawAddr()),
+    vtable: RawWakerVTable { tag: 402, cloneFn: noOp, wakeFn: bumpW, wakeByRefFn: bumpW, dropFn: noOp },
+}));
+
+rw = AsyncRwLock::new(33);
+w1 = blockOn(rw.write());
+r1 = rw.read();
+pr1 = pollOnce(&mut r1, &mut cxNoop);   // wq = [R1]
+w2 = rw.write();
+pw2 = pollOnce(&mut w2, &mut cxW2);     // wq = [R1, W2]
+// w1 unlocks: pops R1 leaving W2 at front of wq!
+dw1 = w1.unlock();
+// R1 was already popped so pollOnce MUST succeed even though W2 is at front of wq!
+r1Poll = pollOnce(&mut r1, &mut cxNoop);
+gotR1 = match r1Poll {
+    Poll::Ready { value: rg } => { v = rg.get(); d = rg.unlock(); v },
+    Poll::Pending => 0,
+};
+// Dropping R1 must wake W2 and allow W2 to acquire immediately!
+w2WokeCnt = w2Woke.load(Ordering::SeqCst);
+w2Poll = pollOnce(&mut w2, &mut cxW2);
+gotW2 = match w2Poll {
+    Poll::Ready { value: wg0 } => { wg = wg0; d1 = wg.set(44); v = wg.get(); d2 = wg.unlock(); v },
+    Poll::Pending => 0,
+};
+ok = if pr1.isPending() && pw2.isPending() && gotR1 = 33 && gotW2 = 44 && w2WokeCnt >= 1 { 1 } else { 0 };
+return ok * 100 + gotR1 + gotW2;
+
+END
+CASE async_locks / AsyncNotify / cancelling 1 of 3 popped waiters preserves permits for both remaining waiters
+KIND run-eq
+EXPECT 4
+111
+
+SOURCE 898
+import std::task::task { Waker, Context };
+import std::future::future { ready, pollOnce, blockOn };
+import std::async::combinators { select2 };
+import std::async::locks { AsyncNotify };
+
+cx = Context::fromWaker(Waker::noop());
+n = AsyncNotify::new();
+f1 = n.notified();
+f2 = n.notified();
+f3 = n.notified();
+p1 = pollOnce(&mut f1, &mut cx);
+p2 = pollOnce(&mut f2, &mut cx);
+p3 = pollOnce(&mut f3, &mut cx);
+// Pop all 3 waiters (permits = 3, wq empty)
+d1 = n.notifyOne();
+d2 = n.notifyOne();
+d3 = n.notifyOne();
+// Cancel f1 before polling -> permits must drop 3 -> 2 (NOT clamp to 1!)
+sel = blockOn(select2(ready(1), f1));
+r2 = pollOnce(&mut f2, &mut cx);
+r3 = pollOnce(&mut f3, &mut cx);
+f4 = n.notified();
+p4 = pollOnce(&mut f4, &mut cx);
+ok = p1.isPending() && p2.isPending() && p3.isPending() && sel.isLeft() && r2.isReady() && r3.isReady() && p4.isPending();
+return if ok { 111 } else { 0 };
+
+END
+CASE async_locks / AsyncMutexGuard / nested withRef and get do not trap
+KIND run-eq
+EXPECT 4
+115
+
+SOURCE 672
+import std::future::future { blockOn };
+import std::async::locks { AsyncMutex, AsyncMutexGuard };
+
+fn readViaRef(g: &AsyncMutexGuard<Int>) -> Int [{ }] [{ }] {
+    return g.withRef(fn(u: &Int) -> Int => *u + g.get());
+};
+
+m = AsyncMutex::new(21);
+g = blockOn(m.lock());
+sumGet = g.withRef(fn(v: &Int) -> Int => *v + g.get());
+sumNested = g.withRef(fn(v: &Int) -> Int => *v + readViaRef(&g));
+du1 = g.unlock();
+
+ms = AsyncMutex::new(String::fromStr("hello"));
+gs = blockOn(ms.lock());
+strTot = gs.withRef(fn(s: &String) -> Int {
+    nested = gs.get();
+    return size(&s.bytes) + size(&nested.bytes);
+});
+du2 = gs.unlock();
+
+return sumGet + sumNested + strTot + du1 + du2;
+
+END
+CASE async_locks / AsyncNotify / notifyAll reconciles popped permits without surplus
+KIND run-eq
+EXPECT 4
+111
+
+SOURCE 1256
+import std::task::task { Waker, Context };
+import std::future::future { pollOnce };
+import std::async::locks { AsyncNotify };
+
+cx = Context::fromWaker(Waker::noop());
+
+// 1. Two registered futures popped by 2x notifyOne(), then notifyAll() before repoll:
+//    both original futures complete via gen != sGen and leave 0 surplus permits for new futures.
+n1 = AsyncNotify::new();
+f1 = n1.notified();
+f2 = n1.notified();
+p1 = pollOnce(&mut f1, &mut cx);
+p2 = pollOnce(&mut f2, &mut cx);
+d1 = n1.notifyOne();
+d2 = n1.notifyOne();
+da1 = n1.notifyAll();
+r1 = pollOnce(&mut f1, &mut cx);
+r2 = pollOnce(&mut f2, &mut cx);
+f3 = n1.notified();
+f4 = n1.notified();
+r3 = pollOnce(&mut f3, &mut cx);
+r4 = pollOnce(&mut f4, &mut cx);
+ok1 = p1.isPending() && p2.isPending() && r1.isReady() && r2.isReady() && r3.isPending() && r4.isPending();
+
+// 2. Unqueued notifyOne() (stored = 1) followed by notifyAll():
+//    at most one newly created future completes Ready, and the next stays Pending.
+n2 = AsyncNotify::new();
+d3 = n2.notifyOne();
+da2 = n2.notifyAll();
+f5 = n2.notified();
+f6 = n2.notified();
+r5 = pollOnce(&mut f5, &mut cx);
+r6 = pollOnce(&mut f6, &mut cx);
+ok2 = r5.isReady() && r6.isPending();
+
+return (if ok1 { 100 } else { 0 }) + (if ok2 { 11 } else { 0 });
+
+END

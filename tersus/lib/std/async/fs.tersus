@@ -5,9 +5,11 @@ import std::core::types { List, Option, Result };
 import std::string { String };
 import std::core::ownership { Clone, Copy, Drop, NoRef };
 import std::core::storage { listByteSlicePtr, listByteFillFrom };
-import std::atomic::atomic { Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub };
+import std::arc { Arc };
+import std::atomic::atomic { AtomicInt, Ordering, load64Ord, rmw64Sub };
+import std::sync::locks { Mutex };
 import std::sys::linux {
-    pageAlloc, pageFree, isSysError, errIntr,
+    isSysError, errIntr,
     oRdonly, oWronly, oRdwr, oCreat, oExcl, oTrunc, oAppend, oCloexec,
     sysOpenAt, sysClose, sysPread, sysPwrite, sysWrite, sysFstat, sysFsync, sysFdatasync, sysFtruncate
 };
@@ -18,26 +20,38 @@ import std::fs::fs { Metadata, DirEntry, makeCPath, cpathPtr, parseStatBuf };
 import std::pool { PoolError, ThreadPool, DefaultIoPool, ioThreadPool };
 import std::async::blocking { BlockingFuture, spawnBlocking };
 import std::async::io { AsyncRead, AsyncWrite };
-import std::async::waiter { rawSpinLock, rawSpinUnlock, rawWqAlloc, rawWqFree, rawWqRegister, rawWqCancel, rawWqDrainAll, wakeAllWakers };
+import std::async::waiter {
+    WaiterEntry, WaitQueue, wqNew, wqRegister, wqCancel, wqDrainAll, wakeAllEntries
+};
 import std::task::task { Poll, Waker, Context };
 import std::future::future { Future };
 
 // ---------------- SharedFd (Strict 3-Rule ABA-Safe Close) ----------------
 //
-// Control page (`cell`, 4096 bytes):
-//   +0 : spinlock (u32)
-//   +8 : refs (i64 atomic, starts at 1)
-//   +16: fd (i64, immutable while refs > 0)
-//   +24: closeWq (i64 RawWaitQueue page, woken when refs drops to 1)
-//   +32: closed (i64: 0 = not yet closed, 1 = sysClose already invoked; never retried)
+// Backed by Arc<SharedFdInner> holding:
+//   - fd: immutable OS file descriptor while refs > 0
+//   - refs: atomic SharedFd reference count (starts at 1; transitions 2 -> 1 wake close waiters,
+//           1 -> 0 runs sysClose(fd) if not already claimed)
+//   - closeState: Mutex<SharedFdCloseState> holding `closed: Bool` and `wq: WaitQueue`
 //
 // Rules:
 //   1. Every worker syscall holds a SharedFd ref for the entire duration of the syscall.
 //   2. sysClose(fd) runs only when no other worker holds a ref (last decrement or refs == 1 in close).
-//   3. A failed sysClose marks closed = 1 and is never retried.
+//   3. A failed sysClose marks closed = true and is never retried.
+
+struct SharedFdCloseState {
+    closed: Bool,
+    wq: WaitQueue,
+};
+
+struct SharedFdInner {
+    fd: Int,
+    refs: AtomicInt,
+    closeState: Mutex<SharedFdCloseState>,
+};
 
 struct SharedFd {
-    cell: Int,
+    inner: Arc<SharedFdInner>,
 };
 
 struct AsyncFile {
@@ -45,80 +59,68 @@ struct AsyncFile {
 };
 
 fn sharedFdNew(fd: Int) -> SharedFd [{ }] [{ }] {
-    cell = pageAlloc(4096);
-    wq = rawWqAlloc();
-    d0 = store32Ord(cell, 0, Ordering::Relaxed);
-    d1 = store64Ord(cell + 8, 1, Ordering::Relaxed);
-    d2 = store64Ord(cell + 16, fd, Ordering::Relaxed);
-    d3 = store64Ord(cell + 24, wq, Ordering::Relaxed);
-    d4 = store64Ord(cell + 32, 0, Ordering::Relaxed);
-    return SharedFd { cell: cell };
-};
-
-fn sharedFdRelease(cell: Int) -> Int [{ }] [{ }] ~ {
-    if cell = 0 { return 0; };
-    dL = rawSpinLock(cell);
-    prev = rmw64Sub(cell + 8, 1, Ordering::AcqRel);
-    if prev = 2 {
-        // Exactly 1 ref remains (e.g. AsyncCloseFuture waiting for in-flight workers to drain).
-        wq = load64Ord(cell + 24, Ordering::Relaxed);
-        let ws: List<Waker> = if wq != 0 { rawWqDrainAll(wq) } else { [] };
-        dU = rawSpinUnlock(cell);
-        dW = wakeAllWakers(ws);
-        return 0;
-    };
-    if prev = 1 {
-        alreadyClosed = load64Ord(cell + 32, Ordering::Relaxed);
-        fd = load64Ord(cell + 16, Ordering::Relaxed);
-        wq = load64Ord(cell + 24, Ordering::Relaxed);
-        if alreadyClosed = 0 {
-            dCl = store64Ord(cell + 32, 1, Ordering::Release);
-        };
-        dU = rawSpinUnlock(cell);
-        if alreadyClosed = 0 && fd >= 0 {
-            // Rule 2 & 3: close once on last ref; never retry on error.
-            dc = sysClose(fd);
-        };
-        if wq != 0 { dw = rawWqFree(wq); };
-        dp = pageFree(cell, 4096);
-        return 0;
-    };
-    dU = rawSpinUnlock(cell);
-    return 0;
+    inn = Arc::new(SharedFdInner {
+        fd: fd,
+        refs: AtomicInt::new(1),
+        closeState: Mutex::new(SharedFdCloseState { closed: false, wq: wqNew() }),
+    });
+    return SharedFd { inner: inn };
 };
 
 impl Drop for SharedFd {
     fn drop(self: Self) -> Int ~ {
-        return sharedFdRelease(self.cell);
+        inn = &*self.inner;
+        refsAddr = (*inn).refs.rawAddr();
+        fd = (*inn).fd;
+        (ws, closeFd) = (*inn).closeState.withLock(move fn(self, st: &mut SharedFdCloseState) -> (List<WaiterEntry>, Int) {
+            prev = rmw64Sub(refsAddr, 1, Ordering::AcqRel);
+            if prev = 2 {
+                // Exactly 1 ref remains (e.g. AsyncCloseFuture waiting for in-flight workers to drain).
+                return (wqDrainAll(&mut (*st).wq), 0 - 1);
+            };
+            if prev = 1 {
+                if !(*st).closed {
+                    (*st).closed = true;
+                    return ([], fd);
+                };
+            };
+            return ([], 0 - 1);
+        });
+        if size(&ws) > 0 {
+            dW = wakeAllEntries(ws);
+        };
+        if closeFd >= 0 {
+            // Rule 2 & 3: close once on last ref; never retry on error.
+            dc = sysClose(closeFd);
+        };
+        return 0;
     };
 };
 
 impl SharedFd {
     fn share(self: &Self) -> Self [{ }] [{ }] {
-        d = rmw64Add(self.cell + 8, 1, Ordering::Relaxed);
-        return Self { cell: self.cell };
+        d = (*self.inner).refs.fetchAdd(1, Ordering::Relaxed);
+        return Self { inner: self.inner.clone() };
     };
 
     fn fd(self: &Self) -> Int [{ }] [{ }] {
-        return load64Ord(self.cell + 16, Ordering::Relaxed);
+        return (*self.inner).fd;
     };
 
     fn refs(self: &Self) -> Int [{ }] [{ }] {
-        return load64Ord(self.cell + 8, Ordering::Acquire);
+        return (*self.inner).refs.load(Ordering::Acquire);
     };
 
     // Claim the single close syscall if not already closed; returns fd (>= 0) if this caller owns close, else -1.
     fn claimClose(self: &Self) -> Int [{ }] [{ }] ~ {
-        dL = rawSpinLock(self.cell);
-        already = load64Ord(self.cell + 32, Ordering::Relaxed);
-        if already != 0 {
-            dU = rawSpinUnlock(self.cell);
-            return 0 - 1;
-        };
-        dCl = store64Ord(self.cell + 32, 1, Ordering::Release);
-        fd = load64Ord(self.cell + 16, Ordering::Relaxed);
-        dU = rawSpinUnlock(self.cell);
-        return fd;
+        fd = (*self.inner).fd;
+        return (*self.inner).closeState.withLock(move fn(self, st: &mut SharedFdCloseState) -> Int {
+            if (*st).closed {
+                return 0 - 1;
+            };
+            (*st).closed = true;
+            return fd;
+        });
     };
 };
 
@@ -324,11 +326,8 @@ impl Drop for AsyncCloseFuture {
         wid = self.waiterId;
         match self.sfd {
             Option::Some { value: sfdVal } => {
-                if wid > 0 && sfdVal.cell != 0 {
-                    dL = rawSpinLock(sfdVal.cell);
-                    wq = load64Ord(sfdVal.cell + 24, Ordering::Relaxed);
-                    if wq != 0 { dC = rawWqCancel(wq, wid); };
-                    dU = rawSpinUnlock(sfdVal.cell);
+                if wid > 0 {
+                    dC = (*sfdVal.inner).closeState.withLock(move fn(self, st: &mut SharedFdCloseState) -> Bool => wqCancel(&mut (*st).wq, wid));
                 };
             },
             Option::None => { },
@@ -374,24 +373,26 @@ impl Future for AsyncCloseFuture  {
                 return Poll::Ready { value: Result::Ok { value: 0 } };
             },
             Option::Some { value: sfd } => {
-                cell = sfd.cell;
-                dL = rawSpinLock(cell);
-                r = load64Ord(cell + 8, Ordering::Acquire);
-                if r > 1 {
-                    wq = load64Ord(cell + 24, Ordering::Relaxed);
-                    wid = if wq != 0 { rawWqRegister(wq, self.waiterId, cx.cloneWaker()) } else { 0 };
-                    self.waiterId = wid;
-                    dU = rawSpinUnlock(cell);
+                inn = &*sfd.inner;
+                refsAddr = (*inn).refs.rawAddr();
+                curWid = self.waiterId;
+                waker = cx.cloneWaker();
+                newWid = (*inn).closeState.withLock(move fn(self, st: &mut SharedFdCloseState) -> Int {
+                    r = load64Ord(refsAddr, Ordering::Acquire);
+                    if r > 1 {
+                        return wqRegister(&mut (*st).wq, curWid, waker);
+                    };
+                    if curWid > 0 {
+                        dC = wqCancel(&mut (*st).wq, curWid);
+                    };
+                    return 0;
+                });
+                if newWid > 0 {
+                    self.waiterId = newWid;
                     self.sfd = Option::Some { value: sfd };
-                    if wid = 0 { dw = cx.wakeByRef(); };
                     return Poll::Pending;
                 };
-                if self.waiterId > 0 {
-                    wq = load64Ord(cell + 24, Ordering::Relaxed);
-                    if wq != 0 { dC = rawWqCancel(wq, self.waiterId); };
-                    self.waiterId = 0;
-                };
-                dU = rawSpinUnlock(cell);
+                self.waiterId = 0;
                 fd = sfd.claimClose();
                 self.sfd = Option::Some { value: sfd };
                 if fd < 0 {

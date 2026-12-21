@@ -380,6 +380,35 @@ impl<T> MutexCore<T> {
         return ans;
     };
 
+    fn withRef<R, F: Fn(self, &T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] {
+        ghost db = self.acquireDataBlk();
+        r = Addr::getRef(self.dataPtr, 0, db);
+        res = f(r);
+        dr = self.releaseDataBlk(ghost db);
+        return res;
+    };
+
+    fn withMut<R, F: Fn(self, &mut T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] {
+        ghost db = self.acquireDataBlk();
+        (val, ghost eb) = Addr::take(self.dataPtr, 0, db);
+        res = f(&mut val);
+        dr = self.writeAndReleaseData(val, ghost eb);
+        return res;
+    };
+
+    fn set(self: &Self, value: T) -> Int [{ }] [{ }] {
+        ghost db = self.acquireDataBlk();
+        (oldVal, ghost eb) = Addr::take(self.dataPtr, 0, db);
+        return self.writeAndReleaseData(value, ghost eb);
+    };
+
+    fn replace(self: &Self, value: T) -> T [{ }] [{ }] {
+        ghost db = self.acquireDataBlk();
+        (oldVal, ghost eb) = Addr::take(self.dataPtr, 0, db);
+        dr = self.writeAndReleaseData(value, ghost eb);
+        return oldVal;
+    };
+
     fn tryTeardown(self: &Self) -> (Int, ghost MutexInvState<T>)
         [{ }]
         [{
@@ -410,6 +439,16 @@ impl<T> MutexCore<T> {
     };
 };
 
+impl<T: Clone> MutexCore<T> {
+    fn get(self: &Self) -> T [{ }] [{ }] {
+        ghost db = self.acquireDataBlk();
+        r = Addr::getRef(self.dataPtr, 0, db);
+        out = (*r).clone();
+        dr = self.releaseDataBlk(ghost db);
+        return out;
+    };
+};
+
 impl<T> Drop for MutexCore<T> {
     fn drop(self: Self) -> Int {
         dp = self.dataPtr;
@@ -431,6 +470,38 @@ struct Mutex<T> {
     backend: WaitBackend,
 };
 
+// Private immutable lock proof (never mutated between lockVal and unlock, so mutating
+// `MutexValGuard.value` never re-checks `(*owner).core.dataPtr`).
+linear struct MutexValLock<T> {
+    owner: &Mutex<T>,
+    tok: MutexToken,
+    ghost eb: Block<T>,
+} invariant [{
+    affirm base(eb) === (*owner).core.dataPtr;
+    affirm start(eb) = 0;
+    affirm cap(eb) = 1;
+    affirm count(eb) = 0;
+    affirm filled(eb, 0) = false;
+    affirm extent(origin(eb)) = 1;
+    affirm frac(eb) = full(eb);
+}];
+
+// Linear guard returned by `Mutex::lockVal`, borrowing its owning `Mutex<T>` so the mutex
+// cannot be dropped while locked and wrong-mutex unlock is unrepresentable.
+linear struct MutexValGuard<T> {
+    lock: MutexValLock<T>,
+    pub value: T,
+};
+
+impl<T> MutexValGuard<T> {
+    fn unlock(self: Self) -> Int [{ }] [{ }] {
+        MutexValGuard { lock: lk, value: val } = self;
+        MutexValLock { owner: owner, tok: tok, eb: eb } = lk;
+        dr = (*owner).core.writeAndReleaseData(val, ghost eb);
+        return unlockMutex(tok);
+    };
+};
+
 impl<T> Mutex<T> {
     fn withBackend(value: T, backend: WaitBackend) -> Self [{ }] [{ }] {
         return Self { state: AtomicU32::new(0), core: MutexCore::new(value), backend: backend };
@@ -446,6 +517,14 @@ impl<T> Mutex<T> {
 
     fn tryRawLock(self: &Self) -> TryMutexToken [{ }] [{ }] {
         return mutexTryLockAddr(self.state.rawAddr(), self.backend);
+    };
+
+    fn lockVal(self: &Self) -> MutexValGuard<T> from self [{ }] [{ }] ~ {
+        tok = mutexLockAddr(self.state.rawAddr(), self.backend);
+        ghost db = self.core.acquireDataBlk();
+        (val, ghost eb) = Addr::take(self.core.dataPtr, 0, db);
+        lk = MutexValLock<T> { owner: &*self, tok: tok, eb: eb };
+        return MutexValGuard<T> { lock: lk, value: val };
     };
 
     // Exclusive mutable access via `&self` (usable through `Arc<Mutex<T>>`).
@@ -1264,6 +1343,61 @@ impl<T> RwCore<T> {
         };
         ghost dDisc = discardEmptyRwState(st);
         return intrinsic::trap(102);
+    };
+
+    fn withRead<R, F: Fn(self, &T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] {
+        ghost share = self.acquireReadShare();
+        r = Addr::getRef(self.dataPtr, 0, share);
+        res = f(r);
+        dr = self.releaseReadShare(ghost share);
+        return res;
+    };
+
+    fn withWriteRef<R, F: Fn(self, &T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] {
+        ghost db = self.acquireWriteBlk();
+        r = Addr::getRef(self.dataPtr, 0, db);
+        res = f(r);
+        dr = self.releaseWriteBlk(ghost db);
+        return res;
+    };
+
+    fn withWrite<R, F: Fn(self, &mut T) -> R>(self: &Self, f: F) -> R [{ }] [{ }] {
+        ghost db = self.acquireWriteBlk();
+        (val, ghost eb) = Addr::take(self.dataPtr, 0, db);
+        res = f(&mut val);
+        dr = self.writeAndReleaseWrite(val, ghost eb);
+        return res;
+    };
+
+    fn writeSet(self: &Self, value: T) -> Int [{ }] [{ }] {
+        ghost db = self.acquireWriteBlk();
+        (oldVal, ghost eb) = Addr::take(self.dataPtr, 0, db);
+        return self.writeAndReleaseWrite(value, ghost eb);
+    };
+
+    fn writeReplace(self: &Self, value: T) -> T [{ }] [{ }] {
+        ghost db = self.acquireWriteBlk();
+        (oldVal, ghost eb) = Addr::take(self.dataPtr, 0, db);
+        dr = self.writeAndReleaseWrite(value, ghost eb);
+        return oldVal;
+    };
+};
+
+impl<T: Clone> RwCore<T> {
+    fn readGet(self: &Self) -> T [{ }] [{ }] {
+        ghost share = self.acquireReadShare();
+        r = Addr::getRef(self.dataPtr, 0, share);
+        out = (*r).clone();
+        dr = self.releaseReadShare(ghost share);
+        return out;
+    };
+
+    fn writeGet(self: &Self) -> T [{ }] [{ }] {
+        ghost db = self.acquireWriteBlk();
+        r = Addr::getRef(self.dataPtr, 0, db);
+        out = (*r).clone();
+        dr = self.releaseWriteBlk(ghost db);
+        return out;
     };
 };
 

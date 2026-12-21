@@ -1,8 +1,7 @@
 import std::core::ownership { Drop };
 import std::core::types { Option };
-import std::atomic::atomic { Ordering, fence, load32Ord, store32Ord, rmw32Xchg, cmpxchg32Raw, store64Ord, rmw64Add, rmw64Sub };
+import std::atomic::atomic { Ordering, load32Ord, store32Ord, rmw32Xchg, cmpxchg32Raw, rmw64Add, rmw64Sub };
 import std::sync::park { waitWord, wakeOne };
-import std::sys::linux { pageAlloc, pageFree };
 import std::task::task { Poll, RawWakerVTable, RawWaker, Waker, Context };
 
 // Generic postcondition predicate over an output value `Out`, usable by any trait (e.g. `Future`, `Iterator`, `Stream`).
@@ -90,12 +89,16 @@ fn pollOnce<F: Future>(f: &mut F, cx: &mut Context) -> Poll<F::Output> [{ }] [{ 
     return f.poll(&mut *cx);
 };
 
-// ---- Single-task parking executor (`blockOn`) ----
+// ---- Reusable single-task Parker and parking executor (`blockOn`) ----
 //
-// Parker layout (anonymous page via `pageAlloc(4096)` / `pageFree(base, 4096)` so `dropFn`
-// is terminating, lock-free, thread-safe, and independent of the caller's allocator region):
-//   offset 0: 32-bit atomic state: 0 = EMPTY, 1 = NOTIFIED, 2 = WAITING
-//   offset 8: 64-bit atomic refcount (starts at 2: 1 for `ParkerGuard`, 1 for `Context`'s `Waker`)
+// Backed by a pooled `Addr::alloc(2)` block managed by `atomic_invariant shared ParkerSlot`:
+//   word 0 (offset 0): low 32-bit atomic state: 0 = EMPTY, 1 = NOTIFIED, 2 = WAITING
+//   word 1 (offset 8): 64-bit atomic refcount (starts at 2: 1 for `Parker`, 1 for its paired `Waker`)
+
+atomic_invariant shared ParkerSlot(state: Int) {
+    invariant [{ affirm state >= 0; affirm state <= 2; }];
+    step [{ affirm new >= 0; affirm new <= 2; }];
+};
 
 fn parkerCloneFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
     base = Addr::toInt(data);
@@ -114,11 +117,10 @@ fn parkerWakeByRefFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
 
 fn parkerDropFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
     base = Addr::toInt(data);
-    prev = rmw64Sub(base + 8, 1, Ordering::Release);
-    if prev = 1 {
-        d1 = fence(Ordering::Acquire);
-        d2 = pageFree(base, 4096);
-    };
+    // Attach a verified ParkerSlot handle (rc >= 2), consume the Waker's ref, and let
+    // ParkerSlot::drop run the final AcqRel decrement and verified Addr::free on rc == 1.
+    slot = ParkerSlot::attachShared(Addr::fromInt(base));
+    d = rmw64Sub(base + 8, 1, Ordering::Relaxed);
     return 0;
 };
 
@@ -128,30 +130,44 @@ fn parkerWakeFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
     return 0;
 };
 
-fn parkerPark(base: Int) -> Int [{ }] [{ }] ~ {
-    // Fast path: consume an already-posted notification (including self-wake during poll).
-    c1 = cmpxchg32Raw(base, 1, 0, Ordering::Acquire, Ordering::Relaxed);
-    if c1 = 1 { return 0; };
-    // Transition EMPTY (0) -> WAITING (2); if a concurrent wake set NOTIFIED (1), consume it.
-    c2 = cmpxchg32Raw(base, 0, 2, Ordering::Acquire, Ordering::Relaxed);
-    if c2 = 1 {
+struct Parker {
+    slot: ParkerSlot,
+};
+
+impl Parker {
+    fn new() -> (Self, Waker) [{ }] [{ }] {
+        slot = ParkerSlot::new(0);
+        base = Addr::toInt(slot.rawWordAddr());
+        d = rmw64Add(base + 8, 1, Ordering::Relaxed);
+        w = Waker::fromRaw(RawWaker {
+            data: Addr::fromInt(base),
+            vtable: RawWakerVTable {
+                tag: 1,
+                cloneFn: parkerCloneFn,
+                wakeFn: parkerWakeFn,
+                wakeByRefFn: parkerWakeByRefFn,
+                dropFn: parkerDropFn,
+            },
+        });
+        return (Self { slot: slot }, w);
+    };
+
+    fn park(self: &Self) -> Int [{ }] [{ }] ~ {
+        base = Addr::toInt(self.slot.rawWordAddr());
+        // Fast path: consume an already-posted notification (including self-wake during poll).
+        c1 = cmpxchg32Raw(base, 1, 0, Ordering::Acquire, Ordering::Relaxed);
+        if c1 = 1 { return 0; };
+        // Transition EMPTY (0) -> WAITING (2); if a concurrent wake set NOTIFIED (1), consume it.
+        c2 = cmpxchg32Raw(base, 0, 2, Ordering::Acquire, Ordering::Acquire);
+        if c2 = 1 {
+            d = store32Ord(base, 0, Ordering::Relaxed);
+            return 0;
+        };
+        while load32Ord(base, Ordering::Acquire) = 2 [{ }] ~ {
+            d = waitWord(base, 2);
+        };
         d = store32Ord(base, 0, Ordering::Relaxed);
         return 0;
-    };
-    while load32Ord(base, Ordering::Acquire) = 2 [{ }] ~ {
-        d = waitWord(base, 2);
-    };
-    d = store32Ord(base, 0, Ordering::Relaxed);
-    return 0;
-};
-
-struct ParkerGuard {
-    base: Int,
-};
-
-impl Drop for ParkerGuard {
-    fn drop(self: Self) -> Int {
-        return parkerDropFn(Addr::fromInt(self.base));
     };
 };
 
@@ -160,27 +176,14 @@ impl Drop for ParkerGuard {
 fn blockOn<F: Future>(f: F) -> F::Output [{ }] [{
     affirm Future::spec(f) is Option::Some => SpecPred::holds((Future::spec(f) as Option::Some).value, return) = true;
 }] ~ {
-    base = pageAlloc(4096);
-    d1 = store32Ord(base, 0, Ordering::Relaxed);
-    d2 = store64Ord(base + 8, 2, Ordering::Relaxed);
-    guard = ParkerGuard { base: base };
-    waker = Waker::fromRaw(RawWaker {
-        data: Addr::fromInt(base),
-        vtable: RawWakerVTable {
-            tag: 1,
-            cloneFn: parkerCloneFn,
-            wakeFn: parkerWakeFn,
-            wakeByRefFn: parkerWakeByRefFn,
-            dropFn: parkerDropFn,
-        },
-    });
+    (parker, waker) = Parker::new();
     cx = Context::fromWaker(waker);
     fut = f;
     while true [{ affirm Future::spec(fut) === Future::spec(f); }] ~ {
         res = fut.poll(&mut cx);
         match res {
             Poll::Ready { value: v } => { return v; },
-            Poll::Pending => { d = parkerPark(base); },
+            Poll::Pending => { d = parker.park(); },
         };
     };
     res2 = fut.poll(&mut cx);
