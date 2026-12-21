@@ -47,7 +47,7 @@ Every parallel pass must preserve these invariants:
 
 ## 5. Move-Checker & Dataflow Discipline (`lib/mir/moves/`)
 
-- **Prune dead locals at block exits (`pruneDeadMoveState`):** compute per-block liveness (`localLiveness`, imported from `lib/mir/encode/analysis.tersus`) and prune temporaries outside the transitive closure of `liveOut` + return local `0` + params + held roots across `parents`, `through`, `reborrowedThrough`, `loans`, `extraLoans`, `fieldLoans`, `views`, `may`, and `exact`.
+- **Prune dead locals at block exits (`pruneDeadMoveState`):** compute per-block liveness (`localLiveness`, imported from `lib/mir/analysis/liveness.tersus`) and prune temporaries outside the transitive closure of `liveOut` + return local `0` + params + held roots across `parents`, `through`, `reborrowedThrough`, `loans`, `extraLoans`, `fieldLoans`, `views`, `may`, and `exact`.
 - **Compare full state at control-flow joins:** always gate successor updates on `sameState` (which includes `consts` and `fnAlias`), never a shape-only comparison that could retain stale index constants or callee aliases across merging branches.
 - **Preserve `modelled` on fast paths:** any `assignStmt` fast path bypassing `assignLoanRule` (such as `use const`, `binary`, `isvariant`, `packclosure`, or constant `clone`/`asvariant`) must set `lrModelled = true` to match `makeNoneRule`, otherwise empty reference-bearing arrays (`Array<Wrap<'a>, 0> = #[]`) are wrongly rejected.
 

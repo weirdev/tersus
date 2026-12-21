@@ -1,0 +1,253 @@
+import std::core::types { Option };
+import std::bitset::bitset { BitSet };
+import std::interner::interner { Interner };
+import std::multimap::multimap { MultiMap };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token };
+import mir::full::full { FullBlock };
+import mir::full::tokens { integerAt, wordIs };
+import mir::support::order { sortedOrder, intAt };
+import mir::analysis::rows {
+    RefStepVal, parseRefSteps, operandLocalAt, operandLocalTok, blockTermLine, termSuccessors,
+    ParsedCall, parseCallTerm, rvalueOperands
+};
+
+struct LocalLiveTransfer { pub uses: List<Int>, pub def: Option<Int> };
+struct LocalLiveBlock {
+    pub id: Int,
+    pub successors: List<Int>,
+    pub statements: List<LocalLiveTransfer>,
+    pub terminator: LocalLiveTransfer
+};
+struct LocalBlockLiveness { pub afters: List<HashSet<Int>>, pub liveOut: HashSet<Int> };
+impl Clone for LocalBlockLiveness { };
+struct LocalLiveScan { pub liveIn: HashSet<Int>, pub result: LocalBlockLiveness };
+fn addLocalUse(uses: List<Int>, op: Option<Int>) -> List<Int> ~ {
+    if (op is Option::Some) { uses.push((op as Option::Some).value); return uses; };
+    return uses;
+};
+fn localRvalueUses(line: &List<Token>, at: Int) -> List<Int> ~ {
+    uses = [];
+    if wordIs(line, at, "borrow") || wordIs(line, at, "borrowmut") || wordIs(line, at, "takefield") || wordIs(line, at, "taketupleindex") {
+        uses.push(integerAt(line, at + 1).unwrapOr(0));
+    };
+    for op in rvalueOperands(line, at) { uses = addLocalUse(uses, operandLocalTok(op)); };
+    return uses;
+};
+fn localStmtTransfer(line: &List<Token>) -> LocalLiveTransfer ~ {
+    let noDef: Option<Int> = Option::None;
+    if wordIs(line, 0, "assign") || wordIs(line, 0, "peek") {
+        return LocalLiveTransfer { uses: localRvalueUses(line, 2), def: Option::Some { value: integerAt(line, 1).unwrapOr(0) } };
+    };
+    if wordIs(line, 0, "assignref") {
+        path = parseRefSteps(line, 2);
+        uses = localRvalueUses(line, path.next); uses.push(integerAt(line, 1).unwrapOr(0));
+        for step in &path.steps {
+            if step is RefStepVal::RefIndex {
+                uses = addLocalUse(uses, operandLocalTok((step as RefStepVal::RefIndex).op));
+            };
+        };
+        return LocalLiveTransfer { uses: uses, def: noDef };
+    };
+    return LocalLiveTransfer { uses: [], def: noDef };
+};
+fn localTermTransfer(term: &List<Token>, call: &ParsedCall) -> LocalLiveTransfer ~ {
+    uses = [];
+    if call.isCall {
+        uses = addLocalUse(uses, operandLocalTok(&call.calleeOp));
+        for op in &call.args { uses = addLocalUse(uses, operandLocalTok(op)); };
+    } else if wordIs(term, 0, "switch") {
+        uses = addLocalUse(uses, operandLocalAt(term, 1));
+    };
+    let defVal: Option<Int> = Option::None;
+    if call.isCall { defVal = Option::Some { value: call.dest }; };
+    return LocalLiveTransfer { uses: uses, def: defVal };
+};
+fn localLiveBlocks(blocks: &List<FullBlock>) -> List<LocalLiveBlock> ~ {
+    result = [];
+    for block in blocks {
+        stmts = [];
+        n = size(&block.lines);
+        if n > 0 {
+            for i in 0..n - 1 { stmts.push(localStmtTransfer(get(&block.lines, i))); };
+        };
+        result.push(localLiveBlock(block.id, blockTermLine(block), stmts));
+    };
+    return result;
+};
+fn localLiveBlock(id: Int, term: List<Token>, stmts: List<LocalLiveTransfer>) -> LocalLiveBlock ~ {
+    call = parseCallTerm(&term);
+    successors = [];
+    if call.isCall { successors = [call.nextBlock]; }
+    else { successors = termSuccessors(&term); };
+    return LocalLiveBlock { id: id, successors: successors, statements: stmts, terminator: localTermTransfer(&term, &call) };
+};
+fn localLiveBefore(after: HashSet<Int>, transfer: &LocalLiveTransfer) -> HashSet<Int> ~ {
+    before = after;
+    if (transfer.def is Option::Some) { before.remove((transfer.def as Option::Some).value); };
+    for local in &transfer.uses { before.insert(local); };
+    return before;
+};
+fn scanLocalLiveness(block: &LocalLiveBlock, out: HashSet<Int>) -> LocalLiveScan ~ {
+    live = localLiveBefore(clone(out), &block.terminator);
+    reversed = [];
+    i = size(&block.statements);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(block.statements); }] ~ {
+        i = i - 1;
+        reversed.push(clone(live));
+        live = localLiveBefore(live, get(&block.statements, i));
+    };
+    afters = [];
+    n = size(&reversed);
+    for j in 0..n { afters.push(clone(get(&reversed, n - 1 - j))); };
+    return LocalLiveScan { liveIn: live, result: LocalBlockLiveness { afters: afters, liveOut: out } };
+};
+
+struct BlockGenKill { pub gen: BitSet, pub kill: BitSet };
+fn bitSetToIdSet(bits: &BitSet, allIds: &List<Int>) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    m = size(allIds);
+    for li in bits.toList() {
+        if li >= 0 && li < m { out.insert(get(allIds, li)); };
+    };
+    return out;
+};
+fn applyLiveTransferGenKill(transfer: &LocalLiveTransfer, locals: &Interner<Int>, gk: BlockGenKill) -> BlockGenKill ~ {
+    gen = gk.gen;
+    kill = gk.kill;
+    if transfer.def is Option::Some {
+        di = locals.lookup((transfer.def as Option::Some).value);
+        if di >= 0 {
+            gen.remove(di);
+            kill.insert(di);
+        };
+    };
+    for u in &transfer.uses {
+        ui = locals.lookup(&u);
+        if ui >= 0 { gen.insert(ui); };
+    };
+    return BlockGenKill { gen: gen, kill: kill };
+};
+fn blockGenKill(block: &LocalLiveBlock, locals: &Interner<Int>, lCount: Int) -> BlockGenKill [{ affirm lCount >= 0; }] [{ }] ~ {
+    gk = BlockGenKill { gen: BitSet::withCapacity(lCount), kill: BitSet::withCapacity(lCount) };
+    gk = applyLiveTransferGenKill(&block.terminator, locals, gk);
+    i = size(&block.statements);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(block.statements); }] ~ {
+        i = i - 1;
+        gk = applyLiveTransferGenKill(get(&block.statements, i), locals, gk);
+    };
+    return gk;
+};
+fn computeLiveOutBits(nLocals: Int, succs: &List<Int>, liveIns: &List<BitSet>) -> BitSet [{ affirm nLocals >= 0; }] [{ }] ~ {
+    out = BitSet::withCapacity(nLocals);
+    nBlocks = size(liveIns);
+    for si in succs {
+        if si >= 0 && si < nBlocks {
+            out.unionWith(get(liveIns, si));
+        };
+    };
+    return out;
+};
+fn nextLiveInBits(nLocals: Int, succs: &List<Int>, gen: &BitSet, kill: &BitSet, liveIns: &List<BitSet>) -> BitSet [{ affirm nLocals >= 0; }] [{ }] ~ {
+    if size(succs) = 0 { return clone(gen); };
+    out = computeLiveOutBits(nLocals, succs, liveIns);
+    out.differenceWith(kill);
+    out.unionWith(gen);
+    return out;
+};
+
+// Callers can supply additional transfers without changing the worklist.
+fn solveLocalLiveness(blocks: &List<LocalLiveBlock>) -> HashMap<Int, LocalBlockLiveness> ~ {
+    bCount = size(blocks);
+    if bCount = 0 { return HashMap::new(); };
+    let blockIdx: HashMap<Int, Int> = HashMap::withCapacity(bCount);
+    ids = [];
+    for i in 0..bCount {
+        blk = get(blocks, i);
+        ids.push(blk.id);
+        blockIdx.insert(blk.id, i);
+    };
+    locals = Interner::new();
+    for i in 0..bCount {
+        blk = get(blocks, i);
+        for st in &blk.statements {
+            if st.def is Option::Some { locals.intern((st.def as Option::Some).value); };
+            for u in &st.uses { locals.intern(u); };
+        };
+        if blk.terminator.def is Option::Some { locals.intern((blk.terminator.def as Option::Some).value); };
+        for u in &blk.terminator.uses { locals.intern(u); };
+    };
+    lCount = locals.size();
+
+    denseSuccs = [];
+    densePreds = MultiMap::withCapacity(bCount);
+    for i in 0..bCount {
+        blk = get(blocks, i);
+        sList = [];
+        for succ in &blk.successors {
+            p5i37 = blockIdx.lookupIndex(&succ);
+            if p5i37 >= 0 {
+                si = *blockIdx.valueRefAt(p5i37);
+                if si >= 0 && si < bCount {
+                    sList.push(si);
+                    densePreds.insert(si, i);
+                };
+            };
+        };
+        denseSuccs.push(sList);
+    };
+
+    blockGen = [];
+    blockKill = [];
+    liveIns = [];
+    for i in 0..bCount {
+        gk = blockGenKill(get(blocks, i), &locals, lCount);
+        blockGen.push(gk.gen);
+        blockKill.push(gk.kill);
+        liveIns.push(BitSet::withCapacity(lCount));
+    };
+
+    inQueue = BitSet::withCapacity(bCount);
+    for i in 0..bCount { inQueue.insert(i); };
+    pending = sortedOrder(&ids);
+    while size(&pending) > 0 ~ {
+        i = intAt(&pending, size(&pending) - 1);
+        pending.pop();
+        inQueue.remove(i);
+        if i >= 0 && i < bCount && i < size(&denseSuccs) && i < size(&blockGen) && i < size(&blockKill) && i < size(&liveIns) {
+            newIn = nextLiveInBits(lCount, get(&denseSuccs, i), get(&blockGen, i), get(&blockKill, i), &liveIns);
+            if newIn != get(&liveIns, i) {
+                liveIns.set(i, newIn);
+                pcur = densePreds.headIndex(&i);
+                while pcur >= 0 && pcur < size(densePreds.valueList()) && pcur < size(densePreds.nextList()) ~ {
+                    predId = *densePreds.valueRefAt(pcur);
+                    if predId >= 0 && predId < bCount && inQueue.insert(predId) {
+                        pending.push(predId);
+                    };
+                    pcur = densePreds.nextIndex(pcur);
+                };
+            };
+        };
+    };
+
+    let results: HashMap<Int, LocalBlockLiveness> = HashMap::withCapacity(bCount);
+    for i in 0..bCount {
+        blk = get(blocks, i);
+        let outSet: HashSet<Int> = HashSet::new();
+        if i < size(&denseSuccs) {
+            succs = get(&denseSuccs, i);
+            if size(succs) > 0 {
+                outBits = computeLiveOutBits(lCount, succs, &liveIns);
+                outSet = bitSetToIdSet(&outBits, locals.itemList());
+            };
+        };
+        scan = scanLocalLiveness(blk, outSet);
+        results.insert(blk.id, scan.result);
+    };
+    return results;
+};
+fn localLiveness(blocks: &List<FullBlock>) -> HashMap<Int, LocalBlockLiveness> ~ {
+    inputs = localLiveBlocks(blocks);
+    return solveLocalLiveness(&inputs);
+};

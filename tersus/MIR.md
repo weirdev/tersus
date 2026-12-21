@@ -346,6 +346,11 @@ The checker resolves source `clone(x)` calls to the type's `Clone` implementatio
 - **Copy** (`isCopyType`) is Int, Byte, Bool, functions, an array of Copy, and a struct or enum that `CopyDef` named (with Copy fields for an instance of a struct with parameters). It is never moved.
 - **Positions.** Lowering writes `GhostPosition line column` (from the parser's `Mark`) before the statements it comes from and at the start of every block, so each error has a line; `stripPositions` takes them out, and no other pass sees one.
 
+Ordinary local liveness lives in `lib/mir/analysis/liveness.tersus`. The move
+checker uses its per-statement live-after sets and block live-out sets. The
+validation encoder uses the same solver, but collects proof, contract, and
+held-reference uses in `lib/mir/encode/analysis.tersus` before solving.
+
 `lib/std/lists/lists.tersus` and `lib/std/box/box.tersus` are compiler-owned module units,
 lowered with the same move and loan checks as other modules. Imported
 signature stubs remain present during those checks, then leave the unit.
