@@ -142,7 +142,10 @@ exponential expansion when Haskell reconstructs recursive syntax.
 
 Lists are typed links, not variable-length node records. For example,
 `StatementsEnd` has no fields; `StatementsCons HEAD TAIL` references a
-`Statement` and another `Statements` node. Other list kinds are `Names`,
+`Statement` and another `Statements` node. `Break` and `Continue` are
+argument-free statements. `LoopStep S` refers to the generated increment
+statement at the end of a counted loop, which a `continue` must run.
+Other list kinds are `Names`,
 `Values`, `Expressions`, `Validations`, `Proofs`, `Fields`, `Variants`,
 `ValueFields`, `Types`, `Args`, `TraitFns` and `Bounds`.
 

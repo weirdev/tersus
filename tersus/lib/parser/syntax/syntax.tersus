@@ -1531,7 +1531,52 @@ fn declaredCtorNode(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
     if size(matchedCtorName(&s, &base).bytes) = 0 { return fail(s, cat3(String::fromStr("Unknown struct or variant "), base, String::new())); };
     return ok(s, base);
 };
+fn valueBlockJumpsOut(st: &St, stmts: &List<Int>) -> Bool ~ {
+    for id in stmts {
+        node = nodeAt(st, id);
+        if node is AstNode::Statement {
+            stmt = (node as AstNode::Statement).value;
+            if stmt is AstStatement::Break || stmt is AstStatement::Continue { return true; };
+            if stmt is AstStatement::Block {
+                inner = statementsListIds(st, (stmt as AstStatement::Block).xs);
+                if valueBlockJumpsOut(st, &inner) { return true; };
+            };
+            if stmt is AstStatement::With {
+                inner = statementsListIds(st, (stmt as AstStatement::With).xs);
+                if valueBlockJumpsOut(st, &inner) { return true; };
+            };
+            if stmt is AstStatement::If {
+                branch = stmt as AstStatement::If;
+                if valueBlockJumpsOut(st, statementsListIds(st, branch.a)) || valueBlockJumpsOut(st, statementsListIds(st, branch.b)) { return true; };
+            };
+            if stmt is AstStatement::IfLet {
+                branch = stmt as AstStatement::IfLet;
+                if valueBlockJumpsOut(st, statementsListIds(st, branch.yes)) || valueBlockJumpsOut(st, statementsListIds(st, branch.no)) { return true; };
+            };
+            if stmt is AstStatement::LetElse {
+                if valueBlockJumpsOut(st, statementsListIds(st, (stmt as AstStatement::LetElse).otherwise)) { return true; };
+            };
+            if stmt is AstStatement::Match {
+                at = (stmt as AstStatement::Match).arms;
+                while at >= 0 ~ {
+                    armNode = nodeAt(st, at);
+                    if !(armNode is AstNode::FlatStmtArm) { at = -1; } else {
+                        arm = armNode as AstNode::FlatStmtArm;
+                        if valueBlockJumpsOut(st, statementsListIds(st, arm.body)) { return true; };
+                        at = arm.tail;
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
 fn scopedExpr(st: St, stmts: &List<Int>, value: Int) -> Res<Int> ~ {
+    // Check raw expressions here too: const bounds can be evaluated before elaboration.
+    if valueBlockJumpsOut(&st, stmts) {
+        if st.allowAtomicGhost { return fail(st, String::fromStr("loop control is not allowed inside a local(...) invariant block")); };
+        return fail(st, String::fromStr("loop control is only allowed inside a loop body and cannot jump out of a value block"));
+    };
     Res { st: next, out: valid } = statementsList(st, stmts);
     if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
     xs = (valid as Option::Some).value;
@@ -6570,6 +6615,9 @@ fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
             AstStatement::ImplTypeDef { n: a } => { isStruct = false; },
             AstStatement::ImplConstDef { n: a } => { isStruct = false; },
             AstStatement::ConstDef { n: a } => { isStruct = false; },
+            AstStatement::Break => { isStruct = false; },
+            AstStatement::Continue => { isStruct = false; },
+            AstStatement::LoopStep { s: a } => { isStruct = false; },
             AstStatement::ConstFnDef { n: a } => { isStruct = false; },
         };
     };
@@ -6883,6 +6931,14 @@ fn statement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         resultPartseValue = (resultPartseOk as Option::Some).value;
         s = resultPartseState;
         return stmtNode(s, AstStatement::Return { e: resultPartseValue });
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwBreak) {
+        s.pos = s.pos + 1;
+        return stmtNode(s, AstStatement::Break);
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwContinue) {
+        s.pos = s.pos + 1;
+        return stmtNode(s, AstStatement::Continue);
     };
     if atKind(sourceText, s, lex::TokenKind::KwIf) { return ifStatement(sourceText, s); };
     if atKind(sourceText, s, lex::TokenKind::KwWhile) { return whileStatement(sourceText, s); };
@@ -8041,7 +8097,11 @@ fn countingLoop(st: St, var: &String, lo: Int, hi: Int, inv: &List<Int>, body: &
     if scopedBodyOk is Option::None { return Res<List<Int>> { st: scopedBodyState, out: Option::None }; };
     scopedBodyValue = (scopedBodyOk as Option::Some).value;
     s = scopedBodyState;
-    loopBody = [scopedBodyValue, resultPartsstepValue];
+    latch = stmtNode(s, AstStatement::LoopStep { s: resultPartsstepValue });
+    Res { st: latchState, out: latchNode } = latch;
+    if latchNode is Option::None { return Res<List<Int>> { st: latchState, out: Option::None }; };
+    s = latchState;
+    loopBody = [scopedBodyValue, (latchNode as Option::Some).value];
     vs = validationsList(s, allInv); Res { st: resultPartsvsState, out: resultPartsvsOk } = vs;
     if resultPartsvsOk is Option::None { return Res<List<Int>> { st: resultPartsvsState, out: Option::None }; };
     resultPartsvsValue = (resultPartsvsOk as Option::Some).value;
@@ -11232,6 +11292,9 @@ fn statementAssignParts(st: &St, id: Int) -> List<Int> ~ {
             AstStatement::ImplTypeDef { n: a } => { out = []; },
             AstStatement::ImplConstDef { n: a } => { out = []; },
             AstStatement::ConstDef { n: a } => { out = []; },
+            AstStatement::Break => { out = []; },
+            AstStatement::Continue => { out = []; },
+            AstStatement::LoopStep { s: a } => { out = []; },
             AstStatement::ConstFnDef { n: a } => { out = []; },
         };
         return out;
