@@ -132,7 +132,7 @@ One type (`Str<'a>`, `Slice<'a, T>`), **zero separate `StaticStr` type**, and **
      - **Covariant (`'static` → scoped allowed):** top-level `&'a T` and read-only view structs `Slice<'a, T>` / `Str<'a>` passed by value.
      - **Invariant (`'static` → scoped FORBIDDEN):** `&mut T`, `List<T>`, `Box<T>`, `BoxSlice<T>`, `HashMap<K, V>`, `HashSet<K>`, `mem::replace`, and any mutable struct field. `matchType` (`lib/elaborate/core.tersus:309-310`) must preserve lifetime equality under `&mut` and type-constructor arguments, so a scoped `Str` can never be pushed into a `&mut List<Str<'static>>` or written into a `&mut Str<'static>`.
   2. **Interior-mutability ban for `.rodata` `&'static T` (H8):**
-     - `&'static T` backed by `.rodata` is permitted only for **interior-mutability-free** types (rejecting `AtomicU32`, `AtomicInt`, `AtomicBool`, and any struct transitively holding an atomic, since `AtomicInt::swap` takes `&self` at `lib/std/atomic/atomic.tersus:298`).
+     - `&'static T` backed by `.rodata` is permitted only for **interior-mutability-free** types (rejecting `@sharedMutable` types such as `AtomicU32`, `AtomicInt`, and `atomic_invariant`, `@lang("raw_cell")` `RawCell<T>`, `@localInvariant`, and any struct/enum/reference/container transitively containing them).
   3. **Explicit `from`-union join rule (H4):**
      - For `fn f<'a>(a: Str<'a>, b: Str<'a>) -> Str<'a>`:
        - Lifetime join is 2-point: `'static ⊔ 'static = 'static`; `'static ⊔ scoped = scoped`; `scoped ⊔ scoped = scoped`.
