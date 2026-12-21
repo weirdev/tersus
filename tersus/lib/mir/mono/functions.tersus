@@ -1,6 +1,6 @@
 import data::codec::codec { Token, isRegionParamName, regionParamBase, isLifetimeParamName, isInterfaceParamName, interfaceParamBase };
 import data::meta::meta { FnMeta, mirModelAttr };
-import data::defs::defs { DefEntry, LangItem, defIsLangTraitImpl, defIsLangTraitMethod, parseRegionAllocCall };
+import data::defs::defs { DefEntry, LangItem, defIsLangTraitImpl, defIsLangTraitMethod, defLangImplLookup, parseRegionAllocCall };
 import mir::full::full { FullRecord, FullBlock, FullFunction };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoLookupIndex, monoRenameLookupInto, monoRenameVariantTokens, monoRenameVariantTokensOwned, monoBind, monoBindStrSpan, monoBindSpan, monoTypeName, monoInstanceTypeName, monoSubstitute, monoSubstituteSpan, monoCompareText, monoCompareNames, monoCompareTypeLists , monoArgumentName };
@@ -1364,9 +1364,38 @@ fn monoExtractSizeArgsFromKind<'a>(argsStr: Str<'a>) -> List<String> ~ {
     };
     return out;
 };
+fn monoResolveAllocCallee(
+    defs: &List<DefEntry>,
+    typeDefIdx: &HashMap<String, Int>,
+    allocImplMap: &HashMap<String, String>,
+    allocTrait: &String,
+    kindName: &String,
+    baseKindOpt: &String,
+    method: &String
+) -> String ~ {
+    ownerId = HashMap::lookup(typeDefIdx, kindName, 0 - 1);
+    if ownerId < 0 && size(&baseKindOpt.bytes) > 0 {
+        ownerId = HashMap::lookup(typeDefIdx, baseKindOpt, 0 - 1);
+    };
+    resolved = defLangImplLookup(allocImplMap, defs, ownerId, method);
+    if size(&resolved.bytes) > 0 { return resolved; };
+    target = if size(&baseKindOpt.bytes) > 0 { baseKindOpt.asStr() } else { kindName.asStr() };
+    restLen = 7 + size(&allocTrait.bytes) + size(&method.bytes);
+    out = String { bytes: List::withCapacity(target.bytes.len + restLen + 1) };
+    dc0 = out.pushByte(toByte(60));
+    dc1 = out.pushStrView(target);
+    dc2 = out.pushStrView(" as ");
+    dc3 = out.pushStr(allocTrait);
+    dc4 = out.pushStrView(">::");
+    dc5 = out.pushStr(method);
+    return out;
+};
 fn monoRewriteRegionCallLines(
     line: &List<Token>,
     allocTrait: &String,
+    defs: &List<DefEntry>,
+    typeDefIdx: &HashMap<String, Int>,
+    allocImplMap: &HashMap<String, String>,
     regionKinds: &List<MonoBinding>,
     regionHandles: &List<MonoBinding>,
     locals: &List<FullRecord>,
@@ -1398,20 +1427,13 @@ fn monoRewriteRegionCallLines(
     if size(handleToks) = 0 { return unchanged; };
     handleLocal = full::tokens::textAt(&handleToks, 0);
     // If `kindName` is a generic allocator like `Fixed<64>`, `Pool<8, 16>`, or `TypedPool<Int, 64>`,
-    // strip `<...>` from the callee base and append only its integer size arguments as trailing `const int` operands.
-    restLen = 7 + size(&allocTrait.bytes) + size(&rac.method.bytes);
+    // resolve the base Allocator impl via DefTable and append integer size arguments as trailing `const int` operands.
     lt = kindName.find(toByte(60), 0);
     if lt >= 0 && lt + 2 < size(kindName.bytes) && get(kindName.bytes, size(kindName.bytes) - 1) = toByte(62) {
-        baseKind = kindName.sub(0, lt);
+        baseKind = kindName.sub(0, lt).toString();
         argsStr = kindName.sub(lt + 1, size(kindName.bytes) - 1);
         sizeArgs = monoExtractSizeArgsFromKind(argsStr);
-        newCallee = String { bytes: List::withCapacity(baseKind.bytes.len + restLen + 1) };
-        dc0 = newCallee.pushByte(toByte(60));
-        dc1 = newCallee.pushStrView(baseKind);
-        dc2 = newCallee.pushStrView(" as ");
-        dc3 = newCallee.pushStr(allocTrait);
-        dc4 = newCallee.pushStrView(">::");
-        dc5 = newCallee.pushStr(&rac.method);
+        newCallee = monoResolveAllocCallee(defs, typeDefIdx, allocImplMap, allocTrait, &kindName, &baseKind, &rac.method);
         at = 5;
         ops = [];
         for k in 0..count {
@@ -1428,13 +1450,8 @@ fn monoRewriteRegionCallLines(
         out = full::tokens::appendTokens(out, full::tokens::sliceTokens(line, at, size(line)));
         return RewrittenRegLines { lines: [out], extraLocals: [], nextLid: nextLid };
     };
-    newCallee = String { bytes: List::withCapacity(size(&kindName.bytes) + restLen + 1) };
-    dc0 = newCallee.pushByte(toByte(60));
-    dc1 = newCallee.pushStr(&kindName);
-    dc2 = newCallee.pushStrView(" as ");
-    dc3 = newCallee.pushStr(allocTrait);
-    dc4 = newCallee.pushStrView(">::");
-    dc5 = newCallee.pushStr(&rac.method);
+    noBase = String::new();
+    newCallee = monoResolveAllocCallee(defs, typeDefIdx, allocImplMap, allocTrait, &kindName, &noBase, &rac.method);
     out = [full::tokens::word(String::fromStr("call")), full::tokens::word(String::fromStr("const")), full::tokens::word(String::fromStr("fn")), full::tokens::name(newCallee), full::tokens::word(String::fromInt(count + 1))];
     out.push(full::tokens::word(String::fromStr("copy"))); out.push(full::tokens::word(handleLocal));
     return RewrittenRegLines { lines: [full::tokens::appendTokens(out, full::tokens::sliceTokens(line, 5, size(line)))], extraLocals: [], nextLid: nextLid };
@@ -1467,6 +1484,20 @@ fn monoNextLocalId(locals: &List<FullRecord>) -> Int ~ {
     return mx;
 };
 fn monoInstantiateWith(function: &FullFunction, key: &MonoKey, skipTypeRegs: &HashSet<String>, allocTrait: &String) -> FullFunction ~ {
+    let noDefs: List<DefEntry> = [];
+    let noTypeIdx: HashMap<String, Int> = HashMap::new();
+    let noAllocMap: HashMap<String, String> = HashMap::new();
+    return monoInstantiateWithDefs(function, key, skipTypeRegs, allocTrait, &noDefs, &noTypeIdx, &noAllocMap);
+};
+fn monoInstantiateWithDefs(
+    function: &FullFunction,
+    key: &MonoKey,
+    skipTypeRegs: &HashSet<String>,
+    allocTrait: &String,
+    defs: &List<DefEntry>,
+    typeDefIdx: &HashMap<String, Int>,
+    allocImplMap: &HashMap<String, String>
+) -> FullFunction ~ {
     types = []; sizes = []; values = []; removed = [];
     names = monoSection(&function.header, "typeparams");
     for i in 0..size(&names) { if i < size(&key.types) { p4v1 = MonoBinding { name: clone(get(&names, i)), tokens: clone(get(&key.types, i)) }; types.push(p4v1); }; };
@@ -1493,7 +1524,7 @@ fn monoInstantiateWith(function: &FullFunction, key: &MonoKey, skipTypeRegs: &Ha
                 rkey = clone(get(regionSnames, regIdx));
                 kname = regionParamBase(&s);
                 if kname.eqStr("System") {
-                    rtoks = [full::tokens::word(String::fromStr("rsys"))];
+                    rtoks = if isLifetimeParamName(&rkey) { [full::tokens::word(String::fromStr("lscoped"))] } else { [full::tokens::word(String::fromStr("rsys"))] };
                     sizes.push(MonoBinding { name: clone(rkey), tokens: clone(rtoks) });
                     regionKinds.push(MonoBinding { name: rkey, tokens: rtoks });
                 } else {
@@ -1517,10 +1548,10 @@ fn monoInstantiateWith(function: &FullFunction, key: &MonoKey, skipTypeRegs: &Ha
             sizeIdx = sizeIdx + 1;
         };
     };
-    // Any remaining regionSnames default to System
+    // Any remaining regionSnames default to System (or lscoped for lifetime params)
     while regIdx < size(regionSnames) [{ affirm regIdx >= 0; }] shrinks size(regionSnames) - regIdx {
         rkey = clone(get(regionSnames, regIdx));
-        rtoks = [full::tokens::word(String::fromStr("rsys"))];
+        rtoks = if isLifetimeParamName(&rkey) { [full::tokens::word(String::fromStr("lscoped"))] } else { [full::tokens::word(String::fromStr("rsys"))] };
         sizes.push(MonoBinding { name: clone(rkey), tokens: clone(rtoks) });
         regionKinds.push(MonoBinding { name: rkey, tokens: rtoks });
         regIdx = regIdx + 1;
@@ -1591,7 +1622,7 @@ fn monoInstantiateWith(function: &FullFunction, key: &MonoKey, skipTypeRegs: &Ha
                 l1 = if hasRenameOrVal { monoRenameLine(line, &values, &renames) } else { clone(*line) };
                 if size(&regionSnames) > 0 { l1 = monoRewriteHintLine(&l1, &regionSnames, &regionHandles); };
                 if size(&regionKinds) > 0 {
-                    rw = monoRewriteRegionCallLines(&l1, allocTrait, &regionKinds, &regionHandles, &locals, nextLid);
+                    rw = monoRewriteRegionCallLines(&l1, allocTrait, defs, typeDefIdx, allocImplMap, &regionKinds, &regionHandles, &locals, nextLid);
                     nextLid = rw.nextLid;
                     for nl in &rw.extraLocals { locals.push(clone(nl)); };
                     for rl in &rw.lines { lines.push(clone(rl)); };

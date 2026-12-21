@@ -7,7 +7,7 @@ import data::codec::codec { Token, FloatKind, floatKindFromWire, floatKindBits, 
 import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstExpressions, AstName, AstNames, AstNode, AstProof, AstProofs, AstStatement, AstStatements, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromTokens, mirModelAttr };
-import data::defs::defs { DefKind, LangItem, defByLangItem, defLangImplFnForOwner, defNameByLangItem };
+import data::defs::defs { DefKind, LangItem, defBaseDef, defBaseName, defByLangItem, defKindIsFn, defKindIsType, defLangImplFnForOwner, defNameByLangItem };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, ExecutionBlock, ExecutionEnd, ExecutionStep,
     LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest, TemplateNode, TemplateNodeKind,
@@ -571,6 +571,8 @@ struct StorageInfo {
     pub listName: String,
     pub boxName: String,
     pub boxDerefFns: List<String>,
+    pub boxDerefFnSet: HashSet<String>,
+    pub boxTypeNames: HashSet<String>,
     pub seqNames: List<String>,
     pub boxNames: List<String>,
     pub sliceNames: List<String>,
@@ -588,6 +590,8 @@ fn noStorage() -> StorageInfo ~ {
         listName: String::new(),
         boxName: String::new(),
         boxDerefFns: [],
+        boxDerefFnSet: HashSet::new(),
+        boxTypeNames: HashSet::new(),
         seqNames: [],
         boxNames: [],
         sliceNames: [],
@@ -618,6 +622,7 @@ fn isModelBoxName(storage: &StorageInfo, name: &String) -> Bool ~ {
     return storageHasName(&storage.boxNames, name);
 };
 fn isBoxDerefFn(storage: &StorageInfo, name: &String) -> Bool ~ {
+    if HashSet::contains(&storage.boxDerefFnSet, name) { return true; };
     for bd in &storage.boxDerefFns {
         n = size(&bd.bytes);
         if n > 0 {
@@ -872,6 +877,9 @@ fn ownerBaseName(owner: &String) -> String ~ {
 };
 fn fieldSymbol(storage: &StorageInfo, b: &BuildState, hasOwner: Bool, owner: &String, field: &String) -> ValidatorSymbol from field ~ {
     if !b.physical && hasOwner && (field.eqStr("addr") || field.eqStr("blk")) {
+        if HashSet::contains(&storage.boxTypeNames, owner) {
+            return ValidatorSymbol::BoxField { name: field.asStr() };
+        };
         base = ownerBaseName(owner);
         if isModelBoxName(storage, &base) {
             return ValidatorSymbol::BoxField { name: field.asStr() };
@@ -1465,32 +1473,71 @@ fn protocolStorageOf(program: &FullProgram) -> StorageInfo ~ {
     rc = defNameByLangItem(&program.defs, LangItem::RawCell);
     cp = defNameByLangItem(&program.defs, LangItem::CellPerm);
     let bds: List<String> = [];
+    let bdsSet: HashSet<String> = HashSet::new();
+    let boxTypeNames: HashSet<String> = HashSet::new();
+    let boxBaseDefs: HashSet<Int> = HashSet::new();
+    let boxDerefBaseDefs: HashSet<Int> = HashSet::new();
     let seqs: List<String> = [];
     let boxes: List<String> = [];
     let slices: List<String> = [];
     al = defNameByLangItem(&program.defs, LangItem::Allocator);
     sa = defNameByLangItem(&program.defs, LangItem::SystemAllocator);
     if size(&l.bytes) > 0 { seqs.push(clone(l)); };
-    if size(&b.bytes) > 0 { boxes.push(clone(b)); };
-    for de in &program.defs {
-        m = mirModelAttr(&de.attrs);
+    if size(&b.bytes) > 0 { boxes.push(clone(b)); boxTypeNames.insert(clone(b)); };
+    for di in 0..size(&program.defs) {
+        de = &get(program.defs, di);
+        m = mirModelAttr(&(*de).attrs);
         if m.eqStr("sequence") {
-            bn = ownerBaseName(&de.canonicalName);
+            bn = defBaseName(&program.defs, di);
             if size(&l.bytes) = 0 { l = clone(bn); };
             if !storageHasName(&seqs, &bn) { seqs.push(clone(bn)); };
-        } else if m.eqStr("box") || (de.originDef < 0 && de.langItem is Option::Some && (de.langItem as Option::Some).value = LangItem::Box) {
-            bn = ownerBaseName(&de.canonicalName);
+        } else if m.eqStr("box") || ((*de).originDef < 0 && (*de).langItem is Option::Some && ((*de).langItem as Option::Some).value = LangItem::Box) {
+            baseId = defBaseDef(&program.defs, di);
+            bn = defBaseName(&program.defs, di);
+            if baseId >= 0 { boxBaseDefs.insert(baseId); };
+            boxTypeNames.insert(clone(bn));
             if size(&b.bytes) = 0 { b = clone(bn); };
             if !storageHasName(&boxes, &bn) { boxes.push(clone(bn)); };
-            if de.originDef < 0 && de.kind = DefKind::Struct {
-                df = defLangImplFnForOwner(&program.defs, de.id, LangItem::Deref, String::fromStr("deref"));
-                if size(&df.bytes) > 0 && !storageHasName(&bds, &df) { bds.push(df); };
+            if (*de).originDef < 0 && (*de).kind = DefKind::Struct {
+                df = defLangImplFnForOwner(&program.defs, di, LangItem::Deref, String::fromStr("deref"));
+                if size(&df.bytes) > 0 && !HashSet::contains(&bdsSet, &df) {
+                    bdsSet.insert(clone(df));
+                    bds.push(df);
+                };
             };
         } else if m.eqStr("slice") {
-            bn = ownerBaseName(&de.canonicalName);
+            bn = defBaseName(&program.defs, di);
             if !storageHasName(&slices, &bn) { slices.push(clone(bn)); };
         } else if m.eqStr("boxDeref") {
-            if !storageHasName(&bds, &de.canonicalName) { bds.push(clone(de.canonicalName)); };
+            baseId = defBaseDef(&program.defs, di);
+            if baseId >= 0 { boxDerefBaseDefs.insert(baseId); };
+            if !HashSet::contains(&bdsSet, &(*de).canonicalName) {
+                bdsSet.insert(clone((*de).canonicalName));
+                bds.push(clone((*de).canonicalName));
+            };
+        };
+    };
+    if size(&bds) > 0 {
+        for di in 0..size(&program.defs) {
+            de = &get(program.defs, di);
+            if (*de).originDef < 0 && defKindIsFn((*de).kind) && HashSet::contains(&bdsSet, &(*de).canonicalName) {
+                boxDerefBaseDefs.insert(di);
+            };
+        };
+    };
+    for di in 0..size(&program.defs) {
+        de = &get(program.defs, di);
+        if defKindIsType((*de).kind) {
+            baseId = defBaseDef(&program.defs, di);
+            if baseId >= 0 && HashSet::contains(&boxBaseDefs, &baseId) {
+                boxTypeNames.insert(clone((*de).canonicalName));
+            };
+        } else if (*de).originDef >= 0 && defKindIsFn((*de).kind) {
+            baseId = defBaseDef(&program.defs, di);
+            if baseId >= 0 && HashSet::contains(&boxDerefBaseDefs, &baseId) && !HashSet::contains(&bdsSet, &(*de).canonicalName) {
+                bdsSet.insert(clone((*de).canonicalName));
+                bds.push(clone((*de).canonicalName));
+            };
         };
     };
     sysId = defByLangItem(&program.defs, LangItem::SystemAllocator);
@@ -1501,6 +1548,8 @@ fn protocolStorageOf(program: &FullProgram) -> StorageInfo ~ {
         listName: l,
         boxName: b,
         boxDerefFns: bds,
+        boxDerefFnSet: bdsSet,
+        boxTypeNames: boxTypeNames,
         seqNames: seqs,
         boxNames: boxes,
         sliceNames: slices,

@@ -5,7 +5,7 @@ import data::codec::codec { ClosureMode, GenericArg, Interface, Token, Size, Typ
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, isListMutationIntrinsic };
 import mir::verify::intrinsics { listElemOf, single, pairOf, listMutationWhy, listOpWhy };
 import data::meta::meta { FnKind };
-import data::defs::defs { defFnIndexMap, defLocalInvariantGenRole };
+import data::defs::defs { defBaseDef, defCanonicalName, defFnIndexMap, defLocalInvariantGenRole };
 
 // The MIR as data, checked for well-formedness by a program in Tersus: what MirVerify checks of a
 // program in the form `tersus mir --data` prints, or a pre-erasure program written by MirData: its
@@ -1089,7 +1089,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         },
         Rvalue::ReadField { o: o, name: name, field: field } => {
             otRf = operandTy(p, funcs, f, locals, o);
-            effCtor = if otRf.ok { specializedCtorName(funcs, name, &otRf.ty) } else { clone(name) };
+            effCtor = if otRf.ok { specializedCtorName(p, &funcs.ctorToDecl, name, &otRf.ty) } else { clone(name) };
             owner = ctorOwnerName(p, funcs, &effCtor);
             if size(&owner.bytes) = 0 { out = one("there is no constructor ".concatString(name)); }
             else {
@@ -1290,6 +1290,16 @@ fn verifyTypeStemView<'a>(name: Str<'a>) -> Str<'a> from name ~ {
     if lt >= 0 && lt <= name.bytes.len { return name.sub(0, lt); };
     return name.sub(0, name.bytes.len);
 };
+fn verifySameBaseType(p: &Program, aDefId: Int, aName: &String, bDefId: Int, bName: &String) -> Bool ~ {
+    if aDefId >= 0 && aDefId < size(&p.defs) && bDefId >= 0 && bDefId < size(&p.defs) {
+        return defBaseDef(&p.defs, aDefId) = defBaseDef(&p.defs, bDefId);
+    };
+    anv = aName.asStr();
+    bnv = bName.asStr();
+    aStem = verifyTypeStemView(anv);
+    bStem = verifyTypeStemView(bnv);
+    return aStem.same(bStem);
+};
 fn sameErasedFieldList(p: &Program, af: &List<Field>, bf: &List<Field>, seen: &mut HashSet<String>) -> Bool ~ {
     if size(af) != size(bf) { return false; };
     for i in 0..size(af) {
@@ -1484,11 +1494,9 @@ fn sameErasedNamedLayoutSeen(p: &Program, a: &Type, b: &Type, seen: &mut HashSet
     an = typeNamedKey(a);
     bn = typeNamedKey(b);
     if an = bn { return true; };
-    anv = an.asStr();
-    bnv = bn.asStr();
-    aStem = verifyTypeStemView(anv);
-    bStem = verifyTypeStemView(bnv);
-    if !aStem.same(bStem) { return false; };
+    aDefId = (a as Type::TNamed).defId;
+    bDefId = (b as Type::TNamed).defId;
+    if !verifySameBaseType(p, aDefId, &an, bDefId, &bn) { return false; };
     naArgs = &(a as Type::TNamed).args;
     nbArgs = &(b as Type::TNamed).args;
     pa = renderNamedArgsAsStrings(p, &an, naArgs);
@@ -1510,6 +1518,11 @@ fn sameErasedNamedLayoutSeen(p: &Program, a: &Type, b: &Type, seen: &mut HashSet
     if ia < 0 || ib < 0 || ia >= size(&p.types) || ib >= size(&p.types) { return false; };
     da = get(&p.types, ia);
     db = get(&p.types, ib);
+    if aDefId < 0 || aDefId >= size(&p.defs) || bDefId < 0 || bDefId >= size(&p.defs) {
+        effA = if aDefId >= 0 && aDefId < size(&p.defs) { aDefId } else { typeDeclDefId(&da) };
+        effB = if bDefId >= 0 && bDefId < size(&p.defs) { bDefId } else { typeDeclDefId(&db) };
+        if !verifySameBaseType(p, effA, &an, effB, &bn) { return false; };
+    };
     if da is TypeDecl::DStruct && db is TypeDecl::DStruct {
         faS = (da as TypeDecl::DStruct).fields; fbS = (db as TypeDecl::DStruct).fields;
         return sameErasedFieldList(p, &faS, &fbS, seen);
@@ -1530,21 +1543,93 @@ fn sameErasedNamedLayout(p: &Program, a: &Type, b: &Type) -> Bool ~ {
     seen = HashSet::new();
     return sameErasedNamedLayoutSeen(p, a, b, &mut seen);
 };
-fn specializedCtorName(funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> String ~ {
+fn buildCtorToDecl(types: &List<TypeDecl>) -> HashMap<String, Int> [{ }] [{ }] {
+    let ctorToDecl: HashMap<String, Int> = HashMap::new();
+    for di in 0..size(types) {
+        td = &get(*types, di);
+        if (*td) is TypeDecl::DStruct {
+            sn = clone(((*td) as TypeDecl::DStruct).name);
+            if !ctorToDecl.contains(&sn) { ctorToDecl.insert(sn, di); };
+        } else {
+            for v in &((*td) as TypeDecl::DEnum).variants {
+                vn = clone(v.name);
+                if !ctorToDecl.contains(&vn) { ctorToDecl.insert(vn, di); };
+            };
+        };
+    };
+    return ctorToDecl;
+};
+fn verifyTopLevelColons(name: &String) -> Int ~ {
+    n = size(&name.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; }] ~ {
+        b = toInt(get(&name.bytes, i));
+        if b = 60 { depth = depth + 1; }
+        else if b = 62 && depth > 0 { depth = depth - 1; }
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&name.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        i = i + 1;
+    };
+    return lastColon;
+};
+fn specializedCtorName(p: &Program, ctorToDecl: &HashMap<String, Int>, name: &String, ownerTy: &Type) -> String ~ {
     ot = clone(ownerTy);
     if ot is Type::TRef { ot = Box::unbox((ot as Type::TRef).inner); }
     else if ot is Type::TMutRef { ot = Box::unbox((ot as Type::TMutRef).inner); };
     if !(ot is Type::TNamed) { return clone(name); };
     dKey = typeNamedKey(&ot);
     if dKey = *name { return clone(name); };
+    dDef = (ot as Type::TNamed).defId;
+    if dDef < 0 || dDef >= size(&p.defs) {
+        dDecl = lookupDecl(&p.types, &dKey);
+        if dDecl >= 0 && dDecl < size(&p.types) { dDef = typeDeclDefId(&get(p.types, dDecl)); };
+    };
+    dBase = defBaseDef(&p.defs, dDef);
+    if dBase >= 0 && dBase < size(&p.defs) {
+        nDecl = ctorToDecl.lookup(name, 0 - 1);
+        if nDecl >= 0 && nDecl < size(&p.types) {
+            nBase = defBaseDef(&p.defs, typeDeclDefId(&get(p.types, nDecl)));
+            if nBase >= 0 {
+                if nBase != dBase { return clone(name); };
+                if ctorToDecl.contains(&dKey) { return dKey; };
+                col = verifyTopLevelColons(name);
+                if col > 0 && col + 2 < size(&name.bytes) {
+                    vSuf = name.sub(col, size(&name.bytes));
+                    cand = String { bytes: List::withCapacity(size(&dKey.bytes) + vSuf.bytes.len) };
+                    dc0 = cand.pushStr(&dKey);
+                    dc1 = cand.pushStrView(vSuf);
+                    if ctorToDecl.contains(&cand) { return cand; };
+                };
+                return clone(name);
+            };
+        };
+        dBaseName = defCanonicalName(&p.defs, dBase);
+        nv0 = name.asStr();
+        nStem0 = verifyTypeStemView(nv0);
+        if nStem0.sameString(&dBaseName) && ctorToDecl.contains(&dKey) { return dKey; };
+        col0 = verifyTopLevelColons(name);
+        if col0 > 0 && col0 + 2 < size(&name.bytes) {
+            vStem0 = name.sub(0, col0);
+            vsStem0 = verifyTypeStemView(vStem0);
+            if vsStem0.sameString(&dBaseName) {
+                vSuf0 = name.sub(col0, size(&name.bytes));
+                cand0 = String { bytes: List::withCapacity(size(&dKey.bytes) + vSuf0.bytes.len) };
+                dc0 = cand0.pushStr(&dKey);
+                dc1 = cand0.pushStrView(vSuf0);
+                if ctorToDecl.contains(&cand0) { return cand0; };
+            };
+        };
+        return clone(name);
+    };
     dv = dKey.asStr();
     nv = name.asStr();
     dStem = verifyTypeStemView(dv);
     nStem = verifyTypeStemView(nv);
     if dStem.same(nStem) {
-        if funcs.ctorToDecl.contains(&dKey) { return dKey; };
+        if ctorToDecl.contains(&dKey) { return dKey; };
     };
-    col = name.findStr("::", 0);
+    col = verifyTopLevelColons(name);
     if col > 0 && col + 2 < size(&name.bytes) {
         vStem = name.sub(0, col);
         vSuf = name.sub(col, size(&name.bytes));
@@ -1553,45 +1638,14 @@ fn specializedCtorName(funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> 
             cand = String { bytes: List::withCapacity(size(&dKey.bytes) + vSuf.bytes.len) };
             dc0 = cand.pushStr(&dKey);
             dc1 = cand.pushStrView(vSuf);
-            if funcs.ctorToDecl.contains(&cand) { return cand; };
+            if ctorToDecl.contains(&cand) { return cand; };
         };
     };
     return clone(name);
 };
 fn specializedCtorInfoFast<'a>(p: &'a Program, funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> CtorView<'a> ~ {
-    eff = specializedCtorName(funcs, name, ownerTy);
+    eff = specializedCtorName(p, &funcs.ctorToDecl, name, ownerTy);
     return ctorInfoFast(p, funcs, &eff);
-};
-fn specializedCtorInfo<'a>(p: &'a Program, name: &String, ownerTy: &Type) -> CtorView<'a> ~ {
-    base = ctorInfo(p, name);
-    ot = clone(ownerTy);
-    if ot is Type::TRef { ot = Box::unbox((ot as Type::TRef).inner); }
-    else if ot is Type::TMutRef { ot = Box::unbox((ot as Type::TMutRef).inner); };
-    if !(ot is Type::TNamed) { return base; };
-    dKey = typeNamedKey(&ot);
-    dv = dKey.asStr();
-    nv = name.asStr();
-    if dv.same(nv) { return base; };
-    dStem = verifyTypeStemView(dv);
-    nStem = verifyTypeStemView(nv);
-    if dStem.same(nStem) {
-        di = ctorInfo(p, &dKey);
-        if di is CtorView::Found { return di; };
-    };
-    col = name.findStr("::", 0);
-    if col > 0 && col + 2 < size(&name.bytes) {
-        vStem = name.sub(0, col);
-        vSuf = name.sub(col, size(&name.bytes));
-        vsStem = verifyTypeStemView(vStem);
-        if dStem.same(vsStem) {
-            cand = String { bytes: List::withCapacity(size(&dKey.bytes) + vSuf.bytes.len) };
-            dc0 = cand.pushStr(&dKey);
-            dc1 = cand.pushStrView(vSuf);
-            di2 = ctorInfo(p, &cand);
-            if di2 is CtorView::Found { return di2; };
-        };
-    };
-    return base;
 };
 fn callArgFits(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, wanted: &Type, o: &Operand) -> Bool ~ {
     actual = operandTy(p, funcs, f, locals, o);
@@ -2055,19 +2109,7 @@ fn verifyProgram(p: &Program) -> String ~ {
     entryNm = clone(p.entry.name);
     if !byName.contains(&entryNm) { byName.insert(clone(entryNm), size(names)); };
     names.push(entryNm);
-    let ctorToDecl: HashMap<String, Int> = HashMap::new();
-    for di in 0..size(&p.types) {
-        td = &get(p.types, di);
-        if (*td) is TypeDecl::DStruct {
-            sn = clone(((*td) as TypeDecl::DStruct).name);
-            if !ctorToDecl.contains(&sn) { ctorToDecl.insert(sn, di); };
-        } else {
-            for v in &((*td) as TypeDecl::DEnum).variants {
-                vn = clone(v.name);
-                if !ctorToDecl.contains(&vn) { ctorToDecl.insert(vn, di); };
-            };
-        };
-    };
+    ctorToDecl = buildCtorToDecl(&p.types);
     hasLocalOpen = false;
     for di in 0..size(&p.defs) {
         if !hasLocalOpen && defLocalInvariantGenRole(&p.defs, di).eqStr("open") { hasLocalOpen = true; };
