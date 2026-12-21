@@ -1,17 +1,18 @@
-import data::codec::codec { Token };
+import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import std::core::storage { listPopValue };
 import data::ast::ast { AstNode };
+import data::defs::defs { LangItem, defCanonicalName, defNameByLangItem };
 import data::meta::meta { FnMeta };
-import data::defs::defs { LangItem, defNameByLangItem };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeProjType };
+import mir::full::read { noFunction };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, envEnd, keyOrder, mergeEntries, orderEntries, payloadSlots, replaceEnv };
-import mir::full::tokens { appendTokens, constantEnd, integerAt, intToken, intsEnd, isRefAt, name, namesEnd, numberAt, operandEnd, paramEnd, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intToken, intsEnd, isRefAt, name, namesEnd, numberAt, operandEnd, paramEnd, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites, targets };
 import std::core::types { Option };
-import mir::copies::keys { CopyCx, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf };
+import mir::copies::keys { CopyCx, CopyKey, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, instanceAtIndexed, mentionsParam, nameOf, traitBaseOf };
 import mir::copies::types { renameVariantTokens, renamesOf, substituteArg, substituteType, typeNameIn };
-import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, functionIndex, isReference, ownerOfType, target, unref };
+import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, functionIndex, isReference, ownerOfType, resolveBound, target, unref };
 import mir::copies::proofs { rewriteCopyPayload };
 
 struct CopyWalk {
@@ -83,8 +84,7 @@ fn typeParamsOfCopy(header: &List<Token>, countAt: Int, cx: &CopyCx) -> List<Tok
     };
     return appendTokens([intToken(size(values))], &values);
 };
-fn copiedHeader(program: &FullProgram, fun: &FullFunction, cx: &CopyCx, returns: Int, sizesAt: Int, typesAt: Int, finalize: Bool) -> List<Token> ~ {
-    header = &fun.header;
+fn copiedHeaderRow(program: &FullProgram, header: &List<Token>, cx: &CopyCx, returns: Int, sizesAt: Int, typesAt: Int, finalize: Bool) -> List<Token> ~ {
     out = sliceTokens(header, 0, returns + 2);
     if finalize && !cx.copy.eqStr("") && size(out) > 1 {
         old = textAt(header, 1);
@@ -101,6 +101,9 @@ fn copiedHeader(program: &FullProgram, fun: &FullFunction, cx: &CopyCx, returns:
     out = appendTokens(out, sliceTokens(header, sizesAt - 1, typesAt));
     out = appendTokens(out, typeParamsOfCopy(header, typesAt, cx));
     return appendTokens(out, sliceTokens(header, namesEnd(header, typesAt), size(header)));
+};
+fn copiedHeader(program: &FullProgram, fun: &FullFunction, cx: &CopyCx, returns: Int, sizesAt: Int, typesAt: Int, finalize: Bool) -> List<Token> ~ {
+    return copiedHeaderRow(program, &fun.header, cx, returns, sizesAt, typesAt, finalize);
 };
 fn namedBoxAt(program: &FullProgram, ty: &List<Token>, at: Int) -> Bool ~ {
     if !wordIs(ty, at, "named") || !wordIs(ty, at + 3, "type") { return false; };
@@ -280,6 +283,336 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
         dispatchTargets: []
     };
     out = FullFunction { defId: 0 - 1, header: header, meta: outMeta, spec: spec, env: env, locals: locals, loops: loops, blocks: mergeInlined(&fun.loops, blocks) };
+    return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: String::new() };
+};
+struct ForwardedBoundCall { pub rootParam: String, pub traitName: String, pub method: String, pub stubDef: Int };
+struct PlainCopyHeader { pub header: List<Token>, pub types: List<CopyBinding>, pub headerChanged: Bool };
+fn trailingRegionGenericArity(program: &FullProgram) -> HashMap<String, Int> ~ {
+    out = HashMap::new();
+    for g in &program.generics {
+        ts = &g.tokens;
+        n = numberAt(ts, 2);
+        if n > 0 && 3 + 2 * n <= size(ts) {
+            lastP = textAt(ts, 3 + 2 * (n - 1));
+            if wordIs(ts, 4 + 2 * (n - 1), "region") || isRegionParamName(&lastP) {
+                out.insert(clone(g.name), n);
+            };
+        };
+    };
+    return out;
+};
+fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<String, Int>) -> List<Token> ~ {
+    out = [];
+    i = 0;
+    n = size(ts);
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if wordIs(ts, i, "named") && i + 2 < n {
+            nm = textAt(ts, i + 1);
+            argc = numberAt(ts, i + 2);
+            ga = HashMap::lookup(regArity, &nm, 0);
+            if argc >= 0 && ga = argc + 1 {
+                p = i + 3;
+                kept = [];
+                for k in 0..argc {
+                    ae = argEnd(ts, p);
+                    if ae > p && ae <= n {
+                        sl = sliceTokens(ts, p, ae);
+                        sub = bindRegionInCopyTy(&sl, rname, regArity);
+                        kept = appendTokens(kept, &sub);
+                        p = ae;
+                    };
+                };
+                out.push(word(String::fromStr("named")));
+                out.push(clone(get(ts, i + 1)));
+                out.push(intToken(ga));
+                out = appendTokens(out, &kept);
+                out.push(word(String::fromStr("region")));
+                out.push(word(String::fromStr("rparam")));
+                out.push(name(clone(rname)));
+                if p > i && p <= n { i = p; } else { i = i + 1; };
+            } else {
+                out.push(clone(get(ts, i)));
+                i = i + 1;
+            };
+        } else if !get(ts, i).quoted && get(ts, i).text.eqStr("rsys") {
+            out.push(word(String::fromStr("rparam")));
+            out.push(name(clone(rname)));
+            i = i + 1;
+        } else {
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+fn singleRegionParamOfFn(fun: &FullFunction) -> String ~ {
+    h = &fun.header;
+    i = 0;
+    n = size(h);
+    while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if wordIs(h, i, "sizeparams") {
+            cnt = numberAt(h, i + 1);
+            if cnt = 1 && i + 2 < n {
+                sn = textAt(h, i + 2);
+                if isRegionParamName(&sn) && size(&sn.bytes) > 1 {
+                    return sn.slice(1, size(&sn.bytes));
+                };
+            };
+            return String::new();
+        };
+        i = i + 1;
+    };
+    return String::new();
+};
+fn addRegionSizeParamToHeader(header: &List<Token>, rparam: &String) -> List<Token> ~ {
+    out = [];
+    i = 0;
+    n = size(header);
+    done = false;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if !done && wordIs(header, i, "sizeparams") && i + 1 < n {
+            cnt = numberAt(header, i + 1);
+            if cnt >= 0 {
+                out.push(clone(get(header, i)));
+                out.push(intToken(cnt + 1));
+                for k in 0..cnt {
+                    if i + 2 + k < n { out.push(clone(get(header, i + 2 + k))); };
+                };
+                out.push(name(clone(rparam)));
+                done = true;
+                step = 2 + cnt;
+                if step > 0 && i + step <= n { i = i + step; } else { i = i + 1; };
+            } else {
+                out.push(clone(get(header, i)));
+                i = i + 1;
+            };
+        } else {
+            out.push(clone(get(header, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
+fn copyTypeHasFnOrClosure(ts: &List<Token>) -> Bool ~ {
+    for t in ts {
+        if !t.quoted && (t.text.eqStr("fn") || t.text.eqStr("fnc") || t.text.eqStr("closure") || t.text.eqStr("closuremut")) { return true; };
+    };
+    return false;
+};
+fn headerHasZeroSizeParams(header: &List<Token>) -> Bool ~ {
+    i = 0;
+    n = size(header);
+    while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if wordIs(header, i, "sizeparams") { return numberAt(header, i + 1) = 0; };
+        i = i + 1;
+    };
+    return false;
+};
+fn plainCopyHeader(program: &FullProgram, fun: &FullFunction, params: &List<String>, key: &CopyKey) -> PlainCopyHeader ~ {
+    regParam = singleRegionParamOfFn(fun);
+    synthReg = false;
+    hasFnKey = false;
+    for kt0 in &key.types { if copyTypeHasFnOrClosure(kt0) { hasFnKey = true; }; };
+    if size(&regParam.bytes) = 0 && !hasFnKey && headerHasZeroSizeParams(&fun.header) {
+        regParam = String::fromStr("$r");
+        synthReg = true;
+    };
+    regArity = if size(&regParam.bytes) > 0 { trailingRegionGenericArity(program) } else { HashMap::new() };
+    bindings = [];
+    anyChanged = false;
+    for i in 0..size(params) {
+        if i < size(key.types) {
+            orig = get(&key.types, i);
+            kt = clone(orig);
+            if size(&regParam.bytes) > 0 {
+                kt = bindRegionInCopyTy(&kt, &regParam, &regArity);
+                if kt != orig { anyChanged = true; };
+            };
+            bindings.push(CopyBinding { name: clone(get(params, i)), tokens: kt });
+        };
+    };
+    rpTag = String::fromStr("@$r");
+    if synthReg && anyChanged {
+        return PlainCopyHeader { header: addRegionSizeParamToHeader(&fun.header, &rpTag), types: bindings, headerChanged: true };
+    };
+    return PlainCopyHeader { header: [], types: bindings, headerChanged: false };
+};
+struct ResolvedGhostCalls { pub blocks: List<FullBlock>, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge> };
+fn fnHasLocal0(fun: &FullFunction) -> Bool ~ {
+    for d in &fun.locals {
+        if integerAt(&d.tokens, 1).unwrapOr(0 - 1) = 0 { return true; };
+    };
+    return false;
+};
+fn headerHasAnySizeParams(header: &List<Token>) -> Bool ~ {
+    cRet = intsEnd(header, 3);
+    cEnd = cRet + 2;
+    if wordIs(header, cRet + 1, "some") { cEnd = typeEnd(header, cEnd); };
+    return numberAt(header, cEnd + 1) > 0;
+};
+fn fnHasUnspecializedParams(header: &List<Token>) -> Bool ~ {
+    cRet = intsEnd(header, 3);
+    cEnd = cRet + 2;
+    if wordIs(header, cRet + 1, "some") { cEnd = typeEnd(header, cEnd); };
+    cSizesAt = cEnd + 1;
+    if numberAt(header, cSizesAt) > 0 { return true; };
+    cTps = namesEnd(header, cSizesAt) + 1;
+    return numberAt(header, cTps) > 0;
+};
+fn copyTypeParamsOfHeader(header: &List<Token>) -> List<String> ~ {
+    ret = intsEnd(header, 3) + 1;
+    after = ret + 1;
+    if wordIs(header, ret, "some") { after = typeEnd(header, after); };
+    at = namesEnd(header, after + 1) + 1;
+    out = [];
+    start = at + 1; end = namesEnd(header, at);
+    if end < start { return out; };
+    for p in start..end { out.push(textAt(header, p)); };
+    return out;
+};
+fn isTrivialPrimitiveEqLaw(cname: &String) -> Bool ~ {
+    return cname.eqStr("std$eq$eq$primitiveEqSym") || cname.eqStr("std$eq$eq$primitiveEqTrans");
+};
+// Resolves all forwarded body bound calls before touching the AST arena so fallback never moves or mutates arena.
+fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, Int>, own: &CopyCx, fun: &FullFunction, headerIn: &List<Token>, bodyBoundCalls: &List<ForwardedBoundCall>) -> Option<ResolvedGhostCalls> ~ {
+    returns = intsEnd(headerIn, 3);
+    end = returns + 2;
+    if wordIs(headerIn, returns + 1, "some") { end = typeEnd(headerIn, end); };
+    constants = functionConstants(own, headerIn, end + 1);
+    st = CopyWalk { needs: [], dispatch: [], error: String::new(), nextLocal: 1, nextBlock: 1, locals: [] };
+    blocks = [];
+    if size(bodyBoundCalls) > 0 {
+        if !fnHasLocal0(fun) { return Option::None; };
+        let noArgs: List<List<Token>> = [];
+        let seenCallees: HashSet<String> = HashSet::new();
+        bid = 0;
+        for bc in bodyBoundCalls {
+            ty = copyLookup(&own.types, &bc.rootParam);
+            if size(&ty) = 0 { return Option::None; };
+            baseTrait = traitBaseOf(&bc.traitName);
+            if copyRoleIs(program, String::fromStr("Clone"), &baseTrait) && bc.method.eqStr("clone") && isReference(&ty) {
+                return Option::None;
+            };
+            res = resolveBound(program, own, &constants, fun, &bc.traitName, &bc.method, &ty, &noArgs, Option::None);
+            if !res.error.eqStr("") { return Option::None; };
+            if res.target is CopyTarget::Named {
+                named = res.target as CopyTarget::Named;
+                if size(&named.extras) > 0 { return Option::None; };
+                cname = clone(named.name);
+                if isTrivialPrimitiveEqLaw(&cname) && size(&res.needs) = 0 && size(&res.dispatch) = 0 {
+                    // Leaf `return 0;` primitive Eq law helper (pure/total counterpart of InlineEq).
+                } else {
+                    ci = HashMap::lookup(fnIndexMap, &cname, 0 - 1);
+                    if ci >= 0 && ci < size(&program.functions) {
+                        if fnHasUnspecializedParams(&get(program.functions, ci).header) { return Option::None; };
+                    } else {
+                        if size(&res.needs) != 1 { return Option::None; };
+                        need0 = get(&res.needs, 0);
+                        tci = HashMap::lookup(fnIndexMap, &need0.key.function, 0 - 1);
+                        if tci < 0 || tci >= size(&program.functions) { return Option::None; };
+                        tmpl = get(&program.functions, tci);
+                        if headerHasAnySizeParams(&tmpl.header) { return Option::None; };
+                        tmplParams = copyTypeParamsOfHeader(&tmpl.header);
+                        if size(&tmplParams) != size(&need0.key.types) { return Option::None; };
+                        for tp in &tmplParams {
+                            if tp.startsWith("..") { return Option::None; };
+                        };
+                        tph = plainCopyHeader(program, tmpl, &tmplParams, &need0.key);
+                        if tph.headerChanged { return Option::None; };
+                    };
+                    for nd in &res.needs { st.needs.push(clone(nd)); };
+                    dRd0 = recordDispatch(&mut st, &res.dispatch);
+                    stub = if bc.stubDef >= 0 { defCanonicalName(&program.defs, bc.stubDef) } else { baseTrait.concatStr(" for $Self::").concat(&bc.method) };
+                    oneEdge = [DispatchEdge { stub: stub, callee: clone(cname) }];
+                    dRd1 = recordDispatch(&mut st, &oneEdge);
+                    if seenCallees.insert(clone(cname)) {
+                        blocks.push(FullBlock { id: bid, lines: [callRow(functionOperand(clone(cname)), &noArgs, &noArgs, 0, bid + 1)] });
+                        bid = bid + 1;
+                    };
+                };
+            } else if res.target is CopyTarget::InlineCopy || res.target is CopyTarget::InlineEq || res.target is CopyTarget::InlineFloatEq || res.target is CopyTarget::InlineBuiltin {
+                for nd in &res.needs { st.needs.push(clone(nd)); };
+                dRd2 = recordDispatch(&mut st, &res.dispatch);
+            } else {
+                return Option::None;
+            };
+        };
+        blocks.push(FullBlock { id: bid, lines: [[word(String::fromStr("unreachable"))]] });
+    } else {
+        blocks.push(FullBlock { id: 0, lines: [[word(String::fromStr("unreachable"))]] });
+    };
+    return Option::Some { value: ResolvedGhostCalls { blocks: blocks, needs: st.needs, dispatch: st.dispatch } };
+};
+// Specializes only signature, spec, env, and resolved bound-call edges for a covered std ghost fn.
+fn transformGhostContractFunction(program: &FullProgram, own: &CopyCx, fun: &FullFunction, headerIn: &List<Token>, arena: List<AstNode>, resolved: ResolvedGhostCalls) -> CopiedFunction ~ {
+    returns = intsEnd(headerIn, 3);
+    end = returns + 2;
+    if wordIs(headerIn, returns + 1, "some") { end = typeEnd(headerIn, end); };
+    sizesAt = end + 1;
+    typesAt = namesEnd(headerIn, sizesAt) + 1;
+    constants = functionConstants(own, headerIn, sizesAt);
+    ResolvedGhostCalls { blocks: rBlocks, needs: rNeeds, dispatch: rDispatch } = resolved;
+    st = CopyWalk { needs: rNeeds, dispatch: rDispatch, error: String::new(), nextLocal: 1, nextBlock: 1, locals: [] };
+    renames = renamesOf(program, own, fun);
+    let keptLocalIds: HashSet<Int> = HashSet::new();
+    keptLocalIds.insert(0);
+    pCount = numberAt(headerIn, 3);
+    if pCount > 0 {
+        for pi in 0..pCount {
+            pid = integerAt(headerIn, 4 + pi);
+            if pid is Option::Some { keptLocalIds.insert((pid as Option::Some).value); };
+        };
+    };
+    for e in resolveEnv(&fun.env, &program.shared) {
+        loc = operandLocal(&e.value, 0);
+        if loc is Option::Some { keptLocalIds.insert((loc as Option::Some).value); };
+    };
+    locals = []; opaqueIds = [];
+    for d in &fun.locals {
+        id = integerAt(&d.tokens, 1).unwrapOr(0);
+        if HashSet::contains(&keptLocalIds, &id) {
+            start = localStart(&d.tokens);
+            ty = sliceTokens(&d.tokens, start, size(d.tokens));
+            if !own.copy.eqStr("") && opaqueType(program, own, &ty, 0) {
+                opaqueIds.push(id);
+            };
+            ty = substituteType(&ty, &own.sizes, &own.types);
+            if size(&program.assocTypes) > 0 { ty = normalizeProjType(&ty, &program.assocTypes, 64); };
+            ty = renameVariantTokens(&ty, &renames);
+            row = appendTokens(sliceTokens(&d.tokens, 0, start), &ty);
+            locals.push(FullRecord { name: clone(d.name), defId: d.defId, tokens: row });
+        };
+    };
+    payloads = transformPayloads(program, own, &renames, clone(fun.spec), arena, &mut st);
+    spec = payloads.row; arena = payloads.arena;
+    if !st.error.eqStr("") {
+        return failedCopy(noFunction(), arena, st);
+    };
+    env = transformEnv(program, own, &constants, &fun.env, []);
+    header = renameVariantTokens(copiedHeaderRow(program, headerIn, own, returns, sizesAt, typesAt, true), &renames);
+    baseMeta = clone(fun.meta);
+    keptExactEq = [];
+    for eid in &baseMeta.exactEqLocals {
+        if HashSet::contains(&keptLocalIds, eid) { keptExactEq.push(eid); };
+    };
+    outMeta = FnMeta {
+        defId: 0 - 1,
+        kind: baseMeta.kind,
+        spanLine: baseMeta.spanLine,
+        spanCol: baseMeta.spanCol,
+        hasExtern: baseMeta.hasExtern,
+        externSymbol: baseMeta.externSymbol,
+        isGeneric: false,
+        isCovered: false,
+        isCopy: true,
+        isMono: false,
+        attrs: baseMeta.attrs,
+        opaqueLocals: opaqueIds,
+        exactEqLocals: keptExactEq,
+        hasDispatch: false,
+        dispatchTargets: []
+    };
+    out = FullFunction { defId: 0 - 1, header: header, meta: outMeta, spec: spec, env: env, locals: locals, loops: [], blocks: rBlocks };
     return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: String::new() };
 };
 struct ProofRow { pub row: List<Token>, pub arena: List<AstNode> };
