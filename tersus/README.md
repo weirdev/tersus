@@ -181,8 +181,8 @@ The emitter is one `mir::emit` module: `types.tersus` owns its model, layouts,
 names and context; `values.tersus` owns generation state and operands;
 `operations.tersus` lowers rvalues and statements; `floats.tersus` lowers float
 operations; `functions.tersus` emits calls, control flow and function frames;
-`helpers.tersus` generates drop and print functions. `assembly.tersus` assembles
-LLVM IR from MIR. `emit.tersus` owns the direct and one-shot E0 exports, request
+`helpers.tersus` generates drop and print functions. `fused.tersus` prepares
+verified owned MIR before `assembly.tersus` assembles LLVM IR. `emit.tersus` owns the direct and one-shot E0 exports, request
 parsing, pass dispatch, and standalone and worker I/O. The CLI entry, MIR
 protocol and runtime ABI are unchanged.
 

@@ -1,18 +1,21 @@
 import std::set::set { HashSet };
 import std::sync::parallel { parallel };
-import data::codec::codec { Token, pushIntDigits };
+import data::codec::codec { Token, pushIntDigits, isRegionParamName, regionParamBase };
+import data::meta::meta { LocalKind };
 import data::defs::defs { DefKind, defBaseDef };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
-import mir::full::full { FullBlock, FullFunction, FullProgram };
+import mir::full::full { FullBlock, FullFunction, FullProgram, programHasSendPack, programHasDuplicateFullLocal };
 import mir::full::records { keyOrder };
-import mir::full::tokens { argEnd, integerAt, numberAt, sliceTokens, textAt, textStrAt, typeEnd, wordIs };
+import mir::full::tokens { isClosureTypeAt, isClosureTypeTag, argEnd, integerAt, numberAt, sliceTokens, textAt, textStrAt, typeEnd, wordIs };
 import mir::instances::complete { completeInstances };
 import mir::instances::names { instanceNameAt, renderCopyType };
+import mir::mono::functions { monoGeneric, monoSection };
 import mir::mono::mono { monomorphize };
 import mir::encode::wire { FnInfo, isModelBoxName, isModelSequenceName, parseFnInfo, parseNameList };
+import mir::encode::analysis { intListHas };
 import mir::encode::types { baseNameOf, listHasString };
 import mir::moves::base {
-    MoveProgram, MoveCache, buildMoveProgram, buildMoveCache,
+    CaptureTransferIssue, captureTransferIssue, captureDefinitionEvidence, unresolvedCaptureType, MoveProgram, MoveCache, buildMoveProgram, buildMoveCache,
     ownerOf, ownsHeap, holdsDrop,
     linearParts, parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, mayContainLinearGo, mayContainLinearGoWith, localTypeRefOr
 };
@@ -326,7 +329,34 @@ fn programHasSpawnOrPack(program: &FullProgram) -> Bool ~ {
     };
     return false;
 };
-fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> List<String> ~ {
+struct SpawnChecks {
+    pub errors: List<String>,
+    pub sendPack: Bool
+};
+fn canDeferSendCapture(f: &FullFunction, info: &FnInfo, ty: &List<Token>) -> Bool ~ {
+    if !monoGeneric(f) { return false; };
+    sizes = monoSection(&f.header, "sizeparams");
+    symbolic = false;
+    for i in 0..size(ty) {
+        if wordIs(ty, i, "param") {
+            if !listHasString(&info.typeParams, textAt(ty, i + 1)) { return false; };
+            symbolic = true;
+        } else if wordIs(ty, i, "p") {
+            if !listHasString(&sizes, textAt(ty, i + 1)) { return false; };
+            symbolic = true;
+        } else if wordIs(ty, i, "rparam") {
+            rg = textAt(ty, i + 1);
+            declared = false;
+            for p in &sizes {
+                if isRegionParamName(p) && regionParamBase(p) = rg { declared = true; };
+            };
+            if !declared { return false; };
+            symbolic = true;
+        };
+    };
+    return symbolic;
+};
+fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, afterMono: Bool, sendOnly: Bool, original: &HashSet<String>, checks: SpawnChecks) -> SpawnChecks ~ {
     hasSpawn = false;
     for b in &f.blocks {
         for row in &b.lines {
@@ -335,7 +365,9 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
             };
         };
     };
-    if !hasSpawn { return errs; };
+    if !hasSpawn { return checks; };
+    errs = checks.errors;
+    sendPack = checks.sendPack;
     fnInfo = parseFnInfo(f);
     for b in &f.blocks {
         for row in &b.lines {
@@ -346,17 +378,51 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
                 } else if size(row) >= 4 {
                     capLocal = integerAt(row, 3).unwrapOr(0 - 1);
                 };
-                if capLocal >= 0 && fnInfo.locals.contains(&capLocal) {
+                dest = integerAt(row, 1).unwrapOr(0 - 1);
+                destTy = localTypeRefOr(&fnInfo, dest, &mp.intTy);
+                sendBox = wordIs(destTy, 0, "sendclosureonce");
+                if sendBox { sendPack = true; };
+                if !isClosureTypeAt(destTy, 0) && unresolvedCaptureType(destTy) {
+                    errs.push(String::fromStr("packclosure destination does not declare its closure mode"));
+                } else if sendBox && (!wordIs(row, 3, "move") || capLocal < 0 || !fnInfo.locals.contains(&capLocal)) {
+                    errs.push(String::fromStr("SendClosureOnce must move a declared capture local"));
+                } else if (!sendOnly || sendBox) && capLocal >= 0 && fnInfo.locals.contains(&capLocal) {
                     capTy = localTypeRefOr(&fnInfo, capLocal, &mp.intTy);
                     if mayHoldSharedLocalCell(mp, capTy) {
                         errs.push(String::fromStr("cannot box a closure capturing a shared handle to RawCell or local_invariant (boxed closures may cross threads)"));
                     };
-                    if mayHoldNotSend(mp, capTy) {
-                        errs.push(String::fromStr("cannot box a closure capturing a @notSend type into Closure/ClosureMut/ClosureOnce (boxed closures may cross threads)"));
+                    template = sendBox && !afterMono && canDeferSendCapture(f, &fnInfo, capTy);
+                    issue = captureTransferIssue(mp, capTy, sendBox, template, original);
+                    if issue is CaptureTransferIssue::NotSend {
+                        if sendBox {
+                            errs.push(String::fromStr("cannot box a closure capturing a @notSend type into SendClosureOnce"));
+                        } else {
+                            errs.push(String::fromStr("cannot box a closure capturing a @notSend type into Closure/ClosureMut/ClosureOnce (boxed closures may cross threads)"));
+                        };
+                    } else if issue is CaptureTransferIssue::Unresolved {
+                        errs.push(String::fromStr("SendClosureOnce capture type is unresolved"));
+                    } else if issue is CaptureTransferIssue::MissingDefinition {
+                        errs.push(String::fromStr("SendClosureOnce capture requires definition evidence"));
+                    } else if issue is CaptureTransferIssue::OpaqueInvariant {
+                        errs.push(String::fromStr("SendClosureOnce cannot capture an invariant with unclassified state"));
+                    } else if issue is CaptureTransferIssue::Erased {
+                        errs.push(String::fromStr("SendClosureOnce cannot capture an ordinary erased closure"));
+                    };
+                    if sendBox {
+                        if intListHas(&fnInfo.borrowed, capLocal) || mayHoldReference(mp, capTy) {
+                            errs.push(String::fromStr("a boxed closure capture cannot contain references"));
+                        };
+                        capInfo = fnInfo.locals.lookupRef(&capLocal);
+                        if (*capInfo).kind = LocalKind::Ghost {
+                            errs.push(String::fromStr("SendClosureOnce cannot move a ghost capture"));
+                        };
+                        if mayHoldNonSystemRegion(mp, capTy) {
+                            errs.push(String::fromStr("a boxed closure capture cannot contain a value in a custom allocator region"));
+                        };
                     };
                 };
             };
-            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
+            if !sendOnly && wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
                 dest = integerAt(row, 1).unwrapOr(0 - 1);
                 argLocal = 0 - 1;
                 if size(row) >= 10 && (wordIs(row, 8, "copy") || wordIs(row, 8, "move")) {
@@ -396,7 +462,7 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, errs: List<String>) -> Li
             };
         };
     };
-    return errs;
+    return SpawnChecks { errors: errs, sendPack: sendPack };
 };
 fn coroBaseEndsWith<'a>(name: &String, suffix: Str<'a>) -> Bool ~ {
     bs = &name.bytes;
@@ -425,7 +491,8 @@ fn programHasCoroTypes(program: &FullProgram) -> Bool ~ {
 fn coroTypeHasValueCycle(mp: &MoveProgram, ty: &List<Token>, color: &mut HashMap<String, Int>) -> Bool ~ {
     if size(ty) = 0 { return false; };
     tag = &(*(&get(*ty, 0))).text;
-    if (*tag).eqStr("ref") || (*tag).eqStr("sref") || (*tag).eqStr("lref") || (*tag).eqStr("mutref") || (*tag).eqStr("addr") || (*tag).eqStr("block") || (*tag).eqStr("blockr") || (*tag).eqStr("fn") || (*tag).eqStr("fnc") || (*tag).eqStr("closure") || (*tag).eqStr("closuremut") || (*tag).eqStr("closureonce") {
+    tagView = (*tag).asStr();
+    if (*tag).eqStr("ref") || (*tag).eqStr("sref") || (*tag).eqStr("lref") || (*tag).eqStr("mutref") || (*tag).eqStr("addr") || (*tag).eqStr("block") || (*tag).eqStr("blockr") || (*tag).eqStr("fn") || (*tag).eqStr("fnc") || isClosureTypeTag(tagView) {
         return false;
     };
     if (*tag).eqStr("array") {
@@ -510,7 +577,8 @@ fn coroTypeHasLinear(mp: &MoveProgram, linearSet: &HashSet<String>, drops: &Hash
     if size(ty) = 0 { return false; };
     tag = &(*(&get(*ty, 0))).text;
     if (*tag).eqStr("block") || (*tag).eqStr("blockr") { return true; };
-    if (*tag).eqStr("ref") || (*tag).eqStr("sref") || (*tag).eqStr("lref") || (*tag).eqStr("mutref") || (*tag).eqStr("addr") || (*tag).eqStr("fn") || (*tag).eqStr("fnc") || (*tag).eqStr("closure") || (*tag).eqStr("closuremut") || (*tag).eqStr("closureonce") {
+    tagView = (*tag).asStr();
+    if (*tag).eqStr("ref") || (*tag).eqStr("sref") || (*tag).eqStr("lref") || (*tag).eqStr("mutref") || (*tag).eqStr("addr") || (*tag).eqStr("fn") || (*tag).eqStr("fnc") || isClosureTypeTag(tagView) {
         return false;
     };
     if (*tag).eqStr("array") {
@@ -710,42 +778,63 @@ fn programHasGenericHeader(fns: &List<FullFunction>) -> Bool ~ {
     };
     return false;
 };
-fn checkSpawnsOnProgramWith(program: &FullProgram, mp: &MoveProgram) -> List<String> ~ {
+fn checkSpawnsOnProgramWith(program: &FullProgram, mp: &MoveProgram, afterMono: Bool, sendOnly: Bool, original: &HashSet<String>) -> SpawnChecks ~ {
     names = [];
     for fi in 0..size(&program.functions) { names.push(textAt(&(*(&get(program.functions, fi))).header, 1)); };
-    errs = [];
+    checks = SpawnChecks { errors: [], sendPack: false };
     for idx in keyOrder(&names, false) {
         if idx >= 0 && idx < size(&program.functions) {
-            errs = checkSpawnsInFn(mp, get(&program.functions, idx), errs);
+            checks = checkSpawnsInFn(mp, get(&program.functions, idx), afterMono, sendOnly, original, checks);
         };
     };
-    errs = checkSpawnsInFn(mp, &program.entry, errs);
-    entryInfo = parseFnInfo(&program.entry);
-    if entryInfo.hasReturn && mayHoldThreadHandle(mp, &entryInfo.retType) {
-        errs.push(String::fromStr("The program cannot return a live thread handle; join it before returning"));
+    checks = checkSpawnsInFn(mp, &program.entry, afterMono, sendOnly, original, checks);
+    if !sendOnly {
+        entryInfo = parseFnInfo(&program.entry);
+        if entryInfo.hasReturn && mayHoldThreadHandle(mp, &entryInfo.retType) {
+            checks.errors.push(String::fromStr("The program cannot return a live thread handle; join it before returning"));
+        };
     };
-    return errs;
+    return checks;
+};
+fn hasMonoTemplates(program: &FullProgram) -> Bool ~ {
+    for f in &program.functions { if monoGeneric(f) { return true; }; };
+    return false;
+};
+fn checkConcreteSendPacks(program: &FullProgram, original: &HashSet<String>) -> String ~ {
+    if !programHasSendPack(program) { return String::new(); };
+    mp = buildMoveProgram(program);
+    checks = checkSpawnsOnProgramWith(program, &mp, true, true, original);
+    return formatMoveErrors(&checks.errors, false);
 };
 fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
+    if programHasDuplicateFullLocal(&program) {
+        return MoveCheckResult { ok: false, program: program, error: String::fromStr("duplicate local id") };
+    };
     hasCoro = programHasCoroTypes(&program);
     hasSpawn = programHasSpawnOrPack(&program);
     if !hasCoro && !hasSpawn && !entryMayHoldThreadHandle(&program) {
         return MoveCheckResult { ok: true, program: program, error: String::new() };
     };
     mp = buildMoveProgram(&program);
-    errs = checkSpawnsOnProgramWith(&program, &mp);
+    original = captureDefinitionEvidence(&program);
+    checks = checkSpawnsOnProgramWith(&program, &mp, false, false, &original);
+    sendPack = checks.sendPack;
+    errs = checks.errors;
     if hasCoro {
         errs = checkCoroStateSafetyWith(&program, &mp, programHasGenericHeader(&program.functions), errs);
     };
-    if size(&errs) = 0 && (hasSpawn || hasCoro) && hasGenericFunctionInMoves(&program.functions) {
+    legacyMono = (hasSpawn || hasCoro) && hasGenericFunctionInMoves(&program.functions);
+    // Only worker boxes add a concrete recheck. Keep the legacy crossing path unchanged.
+    if size(&errs) = 0 && (legacyMono || (sendPack && hasMonoTemplates(&program))) {
         monoRes = monomorphize(clone(program));
         if !monoRes.ok {
             return MoveCheckResult { ok: false, program: program, error: monoRes.error };
         };
         monoProg = if hasCoro { completeInstances(monoRes.program) } else { monoRes.program };
         mpMono = buildMoveProgram(&monoProg);
-        errs = checkSpawnsOnProgramWith(&monoProg, &mpMono);
-        if hasCoro {
+        checksMono = checkSpawnsOnProgramWith(&monoProg, &mpMono, true, !legacyMono, &original);
+        errs = checksMono.errors;
+        if legacyMono && hasCoro {
             errs = checkCoroStateSafetyWith(&monoProg, &mpMono, false, errs);
         };
     };

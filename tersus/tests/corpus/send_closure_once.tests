@@ -1,0 +1,331 @@
+# Explicit consuming worker boxes; legacy boxes have their own suites.
+CASE SendClosureOnce / move non-Copy capture, consume on call, drop exactly once on either path
+KIND run-eq
+EXPECT 6
+CD102
+
+SOURCE 643
+struct Payload { values: List<Int>, dropped: String };
+impl Drop for Payload {
+    fn drop(self: Self) -> Int {
+        self.dropped.print();
+        return 0;
+    };
+};
+fn consume(payload: Payload) -> Int {
+    total = 0;
+    for n in &payload.values { total = total + n; };
+    return total;
+};
+fn run(invoke: Bool) -> Int ~ {
+    label = if invoke { String::fromStr("C") } else { String::fromStr("D") };
+    p = Payload { values: [10, 20, 30], dropped: label };
+    let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => consume(p);
+    if invoke { return task(); };
+    return 42;
+};
+c = run(true);
+d = run(false);
+return c + d;
+
+END
+CASE SendClosureOnce / large by-value capture and aggregate return reuse the once ABI
+KIND run-eq
+EXPECT 4
+620
+
+SOURCE 364
+struct Big { a: Int, b: Int, c: Int, d: Int };
+fn run() -> Int ~ {
+    cap = Big { a: 10, b: 20, c: 30, d: 40 };
+    let task: SendClosureOnce<fn(Int, Int) -> Big> = move fn(self, x: Int, y: Int) -> Big => Big { a: cap.a + x, b: cap.b + y, c: cap.c + x, d: cap.d + y };
+    out = task(5, 50);
+    return out.a + 2 * out.b + 3 * out.c + 4 * out.d;
+};
+return run();
+
+END
+CASE SendClosureOnce / owned Cell has unclassified hidden state in Phase 1
+KIND check-fail
+EXPECT 51
+cannot capture an invariant with unclassified state
+SOURCE 200
+import std::cell { Cell };
+fn run() -> Int ~ {
+    cell = Cell::new(40);
+    let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => cell.intoInner() + 2;
+    return task();
+};
+return run();
+
+END
+CASE SendClosureOnce / thin function and owned shared and exclusive receiver adapters
+KIND run-eq
+EXPECT 3
+79
+
+SOURCE 409
+fn inc(x: Int) -> Int { return x + 1; };
+fn run() -> Int ~ {
+    let thin: SendClosureOnce<fn(Int) -> Int> = inc;
+    xs = [1, 2, 3];
+    let shared: SendClosureOnce<fn() -> Int> = move fn(&self) -> Int => size(xs);
+    count = 36;
+    let exclusive: SendClosureOnce<fn() -> Int> = move fn(&mut self) -> Int { count = count + 1; return count; };
+    return thin(38) + shared() + exclusive();
+};
+return run();
+
+END
+CASE SendClosureOnce / generic producer and queue retain the consuming mode across modules
+KIND pkg-run-eq
+EXPECT 3
+42
+
+FILE app/package.tersus 0
+
+FILE app/jobs/jobs.tersus 173
+fn makeJob<F: Fn(self) -> Int + NoRef>(f: F) -> SendClosureOnce<fn() -> Int> {
+    let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => f();
+    return task;
+};
+
+FILE app/main.tersus 419
+import app::jobs { makeJob };
+fn run() -> Int ~ {
+    nums = [10, 20, 30];
+    job = makeJob(move fn(self) -> Int => size(nums) + 39);
+    let queue: List<Option<SendClosureOnce<fn() -> Int>>> = [Option::Some { value: job }];
+    (queue, slot) = replace(queue, 0, Option::None);
+    match slot {
+        Option::Some { value: task } => { return task(); },
+        Option::None => { return 0; },
+    };
+};
+return run();
+
+END
+CASE SendClosureOnce / generic instance keys distinguish both owning modes
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 292
+fn roundTrip<T: NoRef>(x: T) -> T { return x; };
+fn run() -> Int ~ {
+    let a: ClosureOnce<fn() -> Int> = move fn(self) -> Int => 23;
+    let b: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => 19;
+    a2 = roundTrip(a);
+    b2 = roundTrip(b);
+    return a2() + b2();
+};
+return run();
+
+END
+CASE SendClosureOnce / a second call is refused
+KIND check-fail
+EXPECT 9
+was moved
+SOURCE 164
+fn invalid() -> Int ~ {
+    let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => 1;
+    first = task();
+    return first + task();
+};
+return invalid();
+
+END
+CASE SendClosureOnce / borrowed receiver is refused
+KIND check-fail
+EXPECT 29
+consumes the closure by value
+SOURCE 105
+let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => 1;
+borrowed = &task;
+return borrowed();
+
+END
+CASE SendClosureOnce / ordinary erased closure cannot coerce to worker box
+KIND check-fail
+EXPECT 24
+expected SendClosureOnce
+SOURCE 128
+let local: ClosureOnce<fn() -> Int> = move fn(self) -> Int => 1;
+let task: SendClosureOnce<fn() -> Int> = local;
+return task();
+
+END
+CASE SendClosureOnce / ordinary erased closure cannot be hidden in worker capture
+KIND check-fail
+EXPECT 41
+cannot capture an ordinary erased closure
+SOURCE 156
+let local: ClosureOnce<fn() -> Int> = move fn(self) -> Int => 1;
+let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int ~ => local();
+return task();
+
+END
+CASE SendClosureOnce / immediately calling does not admit Rc
+KIND check-fail
+EXPECT 34
+@notSend type into SendClosureOnce
+SOURCE 123
+import std::rc { Rc };
+r = Rc::new(7);
+let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => *r;
+return task();
+
+END
+CASE SendClosureOnce / immediately calling does not admit Arc<Cell>
+KIND check-fail
+EXPECT 26
+RawCell or local_invariant
+SOURCE 178
+import std::arc { Arc };
+import std::cell { Cell };
+a = Arc::new(Cell::new(0));
+let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => (*a).replace(42);
+return task();
+
+END
+CASE SendClosureOnce / generated invariant owner with hidden state is refused
+KIND check-fail
+EXPECT 51
+cannot capture an invariant with unclassified state
+SOURCE 363
+@notSend
+ghost struct PrivateState { token: Int };
+local_invariant Guard(state: Int, ghost hidden: PrivateState) {
+    invariant [{ affirm state = 0; }];
+};
+ghost initial = GuardState { state: 0, hidden: PrivateState { token: 1 } };
+guard = Guard::new(0, ghost initial);
+let job: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => guard.load();
+return job();
+
+END
+CASE SendClosureOnce / generic box refuses thread-affine concrete environment
+KIND check-fail
+EXPECT 34
+@notSend type into SendClosureOnce
+SOURCE 216
+import std::rc { Rc };
+fn wrap<T: NoRef>(x: T) -> SendClosureOnce<fn() -> T> {
+    let task: SendClosureOnce<fn() -> T> = move fn(self) -> T => x;
+    return task;
+};
+task = wrap(Rc::new(42));
+r = task();
+return *r;
+
+END
+CASE SendClosureOnce / borrowed capture is refused
+KIND check-fail
+EXPECT 49
+a boxed closure capture cannot contain references
+SOURCE 94
+n = [41];
+let task: SendClosureOnce<fn() -> Int> = fn(self) -> Int => size(n);
+return task();
+
+END
+CASE SendClosureOnce / permission capture is refused
+KIND check-fail
+EXPECT 11
+cannot hold
+SOURCE 184
+(addr, ghost mem) = Addr::alloc(1);
+ghost mem = Addr::write(addr, 0, 42, mem);
+let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => Addr::get(addr, 0, mem);
+return task();
+
+END
+CASE SendClosureOnce / custom allocator region capture is refused
+KIND check-fail
+EXPECT 49
+a boxed closure capture cannot contain a value in
+SOURCE 800
+import std::alloc { Arena };
+struct Slab<T, a: Alloc> { ptr: Addr<T>, cap: Int, ghost mem: Block<T, a> }
+    invariant [{ affirm cap >= 0; affirm base(mem) = ptr; affirm cap(mem) = cap; affirm whole(mem); }];
+impl<T, a: Alloc> Drop for Slab<T, a> {
+    fn drop(self: Slab<T, a>) -> Int ~ {
+        Slab { ptr: p, cap: c, mem: b } = self;
+        b2 = Addr::dropRange(p, 0, c, b);
+        return a.free(p, b2);
+    };
+};
+fn boxEscape() -> SendClosureOnce<fn() -> Int> ~ {
+    ar = Arena::new(4096);
+    with ar {
+        (p, b) = ar.alloc(1);
+        b = Addr::write(p, 0, 7, b);
+        s = Slab<Int, ar> { ptr: p, cap: 1, mem: b };
+        let f: SendClosureOnce<fn() -> Int> = move fn(&self) -> Int ~ { return Addr::get(s.ptr, 0, s.mem); };
+        return f;
+    };
+};
+f = boxEscape();
+return f();
+
+END
+CASE SendClosureOnce / boxed contracts survive runtime instance selection
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 578
+fn forward<T: NoRef>(val: T) -> T { return val; };
+fn run() -> Int ~ {
+    let a: SendClosureOnce<fn(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return > x; }]> = move fn(self, x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return > x; }] => x + 1;
+    let b: SendClosureOnce<fn(x: Int) -> Int [{ affirm x > 0; }] [{ affirm return > x; }]> = move fn(self, x: Int) -> Int [{ affirm x > 0; }] [{ affirm return > x; }] => x + 2;
+    fa = forward(a);
+    fb = forward(b);
+    aa = fa(0);
+    bb = fb(39);
+    affirm aa > 0;
+    affirm bb > 39;
+    return aa + bb;
+};
+return run();
+
+END
+CASE SendClosureOnce / bulk-free container still drops a worker box
+KIND run-eq
+EXPECT 4
+D42
+
+SOURCE 499
+import std::alloc { Arena };
+struct Guard { tag: String };
+impl Drop for Guard {
+    fn drop(self: Self) -> Int {
+        self.tag.print();
+        return 0;
+    };
+};
+fn run() -> Int ~ {
+    marker = Guard { tag: String::fromStr("D") };
+    let job: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => size(marker.tag.bytes);
+    ar = Arena::new(4096);
+    with ar {
+        let items: List<SendClosureOnce<fn() -> Int>, ar> = [];
+        items.push(job);
+    };
+    return 42;
+};
+return run();
+
+END
+CASE SendClosureOnce / boxed signature contract is enforced
+KIND check-fail
+EXPECT 17
+Validation failed
+SOURCE 231
+fn run() -> Int ~ {
+    let f: SendClosureOnce<fn(x: Int) -> Int [{ affirm x > 0; }] [{ affirm return > x; }]> = move fn(self, x: Int) -> Int [{ affirm x > 0; }] [{ affirm return > x; }] => x + 1;
+    return f(0);
+};
+return run();
+
+END

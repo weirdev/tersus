@@ -437,12 +437,16 @@ A local is dropped before an assignment or call overwrites a value it still owns
 
 ## The MIR as data
 
-MIR encodes boxed owners as `closure <signature>` and `closuremut <signature>`;
-`fn` and `fnc` retain their thin-pointer encodings. A `packclosure` assignment
-moves a concrete environment into a one-word owner. The destination's contract
-is not the thunk's contract: the validator checks an implication at conversion
-and uses only the destination type when validating an indirect `call`. The
-call's operand must be a loan of the owner (exclusive for `closuremut`).
+MIR encodes boxed owners with the distinct tags `closure`, `closuremut`,
+`closureonce`, and `sendclosureonce`, each followed by a signature. `fn` and
+`fnc` retain their thin-pointer encodings. A `packclosure` assignment moves a
+concrete environment into a one-word owner. The destination's contract is not
+the thunk's contract: the validator checks an implication at conversion and
+uses only the destination type when validating an indirect `call`. The call
+loans the owner for the first two modes (exclusively for `closuremut`), or
+consumes it for the once modes. The once modes use the same runtime ABI, not
+the same type. A `sendclosureonce` pack needs the linked capture check before
+erasure; standalone verification cannot establish that check from MIR1.
 
 The heap allocation has one call entry, one drop entry chosen from the concrete
 environment's layout, a reserved null clone entry, and the environment inline.

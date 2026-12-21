@@ -299,14 +299,13 @@ cycle); the Tersus codec mirrors it as `Type::TFnContract` with an
 `FnContract` of token lists. No writer emits `fnc` for a plain `TFn`; its
 encoding is unchanged.
 
-`closure <signature>` and `closuremut <signature>` are distinct boxed-closure
-type tags. The immediate signature must start with `fn` or `fnc`. Its argument
-and result types can contain boxed types in turn, including inside named type
-arguments. AST and interface codecs preserve both tags and all nested contract
-tokens. Their internal instance keys use the full canonical wire spelling, so
-contracts that print the same way and ordinary nominal `Closure` types cannot
-collide with boxed owners. The source grammar and elaborator do not produce
-boxed closures yet.
+`closure`, `closuremut`, `closureonce`, and `sendclosureonce` are distinct
+boxed-closure type tags. Each must be followed by a `fn` or `fnc` signature.
+Argument and result types can contain boxed types in turn, including inside
+named type arguments. AST and interface codecs preserve the mode and all nested
+contract tokens. Internal instance keys use the full canonical wire spelling,
+so contracts that print the same way and ordinary nominal `Closure` types
+cannot collide with boxed owners.
 
 For source function types, the parser emits one token list per relational
 `affirm` (splitting a conjunction as it does for function declarations). Each

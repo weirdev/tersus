@@ -22,6 +22,7 @@ import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, inlineClone };
 import mir::copies::transform { opaqueType };
 import mir::reader::reader { Constant, MirBlock, Operand, Terminator, ghostProgramAt, programAt };
 import mir::verify::verify { verifyProgram };
+import mir::moves::moves { checkSpawns };
 import mir::writer::writer { writeProgramWithGhosts };
 import compiler::backend { buildGhostStructNames, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, mergeErasedProgram, parseMir12Text, scrubPermissionFieldsInRecord };
 import data::validator::validator {
@@ -1841,6 +1842,128 @@ fn testLocalNameDecoding() -> String ~ {
 
     return String::new();
 };
+fn testSendClosureOnceMir(e0: &Worker, bin: &String) -> String ~ {
+    forward = String::fromStr("tersus-mir 1\nstorage \"\" \"\"\nownership 0\nfunction \"forwardJob\" params 1 1 returns some sendclosureonce fn 0 int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none sendclosureonce fn 0 int\nlocal 1 user some \"job\" sendclosureonce fn 0 int\nblock 0\nassign 0 use move 1\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\n");
+    valid = callE0Pass(e0, "pass verify\n", &forward);
+    if !valid.ok || valid.code != 0 {
+        return "MIR verify refused a same-mode worker box move: ".concatString(&valid.stderr);
+    };
+    mixed = replaceFirst(&forward, String::fromStr("\"job\" sendclosureonce"), String::fromStr("\"job\" closureonce"));
+    invalid = callE0Pass(e0, "pass verify\n", &mixed);
+    if !invalid.ok || invalid.code != 1 || !invalid.stderr.contains("is ill typed") {
+        return "MIR verify did not reject the mode mismatch: ".concatString(&invalid.stderr);
+    };
+
+    dupe = replaceFirst(&forward, String::fromStr("local 1 user some \"job\" sendclosureonce fn 0 int"), String::fromStr("local 1 user some \"job\" sendclosureonce fn 0 int\nlocal 1 temp none int"));
+    for passHdr in ["pass verify\n", "pass emit\n"] {
+        dup = callE0Pass(e0, passHdr, &dupe);
+        if !dup.ok || dup.code = 0 || !dup.stderr.contains("duplicate local id") {
+            return "duplicate MIR local did not fail at ingress: ".concatString(&dup.stderr);
+        };
+    };
+
+    erased = String::fromStr("tersus-mir 1\nstorage \"\" \"\"\nownership 0\nfunction \"runJob\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nlocal 1 user some \"capture\" int\nblock 0\nassign 0 use copy 1\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nlocal 1 temp none int\nlocal 2 temp none sendclosureonce fn 0 int\nblock 0\nassign 1 use const int 0\nassign 2 packclosure move 1 const fn \"runJob\"\nassign 0 use const int 0\nreturn\nend\n");
+    plain = replaceFirst(&erased, String::fromStr("sendclosureonce"), String::fromStr("closureonce"));
+    legacy = callE0Pass(e0, "pass verify\n", &plain);
+    unqualified = callE0Pass(e0, "pass verify\n", &erased);
+    if !legacy.ok || legacy.code != 0 || !unqualified.ok || unqualified.code != 2 || !unqualified.stderr.contains("boxed capture effects require source provenance") {
+        return "MIR verify did not distinguish an unqualified worker pack from an ordinary pack: ".concatString(&legacy.stderr).concat(&unqualified.stderr);
+    };
+
+    bareEmit = callE0Pass(e0, "pass emit\n", &erased);
+    if !bareEmit.ok || bareEmit.code = 0 || !bareEmit.stderr.contains("boxed capture effects require source provenance") {
+        return "bare MIR emit admitted a worker pack without a capture check: ".concatString(&bareEmit.stderr);
+    };
+
+    bodiesArgs = [String::fromStr("__tersus_em"), String::fromStr("bodies")];
+    bareBodies = execMemfd(bin, &bodiesArgs, &erased, true);
+    if !bareBodies.ok || !trimAscii(&bareBodies.stdout).eqStr("1") || !bareBodies.stderr.contains("boxed capture effects require source provenance") {
+        return "bare MIR bodies admitted a worker pack without a capture check: ".concatString(&bareBodies.stderr);
+    };
+    for placement in ["peek 2 packclosure", "assignref 2 0 packclosure"] {
+        invalidPlacement = replaceFirst(&erased, String::fromStr("assign 2 packclosure"), placement.toString());
+        misplaced = callE0Pass(e0, "pass emit\n", &invalidPlacement);
+        if !misplaced.ok || misplaced.code = 0 || !misplaced.stderr.contains("packclosure needs an assignment to a local") {
+            return "bare MIR emit failed to reject misplaced pack: ".concatString(&misplaced.stderr);
+        };
+    };
+
+    pack = String::fromStr("tersus-mir 3\nownership 0\nshared 1 \"pick\" const fn \"pick\"\nfunction \"pick\" params 2 1 2 returns some param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none param \"T\" type\nlocal 1 user some \"capture\" int\nlocal 2 user some \"value\" param \"T\" type\nblock 0\nassign 0 use move 2\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 0 0 extern none flags 0 0 attrs 0\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none int\nlocal 2 temp none sendclosureonce fn 1 bool bool\nblock 0\nassign 1 use const int 0\nassign 2 packclosure move 1 const fn \"pick\"\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 1 \"pick\"\nnested 0\nassumes 0\ndata 15\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nroot 12\n");
+    // T occurs in the boxed signature but not the environment. Int would not distinguish a fallback.
+    mono = callE0Pass(e0, "pass mono\n", &pack);
+    if !mono.ok || mono.code != 0 || !mono.stdout.contains("packclosure move 1 const fn \"pick<Bool>\"") {
+        return "Runtime mono did not resolve the thunk from the worker signature: ".concatString(&mono.stderr);
+    };
+    framing = "program ".concatString(String::fromInt(size(splitLines(&pack)))).concatStr("\n");
+    valHdr = "pass validation-mono\n".concatString(&framing);
+    valView = valHdr.asStr();
+    val = callE0Pass(e0, &valView, &pack);
+    if !val.ok || val.code != 0 || !val.stdout.contains("packclosure move 1 const fn \"pick<Bool>\"") {
+        return "Validation mono did not resolve the thunk from the worker signature: ".concatString(&val.stderr);
+    };
+
+    unresolved = replaceFirst(&pack, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none param \"Missing\" type"));
+    checkHdr = "pass check-spawns\n".concatString(&framing);
+    checkView = checkHdr.asStr();
+    linkedDupe = replaceFirst(&pack, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none int\nlocal 1 temp none bool"));
+    dupeHdr = "pass check-spawns\nprogram ".concatString(String::fromInt(size(splitLines(&linkedDupe)))).concatStr("\n");
+    dupeView = dupeHdr.asStr();
+    badLinkedDupe = callE0Pass(e0, &dupeView, &linkedDupe);
+    if !badLinkedDupe.ok || badLinkedDupe.code = 0 || !badLinkedDupe.stderr.contains("moves pass could not read MIR3") {
+        return "linked MIR text parser did not reject duplicate local records: ".concatString(&badLinkedDupe.stderr);
+    };
+    let packRows: List<List<Token>> = [];
+    for line in splitLines(&pack) { packRows.push(mirRow(line.asStr())); };
+    parsedPack = fullAt(&packRows);
+    if parsedPack.out is Option::None { return String::fromStr("could not parse direct linked MIR fixture"); };
+    directPack = clone((parsedPack.out as Option::Some).value);
+    directPack.entry.locals.push(FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none bool") });
+    directDupe = checkSpawns(directPack);
+    if directDupe.ok || !directDupe.error.eqStr("duplicate local id") {
+        return "linked typed MIR did not reject duplicate local IDs: ".concatString(&directDupe.error);
+    };
+    refused = callE0Pass(e0, &checkView, &unresolved);
+    if !refused.ok || refused.code = 0 || !refused.stderr.contains("SendClosureOnce capture type is unresolved") {
+        return "Linked MIR accepted an unresolved concrete worker capture: ".concatString(&refused.stderr);
+    };
+    symbolicSize = replaceFirst(&pack, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none array int p \"N\""));
+    badSize = callE0Pass(e0, &checkView, &symbolicSize);
+    if !badSize.ok || badSize.code = 0 || !badSize.stderr.contains("SendClosureOnce capture type is unresolved") {
+        return "Linked MIR accepted unresolved capture size: ".concatString(&badSize.stderr);
+    };
+    symbolicRegion = replaceFirst(&pack, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none blockr int rparam \"R\""));
+    badRegion = callE0Pass(e0, &checkView, &symbolicRegion);
+    if !badRegion.ok || badRegion.code = 0 || !badRegion.stderr.contains("SendClosureOnce capture type is unresolved") {
+        return "Linked MIR accepted unresolved capture region: ".concatString(&badRegion.stderr);
+    };
+    symbolicDest = replaceFirst(&pack, String::fromStr("sendclosureonce fn 1 bool bool"), String::fromStr("param \"Target\" type"));
+    badDest = callE0Pass(e0, &checkView, &symbolicDest);
+    if !badDest.ok || badDest.code = 0 || !badDest.stderr.contains("packclosure destination does not declare its closure mode") {
+        return "Linked MIR accepted unresolved pack destination: ".concatString(&badDest.stderr);
+    };
+    badFused = callE0Pass(e0, "pass mono-ownership-emit verify-pack\n", &unresolved);
+    if !badFused.ok || badFused.code = 0 || !badFused.stderr.contains("SendClosureOnce capture type is unresolved") {
+        return "Fused verification did not require a resolved worker capture: ".concatString(&badFused.stderr);
+    };
+
+    nominal = replaceFirst(&pack, String::fromStr("ownership 0"), String::fromStr("struct \"Capture\" 1 \"value\" int\nownership 0"));
+    nominal = replaceFirst(&nominal, String::fromStr("local 1 temp none int"), String::fromStr("local 1 temp none named \"Capture\" 0"));
+    absentDef = callE0Pass(e0, "pass mono-ownership-emit verify-pack\n", &nominal);
+    if !absentDef.ok || absentDef.code = 0 || !absentDef.stderr.contains("SendClosureOnce capture requires definition evidence") {
+        return "Fused verification treated a field layout as capture definition evidence: ".concatString(&absentDef.stderr);
+    };
+
+    source = String::fromStr("let job: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => 42; return job();\n");
+    for cmd in ["owned", "mir"] {
+        args = [cmd.toString(), String::fromStr("-")];
+        cli = execMemfd(bin, &args, &source, true);
+        if !cli.ok || cli.code != 0 || !cli.stdout.contains("sendclosureonce") || !cli.stdout.contains("packclosure") {
+            return "source-backed ".concatString(cmd.toString()).concatStr(" did not print qualified owned MIR: ").concat(&cli.stderr);
+        };
+    };
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
@@ -1865,6 +1988,9 @@ fn testAll() -> Int ~ {
     if !vBad.ok || vBad.code = 0 {
         return fail(String::fromStr("E0 pass verify accepted ill-typed MIR1"));
     };
+
+    sendBoxErr = testSendClosureOnceMir(&e0, &tc.e0Path);
+    if size(&sendBoxErr.bytes) > 0 { return fail(&sendBoxErr); };
 
     // 2. Test E0 pass erase on valid MIR2 with a ghost local
     eraseMir = String::fromStr("pass erase\ntersus-mir 2\nstorage \"\" \"\"\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0\nlocal 0 return none int\nlocal 1 ghost none block int\nblock 0\nassign 0 use const int 5\nreturn\nend\n");

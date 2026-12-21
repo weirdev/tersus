@@ -4,13 +4,13 @@ import std::set::set { HashSet };
 import data::ast::ast { AstName, AstNode, AstProof, AstProofs, AstStatement, AstValidation };
 import data::codec::codec { Token, parseInt, pushIntDigits, isLifetimeParamName };
 import data::meta::meta { LocalKind };
-import data::defs::defs { DefEntry, DefKind, LangItem, defByLangItem, defOwner, defCanonicalName, defFnIndexMap, defTypeIndexMap, defBaseModelAttr, defBaseLangItem, defIsGhost, defLocalInvariantGenRole };
-import mir::full::full { FullProgram, FullFunction, FullRecord };
+import data::defs::defs { DefEntry, DefKind, LangItem, defByLangItem, defOwner, defBaseDef, defCanonicalName, defFnIndexMap, defKindIsType, defTypeIndexMap, defBaseModelAttr, defBaseLangItem, defIsGhost, defLocalInvariantGenRole };
+import mir::full::full { FullProgram, FullFunction, FullRecord, programHasSendPack };
 import mir::full::records { beforeText, keyOrder };
-import mir::full::tokens { textAt, textStrAt, wordIs, numberAt, integerAt, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, refInnerAt, sliceTokens, typeEnd, argEnd, namesEnd, sizeEnd, unwrapRefTokens };
+import mir::full::tokens { isClosureTypeAt, isClosureTypeTag, textAt, textStrAt, wordIs, numberAt, integerAt, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, refInnerAt, sliceTokens, typeEnd, argEnd, namesEnd, sizeEnd, unwrapRefTokens };
 import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::instances::complete { instantiateFieldsAt };
-import mir::copies::keys { copyFind };
+import mir::copies::keys { copyFind, symbolicAt };
 import mir::encode::wire {
     StorageInfo, FnInfo, FnTable, LocalInfo, buildFnTable, fnTableIndex, parseFnInfo, parseNameList, protocolStorageOf
 };
@@ -1218,7 +1218,7 @@ fn isCopyTypeGo(copies: &HashSet<String>, mp: &MoveProgram, depth: Int, ty: &Lis
     if isPrimitiveScalarTag(tag) || tag.same("fn") || tag.same("fnc") || tag.same("addr") || isSharedRefTag(tag) {
         return true;
     };
-    if tag.same("closure") || tag.same("closuremut") || tag.same("closureonce") { return false; };
+    if isClosureTypeTag(tag) { return false; };
     if tag.same("uninit") {
         inner = sliceTokens(ty, 1, size(ty));
         return !ownsHeap(mp, &inner) && isCopyTypeGo(copies, mp, depth + 1, &inner);
@@ -1310,7 +1310,7 @@ fn namedTypeArgs(ty: &List<Token>) -> List<List<Token>> ~ {
 };
 fn holdsDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
     tag = textStrAt(ty, 0);
-    if tag.same("closure") || tag.same("closuremut") || tag.same("closureonce") { return true; };
+    if isClosureTypeTag(tag) { return true; };
     if tag.same("array") {
         return holdsDropGo(mp, drops, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
     };
@@ -1877,7 +1877,7 @@ fn mayHoldLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
                 queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
             } else if wordIs(&ty, 0, "tuple") {
                 for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
-            } else if wordIs(&ty, 0, "closure") || wordIs(&ty, 0, "closuremut") || wordIs(&ty, 0, "closureonce") || wordIs(&ty, 0, "proj") {
+            } else if isClosureTypeAt(&ty, 0) || wordIs(&ty, 0, "proj") {
                 return true;
             } else if wordIs(&ty, 0, "variant") {
                 v = textAt(&ty, 1);
@@ -2123,15 +2123,50 @@ fn isNotSendType(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
     return false;
 };
 
-// Whether a type directly or transitively contains a @notSend struct or enum
-// (cannot be moved into, shared with, boxed for, or returned from Thread::spawn).
-fn mayHoldNotSend(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+enum CaptureTransferIssue { None, NotSend, Unresolved, Erased, OpaqueInvariant, MissingDefinition };
+fn captureDefinitionEvidence(p: &FullProgram) -> HashSet<String> ~ {
+    let roots: HashSet<String> = HashSet::new();
+    if !programHasSendPack(p) { return roots; };
+    for d in &p.defs {
+        if d.originDef < 0 && defKindIsType(d.kind) { roots.insert(clone(d.canonicalName)); };
+    };
+    return roots;
+};
+fn captureTypeDef(mp: &MoveProgram, base: &String, inst: &String, original: &HashSet<String>) -> Int ~ {
+    id = HashMap::lookup(&mp.typeDefIds, inst, 0 - 1);
+    if id < 0 { id = HashMap::lookup(&mp.typeDefIds, base, 0 - 1); };
+    root = defBaseDef(&mp.defs, id);
+    if root < 0 || root >= size(&mp.defs) { return 0 - 1; };
+    name = &get(mp.defs, root).canonicalName;
+    if (*name != *base && *name != *inst) || !HashSet::contains(original, name) { return 0 - 1; };
+    return root;
+};
+fn captureHasOpaqueInvariant(mp: &MoveProgram, d: Int) -> Bool ~ {
+    if d < 0 || d >= size(&mp.defs) { return false; };
+    decl = &get(mp.defs, d);
+    for a in &(*decl).attrs {
+        if a.name.eqStr("atomicInvariant") || a.name.eqStr("localInvariant") { return true; };
+    };
+    return false;
+};
+fn unresolvedCaptureType(ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 || wordIs(ty, 0, "proj") || symbolicAt(ty, 0, false) { return true; };
+    for tok in ty {
+        if !tok.quoted && (tok.text.eqStr("rvar") || tok.text.eqStr("rparam") || tok.text.eqStr("sassoc")) { return true; };
+    };
+    return false;
+};
+fn captureTransferIssue(mp: &MoveProgram, startTy: &List<Token>, sendBox: Bool, template: Bool, original: &HashSet<String>) -> CaptureTransferIssue ~ {
     let seen: HashSet<String> = HashSet::new();
     queue = [clone(startTy)];
     qi = 0;
     while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
         ty = clone(get(&queue, qi));
         qi = qi + 1;
+        if sendBox {
+            if wordIs(&ty, 0, "var") || (!template && unresolvedCaptureType(&ty)) { return CaptureTransferIssue::Unresolved; };
+            if isClosureTypeAt(&ty, 0) && !wordIs(&ty, 0, "sendclosureonce") { return CaptureTransferIssue::Erased; };
+        };
         if size(&ty) > 0 {
             if isRefAt(&ty, 0) {
                 queue.push(unwrapRefTokens(&ty));
@@ -2140,29 +2175,50 @@ fn mayHoldNotSend(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
             } else if wordIs(&ty, 0, "tuple") {
                 for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
             } else if wordIs(&ty, 0, "proj") {
-                return true;
+                return CaptureTransferIssue::NotSend;
             } else if wordIs(&ty, 0, "variant") {
                 v = textAt(&ty, 1);
                 own = ownerOf(mp, &v);
                 if size(&own.bytes) > 0 {
                     ownBase = baseNameOf(&own);
-                    if isNotSendType(mp, &ownBase, &own) { return true; };
+                    if isNotSendType(mp, &ownBase, &own) { return CaptureTransferIssue::NotSend; };
+                    if sendBox && captureTypeDef(mp, &ownBase, &own, original) < 0 { return CaptureTransferIssue::MissingDefinition; };
                     ownArgs = ownerTypeArgs(mp, &own);
                     dVa = pushTokenLists(&mut queue, &ownArgs);
                 };
+                if sendBox && !template && !mp.table.decls.contains(&own) { return CaptureTransferIssue::Unresolved; };
                 queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
             } else if wordIs(&ty, 0, "named") {
-                if isDynSharedWitnessType(mp, &ty) { return true; };
+                if isDynSharedWitnessType(mp, &ty) { return CaptureTransferIssue::NotSend; };
                 base = textAt(&ty, 1);
                 inst = instanceNameAt(&ty, 0);
-                if isNotSendType(mp, &base, &inst) { return true; };
+                if isNotSendType(mp, &base, &inst) { return CaptureTransferIssue::NotSend; };
+                if sendBox {
+                    decl = captureTypeDef(mp, &base, &inst, original);
+                    if decl < 0 { return CaptureTransferIssue::MissingDefinition; };
+                    if captureHasOpaqueInvariant(mp, decl) { return CaptureTransferIssue::OpaqueInvariant; };
+                };
                 targs = namedTypeArgTokens(&ty);
                 dTa = pushTokenLists(&mut queue, &targs);
-                queue = pushNamedFields(mp, &ty, &inst, &mut seen, queue);
+                if sendBox {
+                    skey = namedSeenKey(&ty, &inst);
+                    if !HashSet::contains(&seen, &skey) {
+                        seen.insert(skey);
+                        ld = loanDeclaration(mp, &ty, &inst);
+                        if !ld.found && !template { return CaptureTransferIssue::Unresolved; };
+                        dFields = pushTokenLists(&mut queue, &ld.fields);
+                    };
+                } else {
+                    queue = pushNamedFields(mp, &ty, &inst, &mut seen, queue);
+                };
             };
         };
     };
-    return false;
+    return CaptureTransferIssue::None;
+};
+fn mayHoldNotSend(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let empty: HashSet<String> = HashSet::new();
+    return captureTransferIssue(mp, startTy, false, false, &empty) is CaptureTransferIssue::NotSend;
 };
 fn filterStructRefFields(mp: &MoveProgram, fields: &List<FieldSpec>) -> List<FieldSpec> ~ {
     if isHeapContainerFields(fields) {
@@ -2447,7 +2503,7 @@ fn pointeeTypesGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> 
     if isPrimitiveScalarTag(tag) || tag.same("fn") || tag.same("fnc") {
         return PointeeResult { ok: true, types: [] };
     };
-    if tag.same("closure") || tag.same("closuremut") || tag.same("closureonce") {
+    if isClosureTypeTag(tag) {
         return PointeeResult { ok: false, types: [] };
     };
     if tag.same("named") {
