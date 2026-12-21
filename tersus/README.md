@@ -59,25 +59,23 @@ validator is available for tests of the validator itself; it is not a fallback.
 
 `hasEquality` treats integers as symbolic value identifiers and proves
 reflexive, symmetric and transitive consequences of the supplied equalities.
-`hasCongruence` additionally closes equalities over binary applications of
-uninterpreted operators, including nested applications. The host must give each
-term a unique identifier and distinguish different operators.
-`hasApplicationEquality` accepts applications of any arity and treats the
-function as a term, so equal functions applied to equal arguments are equal.
-`hasApplicationOrder` uses those equalities while following comparisons. A false
-answer means only that the query did not find a proof. The bridge refuses MIR
-operations it cannot model.
+`congruenceClosure` and `applicationFacts` additionally close equalities over
+applications of any arity and treat the function as a term, so equal functions
+applied to equal arguments are equal. The host must give each term a unique
+identifier and distinguish different operators. A false answer means only that
+the query did not find a proof. The bridge refuses MIR operations it cannot
+model.
 
-`hasStrictOrder` follows strict comparisons transitively and substitutes
-equivalent identifiers at either end of a comparison. `hasOrder` also handles
-chains mixing strict and non-strict comparisons. Neither query handles
-general arithmetic expressions. `hasDifference` follows difference constraints
-with checked 64-bit intermediate bounds, giving up on a path if a bound would
-overflow; it does not detect negative cycles. `entailsApplicationOrder` detects contradictions
-formed by a cycle containing a strict comparison and treats those premises as
-inconsistent. `entailsApplicationDisequality` transports explicit disequalities
-through equality, uses strict comparisons, and detects an equality contradicting
-a disequality. `entailsRefinedOrder` also strengthens a non-strict bound to a
+`hasOrder` and `hasOrderIn` follow chains mixing strict and non-strict
+comparisons and substitute equivalent identifiers at either end of a
+comparison. Neither query handles general arithmetic expressions.
+`hasDifference` follows difference constraints with checked 64-bit intermediate
+bounds, giving up on a path if a bound would overflow; it does not detect
+negative cycles. `contradictoryOrders` detects contradictions formed by a cycle
+containing a strict comparison so callers treat those premises as inconsistent.
+`entailsApplicationDisequality` transports explicit disequalities through
+equality, uses strict comparisons, and detects an equality contradicting a
+disequality. `entailsRefinedOrder` also strengthens a non-strict bound to a
 strict one when its endpoints are known to differ. Other forms of contradiction
 are not yet covered.
 
