@@ -447,7 +447,7 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
     name = rawInstanceName(st, t);
     scopedKey = if st.eqScopeId > 0 { catStrings(catSStr(intText(st.eqScopeId), " "), clone(name)) } else { String::new() };
     cached = false;
-    if st.eqScopeId > 0 && HashMap::contains(&st.scopedCtors, &scopedKey) { cached = true; };
+    if st.eqScopeId > 0 && (HashSet::contains(&st.scopedInsts, &scopedKey) || HashMap::contains(&st.scopedCtors, &scopedKey)) { cached = true; };
     // (a library's interface gives the constructor of its own body's instance, List<'T>, as a physical view without its type)
     if !cached && st.eqScopeId = 0 {
         tIdx = st.types.lookupIndex(&name);
@@ -569,11 +569,13 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
                 vi = vi + 1;
             };
             if !hadTypeE { st.types.insert(clone(name), clone(instVariants)); };
+            st.scopedInsts.insert(clone(scopedKey));
             seenE1 = [clone(name)];
             for vftList in &instFieldTypes {
                 for vftChk in vftList {
                     st = checkInstantiatedFieldTy(st, vftChk, &seenE1, 0);
                     if st.status != 0 {
+                        st.scopedInsts.remove(&scopedKey);
                         if !hadTypeE { st.types.remove(&name); };
                         for skRm in &addedScopedKeys { st.scopedCtors.remove(skRm); };
                         return st;
@@ -592,11 +594,13 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
             vi = vi + 1;
         };
         st.types.insert(clone(name), clone(instVariants));
+        if st.eqScopeId > 0 { st.scopedInsts.insert(clone(scopedKey)); };
         seenE2 = [clone(name)];
         for vftList in &instFieldTypes {
             for vftChk in vftList {
                 st = checkInstantiatedFieldTy(st, vftChk, &seenE2, 0);
                 if st.status != 0 {
+                    if st.eqScopeId > 0 { st.scopedInsts.remove(&scopedKey); };
                     st.types.remove(&name);
                     for rv in &instVariants { st.ctors.remove(rv); };
                     return st;
@@ -628,12 +632,14 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
     if st.eqScopeId > 0 && fieldsChangedByEq {
         hadTypeS = HashMap::contains(&st.types, &name);
         st.scopedCtors.insert(clone(scopedKey), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
+        st.scopedInsts.insert(clone(scopedKey));
         if !hadTypeS { st.types.insert(clone(name), [clone(name)]); };
         seenS1 = [clone(name)];
         for ftChkS in &fields {
             st = checkInstantiatedFieldTy(st, ftChkS, &seenS1, 0);
             if st.status != 0 {
                 st.scopedCtors.remove(&scopedKey);
+                st.scopedInsts.remove(&scopedKey);
                 if !hadTypeS { st.types.remove(&name); };
                 return st;
             };
@@ -646,10 +652,12 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
     };
     st.types.insert(clone(name), [clone(name)]);
     st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
+    if st.eqScopeId > 0 { st.scopedInsts.insert(clone(scopedKey)); };
     seenS2 = [clone(name)];
     for ftChk in &fields {
         st = checkInstantiatedFieldTy(st, ftChk, &seenS2, 0);
         if st.status != 0 {
+            if st.eqScopeId > 0 { st.scopedInsts.remove(&scopedKey); };
             st.types.remove(&name);
             st.ctors.remove(&name);
             return st;
@@ -1135,13 +1143,7 @@ fn fieldType(st: St, field: &String, structTy: Int) -> St ~ {
             return typeError(st, catSStr(clone(x.name), " fields are opaque; use methods and ghost queries"));
         };
         if (*field).eqStr("stateWord") || (*field).eqStr("obsId") {
-            isLi = false;
-            daIdx = st.declAttrs.lookupIndex(&x.name);
-            if daIdx >= 0 {
-                daRef = st.declAttrs.valueRefAt(daIdx);
-                for ai in 0..size(daRef) { if ai < size(daRef) && get(*daRef, ai).name.eqStr("localInvariant") { isLi = true; }; };
-            };
-            if isLi {
+            if typeHasDeclAttr(&st, &x.name, "localInvariant") {
                 curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
                 curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
                 inGenerated = false;
@@ -1533,36 +1535,112 @@ fn checkType(st: St, t: Int) -> St ~ {
     };
     return st;
 };
+fn lookupCtorFieldTypes(st: &St, name: &String) -> (Bool, List<Int>) ~ {
+    if st.eqScopeId > 0 {
+        sk = catStrings(catSStr(intText(st.eqScopeId), " "), clone(name));
+        scIdx = st.scopedCtors.lookupIndex(&sk);
+        if scIdx >= 0 { return (true, clone((*st.scopedCtors.valueRefAt(scIdx)).types)); };
+    };
+    cIdx = st.ctors.lookupIndex(name);
+    if cIdx >= 0 { return (true, clone((*st.ctors.valueRefAt(cIdx)).types)); };
+    return (false, []);
+};
+fn lookupCtorOwnerAndTypes(st: &St, name: &String) -> (Bool, String, List<Int>) ~ {
+    if st.eqScopeId > 0 {
+        sk = catStrings(catSStr(intText(st.eqScopeId), " "), clone(name));
+        scIdx = st.scopedCtors.lookupIndex(&sk);
+        if scIdx >= 0 {
+            ci = st.scopedCtors.valueRefAt(scIdx);
+            return (true, clone((*ci).owner), clone((*ci).types));
+        };
+    };
+    cIdx = st.ctors.lookupIndex(name);
+    if cIdx >= 0 {
+        ci = st.ctors.valueRefAt(cIdx);
+        return (true, clone((*ci).owner), clone((*ci).types));
+    };
+    return (false, String::new(), []);
+};
+fn typeHasDeclAttr<'a>(st: &St, name: &String, attrName: Str<'a>) -> Bool ~ {
+    daIdx = st.declAttrs.lookupIndex(name);
+    if daIdx >= 0 {
+        daRef = st.declAttrs.valueRefAt(daIdx);
+        for ai in 0..size(daRef) {
+            if ai < size(daRef) && get(*daRef, ai).name.eqStr(attrName) { return true; };
+        };
+    };
+    return false;
+};
+fn typeIsLocalCellElab(st: &St, name: &String) -> Bool ~ {
+    if protocolIs(st, "RawCell", name) { return true; };
+    return typeHasDeclAttr(st, name, "localInvariant");
+};
+fn typeIsSharedMutableElab(st: &St, name: &String) -> Bool ~ {
+    if typeIsLocalCellElab(st, name) { return true; };
+    return typeHasDeclAttr(st, name, "sharedMutable");
+};
 fn hasInteriorMutabilityGo(st: St, t0: Int) -> St ~ {
     if st.status != 0 { st.ok = false; return st; };
     dP4v8 = zonk(&mut st, t0);
     t = st.ty;
+    if kindOf(&st, t) = TyKind::Proj {
+        st = normalizeTy(st, t);
+        if st.status != 0 { st.ok = false; return st; };
+        dP4v8b = zonk(&mut st, st.ty);
+        t = st.ty;
+    };
     x = tyAt(st, t);
     shIm = storageShape(&st, t);
     if shIm.ok { return hasInteriorMutabilityGo(st, shIm.elem); };
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef || x.kind = TyKind::Uninit || x.kind = TyKind::Addr || x.kind = TyKind::Block {
+        if size(&x.args) > 0 { return hasInteriorMutabilityGo(st, nth(&x.args, 0)); };
+        st.ok = false; return st;
+    };
+    if x.kind = TyKind::Variant {
+        if indexIn(&st.seen, &x.name) >= 0 { st.ok = false; return st; };
+        st.seen.push(clone(x.name));
+        (vFound, cOwner, fts) = lookupCtorOwnerAndTypes(&st, &x.name);
+        if vFound {
+            cOwnerBase = baseNameOf(&cOwner).toString();
+            if typeIsSharedMutableElab(&st, &cOwnerBase) || typeIsSharedMutableElab(&st, &cOwner) {
+                st.ok = true; return st;
+            };
+            for ft in &fts {
+                st = hasInteriorMutabilityGo(st, ft);
+                if st.ok || st.status != 0 { return st; };
+            };
+        };
+        st.ok = false; return st;
+    };
     if x.kind = TyKind::Named {
-        rcProv = protocolName(&st, "RawCell");
-        if size(&rcProv.bytes) > 0 && x.name = rcProv { st.ok = true; return st; };
-        if x.name.eqStr("AtomicU32") || x.name.eqStr("AtomicU64") || x.name.eqStr("AtomicI32") || x.name.eqStr("AtomicI64") || x.name.eqStr("AtomicInt") || x.name.eqStr("AtomicBool")
-            || x.name.endsWith("$AtomicU32") || x.name.endsWith("$AtomicU64") || x.name.endsWith("$AtomicI32")
-            || x.name.endsWith("$AtomicI64") || x.name.endsWith("$AtomicInt") || x.name.endsWith("$AtomicBool") {
+        if typeIsSharedMutableElab(&st, &x.name) {
             st.ok = true; return st;
         };
         n = instanceName(&st, t);
         if indexIn(&st.seen, &n) >= 0 { st.ok = false; return st; };
         st.seen.push(clone(n));
-        if size(x.args) > 0 && !HashMap::contains(&st.types, &n) { st = ensureInstance(st, t); };
+        if size(x.args) > 0 && (st.eqScopeId > 0 || !HashMap::contains(&st.types, &n)) {
+            st = ensureInstance(st, t);
+            if st.status != 0 { st.ok = false; return st; };
+        };
         tIdx = st.types.lookupIndex(&n);
-        if tIdx >= 0 {
+        if tIdx >= 0 && size(st.types.valueRefAt(tIdx)) > 0 {
             ctors = clone(*st.types.valueRefAt(tIdx));
             for c in &ctors {
-                p5i = st.ctors.lookupIndex(c);
-                if p5i >= 0 {
-                    fts = clone((*st.ctors.valueRefAt(p5i)).types);
+                (cFound, fts) = lookupCtorFieldTypes(&st, c);
+                if cFound {
                     for ft in &fts {
                         st = hasInteriorMutabilityGo(st, ft);
-                        if st.ok { return st; };
+                        if st.ok || st.status != 0 { return st; };
                     };
+                };
+            };
+        } else {
+            (nFound, fts) = lookupCtorFieldTypes(&st, &n);
+            if nFound {
+                for ft in &fts {
+                    st = hasInteriorMutabilityGo(st, ft);
+                    if st.ok || st.status != 0 { return st; };
                 };
             };
         };
@@ -1572,7 +1650,7 @@ fn hasInteriorMutabilityGo(st: St, t0: Int) -> St ~ {
         for a in x.args {
             if !isSize(&st, a) && !isRegion(&st, a) && !isLifetime(&st, a) && !isInterface(&st, a) {
                 st = hasInteriorMutabilityGo(st, a);
-                if st.ok { return st; };
+                if st.ok || st.status != 0 { return st; };
             };
         };
     };
@@ -1999,10 +2077,7 @@ fn ownsGo(st: St, t0: Int, seen: List<String>) -> St ~ {
 };
 fn checkFieldType(st: St, t0: Int) -> St ~ {
     dP4v13 = zonk(&mut st, t0);
-    t = st.ty;
-    x = tyAt(st, t);
-    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef { return checkType(st, nth(&x.args, 0)); };
-    return checkType(st, t);
+    return checkType(st, st.ty);
 };
 fn addressable(st: St, t0: Int) -> St ~ {
     dP4v14 = zonk(&mut st, t0);

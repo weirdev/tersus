@@ -1,12 +1,12 @@
 import data::ast::ast { AstExpression, AstNode };
 import data::codec::codec { catSStr, catStrS, catStrings };
 import elaborate::calls { head, scopeLookup, teHead };
-import elaborate::core { unrefOf };
-import elaborate::expr { borrowTypedPlace, callLocalAllocatorScoped, cloneCall, cloneTraitInput, constantInt, inferExpr, isLocalAllocatorOp, isPackSlice, isPackVar, ordinaryBuiltin, packIndexFolds, packValueText, regionMethodCall, requireBorrowPlace, typeHasLocalInvAttr, typesHeads };
+import elaborate::core { baseNameOf, typeIsLocalCellElab, unrefOf };
+import elaborate::expr { borrowTypedPlace, callLocalAllocatorScoped, cloneCall, cloneTraitInput, constantInt, inferExpr, isLocalAllocatorOp, isPackSlice, isPackVar, ordinaryBuiltin, packIndexFolds, packValueText, regionMethodCall, requireBorrowPlace, typesHeads };
 import elaborate::out { emitExpressions, emitVal, emitVar };
 import elaborate::records { exprOf, isVar, listItems, nameText, varName };
 import elaborate::refs { captureExpression, checkCallWrites, placeForm };
-import elaborate::state { NodeRewrite, St, TE, TyKind, builtinValueAt, copyState, fail, firstText, forwardInProofText, indexIn, isBoxTy, kindOf, nth, ownedParameter, protocolIs, protocolName, rawInstanceName, resolve, storageShape, tyAt, typeError, zonk, emptyTE, takeTE, takeTes };
+import elaborate::state { NodeRewrite, St, TE, TyKind, builtinValueAt, copyState, fail, firstText, forwardInProofText, indexIn, intText, isBoxTy, kindOf, nth, ownedParameter, protocolIs, protocolName, rawInstanceName, resolve, storageShape, tyAt, typeError, zonk, emptyTE, takeTE, takeTes };
 import elaborate::traits { assocKey, callResolved, implFunctionName, implFunctionNameStr, isClosureExpr, lookupInheritedDefault, ownerOfValue, resolveAssociated, resolveMethodAssociated };
 
 fn inferMethodCall(st: St, callNode: Int, target: Int, methodNode: Int, argsNode: Int) -> St ~ {
@@ -75,38 +75,108 @@ fn forwardMethodCall(st: St, callNode: Int, method: String, allArgs: &List<Int>)
     };
     return st;
 };
-fn isInteriorMutElab(st: &St, t0: Int, depth: Int) -> Bool ~ {
-    if depth > 8 || t0 < 0 { return false; };
+fn ctorHoldsLocalCellElab(st: &St, cName: &String, visited: &mut HashSet<String>) -> (Bool, Bool) ~ {
+    if st.eqScopeId > 0 {
+        sk = catStrings(catSStr(intText(st.eqScopeId), " "), clone(cName));
+        scIdx = st.scopedCtors.lookupIndex(&sk);
+        if scIdx >= 0 {
+            ciRef = st.scopedCtors.valueRefAt(scIdx);
+            for fi in 0..size(&(*ciRef).types) {
+                if fi < size(&(*ciRef).types) && isInteriorMutElabGo(st, get((*ciRef).types, fi), visited) { return (true, true); };
+            };
+            return (true, false);
+        };
+    };
+    cIdx = st.ctors.lookupIndex(cName);
+    if cIdx >= 0 {
+        ciRef = st.ctors.valueRefAt(cIdx);
+        for fi in 0..size(&(*ciRef).types) {
+            if fi < size(&(*ciRef).types) && isInteriorMutElabGo(st, get((*ciRef).types, fi), visited) { return (true, true); };
+        };
+        return (true, false);
+    };
+    return (false, false);
+};
+fn variantHoldsLocalCellElab(st: &St, vName: &String, visited: &mut HashSet<String>) -> Bool ~ {
+    if st.eqScopeId > 0 {
+        sk = catStrings(catSStr(intText(st.eqScopeId), " "), clone(vName));
+        scIdx = st.scopedCtors.lookupIndex(&sk);
+        if scIdx >= 0 {
+            ciRef = st.scopedCtors.valueRefAt(scIdx);
+            cOwnerBase = baseNameOf(&(*ciRef).owner).toString();
+            if typeIsLocalCellElab(st, &cOwnerBase) || typeIsLocalCellElab(st, &(*ciRef).owner) { return true; };
+            for fi in 0..size(&(*ciRef).types) {
+                if fi < size(&(*ciRef).types) && isInteriorMutElabGo(st, get((*ciRef).types, fi), visited) { return true; };
+            };
+            return false;
+        };
+    };
+    cIdx = st.ctors.lookupIndex(vName);
+    if cIdx >= 0 {
+        ciRef = st.ctors.valueRefAt(cIdx);
+        cOwnerBase = baseNameOf(&(*ciRef).owner).toString();
+        if typeIsLocalCellElab(st, &cOwnerBase) || typeIsLocalCellElab(st, &(*ciRef).owner) { return true; };
+        for fi in 0..size(&(*ciRef).types) {
+            if fi < size(&(*ciRef).types) && isInteriorMutElabGo(st, get((*ciRef).types, fi), visited) { return true; };
+        };
+    };
+    return false;
+};
+fn isInteriorMutElabGo(st: &St, t0: Int, visited: &mut HashSet<String>) -> Bool ~ {
+    if t0 < 0 { return false; };
     t = resolve(st, t0);
     x = tyAt(st, t);
-    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef { return isInteriorMutElab(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef || x.kind = TyKind::Array || x.kind = TyKind::Uninit {
+        if size(&x.args) > 0 { return isInteriorMutElabGo(st, nth(&x.args, 0), visited); };
+        return false;
+    };
+    if x.kind = TyKind::Tuple {
+        for a in &x.args {
+            if isInteriorMutElabGo(st, a, visited) { return true; };
+        };
+        return false;
+    };
+    if x.kind = TyKind::Variant {
+        if HashSet::contains(visited, &x.name) { return false; };
+        visited.insert(clone(x.name));
+        return variantHoldsLocalCellElab(st, &x.name, visited);
+    };
     if x.kind = TyKind::Named {
-        if protocolIs(st, "RawCell", &x.name) { return true; };
-        if typeHasLocalInvAttr(st, &x.name) { return true; };
-        tIdx = st.types.lookupIndex(&x.name);
+        if typeIsLocalCellElab(st, &x.name) { return true; };
+        inst = rawInstanceName(st, t);
+        if HashSet::contains(visited, &inst) { return false; };
+        visited.insert(clone(inst));
+        tIdx = st.types.lookupIndex(&inst);
         if tIdx >= 0 {
             cs = st.types.valueRefAt(tIdx);
-            if size(cs) = 1 {
-                cName = &get(*cs, 0);
-                ciIdx = st.ctors.lookupIndex(cName);
-                if ciIdx >= 0 {
-                    ciRef = st.ctors.valueRefAt(ciIdx);
-                    for fi in 0..size(&(*ciRef).types) {
-                        if fi < size(&(*ciRef).types) && isInteriorMutElab(st, get((*ciRef).types, fi), depth + 1) { return true; };
+            for ci in 0..size(cs) {
+                if ci < size(cs) {
+                    (cFound, cHit) = ctorHoldsLocalCellElab(st, &get(*cs, ci), visited);
+                    if cHit { return true; };
+                };
+            };
+        } else {
+            (instFound, instHit) = ctorHoldsLocalCellElab(st, &inst, visited);
+            if instHit { return true; };
+            if !instFound {
+                baseIdx = st.types.lookupIndex(&x.name);
+                if baseIdx >= 0 {
+                    cs = st.types.valueRefAt(baseIdx);
+                    for ci in 0..size(cs) {
+                        if ci < size(cs) {
+                            (cFound, cHit) = ctorHoldsLocalCellElab(st, &get(*cs, ci), visited);
+                            if cHit { return true; };
+                        };
                     };
                 };
             };
         };
-        inst = rawInstanceName(st, t);
-        instIdx = st.ctors.lookupIndex(&inst);
-        if instIdx >= 0 {
-            instRef = st.ctors.valueRefAt(instIdx);
-            for fi in 0..size(&(*instRef).types) {
-                if fi < size(&(*instRef).types) && isInteriorMutElab(st, get((*instRef).types, fi), depth + 1) { return true; };
-            };
-        };
     };
     return false;
+};
+fn isInteriorMutElab(st: &St, t0: Int) -> Bool ~ {
+    let visited: HashSet<String> = HashSet::new();
+    return isInteriorMutElabGo(st, t0, &mut visited);
 };
 fn uniformMethodReceiverKind(st: &St, owner: &String, method: &String) -> (Bool, TyKind) ~ {
     hasAny = false;
@@ -155,7 +225,7 @@ fn autoBorrowMethodReceiver(st: St, recvKindWant: TyKind, receiverKind: TyKind, 
         st = checkCallWrites(st, receiver.node);
         st.te = receiver;
         return st;
-    } else if recvKindWant = TyKind::Ref && receiverKind != TyKind::Ref && receiverKind != TyKind::MutRef && isInteriorMutElab(&st, receiverTy, 0) && placeForm(&st, receiver.node) {
+    } else if recvKindWant = TyKind::Ref && receiverKind != TyKind::Ref && receiverKind != TyKind::MutRef && isInteriorMutElab(&st, receiverTy) && placeForm(&st, receiver.node) {
         st = borrowTypedPlace(st, false, receiver.node, receiver);
         if st.status != 0 { st.te = emptyTE(); return st; };
         borrowed = takeTE(&mut st);
