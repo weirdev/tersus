@@ -22,7 +22,7 @@ import mir::moves::base {
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache,
     isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldReference, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, boxStorageInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee, isHiddenAsyncProjType,
-    mayContainLinearGo, isNonLinearGhostType, isNonLinearGhostCopyGo,
+    mayContainLinearGo, mayContainLinearGoWith, isNonLinearGhostType, isNonLinearGhostCopyGo,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf, ownerOfStr, baseNameOfStr, fnTableIndexStr,
     cachedMayHoldRef, cachedMayHoldUpdate, cachedHoldsDrop, cachedHasLinearParts, cachedLinearPartsIndex, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
     localTypeRef, localTypeRefOr, placeTypeOf, projectedPlaceType
@@ -2046,9 +2046,22 @@ fn assignStmt(
     };
 
     ghostSnap = false;
+    polySpecSnap = false;
     if tag.same("makedata") || tag.same("readfield") || tag.same("use") {
         if HashSet::contains(&cx.nonLinearGhostLocals, &d) {
             ghostSnap = true;
+        };
+        if tag.same("makedata") && size(line) > rvPos + 1
+            && (size(&fnInfo.typeParams) > 0 || HashSet::contains(&mp.boundedNames, &fnInfo.name)) {
+            mdSpecView = textStrAt(line, rvPos + 1);
+            if mdSpecView.endsWith("$Spec") || mdSpecView.contains("$Spec<") {
+                mdSpecRaw = textAt(line, rvPos + 1);
+                mdSpecBase = baseNameOf(&mdSpecRaw);
+                if mdSpecBase.endsWith("$Spec") && HashSet::contains(&mp.ghostStructs, &mdSpecBase) {
+                    ghostSnap = true;
+                    polySpecSnap = true;
+                };
+            };
         };
     };
 
@@ -2063,6 +2076,12 @@ fn assignStmt(
             for ai in 0..size(&rawAcc) {
                 a = get(&rawAcc, ai);
                 aCons = a.consume && HashSet::contains(&cx.ghostSnapUnsafeLocals, &a.local);
+                if aCons && polySpecSnap {
+                    aTy = localTypeRefOr(fnInfo, a.local, &mp.intTy);
+                    if !mayHoldUpdate(mp, aTy) && !mayContainLinearGoWith(mp, &cx.linearTypes, aTy, 0, true) {
+                        aCons = false;
+                    };
+                };
                 used.push(AccessItem { local: a.local, steps: clone(a.steps), consume: aCons });
             };
         } else {
@@ -3977,11 +3996,25 @@ fn checkFunction(
     let ghostSnapUnsafeLocals: HashSet<Int> = HashSet::new();
     let mayHoldUpdateLocals: HashSet<Int> = HashSet::new();
     let mayHoldRefLocals: HashSet<Int> = HashSet::new();
+    isPolyFn = size(&fnInfo.typeParams) > 0 || HashSet::contains(&mp.boundedNames, &fnInfo.name);
     for li in 0..size(&fnInfo.localIds) {
         lid = get(&fnInfo.localIds, li);
         lIdx = fnInfo.locals.lookupIndex(&lid);
         if lIdx >= 0 {
             lInfo = fnInfo.locals.valueRefAt(lIdx);
+            isPolySpecLocal = false;
+            if isPolyFn && wordIs(&(*lInfo).ty, 0, "named") {
+                lNmView = textStrAt(&(*lInfo).ty, 1);
+                if lNmView.endsWith("$Spec") || lNmView.contains("$Spec<") {
+                    lNm = textAt(&(*lInfo).ty, 1);
+                    lBase = baseNameOf(&lNm);
+                    if lBase.endsWith("$Spec") && HashSet::contains(&mp.ghostStructs, &lBase) {
+                        if !mayHoldUpdate(mp, &(*lInfo).ty) && !mayContainLinearGoWith(mp, linearTypes, &(*lInfo).ty, 0, true) {
+                            isPolySpecLocal = true;
+                        };
+                    };
+                };
+            };
             k = typeKey(&(*lInfo).ty);
             fIdx = cache.flags.lookupIndex(&k);
             if fIdx >= 0 {
@@ -3989,7 +4022,7 @@ fn checkFunction(
                 if intrinsic::bitAnd(fb, 1) != 0 { mayHoldRefLocals.insert(lid); };
                 if intrinsic::bitAnd(fb, 512) != 0 { mayHoldUpdateLocals.insert(lid); };
                 if intrinsic::bitAnd(fb, 1024) != 0 { ghostSnapUnsafeLocals.insert(lid); };
-                if intrinsic::bitAnd(fb, 256) != 0 {
+                if intrinsic::bitAnd(fb, 256) != 0 || isPolySpecLocal {
                     nonLinearGhostLocals.insert(lid);
                 } else if baseCopies {
                     if intrinsic::bitAnd(fb, 4) = 0 { nonCopyLocals.insert(lid); };
@@ -4008,7 +4041,7 @@ fn checkFunction(
                 if isMhu { mayHoldUpdateLocals.insert(lid); };
                 isGsu = isMhu || mayContainLinearGo(mp, linearTypes, &(*lInfo).ty, 0);
                 if isGsu { ghostSnapUnsafeLocals.insert(lid); };
-                isNlg = isNonLinearGhostType(mp, linearTypes, &(*lInfo).ty);
+                isNlg = isNonLinearGhostType(mp, linearTypes, &(*lInfo).ty) || isPolySpecLocal;
                 if isNlg {
                     nonLinearGhostLocals.insert(lid);
                 } else {

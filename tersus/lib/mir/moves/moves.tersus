@@ -14,7 +14,7 @@ import mir::encode::types { baseNameOf, listHasString };
 import mir::moves::base {
     MoveProgram, MoveCache, buildMoveProgram, buildMoveCache,
     ownerOf, ownsHeap, holdsDrop,
-    linearParts, parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, localTypeRefOr
+    linearParts, parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, mayContainLinearGo, mayContainLinearGoWith, localTypeRefOr
 };
 import mir::moves::engine { checkFunction };
 
@@ -413,10 +413,12 @@ fn isCoroStateOrFutureBase(name: &String) -> Bool ~ {
 };
 fn programHasCoroTypes(program: &FullProgram) -> Bool ~ {
     for ti in 0..size(&program.types) {
-        if isCoroStateOrFutureBase(&(*(&get(program.types, ti))).name) { return true; };
+        nm = &(*(&get(program.types, ti))).name;
+        if isCoroStateOrFutureBase(nm) || coroBaseEndsWith(nm, "$Spec") { return true; };
     };
     for gi in 0..size(&program.generics) {
-        if isCoroStateOrFutureBase(&(*(&get(program.generics, gi))).name) { return true; };
+        nm = &(*(&get(program.generics, gi))).name;
+        if isCoroStateOrFutureBase(nm) || coroBaseEndsWith(nm, "$Spec") { return true; };
     };
     return false;
 };
@@ -603,7 +605,16 @@ fn coroDeclHasLinear(mp: &MoveProgram, linearSet: &HashSet<String>, drops: &Hash
     };
     return false;
 };
-fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, errs: List<String>) -> List<String> ~ {
+fn coroTypeHasParamOrProj(ty: &List<Token>) -> Bool ~ {
+    for i in 0..size(ty) {
+        if i < size(ty) {
+            tk = &get(*ty, i);
+            if !(*tk).quoted && ((*tk).text.eqStr("param") || (*tk).text.eqStr("proj")) { return true; };
+        };
+    };
+    return false;
+};
+fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: Bool, errs: List<String>) -> List<String> ~ {
     linearSet = trailerNameSet(&program.trailer, 1);
     drops = trailerNameSet(&program.trailer, 2);
     let color: HashMap<String, Int> = HashMap::new();
@@ -646,6 +657,28 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, errs: List<
                         };
                     };
                 };
+            } else if coroBaseEndsWith(tname, "$Spec") {
+                dIdx = mp.table.decls.lookupIndex(tname);
+                if dIdx >= 0 {
+                    d = mp.table.decls.valueRefAt(dIdx);
+                    if (*d).isStruct {
+                        nF = size(&(*d).structFields);
+                        for fi in 0..nF {
+                            if fi < size(&(*d).structFields) {
+                                f = &get((*d).structFields, fi);
+                                isPolyF = allowPoly && coroTypeHasParamOrProj(&(*f).ty);
+                                badSpecF = if isPolyF {
+                                    mayContainLinearGoWith(mp, &linearSet, &(*f).ty, 0, true) || mayHoldUpdate(mp, &(*f).ty)
+                                } else {
+                                    mayContainLinearGo(mp, &linearSet, &(*f).ty, 0) || mayHoldUpdate(mp, &(*f).ty)
+                                };
+                                if badSpecF {
+                                    errs.push("linear or interior-mutable value cannot be captured in async contract spec ".concatString(tname));
+                                };
+                            };
+                        };
+                    };
+                };
             };
         };
     };
@@ -662,6 +695,18 @@ fn entryMayHoldThreadHandle(program: &FullProgram) -> Bool ~ {
 fn hasGenericFunctionInMoves(fns: &List<FullFunction>) -> Bool ~ {
     for f in fns {
         if size(&f.header) >= 3 && wordIs(&f.header, 2, "generics") { return true; };
+    };
+    return false;
+};
+fn programHasGenericHeader(fns: &List<FullFunction>) -> Bool ~ {
+    for fi in 0..size(fns) {
+        h = &(*(&get(*fns, fi))).header;
+        n = size(h);
+        for i in 0..n {
+            if i + 1 < n && (wordIs(h, i, "typeparams") || wordIs(h, i, "sizeparams")) && numberAt(h, i + 1) > 0 {
+                return true;
+            };
+        };
     };
     return false;
 };
@@ -690,7 +735,7 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     mp = buildMoveProgram(&program);
     errs = checkSpawnsOnProgramWith(&program, &mp);
     if hasCoro {
-        errs = checkCoroStateSafetyWith(&program, &mp, errs);
+        errs = checkCoroStateSafetyWith(&program, &mp, programHasGenericHeader(&program.functions), errs);
     };
     if size(&errs) = 0 && (hasSpawn || hasCoro) && hasGenericFunctionInMoves(&program.functions) {
         monoRes = monomorphize(clone(program));
@@ -701,7 +746,7 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
         mpMono = buildMoveProgram(&monoProg);
         errs = checkSpawnsOnProgramWith(&monoProg, &mpMono);
         if hasCoro {
-            errs = checkCoroStateSafetyWith(&monoProg, &mpMono, errs);
+            errs = checkCoroStateSafetyWith(&monoProg, &mpMono, false, errs);
         };
     };
     if size(&errs) = 0 {
