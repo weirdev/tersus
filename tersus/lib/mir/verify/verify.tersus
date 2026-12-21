@@ -1,10 +1,10 @@
 import std::core::types { Option };
 import std::sync::parallel { parallel };
 import mir::support::support { Layout, escaped, renderType, declName, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout, variantsOf, runtimeTypeKey };
-import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, IntKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, parseInt, isWord, namedTypeName, typeNamedKey, pushIntDigits, Lifetime, FloatKind, floatKindOf, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
+import data::codec::codec { ClosureMode, GenericArg, Token, Size, Type, WordKind, wordKindToType, intKindOf, intKindBits, decimalInIntKindRange, quoted, isWord, namedTypeName, typeNamedKey, pushIntDigits, Lifetime, floatKindOf, floatKindBits, floatKindIsRaw, floatKindToRaw, floatKindFromRaw };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirIntrinsicWord, isGhostIntrinsic, isListMutationIntrinsic, listMutationArity, syscallArity, isIntBinOpMir, isIntShiftMir, isIntUnaryMir, isIntBitCountMir, isIntRotateMir };
 import data::meta::meta { FnKind };
-import data::defs::defs { DefEntry, DefKind, defBaseName };
+import data::defs::defs { defFnIndexMap, defLocalInvariantGenRole };
 
 // The MIR as data, checked for well-formedness by a program in Tersus: what MirVerify checks of a
 // program in the form `tersus mir --data` prints, or a pre-erasure program written by MirData: its
@@ -20,7 +20,7 @@ import data::defs::defs { DefEntry, DefKind, defBaseName };
 // over the owned MIR go through again before native code is made of a program (MirVerify.verifyProgram
 // in Haskell, which has to agree with this on every program the format can carry).
 
-import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, LocalDecl, Function, Program, StorageRole, dropOf, derefAddrInner, sequenceElemOf, isSequenceStorageStruct, typeStorageRole, typeDeclDefId, programAt, readLines };
+import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, Function, Program, StorageRole, dropOf, derefAddrInner, sequenceElemOf, isSequenceStorageStruct, typeStorageRole, typeDeclDefId, programAt };
 
 
 // ---- the emitter ----
@@ -133,7 +133,7 @@ fn noTy() -> TyRes [{ }] [{ }] {
 
 // Per-function positions are built once and shared by local typing and callee signatures.
 // Preserve the first declaration of duplicate IDs; never put recursive Type values in the index.
-struct FunctionIndex { pub names: List<String>, pub byName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int>, pub hasLocalOpenDef: Bool, pub localOpenFns: HashSet<String>, pub localCloseFns: HashSet<String> };
+struct FunctionIndex { pub names: List<String>, pub byName: HashMap<String, Int>, pub ctorToDecl: HashMap<String, Int>, pub locals: List<HashMap<Int, Int>>, pub entry: HashMap<Int, Int>, pub hasLocalOpen: Bool, pub defByName: HashMap<String, Int> };
 fn emptyLocalIndex() -> HashMap<Int, Int> [{ }] [{ }] {
     return HashMap::new();
 };
@@ -2402,15 +2402,19 @@ fn capturesNeedProvenance(p: &Program, f: &Function, locals: &HashMap<Int, Int>)
     return false;
 };
 
-// Strictly identify parser-synthesized `localOpenInternal` / `localCloseInternal` calls
-// belonging to a genuine `@localInvariant` struct via `d.owner` in `p.defs` (immune to suffix spoofing).
-fn isLocalInvariantDef(defs: &List<DefEntry>, tid: Int) -> Bool [{ }] [{ }] {
-    if tid < 0 || tid >= size(defs) { return false; };
-    d = &get(*defs, tid);
-    for a in &(*d).attrs {
-        if a.name.eqStr("localInvariant") { return true; };
+// The first problem of the program, or the empty string when it is well formed
+fn localInvariantCalleeRole(p: &Program, funcs: &FunctionIndex, defId: Int, name: &String) -> String [{ }] [{ }] {
+    id = defId;
+    if id < 0 || id >= size(&p.defs) {
+        id = funcs.defByName.lookup(name, 0 - 1);
     };
-    return false;
+    return defLocalInvariantGenRole(&p.defs, id);
+};
+fn isLocalOpenCall(p: &Program, funcs: &FunctionIndex, defId: Int, name: &String) -> Bool [{ }] [{ }] {
+    return localInvariantCalleeRole(p, funcs, defId, name).eqStr("open");
+};
+fn isLocalCloseCall(p: &Program, funcs: &FunctionIndex, defId: Int, name: &String) -> Bool [{ }] [{ }] {
+    return localInvariantCalleeRole(p, funcs, defId, name).eqStr("close");
 };
 fn typeHasUserDropGo(p: &Program, t: &Type, seen: &HashSet<String>, depth: Int) -> Bool ~ {
     if depth > 16 { return true; };
@@ -2461,15 +2465,15 @@ fn typeHasUserDropGo(p: &Program, t: &Type, seen: &HashSet<String>, depth: Int) 
     return false;
 };
 fn localOpenHasUserDrop(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>) -> Bool ~ {
-    if !funcs.hasLocalOpenDef { return false; };
+    if !funcs.hasLocalOpen { return false; };
     let openBlocks: HashSet<Int> = HashSet::new();
     hasOpen = false;
     for b in &f.blocks {
         if b.term is Terminator::Call {
             c = b.term as Terminator::Call;
             if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
-                cname = ((c.callee as Operand::Const).value as Constant::CFn).name;
-                if HashSet::contains(&funcs.localOpenFns, &cname) {
+                cfn = (c.callee as Operand::Const).value as Constant::CFn;
+                if isLocalOpenCall(p, funcs, cfn.defId, &cfn.name) {
                     openBlocks.insert(c.next);
                     hasOpen = true;
                 };
@@ -2493,8 +2497,8 @@ fn localOpenHasUserDrop(p: &Program, funcs: &FunctionIndex, f: &Function, locals
                     Terminator::Call { callee: callee, args: args, dest: dest, next: tgt } => {
                         closes = false;
                         if callee is Operand::Const && (callee as Operand::Const).value is Constant::CFn {
-                            cname = ((callee as Operand::Const).value as Constant::CFn).name;
-                            if HashSet::contains(&funcs.localCloseFns, &cname) { closes = true; };
+                            cfn = (callee as Operand::Const).value as Constant::CFn;
+                            if isLocalCloseCall(p, funcs, cfn.defId, &cfn.name) { closes = true; };
                         };
                         if !closes && !HashSet::contains(&openBlocks, &tgt) { openBlocks.insert(tgt); changed = true; };
                     },
@@ -2621,22 +2625,17 @@ fn verifyProgram(p: &Program) -> String ~ {
             };
         };
     };
-    let localOpenFns: HashSet<String> = HashSet::new();
-    let localCloseFns: HashSet<String> = HashSet::new();
-    hasLocalOpenDef = false;
-    for d in &p.defs {
-        if d.kind = DefKind::Fn && d.owner >= 0 && isLocalInvariantDef(&p.defs, d.owner) {
-            bn = &d.displayName;
-            nBn = size(&(*bn).bytes);
-            if nBn > 19 && (*bn).endsWith("::localOpenInternal") {
-                localOpenFns.insert(clone(d.canonicalName));
-                hasLocalOpenDef = true;
-            } else if nBn > 20 && (*bn).endsWith("::localCloseInternal") {
-                localCloseFns.insert(clone(d.canonicalName));
-            };
+    hasLocalOpen = false;
+    for di in 0..size(&p.defs) {
+        if !hasLocalOpen && defLocalInvariantGenRole(&p.defs, di).eqStr("open") { hasLocalOpen = true; };
+    };
+    let defByName: HashMap<String, Int> = if hasLocalOpen { defFnIndexMap(&p.defs) } else { HashMap::new() };
+    if hasLocalOpen {
+        for di in 0..size(&p.defs) {
+            defByName.insertIfAbsent(clone(get(&p.defs, di).canonicalName), di);
         };
     };
-    funcs = FunctionIndex { names: names, byName: byName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry), hasLocalOpenDef: hasLocalOpenDef, localOpenFns: localOpenFns, localCloseFns: localCloseFns };
+    funcs = FunctionIndex { names: names, byName: byName, ctorToDecl: ctorToDecl, locals: indexes, entry: indexLocals(&p.entry), hasLocalOpen: hasLocalOpen, defByName: defByName };
     all = functionProblems(p.types, p, funcs, &p.entry, &funcs.entry);
     if size(all) > 0 { return clone(get(all, 0)); };
     if capturesNeedProvenance(p, &p.entry, &funcs.entry) { return String::fromStr("boxed capture effects require source provenance"); };

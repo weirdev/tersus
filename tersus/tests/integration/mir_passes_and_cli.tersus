@@ -7,8 +7,8 @@ import data::ast::ast {
     AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields
 };
 import data::codec::codec { Token };
-import data::defs::defs { DefEntry, DefKind, LangItem, emptyDefEntry };
-import data::meta::meta { FnKind, defaultFnMeta };
+import data::defs::defs { DefEntry, DefKind, LangItem, defBaseAttrArg, defIdByName, defLocalInvariantGenRole, emptyDefEntry };
+import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
 import data::reader::reader { tokenizeMir };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull };
@@ -17,24 +17,25 @@ import mir::mono::tokens { monoNamedName };
 import mir::copies::keys { CopyBinding, CopyCx };
 import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, inlineClone };
 import mir::copies::transform { opaqueType };
-import mir::reader::reader { ghostProgramAt };
+import mir::reader::reader { Constant, MirBlock, Operand, Terminator, ghostProgramAt, programAt };
+import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
 import compiler::backend { emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
-    ForallTemplate, LimitHints, LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest,
-    TemplateNode, TemplateNodeKind, TemplateRelation, TermAllocator, TermOrigin, ValInt,
+    LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest,
+    TermAllocator, TermOrigin, ValInt,
     ValidationOutcome, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef,
     decodeWireFunctionStr, emptyValidatorContext, encodeWireFunctionWithBindings, fnBuiltin,
     fnSymbol, isBuiltinFn, isHostTerm, isMintedTerm, limitHintsFromMask, limitHintsToMask,
-    noLimitHints, outcomeBlock, outcomeHintsMask, outcomeStep, outcomeToCode, parseVerdictInts,
-    sameValidatorBuiltin, termOrigin, validatorBuiltinFromTag, validatorBuiltinToTag,
+    outcomeBlock, outcomeHintsMask, outcomeStep, outcomeToCode, parseVerdictInts,
+    termOrigin, validatorBuiltinFromTag, validatorBuiltinToTag,
     viParseDecimalStr, viSmall, wireMaxScopeDepth
 };
-import compiler::os { ExecOut, MaybeString, Worker, callE0Worker, callF0Worker, dirName, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
+import compiler::os { ExecOut, Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
 import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
 import std::future::future { blockOn };
-import compiler::bootstrap { Toolchain, initToolchain, runtimeAbiIr };
+import compiler::bootstrap { initToolchain, runtimeAbiIr };
 import compiler::stddeps { addStdUnitToIndex, collectProgramStdMods, emptyStdModIndex, extractStdUnitReverseDeps, joinDelimList, manifestListSep, manifestListSepByte, splitDelimList };
 
 fn replaceFirst(hay: &String, needle: &String, rep: &String) -> String ~ {
@@ -949,6 +950,230 @@ fn testStorageRoles(e0: &Worker) -> String ~ {
 
     return String::new();
 };
+
+fn tokenizeMirText(src: &String) -> List<List<Token>> ~ {
+    lines = splitLines(src);
+    let rows: List<List<Token>> = [];
+    for l in &lines {
+        tk = tokenizeMir(l);
+        if tk.out is Option::Some { rows.push((tk.out as Option::Some).value); };
+    };
+    return rows;
+};
+
+fn testLocalInvariantVerifierMeta(e0: &Worker) -> String ~ {
+    expectedErr = String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)");
+    baseDef = emptyDefEntry();
+    unitDefs = [
+        DefEntry {
+            id: 0,
+            kind: DefKind::Fn,
+            canonicalName: String::fromStr("gateEnter"),
+            displayName: String::fromStr("gateEnter"),
+            attrs: [MirAttr { name: String::fromStr("localInvariantGen"), hasArg: true, arg: String::fromStr("open"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 1,
+            kind: DefKind::Fn,
+            canonicalName: String::fromStr("gateEnter[Int]"),
+            displayName: String::fromStr("gateEnter"),
+            originDef: 0,
+            attrs: [],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 2,
+            kind: DefKind::Fn,
+            canonicalName: String::fromStr("gateExit"),
+            displayName: String::fromStr("gateExit"),
+            attrs: [MirAttr { name: String::fromStr("localInvariantGen"), hasArg: true, arg: String::fromStr("close"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 3,
+            kind: DefKind::Fn,
+            canonicalName: String::fromStr("Fake::localOpenInternal"),
+            displayName: String::fromStr("localOpenInternal"),
+            attrs: [],
+            ..clone(baseDef)
+        }
+    ];
+    if !defBaseAttrArg(&unitDefs, 0, "localInvariantGen").eqStr("open")
+        || !defLocalInvariantGenRole(&unitDefs, 0).eqStr("open")
+        || !defLocalInvariantGenRole(&unitDefs, 1).eqStr("open")
+        || !defLocalInvariantGenRole(&unitDefs, 2).eqStr("close")
+        || !defLocalInvariantGenRole(&unitDefs, 3).eqStr("")
+        || !defLocalInvariantGenRole(&unitDefs, 0 - 1).eqStr("")
+        || !defLocalInvariantGenRole(&unitDefs, 99).eqStr("") {
+        return String::fromStr("defBaseAttrArg / defLocalInvariantGenRole mismatch");
+    };
+    nGateEnter = String::fromStr("gateEnter");
+    nGateEnterInt = String::fromStr("gateEnter[Int]");
+    nFakeOpen = String::fromStr("Fake::localOpenInternal");
+    nMissing = String::fromStr("missing");
+    if defIdByName(&unitDefs, &nGateEnter) != 0
+        || defIdByName(&unitDefs, &nGateEnterInt) != 1
+        || defIdByName(&unitDefs, &nFakeOpen) != 3
+        || defIdByName(&unitDefs, &nMissing) != 0 - 1 {
+        return String::fromStr("defIdByName mismatch");
+    };
+
+    // 1. Non-standard @localInvariantGen(open) followed by user Drop -> rejected with exact stderr
+    openDropMir = String::fromStr("tersus-mir 1\ndefs 6\ndef 0 struct \"Res\" \"Res\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 2 trait_impl \"<Res as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 1 -1 \"\" 0 0 0 0\ndef 3 fn \"gateEnter\" \"gateEnter\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"localInvariantGen\" ident \"open\"\ndef 4 fn \"gateExit\" \"gateExit\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"localInvariantGen\" ident \"close\"\ndef 5 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Res\" 1 \"x\" int\nownership 1\nowned \"Res\" \"\" \"Drop\" \"<Res as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Res as Drop>::drop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Res\" 0\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"gateEnter\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"localInvariantGen\" ident \"open\" def 3\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"gateExit\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"localInvariantGen\" ident \"close\" def 4\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 5\nlocal 0 return none int\nlocal 1 user some \"r\" named \"Res\" 0\nlocal 2 temp none int\nblock 0\ncall const fn \"gateEnter\" 0 2 1\nblock 1\ndrop 1\nassign 0 use const int 0\nreturn\nend\n");
+    vOpenDrop = callE0Pass(e0, "pass verify\n", &openDropMir);
+    if !vOpenDrop.ok || vOpenDrop.code = 0 || trimAscii(&vOpenDrop.stderr) != expectedErr {
+        return "verifier did not reject Drop inside non-standard @localInvariantGen(open): ".concatString(&vOpenDrop.stderr);
+    };
+
+    // 2. Non-standard @localInvariantGen(open) closed by non-standard @localInvariantGen(close) before Drop -> accepted
+    oldDropBlk = String::fromStr("block 1\ndrop 1\nassign 0 use const int 0\nreturn\n");
+    newCloseBlk = String::fromStr("block 1\ncall const fn \"gateExit\" 0 2 2\nblock 2\ndrop 1\nassign 0 use const int 0\nreturn\n");
+    openCloseDropMir = replaceFirst(&openDropMir, &oldDropBlk, &newCloseBlk);
+    vOpenClose = callE0Pass(e0, "pass verify\n", &openCloseDropMir);
+    if !vOpenClose.ok || vOpenClose.code != 0 || !trimAscii(&vOpenClose.stdout).eqStr("OK") {
+        return "verifier rejected Drop after non-standard @localInvariantGen(close): ".concatString(&vOpenClose.stderr);
+    };
+
+    // 3. Monomorphized/copied callee inheriting @localInvariantGen(open) via originDef -> rejected with exact stderr
+    monoOpenMir = String::fromStr("tersus-mir 1\ndefs 6\ndef 0 struct \"Res\" \"Res\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 2 trait_impl \"<Res as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 1 -1 \"\" 0 0 0 0\ndef 3 fn \"gateEnter\" \"gateEnter\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 1 \"localInvariantGen\" ident \"open\"\ndef 4 fn \"gateEnter[Int]\" \"gateEnter\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 origin 3\ndef 5 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Res\" 1 \"x\" int\nownership 1\nowned \"Res\" \"\" \"Drop\" \"<Res as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Res as Drop>::drop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Res\" 0\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"gateEnter[Int]\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 4\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 5\nlocal 0 return none int\nlocal 1 user some \"r\" named \"Res\" 0\nlocal 2 temp none int\nblock 0\ncall const fn \"gateEnter[Int]\" 0 2 1\nblock 1\ndrop 1\nassign 0 use const int 0\nreturn\nend\n");
+    vMonoOpen = callE0Pass(e0, "pass verify\n", &monoOpenMir);
+    if !vMonoOpen.ok || vMonoOpen.code = 0 || trimAscii(&vMonoOpen.stderr) != expectedErr {
+        return "verifier did not follow originDef for @localInvariantGen(open): ".concatString(&vMonoOpen.stderr);
+    };
+
+    // 4. Forged ::localOpenInternal WITHOUT @localInvariantGen(open) must NOT be treated as an open call
+    forgedOpenMir = String::fromStr("tersus-mir 1\ndefs 5\ndef 0 struct \"Res\" \"Res\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 2 trait_impl \"<Res as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 1 -1 \"\" 0 0 0 0\ndef 3 fn \"Fake::localOpenInternal\" \"localOpenInternal\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 4 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Res\" 1 \"x\" int\nownership 1\nowned \"Res\" \"\" \"Drop\" \"<Res as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Res as Drop>::drop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Res\" 0\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"Fake::localOpenInternal\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 3\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 4\nlocal 0 return none int\nlocal 1 user some \"r\" named \"Res\" 0\nlocal 2 temp none int\nblock 0\ncall const fn \"Fake::localOpenInternal\" 0 2 1\nblock 1\ndrop 1\nassign 0 use const int 0\nreturn\nend\n");
+    vForgedOpen = callE0Pass(e0, "pass verify\n", &forgedOpenMir);
+    if !vForgedOpen.ok || vForgedOpen.code != 0 || !trimAscii(&vForgedOpen.stdout).eqStr("OK") || size(&vForgedOpen.stderr.bytes) != 0 {
+        return "verifier falsely treated forged ::localOpenInternal without @localInvariantGen(open) as open: ".concatString(&vForgedOpen.stderr);
+    };
+
+    // 5. Forged ::localCloseInternal WITHOUT @localInvariantGen(close) inside real @localInvariantGen(open) must NOT close the block
+    forgedCloseMir = String::fromStr("tersus-mir 1\ndefs 6\ndef 0 struct \"Res\" \"Res\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 trait \"Drop\" \"Drop\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang drop\ndef 2 trait_impl \"<Res as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 0 1 -1 \"\" 0 0 0 0\ndef 3 fn \"gateEnter\" \"gateEnter\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"localInvariantGen\" ident \"open\"\ndef 4 fn \"Fake::localCloseInternal\" \"localCloseInternal\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 5 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Res\" 1 \"x\" int\nownership 1\nowned \"Res\" \"\" \"Drop\" \"<Res as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Res as Drop>::drop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Res\" 0\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"gateEnter\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"localInvariantGen\" ident \"open\" def 3\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"Fake::localCloseInternal\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 4\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\nmain \"main\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 5\nlocal 0 return none int\nlocal 1 user some \"r\" named \"Res\" 0\nlocal 2 temp none int\nblock 0\ncall const fn \"gateEnter\" 0 2 1\nblock 1\ncall const fn \"Fake::localCloseInternal\" 0 2 2\nblock 2\ndrop 1\nassign 0 use const int 0\nreturn\nend\n");
+    vForgedClose = callE0Pass(e0, "pass verify\n", &forgedCloseMir);
+    if !vForgedClose.ok || vForgedClose.code = 0 || trimAscii(&vForgedClose.stderr) != expectedErr {
+        return "verifier allowed forged ::localCloseInternal without @localInvariantGen(close) to close invariant block: ".concatString(&vForgedClose.stderr);
+    };
+
+    // 6. Out-of-range and missing defId fallback via DefTable name index in verifyProgram
+    openRows = tokenizeMirText(&openDropMir);
+    pParsed = programAt(&openRows);
+    if pParsed.out is Option::None { return String::fromStr("programAt failed on openDropMir"); };
+    pMissing = clone((pParsed.out as Option::Some).value);
+    if size(&pMissing.entry.blocks) = 0 { return String::fromStr("openDropMir has no entry blocks"); };
+    b0 = clone(get(&pMissing.entry.blocks, 0));
+    b0Missing = MirBlock {
+        id: b0.id,
+        stmts: clone(b0.stmts),
+        term: Terminator::Call { callee: Operand::Const { value: Constant::CFn { defId: 0 - 1, name: String::fromStr("gateEnter") } }, args: [], dest: 2, next: 1 }
+    };
+    pMissing.entry.blocks.set(0, b0Missing);
+    if verifyProgram(&pMissing) != expectedErr {
+        return String::fromStr("verifyProgram failed defId=-1 fallback lookup for @localInvariantGen(open)");
+    };
+    pOor = clone(pMissing);
+    if size(&pOor.entry.blocks) = 0 { return String::fromStr("pOor has no entry blocks"); };
+    b0Oor = MirBlock {
+        id: b0.id,
+        stmts: b0.stmts,
+        term: Terminator::Call { callee: Operand::Const { value: Constant::CFn { defId: 9999, name: String::fromStr("gateEnter") } }, args: [], dest: 2, next: 1 }
+    };
+    pOor.entry.blocks.set(0, b0Oor);
+    if verifyProgram(&pOor) != expectedErr {
+        return String::fromStr("verifyProgram failed out-of-range defId=9999 fallback lookup for @localInvariantGen(open)");
+    };
+
+    return String::new();
+};
+
+fn testLocalNameDecoding() -> String ~ {
+    // 1. $local (single, nested, and malformed without second space)
+    sLocal = String::fromStr("$local 7 count");
+    dLocal = decodeLocalName(&sLocal);
+    if !dLocal.scoped || dLocal.tag != SyntheticLocalTag::Ordinary || dLocal.kind != LocalKind::User || !dLocal.payload.eqStr("count") || !isScopedLocalName(&sLocal) || !stripLocalPrefix(&sLocal).eqStr("count") {
+        return String::fromStr("decodeLocalName failed on $local 7 count");
+    };
+    sNested = String::fromStr("$local 1 $local 22 inner");
+    dNested = decodeLocalName(&sNested);
+    if !dNested.scoped || dNested.tag != SyntheticLocalTag::Ordinary || dNested.kind != LocalKind::User || !dNested.payload.eqStr("inner") || !stripLocalPrefix(&sNested).eqStr("inner") {
+        return String::fromStr("decodeLocalName failed on nested $local");
+    };
+    sBadLocal = String::fromStr("$local 7");
+    dBadLocal = decodeLocalName(&sBadLocal);
+    if dBadLocal.scoped || isScopedLocalName(&sBadLocal) || !dBadLocal.payload.eqStr("$local 7") || !stripLocalPrefix(&sBadLocal).eqStr("$local 7") {
+        return String::fromStr("decodeLocalName mishandled malformed $local without second space");
+    };
+
+    // 2. $index, $list, $lo, $hi, $tuple, $struct, $element, $old, $match, ordinary
+    sIndex = String::fromStr("$index 12:4");
+    dIndex = decodeLocalName(&sIndex);
+    if dIndex.scoped || dIndex.tag != SyntheticLocalTag::Index || dIndex.kind != LocalKind::ForLoopIndex || !dIndex.payload.eqStr("12:4") || classifyLocalName(true, &sIndex) != LocalKind::ForLoopIndex {
+        return String::fromStr("decodeLocalName failed on $index");
+    };
+
+    sList = String::fromStr("$list 12:4");
+    dList = decodeLocalName(&sList);
+    if dList.scoped || dList.tag != SyntheticLocalTag::List || dList.kind != LocalKind::ForLoopSource || !dList.payload.eqStr("12:4") || classifyLocalName(true, &sList) != LocalKind::ForLoopSource {
+        return String::fromStr("decodeLocalName failed on $list");
+    };
+
+    sLo = String::fromStr("$lo $index 12:4");
+    dLo = decodeLocalName(&sLo);
+    if dLo.scoped || dLo.tag != SyntheticLocalTag::Lo || dLo.kind != LocalKind::ForLoopBound || !dLo.payload.eqStr("$index 12:4") || classifyLocalName(true, &sLo) != LocalKind::ForLoopBound {
+        return String::fromStr("decodeLocalName failed on $lo");
+    };
+
+    sHi = String::fromStr("$hi loopVar");
+    dHi = decodeLocalName(&sHi);
+    if dHi.scoped || dHi.tag != SyntheticLocalTag::Hi || dHi.kind != LocalKind::ForLoopBound || !dHi.payload.eqStr("loopVar") || classifyLocalName(true, &sHi) != LocalKind::ForLoopBound {
+        return String::fromStr("decodeLocalName failed on $hi");
+    };
+
+    sTuple = String::fromStr("$tuple 5:1");
+    dTuple = decodeLocalName(&sTuple);
+    if dTuple.scoped || dTuple.tag != SyntheticLocalTag::Tuple || dTuple.kind != LocalKind::Destructure || !dTuple.payload.eqStr("5:1") || classifyLocalName(true, &sTuple) != LocalKind::Destructure {
+        return String::fromStr("decodeLocalName failed on $tuple");
+    };
+
+    sStruct = String::fromStr("$struct 6:2");
+    dStruct = decodeLocalName(&sStruct);
+    if dStruct.scoped || dStruct.tag != SyntheticLocalTag::Struct || dStruct.kind != LocalKind::Destructure || !dStruct.payload.eqStr("6:2") || classifyLocalName(true, &sStruct) != LocalKind::Destructure {
+        return String::fromStr("decodeLocalName failed on $struct");
+    };
+
+    sElem = String::fromStr("$element 7:3");
+    dElem = decodeLocalName(&sElem);
+    if dElem.scoped || dElem.tag != SyntheticLocalTag::Element || dElem.kind != LocalKind::PackElement || !dElem.payload.eqStr("7:3") || !isPackElementLocalName(&sElem) || classifyLocalName(true, &sElem) != LocalKind::PackElement {
+        return String::fromStr("decodeLocalName failed on $element");
+    };
+
+    sScopedElem = String::fromStr("$local 3 $element 7:3");
+    dScopedElem = decodeLocalName(&sScopedElem);
+    if !dScopedElem.scoped || dScopedElem.tag != SyntheticLocalTag::Element || dScopedElem.kind != LocalKind::PackElement || !dScopedElem.payload.eqStr("7:3") || !isPackElementLocalName(&sScopedElem) {
+        return String::fromStr("decodeLocalName failed on scoped $local $element");
+    };
+
+    sOld = String::fromStr("$old state");
+    dOld = decodeLocalName(&sOld);
+    if dOld.scoped || dOld.tag != SyntheticLocalTag::Old || dOld.kind != LocalKind::OldSnapshot || !dOld.payload.eqStr("state") || classifyLocalName(true, &sOld) != LocalKind::OldSnapshot {
+        return String::fromStr("decodeLocalName failed on $old");
+    };
+
+    sMatch = String::fromStr("$match");
+    dMatch = decodeLocalName(&sMatch);
+    if dMatch.scoped || dMatch.tag != SyntheticLocalTag::Match || dMatch.kind != LocalKind::MatchScrutinee || !dMatch.payload.eqStr("") || classifyLocalName(true, &sMatch) != LocalKind::MatchScrutinee {
+        return String::fromStr("decodeLocalName failed on $match");
+    };
+
+    sPlain = String::fromStr("ordinary");
+    dPlain = decodeLocalName(&sPlain);
+    if dPlain.scoped || dPlain.tag != SyntheticLocalTag::Ordinary || dPlain.kind != LocalKind::User || !dPlain.payload.eqStr("ordinary") || isScopedLocalName(&sPlain) || isPackElementLocalName(&sPlain) || classifyLocalName(false, &sPlain) != LocalKind::Temp {
+        return String::fromStr("decodeLocalName failed on ordinary name / Temp");
+    };
+
+    return String::new();
+};
 fn testAll() -> Int ~ {
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
@@ -1056,6 +1281,12 @@ fn testAll() -> Int ~ {
     if size(&srErr.bytes) > 0 {
         dc = e0.close();
         return fail(&srErr);
+    };
+
+    liErr = testLocalInvariantVerifierMeta(&e0);
+    if size(&liErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&liErr);
     };
 
     dcE = e0.close();
@@ -1336,6 +1567,11 @@ fn testAll() -> Int ~ {
     ncErr = testNamedCopies();
     if size(&ncErr.bytes) > 0 {
         return fail(&ncErr);
+    };
+
+    lnErr = testLocalNameDecoding();
+    if size(&lnErr.bytes) > 0 {
+        return fail(&lnErr);
     };
 
     return 0;
