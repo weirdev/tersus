@@ -3,6 +3,7 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstNode };
 import data::codec::codec { ClosureMode, Token, closureModeFromWord, pushIntDigits };
+import data::defs::defs { DefKind, defBaseName, defCanonicalName, defKindIsType };
 import mir::full::full { FullProgram, FullRecord };
 import mir::full::records { EnvEntry, entryAt, envEntries };
 import mir::full::tokens { isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, refInnerAt, textAt, textStrAt, quotedAt, unwrapRefTokens, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
@@ -32,6 +33,8 @@ struct TypeTable {
     pub order: List<String>,
     pub cacheStorage: StorageInfo,
     pub modelElems: HashMap<String, List<Token>>,
+    pub typeBaseNames: HashMap<String, String>,
+    pub variantOwners: HashMap<String, String>,
     pub declHoldsMutRef: HashMap<String, Bool>,
     pub declHoldsRef: HashMap<String, Bool>,
     pub declHoldsRefStored: HashMap<String, Bool>,
@@ -44,6 +47,8 @@ fn emptyTypeTable() -> TypeTable ~ {
         order: [],
         cacheStorage: noStorage(),
         modelElems: HashMap::new(),
+        typeBaseNames: HashMap::new(),
+        variantOwners: HashMap::new(),
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
         declHoldsRefStored: HashMap::new(),
@@ -217,18 +222,38 @@ fn parseFieldList(ts: &List<Token>, start: Int) -> ParsedFields ~ {
     };
     return ParsedFields { fields: out, next: p };
 };
+fn isModelStorageBaseName(storage: &StorageInfo, base: &String) -> Bool ~ {
+    return isModelSequenceName(storage, base) || isModelBoxName(storage, base) || isModelSliceName(storage, base);
+};
 fn isModelStorageTypeName(storage: &StorageInfo, tname: &String) -> Bool ~ {
     b = baseNameOf(tname);
-    return isModelSequenceName(storage, &b) || isModelBoxName(storage, &b) || isModelSliceName(storage, &b);
+    return isModelStorageBaseName(storage, &b);
 };
 fn buildTypeTableFiltered(program: &FullProgram, storage: &StorageInfo, includeModelStructs: Bool) -> TypeTable ~ {
     let decls: HashMap<String, TypeDeclInfo> = HashMap::new();
     let modelElems: HashMap<String, List<Token>> = HashMap::new();
+    let typeBaseNames: HashMap<String, String> = HashMap::new();
+    let variantOwners: HashMap<String, String> = HashMap::new();
+    for di in 0..size(&program.defs) {
+        de = &get(program.defs, di);
+        if defKindIsType((*de).kind) && (*de).originDef >= 0 {
+            typeBaseNames.insertIfAbsent(clone((*de).canonicalName), defBaseName(&program.defs, di));
+        } else if (*de).kind = DefKind::Variant && (*de).owner >= 0 && (*de).owner < size(&program.defs) {
+            variantOwners.insertIfAbsent(clone((*de).canonicalName), defCanonicalName(&program.defs, (*de).owner));
+        };
+    };
     order = [];
     for rec in &program.types {
         ts = &rec.tokens;
         tname = rec.name;
-        if includeModelStructs || !isModelStorageTypeName(storage, &tname) {
+        recBase = if rec.defId >= 0 && rec.defId < size(&program.defs) {
+            rb = defBaseName(&program.defs, rec.defId);
+            typeBaseNames.insertIfAbsent(clone(tname), clone(rb));
+            rb
+        } else {
+            baseNameOf(&tname)
+        };
+        if includeModelStructs || !isModelStorageBaseName(storage, &recBase) {
         if wordIs(ts, 0, "struct") {
             pf = parseFieldList(ts, 2);
             decls.insert(clone(tname), TypeDeclInfo {
@@ -242,6 +267,7 @@ fn buildTypeTableFiltered(program: &FullProgram, storage: &StorageInfo, includeM
             if vn > 0 {
             for i in 0..vn {
                 vname = textAt(ts, p);
+                variantOwners.insertIfAbsent(clone(vname), clone(tname));
                 pf = parseFieldList(ts, p + 1);
                 variants.push(VariantSpec { name: vname, fields: pf.fields });
                 p = pf.next;
@@ -267,6 +293,8 @@ fn buildTypeTableFiltered(program: &FullProgram, storage: &StorageInfo, includeM
         order: order,
         cacheStorage: clone(storage),
         modelElems: modelElems,
+        typeBaseNames: typeBaseNames,
+        variantOwners: variantOwners,
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
         declHoldsRefStored: HashMap::new(),
@@ -284,10 +312,22 @@ fn baseNameOf(n: &String) -> String ~ {
     if p < 0 || p > size(n.bytes) { return clone(n); };
     return n.slice(0, p);
 };
+fn tableBaseName(table: &TypeTable, n: &String) -> String ~ {
+    idx = table.typeBaseNames.lookupIndex(n);
+    if idx >= 0 { return clone(*table.typeBaseNames.valueRefAt(idx)); };
+    b = baseNameOf(n);
+    if size(&b.bytes) > 0 { return b; };
+    return clone(n);
+};
 fn variantFamily(n: &String) -> String ~ {
     p = copyFind(n, String::fromStr(":"), 0);
     if p < 0 || p > size(n.bytes) { return clone(n); };
     return n.slice(0, p);
+};
+fn tableVariantFamily(table: &TypeTable, n: &String) -> String ~ {
+    idx = table.variantOwners.lookupIndex(n);
+    if idx >= 0 { return clone(*table.variantOwners.valueRefAt(idx)); };
+    return variantFamily(n);
 };
 fn referenceType(ty: &List<Token>) -> Bool ~ {
     return isRefAt(ty, 0);
@@ -453,10 +493,10 @@ fn mayBeVariant(table: &TypeTable, v: &String, other: &List<Token>) -> Bool ~ {
     };
     if wordIs(other, 0, "named") {
         inst = instanceNameAt(other, 0);
-        base = baseNameOf(textAt(other, 1));
+        base = tableBaseName(table, textAt(other, 1));
         enums = enumsOfVariant(table, v);
         if listHasString(&enums, &inst) { return true; };
-        for e in &enums { if baseNameOf(e) = base { return true; }; };
+        for e in &enums { if tableBaseName(table, e) = base { return true; }; };
         return false;
     };
     return false;
@@ -479,7 +519,7 @@ fn mayBe(table: &TypeTable, a: &List<Token>, b: &List<Token>) -> Bool ~ {
         return mayBe(table, sliceTokens(a, 1, size(a)), sliceTokens(b, 1, size(b)));
     };
     if ta.same("named") && tb.same("named") {
-        return baseNameOf(textAt(a, 1)) = baseNameOf(textAt(b, 1));
+        return tableBaseName(table, textAt(a, 1)) = tableBaseName(table, textAt(b, 1));
     };
     if ta.same("variant") { return mayBeVariant(table, textAt(a, 1), b); };
     if tb.same("variant") { return mayBeVariant(table, textAt(b, 1), a); };
@@ -783,7 +823,7 @@ fn holdsWhereWork(
                 };
             };
         } else if tag.same("variant") {
-            fam = variantFamily(textAt(&t, 1));
+            fam = tableVariantFamily(table, textAt(&t, 1));
             if !table.decls.contains(&fam) { return true; };
             hit = 0 - 1;
             if useCache { hit = holdsCacheHit(inSlots, sharedFlag, table, &fam); };
@@ -960,6 +1000,8 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         order: baseTable.order,
         cacheStorage: baseTable.cacheStorage,
         modelElems: baseTable.modelElems,
+        typeBaseNames: baseTable.typeBaseNames,
+        variantOwners: baseTable.variantOwners,
         declHoldsMutRef: mutRefCache,
         declHoldsRef: refCache,
         declHoldsRefStored: refStoredCache,
@@ -983,6 +1025,8 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         order: midTable.order,
         cacheStorage: midTable.cacheStorage,
         modelElems: midTable.modelElems,
+        typeBaseNames: midTable.typeBaseNames,
+        variantOwners: midTable.variantOwners,
         declHoldsMutRef: midTable.declHoldsMutRef,
         declHoldsRef: midTable.declHoldsRef,
         declHoldsRefStored: midTable.declHoldsRefStored,

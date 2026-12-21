@@ -2,7 +2,7 @@ import std::core::types { Option };
 import std::word { toByte };
 import data::codec::codec { Token, parseInt, isUpperName, isRegionParamName, isLifetimeParamName, isInterfaceParamName };
 import data::intrinsics::intrinsics { mirIntrinsicFromWord, isGhostIntrinsic };
-import data::defs::defs { DefEntry, LangItem, defBaseDef, defCanonicalName, defFnIndexMap, defIsLangTraitMethod, defOwner, defTypeIndexMap, registerMonoTypeDef, defNameByLangItem, bulkFreeTypeNames, parseRegionAllocCall };
+import data::defs::defs { DefEntry, LangItem, defBaseDef, defByLangItem, defCanonicalName, defFnIndexMap, defIsTraitMethodById, defLangTraitOwnerDefs, defOwner, defTypeIndexMap, registerMonoTypeDef, defNameByLangItem, bulkFreeTypeNames, parseRegionAllocCall };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLastColons, monoLookup, monoBind, monoSubstitute, monoInstanceTypeName, monoRenameVariantTokens, monoStripSystemRegions };
@@ -284,9 +284,9 @@ fn monoInstanceDeclIndexed(generics: &List<FullRecord>, genericMap: &HashMap<Str
 
 struct MonoCompleted { pub types: List<FullRecord>, pub defs: List<DefEntry> };
 impl Clone for MonoCompleted { };
-fn monoCompleteWithDefs(namedAcc: MonoNamed, erasedGenerics: &List<FullRecord>, genericMap: &HashMap<String, Int>, erasedTypes: &List<FullRecord>, defsIn: List<DefEntry>) -> MonoCompleted ~ {
+fn monoCompleteWithDefsFlag(namedAcc: MonoNamed, erasedGenerics: &List<FullRecord>, genericMap: &HashMap<String, Int>, erasedTypes: &List<FullRecord>, defsIn: List<DefEntry>, registerDefs: Bool) -> MonoCompleted ~ {
     defs = defsIn;
-    typeDefIdx = defTypeIndexMap(&defs);
+    typeDefIdx = if registerDefs { defTypeIndexMap(&defs) } else { HashMap::new() };
     types = clone(erasedTypes);
     typeSet = HashSet::new();
     for d in &types { typeSet.insert(clone(d.name)); };
@@ -296,9 +296,11 @@ fn monoCompleteWithDefs(namedAcc: MonoNamed, erasedGenerics: &List<FullRecord>, 
         if !HashSet::contains(&typeSet, &item.name) {
             d = monoInstanceDeclIndexed(erasedGenerics, genericMap, &item);
             if size(d.tokens) > 0 {
-                baseName = full::tokens::textAt(&item.tokens, 1);
-                tdid = registerMonoTypeDef(&mut defs, &mut typeDefIdx, &d.name, &baseName, full::tokens::wordIs(&d.tokens, 0, "struct"));
-                d = FullRecord { defId: tdid, ..d };
+                if registerDefs {
+                    baseName = full::tokens::textAt(&item.tokens, 1);
+                    tdid = registerMonoTypeDef(&mut defs, &mut typeDefIdx, &d.name, &baseName, full::tokens::wordIs(&d.tokens, 0, "struct"));
+                    d.defId = tdid;
+                };
                 namedAcc = monoNamedTypesInto(&d.tokens, namedAcc);
                 typeSet.insert(clone(d.name));
                 types.push(d);
@@ -308,8 +310,11 @@ fn monoCompleteWithDefs(namedAcc: MonoNamed, erasedGenerics: &List<FullRecord>, 
     };
     return MonoCompleted { types: types, defs: defs };
 };
+fn monoCompleteWithDefs(namedAcc: MonoNamed, erasedGenerics: &List<FullRecord>, genericMap: &HashMap<String, Int>, erasedTypes: &List<FullRecord>, defsIn: List<DefEntry>) -> MonoCompleted ~ {
+    return monoCompleteWithDefsFlag(namedAcc, erasedGenerics, genericMap, erasedTypes, defsIn, true);
+};
 fn monoCompleteFromNamed(namedAcc: MonoNamed, erasedGenerics: &List<FullRecord>, genericMap: &HashMap<String, Int>, erasedTypes: &List<FullRecord>) -> List<FullRecord> ~ {
-    return monoCompleteWithDefs(namedAcc, erasedGenerics, genericMap, erasedTypes, []).types;
+    return monoCompleteWithDefsFlag(namedAcc, erasedGenerics, genericMap, erasedTypes, [], false).types;
 };
 fn monoStripOnlyLifetimes(ts: &List<Token>) -> List<Token> ~ {
     hasAny = false;
@@ -381,18 +386,38 @@ fn monoIsBulkFreeKind(bulkFree: &HashSet<String>, kName: &String) -> Bool ~ {
     };
     return false;
 };
-fn monoIsAllocFreeCall(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, Int>, allocTrait: &String, bulkFree: &HashSet<String>, cname: &String) -> Bool ~ {
+fn monoIsAllocFreeCall(
+    defs: &List<DefEntry>,
+    fnDefIdx: &HashMap<String, Int>,
+    allocTrait: &String,
+    allocTraitId: Int,
+    freeMethod: &String,
+    bulkFreeDefs: &HashSet<Int>,
+    bulkFree: &HashSet<String>,
+    cname: &String
+) -> Bool ~ {
     rac = parseRegionAllocCall(allocTrait, cname);
     if rac.ok && rac.method.eqStr("free") { return true; };
     fid = HashMap::lookup(fnDefIdx, cname, 0 - 1);
-    if !defIsLangTraitMethod(defs, fid, LangItem::Allocator, String::fromStr("free")) { return false; };
+    if !defIsTraitMethodById(defs, fid, allocTraitId, freeMethod) { return false; };
     ownerId = defOwner(defs, fid);
     if ownerId < 0 { ownerId = defOwner(defs, defBaseDef(defs, fid)); };
     if ownerId < 0 { return false; };
-    ownerName = defCanonicalName(defs, ownerId);
+    ownerBase = defBaseDef(defs, ownerId);
+    if ownerBase >= 0 && HashSet::contains(bulkFreeDefs, &ownerBase) { return true; };
+    ownerName = defCanonicalName(defs, if ownerBase >= 0 { ownerBase } else { ownerId });
     return monoIsBulkFreeKind(bulkFree, &ownerName);
 };
-fn monoIsBulkFreePureDropFn(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, Int>, allocTrait: &String, bulkFree: &HashSet<String>, f: &FullFunction) -> Bool ~ {
+fn monoIsBulkFreePureDropFn(
+    defs: &List<DefEntry>,
+    fnDefIdx: &HashMap<String, Int>,
+    allocTrait: &String,
+    allocTraitId: Int,
+    freeMethod: &String,
+    bulkFreeDefs: &HashSet<Int>,
+    bulkFree: &HashSet<String>,
+    f: &FullFunction
+) -> Bool ~ {
     if size(&f.blocks) = 0 { return false; };
     hasFree = false;
     for b in &f.blocks {
@@ -419,7 +444,7 @@ fn monoIsBulkFreePureDropFn(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, In
             } else if full::tokens::wordIs(line, 0, "call") {
                 if full::tokens::wordIs(line, 1, "const") && full::tokens::wordIs(line, 2, "fn") {
                     cn = full::tokens::textAt(line, 3);
-                    if monoIsAllocFreeCall(defs, fnDefIdx, allocTrait, bulkFree, &cn) { hasFree = true; } else { return false; };
+                    if monoIsAllocFreeCall(defs, fnDefIdx, allocTrait, allocTraitId, freeMethod, bulkFreeDefs, bulkFree, &cn) { hasFree = true; } else { return false; };
                 } else {
                     return false;
                 };
@@ -430,30 +455,45 @@ fn monoIsBulkFreePureDropFn(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, In
     };
     return hasFree;
 };
+fn monoOwnerBaseName(defs: &List<DefEntry>, typeDefIdx: &HashMap<String, Int>, r: &FullRecord) -> String ~ {
+    did = if r.defId >= 0 && r.defId < size(defs) && get(defs, r.defId).canonicalName = r.name { r.defId } else { HashMap::lookup(typeDefIdx, &r.name, 0 - 1) };
+    if did >= 0 && did < size(defs) {
+        bid = defBaseDef(defs, did);
+        if bid >= 0 && bid != did && bid < size(defs) { return defCanonicalName(defs, bid); };
+    };
+    lt = r.name.find(toByte(60), 0);
+    if lt > 0 && lt < size(&r.name.bytes) { return r.name.slice(0, lt); };
+    return String::new();
+};
 fn monoBuildDropCtx(defs: &List<DefEntry>, generics: &List<FullRecord>, types: &List<FullRecord>, ownership: &List<FullRecord>, genericFns: &List<FullFunction>, genericFnIdx: &HashMap<String, Int>, skipTypeRegs: &HashSet<String>, trailer: &List<List<Token>>) -> MonoDropCtx ~ {
     dropFns = HashMap::new();
     cloneFns = HashMap::new();
     derefTypes = HashSet::new();
+    typeDefIdx = defTypeIndexMap(defs);
     for r in ownership {
-        if !full::tokens::textStrAt(&r.tokens, 4).isEmpty() {
-            dropFn = full::tokens::textAt(&r.tokens, 4);
-            dropFns.insertIfAbsent(clone(r.name), clone(dropFn));
-            lt = r.name.find(toByte(60), 0);
-            if lt > 0 && lt < size(&r.name.bytes) { bv = r.name.sub(0, lt); d0 = hashMapInsertIfAbsentStr(&mut dropFns, bv, clone(dropFn)); };
-        };
-        if !full::tokens::textStrAt(&r.tokens, 6).isEmpty() {
-            cloneFn = full::tokens::textAt(&r.tokens, 6);
-            cloneFns.insertIfAbsent(clone(r.name), clone(cloneFn));
-            lt2 = r.name.find(toByte(60), 0);
-            if lt2 > 0 && lt2 < size(&r.name.bytes) { bv2 = r.name.sub(0, lt2); d1 = hashMapInsertIfAbsentStr(&mut cloneFns, bv2, clone(cloneFn)); };
-        };
-        if !full::tokens::textStrAt(&r.tokens, 8).isEmpty() {
-            derefTypes.insert(clone(r.name));
-            lt3 = r.name.find(toByte(60), 0);
-            if lt3 > 0 && lt3 < size(&r.name.bytes) { bv3 = r.name.sub(0, lt3); d2 = hashSetInsertStr(&mut derefTypes, bv3); };
+        hasDrop = !full::tokens::textStrAt(&r.tokens, 4).isEmpty();
+        hasClone = !full::tokens::textStrAt(&r.tokens, 6).isEmpty();
+        hasDeref = !full::tokens::textStrAt(&r.tokens, 8).isEmpty();
+        if hasDrop || hasClone || hasDeref {
+            baseNm = monoOwnerBaseName(defs, &typeDefIdx, r);
+            if hasDrop {
+                dropFn = full::tokens::textAt(&r.tokens, 4);
+                dropFns.insertIfAbsent(clone(r.name), clone(dropFn));
+                if size(&baseNm.bytes) > 0 { dropFns.insertIfAbsent(clone(baseNm), clone(dropFn)); };
+            };
+            if hasClone {
+                cloneFn = full::tokens::textAt(&r.tokens, 6);
+                cloneFns.insertIfAbsent(clone(r.name), clone(cloneFn));
+                if size(&baseNm.bytes) > 0 { cloneFns.insertIfAbsent(clone(baseNm), clone(cloneFn)); };
+            };
+            if hasDeref {
+                derefTypes.insert(clone(r.name));
+                if size(&baseNm.bytes) > 0 { derefTypes.insert(baseNm); };
+            };
         };
     };
     bulkFree = bulkFreeTypeNames(defs);
+    bulkFreeDefs = defLangTraitOwnerDefs(defs, LangItem::BulkFree);
     for row in trailer {
         if size(row) >= 2 && full::tokens::wordIs(row, 0, "bulkfree") {
             c = full::tokens::numberAt(row, 1);
@@ -465,11 +505,13 @@ fn monoBuildDropCtx(defs: &List<DefEntry>, generics: &List<FullRecord>, types: &
         };
     };
     allocTrait = defNameByLangItem(defs, LangItem::Allocator);
+    allocTraitId = defByLangItem(defs, LangItem::Allocator);
+    freeMethod = String::fromStr("free");
     fnDefIdx = defFnIndexMap(defs);
     pureBulkFreeDrops = HashSet::new();
     for gf in genericFns {
         gfn = full::tokens::textAt(&gf.header, 1);
-        if monoIsBulkFreePureDropFn(defs, &fnDefIdx, &allocTrait, &bulkFree, gf) {
+        if monoIsBulkFreePureDropFn(defs, &fnDefIdx, &allocTrait, allocTraitId, &freeMethod, &bulkFreeDefs, &bulkFree, gf) {
             pureBulkFreeDrops.insert(gfn);
         };
     };
@@ -866,7 +908,7 @@ fn monoJoinWith<'a>(xs: &List<String>, sep: Str<'a>) -> String ~ {
     };
     return out;
 };
-fn monoDropSlotTag(declTokens: &List<Token>, fLocals: &List<FullRecord>, ctx: &MonoDropCtx, fnName: &String) -> String ~ {
+fn monoDropSlotTag(declTokens: &List<Token>, fLocals: &List<FullRecord>, ctx: &MonoDropCtx, fnName: &String, fnBaseName: &String) -> String ~ {
     tyStart = 4;
     if full::tokens::wordIs(declTokens, 3, "some") { tyStart = 5; };
     if tyStart >= size(declTokens) { return String::new(); };
@@ -887,7 +929,7 @@ fn monoDropSlotTag(declTokens: &List<Token>, fLocals: &List<FullRecord>, ctx: &M
         if cfIdx >= 0 {
             cfRef = ctx.cloneFns.valueRefAt(cfIdx);
             if size(&(*cfRef).bytes) > 0 {
-                if *fnName = *cfRef {
+                if *fnName = *cfRef || (size(&fnBaseName.bytes) > 0 && *fnBaseName = *cfRef) {
                     skipOwnClone = true;
                 } else {
                     cfLt = clone(*cfRef).concatStr("<");
@@ -974,7 +1016,7 @@ fn monoStripImplicitRegionTokens(ts: &List<Token>) -> List<Token> ~ {
 
 // Normalize every `rlocal id "ar"` in a function to `rkind "<AllocatorKind>"` while tagging each local with
 // the exact positional drop-helper (`@`) and clone-helper (`~`) allocator variable names.
-fn monoNormalizeLocalRegionsWith(f: FullFunction, dropCtx: &MonoDropCtx) -> FullFunction ~ {
+fn monoNormalizeLocalRegionsWith(f: FullFunction, dropCtx: &MonoDropCtx, fnBaseName: &String) -> FullFunction ~ {
     hasAny = tokensHaveRlocal(&f.header) || tokensHaveImplicitRegionName(&f.header);
     if !hasAny { for d in &f.locals { if tokensHaveRlocal(&d.tokens) || tokensHaveImplicitRegionName(&d.tokens) { hasAny = true; }; }; };
     if !hasAny {
@@ -996,7 +1038,7 @@ fn monoNormalizeLocalRegionsWith(f: FullFunction, dropCtx: &MonoDropCtx) -> Full
     header = monoStripImplicitRegionTokens(&header0);
     locals = [];
     for d in &f.locals {
-        rv = monoDropSlotTag(&d.tokens, &f.locals, dropCtx, &fnName);
+        rv = monoDropSlotTag(&d.tokens, &f.locals, dropCtx, &fnName, fnBaseName);
         norm0 = monoRenameVariantTokens(normalizeRlocalTokens(&f.locals, &d.tokens), &renames);
         norm = monoStripImplicitRegionTokens(&norm0);
         if size(rv.bytes) > 0 { norm = tagLocalRegionVar(&norm, &rv); };

@@ -1,12 +1,14 @@
 import std::core::types { Option };
 import std::core::storage { listPopValue };
+import data::ast::ast { AstNode };
 import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnMeta };
-import data::defs::defs { DefEntry, LangItem, defBaseDef, defCanonicalName, defFnIndexMap, defKindFromFnKind, defNameByLangItem, defTypeIndexMap, registerMonoFnDef };
+import data::defs::defs { DefEntry, DefKind, LangItem, defBaseDef, defBaseName, defCanonicalName, defFnIndexMap, defKindFromFnKind, defLangTraitImplMap, defNameByLangItem, defTypeIndexMap, registerMonoFnDef, registerMonoTypeDef };
+import mir::full::equality { sameAst };
 import mir::full::full { FullRecord, FullBlock, FullFunction, FullProgram, fullAtFrom, printFull, clearFunctionMetadata, normalizeFunctionAssoc, normalizeRecordAssoc };
 import mir::full as full;
 import mir::mono::tokens { MonoBinding, monoLookup, monoBind, monoStripLifetimesOnly, stripLifetimeFromName };
-import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiateWith, monoBuildSkipTypeRegions, monoInstanceName, monoNamedTypes, monoNamedTypesInto, monoKeyCompare, monoLocalKindByName, monoLocalVarName, monoNextLocalId, monoResolveCallerHandle, monoStackPopGuard, monoRefLocalKind, normalizeRlocalTokens };
+import mir::mono::functions { MonoKey, MonoRedirect, MonoNamed, monoNamedEmpty, monoNamedClone, monoGeneric, monoSection, monoReturn, monoLocal, monoMatch, monoFunctionIndex, monoRedirectWith, monoInstantiateWithDefs, monoBuildSkipTypeRegions, monoInstanceName, monoNamedTypes, monoNamedTypesInto, monoKeyCompare, monoLocalKindByName, monoLocalVarName, monoNextLocalId, monoResolveCallerHandle, monoStackPopGuard, monoRefLocalKind, normalizeRlocalTokens };
 import mir::mono::types { MonoDropCtx, monoBuildDropCtx, monoNormalizeLocalRegionsWith, monoStripImplicitRegionTokens, monoProgramNamed, monoFiltered, monoBuildGenericMap, monoEraseGenerics, monoEraseDecls, monoNamedAddFnLocals, monoNamedAddFnReturn, monoNamedAddTypes, monoNamedAddGenerics, monoCompleteFromNamed, monoCompleteWithDefs, monoFilterTypes };
 
 struct MonoInstance { pub key: MonoKey, pub function: FullFunction };
@@ -29,13 +31,17 @@ fn monoDoneHas(done: &MonoDone, key: &MonoKey) -> Bool ~ {
 };
 fn monoBuild(defs: &List<DefEntry>, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, dropCtx: &MonoDropCtx, pending: List<MonoKey>, done: MonoDone) -> MonoDone ~ {
     allocTrait = defNameByLangItem(defs, LangItem::Allocator);
+    typeDefIdx = defTypeIndexMap(defs);
+    allocImplMap = defLangTraitImplMap(defs, LangItem::Allocator);
     i = 0;
     while i < size(pending) [{ affirm i >= 0; }] ~ {
         key = clone(get(&pending, i));
         if !monoDoneHas(&done, &key) {
             idx = HashMap::lookup(fnIdx, &key.name, 0 - 1);
             if idx >= 0 && idx < size(originals) {
-                redirect = monoRedirectWith(defs, monoInstantiateWith(&get(*originals, idx), &key, &dropCtx.skipTypeRegs, &allocTrait), genericsOnly, genericIdx, &dropCtx.skipTypeRegs);
+                orig = &get(*originals, idx);
+                baseFnName = if (*orig).defId >= 0 && (*orig).defId < size(defs) { defBaseName(defs, (*orig).defId) } else { full::tokens::textAt(&(*orig).header, 1) };
+                redirect = monoRedirectWith(defs, monoInstantiateWithDefs(orig, &key, &dropCtx.skipTypeRegs, &allocTrait, defs, &typeDefIdx, &allocImplMap), genericsOnly, genericIdx, &dropCtx.skipTypeRegs);
                 if size(done.error.bytes) = 0 && size(redirect.error.bytes) > 0 { done.error = clone(redirect.error); };
                 pos = size(done.items);
                 if done.byName.contains(&key.name) {
@@ -45,7 +51,7 @@ fn monoBuild(defs: &List<DefEntry>, originals: &List<FullFunction>, fnIdx: &Hash
                 } else {
                     done.byName.insert(clone(key.name), [pos]);
                 };
-                done.items.push(MonoInstance { key: clone(key), function: monoNormalizeLocalRegionsWith(redirect.function, dropCtx) });
+                done.items.push(MonoInstance { key: clone(key), function: monoNormalizeLocalRegionsWith(redirect.function, dropCtx, &baseFnName) });
                 for need in redirect.needs { pending.push(clone(need)); };
             };
         };
@@ -570,7 +576,73 @@ fn monoStripFnLifetimes(f: FullFunction) -> FullFunction ~ {
     };
     return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
 };
-fn monoStripOwnershipLifetimes(ownership: List<FullRecord>) -> List<FullRecord> ~ {
+struct StripFnOut { pub ok: Bool, pub error: String, pub function: FullFunction };
+struct StripTypesOut { pub ok: Bool, pub error: String, pub types: List<FullRecord> };
+fn monoRegisterNormalizedFnDef(
+    defs: &mut List<DefEntry>,
+    fnDefIdx: &mut HashMap<String, Int>,
+    newName: &String,
+    srcDefId: Int,
+    srcName: &String,
+    fallbackKind: DefKind
+) -> NormTypeDefOut ~ {
+    resolvedSrcId = srcDefId;
+    if resolvedSrcId < 0 || resolvedSrcId >= size(defs) {
+        resolvedSrcId = HashMap::lookup(fnDefIdx, srcName, 0 - 1);
+    };
+    if resolvedSrcId < 0 || resolvedSrcId >= size(defs) {
+        ex0 = HashMap::lookup(fnDefIdx, newName, 0 - 1);
+        if ex0 >= 0 && ex0 < size(defs) {
+            return NormTypeDefOut { ok: true, defId: ex0, error: String::new() };
+        };
+        did = registerMonoFnDef(defs, fnDefIdx, newName, srcName, fallbackKind);
+        return NormTypeDefOut { ok: true, defId: did, error: String::new() };
+    };
+    srcRoot = defBaseDef(defs, resolvedSrcId);
+    if srcRoot < 0 || srcRoot >= size(defs) {
+        return NormTypeDefOut { ok: false, defId: 0 - 1, error: "monomorphize: normalized function ".concatString(newName).concatStr(" has invalid source originDef") };
+    };
+    existing = HashMap::lookup(fnDefIdx, newName, 0 - 1);
+    if existing >= 0 && existing < size(defs) {
+        exRoot = defBaseDef(defs, existing);
+        if exRoot != srcRoot {
+            return NormTypeDefOut {
+                ok: false,
+                defId: 0 - 1,
+                error: "monomorphize: conflicting originDef for normalized function ".concatString(newName)
+                    .concatStr(" (existing origin ").concat(defCanonicalName(defs, exRoot))
+                    .concatStr(", incoming origin ").concat(defCanonicalName(defs, srcRoot)).concatStr(")")
+            };
+        };
+        return NormTypeDefOut { ok: true, defId: existing, error: String::new() };
+    };
+    newId = size(defs);
+    orig = clone(get(defs, srcRoot));
+    orig.id = newId;
+    orig.canonicalName = clone(newName);
+    orig.originDef = srcRoot;
+    orig.isGeneric = false;
+    orig.langItem = Option::None;
+    defs.push(orig);
+    fnDefIdx.insert(clone(newName), newId);
+    return NormTypeDefOut { ok: true, defId: newId, error: String::new() };
+};
+fn monoStripFnLifetimesWithDefs(f: FullFunction, defs: &mut List<DefEntry>, fnDefIdx: &mut HashMap<String, Int>) -> StripFnOut ~ {
+    if !monoFnHasLifetime(&f) { return StripFnOut { ok: true, error: String::new(), function: f }; };
+    oldName = full::tokens::textAt(&f.header, 1);
+    f2 = monoStripFnLifetimes(f);
+    newName = full::tokens::textAt(&f2.header, 1);
+    if newName != oldName && size(defs) > 0 {
+        reg = monoRegisterNormalizedFnDef(defs, fnDefIdx, &newName, f2.defId, &oldName, defKindFromFnKind(f2.meta.kind));
+        if !reg.ok {
+            return StripFnOut { ok: false, error: reg.error, function: f2 };
+        };
+        f2.defId = reg.defId;
+        f2.meta.defId = reg.defId;
+    };
+    return StripFnOut { ok: true, error: String::new(), function: f2 };
+};
+fn monoStripOwnershipLifetimesWithIdx(ownership: List<FullRecord>, typeDefIdx: &HashMap<String, Int>) -> List<FullRecord> ~ {
     seen = HashSet::new();
     let out: List<FullRecord> = [];
     for r in &ownership {
@@ -578,25 +650,100 @@ fn monoStripOwnershipLifetimes(ownership: List<FullRecord>) -> List<FullRecord> 
         if !HashSet::contains(&seen, &sn) {
             seen.insert(clone(sn));
             toks = monoStripLifetimesOnly(&r.tokens);
-            out.push(FullRecord { name: sn, defId: r.defId, tokens: toks });
+            odid = HashMap::lookup(typeDefIdx, &sn, r.defId);
+            out.push(FullRecord { name: sn, defId: odid, tokens: toks });
         };
     };
     return out;
 };
-fn monoStripTypesLifetimes(types: List<FullRecord>) -> List<FullRecord> ~ {
+fn monoStripOwnershipLifetimes(ownership: List<FullRecord>) -> List<FullRecord> ~ {
+    let emptyIdx: HashMap<String, Int> = HashMap::new();
+    return monoStripOwnershipLifetimesWithIdx(ownership, &emptyIdx);
+};
+fn monoStripTypesLifetimesWithDefs(types: List<FullRecord>, defs: &mut List<DefEntry>, typeDefIdx: &mut HashMap<String, Int>) -> StripTypesOut ~ {
     seen = HashSet::new();
     let out: List<FullRecord> = [];
     for r in &types {
         sn = stripLifetimeFromName(&r.name);
+        toks = monoStripLifetimesOnly(&r.tokens);
+        tdid = r.defId;
+        if size(defs) > 0 && (sn != r.name || tdid < 0 || tdid >= size(defs) || HashSet::contains(&seen, &sn)) {
+            reg = monoRegisterNormalizedTypeDef(defs, typeDefIdx, &sn, tdid, &r.name);
+            if !reg.ok {
+                return StripTypesOut { ok: false, error: reg.error, types: [] };
+            };
+            tdid = reg.defId;
+            if tdid < 0 {
+                baseName = monoBaseView(&sn).toString();
+                tdid = registerMonoTypeDef(defs, typeDefIdx, &sn, &baseName, full::tokens::wordIs(&toks, 0, "struct"));
+            };
+        };
         if !HashSet::contains(&seen, &sn) {
             seen.insert(clone(sn));
-            toks = monoStripLifetimesOnly(&r.tokens);
-            out.push(FullRecord { name: sn, defId: r.defId, tokens: toks });
+            out.push(FullRecord { name: sn, defId: tdid, tokens: toks });
         };
     };
-    return out;
+    return StripTypesOut { ok: true, error: String::new(), types: out };
 };
-fn monoStripProgramLifetimes(p: FullProgram) -> FullProgram ~ {
+fn monoSameTokens(a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        ta = &get(*a, i);
+        tb = &get(*b, i);
+        if (*ta).quoted != (*tb).quoted || (*ta).text != (*tb).text { return false; };
+    };
+    return true;
+};
+fn monoSameSpec(arena: &List<AstNode>, a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    if size(a) = 0 { return true; };
+    if size(a) < 7 { return monoSameTokens(a, b); };
+    if !full::tokens::wordIs(a, 0, "spec") || !full::tokens::wordIs(b, 0, "spec")
+        || !full::tokens::wordIs(a, 1, "requires") || !full::tokens::wordIs(b, 1, "requires")
+        || !full::tokens::wordIs(a, 3, "ensures") || !full::tokens::wordIs(b, 3, "ensures")
+        || !full::tokens::wordIs(a, 5, "termination") || !full::tokens::wordIs(b, 5, "termination") {
+        return monoSameTokens(a, b);
+    };
+    ar = full::tokens::integerAt(a, 2); br = full::tokens::integerAt(b, 2);
+    if ar is Option::None || br is Option::None { return false; };
+    if !sameAst(arena, (ar as Option::Some).value, arena, (br as Option::Some).value) { return false; };
+    ae = full::tokens::integerAt(a, 4); be = full::tokens::integerAt(b, 4);
+    if ae is Option::None || be is Option::None { return false; };
+    if !sameAst(arena, (ae as Option::Some).value, arena, (be as Option::Some).value) { return false; };
+    if full::tokens::wordIs(a, 6, "none") || full::tokens::wordIs(b, 6, "none") {
+        if !(full::tokens::wordIs(a, 6, "none") && full::tokens::wordIs(b, 6, "none")) { return false; };
+    } else {
+        at = full::tokens::integerAt(a, 6); bt = full::tokens::integerAt(b, 6);
+        if at is Option::None || bt is Option::None { return false; };
+        if !sameAst(arena, (at as Option::Some).value, arena, (bt as Option::Some).value) { return false; };
+    };
+    for i in 7..size(a) {
+        ta = &get(*a, i);
+        tb = &get(*b, i);
+        if (*ta).quoted != (*tb).quoted || (*ta).text != (*tb).text { return false; };
+    };
+    return true;
+};
+fn monoSameStrippedFn(arena: &List<AstNode>, a: &FullFunction, b: &FullFunction) -> Bool ~ {
+    if !monoSameTokens(&a.header, &b.header) { return false; };
+    if !monoSameSpec(arena, &a.spec, &b.spec) { return false; };
+    if !monoSameTokens(&a.env, &b.env) { return false; };
+    if size(&a.locals) != size(&b.locals) { return false; };
+    for li in 0..size(&a.locals) {
+        if !monoSameTokens(&get(a.locals, li).tokens, &get(b.locals, li).tokens) { return false; };
+    };
+    if size(&a.blocks) != size(&b.blocks) { return false; };
+    for bi in 0..size(&a.blocks) {
+        ba = &get(a.blocks, bi);
+        bb = &get(b.blocks, bi);
+        if (*ba).id != (*bb).id || size(&(*ba).lines) != size(&(*bb).lines) { return false; };
+        for ri in 0..size(&(*ba).lines) {
+            if !monoSameTokens(&get((*ba).lines, ri), &get((*bb).lines, ri)) { return false; };
+        };
+    };
+    return true;
+};
+fn monoStripProgramLifetimes(p: FullProgram) -> MonoResult ~ {
     anyLt = monoFnHasLifetime(&p.entry);
     if !anyLt {
         for fi in 0..size(&p.functions) {
@@ -613,39 +760,87 @@ fn monoStripProgramLifetimes(p: FullProgram) -> FullProgram ~ {
             if !anyLt && stripLifetimeFromName(&r.name) != r.name { anyLt = true; };
         };
     };
-    if !anyLt { return p; };
+    if !anyLt { return MonoResult { ok: true, error: String::new(), program: p }; };
+    defs = mem::replace(&mut p.defs, []);
+    typeDefIdx = defTypeIndexMap(&defs);
+    fnDefIdx = defFnIndexMap(&defs);
     entryMeta = clone(p.entry.meta);
     origEntry = mem::replace(&mut p.entry, FullFunction {
         defId: 0 - 1, header: [], meta: entryMeta, spec: [], env: [], locals: [], loops: [], blocks: []
     });
-    entry = monoStripFnLifetimes(origEntry);
+    entryOut = monoStripFnLifetimesWithDefs(origEntry, &mut defs, &mut fnDefIdx);
+    if !entryOut.ok {
+        p.defs = defs;
+        p.entry = entryOut.function;
+        return MonoResult { ok: false, error: entryOut.error, program: p };
+    };
+    entry = entryOut.function;
     origFns = mem::replace(&mut p.functions, []);
     revFns = List::withCapacity(size(&origFns));
     while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
         (origFns2, f) = listPopValue(origFns);
         origFns = origFns2;
-        revFns.push(monoStripFnLifetimes(f));
+        revFns.push(f);
     };
     let fns: List<FullFunction> = List::withCapacity(size(&revFns));
-    let seenFns: HashSet<String> = HashSet::new();
+    let seenFns: HashMap<String, Int> = HashMap::new();
+    fnErr = String::new();
     while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
         (revFns2, rf) = listPopValue(revFns);
         revFns = revFns2;
-        rfn = full::tokens::textStrAt(&rf.header, 1);
-        if !hashSetContainsStr(&seenFns, rfn) {
-            dRf = hashSetInsertStr(&mut seenFns, rfn);
-            fns.push(rf);
+        fo = monoStripFnLifetimesWithDefs(rf, &mut defs, &mut fnDefIdx);
+        if !fo.ok {
+            if size(&fnErr.bytes) = 0 { fnErr = fo.error; };
+        } else {
+            fname = full::tokens::textAt(&fo.function.header, 1);
+            prevIdx = HashMap::lookup(&seenFns, &fname, 0 - 1);
+            if prevIdx >= 0 && prevIdx < size(&fns) {
+                prevFn = &get(fns, prevIdx);
+                prevDef = (*prevFn).defId;
+                inDef = fo.function.defId;
+                if size(&defs) > 0 && prevDef >= 0 && inDef >= 0 && defBaseDef(&defs, prevDef) != defBaseDef(&defs, inDef) {
+                    if size(&fnErr.bytes) = 0 {
+                        fnErr = "monomorphize: conflicting originDef for normalized function ".concatString(&fname);
+                    };
+                } else if !monoSameStrippedFn(&p.arena, prevFn, &fo.function) {
+                    if size(&fnErr.bytes) = 0 {
+                        fnErr = "monomorphize: incompatible duplicate normalized function ".concatString(&fname);
+                    };
+                } else if prevDef < 0 && inDef >= 0 {
+                    kept = clone(*prevFn);
+                    kept.defId = inDef;
+                    kept.meta.defId = inDef;
+                    fns.set(prevIdx, kept);
+                };
+            } else {
+                pos = size(&fns);
+                seenFns.insert(fname, pos);
+                fns.push(fo.function);
+            };
         };
+    };
+    if size(&fnErr.bytes) > 0 {
+        p.defs = defs;
+        p.entry = entry;
+        p.functions = fns;
+        return MonoResult { ok: false, error: fnErr, program: p };
     };
     origTypes = mem::replace(&mut p.types, []);
     origOwn = mem::replace(&mut p.ownership, []);
-    tys = monoStripTypesLifetimes(origTypes);
-    own = monoStripOwnershipLifetimes(origOwn);
+    tysOut = monoStripTypesLifetimesWithDefs(origTypes, &mut defs, &mut typeDefIdx);
+    if !tysOut.ok {
+        p.defs = defs;
+        p.entry = entry;
+        p.functions = fns;
+        return MonoResult { ok: false, error: tysOut.error, program: p };
+    };
+    own = monoStripOwnershipLifetimesWithIdx(origOwn, &typeDefIdx);
+    p.defs = defs;
     p.entry = entry;
     p.functions = fns;
-    p.types = tys;
+    p.types = tysOut.types;
     p.ownership = own;
-    return p;
+    return MonoResult { ok: true, error: String::new(), program: p };
 };
 
 fn normalizeProgramAssoc(program: FullProgram) -> FullProgram ~ {
@@ -700,6 +895,13 @@ fn monoRegisterNormalizedTypeDef(
         resolvedSrcId = HashMap::lookup(typeDefIdx, srcName, 0 - 1);
     };
     if resolvedSrcId < 0 || resolvedSrcId >= size(defs) {
+        bv = monoBaseView(etName);
+        if bv.bytes.len < size(&etName.bytes) {
+            bIdx = hashMapLookupIndexStr(typeDefIdx, bv);
+            if bIdx >= 0 { resolvedSrcId = *typeDefIdx.valueRefAt(bIdx); };
+        };
+    };
+    if resolvedSrcId < 0 || resolvedSrcId >= size(defs) {
         ex0 = HashMap::lookup(typeDefIdx, etName, 0 - 1);
         return NormTypeDefOut { ok: true, defId: ex0, error: String::new() };
     };
@@ -736,7 +938,7 @@ fn monoRegisterNormalizedTypeDef(
 fn monomorphize(program: FullProgram) -> MonoResult ~ {
     anyGeneric = false;
     for f in &program.functions { if monoGeneric(f) { anyGeneric = true; }; };
-    if !anyGeneric { return MonoResult { ok: true, error: String::new(), program: monoStripProgramLifetimes(normalizeProgramAssoc(program)) }; };
+    if !anyGeneric { return monoStripProgramLifetimes(normalizeProgramAssoc(program)); };
     program = clearFunctionMetadata(program);
     program = monoLiftFreeRegions(program);
     originalNamed = monoProgramNamed(program, true);
@@ -782,14 +984,16 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
     monoErr = String::new();
     main = monoRedirectWith(&program.defs, clone(program.entry), &genericsOnly, &genericIdx, &skipTypeRegs);
     if size(monoErr.bytes) = 0 && size(main.error.bytes) > 0 { monoErr = clone(main.error); };
-    mainFn = monoNormalizeLocalRegionsWith(main.function, &dropCtx);
+    mainBase = defBaseName(&program.defs, main.function.defId);
+    mainFn = monoNormalizeLocalRegionsWith(main.function, &dropCtx, &mainBase);
     plain = []; pending = main.needs;
     for fi in 0..size(&program.functions) {
         f = &get(program.functions, fi);
         if !monoGeneric(f) {
             redirected = monoRedirectWith(&program.defs, clone(*f), &genericsOnly, &genericIdx, &skipTypeRegs);
             if size(monoErr.bytes) = 0 && size(redirected.error.bytes) > 0 { monoErr = clone(redirected.error); };
-            plain.push(monoNormalizeLocalRegionsWith(redirected.function, &dropCtx));
+            plainBase = defBaseName(&program.defs, redirected.function.defId);
+            plain.push(monoNormalizeLocalRegionsWith(redirected.function, &dropCtx, &plainBase));
             for need in redirected.needs { pending.push(clone(need)); };
         };
     };
@@ -820,7 +1024,7 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
         filteredTypes = monoFilterTypes(&completedTypes, &origNamedMap);
         keys = [];
         let noFns: List<FullFunction> = [];
-        ownership = monoEnsureRegionOwnership(ownership, &filteredTypes, &noFns);
+        ownership = monoEnsureRegionOwnership(&rewritten.defs, ownership, &filteredTypes, &noFns);
         ownershipIdx = emptyIntMap();
         for oi in 0..size(&ownership) {
             ownershipIdx.insertIfAbsent(clone((*(&get(ownership, oi))).name), oi);
@@ -930,27 +1134,46 @@ fn monomorphize(program: FullProgram) -> MonoResult ~ {
         for t in &finalTypes { normFinalTypes.push(normalizeRecordAssoc(clone(t), &rewritten.assocTypes)); };
         finalTypes = normFinalTypes;
     };
-    finalOwnership = monoEnsureRegionOwnership(clone(rewritten.ownership), &finalTypes, &finalFns);
+    finalOwnership = monoEnsureRegionOwnership(&finalCompleted.defs, clone(rewritten.ownership), &finalTypes, &finalFns);
     if size(done.error.bytes) > 0 { return MonoResult { ok: false, error: done.error, program: rewritten }; };
     outProg = normalizeProgramAssoc(FullProgram { defs: finalCompleted.defs, functions: finalFns, types: finalTypes, generics: erasedGenerics, ownership: finalOwnership, ..rewritten });
-    return MonoResult { ok: true, error: String::new(), program: monoStripProgramLifetimes(outProg) };
+    return monoStripProgramLifetimes(outProg);
 };
 fn monoBaseView(name: &String) -> Str from name ~ {
     at = name.find(toByte(60), 0);
     if at >= 0 && at <= size(name.bytes) { return name.sub(0, at); };
     return name.asStr();
 };
-fn monoEnsureRegionOwnership(ownership: List<FullRecord>, types: &List<FullRecord>, fns: &List<FullFunction>) -> List<FullRecord> ~ {
+fn monoLookupBaseOwnershipRow(byBase: &HashMap<String, List<Token>>, defs: &List<DefEntry>, ddid: Int, dname: &String) -> List<Token> ~ {
+    if ddid >= 0 && ddid < size(defs) {
+        bname = defBaseName(defs, ddid);
+        bIdx = byBase.lookupIndex(&bname);
+        if bIdx >= 0 { return clone(*byBase.valueRefAt(bIdx)); };
+    };
+    bv = monoBaseView(dname);
+    bIdx = hashMapLookupIndexStr(byBase, bv);
+    if bIdx >= 0 { return clone(*byBase.valueRefAt(bIdx)); };
+    return [];
+};
+fn monoEnsureRegionOwnership(defs: &List<DefEntry>, ownership: List<FullRecord>, types: &List<FullRecord>, fns: &List<FullFunction>) -> List<FullRecord> ~ {
     scrub = size(fns) > 0;
     fnSet = HashSet::new();
     for f in fns { fnSet.insert(full::tokens::textAt(&f.header, 1)); };
+    typeDefIdx = defTypeIndexMap(defs);
     seen = HashSet::new();
     let byBase: HashMap<String, List<Token>> = HashMap::new();
     for r in &ownership {
         seen.insert(clone(r.name));
-        bv = monoBaseView(&r.name);
-        if bv.bytes.len = size(&r.name.bytes) { byBase.insert(clone(r.name), clone(r.tokens)); }
-        else { d0 = hashMapInsertIfAbsentStr(&mut byBase, bv, clone(r.tokens)); };
+        rdid = if r.defId >= 0 && r.defId < size(defs) && get(defs, r.defId).canonicalName = r.name { r.defId } else { HashMap::lookup(&typeDefIdx, &r.name, 0 - 1) };
+        if rdid >= 0 && rdid < size(defs) {
+            rbid = defBaseDef(defs, rdid);
+            if rbid = rdid { byBase.insert(clone(r.name), clone(r.tokens)); }
+            else if rbid >= 0 && rbid < size(defs) { byBase.insertIfAbsent(defCanonicalName(defs, rbid), clone(r.tokens)); };
+        } else {
+            bv = monoBaseView(&r.name);
+            if bv.bytes.len = size(&r.name.bytes) { byBase.insert(clone(r.name), clone(r.tokens)); }
+            else { d0 = hashMapInsertIfAbsentStr(&mut byBase, bv, clone(r.tokens)); };
+        };
     };
     out = [];
     for r in &ownership {
@@ -970,10 +1193,10 @@ fn monoEnsureRegionOwnership(ownership: List<FullRecord>, types: &List<FullRecor
     for d in types {
         if !HashSet::contains(&seen, &d.name) {
             seen.insert(clone(d.name));
-            bv = monoBaseView(&d.name);
-            bIdx = hashMapLookupIndexStr(&byBase, bv);
-            if bIdx >= 0 && size(byBase.valueRefAt(bIdx)) >= 2 {
-                row = clone(*byBase.valueRefAt(bIdx)); row.set(1, full::tokens::name(clone(d.name)));
+            ddid = if d.defId >= 0 && d.defId < size(defs) && get(defs, d.defId).canonicalName = d.name { d.defId } else { HashMap::lookup(&typeDefIdx, &d.name, 0 - 1) };
+            row = monoLookupBaseOwnershipRow(&byBase, defs, ddid, &d.name);
+            if size(&row) >= 2 {
+                row.set(1, full::tokens::name(clone(d.name)));
                 if scrub && size(&row) >= 9 {
                     for slot in [4, 6, 8] {
                         if slot >= 1 && slot < size(&row) {
@@ -984,14 +1207,14 @@ fn monoEnsureRegionOwnership(ownership: List<FullRecord>, types: &List<FullRecor
                         };
                     };
                 };
-                out.push(FullRecord { name: clone(d.name), defId: 0 - 1, tokens: row });
+                out.push(FullRecord { name: clone(d.name), defId: ddid, tokens: row });
             } else {
                 row = [
                     full::tokens::word(String::fromStr("owned")), full::tokens::name(clone(d.name)),
                     full::tokens::name(String::new()), full::tokens::name(String::new()), full::tokens::name(String::new()),
                     full::tokens::name(String::new()), full::tokens::name(String::new()), full::tokens::name(String::new()), full::tokens::name(String::new())
                 ];
-                out.push(FullRecord { name: clone(d.name), defId: 0 - 1, tokens: row });
+                out.push(FullRecord { name: clone(d.name), defId: ddid, tokens: row });
             };
         };
     };
