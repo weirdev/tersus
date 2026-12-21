@@ -1,117 +1,287 @@
-// Thread-safe FIFO waiter queue and reusable single-task Parker for std::async primitives.
-// Wakers are always moved out of the queue and woken outside any internal lock to prevent
-// wake-reentrancy deadlocks.
+// Thread-safe FIFO waiter queue for std::async primitives (re-exporting Parker from std::future).
+// Wakers are always moved out of the queue (zero O(N) cloning) and woken outside any internal
+// Mutex to prevent wake-reentrancy deadlocks.
 
 import std::core::types { List, Option };
-import std::core::ownership { Clone, Copy, Drop };
-import std::atomic::atomic { Ordering, fence, load32Ord, store32Ord, rmw32Xchg, cmpxchg32Raw, load64Ord, store64Ord, rmw64Add, rmw64Sub, spinHint };
-import std::sys::mem { memCopy };
-import std::sys::linux { pageAlloc, pageFree };
-import std::sync::park { waitWord, wakeOne };
+import std::core::ownership { Clone, System };
+import std::core::storage { listReplace };
 import std::sync::locks { Mutex };
-import std::task::task { RawWakerVTable, RawWaker, Waker };
+import std::task::task { Waker };
+pub import std::future::future { Parker };
 
 struct WaiterEntry {
     pub id: Int,
+    pub kind: Int,
     pub waker: Waker,
 };
-impl Clone for WaiterEntry { };
 
-// FIFO queue of registered task wakers keyed by monotonic waiter IDs (> 0).
+// FIFO queue of registered task wakers keyed by monotonic waiter IDs (> 0) and optional kind tags.
+// `entries` is kept compact (every slot holds `Option::Some`); `Option` allows in-place shifting
+// via `listReplace(..., Option::None)` without cloning `Waker`s.
 struct WaitQueue {
     nextId: Int,
-    entries: List<WaiterEntry>,
+    entries: List<Option<WaiterEntry>, System>,
 } invariant [{ affirm nextId >= 1; }];
+
+// Top-level WaitQueue helpers (forward-visible to sibling files in std::async that sort before waiter.tersus).
+
+fn wqNew() -> WaitQueue [{ }] [{ affirm size(return.entries) = 0; affirm return.nextId = 1; }] {
+    return WaitQueue { nextId: 1, entries: [] };
+};
+
+fn wqLen(q: &WaitQueue) -> Int [{ }] [{ affirm return = size((*q).entries); affirm return >= 0; }] {
+    return size(&(*q).entries);
+};
+
+fn wqIsEmpty(q: &WaitQueue) -> Bool [{ }] [{ affirm return = (size((*q).entries) = 0); }] {
+    return size(&(*q).entries) = 0;
+};
+
+// Returns true if waiter `id` (> 0) is currently queued.
+fn wqContains(q: &WaitQueue, id: Int) -> Bool [{ }] [{ }] {
+    if id <= 0 { return false; };
+    n = size(&(*q).entries);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size((*q).entries) = n; }] shrinks n - i {
+        r = &get((*q).entries, i);
+        hit = match *r {
+            Option::Some { value: e } => e.id = id,
+            Option::None => false,
+        };
+        if hit { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+// Returns the `kind` of the FIFO front waiter, or 0 if the queue is empty.
+fn wqFrontKind(q: &WaitQueue) -> Int [{ }] [{ }] {
+    if size(&(*q).entries) = 0 { return 0; };
+    r = &get((*q).entries, 0);
+    return match *r {
+        Option::Some { value: e } => e.kind,
+        Option::None => 0,
+    };
+};
+
+// Register a waiter under `kind` or refresh an existing waiter's Waker in place (when id > 0).
+fn wqRegisterKind(q: &mut WaitQueue, id: Int, kind: Int, waker: Waker) -> Int
+    [{ }]
+    [{ affirm return > 0; }]
+{
+    old = mem::replace(&mut (*q).entries, []);
+    if id <= 0 {
+        wid = (*q).nextId;
+        (*q).nextId = wid + 1;
+        old.push(Option::Some { value: WaiterEntry { id: wid, kind: kind, waker: waker } });
+        (*q).entries = old;
+        return wid;
+    };
+    n = size(&old);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(old) = n; affirm (*q).nextId >= 1; }] shrinks n - i {
+        r = &get(old, i);
+        matched = match *r {
+            Option::Some { value: e } => e.id = id,
+            Option::None => false,
+        };
+        if matched {
+            r2 = &get(old, i);
+            needUpdate = match *r2 {
+                Option::Some { value: e } => !e.waker.willWake(&waker) || e.kind != kind,
+                Option::None => true,
+            };
+            if needUpdate {
+                old.set(i, Option::Some { value: WaiterEntry { id: id, kind: kind, waker: waker } });
+            };
+            (*q).entries = old;
+            return id;
+        };
+        i = i + 1;
+    };
+    curNext = (*q).nextId;
+    newNext = if id >= curNext && id < 9223372036854775807 { id + 1 } else { curNext };
+    if newNext < 1 { newNext = 1; };
+    old.push(Option::Some { value: WaiterEntry { id: id, kind: kind, waker: waker } });
+    *q = WaitQueue { nextId: newNext, entries: old };
+    return id;
+};
+
+fn wqRegister(q: &mut WaitQueue, id: Int, waker: Waker) -> Int
+    [{ }]
+    [{ affirm return > 0; }]
+{
+    return wqRegisterKind(q, id, 1, waker);
+};
+
+// Cancel a registered waiter by ID, moving subsequent entries down in place without cloning Wakers.
+fn wqCancel(q: &mut WaitQueue, id: Int) -> Bool [{ }] [{ }] {
+    if id <= 0 { return false; };
+    old = mem::replace(&mut (*q).entries, []);
+    n = size(&old);
+    foundIdx = 0 - 1;
+    i = 0;
+    while i < n && foundIdx < 0 [{ affirm i >= 0; affirm i <= n; affirm foundIdx < n; affirm size(old) = n; }] shrinks n - i {
+        r = &get(old, i);
+        isHit = match *r {
+            Option::Some { value: e } => e.id = id,
+            Option::None => false,
+        };
+        if isHit {
+            foundIdx = i;
+        };
+        i = i + 1;
+    };
+    if foundIdx < 0 {
+        (*q).entries = old;
+        return false;
+    };
+    j = foundIdx;
+    while j + 1 < n [{ affirm j >= 0; affirm j < n; affirm size(old) = n; }] shrinks n - j {
+        (old, nxt) = listReplace(old, j + 1, Option::None);
+        (old, prev) = listReplace(old, j, nxt);
+        j = j + 1;
+    };
+    old.pop();
+    (*q).entries = old;
+    return true;
+};
+
+// Pop the oldest (FIFO head) waker in place (zero Waker cloning) so the caller can wake outside any lock.
+fn wqPopOne(q: &mut WaitQueue) -> Option<Waker> [{ }] [{ }] {
+    old = mem::replace(&mut (*q).entries, []);
+    n = size(&old);
+    if n = 0 {
+        return Option::None;
+    };
+    (old, headOpt) = listReplace(old, 0, Option::None);
+    j = 0;
+    while j + 1 < n [{ affirm j >= 0; affirm j < n; affirm size(old) = n; }] shrinks n - j {
+        (old, nxt) = listReplace(old, j + 1, Option::None);
+        (old, prev) = listReplace(old, j, nxt);
+        j = j + 1;
+    };
+    old.pop();
+    (*q).entries = old;
+    return match headOpt {
+        Option::Some { value: e } => {
+            WaiterEntry { id: igId, kind: igK, waker: w } = e;
+            Option::Some { value: w }
+        },
+        Option::None => Option::None,
+    };
+};
+
+// Pop all contiguous leading waiters whose `kind == wantKind` (e.g. leading readers for AsyncRwLock).
+fn wqPopLeadingKind(q: &mut WaitQueue, wantKind: Int) -> List<Waker> [{ }] [{ }] {
+    let out: List<Waker> = [];
+    old = mem::replace(&mut (*q).entries, []);
+    n = size(&old);
+    if n = 0 { return out; };
+    taken = 0;
+    keep = true;
+    idx = 0;
+    while idx < n && keep [{ affirm idx >= 0; affirm idx <= n; affirm taken >= 0; affirm taken <= idx; affirm size(old) = n; }] shrinks n - idx {
+        r = &get(old, idx);
+        isMatch = match *r {
+            Option::Some { value: e } => e.kind = wantKind,
+            Option::None => false,
+        };
+        if isMatch {
+            (old, opt) = listReplace(old, idx, Option::None);
+            match opt {
+                Option::Some { value: e } => {
+                    WaiterEntry { id: igId, kind: igK, waker: w } = e;
+                    out.push(w);
+                },
+                Option::None => { },
+            };
+            taken = taken + 1;
+        } else {
+            keep = false;
+        };
+        idx = idx + 1;
+    };
+    if taken = 0 {
+        (*q).entries = old;
+        return out;
+    };
+    rem = n - taken;
+    j = 0;
+    while j < rem [{ affirm j >= 0; affirm j <= rem; affirm size(old) = n; affirm taken >= 1; affirm rem = n - taken; }] shrinks rem - j {
+        (old, nxt) = listReplace(old, j + taken, Option::None);
+        (old, prev) = listReplace(old, j, nxt);
+        j = j + 1;
+    };
+    k = 0;
+    while k < taken [{ affirm k >= 0; affirm k <= taken; affirm size(old) = n - k; affirm n >= taken; }] shrinks taken - k {
+        old.pop();
+        k = k + 1;
+    };
+    (*q).entries = old;
+    return out;
+};
+
+// Drain all queued entries in FIFO order (zero Waker cloning) so the caller can wake outside any lock.
+fn wqDrainAll(q: &mut WaitQueue) -> List<WaiterEntry> [{ }] [{ affirm size(q.entries) = 0; }] {
+    old = mem::replace(&mut (*q).entries, []);
+    n = size(&old);
+    let out: List<WaiterEntry> = List::withCapacity(n);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(old) = n; }] shrinks n - i {
+        (old, opt) = listReplace(old, i, Option::None);
+        match opt {
+            Option::Some { value: e } => { out.push(e); },
+            Option::None => { },
+        };
+        i = i + 1;
+    };
+    return out;
+};
 
 impl WaitQueue {
     fn new() -> Self [{ }] [{ affirm size(return.entries) = 0; affirm return.nextId = 1; }] {
-        return Self { nextId: 1, entries: [] };
+        return wqNew();
     };
 
     fn len(self: &Self) -> Int [{ }] [{ affirm return = size(self.entries); affirm return >= 0; }] {
-        return size(self.entries);
+        return wqLen(self);
     };
 
     fn isEmpty(self: &Self) -> Bool [{ }] [{ affirm return = (size(self.entries) = 0); }] {
-        return size(self.entries) = 0;
+        return wqIsEmpty(self);
     };
 
-    // Register a waiter or refresh an existing waiter's Waker in place (when id > 0).
-    // If id == 0, allocates a fresh positive waiter ID and appends to the tail (FIFO).
-    // If id > 0 is already queued, updates its Waker in place when !willWake; if it was
-    // already popped before a spurious re-poll, re-enqueues it at the tail under the same ID.
-    fn register(self: &mut Self, id: Int, waker: Waker) -> Int
-        [{ }]
-        [{ affirm return > 0; }]
-    {
-        old = mem::replace(&mut (*self).entries, []);
-        if id <= 0 {
-            wid = (*self).nextId;
-            (*self).nextId = wid + 1;
-            old.push(WaiterEntry { id: wid, waker: waker });
-            (*self).entries = old;
-            return wid;
-        };
-        n = size(&old);
-        i = 0;
-        while i < n [{ affirm i >= 0; affirm i <= n; affirm size(old) = n; }] shrinks n - i {
-            if get(&old, i).id = id {
-                if !get(&old, i).waker.willWake(&waker) {
-                    old.set(i, WaiterEntry { id: id, waker: waker });
-                };
-                (*self).entries = old;
-                return id;
-            };
-            i = i + 1;
-        };
-        old.push(WaiterEntry { id: id, waker: waker });
-        (*self).entries = old;
-        return id;
+    fn frontKind(self: &Self) -> Int [{ }] [{ }] {
+        return wqFrontKind(self);
     };
 
-    // Cancel a registered waiter by ID.
-    // Returns true if the waiter was still queued and removed, or false if it was already
-    // popped by a notifier (signaling callers like AsyncMutex/AsyncChannel to pass the baton).
+    fn contains(self: &Self, id: Int) -> Bool [{ }] [{ }] {
+        return wqContains(self, id);
+    };
+
+    fn registerKind(self: &mut Self, id: Int, kind: Int, waker: Waker) -> Int [{ }] [{ affirm return > 0; }] {
+        return wqRegisterKind(self, id, kind, waker);
+    };
+
+    fn register(self: &mut Self, id: Int, waker: Waker) -> Int [{ }] [{ affirm return > 0; }] {
+        return wqRegister(self, id, waker);
+    };
+
     fn cancel(self: &mut Self, id: Int) -> Bool [{ }] [{ }] {
-        if id <= 0 { return false; };
-        old = mem::replace(&mut (*self).entries, []);
-        n = size(&old);
-        let kept: List<WaiterEntry> = [];
-        removed = false;
-        i = 0;
-        while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            if get(&old, i).id = id {
-                removed = true;
-            } else {
-                kept.push(clone(get(&old, i)));
-            };
-            i = i + 1;
-        };
-        (*self).entries = kept;
-        return removed;
+        return wqCancel(self, id);
     };
 
-    // Pop the oldest (FIFO head) waker so the caller can wake it outside any lock.
     fn popOne(self: &mut Self) -> Option<Waker> [{ }] [{ }] {
-        old = mem::replace(&mut (*self).entries, []);
-        n = size(&old);
-        if n = 0 {
-            return Option::None;
-        };
-        firstWaker = clone(get(&old, 0)).waker;
-        let rest: List<WaiterEntry> = [];
-        i = 1;
-        while i < n [{ affirm i >= 1; affirm i <= n; }] shrinks n - i {
-            rest.push(clone(get(&old, i)));
-            i = i + 1;
-        };
-        (*self).entries = rest;
-        return Option::Some { value: firstWaker };
+        return wqPopOne(self);
     };
 
-    // Drain all queued entries in FIFO order so the caller can wake them outside any lock.
+    fn popLeadingKind(self: &mut Self, wantKind: Int) -> List<Waker> [{ }] [{ }] {
+        return wqPopLeadingKind(self, wantKind);
+    };
+
     fn drainAll(self: &mut Self) -> List<WaiterEntry> [{ }] [{ affirm size(self.entries) = 0; }] {
-        return mem::replace(&mut (*self).entries, []);
+        return wqDrainAll(self);
     };
 };
 
@@ -131,414 +301,79 @@ fn wakeAllEntries(entries: List<WaiterEntry>) -> Int [{ }] [{ affirm return >= 0
     n = size(&entries);
     i = 0;
     while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        d = get(&entries, i).waker.wakeByRef();
+        e = &get(entries, i);
+        d = (*e).waker.wakeByRef();
         i = i + 1;
     };
     return n;
 };
 
-// Thread-safe WaitList wrapping WaitQueue in a short-hold Mutex.
+// Wake all drained Wakers in FIFO order outside any lock. Returns number woken.
+fn wakeAllWakers(wakers: List<Waker>) -> Int [{ }] [{ affirm return >= 0; }] {
+    n = size(&wakers);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        w = &get(wakers, i);
+        d = (*w).wakeByRef();
+        i = i + 1;
+    };
+    return n;
+};
+
+// Thread-safe WaitList wrapping WaitQueue in a short-hold Mutex (&self methods).
 // Every wake operation releases the internal Mutex before invoking Waker::wake.
 struct WaitList {
     inner: Mutex<WaitQueue>,
 };
 
+fn wlNew() -> WaitList [{ }] [{ }] {
+    return WaitList { inner: Mutex::new(wqNew()) };
+};
+
+fn wlLen(wl: &WaitList) -> Int [{ }] [{ }] ~ {
+    return (*wl).inner.withLock(fn(q: &mut WaitQueue) -> Int => wqLen(&*q));
+};
+
+fn wlRegister(wl: &WaitList, id: Int, waker: Waker) -> Int [{ affirm id >= 0; }] [{ }] ~ {
+    return (*wl).inner.withLock(move fn(self, q: &mut WaitQueue) -> Int => wqRegister(&mut *q, id, waker));
+};
+
+fn wlCancel(wl: &WaitList, id: Int) -> Bool [{ }] [{ }] ~ {
+    return (*wl).inner.withLock(move fn(self, q: &mut WaitQueue) -> Bool => wqCancel(&mut *q, id));
+};
+
+fn wlWakeOne(wl: &WaitList) -> Bool [{ }] [{ }] ~ {
+    opt = (*wl).inner.withLock(fn(q: &mut WaitQueue) -> Option<Waker> => wqPopOne(&mut *q));
+    return wakeOption(opt) = 1;
+};
+
+fn wlWakeAll(wl: &WaitList) -> Int [{ }] [{ affirm return >= 0; }] ~ {
+    drained = (*wl).inner.withLock(fn(q: &mut WaitQueue) -> List<WaiterEntry> => wqDrainAll(&mut *q));
+    return wakeAllEntries(drained);
+};
+
 impl WaitList {
     fn new() -> Self [{ }] [{ }] {
-        return Self { inner: Mutex::new(WaitQueue::new()) };
+        return wlNew();
     };
 
-    fn len(self: &mut Self) -> Int [{ }] [{ }] ~ {
-        m = &mut (*self).inner;
-        return m.withLock(fn(q: &mut WaitQueue) -> Int => WaitQueue::len(&*q));
+    fn len(self: &Self) -> Int [{ }] [{ }] ~ {
+        return wlLen(self);
     };
 
-    fn register(self: &mut Self, id: Int, waker: Waker) -> Int
-        [{ affirm id >= 0; }]
-        [{ }] ~
-    {
-        m = &mut (*self).inner;
-        return m.withLock(move fn(q: &mut WaitQueue) -> Int => WaitQueue::register(&mut *q, id, clone(waker)));
+    fn register(self: &Self, id: Int, waker: Waker) -> Int [{ affirm id >= 0; }] [{ }] ~ {
+        return wlRegister(self, id, waker);
     };
 
-    fn cancel(self: &mut Self, id: Int) -> Bool [{ }] [{ }] ~ {
-        m = &mut (*self).inner;
-        return m.withLock(move fn(q: &mut WaitQueue) -> Bool => WaitQueue::cancel(&mut *q, id));
+    fn cancel(self: &Self, id: Int) -> Bool [{ }] [{ }] ~ {
+        return wlCancel(self, id);
     };
 
-    fn wakeOne(self: &mut Self) -> Bool [{ }] [{ }] ~ {
-        m = &mut (*self).inner;
-        opt = m.withLock(fn(q: &mut WaitQueue) -> Option<Waker> => WaitQueue::popOne(&mut *q));
-        return wakeOption(opt) = 1;
+    fn wakeOne(self: &Self) -> Bool [{ }] [{ }] ~ {
+        return wlWakeOne(self);
     };
 
-    fn wakeAll(self: &mut Self) -> Int [{ }] [{ affirm return >= 0; }] ~ {
-        m = &mut (*self).inner;
-        drained = m.withLock(fn(q: &mut WaitQueue) -> List<WaiterEntry> => WaitQueue::drainAll(&mut *q));
-        return wakeAllEntries(drained);
+    fn wakeAll(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] ~ {
+        return wlWakeAll(self);
     };
-};
-
-// ---- Reusable single-task Parker (shared by custom linear-future wait drivers) ----
-//
-// Layout on an anonymous page (`pageAlloc(4096)` / `pageFree(base, 4096)`):
-//   offset 0: 32-bit atomic state: 0 = EMPTY, 1 = NOTIFIED, 2 = WAITING
-//   offset 8: 64-bit atomic refcount (starts at 2: 1 for Parker, 1 for its paired Waker)
-
-fn asyncParkerCloneFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
-    base = Addr::toInt(data);
-    d = rmw64Add(base + 8, 1, Ordering::Relaxed);
-    return 0;
-};
-
-fn asyncParkerWakeByRefFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
-    base = Addr::toInt(data);
-    prev = rmw32Xchg(base, 1, Ordering::Release);
-    if prev = 2 {
-        d = wakeOne(base);
-    };
-    return 0;
-};
-
-fn asyncParkerDropFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
-    base = Addr::toInt(data);
-    prev = rmw64Sub(base + 8, 1, Ordering::Release);
-    if prev = 1 {
-        d1 = fence(Ordering::Acquire);
-        d2 = pageFree(base, 4096);
-    };
-    return 0;
-};
-
-fn asyncParkerWakeFn(data: Addr<Byte>) -> Int [{ }] [{ }] {
-    d1 = asyncParkerWakeByRefFn(data);
-    d2 = asyncParkerDropFn(data);
-    return 0;
-};
-
-struct AsyncParker {
-    base: Int,
-};
-
-impl Drop for AsyncParker {
-    fn drop(self: Self) -> Int {
-        return asyncParkerDropFn(Addr::fromInt(self.base));
-    };
-};
-
-impl AsyncParker {
-    fn new() -> (Self, Waker) [{ }] [{ }] {
-        base = pageAlloc(4096);
-        d1 = store32Ord(base, 0, Ordering::Relaxed);
-        d2 = store64Ord(base + 8, 2, Ordering::Relaxed);
-        w = Waker::fromRaw(RawWaker {
-            data: Addr::fromInt(base),
-            vtable: RawWakerVTable {
-                tag: 2,
-                cloneFn: asyncParkerCloneFn,
-                wakeFn: asyncParkerWakeFn,
-                wakeByRefFn: asyncParkerWakeByRefFn,
-                dropFn: asyncParkerDropFn,
-            },
-        });
-        return (Self { base: base }, w);
-    };
-
-    fn park(self: &Self) -> Int [{ }] [{ }] ~ {
-        base = self.base;
-        c1 = cmpxchg32Raw(base, 1, 0, Ordering::Acquire, Ordering::Relaxed);
-        if c1 = 1 { return 0; };
-        c2 = cmpxchg32Raw(base, 0, 2, Ordering::Acquire, Ordering::Relaxed);
-        if c2 = 1 {
-            d = store32Ord(base, 0, Ordering::Relaxed);
-            return 0;
-        };
-        while load32Ord(base, Ordering::Acquire) = 2 [{ }] ~ {
-            d = waitWord(base, 2);
-        };
-        d = store32Ord(base, 0, Ordering::Relaxed);
-        return 0;
-    };
-};
-
-fn asyncParkerParkBase(base: Int) -> Int [{ }] [{ }] ~ {
-    c1 = cmpxchg32Raw(base, 1, 0, Ordering::Acquire, Ordering::Relaxed);
-    if c1 = 1 { return 0; };
-    c2 = cmpxchg32Raw(base, 0, 2, Ordering::Acquire, Ordering::Relaxed);
-    if c2 = 1 {
-        d = store32Ord(base, 0, Ordering::Relaxed);
-        return 0;
-    };
-    while load32Ord(base, Ordering::Acquire) = 2 [{ }] ~ {
-        d = waitWord(base, 2);
-    };
-    d = store32Ord(base, 0, Ordering::Relaxed);
-    return 0;
-};
-
-fn asyncParkerNew() -> (AsyncParker, Waker) [{ }] [{ }] {
-    return AsyncParker::new();
-};
-
-fn asyncParkerPark(p: &AsyncParker) -> Int [{ }] [{ }] ~ {
-    return asyncParkerParkBase(p.base);
-};
-
-// ---- Shared page-backed FIFO RawWaitQueue (zero-assumption, refcount-friendly) ----
-//
-// Used inside refcounted std::async primitives (AsyncMutex, AsyncRwLock, AsyncNotify,
-// AsyncOnceCell, AsyncOneshot, AsyncChannel, AsyncOrdered*, AsyncObl*) so handles,
-// futures, and Drop guards stay completely reference-free (`base: Int`).
-//
-// Page layout (4096 bytes):
-//   offset  0: nextId    (Int, starts at 1)
-//   offset  8: count     (Int, 0..maxSlots)
-//   offset 16: slotBytes (Int, sizeof(RawWaitSlot))
-//   offset 24: maxSlots  (Int, (4096 - 64) / slotBytes)
-//   offset 64+: contiguous FIFO array of RawWaitSlot
-
-struct RawWaitSlot {
-    pub id: Int,
-    pub kind: Int,
-    pub raw: RawWaker,
-};
-impl Clone for RawWaitSlot { };
-impl Copy for RawWaitSlot { };
-
-// Short-hold adaptive spinlock over a 32-bit atomic word at `lockAddr`.
-// Callers must never invoke Waker::wake while holding this lock.
-fn rawSpinLock(lockAddr: Int) -> Int [{ }] [{ }] ~ {
-    while cmpxchg32Raw(lockAddr, 0, 1, Ordering::Acquire, Ordering::Relaxed) != 0 [{ }] ~ {
-        d = spinHint();
-    };
-    return 0;
-};
-
-fn rawSpinUnlock(lockAddr: Int) -> Int [{ }] [{ }] {
-    return store32Ord(lockAddr, 0, Ordering::Release);
-};
-
-fn rawSlotSize() -> Int [{ }] [{ affirm return > 0; }] {
-    (tmp, ghost tb) = Addr::alloc(1);
-    ghost tb = Addr::write(tmp, 0, RawWaitSlot { id: 0, kind: 0, raw: rawNoopRawWaker() }, tb);
-    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
-    ghost tb = Addr::dropValue(tmp, 0, tb);
-    d = Addr::free(tmp, tb);
-    if sz > 0 { return sz; };
-    return 64;
-};
-
-fn rawReadSlot(slotAddr: Int, fallbackRaw: RawWaker) -> RawWaitSlot [{ }] [{ }] {
-    (tmp, ghost tb) = Addr::alloc(1);
-    ghost tb = Addr::write(tmp, 0, RawWaitSlot { id: 0, kind: 0, raw: fallbackRaw }, tb);
-    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
-    if sz > 0 {
-        d0 = memCopy(Addr::toInt(tmp), slotAddr, sz);
-    };
-    val = Addr::get(tmp, 0, tb);
-    ghost tb = Addr::dropValue(tmp, 0, tb);
-    d1 = Addr::free(tmp, tb);
-    return val;
-};
-
-fn rawWriteSlot(slotAddr: Int, slot: RawWaitSlot) -> Int [{ }] [{ }] {
-    (tmp, ghost tb) = Addr::alloc(1);
-    ghost tb = Addr::write(tmp, 0, slot, tb);
-    sz = Addr::toInt(Addr::offset(tmp, 1)) - Addr::toInt(tmp);
-    if sz > 0 {
-        d0 = memCopy(slotAddr, Addr::toInt(tmp), sz);
-    };
-    ghost tb = Addr::dropValue(tmp, 0, tb);
-    return Addr::free(tmp, tb);
-};
-
-fn rawNoopRawWaker() -> RawWaker [{ }] [{ }] {
-    return Waker::noop().intoRaw();
-};
-
-fn rawWqAlloc() -> Int [{ }] [{ }] {
-    base = pageAlloc(4096);
-    sz = rawSlotSize();
-    maxS = (4096 - 64) / sz;
-    d0 = store64Ord(base, 1, Ordering::Relaxed);
-    d1 = store64Ord(base + 8, 0, Ordering::Relaxed);
-    d2 = store64Ord(base + 16, sz, Ordering::Relaxed);
-    d3 = store64Ord(base + 24, maxS, Ordering::Relaxed);
-    return base;
-};
-
-fn rawWqCount(base: Int) -> Int [{ }] [{ }] {
-    return load64Ord(base + 8, Ordering::Relaxed);
-};
-
-// Returns the `kind` of the FIFO front waiter, or 0 if the queue is empty.
-fn rawWqFrontKind(base: Int) -> Int [{ }] [{ }] {
-    cnt = load64Ord(base + 8, Ordering::Relaxed);
-    if cnt <= 0 { return 0; };
-    s = rawReadSlot(base + 64, rawNoopRawWaker());
-    return s.kind;
-};
-
-// Register or refresh a waiter under `kind` (caller holds the owning spinlock).
-// Returns the positive waiter ID, or 0 if the queue is full (caller should self-wake).
-fn rawWqRegisterKind(base: Int, id: Int, kind: Int, waker: Waker) -> Int [{ }] [{ }] {
-    cnt = load64Ord(base + 8, Ordering::Relaxed);
-    sz = load64Ord(base + 16, Ordering::Relaxed);
-    maxS = load64Ord(base + 24, Ordering::Relaxed);
-    if cnt < 0 || sz <= 0 || maxS <= 0 {
-        return 0;
-    };
-    fb = rawNoopRawWaker();
-    if id > 0 {
-        i = 0;
-        while i < cnt [{ affirm i >= 0; affirm i <= cnt; }] shrinks cnt - i {
-            addr = base + 64 + i * sz;
-            cur = rawReadSlot(addr, fb);
-            if cur.id = id {
-                oldW = Waker::fromRaw(cur.raw);
-                if oldW.willWake(&waker) {
-                    // Keep oldW in the slot without changing refcount
-                    dRaw = oldW.intoRaw();
-                    return id;
-                };
-                // Replace with new waker; oldW drops cleanly at end of scope
-                dW = rawWriteSlot(addr, RawWaitSlot { id: id, kind: kind, raw: waker.intoRaw() });
-                return id;
-            };
-            i = i + 1;
-        };
-    };
-    if cnt >= maxS {
-        // Queue full: wake immediately outside? Caller sees 0 and calls cx.wakeByRef().
-        return 0;
-    };
-    wid = id;
-    if wid <= 0 {
-        wid = load64Ord(base, Ordering::Relaxed);
-        dNext = store64Ord(base, wid + 1, Ordering::Relaxed);
-    };
-    addr2 = base + 64 + cnt * sz;
-    dW2 = rawWriteSlot(addr2, RawWaitSlot { id: wid, kind: kind, raw: waker.intoRaw() });
-    dCnt = store64Ord(base + 8, cnt + 1, Ordering::Relaxed);
-    return wid;
-};
-
-fn rawWqRegister(base: Int, id: Int, waker: Waker) -> Int [{ }] [{ }] {
-    return rawWqRegisterKind(base, id, 1, waker);
-};
-
-// Cancel waiter `id` (caller holds the owning spinlock).
-// Returns true if removed while still queued, false if already popped (baton-pass signal).
-fn rawWqCancel(base: Int, id: Int) -> Bool [{ }] [{ }] {
-    if id <= 0 { return false; };
-    cnt = load64Ord(base + 8, Ordering::Relaxed);
-    sz = load64Ord(base + 16, Ordering::Relaxed);
-    if cnt <= 0 || sz <= 0 { return false; };
-    fb = rawNoopRawWaker();
-    foundIdx = 0 - 1;
-    i = 0;
-    while i < cnt [{ affirm i >= 0; affirm i <= cnt; }] shrinks cnt - i {
-        if foundIdx < 0 {
-            cur = rawReadSlot(base + 64 + i * sz, fb);
-            if cur.id = id {
-                foundIdx = i;
-                // Reconstruct and drop the cancelled Waker cleanly
-                cancelledW = Waker::fromRaw(cur.raw);
-            };
-        };
-        i = i + 1;
-    };
-    if foundIdx < 0 { return false; };
-    j = foundIdx;
-    while j + 1 < cnt [{ affirm j >= 0; affirm j <= cnt; }] shrinks cnt - j {
-        nxt = rawReadSlot(base + 64 + (j + 1) * sz, fb);
-        dW = rawWriteSlot(base + 64 + j * sz, nxt);
-        j = j + 1;
-    };
-    dCnt = store64Ord(base + 8, cnt - 1, Ordering::Relaxed);
-    return true;
-};
-
-// Pop the FIFO head waker (caller holds spinlock; wake the returned Waker OUTSIDE the lock).
-fn rawWqPopOne(base: Int) -> Option<Waker> [{ }] [{ }] {
-    cnt = load64Ord(base + 8, Ordering::Relaxed);
-    sz = load64Ord(base + 16, Ordering::Relaxed);
-    if cnt <= 0 || sz <= 0 { return Option::None; };
-    fb = rawNoopRawWaker();
-    head = rawReadSlot(base + 64, fb);
-    j = 0;
-    while j + 1 < cnt [{ affirm j >= 0; affirm j <= cnt; }] shrinks cnt - j {
-        nxt = rawReadSlot(base + 64 + (j + 1) * sz, fb);
-        dW = rawWriteSlot(base + 64 + j * sz, nxt);
-        j = j + 1;
-    };
-    dCnt = store64Ord(base + 8, cnt - 1, Ordering::Relaxed);
-    return Option::Some { value: Waker::fromRaw(head.raw) };
-};
-
-// Pop all contiguous leading waiters whose `kind == wantKind` (e.g. leading readers for AsyncRwLock).
-fn rawWqPopLeadingKind(base: Int, wantKind: Int) -> List<Waker> [{ }] [{ }] {
-    let out: List<Waker> = [];
-    cnt = load64Ord(base + 8, Ordering::Relaxed);
-    sz = load64Ord(base + 16, Ordering::Relaxed);
-    if cnt <= 0 || sz <= 0 { return out; };
-    fb = rawNoopRawWaker();
-    taken = 0;
-    keepGoing = true;
-    idx = 0;
-    while idx < cnt [{ affirm idx >= 0; affirm idx <= cnt; affirm taken >= 0; affirm taken <= idx; }] shrinks cnt - idx {
-        if keepGoing {
-            cur = rawReadSlot(base + 64 + idx * sz, fb);
-            if cur.kind = wantKind {
-                out.push(Waker::fromRaw(cur.raw));
-                taken = taken + 1;
-            } else {
-                keepGoing = false;
-            };
-        };
-        idx = idx + 1;
-    };
-    if taken = 0 { return out; };
-    rem = cnt - taken;
-    j = 0;
-    while j < rem [{ affirm j >= 0; affirm j <= rem; }] shrinks rem - j {
-        nxt = rawReadSlot(base + 64 + (j + taken) * sz, fb);
-        dW = rawWriteSlot(base + 64 + j * sz, nxt);
-        j = j + 1;
-    };
-    dCnt = store64Ord(base + 8, rem, Ordering::Relaxed);
-    return out;
-};
-
-// Drain all queued wakers in FIFO order (caller holds spinlock; wake outside lock).
-fn rawWqDrainAll(base: Int) -> List<Waker> [{ }] [{ }] {
-    let out: List<Waker> = [];
-    cnt = load64Ord(base + 8, Ordering::Relaxed);
-    sz = load64Ord(base + 16, Ordering::Relaxed);
-    if cnt <= 0 || sz <= 0 { return out; };
-    fb = rawNoopRawWaker();
-    i = 0;
-    while i < cnt [{ affirm i >= 0; affirm i <= cnt; }] shrinks cnt - i {
-        cur = rawReadSlot(base + 64 + i * sz, fb);
-        out.push(Waker::fromRaw(cur.raw));
-        i = i + 1;
-    };
-    dCnt = store64Ord(base + 8, 0, Ordering::Relaxed);
-    return out;
-};
-
-fn wakeAllWakers(wakers: List<Waker>) -> Int [{ }] [{ affirm return >= 0; }] {
-    n = size(&wakers);
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        d = get(&wakers, i).wakeByRef();
-        i = i + 1;
-    };
-    return n;
-};
-
-// Drop any remaining queued wakers and free the RawWaitQueue page.
-fn rawWqFree(base: Int) -> Int [{ }] [{ }] {
-    leftover = rawWqDrainAll(base);
-    return pageFree(base, 4096);
 };
