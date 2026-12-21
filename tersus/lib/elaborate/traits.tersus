@@ -1,3 +1,4 @@
+import elaborate::checklocals { localScopes };
 import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
 import data::codec::codec { catStrS, catSStr, Lifetime, Size, Type, catStrings, pushIntDigits, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord, wireOwnershipRole };
@@ -14,7 +15,7 @@ import elaborate::core { baseNameOf, checkType, ctorInfo, ensureInstance, hasFun
 import elaborate::exports { pairParts };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, isAllowedInLocalOpen, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
-import elaborate::records { NativeFn, childRefs, codecRegion, codecRegionAt, codecSize, codecSizeAt, codecTypeAt, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, codecLifetime, codecLifetimeAt };
+import elaborate::records { NativeFn, childRefs, hasRawPattern, codecRegion, codecRegionAt, codecSize, codecSizeAt, codecTypeAt, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, varName, codecLifetime, codecLifetimeAt };
 import elaborate::proofs { rewriteOldStatements };
 import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOf, putRefResult, refResultIndex };
 import elaborate::wire { wireTemplateFacts };
@@ -921,10 +922,20 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int) 
     extDefFs = FnSig { params: clone(defFs.params), ptys: clone(ptys), rty: tmRty, sizes: clone(defFs.sizes), types: clone(allTypes), writes: tmWrites, froms: clone(tmFroms) };
     st = emitSignature(st, &extDefFs);
     sigNode = st.nid;
+    bodyId = tf.body;
+    if hasRawPattern(&st.nodes, bodyId) {
+        body = listItems(&st.nodes, bodyId);
+        outerNames = clone(st.localNames);
+        st.localNames = HashMap::new();
+        st = localScopes(st, &body);
+        bodyId = st.nid;
+        st.localNames = outerNames;
+        if st.status != 0 { return st; };
+    };
     tm = Template {
         bounds: bounds, projEqs: defProjEqs, params: clone(defFs.params), ptys: ptys, rty: tmRty,
         sizes: clone(defFs.sizes), types: allTypes, from: clone(tmFroms),
-        ins: tf.ins, outs: tf.outs, term: tf.term, body: tf.body,
+        ins: tf.ins, outs: tf.outs, term: tf.term, body: bodyId,
         boundsNode: boundsNode, whereNode: defWhNode, paramsNode: tf.ps, sigNode: sigNode, retNode: 0 - 1
     };
     st.templates.insert(clone(dname), tm);
@@ -1812,6 +1823,10 @@ fn closureBoundNames(st: &St, ids: &List<Int>, params: &List<String>) -> List<St
     out = clone(params);
     for id in ids {
         node = nodeIn(&st.nodes, id);
+        if node is AstNode::FlatBinding {
+            nm = nameText(&st.nodes, (node as AstNode::FlatBinding).binder);
+            if indexIn(&out, &nm) < 0 { out.push(nm); };
+        };
         if node is AstNode::Statement {
             stmt = (node as AstNode::Statement).value;
             if stmt is AstStatement::Let { nm = nameText(&st.nodes, (stmt as AstStatement::Let).n); if indexIn(&out, &nm) < 0 { out.push(nm); }; };
@@ -1866,10 +1881,26 @@ fn closureCapUpdated(st: &St, ids: &List<Int>, name: &String) -> Bool ~ {
     return false;
 };
 
+fn closurePatternSubject(node: &AstNode) -> Int ~ {
+    if node is AstNode::Statement {
+        s = (node as AstNode::Statement).value;
+        if s is AstStatement::Match { return (s as AstStatement::Match).subject; };
+        if s is AstStatement::IfLet { return (s as AstStatement::IfLet).subject; };
+    };
+    if node is AstNode::Expression {
+        e = (node as AstNode::Expression).value;
+        if e is AstExpression::MatchExpr { return (e as AstExpression::MatchExpr).subject; };
+        if e is AstExpression::IfLetExpr { return (e as AstExpression::IfLetExpr).subject; };
+    };
+    return -1;
+};
+
 // Whether the body moves the capture: returns it, assigns it to a local, or gives it to a by-value parameter
 fn closureCapMoved(st: &St, ids: &List<Int>, name: &String) -> Bool ~ {
     for id in ids {
         node = nodeIn(&st.nodes, id);
+        subj = closurePatternSubject(&node);
+        if subj >= 0 && isVar(st, subj) && varName(st, subj) = *name { return true; };
         if node is AstNode::Statement {
             stmt = (node as AstNode::Statement).value;
             if stmt is AstStatement::Return { if isVar(&st, (stmt as AstStatement::Return).e) && varName(&st, (stmt as AstStatement::Return).e) = clone(name) { return true; }; };

@@ -2,8 +2,8 @@ import data::ast::ast { AstBody, AstExpression, AstNode, AstOptTermination, AstP
 import data::codec::codec { catStrS, catSStr, catStrings };
 import elaborate::check { stmtOf };
 import elaborate::out { emit, emitIn, emitExpressions, emitName, emitProofs, emitStatements, emitVal, emitValidations };
-import elaborate::records { exprOf, listItems, nameText, nodeIn };
-import elaborate::state { St, intText };
+import elaborate::records { exprOf, listItems, nameText, nodeIn, FlatArmView, flatArms, flatBindings, hasRawPattern };
+import elaborate::state { St, intText, fail };
 import elaborate::traits { isClosureValue };
 
 // Local declarations receive their identities before any type variables are allocated.
@@ -25,8 +25,96 @@ fn scopeName(st: St, n: Int) -> St ~ {
     };
     st.nid = n; return st;
 };
+fn scopeFlatPattern(st: St, id: Int) -> St ~ {
+    nd = nodeIn(&st.nodes, id);
+    if !(nd is AstNode::FlatPattern) { return fail(st, String::fromStr("malformed flat pattern")); };
+    pat = nd as AstNode::FlatPattern;
+    ctor = pat.ctor;
+    line = pat.line;
+    col = pat.col;
+    bs = flatBindings(&st.nodes, id);
+    fresh = [];
+    for bi in &bs {
+        nd = nodeIn(&st.nodes, bi);
+        if !(nd is AstNode::FlatBinding) { return fail(st, String::fromStr("malformed flat binding")); };
+        b = nd as AstNode::FlatBinding;
+        old = nameText(&st.nodes, b.binder);
+        name = catStrings(catSStr(catStrS("$local ", intText(st.next)), " "), clone(old));
+        st.next = st.next + 1;
+        st = emitName(st, name);
+        fresh.push(st.nid);
+        nid = st.nid;
+        st.localNames.insert(old, nid);
+    };
+    d = emitIn(&mut st, AstNode::FlatBindingEnd);
+    tail = st.nid;
+    at = size(&bs) - 1;
+    while at >= 0 ~ {
+        if at >= size(&bs) || at >= size(&fresh) { return fail(st, String::fromStr("malformed flat binding count")); };
+        nd = nodeIn(&st.nodes, get(&bs, at));
+        if !(nd is AstNode::FlatBinding) { return fail(st, String::fromStr("malformed flat binding")); };
+        b = nd as AstNode::FlatBinding;
+        d = emitIn(&mut st, AstNode::FlatBinding { field: b.field, binder: get(&fresh, at), tail: tail, line: b.line, col: b.col });
+        tail = st.nid;
+        at = at - 1;
+    };
+    d = emitIn(&mut st, AstNode::FlatPattern { ctor: ctor, bindings: tail, line: line, col: col });
+    return st;
+};
+fn scopeFlatArms(st: St, arms: Int, valueForm: Bool) -> St ~ {
+    scoped = [];
+    for a in flatArms(&st.nodes, arms) {
+        outer = clone(st.localNames);
+        st = scopeFlatPattern(st, a.pattern);
+        p = st.nid;
+        if valueForm { st = scopeExpression(st, a.body); }
+        else { body = listItems(&st.nodes, a.body); st = localScopes(st, &body); };
+        scoped.push(FlatArmView { pattern: p, body: st.nid });
+        st.localNames = outer;
+    };
+    end = if valueForm { AstNode::FlatExprArmEnd } else { AstNode::FlatStmtArmEnd };
+    d = emitIn(&mut st, end);
+    tail = st.nid;
+    i = size(&scoped) - 1;
+    while i >= 0 [{ affirm i < size(scoped); affirm i >= -1; }] shrinks i + 1 {
+        a = &get(scoped, i);
+        arm = if valueForm { AstNode::FlatExprArm { pattern: (*a).pattern, body: (*a).body, tail: tail } }
+              else { AstNode::FlatStmtArm { pattern: (*a).pattern, body: (*a).body, tail: tail } };
+        d = emitIn(&mut st, arm);
+        tail = st.nid;
+        i = i - 1;
+    };
+    return st;
+};
 fn scopeStatement(st: St, s: Int) -> St ~ {
     stmt = stmtOf(st, s);
+    if stmt is AstStatement::Match {
+        m = stmt as AstStatement::Match;
+        st = scopeExpression(st, m.subject);
+        subject = st.nid;
+        st = scopeFlatArms(st, m.arms, false);
+        nd = AstNode::Statement { value: AstStatement::Match { subject: subject, arms: st.nid } };
+        d = emitIn(&mut st, nd);
+        return st;
+    };
+    if stmt is AstStatement::IfLet {
+        a = stmt as AstStatement::IfLet;
+        outer = clone(st.localNames);
+        st = scopeExpression(st, a.subject);
+        subj = st.nid;
+        st = scopeFlatPattern(st, a.pattern);
+        pat = st.nid;
+        yes = listItems(&st.nodes, a.yes);
+        st = localScopes(st, &yes);
+        y = st.nid;
+        st.localNames = clone(outer);
+        no = listItems(&st.nodes, a.no);
+        st = localScopes(st, &no);
+        st.localNames = outer;
+        nd = AstNode::Statement { value: AstStatement::IfLet { subject: subj, pattern: pat, yes: y, no: st.nid } };
+        d = emitIn(&mut st, nd);
+        return st;
+    };
     if stmt is AstStatement::Let {
         a = stmt as AstStatement::Let;
         name = nameText(&st.nodes, a.n);
@@ -112,6 +200,41 @@ fn scopeStatement(st: St, s: Int) -> St ~ {
         st.localNames = outer;
         dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::While { e: cond, vs: vs, t: term, xs: b } }); return st;
     };
+    if stmt is AstStatement::PackLoop {
+        a = stmt as AstStatement::PackLoop;
+        rawBounds = hasRawPattern(&st.nodes, a.lo) || hasRawPattern(&st.nodes, a.hi);
+        rawBody = hasRawPattern(&st.nodes, a.xs);
+        if !rawBounds && !rawBody { st.nid = s; return st; };
+        lo = a.lo; hi = a.hi; body = a.xs;
+        if rawBounds {
+            st = scopeExpression(st, a.lo);
+            lo = st.nid;
+            st = scopeExpression(st, a.hi);
+            hi = st.nid;
+        };
+        if rawBody {
+            outer = clone(st.localNames);
+            // The parser's pack binders keep their own names even when an outer let has the same spelling.
+            indexName = nameText(&st.nodes, a.i);
+            elementName = nameText(&st.nodes, a.a);
+            st.localNames.remove(&indexName);
+            st.localNames.remove(&elementName);
+            stmts = listItems(&st.nodes, a.xs);
+            st = localScopes(st, &stmts);
+            body = st.nid;
+            st.localNames = outer;
+        };
+        nd = AstNode::Statement { value: AstStatement::PackLoop { i: a.i, a: a.a, p: a.p, lo: lo, hi: hi, take: a.take, inv: a.inv, xs: body } };
+        d = emitIn(&mut st, nd);
+        return st;
+    };
+    if stmt is AstStatement::WhereDef && hasRawPattern(&st.nodes, s) {
+        a = stmt as AstStatement::WhereDef;
+        st = scopeStatement(st, a.s);
+        nd = AstNode::Statement { value: AstStatement::WhereDef { wh: a.wh, s: st.nid } };
+        d = emitIn(&mut st, nd);
+        return st;
+    };
     if stmt is AstStatement::ImplDef {
         a = stmt as AstStatement::ImplDef;
         outer = clone(st.localNames);
@@ -142,6 +265,26 @@ fn scopeStatement(st: St, s: Int) -> St ~ {
 fn scopeExpression(st: St, e: Int) -> St ~ {
     if st.status != 0 { return st; };
     ex = exprOf(st, e);
+    if ex is AstExpression::MatchExpr {
+        m = ex as AstExpression::MatchExpr;
+        st = scopeExpression(st, m.subject);
+        subject = st.nid;
+        st = scopeFlatArms(st, m.arms, true);
+        nd = AstNode::Expression { value: AstExpression::MatchExpr { subject: subject, arms: st.nid } };
+        d = emitIn(&mut st, nd);
+        return st;
+    };
+    if ex is AstExpression::IfLetExpr {
+        a = ex as AstExpression::IfLetExpr;
+        st = scopeExpression(st, a.subject);
+        subj = st.nid;
+        st = scopeFlatArms(st, a.arm, true);
+        arm = st.nid;
+        st = scopeExpression(st, a.no);
+        nd = AstNode::Expression { value: AstExpression::IfLetExpr { subject: subj, arm: arm, no: st.nid } };
+        d = emitIn(&mut st, nd);
+        return st;
+    };
     if ex is AstExpression::IfExpr {
         a = ex as AstExpression::IfExpr;
         st = scopeExpression(st, a.c);

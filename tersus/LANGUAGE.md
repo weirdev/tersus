@@ -1212,7 +1212,9 @@ let n = if true { let base = 3; base + 1 } else { 0 };
 
 #### Single-variant conditions
 
-`if let Variant { field: name, ... } = subject { ... } else { ... }` tests one pattern without requiring a full match. The subject is evaluated once. Pattern bindings exist only in the success branch and hide outer bindings; the failure branch sees the outer names. Field names must be explicit. The success branch knows the subject's variant, with the same checked casts, views, borrows and moves as a match arm. `else` is optional for a statement and required when the condition produces a value.
+An exhaustive `match` with one constructor and no field bindings still evaluates and type-checks its subject, but does not read a tag or call an implicit `Deref` provider. The checker can resolve the provider's `Target` type without evaluating the call. An unrelated subject type is rejected even though the arm needs no payload.
+
+`if let Variant { field: name, ... } = subject { ... } else { ... }` tests one pattern without requiring a full match. The subject is evaluated once. Pattern bindings exist only in the success branch and hide outer bindings; the failure branch sees the outer names. Write each field and binder explicitly. In both `match` and `if let`, a pattern cannot repeat a field or a binding name, or bind a field hidden by module privacy. When a pattern needs an implicit `Deref`, its tag and field bindings use the same result, without calling the provider again for each field. Payload access is checked against the selected variant; read-only bindings do not consume the subject. `else` is optional for a statement and required when the condition produces a value.
 
 ```tersus
 if let Shape::Circle { radius: radius } = shape {
@@ -1221,6 +1223,8 @@ if let Shape::Circle { radius: radius } = shape {
     area = 0;
 };
 ```
+
+When a by-value parameter names a particular variant (for example, `shape: Shape::Circle`), the validator checks the argument's current tag at the call. The callee can use that fact about the incoming value, but a write through a mutable alias does not carry the fact to the replacement value. Returning a value does not prove its tag to the caller. Before reading its variant payload or passing it to a narrowed parameter, prove the tag with a postcondition or a tag test.
 
 #### Validating branches
 

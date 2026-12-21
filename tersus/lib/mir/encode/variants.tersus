@@ -1,6 +1,7 @@
 import data::validator::validator { ExecutionStep, ValueRef };
-import mir::full::tokens { word };
-import mir::encode::wire { BuildState, EncStep, IdResult, StepsResult, ValidatorSymbol, applySymStep, assumeStep, encStep, freshLocal, internSymbol, localRef, operandAt };
+import data::codec::codec { Token };
+import mir::full::tokens { quotedAt, textAt, word, wordIs };
+import mir::encode::wire { BuildState, EncStep, FnInfo, IdResult, StepsResult, ValidatorSymbol, applySymStep, assumeStep, encStep, freshLocal, internSymbol, localRef, operandAt };
 // Strip leading lifetime arguments (`'a`, `'static`, `'_`) from `<...>` in a
 // variant or enum name so `CowStr<'a>::Owned` and `Cow<'a, Int>::Owned` match
 // monomorphized `CowStr::Owned` / `Cow<Int>::Owned` across IsVariant & RequireVariant.
@@ -140,12 +141,55 @@ fn variantPredicate(name: &String, state: BuildState) -> IdResult ~ {
     return internSymbol(ValidatorSymbol::IsVariant { name: cname }, state);
 };
 
+fn narrowedVariantType(ty: &List<Token>) -> Option<String> ~ {
+    if size(ty) != 2 || !wordIs(ty, 0, "variant") || !quotedAt(ty, 1) { return Option::None; };
+    return Option::Some { value: textAt(ty, 1) };
+};
+fn narrowedValueParam(info: &FnInfo, param: Int) -> Option<String> ~ {
+    at = info.locals.lookupIndex(&param);
+    if at < 0 { return Option::None; };
+    decl = info.locals.valueRefAt(at);
+    if !wordIs(&(*decl).ty, 0, "variant") { return Option::None; };
+    for p in &info.borrowed { if p = param { return Option::None; }; };
+    for p in &info.mutBorrowed { if p = param { return Option::None; }; };
+    return narrowedVariantType(&(*decl).ty);
+};
+
 struct VariantRequirement { pub value: EncStep, pub state: BuildState };
 fn variantRequirement(name: &String, object: ValueRef, state: BuildState) -> VariantRequirement ~ {
     family = internSymbol(ValidatorSymbol::EnumFamily { family: canonicalVariantFamily(name) }, state);
     cname = canonicalVariantName(name);
     variant = internSymbol(ValidatorSymbol::Variant { name: cname }, family.state);
     value = encStep(ExecutionStep::RequireVariant { object: object, family: family.id, constructor: variant.id });
+    return VariantRequirement { value: value, state: variant.state };
+};
+fn argumentVariantRequirement(name: &String, object: ValueRef, state: BuildState) -> VariantRequirement ~ {
+    req = variantRequirement(name, object, state);
+    if !req.state.keepNotes { return req; };
+    note = "call argument: value is ".concatString(name);
+    return VariantRequirement { value: EncStep { step: req.value.step, note: note }, state: req.state };
+};
+
+// Logical calls must establish the same precondition before importing a callee's contract.
+fn requireNarrowedProofArgs(info: &FnInfo, args: &List<ValueRef>, state: BuildState) -> StepsResult ~ {
+    steps = [];
+    for i in 0..size(&info.params) {
+        target = narrowedValueParam(info, get(&info.params, i));
+        if target is Option::Some {
+            if i >= size(args) || state.inTemplate { return StepsResult { ok: false, steps: [], state: state }; };
+            name = (target as Option::Some).value;
+            req = argumentVariantRequirement(&name, get(args, i), state);
+            steps.push(req.value);
+            state = req.state;
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: state };
+};
+fn assumeInputVariant(name: &String, object: ValueRef, state: BuildState) -> VariantRequirement ~ {
+    canon = stripVariantLifetimes(name);
+    family = internSymbol(ValidatorSymbol::EnumFamily { family: variantFamily(&canon) }, state);
+    variant = internSymbol(ValidatorSymbol::Variant { name: canon }, family.state);
+    value = encStep(ExecutionStep::AssumeVariant { object: object, family: family.id, constructor: variant.id, matches: true });
     return VariantRequirement { value: value, state: variant.state };
 };
 fn assumeVariantPredSteps(name: &String, object: ValueRef, matches: Bool, state: BuildState) -> StepsResult ~ {

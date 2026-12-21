@@ -75,6 +75,41 @@ No `Iota`, solver, term table, rule environment or proof-engine execution state
 is serialized. Syntactic axioms and proofs are `AxiomDef` and `ProofDef`, not
 an execution `RuleContext`.
 
+## Parsed flat patterns (version 2)
+
+`Match SUBJECT ARMS` and `IfLet SUBJECT PATTERN YES NO` are statements.
+`MatchExpr SUBJECT ARMS` and `IfLetExpr SUBJECT ARM NO` are expressions.
+Statement bodies refer to `Statements` lists; expression bodies refer to an
+expression. `IfLetExpr` uses a single `FlatExprArm` (with `FlatExprArmEnd` as its tail) for the success pattern and body. Match lists use `FlatStmtArm PATTERN BODY TAIL`/`FlatStmtArmEnd`
+or `FlatExprArm PATTERN BODY TAIL`/`FlatExprArmEnd`, respectively.
+
+`FlatPattern CTOR BINDINGS LINE COL` holds a constructor name and a list
+of `FlatBinding FIELD BINDER TAIL LINE COL` records, ending in `FlatBindingEnd`.
+Coordinates are one-based. Each record is subject to the ordinary earlier-child,
+kind, and single-parent rules. These records are only valid in a `parsed` arena;
+the elaborator emits checked `Let`, `Block`/`BlockExpr`, and `If`/`IfExpr`
+records and the existing typed builtins instead.
+
+From `tersus/`, after building the compiler and setting the verified
+`TERSUS_RUNTIME_SEED_FILE` (or staging `bootstrap/runtime.ll`), run
+`bash scripts/check-flat-pattern-integration.sh ./tersus`. The compiler & MIR CI
+bucket runs the same command. It uses the explicit `data`, `mir` and `compiler`
+package roots as needed, warms an isolated cache with `tersus check`, and passes
+that cache's certified validator executable to the projection fixture. It checks
+the fixtures' returned integers, not just the `tersus run` process status. The
+loop fixture checks two distinct matches over two reference-analysis rounds:
+one coverage check per site and one cache hit per site. The projection fixture
+validates a guarded read, an entry read before any explicit tag test, and rejected
+reads after a wrong edge, a write, or removal of the entry fact. It does not execute
+the rejected MIR. The proof encoder checks the current argument passed to a
+variant-typed by-value formal on direct and supported indirect calls, and before
+using a named callee's proof contract. Modeled call shortcuts and proof templates
+that cannot encode that check reject narrowed formals. Returning an enum value
+uses its parent layout and does not give the caller a tag fact. A generic proof
+cannot cover a tag obligation exposed by a concrete call signature; those MIR
+copies are checked again, including uses in proofs. The validator fixture tests
+covered direct and indirect calls and an ordinary `fn(Int)` control.
+
 ## Version 1 (historical)
 
 The original Haskell frontend used the headers below. The current native AST

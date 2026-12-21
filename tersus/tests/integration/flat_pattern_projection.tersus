@@ -1,0 +1,434 @@
+import data::codec::codec { Token, intAt };
+import data::reader::reader { tokenizeMir };
+import mir::full::full { fullAt };
+import mir::encode::program { encodeProgram, obligationNoteProgram };
+import compiler::os { execMemfd, getEnv, splitLines };
+
+fn verifyFrame<'a, 'b>(lines: &List<String>, sought: &Str<'a>, expect: Int, diagnosis: &Str<'b>, validator: &String) -> Int ~ {
+    let rows: List<List<Token>> = [];
+    for line in lines {
+        tokens = tokenizeMir(line);
+        if tokens.out is Option::None { return 1; };
+        rows.push((tokens.out as Option::Some).value);
+    };
+    parsed = fullAt(&rows);
+    if parsed.out is Option::None { return 2; };
+    prog = (parsed.out as Option::Some).value;
+    encoded = encodeProgram(&prog, false);
+    if !encoded.ok { d = encoded.error.printError(); return 3; };
+    for entry in &encoded.entries {
+        if entry.name.eqStr(sought) {
+            if expect = 2 { return 13; };
+            batch = "1\n".concatString(&entry.text);
+            args = [];
+            verdict = execMemfd(validator, &args, &batch, true);
+            if !verdict.ok || verdict.code != 0 { return 5; };
+            verdictLines = splitLines(&verdict.stdout);
+            if size(&verdictLines) = 0 { return 6; };
+            text = get(&verdictLines, 0);
+            if expect = 0 && text.eqStr("0 0 -1 -1 -1") { return 0; };
+            if expect != 1 || !text.startsWith("1 ") { d = verdict.stdout.printError(); return 7; };
+            words = tokenizeMir(&text);
+            if words.out is Option::None { return 8; };
+            ts = (words.out as Option::Some).value;
+            if size(&ts) != 5 { return 9; };
+            block = intAt(&ts, 2);
+            step = intAt(&ts, 3);
+            if block.out is Option::None || step.out is Option::None { return 10; };
+            note = obligationNoteProgram(&prog, false, &entry.name, (block.out as Option::Some).value, (step.out as Option::Some).value);
+            if !note.found || !note.text.contains(diagnosis) { return 11; };
+            return 0;
+        };
+    };
+    return if expect = 2 { 0 } else { 8 };
+};
+
+fn verifyProjection(lines: &List<String>, wrongTag: Bool, validator: &String) -> Int ~ {
+    return verifyFrame(lines, "read", if wrongTag { 1 } else { 0 }, "value is E::A", validator);
+};
+
+fn narrowedProjection(lines: &List<String>, mutation: Int) -> List<String> ~ {
+    out = [];
+    reading = false;
+    for line in lines {
+        if line.startsWith("function \"read\"") { reading = true; };
+        if line.eqStr("end") { reading = false; };
+        if mutation != 3 && line.eqStr("local 1 user some \"e\" named \"E\" 0") {
+            out.push(String::fromStr("local 1 user some \"e\" variant \"E::A\""));
+        } else { out.push(clone(line)); };
+        if mutation = 2 && line.eqStr("local 8 temp none int") {
+            out.push(String::fromStr("local 9 temp none mutref named \"E\" 0"));
+            out.push(String::fromStr("local 10 temp none named \"E\" 0"));
+        };
+        if reading && line.eqStr("block 0") {
+            if mutation = 1 { out.push(String::fromStr("assign 1 makedata \"E::B\" 0")); };
+            if mutation = 2 {
+                out.push(String::fromStr("assign 9 borrowmut 1 0"));
+                out.push(String::fromStr("assign 10 makedata \"E::B\" 0"));
+                out.push(String::fromStr("assignref 9 0 use copy 10"));
+            };
+            // This read precedes any tag test. Mode 3 removes only the signature's tag fact.
+            out.push(String::fromStr("assign 2 readfield copy 1 \"E::A\" \"n\""));
+        };
+    };
+    return out;
+};
+
+// Concrete call shapes share the coverage flag written by MirCopies.finish.
+fn coveredCallInput() -> List<String> ~ {
+    return [
+        String::fromStr("tersus-mir 3"),
+        String::fromStr("defs 9"),
+        String::fromStr("def 0 enum \"E\" \"E\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 1 variant \"E::A\" \"E::A\" \"\" \"\" \"\" 0 0 0 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 2 variant \"E::B\" \"E::B\" \"\" \"\" \"\" 0 0 0 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 3 fn \"applyA\" \"applyA\" \"\" \"\" \"\" 4 1 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 4 fn \"checkA\" \"checkA\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 5 entry \"main\" \"main\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 6 fn \"plain\" \"plain\" \"\" \"\" \"\" 5 1 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 7 fn \"plus1\" \"plus1\" \"\" \"\" \"\" 6 1 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 8 fn \"readA\" \"readA\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("enum \"E\" 2 \"E::A\" 1 \"n\" int \"E::B\" 1 \"m\" int"),
+        String::fromStr("ownership 1"),
+        String::fromStr("owned \"E\" \"\" \"\" \"\" \"\" \"\" \"\" \"\""),
+        String::fromStr("shared 5 \"applyA\" const fn \"applyA\" \"checkA\" const fn \"checkA\" \"plain\" const fn \"plain\" \"plus1\" const fn \"plus1\" \"readA\" const fn \"readA\""),
+        String::fromStr("function \"applyA\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind fn span 4 1 extern none flags 0 0 attrs 0 def 3"),
+        String::fromStr("spec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env 0 2 \"c\" copy 1 \"consume\" copy 2"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 user some \"c\" variant \"E::A\""),
+        String::fromStr("local 2 user some \"consume\" fn 1 variant \"E::A\" int"),
+        String::fromStr("block 0"),
+        String::fromStr("call copy 2 1 copy 1 0 1"),
+        String::fromStr("block 1"),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("function \"checkA\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind fn span 3 1 extern none flags 0 0 attrs 0 def 4"),
+        String::fromStr("spec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env 0 1 \"c\" copy 1"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 user some \"c\" variant \"E::A\""),
+        String::fromStr("block 0"),
+        String::fromStr("ghost validation 0 1 \"c\" copy 1 4"),
+        String::fromStr("assign 0 use const int 0"),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("function \"plain\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind fn span 5 1 extern none flags 0 0 attrs 0 def 6"),
+        String::fromStr("spec requires 5 ensures 6 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env 0 2 \"consume\" copy 2 \"q\" copy 1"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 user some \"q\" int"),
+        String::fromStr("local 2 user some \"consume\" fn 1 int int"),
+        String::fromStr("block 0"),
+        String::fromStr("call copy 2 1 copy 1 0 1"),
+        String::fromStr("block 1"),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("function \"plus1\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind fn span 6 1 extern none flags 0 0 attrs 0 def 7"),
+        String::fromStr("spec requires 7 ensures 8 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env 0 1 \"q\" copy 1"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 user some \"q\" int"),
+        String::fromStr("block 0"),
+        String::fromStr("assign 0 binary add copy 1 const int 1"),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("function \"readA\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind fn span 2 1 extern none flags 0 0 attrs 0 def 8"),
+        String::fromStr("spec requires 9 ensures 10 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env 0 1 \"c\" copy 1"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 user some \"c\" variant \"E::A\""),
+        String::fromStr("block 0"),
+        String::fromStr("assign 0 readfield copy 1 \"E::A\" \"n\""),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0 def 5"),
+        String::fromStr("spec requires 11 ensures 12 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env none 0"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 temp none named \"E\" 0"),
+        String::fromStr("local 2 temp none variant \"E::A\""),
+        String::fromStr("local 3 temp none fn 1 variant \"E::A\" int"),
+        String::fromStr("local 4 temp none int"),
+        String::fromStr("local 5 temp none fn 1 int int"),
+        String::fromStr("local 6 temp none int"),
+        String::fromStr("local 7 temp none int"),
+        String::fromStr("local 8 temp none named \"E\" 0"),
+        String::fromStr("local 9 temp none variant \"E::A\""),
+        String::fromStr("local 10 temp none int"),
+        String::fromStr("block 0"),
+        String::fromStr("ghost function 0 0 \"readA\" \"readA\" true"),
+        String::fromStr("ghost function 0 0 \"checkA\" \"checkA\" true"),
+        String::fromStr("ghost function 0 0 \"applyA\" \"applyA\" true"),
+        String::fromStr("ghost function 0 0 \"plain\" \"plain\" true"),
+        String::fromStr("ghost function 0 0 \"plus1\" \"plus1\" true"),
+        String::fromStr("assign 1 makedata \"E::A\" 1 \"n\" const int 5"),
+        String::fromStr("assign 2 asvariant copy 1 \"E::A\""),
+        String::fromStr("assign 3 use const fn \"readA\""),
+        String::fromStr("call const fn \"applyA\" 2 copy 2 copy 3 4 1"),
+        String::fromStr("block 1"),
+        String::fromStr("assign 5 use const fn \"plus1\""),
+        String::fromStr("call const fn \"plain\" 2 const int 0 copy 5 6 2"),
+        String::fromStr("block 2"),
+        String::fromStr("assign 7 binary add copy 4 copy 6"),
+        String::fromStr("assign 8 makedata \"E::A\" 1 \"n\" const int 5"),
+        String::fromStr("assign 9 asvariant copy 8 \"E::A\""),
+        String::fromStr("call const fn \"checkA\" 1 copy 9 10 3"),
+        String::fromStr("block 3"),
+        String::fromStr("assign 0 binary add copy 7 copy 10"),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("copies 0"),
+        String::fromStr("linear 0"),
+        String::fromStr("drops 0"),
+        String::fromStr("stubs 0"),
+        String::fromStr("declared 6 \"E\" \"applyA\" \"checkA\" \"plain\" \"plus1\" \"readA\""),
+        String::fromStr("nested 0"),
+        String::fromStr("assumes 0"),
+        String::fromStr("data 78"),
+        String::fromStr("tersus-ast 2 mir"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 1"),
+        String::fromStr("StatementsCons 2 0"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 4"),
+        String::fromStr("StatementsCons 5 3"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 7"),
+        String::fromStr("StatementsCons 8 6"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 10"),
+        String::fromStr("StatementsCons 11 9"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 13"),
+        String::fromStr("StatementsCons 14 12"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 16"),
+        String::fromStr("StatementsCons 17 15"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 19"),
+        String::fromStr("StatementsCons 20 18"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 22"),
+        String::fromStr("StatementsCons 23 21"),
+        String::fromStr("NamesEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"b\" 26"),
+        String::fromStr("NamesCons 27 25"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"a\" 29"),
+        String::fromStr("NamesCons 30 28"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("Rel Eq"),
+        String::fromStr("BuiltinFunct 34"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("VFunct 31 32 33 35 36"),
+        String::fromStr("CTerm 37"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"readA\" 40"),
+        String::fromStr("ATerm 41"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"c\" 44"),
+        String::fromStr("ATerm 45"),
+        String::fromStr("ProofsCons 46 43"),
+        String::fromStr("FApp 42 47"),
+        String::fromStr("ProofsCons 48 39"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"readA\" 50"),
+        String::fromStr("ATerm 51"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"c\" 54"),
+        String::fromStr("ATerm 55"),
+        String::fromStr("ProofsCons 56 53"),
+        String::fromStr("FApp 52 57"),
+        String::fromStr("ProofsCons 58 49"),
+        String::fromStr("FApp 38 59"),
+        String::fromStr("ProofAssert 60"),
+        String::fromStr("ValidationStatement 61"),
+        String::fromStr("StatementsCons 62 24"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 64"),
+        String::fromStr("StatementsCons 65 63"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 67"),
+        String::fromStr("StatementsCons 68 66"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 70"),
+        String::fromStr("StatementsCons 71 69"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 73"),
+        String::fromStr("StatementsCons 74 72"),
+        String::fromStr("root 75")
+    ];
+};
+fn coveredCall(lines: &List<String>, stale: Bool, direct: Bool) -> List<String> ~ {
+    out = [];
+    inNarrowed = false;
+    inOrdinary = false;
+    inProof = false;
+    for line in lines {
+        if line.startsWith("function ") {
+            inNarrowed = line.startsWith("function \"applyA\"");
+            inOrdinary = line.startsWith("function \"plain\"");
+            inProof = line.startsWith("function \"checkA\"");
+        };
+        if line.eqStr("end") { inNarrowed = false; inOrdinary = false; inProof = false; };
+        if line.startsWith("fnmeta ") && (inNarrowed || inOrdinary || inProof) {
+            if inNarrowed { out.push(String::fromStr("fnmeta kind fn span 4 1 extern none flags 0 1 attrs 0 def 3")); }
+            else if inProof { out.push(String::fromStr("fnmeta kind fn span 3 1 extern none flags 0 1 attrs 0 def 4")); }
+            else { out.push(String::fromStr("fnmeta kind fn span 5 1 extern none flags 0 1 attrs 0 def 6")); };
+        } else if inNarrowed && line.eqStr("call copy 2 1 copy 1 0 1") {
+            if stale { out.push(String::fromStr("assign 1 makedata \"E::B\" 1 \"m\" const int 8")); };
+            if direct { out.push(String::fromStr("call const fn \"readA\" 1 copy 1 0 1")); }
+            else { out.push(clone(line)); };
+        } else {
+            if inProof && stale && line.startsWith("ghost validation ") {
+                out.push(String::fromStr("assign 1 makedata \"E::B\" 1 \"m\" const int 8"));
+            };
+            out.push(clone(line));
+        };
+    };
+    return out;
+};
+
+// Unmodified MIR shape from a simple flat pattern, with an arbitrary E in read().
+let lines = [
+    String::fromStr("tersus-mir 3"),
+    String::fromStr("defs 5"),
+    String::fromStr("def 0 enum \"E\" \"E\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0"),
+    String::fromStr("def 1 variant \"E::A\" \"E::A\" \"\" \"\" \"\" 0 0 0 -1 -1 \"\" 0 0 0 0"),
+    String::fromStr("def 2 variant \"E::B\" \"E::B\" \"\" \"\" \"\" 0 0 0 -1 -1 \"\" 0 0 0 0"),
+    String::fromStr("def 3 entry \"main\" \"main\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0"),
+    String::fromStr("def 4 fn \"read\" \"read\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0"),
+    String::fromStr("enum \"E\" 2 \"E::A\" 1 \"n\" int \"E::B\" 0"),
+    String::fromStr("ownership 1"),
+    String::fromStr("owned \"E\" \"\" \"\" \"\" \"\" \"\" \"\" \"\""),
+    String::fromStr("shared 1 \"read\" const fn \"read\""),
+    String::fromStr("function \"read\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+    String::fromStr("fnmeta kind fn span 2 1 extern none flags 0 0 attrs 0 def 4"),
+    String::fromStr("spec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0"),
+    String::fromStr("env 0 1 \"e\" copy 1"),
+    String::fromStr("local 0 return none int"),
+    String::fromStr("local 1 user some \"e\" named \"E\" 0"),
+    String::fromStr("local 2 temp none int"),
+    String::fromStr("local 3 match some \"$match\" named \"E\" 0"),
+    String::fromStr("local 4 temp none int"),
+    String::fromStr("local 5 temp none bool"),
+    String::fromStr("local 6 temp none int"),
+    String::fromStr("local 7 user some \"n\" int"),
+    String::fromStr("local 8 temp none int"),
+    String::fromStr("block 0"),
+    String::fromStr("assign 3 use copy 1"),
+    String::fromStr("assign 5 isvariant copy 3 \"E::A\""),
+    String::fromStr("switch copy 5 1 3"),
+    String::fromStr("block 1"),
+    String::fromStr("assign 7 readfield copy 3 \"E::A\" \"n\""),
+    String::fromStr("assign 6 use copy 7"),
+    String::fromStr("assign 4 use copy 6"),
+    String::fromStr("goto 2"),
+    String::fromStr("block 2"),
+    String::fromStr("assign 2 use copy 4"),
+    String::fromStr("assign 0 use copy 2"),
+    String::fromStr("return"),
+    String::fromStr("block 3"),
+    String::fromStr("assign 8 use const int 0"),
+    String::fromStr("assign 4 use copy 8"),
+    String::fromStr("goto 2"),
+    String::fromStr("end"),
+    String::fromStr("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+    String::fromStr("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0 def 3"),
+    String::fromStr("spec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0"),
+    String::fromStr("env none 0"),
+    String::fromStr("local 0 return none int"),
+    String::fromStr("local 1 temp none named \"E\" 0"),
+    String::fromStr("block 0"),
+    String::fromStr("ghost function 0 0 \"read\" \"read\" true"),
+    String::fromStr("assign 1 makedata \"E::A\" 1 \"n\" const int 7"),
+    String::fromStr("call const fn \"read\" 1 copy 1 0 1"),
+    String::fromStr("block 1"),
+    String::fromStr("return"),
+    String::fromStr("end"),
+    String::fromStr("copies 0"),
+    String::fromStr("linear 0"),
+    String::fromStr("drops 0"),
+    String::fromStr("stubs 0"),
+    String::fromStr("declared 2 \"E\" \"read\""),
+    String::fromStr("nested 0"),
+    String::fromStr("assumes 0"),
+    String::fromStr("data 15"),
+    String::fromStr("tersus-ast 2 mir"),
+    String::fromStr("StatementsEnd"),
+    String::fromStr("StatementsEnd"),
+    String::fromStr("Block 1"),
+    String::fromStr("StatementsCons 2 0"),
+    String::fromStr("StatementsEnd"),
+    String::fromStr("Block 4"),
+    String::fromStr("StatementsCons 5 3"),
+    String::fromStr("StatementsEnd"),
+    String::fromStr("Block 7"),
+    String::fromStr("StatementsCons 8 6"),
+    String::fromStr("StatementsEnd"),
+    String::fromStr("Block 10"),
+    String::fromStr("StatementsCons 11 9"),
+    String::fromStr("root 12"),
+];
+validator = getEnv(String::fromStr("TERSUS_VALIDATOR_BIN"));
+if !validator.ok { return 12; };
+good = verifyProjection(&lines, false, &validator.value);
+if good != 0 { return good; };
+// Put the same payload operation on the other tag edge. Do not execute it.
+lines.set(26, String::fromStr("assign 5 isvariant copy 3 \"E::B\""));
+wrong = verifyProjection(&lines, true, &validator.value);
+if wrong != 0 { return wrong; };
+lines.set(26, String::fromStr("assign 5 isvariant copy 3 \"E::A\""));
+stale = [];
+for line in &lines {
+    stale.push(clone(line));
+    if line.eqStr("local 8 temp none int") {
+        stale.push(String::fromStr("local 9 temp none mutref named \"E\" 0"));
+        stale.push(String::fromStr("local 10 temp none named \"E\" 0"));
+    };
+    if line.eqStr("assign 5 isvariant copy 3 \"E::A\"") {
+        // Mutate the tested local through a reference before using the saved condition.
+        stale.push(String::fromStr("assign 9 borrowmut 3 0"));
+        stale.push(String::fromStr("assign 10 makedata \"E::B\" 0"));
+        stale.push(String::fromStr("assignref 9 0 use copy 10"));
+    };
+};
+staleVerdict = verifyProjection(&stale, true, &validator.value);
+if staleVerdict != 0 { return staleVerdict; };
+for mode in 0..4 {
+    narrowed = narrowedProjection(&lines, mode);
+    result = verifyProjection(&narrowed, mode != 0, &validator.value);
+    if result != 0 { return 20 + mode * 12 + result; };
+};
+let input = coveredCallInput();
+for direct in [false, true] {
+    goodCopy = coveredCall(&input, false, direct);
+    goodCopyResult = verifyFrame(&goodCopy, "applyA", 0, "", &validator.value);
+    if goodCopyResult != 0 { return 80 + goodCopyResult; };
+    ordinaryResult = verifyFrame(&goodCopy, "plain", 2, "", &validator.value);
+    if ordinaryResult != 0 { return 100 + ordinaryResult; };
+    // Submit malformed current-tag values only to the validator, never to the native emitter.
+    badCopy = coveredCall(&input, true, direct);
+    badCopyResult = verifyFrame(&badCopy, "applyA", 1, "call argument: value is E::A", &validator.value);
+    if badCopyResult != 0 { return 120 + badCopyResult; };
+};
+goodProof = coveredCall(&input, false, false);
+goodProofResult = verifyFrame(&goodProof, "checkA", 0, "", &validator.value);
+if goodProofResult != 0 { return 140 + goodProofResult; };
+badProof = coveredCall(&input, true, false);
+badProofResult = verifyFrame(&badProof, "checkA", 1, "call argument: value is E::A", &validator.value);
+if badProofResult != 0 { return 160 + badProofResult; };
+return 0;
