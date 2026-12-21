@@ -13,7 +13,7 @@ import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrA
 import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
 import data::reader::reader { tokenizeMir };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
-import mir::full::read { noFull };
+import mir::full::read { noFull, noFunction };
 import mir::full::tokens { tokenLine };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::mono::mono { monomorphize };
@@ -25,7 +25,7 @@ import mir::reader::reader { Constant, Field, MirBlock, Operand, Terminator, Typ
 import mir::verify::verify { verifyProgram };
 import mir::moves::moves { checkSpawns };
 import mir::writer::writer { writeProgramWithGhosts };
-import compiler::backend { buildGhostStructNames, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, mergeErasedProgram, parseMir12Text, scrubPermissionFieldsInRecord };
+import compiler::backend { buildGhostStructNames, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, mergeErasedProgram, mergeFnErased, parseMir12Text, scrubPermissionFieldsInRecord };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
     LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest,
@@ -481,6 +481,56 @@ fn testPhase16b(e0Path: &String, f0: &Worker, stdRoot: &String, isoTmpBase: &Str
     if !miniRtF0.ok || miniRtF0.code != 0
         || !miniRtF0.stdout.contains("@runtimeProvided requires a named @export") {
         return "Phase 16b S1: trusted std @runtimeProvided without @export did not emit expected diagnostic: ".concatString(&miniRtF0.stderr).concatStr(" / ").concat(&miniRtF0.stdout);
+    };
+    return String::new();
+};
+
+fn testErasedRowMerge() -> String ~ {
+    orig = noFunction();
+    orig.locals = [FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 ghost none block int") }];
+    orig.blocks = [
+        FullBlock { id: 0, lines: [
+            mirRow("assign 2 use move 2"),
+            mirRow("assign 2 listop blockEmpty 0"),
+            mirRow("ghost dissolve none 0 2"),
+            mirRow("ghost dissolve none 0 1"),
+            mirRow("ghost validation none 1 \"g\" copy 2 10"),
+            mirRow("ghost validation none 0 11"),
+            mirRow("assign 2 listop addrAlloc 1 const int 1"),
+            mirRow("assign 0 use const int 42"),
+            mirRow("ghost validation none 2 \"g\" copy 2 \"r\" copy 0 12"),
+            mirRow("return")
+        ] },
+        FullBlock { id: 1, lines: [mirRow("return")] }
+    ];
+    erased = noFunction();
+    erased.blocks = [
+        FullBlock { id: 0, lines: [
+            mirRow("dissolve 1"),
+            mirRow("assign 3 listop addrAlloc 1 const int 1"),
+            mirRow("assign 0 use const int 42"),
+            mirRow("goto 1")
+        ] },
+        FullBlock { id: 1, lines: [mirRow("assign 0 use const int 9"), mirRow("return")] }
+    ];
+    let ghostStructs: HashSet<String> = HashSet::new();
+    let shared: List<List<Token>> = [];
+    let sharedOpaque: List<Bool> = [];
+    merged = mergeFnErased(&ghostStructs, &shared, &sharedOpaque, &orig, &erased);
+    want = [
+        mirRow("dissolve 1"),
+        mirRow("ghost validation none 0 10"),
+        mirRow("ghost validation none 0 11"),
+        mirRow("assign 3 listop addrAlloc 1 const int 1"),
+        mirRow("assign 0 use const int 42"),
+        mirRow("ghost validation none 1 \"r\" copy 0 12"),
+        mirRow("goto 1")
+    ];
+    if size(&merged.blocks) != 2 || get(&merged.blocks, 0).lines != want {
+        return String::fromStr("erased-row merge lost or reordered runtime and scrubbed ghost rows");
+    };
+    if get(&merged.blocks, 1).lines != get(&erased.blocks, 1).lines {
+        return String::fromStr("erased-row merge lost the erased tail or terminator");
     };
     return String::new();
 };
@@ -2613,6 +2663,9 @@ fn testAll() -> Int ~ {
     if !isoRes.ok || isoRes.code != 0 || !isoRes.stdout.contains("stdIsoProbe") {
         return fail("persistent F0 reused stale std.fileDecls for <std> entry request: ".concatString(&isoRes.stderr).concatStr(" / ").concat(&isoRes.stdout));
     };
+
+    erasedRowErr = testErasedRowMerge();
+    if size(&erasedRowErr.bytes) > 0 { return fail(&erasedRowErr); };
 
     p15bErr = testPhase15b();
     if size(&p15bErr.bytes) > 0 {
