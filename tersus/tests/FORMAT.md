@@ -63,7 +63,7 @@ and returned nothing:
 
 | value | printed |
 |---|---|
-| `Int` | the decimal digits (`42`) |
+| `I64` | the decimal digits (`42`) |
 | `Bool` | `true` / `false` |
 | list | `[1, 2, 3]` |
 | struct / enum with fields | `Name { f: 1, g: true }` |

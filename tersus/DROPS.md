@@ -27,14 +27,14 @@ used after replacement.
 - Ownership is implicit and structural. `needsDrop` says a type owns something to free (a list, a `Box`, or a struct, enum or array that holds one). `insertOwnership` turns every use into a `Move` or a `Clone` and puts a `Drop` for every owned local at each `Return`. `tersus_drop` frees by walking the descriptor. A moved-from slot holds cleared words, and dropping that does nothing. (Written before drops were built: the ownership pass now drops only what is held, see "Moved-from values" below, and nothing is cleared.)
 - Copying is explicit (it was implicit: a value wanted twice was cloned): a value that is not Copy is moved, and the program writes `clone(x)` to keep it. A clone has the value of what it copies, which is why a proof about a value stays true. `MirMoves` already does the first half of the check that Part 2 asks for: it follows places (a local with the fields and elements followed from it, and the views that `get`, a field read, a cast, `Box::unbox`, `match` and `for` make of them) along every path, and reports with a line. The linear check is that pass with one more fact per local, the obligations to move it. Positions in errors, which the first draft listed as future work, exist.
 - A drop is memory only. Nothing a program writes runs when a value goes away, and nothing stops a program from forgetting a handle.
-- There is no unit type (a function that does something returns an `Int`), no visibility of fields, and a trap ends the process with no unwinding. (Written before references were held by locals: `&T` is now also a local read reference, and `&mut T` a nonescaping update reference, see `REFERENCES.md`.)
+- There is no unit type (a function that does something returns an `I64`), no visibility of fields, and a trap ends the process with no unwinding. (Written before references were held by locals: `&T` is now also a local read reference, and `&mut T` a nonescaping update reference, see `REFERENCES.md`.)
 - `eval` runs the validated MIR, which has no ownership in it. `testNative` compares `eval` with the executable, so any effect a drop has must be in both.
 
 ## Three kinds of type, and one new rule
 
 | Kind | Copied wherever wanted | `clone(x)` | Dropped implicitly | Made by |
 |---|---|---|---|---|
-| **Copy** (now) | yes | if Clone | yes (nothing to free) | `Int`, `Byte`, `Bool`, functions, `impl Copy for T { };` |
+| **Copy** (now) | yes | if Clone | yes (nothing to free) | `I64`, `U8`, `Bool`, functions, `impl Copy for T { };` |
 | **moved** (now: every other type) | no | if `impl Clone` | yes, freeing what it owns | everything else |
 | **affine** | no | only if the type says it has `Clone` | yes, at the end of its life, running its `Drop` | `impl Drop for T` |
 | **linear** | no | no | no: it has to be consumed | `linear struct`, `linear enum` |
@@ -49,13 +49,13 @@ A type has a `Drop` or is `linear`, not both: a drop is the implicit use of a va
 
 ```tersus
 trait Drop {
-    fn drop(self: &Self) -> Int [{ }] [{ }];
+    fn drop(self: &Self) -> I64 [{ }] [{ }];
 };
 
-struct Logged { id: Int };
+struct Logged { id: I64 };
 
 impl Drop for Logged {
-    fn drop(self: &Self) -> Int {
+    fn drop(self: &Self) -> I64 {
         writeByte(self.id);        // an effect the validator does not look at
         return 0;
     };
@@ -64,7 +64,7 @@ impl Drop for Logged {
 
 **Superseded: the built signature is `self: Self`.** (`POINTERS.md`, Status item 9: the drop takes the value, so it can use up a permission it holds; the runtime frees the fields after it.) The draft below proposed `self: &Self`, not `&mut Self`, on the reasoning that follows. The drop reads the value, and the compiler drops the fields afterwards, so closing a descriptor, writing a trailer or calling `free` on a pointer in a field needs nothing to be written to. This avoids adding `&mut` for one use. The trait is in `lib/std/prelude/prelude.tersus` like `Sequence`, and is the one trait the compiler knows by name (`progDrops :: Map Name Name` in the MIR, type to impl function).
 
-**The contract is empty on purpose.** A drop is called where the program says nothing, so it may not ask for anything: no input contract (an impl may ask for less than a trait, and the trait asks for nothing), the invariant of the struct is assumed as for any value of it, and the function must end (a `~` drop is refused). The validator checks the `drop` function like any other impl function. It does not need to see the implicit calls: the drop reads a value and returns an `Int`, so it cannot change any value of the program, and what was proved about values stays true after it runs. (The roadmap asks for the validator to see the call; the immutability of values makes that unnecessary, and the contract above makes it safe.)
+**The contract is empty on purpose.** A drop is called where the program says nothing, so it may not ask for anything: no input contract (an impl may ask for less than a trait, and the trait asks for nothing), the invariant of the struct is assumed as for any value of it, and the function must end (a `~` drop is refused). The validator checks the `drop` function like any other impl function. It does not need to see the implicit calls: the drop reads a value and returns an `I64`, so it cannot change any value of the program, and what was proved about values stays true after it runs. (The roadmap asks for the validator to see the call; the immutability of values makes that unnecessary, and the contract above makes it safe.)
 
 **When it runs.**
 
@@ -74,7 +74,7 @@ impl Drop for Logged {
 4. Never on a trap. `fail` exits the process; nothing unwinds. A program that wants a file closed on every path uses a linear type (Part 2), which cannot reach the end without closing it.
 5. A value that `main` returns is dropped after it is printed.
 
-An explicit early drop is a function, not a feature: `fn discard<T>(x: T) -> Int { return 0; }` takes the value, and the parameter is dropped at its return.
+An explicit early drop is a function, not a feature: `fn discard<T>(x: T) -> I64 { return 0; }` takes the value, and the parameter is dropped at its return.
 
 **Moved-from values: move tracking with drop flags (built).** A `File { fd: 0 }` cleared to zeros is a valid file, so cleared words cannot mean "moved out". The design weighed a hidden word in each value with a `Drop` against drop flags as `Bool` locals in the MIR, as Rust has; the flags are what is built, with no layout change and no clearing:
 
@@ -86,7 +86,7 @@ So every drop the pass emits runs on a whole value. Native code clears nothing t
 
 **A value with a drop is not taken apart, except whole.** A `match` that binds an owning field of it would move the field out and leave the rest, which its drop would then be given. Following Rust (E0509), `MirMoves` refuses to move a field that is not Copy out of a value whose type has a drop, at any depth of the place (`o.w.v` when `w` has a drop, `t.0.xs`, a field of a match binding, a field read through a Box): `cannot move v.xs out of a value of V, whose drop is given the whole value`. The way out is to take that value apart (`V { ... } = v;`, also of `Box::unbox(b)`), level by level; a field that is a permission has a message of its own. The ownership pass takes a field of such a value only in the reads that take it apart (`takesField`); a field it reads otherwise is a `Peek`, looked at in place also through a part taken out of another value, or else a `CopyOf`. So a value with a drop is always dropped whole.
 
-**A look at a value with a drop is made in place, never copied (decision 6).** A local given a part that is not Copy (`h = g.h`) looks at it: `MirMoves` takes every such assignment as a look, whether or not the ownership pass later takes the part out, because whether it can be taken depends on what the program does with `g` afterwards. When a copy of that part would copy a value with a drop bitwise (it holds, through fields, variants and the elements of a list, a Box, an array or an address, at any depth, a struct or an enum with an `impl Drop` and no `Clone` of its own), the ownership pass always peeks it, for its whole live range, across blocks and loops; a part whose type has a `Clone` is copied by that `Clone`, as before. A type with type arguments has a `Clone` of its own only for an instance none of whose type arguments is such a value: `impl<T: Clone> Clone for V<T>` gives `V<Int>` one and not `V<H>`, whose `T` has none. A view taken through a reference (`r = &o; v = (*r).x;`, or `v = *r` for the result of a call `from` an argument) is a view of what the reference is to, for as long as the view is used, whether or not the reference still is. `MirMoves` makes the peek safe: while such a view is live, what it looks at may be read and lent for reading, but not given another value (`g is given another value here while h still looks at g.h, which holds a value with a drop and cannot be copied`), moved (`o.g is moved here while h still looks at o.g.h`, as `o = O { n: 2, ..o }` does), lent for updating, or changed through a reference; and the view is the only value its local is given, a parameter included (`h looks at g.h, which holds a value with a drop, and is given a value elsewhere too`). A part of a value whose rest is still looked at is not moved out either; taking the value apart is the way to split it. So a program that takes a part, changes the owner and then uses the part is refused even where master took the part out and ran it: `x = p.a; p = P { a: H::new(), b: H::new() }; return eat(x) + p.b.sz();` and `a = t.0; t = (H::new(), 2); return eat(a) + t.1;` (`p is given another value here while x still looks at p.a, which holds a value with a drop and cannot be copied: use x before that, or take the value apart`). Using `x` before `p` changes (`n = eat(x); p = ...;`), or taking `p` apart (`P { a: x, b: b } = p;`), is accepted.
+**A look at a value with a drop is made in place, never copied (decision 6).** A local given a part that is not Copy (`h = g.h`) looks at it: `MirMoves` takes every such assignment as a look, whether or not the ownership pass later takes the part out, because whether it can be taken depends on what the program does with `g` afterwards. When a copy of that part would copy a value with a drop bitwise (it holds, through fields, variants and the elements of a list, a Box, an array or an address, at any depth, a struct or an enum with an `impl Drop` and no `Clone` of its own), the ownership pass always peeks it, for its whole live range, across blocks and loops; a part whose type has a `Clone` is copied by that `Clone`, as before. A type with type arguments has a `Clone` of its own only for an instance none of whose type arguments is such a value: `impl<T: Clone> Clone for V<T>` gives `V<I64>` one and not `V<H>`, whose `T` has none. A view taken through a reference (`r = &o; v = (*r).x;`, or `v = *r` for the result of a call `from` an argument) is a view of what the reference is to, for as long as the view is used, whether or not the reference still is. `MirMoves` makes the peek safe: while such a view is live, what it looks at may be read and lent for reading, but not given another value (`g is given another value here while h still looks at g.h, which holds a value with a drop and cannot be copied`), moved (`o.g is moved here while h still looks at o.g.h`, as `o = O { n: 2, ..o }` does), lent for updating, or changed through a reference; and the view is the only value its local is given, a parameter included (`h looks at g.h, which holds a value with a drop, and is given a value elsewhere too`). A part of a value whose rest is still looked at is not moved out either; taking the value apart is the way to split it. So a program that takes a part, changes the owner and then uses the part is refused even where master took the part out and ran it: `x = p.a; p = P { a: H::new(), b: H::new() }; return eat(x) + p.b.sz();` and `a = t.0; t = (H::new(), 2); return eat(a) + t.1;` (`p is given another value here while x still looks at p.a, which holds a value with a drop and cannot be copied: use x before that, or take the value apart`). Using `x` before `p` changes (`n = eat(x); p = ...;`), or taking `p` apart (`P { a: x, b: b } = p;`), is accepted.
 
 The ownership pass applies the same rule again at the types native code is made of, and refuses a program it would otherwise make unsafe: a peeked view of such a part whose owner changes while the view is live (`in f[...], block 4: w is given another value while v still looks at a part of it that holds a value with a drop and cannot be copied`), and any copy of such a value (`... would be a copy of a value with a drop that has no Clone of its own`). The two read one rule (`MirMoves.holdsDrop`, `holdsOwnDrop` in `lib/mir/ownership/common.tersus`). `MirMoves` takes a type parameter not to hold such a value, since taking it to would refuse a variadic function that reads the elements of its pack into one name, so the copy of a generic function for such a type is refused by the pass alone. A disagreement between the two is a refusal, never a value freed twice.
 
@@ -120,8 +120,8 @@ A linear value must be consumed on every path, and a value that cannot be copied
 ### Syntax
 
 ```tersus
-linear struct File { fd: Int, open: Bool };
-linear enum Opened { Ok { file: File }, Failed { code: Int } };
+linear struct File { fd: I64, open: Bool };
+linear enum Opened { Ok { file: File }, Failed { code: I64 } };
 ```
 
 `linear` is a reserved word before `struct` or `enum`. Nothing else in the language changes: there are no new operators and no annotations on `let`, since the kind belongs to the type.
@@ -159,7 +159,7 @@ Errors name the function, the line and column of the statement, and the variable
 A linear struct with only plain fields has no function that ends it, so the language has to give one: **taking it apart is consuming it.** A struct can already be matched as the only variant of its type:
 
 ```tersus
-fn close(f: File) -> Int [{ affirm f.open; }] [{ }] {
+fn close(f: File) -> I64 [{ affirm f.open; }] [{ }] {
     match f { File { fd: fd } => { return closeFd(fd); } };
 };
 ```
@@ -171,9 +171,9 @@ A linear field in the pattern is moved into the arm and must itself be consumed.
 The renaming that functions already give (`f2 = write(f, b)`) is what makes linear values useful to a program that proves things. The type holds the state, the contract states the protocol, and the linear check says the old state cannot be used again:
 
 ```tersus
-linear struct Conn { fd: Int, open: Bool };
+linear struct Conn { fd: I64, open: Bool };
 
-fn send(c: Conn, b: Byte) -> Conn [{ affirm c.open; }] [{ affirm return.open; }] { ... };
+fn send(c: Conn, b: U8) -> Conn [{ affirm c.open; }] [{ affirm return.open; }] { ... };
 fn shut(c: Conn) -> Conn [{ affirm c.open; }] [{ affirm !return.open; }] { ... };
 ```
 
@@ -222,5 +222,5 @@ These shapes are refused, or were wrong on master and are refused now; none is m
 
 **Limitations of the two checks.** These come from checking the rule in two places, not from master; none lets a program free a value twice.
 
-- **Some refusals happen only when native code is made.** `MirMoves` checks a generic body before copies exist and takes a type parameter not to hold a value with a drop, so a function such as `fn f<T: Sz>(w: W<T>, w2: W<T>) -> Int { v = w.x; w = w2; return v.sz(); }` passes `check` and `eval`, and its copy for a type with a drop is refused by the ownership pass only at `build`, `run` or `llvm`. The same holds when `MirMoves`, which reads a type's `Clone` impl by its base name, takes an instance to have a `Clone` that the pass, which looks for the exact instance's clone, does not find.
+- **Some refusals happen only when native code is made.** `MirMoves` checks a generic body before copies exist and takes a type parameter not to hold a value with a drop, so a function such as `fn f<T: Sz>(w: W<T>, w2: W<T>) -> I64 { v = w.x; w = w2; return v.sz(); }` passes `check` and `eval`, and its copy for a type with a drop is refused by the ownership pass only at `build`, `run` or `llvm`. The same holds when `MirMoves`, which reads a type's `Clone` impl by its base name, takes an instance to have a `Clone` that the pass, which looks for the exact instance's clone, does not find.
 - **Those late refusals name MIR, not source.** The ownership pass runs after positions are stripped, so its messages give the function copy and the block (`in f[H], block 4: w is given another value while v still looks at …`), not a line.

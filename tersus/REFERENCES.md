@@ -132,11 +132,11 @@ new way to bypass `get`'s safety checks or encapsulated invariants.
 ### Parameters, locals and updates
 
 ```tersus
-fn count(xs: &List<Int>) -> Int {
+fn count(xs: &List<I64>) -> I64 {
     return size(*xs);
 };
 
-fn increment(n: &mut Int) -> Int
+fn increment(n: &mut I64) -> I64
     writes(n)
     [{ affirm *n < 9223372036854775807; }]
     [{ affirm *n = old(*n) + 1; affirm return = *n; }]
@@ -146,8 +146,8 @@ fn increment(n: &mut Int) -> Int
 };
 
 n = 4;
-r: &Int = &n;
-a = *r;                         // Int is Copy; a is an independent value
+r: &I64 = &n;
+a = *r;                         // I64 is Copy; a is an independent value
 increment(&mut n);             // allowed: r has no later use
 // affirm *r = 5;                // adding this would make the call conflict
 ```
@@ -214,8 +214,8 @@ fn first<T>(xs: &List<T>) -> &T from xs
     return &(*xs)[0];
 };
 
-fn choose(flag: Bool, a: &Int, b: &Int)
-    -> &Int from (a, b)
+fn choose(flag: Bool, a: &I64, b: &I64)
+    -> &I64 from (a, b)
 {
     if flag { return a; } else { return b; };
 };
@@ -247,7 +247,7 @@ source for a result containing references. With multiple reference parameters,
 require `from` explicitly, even if the body happens to select only one. With no
 reference input, borrowing a local cannot produce an escaping reference.
 Function types carry the same relationships, using named parameters, for example
-`fn(xs: &List<Int>) -> &Int from xs`. Implementations of a trait function
+`fn(xs: &List<I64>) -> &I64 from xs`. Implementations of a trait function
 must satisfy its declared origin and footprint bounds.
 
 This avoids lifetime variables for these cases, but is intentionally conservative.
@@ -411,7 +411,7 @@ of the last use decides, not which branch was taken.
 An update at a loop head:
 
 ```tersus
-fn inc(n: &mut Int) -> Int [{ }] [{ affirm *n = old(*n) + 1; }] { *n = *n + 1; return *n; };
+fn inc(n: &mut I64) -> I64 [{ }] [{ affirm *n = old(*n) + 1; }] { *n = *n + 1; return *n; };
 x = 0;
 while x < 3 [{ affirm x >= 0; affirm x <= 3; }] shrinks 3 - x {
     y = inc(&mut x);
@@ -721,11 +721,11 @@ Shared references and borrowed view structs support a 2-state compile-time lifet
   - **Variance:** `&'static T` and structurally covariant read-only view structs (whose fields use `'a` only in covariant shared-reference / covariant-view positions) may shorten to scoped `'_` at top-level value positions. `&mut T`, containers (`List`, `Box`, `BoxSlice`, `HashMap`, `HashSet`), function types (`fn(&'a T) -> ...`), and any struct with invariant/contravariant uses of `'a` remain strictly invariant.
   - **Interior mutability:** `&'static T` is refused for types with interior mutability (`Atomic*` and structs transitively containing them).
   - **Escape and `from`:** Returning `&'static T` or a `'static`-only view needs no `from` clause and may escape across `Thread::spawn`; scoped by-value reference-holding parameters may be named in `from` clauses (`fn sub(self: &Self, ...) -> Slice<'a, T> from self`).
-- **Migration from the old `Str` layout:** `Str<'a>` replaces the old 24-byte `struct Str { pub base: &String, pub start: Int, pub end: Int }` with `struct Str<'a> { pub bytes: Slice<'a, Byte> }`. Use `size()`, `isEmpty()`, `get(i)`, `sub(from, to)`, and `toString()` instead of `base`/`start`/`end`.
+- **Migration from the old `Str` layout:** `Str<'a>` replaces the old 24-byte `struct Str { pub base: &String, pub start: I64, pub end: I64 }` with `struct Str<'a> { pub bytes: Slice<'a, U8> }`. Use `size()`, `isEmpty()`, `get(i)`, `sub(from, to)`, and `toString()` instead of `base`/`start`/`end`.
 
 ---
 
 ## Associated Types, GATs, and `NoRef` (`ASSOC_TYPES_CONSTS.md`)
 
-- **Recursive `NoRef` on associated types and GATs:** Associated type definitions (`type Item = ...;`) and Generic Associated Types (`type Wrap<T> = ...;`, `type Buf<n> = ...;`, `type Slab<a: Alloc> = ...;`) enforce deep `NoRef` — top-level and nested borrowed types (`&T`, `&mut T`, `(&T, Int)`, structs holding references) are rejected in associated-type defaults and impl definitions until named lifetime parameters and lending GATs (`ASSOC_TYPES_CONSTS.md` Phases 10–11) land.
-- **Borrowed returns from associated-type traits:** Trait methods themselves may return borrowed references to associated types using `from` provenance: `Deref::deref(self: &Self) -> &Self::Target from self`, `DerefMut::derefMut(self: &mut Self) -> &mut Self::Target from self`, and `Sequence::getRef(self: &Self, i: Int) -> &Self::Elem from self` (with postcondition `*return === Sequence::atSpec(self, i)` against `ghost fn atSpec`, keeping non-`Clone` containers borrowable in place).
+- **Recursive `NoRef` on associated types and GATs:** Associated type definitions (`type Item = ...;`) and Generic Associated Types (`type Wrap<T> = ...;`, `type Buf<n> = ...;`, `type Slab<a: Alloc> = ...;`) enforce deep `NoRef` — top-level and nested borrowed types (`&T`, `&mut T`, `(&T, I64)`, structs holding references) are rejected in associated-type defaults and impl definitions until named lifetime parameters and lending GATs (`ASSOC_TYPES_CONSTS.md` Phases 10–11) land.
+- **Borrowed returns from associated-type traits:** Trait methods themselves may return borrowed references to associated types using `from` provenance: `Deref::deref(self: &Self) -> &Self::Target from self`, `DerefMut::derefMut(self: &mut Self) -> &mut Self::Target from self`, and `Sequence::getRef(self: &Self, i: I64) -> &Self::Elem from self` (with postcondition `*return === Sequence::atSpec(self, i)` against `ghost fn atSpec`, keeping non-`Clone` containers borrowable in place).

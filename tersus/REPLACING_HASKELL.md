@@ -276,7 +276,7 @@ ordinary host route; a false imported contract must produce no executable.
 `dev/frontend-spike/` holds the feasibility spike for this item. It is not
 part of the compiler and is replaced by the real elaborator package when that
 lands. `elaborate/` is an elaborator written in Tersus (1,152 lines in five
-files, 73 functions) for a slice of the language: Int, Bool, functions,
+files, 73 functions) for a slice of the language: I64, Bool, functions,
 structs without parameters, `if`, `while`, blocks, calls, contracts and
 `forall`, with single-file semantics (a struct is declared before its use;
 package modules predeclare theirs, which the slice does not model). It reads
@@ -325,7 +325,7 @@ validates it, and compares it with the Haskell elaborator. Measured on master
 - **Proof cost.** The production validator proves the spike with no
   `assume`, axiom or fuel-bounded recursion: 30 s with no verdicts in the
   cache (`validate --cold`), for 198 functions including the library code the
-  spike instantiates (`HashMap<String, Int>`, `HashMap<Int, Int>`, lists of
+  spike instantiates (`HashMap<String, I64>`, `HashMap<I64, I64>`, lists of
   structs). The validator checks one function at a time. 35 of the 73
   functions are declared `~`, like the AST writer and the ownership passes:
   they walk the tree recursively. For comparison, on the same host
@@ -422,7 +422,7 @@ of it), the example package, the compiler libraries and four small packages
 that try the edges of predeclaration and interfaces: every request agreed,
 interfaces included, and `frontend-diff compare` covered the compiler's own
 packages. `testElaborateMutant`, run only when named, checks that a mutant whose
-unification lets Int and Bool stand for each other is caught. The
+unification lets I64 and Bool stand for each other is caught. The
 differential runs the elaborator with the largest stack the system allows,
 as the validator is run: it recurses over the nesting of expressions.
 
