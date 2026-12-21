@@ -24,10 +24,10 @@ Whitespace can be spaces, tabs, or newlines. Identifiers start with a Unicode le
 
 ## Reserved Keywords
 
-The lexer reserves the following 37 keywords, which cannot be used as variable, parameter, field, function, or type names:
+The lexer reserves the following keywords, which cannot be used as variable, parameter, field, function, or type names:
 
 ```
-fn  let  if  else  match  while  for  in  return
+fn  let  if  else  match  while  for  in  return  break  continue
 struct  enum  trait  impl  import  as  is  true  false  Self
 move  mut  ghost  linear  extern  builtin  axiom  proof
 affirm  assume  rewrite  define  forall  invariant  shrinks
@@ -1336,7 +1336,12 @@ while i < 3 shrinks 3 - i {
 return n;
 ```
 
-The condition must evaluate to a boolean (it can be made with `&&`, `||` and `!`; see Connectives), the body is a block with the same scoping as an `if` branch, and the statement ends with `;`. A loop has to say why it ends, here with `shrinks 3 - i`, see Termination below; evaluation ignores that, and a loop whose condition never becomes false runs forever. A `return` inside the body ends the function or program, and stops the loop.
+The condition must evaluate to a boolean (it can be made with `&&`, `||` and `!`; see Connectives), the body is a block with the same scoping as an `if` branch, and the statement ends with `;`. A loop has to say why it ends, here with `shrinks 3 - i`, see Termination below; evaluation ignores that, and a loop whose condition never becomes false runs forever. A `return` inside the body ends the function or program. `break;` exits the
+innermost loop and runs the code after it. `continue;` skips the rest of the
+innermost loop's body and tests the `while` condition again. Both statements
+must be inside a loop body in the same function or closure. Neither can jump
+out of a block used as a value, a `while` guard, or an open `local(...)` invariant block.
+A loop inside a block used as a value can still use `break` and `continue` in its own body.
 
 #### Loop invariants
 
@@ -1351,12 +1356,16 @@ while i < 3 [{ affirm i <= 3; }] shrinks 3 - i {
 
 The invariant is optional; without one the loop still validates but proves nothing about the variables it changes. Validation works like this:
 
-1. The invariant must hold before the first iteration.
-2. Every outer variable the body assigns is treated as an unknown value from then on. Facts about its earlier values are not carried over, but facts about variables the body does not assign are.
-3. Assuming the invariant and the loop condition, the body must establish the invariant again at its end. The invariant's `rewrite` statements run when it is being checked, and are skipped when it is assumed, exactly as for function contracts.
-4. After the loop the invariant holds and the condition does not. An invariant `i <= 3` on `while i < 3` therefore gives `i >= 3` afterwards.
+1. The invariant must hold before the first evaluation of the condition.
+2. At the loop header, variables that the body or the condition can change are treated as unknown. The validator assumes the invariant there; facts about unchanged variables are carried over.
+3. The validator follows the effects of evaluating the condition into the body. Every path back to the header, including `continue`, must re-establish the invariant and shrink the variant. The invariant's `rewrite` statements run when it is being checked, and are skipped when it is assumed, exactly as for function contracts.
+4. The guard-false exit uses the facts after evaluating the condition. A
+   `break` is a separate exit: it uses the facts at the `break` and need not
+   establish the invariant or shrink the variant. After the loop, only facts
+   that follow on every reachable exit are available. For example, `while i < 3`
+   gives `i >= 3` on normal exit, but not if the body can `break` with `i < 3`.
 
-The invariant is about what is true if the loop ends; that it ends is shown by the termination clause that follows it, see Termination below. The validator reasons about integer comparisons itself (see Arithmetic below), so a counting loop needs no helper rules:
+The invariant describes the state at the header; the termination clause that follows it shows that the loop ends. The validator reasons about integer comparisons itself (see Arithmetic below), so a counting loop needs no helper rules:
 
 ```tersus
 i = 0;
@@ -1436,9 +1445,9 @@ fn firstOver(n: Int) -> Int [{ }] [{ affirm return <= 3; }] {
 ```
 
 - The invariant must hold on entry, as before.
-- Every way of reaching the end of the body without returning must re-establish the invariant. A `return` does not excuse the paths that keep looping, so removing the `rewrite stepWithinBound i;` above is rejected with `Loop invariant is not preserved`.
+- Both falling through the body and `continue` must re-establish the invariant. Neither `return` nor `break` excuses paths that keep looping.
 - A path that returns assumes the invariant, the loop condition and whatever its own `if` conditions say. It checks the output contract on its own path, so the contract holds only if every returning path entails it. Above, `return <= 3` holds for the `return i` in the body (from the invariant) and for the one after the loop.
-- The statements after the loop are validated once, from the state where the invariant holds and the condition is false. Facts that only a returning path knew, such as an `if` condition inside the body, are not known there.
+- The code after the loop is validated from the joined state of the guard-false exit and all reachable `break`s. Returning paths do not contribute to that state.
 - As for an `if`, a function where some path (including leaving the loop) does not return has no return value and is rejected with `Return value not found`.
 - The variant of a loop with a `shrinks` clause must also be smaller on every path that keeps looping.
 
@@ -1456,7 +1465,7 @@ fn total(a: List<Int>) -> Int {
 };
 ```
 
-It is a `while` loop and is validated as one: `lo` and `hi` are evaluated once, before the loop, and kept; `i` is set to `lo`; the loop runs while `i < hi` and adds `1` to `i` after the body; its invariant has `i >= lo` and `i <= hi`; and it shrinks `hi - i`, so no invariant or termination clause is needed. Inside the body `i < hi` holds, so `get(a, i)` above is in range, and after the loop `i = hi` (the variable stays in scope, and has the value `hi`). Written out, with names the program cannot use for `lo` and `hi`:
+It is a `while` loop and is validated as one: `lo` and `hi` are evaluated once, before the loop, and kept; `i` is set to `lo`; the loop runs while `i < hi` and adds `1` to `i` after the body; its invariant has `i >= lo` and `i <= hi`; and it shrinks `hi - i`, so no invariant or termination clause is needed. Inside the body `i < hi` holds, so `get(a, i)` above is in range, and on normal exit `i = hi` (the variable stays in scope). Written out, with names the program cannot use for `lo` and `hi`:
 
 ```tersus
 lo = 0; hi = size(a); i = lo;
@@ -1466,7 +1475,7 @@ while i < hi [{ affirm i >= lo; }] shrinks hi - i {
 };
 ```
 
-An invariant of the program's own goes between the range and the body, `for i in 0..n [{ affirm ... }] { ... }`, and is added to those; the loop also gets the inferred invariants above. A `return` in the body leaves the function. A body that assigns `i` or takes `&mut i`, including inside an expression, branch or nested loop, is refused when the program is read (`The body of a for loop cannot assign its loop variable i`). A body may use `let i` to introduce a local shadow; its initializer still sees the previous binding, and assignments or borrows of that shadow do not change the compiler's counter. The generated step runs outside the user body's local scope, so the outer `i` is always the counter the loop advances; `lo` and `hi` must be integers. A range with `hi < lo` runs the body no times when the program runs, but the validator wants `lo <= hi` to be known, as the bounds of `i` are an invariant that has to hold on entry and that is what gives `i = hi` afterwards: `for i in 0..n` needs `affirm n >= 0` in the contract (`size(l)` is known to be at least 0), and is refused otherwise with `Loop invariant does not hold on entry`. `for` is a reserved word; `form` is still an ordinary name. See `examples/for_loops.tersus`.
+An invariant of the program's own goes between the range and the body, `for i in 0..n [{ affirm ... }] { ... }`, and is added to those; the loop also gets the inferred invariants above. A `return` in the body leaves the function. `continue;` advances the index before the next test; `break;` exits without advancing it, so `i` keeps its value at the `break`. The same rules apply to loops over sequence elements and variadic packs. A body that assigns `i` or takes `&mut i`, including inside an expression, branch or nested loop, is refused when the program is read (`The body of a for loop cannot assign its loop variable i`). A body may use `let i` to introduce a local shadow; its initializer still sees the previous binding, and assignments or borrows of that shadow do not change the compiler's counter. The generated step runs outside the user body's local scope, so the outer `i` is always the counter the loop advances; `lo` and `hi` must be integers. A range with `hi < lo` runs the body no times when the program runs, but the validator wants `lo <= hi` to be known, as the bounds of `i` are an invariant that has to hold on entry and that is what gives `i = hi` on normal exit: `for i in 0..n` needs `affirm n >= 0` in the contract (`size(l)` is known to be at least 0), and is refused otherwise with `Loop invariant does not hold on entry`. `for` is a reserved word; `form` is still an ordinary name. See `examples/for_loops.tersus`.
 
 #### Through the elements of a list
 

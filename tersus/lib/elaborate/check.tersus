@@ -14,11 +14,11 @@ import elaborate::checkghost { checkGhostStmts, isGhostTy };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, ctorInfoRef, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
 import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitBuiltinCall, emitCall, emitVar };
-import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, checkRichMatchStatement, isFlatMatchArms, isFlatPatternNode };
+import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, checkRichMatchStatement, isFlatMatchArms, isFlatPatternNode, stmtsStructurallyExit, stmtStructurallyExits };
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings, patFields, patternLineCol };
 import elaborate::refs { CallView, assignPlaceForm, callViewOf, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
+import elaborate::state { StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
 import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, templateOf, wherePredsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     nr = nodeRef(&st.nodes, s);
@@ -44,11 +44,26 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
     };
     out = [];
     types = [];
+    let dead: Option<Refs> = Option::None;
+    let savedJumps: List<LoopJumpRefs> = [];
     for s in stmts {
         st = checkItem(st, top, s);
         if st.status != 0 { return st; };
         for o in &st.outs { out.push(o); };
         for t in &st.te.types { types.push(t); };
+        if dead is Option::None && size(st.loopJumps) > 0 {
+            for o in &st.outs {
+                if dead is Option::None && stmtStructurallyExits(&st.nodes, o, true) {
+                    dead = Option::Some { value: refsOf(&st) };
+                    savedJumps = clone(st.loopJumps);
+                };
+            };
+        };
+    };
+    if dead is Option::Some {
+        // Dead statements are still type-checked, but cannot change a loop edge's provenance.
+        st = resetBranchReferences(st, (dead as Option::Some).value);
+        st.loopJumps = savedJumps;
     };
     if top && (st.ghostTypes.size() > 0 || st.ghostFns.size() > 0) {
         gInit = HashSet::new();
@@ -463,6 +478,16 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::Return { e: e } => {
             if st.inLocalOpen { return typeError(st, String::fromStr("return is not allowed inside a local(...) invariant block")); };
             return checkStatementReturn(st, s, e);
+        },
+        AstStatement::Break => { return checkLoopJump(st, s, false); },
+        AstStatement::Continue => { return checkLoopJump(st, s, true); },
+        AstStatement::LoopStep { s: inner } => {
+            st = checkStatement(st, false, inner);
+            if st.status != 0 { return st; };
+            step = st.te.node;
+            d = emitIn(&mut st, AstNode::Statement { value: AstStatement::LoopStep { s: step } });
+            st.te.node = st.nid;
+            return st;
         },
         AstStatement::ValidationStatement { v: v } => {
             return checkStatementValidationStatement(st, v);
@@ -1810,17 +1835,69 @@ fn checkStatementIf(st: St, e: Int, a: Int, b: Int) -> St ~ {
     st.typeOutlives = savedIfTyOut;
     if st.status != 0 { return st; };
     elsePart = takeTE(&mut st);
-    st = joinBranchReferences(st, &leftReferences);
+    if size(st.loopJumps) > 0 {
+        thenExits = stmtsStructurallyExit(&st.nodes, thenPart.node, true);
+        elseExits = stmtsStructurallyExit(&st.nodes, elsePart.node, true);
+        if thenExits && elseExits {
+            st = resetBranchReferences(st, &beforeBranches);
+        } else if elseExits {
+            st = resetBranchReferences(st, &leftReferences);
+        } else if !thenExits {
+            st = joinBranchReferences(st, &leftReferences);
+        };
+    } else {
+        st = joinBranchReferences(st, &leftReferences);
+    };
     dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::If { e: cond.node, a: thenPart.node, b: elsePart.node } });
     types = clone(cond.types);
     for t in &thenPart.types { types.push(t); };
     for t in &elsePart.types { types.push(t); };
     p9v22 = TE { node: st.nid, types: types }; st.te = p9v22; return st;
 };
+fn checkLoopJump(st: St, s: Int, goesNext: Bool) -> St ~ {
+    keyword = if goesNext { "continue" } else { "break" };
+    if st.inLocalOpen {
+        return typeError(st, String::fromStr(keyword).concatStr(" is not allowed inside a local(...) invariant block"));
+    };
+    saved = mem::replace(&mut st.loopJumps, []);
+    if size(saved) <= 0 {
+        return typeError(st, String::fromStr(keyword).concatStr(" is only allowed inside a loop body and cannot jump out of a value block"));
+    };
+    jumps = clone(get(saved, 0));
+    here = refsOf(&st);
+    if goesNext { jumps.continues.push(here); } else { jumps.breaks.push(here); };
+    next = [jumps]; st.loopJumps = next;
+    st.nid = s;
+    out = TE { node: s, types: [] }; st.te = out;
+    return st;
+};
+fn checkLoopBody(st: St, body: &List<Int>, entry: &Refs, atExit: Bool) -> St ~ {
+    frame = [LoopJumpRefs { breaks: [], continues: [] }];
+    outer = mem::replace(&mut st.loopJumps, frame);
+    st = checkStatements(st, false, body);
+    exits = st.status = 0 && stmtsStructurallyExit(&st.nodes, st.te.node, true);
+    jumps = mem::replace(&mut st.loopJumps, outer);
+    if st.status != 0 { return st; };
+    if exits { st = resetBranchReferences(st, entry); };
+    if size(jumps) > 0 {
+        paths = &get(jumps, 0);
+        // A later assignment in the body must not overwrite provenance on an early edge.
+        for refs in &(*paths).continues { st = joinBranchReferences(st, refs); };
+        if atExit { for refs in &(*paths).breaks { st = joinBranchReferences(st, refs); }; };
+    };
+    return st;
+};
+// A loop's guard is part of its header, not a body with a jump target.
+fn inferWhileGuard(st: St, e: Int) -> St ~ {
+    outer = mem::replace(&mut st.loopJumps, []);
+    st = inferExpr(st, e);
+    st.loopJumps = outer;
+    return st;
+};
 fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     st = prepareLoopReferences(st, e, xs);
     if st.status != 0 { return st; };
-    st = inferExpr(st, e);
+    st = inferWhileGuard(st, e);
     if st.status != 0 { return st; };
     cond = takeTE(&mut st);
     st = simpleTy(st, TyKind::Bool);
@@ -1839,7 +1916,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     beforeLoopBody = refsOf(&st);
     st = pushScope(st);
     loopStmts = listItems(&st.nodes, xs);
-    st = checkStatements(st, false, &loopStmts);
+    st = checkLoopBody(st, &loopStmts, &beforeLoopBody, true);
     st = popScope(st);
     st.lifetimeOutlives = savedWhLtOut;
     st.typeOutlives = savedWhTyOut;
@@ -2087,6 +2164,9 @@ fn stmtNodeHaveDecl(nodes: &List<AstNode>, s: Int) -> Bool ~ {
         AstStatement::With { target: wt, xs: wxs } => {
             return stmtListHaveDecl(nodes, wxs);
         },
+        AstStatement::Break => { return false; },
+        AstStatement::Continue => { return false; },
+        AstStatement::LoopStep { s: step } => { return stmtNodeHaveDecl(nodes, step); },
         AstStatement::Dissolve { n: dn } => { return false; },
         AstStatement::Mark { line: ml, col: mc } => { return false; },
         AstStatement::StructDef { n: d1, ps: d2, fs: d3, vs: d4 } => { return true; },
@@ -2367,10 +2447,10 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             working.defState.localInvObsOwner = savedDsLocalInvObsOwner;
             working.defState.localInvMethodRole = savedDsLocalInvMethodRole;
         };
-        working = inferExpr(working, cond);
+        if cond >= 0 { working = inferWhileGuard(working, cond); };
         if working.status = 0 {
             working = pushScope(working);
-            working = checkStatements(working, false, &body);
+            working = checkLoopBody(working, &body, &known, false);
         };
         bailToClone = lendDecls && working.status = 0 - 2;
         if working.status != 0 && !bailToClone { return working; };
@@ -3054,7 +3134,9 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
             };
         };
     };
+    outerLoop = mem::replace(&mut st.loopJumps, []);
     st = checkStatements(st, false, &bodyStmts);
+    st.loopJumps = outerLoop;
     if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
     st = drainPendingOutlives(st);
     if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
@@ -3980,12 +4062,16 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     readOnly = clone(st.readOnly);
     if st.packLent || !take { readOnly.push(clone(elementName)); };
     st.packIndexNames.push(clone(indexName)); st.packIndexTypes.push(elementTy); st.readOnly = readOnly;
+    st = prepareLoopReferences(st, -1, xs);
+    if st.status != 0 { return st; };
+    beforeBody = refsOf(&st);
     loopStmts = listItems(&st.nodes, xs);
-    st = checkStatements(st, false, &loopStmts);
+    st = checkLoopBody(st, &loopStmts, &beforeBody, true);
     st = popScope(st);
     st.lifetimeOutlives = savedPackLtOut;
     st.typeOutlives = savedPackTyOut;
     if st.status != 0 { return st; };
+    st = joinBranchReferences(st, &beforeBody);
     body = takeTE(&mut st);
     // (each iteration of the copy gives the element, and what the body reads of the pack at its index, a type of its own,
     // so none of those types outlives the iteration)

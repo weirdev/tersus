@@ -5,7 +5,7 @@ import elaborate::asyncfn { asyncFutureName, attrsHaveAsync };
 import elaborate::loweriface { stubFunction };
 import elaborate::records { codecLifetimeAt, codecRegionAt, codecSizeAt, codecTypeAt, decisionCases, decisionSteps, listItems, nameText, nativeFn, nodeIn, signatureOf };
 import elaborate::state { TyKind, intText };
-import elaborate::lowerstate { LangProviders, lwInterfaceArg, lwLifetimeArg, lwRegionArg, pushLwLifetimeTokens, pushLwRegionTokens, pushLwSizeTokens, pushTyText, PackLoopRec, paramType, simpleType, lwMalformed, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LoopRec, LowSt, BoundedRec, Stmt, TDecl, Term, argOf, claim, defaultTy, fromCodecTy, functionType, hasText, intAt, isMutRefTy, isRefTy, lfail, ltyRef, lwCat, lwCat3, lwKind, lwBaseNameStr, lwSort, namedType, newBuilder, quote, renderTy, lwSp, typeNameOf, unrefTy, wrapType, Sig };
+import elaborate::lowerstate { LangProviders, lwInterfaceArg, lwLifetimeArg, lwRegionArg, pushLwLifetimeTokens, pushLwRegionTokens, pushLwSizeTokens, pushTyText, PackLoopRec, paramType, simpleType, lwMalformed, swapBuilder, Binding, GenericRec, LBlock, LDecl, LFn, LoopRec, LoopTarget, LowSt, WithScope, BoundedRec, Stmt, TDecl, Term, argOf, claim, defaultTy, fromCodecTy, functionType, hasText, intAt, isMutRefTy, isRefTy, lfail, ltyRef, lwCat, lwCat3, lwKind, lwBaseNameStr, lwSort, namedType, newBuilder, quote, renderTy, lwSp, typeNameOf, unrefTy, wrapType, Sig };
 import elaborate::lowerbuild { binaryRv, copyOp, listRv, opText, packReadMark, tempLocal, validationReadsPack, bindName, bodyOf, constOp, definedFunction, emitAssign, emitStmt, emptyBlockPayload, enterScope, exprAt, exprRef, fnConst, ghostHere, ghostStmt, gotoTerm, leaveScope, localBinding, lookupBinding, namesOf, newBlock, newLocal, newLocalWithKind, openBlock, positionStmt, returnTerm, setDecl, setGlobal, stepsText, stmtAt, terminate, terminationPayload, uniqueName, unreachableTerm, useRv, validationsPayload, visibleEnv };
 import elaborate::lowerexpr { finishInto, lentNames, lowerCondition, lowerLast, lowerOperand, lwLastColons, materializeFunction };
 import elaborate::lowerplace { lowerDerefPlace };
@@ -43,6 +43,7 @@ fn skipStatement(ls: LowSt, src: &List<AstNode>, s: Int) -> LowSt ~ {
     if stmt is AstStatement::Assign { return skipExpr(ls, src, (stmt as AstStatement::Assign).e); };
     if stmt is AstStatement::Let { return skipExpr(ls, src, (stmt as AstStatement::Let).e); };
     if stmt is AstStatement::Return { return skipExpr(ls, src, (stmt as AstStatement::Return).e); };
+    if stmt is AstStatement::LoopStep { return skipStatement(ls, src, (stmt as AstStatement::LoopStep).s); };
     return skipCompound(ls, src, stmt);
 };
 fn skipCompound(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
@@ -430,6 +431,9 @@ fn lowerControl(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
         ls = lowerStatements(ls, src, listItems(src, (stmt as AstStatement::Block).xs));
         return leaveScope(ls);
     };
+    if stmt is AstStatement::Break || stmt is AstStatement::Continue {
+        return lowerLoopJump(ls, stmt is AstStatement::Continue);
+    };
     if stmt is AstStatement::With {
         w = stmt as AstStatement::With;
         tName = nameText(src, w.target);
@@ -453,9 +457,12 @@ fn lowerControl(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
             };
         };
         localMark = ls.bNextLocal;
+        ls.bWithScopes.push(WithScope { localMark: localMark, guard: guardLocal });
         ls = enterScope(ls);
         ls = lowerStatements(ls, src, listItems(src, w.xs));
         ls = leaveScope(ls);
+        if size(ls.bWithScopes) = 0 { return lfail(ls, String::fromStr("Missing allocator scope")); };
+        ls.bWithScopes.pop();
         return emitScopeEnd(ls, localMark, guardLocal);
     };
     if stmt is AstStatement::If {
@@ -501,16 +508,20 @@ fn lowerReturn(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
     return terminate(ls, returnTerm());
 };
 fn emitScopeEnd(ls: LowSt, localMark: Int, guardLocal: Int) -> LowSt ~ {
+    localEnd = ls.bNextLocal;
+    return emitScopeEndRange(ls, localMark, localEnd, guardLocal);
+};
+fn emitScopeEndRange(ls: LowSt, localMark: Int, localEnd: Int, guardLocal: Int) -> LowSt ~ {
     if !ls.bHasOpen { return ls; };
-    revCount = if ls.bNextLocal > localMark { ls.bNextLocal - localMark } else { 0 };
+    revCount = if localEnd > localMark { localEnd - localMark } else { 0 };
     if revCount > 0 || guardLocal >= 0 {
         seLine = String::fromStr("scopeend ");
         d0 = pushIntDigits(&mut seLine, guardLocal);
         d1 = seLine.pushByte(toByte(32));
         d2 = pushIntDigits(&mut seLine, revCount);
         d3 = seLine.pushByte(toByte(32));
-        idx = ls.bNextLocal - 1;
-        while idx >= localMark [{ affirm idx < ls.bNextLocal; }] shrinks idx - localMark + 1 {
+        idx = localEnd - 1;
+        while idx >= localMark [{ affirm idx < localEnd; }] shrinks idx - localMark + 1 {
             d4 = seLine.pushByte(toByte(32));
             d5 = pushIntDigits(&mut seLine, idx);
             idx = idx - 1;
@@ -518,6 +529,51 @@ fn emitScopeEnd(ls: LowSt, localMark: Int, guardLocal: Int) -> LowSt ~ {
         ls = emitStmt(ls, Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: String::new(), field: String::new(), text: seLine, readsPack: false, packLocal: 0 - 1 });
     };
     return ls;
+};
+fn enterLoop(ls: LowSt, header: Int, exit: Int, hasStep: Bool) -> LowSt ~ {
+    next = if hasStep { -1 } else { header };
+    mark = ls.bNextLocal;
+    depth = size(ls.bWithScopes);
+    ls.bLoopTargets.push(LoopTarget { exit: exit, next: next, localMark: mark, withDepth: depth });
+    return ls;
+};
+fn lowerLoopJump(ls: LowSt, goesNext: Bool) -> LowSt ~ {
+    if size(ls.bLoopTargets) = 0 { return lfail(ls, String::fromStr("Loop control reached lowering outside a loop")); };
+    at = size(ls.bLoopTargets) - 1;
+    loop = get(ls.bLoopTargets, at);
+    target = loop.exit;
+    if goesNext {
+        if loop.next < 0 {
+            // Only split out an increment block when a continue needs to reach it.
+            loop.next = ls.bNextBlock;
+            ls.bLoopTargets.set(at, loop);
+            ls = newBlock(ls);
+        };
+        target = loop.next;
+    };
+    // Unwind inner allocator scopes in order, without releasing any enclosing the loop.
+    scopes = clone(ls.bWithScopes);
+    count = size(scopes);
+    end = ls.bNextLocal;
+    for offset in 0..count {
+        i = count - 1 - offset;
+        if i >= loop.withDepth && i >= 0 && i < size(scopes) {
+            w = get(scopes, i);
+            ls = emitScopeEndRange(ls, w.localMark, end, w.guard);
+            end = if w.guard >= 0 { w.guard } else { w.localMark };
+        };
+    };
+    ls = emitScopeEndRange(ls, loop.localMark, end, -1);
+    return terminate(ls, gotoTerm(target));
+};
+fn openLoopStep(ls: LowSt) -> LowSt ~ {
+    n = size(ls.bLoopTargets);
+    if n = 0 { return lfail(ls, String::fromStr("Missing loop target")); };
+    next = get(ls.bLoopTargets, n - 1).next;
+    ls.bLoopTargets.pop();
+    if next < 0 { return ls; };
+    if ls.bHasOpen { ls = terminate(ls, gotoTerm(next)); };
+    return openBlock(ls, next);
 };
 fn lowerIf(ls: LowSt, src: &List<AstNode>, cond: Int, yes: List<Int>, no: List<Int>) -> LowSt ~ {
     ls = newBlock(ls);
@@ -717,8 +773,21 @@ fn lowerWhile(ls: LowSt, src: &List<AstNode>, cond: Int, vs: Int, t: Int, body: 
     ls.bLoops.push(LoopRec { header: header, body: bodyB, inv: inv, term: term, env: env });
     ls = lowerCondition(ls, src, cond, bodyB, exit);
     ls = openBlock(ls, bodyB);
+    step = -1;
+    if size(body) > 0 {
+        last = stmtAt(src, get(body, size(body) - 1));
+        if last is AstStatement::LoopStep { step = (last as AstStatement::LoopStep).s; body.pop(); };
+    };
+    ls = enterLoop(ls, header, exit, step >= 0);
     ls = enterScope(ls);
     ls = lowerStatements(ls, src, &body);
+    if step >= 0 {
+        ls = openLoopStep(ls);
+        if ls.bHasOpen { ls = lowerStatement(ls, src, step); } else { ls = skipStatement(ls, src, step); };
+    } else {
+        if size(ls.bLoopTargets) = 0 { return lfail(ls, String::fromStr("Missing loop target")); };
+        ls.bLoopTargets.pop();
+    };
     ls = leaveScope(ls);
     if ls.bHasOpen { ls = terminate(ls, gotoTerm(header)); };
     return openBlock(ls, exit);
@@ -806,7 +875,9 @@ fn lowerPackLoop(ls: LowSt, src: &List<AstNode>, indexName: String, elementName:
             ls = emitAssign(ls, elementLocal, &elementRv);
         };
     };
+    ls = enterLoop(ls, header, exit, true);
     ls = lowerStatements(ls, src, &body);
+    ls = openLoopStep(ls);
     if ls.bHasOpen {
         one = constOp(String::fromStr("int 1"));
         stepRv = binaryRv("add", &indexOp, &one);
