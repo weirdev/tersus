@@ -1,7 +1,8 @@
-import data::ast::ast { AstArgs, AstAssocConstraint, AstAssocConstraints, AstBound, AstBounds, AstField, AstFields, AstNode, AstSignature, AstStatement, AstTypes, AstValidations, AstVariant, AstVariants };
+import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptTermination, AstProof, AstProofs, AstRule, AstSignature, AstStatement, AstTypes, AstValidation, AstValidations, AstValue, AstVariant, AstVariants };
 import data::codec::codec { catStrS, catSStr, catStrings, isLifetimeParamName, isRegionParamName, regionParamBase };
-import elaborate::out { emitIn, emitName, emitNames, emitType, emitTypes };
-import elaborate::records { listItems, nameText, nodeIn };
+import data::intrinsics::intrinsics { AstPrim };
+import elaborate::out { emit, emitIn, emitName, emitNames, emitType, emitTypes, emitVar };
+import elaborate::records { childRefs, listItems, nameText, nativeFn, nodeIn };
 import elaborate::refs { putRefResult };
 import elaborate::state { StrPair, TyKind, isSizeKind, BoundInfo, CtorInfo, DeclAttr, FnSig, ImplArgs, ImplAssocType, ProjEq, St, TE, Template, Ty, addTyIn, enumGeneric, fnTy, indexIn, instanceName, isStaticRefTy, kindOf, lParam, namedTy, nth, protocolName, protocolStr, rParam, resolve, structGenericWith, typeError };
 fn asyncNoFacts() -> List<String> ~ { return [String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), String::new()]; };
@@ -150,19 +151,423 @@ fn asyncTypeIsLinear(st: &St, t: Int) -> Bool ~ {
     return asyncTypeIsLinearGo(st, t, &mut seen);
 };
 
-fn asyncSpecFields(st: &St, params: &List<String>, ptys: &List<Int>) -> AsyncSpecFields ~ {
+fn asyncTypeIsConcreteGo(st: &St, t0: Int, seen: &mut HashSet<String>) -> Bool writes(seen) ~ {
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    k = (*x).kind;
+    if k = TyKind::Param || k = TyKind::Proj || k = TyKind::Var || k = TyKind::SizeParam || k = TyKind::LifetimeParam || k = TyKind::RegionParam || k = TyKind::IfaceParam || k = TyKind::IfaceVar || k = TyKind::MutRef {
+        return false;
+    };
+    if k = TyKind::Named {
+        n = instanceName(st, t);
+        if HashSet::contains(seen, &n) { return true; };
+        seen.insert(n);
+    };
+    for i in 0..size(&(*x).args) {
+        if i < size(&(*x).args) {
+            a = get(&(*x).args, i);
+            ak = kindOf(st, a);
+            if ak = TyKind::SizeParam || ak = TyKind::LifetimeParam || ak = TyKind::RegionParam || ak = TyKind::IfaceParam || ak = TyKind::IfaceVar { return false; };
+            if !isSizeKind(ak) {
+                if !asyncTypeIsConcreteGo(st, a, seen) { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn asyncTypeIsConcrete(st: &St, t: Int) -> Bool ~ {
+    seen = HashSet::new();
+    return asyncTypeIsConcreteGo(st, t, &mut seen);
+};
+
+fn asyncTypeHasLocalInv(st: &St, name: &String) -> Bool ~ {
+    daIdx = st.declAttrs.lookupIndex(name);
+    if daIdx >= 0 {
+        daRef = st.declAttrs.valueRefAt(daIdx);
+        for ai in 0..size(daRef) {
+            if ai < size(daRef) && get(*daRef, ai).name.eqStr("localInvariant") { return true; };
+        };
+    };
+    return false;
+};
+
+fn asyncInteriorMutFieldList(st: &St, fts: &List<Int>, seen: &mut HashSet<String>) -> Bool writes(seen) ~ {
+    for i in 0..size(fts) {
+        if i < size(fts) && asyncTypeHasInteriorMutGo(st, get(fts, i), seen) { return true; };
+    };
+    return false;
+};
+
+fn asyncTypeHasInteriorMutGo(st: &St, t0: Int, seen: &mut HashSet<String>) -> Bool writes(seen) ~ {
+    t = resolve(st, t0);
+    if t < 0 || t >= size(&st.tys) { return false; };
+    x = &get(st.tys, t);
+    k = (*x).kind;
+    if k = TyKind::MutRef || k = TyKind::Block || k = TyKind::Uninit { return true; };
+    if k = TyKind::Ref {
+        if size(&(*x).args) > 0 { return asyncTypeHasInteriorMutGo(st, nth(&(*x).args, 0), seen); };
+        return false;
+    };
+    if k = TyKind::Array {
+        if size(&(*x).args) > 0 { return asyncTypeHasInteriorMutGo(st, nth(&(*x).args, 0), seen); };
+        return false;
+    };
+    if k = TyKind::Tuple {
+        for i in 0..size(&(*x).args) {
+            if i < size(&(*x).args) && asyncTypeHasInteriorMutGo(st, get(&(*x).args, i), seen) { return true; };
+        };
+        return false;
+    };
+    if k = TyKind::Variant {
+        if HashSet::contains(seen, &(*x).name) { return false; };
+        seen.insert(clone((*x).name));
+        cIdx = st.ctors.lookupIndex(&(*x).name);
+        if cIdx >= 0 && cIdx < st.ctors.size() {
+            return asyncInteriorMutFieldList(st, &(*st.ctors.valueRefAt(cIdx)).types, seen);
+        };
+        return false;
+    };
+    if k = TyKind::Named {
+        base = &(*x).name;
+        rc = protocolName(st, "RawCell");
+        if size(&rc.bytes) > 0 && *base = rc { return true; };
+        cp = protocolName(st, "CellPerm");
+        if size(&cp.bytes) > 0 && *base = cp { return true; };
+        th = protocolName(st, "Thread");
+        if size(&th.bytes) > 0 && *base = th { return true; };
+        oth = protocolName(st, "OsThread");
+        if size(&oth.bytes) > 0 && *base = oth { return true; };
+        if asyncTypeHasLocalInv(st, base) { return true; };
+        n = instanceName(st, t);
+        if HashSet::contains(seen, &n) { return false; };
+        seen.insert(clone(n));
+        for i in 0..size(&(*x).args) {
+            if i < size(&(*x).args) {
+                a = get(&(*x).args, i);
+                ak = kindOf(st, a);
+                if !isSizeKind(ak) {
+                    if asyncTypeHasInteriorMutGo(st, a, seen) { return true; };
+                };
+            };
+        };
+        tIdx = st.types.lookupIndex(&n);
+        if tIdx < 0 { tIdx = st.types.lookupIndex(base); };
+        if tIdx >= 0 && tIdx < st.types.size() {
+            ctors = st.types.valueRefAt(tIdx);
+            for ci in 0..size(ctors) {
+                if ci < size(ctors) {
+                    c = &get(*ctors, ci);
+                    cIdx = st.ctors.lookupIndex(c);
+                    if cIdx >= 0 && cIdx < st.ctors.size() {
+                        if asyncInteriorMutFieldList(st, &(*st.ctors.valueRefAt(cIdx)).types, seen) { return true; };
+                    };
+                };
+            };
+        };
+        gIdx = st.generics.lookupIndex(base);
+        if gIdx >= 0 && gIdx < st.generics.size() {
+            g = st.generics.valueRefAt(gIdx);
+            if (*g).isEnum {
+                for vi in 0..size(&(*g).variantFieldTypes) {
+                    if vi < size(&(*g).variantFieldTypes) {
+                        if asyncInteriorMutFieldList(st, &get((*g).variantFieldTypes, vi), seen) { return true; };
+                    };
+                };
+            } else {
+                if asyncInteriorMutFieldList(st, &(*g).types, seen) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn asyncTypeHasInteriorMut(st: &St, t: Int) -> Bool ~ {
+    seen = HashSet::new();
+    return asyncTypeHasInteriorMutGo(st, t, &mut seen);
+};
+
+fn asyncProofMentionedParamsGo(nodes: &List<AstNode>, p: Int, shadowed: &List<String>, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if p < 0 { return 0; };
+    nd = nodeIn(nodes, p);
+    if !(nd is AstNode::Proof) { return 0; };
+    match (nd as AstNode::Proof).value {
+        AstProof::ATerm { n: n } => {
+            nm = nameText(nodes, n);
+            if indexIn(shadowed, &nm) < 0 { out.insert(nm); };
+        },
+        AstProof::OldTerm { n: n } => {
+            nm = nameText(nodes, n);
+            if indexIn(shadowed, &nm) < 0 { out.insert(nm); };
+        },
+        AstProof::CTerm { v: v } => { },
+        AstProof::StringLit { v: v } => { },
+        AstProof::BVar { n: n } => { },
+        AstProof::TupleIndex { target: target, index: index } => {
+            d0 = asyncProofMentionedParamsGo(nodes, target, shadowed, out);
+        },
+        AstProof::Implies { lhs: lhs, rhs: rhs } => {
+            d0 = asyncProofMentionedParamsGo(nodes, lhs, shadowed, out);
+            d1 = asyncProofMentionedParamsGo(nodes, rhs, shadowed, out);
+        },
+        AstProof::Forall { n: n, gs: gs, b: b } => {
+            bnm = nameText(nodes, n);
+            innerShadow = clone(*shadowed);
+            innerShadow.push(bnm);
+            for gid in listItems(nodes, gs) {
+                dg = asyncProofMentionedParamsGo(nodes, gid, &innerShadow, out);
+            };
+            db = asyncProofMentionedParamsGo(nodes, b, &innerShadow, out);
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            df = asyncProofMentionedParamsGo(nodes, f, shadowed, out);
+            for aid in listItems(nodes, xs) {
+                da = asyncProofMentionedParamsGo(nodes, aid, shadowed, out);
+            };
+        },
+    };
+    return 0;
+};
+
+fn asyncExprMentionedParamsGo(nodes: &List<AstNode>, root: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if root < 0 { return 0; };
+    todo = [root];
+    while size(&todo) > 0 [{ }] ~ {
+        n = get(&todo, size(&todo) - 1);
+        todo.pop();
+        nd = nodeIn(nodes, n);
+        if nd is AstNode::Expression {
+            ex = (nd as AstNode::Expression).value;
+            if ex is AstExpression::Var {
+                out.insert(nameText(nodes, (ex as AstExpression::Var).n));
+            };
+        } else if nd is AstNode::Proof {
+            pr = (nd as AstNode::Proof).value;
+            if pr is AstProof::ATerm { out.insert(nameText(nodes, (pr as AstProof::ATerm).n)); };
+            if pr is AstProof::OldTerm { out.insert(nameText(nodes, (pr as AstProof::OldTerm).n)); };
+        };
+        for r in childRefs(&nd) { if r >= 0 && r < n { todo.push(r); }; };
+    };
+    return 0;
+};
+
+fn asyncValidationsMentionedParams(nodes: &List<AstNode>, vsNode: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    if vsNode < 0 { return 0; };
+    let emptyShadow: List<String> = [];
+    for vid in listItems(nodes, vsNode) {
+        vnd = nodeIn(nodes, vid);
+        if vnd is AstNode::Validation {
+            match (vnd as AstNode::Validation).value {
+                AstValidation::ProofAssert { p: p } => {
+                    d0 = asyncProofMentionedParamsGo(nodes, p, &emptyShadow, out);
+                },
+                AstValidation::Assume { p: p } => {
+                    d0 = asyncProofMentionedParamsGo(nodes, p, &emptyShadow, out);
+                },
+                AstValidation::AssignProofVar { n: n, e: e } => {
+                    d0 = asyncExprMentionedParamsGo(nodes, e, out);
+                },
+                AstValidation::Rewrite { r: r } => {
+                    rnd = nodeIn(nodes, r);
+                    if rnd is AstNode::Rule {
+                        match (rnd as AstNode::Rule).value {
+                            AstRule::Refl { p: p } => { d0 = asyncProofMentionedParamsGo(nodes, p, &emptyShadow, out); },
+                            AstRule::CheckGtZero { p: p } => { d0 = asyncProofMentionedParamsGo(nodes, p, &emptyShadow, out); },
+                            AstRule::CheckRel { p: p } => { d0 = asyncProofMentionedParamsGo(nodes, p, &emptyShadow, out); },
+                            AstRule::Eval { n: n } => { out.insert(nameText(nodes, n)); },
+                            AstRule::EvalAll => { },
+                            AstRule::UserRewrite { n: n, xs: xs } => {
+                                for aid in listItems(nodes, xs) {
+                                    da = asyncProofMentionedParamsGo(nodes, aid, &emptyShadow, out);
+                                };
+                            },
+                        };
+                    };
+                },
+            };
+        };
+    };
+    return 0;
+};
+
+fn asyncContractMentionedParams(nodes: &List<AstNode>, insNode: Int, outsNode: Int) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    d1 = asyncValidationsMentionedParams(nodes, insNode, &mut out);
+    d2 = asyncValidationsMentionedParams(nodes, outsNode, &mut out);
+    return out;
+};
+
+fn asyncExprPrimOp(nodes: &List<AstNode>, fExprId: Int) -> Int ~ {
+    nd = nodeIn(nodes, fExprId);
+    if !(nd is AstNode::Expression) { return 0; };
+    ex = (nd as AstNode::Expression).value;
+    if !(ex is AstExpression::Val) { return 0; };
+    vnd = nodeIn(nodes, (ex as AstExpression::Val).v);
+    if !(vnd is AstNode::Value) || !((vnd as AstNode::Value).value is AstValue::VFunct) { return 0; };
+    bnd = nodeIn(nodes, ((vnd as AstNode::Value).value as AstValue::VFunct).body);
+    if !(bnd is AstNode::Body) || !((bnd as AstNode::Body).value is AstBody::BuiltinFunct) { return 0; };
+    biNd = nodeIn(nodes, ((bnd as AstNode::Body).value as AstBody::BuiltinFunct).b);
+    if !(biNd is AstNode::Builtin) || !((biNd as AstNode::Builtin).value is AstBuiltin::Primitive) { return 0; };
+    op = ((biNd as AstNode::Builtin).value as AstBuiltin::Primitive).op;
+    if op is AstPrim::AwaitOf { return 1; };
+    if op is AstPrim::BorrowOf { return 2; };
+    return 0;
+};
+
+fn asyncUnwrapBorrowArgName(nodes: &List<AstNode>, eId: Int) -> String ~ {
+    cur = eId;
+    step = 0;
+    while step < 4 && cur >= 0 [{ affirm step >= 0; }] shrinks 4 - step {
+        nd = nodeIn(nodes, cur);
+        if !(nd is AstNode::Expression) { return String::new(); };
+        ex = (nd as AstNode::Expression).value;
+        if ex is AstExpression::Var {
+            return nameText(nodes, (ex as AstExpression::Var).n);
+        };
+        if ex is AstExpression::F {
+            fe = ex as AstExpression::F;
+            if asyncExprPrimOp(nodes, fe.f) = 2 {
+                xs = listItems(nodes, fe.xs);
+                if size(&xs) = 1 {
+                    cur = get(&xs, 0);
+                    step = step + 1;
+                } else {
+                    return String::new();
+                };
+            } else {
+                return String::new();
+            };
+        } else if ex is AstExpression::Ascribed {
+            cur = (ex as AstExpression::Ascribed).e;
+            step = step + 1;
+        } else {
+            return String::new();
+        };
+    };
+    return String::new();
+};
+
+fn asyncRecordCallArgParams(nodes: &List<AstNode>, exprId: Int, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    nd = nodeIn(nodes, exprId);
+    if !(nd is AstNode::Expression) { return 0; };
+    ex = (nd as AstNode::Expression).value;
+    if ex is AstExpression::F {
+        fe = ex as AstExpression::F;
+        for aid in listItems(nodes, fe.xs) {
+            nm = asyncUnwrapBorrowArgName(nodes, aid);
+            if size(&nm.bytes) > 0 { out.insert(nm); };
+        };
+    } else if ex is AstExpression::MethodCall {
+        mc = ex as AstExpression::MethodCall;
+        tnm = asyncUnwrapBorrowArgName(nodes, mc.target);
+        if size(&tnm.bytes) > 0 { out.insert(tnm); };
+        for aid in listItems(nodes, mc.args) {
+            nm = asyncUnwrapBorrowArgName(nodes, aid);
+            if size(&nm.bytes) > 0 { out.insert(nm); };
+        };
+    };
+    return 0;
+};
+
+fn asyncBodyAwaitForwardedParams(nodes: &List<AstNode>, bodyNode: Int) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    if bodyNode < 0 { return out; };
+    let awaitedExprs: List<Int> = [];
+    let assignRhs: HashMap<String, List<Int>> = HashMap::new();
+    todo = [bodyNode];
+    while size(&todo) > 0 [{ }] ~ {
+        n = get(&todo, size(&todo) - 1);
+        todo.pop();
+        nd = nodeIn(nodes, n);
+        nestedFn = nd is AstNode::Value && (nd as AstNode::Value).value is AstValue::VFunct;
+        if nd is AstNode::Expression {
+            ex = (nd as AstNode::Expression).value;
+            if ex is AstExpression::F {
+                fe = ex as AstExpression::F;
+                isAw = asyncExprPrimOp(nodes, fe.f) = 1;
+                if !isAw {
+                    fnd = nodeIn(nodes, fe.f);
+                    if fnd is AstNode::Expression && (fnd as AstNode::Expression).value is AstExpression::Var {
+                        if nameText(nodes, ((fnd as AstNode::Expression).value as AstExpression::Var).n).eqStr("$await") {
+                            isAw = true;
+                        };
+                    };
+                };
+                if isAw {
+                    xs = listItems(nodes, fe.xs);
+                    if size(&xs) >= 1 { awaitedExprs.push(get(&xs, 0)); };
+                };
+            };
+        } else if nd is AstNode::Statement {
+            st0 = (nd as AstNode::Statement).value;
+            if st0 is AstStatement::Assign {
+                sa = st0 as AstStatement::Assign;
+                vnm = nameText(nodes, sa.n);
+                idx = assignRhs.lookupIndex(&vnm);
+                let rs: List<Int> = if idx >= 0 { clone(*assignRhs.valueRefAt(idx)) } else { [] };
+                rs.push(sa.e);
+                assignRhs.insert(vnm, rs);
+            } else if st0 is AstStatement::Let {
+                sl = st0 as AstStatement::Let;
+                vnm = nameText(nodes, sl.n);
+                idx = assignRhs.lookupIndex(&vnm);
+                let rs: List<Int> = if idx >= 0 { clone(*assignRhs.valueRefAt(idx)) } else { [] };
+                rs.push(sl.e);
+                assignRhs.insert(vnm, rs);
+            };
+        };
+        if !nestedFn {
+            for r in childRefs(&nd) { if r >= 0 && r < n { todo.push(r); }; };
+        };
+    };
+    if size(&awaitedExprs) = 0 { return out; };
+    let seenVars: HashSet<String> = HashSet::new();
+    work = awaitedExprs;
+    while size(&work) > 0 [{ }] ~ {
+        eid = get(&work, size(&work) - 1);
+        work.pop();
+        nd = nodeIn(nodes, eid);
+        if nd is AstNode::Expression {
+            ex = (nd as AstNode::Expression).value;
+            if ex is AstExpression::Var {
+                vnm = nameText(nodes, (ex as AstExpression::Var).n);
+                if !HashSet::contains(&seenVars, &vnm) {
+                    seenVars.insert(clone(vnm));
+                    idx = assignRhs.lookupIndex(&vnm);
+                    if idx >= 0 {
+                        rs = assignRhs.valueRefAt(idx);
+                        for ri in 0..size(rs) {
+                            if ri < size(rs) { work.push(get(*rs, ri)); };
+                        };
+                    };
+                };
+            } else {
+                d0 = asyncRecordCallArgParams(nodes, eid, &mut out);
+            };
+        };
+    };
+    return out;
+};
+
+fn asyncSpecFields(st: &St, params: &List<String>, ptys: &List<Int>, insNode: Int, outsNode: Int, bodyNode: Int) -> AsyncSpecFields ~ {
+    mentioned = asyncContractMentionedParams(&st.nodes, insNode, outsNode);
+    forwarded = asyncBodyAwaitForwardedParams(&st.nodes, bodyNode);
     let names: List<String> = [];
     let types: List<Int> = [];
     i = 0;
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] shrinks size(params) - i {
+        pnm = &get(*params, i);
         r = resolve(st, get(ptys, i));
         ft = r;
         if r >= 0 && r < size(&st.tys) {
             x = &get(st.tys, r);
             if (*x).kind = TyKind::Ref && size(&(*x).args) > 0 { ft = nth(&(*x).args, 0); };
         };
-        if !asyncTypeIsLinear(st, ft) {
-            names.push(clone(get(params, i)));
+        inContract = HashSet::contains(&mentioned, pnm);
+        inForwarded = !inContract && HashSet::contains(&forwarded, pnm) && asyncTypeIsConcrete(st, ft) && !asyncTypeHasInteriorMut(st, ft);
+        if (inContract || inForwarded) && !asyncTypeIsLinear(st, ft) {
+            names.push(clone(*pnm));
             types.push(ft);
         };
         i = i + 1;
@@ -347,7 +752,10 @@ fn preRegisterAsyncFnWithBoundsFull(
     isGenericTemplate: Bool,
     hasSpec: Bool,
     hasPost: Bool,
-    specPredSpec: String
+    specPredSpec: String,
+    insNode: Int,
+    outsNode: Int,
+    bodyNode: Int
 ) -> St ~ {
     if st.trialLent { st.status = 0 - 2; return st; };
     futName = asyncFutureName(&name);
@@ -372,7 +780,7 @@ fn preRegisterAsyncFnWithBoundsFull(
     if isGeneric && hasPost {
         return typeError(st, String::fromStr("postconditions on generic async fn are not yet supported"));
     };
-    effHasSpec = hasSpec && !isGeneric;
+    effHasSpec = hasSpec;
     effHasPost = hasPost && !isGeneric;
 
     let refParams: List<String> = [];
@@ -407,7 +815,7 @@ fn preRegisterAsyncFnWithBoundsFull(
     stateTy = st.ty;
     specTy = 0 - 1;
     if effHasSpec {
-        st = namedTy(st, clone(specName), []);
+        st = namedTy(st, clone(specName), clone(genArgs));
         specTy = st.ty;
     };
     let fNames: List<String> = [];
@@ -445,10 +853,14 @@ fn preRegisterAsyncFnWithBoundsFull(
     };
 
     if effHasSpec {
-        sf = asyncSpecFields(&st, &fs.params, &fs.ptys);
+        sf = asyncSpecFields(&st, &fs.params, &fs.ptys, insNode, outsNode, bodyNode);
         nSpecFields = size(&sf.types);
-        st.types.insert(clone(specName), [clone(specName)]);
-        st.ctors.insert(clone(specName), CtorInfo { owner: clone(specName), ownerTy: 0 - 1, names: sf.names, types: sf.types, pubFlags: asyncAllTrueFlags(nSpecFields), imported: false });
+        if isGeneric {
+            st.generics.insert(clone(specName), structGenericWith(clone(genParams), sf.names, sf.types, asyncAllTrueFlags(nSpecFields), false));
+        } else {
+            st.types.insert(clone(specName), [clone(specName)]);
+            st.ctors.insert(clone(specName), CtorInfo { owner: clone(specName), ownerTy: 0 - 1, names: sf.names, types: sf.types, pubFlags: asyncAllTrueFlags(nSpecFields), imported: false });
+        };
         st.ownTypes.insert(clone(specName));
         st.ghostTypes.insert(clone(specName));
         st.wireOwnership.insert(clone(specName), asyncNoFacts());
@@ -701,21 +1113,25 @@ fn preRegisterAsyncFnWithBounds(
     whereNode: Int,
     projEqs: &List<ProjEq>,
     diverges: Bool,
-    isGenericTemplate: Bool
+    isGenericTemplate: Bool,
+    hasSpec: Bool,
+    insNode: Int,
+    outsNode: Int,
+    bodyNode: Int
 ) -> St ~ {
-    return preRegisterAsyncFnWithBoundsFull(st, name, fs, bounds, boundsNode, whereNode, projEqs, diverges, isGenericTemplate, false, false, String::new());
+    return preRegisterAsyncFnWithBoundsFull(st, name, fs, bounds, boundsNode, whereNode, projEqs, diverges, isGenericTemplate, hasSpec, false, String::new(), insNode, outsNode, bodyNode);
 };
 
-fn preRegisterAsyncFnWith(st: St, name: String, fs: &FnSig, diverges: Bool, hasSpec: Bool, hasPost: Bool, specPredSpec: String) -> St ~ {
+fn preRegisterAsyncFnWith(st: St, name: String, fs: &FnSig, diverges: Bool, hasSpec: Bool, hasPost: Bool, specPredSpec: String, insNode: Int, outsNode: Int, bodyNode: Int) -> St ~ {
     let noBs: List<BoundInfo> = [];
     let noEqs: List<ProjEq> = [];
-    return preRegisterAsyncFnWithBoundsFull(st, name, fs, &noBs, 0 - 1, 0 - 1, &noEqs, diverges, false, hasSpec, hasPost, specPredSpec);
+    return preRegisterAsyncFnWithBoundsFull(st, name, fs, &noBs, 0 - 1, 0 - 1, &noEqs, diverges, false, hasSpec, hasPost, specPredSpec, insNode, outsNode, bodyNode);
 };
 
 fn preRegisterAsyncFn(st: St, name: String, fs: &FnSig, diverges: Bool) -> St ~ {
     let noBs: List<BoundInfo> = [];
     let noEqs: List<ProjEq> = [];
-    return preRegisterAsyncFnWithBoundsFull(st, name, fs, &noBs, 0 - 1, 0 - 1, &noEqs, diverges, false, false, false, String::new());
+    return preRegisterAsyncFnWithBoundsFull(st, name, fs, &noBs, 0 - 1, 0 - 1, &noEqs, diverges, false, false, false, String::new(), 0 - 1, 0 - 1, 0 - 1);
 };
 
 fn emitVariantsList(st: St, variantIds: &List<Int>) -> St ~ {
