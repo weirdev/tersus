@@ -1,0 +1,372 @@
+import data::ast::ast { AstExpression, AstNode };
+import data::codec::codec { catSStr, catStrS, catStrings };
+import elaborate::calls { head, scopeLookup, teHead };
+import elaborate::core { unrefOf };
+import elaborate::expr { borrowTypedPlace, callLocalAllocatorScoped, cloneCall, cloneTraitInput, constantInt, inferExpr, isLocalAllocatorOp, isPackSlice, isPackVar, ordinaryBuiltin, packIndexFolds, packValueText, regionMethodCall, requireBorrowPlace, typeHasLocalInvAttr, typesHeads };
+import elaborate::out { emitExpressions, emitVal, emitVar };
+import elaborate::records { exprOf, isVar, listItems, nameText, varName };
+import elaborate::refs { captureExpression, checkCallWrites, placeForm };
+import elaborate::state { NodeRewrite, St, TE, TyKind, builtinValueAt, copyState, fail, firstText, forwardInProofText, indexIn, isBoxTy, kindOf, nth, ownedParameter, protocolName, rawInstanceName, resolve, storageShape, tyAt, typeError, zonk };
+import elaborate::traits { assocKey, callResolved, implFunctionName, implFunctionNameStr, isClosureExpr, lookupInheritedDefault, ownerOfValue, resolveAssociated, resolveMethodAssociated };
+
+fn inferMethodCall(st: St, callNode: Int, target: Int, methodNode: Int, argsNode: Int) -> St ~ {
+    mname = nameText(&st.nodes, methodNode);
+    extra = listItems(&st.nodes, argsNode);
+    allArgs = [target];
+    for a in &extra { allArgs.push(a); };
+    if size(st.pack.bytes) > 0 {
+        if isPackVar(&st, target) { return typeError(st, packValueText(&st.pack)); };
+        packs = 0;
+        for a in &extra { if isPackVar(&st, a) || isPackSlice(&st, a) { packs = packs + 1; }; };
+        if packs > 0 {
+            last = nth(&extra, size(&extra) - 1);
+            if packs = 1 && (isPackVar(&st, last) || isPackSlice(&st, last)) {
+                return forwardMethodCall(st, callNode, mname, &allArgs);
+            };
+            return typeError(st, catSStr(clone(st.pack), " is forwarded only as the last argument of a call, where it fills the callee's pack, and once"));
+        };
+    };
+    if mname.eqStr("clone") && size(&allArgs) = 1 { return cloneMethod(st, &allArgs); };
+    return methodCall(st, callNode, mname, &allArgs);
+};
+fn forwardMethodCall(st: St, callNode: Int, method: String, allArgs: &List<Int>) -> St ~ {
+    if st.inGhost { return typeError(st, forwardInProofText(&st.pack)); };
+    if method.eqStr("clone") {
+        return typeError(st, catSStr(catStrings(catSStr(clone(st.pack), " is given to "), method), ", which has no pack: a pack is forwarded only to the pack parameter of a variadic function"));
+    };
+    last = nth(allArgs, size(allArgs) - 1);
+    packNode = last;
+    lo = 0 - 1;
+    hi = 0 - 1;
+    if !isPackVar(&st, last) {
+        ex = exprOf(&st, last);
+        if !(ex is AstExpression::F) { return typeError(st, packValueText(&st.pack)); };
+        sliceArgs = listItems(&st.nodes, (ex as AstExpression::F).xs);
+        if size(sliceArgs) != 3 { return typeError(st, catSStr(catStrS("slice(", clone(st.pack)), ", a, b) takes the pack and the two bounds of the part of it it forwards")); };
+        packNode = nth(&sliceArgs, 0);
+        lo = nth(&sliceArgs, 1);
+        hi = nth(&sliceArgs, 2);
+        for b in &sliceArgs {
+            if b != packNode {
+                if !packIndexFolds(&st, b) {
+                    return typeError(st, catSStr(catStrS("slice(", clone(st.pack)), ", a, b) needs bounds fixed in each copy (numbers, size(args), the index of a for loop over args, and + - * of those)"));
+                };
+                lit = constantInt(&st, b);
+                if lit.status = 0 && lit.value < 0 { return typeError(st, catSStr(catStrS("slice(", clone(st.pack)), ", a, b) needs bounds of 0 or more")); };
+            };
+        };
+    };
+    callArgs = [];
+    i = 0;
+    while i + 1 < size(allArgs) [{ affirm i >= 0; }] ~ { callArgs.push(nth(allArgs, i)); i = i + 1; };
+    callArgs.push(packNode);
+    outerNode = st.forwardNode;
+    outerUsed = st.forwardUsed;
+    outerLo = st.forwardLo;
+    outerHi = st.forwardHi;
+    outerRep = clone(st.forwardRep);
+    st.forwardNode = packNode; st.forwardUsed = false; st.forwardLo = lo; st.forwardHi = hi;
+    st = methodCall(st, callNode, clone(method), &callArgs);
+    used = st.forwardUsed;
+    st.forwardNode = outerNode; st.forwardUsed = outerUsed; st.forwardLo = outerLo; st.forwardHi = outerHi; st.forwardRep = outerRep;
+    if st.status != 0 { return st; };
+    if !used {
+        return typeError(st, catSStr(catStrings(catSStr(clone(st.pack), " is given to "), method), ", which has no pack: a pack is forwarded only to the pack parameter of a variadic function"));
+    };
+    return st;
+};
+fn isInteriorMutElab(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth > 8 || t0 < 0 { return false; };
+    t = resolve(st, t0);
+    x = tyAt(st, t);
+    if x.kind = TyKind::Ref || x.kind = TyKind::MutRef { return isInteriorMutElab(st, nth(&x.args, 0), depth + 1); };
+    if x.kind = TyKind::Named {
+        rc = protocolName(st, "RawCell");
+        if size(&rc.bytes) > 0 && x.name = rc { return true; };
+        if typeHasLocalInvAttr(st, &x.name) { return true; };
+        tIdx = st.types.lookupIndex(&x.name);
+        if tIdx >= 0 {
+            cs = st.types.valueRefAt(tIdx);
+            if size(cs) = 1 {
+                cName = &get(*cs, 0);
+                ciIdx = st.ctors.lookupIndex(cName);
+                if ciIdx >= 0 {
+                    ciRef = st.ctors.valueRefAt(ciIdx);
+                    for fi in 0..size(&(*ciRef).types) {
+                        if fi < size(&(*ciRef).types) && isInteriorMutElab(st, get((*ciRef).types, fi), depth + 1) { return true; };
+                    };
+                };
+            };
+        };
+        inst = rawInstanceName(st, t);
+        instIdx = st.ctors.lookupIndex(&inst);
+        if instIdx >= 0 {
+            instRef = st.ctors.valueRefAt(instIdx);
+            for fi in 0..size(&(*instRef).types) {
+                if fi < size(&(*instRef).types) && isInteriorMutElab(st, get((*instRef).types, fi), depth + 1) { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn uniformMethodReceiverKind(st: &St, owner: &String, method: &String) -> (Bool, TyKind) ~ {
+    hasAny = false;
+    rk = TyKind::Invalid;
+    cKey = assocKey(owner, method);
+    cIdx = st.assoc.lookupIndex(&cKey);
+    if cIdx >= 0 {
+        cOrigins = st.assoc.valueRefAt(cIdx);
+        for i in 0..size(*cOrigins) {
+            if i < size(*cOrigins) {
+                cand = implFunctionName(owner, &get(*cOrigins, i), method);
+                k = methodReceiverKind(st, &cand);
+                if !hasAny { hasAny = true; rk = k; } else if k != rk { return (false, TyKind::Invalid); };
+            };
+        };
+    };
+    bOwner = String::fromStr("$blanket");
+    bKey = assocKey(&bOwner, method);
+    bIdx = st.assoc.lookupIndex(&bKey);
+    if bIdx >= 0 {
+        bOrigins = st.assoc.valueRefAt(bIdx);
+        for i in 0..size(*bOrigins) {
+            if i < size(*bOrigins) {
+                cand = implFunctionName(&bOwner, &get(*bOrigins, i), method);
+                k = methodReceiverKind(st, &cand);
+                if !hasAny { hasAny = true; rk = k; } else if k != rk { return (false, TyKind::Invalid); };
+            };
+        };
+    };
+    return (hasAny, rk);
+};
+fn autoBorrowMethodReceiver(st: St, recvKindWant: TyKind, receiverKind: TyKind, receiverTy: Int, receiver: TE) -> (St, TE) ~ {
+    if recvKindWant = TyKind::MutRef && receiverKind != TyKind::MutRef {
+        if receiverKind = TyKind::Ref {
+            st = fail(st, String::fromStr("Type error: a read reference (&T) cannot be given where an update reference (&mut T) is wanted: borrow the place for updating, as in &mut x"));
+            return (st, receiver);
+        };
+        st = requireBorrowPlace(st, receiver.node);
+        if st.status != 0 { return (st, receiver); };
+        st = borrowTypedPlace(st, true, receiver.node, receiver);
+        if st.status != 0 { return (st, TE { node: 0 - 1, types: [] }); };
+        borrowed = clone(st.te);
+        st = captureExpression(st, &borrowed);
+        if st.status != 0 { return (st, borrowed); };
+        receiver = clone(st.te);
+        st = checkCallWrites(st, receiver.node);
+        return (st, receiver);
+    } else if recvKindWant = TyKind::Ref && receiverKind != TyKind::Ref && receiverKind != TyKind::MutRef && isInteriorMutElab(&st, receiverTy, 0) && placeForm(&st, receiver.node) {
+        st = borrowTypedPlace(st, false, receiver.node, receiver);
+        if st.status != 0 { return (st, TE { node: 0 - 1, types: [] }); };
+        borrowed = clone(st.te);
+        st = captureExpression(st, &borrowed);
+        if st.status != 0 { return (st, borrowed); };
+        receiver = clone(st.te);
+        return (st, receiver);
+    };
+    return (st, receiver);
+};
+fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
+    if size(args) > 0 && isVar(&st, nth(args, 0)) {
+        rname = varName(&st, nth(args, 0));
+        if (rname.eqStr("System") || indexIn(&st.regionScope, &rname) >= 0) && (method.eqStr("alloc") || method.eqStr("resize") || method.eqStr("free")) && scopeLookup(&st, &rname) < 0 {
+            return regionMethodCall(st, rname, method, args);
+        };
+    };
+    st = inferExpr(st, nth(args, 0));
+    if st.status != 0 { return st; };
+    receiver = clone(st.te);
+    st = zonk(st, teHead(&receiver));
+    receiverKind = kindOf(st, st.ty);
+    receiverTy = unrefOf(st, st.ty);
+    if HashMap::contains(&st.methods, &method) && sequenceType(st, receiverTy) {
+        if (method.eqStr("push") || method.eqStr("set") || method.eqStr("pop")) && receiverKind != TyKind::MutRef {
+            if receiverKind = TyKind::Ref {
+                return fail(st, String::fromStr("Type error: a read reference (&T) cannot be given where an update reference (&mut T) is wanted: borrow the place for updating, as in &mut x"));
+            };
+            st = requireBorrowPlace(st, receiver.node);
+            if st.status != 0 { return st; };
+            st = borrowTypedPlace(st, true, receiver.node, receiver);
+            if st.status != 0 { return st; };
+            borrowed = clone(st.te);
+            st = captureExpression(st, &borrowed);
+            if st.status != 0 { return st; };
+            receiver = clone(st.te);
+            st = checkCallWrites(st, receiver.node);
+            if st.status != 0 { return st; };
+        };
+        st = inferDotArgs(st, receiver, args, false);
+        if st.status != 0 { return st; };
+        inferred = clone(st.tes);
+        index = HashMap::lookup(&st.methods, &method, 0 - 1);
+        value = builtinValueAt(st, index);
+        st = emitVal(st, value);
+        functNode = st.nid;
+        st = inferExpr(st, functNode);
+        if st.status != 0 { return st; };
+        functT = clone(st.te);
+        return ordinaryBuiltin(st, functNode, functT, head(&functT.types), &inferred);
+    };
+    st = ownerOfValue(st, &method, receiverTy);
+    if st.status != 0 { return st; };
+    owner = firstText(&st.names);
+    bMethodKey = assocKey(String::fromStr("$blanket"), &method);
+    cMethodKey = assocKey(&owner, &method);
+    bMethodIdx = st.assoc.lookupIndex(&bMethodKey);
+    hasBlanketM = bMethodIdx >= 0;
+    hasMultiBlanket = bMethodIdx >= 0 && size(st.assoc.valueRefAt(bMethodIdx)) > 1;
+    hasConcreteM = st.assoc.lookupIndex(&cMethodKey) >= 0;
+    hasClosureM = false;
+    if hasBlanketM && (hasConcreteM || hasMultiBlanket) && size(args) > 1 {
+        for ai in 1..size(args) { if isClosureExpr(&st, get(args, ai)) { hasClosureM = true; }; };
+    };
+    name = String::new();
+    let inferred: List<TE> = [];
+    if hasBlanketM && (hasConcreteM || hasMultiBlanket) && size(args) > 1 && !hasClosureM {
+        (sameRk, rk) = uniformMethodReceiverKind(&st, &owner, &method);
+        if sameRk {
+            // Standard order: auto-borrow receiver and checkCallWrites BEFORE inferring remaining args
+            (st, receiver) = autoBorrowMethodReceiver(st, rk, receiverKind, receiverTy, receiver);
+            if st.status != 0 { return st; };
+            st = inferDotArgs(st, receiver, args, false);
+            if st.status != 0 { return st; };
+            inferred = clone(st.tes);
+            argTys = typesHeads(&inferred);
+            st = resolveMethodAssociated(st, &owner, receiverTy, &method, true, &argTys);
+            if st.status != 0 { return st; };
+            name = firstText(&st.names);
+        } else {
+            // Mixed receiver kinds across concrete/blanket candidates: infer arg types and resolve speculatively on specSt so live borrow/write state stays clean
+            specSt = copyState(&st);
+            specSt = inferDotArgs(specSt, clone(receiver), args, false);
+            if specSt.status = 0 {
+                specTys = typesHeads(&specSt.tes);
+                specSt = resolveMethodAssociated(specSt, &owner, receiverTy, &method, true, &specTys);
+            };
+            if specSt.status = 0 {
+                name = firstText(&specSt.names);
+            } else {
+                let emptyArgTysM: List<Int> = [];
+                st = resolveMethodAssociated(st, &owner, receiverTy, &method, false, &emptyArgTysM);
+                if st.status != 0 { return st; };
+                name = firstText(&st.names);
+            };
+            (st, receiver) = autoBorrowMethodReceiver(st, methodReceiverKind(&st, &name), receiverKind, receiverTy, receiver);
+            if st.status != 0 { return st; };
+            st = inferDotArgs(st, receiver, args, HashMap::contains(&st.templates, &name) || size(lookupInheritedDefault(&st, &name).bytes) > 0);
+            if st.status != 0 { return st; };
+            inferred = clone(st.tes);
+        };
+    } else {
+        if hasBlanketM {
+            let emptyArgTys2: List<Int> = [];
+            st = resolveMethodAssociated(st, &owner, receiverTy, &method, false, &emptyArgTys2);
+        } else {
+            st = resolveAssociated(st, &owner, &method);
+        };
+        if st.status != 0 { return st; };
+        name = firstText(&st.names);
+        (st, receiver) = autoBorrowMethodReceiver(st, methodReceiverKind(&st, &name), receiverKind, receiverTy, receiver);
+        if st.status != 0 { return st; };
+        st = inferDotArgs(st, receiver, args, HashMap::contains(&st.templates, &name) || size(lookupInheritedDefault(&st, &name).bytes) > 0);
+        if st.status != 0 { return st; };
+        inferred = clone(st.tes);
+    };
+    if size(ownedParameter(&owner).bytes) > 0 { st = throughTraitMethod(st, callNode, &owner, &method, args); };
+    if isLocalAllocatorOp(&st, &name) {
+        raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
+        return callLocalAllocatorScoped(st, name, raw0, &inferred);
+    };
+    return callResolved(st, name, &inferred);
+};
+fn inferDotArgs(st: St, receiver: TE, args: &List<Int>, deferClosures: Bool) -> St ~ {
+    inferred = [receiver];
+    i = 1;
+    while i < size(args) [{ affirm i >= 0; }] ~ {
+        ai = get(args, i);
+        if deferClosures && isClosureExpr(&st, ai) {
+            inferred.push(TE { node: ai, types: [] });
+        } else {
+            st = inferExpr(st, ai);
+            if st.status != 0 { return st; };
+            inferred.push(clone(st.te));
+        };
+        i = i + 1;
+    };
+    st.tes = inferred; return st;
+};
+fn methodReceiverKind(st: &St, name: &String) -> TyKind ~ {
+    tmIdx = st.templates.lookupIndex(name);
+    if tmIdx >= 0 {
+        tmRef = st.templates.valueRefAt(tmIdx);
+        return kindOf(st, resolve(st, nth(&(*tmRef).ptys, 0)));
+    };
+    defName = lookupInheritedDefault(st, name);
+    if size(&defName.bytes) > 0 {
+        dmIdx = st.templates.lookupIndex(&defName);
+        if dmIdx >= 0 {
+            dmRef = st.templates.valueRefAt(dmIdx);
+            return kindOf(st, resolve(st, nth(&(*dmRef).ptys, 0)));
+        };
+    };
+    ft = HashMap::lookup(&st.fns, name, 0 - 1);
+    x = tyAt(st, resolve(st, ft));
+    if x.kind = TyKind::Forall { x = tyAt(st, resolve(st, nth(&x.args, 0))); };
+    if x.kind != TyKind::Fn || size(x.args) < 2 { return TyKind::Invalid; };
+    return kindOf(st, resolve(st, nth(&x.args, 0)));
+};
+fn throughTraitMethod(st: St, callNode: Int, owner: &String, function: &String, allArgs: &List<Int>) -> St ~ {
+    ak = catStrings(catSStr(clone(owner), " "), clone(function));
+    aIdx = st.assoc.lookupIndex(&ak);
+    if aIdx < 0 { return st; };
+    origins = st.assoc.valueRefAt(aIdx);
+    if size(origins) != 1 { return st; };
+    traitName = clone(get(*origins, 0));
+    st = emitVar(st, catStrings(catSStr(traitName, "::"), clone(function)));
+    fNode = st.nid;
+    st = emitExpressions(st, allArgs);
+    xsNode = st.nid;
+    if callNode < 0 || callNode >= size(st.nodes) { return st; };
+    node = AstNode::Expression { value: AstExpression::F { f: fNode, xs: xsNode } };
+    if st.trialRound {
+        prevNode = clone(get(&st.nodes, callNode));
+        st.rewrittenNodes.push(NodeRewrite { at: callNode, was: prevNode });
+    };
+    if callNode >= 0 && callNode < size(st.nodes) { st.nodes.set(callNode, node); };
+    return st;
+};
+fn sequenceType(st: &St, t: Int) -> Bool ~ {
+    x = tyAt(st, t);
+    shIdx = storageShape(st, t);
+    if shIdx.isList || x.kind = TyKind::Array { return true; };
+    if shIdx.isBox { return kindOf(st, shIdx.elem) = TyKind::Array; };
+    return false;
+};
+
+// x.clone(): the impl's clone when the value's type has one of its own, and clone(x) otherwise
+fn cloneMethod(st: St, args: &List<Int>) -> St ~ {
+    if st.inLocalOpen { return typeError(st, String::fromStr("clone cannot be called inside a local(...) invariant block (must be non-reentrant)")); };
+    st = inferExpr(st, nth(args, 0));
+    if st.status != 0 { return st; };
+    receiver = clone(st.te);
+    st = zonk(st, teHead(&receiver));
+    x = tyAt(st, st.ty);
+    owned = x.kind = TyKind::Named && !isBoxTy(st, st.ty) && HashMap::contains(&st.assoc, catSStr(x.name, " clone"));
+    if !owned { return cloneCall(st, args); };
+    st = ownerOfValue(st, String::fromStr("clone"), teHead(&receiver));
+    if st.status != 0 { return st; };
+    owner = firstText(&st.names);
+    st = resolveAssociated(st, &owner, String::fromStr("clone"));
+    if st.status != 0 { return st; };
+    name = firstText(&st.names);
+    input = clone(receiver);
+    provider = protocolName(&st, "Clone");
+    tfIdx = st.traitFns.lookupIndex(&provider);
+    if tfIdx >= 0 && name = implFunctionNameStr(&owner, &provider, "clone") {
+        fns = clone(*st.traitFns.valueRefAt(tfIdx));
+        st = cloneTraitInput(st, &fns, receiver);
+        input = clone(st.te);
+    };
+    inputs = [input];
+    return callResolved(st, name, &inputs);
+};
