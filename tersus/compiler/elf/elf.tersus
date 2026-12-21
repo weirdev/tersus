@@ -8,7 +8,7 @@ import compiler::os { u2i, i2u };
 struct AuditResult { pub ok: Bool, pub code: I64, pub error: String };
 impl Clone for AuditResult { };
 
-fn nameChunk() -> I64 [{ }] [{ affirm return = 4096; }] { return 4096; };
+fn nameChunk() -> USize [{ }] [{ affirm return = 4096; }] { return 4096usize; };
 
 fn auditOk() -> AuditResult ~ {
     return AuditResult { ok: true, code: 0, error: String::new() };
@@ -74,35 +74,39 @@ fn readExactAt<R: ElfReader>(src: &R, offset: I64, count: I64) -> Option<List<U8
     return Option::Some { value: out };
 };
 
-fn byteAt(buf: &List<U8>, off: I64) -> I64 [{ affirm off >= 0; }] [{ }] {
-    if off < 0 || off >= u2i(size(buf)) { return 0; };
-    return toInt(get(buf, i2u(off)));
+fn byteAt(buf: &List<U8>, off: USize) -> U8 [{ }] [{ }] {
+    if off >= size(buf) { return 0u8; };
+    return get(buf, off);
 };
 
-fn load16(buf: &List<U8>, off: I64) -> I64 [{ affirm off >= 0; }] [{ }] {
-    return byteAt(buf, off) + byteAt(buf, off + 1) * 256;
+fn loadU16(buf: &List<U8>, off: USize) -> U16 [{ }] [{ }] {
+    b0 = intrinsic::castU16(byteAt(buf, off));
+    b1 = intrinsic::castU16(byteAt(buf, off +% 1usize));
+    return b0 | (b1 << 8u16);
 };
 
-fn load32(buf: &List<U8>, off: I64) -> I64 [{ affirm off >= 0; }] [{ }] {
-    return load16(buf, off) + load16(buf, off + 2) * 65536;
+fn loadU32(buf: &List<U8>, off: USize) -> U32 [{ }] [{ }] {
+    lo = intrinsic::castU32(loadU16(buf, off));
+    hi = intrinsic::castU32(loadU16(buf, off +% 2usize));
+    return lo | (hi << 16u32);
 };
 
-fn load64(buf: &List<U8>, off: I64) -> I64 [{ affirm off >= 0; }] [{ }] {
-    hi = load32(buf, off + 4);
-    if hi >= 2147483647 { return 0 - 1; };
-    return load32(buf, off) + hi * 4294967296;
+fn loadU64(buf: &List<U8>, off: USize) -> U64 [{ }] [{ }] {
+    lo = intrinsic::castU64(loadU32(buf, off));
+    hi = intrinsic::castU64(loadU32(buf, off +% 4usize));
+    return lo | (hi << 32u64);
 };
 
-fn nameEquals(buf: &List<U8>, n: I64, lit: String) -> Bool [{ affirm n >= 0; }] [{ }] ~ {
+fn nameEquals(buf: &List<U8>, n: USize, lit: String) -> Bool [{ }] [{ }] ~ {
     m = size(&lit.bytes);
-    if i2u(n) != m || m > size(buf) { return false; };
+    if n != m || m > size(buf) { return false; };
     for i in 0usize..m {
-        if toInt(get(buf, i)) != toInt(get(&lit.bytes, i)) { return false; };
+        if get(buf, i) != get(&lit.bytes, i) { return false; };
     };
     return true;
 };
 
-fn forbiddenSymbol(buf: &List<U8>, n: I64) -> Bool [{ affirm n >= 0; }] [{ }] ~ {
+fn forbiddenSymbol(buf: &List<U8>, n: USize) -> Bool [{ }] [{ }] ~ {
     if nameEquals(buf, n, String::fromStr("__libc_start_main")) { return true; };
     if nameEquals(buf, n, String::fromStr("malloc")) { return true; };
     if nameEquals(buf, n, String::fromStr("free")) { return true; };
@@ -121,10 +125,11 @@ impl Clone for NameScan { };
 fn scanName<R: ElfReader>(src: &R, offset: I64, limit: I64) -> NameScan
 [{ affirm offset >= 0; affirm limit > 0; }] [{ }] ~ {
     scanned = 0;
+    chunkMax = u2i(nameChunk());
     let prefix: List<U8> = [];
     while scanned < limit [{ affirm scanned >= 0; affirm scanned <= limit; }] shrinks limit - scanned {
         rem = limit - scanned;
-        want = if rem > nameChunk() { nameChunk() } else { rem };
+        want = if rem > chunkMax { chunkMax } else { rem };
         if want <= 0 { return NameScan { code: 0 - 1, name: [] }; };
         let chunk: List<U8> = [];
         r = src.elfReadAt(offset + scanned, &mut chunk, want);
@@ -135,16 +140,163 @@ fn scanName<R: ElfReader>(src: &R, offset: I64, limit: I64) -> NameScan
         };
         for i in 0usize..i2u(got) {
             b = get(&chunk, i);
-            if toInt(b) = 0 {
+            if b = 0u8 {
                 return NameScan { code: scanned + u2i(i), name: prefix };
             };
-            if u2i(size(&prefix)) < nameChunk() {
+            if size(&prefix) < nameChunk() {
                 prefix.push(b);
             };
         };
         scanned = scanned + got;
     };
     return NameScan { code: 0 - 3, name: [] };
+};
+
+fn auditProgramHeaders<R: ElfReader>(src: &R, fileSizeU: U64, ePhoff: U64, ePhnum: U16) -> AuditResult
+[{ affirm fileSizeU <= 9223372036854775807; affirm ePhnum >= 1; affirm ePhnum <= 128; }] [{ }] ~ {
+    phTableBytes = intrinsic::castU64(ePhnum) * 56u64;
+    if ePhoff < 64u64 || ePhoff > fileSizeU || phTableBytes > fileSizeU - ePhoff {
+        return auditErr(4, String::fromStr("elf-audit: program header table runs past the end of the file"));
+    };
+    phOpt = readExactAt(src, intrinsic::castI64(ePhoff), intrinsic::castI64(phTableBytes));
+    if phOpt is Option::None { return auditErr(2, String::fromStr("elf-audit: cannot read the program headers")); };
+    phBuf = (phOpt as Option::Some).value;
+    phCount = intrinsic::castUSize(ePhnum);
+    for i in 0usize..phCount {
+        p = i * 56usize;
+        pType = loadU32(&phBuf, p);
+        pFlags = loadU32(&phBuf, p + 4usize);
+        pOff = loadU64(&phBuf, p + 8usize);
+        pFileSz = loadU64(&phBuf, p + 32usize);
+        pMemSz = loadU64(&phBuf, p + 40usize);
+        if pType = 3u32 { return auditErr(5, String::fromStr("elf-audit: has a PT_INTERP dynamic interpreter")); };
+        if pType = 2u32 { return auditErr(5, String::fromStr("elf-audit: has a PT_DYNAMIC segment")); };
+        if pOff > fileSizeU || pFileSz > fileSizeU - pOff {
+            return auditErr(4, String::fromStr("elf-audit: segment runs past the end of the file"));
+        };
+        if pType = 1u32 {
+            if pFileSz > pMemSz { return auditErr(4, String::fromStr("elf-audit: load segment holds more file than memory")); };
+            if (pFlags & 2u32) != 0u32 && (pFlags & 1u32) != 0u32 {
+                return auditErr(6, String::fromStr("elf-audit: has a writable and executable load segment"));
+            };
+        };
+    };
+    return auditOk();
+};
+
+fn auditSymtab<R: ElfReader>(src: &R, fileSizeU: U64, symOff: U64, symSize: U64, strOff: U64, strSize: U64) -> AuditResult
+[{ affirm fileSizeU <= 9223372036854775807;
+   affirm symOff <= fileSizeU; affirm symSize <= fileSizeU - symOff;
+   affirm strOff <= fileSizeU; affirm strSize <= fileSizeU - strOff; }] [{ }] ~ {
+    if symSize % 24u64 != 0u64 {
+        return auditErr(4, String::fromStr("elf-audit: symbol table is not a whole number of entries"));
+    };
+    offset = symOff;
+    remBytes = symSize;
+    while remBytes > 0u64 [{ affirm offset <= fileSizeU; affirm remBytes <= fileSizeU - offset; }] shrinks remBytes {
+        chunkBytes = if remBytes > 12288u64 { 12288u64 } else { remBytes };
+        symOpt = readExactAt(src, intrinsic::castI64(offset), intrinsic::castI64(chunkBytes));
+        if symOpt is Option::None {
+            return auditErr(2, String::fromStr("elf-audit: cannot read the symbol table"));
+        };
+        symBuf = (symOpt as Option::Some).value;
+        chunkEntries = intrinsic::castUSize(chunkBytes / 24u64);
+        for j in 0usize..chunkEntries {
+            e = j * 24usize;
+            stName = loadU32(&symBuf, e);
+            stShndx = loadU16(&symBuf, e + 6usize);
+            if stName != 0u32 {
+                stName64 = intrinsic::castU64(stName);
+                if stName64 >= strSize {
+                    return auditErr(4, String::fromStr("elf-audit: symbol name runs past its string table"));
+                };
+                if stShndx = 0u16 {
+                    return auditErr(7, String::fromStr("elf-audit: has an undefined symbol"));
+                };
+                ns = scanName(src, intrinsic::castI64(strOff + stName64), intrinsic::castI64(strSize - stName64));
+                if ns.code = 0 - 1 { return auditErr(2, String::fromStr("elf-audit: cannot read a symbol name")); };
+                if ns.code = 0 - 3 { return auditErr(4, String::fromStr("elf-audit: unterminated symbol name")); };
+                if ns.code >= 0 && i2u(ns.code) < nameChunk() {
+                    if forbiddenSymbol(&ns.name, i2u(ns.code)) {
+                        return auditErr(8, String::fromStr("elf-audit: links a forbidden C runtime symbol"));
+                    };
+                };
+            };
+        };
+        offset = offset + chunkBytes;
+        remBytes = remBytes - chunkBytes;
+    };
+    return auditOk();
+};
+
+fn auditSectionHeaders<R: ElfReader>(src: &R, fileSizeU: U64, eShoff: U64, eShnum: U16) -> AuditResult
+[{ affirm fileSizeU <= 9223372036854775807; affirm eShnum >= 1; affirm eShnum <= 256; }] [{ }] ~ {
+    shTableBytes = intrinsic::castU64(eShnum) * 64u64;
+    if eShoff < 64u64 || eShoff > fileSizeU || shTableBytes > fileSizeU - eShoff {
+        return auditErr(4, String::fromStr("elf-audit: section header table runs past the end of the file"));
+    };
+    shOpt = readExactAt(src, intrinsic::castI64(eShoff), intrinsic::castI64(shTableBytes));
+    if shOpt is Option::None { return auditErr(2, String::fromStr("elf-audit: cannot read the section headers")); };
+    shBuf = (shOpt as Option::Some).value;
+    hasSym = false;
+    symOff = 0u64;
+    symSize = 0u64;
+    symLink = 0u32;
+    shCount = intrinsic::castUSize(eShnum);
+    for i in 0usize..shCount {
+        s = i * 64usize;
+        sType = loadU32(&shBuf, s + 4usize);
+        sOff = loadU64(&shBuf, s + 24usize);
+        sSize = loadU64(&shBuf, s + 32usize);
+        sLink = loadU32(&shBuf, s + 40usize);
+        sEnt = loadU64(&shBuf, s + 56usize);
+        if sType = 6u32 { return auditErr(5, String::fromStr("elf-audit: has a .dynamic section")); };
+        if sType = 11u32 { return auditErr(5, String::fromStr("elf-audit: has a dynamic symbol table")); };
+        if sType != 8u32 && (sOff > fileSizeU || sSize > fileSizeU - sOff) {
+            return auditErr(4, String::fromStr("elf-audit: section runs past the end of the file"));
+        };
+        if sType = 2u32 {
+            if hasSym { return auditErr(4, String::fromStr("elf-audit: has more than one symbol table")); };
+            if sEnt != 24u64 { return auditErr(4, String::fromStr("elf-audit: unsupported symbol entry size")); };
+            hasSym = true;
+            symOff = sOff;
+            symSize = sSize;
+            symLink = sLink;
+        };
+    };
+    if !hasSym || symLink >= intrinsic::castU32(eShnum) {
+        return auditErr(4, String::fromStr("elf-audit: has no symbol table to audit"));
+    };
+    strHdr = intrinsic::castUSize(symLink) * 64usize;
+    if loadU32(&shBuf, strHdr + 4usize) != 3u32 {
+        return auditErr(4, String::fromStr("elf-audit: the symbol table's names are not a string table"));
+    };
+    strOff = loadU64(&shBuf, strHdr + 24usize);
+    strSize = loadU64(&shBuf, strHdr + 32usize);
+    if strSize = 0u64 || strOff > fileSizeU || strSize > fileSizeU - strOff {
+        return auditErr(4, String::fromStr("elf-audit: symbol name table runs past the end of the file"));
+    };
+    if symOff > fileSizeU || symSize > fileSizeU - symOff {
+        return auditErr(4, String::fromStr("elf-audit: symbol table field out of range"));
+    };
+    return auditSymtab(src, fileSizeU, symOff, symSize, strOff, strSize);
+};
+
+fn validateElfIdent(ehdr: &List<U8>) -> AuditResult ~ {
+    if byteAt(ehdr, 0usize) != 0x7fu8
+        || byteAt(ehdr, 1usize) != 0x45u8
+        || byteAt(ehdr, 2usize) != 0x4cu8
+        || byteAt(ehdr, 3usize) != 0x46u8 {
+        return auditErr(3, String::fromStr("elf-audit: not an ELF file"));
+    };
+    if byteAt(ehdr, 4usize) != 2u8 { return auditErr(3, String::fromStr("elf-audit: not ELFCLASS64")); };
+    if byteAt(ehdr, 5usize) != 1u8 { return auditErr(3, String::fromStr("elf-audit: not two's complement little endian")); };
+    if byteAt(ehdr, 6usize) != 1u8 { return auditErr(3, String::fromStr("elf-audit: unsupported ELF identification version")); };
+    if loadU16(ehdr, 16usize) != 2u16 { return auditErr(3, String::fromStr("elf-audit: not a static ET_EXEC executable")); };
+    if loadU16(ehdr, 18usize) != 62u16 { return auditErr(3, String::fromStr("elf-audit: not an x86-64 binary")); };
+    if loadU32(ehdr, 20usize) != 1u32 { return auditErr(3, String::fromStr("elf-audit: unsupported ELF version")); };
+    if loadU16(ehdr, 52usize) != 64u16 { return auditErr(4, String::fromStr("elf-audit: unsupported ELF header size")); };
+    return auditOk();
 };
 
 fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
@@ -158,151 +310,28 @@ fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
     if ehdrOpt is Option::None { return auditErr(2, String::fromStr("elf-audit: cannot read the ELF header")); };
     ehdr = (ehdrOpt as Option::Some).value;
 
-    if byteAt(&ehdr, 0) != 127
-        || byteAt(&ehdr, 1) != 69
-        || byteAt(&ehdr, 2) != 76
-        || byteAt(&ehdr, 3) != 70 {
-        return auditErr(3, String::fromStr("elf-audit: not an ELF file"));
-    };
-    if byteAt(&ehdr, 4) != 2 { return auditErr(3, String::fromStr("elf-audit: not ELFCLASS64")); };
-    if byteAt(&ehdr, 5) != 1 { return auditErr(3, String::fromStr("elf-audit: not two's complement little endian")); };
-    if byteAt(&ehdr, 6) != 1 { return auditErr(3, String::fromStr("elf-audit: unsupported ELF identification version")); };
-    if load16(&ehdr, 16) != 2 { return auditErr(3, String::fromStr("elf-audit: not a static ET_EXEC executable")); };
-    if load16(&ehdr, 18) != 62 { return auditErr(3, String::fromStr("elf-audit: not an x86-64 binary")); };
-    if load32(&ehdr, 20) != 1 { return auditErr(3, String::fromStr("elf-audit: unsupported ELF version")); };
-    if load16(&ehdr, 52) != 64 { return auditErr(4, String::fromStr("elf-audit: unsupported ELF header size")); };
+    idRes = validateElfIdent(&ehdr);
+    if !idRes.ok { return idRes; };
 
-    phoff = load64(&ehdr, 32);
-    shoff = load64(&ehdr, 40);
-    phentsize = load16(&ehdr, 54);
-    phnum = load16(&ehdr, 56);
-    shentsize = load16(&ehdr, 58);
-    shnum = load16(&ehdr, 60);
-    if phnum <= 0 || phnum > 128 || phentsize != 56 {
+    ePhoff = loadU64(&ehdr, 32usize);
+    eShoff = loadU64(&ehdr, 40usize);
+    ePhentsize = loadU16(&ehdr, 54usize);
+    ePhnum = loadU16(&ehdr, 56usize);
+    eShentsize = loadU16(&ehdr, 58usize);
+    eShnum = loadU16(&ehdr, 60usize);
+
+    if ePhnum = 0u16 || ePhnum > 128u16 || ePhentsize != 56u16 {
         return auditErr(4, String::fromStr("elf-audit: unauditable program header table"));
     };
-    if shnum <= 0 || shnum > 256 || shentsize != 64 {
+    if eShnum = 0u16 || eShnum > 256u16 || eShentsize != 64u16 {
         return auditErr(4, String::fromStr("elf-audit: unauditable section header table"));
     };
-    if phoff < 64 || phoff + phnum * 56 > fileSize {
-        return auditErr(4, String::fromStr("elf-audit: program header table runs past the end of the file"));
-    };
-    if shoff < 64 || shoff + shnum * 64 > fileSize {
-        return auditErr(4, String::fromStr("elf-audit: section header table runs past the end of the file"));
-    };
 
-    phOpt = readExactAt(src, phoff, phnum * 56);
-    if phOpt is Option::None { return auditErr(2, String::fromStr("elf-audit: cannot read the program headers")); };
-    phBuf = (phOpt as Option::Some).value;
-    for i in 0usize..i2u(phnum) {
-        p = u2i(i) * 56;
-        pType = load32(&phBuf, p);
-        pFlags = load32(&phBuf, p + 4);
-        pOff = load64(&phBuf, p + 8);
-        pFileSz = load64(&phBuf, p + 32);
-        pMemSz = load64(&phBuf, p + 40);
-        if pOff < 0 || pFileSz < 0 || pMemSz < 0 {
-            return auditErr(4, String::fromStr("elf-audit: segment field out of range"));
-        };
-        if pType = 3 { return auditErr(5, String::fromStr("elf-audit: has a PT_INTERP dynamic interpreter")); };
-        if pType = 2 { return auditErr(5, String::fromStr("elf-audit: has a PT_DYNAMIC segment")); };
-        if pOff > fileSize || pFileSz > fileSize - pOff {
-            return auditErr(4, String::fromStr("elf-audit: segment runs past the end of the file"));
-        };
-        if pType = 1 {
-            if pFileSz > pMemSz { return auditErr(4, String::fromStr("elf-audit: load segment holds more file than memory")); };
-            if intrinsic::bitAnd(pFlags, 2) != 0 && intrinsic::bitAnd(pFlags, 1) != 0 {
-                return auditErr(6, String::fromStr("elf-audit: has a writable and executable load segment"));
-            };
-        };
-    };
-
-    shOpt = readExactAt(src, shoff, shnum * 64);
-    if shOpt is Option::None { return auditErr(2, String::fromStr("elf-audit: cannot read the section headers")); };
-    shBuf = (shOpt as Option::Some).value;
-    symOff = 0;
-    symSize = 0;
-    symLink = 0 - 1;
-    for i in 0usize..i2u(shnum) {
-        s = u2i(i) * 64;
-        sType = load32(&shBuf, s + 4);
-        sOff = load64(&shBuf, s + 24);
-        sSize = load64(&shBuf, s + 32);
-        sLink = load32(&shBuf, s + 40);
-        sEnt = load64(&shBuf, s + 56);
-        if sOff < 0 || sSize < 0 || sEnt < 0 {
-            return auditErr(4, String::fromStr("elf-audit: section field out of range"));
-        };
-        if sType = 6 { return auditErr(5, String::fromStr("elf-audit: has a .dynamic section")); };
-        if sType = 11 { return auditErr(5, String::fromStr("elf-audit: has a dynamic symbol table")); };
-        if sType != 8 && (sOff > fileSize || sSize > fileSize - sOff) {
-            return auditErr(4, String::fromStr("elf-audit: section runs past the end of the file"));
-        };
-        if sType = 2 {
-            if symLink >= 0 { return auditErr(4, String::fromStr("elf-audit: has more than one symbol table")); };
-            if sEnt != 24 { return auditErr(4, String::fromStr("elf-audit: unsupported symbol entry size")); };
-            symOff = sOff;
-            symSize = sSize;
-            symLink = sLink;
-        };
-    };
-    if symLink < 0 || symLink >= shnum {
-        return auditErr(4, String::fromStr("elf-audit: has no symbol table to audit"));
-    };
-    strHdr = symLink * 64;
-    if load32(&shBuf, strHdr + 4) != 3 {
-        return auditErr(4, String::fromStr("elf-audit: the symbol table's names are not a string table"));
-    };
-    strOff = load64(&shBuf, strHdr + 24);
-    strSize = load64(&shBuf, strHdr + 32);
-    if strOff < 0 || strSize <= 0 || strOff > fileSize || strSize > fileSize - strOff {
-        return auditErr(4, String::fromStr("elf-audit: symbol name table runs past the end of the file"));
-    };
-    symCount = symSize / 24;
-    if symCount * 24 != symSize {
-        return auditErr(4, String::fromStr("elf-audit: symbol table is not a whole number of entries"));
-    };
-    if symOff < 0 || symCount < 0 {
-        return auditErr(4, String::fromStr("elf-audit: symbol table field out of range"));
-    };
-
-    done = 0;
-    while done < symCount [{ affirm done >= 0; affirm done <= symCount; }] shrinks symCount - done {
-        remaining = symCount - done;
-        chunk = if remaining > 512 { 512 } else { remaining };
-        chunkOffset = symOff + done * 24;
-        if chunk <= 0 || chunk > remaining || chunkOffset < 0 {
-            return auditErr(4, String::fromStr("elf-audit: symbol table field out of range"));
-        };
-        symOpt = readExactAt(src, chunkOffset, chunk * 24);
-        if symOpt is Option::None {
-            return auditErr(2, String::fromStr("elf-audit: cannot read the symbol table"));
-        };
-        symBuf = (symOpt as Option::Some).value;
-        for j in 0usize..i2u(chunk) {
-            e = u2i(j) * 24;
-            stName = load32(&symBuf, e);
-            stShndx = load16(&symBuf, e + 6);
-            if stName != 0 {
-                if stName < 0 || stName >= strSize {
-                    return auditErr(4, String::fromStr("elf-audit: symbol name runs past its string table"));
-                };
-                if stShndx = 0 {
-                    return auditErr(7, String::fromStr("elf-audit: has an undefined symbol"));
-                };
-                ns = scanName(src, strOff + stName, strSize - stName);
-                if ns.code = 0 - 1 { return auditErr(2, String::fromStr("elf-audit: cannot read a symbol name")); };
-                if ns.code = 0 - 3 { return auditErr(4, String::fromStr("elf-audit: unterminated symbol name")); };
-                if ns.code >= 0 && ns.code < nameChunk() {
-                    if forbiddenSymbol(&ns.name, ns.code) {
-                        return auditErr(8, String::fromStr("elf-audit: links a forbidden C runtime symbol"));
-                    };
-                };
-            };
-        };
-        done = done + chunk;
-    };
-    return auditOk();
+    fileSizeU = intrinsic::castU64(fileSize);
+    if fileSizeU > 9223372036854775807u64 { return auditErr(4, String::fromStr("elf-audit: file size out of range")); };
+    phRes = auditProgramHeaders(src, fileSizeU, ePhoff, ePhnum);
+    if !phRes.ok { return phRes; };
+    return auditSectionHeaders(src, fileSizeU, eShoff, eShnum);
 };
 
 fn auditElfSealedMemfd(mfd: &SealedMemfd) -> AuditResult ~ {

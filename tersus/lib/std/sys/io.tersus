@@ -1,7 +1,11 @@
 // Freestanding Linux x86-64 entry/argv/envp and file I/O (raw openat/read/write/close + System allocator).
 // Zero libc, zero stdio, zero List/Box/String allocations.
 import std::word { toByte, toInt };
-import std::sys::mem { maxAllocBytes, memCopy, memZero, cstrLen, rtLoadWord, rtStoreWord, rtPathBuf, rtThreadsStarted, slotIoLock };
+import std::sys::mem {
+    maxAllocBytes, rawLoadUSize, rawLoadU8, rawStoreU8,
+    memCopy, memZero, cstrLen,
+    rtLoadWord, rtStoreWord, rtLoadUSize, rtStoreUSize, rtPathBuf, rtThreadsStarted, slotIoLock
+};
 import std::sys::linux { oRdonly, oWronlyCreatTrunc, sysOpenAt, sysRead, sysWriteAll, sysClose, rtLockAcquire, rtLockRelease };
 import std::sys::console { rtFailOutOfMemory };
 import std::sys::alloc { systemTryAlloc, systemTryResize, systemResize, systemFree };
@@ -33,7 +37,7 @@ fn rtInitFromStack(sp: I64) -> I64 [{ }] [{ }] {
     d0 = rtStoreWord(slotArgc(), argc);
     d1 = rtStoreWord(slotArgv(), argv);
     d2 = rtStoreWord(slotEnvp(), envp);
-    d3 = rtStoreWord(slotArgCachePtr(), 0);
+    d3 = rtStoreUSize(slotArgCachePtr(), 0usize);
     return 0;
 };
 
@@ -41,7 +45,7 @@ fn rtInitArgs(argc: I64, argv: I64) -> I64 [{ }] [{ }] {
     c = if argc < 0 { 0 } else { argc };
     d0 = rtStoreWord(slotArgc(), c);
     d1 = rtStoreWord(slotArgv(), argv);
-    d2 = rtStoreWord(slotArgCachePtr(), 0);
+    d2 = rtStoreUSize(slotArgCachePtr(), 0usize);
     return 0;
 };
 
@@ -62,54 +66,59 @@ fn rtArgCount() -> I64 [{ }] [{ affirm return >= 0; }] {
 fn rtArgByte(i: I64, j: I64) -> I64 [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] ~ {
     count = rtArgCount();
     if i < 0 || i >= count || j < 0 { return 0 - 1; };
-    argv = rtLoadWord(slotArgv());
-    if argv = 0 { return 0 - 1; };
-    argPtr = intrinsic::rawLoadInt(argv + (i + 1) * 8);
-    if argPtr = 0 { return 0 - 1; };
-    argLen = 0;
+    argv = rtLoadUSize(slotArgv());
+    if argv = 0usize { return 0 - 1; };
+    argPtr = rawLoadUSize(argv +% (intrinsic::castUSize(i) +% 1usize) *% 8usize);
+    if argPtr = 0usize { return 0 - 1; };
+    argLen = 0usize;
     if !rtThreadsStarted() {
-        cachedPtr = rtLoadWord(slotArgCachePtr());
+        cachedPtr = rtLoadUSize(slotArgCachePtr());
         if cachedPtr = argPtr && rtLoadWord(slotArgCacheIdx()) = i {
-            argLen = rtLoadWord(slotArgCacheLen());
+            argLen = rtLoadUSize(slotArgCacheLen());
         } else {
             argLen = cstrLen(argPtr);
             d0 = rtStoreWord(slotArgCacheIdx(), i);
-            d1 = rtStoreWord(slotArgCachePtr(), argPtr);
-            d2 = rtStoreWord(slotArgCacheLen(), argLen);
+            d1 = rtStoreUSize(slotArgCachePtr(), argPtr);
+            d2 = rtStoreUSize(slotArgCacheLen(), argLen);
         };
     } else {
         argLen = cstrLen(argPtr);
     };
-    if j >= argLen { return 0 - 1; };
-    return toInt(intrinsic::rawLoadByte(argPtr + j));
+    ju = intrinsic::castUSize(j);
+    if ju >= argLen { return 0 - 1; };
+    return toInt(rawLoadU8(argPtr +% ju));
 };
 
 // Look up environment variable `name[0..nameLen)` in Linux x86-64 envp.
 // Copies value (plus NUL terminator) into `outBuf[0..outCap)`. Returns length >= 0 on hit, -1 on miss/overflow.
 fn rtEnvLookup(namePtr: I64, nameLen: I64, outBuf: I64, outCap: I64) -> I64 [{ affirm nameLen >= 0; affirm outCap >= 0; }] [{ }] ~ {
-    envp = rtLoadWord(slotEnvp());
-    if envp = 0 || namePtr = 0 || nameLen = 0 { return 0 - 1; };
-    idx = 0;
-    entry = intrinsic::rawLoadInt(envp);
-    while entry != 0 [{ affirm idx >= 0; }] ~ {
+    envp = rtLoadUSize(slotEnvp());
+    if envp = 0usize || namePtr = 0 || nameLen = 0 { return 0 - 1; };
+    nameAddr = intrinsic::bitCastUSize(namePtr);
+    nameLenU = intrinsic::castUSize(nameLen);
+    outAddr = intrinsic::bitCastUSize(outBuf);
+    outCapU = intrinsic::castUSize(outCap);
+    idx = 0usize;
+    entry = rawLoadUSize(envp);
+    while entry != 0usize [{ }] ~ {
         matched = true;
-        k = 0;
-        while k < nameLen && matched [{ affirm k >= 0; affirm k <= nameLen; }] shrinks nameLen - k {
-            eb = toInt(intrinsic::rawLoadByte(entry + k));
-            nb = toInt(intrinsic::rawLoadByte(namePtr + k));
-            if eb = 0 || eb != nb { matched = false; };
-            k = k + 1;
+        k = 0usize;
+        while k < nameLenU && matched [{ affirm k <= nameLenU; }] shrinks nameLenU - k {
+            eb = rawLoadU8(entry +% k);
+            nb = rawLoadU8(nameAddr +% k);
+            if eb = 0u8 || eb != nb { matched = false; };
+            k = k + 1usize;
         };
-        if matched && toInt(intrinsic::rawLoadByte(entry + nameLen)) = 61 {
-            valPtr = entry + nameLen + 1;
+        if matched && rawLoadU8(entry +% nameLenU) = 61u8 {
+            valPtr = entry +% nameLenU +% 1usize;
             vlen = cstrLen(valPtr);
-            if vlen >= outCap { return 0 - 1; };
-            d0 = memCopy(outBuf, valPtr, vlen);
-            d1 = intrinsic::rawStoreByte(outBuf + vlen, toByte(0));
-            return vlen;
+            if vlen >= outCapU || vlen > 9223372036854775807usize { return 0 - 1; };
+            d0 = memCopy(outAddr, valPtr, vlen);
+            d1 = rawStoreU8(outAddr +% vlen, 0u8);
+            return intrinsic::castI64(vlen);
         };
-        idx = idx + 1;
-        entry = intrinsic::rawLoadInt(envp + idx * 8);
+        idx = idx +% 1usize;
+        entry = rawLoadUSize(envp +% idx *% 8usize);
     };
     return 0 - 1;
 };
@@ -137,11 +146,11 @@ fn rtFileLoad() -> I64 [{ }] [{ affirm return >= 0 - 1; }] ~ {
     if plen > 4095 { plen = 4095; };
     d0 = intrinsic::rawStoreByte(rtPathBuf() + plen, toByte(0));
     d1 = rtStoreWord(slotPathLen(), 0);
-    oldPtr = rtLoadWord(slotLoadedPtr());
-    if oldPtr != 0 {
+    oldPtr = rtLoadUSize(slotLoadedPtr());
+    if oldPtr != 0usize {
         d2 = systemFree(oldPtr);
-        d3 = rtStoreWord(slotLoadedPtr(), 0);
-        d4 = rtStoreWord(slotLoadedLen(), 0);
+        d3 = rtStoreUSize(slotLoadedPtr(), 0usize);
+        d4 = rtStoreUSize(slotLoadedLen(), 0usize);
     };
     if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 {
         du0 = rtLockRelease(slotIoLock());
@@ -152,25 +161,26 @@ fn rtFileLoad() -> I64 [{ }] [{ affirm return >= 0 - 1; }] ~ {
         du1 = rtLockRelease(slotIoLock());
         return 0 - 1;
     };
-    cap = 4096;
-    len = 0;
+    cap = 4096usize;
+    len = 0usize;
     contents = systemTryAlloc(cap);
-    if contents = 0 {
+    if contents = 0usize {
         dc = sysClose(fd);
         du2 = rtLockRelease(slotIoLock());
         return 0 - 1;
     };
     failed = 0;
     done = 0;
-    while done = 0 [{ affirm len >= 0; affirm cap > 0; affirm len <= cap; }] ~ {
+    while done = 0 [{ affirm cap > 0; affirm len <= cap; affirm cap <= 4611686018427387903; }] ~ {
         if len = cap {
-            if cap > maxAllocBytes() / 2 {
+            if cap > 2305843009213693951usize {
                 failed = 1;
                 done = 1;
             } else {
-                newCap = cap * 2;
+                newCap = cap + cap;
+                affirm newCap <= 4611686018427387903;
                 grown = systemTryResize(contents, newCap);
-                if grown = 0 {
+                if grown = 0usize {
                     failed = 1;
                     done = 1;
                 } else {
@@ -180,21 +190,28 @@ fn rtFileLoad() -> I64 [{ }] [{ affirm return >= 0 - 1; }] ~ {
             };
         };
         if done = 0 {
-            got = sysRead(fd, contents + len, cap - len);
-            if got < 0 {
-                failed = 1;
-                done = 1;
-            } else {
-                if got = 0 {
+            if len <= cap && cap <= 4611686018427387903usize {
+                rem = cap - len;
+                got = sysRead(fd, intrinsic::bitCastI64(contents +% len), intrinsic::castI64(rem));
+                if got < 0 {
+                    failed = 1;
                     done = 1;
                 } else {
-                    if got > cap - len {
-                        failed = 1;
+                    if got = 0 {
                         done = 1;
                     } else {
-                        len = len + got;
+                        gotU = intrinsic::castUSize(got);
+                        if gotU > rem {
+                            failed = 1;
+                            done = 1;
+                        } else {
+                            len = len + gotU;
+                        };
                     };
                 };
+            } else {
+                failed = 1;
+                done = 1;
             };
         };
     };
@@ -204,45 +221,56 @@ fn rtFileLoad() -> I64 [{ }] [{ affirm return >= 0 - 1; }] ~ {
         du3 = rtLockRelease(slotIoLock());
         return 0 - 1;
     };
-    d5 = rtStoreWord(slotLoadedPtr(), contents);
-    d6 = rtStoreWord(slotLoadedLen(), len);
+    d5 = rtStoreUSize(slotLoadedPtr(), contents);
+    d6 = rtStoreUSize(slotLoadedLen(), len);
     du4 = rtLockRelease(slotIoLock());
-    return len;
+    return intrinsic::castI64(len);
 };
 
 fn rtFileByte(index: I64) -> I64 [{ }] [{ affirm return >= 0 - 1; affirm return < 256; }] ~ {
     dl = rtLockAcquire(slotIoLock());
-    len = rtLoadWord(slotLoadedLen());
-    ptr = rtLoadWord(slotLoadedPtr());
-    if ptr = 0 || index < 0 || index >= len {
+    len = rtLoadUSize(slotLoadedLen());
+    ptr = rtLoadUSize(slotLoadedPtr());
+    if ptr = 0usize || index < 0 || intrinsic::castUSize(index) >= len {
         du0 = rtLockRelease(slotIoLock());
         return 0 - 1;
     };
-    res = toInt(intrinsic::rawLoadByte(ptr + index));
+    res = toInt(rawLoadU8(ptr +% intrinsic::castUSize(index)));
     du1 = rtLockRelease(slotIoLock());
     return res;
 };
 
 fn rtStoreByte(byte: I64) -> I64 [{ }] [{ affirm return >= 0; }] ~ {
     dl = rtLockAcquire(slotIoLock());
-    len = rtLoadWord(slotStoredLen());
-    cap = rtLoadWord(slotStoredCap());
-    ptr = rtLoadWord(slotStoredPtr());
-    if len < 0 { len = 0; };
-    if cap < 0 { cap = 0; };
+    len = rtLoadUSize(slotStoredLen());
+    cap = rtLoadUSize(slotStoredCap());
+    ptr = rtLoadUSize(slotStoredPtr());
+    if len > 4611686018427387902usize {
+        du0 = rtLockRelease(slotIoLock());
+        df = rtFailOutOfMemory();
+        return 0;
+    };
     if len >= cap {
-        newCap = if cap = 0 { 4096 } else { if cap > maxAllocBytes() / 2 { rtFailOutOfMemory() } else { cap * 2 } };
+        newCap = 4096usize;
+        if cap != 0usize {
+            if cap > 2305843009213693951usize {
+                du1 = rtLockRelease(slotIoLock());
+                df = rtFailOutOfMemory();
+                return 0;
+            };
+            newCap = cap + cap;
+        };
         ptr = systemResize(ptr, newCap);
-        d0 = rtStoreWord(slotStoredPtr(), ptr);
-        d1 = rtStoreWord(slotStoredCap(), newCap);
+        d0 = rtStoreUSize(slotStoredPtr(), ptr);
+        d1 = rtStoreUSize(slotStoredCap(), newCap);
         cap = newCap;
     };
     b = intrinsic::bitAnd(byte, 255);
-    d2 = intrinsic::rawStoreByte(ptr + len, toByte(b));
-    len = len + 1;
-    d3 = rtStoreWord(slotStoredLen(), len);
+    d2 = rawStoreU8(ptr +% len, toByte(b));
+    len = len + 1usize;
+    d3 = rtStoreUSize(slotStoredLen(), len);
     du = rtLockRelease(slotIoLock());
-    return len;
+    return intrinsic::castI64(len);
 };
 
 fn rtFileStore() -> I64 [{ }] [{ affirm return >= 0 - 1; affirm return <= 0; }] ~ {
@@ -252,8 +280,8 @@ fn rtFileStore() -> I64 [{ }] [{ affirm return >= 0 - 1; affirm return <= 0; }] 
     if plen > 4095 { plen = 4095; };
     d0 = intrinsic::rawStoreByte(rtPathBuf() + plen, toByte(0));
     d1 = rtStoreWord(slotPathLen(), 0);
-    len = rtLoadWord(slotStoredLen());
-    d2 = rtStoreWord(slotStoredLen(), 0);
+    len = rtLoadUSize(slotStoredLen());
+    d2 = rtStoreUSize(slotStoredLen(), 0usize);
     if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 {
         du0 = rtLockRelease(slotIoLock());
         return 0 - 1;
@@ -264,9 +292,9 @@ fn rtFileStore() -> I64 [{ }] [{ affirm return >= 0 - 1; affirm return <= 0; }] 
         return 0 - 1;
     };
     ok = true;
-    if len > 0 {
-        ptr = rtLoadWord(slotStoredPtr());
-        if ptr = 0 || sysWriteAll(fd, ptr, len) != 0 { ok = false; };
+    if len > 0usize {
+        ptr = rtLoadUSize(slotStoredPtr());
+        if ptr = 0usize || len > 4611686018427387903usize || sysWriteAll(fd, intrinsic::bitCastI64(ptr), intrinsic::castI64(len)) != 0 { ok = false; };
     };
     closed = sysClose(fd);
     du2 = rtLockRelease(slotIoLock());
@@ -278,7 +306,7 @@ fn rtFileLoadBytes(pathPtr: I64, pathLen: I64) -> I64 [{ }] [{ affirm return >= 
     if pathPtr = 0 || pathLen <= 0 { return 0 - 1; };
     plen = if pathLen > 4095 { 4095 } else { pathLen };
     dl = rtLockAcquire(slotIoLock());
-    d0 = memCopy(rtPathBuf(), pathPtr, plen);
+    d0 = memCopy(intrinsic::bitCastUSize(rtPathBuf()), intrinsic::bitCastUSize(pathPtr), intrinsic::castUSize(plen));
     d1 = rtStoreWord(slotPathLen(), plen);
     du = rtLockRelease(slotIoLock());
     return rtFileLoad();
@@ -286,18 +314,20 @@ fn rtFileLoadBytes(pathPtr: I64, pathLen: I64) -> I64 [{ }] [{ affirm return >= 
 
 fn rtFileCopyBytes(dstPtr: I64, n: I64) -> I64 [{ }] [{ affirm return >= 0; }] ~ {
     if dstPtr = 0 || n <= 0 { return 0; };
+    nU = intrinsic::castUSize(n);
+    dstAddr = intrinsic::bitCastUSize(dstPtr);
     dl = rtLockAcquire(slotIoLock());
-    ptr = rtLoadWord(slotLoadedPtr());
-    len = rtLoadWord(slotLoadedLen());
-    copied = 0;
-    if ptr != 0 && len > 0 {
-        k = if n < len { n } else { len };
-        d0 = memCopy(dstPtr, ptr, k);
+    ptr = rtLoadUSize(slotLoadedPtr());
+    len = rtLoadUSize(slotLoadedLen());
+    copied = 0usize;
+    if ptr != 0usize && len > 0usize {
+        k = if nU < len { nU } else { len };
+        d0 = memCopy(dstAddr, ptr, k);
         copied = k;
     };
     du = rtLockRelease(slotIoLock());
-    if copied < n {
-        dz = memZero(dstPtr + copied, n - copied);
+    if copied < nU {
+        dz = memZero(dstAddr +% copied, nU - copied);
     };
     return n;
 };
@@ -306,7 +336,7 @@ fn rtFileWriteBytes(pathPtr: I64, pathLen: I64, dataPtr: I64, dataLen: I64) -> I
     if pathPtr = 0 || pathLen <= 0 || dataLen < 0 { return 0 - 1; };
     plen = if pathLen > 4095 { 4095 } else { pathLen };
     dl = rtLockAcquire(slotIoLock());
-    d0 = memCopy(rtPathBuf(), pathPtr, plen);
+    d0 = memCopy(intrinsic::bitCastUSize(rtPathBuf()), intrinsic::bitCastUSize(pathPtr), intrinsic::castUSize(plen));
     d1 = intrinsic::rawStoreByte(rtPathBuf() + plen, toByte(0));
     d2 = rtStoreWord(slotPathLen(), 0);
     if toInt(intrinsic::rawLoadByte(rtPathBuf())) = 0 {
@@ -330,18 +360,18 @@ fn rtFileWriteBytes(pathPtr: I64, pathLen: I64, dataPtr: I64, dataLen: I64) -> I
 
 fn rtCleanupIoBuffers() -> I64 [{ }] [{ }] ~ {
     dl = rtLockAcquire(slotIoLock());
-    lp = rtLoadWord(slotLoadedPtr());
-    if lp != 0 {
+    lp = rtLoadUSize(slotLoadedPtr());
+    if lp != 0usize {
         d0 = systemFree(lp);
-        d1 = rtStoreWord(slotLoadedPtr(), 0);
-        d2 = rtStoreWord(slotLoadedLen(), 0);
+        d1 = rtStoreUSize(slotLoadedPtr(), 0usize);
+        d2 = rtStoreUSize(slotLoadedLen(), 0usize);
     };
-    sp = rtLoadWord(slotStoredPtr());
-    if sp != 0 {
+    sp = rtLoadUSize(slotStoredPtr());
+    if sp != 0usize {
         d3 = systemFree(sp);
-        d4 = rtStoreWord(slotStoredPtr(), 0);
-        d5 = rtStoreWord(slotStoredLen(), 0);
-        d6 = rtStoreWord(slotStoredCap(), 0);
+        d4 = rtStoreUSize(slotStoredPtr(), 0usize);
+        d5 = rtStoreUSize(slotStoredLen(), 0usize);
+        d6 = rtStoreUSize(slotStoredCap(), 0usize);
     };
     du = rtLockRelease(slotIoLock());
     return 0;

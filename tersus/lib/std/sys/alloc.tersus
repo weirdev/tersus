@@ -1,6 +1,6 @@
 // Tersus allocators built directly from raw OS pages and fixed storage, with no List/Box allocations.
 // Follows ALLOCATORS.md:
-//   - System: global size-class free lists (16..512 bytes cut from 1 MiB raw mmap chunks) + direct mmap/munmap for large blocks.
+//   - System: global size-class free lists (16..512 bytes cut from 4 MiB raw mmap chunks) + direct mmap/munmap for large blocks.
 //   - Checked: raw-page guard-page allocator replacing -DTERSUS_CHECK and Valgrind bounds/UAF/double-free/leak checks.
 //     Layout per checked allocation:
 //       Page 0 (metaPage = pageAlignDown(userPtr) - 4096): [state, reqSize, alignedSize, dataBytes, userPtr, totalMapped]
@@ -10,9 +10,14 @@
 //       PROT_NONE (hardware SIGSEGV on use-after-free read/write while keeping metaPage readable to diagnose double-free/grow).
 //   - Arena: local bump allocator over raw mmap chunks (reclaims/grows last block, bulk reset & destroy).
 //   - Fixed: local bump allocator over caller-supplied fixed storage (zero syscalls, explicit tryAlloc failure).
-import std::word { toByte, toInt };
-import std::sys::mem { maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown, memCopy, memSet, rtLoadWord, rtStoreWord, rtWordAddr, rtThreadsStarted, slotThreadsStarted, slotAllocLock, slotAllocCacheList, slotAllocStatsEnabled, slotAllocCalls, slotAllocBytes, slotFreeCalls, slotLargeAllocCalls, slotLargeAllocBytes };
-import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, pageRemap, rtLockAcquire, rtLockRelease };
+import std::sys::mem {
+    maxAllocBytes, checkedSlotBytes, alignUp, pageAlignDown,
+    rawLoadUSize, rawStoreUSize, rawLoadI64, rawStoreI64, rawLoadU8,
+    memCopy, memSet, rtLoadWord, rtStoreWord, rtLoadUSize, rtStoreUSize, rtWordAddr,
+    slotThreadsStarted, slotAllocLock, slotAllocCacheList,
+    slotAllocStatsEnabled, slotAllocCalls, slotAllocBytes, slotFreeCalls, slotLargeAllocCalls, slotLargeAllocBytes
+};
+import std::sys::linux { protNone, isSysError, pageAllocRaw, pageFreeRaw, pageProtectRaw, pageRemapRaw, rtLockAcquire, rtLockRelease };
 import std::sys::console { slotStopped, rtFailOutOfMemory, rtMemoryCheckFailedCode, rtMemoryLeakFailed };
 
 // Runtime state word indices for System and Checked allocators
@@ -23,228 +28,230 @@ fn slotCheckMode() -> I64 [{ }] [{ affirm return = 36; }] { return 36; };
 fn slotLiveBlocks() -> I64 [{ }] [{ affirm return = 37; }] { return 37; };
 
 // Constants
-fn smallStep() -> I64 [{ }] [{ affirm return = 16; }] { return 16; };
-fn smallClasses() -> I64 [{ }] [{ affirm return = 32; }] { return 32; };
-fn maxPoolClass() -> I64 [{ }] [{ affirm return = 43; }] { return 43; };
-fn chunkBytes() -> I64 [{ }] [{ affirm return = 4194304; }] { return 4194304; };
+fn smallStep() -> USize [{ }] [{ affirm return = 16; }] { return 16usize; };
+fn smallClasses() -> USize [{ }] [{ affirm return = 32; }] { return 32usize; };
+fn maxPoolClass() -> USize [{ }] [{ affirm return = 43; }] { return 43usize; };
+fn chunkBytes() -> USize [{ }] [{ affirm return = 4194304; }] { return 4194304usize; };
 fn blockMagicLive() -> I64 [{ }] [{ }] { return 1296490784588042750; };
 fn blockMagicFreed() -> I64 [{ }] [{ }] { return 1366337425251013; };
 
 // Map pool class 1..43 to its rtState word index (1..32 -> 1..32; 33..43 -> 51..61).
-fn classSlot(c: I64) -> I64 [{ affirm c >= 1; affirm c <= 43; }] [{ affirm return >= 1; affirm return < 64; }] {
-    if c <= 32 { return c; };
-    return 51 + (c - 33);
+fn classSlot(c: USize) -> I64 [{ affirm c >= 1; affirm c <= 43; }] [{ affirm return >= 1; affirm return < 64; }] {
+    ci = intrinsic::castI64(c);
+    if ci <= 32 { return ci; };
+    return 51 + (ci - 33);
 };
 
 // Usable payload capacity for pool class 1..43: 16..512 (step 16) and 1 KiB..1 MiB (powers of 2).
-fn classCapacity(c: I64) -> I64 [{ affirm c >= 1; affirm c <= 43; }] [{ affirm return >= 16; affirm return <= 1048576; }] {
-    if c <= 32 { return c * 16; };
-    if c = 33 { return 1024; };
-    if c = 34 { return 2048; };
-    if c = 35 { return 4096; };
-    if c = 36 { return 8192; };
-    if c = 37 { return 16384; };
-    if c = 38 { return 32768; };
-    if c = 39 { return 65536; };
-    if c = 40 { return 131072; };
-    if c = 41 { return 262144; };
-    if c = 42 { return 524288; };
-    return 1048576;
+fn classCapacity(c: USize) -> USize [{ affirm c >= 1; affirm c <= 43; }] [{ affirm return >= 16; affirm return <= 1048576; }] {
+    if c <= 32usize { return c * 16usize; };
+    if c = 33usize { return 1024usize; };
+    if c = 34usize { return 2048usize; };
+    if c = 35usize { return 4096usize; };
+    if c = 36usize { return 8192usize; };
+    if c = 37usize { return 16384usize; };
+    if c = 38usize { return 32768usize; };
+    if c = 39usize { return 65536usize; };
+    if c = 40usize { return 131072usize; };
+    if c = 41usize { return 262144usize; };
+    if c = 42usize { return 524288usize; };
+    return 1048576usize;
 };
 
 // Pick pool class 1..43 for requested byte size `req >= 1`, or 0 for direct mmap (> 1 MiB).
-fn classForSize(req: I64) -> I64 [{ affirm req >= 1; }] [{ affirm return >= 0; affirm return <= 43; }] {
-    if req <= 512 { return (req + 15) / 16; };
-    if req <= 32768 {
-        if req <= 4096 {
-            if req <= 1024 { return 33; };
-            if req <= 2048 { return 34; };
-            return 35;
+fn classForSize(req: USize) -> USize [{ affirm req >= 1; }] [{ affirm return <= 43; }] {
+    if req <= 512usize { return (req + 15usize) / 16usize; };
+    if req <= 32768usize {
+        if req <= 4096usize {
+            if req <= 1024usize { return 33usize; };
+            if req <= 2048usize { return 34usize; };
+            return 35usize;
         };
-        if req <= 8192 { return 36; };
-        if req <= 16384 { return 37; };
-        return 38;
+        if req <= 8192usize { return 36usize; };
+        if req <= 16384usize { return 37usize; };
+        return 38usize;
     };
-    if req <= 65536 { return 39; };
-    if req <= 131072 { return 40; };
-    if req <= 262144 { return 41; };
-    if req <= 524288 { return 42; };
-    if req <= 1048576 { return 43; };
-    return 0;
+    if req <= 65536usize { return 39usize; };
+    if req <= 131072usize { return 40usize; };
+    if req <= 262144usize { return 41usize; };
+    if req <= 524288usize { return 42usize; };
+    if req <= 1048576usize { return 43usize; };
+    return 0usize;
 };
 
-// Diagnostics helpers (implemented in io.tersus; called on OOM or memory check failure)
-fn failOutOfMemory() -> I64 [{ }] [{ }] ~ {
-    return rtFailOutOfMemory();
+// Diagnostics helper (exits process on OOM)
+fn failOutOfMemory() -> USize [{ }] [{ }] ~ {
+    d = rtFailOutOfMemory();
+    return 0usize;
 };
 
 // ---------------- Per-thread size-class cache (lock-free fast path in multithreaded processes) ----------------
 //
-// Each thread lazily acquires one 4 KiB page via pageAlloc(4096):
+// Each thread lazily acquires one 4 KiB page via pageAllocRaw(4096):
 //   +0  prevCache (doubly-linked list anchored at slotAllocCacheList(), guarded by slotAllocLock())
 //   +8  nextCache
 //   +16 tlsSlotAddr (back-pointer zeroed on process-exit teardown)
-//   +64 + sizeClass * 16: { head: i64, count: i64 } for sizeClass 1..39 (bytes 80..703).
+//   +64 + sizeClass * 16: { head: USize, count: USize } for sizeClass 1..39 (bytes 80..703).
 // Fast-path alloc/free does zero atomic RMWs; refill/drain batches amortize slotAllocLock() by 4-32x.
 
-fn batchForClass(c: I64) -> I64 [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 4; affirm return <= 32; }] {
-    if c <= 24 { return 32; };
-    if c <= 32 { return 16; };
-    if c <= 38 { return 8; };
-    return 4;
+fn batchForClass(c: USize) -> USize [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 4; affirm return <= 32; }] {
+    if c <= 24usize { return 32usize; };
+    if c <= 32usize { return 16usize; };
+    if c <= 38usize { return 8usize; };
+    return 4usize;
 };
 
-fn maxForClass(c: I64) -> I64 [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 8; affirm return <= 64; }] {
-    return batchForClass(c) * 2;
+fn maxForClass(c: USize) -> USize [{ affirm c >= 1; affirm c <= 39; }] [{ affirm return >= 8; affirm return <= 64; }] {
+    return batchForClass(c) * 2usize;
 };
 
-fn allocThreadCache(tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
-    if tlsSlot = 0 { return 0; };
-    cache = pageAlloc(4096);
-    if cache = 0 { return 0; };
-    dT = intrinsic::rawStoreInt(cache + 16, tlsSlot);
+fn allocThreadCache(tlsSlot: USize) -> USize [{ }] [{ }] ~ {
+    if tlsSlot = 0usize { return 0usize; };
+    cache = pageAllocRaw(4096usize);
+    if cache = 0usize { return 0usize; };
+    dT = rawStoreUSize(cache +% 16usize, tlsSlot);
     dl0 = rtLockAcquire(slotAllocLock());
-    oldHead = rtLoadWord(slotAllocCacheList());
-    d0 = intrinsic::rawStoreInt(cache, 0);
-    d1 = intrinsic::rawStoreInt(cache + 8, oldHead);
-    if oldHead != 0 {
-        d2 = intrinsic::rawStoreInt(oldHead, cache);
+    oldHead = rtLoadUSize(slotAllocCacheList());
+    d0 = rawStoreUSize(cache, 0usize);
+    d1 = rawStoreUSize(cache +% 8usize, oldHead);
+    if oldHead != 0usize {
+        d2 = rawStoreUSize(oldHead, cache);
     };
-    d3 = rtStoreWord(slotAllocCacheList(), cache);
+    d3 = rtStoreUSize(slotAllocCacheList(), cache);
     du0 = rtLockRelease(slotAllocLock());
-    d4 = intrinsic::rawStoreInt(tlsSlot, cache);
+    d4 = rawStoreUSize(tlsSlot, cache);
     return cache;
 };
 
-fn refillThreadBin(cache: I64, sizeClass: I64, req: I64) -> I64 [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
+fn refillThreadBin(cache: USize, sizeClass: USize, req: USize) -> USize [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
     batch = batchForClass(sizeClass);
     slot = classSlot(sizeClass);
-    bin = cache + 64 + sizeClass * 16;
-    localHead = 0;
-    localCount = 0;
+    bin = cache +% 64usize +% sizeClass * 16usize;
+    localHead = 0usize;
+    localCount = 0usize;
 
     dl0 = rtLockAcquire(slotAllocLock());
-    gHead = rtLoadWord(slot);
-    while gHead != 0 && localCount < batch [{ affirm localCount >= 0; affirm localCount <= batch; }] shrinks batch - localCount {
-        nxt = intrinsic::rawLoadInt(gHead);
-        dL = intrinsic::rawStoreInt(gHead, localHead);
+    gHead = rtLoadUSize(slot);
+    while gHead != 0usize && localCount < batch [{ affirm localCount <= batch; }] shrinks batch - localCount {
+        nxt = rawLoadUSize(gHead);
+        dL = rawStoreUSize(gHead, localHead);
         localHead = gHead;
-        localCount = localCount + 1;
+        localCount = localCount + 1usize;
         gHead = nxt;
     };
-    dG = rtStoreWord(slot, gHead);
+    dG = rtStoreUSize(slot, gHead);
 
     if localCount < batch {
-        total = 16 + classCapacity(sizeClass);
-        cnext = rtLoadWord(slotChunkNext());
-        cend = rtLoadWord(slotChunkEnd());
-        if cnext = 0 || cend - cnext < total {
-            chunk = pageAlloc(chunkBytes());
-            if chunk != 0 {
-                prevChunk = rtLoadWord(slotLastChunk());
-                d1 = intrinsic::rawStoreInt(chunk, prevChunk);
-                d2 = rtStoreWord(slotLastChunk(), chunk);
-                cnext = chunk + 16;
-                cend = chunk + chunkBytes();
-                d3 = rtStoreWord(slotChunkEnd(), cend);
+        total = 16usize + classCapacity(sizeClass);
+        cnext = rtLoadUSize(slotChunkNext());
+        cend = rtLoadUSize(slotChunkEnd());
+        if cnext = 0usize || cend < cnext || cend - cnext < total {
+            chunk = pageAllocRaw(chunkBytes());
+            if chunk != 0usize {
+                prevChunk = rtLoadUSize(slotLastChunk());
+                d1 = rawStoreUSize(chunk, prevChunk);
+                d2 = rtStoreUSize(slotLastChunk(), chunk);
+                cnext = chunk +% 16usize;
+                cend = chunk +% chunkBytes();
+                d3 = rtStoreUSize(slotChunkEnd(), cend);
             };
         };
-        if cnext != 0 && cend - cnext >= total {
-            while localCount < batch && cend - cnext >= total [{ affirm localCount >= 0; affirm localCount <= batch; }] shrinks batch - localCount {
+        if cnext != 0usize && cend >= cnext && cend - cnext >= total {
+            while localCount < batch && cend >= cnext && cend - cnext >= total [{ affirm localCount <= batch; }] shrinks batch - localCount {
                 hdr = cnext;
-                cnext = cnext + total;
-                d5 = intrinsic::rawStoreInt(hdr, sizeClass);
-                blk = hdr + 16;
-                dL2 = intrinsic::rawStoreInt(blk, localHead);
+                cnext = cnext +% total;
+                d5 = rawStoreUSize(hdr, sizeClass);
+                blk = hdr +% 16usize;
+                dL2 = rawStoreUSize(blk, localHead);
                 localHead = blk;
-                localCount = localCount + 1;
+                localCount = localCount + 1usize;
             };
-            d4 = rtStoreWord(slotChunkNext(), cnext);
+            d4 = rtStoreUSize(slotChunkNext(), cnext);
         };
     };
     du0 = rtLockRelease(slotAllocLock());
 
-    if localHead = 0 { return 0; };
-    rest = intrinsic::rawLoadInt(localHead);
-    dB0 = intrinsic::rawStoreInt(bin, rest);
-    dB1 = intrinsic::rawStoreInt(bin + 8, localCount - 1);
-    dR = intrinsic::rawStoreInt(localHead - 8, req);
+    if localHead = 0usize { return 0usize; };
+    rest = rawLoadUSize(localHead);
+    dB0 = rawStoreUSize(bin, rest);
+    dB1 = rawStoreUSize(bin +% 8usize, if localCount > 0usize { localCount - 1usize } else { 0usize });
+    dR = rawStoreUSize(localHead -% 8usize, req);
     return localHead;
 };
 
-fn drainThreadBin(bin: I64, sizeClass: I64) -> I64 [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
+fn drainThreadBin(bin: USize, sizeClass: USize) -> I64 [{ affirm sizeClass >= 1; affirm sizeClass <= 39; }] [{ }] ~ {
     batch = batchForClass(sizeClass);
-    head = intrinsic::rawLoadInt(bin);
-    if head = 0 { return 0; };
-    cnt = intrinsic::rawLoadInt(bin + 8);
+    head = rawLoadUSize(bin);
+    if head = 0usize { return 0; };
+    cnt = rawLoadUSize(bin +% 8usize);
     cur = head;
-    moved = 1;
+    moved = 1usize;
     while moved < batch [{ affirm moved >= 1; affirm moved <= batch; }] shrinks batch - moved {
-        nxt = intrinsic::rawLoadInt(cur);
-        if nxt = 0 {
+        nxt = rawLoadUSize(cur);
+        if nxt = 0usize {
             moved = batch;
         } else {
             cur = nxt;
-            moved = moved + 1;
+            moved = moved + 1usize;
         };
     };
-    remHead = intrinsic::rawLoadInt(cur);
-    remCnt = if cnt > batch { cnt - batch } else { 0 };
-    if remHead = 0 { remCnt = 0; };
-    dB0 = intrinsic::rawStoreInt(bin, remHead);
-    dB1 = intrinsic::rawStoreInt(bin + 8, remCnt);
+    remHead = rawLoadUSize(cur);
+    remCnt = if cnt > batch { cnt - batch } else { 0usize };
+    if remHead = 0usize { remCnt = 0usize; };
+    dB0 = rawStoreUSize(bin, remHead);
+    dB1 = rawStoreUSize(bin +% 8usize, remCnt);
 
     dl0 = rtLockAcquire(slotAllocLock());
     slot = classSlot(sizeClass);
-    gHead = rtLoadWord(slot);
-    dT = intrinsic::rawStoreInt(cur, gHead);
-    dG = rtStoreWord(slot, head);
+    gHead = rtLoadUSize(slot);
+    dT = rawStoreUSize(cur, gHead);
+    dG = rtStoreUSize(slot, head);
     du0 = rtLockRelease(slotAllocLock());
     return 0;
 };
 
-fn allocThreadExit(tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
-    if tlsSlot = 0 { return 0; };
-    cache = intrinsic::rawLoadInt(tlsSlot);
-    if cache = 0 { return 0; };
-    dZ = intrinsic::rawStoreInt(tlsSlot, 0);
+fn allocThreadExit(tlsSlot: USize) -> I64 [{ }] [{ }] ~ {
+    if tlsSlot = 0usize { return 0; };
+    cache = rawLoadUSize(tlsSlot);
+    if cache = 0usize { return 0; };
+    dZ = rawStoreUSize(tlsSlot, 0usize);
 
     dl0 = rtLockAcquire(slotAllocLock());
-    c = 1;
-    while c <= 39 [{ affirm c >= 1; affirm c <= 40; }] shrinks 40 - c {
-        bin = cache + 64 + c * 16;
-        head = intrinsic::rawLoadInt(bin);
-        if head != 0 {
+    c = 1usize;
+    while c <= 39usize [{ affirm c >= 1; affirm c <= 40; }] shrinks 40 - c {
+        bin = cache +% 64usize +% c * 16usize;
+        head = rawLoadUSize(bin);
+        if head != 0usize {
             cur = head;
-            nxt = intrinsic::rawLoadInt(cur);
-            while nxt != 0 [{ }] ~ {
+            nxt = rawLoadUSize(cur);
+            while nxt != 0usize [{ }] ~ {
                 cur = nxt;
-                nxt = intrinsic::rawLoadInt(cur);
+                nxt = rawLoadUSize(cur);
             };
             slot = classSlot(c);
-            gHead = rtLoadWord(slot);
-            dT = intrinsic::rawStoreInt(cur, gHead);
-            dG = rtStoreWord(slot, head);
+            gHead = rtLoadUSize(slot);
+            dT = rawStoreUSize(cur, gHead);
+            dG = rtStoreUSize(slot, head);
         };
-        c = c + 1;
+        c = c + 1usize;
     };
-    prevC = intrinsic::rawLoadInt(cache);
-    nextC = intrinsic::rawLoadInt(cache + 8);
-    if prevC != 0 {
-        dP = intrinsic::rawStoreInt(prevC + 8, nextC);
+    prevC = rawLoadUSize(cache);
+    nextC = rawLoadUSize(cache +% 8usize);
+    if prevC != 0usize {
+        dP = rawStoreUSize(prevC +% 8usize, nextC);
     } else {
-        dH = rtStoreWord(slotAllocCacheList(), nextC);
+        dH = rtStoreUSize(slotAllocCacheList(), nextC);
     };
-    if nextC != 0 {
-        dN = intrinsic::rawStoreInt(nextC, prevC);
+    if nextC != 0usize {
+        dN = rawStoreUSize(nextC, prevC);
     };
     du0 = rtLockRelease(slotAllocLock());
 
-    df = pageFree(cache, 4096);
+    df = pageFreeRaw(cache, 4096usize);
     return 0;
 };
 
-// ---------------- System allocator (raw pages + pooled size-class free lists up to 64 KiB) ----------------
+// ---------------- System allocator (raw pages + pooled size-class free lists up to 1 MiB) ----------------
 
 fn rtSetAllocStats(enabled: Bool) -> I64 [{ }] [{ }] {
     return rtStoreWord(slotAllocStatsEnabled(), if enabled { 1 } else { 0 });
@@ -282,13 +289,14 @@ fn rtAllocStatsLargeBytes() -> I64 [{ }] [{ }] {
     return intrinsic::atomicLoad64(rtWordAddr(slotLargeAllocBytes()), 1);
 };
 
-fn rtRecordAllocStat(req: I64, isLarge: Bool) -> I64 [{ }] [{ }] {
+fn rtRecordAllocStat(req: USize, isLarge: Bool) -> I64 [{ }] [{ }] {
     if rtLoadWord(slotAllocStatsEnabled()) = 0 { return 0; };
+    reqBits = intrinsic::bitCastI64(req);
     d0 = intrinsic::atomicRmw64(rtWordAddr(slotAllocCalls()), 1, 1, 0);
-    d1 = intrinsic::atomicRmw64(rtWordAddr(slotAllocBytes()), 1, req, 0);
+    d1 = intrinsic::atomicRmw64(rtWordAddr(slotAllocBytes()), 1, reqBits, 0);
     if isLarge {
         d2 = intrinsic::atomicRmw64(rtWordAddr(slotLargeAllocCalls()), 1, 1, 0);
-        d3 = intrinsic::atomicRmw64(rtWordAddr(slotLargeAllocBytes()), 1, req, 0);
+        d3 = intrinsic::atomicRmw64(rtWordAddr(slotLargeAllocBytes()), 1, reqBits, 0);
     };
     return 0;
 };
@@ -298,122 +306,124 @@ fn rtRecordFreeStat() -> I64 [{ }] [{ }] {
     return intrinsic::atomicRmw64(rtWordAddr(slotFreeCalls()), 1, 1, 0);
 };
 
-fn systemTryAllocTls(size: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
-    if size < 0 || size > maxAllocBytes() - 4096 { return 0; };
-    req = if size = 0 { 1 } else { size };
-    if req <= 0 { return 0; };
+fn systemTryAllocTls(size: USize, tlsSlot: USize) -> USize [{ }] [{ }] ~ {
+    if size > maxAllocBytes() - 4096usize { return 0usize; };
+    req = if size = 0usize { 1usize } else { size };
+    if req = 0usize { return 0usize; };
     sizeClass = classForSize(req);
-    if sizeClass >= 1 && sizeClass <= 43 {
+    if sizeClass >= 1usize && sizeClass <= 43usize {
         threaded = rtLoadWord(slotThreadsStarted()) != 0;
-        if sizeClass <= 39 && tlsSlot != 0 && threaded {
-            cache = intrinsic::rawLoadInt(tlsSlot);
-            if cache = 0 {
+        if sizeClass <= 39usize && tlsSlot != 0usize && threaded {
+            cache = rawLoadUSize(tlsSlot);
+            if cache = 0usize {
                 cache = allocThreadCache(tlsSlot);
             };
-            if cache != 0 {
-                bin = cache + 64 + sizeClass * 16;
-                head = intrinsic::rawLoadInt(bin);
-                if head != 0 {
-                    nextFree = intrinsic::rawLoadInt(head);
-                    cnt = intrinsic::rawLoadInt(bin + 8);
-                    d0 = intrinsic::rawStoreInt(bin, nextFree);
-                    d1 = intrinsic::rawStoreInt(bin + 8, if cnt > 0 { cnt - 1 } else { 0 });
-                    d2 = intrinsic::rawStoreInt(head - 8, req);
+            if cache != 0usize {
+                bin = cache +% 64usize +% sizeClass * 16usize;
+                head = rawLoadUSize(bin);
+                if head != 0usize {
+                    nextFree = rawLoadUSize(head);
+                    cnt = rawLoadUSize(bin +% 8usize);
+                    d0 = rawStoreUSize(bin, nextFree);
+                    d1 = rawStoreUSize(bin +% 8usize, if cnt > 0usize { cnt - 1usize } else { 0usize });
+                    d2 = rawStoreUSize(head -% 8usize, req);
                     if rtLoadWord(slotAllocStatsEnabled()) != 0 { dsT0 = rtRecordAllocStat(req, false); };
                     return head;
                 };
                 pRef = refillThreadBin(cache, sizeClass, req);
-                if pRef != 0 && rtLoadWord(slotAllocStatsEnabled()) != 0 { dsT1 = rtRecordAllocStat(req, false); };
+                if pRef != 0usize && rtLoadWord(slotAllocStatsEnabled()) != 0 { dsT1 = rtRecordAllocStat(req, false); };
                 return pRef;
             };
         };
         if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
         slot = classSlot(sizeClass);
-        head = rtLoadWord(slot);
-        if head != 0 {
-            nextFree = intrinsic::rawLoadInt(head);
-            d0 = rtStoreWord(slot, nextFree);
+        head = rtLoadUSize(slot);
+        if head != 0usize {
+            nextFree = rawLoadUSize(head);
+            d0 = rtStoreUSize(slot, nextFree);
             if threaded { du0 = rtLockRelease(slotAllocLock()); };
-            d0b = intrinsic::rawStoreInt(head - 8, req);
+            d0b = rawStoreUSize(head -% 8usize, req);
             if rtLoadWord(slotAllocStatsEnabled()) != 0 { ds0 = rtRecordAllocStat(req, false); };
             return head;
         };
-        total = 16 + classCapacity(sizeClass);
-        cnext = rtLoadWord(slotChunkNext());
-        cend = rtLoadWord(slotChunkEnd());
-        if cnext = 0 || cend - cnext < total {
-            chunk = pageAlloc(chunkBytes());
-            if chunk = 0 {
+        total = 16usize + classCapacity(sizeClass);
+        cnext = rtLoadUSize(slotChunkNext());
+        cend = rtLoadUSize(slotChunkEnd());
+        if cnext = 0usize || cend < cnext || cend - cnext < total {
+            chunk = pageAllocRaw(chunkBytes());
+            if chunk = 0usize {
                 if threaded { du2 = rtLockRelease(slotAllocLock()); };
-                return 0;
+                return 0usize;
             };
-            prevChunk = rtLoadWord(slotLastChunk());
-            d1 = intrinsic::rawStoreInt(chunk, prevChunk);
-            d2 = rtStoreWord(slotLastChunk(), chunk);
-            cnext = chunk + 16;
-            cend = chunk + chunkBytes();
-            d3 = rtStoreWord(slotChunkEnd(), cend);
+            prevChunk = rtLoadUSize(slotLastChunk());
+            d1 = rawStoreUSize(chunk, prevChunk);
+            d2 = rtStoreUSize(slotLastChunk(), chunk);
+            cnext = chunk +% 16usize;
+            cend = chunk +% chunkBytes();
+            d3 = rtStoreUSize(slotChunkEnd(), cend);
         };
         header = cnext;
-        d4 = rtStoreWord(slotChunkNext(), cnext + total);
+        d4 = rtStoreUSize(slotChunkNext(), cnext +% total);
         if threaded { du3 = rtLockRelease(slotAllocLock()); };
-        d5 = intrinsic::rawStoreInt(header, sizeClass);
-        d6 = intrinsic::rawStoreInt(header + 8, req);
+        d5 = rawStoreUSize(header, sizeClass);
+        d6 = rawStoreUSize(header +% 8usize, req);
         if rtLoadWord(slotAllocStatsEnabled()) != 0 { ds1 = rtRecordAllocStat(req, false); };
-        return header + 16;
+        return header +% 16usize;
     };
-    mapped = alignUp(16 + req, 4096);
-    if mapped <= 0 { return 0; };
-    page = pageAlloc(mapped);
-    if page = 0 { return 0; };
-    d7 = intrinsic::rawStoreInt(page, 0);
-    d8 = intrinsic::rawStoreInt(page + 8, req);
+    mapped = alignUp(16usize + req, 4096usize);
+    if mapped = 0usize { return 0usize; };
+    page = pageAllocRaw(mapped);
+    if page = 0usize { return 0usize; };
+    d7 = rawStoreUSize(page, 0usize);
+    d8 = rawStoreUSize(page +% 8usize, req);
     if rtLoadWord(slotAllocStatsEnabled()) != 0 { ds2 = rtRecordAllocStat(req, true); };
-    return page + 16;
+    return page +% 16usize;
 };
 
-fn systemTryAlloc(size: I64) -> I64 [{ }] [{ }] ~ {
-    return systemTryAllocTls(size, 0);
+fn systemTryAlloc(size: USize) -> USize [{ }] [{ }] ~ {
+    return systemTryAllocTls(size, 0usize);
 };
 
-fn systemAllocTls(size: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
+fn systemAllocTls(size: USize, tlsSlot: USize) -> USize [{ }] [{ }] ~ {
     p = systemTryAllocTls(size, tlsSlot);
-    if p = 0 { return failOutOfMemory(); };
+    if p = 0usize { return failOutOfMemory(); };
     return p;
 };
 
-fn systemAlloc(size: I64) -> I64 [{ }] [{ }] ~ {
-    return systemAllocTls(size, 0);
+fn systemAlloc(size: USize) -> USize [{ }] [{ }] ~ {
+    return systemAllocTls(size, 0usize);
 };
 
-fn systemFreeTls(addr: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
-    if addr = 0 { return 0; };
+fn systemFreeTls(addr: USize, tlsSlot: USize) -> I64 [{ }] [{ }] ~ {
+    if addr = 0usize { return 0; };
     if rtLoadWord(slotAllocStatsEnabled()) != 0 { dsf = rtRecordFreeStat(); };
-    header = addr - 16;
-    sizeClass = intrinsic::rawLoadInt(header);
-    if sizeClass = 0 {
-        req = intrinsic::rawLoadInt(header + 8);
-        mapped = alignUp(16 + req, 4096);
-        if mapped > 0 {
-            d0 = pageFree(header, mapped);
+    header = addr -% 16usize;
+    sizeClass = rawLoadUSize(header);
+    if sizeClass = 0usize {
+        req = rawLoadUSize(header +% 8usize);
+        if req <= maxAllocBytes() - 16usize {
+            mapped = alignUp(16usize + req, 4096usize);
+            if mapped > 0usize {
+                d0 = pageFreeRaw(header, mapped);
+            };
         };
         return 0;
     };
-    if sizeClass >= 1 && sizeClass <= 43 {
+    if sizeClass >= 1usize && sizeClass <= 43usize {
         threaded = rtLoadWord(slotThreadsStarted()) != 0;
-        if sizeClass <= 39 && tlsSlot != 0 && threaded {
-            cache = intrinsic::rawLoadInt(tlsSlot);
-            if cache = 0 {
+        if sizeClass <= 39usize && tlsSlot != 0usize && threaded {
+            cache = rawLoadUSize(tlsSlot);
+            if cache = 0usize {
                 cache = allocThreadCache(tlsSlot);
             };
-            if cache != 0 {
-                bin = cache + 64 + sizeClass * 16;
-                head = intrinsic::rawLoadInt(bin);
-                cnt = intrinsic::rawLoadInt(bin + 8);
-                d0 = intrinsic::rawStoreInt(addr, head);
-                d1 = intrinsic::rawStoreInt(bin, addr);
-                newCnt = cnt + 1;
-                d2 = intrinsic::rawStoreInt(bin + 8, newCnt);
+            if cache != 0usize {
+                bin = cache +% 64usize +% sizeClass * 16usize;
+                head = rawLoadUSize(bin);
+                cnt = rawLoadUSize(bin +% 8usize);
+                d0 = rawStoreUSize(addr, head);
+                d1 = rawStoreUSize(bin, addr);
+                newCnt = cnt +% 1usize;
+                d2 = rawStoreUSize(bin +% 8usize, newCnt);
                 if newCnt >= maxForClass(sizeClass) {
                     dd = drainThreadBin(bin, sizeClass);
                 };
@@ -422,104 +432,105 @@ fn systemFreeTls(addr: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
         };
         if threaded { dl0 = rtLockAcquire(slotAllocLock()); };
         slot = classSlot(sizeClass);
-        prev = rtLoadWord(slot);
-        d1 = intrinsic::rawStoreInt(addr, prev);
-        d2 = rtStoreWord(slot, addr);
+        prev = rtLoadUSize(slot);
+        d1 = rawStoreUSize(addr, prev);
+        d2 = rtStoreUSize(slot, addr);
         if threaded { du0 = rtLockRelease(slotAllocLock()); };
     };
     return 0;
 };
 
-fn systemFree(addr: I64) -> I64 [{ }] [{ }] ~ {
-    return systemFreeTls(addr, 0);
+fn systemFree(addr: USize) -> I64 [{ }] [{ }] ~ {
+    return systemFreeTls(addr, 0usize);
 };
 
-fn systemTryResizeTls(addr: I64, newSize: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
-    if newSize < 0 || newSize > maxAllocBytes() - 4096 { return 0; };
-    if addr = 0 { return systemTryAllocTls(newSize, tlsSlot); };
-    req = if newSize = 0 { 1 } else { newSize };
-    header = addr - 16;
-    sizeClass = intrinsic::rawLoadInt(header);
-    if sizeClass >= 1 && sizeClass <= 43 {
+fn systemTryResizeTls(addr: USize, newSize: USize, tlsSlot: USize) -> USize [{ }] [{ }] ~ {
+    if newSize > maxAllocBytes() - 4096usize { return 0usize; };
+    if addr = 0usize { return systemTryAllocTls(newSize, tlsSlot); };
+    req = if newSize = 0usize { 1usize } else { newSize };
+    if req = 0usize { return 0usize; };
+    header = addr -% 16usize;
+    sizeClass = rawLoadUSize(header);
+    if sizeClass >= 1usize && sizeClass <= 43usize {
         room = classCapacity(sizeClass);
         if req <= room {
-            d0 = intrinsic::rawStoreInt(header + 8, req);
+            d0 = rawStoreUSize(header +% 8usize, req);
             return addr;
         };
-        oldReq = intrinsic::rawLoadInt(header + 8);
+        oldReq = rawLoadUSize(header +% 8usize);
         grown = systemTryAllocTls(req, tlsSlot);
-        if grown = 0 { return 0; };
-        copyBytes = if oldReq >= 0 && oldReq < room { oldReq } else { room };
+        if grown = 0usize { return 0usize; };
+        copyBytes = if oldReq < room { oldReq } else { room };
         d1 = memCopy(grown, addr, copyBytes);
         d2 = systemFreeTls(addr, tlsSlot);
         return grown;
     };
-    oldReq = intrinsic::rawLoadInt(header + 8);
-    if oldReq < 0 { return 0; };
-    oldMapped = alignUp(16 + oldReq, 4096);
-    if oldMapped > 0 && 16 + req <= oldMapped {
-        d3 = intrinsic::rawStoreInt(header + 8, req);
+    oldReq = rawLoadUSize(header +% 8usize);
+    if oldReq > maxAllocBytes() - 16usize { return 0usize; };
+    oldMapped = alignUp(16usize + oldReq, 4096usize);
+    if oldMapped > 0usize && 16usize + req <= oldMapped {
+        d3 = rawStoreUSize(header +% 8usize, req);
         return addr;
     };
-    if oldMapped > 0 && req > 65536 {
-        newMapped = alignUp(16 + req, 4096);
+    if oldMapped > 0usize && req > 65536usize {
+        newMapped = alignUp(16usize + req, 4096usize);
         if newMapped > oldMapped {
-            remapped = pageRemap(header, oldMapped, newMapped);
-            if remapped != 0 {
-                d3b = intrinsic::rawStoreInt(remapped + 8, req);
-                return remapped + 16;
+            remapped = pageRemapRaw(header, oldMapped, newMapped);
+            if remapped != 0usize {
+                d3b = rawStoreUSize(remapped +% 8usize, req);
+                return remapped +% 16usize;
             };
         };
     };
     grown = systemTryAllocTls(req, tlsSlot);
-    if grown = 0 { return 0; };
+    if grown = 0usize { return 0usize; };
     copyBytes = if oldReq < req { oldReq } else { req };
     d4 = memCopy(grown, addr, copyBytes);
     d5 = systemFreeTls(addr, tlsSlot);
     return grown;
 };
 
-fn systemTryResize(addr: I64, newSize: I64) -> I64 [{ }] [{ }] ~ {
-    return systemTryResizeTls(addr, newSize, 0);
+fn systemTryResize(addr: USize, newSize: USize) -> USize [{ }] [{ }] ~ {
+    return systemTryResizeTls(addr, newSize, 0usize);
 };
 
-fn systemResizeTls(addr: I64, newSize: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
+fn systemResizeTls(addr: USize, newSize: USize, tlsSlot: USize) -> USize [{ }] [{ }] ~ {
     p = systemTryResizeTls(addr, newSize, tlsSlot);
-    if p = 0 { return failOutOfMemory(); };
+    if p = 0usize { return failOutOfMemory(); };
     return p;
 };
 
-fn systemResize(addr: I64, newSize: I64) -> I64 [{ }] [{ }] ~ {
-    return systemResizeTls(addr, newSize, 0);
+fn systemResize(addr: USize, newSize: USize) -> USize [{ }] [{ }] ~ {
+    return systemResizeTls(addr, newSize, 0usize);
 };
 
 // Release all per-thread cache pages and 4 MiB System pooled chunks back to the OS.
 fn systemReleaseChunks() -> I64 [{ }] [{ }] ~ {
     dl0 = rtLockAcquire(slotAllocLock());
-    cache = rtLoadWord(slotAllocCacheList());
-    while cache != 0 [{ }] ~ {
-        nxt = intrinsic::rawLoadInt(cache + 8);
-        ts = intrinsic::rawLoadInt(cache + 16);
-        if ts != 0 {
-            dz = intrinsic::rawStoreInt(ts, 0);
+    cache = rtLoadUSize(slotAllocCacheList());
+    while cache != 0usize [{ }] ~ {
+        nxt = rawLoadUSize(cache +% 8usize);
+        ts = rawLoadUSize(cache +% 16usize);
+        if ts != 0usize {
+            dz = rawStoreUSize(ts, 0usize);
         };
-        df = pageFree(cache, 4096);
+        df = pageFreeRaw(cache, 4096usize);
         cache = nxt;
     };
-    dc0 = rtStoreWord(slotAllocCacheList(), 0);
-    cur = rtLoadWord(slotLastChunk());
-    while cur != 0 [{ }] ~ {
-        prev = intrinsic::rawLoadInt(cur);
-        d0 = pageFree(cur, chunkBytes());
+    dc0 = rtStoreUSize(slotAllocCacheList(), 0usize);
+    cur = rtLoadUSize(slotLastChunk());
+    while cur != 0usize [{ }] ~ {
+        prev = rawLoadUSize(cur);
+        d0 = pageFreeRaw(cur, chunkBytes());
         cur = prev;
     };
-    d1 = rtStoreWord(slotLastChunk(), 0);
-    d2 = rtStoreWord(slotChunkNext(), 0);
-    d3 = rtStoreWord(slotChunkEnd(), 0);
-    i = 1;
-    while i <= 43 [{ affirm i >= 1; affirm i <= 44; }] shrinks 44 - i {
-        d4 = rtStoreWord(classSlot(i), 0);
-        i = i + 1;
+    d1 = rtStoreUSize(slotLastChunk(), 0usize);
+    d2 = rtStoreUSize(slotChunkNext(), 0usize);
+    d3 = rtStoreUSize(slotChunkEnd(), 0usize);
+    i = 1usize;
+    while i <= 43usize [{ affirm i >= 1; affirm i <= 44; }] shrinks 44 - i {
+        d4 = rtStoreUSize(classSlot(i), 0usize);
+        i = i + 1usize;
     };
     du0 = rtLockRelease(slotAllocLock());
     return 0;
@@ -539,102 +550,107 @@ fn checkedLiveBlocks() -> I64 [{ }] [{ }] {
     return intrinsic::atomicLoad64(rtWordAddr(slotLiveBlocks()), 1);
 };
 
-fn checkedTryAlloc(size: I64) -> I64 [{ }] [{ }] {
-    if size < 0 || size > maxAllocBytes() - 16384 { return 0; };
-    req = if size = 0 { 1 } else { size };
-    alignedSize = alignUp(req, 16);
-    if alignedSize <= 0 { return 0; };
-    dataBytes = alignUp(alignedSize, 4096);
-    if dataBytes <= 0 { return 0; };
+fn checkedTryAlloc(size: USize) -> USize [{ }] [{ }] {
+    if size > maxAllocBytes() - 16384usize { return 0usize; };
+    req = if size = 0usize { 1usize } else { size };
+    if req = 0usize { return 0usize; };
+    alignedSize = alignUp(req, 16usize);
+    if alignedSize = 0usize || alignedSize < req { return 0usize; };
+    dataBytes = alignUp(alignedSize, 4096usize);
+    if dataBytes = 0usize || dataBytes < alignedSize || dataBytes > maxAllocBytes() - 8192usize { return 0usize; };
     // Page 0 (meta) + dataBytes (payload, right-aligned) + Page k+1 (PROT_NONE guard)
-    totalMapped = 4096 + dataBytes + 4096;
-    base = pageAlloc(totalMapped);
-    if base = 0 { return 0; };
+    totalMapped = 4096usize + dataBytes + 4096usize;
+    base = pageAllocRaw(totalMapped);
+    if base = 0usize { return 0usize; };
     // Protect trailing guard page as PROT_NONE for hardware overflow detection
-    guardAddr = base + 4096 + dataBytes;
-    gp = pageProtect(guardAddr, 4096, protNone());
+    guardAddr = base +% 4096usize +% dataBytes;
+    gp = pageProtectRaw(guardAddr, 4096usize, protNone());
     if isSysError(gp) {
-        d0 = pageFree(base, totalMapped);
-        return 0;
+        d0 = pageFreeRaw(base, totalMapped);
+        return 0usize;
     };
     // Right-align alignedSize inside dataBytes; slack is always in [0, 4080], so userPtr lies in Page 1
     // and pageAlignDown(userPtr) - 4096 == base for EVERY allocation size.
     slack = dataBytes - alignedSize;
-    userPtr = base + 4096 + slack;
+    userPtr = base +% 4096usize +% slack;
     // Fill any 0..15 trailing sub-alignment bytes between userPtr + req and guardAddr with 0xCC canary
     canaryLen = alignedSize - req;
-    if canaryLen > 0 {
-        d1 = memSet(userPtr + req, toByte(204), canaryLen);
+    if canaryLen > 0usize {
+        d1 = memSet(userPtr +% req, 204u8, canaryLen);
     };
     // Write metadata header in Page 0
-    d2 = intrinsic::rawStoreInt(base, blockMagicLive());
-    d3 = intrinsic::rawStoreInt(base + 8, req);
-    d4 = intrinsic::rawStoreInt(base + 16, alignedSize);
-    d5 = intrinsic::rawStoreInt(base + 24, dataBytes);
-    d6 = intrinsic::rawStoreInt(base + 32, userPtr);
-    d7 = intrinsic::rawStoreInt(base + 40, totalMapped);
+    d2 = rawStoreI64(base, blockMagicLive());
+    d3 = rawStoreUSize(base +% 8usize, req);
+    d4 = rawStoreUSize(base +% 16usize, alignedSize);
+    d5 = rawStoreUSize(base +% 24usize, dataBytes);
+    d6 = rawStoreUSize(base +% 32usize, userPtr);
+    d7 = rawStoreUSize(base +% 40usize, totalMapped);
     d8 = intrinsic::atomicRmw64(rtWordAddr(slotLiveBlocks()), 1, 1, 0);
     return userPtr;
 };
 
-fn checkedAlloc(size: I64) -> I64 [{ }] [{ }] ~ {
+fn checkedAlloc(size: USize) -> USize [{ }] [{ }] ~ {
     p = checkedTryAlloc(size);
-    if p = 0 { return failOutOfMemory(); };
+    if p = 0usize { return failOutOfMemory(); };
     return p;
 };
 
 // Verify trailing 0xCC canary bytes are intact; exits 99 on sub-alignment buffer overflow.
-fn verifyCanary(userPtr: I64, req: I64, alignedSize: I64) -> I64 [{ affirm req >= 0; affirm alignedSize >= req; }] [{ }] ~ {
+fn verifyCanary(userPtr: USize, req: USize, alignedSize: USize) -> I64 [{ affirm alignedSize >= req; }] [{ }] ~ {
     i = req;
     while i < alignedSize [{ affirm i >= req; affirm i <= alignedSize; }] shrinks alignedSize - i {
-        if toInt(intrinsic::rawLoadByte(userPtr + i)) != 204 {
+        if rawLoadU8(userPtr +% i) != 204u8 {
             return rtMemoryCheckFailedCode(3);
         };
-        i = i + 1;
+        i = i + 1usize;
     };
     return 0;
 };
 
-fn checkedFree(userPtr: I64) -> I64 [{ }] [{ }] ~ {
-    if userPtr = 0 { return rtMemoryCheckFailedCode(1); };
-    if userPtr < 8192 { return rtMemoryCheckFailedCode(1); };
-    meta = pageAlignDown(userPtr) - 4096;
-    state = intrinsic::atomicCmpXchg64(meta, blockMagicLive(), blockMagicFreed(), 3, 0);
-    recordedPtr = intrinsic::rawLoadInt(meta + 32);
+fn checkedFree(userPtr: USize) -> I64 [{ }] [{ }] ~ {
+    if userPtr < 8192usize { return rtMemoryCheckFailedCode(1); };
+    meta = pageAlignDown(userPtr) -% 4096usize;
+    state = intrinsic::atomicCmpXchg64(intrinsic::bitCastI64(meta), blockMagicLive(), blockMagicFreed(), 3, 0);
+    recordedPtr = rawLoadUSize(meta +% 32usize);
     if state != blockMagicLive() || recordedPtr != userPtr {
         return rtMemoryCheckFailedCode(1);
     };
-    req = intrinsic::rawLoadInt(meta + 8);
-    alignedSize = intrinsic::rawLoadInt(meta + 16);
-    dataBytes = intrinsic::rawLoadInt(meta + 24);
-    if req < 0 || alignedSize < req || dataBytes <= 0 {
+    req = rawLoadUSize(meta +% 8usize);
+    alignedSize = rawLoadUSize(meta +% 16usize);
+    dataBytes = rawLoadUSize(meta +% 24usize);
+    if alignedSize < req || dataBytes = 0usize {
         return rtMemoryCheckFailedCode(1);
     };
     d0 = verifyCanary(userPtr, req, alignedSize);
     // Poison freed bytes with 0xDD before protecting data pages PROT_NONE for hardware UAF trapping.
-    d1 = memSet(userPtr, toByte(221), req);
+    d1 = memSet(userPtr, 221u8, req);
     d3 = intrinsic::atomicRmw64(rtWordAddr(slotLiveBlocks()), 1, 0 - 1, 0);
-    d4 = pageProtect(meta + 4096, dataBytes, protNone());
+    d4 = pageProtectRaw(meta +% 4096usize, dataBytes, protNone());
     return 0;
 };
 
-fn checkedResize(userPtr: I64, newSize: I64) -> I64 [{ }] [{ }] ~ {
-    if userPtr = 0 { return checkedAlloc(newSize); };
-    if userPtr < 8192 { return rtMemoryCheckFailedCode(2); };
-    meta = pageAlignDown(userPtr) - 4096;
-    state = intrinsic::rawLoadInt(meta);
-    recordedPtr = intrinsic::rawLoadInt(meta + 32);
-    if state != blockMagicLive() || recordedPtr != userPtr {
-        return rtMemoryCheckFailedCode(2);
+fn checkedResize(userPtr: USize, newSize: USize) -> USize [{ }] [{ }] ~ {
+    if userPtr = 0usize { return checkedAlloc(newSize); };
+    if userPtr < 8192usize {
+        df = rtMemoryCheckFailedCode(2);
+        return 0usize;
     };
-    oldReq = intrinsic::rawLoadInt(meta + 8);
-    alignedSize = intrinsic::rawLoadInt(meta + 16);
-    if oldReq < 0 || alignedSize < oldReq {
-        return rtMemoryCheckFailedCode(2);
+    meta = pageAlignDown(userPtr) -% 4096usize;
+    state = rawLoadI64(meta);
+    recordedPtr = rawLoadUSize(meta +% 32usize);
+    if state != blockMagicLive() || recordedPtr != userPtr {
+        df = rtMemoryCheckFailedCode(2);
+        return 0usize;
+    };
+    oldReq = rawLoadUSize(meta +% 8usize);
+    alignedSize = rawLoadUSize(meta +% 16usize);
+    if alignedSize < oldReq {
+        df = rtMemoryCheckFailedCode(2);
+        return 0usize;
     };
     d0 = verifyCanary(userPtr, oldReq, alignedSize);
     grown = checkedAlloc(newSize);
-    req = if newSize <= 0 { 1 } else { newSize };
+    req = if newSize = 0usize { 1usize } else { newSize };
     copyBytes = if oldReq < req { oldReq } else { req };
     d1 = memCopy(grown, userPtr, copyBytes);
     d2 = checkedFree(userPtr);
@@ -652,113 +668,114 @@ fn checkedCheckLeaks() -> I64 [{ }] [{ }] ~ {
 };
 
 // Dispatching entry points used by runtime.tersus (respecting check_mode)
-fn rtAllocBytesTls(bytes: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
-    if bytes < 0 || bytes > maxAllocBytes() - 16384 { return failOutOfMemory(); };
-    req = if bytes < 1 { 1 } else { bytes };
+fn rtAllocBytesTls(bytes: USize, tlsSlot: USize) -> USize [{ }] [{ }] ~ {
+    if bytes > maxAllocBytes() - 16384usize { return failOutOfMemory(); };
+    req = if bytes < 1usize { 1usize } else { bytes };
+    if req = 0usize { return failOutOfMemory(); };
     if isCheckedMode() { return checkedAlloc(req); };
     return systemAllocTls(req, tlsSlot);
 };
 
-fn rtAllocBytes(bytes: I64) -> I64 [{ }] [{ }] ~ {
-    return rtAllocBytesTls(bytes, 0);
+fn rtAllocBytes(bytes: USize) -> USize [{ }] [{ }] ~ {
+    return rtAllocBytesTls(bytes, 0usize);
 };
 
-fn rtAllocSlotsTls(count: I64, elemBytes: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
+fn rtAllocSlotsTls(count: USize, elemBytes: USize, tlsSlot: USize) -> USize [{ }] [{ }] ~ {
     total = checkedSlotBytes(count, elemBytes);
-    if total < 0 { return failOutOfMemory(); };
+    if total = 0usize { return failOutOfMemory(); };
     if isCheckedMode() { return checkedAlloc(total); };
     return systemAllocTls(total, tlsSlot);
 };
 
-fn rtAllocSlots(count: I64, elemBytes: I64) -> I64 [{ }] [{ }] ~ {
-    return rtAllocSlotsTls(count, elemBytes, 0);
+fn rtAllocSlots(count: USize, elemBytes: USize) -> USize [{ }] [{ }] ~ {
+    return rtAllocSlotsTls(count, elemBytes, 0usize);
 };
 
-fn rtResizeSlotsTls(addr: I64, count: I64, elemBytes: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
+fn rtResizeSlotsTls(addr: USize, count: USize, elemBytes: USize, tlsSlot: USize) -> USize [{ }] [{ }] ~ {
     total = checkedSlotBytes(count, elemBytes);
-    if total < 0 { return failOutOfMemory(); };
+    if total = 0usize { return failOutOfMemory(); };
     if isCheckedMode() { return checkedResize(addr, total); };
     return systemResizeTls(addr, total, tlsSlot);
 };
 
-fn rtResizeSlots(addr: I64, count: I64, elemBytes: I64) -> I64 [{ }] [{ }] ~ {
-    return rtResizeSlotsTls(addr, count, elemBytes, 0);
+fn rtResizeSlots(addr: USize, count: USize, elemBytes: USize) -> USize [{ }] [{ }] ~ {
+    return rtResizeSlotsTls(addr, count, elemBytes, 0usize);
 };
 
-fn rtFreePtrTls(addr: I64, tlsSlot: I64) -> I64 [{ }] [{ }] ~ {
+fn rtFreePtrTls(addr: USize, tlsSlot: USize) -> I64 [{ }] [{ }] ~ {
     if isCheckedMode() { return checkedFree(addr); };
     return systemFreeTls(addr, tlsSlot);
 };
 
-fn rtFreePtr(addr: I64) -> I64 [{ }] [{ }] ~ {
-    return rtFreePtrTls(addr, 0);
+fn rtFreePtr(addr: USize) -> I64 [{ }] [{ }] ~ {
+    return rtFreePtrTls(addr, 0usize);
 };
 
 // ---------------- Local Arena bump allocator (ALLOCATORS.md, raw OS pages) ----------------
 
 struct Arena {
-    lastChunk: I64,
-    next: I64,
-    end: I64,
-    lastPtr: I64,
-    lastSize: I64,
-    chunkSize: I64,
+    lastChunk: USize,
+    next: USize,
+    end: USize,
+    lastPtr: USize,
+    lastSize: USize,
+    chunkSize: USize,
 };
 
-fn arenaNew(chunkSize: I64) -> Arena [{ }] [{ }] {
-    cs = if chunkSize < 4096 { 4096 } else { alignUp(chunkSize, 4096) };
-    if cs <= 0 { cs = 65536; };
-    return Arena { lastChunk: 0, next: 0, end: 0, lastPtr: 0, lastSize: 0, chunkSize: cs };
+fn arenaNew(chunkSize: USize) -> Arena [{ }] [{ }] {
+    cs = if chunkSize < 4096usize { 4096usize } else { alignUp(chunkSize, 4096usize) };
+    if cs = 0usize { cs = 65536usize; };
+    return Arena { lastChunk: 0usize, next: 0usize, end: 0usize, lastPtr: 0usize, lastSize: 0usize, chunkSize: cs };
 };
 
 // Chunk header layout: [prevChunk (0), chunkMappedBytes (8)], usable payload starts at chunk + 16.
-fn arenaTryAlloc(a: &mut Arena, size: I64) -> I64 [{ }] [{ }] {
-    if size < 0 || size > maxAllocBytes() - 4096 { return 0; };
-    req = if size = 0 { 1 } else { size };
-    aligned = alignUp(req, 16);
-    if aligned <= 0 { return 0; };
-    if a.next = 0 || a.end - a.next < aligned {
-        need = alignUp(16 + aligned, 4096);
-        if need <= 0 { return 0; };
+fn arenaTryAlloc(a: &mut Arena, size: USize) -> USize [{ }] [{ }] {
+    if size > maxAllocBytes() - 4096usize { return 0usize; };
+    req = if size = 0usize { 1usize } else { size };
+    aligned = alignUp(req, 16usize);
+    if aligned = 0usize || aligned > maxAllocBytes() - 16usize { return 0usize; };
+    if a.next = 0usize || a.end < a.next || a.end - a.next < aligned {
+        need = alignUp(16usize + aligned, 4096usize);
+        if need = 0usize { return 0usize; };
         mapped = if need > a.chunkSize { need } else { a.chunkSize };
-        chunk = pageAlloc(mapped);
-        if chunk = 0 { return 0; };
-        d0 = intrinsic::rawStoreInt(chunk, a.lastChunk);
-        d1 = intrinsic::rawStoreInt(chunk + 8, mapped);
+        chunk = pageAllocRaw(mapped);
+        if chunk = 0usize { return 0usize; };
+        d0 = rawStoreUSize(chunk, a.lastChunk);
+        d1 = rawStoreUSize(chunk +% 8usize, mapped);
         (*a).lastChunk = chunk;
-        (*a).next = chunk + 16;
-        (*a).end = chunk + mapped;
+        (*a).next = chunk +% 16usize;
+        (*a).end = chunk +% mapped;
     };
     p = a.next;
-    (*a).next = p + aligned;
+    (*a).next = p +% aligned;
     (*a).lastPtr = p;
     (*a).lastSize = aligned;
     return p;
 };
 
-fn arenaFree(a: &mut Arena, ptr: I64) -> I64 [{ }] [{ }] {
-    if ptr != 0 && ptr = a.lastPtr && a.lastSize > 0 && a.next = ptr + a.lastSize {
+fn arenaFree(a: &mut Arena, ptr: USize) -> I64 [{ }] [{ }] {
+    if ptr != 0usize && ptr = a.lastPtr && a.lastSize > 0usize && a.next = ptr +% a.lastSize {
         (*a).next = ptr;
-        (*a).lastPtr = 0;
-        (*a).lastSize = 0;
+        (*a).lastPtr = 0usize;
+        (*a).lastSize = 0usize;
     };
     return 0;
 };
 
-fn arenaTryResize(a: &mut Arena, ptr: I64, oldSize: I64, newSize: I64) -> I64 [{ }] [{ }] {
-    if newSize < 0 || newSize > maxAllocBytes() - 4096 { return 0; };
-    if ptr = 0 { return arenaTryAlloc(a, newSize); };
-    req = if newSize = 0 { 1 } else { newSize };
-    aligned = alignUp(req, 16);
-    if aligned <= 0 { return 0; };
-    if ptr = a.lastPtr && a.next = ptr + a.lastSize && ptr + aligned <= a.end {
-        (*a).next = ptr + aligned;
+fn arenaTryResize(a: &mut Arena, ptr: USize, oldSize: USize, newSize: USize) -> USize [{ }] [{ }] {
+    if newSize > maxAllocBytes() - 4096usize { return 0usize; };
+    if ptr = 0usize { return arenaTryAlloc(a, newSize); };
+    req = if newSize = 0usize { 1usize } else { newSize };
+    aligned = alignUp(req, 16usize);
+    if aligned = 0usize { return 0usize; };
+    if ptr = a.lastPtr && a.next = ptr +% a.lastSize && a.end >= ptr && aligned <= a.end - ptr {
+        (*a).next = ptr +% aligned;
         (*a).lastSize = aligned;
         return ptr;
     };
     grown = arenaTryAlloc(a, req);
-    if grown = 0 { return 0; };
-    copyBytes = if oldSize < 0 { 0 } else { if oldSize < req { oldSize } else { req } };
+    if grown = 0usize { return 0usize; };
+    copyBytes = if oldSize < req { oldSize } else { req };
     d0 = memCopy(grown, ptr, copyBytes);
     return grown;
 };
@@ -766,66 +783,67 @@ fn arenaTryResize(a: &mut Arena, ptr: I64, oldSize: I64, newSize: I64) -> I64 [{
 // Keep the oldest chunk (if any) and release all newer chunks back to the OS.
 fn arenaReset(a: &mut Arena) -> I64 [{ }] [{ }] ~ {
     cur = a.lastChunk;
-    if cur = 0 { return 0; };
-    prev = intrinsic::rawLoadInt(cur);
-    while prev != 0 [{ }] ~ {
-        mapped = intrinsic::rawLoadInt(cur + 8);
-        d0 = pageFree(cur, mapped);
+    if cur = 0usize { return 0; };
+    prev = rawLoadUSize(cur);
+    while prev != 0usize [{ }] ~ {
+        mapped = rawLoadUSize(cur +% 8usize);
+        d0 = pageFreeRaw(cur, mapped);
         cur = prev;
-        prev = intrinsic::rawLoadInt(cur);
+        prev = rawLoadUSize(cur);
     };
-    mapped = intrinsic::rawLoadInt(cur + 8);
+    mapped = rawLoadUSize(cur +% 8usize);
     (*a).lastChunk = cur;
-    (*a).next = cur + 16;
-    (*a).end = cur + mapped;
-    (*a).lastPtr = 0;
-    (*a).lastSize = 0;
+    (*a).next = cur +% 16usize;
+    (*a).end = cur +% mapped;
+    (*a).lastPtr = 0usize;
+    (*a).lastSize = 0usize;
     return 0;
 };
 
 fn arenaDestroy(a: &mut Arena) -> I64 [{ }] [{ }] ~ {
     cur = a.lastChunk;
-    while cur != 0 [{ }] ~ {
-        prev = intrinsic::rawLoadInt(cur);
-        mapped = intrinsic::rawLoadInt(cur + 8);
-        d0 = pageFree(cur, mapped);
+    while cur != 0usize [{ }] ~ {
+        prev = rawLoadUSize(cur);
+        mapped = rawLoadUSize(cur +% 8usize);
+        d0 = pageFreeRaw(cur, mapped);
         cur = prev;
     };
-    (*a).lastChunk = 0;
-    (*a).next = 0;
-    (*a).end = 0;
-    (*a).lastPtr = 0;
-    (*a).lastSize = 0;
+    (*a).lastChunk = 0usize;
+    (*a).next = 0usize;
+    (*a).end = 0usize;
+    (*a).lastPtr = 0usize;
+    (*a).lastSize = 0usize;
     return 0;
 };
 
 // ---------------- Local Fixed bump allocator (ALLOCATORS.md, zero syscalls) ----------------
 
 struct Fixed {
-    base: I64,
-    cap: I64,
-    used: I64,
+    base: USize,
+    cap: USize,
+    used: USize,
 };
 
-fn fixedNew(base: I64, cap: I64) -> Fixed [{ affirm cap >= 0; }] [{ }] {
-    return Fixed { base: base, cap: cap, used: 0 };
+fn fixedNew(base: USize, cap: USize) -> Fixed [{ }] [{ }] {
+    return Fixed { base: base, cap: cap, used: 0usize };
 };
 
-fn fixedRemaining(f: &Fixed) -> I64 [{ }] [{ }] {
+fn fixedRemaining(f: &Fixed) -> USize [{ }] [{ }] {
+    if f.used >= f.cap { return 0usize; };
     return f.cap - f.used;
 };
 
-fn fixedTryAlloc(f: &mut Fixed, size: I64) -> I64 [{ }] [{ }] {
-    if size < 0 || f.base = 0 { return 0; };
-    req = if size = 0 { 1 } else { size };
-    aligned = alignUp(req, 16);
-    if aligned <= 0 || aligned > f.cap - f.used { return 0; };
-    p = f.base + f.used;
+fn fixedTryAlloc(f: &mut Fixed, size: USize) -> USize [{ }] [{ }] {
+    if f.base = 0usize { return 0usize; };
+    req = if size = 0usize { 1usize } else { size };
+    aligned = alignUp(req, 16usize);
+    if aligned = 0usize || f.used > f.cap || aligned > f.cap - f.used { return 0usize; };
+    p = f.base +% f.used;
     (*f).used = f.used + aligned;
     return p;
 };
 
 fn fixedReset(f: &mut Fixed) -> I64 [{ }] [{ }] {
-    (*f).used = 0;
+    (*f).used = 0usize;
     return 0;
 };

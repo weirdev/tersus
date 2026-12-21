@@ -2,135 +2,180 @@
 // Uses no List, Box, String, or C library calls.
 import std::word { toByte, toInt };
 
-// Maximum single allocation size (2^62 - 1) so count * elemBytes and header + alignUp never overflow signed 64-bit Int.
-fn maxAllocBytes() -> I64 [{ }] [{ affirm return > 0; }] {
-    return 4611686018427387903;
+// Maximum single allocation size (2^62 - 1) so count * elemBytes and header + alignUp never overflow 64-bit signed kernel ABIs.
+fn maxAllocBytes() -> USize [{ }] [{ affirm return = 4611686018427387903; }] {
+    return 4611686018427387903usize;
 };
 
 // Overflow-checked byte count for `count` slots of `elemBytes` bytes.
-// Returns -1 on negative input or overflow; clamps valid zero-byte requests to 1.
-fn checkedSlotBytes(count: I64, elemBytes: I64) -> I64 [{ }] [{ affirm return >= 0 - 1; }] {
-    if count < 0 || elemBytes < 0 { return 0 - 1; };
-    if count = 0 || elemBytes = 0 { return 1; };
+// Returns 0 on overflow; clamps valid zero-byte requests to 1.
+fn checkedSlotBytes(count: USize, elemBytes: USize) -> USize [{ }] [{ affirm return <= 4611686018427387903; }] {
+    if count = 0usize || elemBytes = 0usize { return 1usize; };
     limit = maxAllocBytes();
-    if count > limit / elemBytes { return 0 - 1; };
-    prod = count * elemBytes;
-    if prod < 1 { return 0 - 1; };
+    if count > limit / elemBytes { return 0usize; };
+    prod = count *% elemBytes;
+    if prod < 1usize || prod > limit { return 0usize; };
     return prod;
 };
 
-// Round `n` up to a multiple of `align` (power of two >= 1). Returns -1 on invalid input or overflow.
-fn alignUp(n: I64, align: I64) -> I64 [{ }] [{ affirm return >= 0 - 1; }] {
-    if n < 0 || align <= 0 { return 0 - 1; };
-    if align = 1 { return n; };
+// Round size `n` up to a multiple of `align` (>= 1), capped at maxAllocBytes().
+// Returns 0 on invalid alignment or overflow (for n > 0).
+fn alignUp(n: USize, align: USize) -> USize [{ }] [{ affirm return <= 4611686018427387903; }] {
+    limit = maxAllocBytes();
+    if align = 0usize || n > limit { return 0usize; };
+    if align = 1usize { return n; };
     rem = n % align;
-    if rem = 0 { return n; };
+    if rem = 0usize { return n; };
     add = align - rem;
-    if n > maxAllocBytes() - add { return 0 - 1; };
+    if add > limit || n > limit - add { return 0usize; };
     return n + add;
 };
 
-// Round raw address `addr` down to a 4096-byte page boundary (two's-complement mask ~4095).
-fn pageAlignDown(addr: I64) -> I64 [{ }] [{ }] {
-    return intrinsic::bitAnd(addr, 0 - 4096);
+// Round raw virtual address `addr` up to a multiple of `align` (>= 1). Returns 0 on invalid alignment or overflow.
+fn alignUpAddr(addr: USize, align: USize) -> USize [{ }] [{ }] {
+    if align = 0usize { return 0usize; };
+    if align = 1usize { return addr; };
+    rem = addr % align;
+    if rem = 0usize { return addr; };
+    add = align - rem;
+    if addr > 18446744073709551615usize - add { return 0usize; };
+    return addr + add;
+};
+
+// Round raw address `addr` down to a 4096-byte page boundary.
+fn pageAlignDown(addr: USize) -> USize [{ }] [{ }] {
+    return addr & !4095usize;
+};
+
+// Typed USize-address raw memory load/store helpers (zero-cost bitCast over rawLoad*/rawStore*).
+fn rawLoadUSize(addr: USize) -> USize [{ }] [{ }] {
+    return intrinsic::bitCastUSize(intrinsic::rawLoadInt(intrinsic::bitCastI64(addr)));
+};
+
+fn rawStoreUSize(addr: USize, value: USize) -> I64 [{ }] [{ }] {
+    return intrinsic::rawStoreInt(intrinsic::bitCastI64(addr), intrinsic::bitCastI64(value));
+};
+
+fn rawLoadU64(addr: USize) -> U64 [{ }] [{ }] {
+    return intrinsic::bitCastU64(intrinsic::rawLoadInt(intrinsic::bitCastI64(addr)));
+};
+
+fn rawStoreU64(addr: USize, value: U64) -> I64 [{ }] [{ }] {
+    return intrinsic::rawStoreInt(intrinsic::bitCastI64(addr), intrinsic::bitCastI64(value));
+};
+
+fn rawLoadI64(addr: USize) -> I64 [{ }] [{ }] {
+    return intrinsic::rawLoadInt(intrinsic::bitCastI64(addr));
+};
+
+fn rawStoreI64(addr: USize, value: I64) -> I64 [{ }] [{ }] {
+    return intrinsic::rawStoreInt(intrinsic::bitCastI64(addr), value);
+};
+
+fn rawLoadU8(addr: USize) -> U8 [{ }] [{ }] {
+    return intrinsic::rawLoadByte(intrinsic::bitCastI64(addr));
+};
+
+fn rawStoreU8(addr: USize, value: U8) -> I64 [{ }] [{ }] {
+    return intrinsic::rawStoreByte(intrinsic::bitCastI64(addr), value);
 };
 
 // Copy `n` bytes from `src` to `dst`, handling overlapping ranges safely (memmove semantics).
 // Uses 8-byte word copies when possible for throughput under -fno-builtin.
-fn memCopy(dst: I64, src: I64, n: I64) -> I64 [{ affirm n >= 0; }] [{ }] {
-    if n = 0 || dst = src { return 0; };
-    if dst < src || dst >= src + n {
-        i = 0;
-        while i + 32 <= n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            w0 = intrinsic::rawLoadInt(src + i);
-            w1 = intrinsic::rawLoadInt(src + i + 8);
-            w2 = intrinsic::rawLoadInt(src + i + 16);
-            w3 = intrinsic::rawLoadInt(src + i + 24);
-            d0 = intrinsic::rawStoreInt(dst + i, w0);
-            d1 = intrinsic::rawStoreInt(dst + i + 8, w1);
-            d2 = intrinsic::rawStoreInt(dst + i + 16, w2);
-            d3 = intrinsic::rawStoreInt(dst + i + 24, w3);
-            i = i + 32;
+fn memCopy(dst: USize, src: USize, n: USize) -> I64 [{ }] [{ }] {
+    if n = 0usize || dst = src { return 0; };
+    if dst < src || dst - src >= n {
+        i = 0usize;
+        while n - i >= 32usize [{ affirm i <= n; }] shrinks n - i {
+            w0 = rawLoadU64(src +% i);
+            w1 = rawLoadU64(src +% i +% 8usize);
+            w2 = rawLoadU64(src +% i +% 16usize);
+            w3 = rawLoadU64(src +% i +% 24usize);
+            d0 = rawStoreU64(dst +% i, w0);
+            d1 = rawStoreU64(dst +% i +% 8usize, w1);
+            d2 = rawStoreU64(dst +% i +% 16usize, w2);
+            d3 = rawStoreU64(dst +% i +% 24usize, w3);
+            i = i + 32usize;
         };
-        while i + 8 <= n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            w = intrinsic::rawLoadInt(src + i);
-            d = intrinsic::rawStoreInt(dst + i, w);
-            i = i + 8;
+        while n - i >= 8usize [{ affirm i <= n; }] shrinks n - i {
+            w = rawLoadU64(src +% i);
+            d = rawStoreU64(dst +% i, w);
+            i = i + 8usize;
         };
-        while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            b = intrinsic::rawLoadByte(src + i);
-            d = intrinsic::rawStoreByte(dst + i, b);
-            i = i + 1;
+        while i < n [{ affirm i <= n; }] shrinks n - i {
+            b = rawLoadU8(src +% i);
+            d = rawStoreU8(dst +% i, b);
+            i = i + 1usize;
         };
         return 0;
     };
     i = n;
-    while i >= 8 [{ affirm i >= 0; affirm i <= n; }] shrinks i {
-        i = i - 8;
-        w = intrinsic::rawLoadInt(src + i);
-        d = intrinsic::rawStoreInt(dst + i, w);
+    while i >= 8usize [{ affirm i <= n; }] shrinks i {
+        i = i - 8usize;
+        w = rawLoadU64(src +% i);
+        d = rawStoreU64(dst +% i, w);
     };
-    while i > 0 [{ affirm i >= 0; affirm i <= n; }] shrinks i {
-        i = i - 1;
-        b = intrinsic::rawLoadByte(src + i);
-        d = intrinsic::rawStoreByte(dst + i, b);
+    while i > 0usize [{ affirm i <= n; }] shrinks i {
+        i = i - 1usize;
+        b = rawLoadU8(src +% i);
+        d = rawStoreU8(dst +% i, b);
     };
     return 0;
 };
 
 // Fill `n` bytes starting at `dst` with `value` (8-byte word stores with byte tail).
-fn memSet(dst: I64, value: U8, n: I64) -> I64 [{ affirm n >= 0; }] [{ }] {
-    i = 0;
-    if n >= 8 {
-        b0 = toInt(value);
-        w2 = intrinsic::bitOr(b0, intrinsic::shl(b0, 8));
-        w4 = intrinsic::bitOr(w2, intrinsic::shl(w2, 16));
-        w = intrinsic::bitOr(w4, intrinsic::shl(w4, 32));
-        while i + 32 <= n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            d0 = intrinsic::rawStoreInt(dst + i, w);
-            d1 = intrinsic::rawStoreInt(dst + i + 8, w);
-            d2 = intrinsic::rawStoreInt(dst + i + 16, w);
-            d3 = intrinsic::rawStoreInt(dst + i + 24, w);
-            i = i + 32;
+fn memSet(dst: USize, value: U8, n: USize) -> I64 [{ }] [{ }] {
+    i = 0usize;
+    if n >= 8usize {
+        b0 = intrinsic::castU64(value);
+        w2 = b0 | (b0 << 8u64);
+        w4 = w2 | (w2 << 16u64);
+        w = w4 | (w4 << 32u64);
+        while n - i >= 32usize [{ affirm i <= n; }] shrinks n - i {
+            d0 = rawStoreU64(dst +% i, w);
+            d1 = rawStoreU64(dst +% i +% 8usize, w);
+            d2 = rawStoreU64(dst +% i +% 16usize, w);
+            d3 = rawStoreU64(dst +% i +% 24usize, w);
+            i = i + 32usize;
         };
-        while i + 8 <= n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            d = intrinsic::rawStoreInt(dst + i, w);
-            i = i + 8;
+        while n - i >= 8usize [{ affirm i <= n; }] shrinks n - i {
+            d = rawStoreU64(dst +% i, w);
+            i = i + 8usize;
         };
     };
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        d = intrinsic::rawStoreByte(dst + i, value);
-        i = i + 1;
+    while i < n [{ affirm i <= n; }] shrinks n - i {
+        d = rawStoreU8(dst +% i, value);
+        i = i + 1usize;
     };
     return 0;
 };
 
 // Zero `n` bytes starting at `dst`.
-fn memZero(dst: I64, n: I64) -> I64 [{ affirm n >= 0; }] [{ }] {
-    return memSet(dst, toByte(0), n);
+fn memZero(dst: USize, n: USize) -> I64 [{ }] [{ }] {
+    return memSet(dst, 0u8, n);
 };
 
 // Compare `n` bytes at `a` and `b`; returns true iff all bytes match (8-byte word loop with byte tail).
-fn memEqual(a: I64, b: I64, n: I64) -> Bool [{ affirm n >= 0; }] [{ }] {
-    if n = 0 || a = b { return true; };
-    i = 0;
-    while i + 8 <= n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if intrinsic::rawLoadInt(a + i) != intrinsic::rawLoadInt(b + i) { return false; };
-        i = i + 8;
+fn memEqual(a: USize, b: USize, n: USize) -> Bool [{ }] [{ }] {
+    if n = 0usize || a = b { return true; };
+    i = 0usize;
+    while n - i >= 8usize [{ affirm i <= n; }] shrinks n - i {
+        if rawLoadU64(a +% i) != rawLoadU64(b +% i) { return false; };
+        i = i + 8usize;
     };
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if toInt(intrinsic::rawLoadByte(a + i)) != toInt(intrinsic::rawLoadByte(b + i)) { return false; };
-        i = i + 1;
+    while i < n [{ affirm i <= n; }] shrinks n - i {
+        if rawLoadU8(a +% i) != rawLoadU8(b +% i) { return false; };
+        i = i + 1usize;
     };
     return true;
 };
 
 // Length of a NUL-terminated byte string at raw address `p`.
-fn cstrLen(p: I64) -> I64 [{ }] [{ affirm return >= 0; }] ~ {
-    if p = 0 { return 0; };
-    i = 0;
-    while toInt(intrinsic::rawLoadByte(p + i)) != 0 [{ affirm i >= 0; }] ~ {
-        i = i + 1;
+fn cstrLen(p: USize) -> USize [{ }] [{ }] ~ {
+    if p = 0usize { return 0usize; };
+    i = 0usize;
+    while rawLoadU8(p +% i) != 0u8 [{ }] ~ {
+        i = i +% 1usize;
     };
     return i;
 };
@@ -150,6 +195,14 @@ fn rtLoadWord(index: I64) -> I64 [{ affirm index >= 0; affirm index < 2048; }] [
 
 fn rtStoreWord(index: I64, value: I64) -> I64 [{ affirm index >= 0; affirm index < 2048; }] [{ }] {
     return intrinsic::rawStoreInt(intrinsic::runtimeState() + index * 8, value);
+};
+
+fn rtLoadUSize(index: I64) -> USize [{ affirm index >= 0; affirm index < 2048; }] [{ }] {
+    return intrinsic::bitCastUSize(rtLoadWord(index));
+};
+
+fn rtStoreUSize(index: I64, value: USize) -> I64 [{ affirm index >= 0; affirm index < 2048; }] [{ }] {
+    return rtStoreWord(index, intrinsic::bitCastI64(value));
 };
 
 // Thread synchronization slots inside unused rtScratchBuf region (words 1796..1803 = bytes 14368..14431,
