@@ -10,7 +10,8 @@
 import std::core::types { Option };
 import std::core::ownership { Clone, Copy, Drop };
 import std::atomic::atomic { AtomicU32, Ordering, spinHint };
-import std::sys::linux { errTimedOut };
+import std::sys::linux { errIntr, errTimedOut };
+import std::time { Duration, Instant };
 import std::sync::park { WaitBackend, defaultBackend, waitWordWith, waitWordTimeoutWith, wakeOneWith, wakeAllWith };
 
 fn maxLockReaders() -> Int [{ }] [{ affirm return = 1073741823; }] { return 1073741823; };
@@ -1564,14 +1565,67 @@ impl CondVar {
         return mutexLockAddr(lockAddr, lockBk);
     };
 
-    fn waitTimeout(self: &Self, tok: MutexToken, timeoutNs: Int) -> CondWaitResult [{ affirm timeoutNs >= 0; }] [{ }] ~ {
+    fn waitTimeout(self: &Self, tok: MutexToken, timeout: Duration) -> CondWaitResult [{ }] [{ }] ~ {
+        if timeout.isZero() {
+            return CondWaitResult { token: tok, timedOut: true };
+        };
         MutexToken { stateAddr: lockAddr, backend: lockBk } = tok;
         s = self.seq.load(Ordering::Relaxed);
         prev = intrinsic::atomicRmw32(lockAddr, 0, 0, 2);
         if prev = 2 { d0 = wakeOneWith(lockBk, lockAddr); };
-        r = waitWordTimeoutWith(self.backend, self.seq.rawAddr(), s, timeoutNs);
+        start = Instant::now();
+        timedOut = false;
+        waiting = true;
+        while waiting [{ }] ~ {
+            rem = timeout.saturatingSub(start.elapsed());
+            if rem.isZero() {
+                if self.seq.load(Ordering::Relaxed) = s {
+                    timedOut = true;
+                };
+                waiting = false;
+            } else {
+                r = waitWordTimeoutWith(self.backend, self.seq.rawAddr(), s, rem.asNanos());
+                if r = errTimedOut() || r = errIntr() {
+                    if self.seq.load(Ordering::Relaxed) != s {
+                        waiting = false;
+                    };
+                } else {
+                    waiting = false;
+                };
+            };
+        };
         reacquired = mutexLockAddr(lockAddr, lockBk);
-        return CondWaitResult { token: reacquired, timedOut: r = errTimedOut() };
+        return CondWaitResult { token: reacquired, timedOut: timedOut };
+    };
+
+    fn waitTimeoutWhile<T, P: Fn(&self, &T) -> Bool>(self: &Self, m: &Mutex<T>, tok: MutexToken, timeout: Duration, predicate: P) -> CondWaitResult [{ }] [{ }] ~ {
+        if tok.stateAddr != m.state.rawAddr() {
+            d = unlockMutex(tok);
+            return intrinsic::trap(102);
+        };
+        if !m.core.evalPred(&predicate) {
+            return CondWaitResult { token: tok, timedOut: false };
+        };
+        if timeout.isZero() {
+            return CondWaitResult { token: tok, timedOut: true };
+        };
+        start = Instant::now();
+        cur = tok;
+        while true [{ }] ~ {
+            rem = timeout.saturatingSub(start.elapsed());
+            if rem.isZero() {
+                return CondWaitResult { token: cur, timedOut: true };
+            };
+            (nextTok, to) = self.waitTimeout(cur, rem).intoParts();
+            cur = nextTok;
+            if !m.core.evalPred(&predicate) {
+                return CondWaitResult { token: cur, timedOut: false };
+            };
+            if to {
+                return CondWaitResult { token: cur, timedOut: true };
+            };
+        };
+        return CondWaitResult { token: cur, timedOut: true };
     };
 
     fn waitWhile<T, P: Fn(&self, &T) -> Bool>(self: &Self, m: &Mutex<T>, tok: MutexToken, predicate: P) -> MutexToken [{ }] [{ }] ~ {

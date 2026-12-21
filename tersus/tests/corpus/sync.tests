@@ -4,7 +4,8 @@ KIND run-eq
 EXPECT 7
 100100
 
-SOURCE 2316
+SOURCE 2645
+import std::time { Duration };
 import std::sync::park { WaitBackend, yieldNowWith };
 import std::sync::locks { Mutex, MutexToken, TryMutexToken, unlockMutex, RwLock, ReadToken, TryReadToken, unlockRead, WriteToken, TryWriteToken, unlockWrite, CondVar, CondWaitResult, OnceCell, OnceValue };
 fn exerciseBackend(bk: WaitBackend) -> Int ~ {
@@ -34,9 +35,13 @@ fn exerciseBackend(bk: WaitBackend) -> Int ~ {
     dn1 = cv.notifyOne();
     dn2 = cv.notifyAll();
     t3 = m2.rawLock();
-    (t4, to) = cv.waitTimeout(t3, 1000000).intoParts();
-    du4 = unlockMutex(t4);
-    if !to { return 9; };
+    (t3z, toZ) = cv.waitTimeout(t3, Duration::zero()).intoParts();
+    if !toZ { dZ = unlockMutex(t3z); return 9; };
+    (t4, to) = cv.waitTimeout(t3z, Duration::fromMillis(1)).intoParts();
+    if !to { dT4 = unlockMutex(t4); return 9; };
+    (t5, toW) = cv.waitTimeoutWhile(&m2, t4, Duration::fromMillis(1), fn(v: &Int) -> Bool => *v = 7).intoParts();
+    du5 = unlockMutex(t5);
+    if !toW { return 9; };
     oc = OnceCell::withBackend(bk);
     if oc.isInitialized() { return 10; };
     if oc.withRef(0 - 1, fn(x: &Int) -> Int => *x) != 0 - 1 { return 11; };
@@ -66,7 +71,8 @@ KIND run-eq
 EXPECT 7
 100100
 
-SOURCE 2912
+SOURCE 2991
+import std::time { Duration };
 import std::sync::park { WaitBackend };
 import std::sync::channel { Oneshot, OneshotTx, OneshotTryRecv, Channel, RecvResult, TryRecvResult, SendResult, TrySendResult };
 fn testOneshot(bk: WaitBackend) -> Int ~ {
@@ -76,7 +82,7 @@ fn testOneshot(bk: WaitBackend) -> Int ~ {
     r1 = os0.tryRecv();
     if !(r1 is OneshotTryRecv::Empty) { d1 = tx0.close(); return 2; };
     os1 = (r1 as OneshotTryRecv::Empty).channel;
-    r2 = os1.recvTimeout(1000000);
+    r2 = os1.recvTimeout(Duration::fromMillis(1));
     if !(r2 is OneshotTryRecv::Empty) { d2 = tx0.close(); return 3; };
     os2 = (r2 as OneshotTryRecv::Empty).channel;
     dc0 = tx0.close();
@@ -100,7 +106,7 @@ fn exerciseChannel(bk: WaitBackend) -> Int ~ {
     if ch.isClosed() { return 10; };
     (ch, e1) = ch.tryRecv();
     if !(e1 is TryRecvResult::Empty) { return 11; };
-    (ch, e2) = ch.recvTimeout(1000000);
+    (ch, e2) = ch.recvTimeout(Duration::fromMillis(1));
     if !(e2 is TryRecvResult::Empty) { return 12; };
     (ch, s1) = ch.trySend(11);
     if !(s1 is TrySendResult::Sent) { return 13; };
@@ -111,7 +117,7 @@ fn exerciseChannel(bk: WaitBackend) -> Int ~ {
     (ch, fullRes) = ch.trySend(33);
     if !(fullRes is TrySendResult::Full) { return 16; };
     if (fullRes as TrySendResult::Full).value != 33 { return 17; };
-    (ch, toSend) = ch.sendTimeout(44, 1000000);
+    (ch, toSend) = ch.sendTimeout(44, Duration::fromMillis(1));
     if !(toSend is TrySendResult::Full) { return 18; };
     (ch, g1) = ch.recv();
     if !(g1 is RecvResult::Value) || (g1 as RecvResult::Value).value != 11 { return 19; };
@@ -962,4 +968,76 @@ t = Thread::spawn(move fn() -> Int ~ {
 dj = t.join();
 return dj;
 
+END
+CASE std::sync / Duration deadline loops and CondVar::waitTimeoutWhile
+KIND run-eq
+EXPECT 3
+77
+
+SOURCE 3284
+import std::time { Duration, Instant };
+import std::string { String };
+import std::sync::locks { Mutex, CondVar, unlockMutex };
+import std::sync::channel { Oneshot, OneshotTx, OneshotTryRecv, Channel, RecvResult, SendResult, TryRecvResult, TrySendResult };
+import std::arc { Arc };
+import std::thread { JoinHandle };
+
+// 1. Oneshot::recvTimeout(zero + 20ms), then send() after timeout (state 3 -> 1)!
+let p0: (Oneshot<Int>, OneshotTx<Int>) = Oneshot::new();
+(os0, tx0) = p0;
+r0 = os0.recvTimeout(Duration::zero());
+if !(r0 is OneshotTryRecv::Empty) { d = tx0.close(); return 1; };
+os1 = (r0 as OneshotTryRecv::Empty).channel;
+t0 = Instant::now();
+r1 = os1.recvTimeout(Duration::fromMillis(20));
+if !(r1 is OneshotTryRecv::Empty) || t0.elapsed().asMillis() < 15 { d = tx0.close(); return 2; };
+os2 = (r1 as OneshotTryRecv::Empty).channel;
+dS = tx0.send(99);
+if !(dS is SendResult::Sent) { return 3; };
+rGot = os2.recv();
+if !(rGot is RecvResult::Value) || (rGot as RecvResult::Value).value != 99 { return 4; };
+
+// 2. Non-Copy Channel<String> zero + 20ms + Closed + drain-on-close
+let ch: Channel<String> = Channel::bounded(1);
+if !(ch.recvTimeoutRef(Duration::zero()) is TryRecvResult::Empty) { return 5; };
+t1 = Instant::now();
+(ch, re) = ch.recvTimeout(Duration::fromMillis(20));
+if !(re is TryRecvResult::Empty) || t1.elapsed().asMillis() < 15 { return 6; };
+if !(ch.sendTimeoutRef(String::fromStr("hi"), Duration::zero()) is TrySendResult::Sent) { return 7; };
+sf0 = ch.sendTimeoutRef(String::fromStr("full0"), Duration::zero());
+if !(sf0 is TrySendResult::Full) || !(sf0 as TrySendResult::Full).value.eqStr("full0") { return 8; };
+t2 = Instant::now();
+(ch, sf) = ch.sendTimeout(String::fromStr("full1"), Duration::fromMillis(20));
+if !(sf is TrySendResult::Full) || !(sf as TrySendResult::Full).value.eqStr("full1") || t2.elapsed().asMillis() < 15 { return 9; };
+ch = ch.close();
+sc = ch.sendTimeoutRef(String::fromStr("closed"), Duration::fromMillis(5));
+if !(sc is TrySendResult::Closed) || !(sc as TrySendResult::Closed).value.eqStr("closed") { return 10; };
+(ch, rDrain) = ch.recvTimeout(Duration::fromMillis(5));
+if !(rDrain is TryRecvResult::Value) || !(rDrain as TryRecvResult::Value).value.eqStr("hi") { return 11; };
+(ch, rClosed) = ch.recvTimeout(Duration::fromMillis(5));
+if !(rClosed is TryRecvResult::Closed) { return 12; };
+
+// 3. CondVar::waitTimeoutWhile false-pred, true-pred zero, and cross-thread wake
+m = Arc::new(Mutex::new(0));
+cv = Arc::new(CondVar::new());
+tok0 = (*m).rawLock();
+(tok1, toFalse) = (*cv).waitTimeoutWhile(&*m, tok0, Duration::zero(), fn(v: &Int) -> Bool => *v != 0).intoParts();
+if toFalse { dU = unlockMutex(tok1); return 13; };
+(tok2, toTrueZ) = (*cv).waitTimeoutWhile(&*m, tok1, Duration::zero(), fn(v: &Int) -> Bool => *v = 0).intoParts();
+dU2 = unlockMutex(tok2);
+if !toTrueZ { return 14; };
+
+mW = m.clone();
+cvW = cv.clone();
+jh = JoinHandle::spawn(move fn(self) -> Int ~ {
+    dSet = (*mW).withLock(fn(v: &mut Int) -> Int { *v = 42; return 0; });
+    dN = (*cvW).notifyAll();
+    return 0;
+});
+tok3 = (*m).rawLock();
+(tok4, toWake) = (*cv).waitTimeoutWhile(&*m, tok3, Duration::fromSecs(2), fn(v: &Int) -> Bool => *v = 0).intoParts();
+dU4 = unlockMutex(tok4);
+dj = jh.join();
+if toWake || (*m).get() != 42 { return 15; };
+return 77;
 END

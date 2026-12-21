@@ -8,7 +8,7 @@ import std::core::types { Option, whole };
 import std::core::ownership { Clone, Copy, Drop };
 import std::arc { Arc };
 import std::atomic::atomic { AtomicU32, Ordering, fence, load64Ord, store64Ord, rmw64Add, rmw64Sub };
-import std::sys::linux { errTimedOut };
+import std::time { Duration, Instant };
 import std::sync::park { WaitBackend, defaultBackend, waitWordWith, waitWordTimeoutWith, wakeOneWith, wakeAllWith };
 import std::sync::locks { MutexToken, mutexLockAddr, unlockMutex };
 
@@ -237,17 +237,39 @@ impl<T> Oneshot<T> {
         return RecvResult::Closed;
     };
 
-    fn recvTimeout(self: Self, timeoutNs: Int) -> OneshotTryRecv<T> [{ affirm timeoutNs >= 0; }] [{ }] {
+    fn recvTimeout(self: Self, timeout: Duration) -> OneshotTryRecv<T> [{ }] [{ }] ~ {
         s = (*self.state).load(Ordering::Acquire);
-        if s = 0 {
-            m = (*self.state).compareExchange(0, 3, Ordering::Acquire, Ordering::Acquire);
-            s = if m.ok { 3 } else { m.value };
+        if s = 1 {
+            Oneshot { state: st, slot: sl, backend: bk } = self;
+            got = oneshotSlotTakeReady(&sl);
+            match got {
+                RecvResult::Value { value: v } => { return OneshotTryRecv::Value { value: v }; },
+                RecvResult::Closed => { return OneshotTryRecv::Closed; },
+            };
         };
-        if s = 3 {
-            r = waitWordTimeoutWith(self.backend, (*self.state).rawAddr(), 3, timeoutNs);
-            s = (*self.state).load(Ordering::Acquire);
-            if r = errTimedOut() && (s = 0 || s = 3) {
-                return OneshotTryRecv::Empty { channel: self };
+        if s = 2 {
+            Oneshot { state: st, slot: sl, backend: bk } = self;
+            return OneshotTryRecv::Closed;
+        };
+        if timeout.isZero() {
+            return OneshotTryRecv::Empty { channel: self };
+        };
+        start = Instant::now();
+        waiting = true;
+        while waiting && (s = 0 || s = 3) [{ }] ~ {
+            if s = 0 {
+                m = (*self.state).compareExchange(0, 3, Ordering::Acquire, Ordering::Acquire);
+                s = if m.ok { 3 } else { m.value };
+            };
+            if s = 3 {
+                rem = timeout.saturatingSub(start.elapsed());
+                if rem.isZero() {
+                    s = (*self.state).load(Ordering::Acquire);
+                    waiting = false;
+                } else {
+                    r = waitWordTimeoutWith(self.backend, (*self.state).rawAddr(), 3, rem.asNanos());
+                    s = (*self.state).load(Ordering::Acquire);
+                };
             };
         };
         if s = 1 {
@@ -768,22 +790,59 @@ impl<T> MpmcChannel<T> {
         return SendResult::Sent;
     };
 
-    fn sendTimeout(self: &Self, value: T, timeoutNs: Int) -> TrySendResult<T> [{ affirm timeoutNs >= 0; }] [{ }] ~ {
-        tok = mutexLockAddr(self.ctrl, self.backend);
-        cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
-        if cl != 0 {
-            du = unlockMutex(tok);
-            return TrySendResult::Closed { value: value };
+    fn sendTimeout(self: &Self, value: T, timeout: Duration) -> TrySendResult<T> [{ }] [{ }] ~ {
+        first = self.trySend(value);
+        match first {
+            TrySendResult::Sent => { return TrySendResult::Sent; },
+            TrySendResult::Closed { value: vc } => { return TrySendResult::Closed { value: vc }; },
+            TrySendResult::Full { value: v0 } => {
+                if timeout.isZero() { return TrySendResult::Full { value: v0 }; };
+                start = Instant::now();
+                v = v0;
+                while true [{ }] ~ {
+                    tok = mutexLockAddr(self.ctrl, self.backend);
+                    cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+                    if cl != 0 {
+                        du = unlockMutex(tok);
+                        return TrySendResult::Closed { value: v };
+                    };
+                    ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+                    if ln < self.cap {
+                        tl = load64Ord(self.ctrl + 32, Ordering::Relaxed);
+                        if tl >= 0 && tl < self.cap {
+                            back = mpmcRingPut(&self.ring, tl, v);
+                            match back {
+                                SendResult::Sent => {
+                                    nextTail = tl + 1;
+                                    if nextTail >= self.cap { nextTail = 0; };
+                                    dT = store64Ord(self.ctrl + 32, nextTail, Ordering::Relaxed);
+                                    dL = store64Ord(self.ctrl + 40, ln + 1, Ordering::Release);
+                                    dS = intrinsic::atomicRmw32(self.ctrl + 8, 1, 1, 2);
+                                    du = unlockMutex(tok);
+                                    dw = wakeOneWith(self.backend, self.ctrl + 8);
+                                    return TrySendResult::Sent;
+                                },
+                                SendResult::Closed { value: vBack } => {
+                                    v = vBack;
+                                    du = unlockMutex(tok);
+                                },
+                            };
+                        } else {
+                            du = unlockMutex(tok);
+                        };
+                    } else {
+                        seq = intrinsic::atomicLoad32(self.ctrl + 16, 1);
+                        du = unlockMutex(tok);
+                        rem = timeout.saturatingSub(start.elapsed());
+                        if rem.isZero() {
+                            return TrySendResult::Full { value: v };
+                        };
+                        r = waitWordTimeoutWith(self.backend, self.ctrl + 16, seq, rem.asNanos());
+                    };
+                };
+                return TrySendResult::Full { value: v };
+            },
         };
-        ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
-        if ln >= self.cap {
-            seq = intrinsic::atomicLoad32(self.ctrl + 16, 1);
-            du = unlockMutex(tok);
-            r = waitWordTimeoutWith(self.backend, self.ctrl + 16, seq, timeoutNs);
-            return self.trySend(value);
-        };
-        du = unlockMutex(tok);
-        return self.trySend(value);
     };
 
     fn tryRecv(self: &Self) -> TryRecvResult<T> [{ }] [{ }] ~ {
@@ -860,22 +919,52 @@ impl<T> MpmcChannel<T> {
         return RecvResult::Closed;
     };
 
-    fn recvTimeout(self: &Self, timeoutNs: Int) -> TryRecvResult<T> [{ affirm timeoutNs >= 0; }] [{ }] ~ {
-        tok = mutexLockAddr(self.ctrl, self.backend);
-        ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
-        if ln <= 0 {
-            cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
-            if cl != 0 {
+    fn recvTimeout(self: &Self, timeout: Duration) -> TryRecvResult<T> [{ }] [{ }] ~ {
+        first = self.tryRecv();
+        if !(first is TryRecvResult::Empty) { return first; };
+        if timeout.isZero() { return TryRecvResult::Empty; };
+        start = Instant::now();
+        while true [{ }] ~ {
+            tok = mutexLockAddr(self.ctrl, self.backend);
+            ln = load64Ord(self.ctrl + 40, Ordering::Relaxed);
+            if ln > 0 {
+                hd = load64Ord(self.ctrl + 24, Ordering::Relaxed);
+                if hd >= 0 && hd < self.cap {
+                    got = mpmcRingTake(&self.ring, hd);
+                    match got {
+                        RecvResult::Value { value: v } => {
+                            nextHead = hd + 1;
+                            if nextHead >= self.cap { nextHead = 0; };
+                            dH = store64Ord(self.ctrl + 24, nextHead, Ordering::Relaxed);
+                            dL = store64Ord(self.ctrl + 40, ln - 1, Ordering::Release);
+                            dS = intrinsic::atomicRmw32(self.ctrl + 16, 1, 1, 2);
+                            du = unlockMutex(tok);
+                            dw = wakeOneWith(self.backend, self.ctrl + 16);
+                            return TryRecvResult::Value { value: v };
+                        },
+                        RecvResult::Closed => {
+                            du = unlockMutex(tok);
+                        },
+                    };
+                } else {
+                    du = unlockMutex(tok);
+                };
+            } else {
+                cl = load64Ord(self.ctrl + 48, Ordering::Relaxed);
+                if cl != 0 {
+                    du = unlockMutex(tok);
+                    return TryRecvResult::Closed;
+                };
+                seq = intrinsic::atomicLoad32(self.ctrl + 8, 1);
                 du = unlockMutex(tok);
-                return TryRecvResult::Closed;
+                rem = timeout.saturatingSub(start.elapsed());
+                if rem.isZero() {
+                    return TryRecvResult::Empty;
+                };
+                r = waitWordTimeoutWith(self.backend, self.ctrl + 8, seq, rem.asNanos());
             };
-            seq = intrinsic::atomicLoad32(self.ctrl + 8, 1);
-            du = unlockMutex(tok);
-            r = waitWordTimeoutWith(self.backend, self.ctrl + 8, seq, timeoutNs);
-            return self.tryRecv();
         };
-        du = unlockMutex(tok);
-        return self.tryRecv();
+        return TryRecvResult::Empty;
     };
 };
 
@@ -907,10 +996,10 @@ impl<T> Channel<T> {
     // Shared multi-thread &self API (never deadlocks when shared across threads)
     fn sendRef(self: &Self, value: T) -> SendResult<T> [{ }] [{ }] ~ { return self.inner.send(value); };
     fn trySendRef(self: &Self, value: T) -> TrySendResult<T> [{ }] [{ }] ~ { return self.inner.trySend(value); };
-    fn sendTimeoutRef(self: &Self, value: T, timeoutNs: Int) -> TrySendResult<T> [{ affirm timeoutNs >= 0; }] [{ }] ~ { return self.inner.sendTimeout(value, timeoutNs); };
+    fn sendTimeoutRef(self: &Self, value: T, timeout: Duration) -> TrySendResult<T> [{ }] [{ }] ~ { return self.inner.sendTimeout(value, timeout); };
     fn recvRef(self: &Self) -> RecvResult<T> [{ }] [{ }] ~ { return self.inner.recv(); };
     fn tryRecvRef(self: &Self) -> TryRecvResult<T> [{ }] [{ }] ~ { return self.inner.tryRecv(); };
-    fn recvTimeoutRef(self: &Self, timeoutNs: Int) -> TryRecvResult<T> [{ affirm timeoutNs >= 0; }] [{ }] ~ { return self.inner.recvTimeout(timeoutNs); };
+    fn recvTimeoutRef(self: &Self, timeout: Duration) -> TryRecvResult<T> [{ }] [{ }] ~ { return self.inner.recvTimeout(timeout); };
     fn closeRef(self: &Self) -> Int [{ }] [{ }] ~ { return self.inner.close(); };
 
     // Move-style convenience API (backwards compatible with single-handle callers)
@@ -929,8 +1018,8 @@ impl<T> Channel<T> {
         return (self, r);
     };
 
-    fn sendTimeout(self: Self, value: T, timeoutNs: Int) -> (Self, TrySendResult<T>) [{ affirm timeoutNs >= 0; }] [{ }] ~ {
-        r = self.inner.sendTimeout(value, timeoutNs);
+    fn sendTimeout(self: Self, value: T, timeout: Duration) -> (Self, TrySendResult<T>) [{ }] [{ }] ~ {
+        r = self.inner.sendTimeout(value, timeout);
         return (self, r);
     };
 
@@ -944,8 +1033,8 @@ impl<T> Channel<T> {
         return (self, r);
     };
 
-    fn recvTimeout(self: Self, timeoutNs: Int) -> (Self, TryRecvResult<T>) [{ affirm timeoutNs >= 0; }] [{ }] ~ {
-        r = self.inner.recvTimeout(timeoutNs);
+    fn recvTimeout(self: Self, timeout: Duration) -> (Self, TryRecvResult<T>) [{ }] [{ }] ~ {
+        r = self.inner.recvTimeout(timeout);
         return (self, r);
     };
 };
