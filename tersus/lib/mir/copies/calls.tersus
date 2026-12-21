@@ -1,10 +1,10 @@
 import data::codec::codec { Token, wordKindFromWire, wordKindName, isRegionParamName, tupleOwnerKey, isLifetimeParamName, floatKindFromWire, floatKindName };
-import mir::full::full { FullProgram, FullFunction, normalizeProjType };
+import mir::full::full { FullProgram, FullFunction, normalizeProjTypeWithSys };
 import mir::full::read { fieldsEnd };
-import mir::full::tokens { TokenSpan, appendTokensInto, argsEnd, decimalText, integerAt, intToken, isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isSharedRefAt, name, namesEnd, numberAt, refInnerAt, sliceTokens, spanAll, spanArgEnd, spanEmpty, spanEqual, spanIsRefAt, spanIsSharedRefAt, spanLen, spanNumberAt, spanRange, spanSizeEnd, spanSlice, spanTextAt, spanTextStr, spanToList, spanTypeEnd, spanUnwrapRef, spanWordIs, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
+import mir::full::tokens { TokenSpan, appendTokensInto, argsEnd, decimalText, integerAt, intToken, isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isSharedRefAt, name, namedBoxAt, namesEnd, numberAt, refInnerAt, sliceTokens, spanAll, spanArgEnd, spanEmpty, spanEqual, spanIsRefAt, spanIsSharedRefAt, spanLen, spanNumberAt, spanRange, spanSizeEnd, spanSlice, spanTextAt, spanTextStr, spanToList, spanTypeEnd, spanUnwrapRef, spanWordIs, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
 import std::core::types { Option };
-import data::defs::defs { defCanonicalName };
-import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtListIndexed, concreteKey, nameOf, renderCopyType, copyHasBinding, copyLookup, copyLookupIndex, copyProvider, copyStorageName, traitBaseOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned };
+import data::defs::defs { LangItem, defCanonicalName, defNameByLangItem };
+import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, boundCallOf, companionCheckOf, instanceAtListIndexed, concreteKey, nameOf, renderCopyType, copyHasBinding, copyLookup, copyLookupIndex, traitBaseOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned };
 import mir::copies::types { substituteArg };
 import mir::instances::names { instanceNameAt };
 import mir::mono::tokens { monoSizeName };
@@ -101,7 +101,8 @@ fn resolveProjParamTypeDepth(program: &FullProgram, cx: &CopyCx, key: &String, d
     projToks.push(intToken(0));
     projToks.push(name(assocStr.toString()));
     projToks.push(intToken(0));
-    norm = normalizeProjType(&projToks, &program.assocTypes, 64);
+    if size(&program.assocTypes) = 0 { return []; };
+    norm = normalizeProjTypeWithSys(&projToks, &program.assocTypes, (*cx.sh).sysAlloc, 64);
     if size(&norm) > 0 && !wordIs(&norm, 0, "proj") { return norm; };
     return [];
 };
@@ -134,7 +135,7 @@ fn target(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, 
         hasAssoc = size(&program.assocTypes) > 0;
         for ai in 0..size(&iv.args) {
             sub = substituteArg(get(&iv.args, ai), &cx.sizes, &cx.types);
-            if hasAssoc { sub = normalizeProjType(&sub, &program.assocTypes, 64); };
+            if hasAssoc { sub = normalizeProjTypeWithSys(&sub, &program.assocTypes, (*cx.sh).sysAlloc, 64); };
             applied.push(sub);
         };
         inst = CopyInstance { function: clone(iv.function), isBuiltin: iv.isBuiltin, args: applied };
@@ -155,8 +156,8 @@ fn boundedIndex(program: &FullProgram, callee: &String) -> Int ~ {
     for i in 0..size(program.bounded) { if (*(&get(program.bounded, i))).name = callee { return i; }; };
     return 0 - 1;
 };
-fn copyRoleIs(program: &FullProgram, role: &String, provider: &String) -> Bool ~ {
-    return !(*provider).eqStr("") && copyProvider(program, role) = *provider;
+fn copyRoleIs(program: &FullProgram, item: LangItem, provider: &String) -> Bool ~ {
+    return !(*provider).eqStr("") && defNameByLangItem(&program.defs, item) = *provider;
 };
 fn siblingHelper(program: &FullProgram, traitName: &String, local: &String) -> String ~ {
     last = 0 - 1;
@@ -170,25 +171,6 @@ fn siblingHelper(program: &FullProgram, traitName: &String, local: &String) -> S
     dc1 = cand.pushStr(local);
     if boundedIndex(program, &cand) >= 0 { return cand; };
     return String::new();
-};
-fn copyRoleHelper(program: &FullProgram, role: &String, local: &String) -> String ~ {
-    provider = copyProvider(program, role);
-    first = provider.find(toByte(36), 0);
-    if first >= size(provider.bytes) { if !provider.eqStr("") { return clone(*local); }; return String::new(); };
-    second = provider.find(toByte(36), first + 1);
-    if second >= size(provider.bytes) { if !provider.eqStr("") { return clone(*local); }; return String::new(); };
-    prefix = provider.sub(0, second + 1);
-    suffix = String { bytes: List::withCapacity(size(&local.bytes) + 1) };
-    ds0 = suffix.pushByte(toByte(36));
-    ds1 = suffix.pushStr(local);
-    sufView = suffix.asStr();
-    found = String::new();
-    for row in &program.bounded {
-        if row.name.startsWith(prefix) && row.name.endsWith(sufView) {
-            if !found.eqStr("") { return String::new(); }; found = clone(row.name);
-        };
-    };
-    return found;
 };
 fn isRegionIdentByte(b: Int) -> Bool ~ {
     return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 95 || b = 36 || b >= 128;
@@ -1335,9 +1317,9 @@ fn findBlanketTraitCallee<'a>(program: &FullProgram, cx: &CopyCx, baseTrait: &St
 
 fn resolveBound(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, traitName: &String, method: &String, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     baseTrait = traitBaseOf(traitName);
-    if copyRoleIs(program, String::fromStr("Clone"), &baseTrait) && method.eqStr("clone") { return traitClone(program, cx, constants, caller, ty, args, dest); };
+    if copyRoleIs(program, LangItem::Clone, &baseTrait) && method.eqStr("clone") { return traitClone(program, cx, constants, caller, ty, args, dest); };
     base = unref(ty);
-    if copyRoleIs(program, String::fromStr("Eq"), &baseTrait) && wordType(&base) {
+    if copyRoleIs(program, LangItem::Eq, &baseTrait) && wordType(&base) {
         tag = textStrAt(&base, 0);
         if tag.same("rawf32") || tag.same("rawf64") {
             // RawF32/RawF64 do not implement Eq (NaN breaks reflexivity)
@@ -1465,7 +1447,7 @@ fn traitClone(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Strin
     };
     if wordIs(ty, 0, "tuple") || (inlineClone(ty) && !(isSharedRefAt(ty, 0) && destIsNonRef)) {
         if inlineClone(ty) { return resolved(CopyTarget::InlineCopy); };
-        provider = copyProvider(program, String::fromStr("Clone"));
+        provider = defNameByLangItem(&program.defs, LangItem::Clone);
         if !provider.eqStr("") {
             k = integerAt(ty, 1).unwrapOr(0 - 1);
             if k >= 0 && k <= 4 {
@@ -1483,7 +1465,7 @@ fn traitClone(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Strin
     base = unref(ty);
     if inlineClone(&base) { return resolved(CopyTarget::InlineCopy); };
     callee = checkedClone(program, &base);
-    provider = copyProvider(program, String::fromStr("Clone"));
+    provider = defNameByLangItem(&program.defs, LangItem::Clone);
     if wordIs(&base, 0, "array") && !provider.eqStr("") { callee = "<Array as ".concatString(&provider).concatStr(">::clone"); };
     if wordIs(&base, 0, "tuple") && !provider.eqStr("") {
         k = integerAt(&base, 1).unwrapOr(0 - 1);
@@ -1524,20 +1506,11 @@ fn wordType(ty: &List<Token>) -> Bool ~ {
     tag = textStrAt(ty, 0);
     return tag.same("int") || tag.same("byte") || tag.same("bool") || tag.same("addr") || tag.same("i8") || tag.same("i16") || tag.same("i32") || tag.same("i128") || tag.same("isize") || tag.same("u16") || tag.same("u32") || tag.same("u64") || tag.same("u128") || tag.same("usize") || tag.same("f32") || tag.same("f64") || tag.same("rawf32") || tag.same("rawf64");
 };
-fn unaryNominal(ty: &List<Token>, base: &String) -> Bool ~ {
-    argc = numberAt(ty, 2);
-    if !wordIs(ty, 0, "named") || !textStrAt(ty, 1).sameString(base) || !wordIs(ty, 3, "type") { return false; };
-    if argc = 1 { return true; };
-    if argc = 2 {
-        end0 = typeEnd(ty, 4);
-        return end0 > 4 && wordIs(ty, end0, "region");
-    };
-    return false;
-};
 fn boxedArray(program: &FullProgram, ty: &List<Token>) -> List<Token> ~ {
-    p = 0 - 1;
-    if unaryNominal(ty, copyStorageName(program, String::fromStr("Box"))) && !textStrAt(ty, 1).isEmpty() { p = 4; };
-    if wordIs(ty, p, "array") { return sliceTokens(ty, p, typeEnd(ty, p)); };
+    if !wordIs(ty, 0, "named") { return []; };
+    boxName = defNameByLangItem(&program.defs, LangItem::Box);
+    p = namedBoxAt(ty, 0, &boxName);
+    if p >= 0 && wordIs(ty, p, "array") { return sliceTokens(ty, p, typeEnd(ty, p)); };
     return [];
 };
 fn ownerOfType(program: &FullProgram, base: &List<Token>) -> String ~ {
@@ -1814,7 +1787,7 @@ fn callingWithAllSeeds(program: &FullProgram, cx: &CopyCx, constants: &HashMap<I
     for ti in 0..size(&tys) {
         t = &get(tys, ti);
         if hasAssocC {
-            tn = normalizeProjType(t, &program.assocTypes, 64);
+            tn = normalizeProjTypeWithSys(t, &program.assocTypes, (*cx.sh).sysAlloc, 64);
             normTys.push(stripRegionsInKeyTyOwned(tn));
         } else {
             normTys.push(stripRegionsInKeyTy(t));

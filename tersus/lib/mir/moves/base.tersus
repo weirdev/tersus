@@ -976,6 +976,23 @@ fn tupleElementTypes(ty: &List<Token>) -> List<List<Token>> ~ {
     };
     return out;
 };
+fn singleAddrLayoutElem(fields: &List<List<Token>>) -> Option<List<Token>> ~ {
+    rtCount = 0;
+    addrIdx = 0 - 1;
+    for i in 0..size(fields) {
+        ft = &get(*fields, i);
+        ftag = textStrAt(ft, 0);
+        if !ftag.same("block") && !ftag.same("blockr") {
+            rtCount = rtCount + 1;
+            if rtCount = 1 && ftag.same("addr") { addrIdx = i; };
+        };
+    };
+    if rtCount = 1 && addrIdx >= 0 && addrIdx < size(fields) {
+        ft = &get(*fields, addrIdx);
+        return Option::Some { value: sliceTokens(ft, 1, size(ft)) };
+    };
+    return Option::None;
+};
 fn singleAddrDerefInner(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
     if !wordIs(ty, 0, "named") { return Option::None; };
     base = textAt(ty, 1);
@@ -984,22 +1001,7 @@ fn singleAddrDerefInner(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token
         return Option::None;
     };
     ld = loanDeclaration(mp, ty, &inst);
-    if ld.found {
-        rtCount = 0;
-        hasAddr = false;
-        let inner: List<Token> = [];
-        for ft in &ld.fields {
-            ftag = textStrAt(ft, 0);
-            if !ftag.same("block") && !ftag.same("blockr") {
-                rtCount = rtCount + 1;
-                if rtCount = 1 && ftag.same("addr") {
-                    hasAddr = true;
-                    inner = sliceTokens(ft, 1, size(ft));
-                };
-            };
-        };
-        if rtCount = 1 && hasAddr { return Option::Some { value: inner }; };
-    };
+    if ld.found { return singleAddrLayoutElem(&ld.fields); };
     return Option::None;
 };
 fn sequenceStorageElemOf(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
@@ -1018,12 +1020,13 @@ fn sequenceStorageElemOf(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Toke
     if !ld.found { return Option::None; };
     rtCount = 0;
     ok = true;
-    let inner: List<Token> = [];
-    for ft in &ld.fields {
+    addrIdx = 0 - 1;
+    for i in 0..size(&ld.fields) {
+        ft = &get(ld.fields, i);
         ftag = textStrAt(ft, 0);
         if !ftag.same("block") && !ftag.same("blockr") {
             if rtCount = 0 {
-                if ftag.same("addr") { inner = sliceTokens(ft, 1, size(ft)); }
+                if ftag.same("addr") { addrIdx = i; }
                 else { ok = false; };
             } else if rtCount = 1 || rtCount = 2 {
                 if !ftag.same("int") { ok = false; };
@@ -1033,7 +1036,10 @@ fn sequenceStorageElemOf(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Toke
             rtCount = rtCount + 1;
         };
     };
-    if ok && rtCount = 3 { return Option::Some { value: inner }; };
+    if ok && rtCount = 3 && addrIdx >= 0 && addrIdx < size(&ld.fields) {
+        ft = &get(ld.fields, addrIdx);
+        return Option::Some { value: sliceTokens(ft, 1, size(ft)) };
+    };
     return Option::None;
 };
 fn boxStorageInner(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
@@ -1050,79 +1056,52 @@ fn boxStorageInner(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ 
     };
     ld = loanDeclaration(mp, ty, &inst);
     if !ld.found { return Option::None; };
-    rtCount = 0;
-    hasAddr = false;
-    let inner: List<Token> = [];
-    for ft in &ld.fields {
-        ftag = textStrAt(ft, 0);
-        if !ftag.same("block") && !ftag.same("blockr") {
-            rtCount = rtCount + 1;
-            if rtCount = 1 && ftag.same("addr") {
-                hasAddr = true;
-                inner = sliceTokens(ft, 1, size(ft));
-            };
-        };
-    };
-    if rtCount = 1 && hasAddr { return Option::Some { value: inner }; };
-    return Option::None;
+    return singleAddrLayoutElem(&ld.fields);
 };
 fn isTrustedStorageMove(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
     return (sequenceStorageElemOf(mp, ty) is Option::Some) || (boxStorageInner(mp, ty) is Option::Some);
 };
-fn heapContainerElemOf(fields: &List<List<Token>>) -> Option<List<Token>> ~ {
-    hasAddrFirst = false;
-    hasBlock = false;
-    sawNonBlock = false;
-    let inner: List<Token> = [];
-    for ft in fields {
-        ftag = textStrAt(ft, 0);
-        if ftag.same("block") || ftag.same("blockr") {
-            hasBlock = true;
-        } else if !sawNonBlock {
-            sawNonBlock = true;
-            if ftag.same("addr") {
-                hasAddrFirst = true;
-                inner = sliceTokens(ft, 1, size(ft));
-            };
-        };
+struct HeapContainerScan { pub addrIdx: Int, pub hasBlock: Bool, pub sawNonBlock: Bool };
+fn scanHeapContainerToken(st: HeapContainerScan, ft: &List<Token>, idx: Int) -> HeapContainerScan ~ {
+    ftag = textStrAt(ft, 0);
+    if ftag.same("block") || ftag.same("blockr") {
+        return HeapContainerScan { addrIdx: st.addrIdx, hasBlock: true, sawNonBlock: st.sawNonBlock };
     };
-    if hasAddrFirst && hasBlock { return Option::Some { value: inner }; };
+    if !st.sawNonBlock {
+        ai = if ftag.same("addr") { idx } else { 0 - 1 };
+        return HeapContainerScan { addrIdx: ai, hasBlock: st.hasBlock, sawNonBlock: true };
+    };
+    return st;
+};
+fn heapContainerElemOf(fields: &List<List<Token>>) -> Option<List<Token>> ~ {
+    st = HeapContainerScan { addrIdx: 0 - 1, hasBlock: false, sawNonBlock: false };
+    for i in 0..size(fields) {
+        st = scanHeapContainerToken(st, &get(*fields, i), i);
+    };
+    if st.hasBlock && st.addrIdx >= 0 && st.addrIdx < size(fields) {
+        ft = &get(*fields, st.addrIdx);
+        return Option::Some { value: sliceTokens(ft, 1, size(ft)) };
+    };
     return Option::None;
 };
-fn heapContainerFieldElem(fields: &List<FieldSpec>) -> Option<List<Token>> ~ {
-    hasAddrFirst = false;
-    hasBlock = false;
-    sawNonBlock = false;
-    let inner: List<Token> = [];
-    for f in fields {
-        ftag = textStrAt(&f.ty, 0);
-        if ftag.same("block") || ftag.same("blockr") {
-            hasBlock = true;
-        } else if !sawNonBlock {
-            sawNonBlock = true;
-            if ftag.same("addr") {
-                hasAddrFirst = true;
-                inner = sliceTokens(&f.ty, 1, size(&f.ty));
-            };
-        };
+fn heapContainerFieldAddrIdx(fields: &List<FieldSpec>) -> Int ~ {
+    st = HeapContainerScan { addrIdx: 0 - 1, hasBlock: false, sawNonBlock: false };
+    for i in 0..size(fields) {
+        st = scanHeapContainerToken(st, &get(*fields, i).ty, i);
     };
-    if hasAddrFirst && hasBlock { return Option::Some { value: inner }; };
+    if st.hasBlock && st.addrIdx >= 0 { return st.addrIdx; };
+    return 0 - 1;
+};
+fn heapContainerFieldElem(fields: &List<FieldSpec>) -> Option<List<Token>> ~ {
+    ai = heapContainerFieldAddrIdx(fields);
+    if ai >= 0 && ai < size(fields) {
+        ft = &get(*fields, ai).ty;
+        return Option::Some { value: sliceTokens(ft, 1, size(ft)) };
+    };
     return Option::None;
 };
 fn isHeapContainerFields(fields: &List<FieldSpec>) -> Bool ~ {
-    hasAddrFirst = false;
-    hasBlock = false;
-    sawNonBlock = false;
-    for f in fields {
-        ftag = textStrAt(&f.ty, 0);
-        if ftag.same("block") || ftag.same("blockr") {
-            hasBlock = true;
-        } else if !sawNonBlock {
-            sawNonBlock = true;
-            if ftag.same("addr") { hasAddrFirst = true; };
-        };
-    };
-    return hasAddrFirst && hasBlock;
+    return heapContainerFieldAddrIdx(fields) >= 0;
 };
 fn ownsHeapGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
     tag = textStrAt(ty, 0);
@@ -1868,7 +1847,7 @@ fn mayHoldLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
         if size(&ty) > 0 {
             if isRefAt(&ty, 0) {
                 queue.push(unwrapRefTokens(&ty));
-            } else if wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+            } else if wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
                 queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
             } else if wordIs(&ty, 0, "tuple") {
                 for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
@@ -2015,7 +1994,7 @@ fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
                 inner = unwrapRefTokens(&ty);
                 if mayHoldLocalCell(mp, &inner) { return true; };
                 queue.push(inner);
-            } else if wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+            } else if wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
                 queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
             } else if wordIs(&ty, 0, "tuple") {
                 for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
@@ -2155,7 +2134,7 @@ fn captureTransferIssue(mp: &MoveProgram, startTy: &List<Token>, sendBox: Bool, 
         if size(&ty) > 0 {
             if isRefAt(&ty, 0) {
                 queue.push(unwrapRefTokens(&ty));
-            } else if wordIs(&ty, 0, "box") || wordIs(&ty, 0, "list") || wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+            } else if wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
                 queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
             } else if wordIs(&ty, 0, "tuple") {
                 for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
@@ -2493,45 +2472,28 @@ fn pointeeTypesGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> 
     };
     if tag.same("named") {
         name = instanceNameAt(ty, 0);
-        if HashSet::contains(&seen, &name) { return PointeeResult { ok: true, types: [] }; };
-        if !mp.table.decls.contains(&name) { return PointeeResult { ok: false, types: [] }; };
-        d = mp.table.decls.lookupRef(&name);
-        nextSeen = seen; nextSeen.insert(clone(name));
+        skey = namedSeenKey(ty, &name);
+        if HashSet::contains(&seen, &skey) { return PointeeResult { ok: true, types: [] }; };
+        ld = loanDeclaration(mp, ty, &name);
+        if !ld.found { return PointeeResult { ok: false, types: [] }; };
+        isStructDecl = true;
+        di = mp.table.decls.lookupIndex(&name);
+        if di >= 0 { isStructDecl = (*mp.table.decls.valueRefAt(di)).isStruct; };
+        nextSeen = seen; nextSeen.insert(skey);
         out = [];
-        if (*d).isStruct {
-            if isHeapContainerFields(&(*d).structFields) {
-                fa = sequenceStorageElemOf(mp, ty);
-                if fa is Option::None { fa = boxStorageInner(mp, ty); };
-                if fa is Option::None { fa = heapContainerFieldElem(&(*d).structFields); };
-                if fa is Option::Some {
-                    fv = (fa as Option::Some).value;
-                    subH = pointeeTypesGo(mp, clone(nextSeen), &fv);
-                    if !subH.ok { return subH; };
-                    for t in &subH.types { out.push(clone(t)); };
-                };
+        if isStructDecl {
+            hc = heapContainerElemOf(&ld.fields);
+            if hc is Option::Some {
+                hv = (hc as Option::Some).value;
+                subH = pointeeTypesGo(mp, clone(nextSeen), &hv);
+                if !subH.ok { return subH; };
+                for t in &subH.types { out.push(clone(t)); };
             };
-            for fi in 0..size(&(*d).structFields) {
-                if fi < size(&(*d).structFields) {
-                    f = &get((*d).structFields, fi);
-                    sub = pointeeTypesGo(mp, clone(nextSeen), &(*f).ty);
-                    if !sub.ok { return sub; };
-                    for t in &sub.types { out.push(clone(t)); };
-                };
-            };
-        } else {
-            for vi in 0..size(&(*d).enumVariants) {
-                if vi < size(&(*d).enumVariants) {
-                    vr = &get((*d).enumVariants, vi);
-                    for fi in 0..size(&(*vr).fields) {
-                        if fi < size(&(*vr).fields) {
-                            f = &get((*vr).fields, fi);
-                            sub = pointeeTypesGo(mp, clone(nextSeen), &(*f).ty);
-                            if !sub.ok { return sub; };
-                            for t in &sub.types { out.push(clone(t)); };
-                        };
-                    };
-                };
-            };
+        };
+        for ft in &ld.fields {
+            sub = pointeeTypesGo(mp, clone(nextSeen), ft);
+            if !sub.ok { return sub; };
+            for t in &sub.types { out.push(clone(t)); };
         };
         return PointeeResult { ok: true, types: out };
     };
@@ -2670,7 +2632,7 @@ fn mayContainLinearGoWith(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &
         };
         return false;
     };
-    if tag.same("uninit") || tag.same("list") || tag.same("box") {
+    if tag.same("uninit") {
         if size(ty) <= 1 { return true; };
         inner = sliceTokens(ty, 1, size(ty));
         return mayContainLinearGoWith(mp, linearTypes, &inner, depth + 1, allowPolyParam);

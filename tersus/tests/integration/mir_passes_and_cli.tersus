@@ -10,27 +10,35 @@ import data::ast::ast {
 };
 import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, typeNamedKey };
 import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsLocalCell, defLocalInvariantGenRole, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, wireRoles };
+import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, wireRoles };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic, mirIntrinsicFromWord, mirIntrinsicWord };
 import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
 import data::reader::reader { parseAstLines, tokenizeMir };
-import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt, normalizeProjTypeWithSys };
 import mir::full::read { noFull, noFunction };
-import mir::full::tokens { textStrAt, tokenLine };
+import mir::full::records { EnvEntry };
+import mir::full::tokens { namedBoxAt, textAt, textStrAt, tokenLine, wordIs };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::mono::mono { monomorphize };
 import mir::mono::tokens { monoNamedName };
+import mir::mono::types { monoBuildDropCtx, monoDropSlotTag, monoEraseGenerics };
 import mir::copies::keys { CopyBinding, CopyCx, CopyShared, sameTokens };
-import mir::encode::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths };
+import mir::encode::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths, ruleProgramEnv };
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
 import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, inlineClone };
+import mir::copies::frame { boxedArraySizeAt };
 import mir::copies::transform { opaqueType };
 import mir::copies::worklist { makeCopiesWithPolicy };
+import mir::reachability::prune { buildReachIndex, listImage, storageImagesWith };
+import mir::encode::wire { emptyBuildWithLocals, isSliceFromSeqFn, isSliceGetFn, ownSplitEnv, protocolStorageOf };
+import mir::encode::proofs { proofUserFnCall };
+import mir::encode::sequencefacts { binaryProof };
+import mir::opt::arith { isNonNegModelSlot };
 import mir::reader::reader { Constant, Field, MirBlock, Operand, Terminator, TypeDecl, ghostProgramAt, programAt, typeDeclDefId };
 import mir::verify::verify { verifyProgram };
 import mir::moves::moves { checkSpawns };
 import mir::writer::writer { writeProgramWithGhosts };
-import compiler::backend { buildGhostStructNames, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, mergeErasedProgram, mergeFnErased, parseMir12Text, scrubPermissionFieldsInRecord, isValidatorOnlyFnWithDefs };
+import compiler::backend { buildGhostStructNames, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, mergeErasedProgram, mergeFnErased, parseMir12Text, scrubPermissionFieldsInRecord, isValidatorOnlyFnWithDefs };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
     LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest,
@@ -1239,11 +1247,14 @@ fn testNamedCopies() -> String ~ {
     let emptyNamed: HashMap<String, String> = HashMap::new();
     let emptyInts: HashMap<String, Int> = HashMap::new();
     let emptyFns: List<Int> = [];
+    emptySys = String::new();
+    boxNm = defNameByLangItem(&boxProg.defs, LangItem::Box);
     sh = CopyShared {
         named: &emptyNamed, defs: &boxProg.defs, instList: &boxProg.instances,
         instances: &emptyInts, boundCalls: &emptyInts,
         checkForImpl: &emptyNamed, fnDefs: &emptyInts, functions: &emptyInts, bounded: &emptyInts,
-        traitImplFns: &emptyFns, blanketFns: &emptyFns
+        traitImplFns: &emptyFns, blanketFns: &emptyFns,
+        sysAlloc: &emptySys, boxName: &boxNm
     };
     cx = CopyCx {
         sh: &sh,
@@ -1862,6 +1873,326 @@ fn testPhase16c(e0: &Worker) -> String ~ {
     mvUntaggedSpec = callE0Pass(e0, "pass moves\n", &untaggedSpecWire);
     if !mvUntaggedSpec.ok || mvUntaggedSpec.code = 0 || !mvUntaggedSpec.stderr.contains("lent to this call and moved by it too") {
         return "M4: pass moves allowed untagged gateClose<Int> (no DefEntry) to inherit gateClose close exemption by spelling: ".concatString(&mvUntaggedSpec.stderr);
+    };
+
+    return String::new();
+};
+
+fn testPhase17a(e0: &Worker) -> String ~ {
+    baseDef = emptyDefEntry();
+
+    // 1. M1: @model(sliceFromSeq) / @model(sliceGet) work on renamed non-std$core$storage$ fns
+    //    in encode (proofUserFnCall + sequencefacts::binaryProof), and untagged legacy names do not match.
+    sliceProg = noFull();
+    sliceProg.defs = [
+        DefEntry {
+            id: 0, kind: DefKind::Fn,
+            canonicalName: String::fromStr("custom$pkg$toView"),
+            displayName: String::fromStr("toView"),
+            attrs: [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("sliceFromSeq"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 1, kind: DefKind::Fn,
+            canonicalName: String::fromStr("custom$pkg$readElem"),
+            displayName: String::fromStr("readElem"),
+            attrs: [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("sliceGet"), isStr: false }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 2, kind: DefKind::Fn,
+            canonicalName: String::fromStr("custom$pkg$readElem<Int>"),
+            displayName: String::fromStr("readElem"),
+            originDef: 1,
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 3, kind: DefKind::Fn,
+            canonicalName: String::fromStr("std$core$storage$listAsSlice"),
+            displayName: String::fromStr("listAsSlice"),
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 4, kind: DefKind::Fn,
+            canonicalName: String::fromStr("std$core$storage$sliceGetByte"),
+            displayName: String::fromStr("sliceGetByte"),
+            ..clone(baseDef)
+        }
+    ];
+    stSlice = protocolStorageOf(&sliceProg);
+    sToView = String::fromStr("custom$pkg$toView");
+    sToViewInt = String::fromStr("custom$pkg$toView<Int>");
+    sReadElem = String::fromStr("custom$pkg$readElem");
+    sReadElemInt = String::fromStr("custom$pkg$readElem<Int>");
+    sLegView = String::fromStr("std$core$storage$listAsSlice");
+    sLegGet = String::fromStr("std$core$storage$sliceGetByte");
+    if !isSliceFromSeqFn(&stSlice, &sToView)
+        || !isSliceFromSeqFn(&stSlice, &sToViewInt)
+        || !isSliceGetFn(&stSlice, &sReadElem)
+        || !isSliceGetFn(&stSlice, &sReadElemInt) {
+        return String::fromStr("Phase17a M1: @model(sliceFromSeq)/(sliceGet) did not match renamed fns");
+    };
+    if isSliceFromSeqFn(&stSlice, &sLegView)
+        || isSliceGetFn(&stSlice, &sLegGet) {
+        return String::fromStr("Phase17a M1: untagged std$core$storage$ names falsely matched without @model");
+    };
+
+    encArena = [
+        AstNode::Name { value: AstName::End },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("xs"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 1 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("i"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 3 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("readElem"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 5 } },
+        AstNode::Proofs { value: AstProofs::End },
+        AstNode::Proofs { value: AstProofs::Cons { head: 4, tail: 7 } },
+        AstNode::Proofs { value: AstProofs::Cons { head: 2, tail: 8 } },
+        AstNode::Proof { value: AstProof::FApp { f: 6, xs: 9 } },
+        AstNode::Name { value: AstName::Part { text: String::fromStr("std$core$storage$sliceGetByte"), tail: 0 } },
+        AstNode::Proof { value: AstProof::ATerm { n: 11 } },
+        AstNode::Proof { value: AstProof::FApp { f: 12, xs: 9 } }
+    ];
+    let penv = ruleProgramEnv(encArena, HashMap::new());
+    penv.storage = stSlice;
+    splitEnv = ownSplitEnv([
+        EnvEntry { name: String::fromStr("xs"), value: mirRow("copy 1") },
+        EnvEntry { name: String::fromStr("i"), value: mirRow("copy 2") },
+        EnvEntry { name: String::fromStr("readElem"), value: mirRow("const fn \"custom$pkg$readElem<Int>\"") },
+        EnvEntry { name: String::fromStr("toView"), value: mirRow("const fn \"custom$pkg$toView<Int>\"") }
+    ]);
+    let noExtra: List<AstNode> = [];
+    bpRenamed = binaryProof(&penv, &splitEnv, &noExtra, 10, true);
+    if !bpRenamed.primitive.eqStr("Get") || size(&bpRenamed.args) != 2 {
+        return String::fromStr("Phase17a M1: binaryProof did not recognize renamed @model(sliceGet) fn");
+    };
+    bpPhys = binaryProof(&penv, &splitEnv, &noExtra, 10, false);
+    if bpPhys.primitive.eqStr("Get") {
+        return String::fromStr("Phase17a M1: binaryProof matched @model(sliceGet) in physical mode");
+    };
+    bpLegacy = binaryProof(&penv, &splitEnv, &noExtra, 13, true);
+    if bpLegacy.primitive.eqStr("Get") {
+        return String::fromStr("Phase17a M1: binaryProof matched untagged std$core$storage$sliceGetByte");
+    };
+
+    bState0 = emptyBuildWithLocals(10);
+    viewIds = [2];
+    viewRes = proofUserFnCall(&penv, [], &splitEnv, &sToViewInt, &viewIds, bState0);
+    if !viewRes.ok || size(&viewRes.steps) != 0 || !(viewRes.value is ValueRef::Local) || (viewRes.value as ValueRef::Local).local != 1 {
+        return String::fromStr("Phase17a M1: proofUserFnCall did not fold renamed @model(sliceFromSeq) to arg operand");
+    };
+    getIds = [2, 4];
+    getRes = proofUserFnCall(&penv, [], &splitEnv, &sReadElemInt, &getIds, emptyBuildWithLocals(10));
+    if !getRes.ok || size(&getRes.steps) != 1 || !(get(&getRes.steps, 0).step is ExecutionStep::ApplyFresh)
+        || !isBuiltinFn((get(&getRes.steps, 0).step as ExecutionStep::ApplyFresh).function, ValidatorBuiltin::Get) {
+        return String::fromStr("Phase17a M1: proofUserFnCall did not lower renamed @model(sliceGet) to ValidatorBuiltin::Get");
+    };
+    legRes = proofUserFnCall(&penv, [], &splitEnv, &sLegGet, &getIds, emptyBuildWithLocals(10));
+    if legRes.ok && size(&legRes.steps) > 0 && (get(&legRes.steps, 0).step is ExecutionStep::ApplyFresh)
+        && isBuiltinFn((get(&legRes.steps, 0).step as ExecutionStep::ApplyFresh).function, ValidatorBuiltin::Get) {
+        return String::fromStr("Phase17a M1: proofUserFnCall falsely lowered untagged std$core$storage$sliceGetByte to Get");
+    };
+
+    // 2. M6: 2-arg Box<Array<Int, 4>, System> and Box<Array<Int, 4>, Arena> recognized by
+    //    namedBoxAt, boxedArraySizeAt (copies/frame), and listImage / storageImagesWith (reachability/prune),
+    //    and malformed/truncated Box token sequences are rejected.
+    myBoxName = String::fromStr("MyBox");
+    myListName = String::fromStr("MyList");
+    box1 = mirRow("named \"MyBox\" 1 type array int c 4");
+    box2Sys = mirRow("named \"MyBox\" 2 type array int c 4 region rsys");
+    box2Arena = mirRow("named \"MyBox\" 2 type array int c 4 region rkind \"Arena\"");
+    box2Bad = mirRow("named \"MyBox\" 2 type array int c 4 type int");
+    boxTrunc1 = mirRow("named \"MyBox\" 1 type");
+    boxTruncArr = mirRow("named \"MyBox\" 1 type array int");
+    boxTruncReg = mirRow("named \"MyBox\" 2 type array int c 4 region");
+    boxTruncRegKind = mirRow("named \"MyBox\" 2 type array int c 4 region rkind");
+    if namedBoxAt(&box1, 0, &myBoxName) != 4
+        || namedBoxAt(&box2Sys, 0, &myBoxName) != 4
+        || namedBoxAt(&box2Arena, 0, &myBoxName) != 4
+        || namedBoxAt(&box2Bad, 0, &myBoxName) >= 0
+        || namedBoxAt(&boxTrunc1, 0, &myBoxName) >= 0
+        || namedBoxAt(&boxTruncArr, 0, &myBoxName) >= 0
+        || namedBoxAt(&boxTruncReg, 0, &myBoxName) >= 0
+        || namedBoxAt(&boxTruncRegKind, 0, &myBoxName) >= 0 {
+        return String::fromStr("Phase17a M6: namedBoxAt mismatch on 1-arg / 2-arg region / malformed Box");
+    };
+    if boxedArraySizeAt(&myBoxName, &box1, 0) != 6
+        || boxedArraySizeAt(&myBoxName, &box2Sys, 0) != 6
+        || boxedArraySizeAt(&myBoxName, &box2Arena, 0) != 6
+        || boxedArraySizeAt(&myBoxName, &box2Bad, 0) >= 0
+        || boxedArraySizeAt(&myBoxName, &boxTruncReg, 0) >= 0 {
+        return String::fromStr("Phase17a M6: boxedArraySizeAt failed on 2-arg Box<Array<Int, 4>, System>");
+    };
+    if listImage(&box1, 0, &myListName, &myBoxName) != mirRow("named \"MyList\" 1 type int")
+        || listImage(&box2Sys, 0, &myListName, &myBoxName) != mirRow("named \"MyList\" 2 type int region rsys")
+        || listImage(&box2Arena, 0, &myListName, &myBoxName) != mirRow("named \"MyList\" 2 type int region rkind \"Arena\"")
+        || listImage(&box2Bad, 0, &myListName, &myBoxName) != box2Bad {
+        return String::fromStr("Phase17a M6: listImage failed on 2-arg region-parameterized Box<Array<Int, 4>, r>");
+    };
+    reachProg = noFull();
+    reachProg.defs = [
+        DefEntry { id: 0, kind: DefKind::Struct, canonicalName: clone(myListName), displayName: clone(myListName), langItem: Option::Some { value: LangItem::ListLiteral }, ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::Struct, canonicalName: clone(myBoxName), displayName: clone(myBoxName), langItem: Option::Some { value: LangItem::Box }, ..clone(baseDef) }
+    ];
+    rIdx = buildReachIndex(&reachProg);
+    imgsSys = storageImagesWith(&rIdx, &box2Sys, 0);
+    hasMyListInt = false;
+    for nm in &imgsSys { if nm.eqStr("MyList<Int>") { hasMyListInt = true; }; };
+    if !hasMyListInt {
+        return String::fromStr("Phase17a M6: storageImagesWith did not keep MyList<Int> for Box<Array<Int, 4>, System>");
+    };
+    imgsArena = storageImagesWith(&rIdx, &box2Arena, 0);
+    hasMyListArena = false;
+    for nm in &imgsArena { if nm.eqStr("MyList<Int, Arena>") { hasMyListArena = true; }; };
+    if !hasMyListArena {
+        return String::fromStr("Phase17a M6: storageImagesWith did not keep MyList<Int, Arena> for Box<Array<Int, 4>, Arena>");
+    };
+
+    // 3a. M3 unit check: Region-parameterized non-List container (real `generic` syntax, 2-field MySlab<T, r>
+    //     with Block<T, r>) in mono/types propagates element clone region without (Addr, Int, Int) layout,
+    //     while coincidental FakeTriple with (Addr, Int, Int) and no Block does not.
+    rawGens = [
+        FullRecord { name: String::fromStr("MySlab"), defId: 0, tokens: mirRow("generic \"MySlab\" 2 \"T\" type \"@r\" region 3 \"ptr\" addr param \"T\" type \"count\" int \"blk\" blockr param \"T\" type rparam \"r\"") },
+        FullRecord { name: String::fromStr("FakeTriple"), defId: 1, tokens: mirRow("generic \"FakeTriple\" 1 \"T\" type 3 \"p\" addr param \"T\" type \"a\" int \"b\" int") },
+        FullRecord { name: String::fromStr("Item"), defId: 2, tokens: mirRow("generic \"Item\" 1 \"@r\" region 1 \"x\" int") }
+    ];
+    erasedGens = monoEraseGenerics(&rawGens);
+    let emptyRecs: List<FullRecord> = [];
+    let emptyDefs: List<DefEntry> = [];
+    itemCloneFn = FullFunction {
+        defId: 0 - 1,
+        header: mirRow("function \"<Item as Clone>::clone\" params 1 1 returns some named \"Item\" 1 region rparam \"r\" sizeparams 1 \"@r\" typeparams 0 borrowed 0"),
+        meta: defaultFnMeta(FnKind::TraitImpl),
+        spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none named \"Item\" 1 region rparam \"r\"") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"self\" named \"Item\" 1 region rparam \"r\"") }
+        ],
+        loops: [], blocks: []
+    };
+    genFns = [itemCloneFn];
+    let genFnIdx: HashMap<String, Int> = HashMap::new();
+    genFnIdx.insert(String::fromStr("<Item as Clone>::clone"), 0);
+    ownRows = [
+        FullRecord { name: String::fromStr("Item"), defId: 2, tokens: mirRow("owned \"Item\" \"\" \"\" \"\" \"Clone\" \"<Item as Clone>::clone\" \"\" \"\"") }
+    ];
+    let emptySkip: HashSet<String> = HashSet::new();
+    let emptyTrailer: List<List<Token>> = [];
+    dCtx = monoBuildDropCtx(&emptyDefs, &erasedGens, &emptyRecs, &rawGens, &emptyRecs, &emptyRecs, &ownRows, &genFns, &genFnIdx, &emptySkip, &emptyTrailer);
+    fLocs = [
+        FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"ar1\" named \"Arena\" 0") },
+        FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 user some \"ar2\" named \"Arena\" 0") }
+    ];
+    slabLocal = mirRow("local 3 user some \"s\" named \"MySlab\" 2 type named \"Item\" 1 region rlocal 1 \"ar1\" region rlocal 2 \"ar2\"");
+    fakeLocal = mirRow("local 4 user some \"f\" named \"FakeTriple\" 1 type named \"Item\" 1 region rlocal 1 \"ar1\"");
+    fnCaller = String::fromStr("main");
+    noBase = String::new();
+    slabTag = monoDropSlotTag(&slabLocal, &fLocs, &dCtx, &fnCaller, &noBase);
+    if !slabTag.eqStr("~ar1") {
+        return "Phase17a M3: MySlab<Item<ar1>, ar2> did not propagate ~ar1 via Block<T, r>, got: ".concatString(&slabTag);
+    };
+    fakeTag = monoDropSlotTag(&fakeLocal, &fLocs, &dCtx, &fnCaller, &noBase);
+    if !fakeTag.eqStr("") {
+        return "Phase17a M3: FakeTriple (Addr,Int,Int) without Block falsely propagated clone region: ".concatString(&fakeTag);
+    };
+
+    // 3b. M3 end-to-end erasure -> wire -> mono regression:
+    //     Pass MySlab<Item<ar1>, ar2> + MySlab<Int, ar2> (real `generic` syntax + pure bulk-free Drop on MySlab +
+    //     non-elidable Drop/Clone on Item + two same-kind BulkFree Arena handles ar1/ar2) through
+    //     completeErasedInstancesProgram (scrubs Block<T, r>!) -> writeFull -> fullAt -> monomorphize.
+    //     Verify: (i) blockr is scrubbed from generics, (ii) genericownedelem survives wire round-trip,
+    //     (iii) mono tags s1 as "s1@ar2~ar1" (drop NOT elided + clone region ar1 preserved) and s2 as "s2" (drop elided).
+    e2eSlabWire = String::fromStr("tersus-mir 3\ndefs 12\ndef 0 trait \"Alloc\" \"Alloc\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang allocator\ndef 1 trait \"BulkFree\" \"BulkFree\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0 lang bulk_free\ndef 2 struct \"Arena\" \"Arena\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 3 trait_impl \"<Arena as BulkFree>::marker\" \"marker\" \"\" \"\" \"\" 1 1 2 1 -1 \"\" 0 0 0 0\ndef 4 trait_impl \"<Arena as Alloc>::free\" \"free\" \"\" \"\" \"\" 1 1 2 0 -1 \"\" 0 0 0 0\ndef 5 struct \"MySlab\" \"MySlab\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 6 struct \"Item\" \"Item\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\ndef 7 fn \"<MySlab as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 5 -1 -1 \"\" 0 1 0 0\ndef 8 fn \"<Item as Drop>::drop\" \"drop\" \"\" \"\" \"\" 1 1 6 -1 -1 \"\" 0 1 0 0\ndef 9 fn \"<Item as Clone>::clone\" \"clone\" \"\" \"\" \"\" 1 1 6 -1 -1 \"\" 0 1 0 0\ndef 10 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\ndef 11 struct \"FakeTriple\" \"FakeTriple\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0\nstruct \"Arena\" 1 \"id\" int\ngeneric \"FakeTriple\" 1 \"T\" type 3 \"p\" addr param \"T\" type \"a\" int \"b\" int\ngeneric \"Item\" 1 \"@r\" region 1 \"x\" int\ngeneric \"MySlab\" 2 \"T\" type \"@r\" region 3 \"ptr\" addr param \"T\" type \"count\" int \"blk\" blockr param \"T\" type rparam \"r\"\nownership 4\nowned \"Arena\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"FakeTriple\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"Item\" \"\" \"Drop\" \"<Item as Drop>::drop\" \"Clone\" \"<Item as Clone>::clone\" \"\" \"\"\nowned \"MySlab\" \"\" \"Drop\" \"<MySlab as Drop>::drop\" \"\" \"\" \"\" \"\"\nfunction \"<Arena as Alloc>::free\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind trait_impl span 1 1 extern none flags 0 0 attrs 0 def 4\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"p\" int\nblock 0\nassign 0 use const int 0\nreturn\nend\nfunction \"<Item as Clone>::clone\" params 1 1 returns some named \"Item\" 1 region rparam \"r\" sizeparams 1 \"@r\" typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 9\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none named \"Item\" 1 region rparam \"r\"\nlocal 1 user some \"self\" named \"Item\" 1 region rparam \"r\"\nblock 0\nassign 0 use copy 1\nreturn\nend\nfunction \"<Item as Drop>::drop\" params 1 1 returns some int sizeparams 1 \"@r\" typeparams 0 borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 8\nspec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"self\" named \"Item\" 1 region rparam \"r\"\nblock 0\nassign 0 use const int 1\nreturn\nend\nfunction \"<MySlab as Drop>::drop\" params 1 1 returns some int sizeparams 1 \"@r\" typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 7\nspec requires 6 ensures 7 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"self\" named \"MySlab\" 2 type param \"T\" type region rparam \"r\"\nblock 0\ncall const fn \"<@r as Alloc>::free\" 1 const int 0 0 1\nblock 1\nreturn\nend\nmain \"main\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 10\nspec requires 8 ensures 9 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"ar1\" named \"Arena\" 0\nlocal 2 user some \"ar2\" named \"Arena\" 0\nlocal 3 user some \"s1\" named \"MySlab\" 2 type named \"Item\" 1 region rlocal 1 \"ar1\" region rlocal 2 \"ar2\"\nlocal 4 user some \"s2\" named \"MySlab\" 2 type int region rlocal 2 \"ar2\"\nlocal 5 user some \"ft\" named \"FakeTriple\" 1 type named \"Item\" 1 region rlocal 1 \"ar1\"\nblock 0\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 33\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nStatementsEnd\nBlock 13\nStatementsCons 14 12\nStatementsEnd\nBlock 16\nStatementsCons 17 15\nStatementsEnd\nBlock 19\nStatementsCons 20 18\nStatementsEnd\nBlock 22\nStatementsCons 23 21\nStatementsEnd\nBlock 25\nStatementsCons 26 24\nStatementsEnd\nBlock 28\nStatementsCons 29 27\nroot 30\n");
+    e2eRows = tokenizeMirText(&e2eSlabWire);
+    e2eParsed = fullAt(&e2eRows);
+    if e2eParsed.out is Option::None { return String::fromStr("Phase17a M3 e2e: fullAt failed on e2eSlabWire"); };
+    e2eScrubbed = completeErasedInstancesProgram((e2eParsed.out as Option::Some).value);
+    if size(&e2eScrubbed.ownedElems) != 1 || !get(&e2eScrubbed.ownedElems, 0).name.eqStr("MySlab") {
+        return String::fromStr("Phase17a M3 e2e: completeErasedInstancesProgram did not preserve ownedElems for MySlab");
+    };
+    e2eCur = Cursor::new([]);
+    e2eOut = outputFull(&e2eScrubbed);
+    e2eWr = writeFull(&mut e2eCur, &e2eOut);
+    if e2eWr is Result::Err { return String::fromStr("Phase17a M3 e2e: writeFull failed on scrubbed program"); };
+    e2eText = String::fromBytes(e2eCur.intoInner());
+    if e2eText.contains("blockr") || !e2eText.contains("genericownedelem \"MySlab\"") {
+        return String::fromStr("Phase17a M3 e2e: scrubbed wire did not strip blockr or preserve genericownedelem");
+    };
+    e2eRtRows = tokenizeMirText(&e2eText);
+    e2eRtParsed = fullAt(&e2eRtRows);
+    if e2eRtParsed.out is Option::None { return String::fromStr("Phase17a M3 e2e: fullAt failed on round-tripped genericownedelem wire"); };
+    e2eMono = monomorphize((e2eRtParsed.out as Option::Some).value);
+    if !e2eMono.ok { return "Phase17a M3 e2e: monomorphize failed: ".concatString(&e2eMono.error); };
+    s1TagFound = String::new();
+    s2TagFound = String::new();
+    ftTagFound = String::new();
+    for lr in &e2eMono.program.entry.locals {
+        if wordIs(&lr.tokens, 1, "3") && wordIs(&lr.tokens, 3, "some") { s1TagFound = textAt(&lr.tokens, 4); };
+        if wordIs(&lr.tokens, 1, "4") && wordIs(&lr.tokens, 3, "some") { s2TagFound = textAt(&lr.tokens, 4); };
+        if wordIs(&lr.tokens, 1, "5") && wordIs(&lr.tokens, 3, "some") { ftTagFound = textAt(&lr.tokens, 4); };
+    };
+    if !s1TagFound.eqStr("s1@ar2~ar1") {
+        return "Phase17a M3 e2e: expected s1@ar2~ar1 after backend erasure + mono, got: ".concatString(&s1TagFound);
+    };
+    if !s2TagFound.eqStr("s2") {
+        return "Phase17a M3 e2e: expected s2 (elided pure bulk-free drop), got: ".concatString(&s2TagFound);
+    };
+    if !ftTagFound.eqStr("ft") {
+        return "Phase17a M3 e2e: expected untagged ft for coincidental FakeTriple, got: ".concatString(&ftTagFound);
+    };
+
+    // 4. M1 (SystemAllocator via DefTable in normalizeProjTypeWithSys) + M15 (opt/arith structural slots)
+    sysDefs = [
+        DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("MySysAlloc"), displayName: String::fromStr("MySysAlloc"), langItem: Option::Some { value: LangItem::SystemAllocator }, ..clone(baseDef) }
+    ];
+    mySysName = defNameByLangItem(&sysDefs, LangItem::SystemAllocator);
+    gatAssoc = [
+        FullRecord { name: String::fromStr("F|Tr|Slab"), defId: 0 - 1, tokens: mirRow("assoctypegat \"F|Tr|Slab\" \"Tr\" \"Slab\" named \"F\" 0 1 \"@a\" named \"MyList\" 2 type int region rparam \"a\"") }
+    ];
+    projMySys = mirRow("proj named \"F\" 0 \"Tr\" -1 0 \"Slab\" 1 type named \"MySysAlloc\" 0");
+    normMySys = normalizeProjTypeWithSys(&projMySys, &gatAssoc, &mySysName, 64);
+    if normMySys != mirRow("named \"MyList\" 2 type int region rsys") {
+        return String::fromStr("Phase17a M1: normalizeProjTypeWithSys did not match LangItem::SystemAllocator");
+    };
+    projUntaggedSys = mirRow("proj named \"F\" 0 \"Tr\" -1 0 \"Slab\" 1 type named \"System\" 0");
+    normUntagged = normalizeProjTypeWithSys(&projUntaggedSys, &gatAssoc, &mySysName, 64);
+    if normUntagged = mirRow("named \"MyList\" 2 type int region rsys") {
+        return String::fromStr("Phase17a M1: normalizeProjTypeWithSys falsely matched untagged System");
+    };
+
+    // M15 opt/arith: model-valid @model(sequence) (addr, len, cap, blk) and @model(slice) (addr, len, blk) get
+    // non-negative ranges by structural runtime slot (ignoring ghost Block/&Block), while untagged FakeSeq does not.
+    optModelMir = String::fromStr("tersus-mir 1\ndefs 4\ndef 0 struct \"MySeq\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\"\ndef 1 struct \"MySlice\" \"MySlice\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"slice\"\ndef 2 struct \"FakeSeq\" \"FakeSeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 3 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"MySeq\" 4 \"addr\" addr int \"len\" int \"cap\" int \"blk\" block int\nstruct \"MySlice\" 3 \"addr\" addr int \"len\" int \"blk\" ref block int\nstruct \"FakeSeq\" 3 \"addr\" addr int \"len\" int \"cap\" int\nownership 3\nowned \"MySeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"MySlice\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"FakeSeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 3\nlocal 0 return none int\nlocal 1 user some \"s\" named \"MySeq\" 0\nlocal 2 user some \"v\" named \"MySlice\" 0\nlocal 3 temp none int\nlocal 4 temp none int\nlocal 5 temp none int\nblock 0\nassign 3 readfield copy 1 \"MySeq\" \"len\"\nassign 4 readfield copy 2 \"MySlice\" \"len\"\nassign 5 binary sub copy 3 copy 4\nassign 0 use copy 5\nreturn\nend\n");
+    optRows = tokenizeMirText(&optModelMir);
+    optParsed = programAt(&optRows);
+    if optParsed.out is Option::None { return String::fromStr("Phase17a M15: programAt failed on optModelMir"); };
+    optProg = (optParsed.out as Option::Some).value;
+    nMySeq = String::fromStr("MySeq");
+    nMySlice = String::fromStr("MySlice");
+    nFakeSeq = String::fromStr("FakeSeq");
+    fAddr = String::fromStr("addr");
+    fLen = String::fromStr("len");
+    fCap = String::fromStr("cap");
+    fBlk = String::fromStr("blk");
+    if !isNonNegModelSlot(&optProg, &nMySeq, &fLen)
+        || !isNonNegModelSlot(&optProg, &nMySeq, &fCap)
+        || isNonNegModelSlot(&optProg, &nMySeq, &fAddr)
+        || isNonNegModelSlot(&optProg, &nMySeq, &fBlk)
+        || !isNonNegModelSlot(&optProg, &nMySlice, &fLen)
+        || isNonNegModelSlot(&optProg, &nMySlice, &fAddr)
+        || isNonNegModelSlot(&optProg, &nMySlice, &fBlk)
+        || isNonNegModelSlot(&optProg, &nFakeSeq, &fLen)
+        || isNonNegModelSlot(&optProg, &nFakeSeq, &fCap) {
+        return String::fromStr("Phase17a M15: isNonNegModelSlot mismatch on @model(sequence)/@model(slice) vs FakeSeq");
+    };
+    optEmitMir = String::fromStr("tersus-mir 1\ndefs 3\ndef 0 struct \"MySeq\" \"MySeq\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"sequence\"\ndef 1 struct \"MySlice\" \"MySlice\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"model\" ident \"slice\"\ndef 2 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"MySeq\" 3 \"addr\" addr int \"len\" int \"cap\" int\nstruct \"MySlice\" 2 \"addr\" addr int \"len\" int\nownership 2\nowned \"MySeq\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nowned \"MySlice\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nmain \"main\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 2\nlocal 0 return none int\nlocal 1 user some \"s\" named \"MySeq\" 0\nlocal 2 user some \"v\" named \"MySlice\" 0\nlocal 3 temp none int\nlocal 4 temp none int\nlocal 5 temp none int\nblock 0\nassign 3 readfield copy 1 \"MySeq\" \"len\"\nassign 4 readfield copy 2 \"MySlice\" \"len\"\nassign 5 binary sub copy 3 copy 4\nassign 0 use copy 5\nreturn\nend\n");
+    optVerRes = callE0Pass(e0, "pass verify\n", &optEmitMir);
+    if !optVerRes.ok || optVerRes.code != 0 {
+        return "Phase17a M15: pass verify failed on optEmitMir: ".concatString(&optVerRes.stderr);
+    };
+    optEmitRes = callE0Pass(e0, "pass emit\n", &optEmitMir);
+    if !optEmitRes.ok || optEmitRes.code != 0 || !optEmitRes.stdout.contains("sub nsw i64") || optEmitRes.stdout.contains("call {i64, i1} @llvm.ssub.with.overflow") {
+        return "Phase17a M15: pass emit did not optimize @model(sequence)/@model(slice) sub to sub nsw: ".concatString(&optEmitRes.stderr);
     };
 
     return String::new();
@@ -2869,6 +3200,12 @@ fn testAll() -> Int ~ {
     if size(&p17bErr.bytes) > 0 {
         dc = e0.close();
         return fail(&p17bErr);
+    };
+
+    p17aErr = testPhase17a(&e0);
+    if size(&p17aErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&p17aErr);
     };
 
     dcE = e0.close();

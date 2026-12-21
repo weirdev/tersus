@@ -1,13 +1,13 @@
 import data::codec::codec { Token, isRegionParamName };
 import std::core::storage { listPopValue };
 import data::ast::ast { AstNode };
-import data::defs::defs { LangItem, defCanonicalName, defNameByLangItem };
+import data::defs::defs { LangItem, defCanonicalName };
 import data::meta::meta { FnMeta };
-import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeProjType };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeProjTypeWithSys };
 import mir::full::read { noFunction };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, envEnd, keyOrder, mergeEntries, orderEntries, payloadSlots, replaceEnv };
-import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intToken, intsEnd, isPrimitiveTypeTag, isRefAt, name, namesEnd, numberAt, operandEnd, paramEnd, quotedAt, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intToken, intsEnd, isPrimitiveTypeTag, isRefAt, name, namedBoxAt, namesEnd, numberAt, operandEnd, paramEnd, quotedAt, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites, targets };
 import std::core::types { Option };
 import mir::copies::keys { CopyCx, CopyKey, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, copyLookupIndex, instanceAtListIndexed, mentionsParam, nameOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned, traitBaseOf };
@@ -89,7 +89,7 @@ fn copiedHeaderRow(program: &FullProgram, header: &List<Token>, cx: &CopyCx, ret
     if wordIs(header, returns + 1, "some") {
         ty = sliceTokens(header, returns + 2, sizesAt - 1);
         subRet = substituteType(&ty, &cx.sizes, &cx.types);
-        if size(&program.assocTypes) > 0 { subRet = normalizeProjType(&subRet, &program.assocTypes, 64); };
+        if size(&program.assocTypes) > 0 { subRet = normalizeProjTypeWithSys(&subRet, &program.assocTypes, (*cx.sh).sysAlloc, 64); };
         out = appendTokens(out, subRet);
     };
     if !finalize || cx.copy.eqStr("") { return appendTokens(out, sliceTokens(header, sizesAt - 1, size(header))); };
@@ -100,19 +100,6 @@ fn copiedHeaderRow(program: &FullProgram, header: &List<Token>, cx: &CopyCx, ret
 fn copiedHeader(program: &FullProgram, fun: &FullFunction, cx: &CopyCx, returns: Int, sizesAt: Int, typesAt: Int, finalize: Bool) -> List<Token> ~ {
     return copiedHeaderRow(program, &fun.header, cx, returns, sizesAt, typesAt, finalize);
 };
-fn namedBoxAt(program: &FullProgram, ty: &List<Token>, at: Int) -> Bool ~ {
-    if !wordIs(ty, at, "named") || !wordIs(ty, at + 3, "type") { return false; };
-    argc = numberAt(ty, at + 2);
-    if argc = 2 {
-        end0 = typeEnd(ty, at + 4);
-        if end0 <= at + 4 || !wordIs(ty, end0, "region") { return false; };
-    } else if argc != 1 {
-        return false;
-    };
-    boxName = defNameByLangItem(&program.defs, LangItem::Box);
-    if size(&boxName.bytes) = 0 { return false; };
-    return textStrAt(ty, at + 1).sameString(&boxName);
-};
 fn opaqueType(program: &FullProgram, cx: &CopyCx, ty: &List<Token>, at: Int) -> Bool ~ {
     if wordIs(ty, at, "param") {
         end = paramEnd(ty, at);
@@ -121,7 +108,10 @@ fn opaqueType(program: &FullProgram, cx: &CopyCx, ty: &List<Token>, at: Int) -> 
         return substituteType(&original, &cx.sizes, &cx.types) != original;
     };
     if isRefAt(ty, at) { return opaqueType(program, cx, ty, refInnerAt(ty, at)); };
-    if namedBoxAt(program, ty, at) { return opaqueType(program, cx, ty, at + 4); };
+    if wordIs(ty, at, "named") {
+        boxInner = namedBoxAt(ty, at, (*cx.sh).boxName);
+        if boxInner >= 0 { return opaqueType(program, cx, ty, boxInner); };
+    };
     return false;
 };
 fn emptyCopyArgs() -> List<List<Token>> ~ { return []; };
@@ -226,7 +216,7 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
                 };
                 ty = substituteType(&ty, &own.sizes, &extra);
             } else { ty = substituteType(&ty, &own.sizes, &own.types); };
-            if size(&program.assocTypes) > 0 { ty = normalizeProjType(&ty, &program.assocTypes, 64); };
+            if size(&program.assocTypes) > 0 { ty = normalizeProjTypeWithSys(&ty, &program.assocTypes, (*own.sh).sysAlloc, 64); };
             ty = renameVariantTokens(&ty, &renames);
             row = appendTokens(sliceTokens(&d.tokens, 0, start), &ty);
             locals.push(FullRecord { tokens: row, ..clone(d) });
@@ -578,7 +568,7 @@ fn validateGhostTraitSpec(own: &CopyCx, traitName: &String, selfTy: &List<Token>
     return argCount > 0;
 };
 // Without call arguments, only accept generic parameterized impls whose type parameters are uniquely determined by `self`.
-fn ghostParamTraitNeedMatchesSelf(program: &FullProgram, tmpl: &FullFunction, tmplParams: &List<String>, ty: &List<Token>, need: &CopyNeed) -> Bool ~ {
+fn ghostParamTraitNeedMatchesSelf(program: &FullProgram, sysAlloc: &String, tmpl: &FullFunction, tmplParams: &List<String>, ty: &List<Token>, need: &CopyNeed) -> Bool ~ {
     if need.key.function.contains("::$default::") || size(tmplParams) = 0 { return false; };
     nParams = numberAt(&tmpl.header, 3);
     if nParams <= 0 || size(&tmpl.header) <= 4 { return false; };
@@ -607,7 +597,7 @@ fn ghostParamTraitNeedMatchesSelf(program: &FullProgram, tmpl: &FullFunction, tm
             if (*b).name.eqStr(tpView) {
                 if size(&(*b).tokens) = 0 { return false; };
                 cand = if hasAssoc {
-                    stripRegionsInKeyTyOwned(normalizeProjType(&(*b).tokens, &program.assocTypes, 64))
+                    stripRegionsInKeyTyOwned(normalizeProjTypeWithSys(&(*b).tokens, &program.assocTypes, sysAlloc, 64))
                 } else {
                     stripRegionsInKeyTy(&(*b).tokens)
                 };
@@ -644,7 +634,7 @@ fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, In
             if !validateGhostTraitSpec(own, &bc.traitName, &ty) { return Option::None; };
             hasAngle = bc.traitName.contains("<");
             baseTrait = traitBaseOf(&bc.traitName);
-            if copyRoleIs(program, String::fromStr("Clone"), &baseTrait) && bc.method.eqStr("clone") && isReference(&ty) {
+            if copyRoleIs(program, LangItem::Clone, &baseTrait) && bc.method.eqStr("clone") && isReference(&ty) {
                 return Option::None;
             };
             res = resolveBound(program, own, &constants, fun, &bc.traitName, &bc.method, &ty, &noArgs, Option::None);
@@ -672,7 +662,7 @@ fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, In
                         for tp in &tmplParams {
                             if tp.startsWith("..") { return Option::None; };
                         };
-                        if hasAngle && !ghostParamTraitNeedMatchesSelf(program, tmpl, &tmplParams, &ty, need0) { return Option::None; };
+                        if hasAngle && !ghostParamTraitNeedMatchesSelf(program, (*own.sh).sysAlloc, tmpl, &tmplParams, &ty, need0) { return Option::None; };
                         tph = plainCopyHeader(program, tmpl, &tmplParams, &need0.key);
                         if tph.headerChanged { return Option::None; };
                     };
@@ -733,7 +723,7 @@ fn transformGhostContractFunction(program: &FullProgram, own: &CopyCx, fun: &Ful
                 opaqueIds.push(id);
             };
             ty = substituteType(&ty, &own.sizes, &own.types);
-            if size(&program.assocTypes) > 0 { ty = normalizeProjType(&ty, &program.assocTypes, 64); };
+            if size(&program.assocTypes) > 0 { ty = normalizeProjTypeWithSys(&ty, &program.assocTypes, (*own.sh).sysAlloc, 64); };
             ty = renameVariantTokens(&ty, &renames);
             row = appendTokens(sliceTokens(&d.tokens, 0, start), &ty);
             locals.push(FullRecord { name: clone(d.name), defId: d.defId, tokens: row });
@@ -877,7 +867,7 @@ fn transformEnv(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int,Stri
                             hasAssocE = size(&program.assocTypes) > 0;
                             for aiE in 0..size(&fv.args) {
                                 subE = substituteArg(get(&fv.args, aiE), &cx.sizes, &cx.types);
-                                if hasAssocE { subE = normalizeProjType(&subE, &program.assocTypes, 64); };
+                                if hasAssocE { subE = normalizeProjTypeWithSys(&subE, &program.assocTypes, (*cx.sh).sysAlloc, 64); };
                                 args.push(subE);
                             };
                             inst = CopyInstance { function: clone(fv.function), isBuiltin: fv.isBuiltin, args: args };
@@ -1159,7 +1149,7 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
                 if mentionsParam(&ty) {
                     a = operandWith(constants, sliceTokens(row, 3, size(row)));
                     concrete = substituteType(&ty, &bindings.sizes, &bindings.types);
-                    if size(&program.assocTypes) > 0 { concrete = normalizeProjType(&concrete, &program.assocTypes, 64); };
+                    if size(&program.assocTypes) > 0 { concrete = normalizeProjTypeWithSys(&concrete, &program.assocTypes, (*bindings.sh).sysAlloc, 64); };
                     args = [clone(a)];
                     t = collectCall(cloneTarget(program, bindings, constants, fun, &concrete, &args, Option::Some { value: dest }), &mut *st);
                     if !(*st).error.eqStr("") { return WrittenBody { blocks: blocks, arena: arena }; };
@@ -1312,7 +1302,7 @@ fn materializeBoundClone(program: &FullProgram, cx: &CopyRowCx, call: CopyCallRo
             bound = boundCallInCx((*(*cx.bindings).sh).defs, cx.bindings, textAt(&call.callee, 2));
             if bound is Option::Some {
                 bv = (bound as Option::Some).value;
-                if copyRoleIs(program, String::fromStr("Clone"), &bv.traitName) && bv.method.eqStr("clone") {
+                if copyRoleIs(program, LangItem::Clone, &bv.traitName) && bv.method.eqStr("clone") {
                     ty = contextType(cx.bindings, &bv.param);
                 if size(ty) > 0 {
                     local = integerAt(arg, 1).unwrapOr(0); n = size(before);

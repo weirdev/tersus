@@ -1,12 +1,14 @@
+import std::set::set { HashSet };
+import std::core::types { Option };
 import mir::full::records { splitNodeRef };
 import data::ast::ast { AstBody, AstBuiltin, AstNode, AstOptName, AstRel, AstValue };
 import data::codec::codec { pushIntDigits };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord };
 import data::validator::validator { ValidatorBuiltin };
-import mir::full::tokens { wordIs };
+import mir::full::tokens { textAt, wordIs };
 import mir::pack::proofs { PackTerm };
-import mir::encode::types { ProgramEnv, splitEnvLookup };
-import mir::encode::wire { SplitEnv, splitNameValue, splitTermItems, splitTermView };
+import mir::encode::types { ProgramEnv, SuffixFnEntry, splitEnvLookup };
+import mir::encode::wire { FnTable, SplitEnv, isFnConstTokens, isSliceGetFn, isStubInTable, sourceSuffix, splitNameValue, splitTermItems, splitTermView, validatorSymbol };
 
 struct ProofBuiltin { pub found: Bool, pub value: AstBuiltin };
 fn proofBuiltin(base: &List<AstNode>, extra: &List<AstNode>, head: Int) -> ProofBuiltin ~ {
@@ -44,7 +46,74 @@ fn normalizeProofRel(r: AstRel) -> Int [{ }] [{ affirm return >= 0; affirm retur
         AstRel::NotIdentity => { return 1; },
     };
 };
-fn binaryProof(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> BinaryProof ~ {
+struct SliceGetSuffixAcc { pub matches: Int, pub target: String };
+fn scanSliceGetSuffixBucket(fns: &FnTable, seenOwn: &HashSet<String>, bucket: &List<SuffixFnEntry>, acc: SliceGetSuffixAcc) -> SliceGetSuffixAcc ~ {
+    matches = acc.matches;
+    foundTarget = acc.target;
+    for item in bucket {
+        if !HashSet::contains(seenOwn, &item.name) && !isStubInTable(fns, &item.target) {
+            matches = matches + 1;
+            foundTarget = clone(item.target);
+        };
+    };
+    return SliceGetSuffixAcc { matches: matches, target: foundTarget };
+};
+fn uniqueSliceGetSuffix(penv: &ProgramEnv, env: &SplitEnv, nm: &String) -> Option<String> ~ {
+    matches = 0;
+    foundTarget = String::new();
+    nOwn = size(&env.own);
+    let seenOwn: HashSet<String> = HashSet::withCapacity(nOwn);
+    for i in 0..nOwn {
+        if i < size(&env.own) {
+            e = &get(env.own, i);
+            if seenOwn.insert(clone((*e).name)) && isFnConstTokens(&(*e).value) {
+                target = textAt(&(*e).value, 2);
+                if sourceSuffix(&(*e).name) = *nm && !isStubInTable(&penv.functions, &target) {
+                    matches = matches + 1;
+                    foundTarget = target;
+                };
+            };
+        };
+    };
+    acc = SliceGetSuffixAcc { matches: matches, target: foundTarget };
+    if env.sharedIdx >= 0 && env.sharedIdx < size(&penv.sharedData) {
+        sd = &get(penv.sharedData, env.sharedIdx);
+        si = (*sd).suffixFns.lookupIndex(nm);
+        if si >= 0 {
+            acc = scanSliceGetSuffixBucket(&penv.functions, &seenOwn, (*sd).suffixFns.valueRefAt(si), acc);
+        };
+    };
+    if acc.matches = 1 { return Option::Some { value: acc.target }; };
+    return Option::None;
+};
+fn isProofSliceGetAtom(penv: &ProgramEnv, env: &SplitEnv, nm: &String, allowModelSliceGet: Bool) -> Bool ~ {
+    if !allowModelSliceGet || penv.storage.sliceGetFns.size() = 0 { return false; };
+    lu = splitEnvLookup(&penv.sharedData, env, nm);
+    if lu.found {
+        if isFnConstTokens(&lu.value) {
+            target = textAt(&lu.value, 2);
+            vs = validatorSymbol(&penv.checkToImpl, &target);
+            return isSliceGetFn(&penv.storage, &vs);
+        };
+        return false;
+    };
+    itIdx = penv.instanceTargets.lookupIndex(nm);
+    if itIdx >= 0 {
+        vs = validatorSymbol(&penv.checkToImpl, penv.instanceTargets.valueRefAt(itIdx));
+        return isSliceGetFn(&penv.storage, &vs);
+    };
+    vsDirect = validatorSymbol(&penv.checkToImpl, nm);
+    if isSliceGetFn(&penv.storage, &vsDirect) { return true; };
+    uf = uniqueSliceGetSuffix(penv, env, nm);
+    if uf is Option::Some {
+        uv = (uf as Option::Some).value;
+        vsFound = validatorSymbol(&penv.checkToImpl, &uv);
+        return isSliceGetFn(&penv.storage, &vsFound);
+    };
+    return false;
+};
+fn binaryProof(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, id: Int, allowModelSliceGet: Bool) -> BinaryProof ~ {
+    base = &penv.baseArena;
     p = splitTermView(base, extra, id);
     if !(p is PackTerm::Call) { return BinaryProof { args: [], relation: -1, primitive: String::new() }; };
     call = p as PackTerm::Call;
@@ -55,7 +124,7 @@ fn binaryProof(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> BinaryPr
         head = splitTermView(base, extra, call.f);
         if head is PackTerm::Atom {
             nm = splitNameValue(base, extra, (head as PackTerm::Atom).n);
-            if nm.eqStr("sliceGetByte") || nm.eqStr("sliceGet") || nm.startsWith("std$core$storage$sliceGetByte") || nm.startsWith("std$core$storage$sliceGet") {
+            if isProofSliceGetAtom(penv, env, &nm, allowModelSliceGet) {
                 return BinaryProof { args: args, relation: -1, primitive: String::fromStr("Get") };
             };
         };
@@ -240,14 +309,15 @@ fn lambdaNameKey(base: &List<AstNode>, extra: &List<AstNode>, index: &String, id
 };
 
 struct IndexedRead { pub sequence: Int, pub offset: Int };
-fn indexedRead(base: &List<AstNode>, extra: &List<AstNode>, id: Int, index: &String) -> IndexedRead ~ {
+fn indexedRead(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, id: Int, index: &String, allowModelSliceGet: Bool) -> IndexedRead ~ {
+    base = &penv.baseArena;
     bad = IndexedRead { sequence: -1, offset: -1 };
-    read = binaryProof(base, extra, id);
+    read = binaryProof(penv, env, extra, id, allowModelSliceGet);
     if !read.primitive.eqStr("Get") || size(&read.args) != 2 { return bad; };
     sequence = get(&read.args, 0);
     at = get(&read.args, 1);
     if boundAt(base, extra, at, index) { return IndexedRead { sequence: sequence, offset: -1 }; };
-    sum = binaryProof(base, extra, at);
+    sum = binaryProof(penv, env, extra, at, allowModelSliceGet);
     if !sum.primitive.eqStr("Plus") || size(&sum.args) != 2 { return bad; };
     x = get(&sum.args, 0);
     y = get(&sum.args, 1);
@@ -257,11 +327,12 @@ fn indexedRead(base: &List<AstNode>, extra: &List<AstNode>, id: Int, index: &Str
 };
 
 struct RangeBounds { pub ok: Bool, pub lo: Int, pub hi: Int, pub excluded: Bool, pub excl: Int };
-fn rangeBounds(base: &List<AstNode>, extra: &List<AstNode>, guards: &List<Int>, index: &String) -> RangeBounds ~ {
+fn rangeBounds(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, guards: &List<Int>, index: &String, allowModelSliceGet: Bool) -> RangeBounds ~ {
+    base = &penv.baseArena;
     bad = RangeBounds { ok: false, lo: -1, hi: -1, excluded: false, excl: -1 };
     lo = -1; hi = -1; excluded = false; excl = -1;
     for guardId in guards {
-        g = binaryProof(base, extra, guardId);
+        g = binaryProof(penv, env, extra, guardId, allowModelSliceGet);
         if size(&g.args) != 2 { return bad; };
         x = get(&g.args, 0); y = get(&g.args, 1);
         bx = boundAt(base, extra, x, index); by = boundAt(base, extra, y, index);
@@ -286,19 +357,20 @@ fn rangeBounds(base: &List<AstNode>, extra: &List<AstNode>, guards: &List<Int>, 
 };
 
 struct SequenceFact { pub found: Bool, pub builtinOp: ValidatorBuiltin, pub sequence: Int, pub offset: Int, pub value: Int, pub lo: Int, pub hi: Int };
-fn constantSequenceFact(base: &List<AstNode>, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String) -> SequenceFact ~ {
+fn constantSequenceFact(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String, allowModelSliceGet: Bool) -> SequenceFact ~ {
+    base = &penv.baseArena;
     bad = SequenceFact { found: false, builtinOp: ValidatorBuiltin::ForallEqConst, sequence: -1, offset: -1, value: -1, lo: -1, hi: -1 };
-    relation = binaryProof(base, extra, body);
+    relation = binaryProof(penv, env, extra, body, allowModelSliceGet);
     if (relation.relation != 0 && relation.relation != 1) || size(&relation.args) != 2 { return bad; };
     lhs = get(&relation.args, 0); rhs = get(&relation.args, 1);
-    read = indexedRead(base, extra, lhs, index);
+    read = indexedRead(penv, env, extra, lhs, index, allowModelSliceGet);
     value = rhs;
     if relation.relation = 0 && (read.sequence < 0 || mentionsIndex(base, extra, value, index)) {
-        read = indexedRead(base, extra, rhs, index);
+        read = indexedRead(penv, env, extra, rhs, index, allowModelSliceGet);
         value = lhs;
     };
     if read.sequence < 0 || mentionsIndex(base, extra, value, index) { return bad; };
-    bounds = rangeBounds(base, extra, guards, index);
+    bounds = rangeBounds(penv, env, extra, guards, index, allowModelSliceGet);
     if !bounds.ok || bounds.excluded { return bad; };
     bop = ValidatorBuiltin::ForallEqConst;
     if relation.relation = 1 { bop = ValidatorBuiltin::ForallNeqConst; };
@@ -306,13 +378,13 @@ fn constantSequenceFact(base: &List<AstNode>, extra: &List<AstNode>, guards: &Li
 };
 
 struct PairSequenceFact { pub found: Bool, pub first: Int, pub second: Int, pub offset: Int, pub lo: Int, pub hi: Int, pub excl: Int };
-fn pairSequenceFact(base: &List<AstNode>, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String) -> PairSequenceFact ~ {
+fn pairSequenceFact(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String, allowModelSliceGet: Bool) -> PairSequenceFact ~ {
     bad = PairSequenceFact { found: false, first: -1, second: -1, offset: -1, lo: -1, hi: -1, excl: -1 };
-    relation = binaryProof(base, extra, body);
+    relation = binaryProof(penv, env, extra, body, allowModelSliceGet);
     if relation.relation != 0 || size(&relation.args) != 2 { return bad; };
     lhs = get(&relation.args, 0); rhs = get(&relation.args, 1);
-    left = indexedRead(base, extra, lhs, index);
-    right = indexedRead(base, extra, rhs, index);
+    left = indexedRead(penv, env, extra, lhs, index, allowModelSliceGet);
+    right = indexedRead(penv, env, extra, rhs, index, allowModelSliceGet);
     if left.sequence < 0 || right.sequence < 0 { return bad; };
     first = left.sequence;
     second = right.sequence;
@@ -324,22 +396,23 @@ fn pairSequenceFact(base: &List<AstNode>, extra: &List<AstNode>, guards: &List<I
         second = left.sequence;
         offset = right.offset;
     };
-    bounds = rangeBounds(base, extra, guards, index);
+    bounds = rangeBounds(penv, env, extra, guards, index, allowModelSliceGet);
     if !bounds.ok { return bad; };
     if bounds.excl < 0 && bounds.excluded { return bad; };
     return PairSequenceFact { found: true, first: first, second: second, offset: offset, lo: bounds.lo, hi: bounds.hi, excl: bounds.excl };
 };
 
 struct LambdaSequenceFact { pub found: Bool, pub sequence: Int, pub offset: Int, pub expr: Int, pub lo: Int, pub hi: Int };
-fn lambdaSequenceFact(base: &List<AstNode>, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String) -> LambdaSequenceFact ~ {
+fn lambdaSequenceFact(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, guards: &List<Int>, body: Int, index: &String, allowModelSliceGet: Bool) -> LambdaSequenceFact ~ {
+    base = &penv.baseArena;
     bad = LambdaSequenceFact { found: false, sequence: -1, offset: -1, expr: -1, lo: -1, hi: -1 };
-    relation = binaryProof(base, extra, body);
+    relation = binaryProof(penv, env, extra, body, allowModelSliceGet);
     if relation.relation != 0 || size(&relation.args) != 2 { return bad; };
-    bounds = rangeBounds(base, extra, guards, index);
+    bounds = rangeBounds(penv, env, extra, guards, index, allowModelSliceGet);
     if !bounds.ok || bounds.excluded { return bad; };
     lhs = get(&relation.args, 0); rhs = get(&relation.args, 1);
-    left = indexedRead(base, extra, lhs, index);
-    right = indexedRead(base, extra, rhs, index);
+    left = indexedRead(penv, env, extra, lhs, index, allowModelSliceGet);
+    right = indexedRead(penv, env, extra, rhs, index, allowModelSliceGet);
     if left.sequence >= 0 && mentionsIndex(base, extra, rhs, index) && right.sequence < 0 {
         return LambdaSequenceFact { found: true, sequence: left.sequence, offset: left.offset, expr: rhs, lo: bounds.lo, hi: bounds.hi };
     };
