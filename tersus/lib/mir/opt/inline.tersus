@@ -14,7 +14,7 @@ import mir::ownership::common {
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common {
     OptIndex, typePureDropFast, stmtReadLocals, termReadLocals, isRawAddrOrSyncForOpt,
-    localPosMap, blockPosMap, isExternFn, emptyIntList, emptyBoolList,
+    localPosMap, blockPosMap, isExternFn, emptyIntList,
     safeSetIntList
 };
 import mir::opt::copies { analyzeLocalFlags, sameType };
@@ -99,8 +99,15 @@ fn collectAddressTaken(p: &Program) -> HashSet<String> ~ {
     return out;
 };
 
+struct BorrowWork {
+    pub rounds: Int,
+    pub changedRounds: Int,
+    pub promotedParams: Int,
+    pub rewrittenCalls: Int,
+};
+
 // Rewrite callers of newly-borrowed parameters: Move arg -> Copy arg + Drop arg after call if owning
-fn updateCallerForPromoted(p: &Program, ix: &OptIndex, f: Function, promoted: &HashMap<String, List<Bool>>) -> Function ~ {
+fn updateCallerForPromoted(p: &Program, ix: &OptIndex, f: Function, promoted: &HashMap<String, List<Bool>>, work: &mut BorrowWork) -> Function ~ {
     if isExternFn(&f) || size(f.blocks) = 0 { return f; };
     hasAny = false;
     for b in &f.blocks {
@@ -137,15 +144,18 @@ fn updateCallerForPromoted(p: &Program, ix: &OptIndex, f: Function, promoted: &H
             c = b.term as Terminator::Call;
             if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
                 nm = ((c.callee as Operand::Const).value as Constant::CFn).name;
-                if HashMap::contains(promoted, &nm) {
-                    flags = HashMap::lookup(promoted, &nm, emptyBoolList());
+                flagIndex = promoted.lookupIndex(&nm);
+                if flagIndex >= 0 {
+                    flags = promoted.valueRefAt(flagIndex);
                     newArgs = [];
                     dropsAfter = [];
+                    movedArg = false;
                     for ai in 0..size(c.args) {
                         arg = get(&c.args, ai);
-                        if ai < size(flags) && get(&flags, ai) && arg is Operand::Move {
+                        if ai < size(flags) && get(flags, ai) && arg is Operand::Move {
                             l = (arg as Operand::Move).local;
                             newArgs.push(Operand::Copy { local: l });
+                            movedArg = true;
                             lp = intAtDef(&lpos, l, 0 - 1);
                             if lp >= 0 && lp < size(f.locals) && needsDropFast(p, &ix.own, get(&f.locals, lp).ty) {
                                 dropsAfter.push(l);
@@ -153,6 +163,10 @@ fn updateCallerForPromoted(p: &Program, ix: &OptIndex, f: Function, promoted: &H
                         } else {
                             newArgs.push(clone(arg));
                         };
+                    };
+                    if movedArg {
+                        count = (*work).rewrittenCalls + 1;
+                        (*work).rewrittenCalls = count;
                     };
                     nextTarget = c.next;
                     if size(dropsAfter) > 0 {
@@ -190,21 +204,16 @@ fn updateCallerForPromoted(p: &Program, ix: &OptIndex, f: Function, promoted: &H
     for nbBlock in &newBlocks { outBlocks.push(clone(nbBlock)); };
     return Function { blocks: sortBlocks(&outBlocks), ..f };
 };
-fn inferBorrowedRound(p: Program, ix: &OptIndex, addrTaken: &HashSet<String>) -> Program ~ {
+fn collectBorrowedPromotions(p: &Program, ix: &OptIndex, addrTaken: &HashSet<String>, work: &mut BorrowWork) -> HashMap<String, List<Bool>> ~ {
     promoted = HashMap::new();
-    anyPromoted = false;
-    newFns = [];
-
     for f in &p.functions {
-        if isExternFn(f) || hasMirAttr(&f.meta.attrs, "export") || size(f.blocks) = 0 || HashSet::contains(addrTaken, &f.name)
-            || isDropFunction(&p, &f.name) || HashSet::contains(&ix.cloneFns, &f.name) {
-            newFns.push(clone(f));
-        } else {
+        if !isExternFn(f) && !hasMirAttr(&f.meta.attrs, "export") && size(&f.blocks) > 0 && size(&f.params) > 0
+            && !HashSet::contains(addrTaken, &f.name) && !isDropFunction(p, &f.name) && !HashSet::contains(&ix.cloneFns, &f.name) {
             span = localSpan(&f.locals);
             lpos = localPosMap(&f.locals, span);
-            lf = analyzeLocalFlags(&p, ix, f, span, &lpos);
+            lf = analyzeLocalFlags(p, ix, f, span, &lpos);
             paramFlags = [];
-            newlyBorrowed = [];
+            count = 0;
             for pid in &f.params {
                 canPromote = false;
                 if pid > 0 && pid < span && !boolAt(&lf.isBorrowed, pid) && !boolAt(&lf.isMutBorrowed, pid)
@@ -215,53 +224,73 @@ fn inferBorrowedRound(p: Program, ix: &OptIndex, addrTaken: &HashSet<String>) ->
                     lp = intAtDef(&lpos, pid, 0 - 1);
                     if lp >= 0 && lp < size(f.locals) {
                         ty = get(&f.locals, lp).ty;
-                        if isAggregate(&ty) && typePureDropFast(&p, ix, &ty) {
+                        if isAggregate(&ty) && typePureDropFast(p, ix, &ty) {
                             canPromote = true;
                         };
                     };
                 };
                 paramFlags.push(canPromote);
-                if canPromote { newlyBorrowed = intSetInsert(newlyBorrowed, pid); };
+                if canPromote { count = count + 1; };
             };
-            if size(newlyBorrowed) > 0 {
-                anyPromoted = true;
+            if count > 0 {
                 promoted.insert(clone(f.name), paramFlags);
-                borrowed = clone(f.borrowed);
-                for pid in &newlyBorrowed { borrowed = intSetInsert(borrowed, pid); };
-                // Remove Drop statements for newly borrowed params
-                blocks = [];
-                for b in &f.blocks {
-                    stmts = [];
-                    for st in &b.stmts {
-                        skip = false;
-                        if st is Statement::Drop && intSetHas(&newlyBorrowed, (st as Statement::Drop).local) { skip = true; };
-                        if !skip { stmts.push(clone(st)); };
-                    };
-                    blocks.push(MirBlock { id: b.id, stmts: stmts, term: clone(b.term) });
-                };
-                newFns.push(Function { borrowed: borrowed, blocks: blocks, ..clone(f) });
-            } else {
-                newFns.push(clone(f));
+                total = (*work).promotedParams + count;
+                (*work).promotedParams = total;
             };
         };
     };
-
-    if !anyPromoted { return p; };
+    return promoted;
+};
+fn promoteBorrowedParameters(f: &Function, flags: &List<Bool>) -> Function ~ {
+    borrowed = clone(f.borrowed);
+    newlyBorrowed = [];
+    for i in 0..size(&f.params) {
+        if boolAt(flags, i) {
+            pid = get(&f.params, i);
+            newlyBorrowed = intSetInsert(newlyBorrowed, pid);
+            borrowed = intSetInsert(borrowed, pid);
+        };
+    };
+    blocks = [];
+    for b in &f.blocks {
+        stmts = [];
+        for st in &b.stmts {
+            if !(st is Statement::Drop && intSetHas(&newlyBorrowed, (st as Statement::Drop).local)) { stmts.push(clone(st)); };
+        };
+        blocks.push(MirBlock { id: b.id, stmts: stmts, term: clone(b.term) });
+    };
+    return Function { borrowed: borrowed, blocks: blocks, ..clone(f) };
+};
+fn applyBorrowedPromotions(p: Program, ix: &OptIndex, promoted: &HashMap<String, List<Bool>>, work: &mut BorrowWork) -> Program ~ {
+    newFns = [];
+    for f in &p.functions {
+        flagIndex = promoted.lookupIndex(&f.name);
+        if flagIndex >= 0 {
+            newFns.push(promoteBorrowedParameters(f, promoted.valueRefAt(flagIndex)));
+        } else {
+            newFns.push(clone(f));
+        };
+    };
     p1 = Program { functions: newFns, ..p };
     updatedFns = [];
     for f in &p1.functions {
-        updatedFns.push(updateCallerForPromoted(&p1, ix, clone(f), &promoted));
+        updatedFns.push(updateCallerForPromoted(&p1, ix, clone(f), promoted, work));
     };
-    updatedEntry = updateCallerForPromoted(&p1, ix, clone(p1.entry), &promoted);
+    updatedEntry = updateCallerForPromoted(&p1, ix, clone(p1.entry), promoted, work);
     return Program { functions: updatedFns, entry: updatedEntry, ..p1 };
 };
-fn inferBorrowedParams(p: Program, ix: &OptIndex) -> Program ~ {
+fn inferBorrowedParams(p: Program, ix: &OptIndex, work: &mut BorrowWork) -> Program ~ {
     addrTaken = collectAddressTaken(&p);
     cur = p;
     round = 0;
     while round < 3 [{ affirm round >= 0; }] ~ {
-        cur = inferBorrowedRound(cur, ix, &addrTaken);
         round = round + 1;
+        (*work).rounds = round;
+        promoted = collectBorrowedPromotions(&cur, ix, &addrTaken, work);
+        // Caller rewriting depends only on this round's promotions. An empty plan is already a fixpoint.
+        if promoted.size() = 0 { return cur; };
+        (*work).changedRounds = round;
+        cur = applyBorrowedPromotions(cur, ix, &promoted, work);
     };
     return cur;
 };
