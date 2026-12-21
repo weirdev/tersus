@@ -10,10 +10,10 @@ import data::ast::ast {
 };
 import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, typeNamedKey };
 import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, wireRoles };
+import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, langItemTag, langTypeOf, modelTypeOf, wireRoles };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic, mirIntrinsicFromWord, mirIntrinsicWord };
 import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
-import data::reader::reader { parseAstLines, tokenizeMir };
+import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt, normalizeProjTypeWithSys };
 import mir::full::read { noFull, noFunction };
 import mir::full::records { EnvEntry };
@@ -1314,6 +1314,91 @@ fn testNamedCopies() -> String ~ {
     return String::new();
 };
 
+fn collectPlaceholderTags(t: &Type, acc: List<Int>) -> List<Int> ~ {
+    match t {
+        Type::TNamed { defId: defId, base: base, args: args } => {
+            liOpt = langTypeOf(defId, base);
+            if liOpt is Option::Some {
+                acc.push(langItemTag((liOpt as Option::Some).value));
+            } else if modelTypeOf(defId, base) is Option::Some {
+                acc.push(0 - 1);
+            } else if size(&base.bytes) = 0 {
+                acc.push(0 - 2);
+            };
+            for arg in args {
+                if arg is GenericArg::TypeArg {
+                    ta = arg as GenericArg::TypeArg;
+                    acc = collectPlaceholderTags(&ta.ty, acc);
+                };
+            };
+            return acc;
+        },
+        Type::TRef { inner: e } => { return collectPlaceholderTags(&*e, acc); },
+        Type::TMutRef { inner: e } => { return collectPlaceholderTags(&*e, acc); },
+        Type::TAddr { inner: e } => { return collectPlaceholderTags(&*e, acc); },
+        Type::TBlock { inner: e } => { return collectPlaceholderTags(&*e, acc); },
+        Type::TUninit { inner: e } => { return collectPlaceholderTags(&*e, acc); },
+        Type::TArray { elem: e } => { return collectPlaceholderTags(&*e, acc); },
+        Type::TTuple { elems: elems } => {
+            for e in elems { acc = collectPlaceholderTags(e, acc); };
+            return acc;
+        },
+        Type::TFn { args: args, ret: r } => {
+            for a in args { acc = collectPlaceholderTags(a, acc); };
+            return collectPlaceholderTags(&*r, acc);
+        },
+        Type::TFnContract { args: args, ret: r } => {
+            for a in args { acc = collectPlaceholderTags(a, acc); };
+            return collectPlaceholderTags(&*r, acc);
+        },
+        Type::TBoxedClosure { signature: sig } => { return collectPlaceholderTags(&*sig, acc); },
+        Type::TForall { body: body } => { return collectPlaceholderTags(&*body, acc); },
+        Type::TProj { selfTy: sTy } => { return collectPlaceholderTags(&*sTy, acc); },
+        Type::TParam { name: ignoredP } => { return acc; },
+        Type::TInt => { return acc; },
+        Type::TByte => { return acc; },
+        Type::TBool => { return acc; },
+        Type::TWord { kind: ignoredW } => { return acc; },
+        Type::TFloat { kind: ignoredF } => { return acc; },
+        Type::TVariant { name: ignoredV } => { return acc; },
+        Type::TVar { n: ignoredN } => { return acc; },
+    };
+};
+fn hasTag(tags: &List<Int>, tag: Int) -> Bool ~ {
+    for i in 0..size(tags) {
+        if i < size(tags) && get(tags, i) = tag { return true; };
+    };
+    return false;
+};
+// The builtins table printed by F0 must parse back with every lang-item and model placeholder identity intact.
+fn testBuiltinPlaceholderRoundTrip(f0Path: &String) -> String ~ {
+    noStdin = String::new();
+    let bArgs: List<String> = [String::fromStr("__tersus_fe"), String::fromStr("builtins")];
+    bRes = execMemfd(f0Path, &bArgs, &noStdin, true);
+    if !bRes.ok || bRes.code != 0 { return "F0 builtins mode failed: ".concatString(&bRes.stderr); };
+    parsed = parseAstStr(bRes.stdout.asStr());
+    if parsed.out is Option::None { return String::fromStr("F0 builtins table did not parse back"); };
+    prog = (parsed.out as Option::Some).value;
+    let tags: List<Int> = [];
+    for i in 0..size(&prog.nodes) {
+        if i < size(&prog.nodes) {
+            nd = get(&prog.nodes, i);
+            if nd is AstNode::Type {
+                ty = (nd as AstNode::Type).value;
+                tags = collectPlaceholderTags(&ty, tags);
+            };
+        };
+    };
+    for li in [LangItem::ListLiteral, LangItem::RawCell, LangItem::CellPerm, LangItem::DynSharedWitness] {
+        if !hasTag(&tags, langItemTag(li)) {
+            tagText = String::fromInt(langItemTag(li));
+            return "builtins round trip lost the lang placeholder with tag ".concatString(&tagText);
+        };
+    };
+    if !hasTag(&tags, 0 - 1) { return String::fromStr("builtins round trip lost the Slice model placeholder"); };
+    if hasTag(&tags, 0 - 2) { return String::fromStr("builtins round trip produced an unnamed TNamed without placeholder identity"); };
+    return String::new();
+};
 fn callE0Pass<'a>(e0: &Worker, hdr: Str<'a>, body: &String) -> ExecOut ~ {
     req = hdr.toString().concat(body);
     return callE0Worker(e0, &req);
@@ -3233,6 +3318,9 @@ fn testAll() -> Int ~ {
     if !bpRes.ok || !bpRes.stderr.contains("expected a name") {
         return fail(String::fromStr("F0 parse did not report syntax error"));
     };
+
+    bpErr = testBuiltinPlaceholderRoundTrip(&tc.f0Path);
+    if size(&bpErr.bytes) > 0 { return fail(&bpErr); };
 
     // 7. Test shared validator typed IR, tags, verdicts, and wire codec round-trip
     for tag in 0..46 {

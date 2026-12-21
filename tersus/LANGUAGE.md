@@ -2316,7 +2316,7 @@ Similarly, `std::interner::Interner<K>` (`lib/std/interner/interner.tersus`) gen
 
 ## Threads
 
-A `Thread<T>` runs a closure and gives its result when it is joined, in `lib/std/thread/thread.tersus`: a program that mentions `Thread` has it imported for it, and a program that declares a `Thread` of its own does not get it.
+A `Thread<'a, T>` (commonly written `Thread<T>`, eliding the leading lifetime parameter to `'_`) runs a closure and gives its result when it is joined, in `lib/std/thread/thread.tersus`: a program that mentions `Thread` has it imported for it, and a program that declares a `Thread` of its own does not get it.
 
 ```tersus
 fn sumRange(lo: Int, hi: Int) -> Int [{ }] [{ }] {
@@ -2329,7 +2329,7 @@ b = sumRange(500, 1000);
 return a.join() + b;    // 499500
 ```
 
-- **`Thread::spawn(f)`** (`impl<T: NoRef> Thread<T>`) takes any `Fn(self) -> T` callable by value (`move fn`, borrowing read-only `fn`, named function `work`, or `&w` for a reusable `Fn(&self)` closure) and returns a `Thread<T>` carrying `f`'s internal borrows transitively (`from f`) until **`t.join()`**.
+- **`Thread::spawn(f)`** (`impl<'a, T: NoRef> Thread<'a, T>`) takes any `Fn(self) -> T` callable by value (`move fn`, borrowing read-only `fn`, named function `work`, or `&w` for a reusable `Fn(&self)` closure) and returns a `Thread<'a, T>` carrying `f`'s internal borrows transitively (`from f`) until **`t.join()`**. Any user lifetime-parameterized handle struct (such as `struct Handle<'a> { ... }`) may likewise declare `from(...)` on functions returning it.
 - **Compiler-checked `NoRef` marker trait:** `@lang("no_ref") trait NoRef { };` (defined in `std::core::ownership` and exported by the prelude) is satisfied structurally by any type containing no `&T` or `&mut T` references at any depth (including primitives, `Addr<T>`, function pointers, boxed closures, and containers, structs, enums, `Block<T>`, and closures whose elements/fields/captures satisfy `NoRef`). Manual `impl NoRef` blocks are refused. `Thread::spawn` bounds its result type by `T: NoRef`, and any generic function can use `T: NoRef` to require reference-free types.
 - **Borrowing and escaping:** when the closure captures no references (`move fn` or a named function), the returned `Thread<T>` carries no loans and can be returned from functions or passed freely. When the closure borrows outer data read-only (`fn() -> Int => size(&xs)`), the borrowed bindings stay frozen until `t.join()` and returning the `Thread<T>` past their scope is refused. Closures capturing `&mut` references and reference-bearing results are refused.
 - **`&F` implements `Fn(self)` for `F: Fn(&self)`:** passing `&w` to any `Fn(self)`-bounded function (including `Thread::spawn(&w)`) borrows `w` read-only so `w` can be spawned multiple times or called again after `join()`.
