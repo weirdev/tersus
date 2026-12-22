@@ -362,10 +362,7 @@ fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: MirBinOp, a: &Operand, b: &O
 
 struct MergeRes { pub env: BlockEnv, pub changed: Bool };
 impl Clone for MergeRes { };
-fn mergeBlockEnv(cur: BlockEnv, inc: &BlockEnv, hasPrev: Bool, widen: Bool) -> MergeRes [{ }] [{ }] {
-    if !hasPrev {
-        return MergeRes { env: clone(inc), changed: true };
-    };
+fn mergeBlockEnv(cur: BlockEnv, inc: &BlockEnv, widen: Bool) -> MergeRes [{ }] [{ }] {
     n = size(cur.lo);
     nlo = cur.lo;
     nhi = cur.hi;
@@ -409,11 +406,23 @@ fn mergeBlockEnv(cur: BlockEnv, inc: &BlockEnv, hasPrev: Bool, widen: Bool) -> M
     };
     return MergeRes { env: BlockEnv { lo: nlo, hi: nhi }, changed: changed };
 };
-fn makeBlockEnvs(n: Int, nInt: Int) -> List<BlockEnv> [{ affirm n >= 0; affirm nInt >= 0; }] [{ affirm size(return) = n; }] {
-    out = [];
+fn mergeEnvWouldChange(cur: &BlockEnv, inc: &BlockEnv) -> Bool [{ }] [{ }] {
+    n = size(cur.lo);
+    i = 0;
+    while i < n && i < size(cur.lo) && i < size(cur.hi) && i < size(inc.lo) && i < size(inc.hi) [{
+        affirm i >= 0; affirm i <= n;
+    }] shrinks n - i {
+        if get(&inc.lo, i) < get(&cur.lo, i) { return true; };
+        if get(&inc.hi, i) > get(&cur.hi, i) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+fn makeEmptyBlockEnvs(n: Int) -> List<BlockEnv> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
+    out = List::withCapacity(n);
     i = 0;
     while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
-        out.push(topEnv(nInt));
+        out.push(BlockEnv { lo: [], hi: [] });
         i = i + 1;
     };
     return out;
@@ -530,7 +539,7 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
     bspan = blockSpan(&f.blocks);
     bpos = blockPosMap(&f.blocks, bspan);
 
-    envs = makeBlockEnvs(nb, nInt);
+    envs = makeEmptyBlockEnvs(nb);
     visited = makeBools(nb, false);
     visits = makeInts(nb, 0);
 
@@ -587,40 +596,82 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
             if (*blk).term is Terminator::Goto {
                 ti = intAtDef(&bpos, ((*blk).term as Terminator::Goto).block, 0 - 1);
                 if ti >= 0 && ti < nb && ti < size(envs) {
-                    w = intAtDef(&visits, ti, 0) >= 2;
-                    mr = mergeBlockEnv(clone(get(&envs, ti)), &cur, boolAt(&visited, ti), w);
-                    if mr.changed {
-                        envs = setBlockEnv(envs, ti, mr.env);
+                    if !boolAt(&visited, ti) {
+                        envs = setBlockEnv(envs, ti, cur);
                         visited = safeSetBool(visited, ti, true);
                         if !boolAt(&inQ, ti) { queue.push(ti); inQ = safeSetBool(inQ, ti, true); };
+                    } else if mergeEnvWouldChange(&get(envs, ti), &cur) {
+                        w = intAtDef(&visits, ti, 0) >= 2;
+                        mr = mergeBlockEnv(clone(get(&envs, ti)), &cur, w);
+                        if mr.changed {
+                            envs = setBlockEnv(envs, ti, mr.env);
+                            if !boolAt(&inQ, ti) { queue.push(ti); inQ = safeSetBool(inQ, ti, true); };
+                        };
                     };
                 };
             } else if (*blk).term is Terminator::Switch {
                 sw = (*blk).term as Terminator::Switch;
-                yesEnv = clone(cur);
-                noEnv = cur;
-                if cmpLocal >= 0 && opLocalId(&sw.cond) = cmpLocal {
-                    yesEnv = refineByCmp(yesEnv, &ii.map, cmpOp, &cmpA, &cmpB, addDest, addBase, addK);
-                    noEnv = refineByCmp(noEnv, &ii.map, negateCmp(cmpOp), &cmpA, &cmpB, addDest, addBase, addK);
-                };
                 yi = intAtDef(&bpos, sw.yes, 0 - 1);
-                if yi >= 0 && yi < nb && yi < size(envs) {
-                    wy = intAtDef(&visits, yi, 0) >= 2;
-                    mry = mergeBlockEnv(clone(get(&envs, yi)), &yesEnv, boolAt(&visited, yi), wy);
-                    if mry.changed {
-                        envs = setBlockEnv(envs, yi, mry.env);
-                        visited = safeSetBool(visited, yi, true);
-                        if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
-                    };
-                };
                 ni = intAtDef(&bpos, sw.no, 0 - 1);
-                if ni >= 0 && ni < nb && ni < size(envs) {
-                    wn = intAtDef(&visits, ni, 0) >= 2;
-                    mrn = mergeBlockEnv(clone(get(&envs, ni)), &noEnv, boolAt(&visited, ni), wn);
-                    if mrn.changed {
-                        envs = setBlockEnv(envs, ni, mrn.env);
-                        visited = safeSetBool(visited, ni, true);
-                        if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
+                if cmpLocal >= 0 && opLocalId(&sw.cond) = cmpLocal {
+                    yesEnv = refineByCmp(clone(cur), &ii.map, cmpOp, &cmpA, &cmpB, addDest, addBase, addK);
+                    noEnv = refineByCmp(cur, &ii.map, negateCmp(cmpOp), &cmpA, &cmpB, addDest, addBase, addK);
+                    if yi >= 0 && yi < nb && yi < size(envs) {
+                        if !boolAt(&visited, yi) {
+                            envs = setBlockEnv(envs, yi, yesEnv);
+                            visited = safeSetBool(visited, yi, true);
+                            if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
+                        } else if mergeEnvWouldChange(&get(envs, yi), &yesEnv) {
+                            wy = intAtDef(&visits, yi, 0) >= 2;
+                            mry = mergeBlockEnv(clone(get(&envs, yi)), &yesEnv, wy);
+                            if mry.changed {
+                                envs = setBlockEnv(envs, yi, mry.env);
+                                if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
+                            };
+                        };
+                    };
+                    if ni >= 0 && ni < nb && ni < size(envs) {
+                        if !boolAt(&visited, ni) {
+                            envs = setBlockEnv(envs, ni, noEnv);
+                            visited = safeSetBool(visited, ni, true);
+                            if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
+                        } else if mergeEnvWouldChange(&get(envs, ni), &noEnv) {
+                            wn = intAtDef(&visits, ni, 0) >= 2;
+                            mrn = mergeBlockEnv(clone(get(&envs, ni)), &noEnv, wn);
+                            if mrn.changed {
+                                envs = setBlockEnv(envs, ni, mrn.env);
+                                if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
+                            };
+                        };
+                    };
+                } else {
+                    if yi >= 0 && yi < nb && yi < size(envs) {
+                        if !boolAt(&visited, yi) {
+                            envs = setBlockEnv(envs, yi, clone(cur));
+                            visited = safeSetBool(visited, yi, true);
+                            if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
+                        } else if mergeEnvWouldChange(&get(envs, yi), &cur) {
+                            wy = intAtDef(&visits, yi, 0) >= 2;
+                            mry = mergeBlockEnv(clone(get(&envs, yi)), &cur, wy);
+                            if mry.changed {
+                                envs = setBlockEnv(envs, yi, mry.env);
+                                if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
+                            };
+                        };
+                    };
+                    if ni >= 0 && ni < nb && ni < size(envs) {
+                        if !boolAt(&visited, ni) {
+                            envs = setBlockEnv(envs, ni, cur);
+                            visited = safeSetBool(visited, ni, true);
+                            if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
+                        } else if mergeEnvWouldChange(&get(envs, ni), &cur) {
+                            wn = intAtDef(&visits, ni, 0) >= 2;
+                            mrn = mergeBlockEnv(clone(get(&envs, ni)), &cur, wn);
+                            if mrn.changed {
+                                envs = setBlockEnv(envs, ni, mrn.env);
+                                if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
+                            };
+                        };
                     };
                 };
             } else if (*blk).term is Terminator::Call {
@@ -635,23 +686,32 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                     };
                     nextEnv = setSlotRange(nextEnv, ds, rRet);
                 };
+                hasMutArg = false;
                 for arg in &tc.args {
-                    al = opLocalId(arg);
-                    if al >= 0 {
-                        ap = intAtDef(lpos, al, 0 - 1);
-                        if ap >= 0 && ap < size(f.locals) && get(&f.locals, ap).ty is Type::TMutRef {
-                            nextEnv = topEnv(nInt);
+                    if !hasMutArg {
+                        al = opLocalId(arg);
+                        if al >= 0 {
+                            ap = intAtDef(lpos, al, 0 - 1);
+                            if ap >= 0 && ap < size(f.locals) && get(&f.locals, ap).ty is Type::TMutRef {
+                                hasMutArg = true;
+                            };
                         };
                     };
                 };
+                if hasMutArg { nextEnv = topEnv(nInt); };
                 ni = intAtDef(&bpos, tc.next, 0 - 1);
                 if ni >= 0 && ni < nb && ni < size(envs) {
-                    wn = intAtDef(&visits, ni, 0) >= 2;
-                    mrn = mergeBlockEnv(clone(get(&envs, ni)), &nextEnv, boolAt(&visited, ni), wn);
-                    if mrn.changed {
-                        envs = setBlockEnv(envs, ni, mrn.env);
+                    if !boolAt(&visited, ni) {
+                        envs = setBlockEnv(envs, ni, nextEnv);
                         visited = safeSetBool(visited, ni, true);
                         if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
+                    } else if mergeEnvWouldChange(&get(envs, ni), &nextEnv) {
+                        wn = intAtDef(&visits, ni, 0) >= 2;
+                        mrn = mergeBlockEnv(clone(get(&envs, ni)), &nextEnv, wn);
+                        if mrn.changed {
+                            envs = setBlockEnv(envs, ni, mrn.env);
+                            if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
+                        };
                     };
                 };
             };
