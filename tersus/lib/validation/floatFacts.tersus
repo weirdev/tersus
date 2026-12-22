@@ -1,0 +1,472 @@
+import data::validator::validator { ConstantKind, ConstantTerm, ValidatorBuiltin, ValidatorContext, ValidatorFn, sameConstantKind };
+import validation::differences { floatConstIsNanBits, floatConstOrderKey };
+import validation::model { FactIndex };
+import validation::relations { hasOrderIn, leastClasses, sameIn, ufFind };
+import validation::validation { nearFacts };
+import validation::valint { viAsSmall, viIsSmall, viIsZero, viOne, viZero };
+
+struct FloatStatus {
+    knownNan: Bool, isNan: Bool,
+    knownInf: Bool, isInf: Bool,
+    knownFinite: Bool, isFinite: Bool,
+    knownZero: Bool, isZero: Bool,
+    knownPos: Bool, isPos: Bool,
+    knownNeg: Bool, isNeg: Bool
+};
+fn emptyFloatStatus() -> FloatStatus {
+    return FloatStatus {
+        knownNan: false, isNan: false,
+        knownInf: false, isInf: false,
+        knownFinite: false, isFinite: false,
+        knownZero: false, isZero: false,
+        knownPos: false, isPos: false,
+        knownNeg: false, isNeg: false
+    };
+};
+fn floatStatusFromConst(kind: ConstantKind, bits: Int) -> FloatStatus {
+    is64 = kind is ConstantKind::F64Const;
+    neg = if is64 { bits < 0 } else { intrinsic::bitAnd(bits, 2147483648) != 0 };
+    exp = if is64 { intrinsic::bitAnd(intrinsic::lshr(bits, 52), 2047) } else { intrinsic::bitAnd(intrinsic::lshr(bits, 23), 255) };
+    mant = if is64 { intrinsic::bitAnd(bits, 4503599627370495) } else { intrinsic::bitAnd(bits, 8388607) };
+    maxE = if is64 { 2047 } else { 255 };
+    isN = exp = maxE && mant != 0;
+    isI = exp = maxE && mant = 0;
+    isF = exp != maxE;
+    isZ = exp = 0 && mant = 0;
+    isP = !isN && !isZ && !neg;
+    isNg = !isN && !isZ && neg;
+    return FloatStatus {
+        knownNan: true, isNan: isN,
+        knownInf: true, isInf: isI,
+        knownFinite: true, isFinite: isF,
+        knownZero: true, isZero: isZ,
+        knownPos: true, isPos: isP,
+        knownNeg: true, isNeg: isNg
+    };
+};
+fn boolValueIn(classes: &HashMap<Int, Int>, constants: &List<ConstantTerm>, term: Int) -> Int {
+    r = ufFind(classes, term);
+    for i in 0..size(constants) {
+        c = get(constants, i);
+        if (c.kind is ConstantKind::BoolConst) && ufFind(classes, c.id) = r {
+            if viIsZero(&c.value) { return 0; };
+            return 1;
+        };
+    };
+    return -1;
+};
+
+struct FloatConstInfo { pub found: Bool, pub kind: ConstantKind, pub key: Int, pub status: FloatStatus };
+fn floatConstInfoOf(near: &ValidatorContext, classes: &HashMap<Int, Int>, root: Int) -> FloatConstInfo {
+    empty = FloatStatus { knownNan: false, isNan: false, knownInf: false, isInf: false, knownFinite: false, isFinite: false, knownZero: false, isZero: false, knownPos: false, isPos: false, knownNeg: false, isNeg: false };
+    for ci in 0..size(near.constants) {
+        c = get(near.constants, ci);
+        if (c.kind is ConstantKind::F32Const || c.kind is ConstantKind::F64Const) && viIsSmall(&c.value) && ufFind(classes, c.id) = root {
+            bits = viAsSmall(&c.value);
+            if !floatConstIsNanBits(c.kind, bits) {
+                return FloatConstInfo { found: true, kind: c.kind, key: floatConstOrderKey(c.kind, bits), status: floatStatusFromConst(c.kind, bits) };
+            };
+        };
+    };
+    return FloatConstInfo { found: false, kind: ConstantKind::F64Const, key: 0, status: empty };
+};
+fn isFloatOrderBuiltin(op: ValidatorBuiltin) -> Bool {
+    return (op is ValidatorBuiltin::FloatLt) || (op is ValidatorBuiltin::FloatLe)
+        || (op is ValidatorBuiltin::FloatGt) || (op is ValidatorBuiltin::FloatGe);
+};
+
+// Normalize (op, a, b) into (small, big, strict) representing small < big (if strict) or small <= big.
+struct FloatOrdNorm { pub small: Int, pub big: Int, pub strict: Bool };
+fn normalizeFloatOrd(op: ValidatorBuiltin, a: Int, b: Int) -> FloatOrdNorm {
+    if op is ValidatorBuiltin::FloatLt { return FloatOrdNorm { small: a, big: b, strict: true }; };
+    if op is ValidatorBuiltin::FloatLe { return FloatOrdNorm { small: a, big: b, strict: false }; };
+    if op is ValidatorBuiltin::FloatGt { return FloatOrdNorm { small: b, big: a, strict: true }; };
+    return FloatOrdNorm { small: b, big: a, strict: false };
+};
+fn floatStatusOf(near: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int) -> FloatStatus {
+    tr = ufFind(classes, term);
+    // 1. Exact IEEE-754 float constant
+    for i in 0..size(near.constants) {
+        c = get(near.constants, i);
+        if (c.kind is ConstantKind::F32Const || c.kind is ConstantKind::F64Const) && ufFind(classes, c.id) = tr {
+            if viIsSmall(&c.value) {
+                return floatStatusFromConst(c.kind, viAsSmall(&c.value));
+            };
+        };
+    };
+    st = emptyFloatStatus();
+    // 2. Float predicate applications (FloatIsNan, FloatIsInf, FloatIsFinite)
+    for i in 0..size(near.applications) {
+        app = get(near.applications, i);
+        if size(app.arguments) = 1 && ufFind(classes, get(app.arguments, 0)) = tr && (app.function is ValidatorFn::Builtin) {
+            bop = (app.function as ValidatorFn::Builtin).op;
+            if (bop is ValidatorBuiltin::FloatIsNan) || (bop is ValidatorBuiltin::FloatIsInf) || (bop is ValidatorBuiltin::FloatIsFinite) {
+                bv = boolValueIn(classes, &near.constants, app.id);
+                if bv >= 0 {
+                    tv = bv = 1;
+                    if bop is ValidatorBuiltin::FloatIsNan {
+                        st.knownNan = true; st.isNan = tv;
+                        if tv { st.knownFinite = true; st.isFinite = false; st.knownInf = true; st.isInf = false; st.knownZero = true; st.isZero = false; st.knownPos = true; st.isPos = false; st.knownNeg = true; st.isNeg = false; };
+                    } else if bop is ValidatorBuiltin::FloatIsInf {
+                        st.knownInf = true; st.isInf = tv;
+                        if tv { st.knownNan = true; st.isNan = false; st.knownFinite = true; st.isFinite = false; st.knownZero = true; st.isZero = false; };
+                        if !tv && st.knownNan && !st.isNan { st.knownFinite = true; st.isFinite = true; };
+                    } else {
+                        st.knownFinite = true; st.isFinite = tv;
+                        if tv { st.knownNan = true; st.isNan = false; st.knownInf = true; st.isInf = false; };
+                    };
+                };
+            };
+        } else if size(app.arguments) = 2 && (app.function is ValidatorFn::Builtin) {
+            bop2 = (app.function as ValidatorFn::Builtin).op;
+            if (bop2 is ValidatorBuiltin::FloatEq) || (bop2 is ValidatorBuiltin::FloatNeq) {
+                a0 = ufFind(classes, get(app.arguments, 0));
+                a1 = ufFind(classes, get(app.arguments, 1));
+                if a0 = tr || a1 = tr {
+                    bv2 = boolValueIn(classes, &near.constants, app.id);
+                    if bv2 >= 0 {
+                        eqHolds = ((bop2 is ValidatorBuiltin::FloatEq) && bv2 = 1)
+                            || ((bop2 is ValidatorBuiltin::FloatNeq) && bv2 = 0);
+                        if eqHolds {
+                            st.knownNan = true; st.isNan = false;
+                            otherRoot = if a0 = tr { a1 } else { a0 };
+                            if otherRoot != tr {
+                                for ci in 0..size(near.constants) {
+                                    cc = get(near.constants, ci);
+                                    if (cc.kind is ConstantKind::F32Const || cc.kind is ConstantKind::F64Const) && viIsSmall(&cc.value) && ufFind(classes, cc.id) = otherRoot {
+                                        cs2 = floatStatusFromConst(cc.kind, viAsSmall(&cc.value));
+                                        if !cs2.isNan { st = cs2; };
+                                    };
+                                };
+                            };
+                        } else {
+                            if a0 = tr && a1 = tr {
+                                st = FloatStatus { knownNan: true, isNan: true, knownFinite: true, isFinite: false, knownInf: true, isInf: false, knownZero: true, isZero: false, knownPos: true, isPos: false, knownNeg: true, isNeg: false };
+                            } else {
+                                otherRoot = if a0 = tr { a1 } else { a0 };
+                                for ci in 0..size(near.constants) {
+                                    cc = get(near.constants, ci);
+                                    if (cc.kind is ConstantKind::F32Const || cc.kind is ConstantKind::F64Const) && viIsSmall(&cc.value) && ufFind(classes, cc.id) = otherRoot {
+                                        cs2 = floatStatusFromConst(cc.kind, viAsSmall(&cc.value));
+                                        if cs2.isZero {
+                                            st.knownZero = true; st.isZero = false;
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    // 3. Reconcile !isNan && !isInf => isFinite, and !isNan && !isFinite => isInf
+    if st.knownNan && !st.isNan && st.knownInf && !st.isInf {
+        st.knownFinite = true; st.isFinite = true;
+    };
+    if st.knownNan && !st.isNan && st.knownFinite && !st.isFinite {
+        st.knownInf = true; st.isInf = true; st.knownZero = true; st.isZero = false;
+    };
+    // 4. Sign & finiteness from FloatLt/FloatLe/FloatGt/FloatGe against float constants
+    hasFinLo = false;
+    hasFinHi = false;
+    for fi in 0..size(near.applications) {
+        fapp = get(near.applications, fi);
+        if size(fapp.arguments) = 2 && (fapp.function is ValidatorFn::Builtin) {
+            fbop = (fapp.function as ValidatorFn::Builtin).op;
+            if isFloatOrderBuiltin(fbop) {
+                fbv = boolValueIn(classes, &near.constants, fapp.id);
+                if fbv >= 0 {
+                    fa0 = ufFind(classes, get(fapp.arguments, 0));
+                    fa1 = ufFind(classes, get(fapp.arguments, 1));
+                    if fa0 = tr || fa1 = tr {
+                        norm = normalizeFloatOrd(fbop, fa0, fa1);
+                        useFact = fbv = 1;
+                        effSmall = norm.small;
+                        effBig = norm.big;
+                        effStrict = norm.strict;
+                        if fbv = 0 && st.knownNan && !st.isNan {
+                            otherR = if fa0 = tr { fa1 } else { fa0 };
+                            oc = floatConstInfoOf(near, classes, otherR);
+                            if oc.found {
+                                // Both non-NaN and !(small < big) => big <= small; !(small <= big) => big < small
+                                effSmall = norm.big;
+                                effBig = norm.small;
+                                effStrict = !norm.strict;
+                                useFact = true;
+                            };
+                        };
+                        if useFact {
+                            st.knownNan = true; st.isNan = false;
+                            if effBig = tr && effSmall != tr {
+                                cLo = floatConstInfoOf(near, classes, effSmall);
+                                if cLo.found {
+                                    if cLo.status.isZero {
+                                        if effStrict {
+                                            st.knownPos = true; st.isPos = true; st.knownNeg = true; st.isNeg = false; st.knownZero = true; st.isZero = false; st.knownNan = true; st.isNan = false;
+                                        } else {
+                                            st.knownNeg = true; st.isNeg = false; st.knownNan = true; st.isNan = false;
+                                        };
+                                    };
+                                    if cLo.status.isPos {
+                                        st.knownPos = true; st.isPos = true; st.knownNeg = true; st.isNeg = false; st.knownZero = true; st.isZero = false; st.knownNan = true; st.isNan = false;
+                                    };
+                                    if cLo.status.isFinite { hasFinLo = true; };
+                                };
+                            };
+                            if effSmall = tr && effBig != tr {
+                                cHi = floatConstInfoOf(near, classes, effBig);
+                                if cHi.found {
+                                    if cHi.status.isZero {
+                                        if effStrict {
+                                            st.knownNeg = true; st.isNeg = true; st.knownPos = true; st.isPos = false; st.knownZero = true; st.isZero = false; st.knownNan = true; st.isNan = false;
+                                        } else {
+                                            st.knownPos = true; st.isPos = false; st.knownNan = true; st.isNan = false;
+                                        };
+                                    };
+                                    if cHi.status.isNeg {
+                                        st.knownNeg = true; st.isNeg = true; st.knownPos = true; st.isPos = false; st.knownZero = true; st.isZero = false; st.knownNan = true; st.isNan = false;
+                                    };
+                                    if cHi.status.isFinite { hasFinHi = true; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    for i in 0..size(near.constants) {
+        c = get(near.constants, i);
+        if (c.kind is ConstantKind::F32Const || c.kind is ConstantKind::F64Const) && viIsSmall(&c.value) {
+            cs = floatStatusFromConst(c.kind, viAsSmall(&c.value));
+            if cs.isZero {
+                if hasOrderIn(classes, &near.orders, c.id, term, true) {
+                    st.knownPos = true; st.isPos = true; st.knownNeg = true; st.isNeg = false; st.knownZero = true; st.isZero = false; st.knownNan = true; st.isNan = false;
+                } else if hasOrderIn(classes, &near.orders, c.id, term, false) {
+                    st.knownNeg = true; st.isNeg = false; st.knownNan = true; st.isNan = false;
+                };
+                if hasOrderIn(classes, &near.orders, term, c.id, true) {
+                    st.knownNeg = true; st.isNeg = true; st.knownPos = true; st.isPos = false; st.knownZero = true; st.isZero = false; st.knownNan = true; st.isNan = false;
+                } else if hasOrderIn(classes, &near.orders, term, c.id, false) {
+                    st.knownPos = true; st.isPos = false; st.knownNan = true; st.isNan = false;
+                };
+                for dPos in 0..size(near.different) {
+                    d = get(near.different, dPos);
+                    if (sameIn(classes, d.left, term) && sameIn(classes, d.right, c.id))
+                        || (sameIn(classes, d.right, term) && sameIn(classes, d.left, c.id)) {
+                        st.knownZero = true; st.isZero = false;
+                    };
+                };
+            };
+            if cs.isFinite {
+                if hasOrderIn(classes, &near.orders, c.id, term, false) { hasFinLo = true; };
+                if hasOrderIn(classes, &near.orders, term, c.id, false) { hasFinHi = true; };
+            };
+        };
+    };
+    if hasFinLo && hasFinHi {
+        st.knownFinite = true; st.isFinite = true; st.knownInf = true; st.isInf = false; st.knownNan = true; st.isNan = false;
+    };
+    return st;
+};
+fn floatBuiltinFacts(context: ValidatorContext, index: &FactIndex, op: ValidatorBuiltin, result: Int, args: &List<Int>) -> ValidatorContext {
+    if size(args) = 1 {
+        a = get(args, 0);
+        near = nearFacts(&context, index, [a]);
+        classes = leastClasses(near.equalities);
+        sa = floatStatusOf(&near, &classes, a);
+        if (op is ValidatorBuiltin::FloatIsNan) && sa.knownNan {
+            bv = if sa.isNan { viOne() } else { viZero() };
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: bv }); return context;
+        };
+        if (op is ValidatorBuiltin::FloatIsInf) && sa.knownInf {
+            bv = if sa.isInf { viOne() } else { viZero() };
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: bv }); return context;
+        };
+        if (op is ValidatorBuiltin::FloatIsFinite) && sa.knownFinite {
+            bv = if sa.isFinite { viOne() } else { viZero() };
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: bv }); return context;
+        };
+        if (op is ValidatorBuiltin::FloatSqrtOk) && sa.knownNeg && !sa.isNeg {
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: viOne() }); return context;
+        };
+        return context;
+    };
+    if size(args) != 2 { return context; };
+    a = get(args, 0);
+    b = get(args, 1);
+    ok = false;
+    if op is ValidatorBuiltin::FloatAddOk {
+        near = nearFacts(&context, index, [a, b]);
+        classes = leastClasses(near.equalities);
+        sa = floatStatusOf(&near, &classes, a);
+        sb = floatStatusOf(&near, &classes, b);
+        ok = (sa.knownFinite && sa.isFinite) || (sb.knownFinite && sb.isFinite)
+            || (sa.knownPos && sa.isPos && sb.knownPos && sb.isPos)
+            || (sa.knownNeg && sa.isNeg && sb.knownNeg && sb.isNeg);
+    } else if op is ValidatorBuiltin::FloatSubOk {
+        near = nearFacts(&context, index, [a, b]);
+        classes = leastClasses(near.equalities);
+        sa = floatStatusOf(&near, &classes, a);
+        sb = floatStatusOf(&near, &classes, b);
+        ok = (sa.knownFinite && sa.isFinite) || (sb.knownFinite && sb.isFinite)
+            || (sa.knownPos && sa.isPos && sb.knownNeg && sb.isNeg)
+            || (sa.knownNeg && sa.isNeg && sb.knownPos && sb.isPos);
+    } else if op is ValidatorBuiltin::FloatMulOk {
+        near = nearFacts(&context, index, [a, b]);
+        classes = leastClasses(near.equalities);
+        sa = floatStatusOf(&near, &classes, a);
+        sb = floatStatusOf(&near, &classes, b);
+        ok = (sa.knownFinite && sa.isFinite && sb.knownFinite && sb.isFinite)
+            || (sa.knownZero && !sa.isZero && sb.knownZero && !sb.isZero);
+    } else if op is ValidatorBuiltin::FloatDivOk {
+        near = nearFacts(&context, index, [a, b]);
+        classes = leastClasses(near.equalities);
+        sa = floatStatusOf(&near, &classes, a);
+        sb = floatStatusOf(&near, &classes, b);
+        ok = (sb.knownZero && !sb.isZero && ((sa.knownFinite && sa.isFinite) || (sb.knownFinite && sb.isFinite)))
+            || (sa.knownFinite && sa.isFinite && sa.knownZero && !sa.isZero);
+    } else if op is ValidatorBuiltin::FloatRemOk {
+        near = nearFacts(&context, index, [a, b]);
+        classes = leastClasses(near.equalities);
+        sa = floatStatusOf(&near, &classes, a);
+        sb = floatStatusOf(&near, &classes, b);
+        ok = sa.knownFinite && sa.isFinite && sb.knownZero && !sb.isZero;
+    } else if (op is ValidatorBuiltin::FloatEq) || (op is ValidatorBuiltin::FloatNeq) {
+        isNeq = op is ValidatorBuiltin::FloatNeq;
+        near = nearFacts(&context, index, [a, b]);
+        classes = leastClasses(near.equalities);
+        sa = floatStatusOf(&near, &classes, a);
+        sb = floatStatusOf(&near, &classes, b);
+        if (sa.knownNan && sa.isNan) || (sb.knownNan && sb.isNan) {
+            bv = viZero();
+            if isNeq { bv = viOne(); };
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: bv });
+            return context;
+        };
+        arEq = ufFind(classes, a);
+        brEq = ufFind(classes, b);
+        if arEq = brEq && sa.knownNan {
+            wantTrue = !sa.isNan;
+            if isNeq { wantTrue = sa.isNan; };
+            bv = viZero();
+            if wantTrue { bv = viOne(); };
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: bv });
+            return context;
+        };
+        // IEEE-754 constant-to-constant equality (normalizing -0.0 == +0.0 without merging bit patterns)
+        for caPos in 0..size(near.constants) {
+            ca = get(near.constants, caPos);
+            if (ca.kind is ConstantKind::F32Const || ca.kind is ConstantKind::F64Const) && viIsSmall(&ca.value) && ufFind(classes, ca.id) = arEq {
+                ab = viAsSmall(&ca.value);
+                if !floatConstIsNanBits(ca.kind, ab) {
+                    for cbPos in 0..size(near.constants) {
+                        cb = get(near.constants, cbPos);
+                        if sameConstantKind(cb.kind, ca.kind) && viIsSmall(&cb.value) && ufFind(classes, cb.id) = brEq {
+                            bb = viAsSmall(&cb.value);
+                            if !floatConstIsNanBits(cb.kind, bb) {
+                                sameVal = floatConstOrderKey(ca.kind, ab) = floatConstOrderKey(cb.kind, bb);
+                                wantTrueC = if isNeq { !sameVal } else { sameVal };
+                                bvC = if wantTrueC { viOne() } else { viZero() };
+                                context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: bvC });
+                                return context;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        return context;
+    } else if isFloatOrderBuiltin(op) {
+        near = nearFacts(&context, index, [a, b]);
+        classes = leastClasses(near.equalities);
+        sa = floatStatusOf(&near, &classes, a);
+        sb = floatStatusOf(&near, &classes, b);
+        if (sa.knownNan && sa.isNan) || (sb.knownNan && sb.isNan) {
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: viZero() });
+            return context;
+        };
+        arO = ufFind(classes, a);
+        brO = ufFind(classes, b);
+        q = normalizeFloatOrd(op, arO, brO);
+        if q.small = q.big && sa.knownNan && !sa.isNan {
+            bvSelf = if q.strict { viZero() } else { viOne() };
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: bvSelf });
+            return context;
+        };
+        cSmall = floatConstInfoOf(&near, &classes, q.small);
+        cBig = floatConstInfoOf(&near, &classes, q.big);
+        if cSmall.found && cBig.found && sameConstantKind(cSmall.kind, cBig.kind) {
+            holdsC = if q.strict { cSmall.key < cBig.key } else { cSmall.key <= cBig.key };
+            context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: if holdsC { viOne() } else { viZero() } });
+            return context;
+        };
+        // Check existing FloatLt/FloatLe/FloatGt/FloatGe facts in near.applications for implication or contradiction
+        for oi in 0..size(near.applications) {
+            oapp = get(near.applications, oi);
+            if size(oapp.arguments) = 2 && (oapp.function is ValidatorFn::Builtin) {
+                obop = (oapp.function as ValidatorFn::Builtin).op;
+                if isFloatOrderBuiltin(obop) {
+                    obv = boolValueIn(&classes, &near.constants, oapp.id);
+                    if obv >= 0 {
+                        oa0 = ufFind(&classes, get(oapp.arguments, 0));
+                        oa1 = ufFind(&classes, get(oapp.arguments, 1));
+                        onorm = normalizeFloatOrd(obop, oa0, oa1);
+                        hasEff = obv = 1;
+                        eSmall = onorm.small;
+                        eBig = onorm.big;
+                        eStrict = onorm.strict;
+                        if obv = 0 {
+                            sa0 = floatStatusOf(&near, &classes, oa0);
+                            sa1 = floatStatusOf(&near, &classes, oa1);
+                            if sa0.knownNan && !sa0.isNan && sa1.knownNan && !sa1.isNan {
+                                eSmall = onorm.big;
+                                eBig = onorm.small;
+                                eStrict = !onorm.strict;
+                                hasEff = true;
+                            };
+                        };
+                        if hasEff {
+                            // Direct match: (eSmall, eBig, eStrict) => (q.small, q.big, q.strict)
+                            if eSmall = q.small && eBig = q.big && (eStrict || !q.strict) {
+                                context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: viOne() });
+                                return context;
+                            };
+                            // Direct contradiction: eBig <= eSmall contradicts eSmall < eBig, etc.
+                            if eSmall = q.big && eBig = q.small && (eStrict || q.strict) {
+                                context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: viZero() });
+                                return context;
+                            };
+                            // Lower-bound constant widening: c_q <= c_e <= x => c_q <= x (or < if strict)
+                            if eBig = q.big && cSmall.found {
+                                ceS = floatConstInfoOf(&near, &classes, eSmall);
+                                if ceS.found && sameConstantKind(cSmall.kind, ceS.kind) {
+                                    if cSmall.key < ceS.key || (cSmall.key = ceS.key && (eStrict || !q.strict)) {
+                                        context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: viOne() });
+                                        return context;
+                                    };
+                                };
+                            };
+                            // Upper-bound constant widening: x <= c_e <= c_q => x <= c_q (or < if strict)
+                            if eSmall = q.small && cBig.found {
+                                ceB = floatConstInfoOf(&near, &classes, eBig);
+                                if ceB.found && sameConstantKind(cBig.kind, ceB.kind) {
+                                    if ceB.key < cBig.key || (ceB.key = cBig.key && (eStrict || !q.strict)) {
+                                        context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: viOne() });
+                                        return context;
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        return context;
+    };
+    if ok {
+        context.constants.push(ConstantTerm { id: result, kind: ConstantKind::BoolConst, value: viOne() });
+    };
+    return context;
+};

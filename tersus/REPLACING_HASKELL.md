@@ -99,17 +99,19 @@ and reference queries. Both preserve bare core type and function identities.
 Reference queries call named functions without executing the driver main;
 the unpruned linked program retains every helper and its proof metadata.
 
-The core declarations are split into fourteen sibling providers, all in that
-same root module:
+The core declarations share one root module:
 
 - `model.tersus`: data declarations and their Clone/Copy implementations.
+- `valint.tersus`: arbitrary-precision integer arithmetic.
 - `relations.tersus`: equality/order facts, congruence closure and representatives.
 - `differences.tersus`: difference constraints, constants and overflow-safe arithmetic.
 - `context.tersus` and `linear.tersus`: context closure/analysis and linear entailment.
 - `sequenceFacts.tersus`: finite and quantified facts about sequence reads.
 - `validation.tersus`: goal entailment, proof-step checking and proof-flow queries.
 - `state.tersus` and `joins.tersus`: values, boolean facts, branch joins and read/write splits.
-- `evaluation.tersus` and `execution.tersus`: concrete/builtin facts and execution steps.
+- `evaluation.tersus`: concrete evaluation and builtin dispatch.
+- `floatFacts.tersus`: floating-point classification, comparisons and arithmetic preconditions.
+- `execution.tersus`: execution steps.
 - `saturation.tersus`: quantified instances, frames and bounded proof search.
 - `loopInference.tersus` and `flow.tersus`: loop candidates and execution-flow validation.
 
