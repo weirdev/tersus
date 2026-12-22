@@ -1,15 +1,17 @@
-import data::ast::ast { AstBuiltin, AstExpression, AstNode, AstOptName, AstProof, AstStatement, AstValidation, AstValue };
+import std::core::types { Option };
+import data::ast::ast { AstBuiltin, AstExpression, AstNode, AstOptName, AstProof, AstRel, AstStatement, AstValidation, AstValue };
+import data::intrinsics::intrinsics { AstPrim, astRelIsEq, astRelIsOrd };
 import data::codec::codec { catStrS, catSStr, IntKind, catStrings, floatKindBits, floatKindIsRaw };
-import elaborate::builtins { builtinIndexStr, builtinKey, builtinOfValue, builtinValueOf, builtinValueOfStr };
+import elaborate::builtins { builtinAt, builtinIndexStr, builtinKey, builtinOfIndex, builtinOfValue, builtinPrimAt, builtinRelAt, builtinValueOf, builtinValueOfStr, isLookThroughBuiltin, isPureBuiltin };
 import elaborate::calls { bindInner, builtinIndexType, builtinRecord, checkCall, ctorArgTypes, emitIntValue, inScope, keyType, lookupProofVar, lookupVar, popScope, pushScope, teHead, valueInt, valueType };
 import elaborate::check { fnSigOf, stmtOf };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, ctorInfo, ctorInfoRef, ensureInstance, fieldOf, holdsGhost, literalOk, readField, readTupleIndex, splitVariantName, typeCtorsRef, unrefOf };
-import elaborate::expr { stringLiteralTarget, elementTypeNamed, freshElementType, Folded, argsCountText, arrayCall, constantArithmetic, derefOwner, derefTarget, emitCtorValue, emitFieldValue, emitVariantBuiltinValue, functionOf, genericCall, isLookThroughKey, noConstantSize, nodesOf, pathOf, permissionType, takesNoPermission, traitPath, unwrapVariantOwnerTy };
+import elaborate::expr { stringLiteralTarget, elementTypeNamed, freshElementType, Folded, argsCountText, arrayCall, constantArithmetic, derefOwner, derefTarget, emitCtorValue, emitFieldValue, emitVariantBuiltinValue, functionOf, genericCall, noConstantSize, nodesOf, pathOf, permissionType, takesNoPermission, traitPath, unwrapVariantOwnerTy };
 import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
 import elaborate::records { exprOf, listItems, nameStr, nameText, namesText, nodeIn, varName };
 import elaborate::refs { CallView, callViewOf };
-import elaborate::state { TyKind, lStatic, isPrimitiveTypeName, intKindOfTy, intKindTy, isPureIntrinsicKey, stubTraitParameter, forwardInProofText, intText, St, TE, Ty, addTy, argAt, arrayTy, beginTry, builtinKindAt, endTry, expect, fail, firstText, freshVar, indexIn, instanceName, isStorageTy, kindOf, listTy, namedTy, normalizeTy, notModelled, nth, parameterOwner, render, simpleTy, sizeConst, storageShape, tyAt, typeError, undoTry, zonk, protocolIs, protocolName, protocolStr, floatKindOfTy, takeTes, takeTeTypes };
-import elaborate::traits { argListOf, bareRelValue, buildTraitSubstPlan, emptyTemplate, implFunctionName, implFunctionNameStr, implSpecsOf, lookupInheritedDefault, ownerThroughTrait, resolveAssociated, satisfiesExactEq, secondTextOr, substSelfAs, substTraitArgs, substWithPlan, templateCall, traitArguments, traitFnName, traitFnOf, traitOwner };
+import elaborate::state { TyKind, lStatic, isPrimitiveTypeName, intKindOfTy, intKindTy, stubTraitParameter, forwardInProofText, intText, St, TE, Ty, addTy, argAt, arrayTy, beginTry, builtinKindAt, endTry, expect, fail, firstText, freshVar, indexIn, instanceName, isStorageTy, kindOf, listTy, namedTy, normalizeTy, notModelled, nth, parameterOwner, render, simpleTy, sizeConst, storageShape, tyAt, typeError, undoTry, zonk, protocolIs, protocolName, protocolStr, floatKindOfTy, takeTes, takeTeTypes };
+import elaborate::traits { argListOf, bareRelValue, bareRelValueOf, buildTraitSubstPlan, emptyTemplate, implFunctionName, implFunctionNameStr, implSpecsOf, lookupInheritedDefault, ownerThroughTrait, resolveAssociated, satisfiesExactEq, secondTextOr, substSelfAs, substTraitArgs, substWithPlan, templateCall, traitArguments, traitFnName, traitFnOf, traitOwner };
 fn proofOf(st: &St, p: Int) -> AstProof ~ {
     node = nodeIn(&st.nodes, p);
     if node is AstNode::Proof { return clone((node as AstNode::Proof).value); };
@@ -163,13 +165,16 @@ fn inferProofCall(st: St, p: Int, funct: Int, args: &List<Int>) -> St ~ {
     if size(st.pack.bytes) > 0 { for a in args { if isPackProof(&st, a) { return typeError(st, forwardInProofText(&st.pack)); }; }; };
     b = proofBuiltin(st, funct);
     if b < 0 { return inferProofHead(st, funct, args); };
-    key = builtinKey(st, b);
-    if key.same("OldOf") { return fail(st, String::fromStr("Type error: old(...) is only written in a postcondition, of the place an update parameter is to")); };
-    if key.same("DerefOf") && size(args) = 1 { return proofDerefCall(st, funct, args); };
     rec = builtinRecord(st, b);
+    if rec is AstBuiltin::Primitive {
+        pop = (rec as AstBuiltin::Primitive).op;
+        if pop is AstPrim::OldOf { return fail(st, String::fromStr("Type error: old(...) is only written in a postcondition, of the place an update parameter is to")); };
+        if pop is AstPrim::DerefOf && size(args) = 1 { return proofDerefCall(st, funct, args); };
+    };
     if rec is AstBuiltin::FieldBuiltin && size(args) = 1 { return proofField(st, funct, rec as AstBuiltin::FieldBuiltin, nth(args, 0)); };
     if rec is AstBuiltin::Ctor { return proofCtorCall(st, funct, rec as AstBuiltin::Ctor, args); };
-    if (rec is AstBuiltin::Is || rec is AstBuiltin::Cast || rec is AstBuiltin::Project) && size(args) = 1 { return proofVariantCall(st, p, funct, key, rec, nth(args, 0)); };
+    if isLookThroughBuiltin(&rec) && size(args) = 1 { return proofVariantCall(st, p, funct, rec, nth(args, 0)); };
+    key = builtinKey(st, b);
     return proofArrayCall(st, p, funct, args, key);
 };
 
@@ -222,9 +227,12 @@ fn proofFolds(st: &St, p: Int) -> Bool ~ {
     args = listItems(&st.nodes, call.xs);
     b = proofBuiltin(st, call.f);
     if b >= 0 {
-        bk = builtinKey(st, b);
-        if size(&args) = 1 && (bk.same("Size") || bk.same("size")) { return isPackProof(st, nth(&args, 0)); };
-        if size(&args) = 2 && (bk.same("Plus") || bk.same("Minus") || bk.same("Times")) { return proofFolds(st, nth(&args, 0)) && proofFolds(st, nth(&args, 1)); };
+        pop = builtinPrimAt(st, b);
+        if pop is Option::Some {
+            op = (pop as Option::Some).value;
+            if size(&args) = 1 && op is AstPrim::Size { return isPackProof(st, nth(&args, 0)); };
+            if size(&args) = 2 && (op is AstPrim::Plus || op is AstPrim::Minus || op is AstPrim::Times) { return proofFolds(st, nth(&args, 0)) && proofFolds(st, nth(&args, 1)); };
+        };
         return false;
     };
     fp = proofOf(st, call.f);
@@ -248,9 +256,12 @@ fn packProofCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
     isGetOp = false;
     b = proofBuiltin(&st, funct);
     if b >= 0 {
-        bk = builtinKey(&st, b);
-        isSizeOp = bk.same("Size") || bk.same("size");
-        isGetOp = bk.same("Get") || bk.same("get");
+        pop = builtinPrimAt(&st, b);
+        if pop is Option::Some {
+            op = (pop as Option::Some).value;
+            isSizeOp = op is AstPrim::Size;
+            isGetOp = op is AstPrim::Get;
+        };
     } else {
         fp = proofOf(&st, funct);
         if fp is AstProof::ATerm {
@@ -328,7 +339,8 @@ fn proofDerefCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
     st = emitFApp(st, funct, &innerArgs);
     st.ty = referent; return st;
 };
-fn proofVariantCall<'a>(st: St, p: Int, funct: Int, key: Str<'a>, rec: AstBuiltin, arg: Int) -> St ~ {
+fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St ~ {
+    key = if rec is AstBuiltin::Is { "Is" } else if rec is AstBuiltin::Cast { "Cast" } else { "Project" };
     vname = String::new();
     fname = String::new();
     if rec is AstBuiltin::Is { vname = nameText(&st.nodes, (rec as AstBuiltin::Is).n); };
@@ -366,10 +378,10 @@ fn proofVariantCall<'a>(st: St, p: Int, funct: Int, key: Str<'a>, rec: AstBuilti
     resTy = 0;
     crV = ctorInfoRef(&st, &resolved);
     if crV is Option::Some {
-        if key.same("Is") {
+        if rec is AstBuiltin::Is {
             st = simpleTy(st, TyKind::Bool);
             resTy = st.ty;
-        } else if key.same("Cast") {
+        } else if rec is AstBuiltin::Cast {
             dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Variant, name: clone(resolved), args: [], n: 0, flag: false, sizes: [], types: [] });
             resTy = st.ty;
         } else {
@@ -501,19 +513,23 @@ fn inferProofOther(st: St, funct: Int, args: &List<Int>) -> St ~ {
     argNodes = clone(st.outs);
     fb = proofBuiltin(st, functNode);
     if fb >= 0 && size(argTys) > 0 && size(argNodes) > 0 {
-        key = builtinKey(st, fb);
-        if isLookThroughKey(key) {
-            looking = true;
-            t = nth(&argTys, 0);
-            n = nth(&argNodes, 0);
-            while looking [{ }] ~ {
-                st = derefStepProof(st, t, n);
-                if st.status != 0 { return st; };
-                if st.ok { t = st.ty; n = st.nid; } else { looking = false; };
+        fbi = builtinAt(st, fb);
+        if fbi is Option::Some {
+            fbv = (fbi as Option::Some).value;
+            if isLookThroughBuiltin(&fbv) {
+                looking = true;
+                t = nth(&argTys, 0);
+                n = nth(&argNodes, 0);
+                while looking [{ }] ~ {
+                    st = derefStepProof(st, t, n);
+                    if st.status != 0 { return st; };
+                    if st.ok { t = st.ty; n = st.nid; } else { looking = false; };
+                };
+                argTys.set(0, t);
+                argNodes.set(0, n);
             };
-            argTys.set(0, t);
-            argNodes.set(0, n);
         };
+        key = builtinKey(st, fb);
         i = builtinIndexStr(st, key);
         p5i22 = st.methodOf.lookupIndex(i);
         if p5i22 >= 0 {
@@ -561,10 +577,15 @@ fn emitBuiltinTerm<'a>(st: St, key: Str<'a>) -> St ~ {
 };
 fn intrinsicProof(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
     if index < 0 || index >= size(st.builtinKinds) { return notModelled(st, String::fromStr("an intrinsic the table does not have")); };
-    key = builtinKindAt(st, index);
-    if !isPureIntrinsicKey(&key) {
+    bOpt = builtinOfIndex(&st, index);
+    if bOpt is Option::None {
         return typeError(st, catSStr(clone(name), " is an effectful intrinsic and cannot be used in a proof"));
     };
+    bVal = (bOpt as Option::Some).value;
+    if !isPureBuiltin(&bVal) {
+        return typeError(st, catSStr(clone(name), " is an effectful intrinsic and cannot be used in a proof"));
+    };
+    key = builtinKindAt(st, index);
     st = inferProofs(st, args);
     if st.status != 0 { return st; };
     argTys = takeTeTypes(&mut st);
@@ -575,20 +596,23 @@ fn intrinsicProof(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
     st = checkCall(st, &name, ft, &argTys);
     if st.status != 0 { return st; };
     resultT = st.ty;
-    if (key.eqStr("FloatToBits") || key.eqStr("FloatSqrt")) && size(&argTys) = 1 {
-        dP4v7 = zonk(&mut st, nth(&argTys, 0));
-        axIp = tyAt(&st, st.ty);
-        fkIp = floatKindOfTy(&axIp);
-        if fkIp is Option::None { return typeError(st, catSStr(clone(name), " expects a floating-point argument")); };
-        is32Ip = floatKindBits((fkIp as Option::Some).value) = 32;
-        if key.eqStr("FloatToBits") {
-            st = intKindTy(st, if is32Ip { IntKind::U32 } else { IntKind::U64 });
-            st = expect(st, clone(name), st.ty, resultT);
-            if st.status != 0 { return st; };
-            dP4v8 = zonk(&mut st, resultT); resultT = st.ty;
-            key = if is32Ip { String::fromStr("FloatToBits32") } else { String::fromStr("FloatToBits64") };
-        } else {
-            key = if is32Ip { String::fromStr("FloatSqrt32") } else { String::fromStr("FloatSqrt64") };
+    if bVal is AstBuiltin::Primitive && size(&argTys) = 1 {
+        pop = (bVal as AstBuiltin::Primitive).op;
+        if pop is AstPrim::FloatToBits || pop is AstPrim::FloatSqrt {
+            mzD602x1 = zonk(&mut st, nth(&argTys, 0));
+            axIp = tyAt(&st, st.ty);
+            fkIp = floatKindOfTy(&axIp);
+            if fkIp is Option::None { return typeError(st, catSStr(clone(name), " expects a floating-point argument")); };
+            is32Ip = floatKindBits((fkIp as Option::Some).value) = 32;
+            if pop is AstPrim::FloatToBits {
+                st = intKindTy(st, if is32Ip { IntKind::U32 } else { IntKind::U64 });
+                st = expect(st, clone(name), st.ty, resultT);
+                if st.status != 0 { return st; };
+                mzD611x1 = zonk(&mut st, resultT); resultT = st.ty;
+                key = if is32Ip { String::fromStr("FloatToBits32") } else { String::fromStr("FloatToBits64") };
+            } else {
+                key = if is32Ip { String::fromStr("FloatSqrt32") } else { String::fromStr("FloatSqrt64") };
+            };
         };
     };
     kv = key.asStr();
@@ -902,7 +926,7 @@ fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~
                 st = satisfiesExactEq(st, t);
                 if st.status != 0 { return st; };
                 if st.ok {
-                    st = bareRelValue(st, String::fromStr("Rel 0"));
+                    st = bareRelValueOf(st, AstRel::Eq);
                     if st.status != 0 { return st; };
                     ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
                     relHead = st.nid;
@@ -1089,7 +1113,7 @@ fn templateProofCall(st: St, name: String, argTys: &List<Int>, argNodes: &List<I
     st = templateCall(st, clone(name), tm, &fakes);
     if st.status != 0 { return st; };
     t = teHead(&st.te);
-    CallView { ok: cOkP, head: cHead, args: cArgs, key: cKeyP, callee: cCalleeP, field: cFieldP } = callViewOf(&st, st.te.node);
+    CallView { ok: cOkP, head: cHead, args: cArgs, bi: cBiP, callee: cCalleeP, field: cFieldP } = callViewOf(&st, st.te.node);
     instance = varName(st, cHead);
     st = sizeProofs(st, &cArgs, size(argTys));
     all = clone(argNodes);
@@ -1233,7 +1257,7 @@ fn inferProofEquality(st: St, funct: Int, negated: Bool, argTys: &List<Int>, arg
     dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VBool { b: false } });
     ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
     falseNode = st.nid;
-    st = bareRelValue(st, String::fromStr("Rel 0"));
+    st = bareRelValueOf(st, AstRel::Eq);
     if st.status != 0 { return st; };
     ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
     relHead = st.nid;
@@ -1245,100 +1269,110 @@ fn inferProofEquality(st: St, funct: Int, negated: Bool, argTys: &List<Int>, arg
 };
 fn proofGeneral(st: St, funct: Int, argTys: &List<Int>, argNodes: &List<Int>) -> St ~ {
     b = proofBuiltin(st, funct);
-    if b >= 0 && size(argTys) = 2 {
-        bkey = builtinKey(st, b);
-        if bkey.same("Rel 0") || bkey.same("Rel 1") {
-            return inferProofEquality(st, funct, bkey.same("Rel 1"), argTys, argNodes);
-        };
-        if bkey.same("Rel 2") || bkey.same("Rel 3") || bkey.same("Rel 4") || bkey.same("Rel 5") {
-            dP4v36 = zonk(&mut st, nth(argTys, 0)); t0o = st.ty;
-            dP4v37 = zonk(&mut st, nth(argTys, 1)); t1o = st.ty;
-            x0o = tyAt(&st, t0o); x1o = tyAt(&st, t1o);
-            fk0o = floatKindOfTy(&x0o); fk1o = floatKindOfTy(&x1o);
-            if fk0o is Option::Some && fk1o is Option::Some
-                && !floatKindIsRaw((fk0o as Option::Some).value) && !floatKindIsRaw((fk1o as Option::Some).value) {
-                st = expect(st, String::fromStr("argument 2 of the comparison"), t0o, t1o);
-                if st.status != 0 { return st; };
-                okey = String::fromStr("FloatLt");
-                if bkey.same("Rel 3") { okey = String::fromStr("FloatGt"); }
-                else if bkey.same("Rel 4") { okey = String::fromStr("FloatLe"); }
-                else if bkey.same("Rel 5") { okey = String::fromStr("FloatGe"); };
-                st = bareRelValue(st, okey);
-                if st.status != 0 { return st; };
-                pr4a38 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dP4v39 = emit(&mut st, pr4a38);
-                st = emitFApp(st, st.nid, argNodes);
-                relNodeO = st.nid;
-                st = simpleTy(st, TyKind::Bool);
-                st.nid = relNodeO;
-                return st;
+    bOpt = builtinAt(&st, b);
+    if bOpt is Option::Some && size(argTys) = 2 {
+        bv = (bOpt as Option::Some).value;
+        if bv is AstBuiltin::Rel {
+            rel = (bv as AstBuiltin::Rel).r;
+            if rel is AstRel::Eq || rel is AstRel::NotEq {
+                return inferProofEquality(st, funct, rel is AstRel::NotEq, argTys, argNodes);
+            };
+            if astRelIsOrd(rel) {
+                mzD1281x1 = zonk(&mut st, nth(argTys, 0)); t0o = st.ty;
+                mzD1282x1 = zonk(&mut st, nth(argTys, 1)); t1o = st.ty;
+                x0o = tyAt(&st, t0o); x1o = tyAt(&st, t1o);
+                fk0o = floatKindOfTy(&x0o); fk1o = floatKindOfTy(&x1o);
+                if fk0o is Option::Some && fk1o is Option::Some
+                    && !floatKindIsRaw((fk0o as Option::Some).value) && !floatKindIsRaw((fk1o as Option::Some).value) {
+                    st = expect(st, String::fromStr("argument 2 of the comparison"), t0o, t1o);
+                    if st.status != 0 { return st; };
+                    okey = String::fromStr("FloatLt");
+                    if rel is AstRel::Gt { okey = String::fromStr("FloatGt"); }
+                    else if rel is AstRel::LtEq { okey = String::fromStr("FloatLe"); }
+                    else if rel is AstRel::GtEq { okey = String::fromStr("FloatGe"); };
+                    st = bareRelValue(st, okey);
+                    if st.status != 0 { return st; };
+                    mzA1295x1 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; mzD1295x2 = emit(&mut st, mzA1295x1);
+                    st = emitFApp(st, st.nid, argNodes);
+                    relNodeO = st.nid;
+                    st = simpleTy(st, TyKind::Bool);
+                    st.nid = relNodeO;
+                    return st;
+                };
             };
         };
-        if bkey.same("Plus") || bkey.same("Minus") || bkey.same("Times") || bkey.same("Div") || bkey.same("Mod") {
-            dP4v40 = zonk(&mut st, nth(argTys, 0)); t0a = st.ty;
-            dP4v41 = zonk(&mut st, nth(argTys, 1)); t1a = st.ty;
-            x0a = tyAt(&st, t0a); x1a = tyAt(&st, t1a);
-            if floatKindOfTy(&x0a) is Option::Some || floatKindOfTy(&x1a) is Option::Some {
-                if bkey.same("Minus") && x0a.kind = TyKind::Int && floatKindOfTy(&x1a) is Option::Some {
-                    a0Pr = proofOf(&st, nth(argNodes, 0));
-                    if a0Pr is AstProof::CTerm {
-                        a0Val = nodeIn(&st.nodes, (a0Pr as AstProof::CTerm).v);
-                        if a0Val is AstNode::Value && (a0Val as AstNode::Value).value is AstValue::VInt {
-                            if nameText(&st.nodes, ((a0Val as AstNode::Value).value as AstValue::VInt).n).eqStr("0") {
-                                st = bareRelValue(st, String::fromStr("FloatNeg"));
-                                if st.status != 0 { return st; };
-                                pr4a42 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dP4v43 = emit(&mut st, pr4a42);
-                                oneArg = [nth(argNodes, 1)];
-                                st = emitFApp(st, st.nid, &oneArg);
-                                st.ty = t1a;
-                                return st;
+        if bv is AstBuiltin::Primitive {
+            op = (bv as AstBuiltin::Primitive).op;
+            if op is AstPrim::Plus || op is AstPrim::Minus || op is AstPrim::Times || op is AstPrim::Div || op is AstPrim::Mod {
+                mzD1307x1 = zonk(&mut st, nth(argTys, 0)); t0a = st.ty;
+                mzD1308x1 = zonk(&mut st, nth(argTys, 1)); t1a = st.ty;
+                x0a = tyAt(&st, t0a); x1a = tyAt(&st, t1a);
+                if floatKindOfTy(&x0a) is Option::Some || floatKindOfTy(&x1a) is Option::Some {
+                    if op is AstPrim::Minus && x0a.kind = TyKind::Int && floatKindOfTy(&x1a) is Option::Some {
+                        a0Pr = proofOf(&st, nth(argNodes, 0));
+                        if a0Pr is AstProof::CTerm {
+                            a0Val = nodeIn(&st.nodes, (a0Pr as AstProof::CTerm).v);
+                            if a0Val is AstNode::Value && (a0Val as AstNode::Value).value is AstValue::VInt {
+                                if nameText(&st.nodes, ((a0Val as AstNode::Value).value as AstValue::VInt).n).eqStr("0") {
+                                    st = bareRelValue(st, String::fromStr("FloatNeg"));
+                                    if st.status != 0 { return st; };
+                                    mzA1319x1 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; mzD1319x2 = emit(&mut st, mzA1319x1);
+                                    oneArg = [nth(argNodes, 1)];
+                                    st = emitFApp(st, st.nid, &oneArg);
+                                    st.ty = t1a;
+                                    return st;
+                                };
                             };
                         };
                     };
+                    st = expect(st, "argument 2 of ".concat(builtinKey(&st, b)), t0a, t1a);
+                    if st.status != 0 { return st; };
+                    mzD1330x1 = zonk(&mut st, t0a);
+                    resTy = st.ty;
+                    fkey = String::fromStr("FloatAdd");
+                    if op is AstPrim::Minus { fkey = String::fromStr("FloatSub"); }
+                    else if op is AstPrim::Times { fkey = String::fromStr("FloatMul"); }
+                    else if op is AstPrim::Div { fkey = String::fromStr("FloatDiv"); }
+                    else if op is AstPrim::Mod { fkey = String::fromStr("FloatRem"); };
+                    st = bareRelValue(st, fkey);
+                    if st.status != 0 { return st; };
+                    mzA1339x1 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; mzD1339x2 = emit(&mut st, mzA1339x1);
+                    st = emitFApp(st, st.nid, argNodes);
+                    st.ty = resTy;
+                    return st;
                 };
-                st = expect(st, "argument 2 of ".concat(bkey), t0a, t1a);
-                if st.status != 0 { return st; };
-                dP4v44 = zonk(&mut st, t0a);
-                resTy = st.ty;
-                fkey = String::fromStr("FloatAdd");
-                if bkey.same("Minus") { fkey = String::fromStr("FloatSub"); }
-                else if bkey.same("Times") { fkey = String::fromStr("FloatMul"); }
-                else if bkey.same("Div") { fkey = String::fromStr("FloatDiv"); }
-                else if bkey.same("Mod") { fkey = String::fromStr("FloatRem"); };
-                st = bareRelValue(st, fkey);
-                if st.status != 0 { return st; };
-                pr4a45 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dP4v46 = emit(&mut st, pr4a45);
-                st = emitFApp(st, st.nid, argNodes);
-                st.ty = resTy;
-                return st;
             };
         };
     };
-    if b >= 0 && size(argTys) = 1 {
-        bkey1 = builtinKey(&st, b);
-        if bkey1.same("FloatToBits") || bkey1.same("FloatSqrt") {
-            dP4v47 = zonk(&mut st, nth(argTys, 0)); t0u = st.ty;
-            x0u = tyAt(&st, t0u);
-            fk0u = floatKindOfTy(&x0u);
-            if fk0u is Option::None { return typeError(st, bkey1.concat(" expects a floating-point argument")); };
-            is32u = floatKindBits((fk0u as Option::Some).value) = 32;
-            uKey = if bkey1.same("FloatToBits") {
-                if is32u { String::fromStr("FloatToBits32") } else { String::fromStr("FloatToBits64") }
-            } else {
-                if is32u { String::fromStr("FloatSqrt32") } else { String::fromStr("FloatSqrt64") }
-            };
-            st = bareRelValue(st, uKey);
-            if st.status != 0 { return st; };
-            pr4a48 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dP4v49 = emit(&mut st, pr4a48);
-            st = emitFApp(st, st.nid, argNodes);
-            uNode = st.nid;
-            if bkey1.same("FloatToBits") {
-                st = intKindTy(st, if is32u { IntKind::U32 } else { IntKind::U64 });
+    if bOpt is Option::Some && size(argTys) = 1 {
+        bv1 = (bOpt as Option::Some).value;
+        if bv1 is AstBuiltin::Primitive {
+            op1 = (bv1 as AstBuiltin::Primitive).op;
+            if op1 is AstPrim::FloatToBits || op1 is AstPrim::FloatSqrt {
+                mzD1352x1 = zonk(&mut st, nth(argTys, 0)); t0u = st.ty;
+                x0u = tyAt(&st, t0u);
+                fk0u = floatKindOfTy(&x0u);
+                if fk0u is Option::None { return typeError(st, builtinKey(&st, b).concat(" expects a floating-point argument")); };
+                is32u = floatKindBits((fk0u as Option::Some).value) = 32;
+                uKey = if op1 is AstPrim::FloatToBits {
+                    if is32u { String::fromStr("FloatToBits32") } else { String::fromStr("FloatToBits64") }
+                } else {
+                    if is32u { String::fromStr("FloatSqrt32") } else { String::fromStr("FloatSqrt64") }
+                };
+                st = bareRelValue(st, uKey);
+                if st.status != 0 { return st; };
+                mzA1364x1 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; mzD1364x2 = emit(&mut st, mzA1364x1);
+                st = emitFApp(st, st.nid, argNodes);
+                uNode = st.nid;
+                if op1 is AstPrim::FloatToBits {
+                    st = intKindTy(st, if is32u { IntKind::U32 } else { IntKind::U64 });
+                    st.nid = uNode;
+                    return st;
+                };
                 st.nid = uNode;
+                st.ty = t0u;
                 return st;
             };
-            st.nid = uNode;
-            st.ty = t0u;
-            return st;
         };
     };
     st = inferProof(st, funct);
@@ -1347,11 +1381,11 @@ fn proofGeneral(st: St, funct: Int, argTys: &List<Int>, argNodes: &List<Int>) ->
     st = checkProofBuiltinCall(st, funct, ft, argTys);
     if st.status != 0 { return st; };
     t = st.ty;
-    if b >= 0 && builtinKey(st, b).same("Not") && size(argNodes) = 1 {
+    if bOpt is Option::Some && (bOpt as Option::Some).value is AstBuiltin::Primitive && ((bOpt as Option::Some).value as AstBuiltin::Primitive).op is AstPrim::Not && size(argNodes) = 1 {
         dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VBool { b: false } });
         ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
         falseNode = st.nid;
-        st = bareRelValue(st, String::fromStr("Rel 0"));
+        st = bareRelValueOf(st, AstRel::Eq);
         if st.status != 0 { return st; };
         ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
         relHead = st.nid;
@@ -1368,44 +1402,57 @@ fn proofGeneral(st: St, funct: Int, argTys: &List<Int>, argNodes: &List<Int>) ->
 // checkBuiltinCall for a proof head (proofBuiltin), named "call"
 fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>) -> St ~ {
     b = proofBuiltin(st, funct);
-    key = if b >= 0 { builtinKey(st, b) } else { "" };
-    if size(ats) > 0 && (key.same("Size") || key.same("First") || key.same("Last") || key.same("Get") || key.same("Set") || key.same("Replace")) {
-        dP4v50 = zonk(&mut st, nth(ats, 0));
-        t = st.ty;
-        x = tyAt(st, t);
-        if x.kind = TyKind::Array { return arrayCall(st, key, String::fromStr("call"), false, nth(&x.args, 1), ats); };
-        shA = storageShape(&st, t);
-        if shA.isBox && kindOf(st, shA.elem) = TyKind::Array { return arrayCall(st, key, String::fromStr("call"), true, argAt(st, shA.elem, 1), ats); };
-        return checkCall(st, String::fromStr("call"), ft, ats);
-    };
-    if size(ats) = 2 && (key.same("Plus") || key.same("Minus") || key.same("Times") || key.same("Div") || key.same("Mod") || key.same("Rel 0") || key.same("Rel 1") || key.same("Rel 2") || key.same("Rel 3") || key.same("Rel 4") || key.same("Rel 5") || key.same("Rel 6") || key.same("Rel 7")) {
-        dP4v51 = zonk(&mut st, nth(ats, 0));
-        if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; pr4a52 = st.ty; dP4v53 = zonk(&mut st, pr4a52); };
-        t0 = st.ty;
-        dP4v54 = zonk(&mut st, nth(ats, 1));
-        if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; pr4a55 = st.ty; dP4v56 = zonk(&mut st, pr4a55); };
-        t1 = st.ty;
-        x0 = tyAt(&st, t0); x1 = tyAt(&st, t1);
-        isRelEq = key.same("Rel 0") || key.same("Rel 1") || key.same("Rel 6") || key.same("Rel 7");
-        isRelOrd = key.same("Rel 2") || key.same("Rel 3") || key.same("Rel 4") || key.same("Rel 5");
-        fk0 = floatKindOfTy(&x0);
-        fk1 = floatKindOfTy(&x1);
-        nonRawFloat0 = fk0 is Option::Some && !floatKindIsRaw((fk0 as Option::Some).value);
-        nonRawFloat1 = fk1 is Option::Some && !floatKindIsRaw((fk1 as Option::Some).value);
-        ok0 = intKindOfTy(&x0) is Option::Some || nonRawFloat0 || x0.kind = TyKind::Var || x0.kind = TyKind::Param;
-        ok1 = intKindOfTy(&x1) is Option::Some || nonRawFloat1 || x1.kind = TyKind::Var || x1.kind = TyKind::Param;
-        if isRelEq {
-            if (intKindOfTy(&x0) is Option::Some && intKindOfTy(&x1) is Option::Some)
-                || (nonRawFloat0 && nonRawFloat1) {
-                return simpleTy(st, TyKind::Bool);
+    bOpt = builtinAt(&st, b);
+    if bOpt is Option::Some {
+        bv = (bOpt as Option::Some).value;
+        if bv is AstBuiltin::Primitive && size(ats) > 0 {
+            op = (bv as AstBuiltin::Primitive).op;
+            if op is AstPrim::Size || op is AstPrim::First || op is AstPrim::Last || op is AstPrim::Get || op is AstPrim::Set || op is AstPrim::Replace {
+                mzD1411x1 = zonk(&mut st, nth(ats, 0));
+                t = st.ty;
+                x = tyAt(st, t);
+                if x.kind = TyKind::Array { return arrayCall(st, op, String::fromStr("call"), false, nth(&x.args, 1), ats); };
+                shA = storageShape(&st, t);
+                if shA.isBox && kindOf(st, shA.elem) = TyKind::Array { return arrayCall(st, op, String::fromStr("call"), true, argAt(st, shA.elem, 1), ats); };
+                return checkCall(st, String::fromStr("call"), ft, ats);
             };
-        } else {
-            if !ok0 { return typeError(st, catStrS("expected Int, got ", render(st, t0))); };
-            if !ok1 { return typeError(st, catStrS("expected Int, got ", render(st, t1))); };
-            if isRelOrd { return simpleTy(st, TyKind::Bool); };
-            if floatKindOfTy(&x0) is Option::Some { return withTy(st, t0); };
-            if floatKindOfTy(&x1) is Option::Some { return withTy(st, t1); };
-            return simpleTy(st, TyKind::Int);
+        };
+        isArith = bv is AstBuiltin::Primitive && (
+            ((bv as AstBuiltin::Primitive).op is AstPrim::Plus)
+            || ((bv as AstBuiltin::Primitive).op is AstPrim::Minus)
+            || ((bv as AstBuiltin::Primitive).op is AstPrim::Times)
+            || ((bv as AstBuiltin::Primitive).op is AstPrim::Div)
+            || ((bv as AstBuiltin::Primitive).op is AstPrim::Mod)
+        );
+        isRelEq = bv is AstBuiltin::Rel && astRelIsEq((bv as AstBuiltin::Rel).r);
+        isRelOrd = bv is AstBuiltin::Rel && astRelIsOrd((bv as AstBuiltin::Rel).r);
+        if size(ats) = 2 && (isArith || isRelEq || isRelOrd) {
+            mzD1430x1 = zonk(&mut st, nth(ats, 0));
+            if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; mzA1431x1 = st.ty; mzD1431x2 = zonk(&mut st, mzA1431x1); };
+            t0 = st.ty;
+            mzD1433x1 = zonk(&mut st, nth(ats, 1));
+            if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; mzA1434x1 = st.ty; mzD1434x2 = zonk(&mut st, mzA1434x1); };
+            t1 = st.ty;
+            x0 = tyAt(&st, t0); x1 = tyAt(&st, t1);
+            fk0 = floatKindOfTy(&x0);
+            fk1 = floatKindOfTy(&x1);
+            nonRawFloat0 = fk0 is Option::Some && !floatKindIsRaw((fk0 as Option::Some).value);
+            nonRawFloat1 = fk1 is Option::Some && !floatKindIsRaw((fk1 as Option::Some).value);
+            ok0 = intKindOfTy(&x0) is Option::Some || nonRawFloat0 || x0.kind = TyKind::Var || x0.kind = TyKind::Param;
+            ok1 = intKindOfTy(&x1) is Option::Some || nonRawFloat1 || x1.kind = TyKind::Var || x1.kind = TyKind::Param;
+            if isRelEq {
+                if (intKindOfTy(&x0) is Option::Some && intKindOfTy(&x1) is Option::Some)
+                    || (nonRawFloat0 && nonRawFloat1) {
+                    return simpleTy(st, TyKind::Bool);
+                };
+            } else {
+                if !ok0 { return typeError(st, catStrS("expected Int, got ", render(st, t0))); };
+                if !ok1 { return typeError(st, catStrS("expected Int, got ", render(st, t1))); };
+                if isRelOrd { return simpleTy(st, TyKind::Bool); };
+                if floatKindOfTy(&x0) is Option::Some { return withTy(st, t0); };
+                if floatKindOfTy(&x1) is Option::Some { return withTy(st, t1); };
+                return simpleTy(st, TyKind::Int);
+            };
         };
     };
     return checkCall(st, String::fromStr("call"), ft, ats);
@@ -1415,9 +1462,9 @@ fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>) -> St ~ {
 fn comparingProof(st: St, funct: Int, ats: &List<Int>) -> St ~ {
     b = proofBuiltin(st, funct);
     if b < 0 || size(ats) = 0 { return st; };
-    key = builtinKey(st, b);
-    if !key.same("Rel 0") && !key.same("Rel 1") && !key.same("Rel 6") && !key.same("Rel 7") { return st; };
-    dP4v57 = zonk(&mut st, nth(ats, 0));
+    rOpt = builtinRelAt(&st, b);
+    if !(rOpt is Option::Some) || !astRelIsEq((rOpt as Option::Some).value) { return st; };
+    mzD1467x1 = zonk(&mut st, nth(ats, 0));
     t = st.ty;
     k = kindOf(st, t);
     if k = TyKind::Fn { return fail(st, String::fromStr("Type error: functions cannot be compared")); };
@@ -1450,18 +1497,18 @@ fn constantProofInt(st: &St, p: Int) -> Folded ~ {
     };
     if !(pr is AstProof::FApp) { return Folded { value: 0, status: 1, msg: String::new() }; };
     call = pr as AstProof::FApp;
-    b = proofBuiltin(st, call.f);
-    if b < 0 { return Folded { value: 0, status: 1, msg: String::new() }; };
-    key = builtinKey(st, b);
+    pOpt = builtinPrimAt(st, proofBuiltin(st, call.f));
+    if !(pOpt is Option::Some) { return Folded { value: 0, status: 1, msg: String::new() }; };
+    op = (pOpt as Option::Some).value;
     args = listItems(&st.nodes, call.xs);
-    if size(args) != 2 || !(key.same("Plus") || key.same("Minus") || key.same("Times") || key.same("Div") || key.same("Mod")) { return Folded { value: 0, status: 1, msg: String::new() }; };
+    if size(args) != 2 || !(op is AstPrim::Plus || op is AstPrim::Minus || op is AstPrim::Times || op is AstPrim::Div || op is AstPrim::Mod) { return Folded { value: 0, status: 1, msg: String::new() }; };
     a = constantProofInt(st, nth(&args, 0));
     if a.status = 1 { return a; };
     c = constantProofInt(st, nth(&args, 1));
     if c.status = 1 { return c; };
     if a.status = 2 { return a; };
     if c.status = 2 { return c; };
-    return constantArithmetic(key, a.value, c.value);
+    return constantArithmetic(op, a.value, c.value);
 };
 
 // In a postcondition, old(place) is the entry snapshot of the place's root: the proof name `$old x`
@@ -1471,8 +1518,8 @@ fn rewriteOld(st: St, p: Int) -> St ~ {
     if pr is AstProof::FApp {
         call = pr as AstProof::FApp;
         args = listItems(&st.nodes, call.xs);
-        b = proofBuiltin(st, call.f);
-        if b >= 0 && builtinKey(st, b).same("OldOf") && size(args) = 1 { return snapshot(st, nth(&args, 0)); };
+        pOpt = builtinPrimAt(&st, proofBuiltin(st, call.f));
+        if pOpt is Option::Some && (pOpt as Option::Some).value is AstPrim::OldOf && size(args) = 1 { return snapshot(st, nth(&args, 0)); };
         st = rewriteOld(st, call.f);
         f = st.nid;
         changed = f != call.f;
@@ -1529,8 +1576,8 @@ fn snapshot(st: St, q: Int) -> St ~ {
     if pr is AstProof::FApp {
         call = pr as AstProof::FApp;
         args = listItems(&st.nodes, call.xs);
-        b = proofBuiltin(st, call.f);
-        if b >= 0 && builtinKey(st, b).same("DerefOf") && size(args) = 1 {
+        pOpt = builtinPrimAt(&st, proofBuiltin(st, call.f));
+        if pOpt is Option::Some && (pOpt as Option::Some).value is AstPrim::DerefOf && size(args) = 1 {
             inner = proofOf(st, nth(&args, 0));
             if inner is AstProof::ATerm { return oldTerm(st, nameText(&st.nodes, (inner as AstProof::ATerm).n)); };
         };
@@ -1630,7 +1677,7 @@ fn synthesizeGhostReturnEnsures(st: St, bodyNode: Int) -> St ~ {
     st = exprToProofOpt(st, (s0 as AstStatement::Return).e);
     if !st.ok { return st; };
     rhsProof = st.nid;
-    st = bareRelValue(st, String::fromStr("Rel 0"));
+    st = bareRelValueOf(st, AstRel::Eq);
     if st.status != 0 { st.status = 0; st.msg = String::new(); st.ok = false; return st; };
     pr4a70 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dP4v71 = emit(&mut st, pr4a70);
     eqHead = st.nid;

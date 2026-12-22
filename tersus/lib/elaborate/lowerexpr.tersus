@@ -1,9 +1,8 @@
 import data::ast::ast { AstExpression, AstNode, AstRel, AstStatement, AstValue, astRelWord };
-import data::intrinsics::intrinsics { AstPrim, astPrimPointerWord, astPrimWord };
+import data::intrinsics::intrinsics { AstPrim, MirIntrinsic, astPrimToMirBinOp, astPrimToMirIntrinsic, astPrimWord, isListMutationAstPrim, isMutatingAstPrim, mirBinOpWord, mirIntrinsicNeedsLocalArg, mirIntrinsicWord };
 import data::codec::codec { IntKind, decimalInIntKindRange, floatKindWire, floatKindBits, pushIntDigits, pushQuotedBytes };
 import data::codec::floatbits { parseFloatDecimalBits };
 import data::meta::meta { FnKind, defaultFnMeta };
-import elaborate::builtins { isListMutationBuiltin, isMutatingBuiltin };
 import elaborate::out { hexText };
 import elaborate::records { decisionCases, decisionSteps, listItems, nameStr, nameText, namesText, nodeIn, nodeRef };
 import elaborate::state { TyKind, intText };
@@ -205,8 +204,9 @@ fn lowerListValue(ls: LowSt, src: &List<AstNode>, xs: Int, ty: Int) -> LowSt ~ {
         } else if size(uArgs) = 2 {
             rr = ltyRef(&ls, get(uArgs, 1));
             if rr is Option::Some {
-                rtok = &(*(rr as Option::Some).value).text;
-                if (*rtok).eqStr("region rsys") || (*rtok).eqStr("region rparam \"ctx\"") || (*rtok).eqStr("region rparam \"$r\"") || (*rtok).startsWith("region rvar ") {
+                rty = (rr as Option::Some).value;
+                if (*rty).kind = TyKind::RegionSystem || (*rty).kind = TyKind::RegionVar
+                    || ((*rty).kind = TyKind::RegionParam && ((*rty).name.eqStr("ctx") || (*rty).name.eqStr("$r"))) {
                     isStdRegion = true;
                 };
             };
@@ -401,7 +401,7 @@ fn builtinFunction(ls: LowSt, src: &List<AstNode>, b: Int, ft: Int) -> LowSt ~ {
     while i < n [{ affirm i >= 0; }] shrinks n - i { ptys.push(intAt(&xArgs, i)); i = i + 1; };
     ops = [];
     for p in &ls.bParams { ops.push(copyOp(p)); };
-    if bi.kind = 0 && isListMutationBuiltin(bi.name.asStr()) && size(&ops) > 0 && size(&ptys) > 0 && size(&ls.bParams) > 0 {
+    if bi.kind = 0 && isListMutationAstPrim(bi.prim) && size(&ops) > 0 && size(&ptys) > 0 && size(&ls.bParams) > 0 {
         targetLocal = get(&ls.bParams, 0);
         ls = tempLocal(ls, get(&ptys, 0));
         refTemp = ls.root;
@@ -1055,7 +1055,7 @@ fn lowerBuiltin(ls: LowSt, src: &List<AstNode>, b: Int, args: &List<Int>, result
         lsu40 = rvPend(listRv("spawnTask", &ops)); ls.pend = lsu40; ls.ty = result; return ls;
     };
     references = [];
-    mutation = bi.kind = 0 && isListMutationBuiltin(bi.name.asStr());
+    mutation = bi.kind = 0 && isListMutationAstPrim(bi.prim);
     swap = isPrim(&bi, AstPrim::MemReplace);
     if mutation || swap { references = [1]; };
     if isPrim(&bi, AstPrim::Get) || isPrim(&bi, AstPrim::First) || isPrim(&bi, AstPrim::Last) || isPrim(&bi, AstPrim::Size) || isPrim(&bi, AstPrim::ListSliceCopy) { references.push(0); };
@@ -1313,9 +1313,10 @@ fn wordRvalue(ls: LowSt, bi: &Bi, ops: &List<Op>) -> LowSt ~ {
 fn primitiveRvalue(ls: LowSt, bi: &Bi, tys: &List<Int>, ops: &List<Op>) -> LowSt ~ {
     word = listWord(bi.prim, size(ops));
     if word.bytes.len > 0 { return setRv(ls, listRv(word, ops)); };
-    bin = binaryWord(bi.prim);
-    if bin.bytes.len > 0 {
+    binOpt = astPrimToMirBinOp(bi.prim);
+    if binOpt is Option::Some {
         if size(ops) = 2 {
+            bin = mirBinOpWord((binOpt as Option::Some).value);
             op0 = clone(get(ops, 0));
             op1 = clone(get(ops, 1));
             if op0.k = 2 && op1.k = 2 && size(tys) >= 1 {
@@ -1348,9 +1349,8 @@ fn primitiveRest(ls: LowSt, bi: &Bi, tys: &List<Int>, ops: &List<Op>) -> LowSt ~
         if size(ops) = 1 && get(ops, 0).k = 2 && get(ops, 0).isList && get(ops, 0).bytes { return setRv(ls, useRv(clone(get(ops, 0)))); };
         return lfail(ls, String::fromStr("A list of bytes is written with numbers from 0 to 255"));
     };
-    if size(ops) = 1 {
-        unary = unaryWord(p);
-        if unary.bytes.len > 0 { return setRv(ls, unaryRv(unary, &get(ops, 0))); };
+    if size(ops) = 1 && p is AstPrim::CloneOf {
+        return setRv(ls, unaryRv("clone", &get(ops, 0)));
     };
     if p is AstPrim::LocalOpenBody && size(ops) = 1 { return setRv(ls, useRv(clone(get(ops, 0)))); };
     if p is AstPrim::Trap && size(ops) = 1 {
@@ -1369,36 +1369,23 @@ fn primitiveRest(ls: LowSt, bi: &Bi, tys: &List<Int>, ops: &List<Op>) -> LowSt ~
         return setRv(ls, useRv(copyOp(ls.root)));
     };
     if p is AstPrim::Within { return lfail(ls, String::fromStr("within only exists in proofs")); };
-    pointer = pointerWord(p);
-    if size(pointer.bytes) > 0 {
-        if pointer.eqStr("intCast") && size(tys) >= 1 && lwKind(&ls, intAt(tys, 0)) = TyKind::Float {
-            pointer = String::fromStr("floatCast");
+    mirOpt = astPrimToMirIntrinsic(p);
+    if mirOpt is Option::Some {
+        mirOp = (mirOpt as Option::Some).value;
+        if mirOp is MirIntrinsic::IntCast && size(tys) >= 1 && lwKind(&ls, intAt(tys, 0)) = TyKind::Float {
+            mirOp = MirIntrinsic::FloatCast;
         };
-        if (pointer.eqStr("ctlz") || pointer.eqStr("cttz") || pointer.eqStr("ctpop") || pointer.eqStr("intCast") || pointer.eqStr("intBitCast") || pointer.eqStr("floatCast") || pointer.eqStr("floatToBits") || pointer.eqStr("floatFromBits") || pointer.eqStr("floatToRaw") || pointer.eqStr("floatFromRaw") || pointer.eqStr("floatIsNan") || pointer.eqStr("floatIsInf") || pointer.eqStr("floatIsFinite") || pointer.eqStr("floatNeg") || pointer.eqStr("floatAbs") || pointer.eqStr("floatSqrt"))
-            && size(ops) = 1 && size(tys) >= 1 && get(ops, 0).k = 2 {
+        w = mirIntrinsicWord(mirOp);
+        if mirIntrinsicNeedsLocalArg(mirOp) && size(ops) = 1 && size(tys) >= 1 && get(ops, 0).k = 2 {
             ls = tempLocal(ls, intAt(tys, 0));
             tmp = ls.root;
             ls = emitAssign(ls, tmp, useRv(clone(get(ops, 0))));
             tmpOps = [copyOp(tmp)];
-            pv = pointer.asStr();
-            return setRv(ls, listRv(pv, &tmpOps));
+            return setRv(ls, listRv(w, &tmpOps));
         };
-        pv2 = pointer.asStr();
-        return setRv(ls, listRv(pv2, ops));
+        return setRv(ls, listRv(w, ops));
     };
     return wrongArity(ls, bi);
-};
-fn unaryWord(p: AstPrim) -> Str<'static> ~ {
-    if p is AstPrim::CloneOf { return "clone"; };
-    return "";
-};
-fn binaryWord(p: AstPrim) -> Str<'static> ~ {
-    if p is AstPrim::Plus { return "add"; };
-    if p is AstPrim::Minus { return "sub"; };
-    if p is AstPrim::Times { return "mul"; };
-    if p is AstPrim::Div { return "div"; };
-    if p is AstPrim::Mod { return "mod"; };
-    return "";
 };
 
 // The list operation of a builtin with that many operands, or ""
@@ -1436,11 +1423,6 @@ fn listWord2(p: AstPrim) -> Str<'static> ~ {
     if p is AstPrim::NewArray { return "newArray"; };
     if p is AstPrim::ArgByte { return "argByte"; };
     return "";
-};
-
-// The operations on addresses, permissions, and machine intrinsics that map 1-to-1 to a MIR intrinsic
-fn pointerWord(p: AstPrim) -> String ~ {
-    return astPrimPointerWord(p);
 };
 
 // ---- what a later argument of a call can change ----
@@ -1571,7 +1553,7 @@ fn headMutates(ls: &LowSt, src: &List<AstNode>, f: Int) -> Bool ~ {
     b = builtinOfExpr(src, f);
     if b >= 0 {
         bi = biOf(src, b);
-        return bi.kind = 0 && isMutatingBuiltin(bi.name.asStr());
+        return bi.kind = 0 && isMutatingAstPrim(bi.prim);
     };
     x = exprAt(src, f);
     if !(x is AstExpression::Var) { return true; };

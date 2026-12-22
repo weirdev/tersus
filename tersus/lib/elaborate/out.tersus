@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstExpression, AstExpressions, AstName, AstNames, AstNode, AstProofs, AstStatements, AstTypes, AstValidations };
-import data::codec::codec { ClosureMode, closureModeTag, Size, Region, wordKindWire, paramKindFromName, pushParamKind, pushIntDigits, pushQuotedBytes, quoteName, parseInt, tokenize, typeAt, Lifetime, floatKindWire };
+import data::codec::codec { ClosureMode, FloatKind, FnContract, GenericArg, Interface, Lifetime, ParamKind, Region, Size, Token, Type, boxedClosureKey, closureModeTag, codecSpanEnd, countAt, floatKindWire, fnClausesAt, namesAt, paramKindFromName, parseInt, pushIntDigits, pushParamKind, pushQuotedBytes, quoteName, tokenize, wordKindWire };
 import elaborate::builtins { builtinValueOfStr };
 import elaborate::state { TyKind, St, allRegionsSystem, intText, isInterface, isRegion, isSize, kindOf, normalizeSizeIn, normalizeTyIn, notModelledIn, nth, resolve, tyAt, wordKindOfTy, zonk, isLifetime, floatKindOfTy };
 
@@ -460,15 +460,298 @@ fn emitSize(st: &mut St, t: Int) -> Int writes(st) ~ {
     return st.nid;
 };
 
+fn tyToCodecLifetime(st: &St, t: Int) -> Lifetime ~ {
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::LifetimeStatic { return Lifetime::LStatic; };
+    if x.kind = TyKind::LifetimeParam { return Lifetime::LParam { name: clone(x.name) }; };
+    return Lifetime::LScoped;
+};
+fn tyToCodecRegion(st: &St, t: Int) -> Region ~ {
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::RegionSystem { return Region::RSystem; };
+    if x.kind = TyKind::RegionParam { return Region::RParam { name: clone(x.name) }; };
+    if x.kind = TyKind::RegionLocal { return Region::RLocal { id: x.n, name: clone(x.name) }; };
+    if x.kind = TyKind::RegionKind { return Region::RKind { name: clone(x.name) }; };
+    return Region::RVar { n: x.n };
+};
+fn tyToCodecSize(st: &St, t: Int) -> Option<Size> ~ {
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::SizeConst { return Option::Some { value: Size::SConst { n: x.n } }; };
+    if x.kind = TyKind::SizeParam {
+        cIdx = st.consts.lookupIndex(&x.name);
+        if cIdx >= 0 {
+            ci = st.consts.valueRefAt(cIdx);
+            if (*ci).hasInt && (*ci).intVal >= 0 { return Option::Some { value: Size::SConst { n: (*ci).intVal } }; };
+        };
+        return Option::Some { value: Size::SParam { name: clone(x.name) } };
+    };
+    if x.kind = TyKind::SizeAssoc {
+        trName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
+        selfTxt = if size(&x.args) > 0 { typeTokenText(st, get(&x.args, 0)) } else { String::fromStr(" int") };
+        sToks = tokenize(&selfTxt);
+        if sToks.out is Option::None { return Option::None; };
+        selfTokens = (sToks.out as Option::Some).value;
+        if size(&selfTokens) = 0 || codecSpanEnd(&selfTokens, 0, 0, 64) != size(&selfTokens) { return Option::None; };
+        let targs: List<List<Token>> = [];
+        if size(&x.args) > 1 {
+            for ai in 1..size(&x.args) {
+                a = get(&x.args, ai);
+                if isLifetime(st, a) { return Option::None; };
+                aTxt = String::new();
+                if isSize(st, a) { da = aTxt.pushStrView("size"); db = pushSizeTokenText(&mut aTxt, st, a); }
+                else if isRegion(st, a) { da = aTxt.pushStrView("region"); db = pushRegionTokenText(&mut aTxt, st, a); }
+                else { da = aTxt.pushStrView("type"); db = pushTypeTokenText(&mut aTxt, st, a); };
+                aToks = tokenize(&aTxt);
+                if aToks.out is Option::None { return Option::None; };
+                aTv = (aToks.out as Option::Some).value;
+                if size(&aTv) = 0 || codecSpanEnd(&aTv, 0, 2, 64) != size(&aTv) { return Option::None; };
+                targs.push(aTv);
+            };
+        };
+        return Option::Some { value: Size::SAssoc { selfTokens: selfTokens, traitDef: x.n, traitName: trName, traitArgs: targs, assoc: clone(x.name) } };
+    };
+    return Option::Some { value: Size::SVar { n: x.n } };
+};
+fn tyToCodecGenericArg(st: &St, a: Int) -> Option<GenericArg<Type>> ~ {
+    if isSize(st, a) {
+        szOpt = tyToCodecSize(st, a);
+        if szOpt is Option::None { return Option::None; };
+        return Option::Some { value: GenericArg::SizeArg { sz: (szOpt as Option::Some).value } };
+    };
+    if isRegion(st, a) { return Option::Some { value: GenericArg::RegionArg { rg: tyToCodecRegion(st, a) } }; };
+    if isLifetime(st, a) { return Option::Some { value: GenericArg::LifetimeArg { lt: tyToCodecLifetime(st, a) } }; };
+    if isInterface(st, a) {
+        ifOpt = tyToCodecInterface(st, a);
+        if ifOpt is Option::None { return Option::None; };
+        return Option::Some { value: GenericArg::InterfaceArg { iface: (ifOpt as Option::Some).value } };
+    };
+    tyOpt = tyToCodecType(st, a);
+    if tyOpt is Option::None { return Option::None; };
+    return Option::Some { value: GenericArg::TypeArg { ty: (tyOpt as Option::Some).value } };
+};
+fn tyToCodecInterface(st: &St, t: Int) -> Option<Interface<Type>> ~ {
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::IfaceParam { return Option::Some { value: Interface::IParam { name: clone(x.name) } }; };
+    if x.kind = TyKind::IfaceTrait {
+        na = if x.n > 0 { x.n } else { 0 };
+        if na > size(&x.args) { na = size(&x.args); };
+        let iargs: List<Type> = [];
+        for i in 0..na {
+            aOpt = tyToCodecType(st, get(&x.args, i));
+            if aOpt is Option::None { return Option::None; };
+            iargs.push((aOpt as Option::Some).value);
+        };
+        let eqNames: List<String> = [];
+        let eqTypes: List<Type> = [];
+        for j in 0..size(&x.types) {
+            if na + j < size(&x.args) {
+                eOpt = tyToCodecType(st, get(&x.args, na + j));
+                if eOpt is Option::None { return Option::None; };
+                eqNames.push(clone(get(&x.types, j)));
+                eqTypes.push((eOpt as Option::Some).value);
+            };
+        };
+        return Option::Some { value: Interface::ITrait { name: clone(x.name), args: iargs, eqNames: eqNames, eqTypes: eqTypes } };
+    };
+    return Option::Some { value: Interface::IParam { name: String::new() } };
+};
+fn parseFnContractSuffix(suffix: &String, count: Int) -> Option<FnContract> ~ {
+    if count < 0 { return Option::None; };
+    toks = tokenize(suffix);
+    if toks.out is Option::None { return Option::None; };
+    tv = (toks.out as Option::Some).value;
+    if size(&tv) = 0 { return Option::None; };
+    nc = countAt(&tv, 0);
+    if nc.out is Option::None || (nc.out as Option::Some).value != count { return Option::None; };
+    names = namesAt(&tv, nc.pos, count);
+    if names.out is Option::None { return Option::None; };
+    namesVal = (names.out as Option::Some).value;
+    let seenNames: HashSet<String> = HashSet::withCapacity(size(&namesVal));
+    for ni in 0..size(&namesVal) {
+        nm = &get(namesVal, ni);
+        if size(&(*nm).bytes) > 0 {
+            if HashSet::contains(&seenNames, nm) { return Option::None; };
+            seenNames.insert(clone(*nm));
+        };
+    };
+    requires = fnClausesAt(&tv, names.pos);
+    if requires.out is Option::None { return Option::None; };
+    ensures = fnClausesAt(&tv, requires.pos);
+    if ensures.out is Option::None { return Option::None; };
+    return Option::Some { value: FnContract { names: namesVal, requires: (requires.out as Option::Some).value, ensures: (ensures.out as Option::Some).value } };
+};
+fn tyToCodecType(st: &St, t: Int) -> Option<Type> ~ {
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    k = x.kind;
+    if k = TyKind::Int { return Option::Some { value: Type::TInt }; };
+    if k = TyKind::Byte { return Option::Some { value: Type::TByte }; };
+    if k = TyKind::Bool { return Option::Some { value: Type::TBool }; };
+    if k = TyKind::Word { return Option::Some { value: Type::TWord { kind: wordKindOfTy(&x) } }; };
+    if k = TyKind::Float {
+        fk = floatKindOfTy(&x);
+        return Option::Some { value: Type::TFloat { kind: if fk is Option::Some { (fk as Option::Some).value } else { FloatKind::F64 } } };
+    };
+    if k = TyKind::Named {
+        hideSys = allRegionsSystem(st, &x.args, true);
+        let gargs: List<GenericArg<Type>> = [];
+        for a in &x.args {
+            if !(hideSys && isRegion(st, a)) {
+                gaOpt = tyToCodecGenericArg(st, a);
+                if gaOpt is Option::None { return Option::None; };
+                gargs.push((gaOpt as Option::Some).value);
+            };
+        };
+        return Option::Some { value: Type::TNamed { defId: 0 - 1, base: clone(x.name), args: gargs } };
+    };
+    if k = TyKind::Variant { return Option::Some { value: Type::TVariant { name: clone(x.name) } }; };
+    if k = TyKind::Array {
+        eOpt = tyToCodecType(st, nth(&x.args, 0));
+        if eOpt is Option::None { return Option::None; };
+        szOpt = tyToCodecSize(st, nth(&x.args, 1));
+        if szOpt is Option::None { return Option::None; };
+        return Option::Some { value: Type::TArray { elem: Box::new((eOpt as Option::Some).value), size: (szOpt as Option::Some).value } };
+    };
+    if k = TyKind::Addr {
+        eOpt = tyToCodecType(st, nth(&x.args, 0));
+        if eOpt is Option::None { return Option::None; };
+        return Option::Some { value: Type::TAddr { inner: Box::new((eOpt as Option::Some).value) } };
+    };
+    if k = TyKind::Block {
+        eOpt = tyToCodecType(st, nth(&x.args, 0));
+        if eOpt is Option::None { return Option::None; };
+        rg = if size(&x.args) >= 2 { tyToCodecRegion(st, nth(&x.args, 1)) } else { Region::RSystem };
+        return Option::Some { value: Type::TBlock { inner: Box::new((eOpt as Option::Some).value), region: rg } };
+    };
+    if k = TyKind::Uninit {
+        eOpt = tyToCodecType(st, nth(&x.args, 0));
+        if eOpt is Option::None { return Option::None; };
+        return Option::Some { value: Type::TUninit { inner: Box::new((eOpt as Option::Some).value) } };
+    };
+    if k = TyKind::Ref {
+        eOpt = tyToCodecType(st, nth(&x.args, 0));
+        if eOpt is Option::None { return Option::None; };
+        lt = Lifetime::LScoped;
+        if size(&x.args) >= 2 {
+            ltId = resolve(st, nth(&x.args, 1));
+            lk = kindOf(st, ltId);
+            if lk = TyKind::LifetimeStatic { lt = Lifetime::LStatic; }
+            else if lk = TyKind::LifetimeParam { lt = Lifetime::LParam { name: clone(tyAt(st, ltId).name) }; };
+        };
+        return Option::Some { value: Type::TRef { inner: Box::new((eOpt as Option::Some).value), lt: lt } };
+    };
+    if k = TyKind::MutRef {
+        eOpt = tyToCodecType(st, nth(&x.args, 0));
+        if eOpt is Option::None { return Option::None; };
+        lt = Lifetime::LScoped;
+        if size(&x.args) >= 2 {
+            ltId = resolve(st, nth(&x.args, 1));
+            if kindOf(st, ltId) = TyKind::LifetimeParam { lt = Lifetime::LParam { name: clone(tyAt(st, ltId).name) }; };
+        };
+        return Option::Some { value: Type::TMutRef { inner: Box::new((eOpt as Option::Some).value), lt: lt } };
+    };
+    if k = TyKind::Param {
+        return Option::Some { value: Type::TParam { name: clone(x.name), kind: paramKindFromName(&x.name) } };
+    };
+    if k = TyKind::LifetimeScoped || k = TyKind::LifetimeVar {
+        return Option::Some { value: Type::TParam { name: String::fromStr("'_"), kind: ParamKind::TypeParam } };
+    };
+    if k = TyKind::LifetimeStatic {
+        return Option::Some { value: Type::TParam { name: String::fromStr("'static"), kind: ParamKind::TypeParam } };
+    };
+    if k = TyKind::LifetimeParam {
+        return Option::Some { value: Type::TParam { name: clone(x.name), kind: ParamKind::TypeParam } };
+    };
+    if k = TyKind::Closure {
+        cm = ClosureMode::Ref;
+        if x.n = 1 { cm = ClosureMode::Mut; } else if x.n = 2 { cm = ClosureMode::Once; }
+        else if x.n = closureModeTag(ClosureMode::SendOnce) { cm = ClosureMode::SendOnce; };
+        sigOpt = tyToCodecType(st, nth(&x.args, 0));
+        if sigOpt is Option::None { return Option::None; };
+        sigTy = (sigOpt as Option::Some).value;
+        if !(sigTy is Type::TFn) && !(sigTy is Type::TFnContract) { return Option::None; };
+        cText = typeTokenText(st, r);
+        cToks = tokenize(&cText);
+        if cToks.out is Option::None { return Option::None; };
+        cTv = (cToks.out as Option::Some).value;
+        key = boxedClosureKey(&cTv, 0, size(&cTv));
+        return Option::Some { value: Type::TBoxedClosure { mode: cm, signature: Box::new(sigTy), key: key } };
+    };
+    if k = TyKind::Tuple {
+        let elems: List<Type> = [];
+        for a in &x.args {
+            aOpt = tyToCodecType(st, a);
+            if aOpt is Option::None { return Option::None; };
+            elems.push((aOpt as Option::Some).value);
+        };
+        return Option::Some { value: Type::TTuple { elems: elems } };
+    };
+    if k = TyKind::Forall {
+        bodyOpt = tyToCodecType(st, nth(&x.args, 0));
+        if bodyOpt is Option::None { return Option::None; };
+        return Option::Some { value: Type::TForall { sizes: clone(x.sizes), types: clone(x.types), body: Box::new((bodyOpt as Option::Some).value) } };
+    };
+    if k = TyKind::Fn {
+        nArgs = size(&x.args);
+        if nArgs = 0 { return Option::None; };
+        let pargs: List<Type> = [];
+        for i in 0..(nArgs - 1) {
+            aOpt = tyToCodecType(st, get(&x.args, i));
+            if aOpt is Option::None { return Option::None; };
+            pargs.push((aOpt as Option::Some).value);
+        };
+        retOpt = tyToCodecType(st, get(&x.args, nArgs - 1));
+        if retOpt is Option::None { return Option::None; };
+        retTy = (retOpt as Option::Some).value;
+        if size(&x.name.bytes) > 0 {
+            cOpt = parseFnContractSuffix(&x.name, nArgs - 1);
+            if cOpt is Option::None { return Option::None; };
+            return Option::Some { value: Type::TFnContract { args: pargs, ret: Box::new(retTy), contract: Box::new((cOpt as Option::Some).value) } };
+        };
+        return Option::Some { value: Type::TFn { args: pargs, ret: Box::new(retTy) } };
+    };
+    if k = TyKind::Proj {
+        selfOpt = tyToCodecType(st, nth(&x.args, 0));
+        if selfOpt is Option::None { return Option::None; };
+        trName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
+        nTrait = 0;
+        if size(&x.sizes) > 0 {
+            ntParsed = parseInt(get(&x.sizes, 0));
+            if ntParsed.out is Option::Some { nTrait = (ntParsed.out as Option::Some).value; };
+        };
+        if nTrait < 0 { nTrait = 0; };
+        nAssoc = size(&x.args) - 1 - nTrait;
+        if nAssoc < 0 { nAssoc = 0; };
+        let targs: List<GenericArg<Type>> = [];
+        for i in 0..nTrait {
+            if 1 + i < size(&x.args) {
+                gaOpt = tyToCodecGenericArg(st, get(&x.args, 1 + i));
+                if gaOpt is Option::None { return Option::None; };
+                targs.push((gaOpt as Option::Some).value);
+            };
+        };
+        let aargs: List<GenericArg<Type>> = [];
+        for j in 0..nAssoc {
+            if 1 + nTrait + j < size(&x.args) {
+                gaOpt2 = tyToCodecGenericArg(st, get(&x.args, 1 + nTrait + j));
+                if gaOpt2 is Option::None { return Option::None; };
+                aargs.push((gaOpt2 as Option::Some).value);
+            };
+        };
+        return Option::Some { value: Type::TProj { selfTy: Box::new((selfOpt as Option::Some).value), traitDef: x.n, traitName: trName, traitArgs: targs, assoc: clone(x.name), assocArgs: aargs } };
+    };
+    if k = TyKind::IfaceParam || k = TyKind::IfaceTrait {
+        ifOpt = tyToCodecInterface(st, r);
+        if ifOpt is Option::None { return Option::None; };
+        let iargs: List<GenericArg<Type>> = [GenericArg::InterfaceArg { iface: (ifOpt as Option::Some).value }];
+        return Option::Some { value: Type::TNamed { defId: 0 - 1, base: String::fromStr("$iface"), args: iargs } };
+    };
+    return Option::Some { value: Type::TVar { n: x.n } };
+};
 fn emitTypeInNoProj(st: &mut St, t: Int) -> Int ~ {
-    text = typeTokenText(st, t);
-    tokens = tokenize(&text);
-    if tokens.out is Option::None { d = notModelledIn(st, String::fromStr("a type the data cannot write")); return 0; };
-    tv = (tokens.out as Option::Some).value;
-    if size(&tv) = 0 { d = notModelledIn(st, String::fromStr("a type the data cannot write")); return 0; };
-    parsed = typeAt(&tv, 0);
-    if parsed.out is Option::None { d = notModelledIn(st, String::fromStr("a type the data cannot write")); return 0; };
-    return emitIn(st, AstNode::Type { value: (parsed.out as Option::Some).value });
+    built = tyToCodecType(st, t);
+    if built is Option::None { d = notModelledIn(st, String::fromStr("a type the data cannot write")); return 0; };
+    return emitIn(st, AstNode::Type { value: (built as Option::Some).value });
 };
 // A type as a Type record of the data
 fn emitType(st: &mut St, t: Int) -> Int writes(st) ~ {

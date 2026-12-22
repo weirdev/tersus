@@ -857,13 +857,39 @@ fn unclonedParameter(st: &St, t: Int) -> String ~ {
 };
 fn parametersClone(st: &St, t: Int) -> Bool ~ { return size(unclonedParameter(st, t).bytes) = 0; };
 
+enum TraitLookup { NotFound, Found { name: String }, Ambiguous };
+impl Clone for TraitLookup { };
+fn traitLookupMerge(cur: TraitLookup, next: TraitLookup) -> TraitLookup ~ {
+    if cur is TraitLookup::Ambiguous || next is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
+    if cur is TraitLookup::NotFound { return next; };
+    if next is TraitLookup::NotFound { return cur; };
+    if cur is TraitLookup::Found && next is TraitLookup::Found {
+        cName = (cur as TraitLookup::Found).name;
+        nName = (next as TraitLookup::Found).name;
+        if cName = nName { return TraitLookup::Found { name: cName }; };
+    };
+    return TraitLookup::Ambiguous;
+};
+
+enum OwnerKeyKind { Concrete, Param { name: String }, Proj { inner: String } };
+impl Clone for OwnerKeyKind { };
+fn isProjOwnerKey(key: &String) -> Bool [{ }] [{ }] { return key.startsWith("$proj "); };
+fn isParamOwnerKey(key: &String) -> Bool [{ }] [{ }] { return key.startsWith("$param "); };
+fn isSyntheticOwnerKey(key: &String) -> Bool [{ }] [{ }] { return isParamOwnerKey(key) || isProjOwnerKey(key); };
+fn classifyOwnerKey(key: &String) -> OwnerKeyKind ~ {
+    n = size(&key.bytes);
+    if n > 7 && key.startsWith("$param ") { return OwnerKeyKind::Param { name: key.slice(7, n) }; };
+    if n > 6 && key.startsWith("$proj ") { return OwnerKeyKind::Proj { inner: key.slice(6, n) }; };
+    return OwnerKeyKind::Concrete;
+};
+
 // What a bound of the type parameter p is an impl for while a body is checked against its bounds: a name no program
 // writes, so that no type or function of the program is taken for one of the bound's
 fn parameterOwner(p: &String) -> String ~ { return catStrS("$param ", clone(p)); };
 
 // The type parameter that parameterOwner made the owner for, or ""
 fn ownedParameter(owner: &String) -> Str from owner ~ {
-    if size(&owner.bytes) <= 7 || !owner.startsWith("$param ") { return ""; };
+    if size(&owner.bytes) <= 7 || !isParamOwnerKey(owner) { return ""; };
     return owner.sub(7, size(&owner.bytes));
 };
 fn withTy(st: St, t: Int) -> St ~ {
@@ -1609,24 +1635,25 @@ fn typeOutlivesGo(st: &St, tyId: Int, ltId: Int, seen: &List<String>, depth: Int
             };
             nTr18 = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
             if allArgsOutlive && nTr18 = 0 {
-                tr18 = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
+                tr18Raw = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
+                tr18 = if size(&tr18Raw.bytes) > 0 { TraitLookup::Found { name: tr18Raw } } else { TraitLookup::NotFound };
                 self18 = resolve(st, get(&x.args, 0));
                 sx18 = tyAt(st, self18);
                 ownerKey18 = if sx18.kind = TyKind::Param { clone(sx18.name) } else if sx18.kind = TyKind::Named && sx18.name.eqStr("Self") { String::fromStr("Self") } else { projOwnerKey(st, self18) };
-                if size(&tr18.bytes) = 0 {
+                if tr18 is TraitLookup::NotFound {
                     for ab18s in &st.activeBounds {
                         if ab18s.p = ownerKey18 && traitDeclaresAssoc(st, &ab18s.n, &x.name, 16) {
-                            if size(&tr18.bytes) = 0 { tr18 = clone(ab18s.n); }
-                            else if tr18 != ab18s.n { tr18 = String::fromStr("$ambig"); };
+                            tr18 = traitLookupMerge(tr18, TraitLookup::Found { name: clone(ab18s.n) });
                         };
                     };
                 };
-                if size(&tr18.bytes) > 0 && !tr18.eqStr("$ambig") {
-                    tpIdx18 = st.traitParams.lookupIndex(&tr18);
+                if tr18 is TraitLookup::Found {
+                    tr18Name = (tr18 as TraitLookup::Found).name;
+                    tpIdx18 = st.traitParams.lookupIndex(&tr18Name);
                     if tpIdx18 >= 0 && size(st.traitParams.valueRefAt(tpIdx18)) > 0 {
                         foundTrBound = false;
                         for ab18 in &st.activeBounds {
-                            if ab18.p = ownerKey18 && ab18.n = tr18 {
+                            if ab18.p = ownerKey18 && ab18.n = tr18Name {
                                 foundTrBound = true;
                                 for ta18 in &ab18.ts {
                                     if isLifetime(st, ta18) {
@@ -2673,24 +2700,22 @@ fn traitDeclaresConst(st: &St, trName: &String, cname: &String, depth: Int) -> B
     };
     return false;
 };
-fn findConstTraitInSuper(st: &St, trName: &String, cname: &String, depth: Int) -> String ~ {
-    if depth <= 0 { return String::new(); };
+fn findConstTraitInSuper(st: &St, trName: &String, cname: &String, depth: Int) -> TraitLookup ~ {
+    if depth <= 0 { return TraitLookup::NotFound; };
     tcIdx = st.traitAssocConsts.lookupIndex(trName);
     if tcIdx >= 0 {
         tcRef = st.traitAssocConsts.valueRefAt(tcIdx);
-        for ti in 0..size(tcRef) { if ti < size(tcRef) && get(*tcRef, ti).name = *cname { return clone(trName); }; };
+        for ti in 0..size(tcRef) { if ti < size(tcRef) && get(*tcRef, ti).name = *cname { return TraitLookup::Found { name: clone(trName) }; }; };
     };
-    found = String::new();
+    found = TraitLookup::NotFound;
     tsIdx = st.traitSupers.lookupIndex(trName);
     if tsIdx >= 0 {
         tsRef = st.traitSupers.valueRefAt(tsIdx);
         for si in 0..size(tsRef) {
             if si < size(tsRef) {
                 sub = findConstTraitInSuper(st, &get(*tsRef, si).name, cname, depth - 1);
-                if size(sub.bytes) > 0 {
-                    if size(found.bytes) = 0 { found = sub; }
-                    else if found != sub { return String::fromStr("$ambig"); };
-                };
+                found = traitLookupMerge(found, sub);
+                if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
             };
         };
     };
@@ -2702,13 +2727,13 @@ fn isCurrentBlanketSelfParam(st: &St, t: Int) -> Bool ~ {
     if r < 0 || r >= size(&st.tys) { return false; };
     return (*(&get(st.tys, r))).kind = TyKind::Param && (*(&get(st.tys, r))).name = st.currentImplSelfParam;
 };
-fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ {
+fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> TraitLookup ~ {
     sr = resolve(st, selfTy);
     sx = tyAt(st, sr);
     if st.inTrait && ((sx.kind = TyKind::Param && sx.name.eqStr("Self")) || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))) {
         if size(st.currentTrait.bytes) > 0 {
             found = findConstTraitInSuper(st, &st.currentTrait, cname, 16);
-            if size(found.bytes) > 0 { return found; };
+            if !(found is TraitLookup::NotFound) { return found; };
         };
     };
     if size(st.currentImplTrait.bytes) > 0 {
@@ -2717,44 +2742,42 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ 
             || isCurrentBlanketSelfParam(st, sr);
         if isCurSelfC {
             baseCur = baseNameOf(&st.currentImplTrait).toString();
-            if traitDeclaresConst(st, &baseCur, cname, 1) { return clone(st.currentImplTrait); };
+            if traitDeclaresConst(st, &baseCur, cname, 1) { return TraitLookup::Found { name: clone(st.currentImplTrait) }; };
             found = findConstTraitInSuper(st, &baseCur, cname, 16);
-            if size(found.bytes) > 0 { return found; };
+            if !(found is TraitLookup::NotFound) { return found; };
         };
     };
     if sx.kind = TyKind::Param || sx.kind = TyKind::Proj {
         okKey = projOwnerKey(st, sr);
-        found = String::new();
+        found = TraitLookup::NotFound;
         for b in &st.activeBounds {
             if b.p = okKey {
                 sub = findConstTraitInSuper(st, &b.n, cname, 16);
-                if size(sub.bytes) > 0 {
-                    if size(found.bytes) = 0 { found = sub; }
-                    else if found != sub { return String::fromStr("$ambig"); };
-                };
+                found = traitLookupMerge(found, sub);
+                if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
             };
         };
-        if size(found.bytes) > 0 { return found; };
+        if !(found is TraitLookup::NotFound) { return found; };
     };
     h2 = headOwnerOfTy(st, sr);
     if size(h2.bytes) > 0 {
-        found = String::new();
+        found = TraitLookup::NotFound;
         for ei in 0..st.implAssocConsts.size() {
             if ei < st.implAssocConsts.size() {
                 e = st.implAssocConsts.entryRef(ei);
                 if (*e).key.1 = h2 {
                     for ici in 0..size(&(*e).value) {
                         if ici < size(&(*e).value) && get((*e).value, ici).name = *cname {
-                            if size(found.bytes) = 0 { found = clone((*e).key.0); }
-                            else if found != (*e).key.0 { return String::fromStr("$ambig"); };
+                            found = traitLookupMerge(found, TraitLookup::Found { name: clone((*e).key.0) });
+                            if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
                         };
                     };
                 };
             };
         };
-        if size(found.bytes) > 0 { return found; };
+        if !(found is TraitLookup::NotFound) { return found; };
     };
-    return String::new();
+    return TraitLookup::NotFound;
 };
 fn matchImplAssocArgs(st: &St, iaArgs: &List<Int>, xArgs: &List<Int>, nSTrait: Int, m: PatMatchOut, sysReg: Int, scopedLt: Int) -> PatMatchOut ~ {
     if size(*iaArgs) != nSTrait { return PatMatchOut { ok: false, names: m.names, vals: m.vals }; };
@@ -3006,7 +3029,7 @@ fn implBoundsMetInState(st: &mut St, iaSpec: &String, iaOwner: &String, bindName
     for bi in 0..size(&bounds) {
         if bi < size(&bounds) {
             b = &get(bounds, bi);
-            if !(*b).p.startsWith("$proj ") {
+            if !isProjOwnerKey(&(*b).p) {
                 at = indexIn(bindNames, &(*b).p);
                 if at < 0 || at >= size(bindVals) { return false; };
                 subj = get(*bindVals, at);
@@ -3020,7 +3043,7 @@ fn implBoundsMetInState(st: &mut St, iaSpec: &String, iaOwner: &String, bindName
     for bi in 0..size(&bounds) {
         if bi < size(&bounds) {
             b = &get(bounds, bi);
-            if (*b).p.startsWith("$proj ") {
+            if isProjOwnerKey(&(*b).p) {
                 pty = findProjTyByKeyInState(st, &(*b).p);
                 if pty < 0 { return false; };
                 subP = substAssocTyIn(st, pty, bindNames, bindVals);
@@ -3115,12 +3138,12 @@ fn normalizeSizeIn(st: &mut St, s: Int) -> Int writes(st) ~ {
     cname = clone(x.name);
     if size(trName.bytes) = 0 {
         resTr = resolveShorthandConstTrait(st, selfN, &cname);
-        if resTr.eqStr("$ambig") {
+        if resTr is TraitLookup::Ambiguous {
             errM = catStrings(catStrS("ambiguous associated constant ", render(st, selfN)), catStrS("::", clone(cname)));
             dE = typeErrorIn(st, errM);
             return st.ty;
         };
-        if size(resTr.bytes) > 0 { trName = resTr; };
+        if resTr is TraitLookup::Found { trName = (resTr as TraitLookup::Found).name; };
     };
     for cei in 0..size(&st.constEqs) {
         if cei < size(&st.constEqs) {
@@ -3189,24 +3212,22 @@ fn traitDeclaresAssoc(st: &St, trName: &String, assoc: &String, depth: Int) -> B
     };
     return false;
 };
-fn findAssocTraitInSuper(st: &St, trName: &String, assoc: &String, depth: Int) -> String ~ {
-    if depth <= 0 { return String::new(); };
+fn findAssocTraitInSuper(st: &St, trName: &String, assoc: &String, depth: Int) -> TraitLookup ~ {
+    if depth <= 0 { return TraitLookup::NotFound; };
     taIdx = st.traitAssocTypes.lookupIndex(trName);
     if taIdx >= 0 {
         taRef = st.traitAssocTypes.valueRefAt(taIdx);
-        for ti in 0..size(taRef) { if ti < size(taRef) && get(*taRef, ti).name = *assoc { return clone(trName); }; };
+        for ti in 0..size(taRef) { if ti < size(taRef) && get(*taRef, ti).name = *assoc { return TraitLookup::Found { name: clone(trName) }; }; };
     };
-    found = String::new();
+    found = TraitLookup::NotFound;
     tsIdx = st.traitSupers.lookupIndex(trName);
     if tsIdx >= 0 {
         tsRef = st.traitSupers.valueRefAt(tsIdx);
         for si in 0..size(tsRef) {
             if si < size(tsRef) {
                 sub = findAssocTraitInSuper(st, &get(*tsRef, si).name, assoc, depth - 1);
-                if size(sub.bytes) > 0 {
-                    if size(found.bytes) = 0 { found = sub; }
-                    else if found != sub { return String::fromStr("$ambig"); };
-                };
+                found = traitLookupMerge(found, sub);
+                if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
             };
         };
     };
@@ -3214,10 +3235,8 @@ fn findAssocTraitInSuper(st: &St, trName: &String, assoc: &String, depth: Int) -
     if wh >= 0 {
         for wsup in stateWhereSelfSupers(&st.nodes, wh) {
             sub = findAssocTraitInSuper(st, &wsup, assoc, depth - 1);
-            if size(sub.bytes) > 0 {
-                if size(found.bytes) = 0 { found = sub; }
-                else if found != sub { return String::fromStr("$ambig"); };
-            };
+            found = traitLookupMerge(found, sub);
+            if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
         };
     };
     return found;
@@ -3373,13 +3392,13 @@ fn headOwnerOfTy(st: &St, t: Int) -> String ~ {
     if (*x).kind = TyKind::Tuple { return catStrS("$tuple$", intText(size(&(*x).args))); };
     return String::new();
 };
-fn resolveShorthandProjTrait(st: &mut St, selfTy: Int, assoc: &String, stack: &List<String>, fuel: Int) -> String writes(st) ~ {
+fn resolveShorthandProjTrait(st: &mut St, selfTy: Int, assoc: &String, stack: &List<String>, fuel: Int) -> TraitLookup writes(st) ~ {
     sr = resolve(st, selfTy);
     sx = tyAt(st, sr);
     if st.inTrait && ((sx.kind = TyKind::Param && sx.name.eqStr("Self")) || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))) {
         if size(st.currentTrait.bytes) > 0 {
             found = findAssocTraitInSuper(st, &st.currentTrait, assoc, 16);
-            if size(found.bytes) > 0 { return found; };
+            if !(found is TraitLookup::NotFound) { return found; };
         };
     };
     if size(st.currentImplTrait.bytes) > 0 {
@@ -3388,58 +3407,54 @@ fn resolveShorthandProjTrait(st: &mut St, selfTy: Int, assoc: &String, stack: &L
             || isCurrentBlanketSelfParam(st, sr);
         if isCurSelfP {
             baseCur = baseNameOf(&st.currentImplTrait).toString();
-            if traitDeclaresAssoc(st, &baseCur, assoc, 1) { return clone(st.currentImplTrait); };
+            if traitDeclaresAssoc(st, &baseCur, assoc, 1) { return TraitLookup::Found { name: clone(st.currentImplTrait) }; };
             found = findAssocTraitInSuper(st, &baseCur, assoc, 16);
-            if size(found.bytes) > 0 { return found; };
+            if !(found is TraitLookup::NotFound) { return found; };
         };
     };
     if sx.kind = TyKind::Param || sx.kind = TyKind::Proj || (sx.kind = TyKind::Named && sx.name.eqStr("Self")) {
         okKey = if sx.kind = TyKind::Named { String::fromStr("Self") } else { projOwnerKey(st, sr) };
-        found = String::new();
+        found = TraitLookup::NotFound;
         for b in &st.activeBounds {
             if b.p = okKey {
                 sub = findAssocTraitInSuper(st, &b.n, assoc, 16);
-                if size(sub.bytes) > 0 {
-                    if size(found.bytes) = 0 { found = sub; }
-                    else if found != sub { return String::fromStr("$ambig"); };
-                };
+                found = traitLookupMerge(found, sub);
+                if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
             };
         };
-        if size(found.bytes) = 0 && sx.kind = TyKind::Param && isPackTypeName(&sx.name) {
+        if found is TraitLookup::NotFound && sx.kind = TyKind::Param && isPackTypeName(&sx.name) {
             for pb in &st.packBounds {
                 if pb.p = okKey {
                     sub = findAssocTraitInSuper(st, &pb.n, assoc, 16);
-                    if size(sub.bytes) > 0 {
-                        if size(found.bytes) = 0 { found = sub; }
-                        else if found != sub { return String::fromStr("$ambig"); };
-                    };
+                    found = traitLookupMerge(found, sub);
+                    if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
                 };
             };
         };
-        if size(found.bytes) > 0 { return found; };
+        if !(found is TraitLookup::NotFound) { return found; };
     };
     // Concrete type outside impl: check if a single impl of any trait for headOwnerOfTy defines `assoc`
     h2 = headOwnerOfTy(st, sr);
     if size(h2.bytes) > 0 {
-        found = String::new();
+        found = TraitLookup::NotFound;
         for ei in 0..st.implAssocTypes.size() {
             if ei < st.implAssocTypes.size() {
                 e = st.implAssocTypes.entryRef(ei);
                 if (*e).key.1 = h2 {
                     for iai in 0..size(&(*e).value) {
                         if iai < size(&(*e).value) && get((*e).value, iai).name = *assoc {
-                            if size(found.bytes) = 0 { found = clone((*e).key.0); }
-                            else if found != (*e).key.0 { return String::fromStr("$ambig"); };
+                            found = traitLookupMerge(found, TraitLookup::Found { name: clone((*e).key.0) });
+                            if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
                         };
                     };
                 };
             };
         };
-        if size(found.bytes) > 0 { return found; };
+        if !(found is TraitLookup::NotFound) { return found; };
         foundB = resolveShorthandBlanketAssoc(st, sr, assoc, stack, fuel);
-        if size(foundB.bytes) > 0 { return foundB; };
+        if !(foundB is TraitLookup::NotFound) { return foundB; };
     };
-    return String::new();
+    return TraitLookup::NotFound;
 };
 
 fn assocListHasName(ias: &List<ImplAssocType>, assoc: &String) -> Bool ~ {
@@ -3448,8 +3463,8 @@ fn assocListHasName(ias: &List<ImplAssocType>, assoc: &String) -> Bool ~ {
     };
     return false;
 };
-fn resolveShorthandBlanketAssoc(st: &mut St, selfTy: Int, assoc: &String, stack: &List<String>, fuel: Int) -> String writes(st) ~ {
-    found = String::new();
+fn resolveShorthandBlanketAssoc(st: &mut St, selfTy: Int, assoc: &String, stack: &List<String>, fuel: Int) -> TraitLookup writes(st) ~ {
+    found = TraitLookup::NotFound;
     nEntries = st.implAssocTypes.size();
     sysReg = 0 - 1;
     scopedLt = 0 - 1;
@@ -3472,8 +3487,8 @@ fn resolveShorthandBlanketAssoc(st: &mut St, selfTy: Int, assoc: &String, stack:
                     };
                 };
                 if sat {
-                    if size(found.bytes) = 0 { found = ekey.0; }
-                    else if found != ekey.0 { return String::fromStr("$ambig"); };
+                    found = traitLookupMerge(found, TraitLookup::Found { name: ekey.0 });
+                    if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
                 };
             };
         };
@@ -3720,12 +3735,12 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
     trName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
     if size(trName.bytes) = 0 && !tyContainsVar(st, selfN) {
         resolvedTr = resolveShorthandProjTrait(st, selfN, &assocName, stack, fuel - 1);
-        if resolvedTr.eqStr("$ambig") {
+        if resolvedTr is TraitLookup::Ambiguous {
             errM = catStrings(catSStr(catStrS("ambiguous associated type ", render(st, selfN)), "::"), catSStr(clone(assocName), ": disambiguate with <Type as Trait>::Assoc"));
             dE = typeErrorIn(st, errM);
             return st.ty;
         };
-        if size(resolvedTr.bytes) > 0 { trName = resolvedTr; };
+        if resolvedTr is TraitLookup::Found { trName = (resolvedTr as TraitLookup::Found).name; };
     };
     nTrait = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
     projArgs = clone(newArgs);
@@ -4140,21 +4155,6 @@ fn wordTyOfName(st: St, name: &String) -> St ~ {
         return wordTy(st, k);
     };
     return typeError(st, catStrS("unknown fixed-width integer type: ", clone(name)));
-};
-fn isPureIntrinsicKey(key: &String) -> Bool ~ {
-    if key.eqStr("BitAnd") || key.eqStr("BitOr") || key.eqStr("BitXor") || key.eqStr("BitNot") || key.eqStr("Shl") || key.eqStr("Lshr") || key.eqStr("Shr")
-        || key.eqStr("WrapAdd") || key.eqStr("WrapSub") || key.eqStr("WrapMul") || key.eqStr("WrapNeg")
-        || key.eqStr("SatAdd") || key.eqStr("SatSub") || key.eqStr("SatMul")
-        || key.eqStr("Ctlz") || key.eqStr("Cttz") || key.eqStr("Ctpop") || key.eqStr("Bswap") || key.eqStr("Rotl") || key.eqStr("Rotr")
-        || key.eqStr("FloatNeg") || key.eqStr("FloatToBits") || key.eqStr("FloatFromBits32") || key.eqStr("FloatFromBits64")
-        || key.eqStr("FloatToRaw") || key.eqStr("FloatFromRaw") || key.eqStr("FloatIsNan") || key.eqStr("FloatIsInf")
-        || key.eqStr("FloatIsFinite") || key.eqStr("FloatAbs") || key.eqStr("FloatSqrt") { return true; };
-    n = size(key.bytes);
-    if n > 4 && key.startsWith("Cast") { return true; };
-    if n > 7 && key.startsWith("BitCast") { return true; };
-    if n > 7 && key.endsWith(" ToWord") { return true; };
-    if n > 9 && key.endsWith(" FromWord") { return true; };
-    return false;
 };
 fn renderSize(st: &St, t: Int) -> String ~ {
     return sizeText(st, t, true);
