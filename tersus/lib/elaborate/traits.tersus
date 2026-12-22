@@ -1,6 +1,6 @@
 import elaborate::checklocals { localScopes };
 import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstExpression, AstField, AstFields, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProof, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstWherePred, AstWherePreds };
-import data::codec::codec { catStrS, catSStr, GenericArg, Lifetime, Size, Type, catStrings, pushIntDigits, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName, isInterfaceParamName, interfaceParamBase };
+import data::codec::codec { catStrS, catSStr, GenericArg, Lifetime, Size, Type, catStrings, pushIntDigits, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName, isInterfaceParamName, interfaceParamBase, isImplicitRegionParamStr, stripImplicitRegionArgsCow };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord, wireOwnershipRole };
 import data::transfer::transfer { TransferVerdict, transferMarkerNeed };
 import elaborate::transfer { evaluateTransfer };
@@ -250,33 +250,6 @@ fn implFunctionPart(name: &String) -> Str from name ~ {
     if at < 0 || at + 3 > n { return ""; };
     return name.sub(at + 3, n);
 };
-fn stripImplicitRegionSuffixCow<'a>(s: Str<'a>) -> CowStr<'a> from s ~ {
-    if !s.contains(", ctx>") && !s.contains(", $r>") && !s.contains("<ctx>") && !s.contains("<$r>") {
-        return CowStr::Borrowed { value: s.sub(0, s.bytes.len) };
-    };
-    out = s.toString();
-    for pat in [", ctx>", ", $r>", "<ctx>", "<$r>"] {
-        rep = if pat.startsWith(",") { ">" } else { "" };
-        at = out.findStr(pat, 0);
-        while at >= 0 [{ }] ~ {
-            n = size(&out.bytes);
-            if at + pat.bytes.len <= n {
-                next = String::new();
-                v = out.asStr();
-                s0 = v.sub(0, at);
-                s1 = v.sub(at + pat.bytes.len, n);
-                d0 = next.pushStrView(s0);
-                d1 = next.pushStrView(rep);
-                d2 = next.pushStrView(s1);
-                out = next;
-                at = out.findStr(pat, 0);
-            } else {
-                at = 0 - 1;
-            };
-        };
-    };
-    return CowStr::Owned { value: out };
-};
 fn traitSpecOf(st: &St, tname: &String, traitArgs: &List<Int>) -> String ~ {
     if size(tname.bytes) = 0 || size(traitArgs) = 0 || fnTraitKindOf(st, tname) is Option::Some { return clone(tname); };
     out = String::new();
@@ -292,7 +265,7 @@ fn traitSpecOf(st: &St, tname: &String, traitArgs: &List<Int>) -> String ~ {
         } else {
             tn = typeNameText(st, a, false);
             tnv = tn.asStr();
-            cow = stripImplicitRegionSuffixCow(tnv);
+            cow = stripImplicitRegionArgsCow(tnv);
             cv = cow.asStr();
             d3 = out.pushStrView(cv);
         };
@@ -633,8 +606,10 @@ fn rawSame(st: &St, a: Int, b: Int) -> Bool ~ {
     x = (xr as Option::Some).value;
     y = (yr as Option::Some).value;
     if isRegion(st, a) && isRegion(st, b) {
-        if (*x).kind = TyKind::RegionParam && (*y).kind = TyKind::RegionParam && ((*x).name.eqStr("ctx") || (*x).name.eqStr("$r")) && ((*y).name.eqStr("ctx") || (*y).name.eqStr("$r")) { return true; };
-        if ((*x).kind = TyKind::RegionSystem && (*y).kind = TyKind::RegionParam && ((*y).name.eqStr("ctx") || (*y).name.eqStr("$r"))) || ((*y).kind = TyKind::RegionSystem && (*x).kind = TyKind::RegionParam && ((*x).name.eqStr("ctx") || (*x).name.eqStr("$r"))) { return true; };
+        xnv = (*x).name.asStr();
+        ynv = (*y).name.asStr();
+        if (*x).kind = TyKind::RegionParam && (*y).kind = TyKind::RegionParam && isImplicitRegionParamStr(xnv) && isImplicitRegionParamStr(ynv) { return true; };
+        if ((*x).kind = TyKind::RegionSystem && (*y).kind = TyKind::RegionParam && isImplicitRegionParamStr(ynv)) || ((*y).kind = TyKind::RegionSystem && (*x).kind = TyKind::RegionParam && isImplicitRegionParamStr(xnv)) { return true; };
     };
     if (*x).kind != (*y).kind || (*x).name != (*y).name || (*x).n != (*y).n || (*x).flag != (*y).flag { return false; };
     if (*x).sizes != (*y).sizes || (*x).types != (*y).types { return false; };
@@ -4990,7 +4965,8 @@ fn isImplicitRegionParam(st: &St, r: Int) -> Bool ~ {
     rr = resolve(st, r);
     if rr < 0 || rr >= size(&st.tys) { return false; };
     tr = &get(st.tys, rr);
-    return (*tr).kind = TyKind::RegionParam && ((*tr).name.eqStr("$r") || (*tr).name.eqStr("ctx"));
+    rnv = (*tr).name.asStr();
+    return (*tr).kind = TyKind::RegionParam && isImplicitRegionParamStr(rnv);
 };
 fn isSysOrImplicitRegion(st: &St, r: Int) -> Bool ~ {
     rr = resolve(st, r);
@@ -9148,7 +9124,7 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
     if hasImplReg {
         st = withCurrentRegion(st, outerImplReg);
     };
-    isBlanket = typeName.eqStr("$blanket") || kindOf(&st, selfInput) = TyKind::Param;
+    isBlanket = kindOf(&st, selfInput) = TyKind::Param;
     if isBlanket {
         if size(tname.bytes) = 0 {
             return typeError(st, String::fromStr("cannot write an inherent blanket impl"));
@@ -9208,7 +9184,7 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
     nextEqId = if size(&projEqs) > 0 { st.eqScopeId + 1 } else { st.eqScopeId };
     curIT = if size(&tSpec.bytes) > 0 { clone(tSpec) } else { clone(tname) };
     curIO = clone(typeName);
-    curISP = if typeName.eqStr("$blanket") { clone(sName) } else { String::new() };
+    curISP = if isBlanket { clone(sName) } else { String::new() };
     curAB = clone(bounds);
     st.currentImplTrait = curIT; st.currentImplOwner = curIO; st.currentImplSelfParam = curISP; st.projEqs = projEqs; st.activeBounds = curAB; st.eqScopeId = nextEqId;
     isBuiltinTarget = typeName.eqStr("Int") || typeName.eqStr("Byte") || typeName.eqStr("Bool") || isWordTypeName(&typeName) || isFloatTypeName(&typeName) || typeName.eqStr("Array") || isTupleOwnerKey(&typeName) || protocolIs(&st, "List", &typeName) || protocolIs(&st, "Box", &typeName);
@@ -9525,7 +9501,8 @@ fn checkImplOverlap(st: St, tname: &String, traitSpec: &String, typeName: &Strin
     st = selfOf(st, typeName, selfInput);
     newSelfNorm = st.ty;
     nArgs = size(traitArgs);
-    cands = if (*typeName).eqStr("$blanket") {
+    isBlanketSelf = kindOf(&st, newSelfNorm) = TyKind::Param;
+    cands = if isBlanketSelf {
         collectBlanketOverlapCands(&st, tname, traitSpec, nArgs)
     } else {
         collectConcreteOverlapCands(&st, tname, traitSpec, typeName, nArgs)
@@ -10792,8 +10769,9 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
     ownerDisp = displayImplOwner(typeName);
     here = catStrings(catSStr(catStrS("impl ", clone(traitSpec)), " for "), clone(ownerDisp));
     if size(traitParams) != size(traitArgs) { return wrongTraitArity(st, tname, &traitParams, &ownerDisp, size(traitArgs)); };
+    isBlanketImpl = kindOf(&st, selfInput) = TyKind::Param || kindOf(&st, selfType) = TyKind::Param;
     if st.impls.contains(StrPair { a: traitSpec.asStr(), b: typeName.asStr() }) {
-        if (*typeName).eqStr("$blanket") {
+        if isBlanketImpl {
             return typeError(st, catStrings(catSStr(catStrS("conflicting implementations of trait ", clone(tname)), " for blanket type parameter: "), catSStr(clone(traitSpec), " is already implemented")));
         };
         return typeError(st, catStrings(catSStr(clone(ownerDisp), " already implements "), clone(traitSpec)));
@@ -10819,7 +10797,7 @@ fn registerBoundedImpl(st: St, tname: &String, traitSpec: &String, traitArgs: &L
         st = emitBoundedExactEqChecker(st, typeName, selfName, selfType, bounds, projEqs, boundsNode, 0 - 1, &eqBody);
         return st;
     };
-    if size(required) = 0 && !(*typeName).eqStr("$blanket") { return typeError(st, catSStr(catStrings(catSStr(here, " has bounds, and "), clone(tname)), " has no functions: the bounds of a marker impl are not supported")); };
+    if size(required) = 0 && !isBlanketImpl { return typeError(st, catSStr(catStrings(catSStr(here, " has bounds, and "), clone(tname)), " has no functions: the bounds of a marker impl are not supported")); };
     if protocolIs(&st, "Drop", tname) { return typeError(st, catSStr(here, " has bounds: a Drop impl cannot have bounds on its type parameters")); };
     key = pairKey(traitSpec, typeName);
     st.impls.insert(clone(key)); st.implArgs.insert(clone(key), ImplArgs { ty: selfInput, args: clone(traitArgs), tyNode: tyNode, argsNode: argsNode }); st.implBounds.insert(clone(key), clone(bounds)); st.implBoundsNodes.insert(clone(key), boundsNode);

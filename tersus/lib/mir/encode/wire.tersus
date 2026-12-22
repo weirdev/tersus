@@ -7,7 +7,7 @@ import data::codec::codec { Token, FloatKind, floatKindFromWire, floatKindBits, 
 import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstExpressions, AstName, AstNames, AstNode, AstProof, AstProofs, AstStatement, AstStatements, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { LocalKind, FnKind, FnMeta, defaultFnMeta, localKindFromTokens, mirModelAttr };
-import data::defs::defs { DefKind, LangItem, defBaseDef, defBaseModelAttr, defBaseName, defByLangItem, defKindIsFn, defKindIsType, defLangImplFnForOwner, defNameByLangItem };
+import data::defs::defs { DefEntry, DefKind, LangItem, defBaseDef, defBaseModelAttr, defBaseName, defByLangItem, defKindIsFn, defKindIsType, defLangImplFnForOwner, defNameByLangItem };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, ExecutionBlock, ExecutionEnd, ExecutionStep,
     LocalBindingPair, LoopTest, LoopVariantMode, LoopVariantTest, TemplateNode, TemplateNodeKind,
@@ -575,6 +575,7 @@ struct StorageInfo {
     pub boxTypeNames: HashSet<String>,
     pub sliceFromSeqFns: HashSet<String>,
     pub sliceGetFns: HashSet<String>,
+    pub sliceCloneFnSet: HashSet<String>,
     pub seqNames: List<String>,
     pub boxNames: List<String>,
     pub sliceNames: List<String>,
@@ -596,6 +597,7 @@ fn noStorage() -> StorageInfo ~ {
         boxTypeNames: HashSet::new(),
         sliceFromSeqFns: HashSet::new(),
         sliceGetFns: HashSet::new(),
+        sliceCloneFnSet: HashSet::new(),
         seqNames: [],
         boxNames: [],
         sliceNames: [],
@@ -659,6 +661,32 @@ fn isSliceFromSeqFn(storage: &StorageInfo, name: &String) -> Bool ~ {
 };
 fn isSliceGetFn(storage: &StorageInfo, name: &String) -> Bool ~ {
     return isIndexedModelFn(&storage.sliceGetFns, name);
+};
+fn isSliceCloneFn(storage: &StorageInfo, name: &String) -> Bool ~ {
+    if storage.sliceCloneFnSet.size() = 0 { return false; };
+    if HashSet::contains(&storage.sliceCloneFnSet, name) { return true; };
+    n = size(&name.bytes);
+    br = name.find(toByte(91), 0);
+    if br > 0 && br < n {
+        pv = name.sub(0, br);
+        if hashSetContainsStr(&storage.sliceCloneFnSet, pv) { return true; };
+    };
+    col = 0;
+    i = 0;
+    while i + 1 < n [{ affirm i >= 0; affirm i <= n; affirm col >= 0; affirm col <= n; affirm n = size(name.bytes); }] shrinks n - i {
+        if get(&name.bytes, i) = toByte(58) && get(&name.bytes, i + 1) = toByte(58) {
+            col = i + 2;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        };
+    };
+    lt = name.find(toByte(60), col);
+    if lt > 0 && lt < n {
+        pv2 = name.sub(0, lt);
+        if hashSetContainsStr(&storage.sliceCloneFnSet, pv2) { return true; };
+    };
+    return false;
 };
 
 struct BuildState {
@@ -1492,11 +1520,28 @@ fn parseFnInfo(f: &FullFunction) -> FnInfo ~ {
 fn storageOf(program: &FullProgram) -> StorageInfo ~ {
     return protocolStorageOf(program);
 };
+fn isCloneMethodDef(defs: &List<DefEntry>, fnDefId: Int, cloneTraitId: Int) -> Bool ~ {
+    if cloneTraitId < 0 || fnDefId < 0 || fnDefId >= size(defs) { return false; };
+    cur = &get(*defs, fnDefId);
+    isClone = (*cur).traitDef = cloneTraitId;
+    tgt = (*cur).targetDef;
+    if !isClone || tgt < 0 {
+        bd = defBaseDef(defs, fnDefId);
+        if bd >= 0 && bd < size(defs) {
+            b = &get(*defs, bd);
+            if !isClone { isClone = (*b).traitDef = cloneTraitId; };
+            if tgt < 0 { tgt = (*b).targetDef; };
+        };
+    };
+    if !isClone || tgt < 0 || tgt >= size(defs) { return false; };
+    return get(defs, tgt).displayName.eqStr("clone");
+};
 fn protocolStorageOf(program: &FullProgram) -> StorageInfo ~ {
     l = defNameByLangItem(&program.defs, LangItem::ListLiteral);
     b = defNameByLangItem(&program.defs, LangItem::Box);
     rc = defNameByLangItem(&program.defs, LangItem::RawCell);
     cp = defNameByLangItem(&program.defs, LangItem::CellPerm);
+    cloneTraitId = defByLangItem(&program.defs, LangItem::Clone);
     let bds: List<String> = [];
     let bdsSet: HashSet<String> = HashSet::new();
     let boxTypeNames: HashSet<String> = HashSet::new();
@@ -1504,6 +1549,7 @@ fn protocolStorageOf(program: &FullProgram) -> StorageInfo ~ {
     let boxDerefBaseDefs: HashSet<Int> = HashSet::new();
     let sliceFromSeqFns: HashSet<String> = HashSet::new();
     let sliceGetFns: HashSet<String> = HashSet::new();
+    let sliceCloneSet: HashSet<String> = HashSet::new();
     let seqs: List<String> = [];
     let boxes: List<String> = [];
     let slices: List<String> = [];
@@ -1553,6 +1599,20 @@ fn protocolStorageOf(program: &FullProgram) -> StorageInfo ~ {
             gbn = ownerBaseName(&(*de).canonicalName);
             if size(&gbn.bytes) > 0 { sliceGetFns.insert(gbn); };
         };
+        if cloneTraitId >= 0 {
+            if (*de).kind = DefKind::TraitImpl && isCloneMethodDef(&program.defs, di, cloneTraitId) && defBaseModelAttr(&program.defs, (*de).owner).eqStr("slice") {
+                sliceCloneSet.insert(clone((*de).canonicalName));
+            } else if (*de).kind = DefKind::TraitCheck {
+                tgt = (*de).targetDef;
+                if tgt < 0 {
+                    bd = defBaseDef(&program.defs, di);
+                    if bd >= 0 && bd < size(&program.defs) { tgt = get(&program.defs, bd).targetDef; };
+                };
+                if tgt >= 0 && tgt < size(&program.defs) && isCloneMethodDef(&program.defs, tgt, cloneTraitId) && defBaseModelAttr(&program.defs, get(&program.defs, tgt).owner).eqStr("slice") {
+                    sliceCloneSet.insert(clone((*de).canonicalName));
+                };
+            };
+        };
     };
     if size(&bds) > 0 {
         for di in 0..size(&program.defs) {
@@ -1589,6 +1649,7 @@ fn protocolStorageOf(program: &FullProgram) -> StorageInfo ~ {
         boxTypeNames: boxTypeNames,
         sliceFromSeqFns: sliceFromSeqFns,
         sliceGetFns: sliceGetFns,
+        sliceCloneFnSet: sliceCloneSet,
         seqNames: seqs,
         boxNames: boxes,
         sliceNames: slices,

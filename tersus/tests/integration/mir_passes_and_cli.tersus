@@ -19,7 +19,7 @@ import data::ast::ast {
     AstArgs, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstProof, AstProofs,
     AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields
 };
-import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, typeNamedKey };
+import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, typeNamedKey, stripImplicitRegionArgs, stripImplicitRegionArgsStringCow };
 import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
 import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, langItemTag, langTypeOf, modelTypeOf, wireRoles };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic, mirIntrinsicFromWord, mirIntrinsicWord };
@@ -33,15 +33,16 @@ import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::mono::mono { monomorphize };
 import mir::mono::tokens { monoNamedName };
 import mir::mono::types { monoBuildDropCtx, monoDropSlotTag, monoEraseGenerics };
-import mir::copies::keys { CopyBinding, CopyCx, CopyShared, sameTokens };
+import mir::copies::keys { CopyBinding, CopyCx, CopyShared, blanketIndexKey, sameTokens };
 import mir::encode::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths, ruleProgramEnv };
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
-import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, inlineClone };
+import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, findBlanketTraitCallee, inlineClone };
 import mir::copies::frame { boxedArraySizeAt };
 import mir::copies::transform { opaqueType };
-import mir::copies::worklist { makeCopiesWithPolicy };
+import mir::copies::worklist { copySources, makeCopiesWithPolicy };
 import mir::reachability::prune { buildReachIndex, listImage, storageImagesWith };
-import mir::encode::wire { emptyBuildWithLocals, isSliceFromSeqFn, isSliceGetFn, ownSplitEnv, protocolStorageOf };
+import mir::erase::erase { plainName };
+import mir::encode::wire { emptyBuildWithLocals, isSliceCloneFn, isSliceFromSeqFn, isSliceGetFn, ownSplitEnv, protocolStorageOf, storageOf };
 import mir::encode::proofs { proofUserFnCall };
 import mir::encode::sequencefacts { binaryProof };
 import mir::opt::arith { isNonNegModelSlot };
@@ -1344,11 +1345,12 @@ fn testNamedCopies() -> String ~ {
     let emptyFns: List<Int> = [];
     emptySys = String::new();
     boxNm = defNameByLangItem(&boxProg.defs, LangItem::Box);
+    let emptyBlankets: HashMap<String, List<Int>> = HashMap::new();
     sh = CopyShared {
         named: &emptyNamed, defs: &boxProg.defs, instList: &boxProg.instances,
         instances: &emptyInts, boundCalls: &emptyInts,
         checkForImpl: &emptyNamed, fnDefs: &emptyInts, functions: &emptyInts, bounded: &emptyInts,
-        traitImplFns: &emptyFns, blanketFns: &emptyFns,
+        traitImplFns: &emptyFns, traitDefs: &emptyInts, blanketFns: &emptyBlankets,
         sysAlloc: &emptySys, boxName: &boxNm
     };
     cx = CopyCx {
@@ -3220,6 +3222,210 @@ fn testReplyBatch(mir: &String, rows: Int, keep: Bool, scenario: &String) -> Int
     return 0;
 };
 
+fn testPhase18b() -> String ~ {
+    // 1. Shared codec implicit-region stripper across nested generics (and explicit Arena preserved)
+    nestedImp = String::fromStr("List<Pair<Int, $r>, ctx>");
+    if !stripImplicitRegionArgs(&nestedImp).eqStr("List<Pair<Int>>") {
+        return "stripImplicitRegionArgs failed on nested implicit regions: ".concatString(stripImplicitRegionArgs(&nestedImp));
+    };
+    explicitArena = String::fromStr("List<Pair<Int, Arena>, ctx>");
+    if !stripImplicitRegionArgs(&explicitArena).eqStr("List<Pair<Int, Arena>>") {
+        return "stripImplicitRegionArgs did not preserve explicit Arena: ".concatString(stripImplicitRegionArgs(&explicitArena));
+    };
+    soleImplicit = String::fromStr("Box<$r>");
+    if !stripImplicitRegionArgs(&soleImplicit).eqStr("Box") {
+        return "stripImplicitRegionArgs failed on sole implicit region: ".concatString(stripImplicitRegionArgs(&soleImplicit));
+    };
+    ctxPrefix = String::fromStr("Pair<Int, ctx2>");
+    ctxPrefixCow = stripImplicitRegionArgsStringCow(&ctxPrefix, false, false);
+    if ctxPrefixCow.isOwned() || !ctxPrefixCow.asStr().same("Pair<Int, ctx2>") {
+        return String::fromStr("stripImplicitRegionArgs falsely modified ctx2 prefix");
+    };
+    // ?r0 must be preserved when stripVar=false and stripped when stripVar=true
+    frameCopy = String::fromStr("foo[10]<List<Int, ?r0>>");
+    frameKept = stripImplicitRegionArgsStringCow(&frameCopy, false, false);
+    frameStripped = stripImplicitRegionArgsStringCow(&frameCopy, true, false);
+    if frameKept.isOwned() || !stripImplicitRegionArgs(&frameCopy).eqStr("foo[10]<List<Int, ?r0>>") {
+        return "stripImplicitRegionArgs stripped ?r0 when stripVar=false: ".concatString(stripImplicitRegionArgs(&frameCopy));
+    };
+    if !frameStripped.asStr().same("foo[10]<List<Int>>") {
+        return "stripImplicitRegionArgsStringCow failed to strip ?r0 when stripVar=true: ".concatString(frameStripped.asStr().toString());
+    };
+    copySpec = String::fromStr("<HashMap as Clone>::clone[String<$r>, DirNode<$r>]");
+    if !stripImplicitRegionArgs(&copySpec).eqStr("<HashMap as Clone>::clone[String, DirNode]") {
+        return "stripImplicitRegionArgs failed inside copy specialization brackets: ".concatString(stripImplicitRegionArgs(&copySpec));
+    };
+    fnContract = String::fromStr("fn(x: List<Int, $r>) -> Int [{ affirm x < y; }]");
+    if !stripImplicitRegionArgs(&fnContract).eqStr("fn(x: List<Int>) -> Int [{ affirm x < y; }]") {
+        return "stripImplicitRegionArgs mishandled fn contract clause: ".concatString(stripImplicitRegionArgs(&fnContract));
+    };
+    localReg = String::fromStr("<List<Int, a#1> as Drop>::drop");
+    localKept = stripImplicitRegionArgsStringCow(&localReg, false, false);
+    localStripped = stripImplicitRegionArgsStringCow(&localReg, true, true);
+    if localKept.isOwned() || !localStripped.asStr().same("<List<Int> as Drop>::drop") {
+        return String::fromStr("stripImplicitRegionArgsStringCow stripLocal flag behaved unexpectedly");
+    };
+
+    // 2. O(1) indexed blanket impl lookup by (traitDef, method) in CopySources / findBlanketTraitCallee,
+    //    including multiple blanket impls sharing the same (traitDef, method) bucket.
+    baseDef = emptyDefEntry();
+    blanketProg = noFull();
+    blanketProg.defs = [
+        DefEntry { id: 0, kind: DefKind::Trait, canonicalName: String::fromStr("MyInto"), displayName: String::fromStr("MyInto"), ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::Trait, canonicalName: String::fromStr("OtherTr"), displayName: String::fromStr("OtherTr"), ..clone(baseDef) },
+        DefEntry { id: 2, kind: DefKind::TraitMethod, canonicalName: String::fromStr("MyInto::into"), displayName: String::fromStr("into"), traitDef: 0, ..clone(baseDef) },
+        DefEntry { id: 3, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<$blanket as MyInto<'U>>::into"), displayName: String::fromStr("MyInto<'U>>::into"), traitDef: 0, targetDef: 2, ..clone(baseDef) },
+        DefEntry { id: 4, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<$blanket as MyInto<List<'U>>>::into"), displayName: String::fromStr("MyInto<List<'U>>>::into"), traitDef: 0, targetDef: 2, ..clone(baseDef) },
+        DefEntry { id: 5, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<$blanket as OtherTr>::ping"), displayName: String::fromStr("OtherTr>::ping"), traitDef: 1, ..clone(baseDef) }
+    ];
+    blanketProg.functions = [
+        FullFunction {
+            defId: 3,
+            header: mirRow("function \"<$blanket as MyInto<'U>>::into\" params 1 1 returns some param \"U\" type sizeparams 0 typeparams 2 \"T\" \"U\" borrowed 0"),
+            meta: defaultFnMeta(FnKind::TraitImpl), spec: [], env: [],
+            locals: [
+                FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none param \"U\" type") },
+                FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"self\" param \"T\" type") }
+            ],
+            loops: [], blocks: []
+        },
+        FullFunction {
+            defId: 4,
+            header: mirRow("function \"<$blanket as MyInto<List<'U>>>::into\" params 1 1 returns some named \"List\" 1 type param \"U\" type sizeparams 0 typeparams 2 \"T\" \"U\" borrowed 0"),
+            meta: defaultFnMeta(FnKind::TraitImpl), spec: [], env: [],
+            locals: [
+                FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none named \"List\" 1 type param \"U\" type") },
+                FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"self\" param \"T\" type") }
+            ],
+            loops: [], blocks: []
+        },
+        FullFunction {
+            defId: 5,
+            header: mirRow("function \"<$blanket as OtherTr>::ping\" params 1 1 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 0"),
+            meta: defaultFnMeta(FnKind::TraitImpl), spec: [], env: [],
+            locals: [
+                FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+                FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"self\" param \"T\" type") }
+            ],
+            loops: [], blocks: []
+        }
+    ];
+    bSources = copySources(&blanketProg);
+    intoMeth0 = String::fromStr("into");
+    pingMeth0 = String::fromStr("ping");
+    keyInto = blanketIndexKey(0, &intoMeth0);
+    keyPing = blanketIndexKey(1, &pingMeth0);
+    keyMiss = blanketIndexKey(1, &intoMeth0);
+    intoBucketIdx = bSources.blanketFns.lookupIndex(&keyInto);
+    if intoBucketIdx < 0 || intoBucketIdx >= bSources.blanketFns.size()
+        || size(*bSources.blanketFns.valueRefAt(intoBucketIdx)) != 2
+        || bSources.blanketFns.lookupIndex(&keyPing) < 0
+        || bSources.blanketFns.lookupIndex(&keyMiss) >= 0 {
+        return String::fromStr("copySources did not index multi-entry blanket bucket cleanly by (traitDef, method)");
+    };
+    let emptyNamedB: HashMap<String, String> = HashMap::new();
+    let emptyInstsB: HashMap<String, Int> = HashMap::new();
+    bSh = CopyShared {
+        named: &emptyNamedB, defs: &blanketProg.defs, instList: &blanketProg.instances,
+        instances: &emptyInstsB, boundCalls: &bSources.boundCalls,
+        checkForImpl: &bSources.checkForImpl, fnDefs: &bSources.fnDefs,
+        functions: &bSources.functions, bounded: &bSources.bounded,
+        traitImplFns: &bSources.traitImplFns, traitDefs: &bSources.traitDefs, blanketFns: &bSources.blanketFns,
+        sysAlloc: &bSources.sysAlloc, boxName: &bSources.boxName
+    };
+    bCx = CopyCx {
+        sh: &bSh, types: [], sizes: [], lifted: HashMap::new(),
+        copy: String::fromStr("testBlanket"), chain: [],
+        blockTypes: HashMap::new(), localTypes: HashMap::new()
+    };
+    intTy = mirRow("int");
+    myIntoName = String::fromStr("MyInto");
+    myIntoSpec = String::fromStr("MyInto<Byte>");
+    myIntoSpecV = myIntoSpec.asStr();
+    intoMeth = String::fromStr("into");
+    bmInto = findBlanketTraitCallee(&blanketProg, &bCx, &myIntoName, myIntoSpecV, &intoMeth, &intTy);
+    if !bmInto.callee.eqStr("<$blanket as MyInto<'U>>::into") || size(&bmInto.binds) != 1 || !get(&bmInto.binds, 0).val.eqStr("Byte") {
+        return "findBlanketTraitCallee failed O(1) generic blanket match: ".concatString(&bmInto.callee);
+    };
+    myIntoListSpec = String::fromStr("MyInto<List<Byte>>");
+    myIntoListSpecV = myIntoListSpec.asStr();
+    bmIntoList = findBlanketTraitCallee(&blanketProg, &bCx, &myIntoName, myIntoListSpecV, &intoMeth, &intTy);
+    if !bmIntoList.callee.eqStr("<$blanket as MyInto<List<'U>>>::into") || size(&bmIntoList.binds) != 1 || !get(&bmIntoList.binds, 0).val.eqStr("Byte") {
+        return "findBlanketTraitCallee failed multi-entry bucket specificity match: ".concatString(&bmIntoList.callee);
+    };
+    otherTrName = String::fromStr("OtherTr");
+    otherTrSpecV = otherTrName.asStr();
+    pingMeth = String::fromStr("ping");
+    bmPing = findBlanketTraitCallee(&blanketProg, &bCx, &otherTrName, otherTrSpecV, &pingMeth, &intTy);
+    if !bmPing.callee.eqStr("<$blanket as OtherTr>::ping") {
+        return "findBlanketTraitCallee failed O(1) non-generic blanket match: ".concatString(&bmPing.callee);
+    };
+    bmMiss = findBlanketTraitCallee(&blanketProg, &bCx, &otherTrName, otherTrSpecV, &intoMeth, &intTy);
+    if size(&bmMiss.callee.bytes) != 0 {
+        return "findBlanketTraitCallee falsely matched unrelated trait/method: ".concatString(&bmMiss.callee);
+    };
+
+    // 3. Structured erase plainName stripping Uninit<...> / Block<...> across nested generics (including 70-deep nesting)
+    e1 = String::fromStr("List<Uninit<Pair<Block<Int, Arena>, Uninit<Byte>>>>");
+    if !plainName(&e1).eqStr("List<Pair<Block<Int>, Byte>>") {
+        return "plainName failed on nested Uninit/Block generics: ".concatString(plainName(&e1));
+    };
+    e2 = String::fromStr("Option<Uninit<Block<Int, a#1>>>::Some");
+    if !plainName(&e2).eqStr("Option<Block<Int>>::Some") {
+        return "plainName failed on variant with nested Uninit/Block: ".concatString(plainName(&e2));
+    };
+    e3 = String::fromStr("fn(&mut Uninit<Int>) -> Block<Byte, Arena>");
+    if !plainName(&e3).eqStr("fn(&mut Int) -> Block<Byte>") {
+        return "plainName failed on fn/mutref with Uninit/Block: ".concatString(plainName(&e3));
+    };
+    eAssoc = String::fromStr("DynRef<Producer<Out = Uninit<Int>>>");
+    if !plainName(&eAssoc).eqStr("DynRef<Producer<Out = Int>>") {
+        return "plainName failed on associated-type equality with Uninit: ".concatString(plainName(&eAssoc));
+    };
+    e4 = String::fromStr("MyBlock<Int, Arena>");
+    if !plainName(&e4).eqStr("MyBlock<Int, Arena>") {
+        return "plainName falsely rewrote MyBlock: ".concatString(plainName(&e4));
+    };
+    deepIn = String::fromStr("Uninit<Int>");
+    deepWant = String::fromStr("Int");
+    for d in 0..70 {
+        deepIn = "Box<".concatString(&deepIn).concatStr(">");
+        deepWant = "Box<".concatString(&deepWant).concatStr(">");
+    };
+    deepOut = plainName(&deepIn);
+    if deepOut != deepWant {
+        return "plainName failed on 70-deep nested Box<...<Uninit<Int>>...>".toString();
+    };
+
+    // 4. O(1) HashSet-backed isSliceCloneFn via DefEntry (exact, [Int], <Int>, and miss)
+    sliceProg = noFull();
+    sliceAttr = MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("slice"), isStr: false };
+    sliceProg.defs = [
+        DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("MySlice"), displayName: String::fromStr("MySlice"), attrs: [sliceAttr], ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::Trait, canonicalName: String::fromStr("Clone"), displayName: String::fromStr("Clone"), langItem: Option::Some { value: LangItem::Clone }, ..clone(baseDef) },
+        DefEntry { id: 2, kind: DefKind::TraitMethod, canonicalName: String::fromStr("Clone::clone"), displayName: String::fromStr("clone"), traitDef: 1, ..clone(baseDef) },
+        DefEntry { id: 3, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<MySlice as Clone>::clone"), displayName: String::fromStr("clone"), owner: 0, traitDef: 1, targetDef: 2, ..clone(baseDef) },
+        DefEntry { id: 4, kind: DefKind::TraitCheck, canonicalName: String::fromStr("Clone for MySlice::clone"), displayName: String::fromStr("clone"), owner: 0, traitDef: 1, targetDef: 3, ..clone(baseDef) }
+    ];
+    sliceStorage = storageOf(&sliceProg);
+    scExact = String::fromStr("<MySlice as Clone>::clone");
+    scCheck = String::fromStr("Clone for MySlice::clone");
+    scSpecBr = String::fromStr("<MySlice as Clone>::clone[Int]");
+    scSpecLt = String::fromStr("<MySlice as Clone>::clone<Int>");
+    scMiss = String::fromStr("<Other as Clone>::clone[Int]");
+    scMissSuf = String::fromStr("<MySlice as Clone>::clone_extra");
+    if !isSliceCloneFn(&sliceStorage, &scExact)
+        || !isSliceCloneFn(&sliceStorage, &scCheck)
+        || !isSliceCloneFn(&sliceStorage, &scSpecBr)
+        || !isSliceCloneFn(&sliceStorage, &scSpecLt)
+        || isSliceCloneFn(&sliceStorage, &scMiss)
+        || isSliceCloneFn(&sliceStorage, &scMissSuf) {
+        return String::fromStr("isSliceCloneFn O(1) HashSet lookup failed exact/[Int]/<Int>/miss check");
+    };
+
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
     sampleMir3 = String::fromStr("tersus-mir 3\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" int\nblock 0\nassign 1 use const int 42\nghost dissolve none 0 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
     sLines = splitLines(&sampleMir3);
@@ -3841,6 +4047,11 @@ fn testAll() -> Int ~ {
     dynIfaceErr = verifyProgram(&(dynIfaceParsed.out as Option::Some).value);
     if size(&dynIfaceErr.bytes) = 0 {
         return fail(String::fromStr("mir/verify accepted DynRef<AnyInt> for DynRef<NonNeg> parameter"));
+    };
+
+    p18bErr = testPhase18b();
+    if size(&p18bErr.bytes) > 0 {
+        return fail(&p18bErr);
     };
 
     return 0;
