@@ -413,6 +413,212 @@ fn substTraitArgs(st: St, params: &List<String>, args: &List<Int>, t: Int) -> St
     };
     return substitute(st, t, &ltNames, &ltVals, &names, &given);
 };
+// Pre-partitioned trait parameter substitution map built once per trait/bound/impl and reused across loops.
+struct TraitSubstPlan {
+    pub ltNames: List<String>,
+    pub ltVals: List<Int>,
+    pub names: List<String>,
+    pub given: List<Int>
+};
+fn buildTraitSubstPlan(st: &St, params: &List<String>, args: &List<Int>) -> TraitSubstPlan ~ {
+    let names: List<String> = [];
+    let given: List<Int> = [];
+    let ltNames: List<String> = [];
+    let ltVals: List<Int> = [];
+    i = 0;
+    while i < size(params) && i < size(args) [{ affirm i >= 0; }] ~ {
+        a = get(args, i);
+        p = get(params, i);
+        if isLifetime(st, a) || isLifetimeParamName(&p) { ltNames.push(clone(p)); ltVals.push(a); }
+        else if !isSize(st, a) { names.push(clone(p)); given.push(a); };
+        i = i + 1;
+    };
+    return TraitSubstPlan { ltNames: ltNames, ltVals: ltVals, names: names, given: given };
+};
+
+// Simultaneous capture-avoiding substitution of Self -> selfType and trait params -> args,
+// optionally qualifying bare Self::Assoc projections on qualTrait with qualArgs without recursing into qualArgs.
+fn substSelfAndMap(
+    st: St,
+    selfType: Int,
+    substSelf: Bool,
+    sizeNames: &List<String>,
+    sizes: &List<Int>,
+    names: &List<String>,
+    given: &List<Int>,
+    qualTrait: &String,
+    qualArgs: &List<Int>,
+    t: Int
+) -> St ~ {
+    if t >= 0 && t < size(&st.tys) {
+        k0 = get(&st.tys, t).kind;
+        if k0 = TyKind::Int || k0 = TyKind::Byte || k0 = TyKind::Bool || k0 = TyKind::Word || k0 = TyKind::Float || k0 = TyKind::SizeConst || k0 = TyKind::SizeVar || k0 = TyKind::LifetimeScoped || k0 = TyKind::LifetimeStatic {
+            st.ty = t; return st;
+        };
+    };
+    x = tyAt(&st, t);
+    if substSelf && (x.kind = TyKind::Named || x.kind = TyKind::Param) && x.name.eqStr("Self") {
+        return withTy(st, selfType);
+    };
+    if x.kind = TyKind::Param {
+        i = indexIn(names, &x.name);
+        if i >= 0 && i < size(given) { st.ty = get(given, i); return st; };
+        st.ty = t; return st;
+    };
+    if x.kind = TyKind::SizeParam {
+        i = indexIn(sizeNames, &x.name);
+        if i >= 0 && i < size(sizes) { st.ty = get(sizes, i); return st; };
+        st.ty = t; return st;
+    };
+    if x.kind = TyKind::RegionParam {
+        if size(sizeNames) = 0 { st.ty = t; return st; };
+        atName = catStrS("@", &x.name);
+        i = indexIn(sizeNames, &atName);
+        if i >= 0 && i < size(sizes) { st.ty = get(sizes, i); return st; };
+        i2 = indexIn(sizeNames, &x.name);
+        if i2 >= 0 && i2 < size(sizes) { st.ty = get(sizes, i2); return st; };
+        st.ty = t; return st;
+    };
+    if x.kind = TyKind::LifetimeParam {
+        i = indexIn(sizeNames, &x.name);
+        if i >= 0 && i < size(sizes) { st.ty = get(sizes, i); return st; };
+        st.ty = t; return st;
+    };
+    if x.kind = TyKind::Variant {
+        cIdx = st.ctors.lookupIndex(&x.name);
+        if cIdx >= 0 {
+            ownerTy = (*st.ctors.valueRefAt(cIdx)).ownerTy;
+            if ownerTy >= 0 {
+                st = substSelfAndMap(st, selfType, substSelf, sizeNames, sizes, names, given, qualTrait, qualArgs, ownerTy);
+                if st.ty != ownerTy {
+                    newOwner = instanceName(&st, st.ty);
+                    n = size(x.name.bytes);
+                    depth = 0;
+                    lastColon = 0 - 1;
+                    j = 0;
+                    while j < n [{ affirm j >= 0; }] ~ {
+                        b = toInt(get(&x.name.bytes, j));
+                        if b = 60 { depth = depth + 1; }
+                        else if b = 62 && depth > 0 { depth = depth - 1; }
+                        else if depth = 0 && b = 58 && j + 1 < n && toInt(get(&x.name.bytes, j + 1)) = 58 { lastColon = j; j = j + 1; };
+                        j = j + 1;
+                    };
+                    if lastColon >= 0 {
+                        newName = catStrings(newOwner, x.name.slice(lastColon, n));
+                        dTy = addTyIn(&mut st, Ty { name: newName, ..x }); return st;
+                    };
+                };
+            };
+        };
+        st.ty = t; return st;
+    };
+    if substSelf && x.kind = TyKind::Proj && size(&qualTrait.bytes) > 0 && size(qualArgs) > 0 && size(&x.args) > 0 {
+        nTr = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
+        if nTr = 0 {
+            s0 = resolve(&st, get(&x.args, 0));
+            sx = tyAt(&st, s0);
+            if (sx.kind = TyKind::Named || sx.kind = TyKind::Param) && sx.name.eqStr("Self") {
+                matchTr = if size(&x.types) > 0 {
+                    trRef = &get(x.types, 0);
+                    *trRef = *qualTrait || (size(&(*trRef).bytes) = 0 && traitDeclaresAssoc(&st, qualTrait, &x.name, 1))
+                } else {
+                    traitDeclaresAssoc(&st, qualTrait, &x.name, 1)
+                };
+                if matchTr {
+                    assocArgs = [];
+                    for ai in 1..size(&x.args) {
+                        aa = get(&x.args, ai);
+                        st = substSelfAndMap(st, selfType, substSelf, sizeNames, sizes, names, given, qualTrait, qualArgs, aa);
+                        assocArgs.push(st.ty);
+                    };
+                    return projTy(st, selfType, clone(*qualTrait), x.n, clone(*qualArgs), x.name, assocArgs);
+                };
+            };
+        };
+    };
+    if size(x.args) = 0 { st.ty = t; return st; };
+    if x.kind = TyKind::Forall {
+        innerSubstSelf = substSelf;
+        if innerSubstSelf && size(&x.types) > 0 {
+            for btp in &x.types { if btp.eqStr("Self") { innerSubstSelf = false; }; };
+        };
+        if size(&x.sizes) = 0 && size(&x.types) = 0 {
+            st = substSelfAndMap(st, selfType, innerSubstSelf, sizeNames, sizes, names, given, qualTrait, qualArgs, nth(&x.args, 0));
+            if st.ty = nth(&x.args, 0) { return withTy(st, t); };
+            newForall0 = Ty { args: [st.ty], ..x }; dTy = addTyIn(&mut st, newForall0); return st;
+        };
+        sn = [];
+        ss = [];
+        i = 0;
+        while i < size(sizeNames) && i < size(sizes) [{ affirm i >= 0; }] ~ {
+            if indexIn(&x.sizes, &get(sizeNames, i)) < 0 { sn.push(clone(get(sizeNames, i))); ss.push(get(sizes, i)); };
+            i = i + 1;
+        };
+        tn = [];
+        ts = [];
+        i = 0;
+        while i < size(names) && i < size(given) [{ affirm i >= 0; }] ~ {
+            if indexIn(&x.types, &get(names, i)) < 0 { tn.push(clone(get(names, i))); ts.push(get(given, i)); };
+            i = i + 1;
+        };
+        st = substSelfAndMap(st, selfType, innerSubstSelf, &sn, &ss, &tn, &ts, qualTrait, qualArgs, nth(&x.args, 0));
+        if st.ty = nth(&x.args, 0) { return withTy(st, t); };
+        newForall1 = Ty { args: [st.ty], ..x }; dTy = addTyIn(&mut st, newForall1); return st;
+    };
+    outArgs = [];
+    changed = false;
+    for i in 0..size(&x.args) {
+        a = get(&x.args, i);
+        st = substSelfAndMap(st, selfType, substSelf, sizeNames, sizes, names, given, qualTrait, qualArgs, a);
+        if st.ty != a { changed = true; };
+        outArgs.push(st.ty);
+    };
+    if !changed { return withTy(st, t); };
+    dTy = addTyIn(&mut st, Ty { args: outArgs, ..x }); return st;
+};
+
+fn substWithPlanWithQual(st: St, selfType: Int, plan: &TraitSubstPlan, qualTrait: &String, qualArgs: &List<Int>, t: Int) -> St ~ {
+    return substSelfAndMap(st, selfType, true, &plan.ltNames, &plan.ltVals, &plan.names, &plan.given, qualTrait, qualArgs, t);
+};
+
+fn substWithPlan(st: St, selfType: Int, plan: &TraitSubstPlan, t: Int) -> St ~ {
+    let emptyQ: List<Int> = [];
+    emptyQual = String::new();
+    return substSelfAndMap(st, selfType, true, &plan.ltNames, &plan.ltVals, &plan.names, &plan.given, &emptyQual, &emptyQ, t);
+};
+
+fn substSelfAndTraitArgs(st: St, selfType: Int, params: &List<String>, args: &List<Int>, t: Int) -> St ~ {
+    plan = buildTraitSubstPlan(&st, params, args);
+    return substWithPlan(st, selfType, &plan, t);
+};
+
+fn normalizeSelfInWhere(st: St, selfTy: Int, wbs: &List<BoundInfo>, weqs: &List<ProjEq>) -> St ~ {
+    let normWbs: List<BoundInfo> = [];
+    let emptySN: List<String> = [];
+    let emptySV: List<Int> = [];
+    emptyQ = String::new();
+    for wi in 0..size(wbs) {
+        wb = get(*wbs, wi);
+        let nts: List<Int> = [];
+        for ti in 0..size(&wb.ts) {
+            st = substSelfAndMap(st, selfTy, true, &emptySN, &emptySV, &emptySN, &emptySV, &emptyQ, &emptySV, get(&wb.ts, ti));
+            nts.push(st.ty);
+        };
+        normWbs.push(BoundInfo { p: clone(wb.p), n: clone(wb.n), ts: nts, fnKind: wb.fnKind });
+    };
+    let normWeqs: List<ProjEq> = [];
+    for ei in 0..size(weqs) {
+        we = get(*weqs, ei);
+        st = substSelfAndMap(st, selfTy, true, &emptySN, &emptySV, &emptySN, &emptySV, &emptyQ, &emptySV, we.lhs);
+        nl = st.ty;
+        st = substSelfAndMap(st, selfTy, true, &emptySN, &emptySV, &emptySN, &emptySV, &emptyQ, &emptySV, we.rhs);
+        normWeqs.push(ProjEq { lhs: nl, rhs: st.ty });
+    };
+    st.boundsOut = normWbs;
+    st.projEqsOut = normWeqs;
+    return st;
+};
+
 fn hasNonRegionSize(ss: &List<String>) -> Bool ~ {
     for s in ss { if !isRegionParamName(s) { return true; }; };
     return false;
@@ -1045,14 +1251,13 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int) 
         targs.push(st.ty);
     };
     fs = if isAsyncDef { fnSigOfSystemRegion(&mut st, tf.ps, tf.sig) } else { fnSigOf(&mut st, tf.ps, tf.sig) };
+    defPlan = buildTraitSubstPlan(&st, tparams, &targs);
     let ptys: List<Int> = [];
     for pi in 0..size(&fs.ptys) {
-        st = substTraitArgs(st, tparams, &targs, get(&fs.ptys, pi));
-        st = substSelfAs(st, String::fromStr("Self"), selfTy, st.ty);
+        st = substWithPlan(st, selfTy, &defPlan, get(&fs.ptys, pi));
         ptys.push(st.ty);
     };
-    st = substTraitArgs(st, tparams, &targs, fs.rty);
-    st = substSelfAs(st, String::fromStr("Self"), selfTy, st.ty);
+    st = substWithPlan(st, selfTy, &defPlan, fs.rty);
     rty = st.ty;
     allSizes = [];
     allTypes = [String::fromStr("Self")];
@@ -1086,10 +1291,13 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int) 
         savedDefCT = clone(st.currentTrait);
         stu1 = clone(allTypes); st.typeScope = stu1; stu2 = clone(bounds); st.activeBounds = stu2; stu3 = clone(tname); st.currentTrait = stu3;
         st = wherePredsOf(st, tf.wh);
-        mWBs = takeBoundsOut(&mut st);
-        mWEqs = takeProjEqsOut(&mut st);
+        rawMWBs = takeBoundsOut(&mut st);
+        rawMWEqs = takeProjEqsOut(&mut st);
         st.typeScope = savedDefTS; st.activeBounds = savedDefAB; st.projEqs = savedDefPE; st.currentTrait = savedDefCT;
         if st.status != 0 { return st; };
+        st = normalizeSelfInWhere(st, selfTy, &rawMWBs, &rawMWEqs);
+        mWBs = takeBoundsOut(&mut st);
+        mWEqs = takeProjEqsOut(&mut st);
         for wbi in 0..size(&mWBs) { bounds.push(clone(*(&get(mWBs, wbi)))); };
         for wei in 0..size(&mWEqs) { defProjEqs.push(clone(*(&get(mWEqs, wei)))); };
     };
@@ -1167,10 +1375,10 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int) -> St ~ {
         targs.push(st.ty);
     };
     fs = fnSigOf(&mut st, tf.ps, tf.sig);
+    stubPlan = buildTraitSubstPlan(&st, tparams, &targs);
     ptys = [];
-    for q in &fs.ptys { st = substTraitArgs(st, tparams, &targs, q); st = substSelfAs(st, String::fromStr("Self"), selfTy, st.ty); ptys.push(st.ty); };
-    st = substTraitArgs(st, tparams, &targs, fs.rty);
-    st = substSelfAs(st, String::fromStr("Self"), selfTy, st.ty);
+    for q in &fs.ptys { st = substWithPlan(st, selfTy, &stubPlan, q); ptys.push(st.ty); };
+    st = substWithPlan(st, selfTy, &stubPlan, fs.rty);
     rty = st.ty;
     stubSigNode = tf.sig;
     stubOutsNode = tf.outs;
@@ -1240,13 +1448,13 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int) -> St ~ {
                 cpIdx = st.traitParams.lookupIndex(&curB.n);
                 curParams = if cpIdx >= 0 { clone(*st.traitParams.valueRefAt(cpIdx)) } else { [] };
                 curSupers = clone(*st.traitSupers.valueRefAt(csIdx));
+                supPlan = buildTraitSubstPlan(&st, &curParams, &curB.ts);
                 for sup in &curSupers {
                     st = argListOf(st, sup.argsNode);
                     rawSupArgs = takeTeTypes(&mut st);
                     subArgs = [];
                     for sa in &rawSupArgs {
-                        st = substTraitArgs(st, &curParams, &curB.ts, sa);
-                        st = substSelfAs(st, String::fromStr("Self"), selfTy, st.ty);
+                        st = substWithPlan(st, selfTy, &supPlan, sa);
                         subArgs.push(st.ty);
                     };
                     skey = traitSpecOf(&st, &sup.name, &subArgs);
@@ -1297,10 +1505,13 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int) -> St ~ {
         savedStubCT = clone(st.currentTrait);
         stu4 = clone(stubSig.types); st.typeScope = stu4; stu5 = clone(bounds); st.activeBounds = stu5; stu6 = clone(tname); st.currentTrait = stu6;
         st = wherePredsOf(st, tf.wh);
-        smBs = takeBoundsOut(&mut st);
-        smEqs = takeProjEqsOut(&mut st);
+        rawSmBs = takeBoundsOut(&mut st);
+        rawSmEqs = takeProjEqsOut(&mut st);
         st.typeScope = savedStubTS; st.activeBounds = savedStubAB; st.projEqs = savedStubPE; st.currentTrait = savedStubCT;
         if st.status != 0 { return st; };
+        st = normalizeSelfInWhere(st, selfTy, &rawSmBs, &rawSmEqs);
+        smBs = takeBoundsOut(&mut st);
+        smEqs = takeProjEqsOut(&mut st);
         for wb in &smBs { bounds.push(clone(wb)); };
         for we in &smEqs { stubProjEqs.push(clone(we)); };
         if size(&smBs) > 0 {
@@ -1608,13 +1819,15 @@ fn checkWhereOutlives(st: St, context: &String, whNode: Int, sizes: &List<String
                 to = wp as AstWherePred::TypeOutlives;
                 tc = codecTypeAt(&st.nodes, to.ty);
                 tcT = fromCodec(&mut st, &tc);
-                st = substitute(st, tcT, sizes, sizeVars, types, typeVars);
-                tyI = st.ty;
                 selfIdxO = indexIn(types, String::fromStr("Self"));
                 if selfIdxO >= 0 && selfIdxO < size(typeVars) {
-                    st = substSelfAs(st, String::fromStr("Self"), get(typeVars, selfIdxO), tyI);
-                    tyI = st.ty;
+                    let emptyQA: List<Int> = [];
+                    emptyQT = String::new();
+                    st = substSelfAndMap(st, get(typeVars, selfIdxO), true, sizes, sizeVars, types, typeVars, &emptyQT, &emptyQA, tcT);
+                } else {
+                    st = substitute(st, tcT, sizes, sizeVars, types, typeVars);
                 };
+                tyI = st.ty;
                 if st.hasProjections {
                     st = normalizeTy(st, tyI);
                     if st.status != 0 { return st; };
@@ -2645,14 +2858,13 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     wrapperParams = clone(callFs.params);
     wrapperPtys = [];
     i = 0;
+    closPlan = buildTraitSubstPlan(&st, &traitParams, &traitArgs);
     while i < size(callFs.ptys) [{ affirm i >= 0; }] shrinks size(callFs.ptys) - i {
-        st = substSelfAs(st, structName, structTy, get(callFs.ptys, i));
-        st = substTraitArgs(st, &traitParams, &traitArgs, st.ty);
+        st = substWithPlan(st, structTy, &closPlan, get(callFs.ptys, i));
         wrapperPtys.push(st.ty);
         i = i + 1;
     };
-    st = substSelfAs(st, structName, structTy, callFs.rty);
-    st = substTraitArgs(st, &traitParams, &traitArgs, st.ty);
+    st = substWithPlan(st, structTy, &closPlan, callFs.rty);
     wrapperFs = FnSig { params: wrapperParams, ptys: clone(wrapperPtys), rty: st.ty, sizes: [], types: [], writes: [], froms: [] };
     // the receiver the body takes, from the one the trait gives
     bodyKind = kindOf(&st, nth(&bodyFs.ptys, 0));
@@ -8350,8 +8562,7 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
                     };
                 };
             };
-            st = substTraitArgs(st, &unshadowedTPs, &unshadowedTAs, st.ty);
-            st = substSelfAs(st, selfName, selfType, st.ty);
+            st = substSelfAndTraitArgs(st, selfType, &unshadowedTPs, &unshadowedTAs, st.ty);
             defTy = st.ty;
             savedDefLtO = clone(st.lifetimeOutlives);
             savedDefTyO = clone(st.typeOutlives);
@@ -8481,8 +8692,7 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
                 if rc.name = cname {
                     rcc = codecTypeAt(&st.nodes, rc.tyNode);
                     rccT1 = fromCodec(&mut st, &rcc);
-                    st = substTraitArgs(st, &traitParams, traitArgs, rccT1);
-                    st = substSelfAs(st, selfName, selfType, st.ty);
+                    st = substSelfAndTraitArgs(st, selfType, &traitParams, traitArgs, rccT1);
                     st = normalizeTy(st, st.ty);
                     if st.status != 0 {
                         st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
@@ -8526,8 +8736,7 @@ fn processImplAssocTypes(st: St, tname: &String, traitSpec: &String, traitArgs: 
             };
             rcc = codecTypeAt(&st.nodes, rc.tyNode);
             rccT2 = fromCodec(&mut st, &rcc);
-            st = substTraitArgs(st, &traitParams, traitArgs, rccT2);
-            st = substSelfAs(st, selfName, selfType, st.ty);
+            st = substSelfAndTraitArgs(st, selfType, &traitParams, traitArgs, rccT2);
             st = normalizeTy(st, st.ty);
             if st.status != 0 {
                 st.typeScope = outerTS; st.sizeScope = outerSS; st.currentRegion = outerReg; st.activeBounds = outerAB; st.projEqs = outerPE; st.outs = fns; return st;
@@ -9467,8 +9676,7 @@ fn resolveWhereSubjTy(st: St, key: &String, tparams: &List<String>, traitArgs: &
     if key.startsWith("$proj ") {
         pt = findProjTyByKey(&st, key);
         if pt >= 0 {
-            st = substTraitArgs(st, tparams, traitArgs, pt);
-            st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+            st = substSelfAndTraitArgs(st, selfType, tparams, traitArgs, pt);
             return st;
         };
     };
@@ -9482,6 +9690,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
     supers = if tsIdxV >= 0 { clone(*st.traitSupers.valueRefAt(tsIdxV)) } else { [] };
     tpIdxV = st.traitParams.lookupIndex(tname);
     tparams = if tpIdxV >= 0 { clone(*st.traitParams.valueRefAt(tpIdxV)) } else { [] };
+    visPlan = buildTraitSubstPlan(&st, &tparams, traitArgs);
     savedImpls = clone(st.impls);
     savedImplArgs = clone(st.implArgs);
     savedImplSpecs = clone(st.implSpecs);
@@ -9532,8 +9741,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
             rawSupArgs = takeTeTypes(&mut st);
             wantArgs = [];
             for sa in &rawSupArgs {
-                st = substTraitArgs(st, &tparams, traitArgs, sa);
-                st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                st = substWithPlan(st, selfType, &visPlan, sa);
                 if st.hasProjections {
                     st = normalizeTy(st, st.ty);
                     if st.status != 0 { errMsg = clone(st.msg); st.status = 0; stu84 = String::new(); st.msg = stu84; };
@@ -9584,8 +9792,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                                         lhsN = st.ty;
                                         rc = codecTypeAt(&st.nodes, rhsNode);
                                         rcT = fromCodec(&mut st, &rc);
-                                        st = substTraitArgs(st, &tparams, traitArgs, rcT);
-                                        st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                                        st = substWithPlan(st, selfType, &visPlan, rcT);
                                         st = normalizeTy(st, st.ty);
                                         if st.status != 0 { errMsg = clone(st.msg); st.status = 0; stu89 = String::new(); st.msg = stu89; }
                                         else {
@@ -9614,8 +9821,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                                                 if size(&errMsg.bytes) = 0 {
                                                     sbArgs = [];
                                                     for sba in &sb.ts {
-                                                        st = substTraitArgs(st, &tparams, traitArgs, sba);
-                                                        st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                                                        st = substWithPlan(st, selfType, &visPlan, sba);
                                                         if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { errMsg = clone(st.msg); st.status = 0; stu92 = String::new(); st.msg = stu92; }; };
                                                         sbArgs.push(st.ty);
                                                     };
@@ -9651,14 +9857,12 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                                             for se in &subEqs {
                                                 if size(&errMsg.bytes) = 0 {
                                                     st = rebaseProjOwner(st, se.lhs, &aname, assocTy);
-                                                    st = substTraitArgs(st, &tparams, traitArgs, st.ty);
-                                                    st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                                                    st = substWithPlan(st, selfType, &visPlan, st.ty);
                                                     st = normalizeTy(st, st.ty);
                                                     if st.status != 0 { errMsg = clone(st.msg); st.status = 0; stu96 = String::new(); st.msg = stu96; }
                                                     else {
                                                         lhsN = st.ty;
-                                                        st = substTraitArgs(st, &tparams, traitArgs, se.rhs);
-                                                        st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                                                        st = substWithPlan(st, selfType, &visPlan, se.rhs);
                                                         st = normalizeTy(st, st.ty);
                                                         if st.status != 0 { errMsg = clone(st.msg); st.status = 0; stu97 = String::new(); st.msg = stu97; }
                                                         else {
@@ -9692,8 +9896,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
             st = argListOf(st, sup.argsNode);
             sAs = [];
             for sa in takeTeTypes(&mut st) {
-                st = substTraitArgs(st, &tparams, traitArgs, sa);
-                st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                st = substWithPlan(st, selfType, &visPlan, sa);
                 sAs.push(st.ty);
             };
             trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
@@ -9713,8 +9916,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                     wbArgs = [];
                     for wba in &wb.ts {
                         if size(&errMsg.bytes) = 0 {
-                            st = substTraitArgs(st, &tparams, traitArgs, wba);
-                            st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                            st = substWithPlan(st, selfType, &visPlan, wba);
                             if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { errMsg = clone(st.msg); st.status = 0; stu100 = String::new(); st.msg = stu100; }; };
                             wbArgs.push(st.ty);
                         };
@@ -9750,14 +9952,12 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
             };
             for we in &wEqs {
                 if size(&errMsg.bytes) = 0 {
-                    st = substTraitArgs(st, &tparams, traitArgs, we.lhs);
-                    st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                    st = substWithPlan(st, selfType, &visPlan, we.lhs);
                     st = normalizeTy(st, st.ty);
                     if st.status != 0 { errMsg = clone(st.msg); st.status = 0; stu104 = String::new(); st.msg = stu104; }
                     else {
                         lhsN = st.ty;
-                        st = substTraitArgs(st, &tparams, traitArgs, we.rhs);
-                        st = substSelfAs(st, String::fromStr("Self"), selfType, st.ty);
+                        st = substWithPlan(st, selfType, &visPlan, we.rhs);
                         st = normalizeTy(st, st.ty);
                         if st.status != 0 { errMsg = clone(st.msg); st.status = 0; stu105 = String::new(); st.msg = stu105; }
                         else {
@@ -11118,37 +11318,6 @@ fn selfNamedToParam(st: St, t: Int) -> St ~ {
     if !changed { return withTy(st, r); };
     dAt9 = addTyIn(&mut st, Ty { args: newArgs, ..x }); return st;
 };
-fn substTraitAndSelf(st: St, p: &String, pty: Int, tname: &String, tparams: &List<String>, args: &List<Int>, t: Int) -> St ~ {
-    cur = t;
-    if !(*p).eqStr("Self") && size(args) > 0 {
-        let tpTys: List<Int> = [];
-        for tpi in 0..size(tparams) {
-            dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(get(tparams, tpi)), args: [], n: 0, flag: false, sizes: [], types: [] });
-            tpTys.push(st.ty);
-        };
-        st = qualifySelfProjs(st, cur, tname, &tpTys);
-        cur = st.ty;
-    };
-    st = selfNamedToParam(st, cur);
-    cur = st.ty;
-    let names: List<String> = [];
-    let given: List<Int> = [];
-    i = 0;
-    while i < size(tparams) && i < size(args) [{ affirm i >= 0; }] ~ {
-        if !isSize(&st, get(args, i)) {
-            names.push(clone(get(tparams, i)));
-            given.push(get(args, i));
-        };
-        i = i + 1;
-    };
-    if indexIn(&names, String::fromStr("Self")) < 0 {
-        names.push(String::fromStr("Self"));
-        given.push(pty);
-    };
-    let noSN: List<String> = [];
-    let noSV: List<Int> = [];
-    return substitute(st, cur, &noSN, &noSV, &names, &given);
-};
 fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>, visited: &mut HashSet<String>, depth: Int) -> St ~ {
     if depth <= 0 || visited.size() >= 256 { return st; };
     spec = traitSpecOf(&st, tname, args);
@@ -11157,6 +11326,8 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
     visited.insert(vkey);
     tpIdxIp = st.traitParams.lookupIndex(tname);
     tparams = if tpIdxIp >= 0 { clone(*st.traitParams.valueRefAt(tpIdxIp)) } else { [] };
+    colPlan = buildTraitSubstPlan(&st, &tparams, args);
+    colQual = !(*p).eqStr("Self");
     tsIdxIp = st.traitSupers.lookupIndex(tname);
     supersIp = if tsIdxIp >= 0 { clone(*st.traitSupers.valueRefAt(tsIdxIp)) } else { [] };
     for sup in &supersIp {
@@ -11164,8 +11335,7 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
         rawSupArgs = takeTeTypes(&mut st);
         supArgs = [];
         for sa in &rawSupArgs {
-            st = substTraitArgs(st, &tparams, args, sa);
-            st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+            st = substWithPlan(st, pty, &colPlan, sa);
             if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu127 = String::new(); st.msg = stu127; }; };
             supArgs.push(st.ty);
         };
@@ -11180,8 +11350,7 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
                         lhsTy = st.ty;
                         rc = codecTypeAt(&st.nodes, rhsNode);
                         rcT2 = fromCodec(&mut st, &rc);
-                        st = substTraitArgs(st, &tparams, args, rcT2);
-                        st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                        st = substWithPlan(st, pty, &colPlan, rcT2);
                         rhsTy = st.ty;
                         st.projEqs.push(ProjEq { lhs: lhsTy, rhs: rhsTy });
                         if st.eqScopeId = 0 { st.eqScopeId = 1; };
@@ -11198,19 +11367,16 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
                             subEqs = takeProjEqsOut(&mut st);
                             for se in &subEqs {
                                 st = rebaseProjOwner(st, se.lhs, &aname, projT);
-                                st = substTraitArgs(st, &tparams, args, st.ty);
-                                st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                                st = substWithPlan(st, pty, &colPlan, st.ty);
                                 l2 = st.ty;
-                                st = substTraitArgs(st, &tparams, args, se.rhs);
-                                st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                                st = substWithPlan(st, pty, &colPlan, se.rhs);
                                 st.projEqs.push(ProjEq { lhs: l2, rhs: st.ty });
                                 if st.eqScopeId = 0 { st.eqScopeId = 1; };
                             };
                             for sb in &subBounds {
                                 sbArgs = [];
                                 for sba in &sb.ts {
-                                    st = substTraitArgs(st, &tparams, args, sba);
-                                    st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                                    st = substWithPlan(st, pty, &colPlan, sba);
                                     sbArgs.push(st.ty);
                                 };
                                 st = collectImpliedProjEqs(st, &projKey, projT, &sb.n, &sbArgs, visited, depth - 1);
@@ -11232,8 +11398,7 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
             st = argListOf(st, sup.argsNode);
             sAs = [];
             for sa in takeTeTypes(&mut st) {
-                st = substTraitArgs(st, &tparams, args, sa);
-                st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                st = substWithPlan(st, pty, &colPlan, sa);
                 sAs.push(st.ty);
             };
             trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
@@ -11246,11 +11411,9 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
             wBounds = takeBoundsOut(&mut st);
             wEqs = takeProjEqsOut(&mut st);
             for we in &wEqs {
-                st = substTraitArgs(st, &tparams, args, we.lhs);
-                st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                st = substWithPlan(st, pty, &colPlan, we.lhs);
                 l2 = st.ty;
-                st = substTraitArgs(st, &tparams, args, we.rhs);
-                st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                st = substWithPlan(st, pty, &colPlan, we.rhs);
                 st.projEqs.push(ProjEq { lhs: l2, rhs: st.ty });
                 if st.eqScopeId = 0 { st.eqScopeId = 1; };
             };
@@ -11260,8 +11423,7 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
                 subjKey = projOwnerKey(&st, subjTy);
                 wbArgs = [];
                 for wba in &wb.ts {
-                    st = substTraitArgs(st, &tparams, args, wba);
-                    st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                    st = substWithPlan(st, pty, &colPlan, wba);
                     wbArgs.push(st.ty);
                 };
                 st = collectImpliedProjEqs(st, &subjKey, subjTy, &wb.n, &wbArgs, visited, depth - 1);
@@ -11293,9 +11455,9 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
                 for seiC in 0..size(&subEqsC) {
                     seC = &get(subEqsC, seiC);
                     st = rebaseProjOwner(st, (*seC).lhs, &anameC, projTC);
-                    st = substTraitAndSelf(st, p, pty, tname, &tparams, args, st.ty);
+                    st = if colQual { substWithPlanWithQual(st, pty, &colPlan, tname, args, st.ty) } else { substWithPlan(st, pty, &colPlan, st.ty) };
                     l2C = st.ty;
-                    st = substTraitAndSelf(st, p, pty, tname, &tparams, args, (*seC).rhs);
+                    st = if colQual { substWithPlanWithQual(st, pty, &colPlan, tname, args, (*seC).rhs) } else { substWithPlan(st, pty, &colPlan, (*seC).rhs) };
                     st.projEqs.push(ProjEq { lhs: l2C, rhs: st.ty });
                     st.hasProjections = true;
                     if st.eqScopeId = 0 { st.eqScopeId = 1; };
@@ -11305,7 +11467,7 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
                     if (*sbC).p = anameC {
                         let sbArgsC: List<Int> = [];
                         for sbaiC in 0..size(&(*sbC).ts) {
-                            st = substTraitAndSelf(st, p, pty, tname, &tparams, args, get(&(*sbC).ts, sbaiC));
+                            st = if colQual { substWithPlanWithQual(st, pty, &colPlan, tname, args, get(&(*sbC).ts, sbaiC)) } else { substWithPlan(st, pty, &colPlan, get(&(*sbC).ts, sbaiC)) };
                             sbArgsC.push(st.ty);
                         };
                         nextDepthC = if depth - 1 > 3 { 3 } else { depth - 1 };
@@ -11327,6 +11489,8 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
     st = boundAsImpl(st, p, pty, tname, args);
     tpIdxEb = st.traitParams.lookupIndex(tname);
     tparams = if tpIdxEb >= 0 { clone(*st.traitParams.valueRefAt(tpIdxEb)) } else { [] };
+    expPlan = buildTraitSubstPlan(&st, &tparams, args);
+    expQual = !(*p).eqStr("Self");
     tsIdxEb = st.traitSupers.lookupIndex(tname);
     supersEb = if tsIdxEb >= 0 { clone(*st.traitSupers.valueRefAt(tsIdxEb)) } else { [] };
     for sup in &supersEb {
@@ -11334,8 +11498,7 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
         rawSupArgs = takeTeTypes(&mut st);
         supArgs = [];
         for sa in &rawSupArgs {
-            st = substTraitArgs(st, &tparams, args, sa);
-            st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+            st = substWithPlan(st, pty, &expPlan, sa);
             if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu130 = String::new(); st.msg = stu130; }; };
             supArgs.push(st.ty);
         };
@@ -11357,8 +11520,7 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
                             for sb in &subBounds {
                                 sbArgs = [];
                                 for sba in &sb.ts {
-                                    st = substTraitArgs(st, &tparams, args, sba);
-                                    st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                                    st = substWithPlan(st, pty, &expPlan, sba);
                                     if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu132 = String::new(); st.msg = stu132; }; };
                                     sbArgs.push(st.ty);
                                 };
@@ -11383,8 +11545,7 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
             st = argListOf(st, sup.argsNode);
             sAs = [];
             for sa in takeTeTypes(&mut st) {
-                st = substTraitArgs(st, &tparams, args, sa);
-                st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                st = substWithPlan(st, pty, &expPlan, sa);
                 sAs.push(st.ty);
             };
             trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
@@ -11402,8 +11563,7 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
                 subjKey = projOwnerKey(&st, subjTy);
                 wbArgs = [];
                 for wba in &wb.ts {
-                    st = substTraitArgs(st, &tparams, args, wba);
-                    st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+                    st = substWithPlan(st, pty, &expPlan, wba);
                     if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu135 = String::new(); st.msg = stu135; }; };
                     wbArgs.push(st.ty);
                 };
@@ -11438,7 +11598,7 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
                     if (*sbE).p = anameE {
                         let sbArgsE: List<Int> = [];
                         for sbaiE in 0..size(&(*sbE).ts) {
-                            st = substTraitAndSelf(st, p, pty, tname, &tparams, args, get(&(*sbE).ts, sbaiE));
+                            st = if expQual { substWithPlanWithQual(st, pty, &expPlan, tname, args, get(&(*sbE).ts, sbaiE)) } else { substWithPlan(st, pty, &expPlan, get(&(*sbE).ts, sbaiE)) };
                             if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu135c = String::new(); st.msg = stu135c; }; };
                             sbArgsE.push(st.ty);
                         };
@@ -11453,47 +11613,6 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
     return st;
 };
 
-fn qualifySelfProjs(st: St, t: Int, tname: &String, args: &List<Int>) -> St ~ {
-    if size(args) = 0 { return withTy(st, t); };
-    r = resolve(&st, t);
-    x = tyAt(&st, r);
-    if x.kind = TyKind::Proj && size(&x.args) > 0 {
-        s0 = resolve(&st, get(&x.args, 0));
-        sx = tyAt(&st, s0);
-        tr0 = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
-        nTr = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
-        isSelf = (sx.kind = TyKind::Named || sx.kind = TyKind::Param) && sx.name.eqStr("Self");
-        matchTr = tr0 = *tname || (size(&tr0.bytes) = 0 && traitDeclaresAssoc(&st, tname, &x.name, 1));
-        if isSelf && nTr = 0 && matchTr {
-            assocArgs = [];
-            for ai in 1..size(&x.args) {
-                aa = get(&x.args, ai);
-                if !isNonTypeKind(kindOf(&st, aa)) || kindOf(&st, aa) = TyKind::IfaceTrait {
-                    st = qualifySelfProjs(st, aa, tname, args);
-                    assocArgs.push(st.ty);
-                } else {
-                    assocArgs.push(aa);
-                };
-            };
-            return projTy(st, s0, clone(*tname), x.n, clone(*args), clone(x.name), assocArgs);
-        };
-    };
-    if size(&x.args) = 0 { return withTy(st, r); };
-    newArgs = [];
-    changed = false;
-    for a in &x.args {
-        if !isNonTypeKind(kindOf(&st, a)) || kindOf(&st, a) = TyKind::IfaceTrait {
-            st = qualifySelfProjs(st, a, tname, args);
-            if st.ty != a { changed = true; };
-            newArgs.push(st.ty);
-        } else {
-            newArgs.push(a);
-        };
-    };
-    if !changed { return withTy(st, r); };
-    return addTy(st, Ty { args: newArgs, ..x });
-};
-
 // The bound p: tname<args> as an impl of the trait for p's owner (parameterOwner), with each function of the trait as
 // <owner as traitSpec>::f
 fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -> St ~ {
@@ -11505,6 +11624,8 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
     st = recordImplSpec(st, tname, &traitSpec, &owner);
     tpIdxBa = st.traitParams.lookupIndex(tname);
     params = if tpIdxBa >= 0 { clone(*st.traitParams.valueRefAt(tpIdxBa)) } else { [] };
+    baiPlan = buildTraitSubstPlan(&st, &params, args);
+    baiQual = !(*p).eqStr("Self");
     tfIdxBa = st.traitFns.lookupIndex(tname);
     traitFnsBa = if tfIdxBa >= 0 { clone(*st.traitFns.valueRefAt(tfIdxBa)) } else { [] };
     for f in &traitFnsBa {
@@ -11512,17 +11633,21 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         fname = nameText(&st.nodes, tf.n);
         fs = fnSigOf(&mut st, tf.ps, tf.sig);
         ptys = [];
-        // (the trait's parameters first and then Self, so that a type parameter named like one of them is put in once)
+        // Simultaneous substitution of Self -> pty and trait params -> args (avoiding capture in either direction).
         for q in &fs.ptys {
-            st = substTraitArgs(st, &params, args, q);
-            if !(*p).eqStr("Self") { st = qualifySelfProjs(st, st.ty, tname, args); };
-            st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+            st = if baiQual {
+                substWithPlanWithQual(st, pty, &baiPlan, tname, args, q)
+            } else {
+                substWithPlan(st, pty, &baiPlan, q)
+            };
             if st.hasProjections { st = normalizeTy(st, st.ty); };
             ptys.push(st.ty);
         };
-        st = substTraitArgs(st, &params, args, fs.rty);
-        if !(*p).eqStr("Self") { st = qualifySelfProjs(st, st.ty, tname, args); };
-        st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+        st = if baiQual {
+            substWithPlanWithQual(st, pty, &baiPlan, tname, args, fs.rty)
+        } else {
+            substWithPlan(st, pty, &baiPlan, fs.rty)
+        };
         if st.hasProjections { st = normalizeTy(st, st.ty); };
         boundRetTy = st.ty;
         let boundWrites: List<String> = [];
@@ -11577,9 +11702,11 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
     for tc in &traitConstsBa {
         tcc = codecTypeAt(&st.nodes, tc.tyNode);
         tccT = fromCodec(&mut st, &tcc);
-        st = substTraitArgs(st, &params, args, tccT);
-        if !(*p).eqStr("Self") { st = qualifySelfProjs(st, st.ty, tname, args); };
-        st = substSelfAs(st, String::fromStr("Self"), pty, st.ty);
+        st = if baiQual {
+            substWithPlanWithQual(st, pty, &baiPlan, tname, args, tccT)
+        } else {
+            substWithPlan(st, pty, &baiPlan, tccT)
+        };
         if st.hasProjections { st = normalizeTy(st, st.ty); };
         cRetTy = st.ty;
         cMethod = catStrS("$const$", clone(tc.name));
