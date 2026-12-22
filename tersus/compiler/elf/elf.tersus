@@ -7,7 +7,8 @@ import std::os::linux { SealedMemfd };
 struct AuditResult { pub ok: Bool, pub code: Int, pub error: String };
 impl Clone for AuditResult { };
 
-fn nameChunk() -> Int [{ }] [{ affirm return = 4096; }] { return 4096; };
+const ElfNameChunk: Int = 4096;
+const ElfWindowSize: Int = 65536;
 
 fn auditOk() -> AuditResult ~ {
     return AuditResult { ok: true, code: 0, error: String::new() };
@@ -57,22 +58,6 @@ impl ElfReader for SealedMemfd {
     };
 };
 
-fn readExactAt<R: ElfReader>(src: &R, offset: Int, count: Int) -> Option<List<Byte>>
-[{ affirm offset >= 0; affirm count >= 0; }] [{ }] ~ {
-    let out: List<Byte> = List::withCapacity(count);
-    done = 0;
-    while done < count [{ affirm done >= 0; affirm done <= count; }] shrinks count - done {
-        want = count - done;
-        r = src.elfReadAt(offset + done, &mut out, want);
-        if r is Result::Err { return Option::None; };
-        got = (r as Result::Ok).value;
-        if got <= 0 || got > want { return Option::None; };
-        done = done + got;
-    };
-    if size(&out) != count { return Option::None; };
-    return Option::Some { value: out };
-};
-
 fn byteAt(buf: &List<Byte>, off: Int) -> Int [{ affirm off >= 0; }] [{ }] {
     if off < 0 || off >= size(buf) { return 0; };
     return toInt(get(buf, off));
@@ -92,70 +77,234 @@ fn load64(buf: &List<Byte>, off: Int) -> Int [{ affirm off >= 0; }] [{ }] {
     return load32(buf, off) + hi * 4294967296;
 };
 
-fn nameEquals<'a>(buf: &List<Byte>, n: Int, lit: &Str<'a>) -> Bool [{ affirm n >= 0; }] [{ }] ~ {
+fn nameEqualsAt<'a>(buf: &List<Byte>, start: Int, n: Int, lit: &Str<'a>) -> Bool
+[{ affirm start >= 0; affirm n >= 0; }] [{ }] ~ {
     m = lit.bytes.len;
-    if n != m || n > size(buf) { return false; };
+    if n != m || start > size(buf) || n > size(buf) - start { return false; };
     for i in 0..m {
-        if get(buf, i) != lit.get(i) { return false; };
+        if get(buf, start + i) != lit.get(i) { return false; };
     };
     return true;
 };
 
-fn forbiddenSymbol(buf: &List<Byte>, n: Int) -> Bool [{ affirm n >= 0; }] [{ }] ~ {
-    if nameEquals(buf, n, "__libc_start_main") { return true; };
-    if nameEquals(buf, n, "malloc") { return true; };
-    if nameEquals(buf, n, "free") { return true; };
-    if nameEquals(buf, n, "realloc") { return true; };
-    if nameEquals(buf, n, "calloc") { return true; };
-    if nameEquals(buf, n, "printf") { return true; };
-    if nameEquals(buf, n, "fopen") { return true; };
-    if nameEquals(buf, n, "exit") { return true; };
-    if nameEquals(buf, n, "abort") { return true; };
+fn forbiddenSymbolAt(buf: &List<Byte>, start: Int, n: Int) -> Bool
+[{ affirm start >= 0; affirm n >= 0; }] [{ }] ~ {
+    if nameEqualsAt(buf, start, n, "__libc_start_main") { return true; };
+    if nameEqualsAt(buf, start, n, "malloc") { return true; };
+    if nameEqualsAt(buf, start, n, "free") { return true; };
+    if nameEqualsAt(buf, start, n, "realloc") { return true; };
+    if nameEqualsAt(buf, start, n, "calloc") { return true; };
+    if nameEqualsAt(buf, start, n, "printf") { return true; };
+    if nameEqualsAt(buf, start, n, "fopen") { return true; };
+    if nameEqualsAt(buf, start, n, "exit") { return true; };
+    if nameEqualsAt(buf, start, n, "abort") { return true; };
     return false;
 };
 
-struct NameScan { pub code: Int, pub name: List<Byte> };
-impl Clone for NameScan { };
-
-fn scanName<R: ElfReader>(src: &R, offset: Int, limit: Int) -> NameScan
-[{ affirm offset >= 0; affirm limit > 0; }] [{ }] ~ {
-    scanned = 0;
-    let prefix: List<Byte> = [];
-    while scanned < limit [{ affirm scanned >= 0; affirm scanned <= limit; }] shrinks limit - scanned {
-        rem = limit - scanned;
-        want = if rem > nameChunk() { nameChunk() } else { rem };
-        if want <= 0 { return NameScan { code: 0 - 1, name: [] }; };
-        let chunk: List<Byte> = [];
-        r = src.elfReadAt(offset + scanned, &mut chunk, want);
-        if r is Result::Err { return NameScan { code: 0 - 1, name: [] }; };
-        got = (r as Result::Ok).value;
-        if got <= 0 || got > want || got > rem || got > size(&chunk) {
-            return NameScan { code: 0 - 1, name: [] };
-        };
-        for i in 0..got {
-            b = get(&chunk, i);
-            if toInt(b) = 0 {
-                return NameScan { code: scanned + i, name: prefix };
-            };
-            if size(&prefix) < nameChunk() {
-                prefix.push(b);
-            };
-        };
-        scanned = scanned + got;
+// Preserves heap capacity without calling std::core::storage::listClear, whose listTruncate<Byte>
+// instantiation currently hits the validator saturation budget on List<Byte>'s filled-range invariant.
+// For Copy Byte, LLVM -O2 collapses this loop to storing len = 0.
+fn clearBytes(dst: &mut List<Byte>) -> Int writes(dst) [{ }] [{ affirm size(*dst) = 0; }] {
+    while size(dst) > 0 [{ affirm size(*dst) >= 0; }] shrinks size(*dst) {
+        dp = dst.pop();
     };
-    return NameScan { code: 0 - 3, name: [] };
+    return 0;
 };
 
-fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
+fn scanNulInBuf(buf: &List<Byte>, start: Int, take: Int) -> Int
+[{ affirm start >= 0; affirm take >= 0; affirm start <= size(buf); affirm take <= size(buf) - start; }]
+[{ affirm return >= 0; affirm return <= take; }] ~ {
+    i = 0;
+    while i < take [{ affirm i >= 0; affirm i <= take; }] shrinks take - i {
+        if toInt(get(buf, start + i)) = 0 {
+            return i;
+        };
+        i = i + 1;
+    };
+    return take;
+};
+
+fn appendBufSlice(src: &List<Byte>, start: Int, count: Int, dst: &mut List<Byte>) -> Int
+writes(dst)
+[{ affirm start >= 0; affirm count >= 0; affirm start <= size(src); affirm count <= size(src) - start; }]
+[{ }] ~ {
+    for k in 0..count {
+        nb = get(src, start + k);
+        dst.push(nb);
+    };
+    return 0;
+};
+
+fn readExactIntoSrc<R: ElfReader>(src: &R, offset: Int, count: Int, dst: &mut List<Byte>) -> Bool
+    writes(dst)
+    [{ affirm offset >= 0; affirm count >= 0; }] [{ }] ~
+{
+    dClr = clearBytes(dst);
+    done = 0;
+    while done < count [{ affirm done >= 0; affirm done <= count; }] shrinks count - done {
+        want = count - done;
+        r = src.elfReadAt(offset + done, dst, want);
+        if r is Result::Err { return false; };
+        got = (r as Result::Ok).value;
+        if got <= 0 || got > want { return false; };
+        done = done + got;
+    };
+    return size(dst) = count;
+};
+
+struct ElfWindow {
+    pub buf: List<Byte>,
+    pub winStart: Int,
+    pub winLen: Int,
+    pub nameBuf: List<Byte>,
+};
+
+// Reuses a single read window buffer across `.strtab` symbol name scans to avoid per-symbol pread/alloc churn.
+struct BufferedElfReader<'r, R: ElfReader> {
+    pub src: &'r R,
+    pub win: ElfWindow,
+};
+
+impl<'r, R: ElfReader> BufferedElfReader<'r, R> {
+    fn new(src: &'r R) -> BufferedElfReader<'r, R> from src ~ {
+        return BufferedElfReader {
+            src: &src,
+            win: ElfWindow {
+                buf: List::withCapacity(ElfWindowSize),
+                winStart: 0,
+                winLen: 0,
+                nameBuf: List::withCapacity(64),
+            },
+        };
+    };
+
+    fn audit(self: Self) -> AuditResult ~ {
+        BufferedElfReader { src: rsrc, win: win } = self;
+        return auditBufferedElf(rsrc, win);
+    };
+};
+
+fn loadElfWindow<R: ElfReader>(src: &R, win: &mut ElfWindow, baseOff: Int, baseSize: Int, targetOff: Int) -> Bool
+    writes(win)
+    [{ affirm baseOff >= 0; affirm baseSize > 0; affirm targetOff >= baseOff; affirm targetOff < baseOff + baseSize; }] [{ }] ~
+{
+    if (*win).winLen > 0 && (*win).winLen <= size(&(*win).buf)
+        && targetOff >= (*win).winStart && targetOff < (*win).winStart + (*win).winLen {
+        return true;
+    };
+    rel = targetOff - baseOff;
+    alignedRel = (rel / ElfWindowSize) * ElfWindowSize;
+    fetchOff = baseOff + alignedRel;
+    avail = baseSize - alignedRel;
+    want = if avail > ElfWindowSize { ElfWindowSize } else { avail };
+    if fetchOff < 0 || want <= 0 { return false; };
+    dClr = clearBytes(&mut (*win).buf);
+    r = src.elfReadAt(fetchOff, &mut (*win).buf, want);
+    if r is Result::Err {
+        (*win).winLen = 0;
+        return false;
+    };
+    got = (r as Result::Ok).value;
+    if got <= 0 || got > want || got > size(&(*win).buf) {
+        (*win).winLen = 0;
+        return false;
+    };
+    (*win).winStart = fetchOff;
+    (*win).winLen = got;
+    if targetOff >= (*win).winStart && targetOff < (*win).winStart + (*win).winLen {
+        return true;
+    };
+    remDirect = (baseOff + baseSize) - targetOff;
+    want2 = if remDirect > ElfWindowSize { ElfWindowSize } else { remDirect };
+    if want2 <= 0 {
+        (*win).winLen = 0;
+        return false;
+    };
+    dClr2 = clearBytes(&mut (*win).buf);
+    r2 = src.elfReadAt(targetOff, &mut (*win).buf, want2);
+    if r2 is Result::Err {
+        (*win).winLen = 0;
+        return false;
+    };
+    got2 = (r2 as Result::Ok).value;
+    if got2 <= 0 || got2 > want2 || got2 > size(&(*win).buf) {
+        (*win).winLen = 0;
+        return false;
+    };
+    (*win).winStart = targetOff;
+    (*win).winLen = got2;
+    return true;
+};
+
+fn checkElfSymbolName<R: ElfReader>(src: &R, win: &mut ElfWindow, strOff: Int, strSize: Int, stName: Int) -> Int
+    writes(win)
+    [{ affirm strOff >= 0; affirm strSize > 0; affirm stName >= 0; affirm stName < strSize; }] [{ }] ~
+{
+    offset = strOff + stName;
+    limit = strSize - stName;
+    scanned = 0;
+    while scanned < limit [{ affirm scanned >= 0; affirm scanned <= limit; }] shrinks limit - scanned {
+        curOff = offset + scanned;
+        if curOff < strOff || curOff >= strOff + strSize { return 2; };
+        if !loadElfWindow(src, win, strOff, strSize, curOff) { return 2; };
+        relInBuf = curOff - (*win).winStart;
+        winAvail = (*win).winLen - relInBuf;
+        rem = limit - scanned;
+        take = if winAvail < rem { winAvail } else { rem };
+        bufLen = size(&(*win).buf);
+        if take <= 0 || take > rem || relInBuf < 0 || relInBuf > bufLen || take > bufLen - relInBuf {
+            return 2;
+        };
+        i = scanNulInBuf(&(*win).buf, relInBuf, take);
+        if i < take {
+            totalLen = scanned + i;
+            if totalLen < ElfNameChunk {
+                if scanned = 0 {
+                    if forbiddenSymbolAt(&(*win).buf, relInBuf, i) { return 8; };
+                } else {
+                    remCap0 = ElfNameChunk - size(&(*win).nameBuf);
+                    if remCap0 > 0 {
+                        copy0 = if i < remCap0 { i } else { remCap0 };
+                        tmpNb0 = mem::replace(&mut (*win).nameBuf, []);
+                        if relInBuf <= size(&(*win).buf) && copy0 <= size(&(*win).buf) - relInBuf {
+                            dA0 = appendBufSlice(&(*win).buf, relInBuf, copy0, &mut tmpNb0);
+                        };
+                        (*win).nameBuf = tmpNb0;
+                    };
+                    if forbiddenSymbolAt(&(*win).nameBuf, 0, size(&(*win).nameBuf)) { return 8; };
+                };
+            };
+            return 0;
+        };
+        if scanned = 0 {
+            dC = clearBytes(&mut (*win).nameBuf);
+        };
+        remCap = ElfNameChunk - size(&(*win).nameBuf);
+        if remCap > 0 {
+            copyN = if take < remCap { take } else { remCap };
+            tmpNb1 = mem::replace(&mut (*win).nameBuf, []);
+            if relInBuf <= size(&(*win).buf) && copyN <= size(&(*win).buf) - relInBuf {
+                dA1 = appendBufSlice(&(*win).buf, relInBuf, copyN, &mut tmpNb1);
+            };
+            (*win).nameBuf = tmpNb1;
+        };
+        scanned = scanned + take;
+    };
+    return 4;
+};
+
+fn auditBufferedElf<R: ElfReader>(src: &R, winIn: ElfWindow) -> AuditResult ~ {
+    win = winIn;
     lr = src.elfLen();
     if lr is Result::Err { return auditErr(2, String::fromStr("elf-audit: cannot measure the file")); };
     fileSize = (lr as Result::Ok).value;
     if fileSize < 0 { return auditErr(2, String::fromStr("elf-audit: cannot measure the file")); };
     if fileSize < 64 { return auditErr(4, String::fromStr("elf-audit: truncated before a complete ELF64 header")); };
 
-    ehdrOpt = readExactAt(src, 0, 64);
-    if ehdrOpt is Option::None { return auditErr(2, String::fromStr("elf-audit: cannot read the ELF header")); };
-    ehdr = (ehdrOpt as Option::Some).value;
+    let ehdr: List<Byte> = List::withCapacity(64);
+    if !readExactIntoSrc(src, 0, 64, &mut ehdr) {
+        return auditErr(2, String::fromStr("elf-audit: cannot read the ELF header"));
+    };
 
     if byteAt(&ehdr, 0) != 127
         || byteAt(&ehdr, 1) != 69
@@ -190,9 +339,10 @@ fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
         return auditErr(4, String::fromStr("elf-audit: section header table runs past the end of the file"));
     };
 
-    phOpt = readExactAt(src, phoff, phnum * 56);
-    if phOpt is Option::None { return auditErr(2, String::fromStr("elf-audit: cannot read the program headers")); };
-    phBuf = (phOpt as Option::Some).value;
+    let phBuf: List<Byte> = List::withCapacity(phnum * 56);
+    if !readExactIntoSrc(src, phoff, phnum * 56, &mut phBuf) {
+        return auditErr(2, String::fromStr("elf-audit: cannot read the program headers"));
+    };
     for i in 0..phnum {
         p = i * 56;
         pType = load32(&phBuf, p);
@@ -216,9 +366,10 @@ fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
         };
     };
 
-    shOpt = readExactAt(src, shoff, shnum * 64);
-    if shOpt is Option::None { return auditErr(2, String::fromStr("elf-audit: cannot read the section headers")); };
-    shBuf = (shOpt as Option::Some).value;
+    let shBuf: List<Byte> = List::withCapacity(shnum * 64);
+    if !readExactIntoSrc(src, shoff, shnum * 64, &mut shBuf) {
+        return auditErr(2, String::fromStr("elf-audit: cannot read the section headers"));
+    };
     symOff = 0;
     symSize = 0;
     symLink = 0 - 1;
@@ -265,6 +416,7 @@ fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
         return auditErr(4, String::fromStr("elf-audit: symbol table field out of range"));
     };
 
+    let symBuf: List<Byte> = List::withCapacity(512 * 24);
     done = 0;
     while done < symCount [{ affirm done >= 0; affirm done <= symCount; }] shrinks symCount - done {
         remaining = symCount - done;
@@ -273,11 +425,9 @@ fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
         if chunk <= 0 || chunk > remaining || chunkOffset < 0 {
             return auditErr(4, String::fromStr("elf-audit: symbol table field out of range"));
         };
-        symOpt = readExactAt(src, chunkOffset, chunk * 24);
-        if symOpt is Option::None {
+        if !readExactIntoSrc(src, chunkOffset, chunk * 24, &mut symBuf) {
             return auditErr(2, String::fromStr("elf-audit: cannot read the symbol table"));
         };
-        symBuf = (symOpt as Option::Some).value;
         for j in 0..chunk {
             e = j * 24;
             stName = load32(&symBuf, e);
@@ -289,19 +439,19 @@ fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
                 if stShndx = 0 {
                     return auditErr(7, String::fromStr("elf-audit: has an undefined symbol"));
                 };
-                ns = scanName(src, strOff + stName, strSize - stName);
-                if ns.code = 0 - 1 { return auditErr(2, String::fromStr("elf-audit: cannot read a symbol name")); };
-                if ns.code = 0 - 3 { return auditErr(4, String::fromStr("elf-audit: unterminated symbol name")); };
-                if ns.code >= 0 && ns.code < nameChunk() {
-                    if forbiddenSymbol(&ns.name, ns.code) {
-                        return auditErr(8, String::fromStr("elf-audit: links a forbidden C runtime symbol"));
-                    };
-                };
+                symStatus = checkElfSymbolName(src, &mut win, strOff, strSize, stName);
+                if symStatus = 2 { return auditErr(2, String::fromStr("elf-audit: cannot read a symbol name")); };
+                if symStatus = 4 { return auditErr(4, String::fromStr("elf-audit: unterminated symbol name")); };
+                if symStatus = 8 { return auditErr(8, String::fromStr("elf-audit: links a forbidden C runtime symbol")); };
             };
         };
         done = done + chunk;
     };
     return auditOk();
+};
+
+fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
+    return BufferedElfReader::new(src).audit();
 };
 
 fn auditElfSealedMemfd(mfd: &SealedMemfd) -> AuditResult ~ {
