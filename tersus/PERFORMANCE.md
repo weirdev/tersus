@@ -87,6 +87,12 @@ CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero 
    python3 scripts/perf_guard.py ab --base-bin /path/to/master-tersus --head-bin ./tersus --bootstrap
    ```
 
+### F0 unit lowering
+
+`lowerUnit` returns System-owned MIR to a worker. `lowerUnitAndPrint` formats and reorders in the caller's Arena, prints the whole frame, then resets it. Both consume the joined System node list. When changing this path, check both writer and `reorderArena` specializations in emitted frontend IR and the System list drop in each writer. An empty Arena after reset alone cannot detect a switch to System formatting.
+
+Run `bash scripts/check-f0-lower-arena.sh ./tersus` for the typed rejection cases and two exact streamed replies. The optional second argument selects another `tersus/` source root for comparison.
+
 ### Updating `bootstrap/perf_budgets.json`
 - When an optimization reduces IR size or allocations significantly, tighten the baselines/ceilings in `bootstrap/perf_budgets.json` (typical headroom: +15% on IR bytes/`llvm.memcpy`/allocs/bytes, +25% with a +3 floor on `large`).
 - If a feature PR legitimately needs a higher budget, update `bootstrap/perf_budgets.json` in the same PR and explain the increase in the PR summary.
