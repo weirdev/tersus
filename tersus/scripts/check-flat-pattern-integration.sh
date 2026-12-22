@@ -69,10 +69,12 @@ run_zero() {
     fi
 }
 
-# Run the heavy compiler+MIR projection fixture in parallel with the codec/coverage/corpus checks.
+# Run the heavy compiler+MIR fixtures and codec/coverage/corpus checks in parallel,
+# keeping per-subshell validator concurrency bounded so 4-core CI runners do not thrash.
 (
     set -euo pipefail
     export TERSUS_VALIDATOR_BIN="$VAL_BIN"
+    export TERSUS_VAL_WORKERS=2
     run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
         --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/flat_pattern_projection.tersus
 ) > "$WORK_TMP/proj.log" 2>&1 &
@@ -80,6 +82,7 @@ p_proj=$!
 
 (
     set -euo pipefail
+    export TERSUS_VAL_WORKERS=1
     # Build flat_pattern_codec once and execute the native binary for all 5 modes (default, print, push, read x2).
     CODEC_BIN="$WORK_TMP/flat_pattern_codec"
     "$compiler" -O1 --package-root data="$PWD/lib/data" --freestanding-checked build tests/integration/flat_pattern_codec.tersus -o "$CODEC_BIN"
@@ -130,6 +133,7 @@ p_rest=$!
 (
     set -euo pipefail
     export TERSUS_VALIDATOR_BIN="$VAL_BIN"
+    export TERSUS_VAL_WORKERS=2
     run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
         --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/loop_cutpoint_validation.tersus
 ) > "$WORK_TMP/loop.log" 2>&1 &
@@ -137,6 +141,7 @@ p_loop=$!
 
 (
     set -euo pipefail
+    export TERSUS_VAL_WORKERS=1
     # The ordinary corpus shards do not enable heap checking.
     "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
     "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
