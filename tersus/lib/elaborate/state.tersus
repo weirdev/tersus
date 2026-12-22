@@ -80,6 +80,9 @@ enum TyKind {
     LifetimeStatic,
     LifetimeParam,
     LifetimeVar,
+    IfaceParam,
+    IfaceTrait,
+    IfaceVar,
     ValueError,
     Dynamic,
     Invalid,
@@ -96,8 +99,11 @@ fn isRegionKind(k: TyKind) -> Bool [{ }] [{ }] {
 fn isLifetimeKind(k: TyKind) -> Bool [{ }] [{ }] {
     return k = TyKind::LifetimeScoped || k = TyKind::LifetimeStatic || k = TyKind::LifetimeParam || k = TyKind::LifetimeVar;
 };
+fn isInterfaceKind(k: TyKind) -> Bool [{ }] [{ }] {
+    return k = TyKind::IfaceParam || k = TyKind::IfaceTrait || k = TyKind::IfaceVar;
+};
 fn isNonTypeKind(k: TyKind) -> Bool [{ }] [{ }] {
-    return isSizeKind(k) || k = TyKind::SizeAssoc || isRegionKind(k) || isLifetimeKind(k);
+    return isSizeKind(k) || k = TyKind::SizeAssoc || isRegionKind(k) || isLifetimeKind(k) || isInterfaceKind(k);
 };
 
 // A function of an impl, as the checks against its trait read it
@@ -1130,6 +1136,58 @@ fn isRegion(st: &St, t: Int) -> Bool ~ {
 fn isLifetime(st: &St, t: Int) -> Bool ~ {
     return isLifetimeKind(kindOf(st, t));
 };
+fn isInterface(st: &St, t: Int) -> Bool ~ {
+    return isInterfaceKind(kindOf(st, t));
+};
+fn iParam(st: St, name: String) -> St ~ {
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::IfaceParam, name: name, args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
+};
+fn iTrait(st: St, name: String, traitArgs: List<Int>, eqNames: List<String>, eqTypes: List<Int>) -> St ~ {
+    allArgs = [];
+    for a in &traitArgs { allArgs.push(a); };
+    for e in &eqTypes { allArgs.push(e); };
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::IfaceTrait, name: name, args: allArgs, n: size(&traitArgs), flag: false, sizes: [], types: eqNames }); return st;
+};
+fn freshInterface(st: St) -> St ~ {
+    n = st.next;
+    stu6 = n + 1; st.next = stu6;
+    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::IfaceVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] }); return st;
+};
+fn interfaceText(st: &St, t: Int, deep: Bool) -> String ~ {
+    r = if deep { resolve(st, t) } else { t };
+    x = tyAt(st, r);
+    if x.kind = TyKind::IfaceParam { return clone(x.name); };
+    if x.kind = TyKind::IfaceVar { return catStrS("?i", intText(x.n)); };
+    if x.kind = TyKind::IfaceTrait {
+        na = if x.n > 0 { x.n } else { 0 };
+        ne = size(&x.types);
+        if na <= 0 && ne <= 0 { return clone(x.name); };
+        out = clone(x.name);
+        d0 = out.pushByte(toByte(60));
+        em = 0;
+        for i in 0..na {
+            if i < size(&x.args) {
+                if em > 0 { d1 = out.pushStrView(", "); };
+                argStr = render(st, get(&x.args, i));
+                d2 = out.pushStr(&argStr);
+                em = em + 1;
+            };
+        };
+        for j in 0..ne {
+            if na + j < size(&x.args) {
+                if em > 0 { d3 = out.pushStrView(", "); };
+                d4 = out.pushStr(get(&x.types, j));
+                d5 = out.pushStrView(" = ");
+                eqStr = render(st, get(&x.args, na + j));
+                d6 = out.pushStr(&eqStr);
+                em = em + 1;
+            };
+        };
+        d7 = out.pushByte(toByte(62));
+        return out;
+    };
+    return String::new();
+};
 fn lScoped(st: St) -> St ~ {
     dAt9 = addTyIn(&mut st, Ty { kind: TyKind::LifetimeScoped, name: String::fromStr("'_"), args: [], n: 0, flag: false, sizes: [], types: [] }); return st;
 };
@@ -2021,7 +2079,7 @@ fn resolve(st: &St, t: Int) -> Int ~ {
         if r < 0 || r >= size(&st.tys) { return r; };
         tr = &get(st.tys, r);
         k = (*tr).kind;
-        if k = TyKind::Var && st.subst.size() > 0 {
+        if (k = TyKind::Var || k = TyKind::IfaceVar) && st.subst.size() > 0 {
             next = HashMap::lookup(&st.subst, (*tr).n, 0 - 1);
             if next >= 0 { r = next; } else { going = false; };
         } else if k = TyKind::SizeVar && st.sizeSubst.size() > 0 {
@@ -2131,11 +2189,12 @@ fn occurs(st: &St, v: Int, t: Int) -> Bool ~ {
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
     tr = &get(st.tys, r);
-    if (*tr).kind = TyKind::Var { return (*tr).n = v; };
+    if (*tr).kind = TyKind::Var || (*tr).kind = TyKind::IfaceVar { return (*tr).n = v; };
     n = size(&(*tr).args);
     for i in 0..n {
         a = get(&(*tr).args, i);
-        if !isNonTypeKind(kindOf(st, a)) && occurs(st, v, a) { return true; };
+        ak = kindOf(st, a);
+        if (!isNonTypeKind(ak) || ak = TyKind::IfaceTrait || ak = TyKind::IfaceVar) && occurs(st, v, a) { return true; };
     };
     return false;
 };
@@ -2232,7 +2291,31 @@ fn unifyArg(st: St, a: Int, b: Int) -> St ~ {
     la = isLifetime(st, a);
     lb = isLifetime(st, b);
     if la && lb { return unifyLifetime(st, a, b); };
-    if !sa && !sb && !ra && !rb && !la && !lb { return unify(st, a, b); };
+    ia = isInterface(st, a);
+    ib = isInterface(st, b);
+    if ia && ib { return unifyInterface(st, a, b); };
+    if !sa && !sb && !ra && !rb && !la && !lb && !ia && !ib { return unify(st, a, b); };
+    st.ok = false; return st;
+};
+fn unifyInterface(st: St, a: Int, b: Int) -> St ~ {
+    x = resolve(&st, a);
+    y = resolve(&st, b);
+    if x = y { st.ok = true; return st; };
+    tx = tyAt(&st, x);
+    ty = tyAt(&st, y);
+    if tx.kind = TyKind::IfaceVar {
+        if occurs(&st, tx.n, y) { st.ok = false; return st; };
+        return bindVar(st, tx.n, y);
+    };
+    if ty.kind = TyKind::IfaceVar {
+        if occurs(&st, ty.n, x) { st.ok = false; return st; };
+        return bindVar(st, ty.n, x);
+    };
+    if tx.kind = TyKind::IfaceParam && ty.kind = TyKind::IfaceParam { st.ok = tx.name = ty.name; return st; };
+    if tx.kind = TyKind::IfaceTrait && ty.kind = TyKind::IfaceTrait {
+        if tx.name != ty.name || tx.n != ty.n || size(&tx.args) != size(&ty.args) || tx.types != ty.types { st.ok = false; return st; };
+        return unifyTyArgsN(st, x, y, size(&tx.args), false);
+    };
     st.ok = false; return st;
 };
 fn unifyTyArgsN(st: St, x: Int, y: Int, n: Int, args: Bool) -> St ~ {
@@ -2263,6 +2346,7 @@ fn renderArgText(st: &St, a: Int) -> String ~ {
     if isSize(st, a) { return renderSize(st, a); };
     if isRegion(st, a) { return regionText(st, a, true); };
     if isLifetime(st, a) { return lifetimeText(st, a, true); };
+    if isInterface(st, a) { return interfaceText(st, a, true); };
     return render(st, a);
 };
 
@@ -2310,7 +2394,7 @@ fn projOwnerKey(st: &St, t: Int) -> String ~ {
 fn tyContainsVar(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
-    if x.kind = TyKind::Var || x.kind = TyKind::SizeVar || x.kind = TyKind::LifetimeVar { return true; };
+    if x.kind = TyKind::Var || x.kind = TyKind::SizeVar || x.kind = TyKind::LifetimeVar || x.kind = TyKind::IfaceVar { return true; };
     for a in &x.args { if tyContainsVar(st, a) { return true; }; };
     return false;
 };
@@ -2972,6 +3056,7 @@ fn patBindKey(kind: TyKind, name: &String) -> String ~ {
     if kind = TyKind::SizeParam { return catStrS("$s$", clone(name)); };
     if kind = TyKind::RegionParam { return catStrS("$r$", clone(name)); };
     if kind = TyKind::LifetimeParam { return catStrS("$l$", clone(name)); };
+    if kind = TyKind::IfaceParam { return catStrS("^", clone(name)); };
     return clone(name);
 };
 
@@ -2985,10 +3070,11 @@ fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<In
     ax = (ar as Option::Some).value;
     pk0 = (*px).kind;
     ak0 = (*ax).kind;
-    if pk0 = TyKind::Param || pk0 = TyKind::SizeParam || pk0 = TyKind::RegionParam || pk0 = TyKind::LifetimeParam {
+    if pk0 = TyKind::Param || pk0 = TyKind::SizeParam || pk0 = TyKind::RegionParam || pk0 = TyKind::LifetimeParam || pk0 = TyKind::IfaceParam {
         kindOk = if pk0 = TyKind::Param { !isNonTypeKind(ak0) }
             else if pk0 = TyKind::SizeParam { isSize(st, a) }
             else if pk0 = TyKind::RegionParam { isRegion(st, a) }
+            else if pk0 = TyKind::IfaceParam { isInterface(st, a) }
             else { isLifetime(st, a) };
         if !kindOk { return PatMatchOut { ok: false, names: names, vals: vals }; };
         bkey = patBindKey(pk0, &(*px).name);
@@ -3057,7 +3143,7 @@ fn substAssocTyIn(st: &mut St, t: Int, names: &List<String>, vals: &List<Int>) -
     if size(names) = 0 { (*st).ty = t; return t; };
     r = resolve(st, t);
     k = kindOf(st, r);
-    if k = TyKind::Param || k = TyKind::SizeParam || k = TyKind::RegionParam || k = TyKind::LifetimeParam {
+    if k = TyKind::Param || k = TyKind::SizeParam || k = TyKind::RegionParam || k = TyKind::LifetimeParam || k = TyKind::IfaceParam {
         hit = 0 - 1;
         xr = tyRef(st, r);
         if xr is Option::Some {
@@ -3412,7 +3498,7 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
         changed = false;
         for a in &x.args {
             ak = kindOf(&st, a);
-            if !isNonTypeKind(ak) {
+            if !isNonTypeKind(ak) || ak = TyKind::IfaceTrait {
                 st = normalizeTyGo(st, a, clone(stack), fuel);
                 if st.status != 0 { return st; };
                 if st.ty != a { changed = true; };
@@ -3438,7 +3524,8 @@ fn normalizeTyGo(st: St, t: Int, stack: List<String>, fuel: Int) -> St ~ {
     i = 1;
     while i < size(&x.args) [{ affirm i >= 1; }] ~ {
         a = get(&x.args, i);
-        if !isNonTypeKind(kindOf(&st, a)) {
+        ak2 = kindOf(&st, a);
+        if !isNonTypeKind(ak2) || ak2 = TyKind::IfaceTrait {
             st = normalizeTyGo(st, a, clone(stack), fuel);
             if st.status != 0 { return st; };
             newArgs.push(st.ty);
@@ -3945,6 +4032,7 @@ fn instanceTextWith(st: &St, t: Int, deep: Bool, includeLocalId: Bool) -> String
             };
         }
         else if isLifetime(st, a) { parts.push(lifetimeText(st, a, deep)); }
+        else if isInterface(st, a) { parts.push(interfaceText(st, a, deep)); }
         else { parts.push(instanceArgNameWith(st, a, deep, includeLocalId)); };
     };
     if size(parts) = 0 { return clone((*x).name); };
@@ -4032,6 +4120,7 @@ fn typeNameText(st: &St, t: Int, deep: Bool) -> String ~ {
     if !(xr is Option::Some) { return String::fromStr("?0"); };
     x = (xr as Option::Some).value;
     k = (*x).kind;
+    if isInterfaceKind(k) { return interfaceText(st, r, deep); };
     if k = TyKind::Int { return String::fromStr("Int"); };
     if k = TyKind::Byte { return String::fromStr("Byte"); };
     if k = TyKind::Bool { return String::fromStr("Bool"); };
@@ -4141,6 +4230,7 @@ fn renderInstanceText(st: &St, t: Int) -> String ~ {
             if !isImplicitRenderRegion(st, a) { parts.push(regionText(st, a, true)); };
         }
         else if isLifetime(st, a) { parts.push(lifetimeText(st, a, true)); }
+        else if isInterface(st, a) { parts.push(interfaceText(st, a, true)); }
         else if kindOf(st, resolve(st, a)) = TyKind::Param { parts.push(catStrS("'", render(st, a))); }
         else { parts.push(render(st, a)); };
     };
@@ -4155,6 +4245,7 @@ fn render(st: &St, t: Int) -> String ~ {
     if !(xr is Option::Some) { return String::fromStr("?"); };
     x = (xr as Option::Some).value;
     k = (*x).kind;
+    if isInterfaceKind(k) { return interfaceText(st, r, true); };
     if k = TyKind::Int { return String::fromStr("Int"); };
     if k = TyKind::Byte { return String::fromStr("Byte"); };
     if k = TyKind::Bool { return String::fromStr("Bool"); };

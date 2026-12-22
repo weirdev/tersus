@@ -1,7 +1,7 @@
 import std::core::types { Option };
-import data::codec::codec { catStrS, catSStr, catStrings, Token, Size, Region, Type, ClosureMode, closureModeWord, GenericArg, ParamKind, primitiveFromSurfaceName, primitiveToType, sizeToTokens, typeToTokens, namedTypeName, isRegionParamName, boxedClosureKey, Lifetime, isLifetimeParamName, lifetimeToTokens };
+import data::codec::codec { catStrS, catSStr, catStrings, Token, Size, Region, Type, ClosureMode, closureModeWord, GenericArg, Interface, ParamKind, primitiveFromSurfaceName, primitiveToType, sizeToTokens, typeToTokens, namedTypeName, isRegionParamName, isInterfaceParamName, interfaceToTokensWith, boxedClosureKey, Lifetime, isLifetimeParamName, lifetimeToTokens };
 import parser::lexer::lexer as lex;
-import parser::syntax::syntax { ArgV, OneParam, Res, St, atKind, atKindAt, cat3, checkpoint, containsName, eatKind, fail, findGenerics, functionTypeContract, genericsForPath, hasCtor, instanceNameOf, isLifetimeParamNameStr, isTypeParamName, isTypeParamNameStr, nameTok, namedTypeOf, ok, parsePathHead, parseVariable, qualifiedName, resolveSelfName, restore, typeAtOr, typeTokensOf, wordTok };
+import parser::syntax::syntax { ArgV, OneParam, Res, St, atKind, atKindAt, cat3, checkpoint, containsName, eatKind, fail, findGenerics, functionTypeContract, genericsForPath, hasCtor, hasInterfaceParam, instanceNameOf, isLifetimeParamNameStr, isTypeParamName, isTypeParamNameStr, nameTok, namedTypeOf, noInterface, ok, parsePathHead, parseVariable, qualifiedName, resolveSelfName, restore, typeAtOr, typeTokensOf, wordTok };
 
 fn genericArgWireTokens(arg: &GenericArg<Type>) -> List<Token> ~ {
     out = [];
@@ -17,6 +17,10 @@ fn genericArgWireTokens(arg: &GenericArg<Type>) -> List<Token> ~ {
         GenericArg::LifetimeArg { lt: lt } => {
             out.push(wordTok(String::fromStr("lifetime")));
             for tk in lifetimeToTokens(lt) { out.push(clone(tk)); };
+        },
+        GenericArg::InterfaceArg { iface: ifv } => {
+            out.push(wordTok(String::fromStr("interface")));
+            for tk in interfaceToTokensWith(ifv, 64) { out.push(clone(tk)); };
         },
         GenericArg::TypeArg { ty: ty } => {
             out.push(wordTok(String::fromStr("type")));
@@ -171,6 +175,84 @@ fn lifetimeArgument(sourceText: &lex::LexedSource, st: St) -> Res<Lifetime> ~ {
     if t.same("'_") { return ok(s2, Lifetime::LScoped); };
     return ok(s2, Lifetime::LParam { name: t.toString() });
 };
+fn strLessBytes(a: &String, b: &String) -> Bool ~ {
+    na = size(&a.bytes); nb = size(&b.bytes);
+    m = if na < nb { na } else { nb };
+    for i in 0..m {
+        ba = toInt(get(&a.bytes, i)); bb = toInt(get(&b.bytes, i));
+        if ba != bb { return ba < bb; };
+    };
+    return na < nb;
+};
+fn interfaceArgument(sourceText: &lex::LexedSource, st: St) -> Res<Interface<Type>> ~ {
+    s = st;
+    if atKind(sourceText, &s, lex::TokenKind::Ident)
+        && !atKindAt(sourceText, &s, 1, lex::TokenKind::ColonColon)
+        && !atKindAt(sourceText, &s, 1, lex::TokenKind::Lt) {
+        tok = lex::tokStr(sourceText, s.pos).toString();
+        if hasInterfaceParam(&s, &tok) {
+            s.pos = s.pos + 1;
+            return ok(s, Interface::IParam { name: tok });
+        };
+    };
+    qn = qualifiedName(sourceText, s); Res { st: qnState, out: qnOk } = qn;
+    if qnOk is Option::None { return Res<Interface<Type>> { st: qnState, out: Option::None }; };
+    trName = (qnOk as Option::Some).value;
+    s = qnState;
+    args = [];
+    eqNames = [];
+    eqTypes = [];
+    if atKind(sourceText, &s, lex::TokenKind::Lt) {
+        s.pos = s.pos + 1;
+        if !atKind(sourceText, &s, lex::TokenKind::Gt) {
+            iloop = true;
+            while iloop ~ {
+                if atKind(sourceText, &s, lex::TokenKind::Ident)
+                    && atKindAt(sourceText, &s, 1, lex::TokenKind::Eq)
+                    && !atKindAt(sourceText, &s, 2, lex::TokenKind::Eq) {
+                    an = lex::tokStr(sourceText, s.pos).toString();
+                    s.pos = s.pos + 2;
+                    rt = typeAnnotation(sourceText, s); Res { st: rtState, out: rtOk } = rt;
+                    if rtOk is Option::None { return Res<Interface<Type>> { st: rtState, out: Option::None }; };
+                    et = (rtOk as Option::Some).value;
+                    posEq = size(&eqNames);
+                    while posEq > 0 && strLessBytes(&an, get(&eqNames, posEq - 1)) [{ affirm posEq >= 0; affirm posEq <= size(eqNames); }] ~ { posEq = posEq - 1; };
+                    eqNames.push(an);
+                    eqTypes.push(et);
+                    kEq = size(&eqNames) - 1;
+                    while kEq > posEq [{ affirm kEq >= 0; affirm kEq < size(eqNames); }] ~ {
+                        tmpEn = clone(get(&eqNames, kEq - 1));
+                        curEn = clone(get(&eqNames, kEq));
+                        eqNames.set(kEq - 1, curEn);
+                        eqNames.set(kEq, tmpEn);
+                        if kEq < size(&eqTypes) {
+                            tmpEt = clone(get(&eqTypes, kEq - 1));
+                            curEt = clone(get(&eqTypes, kEq));
+                            eqTypes.set(kEq - 1, curEt);
+                            eqTypes.set(kEq, tmpEt);
+                        };
+                        kEq = kEq - 1;
+                    };
+                    s = rtState;
+                } else {
+                    at = typeAnnotation(sourceText, s); Res { st: atState, out: atOk } = at;
+                    if atOk is Option::None { return Res<Interface<Type>> { st: atState, out: Option::None }; };
+                    args.push((atOk as Option::Some).value);
+                    s = atState;
+                };
+                if atKind(sourceText, &s, lex::TokenKind::Comma) {
+                    s.pos = s.pos + 1;
+                    if atKind(sourceText, &s, lex::TokenKind::Gt) { iloop = false; };
+                } else {
+                    iloop = false;
+                };
+            };
+        };
+        if !atKind(sourceText, &s, lex::TokenKind::Gt) { return fail(s, String::fromStr("expected >")); };
+        s.pos = s.pos + 1;
+    };
+    return ok(s, Interface::ITrait { name: trName, args: args, eqNames: eqNames, eqTypes: eqTypes });
+};
 fn regionArgument(sourceText: &lex::LexedSource, st: St) -> Res<Region> ~ {
     if atKind(sourceText, st, lex::TokenKind::KwSelf) {
         st.pos = st.pos + 1; return ok(st, Region::RParam { name: String::fromStr("Self") });
@@ -193,7 +275,7 @@ fn genericArguments(sourceText: &lex::LexedSource, st: St, params: &List<String>
         if !stoppedEarly {
             if isLifetimeParamName(p) {
                 if consumed = 0 && !atKind(sourceText, s, lex::TokenKind::Lifetime) {
-                    args.push(ArgV { isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: Type::TInt });
+                    args.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: Type::TInt });
                 } else {
                     if consumed > 0 {
                         if !atKind(sourceText, s, lex::TokenKind::Comma) { return fail(s, String::fromStr("expected ,")); };
@@ -202,7 +284,7 @@ fn genericArguments(sourceText: &lex::LexedSource, st: St, params: &List<String>
                     lt = lifetimeArgument(sourceText, s); Res { st: ltState, out: ltOk } = lt;
                     if ltOk is Option::None { return Res<List<ArgV>> { st: ltState, out: Option::None }; };
                     s = ltState;
-                    args.push(ArgV { isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: (ltOk as Option::Some).value, ty: Type::TInt });
+                    args.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: (ltOk as Option::Some).value, ty: Type::TInt });
                     consumed = consumed + 1;
                 };
             } else if isRegionParamName(p) && atKind(sourceText, s, lex::TokenKind::Gt) {
@@ -217,25 +299,31 @@ fn genericArguments(sourceText: &lex::LexedSource, st: St, params: &List<String>
                     };
                 };
                 if !stoppedEarly {
-                    if isTypeParamName(p) {
+                    if isInterfaceParamName(p) {
+                        ifc = interfaceArgument(sourceText, s); Res { st: ifcState, out: ifcOk } = ifc;
+                        if ifcOk is Option::None { return Res<List<ArgV>> { st: ifcState, out: Option::None }; };
+                        s = ifcState;
+                        args.push(ArgV { isInterface: true, iface: (ifcOk as Option::Some).value, isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: Type::TInt });
+                        consumed = consumed + 1;
+                    } else if isTypeParamName(p) {
                         t = typeAnnotation(sourceText, s); Res { st: resultPartstState, out: resultPartstOk } = t;
                         if resultPartstOk is Option::None { return Res<List<ArgV>> { st: resultPartstState, out: Option::None }; };
                         resultPartstValue = (resultPartstOk as Option::Some).value;
                         s = resultPartstState;
-                        args.push(ArgV { isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: resultPartstValue });
+                        args.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: resultPartstValue });
                         consumed = consumed + 1;
                     } else if isRegionParamName(p) {
                         rg = regionArgument(sourceText, s); Res { st: rgState, out: rgOk } = rg;
                         if rgOk is Option::None { return Res<List<ArgV>> { st: rgState, out: Option::None }; };
                         s = rgState;
-                        args.push(ArgV { isSize: false, isRegion: true, isLifetime: false, size: Size::SConst { n: 0 }, lifetime: Lifetime::LScoped, region: (rgOk as Option::Some).value, ty: Type::TInt });
+                        args.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: true, isLifetime: false, size: Size::SConst { n: 0 }, lifetime: Lifetime::LScoped, region: (rgOk as Option::Some).value, ty: Type::TInt });
                         consumed = consumed + 1;
                     } else {
                         z = sizeArgument(sourceText, s); Res { st: resultPartszState, out: resultPartszOk } = z;
                         if resultPartszOk is Option::None { return Res<List<ArgV>> { st: resultPartszState, out: Option::None }; };
                         resultPartszValue = (resultPartszOk as Option::Some).value;
                         s = resultPartszState;
-                        args.push(ArgV { isSize: true, isRegion: false, isLifetime: false, lifetime: Lifetime::LScoped, size: resultPartszValue, region: Region::RSystem, ty: Type::TInt });
+                        args.push(ArgV { isInterface: false, iface: noInterface(), isSize: true, isRegion: false, isLifetime: false, lifetime: Lifetime::LScoped, size: resultPartszValue, region: Region::RSystem, ty: Type::TInt });
                         consumed = consumed + 1;
                     };
                 };
@@ -247,7 +335,7 @@ fn genericArguments(sourceText: &lex::LexedSource, st: St, params: &List<String>
         sExtra = s; sExtra.pos = sExtra.pos + 1;
         rg = regionArgument(sourceText, sExtra); Res { st: rgState, out: rgOk } = rg;
         if rgOk is Option::Some && atKind(sourceText, rgState, lex::TokenKind::Gt) {
-            args.push(ArgV { isSize: false, isRegion: true, isLifetime: false, size: Size::SConst { n: 0 }, lifetime: Lifetime::LScoped, region: (rgOk as Option::Some).value, ty: Type::TInt });
+            args.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: true, isLifetime: false, size: Size::SConst { n: 0 }, lifetime: Lifetime::LScoped, region: (rgOk as Option::Some).value, ty: Type::TInt });
             s = rgState;
         } else {
             s = restore(rgState, saveExtra);
@@ -409,7 +497,7 @@ fn nonRefTypeAnnotation(sourceText: &lex::LexedSource, st: St, allowContract: Bo
             };
             if !atKind(sourceText, s2, lex::TokenKind::RParen) { return fail(s2, String::fromStr("expected ) after pack tuple type")); };
             s2.pos = s2.pos + 1;
-            return ok(s2, namedTypeOf(String::fromStr("$packtuple"), [ArgV { isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: ptElem }]));
+            return ok(s2, namedTypeOf(String::fromStr("$packtuple"), [ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: ptElem }]));
         };
         parts = [];
         // (a trailing comma makes one part a tuple: plain parentheses only group)
@@ -642,6 +730,7 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
         return ok(s3, namedTypeOf(full, []));
     };
     s2 = s3;
+    if hasInterfaceParam(&s2, &name) { return fail(s2, cat3(String::fromStr("interface parameter "), clone(name), String::fromStr(" cannot be used as a value type"))); };
     if containsName(&s2.typeParams, name) { return ok(s2, Type::TParam { name: clone(name), kind: ParamKind::TypeParam }); };
     prim = primitiveFromSurfaceName(name);
     if prim is Option::Some { return ok(s2, primitiveToType((prim as Option::Some).value)); };
@@ -738,7 +827,7 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
         sLt = s2; sLt.pos = sLt.pos + 1;
         lt0 = lifetimeArgument(sourceText, sLt); Res { st: ltState, out: ltOk } = lt0;
         if ltOk is Option::Some {
-            largs = [ArgV { isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: (ltOk as Option::Some).value, ty: Type::TInt }];
+            largs = [ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: (ltOk as Option::Some).value, ty: Type::TInt }];
             sc = ltState;
             okLt = true;
             while okLt && atKind(sourceText, sc, lex::TokenKind::Comma) ~ {
@@ -746,11 +835,11 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
                 if atKind(sourceText, sc, lex::TokenKind::Lifetime) {
                     ltn = lifetimeArgument(sourceText, sc); Res { st: ltnState, out: ltnOk } = ltn;
                     sc = ltnState;
-                    if ltnOk is Option::Some { largs.push(ArgV { isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: (ltnOk as Option::Some).value, ty: Type::TInt }); } else { okLt = false; };
+                    if ltnOk is Option::Some { largs.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: (ltnOk as Option::Some).value, ty: Type::TInt }); } else { okLt = false; };
                 } else {
                     ta = typeAnnotation(sourceText, sc); Res { st: taState, out: taOk } = ta;
                     sc = taState;
-                    if taOk is Option::Some { largs.push(ArgV { isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: (taOk as Option::Some).value }); } else { okLt = false; };
+                    if taOk is Option::Some { largs.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: (taOk as Option::Some).value }); } else { okLt = false; };
                 };
             };
             if okLt && atKind(sourceText, sc, lex::TokenKind::Gt) {
@@ -768,7 +857,7 @@ fn namedType(sourceText: &lex::LexedSource, st: St) -> Res<Type> ~ {
         rg = regionArgument(sourceText, sReg); Res { st: rgState, out: rgOk } = rg;
         if rgOk is Option::Some && atKind(sourceText, rgState, lex::TokenKind::Gt) {
             sg = rgState; sg.pos = sg.pos + 1;
-            rargs = [ArgV { isSize: false, isRegion: true, isLifetime: false, size: Size::SConst { n: 0 }, lifetime: Lifetime::LScoped, region: (rgOk as Option::Some).value, ty: Type::TInt }];
+            rargs = [ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: true, isLifetime: false, size: Size::SConst { n: 0 }, lifetime: Lifetime::LScoped, region: (rgOk as Option::Some).value, ty: Type::TInt }];
             if atKind(sourceText, &sg, lex::TokenKind::ColonColon) {
                 saveVar = checkpoint(&sg);
                 sg2 = sg; sg2.pos = sg2.pos + 1;
