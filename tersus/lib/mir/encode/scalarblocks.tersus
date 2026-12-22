@@ -17,7 +17,7 @@ import mir::full::tokens { integerAt, intToken, isRefAt, operandEnd, quotedAt, s
 import mir::pack::proofs { PackTerm, ghostValidationAt };
 import mir::encode::analysis {
     LocalBlockLiveness, aliasingOfWithConflicted, candidateModelled, candidatePlaces,
-    definitelyAssigned, heldStale, invariantParents, loopRegions,
+    definitelyAssigned, invariantParents, loopRegions,
     parseCallTerm, parseRefSteps, predecessorEdges, resolveRef, swapRefRootTok, validationLivenessWithFlag, worldReadersByMap
 };
 import mir::encode::calls {
@@ -38,8 +38,8 @@ import mir::encode::lifetimes {
 };
 import mir::encode::literalfacts { placeBlockLiterals };
 import mir::encode::loops {
-    CondEntry, LoopEncoding, VariantTestInfo, blockIndexById, compareRel, encodeLoop,
-    noVariantTestInfo, variantTestIn
+    CondEntry, LoopEncoding, VariantTestInfo, canUseFastLoop, compareRel, encodeLoop,
+    encodeLoopCfg, noVariantTestInfo, variantTestIn
 };
 import mir::encode::models { effectiveModelTag, modelPostClauses, modelPreClauses };
 import mir::encode::notes { maybeNotedProof, tagStepsContext };
@@ -990,7 +990,7 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
 
 struct BlockSteps { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState, pub conditions: HashMap<Int, CondEntry> };
 struct BlockEncoding { pub ok: Bool, pub extra: List<AstNode>, pub value: EncBlock, pub state: BuildState };
-struct ScalarBlocksAcc { pub ok: Bool, pub extra: List<AstNode>, pub blocks: List<EncBlock>, pub state: BuildState };
+struct ScalarBlocksAcc { pub ok: Bool, pub extra: List<AstNode>, pub blocks: List<EncBlock>, pub state: BuildState, pub nextSynthBlock: Int };
 
 struct ScalarContext {
     pub refs: RefContext,
@@ -1156,81 +1156,10 @@ fn loopIndexAt(info: &FnInfo, blockId: Int) -> Int ~ {
 fn finishLoopEncoding(blockId: Int, accSteps: List<EncStep>, loopRes: LoopEncoding) -> BlockEncoding ~ {
     if !loopRes.ok { return rejectedBlock(loopRes.extra, loopRes.state); };
     loopExtra = loopRes.extra;
-    loopExtraSteps = loopRes.extraSteps;
     loopCheckNotes = loopRes.checkNotes;
     loopEnding = loopRes.ending;
     loopState = loopRes.state;
-    return BlockEncoding { ok: true, extra: loopExtra, value: blockWireLoop(blockId, appendSteps(accSteps, &loopExtraSteps), loopCheckNotes, loopEnding), state: loopState };
-};
-fn finishLoopCall(
-    penv: &ProgramEnv,
-    ctx: &ScalarContext,
-    fnInfo: &FnInfo,
-    termInfo: &TermInfo,
-    block: &FullBlock,
-    spec: &LoopInfo,
-    row: &List<Token>,
-    endDefined: &HashSet<Int>,
-    acc: BlockSteps
-) -> BlockEncoding ~ {
-    curAcc = acc;
-    curRow = clone(row);
-    curBlk = clone(block);
-    hops = 0;
-    going = true;
-    while going && hops < 16 [{ affirm hops >= 0; }] ~ {
-        if !wordIs(&curRow, 0, "call") {
-            going = false;
-        } else {
-            called = callProof(penv, fnInfo, termInfo, &curRow, curAcc.extra, curAcc.state);
-            parsedCall = parseCallTerm(&curRow);
-            stale = heldStale(&penv.functions, &ctx.refs.alias, &parsedCall);
-            if !called.ok || size(&called.posts) != 0 || size(&called.heldPosts) != 0 || size(&stale) != 0 {
-                return rejectedBlock(called.extra, called.state);
-            };
-            callDest = called.dest;
-            nextIdx = blockIndexById(fnInfo, called.target);
-            if nextIdx < 0 || nextIdx >= size(&fnInfo.blocks) { return rejectedBlock(called.extra, called.state); };
-            baseSteps = appendSteps(curAcc.steps, &called.steps);
-            typed = typeSteps(penv, fnInfo, callDest, TypedSteps { ok: true, extra: called.extra, steps: baseSteps, state: called.state });
-            if !typed.ok { return rejectedBlock(typed.extra, typed.state); };
-            destAfter = afterChange(penv, &ctx.refs, fnInfo, ctx.trackDefined, endDefined, true, callDest, typed.extra, typed.state);
-            if !destAfter.ok { return rejectedBlock(destAfter.extra, destAfter.state); };
-            curConds = curAcc.conditions;
-            curConds.remove(&callDest);
-            curAcc = BlockSteps { ok: true, extra: destAfter.extra, steps: appendSteps(typed.steps, &destAfter.steps), state: destAfter.state, conditions: curConds };
-            curBlk = clone(get(&fnInfo.blocks, nextIdx));
-            nLines = size(&curBlk.lines);
-            if nLines = 0 { return rejectedBlock(curAcc.extra, curAcc.state); };
-            if nLines > 1 {
-                for si in 0..nLines - 1 {
-                    curAcc = scalarStatement(penv, ctx, fnInfo, get(&curBlk.lines, si), curAcc);
-                    if !curAcc.ok { return rejectedBlock(curAcc.extra, curAcc.state); };
-                };
-            };
-            curRow = clone(get(&curBlk.lines, nLines - 1));
-            hops = hops + 1;
-        };
-    };
-    if wordIs(&curRow, 0, "call") { return rejectedBlock(curAcc.extra, curAcc.state); };
-    // Run switch loop encoding on curBlk's switch, keeping header block.id for the Loop wire block!
-    return finishLoopSwitch(penv, ctx, fnInfo, block.id, &curBlk, spec, &curRow, curAcc);
-};
-fn finishLoopBlock(
-    penv: &ProgramEnv,
-    ctx: &ScalarContext,
-    fnInfo: &FnInfo,
-    termInfo: &TermInfo,
-    block: &FullBlock,
-    spec: &LoopInfo,
-    row: &List<Token>,
-    endDefined: &HashSet<Int>,
-    acc: BlockSteps
-) -> BlockEncoding ~ {
-    if wordIs(row, 0, "call") {
-        return finishLoopCall(penv, ctx, fnInfo, termInfo, block, spec, row, endDefined, acc);
-    };
-    return finishLoopSwitch(penv, ctx, fnInfo, block.id, block, spec, row, acc);
+    return BlockEncoding { ok: true, extra: loopExtra, value: blockWireLoop(blockId, accSteps, loopCheckNotes, loopEnding), state: loopState };
 };
 fn finishLoopSwitch(
     penv: &ProgramEnv,
@@ -1255,24 +1184,26 @@ fn finishLoopSwitch(
     if wordIs(row, 1, "copy") {
         local = integerAt(row, 2);
         if local is Option::None { return rejectedBlock(accExtra, accState); };
-        if accConds.contains((local as Option::Some).value) {
+        if (yes as Option::Some).value = spec.body && accConds.contains((local as Option::Some).value) {
             cond = accConds.lookup((local as Option::Some).value, CondEntry { relation: 0, leftLocal: 0, rightLocal: 0 });
             loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, cond.relation, localRef(cond.leftLocal), localRef(cond.rightLocal), noVariantTestInfo(), accExtra, accState);
             return finishLoopEncoding(headerId, accSteps, loopRes);
         };
-        vtest = variantTestIn(block, (local as Option::Some).value);
-        if vtest.found {
-            obj = operandAt(&vtest.object, 0, size(&vtest.object), accState);
-            if !obj.ok { return rejectedBlock(accExtra, obj.state); };
-            stObj = obj.state;
-            famName = variantFamily(&vtest.variant);
-            famId = internSymbol(ValidatorSymbol::EnumFamily { family: famName.asStr() }, &mut stObj);
-            varFnId = internSymbol(ValidatorSymbol::Variant { name: vtest.variant.asStr() }, &mut stObj);
-            trueRef = boolOperand(true, stObj);
-            if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
-            vinfo = VariantTestInfo { found: true, object: obj.refVal, familyId: famId, constructorId: varFnId };
-            loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, vinfo, accExtra, trueRef.state);
-            return finishLoopEncoding(headerId, accSteps, loopRes);
+        if (yes as Option::Some).value = spec.body {
+            vtest = variantTestIn(block, (local as Option::Some).value);
+            if vtest.found {
+                obj = operandAt(&vtest.object, 0, size(&vtest.object), accState);
+                if !obj.ok { return rejectedBlock(accExtra, obj.state); };
+                stObj = obj.state;
+                famName = variantFamily(&vtest.variant);
+                famId = internSymbol(ValidatorSymbol::EnumFamily { family: famName.asStr() }, &mut stObj);
+                varFnId = internSymbol(ValidatorSymbol::Variant { name: vtest.variant.asStr() }, &mut stObj);
+                trueRef = boolOperand(true, stObj);
+                if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
+                vinfo = VariantTestInfo { found: true, object: obj.refVal, familyId: famId, constructorId: varFnId };
+                loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, vinfo, accExtra, trueRef.state);
+                return finishLoopEncoding(headerId, accSteps, loopRes);
+            };
         };
         if (no as Option::Some).value = spec.body && (yes as Option::Some).value != spec.body {
             falseRef = boolOperand(false, accState);
@@ -1302,15 +1233,19 @@ fn finishScalarBlock(
     fnInfo: &FnInfo,
     termInfo: &TermInfo,
     block: &FullBlock,
+    emitId: Int,
+    isFastLoop: Bool,
     row: &List<Token>,
     endDefined: &HashSet<Int>,
     acc: BlockSteps
 ) -> BlockEncoding ~ {
-    loopIdx = loopIndexAt(fnInfo, block.id);
-    if loopIdx >= 0 && loopIdx < size(&fnInfo.loops) {
-        return finishLoopBlock(penv, ctx, fnInfo, termInfo, block, get(&fnInfo.loops, loopIdx), row, endDefined, acc);
+    if isFastLoop {
+        loopIdx = loopIndexAt(fnInfo, block.id);
+        if loopIdx >= 0 && loopIdx < size(&fnInfo.loops) {
+            return finishLoopSwitch(penv, ctx, fnInfo, emitId, block, get(&fnInfo.loops, loopIdx), row, acc);
+        };
     };
-    id = block.id;
+    id = emitId;
     if wordIs(row, 0, "call") { return scalarCall(penv, ctx, fnInfo, termInfo, id, row, endDefined, acc); };
     if ctx.lifetimes.enabled && (wordIs(row, 0, "switch") || wordIs(row, 0, "goto")) {
         ltTerm = lifetimeStepsBeforeTerminator(&ctx.lifetimes, id, row, acc.steps, acc.state);
@@ -1611,6 +1546,8 @@ fn finishScalarBlockAcc(
     fnInfo: &FnInfo,
     termInfo: &TermInfo,
     block: &FullBlock,
+    emitId: Int,
+    isFastLoop: Bool,
     termRow: &List<Token>,
     hasLiveOut: Bool,
     liveOut: &HashSet<Int>,
@@ -1619,7 +1556,7 @@ fn finishScalarBlockAcc(
     if !acc.ok { return rejectedBlock(acc.extra, acc.state); };
     if !ctx.trackDefined && !hasLiveOut {
         let emptyDef: HashSet<Int> = HashSet::new();
-        return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, termRow, &emptyDef, acc);
+        return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, termRow, &emptyDef, acc);
     };
     accOk = acc.ok;
     accExtra = acc.extra;
@@ -1633,7 +1570,7 @@ fn finishScalarBlockAcc(
         dLv = mem::replace(&mut stEnd.live, clone(liveOut));
     };
     finalAcc = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: stEnd, conditions: accConds };
-    return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, termRow, &endDefined, finalAcc);
+    return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, termRow, &endDefined, finalAcc);
 };
 fn scalarBlockWithLive(
     penv: &ProgramEnv,
@@ -1641,6 +1578,8 @@ fn scalarBlockWithLive(
     fnInfo: &FnInfo,
     termInfo: &TermInfo,
     block: &FullBlock,
+    emitId: Int,
+    isFastLoop: Bool,
     blkLive: &LocalBlockLiveness,
     acc0: BlockSteps
 ) -> BlockEncoding ~ {
@@ -1652,7 +1591,7 @@ fn scalarBlockWithLive(
             acc = runBlockStatement(penv, ctx, fnInfo, blkLive, i, get(&block.lines, i), acc);
         };
     };
-    return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, get(&block.lines, n - 1), true, &blkLive.liveOut, acc);
+    return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, get(&block.lines, n - 1), true, &blkLive.liveOut, acc);
 };
 fn scalarBlock(
     penv: &ProgramEnv,
@@ -1660,6 +1599,8 @@ fn scalarBlock(
     fnInfo: &FnInfo,
     termInfo: &TermInfo,
     block: &FullBlock,
+    emitId: Int,
+    isFastLoop: Bool,
     extra: List<AstNode>,
     state: BuildState
 ) -> BlockEncoding ~ {
@@ -1676,10 +1617,10 @@ fn scalarBlock(
     if ctx.trackLive {
         p5i75 = ctx.liveness.lookupIndex(&block.id);
         if p5i75 >= 0 {
-            return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, ctx.liveness.valueRefAt(p5i75), acc);
+            return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, ctx.liveness.valueRefAt(p5i75), acc);
         };
         emptyLive = LocalBlockLiveness { afters: [], liveOut: HashSet::new() };
-        return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, &emptyLive, acc);
+        return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, &emptyLive, acc);
     };
     if n > 1 {
         for i in 0..n - 1 {
@@ -1687,7 +1628,7 @@ fn scalarBlock(
         };
     };
     let noLiveOut: HashSet<Int> = HashSet::new();
-    return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, get(&block.lines, n - 1), false, &noLiveOut, acc);
+    return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, get(&block.lines, n - 1), false, &noLiveOut, acc);
 };
 fn appendScalarBlock(
     penv: &ProgramEnv,
@@ -1698,8 +1639,29 @@ fn appendScalarBlock(
     acc: ScalarBlocksAcc
 ) -> ScalarBlocksAcc ~ {
     if !acc.ok { return acc; };
-    encoded = scalarBlock(penv, ctx, fnInfo, termInfo, block, acc.extra, acc.state);
-    acc.blocks.push(encoded.value); p4t17 = mem::replace(&mut acc.blocks, []); return ScalarBlocksAcc { ok: encoded.ok, extra: encoded.extra, blocks: p4t17, state: encoded.state };
+    loopIdx = loopIndexAt(fnInfo, block.id);
+    if loopIdx >= 0 && loopIdx < size(&fnInfo.loops) {
+        spec = get(&fnInfo.loops, loopIdx);
+        if !canUseFastLoop(fnInfo, &ctx.regions, &ctx.defAssigned, &spec, block) {
+            testId = acc.nextSynthBlock;
+            nextSynth = testId + 1;
+            loopRes = encodeLoopCfg(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, &ctx.lifetimes, fnInfo, block.id, testId, &spec, acc.extra, acc.state);
+            if !loopRes.ok {
+                return ScalarBlocksAcc { ok: false, extra: loopRes.extra, blocks: acc.blocks, state: loopRes.state, nextSynthBlock: nextSynth };
+            };
+            hdrBlk = blockWireLoop(block.id, [], loopRes.checkNotes, loopRes.ending);
+            testEnc = scalarBlock(penv, ctx, fnInfo, termInfo, block, testId, false, loopRes.extra, loopRes.state);
+            acc.blocks.push(hdrBlk);
+            acc.blocks.push(testEnc.value);
+            p4t17c = mem::replace(&mut acc.blocks, []);
+            return ScalarBlocksAcc { ok: testEnc.ok, extra: testEnc.extra, blocks: p4t17c, state: testEnc.state, nextSynthBlock: nextSynth };
+        };
+        encodedFast = scalarBlock(penv, ctx, fnInfo, termInfo, block, block.id, true, acc.extra, acc.state);
+        acc.blocks.push(encodedFast.value); p4t17f = mem::replace(&mut acc.blocks, []);
+        return ScalarBlocksAcc { ok: encodedFast.ok, extra: encodedFast.extra, blocks: p4t17f, state: encodedFast.state, nextSynthBlock: acc.nextSynthBlock };
+    };
+    encoded = scalarBlock(penv, ctx, fnInfo, termInfo, block, block.id, false, acc.extra, acc.state);
+    acc.blocks.push(encoded.value); p4t17 = mem::replace(&mut acc.blocks, []); return ScalarBlocksAcc { ok: encoded.ok, extra: encoded.extra, blocks: p4t17, state: encoded.state, nextSynthBlock: acc.nextSynthBlock };
 };
 fn isContainerConstant(row: &List<Token>, pos: Int) -> Bool ~ {
     return wordIs(row, pos, "const") && (wordIs(row, pos + 1, "list") || wordIs(row, pos + 1, "array"));
@@ -2008,7 +1970,9 @@ fn encodeFunctionWire(
     if !ltInit.ok { return badFunctionWire(varExtra); };
     dLtMod = mem::replace(&mut ctx.lifetimes, ltInit.model);
     entrySteps = appendSteps(appendSteps(appendSteps(reqSteps, &varSteps), &snaps.steps), &ltInit.steps);
-    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: ltInit.state };
+    maxBlkId = 0;
+    for blk in &info.blocks { if blk.id > maxBlkId { maxBlkId = blk.id; }; };
+    acc = ScalarBlocksAcc { ok: true, extra: varExtra, blocks: [blockWire(-1, entrySteps, blockJump(0))], state: ltInit.state, nextSynthBlock: maxBlkId + 1 };
     for block in &info.blocks {
         acc = appendScalarBlock(penv, &ctx, info, &varTermInfo, block, acc);
     };

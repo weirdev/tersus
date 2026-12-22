@@ -1,0 +1,522 @@
+import data::codec::codec { Token };
+import data::reader::reader { tokenizeMir };
+import data::validator::validator {
+    ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
+    LocalBindingPair, LoopVariantMode, ValidatorBuiltin, ValidatorContext, ValidatorRelation,
+    ValueRef, emptyValidatorContext, encodeWireFunctionWithBindings, fnBuiltin, viSmall,
+    wireMaxScopeDepth
+};
+import mir::full::full { fullAt };
+import mir::encode::program { encodeProgram };
+import compiler::os { execMemfd, getEnv, splitLines };
+
+fn runWireVerdict(wireText: &String, validator: &String) -> String ~ {
+    batch = "1\n".concatString(wireText);
+    args = [];
+    verdict = execMemfd(validator, &args, &batch, true);
+    if !verdict.ok || verdict.code != 0 { return String::fromStr("ERR_EXEC"); };
+    verdictLines = splitLines(&verdict.stdout);
+    if size(&verdictLines) = 0 { return String::fromStr("ERR_EMPTY"); };
+    return clone(get(&verdictLines, 0));
+};
+
+fn verifyMirFn<'a>(lines: &List<String>, sought: Str<'a>, expectCode: Int, validator: &String) -> Int ~ {
+    let rows: List<List<Token>> = [];
+    for line in lines {
+        tokens = tokenizeMir(line);
+        if tokens.out is Option::None { return 1; };
+        rows.push((tokens.out as Option::Some).value);
+    };
+    parsed = fullAt(&rows);
+    if parsed.out is Option::None { return 2; };
+    prog = (parsed.out as Option::Some).value;
+    encoded = encodeProgram(&prog, false);
+    if !encoded.ok { d = encoded.error.printError(); return 3; };
+    for entry in &encoded.entries {
+        if entry.name.eqStr(sought) {
+            text = runWireVerdict(&entry.text, validator);
+            if expectCode = 0 && text.eqStr("0 0 -1 -1 -1") { return 0; };
+            if expectCode = 1 && text.startsWith("1 ") { return 0; };
+            d = text.printError();
+            return 4;
+        };
+    };
+    return 5;
+};
+
+// Mutate block 1 / block 2 in `direct` and `general`:
+//   mode 0 = baseline (body decrements n)
+//   mode 1 = canceling update (header increments n 0->1, body decrements 1->0)
+//   mode 2 = condition-supplied decrease (header tests n > 0 then decrements n, body empty)
+fn mutateLoopMir(lines: &List<String>, mode: Int) -> List<String> ~ {
+    if mode = 0 { return clone(lines); };
+    out = [];
+    inTargetFn = false;
+    inBlk1 = false;
+    inBlk2 = false;
+    for line in lines {
+        if line.startsWith("function \"direct\"") || line.startsWith("function \"general\"") {
+            inTargetFn = true;
+            inBlk1 = false;
+            inBlk2 = false;
+        };
+        if line.eqStr("end") { inTargetFn = false; inBlk1 = false; inBlk2 = false; };
+        if inTargetFn && line.eqStr("block 1") { inBlk1 = true; inBlk2 = false; };
+        if inTargetFn && line.eqStr("block 2") { inBlk1 = false; inBlk2 = true; };
+        if inTargetFn && line.eqStr("block 3") { inBlk1 = false; inBlk2 = false; };
+
+        if inTargetFn && inBlk1 && mode = 1 && line.eqStr("assign 3 binary gt copy 2 const int 0") {
+            out.push(String::fromStr("assign 2 binary add copy 2 const int 1"));
+            out.push(clone(line));
+        } else if inTargetFn && inBlk1 && mode = 2 && line.eqStr("switch copy 3 2 3") {
+            out.push(String::fromStr("assign 2 binary sub copy 2 const int 1"));
+            out.push(clone(line));
+        } else if inTargetFn && inBlk2 && mode = 2 && line.eqStr("assign 2 binary sub copy 2 const int 1") {
+            // Body does not undo or repeat the condition's decrease.
+        } else {
+            out.push(clone(line));
+        };
+    };
+    return out;
+};
+
+// Direct wire probes for ExecutionEnd::LoopCfg graph validation & ExecutionEnd::Loop fast-path cutpoint.
+// Terms: 1 = const int 0, 2 = const int 1, 3 = const bool true, 4 = const bool false, 5 = param n.
+fn wireProbeContext() -> ValidatorContext ~ {
+    ctx0 = emptyValidatorContext();
+    return ValidatorContext {
+        constants: [
+            ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(0) },
+            ConstantTerm { id: 2, kind: ConstantKind::IntConst, value: viSmall(1) },
+            ConstantTerm { id: 3, kind: ConstantKind::BoolConst, value: viSmall(1) },
+            ConstantTerm { id: 4, kind: ConstantKind::BoolConst, value: viSmall(0) },
+        ],
+        ..ctx0
+    };
+};
+
+// mode:
+//   0 = valid minimal LoopCfg (exit immediately via false) -> Valid (0)
+//   1 = testEntry omitted from region -> InvalidGraph (3)
+//   2 = testEntry == header -> InvalidGraph (3)
+//   3 = condition block jumps back to header (bypassing body) -> InvalidGraph (3)
+//   4 = body block jumps directly to testEntry (bypassing cutpoint) -> InvalidGraph (3)
+//   5 = non-region exit-cleanup block jumps back into body -> InvalidGraph (3)
+//   6 = effectful non-Literal step in LoopCfg header block -> InvalidGraph (3)
+//   7 = testEntry == body -> InvalidGraph (3)
+//   8 = testEntry == exit -> InvalidGraph (3)
+fn verifyLoopCfgWire(mode: Int, validator: &String) -> Int ~ {
+    ctx = wireProbeContext();
+    binds = [LocalBindingPair { local: 1, term: 1 }];
+    hdrRegion = if mode = 1 { [1, 2] } else if mode = 8 { [1, 2, 3] } else { [1, 2, 4] };
+    testId = if mode = 2 { 1 } else if mode = 7 { 2 } else if mode = 8 { 3 } else { 4 };
+    testEnd = if mode = 3 {
+        ExecutionEnd::Jump { target: 1 }
+    } else if mode = 4 {
+        ExecutionEnd::Jump { target: 2 }
+    } else if mode = 5 {
+        ExecutionEnd::Jump { target: 5 }
+    } else {
+        ExecutionEnd::Jump { target: 3 }
+    };
+    bodyEnd = if mode = 4 {
+        ExecutionEnd::Jump { target: 4 }
+    } else {
+        ExecutionEnd::Jump { target: 1 }
+    };
+    let hdrSteps: List<ExecutionStep> = [];
+    if mode = 6 {
+        hdrSteps.push(ExecutionStep::ApplyFresh { local: 1, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [ValueRef::Local { local: 1 }, ValueRef::Term { term: 2 }] });
+    };
+    let cfgChecks: List<ExecutionStep> = [];
+    cfgChecks.push(ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 }, quiet: false });
+    let cfgAssumes: List<ExecutionStep> = [];
+    cfgAssumes.push(ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 } });
+    blks = [
+        ExecutionBlock { id: 0, steps: [], end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock {
+            id: 1,
+            steps: hdrSteps,
+            end: ExecutionEnd::LoopCfg {
+                testEntry: testId,
+                exit: 3,
+                body: 2,
+                region: hdrRegion,
+                checks: cfgChecks,
+                assumptions: cfgAssumes,
+                measureSteps: [],
+                havoc: [1],
+                variant: ValueRef::Local { local: 1 },
+                variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 },
+                zero: ValueRef::Term { term: 1 },
+            },
+        },
+        ExecutionBlock { id: 2, steps: [], end: bodyEnd },
+        ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
+        ExecutionBlock { id: 4, steps: [], end: testEnd },
+        ExecutionBlock { id: 5, steps: [], end: ExecutionEnd::Jump { target: 2 } },
+    ];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 10, 5, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    if mode = 0 {
+        if verdict.eqStr("0 0 -1 -1 -1") { return 0; };
+        d = verdict.printError();
+        return 1;
+    };
+    if verdict.startsWith("3 ") { return 0; };
+    d = verdict.printError();
+    return 2;
+};
+
+// Direct wire fast-path ExecutionEnd::Loop canceling-update probe:
+// Invariant n = 0, shrinks n, header steps increment n (0 -> 1), body decrements n (1 -> 0).
+// Must be rejected as Unproved (1 ...) even on the fast path because prior is snapshotted BEFORE header steps.
+fn verifyFastLoopCancelingWire(validator: &String) -> Int ~ {
+    ctx = wireProbeContext();
+    binds = [LocalBindingPair { local: 1, term: 1 }];
+    let hdrSteps: List<ExecutionStep> = [];
+    hdrSteps.push(ExecutionStep::ApplyFresh { local: 1, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [ValueRef::Local { local: 1 }, ValueRef::Term { term: 2 }] });
+    let fastChecks: List<ExecutionStep> = [];
+    fastChecks.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 1 }, right: ValueRef::Term { term: 1 }, quiet: false });
+    let fastAssumes: List<ExecutionStep> = [];
+    fastAssumes.push(ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 1 }, right: ValueRef::Term { term: 1 } });
+    let bodySteps: List<ExecutionStep> = [];
+    bodySteps.push(ExecutionStep::ApplyFresh { local: 1, function: fnBuiltin(ValidatorBuiltin::Sub), arguments: [ValueRef::Local { local: 1 }, ValueRef::Term { term: 2 }] });
+    blks = [
+        ExecutionBlock { id: 0, steps: [], end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock {
+            id: 1,
+            steps: hdrSteps,
+            end: ExecutionEnd::Loop {
+                exit: 3,
+                body: 2,
+                region: [1, 2],
+                checks: fastChecks,
+                assumptions: fastAssumes,
+                measureSteps: [],
+                havoc: [1],
+                relation: ValidatorRelation::Less,
+                left: ValueRef::Term { term: 1 },
+                right: ValueRef::Local { local: 1 },
+                variant: ValueRef::Local { local: 1 },
+                variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 },
+                zero: ValueRef::Term { term: 1 },
+                variantTest: Option::None,
+                orTests: [],
+            },
+        },
+        ExecutionBlock {
+            id: 2,
+            steps: bodySteps,
+            end: ExecutionEnd::Jump { target: 1 },
+        },
+        ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
+    ];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 10, 5, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    if verdict.startsWith("1 ") { return 0; };
+    d = verdict.printError();
+    return 1;
+};
+
+fn baseMirLines() -> List<String> ~ {
+    return [
+        String::fromStr("tersus-mir 3"),
+        String::fromStr("defs 3"),
+        String::fromStr("def 0 fn \"direct\" \"direct\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 1 fn \"general\" \"general\" \"\" \"\" \"\" 8 1 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("def 2 entry \"main\" \"main\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0"),
+        String::fromStr("ownership 0"),
+        String::fromStr("shared 2 \"direct\" const fn \"direct\" \"general\" const fn \"general\""),
+        String::fromStr("function \"direct\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 0"),
+        String::fromStr("spec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env 0 1 \"start\" copy 1"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 user some \"start\" int"),
+        String::fromStr("local 2 user some \"n\" int"),
+        String::fromStr("local 3 temp none bool"),
+        String::fromStr("loop 1 body 2 invariant 2 termination 3 env 0 2 \"n\" copy 2 \"start\" copy 1"),
+        String::fromStr("block 0"),
+        String::fromStr("assign 2 use copy 1"),
+        String::fromStr("goto 1"),
+        String::fromStr("block 1"),
+        String::fromStr("assign 3 binary gt copy 2 const int 0"),
+        String::fromStr("switch copy 3 2 3"),
+        String::fromStr("block 2"),
+        String::fromStr("assign 2 binary sub copy 2 const int 1"),
+        String::fromStr("goto 1"),
+        String::fromStr("block 3"),
+        String::fromStr("assign 0 use copy 2"),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("function \"general\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind fn span 8 1 extern none flags 0 0 attrs 0 def 1"),
+        String::fromStr("spec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env 0 1 \"start\" copy 1"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 user some \"start\" int"),
+        String::fromStr("local 2 user some \"n\" int"),
+        String::fromStr("local 3 temp none bool"),
+        String::fromStr("loop 1 body 2 invariant 6 termination 7 env 0 2 \"n\" copy 2 \"start\" copy 1"),
+        String::fromStr("block 0"),
+        String::fromStr("assign 2 use copy 1"),
+        String::fromStr("goto 1"),
+        String::fromStr("block 1"),
+        String::fromStr("assign 3 binary gt copy 2 const int 0"),
+        String::fromStr("switch copy 3 2 3"),
+        String::fromStr("block 2"),
+        String::fromStr("assign 2 binary sub copy 2 const int 1"),
+        String::fromStr("goto 1"),
+        String::fromStr("block 3"),
+        String::fromStr("assign 0 use copy 2"),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        String::fromStr("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0 def 2"),
+        String::fromStr("spec requires 8 ensures 9 termination none writes 0 mutparams 0 from 0"),
+        String::fromStr("env none 0"),
+        String::fromStr("local 0 return none int"),
+        String::fromStr("local 1 temp none int"),
+        String::fromStr("local 2 temp none int"),
+        String::fromStr("block 0"),
+        String::fromStr("ghost function 0 0 \"direct\" \"direct\" true"),
+        String::fromStr("ghost function 0 0 \"general\" \"general\" true"),
+        String::fromStr("call const fn \"direct\" 1 const int 0 1 1"),
+        String::fromStr("block 1"),
+        String::fromStr("call const fn \"general\" 1 const int 0 2 2"),
+        String::fromStr("block 2"),
+        String::fromStr("assign 0 binary add copy 1 copy 2"),
+        String::fromStr("return"),
+        String::fromStr("end"),
+        String::fromStr("copies 0"),
+        String::fromStr("linear 0"),
+        String::fromStr("drops 0"),
+        String::fromStr("stubs 0"),
+        String::fromStr("declared 2 \"direct\" \"general\""),
+        String::fromStr("nested 0"),
+        String::fromStr("assumes 0"),
+        String::fromStr("data 183"),
+        String::fromStr("tersus-ast 2 mir"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 1"),
+        String::fromStr("StatementsCons 2 0"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 4"),
+        String::fromStr("StatementsCons 5 3"),
+        String::fromStr("VBool true"),
+        String::fromStr("Val 7"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("NamesEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"b\" 11"),
+        String::fromStr("NamesCons 12 10"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"a\" 14"),
+        String::fromStr("NamesCons 15 13"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("Primitive \"Plus\""),
+        String::fromStr("BuiltinFunct 19"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("VFunct 16 17 18 20 21"),
+        String::fromStr("Val 22"),
+        String::fromStr("ExpressionsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"1\" 25"),
+        String::fromStr("VInt 26"),
+        String::fromStr("Val 27"),
+        String::fromStr("ExpressionsCons 28 24"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"n\" 30"),
+        String::fromStr("Var 31"),
+        String::fromStr("ExpressionsCons 32 29"),
+        String::fromStr("F 23 33"),
+        String::fromStr("Counting 34"),
+        String::fromStr("SomeTermination 35"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("While 8 9 36 37"),
+        String::fromStr("StatementsCons 38 6"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("NamesEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"b\" 42"),
+        String::fromStr("NamesCons 43 41"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"a\" 45"),
+        String::fromStr("NamesCons 46 44"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("Rel GtEq"),
+        String::fromStr("BuiltinFunct 50"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("VFunct 47 48 49 51 52"),
+        String::fromStr("CTerm 53"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"0\" 56"),
+        String::fromStr("VInt 57"),
+        String::fromStr("CTerm 58"),
+        String::fromStr("ProofsCons 59 55"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"n\" 61"),
+        String::fromStr("ATerm 62"),
+        String::fromStr("ProofsCons 63 60"),
+        String::fromStr("FApp 54 64"),
+        String::fromStr("ProofAssert 65"),
+        String::fromStr("ValidationStatement 66"),
+        String::fromStr("StatementsCons 67 40"),
+        String::fromStr("Block 68"),
+        String::fromStr("StatementsCons 69 39"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 71"),
+        String::fromStr("StatementsCons 72 70"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("NamesEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"b\" 76"),
+        String::fromStr("NamesCons 77 75"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"a\" 79"),
+        String::fromStr("NamesCons 80 78"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("Rel GtEq"),
+        String::fromStr("BuiltinFunct 84"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("VFunct 81 82 83 85 86"),
+        String::fromStr("CTerm 87"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"0\" 90"),
+        String::fromStr("VInt 91"),
+        String::fromStr("CTerm 92"),
+        String::fromStr("ProofsCons 93 89"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"start\" 95"),
+        String::fromStr("ATerm 96"),
+        String::fromStr("ProofsCons 97 94"),
+        String::fromStr("FApp 88 98"),
+        String::fromStr("ProofAssert 99"),
+        String::fromStr("ValidationStatement 100"),
+        String::fromStr("StatementsCons 101 74"),
+        String::fromStr("Block 102"),
+        String::fromStr("StatementsCons 103 73"),
+        String::fromStr("VBool true"),
+        String::fromStr("Val 105"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"n\" 108"),
+        String::fromStr("Var 109"),
+        String::fromStr("Counting 110"),
+        String::fromStr("SomeTermination 111"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("While 106 107 112 113"),
+        String::fromStr("StatementsCons 114 104"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("NamesEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"b\" 118"),
+        String::fromStr("NamesCons 119 117"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"a\" 121"),
+        String::fromStr("NamesCons 122 120"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("Rel GtEq"),
+        String::fromStr("BuiltinFunct 126"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("VFunct 123 124 125 127 128"),
+        String::fromStr("CTerm 129"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"0\" 132"),
+        String::fromStr("VInt 133"),
+        String::fromStr("CTerm 134"),
+        String::fromStr("ProofsCons 135 131"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"n\" 137"),
+        String::fromStr("ATerm 138"),
+        String::fromStr("ProofsCons 139 136"),
+        String::fromStr("FApp 130 140"),
+        String::fromStr("ProofAssert 141"),
+        String::fromStr("ValidationStatement 142"),
+        String::fromStr("StatementsCons 143 116"),
+        String::fromStr("Block 144"),
+        String::fromStr("StatementsCons 145 115"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("Block 147"),
+        String::fromStr("StatementsCons 148 146"),
+        String::fromStr("StatementsEnd"),
+        String::fromStr("NamesEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"b\" 152"),
+        String::fromStr("NamesCons 153 151"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"a\" 155"),
+        String::fromStr("NamesCons 156 154"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("ValidationsEnd"),
+        String::fromStr("Rel GtEq"),
+        String::fromStr("BuiltinFunct 160"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("VFunct 157 158 159 161 162"),
+        String::fromStr("CTerm 163"),
+        String::fromStr("ProofsEnd"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"0\" 166"),
+        String::fromStr("VInt 167"),
+        String::fromStr("CTerm 168"),
+        String::fromStr("ProofsCons 169 165"),
+        String::fromStr("NameEnd"),
+        String::fromStr("NamePart \"start\" 171"),
+        String::fromStr("ATerm 172"),
+        String::fromStr("ProofsCons 173 170"),
+        String::fromStr("FApp 164 174"),
+        String::fromStr("ProofAssert 175"),
+        String::fromStr("ValidationStatement 176"),
+        String::fromStr("StatementsCons 177 150"),
+        String::fromStr("Block 178"),
+        String::fromStr("StatementsCons 179 149"),
+        String::fromStr("root 180"),
+    ];
+};
+
+validator = getEnv(String::fromStr("TERSUS_VALIDATOR_BIN"));
+if !validator.ok { return 12; };
+base = baseMirLines();
+
+// 1. Baseline MIR passes for both direct (`shrinks n`) and general (`shrinks n + 1`) measures.
+r0a = verifyMirFn(&base, "direct", 0, &validator.value);
+if r0a != 0 { return 10 + r0a; };
+r0b = verifyMirFn(&base, "general", 0, &validator.value);
+if r0b != 0 { return 20 + r0b; };
+
+// 2. Canceling-update MIR (header increments n, body decrements n) MUST fail for both direct & general measures.
+canceling = mutateLoopMir(&base, 1);
+r1a = verifyMirFn(&canceling, "direct", 1, &validator.value);
+if r1a != 0 { return 30 + r1a; };
+r1b = verifyMirFn(&canceling, "general", 1, &validator.value);
+if r1b != 0 { return 40 + r1b; };
+
+// 3. Condition-supplied genuine decrease MIR passes for both direct & general measures.
+condDec = mutateLoopMir(&base, 2);
+r2a = verifyMirFn(&condDec, "direct", 0, &validator.value);
+if r2a != 0 { return 50 + r2a; };
+r2b = verifyMirFn(&condDec, "general", 0, &validator.value);
+if r2b != 0 { return 60 + r2b; };
+
+// 4. Direct wire LoopCfg valid & malformed-graph probes (never trust tags).
+for mode in 0..9 {
+    rc = verifyLoopCfgWire(mode, &validator.value);
+    if rc != 0 { return 70 + mode * 5 + rc; };
+};
+
+// 5. Direct wire fast-path ExecutionEnd::Loop canceling-update probe.
+rFast = verifyFastLoopCancelingWire(&validator.value);
+if rFast != 0 { return 110 + rFast; };
+
+return 0;

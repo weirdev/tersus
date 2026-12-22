@@ -1,5 +1,6 @@
 import std::core::types { Option };
 import std::map::map { HashMap };
+import std::multimap::multimap { MultiMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstStatement, AstTermination, AstValidation, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
@@ -9,7 +10,7 @@ import mir::full::full { FullBlock };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt };
 import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, word, wordIs };
 import mir::pack::proofs { PackTerm };
-import mir::encode::analysis { AliasEffects, HeldParam, heldParams, intListHas, operandLocalTok, parseCallTerm, pushUniqueInt, resolveRef, staleAfter, swapRefRootTok, writeReach };
+import mir::encode::analysis { AliasEffects, HeldParam, blockTermLine, heldParams, intListHas, operandLocalTok, parseCallTerm, pushUniqueInt, resolveRef, staleAfter, swapRefRootTok, termSuccessors, writeReach };
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { TypedSteps, typeSteps };
 import mir::encode::lifetimes { LifetimeModel, lifetimeLoopHavocs };
@@ -550,33 +551,219 @@ fn orChainOf(fnInfo: &FnInfo, yes: Int, start: Int) -> OrChainResult ~ {
     };
     return OrChainResult { ok: true, exitBlock: cur, tests: tests };
 };
-fn testChainToBodyGo(fnInfo: &FnInfo, body: Int, exit: Int, seen: HashSet<Int>, b: Int) -> Bool ~ {
-    if b = body || b = exit { return true; };
-    if seen.contains(&b) { return false; };
-    blkIdx = blockIndexById(fnInfo, b);
-    if blkIdx < 0 || blkIdx >= size(&fnInfo.blocks) { return false; };
-    blk = get(&fnInfo.blocks, blkIdx);
-    n = size(&blk.lines);
-    if n = 0 { return false; };
-    term = get(&blk.lines, n - 1);
-    nextSeen = seen; nextSeen.insert(b);
-    if wordIs(term, 0, "switch") {
-        oe = operandEnd(term, 1);
-        y = integerAt(term, oe);
-        no = integerAt(term, oe + 1);
-        if oe <= 1 || oe + 2 != size(term) || y is Option::None || no is Option::None { return false; };
-        return testChainToBodyGo(fnInfo, body, exit, clone(nextSeen), (y as Option::Some).value)
-            && testChainToBodyGo(fnInfo, body, exit, nextSeen, (no as Option::Some).value);
-    };
-    if wordIs(term, 0, "call") {
-        call = parseCallTerm(term);
-        if !call.isCall { return false; };
-        return testChainToBodyGo(fnInfo, body, exit, nextSeen, call.nextBlock);
-    };
-    return false;
+struct CondCfgInfo { pub ok: Bool, pub exitBlock: Int, pub condBlocks: List<Int> };
+fn badCondCfg() -> CondCfgInfo ~ {
+    return CondCfgInfo { ok: false, exitBlock: 0 - 1, condBlocks: [] };
 };
-fn testChainToBody(fnInfo: &FnInfo, spec: &LoopInfo, exit: Int, start: Int) -> Bool ~ {
-    return testChainToBodyGo(fnInfo, spec.body, exit, HashSet::new(), start);
+fn seedForwardReach(
+    succMap: &HashMap<Int, List<Int>>,
+    blockSet: &HashSet<Int>,
+    otherHeaders: &HashSet<Int>,
+    loopReg: &HashSet<Int>,
+    headerId: Int,
+    bodyId: Int,
+    seed: Int
+) -> List<Int> ~ {
+    let seen: HashSet<Int> = HashSet::new();
+    let order: List<Int> = [];
+    if !blockSet.contains(&seed) || seed = headerId || seed = bodyId || loopReg.contains(&seed) {
+        return [];
+    };
+    seen.insert(seed);
+    order.push(seed);
+    at = 0;
+    while at < size(&order) [{ affirm at >= 0; }] ~ {
+        u = get(&order, at);
+        at = at + 1;
+        if !otherHeaders.contains(&u) {
+            si = succMap.lookupIndex(&u);
+            if si >= 0 {
+                sRef = succMap.valueRefAt(si);
+                for k in 0..size(sRef) {
+                    if k < size(sRef) {
+                        t = get(*sRef, k);
+                        if t = headerId || t = bodyId || loopReg.contains(&t) { return []; };
+                        if blockSet.contains(&t) && !seen.contains(&t) {
+                            seen.insert(t);
+                            order.push(t);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return order;
+};
+fn analyzeLoopConditionCfg(fnInfo: &FnInfo, spec: &LoopInfo, loopReg: &HashSet<Int>) -> CondCfgInfo ~ {
+    headerId = spec.header;
+    bodyId = spec.body;
+    if headerId = bodyId { return badCondCfg(); };
+    nBlks = size(&fnInfo.blocks);
+    let blockSet: HashSet<Int> = HashSet::withCapacity(nBlks);
+    let succMap: HashMap<Int, List<Int>> = HashMap::withCapacity(nBlks);
+    for blk in &fnInfo.blocks {
+        blockSet.insert(blk.id);
+        term = blockTermLine(blk);
+        rawSuccs = termSuccessors(&term);
+        dedup = [];
+        for t in &rawSuccs { dedup = pushUniqueInt(dedup, t); };
+        succMap.insert(blk.id, dedup);
+    };
+    if !blockSet.contains(&headerId) || !blockSet.contains(&bodyId) { return badCondCfg(); };
+    let otherHeaders: HashSet<Int> = HashSet::new();
+    for lp in &fnInfo.loops {
+        if lp.header != headerId { otherHeaders.insert(lp.header); };
+    };
+    let fwd: HashSet<Int> = HashSet::new();
+    let predInFwd: MultiMap<Int, Int> = MultiMap::new();
+    fwd.insert(headerId);
+    let work: List<Int> = [headerId];
+    while size(&work) > 0 ~ {
+        u = get(&work, size(&work) - 1);
+        work.pop();
+        si = succMap.lookupIndex(&u);
+        if si >= 0 {
+            sRef = succMap.valueRefAt(si);
+            for k in 0..size(sRef) {
+                if k < size(sRef) {
+                    t = get(*sRef, k);
+                    predInFwd.insert(t, u);
+                    if t != bodyId && t != headerId && blockSet.contains(&t) && !otherHeaders.contains(&t) && !fwd.contains(&t) {
+                        fwd.insert(t);
+                        work.push(t);
+                    };
+                };
+            };
+        };
+    };
+    let canReachBody: HashSet<Int> = HashSet::new();
+    let bWork: List<Int> = [];
+    pCur = predInFwd.headIndex(&bodyId);
+    while pCur >= 0 && pCur < size(predInFwd.valueList()) && pCur < size(predInFwd.nextList()) ~ {
+        bWork.push(*predInFwd.valueRefAt(pCur));
+        pCur = predInFwd.nextIndex(pCur);
+    };
+    while size(&bWork) > 0 ~ {
+        u = get(&bWork, size(&bWork) - 1);
+        bWork.pop();
+        if fwd.contains(&u) && !canReachBody.contains(&u) {
+            canReachBody.insert(u);
+            qCur = predInFwd.headIndex(&u);
+            while qCur >= 0 && qCur < size(predInFwd.valueList()) && qCur < size(predInFwd.nextList()) ~ {
+                bWork.push(*predInFwd.valueRefAt(qCur));
+                qCur = predInFwd.nextIndex(qCur);
+            };
+        };
+    };
+    if !canReachBody.contains(&headerId) {
+        hsi = succMap.lookupIndex(&headerId);
+        if hsi >= 0 {
+            hSuccsRef = succMap.valueRefAt(hsi);
+            if size(hSuccsRef) = 1 && 0 < size(hSuccsRef) {
+                ex = get(*hSuccsRef, 0);
+                if ex != headerId && ex != bodyId && blockSet.contains(&ex) && !loopReg.contains(&ex) {
+                    return CondCfgInfo { ok: true, exitBlock: ex, condBlocks: [headerId] };
+                };
+            };
+        };
+        return badCondCfg();
+    };
+    condSorted = sortedInts(&canReachBody);
+    for u in &condSorted {
+        if otherHeaders.contains(&u) { return badCondCfg(); };
+    };
+    exitSeeds = [];
+    for u in &condSorted {
+        si = succMap.lookupIndex(&u);
+        if si >= 0 {
+            sRef = succMap.valueRefAt(si);
+            for k in 0..size(sRef) {
+                if k < size(sRef) {
+                    t = get(*sRef, k);
+                    if t != bodyId && t != headerId && !canReachBody.contains(&t) {
+                        if !blockSet.contains(&t) || loopReg.contains(&t) { return badCondCfg(); };
+                        exitSeeds = pushUniqueInt(exitSeeds, t);
+                    };
+                };
+            };
+        };
+    };
+    if size(&exitSeeds) = 0 { return badCondCfg(); };
+    if size(&exitSeeds) = 1 {
+        return CondCfgInfo { ok: true, exitBlock: get(&exitSeeds, 0), condBlocks: condSorted };
+    };
+    if size(&exitSeeds) < 2 { return badCondCfg(); };
+    firstOrder = seedForwardReach(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, get(&exitSeeds, 0));
+    if size(&firstOrder) = 0 { return badCondCfg(); };
+    let common: HashSet<Int> = HashSet::new();
+    for x in &firstOrder { common.insert(x); };
+    for si in 1..size(&exitSeeds) {
+        if si < size(&exitSeeds) {
+            ord = seedForwardReach(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, get(&exitSeeds, si));
+            if size(&ord) = 0 { return badCondCfg(); };
+            let ordSet: HashSet<Int> = HashSet::new();
+            for x in &ord { ordSet.insert(x); };
+            let nextCommon: HashSet<Int> = HashSet::new();
+            for x in &firstOrder {
+                if common.contains(&x) && ordSet.contains(&x) { nextCommon.insert(x); };
+            };
+            common = nextCommon;
+        };
+    };
+    chosen = 0 - 1;
+    for x in &firstOrder {
+        if chosen < 0 && common.contains(&x) { chosen = x; };
+    };
+    if chosen < 0 || chosen = headerId || chosen = bodyId || loopReg.contains(&chosen) { return badCondCfg(); };
+    return CondCfgInfo { ok: true, exitBlock: chosen, condBlocks: condSorted };
+};
+fn canUseFastLoop(
+    fnInfo: &FnInfo,
+    regions: &HashMap<Int, HashSet<Int>>,
+    defAssigned: &HashMap<Int, HashSet<Int>>,
+    spec: &LoopInfo,
+    block: &FullBlock
+) -> Bool ~ {
+    n = size(&block.lines);
+    if n = 0 { return false; };
+    term = get(&block.lines, n - 1);
+    if !wordIs(term, 0, "switch") { return false; };
+    end = operandEnd(term, 1);
+    if end + 2 != size(term) { return false; };
+    yesOpt = integerAt(term, end);
+    noOpt = integerAt(term, end + 1);
+    if yesOpt is Option::None || noOpt is Option::None { return false; };
+    yes = (yesOpt as Option::Some).value;
+    no = (noOpt as Option::Some).value;
+    if yes = block.id || no = block.id || no = yes { return false; };
+    isDirectBody = yes = spec.body;
+    isNegBody = !isDirectBody && n = 1 && wordIs(term, 1, "copy") && no = spec.body;
+    if !isDirectBody && !isNegBody { return false; };
+    daIdx = defAssigned.lookupIndex(&block.id);
+    emptyDef = HashSet::new();
+    defRef = if daIdx >= 0 { defAssigned.valueRefAt(daIdx) } else { &emptyDef };
+    if n > 1 {
+        for i in 0..n - 1 {
+            row = get(&block.lines, i);
+            if wordIs(row, 0, "assignref") { return false; };
+            if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") { return false; };
+            if wordIs(row, 0, "assign") {
+                if swapRefRootTok(row) is Option::Some { return false; };
+                d = integerAt(row, 1);
+                if d is Option::None || defRef.contains(&(d as Option::Some).value) { return false; };
+                if wordIs(row, 2, "binary") && (wordIs(row, 3, "div") || wordIs(row, 3, "mod")) { return false; };
+            };
+        };
+    };
+    effYes = if isDirectBody { yes } else { no };
+    effNo = if isDirectBody { no } else { yes };
+    orChain = orChainOf(fnInfo, effYes, effNo);
+    if !orChain.ok { return false; };
+    exitBlk = orChain.exitBlock;
+    if exitBlk = block.id || exitBlk = spec.body { return false; };
+    rIdx = regions.lookupIndex(&block.id);
+    if rIdx >= 0 && regions.valueRefAt(rIdx).contains(&exitBlk) { return false; };
+    return true;
 };
 fn sortedInts(set: &HashSet<Int>) -> List<Int> ~ {
     n = set.size();
@@ -895,9 +1082,250 @@ fn evalLoopUpper(
     return ExprResult { ok: true, extra: extra, steps: [], value: termRef(uz.id), state: uz.state };
 };
 
-struct LoopEncoding { pub ok: Bool, pub extra: List<AstNode>, pub extraSteps: List<EncStep>, pub checkNotes: List<String>, pub ending: ExecutionEnd, pub state: BuildState };
+struct LoopEncoding { pub ok: Bool, pub extra: List<AstNode>, pub checkNotes: List<String>, pub ending: ExecutionEnd, pub state: BuildState };
 fn rejectedLoop(extra: List<AstNode>, state: BuildState) -> LoopEncoding ~ {
-    return LoopEncoding { ok: false, extra: extra, extraSteps: [], checkNotes: [], ending: ExecutionEnd::Unsupported, state: state };
+    return LoopEncoding { ok: false, extra: extra, checkNotes: [], ending: ExecutionEnd::Unsupported, state: state };
+};
+struct LoopCore {
+    pub ok: Bool,
+    pub extra: List<AstNode>,
+    pub regionSorted: List<Int>,
+    pub havocked: List<Int>,
+    pub checks: List<ExecutionStep>,
+    pub assumptions: List<ExecutionStep>,
+    pub measureSteps: List<ExecutionStep>,
+    pub checkNotes: List<String>,
+    pub variantRef: ValueRef,
+    pub effectiveMode: LoopVariantMode,
+    pub upperRef: ValueRef,
+    pub zeroRef: ValueRef,
+    pub state: BuildState,
+};
+fn rejectedLoopCore(extra: List<AstNode>, state: BuildState) -> LoopCore ~ {
+    return LoopCore {
+        ok: false,
+        extra: extra,
+        regionSorted: [],
+        havocked: [],
+        checks: [],
+        assumptions: [],
+        measureSteps: [],
+        checkNotes: [],
+        variantRef: termRef(0),
+        effectiveMode: LoopVariantMode::CountingDown,
+        upperRef: termRef(0),
+        zeroRef: termRef(0),
+        state: state,
+    };
+};
+fn encodeLoopCore(
+    penv: &ProgramEnv,
+    refs: &RefContext,
+    regions: &HashMap<Int, HashSet<Int>>,
+    defAssigned: &HashMap<Int, HashSet<Int>>,
+    lifetimes: &LifetimeModel,
+    fnInfo: &FnInfo,
+    blockId: Int,
+    spec: &LoopInfo,
+    condBlocks: &List<Int>,
+    dummyLocal: Int,
+    extra: List<AstNode>,
+    withCondition: BuildState
+) -> LoopCore ~ {
+    rIdx = regions.lookupIndex(&blockId);
+    let regSet: HashSet<Int> = HashSet::new();
+    if rIdx >= 0 {
+        for m in sortedInts(regions.valueRefAt(rIdx)) { regSet.insert(m); };
+    } else {
+        regSet.insert(blockId);
+    };
+    for cb in condBlocks { regSet.insert(cb); };
+    regionSorted = sortedInts(&regSet);
+    assigned = loopAssigned(fnInfo, &refs.alias, &regionSorted);
+    daIdx = defAssigned.lookupIndex(&blockId);
+    emptyDefSet = HashSet::new();
+    loopDefinedRef = if daIdx >= 0 { defAssigned.valueRefAt(daIdx) } else { &emptyDefSet };
+    rebound = loopReboundViews(&refs.alias, loopDefinedRef, &assigned);
+    heldOnly = loopHeldOnly(&penv.storage, &penv.table, &penv.functions, fnInfo, &refs.alias, &regionSorted, loopDefinedRef, &assigned);
+    havocked = [];
+    for l in &assigned {
+        if !intListHas(&heldOnly, l) { havocked.push(l); };
+    };
+    if (*lifetimes).enabled {
+        ltHavocs = lifetimeLoopHavocs(lifetimes, &assigned);
+        for lh in &ltHavocs {
+            if !intListHas(&havocked, lh) { havocked.push(lh); };
+        };
+    };
+
+    if !spec.hasTerm { return rejectedLoopCore(extra, withCondition); };
+    term = terminationAt(&penv.baseArena, &extra, spec.termNode);
+    if term is Option::None { return rejectedLoopCore(extra, withCondition); };
+    termVal = (term as Option::Some).value;
+
+    gv = evalLoopGenVariant(penv, &termVal, &spec.env, &assigned, extra, withCondition);
+    if !gv.ok { return rejectedLoopCore(gv.extra, gv.state); };
+    hasGenVariant = gv.hasGenVariant;
+    genSteps = gv.steps;
+    genRef = gv.refVal;
+    ex1 = gv.extra;
+    st1 = gv.state;
+
+    mode = LoopVariantMode::CountingDown;
+    variantToks = [];
+    variantLocal = dummyLocal;
+    hasUpperExpr = false;
+    upperExprId = 0 - 1;
+    isMayDiverge = false;
+    if termVal is AstTermination::Counting {
+        exprId = (termVal as AstTermination::Counting).e;
+        v = matchExprVar(&penv.baseArena, &ex1, exprId);
+        if v is Option::Some {
+            vName = (v as Option::Some).value;
+            lu = splitEnvLookup(&penv.sharedData, &spec.env, &vName);
+            if !lu.found { return rejectedLoopCore(ex1, st1); };
+            loc = integerAt(&lu.value, 1);
+            if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoopCore(ex1, st1); };
+            mode = LoopVariantMode::CountingDown;
+            variantToks = lu.value;
+            variantLocal = (loc as Option::Some).value;
+        } else {
+            umv = matchUpperMinusVar(&penv.baseArena, &ex1, exprId);
+            if umv.matched {
+                lu = splitEnvLookup(&penv.sharedData, &spec.env, &umv.varName);
+                if !lu.found { return rejectedLoopCore(ex1, st1); };
+                loc = integerAt(&lu.value, 1);
+                if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoopCore(ex1, st1); };
+                mode = LoopVariantMode::CountingUp;
+                variantToks = lu.value;
+                variantLocal = (loc as Option::Some).value;
+                hasUpperExpr = true;
+                upperExprId = umv.upperId;
+            } else {
+                mode = LoopVariantMode::CountingDown;
+                variantToks = [word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)];
+                variantLocal = dummyLocal;
+            };
+        };
+    } else if termVal is AstTermination::Parts {
+        exprId = (termVal as AstTermination::Parts).e;
+        v = matchPartsVar(penv, &ex1, &spec.env, exprId);
+        if v is Option::None { return rejectedLoopCore(ex1, st1); };
+        vName = (v as Option::Some).value;
+        lu = splitEnvLookup(&penv.sharedData, &spec.env, &vName);
+        if !lu.found { return rejectedLoopCore(ex1, st1); };
+        loc = integerAt(&lu.value, 1);
+        if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoopCore(ex1, st1); };
+        mode = LoopVariantMode::StructuralParts;
+        variantToks = lu.value;
+        variantLocal = (loc as Option::Some).value;
+    } else if termVal is AstTermination::MayDiverge {
+        mode = LoopVariantMode::MayDiverge;
+        variantToks = [word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)];
+        variantLocal = dummyLocal;
+        isMayDiverge = true;
+    } else {
+        return rejectedLoopCore(ex1, st1);
+    };
+
+    decl = localTypeOf(fnInfo, variantLocal);
+    if decl is Option::None { return rejectedLoopCore(ex1, st1); };
+    declTy = (decl as Option::Some).value;
+    isInt = size(&declTy) = 1 && wordIs(&declTy, 0, "int");
+    isNonCounting = mode is LoopVariantMode::MayDiverge || mode is LoopVariantMode::StructuralParts;
+    if !(isNonCounting || isInt || hasGenVariant) { return rejectedLoopCore(ex1, st1); };
+    if !(hasGenVariant || !hasUpperExpr || allUpperStable(penv, &ex1, &spec.env, &assigned, upperExprId)) {
+        return rejectedLoopCore(ex1, st1);
+    };
+
+    vRes = evalLoopVariantRef(hasGenVariant, genRef, genSteps, &variantToks, st1);
+    if !vRes.ok { return rejectedLoopCore(ex1, vRes.state); };
+    variantRef = vRes.refVal;
+    variantSteps = vRes.steps;
+    b1 = vRes.state;
+
+    uRes = evalLoopUpper(penv, &spec.env, hasUpperExpr, upperExprId, ex1, b1);
+    if !uRes.ok { return rejectedLoopCore(uRes.extra, uRes.state); };
+    upperSteps = uRes.steps;
+    upperRef = uRes.value;
+    ex2 = uRes.extra;
+    b2 = uRes.state;
+
+    zr = literalInt(0, b2);
+    if !zr.ok { return rejectedLoopCore(ex2, zr.state); };
+    zeroRef = termRef(zr.id);
+    b3 = zr.state;
+
+    heldAcc = TypedStepsAcc { ok: true, extra: ex2, steps: [], state: b3 };
+    for l in &heldOnly {
+        heldAcc = havocOne(penv, refs, fnInfo, true, loopDefinedRef, l, heldAcc);
+    };
+    if !heldAcc.ok { return rejectedLoopCore(heldAcc.extra, heldAcc.state); };
+    heldExtra = heldAcc.extra;
+    heldSteps = heldAcc.steps;
+    heldState = heldAcc.state;
+
+    rebAcc = StepsResult { ok: true, steps: [], state: heldState };
+    for v in &rebound {
+        rebAcc = bindView(v, rebAcc);
+    };
+    if !rebAcc.ok { return rejectedLoopCore(heldExtra, rebAcc.state); };
+    rebSteps = rebAcc.steps;
+    rebState = rebAcc.state;
+    reboundSteps = appendSteps(heldSteps, &rebSteps);
+
+    typeAcc = TypedSteps { ok: true, extra: heldExtra, steps: [], state: rebState };
+    for loc in &assigned {
+        typeAcc = loopType(penv, fnInfo, loc, typeAcc);
+    };
+    if !typeAcc.ok { return rejectedLoopCore(typeAcc.extra, typeAcc.state); };
+    typeExtra = typeAcc.extra;
+    typeStepsOut = typeAcc.steps;
+    typeState = typeAcc.state;
+
+    rawClauses = contractClauses(&penv.baseArena, &typeExtra, spec.invariantNode);
+    if !rawClauses.ok { return rejectedLoopCore(typeExtra, typeState); };
+    expanded = expandDefinitions(&penv.baseArena, typeExtra, &rawClauses.items);
+    if !expanded.ok { return rejectedLoopCore(expanded.extra, typeState); };
+    expExtra = expanded.extra;
+    expClauses = expanded.clauses;
+
+    invEnv = definitionEnvSplit(penv, clone(spec.env), &typeState);
+    invAcc = InvariantAcc { ok: true, extra: expExtra, checks: [], assumptions: appendSteps(reboundSteps, &typeStepsOut), state: typeState };
+    for cid in &expClauses {
+        invAcc = encodeInvariantClause(penv, &invEnv, cid, invAcc);
+    };
+    if !invAcc.ok { return rejectedLoopCore(invAcc.extra, invAcc.state); };
+    invExtra = invAcc.extra;
+    invChecks = invAcc.checks;
+    invAssumptions = invAcc.assumptions;
+    invState = invAcc.state;
+
+    if isMayDiverge && !mayDivergeFn(&penv.baseArena, &invExtra, fnInfo) {
+        invChecks.push(checkStep(2, clone(zeroRef), clone(zeroRef)));
+    };
+
+    measureSteps = appendSteps(variantSteps, &upperSteps);
+    effectiveMode = mode;
+    if hasGenVariant { effectiveMode = LoopVariantMode::CountingDown; };
+    checkNotes = [];
+    for cs in &invChecks { checkNotes.push(clone(cs.note)); };
+
+    return LoopCore {
+        ok: true,
+        extra: invExtra,
+        regionSorted: regionSorted,
+        havocked: havocked,
+        checks: stripEncSteps(&invChecks),
+        assumptions: stripEncSteps(&invAssumptions),
+        measureSteps: stripEncSteps(&measureSteps),
+        checkNotes: checkNotes,
+        variantRef: variantRef,
+        effectiveMode: effectiveMode,
+        upperRef: upperRef,
+        zeroRef: zeroRef,
+        state: invState,
+    };
 };
 fn encodeLoop(
     penv: &ProgramEnv,
@@ -921,186 +1349,19 @@ fn encodeLoop(
     orChain = orChainOf(fnInfo, yes, no);
     if !orChain.ok { return rejectedLoop(extra, withCondition); };
     exitBlock = orChain.exitBlock;
-    validShape = (testChainToBody(fnInfo, spec, no, yes) || size(&orChain.tests) > 0)
-        && yes != blockId && no != blockId && no != yes;
-    if !validShape { return rejectedLoop(extra, withCondition); };
+    if yes != spec.body || yes = blockId || no = blockId || no = yes { return rejectedLoop(extra, withCondition); };
 
-    rIdx = regions.lookupIndex(&blockId);
-    regionSorted = if rIdx >= 0 { sortedInts(regions.valueRefAt(rIdx)) } else { [blockId] };
-    assigned = loopAssigned(fnInfo, &refs.alias, &regionSorted);
-    daIdx = defAssigned.lookupIndex(&blockId);
-    emptyDefSet = HashSet::new();
-    loopDefinedRef = if daIdx >= 0 { defAssigned.valueRefAt(daIdx) } else { &emptyDefSet };
-    rebound = loopReboundViews(&refs.alias, loopDefinedRef, &assigned);
-    heldOnly = loopHeldOnly(&penv.storage, &penv.table, &penv.functions, fnInfo, &refs.alias, &regionSorted, loopDefinedRef, &assigned);
-    havocked = [];
-    for l in &assigned {
-        if !intListHas(&heldOnly, l) { havocked.push(l); };
-    };
-    if (*lifetimes).enabled {
-        ltHavocs = lifetimeLoopHavocs(lifetimes, &assigned);
-        for lh in &ltHavocs {
-            if !intListHas(&havocked, lh) { havocked.push(lh); };
-        };
-    };
+    let noCondBlocks: List<Int> = [];
+    core = encodeLoopCore(penv, refs, regions, defAssigned, lifetimes, fnInfo, blockId, spec, &noCondBlocks, dummyLocal, extra, withCondition);
+    if !core.ok { return rejectedLoop(core.extra, core.state); };
 
-    if !spec.hasTerm { return rejectedLoop(extra, withCondition); };
-    term = terminationAt(&penv.baseArena, &extra, spec.termNode);
-    if term is Option::None { return rejectedLoop(extra, withCondition); };
-    termVal = (term as Option::Some).value;
-
-    gv = evalLoopGenVariant(penv, &termVal, &spec.env, &assigned, extra, withCondition);
-    if !gv.ok { return rejectedLoop(gv.extra, gv.state); };
-    hasGenVariant = gv.hasGenVariant;
-    genSteps = gv.steps;
-    genRef = gv.refVal;
-    ex1 = gv.extra;
-    st1 = gv.state;
-
-    mode = LoopVariantMode::CountingDown;
-    variantToks = [];
-    variantLocal = dummyLocal;
-    hasUpperExpr = false;
-    upperExprId = 0 - 1;
-    isMayDiverge = false;
-    if termVal is AstTermination::Counting {
-        exprId = (termVal as AstTermination::Counting).e;
-        v = matchExprVar(&penv.baseArena, &ex1, exprId);
-        if v is Option::Some {
-            vName = (v as Option::Some).value;
-            lu = splitEnvLookup(&penv.sharedData, &spec.env, &vName);
-            if !lu.found { return rejectedLoop(ex1, st1); };
-            loc = integerAt(&lu.value, 1);
-            if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoop(ex1, st1); };
-            mode = LoopVariantMode::CountingDown;
-            variantToks = lu.value;
-            variantLocal = (loc as Option::Some).value;
-        } else {
-            umv = matchUpperMinusVar(&penv.baseArena, &ex1, exprId);
-            if umv.matched {
-                lu = splitEnvLookup(&penv.sharedData, &spec.env, &umv.varName);
-                if !lu.found { return rejectedLoop(ex1, st1); };
-                loc = integerAt(&lu.value, 1);
-                if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoop(ex1, st1); };
-                mode = LoopVariantMode::CountingUp;
-                variantToks = lu.value;
-                variantLocal = (loc as Option::Some).value;
-                hasUpperExpr = true;
-                upperExprId = umv.upperId;
-            } else {
-                mode = LoopVariantMode::CountingDown;
-                variantToks = [word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)];
-                variantLocal = dummyLocal;
-            };
-        };
-    } else if termVal is AstTermination::Parts {
-        exprId = (termVal as AstTermination::Parts).e;
-        v = matchPartsVar(penv, &ex1, &spec.env, exprId);
-        if v is Option::None { return rejectedLoop(ex1, st1); };
-        vName = (v as Option::Some).value;
-        lu = splitEnvLookup(&penv.sharedData, &spec.env, &vName);
-        if !lu.found { return rejectedLoop(ex1, st1); };
-        loc = integerAt(&lu.value, 1);
-        if !wordIs(&lu.value, 0, "copy") || loc is Option::None { return rejectedLoop(ex1, st1); };
-        mode = LoopVariantMode::StructuralParts;
-        variantToks = lu.value;
-        variantLocal = (loc as Option::Some).value;
-    } else if termVal is AstTermination::MayDiverge {
-        mode = LoopVariantMode::MayDiverge;
-        variantToks = [word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)];
-        variantLocal = dummyLocal;
-        isMayDiverge = true;
-    } else {
-        return rejectedLoop(ex1, st1);
-    };
-
-    decl = localTypeOf(fnInfo, variantLocal);
-    if decl is Option::None { return rejectedLoop(ex1, st1); };
-    declTy = (decl as Option::Some).value;
-    isInt = size(&declTy) = 1 && wordIs(&declTy, 0, "int");
-    isNonCounting = mode is LoopVariantMode::MayDiverge || mode is LoopVariantMode::StructuralParts;
-    if !(isNonCounting || isInt || hasGenVariant) { return rejectedLoop(ex1, st1); };
-    if !(hasGenVariant || !hasUpperExpr || allUpperStable(penv, &ex1, &spec.env, &assigned, upperExprId)) {
-        return rejectedLoop(ex1, st1);
-    };
-
-    vRes = evalLoopVariantRef(hasGenVariant, genRef, genSteps, &variantToks, st1);
-    if !vRes.ok { return rejectedLoop(ex1, vRes.state); };
-    variantRef = vRes.refVal;
-    variantSteps = vRes.steps;
-    b1 = vRes.state;
-
-    uRes = evalLoopUpper(penv, &spec.env, hasUpperExpr, upperExprId, ex1, b1);
-    if !uRes.ok { return rejectedLoop(uRes.extra, uRes.state); };
-    upperSteps = uRes.steps;
-    upperRef = uRes.value;
-    ex2 = uRes.extra;
-    b2 = uRes.state;
-
-    zr = literalInt(0, b2);
-    if !zr.ok { return rejectedLoop(ex2, zr.state); };
-    zeroRef = termRef(zr.id);
-    b3 = zr.state;
-
-    heldAcc = TypedStepsAcc { ok: true, extra: ex2, steps: [], state: b3 };
-    for l in &heldOnly {
-        heldAcc = havocOne(penv, refs, fnInfo, true, loopDefinedRef, l, heldAcc);
-    };
-    if !heldAcc.ok { return rejectedLoop(heldAcc.extra, heldAcc.state); };
-    heldExtra = heldAcc.extra;
-    heldSteps = heldAcc.steps;
-    heldState = heldAcc.state;
-
-    rebAcc = StepsResult { ok: true, steps: [], state: heldState };
-    for v in &rebound {
-        rebAcc = bindView(v, rebAcc);
-    };
-    if !rebAcc.ok { return rejectedLoop(heldExtra, rebAcc.state); };
-    rebSteps = rebAcc.steps;
-    rebState = rebAcc.state;
-    reboundSteps = appendSteps(heldSteps, &rebSteps);
-
-    typeAcc = TypedSteps { ok: true, extra: heldExtra, steps: [], state: rebState };
-    for loc in &assigned {
-        typeAcc = loopType(penv, fnInfo, loc, typeAcc);
-    };
-    if !typeAcc.ok { return rejectedLoop(typeAcc.extra, typeAcc.state); };
-    typeExtra = typeAcc.extra;
-    typeStepsOut = typeAcc.steps;
-    typeState = typeAcc.state;
-
-    rawClauses = contractClauses(&penv.baseArena, &typeExtra, spec.invariantNode);
-    if !rawClauses.ok { return rejectedLoop(typeExtra, typeState); };
-    expanded = expandDefinitions(&penv.baseArena, typeExtra, &rawClauses.items);
-    if !expanded.ok { return rejectedLoop(expanded.extra, typeState); };
-    expExtra = expanded.extra;
-    expClauses = expanded.clauses;
-
-    invEnv = definitionEnvSplit(penv, clone(spec.env), &typeState);
-    invAcc = InvariantAcc { ok: true, extra: expExtra, checks: clone(variantSteps), assumptions: appendSteps(reboundSteps, &typeStepsOut), state: typeState };
-    for cid in &expClauses {
-        invAcc = encodeInvariantClause(penv, &invEnv, cid, invAcc);
-    };
-    if !invAcc.ok { return rejectedLoop(invAcc.extra, invAcc.state); };
-    invExtra = invAcc.extra;
-    invChecks = invAcc.checks;
-    invAssumptions = invAcc.assumptions;
-    invState = invAcc.state;
-
-    orAcc = OrTestsAcc { ok: true, values: [], state: invState };
+    orAcc = OrTestsAcc { ok: true, values: [], state: core.state };
     for rawTest in &orChain.tests {
         orAcc = encodeOneOrTest(rawTest, orAcc);
     };
-    if !orAcc.ok { return rejectedLoop(invExtra, orAcc.state); };
+    if !orAcc.ok { return rejectedLoop(core.extra, orAcc.state); };
 
     norm = normalRelation(rel, leftRef, rightRef);
-    extraSteps = appendSteps(variantSteps, &upperSteps);
-    if isMayDiverge && !mayDivergeFn(&penv.baseArena, &invExtra, fnInfo) {
-        extraSteps.push(checkStep(2, clone(zeroRef), clone(zeroRef)));
-    };
-
-    effectiveMode = mode;
-    if hasGenVariant { effectiveMode = LoopVariantMode::CountingDown; };
     let vTest: Option<LoopVariantTest> = Option::None;
     if variantInfo.found {
         vTest = Option::Some {
@@ -1112,25 +1373,64 @@ fn encodeLoop(
         };
     };
 
-    checkNotes = [];
-    for cs in &invChecks { checkNotes.push(clone(cs.note)); };
-
     ending = ExecutionEnd::Loop {
         exit: exitBlock,
         body: yes,
-        region: regionSorted,
-        checks: stripEncSteps(&invChecks),
-        assumptions: stripEncSteps(&invAssumptions),
-        havoc: havocked,
+        region: core.regionSorted,
+        checks: core.checks,
+        assumptions: core.assumptions,
+        measureSteps: core.measureSteps,
+        havoc: core.havocked,
         relation: norm.relation,
         left: norm.left,
         right: norm.right,
-        variant: variantRef,
-        variantMode: effectiveMode,
-        variantOther: upperRef,
-        zero: zeroRef,
+        variant: core.variantRef,
+        variantMode: core.effectiveMode,
+        variantOther: core.upperRef,
+        zero: core.zeroRef,
         variantTest: vTest,
         orTests: orAcc.values,
     };
-    return LoopEncoding { ok: true, extra: invExtra, extraSteps: extraSteps, checkNotes: checkNotes, ending: ending, state: orAcc.state };
+    return LoopEncoding { ok: true, extra: core.extra, checkNotes: core.checkNotes, ending: ending, state: orAcc.state };
+};
+fn encodeLoopCfg(
+    penv: &ProgramEnv,
+    refs: &RefContext,
+    regions: &HashMap<Int, HashSet<Int>>,
+    defAssigned: &HashMap<Int, HashSet<Int>>,
+    lifetimes: &LifetimeModel,
+    fnInfo: &FnInfo,
+    blockId: Int,
+    testEntry: Int,
+    spec: &LoopInfo,
+    extra: List<AstNode>,
+    preState: BuildState
+) -> LoopEncoding ~ {
+    rIdx = regions.lookupIndex(&blockId);
+    emptyReg = HashSet::new();
+    loopRegRef = if rIdx >= 0 { regions.valueRefAt(rIdx) } else { &emptyReg };
+    cfg = analyzeLoopConditionCfg(fnInfo, spec, loopRegRef);
+    if !cfg.ok { return rejectedLoop(extra, preState); };
+
+    dummyLocal = if size(&fnInfo.localIds) > 0 { get(&fnInfo.localIds, 0) } else { 0 };
+    core = encodeLoopCore(penv, refs, regions, defAssigned, lifetimes, fnInfo, blockId, spec, &cfg.condBlocks, dummyLocal, extra, preState);
+    if !core.ok { return rejectedLoop(core.extra, core.state); };
+
+    regionWithTest = core.regionSorted;
+    regionWithTest.push(testEntry);
+    ending = ExecutionEnd::LoopCfg {
+        testEntry: testEntry,
+        exit: cfg.exitBlock,
+        body: spec.body,
+        region: regionWithTest,
+        checks: core.checks,
+        assumptions: core.assumptions,
+        measureSteps: core.measureSteps,
+        havoc: core.havocked,
+        variant: core.variantRef,
+        variantMode: core.effectiveMode,
+        variantOther: core.upperRef,
+        zero: core.zeroRef,
+    };
+    return LoopEncoding { ok: true, extra: core.extra, checkNotes: core.checkNotes, ending: ending, state: core.state };
 };
