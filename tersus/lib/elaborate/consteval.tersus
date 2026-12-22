@@ -1,10 +1,10 @@
 import std::core::types { Option };
-import data::ast::ast { AstArgs, AstBody, AstBuiltin, AstExpression, AstExpressions, AstNode, AstProof, AstProofs, AstRel, AstStatement, AstStatements, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues };
-import data::codec::codec { catStrS, catSStr, IntKind, catStrings, parseInt };
+import data::ast::ast { AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, AstProof, AstRel, AstStatement, AstValue, AstValueField, AstValueFields, AstValues };
+import data::codec::codec { catStrS, catSStr, IntKind, parseInt };
 import data::intrinsics::intrinsics { AstPrim };
-import elaborate::out { emit, emitIn, emitExpressions, emitName, emitNames, emitProofs, emitVal, emitValidations, emitVar };
+import elaborate::out { emitIn, emitExpressions, emitName, emitNames, emitProofs, emitVal, emitValidations };
 import elaborate::records { exprOf, listItems, nameText, nodeIn };
-import elaborate::state { ConstFnInfo, ConstInfo, St, noConstInfo, typeError };
+import elaborate::state { St };
 
 // Pure, deterministic, fuel-bounded compile-time constant evaluator (`ASSOC_TYPES_CONSTS.md` §6).
 // Not part of the TCB: every concrete `const` also emits a hidden terminating `$const_init$*`
@@ -402,9 +402,10 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
         vn = nameText(&st.nodes, (ex as AstExpression::Var).n);
         found = ceLookup(&cs, &vn);
         if found is Option::Some { csu34 = (found as Option::Some).value; cs.val = csu34; return cs; };
-        if HashMap::contains(&st.consts, &vn) {
-            ci = HashMap::lookup(&st.consts, &vn, noConstInfo());
-            if ci.valNode >= 0 { return ceEvalExpr(st, cs, ci.valNode); };
+        cIdx = st.consts.lookupIndex(&vn);
+        if cIdx >= 0 {
+            valNode = (*st.consts.valueRefAt(cIdx)).valNode;
+            if valNode >= 0 { return ceEvalExpr(st, cs, valNode); };
         };
         return ceFail(cs, catStrS("unbound variable in const expression: ", vn));
     };
@@ -513,12 +514,13 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
                                 if !(cs.val is ConstVal::CVStruct) { return ceFail(cs, String::fromStr("field read on non-struct in const expression")); };
                                 sv = clone(cs.val) as ConstVal::CVStruct;
                                 fname = nameText(&st.nodes, fb.n);
-                                if !HashMap::contains(&st.ctors, &sv.owner) { return ceFail(cs, catStrS("unknown constructor in const field read: ", sv.owner)); };
-                                ci = HashMap::lookup(&st.ctors, &sv.owner, clone(st.ctor));
+                                ctIdx = st.ctors.lookupIndex(&sv.owner);
+                                if ctIdx < 0 { return ceFail(cs, catStrS("unknown constructor in const field read: ", sv.owner)); };
+                                ciRef = st.ctors.valueRefAt(ctIdx);
                                 fidx = 0 - 1;
                                 fi = 0;
-                                while fi < size(&ci.names) [{ affirm fi >= 0; }] shrinks size(ci.names) - fi {
-                                    if get(&ci.names, fi) = &fname { fidx = fi; };
+                                while fi < size(&(*ciRef).names) [{ affirm fi >= 0; }] shrinks size((*ciRef).names) - fi {
+                                    if get(&(*ciRef).names, fi) = fname { fidx = fi; };
                                     fi = fi + 1;
                                 };
                                 if fidx < 0 || fidx >= size(&sv.fields) { return ceFail(cs, catStrS("unknown field in const expression: ", fname)); };
@@ -550,7 +552,8 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
         };
         if fex is AstExpression::Var {
             callee = nameText(&st.nodes, (fex as AstExpression::Var).n);
-            if !HashSet::contains(&st.constFns, &callee) || !HashMap::contains(&st.constFnDefs, &callee) {
+            defIdx = st.constFnDefs.lookupIndex(&callee);
+            if !HashSet::contains(&st.constFns, &callee) || defIdx < 0 {
                 return ceFail(cs, catSStr(catStrS("cannot call non-const function ", callee), " in a const expression"));
             };
             if cs.depth >= 128 { return ceFail(cs, String::fromStr("const evaluation exceeded call depth limit (128)")); };
@@ -560,8 +563,8 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
                 if !cs.ok { return cs; };
                 argVals.push(clone(cs.val));
             };
-            def = HashMap::lookup(&st.constFnDefs, &callee, ConstFnInfo { params: [], body: 0 - 1 });
-            if size(&def.params) != size(&argVals) {
+            defRef = st.constFnDefs.valueRefAt(defIdx);
+            if size(&(*defRef).params) != size(&argVals) {
                 return ceFail(cs, catStrS("const fn argument count mismatch for ", callee));
             };
             savedFrames = clone(cs.frames);
@@ -569,10 +572,10 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
             callSt = ConstEvalSt {
                 depth: savedDepth + 1,
                 returned: false,
-                frames: [ConstFrame { names: clone(def.params), vals: argVals }],
+                frames: [ConstFrame { names: clone((*defRef).params), vals: argVals }],
                 ..cs
             };
-            for sid in listItems(&st.nodes, def.body) {
+            for sid in listItems(&st.nodes, (*defRef).body) {
                 if callSt.ok && !callSt.returned { callSt = ceEvalStmt(st, callSt, sid); };
             };
             if !callSt.ok { return callSt; };
@@ -646,10 +649,11 @@ fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
     };
     if cv is ConstVal::CVStruct {
         sv = cv as ConstVal::CVStruct;
-        ci = HashMap::lookup(&st.ctors, &sv.owner, clone(st.ctor));
+        ctIdxE = st.ctors.lookupIndex(&sv.owner);
+        ciNames = if ctIdxE >= 0 { clone((*st.ctors.valueRefAt(ctIdxE)).names) } else { clone(st.ctor.names) };
         fieldExprs = [];
         i = 0;
-        while i < size(&sv.fields) && i < size(&ci.names) [{ affirm i >= 0; }] shrinks size(sv.fields) - i {
+        while i < size(&sv.fields) && i < size(&ciNames) [{ affirm i >= 0; }] shrinks size(sv.fields) - i {
             st = emitConstValExpr(st, get(&sv.fields, i));
             fieldExprs.push(st.nid);
             i = i + 1;
@@ -658,13 +662,13 @@ fn emitConstValExpr(st: St, cv: &ConstVal) -> St ~ {
         emptyArgs = st.nid;
         st = emitName(st, clone(sv.owner));
         nameNode = st.nid;
-        st = emitNames(st, &ci.names);
+        st = emitNames(st, &ciNames);
         fsNode = st.nid;
         dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Ctor { n: nameNode, args: emptyArgs, fs: fsNode } });
         ctorB = st.nid;
         dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: ctorB } });
         ctorBody = st.nid;
-        st = emitNames(st, &ci.names);
+        st = emitNames(st, &ciNames);
         ctorPs = st.nid;
         noV = [];
         st = emitValidations(st, &noV);
@@ -696,11 +700,12 @@ fn emitConstValNode(st: St, cv: &ConstVal) -> St ~ {
     };
     if cv is ConstVal::CVStruct {
         sv = cv as ConstVal::CVStruct;
-        ci = HashMap::lookup(&st.ctors, &sv.owner, clone(st.ctor));
+        ctIdxN = st.ctors.lookupIndex(&sv.owner);
+        ciNamesN = if ctIdxN >= 0 { clone((*st.ctors.valueRefAt(ctIdxN)).names) } else { clone(st.ctor.names) };
         vfIds = [];
         i = 0;
-        while i < size(&sv.fields) && i < size(&ci.names) [{ affirm i >= 0; }] shrinks size(sv.fields) - i {
-            st = emitName(st, clone(get(&ci.names, i)));
+        while i < size(&sv.fields) && i < size(&ciNamesN) [{ affirm i >= 0; }] shrinks size(sv.fields) - i {
+            st = emitName(st, clone(get(&ciNamesN, i)));
             fnId = st.nid;
             st = emitConstValNode(st, get(&sv.fields, i));
             fvId = st.nid;

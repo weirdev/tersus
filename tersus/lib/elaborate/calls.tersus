@@ -1,15 +1,15 @@
 import std::map::map { HashMap };
 import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstNode, AstStatement, AstValue, AstValues };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord };
-import data::codec::codec { catStrS, catSStr, IntKind, catStrings, isRegionParamName, intKindName, intKindMinDecimal, intKindMaxDecimal, decimalInIntKindRange, isLifetimeParamName };
+import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, intKindName, intKindMinDecimal, intKindMaxDecimal, decimalInIntKindRange, isLifetimeParamName };
 import elaborate::adapters { boxedNamedThunk, boxedOnceAdapter };
-import elaborate::builtins { builtinIndex, builtinIndexStr, builtinKey, builtinOfValue, builtinSchemeType, schemeType, substitute };
-import elaborate::core { baseNameOf, ctorInfo, ctorResultType, ensureInstance, fieldOf, hasColons, holdsRef, noGhostIn, splitVariantName, unrefOf };
+import elaborate::builtins { builtinIndexStr, builtinKey, builtinOfValue, builtinPrim, builtinSchemeType, schemeType, substitute };
+import elaborate::core { baseNameOf, ctorInfo, ctorInfoRef, ctorResultType, ensureInstance, fieldOf, hasColons, holdsRef, noGhostIn, unrefOf };
 import elaborate::out { emit, emitIn, emitBuiltinCall, emitCall, emitExpressions, emitName, emitStatements, emitVal, emitVar };
 import elaborate::refs { copyExpressionOrigins };
-import elaborate::traits { boxedTemplateThunk, implFunctionName, implFunctionNameStr, isFnTrait };
-import elaborate::records { codecRegion, codecSize, codecTypeAt, decisionCases, decisionSteps, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData, codecLifetime };
-import elaborate::state { TyKind, isSizeKind, GenericCall, Scopes, St, TE, Ty, activeContextRegion, addTy, addTyIn, argAt, checkRefWellFormed, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intKindOfTy, intKindTy, intText, kindOf, lScoped, lifetimeOutlives, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, protocolName, refLifetimeOf, render, resolve, sameTy, simpleTy, storageShape, tyAt, typeError, unify, unifyLifetime, withTy, wordName, wordNameOfTy, zonk, beginTry, endTry, freshLifetime, isLifetime, isStaticRefTy, undoTry, unifyArg, floatKindOfTy, floatTy };
+import elaborate::traits { boxedTemplateThunk, implFunctionNameStr, isFnTrait };
+import elaborate::records { codecRegion, codecSize, codecTypeAt, decisionCases, decisionSteps, exprOf, fromCodec, functionTypeFrom, listItems, nameStr, nameText, namesText, nodeIn, nodeRef, sigData, codecLifetime };
+import elaborate::state { TyKind, isSizeKind, GenericCall, Scopes, St, TE, Ty, addTyIn, argAt, checkRefWellFormed, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intKindOfTy, intKindTy, intText, kindOf, lScoped, lifetimeOutlives, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, protocolStr, refLifetimeOf, render, resolve, sameTy, simpleTy, storageShape, tyAt, typeError, unify, unifyLifetime, withTy, zonk, beginTry, endTry, freshLifetime, isLifetime, undoTry, unifyArg, floatKindOfTy, floatTy };
 
 struct BoundCallInfo {
     pub param: String,
@@ -154,59 +154,103 @@ fn builtinType(st: St, b: Int) -> St ~ {
         AstBuiltin::Ctor { n: n, args: args, fs: fs } => {
             name = nameText(&st.nodes, n);
             st = ctorArgTypes(st, args);
-            st = namedTy(st, baseNameOf(&name), clone(st.te.types));
+            st = namedTy(st, baseNameOf(&name).toString(), clone(st.te.types));
             ty0 = st.ty;
             if !hasColons(&name) { st = ensureInstance(st, ty0); };
-            if !hasColons(&name) && size(listItems(&st.nodes, args)) > 0 { name = instanceName(&st, ty0); };
-            st = ctorInfo(st, &name);
             if st.status != 0 { return st; };
-            declared = clone(st.ctor);
+            if !hasColons(&name) && size(listItems(&st.nodes, args)) > 0 { name = instanceName(&st, ty0); };
             fields = namesText(&st.nodes, fs);
-            if declared.names != fields { return typeError(st, catSStr(name, " is built with the wrong fields")); };
+            cOwner = String::new();
+            cTypes = [];
+            crC = ctorInfoRef(&st, &name);
+            if crC is Option::Some {
+                ciC = (crC as Option::Some).value;
+                if (*ciC).names != fields { return typeError(st, catSStr(name, " is built with the wrong fields")); };
+                cOwner = clone((*ciC).owner);
+                cTypes = clone((*ciC).types);
+            } else {
+                st = ctorInfo(st, &name);
+                if st.status != 0 { return st; };
+                if st.ctor.names != fields { return typeError(st, catSStr(name, " is built with the wrong fields")); };
+                cOwner = clone(st.ctor.owner);
+                cTypes = clone(st.ctor.types);
+            };
             resultTy = ty0;
             if size(listItems(&st.nodes, args)) = 0 {
-                st = ctorResultType(st, &declared.owner, &declared.types);
+                st = ctorResultType(st, &cOwner, &cTypes);
                 resultTy = st.ty;
             };
-            return fnTy(st, clone(declared.types), resultTy);
+            return fnTy(st, cTypes, resultTy);
         },
         AstBuiltin::Is { n: n } => {
             variant = nameText(&st.nodes, n);
-            st = ctorInfo(st, &variant);
-            if st.status != 0 { return st; };
-            owner = st.ctor.ownerTy;
-            if owner < 0 { st = namedTy(st, clone(st.ctor.owner), []); owner = st.ty; };
+            owner = 0 - 1;
+            ownerName = String::new();
+            crI = ctorInfoRef(&st, &variant);
+            if crI is Option::Some {
+                ciI = (crI as Option::Some).value;
+                owner = (*ciI).ownerTy;
+                if owner < 0 { ownerName = clone((*ciI).owner); };
+            } else {
+                st = ctorInfo(st, &variant);
+                if st.status != 0 { return st; };
+                owner = st.ctor.ownerTy;
+                if owner < 0 { ownerName = clone(st.ctor.owner); };
+            };
+            if owner < 0 { st = namedTy(st, ownerName, []); owner = st.ty; };
             st = simpleTy(st, TyKind::Bool);
             return fnTy(st, [owner], st.ty);
         },
         AstBuiltin::Cast { n: n } => {
             variant = nameText(&st.nodes, n);
-            st = ctorInfo(st, &variant);
-            if st.status != 0 { return st; };
-            owner = st.ctor.ownerTy;
-            if owner < 0 { st = namedTy(st, clone(st.ctor.owner), []); owner = st.ty; };
+            owner = 0 - 1;
+            ownerName = String::new();
+            crCa = ctorInfoRef(&st, &variant);
+            if crCa is Option::Some {
+                ciCa = (crCa as Option::Some).value;
+                owner = (*ciCa).ownerTy;
+                if owner < 0 { ownerName = clone((*ciCa).owner); };
+            } else {
+                st = ctorInfo(st, &variant);
+                if st.status != 0 { return st; };
+                owner = st.ctor.ownerTy;
+                if owner < 0 { ownerName = clone(st.ctor.owner); };
+            };
+            if owner < 0 { st = namedTy(st, ownerName, []); owner = st.ty; };
             dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Variant, name: variant, args: [], n: 0, flag: false, sizes: [], types: [] });
             return fnTy(st, [owner], st.ty);
         },
         AstBuiltin::Project { n: n, f: f } => {
             variant = nameText(&st.nodes, n);
             field = nameText(&st.nodes, f);
-            st = ctorInfo(st, &variant);
-            if st.status != 0 { return st; };
-            ft = fieldOf(&st.ctor, &field);
+            ft = 0 - 1;
+            owner = 0 - 1;
+            ownerName = String::new();
+            crP = ctorInfoRef(&st, &variant);
+            if crP is Option::Some {
+                ciP = (crP as Option::Some).value;
+                ft = fieldOf(ciP, &field);
+                owner = (*ciP).ownerTy;
+                if owner < 0 { ownerName = clone((*ciP).owner); };
+            } else {
+                st = ctorInfo(st, &variant);
+                if st.status != 0 { return st; };
+                ft = fieldOf(&st.ctor, &field);
+                owner = st.ctor.ownerTy;
+                if owner < 0 { ownerName = clone(st.ctor.owner); };
+            };
             if ft < 0 { return typeError(st, catStrings(catSStr(variant, " has no field "), field)); };
-            owner = st.ctor.ownerTy;
-            if owner < 0 { st = namedTy(st, clone(st.ctor.owner), []); owner = st.ty; };
+            if owner < 0 { st = namedTy(st, ownerName, []); owner = st.ty; };
             return fnTy(st, [owner], ft);
         },
         AstBuiltin::FieldBuiltin { owner: o, n: n } => {
             field = nameText(&st.nodes, n);
             return typeError(st, catStrings(catSStr(catStrS("field ", clone(field)), " must be read from a struct, as in value."), field));
         },
-        AstBuiltin::ToWord { signed: s, bits: bits } => { k = builtinKey(st, b); kv = k.asStr(); return keyType(st, kv); },
-        AstBuiltin::FromWord { signed: s, bits: bits } => { k = builtinKey(st, b); kv = k.asStr(); return keyType(st, kv); },
-        AstBuiltin::Rel { r: r } => { k = builtinKey(st, b); kv = k.asStr(); return keyType(st, kv); },
-        AstBuiltin::Primitive { op: op } => { kw = astPrimWord(op); return keyType(st, kw); },
+        AstBuiltin::ToWord { signed: s, bits: bits } => { return keyType(st, builtinKey(st, b)); },
+        AstBuiltin::FromWord { signed: s, bits: bits } => { return keyType(st, builtinKey(st, b)); },
+        AstBuiltin::Rel { r: r } => { return keyType(st, builtinKey(st, b)); },
+        AstBuiltin::Primitive { op: op } => { return keyType(st, astPrimWord(op)); },
     };
     return st;
 };
@@ -254,6 +298,13 @@ fn valueType(st: St, v: Int) -> St ~ {
         AstValue::VBool { b: b } => { return simpleTy(st, TyKind::Bool); },
         AstValue::VData { n: n, xs: xs } => {
             name = nameText(&st.nodes, n);
+            crD = ctorInfoRef(&st, &name);
+            if crD is Option::Some {
+                ciD = (crD as Option::Some).value;
+                dOwner = clone((*ciD).owner);
+                dTypes = clone((*ciD).types);
+                return ctorResultType(st, &dOwner, &dTypes);
+            };
             st = ctorInfo(st, &name);
             if st.status != 0 { return st; };
             c = clone(st.ctor);
@@ -291,27 +342,35 @@ fn valueType(st: St, v: Int) -> St ~ {
 
 // The builtin a call's head names, unless a variable of the program hides it (builtinHead); -1 for none
 fn builtinHead(st: &St, funct: Int) -> Int ~ {
-    node = nodeIn(&st.nodes, funct);
-    if !(node is AstNode::Expression) { return 0 - 1; };
-    e = (node as AstNode::Expression).value;
-    if e is AstExpression::Val { return builtinOfValue(st, (e as AstExpression::Val).v); };
-    if e is AstExpression::Var {
-        name = nameText(&st.nodes, (e as AstExpression::Var).n);
-        if inScope(st, &name) || HashMap::contains(&st.fns, &name) { return 0 - 1; };
-        p5i1 = st.stdNames.lookupIndex(&name);
+    nr = nodeRef(&st.nodes, funct);
+    if !(nr is Option::Some) { return 0 - 1; };
+    node = (nr as Option::Some).value;
+    if !((*node) is AstNode::Expression) { return 0 - 1; };
+    e = &((*node) as AstNode::Expression).value;
+    if (*e) is AstExpression::Val { return builtinOfValue(st, ((*e) as AstExpression::Val).v); };
+    if (*e) is AstExpression::Var {
+        name = nameStr(&st.nodes, ((*e) as AstExpression::Var).n);
+        nv = name.asStr();
+        if inScopeStr(st, nv) || st.fns.contains(&nv) { return 0 - 1; };
+        p5i1 = st.stdNames.lookupIndex(&nv);
         if p5i1 >= 0 {
-            i = clone(*st.stdNames.valueRefAt(p5i1));
-            if i >= 0 && i < size(st.builtinValues) { return builtinOfValue(st, get(st.builtinValues, i)); };
+            i = *st.stdNames.valueRefAt(p5i1);
+            if i >= 0 && i < size(&st.builtinValues) { return builtinOfValue(st, get(&st.builtinValues, i)); };
         };
     };
     return 0 - 1;
 };
 
 // The key of the builtin a head names ("" for none)
-fn headKey(st: &St, funct: Int) -> String ~ {
+fn headKey(st: &St, funct: Int) -> Str<'static> ~ {
     b = builtinHead(st, funct);
-    if b < 0 { return String::new(); };
+    if b < 0 { return ""; };
     return builtinKey(st, b);
+};
+fn headPrim(st: &St, funct: Int) -> Option<AstPrim> ~ {
+    b = builtinHead(st, funct);
+    if b < 0 { return Option::None; };
+    return builtinPrim(st, b);
 };
 
 // Checks a call of a function of a type with arguments of types (checkCall)
@@ -337,8 +396,8 @@ fn checkCall(st: St, name: &String, ft: Int, ats: &List<Int>) -> St ~ {
         while i < size(pts) [{ affirm i >= 0; affirm size(pts) = size(ats); }] ~ {
             st = checkArgumentCollect(st, name, i + 1, get(pts, i), get(ats, i), &mut callLtCs);
             if st.status != 0 { return st; };
-            threadProto = protocolName(&st, "Thread");
-            if size(&threadProto.bytes) > 0 && name = catSStr(clone(threadProto), "::spawn") {
+            threadProto = protocolStr(&st, "Thread");
+            if !threadProto.isEmpty() && name.startsWith(threadProto) && size(&name.bytes) = threadProto.size() + 7 && name.endsWith("::spawn") {
                 esc = firstLocalRegionName(&st, get(ats, i), 0 - 1);
                 if size(esc.bytes) > 0 {
                     return typeError(st, catSStr(catStrS("Thread::spawn cannot capture a value in ", esc), "; clone it into another region first"));
@@ -1022,7 +1081,7 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
         if ex is AstExpression::F {
             fc = ex as AstExpression::F;
             fk = headKey(&st, fc.f);
-            isDynSlot = fk.eqStr("DynSharedSlot0") || fk.eqStr("DynSharedSlot1");
+            isDynSlot = fk.same("DynSharedSlot0") || fk.same("DynSharedSlot1");
         };
         if (!named && !isDynSlot) || size(wx.name.bytes) = 0 || size(ax.name.bytes) > 0 { st.te = arg; return st; };
         dAt9 = addTyIn(&mut st, Ty { name: String::new(), ..wx });
