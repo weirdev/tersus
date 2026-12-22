@@ -1,4 +1,6 @@
-import std::core::types { Option, List };
+import std::core::types { Option, List, Slice };
+pub import std::slice { ListIntoIter };
+import std::slice { listIntoIterPos, listIntoIterLen, listIntoIterRemaining, listIntoIterAsSlice, listIntoIterNext };
 
 struct Map<I, B, F> { src: I, f: F };
 struct Filter<I, P> { src: I, keep: P };
@@ -7,6 +9,7 @@ struct Take<I> { src: I, left: Int } invariant [{ affirm left >= 0; }];
 struct Skip<I> { src: I, toSkip: Int } invariant [{ affirm toSkip >= 0; }];
 struct Enumerate<I> { src: I, idx: Int } invariant [{ affirm idx >= 0; }];
 struct Zip<A, B> { a: A, b: B, done: Bool };
+struct Chain<A, B> { a: A, b: B, aDone: Bool, bDone: Bool };
 
 // A filter can skip several inputs per pull. Its source bound need not be an exact length.
 trait FiniteIterator {
@@ -43,6 +46,10 @@ trait FiniteIterator {
 
     fn zip<J>(self: Self, other: J) -> Zip<Self, J> [{ }] [{ }] where J: FiniteIterator {
         return Zip { a: self, b: other, done: false };
+    };
+
+    fn chain<J>(self: Self, other: J) -> Chain<Self, J> [{ }] [{ }] where J: FiniteIterator<Item = Self::Item> {
+        return Chain { a: self, b: other, aDone: false, bDone: false };
     };
 
     fn fold<Acc, F>(self: Self, init: Acc, f: F) -> Acc [{ }] [{ }] where F: Fn(&mut self, Acc, Self::Item) -> Acc {
@@ -423,4 +430,116 @@ fn countUp(n: Int) -> CountUp [{ affirm n >= 0; }] [{
     affirm FiniteIterator::remainingBound(return) = n;
 }] {
     return CountUp { pos: 0, end: n };
+};
+
+impl<A, B> FiniteIterator for Chain<A, B> where A: FiniteIterator, B: FiniteIterator<Item = A::Item> {
+    type Item = A::Item;
+
+    ghost fn remainingBound(self: &Self) -> Int [{ }] [{
+        affirm return >= 0;
+        affirm self.bDone = true => return = 0;
+        affirm self.aDone = true && self.bDone = false => return = FiniteIterator::remainingBound(self.b);
+        affirm self.aDone = false && self.bDone = false => return = FiniteIterator::remainingBound(self.a) + FiniteIterator::remainingBound(self.b);
+    }] {
+        if self.bDone { return 0; };
+        if self.aDone { return FiniteIterator::remainingBound(&self.b); };
+        return FiniteIterator::remainingBound(&self.a) + FiniteIterator::remainingBound(&self.b);
+    };
+
+    fn next(self: &mut Self) -> Option<A::Item> writes(self) [{ }] [{
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) < old(FiniteIterator::remainingBound(*self));
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        if (*self).bDone {
+            return Option::None;
+        };
+        if (*self).aDone {
+            match (*self).b.next() {
+                Option::Some { value: vb } => { return Option::Some { value: vb }; },
+                Option::None => {
+                    (*self).bDone = true;
+                    return Option::None;
+                },
+            };
+        };
+        ghost aRem = FiniteIterator::remainingBound(&(*self).a);
+        ghost bRem = FiniteIterator::remainingBound(&(*self).b);
+        match (*self).a.next() {
+            Option::Some { value: va } => { return Option::Some { value: va }; },
+            Option::None => {
+                (*self).aDone = true;
+                match (*self).b.next() {
+                    Option::Some { value: vb } => { return Option::Some { value: vb }; },
+                    Option::None => {
+                        (*self).bDone = true;
+                        return Option::None;
+                    },
+                };
+            },
+        };
+    };
+};
+
+impl<T, a: Alloc> ListIntoIter<T, a> {
+    fn pos(self: &Self) -> Int [{ }] [{
+        affirm return = listIntoIterPos(self);
+        affirm return >= 0;
+        affirm return <= listIntoIterLen(self);
+    }] {
+        return listIntoIterPos(self);
+    };
+
+    fn len(self: &Self) -> Int [{ }] [{
+        affirm return = listIntoIterLen(self);
+        affirm return >= listIntoIterPos(self);
+    }] {
+        return listIntoIterLen(self);
+    };
+
+    fn remaining(self: &Self) -> Int [{ }] [{
+        affirm return = listIntoIterRemaining(self);
+        affirm return = listIntoIterLen(self) - listIntoIterPos(self);
+        affirm return >= 0;
+    }] {
+        return listIntoIterRemaining(self);
+    };
+
+    fn asSlice(self: &Self) -> Slice<T> from self [{ }] [{
+        affirm return.len = listIntoIterRemaining(self);
+        affirm return.len >= 0;
+    }] {
+        return listIntoIterAsSlice(self);
+    };
+};
+
+impl<T, a: Alloc> FiniteIterator for ListIntoIter<T, a> {
+    type Item = T;
+
+    ghost fn remainingBound(self: &Self) -> Int [{ }] [{
+        affirm return = listIntoIterRemaining(self);
+        affirm return >= 0;
+    }] {
+        return listIntoIterRemaining(self);
+    };
+
+    fn next(self: &mut Self) -> Option<T> writes(self) [{ }] [{
+        affirm listIntoIterLen(*self) = old(listIntoIterLen(*self));
+        affirm old(FiniteIterator::remainingBound(*self)) > 0 => return is Option::Some;
+        affirm old(FiniteIterator::remainingBound(*self)) = 0 => return is Option::None;
+        affirm return is Option::Some => listIntoIterPos(*self) = old(listIntoIterPos(*self)) + 1;
+        affirm return is Option::Some => FiniteIterator::remainingBound(*self) = old(FiniteIterator::remainingBound(*self)) - 1;
+        affirm return is Option::None => listIntoIterPos(*self) = listIntoIterLen(*self);
+        affirm return is Option::None => FiniteIterator::remainingBound(*self) = 0;
+    }] {
+        ghost beforeRem = listIntoIterRemaining(&*self);
+        ghost beforeBound = FiniteIterator::remainingBound(&*self);
+        affirm beforeBound = beforeRem;
+        out = listIntoIterNext(self);
+        if out is Option::Some {
+            affirm beforeRem > 0;
+            return out;
+        };
+        affirm beforeRem = 0;
+        return out;
+    };
 };
