@@ -7,7 +7,7 @@ import elaborate::asyncfn { isAsyncDecl };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, isListMutationBuiltin, substitute };
 import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes, namedCovariantInLifetimeIdx, scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headKey, inScope, inScopeStr, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typeSlice, typedChild, valueType, withResultType, withType };
 import elaborate::check { checkStatements, expandPhysicalRefSlots, fnSigOf, mentionsParameter, FlatSubjectResult, flatCoverage, flatExpressionArm, flatExpressionChain, flatMatchDemand, flatPatternExpr, FlatArmCtor, flatVariant, prepareFlatSubject, stabilizeFlatSubject };
-import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkType, ctorInfo, ensureInstance, ensureInstanceAt, fieldOf, hasColons, hasFunction, holdsGhost, holdsRef, literalOk, mayHoldRef, ownsHeap, readField, readTupleIndex, splitVariantName, tupleType, typeCtors, unrefOf };
+import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkNoInteriorMutability, checkType, ctorInfo, ensureInstance, ensureInstanceAt, fieldOf, hasColons, hasFunction, holdsGhost, holdsRef, literalOk, mayHoldRef, ownsHeap, readField, readTupleIndex, splitVariantName, tupleType, typeCtors, unrefOf };
 import elaborate::exprmethods { inferDotArgs, inferMethodCall };
 import elaborate::exprnumeric { inferCheckedArith, inferIntOp, inferNotOp, inferOrdering };
 import elaborate::out { emit, emitIn, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar, emitLifetime, emitStatements };
@@ -2073,6 +2073,10 @@ fn permissionType(st: St, key: &String, t0: Int) -> St ~ {
         if size(rc.bytes) > 0 && nm = rc {
             stu7 = key.eqStr("CellId"); st.ok = stu7; return st;
         };
+        dw = protocolName(&st, "DynSharedWitness");
+        if size(dw.bytes) > 0 && nm = dw {
+            stu8 = key.eqStr("WitnessAddr") || key.eqStr("WitnessTable"); st.ok = stu8; return st;
+        };
     };
     st.ok = false; return st;
 };
@@ -2131,6 +2135,28 @@ fn ghostExpr(st: St, name: String, index: Int, key: String, funct: Int, args: &L
                 resultT = st.ty;
                 dNodes = [arg0Te.node];
                 st = emitBuiltinCall(st, cellKey, &dNodes);
+                cParts = [arg0Te];
+                return typed(st, st.nid, resultT, &cParts);
+            };
+            dw = protocolName(&st, "DynSharedWitness");
+            if size(dw.bytes) > 0 && nm0 = dw && (key.eqStr("WitnessAddr") || key.eqStr("WitnessTable")) {
+                arg0Te = clone(get(&inferred, 0));
+                if a0k = TyKind::Ref || a0k = TyKind::MutRef {
+                    dn = [arg0Te.node];
+                    st = emitBuiltinCall(st, "DerefOf", &dn);
+                    dParts = [arg0Te];
+                    st = typed(st, st.nid, inner0, &dParts);
+                    arg0Te = clone(st.te);
+                };
+                dTys = [inner0];
+                keyV = key.asStr();
+                st = keyType(st, keyV);
+                if st.status != 0 { return st; };
+                st = checkCall(st, &name, st.ty, &dTys);
+                if st.status != 0 { return st; };
+                resultT = st.ty;
+                dNodes = [arg0Te.node];
+                st = emitBuiltinCall(st, keyV, &dNodes);
                 cParts = [arg0Te];
                 return typed(st, st.nid, resultT, &cParts);
             };
@@ -2321,6 +2347,21 @@ fn pointerCall(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
                 if floatKindOfTy(&argTyFl) is Option::None {
                     return typeError(st, catSStr(name, " expects a floating-point argument"));
                 };
+            };
+            if primOp is AstPrim::StaticRef {
+                st = zonk(st, get(argTys, 0));
+                stArg0 = st.ty;
+                st = checkNoInteriorMutability(st, stArg0);
+                if st.status != 0 { return st; };
+                st = holdsRef(st, stArg0);
+                if st.status != 0 { return st; };
+                if st.ok { return typeError(st, catStrS("intrinsic::staticRef cannot hold a scoped reference: ", render(st, stArg0))); };
+                st = holdsGhost(st, stArg0);
+                if st.status != 0 { return st; };
+                if st.ok { return typeError(st, catStrS("intrinsic::staticRef cannot hold a ghost permission: ", render(st, stArg0))); };
+                st = ownsHeap(st, stArg0);
+                if st.status != 0 { return st; };
+                if st.ok { return typeError(st, catStrS("intrinsic::staticRef cannot hold a heap-owning or Drop value: ", render(st, stArg0))); };
             };
             if primOp is AstPrim::FloatToBits {
                 st = zonk(st, get(argTys, 0));
@@ -3186,8 +3227,12 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
     if hasVariant { base = baseNameOf(get(&vparts, 0)); };
     rcProv = protocolName(&st, "RawCell");
     cpProv = protocolName(&st, "CellPerm");
+    dwProv = protocolName(&st, "DynSharedWitness");
     if (size(&rcProv.bytes) > 0 && base = rcProv) || (size(&cpProv.bytes) > 0 && base = cpProv) {
         return typeError(st, catSStr(clone(base), " cannot be constructed directly; use RawCell::new"));
+    };
+    if size(&dwProv.bytes) > 0 && base = dwProv {
+        return typeError(st, catSStr(clone(base), " cannot be constructed directly; use intrinsic::dynSharedErase"));
     };
     if typeHasLocalInvAttr(&st, &base) {
         curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
@@ -3821,6 +3866,10 @@ fn cloneCall(st: St, args: &List<Int>) -> St ~ {
     };
     // (a word, an address, a function and a reference are their own copy)
     if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Addr || k = TyKind::Fn || k = TyKind::Ref || k = TyKind::MutRef || k = TyKind::Float { st.te = x; return st; };
+    if k = TyKind::Named {
+        dwProvC = protocolName(&st, "DynSharedWitness");
+        if size(&dwProvC.bytes) > 0 && tyAt(&st, xtz).name = dwProvC { st.te = x; return st; };
+    };
     if k = TyKind::Param || k = TyKind::Var || mentionsParameter(st, xtz) {
         uncloned = unclonedParameter(&st, xtz);
         if size(uncloned.bytes) > 0 {
@@ -4445,8 +4494,15 @@ fn coerceArguments(st: St, ft: Int, inferred: &List<TE>) -> St ~ {
                             srcNodeR = childR.node;
                             bArgsR = [childR.node];
                             st = emitBuiltinCall(st, "BorrowOf", &bArgsR);
+                            bNodeR = st.nid;
+                            st = zonk(st, ptz);
+                            ptzZ = st.ty;
+                            if kindOf(&st, ptzZ) = TyKind::Ref && kindOf(&st, resolve(&st, argAt(&st, ptzZ, 0))) = TyKind::Var {
+                                st = wrapTy(st, TyKind::Ref, teHead(&childR));
+                                ptzZ = st.ty;
+                            };
                             childrenR = [childR];
-                            st = typed(st, st.nid, ptz, &childrenR);
+                            st = typed(st, bNodeR, ptzZ, &childrenR);
                             st = copyExpressionOrigins(st, srcNodeR, st.te.node);
                             arg = clone(st.te);
                         } else {
@@ -4824,6 +4880,10 @@ fn implementsMarkerIn(st: St, marker: String, t0: Int, seen: &HashSet<String>) -
     x = tyAt(st, t);
     if x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word || x.kind = TyKind::Fn || x.kind = TyKind::Var || x.kind = TyKind::Addr || x.kind = TyKind::Float { st.ok = true; return st; };
     if x.kind = TyKind::Ref && (cloning || protocolIs(&st, "Copy", &marker)) { st.ok = true; return st; };
+    if x.kind = TyKind::Named && (cloning || protocolIs(&st, "Copy", &marker)) {
+        dwProvM = protocolName(&st, "DynSharedWitness");
+        if size(&dwProvM.bytes) > 0 && x.name = dwProvM { st.ok = true; return st; };
+    };
     if x.kind = TyKind::Ref { return implementsMarkerIn(st, marker, nth(&x.args, 0), seen); };
     if x.kind = TyKind::Param && cloning && st.defChecking {
         allClone = parametersClone(&st, t);

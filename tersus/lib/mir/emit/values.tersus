@@ -1,6 +1,6 @@
 import std::core::types { Option, Result };
 import std::set::set { HashSet };
-import mir::emit::types { Ctx, Held, LT, bytesIn, cloneFieldKindsIn, cloneImplKindsIn, cloneImplName, cloneTakesPtr, ctorAt, ctorIndex, derefAddrElem, dropKindsIn, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, functionSymbolIn, global, globalWith, isArray, isListLayout, isNumberWord, isRegAggregate, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, resolveAllocLocalWith, sequenceElem, slotsIn, tupleElemOffset };
+import mir::emit::types { Ctx, Held, LT, bytesIn, cloneFieldKindsIn, cloneImplKindsIn, cloneImplName, cloneTakesPtr, ctorAt, ctorIndex, derefAddrElem, dropKindsIn, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, functionSymbolIn, global, globalWith, isArray, isListLayout, isNumberWord, isRegAggregate, layoutIn, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, resolveAllocLocalWith, sequenceElem, slotsIn, tupleElemOffset };
 import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate, canonical };
 import data::codec::codec { Type, intKindOf, intKindLlvmType, parseInt, typeNamedKey, pushIntDigits, FloatKind, floatKindOf, floatKindBits, floatKindLlvmType };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
@@ -438,6 +438,174 @@ fn constantWords(g: &mut Gen, pool: &mut ConstPool, elementTy: &Type, cs: &List<
     k = globalWith(&pool.symbolPrefix, "const.ro.", showInt(size(&pool.lines)));
     line = k.thenStr(" = private unnamed_addr constant ").then(&decl);
     pool.defs.insert(decl, clone(k));
+    pool.lines.push(clone(line));
+    (*g).globals.push(line);
+    return k;
+};
+
+struct StaticInitOut { pub tyText: String, pub valText: String, pub bytes: Int };
+fn staticRecHashHex(s: &String) -> String ~ {
+    h1 = 1469598103934665603;
+    h2 = 2166136261;
+    i = 0;
+    n = size(&s.bytes);
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        b = toInt(get(&s.bytes, i));
+        h1 = intrinsic::wrapMul(intrinsic::bitXor(h1, b), 1099511628211);
+        h2 = intrinsic::wrapMul(intrinsic::bitXor(h2, b + i * 31), 16777619);
+        i = i + 1;
+    };
+    out = [];
+    for k in 0..16 {
+        sh = 60 - k * 4;
+        nib = intrinsic::bitAnd(intrinsic::shr(h1, sh), 15);
+        out.push(hexNibble(nib));
+    };
+    for k in 0..16 {
+        sh = 60 - k * 4;
+        nib = intrinsic::bitAnd(intrinsic::shr(h2, sh), 15);
+        out.push(hexNibble(nib));
+    };
+    return String::fromBytes(out);
+};
+fn staticPadPart(n: Int, tyParts: &mut List<String>, valParts: &mut List<String>) -> Int ~ {
+    if n <= 0 { return 0; };
+    pt = "[".thenString(showInt(n)).concatStr(" x i8]");
+    tyParts.push(clone(pt));
+    valParts.push(pt.thenStr(" zeroinitializer"));
+    return 0;
+};
+fn staticConstInit(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &Constant) -> StaticInitOut ~ {
+    if ty is Type::TRef {
+        inner = Box::unbox((ty as Type::TRef).inner);
+        sym = constantStaticRecord(g, pool, cx, &inner, c);
+        return StaticInitOut { tyText: String::fromStr("ptr"), valText: "ptr ".thenString(&sym), bytes: 8 };
+    };
+    if c is Constant::CInt {
+        mt = memoryType(ty).toString();
+        vt = clone(mt).concatStr(" ").then(showInt((c as Constant::CInt).n));
+        return StaticInitOut { tyText: mt, valText: vt, bytes: bytesIn(cx, ty) };
+    };
+    if c is Constant::CBigInt {
+        mt = memoryType(ty).toString();
+        vt = clone(mt).concatStr(" ").then(&(c as Constant::CBigInt).text);
+        return StaticInitOut { tyText: mt, valText: vt, bytes: bytesIn(cx, ty) };
+    };
+    if c is Constant::CFloat {
+        cf = c as Constant::CFloat;
+        mt = memoryType(ty).toString();
+        vt = clone(mt).concatStr(" ").then(floatConstExpr(cf.kind, cf.bits));
+        return StaticInitOut { tyText: mt, valText: vt, bytes: bytesIn(cx, ty) };
+    };
+    if c is Constant::CBool {
+        bv = if (c as Constant::CBool).b { "i8 1" } else { "i8 0" };
+        return StaticInitOut { tyText: String::fromStr("i8"), valText: String::fromStr(bv), bytes: 1 };
+    };
+    if c is Constant::CFn {
+        fnName = &(c as Constant::CFn).name;
+        if HashSet::contains(&cx.dropFns, fnName) {
+            dFail = failG(g, String::fromStr("Drop::drop cannot be used as a function value"));
+            return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+        };
+        sym = functionSymbolIn(cx, clone(fnName));
+        return StaticInitOut { tyText: String::fromStr("ptr"), valText: "ptr ".thenString(&sym), bytes: 8 };
+    };
+    if c is Constant::CArray {
+        items = (c as Constant::CArray).items;
+        elemTy = arrayElement(ty);
+        elemSize = bytesIn(cx, &elemTy);
+        tyParts = noStrings();
+        valParts = noStrings();
+        pos = 0;
+        for it in &items {
+            sub = staticConstInit(g, pool, cx, &elemTy, it);
+            if size((*g).error.bytes) > 0 { return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 }; };
+            if sub.bytes > 0 {
+                tyParts.push(sub.tyText);
+                valParts.push(sub.valText);
+                pos = pos + sub.bytes;
+            };
+            if elemSize > sub.bytes { dP = staticPadPart(elemSize - sub.bytes, &mut tyParts, &mut valParts); pos = pos + (elemSize - sub.bytes); };
+        };
+        total = bytesIn(cx, ty);
+        if total > pos { dP2 = staticPadPart(total - pos, &mut tyParts, &mut valParts); pos = total; };
+        if size(&tyParts) = 0 {
+            return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+        };
+        tStr = "<{ ".thenString(joinWith(", ", tyParts)).concatStr(" }>");
+        vStr = clone(tStr).concatStr(" <{ ").then(joinWith(", ", valParts)).concatStr(" }>");
+        return StaticInitOut { tyText: tStr, valText: vStr, bytes: pos };
+    };
+    if !(c is Constant::CData) {
+        dFail2 = failG(g, String::fromStr("staticRef constant of unsupported kind"));
+        return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+    };
+    cd = c as Constant::CData;
+    k = constructorG(g, cx, &cd.name);
+    if size((*g).error.bytes) > 0 || k < 0 || k >= size(&cx.ctors) {
+        return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+    };
+    ctor = &get(cx.ctors, k);
+    tyParts = noStrings();
+    valParts = noStrings();
+    pos = 0;
+    if (*ctor).tagged {
+        tyParts.push(String::fromStr("i32"));
+        valParts.push("i32 ".thenString(showInt((*ctor).tag)));
+        pos = 4;
+    };
+    fi = 0;
+    while fi < size(&(*ctor).fields) [{ affirm fi >= 0; affirm fi <= size((*ctor).fields); }] ~ {
+        field = &get((*ctor).fields, fi);
+        j = fieldIndex2(&cd.fields, &(*field).name);
+        if j < 0 || j >= size(&cd.values) {
+            dFail3 = failG(g, "A field is missing: ".thenString(&cd.name).concatStr(".").then(&(*field).name));
+            return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+        };
+        sub = staticConstInit(g, pool, cx, &(*field).ty, &get(cd.values, j));
+        if size((*g).error.bytes) > 0 { return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 }; };
+        if sub.bytes > 0 {
+            off = fieldOffset(cx, ctor, fi);
+            if off > pos {
+                dPad = staticPadPart(off - pos, &mut tyParts, &mut valParts);
+                pos = off;
+            };
+            tyParts.push(sub.tyText);
+            valParts.push(sub.valText);
+            pos = pos + sub.bytes;
+        };
+        fi = fi + 1;
+    };
+    total = bytesIn(cx, ty);
+    if total > pos {
+        dTail = staticPadPart(total - pos, &mut tyParts, &mut valParts);
+        pos = total;
+    };
+    if size(&tyParts) = 0 {
+        return StaticInitOut { tyText: String::new(), valText: String::new(), bytes: 0 };
+    };
+    tStr = "<{ ".thenString(joinWith(", ", tyParts)).concatStr(" }>");
+    vStr = clone(tStr).concatStr(" <{ ").then(joinWith(", ", valParts)).concatStr(" }>");
+    return StaticInitOut { tyText: tStr, valText: vStr, bytes: pos };
+};
+fn constantStaticRecord(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &Constant) -> String ~ {
+    init = staticConstInit(g, pool, cx, ty, c);
+    if size((*g).error.bytes) > 0 { return String::new(); };
+    al = layoutIn(cx, ty).align;
+    if al < 1 { al = 1; };
+    valText = if init.bytes = 0 { String::fromStr("[1 x i8] zeroinitializer") } else { init.valText };
+    declKey = "SREC:".thenString(&valText).concatStr(", align ").then(showInt(al));
+    idx = pool.defs.lookupIndex(&declKey);
+    if idx >= 0 {
+        return clone(*pool.defs.valueRefAt(idx));
+    };
+    h = staticRecHashHex(&declKey);
+    // Use unit-wide cx.symbolPrefix (not worker stripe pool.symbolPrefix) so identical records
+    // across parallel emit stripes and main share one canonical deduplicated symbol & address.
+    k = globalWith(&cx.symbolPrefix, "static.rec.", &h);
+    // Omit unnamed_addr so distinct static records keep address significance.
+    line = k.thenStr(" = private constant ").then(&valText).concatStr(", align ").then(showInt(al));
+    pool.defs.insert(declKey, clone(k));
     pool.lines.push(clone(line));
     (*g).globals.push(line);
     return k;
