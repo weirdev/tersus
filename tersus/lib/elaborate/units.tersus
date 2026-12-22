@@ -7,9 +7,9 @@ import data::codec::codec { catStrS, catSStr, catStrings };
 import data::reader::reader { parseAstLines };
 import data::prof::prof { profIsEnabled, profMonotonicMs, profStart, profEnd };
 import elaborate::decls { FileDecl, fileDeclarations };
-import elaborate::elaborate { Answer, Program, Unit, Wire, elaborateUnit, joinBlock, malformed, noProgram, printAnswerBody, printIntWord, printQuoted, readProtocols, withMir };
+import elaborate::elaborate { Answer, Program, Unit, Wire, elaborateUnit, joinBlock, malformed, noProgram, printAnswerBody, printAnswerBodyWithMir, printAnswerBodyWithMirFromMap, printIntWord, printQuoted, readProtocols, withMir };
 import elaborate::libraries { Catalog, libIndex, readBuiltinsWith, readCatalogWith };
-import elaborate::load { LFile, LS, Loaded, ModId, PMod, RImp, StdCache, dependenciesOf, emptyMod, entryIsStdPackage, layoutNames, lsFromStdCache, newStdCache, reexportCoveredBy, soloLayout, stateOfLoad, loadEntry, modKey, newLS, resolvedKey, sameId, sortNames, statementsOfProgram, stdCacheFrom, stdCacheMatches };
+import elaborate::load { LFile, LS, Loaded, ModId, PMod, RImp, StdCache, dependenciesOf, emptyMod, entryIsStdPackage, layoutNames, lsTakeFromStdCache, newStdCache, reexportCoveredBy, soloLayout, stateOfLoad, loadEntry, modKey, newLS, resolvedKey, sameId, sortNames, statementsOfProgram, stdCacheFrom, stdCacheMatches, stdCacheRestoreFromLs };
 import elaborate::resolve { Decl, Imp, Line, PFile, Pkg, finishPackage, moduleLeaf, readLine, textAt, wordIs };
 import elaborate::snapshot { Snap, canonicalRoot, hasFile, joinPath, readSnapshot };
 import elaborate::state { indexIn };
@@ -31,14 +31,15 @@ fn answerLoadFrom(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, AstProgr
 };
 fn answerLoadFromCached(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, AstProgram>, worker: Bool, std: StdCache, keepStdCache: Bool) -> LoadOutcome ~ {
     if !snap.ok { return LoadOutcome { code: malformed(), seen: seen, std: std }; };
-    tableRead = readBuiltinsWith(seen, worker);
+    tableRead = readBuiltinsWith(seen, worker, &mut std.validIfaces);
     seen = tableRead.seen;
     table = tableRead.block;
+    tableKey = tableRead.key;
     if table.out is Option::None { return LoadOutcome { code: malformed(), seen: seen, std: std }; };
     catalog = Catalog { ok: true, libs: [], seen: seen };
     next = readLine();
     if wordIs(&next, 0, "libraries") {
-        catalog = readCatalogWith(&next, catalog.seen, worker);
+        catalog = readCatalogWith(&next, catalog.seen, worker, &mut std.validIfaces);
         if !catalog.ok { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
         next = readLine();
     };
@@ -52,20 +53,31 @@ fn answerLoadFromCached(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, As
     // parsed; everything else starts from an empty LS.
     eligible = keepStdCache && snap.kind.eqStr("package") && snap.hasStd && snap.std.eqStr("<std>") && !entryIsStdPackage(&snap);
     hit = eligible && stdCacheMatches(&std, &snap);
-    start = ls;
-    if hit { start = lsFromStdCache(&std); };
+    start = if hit { lsTakeFromStdCache(&mut std) } else { ls };
     loaded = loadEntry(start, &snap);
-    if eligible && !hit && loaded.ok && !loaded.name.eqStr("std") { std = stdCacheFrom(&loaded.ls, &snap); };
+    loadedOk = loaded.ok;
+    loadedIsStdName = loaded.name.eqStr("std");
+    if eligible && !hit && loadedOk && !loadedIsStdName {
+        keptValid = mem::replace(&mut std.validIfaces, HashSet::new());
+        std = stdCacheFrom(&loaded.ls, &snap);
+        std.validIfaces = keptValid;
+    };
     "tersus-elaborated 1\n".print();
     code = 0;
     tableVal = (table.out as Option::Some).value;
     if snap.kind.eqStr("graph") {
         code = answerGraph(loaded, &snap);
-    } else if eligible && (hit || loaded.ok) && !loaded.name.eqStr("std") {
-        code = answerPackage(loaded, &snap, &tableVal, &catalog, &wire, &std.fileDecls);
+    } else if eligible && (hit || loadedOk) && !loadedIsStdName {
+        (code, retLs) = answerPackageReturningLs(loaded, &snap, &tableVal, &tableKey, &catalog, &wire, &std.fileDecls, &mut std.validIfaces);
+        if hit {
+            if loadedOk { dRest = stdCacheRestoreFromLs(&mut std, retLs); } else { std.valid = false; };
+        };
     } else {
         let noDecls: HashMap<String, List<FileDecl>> = HashMap::new();
-        code = answerPackage(loaded, &snap, &tableVal, &catalog, &wire, &noDecls);
+        (code, retLs2) = answerPackageReturningLs(loaded, &snap, &tableVal, &tableKey, &catalog, &wire, &noDecls, &mut std.validIfaces);
+        if hit {
+            if loadedOk { dRest2 = stdCacheRestoreFromLs(&mut std, retLs2); } else { std.valid = false; };
+        };
     };
     return LoadOutcome { code: code, seen: catalog.seen, std: std };
 };
@@ -317,11 +329,16 @@ fn uniqueContexts(t: &Ifaces, contexts: &List<List<String>>) -> List<List<String
     };
     return out;
 };
-fn programsOf(t: &Ifaces, keys: &List<String>) -> List<AstProgram> ~ {
+fn programsOfWithSeen(t: &Ifaces, seen: &HashMap<String, AstProgram>, keys: &List<String>) -> List<AstProgram> ~ {
     out = [];
     for k in keys {
         pIdx = t.programs.lookupIndex(k);
-        if pIdx >= 0 { out.push(clone(*t.programs.valueRefAt(pIdx))); } else { out.push(noProgram(String::fromStr("interface"))); };
+        if pIdx >= 0 {
+            out.push(clone(*t.programs.valueRefAt(pIdx)));
+        } else {
+            sIdx = seen.lookupIndex(k);
+            if sIdx >= 0 { out.push(clone(*seen.valueRefAt(sIdx))); } else { out.push(noProgram(String::fromStr("interface"))); };
+        };
     };
     return out;
 };
@@ -349,6 +366,20 @@ fn joinedProgram(ls: &LS, files: &List<LFile>) -> Program ~ {
         };
     };
     return program;
+};
+fn printAnsweredWithMirFromMap(id: &ModId, lowering: &List<String>, t: &Ifaces, seen: &HashMap<String, AstProgram>, answer: &Answer, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>, ar: Arena) -> Arena ~ {
+    d0 = "module".print() + printModId(id) + "\n".print();
+    d1 = "lowering".print() + printIntWord(size(lowering));
+    for k in lowering {
+        p5i34 = t.ids.lookupIndex(k);
+        if p5i34 >= 0 {
+            d2 = printModId(t.ids.valueRefAt(p5i34));
+        } else {
+            d3 = printModId(ModId { pkg: String::new(), modu: String::new(), has: false });
+        };
+    };
+    d4 = "\n".print();
+    return printAnswerBodyWithMirFromMap(answer, &t.programs, seen, lowering, table, tableKey, validIfaces, reqValid, ar);
 };
 fn printAnsweredWithMir(id: &ModId, lowering: &List<String>, t: &Ifaces, answer: &Answer, ifaces: &List<AstProgram>, table: &AstProgram, ar: Arena) -> Arena ~ {
     d0 = "module".print() + printModId(id) + "\n".print();
@@ -386,7 +417,7 @@ fn feModuleWeight(pm: &PMod) -> Int ~ {
     return w;
 };
 
-fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, depKeys: &List<String>, defining: &List<List<String>>, trustedStd: Bool) -> Unit ~ {
+fn buildUnitForModule(ls: &LS, t: &Ifaces, seen: &HashMap<String, AstProgram>, wire: &Wire, id: &ModId, pm: &PMod, depKeys: &List<String>, defining: &List<List<String>>, trustedStd: Bool) -> Unit ~ {
     seenDef = HashSet::new();
     for k in depKeys { seenDef.insert(clone(k)); };
     uniqueDefKeys = [];
@@ -401,7 +432,7 @@ fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, d
     definitionPrograms = [];
     definitionKeys = [];
     if size(uniqueDefKeys) > 0 {
-        definitionPrograms.push(programsOf(t, &uniqueDefKeys));
+        definitionPrograms.push(programsOfWithSeen(t, seen, &uniqueDefKeys));
         definitionKeys.push(uniqueDefKeys);
     };
     return Unit {
@@ -413,7 +444,7 @@ fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, d
         viewing: false,
         extracting: true,
         keepOrder: !pm.layout.isPackage,
-        ifaces: programsOf(t, depKeys),
+        ifaces: programsOfWithSeen(t, seen, depKeys),
         ifaceKeys: clone(depKeys),
         definitions: definitionPrograms,
         definitionKeys: definitionKeys,
@@ -422,13 +453,13 @@ fn buildUnitForModule(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, pm: &PMod, d
     };
 };
 
-fn buildUnitForModuleId(ls: &LS, t: &Ifaces, wire: &Wire, id: &ModId, depKeys: &List<String>, defining: &List<List<String>>, trustedStd: Bool) -> Unit ~ {
+fn buildUnitForModuleId(ls: &LS, t: &Ifaces, seen: &HashMap<String, AstProgram>, wire: &Wire, id: &ModId, depKeys: &List<String>, defining: &List<List<String>>, trustedStd: Bool) -> Unit ~ {
     mk = modKey(id);
     if ls.parsed.contains(&mk) {
-        return buildUnitForModule(ls, t, wire, id, ls.parsed.lookupRef(&mk), depKeys, defining, trustedStd);
+        return buildUnitForModule(ls, t, seen, wire, id, ls.parsed.lookupRef(&mk), depKeys, defining, trustedStd);
     };
     empty = emptyMod(soloLayout(String::new(), false), id);
-    return buildUnitForModule(ls, t, wire, id, &empty, depKeys, defining, trustedStd);
+    return buildUnitForModule(ls, t, seen, wire, id, &empty, depKeys, defining, trustedStd);
 };
 
 struct FeDag {
@@ -662,6 +693,7 @@ fn feElaborateOne(
     compiled: &List<Comp>,
     compiledIdx: &HashMap<String, Int>,
     t: &Ifaces,
+    seen: &HashMap<String, AstProgram>,
     wire: &Wire,
     table: &AstProgram,
     pkg: &Pkg,
@@ -676,7 +708,7 @@ fn feElaborateOne(
     deps = &get(dag.deps, oi);
     (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
     trusted = oi < size(&dag.isTrustedStd) && get(&dag.isTrustedStd, oi);
-    unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining, trusted);
+    unit = buildUnitForModuleId(ls, t, seen, wire, id, &depKeys, &defining, trusted);
     mTag = modKey(id);
     if inWave {
         t0 = if prof { profMonotonicMs() } else { 0 };
@@ -752,10 +784,7 @@ fn feDrainCachedStd(
                 (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
                 lib = get(&catalog.libs, ci);
                 own = clone(lib.key);
-                if lib.cached && !HashMap::contains(&t.programs, &own) {
-                    csIdx = catalog.seen.lookupIndex(&own);
-                    prog = if csIdx >= 0 { clone(*catalog.seen.valueRefAt(csIdx)) } else { noProgram(String::fromStr("interface")) };
-                    t.programs.insert(clone(own), prog);
+                if lib.cached && !HashMap::contains(&t.ids, &own) {
                     t.ids.insert(clone(own), ModId { pkg: String::fromStr("std"), modu: clone(lib.name), has: true });
                 };
                 lowering = [];
@@ -834,7 +863,11 @@ fn feFlushPrefixAnswers(
     nOrd: Int,
     ls: &LS,
     t: &Ifaces,
+    seen: &HashMap<String, AstProgram>,
     table: &AstProgram,
+    tableKey: &String,
+    validIfaces: &mut HashSet<String>,
+    reqValid: &mut HashSet<String>,
     prof: Bool,
     done: &List<Bool>,
     savedStatus: &List<Int>,
@@ -862,10 +895,9 @@ fn feFlushPrefixAnswers(
                 for k in &(*w).depKeys { lowering.push(clone(k)); };
                 for ctx in &(*w).defining { for k in ctx { lowering.push(clone(k)); }; };
                 lowering = uniqueKeys(t, &lowering);
-                mirIfaces = programsOf(t, &lowering);
                 mTag = modKey(id);
                 spLow = profStart(prof);
-                mirAr = printAnsweredWithMir(id, &lowering, t, ans, &mirIfaces, table, mirAr);
+                mirAr = printAnsweredWithMirFromMap(id, &lowering, t, seen, ans, table, tableKey, validIfaces, reqValid, mirAr);
                 lowLbl = catStrS("fe_lower:", mTag);
                 dpLow = profEnd(String::fromStr("PROF:F0"), &lowLbl, &spLow);
                 savedWave.set(p, emptyFeWaveOut());
@@ -938,6 +970,7 @@ fn feMakeWorkTask(
     compiled: &List<Comp>,
     compiledIdx: &HashMap<String, Int>,
     t: &Ifaces,
+    seen: &HashMap<String, AstProgram>,
     wire: &Wire,
     oi: Int
 ) -> FeWorkTask [{ affirm oi >= 0; affirm oi < size(ls.order); affirm oi < size(dag.deps); }] [{ }] ~ {
@@ -945,12 +978,12 @@ fn feMakeWorkTask(
     deps = &get(dag.deps, oi);
     (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
     trusted = oi < size(&dag.isTrustedStd) && get(&dag.isTrustedStd, oi);
-    unit = buildUnitForModuleId(ls, t, wire, id, &depKeys, &defining, trusted);
+    unit = buildUnitForModuleId(ls, t, seen, wire, id, &depKeys, &defining, trusted);
     lowering = [];
     for k in &depKeys { lowering.push(clone(k)); };
     for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
     lowering = uniqueKeys(t, &lowering);
-    mirIfaces = programsOf(t, &lowering);
+    mirIfaces = programsOfWithSeen(t, seen, &lowering);
     return FeWorkTask {
         oi: oi,
         mTag: modKey(id),
@@ -1061,7 +1094,7 @@ fn feRunDagCoord(
                 bi = fePopHeaviestReady(&mut readyUncached, &dag.weights);
                 if bi >= 0 && bi < size(&started) && bi < size(&ls.order) && bi < size(&dag.deps) && !get(&started, bi) {
                     started.set(bi, true);
-                    task = feMakeWorkTask(ls, dag, &compiled, &compiledIdx, &t, wire, bi);
+                    task = feMakeWorkTask(ls, dag, &compiled, &compiledIdx, &t, &catalog.seen, wire, bi);
                     dSend = workCh.send(task);
                     inFlight = inFlight + 1;
                 };
@@ -1080,7 +1113,7 @@ fn feRunDagCoord(
                         aborted = true;
                     } else {
                         started.set(oi, true);
-                        task = feMakeWorkTask(ls, dag, &compiled, &compiledIdx, &t, wire, oi);
+                        task = feMakeWorkTask(ls, dag, &compiled, &compiledIdx, &t, &catalog.seen, wire, oi);
                         dSend2 = workCh.send(task);
                         inFlight = inFlight + 1;
                     };
@@ -1162,12 +1195,12 @@ fn feRunPool5(
     return rcCoord;
 };
 
-fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Catalog, wire: &Wire, cachedDecls: &HashMap<String, List<FileDecl>>) -> Int ~ {
+fn answerPackageReturningLs(loaded: Loaded, snap: &Snap, table: &AstProgram, tableKey: &String, catalog: &Catalog, wire: &Wire, cachedDecls: &HashMap<String, List<FileDecl>>, validIfaces: &mut HashSet<String>) -> (Int, LS) ~ {
     if !loaded.ok {
         message = clone(loaded.msg);
         if !loaded.ls.ok { message = clone(loaded.ls.msg); };
         "notLoaded ".print(); printQuoted(&message); "\n".print();
-        return 0;
+        return (0, loaded.ls);
     };
     prof = profIsEnabled();
     spPkg = profStart(prof);
@@ -1176,13 +1209,14 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
     pkg = ownedPackage(&ls, &entryId, cachedDecls);
     dpPkg = profEnd(String::fromStr("PROF:F0"), String::fromStr("fe_pkg_decls"), &spPkg);
     t = Ifaces { programs: HashMap::new(), ids: HashMap::new() };
+    let reqValid: HashSet<String> = HashSet::new();
     mirAr = Arena::withChunkSize(262144, 16777216);
     cachedStd = snap.hasStd && snap.std.eqStr("<std>") && size(catalog.libs) > 0 && !entryIsStdPackage(snap);
     if cachedStd {
         for lib in &catalog.libs {
             if !lib.cached {
                 parsed = parseAstLines(&lib.lines);
-                if parsed.out is Option::None { return malformed(); };
+                if parsed.out is Option::None { return (malformed(), ls); };
                 t.programs.insert(clone(lib.key), (parsed.out as Option::Some).value);
                 t.ids.insert(clone(lib.key), ModId { pkg: String::fromStr("std"), modu: clone(lib.name), has: true });
             };
@@ -1221,17 +1255,17 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
             remaining = if remaining > drained { remaining - drained } else { 0 };
         };
 
-        (np1, flRes1, mirAr1) = feFlushPrefixAnswers(printedUntil, nOrd, &ls, &t, table, prof, &done, &savedStatus, &mut savedWave, mirAr);
+        (np1, flRes1, mirAr1) = feFlushPrefixAnswers(printedUntil, nOrd, &ls, &t, &catalog.seen, table, tableKey, validIfaces, &mut reqValid, prof, &done, &savedStatus, &mut savedWave, mirAr);
         mirAr = mirAr1;
         printedUntil = if np1 >= 0 { np1 } else { printedUntil };
         if flRes1 != 0 {
-            if flRes1 < 0 { return malformed(); };
+            if flRes1 < 0 { return (malformed(), ls); };
             "end\n".print();
-            return 0;
+            return (0, ls);
         };
         if remaining = 0 {
             "end\n".print();
-            return 0;
+            return (0, ls);
         };
 
         nReady = size(&readyUncached);
@@ -1242,16 +1276,17 @@ fn answerPackage(loaded: Loaded, snap: &Snap, table: &AstProgram, catalog: &Cata
                     if oi < 0 && fi < size(&done) && !get(&done, fi) { oi = fi; };
                 };
             };
-            if oi < 0 { "end\n".print(); return 0; };
+            if oi < 0 { "end\n".print(); return (0, ls); };
             if oi < size(&started) { started.set(oi, true); };
-            w0 = feElaborateOne(&ls, &dag, &compiled, &compiledIdx, &t, wire, table, &pkg, oi, prof, false);
+            w0 = feElaborateOne(&ls, &dag, &compiled, &compiledIdx, &t, &catalog.seen, wire, table, &pkg, oi, prof, false);
             remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
         } else {
-            return feRunPool5(&ls, &dag, catalog, wire, table, &pkg, prof, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining);
+            rcPool = feRunPool5(&ls, &dag, catalog, wire, table, &pkg, prof, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining);
+            return (rcPool, ls);
         };
     };
-    (npE, flResE, mirArE) = feFlushPrefixAnswers(printedUntil, nOrd, &ls, &t, table, prof, &done, &savedStatus, &mut savedWave, mirAr);
-    if flResE < 0 { return malformed(); };
+    (npE, flResE, mirArE) = feFlushPrefixAnswers(printedUntil, nOrd, &ls, &t, &catalog.seen, table, tableKey, validIfaces, &mut reqValid, prof, &done, &savedStatus, &mut savedWave, mirAr);
+    if flResE < 0 { return (malformed(), ls); };
     "end\n".print();
-    return 0;
+    return (0, ls);
 };

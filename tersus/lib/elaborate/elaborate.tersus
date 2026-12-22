@@ -29,7 +29,7 @@ import elaborate::traits { argListOf, boundsOf, checkDefinitions, checkImplOverl
 import elaborate::units { answerLoad, answerLoadWith, answerLoadWithCache };
 import elaborate::load { StdCache, newStdCache };
 import elaborate::lowerstate { LangProviders, UnitMeta, declAttrsToMir, emptyLangProviders, emptyUnitMeta };
-import elaborate::lowerout { MirOut, lowerUnit, noMir, lowerUnitAndPrint };
+import elaborate::lowerout { MirOut, lowerUnit, noMir, lowerUnitAndPrint, lowerUnitAndPrintFromMap };
 import parser::syntax::request { runRequest };
 
 // The elaborator written in Tersus: a `tersus-elaborate 1` request on standard input, a `tersus-elaborated 1`
@@ -71,7 +71,8 @@ fn readBlockAfter(line: &Line) -> Parsed<AstProgram> ~ {
 // A block whose records are the same as an earlier one's is not read again: a request carries an interface once for
 // the module and once in the defining context of each module that depends on it
 fn readCachedBlock(seen: HashMap<String, AstProgram>) -> Blocks ~ {
-    return readBlockWith(seen, false, true);
+    let noValid: HashSet<String> = HashSet::new();
+    return readBlockWith(seen, false, true, &mut noValid);
 };
 
 // The interface's records joined to the program's, so that what refers to them, a trait's functions or a template's body,
@@ -1462,12 +1463,21 @@ fn printAnswerBodyWithMir(a: &Answer, ifaces: &List<AstProgram>, table: &AstProg
             d2 = "interface\ndata".print() + printIntWord(size(a.iface.nodes) + 2) + "\n".print();
             d3 = printAst(&a.iface);
         };
-        plain = [];
-        for iface in ifaces {
-            root = nodeIn(&iface.nodes, iface.root);
-            if root is AstNode::OwnershipInterface { plain.push(reorderArena(&iface.nodes, (root as AstNode::OwnershipInterface).base, String::fromStr("interface"))); } else { plain.push(clone(iface)); };
+        ar = lowerUnitAndPrint(&a.out, ifaces, table, &a.providers, &a.unitKey, &a.templateFacts, &a.ordinaryFrames, &a.unitMeta, ar);
+        if size(a.facts.nodes) > 0 { d9 = "ownership\ndata".print() + printIntWord(size(a.facts.nodes) + 2) + "\n".print() + printAst(&a.facts); };
+        return ar;
+    };
+    d10 = printAnswerBody(a);
+    return ar;
+};
+fn printAnswerBodyWithMirFromMap(a: &Answer, ifaceMap: &HashMap<String, AstProgram>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>, ar: Arena) -> Arena ~ {
+    if a.status = 0 {
+        d0 = "accepted\n".print();
+        if !a.extracting { d1 = "interface none\n".print(); } else {
+            d2 = "interface\ndata".print() + printIntWord(size(a.iface.nodes) + 2) + "\n".print();
+            d3 = printAst(&a.iface);
         };
-        ar = lowerUnitAndPrint(&a.out, &plain, table, &a.providers, &a.unitKey, &a.templateFacts, &a.ordinaryFrames, &a.unitMeta, ar);
+        ar = lowerUnitAndPrintFromMap(&a.out, ifaceMap, seenMap, keys, table, tableKey, validIfaces, reqValid, &a.providers, &a.unitKey, &a.templateFacts, &a.ordinaryFrames, &a.unitMeta, ar);
         if size(a.facts.nodes) > 0 { d9 = "ownership\ndata".print() + printIntWord(size(a.facts.nodes) + 2) + "\n".print() + printAst(&a.facts); };
         return ar;
     };
@@ -1478,12 +1488,7 @@ fn printAnswerBodyWithMir(a: &Answer, ifaces: &List<AstProgram>, table: &AstProg
 // An accepted module lowered against the interfaces it is lowered with, in their order
 fn withMir(a: Answer, ifaces: &List<AstProgram>, table: &AstProgram) -> Answer ~ {
     if a.status != 0 { return a; };
-    plain = [];
-    for iface in ifaces {
-        root = nodeIn(&iface.nodes, iface.root);
-        if root is AstNode::OwnershipInterface { plain.push(reorderArena(&iface.nodes, (root as AstNode::OwnershipInterface).base, String::fromStr("interface"))); } else { plain.push(clone(iface)); };
-    };
-    m = lowerUnit(&a.out, &plain, table, &a.providers, &a.unitKey, &a.templateFacts, &a.ordinaryFrames, &a.unitMeta);
+    m = lowerUnit(&a.out, ifaces, table, &a.providers, &a.unitKey, &a.templateFacts, &a.ordinaryFrames, &a.unitMeta);
     lowered = 2;
     if m.ok { lowered = 1; };
     return Answer { lowered: lowered, mir: m, ..a };
@@ -1494,7 +1499,7 @@ fn ownSeen(s: HashMap<String, AstProgram>) -> HashMap<String, AstProgram> ~ { re
 fn ownStd(s: StdCache) -> StdCache ~ { return s; };
 
 // A module request (AST_DATA.md, "Elaboration requests"), after its header and module lines
-fn answerModuleWith(moduleLine: &Line, seenBlocks: HashMap<String, AstProgram>, worker: Bool) -> ModuleOutcome ~ {
+fn answerModuleWith(moduleLine: &Line, seenBlocks: HashMap<String, AstProgram>, worker: Bool, validIfaces: &mut HashSet<String>) -> ModuleOutcome ~ {
     predeclare = readLine();
     library = readLine();
     extract = readLine();
@@ -1504,7 +1509,7 @@ fn answerModuleWith(moduleLine: &Line, seenBlocks: HashMap<String, AstProgram>, 
     protoRead = readProtocols();
     if !protoRead.ok { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
     wire = protoRead.wire;
-    tableRead = readBuiltinsWith(seenBlocks, worker);
+    tableRead = readBuiltinsWith(seenBlocks, worker, validIfaces);
     seenBlocks = ownSeen(tableRead.seen);
     table = tableRead.block;
     if table.out is Option::None { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
@@ -1517,7 +1522,7 @@ fn answerModuleWith(moduleLine: &Line, seenBlocks: HashMap<String, AstProgram>, 
     ifaces = [];
     ifaceKeys = [];
     for i in 0..countVal {
-        read = readBlockWith(seenBlocks, worker, true);
+        read = readBlockWith(seenBlocks, worker, true, validIfaces);
         seenBlocks = ownSeen(read.seen);
         b = read.block;
         if b.out is Option::None { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
@@ -1544,7 +1549,7 @@ fn answerModuleWith(moduleLine: &Line, seenBlocks: HashMap<String, AstProgram>, 
         context = [];
         keys = [];
         for j in 0..ctxCountVal {
-            read = readBlockWith(seenBlocks, worker, true);
+            read = readBlockWith(seenBlocks, worker, true, validIfaces);
             seenBlocks = ownSeen(read.seen);
             b = read.block;
             if b.out is Option::None { return ModuleOutcome { code: malformed(), seen: seenBlocks }; };
@@ -1584,7 +1589,8 @@ fn answerModuleWith(moduleLine: &Line, seenBlocks: HashMap<String, AstProgram>, 
     return ModuleOutcome { code: 0, seen: seenBlocks };
 };
 fn answerModule(moduleLine: &Line) -> Int ~ {
-    return answerModuleWith(moduleLine, HashMap::new(), false).code;
+    let noValid: HashSet<String> = HashSet::new();
+    return answerModuleWith(moduleLine, HashMap::new(), false, &mut noValid).code;
 };
 fn finishWorkerFrame(code: Int) -> Int ~ {
     writeError(toByte(30));
@@ -1624,7 +1630,7 @@ fn runWorker() -> Int ~ {
             std = ownStd(outcome.std);
             code = outcome.code;
         } else {
-            outcome = answerModuleWith(&second, seen, true);
+            outcome = answerModuleWith(&second, seen, true, &mut std.validIfaces);
             seen = ownSeen(outcome.seen);
             code = outcome.code;
         };
@@ -1663,7 +1669,8 @@ fn tersusF0OneShotEntry() -> Int ~ {
         // Accept worker wire framing (end-request / data-put) without building a throwaway StdCache clone.
         return answerLoadWithCache(&second, HashMap::new(), true, newStdCache(), false).code;
     };
-    return answerModuleWith(&second, HashMap::new(), true).code;
+    let noValid: HashSet<String> = HashSet::new();
+    return answerModuleWith(&second, HashMap::new(), true, &mut noValid).code;
 };
 
 if argCount() < 0 { dKeepF0 = tersusF0OneShotEntry(); };

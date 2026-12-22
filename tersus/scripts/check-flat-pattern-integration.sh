@@ -73,7 +73,7 @@ run_zero() {
 (
     set -euo pipefail
     export TERSUS_VALIDATOR_BIN="$VAL_BIN"
-    run_zero "$compiler" --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
+    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
         --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/flat_pattern_projection.tersus
 ) > "$WORK_TMP/proj.log" 2>&1 &
 p_proj=$!
@@ -82,7 +82,7 @@ p_proj=$!
     set -euo pipefail
     # Build flat_pattern_codec once and execute the native binary for all 5 modes (default, print, push, read x2).
     CODEC_BIN="$WORK_TMP/flat_pattern_codec"
-    "$compiler" --package-root data="$PWD/lib/data" --freestanding-checked build tests/integration/flat_pattern_codec.tersus -o "$CODEC_BIN"
+    "$compiler" -O1 --package-root data="$PWD/lib/data" --freestanding-checked build tests/integration/flat_pattern_codec.tersus -o "$CODEC_BIN"
     run_zero "$CODEC_BIN"
     for printer in print push; do
         "$CODEC_BIN" "$printer" > "$WORK_TMP/$printer.stdout"
@@ -104,7 +104,7 @@ p_proj=$!
             run_zero "$CODEC_BIN" "read-${suffix}" < "$WORK_TMP/${printer}-${suffix}.ast"
         done
     done
-    run_zero "$compiler" --package-root data="$PWD/lib/data" --freestanding-checked run tests/integration/flat_coverage_identity.tersus
+    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --freestanding-checked run tests/integration/flat_coverage_identity.tersus
     # Two matches survive a reference-widening trial: check each once and reuse it on round two.
     if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/flat_coverage_rounds.tersus 2>"$WORK_TMP/coverage.profile" ||
         ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$WORK_TMP/coverage.profile"; then
@@ -112,7 +112,7 @@ p_proj=$!
         exit 1
     fi
     # Verify structural decision DAG emits one body per arm (no arm duplication) and bounded MIR blocks.
-    run_zero "$compiler" --freestanding-checked run tests/integration/structural_dag_single_body.tersus
+    run_zero "$compiler" -O1 --freestanding-checked run tests/integration/structural_dag_single_body.tersus
     "$compiler" mir tests/integration/structural_dag_single_body.tersus > "$WORK_TMP/structural_dag.mir"
     sentinel_calls=$(grep -c 'call const fn "armSentinel"' "$WORK_TMP/structural_dag.mir" || true)
     classify_blocks=$(awk '/^function "classify" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /^block /{c++} END{print c+0}' "$WORK_TMP/structural_dag.mir")
@@ -130,7 +130,7 @@ p_rest=$!
 (
     set -euo pipefail
     export TERSUS_VALIDATOR_BIN="$VAL_BIN"
-    run_zero "$compiler" --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
+    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
         --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/loop_cutpoint_validation.tersus
 ) > "$WORK_TMP/loop.log" 2>&1 &
 p_loop=$!
