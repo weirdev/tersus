@@ -1,7 +1,8 @@
 import data::meta::meta { stripLocalPrefix };
 import data::patternkeys::patternkeys { flatCoverageIdentity };
 import data::prof::prof { profIsEnabled };
-import data::ast::ast { AstAttrArg, AstBody, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptTermination, AstProof, AstRel, AstRule, AstSignature, AstStatement, AstTermination, AstValidation, AstValue, AstVariant, AstVariants };
+import data::ast::ast { AstAttrArg, AstBody, AstBounds, AstBuiltin, AstExpression, AstExpressions, AstField, AstFields, AstNode, AstOptTermination, AstProof, AstRel, AstRule, AstSignature, AstStatement, AstStatements, AstTermination, AstValidation, AstValidations, AstValue, AstVariant, AstVariants };
+import data::intrinsics::intrinsics { AstPrim };
 import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, regionParamBase, isLifetimeParamName, isInterfaceParamName, interfaceParamBase };
 import data::defs::defs { splitDefPath };
 import data::meta::meta { Span, isRuntimeExportOwner, isRuntimeProvidedSymbol };
@@ -156,6 +157,7 @@ fn mapExtendDeclAttrs(m: &mut HashMap<String, List<DeclAttr>>, targetName: &Stri
     return 0;
 };
 fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
+    if top && st.trialLent { st.status = 0 - 2; return st; };
     stmt = stmtOf(st, s);
     if stmt is AstStatement::Match {
         a = stmt as AstStatement::Match;
@@ -1856,45 +1858,281 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     for ty in &body.types { types.push(ty); };
     p9v23 = TE { node: st.nid, types: types }; st.te = p9v23; return st;
 };
-fn stmtsHaveDecl(st: &St, stmts: &List<Int>) -> Bool ~ {
-    for s in stmts {
-        stmt = stmtOf(st, s);
-        if stmt is AstStatement::Assign {
-            if functionValue(st, (stmt as AstStatement::Assign).e) >= 0 { return true; };
-        } else if stmt is AstStatement::If {
-            a = stmt as AstStatement::If;
-            thenS = listItems(&st.nodes, a.a);
-            if stmtsHaveDecl(st, &thenS) { return true; };
-            elseS = listItems(&st.nodes, a.b);
-            if stmtsHaveDecl(st, &elseS) { return true; };
-        } else if stmt is AstStatement::Match {
-            for arm in flatArms(&st.nodes, (stmt as AstStatement::Match).arms) {
-                armBody = listItems(&st.nodes, arm.body);
-                if stmtsHaveDecl(st, &armBody) { return true; };
+fn valIsDeclOrAsync(nodes: &List<AstNode>, v: Int) -> Bool ~ {
+    if v < 0 || v >= size(nodes) { return false; };
+    nd = &get(*nodes, v);
+    if !((*nd) is AstNode::Value) { return false; };
+    val = ((*nd) as AstNode::Value).value;
+    if !(val is AstValue::VFunct) { return false; };
+    bid = (val as AstValue::VFunct).body;
+    if bid < 0 || bid >= size(nodes) { return false; };
+    bnd = &get(*nodes, bid);
+    if !((*bnd) is AstNode::Body) { return false; };
+    bv = ((*bnd) as AstNode::Body).value;
+    if bv is AstBody::NativeFunct { return true; };
+    if bv is AstBody::BuiltinFunct {
+        btId = (bv as AstBody::BuiltinFunct).b;
+        if btId >= 0 && btId < size(nodes) {
+            btNd = &get(*nodes, btId);
+            if (*btNd) is AstNode::Builtin {
+                bt = ((*btNd) as AstNode::Builtin).value;
+                if bt is AstBuiltin::Primitive && (bt as AstBuiltin::Primitive).op is AstPrim::AsyncBlock { return true; };
             };
-        } else if stmt is AstStatement::IfLet {
-            a = stmt as AstStatement::IfLet;
-            yes = listItems(&st.nodes, a.yes);
-            no = listItems(&st.nodes, a.no);
-            if stmtsHaveDecl(st, &yes) || stmtsHaveDecl(st, &no) { return true; };
-        } else if stmt is AstStatement::LetPattern {
-            // irrefutable pattern let never introduces a declaration
-        } else if stmt is AstStatement::LetElse {
-            a = stmt as AstStatement::LetElse;
-            other = listItems(&st.nodes, a.otherwise);
-            if stmtsHaveDecl(st, &other) { return true; };
-        } else if stmt is AstStatement::While {
-            bodyS = listItems(&st.nodes, (stmt as AstStatement::While).xs);
-            if stmtsHaveDecl(st, &bodyS) { return true; };
-        } else if stmt is AstStatement::Block {
-            bodyS = listItems(&st.nodes, (stmt as AstStatement::Block).xs);
-            if stmtsHaveDecl(st, &bodyS) { return true; };
-        } else if stmt is AstStatement::With {
-            bodyS = listItems(&st.nodes, (stmt as AstStatement::With).xs);
-            if stmtsHaveDecl(st, &bodyS) { return true; };
-        } else if !(stmt is AstStatement::AssignDeref) && !(stmt is AstStatement::Return) && !(stmt is AstStatement::ValidationStatement) && !(stmt is AstStatement::Let) && !(stmt is AstStatement::Dissolve) && !(stmt is AstStatement::Mark) {
-            return true;
         };
+    };
+    return false;
+};
+fn exprListHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::Expressions) { return false; };
+        es = ((*nd) as AstNode::Expressions).value;
+        if !(es is AstExpressions::Cons) { return false; };
+        c = es as AstExpressions::Cons;
+        if exprHaveDecl(nodes, c.head) { return true; };
+        cur = c.tail;
+    };
+    return false;
+};
+fn flatExprArmsHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::FlatExprArm) { return false; };
+        arm = &((*nd) as AstNode::FlatExprArm);
+        if exprHaveDecl(nodes, (*arm).body) { return true; };
+        cur = (*arm).tail;
+    };
+    return false;
+};
+fn flatStmtArmsHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::FlatStmtArm) { return false; };
+        arm = &((*nd) as AstNode::FlatStmtArm);
+        if stmtListHaveDecl(nodes, (*arm).body) { return true; };
+        cur = (*arm).tail;
+    };
+    return false;
+};
+fn decisionCasesHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::DecisionCase) { return false; };
+        dc = &((*nd) as AstNode::DecisionCase);
+        if exprHaveDecl(nodes, (*dc).test) { return true; };
+        cur = (*dc).tail;
+    };
+    return false;
+};
+fn decisionPlanHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if (*nd) is AstNode::DecisionBind {
+            db = &((*nd) as AstNode::DecisionBind);
+            if stmtNodeHaveDecl(nodes, (*db).stmt) { return true; };
+            cur = (*db).tail;
+        } else if (*nd) is AstNode::DecisionSwitch {
+            ds = &((*nd) as AstNode::DecisionSwitch);
+            if decisionCasesHaveDecl(nodes, (*ds).cases) { return true; };
+            cur = (*ds).tail;
+        } else {
+            return false;
+        };
+    };
+    return false;
+};
+fn exprHaveDecl(nodes: &List<AstNode>, e: Int) -> Bool ~ {
+    if e < 0 || e >= size(nodes) { return false; };
+    nd = &get(*nodes, e);
+    if !((*nd) is AstNode::Expression) { return false; };
+    ex = ((*nd) as AstNode::Expression).value;
+    match ex {
+        AstExpression::Val { v: v } => { return valIsDeclOrAsync(nodes, v); },
+        AstExpression::Var { n: vn } => { return false; },
+        AstExpression::StringLit { v: sv } => { return false; },
+        AstExpression::F { f: f, xs: xs } => {
+            if exprHaveDecl(nodes, f) { return true; };
+            return exprListHaveDecl(nodes, xs);
+        },
+        AstExpression::MethodCall { target: t, method: mm, args: args } => {
+            if exprHaveDecl(nodes, t) { return true; };
+            return exprListHaveDecl(nodes, args);
+        },
+        AstExpression::TupleLit { xs: xs } => { return exprListHaveDecl(nodes, xs); },
+        AstExpression::TupleIndex { target: t, index: ti } => { return exprHaveDecl(nodes, t); },
+        AstExpression::IfExpr { c: c, a: a, b: b } => {
+            if exprHaveDecl(nodes, c) { return true; };
+            if exprHaveDecl(nodes, a) { return true; };
+            return exprHaveDecl(nodes, b);
+        },
+        AstExpression::BlockExpr { xs: xs, e: tail } => {
+            if stmtListHaveDecl(nodes, xs) { return true; };
+            return exprHaveDecl(nodes, tail);
+        },
+        AstExpression::Ascribed { e: inner, ty: ty } => { return exprHaveDecl(nodes, inner); },
+        AstExpression::MatchExpr { subject: subj, arms: arms } => {
+            if exprHaveDecl(nodes, subj) { return true; };
+            return flatExprArmsHaveDecl(nodes, arms);
+        },
+        AstExpression::IfLetExpr { subject: subj, arm: arm, no: no } => {
+            if exprHaveDecl(nodes, subj) { return true; };
+            if flatExprArmsHaveDecl(nodes, arm) { return true; };
+            return exprHaveDecl(nodes, no);
+        },
+        AstExpression::Rebind { e: inner, ty: ty, slots: slots } => { return exprHaveDecl(nodes, inner); },
+        AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => {
+            if stmtListHaveDecl(nodes, setup) { return true; };
+            if decisionPlanHaveDecl(nodes, plan) { return true; };
+            return exprListHaveDecl(nodes, arms);
+        },
+    };
+};
+fn validationHaveDecl(nodes: &List<AstNode>, v: Int) -> Bool ~ {
+    if v < 0 || v >= size(nodes) { return false; };
+    nd = &get(*nodes, v);
+    if !((*nd) is AstNode::Validation) { return false; };
+    val = ((*nd) as AstNode::Validation).value;
+    match val {
+        AstValidation::AssignProofVar { n: vn, e: ve } => { return exprHaveDecl(nodes, ve); },
+        AstValidation::Rewrite { r: vr } => { return false; },
+        AstValidation::ProofAssert { p: vp } => { return false; },
+        AstValidation::Assume { p: vp } => { return false; },
+    };
+};
+fn validationsHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::Validations) { return false; };
+        vs = ((*nd) as AstNode::Validations).value;
+        if !(vs is AstValidations::Cons) { return false; };
+        c = vs as AstValidations::Cons;
+        if validationHaveDecl(nodes, c.head) { return true; };
+        cur = c.tail;
+    };
+    return false;
+};
+fn terminationHaveDecl(nodes: &List<AstNode>, t: Int) -> Bool ~ {
+    cur = t;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::Termination) { return false; };
+        tm = ((*nd) as AstNode::Termination).value;
+        match tm {
+            AstTermination::Shrinks { e: te } => { return exprHaveDecl(nodes, te); },
+            AstTermination::Counting { e: te } => { return exprHaveDecl(nodes, te); },
+            AstTermination::Parts { e: te } => { return exprHaveDecl(nodes, te); },
+            AstTermination::MayDiverge => { return false; },
+            AstTermination::Recursing { t: inner } => { cur = inner; },
+        };
+    };
+    return false;
+};
+fn optTerminationHaveDecl(nodes: &List<AstNode>, ot: Int) -> Bool ~ {
+    if ot < 0 || ot >= size(nodes) { return false; };
+    nd = &get(*nodes, ot);
+    if !((*nd) is AstNode::OptTermination) { return false; };
+    v = ((*nd) as AstNode::OptTermination).value;
+    match v {
+        AstOptTermination::NoTermination => { return false; },
+        AstOptTermination::SomeTermination { t: tid } => { return terminationHaveDecl(nodes, tid); },
+    };
+};
+fn stmtNodeHaveDecl(nodes: &List<AstNode>, s: Int) -> Bool ~ {
+    if s < 0 || s >= size(nodes) { return false; };
+    snd = &get(*nodes, s);
+    if !((*snd) is AstNode::Statement) { return false; };
+    stmt = ((*snd) as AstNode::Statement).value;
+    match stmt {
+        AstStatement::Assign { n: an, e: ae } => {
+            return exprHaveDecl(nodes, ae);
+        },
+        AstStatement::AssignDeref { a: aa, b: ab } => {
+            return exprHaveDecl(nodes, aa) || exprHaveDecl(nodes, ab);
+        },
+        AstStatement::Let { n: ln, e: le } => {
+            return exprHaveDecl(nodes, le);
+        },
+        AstStatement::Return { e: re } => {
+            return exprHaveDecl(nodes, re);
+        },
+        AstStatement::ValidationStatement { v: vv } => {
+            return validationHaveDecl(nodes, vv);
+        },
+        AstStatement::Block { xs: bxs } => {
+            return stmtListHaveDecl(nodes, bxs);
+        },
+        AstStatement::If { e: ie, a: ia, b: ib } => {
+            return exprHaveDecl(nodes, ie) || stmtListHaveDecl(nodes, ia) || stmtListHaveDecl(nodes, ib);
+        },
+        AstStatement::Match { subject: subj, arms: arms } => {
+            return exprHaveDecl(nodes, subj) || flatStmtArmsHaveDecl(nodes, arms);
+        },
+        AstStatement::IfLet { subject: subj, pattern: pat, yes: yes, no: no } => {
+            return exprHaveDecl(nodes, subj) || stmtListHaveDecl(nodes, yes) || stmtListHaveDecl(nodes, no);
+        },
+        AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => {
+            return stmtListHaveDecl(nodes, setup) || decisionPlanHaveDecl(nodes, plan) || stmtListHaveDecl(nodes, arms);
+        },
+        AstStatement::LetPattern { pattern: pat, subject: subj } => {
+            return exprHaveDecl(nodes, subj);
+        },
+        AstStatement::LetElse { pattern: pat, subject: subj, otherwise: otherwise } => {
+            return exprHaveDecl(nodes, subj) || stmtListHaveDecl(nodes, otherwise);
+        },
+        AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => {
+            return stmtListHaveDecl(nodes, setup) || decisionPlanHaveDecl(nodes, plan) || stmtListHaveDecl(nodes, binders) || stmtListHaveDecl(nodes, otherwise);
+        },
+        AstStatement::While { e: we, vs: wvs, t: wt, xs: wxs } => {
+            return exprHaveDecl(nodes, we) || validationsHaveDecl(nodes, wvs) || optTerminationHaveDecl(nodes, wt) || stmtListHaveDecl(nodes, wxs);
+        },
+        AstStatement::With { target: wt, xs: wxs } => {
+            return stmtListHaveDecl(nodes, wxs);
+        },
+        AstStatement::Dissolve { n: dn } => { return false; },
+        AstStatement::Mark { line: ml, col: mc } => { return false; },
+        AstStatement::StructDef { n: d1, ps: d2, fs: d3, vs: d4 } => { return true; },
+        AstStatement::EnumDef { n: d1, vs: d2 } => { return true; },
+        AstStatement::GenericEnumDef { n: d1, ps: d2, vs: d3 } => { return true; },
+        AstStatement::AxiomDef { n: d1, ps: d2, ins: d3, outs: d4 } => { return true; },
+        AstStatement::ProofDef { n: d1, ps: d2, ins: d3, outs: d4, body: d5 } => { return true; },
+        AstStatement::TraitDef { n: d1, ps: d2, supers: d3, fs: d4, items: d5, fnKind: d6 } => { return true; },
+        AstStatement::ImplDef { traitName: d1, args: d2, n: d3, ty: d4, bs: d5, xs: d6 } => { return true; },
+        AstStatement::BoundedDef { bs: d1, s: d2 } => { return true; },
+        AstStatement::CopyDef { n: d1 } => { return true; },
+        AstStatement::LinearDef { n: d1 } => { return true; },
+        AstStatement::ExternDef { n: d1, line: d2, col: d3 } => { return true; },
+        AstStatement::DropDef { n: d1 } => { return true; },
+        AstStatement::GhostDef { n: d1 } => { return true; },
+        AstStatement::GhostFnDef { n: d1 } => { return true; },
+        AstStatement::Instance { n: d1, f: d2, args: d3, ps: d4, sig: d5, isBuiltin: d6 } => { return true; },
+        AstStatement::PackLoop { i: d1, a: d2, p: d3, lo: d4, hi: d5, take: d6, inv: d7, xs: d8 } => { return true; },
+        AstStatement::AttrDef { attrs: d1, s: d2 } => { return true; },
+        AstStatement::PredDef { n: d1, ps: d2, vs: d3 } => { return true; },
+        AstStatement::WhereDef { wh: d1, s: d2 } => { return true; },
+        AstStatement::TraitTypeDef { n: d1, ps: d2, bs: d3, wh: d4, defTy: d5 } => { return true; },
+        AstStatement::TraitConstDef { n: d1, ty: d2, ins: d3, defExpr: d4 } => { return true; },
+        AstStatement::ImplTypeDef { n: d1, ps: d2, wh: d3, ty: d4 } => { return true; },
+        AstStatement::ImplConstDef { n: d1, ty: d2, e: d3 } => { return true; },
+        AstStatement::ConstDef { n: d1, ty: d2, e: d3, isPub: d4 } => { return true; },
+        AstStatement::ConstFnDef { n: d1 } => { return true; },
+    };
+};
+fn stmtListHaveDecl(nodes: &List<AstNode>, start: Int) -> Bool ~ {
+    cur = start;
+    while cur >= 0 && cur < size(nodes) [{ }] ~ {
+        nd = &get(*nodes, cur);
+        if !((*nd) is AstNode::Statements) { return false; };
+        ss = ((*nd) as AstNode::Statements).value;
+        if !(ss is AstStatements::Cons) { return false; };
+        c = ss as AstStatements::Cons;
+        if stmtNodeHaveDecl(nodes, c.head) { return true; };
+        cur = c.tail;
     };
     return false;
 };
@@ -1953,19 +2191,16 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
     entry = refsOf(&st);
     known = refsOf(&st);
     body = listItems(&st.nodes, xs);
-    lendDecls = !stmtsHaveDecl(&st, &body);
+    lendDecls = !exprHaveDecl(&st.nodes, cond) && !stmtListHaveDecl(&st.nodes, xs);
     count = 0;
     while count <= 100 [{ affirm count >= 0; }] ~ {
         // (a round lends the large arenas and read-only tables to its copy of the state and takes them back afterwards,
-        // instead of cloning them on every loop iteration)
+        // instead of cloning them on every loop iteration; loops with closures, async blocks, or declarations clone the
+        // mutable arenas and declaration tables so trial-round synthesis and in-place rewrites never leak back into st)
         nodeMark = size(st.nodes);
         tyMark = size(st.tys);
-        arena = mem::replace(&mut st.nodes, []);
-        types = mem::replace(&mut st.tys, []);
         savedWireProtocols = mem::replace(&mut st.wireProtocols, HashMap::new());
-        savedWireOwnership = mem::replace(&mut st.wireOwnership, HashMap::new());
         savedLocalNames = mem::replace(&mut st.localNames, HashMap::new());
-        savedOwnTypes = mem::replace(&mut st.ownTypes, HashSet::new());
         savedOwnerViews = mem::replace(&mut st.ownerViews, []);
         savedBuiltinNames = mem::replace(&mut st.builtinNames, HashMap::new());
         savedStdNames = mem::replace(&mut st.stdNames, HashMap::new());
@@ -1977,21 +2212,25 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
         savedBuiltinKinds = mem::replace(&mut st.builtinKinds, []);
         savedBuiltinValues = mem::replace(&mut st.builtinValues, []);
         savedBuiltinSchemes = mem::replace(&mut st.builtinSchemes, []);
-        savedImplBounds = mem::replace(&mut st.implBounds, HashMap::new());
-        savedImplBoundsNodes = mem::replace(&mut st.implBoundsNodes, HashMap::new());
-        savedImplWhereNodes = mem::replace(&mut st.implWhereNodes, HashMap::new());
-        savedImplProjEqs = mem::replace(&mut st.implProjEqs, HashMap::new());
-        savedImplSpecs = mem::replace(&mut st.implSpecs, HashMap::new());
-        savedGenericBodies = mem::replace(&mut st.genericBodies, HashMap::new());
-        savedGenericOut = mem::replace(&mut st.genericOut, []);
-        savedGenericTypes = mem::replace(&mut st.genericTypes, []);
         savedTemplateFacts = mem::replace(&mut st.templateFacts, []);
         savedOrdinaryFrames = mem::replace(&mut st.ordinaryFrames, []);
-        savedDefQueue = mem::replace(&mut st.defQueue, []);
         savedGhostCache = mem::replace(&mut st.ghostCache, HashMap::new());
         savedRefCache = mem::replace(&mut st.refCache, HashMap::new());
         savedRefWfGenCache = mem::replace(&mut st.refWfGenCache, HashMap::new());
         savedStoreCache = mem::replace(&mut st.storeCache, HashMap::new());
+        arena = [];
+        types = [];
+        savedWireOwnership = HashMap::new();
+        savedOwnTypes = HashSet::new();
+        savedImplBounds = HashMap::new();
+        savedImplBoundsNodes = HashMap::new();
+        savedImplWhereNodes = HashMap::new();
+        savedImplProjEqs = HashMap::new();
+        savedImplSpecs = HashMap::new();
+        savedGenericBodies = HashMap::new();
+        savedGenericOut = [];
+        savedGenericTypes = [];
+        savedDefQueue = [];
         savedTypes = HashMap::new();
         savedCtors = HashMap::new();
         savedGenerics = HashMap::new();
@@ -2023,6 +2262,19 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
         savedDsLocalInvObsOwner = HashMap::new();
         savedDsLocalInvMethodRole = HashMap::new();
         if lendDecls {
+            arena = mem::replace(&mut st.nodes, []);
+            types = mem::replace(&mut st.tys, []);
+            savedWireOwnership = mem::replace(&mut st.wireOwnership, HashMap::new());
+            savedOwnTypes = mem::replace(&mut st.ownTypes, HashSet::new());
+            savedImplBounds = mem::replace(&mut st.implBounds, HashMap::new());
+            savedImplBoundsNodes = mem::replace(&mut st.implBoundsNodes, HashMap::new());
+            savedImplWhereNodes = mem::replace(&mut st.implWhereNodes, HashMap::new());
+            savedImplProjEqs = mem::replace(&mut st.implProjEqs, HashMap::new());
+            savedImplSpecs = mem::replace(&mut st.implSpecs, HashMap::new());
+            savedGenericBodies = mem::replace(&mut st.genericBodies, HashMap::new());
+            savedGenericOut = mem::replace(&mut st.genericOut, []);
+            savedGenericTypes = mem::replace(&mut st.genericTypes, []);
+            savedDefQueue = mem::replace(&mut st.defQueue, []);
             savedTypes = mem::replace(&mut st.types, HashMap::new());
             savedCtors = mem::replace(&mut st.ctors, HashMap::new());
             savedGenerics = mem::replace(&mut st.generics, HashMap::new());
@@ -2057,16 +2309,13 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
         memo = mem::replace(&mut st.coverageTrial, []);
         working = withRefs(copyState(&st), clone(known));
         working.coverageTrial = memo;
-        working.nodes = arena;
-        working.tys = types;
         rwEmpty = []; working.rewrittenNodes = rwEmpty;
         working.trialRound = true;
+        working.trialLent = lendDecls;
         ttEmpty = []; working.trialTypes = ttEmpty;
         tcEmpty = []; working.trialCtors = tcEmpty;
         working.wireProtocols = savedWireProtocols;
-        working.wireOwnership = savedWireOwnership;
         working.localNames = savedLocalNames;
-        working.ownTypes = savedOwnTypes;
         working.ownerViews = savedOwnerViews;
         working.builtinNames = savedBuiltinNames;
         working.stdNames = savedStdNames;
@@ -2078,18 +2327,22 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
         working.builtinKinds = savedBuiltinKinds;
         working.builtinValues = savedBuiltinValues;
         working.builtinSchemes = savedBuiltinSchemes;
-        working.implBounds = savedImplBounds;
-        working.implBoundsNodes = savedImplBoundsNodes;
-        working.implWhereNodes = savedImplWhereNodes;
-        working.implProjEqs = savedImplProjEqs;
-        working.implSpecs = savedImplSpecs;
-        working.genericBodies = savedGenericBodies;
-        working.genericOut = savedGenericOut;
-        working.genericTypes = savedGenericTypes;
         working.templateFacts = savedTemplateFacts;
         working.ordinaryFrames = savedOrdinaryFrames;
-        working.defQueue = savedDefQueue;
         if lendDecls {
+            working.nodes = arena;
+            working.tys = types;
+            working.wireOwnership = savedWireOwnership;
+            working.ownTypes = savedOwnTypes;
+            working.implBounds = savedImplBounds;
+            working.implBoundsNodes = savedImplBoundsNodes;
+            working.implWhereNodes = savedImplWhereNodes;
+            working.implProjEqs = savedImplProjEqs;
+            working.implSpecs = savedImplSpecs;
+            working.genericBodies = savedGenericBodies;
+            working.genericOut = savedGenericOut;
+            working.genericTypes = savedGenericTypes;
+            working.defQueue = savedDefQueue;
             working.types = savedTypes;
             working.ctors = savedCtors;
             working.generics = savedGenerics;
@@ -2122,23 +2375,14 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             working.defState.localInvMethodRole = savedDsLocalInvMethodRole;
         };
         working = inferExpr(working, cond);
-        if working.status != 0 { return working; };
-        working = pushScope(working);
-        working = checkStatements(working, false, &body);
-        if working.status != 0 { return working; };
-        working = joinBranchReferences(working, &known);
-        next = namedReferences(&working, &entry);
-        rewrites = mem::replace(&mut working.rewrittenNodes, []);
-        arena = mem::replace(&mut working.nodes, []);
-        types = mem::replace(&mut working.tys, []);
-        restoredNodes = restoreArena(arena, nodeMark, &rewrites);
-        restoredTys = truncateTypes(types, tyMark);
-        st.nodes = restoredNodes;
-        st.tys = restoredTys;
+        if working.status = 0 {
+            working = pushScope(working);
+            working = checkStatements(working, false, &body);
+        };
+        bailToClone = lendDecls && working.status = 0 - 2;
+        if working.status != 0 && !bailToClone { return working; };
         rWireProtocols = mem::replace(&mut working.wireProtocols, HashMap::new()); st.wireProtocols = rWireProtocols;
-        rWireOwnership = mem::replace(&mut working.wireOwnership, HashMap::new()); st.wireOwnership = rWireOwnership;
         rLocalNames = mem::replace(&mut working.localNames, HashMap::new()); st.localNames = rLocalNames;
-        rOwnTypes = mem::replace(&mut working.ownTypes, HashSet::new()); st.ownTypes = rOwnTypes;
         rOwnerViews = mem::replace(&mut working.ownerViews, []); st.ownerViews = rOwnerViews;
         rBuiltinNames = mem::replace(&mut working.builtinNames, HashMap::new()); st.builtinNames = rBuiltinNames;
         rStdNames = mem::replace(&mut working.stdNames, HashMap::new()); st.stdNames = rStdNames;
@@ -2150,22 +2394,31 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
         rBuiltinKinds = mem::replace(&mut working.builtinKinds, []); st.builtinKinds = rBuiltinKinds;
         rBuiltinValues = mem::replace(&mut working.builtinValues, []); st.builtinValues = rBuiltinValues;
         rBuiltinSchemes = mem::replace(&mut working.builtinSchemes, []); st.builtinSchemes = rBuiltinSchemes;
-        rImplBounds = mem::replace(&mut working.implBounds, HashMap::new()); st.implBounds = rImplBounds;
-        rImplBoundsNodes = mem::replace(&mut working.implBoundsNodes, HashMap::new()); st.implBoundsNodes = rImplBoundsNodes;
-        rImplWhereNodes = mem::replace(&mut working.implWhereNodes, HashMap::new()); st.implWhereNodes = rImplWhereNodes;
-        rImplProjEqs = mem::replace(&mut working.implProjEqs, HashMap::new()); st.implProjEqs = rImplProjEqs;
-        rImplSpecs = mem::replace(&mut working.implSpecs, HashMap::new()); st.implSpecs = rImplSpecs;
-        rGenericBodies = mem::replace(&mut working.genericBodies, HashMap::new()); st.genericBodies = rGenericBodies;
-        rGenericOut = mem::replace(&mut working.genericOut, []); st.genericOut = rGenericOut;
-        rGenericTypes = mem::replace(&mut working.genericTypes, []); st.genericTypes = rGenericTypes;
         rTemplateFacts = mem::replace(&mut working.templateFacts, []); st.templateFacts = rTemplateFacts;
         rOrdinaryFrames = mem::replace(&mut working.ordinaryFrames, []); st.ordinaryFrames = rOrdinaryFrames;
-        rDefQueue = mem::replace(&mut working.defQueue, []); st.defQueue = rDefQueue;
         st.ghostCache = savedGhostCache;
         st.refCache = savedRefCache;
         st.refWfGenCache = savedRefWfGenCache;
         st.storeCache = savedStoreCache;
         if lendDecls {
+            rewrites = mem::replace(&mut working.rewrittenNodes, []);
+            arena = mem::replace(&mut working.nodes, []);
+            types = mem::replace(&mut working.tys, []);
+            restoredNodes = restoreArena(arena, nodeMark, &rewrites);
+            restoredTys = truncateTypes(types, tyMark);
+            st.nodes = restoredNodes;
+            st.tys = restoredTys;
+            rWireOwnership = mem::replace(&mut working.wireOwnership, HashMap::new()); st.wireOwnership = rWireOwnership;
+            rOwnTypes = mem::replace(&mut working.ownTypes, HashSet::new()); st.ownTypes = rOwnTypes;
+            rImplBounds = mem::replace(&mut working.implBounds, HashMap::new()); st.implBounds = rImplBounds;
+            rImplBoundsNodes = mem::replace(&mut working.implBoundsNodes, HashMap::new()); st.implBoundsNodes = rImplBoundsNodes;
+            rImplWhereNodes = mem::replace(&mut working.implWhereNodes, HashMap::new()); st.implWhereNodes = rImplWhereNodes;
+            rImplProjEqs = mem::replace(&mut working.implProjEqs, HashMap::new()); st.implProjEqs = rImplProjEqs;
+            rImplSpecs = mem::replace(&mut working.implSpecs, HashMap::new()); st.implSpecs = rImplSpecs;
+            rGenericBodies = mem::replace(&mut working.genericBodies, HashMap::new()); st.genericBodies = rGenericBodies;
+            rGenericOut = mem::replace(&mut working.genericOut, []); st.genericOut = rGenericOut;
+            rGenericTypes = mem::replace(&mut working.genericTypes, []); st.genericTypes = rGenericTypes;
+            rDefQueue = mem::replace(&mut working.defQueue, []); st.defQueue = rDefQueue;
             tTypes = mem::replace(&mut working.trialTypes, []);
             tCtors = mem::replace(&mut working.trialCtors, []);
             cleanTypes = removeKeysTypes(mem::replace(&mut working.types, HashMap::new()), &tTypes); st.types = cleanTypes;
@@ -2200,28 +2453,34 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             rDsLocalInvMethodRole = mem::replace(&mut working.defState.localInvMethodRole, HashMap::new()); st.defState.localInvMethodRole = rDsLocalInvMethodRole;
         };
         st.coverageTrial = mem::replace(&mut working.coverageTrial, []);
-        if sameReferences(&known, &next) {
-            if !st.trialRound {
-                if size(&st.coverageTrial) > 0 && profIsEnabled() {
-                    stats = &get(st.coverageTrial, 0);
-                    detail = String::fromStr("[PROF:F0] pattern coverage rounds=");
-                    rounds = intText(count + 1);
-                    checks = intText((*stats).checks);
-                    hits = intText((*stats).hits);
-                    d1 = detail.pushStr(&rounds);
-                    d2 = detail.pushStrView(" checks=");
-                    d3 = detail.pushStr(&checks);
-                    d4 = detail.pushStrView(" hits=");
-                    d5 = detail.pushStr(&hits);
-                    d6 = detail.pushStrView("\n");
-                    d7 = detail.printError();
+        if bailToClone {
+            lendDecls = false;
+        } else {
+            working = joinBranchReferences(working, &known);
+            next = namedReferences(&working, &entry);
+            if sameReferences(&known, &next) {
+                if !st.trialRound {
+                    if size(&st.coverageTrial) > 0 && profIsEnabled() {
+                        stats = &get(st.coverageTrial, 0);
+                        detail = String::fromStr("[PROF:F0] pattern coverage rounds=");
+                        rounds = intText(count + 1);
+                        checks = intText((*stats).checks);
+                        hits = intText((*stats).hits);
+                        d1 = detail.pushStr(&rounds);
+                        d2 = detail.pushStrView(" checks=");
+                        d3 = detail.pushStr(&checks);
+                        d4 = detail.pushStrView(" hits=");
+                        d5 = detail.pushStr(&hits);
+                        d6 = detail.pushStrView("\n");
+                        d7 = detail.printError();
+                    };
+                    st.coverageTrial = [];
                 };
-                st.coverageTrial = [];
+                return withRefs(st, next);
             };
-            return withRefs(st, next);
+            known = next;
+            count = count + 1;
         };
-        known = next;
-        count = count + 1;
     };
     return typeError(st, String::fromStr("reference aliases of this loop do not reach a bounded fixed point"));
 };
@@ -2345,7 +2604,7 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
         ndEm9 = AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: ssNode, ps: sig.ps, ws: sig.ws, fs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
         sigNode = st.nid;
     };
-    if !isMayDiverge(&st, nth(&parts, 2)) {
+    if top && !st.trialRound && !isMayDiverge(&st, nth(&parts, 2)) {
         st.constFnDefs.insert(clone(name), ConstFnInfo { params: clone(fs.params), body: nth(&parts, 3) });
     };
     dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: nth(&parts, 2), stmts: nth(&parts, 3) } });
