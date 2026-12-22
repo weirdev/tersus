@@ -106,7 +106,7 @@ def exercise(tersus, clang, root):
                 raise
             return None, exc.stdout or b'', exc.stderr or b''
 
-    def compare(name, source, expected, *, pack=False, changed=False, nonreturn=False, trap=False, borrow_work=None):
+    def compare(name, source, expected, *, pack=False, changed=False, nonreturn=False, trap=False, borrow_work=None, trap_stdout=b'', check_ir=None):
         directory = root / name
         directory.mkdir()
         file = directory / 'input.tersus'
@@ -141,6 +141,8 @@ def exercise(tersus, clang, root):
         optimized = replay('replay-check-opt')
         assert optimized == normal, f'{name}: verification changed LLVM'
         plain = replay('replay-no-opt')
+        if check_ir is not None:
+            check_ir(optimized, plain)
         if pack:
             # Neither replay mode may bypass the fused path's initial verification.
             invalid = body.replace(b' packclosure move ', b' packclosure copy ', 1)
@@ -168,7 +170,7 @@ def exercise(tersus, clang, root):
         b = observe(plain, directory, 'plain', nonreturn)
         assert a == b, f'{name}: optimized {a!r} differs from unoptimized {b!r}'
         if trap:
-            assert a[0] not in (None, 0) and expected in a[2], (name, a)
+            assert a[0] not in (None, 0) and a[1] == trap_stdout and expected in a[2], (name, a)
         else:
             assert a == (None if nonreturn else 0, expected, b''), (name, a)
         print(f'{name}: replay and behavior agree', flush=True)
@@ -222,6 +224,38 @@ return outer(Row { a: 42, b: 0, c: 0, d: 0 });
     assert result.stdout.splitlines().count(b'drop 1') == 1, 'expected one remaining caller Drop'
     req.write_bytes(b'pass verify\n' + result.stdout)
     succeed([tersus, 'replay-pass', 'em', req], env=env)
+
+    temporary = b'''struct Probe { n: Int };
+impl Drop for Probe { fn drop(self: Self) -> Int %s { %s }; };
+x = (Probe { n: 3 }).n;
+writeByte(66u8);
+%s
+return x;
+'''
+    boom = b'@noinline\nfn boom(n: Int) -> Int { return n * 4611686018427387904; };\n'
+    compare('early-drop-overflow', boom + temporary % (b'', b'return boom(self.n);', b''),
+            b'Integer overflow', trap=True, trap_stdout=b'B')
+    nested = boom + b'''struct Inner { n: Int };
+impl Drop for Inner { fn drop(self: Self) -> Int { return boom(self.n); }; };
+struct Outer { x: Int, inner: Inner };
+x = (Outer { x: 42, inner: Inner { n: 3 } }).x;
+writeByte(66u8);
+return x;
+'''
+    compare('early-drop-nested', nested, b'Integer overflow', trap=True, trap_stdout=b'B')
+    spin = b'import std::io { stdout, Write };\n@noinline\nfn spin(n: Int) -> Int ~ { while n > 0 ~ { }; return 0; };\n'
+    compare('early-drop-nonreturn', spin + temporary % (b'~', b'return spin(self.n);', b'out = stdout(); flushed = out.flush();'),
+            b'B', nonreturn=True)
+    compare('early-drop-io', temporary % (b'', b'writeByte(68u8); return 0;', b''), b'BD3\n')
+
+    def drop_moved(optimized, plain):
+        def order(ir):
+            header = next(line for line in ir.splitlines() if line.startswith(b'define ') and b'@tersus_main()' in line)
+            entry = ir.split(header + b'\n', 1)[1].split(b'\n}', 1)[0]
+            return entry.index(b'call void @"drop.Probe"(') < entry.index(b'call i64 @tersus_writeByte(')
+        assert order(optimized) and not order(plain), 'trivial Drop should still move'
+
+    compare('early-drop-trivial', temporary % (b'', b'return 0;', b''), b'B3\n', check_ir=drop_moved)
 
     req = root / 'ordinary-emit.req'
     req.write_bytes(b'pass emit replay-no-opt\n')

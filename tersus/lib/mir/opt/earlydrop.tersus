@@ -1,7 +1,8 @@
-import data::codec::codec { Type, typeNamedKey };
+import data::codec::codec { Type };
+import mir::support::support { declaredName };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, swapRefRoot
+    Operand, Constant, Rvalue, TypeDecl, declIndex, dropOf, swapRefRoot
 };
 import mir::ownership::common {
     needsDropFast, referenceTypeFast, boolAt, intAtDef, makeBools, makeInts,
@@ -10,7 +11,7 @@ import mir::ownership::common {
 };
 import mir::ownership::analysis { blockSpan };
 import mir::opt::common {
-    OptIndex, typePureDropFast, stmtReadLocals, termReadLocals,
+    OptIndex, typePureDropFast, cloneDropIsElidable, stmtReadLocals, termReadLocals,
     localPosMap, blockPosMap, isExternFn, emptyIntList,
     safeSetBool, safeSetInt
 };
@@ -41,6 +42,35 @@ fn clearSwapRefs(blocks: &List<MirBlock>, span: Int, eligible: List<Bool>) -> Li
     };
     return out;
 };
+fn dropCanMoveEarlier(p: &Program, ix: &OptIndex, ty: &Type, budget: &mut Int) -> Bool ~ {
+    if *budget <= 0 { return false; };
+    remaining = *budget - 1;
+    *budget = remaining;
+    if ty is Type::TInt || ty is Type::TByte || ty is Type::TBool || ty is Type::TWord || ty is Type::TFloat { return true; };
+    if ty is Type::TArray { return dropCanMoveEarlier(p, ix, Box::unbox((ty as Type::TArray).elem), budget); };
+    if ty is Type::TTuple {
+        for t in &(ty as Type::TTuple).elems { if !dropCanMoveEarlier(p, ix, t, budget) { return false; }; };
+        return true;
+    };
+    if !(ty is Type::TNamed) && !(ty is Type::TVariant) { return false; };
+    n = declaredName(&p.types, ty);
+    if !n.ok { return false; };
+    di = declIndex(p, &n.text);
+    if di < 0 || di >= size(&p.types) { return false; };
+    if size(dropOf(p, &n.text).bytes) > 0 {
+        // A destructor we can omit entirely is also safe to run earlier.
+        return cloneDropIsElidable(p, &ix.own, ty);
+    };
+    d = &get(p.types, di);
+    if (*d) is TypeDecl::DStruct {
+        for field in &((*d) as TypeDecl::DStruct).fields { if !dropCanMoveEarlier(p, ix, &field.ty, budget) { return false; }; };
+    } else {
+        for v in &((*d) as TypeDecl::DEnum).variants {
+            for field in &v.fields { if !dropCanMoveEarlier(p, ix, &field.ty, budget) { return false; }; };
+        };
+    };
+    return true;
+};
 fn analyzeEarlyDropTemps(p: &Program, ix: &OptIndex, f: &Function, span: Int) -> TempInfo [{ affirm span >= 1; }] [{ }] ~ {
     eligible = makeBools(span, false);
     lpos = localPosMap(&f.locals, span);
@@ -56,7 +86,8 @@ fn analyzeEarlyDropTemps(p: &Program, ix: &OptIndex, f: &Function, span: Int) ->
     };
     for d in &f.locals [{ affirm size(eligible) = span; affirm size(isParam) = span; }] {
         if d.id > 0 && d.id < span && !d.named && !get(&isParam, d.id) {
-            if needsDropFast(p, &ix.own, &d.ty) && typePureDropFast(p, ix, &d.ty) {
+            budget = 64;
+            if needsDropFast(p, &ix.own, &d.ty) && typePureDropFast(p, ix, &d.ty) && dropCanMoveEarlier(p, ix, &d.ty, &mut budget) {
                 eligible.set(d.id, true);
             };
         };
