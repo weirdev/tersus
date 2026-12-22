@@ -100,6 +100,19 @@ p_proj=$!
         cat "$WORK_TMP/coverage.profile" >&2
         exit 1
     fi
+    # Verify structural decision DAG emits one body per arm (no arm duplication) and bounded MIR blocks.
+    run_zero "$compiler" --freestanding-checked run tests/integration/structural_dag_single_body.tersus
+    "$compiler" mir tests/integration/structural_dag_single_body.tersus > "$WORK_TMP/structural_dag.mir"
+    sentinel_calls=$(grep -c 'call const fn "armSentinel"' "$WORK_TMP/structural_dag.mir" || true)
+    classify_blocks=$(awk '/^function "classify" /{in_fn=1} /^end$/{if(in_fn){in_fn=0}} in_fn && /^block /{c++} END{print c+0}' "$WORK_TMP/structural_dag.mir")
+    if [[ "$sentinel_calls" != 5 ]]; then
+        printf 'expected exactly 5 armSentinel calls (1 per arm), found %s\n' "$sentinel_calls" >&2
+        exit 1
+    fi
+    if [[ "$classify_blocks" -le 0 || "$classify_blocks" -gt 48 ]]; then
+        printf 'expected bounded MIR block count in classify (1..48), found %s\n' "$classify_blocks" >&2
+        exit 1
+    fi
 ) > "$WORK_TMP/rest.log" 2>&1 &
 p_rest=$!
 
@@ -107,6 +120,7 @@ p_rest=$!
     set -euo pipefail
     # The ordinary corpus shards do not enable heap checking.
     "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
+    "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
 ) > "$WORK_TMP/pat.log" 2>&1 &
 p_pat=$!
 

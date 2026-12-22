@@ -75,7 +75,7 @@ No `Iota`, solver, term table, rule environment or proof-engine execution state
 is serialized. Syntactic axioms and proofs are `AxiomDef` and `ProofDef`, not
 an execution `RuleContext`.
 
-## Parsed flat patterns (version 2)
+## Parsed patterns and checked decision plans (version 2)
 
 `Match SUBJECT ARMS` and `IfLet SUBJECT PATTERN YES NO` are statements.
 `MatchExpr SUBJECT ARMS` and `IfLetExpr SUBJECT ARM NO` are expressions.
@@ -83,12 +83,17 @@ Statement bodies refer to `Statements` lists; expression bodies refer to an
 expression. `IfLetExpr` uses a single `FlatExprArm` (with `FlatExprArmEnd` as its tail) for the success pattern and body. Match lists use `FlatStmtArm PATTERN BODY TAIL`/`FlatStmtArmEnd`
 or `FlatExprArm PATTERN BODY TAIL`/`FlatExprArmEnd`, respectively.
 
-`FlatPattern CTOR BINDINGS LINE COL` holds a constructor name and a list
-of `FlatBinding FIELD BINDER TAIL LINE COL` records, ending in `FlatBindingEnd`.
-Coordinates are one-based. Each record is subject to the ordinary earlier-child,
-kind, and single-parent rules. These records are only valid in a `parsed` arena;
-the elaborator emits checked `Let`, `Block`/`BlockExpr`, and `If`/`IfExpr`
-records and the existing typed builtins instead.
+Pattern nodes (kind `55`, `parsed` stage only):
+- `FlatPattern CTOR BINDINGS LINE COL` holds a constructor name and a list of `FlatBinding FIELD BINDER TAIL LINE COL` records ending in `FlatBindingEnd`.
+- `PatWild LINE COL` matches any value without binding.
+- `PatBind NAME LINE COL` binds a value to a local name.
+- `PatTuple ITEMS LINE COL` matches a unit or tuple using a list of `PatItem PATTERN TAIL` records ending in `PatItemEnd` (kind `59`).
+- `PatCtor CTOR FIELDS HAS_REST LINE COL` matches a struct or variant constructor using a list of `PatField FIELD PATTERN TAIL LINE COL` records ending in `PatFieldEnd` (kind `60`).
+
+Checked decision plan nodes (`elaborated` stage only):
+- `MatchPlan SETUP PLAN ARMS WRAPPED` (statement) and `MatchPlanExpr SETUP PLAN ARMS` (expression) carry checked setup statements, a `DecisionStep` list (kind `61`: `DecisionStepEnd`, `DecisionBind STMT NEXT TAIL`, `DecisionSwitch CASES FALLBACK TAIL`), and checked arm bodies.
+- `DecisionSwitch` holds a `DecisionCase` list (kind `62`: `DecisionCaseEnd`, `DecisionCase TEST TARGET TAIL`). Step targets are non-negative step indices (`>= 0`) or encoded arm indices (`-1 - armIndex < 0`), preserving the arena's strict single-parent tree invariant.
+- Coordinates are one-based. Flat matches continue to elaborate directly to checked `Let`, `Block`/`BlockExpr`, and `If`/`IfExpr` records; structural matches emit `MatchPlan`/`MatchPlanExpr` and lower to CFG blocks with linear `isvariant` switch chains.
 
 From `tersus/`, after building the compiler and setting the verified
 `TERSUS_RUNTIME_SEED_FILE` (or staging `bootstrap/runtime.ll`), run
