@@ -119,6 +119,18 @@ def parse_prof_output(text: str) -> tuple[dict, int | None]:
     return phases, max_rss_kb
 
 
+STRUCTURAL_CLONE_DEF_RE = re.compile(r'^define\b[^@(]*@"?(?:[A-Za-z0-9]+_)?clone\.')
+
+
+def count_structural_clone_defs(ll_path: Path) -> int:
+    count = 0
+    with ll_path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.startswith("define") and STRUCTURAL_CLONE_DEF_RE.match(line):
+                count += 1
+    return count
+
+
 def cmd_check_ir(args: argparse.Namespace) -> int:
     budgets = load_budgets(Path(args.budgets))
     ir_budgets = budgets["ir_units"]
@@ -129,12 +141,13 @@ def cmd_check_ir(args: argparse.Namespace) -> int:
         "tersus": Path(args.tersus_ll),
     }
 
-    failures = []
+    budget_failures = []
+    invariant_failures = []
     rows = [
-        "### Bootstrap IR Size & `llvm.memcpy` Budget",
+        "### Bootstrap IR Size, `llvm.memcpy` Budget & Zero-`clone.*` Invariant",
         "",
-        "| Unit | Size | Budget | vs Baseline | `llvm.memcpy` | Budget | vs Baseline | Status |",
-        "|---|---:|---:|---:|---:|---:|---:|---|",
+        "| Unit | Size | Budget | vs Baseline | `llvm.memcpy` | Budget | vs Baseline | `clone.*` | Status |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for unit, path in files.items():
         if not path.is_file():
@@ -142,28 +155,34 @@ def cmd_check_ir(args: argparse.Namespace) -> int:
             return 2
         sz = path.stat().st_size
         mc = count_memcpy(path)
+        cl = count_structural_clone_defs(path)
         b = ir_budgets[unit]
         ok_sz = sz <= b["max_bytes"]
         ok_mc = mc <= b["max_memcpy"]
-        status = "OK" if (ok_sz and ok_mc) else "FAIL"
+        ok_cl = cl == 0
+        status = "OK" if (ok_sz and ok_mc and ok_cl) else "FAIL"
         if not ok_sz:
-            failures.append(f"{unit}.ll size {sz:,} bytes ({fmt_mb(sz)}) > budget {b['max_bytes']:,} ({fmt_mb(b['max_bytes'])})")
+            budget_failures.append(f"{unit}.ll size {sz:,} bytes ({fmt_mb(sz)}) > budget {b['max_bytes']:,} ({fmt_mb(b['max_bytes'])})")
         if not ok_mc:
-            failures.append(f"{unit}.ll llvm.memcpy count {mc:,} > budget {b['max_memcpy']:,}")
+            budget_failures.append(f"{unit}.ll llvm.memcpy count {mc:,} > budget {b['max_memcpy']:,}")
+        if not ok_cl:
+            invariant_failures.append(f"{unit}.ll defines {cl} retired structural clone.* helper(s); expected 0 (no-implicit-clones invariant)")
         rows.append(
             f"| `{unit}` | {fmt_mb(sz)} | {fmt_mb(b['max_bytes'])} | {fmt_pct(sz, b['baseline_bytes'])} "
-            f"| {mc:,} | {b['max_memcpy']:,} | {fmt_pct(mc, b['baseline_memcpy'])} | {status} |"
+            f"| {mc:,} | {b['max_memcpy']:,} | {fmt_pct(mc, b['baseline_memcpy'])} | {cl} | {status} |"
         )
 
     md = "\n".join(rows) + "\n"
     print(md)
     append_step_summary(md)
 
+    failures = budget_failures + invariant_failures
     if failures:
-        print("PERF GUARD FAILED (IR budget exceeded):", file=sys.stderr)
+        print("PERF GUARD FAILED:", file=sys.stderr)
         for msg in failures:
             print(f"  - {msg}", file=sys.stderr)
-        print("Update tersus/bootstrap/perf_budgets.json explicitly if this increase is intentional.", file=sys.stderr)
+        if budget_failures:
+            print("Update tersus/bootstrap/perf_budgets.json explicitly if this increase is intentional.", file=sys.stderr)
         return 1
     return 0
 
