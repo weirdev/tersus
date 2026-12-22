@@ -3,7 +3,7 @@ import data::ast::ast { AstArgs, AstBody, AstBuiltin, AstExpression, AstNode, As
 import data::codec::codec { catStrS, catSStr, IntKind, parseInt };
 import data::intrinsics::intrinsics { AstPrim };
 import elaborate::out { emitIn, emitExpressions, emitName, emitNames, emitProofs, emitVal, emitValidations };
-import elaborate::records { exprOf, listItems, nameText, nodeIn };
+import elaborate::records { decisionCases, decisionSteps, exprOf, listItems, nameText, nodeIn };
 import elaborate::state { St };
 
 // Pure, deterministic, fuel-bounded compile-time constant evaluator (`ASSOC_TYPES_CONSTS.md` §6).
@@ -313,6 +313,51 @@ fn ceEvalRel(cs: ConstEvalSt, rel: AstRel, a: &ConstVal, b: &ConstVal) -> ConstE
     };
     return ceFail(cs, String::fromStr("unsupported comparison in const expression"));
 };
+fn ceEvalDecisionPlan(st: &St, cs: ConstEvalSt, planId: Int, nArms: Int) -> (ConstEvalSt, Int) ~ {
+    steps = decisionSteps(&st.nodes, planId);
+    if size(&steps) = 0 { return (cs, 0); };
+    cur = 0;
+    while cur >= 0 && cur < size(&steps) && cs.ok && !cs.returned [{ }] ~ {
+        cs = ceStep(cs);
+        if !cs.ok || cs.returned { return (cs, 0 - 1); };
+        sid = get(&steps, cur);
+        snd = nodeIn(&st.nodes, sid);
+        if snd is AstNode::DecisionBind {
+            db = snd as AstNode::DecisionBind;
+            cs = ceEvalStmt(st, cs, db.stmt);
+            if !cs.ok || cs.returned { return (cs, 0 - 1); };
+            cur = db.next;
+        } else if snd is AstNode::DecisionSwitch {
+            ds = snd as AstNode::DecisionSwitch;
+            cases = decisionCases(&st.nodes, ds.cases);
+            matched = false;
+            nextCur = ds.fallback;
+            for ci in 0..size(&cases) {
+                if !matched && cs.ok {
+                    cnd = nodeIn(&st.nodes, get(&cases, ci));
+                    if cnd is AstNode::DecisionCase {
+                        dc = cnd as AstNode::DecisionCase;
+                        cs = ceEvalExpr(st, cs, dc.test);
+                        if !cs.ok { return (cs, 0 - 1); };
+                        if !(cs.val is ConstVal::CVBool) { return (ceFail(cs, String::fromStr("expected Bool condition in const match")), 0 - 1); };
+                        if (cs.val as ConstVal::CVBool).v {
+                            matched = true;
+                            nextCur = dc.target;
+                        };
+                    };
+                };
+            };
+            cur = nextCur;
+        } else {
+            return (ceFail(cs, String::fromStr("invalid decision step in const evaluation")), 0 - 1);
+        };
+    };
+    if !cs.ok || cs.returned { return (cs, 0 - 1); };
+    armIdx = 0 - cur - 1;
+    if armIdx < 0 || armIdx >= nArms { return (ceFail(cs, String::fromStr("invalid decision target in const evaluation")), 0 - 1); };
+    return (cs, armIdx);
+};
+
 fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
     cs = ceStep(cs);
     if !cs.ok || cs.returned { return cs; };
@@ -342,6 +387,21 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
     if s is AstStatement::Block {
         b = s as AstStatement::Block;
         for inner in listItems(&st.nodes, b.xs) {
+            cs = ceEvalStmt(st, cs, inner);
+            if !cs.ok || cs.returned { return cs; };
+        };
+        return cs;
+    };
+    if s is AstStatement::LetElsePlan {
+        le = s as AstStatement::LetElsePlan;
+        for inner in listItems(&st.nodes, le.setup) {
+            cs = ceEvalStmt(st, cs, inner);
+            if !cs.ok || cs.returned { return cs; };
+        };
+        (cs, armIdx) = ceEvalDecisionPlan(st, cs, le.plan, 2);
+        if !cs.ok || cs.returned { return cs; };
+        branch = if armIdx = 0 { le.binders } else { le.otherwise };
+        for inner in listItems(&st.nodes, branch) {
             cs = ceEvalStmt(st, cs, inner);
             if !cs.ok || cs.returned { return cs; };
         };

@@ -60,6 +60,13 @@ fn skipCompound(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
         ls = skipDecisionPlan(ls, src, mp.plan);
         return skipStatements(ls, src, listItems(src, mp.arms));
     };
+    if stmt is AstStatement::LetElsePlan {
+        le = stmt as AstStatement::LetElsePlan;
+        ls = skipStatements(ls, src, listItems(src, le.setup));
+        ls = skipDecisionPlan(ls, src, le.plan);
+        ls = skipStatements(ls, src, listItems(src, le.otherwise));
+        return skipStatements(ls, src, listItems(src, le.binders));
+    };
     if stmt is AstStatement::While {
         w = stmt as AstStatement::While;
         ls = skipExpr(ls, src, w.e);
@@ -459,6 +466,10 @@ fn lowerControl(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
         mp = stmt as AstStatement::MatchPlan;
         return lowerMatchPlan(ls, src, mp.setup, mp.plan, mp.arms, mp.wrapped);
     };
+    if stmt is AstStatement::LetElsePlan {
+        le = stmt as AstStatement::LetElsePlan;
+        return lowerLetElsePlan(ls, src, le.setup, le.plan, le.binders, le.otherwise);
+    };
     if stmt is AstStatement::While {
         w = stmt as AstStatement::While;
         return lowerWhile(ls, src, w.e, w.vs, w.t, listItems(src, w.xs));
@@ -646,6 +657,47 @@ fn lowerMatchPlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, arms: I
     if anyOpen { ls = openBlock(ls, joinB); };
     if wrapped { ls = leaveScope(ls); };
     return ls;
+};
+fn lowerLetElsePlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, binders: Int, otherwise: Int) -> LowSt ~ {
+    initMark = ls.bNextLocal;
+    setupList = listItems(src, setup);
+    ls = lowerStatements(ls, src, &setupList);
+    if !ls.ok { return ls; };
+    if !ls.bHasOpen {
+        ls = skipDecisionPlan(ls, src, plan);
+        ls = skipStatements(ls, src, listItems(src, otherwise));
+        return skipStatements(ls, src, listItems(src, binders));
+    };
+    steps = decisionSteps(src, plan);
+    let stepBlocks: List<Int> = List::withCapacity(size(&steps));
+    for i in 0..size(&steps) { ls = newBlock(ls); stepBlocks.push(ls.id); };
+    ls = newBlock(ls);
+    succB = ls.id;
+    ls = newBlock(ls);
+    elseB = ls.id;
+    armBlocks = [succB, elseB];
+    if size(&steps) > 0 && size(&stepBlocks) > 0 {
+        ls = terminate(ls, gotoTerm(get(&stepBlocks, 0)));
+    } else {
+        ls = terminate(ls, gotoTerm(succB));
+    };
+    ls = lowerDecisionSteps(ls, src, &steps, &stepBlocks, &armBlocks);
+    if !ls.ok { return ls; };
+    // Drop owned initializer & test-time temporaries [initMark, testEndMark) before entering else.
+    ls = openBlock(ls, elseB);
+    ls = emitScopeEnd(ls, initMark, 0 - 1);
+    ls = enterScope(ls);
+    otherList = listItems(src, otherwise);
+    ls = lowerStatements(ls, src, &otherList);
+    if !ls.ok { return ls; };
+    ls = leaveScope(ls);
+    if ls.bHasOpen {
+        return lfail(ls, String::fromStr("let ... else failure block fell through during lowering"));
+    };
+    // Open success continuation directly in the original surrounding scope (no nested Block / enterScope).
+    ls = openBlock(ls, succB);
+    bindList = listItems(src, binders);
+    return lowerStatements(ls, src, &bindList);
 };
 fn lowerWhile(ls: LowSt, src: &List<AstNode>, cond: Int, vs: Int, t: Int, body: List<Int>) -> LowSt ~ {
     ls = newBlock(ls);
@@ -1135,6 +1187,29 @@ fn scanStatements(src: &List<AstNode>, stmts: &List<Int>, tail: Int, bindings: H
                 };
             };
             for arm in listItems(src, mp.arms) { scan = scanStatements(src, [arm], 0 - 1, clone(bindings), scan); };
+        };
+        if stmt is AstStatement::LetElsePlan {
+            le = stmt as AstStatement::LetElsePlan;
+            scan = scanStatements(src, listItems(src, le.setup), 0 - 1, clone(bindings), scan);
+            for sid in decisionSteps(src, le.plan) {
+                snd = nodeIn(src, sid);
+                if snd is AstNode::DecisionBind { scan = scanStatements(src, [(snd as AstNode::DecisionBind).stmt], 0 - 1, clone(bindings), scan); }
+                else if snd is AstNode::DecisionSwitch {
+                    for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
+                        cnd = nodeIn(src, cid);
+                        if cnd is AstNode::DecisionCase { scan = scanExpression(src, (cnd as AstNode::DecisionCase).test, &bindings, scan); };
+                    };
+                };
+            };
+            scan = scanStatements(src, listItems(src, le.otherwise), 0 - 1, clone(bindings), scan);
+            for bsid in listItems(src, le.binders) {
+                bst = stmtAt(src, bsid);
+                if bst is AstStatement::Let {
+                    bl = bst as AstStatement::Let;
+                    scan = scanExpression(src, bl.e, &bindings, scan);
+                    bindings.remove(nameText(src, bl.n));
+                };
+            };
         };
         if stmt is AstStatement::While {
             w = stmt as AstStatement::While;

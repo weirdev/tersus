@@ -93,6 +93,17 @@ p_proj=$!
     for printer in print push; do
         run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
     done
+    for suffix in let letplan; do
+        for printer in print push; do
+            "$CODEC_BIN" "${printer}-${suffix}" > "$WORK_TMP/${printer}-${suffix}.stdout"
+            [[ $(tail -n1 "$WORK_TMP/${printer}-${suffix}.stdout") == 0 ]]
+            sed '$d' "$WORK_TMP/${printer}-${suffix}.stdout" > "$WORK_TMP/${printer}-${suffix}.ast"
+        done
+        cmp "$WORK_TMP/print-${suffix}.ast" "$WORK_TMP/push-${suffix}.ast"
+        for printer in print push; do
+            run_zero "$CODEC_BIN" "read-${suffix}" < "$WORK_TMP/${printer}-${suffix}.ast"
+        done
+    done
     run_zero "$compiler" --package-root data="$PWD/lib/data" --freestanding-checked run tests/integration/flat_coverage_identity.tersus
     # Two matches survive a reference-widening trial: check each once and reuse it on round two.
     if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/flat_coverage_rounds.tersus 2>"$WORK_TMP/coverage.profile" ||
@@ -121,6 +132,7 @@ p_rest=$!
     # The ordinary corpus shards do not enable heap checking.
     "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
     "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
+    "$compiler" --freestanding-checked test --filter let_else_owning_view tests/corpus/patterns.tests
 ) > "$WORK_TMP/pat.log" 2>&1 &
 p_pat=$!
 

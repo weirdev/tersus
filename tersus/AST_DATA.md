@@ -77,7 +77,7 @@ an execution `RuleContext`.
 
 ## Parsed patterns and checked decision plans (version 2)
 
-`Match SUBJECT ARMS` and `IfLet SUBJECT PATTERN YES NO` are statements.
+`Match SUBJECT ARMS`, `IfLet SUBJECT PATTERN YES NO`, `LetPattern PATTERN SUBJECT`, and `LetElse PATTERN SUBJECT OTHERWISE` are statements.
 `MatchExpr SUBJECT ARMS` and `IfLetExpr SUBJECT ARM NO` are expressions.
 Statement bodies refer to `Statements` lists; expression bodies refer to an
 expression. `IfLetExpr` uses a single `FlatExprArm` (with `FlatExprArmEnd` as its tail) for the success pattern and body. Match lists use `FlatStmtArm PATTERN BODY TAIL`/`FlatStmtArmEnd`
@@ -91,9 +91,9 @@ Pattern nodes (kind `55`, `parsed` stage only):
 - `PatCtor CTOR FIELDS HAS_REST LINE COL` matches a struct or variant constructor using a list of `PatField FIELD PATTERN TAIL LINE COL` records ending in `PatFieldEnd` (kind `60`).
 
 Checked decision plan nodes (`elaborated` stage only):
-- `MatchPlan SETUP PLAN ARMS WRAPPED` (statement) and `MatchPlanExpr SETUP PLAN ARMS` (expression) carry checked setup statements, a `DecisionStep` list (kind `61`: `DecisionStepEnd`, `DecisionBind STMT NEXT TAIL`, `DecisionSwitch CASES FALLBACK TAIL`), and checked arm bodies.
+- `MatchPlan SETUP PLAN ARMS WRAPPED` (statement), `MatchPlanExpr SETUP PLAN ARMS` (expression), and `LetElsePlan SETUP PLAN BINDERS OTHERWISE` (statement) carry checked setup statements, a `DecisionStep` list (kind `61`: `DecisionStepEnd`, `DecisionBind STMT NEXT TAIL`, `DecisionSwitch CASES FALLBACK TAIL`), and checked arm bodies (`LetElsePlan` keeps success `BINDERS` in the surrounding scope and drops owned initializer/test temporaries before `OTHERWISE`, which must structurally diverge with no CFG edge to the continuation).
 - `DecisionSwitch` holds a `DecisionCase` list (kind `62`: `DecisionCaseEnd`, `DecisionCase TEST TARGET TAIL`). Step targets are non-negative step indices (`>= 0`) or encoded arm indices (`-1 - armIndex < 0`), preserving the arena's strict single-parent tree invariant.
-- Coordinates are one-based. Flat matches continue to elaborate directly to checked `Let`, `Block`/`BlockExpr`, and `If`/`IfExpr` records; structural matches emit `MatchPlan`/`MatchPlanExpr` and lower to CFG blocks with linear `isvariant` switch chains.
+- Coordinates are one-based. Flat matches continue to elaborate directly to checked `Let`, `Block`/`BlockExpr`, and `If`/`IfExpr` records; irrefutable `LetPattern` splices checked `Let` statements directly into the enclosing scope; structural matches emit `MatchPlan`/`MatchPlanExpr` and `let ... else` emits `LetElsePlan`, lowering to CFG blocks with linear `isvariant` switch chains.
 
 From `tersus/`, after building the compiler and setting the verified
 `TERSUS_RUNTIME_SEED_FILE` (or staging `bootstrap/runtime.ll`), run
