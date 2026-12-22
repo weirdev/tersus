@@ -13,7 +13,7 @@ import compiler::elf { AuditResult, auditElfPath, auditElfSealedMemfd };
 import compiler::os {
     ExecOut, MaybeString, ReadBytes, dirName, ensureDir,
     execInteractive, execMemfd, execMemfdInDir, execSealedFd, execSealedFdCaptured,
-    isFile, joinPath, joinPathStr, monotonicMs,
+    getEnvStr, isFile, joinPath, joinPathStr, monotonicMs,
     readFileAll, renamePath,
     sha256String,
     unlinkPath,
@@ -63,6 +63,125 @@ fn runtimeImportSource() -> Str<'static> ~ {
     return "import std::sys::runtime;\n";
 };
 
+struct EmitUnitOpts {
+    pub symbolPrefix: String,
+    pub entrySymbol: String,
+    pub externalRtState: Bool,
+    pub omitDecls: Bool,
+    pub runtimeUnit: Bool,
+    pub trustedStd: Bool
+};
+impl Clone for EmitUnitOpts { };
+
+fn defaultEmitUnitOpts() -> EmitUnitOpts ~ {
+    return EmitUnitOpts {
+        symbolPrefix: String::new(),
+        entrySymbol: String::new(),
+        externalRtState: false,
+        omitDecls: false,
+        runtimeUnit: false,
+        trustedStd: false
+    };
+};
+
+struct BootstrapUnitSpec {
+    pub name: String,
+    pub logPrefix: String,
+    pub entryRelPath: String,
+    pub noPrelude: Bool,
+    pub pkgRootNames: List<String>,
+    pub pkgRootRelPaths: List<String>,
+    pub emitOpts: EmitUnitOpts
+};
+impl Clone for BootstrapUnitSpec { };
+
+fn bootstrapUnitSpecs() -> List<BootstrapUnitSpec> ~ {
+    return [
+        BootstrapUnitSpec {
+            name: String::fromStr("compiler"),
+            logPrefix: String::fromStr("C"),
+            entryRelPath: String::fromStr("compiler/compiler.tersus"),
+            noPrelude: false,
+            pkgRootNames: [String::fromStr("data"), String::fromStr("mir")],
+            pkgRootRelPaths: [String::fromStr("lib/data"), String::fromStr("lib/mir")],
+            emitOpts: EmitUnitOpts {
+                symbolPrefix: String::fromStr("c1_"),
+                entrySymbol: String::fromStr("__tersus_unit_compiler"),
+                externalRtState: false,
+                omitDecls: false,
+                runtimeUnit: false,
+                trustedStd: false
+            }
+        },
+        BootstrapUnitSpec {
+            name: String::fromStr("frontend"),
+            logPrefix: String::fromStr("F"),
+            entryRelPath: String::fromStr("lib/elaborate/elaborate.tersus"),
+            noPrelude: false,
+            pkgRootNames: [String::fromStr("data"), String::fromStr("parser")],
+            pkgRootRelPaths: [String::fromStr("lib/data"), String::fromStr("lib/parser")],
+            emitOpts: EmitUnitOpts {
+                symbolPrefix: String::fromStr("f1_"),
+                entrySymbol: String::fromStr("__tersus_unit_frontend"),
+                externalRtState: true,
+                omitDecls: true,
+                runtimeUnit: false,
+                trustedStd: false
+            }
+        },
+        BootstrapUnitSpec {
+            name: String::fromStr("emitter"),
+            logPrefix: String::fromStr("E"),
+            entryRelPath: String::fromStr("lib/mir/emit/emit.tersus"),
+            noPrelude: false,
+            pkgRootNames: [String::fromStr("data")],
+            pkgRootRelPaths: [String::fromStr("lib/data")],
+            emitOpts: EmitUnitOpts {
+                symbolPrefix: String::fromStr("e1_"),
+                entrySymbol: String::fromStr("__tersus_unit_emitter"),
+                externalRtState: true,
+                omitDecls: true,
+                runtimeUnit: false,
+                trustedStd: false
+            }
+        },
+        BootstrapUnitSpec {
+            name: String::fromStr("runtime"),
+            logPrefix: String::fromStr("R"),
+            entryRelPath: String::new(),
+            noPrelude: true,
+            pkgRootNames: [],
+            pkgRootRelPaths: [],
+            emitOpts: EmitUnitOpts {
+                symbolPrefix: String::new(),
+                entrySymbol: String::new(),
+                externalRtState: false,
+                omitDecls: false,
+                runtimeUnit: true,
+                trustedStd: false
+            }
+        }
+    ];
+};
+
+fn findBootstrapUnitSpec<'a>(name: Str<'a>) -> Option<BootstrapUnitSpec> ~ {
+    specs = bootstrapUnitSpecs();
+    for s in &specs {
+        if s.name.eqStr(name) { return Option::Some { value: clone(s) }; };
+    };
+    return Option::None;
+};
+
+fn isBootstrapUnitName<'a>(name: Str<'a>) -> Bool ~ {
+    return findBootstrapUnitSpec(name) is Option::Some;
+};
+
+fn bootstrapUnitEmitOpts<'a>(unit: Str<'a>) -> EmitUnitOpts ~ {
+    found = findBootstrapUnitSpec(unit);
+    if found is Option::Some { return (found as Option::Some).value.emitOpts; };
+    return defaultEmitUnitOpts();
+};
+
 fn makeTag() -> String ~ {
     pid = id();
     ms = monotonicMs();
@@ -94,31 +213,40 @@ fn tmpSuffixed(base: &String, tag: &String) -> String ~ {
     return out;
 };
 
+fn attrGroupDefault() -> Str<'static> [{ }] [{ }] {
+    return "attributes #0 = { nounwind }";
+};
+
+fn attrGroupFramePointerAll() -> Str<'static> [{ }] [{ }] {
+    return "attributes #0 = { nounwind \"frame-pointer\"=\"all\" }";
+};
+
 fn injectFramePointerAll(ir: &String) -> String ~ {
+    needle = attrGroupDefault();
+    nLen = needle.bytes.len;
     n = size(&ir.bytes);
-    cap = if n <= 9223372036854774783 { n + 1024 } else { n };
-    out = String { bytes: List::withCapacity(cap) };
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(ir.bytes); }] ~ {
-        lineStart = i;
-        while i < n && toInt(get(&ir.bytes, i)) != 10 [{ affirm i >= lineStart; affirm i <= n; affirm n = size(ir.bytes); }] ~ {
-            i = i + 1;
+    searchFrom = 0;
+    while searchFrom <= n [{ affirm searchFrom >= 0; affirm searchFrom <= n; affirm n = size(ir.bytes); }] ~ {
+        pos = ir.findStr(needle, searchFrom);
+        if pos < 0 || pos >= n || pos + nLen > n { return clone(ir); };
+        atStart = pos = 0 || toInt(get(&ir.bytes, pos - 1)) = 10;
+        endPos = pos + nLen;
+        atEnd = endPos = n || toInt(get(&ir.bytes, endPos)) = 10;
+        if atStart && atEnd {
+            rep = attrGroupFramePointerAll();
+            cap = if n <= 9223372036854775807 - rep.bytes.len { n + rep.bytes.len - nLen } else { n };
+            if cap < 0 { cap = 0; };
+            out = String { bytes: List::withCapacity(cap) };
+            head = ir.sub(0, pos);
+            tail = ir.sub(endPos, n);
+            d0 = out.pushStrView(head);
+            d1 = out.pushStrView(rep);
+            d2 = out.pushStrView(tail);
+            return out;
         };
-        lineEnd = i;
-        line = ir.sub(lineStart, lineEnd);
-        if line.startsWith("define ") && line.endsWith(" {") && lineEnd - lineStart >= 2 {
-            prefix = ir.sub(lineStart, lineEnd - 2);
-            d0 = out.pushStrView(prefix);
-            d1 = out.pushStrView(" \"frame-pointer\"=\"all\" {");
-        } else {
-            d0 = out.pushStrView(line);
-        };
-        if i < n {
-            d2 = out.pushByte(toByte(10));
-            i = i + 1;
-        };
+        searchFrom = pos + 1;
     };
-    return out;
+    return clone(ir);
 };
 
 fn compileIrToObject(clangPath: String, ir: String, objPath: String, optLevel: String, tmpDir: String) -> StatusOut ~ {
@@ -402,6 +530,22 @@ fn compileChunksParallel(
     return statusOk(String::new());
 };
 
+fn thinLtoJobs() -> Int ~ {
+    ev = getEnvStr("TERSUS_THINLTO_JOBS");
+    if ev.ok && size(&ev.value.bytes) > 0 {
+        n = size(&ev.value.bytes);
+        val = 0;
+        valid = true;
+        for i in 0..n {
+            c = toInt(get(&ev.value.bytes, i));
+            if c < 48 || c > 57 { valid = false; }
+            else if val <= 1000000 { val = val * 10 + (c - 48); };
+        };
+        if valid && val >= 1 && val <= 64 { return val; };
+    };
+    return 8;
+};
+
 fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, outPath: String, hosted: Bool, useThinLto: Bool, tmpDir: String) -> StatusOut ~ {
     parent = dirName(&outPath);
     if !ensureDir(&parent) || !ensureDir(&tmpDir) { return statusErr(String::fromStr("could not create output dir")); };
@@ -411,7 +555,9 @@ fn linkFreestandingObjectsWithLto(clangPath: String, objs: List<String>, outPath
     if useThinLto {
         args.push(String::fromStr("-fuse-ld=lld"));
         args.push(String::fromStr("-flto=thin"));
-        args.push(String::fromStr("-Wl,--thinlto-jobs=8"));
+        ltoArg = String::fromStr("-Wl,--thinlto-jobs=");
+        dJ = Format::writeTo(thinLtoJobs(), &mut ltoArg);
+        args.push(ltoArg);
     };
     if !hosted {
         args.push(String::fromStr("-nostdlib"));
