@@ -2,26 +2,26 @@ import std::alloc { Arena };
 import std::core::types { Option };
 import data::arena::arena { remapNode, reorderArena, reorderArenaMapped };
 import data::ast::ast { AstElaborated, AstEntry, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProgram, AstStatement, AstTermination, printAst };
-import data::codec::codec { catStrS, catSStr, Lifetime, Parsed, Token, Type, catStrings, done, intAt, pushIntDigits, pushQuotedBytes, tokenize };
-import data::reader::reader { parseAstLines, readAstRecords, readRecord, readRecords };
+import data::codec::codec { catSStr, Lifetime, Parsed, Type, catStrings, intAt, pushIntDigits, pushQuotedBytes, tokenize };
+import data::reader::reader { readAstRecords, readRecord };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
-import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, preRegisterAsyncFnWith };
+import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFnWith };
 import elaborate::traits { asyncSpecPredSpec };
 import elaborate::builtintable { defaultBuiltinTable };
 import elaborate::builtins { loadBuiltins };
 import elaborate::check { checkStatements, fnSigOf, fnSigOfSystemRegion, functionValue, readAstAttrs, refResultFrom, stmtOf };
 import elaborate::checklocals { localScopes };
 import elaborate::exports { checkOwnFinite, computeImplicitRegions, extractInterface, predeclareOwn };
-import elaborate::libraries { Blocks, entryOf, localName, readBlockWith, readBuiltinsWith };
+import elaborate::libraries { Blocks, entryOf, readBlockWith, readBuiltinsWith };
 import elaborate::resolve { Line, Pkg, countAt, moduleKey, noPackage, readLine, wordIs };
 import elaborate::rewrite { Prepared, declaredTypeNames, prepareModule, storageBound };
-import elaborate::out { emit, emitStatements, emitTypes, hexText, pushTypeTokenText, quotedName, typeTokenText };
+import elaborate::out { emitStatements, emitTypes, hexText, pushTypeTokenText, quotedName };
 import elaborate::records { codecTypeAt, codecTypesAt, fieldCodecTypes, fieldNames, fieldPubs, fromCodec, fromCodecs, functionTypeFrom, listItems, nameText, namesText, nativeFn, nodeIn, sigData, signatureOf, superTraitRefs };
 import elaborate::refs { putRefResult, refResultIndex, traitResultFrom };
 import data::meta::meta { Span };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, defKindFromTag, defKindIsFn, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind, defFlagsLangItem, wireRoles };
+import data::defs::defs { DefEntry, DefKind, defKindFromTag, defKindIsFn, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind, defFlagsLangItem, wireRoles };
 import elaborate::consteval { ConstVal, evalConstExpr };
-import elaborate::state { StrPair, TyKind, Way, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, collectLifetimesInTy, drainPendingOutlives, emptyDefState, enumGeneric, genericHasTrailingRegion, indexIn, intText, kindOf, loadImpliedParamOutlives, noBoundedParts, noConstInfo, noGeneric, noPackTuples, notModelled, oneScope, protocolName, rParam, structGeneric, structGenericWith };
+import elaborate::state { StrPair, TyKind, Way, BoundInfo, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, collectLifetimesInTy, drainPendingOutlives, emptyDefState, enumGeneric, genericHasTrailingRegion, indexIn, intText, kindOf, loadImpliedParamOutlives, noBoundedParts, noGeneric, noPackTuples, notModelled, oneScope, protocolIs, protocolName, protocolStr, rParam, structGenericWith };
 import data::codec::codec { isRegionParamName, regionParamBase };
 import data::reader::reader { before };
 import elaborate::wire { wireComplete, wireOwnLangBindings, wireEntries, wireLoad, wireOwnerBindings, wireValidateBindings, wireWrapInterface };
@@ -82,6 +82,22 @@ fn appendInterface(st: St, iface: &AstProgram) -> St ~ {
     for i in 0..size(iface.nodes) { shift.push(base + i); };
     for node in &iface.nodes { st.nodes.push(remapNode(clone(node), &shift)); };
     st.n = base; return st;
+};
+fn mapPushUniqueStrAt(m: &mut HashMap<String, List<String>>, idx: Int, val: String) -> Int writes(m) ~ {
+    if idx >= 0 && idx < (*m).size() && indexIn((*m).valueRefAt(idx), &val) < 0 {
+        r = (*m).valueMutAt(idx);
+        (*r).push(val);
+    };
+    return 0;
+};
+fn mapSetGenericBoundsAt(m: &mut HashMap<String, Generic>, idx: Int, gb: List<BoundInfo>, ge: List<ProjEq>, whAbs: Int) -> Int writes(m) ~ {
+    if idx >= 0 && idx < (*m).size() {
+        r = (*m).valueMutAt(idx);
+        (*r).bounds = gb;
+        (*r).projEqs = ge;
+        (*r).whereNode = whAbs;
+    };
+    return 0;
 };
 fn seedInterfaceGenerics(st: St, iface: &AstProgram) -> St ~ {
     root = nodeIn(&iface.nodes, iface.root);
@@ -328,16 +344,28 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
         if entry is AstEntry::AssocEntry {
             ae = entry as AstEntry::AssocEntry;
             key = catStrings(catSStr(nameText(nodes, ae.a), " "), nameText(nodes, ae.b));
-            origins = HashMap::lookup(&st.assoc, &key, []);
-            for o in listItems(nodes, ae.origins) {
-                onode = nodeIn(nodes, o);
-                origin = String::new();
-                if onode is AstNode::OptName && (onode as AstNode::OptName).value is AstOptName::SomeName {
-                    origin = nameText(nodes, ((onode as AstNode::OptName).value as AstOptName::SomeName).n);
+            aIdx = st.assoc.lookupIndex(&key);
+            if aIdx >= 0 {
+                for o in listItems(nodes, ae.origins) {
+                    onode = nodeIn(nodes, o);
+                    origin = String::new();
+                    if onode is AstNode::OptName && (onode as AstNode::OptName).value is AstOptName::SomeName {
+                        origin = nameText(nodes, ((onode as AstNode::OptName).value as AstOptName::SomeName).n);
+                    };
+                    dAssocE = mapPushUniqueStrAt(&mut st.assoc, aIdx, origin);
                 };
-                if indexIn(&origins, &origin) < 0 { origins.push(origin); };
+            } else {
+                origins = [];
+                for o in listItems(nodes, ae.origins) {
+                    onode = nodeIn(nodes, o);
+                    origin = String::new();
+                    if onode is AstNode::OptName && (onode as AstNode::OptName).value is AstOptName::SomeName {
+                        origin = nameText(nodes, ((onode as AstNode::OptName).value as AstOptName::SomeName).n);
+                    };
+                    if indexIn(&origins, &origin) < 0 { origins.push(origin); };
+                };
+                st.assoc.insert(key, origins);
             };
-            st.assoc.insert(key, origins);
         };
     };
     for e in listItems(nodes, v.implArgs) {
@@ -358,20 +386,24 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 argTypes = clone(st.te.types);
                 st.currentRegion = outerIaReg;
                 baseTrName = baseNameOf(&key.0);
-                if key.1.eqStr("$blanket") || st.implSpecs.lookupIndex(StrPair { a: baseTrName.asStr(), b: "$blanket" }) >= 0 {
-                    st = checkImplOverlap(st, &baseTrName, &key.0, &key.1, selfTy, &argTypes);
+                if key.1.eqStr("$blanket") || st.implSpecs.lookupIndex(StrPair { a: baseTrName.sub(0, baseTrName.bytes.len), b: "$blanket" }) >= 0 {
+                    baseTrOwned = baseTrName.toString();
+                    st = checkImplOverlap(st, &baseTrOwned, &key.0, &key.1, selfTy, &argTypes);
                     if st.status != 0 { return st; };
                 };
                 st.implArgs.insert(clone(key), ImplArgs { ty: selfTy, args: argTypes, tyNode: base + ia.ty, argsNode: base + ia.args });
-                spIdx = st.implSpecs.lookupIndex(StrPair { a: baseTrName.asStr(), b: key.1.asStr() });
+                spIdx = st.implSpecs.lookupIndex(StrPair { a: baseTrName.sub(0, baseTrName.bytes.len), b: key.1.asStr() });
                 if spIdx >= 0 {
+                    // Tuple-keyed HashMap::valueMutAt is not yet modeled by lib/mir/encode; clone-and-insert here.
                     if indexIn(st.implSpecs.valueRefAt(spIdx), &key.0) < 0 {
-                        specs = clone(*st.implSpecs.valueRefAt(spIdx));
-                        specs.push(key.0);
-                        st.implSpecs.insert((baseTrName, clone(key.1)), specs);
+                        curSp = clone(*st.implSpecs.valueRefAt(spIdx));
+                        baseTrIns1 = baseTrName.toString();
+                        curSp.push(key.0);
+                        st.implSpecs.insert((baseTrIns1, clone(key.1)), curSp);
                     };
                 } else {
-                    st.implSpecs.insert((baseTrName, clone(key.1)), [key.0]);
+                    baseTrIns = baseTrName.toString();
+                    st.implSpecs.insert((baseTrIns, clone(key.1)), [key.0]);
                 };
             };
         };
@@ -420,15 +452,17 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
             k = (nameText(nodes, pe.a), nameText(nodes, pe.b));
             st.impls.insert(clone(k));
             baseTrK = baseNameOf(&k.0);
-            spIdxK = st.implSpecs.lookupIndex(StrPair { a: baseTrK.asStr(), b: k.1.asStr() });
+            spIdxK = st.implSpecs.lookupIndex(StrPair { a: baseTrK.sub(0, baseTrK.bytes.len), b: k.1.asStr() });
             if spIdxK >= 0 {
                 if indexIn(st.implSpecs.valueRefAt(spIdxK), &k.0) < 0 {
-                    specs = clone(*st.implSpecs.valueRefAt(spIdxK));
-                    specs.push(k.0);
-                    st.implSpecs.insert((baseTrK, clone(k.1)), specs);
+                    curSpK = clone(*st.implSpecs.valueRefAt(spIdxK));
+                    baseTrKIns1 = baseTrK.toString();
+                    curSpK.push(k.0);
+                    st.implSpecs.insert((baseTrKIns1, clone(k.1)), curSpK);
                 };
             } else {
-                st.implSpecs.insert((baseTrK, clone(k.1)), [k.0]);
+                baseTrKIns = baseTrK.toString();
+                st.implSpecs.insert((baseTrKIns, clone(k.1)), [k.0]);
             };
         };
     };
@@ -633,9 +667,11 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 };
                 st = selfOf(st, &owner, selfPatId);
                 selfPatId = st.ty;
-                cur = HashMap::lookup(&st.implAssocTypes, (clone(tSpec), clone(owner)), []);
+                iatIdx = st.implAssocTypes.lookupIndex(StrPair { a: tSpec.asStr(), b: owner.asStr() });
                 seenA = false;
-                for prev in &cur { if prev.name = aname { seenA = true; }; };
+                if iatIdx >= 0 {
+                    for prev in st.implAssocTypes.valueRefAt(iatIdx) { if prev.name = aname { seenA = true; }; };
+                };
                 if !seenA {
                     loadedGParams = clone(parsedGParams);
                     if size(&loadedGParams) = 0 {
@@ -649,8 +685,14 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                             };
                         };
                     };
-                    cur.push(ImplAssocType { name: aname, gatParams: loadedGParams, selfPatTy: selfPatId, rhsTy: rhsId, rhsNode: base + iae.ty });
-                    st.implAssocTypes.insert((tSpec, owner), cur);
+                    newIat = ImplAssocType { name: aname, gatParams: loadedGParams, selfPatTy: selfPatId, rhsTy: rhsId, rhsNode: base + iae.ty };
+                    if iatIdx >= 0 {
+                        curIat = clone(*st.implAssocTypes.valueRefAt(iatIdx));
+                        curIat.push(newIat);
+                        st.implAssocTypes.insert((tSpec, owner), curIat);
+                    } else {
+                        st.implAssocTypes.insert((tSpec, owner), [newIat]);
+                    };
                     st.hasProjections = true;
                 };
             };
@@ -668,8 +710,10 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     if st.status != 0 { return st; };
                     gb = clone(st.boundsOut);
                     ge = clone(st.projEqsOut);
-                    curG = HashMap::lookup(&st.generics, &gname, noGeneric());
-                    st.generics.insert(gname, Generic { bounds: gb, projEqs: ge, whereNode: whAbs, ..curG });
+                    gIdxB = st.generics.lookupIndex(&gname);
+                    if gIdxB >= 0 {
+                        dGb = mapSetGenericBoundsAt(&mut st.generics, gIdxB, gb, ge, whAbs);
+                    };
                 };
             };
         };
@@ -705,12 +749,20 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     };
                     st = selfOf(st, &cOwner, selfPatId);
                     selfPatId = st.ty;
-                    cur = HashMap::lookup(&st.implAssocConsts, (clone(cTrait), clone(cOwner)), []);
+                    iacIdx = st.implAssocConsts.lookupIndex(StrPair { a: cTrait.asStr(), b: cOwner.asStr() });
                     seenC = false;
-                    for prev in &cur { if prev.name = cName { seenC = true; }; };
+                    if iacIdx >= 0 {
+                        for prev in st.implAssocConsts.valueRefAt(iacIdx) { if prev.name = cName { seenC = true; }; };
+                    };
                     if !seenC {
-                        cur.push(ImplAssocConst { name: cName, selfPatTy: selfPatId, ty: cTyId, valNode: valAbs, hasInt: hasI, intVal: iv, symSize: 0 - 1 });
-                        st.implAssocConsts.insert((cTrait, cOwner), cur);
+                        newIac = ImplAssocConst { name: cName, selfPatTy: selfPatId, ty: cTyId, valNode: valAbs, hasInt: hasI, intVal: iv, symSize: 0 - 1 };
+                        if iacIdx >= 0 {
+                            curIac = clone(*st.implAssocConsts.valueRefAt(iacIdx));
+                            curIac.push(newIac);
+                            st.implAssocConsts.insert((cTrait, cOwner), curIac);
+                        } else {
+                            st.implAssocConsts.insert((cTrait, cOwner), [newIac]);
+                        };
                     };
                 };
             };
@@ -1151,8 +1203,7 @@ fn unitMetaOf(st: &St) -> UnitMeta ~ {
     };
 };
 fn collectExplicitExactEq(st: St, stmts: &List<Int>) -> St ~ {
-    exactProto = protocolName(&st, "ExactEq");
-    if size(&exactProto.bytes) = 0 { return st; };
+    if protocolStr(&st, "ExactEq").isEmpty() { return st; };
     for s0 in stmts {
         cur = s0;
         unwrapping = true;
@@ -1168,7 +1219,7 @@ fn collectExplicitExactEq(st: St, stmts: &List<Int>) -> St ~ {
             tn = nodeIn(&st.nodes, im.traitName);
             if tn is AstNode::OptName && (tn as AstNode::OptName).value is AstOptName::SomeName {
                 tname = nameText(&st.nodes, ((tn as AstNode::OptName).value as AstOptName::SomeName).n);
-                if tname = exactProto {
+                if protocolIs(&st, "ExactEq", &tname) {
                     st.explicitExactEqTypes.insert(nameText(&st.nodes, im.n));
                 };
             };
@@ -1349,9 +1400,9 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
                 };
                 stmtIdsE = listItems(&st.nodes, statementsNode);
                 for si in 0..size(&stmtIdsE) { elaborated.push(get(&stmtIdsE, si)); };
-                listProv = protocolName(&st, "List");
-                boxProv = protocolName(&st, "Box");
-                storageProvider = (size(listProv.bytes) > 0 && HashSet::contains(&st.ownTypes, &listProv)) || (size(boxProv.bytes) > 0 && HashSet::contains(&st.ownTypes, &boxProv));
+                listProv = protocolStr(&st, "List");
+                boxProv = protocolStr(&st, "Box");
+                storageProvider = (!listProv.isEmpty() && st.ownTypes.contains(&listProv)) || (!boxProv.isEmpty() && st.ownTypes.contains(&boxProv));
                 st = extractInterface(st, storageProvider, clone(unit.pkgName), clone(unit.modu), unit.hasModule, &stmts, &elaborated);
                 if st.status = 0 { st = wireWrapInterface(st, st.nid); };
                 if st.status = 0 { iface = reorderArena(&st.nodes, st.nid, String::fromStr("interface")); };
