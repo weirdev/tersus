@@ -1,6 +1,6 @@
 Well typed implementation of ideas I wrote in black FB notebook.
 
-See [LANGUAGE.md](LANGUAGE.md) for the current syntax and language constructs.
+See [LANGUAGE.md](LANGUAGE.md) for the current syntax and language constructs. For a generic loop that proves termination without knowing the input length, see [finite iterators](LANGUAGE.md#finite-iterators).
 
 Tersus is self-hosted in Tersus (`compiler/`, `lib/`). There is no Haskell
 compiler, no MIR interpreter (`MirEval`), and no C runtime dependency for
