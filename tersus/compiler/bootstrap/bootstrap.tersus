@@ -470,6 +470,10 @@ fn lptLineOrder(counts: &List<Int>) -> List<Int> ~ {
     return order;
 };
 
+struct IrSpan { pub start: Int, pub end: Int };
+impl Clone for IrSpan { };
+impl Copy for IrSpan { };
+
 // Partition mir/emit's structured chunked IR (`; @tersus-hdr-begin`..`; @tersus-hdr-end` and
 // `; @tersus-fn declare ...`..`; @tersus-fn-end`) into `nChunks` balanced translation units
 // with zero raw LLVM IR line rewriting.
@@ -477,45 +481,62 @@ fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
     iv = ir.asStr();
     n = iv.bytes.len;
     ls = Lines::new();
-    hdrStr = String::new();
-    let fnDecls: List<String> = [];
-    let fnBodies: List<String> = [];
+    let hdrSpans: List<IrSpan> = [];
+    let fnDecls: List<IrSpan> = [];
+    let fnBodies: List<IrSpan> = [];
     let fnLineCounts: List<Int> = [];
-    curBody = String::new();
     inHdr = false;
+    hdrStart = 0;
     inFn = false;
+    curBodyStart = 0;
     curLines = 0;
 
-    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = iv.bytes.len; }] ~ {
+    while ls.pos < n [{
+        affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = iv.bytes.len;
+        affirm hdrStart >= 0; affirm hdrStart <= ls.pos;
+        affirm curBodyStart >= 0; affirm curBodyStart <= ls.pos;
+    }] ~ {
+        lineStart = ls.pos;
         line = ls.nextLine(&iv);
         if line.same("; @tersus-hdr-begin") {
-            inHdr = true;
+            if !inHdr {
+                inHdr = true;
+                hdrStart = ls.pos;
+            };
         } else if line.same("; @tersus-hdr-end") {
-            inHdr = false;
+            if inHdr {
+                hdrSpans.push(IrSpan { start: hdrStart, end: lineStart });
+                inHdr = false;
+            };
         } else if inHdr {
-            dH0 = hdrStr.pushStrView(&line);
-            dH1 = hdrStr.pushByte(toByte(10));
         } else if line.same("; @tersus-fn-end") {
             if inFn {
-                fnBodies.push(curBody);
+                fnBodies.push(IrSpan { start: curBodyStart, end: lineStart });
                 fnLineCounts.push(curLines);
-                curBody = String::new();
                 curLines = 0;
                 inFn = false;
             };
         } else {
             fnOpt = line.stripPrefix("; @tersus-fn ");
             if fnOpt is Option::Some {
-                fnDecls.push((fnOpt as Option::Some).value.toString());
-                curBody = String::new();
+                dv = (fnOpt as Option::Some).value;
+                dStart = lineStart + 13;
+                dEnd = dStart + dv.bytes.len;
+                if dStart >= 0 && dEnd >= dStart && dEnd <= n {
+                    fnDecls.push(IrSpan { start: dStart, end: dEnd });
+                } else {
+                    fnDecls.push(IrSpan { start: 0, end: 0 });
+                };
+                curBodyStart = ls.pos;
                 curLines = 0;
                 inFn = true;
             } else if inFn {
-                dB0 = curBody.pushStrView(&line);
-                dB1 = curBody.pushByte(toByte(10));
                 curLines = curLines + 1;
             };
         };
+    };
+    if inHdr && hdrStart <= n {
+        hdrSpans.push(IrSpan { start: hdrStart, end: n });
     };
 
     nFns = size(&fnBodies);
@@ -546,33 +567,54 @@ fn splitIrIntoChunks(ir: &String, nChunks: Int) -> List<String> ~ {
         chunkLines.set(best, bestL + lc);
     };
 
+    hdrBytes = 0;
+    for hi0 in 0..size(&hdrSpans) {
+        hsp0 = get(&hdrSpans, hi0);
+        if hsp0.end > hsp0.start { hdrBytes = hdrBytes + (hsp0.end - hsp0.start); };
+    };
     let out: List<String> = List::withCapacity(nChunks);
     for c in 0..nChunks {
-        estBytes = size(&hdrStr.bytes) + 2;
+        estBytes = hdrBytes + 2;
         for i in 0..nFns {
             if i < size(&fnChunk) {
                 if get(&fnChunk, i) = c {
-                    estBytes = estBytes + size(&get(fnBodies, i).bytes) + 1;
+                    bsp0 = get(&fnBodies, i);
+                    if bsp0.end >= bsp0.start { estBytes = estBytes + (bsp0.end - bsp0.start) + 1; };
                 } else if i < size(&fnDecls) {
-                    estBytes = estBytes + size(&get(fnDecls, i).bytes) + 1;
+                    dsp0 = get(&fnDecls, i);
+                    if dsp0.end >= dsp0.start { estBytes = estBytes + (dsp0.end - dsp0.start) + 1; };
                 };
             };
         };
         if estBytes < 0 { estBytes = 0; };
         buf = String { bytes: List::withCapacity(estBytes) };
-        d0 = buf.pushStr(&hdrStr);
+        for hi in 0..size(&hdrSpans) {
+            hsp = get(&hdrSpans, hi);
+            if hsp.start >= 0 && hsp.start <= hsp.end && hsp.end <= n {
+                hv = iv.sub(hsp.start, hsp.end);
+                dH = buf.pushStrView(&hv);
+            };
+        };
         d1 = buf.pushByte(toByte(10));
         for i in 0..nFns {
             if i < size(&fnChunk) && i < size(&fnDecls) && get(&fnChunk, i) != c {
-                d2 = buf.pushStr(get(&fnDecls, i));
-                d3 = buf.pushByte(toByte(10));
+                dsp = get(&fnDecls, i);
+                if dsp.start >= 0 && dsp.start <= dsp.end && dsp.end <= n {
+                    dv2 = iv.sub(dsp.start, dsp.end);
+                    d2 = buf.pushStrView(&dv2);
+                    d3 = buf.pushByte(toByte(10));
+                };
             };
         };
         d4 = buf.pushByte(toByte(10));
         for i in 0..nFns {
             if i < size(&fnChunk) && get(&fnChunk, i) = c {
-                d5 = buf.pushStr(get(&fnBodies, i));
-                d6 = buf.pushByte(toByte(10));
+                bsp = get(&fnBodies, i);
+                if bsp.start >= 0 && bsp.start <= bsp.end && bsp.end <= n {
+                    bv = iv.sub(bsp.start, bsp.end);
+                    d5 = buf.pushStrView(&bv);
+                    d6 = buf.pushByte(toByte(10));
+                };
             };
         };
         out.push(buf);

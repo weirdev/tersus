@@ -327,7 +327,24 @@ fn prepareProofView(p: FullProgram) -> PrepResult ~ {
 struct EncodedFrame { pub name: String, pub payload: String };
 impl Clone for EncodedFrame { };
 
-struct EncodedBatch { pub ok: Bool, pub error: String, pub frames: List<EncodedFrame> };
+struct EncodedFrameView<'a> { pub name: Str<'a>, pub payload: Str<'a> };
+
+struct EncodedFrameSpan { pub nameStart: Int, pub nameEnd: Int, pub payStart: Int, pub payEnd: Int };
+impl Clone for EncodedFrameSpan { };
+impl Copy for EncodedFrameSpan { };
+
+impl EncodedFrameSpan {
+    fn view<'a>(self: &Self, encoded: &Str<'a>) -> EncodedFrameView<'a> from encoded ~ {
+        n = encoded.bytes.len;
+        ns = if self.nameStart >= 0 && self.nameStart <= n { self.nameStart } else { 0 };
+        ne = if self.nameEnd >= ns && self.nameEnd <= n { self.nameEnd } else { ns };
+        ps = if self.payStart >= 0 && self.payStart <= n { self.payStart } else { 0 };
+        pe = if self.payEnd >= ps && self.payEnd <= n { self.payEnd } else { ps };
+        return EncodedFrameView { name: encoded.sub(ns, ne), payload: encoded.sub(ps, pe) };
+    };
+};
+
+struct EncodedBatch { pub ok: Bool, pub error: String, pub spans: List<EncodedFrameSpan> };
 impl Clone for EncodedBatch { };
 
 struct Verdict { pub ok: Bool, pub outcome: ValidationOutcome, pub index: Int, pub error: String };
@@ -335,14 +352,6 @@ impl Clone for Verdict { };
 
 struct DecPos { pub ok: Bool, pub value: Int, pub next: Int };
 impl Clone for DecPos { };
-fn startsBytes<'a>(bs: &List<Byte>, pos: Int, lit: &Str<'a>) -> Bool ~ {
-    n = lit.bytes.len;
-    if pos < 0 || pos + n > size(bs) { return false; };
-    for i in 0..n [{ affirm pos >= 0; affirm pos + n <= size(bs); }] {
-        if get(bs, pos + i) != lit.get(i) { return false; };
-    };
-    return true;
-};
 fn parseDecAt(bs: &List<Byte>, pos: Int) -> DecPos ~ {
     n = size(bs);
     if pos < 0 || pos >= n { return DecPos { ok: false, value: 0, next: pos }; };
@@ -375,12 +384,42 @@ fn parseSignedAt(bs: &List<Byte>, pos: Int) -> DecPos ~ {
     };
     return parseDecAt(bs, pos);
 };
-fn skipQuotedAt(bs: &List<Byte>, start: Int) -> Int ~ {
-    n = size(bs);
+fn startsStr<'a, 'b>(s: &Str<'a>, pos: Int, lit: &Str<'b>) -> Bool ~ {
+    n = lit.bytes.len;
+    if pos < 0 || pos + n > s.bytes.len { return false; };
+    for i in 0..n [{ affirm pos >= 0; affirm pos + n <= s.bytes.len; }] {
+        if s.get(pos + i) != lit.get(i) { return false; };
+    };
+    return true;
+};
+fn parseDecStrAt<'a>(s: &Str<'a>, pos: Int) -> DecPos ~ {
+    n = s.bytes.len;
+    if pos < 0 || pos >= n { return DecPos { ok: false, value: 0, next: pos }; };
+    first = toInt(s.get(pos));
+    if first < 48 || first > 57 { return DecPos { ok: false, value: 0, next: pos }; };
+    val = 0;
+    i = pos;
+    digits = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = s.bytes.len; }] shrinks n - i {
+        c = toInt(s.get(i));
+        if c >= 48 && c <= 57 {
+            if digits > 12 { return DecPos { ok: false, value: 0, next: i }; };
+            if digits = 1 && val = 0 { return DecPos { ok: false, value: 0, next: i }; };
+            val = val * 10 + (c - 48);
+            digits = digits + 1;
+            i = i + 1;
+        } else {
+            return DecPos { ok: true, value: val, next: i };
+        };
+    };
+    return DecPos { ok: true, value: val, next: i };
+};
+fn skipQuotedStrAt<'a>(s: &Str<'a>, start: Int) -> Int ~ {
+    n = s.bytes.len;
     if start < 0 || start >= n { return 0 - 1; };
     i = start;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        c = toInt(get(bs, i));
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = s.bytes.len; }] shrinks n - i {
+        c = toInt(s.get(i));
         if c = 34 { return i + 1; };
         if c = 10 { return 0 - 1; };
         if c = 92 {
@@ -392,63 +431,92 @@ fn skipQuotedAt(bs: &List<Byte>, start: Int) -> Int ~ {
     };
     return 0 - 1;
 };
-fn firstLineView(s: &String) -> Str from s ~ {
+fn firstLineStr<'a>(s: &Str<'a>) -> Str<'a> from s ~ {
     i = s.find(toByte(10), 0);
     return s.sub(0, i);
 };
-fn parseEncodedFrames(encoded: &String) -> EncodedBatch ~ {
-    bs = &encoded.bytes;
-    n = size(bs);
-    if startsBytes(bs, 0, "ERR ") {
-        line0 = firstLineView(encoded);
+fn parseEncodedFrames<'a>(encoded: &Str<'a>) -> EncodedBatch ~ {
+    n = encoded.bytes.len;
+    if startsStr(encoded, 0, "ERR ") {
+        line0 = firstLineStr(encoded);
         tok = tokenizeMirStr(&line0);
         if tok.out is Option::Some {
             tv = (tok.out as Option::Some).value;
             if size(&tv) >= 2 && quotedAt(&tv, 1) {
                 why = textStrAt(&tv, 1);
-                return EncodedBatch { ok: false, error: "Validation failed: the program uses a feature the Tersus validator does not model yet: ".concat(&why), frames: [] };
+                return EncodedBatch { ok: false, error: "Validation failed: the program uses a feature the Tersus validator does not model yet: ".concat(&why), spans: [] };
             };
         };
-        return EncodedBatch { ok: false, error: "Validation failed: ".concat(&line0), frames: [] };
+        return EncodedBatch { ok: false, error: "Validation failed: ".concat(&line0), spans: [] };
     };
-    if n < 4 || !startsBytes(bs, 0, "OK ") {
-        return EncodedBatch { ok: false, error: "validation encoder did not return OK: ".concatString(encoded), frames: [] };
+    if n < 4 || !startsStr(encoded, 0, "OK ") {
+        return EncodedBatch { ok: false, error: "validation encoder did not return OK: ".concat(encoded), spans: [] };
     };
-    cnt = parseDecAt(bs, 3);
-    if !cnt.ok || cnt.value <= 0 || cnt.next < 0 || cnt.next >= n || toInt(get(bs, cnt.next)) != 10 {
-        return EncodedBatch { ok: false, error: String::fromStr("malformed validation encoder OK header"), frames: [] };
+    cnt = parseDecStrAt(encoded, 3);
+    if !cnt.ok || cnt.value <= 0 || cnt.next < 0 || cnt.next >= n || toInt(encoded.get(cnt.next)) != 10 {
+        return EncodedBatch { ok: false, error: String::fromStr("malformed validation encoder OK header"), spans: [] };
     };
     pos = cnt.next + 1;
     capF = if cnt.value <= n { cnt.value } else { 0 };
-    let frames: List<EncodedFrame> = List::withCapacity(capF);
+    let spans: List<EncodedFrameSpan> = List::withCapacity(capF);
     for k in 0..cnt.value {
-        if pos < 0 || !startsBytes(bs, pos, "ENTRY \"") {
-            return EncodedBatch { ok: false, error: String::fromStr("missing or malformed ENTRY frame"), frames: [] };
+        if pos < 0 || !startsStr(encoded, pos, "ENTRY \"") {
+            return EncodedBatch { ok: false, error: String::fromStr("missing or malformed ENTRY frame"), spans: [] };
         };
-        afterQ = skipQuotedAt(bs, pos + 7);
-        if afterQ < pos + 8 || afterQ >= n || toInt(get(bs, afterQ)) != 32 {
-            return EncodedBatch { ok: false, error: String::fromStr("malformed ENTRY name"), frames: [] };
+        afterQ = skipQuotedStrAt(encoded, pos + 7);
+        if afterQ < pos + 8 || afterQ >= n || toInt(encoded.get(afterQ)) != 32 {
+            return EncodedBatch { ok: false, error: String::fromStr("malformed ENTRY name"), spans: [] };
         };
-        nameStr = encoded.slice(pos + 7, afterQ - 1);
-        blen = parseDecAt(bs, afterQ + 1);
-        if !blen.ok || blen.next < 0 || blen.next >= n || toInt(get(bs, blen.next)) != 10 {
-            return EncodedBatch { ok: false, error: String::fromStr("malformed ENTRY byte length"), frames: [] };
+        blen = parseDecStrAt(encoded, afterQ + 1);
+        if !blen.ok || blen.next < 0 || blen.next >= n || toInt(encoded.get(blen.next)) != 10 {
+            return EncodedBatch { ok: false, error: String::fromStr("malformed ENTRY byte length"), spans: [] };
         };
         payStart = blen.next + 1;
         if blen.value <= 0 || payStart < 0 || blen.value >= n - payStart {
-            return EncodedBatch { ok: false, error: String::fromStr("truncated or empty ENTRY payload"), frames: [] };
+            return EncodedBatch { ok: false, error: String::fromStr("truncated or empty ENTRY payload"), spans: [] };
         };
-        if toInt(get(bs, payStart + blen.value)) != 10 {
-            return EncodedBatch { ok: false, error: String::fromStr("ENTRY payload length mismatch"), frames: [] };
+        if toInt(encoded.get(payStart + blen.value)) != 10 {
+            return EncodedBatch { ok: false, error: String::fromStr("ENTRY payload length mismatch"), spans: [] };
         };
-        payload = encoded.slice(payStart, payStart + blen.value);
-        frames.push(EncodedFrame { name: nameStr, payload: payload });
+        spans.push(EncodedFrameSpan { nameStart: pos + 7, nameEnd: afterQ - 1, payStart: payStart, payEnd: payStart + blen.value });
         pos = payStart + blen.value + 1;
     };
     if pos != n {
-        return EncodedBatch { ok: false, error: String::fromStr("trailing output after final ENTRY frame"), frames: [] };
+        return EncodedBatch { ok: false, error: String::fromStr("trailing output after final ENTRY frame"), spans: [] };
     };
-    return EncodedBatch { ok: true, error: String::new(), frames: frames };
+    return EncodedBatch { ok: true, error: String::new(), spans: spans };
+};
+fn packFrameViewsBatch<'a>(encoded: &Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int) -> String ~ {
+    nIdx = size(indices);
+    hi = if end < 0 { 0 } else if end > nIdx { nIdx } else { end };
+    lo = if start < 0 { 0 } else if start > hi { hi } else { start };
+    validCount = 0;
+    total = 24;
+    nf = size(spans);
+    for pos in lo..hi {
+        idx = get(indices, pos);
+        if idx >= 0 && idx < nf {
+            validCount = validCount + 1;
+            sp = get(spans, idx);
+            if sp.payEnd >= sp.payStart { total = total + (sp.payEnd - sp.payStart) + 1; };
+        };
+    };
+    if total < 0 { total = 0; };
+    out = String { bytes: List::withCapacity(total) };
+    d0 = pushIntDigits(&mut out, validCount);
+    d1 = out.pushByte(toByte(10));
+    for pos in lo..hi {
+        idx = get(indices, pos);
+        if idx >= 0 && idx < nf {
+            fv = get(spans, idx).view(encoded);
+            d2 = out.pushStrView(&fv.payload);
+            pLen = fv.payload.bytes.len;
+            if pLen = 0 || toInt(fv.payload.get(pLen - 1)) != 10 {
+                d3 = out.pushByte(toByte(10));
+            };
+        };
+    };
+    return out;
 };
 fn packFramesBatch(frames: &List<EncodedFrame>) -> String ~ {
     total = 24;
