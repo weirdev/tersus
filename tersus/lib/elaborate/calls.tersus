@@ -5,10 +5,10 @@ import data::codec::codec { catStrS, catSStr, IntKind, catStrings, isRegionParam
 import elaborate::adapters { boxedNamedThunk, boxedOnceAdapter };
 import elaborate::builtins { builtinIndex, builtinIndexStr, builtinKey, builtinOfValue, builtinSchemeType, schemeType, substitute };
 import elaborate::core { baseNameOf, ctorInfo, ctorResultType, ensureInstance, fieldOf, hasColons, holdsRef, noGhostIn, splitVariantName, unrefOf };
-import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitStatements, emitVal, emitVar };
+import elaborate::out { emit, emitIn, emitBuiltinCall, emitCall, emitExpressions, emitName, emitStatements, emitVal, emitVar };
 import elaborate::refs { copyExpressionOrigins };
 import elaborate::traits { boxedTemplateThunk, implFunctionName, implFunctionNameStr, isFnTrait };
-import elaborate::records { codecRegion, codecSize, codecTypeAt, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData, codecLifetime };
+import elaborate::records { codecRegion, codecSize, codecTypeAt, decisionCases, decisionSteps, exprOf, fromCodec, functionTypeFrom, listItems, nameText, namesText, nodeIn, sigData, codecLifetime };
 import elaborate::state { TyKind, isSizeKind, GenericCall, Scopes, St, TE, Ty, activeContextRegion, addTy, addTyIn, argAt, checkRefWellFormed, expect, fail, firstLocalRegionName, fnTy, freshRegion, freshSize, freshVar, intKindOfTy, intKindTy, intText, kindOf, lScoped, lifetimeOutlives, listTy, listTyIn, maxInt, minInt, namedTy, notModelled, nth, protocolName, refLifetimeOf, render, resolve, sameTy, simpleTy, storageShape, tyAt, typeError, unify, unifyLifetime, withTy, wordName, wordNameOfTy, zonk, beginTry, endTry, freshLifetime, isLifetime, isStaticRefTy, undoTry, unifyArg, floatKindOfTy, floatTy };
 
 struct BoundCallInfo {
@@ -531,6 +531,27 @@ fn emitIntValue(st: St, n: Int) -> St ~ {
     st = emitName(st, intText(n));
     ndEm9 = AstNode::Value { value: AstValue::VInt { n: st.nid } }; dEm9 = emitIn(&mut st, ndEm9); return st;
 };
+fn planTypesCount(st: &St, plan: Int) -> Int ~ {
+    count = 0;
+    for sid in decisionSteps(&st.nodes, plan) {
+        nd = nodeIn(&st.nodes, sid);
+        if nd is AstNode::DecisionBind {
+            b = nd as AstNode::DecisionBind;
+            snd = nodeIn(&st.nodes, b.stmt);
+            if snd is AstNode::Statement && (snd as AstNode::Statement).value is AstStatement::Let {
+                count = count + expressionTypeCount(st, ((snd as AstNode::Statement).value as AstStatement::Let).e);
+            };
+        } else if nd is AstNode::DecisionSwitch {
+            for cid in decisionCases(&st.nodes, (nd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(&st.nodes, cid);
+                if cnd is AstNode::DecisionCase {
+                    count = count + expressionTypeCount(st, (cnd as AstNode::DecisionCase).test);
+                };
+            };
+        };
+    };
+    return count;
+};
 fn expressionTypeCount(st: &St, e: Int) -> Int ~ {
     ex = exprOf(st, e);
     if ex is AstExpression::IfExpr {
@@ -540,6 +561,12 @@ fn expressionTypeCount(st: &St, e: Int) -> Int ~ {
     if ex is AstExpression::BlockExpr {
         a = ex as AstExpression::BlockExpr;
         return 1 + statementTypesCount(st, a.xs) + expressionTypeCount(st, a.e);
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        count = 1 + statementTypesCount(st, mp.setup) + planTypesCount(st, mp.plan);
+        for arm in listItems(&st.nodes, mp.arms) { count = count + expressionTypeCount(st, arm); };
+        return count;
     };
     if ex is AstExpression::Ascribed { return expressionTypeCount(st, (ex as AstExpression::Ascribed).e); };
     if ex is AstExpression::Rebind { return 1 + expressionTypeCount(st, (ex as AstExpression::Rebind).e); };
@@ -596,6 +623,10 @@ fn statementTypesCount(st: &St, xs: Int) -> Int ~ {
                 b = a as AstStatement::AssignDeref;
                 count = count + expressionTypeCount(st, b.a) + expressionTypeCount(st, b.b);
             };
+            if a is AstStatement::MatchPlan {
+                mp = a as AstStatement::MatchPlan;
+                count = count + statementTypesCount(st, mp.setup) + planTypesCount(st, mp.plan) + statementTypesCount(st, mp.arms);
+            };
         };
     };
     return count;
@@ -637,6 +668,11 @@ fn typedChild(st: &St, parent: &TE, wanted: Int) -> TE ~ {
         a = ex as AstExpression::BlockExpr;
         offset = offset + statementTypesCount(st, a.xs);
         children = [a.e];
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        offset = offset + statementTypesCount(st, mp.setup) + planTypesCount(st, mp.plan);
+        children = listItems(&st.nodes, mp.arms);
     };
     for child in children {
         count = expressionTypeCount(st, child);
@@ -824,6 +860,39 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
         for t in &no.types { types.push(t); };
         nid = st.nid;
         stu4 = TE { node: nid, types: types }; st.te = stu4; return st;
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        prefixCount = statementTypesCount(&st, mp.setup) + planTypesCount(&st, mp.plan);
+        armItems = listItems(&st.nodes, mp.arms);
+        armsTotal = 0;
+        for ai in 0..size(&armItems) { armsTotal = armsTotal + expressionTypeCount(&st, get(&armItems, ai)); };
+        if size(&arg.types) != 1 + prefixCount + armsTotal {
+            return typeError(st, String::fromStr("a match result has inconsistent recorded expression types"));
+        };
+        prefixTypes = typeSlice(&arg.types, 1, prefixCount);
+        let newArmNodes: List<Int> = List::withCapacity(size(&armItems));
+        let types: List<Int> = [wanted];
+        for t in &prefixTypes { types.push(t); };
+        at = 1 + prefixCount;
+        for ai in 0..size(&armItems) {
+            ae = get(&armItems, ai);
+            cnt = expressionTypeCount(&st, ae);
+            armTE = TE { node: ae, types: typeSlice(&arg.types, at, cnt) };
+            at = at + cnt;
+            st = coerce(st, wanted, armTE);
+            if st.status != 0 { return st; };
+            cArm = clone(st.te);
+            st = expect(st, String::fromStr("branch result"), wanted, teHead(&cArm));
+            if st.status != 0 { return st; };
+            newArmNodes.push(cArm.node);
+            for t in &cArm.types { types.push(t); };
+        };
+        st = emitExpressions(st, &newArmNodes);
+        armsId = st.nid;
+        dMP = emitIn(&mut st, AstNode::Expression { value: AstExpression::MatchPlanExpr { setup: mp.setup, plan: mp.plan, arms: armsId } });
+        st.te = TE { node: st.nid, types: types };
+        return st;
     };
     actual = head(arg.types);
     st = zonk(st, wanted);
@@ -1153,6 +1222,21 @@ fn withResultType(st: &St, te: &TE, t: Int) -> TE ~ {
         types = [t];
         for old in typeSlice(&te.types, 1, bodyCount) { types.push(old); };
         for old in &child.types { types.push(old); };
+        return TE { node: te.node, types: types };
+    };
+    if ex is AstExpression::MatchPlanExpr {
+        mp = ex as AstExpression::MatchPlanExpr;
+        prefixCount = statementTypesCount(st, mp.setup) + planTypesCount(st, mp.plan);
+        types = [t];
+        for old in typeSlice(&te.types, 1, prefixCount) { types.push(old); };
+        at = 1 + prefixCount;
+        for ae in listItems(&st.nodes, mp.arms) {
+            cnt = expressionTypeCount(st, ae);
+            child = TE { node: ae, types: typeSlice(&te.types, at, cnt) };
+            child = withResultType(st, &child, t);
+            for old in &child.types { types.push(old); };
+            at = at + cnt;
+        };
         return TE { node: te.node, types: types };
     };
     return withType(te, t);

@@ -13,8 +13,9 @@ import elaborate::checkghost { checkGhostStmts, isGhostTy };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, noCtor, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
 import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitBuiltinCall, emitCall, emitVar };
+import elaborate::patterns { checkRichMatchStatement, isFlatMatchArms, isFlatPatternNode };
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
-import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings };
+import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings, patFields, patternLineCol };
 import elaborate::refs { assignPlaceForm, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlace, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
 import elaborate::state { StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, ImplArgs, LifetimeOutlivesBound, NodeRewrite, PackTupleInfo, Place, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTy, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, genericHasTrailingRegion, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, noConstInfo, noGeneric, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolName, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo };
 import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsOf, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, implSpecsOf, isClosureExpr, isClosureValue, isMayDiverge, loadOutlivesFromWhere, templateOf, wherePredsOf };
@@ -532,6 +533,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::PackLoop { i: i, a: a, p: p, lo: lo, hi: hi, take: take, inv: inv, xs: xs } => { return checkStatementPackLoop(st, i, a, p, lo, hi, take, inv, xs); },
         AstStatement::Match { subject: subject, arms: arms } => { return checkFlatMatchStatement(st, subject, arms); },
         AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { return checkFlatIfLet(st, subject, pattern, yes, no); },
+        AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => { return fail(st, String::fromStr("Type error: a checked match plan is written by the elaborator, not by a program")); },
         AstStatement::With { target: target, xs: xs } => { return checkStatementWith(st, target, xs); },
         AstStatement::WhereDef { wh: wh, s: inner } => { return fail(st, String::fromStr("Type error: where clauses are parsed but not yet supported in elaboration (Phase 2)")); },
         AstStatement::TraitTypeDef { n: n, ps: ps, bs: bs, wh: wh, defTy: defTy } => { return fail(st, String::fromStr("Type error: associated types are parsed but not yet supported in elaboration (Phase 2)")); },
@@ -1316,10 +1318,23 @@ fn flatSubjectType(st: St, rawTy: Int) -> St ~ {
     st.ty = t;
     return st;
 };
+struct FlatHeadView { pub ok: Bool, pub ctor: Int, pub bindings: Int, pub isPatCtor: Bool, pub line: Int, pub col: Int };
+fn flatHeadOf(nodes: &List<AstNode>, patId: Int) -> FlatHeadView ~ {
+    nd = nodeIn(nodes, patId);
+    if nd is AstNode::FlatPattern {
+        p = nd as AstNode::FlatPattern;
+        return FlatHeadView { ok: true, ctor: p.ctor, bindings: p.bindings, isPatCtor: false, line: p.line, col: p.col };
+    };
+    if nd is AstNode::PatCtor {
+        p = nd as AstNode::PatCtor;
+        return FlatHeadView { ok: true, ctor: p.ctor, bindings: p.fields, isPatCtor: true, line: p.line, col: p.col };
+    };
+    return FlatHeadView { ok: false, ctor: -1, bindings: -1, isPatCtor: false, line: 0, col: 0 };
+};
 fn flatTaglessSubjectType(st: St, rawTy: Int, patId: Int) -> St ~ {
-    nd = nodeIn(&st.nodes, patId);
-    if !(nd is AstNode::FlatPattern) { return fail(st, String::fromStr("malformed flat pattern")); };
-    spelling = nameText(&st.nodes, (nd as AstNode::FlatPattern).ctor);
+    h = flatHeadOf(&st.nodes, patId);
+    if !h.ok { return fail(st, String::fromStr("malformed flat pattern")); };
+    spelling = nameText(&st.nodes, h.ctor);
     parts = splitVariantName(&spelling);
     owner = if size(&parts) = 2 { firstText(&parts) } else { spelling };
     base = baseNameOf(&owner);
@@ -1341,11 +1356,10 @@ fn flatTaglessSubjectType(st: St, rawTy: Int, patId: Int) -> St ~ {
     return typeError(st, String::fromStr("too many Deref steps in pattern"));
 };
 fn prepareFlatFamily(st: St, rawTy: Int, site: Int, tagless: Bool) -> St ~ {
-    nd = nodeIn(&st.nodes, site);
-    if !(nd is AstNode::FlatPattern) { return fail(st, String::fromStr("malformed flat pattern")); };
-    pat = nd as AstNode::FlatPattern;
+    h = flatHeadOf(&st.nodes, site);
+    if !h.ok { return fail(st, String::fromStr("malformed flat pattern")); };
     oldLine = st.curLine; oldCol = st.curCol;
-    st.curLine = pat.line; st.curCol = pat.col;
+    st.curLine = h.line; st.curCol = h.col;
     st = if tagless { flatTaglessSubjectType(st, rawTy, site) } else { flatSubjectType(st, rawTy) };
     if st.status != 0 { return st; };
     t = st.ty;
@@ -1357,29 +1371,54 @@ fn prepareFlatFamily(st: St, rawTy: Int, site: Int, tagless: Bool) -> St ~ {
     return st;
 };
 struct FlatBindingIssue { pub line: Int, pub col: Int, pub error: String };
-fn checkFlatFields(nodes: &List<AstNode>, start: Int, ctor: &CtorInfo, can: &String) -> FlatBindingIssue ~ {
+fn checkFlatFields(nodes: &List<AstNode>, start: Int, isPatCtor: Bool, ctor: &CtorInfo, can: &String) -> FlatBindingIssue ~ {
     fields = HashSet::new(); names = HashSet::new();
     at = start;
     while at >= 0 ~ {
         nd = nodeIn(nodes, at);
-        if nd is AstNode::FlatBindingEnd { return FlatBindingIssue { line: 0, col: 0, error: String::new() }; };
-        if !(nd is AstNode::FlatBinding) {
-            return FlatBindingIssue { line: -1, col: -1, error: String::fromStr("malformed flat binding") };
+        if isPatCtor {
+            if nd is AstNode::PatFieldEnd { return FlatBindingIssue { line: 0, col: 0, error: String::new() }; };
+            if !(nd is AstNode::PatField) {
+                return FlatBindingIssue { line: -1, col: -1, error: String::fromStr("malformed flat binding") };
+            };
+            pf = nd as AstNode::PatField;
+            sub = nodeIn(nodes, pf.pattern);
+            if !(sub is AstNode::PatBind) {
+                return FlatBindingIssue { line: -1, col: -1, error: String::fromStr("malformed flat binding") };
+            };
+            f = nameText(nodes, pf.field);
+            binder = nameText(nodes, (sub as AstNode::PatBind).name);
+            bn = stripLocalPrefix(&binder);
+            error = if fields.contains(&f) || !names.insert(bn) {
+                String::fromStr("a pattern repeats a field or binding")
+            } else if fieldOf(ctor, &f) < 0 {
+                catStrings(catSStr(catStrS("Variant ", clone(can)), " has no field "), clone(f))
+            } else if enforceFieldPrivacy() && isFieldPrivate(ctor, &f) {
+                catSStr(catStrings(catSStr(catStrS("field ", clone(f)), " of "), clone(can)), " is private")
+            } else { String::new() };
+            if size(&error.bytes) > 0 { return FlatBindingIssue { line: pf.line, col: pf.col, error: error }; };
+            d = fields.insert(f);
+            at = pf.tail;
+        } else {
+            if nd is AstNode::FlatBindingEnd { return FlatBindingIssue { line: 0, col: 0, error: String::new() }; };
+            if !(nd is AstNode::FlatBinding) {
+                return FlatBindingIssue { line: -1, col: -1, error: String::fromStr("malformed flat binding") };
+            };
+            b = nd as AstNode::FlatBinding;
+            f = nameText(nodes, b.field);
+            binder = nameText(nodes, b.binder);
+            bn = stripLocalPrefix(&binder);
+            error = if fields.contains(&f) || !names.insert(bn) {
+                String::fromStr("a pattern repeats a field or binding")
+            } else if fieldOf(ctor, &f) < 0 {
+                catStrings(catSStr(catStrS("Variant ", clone(can)), " has no field "), clone(f))
+            } else if enforceFieldPrivacy() && isFieldPrivate(ctor, &f) {
+                catSStr(catStrings(catSStr(catStrS("field ", clone(f)), " of "), clone(can)), " is private")
+            } else { String::new() };
+            if size(&error.bytes) > 0 { return FlatBindingIssue { line: b.line, col: b.col, error: error }; };
+            d = fields.insert(f);
+            at = b.tail;
         };
-        b = nd as AstNode::FlatBinding;
-        f = nameText(nodes, b.field);
-        binder = nameText(nodes, b.binder);
-        bn = stripLocalPrefix(&binder);
-        error = if fields.contains(&f) || !names.insert(bn) {
-            String::fromStr("a pattern repeats a field or binding")
-        } else if fieldOf(ctor, &f) < 0 {
-            catStrings(catSStr(catStrS("Variant ", clone(can)), " has no field "), clone(f))
-        } else if enforceFieldPrivacy() && isFieldPrivate(ctor, &f) {
-            catSStr(catStrings(catSStr(catStrS("field ", clone(f)), " of "), clone(can)), " is private")
-        } else { String::new() };
-        if size(&error.bytes) > 0 { return FlatBindingIssue { line: b.line, col: b.col, error: error }; };
-        d = fields.insert(f);
-        at = b.tail;
     };
     return FlatBindingIssue { line: 0, col: 0, error: String::new() };
 };
@@ -1388,34 +1427,48 @@ fn badFlatArmCtor(st: St) -> FlatArmCtor ~ {
     return FlatArmCtor { state: st, name: String::new(), ordinal: -1 };
 };
 fn flatVariantIn(st: St, id: Int, base: &String, family: &String, familyIndex: Int, laterArm: Bool) -> FlatArmCtor ~ {
-    nd = nodeIn(&st.nodes, id);
-    if !(nd is AstNode::FlatPattern) { return badFlatArmCtor(fail(st, String::fromStr("malformed flat pattern"))); };
-    pat = nd as AstNode::FlatPattern;
+    h = flatHeadOf(&st.nodes, id);
+    if !h.ok { return badFlatArmCtor(fail(st, String::fromStr("malformed flat pattern"))); };
     oldLine = st.curLine; oldCol = st.curCol;
-    st.curLine = pat.line; st.curCol = pat.col;
+    st.curLine = h.line; st.curCol = h.col;
     if familyIndex < 0 { return badFlatArmCtor(typeCtors(st, family)); };
     if familyIndex >= st.types.size() { return badFlatArmCtor(fail(st, String::fromStr("malformed flat family"))); };
-    spelling = nameText(&st.nodes, pat.ctor);
+    spelling = nameText(&st.nodes, h.ctor);
     parts = splitVariantName(&spelling);
     can = if size(&parts) = 2 && get(&parts, 0) = base {
         catStrings(catSStr(clone(family), "::"), get(&parts, 1))
     } else if spelling = base { clone(family) }
     else { spelling };
-    ordinal = indexIn(st.types.valueRefAt(familyIndex), &can);
+    declared = st.types.valueRefAt(familyIndex);
+    ordinal = indexIn(declared, &can);
     if ordinal < 0 {
+        if size(&parts) != 2 {
+            rawCtor = nameText(&st.nodes, h.ctor);
+            bareCand = catStrings(catSStr(clone(family), "::"), clone(rawCtor));
+            if indexIn(declared, &bareCand) >= 0 {
+                qual = catStrings(catSStr(clone(base), "::"), clone(rawCtor));
+                msg = catStrings(catSStr(catStrS("bare variant '", rawCtor), "' in pattern; write '"), catSStr(qual, "' to match the variant"));
+                return badFlatArmCtor(typeError(st, msg));
+            };
+            if st.ctors.lookupIndex(&rawCtor) < 0 {
+                return badFlatArmCtor(typeError(st, catStrS("Unknown struct or variant ", rawCtor)));
+            };
+        };
         error = if laterArm { catSStr(catStrS("A match over ", clone(family)), " has an arm of another type") }
-            else { catStrings(catSStr(catStrS("Pattern ", nameText(&st.nodes, pat.ctor)), " is not a constructor of "), clone(family)) };
+            else { catStrings(catSStr(catStrS("Pattern ", nameText(&st.nodes, h.ctor)), " is not a constructor of "), clone(family)) };
         return badFlatArmCtor(typeError(st, error));
     };
-    if !(nodeIn(&st.nodes, pat.bindings) is AstNode::FlatBindingEnd) {
+    hasAnyField = if h.isPatCtor { !(nodeIn(&st.nodes, h.bindings) is AstNode::PatFieldEnd) }
+        else { !(nodeIn(&st.nodes, h.bindings) is AstNode::FlatBindingEnd) };
+    if hasAnyField {
         ci = st.ctors.lookupIndex(&can);
         issue = if st.eqScopeId = 0 && ci >= 0 {
-            checkFlatFields(&st.nodes, pat.bindings, st.ctors.valueRefAt(ci), &can)
+            checkFlatFields(&st.nodes, h.bindings, h.isPatCtor, st.ctors.valueRefAt(ci), &can)
         } else {
             // A scoped/generic constructor may need the ordinary lookup fallback.
             st = ctorInfo(st, &can);
             if st.status != 0 { return badFlatArmCtor(st); };
-            checkFlatFields(&st.nodes, pat.bindings, &st.ctor, &can)
+            checkFlatFields(&st.nodes, h.bindings, h.isPatCtor, &st.ctor, &can)
         };
         if size(&issue.error.bytes) > 0 {
             if issue.line < 0 { return badFlatArmCtor(fail(st, issue.error)); };
@@ -1445,21 +1498,47 @@ fn flatPatternExpr(st: St, key: &String, subject: &String, variant: &String, fie
 };
 fn flatBinderLets(st: St, pattern: Int, subject: &String, actual: &String) -> St ~ {
     out = [];
-    for bi in flatBindings(&st.nodes, pattern) {
-        nd = nodeIn(&st.nodes, bi);
-        if !(nd is AstNode::FlatBinding) { return fail(st, String::fromStr("malformed flat binding")); };
-        b = nd as AstNode::FlatBinding;
-        field = nameText(&st.nodes, b.field);
-        key = String::fromStr("Project");
-        st = flatPatternExpr(st, &key, subject, actual, field);
-        nd = AstNode::Statement { value: AstStatement::Let { n: b.binder, e: st.nid } };
-        d = emitIn(&mut st, nd);
-        out.push(st.nid);
+    h = flatHeadOf(&st.nodes, pattern);
+    if h.ok && h.isPatCtor {
+        for fi in patFields(&st.nodes, h.bindings) {
+            nd = nodeIn(&st.nodes, fi);
+            if !(nd is AstNode::PatField) { return fail(st, String::fromStr("malformed flat binding")); };
+            pf = nd as AstNode::PatField;
+            sub = nodeIn(&st.nodes, pf.pattern);
+            if !(sub is AstNode::PatBind) { return fail(st, String::fromStr("malformed flat binding")); };
+            field = nameText(&st.nodes, pf.field);
+            key = String::fromStr("Project");
+            st = flatPatternExpr(st, &key, subject, actual, field);
+            ndLet = AstNode::Statement { value: AstStatement::Let { n: (sub as AstNode::PatBind).name, e: st.nid } };
+            d = emitIn(&mut st, ndLet);
+            out.push(st.nid);
+        };
+    } else {
+        for bi in flatBindings(&st.nodes, pattern) {
+            nd = nodeIn(&st.nodes, bi);
+            if !(nd is AstNode::FlatBinding) { return fail(st, String::fromStr("malformed flat binding")); };
+            b = nd as AstNode::FlatBinding;
+            field = nameText(&st.nodes, b.field);
+            key = String::fromStr("Project");
+            st = flatPatternExpr(st, &key, subject, actual, field);
+            nd = AstNode::Statement { value: AstStatement::Let { n: b.binder, e: st.nid } };
+            d = emitIn(&mut st, nd);
+            out.push(st.nid);
+        };
     };
     st.outs = out;
     return st;
 };
 fn checkFlatIfLet(st: St, initializer: Int, pattern: Int, yes: Int, no: Int) -> St ~ {
+    if !isFlatPatternNode(&st.nodes, pattern) {
+        pos = patternLineCol(&st.nodes, pattern);
+        wLine = if pos.0 > 0 { pos.0 } else { 1 };
+        wCol = if pos.1 > 0 { pos.1 } else { 1 };
+        dW = emitIn(&mut st, AstNode::PatWild { line: wLine, col: wCol });
+        wildPat = st.nid;
+        arms = [FlatArmView { pattern: pattern, body: yes }, FlatArmView { pattern: wildPat, body: no }];
+        return checkRichMatchStatement(st, initializer, &arms, false, true);
+    };
     st = pushScope(st);
     FlatSubjectResult { state: st, subject: raw } = prepareFlatSubject(st, initializer);
     if st.status != 0 { return st; };
@@ -1490,18 +1569,14 @@ fn checkFlatIfLet(st: St, initializer: Int, pattern: Int, yes: Int, no: Int) -> 
     return st;
 };
 fn coverageKey(st: &St, site: Int, family: &String, declared: &List<String>, arms: &List<String>) -> String ~ {
-    pat = nodeIn(&st.nodes, site);
-    line = 0; col = 0;
-    if pat is AstNode::FlatPattern {
-        h = pat as AstNode::FlatPattern;
-        line = h.line; col = h.col;
-    };
-    return flatCoverageIdentity(&st.unitKey, &st.current, line, col, family, declared, arms);
+    pos = patternLineCol(&st.nodes, site);
+    return flatCoverageIdentity(&st.unitKey, &st.current, pos.0, pos.1, family, declared, arms);
 };
 fn flatHasBindings(st: &St, pattern: Int) -> Bool ~ {
-    nd = nodeIn(&st.nodes, pattern);
-    if !(nd is AstNode::FlatPattern) { return false; };
-    return nodeIn(&st.nodes, (nd as AstNode::FlatPattern).bindings) is AstNode::FlatBinding;
+    h = flatHeadOf(&st.nodes, pattern);
+    if !h.ok { return false; };
+    if h.isPatCtor { return nodeIn(&st.nodes, h.bindings) is AstNode::PatField; };
+    return nodeIn(&st.nodes, h.bindings) is AstNode::FlatBinding;
 };
 fn firstFlatPattern(arms: &List<FlatArmView>) -> Int ~ {
     for arm in arms { return arm.pattern; };
@@ -1614,6 +1689,9 @@ fn finishFlatStatement(st: St, subject: FlatSubject, branch: TE, wrapped: Bool) 
 };
 fn checkFlatMatchStatement(st: St, initializer: Int, armsId: Int) -> St ~ {
     arms = flatArms(&st.nodes, armsId);
+    if !isFlatMatchArms(&st.nodes, &arms) {
+        return checkRichMatchStatement(st, initializer, &arms, true, size(&arms) = 1);
+    };
     wrapped = size(&arms) = 1;
     if wrapped { st = pushScope(st); };
     FlatSubjectResult { state: st, subject: subject } = prepareFlatSubject(st, initializer);
@@ -2754,7 +2832,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
 };
 fn proofExpression(st: &St, e: Int) -> Bool ~ {
     ex = exprOf(st, e);
-    if ex is AstExpression::IfExpr || ex is AstExpression::BlockExpr || ex is AstExpression::MatchExpr || ex is AstExpression::IfLetExpr { return false; };
+    if ex is AstExpression::IfExpr || ex is AstExpression::BlockExpr || ex is AstExpression::MatchExpr || ex is AstExpression::IfLetExpr || ex is AstExpression::MatchPlanExpr { return false; };
     if ex is AstExpression::Ascribed { return proofExpression(st, (ex as AstExpression::Ascribed).e); };
     if ex is AstExpression::Rebind { return proofExpression(st, (ex as AstExpression::Rebind).e); };
     if ex is AstExpression::F {
