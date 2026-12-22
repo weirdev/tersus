@@ -100,14 +100,21 @@ p_proj=$!
         cat "$WORK_TMP/coverage.profile" >&2
         exit 1
     fi
-    # The ordinary corpus shards do not enable heap checking.
-    "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
 ) > "$WORK_TMP/rest.log" 2>&1 &
 p_rest=$!
+
+(
+    set -euo pipefail
+    # The ordinary corpus shards do not enable heap checking.
+    "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
+) > "$WORK_TMP/pat.log" 2>&1 &
+p_pat=$!
 
 fail=0
 wait "$p_proj" || fail=1
 wait "$p_rest" || fail=1
+wait "$p_pat" || fail=1
 cat "$WORK_TMP/rest.log"
+cat "$WORK_TMP/pat.log"
 cat "$WORK_TMP/proj.log"
 exit "$fail"
