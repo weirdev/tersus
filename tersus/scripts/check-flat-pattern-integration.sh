@@ -129,6 +129,14 @@ p_rest=$!
 
 (
     set -euo pipefail
+    export TERSUS_VALIDATOR_BIN="$VAL_BIN"
+    run_zero "$compiler" --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
+        --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/loop_cutpoint_validation.tersus
+) > "$WORK_TMP/loop.log" 2>&1 &
+p_loop=$!
+
+(
+    set -euo pipefail
     # The ordinary corpus shards do not enable heap checking.
     "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
     "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
@@ -139,8 +147,10 @@ p_pat=$!
 fail=0
 wait "$p_proj" || fail=1
 wait "$p_rest" || fail=1
+wait "$p_loop" || fail=1
 wait "$p_pat" || fail=1
 cat "$WORK_TMP/rest.log"
 cat "$WORK_TMP/pat.log"
 cat "$WORK_TMP/proj.log"
+cat "$WORK_TMP/loop.log"
 exit "$fail"
