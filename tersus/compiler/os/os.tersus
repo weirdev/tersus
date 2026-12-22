@@ -1,7 +1,16 @@
 import std::cell { Cell };
 import std::core::types { Option };
 import std::core::storage { listByteFillFrom, listByteSlicePtr };
-import std::sys::mem { memCopy, rtLoadWord, slotFeUnitFn, slotEmUnitFn };
+import std::sys::mem {
+    memCopy, rtLoadWord, slotFeUnitFn, slotEmUnitFn,
+    threadModeLinux, threadModeInprocWorker, threadModeOneShotF0, threadModeOneShotE0,
+    ioCtxPageBytes, ioCtxOffInPtr, ioCtxOffInLen, ioCtxOffInPos,
+    ioCtxOffOutBuf, ioCtxOffOutLen, ioCtxOffOutCap,
+    ioCtxOffErrBuf, ioCtxOffErrLen, ioCtxOffErrCap,
+    ioCtxOffState, ioCtxOffUnitFn, ioCtxOffIoFailed,
+    ioCtxStateIdle, ioCtxStateReq, ioCtxStateResp, ioCtxStateStop,
+    ioCtxStateInit, ioCtxStateExited, ioCtxStateBusy, ioCtxStateOneShot
+};
 import std::sys::alloc { systemTrimHeap };
 import std::sys::linux { errAgain, errIntr, pageAlloc, pageFree, sysClose, sysFutexWait, sysFutexWakeOne, sysRead, sysStat };
 import std::sys::sha256 { sha256FinalHexWith, sha256Init, sha256UpdateByteWith, sha256UpdateRawWith };
@@ -43,13 +52,13 @@ fn teardownWorkerHandles(w: &Worker) -> Int ~ {
     if w.inproc {
         mb = w.mailbox;
         if mb != 0 {
-            dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
-            dWk = sysFutexWakeOne(mb + 72);
+            dSt = intrinsic::atomicStore32(mb + ioCtxOffState(), ioCtxStateStop(), 2);
+            dWk = sysFutexWakeOne(mb + ioCtxOffState());
         };
-        rc = if w.threadHandle != 0 { intrinsic::threadJoin(w.threadHandle, 0) } else { 0 };
+        rc = if w.threadHandle != 0 { intrinsic::threadJoin(w.threadHandle, threadModeLinux()) } else { 0 };
         if mb != 0 {
             dFb = freeMailboxBuffers(mb, 0);
-            dFm = pageFree(mb, 4096);
+            dFm = pageFree(mb, ioCtxPageBytes());
         };
         // Reclaim empty worker slabs back to the OS right after worker state drops and allocThreadExit runs.
         dTr = systemTrimHeap();
@@ -674,81 +683,82 @@ fn copyRawBufToString(src: Int, len: Int) -> String ~ {
 
 fn freeMailboxBuffers(mb: Int, minCap: Int) -> Int ~ {
     if mb = 0 { return 0; };
-    ob = intrinsic::rawLoadInt(mb + 24);
-    oc = intrinsic::rawLoadInt(mb + 40);
+    ob = intrinsic::rawLoadInt(mb + ioCtxOffOutBuf());
+    oc = intrinsic::rawLoadInt(mb + ioCtxOffOutCap());
     if ob != 0 && oc > minCap {
         d0 = pageFree(ob, oc);
-        d1 = intrinsic::rawStoreInt(mb + 24, 0);
-        d2 = intrinsic::rawStoreInt(mb + 32, 0);
-        d3 = intrinsic::rawStoreInt(mb + 40, 0);
+        d1 = intrinsic::rawStoreInt(mb + ioCtxOffOutBuf(), 0);
+        d2 = intrinsic::rawStoreInt(mb + ioCtxOffOutLen(), 0);
+        d3 = intrinsic::rawStoreInt(mb + ioCtxOffOutCap(), 0);
     };
-    eb = intrinsic::rawLoadInt(mb + 48);
-    ec = intrinsic::rawLoadInt(mb + 64);
+    eb = intrinsic::rawLoadInt(mb + ioCtxOffErrBuf());
+    ec = intrinsic::rawLoadInt(mb + ioCtxOffErrCap());
     if eb != 0 && ec > minCap {
         d4 = pageFree(eb, ec);
-        d5 = intrinsic::rawStoreInt(mb + 48, 0);
-        d6 = intrinsic::rawStoreInt(mb + 56, 0);
-        d7 = intrinsic::rawStoreInt(mb + 64, 0);
+        d5 = intrinsic::rawStoreInt(mb + ioCtxOffErrBuf(), 0);
+        d6 = intrinsic::rawStoreInt(mb + ioCtxOffErrLen(), 0);
+        d7 = intrinsic::rawStoreInt(mb + ioCtxOffErrCap(), 0);
     };
     return 0;
 };
 
 fn startInprocWorker(exe: &String, unitFn: Int) -> Worker ~ {
-    mb = pageAlloc(4096);
+    mb = pageAlloc(ioCtxPageBytes());
     if mb = 0 { return failedWorker(); };
-    d0 = intrinsic::rawStoreInt(mb + 80, unitFn);
-    // INIT (4): worker prints "tersus-worker 1\n", enters readByte(), discards banner and transitions to IDLE (0).
-    d1 = intrinsic::atomicStore32(mb + 72, 4, 2);
-    ctrl = intrinsic::threadSpawn(inprocDummyEntry, mb, 2);
+    d0 = intrinsic::rawStoreInt(mb + ioCtxOffUnitFn(), unitFn);
+    // INIT: worker prints "tersus-worker 1\n", enters readByte(), discards banner and transitions to IDLE.
+    stateAddr = mb + ioCtxOffState();
+    d1 = intrinsic::atomicStore32(stateAddr, ioCtxStateInit(), 2);
+    ctrl = intrinsic::threadSpawn(inprocDummyEntry, mb, threadModeInprocWorker());
     if ctrl = 0 {
-        df = pageFree(mb, 4096);
+        df = pageFree(mb, ioCtxPageBytes());
         return failedWorker();
     };
-    st = intrinsic::atomicLoad32(mb + 72, 1);
-    while st = 4 [{ }] ~ {
-        dw = sysFutexWait(mb + 72, 4);
-        st = intrinsic::atomicLoad32(mb + 72, 1);
+    st = intrinsic::atomicLoad32(stateAddr, 1);
+    while st = ioCtxStateInit() [{ }] ~ {
+        dw = sysFutexWait(stateAddr, ioCtxStateInit());
+        st = intrinsic::atomicLoad32(stateAddr, 1);
     };
-    if st != 0 {
-        dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
-        dWk = sysFutexWakeOne(mb + 72);
-        dJ = intrinsic::threadJoin(ctrl, 0);
+    if st != ioCtxStateIdle() {
+        dSt = intrinsic::atomicStore32(stateAddr, ioCtxStateStop(), 2);
+        dWk = sysFutexWakeOne(stateAddr);
+        dJ = intrinsic::threadJoin(ctrl, threadModeLinux());
         dFb = freeMailboxBuffers(mb, 0);
-        dFm = pageFree(mb, 4096);
+        dFm = pageFree(mb, ioCtxPageBytes());
         return failedWorker();
     };
     return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: mb, threadHandle: ctrl, directE0: false, directF0: false, closed: Cell::new(false) };
 };
 
-// Synchronous one-shot in-process call into @__tersus_unit_f0_oneshot (mode = 11) or
-// @__tersus_unit_e0_oneshot (mode = 12). Runs directly on caller's thread (keeps slotThreadsStarted == 0).
+// Synchronous one-shot in-process call into @__tersus_unit_f0_oneshot or @__tersus_unit_e0_oneshot.
+// Runs directly on caller's thread (keeps slotThreadsStarted == 0).
 fn callDirectOneShot(mode: Int, reqBytes: &String) -> ExecOut ~ {
     bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
-    mb = pageAlloc(4096);
+    mb = pageAlloc(ioCtxPageBytes());
     if mb = 0 { return bad; };
     reqLen = size(&reqBytes.bytes);
     inPtr = if reqLen > 0 { listByteSlicePtr(&reqBytes.bytes, 0, reqLen) } else { 0 };
-    d0 = intrinsic::rawStoreInt(mb, inPtr);
-    d1 = intrinsic::rawStoreInt(mb + 8, reqLen);
-    d2 = intrinsic::rawStoreInt(mb + 16, 0);
-    d3 = intrinsic::rawStoreInt(mb + 32, 0);
-    d4 = intrinsic::rawStoreInt(mb + 56, 0);
-    d5 = intrinsic::rawStoreInt(mb + 88, 0);
-    // ONESHOT (7): rtArgCountIo returns 0 and rtReadByteIo returns EOF at pos == len without blocking.
-    d6 = intrinsic::atomicStore32(mb + 72, 7, 2);
+    d0 = intrinsic::rawStoreInt(mb + ioCtxOffInPtr(), inPtr);
+    d1 = intrinsic::rawStoreInt(mb + ioCtxOffInLen(), reqLen);
+    d2 = intrinsic::rawStoreInt(mb + ioCtxOffInPos(), 0);
+    d3 = intrinsic::rawStoreInt(mb + ioCtxOffOutLen(), 0);
+    d4 = intrinsic::rawStoreInt(mb + ioCtxOffErrLen(), 0);
+    d5 = intrinsic::rawStoreInt(mb + ioCtxOffIoFailed(), 0);
+    // ONESHOT: rtArgCountIo returns 0 and rtReadByteIo returns EOF at pos == len without blocking.
+    d6 = intrinsic::atomicStore32(mb + ioCtxOffState(), ioCtxStateOneShot(), 2);
     rc = intrinsic::threadJoin(mb, mode);
-    dC0 = intrinsic::rawStoreInt(mb, 0);
-    dC1 = intrinsic::rawStoreInt(mb + 8, 0);
-    ioFailed = intrinsic::rawLoadInt(mb + 88);
+    dC0 = intrinsic::rawStoreInt(mb + ioCtxOffInPtr(), 0);
+    dC1 = intrinsic::rawStoreInt(mb + ioCtxOffInLen(), 0);
+    ioFailed = intrinsic::rawLoadInt(mb + ioCtxOffIoFailed());
     if ioFailed != 0 || rc < 0 {
         dFb0 = freeMailboxBuffers(mb, 0);
-        dFm0 = pageFree(mb, 4096);
+        dFm0 = pageFree(mb, ioCtxPageBytes());
         return bad;
     };
-    outStr = copyRawBufToString(intrinsic::rawLoadInt(mb + 24), intrinsic::rawLoadInt(mb + 32));
-    errStr = copyRawBufToString(intrinsic::rawLoadInt(mb + 48), intrinsic::rawLoadInt(mb + 56));
+    outStr = copyRawBufToString(intrinsic::rawLoadInt(mb + ioCtxOffOutBuf()), intrinsic::rawLoadInt(mb + ioCtxOffOutLen()));
+    errStr = copyRawBufToString(intrinsic::rawLoadInt(mb + ioCtxOffErrBuf()), intrinsic::rawLoadInt(mb + ioCtxOffErrLen()));
     dFb1 = freeMailboxBuffers(mb, 0);
-    dFm1 = pageFree(mb, 4096);
+    dFm1 = pageFree(mb, ioCtxPageBytes());
     dTr = systemTrimHeap();
     return ExecOut { ok: true, code: rc, stdout: outStr, stderr: errStr };
 };
@@ -848,8 +858,9 @@ fn parseSmallDec(bs: &List<Byte>, from: Int, to: Int) -> Int ~ {
 
 fn poisonInprocMailbox(mb: Int) -> Int ~ {
     if mb != 0 {
-        dSt = intrinsic::atomicStore32(mb + 72, 3, 2);
-        dWk = sysFutexWakeOne(mb + 72);
+        stateAddr = mb + ioCtxOffState();
+        dSt = intrinsic::atomicStore32(stateAddr, ioCtxStateStop(), 2);
+        dWk = sysFutexWakeOne(stateAddr);
     };
     return 0;
 };
@@ -859,37 +870,38 @@ fn callInprocWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     mb = w.mailbox;
     reqLen = size(&reqBytes.bytes);
     if !w.ok || w.closed.get() || mb = 0 || reqLen <= 0 { return bad; };
-    // Atomically claim IDLE (0) or RESP (2) -> BUSY (6) so concurrent calls on cloned handles never race.
-    st0 = intrinsic::atomicLoad32(mb + 72, 1);
-    if st0 != 0 && st0 != 2 { return bad; };
-    if intrinsic::atomicCmpXchg32(mb + 72, st0, 6, 3, 1) != st0 { return bad; };
+    stateAddr = mb + ioCtxOffState();
+    // Atomically claim IDLE or RESP -> BUSY so concurrent calls on cloned handles never race.
+    st0 = intrinsic::atomicLoad32(stateAddr, 1);
+    if st0 != ioCtxStateIdle() && st0 != ioCtxStateResp() { return bad; };
+    if intrinsic::atomicCmpXchg32(stateAddr, st0, ioCtxStateBusy(), 3, 1) != st0 { return bad; };
     inPtr = listByteSlicePtr(&reqBytes.bytes, 0, reqLen);
-    d0 = intrinsic::rawStoreInt(mb, inPtr);
-    d1 = intrinsic::rawStoreInt(mb + 8, reqLen);
-    d2 = intrinsic::rawStoreInt(mb + 16, 0);
-    d3 = intrinsic::rawStoreInt(mb + 32, 0);
-    d4 = intrinsic::rawStoreInt(mb + 56, 0);
-    d5 = intrinsic::rawStoreInt(mb + 88, 0);
-    dReq = intrinsic::atomicStore32(mb + 72, 1, 2);
-    dWk = sysFutexWakeOne(mb + 72);
-    st = intrinsic::atomicLoad32(mb + 72, 1);
-    while st = 1 [{ }] ~ {
-        dWt = sysFutexWait(mb + 72, 1);
-        st = intrinsic::atomicLoad32(mb + 72, 1);
+    d0 = intrinsic::rawStoreInt(mb + ioCtxOffInPtr(), inPtr);
+    d1 = intrinsic::rawStoreInt(mb + ioCtxOffInLen(), reqLen);
+    d2 = intrinsic::rawStoreInt(mb + ioCtxOffInPos(), 0);
+    d3 = intrinsic::rawStoreInt(mb + ioCtxOffOutLen(), 0);
+    d4 = intrinsic::rawStoreInt(mb + ioCtxOffErrLen(), 0);
+    d5 = intrinsic::rawStoreInt(mb + ioCtxOffIoFailed(), 0);
+    dReq = intrinsic::atomicStore32(stateAddr, ioCtxStateReq(), 2);
+    dWk = sysFutexWakeOne(stateAddr);
+    st = intrinsic::atomicLoad32(stateAddr, 1);
+    while st = ioCtxStateReq() [{ }] ~ {
+        dWt = sysFutexWait(stateAddr, ioCtxStateReq());
+        st = intrinsic::atomicLoad32(stateAddr, 1);
     };
     // Clear borrowed input pointer immediately once worker stops reading it.
-    dC0 = intrinsic::rawStoreInt(mb, 0);
-    dC1 = intrinsic::rawStoreInt(mb + 8, 0);
-    dC2 = intrinsic::rawStoreInt(mb + 16, 0);
-    ioFailed = intrinsic::rawLoadInt(mb + 88);
-    if (st != 2 && st != 5) || ioFailed != 0 {
+    dC0 = intrinsic::rawStoreInt(mb + ioCtxOffInPtr(), 0);
+    dC1 = intrinsic::rawStoreInt(mb + ioCtxOffInLen(), 0);
+    dC2 = intrinsic::rawStoreInt(mb + ioCtxOffInPos(), 0);
+    ioFailed = intrinsic::rawLoadInt(mb + ioCtxOffIoFailed());
+    if (st != ioCtxStateResp() && st != ioCtxStateExited()) || ioFailed != 0 {
         dP0 = poisonInprocMailbox(mb);
         return bad;
     };
-    outBuf = intrinsic::rawLoadInt(mb + 24);
-    outLen = intrinsic::rawLoadInt(mb + 32);
-    errBuf = intrinsic::rawLoadInt(mb + 48);
-    errLen = intrinsic::rawLoadInt(mb + 56);
+    outBuf = intrinsic::rawLoadInt(mb + ioCtxOffOutBuf());
+    outLen = intrinsic::rawLoadInt(mb + ioCtxOffOutLen());
+    errBuf = intrinsic::rawLoadInt(mb + ioCtxOffErrBuf());
+    errLen = intrinsic::rawLoadInt(mb + ioCtxOffErrLen());
     outStr = copyRawBufToString(outBuf, outLen);
     errStr = copyRawBufToString(errBuf, errLen);
     // Reclaim large response capture buffers (>1 MiB) immediately after copying out.
@@ -1032,7 +1044,7 @@ fn callF0Worker(w: &Worker, req: &String) -> ExecOut ~ {
     d0 = framed.pushStr(req);
     d1 = framed.pushStrView("end-request\n");
     if w.directF0 {
-        return callDirectOneShot(11, &framed);
+        return callDirectOneShot(threadModeOneShotF0(), &framed);
     };
     return callWorkerRaw(w, &framed);
 };
@@ -1041,7 +1053,7 @@ fn callE0Worker(w: &Worker, body: &String) -> ExecOut ~ {
         return ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     };
     if w.directE0 {
-        return callDirectOneShot(12, body);
+        return callDirectOneShot(threadModeOneShotE0(), body);
     };
     lines = countNewlines(body);
     n = size(&body.bytes);

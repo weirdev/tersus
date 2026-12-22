@@ -1,3 +1,5 @@
+attributes #0 = { nounwind }
+
 declare void @tersus_freestanding_start(i64, i64) noreturn
 
 @tersus_entry_checked_flag = weak dso_local global i64 0
@@ -8,14 +10,14 @@ entry:
     unreachable
 }
 
-define void @tersus_entry_thunk(i64 %sp) noreturn {
+define void @tersus_entry_thunk(i64 %sp) noreturn #0 {
 entry:
     %chk = load i64, ptr @tersus_entry_checked_flag
     call void @tersus_freestanding_start(i64 %sp, i64 %chk)
     unreachable
 }
 
-define ptr @memcpy(ptr %dst, ptr %src, i64 %n) nobuiltin {
+define ptr @memcpy(ptr %dst, ptr %src, i64 %n) nobuiltin #0 {
 entry:
     %empty = icmp eq i64 %n, 0
     br i1 %empty, label %done, label %copy
@@ -26,7 +28,7 @@ done:
     ret ptr %dst
 }
 
-define ptr @memmove(ptr %dst, ptr %src, i64 %n) nobuiltin {
+define ptr @memmove(ptr %dst, ptr %src, i64 %n) nobuiltin #0 {
 entry:
     %empty = icmp eq i64 %n, 0
     %same = icmp eq ptr %dst, %src
@@ -53,7 +55,7 @@ done:
     ret ptr %dst
 }
 
-define ptr @memset(ptr %dst, i32 %c, i64 %n) nobuiltin {
+define ptr @memset(ptr %dst, i32 %c, i64 %n) nobuiltin #0 {
 entry:
     %empty = icmp eq i64 %n, 0
     br i1 %empty, label %done, label %fill
@@ -72,28 +74,28 @@ declare i64 @tersus_linux_thread_free_stack(i64) nounwind
 declare i64 @tersus_linux_thread_join(i64) nounwind
 @tersus_rt_state = external global [2048 x i64], align 16
 
-define weak dso_local void @tersus_alloc_thread_exit() nounwind {
+define weak dso_local void @tersus_alloc_thread_exit() nounwind #0 {
 entry:
     ret void
 }
-define weak dso_local i64 @tersus_inproc_worker_exited(i64 %mb) nounwind {
+define weak dso_local i64 @tersus_inproc_worker_exited(i64 %mb) nounwind #0 {
 entry:
     ret i64 0
 }
-define weak dso_local { ptr } @__tersus_unit_e0_direct({ ptr } %pair) nounwind {
+define weak dso_local { ptr } @__tersus_unit_e0_direct({ ptr } %pair) nounwind #0 {
 entry:
     ret { ptr } %pair
 }
-define weak dso_local i64 @__tersus_unit_f0_oneshot() nounwind {
+define weak dso_local i64 @__tersus_unit_f0_oneshot() nounwind #0 {
 entry:
     ret i64 -1
 }
-define weak dso_local i64 @__tersus_unit_e0_oneshot() nounwind {
+define weak dso_local i64 @__tersus_unit_e0_oneshot() nounwind #0 {
 entry:
     ret i64 -1
 }
 
-define ptr @tersus_tls_cache_slot() nounwind {
+define ptr @tersus_tls_cache_slot() nounwind #0 {
 entry:
     %self = call i64 asm "movq %fs:0, %rax", "={rax}"()
     %slot = add i64 %self, 8
@@ -101,7 +103,7 @@ entry:
     ret ptr %p
 }
 
-define ptr @tersus_tls_io_slot() nounwind {
+define ptr @tersus_tls_io_slot() nounwind #0 {
 entry:
     %self = call i64 asm "movq %fs:0, %rax", "={rax}"()
     %slot = add i64 %self, 16
@@ -109,7 +111,7 @@ entry:
     ret ptr %p
 }
 
-define internal i64 @tersus_inproc_worker_trampoline(i64 %mb) nounwind {
+define internal i64 @tersus_inproc_worker_trampoline(i64 %mb) nounwind #0 {
 entry:
     %p_act = getelementptr [2048 x i64], ptr @tersus_rt_state, i64 0, i64 1821
     %prev_act = atomicrmw add ptr %p_act, i64 1 acq_rel
@@ -135,7 +137,7 @@ finish:
     ret i64 %res
 }
 
-define internal void @tersus_linux_thread_trampoline(i64 %ctrl) nounwind {
+define internal void @tersus_linux_thread_trampoline(i64 %ctrl) nounwind #0 {
 entry:
     %p = inttoptr i64 %ctrl to ptr
     %p_fn = getelementptr i64, ptr %p, i64 1
@@ -149,7 +151,7 @@ entry:
     ret void
 }
 
-define i64 @tersus_thread_spawn(ptr %fn, i64 %arg, i64 %mode) nounwind {
+define i64 @tersus_thread_spawn(ptr %fn, i64 %arg, i64 %mode) nounwind #0 {
 entry:
     %is_linux = icmp eq i64 %mode, 0
     %is_auto = icmp eq i64 %mode, -1
@@ -188,7 +190,7 @@ fail:
     ret i64 0
 }
 
-define i64 @tersus_thread_join(i64 %handle, i64 %mode) nounwind {
+define i64 @tersus_thread_join(i64 %handle, i64 %mode) nounwind #0 {
 entry:
     %is_e0 = icmp eq i64 %mode, 10
     br i1 %is_e0, label %do_e0, label %chk_f0

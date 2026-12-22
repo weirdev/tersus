@@ -1,7 +1,18 @@
 import std::env { arg };
 import std::process { id };
 import std::fs::fs { symlink };
-import std::sys::mem { rtStateWordCount, slotThreadsStarted };
+import std::sys::mem {
+    rtStateWordCount, slotThreadsStarted,
+    threadModeAuto, threadModeLinux, threadModePosix, threadModeInprocWorker,
+    threadModeDirectE0, threadModeOneShotF0, threadModeOneShotE0,
+    tlsOffCache, tlsOffIo,
+    ioCtxPageBytes, ioCtxOffInPtr, ioCtxOffInLen, ioCtxOffInPos,
+    ioCtxOffOutBuf, ioCtxOffOutLen, ioCtxOffOutCap,
+    ioCtxOffErrBuf, ioCtxOffErrLen, ioCtxOffErrCap,
+    ioCtxOffState, ioCtxOffUnitFn, ioCtxOffIoFailed,
+    ioCtxStateIdle, ioCtxStateReq, ioCtxStateResp, ioCtxStateStop,
+    ioCtxStateInit, ioCtxStateExited, ioCtxStateBusy, ioCtxStateOneShot
+};
 import std::sys::exit { rtEntryFinish };
 import std::io { Cursor, IoError, IoErrorKind, Write };
 import data::ast::ast {
@@ -55,9 +66,10 @@ import data::validator::verdict {
 };
 import compiler::os { ExecOut, Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
 import compiler::handoff { parsePackageReplyTextWithIface };
-import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
+import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText, virtualStdMount, virtualStdPrefix };
 import std::future::future { blockOn };
-import compiler::bootstrap::abi { runtimeAbiIr };
+import compiler::bootstrap::abi { hostedEntryShimIr, runtimeAbiIr };
+import compiler::bootstrap { bootstrapUnitSpecs, findBootstrapUnitSpec, injectFramePointerAll, isBootstrapUnitName, thinLtoJobs };
 import compiler::bootstrap::toolchain { initToolchain };
 import compiler::stddeps::index { addStdUnitToIndex, emptyStdModIndex, extractStdUnitReverseDeps };
 import compiler::stddeps::stddeps { collectProgramStdMods, joinDelimList, manifestListSep, manifestListSepByte, splitDelimList };
@@ -546,6 +558,89 @@ fn testErasedRowMerge() -> String ~ {
     if get(&merged.blocks, 1).lines != get(&erased.blocks, 1).lines {
         return String::fromStr("erased-row merge lost the erased tail or terminator");
     };
+    return String::new();
+};
+
+fn testPhase18a(emittedIr: &String) -> String ~ {
+    // 1. C1: shared IoCtx byte offsets (0..88, 8-byte aligned), state codes (0..7), ThreadMode, and TLS offsets
+    if ioCtxPageBytes() != 4096
+        || ioCtxOffInPtr() != 0 || ioCtxOffInLen() != 8 || ioCtxOffInPos() != 16
+        || ioCtxOffOutBuf() != 24 || ioCtxOffOutLen() != 32 || ioCtxOffOutCap() != 40
+        || ioCtxOffErrBuf() != 48 || ioCtxOffErrLen() != 56 || ioCtxOffErrCap() != 64
+        || ioCtxOffState() != 72 || ioCtxOffUnitFn() != 80 || ioCtxOffIoFailed() != 88 {
+        return String::fromStr("Phase 18a: std::sys::mem IoCtx byte-offset layout mismatch");
+    };
+    if ioCtxStateIdle() != 0 || ioCtxStateReq() != 1 || ioCtxStateResp() != 2 || ioCtxStateStop() != 3
+        || ioCtxStateInit() != 4 || ioCtxStateExited() != 5 || ioCtxStateBusy() != 6 || ioCtxStateOneShot() != 7 {
+        return String::fromStr("Phase 18a: std::sys::mem IoCtx state code mismatch");
+    };
+    if threadModeAuto() != 0 - 1 || threadModeLinux() != 0 || threadModePosix() != 1 || threadModeInprocWorker() != 2
+        || threadModeDirectE0() != 10 || threadModeOneShotF0() != 11 || threadModeOneShotE0() != 12
+        || tlsOffCache() != 8 || tlsOffIo() != 16 {
+        return String::fromStr("Phase 18a: std::sys::mem ThreadMode or TLS offset mismatch");
+    };
+
+    // 2. C1: runtimeAbiIr omits redundant @tersus_inproc_worker_exited adapter and emits #0 on adapters
+    abiIr = runtimeAbiIr();
+    if abiIr.contains("@tersus_inproc_worker_exited") || abiIr.contains("@__tersus_rt_inproc_worker_exited") {
+        return String::fromStr("Phase 18a: runtimeAbiIr still contains redundant tersus_inproc_worker_exited adapter");
+    };
+    if !abiIr.contains("define void @tersus_freestanding_start(i64 %sp, i64 %checked) noreturn #0 {")
+        || !abiIr.contains("add i64 %self, 16\n")
+        || !abiIr.contains("add i64 %self, 8\n") {
+        return String::fromStr("Phase 18a: runtimeAbiIr missing #0 or TLS offset");
+    };
+    hIr = hostedEntryShimIr(false);
+    if !hIr.contains("attributes #0 = { nounwind }\n") || !hIr.contains("define i64 @tersus_thread_spawn(ptr %fn, i64 %arg, i64 %mode) nounwind #0 {") {
+        return String::fromStr("Phase 18a: hostedEntryShimIr missing #0 attribute group");
+    };
+
+    // 3. C3: emitted IR carries single attributes #0 = { nounwind } + #0 on defines, and injectFramePointerAll rewrites only that line
+    if !emittedIr.contains("attributes #0 = { nounwind }\n") || !emittedIr.contains(" #0 {\n") {
+        return String::fromStr("Phase 18a: emitted LLVM IR missing attributes #0 = { nounwind } or define ... #0 {");
+    };
+    sampleIr = String::fromStr("; @tersus-hdr-begin\n@.str = private unnamed_addr constant [28 x i8] c\"attributes #0 = { nounwind }\"\nattributes #0 = { nounwind }\n; @tersus-hdr-end\ndefine hidden i64 @f() nounwind #0 {\nentry:\n    ret i64 1\n}\n");
+    rewritten = injectFramePointerAll(&sampleIr);
+    if !rewritten.contains("\nattributes #0 = { nounwind \"frame-pointer\"=\"all\" }\n")
+        || rewritten.contains("\nattributes #0 = { nounwind }\n")
+        || !rewritten.contains("c\"attributes #0 = { nounwind }\"")
+        || !rewritten.contains("define hidden i64 @f() nounwind #0 {\n") {
+        return String::fromStr("Phase 18a: injectFramePointerAll did not cleanly rewrite only standalone attributes #0 line");
+    };
+    noAttrIr = String::fromStr("@tersus_entry_checked_flag = dso_local global i64 1\n");
+    if injectFramePointerAll(&noAttrIr) != noAttrIr {
+        return String::fromStr("Phase 18a: injectFramePointerAll altered IR without attributes #0 line");
+    };
+
+    // 4. C4: centralized virtual std mount prefix, BootstrapUnitSpec table, and ThinLTO jobs helper
+    if !virtualStdMount().same("<std>") || !virtualStdPrefix().same("<std>/") {
+        return String::fromStr("Phase 18a: virtualStdMount / virtualStdPrefix mismatch");
+    };
+    specs = bootstrapUnitSpecs();
+    if size(&specs) != 4
+        || !isBootstrapUnitName("compiler")
+        || !isBootstrapUnitName("frontend")
+        || !isBootstrapUnitName("emitter")
+        || !isBootstrapUnitName("runtime")
+        || isBootstrapUnitName("bogus") {
+        return String::fromStr("Phase 18a: bootstrapUnitSpecs table membership mismatch");
+    };
+    cSpecOpt = findBootstrapUnitSpec("compiler");
+    rSpecOpt = findBootstrapUnitSpec("runtime");
+    if cSpecOpt is Option::None || rSpecOpt is Option::None {
+        return String::fromStr("Phase 18a: findBootstrapUnitSpec lookup failed");
+    };
+    cSpec = (cSpecOpt as Option::Some).value;
+    rSpec = (rSpecOpt as Option::Some).value;
+    if !cSpec.emitOpts.symbolPrefix.eqStr("c1_") || !cSpec.emitOpts.entrySymbol.eqStr("__tersus_unit_compiler") || cSpec.emitOpts.omitDecls
+        || !rSpec.emitOpts.runtimeUnit || !rSpec.noPrelude {
+        return String::fromStr("Phase 18a: BootstrapUnitSpec fields mismatch");
+    };
+    jobs = thinLtoJobs();
+    if jobs < 1 || jobs > 64 {
+        return String::fromStr("Phase 18a: thinLtoJobs out of range");
+    };
+
     return String::new();
 };
 
@@ -3514,6 +3609,11 @@ fn testAll() -> Int ~ {
 
     erasedRowErr = testErasedRowMerge();
     if size(&erasedRowErr.bytes) > 0 { return fail(&erasedRowErr); };
+
+    p18aErr = testPhase18a(&emRes.stdout);
+    if size(&p18aErr.bytes) > 0 {
+        return fail(&p18aErr);
+    };
 
     p15bErr = testPhase15b();
     if size(&p15bErr.bytes) > 0 {

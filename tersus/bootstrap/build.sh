@@ -51,7 +51,7 @@ if [ "${TERSUS_PROFILE_BUILD:-0}" = "1" ] || [ "${TERSUS_PROFILE_BUILD:-0}" = "t
 fi
 
 if [ "$PROFILE_BUILD" -eq 1 ]; then
-    awk '/^define / && /\{[ \t]*$/ && index($0, "\"frame-pointer\"") == 0 { sub(/\{[ \t]*$/, "\"frame-pointer\"=\"all\" {") } { print }' "$RUNTIME_SEED" > "$TMP/runtime_prof.ll"
+    awk '$0 == "attributes #0 = { nounwind }" { print "attributes #0 = { nounwind \"frame-pointer\"=\"all\" }"; next } { print }' "$RUNTIME_SEED" > "$TMP/runtime_prof.ll"
     RUNTIME_INPUT="$TMP/runtime_prof.ll"
 else
     RUNTIME_INPUT="$RUNTIME_SEED"
@@ -59,7 +59,7 @@ fi
 
 if [ "$JOBS" -le 1 ]; then
     if [ "$PROFILE_BUILD" -eq 1 ]; then
-        awk '/^define / && /\{[ \t]*$/ && index($0, "\"frame-pointer\"") == 0 { sub(/\{[ \t]*$/, "\"frame-pointer\"=\"all\" {") } { print }' "$TERSUS_SEED" > "$TMP/tersus_prof.ll"
+        awk '$0 == "attributes #0 = { nounwind }" { print "attributes #0 = { nounwind \"frame-pointer\"=\"all\" }"; next } { print }' "$TERSUS_SEED" > "$TMP/tersus_prof.ll"
         TERSUS_INPUT="$TMP/tersus_prof.ll"
     else
         TERSUS_INPUT="$TERSUS_SEED"
@@ -91,26 +91,23 @@ else
     fi
 
     mkdir -p "$TMP/chunks"
-    # Two-pass streaming awk split (O(N) memory/time vs O(L^2) string concat) with LPT chunking.
+    # Two-pass streaming awk split keyed off mir/emit's `; @tersus-hdr-*` and `; @tersus-fn` markers with LPT chunking.
     awk -v outdir="$TMP/chunks" -v N="$CHUNKS" -v prof="$PROFILE_BUILD" '
         FNR == NR {
-            if (/^declare / || /^@tersus_rt_state =/ || (/^@/ && index($0, "= private unnamed_addr constant ") > 0)) { next }
-            if (/^define /) {
+            if ($0 == "; @tersus-hdr-begin") { in_hdr = 1; next }
+            if ($0 == "; @tersus-hdr-end") { in_hdr = 0; next }
+            if (in_hdr) { next }
+            if (index($0, "; @tersus-fn ") == 1) {
                 in_fn = 1
                 nfuncs++
-                line = $0
-                sub(/^define internal /, "define hidden ", line)
-                sig = line
-                sub(/ \{[ \t]*$/, "", sig)
-                sub(/^define /, "declare ", sig)
-                decls[nfuncs] = sig
-                lines_of[nfuncs] = 1
+                decl = substr($0, 14)
+                sub(/^declare internal /, "declare hidden ", decl)
+                decls[nfuncs] = decl
+                lines_of[nfuncs] = 0
                 next
             }
-            if (in_fn) {
-                lines_of[nfuncs]++
-                if ($0 == "}") in_fn = 0
-            }
+            if ($0 == "; @tersus-fn-end") { in_fn = 0; next }
+            if (in_fn) { lines_of[nfuncs]++ }
             next
         }
         FNR == 1 {
@@ -144,34 +141,35 @@ else
                 printf "\n" > cf[c]
             }
             cur_fn = 0
+            in_hdr = 0
             in_fn = 0
-            pending = ""
         }
-        /^declare / || /^@tersus_rt_state =/ || (/^@/ && index($0, "= private unnamed_addr constant ") > 0) {
-            for (c = 0; c < N; c++) printf "%s\n", $0 > cf[c]
+        $0 == "; @tersus-hdr-begin" { in_hdr = 1; next }
+        $0 == "; @tersus-hdr-end" { in_hdr = 0; next }
+        in_hdr {
+            line = $0
+            if (prof == 1 && line == "attributes #0 = { nounwind }") {
+                line = "attributes #0 = { nounwind \"frame-pointer\"=\"all\" }"
+            }
+            for (c = 0; c < N; c++) printf "%s\n", line > cf[c]
             next
         }
-        /^@/ { pending = pending $0 "\n"; next }
-        /^define / {
+        index($0, "; @tersus-fn ") == 1 {
             in_fn = 1
             cur_fn++
             target = cf[fn_chunk[cur_fn]]
+            next
+        }
+        $0 == "; @tersus-fn-end" { in_fn = 0; next }
+        in_fn {
             line = $0
-            sub(/^define internal /, "define hidden ", line)
-            if (prof == 1 && index(line, "\"frame-pointer\"") == 0) {
-                sub(/\{[ \t]*$/, "\"frame-pointer\"=\"all\" {", line)
+            if (index(line, "define internal ") == 1) {
+                sub(/^define internal /, "define hidden ", line)
             }
-            if (pending != "") { printf "%s", pending > target; pending = "" }
             printf "%s\n", line > target
             next
         }
-        in_fn {
-            printf "%s\n", $0 > target
-            if ($0 == "}") in_fn = 0
-            next
-        }
         END {
-            if (pending != "") printf "%s", pending > cf[0]
             for (c = 0; c < N; c++) close(cf[c])
         }
     ' "$TERSUS_SEED" "$TERSUS_SEED"
@@ -204,7 +202,17 @@ else
     fi
 
     if [ "$use_thinlto" -eq 1 ]; then
-        "$CLANG" -fuse-ld=lld -flto=thin "-Wl,--thinlto-jobs=$JOBS" -nostdlib -static \
+        THINLTO_JOBS=$JOBS
+        case "${TERSUS_THINLTO_JOBS:-}" in
+            ''|*[!0-9]*) ;;
+            *)
+                _tj=$(printf '%s' "$TERSUS_THINLTO_JOBS" | sed 's/^0*//')
+                if [ -n "$_tj" ] && [ "${#_tj}" -le 2 ] && [ "$_tj" -ge 1 ] && [ "$_tj" -le 64 ]; then
+                    THINLTO_JOBS=$_tj
+                fi
+                ;;
+        esac
+        "$CLANG" -fuse-ld=lld -flto=thin "-Wl,--thinlto-jobs=$THINLTO_JOBS" -nostdlib -static \
             -o "$OUT.tmp.$$" "$TMP/chunks"/chunk_*.o "$TMP/runtime.o" "$TMP/entry.o"
     else
         "$CLANG" -nostdlib -static \

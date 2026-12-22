@@ -39,7 +39,8 @@ Opt-in compiler diagnostics (disabled by default with zero stderr output):
 
 - `TERSUS_PROFILE=1`: prints top-level `[PROF]` timings plus sub-phase `[PROF:F0]` (`fe_pkg_decls`, `fe_elaborate:<mod>`, `fe_lower:<mod>`) and `[PROF:E0]` (`moves_*`, `link_*`, `emit_*`, `opt_*`, `ir_*`) timings to stderr.
 - `TERSUS_ALLOC_STATS=1`: appends per-phase runtime allocation counts and bytes (`allocs=... bytes=... frees=... large=.../...`) to `[PROF:F0]` / `[PROF:E0]` lines.
-- `TERSUS_PROFILE_BUILD=1`: attaches `"frame-pointer"="all"` to LLVM IR `define` headers and compiles with `-g1` in `bootstrap/build.sh` and native clang invocations for `perf`/`gdb` stack unwinding.
+- `TERSUS_PROFILE_BUILD=1`: rewrites the module `attributes #0 = { nounwind }` line to include `"frame-pointer"="all"` and compiles with `-g1` in `bootstrap/build.sh` and native clang invocations for `perf`/`gdb` stack unwinding.
+- `TERSUS_THINLTO_JOBS=<1..64>`: overrides the ThinLTO link job count in native builds (default `8`) and `bootstrap/build.sh` (default `$JOBS`); invalid or out-of-range values fall back to the default.
 - `TERSUS_DUMP_PASS_DIR=<dir>`: writes self-contained `F0`/`E0` wire requests (`<pid>_<seq>_<fe|em>_<label>.req`, expanding cached `data-use` and `unit-use` entries so dumped passes are standalone and unique across forked workers) into `<dir>`. Replay any single dumped pass directly with:
   ```sh
   ./tersus replay-pass <fe|em> <req-file> [-o <out-file>]

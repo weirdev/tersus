@@ -1,6 +1,6 @@
 import std::cell { RefCell };
 import std::env { args };
-import std::sys::mem { rtWordAddr, slotDumpSeq };
+import std::sys::mem { rtWordAddr, slotDumpSeq, threadModeDirectE0 };
 import std::core::storage { listDataAddr, listPopValue, listReplace };
 import std::sys::alloc { systemTrimHeap };
 import std::sys::exit { rtEntryFinish };
@@ -45,7 +45,7 @@ import compiler::os {
     unlinkPath, writeFileAtomic,
     writeFileMode, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
 };
-import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, findPackageRoot, quoteWire };
+import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, findPackageRoot, quoteWire, virtualStdPrefix };
 import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LangItemRow, LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, extractLangItems, programHasPackClosure };
 import compiler::stddeps::index { StdModIndex, addStdUnitToIndex, emptyStdModIndex, extractStdUnitReverseDeps };
@@ -53,7 +53,7 @@ import compiler::stddeps::stddeps { collectProgramStdMods, joinDelimList, manife
 import compiler::proof { EncodedBatch, EncodedFrame, EncodedFrameSpan, EncodedFrameView, PrepResult, Verdict, extractModelStorage, packFramesBatch, packFrameViewsBatch, parseEncodedFrames, parseValidatorVerdict, prepareProofView };
 import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
 import compiler::bootstrap::abi { assembleRuntimeCoreIr, combineUnifiedSeed };
-import compiler::bootstrap { StatusOut, Toolchain, buildAndRunIrCaptured, combineUnifiedSeedFiles, materializeExecutable, runtimeImportSource, statusErr, statusOk };
+import compiler::bootstrap { BootstrapUnitSpec, EmitUnitOpts, StatusOut, Toolchain, bootstrapUnitEmitOpts, buildAndRunIrCaptured, combineUnifiedSeedFiles, defaultEmitUnitOpts, findBootstrapUnitSpec, isBootstrapUnitName, materializeExecutable, runtimeImportSource, statusErr, statusOk };
 import compiler::bootstrap::toolchain { initToolchain, profileBuildEnabled };
 import compiler::testrunner { TestCase, TestFile, parseNonNegInt };
 
@@ -171,54 +171,46 @@ fn profLogDur<'a>(prof: Bool, phase: Str<'a>, durMs: Int) -> Int ~ {
     d5 = line.printError();
     return 0;
 };
-fn isCoroTypeBaseName(name: &String) -> Bool ~ {
-    bs = &name.bytes;
-    n = size(bs);
-    cut = n;
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm cut >= 0; affirm cut <= n; }] shrinks n - i {
-        if get(bs, i) = toByte(60) { cut = i; i = n; } else { i = i + 1; };
-    };
-    base = name.sub(0, cut);
-    return base.endsWith("$State") || base.endsWith("$Future") || base.endsWith("$Spec");
+enum E0Opcode {
+    FinishLowered,
+    CheckSpawns,
+    LinkMergeCopies,
+    ValEncode,
+    FusedEmit,
 };
-fn programNeedsSpawnCheck(p: &FullProgram) -> Bool ~ {
-    for ti in 0..size(&p.types) {
-        if isCoroTypeBaseName(&(*(&get(p.types, ti))).name) { return true; };
+impl Clone for E0Opcode { };
+impl Copy for E0Opcode { };
+impl Eq for E0Opcode { };
+
+fn e0OpcodeInt(op: E0Opcode) -> Int [{ }] [{ }] {
+    match op {
+        E0Opcode::FinishLowered => { return 1; },
+        E0Opcode::CheckSpawns => { return 2; },
+        E0Opcode::LinkMergeCopies => { return 3; },
+        E0Opcode::ValEncode => { return 4; },
+        E0Opcode::FusedEmit => { return 6; },
     };
-    for gi in 0..size(&p.generics) {
-        if isCoroTypeBaseName(&(*(&get(p.generics, gi))).name) { return true; };
+};
+
+fn e0OpcodeShouldTrimHeap(op: Int) -> Bool [{ }] [{ }] {
+    return op = e0OpcodeInt(E0Opcode::LinkMergeCopies)
+        || op = e0OpcodeInt(E0Opcode::ValEncode)
+        || op = e0OpcodeInt(E0Opcode::FusedEmit);
+};
+
+enum ValidatorMode {
+    VerifyPruned,
+    VerifyPackPruned,
+};
+impl Clone for ValidatorMode { };
+impl Copy for ValidatorMode { };
+impl Eq for ValidatorMode { };
+
+fn validatorModeInt(mode: ValidatorMode) -> Int [{ }] [{ }] {
+    match mode {
+        ValidatorMode::VerifyPruned => { return 1; },
+        ValidatorMode::VerifyPackPruned => { return 2; },
     };
-    for f in &p.functions {
-        for b in &f.blocks {
-            for row in &b.lines {
-                if wordIs(row, 0, "assign") && ((wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask")) || wordIs(row, 2, "packclosure")) {
-                    return true;
-                };
-            };
-        };
-    };
-    for b in &p.entry.blocks {
-        for row in &b.lines {
-            if wordIs(row, 0, "assign") && ((wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask")) || wordIs(row, 2, "packclosure")) {
-                return true;
-            };
-        };
-    };
-    h = &p.entry.header;
-    n = size(h);
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if wordIs(h, i, "returns") {
-            if wordIs(h, i + 1, "none") { return false; };
-            if wordIs(h, i + 1, "some") && (wordIs(h, i + 2, "int") || wordIs(h, i + 2, "bool") || wordIs(h, i + 2, "byte")) {
-                return false;
-            };
-            return true;
-        };
-        i = i + 1;
-    };
-    return true;
 };
 fn parseFullText(text: &String) -> ParsedFull ~ {
     tv = text.asStr();
@@ -349,20 +341,20 @@ fn finishWorkersCount(nUnits: Int) -> Int ~ {
     return workers;
 };
 
-// Zero-copy typed synchronous call into emitter (E1) via @__tersus_unit_e0_direct (mode = 10).
+// Zero-copy typed synchronous call into emitter (E1) via @__tersus_unit_e0_direct.
 // Runs directly on caller's thread with zero serialization, zero thread spawn, and zero futexes.
 fn callE0Direct(req: E0DirectReq) -> E0DirectResp ~ {
     op = req.op;
     let boxList: List<Box<E0DirectPair>> = [Box::new(E0DirectPair { req: req, resp: emptyE0DirectResp() })];
     slotPtr = listDataAddr(&mut boxList);
-    dCall = intrinsic::threadJoin(slotPtr, 10);
+    dCall = intrinsic::threadJoin(slotPtr, threadModeDirectE0());
     if size(&boxList) = 0 { return emptyE0DirectResp(); };
     (rem, resBox) = listPopValue(boxList);
     E0DirectPair { req: unusedReq, resp: resp } = Box::unbox(resBox);
     if !resp.ok && size(&resp.error.bytes) = 0 {
         resp.error = String::fromStr("direct E0 entry unavailable");
     };
-    if op = 3 || op = 4 || op = 6 {
+    if e0OpcodeShouldTrimHeap(op) {
         dTr = systemTrimHeap();
     };
     return resp;
@@ -393,7 +385,7 @@ fn finishUnitsSeq(e0: &Worker, units: &mut List<ElaboratedUnit>) -> FinishUnitsO
         let outP: List<FullProgram> = List::withCapacity(nUnits);
         for i in 0..nUnits {
             prog = takeUnitProgram(units, i);
-            req = e0ReqProgram(1, prog);
+            req = e0ReqProgram(e0OpcodeInt(E0Opcode::FinishLowered), prog);
             resp = callE0Direct(req);
             if !resp.ok { return FinishUnitsOut { ok: false, error: "Lowering failed: ".concatString(&resp.error), mirs: empty, progs: emptyP, hasProgs: false }; };
             outP.push(resp.program);
@@ -444,7 +436,7 @@ fn runFinishThreadWorker(exePath: &String, useDirectE0: Bool, workCh: MpmcChanne
             wr = workCh.recv();
             if wr is RecvResult::Value {
                 item = (wr as RecvResult::Value).value;
-                req = e0ReqProgram(1, item.prog);
+                req = e0ReqProgram(e0OpcodeInt(E0Opcode::FinishLowered), item.prog);
                 resp = callE0Direct(req);
                 if !resp.ok {
                     dSd1 = resCh.send(FinishItem { idx: item.idx, ok: false, error: "Lowering failed: ".concatString(&resp.error), mir: String::new(), prog: noFull(), hasProg: false, workerDone: false });
@@ -519,7 +511,7 @@ fn drainDirectFinishWork(workCh: &MpmcChannel<FinishWork>, outP: &mut List<FullP
         wr = workCh.recv();
         if wr is RecvResult::Value {
             item = (wr as RecvResult::Value).value;
-            resp = callE0Direct(e0ReqProgram(1, item.prog));
+            resp = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::FinishLowered), item.prog));
             if !resp.ok {
                 return DrainFinishOut { ok: false, error: "Lowering failed: ".concatString(&resp.error), drained: drained };
             };
@@ -976,10 +968,12 @@ fn renderFinishedProgsToMirs(progs: &List<FullProgram>) -> (Bool, List<String>) 
 
 fn stdCatalogModules(snap: &StdSnapshot) -> List<String> ~ {
     let names: List<String> = [];
+    pref = virtualStdPrefix();
+    pLen = pref.bytes.len;
     for i in 0..snap.dirs.size() {
         d = snap.dirs.entryRef(i);
-        if (*d).key.startsWith("<std>/") && size(&(*d).key.bytes) >= 6 && size(&(*d).value.files) > 0 {
-            path = (*d).key.slice(6, size(&(*d).key.bytes));
+        if (*d).key.startsWith(pref) && size(&(*d).key.bytes) >= pLen && size(&(*d).value.files) > 0 {
+            path = (*d).key.slice(pLen, size(&(*d).key.bytes));
             if importableModulePath(&path) { names.push(logicalModulePath(path)); };
         };
     };
@@ -1445,12 +1439,9 @@ fn finishLinkAndCheckSync(
         dp6D = profLog(prof, "link_receipt", t5D);
         if !rcptD.ok { return linkErr(rcptD.error); };
         t6D = monotonicMs();
-        linkedProgD = rcptD.program;
-        if programNeedsSpawnCheck(&linkedProgD) {
-            spResp = callE0Direct(e0ReqProgram(2, linkedProgD));
-            if !spResp.ok { return linkErr(spResp.error); };
-            linkedProgD = spResp.program;
-        };
+        spResp = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::CheckSpawns), rcptD.program));
+        if !spResp.ok { return linkErr(spResp.error); };
+        linkedProgD = spResp.program;
         dp7D = profLog(prof, "check_spawns", t6D);
         return LinkOut {
             ok: true, error: String::new(),
@@ -1518,11 +1509,9 @@ fn finishLinkAndCheckSync(
     dp6 = profLog(prof, "link_receipt", t5);
     if !rcpt.ok { return linkErr(rcpt.error); };
     t6 = monotonicMs();
-    if programNeedsSpawnCheck(&rcpt.program) {
-        spReq = buildCheckSpawnsReq(&linked.value);
-        sp = runE0(e0, &spReq, "check-spawns");
-        if !sp.ok { return linkErr(sp.error); };
-    };
+    spReq = buildCheckSpawnsReq(&linked.value);
+    sp = runE0(e0, &spReq, "check-spawns");
+    if !sp.ok { return linkErr(sp.error); };
     dp7 = profLog(prof, "check_spawns", t6);
     return LinkOut {
         ok: true, error: String::new(),
@@ -2985,16 +2974,6 @@ fn lowerToPostStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) ->
     return ParsedFull { ok: true, error: String::new(), program: cur };
 };
 
-struct EmitUnitOpts {
-    pub symbolPrefix: String,
-    pub entrySymbol: String,
-    pub externalRtState: Bool,
-    pub omitDecls: Bool,
-    pub runtimeUnit: Bool,
-    pub trustedStd: Bool
-};
-impl Clone for EmitUnitOpts { };
-
 struct EmitOut {
     pub ok: Bool,
     pub error: String,
@@ -3002,31 +2981,6 @@ struct EmitOut {
     pub hosted: Bool
 };
 impl Clone for EmitOut { };
-fn defaultEmitUnitOpts() -> EmitUnitOpts ~ {
-    return EmitUnitOpts {
-        symbolPrefix: String::new(),
-        entrySymbol: String::new(),
-        externalRtState: false,
-        omitDecls: false,
-        runtimeUnit: false,
-        trustedStd: false
-    };
-};
-fn bootstrapUnitEmitOpts<'a>(unit: Str<'a>) -> EmitUnitOpts ~ {
-    if unit.same("compiler") {
-        return EmitUnitOpts { symbolPrefix: String::fromStr("c1_"), entrySymbol: String::fromStr("__tersus_unit_compiler"), externalRtState: false, omitDecls: false, runtimeUnit: false, trustedStd: false };
-    };
-    if unit.same("frontend") {
-        return EmitUnitOpts { symbolPrefix: String::fromStr("f1_"), entrySymbol: String::fromStr("__tersus_unit_frontend"), externalRtState: true, omitDecls: true, runtimeUnit: false, trustedStd: false };
-    };
-    if unit.same("emitter") {
-        return EmitUnitOpts { symbolPrefix: String::fromStr("e1_"), entrySymbol: String::fromStr("__tersus_unit_emitter"), externalRtState: true, omitDecls: true, runtimeUnit: false, trustedStd: false };
-    };
-    if unit.same("runtime") {
-        return EmitUnitOpts { symbolPrefix: String::new(), entrySymbol: String::new(), externalRtState: false, omitDecls: false, runtimeUnit: true, trustedStd: false };
-    };
-    return defaultEmitUnitOpts();
-};
 fn emitErr(msg: String) -> EmitOut ~ {
     return EmitOut { ok: false, error: msg, ir: String::new(), hosted: false };
 };
@@ -3078,12 +3032,12 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     dumpEnvE = getEnvStr("TERSUS_DUMP_PASS_DIR");
     dumpPassE = dumpEnvE.ok && size(&dumpEnvE.value.bytes) > 0;
     if e0.directE0 && !dumpPassE {
-        vMode = if programHasPackClosure(&cur) { 2 } else { 1 };
+        vMode = if programHasPackClosure(&cur) { ValidatorMode::VerifyPackPruned } else { ValidatorMode::VerifyPruned };
         dpSer = profLog(prof, "emit_ser", tSer);
         tE0 = monotonicMs();
         feResp = callE0Direct(e0ReqEmit(
             cur,
-            vMode,
+            validatorModeInt(vMode),
             true,
             opts.externalRtState,
             opts.omitDecls,
@@ -3698,52 +3652,38 @@ fn compileRuntimeToIrIsolated(tc: &Toolchain, toolBin: &String, val: &ValInfo, s
     return statusOk(assembleRuntimeCoreIr(&ir.ir));
 };
 
-struct BootstrapPaths {
-    pub compOpts: CaptureOpts,
-    pub compEntry: String,
-    pub elabOpts: CaptureOpts,
-    pub elabEntry: String,
-    pub emitOpts: CaptureOpts,
-    pub emitEntry: String
-};
-impl Clone for BootstrapPaths { };
-fn makeBootstrapPaths(tc: &Toolchain) -> BootstrapPaths ~ {
-    libDir = joinPathStr(&tc.repoDir, "lib");
-    dataDir = joinPathStr(&libDir, "data");
-    mirDir = joinPathStr(&libDir, "mir");
-    parserDir = joinPathStr(&libDir, "parser");
-    elabDir = joinPathStr(&libDir, "elaborate");
-    emitDir = joinPathStr(&mirDir, "emit");
-    compDir = joinPathStr(&tc.repoDir, "compiler");
-    let elabRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir.clone() }, PkgRoot { name: String::fromStr("parser"), path: parserDir.clone() }];
-    let emitRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir.clone() }];
-    let compRoots: List<PkgRoot> = [PkgRoot { name: String::fromStr("data"), path: dataDir.clone() }, PkgRoot { name: String::fromStr("mir"), path: mirDir.clone() }];
-    return BootstrapPaths {
-        compOpts: CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: compRoots, catalog: String::new() },
-        compEntry: joinPathStr(&compDir, "compiler.tersus"),
-        elabOpts: CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: elabRoots, catalog: String::new() },
-        elabEntry: joinPathStr(&elabDir, "elaborate.tersus"),
-        emitOpts: CaptureOpts { noPrelude: false, stdRoot: tc.stdRoot.clone(), pkgRoots: emitRoots, catalog: String::new() },
-        emitEntry: joinPathStr(&emitDir, "emit.tersus")
+fn captureOptsForUnitSpec(tc: &Toolchain, spec: &BootstrapUnitSpec) -> CaptureOpts ~ {
+    let pkgRoots: List<PkgRoot> = [];
+    n = size(&spec.pkgRootNames);
+    for i in 0..n {
+        if i < size(&spec.pkgRootRelPaths) {
+            rPath = joinPath(&tc.repoDir, get(&spec.pkgRootRelPaths, i));
+            pkgRoots.push(PkgRoot { name: clone(get(&spec.pkgRootNames, i)), path: rPath });
+        };
     };
+    return CaptureOpts { noPrelude: spec.noPrelude, stdRoot: tc.stdRoot.clone(), pkgRoots: pkgRoots, catalog: String::new() };
 };
 
-fn runBootstrapEmitUnit(tc: &Toolchain, val: &ValInfo, bp: &BootstrapPaths, emitSeedOut: &String, modeTarget: &String) -> Int ~ {
-    uIr = if modeTarget.eqStr("compiler") {
-        eo = bootstrapUnitEmitOpts("compiler");
-        er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &bp.compOpts, &bp.compEntry, false, &eo);
-        if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
-    } else if modeTarget.eqStr("frontend") {
-        eo = bootstrapUnitEmitOpts("frontend");
-        er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &bp.elabOpts, &bp.elabEntry, false, &eo);
-        if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
-    } else if modeTarget.eqStr("emitter") {
-        eo = bootstrapUnitEmitOpts("emitter");
-        er = compileEntryToIrIsolatedWithOpts(tc, &tc.e0Path, val, &bp.emitOpts, &bp.emitEntry, false, &eo);
-        if er.ok { statusOk(er.ir) } else { statusErr(er.error) }
-    } else {
-        compileRuntimeToIrIsolated(tc, &tc.e0Path, val, false)
+fn compileBootstrapUnitSpec(tc: &Toolchain, toolBin: &String, val: &ValInfo, spec: &BootstrapUnitSpec) -> StatusOut ~ {
+    if spec.emitOpts.runtimeUnit {
+        return compileRuntimeToIrIsolated(tc, toolBin, val, false);
     };
+    opts = captureOptsForUnitSpec(tc, spec);
+    entry = joinPath(&tc.repoDir, &spec.entryRelPath);
+    er = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, &opts, &entry, false, &spec.emitOpts);
+    if er.ok { return statusOk(er.ir); };
+    return statusErr(er.error);
+};
+
+fn runBootstrapEmitUnit(tc: &Toolchain, val: &ValInfo, emitSeedOut: &String, modeTarget: &String) -> Int ~ {
+    mtv = modeTarget.asStr();
+    specOpt = findBootstrapUnitSpec(mtv);
+    if specOpt is Option::None {
+        d = failLine("unknown bootstrap unit: ", modeTarget);
+        return 1;
+    };
+    spec = (specOpt as Option::Some).value;
+    uIr = compileBootstrapUnitSpec(tc, &tc.e0Path, val, &spec);
     if !uIr.ok { d = failLine("bootstrap unit failed: ", &uIr.error); return 1; };
     uSha = sha256String(&uIr.value);
     modeTarget.print(); ".ll: ".print(); uSha.print(); "\n".print();
@@ -3810,24 +3750,33 @@ fn runBootstrapParallelMode(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool,
     return 0;
 };
 
-fn runBootstrapSeqStage(tc: &Toolchain, toolBin: &String, val: &ValInfo, bp: &BootstrapPaths, stageNum: &String, logUnits: Bool) -> StatusOut ~ {
-    cEo = bootstrapUnitEmitOpts("compiler");
-    cIr = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, &bp.compOpts, &bp.compEntry, false, &cEo);
-    if !cIr.ok { return statusErr("bootstrap C".concatString(stageNum).concatStr(" failed: ").concat(&cIr.error)); };
-    if logUnits { cSha = sha256String(&cIr.ir); "C1.ll: ".print(); cSha.print(); "\n".print(); };
-    fEo = bootstrapUnitEmitOpts("frontend");
-    fIr = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, &bp.elabOpts, &bp.elabEntry, false, &fEo);
-    if !fIr.ok { return statusErr("bootstrap F".concatString(stageNum).concatStr(" failed: ").concat(&fIr.error)); };
-    if logUnits { fSha = sha256String(&fIr.ir); "F1.ll: ".print(); fSha.print(); "\n".print(); };
-    eEo = bootstrapUnitEmitOpts("emitter");
-    eIr = compileEntryToIrIsolatedWithOpts(tc, toolBin, val, &bp.emitOpts, &bp.emitEntry, false, &eEo);
-    if !eIr.ok { return statusErr("bootstrap E".concatString(stageNum).concatStr(" failed: ").concat(&eIr.error)); };
-    if logUnits { eSha = sha256String(&eIr.ir); "E1.ll: ".print(); eSha.print(); "\n".print(); };
-    return statusOk(combineUnifiedSeed(&cIr.ir, &fIr.ir, &eIr.ir));
+fn runBootstrapSeqUnit<'a>(tc: &Toolchain, toolBin: &String, val: &ValInfo, unitName: Str<'a>, stageNum: &String, logUnits: Bool) -> StatusOut ~ {
+    specOpt = findBootstrapUnitSpec(unitName);
+    if specOpt is Option::None { return statusErr("unknown bootstrap unit: ".concat(unitName)); };
+    spec = (specOpt as Option::Some).value;
+    uRes = compileBootstrapUnitSpec(tc, toolBin, val, &spec);
+    if !uRes.ok {
+        return statusErr("bootstrap ".concatString(&spec.logPrefix).concat(stageNum).concatStr(" failed: ").concat(&uRes.error));
+    };
+    if logUnits {
+        uSha = sha256String(&uRes.value);
+        spec.logPrefix.print(); stageNum.print(); ".ll: ".print(); uSha.print(); "\n".print();
+    };
+    return uRes;
 };
 
-fn runBootstrapSequentialMode(tc: &Toolchain, val: &ValInfo, bp: &BootstrapPaths, checkFixpoints: Bool, emitSeedOut: &String) -> Int ~ {
-    s1 = runBootstrapSeqStage(tc, &tc.e0Path, val, bp, String::fromStr("1"), true);
+fn runBootstrapSeqStage(tc: &Toolchain, toolBin: &String, val: &ValInfo, stageNum: &String, logUnits: Bool) -> StatusOut ~ {
+    cRes = runBootstrapSeqUnit(tc, toolBin, val, "compiler", stageNum, logUnits);
+    if !cRes.ok { return cRes; };
+    fRes = runBootstrapSeqUnit(tc, toolBin, val, "frontend", stageNum, logUnits);
+    if !fRes.ok { return fRes; };
+    eRes = runBootstrapSeqUnit(tc, toolBin, val, "emitter", stageNum, logUnits);
+    if !eRes.ok { return eRes; };
+    return statusOk(combineUnifiedSeed(&cRes.value, &fRes.value, &eRes.value));
+};
+
+fn runBootstrapSequentialMode(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String) -> Int ~ {
+    s1 = runBootstrapSeqStage(tc, &tc.e0Path, val, String::fromStr("1"), true);
     if !s1.ok { d = eprintLine(&s1.error); return 1; };
     t1Ir = s1.value;
     t1Sha = sha256String(&t1Ir);
@@ -3859,7 +3808,7 @@ fn runBootstrapSequentialMode(tc: &Toolchain, val: &ValInfo, bp: &BootstrapPaths
 
     vT1 = prewarmValidatorForBin(tc, &t1Bin);
     if !vT1.ok { d = failLine("bootstrap T1 validator certification failed: ", &vT1.error); return 1; };
-    s2 = runBootstrapSeqStage(tc, &t1Bin, &vT1, bp, String::fromStr("2"), false);
+    s2 = runBootstrapSeqStage(tc, &t1Bin, &vT1, String::fromStr("2"), false);
     if !s2.ok { d = eprintLine(&s2.error); return 1; };
     r2Ir = compileRuntimeToIrIsolated(tc, &t1Bin, &vT1, false);
     if !r2Ir.ok { d = failLine("bootstrap R2 failed: ", &r2Ir.error); return 1; };
@@ -3877,14 +3826,15 @@ fn runBootstrapSequentialMode(tc: &Toolchain, val: &ValInfo, bp: &BootstrapPaths
 
 fn runBootstrapCommand(tc: &Toolchain, val: &ValInfo, checkFixpoints: Bool, emitSeedOut: &String, modeTarget: &String, extra: &List<String>) -> Int ~ {
     "validator: ".print(); val.hash16.print(); " (3-side certified)\n".print();
-    if size(extra) > 0 && get(extra, 0).eqStr("--parallel") && !(modeTarget.eqStr("compiler") || modeTarget.eqStr("frontend") || modeTarget.eqStr("emitter") || modeTarget.eqStr("runtime")) {
+    mtv = modeTarget.asStr();
+    isUnit = isBootstrapUnitName(mtv);
+    if size(extra) > 0 && get(extra, 0).eqStr("--parallel") && !isUnit {
         return runBootstrapParallelMode(tc, val, checkFixpoints, emitSeedOut);
     };
-    bp = makeBootstrapPaths(tc);
-    if modeTarget.eqStr("compiler") || modeTarget.eqStr("frontend") || modeTarget.eqStr("emitter") || modeTarget.eqStr("runtime") {
-        return runBootstrapEmitUnit(tc, val, &bp, emitSeedOut, modeTarget);
+    if isUnit {
+        return runBootstrapEmitUnit(tc, val, emitSeedOut, modeTarget);
     };
-    return runBootstrapSequentialMode(tc, val, &bp, checkFixpoints, emitSeedOut);
+    return runBootstrapSequentialMode(tc, val, checkFixpoints, emitSeedOut);
 };
 fn discoverRepoRoot(explicit: String, stdExplicit: String) -> String ~ {
     if size(&explicit.bytes) > 0 { return absPath(&explicit); };
