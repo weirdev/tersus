@@ -220,7 +220,7 @@ fn loanRvalueMode(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<Field
 
 fn loanRvalueFull(locals: &List<LocalDecl>, info: &LocalInfo, names: &List<FieldName>, loans: List<Loan>, dest: Int, rv: &Rvalue, peek: Bool, skipView: Bool, viewUses: &List<Bool>, addrViews: &List<Bool>) -> List<Loan> ~ {
     refs = [];
-    if boolAt(&info.isRefType, dest) {
+    if boolAt(&info.isRefType, dest) || boolAt(&info.mayCarryErasedLoanAddr, dest) {
         if rv is Rvalue::Borrow {
             b = rv as Rvalue::Borrow;
             refs = borrowRoots(locals, info, names, &loans, b.root, &b.steps);
@@ -284,7 +284,7 @@ fn loanStatementWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info:
 };
 fn loanRvalueWith(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &LocalInfo, loans: List<Loan>, dest: Int, rv: &Rvalue, peek: Bool, skipView: Bool, viewUses: &List<Bool>, addrViews: &List<Bool>) -> List<Loan> ~ {
     refs = [];
-    if boolAt(&info.isRefType, dest) {
+    if boolAt(&info.isRefType, dest) || boolAt(&info.mayCarryErasedLoanAddr, dest) {
         if rv is Rvalue::Borrow {
             b = rv as Rvalue::Borrow;
             refs = borrowRootsWith(p, ix, locals, info, &loans, b.root, &b.steps);
@@ -324,7 +324,7 @@ fn loanTerminator(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &L
     if !(term is Terminator::Call) { return loans; };
     c = term as Terminator::Call;
     refs = [];
-    if boolAt(&info.isRefType, c.dest) {
+    if boolAt(&info.isRefType, c.dest) || boolAt(&info.mayCarryErasedLoanAddr, c.dest) {
         fromArgs = []; specific = false; found = false; isSeqGet = false;
         if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
             name = ((c.callee as Operand::Const).value as Constant::CFn).name;
@@ -389,7 +389,40 @@ fn loanTerminator(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, info: &L
             };
         };
     };
-    return loanPut(loans, Loan { local: c.dest, refs: refs, view: [], isView: false });
+    outLoans = loans;
+    if ix.hasErasedBorrow {
+        // If a call takes a &mut container argument (e.g., List::push(&mut xs, d)) alongside
+        // an argument carrying erased-loan refs, propagate those refs onto the container root.
+        argRefs = [];
+        for a in &c.args {
+            al = operandLocal(a);
+            if al >= 0 && !boolAt(&info.isMutRef, al) {
+                apos = loanFindPos(&outLoans, al);
+                if apos >= 0 { argRefs = keySetUnionVal(argRefs, get(&outLoans, apos).refs); };
+            };
+        };
+        if size(&argRefs) > 0 {
+            for a in &c.args {
+                al = operandLocal(a);
+                if al >= 0 && boolAt(&info.isMutRef, al) {
+                    mpos = loanFindPos(&outLoans, al);
+                    if mpos >= 0 {
+                        mKeys = clone(get(&outLoans, mpos).refs);
+                        for mk in &mKeys {
+                            if mk.local >= 0 && boolAt(&info.mayCarryErasedLoanAddr, mk.local) {
+                                rpos = loanFindPos(&outLoans, mk.local);
+                                curR = if rpos >= 0 { clone(get(&outLoans, rpos).refs) } else { [] };
+                                curV = if rpos >= 0 { clone(get(&outLoans, rpos).view) } else { [] };
+                                curIv = if rpos >= 0 { get(&outLoans, rpos).isView } else { false };
+                                outLoans = loanPut(outLoans, Loan { local: mk.local, refs: keySetUnion(&curR, &argRefs), view: curV, isView: curIv });
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return loanPut(outLoans, Loan { local: c.dest, refs: refs, view: [], isView: false });
 };
 
 // Both are sorted by local, so they are merged in one walk; a loan on one side only is joined with no loan
@@ -482,7 +515,7 @@ fn stmtSkipsLoan(info: &LocalInfo, loans: &List<Loan>, st: &Statement, addrViews
     else if st is Statement::AssignRef { return false; }
     else { return true; };
     if d < 0 { return true; };
-    if boolAt(&info.isRefType, d) || boolAt(&info.needsDrop, d) || boolAt(&info.isInteriorMut, d) || boolAt(addrViews, d) { return false; };
+    if boolAt(&info.isRefType, d) || boolAt(&info.mayCarryErasedLoanAddr, d) || boolAt(&info.needsDrop, d) || boolAt(&info.isInteriorMut, d) || boolAt(addrViews, d) { return false; };
     return loanFindPos(loans, d) < 0;
 };
 

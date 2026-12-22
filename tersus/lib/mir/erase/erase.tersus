@@ -4,8 +4,8 @@ import std::sync::parallel { parallel };
 import mir::support::support { Layout, showInt, joinWith, renderSize, lookupDecl, sizedArray, declaredName, roundUp, wordLayout, simpleLayout };
 import data::codec::codec { GenericArg, Region, Token, Size, Type, wordKindName, quoted, isWord, isRegionParamName, regionParamBase, namedTypeName, typeNamedKey, Lifetime, newLine, floatKindName };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic };
-import data::meta::meta { LocalKind };
-import data::defs::defs { DefEntry, DefKind, defIsGhost, defBaseName, defCanonicalName, printDefs };
+import data::meta::meta { LocalKind, MirAttr };
+import data::defs::defs { DefEntry, DefKind, LangItem, defIsGhost, defBaseName, defBaseLangItem, defCanonicalName, defHasAttr, printDefs };
 
 // The ghosts of a program, erased by a program in Tersus. The host runs this on every program (MirHousekeeping) after validation and before anything else. It is checked against the erasure it replaced by TestMirErase.
 // It reads the MIR as data before its ghosts are erased (`tersus mir --ghost-data`, version 2 of the data in MirData: the types
@@ -307,7 +307,7 @@ fn eraseTypeIn(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIn
         Type::TAddr { inner: e } => { r = Type::TAddr { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)) }; },
         Type::TBlock { inner: e, region: rg } => { r = Type::TBlock { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)), region: clone(rg) }; },
         Type::TUninit { inner: e } => { r = Type::TUninit { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)) }; },
-        Type::TRef { inner: e } => { r = Type::TRef { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)), lt: Lifetime::LScoped }; },
+        Type::TRef { inner: e, lt: lt } => { r = Type::TRef { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)), lt: if lt is Lifetime::LStatic { Lifetime::LStatic } else { Lifetime::LScoped } }; },
         Type::TMutRef { inner: e, lt: lt } => { r = Type::TMutRef { inner: Box::new(eraseTypeIn(defs, meta, ghostStructs, Box::unbox(e), depth + 1)), lt: Lifetime::LScoped }; },
         Type::TFn { args: args, ret: ret } => {
             na = [];
@@ -1241,7 +1241,7 @@ fn plainType(t: &Type) -> Type ~ {
         Type::TArray { elem: e, size: s } => { r = Type::TArray { elem: Box::new(plainType(Box::unbox(e))), size: clone(s) }; },
         Type::TAddr { inner: e } => { r = Type::TAddr { inner: Box::new(plainType(Box::unbox(e))) }; },
         Type::TBlock { inner: e, region: rg } => { r = Type::TBlock { inner: Box::new(plainType(Box::unbox(e))), region: Region::RSystem }; },
-        Type::TRef { inner: e } => { r = Type::TRef { inner: Box::new(plainType(Box::unbox(e))), lt: Lifetime::LScoped }; },
+        Type::TRef { inner: e, lt: lt } => { r = Type::TRef { inner: Box::new(plainType(Box::unbox(e))), lt: if lt is Lifetime::LStatic { Lifetime::LStatic } else { Lifetime::LScoped } }; },
         Type::TMutRef { inner: e, lt: lt } => { r = Type::TMutRef { inner: Box::new(plainType(Box::unbox(e))), lt: Lifetime::LScoped }; },
         Type::TFn { args: args, ret: ret } => {
             na = [];
@@ -1462,8 +1462,106 @@ fn plainProgram(p: &Program) -> Program ~ {
     for fi in 0..size(&p.functions) { functions.push(plainFunction(&get(p.functions, fi))); };
     return Program { defs: clone(p.defs), types: types, functions: functions, entry: plainFunction(&p.entry), meta: clone(p.meta) };
 };
+fn erasedBorrowTypeStem(name: &String) -> String ~ {
+    lt = name.find(toByte(60), 0);
+    if lt > 0 { return name.slice(0, lt); };
+    return clone(name);
+};
+fn typeMentionsErasedBorrow(defs: &List<DefEntry>, marked: &HashSet<String>, t: &Type, depth: Int) -> Bool ~ {
+    if depth > 16 { return false; };
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        if nt.defId >= 0 {
+            li = defBaseLangItem(defs, nt.defId);
+            if li is Option::Some && (li as Option::Some).value = LangItem::DynSharedWitness { return true; };
+        };
+        nm = typeNamedKey(t);
+        nmStem = erasedBorrowTypeStem(&nm);
+        bStem = erasedBorrowTypeStem(&nt.base);
+        if HashSet::contains(marked, &nm) || HashSet::contains(marked, &nt.base) || HashSet::contains(marked, &nmStem) || HashSet::contains(marked, &bStem) { return true; };
+        for a in &nt.args {
+            if a is GenericArg::TypeArg {
+                ta = (a as GenericArg::TypeArg).ty;
+                if typeMentionsErasedBorrow(defs, marked, &ta, depth + 1) { return true; };
+            };
+        };
+        return false;
+    };
+    if t is Type::TRef { return typeMentionsErasedBorrow(defs, marked, Box::unbox((t as Type::TRef).inner), depth + 1); };
+    if t is Type::TMutRef { return typeMentionsErasedBorrow(defs, marked, Box::unbox((t as Type::TMutRef).inner), depth + 1); };
+    if t is Type::TAddr { return typeMentionsErasedBorrow(defs, marked, Box::unbox((t as Type::TAddr).inner), depth + 1); };
+    if t is Type::TBlock { return typeMentionsErasedBorrow(defs, marked, Box::unbox((t as Type::TBlock).inner), depth + 1); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems {
+            if typeMentionsErasedBorrow(defs, marked, &e, depth + 1) { return true; };
+        };
+        return false;
+    };
+    if t is Type::TArray { return typeMentionsErasedBorrow(defs, marked, Box::unbox((t as Type::TArray).elem), depth + 1); };
+    if t is Type::TUninit { return typeMentionsErasedBorrow(defs, marked, Box::unbox((t as Type::TUninit).inner), depth + 1); };
+    return false;
+};
+fn markErasedBorrowDefs(defs: &List<DefEntry>, types: &List<TypeDecl>) -> List<DefEntry> ~ {
+    hasAnyDw = false;
+    let marked: HashSet<String> = HashSet::new();
+    for d in defs {
+        if d.langItem is Option::Some && (d.langItem as Option::Some).value = LangItem::DynSharedWitness {
+            hasAnyDw = true;
+            marked.insert(clone(d.canonicalName));
+        };
+    };
+    if !hasAnyDw { return clone(defs); };
+    changed = true;
+    steps = 0;
+    while changed && steps < 32 [{ affirm steps >= 0; }] ~ {
+        changed = false;
+        steps = steps + 1;
+        for td in types {
+            tdName = if td is TypeDecl::DStruct { clone((td as TypeDecl::DStruct).name) } else { clone((td as TypeDecl::DEnum).name) };
+            if !HashSet::contains(&marked, &tdName) {
+                hit = false;
+                if td is TypeDecl::DStruct {
+                    for f in (td as TypeDecl::DStruct).fields {
+                        if typeMentionsErasedBorrow(defs, &marked, &f.ty, 0) { hit = true; };
+                    };
+                } else {
+                    for v in (td as TypeDecl::DEnum).variants {
+                        for f in &v.fields {
+                            if typeMentionsErasedBorrow(defs, &marked, &f.ty, 0) { hit = true; };
+                        };
+                    };
+                };
+                if hit {
+                    marked.insert(tdName);
+                    changed = true;
+                };
+            };
+        };
+    };
+    let markedDefIds: HashSet<Int> = HashSet::new();
+    for td in types {
+        tdName = if td is TypeDecl::DStruct { clone((td as TypeDecl::DStruct).name) } else { clone((td as TypeDecl::DEnum).name) };
+        did = if td is TypeDecl::DStruct { (td as TypeDecl::DStruct).defId } else { (td as TypeDecl::DEnum).defId };
+        if did >= 0 && HashSet::contains(&marked, &tdName) { markedDefIds.insert(did); };
+    };
+    out = clone(defs);
+    for i in 0..size(&out) {
+        if i < size(&out) {
+            d = &get(out, i);
+            if !(*d).isGhost && (HashSet::contains(&markedDefIds, &(*d).id) || HashSet::contains(&marked, &(*d).canonicalName)) {
+                if !defHasAttr(&out, (*d).id, "erasedBorrow") {
+                    ed = clone(*d);
+                    ed.attrs.push(MirAttr { name: String::fromStr("erasedBorrow"), hasArg: false, arg: String::new(), isStr: false });
+                    out.set(i, ed);
+                };
+            };
+        };
+    };
+    return out;
+};
 fn eraseProgram(p: &Program, ghostStructs: &GhostIndex, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> Program ~ {
-    types = eraseDeclsWith(&p.defs, &p.meta, ghostStructs, &p.types);
+    outDefs = markErasedBorrowDefs(&p.defs, &p.types);
+    types = eraseDeclsWith(&outDefs, &p.meta, ghostStructs, &p.types);
     functions = [];
     nFns = size(&p.functions);
     nIdx = size(indexes);
@@ -1471,12 +1569,12 @@ fn eraseProgram(p: &Program, ghostStructs: &GhostIndex, indexes: &List<HashMap<I
     i = 0;
     while i < lim [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(p.functions); affirm lim <= size(indexes); }] shrinks lim - i {
         f = &get(p.functions, i);
-        if !isGhostFnName(&p.defs, &p.meta, (*f).defId, &(*f).name) {
+        if !isGhostFnName(&outDefs, &p.meta, (*f).defId, &(*f).name) {
             functions.push(eraseFunction(p, ghostStructs, f, &get(*indexes, i)));
         };
         i = i + 1;
     };
-    erased = Program { defs: clone(p.defs), types: types, functions: functions, entry: eraseFunction(p, ghostStructs, &p.entry, entryIndex), meta: clone(p.meta) };
+    erased = Program { defs: outDefs, types: types, functions: functions, entry: eraseFunction(p, ghostStructs, &p.entry, entryIndex), meta: clone(p.meta) };
     return plainProgram(&erased);
 };
 
@@ -1655,12 +1753,13 @@ fn eraseLinesParallel(prog: &Program, ghostStructs: &GhostIndex, indexes: &List<
     dS1 = scatterErasedSlots(s1, &mut slotTexts);
     dS2 = scatterErasedSlots(s2, &mut slotTexts);
     dS3 = scatterErasedSlots(s3, &mut slotTexts);
-    erasedTypes = eraseDeclsWith(&prog.defs, &prog.meta, ghostStructs, &prog.types);
+    outDefs = markErasedBorrowDefs(&prog.defs, &prog.types);
+    erasedTypes = eraseDeclsWith(&outDefs, &prog.meta, ghostStructs, &prog.types);
     types = plainDecls(&erasedTypes);
     erasedEntry = eraseFunction(prog, ghostStructs, &prog.entry, entryIndex);
     entry = plainFunction(&erasedEntry);
     d0 = "tersus-mir 1".print() + newLine();
-    d1 = printDefs(&prog.defs);
+    d1 = printDefs(&outDefs);
     for di in 0..size(&types) { d2 = printDecl(&get(types, di), true); };
     d3 = printMeta(&prog.meta);
     for fi in 0..size(&slotTexts) { d4 = (*(&get(slotTexts, fi))).print(); };

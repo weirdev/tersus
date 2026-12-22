@@ -371,7 +371,11 @@ fn subType(p: &Program, wanted: &Type, actual: &Type, strict: Bool) -> Bool ~ {
     if actual is Type::TParam || actual is Type::TProj { return true; };
     if strict {
         if (wanted is Type::TRef) != (actual is Type::TRef) || (wanted is Type::TMutRef) != (actual is Type::TMutRef) { return false; };
-        if wanted is Type::TRef && actual is Type::TRef { return subType(p, Box::unbox((wanted as Type::TRef).inner), Box::unbox((actual as Type::TRef).inner), true); };
+        if wanted is Type::TRef && actual is Type::TRef {
+            wr = wanted as Type::TRef; ar = actual as Type::TRef;
+            if (wr.lt is Lifetime::LStatic) && !(ar.lt is Lifetime::LStatic) { return false; };
+            return subType(p, Box::unbox(wr.inner), Box::unbox(ar.inner), true);
+        };
         if wanted is Type::TMutRef && actual is Type::TMutRef { return subType(p, Box::unbox((wanted as Type::TMutRef).inner), Box::unbox((actual as Type::TMutRef).inner), true); };
     };
     if wanted is Type::TRef { return subType(p, Box::unbox((wanted as Type::TRef).inner), actual, strict); };
@@ -1114,8 +1118,12 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             };
             if !pt.ok { out = one(String::fromStr("a reference is to a place that is not there")); }
             else if d is Type::TRef {
-                inner = Box::unbox((d as Type::TRef).inner);
-                if !sub(p, inner, pt.ty) && !sub(p, pt.ty, inner) && !sameErasedNamedLayout(p, &inner, &pt.ty) { out = one("a reference to ".concatString(renderType(pt.ty)).concatStr(" is not ").concat(renderType(d))); };
+                if (d as Type::TRef).lt is Lifetime::LStatic {
+                    out = one(String::fromStr("cannot borrow a local place into &'static"));
+                } else {
+                    inner = Box::unbox((d as Type::TRef).inner);
+                    if !sub(p, inner, pt.ty) && !sub(p, pt.ty, inner) && !sameErasedNamedLayout(p, &inner, &pt.ty) { out = one("a reference to ".concatString(renderType(pt.ty)).concatStr(" is not ").concat(renderType(d))); };
+                };
             } else if d is Type::TMutRef {
                 inner = Box::unbox((d as Type::TMutRef).inner);
                 if !m { out = one(String::fromStr("a read reference is not an update reference")); };
@@ -1264,6 +1272,168 @@ fn sameErasedFieldList(p: &Program, af: &List<Field>, bf: &List<Field>, seen: &m
     };
     return true;
 };
+fn staticRefFnFits(p: &Program, funcs: &FunctionIndex, wanted: &Type, fnName: &String) -> Bool ~ {
+    if !(wanted is Type::TFn) { return false; };
+    fi = HashMap::lookup(&funcs.byName, fnName, 0 - 1);
+    if fi < 0 || fi >= size(p.functions) || fi >= size(funcs.locals) { return false; };
+    sig = functionTypeOf(p, get(p.functions, fi), &get(funcs.locals, fi));
+    if subType(p, wanted, &sig, true) { return true; };
+    if !(sig is Type::TFn) { return false; };
+    wf = wanted as Type::TFn;
+    sf = sig as Type::TFn;
+    if size(&wf.args) < 1 || size(&sf.args) != size(&wf.args) { return false; };
+    if !subType(p, Box::unbox(wf.ret), Box::unbox(sf.ret), true) { return false; };
+    wa0 = get(&wf.args, 0);
+    sa0 = get(&sf.args, 0);
+    if !(wa0 is Type::TAddr) || !(Box::unbox((wa0 as Type::TAddr).inner) is Type::TByte) { return false; };
+    if !(sa0 is Type::TRef) || ((sa0 as Type::TRef).lt is Lifetime::LStatic) { return false; };
+    for i in 1..size(&wf.args) {
+        if !subType(p, get(&sf.args, i), get(&wf.args, i), true) { return false; };
+    };
+    return true;
+};
+fn staticRefConstFits(p: &Program, funcs: &FunctionIndex, wanted: &Type, c: &Constant) -> Bool ~ {
+    if wanted is Type::TRef {
+        if !((wanted as Type::TRef).lt is Lifetime::LStatic) { return false; };
+        wInner = Box::unbox((wanted as Type::TRef).inner);
+        return staticRefConstFits(p, funcs, &wInner, c);
+    };
+    if c is Constant::CFn {
+        fnm = (c as Constant::CFn).name;
+        return staticRefFnFits(p, funcs, wanted, &fnm);
+    };
+    if c is Constant::CArray {
+        if !(wanted is Type::TArray) { return false; };
+        wa = wanted as Type::TArray;
+        ca = c as Constant::CArray;
+        if wa.size is Size::SConst && (wa.size as Size::SConst).n != size(&ca.items) { return false; };
+        el = Box::unbox(wa.elem);
+        for it in &ca.items {
+            if !staticRefConstFits(p, funcs, &el, it) { return false; };
+        };
+        return true;
+    };
+    if c is Constant::CData {
+        cd = c as Constant::CData;
+        if !(wanted is Type::TNamed) { return false; };
+        wn = typeNamedKey(wanted);
+        ci = ctorInfoFast(p, funcs, &cd.name);
+        match ci {
+            CtorView::NotFound => { return false; },
+            CtorView::Found { typeName: tn, fields: flds } => {
+                if !(*tn).asStr().same(wn.asStr()) || size(&cd.fields) != size(&cd.values) || size(flds) != size(&cd.fields) { return false; };
+                let seenFields: HashSet<String> = HashSet::new();
+                for i in 0..size(&cd.fields) {
+                    fnm = get(&cd.fields, i);
+                    if HashSet::contains(&seenFields, &fnm) { return false; };
+                    seenFields.insert(clone(fnm));
+                    ft = fieldType(flds, &fnm);
+                    if !ft.ok { return false; };
+                    if !staticRefConstFits(p, funcs, &ft.ty, get(&cd.values, i)) { return false; };
+                };
+                return true;
+            },
+        };
+    };
+    return constantFits(p, funcs, wanted, c);
+};
+fn splitTopLevelTypeArgs(name: &String) -> List<String> ~ {
+    lt = name.find(toByte(60), 0);
+    n = size(&name.bytes);
+    if lt < 0 || lt + 1 >= n || n < 2 || get(&name.bytes, n - 1) != toByte(62) { return []; };
+    out = [];
+    depth = 0;
+    start = lt + 1;
+    i = lt + 1;
+    while i < n - 1 [{ affirm i >= 0; affirm i <= n - 1; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+        b = toInt(get(&name.bytes, i));
+        isArrow = b = 62 && i > lt + 1 && toInt(get(&name.bytes, i - 1)) = 45;
+        if b = 60 || b = 40 { depth = depth + 1; }
+        else if ((b = 62 && !isArrow) || b = 41) && depth > 0 { depth = depth - 1; }
+        else if b = 44 && depth = 0 {
+            part = name.slice(start, i);
+            out.push(trimSpacesVerify(&part));
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    if start < n - 1 {
+        tail = name.slice(start, n - 1);
+        out.push(trimSpacesVerify(&tail));
+    };
+    return out;
+};
+fn trimSpacesVerify(s: &String) -> String ~ {
+    n = size(&s.bytes);
+    lo = 0;
+    while lo < n && toInt(get(&s.bytes, lo)) = 32 [{ affirm lo >= 0; affirm lo <= n; }] shrinks n - lo { lo = lo + 1; };
+    hi = n;
+    while hi > lo && toInt(get(&s.bytes, hi - 1)) = 32 [{ affirm hi >= lo; affirm hi <= n; }] shrinks hi - lo { hi = hi - 1; };
+    return s.slice(lo, hi);
+};
+fn isExplicitRegionOrLifetimeArg(arg: &String) -> Bool ~ {
+    if size(&arg.bytes) = 0 { return false; };
+    b0 = toInt(get(&arg.bytes, 0));
+    return b0 = 64 || b0 = 39;
+};
+fn isConcreteAllocatorArg(p: &Program, arg: &String) -> Bool ~ {
+    if size(&arg.bytes) = 0 { return false; };
+    if arg.eqStr("System") || arg.endsWith("$System") { return true; };
+    if HashSet::contains(&p.meta.allocators, arg) { return true; };
+    av = arg.asStr();
+    stem = verifyTypeStemView(av).toString();
+    return HashSet::contains(&p.meta.allocators, &stem);
+};
+fn stripExplicitRegionLifetimeArgs(args: &List<String>) -> List<String> ~ {
+    out = [];
+    for a in args {
+        if !isExplicitRegionOrLifetimeArg(a) { out.push(clone(a)); };
+    };
+    return out;
+};
+fn renderNamedArgsAsStrings(p: &Program, name: &String, args: &List<GenericArg<Type>>) -> List<String> ~ {
+    if size(args) > 0 {
+        out = [];
+        for x in args {
+            if x is GenericArg::TypeArg {
+                ta = (x as GenericArg::TypeArg).ty;
+                out.push(renderType(&ta));
+            } else if x is GenericArg::SizeArg {
+                sa = (x as GenericArg::SizeArg).sz;
+                if sa is Size::SConst { out.push(String::fromInt((sa as Size::SConst).n)); }
+                else if sa is Size::SParam { out.push(clone((sa as Size::SParam).name)); }
+                else { out.push(String::fromStr("_")); };
+            };
+        };
+        return out;
+    };
+    raw = splitTopLevelTypeArgs(name);
+    return stripExplicitRegionLifetimeArgs(&raw);
+};
+fn sameErasedArgStr(p: &Program, a: &String, b: &String, depth: Int) -> Bool ~ {
+    if *a = *b { return true; };
+    if depth > 12 { return false; };
+    av = a.asStr();
+    bv = b.asStr();
+    aStem = verifyTypeStemView(av);
+    bStem = verifyTypeStemView(bv);
+    if !aStem.same(bStem) { return false; };
+    rawPa = splitTopLevelTypeArgs(a);
+    rawPb = splitTopLevelTypeArgs(b);
+    if size(&rawPa) = 0 && size(&rawPb) = 0 { return false; };
+    pa = stripExplicitRegionLifetimeArgs(&rawPa);
+    pb = stripExplicitRegionLifetimeArgs(&rawPb);
+    if size(&pa) = size(&pb) + 1 && size(&pa) > 0 && isConcreteAllocatorArg(p, get(&pa, size(&pa) - 1)) {
+        pa.pop();
+    } else if size(&pb) = size(&pa) + 1 && size(&pb) > 0 && isConcreteAllocatorArg(p, get(&pb, size(&pb) - 1)) {
+        pb.pop();
+    };
+    if size(&pa) != size(&pb) { return false; };
+    for i in 0..size(&pa) {
+        if !sameErasedArgStr(p, get(&pa, i), get(&pb, i), depth + 1) { return false; };
+    };
+    return true;
+};
 fn sameErasedNamedLayoutSeen(p: &Program, a: &Type, b: &Type, seen: &mut HashSet<String>) -> Bool ~ {
     if typeEq(a, b) { return true; };
     if a is Type::TAddr && b is Type::TAddr {
@@ -1290,6 +1460,19 @@ fn sameErasedNamedLayoutSeen(p: &Program, a: &Type, b: &Type, seen: &mut HashSet
     aStem = verifyTypeStemView(anv);
     bStem = verifyTypeStemView(bnv);
     if !aStem.same(bStem) { return false; };
+    naArgs = &(a as Type::TNamed).args;
+    nbArgs = &(b as Type::TNamed).args;
+    pa = renderNamedArgsAsStrings(p, &an, naArgs);
+    pb = renderNamedArgsAsStrings(p, &bn, nbArgs);
+    if size(&pa) = size(&pb) + 1 && size(&pa) > 0 && isConcreteAllocatorArg(p, get(&pa, size(&pa) - 1)) {
+        pa.pop();
+    } else if size(&pb) = size(&pa) + 1 && size(&pb) > 0 && isConcreteAllocatorArg(p, get(&pb, size(&pb) - 1)) {
+        pb.pop();
+    };
+    if size(&pa) != size(&pb) { return false; };
+    for i in 0..size(&pa) {
+        if !sameErasedArgStr(p, get(&pa, i), get(&pb, i), 0) { return false; };
+    };
     pk = clone(an).concatStr("\n").concat(&bn);
     if HashSet::contains(seen, &pk) { return true; };
     seen.insert(pk);
@@ -1386,7 +1569,11 @@ fn callArgFits(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMa
     if wanted is Type::TMutRef { return actual.ok && actual.ty is Type::TMutRef && subType(p, wanted, actual.ty, true); };
     if wanted is Type::TBlock { return actual.ok && actual.ty is Type::TBlock && subType(p, wanted, actual.ty, true); };
     if wanted is Type::TRef && actual.ok {
-        wInner = Box::unbox((wanted as Type::TRef).inner);
+        wRef = wanted as Type::TRef;
+        if wRef.lt is Lifetime::LStatic {
+            if !(actual.ty is Type::TRef) || !((actual.ty as Type::TRef).lt is Lifetime::LStatic) { return false; };
+        };
+        wInner = Box::unbox(wRef.inner);
         aInner = clone(actual.ty);
         if aInner is Type::TRef { aInner = Box::unbox((aInner as Type::TRef).inner); }
         else if aInner is Type::TMutRef { aInner = Box::unbox((aInner as Type::TMutRef).inner); };

@@ -17,7 +17,7 @@ import mir::copies::keys { copyFind, sameTokens };
 import mir::instances::names { instanceNameAt };
 import mir::pack::proofs { PackTerm };
 import mir::encode::analysis {
-    HeldParam, heldParams, identityResult, intListHas
+    HeldParam, heldParams, identityResult, intListHas, nonEmptyInvariants
 };
 import mir::encode::checks { FnConversion, callNamesOf, fnConversions, localTypeOf, reachesNameGraph };
 import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
@@ -37,13 +37,13 @@ import mir::encode::references {
 import mir::encode::sequence { applyStep, firstSteps, getSteps, popSteps, pushSteps, setSteps };
 import mir::encode::sequencefacts { addFreeNames, lambdaNameKey, proofBuiltin };
 import mir::encode::types {
-    BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, holdsRefStored,
+    BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, buildTypeTable, holdsRefStored,
     listElement, listHasString, pushDeclFields, splitEnvLookup, unref, variantFamily
 };
 import mir::encode::variants { argumentVariantRequirement, narrowedValueParam, narrowedVariantType, requireNarrowedProofArgs };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, ValidatorSymbol,
-    applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, encStep,
+    applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, buildFnTable, checkStep, emptyFnInfo, emptySplitEnv, encStep,
     fnTableContains, fnTableIndex, fresh, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, isStubInTable,
     literalInt, localRef, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
     splitAddPayload, splitNameValue, splitTermItems, splitTermView, termRef, validatorSymbol
@@ -952,10 +952,32 @@ fn sameNormalizedType(a: &List<Token>, b: &List<Token>) -> Bool ~ {
     nb = normalizeType(b);
     return sameTokens(&na, &nb);
 };
+fn paramCompatibleType(calleeArg: &List<Token>, sigArg: &List<Token>) -> Bool ~ {
+    na = normalizeType(calleeArg);
+    nb = normalizeType(sigArg);
+    if sameTokens(&na, &nb) { return true; };
+    if wordIs(&na, 0, "ref") && wordIs(&nb, 0, "sref") {
+        naInner = sliceTokens(&na, 1, size(&na));
+        nbInner = sliceTokens(&nb, 1, size(&nb));
+        return sameTokens(&naInner, &nbInner);
+    };
+    return false;
+};
+fn retCompatibleType(calleeRet: &List<Token>, sigRet: &List<Token>) -> Bool ~ {
+    na = normalizeType(calleeRet);
+    nb = normalizeType(sigRet);
+    if sameTokens(&na, &nb) { return true; };
+    if wordIs(&na, 0, "sref") && wordIs(&nb, 0, "ref") {
+        naInner = sliceTokens(&na, 1, size(&na));
+        nbInner = sliceTokens(&nb, 1, size(&nb));
+        return sameTokens(&naInner, &nbInner);
+    };
+    return false;
+};
 fn sameTypeList(a: &List<List<Token>>, b: &List<List<Token>>) -> Bool ~ {
     if size(a) != size(b) { return false; };
     for i in 0..size(a) {
-        if !sameNormalizedType(get(a, i), get(b, i)) { return false; };
+        if !paramCompatibleType(get(a, i), get(b, i)) { return false; };
     };
     return true;
 };
@@ -1040,7 +1062,19 @@ fn conversionWitnessFor(
     shape = functionShape(callee);
     expectedArgs = receiverTypes;
     for a in &sig.args { expectedArgs.push(clone(a)); };
-    if !shape.ok || !sameTypeList(&shape.args, &expectedArgs) || !sameNormalizedType(&shape.ret, &sig.result) {
+    matchesDynSharedSlot = false;
+    if !conv.isBoxed && shape.ok && size(&shape.args) >= 1 && size(&shape.args) = size(&expectedArgs) {
+        s0 = get(&shape.args, 0);
+        e0 = get(&expectedArgs, 0);
+        if wordIs(s0, 0, "ref") && wordIs(e0, 0, "addr") && wordIs(e0, 1, "byte") {
+            restMatch = true;
+            for ri in 1..size(&shape.args) {
+                if !paramCompatibleType(get(&shape.args, ri), get(&expectedArgs, ri)) { restMatch = false; };
+            };
+            matchesDynSharedSlot = restMatch;
+        };
+    };
+    if !shape.ok || (!sameTypeList(&shape.args, &expectedArgs) && !matchesDynSharedSlot) || !retCompatibleType(&shape.ret, &sig.result) {
         return badWitness(sig.extra);
     };
     arity = size(&sig.args);
@@ -1077,7 +1111,7 @@ fn conversionWitnessFor(
     for i in 0..arity {
         if i < size(&params) && i < size(&sig.args) && i < size(&sig.paramNames) {
             pid = get(&params, i);
-            argTy = get(&sig.args, i);
+            argTy = if matchesDynSharedSlot && i = 0 && size(&shape.args) > 0 { clone(get(&shape.args, 0)) } else { clone(get(&sig.args, i)) };
             pname = get(&sig.paramNames, i);
             hasN = size(pname.bytes) > 0;
             localIds.push(pid);
@@ -1171,14 +1205,17 @@ fn conversionBefore(a: &FnConversion, b: &FnConversion) -> Bool ~ {
 
 struct ProgramConversions { pub ok: Bool, pub error: String, pub conversions: List<FnConversion> };
 fn collectProgramConversions(prog: &FullProgram) -> ProgramConversions ~ {
+    table = buildTypeTable(prog);
+    allFns = buildFnTable(&prog.functions);
+    progInvs = nonEmptyInvariants(prog);
     raw = [];
     mainInfo = parseFnInfo(&prog.entry);
-    mc = fnConversions(&mainInfo);
+    mc = fnConversions(&progInvs, &table, &allFns, &mainInfo);
     if !mc.ok { return ProgramConversions { ok: false, error: mc.error, conversions: [] }; };
     for c in &mc.conversions { raw.push(clone(c)); };
     for f in &prog.functions {
         fi = parseFnInfo(f);
-        fc = fnConversions(&fi);
+        fc = fnConversions(&progInvs, &table, &allFns, &fi);
         if !fc.ok { return ProgramConversions { ok: false, error: fc.error, conversions: [] }; };
         for c in &fc.conversions { raw.push(clone(c)); };
     };
@@ -1546,7 +1583,7 @@ fn directCall(
     if nFrom = 1 {
         if !listHasString(&pNames, get(&callee.specFrom, 0)) { return badCallProof(extra, state); };
     } else if nFrom > 1 {
-        if !isRefAt(&callee.retType, 0) { return badCallProof(extra, state); };
+        if !isRefAt(&callee.retType, 0) && !wordIs(&callee.retType, 0, "named") { return badCallProof(extra, state); };
         for f in &callee.specFrom {
             if !listHasString(&pNames, f) { return badCallProof(extra, state); };
         };

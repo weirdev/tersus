@@ -109,6 +109,82 @@ fn arrayConstant(ls: LowSt, src: &List<AstNode>, xs: Int) -> LowSt ~ {
     };
     lsu4 = constOp(text); ls.op = lsu4; return ls;
 };
+fn lowerStaticConst(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
+    ls = claim(ls);
+    if !ls.ok { return ls; };
+    if !(nodeIn(src, e) is AstNode::Expression) { return lwMalformed(ls, "a staticRef constant expression"); };
+    x = exprAt(src, e);
+    if x is AstExpression::Val {
+        return constantOf(ls, src, (x as AstExpression::Val).v);
+    };
+    if x is AstExpression::Var {
+        nm = nameText(src, (x as AstExpression::Var).n);
+        found = lookupBinding(&ls, &nm);
+        if found.found && !found.b.isLocal {
+            lsuFn = fnConst(&found.b.fname); ls.op = lsuFn; return ls;
+        };
+        gIdx = ls.globals.lookupIndex(&nm);
+        if gIdx >= 0 {
+            g = clone(*ls.globals.valueRefAt(gIdx));
+            lsuFn2 = fnConst(&g); ls.op = lsuFn2; return ls;
+        };
+        return lfail(ls, String::fromStr("intrinsic::staticRef requires a compile-time constant constructor or function"));
+    };
+    if x is AstExpression::BlockExpr {
+        bx = x as AstExpression::BlockExpr;
+        bxItems = listItems(src, bx.xs);
+        if size(&bxItems) = 0 { return lowerStaticConst(ls, src, bx.e); };
+        return lfail(ls, String::fromStr("intrinsic::staticRef requires a compile-time constant constructor or function"));
+    };
+    if x is AstExpression::Ascribed {
+        return lowerStaticConst(ls, src, (x as AstExpression::Ascribed).e);
+    };
+    if x is AstExpression::F {
+        call = x as AstExpression::F;
+        b = builtinOfExpr(src, call.f);
+        if b < 0 { return lfail(ls, String::fromStr("intrinsic::staticRef requires a compile-time constant constructor or function")); };
+        bi = biOf(src, b);
+        args = listItems(src, call.xs);
+        if isPrim(&bi, AstPrim::StaticRef) || isPrim(&bi, AstPrim::DynSharedSlot0) || isPrim(&bi, AstPrim::DynSharedSlot1) {
+            if size(&args) != 1 { return wrongArity(ls, &bi); };
+            return lowerStaticConst(ls, src, intAt(&args, 0));
+        };
+        if isPrim(&bi, AstPrim::ArrayFrom) && size(&args) = 1 {
+            a0 = intAt(&args, 0);
+            if nodeIn(src, a0) is AstNode::Expression {
+                ax = exprAt(src, a0);
+                if ax is AstExpression::Val {
+                    v0 = (ax as AstExpression::Val).v;
+                    if nodeIn(src, v0) is AstNode::Value {
+                        vx = valueAt(src, v0);
+                        if vx is AstValue::VList {
+                            ls = claim(ls);
+                            if !ls.ok { return ls; };
+                            return arrayConstant(ls, src, (vx as AstValue::VList).xs);
+                        };
+                    };
+                };
+            };
+        };
+        if bi.kind = 1 {
+            if size(&bi.fields) != size(&args) { return wrongArity(ls, &bi); };
+            text = String::fromStr("data ");
+            d0 = pushQuotedBytes(&mut text, &bi.name);
+            d1 = text.pushByte(toByte(32));
+            d2 = pushIntDigits(&mut text, size(&args));
+            for i in 0..size(&args) {
+                ls = lowerStaticConst(ls, src, intAt(&args, i));
+                if !ls.ok { return ls; };
+                d3 = text.pushByte(toByte(32));
+                d4 = pushQuotedBytes(&mut text, get(&bi.fields, i));
+                d5 = text.pushByte(toByte(32));
+                d6 = text.pushStr(&ls.op.c);
+            };
+            lsuD = constOp(text); ls.op = lsuD; return ls;
+        };
+    };
+    return lfail(ls, String::fromStr("intrinsic::staticRef requires a compile-time constant constructor or function"));
+};
 fn lowerListValue(ls: LowSt, src: &List<AstNode>, xs: Int, ty: Int) -> LowSt ~ {
     items = listItems(src, xs);
     n = size(&items);
@@ -903,6 +979,17 @@ fn lowerBuiltin(ls: LowSt, src: &List<AstNode>, b: Int, args: &List<Int>, result
         if !ls.ok { return ls; };
         pOut2 = rvPend(useRv(clone(ls.op))); ls.pend = pOut2; ls.ty = result; return ls;
     };
+    if isPrim(&bi, AstPrim::DynSharedSlot0) || isPrim(&bi, AstPrim::DynSharedSlot1) {
+        return lfail(ls, String::fromStr("intrinsic::dynSharedSlot0/1 may only be used inside intrinsic::staticRef"));
+    };
+    if isPrim(&bi, AstPrim::StaticRef) {
+        if size(args) != 1 { return wrongArity(ls, &bi); };
+        ls = lowerStaticConst(ls, src, intAt(args, 0));
+        if !ls.ok { return ls; };
+        cOp = clone(ls.op);
+        pOutS = rvPend(listRv("staticRef", [cOp]));
+        ls.pend = pOutS; ls.ty = result; return ls;
+    };
     if isPrim(&bi, AstPrim::StaticBytes) {
         if size(args) != 1 { return wrongArity(ls, &bi); };
         a0 = intAt(args, 0);
@@ -1124,6 +1211,7 @@ fn pairWords(bi: &Bi) -> List<Str<'static>> ~ {
     if isPrim(bi, AstPrim::CellNewPair) { return ["cellNew", "cellPermNew"]; };
     if isPrim(bi, AstPrim::CellReplacePair) { return ["cellReplace", "cellPermReplaced"]; };
     if isPrim(bi, AstPrim::CellPermSharePair) { return ["cellPermShareLo", "cellPermShareHi"]; };
+    if isPrim(bi, AstPrim::DynSharedErasePair) { return ["dynRefToAddr", "dynSharedWitnessNew"]; };
     return [];
 };
 fn pairRvalue(ls: LowSt, bi: &Bi, words: &List<Str<'static>>, result: Int, ops: &List<Op>) -> LowSt ~ {
@@ -1132,14 +1220,17 @@ fn pairRvalue(ls: LowSt, bi: &Bi, words: &List<Str<'static>>, result: Int, ops: 
     if size(words) < 2 { return ls; };
     ls = tempLocal(ls, intAt(&parts.types, 0));
     x = ls.root;
-    ls = emitAssign(ls, x, listRv(get(words, 0), ops));
+    firstOps = if isPrim(bi, AstPrim::DynSharedErasePair) && size(ops) = 2 { [clone(get(ops, 0))] } else { clone(ops) };
+    ls = emitAssign(ls, x, listRv(get(words, 0), &firstOps));
     ls = tempLocal(ls, intAt(&parts.types, 1));
     y = ls.root;
     second = [];
     if (isPrim(bi, AstPrim::AllocPair) || isPrim(bi, AstPrim::CellNewPair)) && size(ops) = 1 { second = [copyOp(x), clone(get(ops, 0))]; } else {
-        if (isPrim(bi, AstPrim::TakePair) || isPrim(bi, AstPrim::CellReplacePair)) && size(ops) = 3 { second = [clone(get(ops, 2)), clone(get(ops, 1))]; } else {
-            if isPrim(bi, AstPrim::ResizePair) && size(ops) = 3 { second = [clone(get(ops, 2)), copyOp(x), clone(get(ops, 1))]; } else {
-                if isPrim(bi, AstPrim::SplitPair) || isPrim(bi, AstPrim::SharePair) || isPrim(bi, AstPrim::CellPermSharePair) { second = clone(ops); } else { return lfail(ls, lwStrCat("A builtin was applied to the wrong number of arguments: ", showBuiltin(bi))); };
+        if isPrim(bi, AstPrim::DynSharedErasePair) && size(ops) = 2 { second = [copyOp(x), clone(get(ops, 1)), clone(get(ops, 0))]; } else {
+            if (isPrim(bi, AstPrim::TakePair) || isPrim(bi, AstPrim::CellReplacePair)) && size(ops) = 3 { second = [clone(get(ops, 2)), clone(get(ops, 1))]; } else {
+                if isPrim(bi, AstPrim::ResizePair) && size(ops) = 3 { second = [clone(get(ops, 2)), copyOp(x), clone(get(ops, 1))]; } else {
+                    if isPrim(bi, AstPrim::SplitPair) || isPrim(bi, AstPrim::SharePair) || isPrim(bi, AstPrim::CellPermSharePair) { second = clone(ops); } else { return lfail(ls, lwStrCat("A builtin was applied to the wrong number of arguments: ", showBuiltin(bi))); };
+                };
             };
         };
     };
