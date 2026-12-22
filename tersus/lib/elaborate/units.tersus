@@ -1,4 +1,5 @@
 import std::alloc { Arena };
+import std::arc { Arc };
 import std::core::types { Option };
 import std::sync::channel { MpmcChannel, RecvResult };
 import std::sync::parallel { parallel };
@@ -305,7 +306,9 @@ fn ownedPackage(ls: &LS, entry: &ModId, cachedDecls: &HashMap<String, List<FileD
     return finishPackage(Pkg { ok: true, present: true, entry: modKey(entry), files: files, decls: decls, potentialTypes: HashMap::new(), potentialFns: HashMap::new() });
 };
 
-struct Ifaces { pub programs: HashMap<String, AstProgram>, pub ids: HashMap<String, ModId> };
+// Each insertion publishes one immutable version for this request. Dispatched tasks
+// keep that exact version even if the coordinator subsequently replaces a key.
+struct Ifaces { pub programs: HashMap<String, Arc<AstProgram>>, pub ids: HashMap<String, ModId> };
 fn idOfKey(t: &Ifaces, key: &String) -> String ~ {
     if HashMap::contains(&t.ids, key) { return modKey(HashMap::lookupRef(&t.ids, key)); };
     return String::new();
@@ -329,15 +332,15 @@ fn uniqueContexts(t: &Ifaces, contexts: &List<List<String>>) -> List<List<String
     };
     return out;
 };
-fn programsOfWithSeen(t: &Ifaces, seen: &HashMap<String, AstProgram>, keys: &List<String>) -> List<AstProgram> ~ {
-    out = [];
+fn programsOfWithSeen(t: &Ifaces, seen: &HashMap<String, AstProgram>, keys: &List<String>) -> List<Arc<AstProgram>> ~ {
+    let out: List<Arc<AstProgram>> = List::withCapacity(size(keys));
     for k in keys {
         pIdx = t.programs.lookupIndex(k);
         if pIdx >= 0 {
-            out.push(clone(*t.programs.valueRefAt(pIdx)));
+            out.push(Arc::clone(t.programs.valueRefAt(pIdx)));
         } else {
             sIdx = seen.lookupIndex(k);
-            if sIdx >= 0 { out.push(clone(*seen.valueRefAt(sIdx))); } else { out.push(noProgram(String::fromStr("interface"))); };
+            if sIdx >= 0 { out.push(Arc::new(clone(*seen.valueRefAt(sIdx)))); } else { out.push(Arc::new(noProgram(String::fromStr("interface")))); };
         };
     };
     return out;
@@ -381,7 +384,7 @@ fn printAnsweredWithMirFromMap(id: &ModId, lowering: &List<String>, t: &Ifaces, 
     d4 = "\n".print();
     return printAnswerBodyWithMirFromMap(answer, &t.programs, seen, lowering, table, tableKey, validIfaces, reqValid, ar);
 };
-fn printAnsweredWithMir(id: &ModId, lowering: &List<String>, t: &Ifaces, answer: &Answer, ifaces: &List<AstProgram>, table: &AstProgram, ar: Arena) -> Arena ~ {
+fn printAnsweredWithMir(id: &ModId, lowering: &List<String>, t: &Ifaces, answer: &Answer, ifaces: &List<Arc<AstProgram>>, table: &AstProgram, ar: Arena) -> Arena ~ {
     d0 = "module".print() + printModId(id) + "\n".print();
     d1 = "lowering".print() + printIntWord(size(lowering));
     for k in lowering {
@@ -684,7 +687,7 @@ struct FeWorkTask {
     pub depKeys: List<String>,
     pub defining: List<List<String>>,
     pub lowering: List<String>,
-    pub mirIfaces: List<AstProgram>
+    pub mirIfaces: List<Arc<AstProgram>>
 };
 
 fn feElaborateOne(
@@ -733,7 +736,7 @@ fn feRecordOkModule(
     compiled: &mut List<Comp>,
     compiledIdx: &mut HashMap<String, Int>,
     oi: Int,
-    iface: AstProgram
+    iface: Arc<AstProgram>
 ) -> Int ~ {
     if oi < 0 || oi >= size(&ls.order) || oi >= size(&dag.deps) { return 0; };
     id = &get(ls.order, oi);
@@ -784,7 +787,10 @@ fn feDrainCachedStd(
                 (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
                 lib = get(&catalog.libs, ci);
                 own = clone(lib.key);
-                if lib.cached && !HashMap::contains(&t.ids, &own) {
+                if lib.cached && !HashMap::contains(&t.programs, &own) {
+                    csIdx = catalog.seen.lookupIndex(&own);
+                    prog = if csIdx >= 0 { clone(*catalog.seen.valueRefAt(csIdx)) } else { noProgram(String::fromStr("interface")) };
+                    t.programs.insert(clone(own), Arc::new(prog));
                     t.ids.insert(clone(own), ModId { pkg: String::fromStr("std"), modu: clone(lib.name), has: true });
                 };
                 lowering = [];
@@ -848,7 +854,7 @@ fn feApplyWaveResult(
         savedWave.set(oi, w);
         return if remaining > 0 { remaining - 1 } else { 0 };
     };
-    dRec = feRecordOkModule(ls, dag, t, compiled, compiledIdx, oi, clone((w.answer as Option::Some).value.iface));
+    dRec = feRecordOkModule(ls, dag, t, compiled, compiledIdx, oi, Arc::clone(&(w.answer as Option::Some).value.iface));
     done.set(oi, true);
     savedStatus.set(oi, 0);
     savedWave.set(oi, w);
@@ -1217,7 +1223,7 @@ fn answerPackageReturningLs(loaded: Loaded, snap: &Snap, table: &AstProgram, tab
             if !lib.cached {
                 parsed = parseAstLines(&lib.lines);
                 if parsed.out is Option::None { return (malformed(), ls); };
-                t.programs.insert(clone(lib.key), (parsed.out as Option::Some).value);
+                t.programs.insert(clone(lib.key), Arc::new((parsed.out as Option::Some).value));
                 t.ids.insert(clone(lib.key), ModId { pkg: String::fromStr("std"), modu: clone(lib.name), has: true });
             };
         };
