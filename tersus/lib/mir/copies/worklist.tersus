@@ -9,7 +9,7 @@ import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnInd
 import mir::full::read { noFunction };
 import mir::full::environments { baseIndex, functionEntry };
 import mir::full::records { EnvEntry, envEntries, envNamesOrdered, envStart, keyOrder, mergeEntries, payloadSlots, replaceEnv, statementAt };
-import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, interfaceEnd, intsEnd, isRefAt, isRootPackParamAt, isSharedRefAt, lifetimeEnd, name, namesEnd, numberAt, operandEnd, quotedAt, refInnerAt, refPrefixLen, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, integerAt, intToken, interfaceEnd, intsEnd, isRefAt, isRootPackParamAt, isSharedRefAt, lifetimeEnd, name, namesEnd, numberAt, operandEnd, quotedAt, refInnerAt, refPrefixLen, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::instances::complete { completeInstances, namedInLocals, namedInType, namedInFields, namedInEnum, instantiateFields };
 import mir::instances::names { instanceNameAt };
 import mir::mono::tokens { MonoBinding, stripAllLifetimesFromName };
@@ -21,7 +21,7 @@ import mir::pack::numbers { decimalFits };
 import mir::copies::keys { CopyBinding, CopyInstance, CopyKey, boundCallOf, companionCheckOf, concreteKey, copyKeyId, instanceAt, instanceAtIndexed, instanceIndexMap, instanceListIndexMap, nameOf, renderCopyType, typeBigness, withPackBoundCallDefs };
 import mir::copies::keys { CopiesResult, CopyAncestor, CopyCx, CopyMade, CopyNeed, CopyShared, DispatchEdge, appendDispatch, copyFind };
 import mir::copies::calls { stripImplicitRegionCopy };
-import mir::copies::transform { ForwardedBoundCall, PlainCopyHeader, ResolvedGhostCalls, plainCopyHeader, resolveGhostBoundCalls, transformFunction, transformGhostContractFunction };
+import mir::copies::transform { ForwardedBoundCall, ResolvedGhostCalls, isForbiddenBoundTraitArgByte, plainCopyHeader, resolveGhostBoundCalls, transformFunction, transformGhostContractFunction };
 import mir::copies::finish { finishCopies, finishIndex, retained, usedNames };
 import mir::copies::frame { boxedArraySizeAt, frameRefusal };
 import mir::copies::keys { copyGround, copyMentionsPack, copyStorageName, sameCopyType };
@@ -910,6 +910,60 @@ fn isPureReadStdModel(program: &FullProgram, sources: &CopySources, tname: &Stri
         || m.eqStr("seqLast") || m.eqStr("seqLastRef")
         || m.eqStr("sliceFromSeq") || m.eqStr("sliceGet");
 };
+fn remapBoundTraitSpec(traitName: &String, curParams: &List<String>, curParamMap: &HashMap<String, String>) -> Option<String> ~ {
+    n = size(&traitName.bytes);
+    if n = 0 { return Option::None; };
+    lt = traitName.find(toByte(60), 0);
+    if lt >= n {
+        if traitName.contains(">") { return Option::None; };
+        return Option::Some { value: clone(*traitName) };
+    };
+    if lt <= 0 || lt + 2 >= n || get(&traitName.bytes, n - 1) != toByte(62) { return Option::None; };
+    base = traitName.sub(0, lt);
+    if base.contains(">") { return Option::None; };
+    out = String { bytes: List::withCapacity(n) };
+    d0 = out.pushStrView(base);
+    d1 = out.pushByte(toByte(60));
+    pos = lt + 1;
+    end = n - 1;
+    argCount = 0;
+    while pos <= end [{ affirm pos >= lt + 1; affirm pos <= end + 1; }] shrinks (end + 1) - pos {
+        comma = pos;
+        while comma < end && get(&traitName.bytes, comma) != toByte(44) [{ affirm comma >= pos; affirm comma <= end; }] shrinks end - comma {
+            comma = comma + 1;
+        };
+        lo = pos;
+        while lo < comma && get(&traitName.bytes, lo) = toByte(32) [{ affirm lo >= pos; affirm lo <= comma; }] shrinks comma - lo {
+            lo = lo + 1;
+        };
+        hi = comma;
+        while hi > lo && get(&traitName.bytes, hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= comma; }] shrinks hi - lo {
+            hi = hi - 1;
+        };
+        // Bound trait specs from traitSpecOf/typeNameText render bare type params as `'Name`.
+        if hi - lo < 2 || get(&traitName.bytes, lo) != toByte(39) { return Option::None; };
+        for ci in lo + 1..hi {
+            if isForbiddenBoundTraitArgByte(toInt(get(&traitName.bytes, ci))) { return Option::None; };
+        };
+        pName = traitName.slice(lo + 1, hi);
+        if !stringListHas(curParams, &pName) { return Option::None; };
+        pIdx = curParamMap.lookupIndex(&pName);
+        if pIdx < 0 { return Option::None; };
+        if argCount > 0 { d2 = out.pushStrView(", "); };
+        d3 = out.pushByte(toByte(39));
+        d4 = out.pushStr(curParamMap.valueRefAt(pIdx));
+        argCount = argCount + 1;
+        if comma = end {
+            pos = end + 1;
+        } else {
+            pos = comma + 1;
+            if pos = end { return Option::None; };
+        };
+    };
+    if argCount = 0 { return Option::None; };
+    d5 = out.pushByte(toByte(62));
+    return Option::Some { value: out };
+};
 fn elideAddTarget(
     program: &FullProgram,
     sources: &CopySources,
@@ -929,15 +983,18 @@ fn elideAddTarget(
     bound = boundCallOf(&program.defs, &sources.boundCalls, tname);
     if bound is Option::Some {
         bv = (bound as Option::Some).value;
-        if !stringListHas(curParams, &bv.param) || bv.traitName.contains("<") { return false; };
+        if !stringListHas(curParams, &bv.param) { return false; };
         pIdx = curParamMap.lookupIndex(&bv.param);
         if pIdx < 0 { return false; };
+        remappedTraitOpt = remapBoundTraitSpec(&bv.traitName, curParams, curParamMap);
+        if remappedTraitOpt is Option::None { return false; };
+        remappedTrait = (remappedTraitOpt as Option::Some).value;
         rp = curParamMap.valueRefAt(pIdx);
-        bck = elideBoundCallKey(rp, &bv.traitName, &bv.method);
+        bck = elideBoundCallKey(rp, &remappedTrait, &bv.method);
         if edgeInProof {
             proofBcKeys.insert(bck);
         } else if seenBodyBc.insert(bck) {
-            bodyBoundCalls.push(ForwardedBoundCall { rootParam: clone(*rp), traitName: clone(bv.traitName), method: clone(bv.method), stubDef: bv.stubDef });
+            bodyBoundCalls.push(ForwardedBoundCall { rootParam: clone(*rp), traitName: remappedTrait, method: clone(bv.method), stubDef: bv.stubDef });
         };
         return true;
     };
@@ -1431,11 +1488,16 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
     for i in 0..ns { sizeArgs.push(CopyBinding { name: clone(get(&sizes, i)), tokens: [word(String::fromStr("c")), word(clone(get(&key.sizes, i)))] }); };
     p4t0 = clone((*need).chain); p4t0.push(CopyAncestor { function: clone(*f), bigness: bigness }); chain = p4t0;
     if size(packs) = 0 && size(&lifted) = 0 && HashSet::contains(library, f) && HashSet::contains(&sources.ghostFns, f) && HashSet::contains(retainedSet, f) {
-        if !HashMap::contains(elideCache, f) {
-            elideCache.insert(clone(*f), analyzeGhostBodyElision(program, sources, instMap, retainedSet, invGenerics, f));
-        };
         eIdx = elideCache.lookupIndex(f);
-        if eIdx >= 0 && (*elideCache.valueRefAt(eIdx)).canElide {
+        if eIdx < 0 {
+            info = analyzeGhostBodyElision(program, sources, instMap, retainedSet, invGenerics, f);
+            if info.canElide {
+                step = copyOneElided(program, sources, named, instMap, &info, generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
+                elideCache.insert(clone(*f), info);
+                return step;
+            };
+            elideCache.insert(clone(*f), info);
+        } else if (*elideCache.valueRefAt(eIdx)).canElide {
             return copyOneElided(program, sources, named, instMap, elideCache.valueRefAt(eIdx), generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
         };
     };

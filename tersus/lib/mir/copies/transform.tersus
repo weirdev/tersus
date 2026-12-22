@@ -1,4 +1,4 @@
-import data::codec::codec { Token, isRegionParamName, isLifetimeParamName };
+import data::codec::codec { Token, isRegionParamName };
 import std::core::storage { listPopValue };
 import data::ast::ast { AstNode };
 import data::defs::defs { LangItem, defCanonicalName, defNameByLangItem };
@@ -7,12 +7,12 @@ import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, norma
 import mir::full::read { noFunction };
 import mir::full::environments { resolveEnv };
 import mir::full::records { EnvEntry, envEnd, keyOrder, mergeEntries, orderEntries, payloadSlots, replaceEnv };
-import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intToken, intsEnd, isRefAt, name, namesEnd, numberAt, operandEnd, paramEnd, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, intToken, intsEnd, isPrimitiveTypeTag, isRefAt, name, namesEnd, numberAt, operandEnd, paramEnd, quotedAt, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites, targets };
 import std::core::types { Option };
-import mir::copies::keys { CopyCx, CopyKey, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, instanceAtListIndexed, mentionsParam, nameOf, traitBaseOf };
+import mir::copies::keys { CopyCx, CopyKey, CopyNeed, CopiedFunction, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, copyLookupIndex, instanceAtListIndexed, mentionsParam, nameOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned, traitBaseOf };
 import mir::copies::types { renameVariantTokens, renamesOf, substituteArg, substituteType, typeNameIn };
-import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, isReference, ownerOfType, resolveBound, target, unref };
+import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, copyRoleIs, inlineClone, cloneTarget, isReference, matchTy, ownerOfType, resolveBound, target, unref };
 import mir::copies::proofs { rewriteCopyPayload };
 
 struct CopyWalk {
@@ -492,6 +492,139 @@ fn copyTypeParamsOfHeader(header: &List<Token>) -> List<String> ~ {
 fn isTrivialPrimitiveEqLaw(cname: &String) -> Bool ~ {
     return cname.eqStr("std$eq$eq$primitiveEqSym") || cname.eqStr("std$eq$eq$primitiveEqTrans");
 };
+fn tySafeForSpecSubstAt(ty: &List<Token>, at: Int, end: Int, depth: Int) -> Bool ~ {
+    if depth <= 0 || at < 0 || at >= end || end > size(ty) || quotedAt(ty, at) { return false; };
+    tag = textStrAt(ty, at);
+    if isPrimitiveTypeTag(tag) { return at + 1 = end; };
+    if isRefAt(ty, at) {
+        inner = refInnerAt(ty, at);
+        return inner > at && inner < end && tySafeForSpecSubstAt(ty, inner, end, depth - 1);
+    };
+    if tag.same("tuple") {
+        if at + 2 > end { return false; };
+        arity = numberAt(ty, at + 1);
+        if arity < 2 { return false; };
+        p = at + 2;
+        for i in 0..arity {
+            pe = typeEnd(ty, p);
+            if pe <= p || pe > end || !tySafeForSpecSubstAt(ty, p, pe, depth - 1) { return false; };
+            p = pe;
+        };
+        return p = end;
+    };
+    if tag.same("named") {
+        if at + 3 > end { return false; };
+        argc = numberAt(ty, at + 2);
+        if argc < 0 { return false; };
+        p = at + 3;
+        for i in 0..argc {
+            ae = argEnd(ty, p);
+            if ae <= p || ae > end { return false; };
+            if wordIs(ty, p, "type") {
+                if !tySafeForSpecSubstAt(ty, p + 1, ae, depth - 1) { return false; };
+            } else if !wordIs(ty, p, "region") && !wordIs(ty, p, "lifetime") {
+                return false;
+            };
+            p = ae;
+        };
+        return p = end;
+    };
+    return false;
+};
+fn isForbiddenBoundTraitArgByte(b: Int) -> Bool ~ {
+    return b <= 32 || b = 36 || b = 38 || b = 39 || b = 40 || b = 41 || b = 42 || b = 44 || b = 46 || b = 58 || b = 60 || b = 62 || b = 63 || b = 64 || b = 91 || b = 93;
+};
+fn validateGhostTraitSpec(own: &CopyCx, traitName: &String, selfTy: &List<Token>) -> Bool ~ {
+    n = size(&traitName.bytes);
+    if n = 0 { return false; };
+    lt = traitName.find(toByte(60), 0);
+    if lt >= n { return !traitName.contains(">"); };
+    if lt <= 0 || lt + 2 >= n || get(&traitName.bytes, n - 1) != toByte(62) { return false; };
+    if traitName.sub(0, lt).contains(">") { return false; };
+    if !tySafeForSpecSubstAt(selfTy, 0, size(selfTy), 14) { return false; };
+    pos = lt + 1;
+    end = n - 1;
+    argCount = 0;
+    while pos <= end [{ affirm pos >= lt + 1; affirm pos <= end + 1; }] shrinks (end + 1) - pos {
+        comma = pos;
+        while comma < end && get(&traitName.bytes, comma) != toByte(44) [{ affirm comma >= pos; affirm comma <= end; }] shrinks end - comma {
+            comma = comma + 1;
+        };
+        lo = pos;
+        while lo < comma && get(&traitName.bytes, lo) = toByte(32) [{ affirm lo >= pos; affirm lo <= comma; }] shrinks comma - lo {
+            lo = lo + 1;
+        };
+        hi = comma;
+        while hi > lo && get(&traitName.bytes, hi - 1) = toByte(32) [{ affirm hi >= lo; affirm hi <= comma; }] shrinks hi - lo {
+            hi = hi - 1;
+        };
+        if hi - lo < 2 || get(&traitName.bytes, lo) != toByte(39) { return false; };
+        for ci in lo + 1..hi {
+            if isForbiddenBoundTraitArgByte(toInt(get(&traitName.bytes, ci))) { return false; };
+        };
+        argView = traitName.sub(lo + 1, hi);
+        aIdx = copyLookupIndex(&own.types, argView);
+        if aIdx < 0 || aIdx >= size(&own.types) { return false; };
+        argTy = &get(own.types, aIdx).tokens;
+        if !tySafeForSpecSubstAt(argTy, 0, size(argTy), 14) { return false; };
+        argCount = argCount + 1;
+        if comma = end {
+            pos = end + 1;
+        } else {
+            pos = comma + 1;
+            if pos = end { return false; };
+        };
+    };
+    return argCount > 0;
+};
+// Without call arguments, only accept generic parameterized impls whose type parameters are uniquely determined by `self`.
+fn ghostParamTraitNeedMatchesSelf(program: &FullProgram, tmpl: &FullFunction, tmplParams: &List<String>, ty: &List<Token>, need: &CopyNeed) -> Bool ~ {
+    if need.key.function.contains("::$default::") || size(tmplParams) = 0 { return false; };
+    nParams = numberAt(&tmpl.header, 3);
+    if nParams <= 0 || size(&tmpl.header) <= 4 { return false; };
+    p0Id = textStrAt(&tmpl.header, 4);
+    p0Ty = [];
+    hasSelf = false;
+    for d in &tmpl.locals {
+        if textStrAt(&d.tokens, 1).same(p0Id) {
+            if wordIs(&d.tokens, 3, "some") && textStrAt(&d.tokens, 4).same("self") {
+                hasSelf = true;
+                p0Ty = sliceTokens(&d.tokens, 5, size(&d.tokens));
+            };
+        };
+    };
+    if !hasSelf || size(&p0Ty) = 0 { return false; };
+    baseTy = unref(ty);
+    selfBinds = matchTy(&p0Ty, &baseTy);
+    hasAssoc = size(&program.assocTypes) > 0;
+    for ti in 0..size(tmplParams) {
+        tp = get(tmplParams, ti);
+        tpView = tp.asStr();
+        found = false;
+        let expected: List<Token> = [];
+        for bi in 0..size(&selfBinds) {
+            b = &get(selfBinds, bi);
+            if (*b).name.eqStr(tpView) {
+                if size(&(*b).tokens) = 0 { return false; };
+                cand = if hasAssoc {
+                    stripRegionsInKeyTyOwned(normalizeProjType(&(*b).tokens, &program.assocTypes, 64))
+                } else {
+                    stripRegionsInKeyTy(&(*b).tokens)
+                };
+                if !found {
+                    expected = cand;
+                    found = true;
+                } else if expected != cand {
+                    return false;
+                };
+            };
+        };
+        if !found || ti >= size(&need.key.types) || expected != get(&need.key.types, ti) {
+            return false;
+        };
+    };
+    return true;
+};
 // Resolves all forwarded body bound calls before touching the AST arena so fallback never moves or mutates arena.
 fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, Int>, own: &CopyCx, fun: &FullFunction, headerIn: &List<Token>, bodyBoundCalls: &List<ForwardedBoundCall>) -> Option<ResolvedGhostCalls> ~ {
     returns = intsEnd(headerIn, 3);
@@ -508,6 +641,8 @@ fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, In
         for bc in bodyBoundCalls {
             ty = copyLookup(&own.types, &bc.rootParam);
             if size(&ty) = 0 { return Option::None; };
+            if !validateGhostTraitSpec(own, &bc.traitName, &ty) { return Option::None; };
+            hasAngle = bc.traitName.contains("<");
             baseTrait = traitBaseOf(&bc.traitName);
             if copyRoleIs(program, String::fromStr("Clone"), &baseTrait) && bc.method.eqStr("clone") && isReference(&ty) {
                 return Option::None;
@@ -523,6 +658,7 @@ fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, In
                 } else {
                     ci = HashMap::lookup(fnIndexMap, &cname, 0 - 1);
                     if ci >= 0 && ci < size(&program.functions) {
+                        if hasAngle && size(&res.needs) > 0 { return Option::None; };
                         if fnHasUnspecializedParams(&get(program.functions, ci).header) { return Option::None; };
                     } else {
                         if size(&res.needs) != 1 { return Option::None; };
@@ -536,6 +672,7 @@ fn resolveGhostBoundCalls(program: &FullProgram, fnIndexMap: &HashMap<String, In
                         for tp in &tmplParams {
                             if tp.startsWith("..") { return Option::None; };
                         };
+                        if hasAngle && !ghostParamTraitNeedMatchesSelf(program, tmpl, &tmplParams, &ty, need0) { return Option::None; };
                         tph = plainCopyHeader(program, tmpl, &tmplParams, &need0.key);
                         if tph.headerChanged { return Option::None; };
                     };
