@@ -378,6 +378,7 @@ struct St {
     pub implDefined: List<Defined>,
     pub ghostCache: HashMap<String, Bool>,
     pub refCache: HashMap<String, Bool>,
+    pub refWfGenCache: HashMap<String, Bool>,
     pub storeCache: HashMap<String, Bool>,
     pub boundedParts: BoundedParts,
     pub big: List<Int>,
@@ -561,6 +562,7 @@ fn copyState(st: &St) -> St ~ {
         implDefined: clone(st.implDefined),
         ghostCache: clone(st.ghostCache),
         refCache: clone(st.refCache),
+        refWfGenCache: clone(st.refWfGenCache),
         storeCache: clone(st.storeCache),
         boundedParts: clone(st.boundedParts),
         big: clone(st.big),
@@ -805,7 +807,7 @@ fn teHeadAt(xs: &List<TE>, i: Int) -> Int ~ {
 };
 
 // What holdsGhost and holdsRef found no longer holds once a type, its constructors, a linear type or a drop is declared
-fn typesChanged(st: St) -> St ~ { stu1 = HashMap::new(); st.ghostCache = stu1; stu2 = HashMap::new(); st.refCache = stu2; stu3 = HashMap::new(); st.storeCache = stu3; return st; };
+fn typesChanged(st: St) -> St ~ { stu1 = HashMap::new(); st.ghostCache = stu1; stu2 = HashMap::new(); st.refCache = stu2; stu2r = HashMap::new(); st.refWfGenCache = stu2r; stu3 = HashMap::new(); st.storeCache = stu3; return st; };
 fn firstText(xs: &List<String>) -> String ~ {
     if size(xs) = 0 { return String::new(); };
     return clone(get(xs, 0));
@@ -1435,10 +1437,22 @@ fn pushImpliedTParamsOutlive(st: St, t: Int, ltId: Int, depth: Int) -> St ~ {
 };
 fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, seen: &List<String>, depth: Int) -> Bool ~ {
     if depth > 8 || t < 0 { return false; };
-    x = tyAt(st, resolve(st, t));
-    if x.kind = TyKind::Forall || x.kind = TyKind::Fn || x.kind = TyKind::Closure { return false; };
-    if x.kind = TyKind::LifetimeParam || x.kind = TyKind::LifetimeScoped || x.kind = TyKind::LifetimeStatic { return true; };
-    if (x.kind = TyKind::Ref || x.kind = TyKind::MutRef) && size(&x.args) >= 2 { return true; };
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    kr = get(&st.tys, r).kind;
+    if kr = TyKind::Int || kr = TyKind::Byte || kr = TyKind::Bool || kr = TyKind::Word || kr = TyKind::Float
+        || kr = TyKind::Param || kr = TyKind::Var
+        || kr = TyKind::SizeConst || kr = TyKind::SizeParam || kr = TyKind::SizeVar || kr = TyKind::SizeAssoc
+        || kr = TyKind::RegionSystem || kr = TyKind::RegionParam || kr = TyKind::RegionLocal || kr = TyKind::RegionVar
+        || kr = TyKind::Forall || kr = TyKind::Fn || kr = TyKind::Closure {
+        return false;
+    };
+    if kr = TyKind::LifetimeParam || kr = TyKind::LifetimeScoped || kr = TyKind::LifetimeStatic { return true; };
+    if kr = TyKind::Ref || kr = TyKind::MutRef {
+        rt = &get(st.tys, r);
+        if size(&(*rt).args) >= 2 { return true; };
+    };
+    x = tyAt(st, r);
     for a in &x.args {
         if isLifetime(st, a) { return true; };
         if !isNonTypeKind(kindOf(st, a)) && fieldMayHoldRefOrNamedGo(st, a, seen, depth + 1) { return true; };
@@ -1485,28 +1499,43 @@ fn fieldMayHoldRefOrNamed(st: &St, t: Int, skipName: &String, depth: Int) -> Boo
     return fieldMayHoldRefOrNamedGo(st, t, [clone(*skipName)], depth);
 };
 
+fn genericFieldsMayHoldRefIn(st: &mut St, gName: &String) -> Bool ~ {
+    cIdx = (*st).refWfGenCache.lookupIndex(gName);
+    if cIdx >= 0 { return *(*st).refWfGenCache.valueRefAt(cIdx); };
+    gIdx = (*st).generics.lookupIndex(gName);
+    if gIdx < 0 { return false; };
+    res = false;
+    gRef = (*st).generics.valueRefAt(gIdx);
+    if (*gRef).isEnum {
+        for v0 in &(*gRef).variantFieldTypes {
+            if !res {
+                for ft0 in v0 {
+                    if !res && fieldMayHoldRefOrNamed(st, ft0, gName, 0) { res = true; };
+                };
+            };
+        };
+    } else {
+        for ft0 in &(*gRef).types {
+            if !res && fieldMayHoldRefOrNamed(st, ft0, gName, 0) { res = true; };
+        };
+    };
+    if !HashSet::contains(&(*st).predeclared, gName) {
+        (*st).refWfGenCache.insert(clone(*gName), res);
+    };
+    return res;
+};
+
 fn addImpliedGenericFieldOutlives(st: St, gName: &String, args: &List<Int>, depth: Int) -> St ~ {
     if depth > 8 { return st; };
     gIdx = st.generics.lookupIndex(gName);
     if gIdx < 0 { return st; };
-    gRef = st.generics.valueRefAt(gIdx);
     needImp = false;
-    for ga0 in args { if isLifetime(&st, ga0) { needImp = true; }; };
-    if !needImp {
-        if (*gRef).isEnum {
-            for v0 in &(*gRef).variantFieldTypes {
-                for ft0 in v0 {
-                    if fieldMayHoldRefOrNamed(&st, ft0, gName, 0) { needImp = true; };
-                };
-            };
-        } else {
-            for ft0 in &(*gRef).types {
-                if fieldMayHoldRefOrNamed(&st, ft0, gName, 0) { needImp = true; };
-            };
-        };
-    };
+    for ga0 in args { if !needImp && isLifetime(&st, ga0) { needImp = true; }; };
+    if !needImp { needImp = genericFieldsMayHoldRefIn(&mut st, gName); };
     if !needImp { return st; };
-    g = clone(*gRef);
+    gIdx2 = st.generics.lookupIndex(gName);
+    if gIdx2 < 0 { return st; };
+    g = clone(*st.generics.valueRefAt(gIdx2));
     let subKeys: List<String> = [];
     let subVals: List<Int> = [];
     for gi in 0..size(&g.params) {
@@ -1584,28 +1613,17 @@ fn loadImpliedParamOutlives(st: St, ptys: &List<Int>) -> St ~ {
     };
     return st;
 };
-fn checkGenericFieldRefWellFormed(st: St, gName: &String, args: &List<Int>, depth: Int) -> St ~ {
-    if st.status != 0 || depth > 8 { return st; };
-    gIdx = st.generics.lookupIndex(gName);
-    if gIdx < 0 { return st; };
-    gRef = st.generics.valueRefAt(gIdx);
+fn checkGenericFieldRefWellFormedIn(st: &mut St, gName: &String, args: &List<Int>, depth: Int) -> Int ~ {
+    if (*st).status != 0 || depth > 8 { return 0; };
+    gIdx = (*st).generics.lookupIndex(gName);
+    if gIdx < 0 { return 0; };
     needCheck = false;
-    for ga0 in args { if isLifetime(&st, ga0) { needCheck = true; }; };
-    if !needCheck {
-        if (*gRef).isEnum {
-            for v0 in &(*gRef).variantFieldTypes {
-                for ft0 in v0 {
-                    if fieldMayHoldRefOrNamed(&st, ft0, gName, 0) { needCheck = true; };
-                };
-            };
-        } else {
-            for ft0 in &(*gRef).types {
-                if fieldMayHoldRefOrNamed(&st, ft0, gName, 0) { needCheck = true; };
-            };
-        };
-    };
-    if !needCheck { return st; };
-    g = clone(*gRef);
+    for ga0 in args { if !needCheck && isLifetime(st, ga0) { needCheck = true; }; };
+    if !needCheck { needCheck = genericFieldsMayHoldRefIn(st, gName); };
+    if !needCheck { return 0; };
+    gIdx2 = (*st).generics.lookupIndex(gName);
+    if gIdx2 < 0 { return 0; };
+    g = clone(*(*st).generics.valueRefAt(gIdx2));
     let subKeys: List<String> = [];
     let subVals: List<Int> = [];
     for gi in 0..size(&g.params) {
@@ -1631,52 +1649,66 @@ fn checkGenericFieldRefWellFormed(st: St, gName: &String, args: &List<Int>, dept
     if g.isEnum {
         for vfts in &g.variantFieldTypes {
             for ft in vfts {
-                if fieldMayHoldRefOrNamed(&st, ft, gName, 0) {
-                    st = substAssocTy(st, ft, &subKeys, &subVals);
-                    st = checkRefWellFormed(st, st.ty, depth + 1);
-                    if st.status != 0 { return st; };
+                if fieldMayHoldRefOrNamed(st, ft, gName, 0) {
+                    subTy = substAssocTyIn(st, ft, &subKeys, &subVals);
+                    d = checkRefWellFormedIn(st, subTy, depth + 1);
+                    if (*st).status != 0 { return 0; };
                 };
             };
         };
     } else {
         for ft in &g.types {
-            if fieldMayHoldRefOrNamed(&st, ft, gName, 0) {
-                st = substAssocTy(st, ft, &subKeys, &subVals);
-                st = checkRefWellFormed(st, st.ty, depth + 1);
-                if st.status != 0 { return st; };
+            if fieldMayHoldRefOrNamed(st, ft, gName, 0) {
+                subTy = substAssocTyIn(st, ft, &subKeys, &subVals);
+                d = checkRefWellFormedIn(st, subTy, depth + 1);
+                if (*st).status != 0 { return 0; };
             };
         };
     };
-    return st;
+    return 0;
 };
-fn checkRefWellFormed(st: St, t: Int, depth: Int) -> St ~ {
-    if st.status != 0 || depth > 16 || t < 0 { return st; };
-    r = resolve(&st, t);
-    x = tyAt(&st, r);
-    if x.kind = TyKind::Forall || x.kind = TyKind::Fn || x.kind = TyKind::Closure { return st; };
+fn checkRefWellFormedIn(st: &mut St, t: Int, depth: Int) -> Int ~ {
+    if (*st).status != 0 || depth > 16 || t < 0 { return 0; };
+    r = resolve(st, t);
+    if r < 0 || r >= size(&(*st).tys) { return 0; };
+    kr = get(&(*st).tys, r).kind;
+    if kr = TyKind::Int || kr = TyKind::Byte || kr = TyKind::Bool || kr = TyKind::Word || kr = TyKind::Float
+        || kr = TyKind::Param || kr = TyKind::Var
+        || kr = TyKind::SizeConst || kr = TyKind::SizeParam || kr = TyKind::SizeVar || kr = TyKind::SizeAssoc
+        || kr = TyKind::RegionSystem || kr = TyKind::RegionParam || kr = TyKind::RegionLocal || kr = TyKind::RegionVar
+        || kr = TyKind::LifetimeParam || kr = TyKind::LifetimeScoped || kr = TyKind::LifetimeStatic || kr = TyKind::LifetimeVar
+        || kr = TyKind::Forall || kr = TyKind::Fn || kr = TyKind::Closure {
+        return 0;
+    };
+    x = tyAt(st, r);
     if (x.kind = TyKind::Ref || x.kind = TyKind::MutRef) && size(&x.args) >= 2 {
         inner = nth(&x.args, 0);
-        rl = resolve(&st, nth(&x.args, 1));
-        rk = kindOf(&st, rl);
-        if rk = TyKind::LifetimeVar || ((rk = TyKind::LifetimeStatic || rk = TyKind::LifetimeParam) && tyContainsVar(&st, inner)) {
-            st.pendingTyOutlives.push(TypeOutlivesBound { ty: inner, lt: rl });
+        rl = resolve(st, nth(&x.args, 1));
+        rk = kindOf(st, rl);
+        if rk = TyKind::LifetimeVar || ((rk = TyKind::LifetimeStatic || rk = TyKind::LifetimeParam) && tyContainsVar(st, inner)) {
+            (*st).pendingTyOutlives.push(TypeOutlivesBound { ty: inner, lt: rl });
         } else if rk = TyKind::LifetimeStatic || rk = TyKind::LifetimeParam {
-            if !typeOutlives(&st, inner, rl, 0) {
-                return typeError(st, catStrings(catStrS("reference type not well-formed: ", render(&st, inner)), catStrS(" does not outlive ", lifetimeText(&st, rl, true))));
+            if !typeOutlives(st, inner, rl, 0) {
+                msg = catStrings(catStrS("Type error: reference type not well-formed: ", render(st, inner)), catStrS(" does not outlive ", lifetimeText(st, rl, true)));
+                return failIn(st, msg);
             };
         };
-        return checkRefWellFormed(st, inner, depth + 1);
+        return checkRefWellFormedIn(st, inner, depth + 1);
     };
     if x.kind = TyKind::Named && size(&x.args) > 0 && size(&x.name.bytes) > 0 {
-        st = checkGenericFieldRefWellFormed(st, &x.name, &x.args, depth + 1);
-        if st.status != 0 { return st; };
+        d = checkGenericFieldRefWellFormedIn(st, &x.name, &x.args, depth + 1);
+        if (*st).status != 0 { return 0; };
     };
     for a in &x.args {
-        if !isNonTypeKind(kindOf(&st, a)) {
-            st = checkRefWellFormed(st, a, depth + 1);
-            if st.status != 0 { return st; };
+        if !isNonTypeKind(kindOf(st, a)) {
+            d = checkRefWellFormedIn(st, a, depth + 1);
+            if (*st).status != 0 { return 0; };
         };
     };
+    return 0;
+};
+fn checkRefWellFormed(st: St, t: Int, depth: Int) -> St ~ {
+    d = checkRefWellFormedIn(&mut st, t, depth);
     return st;
 };
 fn drainPendingOutlives(st: St) -> St ~ {
@@ -2915,28 +2947,33 @@ fn matchTyPat(st: &St, pat: Int, actual: Int, names: List<String>, vals: List<In
     };
     return PatMatchOut { ok: true, names: names, vals: vals };
 };
-fn substAssocTy(st: St, t: Int, names: &List<String>, vals: &List<Int>) -> St ~ {
-    if size(names) = 0 { return withTy(st, t); };
-    r = resolve(&st, t);
-    x = tyAt(&st, r);
+fn substAssocTyIn(st: &mut St, t: Int, names: &List<String>, vals: &List<Int>) -> Int ~ {
+    if size(names) = 0 { (*st).ty = t; return t; };
+    r = resolve(st, t);
+    x = tyAt(st, r);
     if x.kind = TyKind::Param || x.kind = TyKind::SizeParam || x.kind = TyKind::RegionParam || x.kind = TyKind::LifetimeParam {
         bkey = patBindKey(x.kind, &x.name);
         idx = indexIn(names, &bkey);
-        if idx >= 0 && idx < size(vals) { return withTy(st, get(vals, idx)); };
+        if idx >= 0 && idx < size(vals) { rv = get(vals, idx); (*st).ty = rv; return rv; };
         idxRaw = indexIn(names, &x.name);
-        if idxRaw >= 0 && idxRaw < size(vals) { return withTy(st, get(vals, idxRaw)); };
-        st.ty = r; return st;
+        if idxRaw >= 0 && idxRaw < size(vals) { rv2 = get(vals, idxRaw); (*st).ty = rv2; return rv2; };
+        (*st).ty = r; return r;
     };
-    if size(&x.args) = 0 { return withTy(st, r); };
-    newArgs = [];
+    if size(&x.args) = 0 { (*st).ty = r; return r; };
+    newArgs = List::withCapacity(size(&x.args));
     changed = false;
     for a in &x.args {
-        st = substAssocTy(st, a, names, vals);
-        if st.ty != a { changed = true; };
-        newArgs.push(st.ty);
+        sa = substAssocTyIn(st, a, names, vals);
+        if sa != a { changed = true; };
+        newArgs.push(sa);
     };
-    if !changed { return withTy(st, r); };
-    dAt9 = addTyIn(&mut st, Ty { args: newArgs, ..x }); return st;
+    if !changed { (*st).ty = r; return r; };
+    return addTyIn(st, Ty { args: newArgs, ..x });
+};
+fn substAssocTy(st: St, t: Int, names: &List<String>, vals: &List<Int>) -> St ~ {
+    r = substAssocTyIn(&mut st, t, names, vals);
+    st.ty = r;
+    return st;
 };
 fn headOwnerOfTy(st: &St, t: Int) -> String ~ {
     r = resolve(st, t);

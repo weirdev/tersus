@@ -5,21 +5,58 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 compiler=$(realpath -- "${1:-$repo/tersus}")
 cd "$repo"
 
-# Warm an isolated cache through the compiler's normal proof gate. Only a
-# validator with a successful self-check certificate is eligible below.
-export TERSUS_CACHE_DIR
-TERSUS_CACHE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/tersus-flat-patterns.XXXXXX")
-trap 'rm -rf -- "$TERSUS_CACHE_DIR"' EXIT
+WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/tersus-flat-patterns.XXXXXX")
+OWNED_CACHE_DIR=""
+cleanup() {
+    rm -rf -- "$WORK_TMP"
+    if [[ -n "$OWNED_CACHE_DIR" ]]; then
+        rm -rf -- "$OWNED_CACHE_DIR"
+    fi
+}
+trap cleanup EXIT
+
+# Reuse caller-supplied TERSUS_CACHE_DIR (e.g. CI) when set, or use an isolated cache locally.
+if [[ -n "${TERSUS_CACHE_DIR:-}" ]]; then
+    mkdir -p -- "$TERSUS_CACHE_DIR"
+    TERSUS_CACHE_DIR=$(cd -- "$TERSUS_CACHE_DIR" && pwd)
+    export TERSUS_CACHE_DIR
+else
+    OWNED_CACHE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/tersus-flat-patterns-cache.XXXXXX")
+    export TERSUS_CACHE_DIR="$OWNED_CACHE_DIR"
+fi
+
+# Always ensure the current compiler's certified validator and std-cache are warm.
 "$compiler" check examples/hello.tersus
+
+# Deterministically resolve the certified validator binary matching `$compiler`
+# (avoiding mtime heuristics when a shared CI cache holds multiple validator-checked-* files):
+# probe with symlinks to cached objects/std-cache/validators (without verdicts-*) so
+# `$compiler check examples/hello.tersus` creates a single `verdicts-<valHash16>` dir.
 shopt -s nullglob
-validators=()
-for bin in "$TERSUS_CACHE_DIR"/validator-checked-*; do
-    if [[ -x "$bin" && -f "$bin.cert" ]]; then validators+=("$bin"); fi
+PROBE_CACHE="$WORK_TMP/val-probe"
+mkdir -p "$PROBE_CACHE"
+for entry in "$TERSUS_CACHE_DIR"/*.o "$TERSUS_CACHE_DIR"/std-cache-* "$TERSUS_CACHE_DIR"/validator-checked-*; do
+    ln -s "$entry" "$PROBE_CACHE/$(basename -- "$entry")"
 done
-if [[ ${#validators[@]} != 1 ]]; then
-    printf 'expected one certified validator, found %s\n' "${#validators[@]}" >&2
+TERSUS_CACHE_DIR="$PROBE_CACHE" "$compiler" check examples/hello.tersus >/dev/null
+verdict_dirs=("$PROBE_CACHE"/verdicts-*)
+if [[ ${#verdict_dirs[@]} -ne 1 ]]; then
+    printf 'expected exactly one verdicts-<hash> dir from validator probe, found %s\n' "${#verdict_dirs[@]}" >&2
     exit 1
 fi
+val_hash=${verdict_dirs[0]##*/verdicts-}
+matches=()
+for cert in "$TERSUS_CACHE_DIR"/validator-checked-*.cert; do
+    if grep -Eq "^checks-v4 ${val_hash}[0-9a-f]{48}$" "$cert"; then
+        bin=${cert%.cert}
+        if [[ -x "$bin" ]]; then matches+=("$bin"); fi
+    fi
+done
+if [[ ${#matches[@]} -lt 1 ]]; then
+    printf 'expected at least one certified validator matching %s, found %s\n' "$val_hash" "${#matches[@]}" >&2
+    exit 1
+fi
+VAL_BIN=${matches[0]}
 
 run_zero() {
     local output
@@ -32,27 +69,45 @@ run_zero() {
     fi
 }
 
-codec=("$compiler" --package-root data="$PWD/lib/data" --freestanding-checked run tests/integration/flat_pattern_codec.tersus)
-run_zero "${codec[@]}"
-for printer in print push; do
-    "${codec[@]}" "$printer" > "$TERSUS_CACHE_DIR/$printer.stdout"
-    [[ $(tail -n1 "$TERSUS_CACHE_DIR/$printer.stdout") == 0 ]]
-    sed '$d' "$TERSUS_CACHE_DIR/$printer.stdout" > "$TERSUS_CACHE_DIR/$printer.ast"
-done
-cmp "$TERSUS_CACHE_DIR/print.ast" "$TERSUS_CACHE_DIR/push.ast"
-for printer in print push; do
-    run_zero "${codec[@]}" read < "$TERSUS_CACHE_DIR/$printer.ast"
-done
-run_zero "$compiler" --package-root data="$PWD/lib/data" --freestanding-checked run tests/integration/flat_coverage_identity.tersus
-# Two matches survive a reference-widening trial: check each once and reuse it on round two.
-if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/flat_coverage_rounds.tersus 2>"$TERSUS_CACHE_DIR/coverage.profile" ||
-    ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$TERSUS_CACHE_DIR/coverage.profile"; then
-    cat "$TERSUS_CACHE_DIR/coverage.profile" >&2
-    exit 1
-fi
-export TERSUS_VALIDATOR_BIN=${validators[0]}
-run_zero "$compiler" --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
-    --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/flat_pattern_projection.tersus
+# Run the heavy compiler+MIR projection fixture in parallel with the codec/coverage/corpus checks.
+(
+    set -euo pipefail
+    export TERSUS_VALIDATOR_BIN="$VAL_BIN"
+    run_zero "$compiler" --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" \
+        --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/flat_pattern_projection.tersus
+) > "$WORK_TMP/proj.log" 2>&1 &
+p_proj=$!
 
-# The ordinary corpus shards do not enable heap checking.
-"$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
+(
+    set -euo pipefail
+    # Build flat_pattern_codec once and execute the native binary for all 5 modes (default, print, push, read x2).
+    CODEC_BIN="$WORK_TMP/flat_pattern_codec"
+    "$compiler" --package-root data="$PWD/lib/data" --freestanding-checked build tests/integration/flat_pattern_codec.tersus -o "$CODEC_BIN"
+    run_zero "$CODEC_BIN"
+    for printer in print push; do
+        "$CODEC_BIN" "$printer" > "$WORK_TMP/$printer.stdout"
+        [[ $(tail -n1 "$WORK_TMP/$printer.stdout") == 0 ]]
+        sed '$d' "$WORK_TMP/$printer.stdout" > "$WORK_TMP/$printer.ast"
+    done
+    cmp "$WORK_TMP/print.ast" "$WORK_TMP/push.ast"
+    for printer in print push; do
+        run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
+    done
+    run_zero "$compiler" --package-root data="$PWD/lib/data" --freestanding-checked run tests/integration/flat_coverage_identity.tersus
+    # Two matches survive a reference-widening trial: check each once and reuse it on round two.
+    if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/flat_coverage_rounds.tersus 2>"$WORK_TMP/coverage.profile" ||
+        ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$WORK_TMP/coverage.profile"; then
+        cat "$WORK_TMP/coverage.profile" >&2
+        exit 1
+    fi
+    # The ordinary corpus shards do not enable heap checking.
+    "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
+) > "$WORK_TMP/rest.log" 2>&1 &
+p_rest=$!
+
+fail=0
+wait "$p_proj" || fail=1
+wait "$p_rest" || fail=1
+cat "$WORK_TMP/rest.log"
+cat "$WORK_TMP/proj.log"
+exit "$fail"
