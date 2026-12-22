@@ -1655,7 +1655,8 @@ fn assignLoanAndReadErrors(
     view: &List<Place>,
     used: &List<AccessItem>,
     line: &List<Token>,
-    rvPos: Int
+    rvPos: Int,
+    deferredLiveRefs: &HashSet<Int>
 ) -> List<String> ~ {
     tag = textStrAt(line, rvPos);
     outErrs = [];
@@ -1669,7 +1670,7 @@ fn assignLoanAndReadErrors(
     if hasBorrow {
         anc = ancestorsOrSelf(st1, borrowParents);
         for row in &activeLoans {
-            if !HashSet::contains(&anc, &row.refLocal) && overlaps(borrowTarget, &row.place) && (borrowMut || row.mutable) {
+            if !HashSet::contains(&anc, &row.refLocal) && !HashSet::contains(deferredLiveRefs, &row.refLocal) && overlaps(borrowTarget, &row.place) && (borrowMut || row.mutable) {
                 refDesc = describeLocal(fnInfo, row.refLocal);
                 suffix = String::new();
                 if borrowMut { suffix = String::fromStr(" for updating"); };
@@ -1681,7 +1682,7 @@ fn assignLoanAndReadErrors(
         };
     } else {
         for row in &activeLoans {
-            if row.place.root = d {
+            if row.place.root = d && !HashSet::contains(deferredLiveRefs, &row.refLocal) {
                 refDesc = describeLocal(fnInfo, row.refLocal);
                 txt = describeLocal(fnInfo, d).concatStr(" cannot be assigned while it is borrowed by ").concat(&refDesc)
                     .concatStr(": the borrow ends at the last use of ").concat(&refDesc);
@@ -2017,7 +2018,8 @@ fn assignStmt(
     stmtIdx: Int,
     d: Int,
     line: &List<Token>,
-    rvPos: Int
+    rvPos: Int,
+    deferredLiveRefs: &HashSet<Int>
 ) -> StateErrs ~ {
     tag = textStrAt(line, rvPos);
     ty = localTypeRefOr(fnInfo, d, &mp.intTy);
@@ -2278,7 +2280,7 @@ fn assignStmt(
     };
     if collectErrs {
         outErrs = appendErrs(outErrs, lostErrors(mp, fnInfo, pos, &st1, d));
-        outErrs = appendErrs(outErrs, assignLoanAndReadErrors(mp, cache, fnInfo, cx, liveNow, callArgs, pos, &st1, d, dIsCopy, ty, hasBorrow, borrowMut, &borrowTarget, &borrowParents, &view, &used, line, rvPos));
+        outErrs = appendErrs(outErrs, assignLoanAndReadErrors(mp, cache, fnInfo, cx, liveNow, callArgs, pos, &st1, d, dIsCopy, ty, hasBorrow, borrowMut, &borrowTarget, &borrowParents, &view, &used, line, rvPos, deferredLiveRefs));
         outErrs = appendErrs(outErrs, assignTailErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, d, ty, hasBorrow, borrowMut, &borrowTarget, &view, lrModelled, line, rvPos));
     };
 
@@ -2751,7 +2753,8 @@ fn callPreCheckErrors(
     call: &ParsedCall,
     loanArgs: &List<LoanArgItem>,
     argLocals: &List<ArgLocalItem>,
-    updLocals: &List<Int>
+    updLocals: &List<Int>,
+    deferredLiveRefs: &HashSet<Int>
 ) -> CallCheckErrs ~ {
     lentPlaces = [];
     allArgLocalIds = [];
@@ -2804,7 +2807,7 @@ fn callPreCheckErrors(
                 for place in &lArgPlaces {
                     for row in &lrows {
                         inReb = rebIdx >= 0 && intListContains(st.reborrowedThrough.valueRefAt(rebIdx), row.refLocal);
-                        if HashSet::contains(&activeBorrowLoans, &row.refLocal) && !HashSet::contains(&anc, &row.refLocal) && !inReb && overlaps(place, &row.place) {
+                        if HashSet::contains(&activeBorrowLoans, &row.refLocal) && !HashSet::contains(&anc, &row.refLocal) && !HashSet::contains(deferredLiveRefs, &row.refLocal) && !inReb && overlaps(place, &row.place) {
                             viaCellGuard = false;
                             if lIsMutRef && isCellOrPermOrGuardType(mp, localTypeRefOr(fnInfo, row.refLocal, &mp.intTy)) {
                                 for ap in &lArgPlaces {
@@ -2831,9 +2834,18 @@ fn callPreCheckErrors(
                 pShown = &right.place;
                 byL = left.local;
                 if left.mutable { pShown = &left.place; byL = right.local; };
-                txt = describePlace(fnInfo, pShown).concatStr(" is borrowed by ").concat(describeLocal(fnInfo, byL))
-                    .concatStr(" in another argument of this call, so it cannot be lent for updating");
-                updErrs.push(message(fnInfo, pos, &txt));
+                isDefPair = if left.local = right.local {
+                    false
+                } else if left.mutable && right.mutable {
+                    HashSet::contains(deferredLiveRefs, &left.local) || HashSet::contains(deferredLiveRefs, &right.local)
+                } else {
+                    HashSet::contains(deferredLiveRefs, &byL)
+                };
+                if !isDefPair {
+                    txt = describePlace(fnInfo, pShown).concatStr(" is borrowed by ").concat(describeLocal(fnInfo, byL))
+                        .concatStr(" in another argument of this call, so it cannot be lent for updating");
+                    updErrs.push(message(fnInfo, pos, &txt));
+                };
             };
         };
     };
@@ -2842,7 +2854,7 @@ fn callPreCheckErrors(
     for m in updLocals {
         for updated in argPlacesOf(st, m) {
             for al in argLocals {
-                if al.borrowed && !intListContains(updLocals, al.local) {
+                if al.borrowed && !intListContains(updLocals, al.local) && !HashSet::contains(deferredLiveRefs, &al.local) {
                     for mpPlace in mayPlacesOf(st, al.local) {
                         h = readPlace(fnInfo, st, mpPlace);
                         if overlaps(&h, updated) {
@@ -3205,7 +3217,8 @@ fn checkCallTerminator(
     collectErrs: Bool,
     st: MoveState,
     blockId: Int,
-    term: &List<Token>
+    term: &List<Token>,
+    deferredLiveRefs: &HashSet<Int>
 ) -> StateErrs ~ {
     call = parseCallTerm(term);
     callName0 = knownCallee(&st, &call.calleeOp);
@@ -3351,7 +3364,7 @@ fn checkCallTerminator(
 
     outErrs = [];
     if collectErrs {
-        pre = callPreCheckErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &call, &loanArgs, &argLocals, &updLocals);
+        pre = callPreCheckErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &call, &loanArgs, &argLocals, &updLocals, deferredLiveRefs);
         postErrs = callPostErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &stPrime, &call, &callName, &calLoc, &argLocals, &updLocals, &boundary, &sources, resultType);
         outErrs = take1Err(&pre.conflicts);
         outErrs = appendErrs(outErrs, take1Err(&pre.readAndUpdated));
@@ -3514,7 +3527,8 @@ fn checkTerminator(
     collectErrs: Bool,
     st: MoveState,
     blockId: Int,
-    term: &List<Token>
+    term: &List<Token>,
+    deferredLiveRefs: &HashSet<Int>
 ) -> StateErrs ~ {
     if wordIs(term, 0, "switch") {
         if !collectErrs { return StateErrs { st: st, errs: [] }; };
@@ -3525,7 +3539,7 @@ fn checkTerminator(
         return StateErrs { st: res.st, errs: appendErrs(res.errs, &prErrs) };
     };
     if wordIs(term, 0, "call") {
-        return checkCallTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, st, blockId, term);
+        return checkCallTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, st, blockId, term, deferredLiveRefs);
     };
     if wordIs(term, 0, "return") {
         return checkReturnTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, st);
@@ -3646,6 +3660,7 @@ fn runBlock(
     pos = noPos();
     errs = [];
     pendingRebindDest = 0 - 1;
+    let deferredLiveRefs: HashSet<Int> = HashSet::new();
     stmtCount = n - 1;
     if stmtCount > 0 {
         for i in 0..stmtCount {
@@ -3659,6 +3674,10 @@ fn runBlock(
                 } else {
                     pendingRebindDest = 0 - 1;
                 };
+                if payId >= 0 && mp.liveRefPayloadTarget.contains(&payId) {
+                    liveTgt = mp.liveRefPayloadTarget.lookup(&payId, 0 - 1);
+                    if liveTgt >= 0 { deferredLiveRefs.insert(liveTgt); };
+                };
             } else if wordIs(row, 0, "assign") {
                 d = integerAt(row, 1).unwrapOr(0);
                 if collectErrs && cx0.hasDropSelf && d = cx0.dropSelf {
@@ -3666,9 +3685,9 @@ fn runBlock(
                 };
                 res = StateErrs { st: st, errs: [] };
                 if i < size(&liveInfo.afters) {
-                    res = assignStmt(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2);
+                    res = assignStmt(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2, &deferredLiveRefs);
                 } else {
-                    res = assignStmt(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2);
+                    res = assignStmt(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2, &deferredLiveRefs);
                 };
                 st = res.st;
                 errs = appendErrs(errs, &res.errs);
@@ -3676,8 +3695,15 @@ fn runBlock(
                     st = narrowRebindLoans(fnInfo, st, d);
                 };
                 pendingRebindDest = 0 - 1;
+                // Keep deferredLiveRefs ONLY across anonymous compiler arg temps feeding the block's call terminator;
+                // clear immediately after any user-variable assignment (so `affirm live(r);` scopes to one statement/call).
+                keepDef = wordIs(term, 0, "call") && HashSet::contains(&callArgs, &d) && (localSource(fnInfo, d) is Option::None);
+                if !keepDef {
+                    deferredLiveRefs = HashSet::new();
+                };
             } else if wordIs(row, 0, "assignref") {
                 pendingRebindDest = 0 - 1;
+                deferredLiveRefs = HashSet::new();
                 root = integerAt(row, 1).unwrapOr(0);
                 pr = parseRefSteps(row, 2);
                 res = StateErrs { st: st, errs: [] };
@@ -3690,6 +3716,7 @@ fn runBlock(
                 errs = appendErrs(errs, &res.errs);
             } else if wordIs(row, 0, "peek") {
                 pendingRebindDest = 0 - 1;
+                deferredLiveRefs = HashSet::new();
                 if collectErrs {
                     d = integerAt(row, 1).unwrapOr(0);
                     if cachedMayHoldRef(mp, cache, localTypeRefOr(fnInfo, d, &mp.intTy)) {
@@ -3698,11 +3725,12 @@ fn runBlock(
                 };
             } else {
                 pendingRebindDest = 0 - 1;
+                deferredLiveRefs = HashSet::new();
             };
         };
     };
 
-    termRes = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, st, block.id, term);
+    termRes = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, st, block.id, term, &deferredLiveRefs);
     return StateErrs { st: termRes.st, errs: appendErrs(errs, &termRes.errs) };
 };
 fn bumpIntCount(counts: &mut HashMap<Int, Int>, k: Int) -> Int ~ {

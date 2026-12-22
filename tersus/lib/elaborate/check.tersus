@@ -9,7 +9,7 @@ import data::meta::meta { Span, isRuntimeExportOwner, isRuntimeProvidedSymbol };
 import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, isHiddenAsyncAssocName, preRegisterAsyncFnWith };
 import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, evalConstExpr };
 import elaborate::builtins { isMutatingBuiltin };
-import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild };
+import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, coerce, head, headKey, inScope, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild };
 import elaborate::checkghost { checkGhostStmts, isGhostTy };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, ctorInfoRef, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
 import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue };
@@ -1924,6 +1924,9 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     // (what the invariant defines is only its own)
     savedWhLtOut = clone(st.lifetimeOutlives);
     savedWhTyOut = clone(st.typeOutlives);
+    if validationsUseLiveRef(&st, vs) {
+        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in loop invariants"));
+    };
     st = pushScope(st);
     st = checkValidations(st, vs);
     st = popScope(st);
@@ -2960,6 +2963,12 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     outerFnTyOut = clone(st.typeOutlives);
     outerPendingLt = mem::replace(&mut st.pendingLtOutlives, []);
     outerPendingTy = mem::replace(&mut st.pendingTyOutlives, []);
+    isTopFn = size(&st.current.bytes) = 0 || st.inTrait;
+    if !isTopFn {
+        // Nested functions must NEVER inherit the enclosing function's where/requires/body outlives as unchecked assumptions!
+        st.lifetimeOutlives = [];
+        st.typeOutlives = [];
+    };
     bodyStart = size(st.tys);
     realSizes = [];
     realRegions = [String::fromStr("ctx")];
@@ -3088,44 +3097,65 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     st.ret = rty;
     stu55 = clone(paramScope);
     outerScopes = mem::replace(&mut st.scopes, stu55);
-    if validationsUseLifetimeOutlives(&st.nodes, ins) || validationsUseLifetimeOutlives(&st.nodes, outs) {
+    if validationsUseLifetimeOutlives(&st.nodes, outs) {
         st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut;
-        return typeError(st, String::fromStr("outlives assertions in function contracts (requires/ensures) are not supported yet; use `where` bounds or body `affirm`"));
+        return typeError(st, String::fromStr("outlives assertions in function postconditions (ensures) are not supported; use requires or body affirm"));
     };
-    savedCtcLtOut = clone(st.lifetimeOutlives);
-    savedCtcTyOut = clone(st.typeOutlives);
+    if validationsUseLiveRef(&st, ins) || validationsUseLiveRef(&st, outs) {
+        st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut;
+        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in requires/ensures contracts"));
+    };
+    insOutlivesRaw = extractInsOutlives(&st.nodes, ins);
     st = checkValidations(st, ins);
-    st.lifetimeOutlives = clone(savedCtcLtOut);
-    st.typeOutlives = clone(savedCtcTyOut);
     if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
     insNode = st.nid;
+    if isTopFn {
+        if size(&insOutlivesRaw.ltReqs) > 0 { st.fnLtRequires.insert(clone(*name), clone(insOutlivesRaw.ltReqs)); }
+        else { st.fnLtRequires.remove(name); };
+        if size(&insOutlivesRaw.tyReqs) > 0 { st.fnTyRequires.insert(clone(*name), clone(insOutlivesRaw.tyReqs)); }
+        else { st.fnTyRequires.remove(name); };
+    } else if size(&insOutlivesRaw.ltReqs) > 0 || size(&insOutlivesRaw.tyReqs) > 0 {
+        st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut;
+        return typeError(st, String::fromStr("lifetime outlives preconditions are only supported on top-level functions and trait/impl methods"));
+    };
     st = resolveTermination(st, term);
     if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
     termNode = st.nid;
     // (the ensures see return and the requires' defines, in the parameters' scope)
+    savedOutsLtOut = clone(st.lifetimeOutlives);
+    savedOutsTyOut = clone(st.typeOutlives);
     st = bindOldParams(st, &params, &ptys);
     st = bindInner(st, String::fromStr("return"), rty);
     st = rewriteOldStatements(st, outs);
     outsOld = st.nid;
     st = checkValidations(st, outsOld);
-    st.lifetimeOutlives = savedCtcLtOut;
-    st.typeOutlives = savedCtcTyOut;
+    st.lifetimeOutlives = savedOutsLtOut;
+    st.typeOutlives = savedOutsTyOut;
     if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
     outsNode = st.nid;
     st.scopes = paramScope; stu56 = HashMap::new(); st.oldParams = stu56;
     // Generated trait forwarding bodies have already had their write effects checked against the trait.
     if size(writes) > 0 && HashSet::contains(&st.defState.traitWrappers, name) { stu57 = []; st.writes = stu57; };
     st = pushScope(st);
+    entryLtBounds = clone(st.lifetimeOutlives);
+    entryTyBounds = clone(st.typeOutlives);
+    entryABs = clone(st.activeBounds);
     bodyStmts = listItems(&st.nodes, body);
-    needLtFacts = stmtsUseLifetimeRebind(&st.nodes, &bodyStmts);
+    outerLoop = mem::replace(&mut st.loopJumps, []);
+    st = checkStatements(st, false, &bodyStmts);
+    st.loopJumps = outerLoop;
+    if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
+    st = drainPendingOutlives(st);
+    if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
+    bodyTE = takeTE(&mut st);
+    checkedBodyStmts = listItems(&st.nodes, bodyTE.node);
+    needLtFacts = validationsUseLifetimeOutlives(&st.nodes, ins) || stmtsUseLifetimeRebind(&st.nodes, &checkedBodyStmts);
     let entryLtFactStmts: List<Int> = [];
     if needLtFacts {
-        entryLtBounds = clone(st.lifetimeOutlives);
         for elb in &entryLtBounds {
             st = emitAssumeOutlivesStmt(st, String::fromStr("$outlives"), clone(elb.lhs), clone(elb.rhs));
             entryLtFactStmts.push(st.nid);
         };
-        entryTyBounds = clone(st.typeOutlives);
         for etb in &entryTyBounds {
             etx = tyAt(&st, resolve(&st, etb.ty));
             if (etx.kind = TyKind::Param || (etx.kind = TyKind::Named && etx.name.eqStr("Self"))) && size(&etx.name.bytes) > 0 {
@@ -3136,7 +3166,6 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
                 };
             };
         };
-        entryABs = clone(st.activeBounds);
         for eab in &entryABs {
             if protocolIs(&st, "NoRef", &eab.n) {
                 st = emitAssumeOutlivesStmt(st, String::fromStr("$ty_outlives"), clone(eab.p), String::fromStr("'static"));
@@ -3144,7 +3173,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
             };
         };
         for piP in 0..size(&ptys) {
-            pRes = expandPhysicalRefSlots(&st, get(&ptys, piP), [], 0);
+            pRes = expandPhysicalRefSlotsTopMut(&st, get(&ptys, piP));
             if pRes.ok && size(&pRes.slots) > 0 {
                 let pArgs: List<String> = [intText(piP)];
                 for psP in &pRes.slots { pArgs.push(clone(psP)); };
@@ -3153,16 +3182,9 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
             };
         };
     };
-    outerLoop = mem::replace(&mut st.loopJumps, []);
-    st = checkStatements(st, false, &bodyStmts);
-    st.loopJumps = outerLoop;
-    if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
-    st = drainPendingOutlives(st);
-    if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
-    bodyTE = takeTE(&mut st);
     if size(&entryLtFactStmts) > 0 {
         let combinedBody: List<Int> = entryLtFactStmts;
-        for bsId in listItems(&st.nodes, bodyTE.node) { combinedBody.push(bsId); };
+        for bsId in &checkedBodyStmts { combinedBody.push(bsId); };
         dComb = emitStatements(&mut st, &combinedBody);
         bodyTE = TE { node: st.nid, types: bodyTE.types };
     };
@@ -3305,6 +3327,10 @@ fn checkInvariant(st: St, names: &List<String>, types: &List<Int>, vs: Int) -> S
         i = i + 1;
     };
     outerScopes = mem::replace(&mut st.scopes, scope);
+    if validationsUseLiveRef(&st, vs) {
+        st.scopes = outerScopes;
+        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in loop invariants"));
+    };
     st = checkValidations(st, vs);
     st.scopes = outerScopes; return st;
 };
@@ -3405,6 +3431,62 @@ fn tyHasAnyLifetime(st: &St, t0: Int, depth: Int) -> Bool ~ {
     };
     return false;
 };
+struct InsOutlivesRes {
+    pub ltReqs: List<String>,
+    pub tyReqs: List<String>
+};
+impl Clone for InsOutlivesRes { };
+
+fn extractInsOutlives(nodes: &List<AstNode>, vListId: Int) -> InsOutlivesRes ~ {
+    let ltReqs: List<String> = [];
+    let tyReqs: List<String> = [];
+    if vListId < 0 { return InsOutlivesRes { ltReqs: ltReqs, tyReqs: tyReqs }; };
+    for vid in listItems(nodes, vListId) {
+        vn = nodeIn(nodes, vid);
+        if vn is AstNode::Validation {
+            vv = (vn as AstNode::Validation).value;
+            if vv is AstValidation::ProofAssert {
+                pId = (vv as AstValidation::ProofAssert).p;
+                op = proofLifetimeOpName(nodes, pId);
+                if op.eqStr("$outlives") {
+                    args = proofStringArgsOf(nodes, pId);
+                    if size(&args) = 2 {
+                        ltReqs.push(clone(get(&args, 0)));
+                        ltReqs.push(clone(get(&args, 1)));
+                    };
+                } else if op.eqStr("$ty_outlives") {
+                    argsT = proofStringArgsOf(nodes, pId);
+                    if size(&argsT) = 2 {
+                        tyReqs.push(clone(get(&argsT, 0)));
+                        tyReqs.push(clone(get(&argsT, 1)));
+                    };
+                };
+            };
+        };
+    };
+    return InsOutlivesRes { ltReqs: ltReqs, tyReqs: tyReqs };
+};
+
+fn expandPhysicalRefSlotsTopMut(st: &St, t0: Int) -> SlotExpandRes ~ {
+    if t0 < 0 { return SlotExpandRes { ok: false, slots: [] }; };
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    if x.kind = TyKind::MutRef && size(&x.args) >= 1 {
+        rl = refLifetimeOf(st, r);
+        ltStr = if rl >= 0 { lifetimeText(st, rl, true) } else { String::fromStr("'_") };
+        innerR = resolve(st, nth(&x.args, 0));
+        ix = tyAt(st, innerR);
+        if ix.kind = TyKind::Ref || ix.kind = TyKind::MutRef || ix.kind = TyKind::Forall || ix.kind = TyKind::Fn || ix.kind = TyKind::Closure {
+            return SlotExpandRes { ok: false, slots: [] };
+        };
+        if tyHasAnyLifetime(st, innerR, 0) {
+            return SlotExpandRes { ok: false, slots: [] };
+        };
+        return SlotExpandRes { ok: true, slots: [ltStr] };
+    };
+    return expandPhysicalRefSlots(st, t0, [], 0);
+};
+
 // Canonical physical field-order expansion of reference/lifetime slots for a type.
 // Shared between `$lt_param_idx` and `$rebind_lt` so slot indices match `makedata`/`readfield` 1-to-1.
 // Fails closed (`ok = false`) on enums/tuples/arrays/Box/List/mutref/fn/abstract-T or > 4 slots.
@@ -3498,6 +3580,23 @@ fn expandPhysicalRefSlots(st: &St, t0: Int, accIn: List<String>, depth: Int) -> 
     };
     return SlotExpandRes { ok: false, slots: acc };
 };
+fn validationsUseLiveRef(st: &St, vs: Int) -> Bool ~ {
+    if vs < 0 { return false; };
+    for vid in listItems(&st.nodes, vs) {
+        vn = nodeIn(&st.nodes, vid);
+        if vn is AstNode::Validation {
+            vv = (vn as AstNode::Validation).value;
+            if vv is AstValidation::ProofAssert {
+                op = proofLifetimeOpName(&st.nodes, (vv as AstValidation::ProofAssert).p);
+                if op.eqStr("$live_ref") { return true; };
+                if op.eqStr("live") && !inScope(st, &op) && !HashMap::contains(&st.fns, &op) && !HashMap::contains(&st.templates, &op) && !HashSet::contains(&st.ghostFns, &op) {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
 fn validationsUseLifetimeOutlives(nodes: &List<AstNode>, vs: Int) -> Bool ~ {
     for vid in listItems(nodes, vs) {
         vn = nodeIn(nodes, vid);
@@ -3574,7 +3673,7 @@ fn stmtsUseLifetimeRebind(nodes: &List<AstNode>, stmts: &List<Int>) -> Bool ~ {
                     vv = (vn as AstNode::Validation).value;
                     if vv is AstValidation::ProofAssert {
                         op = proofLifetimeOpName(nodes, (vv as AstValidation::ProofAssert).p);
-                        if op.eqStr("$outlives") || op.eqStr("$ty_outlives") || op.eqStr("$rebind_lt") { return true; };
+                        if op.eqStr("$outlives") || op.eqStr("$ty_outlives") || op.eqStr("$rebind_lt") || op.eqStr("$live_ref") { return true; };
                     };
                 };
             } else if stV is AstStatement::Assign {
@@ -3603,8 +3702,9 @@ fn stmtsUseLifetimeRebind(nodes: &List<AstNode>, stmts: &List<Int>) -> Bool ~ {
                 xsPl = listItems(nodes, pl.xs);
                 if validationsUseLifetimeOutlives(nodes, pl.inv) || stmtsUseLifetimeRebind(nodes, &xsPl) { return true; };
             } else if stV is AstStatement::With {
-                xsWi = listItems(nodes, (stV as AstStatement::With).xs);
-                if stmtsUseLifetimeRebind(nodes, &xsWi) { return true; };
+                wi = stV as AstStatement::With;
+                xsWi = listItems(nodes, wi.xs);
+                if exprUsesLifetimeRebind(nodes, wi.target) || stmtsUseLifetimeRebind(nodes, &xsWi) { return true; };
             } else if stV is AstStatement::Match {
                 ms = stV as AstStatement::Match;
                 if exprUsesLifetimeRebind(nodes, ms.subject) { return true; };
@@ -3713,6 +3813,43 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                     };
                 };
                 dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
+                return st;
+            };
+            if opName.eqStr("$live_ref") || (opName.eqStr("live") && !inScope(&st, &opName) && !HashMap::contains(&st.fns, &opName) && !HashMap::contains(&st.templates, &opName) && !HashSet::contains(&st.ghostFns, &opName)) {
+                argsL = proofStringArgsOf(&st.nodes, p);
+                if size(&argsL) != 1 { return typeError(st, String::fromStr("affirm live(r) expects a single reference or view variable name")); };
+                varNmL = clone(get(&argsL, 0));
+                if !inScope(&st, &varNmL) {
+                    return typeError(st, catStrS("unknown variable in affirm live(...): ", varNmL));
+                };
+                vTyL = scopeLookup(&st, &varNmL);
+                vTyZ = zonk(&mut st, vTyL);
+                vKindL = kindOf(&st, vTyZ);
+                if vKindL = TyKind::Forall || vKindL = TyKind::Fn || vKindL = TyKind::Closure {
+                    return typeError(st, catStrS("affirm live(...) requires a reference or lifetime-carrying view variable, got ", render(&st, vTyZ)));
+                };
+                // Only treat `varNmL` as an unwrapped reference parameter if it was NOT shadowed by an inner local binding
+                varBindCnt = 0;
+                for snL in &st.scopes.names {
+                    if snL = varNmL { varBindCnt = varBindCnt + 1; };
+                };
+                isShadowedLocal = varBindCnt > 1;
+                isRefParamL = !isShadowedLocal && (indexIn(&st.readOnly, &varNmL) >= 0 || indexIn(&st.mutParams, &varNmL) >= 0);
+                slotResL = expandPhysicalRefSlotsTopMut(&st, vTyZ);
+                if !isRefParamL && (!slotResL.ok || size(&slotResL.slots) = 0) {
+                    return typeError(st, catStrS("affirm live(...) requires a reference or lifetime-carrying view variable, got ", render(&st, vTyZ)));
+                };
+                hnL = emitName(&mut st, String::fromStr("$live_ref"));
+                dHL = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: hnL } });
+                hdL = st.nid;
+                anL = emitName(&mut st, varNmL);
+                dAL = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: anL } });
+                a1L = st.nid;
+                outArgsL = [a1L];
+                xsL = emitProofs(&mut st, &outArgsL);
+                dFaL = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: hdL, xs: xsL } });
+                faL = st.nid;
+                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: faL } });
                 return st;
             };
             st = inferProof(st, p);
@@ -4068,6 +4205,9 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     // (the invariant holds where each iteration starts, before its element: what it defines is only its own)
     savedPackLtOut = clone(st.lifetimeOutlives);
     savedPackTyOut = clone(st.typeOutlives);
+    if validationsUseLiveRef(&st, inv) {
+        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in loop invariants"));
+    };
     st = pushScope(st);
     st = checkValidations(st, inv);
     st = popScope(st);

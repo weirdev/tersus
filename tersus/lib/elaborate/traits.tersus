@@ -9,11 +9,11 @@ import elaborate::builtins { builtinKey, builtinOfValue, builtinValueOfStr, subs
 import elaborate::callableargs { wrapFnArgs };
 import elaborate::implchecking { checkAgainstTrait, realSizeCount, wrapperParams };
 import elaborate::calls { argsOfFn, bindIn, bindInner, checkCall, coerce, emitIntValue, head, instantiateGenerics, intLiteral, lookupVar, scopeLookup, sizeArgument, teHead, bodyFunction };
-import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, emitConstInitFn, fnSigOf, fnSigOfSystemRegion, fnTypeOf, functionValue, refResultFrom, stmtOf };
+import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFunctionDef, extractInsOutlives, recordDeclAttrs, checkFunctionWith, checkItem, checkStatement, checkValidations, checkWriteTargets, emitConstInitFn, fnSigOf, fnSigOfSystemRegion, fnTypeOf, functionValue, refResultFrom, stmtOf, validationsUseLifetimeOutlives, validationsUseLiveRef };
 import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
 import elaborate::derive { DeriveShape, ShapeRes, collectDeriveParams, collectDeriveShapeParams, deriveAutoBounds, deriveCloneFn, deriveEqFnWith, deriveEqSymFn, deriveEqTransFn, resolveDeriveShape, shapeHasListSelf };
 import elaborate::core { baseNameOf, checkType, ctorInfo, ctorInfoRef, ensureInstance, hasFunction, holdsGhost, tupleType, typeCtors, typeCtorsRef, unrefOf };
-import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, isAllowedInLocalOpen, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads };
+import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, genericCall, implementsMarker, inferAll, inferExpr, isAllowedInLocalOpen, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads, wrapCallWithLtPreconditions };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
 import elaborate::records { NativeFn, childRefs, hasRawPattern, codecRegion, codecRegionAt, codecSize, codecSizeAt, codecTypeAt, codecTypeRef, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, varName, codecLifetime, codecLifetimeAt };
 import elaborate::proofs { rewriteOldStatements };
@@ -973,12 +973,29 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
             i = i + 1;
         };
         st.ret = rtySelf; st.scopes = paramScope; st.readOnly = readOnly; st.mutParams = mutParams; st.paramLifetimes = tmParamLts; st.writes = clone(fs.writes);
+        if validationsUseLifetimeOutlives(&st.nodes, tf.outs) {
+            st.paramLifetimes = savedTmParamLts; st.lifetimeOutlives = savedTmLtOut; st.typeOutlives = savedTmTyOut;
+            return typeError(st, String::fromStr("outlives assertions in trait method postconditions (ensures) are not supported; use requires or where bounds"));
+        };
+        if validationsUseLiveRef(&st, tf.ins) || validationsUseLiveRef(&st, tf.outs) {
+            st.paramLifetimes = savedTmParamLts; st.lifetimeOutlives = savedTmLtOut; st.typeOutlives = savedTmTyOut;
+            return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in trait method contracts"));
+        };
+        outerTrMLtScope = clone(st.lifetimeScope);
+        let trMLtScope: List<String> = [];
+        for tpL in &params { if isLifetimeParamName(tpL) { trMLtScope.push(clone(tpL)); }; };
+        for msL in &fs.sizes { if isLifetimeParamName(msL) && indexIn(&trMLtScope, msL) < 0 { trMLtScope.push(clone(msL)); }; };
+        st.lifetimeScope = trMLtScope;
+        tfInsOut = extractInsOutlives(&st.nodes, tf.ins);
         st = checkValidations(st, tf.ins);
-        if st.status != 0 { st.paramLifetimes = savedTmParamLts; st.lifetimeOutlives = savedTmLtOut; st.typeOutlives = savedTmTyOut; return st; };
+        if st.status != 0 { st.lifetimeScope = outerTrMLtScope; st.paramLifetimes = savedTmParamLts; st.lifetimeOutlives = savedTmLtOut; st.typeOutlives = savedTmTyOut; return st; };
+        if size(&tfInsOut.ltReqs) > 0 { st.fnLtRequires.insert(clone(fname), clone(tfInsOut.ltReqs)); };
+        if size(&tfInsOut.tyReqs) > 0 { st.fnTyRequires.insert(clone(fname), clone(tfInsOut.tyReqs)); };
         st = bindOldParams(st, &fs.params, &ptysSelf);
         st = bindInner(st, String::fromStr("return"), rtySelf);
         st = rewriteOldStatements(st, tf.outs);
         st = checkValidations(st, st.nid);
+        st.lifetimeScope = outerTrMLtScope;
         st.paramLifetimes = savedTmParamLts;
         st.lifetimeOutlives = savedTmLtOut;
         st.typeOutlives = savedTmTyOut;
@@ -1749,6 +1766,15 @@ fn declareTemplate(st: St, name: String, bounds: List<BoundInfo>, tm: Template) 
     if packAt >= 0 && packAt < size(tm.params) && indexIn(&tm.from, &get(tm.params, packAt)) >= 0 {
         return typeError(st, catSStr(catStrings(catSStr(clone(name), " is written from "), clone(get(tm.params, packAt))), ", a pack: a reference result is from one parameter"));
     };
+    if validationsUseLifetimeOutlives(&st.nodes, tm.outs) {
+        return typeError(st, String::fromStr("outlives assertions in function postconditions (ensures) are not supported; use requires or body affirm"));
+    };
+    if validationsUseLiveRef(&st, tm.ins) || validationsUseLiveRef(&st, tm.outs) {
+        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in requires/ensures contracts"));
+    };
+    tmInsOutD = extractInsOutlives(&st.nodes, tm.ins);
+    if size(&tmInsOutD.ltReqs) > 0 { st.fnLtRequires.insert(clone(name), tmInsOutD.ltReqs); };
+    if size(&tmInsOutD.tyReqs) > 0 { st.fnTyRequires.insert(clone(name), tmInsOutD.tyReqs); };
     // (what a reference it returns is from, which a call of it reads by its name)
     if size(tm.from) > 0 { st = putRefResult(st, clone(name), clone(tm.params), clone(tm.from)); };
     st.templates.insert(clone(name), tm);
@@ -3510,7 +3536,9 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     dP4v131 = emitCall(&mut st, functNode, &argNodes);
     callNodeId = st.nid;
     if size(fwdLoStr.bytes) > 0 { st = recordPackTupleNodeLo(st, callNodeId, fwdLoStr); };
-    return typed(st, callNodeId, resultTy, &all);
+    st = typed(st, callNodeId, resultTy, &all);
+    callTET = takeTE(&mut st);
+    return wrapCallWithLtPreconditions(st, &name, &tm.sizes, &sizeVars, &tm.types, &typeVars, callTET);
 };
 
 // The parameter of a function with bounds whose type is a pack of types (`args: ..T` or `args: &..T`), or -1
@@ -5176,6 +5204,16 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
         if st.status != 0 { return st; };
         resultTy = st.ty;
         args = takeTes(&mut st);
+        allVarsCR = takeTeTypes(&mut st);
+        let szVarsCR: List<Int> = [];
+        let tyVarsCR: List<Int> = [];
+        for gviCR in 0..size(&x.sizes) {
+            if gviCR < size(&allVarsCR) { szVarsCR.push(get(&allVarsCR, gviCR)); };
+        };
+        for gtiCR in 0..size(&x.types) {
+            tposCR = size(&x.sizes) + gtiCR;
+            if tposCR < size(&allVarsCR) { tyVarsCR.push(get(&allVarsCR, tposCR)); };
+        };
         if !st.inTrait {
             bmwIdx = st.boundMethodWhere.lookupIndex(&name);
             if bmwIdx >= 0 {
@@ -5198,7 +5236,49 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
         functNode = st.nid;
         argNodes = nodesOf(&args);
         dP4v160 = emitCall(&mut st, functNode, &argNodes);
-        return typed(st, st.nid, resultTy, &args);
+        st = typed(st, st.nid, resultTy, &args);
+        // Include impl's trait-level lifetime/type args + Self so trait-level preconditions resolve cleanly
+        szNamesCR = clone(x.sizes);
+        tyNamesCR = clone(x.types);
+        if size(&name.bytes) > 0 && get(&name.bytes, 0) = toByte(60) {
+            partsCR = parseImplFnParts(&name);
+            if size(&partsCR) = 3 {
+                pCR0 = get(&partsCR, 0);
+                pCR1 = get(&partsCR, 1);
+                iaIdxCR = st.implArgs.lookupIndex(StrPair { a: pCR1.asStr(), b: pCR0.asStr() });
+                if iaIdxCR >= 0 {
+                    iaCR = clone(*st.implArgs.valueRefAt(iaIdxCR));
+                    selfStrCR = String::fromStr("Self");
+                    if indexIn(&tyNamesCR, &selfStrCR) < 0 {
+                        st = substitute(st, iaCR.ty, &x.sizes, &szVarsCR, &x.types, &tyVarsCR);
+                        tyNamesCR.push(selfStrCR);
+                        tyVarsCR.push(st.ty);
+                    };
+                    trBaseCR = baseNameOf(&pCR1).toString();
+                    tpIdxCR = st.traitParams.lookupIndex(&trBaseCR);
+                    let tpCR: List<String> = if tpIdxCR >= 0 { clone(*st.traitParams.valueRefAt(tpIdxCR)) } else { [] };
+                    for tpiCR in 0..size(&tpCR) {
+                        if tpiCR < size(&iaCR.args) {
+                            tpNmCR = get(&tpCR, tpiCR);
+                            tpValCR = get(&iaCR.args, tpiCR);
+                            if isLifetimeParamName(&tpNmCR) {
+                                // If impl arg is one of the impl's own lifetime params in x.sizes, substitute the call's inferred var
+                                ltArgTxt = lifetimeText(&st, resolve(&st, tpValCR), true);
+                                subLi = indexIn(&x.sizes, &ltArgTxt);
+                                effValL = if subLi >= 0 && subLi < size(&szVarsCR) { get(&szVarsCR, subLi) } else { tpValCR };
+                                if indexIn(&szNamesCR, &tpNmCR) < 0 { szNamesCR.push(clone(tpNmCR)); szVarsCR.push(effValL); };
+                            } else {
+                                st = substitute(st, tpValCR, &x.sizes, &szVarsCR, &x.types, &tyVarsCR);
+                                effValT = st.ty;
+                                if indexIn(&tyNamesCR, &tpNmCR) < 0 { tyNamesCR.push(clone(tpNmCR)); tyVarsCR.push(effValT); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        callTECR = takeTE(&mut st);
+        return wrapCallWithLtPreconditions(st, &name, &szNamesCR, &szVarsCR, &tyNamesCR, &tyVarsCR, callTECR);
     };
     st = coerceArguments(st, ft, inferred);
     if st.status != 0 { return st; };
@@ -5220,7 +5300,40 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     functNode = st.nid;
     argNodes = nodesOf(&args);
     dP4v162 = emitCall(&mut st, functNode, &argNodes);
-    return typed(st, st.nid, resultTy, &args);
+    st = typed(st, st.nid, resultTy, &args);
+    let szNamesCR0: List<String> = [];
+    let szVarsCR0: List<Int> = [];
+    let tyNamesCR0: List<String> = [];
+    let tyVarsCR0: List<Int> = [];
+    if size(&name.bytes) > 0 && get(&name.bytes, 0) = toByte(60) {
+        partsCR0 = parseImplFnParts(&name);
+        if size(&partsCR0) = 3 {
+            pCR00 = get(&partsCR0, 0);
+            pCR01 = get(&partsCR0, 1);
+            iaIdxCR0 = st.implArgs.lookupIndex(StrPair { a: pCR01.asStr(), b: pCR00.asStr() });
+            if iaIdxCR0 >= 0 {
+                iaCR0 = clone(*st.implArgs.valueRefAt(iaIdxCR0));
+                tyNamesCR0.push(String::fromStr("Self"));
+                tyVarsCR0.push(iaCR0.ty);
+                trBaseCR0 = baseNameOf(&pCR01).toString();
+                tpIdxCR0 = st.traitParams.lookupIndex(&trBaseCR0);
+                let tpCR0: List<String> = if tpIdxCR0 >= 0 { clone(*st.traitParams.valueRefAt(tpIdxCR0)) } else { [] };
+                for tpiCR0 in 0..size(&tpCR0) {
+                    if tpiCR0 < size(&iaCR0.args) {
+                        tpNmCR0 = get(&tpCR0, tpiCR0);
+                        tpValCR0 = get(&iaCR0.args, tpiCR0);
+                        if isLifetimeParamName(&tpNmCR0) {
+                            szNamesCR0.push(clone(tpNmCR0)); szVarsCR0.push(tpValCR0);
+                        } else {
+                            tyNamesCR0.push(clone(tpNmCR0)); tyVarsCR0.push(tpValCR0);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    callTECR0 = takeTE(&mut st);
+    return wrapCallWithLtPreconditions(st, &name, &szNamesCR0, &szVarsCR0, &tyNamesCR0, &tyVarsCR0, callTECR0);
 };
 fn emptyTemplate() -> Template ~ {
     return Template { bounds: [], projEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1 };
@@ -10463,10 +10576,26 @@ fn bodyMentionsName(nodes: &List<AstNode>, id: Int, target: &String, depth: Int)
 // bounds give it, which are impls of their traits whose functions are <T as Trait>::f. What the check adds is taken back,
 // and the checked body is given to the program as it is (a BoundedDef after the module's statements), with the
 // expression types of its code after the module's.
-fn rollbackDefAdded(st: St, prevStubSigsLen: Int, prevRefListLen: Int, prevGenCallsLen: Int) -> St ~ {
-    while size(&st.boundStubSigs) > prevStubSigsLen ~ {
-        if size(&st.boundStubSigs) > 0 { st.boundStubSigs.pop(); };
+fn popFnSigsTo(xs: &mut List<FnSig>, target: Int) -> Int ~ {
+    while size(xs) > target ~ {
+        if size(xs) > 0 { dropped = xs.pop(); };
     };
+    return 0;
+};
+fn popRefsTo(xs: &mut List<Reference>, target: Int) -> Int ~ {
+    while size(xs) > target ~ {
+        if size(xs) > 0 { dropped = xs.pop(); };
+    };
+    return 0;
+};
+fn popGenCallsTo(xs: &mut List<GenericCall>, target: Int) -> Int ~ {
+    while size(xs) > target ~ {
+        if size(xs) > 0 { dropped = xs.pop(); };
+    };
+    return 0;
+};
+fn rollbackDefAdded(st: St, prevStubSigsLen: Int, prevRefListLen: Int, prevGenCallsLen: Int) -> St ~ {
+    dP1 = popFnSigsTo(&mut st.boundStubSigs, prevStubSigsLen);
     nS = size(&st.defAddedStubKeys);
     for si in 0..nS {
         if si >= 0 && si < size(&st.defAddedStubKeys) {
@@ -10481,9 +10610,7 @@ fn rollbackDefAdded(st: St, prevStubSigsLen: Int, prevRefListLen: Int, prevGenCa
             st.defState.boundCalls.remove(&kC);
         };
     };
-    while size(&st.referenceList) > prevRefListLen ~ {
-        if size(&st.referenceList) > 0 { st.referenceList.pop(); };
-    };
+    dP2 = popRefsTo(&mut st.referenceList, prevRefListLen);
     nR = size(&st.defAddedRefKeys);
     for ri in 0..nR {
         if ri >= 0 && ri < size(&st.defAddedRefKeys) {
@@ -10491,9 +10618,7 @@ fn rollbackDefAdded(st: St, prevStubSigsLen: Int, prevRefListLen: Int, prevGenCa
             st.references.remove(&kR);
         };
     };
-    while size(&st.genericCalls) > prevGenCallsLen ~ {
-        if size(&st.genericCalls) > 0 { st.genericCalls.pop(); };
-    };
+    dP3 = popGenCallsTo(&mut st.genericCalls, prevGenCallsLen);
     return st;
 };
 fn checkDefinition(st: St, name: &String) -> St ~ {
@@ -11180,13 +11305,15 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
             st.boundMethodWhere.insert(clone(bname), BoundMethodWhere { whNode: tf.wh, tname: clone(tname), selfTy: pty, tparams: clone(params), targs: clone(args), mtypes: clone(fs.types) });
         };
         // (from what the trait's check recorded for its function: the signature read here does not carry its from)
+        traitKey = catStrings(catSStr(clone(tname), "::"), clone(fname));
         if isAsyncB {
-            if size(&boundFroms) > 0 { st = putRefResult(st, bname, clone(fs.params), boundFroms); };
+            if size(&boundFroms) > 0 { st = putRefResult(st, clone(bname), clone(fs.params), boundFroms); };
         } else {
-            traitKey = catStrings(catSStr(clone(tname), "::"), clone(fname));
             traitFrom = fromsOfStr(&st, traitKey.asStr());
-            if traitFrom.ok { st = putRefResult(st, bname, traitFrom.params, traitFrom.froms); };
+            if traitFrom.ok { st = putRefResult(st, clone(bname), traitFrom.params, traitFrom.froms); };
         };
+        // Link bound method to traitKey so wrapCallWithLtPreconditions resolves trait preconditions via implArgs + method vars
+        st.defState.fnTargetName.insertIfAbsent(clone(bname), traitKey);
     };
     tcIdxBa = st.traitAssocConsts.lookupIndex(tname);
     traitConstsBa = if tcIdxBa >= 0 { clone(*st.traitAssocConsts.valueRefAt(tcIdxBa)) } else { [] };
