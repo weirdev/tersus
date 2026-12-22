@@ -7,7 +7,8 @@ import data::ast::ast {
     AstArgs, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstProof, AstProofs,
     AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields
 };
-import data::codec::codec { Token };
+import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, typeNamedKey };
+import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
 import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsLocalCell, defLocalInvariantGenRole, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, wireRoles };
 import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
 import data::reader::reader { tokenizeMir };
@@ -20,7 +21,7 @@ import mir::mono::tokens { monoNamedName };
 import mir::copies::keys { CopyBinding, CopyCx, CopyShared };
 import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, inlineClone };
 import mir::copies::transform { opaqueType };
-import mir::reader::reader { Constant, MirBlock, Operand, Terminator, ghostProgramAt, programAt, typeDeclDefId };
+import mir::reader::reader { Constant, Field, MirBlock, Operand, Terminator, TypeDecl, ghostProgramAt, programAt, typeDeclDefId };
 import mir::verify::verify { verifyProgram };
 import mir::moves::moves { checkSpawns };
 import mir::writer::writer { writeProgramWithGhosts };
@@ -1964,7 +1965,316 @@ fn testSendClosureOnceMir(e0: &Worker, bin: &String) -> String ~ {
     return String::new();
 };
 
+fn nativeDirect(v: &NativeValueShape, llvm: Str<'static>) -> Bool ~ {
+    return v.pass is NativePass::Direct && (v.pass as NativePass::Direct).llvm.eqStr(llvm);
+};
+
+fn testNativeCallShape() -> String ~ {
+    i = Type::TInt;
+    ptr = Type::TAddr { inner: Box::new(Type::TInt) };
+    borrow = Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } };
+    a = Type::TNamed { defId: 3, base: String::fromStr("A"), args: [] };
+    b = Type::TNamed { defId: 4, base: String::fromStr("B"), args: [] };
+    types = [
+        TypeDecl::DStruct { defId: 3, name: String::fromStr("A"), fields: [Field { name: String::fromStr("value"), ty: Type::TInt }] },
+        TypeDecl::DStruct { defId: 4, name: String::fromStr("B"), fields: [Field { name: String::fromStr("value"), ty: Type::TInt }] }
+    ];
+    wide = Type::TTuple { elems: [Type::TInt, Type::TInt, Type::TInt, Type::TInt] };
+    lowAlign = Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: 8 } };
+    zero = Type::TTuple { elems: [] };
+    signature = [
+        NativeParam { ty: clone(i), mode: NativeMode::Owned },
+        NativeParam { ty: Type::TBool, mode: NativeMode::Owned },
+        NativeParam { ty: Type::TByte, mode: NativeMode::Shared },
+        NativeParam { ty: Type::TTuple { elems: [Type::TByte, Type::TByte, Type::TByte] }, mode: NativeMode::Update },
+        NativeParam { ty: Type::TTuple { elems: [clone(ptr), Type::TInt, Type::TInt] }, mode: NativeMode::Owned },
+        NativeParam { ty: Type::TTuple { elems: [ptr, Type::TBool] }, mode: NativeMode::Owned },
+        NativeParam { ty: clone(wide), mode: NativeMode::Owned },
+        NativeParam { ty: lowAlign, mode: NativeMode::Owned },
+        NativeParam { ty: clone(zero), mode: NativeMode::Owned },
+        NativeParam { ty: clone(a), mode: NativeMode::Owned },
+        NativeParam { ty: clone(b), mode: NativeMode::Owned }
+    ];
+    classified = nativeCallShape(&types, &signature, Option::Some { value: borrow });
+    if classified is Result::Err { return (classified as Result::Err).error; };
+    shape = (classified as Result::Ok).value;
+    args = &shape.params;
+    if size(args) != 11 || !nativeDirect(get(args, 0), "i64") || !nativeDirect(get(args, 1), "i1") {
+        return String::fromStr("native scalar ABI or ordered parameter list changed");
+    };
+    if !(shape.result is Option::Some) { return String::fromStr("native borrowed result absent"); };
+    borrowedResult = (shape.result as Option::Some).value;
+    if !(get(args, 2).pass is NativePass::Shared) || !(get(args, 3).pass is NativePass::Update)
+        || get(args, 2).layout.size != 1 || get(args, 2).layout.align != 1
+        || get(args, 3).layout.size != 3 || get(args, 3).layout.align != 1
+        || !nativeDirect(&borrowedResult, "ptr") {
+        return String::fromStr("native shared/update arguments or borrowed result lost pointer passing");
+    };
+    if !nativeDirect(get(args, 4), "{ ptr, i64, i64 }") || !(get(args, 5).pass is NativePass::Indirect) {
+        return String::fromStr("native aggregate ABI must not coerce its pointers to i64");
+    };
+    if !(get(args, 6).pass is NativePass::Indirect) || get(args, 6).layout.size != 32
+        || !(get(args, 7).pass is NativePass::Indirect) || get(args, 7).layout.size != 8 || get(args, 7).layout.align != 1
+        || !(get(args, 8).pass is NativePass::Indirect) || get(args, 8).layout.size != 0 {
+        return String::fromStr("native indirect ABI lost the size/alignment/empty aggregate cases");
+    };
+    if !nativeDirect(get(args, 9), "[1 x i64]") || !nativeDirect(get(args, 10), "[1 x i64]")
+        || get(args, 9).ty != a || get(args, 10).ty != b || get(args, 9).ty = get(args, 10).ty {
+        return String::fromStr("native machine shape must not conflate same-size nominal types");
+    };
+    let noParams: List<NativeParam> = [];
+    indirectResults = [wide, zero];
+    for ty in &indirectResults {
+        ret = nativeCallShape(&types, &noParams, Option::Some { value: clone(ty) });
+        if ret is Result::Err { return (ret as Result::Err).error; };
+        retShape = (ret as Result::Ok).value;
+        if !(retShape.result is Option::Some) || !((retShape.result as Option::Some).value.pass is NativePass::Indirect) {
+            return String::fromStr("native aggregate result must have an explicit result slot");
+        };
+    };
+    empty = nativeCallShape(&types, &noParams, Option::None);
+    if empty is Result::Err || !((empty as Result::Ok).value.result is Option::None) {
+        return String::fromStr("native void signature must not add a result slot");
+    };
+    unsupported = [
+        Type::TTuple { elems: [Type::TInt, Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem }] },
+        Type::TNamed { defId: 99, base: String::fromStr("NotResolved"), args: [] },
+        Type::TNamed { defId: 4, base: String::fromStr("A"), args: [] },
+        Type::TRef { inner: Box::new(Type::TVar { n: 0 }), lt: Lifetime::LScoped },
+        Type::TTuple { elems: [Type::TFn { args: [], ret: Box::new(Type::TInt) }] }
+    ];
+    for ty in &unsupported {
+        params = [NativeParam { ty: clone(ty), mode: NativeMode::Owned }];
+        rejected = nativeCallShape(&types, &params, Option::None);
+        if rejected is Result::Ok { return String::fromStr("native ABI accepted a ghost, unresolved, or first-class callable type"); };
+    };
+    return String::new();
+};
+
+fn testNativeLayoutSafety() -> String ~ {
+    maxBytes = 9223372036854775807;
+    almostMaxWords = Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 1152921504606846975 } };
+    overflows = [
+        Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 1152921504606846976 } },
+        Type::TRef { inner: Box::new(Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 1152921504606846976 } }), lt: Lifetime::LScoped },
+        Type::TTuple { elems: [almostMaxWords, Type::TInt] },
+        Type::TTuple { elems: [Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: maxBytes } }, Type::TInt] },
+        Type::TTuple { elems: [Type::TInt, Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: maxBytes - 8 } }] }
+    ];
+    let noTypes: List<TypeDecl> = [];
+    let noParams: List<NativeParam> = [];
+    for ty in &overflows {
+        s = nativeCallShape(&noTypes, &noParams, Option::Some { value: clone(ty) });
+        if !(s is Result::Err) || !(s as Result::Err).error.contains("layout") {
+            return String::fromStr("native layout overflow must return an explicit layout error");
+        };
+    };
+    maxArray = Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: maxBytes } };
+    maxShape = nativeCallShape(&noTypes, &noParams, Option::Some { value: maxArray });
+    if maxShape is Result::Err { return String::fromStr("native layout refused a representable maximum-sized array"); };
+    node = Type::TNamed { defId: 0, base: String::fromStr("Node"), args: [] };
+    cycle = Type::TNamed { defId: 1, base: String::fromStr("InlineCycle"), args: [] };
+    types = [
+        TypeDecl::DStruct { defId: 0, name: String::fromStr("Node"), fields: [
+            Field { name: String::fromStr("v"), ty: Type::TInt },
+            Field { name: String::fromStr("next"), ty: Type::TAddr { inner: Box::new(clone(node)) } }
+        ] },
+        TypeDecl::DStruct { defId: 1, name: String::fromStr("InlineCycle"), fields: [Field { name: String::fromStr("next"), ty: clone(cycle) }] }
+    ];
+    s = nativeCallShape(&types, &noParams, Option::Some { value: node });
+    if s is Result::Err { return String::fromStr("native layout refused a valid pointer cycle"); };
+    shape = (s as Result::Ok).value;
+    if !(shape.result is Option::Some) { return String::fromStr("native layout lost the Node result"); };
+    ret = (shape.result as Option::Some).value;
+    if !nativeDirect(&ret, "{ i64, ptr }") { return String::fromStr("native layout must retain the recursive Node pointer"); };
+    bad = nativeCallShape(&types, &noParams, Option::Some { value: cycle });
+    if !(bad is Result::Err) || !(bad as Result::Err).error.contains("layout") {
+        return String::fromStr("native layout must reject a recursive inline value");
+    };
+    return String::new();
+};
+
+fn testNativeGraphLayout() -> String ~ {
+    let noParams: List<NativeParam> = [];
+    a = Type::TNamed { defId: 0, base: String::fromStr("A"), args: [] };
+    wrongA = Type::TNamed { defId: 9, base: String::fromStr("A"), args: [] };
+    wrap = Type::TNamed { defId: 1, base: String::fromStr("Wrap"), args: [GenericArg::TypeArg { ty: a }] };
+    backEdge = Type::TNamed { defId: 1, base: String::fromStr("Wrap"), args: [GenericArg::TypeArg { ty: wrongA }] };
+    invalid = [
+        TypeDecl::DStruct { defId: 0, name: String::fromStr("A"), fields: [] },
+        TypeDecl::DStruct { defId: 1, name: String::fromStr("Wrap<A>"), fields: [
+            Field { name: String::fromStr("back"), ty: Type::TAddr { inner: Box::new(backEdge) } }
+        ] }
+    ];
+    if nativeCallShape(&invalid, &noParams, Option::Some { value: wrap }) is Result::Ok {
+        return String::fromStr("native graph cache hid an invalid type argument on a pointer back-edge");
+    };
+    for withPointers in [false, true] {
+        let graph: List<TypeDecl> = [];
+        prev = Type::TNamed { defId: 0, base: String::fromStr("0"), args: [] };
+        graph.push(TypeDecl::DStruct { defId: 0, name: String::fromStr("0"), fields: [] });
+        for i in 1..32 {
+            name = String::fromInt(i);
+            left = if withPointers { Type::TAddr { inner: Box::new(clone(prev)) } } else { clone(prev) };
+            graph.push(TypeDecl::DStruct { defId: i, name: clone(name), fields: [
+                Field { name: String::fromStr("left"), ty: clone(left) },
+                Field { name: String::fromStr("right"), ty: left }
+            ] });
+            prev = Type::TNamed { defId: i, base: name, args: [] };
+        };
+        s = nativeCallShape(&graph, &noParams, Option::Some { value: clone(prev) });
+        if s is Result::Err { return (s as Result::Err).error; };
+        shape = (s as Result::Ok).value;
+        if !(shape.result is Option::Some) { return String::fromStr("native shared DAG lost the result"); };
+        r = (shape.result as Option::Some).value;
+        if withPointers {
+            if !nativeDirect(&r, "{ ptr, ptr }") { return String::fromStr("native pointer DAG lost pointer fields"); };
+        } else {
+            if r.layout.size != 0 || !(r.pass is NativePass::Indirect) { return String::fromStr("native inline DAG lost its zero-size layout"); };
+            mixed = Type::TTuple { elems: [prev, Type::TAddr { inner: Box::new(Type::TInt) }] };
+            ms = nativeCallShape(&graph, &noParams, Option::Some { value: mixed });
+            if ms is Result::Err { return (ms as Result::Err).error; };
+            mr = (ms as Result::Ok).value.result;
+            if !(mr is Option::Some) || !nativeDirect((mr as Option::Some).value, "{ ptr }") {
+                return String::fromStr("native pointer packing must skip the inline zero-size DAG");
+            };
+        };
+    };
+    return String::new();
+};
+
+fn testNativeLifetimeArg() -> String ~ {
+    let noParams: List<NativeParam> = [];
+    valid = Type::TNamed { defId: 0, base: String::fromStr("Wrap"), args: [GenericArg::TypeArg { ty: Type::TInt }] };
+    unerased = Type::TNamed { defId: 0, base: String::fromStr("Wrap"), args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("Int") } }] };
+    validNested = Type::TNamed { defId: 1, base: String::fromStr("Outer"), args: [GenericArg::TypeArg { ty: clone(valid) }] };
+    unerasedNested = Type::TNamed { defId: 1, base: String::fromStr("Outer"), args: [GenericArg::TypeArg { ty: clone(unerased) }] };
+    types = [
+        TypeDecl::DStruct { defId: 0, name: String::fromStr("Wrap<Int>"), fields: [] },
+        TypeDecl::DStruct { defId: 1, name: String::fromStr("Outer<Wrap<Int>>"), fields: [] }
+    ];
+    if typeNamedKey(&valid) != typeNamedKey(&unerased) { return String::fromStr("lifetime argument fixture must share the type argument's key"); };
+    validTypes = [valid, validNested];
+    for ty in &validTypes {
+        if nativeCallShape(&types, &noParams, Option::Some { value: clone(ty) }) is Result::Err {
+            return String::fromStr("native ABI refused a valid erased type argument");
+        };
+    };
+    unerasedTypes = [unerased, unerasedNested];
+    for ty in &unerasedTypes {
+        r = nativeCallShape(&types, &noParams, Option::Some { value: clone(ty) });
+        if !(r is Result::Err) || !(r as Result::Err).error.contains("Unsupported erased native boundary type") {
+            return String::fromStr("native ABI accepted an unerased lifetime argument as a type argument");
+        };
+    };
+    return String::new();
+};
+
+fn testNativeTruncatedKey() -> String ~ {
+    small = Type::TInt;
+    huge = Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 1152921504606846976 } };
+    for i in 0..64 {
+        small = Type::TAddr { inner: Box::new(small) };
+        huge = Type::TAddr { inner: Box::new(huge) };
+    };
+    left = Type::TNamed { defId: 0, base: String::fromStr("Wrap"), args: [GenericArg::TypeArg { ty: small }] };
+    right = Type::TNamed { defId: 0, base: String::fromStr("Wrap"), args: [GenericArg::TypeArg { ty: huge }] };
+    key = typeNamedKey(&left);
+    if key != typeNamedKey(&right) { return String::fromStr("truncated ABI fixture no longer aliases the same key"); };
+    types = [TypeDecl::DStruct { defId: 0, name: key, fields: [] }];
+    for reverse in [false, true] {
+        a = if reverse { clone(right) } else { clone(left) };
+        b = if reverse { clone(left) } else { clone(right) };
+        params = [NativeParam { ty: a, mode: NativeMode::Owned }, NativeParam { ty: b, mode: NativeMode::Owned }];
+        r = nativeCallShape(&types, &params, Option::None);
+        if !(r is Result::Err) || !(r as Result::Err).error.contains("Unsupported erased native boundary type") {
+            return String::fromStr("native lookup must refuse a truncated type key regardless of argument order");
+        };
+    };
+    return String::new();
+};
+
+fn testLegacyNativeCalls(tool: &String, repo: &String) -> String ~ {
+    fixture = joinPath(repo, String::fromStr("tests/fixtures/native_call_shape.tersus"));
+    llvmArgs = [String::fromStr("--freestanding-checked"), String::fromStr("llvm"), clone(fixture)];
+    ir = execMemfd(tool, &llvmArgs, String::new(), true);
+    if !ir.ok || ir.code != 0 { return "legacy ABI llvm failed: ".concatString(&ir.stderr); };
+    expected = [
+        "define hidden [2 x i64] @\"fn.pair\"([2 x i64] ",
+        "define hidden { ptr, i64, i64 } @\"fn.keepList\"({ ptr, i64, i64 } ",
+        "define hidden ptr @\"fn.head\"(ptr readonly nonnull dereferenceable(24) align 8 ",
+        "define hidden i64 @\"fn.update\"(ptr noalias nonnull dereferenceable(8) align 8 ",
+        "call i64 @\"fn.scalar\"(i64 1, i1 true)",
+        "call { ptr, i64, i64 } @\"fn.keepList\"({ ptr, i64, i64 } "
+    ];
+    for header in &expected {
+        if !ir.stdout.contains(header) { return "legacy ABI LLVM missing: ".concat(header); };
+    };
+    scalarDef = false;
+    wideDef = false;
+    tinyDef = false;
+    emptyDef = false;
+    wideCall = false;
+    for line in splitLines(&ir.stdout) {
+        if line.startsWith("define hidden i64 @\"fn.scalar\"(i64 noundef ") && line.contains(", i1 noundef ") { scalarDef = true; };
+        if line.startsWith("define hidden void @\"fn.wide\"(ptr noalias writeonly nonnull dereferenceable(32) align 8 ")
+            && line.contains(", ptr readonly nonnull dereferenceable(32) align 8 ") { wideDef = true; };
+        if line.startsWith("define hidden void @\"fn.tiny\"(ptr noalias writeonly nonnull dereferenceable(1) align 1 ")
+            && line.contains(", ptr readonly nonnull dereferenceable(1) align 1 ") { tinyDef = true; };
+        if line.startsWith("define hidden void @\"fn.empty\"(ptr noalias writeonly nonnull ")
+            && line.contains(", ptr readonly nonnull ") && !line.contains("dereferenceable") { emptyDef = true; };
+        if line.contains("call void @\"fn.wide\"(ptr ") && line.contains(", ptr ") { wideCall = true; };
+    };
+    if !scalarDef || !wideDef || !tinyDef || !emptyDef || !wideCall {
+        return String::fromStr("legacy ABI scalar or indirect definition/call mismatch");
+    };
+    mirArgs = [String::fromStr("owned"), clone(fixture)];
+    erased = execMemfd(tool, &mirArgs, String::new(), true);
+    if !erased.ok || erased.code != 0 { return "legacy ABI erased MIR failed: ".concatString(&erased.stderr); };
+    parsed = programAt(tokenizeMirText(&erased.stdout));
+    if parsed.out is Option::None { return String::fromStr("legacy ABI erased MIR could not be read"); };
+    p = (parsed.out as Option::Some).value;
+    foundList = false;
+    for f in &p.functions {
+        if f.name.eqStr("keepList") {
+            foundList = true;
+            if size(f.params) != 1 { return String::fromStr("legacy ABI erased keepList must have one parameter"); };
+            id = get(f.params, 0);
+            let params: List<NativeParam> = [];
+            for local in &f.locals {
+                if local.id = id { params.push(NativeParam { ty: clone(local.ty), mode: NativeMode::Owned }); };
+            };
+            if size(&params) != 1 { return String::fromStr("legacy ABI erased MIR lost the keepList parameter local"); };
+            classified = nativeCallShape(&p.types, &params, Option::Some { value: clone(f.returns) });
+            if classified is Result::Err { return (classified as Result::Err).error; };
+            shape = (classified as Result::Ok).value;
+            if size(&shape.params) != 1 || !nativeDirect(get(&shape.params, 0), "{ ptr, i64, i64 }") || !(shape.result is Option::Some) {
+                return String::fromStr("erased List<Int> must pass directly without losing its pointer");
+            };
+            value = (shape.result as Option::Some).value;
+            if !nativeDirect(&value, "{ ptr, i64, i64 }") { return String::fromStr("erased List<Int> must return directly without losing its pointer"); };
+        };
+    };
+    if !foundList { return String::fromStr("legacy ABI erased MIR lost keepList"); };
+    runArgs = [String::fromStr("--freestanding-checked"), String::fromStr("run"), fixture];
+    run = execMemfd(tool, &runArgs, String::new(), true);
+    if !run.ok || run.code != 0 || !run.stdout.eqStr("605\n") {
+        return "legacy ABI runtime expected 605: ".concatString(&run.stdout).concat(&run.stderr);
+    };
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
+    abiErr = testNativeCallShape();
+    if size(&abiErr.bytes) > 0 { return fail(&abiErr); };
+    abiLayoutErr = testNativeLayoutSafety();
+    if size(&abiLayoutErr.bytes) > 0 { return fail(&abiLayoutErr); };
+    abiGraphErr = testNativeGraphLayout();
+    if size(&abiGraphErr.bytes) > 0 { return fail(&abiGraphErr); };
+    abiKeyErr = testNativeTruncatedKey();
+    if size(&abiKeyErr.bytes) > 0 { return fail(&abiKeyErr); };
+    abiLifetimeErr = testNativeLifetimeArg();
+    if size(&abiLifetimeErr.bytes) > 0 { return fail(&abiLifetimeErr); };
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
     evCache = getEnv(String::fromStr("TERSUS_CACHE_DIR"));
@@ -1972,6 +2282,8 @@ fn testAll() -> Int ~ {
 
     tc = blockOn(initToolchain(clone(repo), clone(stdRoot), clone(cacheDir)));
     if !tc.ok { return fail("initToolchain failed: ".concatString(&tc.error)); };
+    legacyAbiErr = testLegacyNativeCalls(&tc.e0Path, &repo);
+    if size(&legacyAbiErr.bytes) > 0 { return fail(&legacyAbiErr); };
 
     // 1. Test E0 worker directly: pass verify (valid MIR1 accepted, malformed MIR1 refused)
     e0 = startWorker(&tc.e0Path, false);

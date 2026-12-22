@@ -1,6 +1,8 @@
 import std::core::types { Option, Result };
-import mir::support::support { Res, Layout, noStrings, showInt, joinWith, escaped, pushEscaped, renderType, declName, lookupDecl, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, declaredName, roundUp, wordLayout, simpleLayout , runtimeTypeKey };
-import data::codec::codec { GenericArg, Parsed, Region, Size, Type, intKindOf, intKindLlvmType, wordKindBits, typeNamedKey, pushIntDigits, floatKindOf, floatKindLlvmType, taggedRegionVarsOf, taggedCloneVarsOf };
+import mir::abi::layout { intRegAggregateText, pointerRegAggregateText };
+pub import mir::abi::layout { isRegLayout, layoutOf, llvmType };
+import mir::support::support { Res, Layout, noStrings, showInt, escaped, pushEscaped, renderType, declName, canonical, variantsOf, sizedArray, isSizedArray, isAggregate, roundUp, wordLayout, simpleLayout, runtimeTypeKey };
+import data::codec::codec { GenericArg, Parsed, Region, Size, Type, typeNamedKey, pushIntDigits, taggedRegionVarsOf, taggedCloneVarsOf };
 import data::meta::meta { FnKind, exportSymbolOfAttrs };
 import data::defs::defs { DefEntry, DefKind, defFnIndexMap, defTypeIndexMap, defOrigin, defBaseDef, defBaseName, defIsLocalCell, defIsLocalCellByName };
 import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Function, Program, ProgramDropTable, StorageRole, cloneOf, dropOf, derefOf, derefOwnerBaseDefs, declStorageRoleOf, computeProgramDropTable, typeNeedsDropWithFlags, isDropFnElidedIn, typeDeclDefId };
@@ -38,66 +40,6 @@ fn global<'a>(prefix: Str<'a>, name: &String) -> String [{ }] [{ }] {
 struct Held { pub ok: Bool, pub ty: Type };
 
 impl Clone for Held { };
-fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
-    if t is Type::TBlock { return Layout { size: 0, align: 1 }; };
-    if t is Type::TUninit { return layoutOf(types, Box::unbox((t as Type::TUninit).inner)); };
-    simple = simpleLayout(t);
-    if simple.ok { return clone(simple.layout); };
-    arr = sizedArray(t);
-    if arr.ok {
-        e = layoutOf(types, arr.elem);
-        return Layout { size: arr.length * e.size, align: e.align };
-    };
-    if t is Type::TTuple {
-        align = 1;
-        end = 0;
-        for e in (t as Type::TTuple).elems {
-            l = layoutOf(types, e);
-            if l.align > align { align = l.align; };
-            end = roundUp(end, l.align) + l.size;
-        };
-        return Layout { size: roundUp(end, align), align: align };
-    };
-    n = declaredName(types, t);
-    if !n.ok { return wordLayout(); };
-    i = lookupDecl(types, n.text);
-    if i < 0 { return wordLayout(); };
-    r = wordLayout();
-    d = &get(types, i);
-    match *d {
-        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
-            align = 1;
-            end = 0;
-            for f in fields {
-                l = layoutOf(types, &f.ty);
-                if l.align > align { align = l.align; };
-                end = roundUp(end, l.align) + l.size;
-            };
-            r = Layout { size: roundUp(end, align), align: align };
-        },
-        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
-            payload = 1;
-            widest = 0;
-            for v in variants {
-                align = 1;
-                end = 0;
-                for f in v.fields {
-                    l = layoutOf(types, &f.ty);
-                    if l.align > align { align = l.align; };
-                    end = roundUp(end, l.align) + l.size;
-                };
-                if align > payload { payload = align; };
-                if roundUp(end, align) > widest { widest = roundUp(end, align); };
-            };
-            start = roundUp(4, payload);
-            align = payload;
-            if align < 4 { align = 4; };
-            r = Layout { size: roundUp(start + widest, align), align: align };
-        },
-    };
-    return r;
-};
-
 // The layout of a struct of these fields
 fn fieldsLayout(types: &List<TypeDecl>, fields: &List<Field>) -> Layout ~ {
     align = 1;
@@ -276,24 +218,6 @@ fn dropRangeSymbol(symPrefix: &String, types: &List<TypeDecl>, t: &Type) -> Stri
 // Whether a value is a word that is a number: an Int, a Byte or a fixed-width integer (Addr is an LLVM ptr)
 fn isNumberWord(t: &Type) -> Bool [{ }] [{ }] {
     return t is Type::TInt || t is Type::TByte || t is Type::TWord || t is Type::TFloat;
-};
-
-// The LLVM type of a value that is a word, or why there is none
-fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
-    ik = intKindOf(t);
-    if ik is Option::Some { return Result::Ok { value: intKindLlvmType((ik as Option::Some).value) }; };
-    fk = floatKindOf(t);
-    if fk is Option::Some { return Result::Ok { value: floatKindLlvmType((fk as Option::Some).value) }; };
-    if t is Type::TBool { return Result::Ok { value: "i1" }; };
-    if t is Type::TAddr || t is Type::TRef || t is Type::TMutRef { return Result::Ok { value: "ptr" }; };
-    arr = sizedArray(t);
-    if arr.ok {
-        inner = llvmType(arr.elem);
-        if inner is Result::Err { return inner; };
-        return Result::Ok { value: "ptr" };
-    };
-    if t is Type::TNamed || t is Type::TVariant || t is Type::TTuple || t is Type::TFn || t is Type::TBoxedClosure { return Result::Ok { value: "ptr" }; };
-    return Result::Err { error: "Native code does not support ".thenString(renderType(t)).concatStr(" yet") };
 };
 
 // The types inside a type (a type that contains itself is there once)
@@ -1133,54 +1057,6 @@ fn slotsIn(cx: &Ctx, t: &Type) -> Int ~ {
     return (bytesIn(cx, t) + 7) / 8;
 };
 
-// Small 8-byte-aligned aggregates whose exact byte size is 1, 2, or 3 words (8, 16, or 24 bytes)
-// pass by value and return in registers. Structs and tuples whose flattened non-empty fields are
-// 8-byte words keep pointer fields as `ptr` (`{ ptr, i64, i64 }`, `{ ptr }`, etc.), so wrapper
-// structs such as `String { bytes: List<Byte> }` preserve pointer provenance with no special case.
-struct RegWords { pub ok: Bool, pub words: List<String> };
-
-impl Clone for RegWords { };
-fn flattenRegWords(types: &List<TypeDecl>, t: &Type, out: List<String>, depth: Int) -> RegWords ~ {
-    if depth <= 0 || size(&out) > 3 { return RegWords { ok: false, words: noStrings() }; };
-    if t is Type::TBlock { return RegWords { ok: true, words: out }; };
-    if t is Type::TUninit { return flattenRegWords(types, Box::unbox((t as Type::TUninit).inner), out, depth - 1); };
-    if t is Type::TAddr || t is Type::TRef || t is Type::TMutRef || t is Type::TFn || t is Type::TBoxedClosure {
-        out.push(String::fromStr("ptr"));
-        return RegWords { ok: true, words: out };
-    };
-    if t is Type::TInt || (t is Type::TWord && wordKindBits((t as Type::TWord).kind) = 64) {
-        out.push(String::fromStr("i64"));
-        return RegWords { ok: true, words: out };
-    };
-    if t is Type::TTuple {
-        cur = out;
-        for e in (t as Type::TTuple).elems {
-            r = flattenRegWords(types, e, cur, depth - 1);
-            if !r.ok { return r; };
-            cur = r.words;
-        };
-        return RegWords { ok: true, words: cur };
-    };
-    if t is Type::TNamed {
-        i = lookupDecl(types, typeNamedKey(t));
-        if i >= 0 && i < size(types) {
-            d = get(types, i);
-            if d is TypeDecl::DStruct {
-                cur = out;
-                for f in (d as TypeDecl::DStruct).fields {
-                    r = flattenRegWords(types, &f.ty, cur, depth - 1);
-                    if !r.ok { return r; };
-                    cur = r.words;
-                };
-                return RegWords { ok: true, words: cur };
-            };
-        };
-    };
-    return RegWords { ok: false, words: noStrings() };
-};
-fn isRegLayout(l: &Layout) -> Bool [{ }] [{ }] {
-    return l.align >= 8 && (l.size = 8 || l.size = 16 || l.size = 24);
-};
 fn isRegAggregate(cx: &Ctx, t: &Type) -> Bool ~ {
     if !isAggregate(t) { return false; };
     l = layoutIn(cx, t);
@@ -1188,15 +1064,9 @@ fn isRegAggregate(cx: &Ctx, t: &Type) -> Bool ~ {
 };
 fn regAggregateTextOf(types: &List<TypeDecl>, t: &Type) -> String ~ {
     slots = slotsOf(types, t);
-    flat = flattenRegWords(types, t, noStrings(), 16);
-    if flat.ok && size(&flat.words) = slots && slots >= 1 && slots <= 3 {
-        hasPtr = false;
-        for w in &flat.words { if w.eqStr("ptr") { hasPtr = true; }; };
-        if hasPtr {
-            return "{ ".thenString(joinWith(", ", &flat.words)).concatStr(" }");
-        };
-    };
-    return "[".thenString(showInt(slots)).concatStr(" x i64]");
+    packed = pointerRegAggregateText(types, t, slots);
+    if packed is Option::Some { return (packed as Option::Some).value; };
+    return intRegAggregateText(slots);
 };
 fn regAggregateText(cx: &Ctx, t: &Type) -> String ~ {
     return regAggregateTextOf(&cx.types, t);
