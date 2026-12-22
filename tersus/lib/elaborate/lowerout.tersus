@@ -7,13 +7,13 @@ import data::codec::codec { pushIntDigits, pushQuotedBytes };
 import data::meta::meta { FnMeta, MirAttr, Span, fnMetaLine, localKindWord, mirModelAttr };
 import data::defs::defs { DefKind, DefEntry, FnTraitKind, LangItem, defKindTag, defKindFromFnKind, defKindIsType, defKindIsFn, defLine, langItemFromMirAttrs, splitDefPath };
 import data::ast::ast { AstArg, AstAttrArg, AstAttrs, AstTraitRefs, AstAssocConstraint, AstAssocConstraints, AstWherePred, AstWherePreds, AstOptExpr, AstArgs, AstBody, AstBounds, AstBuiltin, AstEntries, AstEntry, AstExpression, AstExpressions, AstFields, AstInterface, AstName, AstNames, AstNode, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProgram, AstProof, AstProofs, AstRule, AstScheme, AstStatement, AstStatements, AstTermination, AstTraitFns, AstTypes, AstValidation, AstValidations, AstValue, AstValueFields, AstValues, AstVariants };
-import data::reader::reader { entriesAre, entriesAscending, namesAscending, nodeKind, nodeRefs };
+import data::reader::reader { appendNodeRefs, entriesAre, entriesAscending, namesAscending, nodeKind };
 import elaborate::records { codecTypeAt, decisionCases, decisionSteps, listItems, nameText, nodeIn };
 import elaborate::state { intText };
-import elaborate::lowerstate { BoundedRec, LangProviders, PackLoopRec, EnvRec, LFn, LoopRec, LowSt, Stmt, TDecl, Term, UnitMeta, fromCodecTy, lwCat, lwSort, lwStrSp, newLowSt, pushTyText, quote, setTexts };
+import elaborate::lowerstate { BoundedRec, LangProviders, PackLoopRec, EnvRec, LFn, LoopRec, LowSt, Stmt, TDecl, Term, UnitMeta, fromCodecTy, lwCat, lwStrSp, newLowSt, pushTyText, quote };
 import elaborate::lowerbuild { addNode, biOf, bodyOf, builtinOfExpr, definedFunction, exprAt, isFunct, isPrim, stmtAt, valOf };
 import elaborate::asyncfn { asyncFutureName, asyncStateName };
-import elaborate::lower { functionNames, lowerProgram };
+import elaborate::lower { lowerProgram };
 import elaborate::lowercoroutine { collectAsyncFnNames, lowerCoroutines };
 import elaborate::loweriface { Src, joinArena, joinArenaFromMap, seedBuiltins, seedModule, seedModuleFromMap };
 
@@ -22,9 +22,14 @@ import elaborate::loweriface { Src, joinArena, joinArenaFromMap, seedBuiltins, s
 struct MirOut { pub ok: Bool, pub msg: String, pub lines: List<String>, pub payload: AstProgram };
 fn noMir(msg: String) -> MirOut ~ { return MirOut { ok: false, msg: msg, lines: [], payload: AstProgram { stage: String::fromStr("mir"), nodes: [], root: 0 } }; };
 
-struct LoweredUnit { pub ok: Bool, pub msg: String, pub ls: LowSt, pub baseNodes: List<AstNode>, pub declared: List<String>, pub nested: List<String>, pub assumes: List<Int> };
+struct LoweredUnit { pub ok: Bool, pub msg: String, pub ls: LowSt, pub baseNodes: List<AstNode>, pub names: List<String>, pub declared: List<String>, pub nested: List<String>, pub assumes: List<Int> };
 fn noLoweredUnit(msg: String) -> LoweredUnit ~ {
-    return LoweredUnit { ok: false, msg: msg, ls: newLowSt(0, String::new()), baseNodes: [], declared: [], nested: [], assumes: [] };
+    return LoweredUnit { ok: false, msg: msg, ls: newLowSt(0, String::new()), baseNodes: [], names: [], declared: [], nested: [], assumes: [] };
+};
+
+fn sortedOutputNames(xs: List<String>) -> List<String> ~ {
+    d = sortStringsInPlace(&mut xs);
+    return xs;
 };
 
 // Prepare a lowered unit on System (long-lived LowSt + node arena); MIR text formatting and
@@ -69,7 +74,15 @@ fn lowerUnitReadyWithSrc(out: &AstProgram, src: Src, table: &AstProgram, provide
     if !ls.ok { return noLoweredUnit(clone(ls.msg)); };
     declared = topNames(&src.nodes, &stmts, HashSet::new());
     declared = lwDefinedNames(&src.nodes, &stmts, declared);
-    for fnKey in functionNames(&ls) { declared.insert(clone(fnKey)); };
+    // The empty key is main, emitted separately after the named functions.
+    names = List::withCapacity(ls.fnKeys.size());
+    for i in 0..ls.fnKeys.size() {
+        if i < ls.fnKeys.size() {
+            key = ls.fnKeys.elementRef(i);
+            if size(&(*key).bytes) > 0 { names.push(clone(*key)); declared.insert(clone(*key)); };
+        };
+    };
+    names = sortedOutputNames(names);
     for afn in collectAsyncFnNames(&src.nodes, &stmts) {
         declared.insert(asyncFutureName(&afn));
         declared.insert(asyncStateName(&afn));
@@ -97,8 +110,9 @@ fn lowerUnitReadyWithSrc(out: &AstProgram, src: Src, table: &AstProgram, provide
     };
     baseNodes = src.nodes;
     for node in &ls.pn { baseNodes.push(clone(node)); };
-    return LoweredUnit { ok: true, msg: String::new(), ls: ls, baseNodes: baseNodes, declared: setTexts(&declared), nested: setTexts(&nested), assumes: assumes };
+    return LoweredUnit { ok: true, msg: String::new(), ls: ls, baseNodes: baseNodes, names: names, declared: sortedOutputNames(declared.elements()), nested: sortedOutputNames(nested.elements()), assumes: assumes };
 };
+
 fn lowerUnitReady(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit ~ {
     problem = arenasProblem(out, ifaces, table);
     if size(problem.bytes) > 0 { return noLoweredUnit(lwCat(String::fromStr("Lowering: "), &problem)); };
@@ -107,23 +121,27 @@ fn lowerUnitReady(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgra
     let noKs: List<String> = [];
     return lowerUnitReadyWithSrc(out, src, table, providers, unitKey, ordinaryFrames, unitMeta, false, ifaces, &noMap, &noMap, &noKs);
 };
-fn lowerUnitReadyFromMap(out: &AstProgram, ifaceMap: &HashMap<String, AstProgram>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit ~ {
+fn prepareLoweredUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit<System> ~ {
+    with System { return lowerUnitReady(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta); };
+};
+fn prepareLoweredUnitFromMap(out: &AstProgram, ifaceMap: &HashMap<String, AstProgram>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit<System> ~ {
     problem = arenasProblemFromMap(out, ifaceMap, seenMap, keys, table, tableKey, validIfaces, reqValid);
-    if size(problem.bytes) > 0 { return noLoweredUnit(lwCat(String::fromStr("Lowering: "), &problem)); };
-    src = joinArenaFromMap(out, ifaceMap, seenMap, keys, table);
-    let noIfs: List<AstProgram> = [];
-    return lowerUnitReadyWithSrc(out, src, table, providers, unitKey, ordinaryFrames, unitMeta, true, &noIfs, ifaceMap, seenMap, keys);
+    with System {
+        if size(problem.bytes) > 0 { return noLoweredUnit(lwCat(String::fromStr("Lowering: "), &problem)); };
+        src = joinArenaFromMap(out, ifaceMap, seenMap, keys, table);
+        let noIfs: List<AstProgram> = [];
+        return lowerUnitReadyWithSrc(out, src, table, providers, unitKey, ordinaryFrames, unitMeta, true, &noIfs, ifaceMap, seenMap, keys);
+    };
 };
 
 // The lowering of an accepted module (its elaborated program, out) against the interfaces it is lowered with, in their
 // order
 fn lowerUnit(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, providers: &LangProviders, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> MirOut ~ {
-    u = lowerUnitReady(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta);
+    u = prepareLoweredUnit(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta);
     if !u.ok { return noMir(clone(u.msg)); };
-    names = functionNames(&u.ls);
-    shared = sharedOf(&u.ls, &names);
-    ud = buildUnitDefs(&u.ls, &names, providers);
-    return writeLoweredOutputInCtx(&u.ls, &names, &shared, &ud, &u.baseNodes, &u.declared, &u.nested, &u.assumes, templateFacts);
+    shared = sharedOf(&u.ls, &u.names);
+    ud = buildUnitDefs(&u.ls, &u.names, providers);
+    return writeLoweredOutputInCtx(&u.ls, &u.names, &shared, &ud, u.baseNodes, &u.declared, &u.nested, &u.assumes, templateFacts);
 };
 fn boundedOutLine(n: &String, b: &BoundedRec) -> String ~ {
     line = String::fromStr("bounded ");
@@ -168,7 +186,8 @@ fn taggedQuotedLine<'a>(tag: Str<'a>, n: &String) -> String ~ {
     d1 = pushQuotedBytes(&mut line, n);
     return line;
 };
-fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs, ud: &UnitDefs, baseNodes: &List<AstNode>, declared: &List<String>, nested: &List<String>, assumes: &List<Int>, templateFacts: &List<String>) -> MirOut ~ {
+// The joined nodes stay on System without choosing the output region for lines and payload.
+fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs, ud: &UnitDefs, nodes: List<AstNode<System>, System>, declared: &List<String>, nested: &List<String>, assumes: &List<Int>, templateFacts: &List<String>) -> MirOut ~ {
     o = Out { lines: [String::fromStr("tersus-mir 3")], payloads: [], bad: false };
     if size(&ud.defs) > 0 {
         dl = String::fromStr("defs ");
@@ -176,9 +195,9 @@ fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs
         o = outLine(o, dl);
         for d in &ud.defs { o = outLine(o, defLine(d)); };
     };
-    for n in lwSort(keysOf(&ls.types)) { o = outLine(o, typeLine(ls, &n)); };
-    for n in lwSort(genericKeys(ls)) { o = outLine(o, genericLine(ls, &n)); };
-    for n in lwSort(invariantKeys(ls)) {
+    for n in sortedOutputNames(keysOf(&ls.types)) { o = outLine(o, typeLine(ls, &n)); };
+    for n in sortedOutputNames(genericKeys(ls)) { o = outLine(o, genericLine(ls, &n)); };
+    for n in sortedOutputNames(invariantKeys(ls)) {
         line = String::fromStr("invariant ");
         d0 = pushQuotedBytes(&mut line, &n);
         d1 = line.pushByte(toByte(32));
@@ -186,7 +205,7 @@ fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs
         o = outLine(o, line);
         o = payloadRef(o, HashMap::lookup(&ls.invariants, &n, 0 - 1));
     };
-    for n in lwSort(boundedKeys(ls)) {
+    for n in sortedOutputNames(boundedKeys(ls)) {
         bIdx = ls.bounded.lookupIndex(&n);
         if bIdx >= 0 {
             o = outLine(o, boundedOutLine(&n, ls.bounded.valueRefAt(bIdx)));
@@ -197,9 +216,9 @@ fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs
         o = outLine(o, boundedFactsOutLine(templateFacts, i));
         i = i + 9;
     };
-    for n in lwSort(instanceKeys(ls)) { o = outLine(o, instanceOutLine(ls, &n)); };
-    for n in lwSort(setTexts(&ls.ghostTypes)) { o = outLine(o, taggedQuotedLine("ghosttype ", &n)); };
-    for n in lwSort(setTexts(&ls.ghostFns)) { o = outLine(o, taggedQuotedLine("ghostfn ", &n)); };
+    for n in sortedOutputNames(instanceKeys(ls)) { o = outLine(o, instanceOutLine(ls, &n)); };
+    for n in sortedOutputNames(ls.ghostTypes.elements()) { o = outLine(o, taggedQuotedLine("ghosttype ", &n)); };
+    for n in sortedOutputNames(ls.ghostFns.elements()) { o = outLine(o, taggedQuotedLine("ghostfn ", &n)); };
     for al in &ls.unitMeta.assocTypeLines { o = outLine(o, clone(al)); };
     for c in &shared.order { o = outLine(o, sharedLine(ls, c)); };
     for name in names {
@@ -215,10 +234,10 @@ fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs
         md = HashMap::lookup(&ud.fnDefIds, &(*mref).name, 0 - 1);
         o = functionLines(o, ls, shared, "main", mref, md);
     };
-    o = outLine(o, namesLine("copies", setTexts(&ls.copies)));
-    o = outLine(o, namesLine("linear", setTexts(&ls.linears)));
-    o = outLine(o, namesLine("drops", setTexts(&ls.drops)));
-    o = outLine(o, namesLine("stubs", setTexts(&ls.stubs)));
+    o = outLine(o, namesLine("copies", sortedOutputNames(ls.copies.elements())));
+    o = outLine(o, namesLine("linear", sortedOutputNames(ls.linears.elements())));
+    o = outLine(o, namesLine("drops", sortedOutputNames(ls.drops.elements())));
+    o = outLine(o, namesLine("stubs", sortedOutputNames(ls.stubs.elements())));
     o = outLine(o, namesLine("declared", declared));
     o = outLine(o, namesLine("nested", nested));
     text = String::fromStr("assumes ");
@@ -230,20 +249,25 @@ fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs
     };
     o = outLine(o, text);
     if o.bad { return noMir(String::fromStr("Lowering: a block holds a statement the function does not")); };
-    nodes = clone(baseNodes);
-    tailId = size(&nodes);
-    nodes.push(AstNode::Statements { value: AstStatements::End });
-    pi = size(&o.payloads);
-    while pi > 0 [{ affirm pi >= 0; affirm pi <= size(o.payloads); }] shrinks pi {
-        pi = pi - 1;
-        headId = get(&o.payloads, pi);
-        nextId = size(&nodes);
-        nodes.push(AstNode::Statements { value: AstStatements::Cons { head: headId, tail: tailId } });
-        tailId = nextId;
-    };
+    tailId = appendPayloadRoots(&mut nodes, &o.payloads);
     return MirOut { ok: true, msg: String::new(), lines: o.lines, payload: reorderArena(&nodes, tailId, String::fromStr("mir")) };
 };
-fn lowerUnitAndPrintReady(u: LoweredUnit, providers: &LangProviders, templateFacts: &List<String>, ar: Arena) -> Arena ~ {
+fn appendPayloadRoots(nodes: &mut List<AstNode<System>, System>, payloads: &List<Int>) -> Int writes(nodes) ~ {
+    with System {
+        tailId = size(nodes);
+        nodes.push(AstNode::Statements { value: AstStatements::End });
+        pi = size(payloads);
+        while pi > 0 [{ affirm pi >= 0; affirm pi <= size(payloads); }] shrinks pi {
+            pi = pi - 1;
+            headId = get(payloads, pi);
+            nextId = size(nodes);
+            nodes.push(AstNode::Statements { value: AstStatements::Cons { head: headId, tail: tailId } });
+            tailId = nextId;
+        };
+        return tailId;
+    };
+};
+fn lowerUnitAndPrintReady(u: LoweredUnit<System>, providers: &LangProviders, templateFacts: &List<String>, ar: Arena) -> Arena ~ {
     if !u.ok {
         dErr = "mir refused ".print();
         dQ = quote(&u.msg).print();
@@ -251,10 +275,9 @@ fn lowerUnitAndPrintReady(u: LoweredUnit, providers: &LangProviders, templateFac
         return ar;
     };
     with ar {
-        names = functionNames(&u.ls);
-        shared = sharedOf(&u.ls, &names);
-        ud = buildUnitDefs(&u.ls, &names, providers);
-        m = writeLoweredOutputInCtx(&u.ls, &names, &shared, &ud, &u.baseNodes, &u.declared, &u.nested, &u.assumes, templateFacts);
+        shared = sharedOf(&u.ls, &u.names);
+        ud = buildUnitDefs(&u.ls, &u.names, providers);
+        m = writeLoweredOutputInCtx(&u.ls, &u.names, &shared, &ud, u.baseNodes, &u.declared, &u.nested, &u.assumes, templateFacts);
         if !m.ok {
             d4 = "mir refused ".print();
             dQ4 = quote(&m.msg).print();
@@ -275,11 +298,11 @@ fn lowerUnitAndPrintReady(u: LoweredUnit, providers: &LangProviders, templateFac
     return ar;
 };
 fn lowerUnitAndPrint(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, providers: &LangProviders, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, ar: Arena) -> Arena ~ {
-    u = lowerUnitReady(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta);
+    u = prepareLoweredUnit(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta);
     return lowerUnitAndPrintReady(u, providers, templateFacts, ar);
 };
 fn lowerUnitAndPrintFromMap(out: &AstProgram, ifaceMap: &HashMap<String, AstProgram>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>, providers: &LangProviders, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, ar: Arena) -> Arena ~ {
-    u = lowerUnitReadyFromMap(out, ifaceMap, seenMap, keys, table, tableKey, validIfaces, reqValid, providers, unitKey, ordinaryFrames, unitMeta);
+    u = prepareLoweredUnitFromMap(out, ifaceMap, seenMap, keys, table, tableKey, validIfaces, reqValid, providers, unitKey, ordinaryFrames, unitMeta);
     return lowerUnitAndPrintReady(u, providers, templateFacts, ar);
 };
 
@@ -389,10 +412,15 @@ fn entryHolds(nodes: &List<AstNode>, node: &AstNode) -> Bool ~ {
 // The first record that refers to one after it, or to one of another kind than its field holds, or -1
 fn lwBadRecord(nodes: &List<AstNode>) -> Int ~ {
     i = 0;
+    let refs: List<Int> = [];
+    let kinds: List<Int> = [];
     while i < size(nodes) [{ affirm i >= 0; }] shrinks size(nodes) - i {
         if rawPatternNode(&get(nodes, i)) { return i; };
-        refs = nodeRefs(&get(nodes, i));
-        kinds = lwRefKinds(&get(nodes, i));
+        // Keep the scratch capacity across records, including in large imported arenas.
+        while size(&refs) > 0 ~ { refs.pop(); };
+        while size(&kinds) > 0 ~ { kinds.pop(); };
+        refs = appendNodeRefs(&get(nodes, i), refs);
+        kinds = appendRefKinds(&get(nodes, i), kinds);
         if size(refs) != size(kinds) || !entryHolds(nodes, &get(nodes, i)) { return i; };
         j = 0;
         while j < size(refs) [{ affirm j >= 0; }] shrinks size(refs) - j {
@@ -405,11 +433,8 @@ fn lwBadRecord(nodes: &List<AstNode>) -> Int ~ {
     };
     return 0 - 1;
 };
-fn lwNoInts() -> List<Int> ~ { return []; };
-
 // The kind of record each reference of a record is to (as nodeRefs lists the references)
-fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
-    refs = lwNoInts();
+fn appendRefKinds(node: &AstNode, refs: List<Int>) -> List<Int> ~ {
     match node {
         AstNode::Name { value: v } => { match v { AstName::End => { }, AstName::Part { text: s, tail: t } => { refs.push(1); }, }; },
         AstNode::Type { value: v } => { },
@@ -592,11 +617,11 @@ fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
         AstNode::TraitFns { value: v } => { match v { AstTraitFns::End => { }, AstTraitFns::Cons { head: h, tail: t } => { refs.push(13); refs.push(33); }, }; },
         AstNode::Bounds { value: v } => { match v { AstBounds::End => { }, AstBounds::Cons { head: h, tail: t } => { refs.push(14); refs.push(34); }, }; },
         AstNode::Elaborated { value: v } => { refs.push(24); refs.push(31); },
-        AstNode::Entry { value: v } => { refs = lwEntryKinds(v); },
+        AstNode::Entry { value: v } => { refs = appendEntryKinds(v, refs); },
         AstNode::Entries { value: v } => { match v { AstEntries::End => { }, AstEntries::Cons { head: h, tail: t } => { refs.push(36); refs.push(37); }, }; },
         AstNode::OptNames { value: v } => { match v { AstOptNames::End => { }, AstOptNames::Cons { head: h, tail: t } => { refs.push(19); refs.push(38); }, }; },
         AstNode::OptType { value: v } => { match v { AstOptType::NoType => { }, AstOptType::SomeType { t: t } => { refs.push(2); }, }; },
-        AstNode::Interface { value: v } => { refs = lwInterfaceKinds(&v); },
+        AstNode::Interface { value: v } => { refs = appendInterfaceKinds(&v, refs); },
         AstNode::OwnershipFacts { protocols: p, ownership: o } => { refs.push(37); refs.push(37); },
         AstNode::OwnershipInterface { base: b, protocols: p, ownership: o } => { refs.push(40); refs.push(37); refs.push(37); },
         AstNode::Scheme { value: v } => {
@@ -661,8 +686,7 @@ fn lwRefKinds(node: &AstNode) -> List<Int> ~ {
     };
     return refs;
 };
-fn lwEntryKinds(e: &AstEntry) -> List<Int> ~ {
-    refs = lwNoInts();
+fn appendEntryKinds(e: &AstEntry, refs: List<Int>) -> List<Int> ~ {
     match e {
         AstEntry::NamesEntry { n: n, ns: ns } => { refs.push(1); refs.push(22); },
         AstEntry::CtorEntry { n: n, owner: o, fs: fs } => { refs.push(1); refs.push(1); refs.push(28); },
@@ -695,8 +719,8 @@ fn lwEntryKinds(e: &AstEntry) -> List<Int> ~ {
     };
     return refs;
 };
-fn lwInterfaceKinds(v: &AstInterface) -> List<Int> ~ {
-    refs = lwNoInts(); refs.push(1); refs.push(19); refs.push(37); refs.push(37); refs.push(37);
+fn appendInterfaceKinds(v: &AstInterface, refs: List<Int>) -> List<Int> ~ {
+    refs.push(1); refs.push(19); refs.push(37); refs.push(37); refs.push(37);
     refs.push(37); refs.push(37); refs.push(37); refs.push(37); refs.push(37);
     refs.push(37); refs.push(37); refs.push(37); refs.push(22); refs.push(22);
     refs.push(22); refs.push(24); refs.push(24); refs.push(22); refs.push(37);
@@ -1032,7 +1056,7 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>, providers: &LangProviders) 
     pkg = &ls.unitMeta.pkg;
     modu = &ls.unitMeta.modu;
     dwPat = if size(&ls.dynSharedWitnessName.bytes) > 0 { lwCat(String::fromStr("named "), quote(&ls.dynSharedWitnessName)) } else { String::new() };
-    for n in lwSort(keysOf(&ls.types)) {
+    for n in sortedOutputNames(keysOf(&ls.types)) {
         tdIdx = ls.types.lookupIndex(&n);
         if tdIdx >= 0 {
             td = ls.types.valueRefAt(tdIdx);
@@ -1070,7 +1094,7 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>, providers: &LangProviders) 
             };
         };
     };
-    for n in lwSort(genericKeys(ls)) {
+    for n in sortedOutputNames(genericKeys(ls)) {
         gIdx = ls.generics.lookupIndex(&n);
         isGenEnum = gIdx >= 0 && (*ls.generics.valueRefAt(gIdx)).line.startsWith("genericenum ");
         kind = if isGenEnum { DefKind::Enum } else { DefKind::Struct };
@@ -1090,7 +1114,7 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>, providers: &LangProviders) 
             ownerName: String::new(), traitName: String::new(), targetName: String::new(),
         });
     };
-    for tn in lwSort(clone(ls.unitMeta.traits)) {
+    for tn in sortedOutputNames(clone(ls.unitMeta.traits)) {
         fkIdx = ls.unitMeta.fnTraitKinds.lookupIndex(&tn);
         hasFnK = fkIdx >= 0;
         let fnK: Option<FnTraitKind> = Option::None;
@@ -1109,7 +1133,7 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>, providers: &LangProviders) 
         });
         tmIdx = ls.unitMeta.traitMethods.lookupIndex(&tn);
         if tmIdx >= 0 {
-            for mn in lwSort(clone(*ls.unitMeta.traitMethods.valueRefAt(tmIdx))) {
+            for mn in sortedOutputNames(clone(*ls.unitMeta.traitMethods.valueRefAt(tmIdx))) {
                 mcan = lwCat(lwCat(clone(tn), String::fromStr("::")), &mn);
                 d4 = addUnitDraft(&mut drafts, &mut seen, UnitDefDraft {
                     entry: DefEntry { id: 0 - 1, kind: DefKind::TraitMethod, canonicalName: mcan, displayName: clone(mn), pkg: clone(p.pkg), modu: clone(p.modu), fileStem: clone(p.fileStem), span: Span { line: 0, col: 0 }, owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, originDef: 0 - 1, externSymbol: String::new(), attrs: [], isGhost: false, isGeneric: false, isCovered: false, fnTraitKind: Option::None, langItem: Option::None },
@@ -1123,7 +1147,7 @@ fn buildUnitDefs(ls: &LowSt, fnNames: &List<String>, providers: &LangProviders) 
     };
     mainFk = String::new();
     d5m = addFnUnitDraft(ls, pkg, modu, &mut drafts, &mut seen, &mut knownNames, &mainFk);
-    for bk in lwSort(ls.unitMeta.boundCalls.keys()) {
+    for bk in sortedOutputNames(ls.unitMeta.boundCalls.keys()) {
         bcIdx = ls.unitMeta.boundCalls.lookupIndex(&bk);
         if bcIdx >= 0 {
             bc = ls.unitMeta.boundCalls.valueRefAt(bcIdx);
