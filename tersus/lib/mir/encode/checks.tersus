@@ -431,7 +431,119 @@ fn isEmptyStructDecl(table: &TypeTable, sname: &String) -> Bool ~ {
     return (*decl).isStruct && size(&(*decl).structFields) = 0;
 };
 
-// Matches SelfHostedMir.fnConversions
+fn isStructDeclInTable(table: &TypeTable, name: &String) -> Bool ~ {
+    di = table.decls.lookupIndex(name);
+    if di >= 0 { return (*table.decls.valueRefAt(di)).isStruct; };
+    bn = baseNameOf(name);
+    di2 = table.decls.lookupIndex(&bn);
+    if di2 >= 0 { return (*table.decls.valueRefAt(di2)).isStruct; };
+    return false;
+};
+fn staticRefIsMarkerVTableTree(table: &TypeTable, ts: &List<Token>, at: Int, depth: Int) -> Bool ~ {
+    if depth <= 0 || !wordIs(ts, at, "data") { return false; };
+    sname = textAt(ts, at + 1);
+    if !isStructDeclInTable(table, &sname) { return false; };
+    n = numberAt(ts, at + 2);
+    if n < 0 { return false; };
+    if n = 0 { return isEmptyStructDecl(table, &sname); };
+    p = at + 3;
+    for i in 0..n {
+        if p >= size(ts) { return false; };
+        fname = textAt(ts, p);
+        if !fname.startsWith("super_") { return false; };
+        valAt = p + 1;
+        if !staticRefIsMarkerVTableTree(table, ts, valAt, depth - 1) { return false; };
+        p = constItemEnd(ts, valAt);
+        if p < 0 { return false; };
+    };
+    return true;
+};
+struct StaticDerefTrace {
+    pub ok: Bool,
+    pub derefIdx: Int,
+    pub srcLoc: Int
+};
+fn collectDynMutExposedLocals(fnInfo: &FnInfo) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    for blk in &fnInfo.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "borrowmut") {
+                loc = integerAt(row, 3).unwrapOr(0 - 1);
+                if loc >= 0 { out.insert(loc); };
+            };
+        };
+    };
+    return out;
+};
+fn traceStaticDerefInBlockIdx(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, loc: Int, mutExposed: &HashSet<Int>) -> StaticDerefTrace ~ {
+    if HashSet::contains(mutExposed, &loc) {
+        return StaticDerefTrace { ok: false, derefIdx: 0 - 1, srcLoc: 0 - 1 };
+    };
+    si = fromIdx;
+    while si >= 0 [{ }] ~ {
+        if si < size(&blk.lines) {
+            row = get(&blk.lines, si);
+            if wordIs(row, 0, "assignref") && integerAt(row, 1).unwrapOr(0 - 1) = loc {
+                return StaticDerefTrace { ok: false, derefIdx: 0 - 1, srcLoc: 0 - 1 };
+            };
+            if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0 - 1) = loc {
+                if wordIs(row, 2, "deref") {
+                    srcO = operandLocalAt(row, 3);
+                    if srcO is Option::Some {
+                        srcL = (srcO as Option::Some).value;
+                        if !HashSet::contains(mutExposed, &srcL) && localIsStaticRef(fnInfo, srcL) && rootUnmodifiedBetween(blk, si + 1, fromIdx + 1, srcL, mutExposed) {
+                            return StaticDerefTrace { ok: true, derefIdx: si, srcLoc: srcL };
+                        };
+                    };
+                };
+                return StaticDerefTrace { ok: false, derefIdx: 0 - 1, srcLoc: 0 - 1 };
+            };
+        };
+        si = si - 1;
+    };
+    return StaticDerefTrace { ok: false, derefIdx: 0 - 1, srcLoc: 0 - 1 };
+};
+fn traceDynUpcastChainInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, supTblLoc: Int, subTblLoc: Int, mutExposed: &HashSet<Int>) -> Bool ~ {
+    if HashSet::contains(mutExposed, &supTblLoc) || HashSet::contains(mutExposed, &subTblLoc) { return false; };
+    cur = supTblLoc;
+    if cur = subTblLoc { return localIsStaticRef(fnInfo, cur); };
+    si = fromIdx;
+    steps = 0;
+    while si >= 0 && steps < 32 [{ affirm steps >= 0; }] ~ {
+        if si < size(&blk.lines) {
+            row = get(&blk.lines, si);
+            if rowWritesLocal(row, subTblLoc) { return false; };
+            if wordIs(row, 0, "assignref") && integerAt(row, 1).unwrapOr(0 - 1) = cur { return false; };
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "borrowmut") && integerAt(row, 3).unwrapOr(0 - 1) = cur { return false; };
+            if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0 - 1) = cur {
+                if wordIs(row, 2, "use") {
+                    srcO = operandLocalAt(row, 3);
+                    if srcO is Option::None { return false; };
+                    nextL = (srcO as Option::Some).value;
+                    if HashSet::contains(mutExposed, &nextL) || !rootUnmodifiedBetween(blk, si + 1, fromIdx + 1, nextL, mutExposed) { return false; };
+                    cur = nextL;
+                    if cur = subTblLoc { return localIsStaticRef(fnInfo, cur); };
+                } else if wordIs(row, 2, "readfield") {
+                    srcO = operandLocalAt(row, 3);
+                    if srcO is Option::None { return false; };
+                    oe = operandEnd(row, 3);
+                    fld = textAt(row, oe + 1);
+                    if !fld.startsWith("super_") || !localIsStaticRef(fnInfo, cur) { return false; };
+                    trD = traceStaticDerefInBlockIdx(fnInfo, blk, si - 1, (srcO as Option::Some).value, mutExposed);
+                    if !trD.ok { return false; };
+                    if !rootUnmodifiedBetween(blk, trD.derefIdx + 1, fromIdx + 1, trD.srcLoc, mutExposed) { return false; };
+                    cur = trD.srcLoc;
+                    steps = steps + 1;
+                    if cur = subTblLoc { return localIsStaticRef(fnInfo, cur); };
+                } else {
+                    return false;
+                };
+            };
+        };
+        si = si - 1;
+    };
+    return false;
+};
 fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable, fnInfo: &FnInfo) -> ConversionsResult ~ {
     out = [];
     mutExposed = collectMutExposedLocals(fnInfo);
@@ -546,15 +658,24 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                                 return ConversionsResult { ok: false, error: String::fromStr("dynSharedErase receiver type does not match staticRef vtable slots in ").concat(&fnInfo.name), conversions: [] };
                             };
                         } else {
-                            // Allow 0-slot marker vtables ONLY when the target type itself is a 0-field struct (never an enum variant).
-                            emptyOk = false;
-                            if wordIs(&srLine, 6, "data") && numberAt(&srLine, 8) = 0 {
-                                snameEmpty = textAt(&srLine, 7);
-                                emptyOk = isEmptyStructDecl(table, &snameEmpty);
-                            };
-                            if !emptyOk {
+                            // Allow 0-slot marker vtables (including marker supertrait hierarchies with only super_* fields).
+                            if !staticRefIsMarkerVTableTree(table, &srLine, 6, 16) {
                                 return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynSharedErase requires a direct intrinsic::staticRef vtable with matching receiver type in ").concat(&fnInfo.name), conversions: [] };
                             };
+                        };
+                    } else if wordIs(line, 2, "listop") && wordIs(line, 3, "dynUpcastShared") {
+                        opsU = rvalueOperands(line, 2);
+                        if size(&opsU) < 3 {
+                            return ConversionsResult { ok: false, error: String::fromStr("malformed dynUpcastShared in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        subTO = operandLocalTok(get(&opsU, 1));
+                        supTO = operandLocalTok(get(&opsU, 2));
+                        if subTO is Option::None || supTO is Option::None {
+                            return ConversionsResult { ok: false, error: String::fromStr("dynUpcastShared requires local table operands in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        mutExposedU = collectDynMutExposedLocals(fnInfo);
+                        if !traceDynUpcastChainInBlock(fnInfo, blk, si - 1, (supTO as Option::Some).value, (subTO as Option::Some).value, &mutExposedU) {
+                            return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynUpcastShared requires supTable loaded through immutable super_* fields of subTable in ").concat(&fnInfo.name), conversions: [] };
                         };
                     } else if rvalueContainsFn(line, 2) {
                         return ConversionsResult { ok: false, error: String::fromStr("a function pointer not materialized with its declared type in ").concat(&fnInfo.name), conversions: [] };

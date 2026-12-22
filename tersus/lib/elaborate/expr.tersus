@@ -9,7 +9,7 @@ import elaborate::builtins { builtinAt, builtinIndexStr, builtinKey, builtinOfIn
 import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes, namedCovariantInLifetimeIdx, scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headPrim, inScope, inScopeStr, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typedChild, valueType, withResultType };
 import elaborate::check { checkStatements, emitProofAssertPair, expandPhysicalRefSlots, expandPhysicalRefSlotsTopMut, fnSigOf, mentionsParameter, FlatSubjectResult, flatCoverage, flatExpressionArm, flatExpressionChain, flatMatchDemand, flatPatternExpr, FlatArmCtor, flatVariant, prepareFlatSubject, stabilizeFlatSubject };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkNoInteriorMutability, checkType, ctorInfo, ctorInfoRef, ensureInstance, ensureInstanceAt, fieldOf, hasFunction, holdsGhost, holdsRef, literalOk, ownsHeap, readField, readTupleIndex, splitVariantName, tupleType, typeCtors, typeCtorsRef, typeHasDeclAttr, unrefOf };
-import elaborate::dyn { dynIsScopedSharedRef, isDynRefBorrowExpr, isDynRefTy, tryDynRefBorrow };
+import elaborate::dyn { dynIsScopedSharedRef, inferDynRefMethodCall, isDynRefBorrowExpr, isDynRefFromExpr, isDynRefTy, tryDynRefBorrow, tryDynRefFrom, tryDynRefInto };
 import elaborate::exprmethods { autoBorrowMethodReceiver, inferDotArgs, inferMethodCall };
 import elaborate::exprnumeric { inferCheckedArith, inferIntOp, inferNotOp, inferOrdering };
 import elaborate::out { emitIn, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar, emitLifetime, emitStatements };
@@ -243,6 +243,18 @@ fn fromBridgeMethod(st: &St, mname: &String, extraCount: Int) -> (Bool, String, 
     if mname.eqStr("into") { return (true, fromTr, fromMethod); };
     return (false, String::new(), String::new());
 };
+fn hasDynOrConvertExpr(st: &St, e: Int) -> Bool ~ {
+    if isDynRefBorrowExpr(st, e) || isDynRefFromExpr(st, e) || isExpectedTraitMethod(st, e) { return true; };
+    ex = exprOf(st, e);
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        return hasDynOrConvertExpr(st, ie.a) || hasDynOrConvertExpr(st, ie.b);
+    };
+    if ex is AstExpression::BlockExpr {
+        return hasDynOrConvertExpr(st, (ex as AstExpression::BlockExpr).e);
+    };
+    return false;
+};
 fn isExpectedTraitMethod(st: &St, e: Int) -> Bool ~ {
     c = callViewOf(st, e);
     (mname, recvNode, extraArgs) = methodCallParts(st, e, c.ok, c.head, &c.args);
@@ -291,7 +303,7 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
         a = get(args, i);
         rawP = get(params, i);
         p = unrefOf(st, rawP);
-        if isDynRefBorrowExpr(&st, a) && isDynRefTy(&st, rawP) {
+        if hasDynOrConvertExpr(&st, a) && isDynRefTy(&st, rawP) {
             drxA = tyAt(&st, resolve(&st, rawP));
             if size(&drxA.args) = 2 && kindOf(&st, resolve(&st, get(&drxA.args, 1))) = TyKind::IfaceTrait {
                 st = lScoped(st);
@@ -301,7 +313,7 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
             } else {
                 st = inferExpected(st, String::fromStr("expression result"), rawP, a, false);
             };
-        } else if isDynRefBorrowExpr(&st, a) {
+        } else if hasDynOrConvertExpr(&st, a) {
             st = inferExpected(st, String::fromStr("expression result"), rawP, a, false);
         } else if kindOf(&st, resolve(&st, rawP)) != TyKind::Var && isExpectedTraitMethod(&st, a) {
             CallView { ok: cOkT, head: cHeadT, args: cArgsT, bi: cBiT, callee: cCalleeT, field: cFieldT } = callViewOf(&st, a);
@@ -1057,6 +1069,16 @@ fn tryExpectedTraitMethod(st: St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<In
     dZs = zonk(&mut specSt, teHead(&specRecv));
     specSrcVal = unrefOf(&specSt, specSt.ty);
     if kindOf(&specSt, specSrcVal) = TyKind::Var { st.ok = false; return st; };
+    if mname.eqStr("into") && size(&extraArgs) = 0 && isDynRefTy(&specSt, specSrcVal) && isDynRefTy(&specSt, target) {
+        st = inferExpr(st, recvNode);
+        if st.status != 0 { return st; };
+        recvD = takeTE(&mut st);
+        dZd = zonk(&mut st, teHead(&recvD));
+        srcRawD = st.ty;
+        srcValD = unrefOf(&st, srcRawD);
+        st = tryDynRefInto(st, clone(recvD), srcRawD, srcValD, target);
+        if st.status != 0 || st.ok { return st; };
+    };
     rawHits = findExpectedTraitHits(&specSt, &cands, &mname, specSrcVal, target, canBridgeFrom, &fromTr, &fromMethod);
     let concHits: List<ExpectedTraitHit> = [];
     for hi in 0..size(&rawHits) {
@@ -1129,7 +1151,7 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
         tparts2 = listItems(&st.nodes, (ex as AstExpression::TupleLit).xs);
         if wxKind = TyKind::Tuple && size(&wxArgs) = size(&tparts2) && size(&tparts2) > 0 {
             hasDynElem = false;
-            for tpNode in &tparts2 { if isDynRefBorrowExpr(&st, tpNode) { hasDynElem = true; }; };
+            for tpNode in &tparts2 { if hasDynOrConvertExpr(&st, tpNode) { hasDynElem = true; }; };
             if hasDynElem {
                 let tElems: List<TE> = [];
                 let tElemTys: List<Int> = [];
@@ -1166,6 +1188,15 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
         if st.status != 0 { return st; };
         resTe = withResultType(&st, &arg, wanted);
         st.te = resTe; return st;
+    };
+    st = tryDynRefFrom(st, e, cOk, cHead, &cArgs, wanted);
+    if st.status != 0 { return st; };
+    if st.ok {
+        argF = takeTE(&mut st);
+        st = expect(st, context, wanted, teHead(&argF));
+        if st.status != 0 { return st; };
+        resTeF = withResultType(&st, &argF, wanted);
+        st.te = resTeF; return st;
     };
     st = tryExpectedTraitMethod(st, e, cOk, cHead, &cArgs, wanted);
     if st.status != 0 { return st; };
@@ -2439,6 +2470,11 @@ fn inferPlaceCall(st: St, e: Int, cHead: Int, cArgs: &List<Int>, namedKind: Int,
     if biPrim(cBi, AstPrim::AsyncBlock) {
         if size(cArgs) != 1 { return typeError(st, String::fromStr("async block takes one block body")); };
         return synthesizeAsyncBlock(st, nth(cArgs, 0));
+    };
+    if biPrim(cBi, AstPrim::DynUpcastShared) {
+        if !st.inDynInternal {
+            return typeError(st, String::fromStr("intrinsic::dynUpcastShared is compiler-internal and cannot be called directly"));
+        };
     };
     if biPrim(cBi, AstPrim::DynSharedSlot) || (isVar(&st, cHead) && varName(&st, cHead).eqStr("intrinsic::dynSharedSlot")) {
         if size(cArgs) != 1 { return typeError(st, String::fromStr("intrinsic::dynSharedSlot takes one function value")); };
