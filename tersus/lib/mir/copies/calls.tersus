@@ -4,6 +4,7 @@ import mir::full::read { fieldsEnd };
 import mir::full::tokens { TokenSpan, appendTokensInto, argsEnd, decimalText, integerAt, intToken, isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isSharedRefAt, name, namedBoxAt, namesEnd, numberAt, refInnerAt, sliceTokens, spanAll, spanArgEnd, spanEmpty, spanEqual, spanIsRefAt, spanIsSharedRefAt, spanLen, spanNumberAt, spanRange, spanSizeEnd, spanSlice, spanTextAt, spanTextStr, spanToList, spanTypeEnd, spanUnwrapRef, spanWordIs, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs };
 import std::core::types { Option };
 import data::defs::defs { DefKind, LangItem, defCanonicalName, defNameByLangItem };
+import data::meta::meta { FnKind };
 import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, blanketIndexKey, boundCallOf, companionCheckOf, instanceAtListIndexed, concreteKey, nameOf, renderCopyType, copyHasBinding, copyLookup, copyLookupIndex, traitBaseOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned };
 import mir::copies::types { substituteArg };
 import mir::instances::names { instanceNameAt };
@@ -1650,9 +1651,40 @@ fn operandTypeSpan<'a>(caller: &'a FullFunction, arg: &List<Token>) -> TokenSpan
     return spanEmpty(&(*caller).header);
 };
 
+fn borrowedParamsAt(ts: &List<Token>) -> Int ~ {
+    at = sizeParamsAt(ts);
+    if !wordIs(ts, at, "sizeparams") { return 0 - 1; };
+    next = namesEnd(ts, at + 1);
+    if !wordIs(ts, next, "typeparams") { return 0 - 1; };
+    bor = namesEnd(ts, next + 1);
+    if !wordIs(ts, bor, "borrowed") { return 0 - 1; };
+    return bor + 1;
+};
+fn headerHasBorrowedParam<'a>(ts: &List<Token>, bAt: Int, pid: Str<'a>) -> Bool ~ {
+    if bAt < 0 || bAt >= size(ts) { return false; };
+    nb = numberAt(ts, bAt);
+    if nb < 0 || bAt + nb >= size(ts) { return false; };
+    for i in 0..nb {
+        if pid.same(textStrAt(ts, bAt + 1 + i)) { return true; };
+    };
+    after = bAt + 1 + nb;
+    if wordIs(ts, after, "mutborrowed") {
+        mAt = after + 1;
+        nm = numberAt(ts, mAt);
+        if nm > 0 && mAt + nm < size(ts) {
+            for i in 0..nm {
+                if pid.same(textStrAt(ts, mAt + 1 + i)) { return true; };
+            };
+        };
+    };
+    return false;
+};
 fn matchCallTypes(caller: &FullFunction, generic: &FullFunction, witness: &Option<List<Token>>, args: &List<List<Token>>, dest: &Option<Int>, sizes: Bool) -> List<CopyBinding> ~ {
     bs = [];
     nParams = numberAt(&generic.header, 3);
+    calleeUnwrapsBorrowed = generic.meta.kind != FnKind::TraitStub && generic.meta.kind != FnKind::ExternFn;
+    borAt = if calleeUnwrapsBorrowed { borrowedParamsAt(&generic.header) } else { 0 - 1 };
+    callerBorAt = if calleeUnwrapsBorrowed && borAt >= 0 { borrowedParamsAt(&caller.header) } else { 0 - 1 };
     pIdx = 0;
     if nParams > 0 && 4 + nParams <= size(&generic.header) {
         for j in 0..nParams [{ affirm pIdx >= 0; }] {
@@ -1660,8 +1692,20 @@ fn matchCallTypes(caller: &FullFunction, generic: &FullFunction, witness: &Optio
             pSpan = localTypeSpanStr(generic, pid);
             if spanLen(pSpan) > 0 {
                 if pIdx < size(args) {
-                    aSpan = operandTypeSpan(caller, get(args, pIdx));
-                    if spanLen(aSpan) > 0 { bs = matchBindingsSpan(bs, pSpan, aSpan, sizes); };
+                    argToks = get(args, pIdx);
+                    aSpan = operandTypeSpan(caller, argToks);
+                    if spanLen(aSpan) > 0 {
+                        // MIR lowers non-stub borrowed/mutborrowed params unwrapped by one ref;
+                        // strip one outer ref from a non-caller-borrowed ref arg before matching.
+                        if calleeUnwrapsBorrowed && spanIsRefAt(aSpan, 0) && headerHasBorrowedParam(&generic.header, borAt, pid) {
+                            argIsCallerBorrowed = (wordIs(argToks, 0, "copy") || wordIs(argToks, 0, "move"))
+                                && headerHasBorrowedParam(&caller.header, callerBorAt, textStrAt(argToks, 1));
+                            if !argIsCallerBorrowed {
+                                aSpan = spanUnwrapRef(aSpan);
+                            };
+                        };
+                        bs = matchBindingsSpan(bs, pSpan, aSpan, sizes);
+                    };
                 };
                 pIdx = pIdx + 1;
             };
@@ -1841,6 +1885,7 @@ fn matchSizeSpan<'a, 'b>(bs: List<CopyBinding>, pat: TokenSpan<'a>, p: Int, actu
 };
 fn matchBindingsSpan<'a, 'b>(bs: List<CopyBinding>, pat: TokenSpan<'a>, actual: TokenSpan<'b>, sizes: Bool) -> List<CopyBinding> ~ {
     if spanLen(pat) = 0 || spanLen(actual) = 0 { return bs; };
+    if spanIsRefAt(pat, 0) && spanIsRefAt(actual, 0) { return matchBindingsSpan(bs, spanUnwrapRef(pat), spanUnwrapRef(actual), sizes); };
     if !sizes && spanWordIs(pat, 0, "param") { bs.push(CopyBinding { name: spanTextAt(pat, 1), tokens: spanToList(actual) }); return bs; };
     if spanIsRefAt(pat, 0) { return matchBindingsSpan(bs, spanUnwrapRef(pat), actual, sizes); };
     if spanIsRefAt(actual, 0) { return matchBindingsSpan(bs, pat, spanUnwrapRef(actual), sizes); };
