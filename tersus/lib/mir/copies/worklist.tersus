@@ -1,12 +1,12 @@
 import std::core::types { Option };
 import data::ast::ast { AstNode, AstTermination, AstOptTermination, AstStatement, AstStatements, AstValidations, AstValue, AstExpression };
-import data::codec::codec { u2i, i2u,  Token, parseInt, utf8Point, isRegionParamName, isLifetimeParamName };
+import data::codec::codec { Token, parseInt, utf8Point, isRegionParamName, isLifetimeParamName };
 import data::meta::meta { FnKind, FnMeta };
 import data::defs::defs { DefEntry, DefKind, defAt, defCanonicalName, defKindIsFn, defBoundCallMap, defCheckNameForImplNameMap, defFnIndexMap };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, normalizeProjType, rowIndex };
 import mir::full::environments { baseIndex, functionEntry };
 import mir::full::records { EnvEntry, envEntries, envStart, keyOrder, mergeEntries, nodeAt, replaceEnv, statementAt };
-import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, isRootPackParamAt, lifetimeEnd, name, namesEnd, numberAt, operandEnd, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
+import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, usizeToken, intsEnd, isRootPackParamAt, lifetimeEnd, name, namesEnd, numberAt, operandEnd, quotedAt, regionEnd, sizeEnd, sliceTokens, textAt, typeEnd, word, wordIs };
 import mir::instances::complete { completeInstances, namedInLocals, namedInType, namedInFields, namedInEnum, instantiateFields };
 import mir::instances::names { instanceNameAt };
 import mir::mono::tokens { MonoBinding };
@@ -26,8 +26,8 @@ import mir::copies::types { collectRenames, substituteArg, substituteType };
 import mir::reachability::prune { ReachIndex, buildReachIndex, liveRootsWith, typePositions, reachableFunctionTypesWith, functionImagesWith, constantRootsWith };
 import mir::mono::functions { MonoKey, monoGeneric, monoSection, monoInstantiate, monoRedirectCall, monoKeyCompare, monoReturn };
 
-struct CopySources { pub functions: HashMap<String, I64>, pub bounded: HashMap<String, I64>, pub order: List<String>, pub boundCalls: HashMap<String, I64>, pub checkForImpl: HashMap<String, String>, pub fnDefs: HashMap<String, I64> };
-struct CopyBuild { pub done: HashSet<String>, pub facts: List<FullRecord>, pub factIdx: HashMap<String, I64>, pub made: List<CopyMade>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub error: String };
+struct CopySources { pub functions: HashMap<String, USize>, pub bounded: HashMap<String, USize>, pub order: List<String>, pub boundCalls: HashMap<String, I64>, pub checkForImpl: HashMap<String, String>, pub fnDefs: HashMap<String, I64> };
+struct CopyBuild { pub done: HashSet<String>, pub facts: List<FullRecord>, pub factIdx: HashMap<String, USize>, pub made: List<CopyMade>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub error: String };
 struct RecordableOwner { pub owner: String, pub needs: List<CopyNeed> };
 struct CopyBody {
     pub fun: FullFunction, pub arena: List<AstNode>, pub types: List<CopyBinding>,
@@ -38,25 +38,27 @@ struct CopyStep { pub facts: List<FullRecord>, pub made: CopyMade, pub needs: Li
 fn sortedCopyNames(names: &List<String>) -> List<String> ~ {
     out = [];
     for i in keyOrder(names, false) {
-        if i >= 0 && i < u2i(size(names)) { out.push(clone(get(names, i2u(i)))); };
+        if i < size(names) { out.push(clone(get(names, i))); };
     };
     return out;
 };
-fn copyNamesAt(row: &List<Token>, at: I64) -> List<String> ~ {
+fn copyNamesAt(row: &List<Token>, at: USize) -> List<String> ~ {
     out = [];
-    start = at + 1; end = namesEnd(row, at);
-    if start < 0 || end < start { return out; };
-    for p in i2u(start)..i2u(end) { out.push(textAt(row, u2i(p))); };
+    start = at +% 1usize; endOpt = namesEnd(row, at);
+    if (endOpt is Option::None) || (endOpt as Option::Some).value < start { return out; };
+    for p in start..(endOpt as Option::Some).value { out.push(textAt(row, p)); };
     return out;
 };
 fn boundedLifted(bounded: &FullRecord) -> List<String> ~ {
-    return copyNamesAt(&bounded.tokens, namesEnd(&bounded.tokens, namesEnd(&bounded.tokens, 2)));
+    n1 = namesEnd(&bounded.tokens, 2usize).unwrapOr(2usize);
+    n2 = namesEnd(&bounded.tokens, n1).unwrapOr(n1);
+    return copyNamesAt(&bounded.tokens, n2);
 };
 fn copyTypeParams(fun: &FullFunction) -> List<String> ~ {
-    row = &fun.header; ret = intsEnd(row, 3) + 1;
-    after = ret + 1;
-    if wordIs(row, ret, "some") { after = typeEnd(row, after); };
-    return copyNamesAt(row, namesEnd(row, after + 1) + 1);
+    row = &fun.header; ret = intsEnd(row, 3usize).unwrapOr(3usize) +% 1usize;
+    after = ret +% 1usize;
+    if wordIs(row, ret, "some") { after = typeEnd(row, after).unwrapOr(after); };
+    return copyNamesAt(row, namesEnd(row, after +% 1usize).unwrapOr(after +% 1usize) +% 1usize);
 };
 fn recordsAreSortedNumeric(rows: &List<FullRecord>) -> Bool ~ {
     if size(rows) <= 1 { return true; };
@@ -71,7 +73,7 @@ fn sortedCopyRecords(rows: List<FullRecord>) -> List<FullRecord> ~ {
     keys = []; for r in &rows { keys.push(clone(r.name)); };
     out = [];
     for i in keyOrder(&keys, true) {
-        if i >= 0 && i < u2i(size(rows)) { out.push(clone(get(&rows, i2u(i)))); };
+        if i < size(rows) { out.push(clone(get(&rows, i))); };
     };
     return out;
 };
@@ -83,31 +85,33 @@ fn blocksAreSorted(blocks: &List<FullBlock>) -> Bool ~ {
     return true;
 };
 fn materializeCopyEnv(row: &List<Token>, shared: &List<List<EnvEntry>>) -> List<Token> ~ {
-    id = baseIndex(row);
-    if id < 0 { return clone(row); };
-    at = envStart(row);
-    own = envEntries(row, at);
-    if id < u2i(size(shared)) { return replaceEnv(row, mergeEntries(&own, get(shared, i2u(id)))); };
+    idOpt = baseIndex(row);
+    if idOpt is Option::None { return clone(row); };
+    id = (idOpt as Option::Some).value;
+    atOpt = envStart(row);
+    if atOpt is Option::None { return clone(row); };
+    own = envEntries(row, (atOpt as Option::Some).value);
+    if id < size(shared) { return replaceEnv(row, mergeEntries(&own, get(shared, id))); };
     return replaceEnv(row, &own);
 };
 fn blockHasBase(b: &FullBlock) -> Bool ~ {
-    for row in &b.lines { if baseIndex(row) >= 0 { return true; }; };
+    for row in &b.lines { if baseIndex(row) is Option::Some { return true; }; };
     return false;
 };
-fn loopHasBase(l: &FullRecord) -> Bool ~ { return baseIndex(&l.tokens) >= 0; };
+fn loopHasBase(l: &FullRecord) -> Bool ~ { return baseIndex(&l.tokens) is Option::Some; };
 fn materializeCopyLoop(l: &FullRecord, shared: &List<List<EnvEntry>>) -> FullRecord ~ {
     return FullRecord { name: clone(l.name), defId: 0 - 1, tokens: materializeCopyEnv(&l.tokens, shared) };
 };
 fn materializeCopyBlock(b: &FullBlock, shared: &List<List<EnvEntry>>) -> FullBlock ~ {
     rows = [];
     for row in &b.lines {
-        if baseIndex(row) >= 0 { rows.push(materializeCopyEnv(row, shared)); } else { rows.push(clone(row)); };
+        if baseIndex(row) is Option::Some { rows.push(materializeCopyEnv(row, shared)); } else { rows.push(clone(row)); };
     };
     return FullBlock { id: b.id, lines: rows };
 };
 fn prepareCopyFunction(fun: FullFunction, shared: &List<List<EnvEntry>>) -> FullFunction ~ {
     env = fun.env;
-    if baseIndex(&env) >= 0 { env = materializeCopyEnv(&env, shared); };
+    if baseIndex(&env) is Option::Some { env = materializeCopyEnv(&env, shared); };
     loops = fun.loops;
     nLoops = size(&loops);
     for i in 0..nLoops [{ affirm size(loops) = nLoops; }] {
@@ -128,20 +132,20 @@ fn prepareCopyFunction(fun: FullFunction, shared: &List<List<EnvEntry>>) -> Full
         keys = []; for b in &blocks { keys.push(String::fromInt(b.id)); };
         ordered = [];
         for bi in keyOrder(&keys, true) {
-            if bi >= 0 && bi < u2i(size(blocks)) { ordered.push(clone(get(&blocks, i2u(bi)))); };
+            if bi < size(blocks) { ordered.push(clone(get(&blocks, bi))); };
         };
         blocks = ordered;
     };
     return FullFunction { env: env, locals: sortedCopyRecords(fun.locals), loops: sortedCopyRecords(loops), blocks: blocks, ..fun };
 };
 fn rootCopyBases(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>) -> List<List<EnvEntry>> ~ {
-    mainName = textAt(&program.entry.header, 1);
+    mainName = textAt(&program.entry.header, 1usize);
     bases = [];
     for entries in sharedEntries {
         kept = [];
         for e in entries {
             // Finish restores surviving self-bindings and drops instance aliases; transformEnv drops bound calls.
-            if !functionEntry(e) || e.name != textAt(&e.value, 2) || e.name = mainName {
+            if !functionEntry(e) || e.name != textAt(&e.value, 2usize) || e.name = mainName {
                 kept.push(clone(e));
             };
         };
@@ -150,8 +154,8 @@ fn rootCopyBases(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>) ->
     return bases;
 };
 fn isStubInSources(program: &FullProgram, sources: &CopySources, name: &String) -> Bool ~ {
-    i = HashMap::lookup(&sources.functions, name, 0 - 1);
-    if i >= 0 && i < u2i(size(program.functions)) { return get(&program.functions, i2u(i)).meta.kind = FnKind::TraitStub; };
+    iOpt = HashMap::get(&sources.functions, name);
+    if (iOpt is Option::Some) && (iOpt as Option::Some).value < size(program.functions) { return get(&program.functions, (iOpt as Option::Some).value).meta.kind = FnKind::TraitStub; };
     return false;
 };
 fn boundedCopyBases(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>, lifted: &HashSet<String>, boundCalls: &HashMap<String, I64>) -> List<List<EnvEntry>> ~ {
@@ -195,21 +199,23 @@ fn prepareCopies(program: FullProgram, lifted: &HashSet<String>, boundCalls: &Ha
     return FullProgram { functions: functions, entry: entry, shared: [], ..program };
 };
 fn copySources(program: &FullProgram) -> CopySources ~ {
-    functions = HashMap::new(); bounded = HashMap::new(); names = [];
+    let functions: HashMap<String, USize> = HashMap::new();
+    let bounded: HashMap<String, USize> = HashMap::new();
+    names = [];
     for i in 0..size(&program.functions) {
-        fun = &get(program.functions, i); n = textAt(&(*fun).header, 1);
-        names.push(clone(n)); functions.insert(n, u2i(i));
+        fun = &get(program.functions, i); n = textAt(&(*fun).header, 1usize);
+        names.push(clone(n)); functions.insert(n, i);
     };
-    for i in 0..size(&program.bounded) { bounded.insert(clone((*(&get(program.bounded, i))).name), u2i(i)); };
+    for i in 0..size(&program.bounded) { bounded.insert(clone((*(&get(program.bounded, i))).name), i); };
     return CopySources { functions: functions, bounded: bounded, order: sortedCopyNames(&names), boundCalls: defBoundCallMap(&program.defs), checkForImpl: defCheckNameForImplNameMap(&program.defs), fnDefs: defFnIndexMap(&program.defs) };
 };
-fn originalCopyNames(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, I64>) -> HashMap<String, String> ~ {
+fn originalCopyNames(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, USize>) -> HashMap<String, String> ~ {
     names = [];
     for row in &program.instances { names.push(clone(row.name)); };
     out = HashMap::new();
     for i in keyOrder(&names, false) {
-        if i >= 0 && i < u2i(size(names)) {
-            alias = get(&names, i2u(i)); instance = instanceAtIndexed(program, instMap, alias);
+        if i < size(names) {
+            alias = get(&names, i); instance = instanceAtIndexed(program, instMap, alias);
             if instance is Option::Some {
                 iv = (instance as Option::Some).value;
                 key = concreteKey(&sources.fnDefs, &iv);
@@ -226,12 +232,12 @@ fn copySetEqual(a: &HashSet<String>, b: &HashSet<String>) -> Bool ~ {
 };
 fn genericReferences(program: &FullProgram, sources: &CopySources, generic: &String) -> List<CopyInstance> ~ {
     names = [clone(generic)]; out = [];
-    i = HashMap::lookup(&sources.bounded, generic, -1);
-    if i >= 0 && i < u2i(size(program.bounded)) { for n in boundedLifted(get(&program.bounded, i2u(i))) { names.push(clone(n)); }; };
+    iOpt = HashMap::get(&sources.bounded, generic);
+    if (iOpt is Option::Some) && (iOpt as Option::Some).value < size(program.bounded) { for n in boundedLifted(get(&program.bounded, (iOpt as Option::Some).value)) { names.push(clone(n)); }; };
     for fnName in &names {
-        fi = HashMap::lookup(&sources.functions, fnName, -1);
-        if fi >= 0 && fi < u2i(size(&program.functions)) {
-            refs = usedNames(&get(program.functions, i2u(fi)), &program.arena);
+        fiOpt = HashMap::get(&sources.functions, fnName);
+        if (fiOpt is Option::Some) && (fiOpt as Option::Some).value < size(&program.functions) {
+            refs = usedNames(&get(program.functions, (fiOpt as Option::Some).value), &program.arena);
             for n in sortedCopyNames(&refs) {
                 if boundCallOf(&program.defs, &sources.boundCalls, &n) is Option::None {
                     instance = instanceAt(program, &n);
@@ -299,17 +305,17 @@ fn genericCopyNeeds(program: &FullProgram, sources: &CopySources, used: &HashSet
     };
     return needs;
 };
-fn copyReferenceAt(row: &List<Token>, at: I64) -> Bool ~ {
+fn copyReferenceAt(row: &List<Token>, at: USize) -> Bool ~ {
     return wordIs(row, at, "ref") || wordIs(row, at, "mutref");
 };
 fn sizedBoxedCopyUsed(box: &String, made: &List<CopyMade>) -> Bool ~ {
     for c in made {
         for local in &c.fun.locals {
-            at = 4; if wordIs(&local.tokens, 3, "some") { at = 5; };
+            at = 4usize; if wordIs(&local.tokens, 3usize, "some") { at = 5usize; };
             row = &local.tokens;
-            while copyReferenceAt(row, at) ~ { at = at + 1; };
-            bound = boxedArraySizeAt(box, row, at);
-            if bound >= 0 && !wordIs(row, bound, "any") { return true; };
+            while copyReferenceAt(row, at) ~ { at = at +% 1usize; };
+            boundOpt = boxedArraySizeAt(box, row, at);
+            if (boundOpt is Option::Some) && !wordIs(row, (boundOpt as Option::Some).value, "any") { return true; };
         };
     };
     return false;
@@ -342,23 +348,23 @@ fn packTupleConcreteTy(rp: &String, lo: I64, hi: I64) -> List<Token> ~ {
     if n < 0 { n = 0; };
     out = [word(String::fromStr("tuple")), intToken(n)];
     if lo >= 0 && lo < hi {
-        for k in i2u(lo)..i2u(hi) {
+        for k in lo.toUSize()..hi.toUSize() {
             out.push(word(String::fromStr("param")));
             out.push(name(clone(rp).concatStr("#").concat(String::fromUSize(k))));
             out.push(word(String::fromStr("packidx")));
-            out.push(intToken(u2i(k)));
+            out.push(usizeToken(k));
         };
     };
     return out;
 };
 fn packTupleConcreteTyFrom(retTy: &List<Token>, rp: &String, lo: I64, hi: I64) -> List<Token> ~ {
-    if size(retTy) >= 7 && wordIs(retTy, 4, "proj") && wordIs(retTy, 5, "param") {
+    if size(retTy) >= 7usize && wordIs(retTy, 4usize, "proj") && wordIs(retTy, 5usize, "param") {
         n = hi - lo;
         if n < 0 { n = 0; };
         out = [word(String::fromStr("tuple")), intToken(n)];
-        projTail = sliceTokens(retTy, 7, u2i(size(retTy)));
+        projTail = sliceTokens(retTy, 7usize, size(retTy));
         if lo >= 0 && lo < hi {
-            for k in i2u(lo)..i2u(hi) {
+            for k in lo.toUSize()..hi.toUSize() {
                 out.push(word(String::fromStr("proj")));
                 out.push(word(String::fromStr("param")));
                 out.push(name(clone(rp).concatStr("#").concat(String::fromUSize(k))));
@@ -378,14 +384,15 @@ fn resolveSpreadPackTy(localTypes: &HashMap<I64, List<Token>>, d: I64, rp: &Stri
 };
 fn tupleElemTypes(ty: &List<Token>) -> List<List<Token>> ~ {
     out = [];
-    if size(ty) < 2 || !wordIs(ty, 0, "tuple") { return out; };
-    n = numberAt(ty, 1);
-    if n <= 0 { return out; };
-    at = 2;
-    for i in 0..i2u(n) {
-        if at >= u2i(size(ty)) { return out; };
-        end = typeEnd(ty, at);
-        if end <= at { return out; };
+    if size(ty) < 2usize || !wordIs(ty, 0usize, "tuple") { return out; };
+    n = numberAt(ty, 1usize).unwrapOr(0usize);
+    if n = 0usize { return out; };
+    at = 2usize;
+    for i in 0usize..n {
+        if at >= size(ty) { return out; };
+        endOpt = typeEnd(ty, at);
+        if (endOpt is Option::None) || (endOpt as Option::Some).value <= at { return out; };
+        end = (endOpt as Option::Some).value;
         out.push(sliceTokens(ty, at, end));
         at = end;
     };
@@ -394,17 +401,17 @@ fn tupleElemTypes(ty: &List<Token>) -> List<List<Token>> ~ {
 fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &HashMap<String, PackSpread>, count: I64) -> FullFunction ~ {
     hasAny = false;
     header = clone(fun.header);
-    retAt = intsEnd(&header, 3) + 1;
+    retAt = intsEnd(&header, 3usize).unwrapOr(3usize) +% 1usize;
     let resolved: HashMap<I64, List<Token>> = HashMap::new();
     if wordIs(&header, retAt, "some") {
-        retEnd = typeEnd(&header, retAt + 1);
-        retTy = sliceTokens(&header, retAt + 1, retEnd);
+        retEnd = typeEnd(&header, retAt +% 1usize).unwrapOr(retAt +% 1usize);
+        retTy = sliceTokens(&header, retAt +% 1usize, retEnd);
         rpRet = isPackTupleTyTok(&retTy);
         if rpRet is Option::Some {
             hasAny = true;
             rpv = (rpRet as Option::Some).value;
             newRet = packTupleConcreteTyFrom(&retTy, &rpv, 0, count);
-            header = appendTokens(appendTokens(sliceTokens(&header, 0, retAt + 1), &newRet), sliceTokens(&header, retEnd, u2i(size(&header))));
+            header = appendTokens(appendTokens(sliceTokens(&header, 0usize, retAt +% 1usize), &newRet), sliceTokens(&header, retEnd, size(&header)));
             resolved.insert(0, newRet);
         };
     };
@@ -412,10 +419,10 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
     let packTupleLocals: HashMap<I64, String> = HashMap::new();
     nextLocal = 1;
     for l in &fun.locals {
-        id = integerAt(&l.tokens, 1).unwrapOr(0);
+        id = integerAt(&l.tokens, 1usize).unwrapOr(0);
         if id >= nextLocal { nextLocal = id + 1; };
-        ltAt = if wordIs(&l.tokens, 3, "some") { 5 } else { 4 };
-        lty = sliceTokens(&l.tokens, ltAt, u2i(size(&l.tokens)));
+        ltAt = if wordIs(&l.tokens, 3usize, "some") { 5usize } else { 4usize };
+        lty = sliceTokens(&l.tokens, ltAt, size(&l.tokens));
         localTypes.insert(id, clone(lty));
         rp = isPackTupleTyTok(&lty);
         if rp is Option::Some {
@@ -433,27 +440,27 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
         iter = iter + 1;
         for b in &fun.blocks {
             for row in &b.lines {
-                if wordIs(row, 0, "assign") && wordIs(row, 2, "use") && (wordIs(row, 3, "copy") || wordIs(row, 3, "move")) {
-                    d = integerAt(row, 1).unwrapOr(0);
-                    src = integerAt(row, 4).unwrapOr(0);
+                if wordIs(row, 0usize, "assign") && wordIs(row, 2usize, "use") && (wordIs(row, 3usize, "copy") || wordIs(row, 3usize, "move")) {
+                    d = integerAt(row, 1usize).unwrapOr(0);
+                    src = integerAt(row, 4usize).unwrapOr(0);
                     if resolved.contains(&src) && !resolved.contains(&d) && packTupleLocals.contains(&d) {
                         srcTy = clone(*resolved.lookupRef(&src));
                         resolved.insert(d, srcTy);
                         changed = true;
                     };
-                } else if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") {
-                    callee = textAt(row, 3);
-                    if callee.eqStr("<$tuple empty>") && size(row) >= 7 {
-                        d = integerAt(row, 5).unwrapOr(0);
+                } else if wordIs(row, 0usize, "call") && wordIs(row, 1usize, "const") && wordIs(row, 2usize, "fn") {
+                    callee = textAt(row, 3usize);
+                    if callee.eqStr("<$tuple empty>") && size(row) >= 7usize {
+                        d = integerAt(row, 5usize).unwrapOr(0);
                         if !resolved.contains(&d) {
                             resolved.insert(d, [word(String::fromStr("tuple")), intToken(0)]);
                             changed = true;
                         };
-                    } else if callee.eqStr("<$tuple cons>") && size(row) >= 8 {
-                        hEnd = operandEnd(row, 5);
-                        tEnd = operandEnd(row, hEnd);
+                    } else if callee.eqStr("<$tuple cons>") && size(row) >= 8usize {
+                        hEnd = operandEnd(row, 5usize).unwrapOr(5usize);
+                        tEnd = operandEnd(row, hEnd).unwrapOr(hEnd);
                         d = integerAt(row, tEnd).unwrapOr(0);
-                        hLoc = operandLocal(row, 5);
+                        hLoc = operandLocal(row, 5usize);
                         tLoc = operandLocal(row, hEnd);
                         if !resolved.contains(&d) && (hLoc is Option::Some) && (tLoc is Option::Some) {
                             hl = (hLoc as Option::Some).value;
@@ -461,22 +468,20 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
                             if localTypes.contains(&hl) && resolved.contains(&tl) {
                                 headTy = clone(*localTypes.lookupRef(&hl));
                                 tailTy = clone(*resolved.lookupRef(&tl));
-                                k = numberAt(&tailTy, 1);
-                                if wordIs(&tailTy, 0, "tuple") && k >= 0 {
-                                    newTy = [word(String::fromStr("tuple")), intToken(k + 1)];
+                                kOpt = numberAt(&tailTy, 1usize);
+                                if wordIs(&tailTy, 0usize, "tuple") && (kOpt is Option::Some) {
+                                    newTy = [word(String::fromStr("tuple")), usizeToken((kOpt as Option::Some).value +% 1usize)];
                                     newTy = appendTokens(newTy, &headTy);
-                                    newTy = appendTokens(newTy, sliceTokens(&tailTy, 2, u2i(size(&tailTy))));
+                                    newTy = appendTokens(newTy, sliceTokens(&tailTy, 2usize, size(&tailTy)));
                                     resolved.insert(d, newTy);
                                     changed = true;
                                 };
                             };
                         };
                     } else if spreads.contains(&callee) {
-                        nArgs = numberAt(row, 4);
-                        pos = 5;
-                        if nArgs > 0 {
-                            for ai in 0..i2u(nArgs) { pos = operandEnd(row, pos); };
-                        };
+                        nArgs = numberAt(row, 4usize).unwrapOr(0usize);
+                        pos = 5usize;
+                        for ai in 0usize..nArgs { pos = operandEnd(row, pos).unwrapOr(pos); };
                         d = integerAt(row, pos).unwrapOr(0);
                         if !resolved.contains(&d) && packTupleLocals.contains(&d) {
                             sp = spreads.lookupRef(&callee);
@@ -497,20 +502,20 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
         nLines = size(&b.lines);
         if nLines = 0 { blocks.push(clone(b)); } else {
             last = get(&b.lines, nLines - 1);
-            if wordIs(last, 0, "call") && wordIs(last, 1, "const") && wordIs(last, 2, "fn") && textAt(last, 3).eqStr("<$tuple empty>") && size(last) >= 7 {
-                d = integerAt(last, 5).unwrapOr(0);
-                nxt = integerAt(last, 6).unwrapOr(0);
+            if wordIs(last, 0usize, "call") && wordIs(last, 1usize, "const") && wordIs(last, 2usize, "fn") && textAt(last, 3usize).eqStr("<$tuple empty>") && size(last) >= 7usize {
+                d = integerAt(last, 5usize).unwrapOr(0);
+                nxt = integerAt(last, 6usize).unwrapOr(0);
                 rows = [];
                 for i in 0..nLines - 1 { rows.push(clone(get(&b.lines, i))); };
                 rows.push([word(String::fromStr("assign")), intToken(d), word(String::fromStr("maketuple")), intToken(0)]);
                 rows.push([word(String::fromStr("goto")), intToken(nxt)]);
                 blocks.push(FullBlock { id: b.id, lines: rows });
-            } else if wordIs(last, 0, "call") && wordIs(last, 1, "const") && wordIs(last, 2, "fn") && textAt(last, 3).eqStr("<$tuple cons>") && size(last) >= 8 {
-                hEnd = operandEnd(last, 5);
-                tEnd = operandEnd(last, hEnd);
+            } else if wordIs(last, 0usize, "call") && wordIs(last, 1usize, "const") && wordIs(last, 2usize, "fn") && textAt(last, 3usize).eqStr("<$tuple cons>") && size(last) >= 8usize {
+                hEnd = operandEnd(last, 5usize).unwrapOr(5usize);
+                tEnd = operandEnd(last, hEnd).unwrapOr(hEnd);
                 d = integerAt(last, tEnd).unwrapOr(0);
-                nxt = integerAt(last, tEnd + 1).unwrapOr(0);
-                headOp = sliceTokens(last, 5, hEnd);
+                nxt = integerAt(last, tEnd +% 1usize).unwrapOr(0);
+                headOp = sliceTokens(last, 5usize, hEnd);
                 tLoc = operandLocal(last, hEnd);
                 rows = [];
                 for i in 0..nLines - 1 { rows.push(clone(get(&b.lines, i))); };
@@ -525,9 +530,9 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
                         nextLocal = nextLocal + 1;
                         fieldLocals.push(fid);
                         extraLocals.push(FullRecord { name: String::fromInt(fid), defId: 0 - 1, tokens: appendTokens([word(String::fromStr("local")), intToken(fid), word(String::fromStr("temp")), word(String::fromStr("none"))], get(&elems, i)) });
-                        rows.push([word(String::fromStr("assign")), intToken(fid), word(String::fromStr("tupleindex")), word(String::fromStr("copy")), intToken(tl), intToken(u2i(i))]);
+                        rows.push([word(String::fromStr("assign")), intToken(fid), word(String::fromStr("tupleindex")), word(String::fromStr("copy")), intToken(tl), usizeToken(i)]);
                     };
-                    mk = [word(String::fromStr("assign")), intToken(d), word(String::fromStr("maketuple")), intToken(u2i(ek) + 1)];
+                    mk = [word(String::fromStr("assign")), intToken(d), word(String::fromStr("maketuple")), usizeToken(ek +% 1usize)];
                     mk = appendTokens(mk, &headOp);
                     for i in 0..size(&fieldLocals) {
                         mk.push(word(String::fromStr("copy")));
@@ -548,10 +553,10 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
     // Update local declarations for resolved $packtuple locals + append fresh field temporaries
     locals = [];
     for l in &fun.locals {
-        id = integerAt(&l.tokens, 1).unwrapOr(0);
+        id = integerAt(&l.tokens, 1usize).unwrapOr(0);
         if resolved.contains(&id) {
-            ltAt = if wordIs(&l.tokens, 3, "some") { 5 } else { 4 };
-            row = appendTokens(sliceTokens(&l.tokens, 0, ltAt), resolved.lookupRef(&id));
+            ltAt = if wordIs(&l.tokens, 3usize, "some") { 5usize } else { 4usize };
+            row = appendTokens(sliceTokens(&l.tokens, 0usize, ltAt), resolved.lookupRef(&id));
             locals.push(FullRecord { name: clone(l.name), defId: 0 - 1, tokens: row });
         } else {
             locals.push(clone(l));
@@ -561,23 +566,23 @@ fn expandPackTuples(bindings: &List<CopyBinding>, fun: FullFunction, spreads: &H
     return FullFunction { header: header, locals: locals, blocks: blocks, ..fun };
 };
 fn spreadCopyRecord(packs: &List<String>, spread: &String, instance: &CopyInstance, lo: I64, hi: I64) -> FullRecord ~ {
-    args = []; count = 0;
+    args = []; count = 0usize;
     for arg in &instance.args {
-        pCand = if size(arg) = 4 && wordIs(arg, 0, "type") && wordIs(arg, 1, "param") && isRootPackParamAt(arg, 1) { textAt(arg, 2) } else { String::new() };
+        pCand = if size(arg) = 4usize && wordIs(arg, 0usize, "type") && wordIs(arg, 1usize, "param") && isRootPackParamAt(arg, 1usize) { textAt(arg, 2usize) } else { String::new() };
         if size(pCand.bytes) > 0 && stringListHas(packs, &pCand) {
             pName = pCand;
             if lo >= 0 && lo <= hi {
-                for k in i2u(lo)..i2u(hi) {
+                for k in lo.toUSize()..hi.toUSize() {
                     param = clone(pName).concatStr("#").concat(String::fromUSize(k));
-                    args.push(word(String::fromStr("type"))); args.push(word(String::fromStr("param"))); args.push(name(param)); args.push(word(String::fromStr("packidx"))); args.push(intToken(u2i(k))); count = count + 1;
+                    args.push(word(String::fromStr("type"))); args.push(word(String::fromStr("param"))); args.push(name(param)); args.push(word(String::fromStr("packidx"))); args.push(usizeToken(k)); count = count +% 1usize;
                 };
             };
-        } else { args = appendTokens(args, arg); count = count + 1; };
+        } else { args = appendTokens(args, arg); count = count +% 1usize; };
     };
-    header = [word(String::fromStr("instance")), name(clone(spread)), name(clone(instance.function)), intToken(count)];
+    header = [word(String::fromStr("instance")), name(clone(spread)), name(clone(instance.function)), usizeToken(count)];
     return FullRecord { name: clone(spread), defId: 0 - 1, tokens: appendTokens(header, &args) };
 };
-fn bindPackIndexes(indexes: &HashMap<I64, HashMap<String, String>>, types: &List<List<Token>>, fixed: I64, packs: &List<String>, count: I64) -> HashMap<I64, List<CopyBinding>> [{ affirm fixed >= 0; }] [{ }] ~ {
+fn bindPackIndexes(indexes: &HashMap<I64, HashMap<String, String>>, types: &List<List<Token>>, fixed: USize, packs: &List<String>, count: USize) -> HashMap<I64, List<CopyBinding>> ~ {
     out = HashMap::new();
     p0 = if size(packs) > 0 { clone(get(packs, 0)) } else { String::new() };
     for e in indexes.entries() {
@@ -585,21 +590,21 @@ fn bindPackIndexes(indexes: &HashMap<I64, HashMap<String, String>>, types: &List
         keys = []; for p in &entries { keys.push(clone(p.key)); };
         binds = [];
         for i in keyOrder(&keys, false) {
-            if i >= 0 && i < u2i(size(entries)) {
-                p = get(&entries, i2u(i));
+            if i < size(entries) {
+                p = get(&entries, i);
                 k = decimalFits(&p.value);
-                if k.out is Option::Some && (k.out as Option::Some).value >= 0 && (k.out as Option::Some).value < count {
-                    kv = (k.out as Option::Some).value;
-                    if fixed + kv < u2i(size(types)) {
-                        binds.push(CopyBinding { name: clone(p.key), tokens: clone(get(types, i2u(fixed + kv))) });
+                if k.out is Option::Some && (k.out as Option::Some).value >= 0 && (k.out as Option::Some).value.toUSize() < count {
+                    kv = (k.out as Option::Some).value.toUSize();
+                    if fixed +% kv < size(types) {
+                        binds.push(CopyBinding { name: clone(p.key), tokens: clone(get(types, fixed +% kv)) });
                     };
-                    if size(p0.bytes) > 0 && size(p0.bytes) <= size(p.key.bytes) && p.key.startsWith(p0.asStr()) && size(packs) > 1 {
+                    if size(p0.bytes) > 0 && size(p0.bytes) <= size(p.key.bytes) && p.key.startsWith(p0.asStr()) && size(packs) > 1usize {
                         suf = p.key.slice(size(p0.bytes), size(p.key.bytes));
-                        for j in 1..size(packs) {
-                            tIdx = fixed + u2i(j) * count + kv;
-                            if tIdx >= 0 && tIdx < u2i(size(types)) {
+                        for j in 1usize..size(packs) {
+                            tIdx = fixed +% (j *% count) +% kv;
+                            if tIdx < size(types) {
                                 rpKey = clone(get(packs, j)).concat(&suf);
-                                binds.push(CopyBinding { name: rpKey, tokens: clone(get(types, i2u(tIdx))) });
+                                binds.push(CopyBinding { name: rpKey, tokens: clone(get(types, tIdx)) });
                             };
                         };
                     };
@@ -614,45 +619,47 @@ fn trailingRegionGenericSet(program: &FullProgram) -> HashSet<String> ~ {
     out = HashSet::new();
     for g in &program.generics {
         ts = &g.tokens;
-        n = numberAt(ts, 2);
-        if n > 0 && 3 + 2 * n <= u2i(size(ts)) {
-            lastP = textAt(ts, 3 + 2 * (n - 1));
-            if wordIs(ts, 4 + 2 * (n - 1), "region") || isRegionParamName(&lastP) {
+        n = numberAt(ts, 2usize).unwrapOr(0usize);
+        if n > 0usize && size(ts) >= 3usize && n <= (size(ts) - 3usize) / 2usize {
+            lastP = textAt(ts, 3usize +% 2usize *% (n - 1usize));
+            if wordIs(ts, 4usize +% 2usize *% (n - 1usize), "region") || isRegionParamName(&lastP) {
                 out.insert(clone(g.name));
             };
         };
     };
     return out;
 };
-fn trailingRegionGenericArity(program: &FullProgram) -> HashMap<String, I64> ~ {
-    out = HashMap::new();
+fn trailingRegionGenericArity(program: &FullProgram) -> HashMap<String, USize> ~ {
+    let out: HashMap<String, USize> = HashMap::new();
     for g in &program.generics {
         ts = &g.tokens;
-        n = numberAt(ts, 2);
-        if n > 0 && 3 + 2 * n <= u2i(size(ts)) {
-            lastP = textAt(ts, 3 + 2 * (n - 1));
-            if wordIs(ts, 4 + 2 * (n - 1), "region") || isRegionParamName(&lastP) {
+        n = numberAt(ts, 2usize).unwrapOr(0usize);
+        if n > 0usize && size(ts) >= 3usize && n <= (size(ts) - 3usize) / 2usize {
+            lastP = textAt(ts, 3usize +% 2usize *% (n - 1usize));
+            if wordIs(ts, 4usize +% 2usize *% (n - 1usize), "region") || isRegionParamName(&lastP) {
                 out.insert(clone(g.name), n);
             };
         };
     };
     return out;
 };
-fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<String, I64>) -> List<Token> ~ {
+fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<String, USize>) -> List<Token> ~ {
     out = [];
-    i = 0;
-    n = u2i(size(ts));
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if wordIs(ts, i, "named") && i + 2 < n {
-            nm = textAt(ts, i + 1);
-            argc = numberAt(ts, i + 2);
-            ga = HashMap::lookup(regArity, &nm, 0);
-            if argc >= 0 && ga = argc + 1 {
-                p = i + 3;
+    i = 0usize;
+    n = size(ts);
+    while i < n [{ affirm i <= n; }] shrinks n - i {
+        if wordIs(ts, i, "named") && n - i > 2usize {
+            nm = textAt(ts, i + 1usize);
+            argcOpt = numberAt(ts, i + 2usize);
+            ga = HashMap::lookup(regArity, &nm, 0usize);
+            if (argcOpt is Option::Some) && ga = (argcOpt as Option::Some).value +% 1usize {
+                argc = (argcOpt as Option::Some).value;
+                p = i + 3usize;
                 kept = [];
-                for k in 0..i2u(argc) {
-                    ae = argEnd(ts, p);
-                    if ae > p && ae <= n {
+                for k in 0usize..argc {
+                    aeOpt = argEnd(ts, p);
+                    if (aeOpt is Option::Some) && (aeOpt as Option::Some).value > p && (aeOpt as Option::Some).value <= n {
+                        ae = (aeOpt as Option::Some).value;
                         sl = sliceTokens(ts, p, ae);
                         sub = bindRegionInCopyTy(&sl, rname, regArity);
                         kept = appendTokens(kept, &sub);
@@ -660,72 +667,73 @@ fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<Strin
                     };
                 };
                 out.push(word(String::fromStr("named")));
-                out.push(clone(get(ts, i2u(i + 1))));
-                out.push(intToken(ga));
+                out.push(clone(get(ts, i + 1usize)));
+                out.push(usizeToken(ga));
                 out = appendTokens(out, &kept);
                 out.push(word(String::fromStr("region")));
                 out.push(word(String::fromStr("rparam")));
                 out.push(name(clone(rname)));
-                if p > i && p <= n { i = p; } else { i = i + 1; };
+                if p > i && p <= n { i = p; } else { i = i + 1usize; };
             } else {
-                out.push(clone(get(ts, i2u(i))));
-                i = i + 1;
+                out.push(clone(get(ts, i)));
+                i = i + 1usize;
             };
-        } else if !get(ts, i2u(i)).quoted && get(ts, i2u(i)).text.eqStr("rsys") {
+        } else if !get(ts, i).quoted && get(ts, i).text.eqStr("rsys") {
             out.push(word(String::fromStr("rparam")));
             out.push(name(clone(rname)));
-            i = i + 1;
+            i = i + 1usize;
         } else {
-            out.push(clone(get(ts, i2u(i))));
-            i = i + 1;
+            out.push(clone(get(ts, i)));
+            i = i + 1usize;
         };
     };
     return out;
 };
 fn singleRegionParamOfFn(fun: &FullFunction) -> String ~ {
     h = &fun.header;
-    i = 0;
-    n = u2i(size(h));
-    while i < n && n - i > 1 [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+    i = 0usize;
+    n = size(h);
+    while i < n && n - i > 1usize [{ affirm i <= n; }] shrinks n - i {
         if wordIs(h, i, "sizeparams") {
-            cnt = numberAt(h, i + 1);
-            if cnt = 1 && n - i > 2 {
-                sn = textAt(h, i + 2);
-                if isRegionParamName(&sn) && size(&sn.bytes) > 1 {
-                    return sn.slice(1, size(&sn.bytes));
+            cnt = numberAt(h, i + 1usize).unwrapOr(0usize);
+            if cnt = 1usize && n - i > 2usize {
+                sn = textAt(h, i + 2usize);
+                if isRegionParamName(&sn) && size(&sn.bytes) > 1usize {
+                    return sn.slice(1usize, size(&sn.bytes));
                 };
             };
             return String::new();
         };
-        i = i + 1;
+        i = i + 1usize;
     };
     return String::new();
 };
 fn addRegionSizeParamToHeader(header: &List<Token>, rparam: &String) -> List<Token> ~ {
     out = [];
-    i = 0;
-    n = u2i(size(header));
+    i = 0usize;
+    n = size(header);
     done = false;
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if !done && wordIs(header, i, "sizeparams") && i + 1 < n {
-            cnt = numberAt(header, i + 1);
-            if cnt >= 0 {
-                out.push(clone(get(header, i2u(i))));
-                out.push(intToken(cnt + 1));
-                for k in 0..i2u(cnt) {
-                    if i + 2 + u2i(k) < n { out.push(clone(get(header, i2u(i + 2) + k))); };
+    while i < n [{ affirm i <= n; }] shrinks n - i {
+        if !done && wordIs(header, i, "sizeparams") && n - i > 1usize {
+            cntOpt = numberAt(header, i + 1usize);
+            if cntOpt is Option::Some {
+                cnt = (cntOpt as Option::Some).value;
+                out.push(clone(get(header, i)));
+                out.push(usizeToken(cnt +% 1usize));
+                for k in 0usize..cnt {
+                    if i +% 2usize +% k < n { out.push(clone(get(header, i +% 2usize +% k))); };
                 };
                 out.push(name(clone(rparam)));
                 done = true;
-                step = 2 + cnt;
-                if step > 0 && i + step <= n { i = i + step; } else { i = i + 1; };
+                step = 2usize +% cnt;
+                if step > 0usize && step <= n - i { i = i + step; } else { i = i + 1usize; };
             } else {
-                out.push(clone(get(header, i2u(i))));
-                i = i + 1;
+                out.push(clone(get(header, i)));
+                i = i + 1usize;
             };
         } else {
-            out.push(clone(get(header, i2u(i))));
-            i = i + 1;
+            out.push(clone(get(header, i)));
+            i = i + 1usize;
         };
     };
     return out;
@@ -737,11 +745,11 @@ fn copyTypeHasFnOrClosure(ts: &List<Token>) -> Bool ~ {
     return false;
 };
 fn headerHasZeroSizeParams(header: &List<Token>) -> Bool ~ {
-    i = 0;
-    n = u2i(size(header));
-    while i < n && n - i > 1 [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if wordIs(header, i, "sizeparams") { return numberAt(header, i + 1) = 0; };
-        i = i + 1;
+    i = 0usize;
+    n = size(header);
+    while i < n && n - i > 1usize [{ affirm i <= n; }] shrinks n - i {
+        if wordIs(header, i, "sizeparams") { return numberAt(header, i + 1usize).unwrapOr(1usize) = 0usize; };
+        i = i + 1usize;
     };
     return false;
 };
@@ -778,7 +786,8 @@ fn packCopyBody(program: &FullProgram, bounded: &FullRecord, fun: FullFunction, 
     m = size(packs);
     if m = 0 || size(key.types) < size(fixed) { return plainCopyBody(program, fun, fixed, key, arena); };
     pack = get(packs, 0);
-    count = u2i((size(key.types) - size(fixed)) / m);
+    countU = (size(key.types) - size(fixed)) / m;
+    count = if countU <= 9223372036854775807usize { countU.toI64() } else { 9223372036854775807 };
     expanded = expandPack(&program.defs, bounded, pack, count, fun, arena);
     body = plainCopyBody(program, expanded.fun, fixed, key, expanded.arena);
     if !expanded.error.eqStr("") { return CopyBody { error: expanded.error, ..body }; };
@@ -786,8 +795,8 @@ fn packCopyBody(program: &FullProgram, bounded: &FullRecord, fun: FullFunction, 
     names = []; for e in &entries { names.push(clone(e.key)); };
     spreads = [];
     for i in keyOrder(&names, false) {
-        if i >= 0 && i < u2i(size(entries)) {
-            spread = get(&entries, i2u(i));
+        if i < size(entries) {
+            spread = get(&entries, i);
             callee = &spread.value.callee;
             original = instanceAt(program, callee);
             if original is Option::None { return CopyBody { error: String::fromStr("internal compiler error: a call forwards a pack to ").concat(callee).concatStr(", which names no copy"), ..body }; };
@@ -796,20 +805,18 @@ fn packCopyBody(program: &FullProgram, bounded: &FullRecord, fun: FullFunction, 
         };
     };
     bindings = body.types;
-    if count >= 0 {
-        for j in 0..m {
-            pName = get(packs, j);
-            for k in 0..i2u(count) {
-                idx = size(fixed) +% (j *% i2u(count)) +% k;
-                if idx < size(key.types) {
-                    n = clone(pName).concatStr("#").concat(String::fromUSize(k));
-                    bindings.push(CopyBinding { name: n, tokens: clone(get(&key.types, idx)) });
-                };
+    for j in 0..m {
+        pName = get(packs, j);
+        for k in 0usize..countU {
+            idx = size(fixed) +% (j *% countU) +% k;
+            if idx < size(key.types) {
+                n = clone(pName).concatStr("#").concat(String::fromUSize(k));
+                bindings.push(CopyBinding { name: n, tokens: clone(get(&key.types, idx)) });
             };
         };
     };
     tupleFun = expandPackTuples(&bindings, body.fun, &expanded.spreads, count);
-    return CopyBody { fun: tupleFun, types: bindings, spreads: spreads, blocks: bindPackIndexes(&expanded.blocks, &key.types, u2i(size(fixed)), packs, count), locals: bindPackIndexes(&expanded.locals, &key.types, u2i(size(fixed)), packs, count), ..body };
+    return CopyBody { fun: tupleFun, types: bindings, spreads: spreads, blocks: bindPackIndexes(&expanded.blocks, &key.types, size(fixed), packs, countU), locals: bindPackIndexes(&expanded.locals, &key.types, size(fixed), packs, countU), ..body };
 };
 fn withPackInstances(program: &FullProgram, spreads: List<FullRecord>, extraDefs: List<DefEntry>) -> FullProgram ~ {
     names = HashSet::new(); for r in &spreads { names.insert(clone(r.name)); };
@@ -832,24 +839,24 @@ fn copyGrowthError(key: &CopyKey, chain: &List<CopyAncestor>, bigness: I64) -> S
 fn liftedSuffix(generic: &String, lifted: &String) -> String ~ {
     end = size(lifted.bytes); prefix = size(generic.bytes);
     if prefix <= end && lifted.startsWith(generic.asStr()) { return lifted.slice(prefix, end); };
-    genericAt = 0; liftedAt = 0;
-    while genericAt < u2i(prefix) && liftedAt < u2i(end) [{ affirm liftedAt >= 0; }] ~ {
+    genericAt = 0usize; liftedAt = 0usize;
+    while genericAt < prefix && liftedAt < end [{ }] ~ {
         genericAt = utf8Point(generic, genericAt).next;
         liftedAt = utf8Point(lifted, liftedAt).next;
     };
-    if liftedAt < 0 || i2u(liftedAt) > end { return String::new(); };
-    return lifted.slice(i2u(liftedAt), end);
+    if liftedAt > end { return String::new(); };
+    return lifted.slice(liftedAt, end);
 };
 fn failedCopyStep(program: &FullProgram, error: String) -> CopyStep ~ {
     return CopyStep { facts: [], made: CopyMade { generic: String::new(), implCopyName: String::new(), fun: clone(program.entry), lifted: [], liftedOrigNames: [] }, needs: [], dispatch: [], arena: [], error: error };
 };
-fn copyOne(program: &FullProgram, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, I64>, need: &CopyNeed, arena: List<AstNode>) -> CopyStep ~ {
+fn copyOne(program: &FullProgram, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, USize>, need: &CopyNeed, arena: List<AstNode>) -> CopyStep ~ {
     key = clone(need.key); f = &key.function; copy = nameOf(named, &key);
-    gi = HashMap::lookup(&sources.functions, f, -1); bi = HashMap::lookup(&sources.bounded, f, -1);
-    if gi < 0 || gi >= u2i(size(program.functions)) || bi < 0 || bi >= u2i(size(program.bounded)) {
+    giOpt = HashMap::get(&sources.functions, f); biOpt = HashMap::get(&sources.bounded, f);
+    if (giOpt is Option::None) || (giOpt as Option::Some).value >= size(program.functions) || (biOpt is Option::None) || (biOpt as Option::Some).value >= size(program.bounded) {
         return failedCopyStep(program, "internal compiler error: the copy ".concatString(&copy).concatStr(" is of ").concat(f).concatStr(", which is not a function with bounds of the program"));
     };
-    generic = get(&program.functions, i2u(gi)); bounded = get(&program.bounded, i2u(bi));
+    generic = get(&program.functions, (giOpt as Option::Some).value); bounded = get(&program.bounded, (biOpt as Option::Some).value);
     bigness = 0; for t in &key.types { bigness = bigness + typeBigness(t); };
     error = copyGrowthError(&key, &need.chain, bigness);
     if !error.eqStr("") { return failedCopyStep(program, error); };
@@ -861,19 +868,19 @@ fn copyOne(program: &FullProgram, sources: &CopySources, named: &HashMap<String,
     if size(rawPacks) > 0 {
         paramPack = clone(get(&rawPacks, 0));
         for l in &generic.locals {
-            ltAt = if wordIs(&l.tokens, 3, "some") { 5 } else { 4 };
+            ltAt = if wordIs(&l.tokens, 3usize, "some") { 5usize } else { 4usize };
             if wordIs(&l.tokens, ltAt, "param") {
-                p1 = textAt(&l.tokens, ltAt + 1);
+                p1 = textAt(&l.tokens, ltAt +% 1usize);
                 if stringListHas(&rawPacks, &p1) { paramPack = p1; };
-            } else if wordIs(&l.tokens, ltAt, "ref") && wordIs(&l.tokens, ltAt + 1, "param") {
-                p2 = textAt(&l.tokens, ltAt + 2);
+            } else if wordIs(&l.tokens, ltAt, "ref") && wordIs(&l.tokens, ltAt +% 1usize, "param") {
+                p2 = textAt(&l.tokens, ltAt +% 2usize);
                 if stringListHas(&rawPacks, &p2) { paramPack = p2; };
             };
         };
         packs.push(clone(paramPack));
         for p in &rawPacks { if p != paramPack { packs.push(clone(p)); }; };
     };
-    sizes = copyNamesAt(&bounded.tokens, 2);
+    sizes = copyNamesAt(&bounded.tokens, 2usize);
     nt = size(key.types); ns = size(key.sizes);
     if (size(packs) = 0 && nt != size(params)) || (size(packs) != 0 && (nt < size(fixed) || (nt - size(fixed)) % size(packs) != 0)) || ns != size(sizes) {
         return failedCopyStep(program, "internal compiler error: ".concatString(&copy).concatStr(" gives ").concat(f).concatStr(" ").concat(String::fromUSize(nt)).concatStr(" types and ").concat(String::fromUSize(ns)).concatStr(" sizes, and it has ").concat(String::fromUSize(size(params))).concatStr(" and ").concat(String::fromUSize(size(sizes))));
@@ -896,29 +903,29 @@ fn copyOne(program: &FullProgram, sources: &CopySources, named: &HashMap<String,
         return transformCopyFamily(program, program, sources, &cx, &key, &lifted, body.fun, body.arena);
     };
     packExtra = if size(key.types) >= size(fixed) { size(key.types) - size(fixed) } else { 0usize };
-    extraDefs = withPackBoundCallDefs(&program.defs, get(&packs, 0), u2i(packExtra));
+    packExtraI = if packExtra <= 9223372036854775807usize { packExtra.toI64() } else { 9223372036854775807 };
+    extraDefs = withPackBoundCallDefs(&program.defs, get(&packs, 0), packExtraI);
     expanded = withPackInstances(program, body.spreads, extraDefs);
     cx = CopyCx { named: clone(*named), instances: instanceIndexMap(&expanded), boundCalls: defBoundCallMap(&expanded.defs), checkForImpl: clone(sources.checkForImpl), fnDefs: clone(sources.fnDefs), types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
     return transformCopyFamily(program, &expanded, sources, &cx, &key, &lifted, body.fun, body.arena);
 };
-struct LiftedCopies { pub funs: List<FullFunction>, pub originals: List<I64>, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub error: String };
+struct LiftedCopies { pub funs: List<FullFunction>, pub originals: List<USize>, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub error: String };
 fn transformLiftedCopies(program: &FullProgram, expanded: &FullProgram, sources: &CopySources, cx: &CopyCx, generic: &String, lifted: &List<String>, arena: List<AstNode>, needs: List<CopyNeed>) -> LiftedCopies [{ }] [{
     affirm size(return.funs) = size(return.originals);
-    affirm forall j in 0..size(return.originals): get(return.originals, j) >= 0;
-    affirm forall j in 0..size(return.originals): get(return.originals, j) < u2i(size(program.functions));
+    affirm forall j in 0..size(return.originals): get(return.originals, j) < size(program.functions);
 }] ~ {
-    funs = []; originals = []; dispatch = [];
+    funs = []; let originals: List<USize> = []; dispatch = [];
     for n in lifted [{
         affirm size(funs) = size(originals);
-        affirm forall j in 0..size(originals): get(originals, j) >= 0;
-        affirm forall j in 0..size(originals): get(originals, j) < u2i(size(program.functions));
+        affirm forall j in 0..size(originals): get(originals, j) < size(program.functions);
     }] {
-        i = HashMap::lookup(&sources.functions, n, -1);
-        if i < 0 || i >= u2i(size(program.functions)) {
+        iOpt = HashMap::get(&sources.functions, n);
+        if (iOpt is Option::None) || (iOpt as Option::Some).value >= size(program.functions) {
             error = "internal compiler error: ".concatString(generic).concatStr(" lifts ").concat(n).concatStr(", which the program does not have");
             return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, error: error };
         };
-        result = transformFunction(expanded, cx, clone(get(&program.functions, i2u(i))), arena);
+        i = (iOpt as Option::Some).value;
+        result = transformFunction(expanded, cx, clone(get(&program.functions, i)), arena);
         arena = result.arena;
         if !result.error.eqStr("") { return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, error: result.error }; };
         originals.push(i); funs.push(result.fun);
@@ -936,13 +943,10 @@ fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &
     if !error.eqStr("") { return failedCopyStep(program, error); };
     for i in 0..size(liftedDone.funs) {
         if i < size(&liftedDone.originals) {
-            origIdx = get(&liftedDone.originals, i);
-            if origIdx >= 0 {
-                origU = i2u(origIdx);
-                if origU < size(&program.functions) {
-                    error = frameRefusal(program, &key.function, &cx.copy, get(&program.functions, origU), get(&liftedDone.funs, i));
-                    if !error.eqStr("") { return failedCopyStep(program, error); };
-                };
+            origU = get(&liftedDone.originals, i);
+            if origU < size(&program.functions) {
+                error = frameRefusal(program, &key.function, &cx.copy, get(&program.functions, origU), get(&liftedDone.funs, i));
+                if !error.eqStr("") { return failedCopyStep(program, error); };
             };
         };
     };
@@ -964,7 +968,7 @@ fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &
     };
     implCopyName = String::new();
     origDefId = if key.defId >= 0 { key.defId } else { HashMap::lookup(&sources.fnDefs, &key.function, 0 - 1) };
-    if origDefId >= 0 && origDefId < u2i(size(&program.defs)) {
+    if origDefId >= 0 && origDefId.toUSize() < size(&program.defs) {
         kd = defAt(&program.defs, origDefId);
         if kd.kind = DefKind::TraitCheck && kd.targetDef >= 0 {
             origImplName = defCanonicalName(&program.defs, kd.targetDef);
@@ -979,45 +983,46 @@ fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &
 struct CopiedFacts { pub rows: List<FullRecord>, pub needs: List<CopyNeed>, pub error: String };
 fn stripProjTraitName(ts: &List<Token>) -> List<Token> ~ {
     hasP = false;
-    for j in 0..size(ts) { ju = u2i(j); if !quotedAt(ts, ju) && wordIs(ts, ju, "proj") { hasP = true; }; };
+    for j in 0..size(ts) { if !quotedAt(ts, j) && wordIs(ts, j, "proj") { hasP = true; }; };
     if !hasP { return clone(ts); };
     out = [];
-    i = 0;
-    while i < u2i(size(ts)) [{ affirm i >= 0; affirm i <= u2i(size(ts)); }] ~ {
+    i = 0usize;
+    while i < size(ts) [{ affirm i <= size(ts); }] ~ {
         if !quotedAt(ts, i) && wordIs(ts, i, "proj") {
-            se = typeEnd(ts, i + 1);
-            if se > i + 1 && se < u2i(size(ts)) {
+            seOpt = typeEnd(ts, i +% 1usize);
+            if (seOpt is Option::Some) && (seOpt as Option::Some).value > i +% 1usize && (seOpt as Option::Some).value < size(ts) {
+                se = (seOpt as Option::Some).value;
                 out.push(word(String::fromStr("proj")));
-                inner = sliceTokens(ts, i + 1, se);
+                inner = sliceTokens(ts, i +% 1usize, se);
                 subInner = stripProjTraitName(&inner);
                 out = appendTokens(out, &subInner);
                 out.push(name(String::new()));
-                i = se + 1;
+                i = se + 1usize;
             } else {
-                out.push(clone(get(ts, i2u(i))));
-                i = i + 1;
+                out.push(clone(get(ts, i)));
+                i = i + 1usize;
             };
         } else {
-            out.push(clone(get(ts, i2u(i))));
-            i = i + 1;
+            out.push(clone(get(ts, i)));
+            i = i + 1usize;
         };
     };
     return out;
 };
 fn stripRegionsInCopyTy(ts: &List<Token>) -> List<Token> ~ {
     out = [];
-    i = 0;
-    n = u2i(size(ts));
-    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if i + 2 < n && wordIs(ts, i, "rlocal") {
+    i = 0usize;
+    n = size(ts);
+    while i < n [{ affirm i <= n; }] shrinks n - i {
+        if n - i > 2usize && wordIs(ts, i, "rlocal") {
             out.push(word(String::fromStr("rsys")));
-            i = i + 3;
-        } else if i + 1 < n && (wordIs(ts, i, "rparam") || wordIs(ts, i, "rvar") || wordIs(ts, i, "rkind")) {
+            i = i + 3usize;
+        } else if n - i > 1usize && (wordIs(ts, i, "rparam") || wordIs(ts, i, "rvar") || wordIs(ts, i, "rkind")) {
             out.push(word(String::fromStr("rsys")));
-            i = i + 2;
+            i = i + 2usize;
         } else {
-            out.push(clone(get(ts, i2u(i))));
-            i = i + 1;
+            out.push(clone(get(ts, i)));
+            i = i + 1usize;
         };
     };
     return out;
@@ -1027,12 +1032,12 @@ fn factTypeOccurs(fun: &FullFunction, ty: &List<Token>) -> Bool ~ {
     tyS = stripRegionsInCopyTy(&tyNorm);
     candidates = [monoReturn(fun)];
     for local in &fun.locals {
-        at = 4; if wordIs(&local.tokens, 3, "some") { at = 5; };
-        candidates.push(sliceTokens(&local.tokens, at, u2i(size(local.tokens))));
+        at = 4usize; if wordIs(&local.tokens, 3usize, "some") { at = 5usize; };
+        candidates.push(sliceTokens(&local.tokens, at, size(local.tokens)));
     };
     for tokens in &candidates {
-        for at in typePositions(tokens, 0) {
-            cand = sliceTokens(tokens, at, typeEnd(tokens, at));
+        for at in typePositions(tokens, 0usize) {
+            cand = sliceTokens(tokens, at, typeEnd(tokens, at).unwrapOr(at));
             if sameCopyType(ty, &cand) { return true; };
             candNorm = stripProjTraitName(&cand);
             if sameCopyType(&tyNorm, &candNorm) { return true; };
@@ -1050,22 +1055,22 @@ fn copyBodyFacts(program: &FullProgram, sources: &CopySources, cx: &CopyCx, key:
     rows = [];
     for fact in &program.boundedFacts {
         if fact.name = key.function {
-            ts = &fact.tokens; end = typeEnd(ts, 2); shape = sliceTokens(ts, 2, end);
+            ts = &fact.tokens; end = typeEnd(ts, 2usize).unwrapOr(2usize); shape = sliceTokens(ts, 2usize, end);
             if !copyMentionsPack(&shape) {
                 held = false;
                 for n in appendCopyNames([clone(key.function)], lifted) {
-                    i = HashMap::lookup(&sources.functions, &n, 0 - 1);
-                    if i >= 0 && i < u2i(size(program.functions)) && factTypeOccurs(get(program.functions, i2u(i)), &shape) { held = true; };
+                    iOpt = HashMap::get(&sources.functions, &n);
+                    if (iOpt is Option::Some) && (iOpt as Option::Some).value < size(program.functions) && factTypeOccurs(get(program.functions, (iOpt as Option::Some).value), &shape) { held = true; };
                 };
                 if !held { return CopiedFacts { rows: [], needs: [], error: String::fromStr("internal compiler error: the checked facts of ").concat(&key.function).concatStr(" name a type its body does not have") }; };
                 ty0 = substituteType(&shape, &cx.sizes, &cx.types);
                 ty1 = normalizeProjType(&ty0, &program.assocTypes, 64);
                 ty = stripRegionsInCopyTy(&ty1);
-                if wordIs(&ty, 0, "named") && copyGround(&ty) {
-                    owner = instanceNameAt(&ty, 0);
-                    owned = appendTokens([word(String::fromStr("owned")), name(clone(owner))], sliceTokens(ts, end, u2i(size(*ts))));
-                    for role in 0..3 {
-                        at = 4 + 2 * u2i(role); callee = textAt(&owned, at);
+                if wordIs(&ty, 0usize, "named") && copyGround(&ty) {
+                    owner = instanceNameAt(&ty, 0usize);
+                    owned = appendTokens([word(String::fromStr("owned")), name(clone(owner))], sliceTokens(ts, end, size(*ts)));
+                    for role in 0usize..3usize {
+                        at = 4usize +% 2usize *% role; callee = textAt(&owned, at);
                         if !callee.eqStr("") {
                             record = instanceAt(program, &callee);
                             if record is Option::Some {
@@ -1075,7 +1080,7 @@ fn copyBodyFacts(program: &FullProgram, sources: &CopySources, cx: &CopyCx, key:
                                 target = concreteKey(&sources.fnDefs, &instance);
                                 if target is Option::None { return CopiedFacts { rows: [], needs: [], error: String::fromStr("internal compiler error: a copy of ").concat(&key.function).concatStr(" makes ").concat(&callee).concatStr(" for types that are not all known") }; };
                                 tv = (target as Option::Some).value;
-                                if at < u2i(size(owned)) { owned.set(i2u(at), name(nameOf(&cx.named, &tv))); };
+                                if at < size(owned) { owned.set(at, name(nameOf(&cx.named, &tv))); };
                                 needs.push(CopyNeed { key: tv, chain: clone(cx.chain) });
                             } else {
                                 if !HashMap::contains(&sources.functions, &callee) { return CopiedFacts { rows: [], needs: [], error: String::fromStr("internal compiler error: the checked facts of ").concat(&key.function).concatStr(" name ").concat(&callee).concatStr(", which the program does not have") }; };
@@ -1093,8 +1098,8 @@ fn recordableOwners(program: &FullProgram, sources: &CopySources) -> List<Record
     out = [];
     for row in &program.ownership {
         needs = [];
-        for role in 0..3 {
-            callee = textAt(&row.tokens, 4 + 2 * u2i(role));
+        for role in 0usize..3usize {
+            callee = textAt(&row.tokens, 4usize +% 2usize *% role);
             if !callee.eqStr("") && !HashMap::contains(&sources.functions, &callee) {
                 record = instanceAt(program, &callee);
                 if record is Option::Some {
@@ -1139,18 +1144,18 @@ fn splitFrames(program: &FullProgram) -> FrameSplit ~ {
         rv = (r as Option::Some).value;
         g = &rv.function;
         // Bound dispatch markers (including pack specializations) are not ordinary generic frames.
-        if rowIndex(&program.bounded, g) >= 0 || rv.isBuiltin || boundCallOf(&program.defs, &boundCalls, &row.name) is Option::Some {
+        if (rowIndex(&program.bounded, g) is Option::Some) || rv.isBuiltin || boundCallOf(&program.defs, &boundCalls, &row.name) is Option::Some {
             instances.push(clone(row));
         } else {
-            n = fnIndex(&program.functions, g); k = concreteKey(&fnDefs, &rv);
-            if n < 0 || n >= u2i(size(program.functions)) || k is Option::None { return badFrame(g); };
+            nOpt = fnIndex(&program.functions, g); k = concreteKey(&fnDefs, &rv);
+            if (nOpt is Option::None) || (nOpt as Option::Some).value >= size(program.functions) || k is Option::None { return badFrame(g); };
             kv = (k as Option::Some).value;
             valid = true; for t in &kv.types { if !copyGround(t) { valid = false; }; };
             if !valid { return badFrame(g); };
-            f = get(program.functions, i2u(n));
+            f = get(program.functions, (nOpt as Option::Some).value);
             spAll = monoSection(&f.header, "sizeparams");
             realSp = 0usize;
-            for sp in &spAll { if !isRegionParamName(sp) && !isLifetimeParamName(sp) { realSp = realSp +% 1; }; };
+            for sp in &spAll { if !isRegionParamName(sp) && !isLifetimeParamName(sp) { realSp = realSp +% 1usize; }; };
             if size(kv.types) != size(monoSection(&f.header, "typeparams")) || size(kv.sizes) != realSp { return badFrame(g); };
             frames.push(MonoKey { name: clone(*g), types: kv.types, sizes: kv.sizes });
         };
@@ -1164,15 +1169,15 @@ fn containsFrame(frames: &List<MonoKey>, key: &MonoKey) -> Bool ~ {
     for f in frames { if monoKeyCompare(f, key) = 0 { return true; }; };
     return false;
 };
-fn emptyFactIndex() -> HashMap<String, I64> ~ { return HashMap::new(); };
-fn genericCallNeeds(program: &FullProgram, genericIdx: &HashMap<String, I64>, f: &FullFunction) -> List<MonoKey> ~ {
+fn emptyFactIndex() -> HashMap<String, USize> ~ { return HashMap::new(); };
+fn genericCallNeeds(program: &FullProgram, genericIdx: &HashMap<String, USize>, f: &FullFunction) -> List<MonoKey> ~ {
     out = [];
     for b in &f.blocks {
         for row in &b.lines {
-            if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") {
-                gidx = HashMap::lookup(genericIdx, textAt(row, 3), 0 - 1);
-                if gidx >= 0 && gidx < u2i(size(program.functions)) {
-                    one = [clone(get(&program.functions, i2u(gidx)))];
+            if wordIs(row, 0usize, "call") && wordIs(row, 1usize, "const") && wordIs(row, 2usize, "fn") {
+                gidxOpt = HashMap::get(genericIdx, textAt(row, 3usize));
+                if (gidxOpt is Option::Some) && (gidxOpt as Option::Some).value < size(program.functions) {
+                    one = [clone(get(&program.functions, (gidxOpt as Option::Some).value))];
                     for k in monoRedirectCall(&program.defs, f, &one, row).needs { out.push(clone(k)); };
                 };
             };
@@ -1183,24 +1188,24 @@ fn genericCallNeeds(program: &FullProgram, genericIdx: &HashMap<String, I64>, f:
 fn reachedFrameOwners(program: &FullProgram, idx: &ReachIndex, supplied: &List<MonoKey>, live: &HashSet<String>, owners: HashSet<String>) -> HashSet<String> ~ {
     if size(*supplied) = 0 { return owners; };
     genericIdx = emptyFactIndex();
-    gi = 0;
+    gi = 0usize;
     for f in &program.functions {
-        if monoGeneric(f) { genericIdx.insert(textAt(&f.header, 1), gi); };
-        gi = gi + 1;
+        if monoGeneric(f) { genericIdx.insert(textAt(&f.header, 1usize), gi); };
+        gi = gi +% 1usize;
     };
     pending = genericCallNeeds(program, &genericIdx, &program.entry);
     for f in &program.functions {
-        if HashSet::contains(live, textAt(&f.header, 1)) && !monoGeneric(f) {
+        if HashSet::contains(live, textAt(&f.header, 1usize)) && !monoGeneric(f) {
             for k in genericCallNeeds(program, &genericIdx, f) { pending.push(clone(k)); };
         };
     };
     seen = []; at = 0usize;
-    while at < size(pending) [{ affirm at >= 0; }] ~ {
-        k = get(&pending, at); at = at + 1;
+    while at < size(pending) [{ }] ~ {
+        k = get(&pending, at); at = at +% 1usize;
         if containsFrame(supplied, k) && !containsFrame(&seen, k) {
-            seen.push(clone(k)); n = HashMap::lookup(&idx.fns, &k.name, 0 - 1);
-            if n >= 0 && n < u2i(size(program.functions)) {
-                frame = monoInstantiate(clone(get(program.functions, i2u(n))), k);
+            seen.push(clone(k)); nOpt = HashMap::get(&idx.fns, &k.name);
+            if (nOpt is Option::Some) && (nOpt as Option::Some).value < size(program.functions) {
+                frame = monoInstantiate(clone(get(program.functions, (nOpt as Option::Some).value)), k);
                 for owner in reachableFunctionTypesWith(idx, &frame) { owners.insert(clone(owner)); };
                 for owner in functionImagesWith(idx, &frame) { owners.insert(clone(owner)); };
                 for owner in constantRootsWith(program, idx, &frame) { owners.insert(clone(owner)); };
@@ -1213,8 +1218,8 @@ fn reachedFrameOwners(program: &FullProgram, idx: &ReachIndex, supplied: &List<M
 fn emptyCopyDone() -> HashSet<String> ~ { return HashSet::new(); };
 fn initCopyBuild(program: &FullProgram, arena: List<AstNode>) -> CopyBuild ~ {
     facts = clone(program.ownership);
-    factIdx = emptyFactIndex(); fi = 0;
-    for r in &facts { if !HashMap::contains(&factIdx, &r.name) { factIdx.insert(clone(r.name), fi); }; fi = fi + 1; };
+    factIdx = emptyFactIndex(); fi = 0usize;
+    for r in &facts { if !HashMap::contains(&factIdx, &r.name) { factIdx.insert(clone(r.name), fi); }; fi = fi +% 1usize; };
     return CopyBuild { done: emptyCopyDone(), facts: facts, factIdx: factIdx, made: [], dispatch: [], arena: arena, error: String::new() };
 };
 fn ownershipRowsAgree(existing: &List<Token>, candidate: &List<Token>) -> Bool ~ {
@@ -1255,26 +1260,27 @@ fn mergeOwnershipRows(existing: &List<Token>, candidate: &List<Token>) -> List<T
     };
     return out;
 };
-fn buildCopiesMore(program: &FullProgram, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, I64>, queue: List<CopyNeed>, done: HashSet<String>, facts: List<FullRecord>, factIdx: HashMap<String, I64>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>) -> CopyBuild ~ {
+fn buildCopiesMore(program: &FullProgram, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, USize>, queue: List<CopyNeed>, done: HashSet<String>, facts: List<FullRecord>, factIdx: HashMap<String, USize>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>) -> CopyBuild ~ {
     i = 0usize;
     while i < size(queue) ~ {
-        need = clone(get(&queue, i)); i = i + 1;
+        need = clone(get(&queue, i)); i = i +% 1usize;
         kid = copyKeyId(&need.key);
         if !HashSet::contains(&done, &kid) {
             result = copyOne(program, sources, named, instMap, &need, arena);
             if !result.error.eqStr("") { return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], error: result.error }; };
             for row in &result.facts {
-                at = HashMap::lookup(&factIdx, &row.name, 0 - 1);
-                if at >= 0 && at < u2i(size(facts)) {
-                    existing = clone(get(&facts, i2u(at)));
+                atOpt = HashMap::get(&factIdx, &row.name);
+                if (atOpt is Option::Some) && (atOpt as Option::Some).value < size(facts) {
+                    at = (atOpt as Option::Some).value;
+                    existing = clone(get(&facts, at));
                     if !ownershipRowsAgree(&existing.tokens, &row.tokens) {
-                        message = "Type error: ".concatString(textAt(&result.made.fun.header, 1)).concatStr(" has a ").concat(&row.name).concatStr(" whose facts under its bounds disagree with its checked facts");
+                        message = "Type error: ".concatString(textAt(&result.made.fun.header, 1usize)).concatStr(" has a ").concat(&row.name).concatStr(" whose facts under its bounds disagree with its checked facts");
                         return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], error: message };
                     };
                     merged = mergeOwnershipRows(&existing.tokens, &row.tokens);
-                    facts.set(i2u(at), FullRecord { name: existing.name, defId: existing.defId, tokens: merged });
+                    facts.set(at, FullRecord { name: existing.name, defId: existing.defId, tokens: merged });
                 } else {
-                    factIdx.insert(clone(row.name), u2i(size(facts)));
+                    factIdx.insert(clone(row.name), size(facts));
                     facts.push(clone(row));
                 };
             };
@@ -1286,8 +1292,8 @@ fn buildCopiesMore(program: &FullProgram, sources: &CopySources, named: &HashMap
     return CopyBuild { done: done, facts: facts, factIdx: factIdx, made: made, dispatch: dispatch, arena: arena, error: String::new() };
 };
 fn hasMayDiverge(fun: &FullFunction, arena: &List<AstNode>) -> Bool ~ {
-    id = integerAt(&fun.spec, 6);
-    if id is Option::None || (id as Option::Some).value < 0 || (id as Option::Some).value >= u2i(size(arena)) { return false; };
+    id = integerAt(&fun.spec, 6usize);
+    if id is Option::None || (id as Option::Some).value < 0 || (id as Option::Some).value.toUSize() >= size(arena) { return false; };
     stmt = statementAt(arena, (id as Option::Some).value);
     if !(stmt is AstStatement::While) { return false; };
     opt = nodeAt(arena, (stmt as AstStatement::While).t);
@@ -1299,8 +1305,8 @@ fn hasMayDiverge(fun: &FullFunction, arena: &List<AstNode>) -> Bool ~ {
     return false;
 };
 fn hasShrinks(fun: &FullFunction, arena: &List<AstNode>) -> Bool ~ {
-    id = integerAt(&fun.spec, 6);
-    if id is Option::None || (id as Option::Some).value < 0 || (id as Option::Some).value >= u2i(size(arena)) { return false; };
+    id = integerAt(&fun.spec, 6usize);
+    if id is Option::None || (id as Option::Some).value < 0 || (id as Option::Some).value.toUSize() >= size(arena) { return false; };
     stmt = statementAt(arena, (id as Option::Some).value);
     if !(stmt is AstStatement::While) { return false; };
     opt = nodeAt(arena, (stmt as AstStatement::While).t);
@@ -1316,45 +1322,49 @@ fn hasShrinks(fun: &FullFunction, arena: &List<AstNode>) -> Bool ~ {
 };
 fn stripCopyBracketBase(name: &String) -> String ~ {
     n = size(name.bytes);
-    if n < 3 || get(name.bytes, n - 1) != toByte(93) { return String::new(); };
-    depth = 0;
+    if n < 3usize || get(name.bytes, n - 1usize) != 93u8 { return String::new(); };
+    depth = 0usize;
     i = n;
-    while i > 0 [{ affirm i >= 0; affirm i <= n; }] shrinks i {
-        i = i - 1;
+    while i > 0usize [{ affirm i <= n; }] shrinks i {
+        i = i - 1usize;
         b = get(name.bytes, i);
-        if b = toByte(93) { depth = depth + 1; }
-        else if b = toByte(91) {
-            depth = depth - 1;
-            if depth = 0 { return name.slice(0, i); };
+        if b = 93u8 { depth = depth +% 1usize; }
+        else if b = 91u8 {
+            if depth > 0usize { depth = depth - 1usize; };
+            if depth = 0usize { return name.slice(0usize, i); };
         };
     };
     return String::new();
 };
 fn isGhostCopyFn(program: &FullProgram, fun: &FullFunction, label: &String) -> Bool ~ {
-    if rowIndex(&program.ghostFns, label) >= 0 { return true; };
+    if rowIndex(&program.ghostFns, label) is Option::Some { return true; };
     baseCopy = stripCopyBracketBase(label);
-    if size(&baseCopy.bytes) > 0 && rowIndex(&program.ghostFns, &baseCopy) >= 0 { return true; };
-    if fun.defId >= 0 && fun.defId < u2i(size(&program.defs)) {
+    if size(&baseCopy.bytes) > 0 && (rowIndex(&program.ghostFns, &baseCopy) is Option::Some) { return true; };
+    if fun.defId >= 0 && fun.defId.toUSize() < size(&program.defs) {
         return defAt(&program.defs, fun.defId).isGhost;
     };
     return false;
 };
+fn arenaIdI64(arena: &List<AstNode>) -> I64 ~ {
+    n = size(arena);
+    return if n <= 9223372036854775807usize { n.toI64() } else { 9223372036854775807 };
+};
 fn markCopyMayDiverge(fun: FullFunction, arena: &mut List<AstNode>) -> FullFunction ~ {
-    term = u2i(size(arena));
+    term = arenaIdI64(arena);
     arena.push(AstNode::Termination { value: AstTermination::MayDiverge });
-    opt = u2i(size(arena));
+    opt = arenaIdI64(arena);
     arena.push(AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: term } });
-    inv = u2i(size(arena));
+    inv = arenaIdI64(arena);
     arena.push(AstNode::Validations { value: AstValidations::End });
-    body = u2i(size(arena));
+    body = arenaIdI64(arena);
     arena.push(AstNode::Statements { value: AstStatements::End });
-    bool = u2i(size(arena));
+    bool = arenaIdI64(arena);
     arena.push(AstNode::Value { value: AstValue::VBool { b: true } });
-    expr = u2i(size(arena));
+    expr = arenaIdI64(arena);
     arena.push(AstNode::Expression { value: AstExpression::Val { v: bool } });
     spec = [];
     for k in 0..size(&fun.spec) {
-        if k = 6 { spec.push(intToken(u2i(size(arena)))); }
+        if k = 6usize { spec.push(intToken(arenaIdI64(arena))); }
         else { p4v2 = clone(get(&fun.spec, k)); spec.push(p4v2); };
     };
     arena.push(AstNode::Statement { value: AstStatement::While { e: expr, vs: inv, t: opt, xs: body } });
@@ -1363,8 +1373,8 @@ fn markCopyMayDiverge(fun: FullFunction, arena: &mut List<AstNode>) -> FullFunct
 fn callsDiverging(fun: &FullFunction, known: &HashSet<String>) -> Bool ~ {
     for block in &fun.blocks {
         for row in &block.lines {
-            if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") && HashSet::contains(known, textAt(row, 3)) { return true; };
-            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") && wordIs(row, 5, "const") && wordIs(row, 6, "fn") && HashSet::contains(known, textAt(row, 7)) { return true; };
+            if wordIs(row, 0usize, "call") && wordIs(row, 1usize, "const") && wordIs(row, 2usize, "fn") && HashSet::contains(known, textAt(row, 3usize)) { return true; };
+            if wordIs(row, 0usize, "assign") && wordIs(row, 2usize, "listop") && wordIs(row, 3usize, "spawnTask") && wordIs(row, 5usize, "const") && wordIs(row, 6usize, "fn") && HashSet::contains(known, textAt(row, 7usize)) { return true; };
         };
     };
     return false;
@@ -1373,10 +1383,9 @@ fn divergingCopies(program: FullProgram) -> FullProgram ~ {
     known = HashSet::new(); copies = [];
     n = size(program.functions);
     for i in 0..n [{
-        affirm forall j in 0..size(copies): get(copies, j) >= 0;
         affirm forall j in 0..size(copies): get(copies, j) < n;
     }] {
-        fun = get(&program.functions, i); label = textAt(&fun.header, 1);
+        fun = get(&program.functions, i); label = textAt(&fun.header, 1usize);
         if hasMayDiverge(fun, &program.arena) { known.insert(label); }
         else { if fun.meta.isCopy { copies.push(i); }; };
     };
@@ -1387,7 +1396,7 @@ fn divergingCopies(program: FullProgram) -> FullProgram ~ {
         changing = false;
         for j in 0..size(copies) [{ affirm size(functions) = n; }] {
             i = get(&copies, j);
-            fun = get(&functions, i); label = textAt(&fun.header, 1);
+            fun = get(&functions, i); label = textAt(&fun.header, 1usize);
             if !HashSet::contains(&known, &label) && callsDiverging(fun, &known) {
                 funCopy = clone(fun);
                 updated = markCopyMayDiverge(funCopy, &mut arena);
@@ -1398,38 +1407,38 @@ fn divergingCopies(program: FullProgram) -> FullProgram ~ {
     };
     return FullProgram { functions: functions, arena: arena, ..program };
 };
-fn collectDirectEdges(fun: &FullFunction, nameToIdx: &HashMap<String, I64>, n: I64) -> List<I64> ~ {
-    out = [];
+fn collectDirectEdges(fun: &FullFunction, nameToIdx: &HashMap<String, USize>, n: USize) -> List<USize> ~ {
+    let out: List<USize> = [];
     for block in &fun.blocks {
         for row in &block.lines {
             cname = String::new();
-            if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") { cname = textAt(row, 3); };
-            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") && wordIs(row, 5, "const") && wordIs(row, 6, "fn") { cname = textAt(row, 7); };
+            if wordIs(row, 0usize, "call") && wordIs(row, 1usize, "const") && wordIs(row, 2usize, "fn") { cname = textAt(row, 3usize); };
+            if wordIs(row, 0usize, "assign") && wordIs(row, 2usize, "listop") && wordIs(row, 3usize, "spawnTask") && wordIs(row, 5usize, "const") && wordIs(row, 6usize, "fn") { cname = textAt(row, 7usize); };
             if size(&cname.bytes) > 0 {
-                t = HashMap::lookup(nameToIdx, &cname, 0 - 1);
-                if t >= 0 && t < n { out.push(t); };
+                tOpt = HashMap::get(nameToIdx, &cname);
+                if (tOpt is Option::Some) && (tOpt as Option::Some).value < n { out.push((tOpt as Option::Some).value); };
             };
         };
     };
     return out;
 };
-struct CopyCallGraph { pub adj: List<List<I64>>, pub rev: List<List<I64>> };
-fn buildCopyCallGraph(functions: &List<FullFunction>, nameToIdx: &HashMap<String, I64>) -> CopyCallGraph ~ {
+struct CopyCallGraph { pub adj: List<List<USize>>, pub rev: List<List<USize>> };
+fn buildCopyCallGraph(functions: &List<FullFunction>, nameToIdx: &HashMap<String, USize>) -> CopyCallGraph ~ {
     n = size(functions);
-    let adj: List<List<I64>> = [];
-    let rev: List<List<I64>> = [];
+    let adj: List<List<USize>> = [];
+    let rev: List<List<USize>> = [];
     for i in 0..n { rev.push([]); };
     for i in 0..n {
         fun = get(functions, i);
         if fun.meta.kind = FnKind::TraitStub {
             adj.push([]);
         } else {
-            edges = collectDirectEdges(fun, nameToIdx, u2i(n));
+            edges = collectDirectEdges(fun, nameToIdx, n);
             for t in &edges {
-                if t >= 0 && t < u2i(size(&rev)) {
-                    rt = clone(get(&rev, i2u(t)));
-                    rt.push(u2i(i));
-                    rev.set(i2u(t), rt);
+                if t < size(&rev) {
+                    rt = clone(get(&rev, t));
+                    rt.push(i);
+                    rev.set(t, rt);
                 };
             };
             adj.push(edges);
@@ -1437,13 +1446,13 @@ fn buildCopyCallGraph(functions: &List<FullFunction>, nameToIdx: &HashMap<String
     };
     return CopyCallGraph { adj: adj, rev: rev };
 };
-fn kosarajuFinishOrder(functions: &List<FullFunction>, adj: &List<List<I64>>) -> List<I64> ~ {
+fn kosarajuFinishOrder(functions: &List<FullFunction>, adj: &List<List<USize>>) -> List<USize> ~ {
     n = size(functions);
-    let vis: HashSet<I64> = HashSet::new();
-    let order: List<I64> = [];
+    let vis: HashSet<USize> = HashSet::new();
+    let order: List<USize> = [];
     for start in 0..n {
-        if !HashSet::contains(&vis, u2i(start)) && get(functions, start).meta.kind != FnKind::TraitStub {
-            let stNode: List<I64> = [u2i(start)];
+        if !HashSet::contains(&vis, start) && get(functions, start).meta.kind != FnKind::TraitStub {
+            let stNode: List<USize> = [start];
             let stDone: List<Bool> = [false];
             while size(&stNode) > 0 && size(&stNode) = size(&stDone) ~ {
                 top = size(&stNode) - 1;
@@ -1457,8 +1466,8 @@ fn kosarajuFinishOrder(functions: &List<FullFunction>, adj: &List<List<I64>>) ->
                     vis.insert(u);
                     stNode.push(u);
                     stDone.push(true);
-                    if u >= 0 && u < u2i(size(adj)) {
-                        for v in get(adj, i2u(u)) {
+                    if u < size(adj) {
+                        for v in get(adj, u) {
                             if !HashSet::contains(&vis, v) {
                                 stNode.push(v);
                                 stDone.push(false);
@@ -1471,16 +1480,16 @@ fn kosarajuFinishOrder(functions: &List<FullFunction>, adj: &List<List<I64>>) ->
     };
     return order;
 };
-fn kosarajuCollectComp(rev: &List<List<I64>>, vis: &mut HashSet<I64>, root: I64) -> List<I64> ~ {
-    let comp: List<I64> = [];
-    let stack: List<I64> = [root];
+fn kosarajuCollectComp(rev: &List<List<USize>>, vis: &mut HashSet<USize>, root: USize) -> List<USize> ~ {
+    let comp: List<USize> = [];
+    let stack: List<USize> = [root];
     vis.insert(root);
     while size(&stack) > 0 ~ {
         u = get(&stack, size(&stack) - 1);
         stack.pop();
         comp.push(u);
-        if u >= 0 && u < u2i(size(rev)) {
-            for v in get(rev, i2u(u)) {
+        if u < size(rev) {
+            for v in get(rev, u) {
                 if !HashSet::contains(vis, v) {
                     vis.insert(v);
                     stack.push(v);
@@ -1490,9 +1499,9 @@ fn kosarajuCollectComp(rev: &List<List<I64>>, vis: &mut HashSet<I64>, root: I64)
     };
     return comp;
 };
-fn hasSelfEdge(adj: &List<List<I64>>, root: I64) -> Bool ~ {
-    if root >= 0 && root < u2i(size(adj)) {
-        for nb in get(adj, i2u(root)) {
+fn hasSelfEdge(adj: &List<List<USize>>, root: USize) -> Bool ~ {
+    if root < size(adj) {
+        for nb in get(adj, root) {
             if nb = root { return true; };
         };
     };
@@ -1501,22 +1510,22 @@ fn hasSelfEdge(adj: &List<List<I64>>, root: I64) -> Bool ~ {
 fn checkCopyTermination(program: FullProgram) -> CopiesResult ~ {
     n = size(&program.functions);
     if n = 0 { return CopiesResult { value: program, error: String::new() }; };
-    nameToIdx = HashMap::new();
+    let nameToIdx: HashMap<String, USize> = HashMap::new();
     let ghostSet: HashSet<String> = HashSet::new();
     anyCopy = false;
     for i in 0..n {
         fun = get(&program.functions, i);
         if fun.meta.kind != FnKind::TraitStub {
-            lbl = textAt(&fun.header, 1);
+            lbl = textAt(&fun.header, 1usize);
             if isGhostCopyFn(&program, fun, &lbl) { ghostSet.insert(clone(lbl)); };
-            nameToIdx.insert(lbl, u2i(i));
+            nameToIdx.insert(lbl, i);
             if fun.meta.isCopy { anyCopy = true; };
         };
     };
     if !anyCopy { return CopiesResult { value: program, error: String::new() }; };
     g = buildCopyCallGraph(&program.functions, &nameToIdx);
     order = kosarajuFinishOrder(&program.functions, &g.adj);
-    let vis2: HashSet<I64> = HashSet::new();
+    let vis2: HashSet<USize> = HashSet::new();
     functions = program.functions;
     arena = program.arena;
     markedAny = false;
@@ -1536,9 +1545,9 @@ fn checkCopyTermination(program: FullProgram) -> CopiesResult ~ {
                 ghostName = String::new();
                 for ci in 0..size(&comp) {
                     u = get(&comp, ci);
-                    if u >= 0 && u < u2i(size(&functions)) {
-                        f = get(&functions, i2u(u));
-                        lbl = textAt(&f.header, 1);
+                    if u < size(&functions) {
+                        f = get(&functions, u);
+                        lbl = textAt(&f.header, 1usize);
                         if !f.meta.isCopy { allCopy = false; };
                         if HashSet::contains(&ghostSet, &lbl) {
                             hasGhost = true;
@@ -1559,12 +1568,12 @@ fn checkCopyTermination(program: FullProgram) -> CopiesResult ~ {
                     if anyDiverges {
                         for ci in 0..size(&comp) {
                             u = get(&comp, ci);
-                            if u >= 0 && u < u2i(size(&functions)) {
-                                f = get(&functions, i2u(u));
+                            if u < size(&functions) {
+                                f = get(&functions, u);
                                 if f.meta.isCopy && !hasMayDiverge(f, &arena) {
                                     fCopy = clone(f);
                                     updated = markCopyMayDiverge(fCopy, &mut arena);
-                                    functions.set(i2u(u), updated);
+                                    functions.set(u, updated);
                                     markedAny = true;
                                 };
                             };
@@ -1593,9 +1602,9 @@ fn namedInFunTypes(f: &FullFunction, out: List<MonoBinding>) -> List<MonoBinding
     out = namedInLocals(f, out);
     // Also collect from function header return & parameter types
     at = 0usize;
-    while at < size(&f.header) [{ affirm at >= 0; }] ~ {
-        if wordIs(&f.header, u2i(at), "named") { out = namedInType(&f.header, u2i(at), out); };
-        at = at + 1;
+    while at < size(&f.header) [{ affirm at <= size(f.header); }] ~ {
+        if wordIs(&f.header, at, "named") { out = namedInType(&f.header, at, out); };
+        at = at + 1usize;
     };
     return out;
 };
@@ -1609,14 +1618,14 @@ fn collectConcreteStructInvTargets(program: &FullProgram, sources: &CopySources,
     };
     usedElems = used.elements();
     for un in sortedCopyNames(&usedElems) {
-        idx = HashMap::lookup(&sources.functions, &un, 0 - 1);
-        if idx >= 0 && idx < u2i(size(&program.functions)) {
-            raw = namedInFunTypes(get(&program.functions, i2u(idx)), raw);
+        idxOpt = HashMap::get(&sources.functions, &un);
+        if (idxOpt is Option::Some) && (idxOpt as Option::Some).value < size(&program.functions) {
+            raw = namedInFunTypes(get(&program.functions, (idxOpt as Option::Some).value), raw);
         };
     };
     for t in &program.types {
-        if wordIs(&t.tokens, 0, "struct") { raw = namedInFields(&t.tokens, 2, raw); };
-        if wordIs(&t.tokens, 0, "enum") { raw = namedInEnum(&t.tokens, raw); };
+        if wordIs(&t.tokens, 0usize, "struct") { raw = namedInFields(&t.tokens, 2usize, raw); };
+        if wordIs(&t.tokens, 0usize, "enum") { raw = namedInEnum(&t.tokens, raw); };
     };
     let found: HashMap<String, List<Token>> = HashMap::new();
     pending = [];
@@ -1627,16 +1636,16 @@ fn collectConcreteStructInvTargets(program: &FullProgram, sources: &CopySources,
         };
     };
     i = 0usize;
-    while i < size(&pending) [{ affirm i >= 0; }] ~ {
+    while i < size(&pending) [{ }] ~ {
         key = clone(get(&pending, i));
-        i = i + 1;
+        i = i +% 1usize;
         ts = HashMap::lookup(&found, &key, []);
-        if size(&ts) > 0 && wordIs(&ts, 0, "named") {
+        if size(&ts) > 0 && wordIs(&ts, 0usize, "named") {
             inst = instantiateFields(&program.generics, &key, &ts);
             if size(&inst.name.bytes) > 0 {
                 more = [];
-                if wordIs(&inst.tokens, 0, "struct") { more = namedInFields(&inst.tokens, 2, more); };
-                if wordIs(&inst.tokens, 0, "enum") { more = namedInEnum(&inst.tokens, more); };
+                if wordIs(&inst.tokens, 0usize, "struct") { more = namedInFields(&inst.tokens, 2usize, more); };
+                if wordIs(&inst.tokens, 0usize, "enum") { more = namedInEnum(&inst.tokens, more); };
                 for mb in &more {
                     if !HashMap::contains(&found, &mb.name) && copyGround(&mb.tokens) {
                         found.insert(clone(mb.name), clone(mb.tokens));
@@ -1649,65 +1658,64 @@ fn collectConcreteStructInvTargets(program: &FullProgram, sources: &CopySources,
     return found;
 };
 fn genericStructCopyBindings(gRow: &FullRecord, ts: &List<Token>) -> Option<(List<CopyBinding>, List<CopyBinding>)> ~ {
-    n = numberAt(ts, 2);
-    gCount = numberAt(&gRow.tokens, 2);
-    if n < 0 || gCount < 0 { return Option::None; };
+    nOpt = numberAt(ts, 2usize);
+    gCountOpt = numberAt(&gRow.tokens, 2usize);
+    if (nOpt is Option::None) || (gCountOpt is Option::None) { return Option::None; };
+    n = (nOpt as Option::Some).value; gCount = (gCountOpt as Option::Some).value;
     if n > gCount {
-        if n = gCount + 1 { n = gCount; } else { return Option::None; };
+        if n = gCount +% 1usize { n = gCount; } else { return Option::None; };
     };
     types = [];
     sizes = [];
-    p = 3;
-    for j in 0..i2u(n) {
-        ju = u2i(j);
-        param = textAt(&gRow.tokens, 3 + 2 * ju);
-        isType = wordIs(&gRow.tokens, 4 + 2 * ju, "type");
-        isRegion = wordIs(&gRow.tokens, 4 + 2 * ju, "region") || isRegionParamName(&param);
-        isLifetime = wordIs(&gRow.tokens, 4 + 2 * ju, "lifetime") || isLifetimeParamName(&param);
+    p = 3usize;
+    for j in 0usize..n {
+        param = textAt(&gRow.tokens, 3usize +% 2usize *% j);
+        isType = wordIs(&gRow.tokens, 4usize +% 2usize *% j, "type");
+        isRegion = wordIs(&gRow.tokens, 4usize +% 2usize *% j, "region") || isRegionParamName(&param);
+        isLifetime = wordIs(&gRow.tokens, 4usize +% 2usize *% j, "lifetime") || isLifetimeParamName(&param);
         if isType && wordIs(ts, p, "type") {
-            end = typeEnd(ts, p + 1);
-            types.push(CopyBinding { name: param, tokens: sliceTokens(ts, p + 1, end) });
+            end = typeEnd(ts, p +% 1usize).unwrapOr(p +% 1usize);
+            types.push(CopyBinding { name: param, tokens: sliceTokens(ts, p +% 1usize, end) });
             p = end;
         } else if isRegion && wordIs(ts, p, "region") {
-            end = regionEnd(ts, p + 1);
-            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p + 1, end) });
+            end = regionEnd(ts, p +% 1usize).unwrapOr(p +% 1usize);
+            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p +% 1usize, end) });
             p = end;
         } else if isLifetime && wordIs(ts, p, "lifetime") {
-            end = lifetimeEnd(ts, p + 1);
-            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p + 1, end) });
+            end = lifetimeEnd(ts, p +% 1usize).unwrapOr(p +% 1usize);
+            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p +% 1usize, end) });
             p = end;
         } else {
-            if isType || !wordIs(&gRow.tokens, 4 + 2 * ju, "size") || !wordIs(ts, p, "size") { return Option::None; };
-            end = sizeEnd(ts, p + 1);
-            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p + 1, end) });
+            if isType || !wordIs(&gRow.tokens, 4usize +% 2usize *% j, "size") || !wordIs(ts, p, "size") { return Option::None; };
+            end = sizeEnd(ts, p +% 1usize).unwrapOr(p +% 1usize);
+            sizes.push(CopyBinding { name: param, tokens: sliceTokens(ts, p +% 1usize, end) });
             p = end;
         };
     };
     jFill = n;
-    while jFill < gCount [{ affirm jFill >= 0; }] shrinks gCount - jFill {
-        param = textAt(&gRow.tokens, 3 + 2 * jFill);
-        if !wordIs(&gRow.tokens, 4 + 2 * jFill, "region") && !isRegionParamName(&param) { return Option::None; };
+    while jFill < gCount [{ affirm jFill <= gCount; }] shrinks gCount - jFill {
+        param = textAt(&gRow.tokens, 3usize +% 2usize *% jFill);
+        if !wordIs(&gRow.tokens, 4usize +% 2usize *% jFill, "region") && !isRegionParamName(&param) { return Option::None; };
         sizes.push(CopyBinding { name: param, tokens: [word(String::fromStr("rsys"))] });
-        jFill = jFill + 1;
+        jFill = jFill + 1usize;
     };
     return Option::Some { value: (types, sizes) };
 };
 fn structInvRenames(program: &FullProgram, gRow: &FullRecord, cx: &CopyCx) -> HashMap<String, String> ~ {
     let renames: HashMap<String, String> = HashMap::new();
     if size(&cx.types) = 0 && size(&cx.sizes) = 0 { return renames; };
-    gCount = numberAt(&gRow.tokens, 2);
-    if gCount < 0 { return renames; };
-    bodyAt = 3 + 2 * gCount;
-    if wordIs(&gRow.tokens, 0, "genericstruct") {
-        fc = numberAt(&gRow.tokens, bodyAt);
-        p = bodyAt + 1;
-        if fc > 0 {
-            for j in 0..i2u(fc) {
-                end = typeEnd(&gRow.tokens, p + 1);
-                if end > p + 1 {
-                    renames = collectRenames(program, sliceTokens(&gRow.tokens, p + 1, end), cx, renames);
-                    p = end;
-                };
+    gCountOpt = numberAt(&gRow.tokens, 2usize);
+    if gCountOpt is Option::None { return renames; };
+    bodyAt = 3usize +% 2usize *% (gCountOpt as Option::Some).value;
+    if wordIs(&gRow.tokens, 0usize, "genericstruct") {
+        fc = numberAt(&gRow.tokens, bodyAt).unwrapOr(0usize);
+        p = bodyAt +% 1usize;
+        for j in 0usize..fc {
+            endOpt = typeEnd(&gRow.tokens, p +% 1usize);
+            if (endOpt is Option::Some) && (endOpt as Option::Some).value > p +% 1usize {
+                end = (endOpt as Option::Some).value;
+                renames = collectRenames(program, sliceTokens(&gRow.tokens, p +% 1usize, end), cx, renames);
+                p = end;
             };
         };
     };
@@ -1718,7 +1726,7 @@ fn monomorphizeInvariantsMore(
     sources: &CopySources,
     used: &HashSet<String>,
     named: &HashMap<String, String>,
-    instMap: &HashMap<String, I64>,
+    instMap: &HashMap<String, USize>,
     invByGeneric: &HashMap<String, FullRecord>,
     genericByName: &HashMap<String, FullRecord>,
     roots: &List<FullFunction>,
@@ -1799,11 +1807,11 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
     roots = []; arena = clone(program.arena); needs = []; dispatch = [];
     for n in &sources.order {
         if !HashMap::contains(&sources.bounded, n) && !HashSet::contains(&lifted, n) {
-            i = HashMap::lookup(&sources.functions, n, -1);
-            if i < 0 || i >= u2i(size(program.functions)) {
+            iOpt = HashMap::get(&sources.functions, n);
+            if (iOpt is Option::None) || (iOpt as Option::Some).value >= size(program.functions) {
                 return CopiesResult { value: program, error: String::fromStr("internal compiler error: the copy worklist refers to a missing root ").concat(n) };
             };
-            f = &get(program.functions, i2u(i));
+            f = &get(program.functions, (iOpt as Option::Some).value);
             result = transformFunction(&program, &rootCx, clone(*f), arena);
             if !result.error.eqStr("") { return CopiesResult { value: program, error: result.error }; };
             arena = result.arena; roots.push(result.fun); needs = appendCopyNeeds(needs, &result.needs);

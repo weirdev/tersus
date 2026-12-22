@@ -3,10 +3,10 @@ import std::bitset::bitset { BitSet };
 import validation::differences { isSizeTerm, semanticFacts };
 import validation::execution { firstRung, lastRung, sliceBudgets };
 import validation::linear { linearEntailsIn };
-import validation::joins { linkAppend, linkPop, linkedItems, noLinks };
+import validation::joins { linkAppend, linkAppendMut, linkPop, linkPopMut, linkedItems, noLinks };
 import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, EqualityFact, ExecutionState, OrderFact, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, isBuiltinFn, isComparisonBuiltin, sameValidatorBuiltin, sameValidatorFn };
 import validation::model { CachedAnswer, ContextAnalysis, EntailmentCache, FactIndex, GetFact, HullLinks, IntegerLookup, NearApplications, RelationFact, ValidatorGoal, ValueLookup };
-import validation::relations { closedDisequality, containsValue, emptyIntMap, hasDifferenceIn, hasDifferenceInVal, intAt, leastClasses, minInt, sameFnIn, sameIn };
+import validation::relations { closedDisequality, containsValue, emptyIntMap, emptyUSizeMap, hasDifferenceIn, hasDifferenceInVal, intAt, leastClasses, minInt, minUSize, optUSizeAt, sameFnIn, sameIn, usizeAt };
 import validation::sequenceFacts { finiteGetEqual, forallConstant, forallEqual, forallShift, getFactsTranslated, modDifferent, modIsSelf, setGetEqual };
 import validation::valint { viAsSmall, viEq, viIsNeg, viIsSmall, viIsZero, viLe, viLt, viNegOne, viZero };
 
@@ -710,7 +710,7 @@ fn entailsGoalCached(cache: EntailmentCache, goal: ValidatorGoal) -> CachedAnswe
 };
 
 fn noFactIndex() -> FactIndex {
-    return FactIndex { equalities: noLinks(), applications: noLinks(), orders: noLinks(), different: noLinks(), variants: noLinks(), differences: noLinks(), weights: emptyIntMap(), constantAt: emptyIntMap(), valueAt: emptyIntMap(), bigValues: [], counts: [0, 0, 0, 0, 0, 0, 0], work: 0 };
+    return FactIndex { equalities: noLinks(), applications: noLinks(), orders: noLinks(), different: noLinks(), variants: noLinks(), differences: noLinks(), weights: emptyIntMap(), constantAt: emptyUSizeMap(), valueAt: emptyIntMap(), bigValues: [], counts: [0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize], work: 0 };
 };
 
 // A fact costs 1, plus 2 per term it mentions: reaching the term and copying
@@ -731,33 +731,30 @@ fn addWeight(weights: HashMap<I64, I64>, term: I64, cost: I64) -> HashMap<I64, I
 
 // (a count past the list's size, which a step that drops facts leaves, starts
 // at the end: those positions are not indexed)
-fn indexedFrom(counts: &List<I64>, k: I64, limit: USize) -> USize [{ }] [{ affirm return <= limit; }] {
-    start = intAt(counts, k, 0);
-    if start <= 0 { return 0usize; };
-    su = i2u(start);
-    if su > limit { return limit; };
-    return su;
+fn indexedFrom(counts: &List<USize>, k: USize, limit: USize) -> USize [{ }] [{ affirm return <= limit; }] {
+    start = usizeAt(counts, k, 0usize);
+    if start > limit { return limit; };
+    return start;
 };
 
 // The index extended with the facts appended since it was last extended
 fn indexFacts(index: FactIndex, context: &ValidatorContext) -> FactIndex {
     binary = 1 + 2 * termCost();
     work = index.work;
-    for p in indexedFrom(&index.counts, 0, size(context.equalities))..size(context.equalities) {
+    for p in indexedFrom(&index.counts, 0usize, size(context.equalities))..size(context.equalities) {
         f = get(context.equalities, p);
-        pi = u2i(p);
-        d0 = linkAppendMut(&mut index.equalities, f.left, pi);
-        d1 = linkAppendMut(&mut index.equalities, f.right, pi);
+        d0 = linkAppendMut(&mut index.equalities, f.left, p);
+        d1 = linkAppendMut(&mut index.equalities, f.right, p);
         d2 = addWeightMut(&mut index.weights, f.left, binary);
         d3 = addWeightMut(&mut index.weights, f.right, binary);
         work = work + 3;
     };
-    for p in indexedFrom(&index.counts, 1, size(context.applications))..size(context.applications) {
+    for p in indexedFrom(&index.counts, 1usize, size(context.applications))..size(context.applications) {
         a = get(context.applications, p);
-        pi = u2i(p);
-        argc = u2i(size(a.arguments));
+        argcU = size(a.arguments);
+        argc = if argcU <= 9223372036854775807usize { argcU.toI64() } else { 9223372036854775807 };
         cost = 1 + (1 + argc) * termCost();
-        d0 = linkAppendMut(&mut index.applications, a.id, pi);
+        d0 = linkAppendMut(&mut index.applications, a.id, p);
         d1 = addWeightMut(&mut index.weights, a.id, cost);
         // (a function id is entered with no weight, so that every id the facts
         // mention is a key: termInUse asks the weights whether an id is taken)
@@ -767,14 +764,14 @@ fn indexFacts(index: FactIndex, context: &ValidatorContext) -> FactIndex {
         };
         for k in 0..size(a.arguments) {
             arg = get(a.arguments, k);
-            d2 = linkAppendMut(&mut index.applications, arg, pi);
+            d2 = linkAppendMut(&mut index.applications, arg, p);
             d3 = addWeightMut(&mut index.weights, arg, cost);
         };
         work = work + 2 + argc;
     };
-    for p in indexedFrom(&index.counts, 2, size(context.constants))..size(context.constants) {
+    for p in indexedFrom(&index.counts, 2usize, size(context.constants))..size(context.constants) {
         c = get(context.constants, p);
-        if index.constantAt.contains(c.id) = false { index.constantAt.insert(c.id, u2i(p)); };
+        if index.constantAt.contains(c.id) = false { index.constantAt.insert(c.id, p); };
         // (the first term stated to have an integer value, for a step that needs a term of that value)
         if c.kind is ConstantKind::IntConst {
             if viIsSmall(&c.value) {
@@ -790,53 +787,48 @@ fn indexFacts(index: FactIndex, context: &ValidatorContext) -> FactIndex {
         };
         work = work + 1;
     };
-    for p in indexedFrom(&index.counts, 3, size(context.orders))..size(context.orders) {
+    for p in indexedFrom(&index.counts, 3usize, size(context.orders))..size(context.orders) {
         f = get(context.orders, p);
-        pi = u2i(p);
-        d0 = linkAppendMut(&mut index.orders, f.smaller, pi);
-        d1 = linkAppendMut(&mut index.orders, f.greater, pi);
+        d0 = linkAppendMut(&mut index.orders, f.smaller, p);
+        d1 = linkAppendMut(&mut index.orders, f.greater, p);
         d2 = addWeightMut(&mut index.weights, f.smaller, binary);
         d3 = addWeightMut(&mut index.weights, f.greater, binary);
         work = work + 3;
     };
-    for p in indexedFrom(&index.counts, 4, size(context.different))..size(context.different) {
+    for p in indexedFrom(&index.counts, 4usize, size(context.different))..size(context.different) {
         f = get(context.different, p);
-        pi = u2i(p);
-        d0 = linkAppendMut(&mut index.different, f.left, pi);
-        d1 = linkAppendMut(&mut index.different, f.right, pi);
+        d0 = linkAppendMut(&mut index.different, f.left, p);
+        d1 = linkAppendMut(&mut index.different, f.right, p);
         d2 = addWeightMut(&mut index.weights, f.left, binary);
         d3 = addWeightMut(&mut index.weights, f.right, binary);
         work = work + 3;
     };
-    for p in indexedFrom(&index.counts, 5, size(context.variants))..size(context.variants) {
+    for p in indexedFrom(&index.counts, 5usize, size(context.variants))..size(context.variants) {
         f = get(context.variants, p);
-        d0 = linkAppendMut(&mut index.variants, f.object, u2i(p));
+        d0 = linkAppendMut(&mut index.variants, f.object, p);
         d1 = addWeightMut(&mut index.weights, f.object, 1 + termCost());
         work = work + 2;
     };
-    for p in indexedFrom(&index.counts, 6, size(context.differences))..size(context.differences) {
+    for p in indexedFrom(&index.counts, 6usize, size(context.differences))..size(context.differences) {
         f = get(context.differences, p);
-        pi = u2i(p);
-        d0 = linkAppendMut(&mut index.differences, f.left, pi);
-        d1 = linkAppendMut(&mut index.differences, f.right, pi);
+        d0 = linkAppendMut(&mut index.differences, f.left, p);
+        d1 = linkAppendMut(&mut index.differences, f.right, p);
         d2 = addWeightMut(&mut index.weights, f.left, binary);
         d3 = addWeightMut(&mut index.weights, f.right, binary);
         work = work + 3;
     };
-    sizes = [u2i(size(context.equalities)), u2i(size(context.applications)), u2i(size(context.constants)), u2i(size(context.orders)), u2i(size(context.different)), u2i(size(context.variants)), u2i(size(context.differences))];
+    sizes = [size(context.equalities), size(context.applications), size(context.constants), size(context.orders), size(context.different), size(context.variants), size(context.differences)];
     dOldCounts = mem::replace(&mut index.counts, sizes);
     return FactIndex { work: work, ..index };
 };
 
-fn clampedStart(from: I64, limit: USize) -> USize [{ }] [{ affirm return <= limit; }] {
-    if from <= 0 { return 0usize; };
-    fu = i2u(from);
-    if fu > limit { return limit; };
-    return fu;
+fn clampedStart(from: USize, limit: USize) -> USize [{ }] [{ affirm return <= limit; }] {
+    if from > limit { return limit; };
+    return from;
 };
 
 // The facts of a list from position from up to position to, then rest
-fn spanThen<T: Clone>(facts: &List<T>, from: I64, to: I64, rest: &List<T>) -> List<T> {
+fn spanThen<T: Clone>(facts: &List<T>, from: USize, to: USize, rest: &List<T>) -> List<T> {
     out = [];
     end = clampedStart(to, size(facts));
     for p in clampedStart(from, end)..end { out.push(clone(get(facts, p))); };
@@ -844,10 +836,9 @@ fn spanThen<T: Clone>(facts: &List<T>, from: I64, to: I64, rest: &List<T>) -> Li
     return out;
 };
 
-fn truncatedTo<T>(facts: List<T>, length: I64) -> List<T> {
+fn truncatedTo<T>(facts: List<T>, length: USize) -> List<T> {
     out = facts;
-    lu = if length > 0 { i2u(length) } else { 0usize };
-    while size(out) > lu && size(out) > 0 [{ }] shrinks size(out) { out.pop(); };
+    while size(out) > length && size(out) > 0 [{ }] shrinks size(out) { out.pop(); };
     return out;
 };
 
@@ -859,16 +850,16 @@ fn appended<T: Clone>(facts: List<T>, more: &List<T>) -> List<T> {
 
 // The facts of a context from one size of each list (in the order of
 // contextSizes) to another, then those of rest; no metadata
-fn factsBetween(context: &ValidatorContext, from: &List<I64>, to: &List<I64>, rest: &ValidatorContext) -> ValidatorContext {
+fn factsBetween(context: &ValidatorContext, from: &List<USize>, to: &List<USize>, rest: &ValidatorContext) -> ValidatorContext {
     return ValidatorContext {
-        equalities: spanThen(context.equalities, intAt(from, 0, 0), intAt(to, 0, 0), rest.equalities),
-        applications: spanThen(context.applications, intAt(from, 1, 0), intAt(to, 1, 0), rest.applications),
-        constants: spanThen(context.constants, intAt(from, 2, 0), intAt(to, 2, 0), rest.constants),
-        orders: spanThen(context.orders, intAt(from, 3, 0), intAt(to, 3, 0), rest.orders),
-        different: spanThen(context.different, intAt(from, 4, 0), intAt(to, 4, 0), rest.different),
-        variants: spanThen(context.variants, intAt(from, 5, 0), intAt(to, 5, 0), rest.variants),
+        equalities: spanThen(context.equalities, usizeAt(from, 0usize, 0usize), usizeAt(to, 0usize, 0usize), rest.equalities),
+        applications: spanThen(context.applications, usizeAt(from, 1usize, 0usize), usizeAt(to, 1usize, 0usize), rest.applications),
+        constants: spanThen(context.constants, usizeAt(from, 2usize, 0usize), usizeAt(to, 2usize, 0usize), rest.constants),
+        orders: spanThen(context.orders, usizeAt(from, 3usize, 0usize), usizeAt(to, 3usize, 0usize), rest.orders),
+        different: spanThen(context.different, usizeAt(from, 4usize, 0usize), usizeAt(to, 4usize, 0usize), rest.different),
+        variants: spanThen(context.variants, usizeAt(from, 5usize, 0usize), usizeAt(to, 5usize, 0usize), rest.variants),
         fieldFunctions: [], constructorFunctions: [], constructorFields: [],
-        differences: spanThen(context.differences, intAt(from, 6, 0), intAt(to, 6, 0), rest.differences) };
+        differences: spanThen(context.differences, usizeAt(from, 6usize, 0usize), usizeAt(to, 6usize, 0usize), rest.differences) };
 };
 
 // The context with the facts of more appended to each list
@@ -883,20 +874,20 @@ fn withFacts(context: ValidatorContext, more: &ValidatorContext) -> ValidatorCon
     return context;
 };
 
-fn truncatedContext(context: ValidatorContext, sizes: &List<I64>) -> ValidatorContext {
-    l0 = clampedStart(intAt(sizes, 0, 0), size(context.equalities));
+fn truncatedContext(context: ValidatorContext, sizes: &List<USize>) -> ValidatorContext {
+    l0 = clampedStart(usizeAt(sizes, 0usize, 0usize), size(context.equalities));
     while size(context.equalities) > l0 && size(context.equalities) > 0 [{ }] shrinks size(context.equalities) { context.equalities.pop(); };
-    l1 = clampedStart(intAt(sizes, 1, 0), size(context.applications));
+    l1 = clampedStart(usizeAt(sizes, 1usize, 0usize), size(context.applications));
     while size(context.applications) > l1 && size(context.applications) > 0 [{ }] shrinks size(context.applications) { context.applications.pop(); };
-    l2 = clampedStart(intAt(sizes, 2, 0), size(context.constants));
+    l2 = clampedStart(usizeAt(sizes, 2usize, 0usize), size(context.constants));
     while size(context.constants) > l2 && size(context.constants) > 0 [{ }] shrinks size(context.constants) { context.constants.pop(); };
-    l3 = clampedStart(intAt(sizes, 3, 0), size(context.orders));
+    l3 = clampedStart(usizeAt(sizes, 3usize, 0usize), size(context.orders));
     while size(context.orders) > l3 && size(context.orders) > 0 [{ }] shrinks size(context.orders) { context.orders.pop(); };
-    l4 = clampedStart(intAt(sizes, 4, 0), size(context.different));
+    l4 = clampedStart(usizeAt(sizes, 4usize, 0usize), size(context.different));
     while size(context.different) > l4 && size(context.different) > 0 [{ }] shrinks size(context.different) { context.different.pop(); };
-    l5 = clampedStart(intAt(sizes, 5, 0), size(context.variants));
+    l5 = clampedStart(usizeAt(sizes, 5usize, 0usize), size(context.variants));
     while size(context.variants) > l5 && size(context.variants) > 0 [{ }] shrinks size(context.variants) { context.variants.pop(); };
-    l6 = clampedStart(intAt(sizes, 6, 0), size(context.differences));
+    l6 = clampedStart(usizeAt(sizes, 6usize, 0usize), size(context.differences));
     while size(context.differences) > l6 && size(context.differences) > 0 [{ }] shrinks size(context.differences) { context.differences.pop(); };
     return context;
 };
@@ -925,9 +916,9 @@ fn popPairLinksMut(links: &mut HullLinks, weights: &mut HashMap<I64, I64>, lefts
             k = nRights - 1 - back;
             rk = intAtU(rights, k, 0);
             lk = intAtU(lefts, k, 0);
-            posI = u2i(from) + u2i(k);
-            okR = linkPopMut(links, rk, posI);
-            okL = linkPopMut(links, lk, posI);
+            posU = from +% k;
+            okR = linkPopMut(links, rk, posU);
+            okL = linkPopMut(links, lk, posU);
             ok = ok && okR && okL;
             d0 = lessWeightMut(weights, rk, binary);
             d1 = lessWeightMut(weights, lk, binary);
@@ -941,8 +932,8 @@ fn popPairLinks(links: HullLinks, weights: HashMap<I64, I64>, lefts: &List<I64>,
     return PairsPopped { links: links, weights: weights, ok: ok };
 };
 
-fn endFor(counts: &List<I64>, sizes: &List<I64>, k: I64, limit: USize) -> USize [{ }] [{ affirm return <= limit; }] {
-    return clampedStart(minInt(intAt(counts, k, 0), intAt(sizes, k, 0)), limit);
+fn endFor(counts: &List<USize>, sizes: &List<USize>, k: USize, limit: USize) -> USize [{ }] [{ affirm return <= limit; }] {
+    return clampedStart(minUSize(usizeAt(counts, k, 0usize), usizeAt(sizes, k, 0usize)), limit);
 };
 
 struct IndexPop { pub index: FactIndex, pub ok: Bool };
@@ -951,47 +942,49 @@ struct IndexPop { pub index: FactIndex, pub ok: Bool };
 // the one they were indexed from), taken off in the reverse of the order
 // indexFacts made them. ok is false when a link is not where that order puts
 // it, which would mean the index is not this context's.
-fn unindexed(index: FactIndex, context: &ValidatorContext, sizes: &List<I64>) -> IndexPop {
+fn unindexed(index: FactIndex, context: &ValidatorContext, sizes: &List<USize>) -> IndexPop {
     ok = true;
     lefts = [];
     rights = [];
-    to0 = indexedFrom(&index.counts, 0, size(context.equalities));
-    from0 = endFor(&index.counts, sizes, 0, to0);
+    to0 = indexedFrom(&index.counts, 0usize, size(context.equalities));
+    from0 = endFor(&index.counts, sizes, 0usize, to0);
     for p in from0..to0 { lefts.push(get(context.equalities, p).left); rights.push(get(context.equalities, p).right); };
     okEqualities = popPairLinksMut(&mut index.equalities, &mut index.weights, &lefts, &rights, from0);
     ok = ok && okEqualities;
-    appTo = indexedFrom(&index.counts, 1, size(context.applications));
-    appFrom = endFor(&index.counts, sizes, 1, appTo);
+    appTo = indexedFrom(&index.counts, 1usize, size(context.applications));
+    appFrom = endFor(&index.counts, sizes, 1usize, appTo);
     for back in 0..appTo - appFrom {
         if back < appTo {
             p = appTo - 1 - back;
             if p < size(context.applications) {
                 a = get(context.applications, p);
-                pi = u2i(p);
-                cost = 1 + (1 + u2i(size(a.arguments))) * termCost();
+                argcU = size(a.arguments);
+                argc = if argcU <= 9223372036854775807usize { argcU.toI64() } else { 9223372036854775807 };
+                cost = 1 + (1 + argc) * termCost();
                 nArgs = size(a.arguments);
                 for k in 0..nArgs {
                     if k < nArgs {
                         argument = intAtU(a.arguments, nArgs - 1 - k, 0);
-                        okArg = linkPopMut(&mut index.applications, argument, pi);
+                        okArg = linkPopMut(&mut index.applications, argument, p);
                         ok = ok && okArg;
                         dW = lessWeightMut(&mut index.weights, argument, cost);
                     };
                 };
-                okId = linkPopMut(&mut index.applications, a.id, pi);
+                okId = linkPopMut(&mut index.applications, a.id, p);
                 ok = ok && okId;
                 dW2 = lessWeightMut(&mut index.weights, a.id, cost);
             } else { ok = false; };
         } else { ok = false; };
     };
-    constTo = indexedFrom(&index.counts, 2, size(context.constants));
-    constFrom = endFor(&index.counts, sizes, 2, constTo);
+    constTo = indexedFrom(&index.counts, 2usize, size(context.constants));
+    constFrom = endFor(&index.counts, sizes, 2usize, constTo);
     for back in 0..constTo - constFrom {
         if back < constTo {
             p = constTo - 1 - back;
             if p < size(context.constants) {
                 c = get(context.constants, p);
-                if index.constantAt.lookup(c.id, -1) = u2i(p) { index.constantAt.remove(c.id); };
+                cAt = index.constantAt.get(c.id);
+                if (cAt is Option::Some) && (cAt as Option::Some).value = p { index.constantAt.remove(c.id); };
                 if c.kind is ConstantKind::IntConst {
                     if viIsSmall(&c.value) {
                         sv = viAsSmall(&c.value);
@@ -1007,26 +1000,26 @@ fn unindexed(index: FactIndex, context: &ValidatorContext, sizes: &List<I64>) ->
     };
     lefts = [];
     rights = [];
-    to3 = indexedFrom(&index.counts, 3, size(context.orders));
-    from3 = endFor(&index.counts, sizes, 3, to3);
+    to3 = indexedFrom(&index.counts, 3usize, size(context.orders));
+    from3 = endFor(&index.counts, sizes, 3usize, to3);
     for p in from3..to3 { lefts.push(get(context.orders, p).smaller); rights.push(get(context.orders, p).greater); };
     okOrders = popPairLinksMut(&mut index.orders, &mut index.weights, &lefts, &rights, from3);
     ok = ok && okOrders;
     lefts = [];
     rights = [];
-    to4 = indexedFrom(&index.counts, 4, size(context.different));
-    from4 = endFor(&index.counts, sizes, 4, to4);
+    to4 = indexedFrom(&index.counts, 4usize, size(context.different));
+    from4 = endFor(&index.counts, sizes, 4usize, to4);
     for p in from4..to4 { lefts.push(get(context.different, p).left); rights.push(get(context.different, p).right); };
     okDifferent = popPairLinksMut(&mut index.different, &mut index.weights, &lefts, &rights, from4);
     ok = ok && okDifferent;
-    varTo = indexedFrom(&index.counts, 5, size(context.variants));
-    varFrom = endFor(&index.counts, sizes, 5, varTo);
+    varTo = indexedFrom(&index.counts, 5usize, size(context.variants));
+    varFrom = endFor(&index.counts, sizes, 5usize, varTo);
     for back in 0..varTo - varFrom {
         if back < varTo {
             p = varTo - 1 - back;
             if p < size(context.variants) {
                 object = get(context.variants, p).object;
-                okVar = linkPopMut(&mut index.variants, object, u2i(p));
+                okVar = linkPopMut(&mut index.variants, object, p);
                 ok = ok && okVar;
                 dW = lessWeightMut(&mut index.weights, object, 1 + termCost());
             } else { ok = false; };
@@ -1034,13 +1027,13 @@ fn unindexed(index: FactIndex, context: &ValidatorContext, sizes: &List<I64>) ->
     };
     lefts = [];
     rights = [];
-    to6 = indexedFrom(&index.counts, 6, size(context.differences));
-    from6 = endFor(&index.counts, sizes, 6, to6);
+    to6 = indexedFrom(&index.counts, 6usize, size(context.differences));
+    from6 = endFor(&index.counts, sizes, 6usize, to6);
     for p in from6..to6 { lefts.push(get(context.differences, p).left); rights.push(get(context.differences, p).right); };
     okDifferences = popPairLinksMut(&mut index.differences, &mut index.weights, &lefts, &rights, from6);
     ok = ok && okDifferences;
     kept = [];
-    for k in 0..7 { kept.push(minInt(intAtU(&index.counts, k, 0), intAtU(sizes, k, 0))); };
+    for k in 0usize..7usize { kept.push(minUSize(usizeAt(&index.counts, k, 0usize), usizeAt(sizes, k, 0usize))); };
     dOldKept = mem::replace(&mut index.counts, kept);
     return IndexPop { index: index, ok: ok };
 };
@@ -1049,7 +1042,7 @@ struct Truncated { pub state: ExecutionState, pub index: FactIndex };
 
 // The state with each fact list cut back to sizes, and its index with them
 // (built again should the index turn out not to be the state's)
-fn truncatedState(state: ExecutionState, index: FactIndex, sizes: &List<I64>) -> Truncated {
+fn truncatedState(state: ExecutionState, index: FactIndex, sizes: &List<USize>) -> Truncated {
     popped = unindexedState(index, state, sizes);
     oldCtx = mem::replace(&mut state.context, emptyContext());
     cut = truncatedContext(oldCtx, sizes);
@@ -1059,7 +1052,7 @@ fn truncatedState(state: ExecutionState, index: FactIndex, sizes: &List<I64>) ->
     return Truncated { state: state, index: kept };
 };
 
-fn unindexedState(index: FactIndex, state: &ExecutionState, sizes: &List<I64>) -> IndexPop {
+fn unindexedState(index: FactIndex, state: &ExecutionState, sizes: &List<USize>) -> IndexPop {
     return unindexed(index, state.context, sizes);
 };
 
@@ -1084,10 +1077,11 @@ fn sliceReach(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, te
     GoalSlice { slice: slice, reached: reached, next: next, equalities: equalities, applications: applications, orders: orders, different: different, variants: variants, differences: differences, admitted: admitted, operations: operations, capped: capped } = walk;
     reached.insert(term);
     operations = operations + 1;
-    at = index.constantAt.lookup(term, -1);
-    if at >= 0 {
-        if i2u(at) < size(context.constants) {
-            slice.constants.push(clone(get(context.constants, i2u(at))));
+    atOpt = index.constantAt.get(term);
+    if atOpt is Option::Some {
+        at = (atOpt as Option::Some).value;
+        if at < size(context.constants) {
+            slice.constants.push(clone(get(context.constants, at)));
             operations = operations + 1;
         };
     } else {
@@ -1102,12 +1096,15 @@ fn expandEqualities(walk: GoalSlice, context: &ValidatorContext, index: &FactInd
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.equalities) && w.equalities.contains(p) = false {
-            f = get(context.equalities, i2u(p));
-            w.slice.equalities.push(clone(f));
-            w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-            w.equalities.insert(p);
-            w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+        if p < size(context.equalities) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.equalities.contains(pi) = false {
+                f = get(context.equalities, p);
+                w.slice.equalities.push(clone(f));
+                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                w.equalities.insert(pi);
+                w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+            };
         };
     };
     return w;
@@ -1119,13 +1116,18 @@ fn expandApplications(walk: GoalSlice, context: &ValidatorContext, index: &FactI
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.applications) && w.applications.contains(p) = false {
-            a = get(context.applications, i2u(p));
-            w.slice.applications.push(clone(a));
-            w = GoalSlice { admitted: w.admitted + (1 + u2i(size(a.arguments))) * termCost(), ..w };
-            w.applications.insert(p);
-            w = sliceReach(w, context, index, a.id);
-            for j in 0..size(a.arguments) { w = sliceReach(w, context, index, get(a.arguments, j)); };
+        if p < size(context.applications) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.applications.contains(pi) = false {
+                a = get(context.applications, p);
+                w.slice.applications.push(clone(a));
+                argcU = size(a.arguments);
+                argc = if argcU <= 9223372036854775807usize { argcU.toI64() } else { 9223372036854775807 };
+                w = GoalSlice { admitted: w.admitted + (1 + argc) * termCost(), ..w };
+                w.applications.insert(pi);
+                w = sliceReach(w, context, index, a.id);
+                for j in 0..size(a.arguments) { w = sliceReach(w, context, index, get(a.arguments, j)); };
+            };
         };
     };
     return w;
@@ -1137,12 +1139,15 @@ fn expandOrders(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, 
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.orders) && w.orders.contains(p) = false {
-            f = get(context.orders, i2u(p));
-            w.slice.orders.push(clone(f));
-            w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-            w.orders.insert(p);
-            w = sliceReach(sliceReach(w, context, index, f.smaller), context, index, f.greater);
+        if p < size(context.orders) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.orders.contains(pi) = false {
+                f = get(context.orders, p);
+                w.slice.orders.push(clone(f));
+                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                w.orders.insert(pi);
+                w = sliceReach(sliceReach(w, context, index, f.smaller), context, index, f.greater);
+            };
         };
     };
     return w;
@@ -1154,12 +1159,15 @@ fn expandDifferent(walk: GoalSlice, context: &ValidatorContext, index: &FactInde
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.different) && w.different.contains(p) = false {
-            f = get(context.different, i2u(p));
-            w.slice.different.push(clone(f));
-            w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-            w.different.insert(p);
-            w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+        if p < size(context.different) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.different.contains(pi) = false {
+                f = get(context.different, p);
+                w.slice.different.push(clone(f));
+                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                w.different.insert(pi);
+                w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+            };
         };
     };
     return w;
@@ -1171,12 +1179,15 @@ fn expandVariants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.variants) && w.variants.contains(p) = false {
-            f = get(context.variants, i2u(p));
-            w.slice.variants.push(clone(f));
-            w = GoalSlice { admitted: w.admitted + termCost(), ..w };
-            w.variants.insert(p);
-            w = sliceReach(w, context, index, f.object);
+        if p < size(context.variants) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.variants.contains(pi) = false {
+                f = get(context.variants, p);
+                w.slice.variants.push(clone(f));
+                w = GoalSlice { admitted: w.admitted + termCost(), ..w };
+                w.variants.insert(pi);
+                w = sliceReach(w, context, index, f.object);
+            };
         };
     };
     return w;
@@ -1188,12 +1199,15 @@ fn expandDifferences(walk: GoalSlice, context: &ValidatorContext, index: &FactIn
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.differences) && w.differences.contains(p) = false {
-            f = get(context.differences, i2u(p));
-            w.slice.differences.push(clone(f));
-            w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-            w.differences.insert(p);
-            w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+        if p < size(context.differences) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.differences.contains(pi) = false {
+                f = get(context.differences, p);
+                w.slice.differences.push(clone(f));
+                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                w.differences.insert(pi);
+                w = sliceReach(sliceReach(w, context, index, f.left), context, index, f.right);
+            };
         };
     };
     return w;
@@ -1214,12 +1228,15 @@ fn linkConstants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex,
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.equalities) && w.equalities.contains(p) = false {
-            f = get(context.equalities, i2u(p));
-            if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
-                w.slice.equalities.push(clone(f));
-                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-                w.equalities.insert(p);
+        if p < size(context.equalities) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.equalities.contains(pi) = false {
+                f = get(context.equalities, p);
+                if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
+                    w.slice.equalities.push(clone(f));
+                    w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                    w.equalities.insert(pi);
+                };
             };
         };
     };
@@ -1227,12 +1244,15 @@ fn linkConstants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex,
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.orders) && w.orders.contains(p) = false {
-            f = get(context.orders, i2u(p));
-            if (f.smaller = light && f.greater = other) || (f.smaller = other && f.greater = light) {
-                w.slice.orders.push(clone(f));
-                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-                w.orders.insert(p);
+        if p < size(context.orders) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.orders.contains(pi) = false {
+                f = get(context.orders, p);
+                if (f.smaller = light && f.greater = other) || (f.smaller = other && f.greater = light) {
+                    w.slice.orders.push(clone(f));
+                    w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                    w.orders.insert(pi);
+                };
             };
         };
     };
@@ -1240,12 +1260,15 @@ fn linkConstants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex,
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.different) && w.different.contains(p) = false {
-            f = get(context.different, i2u(p));
-            if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
-                w.slice.different.push(clone(f));
-                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-                w.different.insert(p);
+        if p < size(context.different) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.different.contains(pi) = false {
+                f = get(context.different, p);
+                if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
+                    w.slice.different.push(clone(f));
+                    w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                    w.different.insert(pi);
+                };
             };
         };
     };
@@ -1253,12 +1276,15 @@ fn linkConstants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex,
     for k in 0..size(positions) {
         p = get(positions, k);
         w = GoalSlice { operations: w.operations + 1, admitted: w.admitted + 1, ..w };
-        if p >= 0 && i2u(p) < size(context.differences) && w.differences.contains(p) = false {
-            f = get(context.differences, i2u(p));
-            if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
-                w.slice.differences.push(clone(f));
-                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-                w.differences.insert(p);
+        if p < size(context.differences) && p <= 9223372036854775807usize {
+            pi = p.toI64();
+            if w.differences.contains(pi) = false {
+                f = get(context.differences, p);
+                if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
+                    w.slice.differences.push(clone(f));
+                    w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                    w.differences.insert(pi);
+                };
             };
         };
     };
@@ -1281,17 +1307,22 @@ fn chainSlice(context: &ValidatorContext, index: &FactIndex, seeds: &List<I64>, 
 fn chainPairs(given: ChainSeeds, context: &ValidatorContext, index: &FactIndex, term: I64, limit: I64, depth: I64) -> ChainSeeds [{ affirm depth >= 0; }] [{ }] shrinks depth {
     ChainSeeds { walk: w, fs: fs, bs: bs } = given;
     made = [];
-    at = index.applications.first.lookup(term, -1);
+    atOpt = index.applications.first.get(term);
     walked = 0usize;
     linkCount = size(index.applications.items);
     room = w.admitted < limit;
-    while at >= 0 && i2u(at) < size(index.applications.items) && walked < linkCount && room [{ affirm walked <= linkCount; }] shrinks linkCount - walked {
+    while (atOpt is Option::Some) && walked < linkCount && room [{ affirm walked <= linkCount; }] shrinks linkCount - walked {
+        at = (atOpt as Option::Some).value;
         w = GoalSlice { admitted: w.admitted + 1, operations: w.operations + 1, ..w };
-        p = get(index.applications.items, i2u(at));
-        if p >= 0 && i2u(p) < size(context.applications) {
-            if get(context.applications, i2u(p)).id = term { made.push(clone(get(context.applications, i2u(p)))); };
+        if at < size(index.applications.items) {
+            p = get(index.applications.items, at);
+            if p < size(context.applications) {
+                if get(context.applications, p).id = term { made.push(clone(get(context.applications, p))); };
+            };
+            atOpt = optUSizeAt(index.applications.next, at);
+        } else {
+            atOpt = Option::None;
         };
-        at = intAt(index.applications.next, at, -1);
         walked = walked + 1;
         room = w.admitted < limit;
     };
@@ -1323,12 +1354,12 @@ fn smaller(a: I64, b: I64, lo: I64) -> I64 [{ affirm a > lo; affirm b > lo; }] [
 // indices in strictly ascending context order without sorting.
 fn inContextOrder(context: &ValidatorContext, w: &GoalSlice) -> ValidatorContext {
     out = ValidatorContext { equalities: [], applications: [], constants: clone(w.slice.constants), orders: [], different: [], variants: [], fieldFunctions: clone(context.fieldFunctions), constructorFunctions: clone(context.constructorFunctions), constructorFields: clone(context.constructorFields), differences: [] };
-    for p in w.equalities.toList() { if p >= 0 && i2u(p) < size(context.equalities) { out.equalities.push(clone(get(context.equalities, i2u(p)))); }; };
-    for p in w.applications.toList() { if p >= 0 && i2u(p) < size(context.applications) { out.applications.push(clone(get(context.applications, i2u(p)))); }; };
-    for p in w.orders.toList() { if p >= 0 && i2u(p) < size(context.orders) { out.orders.push(clone(get(context.orders, i2u(p)))); }; };
-    for p in w.different.toList() { if p >= 0 && i2u(p) < size(context.different) { out.different.push(clone(get(context.different, i2u(p)))); }; };
-    for p in w.variants.toList() { if p >= 0 && i2u(p) < size(context.variants) { out.variants.push(clone(get(context.variants, i2u(p)))); }; };
-    for p in w.differences.toList() { if p >= 0 && i2u(p) < size(context.differences) { out.differences.push(clone(get(context.differences, i2u(p)))); }; };
+    for p in w.equalities.toList() { if p >= 0 { pu = p.toUSize(); if pu < size(context.equalities) { out.equalities.push(clone(get(context.equalities, pu))); }; }; };
+    for p in w.applications.toList() { if p >= 0 { pu = p.toUSize(); if pu < size(context.applications) { out.applications.push(clone(get(context.applications, pu))); }; }; };
+    for p in w.orders.toList() { if p >= 0 { pu = p.toUSize(); if pu < size(context.orders) { out.orders.push(clone(get(context.orders, pu))); }; }; };
+    for p in w.different.toList() { if p >= 0 { pu = p.toUSize(); if pu < size(context.different) { out.different.push(clone(get(context.different, pu))); }; }; };
+    for p in w.variants.toList() { if p >= 0 { pu = p.toUSize(); if pu < size(context.variants) { out.variants.push(clone(get(context.variants, pu))); }; }; };
+    for p in w.differences.toList() { if p >= 0 { pu = p.toUSize(); if pu < size(context.differences) { out.differences.push(clone(get(context.differences, pu))); }; }; };
     return out;
 };
 
@@ -1338,47 +1369,60 @@ fn followChain(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, f
     seen = HashSet::new();
     seen.insert(start);
     head = 0usize;
-    bound = i2u(lastRung());
+    bound = lastRung().toUSize();
     room = w.admitted < limit;
     while head < size(queue) && head < bound && room [{ affirm head <= bound; }] shrinks bound - head {
         b = intAtU(queue, head, start);
-        at = index.applications.first.lookup(b, -1);
+        atOpt = index.applications.first.get(b);
         walked = 0usize;
         linkCount = size(index.applications.items);
-        while at >= 0 && i2u(at) < size(index.applications.items) && walked < linkCount && room [{ affirm walked <= linkCount; }] shrinks linkCount - walked {
+        while (atOpt is Option::Some) && walked < linkCount && room [{ affirm walked <= linkCount; }] shrinks linkCount - walked {
+            at = (atOpt as Option::Some).value;
             w = GoalSlice { admitted: w.admitted + 1, operations: w.operations + 1, ..w };
-            p = get(index.applications.items, i2u(at));
-            if p >= 0 && i2u(p) < size(context.applications) {
-                a = get(context.applications, i2u(p));
-                if sameValidatorFn(a.function, f) && size(a.arguments) = 1 && a.id != b {
-                    if w.admitted + index.weights.lookup(a.id, 0) <= limit { w = expandTerm(w, context, index, a.id); };
-                };
-                if a.id = b {
-                    for x in a.arguments {
-                        if seen.contains(x) = false && index.constantAt.contains(x) = false { seen.insert(x); queue.push(x); };
+            if at < size(index.applications.items) {
+                p = get(index.applications.items, at);
+                if p < size(context.applications) {
+                    a = get(context.applications, p);
+                    if sameValidatorFn(a.function, f) && size(a.arguments) = 1 && a.id != b {
+                        if w.admitted + index.weights.lookup(a.id, 0) <= limit { w = expandTerm(w, context, index, a.id); };
+                    };
+                    if a.id = b {
+                        for x in a.arguments {
+                            if seen.contains(x) = false && index.constantAt.contains(x) = false { seen.insert(x); queue.push(x); };
+                        };
                     };
                 };
+                atOpt = optUSizeAt(index.applications.next, at);
+            } else {
+                atOpt = Option::None;
             };
-            at = intAt(index.applications.next, at, -1);
             walked = walked + 1;
             room = w.admitted < limit;
         };
-        at = index.equalities.first.lookup(b, -1);
+        atOpt = index.equalities.first.get(b);
         walked = 0usize;
         linkCount = size(index.equalities.items);
-        while at >= 0 && i2u(at) < size(index.equalities.items) && walked < linkCount && room [{ affirm walked <= linkCount; }] shrinks linkCount - walked {
+        while (atOpt is Option::Some) && walked < linkCount && room [{ affirm walked <= linkCount; }] shrinks linkCount - walked {
+            at = (atOpt as Option::Some).value;
             w = GoalSlice { admitted: w.admitted + 1, operations: w.operations + 1, ..w };
-            p = get(index.equalities.items, i2u(at));
-            if p >= 0 && i2u(p) < size(context.equalities) && w.admitted + 2 * termCost() <= limit && w.equalities.contains(p) = false {
-                e = get(context.equalities, i2u(p));
-                w.slice.equalities.push(clone(e));
-                w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
-                w.equalities.insert(p);
-                other = e.left;
-                if other = b { other = e.right; };
-                if seen.contains(other) = false { seen.insert(other); queue.push(other); };
+            if at < size(index.equalities.items) {
+                p = get(index.equalities.items, at);
+                if p < size(context.equalities) && p <= 9223372036854775807usize && w.admitted + 2 * termCost() <= limit {
+                    pi = p.toI64();
+                    if w.equalities.contains(pi) = false {
+                        e = get(context.equalities, p);
+                        w.slice.equalities.push(clone(e));
+                        w = GoalSlice { admitted: w.admitted + 2 * termCost(), ..w };
+                        w.equalities.insert(pi);
+                        other = e.left;
+                        if other = b { other = e.right; };
+                        if seen.contains(other) = false { seen.insert(other); queue.push(other); };
+                    };
+                };
+                atOpt = optUSizeAt(index.equalities.next, at);
+            } else {
+                atOpt = Option::None;
             };
-            at = intAt(index.equalities.next, at, -1);
             walked = walked + 1;
             room = w.admitted < limit;
         };
@@ -1430,16 +1474,20 @@ fn valueNear(context: &ValidatorContext, index: &FactIndex, term: I64) -> Intege
 };
 
 // The items on the first links of a key, at most cap of them, oldest first
-fn linkedWithin(links: &HullLinks, key: I64, cap: I64) -> List<I64> {
+fn linkedWithin(links: &HullLinks, key: I64, cap: USize) -> List<USize> {
     taken = [];
-    if cap <= 0 { return taken; };
-    capU = i2u(cap);
-    at = links.first.lookup(key, -1);
+    if cap = 0usize { return taken; };
+    atOpt = links.first.get(key);
     walked = 0usize;
     linkCount = size(links.items);
-    while at >= 0 && i2u(at) < size(links.items) && walked < linkCount && walked < capU [{ affirm walked <= linkCount; }] shrinks linkCount - walked {
-        taken.push(get(links.items, i2u(at)));
-        at = intAt(links.next, at, -1);
+    while (atOpt is Option::Some) && walked < linkCount && walked < cap [{ affirm walked <= linkCount; }] shrinks linkCount - walked {
+        at = (atOpt as Option::Some).value;
+        if at < size(links.items) {
+            taken.push(get(links.items, at));
+            atOpt = optUSizeAt(links.next, at);
+        } else {
+            atOpt = Option::None;
+        };
         walked = walked + 1;
     };
     return taken;
@@ -1453,9 +1501,9 @@ fn nearApplications(context: &ValidatorContext, index: &FactIndex, term: I64) ->
     terms = HashSet::new();
     terms.insert(term);
     order = [term];
-    for p in linkedWithin(index.equalities, term, firstRung()) {
-        if p >= 0 && i2u(p) < size(context.equalities) {
-            e = get(context.equalities, i2u(p));
+    for p in linkedWithin(index.equalities, term, firstRung().toUSize()) {
+        if p < size(context.equalities) {
+            e = get(context.equalities, p);
             other = e.left;
             if other = term { other = e.right; };
             if terms.contains(other) = false { terms.insert(other); order.push(other); };
@@ -1463,14 +1511,17 @@ fn nearApplications(context: &ValidatorContext, index: &FactIndex, term: I64) ->
     };
     applications = [];
     seen = BitSet::new();
-    room = firstRung();
+    room = firstRung().toUSize();
     for t in order {
-        if room > 0 {
+        if room > 0usize {
             positions = linkedWithin(index.applications, t, room);
-            room = room - u2i(size(positions));
+            nPos = size(positions);
+            room = if nPos < room { room - nPos } else { 0usize };
             for p in positions {
-                if p >= 0 && i2u(p) < size(context.applications) && seen.insert(p) {
-                    p4v16 = clone(get(context.applications, i2u(p))); applications.push(p4v16);
+                if p < size(context.applications) && p <= 9223372036854775807usize {
+                    if seen.insert(p.toI64()) {
+                        p4v16 = clone(get(context.applications, p)); applications.push(p4v16);
+                    };
                 };
             };
         };
