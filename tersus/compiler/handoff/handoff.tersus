@@ -1,3 +1,5 @@
+import std::core::storage { listPopValue };
+import std::sync::locks { OnceCell, OnceValue };
 import data::ast::ast { AstNode, AstEntries, AstEntry, AstProgram };
 import data::codec::codec { Parsed, Token };
 import data::reader::reader { nameValue, parseAstStr, tokenizeMirStr, transportNames };
@@ -235,15 +237,14 @@ fn parseLoweringStdStr<'a>(line: Str<'a>) -> List<String> ~ {
     let seen: HashSet<String> = HashSet::new();
     at = 2;
     for i in 0..n {
-        if at + 1 < size(&ts) {
-            if quotedAt(&ts, at) && textStrAt(&ts, at).same("std") && quotedAt(&ts, at + 1) {
-                subView = textStrAt(&ts, at + 1);
-                if hashSetInsertStr(&mut seen, subView) {
-                    out.push(subView.toString());
-                };
+        if at + 1 >= size(&ts) { return out; };
+        if quotedAt(&ts, at) && textStrAt(&ts, at).same("std") && quotedAt(&ts, at + 1) {
+            subView = textStrAt(&ts, at + 1);
+            if hashSetInsertStr(&mut seen, subView) {
+                out.push(subView.toString());
             };
-            at = at + 2;
         };
+        at = at + 2;
     };
     return out;
 };
@@ -259,6 +260,243 @@ fn formatModuleErr<'a>(label: Str<'a>, errText: &String) -> String ~ {
     d3 = out.pushStr(errText);
     return out;
 };
+
+// Frames borrow the reply by offset. Only the ordered framing pass advances the package cursor.
+struct ReplyFrame {
+    pkg: String, hasSub: Bool, sub: String, loweringStd: List<String>, ifaceLines: List<String>,
+    mirStart: Int, mirCount: Int, ownStart: Int, ownEnd: Int, payloadError: Option<String>
+};
+
+fn scanPayload<'a>(tv: Str<'a>, ls: &mut Lines, frame: &mut ReplyFrame) -> Option<String> writes(ls, frame) ~ {
+    n = tv.bytes.len;
+    if frame.mirCount > 0 {
+        for mi in 0..frame.mirCount {
+            if ls.pos >= n { return Option::Some { value: String::fromStr("ownership handoff: malformed mir count") }; };
+            skip = ls.nextLine(tv);
+        };
+    };
+    if ls.pos < n {
+        peekPos = ls.pos;
+        peekLine = ls.nextLine(tv);
+        if peekLine.same("ownership") {
+            if ls.pos >= n { return Option::Some { value: String::fromStr("ownership handoff: missing ownership data header") }; };
+            ohLine = ls.nextLine(tv);
+            ohTok = tokenizeMirStr(ohLine);
+            if ohTok.out is Option::None { return Option::Some { value: String::fromStr("ownership handoff: malformed ownership data header") }; };
+            oh = (ohTok.out as Option::Some).value;
+            ownN = integerAt(&oh, 1);
+            if size(&oh) != 2 || !wordIs(&oh, 0, "data") || ownN is Option::None {
+                return Option::Some { value: String::fromStr("ownership handoff: malformed ownership data count") };
+            };
+            ownNV = (ownN as Option::Some).value;
+            if ownNV <= 0 || ownNV > n - ls.pos {
+                return Option::Some { value: String::fromStr("ownership handoff: malformed ownership data count") };
+            };
+            frame.ownStart = ls.pos;
+            for oi in 0..ownNV {
+                if ls.pos >= n {
+                    return Option::Some { value: String::fromStr("ownership handoff: malformed ownership data count") };
+                };
+                dSkip = ls.nextLine(tv);
+            };
+            frame.ownEnd = ls.pos;
+        } else {
+            if peekPos >= 0 { ls.pos = peekPos; };
+        };
+    };
+    if ls.pos < n {
+        peekPos2 = ls.pos;
+        peekLine2 = ls.nextLine(tv);
+        if !peekLine2.startsWith("libraries ") {
+            if peekPos2 >= 0 { ls.pos = peekPos2; };
+        };
+    };
+    return Option::None;
+};
+
+fn frameErr(msg: String) -> Result<Bool, String> ~ { return Result::Err { error: msg }; };
+
+// A framing refusal belongs *after* every preceding frame, including pending decodes.
+fn frameBatch<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, frames: &mut List<ReplyFrame>) -> Result<Bool, String> writes(ls, frames) ~ {
+    n = tv.bytes.len;
+    while ls.pos < n && size(frames) < 4 [{ affirm n = tv.bytes.len; }] ~ {
+        line = ls.nextLine(tv);
+        if line.same("end") {
+            if ls.pos < n { return frameErr(String::fromStr("ownership handoff: trailing lines after end")); };
+            return Result::Ok { value: true };
+        };
+        if line.startsWith("notLoaded ") || line.startsWith("refused ") || line.startsWith("unmodelled ") {
+            return frameErr(extractQuotedErrorStr(line));
+        };
+        modTok = tokenizeMirStr(line);
+        if modTok.out is Option::None { return frameErr(String::fromStr("ownership handoff: malformed module line")); };
+        mt = (modTok.out as Option::Some).value;
+        if size(&mt) != 3 || !wordIs(&mt, 0, "module") || !quotedAt(&mt, 1) {
+            return frameErr("ownership handoff: expected module header, got ".concat(line));
+        };
+        pkg = textAt(&mt, 1);
+        hasSub = false;
+        sub = String::new();
+        if wordIs(&mt, 2, "none") {
+            hasSub = false;
+        } else if quotedAt(&mt, 2) {
+            hasSub = true;
+            sub = textAt(&mt, 2);
+        } else {
+            return frameErr(String::fromStr("ownership handoff: malformed module submodule"));
+        };
+        if ls.pos >= n {
+            return frameErr(String::fromStr("ownership handoff: missing lowering line"));
+        };
+        lowLine = ls.nextLine(tv);
+        if !lowLine.startsWith("lowering ") {
+            return frameErr(String::fromStr("ownership handoff: missing lowering line"));
+        };
+        loweringStd = parseLoweringStdStr(lowLine);
+        if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: truncated after lowering")); };
+        statusLine = ls.nextLine(tv);
+        if !statusLine.same("accepted") {
+            errText = extractQuotedErrorStr(statusLine);
+            labelCow = renderModLabelCow(&pkg, hasSub, &sub);
+            lv = labelCow.asStr();
+            if lv.bytes.len > 0 {
+                return frameErr(formatModuleErr(lv, &errText));
+            };
+            return frameErr(errText);
+        };
+        if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: missing interface block")); };
+        let ifaceLines: List<String> = [];
+        ifaceHdr = ls.nextLine(tv);
+        if ifaceHdr.same("interface none") {
+        } else if ifaceHdr.same("interface") {
+            if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: missing interface data header")); };
+            ihLine = ls.nextLine(tv);
+            ihTok = tokenizeMirStr(ihLine);
+            if ihTok.out is Option::None { return frameErr(String::fromStr("ownership handoff: malformed interface data header")); };
+            ih = (ihTok.out as Option::Some).value;
+            inN = integerAt(&ih, 1);
+            if size(&ih) != 2 || !wordIs(&ih, 0, "data") || inN is Option::None {
+                return frameErr(String::fromStr("ownership handoff: malformed interface data count"));
+            };
+            inNV = (inN as Option::Some).value;
+            if inNV < 0 || inNV > n - ls.pos {
+                return frameErr(String::fromStr("ownership handoff: malformed interface data count"));
+            };
+            if keepIface && inNV > 0 {
+                ifaceLines = List::withCapacity(inNV);
+            };
+            for ii in 0..inNV {
+                if ls.pos >= n {
+                    return frameErr(String::fromStr("ownership handoff: malformed interface data count"));
+                };
+                il = ls.nextLine(tv);
+                if keepIface { ifaceLines.push(il.toString()); };
+            };
+        } else {
+            return frameErr(String::fromStr("ownership handoff: unexpected interface section"));
+        };
+
+        if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: missing mir block")); };
+        mirHdrLine = ls.nextLine(tv);
+        if mirHdrLine.startsWith("mir refused ") {
+            return frameErr(extractQuotedErrorStr(mirHdrLine));
+        };
+        mhTok = tokenizeMirStr(mirHdrLine);
+        if mhTok.out is Option::None { return frameErr(String::fromStr("ownership handoff: malformed mir header")); };
+        mh = (mhTok.out as Option::Some).value;
+        mirN = integerAt(&mh, 1);
+        if size(&mh) != 2 || !wordIs(&mh, 0, "mir") || mirN is Option::None {
+            return frameErr(String::fromStr("ownership handoff: malformed mir count"));
+        };
+        mirNV = (mirN as Option::Some).value;
+        if mirNV <= 0 || mirNV > n - ls.pos {
+            return frameErr(String::fromStr("ownership handoff: malformed mir count"));
+        };
+        frame = ReplyFrame { pkg: pkg, hasSub: hasSub, sub: sub, loweringStd: loweringStd, ifaceLines: ifaceLines,
+            mirStart: ls.pos, mirCount: mirNV, ownStart: 0, ownEnd: 0, payloadError: Option::None };
+        err = scanPayload(tv, ls, &mut frame);
+        failed = err is Option::Some;
+        frame.payloadError = err;
+        frames.push(frame);
+        if failed { return Result::Ok { value: false }; };
+    };
+    if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: package reply missing end")); };
+    return Result::Ok { value: false };
+};
+
+fn decodeFrame(text: &String, frame: &ReplyFrame) -> HandoffResult ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    mirNV = frame.mirCount;
+    if frame.mirStart < 0 || mirNV <= 0 { return handoffErr(String::fromStr("ownership handoff: malformed mir count")); };
+    ls = Lines { pos: frame.mirStart };
+    let mirRows: List<List<Token>> = List::withCapacity(mirNV);
+    for mi in 0..mirNV {
+        if ls.pos >= n {
+            return handoffErr(String::fromStr("ownership handoff: malformed mir count"));
+        };
+        ml = ls.nextLine(tv);
+        mtok = tokenizeMirStr(ml);
+        if mtok.out is Option::None { return handoffErr(String::fromStr("ownership handoff: could not tokenize MIR3")); };
+        mirRows.push((mtok.out as Option::Some).value);
+    };
+    // A bad MIR token precedes a truncated block or bad ownership header, but fullAt follows both.
+    if frame.payloadError is Option::Some { return handoffErr(clone((frame.payloadError as Option::Some).value)); };
+    ownStart = frame.ownStart;
+    ownEnd = frame.ownEnd;
+    hasOwnership = ownEnd > ownStart;
+    ast = if hasOwnership && ownStart >= 0 && ownStart <= ownEnd && ownEnd <= n {
+        ownSlice = tv.sub(ownStart, ownEnd);
+        parseAstStr(ownSlice)
+    } else {
+        Parsed<AstProgram> { out: Option::None, pos: 0 }
+    };
+    labelCow = renderModLabelCow(&frame.pkg, frame.hasSub, &frame.sub);
+    lv = labelCow.asStr();
+    return applyOwnershipHandoffCore(lv, mirRows, hasOwnership, ast);
+};
+
+// Thread creation can fail without running the closure. Join only a zero-byte result;
+// each worker publishes its owned result into a separate, initially empty cell.
+fn launchDecodes(text: &String, frames: &List<ReplyFrame>, cells: &List<OnceCell<HandoffResult>>, i: Int) -> () ~ {
+    j = size(cells) - 1 - i;
+    if i < 0 || i >= size(frames) || j < 0 || j >= size(cells) { return (); };
+    frame = &get(frames, i);
+    cell = &get(cells, j);
+    if i + 1 = size(frames) {
+        published = cell.set(decodeFrame(text, frame));
+        return ();
+    };
+    worker = Thread::spawn(fn(self) -> () ~ {
+        published = cell.set(decodeFrame(text, frame));
+        return ();
+    });
+    rest = launchDecodes(text, frames, cells, i + 1);
+    return worker.join();
+};
+
+fn decodeBatch(text: &String, frames: &List<ReplyFrame>, batchBytes: Int) -> List<HandoffResult> ~ {
+    // Keep tiny batches serial and cap the wire data behind concurrent token buffers.
+    count = size(frames);
+    let cells: List<OnceCell<HandoffResult>> = [];
+    if count >= 2 && count <= 4 && batchBytes >= 262144 && batchBytes <= 25165824 {
+        for i in 0..count { cells.push(OnceCell::new()); };
+        joined = launchDecodes(text, frames, &cells, 0);
+    };
+    let out: List<HandoffResult> = [];
+    for frame in frames {
+        // Pop in wire order after every join. An empty cell means no result was published.
+        got = if size(&cells) > 0 {
+            (cells, cell) = listPopValue(cells);
+            cell.intoInner()
+        } else { OnceValue::Empty };
+        res = if got is OnceValue::Value { (got as OnceValue::Value).value } else { decodeFrame(text, frame) };
+        if !res.ok { return [res]; };
+        out.push(res);
+    };
+    return out;
+};
+
 fn parsePackageReplyText(text: &String) -> ReplyParseResult ~ {
     return parsePackageReplyTextWithIface(text, false);
 };
@@ -280,162 +518,26 @@ fn parsePackageReplyTextWithIface(text: &String, keepIface: Bool) -> ReplyParseR
         return replyErr("elaborator error: ".concat(firstLine));
     };
     let units: List<ElaboratedUnit> = [];
-    while ls.pos < n [{ affirm n = tv.bytes.len; }] ~ {
-        line = ls.nextLine(tv);
-        if line.same("end") {
-            if ls.pos < n { return replyErr(String::fromStr("ownership handoff: trailing lines after end")); };
-            return ReplyParseResult { ok: true, error: String::new(), units: units };
+    while ls.pos < n ~ {
+        let frames: List<ReplyFrame> = [];
+        start = ls.pos;
+        status = frameBatch(tv, &mut ls, keepIface, &mut frames);
+        results = decodeBatch(text, &frames, ls.pos - start);
+        for res in &results { if !res.ok { return replyErr(clone(res.error)); }; };
+        if status is Result::Err { return replyErr((status as Result::Err).error); };
+        if size(&frames) != size(&results) { return replyErr(String::fromStr("ownership handoff: incomplete decode batch")); };
+        let rev: List<ElaboratedUnit> = [];
+        while size(&frames) > 0 && size(&results) > 0 ~ {
+            (results, res) = listPopValue(results);
+            (frames, frame) = listPopValue(frames);
+            rev.push(ElaboratedUnit { pkg: frame.pkg, hasSub: frame.hasSub, sub: frame.sub,
+                program: res.program, loweringStd: frame.loweringStd, ifaceLines: frame.ifaceLines });
         };
-        if line.startsWith("notLoaded ") || line.startsWith("refused ") || line.startsWith("unmodelled ") {
-            return replyErr(extractQuotedErrorStr(line));
+        while size(&rev) > 0 ~ {
+            (rev, unit) = listPopValue(rev);
+            units.push(unit);
         };
-        modTok = tokenizeMirStr(line);
-        if modTok.out is Option::None { return replyErr(String::fromStr("ownership handoff: malformed module line")); };
-        mt = (modTok.out as Option::Some).value;
-        if size(&mt) != 3 || !wordIs(&mt, 0, "module") || !quotedAt(&mt, 1) {
-            return replyErr("ownership handoff: expected module header, got ".concat(line));
-        };
-        pkg = textAt(&mt, 1);
-        hasSub = false;
-        sub = String::new();
-        if wordIs(&mt, 2, "none") {
-            hasSub = false;
-        } else if quotedAt(&mt, 2) {
-            hasSub = true;
-            sub = textAt(&mt, 2);
-        } else {
-            return replyErr(String::fromStr("ownership handoff: malformed module submodule"));
-        };
-        if ls.pos >= n {
-            return replyErr(String::fromStr("ownership handoff: missing lowering line"));
-        };
-        lowLine = ls.nextLine(tv);
-        if !lowLine.startsWith("lowering ") {
-            return replyErr(String::fromStr("ownership handoff: missing lowering line"));
-        };
-        loweringStd = parseLoweringStdStr(lowLine);
-        if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: truncated after lowering")); };
-        statusLine = ls.nextLine(tv);
-        if !statusLine.same("accepted") {
-            errText = extractQuotedErrorStr(statusLine);
-            labelCow = renderModLabelCow(&pkg, hasSub, &sub);
-            lv = labelCow.asStr();
-            if lv.bytes.len > 0 {
-                return replyErr(formatModuleErr(lv, &errText));
-            };
-            return replyErr(errText);
-        };
-        if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: missing interface block")); };
-        let ifaceLines: List<String> = [];
-        ifaceHdr = ls.nextLine(tv);
-        if ifaceHdr.same("interface none") {
-        } else if ifaceHdr.same("interface") {
-            if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: missing interface data header")); };
-            ihLine = ls.nextLine(tv);
-            ihTok = tokenizeMirStr(ihLine);
-            if ihTok.out is Option::None { return replyErr(String::fromStr("ownership handoff: malformed interface data header")); };
-            ih = (ihTok.out as Option::Some).value;
-            inN = integerAt(&ih, 1);
-            if size(&ih) != 2 || !wordIs(&ih, 0, "data") || inN is Option::None {
-                return replyErr(String::fromStr("ownership handoff: malformed interface data count"));
-            };
-            inNV = (inN as Option::Some).value;
-            if inNV < 0 || inNV > n - ls.pos {
-                return replyErr(String::fromStr("ownership handoff: malformed interface data count"));
-            };
-            if keepIface && inNV > 0 {
-                ifaceLines = List::withCapacity(inNV);
-            };
-            for ii in 0..inNV {
-                if ls.pos >= n {
-                    return replyErr(String::fromStr("ownership handoff: malformed interface data count"));
-                };
-                il = ls.nextLine(tv);
-                if keepIface { ifaceLines.push(il.toString()); };
-            };
-        } else {
-            return replyErr(String::fromStr("ownership handoff: unexpected interface section"));
-        };
-
-        if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: missing mir block")); };
-        mirHdrLine = ls.nextLine(tv);
-        if mirHdrLine.startsWith("mir refused ") {
-            return replyErr(extractQuotedErrorStr(mirHdrLine));
-        };
-        mhTok = tokenizeMirStr(mirHdrLine);
-        if mhTok.out is Option::None { return replyErr(String::fromStr("ownership handoff: malformed mir header")); };
-        mh = (mhTok.out as Option::Some).value;
-        mirN = integerAt(&mh, 1);
-        if size(&mh) != 2 || !wordIs(&mh, 0, "mir") || mirN is Option::None {
-            return replyErr(String::fromStr("ownership handoff: malformed mir count"));
-        };
-        mirNV = (mirN as Option::Some).value;
-        if mirNV <= 0 || mirNV > n - ls.pos {
-            return replyErr(String::fromStr("ownership handoff: malformed mir count"));
-        };
-        let mirRows: List<List<Token>> = List::withCapacity(mirNV);
-        for mi in 0..mirNV {
-            if ls.pos >= n {
-                return replyErr(String::fromStr("ownership handoff: malformed mir count"));
-            };
-            ml = ls.nextLine(tv);
-            mtok = tokenizeMirStr(ml);
-            if mtok.out is Option::None { return replyErr(String::fromStr("ownership handoff: could not tokenize MIR3")); };
-            mirRows.push((mtok.out as Option::Some).value);
-        };
-
-        hasOwnership = false;
-        ownStart = ls.pos;
-        ownEnd = ls.pos;
-        if ls.pos < n {
-            peekPos = ls.pos;
-            peekLine = ls.nextLine(tv);
-            if peekLine.same("ownership") {
-                if ls.pos >= n { return replyErr(String::fromStr("ownership handoff: missing ownership data header")); };
-                ohLine = ls.nextLine(tv);
-                ohTok = tokenizeMirStr(ohLine);
-                if ohTok.out is Option::None { return replyErr(String::fromStr("ownership handoff: malformed ownership data header")); };
-                oh = (ohTok.out as Option::Some).value;
-                ownN = integerAt(&oh, 1);
-                if size(&oh) != 2 || !wordIs(&oh, 0, "data") || ownN is Option::None {
-                    return replyErr(String::fromStr("ownership handoff: malformed ownership data count"));
-                };
-                ownNV = (ownN as Option::Some).value;
-                if ownNV <= 0 || ownNV > n - ls.pos {
-                    return replyErr(String::fromStr("ownership handoff: malformed ownership data count"));
-                };
-                hasOwnership = true;
-                ownStart = ls.pos;
-                for oi in 0..ownNV {
-                    if ls.pos >= n {
-                        return replyErr(String::fromStr("ownership handoff: malformed ownership data count"));
-                    };
-                    dSkip = ls.nextLine(tv);
-                };
-                ownEnd = ls.pos;
-            } else {
-                if peekPos >= 0 { ls.pos = peekPos; };
-            };
-        };
-        if ls.pos < n {
-            peekPos2 = ls.pos;
-            peekLine2 = ls.nextLine(tv);
-            if !peekLine2.startsWith("libraries ") {
-                if peekPos2 >= 0 { ls.pos = peekPos2; };
-            };
-        };
-
-        ast = if hasOwnership && ownStart >= 0 && ownStart <= ownEnd && ownEnd <= n {
-            ownSlice = tv.sub(ownStart, ownEnd);
-            parseAstStr(ownSlice)
-        } else {
-            Parsed<AstProgram> { out: Option::None, pos: 0 }
-        };
-        labelCow = renderModLabelCow(&pkg, hasSub, &sub);
-        lv = labelCow.asStr();
-        res = applyOwnershipHandoffCore(lv, mirRows, hasOwnership, ast);
-        if !res.ok { return replyErr(res.error); };
-        units.push(ElaboratedUnit { pkg: pkg, hasSub: hasSub, sub: sub, program: res.program, loweringStd: loweringStd, ifaceLines: ifaceLines });
+        if (status as Result::Ok).value { return ReplyParseResult { ok: true, error: String::new(), units: units }; };
     };
     return replyErr(String::fromStr("ownership handoff: package reply missing end"));
 };

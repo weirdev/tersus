@@ -1,3 +1,4 @@
+import std::env { arg };
 import std::process { id };
 import std::fs::fs { symlink };
 import std::sys::mem { rtStateWordCount, slotThreadsStarted };
@@ -43,6 +44,7 @@ import data::validator::verdict {
     outcomeToCode, parseVerdictInts
 };
 import compiler::os { ExecOut, Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
+import compiler::handoff { parsePackageReplyTextWithIface };
 import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
 import std::future::future { blockOn };
 import compiler::bootstrap::abi { runtimeAbiIr };
@@ -2371,7 +2373,94 @@ fn testLegacyNativeCalls(tool: &String, repo: &String) -> String ~ {
     return String::new();
 };
 
+fn replyRefuses(text: &String, keep: Bool, expected: &String) -> Bool ~ {
+    parsed = parsePackageReplyTextWithIface(text, keep);
+    return !parsed.ok && size(&parsed.units) = 0 && parsed.error = *expected;
+};
+
+fn testReplyBatch(mir: &String, rows: Int, keep: Bool, scenario: &String) -> Int ~ {
+    // Pad the first MIR line to exercise the parallel path without a large fixture.
+    spaces = String::fromStr(" ");
+    for i in 0..18 { copy = clone(spaces); d = spaces.pushStr(&copy); };
+    prefix = String::fromStr("tersus-elaborated 1\n");
+    count = String::fromInt(rows);
+    own = String::fromStr("ownership\ndata 5\ntersus-ast 2 ownership\nEntriesEnd\nEntriesEnd\nOwnershipFacts 0 1\nroot 2\n");
+    for i in 0..5 {
+        idx = String::fromInt(i);
+        d = prefix.pushStrView("module \"pkg\" \"");
+        d = prefix.pushStr(&idx);
+        d = prefix.pushStrView("\"\nlowering 3 \"std\" \"x\" \"pkg\" \"y\" \"std\" \"x\"\naccepted\ninterface\ndata 1\n");
+        d = prefix.pushStr(&idx);
+        d = prefix.pushStrView("\nmir ");
+        d = prefix.pushStr(&count);
+        d = prefix.pushStrView("\n");
+        if i = 0 { d = prefix.pushStr(&spaces); };
+        frameMir = replaceFirst(mir, String::fromStr("const int 42"), "const int ".concatString(&idx));
+        d = prefix.pushStr(&frameMir);
+        if i != 1 { d = prefix.pushStr(&own); };
+        if i = 0 && !scenario.eqStr("ordered") {
+            cut = clone(prefix).concatStr("module \"bad\" none\nlowering 0\naccepted\ninterface none\nmir 1\n");
+            expected = String::fromStr("ownership handoff: could not read lowered MIR3");
+            if scenario.eqStr("competing") {
+                d = cut.pushStrView("invalid\nmodule \"b\" none\nlowering 0\naccepted\ninterface none\nmir 1\n\"\nmodule \"c\" none\nlowering 0\naccepted\ninterface none\nmir 1\ninvalid\nend\n");
+            } else if scenario.eqStr("refusal") {
+                d = cut.pushStrView("invalid\nrefused \"later\"\n");
+            } else if scenario.eqStr("token") {
+                d = cut.pushStrView("\"\nownership\n");
+                expected = String::fromStr("ownership handoff: could not tokenize MIR3");
+            } else if scenario.eqStr("header") {
+                d = cut.pushStrView("invalid\nownership\n");
+                expected = String::fromStr("ownership handoff: missing ownership data header");
+            } else { return fail(String::fromStr("unknown handoff scenario")); };
+            if !replyRefuses(&cut, keep, &expected) { return fail(&expected); };
+            return 0;
+        };
+        d = prefix.pushStrView("libraries 0\n");
+    };
+    d = prefix.pushStrView("end\n");
+    parsed = parsePackageReplyTextWithIface(&prefix, keep);
+    if !parsed.ok { return fail(&parsed.error); };
+    if size(&parsed.units) != 5 { return fail(String::fromStr("lost handoff units")); };
+    for i in 0..size(&parsed.units) {
+        u = get(&parsed.units, i);
+        blocks = &u.program.entry.blocks;
+        if size(blocks) != 1 || size(&get(blocks, 0).lines) = 0 {
+            return fail(String::fromStr("missing handoff entry block"));
+        };
+        assignment = get(&get(blocks, 0).lines, 0);
+        if size(&assignment) != 6 || get(&assignment, 5).text != String::fromInt(i) {
+            return fail(String::fromStr("handoff attached the wrong program to a module"));
+        };
+        if !u.pkg.eqStr("pkg") || !u.hasSub || u.sub != String::fromInt(i) || u.program.checked != (i != 1) ||
+           size(&u.loweringStd) != 1 || !get(&u.loweringStd, 0).eqStr("x") ||
+           (keep && (size(&u.ifaceLines) != 1 || get(&u.ifaceLines, 0) != u.sub)) || (!keep && size(&u.ifaceLines) != 0) {
+            return fail(String::fromStr("handoff module metadata or order changed"));
+        };
+    };
+    return 0;
+};
+
 fn testAll() -> Int ~ {
+    sampleMir3 = String::fromStr("tersus-mir 3\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" int\nblock 0\nassign 1 use const int 42\nghost dissolve none 0 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    sLines = splitLines(&sampleMir3);
+    mode = arg(0);
+    if mode is Option::Some && (mode as Option::Some).value.eqStr("--handoff-only") {
+        flag = arg(1);
+        which = arg(2);
+        if flag is Option::None || which is Option::None { return fail(String::fromStr("missing handoff arguments")); };
+        policy = (flag as Option::Some).value;
+        scenario = (which as Option::Some).value;
+        if !policy.eqStr("keep") && !policy.eqStr("drop") { return fail(String::fromStr("invalid interface policy")); };
+        rc = testReplyBatch(&sampleMir3, size(&sLines), policy.eqStr("keep"), &scenario);
+        if rc != 0 { return rc; };
+        "PASS ".print(); policy.print(); " ".print(); scenario.print(); "\n".print();
+        return 0;
+    };
+    cases = [String::fromStr("ordered"), String::fromStr("competing"), String::fromStr("refusal"), String::fromStr("token"), String::fromStr("header")];
+    for which in &cases {
+        if testReplyBatch(&sampleMir3, size(&sLines), false, which) != 0 || testReplyBatch(&sampleMir3, size(&sLines), true, which) != 0 { return 1; };
+    };
+
     abiErr = testNativeCallShape();
     if size(&abiErr.bytes) > 0 { return fail(&abiErr); };
     abiLayoutErr = testNativeLayoutSafety();
@@ -2583,12 +2672,10 @@ fn testAll() -> Int ~ {
     if wireRc != 0 { return wireRc; };
 
     // 7. Test std::io::Write MIR printers via Cursor + failing Write error propagation
-    sampleMir3 = String::fromStr("tersus-mir 3\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" int\nblock 0\nassign 1 use const int 42\nghost dissolve none 0 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
     for zFirst in [true, false] {
         rc = testMoveDeclarations(&sampleMir3, zFirst);
         if rc != 0 { return rc; };
     };
-    sLines = splitLines(&sampleMir3);
     let sRows: List<List<Token>> = [];
     for sl in &sLines {
         tk = tokenizeMir(sl);
