@@ -330,11 +330,27 @@ and return storage.
 box when called. Dropping either without a call drops its environment instead.
 `SendClosureOnce` is a distinct type for owned jobs. The compiler checks its
 capture while that capture is still typed, before erasing it into the box.
-It refuses `Rc<Int>` and `Arc<Cell<Int>>`, and conservatively refuses
-unclassified generated invariant state, including in owned `Cell` values.
-It cannot be made from an already boxed `ClosureOnce`. This type does not
-promise that a reference to the box can be shared across threads. Existing
-thread and pool APIs keep their current types and capture rules.
+It refuses `Rc<Int>`, `Arc<Cell<Int>>`, and generated invariant state whose
+transferability has not been established. It cannot be made from an already
+boxed `ClosureOnce`. This type does not promise that a reference to the box can
+be shared across threads. Existing thread and pool APIs keep their current
+types and capture rules.
+
+### Thread-safety bounds
+
+`T: Send` asks whether ownership of a value of type `T` can cross threads.
+`T: Sync` asks whether threads can safely share access through `&T`. The compiler
+derives these bounds; an explicit `impl Send` or `impl Sync` is refused.
+For example, a generic API that will hand ownership to a worker can declare
+`T: Send` instead of assuming that a move is enough.
+
+A bound does not extend a loan, change an allocator region, or grant permission
+to read memory. A fractional `Block<T>` can leave access on another thread,
+so moving the permission does not prove exclusive access to `T`. An ordinary
+`Cell<Int>` is not `Sync`. Erasing a callable into plain `ClosureOnce` does not
+establish a `Send` bound, even though existing thread APIs retain their previous
+checks. Use a checked `SendClosureOnce` when an explicit worker-box type is
+required.
 
 ```tersus
 fn scale(values: List<Int>, factor: Int) -> List<Int> {

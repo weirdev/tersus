@@ -1,0 +1,231 @@
+import data::codec::codec { ClosureMode, closureModeTag, isRegionParamName };
+import data::defs::defs { DefKind, LangItem, langItemRoleName };
+import data::transfer::transfer { TransferNeed, TransferVerdict, closureTransferVerdict, combineTransfer, fractionalTransferNeed, opaqueTransferAttr, sharedTransferNeed, transferMarkerName };
+import elaborate::core { ctorInfoRef, genericRef, instanceFieldsIn, typeCtorsRef };
+import elaborate::state { St, StrPair, TyKind, argAt, argsLen, instanceName, isLifetimeKind, kindOf, nameOf, namedTyIn, normalizeTyIn, parameterOwner, projOwnerKey, protocolIs, rSystemIn, resolve, sameTy, traitHasSuperInState, tyRef, zonk };
+
+fn evaluateTransfer(st: &mut St, t: Int, need: TransferNeed, fuel: Int) -> TransferVerdict writes(st) ~ {
+    let seen: List<(Int, TransferNeed)> = [];
+    savedTy = st.ty;
+    root = zonk(st, t);
+    verdict = transferType(st, root, need, &mut seen, fuel);
+    st.ty = savedTy;
+    return verdict;
+};
+
+fn hasTransferBound(st: &St, key: &String, need: TransferNeed) -> Bool ~ {
+    marker = transferMarkerName(need);
+    for b in &st.activeBounds {
+        if b.p = *key && traitHasSuperInState(st, &b.n, &marker, 8) { return true; };
+    };
+    // Pack destructuring installs element constraints as synthetic impls scoped to the definition.
+    owner = if key.startsWith("$proj ") { clone(*key) } else { parameterOwner(key) };
+    return st.defChecking && st.impls.contains(StrPair { a: marker.asStr(), b: owner.asStr() });
+};
+
+fn transferArg(st: &mut St, t: Int, need: TransferNeed, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    k = kindOf(st, resolve(st, t));
+    // Capability does not establish a lifetime, and symbolic sizes do not change access to a slot.
+    if isLifetimeKind(k) || k = TyKind::SizeConst || k = TyKind::SizeParam || k = TyKind::RegionSystem {
+        return TransferVerdict::Proved;
+    };
+    return transferType(st, t, need, seen, fuel);
+};
+
+fn transferType(st: &mut St, t: Int, need: TransferNeed, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    if st.status != 0 || fuel <= 0 { return TransferVerdict::Refused; };
+    if need = TransferNeed::Both {
+        owned = transferType(st, t, TransferNeed::Send, seen, fuel - 1);
+        if owned = TransferVerdict::Refused { return owned; };
+        shared = transferType(st, t, TransferNeed::Sync, seen, fuel - 1);
+        return combineTransfer(owned, shared);
+    };
+    r = resolve(st, t);
+    k = kindOf(st, r);
+    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float || k = TyKind::Fn {
+        return TransferVerdict::Proved;
+    };
+    if k = TyKind::Var || k = TyKind::RegionVar || k = TyKind::RegionParam || k = TyKind::SizeVar || k = TyKind::SizeAssoc {
+        return TransferVerdict::Deferred;
+    };
+    if k = TyKind::Param || k = TyKind::Proj {
+        key = if k = TyKind::Proj { projOwnerKey(st, r) } else { nameOf(st, r) };
+        if hasTransferBound(st, &key, need) { return TransferVerdict::Proved; };
+        return TransferVerdict::Deferred;
+    };
+    if k = TyKind::Closure {
+        tr = tyRef(st, r);
+        if !(tr is Option::Some) { return TransferVerdict::Refused; };
+        return closureTransferVerdict((*(tr as Option::Some).value).n = closureModeTag(ClosureMode::SendOnce), need);
+    };
+    if k = TyKind::Ref {
+        inner = argAt(st, r, 0);
+        return transferType(st, inner, sharedTransferNeed(), seen, fuel - 1);
+    };
+    if k = TyKind::Addr || k = TyKind::Block { return transferArgs(st, r, fractionalTransferNeed(), seen, fuel - 1); };
+    if k = TyKind::Tuple || k = TyKind::Array || k = TyKind::Uninit || k = TyKind::Forall {
+        return transferArgs(st, r, need, seen, fuel - 1);
+    };
+    if k = TyKind::Variant {
+        variant = nameOf(st, r);
+        info = ctorInfoRef(st, &variant);
+        if !(info is Option::Some) { return TransferVerdict::Refused; };
+        ctor = (info as Option::Some).value;
+        owner = (*ctor).ownerTy;
+        if owner < 0 {
+            base = clone((*ctor).owner);
+            owner = namedTyIn(st, base, []);
+        };
+        return transferType(st, owner, need, seen, fuel - 1);
+    };
+    if k = TyKind::Named {
+        base = nameOf(st, r);
+        if base.eqStr("Self") {
+            if hasTransferBound(st, &base, need) { return TransferVerdict::Proved; };
+            return TransferVerdict::Deferred;
+        };
+        return transferNamed(st, r, &base, need, seen, fuel - 1);
+    };
+    return TransferVerdict::Refused;
+};
+
+fn transferArgs(st: &mut St, ty: Int, need: TransferNeed, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    verdict = TransferVerdict::Proved;
+    for i in 0..argsLen(st, ty) {
+        a = argAt(st, ty, i);
+        sub = transferArg(st, a, need, seen, fuel);
+        verdict = combineTransfer(verdict, sub);
+        if verdict = TransferVerdict::Refused { return verdict; };
+    };
+    return verdict;
+};
+
+// A transitively imported type may not provide a protocol in the caller's scope.
+fn hasStorageLangItem(st: &St, base: &String, item: LangItem) -> Bool ~ {
+    if st.ownTypes.contains(base) { return protocolIs(st, langItemRoleName(item), base); };
+    i = st.defState.importedDefs.lookupIndex(base);
+    if i < 0 { return false; };
+    d = st.defState.importedDefs.valueRefAt(i);
+    if (*d).kind != DefKind::Struct || (*d).originDef >= 0 || (*d).canonicalName != *base { return false; };
+    evidence = (*d).langItem;
+    return evidence is Option::Some && (evidence as Option::Some).value = item;
+};
+
+fn transferSeen(st: &St, seen: &List<(Int, TransferNeed)>, ty: Int, need: TransferNeed) -> Bool ~ {
+    for v in seen {
+        if v.1 = need && sameTy(st, v.0, ty) { return true; };
+    };
+    return false;
+};
+
+fn transferAttrs(st: &St, base: &String) -> (Bool, Bool) ~ {
+    ai = st.declAttrs.lookupIndex(base);
+    if ai < 0 { return (false, false); };
+    if ai >= st.declAttrs.size() { return (true, false); };
+    attrs = st.declAttrs.valueRefAt(ai);
+    shares = false;
+    for i in 0..size(attrs) {
+        if i < size(attrs) {
+            a = &get(*attrs, i);
+            name = &(*a).name;
+            if name.eqStr("notSend") || opaqueTransferAttr(name) { return (true, false); };
+            if name.eqStr("sharesInner") { shares = true; };
+        };
+    };
+    return (false, shares);
+};
+
+fn transferFieldVerdict(st: &mut St, fields: &List<Int>, need: TransferNeed, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    verdict = TransferVerdict::Proved;
+    for i in 0..size(fields) {
+        if i < size(fields) {
+            field = get(*fields, i);
+            t = normalizeTyIn(st, field);
+            sub = transferArg(st, t, need, seen, fuel);
+            verdict = combineTransfer(verdict, sub);
+            if verdict = TransferVerdict::Refused { return verdict; };
+        };
+    };
+    return verdict;
+};
+
+fn transferNamed(st: &mut St, ty: Int, base: &String, need: TransferNeed, seen: &mut List<(Int, TransferNeed)>, fuel: Int) -> TransferVerdict ~ {
+    if transferSeen(st, seen, ty, need) { return TransferVerdict::Proved; };
+    seen.push((ty, need));
+    (refuse, shares) = transferAttrs(st, base);
+    if refuse { return TransferVerdict::Refused; };
+    fieldNeed = if shares { fractionalTransferNeed() } else { need };
+    // Storage permissions can be fractional; recognizing the provider only adds requirements.
+    argNeed = if hasStorageLangItem(st, base, LangItem::CellPerm) { fractionalTransferNeed() } else { fieldNeed };
+    if hasStorageLangItem(st, base, LangItem::RawCell) && need = TransferNeed::Sync { return TransferVerdict::Refused; };
+    verdict = transferArgs(st, ty, argNeed, seen, fuel);
+    if verdict = TransferVerdict::Refused { return verdict; };
+    (ok, fields) = transferFields(st, ty, base);
+    if !ok { return TransferVerdict::Refused; };
+    sub = transferFieldVerdict(st, &fields, fieldNeed, seen, fuel);
+    return combineTransfer(verdict, sub);
+};
+
+fn appendTransferFields(out: &mut List<Int>, fields: &List<Int>) -> Int writes(out) ~ {
+    for i in 0..size(fields) {
+        if i < size(fields) { out.push(get(*fields, i)); };
+    };
+    return 0;
+};
+
+fn transferConcreteFields(st: &St, names: &List<String>) -> (Bool, List<Int>) ~ {
+    fields = [];
+    for i in 0..size(names) {
+        if i < size(names) {
+            name = &get(*names, i);
+            info = ctorInfoRef(st, name);
+            if !(info is Option::Some) { return (false, []); };
+            ctor = (info as Option::Some).value;
+            dAppend = appendTransferFields(&mut fields, &(*ctor).types);
+        };
+    };
+    return (true, fields);
+};
+
+fn transferVariantFields(variants: &List<List<Int>>) -> List<Int> ~ {
+    fields = [];
+    for i in 0..size(variants) {
+        if i < size(variants) {
+            variant = &get(*variants, i);
+            dAppend = appendTransferFields(&mut fields, variant);
+        };
+    };
+    return fields;
+};
+
+fn transferFields(st: &mut St, ty: Int, base: &String) -> (Bool, List<Int>) writes(st) ~ {
+    name = instanceName(st, ty);
+    ctors = typeCtorsRef(st, &name);
+    if ctors is Option::Some {
+        (complete, concrete) = transferConcreteFields(st, (ctors as Option::Some).value);
+        if complete { return (true, concrete); };
+    };
+    // Some imported layouts are only present as generic declarations. Substitute their checked
+    // fields without re-entering generic bound checking or materializing constructors in St.
+    gen = genericRef(st, base);
+    if !(gen is Option::Some) { return (false, []); };
+    g = (gen as Option::Some).value;
+    params = clone((*g).params);
+    fields = [];
+    if (*g).isEnum {
+        if size(&(*g).variantNames) != size(&(*g).variantFieldTypes) { return (false, []); };
+        fields = transferVariantFields(&(*g).variantFieldTypes);
+    } else {
+        fields = clone((*g).types);
+    };
+    args = [];
+    for i in 0..argsLen(st, ty) { args.push(argAt(st, ty, i)); };
+    na = size(&args);
+    if na + 1 = size(&params) {
+        if na >= 0 && na < size(&params) && isRegionParamName(&get(params, na)) {
+            sys = rSystemIn(st);
+            args.push(sys);
+        };
+    };
+    return instanceFieldsIn(st, &params, &args, &fields);
+};
