@@ -18,7 +18,9 @@ import mir::full::tokens { tokenLine };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::mono::mono { monomorphize };
 import mir::mono::tokens { monoNamedName };
-import mir::copies::keys { CopyBinding, CopyCx, CopyShared };
+import mir::copies::keys { CopyBinding, CopyCx, CopyShared, sameTokens };
+import mir::encode::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths };
+import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
 import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, inlineClone };
 import mir::copies::transform { opaqueType };
 import mir::reader::reader { Constant, Field, MirBlock, Operand, Terminator, TypeDecl, ghostProgramAt, programAt, typeDeclDefId };
@@ -1410,6 +1412,61 @@ fn tokenizeMirText(src: &String) -> List<List<Token>> ~ {
     return rows;
 };
 
+fn hasEncoderFacts(table: &TypeTable, name: &String, expected: Bool) -> Bool ~ {
+    // A missing key must fail even when the expected fact is false.
+    return table.declHoldsMutRef.lookup(name, !expected) = expected &&
+        table.declHoldsRef.lookup(name, !expected) = expected &&
+        table.declHoldsRefStored.lookup(name, !expected) = expected &&
+        table.declContainsRefs.lookup(name, !expected) = expected;
+};
+
+fn testMoveDeclarations(sample: &String, zFirst: Bool) -> Int ~ {
+    // Variant owners use sorted names, but the first field in declaration order wins.
+    z = String::fromStr("enum \"ZEnum\" 1 \"Shared\" 1 \"f\" bool\n");
+    a = String::fromStr("enum \"AEnum\" 2 \"Shared\" 1 \"f\" int \"Unique\" 1 \"g\" int\n");
+    enums = if zFirst { z.concat(&a) } else { a.concat(&z) };
+    withModel = replaceFirst(sample, String::fromStr("defs 1"), String::fromStr("defs 2"));
+    model = String::fromStr("def 1 struct \"Seq\" \"Seq\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 1 0 1 \"lang\" str \"list_literal\" lang list_literal\n");
+    decls = model.concat(&enums).concatStr("struct \"Loan\" 1 \"r\" mutref int\nstruct \"Plain\" 1 \"x\" byte\nstruct \"Seq\" 1 \"data\" addr byte\nmain ");
+    src = replaceFirst(&withModel, String::fromStr("main "), &decls);
+    parsed = fullAt(tokenizeMirText(&src));
+    if parsed.out is Option::None { return fail(String::fromStr("move declaration fixture did not decode")); };
+    prog = (parsed.out as Option::Some).value;
+    mp = buildMoveProgram(&prog);
+    field = lookupFieldInType(&mp, String::fromStr("Shared"), String::fromStr("f"));
+    expected = if zFirst { mirRow("bool") } else { mirRow("int") };
+    if !ownerOfStr(&mp, "Shared").eqStr("AEnum") || field is Option::None || !sameTokens(&(field as Option::Some).value, &expected) {
+        return fail(String::fromStr("move variant owner or field winner changed"));
+    };
+    if fieldPaths(&mp.storage, false, &mp.table, mirRow("byte"), mirRow("variant \"Shared\"")).ok ||
+       !fieldPaths(&mp.storage, false, &mp.table, mirRow("byte"), mirRow("variant \"Unique\"")).ok {
+        return fail(String::fromStr("move field paths lost variant ambiguity"));
+    };
+    seq = String::fromStr("Seq");
+    enc = buildTypeTable(&prog);
+    logical = buildTypeTableFiltered(&prog, &mp.storage, false);
+    if mp.table.cacheStorage.listName != seq || !mp.table.decls.contains(&seq) ||
+       enc.cacheStorage.listName != seq || !enc.decls.contains(&seq) || logical.decls.contains(&seq) ||
+       !sameTokens(logical.modelElems.lookup(&seq, []), mirRow("byte")) {
+        return fail(String::fromStr("physical or logical sequence metadata lost"));
+    };
+    loan = String::fromStr("Loan");
+    plain = String::fromStr("Plain");
+    if !mp.table.decls.contains(&loan) || !mp.table.decls.contains(&plain) ||
+       !mayHoldReference(&mp, mirRow("named \"Loan\" 0")) || mayHoldReference(&mp, mirRow("named \"Plain\" 0")) {
+        return fail(String::fromStr("move reference reachability changed"));
+    };
+    if !hasEncoderFacts(&enc, &loan, true) || !hasEncoderFacts(&enc, &plain, false) ||
+       !hasEncoderFacts(&logical, &loan, true) || !hasEncoderFacts(&logical, &plain, false) {
+        return fail(String::fromStr("encoder reference facts missing or incorrect"));
+    };
+    if !mp.table.declHoldsMutRef.isEmpty() || !mp.table.declHoldsRef.isEmpty() ||
+       !mp.table.declHoldsRefStored.isEmpty() || !mp.table.declContainsRefs.isEmpty() {
+        return fail(String::fromStr("move setup populated encoder reference caches"));
+    };
+    return 0;
+};
+
 fn testLocalInvariantVerifierMeta(e0: &Worker) -> String ~ {
     expectedErr = String::fromStr("cannot execute a Drop destructor inside an open local(...) invariant block (must be non-reentrant)");
     baseDef = emptyDefEntry();
@@ -2527,6 +2584,10 @@ fn testAll() -> Int ~ {
 
     // 7. Test std::io::Write MIR printers via Cursor + failing Write error propagation
     sampleMir3 = String::fromStr("tersus-mir 3\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" int\nblock 0\nassign 1 use const int 42\nghost dissolve none 0 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    for zFirst in [true, false] {
+        rc = testMoveDeclarations(&sampleMir3, zFirst);
+        if rc != 0 { return rc; };
+    };
     sLines = splitLines(&sampleMir3);
     let sRows: List<List<Token>> = [];
     for sl in &sLines {
