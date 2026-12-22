@@ -1,8 +1,8 @@
 import std::core::convert { AsRef, Borrow, From };
-import std::core::ownership { Clone };
+import std::core::ownership { Clone, Drop };
 pub import std::core::types { Slice, SliceMut };
-import std::core::types { List, Option };
-import std::core::storage { listAsSlice, listSubSlice, sliceSub, sliceGet, listSwap };
+import std::core::types { List, Option, whole };
+import std::core::storage { ListRaw, listIntoRaw, sliceFromRaw, listAsSlice, listSubSlice, sliceSub, sliceGet, listSwap };
 import std::eq::eq { Eq };
 import std::ops { Sequence };
 import std::string { String };
@@ -431,6 +431,107 @@ impl<T> List<T> {
         affirm size(*self) = old(size(*self));
     }] {
         return sortByInPlace(self, less);
+    };
+};
+
+// Owning, O(1)-per-step forward cursor over a List<T, a>'s backing allocation.
+// Elements in [0, pos) have been moved out; [pos, len) remain initialized and are dropped on exit.
+struct ListIntoIter<T, a: Alloc> {
+    addr: Addr<T>,
+    pos: Int,
+    len: Int,
+    cap: Int,
+    ghost blk: Block<T, a>,
+} invariant [{
+    affirm base(blk) = addr; affirm addrBase(addr) = addr; affirm addrIdx(addr) = 0;
+    affirm whole(blk); affirm cap(blk) = cap; affirm count(blk) = len - pos;
+    affirm pos >= 0; affirm pos <= len; affirm len <= cap;
+    affirm cap = 0 => addr = Addr::null();
+    affirm forall j in 0..pos: filled(blk, j) = false;
+    affirm forall j in pos..len: filled(blk, j) = true;
+    affirm forall j in len..cap: filled(blk, j) = false;
+}];
+
+impl<T, a: Alloc> Drop for ListIntoIter<T, a> {
+    fn drop(self: Self) -> Int {
+        if self.cap = 0 {
+            ghost d = Block::discardEmpty(self.blk);
+            return 0;
+        };
+        return a.free(self.addr, Addr::dropRange(self.addr, self.pos, self.len - self.pos, self.blk));
+    };
+};
+
+fn listIntoIterEmpty<T, a: Alloc>() -> ListIntoIter<T, a> [{ }] [{
+    affirm return.pos = 0; affirm return.len = 0; affirm return.cap = 0;
+}] {
+    return ListIntoIter<T, a> { addr: Addr::null(), pos: 0, len: 0, cap: 0, blk: Block::empty() };
+};
+
+fn listIntoIter<T, a: Alloc>(l: List<T, a>) -> ListIntoIter<T, a> [{ }] [{
+    affirm return.pos = 0; affirm return.len = size(l);
+    affirm listIntoIterPos(return) = 0; affirm listIntoIterLen(return) = size(l); affirm listIntoIterRemaining(return) = size(l);
+}] {
+    ListRaw { addr: p, len: n, cap: c, blk: k } = listIntoRaw(l);
+    return ListIntoIter<T, a> { addr: p, pos: 0, len: n, cap: c, blk: k };
+};
+
+fn listIntoIterPos<T, a: Alloc>(it: &ListIntoIter<T, a>) -> Int [{ }] [{
+    affirm return = it.pos; affirm return >= 0; affirm return <= it.len;
+}] {
+    return it.pos;
+};
+
+fn listIntoIterLen<T, a: Alloc>(it: &ListIntoIter<T, a>) -> Int [{ }] [{
+    affirm return = it.len; affirm return >= it.pos;
+}] {
+    return it.len;
+};
+
+fn listIntoIterRemaining<T, a: Alloc>(it: &ListIntoIter<T, a>) -> Int [{ }] [{
+    affirm return = it.len - it.pos; affirm return >= 0;
+}] {
+    return it.len - it.pos;
+};
+
+fn listIntoIterAsSlice<T, a: Alloc>(it: &ListIntoIter<T, a>) -> Slice<T> from it [{ }] [{
+    affirm return.len = it.len - it.pos;
+    affirm return.len >= 0;
+}] {
+    return sliceFromRaw(Addr::offset(it.addr, it.pos), it.len - it.pos, &it.blk);
+};
+
+fn listIntoIterNext<T, a: Alloc>(it: &mut ListIntoIter<T, a>) -> Option<T> writes(it) [{ }] [{
+    affirm (*it).len = old((*it).len);
+    affirm listIntoIterLen(*it) = old(listIntoIterLen(*it));
+    affirm old((*it).pos) < old((*it).len) => return is Option::Some;
+    affirm old(listIntoIterRemaining(*it)) > 0 => return is Option::Some;
+    affirm old((*it).pos) = old((*it).len) => return is Option::None;
+    affirm old(listIntoIterRemaining(*it)) = 0 => return is Option::None;
+    affirm return is Option::Some => (*it).pos = old((*it).pos) + 1;
+    affirm return is Option::Some => listIntoIterPos(*it) = old(listIntoIterPos(*it)) + 1;
+    affirm return is Option::Some => listIntoIterRemaining(*it) = old(listIntoIterRemaining(*it)) - 1;
+    affirm return is Option::Some => (return as Option::Some).value === old(at((*it).blk, (*it).pos));
+    affirm forall j where j >= (*it).pos, j < (*it).len: at((*it).blk, j) === old(at((*it).blk, j));
+    affirm return is Option::None => (*it).pos = (*it).len;
+    affirm return is Option::None => listIntoIterPos(*it) = listIntoIterLen(*it);
+    affirm return is Option::None => listIntoIterRemaining(*it) = 0;
+}] {
+    if (*it).pos >= (*it).len { return Option::None; };
+    cur = mem::replace(it, listIntoIterEmpty());
+    ListIntoIter { addr: p, pos: i, len: n, cap: c, blk: b } = cur;
+    (val, rest) = Addr::take(p, i, b);
+    *it = ListIntoIter<T, a> { addr: p, pos: i + 1, len: n, cap: c, blk: rest };
+    return Option::Some { value: val };
+};
+
+impl<T, a: Alloc> List<T, a> {
+    fn intoIter(self: Self) -> ListIntoIter<T, a> [{ }] [{
+        affirm listIntoIterPos(return) = 0;
+        affirm listIntoIterLen(return) = size(self);
+        affirm listIntoIterRemaining(return) = size(self);
+    }] {
+        return listIntoIter(self);
     };
 };
 
