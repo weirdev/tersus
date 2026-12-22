@@ -115,6 +115,7 @@ fn saturationRound(given: &Saturation, alloc0: TermAllocator) -> RoundResult {
     start = knownClosure(given);
     gets = [];
     writes = [];
+    symApps = [];
     for appPosition in 0..size(state.context.applications) {
         app = get(state.context.applications, appPosition);
         if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 {
@@ -122,12 +123,13 @@ fn saturationRound(given: &Saturation, alloc0: TermAllocator) -> RoundResult {
         };
         if isBuiltinFn(app.function, ValidatorBuiltin::Set) && size(app.arguments) = 3 { writes.push(clone(app)); };
         if isBuiltinFn(app.function, ValidatorBuiltin::Push) && size(app.arguments) = 2 { writes.push(clone(app)); };
+        if (app.function is ValidatorFn::Symbol) && size(app.arguments) >= 1 { symApps.push(clone(app)); };
     };
     pending = noDoneKeys();
     instances = [];
     alloc = freshAlloc(state, alloc0);
     sat = SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc };
-    sat = saturateTemplates(sat, start, gets, writes, done);
+    sat = saturateTemplates(sat, start, gets, writes, symApps, done);
     sat = saturateRangeFacts(sat, start, gets, writes, done);
     sat = saturateFrames(sat, start, gets, writes, done);
     SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc } = sat;
@@ -175,68 +177,126 @@ fn templateUsesIndex(template: &ForallTemplate, depends: &List<Bool>) -> Bool {
     return false;
 };
 
-fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationTerm>, writes: &List<ApplicationTerm>, done: &List<DoneKey>) -> SatWork {
-    SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc } = sat;
-    templates = clone(state.templates);
+fn guardReachableNodes(template: &ForallTemplate) -> List<Bool> {
+    if size(template.guards) = 0 { return []; };
+    n = size(template.nodes);
+    reach = [];
+    for i in 0..n { reach.push(false); };
+    for grPosition in 0..size(template.guards) {
+        gr = get(template.guards, grPosition);
+        if gr.left >= 0 && gr.left < size(reach) { reach.set(gr.left, true); };
+        if gr.right >= 0 && gr.right < size(reach) { reach.set(gr.right, true); };
+    };
+    for back in 0..n {
+        i = n - 1 - back;
+        if boolAt(reach, i, false) {
+            node = get(template.nodes, i);
+            if node.kind is TemplateNodeKind::Call {
+                for aPosition in 0..size(node.arguments) {
+                    a = get(node.arguments, aPosition);
+                    if a >= 0 && a < size(reach) { reach.set(a, true); };
+                };
+            };
+        };
+    };
+    return reach;
+};
+
+fn buildTemplateInstance(template: &ForallTemplate, terms: &List<Int>, index: Int) -> SatInstance {
+    guards = [];
+    for grPosition in 0..size(template.guards) {
+        gr = get(template.guards, grPosition);
+        guards.push(TermRelation { relation: gr.relation, left: intAt(terms, gr.left, 0), right: intAt(terms, gr.right, 0) });
+    };
+    return SatInstance { key: DoneKey { kind: 0, owner: template.id, index: index }, guards: guards, body: TermRelation { relation: template.body.relation, left: intAt(terms, template.body.left, 0), right: intAt(terms, template.body.right, 0) } };
+};
+
+fn symTriggerIdxPos(template: &ForallTemplate, depends: &List<Bool>, args: &List<Int>) -> Int {
+    idxPos = -1;
+    for argPos in 0..size(args) {
+        argNode = get(args, argPos);
+        isIdx = argNode >= 0 && argNode < size(template.nodes) && (get(template.nodes, argNode).kind is TemplateNodeKind::Index);
+        if isIdx {
+            if idxPos >= 0 { return -1; };
+            idxPos = argPos;
+        } else if boolAt(depends, argNode, true) {
+            return -1;
+        };
+    };
+    return idxPos;
+};
+
+fn symArgsMatch(start: &ClosedFacts, freeTerms: &List<Int>, nodeArgs: &List<Int>, appArgs: &List<Int>, idxPos: Int) -> Bool {
+    for argPos in 0..size(nodeArgs) {
+        if argPos != idxPos {
+            ft = intAt(freeTerms, get(nodeArgs, argPos), 0);
+            at = intAt(appArgs, argPos, 0);
+            if at != ft && sameClass(start, at, ft) = false { return false; };
+        };
+    };
+    return true;
+};
+
+fn instantiateTemplateAt(sat: SatWork, start: &ClosedFacts, template: &ForallTemplate, freeTerms: &List<Int>, depends: &List<Bool>, done: &List<DoneKey>, k: Int) -> SatWork {
+    if keyDone(done, start, 0, template.id, k) = false && keyDone(sat.pending, start, 0, template.id, k) = false {
+        sat.pending.push(DoneKey { kind: 0, owner: template.id, index: k });
+        generation = generationOf(sat.births, k) + 1;
+        NodeTerms { state: nextState, terms: madeTerms, found: madeFound, alloc: nextAlloc, births: nextBirths } = templateTerms(sat.state, template, k, freeTerms, depends, true, sat.alloc, sat.births, generation);
+        sat.state = nextState; sat.alloc = nextAlloc; sat.births = nextBirths;
+        if madeFound { sat.instances.push(buildTemplateInstance(template, madeTerms, k)); };
+    };
+    return sat;
+};
+
+fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationTerm>, writes: &List<ApplicationTerm>, symApps: &List<ApplicationTerm>, done: &List<DoneKey>) -> SatWork {
+    templates = clone(sat.state.templates);
     count = size(templates);
     matchedTemplates = 0;
     for back in 0..count {
-        if matchedTemplates < 96 && size(instances) < 240 {
+        if matchedTemplates < 96 && size(sat.instances) < 240 {
             template = clone(get(templates, count - 1 - back));
             depends = templateDepends(template);
-            free = templateTerms(state, template, 0, [], depends, false, alloc, births, 0);
-            freeTerms = clone(free.terms);
-            freeFound = free.found;
-            alloc = free.alloc;
-            state = free.state;
-            births = free.births;
+            NodeTerms { state: freeState, terms: freeTerms, found: freeFound, alloc: freeAlloc, births: freeBirths } = templateTerms(sat.state, template, 0, [], depends, false, sat.alloc, sat.births, 0);
+            sat.state = freeState; sat.alloc = freeAlloc; sat.births = freeBirths;
             if freeFound {
                 if templateUsesIndex(template, depends) = false {
                     // Use index = -1 (not 0) so zero-binder keys and blocked guards never collide with real term ID 0.
-                    if size(instances) < 240 && keyDone(done, start, 0, template.id, -1) = false && keyDone(pending, start, 0, template.id, -1) = false {
+                    if size(sat.instances) < 240 && keyDone(done, start, 0, template.id, -1) = false && keyDone(sat.pending, start, 0, template.id, -1) = false {
                         matchedTemplates = matchedTemplates + 1;
-                        pending.push(DoneKey { kind: 0, owner: template.id, index: -1 });
-                        guards = [];
-                        for grPosition in 0..size(template.guards) {
-                            gr = get(template.guards, grPosition);
-                            guards.push(TermRelation { relation: gr.relation, left: intAt(freeTerms, gr.left, 0), right: intAt(freeTerms, gr.right, 0) });
-                        };
-                        instances.push(SatInstance { key: DoneKey { kind: 0, owner: template.id, index: -1 }, guards: guards, body: TermRelation { relation: template.body.relation, left: intAt(freeTerms, template.body.left, 0), right: intAt(freeTerms, template.body.right, 0) } });
+                        sat.pending.push(DoneKey { kind: 0, owner: template.id, index: -1 });
+                        sat.instances.push(buildTemplateInstance(template, freeTerms, -1));
                     };
                 } else {
                     templateMatched = false;
+                    guardReachable = guardReachableNodes(template);
                     for i in 0..size(template.nodes) {
                         node = get(template.nodes, i);
                         if (node.kind is TemplateNodeKind::Call) && isBuiltinFn(node.function, ValidatorBuiltin::Get) && size(node.arguments) = 2 {
                             listNode = get(node.arguments, 0);
                             indexNode = get(node.arguments, 1);
-                            indexIsTheIndex = false;
-                            if indexNode >= 0 && indexNode < size(template.nodes) { indexIsTheIndex = get(template.nodes, indexNode).kind is TemplateNodeKind::Index; };
-                            if indexIsTheIndex && boolAt(depends, listNode, true) = false {
+                            if indexNode >= 0 && indexNode < size(template.nodes) && (get(template.nodes, indexNode).kind is TemplateNodeKind::Index) && boolAt(depends, listNode, true) = false {
                                 lt = intAt(freeTerms, listNode, 0);
                                 for gPosition in 0..size(gets) {
                                     g = get(gets, gPosition);
-                                    onList = intAt(g.arguments, 0, 0) = lt;
-                                    if onList = false { onList = sameClass(start, intAt(g.arguments, 0, 0), lt); };
-                                    if onList && size(instances) < 240 {
+                                    g0 = intAt(g.arguments, 0, 0);
+                                    if (g0 = lt || sameClass(start, g0, lt)) && size(sat.instances) < 240 {
                                         templateMatched = true;
-                                        k = intAt(g.arguments, 1, 0);
-                                        if keyDone(done, start, 0, template.id, k) = false && keyDone(pending, start, 0, template.id, k) = false {
-                                            pending.push(DoneKey { kind: 0, owner: template.id, index: k });
-                                            generation = generationOf(births, k) + 1;
-                                            made = templateTerms(state, template, k, freeTerms, depends, true, alloc, births, generation);
-                                            madeTerms = clone(made.terms);
-                                            madeFound = made.found;
-                                            alloc = made.alloc;
-                                            state = made.state;
-                                            births = made.births;
-                                            if madeFound {
-                                                guards = [];
-                                                for grPosition in 0..size(template.guards) {
-                                                    gr = get(template.guards, grPosition);
-                                                    guards.push(TermRelation { relation: gr.relation, left: intAt(madeTerms, gr.left, 0), right: intAt(madeTerms, gr.right, 0) });
-                                                };
-                                                instances.push(SatInstance { key: DoneKey { kind: 0, owner: template.id, index: k }, guards: guards, body: TermRelation { relation: template.body.relation, left: intAt(madeTerms, template.body.left, 0), right: intAt(madeTerms, template.body.right, 0) } });
+                                        sat = instantiateTemplateAt(sat, start, template, freeTerms, depends, done, intAt(g.arguments, 1, 0));
+                                    };
+                                };
+                            };
+                        } else if (node.kind is TemplateNodeKind::Call) && boolAt(guardReachable, i, false) && (node.function is ValidatorFn::Symbol) && size(node.arguments) >= 1 {
+                            idxPos = symTriggerIdxPos(template, depends, node.arguments);
+                            if idxPos >= 0 {
+                                nodeSymId = (node.function as ValidatorFn::Symbol).id;
+                                for sPosition in 0..size(symApps) {
+                                    app = get(symApps, sPosition);
+                                    if (app.function is ValidatorFn::Symbol) && size(app.arguments) = size(node.arguments) && (app.function as ValidatorFn::Symbol).id = nodeSymId && size(sat.instances) < 240 {
+                                        if symArgsMatch(start, freeTerms, node.arguments, app.arguments, idxPos) {
+                                            k = intAt(app.arguments, idxPos, 0);
+                                            if generationOf(sat.births, k) <= 1 {
+                                                templateMatched = true;
+                                                sat = instantiateTemplateAt(sat, start, template, freeTerms, depends, done, k);
                                             };
                                         };
                                     };
@@ -249,7 +309,7 @@ fn saturateTemplates(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationT
             };
         };
     };
-    return SatWork { state: state, births: births, pending: pending, instances: instances, alloc: alloc };
+    return sat;
 };
 
 fn saturateRangeFacts(sat: SatWork, start: &ClosedFacts, gets: &List<ApplicationTerm>, writes: &List<ApplicationTerm>, done: &List<DoneKey>) -> SatWork {

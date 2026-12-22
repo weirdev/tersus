@@ -5,7 +5,7 @@ import data::meta::meta { FnKind, LocalKind, MirAttr, defaultFnMeta, hasMirAttr 
 import elaborate::asyncfn { asyncFutureName, asyncImplFnName, asyncSpecName, asyncStateName, attrsHaveAsync };
 import elaborate::records { nameText };
 import elaborate::state { TyKind, intText };
-import elaborate::lowerstate { BoundedRec, EnvRec, GenericRec, LangProviders, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, forNameOf, hasInt, hasText, intAt, lfail, ltyRef, lwBaseName, lwCat, lwCat3, lwCatStr, lwKind, lwLifetimeArg, lwRegionArg, lwSort, lwSp, lwStrCat, namedType, paramType, pushTyText, quote, simpleType, tyOf, tyText, typeNameOf, variantType, wrapType, LRv, LStmt, Op, Step, noOp };
+import elaborate::lowerstate { BoundedRec, EnvRec, GenericRec, ImportedAsyncTraitStub, LangProviders, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, forNameOf, hasInt, hasText, intAt, lfail, ltyRef, lwBaseName, lwCat, lwCat3, lwCatStr, lwKind, lwLifetimeArg, lwRegionArg, lwSort, lwSp, lwStrCat, namedType, paramType, pushTyText, quote, simpleType, tyOf, tyText, typeNameOf, variantType, wrapType, LRv, LStmt, Op, Step, noOp };
 import elaborate::lowerbuild { addName, addNode, emptyBlockPayload, ghostStmt, gotoTerm, returnTerm, statementsList, stmtAt, unreachableTerm, assignRefUseStmt, callTerm, constOp, copyOp, fnConst, switchTerm };
 
 // Lowers every `async fn` into:
@@ -801,6 +801,447 @@ fn lsOldTerm(ls: LowSt, name: &String) -> LowSt ~ {
     return addNode(ls, AstNode::Proof { value: AstProof::OldTerm { n: ls.id } });
 };
 
+fn lsBVar(ls: LowSt, name: &String) -> LowSt ~ {
+    ls = addName(ls, name);
+    return addNode(ls, AstNode::Proof { value: AstProof::BVar { n: ls.id } });
+};
+
+fn lsForall(ls: LowSt, binderName: &String, guardIds: &List<Int>, bodyId: Int) -> LowSt ~ {
+    ls = addName(ls, binderName);
+    bn = ls.id;
+    ls = lsProofsList(ls, guardIds);
+    gs = ls.id;
+    return addNode(ls, AstNode::Proof { value: AstProof::Forall { n: bn, gs: gs, b: bodyId } });
+};
+
+fn lsProofListIds(ls: &LowSt, src: &List<AstNode>, root: Int) -> List<Int> ~ {
+    out = [];
+    cur = root;
+    steps = 0;
+    while cur >= 0 && steps < 64 [{ affirm steps >= 0; }] ~ {
+        nd = lsNodeAt(ls, src, cur);
+        if !(nd is AstNode::Proofs) { return out; };
+        pv = (nd as AstNode::Proofs).value;
+        if pv is AstProofs::End { return out; };
+        pc = pv as AstProofs::Cons;
+        out.push(pc.head);
+        cur = pc.tail;
+        steps = steps + 1;
+    };
+    return out;
+};
+
+fn lsValidationsListIds(ls: &LowSt, src: &List<AstNode>, root: Int) -> List<Int> ~ {
+    out = [];
+    cur = root;
+    steps = 0;
+    while cur >= 0 && steps < 128 [{ affirm steps >= 0; }] ~ {
+        nd = lsNodeAt(ls, src, cur);
+        if !(nd is AstNode::Validations) { return out; };
+        vv = (nd as AstNode::Validations).value;
+        if vv is AstValidations::End { return out; };
+        vc = vv as AstValidations::Cons;
+        out.push(vc.head);
+        cur = vc.tail;
+        steps = steps + 1;
+    };
+    return out;
+};
+
+struct LsFlatClause { pub guards: List<Int>, pub body: Int };
+impl Clone for LsFlatClause { };
+
+fn lsIsSimpleCarriedAtom(ls: &LowSt, src: &List<AstNode>, p: Int) -> Bool ~ {
+    nd = lsNodeAt(ls, src, p);
+    if !(nd is AstNode::Proof) { return false; };
+    pr = (nd as AstNode::Proof).value;
+    if pr is AstProof::BVar || pr is AstProof::ATerm { return true; };
+    if pr is AstProof::FApp {
+        fa = pr as AstProof::FApp;
+        args = lsProofListIds(ls, src, fa.xs);
+        if size(&args) != 1 { return false; };
+        fnd = lsNodeAt(ls, src, fa.f);
+        if fnd is AstNode::Proof && (fnd as AstNode::Proof).value is AstProof::CTerm {
+            vn = lsNodeAt(ls, src, ((fnd as AstNode::Proof).value as AstProof::CTerm).v);
+            if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VFunct {
+                bn = lsNodeAt(ls, src, ((vn as AstNode::Value).value as AstValue::VFunct).body);
+                if bn is AstNode::Body && (bn as AstNode::Body).value is AstBody::BuiltinFunct {
+                    btn = lsNodeAt(ls, src, ((bn as AstNode::Body).value as AstBody::BuiltinFunct).b);
+                    if btn is AstNode::Builtin && (btn as AstNode::Builtin).value is AstBuiltin::Primitive && ((btn as AstNode::Builtin).value as AstBuiltin::Primitive).op is AstPrim::DerefOf {
+                        a0nd = lsNodeAt(ls, src, get(&args, 0));
+                        return a0nd is AstNode::Proof && (a0nd as AstNode::Proof).value is AstProof::ATerm;
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn lsIsSimpleCarriedClause(ls: &LowSt, src: &List<AstNode>, p: Int) -> Bool ~ {
+    nd = lsNodeAt(ls, src, p);
+    if !(nd is AstNode::Proof) { return false; };
+    pr = (nd as AstNode::Proof).value;
+    if !(pr is AstProof::FApp) { return false; };
+    fa = pr as AstProof::FApp;
+    args = lsProofListIds(ls, src, fa.xs);
+    if size(&args) != 2 { return false; };
+    fnd = lsNodeAt(ls, src, fa.f);
+    if !(fnd is AstNode::Proof) || !((fnd as AstNode::Proof).value is AstProof::CTerm) { return false; };
+    vn = lsNodeAt(ls, src, ((fnd as AstNode::Proof).value as AstProof::CTerm).v);
+    if !(vn is AstNode::Value) || !((vn as AstNode::Value).value is AstValue::VFunct) { return false; };
+    bn = lsNodeAt(ls, src, ((vn as AstNode::Value).value as AstValue::VFunct).body);
+    if !(bn is AstNode::Body) || !((bn as AstNode::Body).value is AstBody::BuiltinFunct) { return false; };
+    btn = lsNodeAt(ls, src, ((bn as AstNode::Body).value as AstBody::BuiltinFunct).b);
+    if !(btn is AstNode::Builtin) || !((btn as AstNode::Builtin).value is AstBuiltin::Rel) { return false; };
+    return lsIsSimpleCarriedAtom(ls, src, get(&args, 0)) && lsIsSimpleCarriedAtom(ls, src, get(&args, 1));
+};
+
+fn lsRewriteStubProof(ls: LowSt, src: &List<AstNode>, p: Int, specName: &String, specBaseExpr: Int, stubParamNames: &List<String>, mappedOuterNames: &List<String>, mappedIsRef: &List<Bool>, outRepl: Int) -> LowSt ~ {
+    nd = lsNodeAt(&ls, src, p);
+    if !(nd is AstNode::Proof) { ls.id = p; return ls; };
+    pr = (nd as AstNode::Proof).value;
+    match pr {
+        AstProof::ATerm { n: n } => {
+            nm = lsNameText(&ls, src, n);
+            for i in 0..size(stubParamNames) {
+                if i < size(mappedOuterNames) && get(stubParamNames, i) = nm {
+                    outerNm = get(mappedOuterNames, i);
+                    if size(&outerNm.bytes) > 0 {
+                        sb = specBaseExpr;
+                        if sb < 0 { ls = lsATerm(ls, String::fromStr("spec")); sb = ls.id; };
+                        return lsField(ls, specName, &outerNm, sb);
+                    };
+                };
+            };
+            ls.id = p; return ls;
+        },
+        AstProof::CTerm { v: v } => { ls.id = p; return ls; },
+        AstProof::StringLit { v: v } => { ls.id = p; return ls; },
+        AstProof::BVar { n: n } => {
+            if outRepl >= 0 && lsNameText(&ls, src, n).eqStr("$out") {
+                ls.id = outRepl; return ls;
+            };
+            ls.id = p; return ls;
+        },
+        AstProof::OldTerm { n: n } => { ls.id = p; return ls; },
+        AstProof::Implies { lhs: lhs, rhs: rhs } => {
+            ls = lsRewriteStubProof(ls, src, lhs, specName, specBaseExpr, stubParamNames, mappedOuterNames, mappedIsRef, outRepl);
+            ln = ls.id;
+            ls = lsRewriteStubProof(ls, src, rhs, specName, specBaseExpr, stubParamNames, mappedOuterNames, mappedIsRef, outRepl);
+            rn = ls.id;
+            return lsImplies(ls, ln, rn);
+        },
+        AstProof::TupleIndex { target: target, index: index } => {
+            ls = lsRewriteStubProof(ls, src, target, specName, specBaseExpr, stubParamNames, mappedOuterNames, mappedIsRef, outRepl);
+            return addNode(ls, AstNode::Proof { value: AstProof::TupleIndex { target: ls.id, index: index } });
+        },
+        AstProof::Forall { n: n, gs: gs, b: b } => {
+            gIds = [];
+            for gid in lsProofListIds(&ls, src, gs) {
+                ls = lsRewriteStubProof(ls, src, gid, specName, specBaseExpr, stubParamNames, mappedOuterNames, mappedIsRef, outRepl);
+                gIds.push(ls.id);
+            };
+            ls = lsProofsList(ls, &gIds);
+            ngs = ls.id;
+            ls = lsRewriteStubProof(ls, src, b, specName, specBaseExpr, stubParamNames, mappedOuterNames, mappedIsRef, outRepl);
+            return addNode(ls, AstNode::Proof { value: AstProof::Forall { n: n, gs: ngs, b: ls.id } });
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            args = lsProofListIds(&ls, src, xs);
+            fnd = lsNodeAt(&ls, src, f);
+            if size(&args) = 1 && fnd is AstNode::Proof && (fnd as AstNode::Proof).value is AstProof::CTerm {
+                vn = lsNodeAt(&ls, src, ((fnd as AstNode::Proof).value as AstProof::CTerm).v);
+                if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VFunct {
+                    bn = lsNodeAt(&ls, src, ((vn as AstNode::Value).value as AstValue::VFunct).body);
+                    if bn is AstNode::Body && (bn as AstNode::Body).value is AstBody::BuiltinFunct {
+                        btn = lsNodeAt(&ls, src, ((bn as AstNode::Body).value as AstBody::BuiltinFunct).b);
+                        if btn is AstNode::Builtin && (btn as AstNode::Builtin).value is AstBuiltin::Primitive && ((btn as AstNode::Builtin).value as AstBuiltin::Primitive).op is AstPrim::DerefOf {
+                            a0nd = lsNodeAt(&ls, src, get(&args, 0));
+                            if a0nd is AstNode::Proof && (a0nd as AstNode::Proof).value is AstProof::ATerm {
+                                rnm = lsNameText(&ls, src, ((a0nd as AstNode::Proof).value as AstProof::ATerm).n);
+                                for i in 0..size(stubParamNames) {
+                                    if i < size(mappedOuterNames) && i < size(mappedIsRef) && get(stubParamNames, i) = rnm && get(mappedIsRef, i) {
+                                        outerNm = get(mappedOuterNames, i);
+                                        if size(&outerNm.bytes) > 0 {
+                                            sb = specBaseExpr;
+                                            if sb < 0 { ls = lsATerm(ls, String::fromStr("spec")); sb = ls.id; };
+                                            return lsField(ls, specName, &outerNm, sb);
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            ls = lsRewriteStubProof(ls, src, f, specName, specBaseExpr, stubParamNames, mappedOuterNames, mappedIsRef, outRepl);
+            nf = ls.id;
+            newArgs = [];
+            for a in &args {
+                ls = lsRewriteStubProof(ls, src, a, specName, specBaseExpr, stubParamNames, mappedOuterNames, mappedIsRef, outRepl);
+                newArgs.push(ls.id);
+            };
+            return lsFApp(ls, nf, &newArgs);
+        },
+    };
+    ls.id = p; return ls;
+};
+
+fn lsFindBoundCallFutSpecAndHolds(ls: &LowSt, siteCallee: &String, futureProto: &String) -> List<String> ~ {
+    pollFn = clone(*siteCallee);
+    pIdx = ls.unitMeta.boundCalls.lookupIndex(&pollFn);
+    if pIdx < 0 || !pollFn.endsWith("::poll") || size(&pollFn.bytes) < 6 { return []; };
+    pollParam = &(*ls.unitMeta.boundCalls.valueRefAt(pIdx)).param;
+    specFn = lwCat(pollFn.slice(0, size(&pollFn.bytes) - 6), String::fromStr("::spec"));
+    if ls.unitMeta.boundCalls.lookupIndex(&specFn) < 0 { return []; };
+    if !pollParam.startsWith("$proj ") || size(&(*pollParam).bytes) < 6 { return []; };
+    innerProj = pollParam.slice(6, size(&(*pollParam).bytes));
+    wantHoldsParam = lwCat3(lwCat(String::fromStr("$proj <"), innerProj), lwCat(String::fromStr(" as "), *futureProto), String::fromStr(">::Spec"));
+    holdsFn = String::new();
+    nBc = ls.unitMeta.boundCalls.size();
+    for bi in 0..nBc {
+        if bi < ls.unitMeta.boundCalls.size() && size(&holdsFn.bytes) = 0 {
+            e = ls.unitMeta.boundCalls.entryRef(bi);
+            if (*e).value.method.eqStr("holds") && (*e).value.param = wantHoldsParam {
+                holdsFn = clone((*e).key);
+            };
+        };
+    };
+    if size(&holdsFn.bytes) = 0 { return []; };
+    return [specFn, holdsFn];
+};
+
+fn coroEmitBoundCallAwaitInvs(
+    ls: LowSt,
+    src: &List<AstNode>,
+    importedTraitStubs: &HashMap<String, ImportedAsyncTraitStub>,
+    f: &LFn,
+    callIdx: &CoroCallIndex,
+    cinfo: &AwaitCalleeCall,
+    siteCallee: &String,
+    siteDest: Int,
+    curAwaitIdx: Int,
+    futInstName: &String,
+    stateInstName: &String,
+    savedPerAwait: &List<List<Int>>,
+    hasLoops: Bool,
+    futureProto: &String,
+    optionName: &String,
+    avName: &String,
+    specInstName: &String,
+    specParams: &List<Int>,
+    unmod: &List<Int>,
+    refParams: &List<Int>,
+    invAsserts: &mut List<Int>,
+    readyPayloadsByAwait: &mut HashMap<Int, List<Int>>
+) -> LowSt writes(invAsserts, readyPayloadsByAwait) ~ {
+    bcIdx = ls.unitMeta.boundCalls.lookupIndex(&cinfo.callee);
+    if bcIdx < 0 { return ls; };
+    stubName = clone((*ls.unitMeta.boundCalls.valueRefAt(bcIdx)).stubName);
+    specHolds = lsFindBoundCallFutSpecAndHolds(&ls, siteCallee, futureProto);
+    if size(&specHolds) != 2 { return ls; };
+    futSpecFn = get(&specHolds, 0);
+    futHoldsFn = get(&specHolds, 1);
+
+    let stubParamNames: List<String> = [];
+    let ensVids: List<Int> = [];
+    arityOk = false;
+
+    stFnIdx = ls.functions.lookupIndex(&stubName);
+    if stFnIdx >= 0 && stFnIdx < ls.functions.size() {
+        stFnRef = ls.functions.valueRefAt(stFnIdx);
+        if size(&(*stFnRef).params) = size(&cinfo.argLocals) {
+            arityOk = true;
+            for pi in 0..size(&(*stFnRef).params) {
+                if pi < size(&(*stFnRef).params) {
+                    sp = get(&(*stFnRef).params, pi);
+                    stubParamNames.push(localDisplayName(&(*stFnRef).locals, sp));
+                };
+            };
+            ensVids = lsBlockValidationIds(&ls, src, (*stFnRef).ensures);
+        };
+    } else {
+        impIdx = importedTraitStubs.lookupIndex(&stubName);
+        if impIdx >= 0 && impIdx < importedTraitStubs.size() {
+            impRef = importedTraitStubs.valueRefAt(impIdx);
+            if size(&(*impRef).params) = size(&cinfo.argLocals) {
+                arityOk = true;
+                stubParamNames = clone((*impRef).params);
+                ensVids = lsValidationsListIds(&ls, src, (*impRef).outs);
+            };
+        };
+    };
+
+    let clauses: List<LsFlatClause> = [];
+    if arityOk {
+        for vi in 0..size(&ensVids) {
+            vnd = lsNodeAt(&ls, src, get(&ensVids, vi));
+            if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
+                pId = ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p;
+                pnd = lsNodeAt(&ls, src, pId);
+                if pnd is AstNode::Proof && (pnd as AstNode::Proof).value is AstProof::Forall {
+                    fa = (pnd as AstNode::Proof).value as AstProof::Forall;
+                    if lsNameText(&ls, src, fa.n).eqStr("$out") {
+                        gIds = lsProofListIds(&ls, src, fa.gs);
+                        if size(&gIds) >= 1 {
+                            let extraGs: List<Int> = [];
+                            for gi in 1..size(&gIds) { extraGs.push(get(&gIds, gi)); };
+                            clauses.push(LsFlatClause { guards: extraGs, body: fa.b });
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    if !arityOk || size(&clauses) = 0 { return ls; };
+
+    let mappedOuterNames: List<String> = [];
+    let mappedIsRef: List<Bool> = [];
+    let unmappedStubParams: List<String> = [];
+    for pi in 0..size(&stubParamNames) {
+        if pi < size(&cinfo.argLocals) {
+            alRaw = get(&cinfo.argLocals, pi);
+            al = resolveBorrowOrigin(callIdx, alRaw);
+            if al >= 0 && hasInt(specParams, al) && (hasInt(unmod, al) || hasInt(refParams, al)) {
+                mappedOuterNames.push(localDisplayName(&f.locals, al));
+                mappedIsRef.push(hasInt(refParams, al) || al != alRaw);
+            } else {
+                mappedOuterNames.push(String::new());
+                mappedIsRef.push(false);
+                unmappedStubParams.push(clone(get(&stubParamNames, pi)));
+            };
+        };
+    };
+
+    optSomeName = findOptionSomeName(&ls, optionName);
+
+    // Clause 1: state is AwaitK => (Future::spec((state as AwaitK).fut) is Option::Some) = true
+    ls = lsATerm(ls, String::fromStr("state"));
+    ls = lsIsVariant(ls, avName, ls.id);
+    isAv1 = ls.id;
+    ls = lsATerm(ls, String::fromStr("state"));
+    ls = lsProject(ls, avName, String::fromStr("fut"), ls.id);
+    futP1 = ls.id;
+    ls = lsATerm(ls, &futSpecFn);
+    specHead1 = ls.id;
+    specArgs1 = [futP1];
+    ls = lsFApp(ls, specHead1, &specArgs1);
+    ls = lsIsVariant(ls, &optSomeName, ls.id);
+    ls = lsBoolEqTrue(ls, ls.id);
+    ls = lsImplies(ls, isAv1, ls.id);
+    ls = lsProofAssert(ls, ls.id);
+    invAsserts.push(ls.id);
+
+    // Flattened Forall clauses for each postcondition clause of TraitStub
+    let retOnlyNames: List<String> = [String::fromStr("return")];
+    let readyPays: List<Int> = [];
+    for ci in 0..size(&clauses) {
+        cl = &get(clauses, ci);
+        okClause = !lsProofMentionsAny(&ls, src, (*cl).body, &unmappedStubParams);
+        if okClause && lsProofMentionsAny(&ls, src, (*cl).body, &retOnlyNames) { okClause = false; };
+        for gi in 0..size(&(*cl).guards) {
+            if okClause {
+                gId = get(&(*cl).guards, gi);
+                if lsProofMentionsAny(&ls, src, gId, &unmappedStubParams) { okClause = false; };
+                if okClause && lsProofMentionsAny(&ls, src, gId, &retOnlyNames) { okClause = false; };
+            };
+        };
+        if okClause {
+            ls = lsATerm(ls, String::fromStr("state"));
+            ls = lsIsVariant(ls, avName, ls.id);
+            isAv2 = ls.id;
+            ls = lsATerm(ls, String::fromStr("state"));
+            ls = lsProject(ls, avName, String::fromStr("fut"), ls.id);
+            futP2 = ls.id;
+            ls = lsATerm(ls, &futSpecFn);
+            specHead2 = ls.id;
+            specArgs2 = [futP2];
+            ls = lsFApp(ls, specHead2, &specArgs2);
+            ls = lsProject(ls, &optSomeName, String::fromStr("value"), ls.id);
+            specVal2 = ls.id;
+            ls = lsBVar(ls, String::fromStr("$out"));
+            outBVar2 = ls.id;
+            ls = lsATerm(ls, &futHoldsFn);
+            holdsHead2 = ls.id;
+            holdsArgs2 = [specVal2, outBVar2];
+            ls = lsFApp(ls, holdsHead2, &holdsArgs2);
+            ls = lsBoolEqTrue(ls, ls.id);
+            holdsTrue2 = ls.id;
+            let allGuards: List<Int> = [isAv2, holdsTrue2];
+            for gi in 0..size(&(*cl).guards) {
+                ls = lsRewriteStubProof(ls, src, get(&(*cl).guards, gi), specInstName, 0 - 1, &stubParamNames, &mappedOuterNames, &mappedIsRef, 0 - 1);
+                allGuards.push(ls.id);
+            };
+            ls = lsRewriteStubProof(ls, src, (*cl).body, specInstName, 0 - 1, &stubParamNames, &mappedOuterNames, &mappedIsRef, 0 - 1);
+            rewBody = ls.id;
+            ls = lsForall(ls, String::fromStr("$out"), &allGuards, rewBody);
+            ls = lsProofAssert(ls, ls.id);
+            invAsserts.push(ls.id);
+
+            // Carry simple single-definition BoundCall await destination postconditions across subsequent await frames
+            if !hasLoops && size(&(*cl).guards) = 0 && lsIsSimpleCarriedClause(&ls, src, (*cl).body) && siteDest >= 0 && HashSet::contains(&callIdx.singleDef, &siteDest) {
+                carriedClause = false;
+                for k2 in 0..size(savedPerAwait) {
+                    if k2 != curAwaitIdx {
+                        saved2 = intsAt(savedPerAwait, k2);
+                        for svi in 0..size(&saved2) {
+                            sv = get(&saved2, svi);
+                            if sv >= 0 && HashSet::contains(&callIdx.singleDef, &sv) && resolveUseOrigin(callIdx, sv) = siteDest {
+                                carriedClause = true;
+                                avName2 = lwCat3(clone(*stateInstName), String::fromStr("::Await"), intText(k2));
+                                vfield2 = lwCat(String::fromStr("l"), intText(sv));
+                                ls = lsATerm(ls, String::fromStr("state"));
+                                ls = lsProject(ls, &avName2, &vfield2, ls.id);
+                                outExpr2 = ls.id;
+                                ls = lsRewriteStubProof(ls, src, (*cl).body, specInstName, 0 - 1, &stubParamNames, &mappedOuterNames, &mappedIsRef, outExpr2);
+                                curImp = ls.id;
+                                gi2 = size(&(*cl).guards) - 1;
+                                while gi2 >= 0 [{ affirm gi2 < size((*cl).guards); }] shrinks gi2 + 1 {
+                                    ls = lsRewriteStubProof(ls, src, get(&(*cl).guards, gi2), specInstName, 0 - 1, &stubParamNames, &mappedOuterNames, &mappedIsRef, outExpr2);
+                                    ls = lsImplies(ls, ls.id, curImp);
+                                    curImp = ls.id;
+                                    gi2 = gi2 - 1;
+                                };
+                                ls = lsATerm(ls, String::fromStr("state"));
+                                ls = lsIsVariant(ls, &avName2, ls.id);
+                                ls = lsImplies(ls, ls.id, curImp);
+                                ls = lsProofAssert(ls, ls.id);
+                                invAsserts.push(ls.id);
+                            };
+                        };
+                    };
+                };
+                if carriedClause {
+                    ls = lsATerm(ls, String::fromStr("$self"));
+                    ls = lsDeref(ls, ls.id);
+                    ls = lsField(ls, futInstName, String::fromStr("spec"), ls.id);
+                    specBasePoll = ls.id;
+                    ls = lsATerm(ls, String::fromStr("$dst"));
+                    dstTerm = ls.id;
+                    ls = lsRewriteStubProof(ls, src, (*cl).body, specInstName, specBasePoll, &stubParamNames, &mappedOuterNames, &mappedIsRef, dstTerm);
+                    curPollImp = ls.id;
+                    gi3 = size(&(*cl).guards) - 1;
+                    while gi3 >= 0 [{ affirm gi3 < size((*cl).guards); }] shrinks gi3 + 1 {
+                        ls = lsRewriteStubProof(ls, src, get(&(*cl).guards, gi3), specInstName, specBasePoll, &stubParamNames, &mappedOuterNames, &mappedIsRef, dstTerm);
+                        ls = lsImplies(ls, ls.id, curPollImp);
+                        curPollImp = ls.id;
+                        gi3 = gi3 - 1;
+                    };
+                    ls = lsProofAssert(ls, curPollImp);
+                    ls = addNode(ls, AstNode::Statement { value: AstStatement::ValidationStatement { v: ls.id } });
+                    readyPays.push(ls.id);
+                };
+            };
+        };
+    };
+    if size(&readyPays) > 0 {
+        readyPayloadsByAwait.insert(curAwaitIdx, readyPays);
+    };
+    return ls;
+};
+
 fn lsDeref(ls: LowSt, inner: Int) -> LowSt ~ {
     ls = lsBuiltinProof(ls, AstBuiltin::Primitive { op: AstPrim::DerefOf });
     dArgs = [inner];
@@ -1187,14 +1628,71 @@ struct AwaitCalleeCall {
 struct CoroCallIndex {
     pub borrowOrigins: HashMap<Int, Int>,
     pub useOrigins: HashMap<Int, Int>,
-    pub callByDest: HashMap<Int, AwaitCalleeCall>
+    pub callByDest: HashMap<Int, AwaitCalleeCall>,
+    pub singleDef: HashSet<Int>
 };
 
 fn emptyCoroCallIndex() -> CoroCallIndex ~ {
-    return CoroCallIndex { borrowOrigins: HashMap::new(), useOrigins: HashMap::new(), callByDest: HashMap::new() };
+    return CoroCallIndex { borrowOrigins: HashMap::new(), useOrigins: HashMap::new(), callByDest: HashMap::new(), singleDef: HashSet::new() };
+};
+
+fn coroBumpWrite(wc: &mut HashMap<Int, Int>, l: Int) -> Int ~ {
+    if l < 0 { return 0; };
+    prevIdx = (*wc).lookupIndex(&l);
+    prev = if prevIdx >= 0 { *(*wc).valueRefAt(prevIdx) } else { 0 };
+    (*wc).insert(l, prev + 1);
+    return 0;
 };
 
 fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
+    let writeCount: HashMap<Int, Int> = HashMap::new();
+    for pi in 0..size(&f.params) {
+        if pi < size(&f.params) {
+            dW = coroBumpWrite(&mut writeCount, get(&f.params, pi));
+        };
+    };
+    for bi in 0..size(&f.blocks) {
+        if bi < size(&f.blocks) {
+            blk = &get(f.blocks, bi);
+            if (*blk).present {
+                for si in 0..size(&(*blk).stmts) {
+                    if si < size(&(*blk).stmts) {
+                        sid = get(&(*blk).stmts, si);
+                        if sid >= 0 && sid < size(&ls.stmts) {
+                            st0 = &get(ls.stmts, sid);
+                            match &(*st0).kind {
+                                LStmt::Assign { dest: dest, rv: rv, needsResolve: nr } => {
+                                    dW = coroBumpWrite(&mut writeCount, dest);
+                                    if rv is LRv::Borrow {
+                                        brW = rv as LRv::Borrow;
+                                        if brW.mutable {
+                                            dW2 = coroBumpWrite(&mut writeCount, brW.root);
+                                        };
+                                    };
+                                },
+                                LStmt::AssignRefUse { root: root, steps: steps, op: o } => {
+                                    dW = coroBumpWrite(&mut writeCount, root);
+                                },
+                                LStmt::AssignRefListOp { root: root, steps: steps, opName: opName, ops: ops } => {
+                                    dW = coroBumpWrite(&mut writeCount, root);
+                                },
+                                LStmt::ScopeEnd { guardLocal: g, locals: lss } => { },
+                                LStmt::Ghost { kind: k, env: e, pay: p, text: t } => { },
+                                LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { },
+                            };
+                        };
+                    };
+                };
+                if (*blk).term.k = 2 {
+                    dW = coroBumpWrite(&mut writeCount, (*blk).term.dest);
+                } else if (*blk).term.k = 5 && (*blk).term.y >= 0 && (*blk).term.y < size(&ls.stmts) {
+                    siteW = awaitSiteAt(ls, (*blk).term.y);
+                    dW = coroBumpWrite(&mut writeCount, siteW.dest);
+                };
+            };
+        };
+    };
+
     let borrowOrigins: HashMap<Int, Int> = HashMap::new();
     let useOrigins: HashMap<Int, Int> = HashMap::new();
     let callByDest: HashMap<Int, AwaitCalleeCall> = HashMap::new();
@@ -1210,15 +1708,16 @@ fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
                             if (*st0).kind is LStmt::Assign {
                                 asg = (*st0).kind as LStmt::Assign;
                                 lhs = asg.dest;
-                                if lhs >= 0 {
+                                lhsWcIdx = writeCount.lookupIndex(&lhs);
+                                if lhs >= 0 && lhsWcIdx >= 0 && *writeCount.valueRefAt(lhsWcIdx) = 1 {
                                     if asg.rv is LRv::Borrow {
                                         br = asg.rv as LRv::Borrow;
-                                        if !br.mutable && size(&br.steps) = 0 && br.root >= 0 && !HashMap::contains(&borrowOrigins, &lhs) {
+                                        if !br.mutable && size(&br.steps) = 0 && br.root >= 0 {
                                             borrowOrigins.insert(lhs, br.root);
                                         };
                                     } else if asg.rv is LRv::Use {
                                         uo = (asg.rv as LRv::Use).op;
-                                        if (uo.k = 0 || uo.k = 1) && uo.l >= 0 && uo.l != lhs && !HashMap::contains(&useOrigins, &lhs) {
+                                        if (uo.k = 0 || uo.k = 1) && uo.l >= 0 && uo.l != lhs {
                                             useOrigins.insert(lhs, uo.l);
                                         };
                                     };
@@ -1229,7 +1728,8 @@ fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
                 };
                 if (*blk).term.k = 2 && (*blk).term.op.k = 2 && (*blk).term.op.isFn {
                     dest = (*blk).term.dest;
-                    if dest >= 0 && !HashMap::contains(&callByDest, &dest) {
+                    destWcIdx = writeCount.lookupIndex(&dest);
+                    if dest >= 0 && destWcIdx >= 0 && *writeCount.valueRefAt(destWcIdx) = 1 {
                         callee = clone((*blk).term.op.c);
                         argc = size(&(*blk).term.args);
                         args = [];
@@ -1252,7 +1752,17 @@ fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
             };
         };
     };
-    return CoroCallIndex { borrowOrigins: borrowOrigins, useOrigins: useOrigins, callByDest: callByDest };
+    let singleDef: HashSet<Int> = HashSet::new();
+    nWc = writeCount.size();
+    for wi in 0..nWc {
+        if wi < writeCount.size() {
+            we = writeCount.entryRef(wi);
+            if (*we).value = 1 && !hasInt(&f.params, (*we).key) {
+                singleDef.insert((*we).key);
+            };
+        };
+    };
+    return CoroCallIndex { borrowOrigins: borrowOrigins, useOrigins: useOrigins, callByDest: callByDest, singleDef: singleDef };
 };
 
 fn resolveBorrowOrigin(cidx: &CoroCallIndex, local: Int) -> Int ~ {
@@ -1635,7 +2145,7 @@ fn coroEmitAwaitFutSpecAffirm(ls: LowSt, f: &LFn, callIdx: &CoroCallIndex, futur
     ls.id = fSid; return ls;
 };
 
-fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, optionName: &String, futBaseName: &String, futName: &String, specName: &String, specCallName: &String, holdsCallName: &String, stateName: &String, pollName: &String, startVariant: &String, doneVariant: &String, futTy: Int, stateTy: Int, specTy: Int, ctxTy: Int, pollRetTy: Int, outputTy: Int, hasSpec: Bool, hasPost: Bool, f: &LFn, ownedParams: &List<Int>, specParams: &List<Int>, unmod: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>, awaits: &List<CoroAwait>, savedPerAwait: &List<List<Int>>, loopHeaders: &List<Int>, savedPerLoop: &List<List<Int>>, isBoundedFn: Bool) -> LowSt ~ {
+fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, readyPayloadsByAwait: &HashMap<Int, List<Int>>, futureProto: &String, optionName: &String, futBaseName: &String, futName: &String, specName: &String, specCallName: &String, holdsCallName: &String, stateName: &String, pollName: &String, startVariant: &String, doneVariant: &String, futTy: Int, stateTy: Int, specTy: Int, ctxTy: Int, pollRetTy: Int, outputTy: Int, hasSpec: Bool, hasPost: Bool, f: &LFn, ownedParams: &List<Int>, specParams: &List<Int>, unmod: &List<Int>, refParams: &List<Int>, refFieldTys: &List<Int>, awaits: &List<CoroAwait>, savedPerAwait: &List<List<Int>>, loopHeaders: &List<Int>, savedPerLoop: &List<List<Int>>, isBoundedFn: Bool) -> LowSt ~ {
     ls = wrapType(ls, TyKind::MutRef, stateTy);
     stateMutRefTy = ls.ty;
     ls = wrapType(ls, TyKind::MutRef, ctxTy);
@@ -1941,6 +2451,17 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
         rdyStmts.push(ls.id);
         ls = addAssignLRv(ls, site.dest, LRv::Use { op: copyOp(tmpDest) });
         rdyStmts.push(ls.id);
+        rpIdx1 = readyPayloadsByAwait.lookupIndex(&k);
+        if rpIdx1 >= 0 {
+            rPays1 = clone(*readyPayloadsByAwait.valueRefAt(rpIdx1));
+            ls = coroTwoVarEnv(ls, f.env, String::fromStr("$dst"), site.dest, String::fromStr("$self"), selfL);
+            rpEnv1 = ls.id;
+            for rpi1 in 0..size(&rPays1) {
+                sidRp1 = size(ls.stmts);
+                ls.stmts.push(ghostStmt(0, rpEnv1, get(&rPays1, rpi1), String::new()));
+                rdyStmts.push(sidRp1);
+            };
+        };
         rdyTarget = ca.nextBlock + 1;
         if intAt(&blockToLoop, ca.nextBlock) >= 0 { rdyTarget = baseLoopB + 3 * intAt(&blockToLoop, ca.nextBlock) + 2; };
         pollBlocks = setPollBlock(pollBlocks, rdyB, LBlock { present: true, stmts: rdyStmts, term: gotoTerm(rdyTarget) });
@@ -1991,6 +2512,17 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
             rdyStmts2.push(ls.id);
             ls = addAssignLRv(ls, site.dest, LRv::Use { op: copyOp(tmpDest2) });
             rdyStmts2.push(ls.id);
+            rpIdx2 = readyPayloadsByAwait.lookupIndex(&k);
+            if rpIdx2 >= 0 {
+                rPays2 = clone(*readyPayloadsByAwait.valueRefAt(rpIdx2));
+                ls = coroTwoVarEnv(ls, f.env, String::fromStr("$dst"), site.dest, String::fromStr("$self"), selfL);
+                rpEnv2 = ls.id;
+                for rpi2 in 0..size(&rPays2) {
+                    sidRp2 = size(ls.stmts);
+                    ls.stmts.push(ghostStmt(0, rpEnv2, get(&rPays2, rpi2), String::new()));
+                    rdyStmts2.push(sidRp2);
+                };
+            };
             pollBlocks = setPollBlock(pollBlocks, rdyB2, LBlock { present: true, stmts: rdyStmts2, term: gotoTerm(rdyTarget) });
 
             pndStmts2 = [];
@@ -2320,7 +2852,7 @@ fn pushCoroGenericParamHeader(out: &mut String, params: &List<String>) -> Int ~ 
     };
     return 0;
 };
-fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List<AstNode>, fnName: String, futureProto: &String, pollProto: &String, ctxProto: &String, optionName: &String) -> LowSt ~ {
+fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, importedTraitStubs: &HashMap<String, ImportedAsyncTraitStub>, src: &List<AstNode>, fnName: String, futureProto: &String, pollProto: &String, ctxProto: &String, optionName: &String) -> LowSt ~ {
     fIdx = ls.functions.lookupIndex(&fnName);
     if fIdx < 0 { return ls; };
     f = clone(*ls.functions.valueRefAt(fIdx));
@@ -2610,6 +3142,7 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
     doneInstVariant = lwCat(clone(stateInstName), String::fromStr("::Done"));
     unmod = coroUnmodifiedOwnedParams(&ls, &f, &ownedParams);
     callIdx = if hasSpec && numAwaits > 0 { buildCoroCallIndex(&ls, &f) } else { emptyCoroCallIndex() };
+    let readyPayloadsByAwait: HashMap<Int, List<Int>> = HashMap::new();
     if hasSpec {
         specParamNames = [];
         specRefNames = [];
@@ -2774,6 +3307,8 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
                             invAsserts.push(ls.id);
                         };
                     };
+                } else {
+                    ls = coroEmitBoundCallAwaitInvs(ls, src, importedTraitStubs, &f, &callIdx, cinfo, &site.callee, site.dest, k, &futInstName, &stateInstName, &savedPerAwait, size(&loopHeaders) > 0, futureProto, optionName, &avName, &specInstName, &specParams, &unmod, &refParams, &mut invAsserts, &mut readyPayloadsByAwait);
                 };
             };
         };
@@ -2840,7 +3375,7 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
     };
 
     ls = coroEmitCtor(ls, &fnName, &futInstName, &specInstName, &specCallName, optionName, &startInstVariant, futTy, stateTy, specTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &refParams, &refFieldTys);
-    ls = coroEmitPoll(ls, &callIdx, futureProto, optionName, &futName, &futInstName, &specInstName, &specCallName, &holdsCallName, &stateInstName, &pollName, &startInstVariant, &doneInstVariant, futTy, stateTy, specTy, ctxTy, pollRetTy, outputTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &unmod, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop, isBoundedFn);
+    ls = coroEmitPoll(ls, &callIdx, &readyPayloadsByAwait, futureProto, optionName, &futName, &futInstName, &specInstName, &specCallName, &holdsCallName, &stateInstName, &pollName, &startInstVariant, &doneInstVariant, futTy, stateTy, specTy, ctxTy, pollRetTy, outputTy, hasSpec, hasPost, &f, &ownedParams, &specParams, &unmod, &refParams, &refFieldTys, &awaits, &savedPerAwait, &loopHeaders, &savedPerLoop, isBoundedFn);
     if isBoundedFn {
         bIdx = ls.bounded.lookupIndex(&fnName);
         bSizes = if bIdx >= 0 { clone((*ls.bounded.valueRefAt(bIdx)).sizes) } else { [] };
@@ -2872,7 +3407,7 @@ fn collectAsyncFnNames(src: &List<AstNode>, stmts: &List<Int>) -> List<String> ~
     };
     return lwSort(seen.elements());
 };
-fn lowerCoroutines(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>, providers: &LangProviders) -> LowSt ~ {
+fn lowerCoroutines(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>, importedTraitStubs: &HashMap<String, ImportedAsyncTraitStub>, providers: &LangProviders) -> LowSt ~ {
     names = collectAsyncFnNames(src, stmts);
     if size(&names) = 0 { return ls; };
     if size(&providers.futureName.bytes) = 0 || size(&providers.pollName.bytes) = 0 || size(&providers.contextName.bytes) = 0 {
@@ -2880,7 +3415,7 @@ fn lowerCoroutines(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>, providers:
     };
     holdsIndex = buildHoldsIndex(&ls, &providers.specPredName);
     for n in &names {
-        if ls.ok { ls = lowerOneCoroutine(ls, &holdsIndex, src, clone(n), &providers.futureName, &providers.pollName, &providers.contextName, &providers.optionName); };
+        if ls.ok { ls = lowerOneCoroutine(ls, &holdsIndex, importedTraitStubs, src, clone(n), &providers.futureName, &providers.pollName, &providers.contextName, &providers.optionName); };
     };
     return ls;
 };
