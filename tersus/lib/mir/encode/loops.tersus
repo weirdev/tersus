@@ -6,7 +6,7 @@ import data::intrinsics::intrinsics { AstPrim };
 import data::codec::codec { Token };
 import data::validator::validator { ExecutionEnd, ExecutionStep, LoopTest, LoopVariantMode, LoopVariantTest, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock };
-import mir::full::records { EnvEntry, entryAt };
+import mir::full::records { splitNodeRef, EnvEntry, entryAt };
 import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, word, wordIs };
 import mir::pack::proofs { PackTerm };
 import mir::encode::analysis { AliasEffects, HeldParam, heldParams, intListHas, operandLocalTok, parseCallTerm, pushUniqueInt, resolveRef, staleAfter, swapRefRootTok, writeReach };
@@ -26,7 +26,7 @@ import mir::encode::wire {
     BuildState, EncStep, FnInfo, FnTable, LoopInfo, SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, bindSplitLocal, checkStep, emptySplitEnv, encStep, fieldSymbol,
     fnTableContains, fnTableIndex, freshLocal, internSymbol, isBoxDerefFn, isFnConstTokens, literalInt,
-    localRef, operandAt, relOfInt, splitNameValue, splitNodeAt, splitStatementAt, splitTermItems,
+    localRef, operandAt, relOfInt, splitNameValue, splitStatementAt, splitTermItems,
     splitTermView, stripEncSteps, termRef, validatorSymbol
 };
 fn loopType(
@@ -57,13 +57,17 @@ fn terminationAt(base: &List<AstNode>, extra: &List<AstNode>, payloadId: Int) ->
     if payloadId < 0 { return Option::None; };
     stmt = splitStatementAt(base, extra, payloadId);
     if !(stmt is AstStatement::While) { return Option::None; };
-    optNode = splitNodeAt(base, extra, (stmt as AstStatement::While).t);
-    if !(optNode is AstNode::OptTermination) { return Option::None; };
-    opt = (optNode as AstNode::OptTermination).value;
-    if !(opt is AstOptTermination::SomeTermination) { return Option::None; };
-    termNode = splitNodeAt(base, extra, (opt as AstOptTermination::SomeTermination).t);
-    if !(termNode is AstNode::Termination) { return Option::None; };
-    return Option::Some { value: (termNode as AstNode::Termination).value };
+    snId1 = (stmt as AstStatement::While).t;
+    if snId1 >= 0 && snId1 < size(base) + size(extra) {
+        optNode = splitNodeRef(base, extra, snId1);
+        if !((*optNode) is AstNode::OptTermination) || !(((*optNode) as AstNode::OptTermination).value is AstOptTermination::SomeTermination) { return Option::None; };
+        tId = (((*optNode) as AstNode::OptTermination).value as AstOptTermination::SomeTermination).t;
+        if tId >= 0 && tId < size(base) + size(extra) {
+            termNode = splitNodeRef(base, extra, tId);
+            if !((*termNode) is AstNode::Termination) { return Option::None; };
+            return Option::Some { value: clone(((*termNode) as AstNode::Termination).value) };
+        } else { return Option::None; };
+    } else { return Option::None; };
 };
 fn mayDivergeFn(base: &List<AstNode>, extra: &List<AstNode>, info: &FnInfo) -> Bool ~ {
     if info.name.eqStr("main") { return true; };
@@ -228,11 +232,12 @@ fn exprApply1(penv: &ProgramEnv, env: &SplitEnv, fnVal: ValidatorFn, argId: Int,
 fn exprField(penv: &ProgramEnv, env: &SplitEnv, hasOwner: Bool, owner: &String, field: &String, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     arg = exprOperand(penv, env, argId, extra, state);
     if !arg.ok { return arg; };
-    sym = fieldSymbol(&penv.storage, &arg.state, hasOwner, owner, field);
-    called = internSymbol(sym, arg.state);
-    alloc = freshLocal(called.state);
+    st = arg.state;
+    sym = fieldSymbol(&penv.storage, &st, hasOwner, owner, field);
+    calledId = internSymbol(sym, &mut st);
+    alloc = freshLocal(st);
     local = alloc.id;
-    apply = applySymStep(local, called.id, [arg.value]);
+    apply = applySymStep(local, calledId, [arg.value]);
     arg.steps.push(apply); p4t1 = mem::replace(&mut arg.steps, []); return ExprResult { ok: true, extra: arg.extra, steps: p4t1, value: localRef(local), state: alloc.state };
 };
 fn evalExprArg(penv: &ProgramEnv, env: &SplitEnv, argId: Int, acc: ExprArgs) -> ExprArgs ~ {
@@ -241,81 +246,85 @@ fn evalExprArg(penv: &ProgramEnv, env: &SplitEnv, argId: Int, acc: ExprArgs) -> 
     if !r.ok { return ExprArgs { ok: false, extra: r.extra, steps: [], values: [], state: r.state }; };
     acc.values.push(r.value); p4t2 = mem::replace(&mut acc.values, []); return ExprArgs { ok: true, extra: r.extra, steps: appendSteps(acc.steps, &r.steps), values: p4t2, state: r.state };
 };
-fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
-    node = splitNodeAt(&penv.baseArena, &extra, id);
-    if !(node is AstNode::Expression) { return unmodeledExpr(extra, state); };
-    expr = (node as AstNode::Expression).value;
-    if expr is AstExpression::Var {
-        key = splitNameValue(&penv.baseArena, &extra, (expr as AstExpression::Var).n);
+fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
+    if (*expr) is AstExpression::Var {
+        key = splitNameValue(&penv.baseArena, &extra, ((*expr) as AstExpression::Var).n);
         lu = splitEnvLookup(&penv.sharedData, env, &key);
         if !lu.found { return unmodeledExpr(extra, state); };
         v = operandAt(&lu.value, 0, size(&lu.value), state);
         return ExprResult { ok: v.ok, extra: extra, steps: [], value: v.refVal, state: v.state };
     };
-    if expr is AstExpression::Val {
-        vNode = splitNodeAt(&penv.baseArena, &extra, (expr as AstExpression::Val).v);
-        if !(vNode is AstNode::Value) { return unmodeledExpr(extra, state); };
-        v = (vNode as AstNode::Value).value;
-        if v is AstValue::VInt {
-            text = splitNameValue(&penv.baseArena, &extra, (v as AstValue::VInt).n);
-            opToks = [word(String::fromStr("const")), word(String::fromStr("int")), word(text)];
-            r = operandAt(&opToks, 0, 3, state);
-            return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
-        };
-        if v is AstValue::VTypedInt {
-            text = splitNameValue(&penv.baseArena, &extra, (v as AstValue::VTypedInt).n);
-            opToks = [word(String::fromStr("const")), word(String::fromStr("int")), word(text)];
-            r = operandAt(&opToks, 0, 3, state);
-            return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
-        };
-        if v is AstValue::VBool {
-            bText = String::fromStr("false");
-            if (v as AstValue::VBool).b { bText = String::fromStr("true"); };
-            opToks = [word(String::fromStr("const")), word(String::fromStr("bool")), word(bText)];
-            r = operandAt(&opToks, 0, 3, state);
-            return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
-        };
-        return unmodeledExpr(extra, state);
-    };
-    if !(expr is AstExpression::F) { return unmodeledExpr(extra, state); };
-    call = expr as AstExpression::F;
-    args = splitTermItems(&penv.baseArena, &extra, call.xs);
-    fNode = splitNodeAt(&penv.baseArena, &extra, call.f);
-    if fNode is AstNode::Expression {
-        fExpr = (fNode as AstNode::Expression).value;
-        if fExpr is AstExpression::Var {
-            fname = splitNameValue(&penv.baseArena, &extra, (fExpr as AstExpression::Var).n);
-            if fname.eqStr("size") && size(&args) = 1 {
-                return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
+    if (*expr) is AstExpression::Val {
+        vId = ((*expr) as AstExpression::Val).v;
+        if vId >= 0 && vId < size(&penv.baseArena) + size(&extra) {
+            vNode = splitNodeRef(&penv.baseArena, &extra, vId);
+            if !((*vNode) is AstNode::Value) { return unmodeledExpr(extra, state); };
+            v = &(((*vNode) as AstNode::Value).value);
+            if (*v) is AstValue::VInt {
+                text = splitNameValue(&penv.baseArena, &extra, ((*v) as AstValue::VInt).n);
+                opToks = [word(String::fromStr("const")), word(String::fromStr("int")), word(text)];
+                r = operandAt(&opToks, 0, 3, state);
+                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
             };
-            lu = splitEnvLookup(&penv.sharedData, env, &fname);
-            if lu.found && isFnConstTokens(&lu.value) {
-                callee = textAt(&lu.value, 2);
-                if !state.physical && size(&args) = 1 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
-                    return exprOperand(penv, env, get(&args, 0), extra, state);
-                };
-                if penv.inputReaders.contains(&callee) { return unmodeledExpr(extra, state); };
-                argAcc = ExprArgs { ok: true, extra: extra, steps: [], values: [], state: state };
-                for argId in &args {
-                    argAcc = evalExprArg(penv, env, argId, argAcc);
-                };
-                if !argAcc.ok { return unmodeledExpr(argAcc.extra, argAcc.state); };
-                argExtra = argAcc.extra;
-                argSteps = argAcc.steps;
-                argValues = argAcc.values;
-                argState = argAcc.state;
-                sym = ValidatorSymbol::Call { name: validatorSymbol(&penv.checkToImpl, &callee) };
-                named = internSymbol(sym, argState);
-                alloc = freshLocal(named.state);
-                local = alloc.id;
-                apply = applySymStep(local, named.id, clone(argValues));
-                facts = exprProofCallFacts(penv, &callee, &argValues, local, argExtra, alloc.state);
-                if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
-                p4t3 = argSteps; p4t3.push(apply); steps = appendSteps(p4t3, &facts.steps);
-                return ExprResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), state: facts.state };
+            if (*v) is AstValue::VTypedInt {
+                text = splitNameValue(&penv.baseArena, &extra, ((*v) as AstValue::VTypedInt).n);
+                opToks = [word(String::fromStr("const")), word(String::fromStr("int")), word(text)];
+                r = operandAt(&opToks, 0, 3, state);
+                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
+            };
+            if (*v) is AstValue::VBool {
+                bText = String::fromStr("false");
+                if ((*v) as AstValue::VBool).b { bText = String::fromStr("true"); };
+                opToks = [word(String::fromStr("const")), word(String::fromStr("bool")), word(bText)];
+                r = operandAt(&opToks, 0, 3, state);
+                return ExprResult { ok: r.ok, extra: extra, steps: [], value: r.refVal, state: r.state };
             };
             return unmodeledExpr(extra, state);
+        } else { return unmodeledExpr(extra, state); };
+    };
+    if !((*expr) is AstExpression::F) { return unmodeledExpr(extra, state); };
+    call = (*expr) as AstExpression::F;
+    args = splitTermItems(&penv.baseArena, &extra, call.xs);
+    varNameId = 0 - 1;
+    snId3 = call.f;
+    if snId3 >= 0 && snId3 < size(&penv.baseArena) + size(&extra) {
+        fNode = splitNodeRef(&penv.baseArena, &extra, snId3);
+        if (*fNode) is AstNode::Expression && (((*fNode) as AstNode::Expression).value is AstExpression::Var) {
+            varNameId = (((*fNode) as AstNode::Expression).value as AstExpression::Var).n;
         };
+    };
+    if varNameId >= 0 {
+        fname = splitNameValue(&penv.baseArena, &extra, varNameId);
+        if fname.eqStr("size") && size(&args) = 1 {
+            return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
+        };
+        lu = splitEnvLookup(&penv.sharedData, env, &fname);
+        if lu.found && isFnConstTokens(&lu.value) {
+            callee = textAt(&lu.value, 2);
+            if !state.physical && size(&args) = 1 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
+                return exprOperand(penv, env, get(&args, 0), extra, state);
+            };
+            if penv.inputReaders.contains(&callee) { return unmodeledExpr(extra, state); };
+            argAcc = ExprArgs { ok: true, extra: extra, steps: [], values: [], state: state };
+            for argId in &args {
+                argAcc = evalExprArg(penv, env, argId, argAcc);
+            };
+            if !argAcc.ok { return unmodeledExpr(argAcc.extra, argAcc.state); };
+            argExtra = argAcc.extra;
+            argSteps = argAcc.steps;
+            argValues = argAcc.values;
+            argState = argAcc.state;
+            vSym = validatorSymbol(&penv.checkToImpl, &callee);
+            namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut argState);
+            alloc = freshLocal(argState);
+            local = alloc.id;
+            apply = applySymStep(local, namedId, clone(argValues));
+            facts = exprProofCallFacts(penv, &callee, &argValues, local, argExtra, alloc.state);
+            if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
+            p4t3 = argSteps; p4t3.push(apply); steps = appendSteps(p4t3, &facts.steps);
+            return ExprResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), state: facts.state };
+        };
+        return unmodeledExpr(extra, state);
     };
     sym = proofBuiltin(&penv.baseArena, &extra, call.f);
     if !sym.found { return unmodeledExpr(extra, state); };
@@ -362,36 +371,54 @@ fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>,
         fld = splitNameValue(&penv.baseArena, &extra, fb.n);
         hasOwner = false;
         ownerName = String::new();
-        ownerNode = splitNodeAt(&penv.baseArena, &extra, fb.owner);
-        if ownerNode is AstNode::OptName {
-            opt = (ownerNode as AstNode::OptName).value;
-            if opt is AstOptName::SomeName {
+        snId4 = fb.owner;
+        if snId4 >= 0 && snId4 < size(&penv.baseArena) + size(&extra) {
+            ownerNode = splitNodeRef(&penv.baseArena, &extra, snId4);
+            if (*ownerNode) is AstNode::OptName && (((*ownerNode) as AstNode::OptName).value is AstOptName::SomeName) {
                 hasOwner = true;
-                ownerName = splitNameValue(&penv.baseArena, &extra, (opt as AstOptName::SomeName).n);
+                ownerName = splitNameValue(&penv.baseArena, &extra, (((*ownerNode) as AstNode::OptName).value as AstOptName::SomeName).n);
             };
         };
         return exprField(penv, env, hasOwner, &ownerName, &fld, get(&args, 0), extra, state);
     };
     return unmodeledExpr(extra, state);
 };
-fn expressionVars(base: &List<AstNode>, extra: &List<AstNode>, id: Int, acc: List<String>) -> List<String> ~ {
-    node = splitNodeAt(base, extra, id);
-    if !(node is AstNode::Expression) { return acc; };
-    expr = (node as AstNode::Expression).value;
-    if expr is AstExpression::Var {
-        acc.push(splitNameValue(base, extra, (expr as AstExpression::Var).n)); return acc;
+fn exprOperand(penv: &ProgramEnv, env: &SplitEnv, id: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
+    bn = size(&penv.baseArena);
+    if id >= 0 && id < bn {
+        node = &get(penv.baseArena, id);
+        if !((*node) is AstNode::Expression) { return unmodeledExpr(extra, state); };
+        return exprOperandExpr(penv, env, &(((*node) as AstNode::Expression).value), extra, state);
     };
-    if expr is AstExpression::F {
-        call = expr as AstExpression::F;
-        fNode = splitNodeAt(base, extra, call.f);
-        isVarHead = fNode is AstNode::Expression && (fNode as AstNode::Expression).value is AstExpression::Var;
-        if !isVarHead { acc = expressionVars(base, extra, call.f, acc); };
-        for argId in splitTermItems(base, extra, call.xs) {
-            acc = expressionVars(base, extra, argId, acc);
+    ei = id - bn;
+    if ei < 0 || ei >= size(&extra) || !(get(&extra, ei) is AstNode::Expression) { return unmodeledExpr(extra, state); };
+    expr = clone((get(&extra, ei) as AstNode::Expression).value);
+    return exprOperandExpr(penv, env, &expr, extra, state);
+};
+fn expressionVars(base: &List<AstNode>, extra: &List<AstNode>, id: Int, acc: List<String>) -> List<String> ~ {
+    if id >= 0 && id < size(base) + size(extra) {
+        node = splitNodeRef(base, extra, id);
+        if !((*node) is AstNode::Expression) { return acc; };
+        expr = &(((*node) as AstNode::Expression).value);
+        if (*expr) is AstExpression::Var {
+            acc.push(splitNameValue(base, extra, ((*expr) as AstExpression::Var).n)); return acc;
+        };
+        if (*expr) is AstExpression::F {
+            call = (*expr) as AstExpression::F;
+            isVarHead = false;
+            snId1 = call.f;
+            if snId1 >= 0 && snId1 < size(base) + size(extra) {
+                fNode = splitNodeRef(base, extra, snId1);
+                isVarHead = (*fNode) is AstNode::Expression && (((*fNode) as AstNode::Expression).value is AstExpression::Var);
+            };
+            if !isVarHead { acc = expressionVars(base, extra, call.f, acc); };
+            for argId in splitTermItems(base, extra, call.xs) {
+                acc = expressionVars(base, extra, argId, acc);
+            };
+            return acc;
         };
         return acc;
-    };
-    return acc;
+    } else { return acc; };
 };
 fn upperStable(penv: &ProgramEnv, env: &SplitEnv, assigned: &List<Int>, name: &String) -> Bool ~ {
     lu = splitEnvLookup(&penv.sharedData, env, name);
@@ -413,60 +440,62 @@ fn matchPartsVar(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, exprI
     while steps < 8 [{ affirm steps >= 0; }] ~ {
         v = matchExprVar(&penv.baseArena, extra, cur);
         if v is Option::Some { return v; };
-        node = splitNodeAt(&penv.baseArena, extra, cur);
-        if !(node is AstNode::Expression) { return Option::None; };
-        expr = (node as AstNode::Expression).value;
-        if !(expr is AstExpression::F) { return Option::None; };
-        call = expr as AstExpression::F;
-        args = splitTermItems(&penv.baseArena, extra, call.xs);
-        if size(&args) != 1 { return Option::None; };
-        sym = proofBuiltin(&penv.baseArena, extra, call.f);
-        if sym.found && sym.value is AstBuiltin::Primitive && ((sym.value as AstBuiltin::Primitive).op is AstPrim::DerefOf || (sym.value as AstBuiltin::Primitive).op is AstPrim::BorrowOf) {
-            cur = get(&args, 0);
-            steps = steps + 1;
-        } else {
-            fNode = splitNodeAt(&penv.baseArena, extra, call.f);
-            if fNode is AstNode::Expression && (fNode as AstNode::Expression).value is AstExpression::Var {
-                fname = splitNameValue(&penv.baseArena, extra, ((fNode as AstNode::Expression).value as AstExpression::Var).n);
-                callee = clone(fname);
-                lu = splitEnvLookup(&penv.sharedData, env, &fname);
-                if lu.found && isFnConstTokens(&lu.value) { callee = textAt(&lu.value, 2); };
-                if isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
-                    cur = get(&args, 0);
-                    steps = steps + 1;
+        if cur >= 0 && cur < size(&penv.baseArena) + size(extra) {
+            node = splitNodeRef(&penv.baseArena, extra, cur);
+            if !((*node) is AstNode::Expression) || !(((*node) as AstNode::Expression).value is AstExpression::F) { return Option::None; };
+            call = (((*node) as AstNode::Expression).value) as AstExpression::F;
+            args = splitTermItems(&penv.baseArena, extra, call.xs);
+            if size(&args) != 1 { return Option::None; };
+            sym = proofBuiltin(&penv.baseArena, extra, call.f);
+            if sym.found && sym.value is AstBuiltin::Primitive && ((sym.value as AstBuiltin::Primitive).op is AstPrim::DerefOf || (sym.value as AstBuiltin::Primitive).op is AstPrim::BorrowOf) {
+                cur = get(&args, 0);
+                steps = steps + 1;
+            } else {
+                snId1 = call.f;
+                if snId1 >= 0 && snId1 < size(&penv.baseArena) + size(extra) {
+                    fNode = splitNodeRef(&penv.baseArena, extra, snId1);
+                    if (*fNode) is AstNode::Expression && (((*fNode) as AstNode::Expression).value is AstExpression::Var) {
+                        fname = splitNameValue(&penv.baseArena, extra, (((*fNode) as AstNode::Expression).value as AstExpression::Var).n);
+                        callee = clone(fname);
+                        lu = splitEnvLookup(&penv.sharedData, env, &fname);
+                        if lu.found && isFnConstTokens(&lu.value) { callee = textAt(&lu.value, 2); };
+                        if isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
+                            cur = get(&args, 0);
+                            steps = steps + 1;
+                        } else { return Option::None; };
+                    } else { return Option::None; };
                 } else { return Option::None; };
-            } else { return Option::None; };
-        };
+            };
+        } else { return Option::None; };
     };
     return Option::None;
 };
 fn matchExprVar(base: &List<AstNode>, extra: &List<AstNode>, exprId: Int) -> Option<String> ~ {
-    node = splitNodeAt(base, extra, exprId);
-    if node is AstNode::Expression {
-        expr = (node as AstNode::Expression).value;
-        if expr is AstExpression::Var {
-            return Option::Some { value: splitNameValue(base, extra, (expr as AstExpression::Var).n) };
+    if exprId >= 0 && exprId < size(base) + size(extra) {
+        node = splitNodeRef(base, extra, exprId);
+        if (*node) is AstNode::Expression && (((*node) as AstNode::Expression).value is AstExpression::Var) {
+            return Option::Some { value: splitNameValue(base, extra, (((*node) as AstNode::Expression).value as AstExpression::Var).n) };
         };
-    };
-    return Option::None;
+        return Option::None;
+    } else { return Option::None; };
 };
 
 struct UpperMinusVar { pub matched: Bool, pub upperId: Int, pub varName: String };
 fn matchUpperMinusVar(base: &List<AstNode>, extra: &List<AstNode>, exprId: Int) -> UpperMinusVar ~ {
     bad = UpperMinusVar { matched: false, upperId: 0 - 1, varName: String::new() };
-    node = splitNodeAt(base, extra, exprId);
-    if !(node is AstNode::Expression) { return bad; };
-    expr = (node as AstNode::Expression).value;
-    if !(expr is AstExpression::F) { return bad; };
-    call = expr as AstExpression::F;
-    sym = proofBuiltin(base, extra, call.f);
-    if !sym.found || !(sym.value is AstBuiltin::Primitive) { return bad; };
-    if !((sym.value as AstBuiltin::Primitive).op is AstPrim::Minus) { return bad; };
-    args = splitTermItems(base, extra, call.xs);
-    if size(&args) != 2 { return bad; };
-    v = matchExprVar(base, extra, get(&args, 1));
-    if v is Option::None { return bad; };
-    return UpperMinusVar { matched: true, upperId: get(&args, 0), varName: (v as Option::Some).value };
+    if exprId >= 0 && exprId < size(base) + size(extra) {
+        node = splitNodeRef(base, extra, exprId);
+        if !((*node) is AstNode::Expression) || !(((*node) as AstNode::Expression).value is AstExpression::F) { return bad; };
+        call = (((*node) as AstNode::Expression).value) as AstExpression::F;
+        sym = proofBuiltin(base, extra, call.f);
+        if !sym.found || !(sym.value is AstBuiltin::Primitive) { return bad; };
+        if !((sym.value as AstBuiltin::Primitive).op is AstPrim::Minus) { return bad; };
+        args = splitTermItems(base, extra, call.xs);
+        if size(&args) != 2 { return bad; };
+        v = matchExprVar(base, extra, get(&args, 1));
+        if v is Option::None { return bad; };
+        return UpperMinusVar { matched: true, upperId: get(&args, 0), varName: (v as Option::Some).value };
+    } else { return bad; };
 };
 fn blockIndexById(fnInfo: &FnInfo, id: Int) -> Int ~ {
     for i in 0..size(&fnInfo.blocks) {
@@ -680,16 +709,9 @@ fn loopHeldOnly(storage: &StorageInfo, table: &TypeTable, functions: &FnTable, f
 
 struct ExpandAcc { pub ok: Bool, pub extra: List<AstNode>, pub subst: HashMap<String, Int>, pub clauses: List<Int> };
 struct ExpandedClauses { pub ok: Bool, pub extra: List<AstNode>, pub clauses: List<Int> };
-fn expandOneClause(base: &List<AstNode>, clauseId: Int, acc: ExpandAcc) -> ExpandAcc ~ {
-    if !acc.ok { return acc; };
-    accExtra = acc.extra;
-    accSubst = acc.subst;
-    accClauses = acc.clauses;
-    node = splitNodeAt(base, &accExtra, clauseId);
-    if !(node is AstNode::Validation) { return ExpandAcc { ok: false, extra: accExtra, subst: accSubst, clauses: accClauses }; };
-    clause = (node as AstNode::Validation).value;
-    if clause is AstValidation::AssignProofVar {
-        def = clause as AstValidation::AssignProofVar;
+fn expandOneClauseVal(base: &List<AstNode>, clauseId: Int, clause: &AstValidation, accExtra: List<AstNode>, accSubst: HashMap<String, Int>, accClauses: List<Int>) -> ExpandAcc ~ {
+    if (*clause) is AstValidation::AssignProofVar {
+        def = (*clause) as AstValidation::AssignProofVar;
         varName = splitNameValue(base, &accExtra, def.n);
         converted = exprToProof(base, accExtra, def.e);
         if !converted.ok { return ExpandAcc { ok: false, extra: converted.extra, subst: accSubst, clauses: accClauses }; };
@@ -698,13 +720,31 @@ fn expandOneClause(base: &List<AstNode>, clauseId: Int, acc: ExpandAcc) -> Expan
         accSubst.insert(varName, sub.id);
         return ExpandAcc { ok: true, extra: sub.extra, subst: accSubst, clauses: accClauses };
     };
-    if clause is AstValidation::ProofAssert {
-        sub = substituteProof(base, accExtra, &accSubst, (clause as AstValidation::ProofAssert).p);
+    if (*clause) is AstValidation::ProofAssert {
+        sub = substituteProof(base, accExtra, &accSubst, ((*clause) as AstValidation::ProofAssert).p);
         if !sub.ok { return ExpandAcc { ok: false, extra: sub.extra, subst: accSubst, clauses: accClauses }; };
         built = mkAssert(base, sub.extra, sub.id);
         p4t6 = accClauses; p4t6.push(built.id); return ExpandAcc { ok: true, extra: built.extra, subst: accSubst, clauses: p4t6 };
     };
     p4t7 = accClauses; p4t7.push(clauseId); return ExpandAcc { ok: true, extra: accExtra, subst: accSubst, clauses: p4t7 };
+};
+fn expandOneClause(base: &List<AstNode>, clauseId: Int, acc: ExpandAcc) -> ExpandAcc ~ {
+    if !acc.ok { return acc; };
+    accExtra = acc.extra;
+    accSubst = acc.subst;
+    accClauses = acc.clauses;
+    bn = size(base);
+    if clauseId >= 0 && clauseId < bn {
+        node = &get(base, clauseId);
+        if !((*node) is AstNode::Validation) { return ExpandAcc { ok: false, extra: accExtra, subst: accSubst, clauses: accClauses }; };
+        return expandOneClauseVal(base, clauseId, &(((*node) as AstNode::Validation).value), accExtra, accSubst, accClauses);
+    };
+    ei = clauseId - bn;
+    if ei < 0 || ei >= size(&accExtra) || !(get(&accExtra, ei) is AstNode::Validation) {
+        return ExpandAcc { ok: false, extra: accExtra, subst: accSubst, clauses: accClauses };
+    };
+    clause = clone((get(&accExtra, ei) as AstNode::Validation).value);
+    return expandOneClauseVal(base, clauseId, &clause, accExtra, accSubst, accClauses);
 };
 fn expandDefinitions(base: &List<AstNode>, extra: List<AstNode>, clauses: &List<Int>) -> ExpandedClauses ~ {
     let emptySubst: HashMap<String, Int> = HashMap::new();
@@ -722,11 +762,17 @@ fn encodeInvariantClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, acc: 
     accChecks = acc.checks;
     accAssumptions = acc.assumptions;
     accState = acc.state;
-    node = splitNodeAt(&penv.baseArena, &accExtra, clauseId);
-    if !(node is AstNode::Validation) { return InvariantAcc { ok: false, extra: accExtra, checks: accChecks, assumptions: accAssumptions, state: accState }; };
-    clause = (node as AstNode::Validation).value;
-    if !(clause is AstValidation::ProofAssert) { return InvariantAcc { ok: false, extra: accExtra, checks: accChecks, assumptions: accAssumptions, state: accState }; };
-    p = (clause as AstValidation::ProofAssert).p;
+    p = 0 - 1;
+    hasP = false;
+    if clauseId >= 0 && clauseId < size(&penv.baseArena) + size(&accExtra) {
+        node = splitNodeRef(&penv.baseArena, &accExtra, clauseId);
+        if !((*node) is AstNode::Validation) || !(((*node) as AstNode::Validation).value is AstValidation::ProofAssert) {
+            return InvariantAcc { ok: false, extra: accExtra, checks: accChecks, assumptions: accAssumptions, state: accState };
+        };
+        p = (((*node) as AstNode::Validation).value as AstValidation::ProofAssert).p;
+        hasP = true;
+    } else { return InvariantAcc { ok: false, extra: accExtra, checks: accChecks, assumptions: accAssumptions, state: accState }; };
+    if !hasP { return InvariantAcc { ok: false, extra: accExtra, checks: accChecks, assumptions: accAssumptions, state: accState }; };
     tv = splitTermView(&penv.baseArena, &accExtra, p);
     if tv is PackTerm::Quantifier {
         q = tv as PackTerm::Quantifier;

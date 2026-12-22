@@ -1,3 +1,4 @@
+import mir::full::records { splitNodeRef };
 import data::reader::reader { nodeRefs };
 import data::intrinsics::intrinsics { AstPrim };
 import std::core::types { Option };
@@ -56,7 +57,7 @@ import mir::encode::wire {
     applyBuiltinStep, applySymStep, assignStep, assumeStep, buildFnTable, checkStep, contextWithApps,
     emptyBuildWithLocals, encStep, fresh, freshLocal, havocStep, internSymbol, isModelBoxName, isModelSequenceName, isModelSliceName,
     literalBigInt, literalBool, literalFloat, literalInt, localRef, maxLocalLimit, operandAt, parseFnInfo, protocolStorageOf,
-    serializeFunction, splitEnvOf, splitNameValue, splitNodeAt, splitTermView, splitValidationAt, termRef
+    serializeFunction, splitEnvOf, splitNameValue, splitTermView, splitValidationAt, termRef
 };
 fn blockWire(id: Int, steps: List<EncStep>, ending: ExecutionEnd) -> EncBlock ~ {
     return EncBlock { id: id, steps: steps, loopCheckNotes: [], end: ending };
@@ -264,9 +265,11 @@ fn binaryAssignment(fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsRes
                 p4tRaw = mem::replace(&mut acc.steps, []); stepsRaw = p4tRaw;
                 rawCmpName = if op.same("lt") { "rawFloatLt" } else if op.same("lteq") { "rawFloatLe" } else if op.same("gt") { "rawFloatGt" } else if op.same("gteq") { "rawFloatGe" } else { "rawFloatCmp" };
                 rawTag = floatKindWire((cmpFk as Option::Some).value);
-                calledRaw = internSymbol(ValidatorSymbol::Op { name: rawCmpName.concat(":").concatStr(rawTag) }, rhs.state);
-                stepsRaw.push(applySymStep(dest, calledRaw.id, [lhs.refVal, rhs.refVal]));
-                return BinaryResult { ok: true, steps: stepsRaw, state: calledRaw.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+                rawKey = rawCmpName.concat(":").concatStr(rawTag);
+                stRaw = rhs.state;
+                calledRawId = internSymbol(ValidatorSymbol::Op { name: rawKey.asStr() }, &mut stRaw);
+                stepsRaw.push(applySymStep(dest, calledRawId, [lhs.refVal, rhs.refVal]));
+                return BinaryResult { ok: true, steps: stepsRaw, state: stRaw, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
             };
             p4tFord = mem::replace(&mut acc.steps, []); stepsFord = p4tFord;
             fordSym = ValidatorBuiltin::FloatLt;
@@ -422,12 +425,13 @@ fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, a
         return assumeDestIntRange(fnInfo, dest, steps, zero.state);
     };
     opKey = typedIntOpKey(op, destIntKind(fnInfo, dest), false);
-    called = internSymbol(ValidatorSymbol::Op { name: opKey }, acc.state);
-    lhs = operandAt(row, 5, middle, called.state);
+    stOp = acc.state;
+    calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut stOp);
+    lhs = operandAt(row, 5, middle, stOp);
     if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
-    acc.steps.push(applySymStep(dest, called.id, [lhs.refVal, rhs.refVal])); p4t3b = mem::replace(&mut acc.steps, []); steps = p4t3b;
+    acc.steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal])); p4t3b = mem::replace(&mut acc.steps, []); steps = p4t3b;
     return assumeDestIntRange(fnInfo, dest, steps, rhs.state);
 };
 fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
@@ -441,8 +445,9 @@ fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, arg
     dkOpt = destIntKind(fnInfo, dest);
     if dkOpt is Option::Some { width = intKindBits((dkOpt as Option::Some).value); };
     opKey = typedIntOpKey(op, dkOpt, false);
-    called = internSymbol(ValidatorSymbol::Op { name: opKey }, acc.state);
-    lhs = operandAt(row, 5, middle, called.state);
+    stOp = acc.state;
+    calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut stOp);
+    lhs = operandAt(row, 5, middle, stOp);
     if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
@@ -452,7 +457,7 @@ fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, arg
     if !limit.ok { return StepsResult { ok: false, state: limit.state, ..acc }; };
     acc.steps.push(checkStep(3, termRef(zero.id), clone(rhs.refVal))); p4t4 = mem::replace(&mut acc.steps, []); steps = p4t4;
     steps.push(checkStep(2, clone(rhs.refVal), termRef(limit.id)));
-    steps.push(applySymStep(dest, called.id, [lhs.refVal, rhs.refVal]));
+    steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal]));
     if op.eqStr("lshr") {
         rk = constIntOperand(row, middle, end);
         if rk.ok && rk.value >= 1 && rk.value < width {
@@ -469,12 +474,13 @@ fn scalarIntBinNoCheckOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Tok
         return StepsResult { ok: false, ..acc };
     };
     opKey = typedIntOpKey(op, destIntKind(fnInfo, dest), true);
-    called = internSymbol(ValidatorSymbol::Op { name: opKey }, acc.state);
-    lhs = operandAt(row, 5, middle, called.state);
+    stOp = acc.state;
+    calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut stOp);
+    lhs = operandAt(row, 5, middle, stOp);
     if !lhs.ok { return StepsResult { ok: false, state: lhs.state, ..acc }; };
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
-    acc.steps.push(applySymStep(dest, called.id, [lhs.refVal, rhs.refVal])); p4tWs = mem::replace(&mut acc.steps, []); steps = p4tWs;
+    acc.steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal])); p4tWs = mem::replace(&mut acc.steps, []); steps = p4tWs;
     return assumeDestIntRange(fnInfo, dest, steps, rhs.state);
 };
 fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
@@ -489,10 +495,11 @@ fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, 
     isBitCount = op.eqStr("ctlz") || op.eqStr("cttz") || op.eqStr("ctpop");
     keyKind = if isBitCount { srcKind } else { destIntKind(fnInfo, dest) };
     opKey = typedIntOpKey(op, keyKind, true);
-    called = internSymbol(ValidatorSymbol::Op { name: opKey }, acc.state);
-    val = operandAt(row, 5, size(row), called.state);
+    stOp = acc.state;
+    calledId = internSymbol(ValidatorSymbol::Op { name: opKey.asStr() }, &mut stOp);
+    val = operandAt(row, 5, size(row), stOp);
     if !val.ok { return StepsResult { ok: false, state: val.state, ..acc }; };
-    acc.steps.push(applySymStep(dest, called.id, [val.refVal])); p4tUn = mem::replace(&mut acc.steps, []); steps = p4tUn;
+    acc.steps.push(applySymStep(dest, calledId, [val.refVal])); p4tUn = mem::replace(&mut acc.steps, []); steps = p4tUn;
     if isBitCount {
         srcBits = 128;
         if srcKind is Option::Some { srcBits = intKindBits((srcKind as Option::Some).value); };
@@ -510,13 +517,14 @@ fn withArenaSteps(extra: List<AstNode>, res: StepsResult) -> ArenaStepsResult ~ 
     return ArenaStepsResult { ok: res.ok, extra: extra, steps: res.steps, state: res.state };
 };
 fn atomicGhostCtxField(dest: Int, srcRef: ValueRef, fiName: &String, acc: StepsResult) -> StepsResult ~ {
-    fiFn = internSymbol(ValidatorSymbol::Field { name: clone(fiName) }, acc.state);
-    dAlloc = freshLocal(fiFn.state);
+    stAcc = acc.state;
+    fiFnId = internSymbol(ValidatorSymbol::Field { name: fiName.asStr() }, &mut stAcc);
+    dAlloc = freshLocal(stAcc);
     dLoc = dAlloc.id;
     sAlloc = freshLocal(dAlloc.state);
     sLoc = sAlloc.id;
-    acc.steps.push(applySymStep(dLoc, fiFn.id, [localRef(dest)]));
-    acc.steps.push(applySymStep(sLoc, fiFn.id, [srcRef]));
+    acc.steps.push(applySymStep(dLoc, fiFnId, [localRef(dest)]));
+    acc.steps.push(applySymStep(sLoc, fiFnId, [srcRef]));
     acc.steps.push(assumeStep(0, localRef(dLoc), localRef(sLoc)));
     p5t2 = mem::replace(&mut acc.steps, []);
     return StepsResult { ok: acc.ok, steps: p5t2, state: sAlloc.state };
@@ -557,10 +565,10 @@ fn atomicGhostStateSteps(
         steps.push(assumeStep(3, minRef, stateRef));
     };
     f0Name = get(&decl.structFields, 0).name;
-    f0Fn = internSymbol(ValidatorSymbol::Field { name: clone(f0Name) }, st);
-    f0Alloc = freshLocal(f0Fn.state);
+    f0FnId = internSymbol(ValidatorSymbol::Field { name: f0Name.asStr() }, &mut st);
+    f0Alloc = freshLocal(st);
     f0Loc = f0Alloc.id;
-    steps.push(applySymStep(f0Loc, f0Fn.id, [localRef(dest)]));
+    steps.push(applySymStep(f0Loc, f0FnId, [localRef(dest)]));
     steps.push(assumeStep(0, localRef(f0Loc), stateRef));
     curAcc = StepsResult { ok: true, steps: steps, state: f0Alloc.state };
     limit = 1 + ctxCount;
@@ -665,8 +673,9 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
     };
     if op.eqStr("readByte") {
         if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
-        called = internSymbol(ValidatorSymbol::Op { name: String::fromStr("readByte") }, acc.state);
-        minusOne = literalInt(0 - 1, called.state);
+        stOp = acc.state;
+        dRb = internSymbol(ValidatorSymbol::Op { name: "readByte" }, &mut stOp);
+        minusOne = literalInt(0 - 1, stOp);
         if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         limit = literalInt(256, minusOne.state);
         if !limit.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: limit.state }; };
@@ -688,8 +697,9 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
     };
     if op.eqStr("argCount") || op.eqStr("fileLoad") {
         if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
-        called = internSymbol(ValidatorSymbol::Op { name: clone(op) }, acc.state);
-        minusOne = literalInt(0 - 1, called.state);
+        stOp = acc.state;
+        dAc = internSymbol(ValidatorSymbol::Op { name: op.asStr() }, &mut stOp);
+        minusOne = literalInt(0 - 1, stOp);
         if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         zero = literalInt(0, minusOne.state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
@@ -700,8 +710,9 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: zero.state };
     };
     if op.eqStr("argByte") || op.eqStr("pathByte") || op.eqStr("fileByte") || op.eqStr("storeByte") {
-        called = internSymbol(ValidatorSymbol::Op { name: clone(op) }, acc.state);
-        args = evalListOpArgs(row, 5, argc, called.state);
+        stOp = acc.state;
+        dAb = internSymbol(ValidatorSymbol::Op { name: op.asStr() }, &mut stOp);
+        args = evalListOpArgs(row, 5, argc, stOp);
         if !args.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: args.state }; };
         lowVal = 0;
         if op.eqStr("argByte") || op.eqStr("fileByte") { lowVal = 0 - 1; };
@@ -722,8 +733,9 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
     };
     if op.eqStr("fileStore") {
         if argc != 0 || size(row) != 5 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
-        called = internSymbol(ValidatorSymbol::Op { name: String::fromStr("fileStore") }, acc.state);
-        minusOne = literalInt(0 - 1, called.state);
+        stOp = acc.state;
+        dFs = internSymbol(ValidatorSymbol::Op { name: "fileStore" }, &mut stOp);
+        minusOne = literalInt(0 - 1, stOp);
         if !minusOne.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minusOne.state }; };
         zero = literalInt(0, minusOne.state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
@@ -866,10 +878,11 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                 cur = floatCheckPredTrue(ValidatorBuiltin::FloatSqrtOk, [clone(val.refVal)], cur.steps, cur.state);
                 if !cur.ok { return ArenaStepsResult { ok: false, extra: extra, steps: cur.steps, state: cur.state }; };
             };
-            sqTag = if dfkOpt is Option::Some && floatKindBits((dfkOpt as Option::Some).value) = 32 { String::fromStr("32") } else { String::fromStr("64") };
-            called = internSymbol(ValidatorSymbol::Op { name: "floatSqrt:".concatString(&sqTag) }, cur.state);
-            cur = StepsResult { ok: true, steps: cur.steps, state: called.state };
-            cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
+            sqSym = if dfkOpt is Option::Some && floatKindBits((dfkOpt as Option::Some).value) = 32 { "floatSqrt:32" } else { "floatSqrt:64" };
+            stCur = cur.state;
+            calledId = internSymbol(ValidatorSymbol::Op { name: sqSym }, &mut stCur);
+            cur = StepsResult { ok: true, steps: cur.steps, state: stCur };
+            cur.steps.push(applySymStep(dest, calledId, [val.refVal]));
             if isNonRawDst {
                 cur = floatAssumeNotNan(dest, cur.steps, cur.state);
             };
@@ -877,16 +890,18 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         };
         if op.eqStr("floatToBits") {
             tbFk = operandFloatKind(fnInfo, row, 5);
-            tbTag = if tbFk is Option::Some && floatKindBits((tbFk as Option::Some).value) = 32 { String::fromStr("32") } else { String::fromStr("64") };
-            called = internSymbol(ValidatorSymbol::Op { name: "floatToBits:".concatString(&tbTag) }, cur.state);
-            cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
-            return withArenaSteps(extra, assumeDestIntRange(fnInfo, dest, cur.steps, called.state));
+            tbSym = if tbFk is Option::Some && floatKindBits((tbFk as Option::Some).value) = 32 { "floatToBits:32" } else { "floatToBits:64" };
+            stCur = cur.state;
+            calledId = internSymbol(ValidatorSymbol::Op { name: tbSym }, &mut stCur);
+            cur.steps.push(applySymStep(dest, calledId, [val.refVal]));
+            return withArenaSteps(extra, assumeDestIntRange(fnInfo, dest, cur.steps, stCur));
         };
         if op.eqStr("floatFromBits") {
-            fbTag = if dfkOpt is Option::Some && floatKindBits((dfkOpt as Option::Some).value) = 32 { String::fromStr("32") } else { String::fromStr("64") };
-            called = internSymbol(ValidatorSymbol::Op { name: "floatFromBits:".concatString(&fbTag) }, cur.state);
-            cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
-            return ArenaStepsResult { ok: true, extra: extra, steps: cur.steps, state: called.state };
+            fbSym = if dfkOpt is Option::Some && floatKindBits((dfkOpt as Option::Some).value) = 32 { "floatFromBits:32" } else { "floatFromBits:64" };
+            stCur = cur.state;
+            calledId = internSymbol(ValidatorSymbol::Op { name: fbSym }, &mut stCur);
+            cur.steps.push(applySymStep(dest, calledId, [val.refVal]));
+            return ArenaStepsResult { ok: true, extra: extra, steps: cur.steps, state: stCur };
         };
         // floatCast: int <-> float or float <-> float
         srcIsFloat = false;
@@ -925,15 +940,19 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
             };
             srcTagI = operandNumericTag(fnInfo, row, 5);
             dstTagI = intKindSuffix(dstIk);
-            called = internSymbol(ValidatorSymbol::Op { name: "floatToInt:".concat(srcTagI).concatStr("->").concatStr(dstTagI) }, cur.state);
-            cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
-            return withArenaSteps(extra, assumeDestIntRange(fnInfo, dest, cur.steps, called.state));
+            ftiKey = "floatToInt:".concat(srcTagI).concatStr("->").concatStr(dstTagI);
+            stCur = cur.state;
+            calledId = internSymbol(ValidatorSymbol::Op { name: ftiKey.asStr() }, &mut stCur);
+            cur.steps.push(applySymStep(dest, calledId, [val.refVal]));
+            return withArenaSteps(extra, assumeDestIntRange(fnInfo, dest, cur.steps, stCur));
         };
         srcTagC = operandNumericTag(fnInfo, row, 5);
         dstTagC = if dfkOpt is Option::Some { floatKindWire((dfkOpt as Option::Some).value) } else { "other" };
-        called = internSymbol(ValidatorSymbol::Op { name: "floatCast:".concat(srcTagC).concatStr("->").concatStr(dstTagC) }, cur.state);
-        cur = StepsResult { ok: true, steps: cur.steps, state: called.state };
-        cur.steps.push(applySymStep(dest, called.id, [val.refVal]));
+        fcKey = "floatCast:".concat(srcTagC).concatStr("->").concatStr(dstTagC);
+        stCur = cur.state;
+        calledId = internSymbol(ValidatorSymbol::Op { name: fcKey.asStr() }, &mut stCur);
+        cur = StepsResult { ok: true, steps: cur.steps, state: stCur };
+        cur.steps.push(applySymStep(dest, calledId, [val.refVal]));
         if !srcIsFloat && dfkOpt is Option::Some {
             if !(srcIsU128 && floatKindBits((dfkOpt as Option::Some).value) = 32) {
                 cur = floatAssumeFinite(dest, cur.steps, cur.state);
@@ -1234,11 +1253,13 @@ fn finishLoopSwitch(
         if vtest.found {
             obj = operandAt(&vtest.object, 0, size(&vtest.object), accState);
             if !obj.ok { return rejectedBlock(accExtra, obj.state); };
-            fam = internSymbol(ValidatorSymbol::EnumFamily { family: variantFamily(&vtest.variant) }, obj.state);
-            varFn = internSymbol(ValidatorSymbol::Variant { name: clone(vtest.variant) }, fam.state);
-            trueRef = boolOperand(true, varFn.state);
+            stObj = obj.state;
+            famName = variantFamily(&vtest.variant);
+            famId = internSymbol(ValidatorSymbol::EnumFamily { family: famName.asStr() }, &mut stObj);
+            varFnId = internSymbol(ValidatorSymbol::Variant { name: vtest.variant.asStr() }, &mut stObj);
+            trueRef = boolOperand(true, stObj);
             if !trueRef.ok { return rejectedBlock(accExtra, trueRef.state); };
-            vinfo = VariantTestInfo { found: true, object: obj.refVal, familyId: fam.id, constructorId: varFn.id };
+            vinfo = VariantTestInfo { found: true, object: obj.refVal, familyId: famId, constructorId: varFnId };
             loopRes = encodeLoop(penv, &ctx.refs, &ctx.regions, &ctx.defAssigned, fnInfo, headerId, spec, (yes as Option::Some).value, (no as Option::Some).value, (local as Option::Some).value, 0, localRef((local as Option::Some).value), trueRef.refVal, vinfo, accExtra, trueRef.state);
             return finishLoopEncoding(headerId, accSteps, loopRes);
         };
@@ -1377,9 +1398,17 @@ fn scalarStatement(
         accSteps = acc.steps;
         accState = acc.state;
         accConds = acc.conditions;
-        node = splitNodeAt(&penv.baseArena, &accExtra, splitValidationAt(&penv.baseArena, &accExtra, payload));
-        if !(node is AstNode::Validation) { return BlockSteps { ok: false, extra: accExtra, steps: accSteps, state: accState, conditions: accConds }; };
-        clause = (node as AstNode::Validation).value;
+        vid = splitValidationAt(&penv.baseArena, &accExtra, payload);
+        hasClause = false;
+        clause = AstValidation::Assume { p: 0 - 1 };
+        if vid >= 0 && vid < size(&penv.baseArena) + size(&accExtra) {
+            node = splitNodeRef(&penv.baseArena, &accExtra, vid);
+            if (*node) is AstNode::Validation {
+                hasClause = true;
+                clause = clone(((*node) as AstNode::Validation).value);
+            };
+        };
+        if !hasClause { return BlockSteps { ok: false, extra: accExtra, steps: accSteps, state: accState, conditions: accConds }; };
         env = definitionEnvSplit(penv, splitEnvOf(row), &accState);
         if clause is AstValidation::Rewrite {
             rewritten = rewriteSteps(penv, (clause as AstValidation::Rewrite).r, RuleState { ok: accOk, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 });

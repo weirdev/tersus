@@ -21,7 +21,7 @@ import data::defs::defs { defFnIndexMap, defLocalInvariantGenRole };
 // over the owned MIR go through again before native code is made of a program (MirVerify.verifyProgram
 // in Haskell, which has to agree with this on every program the format can carry).
 
-import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, Function, Program, StorageRole, dropOf, derefAddrInner, typeStorageRole, typeDeclDefId, programAt };
+import mir::reader::reader { Field, TypeDecl, Constant, Operand, RefStep, Rvalue, Statement, Terminator, MirBlock, Function, Program, StorageRole, dropOf, derefAddrInner, typeStorageRole, typeDeclDefId, programAt };
 
 
 // ---- the emitter ----
@@ -175,18 +175,34 @@ fn functionKnown(funcs: &FunctionIndex, name: &String) -> Bool [{ }] [{ }] {
 };
 
 // The declaration that a constructor builds: a struct is its own, a variant its enum's
-struct CtorInfo { pub ok: Bool, pub typeName: String, pub fields: List<Field> };
-
-impl Clone for CtorInfo { };
-fn noCtor() -> CtorInfo [{ }] [{ }] {
-    return CtorInfo { ok: false, typeName: String::new(), fields: [] };
+enum CtorView<'a> {
+    NotFound,
+    Found { typeName: &'a String, fields: &'a List<Field> },
 };
-fn ctorInfoFast(p: &Program, funcs: &FunctionIndex, name: &String) -> CtorInfo [{ }] [{ }] {
+fn ctorInDeclAt<'a>(p: &'a Program, di: Int, name: &String) -> CtorView<'a> from p [{ affirm di >= 0; affirm di < size(p.types); }] [{ }] {
+    d = &get(p.types, di);
+    nv = name.asStr();
+    if (*d) is TypeDecl::DStruct {
+        if ((*d) as TypeDecl::DStruct).name.asStr().same(nv) {
+            return CtorView::Found { typeName: &(((*d) as TypeDecl::DStruct).name), fields: &(((*d) as TypeDecl::DStruct).fields) };
+        };
+    } else {
+        j = 0;
+        while j < size(((*d) as TypeDecl::DEnum).variants) [{ affirm j >= 0; affirm j <= size(((*d) as TypeDecl::DEnum).variants); }] shrinks size(((*d) as TypeDecl::DEnum).variants) - j {
+            if get(((*d) as TypeDecl::DEnum).variants, j).name.asStr().same(nv) {
+                return CtorView::Found { typeName: &(((*d) as TypeDecl::DEnum).name), fields: &get(((*d) as TypeDecl::DEnum).variants, j).fields };
+            };
+            j = j + 1;
+        };
+    };
+    return CtorView::NotFound;
+};
+fn ctorInfoFast<'a>(p: &'a Program, funcs: &FunctionIndex, name: &String) -> CtorView<'a> from p [{ }] [{ }] {
     di = funcs.ctorToDecl.lookup(name, 0 - 1);
     if di >= 0 && di < size(&p.types) {
-        return ctorInDecl(&get(p.types, di), name);
+        return ctorInDeclAt(p, di, name);
     };
-    return noCtor();
+    return CtorView::NotFound;
 };
 fn ctorOwnerName(p: &Program, funcs: &FunctionIndex, name: &String) -> String [{ }] [{ }] {
     di = funcs.ctorToDecl.lookup(name, 0 - 1);
@@ -221,37 +237,14 @@ fn ctorFieldTyFast(p: &Program, funcs: &FunctionIndex, ctor: &String, field: &St
     };
     return noTy();
 };
-fn ctorInfo(p: &Program, name: &String) -> CtorInfo [{ }] [{ }] {
-    types = &p.types;
+fn ctorInfo<'a>(p: &'a Program, name: &String) -> CtorView<'a> from p [{ }] [{ }] {
     i = 0;
-    while i < size(types) [{ affirm i >= 0; affirm i <= size(types); }] shrinks size(types) - i {
-        d = &get(types, i);
-        info = ctorInDecl(d, name);
-        if info.ok { return info; };
+    while i < size(&p.types) [{ affirm i >= 0; affirm i <= size(p.types); }] shrinks size(p.types) - i {
+        info = ctorInDeclAt(p, i, name);
+        if info is CtorView::Found { return info; };
         i = i + 1;
     };
-    return noCtor();
-};
-fn ctorInDecl(d: &TypeDecl, name: &String) -> CtorInfo [{ }] [{ }] {
-    if d is TypeDecl::DStruct {
-        if (d as TypeDecl::DStruct).name = name {
-            return CtorInfo { ok: true, typeName: clone((d as TypeDecl::DStruct).name), fields: clone((d as TypeDecl::DStruct).fields) };
-        };
-    } else {
-        variants = (d as TypeDecl::DEnum).variants;
-        j = 0;
-        while j < size(variants) [{ affirm j >= 0; affirm j <= size(variants); }] shrinks size(variants) - j {
-            v = &get(variants, j);
-            info = ctorInVariant(v, (d as TypeDecl::DEnum).name, name);
-            if info.ok { return info; };
-            j = j + 1;
-        };
-    };
-    return noCtor();
-};
-fn ctorInVariant(v: &Variant, owner: &String, name: &String) -> CtorInfo [{ }] [{ }] {
-    if v.name = name { return CtorInfo { ok: true, typeName: clone(owner), fields: clone(v.fields) }; };
-    return noCtor();
+    return CtorView::NotFound;
 };
 fn fieldType(fields: &List<Field>, name: &String) -> TyRes [{ }] [{ }] {
     for f in fields {
@@ -426,7 +419,14 @@ fn subType(p: &Program, wanted: &Type, actual: &Type, strict: Bool) -> Bool ~ {
     };
     if wanted is Type::TNamed && actual is Type::TVariant {
         info = ctorInfo(p, (actual as Type::TVariant).name);
-        return info.ok && info.typeName = typeNamedKey(wanted);
+        match info {
+            CtorView::NotFound => { return false; },
+            CtorView::Found { typeName: tn, fields: ufs } => {
+                wk = typeNamedKey(wanted);
+                wkv = wk.asStr();
+                return (*tn).asStr().same(wkv);
+            },
+        };
     };
     if wanted is Type::TNamed && actual is Type::TNamed {
         wnt = wanted as Type::TNamed;
@@ -553,13 +553,23 @@ fn constantFits(p: &Program, funcs: &FunctionIndex, wanted: &Type, c: &Constant)
         },
         Constant::CData { name: name, fields: fields, values: values } => {
             info = ctorInfo(p, name);
-            if info.ok && sub(p, wanted, Type::TNamed { defId: 0 - 1, base: clone(info.typeName), args: [] }) && size(fields) = size(info.fields) && size(values) = size(info.fields) {
-                r = true;
-                i = 0;
-                while i < size(fields) && i < size(values) && i < size(info.fields) [{ affirm i >= 0; affirm i <= size(fields); affirm i <= size(values); affirm i <= size(info.fields); }] ~ {
-                    if get(fields, i) != get(info.fields, i).name || !constantFits(p, funcs, get(info.fields, i).ty, get(values, i)) { r = false; };
-                    i = i + 1;
-                };
+            match info {
+                CtorView::NotFound => { },
+                CtorView::Found { typeName: cvTypeName, fields: cvFields } => {
+                    if sub(p, wanted, Type::TNamed { defId: 0 - 1, base: clone(*cvTypeName), args: [] }) && size(fields) = size(cvFields) && size(values) = size(cvFields) {
+                        r = true;
+                        n = size(cvFields);
+                        i = 0;
+                        while i < n [{ affirm i >= 0; }] ~ {
+                            if i < size(fields) && i < size(values) && i < size(*cvFields) {
+                                cf = &get(*cvFields, i);
+                                fnm = get(fields, i).asStr();
+                                if !(*cf).name.asStr().same(fnm) || !constantFits(p, funcs, &(*cf).ty, get(values, i)) { r = false; };
+                            };
+                            i = i + 1;
+                        };
+                    };
+                },
             };
         },
         Constant::CFn { name: name } => {
@@ -657,7 +667,12 @@ fn operandTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 Constant::CBool { b: b } => { r = TyRes { ok: true, ty: Type::TBool }; },
                 Constant::CData { name: name, fields: fields, values: values } => {
                     info = ctorInfo(p, name);
-                    if info.ok { r = TyRes { ok: true, ty: Type::TNamed { defId: 0 - 1, base: clone(info.typeName), args: [] } }; };
+                    match info {
+                        CtorView::NotFound => { },
+                        CtorView::Found { typeName: cvTypeName, fields: ufs } => {
+                            r = TyRes { ok: true, ty: Type::TNamed { defId: 0 - 1, base: clone(*cvTypeName), args: [] } };
+                        },
+                    };
                 },
                 Constant::CFn { name: name } => { r = functionTypeOfName(p, funcs, name); },
                 Constant::CArray { items: items } => { },
@@ -979,30 +994,38 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         },
         Rvalue::MakeData { name: name, fields: fields, values: values } => {
             info = specializedCtorInfoFast(p, funcs, name, d);
-            if !info.ok { out = one("there is no constructor ".concatString(name)); }
-            else {
-                namesOk = size(fields) = size(info.fields);
-                if namesOk {
-                    i = 0;
-                    while i < size(fields) && i < size(info.fields) [{ affirm i >= 0; affirm i <= size(fields); affirm i <= size(info.fields); }] ~ {
-                        if i < size(info.fields) {
-                            if get(fields, i) != get(info.fields, i).name { namesOk = false; };
+            match info {
+                CtorView::NotFound => {
+                    out = one("there is no constructor ".concatString(name));
+                },
+                CtorView::Found { typeName: cvTypeName, fields: cvFields } => {
+                    n = size(*cvFields);
+                    namesOk = size(fields) = n;
+                    if namesOk {
+                        i = 0;
+                        while i < n [{ affirm i >= 0; }] ~ {
+                            if i < size(fields) && i < size(*cvFields) {
+                                cf = &get(*cvFields, i);
+                                fnm = get(fields, i).asStr();
+                                if !(*cf).name.asStr().same(fnm) { namesOk = false; };
+                            };
+                            i = i + 1;
                         };
-                        i = i + 1;
                     };
-                };
-                if !namesOk { out = one(clone(name).concatStr(" is built with the wrong fields")); }
-                else {
-                    if !sub(p, d, Type::TNamed { defId: 0 - 1, base: clone(info.typeName), args: [] }) { out = one("the result is ".concatString(renderType(d)).concatStr(", not ").concat(info.typeName)); };
-                    i = 0;
-                    while i < size(values) && i < size(info.fields) [{ affirm i >= 0; affirm i <= size(values); affirm i <= size(info.fields); }] ~ {
-                        if i < size(info.fields) {
-                            ft = get(info.fields, i).ty;
-                            if !fits(p, funcs, f, locals, ft, get(values, i)) { out.push(renderOperand(p, f, locals, get(values, i)).concatStr(" is not ").concat(renderType(ft))); };
+                    if !namesOk { out = one(clone(name).concatStr(" is built with the wrong fields")); }
+                    else {
+                        if !sub(p, d, Type::TNamed { defId: 0 - 1, base: clone(*cvTypeName), args: [] }) { out = one("the result is ".concatString(renderType(d)).concatStr(", not ").concat(cvTypeName)); };
+                        i = 0;
+                        while i < n [{ affirm i >= 0; }] ~ {
+                            if i < size(values) && i < size(*cvFields) {
+                                ft = &get(*cvFields, i).ty;
+                                val = &get(values, i);
+                                if !fits(p, funcs, f, locals, ft, val) { out.push(renderOperand(p, f, locals, val).concatStr(" is not ").concat(renderType(ft))); };
+                            };
+                            i = i + 1;
                         };
-                        i = i + 1;
                     };
-                };
+                },
             };
         },
         Rvalue::MakeTuple { values: values } => {
@@ -1323,25 +1346,25 @@ fn specializedCtorName(funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> 
     };
     return clone(name);
 };
-fn specializedCtorInfoFast(p: &Program, funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> CtorInfo ~ {
+fn specializedCtorInfoFast<'a>(p: &'a Program, funcs: &FunctionIndex, name: &String, ownerTy: &Type) -> CtorView<'a> ~ {
     eff = specializedCtorName(funcs, name, ownerTy);
     return ctorInfoFast(p, funcs, &eff);
 };
-fn specializedCtorInfo(p: &Program, name: &String, ownerTy: &Type) -> CtorInfo ~ {
+fn specializedCtorInfo<'a>(p: &'a Program, name: &String, ownerTy: &Type) -> CtorView<'a> ~ {
     base = ctorInfo(p, name);
     ot = clone(ownerTy);
     if ot is Type::TRef { ot = Box::unbox((ot as Type::TRef).inner); }
     else if ot is Type::TMutRef { ot = Box::unbox((ot as Type::TMutRef).inner); };
     if !(ot is Type::TNamed) { return base; };
     dKey = typeNamedKey(&ot);
-    if dKey = *name { return base; };
     dv = dKey.asStr();
     nv = name.asStr();
+    if dv.same(nv) { return base; };
     dStem = verifyTypeStemView(dv);
     nStem = verifyTypeStemView(nv);
     if dStem.same(nStem) {
         di = ctorInfo(p, &dKey);
-        if di.ok { return di; };
+        if di is CtorView::Found { return di; };
     };
     col = name.findStr("::", 0);
     if col > 0 && col + 2 < size(&name.bytes) {
@@ -1353,7 +1376,7 @@ fn specializedCtorInfo(p: &Program, name: &String, ownerTy: &Type) -> CtorInfo ~
             dc0 = cand.pushStr(&dKey);
             dc1 = cand.pushStrView(vSuf);
             di2 = ctorInfo(p, &cand);
-            if di2.ok { return di2; };
+            if di2 is CtorView::Found { return di2; };
         };
     };
     return base;
