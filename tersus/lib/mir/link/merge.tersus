@@ -194,38 +194,43 @@ fn eraseLifetimeTokensForLink(ts: &List<Token>) -> List<Token> ~ {
     };
     return out;
 };
+fn rowsOf<'a>(p: &'a FullProgram, kind: Int) -> &'a List<FullRecord> ~ {
+    if kind = 0 { return &p.types; }; if kind = 1 { return &p.generics; }; if kind = 2 { return &p.invariants; }; if kind = 3 { return &p.bounded; };
+    if kind = 6 { return &p.ownership; }; if kind = 7 { return &p.ghostTypes; }; if kind = 8 { return &p.ghostFns; }; if kind = 9 { return &p.assocTypes; }; return &p.instances;
+};
 fn mergeRows(what: &String, units: &List<LinkUnit>, arena: &List<AstNode>, kind: Int) -> MergeRows ~ {
     out = MergeRows { ok: true, message: String::new(), rows: [], origins: [] };
     idx = emptyMergeIdx();
     for ui in 0..size(units) {
         unit = &get(*units, ui);
         rows = rowsOf(&(*unit).program, kind);
-        for ri in 0..size(&rows) {
-            row = &get(rows, ri);
-            i = HashMap::lookup(&idx, &(*row).name, 0 - 1);
-            if i >= 0 && i < size(&out.rows) && i < size(&out.origins) {
-                existing = &get(out.rows, i);
-                sameDef = sameRow(&(*existing).tokens, arena, &(*row).tokens, arena);
-                if !sameDef && (kind = 0 || kind = 1) {
-                    aNorm = eraseLifetimeTokensForLink(&(*existing).tokens);
-                    bNorm = eraseLifetimeTokensForLink(&(*row).tokens);
-                    sameDef = sameRow(&aNorm, arena, &bNorm, arena);
+        for ri in 0..size(*rows) {
+            if ri < size(*rows) {
+                row = &get(*rows, ri);
+                i = HashMap::lookup(&idx, &(*row).name, 0 - 1);
+                if i >= 0 && i < size(&out.rows) && i < size(&out.origins) {
+                    existing = &get(out.rows, i);
+                    sameDef = sameRow(&(*existing).tokens, arena, &(*row).tokens, arena);
+                    if !sameDef && (kind = 0 || kind = 1) {
+                        aNorm = eraseLifetimeTokensForLink(&(*existing).tokens);
+                        bNorm = eraseLifetimeTokensForLink(&(*row).tokens);
+                        sameDef = sameRow(&aNorm, arena, &bNorm, arena);
+                    };
+                    if !sameDef {
+                        msg = collision(what, &(*row).name, &get(out.origins, i), unitName(unit));
+                        out.ok = false;
+                        out.message = msg;
+                        return out;
+                    };
+                } else {
+                    idx.insert(clone((*row).name), size(&out.rows));
+                    out.origins.push(unitName(unit));
+                    out.rows.push(clone(*row));
                 };
-                if !sameDef {
-                    out = MergeRows { ok: false, message: collision(what, &(*row).name, &get(out.origins, i), unitName(unit)), ..out }; return out;
-                };
-            } else {
-                idx.insert(clone((*row).name), size(&out.rows));
-                out.origins.push(unitName(unit)); p4t0 = mem::replace(&mut out.origins, []); origins = p4t0;
-                out.rows.push(clone(*row)); out = MergeRows { origins: origins, ..out };
             };
         };
     };
     return out;
-};
-fn rowsOf(p: &FullProgram, kind: Int) -> List<FullRecord> ~ {
-    if kind = 0 { return clone(p.types); }; if kind = 1 { return clone(p.generics); }; if kind = 2 { return clone(p.invariants); }; if kind = 3 { return clone(p.bounded); };
-    if kind = 6 { return clone(p.ownership); }; if kind = 7 { return clone(p.ghostTypes); }; if kind = 8 { return clone(p.ghostFns); }; if kind = 9 { return clone(p.assocTypes); }; return clone(p.instances);
 };
 fn collision(what: &String, n: &String, a: &String, b: &String) -> String ~ {
     out = String::new();
@@ -267,6 +272,16 @@ fn sameExtern(a: &FullFunction, b: &FullFunction, nodes: &List<AstNode>) -> Bool
         && signatureHeader(a) = signatureHeader(b)
         && sameRow(externSpec(a), nodes, externSpec(b), nodes);
 };
+fn pushTokenGroup(groups: &mut HashMap<String, List<List<Token>>>, key: &String, row: List<Token>) -> Int ~ {
+    gi = (*groups).lookupIndex(key);
+    if gi >= 0 {
+        grp = (*groups).valueMutAt(gi);
+        (*grp).push(row);
+    } else {
+        (*groups).insert(clone(*key), [row]);
+    };
+    return 0;
+};
 // The facts under its bounds of each function with bounds, from the unit that defines it first: another unit that
 // defines it has the same rows, as it has the same bounded record (mergeRows)
 fn mergeBoundedFacts(units: &List<LinkUnit>) -> MergeRows ~ {
@@ -277,21 +292,30 @@ fn mergeBoundedFacts(units: &List<LinkUnit>) -> MergeRows ~ {
         unitGroups = emptyTokenGroups();
         for ri in 0..size(&(*unit).program.boundedFacts) {
             r = &get((*unit).program.boundedFacts, ri);
-            cur = HashMap::lookup(&unitGroups, &(*r).name, []);
-            p4t1 = cur; p4t1.push(clone((*r).tokens)); unitGroups.insert(clone((*r).name), p4t1);
+            dPush = pushTokenGroup(&mut unitGroups, &(*r).name, clone((*r).tokens));
         };
+        let emptyRows: List<List<Token>> = [];
         for bi in 0..size(&(*unit).program.bounded) {
             b = &get((*unit).program.bounded, bi);
-            rows = HashMap::lookup(&unitGroups, &(*b).name, []);
+            rowsRef = unitGroups.lookupRefOr(&(*b).name, &emptyRows);
             found = HashMap::lookup(&seenIdx, &(*b).name, 0 - 1);
             if found >= 0 && found < size(&origins) && found < size(&keptGroups) {
                 kept = &get(keptGroups, found);
-                if !sameRowSet(kept, &rows) { return MergeRows { ok: false, message: collision(String::fromStr("function with bounds"), &(*b).name, &get(origins, found), unitName(unit)), ..out }; };
+                if !sameRowSet(kept, rowsRef) {
+                    msg = collision(String::fromStr("function with bounds"), &(*b).name, &get(origins, found), unitName(unit));
+                    out.ok = false;
+                    out.message = msg;
+                    return out;
+                };
             } else {
                 seenIdx.insert(clone((*b).name), size(&origins));
                 origins.push(unitName(unit));
-                keptGroups.push(clone(rows));
-                for t in rows { out.rows.push(FullRecord { name: clone((*b).name), defId: 0 - 1, tokens: clone(t) }); };
+                keptGroups.push(clone(*rowsRef));
+                for ti in 0..size(*rowsRef) {
+                    if ti < size(*rowsRef) {
+                        out.rows.push(FullRecord { name: clone((*b).name), defId: 0 - 1, tokens: clone(*(&get(*rowsRef, ti))) });
+                    };
+                };
             };
         };
     };
