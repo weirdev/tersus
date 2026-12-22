@@ -21,7 +21,7 @@ import mir::moves::base {
     referenceFields, referenceQualifiers, referenceContentsBy,
     pointeeTypes, mutableReferenceReferents,
     cachedMayHoldRef, cachedHoldsDrop, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached,
-    localTypeOf, placeTypeOf
+    fnTableIndexStr, localTypeRef, localTypeRefOr, placeTypeOf
 };
 
 struct FnCx {
@@ -48,12 +48,14 @@ fn isCopyLocal(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, 
     return !HashSet::contains(&cx.nonCopyLocals, &local);
 };
 fn isReferenceLocal(fnInfo: &FnInfo, local: Int) -> Bool ~ {
-    ty = localTypeOf(fnInfo, local);
-    return referenceType(&ty);
+    ty = localTypeRef(fnInfo, local);
+    if ty is Option::Some { return referenceType((ty as Option::Some).value); };
+    return false;
 };
 fn isPackRoot(fnInfo: &FnInfo, local: Int) -> Bool ~ {
-    ty = localTypeOf(fnInfo, local);
-    return isRootPackParamAt(&ty, 0);
+    ty = localTypeRef(fnInfo, local);
+    if ty is Option::Some { return isRootPackParamAt((ty as Option::Some).value, 0); };
+    return false;
 };
 fn readLentParam(fnInfo: &FnInfo, local: Int) -> Bool ~ {
     return intListContains(&fnInfo.borrowed, local) && !intListContains(&fnInfo.mutBorrowed, local);
@@ -732,7 +734,8 @@ fn ancestorsOrSelf(st: &MoveState, starts: &List<Int>) -> HashSet<Int> ~ {
             seen.insert(l);
             p5i134 = st.parents.lookupIndex(&l);
             if p5i134 >= 0 {
-                loopListp = clone(*st.parents.valueRefAt(p5i134)); for p in &loopListp { work.push(p); };
+                ps = st.parents.valueRefAt(p5i134);
+                for pi in 0..size(ps) { if pi < size(ps) { work.push(get(*ps, pi)); }; };
             };
         };
     };
@@ -752,7 +755,8 @@ fn loansOfState(st: &MoveState, l: Int) -> List<Place> ~ {
     };
     p5i137 = st.extraLoans.lookupIndex(&l);
     if p5i137 >= 0 {
-        loopListp = clone(*st.extraLoans.valueRefAt(p5i137)); for p in &loopListp { out.push(clone(p)); };
+        xs = st.extraLoans.valueRefAt(p5i137);
+        for xi in 0..size(xs) { if xi < size(xs) { out.push(clone(*(&get(*xs, xi)))); }; };
     };
     return out;
 };
@@ -765,12 +769,12 @@ fn carriedUpdates(st: &MoveState, holder: Int) -> List<Place> ~ {
     work = [];
     p5i139 = st.parents.lookupIndex(&holder);
     if p5i139 >= 0 {
-        ps = clone(*st.parents.valueRefAt(p5i139));
+        ps = st.parents.valueRefAt(p5i139);
         // Push in reverse so stack pops in left-to-right order matching Haskell go.
-        i = size(&ps);
-        while i > 0 [{ affirm i >= 0; affirm i <= size(ps); }] ~ {
+        i = size(ps);
+        while i > 0 [{ affirm i >= 0; affirm i <= size(*ps); }] ~ {
             i = i - 1;
-            work.push(get(&ps, i));
+            work.push(get(*ps, i));
         };
     };
     found = [];
@@ -783,12 +787,15 @@ fn carriedUpdates(st: &MoveState, holder: Int) -> List<Place> ~ {
             if p5i140 >= 0 {
                 loan = st.loans.valueRefAt(p5i140);
                 if (*loan).mutable { found.push(clone((*loan).place)); };
-            } else if st.parents.contains(&l) {
-                ps = clone(*st.parents.lookupRef(&l));
-                i = size(&ps);
-                while i > 0 [{ affirm i >= 0; affirm i <= size(ps); }] ~ {
-                    i = i - 1;
-                    work.push(get(&ps, i));
+            } else {
+                p5i141 = st.parents.lookupIndex(&l);
+                if p5i141 >= 0 {
+                    ps = st.parents.valueRefAt(p5i141);
+                    i = size(ps);
+                    while i > 0 [{ affirm i >= 0; affirm i <= size(*ps); }] ~ {
+                        i = i - 1;
+                        work.push(get(*ps, i));
+                    };
                 };
             };
         };
@@ -800,9 +807,9 @@ fn carriedUpdates(st: &MoveState, holder: Int) -> List<Place> ~ {
     return out;
 };
 fn mutableHolderLoan(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, owner: Int, target: &Place) -> Bool ~ {
-    ty = localTypeOf(fnInfo, owner);
-    if referenceType(&ty) || wordIs(&ty, 0, "sref") { return false; };
-    fields = referenceFields(mp, &ty);
+    ty = localTypeRefOr(fnInfo, owner, &mp.intTy);
+    if referenceType(ty) || wordIs(ty, 0, "sref") { return false; };
+    fields = referenceFields(mp, ty);
     hasUpdate = false;
     hasRead = false;
     for f in &fields {
@@ -927,7 +934,8 @@ fn referenceBounds(st: &MoveState, start: &List<Place>) -> List<Place> ~ {
             contents = [];
             p5i142 = st.extraLoans.lookupIndex(&p.root);
             if p5i142 >= 0 {
-                loopListep = clone(*st.extraLoans.valueRefAt(p5i142)); for ep in &loopListep { contents.push(clone(ep)); };
+                eps = st.extraLoans.valueRefAt(p5i142);
+                for ei in 0..size(eps) { if ei < size(eps) { contents.push(clone(*(&get(*eps, ei)))); }; };
             };
             for fe in &flSorted {
                 if fe.local = p.root {
@@ -966,31 +974,33 @@ fn fnSigArgs(ty: &List<Token>) -> Option<List<List<Token>>> ~ {
 fn indirectParameterTypes(fnInfo: &FnInfo, callee: &List<Token>) -> Option<List<List<Token>>> ~ {
     ol = operandLocalTok(callee);
     if (ol is Option::None) { return Option::None; };
-    ty = localTypeOf(fnInfo, (ol as Option::Some).value);
-    if isSharedRefAt(&ty, 0) {
-        ia = refInnerAt(&ty, 0);
-        if wordIs(&ty, ia, "closure") {
-            return fnSigArgs(sliceTokens(&ty, ia + 1, size(&ty)));
+    tyOpt = localTypeRef(fnInfo, (ol as Option::Some).value);
+    if tyOpt is Option::None { return Option::None; };
+    ty = (tyOpt as Option::Some).value;
+    if isSharedRefAt(ty, 0) {
+        ia = refInnerAt(ty, 0);
+        if wordIs(ty, ia, "closure") {
+            return fnSigArgs(sliceTokens(ty, ia + 1, size(ty)));
         };
     };
-    if wordIs(&ty, 0, "lref") && wordIs(&ty, 2, "closure") {
-        return fnSigArgs(sliceTokens(&ty, 3, size(&ty)));
+    if wordIs(ty, 0, "lref") && wordIs(ty, 2, "closure") {
+        return fnSigArgs(sliceTokens(ty, 3, size(ty)));
     };
-    if wordIs(&ty, 0, "mutref") && (wordIs(&ty, 1, "closure") || wordIs(&ty, 1, "closuremut")) {
-        return fnSigArgs(sliceTokens(&ty, 2, size(&ty)));
+    if wordIs(ty, 0, "mutref") && (wordIs(ty, 1, "closure") || wordIs(ty, 1, "closuremut")) {
+        return fnSigArgs(sliceTokens(ty, 2, size(ty)));
     };
-    if wordIs(&ty, 0, "lmutref") && (wordIs(&ty, 2, "closure") || wordIs(&ty, 2, "closuremut")) {
-        return fnSigArgs(sliceTokens(&ty, 3, size(&ty)));
+    if wordIs(ty, 0, "lmutref") && (wordIs(ty, 2, "closure") || wordIs(ty, 2, "closuremut")) {
+        return fnSigArgs(sliceTokens(ty, 3, size(ty)));
     };
-    if wordIs(&ty, 0, "closureonce") {
-        return fnSigArgs(sliceTokens(&ty, 1, size(&ty)));
+    if wordIs(ty, 0, "closureonce") {
+        return fnSigArgs(sliceTokens(ty, 1, size(ty)));
     };
-    return fnSigArgs(&ty);
+    return fnSigArgs(ty);
 };
 fn lentArguments(mp: &MoveProgram, fnInfo: &FnInfo, callee: &List<Token>, count: Int) -> List<Bool> ~ {
     if wordIs(callee, 0, "const") && wordIs(callee, 1, "fn") {
-        cname = textAt(callee, 2);
-        fi = fnTableIndex(&mp.fns, &cname);
+        cname = textStrAt(callee, 2);
+        fi = fnTableIndexStr(&mp.fns, &cname);
         if fi >= 0 && fi < size(&mp.fns.items) {
             f = &get(mp.fns.items, fi);
             out = [];
@@ -1011,8 +1021,8 @@ fn lentArguments(mp: &MoveProgram, fnInfo: &FnInfo, callee: &List<Token>, count:
 };
 fn mutArguments(mp: &MoveProgram, fnInfo: &FnInfo, callee: &List<Token>, count: Int) -> List<Bool> ~ {
     if wordIs(callee, 0, "const") && wordIs(callee, 1, "fn") {
-        cname = textAt(callee, 2);
-        fi = fnTableIndex(&mp.fns, &cname);
+        cname = textStrAt(callee, 2);
+        fi = fnTableIndexStr(&mp.fns, &cname);
         if fi >= 0 && fi < size(&mp.fns.items) {
             f = &get(mp.fns.items, fi);
             out = [];
@@ -1088,7 +1098,8 @@ fn resultSourcePlaces(st: &MoveState, sources: &List<SourceArg>) -> List<Place> 
             };
             p5i146 = st.extraLoans.lookupIndex(&l);
             if p5i146 >= 0 {
-                loopListp = clone(*st.extraLoans.valueRefAt(p5i146)); for p in &loopListp { raw.push(clone(p)); };
+                xs = st.extraLoans.valueRefAt(p5i146);
+                for xi in 0..size(xs) { if xi < size(xs) { raw.push(clone(*(&get(*xs, xi)))); }; };
             };
             for fe in &flSorted {
                 if fe.local = l {
@@ -1134,8 +1145,8 @@ fn fieldTargetsOf(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, wanted: Boo
             return fieldLoansLookup(st, obj.root, &sf.field);
         };
     };
-    ownerTy = localTypeOf(fnInfo, obj.root);
-    fields = referenceFields(mp, &ownerTy);
+    ownerTy = localTypeRefOr(fnInfo, obj.root, &mp.intTy);
+    fields = referenceFields(mp, ownerTy);
     known = [];
     for f in &fields {
         if referenceContentsBy(true, mp, &f.ty) = wanted {
@@ -1145,7 +1156,7 @@ fn fieldTargetsOf(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, wanted: Boo
         };
     };
     if size(&known) = 0 && size(&fields) = 0 {
-        inner = unref(&ownerTy);
+        inner = unref(ownerTy);
         q = referenceQualifiers(mp, &inner);
         if wanted || q.hasRead {
             p5i147 = st.extraLoans.lookupIndex(&obj.root);
@@ -1173,7 +1184,8 @@ fn heldMutationPlaces(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, callee:
                         objs.push(clone((*st.loans.valueRefAt(p5i148)).place));
                         p5i149 = st.extraLoans.lookupIndex(&l);
                         if p5i149 >= 0 {
-                            loopListp = clone(*st.extraLoans.valueRefAt(p5i149)); for p in &loopListp { objs.push(clone(p)); };
+                            xs = st.extraLoans.valueRefAt(p5i149);
+                            for xi in 0..size(xs) { if xi < size(xs) { objs.push(clone(*(&get(*xs, xi)))); }; };
                         };
                     };
                     objs = nubPlaces(&objs);
@@ -1219,17 +1231,20 @@ fn fieldStepsToSteps(fs: &List<FieldStep>) -> List<Step> ~ {
     return out;
 };
 fn narrowToPointees(mp: &MoveProgram, fnInfo: &FnInfo, pointees: &List<List<Token>>, place: &Place) -> List<Place> ~ {
-    if size(&place.steps) = 0 && fnInfo.locals.contains(&place.root) {
-        rootTy = localTypeOf(fnInfo, place.root);
-        allFound = [];
-        for pt in pointees {
-            fp = fieldPaths(&mp.storage, false, &mp.table, pt, &rootTy);
-            if !fp.ok { return [clone(place)]; };
-            for path in &fp.paths {
-                allFound.push(Place { root: place.root, steps: fieldStepsToSteps(path) });
+    if size(&place.steps) = 0 {
+        rootTyOpt = localTypeRef(fnInfo, place.root);
+        if rootTyOpt is Option::Some {
+            rootTy = (rootTyOpt as Option::Some).value;
+            allFound = [];
+            for pt in pointees {
+                fp = fieldPaths(&mp.storage, false, &mp.table, pt, rootTy);
+                if !fp.ok { return [clone(place)]; };
+                for path in &fp.paths {
+                    allFound.push(Place { root: place.root, steps: fieldStepsToSteps(path) });
+                };
             };
+            return nubPlaces(&allFound);
         };
-        return nubPlaces(&allFound);
     };
     return [clone(place)];
 };
@@ -1268,7 +1283,8 @@ fn returnedArgumentLoans(
                 l = (ol as Option::Some).value;
                 p5i150 = initial.extraLoans.lookupIndex(&l);
                 if p5i150 >= 0 {
-                    loopListp = clone(*initial.extraLoans.valueRefAt(p5i150)); for p in &loopListp { srcRaw.push(clone(p)); };
+                    xs = initial.extraLoans.valueRefAt(p5i150);
+                    for xi in 0..size(xs) { if xi < size(xs) { srcRaw.push(clone(*(&get(*xs, xi)))); }; };
                 };
                 for fe in &flSorted {
                     if fe.local = l {
@@ -1281,7 +1297,8 @@ fn returnedArgumentLoans(
                         srcRaw.push(clone((*initial.loans.valueRefAt(p5i151)).place));
                         p5i152 = initial.extraLoans.lookupIndex(&l);
                         if p5i152 >= 0 {
-                            loopListp = clone(*initial.extraLoans.valueRefAt(p5i152)); for p in &loopListp { srcRaw.push(clone(p)); };
+                            xs = initial.extraLoans.valueRefAt(p5i152);
+                            for xi in 0..size(xs) { if xi < size(xs) { srcRaw.push(clone(*(&get(*xs, xi)))); }; };
                         };
                     } else {
                         for p in placesOf(initial, l) { srcRaw.push(clone(p)); };
@@ -1301,7 +1318,7 @@ fn returnedArgumentLoans(
                 ol = operandLocalTok(get(args, i));
                 if (ol is Option::Some) {
                     l = (ol as Option::Some).value;
-                    inner = unref(localTypeOf(fnInfo, l));
+                    inner = unref(localTypeRefOr(fnInfo, l, &mp.intTy));
                     if cachedRefContents(mp, cache, &inner) {
                         rts = [];
                         p5i153 = initial.loans.lookupIndex(&l);
@@ -1309,7 +1326,8 @@ fn returnedArgumentLoans(
                             rts.push(clone((*initial.loans.valueRefAt(p5i153)).place));
                             p5i154 = initial.extraLoans.lookupIndex(&l);
                             if p5i154 >= 0 {
-                                loopListp = clone(*initial.extraLoans.valueRefAt(p5i154)); for p in &loopListp { rts.push(clone(p)); };
+                                xs = initial.extraLoans.valueRefAt(p5i154);
+                                for xi in 0..size(xs) { if xi < size(xs) { rts.push(clone(*(&get(*xs, xi)))); }; };
                             };
                         } else {
                             rts = placesOf(initial, l);
@@ -1326,7 +1344,7 @@ fn returnedArgumentLoans(
     for hm in &heldMuts {
         objs = nubInts(concatInts([hm.arg], &hm.owners));
         for obj in &objs {
-            rfields = referenceFields(mp, localTypeOf(fnInfo, obj));
+            rfields = referenceFields(mp, localTypeRefOr(fnInfo, obj, &mp.intTy));
             for rf in &rfields {
                 refs = mutableReferenceReferents(mp, &rf.ty);
                 fls = fieldLoansLookup(initial, obj, &rf.name);
@@ -1341,14 +1359,19 @@ fn returnedArgumentLoans(
     for hm in &heldMuts {
         objs = nubInts(concatInts([hm.arg], &hm.owners));
         for obj in &objs {
-            objTy = localTypeOf(fnInfo, obj);
-            if size(referenceFields(mp, &objTy)) = 0 {
-                refs = mutableReferenceReferents(mp, unref(&objTy));
-                els = [];
-                if initial.extraLoans.contains(&obj) { els = clone(*initial.extraLoans.lookupRef(&obj)); };
-                for refTy in &refs {
-                    for p in &els {
-                        receivers.push(ReceiverEntry { owner: p.root, path: clone(p.steps), referent: clone(refTy) });
+            objTy = localTypeRefOr(fnInfo, obj, &mp.intTy);
+            if size(referenceFields(mp, objTy)) = 0 {
+                refs = mutableReferenceReferents(mp, unref(objTy));
+                elIdx = initial.extraLoans.lookupIndex(&obj);
+                if elIdx >= 0 {
+                    els = initial.extraLoans.valueRefAt(elIdx);
+                    for refTy in &refs {
+                        for ei in 0..size(els) {
+                            if ei < size(els) {
+                                p = &get(*els, ei);
+                                receivers.push(ReceiverEntry { owner: (*p).root, path: clone((*p).steps), referent: clone(refTy) });
+                            };
+                        };
                     };
                 };
             };
@@ -1395,9 +1418,9 @@ fn returnedArgumentLoans(
             k = fieldLoanKey(rec.owner, &f.name);
             p5i155 = st.fieldLoans.lookupIndex(&k);
             if p5i155 >= 0 {
-                old = clone((*st.fieldLoans.valueRefAt(p5i155)).places);
-                merged = nubPlaces(concatPlaces(&places, &old));
-                st.fieldLoans.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: merged });
+                feMut = st.fieldLoans.valueMutAt(p5i155);
+                merged = nubPlaces(concatPlaces(&places, &(*feMut).places));
+                (*feMut).places = merged;
             } else {
                 st.fieldLoans.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: places });
             };
@@ -1406,8 +1429,9 @@ fn returnedArgumentLoans(
         if size(&fields) > 0 && !anyUntyped { addExtras = nubPlaces(&allReceived); };
         p5i156 = st.extraLoans.lookupIndex(&rec.owner);
         if p5i156 >= 0 {
-            merged = nubPlaces(concatPlaces(&addExtras, st.extraLoans.valueRefAt(p5i156)));
-            st.extraLoans.insert(rec.owner, merged);
+            exMut = st.extraLoans.valueMutAt(p5i156);
+            merged = nubPlaces(concatPlaces(&addExtras, exMut));
+            *exMut = merged;
         } else {
             st.extraLoans.insert(rec.owner, addExtras);
         };
@@ -1468,7 +1492,8 @@ fn ownPlacesOf(st: &MoveState, l: Int) -> List<Place> ~ {
         out = [clone((*st.loans.valueRefAt(p5i158)).place)];
         p5i159 = st.extraLoans.lookupIndex(&l);
         if p5i159 >= 0 {
-            loopListp = clone(*st.extraLoans.valueRefAt(p5i159)); for p in &loopListp { out.push(clone(p)); };
+            xs = st.extraLoans.valueRefAt(p5i159);
+            for xi in 0..size(xs) { if xi < size(xs) { out.push(clone(*(&get(*xs, xi)))); }; };
         };
         return out;
     };
@@ -1507,7 +1532,8 @@ fn boundaryHolders(
         } else {
             p5i160 = st.extraLoans.lookupIndex(&a.local);
             if p5i160 >= 0 {
-                loopListp = clone(*st.extraLoans.valueRefAt(p5i160)); for p in &loopListp { stPs.push(clone(p)); };
+                xs = st.extraLoans.valueRefAt(p5i160);
+                for xi in 0..size(xs) { if xi < size(xs) { stPs.push(clone(*(&get(*xs, xi)))); }; };
             };
             for fe in &flSorted {
                 if fe.local = a.local {
@@ -1546,7 +1572,8 @@ fn boundaryHolders(
     direct = [];
     for a in &argLocals {
         upd = a.isMut;
-        if !upd && isMutRef(localTypeOf(fnInfo, a.local)) {
+        argTy = localTypeRefOr(fnInfo, a.local, &mp.intTy);
+        if !upd && isMutRef(argTy) {
             if a.idx >= 0 && a.idx < size(&calleeParamHas) && a.idx < size(&calleeParamTys) && get(&calleeParamHas, a.idx) {
                 upd = isMutRef(get(&calleeParamTys, a.idx));
             } else {
@@ -1554,9 +1581,14 @@ fn boundaryHolders(
             };
         };
         if upd {
-            argTy = localTypeOf(fnInfo, a.local);
-            argInner = if isMutRef(argTy) { unref(argTy) } else { clone(argTy) };
-            if !isCellOrPermType(mp, &argInner) && !wordIs(&argInner, 0, "block") && !wordIs(&argInner, 0, "blockr") {
+            skipArg = false;
+            if isMutRef(argTy) {
+                argInner = unref(argTy);
+                skipArg = isCellOrPermType(mp, &argInner) || wordIs(&argInner, 0, "block") || wordIs(&argInner, 0, "blockr");
+            } else {
+                skipArg = isCellOrPermType(mp, argTy) || wordIs(argTy, 0, "block") || wordIs(argTy, 0, "blockr");
+            };
+            if !skipArg {
                 for p in ownPlacesOf(st, a.local) {
                     if p.root = 0 - 1 || HashSet::contains(&cx.mayHoldRefLocals, &p.root) {
                         direct.push(DirectHolder { root: p.root, hasVia: true, via: a.local });
@@ -1574,7 +1606,7 @@ fn boundaryHolders(
     if size(&sources) = 1 && size(&direct) = 1 {
         d0 = get(&direct, 0);
         if d0.hasVia && d0.via = get(&sources, 0) {
-            vTy = unref(localTypeOf(fnInfo, d0.via));
+            vTy = unref(localTypeRefOr(fnInfo, d0.via, &mp.intTy));
             if wordIs(&vTy, 0, "named") {
                 vInst = instanceNameAt(&vTy, 0);
                 vdIdx = mp.table.decls.lookupIndex(&vInst);
@@ -1673,9 +1705,13 @@ fn boundaryHolders(
         };
         skipEmptyCellGuard = false;
         if size(&from) = 0 && c.hasVia {
-            viaTy = localTypeOf(fnInfo, c.via);
-            viaInner = if isMutRef(viaTy) { unref(viaTy) } else { clone(viaTy) };
-            if isCellOrPermOrGuardType(mp, &viaInner) { skipEmptyCellGuard = true; };
+            viaTy = localTypeRefOr(fnInfo, c.via, &mp.intTy);
+            if isMutRef(viaTy) {
+                viaInner = unref(viaTy);
+                if isCellOrPermOrGuardType(mp, &viaInner) { skipEmptyCellGuard = true; };
+            } else {
+                if isCellOrPermOrGuardType(mp, viaTy) { skipEmptyCellGuard = true; };
+            };
         };
         if !skipEmptyCellGuard {
             out.push(BoundaryHolder { holder: c.root, from: from, places: ps });
@@ -1699,8 +1735,10 @@ fn exactCandidate(mp: &MoveProgram, fnInfo: &FnInfo, target: &List<Token>, bound
     found = [];
     for b in bounds {
         if size(&b.steps) = 0 || !intListContains(&whole, b.root) {
-            if size(&b.steps) != 0 || !fnInfo.locals.contains(&b.root) { return Option::None; };
-            fp = fieldPaths(&mp.storage, true, &mp.table, target, localTypeOf(fnInfo, b.root));
+            if size(&b.steps) != 0 { return Option::None; };
+            bTyOpt = localTypeRef(fnInfo, b.root);
+            if bTyOpt is Option::None { return Option::None; };
+            fp = fieldPaths(&mp.storage, true, &mp.table, target, (bTyOpt as Option::Some).value);
             if !fp.ok { return Option::None; };
             for path in &fp.paths {
                 found.push(Place { root: b.root, steps: fieldStepsToSteps(path) });
@@ -1794,8 +1832,8 @@ fn describePlace(fnInfo: &FnInfo, place: &Place) -> String ~ {
             };
         };
         if s0 is Step::SElem {
-            ty = localTypeOf(fnInfo, place.root);
-            if isPackParamAt(&ty, 0) {
+            tyOpt = localTypeRef(fnInfo, place.root);
+            if tyOpt is Option::Some && isPackParamAt((tyOpt as Option::Some).value, 0) {
                 out = String { bytes: List::withCapacity(size(&rootDesc.bytes) + 16) };
                 d0 = out.pushStrView("get(");
                 d1 = out.pushStr(&rootDesc);
@@ -1960,14 +1998,17 @@ fn ownerPlacesGo(fnInfo: &FnInfo, st: &MoveState, n: Int, seen: HashSet<Int>, q:
     };
     p5i164 = st.views.lookupIndex(&q.root);
     if p5i164 >= 0 {
-        vs = clone(*st.views.valueRefAt(p5i164));
-        if size(&vs) > 0 {
+        vs = st.views.valueRefAt(p5i164);
+        if size(vs) > 0 {
             nextSeen = seen; nextSeen.insert(q.root);
             out = [clone(q)];
-            for v in &vs {
-                combined = Place { root: v.root, steps: concatSteps(&v.steps, &q.steps) };
-                for sub in ownerPlacesGo(fnInfo, st, n - 1, clone(nextSeen), &combined) {
-                    out.push(clone(sub));
+            for vi in 0..size(vs) {
+                if vi < size(vs) {
+                    v = &get(*vs, vi);
+                    combined = Place { root: (*v).root, steps: concatSteps(&(*v).steps, &q.steps) };
+                    for sub in ownerPlacesGo(fnInfo, st, n - 1, clone(nextSeen), &combined) {
+                        out.push(clone(sub));
+                    };
                 };
             };
             return out;
@@ -1991,46 +2032,50 @@ fn viewsDisturbed(
     out = [];
     for v in sortedViewKeys(st) {
         if !intListContains(except, v) && HashSet::contains(liveNow, &v) {
-            vTy = localTypeOf(fnInfo, v);
-            isDrop = cachedHoldsDrop(mp, cache, &cx.drops, &vTy);
-            if isDrop || ownsHeap(mp, &vTy) {
+            vTy = localTypeRefOr(fnInfo, v, &mp.intTy);
+            isDrop = cachedHoldsDrop(mp, cache, &cx.drops, vTy);
+            if isDrop || ownsHeap(mp, vTy) {
             p5i165 = st.views.lookupIndex(&v);
             if p5i165 >= 0 {
-                loopListq = clone(*st.views.valueRefAt(p5i165)); for q in &loopListq {
-                    directMatch = overlaps(place, q);
-                    ownerMatch = false;
-                    matchedPlace = clone(q);
-                    if !directMatch {
-                        ops = ownerPlacesGo(fnInfo, st, 8, HashSet::new(), q);
-                        for o in &ops {
-                            if !ownerMatch {
-                                op = ownedPlace(fnInfo, o);
-                                if overlaps(place, &op) {
-                                    ownerMatch = true;
-                                    matchedPlace = op;
+                qs = st.views.valueRefAt(p5i165);
+                for qi in 0..size(qs) {
+                    if qi < size(qs) {
+                        q = &get(*qs, qi);
+                        directMatch = overlaps(place, q);
+                        ownerMatch = false;
+                        matchedPlace = clone(*q);
+                        if !directMatch {
+                            ops = ownerPlacesGo(fnInfo, st, 8, HashSet::new(), q);
+                            for o in &ops {
+                                if !ownerMatch {
+                                    op = ownedPlace(fnInfo, o);
+                                    if overlaps(place, &op) {
+                                        ownerMatch = true;
+                                        matchedPlace = op;
+                                    };
                                 };
                             };
                         };
-                    };
-                    if directMatch || ownerMatch {
-                        vDesc = describeLocal(fnInfo, v);
-                        txt = describePlace(fnInfo, place);
-                        d0 = txt.pushByte(toByte(32));
-                        d1 = txt.pushStr(how);
-                        d2 = txt.pushStrView(" here while ");
-                        d3 = txt.pushStr(&vDesc);
-                        d4 = txt.pushStrView(" still looks at ");
-                        d5 = txt.pushStr(describePlace(fnInfo, &matchedPlace));
-                        if isDrop {
-                            d6 = txt.pushStrView(", which holds a value with a drop and cannot be copied: use ");
-                            d7 = txt.pushStr(&vDesc);
-                            d8 = txt.pushStrView(" before that, or take the value apart");
-                        } else {
-                            d6 = txt.pushStrView(", which cannot be copied implicitly: write clone(...) or use ");
-                            d7 = txt.pushStr(&vDesc);
-                            d8 = txt.pushStrView(" before that");
+                        if directMatch || ownerMatch {
+                            vDesc = describeLocal(fnInfo, v);
+                            txt = describePlace(fnInfo, place);
+                            d0 = txt.pushByte(toByte(32));
+                            d1 = txt.pushStr(how);
+                            d2 = txt.pushStrView(" here while ");
+                            d3 = txt.pushStr(&vDesc);
+                            d4 = txt.pushStrView(" still looks at ");
+                            d5 = txt.pushStr(describePlace(fnInfo, &matchedPlace));
+                            if isDrop {
+                                d6 = txt.pushStrView(", which holds a value with a drop and cannot be copied: use ");
+                                d7 = txt.pushStr(&vDesc);
+                                d8 = txt.pushStrView(" before that, or take the value apart");
+                            } else {
+                                d6 = txt.pushStrView(", which cannot be copied implicitly: write clone(...) or use ");
+                                d7 = txt.pushStr(&vDesc);
+                                d8 = txt.pushStrView(" before that");
+                            };
+                            out.push(message(fnInfo, pos, &txt));
                         };
-                        out.push(message(fnInfo, pos, &txt));
                     };
                 };
             };

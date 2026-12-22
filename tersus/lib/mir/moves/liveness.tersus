@@ -12,11 +12,11 @@ import mir::encode::analysis {
     ParsedCall, parseCallTerm, rvalueOperands, LocalBlockLiveness
 };
 import mir::moves::base {
-    intListContains, MoveProgram, MoveCache, ownsHeap, ownerOf,
-    cachedMayHoldRef, cachedHoldsDrop, localTypeOf
+    intListContains, MoveProgram, MoveCache, ownsHeap, ownerOf, ownerOfStr, baseNameOfStr,
+    cachedMayHoldRef, cachedHoldsDrop, localTypeRefOr
 };
 import mir::moves::domain { FnCx, isCopyLocal, isReferenceLocal, lentArguments, localKindOf };
-import mir::moves::engine { calleeModelTag };
+import mir::moves::engine { calleeModelTag, calleeModelTagStr };
 import mir::moves::operands { isProjection, rvalueAccesses };
 
 fn takeSiteKey(bid: Int, idx: Int) -> String ~ {
@@ -95,11 +95,13 @@ fn takeBorrowKey(root: Int, steps: &List<RefStepVal>) -> String ~ {
 };
 fn hasOwnDropType(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
     if wordIs(ty, 0, "named") {
-        bn = baseNameOf(textAt(ty, 1));
-        return HashSet::contains(drops, &bn);
+        bnRaw = textStrAt(ty, 1);
+        bn = baseNameOfStr(&bnRaw);
+        return drops.contains(&bn);
     };
     if wordIs(ty, 0, "variant") {
-        ow = ownerOf(mp, textAt(ty, 1));
+        v = textStrAt(ty, 1);
+        ow = ownerOfStr(mp, &v);
         bn = baseNameOf(&ow);
         return HashSet::contains(drops, &bn);
     };
@@ -226,7 +228,7 @@ fn takeRvalueUses(row: &List<Token>, rvPos: Int, rel: &HashSet<Int>, bav: &Block
 };
 fn takeStmtUses(row: &List<Token>, rel: &HashSet<Int>, bav: &BlockAsVar, stmtIdx: Int) -> List<String> ~ {
     if wordIs(row, 0, "assign") {
-        if bav.hasAny && textAt(row, 2).eqStr("asvariant") {
+        if bav.hasAny && textStrAt(row, 2).same("asvariant") {
             d = integerAt(row, 1).unwrapOr(0 - 1);
             if bav.fused.contains(&d) { return []; };
         };
@@ -286,11 +288,18 @@ fn takeTermUses(term: &List<Token>, rel: &HashSet<Int>) -> List<String> ~ {
 fn addKeySetStrings(dst: &mut HashMap<Int, HashSet<String>>, k: Int, items: &List<String>) -> Bool ~ {
     changed = false;
     di = (*dst).lookupIndex(&k);
-    cur = if di >= 0 { clone(*(*dst).valueRefAt(di)) } else { HashSet::new() };
-    for s in items {
-        if !cur.contains(s) { cur.insert(clone(s)); changed = true; };
+    if di >= 0 {
+        cur = (*dst).valueMutAt(di);
+        for s in items {
+            if !(*cur).contains(s) { (*cur).insert(clone(s)); changed = true; };
+        };
+    } else if size(items) > 0 {
+        let cur: HashSet<String> = HashSet::new();
+        for s in items {
+            if !cur.contains(s) { cur.insert(clone(s)); changed = true; };
+        };
+        if changed { (*dst).insert(k, cur); };
     };
-    if changed { (*dst).insert(k, cur); };
     return changed;
 };
 fn takeBorrowTargets(
@@ -334,8 +343,8 @@ fn takeRefStepAssign(
     changed = false;
     d = integerAt(row, 1).unwrapOr(0);
     tag = textStrAt(row, 2);
-    dTy = localTypeOf(fnInfo, d);
-    if cachedMayHoldRef(mp, cache, &dTy) {
+    dTy = localTypeRefOr(fnInfo, d, &mp.intTy);
+    if cachedMayHoldRef(mp, cache, dTy) {
         items = [];
         if tag.same("borrow") || tag.same("borrowmut") {
             root = integerAt(row, 3).unwrapOr(0);
@@ -423,8 +432,8 @@ fn takeRefStepAssignRef(
     changed = false;
     for targetKey in takeBorrowTargets(fnInfo, owners, &*refs, views, root, &pr.steps) {
         if targetKey.startsWith("w:") {
-            rTy = localTypeOf(fnInfo, root);
-            if cachedMayHoldRef(mp, cache, &rTy) && addKeySetStrings(&mut *refs, root, &incoming) { changed = true; };
+            rTy = localTypeRefOr(fnInfo, root, &mp.intTy);
+            if cachedMayHoldRef(mp, cache, rTy) && addKeySetStrings(&mut *refs, root, &incoming) { changed = true; };
         };
     };
     return changed;
@@ -439,8 +448,8 @@ fn takeRefStepCall(
     views: &HashMap<Int, HashSet<String>>
 ) -> Bool ~ {
     call = parseCallTerm(term);
-    dTy = localTypeOf(fnInfo, call.dest);
-    if !cachedMayHoldRef(mp, cache, &dTy) { return false; };
+    dTy = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
+    if !cachedMayHoldRef(mp, cache, dTy) { return false; };
     items = [];
     for a in &call.args {
         ol = operandLocalTok(a);
@@ -498,9 +507,12 @@ fn computeTakeRefMap(
         if vi < views.size() {
             e = views.entryRef(vi);
             oi = out.lookupIndex(&(*e).key);
-            cur = if oi >= 0 { clone(*out.valueRefAt(oi)) } else { [] };
-            for ki in 0..(*e).value.size() { if ki < (*e).value.size() { cur.push(clone(*(*e).value.elementRef(ki))); }; };
-            out.insert((*e).key, cur);
+            if oi >= 0 {
+                cur = out.valueMutAt(oi);
+                for ki in 0..(*e).value.size() { if ki < (*e).value.size() { (*cur).push(clone(*(*e).value.elementRef(ki))); }; };
+            } else {
+                out.insert((*e).key, (*e).value.elements());
+            };
         };
     };
     return out;
@@ -605,7 +617,7 @@ fn buildBlockAsVarSrc(blk: &FullBlock, cx: &FnCx) -> BlockAsVar ~ {
     anyCast = false;
     for i in 0..n - 1 {
         row = get(&blk.lines, i);
-        if wordIs(row, 0, "assign") && textAt(row, 2).eqStr("asvariant") && wordIs(row, 3, "copy") {
+        if wordIs(row, 0, "assign") && textStrAt(row, 2).same("asvariant") && wordIs(row, 3, "copy") {
             anyCast = true;
         };
     };
@@ -630,7 +642,7 @@ fn buildBlockAsVarSrc(blk: &FullBlock, cx: &FnCx) -> BlockAsVar ~ {
                     curNode = get(&depNext, curNode);
                 };
             };
-            if textAt(row, 2).eqStr("asvariant") && wordIs(row, 3, "copy") && cx.defsCount.lookup(&d, 0) = 1 {
+            if textStrAt(row, 2).same("asvariant") && wordIs(row, 3, "copy") && cx.defsCount.lookup(&d, 0) = 1 {
                 ol = operandLocalAt(row, 3);
                 if ol is Option::Some && (ol as Option::Some).value != d {
                     s = (ol as Option::Some).value;
@@ -704,8 +716,8 @@ fn buildFnBlockAsVar(fnInfo: &FnInfo, cx: &FnCx) -> HashMap<Int, BlockAsVar> ~ {
                 for i in 0..n - 1 {
                     row = get(&blk.lines, i);
                     if wordIs(row, 0, "assign") {
-                        tag = textAt(row, 2);
-                        if (tag.eqStr("readfield") || tag.eqStr("tupleindex") || tag.eqStr("isvariant")) && wordIs(row, 3, "copy") {
+                        tag = textStrAt(row, 2);
+                        if (tag.same("readfield") || tag.same("tupleindex") || tag.same("isvariant")) && wordIs(row, 3, "copy") {
                             ol = operandLocalAt(row, 3);
                             if ol is Option::Some {
                                 lv = (ol as Option::Some).value;
@@ -724,7 +736,7 @@ fn buildFnBlockAsVar(fnInfo: &FnInfo, cx: &FnCx) -> HashMap<Int, BlockAsVar> ~ {
                                 };
                             };
                         } else {
-                            if tag.eqStr("borrow") || tag.eqStr("borrowmut") {
+                            if tag.same("borrow") || tag.same("borrowmut") {
                                 br = integerAt(row, 3).unwrapOr(0 - 1);
                                 if castBlock.contains(&br) { badFused.insert(br); };
                             };
@@ -863,8 +875,8 @@ fn isBoxConsumableAt(
                             };
                         };
                     } else if wordIs(nr, 0, "assign") {
-                        tag = textAt(nr, 2);
-                        if tag.eqStr("borrow") || tag.eqStr("borrowmut") {
+                        tag = textStrAt(nr, 2);
+                        if tag.same("borrow") || tag.same("borrowmut") {
                             brRoot = integerAt(nr, 3).unwrapOr(0 - 1);
                             if watchers.contains(&brRoot) { seenRead = true; };
                         };
@@ -910,12 +922,12 @@ fn collectTakeCandidates(
                 if wordIs(row, 0, "assign") {
                     d = integerAt(row, 1).unwrapOr(0);
                     dIsCopy = isCopyLocal(mp, cache, fnInfo, cx, d);
-                    tag = textAt(row, 2);
+                    tag = textStrAt(row, 2);
                     dKind = localKindOf(fnInfo, d);
-                    if !dIsCopy && (isProjection(row, 2) || tag.eqStr("asvariant") || dKind = LocalKind::ForLoopSource || dKind = LocalKind::MatchScrutinee) {
+                    if !dIsCopy && (isProjection(row, 2) || tag.same("asvariant") || dKind = LocalKind::ForLoopSource || dKind = LocalKind::MatchScrutinee) {
                         projected.insert(d);
                     };
-                    if tag.eqStr("borrow") || tag.eqStr("borrowmut") {
+                    if tag.same("borrow") || tag.same("borrowmut") {
                         brRoot = integerAt(row, 3).unwrapOr(0 - 1);
                         if brRoot >= 0 {
                             prevW = wHead.lookup(&brRoot, 0 - 1);
@@ -940,8 +952,8 @@ fn collectTakeCandidates(
                 if wordIs(term, 0, "call") {
                     call = parseCallTerm(term);
                     if !projected.contains(&call.dest) && wordIs(&call.calleeOp, 0, "const") && wordIs(&call.calleeOp, 1, "fn") {
-                        cnOpt = Option::Some { value: textAt(&call.calleeOp, 2) };
-                        if calleeModelTag(mp, &cnOpt).eqStr("boxUnbox") && !isCopyLocal(mp, cache, fnInfo, cx, call.dest) {
+                        cn = textStrAt(&call.calleeOp, 2);
+                        if calleeModelTagStr(mp, &cn).eqStr("boxUnbox") && !isCopyLocal(mp, cache, fnInfo, cx, call.dest) {
                             if !isBoxConsumableAt(fnInfo, cx, liveMap, &blockIdxById, &wHead, &wVal, &wNext, blk.id, &projected, &call) {
                                 projected.insert(call.dest);
                                 boxChanged = true;
@@ -960,8 +972,8 @@ fn collectTakeCandidates(
             if wordIs(term, 0, "call") {
                 call = parseCallTerm(term);
                 if wordIs(&call.calleeOp, 0, "const") && wordIs(&call.calleeOp, 1, "fn") {
-                    cnOpt = Option::Some { value: textAt(&call.calleeOp, 2) };
-                    if calleeModelTag(mp, &cnOpt).eqStr("boxUnbox") && !isCopyLocal(mp, cache, fnInfo, cx, call.dest) {
+                    cn = textStrAt(&call.calleeOp, 2);
+                    if calleeModelTagStr(mp, &cn).eqStr("boxUnbox") && !isCopyLocal(mp, cache, fnInfo, cx, call.dest) {
                         if isBoxConsumableAt(fnInfo, cx, liveMap, &blockIdxById, &wHead, &wVal, &wNext, blk.id, &projected, &call) {
                             (*consumingBoxBlocks).insert(blk.id);
                         };
@@ -981,18 +993,18 @@ fn collectTakeCandidates(
                 if wordIs(row, 0, "assign") {
                     d = integerAt(row, 1).unwrapOr(0);
                     dIsCopy = isCopyLocal(mp, cache, fnInfo, cx, d);
-                    tag = textAt(row, 2);
+                    tag = textStrAt(row, 2);
                     dKind = localKindOf(fnInfo, d);
-                    if !dIsCopy && (tag.eqStr("readfield") || tag.eqStr("tupleindex")) && wordIs(row, 3, "copy") {
-                        dTy = localTypeOf(fnInfo, d);
-                        dNeedsDrop = ownsHeap(mp, &dTy) || cachedHoldsDrop(mp, cache, &cx.drops, &dTy);
+                    if !dIsCopy && (tag.same("readfield") || tag.same("tupleindex")) && wordIs(row, 3, "copy") {
+                        dTy = localTypeRefOr(fnInfo, d, &mp.intTy);
+                        dNeedsDrop = ownsHeap(mp, dTy) || cachedHoldsDrop(mp, cache, &cx.drops, dTy);
                         if dNeedsDrop && dKind != LocalKind::ForLoopSource && dKind != LocalKind::MatchScrutinee && !isAnonReadOnlyTemp(mp, fnInfo, d) {
                             ol = operandLocalAt(row, 3);
                             if ol is Option::Some {
                                 s = resolveTakeOwner(blkAsVar, i, (ol as Option::Some).value);
                                 if !HashSet::contains(&cx.lent, &s) && !isReferenceLocal(fnInfo, s) {
-                                    sTy = localTypeOf(fnInfo, s);
-                                    if !hasOwnDropType(mp, &cx.drops, &sTy) || dissolvedAfterMoves(&blk.lines, i + 1, s) {
+                                    sTy = localTypeRefOr(fnInfo, s, &mp.intTy);
+                                    if !hasOwnDropType(mp, &cx.drops, sTy) || dissolvedAfterMoves(&blk.lines, i + 1, s) {
                                         candSet.insert(takeSiteKey(blk.id, i));
                                         owners.insert(s);
                                     };
