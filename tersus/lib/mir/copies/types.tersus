@@ -1,34 +1,97 @@
 import data::codec::codec { Token };
 import mir::copies::keys { CopyCx };
-import mir::copies::keys { CopyBinding, copyLookup };
+import mir::copies::keys { CopyBinding, copyLookupIndex };
 import mir::full::full { FullFunction, FullProgram, normalizeProjType };
-import mir::full::tokens { appendTokens, argEnd, isRefAt, isWrapperTypeTag, name, numberAt, refInnerAt, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
-import mir::mono::functions { monoReturn };
+import mir::full::tokens { TokenSpan, appendTokensInto, isWrapperTypeTag, name, spanAll, spanArgEnd, spanCopyInto, spanIsRefAt, spanLen, spanNumberAt, spanRange, spanRefPrefixLen, spanSlice, spanTextStr, spanToList, spanTypeEnd, spanWordIs, textStrAt, word, wordIs };
+import mir::mono::functions { monoReturnSpan };
 import mir::instances::names { instanceNameAt };
 import mir::mono::tokens { monoForallBody, monoLastColons, stripLifetimeFromName };
-fn substituteSize(ts: &List<Token>, sizes: &List<CopyBinding>, types: &List<CopyBinding>) -> List<Token> ~ {
-    if wordIs(ts, 0, "p") {
-        replacement = copyLookup(sizes, textAt(ts, 1));
-        if size(replacement) > 0 { return replacement; };
-    };
-    if wordIs(ts, 0, "sassoc") {
-        se = typeEnd(ts, 1);
-        if se > 1 && se <= size(ts) {
-            out = appendTokens(sliceTokens(ts, 0, 1), substituteType(sliceTokens(ts, 1, se), sizes, types));
-            return appendTokens(out, sliceTokens(ts, se, size(ts)));
+fn spanHasSubstParam<'a>(s: TokenSpan<'a>) -> Bool ~ {
+    if s.lo < 0 || s.hi <= s.lo || s.hi > size(s.ts) { return false; };
+    for i in s.lo..s.hi {
+        if i >= 0 && i < size(s.ts) {
+            t = get(s.ts, i);
+            if !t.quoted && (t.text.eqStr("param") || t.text.eqStr("p") || t.text.eqStr("lparam")) { return true; };
         };
     };
-    return clone(ts);
+    return false;
+};
+fn spanHasProj<'a>(s: TokenSpan<'a>) -> Bool ~ {
+    if s.lo < 0 || s.hi <= s.lo || s.hi > size(s.ts) { return false; };
+    for i in s.lo..s.hi {
+        if i >= 0 && i < size(s.ts) {
+            t = get(s.ts, i);
+            if !t.quoted && t.text.eqStr("proj") { return true; };
+        };
+    };
+    return false;
+};
+fn spanHasProjOrSassoc<'a>(s: TokenSpan<'a>) -> Bool ~ {
+    if s.lo < 0 || s.hi <= s.lo || s.hi > size(s.ts) { return false; };
+    for i in s.lo..s.hi {
+        if i >= 0 && i < size(s.ts) {
+            t = get(s.ts, i);
+            if !t.quoted && (t.text.eqStr("proj") || t.text.eqStr("sassoc")) { return true; };
+        };
+    };
+    return false;
+};
+fn rollbackAndCopySpan<'a>(out: &mut List<Token>, saved: Int, s: TokenSpan<'a>) -> Int ~ {
+    if saved >= 0 {
+        while size(out) > saved [{ }] ~ {
+            dPop = out.pop();
+        };
+    };
+    return spanCopyInto(out, s);
+};
+fn substituteSizeInto<'a>(out: &mut List<Token>, s: TokenSpan<'a>, sizes: &List<CopyBinding>, types: &List<CopyBinding>) -> Int ~ {
+    if spanWordIs(s, 0, "p") {
+        k = spanTextStr(s, 1);
+        idx = copyLookupIndex(sizes, &k);
+        if idx >= 0 && idx < size(sizes) && size(&get(*sizes, idx).tokens) > 0 {
+            return appendTokensInto(out, &get(*sizes, idx).tokens);
+        };
+    };
+    if spanWordIs(s, 0, "sassoc") {
+        se = spanTypeEnd(s, 1);
+        len = spanLen(s);
+        if se > 1 && se <= len {
+            if s.lo >= 0 && s.lo < size(s.ts) { out.push(clone(get(s.ts, s.lo))); };
+            d1 = substituteTypeInto(out, spanSlice(s, 1, se), sizes, types);
+            return spanCopyInto(out, spanSlice(s, se, len));
+        };
+    };
+    return spanCopyInto(out, s);
+};
+fn substituteArgInto<'a>(out: &mut List<Token>, arg: TokenSpan<'a>, sizes: &List<CopyBinding>, types: &List<CopyBinding>) -> Int ~ {
+    len = spanLen(arg);
+    if len <= 0 { return 0; };
+    inner = spanSlice(arg, 1, len);
+    if spanWordIs(arg, 0, "size") {
+        if arg.lo >= 0 && arg.lo < size(arg.ts) { out.push(clone(get(arg.ts, arg.lo))); };
+        return substituteSizeInto(out, inner, sizes, types);
+    };
+    if spanWordIs(arg, 0, "type") {
+        if arg.lo >= 0 && arg.lo < size(arg.ts) { out.push(clone(get(arg.ts, arg.lo))); };
+        return substituteTypeInto(out, inner, sizes, types);
+    };
+    if spanWordIs(arg, 0, "lifetime") && spanWordIs(inner, 0, "lparam") && spanLen(inner) >= 2 {
+        k = spanTextStr(inner, 1);
+        idx = copyLookupIndex(sizes, &k);
+        if idx >= 0 && idx < size(sizes) && size(&get(*sizes, idx).tokens) > 0 {
+            if arg.lo >= 0 && arg.lo < size(arg.ts) { out.push(clone(get(arg.ts, arg.lo))); };
+            return appendTokensInto(out, &get(*sizes, idx).tokens);
+        };
+    };
+    return spanCopyInto(out, arg);
 };
 fn substituteArg(arg: &List<Token>, sizes: &List<CopyBinding>, types: &List<CopyBinding>) -> List<Token> ~ {
-    inner = sliceTokens(arg, 1, size(arg));
-    if wordIs(arg, 0, "size") { return appendTokens(sliceTokens(arg, 0, 1), substituteSize(&inner, sizes, types)); };
-    if wordIs(arg, 0, "type") { return appendTokens(sliceTokens(arg, 0, 1), substituteType(&inner, sizes, types)); };
-    if wordIs(arg, 0, "lifetime") && wordIs(&inner, 0, "lparam") && size(&inner) >= 2 {
-        repLt = copyLookup(sizes, textAt(&inner, 1));
-        if size(&repLt) > 0 { return appendTokens(sliceTokens(arg, 0, 1), repLt); };
-    };
-    return clone(arg);
+    if size(sizes) = 0 && size(types) = 0 { return clone(arg); };
+    s = spanAll(arg);
+    if !spanHasSubstParam(s) { return clone(arg); };
+    out = List::withCapacity(size(arg));
+    d0 = substituteArgInto(&mut out, s, sizes, types);
+    return out;
 };
 fn unshadowed(bindings: &List<CopyBinding>, ts: &List<Token>, start: Int, count: Int) -> List<CopyBinding> ~ {
     out = [];
@@ -40,83 +103,134 @@ fn unshadowed(bindings: &List<CopyBinding>, ts: &List<Token>, start: Int, count:
     };
     return out;
 };
-fn substituteType(ty: &List<Token>, sizes: &List<CopyBinding>, types: &List<CopyBinding>) -> List<Token> ~ {
-    if size(sizes) = 0 && size(types) = 0 { return clone(ty); };
-    tag = textStrAt(ty, 0);
+fn substituteTypeInto<'a>(out: &mut List<Token>, ty: TokenSpan<'a>, sizes: &List<CopyBinding>, types: &List<CopyBinding>) -> Int ~ {
+    if size(sizes) = 0 && size(types) = 0 { return spanCopyInto(out, ty); };
+    len = spanLen(ty);
+    if len <= 0 { return 0; };
+    tag = spanTextStr(ty, 0);
     if tag.same("param") {
-        bound = copyLookup(types, textAt(ty, 1));
-        if size(bound) > 0 { return bound; };
+        k = spanTextStr(ty, 1);
+        idx = copyLookupIndex(types, &k);
+        if idx >= 0 && idx < size(types) && size(&get(*types, idx).tokens) > 0 {
+            return appendTokensInto(out, &get(*types, idx).tokens);
+        };
     };
     if tag.same("forall") {
-        body = monoForallBody(ty, 0); ns = numberAt(ty, 1);
-        if body >= 0 && ns >= 0 {
-            nt = numberAt(ty, ns + 2);
-            ss = unshadowed(sizes, ty, 2, ns);
-            tt = unshadowed(types, ty, ns + 3, nt);
-            return appendTokens(sliceTokens(ty, 0, body), substituteType(sliceTokens(ty, body, size(ty)), &ss, &tt));
+        bodyAbs = monoForallBody(ty.ts, ty.lo);
+        ns = spanNumberAt(ty, 1);
+        if bodyAbs >= ty.lo && bodyAbs < ty.hi && ns >= 0 {
+            body = bodyAbs - ty.lo;
+            nt = spanNumberAt(ty, ns + 2);
+            ss = unshadowed(sizes, ty.ts, ty.lo + 2, ns);
+            tt = unshadowed(types, ty.ts, ty.lo + ns + 3, nt);
+            d0 = spanCopyInto(out, spanSlice(ty, 0, body));
+            return substituteTypeInto(out, spanSlice(ty, body, len), &ss, &tt);
         };
     };
     if tag.same("proj") {
-        se = typeEnd(ty, 1); if se <= 1 { return clone(ty); };
-        out = appendTokens(sliceTokens(ty, 0, 1), substituteType(sliceTokens(ty, 1, se), sizes, types));
-        out = appendTokens(out, sliceTokens(ty, se, se + 3));
-        n1 = numberAt(ty, se + 2); if n1 < 0 { return clone(ty); };
+        se = spanTypeEnd(ty, 1);
+        if se <= 1 || se + 3 > len { return spanCopyInto(out, ty); };
+        n1 = spanNumberAt(ty, se + 2);
+        if n1 < 0 { return spanCopyInto(out, ty); };
+        saved = size(out);
+        if ty.lo >= 0 && ty.lo < size(ty.ts) { out.push(clone(get(ty.ts, ty.lo))); };
+        d1 = substituteTypeInto(out, spanSlice(ty, 1, se), sizes, types);
+        d2 = spanCopyInto(out, spanSlice(ty, se, se + 3));
         at = se + 3;
         for i in 0..n1 {
-            end = argEnd(ty, at); if end <= at { return clone(ty); };
-            out = appendTokens(out, substituteArg(sliceTokens(ty, at, end), sizes, types)); at = end;
+            end = spanArgEnd(ty, at);
+            if end <= at { return rollbackAndCopySpan(out, saved, ty); };
+            da = substituteArgInto(out, spanSlice(ty, at, end), sizes, types);
+            at = end;
         };
-        out = appendTokens(out, sliceTokens(ty, at, at + 2));
-        n2 = numberAt(ty, at + 1); if n2 < 0 { return clone(ty); };
+        if at + 2 > len { return rollbackAndCopySpan(out, saved, ty); };
+        n2 = spanNumberAt(ty, at + 1);
+        if n2 < 0 { return rollbackAndCopySpan(out, saved, ty); };
+        d3 = spanCopyInto(out, spanSlice(ty, at, at + 2));
         at = at + 2;
         for i in 0..n2 {
-            end = argEnd(ty, at); if end <= at { return clone(ty); };
-            out = appendTokens(out, substituteArg(sliceTokens(ty, at, end), sizes, types)); at = end;
+            end = spanArgEnd(ty, at);
+            if end <= at { return rollbackAndCopySpan(out, saved, ty); };
+            da = substituteArgInto(out, spanSlice(ty, at, end), sizes, types);
+            at = end;
         };
-        return out;
+        return 0;
     };
     if tag.same("named") {
-        n = numberAt(ty, 2); if n < 0 { return clone(ty); };
-        out = sliceTokens(ty, 0, 3); at = 3;
+        n = spanNumberAt(ty, 2);
+        if n < 0 || 3 > len { return spanCopyInto(out, ty); };
+        saved = size(out);
+        d0 = spanCopyInto(out, spanSlice(ty, 0, 3));
+        at = 3;
         for i in 0..n {
-            end = argEnd(ty, at); if end <= at { return clone(ty); };
-            out = appendTokens(out, substituteArg(sliceTokens(ty, at, end), sizes, types)); at = end;
+            end = spanArgEnd(ty, at);
+            if end <= at { return rollbackAndCopySpan(out, saved, ty); };
+            da = substituteArgInto(out, spanSlice(ty, at, end), sizes, types);
+            at = end;
         };
-        return out;
+        return 0;
     };
     if tag.same("fn") || tag.same("fnc") {
-        n = numberAt(ty, 1); if n < 0 { return clone(ty); };
-        out = sliceTokens(ty, 0, 2); at = 2;
+        n = spanNumberAt(ty, 1);
+        if n < 0 || 2 > len { return spanCopyInto(out, ty); };
+        saved = size(out);
+        d0 = spanCopyInto(out, spanSlice(ty, 0, 2));
+        at = 2;
         for i in 0..n + 1 {
-            end = typeEnd(ty, at); if end <= at { return clone(ty); };
-            out = appendTokens(out, substituteType(sliceTokens(ty, at, end), sizes, types)); at = end;
+            end = spanTypeEnd(ty, at);
+            if end <= at { return rollbackAndCopySpan(out, saved, ty); };
+            dt = substituteTypeInto(out, spanSlice(ty, at, end), sizes, types);
+            at = end;
         };
-        return appendTokens(out, sliceTokens(ty, at, size(ty)));
+        return spanCopyInto(out, spanSlice(ty, at, len));
     };
     if tag.same("tuple") {
-        n = numberAt(ty, 1); if n < 0 { return clone(ty); };
-        out = sliceTokens(ty, 0, 2); at = 2;
+        n = spanNumberAt(ty, 1);
+        if n < 0 || 2 > len { return spanCopyInto(out, ty); };
+        saved = size(out);
+        d0 = spanCopyInto(out, spanSlice(ty, 0, 2));
+        at = 2;
         for i in 0..n {
-            end = typeEnd(ty, at); if end <= at { return clone(ty); };
-            out = appendTokens(out, substituteType(sliceTokens(ty, at, end), sizes, types)); at = end;
+            end = spanTypeEnd(ty, at);
+            if end <= at { return rollbackAndCopySpan(out, saved, ty); };
+            dt = substituteTypeInto(out, spanSlice(ty, at, end), sizes, types);
+            at = end;
         };
-        return out;
+        return 0;
     };
-    if isRefAt(ty, 0) {
-        inner = refInnerAt(ty, 0);
-        end = typeEnd(ty, inner);
-        if end <= inner { return clone(ty); };
-        return appendTokens(sliceTokens(ty, 0, inner), substituteType(sliceTokens(ty, inner, end), sizes, types));
+    if spanIsRefAt(ty, 0) {
+        inner = spanRefPrefixLen(ty, 0);
+        end = spanTypeEnd(ty, inner);
+        if end <= inner { return spanCopyInto(out, ty); };
+        d0 = spanCopyInto(out, spanSlice(ty, 0, inner));
+        return substituteTypeInto(out, spanSlice(ty, inner, end), sizes, types);
     };
     if isWrapperTypeTag(&tag) {
-        end = typeEnd(ty, 1);
-        if end <= 1 { return clone(ty); };
-        out = appendTokens(sliceTokens(ty, 0, 1), substituteType(sliceTokens(ty, 1, end), sizes, types));
-        if tag.same("array") { return appendTokens(out, substituteSize(sliceTokens(ty, end, size(ty)), sizes, types)); };
-        if tag.same("blockr") { return appendTokens(out, sliceTokens(ty, end, size(ty))); };
-        return out;
+        end = spanTypeEnd(ty, 1);
+        if end <= 1 { return spanCopyInto(out, ty); };
+        if ty.lo >= 0 && ty.lo < size(ty.ts) { out.push(clone(get(ty.ts, ty.lo))); };
+        d1 = substituteTypeInto(out, spanSlice(ty, 1, end), sizes, types);
+        if tag.same("array") { return substituteSizeInto(out, spanSlice(ty, end, len), sizes, types); };
+        if tag.same("blockr") { return spanCopyInto(out, spanSlice(ty, end, len)); };
+        return 0;
     };
-    return clone(ty);
+    return spanCopyInto(out, ty);
+};
+fn substituteTypeSpan<'a>(ty: TokenSpan<'a>, sizes: &List<CopyBinding>, types: &List<CopyBinding>) -> List<Token> ~ {
+    len = spanLen(ty);
+    if len <= 0 { return []; };
+    if (size(sizes) = 0 && size(types) = 0) || !spanHasSubstParam(ty) { return spanToList(ty); };
+    out = List::withCapacity(len);
+    d0 = substituteTypeInto(&mut out, ty, sizes, types);
+    return out;
+};
+fn substituteType(ty: &List<Token>, sizes: &List<CopyBinding>, types: &List<CopyBinding>) -> List<Token> ~ {
+    if size(sizes) = 0 && size(types) = 0 { return clone(ty); };
+    s = spanAll(ty);
+    if !spanHasSubstParam(s) { return clone(ty); };
+    out = List::withCapacity(size(ty));
+    d0 = substituteTypeInto(&mut out, s, sizes, types);
+    return out;
 };
 fn typeNameIn(renames: &HashMap<String, String>, key: &String) -> String ~ {
     idx0 = renames.lookupIndex(key);
@@ -152,12 +266,14 @@ fn typeNameIn(renames: &HashMap<String, String>, key: &String) -> String ~ {
 };
 fn renameVariantTokens(ts: &List<Token>, renames: &HashMap<String, String>) -> List<Token> ~ {
     if renames.size() = 0 { return clone(ts); };
-    out = [];
+    hasVar = false;
+    for k in 0..size(ts) { if wordIs(ts, k, "variant") { hasVar = true; }; };
+    if !hasVar { return clone(ts); };
+    out = List::withCapacity(size(ts));
     i = 0;
     while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
         if i + 1 < size(ts) && wordIs(ts, i, "variant") {
-            old = textAt(ts, i + 1);
-            out.push(clone(get(ts, i))); out.push(name(typeNameIn(renames, &old)));
+            out.push(clone(get(ts, i))); out.push(name(typeNameIn(renames, &get(ts, i + 1).text)));
             i = i + 2;
         } else {
             out.push(clone(get(ts, i)));
@@ -166,82 +282,111 @@ fn renameVariantTokens(ts: &List<Token>, renames: &HashMap<String, String>) -> L
     };
     return out;
 };
-fn stripProjTraitForRename(ts: &List<Token>) -> List<Token> ~ {
-    hasP = false;
-    for i in 0..size(ts) { if wordIs(ts, i, "proj") { hasP = true; }; };
-    if !hasP { return clone(ts); };
-    out = [];
+fn stripProjTraitForRenameSpanInto<'a>(out: &mut List<Token>, s: TokenSpan<'a>) -> Int ~ {
+    if !spanHasProj(s) { return spanCopyInto(out, s); };
+    len = spanLen(s);
     i = 0;
-    while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
-        if wordIs(ts, i, "proj") {
-            se = typeEnd(ts, i + 1);
-            if se > i + 1 && se < size(ts) {
+    while i < len [{ affirm i >= 0; affirm i <= len; }] ~ {
+        if spanWordIs(s, i, "proj") {
+            se = spanTypeEnd(s, i + 1);
+            if se > i + 1 && se < len {
                 out.push(word(String::fromStr("proj")));
-                innerS = sliceTokens(ts, i + 1, se); sub = stripProjTraitForRename(&innerS);
-                out = appendTokens(out, &sub);
+                d0 = stripProjTraitForRenameSpanInto(out, spanSlice(s, i + 1, se));
                 out.push(name(String::new()));
                 i = se + 1;
-            } else { out.push(clone(get(ts, i))); i = i + 1; };
-        } else { out.push(clone(get(ts, i))); i = i + 1; };
+            } else {
+                absI = s.lo + i;
+                if absI >= 0 && absI < size(s.ts) { out.push(clone(get(s.ts, absI))); };
+                i = i + 1;
+            };
+        } else {
+            absI = s.lo + i;
+            if absI >= 0 && absI < size(s.ts) { out.push(clone(get(s.ts, absI))); };
+            i = i + 1;
+        };
     };
-    return out;
+    return 0;
 };
-fn collectRenames(program: &FullProgram, ty: &List<Token>, cx: &CopyCx, renames: HashMap<String, String>) -> HashMap<String, String> ~ {
-    tag = textStrAt(ty, 0);
+fn collectRenamesSpan<'a>(program: &FullProgram, ty: TokenSpan<'a>, cx: &CopyCx, renames: HashMap<String, String>) -> HashMap<String, String> ~ {
+    len = spanLen(ty);
+    if len <= 0 { return renames; };
+    tag = spanTextStr(ty, 0);
     if tag.same("named") {
-        n = numberAt(ty, 2); if n < 0 { return renames; };
-        subbed = substituteType(ty, &cx.sizes, &cx.types);
-        renamed = normalizeProjType(&subbed, &program.assocTypes, 64);
-        dstName = instanceNameAt(&renamed, 0);
-        renames.insert(instanceNameAt(ty, 0), clone(dstName));
-        stripped = stripProjTraitForRename(ty);
-        sName = instanceNameAt(&stripped, 0);
-        if sName != instanceNameAt(ty, 0) { renames.insert(sName, dstName); };
+        n = spanNumberAt(ty, 2); if n < 0 { return renames; };
+        origName = instanceNameAt(ty.ts, ty.lo);
+        hasSubst = spanHasSubstParam(ty);
+        hasAssoc = size(&program.assocTypes) > 0;
+        hasProj = spanHasProj(ty);
+        if !hasSubst && !hasProj && (!hasAssoc || !spanHasProjOrSassoc(ty)) {
+            renames.insert(clone(origName), origName);
+        } else {
+            dstName = if !hasSubst && (!hasAssoc || !spanHasProjOrSassoc(ty)) {
+                clone(origName)
+            } else {
+                subbed = substituteTypeSpan(ty, &cx.sizes, &cx.types);
+                if hasAssoc && spanHasProjOrSassoc(spanAll(&subbed)) {
+                    renamed = normalizeProjType(&subbed, &program.assocTypes, 64);
+                    instanceNameAt(&renamed, 0)
+                } else {
+                    instanceNameAt(&subbed, 0)
+                }
+            };
+            renames.insert(clone(origName), clone(dstName));
+            if hasProj {
+                stripped = List::withCapacity(len);
+                dS = stripProjTraitForRenameSpanInto(&mut stripped, ty);
+                sName = instanceNameAt(&stripped, 0);
+                if sName != origName { renames.insert(sName, dstName); };
+            };
+        };
         at = 3;
         for i in 0..n {
-            end = argEnd(ty, at); if end <= at { return renames; };
-            if wordIs(ty, at, "type") { renames = collectRenames(program, sliceTokens(ty, at + 1, end), cx, renames); };
+            end = spanArgEnd(ty, at); if end <= at { return renames; };
+            if spanWordIs(ty, at, "type") { renames = collectRenamesSpan(program, spanSlice(ty, at + 1, end), cx, renames); };
             at = end;
         };
     };
     if tag.same("fn") || tag.same("fnc") {
-        n = numberAt(ty, 1); if n < 0 { return renames; };
+        n = spanNumberAt(ty, 1); if n < 0 { return renames; };
         at = 2;
-        for i in 0..n { at = typeEnd(ty, at); if at < 0 { return renames; }; };
-        end = typeEnd(ty, at);
+        for i in 0..n { at = spanTypeEnd(ty, at); if at < 0 { return renames; }; };
+        end = spanTypeEnd(ty, at);
         if end <= at { return renames; };
-        renames = collectRenames(program, sliceTokens(ty, at, end), cx, renames); at = 2;
+        renames = collectRenamesSpan(program, spanSlice(ty, at, end), cx, renames); at = 2;
         for i in 0..n {
-            end = typeEnd(ty, at); if end <= at { return renames; };
-            renames = collectRenames(program, sliceTokens(ty, at, end), cx, renames); at = end;
+            end = spanTypeEnd(ty, at); if end <= at { return renames; };
+            renames = collectRenamesSpan(program, spanSlice(ty, at, end), cx, renames); at = end;
         };
     };
     if tag.same("tuple") {
-        n = numberAt(ty, 1); if n < 0 { return renames; };
+        n = spanNumberAt(ty, 1); if n < 0 { return renames; };
         at = 2;
         for i in 0..n {
-            end = typeEnd(ty, at); if end <= at { return renames; };
-            renames = collectRenames(program, sliceTokens(ty, at, end), cx, renames); at = end;
+            end = spanTypeEnd(ty, at); if end <= at { return renames; };
+            renames = collectRenamesSpan(program, spanSlice(ty, at, end), cx, renames); at = end;
         };
     };
-    if isRefAt(ty, 0) {
-        inner = refInnerAt(ty, 0);
-        end = typeEnd(ty, inner);
-        if end > inner { renames = collectRenames(program, sliceTokens(ty, inner, end), cx, renames); };
+    if spanIsRefAt(ty, 0) {
+        inner = spanRefPrefixLen(ty, 0);
+        end = spanTypeEnd(ty, inner);
+        if end > inner { renames = collectRenamesSpan(program, spanSlice(ty, inner, end), cx, renames); };
         return renames;
     };
     if isWrapperTypeTag(&tag) {
-        end = typeEnd(ty, 1);
-        if end > 1 { renames = collectRenames(program, sliceTokens(ty, 1, end), cx, renames); };
+        end = spanTypeEnd(ty, 1);
+        if end > 1 { renames = collectRenamesSpan(program, spanSlice(ty, 1, end), cx, renames); };
     };
     return renames;
+};
+fn collectRenames(program: &FullProgram, ty: &List<Token>, cx: &CopyCx, renames: HashMap<String, String>) -> HashMap<String, String> ~ {
+    return collectRenamesSpan(program, spanAll(ty), cx, renames);
 };
 fn renamesOf(program: &FullProgram, cx: &CopyCx, fun: &FullFunction) -> HashMap<String, String> ~ {
     renames = HashMap::new();
     if size(cx.types) = 0 && size(cx.sizes) = 0 { return renames; };
     for d in &fun.locals {
-        p = 4; if wordIs(d.tokens, 3, "some") { p = 5; };
-        renames = collectRenames(program, sliceTokens(d.tokens, p, size(d.tokens)), cx, renames);
+        p = 4; if wordIs(&d.tokens, 3, "some") { p = 5; };
+        renames = collectRenamesSpan(program, spanRange(&d.tokens, p, size(&d.tokens)), cx, renames);
     };
-    return collectRenames(program, monoReturn(fun), cx, renames);
+    return collectRenamesSpan(program, monoReturnSpan(fun), cx, renames);
 };
