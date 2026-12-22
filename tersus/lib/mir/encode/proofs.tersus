@@ -5,7 +5,7 @@ import data::codec::codec { Token, IntKind, intKindMinDecimal, intKindMaxPlusOne
 import data::validator::validator {
     ConstantKind, ExecutionStep, ValInt, ValidatorBuiltin, ValidatorFn, ValueRef, fnBuiltin, fnSymbol, isBuiltinFn
 };
-import mir::full::records { EnvEntry };
+import mir::full::records { splitNodeRef, EnvEntry };
 import mir::full::tokens { word, intToken, appendTokens, textAt };
 import mir::pack::proofs { PackTerm };
 import mir::encode::calls { indexInstances, lambdaOf, proofCallFacts, resolveProofCallee, uniqueSuffixFn };
@@ -23,8 +23,7 @@ import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, LambdaInfo, SplitEnv, StepsResult, ValidatorSymbol,
     applyBuiltinStep, applySymStep, arraySizeSteps, checkStep, encStep, fieldSymbol, freshLocal,
     havocStep, internSymbol, isBoxDerefFn, isModelSequenceName, isModelSliceName, isFnConstTokens, literalBigInt, literalInt, localRef, lookupSplitOldLocal,
-    operandAt, ownSplitEnv, prependCtorFields, prependSplitEnv, splitConjuncts, splitImpliesParts, splitNameValue,
-    splitNodeAt, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, validatorSymbol
+    operandAt, ownSplitEnv, prependCtorFields, prependSplitEnv, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, validatorSymbol
 };
 
 struct ProofValue { pub ok: Bool, pub value: ValueRef, pub state: BuildState };
@@ -56,11 +55,14 @@ fn constantOperand(base: &List<AstNode>, extra: List<AstNode>, value: Int, state
 fn arrayLiteralOperand(base: &List<AstNode>, extra: List<AstNode>, arg: Int, state: BuildState) -> ProofResult ~ {
     p = splitTermView(base, &extra, arg);
     if !(p is PackTerm::Constant) { return unmodeledProof(extra, state); };
-    node = splitNodeAt(base, &extra, (p as PackTerm::Constant).v);
-    if !(node is AstNode::Value) { return unmodeledProof(extra, state); };
-    value = (node as AstNode::Value).value;
-    if !(value is AstValue::VList) { return unmodeledProof(extra, state); };
-    tokens = sequenceConstant(base, &extra, (value as AstValue::VList).xs, true);
+    xsId = 0 - 1;
+    snId1 = (p as PackTerm::Constant).v;
+    if snId1 >= 0 && snId1 < size(base) + size(&extra) {
+        node = splitNodeRef(base, &extra, snId1);
+        if !((*node) is AstNode::Value) || !(((*node) as AstNode::Value).value is AstValue::VList) { return unmodeledProof(extra, state); };
+        xsId = (((*node) as AstNode::Value).value as AstValue::VList).xs;
+    } else { return unmodeledProof(extra, state); };
+    tokens = sequenceConstant(base, &extra, xsId, true);
     if !tokens.ok { return unmodeledProof(extra, state); };
     v = proofValue(appendTokens([word(String::fromStr("const"))], &tokens.tokens), state);
     return ProofResult { ok: v.ok, extra: extra, steps: [], value: v.value, state: v.state };
@@ -129,8 +131,10 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         ti = p as PackTerm::TupleIndex;
         object = proofOperand(penv, extra, env, ti.target, state);
         if !object.ok { return object; };
-        fnRes = internSymbol(ValidatorSymbol::Field { name: String::fromInt(ti.index) }, object.state);
-        return finishApplication(object.extra, fnSymbol(fnRes.id), object.steps, [object.value], fnRes.state);
+        idxStr = String::fromInt(ti.index);
+        stObj = object.state;
+        fnId = internSymbol(ValidatorSymbol::Field { name: idxStr.asStr() }, &mut stObj);
+        return finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj);
     };
     if !(p is PackTerm::Call) { return unmodeledProof(extra, state); };
     call = p as PackTerm::Call;
@@ -181,21 +185,22 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         field = splitNameValue(&penv.baseArena, &extra, proj.f);
         object = proofOperand(penv, extra, env, get(&args, 0), state);
         if !object.ok { return object; };
-        sym = fieldSymbol(&penv.storage, &object.state, false, String::new(), &field);
-        fnRes = internSymbol(sym, object.state);
-        return finishApplication(object.extra, fnSymbol(fnRes.id), object.steps, [object.value], fnRes.state);
+        stObj = object.state;
+        sym = fieldSymbol(&penv.storage, &stObj, false, String::new(), &field);
+        fnId = internSymbol(sym, &mut stObj);
+        return finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj);
     };
     if symbol.value is AstBuiltin::FieldBuiltin {
         if size(&args) != 1 { return unmodeledProof(extra, state); };
         fb = symbol.value as AstBuiltin::FieldBuiltin;
         hasOwner = false;
         ownerName = String::new();
-        ownerNode = splitNodeAt(&penv.baseArena, &extra, fb.owner);
-        if ownerNode is AstNode::OptName {
-            opt = (ownerNode as AstNode::OptName).value;
-            if opt is AstOptName::SomeName {
+        snId2 = fb.owner;
+        if snId2 >= 0 && snId2 < size(&penv.baseArena) + size(&extra) {
+            ownerNode = splitNodeRef(&penv.baseArena, &extra, snId2);
+            if (*ownerNode) is AstNode::OptName && (((*ownerNode) as AstNode::OptName).value is AstOptName::SomeName) {
                 hasOwner = true;
-                ownerName = splitNameValue(&penv.baseArena, &extra, (opt as AstOptName::SomeName).n);
+                ownerName = splitNameValue(&penv.baseArena, &extra, (((*ownerNode) as AstNode::OptName).value as AstOptName::SomeName).n);
             };
         };
         field = splitNameValue(&penv.baseArena, &extra, fb.n);
@@ -205,9 +210,10 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         };
         object = proofOperand(penv, extra, env, get(&args, 0), state);
         if !object.ok { return object; };
-        sym = fieldSymbol(&penv.storage, &object.state, hasOwner, &ownerName, &field);
-        fnRes = internSymbol(sym, object.state);
-        return finishApplication(object.extra, fnSymbol(fnRes.id), object.steps, [object.value], fnRes.state);
+        stObj = object.state;
+        sym = fieldSymbol(&penv.storage, &stObj, hasOwner, &ownerName, &field);
+        fnId = internSymbol(sym, &mut stObj);
+        return finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj);
     };
     if symbol.value is AstBuiltin::Ctor {
         ctor = symbol.value as AstBuiltin::Ctor;
@@ -257,14 +263,15 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
             return proofBuiltinCall(penv, extra, env, (fltOp as Option::Some).value, &args, state);
         };
         accSym = proofAccessorSymbol(op);
-        if accSym is Option::Some {
+        if accSym.found {
             sized = op is AstPrim::BlockFilled || op is AstPrim::BlockContents;
-            return proofAccessor(penv, extra, env, (accSym as Option::Some).value, sized, &args, state);
+            symVal = if accSym.isGhost { ValidatorSymbol::GhostOp { name: accSym.name } } else { ValidatorSymbol::Op { name: accSym.name } };
+            return proofAccessor(penv, extra, env, symVal, sized, &args, state);
         };
         pointerSym = pointerFunctSymbol(op);
-        if pointerSym is Option::Some {
+        if !pointerSym.isEmpty() {
             pname = astPrimWord(op);
-            return proofPointerFunct(penv, extra, env, pname, (pointerSym as Option::Some).value, &args, state);
+            return proofPointerFunct(penv, extra, env, pname, ValidatorSymbol::GhostOp { name: pointerSym }, &args, state);
         };
         if op is AstPrim::ArrayFrom {
             if size(&args) != 1 { return unmodeledProof(extra, state); };
@@ -322,11 +329,12 @@ fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name
         args = proofArg(penv, env, id, args);
         if !args.ok { return unmodeledProof(args.extra, args.state); };
     };
-    sym = ValidatorSymbol::Call { name: validatorSymbol(&penv.checkToImpl, &callee) };
-    called = internSymbol(sym, args.state);
-    allocated = freshLocal(called.state);
+    vSym = validatorSymbol(&penv.checkToImpl, &callee);
+    stArgs = args.state;
+    calledId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut stArgs);
+    allocated = freshLocal(stArgs);
     local = allocated.id;
-    apply = applySymStep(local, called.id, clone(args.values));
+    apply = applySymStep(local, calledId, clone(args.values));
     facts = proofCallFacts(penv, args.extra, &callee, &args.values, local, allocated.state);
     if !facts.ok { return unmodeledProof(facts.extra, facts.state); };
     args.steps.push(apply); p4t3 = mem::replace(&mut args.steps, []); steps = p4t3;
@@ -336,9 +344,10 @@ fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name
 
 struct ProofCtorFieldAcc { pub state: BuildState, pub added: List<CtorFieldId> };
 fn registerProofCtorField(ctorId: Int, field: &String, index: Int, acc: ProofCtorFieldAcc) -> ProofCtorFieldAcc ~ {
-    fr = internSymbol(ValidatorSymbol::Field { name: clone(field) }, acc.state);
-    acc.added.push(CtorFieldId { ctor: ctorId, field: fr.id, index: index }); p4t4 = mem::replace(&mut acc.added, []); return ProofCtorFieldAcc {
-        state: fr.state,
+    stAcc = acc.state;
+    frId = internSymbol(ValidatorSymbol::Field { name: field.asStr() }, &mut stAcc);
+    acc.added.push(CtorFieldId { ctor: ctorId, field: frId, index: index }); p4t4 = mem::replace(&mut acc.added, []); return ProofCtorFieldAcc {
+        state: stAcc,
         added: p4t4
     };
 };
@@ -350,13 +359,14 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
         evalArgs = proofArg(penv, env, id, evalArgs);
         if !evalArgs.ok { return unmodeledProof(evalArgs.extra, evalArgs.state); };
     };
-    ctorRes = internSymbol(ValidatorSymbol::Ctor { name: clone(cname) }, evalArgs.state);
-    allocated = freshLocal(ctorRes.state);
+    stEval = evalArgs.state;
+    ctorId = internSymbol(ValidatorSymbol::Ctor { name: cname.asStr() }, &mut stEval);
+    allocated = freshLocal(stEval);
     local = allocated.id;
-    apply = applySymStep(local, ctorRes.id, evalArgs.values);
+    apply = applySymStep(local, ctorId, evalArgs.values);
     reg = ProofCtorFieldAcc { state: allocated.state, added: [] };
     for idx in 0..size(&fields) {
-        reg = registerProofCtorField(ctorRes.id, get(&fields, idx), idx, reg);
+        reg = registerProofCtorField(ctorId, get(&fields, idx), idx, reg);
     };
     st = reg.state;
     nextFields = prependCtorFields(&reg.added, &st.ctorFields);
@@ -399,77 +409,84 @@ fn proofBuiltinCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, b: 
     };
     return finishApplication(args.extra, fnBuiltin(b), args.steps, args.values, args.state);
 };
-fn proofAccessorSymbol(op: AstPrim) -> Option<ValidatorSymbol> ~ {
-    if op is AstPrim::BlockBase { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockbase") } }; };
-    if op is AstPrim::BlockCap { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockcap") } }; };
-    if op is AstPrim::BlockOrigin { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockorigin") } }; };
-    if op is AstPrim::BlockStart { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockstart") } }; };
-    if op is AstPrim::BlockExtent { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockextent") } }; };
-    if op is AstPrim::BlockCount { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockcount") } }; };
-    if op is AstPrim::BlockFrac { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockfrac") } }; };
-    if op is AstPrim::BlockFull { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockfull") } }; };
-    if op is AstPrim::BlockAllocator { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockallocator") } }; };
-    if op is AstPrim::BlockFresh { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockfresh") } }; };
-    if op is AstPrim::BlockFilled { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockfilled") } }; };
-    if op is AstPrim::BlockContents { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockcontents") } }; };
-    if op is AstPrim::UninitFilled { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("uninitfilled") } }; };
-    if op is AstPrim::UninitAt { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("uninitat") } }; };
-    if op is AstPrim::CellId { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("cellid") } }; };
-    if op is AstPrim::CellPermFrac { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("cellpermfrac") } }; };
-    if op is AstPrim::CellPermAt { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("cellpermat") } }; };
-    if op is AstPrim::AddrNull { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("addrnull") } }; };
-    if op is AstPrim::AddrOffset { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("addroffset") } }; };
-    if op is AstPrim::AddrBase { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("addrbase") } }; };
-    if op is AstPrim::AddrIdx { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("addridx") } }; };
-    if op is AstPrim::AddrCast { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("addrcast") } }; };
-    if op is AstPrim::AddrToInt { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("addrtoint") } }; };
-    if op is AstPrim::AddrFromInt { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("addrfromint") } }; };
-    if op is AstPrim::BitAnd { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("bitAnd") } }; };
-    if op is AstPrim::BitOr { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("bitOr") } }; };
-    if op is AstPrim::BitXor { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("bitXor") } }; };
-    if op is AstPrim::BitNot { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("bitNot") } }; };
-    if op is AstPrim::Shl { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("shl") } }; };
-    if op is AstPrim::Lshr { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("lshr") } }; };
-    if op is AstPrim::Shr { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("shr") } }; };
-    if op is AstPrim::WrapAdd { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("wrapAdd") } }; };
-    if op is AstPrim::WrapSub { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("wrapSub") } }; };
-    if op is AstPrim::WrapMul { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("wrapMul") } }; };
-    if op is AstPrim::WrapNeg { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("wrapNeg") } }; };
-    if op is AstPrim::SatAdd { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("satAdd") } }; };
-    if op is AstPrim::SatSub { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("satSub") } }; };
-    if op is AstPrim::SatMul { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("satMul") } }; };
-    if op is AstPrim::Ctlz { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("ctlz") } }; };
-    if op is AstPrim::Cttz { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("cttz") } }; };
-    if op is AstPrim::Ctpop { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("ctpop") } }; };
-    if op is AstPrim::Bswap { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("bswap") } }; };
-    if op is AstPrim::Rotl { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("rotl") } }; };
-    if op is AstPrim::Rotr { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("rotr") } }; };
-    if op is AstPrim::FloatSqrt32 { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("floatSqrt:32") } }; };
-    if op is AstPrim::FloatSqrt64 { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("floatSqrt:64") } }; };
-    if op is AstPrim::FloatToBits32 { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("floatToBits:32") } }; };
-    if op is AstPrim::FloatToBits64 { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("floatToBits:64") } }; };
-    if op is AstPrim::FloatFromBits32 { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("floatFromBits:32") } }; };
-    if op is AstPrim::FloatFromBits64 { return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("floatFromBits:64") } }; };
-    return Option::None;
+struct StaticSym { pub found: Bool, pub isGhost: Bool, pub name: Str<'static> };
+fn staticOpSym(name: Str<'static>) -> StaticSym [{ }] [{ }] {
+    return StaticSym { found: true, isGhost: false, name: name };
 };
-fn pointerFunctSymbol(op: AstPrim) -> Option<ValidatorSymbol> ~ {
-    if op is AstPrim::BlockNew { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blocknew") } }; };
-    if op is AstPrim::BlockTaken { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blocktaken") } }; };
-    if op is AstPrim::BlockResized { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blockresized") } }; };
-    if op is AstPrim::BlockSplitLo { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blocksplitlo") } }; };
-    if op is AstPrim::BlockSplitHi { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blocksplithi") } }; };
-    if op is AstPrim::BlockJoin { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blockjoin") } }; };
-    if op is AstPrim::BlockShareLo { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blocksharelo") } }; };
-    if op is AstPrim::BlockShareHi { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blocksharehi") } }; };
-    if op is AstPrim::BlockUnshare { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blockunshare") } }; };
-    if op is AstPrim::BlockAssume { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blockassume") } }; };
-    if op is AstPrim::BlockCast { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("blockcast") } }; };
-    if op is AstPrim::CellPermNew { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("cellpermnew") } }; };
-    if op is AstPrim::CellPermReplaced { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("cellpermreplaced") } }; };
-    if op is AstPrim::CellPermShareLo { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("cellpermsharelo") } }; };
-    if op is AstPrim::CellPermShareHi { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("cellpermsharehi") } }; };
-    if op is AstPrim::CellPermUnshare { return Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("cellpermunshare") } }; };
-    return Option::None;
+fn staticGhostSym(name: Str<'static>) -> StaticSym [{ }] [{ }] {
+    return StaticSym { found: true, isGhost: true, name: name };
+};
+fn proofAccessorSymbol(op: AstPrim) -> StaticSym ~ {
+    if op is AstPrim::BlockBase { return staticOpSym("blockbase"); };
+    if op is AstPrim::BlockCap { return staticOpSym("blockcap"); };
+    if op is AstPrim::BlockOrigin { return staticOpSym("blockorigin"); };
+    if op is AstPrim::BlockStart { return staticOpSym("blockstart"); };
+    if op is AstPrim::BlockExtent { return staticOpSym("blockextent"); };
+    if op is AstPrim::BlockCount { return staticOpSym("blockcount"); };
+    if op is AstPrim::BlockFrac { return staticOpSym("blockfrac"); };
+    if op is AstPrim::BlockFull { return staticOpSym("blockfull"); };
+    if op is AstPrim::BlockAllocator { return staticOpSym("blockallocator"); };
+    if op is AstPrim::BlockFresh { return staticOpSym("blockfresh"); };
+    if op is AstPrim::BlockFilled { return staticOpSym("blockfilled"); };
+    if op is AstPrim::BlockContents { return staticOpSym("blockcontents"); };
+    if op is AstPrim::UninitFilled { return staticOpSym("uninitfilled"); };
+    if op is AstPrim::UninitAt { return staticOpSym("uninitat"); };
+    if op is AstPrim::CellId { return staticOpSym("cellid"); };
+    if op is AstPrim::CellPermFrac { return staticOpSym("cellpermfrac"); };
+    if op is AstPrim::CellPermAt { return staticOpSym("cellpermat"); };
+    if op is AstPrim::AddrNull { return staticGhostSym("addrnull"); };
+    if op is AstPrim::AddrOffset { return staticGhostSym("addroffset"); };
+    if op is AstPrim::AddrBase { return staticOpSym("addrbase"); };
+    if op is AstPrim::AddrIdx { return staticOpSym("addridx"); };
+    if op is AstPrim::AddrCast { return staticGhostSym("addrcast"); };
+    if op is AstPrim::AddrToInt { return staticGhostSym("addrtoint"); };
+    if op is AstPrim::AddrFromInt { return staticGhostSym("addrfromint"); };
+    if op is AstPrim::BitAnd { return staticOpSym("bitAnd"); };
+    if op is AstPrim::BitOr { return staticOpSym("bitOr"); };
+    if op is AstPrim::BitXor { return staticOpSym("bitXor"); };
+    if op is AstPrim::BitNot { return staticOpSym("bitNot"); };
+    if op is AstPrim::Shl { return staticOpSym("shl"); };
+    if op is AstPrim::Lshr { return staticOpSym("lshr"); };
+    if op is AstPrim::Shr { return staticOpSym("shr"); };
+    if op is AstPrim::WrapAdd { return staticOpSym("wrapAdd"); };
+    if op is AstPrim::WrapSub { return staticOpSym("wrapSub"); };
+    if op is AstPrim::WrapMul { return staticOpSym("wrapMul"); };
+    if op is AstPrim::WrapNeg { return staticOpSym("wrapNeg"); };
+    if op is AstPrim::SatAdd { return staticOpSym("satAdd"); };
+    if op is AstPrim::SatSub { return staticOpSym("satSub"); };
+    if op is AstPrim::SatMul { return staticOpSym("satMul"); };
+    if op is AstPrim::Ctlz { return staticOpSym("ctlz"); };
+    if op is AstPrim::Cttz { return staticOpSym("cttz"); };
+    if op is AstPrim::Ctpop { return staticOpSym("ctpop"); };
+    if op is AstPrim::Bswap { return staticOpSym("bswap"); };
+    if op is AstPrim::Rotl { return staticOpSym("rotl"); };
+    if op is AstPrim::Rotr { return staticOpSym("rotr"); };
+    if op is AstPrim::FloatSqrt32 { return staticOpSym("floatSqrt:32"); };
+    if op is AstPrim::FloatSqrt64 { return staticOpSym("floatSqrt:64"); };
+    if op is AstPrim::FloatToBits32 { return staticOpSym("floatToBits:32"); };
+    if op is AstPrim::FloatToBits64 { return staticOpSym("floatToBits:64"); };
+    if op is AstPrim::FloatFromBits32 { return staticOpSym("floatFromBits:32"); };
+    if op is AstPrim::FloatFromBits64 { return staticOpSym("floatFromBits:64"); };
+    return StaticSym { found: false, isGhost: false, name: "" };
+};
+fn pointerFunctSymbol(op: AstPrim) -> Str<'static> ~ {
+    if op is AstPrim::BlockNew { return "blocknew"; };
+    if op is AstPrim::BlockTaken { return "blocktaken"; };
+    if op is AstPrim::BlockResized { return "blockresized"; };
+    if op is AstPrim::BlockSplitLo { return "blocksplitlo"; };
+    if op is AstPrim::BlockSplitHi { return "blocksplithi"; };
+    if op is AstPrim::BlockJoin { return "blockjoin"; };
+    if op is AstPrim::BlockShareLo { return "blocksharelo"; };
+    if op is AstPrim::BlockShareHi { return "blocksharehi"; };
+    if op is AstPrim::BlockUnshare { return "blockunshare"; };
+    if op is AstPrim::BlockAssume { return "blockassume"; };
+    if op is AstPrim::BlockCast { return "blockcast"; };
+    if op is AstPrim::CellPermNew { return "cellpermnew"; };
+    if op is AstPrim::CellPermReplaced { return "cellpermreplaced"; };
+    if op is AstPrim::CellPermShareLo { return "cellpermsharelo"; };
+    if op is AstPrim::CellPermShareHi { return "cellpermsharehi"; };
+    if op is AstPrim::CellPermUnshare { return "cellpermunshare"; };
+    return "";
 };
 fn proofBlockFull(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
     args = ProofArgs { ok: true, extra: extra, steps: [], values: [], state: state };
@@ -481,22 +498,23 @@ fn proofBlockFull(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, ids: 
     if !lit.ok { return unmodeledProof(args.extra, lit.state); };
     return ProofResult { ok: true, extra: args.extra, steps: args.steps, value: termRef(lit.id), state: lit.state };
 };
-fn proofAccessor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, symbol: ValidatorSymbol, sized: Bool, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+fn proofAccessor<'a>(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, symbol: ValidatorSymbol<'a>, sized: Bool, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
     args = ProofArgs { ok: true, extra: extra, steps: [], values: [], state: state };
     for id in ids {
         args = proofArg(penv, env, id, args);
         if !args.ok { return unmodeledProof(args.extra, args.state); };
     };
-    called = internSymbol(symbol, args.state);
+    stArgs = args.state;
+    calledId = internSymbol(symbol, &mut stArgs);
     if sized && size(&args.values) = 1 {
         blockRef = get(&args.values, 0);
-        result = finishApplication(args.extra, fnSymbol(called.id), args.steps, args.values, called.state);
+        result = finishApplication(args.extra, fnSymbol(calledId), args.steps, args.values, stArgs);
         facts = arraySizeSteps(result.value, blockRef, result.state);
         steps = result.steps;
         for s in &facts.steps { steps.push(clone(s)); };
         return ProofResult { ok: facts.ok, extra: result.extra, steps: steps, value: result.value, state: facts.state };
     };
-    return finishApplication(args.extra, fnSymbol(called.id), args.steps, args.values, called.state);
+    return finishApplication(args.extra, fnSymbol(calledId), args.steps, args.values, stArgs);
 };
 
 struct RefTokens { pub found: Bool, pub tokens: List<Token> };
@@ -547,11 +565,17 @@ fn appendAssumedSteps(out: List<EncStep>, prefix: &List<EncStep>, check: &EncSte
     return ProofAssumedSteps { ok: false, steps: out };
 };
 fn builtinContractClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, assumeMode: Bool, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
-    node = splitNodeAt(&penv.baseArena, &acc.extra, clauseId);
-    if !(node is AstNode::Validation) { return ArenaStepsResult { ok: false, extra: acc.extra, steps: [], state: acc.state }; };
-    clause = (node as AstNode::Validation).value;
-    if !(clause is AstValidation::ProofAssert) { return ArenaStepsResult { ok: false, extra: acc.extra, steps: [], state: acc.state }; };
-    proofId = (clause as AstValidation::ProofAssert).p;
+    proofId = 0 - 1;
+    hasProof = false;
+    if clauseId >= 0 && clauseId < size(&penv.baseArena) + size(&acc.extra) {
+        node = splitNodeRef(&penv.baseArena, &acc.extra, clauseId);
+        if !((*node) is AstNode::Validation) || !(((*node) as AstNode::Validation).value is AstValidation::ProofAssert) {
+            return ArenaStepsResult { ok: false, extra: acc.extra, steps: [], state: acc.state };
+        };
+        proofId = (((*node) as AstNode::Validation).value as AstValidation::ProofAssert).p;
+        hasProof = true;
+    } else { return ArenaStepsResult { ok: false, extra: acc.extra, steps: [], state: acc.state }; };
+    if !hasProof { return ArenaStepsResult { ok: false, extra: acc.extra, steps: [], state: acc.state }; };
     if assumeMode {
         tv = splitTermView(&penv.baseArena, &acc.extra, proofId);
         if tv is PackTerm::Quantifier {
@@ -616,7 +640,7 @@ fn builtinCallFacts<'a>(penv: &ProgramEnv, extra: List<AstNode>, opName: Str<'a>
     dD3 = mem::replace(&mut acc.state.inlineDepth, savedDepth);
     return ArenaStepsResult { ok: true, extra: acc.extra, steps: acc.steps, state: acc.state };
 };
-fn proofPointerFunct<'a>(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, opName: Str<'a>, symbol: ValidatorSymbol, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+fn proofPointerFunct<'a, 'b>(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, opName: Str<'a>, symbol: ValidatorSymbol<'b>, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
     args = ProofArgs { ok: true, extra: extra, steps: [], values: [], state: state };
     for id in ids {
         args = proofArg(penv, env, id, args);
@@ -626,10 +650,10 @@ fn proofPointerFunct<'a>(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv
     argsSteps = args.steps;
     argsValues = args.values;
     argsState = args.state;
-    called = internSymbol(symbol, argsState);
-    allocated = freshLocal(called.state);
+    calledId = internSymbol(symbol, &mut argsState);
+    allocated = freshLocal(argsState);
     local = allocated.id;
-    apply = applySymStep(local, called.id, clone(argsValues));
+    apply = applySymStep(local, calledId, clone(argsValues));
     facts = builtinCallFacts(penv, argsExtra, opName, &argsValues, local, allocated.state);
     if !facts.ok { return unmodeledProof(facts.extra, facts.state); };
     steps = argsSteps; steps.push(apply);
@@ -686,9 +710,9 @@ fn emitLambdaFact(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index
     for s in &sBase.steps { steps.push(clone(s)); };
     apply = applyBuiltinStep(dest.id, ValidatorBuiltin::ForallEqRange, [sA.value, sM.value, sLo.value, sHi.value, sBase.value]);
     key = lambdaNameKey(&penv.baseArena, &sBase.extra, index, fact.expr);
-    lamId = internSymbol(ValidatorSymbol::Lambda { key: key }, dest.state);
-    st = lamId.state;
-    info = LambdaInfo { id: lamId.id, param: clone(index), bodyNode: fact.expr, env: clone(env) };
+    st = dest.state;
+    lamId = internSymbol(ValidatorSymbol::Lambda { key: key.asStr() }, &mut st);
+    info = LambdaInfo { id: lamId, param: clone(index), bodyNode: fact.expr, env: clone(env) };
     st.lambdas.push(info);
     nextState = st;
     p4t13 = steps; p4t13.push(apply); return ForallFactResult { matched: true, ok: true, extra: sBase.extra, steps: p4t13, state: nextState };

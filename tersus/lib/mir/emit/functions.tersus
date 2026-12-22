@@ -1,7 +1,7 @@
 import std::core::types { Option, Result };
 import data::meta::meta { exportSymbolOfAttrs };
 import mir::emit::types { Ctx, bytesIn, constructedType, ctorAt, ctorIndex, dropSelfInPlace, externSymbolOf, functionSymbolIn, hasInt, helperLinkage, isRegAggregate, layoutIn, llvmType, localTypeOf, mangleFnSymbol, needsDropIn, noBools, noTypes, ownsIn, refTargetOf, regAggregateText, resultStruct, sharedType, sigIndex, slotsIn, typeHasInteriorMut };
-import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, giving, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, withPeekPtrs, zeroOf };
+import mir::emit::values { ConstPool, Gen, blockLabel, copyWords, dataBase, emit, entryTemp, failG, ins, isPeekPtr, label, loadAt, localAddress, memcpyText, newGen, operandLocalType, operandValue, slot, typeText, withPeekPtrs, zeroOf };
 import mir::emit::operations { emitStatement, storeResult };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
 import mir::ownership::common { boolAt, intAtDef, localSpan, makeBools, makeInts, successors };
@@ -76,57 +76,54 @@ fn returnSlotDirect(entry: Bool, f: &Function) -> Bool ~ {
 };
 
 // A call of a function, given its symbol or the address of it, the types of its parameters and of its result
-fn call(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String) -> Gen ~ {
+fn call(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String) -> Int ~ {
     return callWithFree(g, pool, cx, entry, f, target, argTypes, ptrs, returnType, args, dest, next, receiver, String::new());
 };
-fn callWithFree(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String, freeEnv: &String) -> Gen ~ {
+fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, argTypes: &List<Type>, ptrs: &List<Bool>, returnType: &Type, args: &List<Operand>, dest: Int, next: Int, receiver: &String, freeEnv: &String) -> Int ~ {
     values = noStrings();
-    g1 = g;
     i = 0;
     while i < size(argTypes) && i < size(args) [{ affirm i >= 0; affirm i <= size(argTypes); affirm i <= size(args); }] ~ {
         wanted = get(argTypes, i);
         argument = get(args, i);
         given = operandLocalType(f, argument);
+        argVal = String::new();
         // (a local that is a reference to what the parameter wants is given what it is to: the value itself, or for a value held inline the address of its words, which is the pointer the reference holds)
         if i < size(ptrs) && get(ptrs, i) {
             if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) {
-                g1 = operandValue(g1, pool, cx, f, given.ty, argument);
+                argVal = operandValue(g, pool, cx, f, given.ty, argument);
+            } else if argument is Operand::Copy {
+                argVal = localAddress(g, (argument as Operand::Copy).local);
+            } else if argument is Operand::Move {
+                argVal = localAddress(g, (argument as Operand::Move).local);
             } else {
-                if argument is Operand::Copy { g1 = localAddress(g1, (argument as Operand::Copy).local); };
-                if argument is Operand::Move { g1 = localAddress(g1, (argument as Operand::Move).local); };
-                if !(argument is Operand::Copy) && !(argument is Operand::Move) {
-                    g1 = operandValue(g1, pool, cx, f, wanted, argument);
-                    if isAggregate(wanted) {
-                        address = clone(g1.last);
-                        g1 = giving(g1, address);
-                    } else {
-                        value = clone(g1.last);
-                        g1 = entryTemp(g1, 1);
-                        room = clone(g1.last);
-                        g1 = typeText(g1, wanted);
-                        text = clone(g1.last);
-                        g1 = emit(g1, "store ".thenString(&text).concatStr(" ").then(&value).concatStr(", ptr ").then(&room));
-                        g1 = giving(g1, room);
-                    };
+                v = operandValue(g, pool, cx, f, wanted, argument);
+                if isAggregate(wanted) {
+                    argVal = v;
+                } else {
+                    room = entryTemp(g, 1);
+                    text = typeText(g, wanted);
+                    ds = emit(g, "store ".thenString(&text).concatStr(" ").then(&v).concatStr(", ptr ").then(&room));
+                    argVal = room;
                 };
             };
         } else if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) && refTargetOf(given.ty) = wanted {
-            g1 = operandValue(g1, pool, cx, f, given.ty, argument);
+            address = operandValue(g, pool, cx, f, given.ty, argument);
             if !isAggregate(wanted) {
-                address = clone(g1.last);
-                g1 = loadAt(g1, wanted, address);
+                argVal = loadAt(g, wanted, &address);
             } else if isRegAggregate(cx, wanted) {
-                address = clone(g1.last);
-                g1 = ins(g1, "rv", "load ".thenString(regAggregateText(cx, wanted)).concatStr(", ptr ").then(&address));
+                argVal = ins(g, "rv", "load ".thenString(regAggregateText(cx, wanted)).concatStr(", ptr ").then(&address));
+            } else {
+                argVal = address;
             };
         } else {
-            g1 = operandValue(g1, pool, cx, f, wanted, argument);
+            v = operandValue(g, pool, cx, f, wanted, argument);
             if isRegAggregate(cx, wanted) {
-                address = clone(g1.last);
-                g1 = ins(g1, "rv", "load ".thenString(regAggregateText(cx, wanted)).concatStr(", ptr ").then(&address));
+                argVal = ins(g, "rv", "load ".thenString(regAggregateText(cx, wanted)).concatStr(", ptr ").then(&v));
+            } else {
+                argVal = v;
             };
         };
-        values.push(clone(g1.last));
+        values.push(argVal);
         i = i + 1;
     };
     arguments = noStrings();
@@ -138,21 +135,19 @@ fn callWithFree(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Functio
         } else if isRegAggregate(cx, get(argTypes, j)) {
             arguments.push(regAggregateText(cx, get(argTypes, j)).concatStr(" ").then(get(values, j)));
         } else {
-            g1 = typeText(g1, get(argTypes, j));
-            arguments.push(g1.last.thenStr(" ").then(get(values, j)));
+            at = typeText(g, get(argTypes, j));
+            arguments.push(at.thenStr(" ").then(get(values, j)));
         };
         j = j + 1;
     };
-    g2 = typeText(g1, returnType);
-    result = clone(g2.last);
+    result = typeText(g, returnType);
     if isRegAggregate(cx, returnType) {
         rt = regAggregateText(cx, returnType);
-        g3 = ins(g2, "c", "call ".thenString(&rt).concatStr(" ").then(target).concatStr("(").then(joinWith(", ", arguments)).concatStr(")"));
-        rv = clone(g3.last);
-        g4 = emit(g3, "store ".thenString(&rt).concatStr(" ").then(&rv).concatStr(", ptr ").then(slot(dest)));
-        if size(freeEnv.bytes) > 0 { g4 = emit(g4, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
-        if entry && dest = 0 { g4 = emit(g4, String::fromStr("store i1 true, ptr %returned")); };
-        return emit(g4, "br label %".thenString(blockLabel(next)));
+        rv = ins(g, "c", "call ".thenString(&rt).concatStr(" ").then(target).concatStr("(").then(joinWith(", ", arguments)).concatStr(")"));
+        d0 = emit(g, "store ".thenString(&rt).concatStr(" ").then(&rv).concatStr(", ptr ").then(slot(dest)));
+        if size(freeEnv.bytes) > 0 { df = emit(g, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
+        if entry && dest = 0 { dr = emit(g, String::fromStr("store i1 true, ptr %returned")); };
+        return emit(g, "br label %".thenString(blockLabel(next)));
     };
     if isAggregate(returnType) {
         // Only route sret through a scratch temp when an argument could alias `dest`:
@@ -162,41 +157,37 @@ fn callWithFree(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Functio
         if !aliasesDest {
             for a in args {
                 if operandMentionsLocal(a, dest) { aliasesDest = true; };
-                if a is Operand::Copy && isPeekPtr(&g2, (a as Operand::Copy).local) { aliasesDest = true; };
-                if a is Operand::Move && isPeekPtr(&g2, (a as Operand::Move).local) { aliasesDest = true; };
+                if a is Operand::Copy && isPeekPtr(g, (a as Operand::Copy).local) { aliasesDest = true; };
+                if a is Operand::Move && isPeekPtr(g, (a as Operand::Move).local) { aliasesDest = true; };
             };
         };
-        g3 = g2;
         if aliasesDest {
-            g3 = entryTemp(g3, slotsIn(cx, returnType));
-            room = clone(g3.last);
+            room = entryTemp(g, slotsIn(cx, returnType));
             all = noStrings();
             all.push("ptr ".thenString(&room));
             for a in arguments { all.push(clone(a)); };
-            g3 = emit(g3, "call void ".thenString(target).concatStr("(").then(joinWith(", ", all)).concatStr(")"));
-            g3 = copyWords(g3, slot(dest), room, bytesIn(cx, returnType));
+            d0 = emit(g, "call void ".thenString(target).concatStr("(").then(joinWith(", ", all)).concatStr(")"));
+            d1 = copyWords(g, slot(dest), &room, bytesIn(cx, returnType));
         } else {
             all = noStrings();
             all.push("ptr ".thenString(slot(dest)));
             for a in arguments { all.push(clone(a)); };
-            g3 = emit(g3, "call void ".thenString(target).concatStr("(").then(joinWith(", ", all)).concatStr(")"));
+            d0 = emit(g, "call void ".thenString(target).concatStr("(").then(joinWith(", ", all)).concatStr(")"));
         };
-        if size(freeEnv.bytes) > 0 { g3 = emit(g3, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
-        if entry && dest = 0 { g3 = emit(g3, String::fromStr("store i1 true, ptr %returned")); };
-        return emit(g3, "br label %".thenString(blockLabel(next)));
+        if size(freeEnv.bytes) > 0 { df = emit(g, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
+        if entry && dest = 0 { dr = emit(g, String::fromStr("store i1 true, ptr %returned")); };
+        return emit(g, "br label %".thenString(blockLabel(next)));
     };
-    g3 = ins(g2, "c", "call ".thenString(&result).concatStr(" ").then(target).concatStr("(").then(joinWith(", ", arguments)).concatStr(")"));
-    value = clone(g3.last);
-    g4 = storeResult(g3, cx, entry, f, dest, value);
-    if size(freeEnv.bytes) > 0 { g4 = emit(g4, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
-    return emit(g4, "br label %".thenString(blockLabel(next)));
+    value = ins(g, "c", "call ".thenString(&result).concatStr(" ").then(target).concatStr("(").then(joinWith(", ", arguments)).concatStr(")"));
+    ds = storeResult(g, cx, entry, f, dest, &value);
+    if size(freeEnv.bytes) > 0 { df = emit(g, "call void @tersus_box_free(ptr ".thenString(freeEnv).concatStr(")")); };
+    return emit(g, "br label %".thenString(blockLabel(next)));
 };
-fn emitTerminator(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -> Gen ~ {
+fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -> Int ~ {
     if t is Terminator::Goto { return emit(g, "br label %".thenString(blockLabel((t as Terminator::Goto).block))); };
     if t is Terminator::Switch {
-        g1 = operandValue(g, pool, cx, f, Type::TBool, (t as Terminator::Switch).cond);
-        v = clone(g1.last);
-        return emit(g1, "br i1 ".thenString(&v).concatStr(", label %").then(blockLabel((t as Terminator::Switch).yes)).concatStr(", label %").then(blockLabel((t as Terminator::Switch).no)));
+        v = operandValue(g, pool, cx, f, Type::TBool, (t as Terminator::Switch).cond);
+        return emit(g, "br i1 ".thenString(&v).concatStr(", label %").then(blockLabel((t as Terminator::Switch).yes)).concatStr(", label %").then(blockLabel((t as Terminator::Switch).no)));
     };
     if t is Terminator::Unreachable { return emit(g, String::fromStr("unreachable")); };
     if t is Terminator::Call {
@@ -242,22 +233,17 @@ fn emitTerminator(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Funct
                 if lent { abi.push(refTargetOf(a)); }
                 else { abi.push(clone(a)); };
             };
-            g1 = operandValue(g, pool, cx, f, ty, callee);
-            env = clone(g1.last);
+            env = operandValue(g, pool, cx, f, ty, callee);
             if !isOnce {
-                g1 = loadAt(g1, owner, env);
-                env = clone(g1.last);
+                env = loadAt(g, owner, &env);
             };
-            g1 = ins(g1, "invoke", "load ptr, ptr ".thenString(&env));
-            thunk = clone(g1.last);
-            g1 = ins(g1, "capture", "getelementptr ptr, ptr ".thenString(&env).concatStr(", i64 3"));
-            capture = clone(g1.last);
+            thunk = ins(g, "invoke", "load ptr, ptr ".thenString(&env));
+            capture = ins(g, "capture", "getelementptr ptr, ptr ".thenString(&env).concatStr(", i64 3"));
             freeEnv = if isOnce { env } else { String::new() };
-            return callWithFree(g1, pool, cx, entry, f, thunk, abi, ptrs, ret, args, dest, next, capture, freeEnv);
+            return callWithFree(g, pool, cx, entry, f, &thunk, abi, ptrs, ret, args, dest, next, &capture, &freeEnv);
         };
         if ty is Type::TFn {
-            g1 = operandValue(g, pool, cx, f, ty, callee);
-            address = clone(g1.last);
+            address = operandValue(g, pool, cx, f, ty, callee);
             shape = ty as Type::TFn;
             params = noTypes();
             ptrs = noBools();
@@ -267,7 +253,7 @@ fn emitTerminator(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Funct
                 if lent { params.push(refTargetOf(a)); }
                 else { params.push(clone(a)); };
             };
-            return call(g1, pool, cx, entry, f, address, params, ptrs, Box::unbox(shape.ret), args, dest, next, String::new());
+            return call(g, pool, cx, entry, f, &address, params, ptrs, Box::unbox(shape.ret), args, dest, next, String::new());
         };
         return failG(g, String::fromStr("Call of something that is not a function"));
     };
@@ -277,39 +263,32 @@ fn emitTerminator(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Funct
     if isAggregate(ty) {
         if !entry && isRegAggregate(cx, ty) {
             rt = regAggregateText(cx, ty);
-            g1 = ins(g, "v", "load ".thenString(&rt).concatStr(", ptr ").then(slot(0)));
-            v = clone(g1.last);
-            return emit(g1, "ret ".thenString(&rt).concatStr(" ").then(&v));
+            v = ins(g, "v", "load ".thenString(&rt).concatStr(", ptr ").then(slot(0)));
+            return emit(g, "ret ".thenString(&rt).concatStr(" ").then(&v));
         };
         if returnSlotDirect(entry, f) { return emit(g, String::fromStr("ret void")); };
-        g1 = copyWords(g, String::fromStr("%ret"), slot(0), bytesIn(cx, ty));
+        dc = copyWords(g, String::fromStr("%ret"), slot(0), bytesIn(cx, ty));
         if entry {
-            g2 = ins(g1, "f", String::fromStr("load i1, ptr %returned"));
-            returned = clone(g2.last);
-            return emit(g2, "ret i1 ".thenString(&returned));
+            returned = ins(g, "f", String::fromStr("load i1, ptr %returned"));
+            return emit(g, "ret i1 ".thenString(&returned));
         };
-        return emit(g1, String::fromStr("ret void"));
+        return emit(g, String::fromStr("ret void"));
     };
-    g1 = typeText(g, ty);
-    tt = clone(g1.last);
-    g2 = ins(g1, "v", "load ".thenString(&tt).concatStr(", ptr ").then(slot(0)));
-    v = clone(g2.last);
+    tt = typeText(g, ty);
+    v = ins(g, "v", "load ".thenString(&tt).concatStr(", ptr ").then(slot(0)));
     if entry {
-        g3 = ins(g2, "f", String::fromStr("load i1, ptr %returned"));
-        returned = clone(g3.last);
+        returned = ins(g, "f", String::fromStr("load i1, ptr %returned"));
         result = resultStruct(tt.asStr());
-        g4 = ins(g3, "w", "insertvalue ".thenString(&result).concatStr(" undef, ").then(&tt).concatStr(" ").then(&v).concatStr(", 0"));
-        withValue = clone(g4.last);
-        g5 = ins(g4, "w", "insertvalue ".thenString(&result).concatStr(" ").then(&withValue).concatStr(", i1 ").then(&returned).concatStr(", 1"));
-        both = clone(g5.last);
-        return emit(g5, "ret ".thenString(&result).concatStr(" ").then(&both));
+        withValue = ins(g, "w", "insertvalue ".thenString(&result).concatStr(" undef, ").then(&tt).concatStr(" ").then(&v).concatStr(", 0"));
+        both = ins(g, "w", "insertvalue ".thenString(&result).concatStr(" ").then(&withValue).concatStr(", i1 ").then(&returned).concatStr(", 1"));
+        return emit(g, "ret ".thenString(&result).concatStr(" ").then(&both));
     };
-    return emit(g2, "ret ".thenString(&tt).concatStr(" ").then(&v));
+    return emit(g, "ret ".thenString(&tt).concatStr(" ").then(&v));
 };
-fn emitBlock(g: Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock) -> Gen ~ {
-    g1 = label(g, blockLabel(b.id));
-    for st in &b.stmts { g1 = emitStatement(g1, pool, cx, entry, f, st); };
-    return emitTerminator(g1, pool, cx, entry, f, &b.term);
+fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock) -> Int ~ {
+    dl = label(g, blockLabel(b.id));
+    for st in &b.stmts { ds = emitStatement(g, pool, cx, entry, f, st); };
+    return emitTerminator(g, pool, cx, entry, f, &b.term);
 };
 fn blockPredCounts(f: &Function, bspan: Int) -> List<Int> [{ affirm bspan >= 1; }] [{ }] ~ {
     preds = makeInts(bspan, 0);
@@ -562,14 +541,12 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ 
                             } else { steps = 128; };
                         };
                         if size(armTags) >= 3 {
-                            g = label(g, blockLabel(b.id));
+                            dl = label(&mut g, blockLabel(b.id));
                             for i in 0..(size(b.stmts) - 1) {
-                                g = emitStatement(g, pool, cx, entry, f, get(&b.stmts, i));
+                                ds = emitStatement(&mut g, pool, cx, entry, f, get(&b.stmts, i));
                             };
-                            g = dataBase(g, pool, cx, f, constructedType(cx, vname0), Operand::Copy { local: el });
-                            base = clone(g.last);
-                            g = ins(g, "t", "load i32, ptr ".thenString(&base));
-                            tagVal = clone(g.last);
+                            base = dataBase(&mut g, pool, cx, f, constructedType(cx, vname0), Operand::Copy { local: el });
+                            tagVal = ins(&mut g, "t", "load i32, ptr ".thenString(&base));
                             cases = String::new();
                             for ai in 0..size(armTags) {
                                 if ai < size(armTargets) {
@@ -579,13 +556,13 @@ fn emitBody(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool) -> Gen ~ 
                                     cases.pushStr(blockLabel(get(&armTargets, ai)));
                                 };
                             };
-                            g = emit(g, "switch i32 ".thenString(&tagVal).concatStr(", label %").then(blockLabel(cur)).concatStr(" [").then(&cases).concatStr(" ]"));
+                            de = emit(&mut g, "switch i32 ".thenString(&tagVal).concatStr(", label %").then(blockLabel(cur)).concatStr(" [").then(&cases).concatStr(" ]"));
                             emittedSwitch = true;
                         };
                     };
                 };
             };
-            if !emittedSwitch { g = emitBlock(g, pool, cx, entry, f, b); };
+            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b); };
         };
     };
     return g;

@@ -8,7 +8,7 @@ import data::codec::codec { ClosureMode, Token, closureModeTag, parseInt };
 import data::defs::defs { parseRegionAllocCall };
 import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
-import mir::full::records { EnvEntry, beforeText, entryAt };
+import mir::full::records { splitNodeRef, EnvEntry, beforeText, entryAt };
 import mir::full::tokens {
     appendTokens, argEnd, integerAt, intToken, isRefAt, isSharedRefAt, isUnaryTypeTag, name, normalizeType, numberAt, operandEnd,
     quotedAt, refInnerAt, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs
@@ -46,7 +46,7 @@ import mir::encode::wire {
     applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, checkStep, emptyFnInfo, emptySplitEnv, encStep,
     fnTableContains, fnTableIndex, fresh, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, isStubInTable,
     literalInt, localRef, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
-    splitAddPayload, splitNameValue, splitNodeAt, splitTermItems, splitTermView, termRef, validatorSymbol
+    splitAddPayload, splitNameValue, splitTermItems, splitTermView, termRef, validatorSymbol
 };
 
 // ---- Lambda instantiation (SelfHostedMir.hs:618-670, 775-791) ----
@@ -70,16 +70,17 @@ fn addLambdaFreeArg(penv: &ProgramEnv, env: &SplitEnv, varName: &String, acc: La
 };
 fn lambdaOf(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, id: Int, state: BuildState) -> ProofResult ~ {
     key = lambdaName(&penv.baseArena, &extra, index, id);
-    lamFn = internSymbol(ValidatorSymbol::Lambda { key: key }, state);
+    st = state;
+    lamFnId = internSymbol(ValidatorSymbol::Lambda { key: key.asStr() }, &mut st);
     freeNames = lambdaFree(penv, &extra, env, id);
-    argAcc = LambdaFreeAcc { ok: true, refs: [], state: lamFn.state };
+    argAcc = LambdaFreeAcc { ok: true, refs: [], state: st };
     for varName in &freeNames {
         argAcc = addLambdaFreeArg(penv, env, varName, argAcc);
     };
     if !argAcc.ok { return ProofResult { ok: false, extra: extra, steps: [], value: termRef(0), state: argAcc.state }; };
     alloc = freshLocal(argAcc.state);
     local = alloc.id;
-    apply = applySymStep(local, lamFn.id, argAcc.refs);
+    apply = applySymStep(local, lamFnId, argAcc.refs);
     return ProofResult { ok: true, extra: extra, steps: [apply], value: localRef(local), state: alloc.state };
 };
 fn instantiateLambda(penv: &ProgramEnv, extra: List<AstNode>, info: &LambdaInfo, kToks: &List<Token>, state: BuildState) -> ArenaStepsResult ~ {
@@ -130,16 +131,19 @@ fn tailAfterColon(s: &String) -> String ~ {
 fn proofIndexOf(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int, out: List<List<Token>>) -> List<List<Token>> ~ {
     t = splitTermView(&penv.baseArena, extra, id);
     if t is PackTerm::Constant {
-        vNode = splitNodeAt(&penv.baseArena, extra, (t as PackTerm::Constant).v);
-        if vNode is AstNode::Value {
-            v = (vNode as AstNode::Value).value;
-            if v is AstValue::VInt {
-                text = splitNameValue(&penv.baseArena, extra, (v as AstValue::VInt).n);
-                out.push([word(String::fromStr("const")), word(String::fromStr("int")), word(text)]); return out;
-            };
-            if v is AstValue::VTypedInt {
-                text = splitNameValue(&penv.baseArena, extra, (v as AstValue::VTypedInt).n);
-                out.push([word(String::fromStr("const")), word(String::fromStr("int")), word(text)]); return out;
+        snId1 = (t as PackTerm::Constant).v;
+        if snId1 >= 0 && snId1 < size(&penv.baseArena) + size(extra) {
+            vNode = splitNodeRef(&penv.baseArena, extra, snId1);
+            if (*vNode) is AstNode::Value {
+                v = &(((*vNode) as AstNode::Value).value);
+                if (*v) is AstValue::VInt {
+                    text = splitNameValue(&penv.baseArena, extra, ((*v) as AstValue::VInt).n);
+                    out.push([word(String::fromStr("const")), word(String::fromStr("int")), word(text)]); return out;
+                };
+                if (*v) is AstValue::VTypedInt {
+                    text = splitNameValue(&penv.baseArena, extra, ((*v) as AstValue::VTypedInt).n);
+                    out.push([word(String::fromStr("const")), word(String::fromStr("int")), word(text)]); return out;
+                };
             };
         };
         return out;
@@ -1663,13 +1667,14 @@ fn directCall(
 
     // 8. Named function symbol, world-reader tag, and result step (Assign vs ApplyFresh).
     exactEqRes = maybeExactEqSteps(caller, dest, &snapRefs, expState);
-    sym = ValidatorSymbol::Call { name: validatorSymbol(&penv.checkToImpl, &callee.name) };
-    named = internSymbol(sym, exactEqRes.state);
-    tagged = maybeTagReaderCall(penv, &callee.name, snapRefs, named.state);
+    stCall = exactEqRes.state;
+    vSym = validatorSymbol(&penv.checkToImpl, &callee.name);
+    namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut stCall);
+    tagged = maybeTagReaderCall(penv, &callee.name, snapRefs, stCall);
     if !tagged.ok { return badCallProof(expExtra, tagged.state); };
     argRefs = tagged.argRefs;
     afterCall = tagged.state;
-    resultStep = applySymStep(dest, named.id, argRefs);
+    resultStep = applySymStep(dest, namedId, argRefs);
     if size(&callee.specFrom) = 1 {
         fromName = get(&callee.specFrom, 0);
         fromLoc = lookupNamedParamLocal(&pNameLocals, fromName);
@@ -1933,21 +1938,22 @@ fn modelCallProof(
         if !gRes.ok { return badCallProof(extra, gRes.state); };
         sRes = setSteps(updLocal, r0.refVal, r1.refVal, r2.refVal, gRes.state);
         if !sRes.ok { return badCallProof(extra, sRes.state); };
-        ctor = internSymbol(ValidatorSymbol::TupleCtor { arity: 2 }, sRes.state);
-        f0 = internSymbol(ValidatorSymbol::Field { name: String::fromStr("0") }, ctor.state);
-        f1 = internSymbol(ValidatorSymbol::Field { name: String::fromStr("1") }, f0.state);
-        p0 = freshLocal(f1.state);
+        stRep = sRes.state;
+        ctorId = internSymbol(ValidatorSymbol::TupleCtor { arity: 2 }, &mut stRep);
+        f0Id = internSymbol(ValidatorSymbol::Field { name: "0" }, &mut stRep);
+        f1Id = internSymbol(ValidatorSymbol::Field { name: "1" }, &mut stRep);
+        p0 = freshLocal(stRep);
         p1 = freshLocal(p0.state);
         steps = appendSteps(gRes.steps, &sRes.steps);
-        steps.push(applySymStep(dest, ctor.id, [localRef(updLocal), localRef(oldLocal)]));
-        steps.push(applySymStep(p0.id, f0.id, [localRef(dest)]));
+        steps.push(applySymStep(dest, ctorId, [localRef(updLocal), localRef(oldLocal)]));
+        steps.push(applySymStep(p0.id, f0Id, [localRef(dest)]));
         steps.push(assumeStep(0, localRef(p0.id), localRef(updLocal)));
-        steps.push(applySymStep(p1.id, f1.id, [localRef(dest)]));
+        steps.push(applySymStep(p1.id, f1Id, [localRef(dest)]));
         steps.push(assumeStep(0, localRef(p1.id), localRef(oldLocal)));
         st = p1.state;
         cf = prependCtorFields([
-            CtorFieldId { ctor: ctor.id, field: f0.id, index: 0 },
-            CtorFieldId { ctor: ctor.id, field: f1.id, index: 1 }
+            CtorFieldId { ctor: ctorId, field: f0Id, index: 0 },
+            CtorFieldId { ctor: ctorId, field: f1Id, index: 1 }
         ], &st.ctorFields);
         dCf = mem::replace(&mut st.ctorFields, cf);
         return CallProofResult {

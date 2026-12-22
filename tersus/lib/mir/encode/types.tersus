@@ -35,7 +35,8 @@ struct TypeTable {
     pub declHoldsMutRef: HashMap<String, Bool>,
     pub declHoldsRef: HashMap<String, Bool>,
     pub declHoldsRefStored: HashMap<String, Bool>,
-    pub declContainsRefs: HashMap<String, Bool>
+    pub declContainsRefs: HashMap<String, Bool>,
+    pub emptyFields: List<FieldSpec>
 };
 fn emptyTypeTable() -> TypeTable ~ {
     return TypeTable {
@@ -46,7 +47,8 @@ fn emptyTypeTable() -> TypeTable ~ {
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
         declHoldsRefStored: HashMap::new(),
-        declContainsRefs: HashMap::new()
+        declContainsRefs: HashMap::new(),
+        emptyFields: []
     };
 };
 
@@ -61,6 +63,15 @@ struct SharedEnvData {
     pub hasCopy: Bool,
     pub hasNonConst: Bool
 };
+fn pushSuffixFnEntry(suffixFns: &mut HashMap<String, List<SuffixFnEntry>>, suf: String, entry: SuffixFnEntry) -> Int ~ {
+    sIdx = suffixFns.lookupIndex(&suf);
+    if sIdx >= 0 {
+        (*suffixFns.valueMutAt(sIdx)).push(entry);
+    } else {
+        suffixFns.insert(suf, [entry]);
+    };
+    return 0;
+};
 fn buildOneSharedEnv(table: &List<Token>) -> SharedEnvData ~ {
     entries = envEntries(table, 0);
     let map: HashMap<String, List<Token>> = HashMap::withCapacity(size(&entries));
@@ -74,8 +85,7 @@ fn buildOneSharedEnv(table: &List<Token>) -> SharedEnvData ~ {
             if isFnConstTokens(&e.value) {
                 fnMap.insert(clone(e.name), clone(e.value));
                 suf = sourceSuffix(&e.name);
-                prev = suffixFns.lookup(&suf, []);
-                p4t0 = prev; p4t0.push(SuffixFnEntry { name: clone(e.name), target: textAt(&e.value, 2) }); suffixFns.insert(suf, p4t0);
+                dSuf = pushSuffixFnEntry(&mut suffixFns, suf, SuffixFnEntry { name: clone(e.name), target: textAt(&e.value, 2) });
             };
             if wordIs(&e.value, 0, "copy") || wordIs(&e.value, 0, "move") {
                 hasCopy = true;
@@ -260,7 +270,8 @@ fn buildTypeTableFiltered(program: &FullProgram, storage: &StorageInfo, includeM
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
         declHoldsRefStored: HashMap::new(),
-        declContainsRefs: HashMap::new()
+        declContainsRefs: HashMap::new(),
+        emptyFields: []
     };
     return populateTypeCaches(storage, baseTable);
 };
@@ -336,57 +347,69 @@ fn isFnValueType(ty: &List<Token>) -> Bool ~ {
     return false;
 };
 
-struct FieldsResult { pub found: Bool, pub owner: String, pub fields: List<FieldSpec> };
-impl Clone for FieldsResult { };
-
-struct VariantFieldMatch { pub matches: Int, pub fields: List<FieldSpec> };
-fn matchVariantFieldsInDecl(key: &String, vname: &String, d: &TypeDeclInfo, acc: VariantFieldMatch) -> VariantFieldMatch ~ {
-    if d.isStruct { return acc; };
-    matches = acc.matches;
-    foundFields = acc.fields;
-    vn = size(&vname.bytes);
-    kn = size(&key.bytes);
-    kv = key.asStr();
-    for v in &d.enumVariants {
-        vv = v.name.asStr();
-        if *vname = v.name || (vn = kn + 2 + vv.bytes.len && vname.startsWith(kv) && vname.sub(kn, kn + 2).same("::") && vname.endsWith(vv)) {
-            matches = matches + 1;
-            foundFields = clone(v.fields);
-        };
-    };
-    return VariantFieldMatch { matches: matches, fields: foundFields };
+struct FieldsRef<'a> {
+    pub found: Bool,
+    pub owner: String,
+    pub fields: &'a List<FieldSpec>,
 };
-fn fieldsOf(table: &TypeTable, ty: &List<Token>) -> FieldsResult ~ {
+fn fieldsOfRef(table: &TypeTable, ty: &List<Token>) -> FieldsRef from table ~ {
     if wordIs(ty, 0, "named") {
         inst = instanceNameAt(ty, 0);
         base = textAt(ty, 1);
         p5i78 = table.decls.lookupIndex(&inst);
         if p5i78 >= 0 {
             d = table.decls.valueRefAt(p5i78);
-            if (*d).isStruct { return FieldsResult { found: true, owner: inst, fields: clone((*d).structFields) }; };
-        } else if table.decls.contains(&base) {
-            d = table.decls.lookupRef(&base);
-            if (*d).isStruct { return FieldsResult { found: true, owner: inst, fields: clone((*d).structFields) }; };
+            if (*d).isStruct { return FieldsRef { found: true, owner: inst, fields: &(*d).structFields }; };
+        } else {
+            bIdx = table.decls.lookupIndex(&base);
+            if bIdx >= 0 {
+                d = table.decls.valueRefAt(bIdx);
+                if (*d).isStruct { return FieldsRef { found: true, owner: inst, fields: &(*d).structFields }; };
+            };
         };
-        return FieldsResult { found: false, owner: String::new(), fields: [] };
+        return FieldsRef { found: false, owner: String::new(), fields: &table.emptyFields };
     };
     if wordIs(ty, 0, "variant") {
         vname = textAt(ty, 1);
         p5i79 = table.decls.lookupIndex(&vname);
         if p5i79 >= 0 {
             d = table.decls.valueRefAt(p5i79);
-            if (*d).isStruct { return FieldsResult { found: true, owner: vname, fields: clone((*d).structFields) }; };
+            if (*d).isStruct { return FieldsRef { found: true, owner: vname, fields: &(*d).structFields }; };
         };
-        acc = VariantFieldMatch { matches: 0, fields: [] };
+        matches = 0;
+        hitDeclIdx = 0 - 1;
+        hitVarIdx = 0 - 1;
+        vn = size(&vname.bytes);
         for key in &table.order {
             p5i80 = table.decls.lookupIndex(key);
             if p5i80 >= 0 {
-                acc = matchVariantFieldsInDecl(key, &vname, table.decls.valueRefAt(p5i80), acc);
+                d = table.decls.valueRefAt(p5i80);
+                if !(*d).isStruct {
+                    kn = size(&key.bytes);
+                    kv = key.asStr();
+                    for vi in 0..size(&(*d).enumVariants) {
+                        if vi < size(&(*d).enumVariants) {
+                            v = &get((*d).enumVariants, vi);
+                            vv = (*v).name.asStr();
+                            if vname = (*v).name || (vn = kn + 2 + vv.bytes.len && vname.startsWith(kv) && vname.sub(kn, kn + 2).same("::") && vname.endsWith(vv)) {
+                                matches = matches + 1;
+                                hitDeclIdx = p5i80;
+                                hitVarIdx = vi;
+                            };
+                        };
+                    };
+                };
             };
         };
-        if acc.matches = 1 { return FieldsResult { found: true, owner: vname, fields: acc.fields }; };
+        if matches = 1 && hitDeclIdx >= 0 && hitDeclIdx < table.decls.size() && hitVarIdx >= 0 {
+            d = table.decls.valueRefAt(hitDeclIdx);
+            if hitVarIdx < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, hitVarIdx);
+                return FieldsRef { found: true, owner: vname, fields: &(*vr).fields };
+            };
+        };
     };
-    return FieldsResult { found: false, owner: String::new(), fields: [] };
+    return FieldsRef { found: false, owner: String::new(), fields: &table.emptyFields };
 };
 fn fieldTypeLookup(fields: &List<FieldSpec>, name: &String) -> Option<List<Token>> ~ {
     for f in fields {
@@ -531,15 +554,6 @@ fn fieldPathsNamedDecl(
     };
     return FieldPathsResult { ok: true, paths: [] };
 };
-fn matchVariantFieldsBare(vname: &String, d: &TypeDeclInfo, acc: VariantFieldMatch) -> VariantFieldMatch ~ {
-    if d.isStruct { return acc; };
-    matches = acc.matches;
-    vfields = acc.fields;
-    for v in &d.enumVariants {
-        if v.name = vname { matches = matches + 1; vfields = clone(v.fields); };
-    };
-    return VariantFieldMatch { matches: matches, fields: vfields };
-};
 fn tupleElemTypes(ty: &List<Token>) -> List<List<Token>> ~ {
     out = [];
     if !wordIs(ty, 0, "tuple") { return out; };
@@ -597,17 +611,33 @@ fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable,
     };
     if tag.same("variant") {
         vname = textAt(ty, 1);
-        acc = VariantFieldMatch { matches: 0, fields: [] };
+        matches = 0;
+        hitDeclIdx = 0 - 1;
+        hitVarIdx = 0 - 1;
         for key in &table.order {
             p5i82 = table.decls.lookupIndex(key);
             if p5i82 >= 0 {
-                acc = matchVariantFieldsBare(&vname, table.decls.valueRefAt(p5i82), acc);
+                d = table.decls.valueRefAt(p5i82);
+                if !(*d).isStruct {
+                    for vi in 0..size(&(*d).enumVariants) {
+                        if get((*d).enumVariants, vi).name = vname {
+                            matches = matches + 1;
+                            hitDeclIdx = p5i82;
+                            hitVarIdx = vi;
+                        };
+                    };
+                };
             };
         };
-        if acc.matches != 1 { return FieldPathsResult { ok: false, paths: [] }; };
-        for f in &acc.fields {
-            sub = fieldPathsSealed(storage, throughRefs, table, target, clone(seen), &f.ty);
-            if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
+        if matches != 1 || hitDeclIdx < 0 || hitDeclIdx >= table.decls.size() || hitVarIdx < 0 { return FieldPathsResult { ok: false, paths: [] }; };
+        d = table.decls.valueRefAt(hitDeclIdx);
+        if hitVarIdx >= size(&(*d).enumVariants) { return FieldPathsResult { ok: false, paths: [] }; };
+        vr = &get((*d).enumVariants, hitVarIdx);
+        for fi in 0..size(&(*vr).fields) {
+            if fi < size(&(*vr).fields) {
+                sub = fieldPathsSealed(storage, throughRefs, table, target, clone(seen), &get((*vr).fields, fi).ty);
+                if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
+            };
         };
         return FieldPathsResult { ok: true, paths: [] };
     };
@@ -874,13 +904,13 @@ fn typeContainsRefsWork(
                         };
                     };
                 } else if tag.same("variant") {
-                    fr = fieldsOf(table, &t);
+                    fr = fieldsOfRef(table, &t);
                     if !fr.found { return true; };
-                    frOwner = fr.owner;
-                    frFields = fr.fields;
-                    if !HashSet::contains(&seen, &frOwner) {
-                        seen.insert(frOwner);
-                        for f in &frFields { work.push(clone(f.ty)); };
+                    if !HashSet::contains(&seen, &fr.owner) {
+                        for fi in 0..size(*fr.fields) {
+                            if fi < size(*fr.fields) { work.push(clone(get(*fr.fields, fi).ty)); };
+                        };
+                        seen.insert(fr.owner);
                     };
                 } else if scalarType(&t) || tag.same("fn") || tag.same("fnc") || tag.same("addr") {
                     // reference-free leaf
@@ -933,7 +963,8 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         declHoldsMutRef: mutRefCache,
         declHoldsRef: refCache,
         declHoldsRefStored: refStoredCache,
-        declContainsRefs: HashMap::new()
+        declContainsRefs: HashMap::new(),
+        emptyFields: baseTable.emptyFields
     };
     let containsCache: HashMap<String, Bool> = HashMap::new();
     for key in &midTable.order {
@@ -955,6 +986,7 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         declHoldsMutRef: midTable.declHoldsMutRef,
         declHoldsRef: midTable.declHoldsRef,
         declHoldsRefStored: midTable.declHoldsRefStored,
-        declContainsRefs: containsCache
+        declContainsRefs: containsCache,
+        emptyFields: midTable.emptyFields
     };
 };

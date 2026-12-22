@@ -25,20 +25,21 @@ fn asciiLower(s: &String) -> String [{ }] [{ }] {
     };
     return String { bytes: out };
 };
-fn pointerOperationSymbol(op: MirIntrinsic) -> Option<ValidatorSymbol> ~ {
+struct PointerOpSym { pub isGhost: Bool, pub name: String };
+fn pointerOperationSymbol(op: MirIntrinsic) -> Option<PointerOpSym> ~ {
     t = mirIntrinsicTag(op);
     if t = 143 {
-        return Option::Some { value: ValidatorSymbol::Op { name: String::fromStr("blockfull") } };
+        return Option::Some { value: PointerOpSym { isGhost: false, name: String::fromStr("blockfull") } };
     };
     if t = 95 || t = 96 || t = 141 || t = 142 || t = 144 || op is MirIntrinsic::BlockOrigin {
         w = mirIntrinsicWord(op).toString();
-        return Option::Some { value: ValidatorSymbol::Op { name: asciiLower(&w) } };
+        return Option::Some { value: PointerOpSym { isGhost: false, name: asciiLower(&w) } };
     };
     if (t >= 22 && t <= 39) || (t >= 46 && t <= 54) || (t >= 92 && t <= 94)
         || t = 103 || t = 107 || t = 111 || t = 112 || t = 113 || t = 115
         || (t >= 131 && t <= 140) || (t >= 145 && t <= 149) {
         w = mirIntrinsicWord(op).toString();
-        return Option::Some { value: ValidatorSymbol::GhostOp { name: asciiLower(&w) } };
+        return Option::Some { value: PointerOpSym { isGhost: true, name: asciiLower(&w) } };
     };
     return Option::None;
 };
@@ -76,11 +77,12 @@ fn snapshotOperandRow<'a>(row: &List<Token>, param: Str<'a>, acc: Snapshots) -> 
 
 struct FrameAppResult { pub steps: List<EncStep>, pub refVal: ValueRef, pub state: BuildState };
 fn ghostApp<'a>(name: Str<'a>, argRef: ValueRef, state: BuildState) -> FrameAppResult ~ {
-    called = internSymbol(ValidatorSymbol::Op { name: name.toString() }, state);
-    alloc = freshLocal(called.state);
+    st = state;
+    calledId = internSymbol(ValidatorSymbol::Op { name: name }, &mut st);
+    alloc = freshLocal(st);
     local = alloc.id;
     refVal = localRef(local);
-    apply = applySymStep(local, called.id, [argRef]);
+    apply = applySymStep(local, calledId, [argRef]);
     if name.same("blockfilled") || name.same("blockcontents") {
         sized = arraySizeSteps(refVal, argRef, alloc.state);
         return FrameAppResult { steps: appendSteps([apply], &sized.steps), refVal: refVal, state: sized.state };
@@ -143,16 +145,16 @@ fn frameSteps(opOpt: Option<MirIntrinsic>, dest: Int, snappedLocals: &List<Int>,
 fn pointerStatement(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>, argStart: Int, argc: Int, extra: List<AstNode>, state: BuildState) -> ArenaStepsResult ~ {
     if dest < 0 { return refusedPointerArenaStep(extra, state); };
     miOpt = mirIntrinsicFromWord(op);
-    let symOpt: Option<ValidatorSymbol> = Option::None;
+    let symOpt: Option<PointerOpSym> = Option::None;
     allocTagged = false;
     if miOpt is Option::Some {
         mi = (miOpt as Option::Some).value;
         symOpt = pointerOperationSymbol(mi);
         allocTagged = hasAllocTag(mi);
     } else if op.eqStr("listExtend") {
-        symOpt = Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("listextend") } };
+        symOpt = Option::Some { value: PointerOpSym { isGhost: true, name: String::fromStr("listextend") } };
     } else if op.eqStr("listSliceCopy") {
-        symOpt = Option::Some { value: ValidatorSymbol::GhostOp { name: String::fromStr("listslicecopy") } };
+        symOpt = Option::Some { value: PointerOpSym { isGhost: true, name: String::fromStr("listslicecopy") } };
     };
     if symOpt is Option::None { return refusedPointerArenaStep(extra, state); };
     opView = op.asStr();
@@ -165,15 +167,17 @@ fn pointerStatement(penv: &ProgramEnv, op: &String, dest: Int, row: &List<Token>
     };
     if snapped.at != size(row) { return refusedPointerArenaStep(spec.extra, snapped.state); };
     env = bindSplitLocal(snapped.env, String::fromStr("return"), dest);
-    sym = (symOpt as Option::Some).value;
-    callee = internSymbol(sym, snapped.state);
+    opSym = (symOpt as Option::Some).value;
+    sym = if opSym.isGhost { ValidatorSymbol::GhostOp { name: opSym.name.asStr() } } else { ValidatorSymbol::Op { name: opSym.name.asStr() } };
+    stSnap = snapped.state;
+    calleeId = internSymbol(sym, &mut stSnap);
     if allocTagged {
-        tag = fresh(callee.state);
+        tag = fresh(stSnap);
         key = literalInt(tag.id, tag.state);
         if !key.ok { return refusedPointerArenaStep(spec.extra, key.state); };
-        snapped.refs.push(termRef(key.id)); p4t3 = mem::replace(&mut snapped.refs, []); return finishPointerStatement(penv, miOpt, spec, dest, callee.id, p4t3, &snapped.locals, env, snapped.steps, key.state);
+        snapped.refs.push(termRef(key.id)); p4t3 = mem::replace(&mut snapped.refs, []); return finishPointerStatement(penv, miOpt, spec, dest, calleeId, p4t3, &snapped.locals, env, snapped.steps, key.state);
     };
-    return finishPointerStatement(penv, miOpt, spec, dest, callee.id, snapped.refs, &snapped.locals, env, snapped.steps, callee.state);
+    return finishPointerStatement(penv, miOpt, spec, dest, calleeId, snapped.refs, &snapped.locals, env, snapped.steps, stSnap);
 };
 fn finishPointerStatement(penv: &ProgramEnv, opOpt: Option<MirIntrinsic>, spec: BuiltinSpec, dest: Int, symbol: Int, args: List<ValueRef>, snappedLocals: &List<Int>, env: SplitEnv, steps0: List<EncStep>, state0: BuildState) -> ArenaStepsResult ~ {
     initial = RuleState { ok: true, extra: spec.extra, steps: steps0, state: state0, env: env, nextLocal: 0 };

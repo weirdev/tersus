@@ -9,7 +9,7 @@ import data::ast::ast { AstNode, AstStatement, AstValidation };
 import data::intrinsics::intrinsics { mirIntrinsicFromWord, isWorldReaderIntrinsic };
 import data::meta::meta { LocalKind, FnKind, hasMirModelAttr, mirModelAttr };
 import mir::full::full { FullBlock, FullProgram };
-import mir::full::records { EnvEntry, entryAt };
+import mir::full::records { splitNodeRef, EnvEntry, entryAt };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
 import mir::full::tokens { textAt, textStrAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, operandEnd, rvalueEnd, stepsEnd, word, name, intToken, constantEnd, decimalText };
 import mir::instances::names { instanceNameAt };
@@ -18,14 +18,14 @@ import mir::copies::keys { sameTokens, copyFind };
 import mir::ownership::common { sortedOrder, intAt };
 import mir::encode::wire {
     StorageInfo, FnInfo, FnTable, LocalInfo, LoopInfo, SplitEnv, constKeyAt, fnTableContains, fnTableIndex,
-    isFnConstTokens, lookupSplitOldLocal, parseFnInfo, splitEnvOf, splitListItems, splitNameValue, splitNodeAt, splitStatementAt,
+    isFnConstTokens, lookupSplitOldLocal, parseFnInfo, splitEnvOf, splitListItems, splitNameValue, splitStatementAt,
     splitTermItems, splitTermView, splitValidationAt, splitWithoutAscription
 };
 import mir::encode::types {
     SharedEnvData, TypeTable, TypeDeclInfo, FieldSpec, FieldStep,
     buildSharedEnvData, splitEnvLookup, typeKey,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
-    fieldsOf, fieldTypeLookup, fieldPaths, holdsMutRef, holdsRef, holdsRefStored,
+    fieldsOfRef, fieldTypeLookup, fieldPaths, holdsMutRef, holdsRef, holdsRefStored,
     tupleElemTypes, typeContainsReferences, listHasString
 };
 
@@ -41,7 +41,6 @@ enum RefStepVal {
 impl Clone for RefStepVal { };
 
 fn emptyIntList() -> List<Int> ~ { return []; };
-fn emptyPlaceList() -> List<PlaceVal> ~ { return []; };
 fn sameRefStep(a: &RefStepVal, b: &RefStepVal) -> Bool ~ {
     match a {
         RefStepVal::RefField { owner: oa, field: fa } => {
@@ -608,23 +607,26 @@ fn addSharedValidationUses(sd: &SharedEnvData, own: &List<EnvEntry>, out: Valida
     return out;
 };
 fn validationUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List<SharedEnvData>, env: &SplitEnv, id: Int, uses: ValidationUses) -> ValidationUses ~ {
-    node = splitNodeAt(base, extra, splitValidationAt(base, extra, id));
-    if !(node is AstNode::Validation) { return ValidationUses { ok: false, ..uses }; };
-    v = (node as AstNode::Validation).value;
-    let bound: List<String> = [];
-    match v {
-        AstValidation::ProofAssert { p: p } => { return validationTermUses(base, extra, sharedData, env, &bound, p, uses); },
-        AstValidation::Assume { p: p } => { return validationTermUses(base, extra, sharedData, env, &bound, p, uses); },
-        AstValidation::AssignProofVar { n: n, e: e } => { return validationTermUses(base, extra, sharedData, env, &bound, e, uses); },
-        AstValidation::Rewrite { r: r } => {
-            out = uses;
-            for entry in &env.own { out = useValidationOperand(&entry.value, out); };
-            if env.sharedIdx >= 0 && env.sharedIdx < size(sharedData) {
-                out = addSharedValidationUses(&get(sharedData, env.sharedIdx), &env.own, out);
-            };
-            return out;
-        },
-    };
+    snId1 = splitValidationAt(base, extra, id);
+    if snId1 >= 0 && snId1 < size(base) + size(extra) {
+        node = splitNodeRef(base, extra, snId1);
+        if !((*node) is AstNode::Validation) { return ValidationUses { ok: false, ..uses }; };
+        v = ((*node) as AstNode::Validation).value;
+        let bound: List<String> = [];
+        match v {
+            AstValidation::ProofAssert { p: p } => { return validationTermUses(base, extra, sharedData, env, &bound, p, uses); },
+            AstValidation::Assume { p: p } => { return validationTermUses(base, extra, sharedData, env, &bound, p, uses); },
+            AstValidation::AssignProofVar { n: n, e: e } => { return validationTermUses(base, extra, sharedData, env, &bound, e, uses); },
+            AstValidation::Rewrite { r: r } => {
+                out = uses;
+                for entry in &env.own { out = useValidationOperand(&entry.value, out); };
+                if env.sharedIdx >= 0 && env.sharedIdx < size(sharedData) {
+                    out = addSharedValidationUses(&get(sharedData, env.sharedIdx), &env.own, out);
+                };
+                return out;
+            },
+        };
+    } else { return ValidationUses { ok: false, ..uses }; };
 };
 fn validationClauseUses(base: &List<AstNode>, extra: &List<AstNode>, sharedData: &List<SharedEnvData>, env: &SplitEnv, id: Int, uses: ValidationUses) -> ValidationUses ~ {
     payload = splitStatementAt(base, extra, id);
@@ -780,6 +782,37 @@ fn loopDfs(succMap: &HashMap<Int, List<Int>>, active: HashSet<Int>, st: DfsState
 };
 
 // Matches SelfHostedMir.loopRegions
+fn pushIntMapEntry(m: &mut HashMap<Int, List<Int>>, k: Int, v: Int) -> Int ~ {
+    idx = m.lookupIndex(&k);
+    if idx >= 0 {
+        (*m.valueMutAt(idx)).push(v);
+    } else {
+        m.insert(k, [v]);
+    };
+    return 0;
+};
+fn pushPlaceUnique(placesMap: &mut HashMap<Int, List<PlaceVal>>, placeKeys: &mut List<Int>, dest: Int, place: &PlaceVal) -> Int ~ {
+    pmIdx = placesMap.lookupIndex(&dest);
+    if pmIdx >= 0 {
+        cur = placesMap.valueMutAt(pmIdx);
+        has = false;
+        for p in &(*cur) { if samePlace(p, place) { has = true; }; };
+        if !has { (*cur).push(clone(place)); };
+    } else {
+        (*placeKeys).push(dest);
+        placesMap.insert(dest, [clone(place)]);
+    };
+    return 0;
+};
+fn pushEscapedPath(escapedPaths: &mut HashMap<Int, List<List<RefStepVal>>>, root: Int, path: List<RefStepVal>) -> Int ~ {
+    epIdx = escapedPaths.lookupIndex(&root);
+    if epIdx >= 0 {
+        (*escapedPaths.valueMutAt(epIdx)).push(path);
+    } else {
+        escapedPaths.insert(root, [path]);
+    };
+    return 0;
+};
 fn loopRegions(fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
     nBlks = size(&fnInfo.blocks);
     let succMap: HashMap<Int, List<Int>> = HashMap::withCapacity(nBlks);
@@ -789,15 +822,13 @@ fn loopRegions(fnInfo: &FnInfo) -> HashMap<Int, HashSet<Int>> ~ {
         succs = termSuccessors(&term);
         succMap.insert(blk.id, clone(succs));
         for t in &succs {
-            ps = predMap.lookup(t, emptyIntList());
-            p4t3 = ps; p4t3.push(blk.id); predMap.insert(t, p4t3);
+            dPm = pushIntMapEntry(&mut predMap, t, blk.id);
         };
     };
     dfsRes = loopDfs(&succMap, HashSet::new(), DfsState { seen: HashSet::new(), edges: [] }, 0);
     let backSources: HashMap<Int, List<Int>> = HashMap::new();
     for e in &dfsRes.edges {
-        bs = backSources.lookup(&e.to, emptyIntList());
-        p4t4 = bs; p4t4.push(e.from); backSources.insert(e.to, p4t4);
+        dBs = pushIntMapEntry(&mut backSources, e.to, e.from);
     };
     let regions: HashMap<Int, HashSet<Int>> = HashMap::withCapacity(size(&fnInfo.loops));
     for lp in &fnInfo.loops {
@@ -972,25 +1003,13 @@ fn borrowsAgreed(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo
         let placesMap: HashMap<Int, List<PlaceVal>> = HashMap::new();
         placeKeys = [];
         for s in &seeds {
-            cur = placesMap.lookup(&s.dest, emptyPlaceList());
-            has = false;
-            for p in &cur { if samePlace(p, &s.place) { has = true; }; };
-            if !has {
-                if !placesMap.contains(&s.dest) { placeKeys.push(s.dest); };
-                p4t5 = cur; p4t5.push(clone(s.place)); placesMap.insert(s.dest, p4t5);
-            };
+            dSp = pushPlaceUnique(&mut placesMap, &mut placeKeys, s.dest, &s.place);
         };
         for e in &edges {
             p5i39 = known.lookupIndex(&e.src);
             if p5i39 >= 0 {
-                pl = clone(*known.valueRefAt(p5i39));
-                cur = placesMap.lookup(&e.dest, emptyPlaceList());
-                has = false;
-                for p in &cur { if samePlace(p, &pl) { has = true; }; };
-                if !has {
-                    if !placesMap.contains(&e.dest) { placeKeys.push(e.dest); };
-                    p4t6 = cur; p4t6.push(pl); placesMap.insert(e.dest, p4t6);
-                };
+                pl = known.valueRefAt(p5i39);
+                dEp = pushPlaceUnique(&mut placesMap, &mut placeKeys, e.dest, pl);
             };
         };
         nextConf = clone(conflicted);
@@ -1041,8 +1060,12 @@ fn assignedBorrowSource(line: &List<Token>) -> BorrowSource ~ {
     return BorrowSource::Unfollowed;
 };
 fn addBorrowSource(sources: HashMap<Int, List<BorrowSource>>, dest: Int, src: BorrowSource) -> HashMap<Int, List<BorrowSource>> ~ {
-    previous = sources.lookup(&dest, []);
-    p4t7 = previous; p4t7.push(src); sources.insert(dest, p4t7);
+    sIdx = sources.lookupIndex(&dest);
+    if sIdx >= 0 {
+        (*sources.valueMutAt(sIdx)).push(src);
+    } else {
+        sources.insert(dest, [src]);
+    };
     return sources;
 };
 fn borrowSources(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo) -> HashMap<Int, List<BorrowSource>> ~ {
@@ -1393,8 +1416,7 @@ fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTa
         leak = get(&leaks, size(&leaks) - 1 - i);
         top = resolveRef(&borrows.places, leak.place.root);
         path = concatRefPaths(&top.steps, &leak.place.steps);
-        paths = escapedPaths.lookup(&top.root, []);
-        p4t8 = paths; p4t8.push(path); escapedPaths.insert(top.root, p4t8);
+        dEp = pushEscapedPath(&mut escapedPaths, top.root, path);
         escaped.insert(top.root);
         if leak.mutable { mutEscaped.insert(top.root); };
     };
@@ -1649,18 +1671,21 @@ fn referenceLeavesGo(storage: &StorageInfo, table: &TypeTable, seen: List<String
         };
         return RefLeavesResult { ok: true, leaves: out };
     };
-    fr = fieldsOf(table, ty);
+    fr = fieldsOfRef(table, ty);
     if fr.found {
         if listHasString(&seen, &fr.owner) || depth >= 16 {
             return RefLeavesResult { ok: false, leaves: [] };
         };
         nextSeen = seen; nextSeen.push(clone(fr.owner));
         out = [];
-        for f in &fr.fields {
-            sub = referenceLeavesGo(storage, table, clone(nextSeen), depth + 1, &f.ty);
-            if !sub.ok { return RefLeavesResult { ok: false, leaves: [] }; };
-            prefixed = prependLeafStep(RefStepVal::RefField { owner: clone(fr.owner), field: clone(f.name) }, &sub.leaves);
-            for lf in &prefixed { out.push(clone(lf)); };
+        for fi in 0..size(*fr.fields) {
+            if fi < size(*fr.fields) {
+                f = &get(*fr.fields, fi);
+                sub = referenceLeavesGo(storage, table, clone(nextSeen), depth + 1, &(*f).ty);
+                if !sub.ok { return RefLeavesResult { ok: false, leaves: [] }; };
+                prefixed = prependLeafStep(RefStepVal::RefField { owner: clone(fr.owner), field: clone((*f).name) }, &sub.leaves);
+                for lf in &prefixed { out.push(clone(lf)); };
+            };
         };
         return RefLeavesResult { ok: true, leaves: out };
     };
@@ -2251,15 +2276,17 @@ fn candidateTransferConstruct(storage: &StorageInfo, table: &TypeTable, fnInfo: 
         };
     } else {
         ctor = textAt(row, 3);
-        fields = fieldsOf(table, [word(String::fromStr("named")), name(clone(ctor)), intToken(0)]);
-        if !fields.found { fields = fieldsOf(table, [word(String::fromStr("variant")), name(clone(ctor))]); };
+        ntoks = [word(String::fromStr("named")), name(clone(ctor)), intToken(0)];
+        vtoks = [word(String::fromStr("variant")), name(clone(ctor))];
+        fields = fieldsOfRef(table, &ntoks);
+        if !fields.found { fields = fieldsOfRef(table, &vtoks); };
         at = 5;
         count = numberAt(row, 4);
         if count > 0 {
             for i in 0..count {
                 field = textAt(row, at);
                 source = operandLocalAt(row, at + 1);
-                ty = fieldTypeLookup(&fields.fields, &field);
+                ty = if fields.found { fieldTypeLookup(fields.fields, &field) } else { Option::None };
                 if (source is Option::Some) && ty is Option::Some {
                     tv = (ty as Option::Some).value;
                     path = [RefStepVal::RefField { owner: clone(ctor), field: field }];
@@ -2429,9 +2456,9 @@ fn candidatePlaceType(table: &TypeTable, fnInfo: &FnInfo, place: &CandidatePoint
     for step in &place.path {
         match step {
             RefStepVal::RefField { owner: owner, field: field } => {
-                fields = fieldsOf(table, &current);
+                fields = fieldsOfRef(table, &current);
                 if !fields.found || fields.owner != owner { return Option::None; };
-                next = fieldTypeLookup(&fields.fields, field);
+                next = fieldTypeLookup(fields.fields, field);
                 if next is Option::None { return Option::None; };
                 current = (next as Option::Some).value;
             },
@@ -2568,13 +2595,15 @@ fn typeMayContainTargetGo(storage: &StorageInfo, table: &TypeTable, seen: List<S
         };
         return false;
     };
-    fr = fieldsOf(table, ty);
+    fr = fieldsOfRef(table, ty);
     if fr.found {
         if listHasString(&seen, &fr.owner) { return false; };
         nextSeen = seen; nextSeen.push(clone(fr.owner));
-        for fi in 0..size(&fr.fields) {
-            f = &get(fr.fields, fi);
-            if typeMayContainTargetGo(storage, table, clone(nextSeen), depth + 1, &(*f).ty, targetKey) { return true; };
+        for fi in 0..size(*fr.fields) {
+            if fi < size(*fr.fields) {
+                f = &get(*fr.fields, fi);
+                if typeMayContainTargetGo(storage, table, clone(nextSeen), depth + 1, &(*f).ty, targetKey) { return true; };
+            };
         };
         return false;
     };
