@@ -17,12 +17,16 @@ import std::sys::exit { rtEntryFinish };
 import std::io { Cursor, IoError, IoErrorKind, Write };
 import data::ast::ast {
     AstArgs, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstProof, AstProofs,
-    AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields
+    AstRel, AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields
 };
-import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, typeNamedKey, stripImplicitRegionArgs, stripImplicitRegionArgsStringCow };
+import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, renderTypeForName, sizeAt, tokenize, typeAt, typeNamedKey, stripImplicitRegionArgs, stripImplicitRegionArgsStringCow };
 import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
 import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defCoroDoneVariantName, defCoroFutureForFn, defCoroFutureForState, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsCoroFuture, defIsCoroState, defIsCoroType, defIsHiddenAsyncAssoc, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, defRecordAt, defTableHasCoroTypes, defTraitIndexMap, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, langItemTag, langTypeOf, modelTypeOf, wireRoles };
-import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic, mirIntrinsicFromWord, mirIntrinsicWord };
+import data::intrinsics::intrinsics {
+    AstPrim, MirBinOp, MirIntrinsic, astPrimToMirBinOp, astPrimToMirIntrinsic,
+    astRelIsEq, astRelIsOrd, astRelNegate, isGhostIntrinsic, isListMutationAstPrim, isMutatingAstPrim,
+    isPureAstPrim, mirIntrinsicFromWord, mirIntrinsicNeedsLocalArg, mirIntrinsicWord, sameMirIntrinsic
+};
 import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt, normalizeProjTypeWithSys };
@@ -3752,6 +3756,200 @@ fn testPhase18c(f0: &Worker, e0: &Worker, stdRoot: &String, workBase: &String) -
     return String::new();
 };
 
+fn checkPhase18dStdF0<'a>(s: Str<'a>) -> String ~ {
+    hasBoxedOptEnumDef = false;
+    hasBoxedOptStructDef = false;
+    hasWrapStructDef = false;
+    hasWrapEnumDef = false;
+    useTypesSawBody = false;
+    useTypesStaticList = false;
+    inUseTypes = false;
+    n = s.bytes.len;
+    start = 0;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+        if toInt(s.get(i)) = 10 {
+            ln = s.sub(start, i);
+            if ln.startsWith("def ") {
+                if ln.contains(" enum \"BoxedOpt\" ") { hasBoxedOptEnumDef = true; };
+                if ln.contains(" struct \"BoxedOpt\" ") { hasBoxedOptStructDef = true; };
+                if ln.contains(" struct \"Wrap\" ") { hasWrapStructDef = true; };
+                if ln.contains(" enum \"Wrap\" ") { hasWrapEnumDef = true; };
+            } else if ln.startsWith("function \"useTypes\" ") {
+                inUseTypes = true;
+                useTypesSawBody = true;
+            } else if inUseTypes && ln.same("end") {
+                inUseTypes = false;
+            } else if inUseTypes && ln.contains("staticList") {
+                useTypesStaticList = true;
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    if !hasBoxedOptEnumDef || hasBoxedOptStructDef || !hasWrapStructDef || hasWrapEnumDef {
+        return String::fromStr("Phase 18d F0 output had wrong def enum/struct DefKind for generic types");
+    };
+    if !useTypesSawBody || !useTypesStaticList {
+        return String::fromStr("Phase 18d F0 output missing staticList inside useTypes for standard-region List<Int> literal");
+    };
+    return String::new();
+};
+
+fn checkPhase18dLocalF0<'a>(s: Str<'a>) -> String ~ {
+    localSawBody = false;
+    localStaticList = false;
+    localWithCap = false;
+    inLocalList = false;
+    n = s.bytes.len;
+    start = 0;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+        if toInt(s.get(i)) = 10 {
+            ln = s.sub(start, i);
+            if ln.startsWith("function \"localList\" ") {
+                inLocalList = true;
+                localSawBody = true;
+            } else if inLocalList && ln.same("end") {
+                inLocalList = false;
+            } else if inLocalList {
+                if ln.contains("staticList") { localStaticList = true; };
+                if ln.contains("listWithCapacity") { localWithCap = true; };
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    if !localSawBody || localStaticList || !localWithCap {
+        return String::fromStr("Phase 18d F0 output mishandled local-region Arena list literal (expected listWithCapacity, no staticList)");
+    };
+    return String::new();
+};
+
+fn testPhase18d(f0: &Worker, stdRoot: &String) -> String ~ {
+    // 1. astRelNegate involution and exact mapping across all 8 AstRel variants
+    rels = [AstRel::Eq, AstRel::NotEq, AstRel::Lt, AstRel::Gt, AstRel::LtEq, AstRel::GtEq, AstRel::Identity, AstRel::NotIdentity];
+    exps = [AstRel::NotEq, AstRel::Eq, AstRel::GtEq, AstRel::LtEq, AstRel::Gt, AstRel::Lt, AstRel::NotIdentity, AstRel::Identity];
+    if size(&rels) != size(&exps) { return String::fromStr("rels/exps length mismatch"); };
+    for i in 0..size(&rels) {
+        r = get(&rels, i);
+        neg = astRelNegate(r);
+        if neg != get(&exps, i) { return String::fromStr("astRelNegate produced wrong negated relation"); };
+        if astRelNegate(neg) != r { return String::fromStr("astRelNegate is not an involution"); };
+        if astRelIsEq(r) != (i = 0 || i = 1 || i = 6 || i = 7) { return String::fromStr("astRelIsEq mismatch"); };
+        if astRelIsOrd(r) != (i >= 2 && i <= 5) { return String::fromStr("astRelIsOrd mismatch"); };
+    };
+
+    // 2. isPureAstPrim / isListMutationAstPrim / isMutatingAstPrim
+    if !isPureAstPrim(AstPrim::BitAnd) || !isPureAstPrim(AstPrim::WrapAdd) || !isPureAstPrim(AstPrim::Shr)
+        || !isPureAstPrim(AstPrim::Ctlz) || !isPureAstPrim(AstPrim::Rotl)
+        || !isPureAstPrim(AstPrim::CastI32) || !isPureAstPrim(AstPrim::BitCastU64) || !isPureAstPrim(AstPrim::CastF64)
+        || !isPureAstPrim(AstPrim::FloatNeg) || !isPureAstPrim(AstPrim::FloatToBits) || !isPureAstPrim(AstPrim::FloatSqrt) {
+        return String::fromStr("isPureAstPrim returned false for a pure primitive");
+    };
+    if isPureAstPrim(AstPrim::Push) || isPureAstPrim(AstPrim::Set) || isPureAstPrim(AstPrim::Pop)
+        || isPureAstPrim(AstPrim::MemReplace) || isPureAstPrim(AstPrim::WriteByte)
+        || isPureAstPrim(AstPrim::Syscall0) || isPureAstPrim(AstPrim::AddrAlloc) || isPureAstPrim(AstPrim::SpawnTask) {
+        return String::fromStr("isPureAstPrim returned true for an effectful primitive");
+    };
+    if !isListMutationAstPrim(AstPrim::Push) || !isListMutationAstPrim(AstPrim::Set) || !isListMutationAstPrim(AstPrim::Pop)
+        || isListMutationAstPrim(AstPrim::MemReplace) || isListMutationAstPrim(AstPrim::Get) || isListMutationAstPrim(AstPrim::Size) {
+        return String::fromStr("isListMutationAstPrim classification mismatch");
+    };
+    if !isMutatingAstPrim(AstPrim::Push) || !isMutatingAstPrim(AstPrim::Set) || !isMutatingAstPrim(AstPrim::Pop)
+        || !isMutatingAstPrim(AstPrim::MemReplace) || isMutatingAstPrim(AstPrim::Get) || isMutatingAstPrim(AstPrim::Plus) {
+        return String::fromStr("isMutatingAstPrim classification mismatch");
+    };
+
+    // 3. astPrimToMirBinOp / astPrimToMirIntrinsic / mirIntrinsicNeedsLocalArg
+    bPlus = astPrimToMirBinOp(AstPrim::Plus);
+    bMod = astPrimToMirBinOp(AstPrim::Mod);
+    if !(bPlus is Option::Some) || (bPlus as Option::Some).value != MirBinOp::Add
+        || !(bMod is Option::Some) || (bMod as Option::Some).value != MirBinOp::Mod
+        || astPrimToMirBinOp(AstPrim::Size) is Option::Some {
+        return String::fromStr("astPrimToMirBinOp mapping mismatch");
+    };
+    mCast = astPrimToMirIntrinsic(AstPrim::CastI32);
+    mBitCast = astPrimToMirIntrinsic(AstPrim::BitCastU32);
+    mFCast = astPrimToMirIntrinsic(AstPrim::CastF64);
+    mFBits = astPrimToMirIntrinsic(AstPrim::FloatFromBits64);
+    mCtlz = astPrimToMirIntrinsic(AstPrim::Ctlz);
+    mAlloc = astPrimToMirIntrinsic(AstPrim::AddrAlloc);
+    if !(mCast is Option::Some) || !sameMirIntrinsic((mCast as Option::Some).value, MirIntrinsic::IntCast) || !mirIntrinsicNeedsLocalArg((mCast as Option::Some).value) {
+        return String::fromStr("astPrimToMirIntrinsic / mirIntrinsicNeedsLocalArg mismatch for CastI32");
+    };
+    if !(mBitCast is Option::Some) || !sameMirIntrinsic((mBitCast as Option::Some).value, MirIntrinsic::IntBitCast) || !mirIntrinsicNeedsLocalArg((mBitCast as Option::Some).value) {
+        return String::fromStr("astPrimToMirIntrinsic / mirIntrinsicNeedsLocalArg mismatch for BitCastU32");
+    };
+    if !(mFCast is Option::Some) || !sameMirIntrinsic((mFCast as Option::Some).value, MirIntrinsic::FloatCast) || !mirIntrinsicNeedsLocalArg((mFCast as Option::Some).value) {
+        return String::fromStr("astPrimToMirIntrinsic / mirIntrinsicNeedsLocalArg mismatch for CastF64");
+    };
+    if !(mFBits is Option::Some) || !sameMirIntrinsic((mFBits as Option::Some).value, MirIntrinsic::FloatFromBits) || !mirIntrinsicNeedsLocalArg((mFBits as Option::Some).value) {
+        return String::fromStr("astPrimToMirIntrinsic / mirIntrinsicNeedsLocalArg mismatch for FloatFromBits64");
+    };
+    if !(mCtlz is Option::Some) || !sameMirIntrinsic((mCtlz as Option::Some).value, MirIntrinsic::Ctlz) || !mirIntrinsicNeedsLocalArg((mCtlz as Option::Some).value) {
+        return String::fromStr("astPrimToMirIntrinsic / mirIntrinsicNeedsLocalArg mismatch for Ctlz");
+    };
+    if !(mAlloc is Option::Some) || !sameMirIntrinsic((mAlloc as Option::Some).value, MirIntrinsic::AddrAlloc) || mirIntrinsicNeedsLocalArg((mAlloc as Option::Some).value) {
+        return String::fromStr("astPrimToMirIntrinsic / mirIntrinsicNeedsLocalArg mismatch for AddrAlloc");
+    };
+    if astPrimToMirIntrinsic(AstPrim::Push) is Option::Some {
+        return String::fromStr("astPrimToMirIntrinsic falsely mapped Push");
+    };
+
+    // 4. codec::typeAt and codec::sizeAt wire parsing (shared by parser/syntax/request.tersus)
+    szTok = tokenize(String::fromStr("c 16 p \"N\" v 2"));
+    if szTok.out is Option::None { return String::fromStr("tokenize failed on size wire"); };
+    szTv = (szTok.out as Option::Some).value;
+    if size(&szTv) = 0 { return String::fromStr("empty token list on size wire"); };
+    s0 = sizeAt(&szTv, 0);
+    if s0.out is Option::None || (s0.out as Option::Some).value != Size::SConst { n: 16 } || s0.pos >= size(&szTv) { return String::fromStr("sizeAt failed on SConst"); };
+    s1 = sizeAt(&szTv, s0.pos);
+    if s1.out is Option::None || (s1.out as Option::Some).value != Size::SParam { name: String::fromStr("N") } || s1.pos >= size(&szTv) { return String::fromStr("sizeAt failed on SParam"); };
+    s2 = sizeAt(&szTv, s1.pos);
+    if s2.out is Option::None || (s2.out as Option::Some).value != Size::SVar { n: 2 } || s2.pos != size(&szTv) { return String::fromStr("sizeAt failed on SVar"); };
+
+    tyWire = String::fromStr("forall 1 \"n\" 1 \"T\" fn 2 lref \"'a\" array param \"T\" type p \"n\" blockr int rparam \"Arena\" tuple 2 named \"Option\" 1 type u32 f64");
+    tyTok = tokenize(&tyWire);
+    if tyTok.out is Option::None { return String::fromStr("tokenize failed on type wire"); };
+    tyTv = (tyTok.out as Option::Some).value;
+    if size(&tyTv) = 0 { return String::fromStr("empty token list on type wire"); };
+    tp = typeAt(&tyTv, 0);
+    if tp.out is Option::None || tp.pos != size(&tyTv) { return String::fromStr("typeAt failed on complex forall/fn/array/blockr/tuple wire"); };
+    tpVal = (tp.out as Option::Some).value;
+    tRendered = renderTypeForName(&tpVal, 32);
+    if !tRendered.contains("Array<") || !tRendered.contains("Block<Int, Arena>") || !tRendered.contains("Option<U32>") {
+        return "typeAt parsed unexpected structure: ".concatString(&tRendered);
+    };
+
+    // 5. Structural emitType + genericEnums + lowerListValue TyKind check end-to-end via F0 worker
+    src18d = String::fromStr("enum BoxedOpt<T> { None, Some { v: T } };\nstruct Wrap<T> { pub x: T };\ntrait HasItem { type Item; fn getItem(self: &Self) -> Self::Item; };\nimpl HasItem for Int { type Item = Byte; fn getItem(self: &Self) -> Byte [{ }] [{ }] { return toByte(1); }; };\nfn useTypes<'a>(r: &'a Int, a: Array<Int, 2>, p: (Int, Bool), f: fn(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }]) -> List<Int> [{ affirm *r >= 0; }] [{ }] ~ {\n    xs = [1, 2, 3];\n    w = Wrap<Int> { x: f(*r) };\n    o = BoxedOpt<Int>::Some { v: w.x };\n    if o is BoxedOpt::Some && p.1 && get(a, 0) >= 0 { return xs; };\n    return xs;\n};\nreturn 0;\n");
+    let noPkgs18d: List<PkgRoot> = [];
+    cap18d = blockOn(captureSourceText(CaptureOpts { noPrelude: false, stdRoot: clone(stdRoot), pkgRoots: noPkgs18d, catalog: String::new() }, src18d));
+    if !cap18d.ok { return "captureSourceText failed for Phase 18d F0 test: ".concatString(&cap18d.error); };
+    res18d = callF0Worker(f0, &cap18d.request);
+    if !res18d.ok || res18d.code != 0 || !res18d.stdout.startsWith("tersus-elaborated 1\n") {
+        return "F0 worker failed on Phase 18d emitType/genericEnums/lowerListValue probe: ".concatString(&res18d.stderr);
+    };
+    std18dErr = checkPhase18dStdF0(res18d.stdout.asStr());
+    if size(&std18dErr.bytes) > 0 { return std18dErr; };
+
+    // Contrasting negative case: local-region Arena list literal must NOT lower to staticList
+    src18dLocal = String::fromStr("import std::alloc { Arena };\nfn localList() -> Int ~ {\n    ar = Arena::new(4096);\n    with ar {\n        xs = [1, 2, 3];\n        return size(&xs);\n    };\n    return 0;\n};\nreturn localList();\n");
+    let noPkgs18dLocal: List<PkgRoot> = [];
+    cap18dLocal = blockOn(captureSourceText(CaptureOpts { noPrelude: false, stdRoot: clone(stdRoot), pkgRoots: noPkgs18dLocal, catalog: String::new() }, src18dLocal));
+    if !cap18dLocal.ok { return "captureSourceText failed for Phase 18d local-region F0 test: ".concatString(&cap18dLocal.error); };
+    res18dLocal = callF0Worker(f0, &cap18dLocal.request);
+    if !res18dLocal.ok || res18dLocal.code != 0 || !res18dLocal.stdout.startsWith("tersus-elaborated 1\n") {
+        return "F0 worker failed on Phase 18d local-region list probe: ".concatString(&res18dLocal.stderr);
+    };
+    local18dErr = checkPhase18dLocalF0(res18dLocal.stdout.asStr());
+    if size(&local18dErr.bytes) > 0 { return local18dErr; };
+
+    return String::new();
+};
+
+
 fn testAll() -> Int ~ {
     sampleMir3 = String::fromStr("tersus-mir 3\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" int\nblock 0\nassign 1 use const int 42\nghost dissolve none 0 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
     sLines = splitLines(&sampleMir3);
@@ -4388,6 +4586,11 @@ fn testAll() -> Int ~ {
     dcE18 = e0p.close();
     if size(&p18cErr.bytes) > 0 {
         return fail(&p18cErr);
+    };
+
+    p18dErr = testPhase18d(&f0, &stdRoot);
+    if size(&p18dErr.bytes) > 0 {
+        return fail(&p18dErr);
     };
 
     return 0;

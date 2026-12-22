@@ -1,8 +1,10 @@
 import std::string { CowStr };
+import std::core::types { Option };
 import data::ast::ast { AstBuiltin, AstExpression, AstNode };
+import data::intrinsics::intrinsics { AstPrim, sameAstPrim };
 import data::codec::codec { catStrS, catSStr, catStrings };
-import elaborate::builtins { builtinKey, builtinOfValue };
-import elaborate::calls { argsOfFn, headKey, lookupVar, scopeLookup, typedChild, valueType };
+import elaborate::builtins { builtinOfValue, builtinPrimAt };
+import elaborate::calls { argsOfFn, builtinHead, lookupVar, scopeLookup, typedChild, valueType };
 import elaborate::core { holdsRef, unrefOf };
 import elaborate::records { exprOf, isVar, listItems, nameStr, nodeRef, varName };
 import elaborate::state { TyKind, Place, Refs, St, TE, fnTy, indexIn, indexInStr, instanceName, intText, isStaticRefTy, isStorageTy, joinWith, kindOf, nth, resolve, tyAt, typeError, wrapTy, zonk, zonkChanges, takeNames };
@@ -23,9 +25,31 @@ fn refAliases(refs: &Refs, name: &String) -> List<Place> ~ {
     return out;
 };
 
-// A call of an expression record: its head, its arguments, the key of the builtin its head is when that is a
-// value (key), the name its head is when that is a variable (callee), and the field a field builtin reads
-struct CallView<'a> { pub ok: Bool, pub head: Int, pub args: List<Int>, pub key: Str<'static>, pub callee: CowStr<'a>, pub field: CowStr<'a> };
+// A call of an expression record: its head, its arguments, the builtin its head is when that is a
+// value (bi), the name its head is when that is a variable (callee), and the field a field builtin reads
+struct CallView<'a> { pub ok: Bool, pub head: Int, pub args: List<Int>, pub bi: Option<AstBuiltin>, pub callee: CowStr<'a>, pub field: CowStr<'a> };
+fn biPrim(bi: &Option<AstBuiltin>, op: AstPrim) -> Bool [{ }] [{ }] {
+    if !((*bi) is Option::Some) { return false; };
+    bv = ((*bi) as Option::Some).value;
+    return bv is AstBuiltin::Primitive && sameAstPrim((bv as AstBuiltin::Primitive).op, op);
+};
+fn biIsField(bi: &Option<AstBuiltin>) -> Bool [{ }] [{ }] {
+    return (*bi) is Option::Some && ((*bi) as Option::Some).value is AstBuiltin::FieldBuiltin;
+};
+fn biIsCast(bi: &Option<AstBuiltin>) -> Bool [{ }] [{ }] {
+    return (*bi) is Option::Some && ((*bi) as Option::Some).value is AstBuiltin::Cast;
+};
+fn biIsCtor(bi: &Option<AstBuiltin>) -> Bool [{ }] [{ }] {
+    return (*bi) is Option::Some && ((*bi) as Option::Some).value is AstBuiltin::Ctor;
+};
+fn biIsProject(bi: &Option<AstBuiltin>) -> Bool [{ }] [{ }] {
+    return (*bi) is Option::Some && ((*bi) as Option::Some).value is AstBuiltin::Project;
+};
+fn callPrim<'a>(c: &CallView<'a>, op: AstPrim) -> Bool [{ }] [{ }] { return biPrim(&c.bi, op); };
+fn callIsField<'a>(c: &CallView<'a>) -> Bool [{ }] [{ }] { return biIsField(&c.bi); };
+fn callIsCast<'a>(c: &CallView<'a>) -> Bool [{ }] [{ }] { return biIsCast(&c.bi); };
+fn callIsCtor<'a>(c: &CallView<'a>) -> Bool [{ }] [{ }] { return biIsCtor(&c.bi); };
+fn callIsProject<'a>(c: &CallView<'a>) -> Bool [{ }] [{ }] { return biIsProject(&c.bi); };
 fn callViewOf(st: &St, e: Int) -> CallView from st ~ {
     eId = e;
     nr0 = nodeRef(&st.nodes, eId);
@@ -40,15 +64,15 @@ fn callViewOf(st: &St, e: Int) -> CallView from st ~ {
     };
     nr = nodeRef(&st.nodes, eId);
     if !(nr is Option::Some) {
-        return CallView { ok: false, head: 0 - 1, args: [], key: "", callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
+        return CallView { ok: false, head: 0 - 1, args: [], bi: Option::None, callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
     };
     node = (nr as Option::Some).value;
     if !((*node) is AstNode::Expression) {
-        return CallView { ok: false, head: 0 - 1, args: [], key: "", callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
+        return CallView { ok: false, head: 0 - 1, args: [], bi: Option::None, callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
     };
     ex = &((*node) as AstNode::Expression).value;
     if !((*ex) is AstExpression::F) {
-        return CallView { ok: false, head: 0 - 1, args: [], key: "", callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
+        return CallView { ok: false, head: 0 - 1, args: [], bi: Option::None, callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
     };
     f = &((*ex) as AstExpression::F);
     fHead = (*f).f;
@@ -59,7 +83,7 @@ fn callViewOf(st: &St, e: Int) -> CallView from st ~ {
         if (*hnode) is AstNode::Expression {
             hd = &((*hnode) as AstNode::Expression).value;
             if (*hd) is AstExpression::Var {
-                return CallView { ok: true, head: fHead, args: args, key: "", callee: nameStr(&st.nodes, ((*hd) as AstExpression::Var).n), field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
+                return CallView { ok: true, head: fHead, args: args, bi: Option::None, callee: nameStr(&st.nodes, ((*hd) as AstExpression::Var).n), field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
             };
             if (*hd) is AstExpression::Val {
                 b = builtinOfValue(st, ((*hd) as AstExpression::Val).v);
@@ -70,20 +94,21 @@ fn callViewOf(st: &St, e: Int) -> CallView from st ~ {
                         if (*bnode) is AstNode::Builtin {
                             brec = &((*bnode) as AstNode::Builtin).value;
                             if (*brec) is AstBuiltin::FieldBuiltin {
-                                return CallView { ok: true, head: fHead, args: args, key: builtinKey(st, b), callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: nameStr(&st.nodes, ((*brec) as AstBuiltin::FieldBuiltin).n) };
+                                return CallView { ok: true, head: fHead, args: args, bi: Option::Some { value: clone(*brec) }, callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: nameStr(&st.nodes, ((*brec) as AstBuiltin::FieldBuiltin).n) };
                             };
+                            return CallView { ok: true, head: fHead, args: args, bi: Option::Some { value: clone(*brec) }, callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
                         };
                     };
-                    return CallView { ok: true, head: fHead, args: args, key: builtinKey(st, b), callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
+                    return CallView { ok: true, head: fHead, args: args, bi: Option::None, callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
                 };
             };
         };
     };
-    return CallView { ok: true, head: fHead, args: args, key: "", callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
+    return CallView { ok: true, head: fHead, args: args, bi: Option::None, callee: CowStr::Borrowed { value: st.unitKey.sub(0, 0) }, field: CowStr::Borrowed { value: st.unitKey.sub(0, 0) } };
 };
 fn noPlace() -> Place ~ { return Place { ok: false, root: String::new(), steps: [] }; };
 fn isGetCall<'a>(c: &CallView<'a>) -> Bool ~ {
-    return size(&c.args) = 2 && (c.key.same("Get") || c.callee.asStr().same("get"));
+    return size(&c.args) = 2 && (callPrim(c, AstPrim::Get) || c.callee.asStr().same("get"));
 };
 fn placeSteps(st: &St, e: Int) -> Place ~ {
     if isVar(st, e) { return Place { ok: true, root: varName(st, e), steps: [] }; };
@@ -96,18 +121,18 @@ fn placeSteps(st: &St, e: Int) -> Place ~ {
     };
     c = callViewOf(st, e);
     if !c.ok { return noPlace(); };
-    if c.key.same("Field") && size(&c.args) = 1 {
+    if callIsField(&c) && size(&c.args) = 1 {
         p = placeSteps(st, nth(&c.args, 0));
         if !p.ok { return p; };
         p.steps.push(c.field.asStr().toString()); return p;
     };
-    if c.key.same("Cast") && size(&c.args) = 1 { return placeSteps(st, nth(&c.args, 0)); };
+    if callIsCast(&c) && size(&c.args) = 1 { return placeSteps(st, nth(&c.args, 0)); };
     if isGetCall(&c) {
         p = placeSteps(st, nth(&c.args, 0));
         if !p.ok { return p; };
         p.steps.push(String::new()); return p;
     };
-    if c.key.same("DerefOf") && size(&c.args) = 1 && isVar(st, nth(&c.args, 0)) {
+    if callPrim(&c, AstPrim::DerefOf) && size(&c.args) = 1 && isVar(st, nth(&c.args, 0)) {
         return Place { ok: true, root: varName(st, nth(&c.args, 0)), steps: [] };
     };
     return noPlace();
@@ -119,9 +144,9 @@ fn derefRoot(st: &St, e: Int) -> Int ~ {
     if ex is AstExpression::TupleIndex { return derefRoot(st, (ex as AstExpression::TupleIndex).target); };
     c = callViewOf(st, e);
     if !c.ok { return 0 - 1; };
-    if (c.key.same("Field") || c.key.same("Cast")) && size(&c.args) = 1 { return derefRoot(st, nth(&c.args, 0)); };
+    if (callIsField(&c) || callIsCast(&c)) && size(&c.args) = 1 { return derefRoot(st, nth(&c.args, 0)); };
     if isGetCall(&c) { return derefRoot(st, nth(&c.args, 0)); };
-    if c.key.same("DerefOf") && size(&c.args) = 1 { return nth(&c.args, 0); };
+    if callPrim(&c, AstPrim::DerefOf) && size(&c.args) = 1 { return nth(&c.args, 0); };
     return 0 - 1;
 };
 fn derefSteps(st: &St, e: Int) -> List<String> ~ {
@@ -131,10 +156,10 @@ fn derefSteps(st: &St, e: Int) -> List<String> ~ {
         p4r = derefSteps(st, ti.target); p4r.push(intText(ti.index)); return p4r;
     };
     c = callViewOf(st, e);
-    if c.ok && c.key.same("Field") && size(&c.args) = 1 {
+    if c.ok && callIsField(&c) && size(&c.args) = 1 {
         p4r0 = derefSteps(st, get(&c.args, 0)); p4r0.push(c.field.asStr().toString()); return p4r0;
     };
-    if c.ok && c.key.same("Cast") && size(&c.args) = 1 { return derefSteps(st, get(&c.args, 0)); };
+    if c.ok && callIsCast(&c) && size(&c.args) = 1 { return derefSteps(st, get(&c.args, 0)); };
     if c.ok && isGetCall(&c) { p4r1 = derefSteps(st, nth(&c.args, 0)); p4r1.push(String::new()); return p4r1; };
     return [];
 };
@@ -144,8 +169,8 @@ fn assignPlaceForm(st: &St, e: Int) -> Bool ~ {
     if ex is AstExpression::TupleIndex { return assignPlaceForm(st, (ex as AstExpression::TupleIndex).target); };
     c = callViewOf(st, e);
     if !c.ok { return false; };
-    if (c.key.same("Field") || c.key.same("Cast")) && size(&c.args) = 1 { return assignPlaceForm(st, nth(&c.args, 0)); };
-    return c.key.same("DerefOf") && size(&c.args) = 1;
+    if (callIsField(&c) || callIsCast(&c)) && size(&c.args) = 1 { return assignPlaceForm(st, nth(&c.args, 0)); };
+    return callPrim(&c, AstPrim::DerefOf) && size(&c.args) = 1;
 };
 fn placeForm(st: &St, e: Int) -> Bool ~ {
     if isVar(st, e) { return true; };
@@ -153,9 +178,12 @@ fn placeForm(st: &St, e: Int) -> Bool ~ {
     if ex is AstExpression::TupleIndex { return placeForm(st, (ex as AstExpression::TupleIndex).target); };
     c = callViewOf(st, e);
     if !c.ok { return false; };
-    if (c.key.same("Field") || c.key.same("Cast")) && size(&c.args) = 1 { return placeForm(st, nth(&c.args, 0)); };
-    if isGetCall(&c) && headKey(st, c.head).same("Get") { return placeForm(st, nth(&c.args, 0)); };
-    return c.key.same("DerefOf") && size(&c.args) = 1;
+    if (callIsField(&c) || callIsCast(&c)) && size(&c.args) = 1 { return placeForm(st, nth(&c.args, 0)); };
+    if isGetCall(&c) {
+        gp = builtinPrimAt(st, builtinHead(st, c.head));
+        if gp is Option::Some && (gp as Option::Some).value is AstPrim::Get { return placeForm(st, nth(&c.args, 0)); };
+    };
+    return callPrim(&c, AstPrim::DerefOf) && size(&c.args) = 1;
 };
 
 // The variable a place starts from (placeRoot); "" for none
@@ -165,7 +193,7 @@ fn placeRoot(st: &St, e: Int) -> String ~ {
     if ex is AstExpression::TupleIndex { return placeRoot(st, (ex as AstExpression::TupleIndex).target); };
     c = callViewOf(st, e);
     if !c.ok { return String::new(); };
-    if ((c.key.same("Field") || c.key.same("Cast")) && size(&c.args) = 1) || isGetCall(&c) || (c.key.same("DerefOf") && size(&c.args) = 1) { return placeRoot(st, nth(&c.args, 0)); };
+    if ((callIsField(&c) || callIsCast(&c)) && size(&c.args) = 1) || isGetCall(&c) || (callPrim(&c, AstPrim::DerefOf) && size(&c.args) = 1) { return placeRoot(st, nth(&c.args, 0)); };
     return String::new();
 };
 fn expressionOriginName(e: Int) -> String ~ {
@@ -291,28 +319,29 @@ fn expressionPlaces(st: &St, e: Int) -> List<Place> ~ {
     if ex is AstExpression::Ascribed { return expressionPlaces(st, (ex as AstExpression::Ascribed).e); };
     if ex is AstExpression::Rebind { return expressionPlaces(st, (ex as AstExpression::Rebind).e); };
     c = callViewOf(st, e);
-    if c.ok && c.key.same("DerefOf") && size(&c.args) = 1 { return expressionPlaces(st, get(&c.args, 0)); };
-    if c.ok && (c.key.same("BorrowOf") || c.key.same("BorrowMutOf")) && size(&c.args) = 1 {
+    if c.ok && callPrim(&c, AstPrim::DerefOf) && size(&c.args) = 1 { return expressionPlaces(st, get(&c.args, 0)); };
+    if c.ok && (callPrim(&c, AstPrim::BorrowOf) || callPrim(&c, AstPrim::BorrowMutOf)) && size(&c.args) = 1 {
         place = placeSteps(st, get(&c.args, 0));
         if place.ok { return resolveRefPlaces(st, clone(place.root), clone(place.steps)); };
         return expressionPlaces(st, get(&c.args, 0));
     };
-    if c.ok && c.key.same("AddrGetRef") && size(&c.args) = 3 {
+    if c.ok && callPrim(&c, AstPrim::AddrGetRef) && size(&c.args) = 3 {
         place = placeSteps(st, get(&c.args, 2));
         if place.ok { return resolveRefPlaces(st, clone(place.root), clone(place.steps)); };
         return expressionPlaces(st, get(&c.args, 2));
     };
-    if c.ok && c.key.same("DynSharedErasePair") && size(&c.args) = 2 {
+    if c.ok && callPrim(&c, AstPrim::DynSharedErasePair) && size(&c.args) = 2 {
         outD = [];
         p0 = placeSteps(st, get(&c.args, 0));
         if p0.ok { for pl in resolveRefPlaces(st, clone(p0.root), clone(p0.steps)) { outD.push(clone(pl)); }; }
         else { for pl in expressionPlaces(st, get(&c.args, 0)) { outD.push(clone(pl)); }; };
         return uniquePlaces(&outD);
     };
-    if c.ok && (c.key.same("CellBorrow") || c.key.same("CellBorrowMut")) && size(&c.args) = 2 {
+    if c.ok && (callPrim(&c, AstPrim::CellBorrow) || callPrim(&c, AstPrim::CellBorrowMut)) && size(&c.args) = 2 {
         outC = [];
-        firstIdx = if c.key.same("CellBorrowMut") { 1 } else { 0 };
-        secondIdx = if c.key.same("CellBorrowMut") { 0 } else { 1 };
+        isMutCell = callPrim(&c, AstPrim::CellBorrowMut);
+        firstIdx = if isMutCell { 1 } else { 0 };
+        secondIdx = if isMutCell { 0 } else { 1 };
         p1 = placeSteps(st, get(&c.args, firstIdx));
         if p1.ok { for pl in resolveRefPlaces(st, clone(p1.root), clone(p1.steps)) { outC.push(clone(pl)); }; }
         else { for pl in expressionPlaces(st, get(&c.args, firstIdx)) { outC.push(clone(pl)); }; };
@@ -321,7 +350,7 @@ fn expressionPlaces(st: &St, e: Int) -> List<Place> ~ {
         else { for pl in expressionPlaces(st, get(&c.args, secondIdx)) { outC.push(clone(pl)); }; };
         return uniquePlaces(&outC);
     };
-    if c.ok && (c.key.same("Field") || c.key.same("Project") || c.key.same("Cast")) && size(&c.args) = 1 {
+    if c.ok && (callIsField(&c) || callIsProject(&c) || callIsCast(&c)) && size(&c.args) = 1 {
         operand = refOriginsOf(st, get(&c.args, 0));
         roots = operand.names;
         out = [];
@@ -524,7 +553,7 @@ fn withinWrites(writes: &List<String>, place: &Place) -> Bool ~ {
 fn updatePlaceOf(st: &St, e: Int) -> Place ~ {
     if isVar(st, e) { return resolveRefPlace(st, varName(st, e), []); };
     c = callViewOf(st, e);
-    if c.ok && c.key.same("BorrowMutOf") && size(&c.args) = 1 {
+    if c.ok && callPrim(&c, AstPrim::BorrowMutOf) && size(&c.args) = 1 {
         p = placeSteps(st, nth(&c.args, 0));
         if !p.ok { return p; };
         return resolveRefPlace(st, clone(p.root), clone(p.steps));
@@ -592,8 +621,13 @@ fn firstOrigin(st: &St, params: &List<String>, froms: &List<String>, args: &List
 
 // A read of a part of its one argument (a field, a dereference, a variant's field or a cast): a reference it gives
 // is one that argument holds
-fn readsThrough<'a>(key: Str<'a>) -> Bool [{ }] [{ }] {
-    return key.same("Field") || key.same("DerefOf") || key.same("Project") || key.same("Cast");
+fn readsThroughBi(bi: &Option<AstBuiltin>) -> Bool [{ }] [{ }] {
+    if !((*bi) is Option::Some) { return false; };
+    bv = ((*bi) as Option::Some).value;
+    if bv is AstBuiltin::FieldBuiltin || bv is AstBuiltin::Project || bv is AstBuiltin::Cast { return true; };
+    return bv is AstBuiltin::Primitive && (bv as AstBuiltin::Primitive).op is AstPrim::DerefOf;
+};
+fn readsThroughCall<'a>(c: &CallView<'a>) -> Bool [{ }] [{ }] { return readsThroughBi(&c.bi);
 };
 
 // Every root a returned value's places may be from (exprOriginCandidates)
@@ -626,30 +660,31 @@ fn exprOriginCandidates(st: &St, e: Int) -> List<String> ~ {
         return uniqueOrigins(&out);
     };
     c = callViewOf(st, e);
-    if c.ok && (c.key.same("BorrowOf") || c.key.same("BorrowMutOf")) && size(&c.args) = 1 {
+    if c.ok && (callPrim(&c, AstPrim::BorrowOf) || callPrim(&c, AstPrim::BorrowMutOf)) && size(&c.args) = 1 {
         p = placeSteps(st, get(&c.args, 0));
         out = [];
         if p.ok { for place in resolveRefPlaces(st, clone(p.root), clone(p.steps)) { out.push(clone(place.root)); }; };
         return uniqueOrigins(&out);
     };
-    if c.ok && c.key.same("AddrGetRef") && size(&c.args) = 3 {
+    if c.ok && callPrim(&c, AstPrim::AddrGetRef) && size(&c.args) = 3 {
         p = placeSteps(st, get(&c.args, 2));
         out = [];
         if p.ok { for place in resolveRefPlaces(st, clone(p.root), clone(p.steps)) { out.push(clone(place.root)); }; };
         if size(&out) = 0 { out = exprOriginCandidates(st, get(&c.args, 2)); };
         return uniqueOrigins(&out);
     };
-    if c.ok && c.key.same("DynSharedErasePair") && size(&c.args) = 2 {
+    if c.ok && callPrim(&c, AstPrim::DynSharedErasePair) && size(&c.args) = 2 {
         outD = [];
         p0 = placeSteps(st, get(&c.args, 0));
         if p0.ok { for place in resolveRefPlaces(st, clone(p0.root), clone(p0.steps)) { outD.push(clone(place.root)); }; }
         else { for rn in exprOriginCandidates(st, get(&c.args, 0)) { outD.push(clone(rn)); }; };
         return uniqueOrigins(&outD);
     };
-    if c.ok && (c.key.same("CellBorrow") || c.key.same("CellBorrowMut")) && size(&c.args) = 2 {
+    if c.ok && (callPrim(&c, AstPrim::CellBorrow) || callPrim(&c, AstPrim::CellBorrowMut)) && size(&c.args) = 2 {
         out = [];
-        firstIdx = if c.key.same("CellBorrowMut") { 1 } else { 0 };
-        secondIdx = if c.key.same("CellBorrowMut") { 0 } else { 1 };
+        isMutCell = callPrim(&c, AstPrim::CellBorrowMut);
+        firstIdx = if isMutCell { 1 } else { 0 };
+        secondIdx = if isMutCell { 0 } else { 1 };
         p1 = placeSteps(st, get(&c.args, firstIdx));
         if p1.ok { for place in resolveRefPlaces(st, clone(p1.root), clone(p1.steps)) { out.push(clone(place.root)); }; }
         else { for rn in exprOriginCandidates(st, get(&c.args, firstIdx)) { out.push(clone(rn)); }; };
@@ -658,7 +693,7 @@ fn exprOriginCandidates(st: &St, e: Int) -> List<String> ~ {
         else { for rn in exprOriginCandidates(st, get(&c.args, secondIdx)) { out.push(clone(rn)); }; };
         return uniqueOrigins(&out);
     };
-    if c.ok && (readsThrough(c.key) && size(&c.args) = 1) { return exprOriginCandidates(st, get(&c.args, 0)); };
+    if c.ok && (readsThroughCall(&c) && size(&c.args) = 1) { return exprOriginCandidates(st, get(&c.args, 0)); };
     if c.ok && !c.callee.isEmpty() {
         cv = c.callee.asStr();
         known = fromsOfStr(st, cv);
@@ -742,8 +777,8 @@ fn exprRefOrigins(st: St, e: Int) -> St ~ {
         };
         stu5 = []; st.names = stu5; return st;
     };
-    CallView { ok: cOk, head: cHeadO, args: cArgs, key: cKey, callee: cCalleeO, field: cFieldO } = callViewOf(&st, e);
-    if cOk && cKey.same("Ctor") {
+    CallView { ok: cOk, head: cHeadO, args: cArgs, bi: cBi, callee: cCalleeO, field: cFieldO } = callViewOf(&st, e);
+    if cOk && biIsCtor(&cBi) {
         out = [];
         for a in &cArgs {
             st = exprRefOrigins(st, a);
@@ -751,7 +786,7 @@ fn exprRefOrigins(st: St, e: Int) -> St ~ {
         };
         st.names = out; return st;
     };
-    if cOk && (readsThrough(cKey) && size(&cArgs) = 1) { return exprRefOrigins(st, nth(&cArgs, 0)); };
+    if cOk && (readsThroughBi(&cBi) && size(&cArgs) = 1) { return exprRefOrigins(st, nth(&cArgs, 0)); };
     candidates = exprOriginCandidates(st, e);
     st.names = candidates; return st;
 };
@@ -829,7 +864,7 @@ fn refOriginsOf(st: &St, e: Int) -> Origins ~ {
         return Origins { names: [], failed: false };
     };
     c = callViewOf(st, e);
-    if c.ok && c.key.same("Ctor") {
+    if c.ok && callIsCtor(&c) {
         out = [];
         anyFailed = false;
         for a in &c.args {
@@ -841,7 +876,7 @@ fn refOriginsOf(st: &St, e: Int) -> Origins ~ {
         };
         return Origins { names: out, failed: anyFailed };
     };
-    if c.ok && (readsThrough(c.key) && size(&c.args) = 1) { return refOriginsOf(st, nth(&c.args, 0)); };
+    if c.ok && (readsThroughCall(&c) && size(&c.args) = 1) { return refOriginsOf(st, nth(&c.args, 0)); };
     return Origins { names: exprOriginCandidates(st, e), failed: false };
 };
 fn putAlias(st: St, name: &String, place: Place) -> St ~ {
@@ -1139,7 +1174,7 @@ fn storesNamed(st: St, resolvedType: Int, tyKind: TyKind, name: &String, seen: L
 };
 fn recordCallFieldOrigins(st: St, value: &TE) -> St ~ {
     if st.status != 0 || st.inGhost { return st; };
-    CallView { ok: cOk, head: cHead, args: cArgs, key: cKeyF, callee: cCalleeF, field: cFieldF } = callViewOf(&st, value.node);
+    CallView { ok: cOk, head: cHead, args: cArgs, bi: cBiF, callee: cCalleeF, field: cFieldF } = callViewOf(&st, value.node);
     if !cOk { return st; };
     headExpr = exprOf(st, cHead);
     if headExpr is AstExpression::Val && builtinOfValue(st, (headExpr as AstExpression::Val).v) >= 0 { return st; };
