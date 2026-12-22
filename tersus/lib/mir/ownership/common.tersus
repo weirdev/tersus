@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import std::core::storage { listPopValue };
 import data::codec::codec { GenericArg, Lifetime, Region, Type, Size, Token, Parsed, namedTypeName, typeNamedKey };
-import data::defs::defs { defTypeIndexMap, defBaseDef, defBaseModelAttr, defHasAttr, defIsLocalCell, defIsLocalCellByName };
+import data::defs::defs { LangItem, defTypeIndexMap, defNameByLangItem, defBaseDef, defBaseLangItem, defBaseModelAttr, defHasAttr, defIsLocalCell, defIsLocalCellByName };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::meta::meta { LocalKind };
 import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, derefAddrInner, sequenceElemOf, isTrustedStorageDecl, computeProgramDropTable, typeNeedsDropWithFlags, typeDeclDefId, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, Field, Variant, TypeDecl };
@@ -804,8 +804,26 @@ fn declHasRefStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bo
     };
     return false;
 };
+fn isByteBufferStdDef(p: &Program, did: Int) -> Bool ~ {
+    if did < 0 { return false; };
+    bd = defBaseDef(&p.defs, did);
+    li = defBaseLangItem(&p.defs, did);
+    if li is Option::Some {
+        v = (li as Option::Some).value;
+        if v = LangItem::ListLiteral || v = LangItem::StringLiteral { return true; };
+    };
+    ma = defBaseModelAttr(&p.defs, bd);
+    return ma.eqStr("slice") || ma.eqStr("str") || ma.eqStr("list");
+};
 fn typeCarriesAddrStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, t: &Type) -> Bool ~ {
-    if t is Type::TAddr { return true; };
+    if t is Type::TAddr {
+        innerA = Box::unbox((t as Type::TAddr).inner);
+        return innerA is Type::TByte || typeCarriesAddrStep(p, ctorOwner, flags, &innerA);
+    };
+    if t is Type::TBlock { return typeCarriesAddrStep(p, ctorOwner, flags, Box::unbox((t as Type::TBlock).inner)); };
+    if t is Type::TRef { return typeCarriesAddrStep(p, ctorOwner, flags, Box::unbox((t as Type::TRef).inner)); };
+    if t is Type::TMutRef { return typeCarriesAddrStep(p, ctorOwner, flags, Box::unbox((t as Type::TMutRef).inner)); };
+    if t is Type::TUninit { return typeCarriesAddrStep(p, ctorOwner, flags, Box::unbox((t as Type::TUninit).inner)); };
     if t is Type::TArray { return typeCarriesAddrStep(p, ctorOwner, flags, Box::unbox((t as Type::TArray).elem)); };
     if t is Type::TTuple {
         for e in (t as Type::TTuple).elems { if typeCarriesAddrStep(p, ctorOwner, flags, &e) { return true; }; };
@@ -813,8 +831,18 @@ fn typeCarriesAddrStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &Li
     };
     if t is Type::TNamed {
         n = t as Type::TNamed;
+        if n.defId >= 0 {
+            bd = defBaseDef(&p.defs, n.defId);
+            if defHasAttr(&p.defs, n.defId, "erasedBorrow") || defHasAttr(&p.defs, bd, "erasedBorrow") { return true; };
+        };
         at = declIndex(p, namedTypeName(&n.base, &n.args));
-        if at >= 0 && at < size(flags) { return get(flags, at); };
+        if at >= 0 && at < size(flags) && get(flags, at) { return true; };
+        for a in &n.args {
+            if a is GenericArg::TypeArg {
+                ta = (a as GenericArg::TypeArg).ty;
+                if typeCarriesAddrStep(p, ctorOwner, flags, &ta) { return true; };
+            };
+        };
         return false;
     };
     if t is Type::TVariant {
@@ -825,6 +853,24 @@ fn typeCarriesAddrStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &Li
     return false;
 };
 fn declCarriesAddrStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &List<Bool>, d: &TypeDecl) -> Bool ~ {
+    did = if d is TypeDecl::DStruct { (d as TypeDecl::DStruct).defId } else { (d as TypeDecl::DEnum).defId };
+    if did >= 0 {
+        bd = defBaseDef(&p.defs, did);
+        if defHasAttr(&p.defs, did, "erasedBorrow") || defHasAttr(&p.defs, bd, "erasedBorrow") { return true; };
+        if isByteBufferStdDef(p, did) {
+            if d is TypeDecl::DStruct {
+                for f in (d as TypeDecl::DStruct).fields {
+                    if f.ty is Type::TBlock && typeCarriesAddrStep(p, ctorOwner, flags, Box::unbox((f.ty as Type::TBlock).inner)) { return true; };
+                    if f.ty is Type::TAddr {
+                        ia = Box::unbox((f.ty as Type::TAddr).inner);
+                        if !(ia is Type::TByte) && typeCarriesAddrStep(p, ctorOwner, flags, &ia) { return true; };
+                    };
+                    if f.ty is Type::TNamed && typeCarriesAddrStep(p, ctorOwner, flags, &f.ty) { return true; };
+                };
+            };
+            return false;
+        };
+    };
     if d is TypeDecl::DStruct {
         for f in (d as TypeDecl::DStruct).fields { if typeCarriesAddrStep(p, ctorOwner, flags, &f.ty) { return true; }; };
         return false;
@@ -837,6 +883,26 @@ fn declCarriesAddrStep(p: &Program, ctorOwner: &HashMap<String, Int>, flags: &Li
 fn carriesErasedLoanAddrFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
     if !ix.hasErasedBorrow { return false; };
     return typeCarriesAddrStep(p, &ix.ctorOwner, &ix.typeCarriesAddr, t);
+};
+fn fnUsesDynEraseIntrinsic(f: &Function) -> Bool ~ {
+    for blk in &f.blocks {
+        for st in &blk.stmts {
+            if st is Statement::Assign {
+                rv = (st as Statement::Assign).rv;
+                if rv is Rvalue::ListOp {
+                    op = (rv as Rvalue::ListOp).op;
+                    if op is MirIntrinsic::DynRefToAddr || op is MirIntrinsic::DynCheckShared { return true; };
+                };
+            } else if st is Statement::Peek {
+                rv = (st as Statement::Peek).rv;
+                if rv is Rvalue::ListOp {
+                    op = (rv as Rvalue::ListOp).op;
+                    if op is MirIntrinsic::DynRefToAddr || op is MirIntrinsic::DynCheckShared { return true; };
+                };
+            };
+        };
+    };
+    return false;
 };
 fn needsDropFast(p: &Program, ix: &OwnIndex, t: &Type) -> Bool ~ {
     return typeNeedsDropWithFlags(p, &ix.ctorOwner, &ix.typeNeedsDrop, t);
@@ -1097,8 +1163,18 @@ fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
         };
     };
     hasErasedBorrow = false;
-    for d in &p.defs {
-        if defHasAttr(&p.defs, d.id, "erasedBorrow") { hasErasedBorrow = true; };
+    for td in &p.types {
+        tdDid = if td is TypeDecl::DStruct { (td as TypeDecl::DStruct).defId } else { (td as TypeDecl::DEnum).defId };
+        if tdDid >= 0 {
+            tdBd = defBaseDef(&p.defs, tdDid);
+            if defHasAttr(&p.defs, tdDid, "erasedBorrow") || defHasAttr(&p.defs, tdBd, "erasedBorrow") { hasErasedBorrow = true; };
+        };
+    };
+    if !hasErasedBorrow {
+        if fnUsesDynEraseIntrinsic(&p.entry) { hasErasedBorrow = true; };
+        for pf in &p.functions {
+            if !hasErasedBorrow && fnUsesDynEraseIntrinsic(pf) { hasErasedBorrow = true; };
+        };
     };
     typeCarriesAddr = makeBools(nt, false);
     if hasErasedBorrow {
