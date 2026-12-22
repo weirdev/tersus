@@ -5,7 +5,7 @@ import parser::syntax::syntax as ps;
 import data::codec::codec { FnContract, GenericArg, Lifetime, ParamKind, Size, Token, Type, closureModeTag, pushIntDigits, pushQuotedBytes, wordKindSigned, wordKindBits, renderRegionForName, renderLifetimeForName, renderInterfaceForName, floatKindWire };
 import elaborate::records { codecSizeAt, codecTypeAt, listItems, nameText, nodeIn, nodeRef };
 import elaborate::state { TyKind, intText };
-import elaborate::lowerstate { Binding, EnvRec, LBlock, LDecl, LowSt, Op, Rv, Step, Stmt, Term, Visible, hasText, intAt, lwCat, lwCatStr, lwSort, lwSp, lwStrCat, lwTextAt, lwTextLess, noVisible };
+import elaborate::lowerstate { Binding, EnvRec, LBlock, LDecl, LRv, LStmt, LowSt, Op, Rv, Step, Stmt, Term, Visible, cloneLRv, cloneOp, cloneOps, hasText, intAt, lwCat, lwCatStr, lwSort, lwSp, lwStrCat, lwTextAt, lwTextLess, noOp, noVisible };
 fn stmtRef(src: &List<AstNode>, i: Int) -> Option<&AstStatement> from src ~ {
     if i < 0 || i >= size(src) { return Option::None; };
     if get(src, i) is AstNode::Statement { return Option::Some { value: &(get(src, i) as AstNode::Statement).value }; };
@@ -163,23 +163,23 @@ fn varNameOf(src: &List<AstNode>, e: Int) -> String ~ {
     if x is AstExpression::Var { return nameText(src, (x as AstExpression::Var).n); };
     return String::new();
 };
+fn pushConstBody(out: &mut String, o: &Op) -> Int writes(out) ~ {
+    if o.isFn {
+        d0 = out.pushStrView("fn ");
+        return pushQuotedBytes(out, &o.c);
+    };
+    return out.pushStr(&o.c);
+};
 fn pushOpText(out: &mut String, o: &Op) -> Int writes(out) ~ {
     if o.k = 0 { d0 = out.pushStrView("copy "); return pushIntDigits(out, o.l); };
     if o.k = 1 { d0 = out.pushStrView("move "); return pushIntDigits(out, o.l); };
     d0 = out.pushStrView("const ");
-    return out.pushStr(&o.c);
+    return pushConstBody(out, o);
 };
-fn opText(o: &Op) -> String ~ {
-    out = String::new();
-    d = pushOpText(&mut out, o);
-    return out;
-};
-fn copyOp(l: Int) -> Op ~ { return Op { k: 0, l: l, c: String::new(), isList: false, bytes: false }; };
-fn constOp(c: String) -> Op ~ { return Op { k: 2, l: 0 - 1, c: c, isList: false, bytes: false }; };
+fn copyOp(l: Int) -> Op ~ { return Op { k: 0, l: l, c: String::new(), isList: false, bytes: false, isFn: false }; };
+fn constOp(c: String) -> Op ~ { return Op { k: 2, l: 0 - 1, c: c, isList: false, bytes: false, isFn: false }; };
 fn fnConst(name: &String) -> Op ~ {
-    out = String::fromStr("fn ");
-    d = pushQuotedBytes(&mut out, name);
-    return constOp(out);
+    return Op { k: 2, l: 0 - 1, c: clone(*name), isList: false, bytes: false, isFn: true };
 };
 fn pushOpsText(out: &mut String, ops: &List<Op>) -> Int writes(out) ~ {
     d0 = pushIntDigits(out, size(ops));
@@ -188,11 +188,6 @@ fn pushOpsText(out: &mut String, ops: &List<Op>) -> Int writes(out) ~ {
         d2 = pushOpText(out, o);
     };
     return 0;
-};
-fn opsText(ops: &List<Op>) -> String ~ {
-    out = String::new();
-    d = pushOpsText(&mut out, ops);
-    return out;
 };
 fn pushStepsText(out: &mut String, steps: &List<Step>) -> Int writes(out) ~ {
     d0 = pushIntDigits(out, size(steps));
@@ -212,13 +207,7 @@ fn pushStepsText(out: &mut String, steps: &List<Step>) -> Int writes(out) ~ {
     };
     return 0;
 };
-fn stepsText(steps: &List<Step>) -> String ~ {
-    out = String::new();
-    d = pushStepsText(&mut out, steps);
-    return out;
-};
-fn textRv(text: String) -> Rv ~ { return Rv { k: 0, text: text, name: String::new(), field: String::new(), op: copyOp(0 - 1), root: 0 - 1, steps: [], mutable: false, readsPack: false, packLocal: 0 - 1 }; };
-fn useRv(o: Op) -> Rv ~ { return Rv { k: 4, text: String::new(), name: String::new(), field: String::new(), op: o, root: 0 - 1, steps: [], mutable: false, readsPack: false, packLocal: 0 - 1 }; };
+fn useRv(o: Op) -> Rv ~ { return Rv { kind: LRv::Use { op: o }, readsPack: false, packLocal: 0 - 1 }; };
 fn listRv<'a>(word: Str<'a>, ops: &List<Op>) -> Rv ~ {
     rp = false;
     pl = 0 - 1;
@@ -226,61 +215,24 @@ fn listRv<'a>(word: Str<'a>, ops: &List<Op>) -> Rv ~ {
         rp = true;
         pl = get(ops, 0).l;
     };
-    out = String::new();
-    d0 = out.pushStrView("listop ");
-    d1 = out.pushStrView(word);
-    d2 = out.pushByte(toByte(32));
-    d3 = pushOpsText(&mut out, ops);
-    base = textRv(out);
-    base.readsPack = rp;
-    base.packLocal = pl;
-    return base;
+    return Rv { kind: LRv::ListOp { opName: word.toString(), ops: cloneOps(ops) }, readsPack: rp, packLocal: pl };
 };
 fn binaryRv<'a>(word: Str<'a>, a: &Op, b: &Op) -> Rv ~ {
-    out = String::new();
-    d0 = out.pushStrView("binary ");
-    d1 = out.pushStrView(word);
-    d2 = out.pushByte(toByte(32));
-    d3 = pushOpText(&mut out, a);
-    d4 = out.pushByte(toByte(32));
-    d5 = pushOpText(&mut out, b);
-    return textRv(out);
+    return Rv { kind: LRv::Binary { opName: word.toString(), a: cloneOp(a), b: cloneOp(b) }, readsPack: false, packLocal: 0 - 1 };
 };
 fn unaryRv<'a>(word: Str<'a>, a: &Op) -> Rv ~ {
-    out = String::new();
-    d0 = out.pushStrView(word);
-    d1 = out.pushByte(toByte(32));
-    d2 = pushOpText(&mut out, a);
-    return textRv(out);
+    return Rv { kind: LRv::Unary { opName: word.toString(), op: cloneOp(a) }, readsPack: false, packLocal: 0 - 1 };
 };
 
 // makedata NAME with fields named by names and given by ops
 fn makeDataRv(name: String, names: &List<String>, ops: &List<Op>) -> Rv ~ {
-    n = size(names);
-    if size(ops) < n { n = size(ops); };
-    text = String::new();
-    d0 = pushIntDigits(&mut text, n);
-    i = 0;
-    while i < n [{ affirm i >= 0; }] shrinks n - i {
-        d1 = text.pushByte(toByte(32));
-        d2 = pushQuotedBytes(&mut text, &get(names, i));
-        d3 = text.pushByte(toByte(32));
-        d4 = pushOpText(&mut text, &get(ops, i));
-        i = i + 1;
-    };
-    return Rv { k: 1, text: text, name: name, field: String::new(), op: copyOp(0 - 1), root: 0 - 1, steps: [], mutable: false, readsPack: false, packLocal: 0 - 1 };
+    return Rv { kind: LRv::MakeData { name: name, fields: clone(*names), ops: cloneOps(ops) }, readsPack: false, packLocal: 0 - 1 };
 };
 fn makeTupleRv(ops: &List<Op>) -> Rv ~ {
-    out = String::fromStr("maketuple ");
-    d = pushOpsText(&mut out, ops);
-    return textRv(out);
+    return Rv { kind: LRv::MakeTuple { ops: cloneOps(ops) }, readsPack: false, packLocal: 0 - 1 };
 };
 fn tupleIndexRv(o: &Op, index: Int) -> Rv ~ {
-    out = String::fromStr("tupleindex ");
-    d0 = pushOpText(&mut out, o);
-    d1 = out.pushByte(toByte(32));
-    d2 = pushIntDigits(&mut out, index);
-    return textRv(out);
+    return Rv { kind: LRv::TupleIndex { op: cloneOp(o), index: index }, readsPack: false, packLocal: 0 - 1 };
 };
 fn pairRvOf(x: Int, y: Int) -> Rv ~ {
     ops = [copyOp(x), copyOp(y)];
@@ -290,57 +242,128 @@ fn readFieldRv(o: Op, name: String, field: String) -> Rv ~ {
     rp = o.k = 0 && name.eqStr("$pack");
     pl = 0 - 1;
     if rp { pl = o.l; };
-    return Rv { k: 2, text: String::new(), name: name, field: field, op: o, root: 0 - 1, steps: [], mutable: false, readsPack: rp, packLocal: pl };
+    return Rv { kind: LRv::ReadField { op: o, name: name, field: field }, readsPack: rp, packLocal: pl };
 };
 fn borrowRv(root: Int, steps: List<Step>, mutable: Bool) -> Rv ~ {
     rp = size(&steps) > 0 && ((get(&steps, 0).isField && get(&steps, 0).ctor.eqStr("$pack")) || (!get(&steps, 0).isField && !get(&steps, 0).isTuple));
     pl = 0 - 1;
     if rp { pl = root; };
-    return Rv { k: 3, text: String::new(), name: String::new(), field: String::new(), op: copyOp(0 - 1), root: root, steps: steps, mutable: mutable, readsPack: rp, packLocal: pl };
+    return Rv { kind: LRv::Borrow { root: root, steps: steps, mutable: mutable }, readsPack: rp, packLocal: pl };
 };
-fn rvText(rv: &Rv) -> String ~ {
-    if rv.k = 1 {
-        out = String::fromStr("makedata ");
-        d0 = pushQuotedBytes(&mut out, &rv.name);
-        d1 = out.pushByte(toByte(32));
-        d2 = out.pushStr(&rv.text);
-        return out;
+fn isVariantRv(o: Op, variant: String) -> Rv ~ {
+    return Rv { kind: LRv::IsVariant { op: o, variant: variant }, readsPack: false, packLocal: 0 - 1 };
+};
+fn asVariantRv(o: Op, variant: String) -> Rv ~ {
+    return Rv { kind: LRv::AsVariant { op: o, variant: variant }, readsPack: false, packLocal: 0 - 1 };
+};
+fn packClosureRv(capture: Int, thunk: Op) -> Rv ~ {
+    return Rv { kind: LRv::PackClosure { capture: capture, thunk: thunk }, readsPack: false, packLocal: 0 - 1 };
+};
+fn pushRvText(out: &mut String, rv: &LRv) -> Int writes(out) ~ {
+    match rv {
+        LRv::Use { op: o } => {
+            d0 = out.pushStrView("use ");
+            return pushOpText(out, &o);
+        },
+        LRv::MakeData { name: name, fields: fields, ops: ops } => {
+            n = size(&fields);
+            if size(&ops) < n { n = size(&ops); };
+            d0 = out.pushStrView("makedata ");
+            d1 = pushQuotedBytes(out, &name);
+            d2 = out.pushByte(toByte(32));
+            d3 = pushIntDigits(out, n);
+            i = 0;
+            while i < n [{ affirm i >= 0; }] shrinks n - i {
+                d4 = out.pushByte(toByte(32));
+                d5 = pushQuotedBytes(out, &get(fields, i));
+                d6 = out.pushByte(toByte(32));
+                d7 = pushOpText(out, &get(ops, i));
+                i = i + 1;
+            };
+            return 0;
+        },
+        LRv::ReadField { op: o, name: name, field: field } => {
+            d0 = out.pushStrView("readfield ");
+            d1 = pushOpText(out, &o);
+            d2 = out.pushByte(toByte(32));
+            d3 = pushQuotedBytes(out, &name);
+            d4 = out.pushByte(toByte(32));
+            return pushQuotedBytes(out, &field);
+        },
+        LRv::Borrow { root: root, steps: steps, mutable: mutable } => {
+            if mutable { d0 = out.pushStrView("borrowmut "); } else { d0 = out.pushStrView("borrow "); };
+            d1 = pushIntDigits(out, root);
+            d2 = out.pushByte(toByte(32));
+            return pushStepsText(out, &steps);
+        },
+        LRv::Unary { opName: opName, op: o } => {
+            d0 = out.pushStr(&opName);
+            d1 = out.pushByte(toByte(32));
+            return pushOpText(out, &o);
+        },
+        LRv::Binary { opName: opName, a: a, b: b } => {
+            d0 = out.pushStrView("binary ");
+            d1 = out.pushStr(&opName);
+            d2 = out.pushByte(toByte(32));
+            d3 = pushOpText(out, &a);
+            d4 = out.pushByte(toByte(32));
+            return pushOpText(out, &b);
+        },
+        LRv::ListOp { opName: opName, ops: ops } => {
+            d0 = out.pushStrView("listop ");
+            d1 = out.pushStr(&opName);
+            d2 = out.pushByte(toByte(32));
+            return pushOpsText(out, &ops);
+        },
+        LRv::MakeTuple { ops: ops } => {
+            d0 = out.pushStrView("maketuple ");
+            return pushOpsText(out, &ops);
+        },
+        LRv::TupleIndex { op: o, index: index } => {
+            d0 = out.pushStrView("tupleindex ");
+            d1 = pushOpText(out, &o);
+            d2 = out.pushByte(toByte(32));
+            return pushIntDigits(out, index);
+        },
+        LRv::IsVariant { op: o, variant: variant } => {
+            d0 = out.pushStrView("isvariant ");
+            d1 = pushOpText(out, &o);
+            d2 = out.pushByte(toByte(32));
+            return pushQuotedBytes(out, &variant);
+        },
+        LRv::AsVariant { op: o, variant: variant } => {
+            d0 = out.pushStrView("asvariant ");
+            d1 = pushOpText(out, &o);
+            d2 = out.pushByte(toByte(32));
+            return pushQuotedBytes(out, &variant);
+        },
+        LRv::PackClosure { capture: capture, thunk: thunk } => {
+            d0 = out.pushStrView("packclosure move ");
+            d1 = pushIntDigits(out, capture);
+            d2 = out.pushByte(toByte(32));
+            return pushOpText(out, &thunk);
+        },
     };
-    if rv.k = 2 {
-        out = String::fromStr("readfield ");
-        d0 = pushOpText(&mut out, &rv.op);
-        d1 = out.pushByte(toByte(32));
-        d2 = pushQuotedBytes(&mut out, &rv.name);
-        d3 = out.pushByte(toByte(32));
-        d4 = pushQuotedBytes(&mut out, &rv.field);
-        return out;
-    };
-    if rv.k = 3 {
-        out = String::new();
-        if rv.mutable { d0 = out.pushStrView("borrowmut "); } else { d0 = out.pushStrView("borrow "); };
-        d1 = pushIntDigits(&mut out, rv.root);
-        d2 = out.pushByte(toByte(32));
-        d3 = pushStepsText(&mut out, &rv.steps);
-        return out;
-    };
-    if rv.k = 4 {
-        out = String::fromStr("use ");
-        d = pushOpText(&mut out, &rv.op);
-        return out;
-    };
-    return clone(rv.text);
+    return 0;
 };
 fn assignStmt(dest: Int, rv: &Rv) -> Stmt ~ {
-    if rv.k = 1 { return Stmt { k: 1, a: dest, c: 0 - 1, pay: 0 - 1, name: clone(rv.name), field: String::new(), text: clone(rv.text), readsPack: false, packLocal: 0 - 1 }; };
-    if rv.k = 2 {
-        read = 0 - 1;
-        if rv.op.k = 0 || rv.op.k = 1 { read = rv.op.l; };
-        return Stmt { k: 2, a: dest, c: read, pay: 0 - 1, name: clone(rv.name), field: clone(rv.field), text: opText(&rv.op), readsPack: rv.readsPack, packLocal: rv.packLocal };
-    };
-    return Stmt { k: 0, a: dest, c: 0 - 1, pay: 0 - 1, name: String::new(), field: String::new(), text: lwSp(lwSp(String::fromStr("assign"), intText(dest)), rvText(rv)), readsPack: rv.readsPack, packLocal: rv.packLocal };
+    nr = (rv.kind is LRv::MakeData) || (rv.kind is LRv::ReadField);
+    return Stmt { kind: LStmt::Assign { dest: dest, rv: cloneLRv(&rv.kind), needsResolve: nr }, readsPack: rv.readsPack, packLocal: rv.packLocal };
+};
+fn assignRefUseStmt(root: Int, steps: List<Step>, op: Op) -> Stmt ~ {
+    return Stmt { kind: LStmt::AssignRefUse { root: root, steps: steps, op: op }, readsPack: false, packLocal: 0 - 1 };
+};
+fn assignRefListOpStmt(root: Int, steps: List<Step>, opName: String, ops: List<Op>) -> Stmt ~ {
+    return Stmt { kind: LStmt::AssignRefListOp { root: root, steps: steps, opName: opName, ops: ops }, readsPack: false, packLocal: 0 - 1 };
+};
+fn scopeEndStmt(guardLocal: Int, locals: List<Int>) -> Stmt ~ {
+    return Stmt { kind: LStmt::ScopeEnd { guardLocal: guardLocal, locals: locals }, readsPack: false, packLocal: 0 - 1 };
 };
 fn ghostStmt(kind: Int, env: Int, pay: Int, text: String) -> Stmt ~ {
-    return Stmt { k: 3, a: kind, c: env, pay: pay, name: String::new(), field: String::new(), text: text, readsPack: false, packLocal: 0 - 1 };
+    return Stmt { kind: LStmt::Ghost { kind: kind, env: env, pay: pay, text: text }, readsPack: false, packLocal: 0 - 1 };
+};
+fn awaitSiteStmt(fut: Int, dest: Int, futTy: Int, callee: String, pollTy: Int, outTy: Int) -> Stmt ~ {
+    return Stmt { kind: LStmt::Await { fut: fut, dest: dest, futTy: futTy, callee: callee, pollTy: pollTy, outTy: outTy }, readsPack: false, packLocal: 0 - 1 };
 };
 
 // Haskell's show of a String (showLitChar), for the words of a refusal: a name is its code points
@@ -527,7 +550,7 @@ fn setDecl(locals: List<LDecl>, l: Int, d: LDecl) -> List<LDecl> ~ {
     locals.set(l, d); return locals;
 };
 fn setBlock(blocks: List<LBlock>, i: Int, blk: LBlock) -> List<LBlock> ~ {
-    while size(blocks) <= i ~ { blocks.push(LBlock { present: false, stmts: [], term: Term { k: 4, text: String::new(), x: 0 - 1, y: 0 - 1 } }); };
+    while size(blocks) <= i ~ { blocks.push(LBlock { present: false, stmts: [], term: unreachableTerm() }); };
     if i < 0 { return blocks; };
     blocks.set(i, blk); return blocks;
 };
@@ -673,7 +696,7 @@ fn packReadMark(ls: LowSt) -> LowSt ~ {
 // (does nothing after a return, where nothing can run; a read of the pack of a variadic function is marked first)
 fn emitStmt(ls: LowSt, s: Stmt) -> LowSt ~ {
     if !ls.bHasOpen { return ls; };
-    if ls.bHasPlace && s.k != 3 && s.readsPack {
+    if ls.bHasPlace && !(s.kind is LStmt::Ghost) && s.readsPack {
         pack = packLocalOf(&ls);
         if pack >= 0 && s.packLocal = pack { ls = packReadMark(ls); };
     };
@@ -691,9 +714,12 @@ fn terminate(ls: LowSt, t: Term) -> LowSt ~ {
     ls.bHasOpen = false;
     return ls;
 };
-fn gotoTerm(x: Int) -> Term ~ { return Term { k: 0, text: String::new(), x: x, y: 0 - 1 }; };
-fn returnTerm() -> Term ~ { return Term { k: 3, text: String::new(), x: 0 - 1, y: 0 - 1 }; };
-fn unreachableTerm() -> Term ~ { return Term { k: 4, text: String::new(), x: 0 - 1, y: 0 - 1 }; };
+fn gotoTerm(x: Int) -> Term ~ { return Term { k: 0, x: x, y: 0 - 1, dest: 0 - 1, op: noOp(), args: [] }; };
+fn switchTerm(op: Op, x: Int, y: Int) -> Term ~ { return Term { k: 1, x: x, y: y, dest: 0 - 1, op: op, args: [] }; };
+fn callTerm(callee: Op, args: List<Op>, dest: Int, x: Int) -> Term ~ { return Term { k: 2, x: x, y: 0 - 1, dest: dest, op: callee, args: args }; };
+fn returnTerm() -> Term ~ { return Term { k: 3, x: 0 - 1, y: 0 - 1, dest: 0 - 1, op: noOp(), args: [] }; };
+fn unreachableTerm() -> Term ~ { return Term { k: 4, x: 0 - 1, y: 0 - 1, dest: 0 - 1, op: noOp(), args: [] }; };
+fn awaitTerm(next: Int, siteIdx: Int) -> Term ~ { return Term { k: 5, x: next, y: siteIdx, dest: 0 - 1, op: noOp(), args: [] }; };
 fn positionStmt(line: Int, col: Int) -> Stmt ~ { return ghostStmt(4, 0 - 1, 0 - 1, lwSp(intText(line), intText(col))); };
 
 // (a block starts with the place of the statement it continues)

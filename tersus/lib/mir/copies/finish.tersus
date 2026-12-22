@@ -3,7 +3,7 @@ import std::core::storage { listPopValue };
 import std::core::types { Option };
 import data::ast::ast { AstNode };
 import data::meta::meta { FnKind, FnMeta, hasMirAttr, hasMirModelAttr };
-import data::defs::defs { DefEntry, DefKind, LangItem, defIsTraitStub, defIsTraitCheck, defNameByLangItem, defOwner, defCanonicalName, defBoundCallMap, defFnIndexMap, defKindFromFnKind, registerMonoFnDef };
+import data::defs::defs { DefEntry, DefKind, LangItem, defIsTraitStub, defIsTraitCheck, defNameByLangItem, defOwner, defCanonicalName, defBoundCallMap, defFnIndexMap, defKindFromFnKind, registerMonoFnDef, defBaseDef, defCoroFutureForFn, defIsCoroFuture, defTypeIndexMap };
 import mir::full::read { noFunction };
 import mir::full::full { FullProgram, FullFunction, FullBlock, FullRecord, normalizeFunctionAssocWithSys, normalizeRecordAssocWithSys };
 import mir::full::environments { functionEntry, replaceEnvBase };
@@ -136,71 +136,65 @@ fn refusedBody(program: &FullProgram, ix: &FinishIndex, kept: &HashSet<String>, 
     for n in refs { if refusedRef(program, ix, kept, n) { return true; }; };
     return false;
 };
-fn asyncSanitizeNameFinish(name: &String) -> String ~ {
-    out = [];
-    for b in &name.bytes {
-        c = toInt(b);
-        if c = 60 || c = 62 || c = 58 || c = 32 || c = 91 || c = 93 || c = 44 || c = 40 || c = 41 || c = 38 {
-            out.push(toByte(36));
-        } else {
-            out.push(b);
-        };
+fn genericStructHoldsRefField(toks: &List<Token>) -> Bool ~ {
+    if !wordIs(toks, 0, "generic") { return false; };
+    nP = numberAt(toks, 2);
+    if nP < 0 { return false; };
+    fAt = 3 + 2 * nP;
+    nF = numberAt(toks, fAt);
+    if nF <= 0 { return false; };
+    at = fAt + 1;
+    for fi in 0..nF {
+        if at + 1 >= size(toks) { return false; };
+        // Coroutine futures store only borrowed params besides `spec`/`state`.
+        fnm = textStrAt(toks, at);
+        if !fnm.same("spec") && !fnm.same("state") { return true; };
+        if isRefAt(toks, at + 1) { return true; };
+        te = typeEnd(toks, at + 1);
+        if te <= at + 1 { return false; };
+        at = te;
     };
-    return String { bytes: out };
+    return false;
 };
 fn collectRefHoldingGenericFutures(program: &FullProgram) -> HashSet<String> ~ {
     out = HashSet::new();
+    typeDefIdx = defTypeIndexMap(&program.defs);
     for gi in 0..size(&program.generics) {
         g = &get(program.generics, gi);
-        if (*g).name.endsWith("$Future") && wordIs(&(*g).tokens, 0, "generic") {
-            nP = numberAt(&(*g).tokens, 2);
-            if nP >= 0 {
-                fAt = 3 + 2 * nP;
-                fc = numberAt(&(*g).tokens, fAt);
-                p = fAt + 1;
-                hasRef = false;
-                if fc > 0 {
-                    for j in 0..fc {
-                        if p < size(&(*g).tokens) {
-                            fnm = textStrAt(&(*g).tokens, p);
-                            if !fnm.same("spec") && !fnm.same("state") {
-                                hasRef = true;
-                            } else if p + 1 < size(&(*g).tokens) && isRefAt(&(*g).tokens, p + 1) {
-                                hasRef = true;
-                            };
-                            end = typeEnd(&(*g).tokens, p + 1);
-                            if end > p + 1 { p = end; } else { p = size(&(*g).tokens); };
-                        };
-                    };
-                };
-                if hasRef {
-                    out.insertBorrowed(&(*g).name);
-                };
-            };
+        did = if (*g).defId >= 0 { (*g).defId } else { HashMap::lookup(&typeDefIdx, &(*g).name, 0 - 1) };
+        if defIsCoroFuture(&program.defs, did) && genericStructHoldsRefField(&(*g).tokens) {
+            out.insertBorrowed(&(*g).name);
         };
     };
     return out;
 };
-fn isRefHoldingCoroFn(refFuts: &HashSet<String>, fnName: &String, isTraitImpl: Bool) -> Bool ~ {
+fn coroFutureOwned(defs: &List<DefEntry>, did: Int) -> Bool ~ {
+    if did < 0 || did >= size(defs) { return false; };
+    own = get(defs, did).owner;
+    if own >= 0 && own < size(defs) && defIsCoroFuture(defs, own) { return true; };
+    base = defBaseDef(defs, did);
+    if base < 0 || base >= size(defs) || base = did { return false; };
+    bOwn = get(defs, base).owner;
+    return bOwn >= 0 && bOwn < size(defs) && defIsCoroFuture(defs, bOwn);
+};
+fn isTraitImplKind(k: DefKind) -> Bool ~ {
+    return k = DefKind::TraitImpl || k = DefKind::TraitCheck || k = DefKind::TraitStub;
+};
+fn isRefHoldingCoroFn(program: &FullProgram, ix: &FinishIndex, refFuts: &HashSet<String>, fnDefId: Int, fnName: &String, isTraitImpl: Bool) -> Bool ~ {
     if refFuts.size() = 0 { return false; };
-    n = size(&(*fnName).bytes);
-    if n > 12 && get(&(*fnName).bytes, 0) = toByte(60) && (*fnName).endsWith("::poll") {
-        asIdx = (*fnName).findStr("$Future as ", 0);
-        if asIdx >= 1 && asIdx + 7 <= n {
-            asCand = (*fnName).sub(1, asIdx + 7);
-            if refFuts.contains(&asCand) { return true; };
-        };
+    did = if fnDefId >= 0 { fnDefId } else { HashMap::lookup(&ix.fnDefs, fnName, 0 - 1) };
+    if did < 0 || did >= size(&program.defs) { return false; };
+    if coroFutureOwned(&program.defs, did) {
+        // Only `poll` (and `spec` on `Future for X::spec` checks) drop; `<X as Future>::spec` keeps its body.
+        isPoll = (*fnName).endsWith("::poll");
+        isCheckSpec = (*fnName).endsWith("::spec") && size(&(*fnName).bytes) > 0 && get(&(*fnName).bytes, 0) != toByte(60);
+        if !isPoll && !isCheckSpec { return false; };
+    } else if isTraitImpl || isTraitImplKind(get(&program.defs, did).kind) {
+        // Async trait-impl constructors keep their bodies so their contracts are still checked.
+        return false;
     };
-    if (*fnName).endsWith("$Future::poll") && n > 18 {
-        forIdx = (*fnName).findStr(" for ", 0);
-        if forIdx >= 0 && forIdx + 5 < n - 6 {
-            forCand = (*fnName).sub(forIdx + 5, n - 6);
-            if refFuts.contains(&forCand) { return true; };
-        };
-    };
-    if isTraitImpl { return false; };
-    futCand = asyncSanitizeNameFinish(fnName).concatStr("$Future");
-    return HashSet::contains(refFuts, &futCand);
+    futName = defCoroFutureForFn(&program.defs, did);
+    return size(&futName.bytes) > 0 && refFuts.contains(&futName);
 };
 fn retained(program: &FullProgram, ix: &FinishIndex, used: &HashSet<String>, made: &List<CopyMade>) -> HashSet<String> ~ {
     refFuts = collectRefHoldingGenericFutures(program);
@@ -214,15 +208,17 @@ fn retained(program: &FullProgram, ix: &FinishIndex, used: &HashSet<String>, mad
     for bi0 in 0..size(&program.bounded) {
         b = &get(program.bounded, bi0);
         isExactCheck = false;
+        fnDefIdB = (*b).defId;
         isTraitImpl = false;
         fnIdxB = ix.functions.lookupIndex(&(*b).name);
         bi = if fnIdxB >= 0 { *ix.functions.valueRefAt(fnIdxB) } else { 0 - 1 };
         if bi >= 0 && bi < size(&program.functions) {
             bf0 = &get(program.functions, bi);
             isExactCheck = hasMirAttr(&(*bf0).meta.attrs, "exact_eq_check");
+            if fnDefIdB < 0 { fnDefIdB = (*bf0).defId; };
             isTraitImpl = (*bf0).meta.kind = FnKind::TraitImpl;
         };
-        dropRefCoro = HashSet::contains(&madeGenerics, &(*b).name) && isRefHoldingCoroFn(&refFuts, &(*b).name, isTraitImpl);
+        dropRefCoro = HashSet::contains(&madeGenerics, &(*b).name) && isRefHoldingCoroFn(program, ix, &refFuts, fnDefIdB, &(*b).name, isTraitImpl);
         if (HashSet::contains(used, &(*b).name) || isExactCheck) && !isStubFn(program, ix, &(*b).name) && !HashSet::contains(&ix.lifted, &(*b).name) && HashMap::contains(&ix.functions, &(*b).name) && !dropRefCoro {
             pool.push(clone((*b).name)); refs.push(bodyNames(program, ix, b)); kept.insertBorrowed(&(*b).name);
         };

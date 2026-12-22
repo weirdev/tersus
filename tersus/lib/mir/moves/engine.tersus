@@ -2,6 +2,7 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token };
+import data::defs::defs { defCoroFutureForStateName };
 import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicFromStr, mirIntrinsicFromWord, isListMutationIntrinsic, mirIntrinsicIsPassThrough, mirIntrinsicIsCarry, mirIntrinsicIsSlotRead, mirIntrinsicIsReadOut };
 import data::meta::meta { LocalKind, FnKind, mirModelAttr };
 import mir::full::full { FullBlock };
@@ -1195,7 +1196,7 @@ fn assignListLoans(
         if sr is Option::Some && isCoroutinePollState(mp, cache, fnInfo, ty) {
             srId = (sr as Option::Some).value;
             swapTargets = assignRefTargets(fnInfo, st1, srId, []);
-            if isCoroutineSelfStateTargets(fnInfo, &swapTargets, ty)
+            if isCoroutineSelfStateTargets(mp, fnInfo, &swapTargets, ty)
                 && swapReplacementOnlyIncoming(st1, line, rvPos) {
                 inc = [incomingRoot()];
                 fl = putRefFieldLoans(mp, cache, ty, clone(clearedFields), d, &inc);
@@ -1224,12 +1225,9 @@ fn isFieldStep<'a>(s: &Step, owner: &String, field: Str<'a>) -> Bool ~ {
 fn isCoroutinePollState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, ty: &List<Token>) -> Bool ~ {
     if size(ty) < 2 || !wordIs(ty, 0, "named") { return false; };
     stateName = &(*(&get(ty, 1))).text;
-    nLen = size(&(*stateName).bytes);
-    if nLen <= 6 || !(*stateName).endsWith("$State") { return false; };
+    futName = defCoroFutureForStateName(&mp.defs, &mp.typeDefIds, stateName);
+    if size(&futName.bytes) = 0 { return false; };
     if cachedMayHoldUpdate(mp, cache, ty) { return false; };
-    futName = String { bytes: List::withCapacity(nLen + 1) };
-    df0 = futName.pushStrView((*stateName).sub(0, nLen - 6));
-    df1 = futName.pushStrView("$Future");
     if size(&fnInfo.params) = 0 { return false; };
     selfP = get(&fnInfo.params, 0);
     if !intListContains(&fnInfo.mutBorrowed, selfP) { return false; };
@@ -1256,7 +1254,7 @@ fn isCoroutinePollState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, ty
             for vi in 0..size(&(*sd).enumVariants) {
                 vr = &get((*sd).enumVariants, vi);
                 for fi2 in 0..size(&(*vr).fields) {
-                    if isHiddenAsyncProjType(&(*(&get((*vr).fields, fi2))).ty) { return true; };
+                    if isHiddenAsyncProjType(&mp.defs, &mp.traitDefIds, &(*(&get((*vr).fields, fi2))).ty) { return true; };
                 };
             };
         };
@@ -1264,15 +1262,12 @@ fn isCoroutinePollState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, ty
     return false;
 };
 
-fn isCoroutineSelfStateTargets(fnInfo: &FnInfo, targets: &List<Place>, stateTy: &List<Token>) -> Bool ~ {
+fn isCoroutineSelfStateTargets(mp: &MoveProgram, fnInfo: &FnInfo, targets: &List<Place>, stateTy: &List<Token>) -> Bool ~ {
     if size(targets) != 1 || size(&fnInfo.params) = 0 { return false; };
     if size(stateTy) < 2 || !wordIs(stateTy, 0, "named") { return false; };
     stateName = &(*(&get(stateTy, 1))).text;
-    nLen = size(&(*stateName).bytes);
-    if nLen <= 6 || !(*stateName).endsWith("$State") { return false; };
-    futName = String { bytes: List::withCapacity(nLen + 1) };
-    df0 = futName.pushStrView((*stateName).sub(0, nLen - 6));
-    df1 = futName.pushStrView("$Future");
+    futName = defCoroFutureForStateName(&mp.defs, &mp.typeDefIds, stateName);
+    if size(&futName.bytes) = 0 { return false; };
     selfP = get(&fnInfo.params, 0);
     t = &get(targets, 0);
     if (*t).root != selfP || size(&(*t).steps) != 1 { return false; };
@@ -2271,7 +2266,7 @@ fn assignStmt(
             };
             if collectErrs {
                 coroStateSwap = isCoroutinePollState(mp, cache, fnInfo, ty)
-                    && isCoroutineSelfStateTargets(fnInfo, &swapTargets, ty)
+                    && isCoroutineSelfStateTargets(mp, fnInfo, &swapTargets, ty)
                     && swapReplacementOnlyIncoming(&st1, line, rvPos);
                 if cachedRefContents(mp, cache, ty) && !coroStateSwap {
                     outErrs.push(message(fnInfo, pos, String::fromStr("mem::replace requires a value type known not to hold references")));
@@ -2560,7 +2555,7 @@ fn updatePlaceErrors(
                     pv = (pt as Option::Some).value;
                     coroSwapOk = isSwap
                         && isCoroutinePollState(mp, cache, fnInfo, &pv)
-                        && isCoroutineSelfStateTargets(fnInfo, targets, &pv)
+                        && isCoroutineSelfStateTargets(mp, fnInfo, targets, &pv)
                         && swapReplacementOnlyIncoming(st1, line, rvPos);
                     if cachedMayHoldRef(mp, cache, &pv) && !coroSwapOk { anyHolds = true; };
                 };
@@ -2576,7 +2571,7 @@ fn updatePlaceErrors(
             srcTy = &(*fnInfo.locals.valueRefAt(sIdx)).ty;
             if cachedMayHoldRef(mp, cache, srcTy) {
                 coroStateWrite = isCoroutinePollState(mp, cache, fnInfo, srcTy)
-                    && isCoroutineSelfStateTargets(fnInfo, targets, srcTy)
+                    && isCoroutineSelfStateTargets(mp, fnInfo, targets, srcTy)
                     && loansOnlyIncoming(st1, srcId);
                 if !coroStateWrite {
                     anyCallers = false;
@@ -3194,7 +3189,7 @@ fn callPostErrors(
         };
     };
 
-    isBoundAsyncProj = (callName is Option::Some) && HashSet::contains(&mp.boundCalls, &(callName as Option::Some).value) && isHiddenAsyncProjType(resultType);
+    isBoundAsyncProj = (callName is Option::Some) && HashSet::contains(&mp.boundCalls, &(callName as Option::Some).value) && isHiddenAsyncProjType(&mp.defs, &mp.traitDefIds, resultType);
     unsourced = [];
     if size(sources) = 0 && cachedMayHoldRef(mp, cache, resultType) && !genericCallee(mp, callName) && !isBoundAsyncProj && !cmTag.eqStr("seqNew") && !cmTag.eqStr("seqWithCapacity") {
         txt = "the loans of ".concatString(describeLocal(fnInfo, dest)).concatStr(" are not modelled: the call gives a value that can hold a reference and is given nothing it could hold or borrow");

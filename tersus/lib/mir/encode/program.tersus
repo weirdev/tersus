@@ -8,7 +8,7 @@ import data::ast::ast { AstNode, AstExpression, AstProof };
 import data::intrinsics::intrinsics { AstPrim, astPrimDeclName };
 import data::codec::codec { Token, closureModeConsumes, quoteName };
 import data::meta::meta { FnKind, hasMirModelAttr };
-import data::defs::defs { defImplNameForCheckNameMap, parseRegionAllocCall };
+import data::defs::defs { DefEntry, defCoroFutureForStateName, defImplNameForCheckNameMap, defIsHiddenAsyncAssoc, defTableHasCoroTypes, defTraitIndexMap, defTypeIndexMap, parseRegionAllocCall };
 import data::validator::validator { ExecutionEnd, LocalBindingPair, ValidatorContext, emptyValidatorContext };
 import mir::full::full { FullProgram };
 import mir::full::records { EnvEntry, beforeText, envEnd, nodeRef };
@@ -520,10 +520,12 @@ fn collectGhostDefsOf(fnInfo: &FnInfo, acc: GhostDefsAcc) -> GhostDefsAcc ~ {
     return out;
 };
 
-fn isHiddenAsyncProjTypeEnc(t: &List<Token>) -> Bool ~ {
+fn isHiddenAsyncProjTypeEnc(defs: &List<DefEntry>, traitDefIds: &HashMap<String, Int>, t: &List<Token>) -> Bool ~ {
     if !wordIs(t, 0, "proj") { return false; };
     se = typeEnd(t, 1);
-    if se <= 1 { return false; };
+    if se <= 1 || se + 2 >= size(t) { return false; };
+    trName = textAt(t, se);
+    tdId = integerAt(t, se + 1).unwrapOr(0 - 1);
     n1 = numberAt(t, se + 2);
     if n1 < 0 { return false; };
     p = se + 3;
@@ -531,20 +533,16 @@ fn isHiddenAsyncProjTypeEnc(t: &List<Token>) -> Bool ~ {
         if p >= 0 { p = argEnd(t, p); };
     };
     if p < 0 || p >= size(t) { return false; };
-    an = &(*(&get(*t, p))).text;
-    return size(&(*an).bytes) > 8 && get(&(*an).bytes, 0) = toByte(36) && (*an).endsWith("$Future");
+    an = textAt(t, p);
+    return defIsHiddenAsyncAssoc(defs, traitDefIds, tdId, &trName, &an);
 };
 
-fn isReadOnlyCoroutineStateSwap(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, dty: &List<Token>) -> Bool ~ {
+fn isReadOnlyCoroutineStateSwap(defs: &List<DefEntry>, typeDefIds: &HashMap<String, Int>, traitDefIds: &HashMap<String, Int>, storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, dty: &List<Token>) -> Bool ~ {
     if size(dty) < 2 || !wordIs(dty, 0, "named") { return false; };
     stateName = &(*(&get(dty, 1))).text;
-    nLen = size(&(*stateName).bytes);
-    if nLen <= 6 || !(*stateName).endsWith("$State") { return false; };
+    futName = defCoroFutureForStateName(defs, typeDefIds, stateName);
+    if size(&futName.bytes) = 0 { return false; };
     if holdsMutRef(storage, table, dty) { return false; };
-    stPre = (*stateName).sub(0, nLen - 6);
-    futName = String { bytes: List::withCapacity(stPre.bytes.len + 7) };
-    df0 = futName.pushStrView(stPre);
-    df1 = futName.pushStrView("$Future");
     if size(&fnInfo.params) = 0 { return false; };
     selfP = get(&fnInfo.params, 0);
     if !intListHas(&fnInfo.mutBorrowed, selfP) { return false; };
@@ -573,7 +571,7 @@ fn isReadOnlyCoroutineStateSwap(storage: &StorageInfo, table: &TypeTable, fnInfo
             for vi in 0..size(&(*sd).enumVariants) {
                 vr = &get((*sd).enumVariants, vi);
                 for fi2 in 0..size(&(*vr).fields) {
-                    if isHiddenAsyncProjTypeEnc(&(*(&get((*vr).fields, fi2))).ty) { return true; };
+                    if isHiddenAsyncProjTypeEnc(defs, traitDefIds, &(*(&get((*vr).fields, fi2))).ty) { return true; };
                 };
             };
         };
@@ -581,7 +579,7 @@ fn isReadOnlyCoroutineStateSwap(storage: &StorageInfo, table: &TypeTable, fnInfo
     return false;
 };
 
-fn fnHasRefSwapRef(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
+fn fnHasRefSwapRef(defs: &List<DefEntry>, typeDefIds: &HashMap<String, Int>, traitDefIds: &HashMap<String, Int>, storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
     if size(&fnInfo.typeParams) > 0 { return false; };
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
@@ -594,7 +592,7 @@ fn fnHasRefSwapRef(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) ->
                         lt = localTypeOf(fnInfo, (dest as Option::Some).value);
                         if lt is Option::Some {
                             dty = (lt as Option::Some).value;
-                            if holdsRefStored(storage, table, &dty) && !isReadOnlyCoroutineStateSwap(storage, table, fnInfo, &dty) { return true; };
+                            if holdsRefStored(storage, table, &dty) && !isReadOnlyCoroutineStateSwap(defs, typeDefIds, traitDefIds, storage, table, fnInfo, &dty) { return true; };
                         };
                     };
                 };
@@ -603,12 +601,15 @@ fn fnHasRefSwapRef(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) ->
     };
     return false;
 };
-fn swapRefHoldsRefError(storage: &StorageInfo, table: &TypeTable, mainInfo: &FnInfo, allFns: &FnTable, sortedFnNames: &List<String>) -> Bool ~ {
-    if fnHasRefSwapRef(storage, table, mainInfo) { return true; };
+fn swapRefHoldsRefError(defs: &List<DefEntry>, storage: &StorageInfo, table: &TypeTable, mainInfo: &FnInfo, allFns: &FnTable, sortedFnNames: &List<String>) -> Bool ~ {
+    hasCoro = defTableHasCoroTypes(defs);
+    let typeDefIds: HashMap<String, Int> = if hasCoro { defTypeIndexMap(defs) } else { HashMap::new() };
+    let traitDefIds: HashMap<String, Int> = if hasCoro { defTraitIndexMap(defs) } else { HashMap::new() };
+    if fnHasRefSwapRef(defs, &typeDefIds, &traitDefIds, storage, table, mainInfo) { return true; };
     for name in sortedFnNames {
         fi = fnTableIndex(allFns, name);
         if fi >= 0 && fi < size(&allFns.items) {
-            if fnHasRefSwapRef(storage, table, &get(allFns.items, fi)) { return true; };
+            if fnHasRefSwapRef(defs, &typeDefIds, &traitDefIds, storage, table, &get(allFns.items, fi)) { return true; };
         };
     };
     return false;
@@ -929,7 +930,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     if size(cyc.bytes) > 0 {
         return coreError("potential recursion through a function value in ".concatString(&cyc));
     };
-    if swapRefHoldsRefError(&storage, &table, &mainInfo, &allFns, &sortedFnNames) {
+    if swapRefHoldsRefError(&prog.defs, &storage, &table, &mainInfo, &allFns, &sortedFnNames) {
         return coreError(String::fromStr("mem::replace requires a value type known not to hold references"));
     };
 

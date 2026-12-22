@@ -21,7 +21,7 @@ import data::ast::ast {
 };
 import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, typeNamedKey, stripImplicitRegionArgs, stripImplicitRegionArgsStringCow };
 import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, langItemTag, langTypeOf, modelTypeOf, wireRoles };
+import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defCoroDoneVariantName, defCoroFutureForFn, defCoroFutureForState, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsCoroFuture, defIsCoroState, defIsCoroType, defIsHiddenAsyncAssoc, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, defRecordAt, defTableHasCoroTypes, defTraitIndexMap, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, langItemTag, langTypeOf, modelTypeOf, wireRoles };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic, mirIntrinsicFromWord, mirIntrinsicWord };
 import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
@@ -38,6 +38,7 @@ import mir::encode::types { TypeTable, buildTypeTable, buildTypeTableFiltered, f
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
 import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, findBlanketTraitCallee, inlineClone };
 import mir::copies::frame { boxedArraySizeAt };
+import mir::copies::finish { collectRefHoldingGenericFutures };
 import mir::copies::transform { opaqueType };
 import mir::copies::worklist { copySources, makeCopiesWithPolicy };
 import mir::reachability::prune { buildReachIndex, listImage, storageImagesWith };
@@ -3426,6 +3427,331 @@ fn testPhase18b() -> String ~ {
     return String::new();
 };
 
+fn findLastMir3Start<'a>(s: Str<'a>) -> Int ~ {
+    n = s.bytes.len;
+    last = 0 - 1;
+    start = 0;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+        if toInt(s.get(i)) = 10 {
+            if s.sub(start, i).same("tersus-mir 3") { last = i + 1; };
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    if start < n && s.sub(start, n).same("tersus-mir 3") { last = n; };
+    return last;
+};
+
+fn collectMatchingDefLines<'a>(s: Str<'a>, fromPos: Int) -> List<String> ~ {
+    let out: List<String> = [];
+    n = s.bytes.len;
+    if fromPos < 0 || fromPos >= n { return out; };
+    start = fromPos;
+    i = fromPos;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm start >= 0; affirm start <= i; }] shrinks n - i {
+        if toInt(s.get(i)) = 10 {
+            ln = s.sub(start, i);
+            if ln.startsWith("def ") && (ln.contains("app$helper$helper$inc$Future") || ln.contains("app$helper$helper$inc$State")) {
+                out.push(ln.toString());
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+    if start < n {
+        ln = s.sub(start, n);
+        if ln.startsWith("def ") && (ln.contains("app$helper$helper$inc$Future") || ln.contains("app$helper$helper$inc$State")) {
+            out.push(ln.toString());
+        };
+    };
+    return out;
+};
+
+fn testPhase18c(f0: &Worker, e0: &Worker, stdRoot: &String, workBase: &String) -> String ~ {
+    baseDef = emptyDefEntry();
+
+    // 1. User types literally named Foo$Future / Bar$State (without $coro* attrs) must NOT be misclassified as coroutines.
+    userDefs = [
+        DefEntry { id: 0, kind: DefKind::Struct, canonicalName: String::fromStr("Foo$Future"), displayName: String::fromStr("Foo$Future"), isGeneric: true, ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::Enum, canonicalName: String::fromStr("Bar$State"), displayName: String::fromStr("Bar$State"), ..clone(baseDef) },
+        DefEntry { id: 2, kind: DefKind::Trait, canonicalName: String::fromStr("PlainTrait"), displayName: String::fromStr("PlainTrait"), ..clone(baseDef) },
+        DefEntry {
+            id: 3, kind: DefKind::Struct, canonicalName: String::fromStr("NoRefCoro$Future"), displayName: String::fromStr("NoRefCoro$Future"), isGeneric: true,
+            attrs: [MirAttr { name: String::fromStr("$coroFuture"), hasArg: true, arg: String::fromStr("NoRefCoro$State"), isStr: true }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 4, kind: DefKind::Struct, canonicalName: String::fromStr("RefCoro$Future"), displayName: String::fromStr("RefCoro$Future"), isGeneric: true,
+            attrs: [MirAttr { name: String::fromStr("$coroFuture"), hasArg: true, arg: String::fromStr("RefCoro$State"), isStr: true }],
+            targetDef: 5,
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 5, kind: DefKind::Enum, canonicalName: String::fromStr("RefCoro$State"), displayName: String::fromStr("RefCoro$State"), isGeneric: true,
+            owner: 4,
+            attrs: [
+                MirAttr { name: String::fromStr("$coroState"), hasArg: true, arg: String::fromStr("RefCoro$Future"), isStr: true },
+                MirAttr { name: String::fromStr("$coroDone"), hasArg: true, arg: String::fromStr("Done"), isStr: true }
+            ],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 6, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<RefCoro$Future as Future>::poll"), displayName: String::fromStr("poll"),
+            owner: 4, ..clone(baseDef)
+        },
+        DefEntry {
+            id: 7, kind: DefKind::Fn, canonicalName: String::fromStr("refCoro"), displayName: String::fromStr("refCoro"),
+            attrs: [MirAttr { name: String::fromStr("$coroCtor"), hasArg: true, arg: String::fromStr("RefCoro$Future"), isStr: true }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 8, kind: DefKind::Trait, canonicalName: String::fromStr("AsyncTrait"), displayName: String::fromStr("AsyncTrait"),
+            attrs: [MirAttr { name: String::fromStr("$asyncMethod"), hasArg: true, arg: String::fromStr("run"), isStr: true }],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 9, kind: DefKind::Enum, canonicalName: String::fromStr("RefCoro$State<Int>"), displayName: String::fromStr("RefCoro$State"),
+            owner: 4, originDef: 5,
+            attrs: [
+                MirAttr { name: String::fromStr("$coroState"), hasArg: true, arg: String::fromStr("RefCoro$Future"), isStr: true },
+                MirAttr { name: String::fromStr("$coroDone"), hasArg: true, arg: String::fromStr("Done"), isStr: true }
+            ],
+            ..clone(baseDef)
+        },
+        DefEntry {
+            id: 10, kind: DefKind::Struct, canonicalName: String::fromStr("SpecRefCoro$Future"), displayName: String::fromStr("SpecRefCoro$Future"), isGeneric: true,
+            attrs: [MirAttr { name: String::fromStr("$coroFuture"), hasArg: true, arg: String::fromStr("SpecRefCoro$State"), isStr: true }],
+            ..clone(baseDef)
+        }
+    ];
+    traitIds = defTraitIndexMap(&userDefs);
+    if defIsCoroFuture(&userDefs, 0) || defIsCoroType(&userDefs, 0) {
+        return String::fromStr("user struct Foo$Future was misclassified as a coroutine future");
+    };
+    if defIsCoroState(&userDefs, 1) || defIsCoroType(&userDefs, 1) {
+        return String::fromStr("user enum Bar$State was misclassified as a coroutine state");
+    };
+    barFut = defCoroFutureForState(&userDefs, 1);
+    barDone = defCoroDoneVariantName(&userDefs, 1);
+    if size(&barFut.bytes) > 0 || size(&barDone.bytes) > 0 {
+        return String::fromStr("user enum Bar$State produced coroutine future/done metadata");
+    };
+    plainTr = String::fromStr("PlainTrait");
+    fakeAssoc = String::fromStr("$run$Future");
+    plainAssoc = String::fromStr("Item");
+    if defIsHiddenAsyncAssoc(&userDefs, &traitIds, 2, &plainTr, &fakeAssoc)
+        || defIsHiddenAsyncAssoc(&userDefs, &traitIds, 0 - 1, &plainTr, &fakeAssoc) {
+        return String::fromStr("PlainTrait::$run$Future was misclassified as a hidden async assoc type");
+    };
+    asyncTr = String::fromStr("AsyncTrait");
+    if !defIsHiddenAsyncAssoc(&userDefs, &traitIds, 8, &asyncTr, &fakeAssoc)
+        || !defIsHiddenAsyncAssoc(&userDefs, &traitIds, 0 - 1, &asyncTr, &fakeAssoc)
+        || defIsHiddenAsyncAssoc(&userDefs, &traitIds, 0 - 1, &asyncTr, &plainAssoc) {
+        return String::fromStr("AsyncTrait::$run$Future O(1) lookup failed (with traitDef=-1 or shape guard)");
+    };
+    if !defIsCoroFuture(&userDefs, 4) || !defIsCoroState(&userDefs, 5) || !defIsCoroState(&userDefs, 9) || !defTableHasCoroTypes(&userDefs) {
+        return String::fromStr("real coroutine DefEntry metadata not recognized");
+    };
+    if !defCoroFutureForState(&userDefs, 5).eqStr("RefCoro$Future")
+        || !defCoroFutureForState(&userDefs, 9).eqStr("RefCoro$Future")
+        || !defCoroDoneVariantName(&userDefs, 9).eqStr("RefCoro$State<Int>::Done")
+        || !defCoroFutureForFn(&userDefs, 6).eqStr("RefCoro$Future")
+        || !defCoroFutureForFn(&userDefs, 7).eqStr("RefCoro$Future") {
+        return String::fromStr("coroutine Future <-> State <-> Done / Fn DefTable linkage mismatch");
+    };
+
+    // 1b. copies/finish: collectRefHoldingGenericFutures checks DefTable + every field's type (including a borrowed param literally named `spec`)
+    coroCopyProg = noFull();
+    coroCopyProg.defs = clone(userDefs);
+    coroCopyProg.generics = [
+        FullRecord { name: String::fromStr("Foo$Future"), defId: 0, tokens: mirRow("generic \"Foo$Future\" 1 \"T\" type 2 \"a\" int \"b\" int") },
+        FullRecord { name: String::fromStr("NoRefCoro$Future"), defId: 3, tokens: mirRow("generic \"NoRefCoro$Future\" 1 \"T\" type 2 \"spec\" int \"state\" named \"NoRefCoro$State\" 0") },
+        FullRecord { name: String::fromStr("RefCoro$Future"), defId: 4, tokens: mirRow("generic \"RefCoro$Future\" 1 \"T\" type 2 \"x\" ref param \"T\" type \"state\" named \"RefCoro$State\" 0") },
+        FullRecord { name: String::fromStr("SpecRefCoro$Future"), defId: 10, tokens: mirRow("generic \"SpecRefCoro$Future\" 1 \"T\" type 2 \"spec\" ref param \"T\" type \"state\" named \"SpecRefCoro$State\" 0") }
+    ];
+    refFuts = collectRefHoldingGenericFutures(&coroCopyProg);
+    if HashSet::contains(&refFuts, String::fromStr("Foo$Future")) {
+        return String::fromStr("collectRefHoldingGenericFutures misclassified user struct Foo$Future");
+    };
+    if HashSet::contains(&refFuts, String::fromStr("NoRefCoro$Future")) {
+        return String::fromStr("collectRefHoldingGenericFutures misclassified non-ref 2-field coroutine NoRefCoro$Future");
+    };
+    if !HashSet::contains(&refFuts, String::fromStr("RefCoro$Future")) {
+        return String::fromStr("collectRefHoldingGenericFutures missed ref-holding coroutine RefCoro$Future");
+    };
+    if !HashSet::contains(&refFuts, String::fromStr("SpecRefCoro$Future")) {
+        return String::fromStr("collectRefHoldingGenericFutures missed borrowed param named `spec` on SpecRefCoro$Future");
+    };
+
+    // 1c. moves check-spawns: user enum literally named Bar$State (no $coroState attr) holding linear Block<Int> is NOT treated as a coroutine;
+    // the same enum WITH $coroState/$coroDone metadata IS checked and refused for holding a linear value across await.
+    userStateMir = String::fromStr("pass check-spawns\nprogram 32\ntersus-mir 3\ndefs 2\ndef 0 enum \"Bar$State\" \"Bar$State\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nenum \"Bar$State\" 2 \"Bar$State::Hold\" 1 \"b\" block int \"Bar$State::Done\" 0\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    uStRes = callE0Worker(e0, &userStateMir);
+    if !uStRes.ok || uStRes.code != 0 {
+        return "moves check-spawns misclassified user enum Bar$State as a coroutine: ".concatString(&uStRes.stderr);
+    };
+    coroStateMir = String::fromStr("pass check-spawns\nprogram 32\ntersus-mir 3\ndefs 2\ndef 0 enum \"Bar$State\" \"Bar$State\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 2 \"$coroState\" str \"Bar$Future\" \"$coroDone\" str \"Done\"\ndef 1 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nenum \"Bar$State\" 2 \"Bar$State::Hold\" 1 \"b\" block int \"Bar$State::Done\" 0\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 1\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nblock 0\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    cStRes = callE0Worker(e0, &coroStateMir);
+    if !cStRes.ok || cStRes.code = 0 || !cStRes.stderr.contains("linear value cannot be held across await") {
+        return "moves check-spawns failed to reject real $coroState holding linear Block<Int>: ".concatString(&cStRes.stderr);
+    };
+
+    // 2. Real async fn with borrow, postcondition, and await emits structured DefTable coroutine metadata.
+    let noPkgsC: List<PkgRoot> = [];
+    coroOpts = CaptureOpts { noPrelude: false, stdRoot: clone(*stdRoot), pkgRoots: noPkgsC, catalog: String::new() };
+    coroSrc = String::fromStr("import std::future::future { ready, blockOn };\nasync fn bump(x: &Int, n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return >= *x; }] {\n    v = await ready(n);\n    return *x + v;\n};\na = 10;\nreturn blockOn(bump(&a, 5));\n");
+    coroCap = blockOn(captureSourceText(coroOpts, coroSrc));
+    if !coroCap.ok {
+        return "captureSourceText failed for Phase 18c async fn test: ".concatString(&coroCap.error);
+    };
+    coroRes = callF0Worker(f0, &coroCap.request);
+    if !coroRes.ok || coroRes.code != 0 || !coroRes.stdout.startsWith("tersus-elaborated 1\n") {
+        return "F0 elaboration failed for Phase 18c async fn test: ".concatString(&coroRes.stderr);
+    };
+    if !coroRes.stdout.contains("\"$coroFuture\" str \"bump$State\"")
+        || !coroRes.stdout.contains("\"$coroState\" str \"bump$Future\"")
+        || !coroRes.stdout.contains("\"$coroDone\" str \"Done\"")
+        || !coroRes.stdout.contains("\"$coroCtor\" str \"bump$Future\"") {
+        return String::fromStr("real async fn MIR DefTable missing structured $coroFuture/$coroState/$coroDone/$coroCtor metadata");
+    };
+
+    // 2b. Pre-link imported async fn: importer's DefTable preserves BOTH Future -> State (targetDef) AND State -> Future (owner).
+    impTs = String::fromInt(monotonicMs());
+    impPid = String::fromInt(id());
+    impDir = joinPath(workBase, "p18c-imp-".concatString(&impPid).concatStr("-").concat(&impTs));
+    impPkgDir = joinPath(&impDir, String::fromStr("app"));
+    impSubDir = joinPath(&impPkgDir, String::fromStr("helper"));
+    dI0 = ensureDir(&impDir);
+    dI1 = ensureDir(&impPkgDir);
+    dI2 = ensureDir(&impSubDir);
+    impPkgPath = joinPath(&impPkgDir, String::fromStr("package.tersus"));
+    impHelperPath = joinPath(&impSubDir, String::fromStr("helper.tersus"));
+    impMainPath = joinPath(&impPkgDir, String::fromStr("main.tersus"));
+    impPkgTxt = String::new();
+    impHelperTxt = String::fromStr("import std::future::future { ready };\npub async fn inc(n: Int) -> Int {\n    v = await ready(n);\n    return v + 1;\n};\n");
+    impMainTxt = String::fromStr("import std::future::future { blockOn };\nimport app::helper { inc };\nreturn blockOn(inc(41));\n");
+    dIw0 = writeFileMode(&impPkgPath, &impPkgTxt, 420);
+    dIw1 = writeFileMode(&impHelperPath, &impHelperTxt, 420);
+    dIw2 = writeFileMode(&impMainPath, &impMainTxt, 420);
+    let noPkgsI: List<PkgRoot> = [];
+    impOpts = CaptureOpts { noPrelude: false, stdRoot: clone(*stdRoot), pkgRoots: noPkgsI, catalog: String::new() };
+    impCap = blockOn(captureFileEntry(impOpts, clone(impMainPath)));
+    dIrm = removeTree(&impDir, 8);
+    if !impCap.ok {
+        return "captureFileEntry failed for Phase 18c imported async test: ".concatString(&impCap.error);
+    };
+    impRes = callF0Worker(f0, &impCap.request);
+    if !impRes.ok || impRes.code != 0 || !impRes.stdout.startsWith("tersus-elaborated 1\n") {
+        return "F0 elaboration failed for Phase 18c imported async test: ".concatString(&impRes.stderr);
+    };
+    // Parse the root (last) unit's defs without materializing all std lines (splitLines on full std output exceeds 16 GiB under --freestanding-checked).
+    lastUnitPos = findLastMir3Start(impRes.stdout.asStr());
+    if lastUnitPos < 0 {
+        return String::fromStr("Phase 18c imported async F0 output missing tersus-mir 3 unit");
+    };
+    impDefLines = collectMatchingDefLines(impRes.stdout.asStr(), lastUnitPos);
+    futIdImp = 0 - 1;
+    futTargetImp = 0 - 1;
+    stIdImp = 0 - 1;
+    stOwnerImp = 0 - 1;
+    for ln in &impDefLines {
+        tok = tokenizeMir(ln);
+        if tok.out is Option::Some {
+            ts = (tok.out as Option::Some).value;
+            dp = defRecordAt(&ts);
+            if dp.out is Option::Some {
+                de = (dp.out as Option::Some).value;
+                if de.canonicalName.eqStr("app$helper$helper$inc$Future") {
+                    futIdImp = de.id;
+                    futTargetImp = de.targetDef;
+                } else if de.canonicalName.eqStr("app$helper$helper$inc$State") {
+                    stIdImp = de.id;
+                    stOwnerImp = de.owner;
+                };
+            };
+        };
+    };
+    if futIdImp < 0 || stIdImp < 0 || futTargetImp != stIdImp || stOwnerImp != futIdImp {
+        return String::fromStr("importer pre-link DefTable missing bidirectional Future <-> State targetDef/owner link");
+    };
+
+    // 3. stddeps: ClosureThunk and $closure$ body fns are excluded from extraSyms; non-closure extra symbols are kept.
+    thunkProg = noFull();
+    thunkProg.defs = [
+        DefEntry { id: 0, kind: DefKind::ClosureThunk, canonicalName: String::fromStr("my_custom_thunk_0"), displayName: String::fromStr("my_custom_thunk_0"), pkg: String::fromStr("std"), modu: String::fromStr("time"), ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::Fn, canonicalName: String::fromStr("$closure$12$body"), displayName: String::fromStr("$closure$12$body"), pkg: String::fromStr("std"), modu: String::fromStr("time"), ..clone(baseDef) },
+        DefEntry { id: 2, kind: DefKind::Fn, canonicalName: String::fromStr("$exact_eq$CustomType"), displayName: String::fromStr("$exact_eq$CustomType"), pkg: String::fromStr("std"), modu: String::fromStr("time"), ..clone(baseDef) }
+    ];
+    thunkProg.functions = [
+        FullFunction {
+            defId: 0,
+            header: mirRow("function \"my_custom_thunk_0\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::ClosureThunk), spec: [], env: [], locals: [], loops: [], blocks: []
+        },
+        FullFunction {
+            defId: 1,
+            header: mirRow("function \"$closure$12$body\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Fn), spec: [], env: [], locals: [], loops: [], blocks: []
+        },
+        FullFunction {
+            defId: 2,
+            header: mirRow("function \"$exact_eq$CustomType\" params 0 returns some bool sizeparams 0 typeparams 0 borrowed 0"),
+            meta: defaultFnMeta(FnKind::Fn), spec: [], env: [], locals: [], loops: [], blocks: []
+        }
+    ];
+    mTime = String::fromStr("time");
+    thunkRev = extractStdUnitReverseDeps(&mTime, &thunkProg);
+    if size(&thunkRev.extraSyms) != 1 || !get(&thunkRev.extraSyms, 0).eqStr("$exact_eq$CustomType") {
+        return String::fromStr("extractStdUnitReverseDeps failed to exclude ClosureThunk and $closure$ body fns");
+    };
+
+    idx18 = emptyStdModIndex();
+    let noList18: List<String> = [];
+    mCore18 = String::fromStr("core");
+    mFloat18 = String::fromStr("float");
+    mOps18 = String::fromStr("ops");
+    mMap18 = String::fromStr("map");
+    f64Owners18 = [String::fromStr("F64")];
+    d18a = addStdUnitToIndex(&mut idx18, &mCore18, &noList18, &noList18);
+    d18b = addStdUnitToIndex(&mut idx18, &mTime, &noList18, &noList18);
+    d18c = addStdUnitToIndex(&mut idx18, &mFloat18, &f64Owners18, &noList18);
+    d18d = addStdUnitToIndex(&mut idx18, &mOps18, &noList18, &noList18);
+    d18e = addStdUnitToIndex(&mut idx18, &mMap18, &noList18, &noList18);
+
+    opaqueProg = noFull();
+    opaqueProg.defs = [
+        DefEntry { id: 0, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<OpaqueUser as OpaqueTrait>::op"), displayName: String::fromStr("op"), pkg: String::fromStr("std"), modu: String::fromStr("time"), ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<OpaqueA as OpaqueB>::op"), displayName: String::fromStr("op"), pkg: String::fromStr("std"), modu: String::fromStr("core"), ..clone(baseDef) }
+    ];
+    opaqueProg.instances = [
+        FullRecord { name: String::fromStr("<OpaqueA as OpaqueB>::op[F64]"), defId: 0 - 1, tokens: mirRow("instance \"<OpaqueA as OpaqueB>::op[F64]\" \"<OpaqueA as OpaqueB>::op\" 1 type f64") },
+        FullRecord { name: String::fromStr("std$ops$ops$SomeTrait for UserType::m[std$map$map$HashMap]"), defId: 0 - 1, tokens: mirRow("instance \"std$ops$ops$SomeTrait for UserType::m[std$map$map$HashMap]\" \"std$ops$ops$SomeTrait for UserType::m\" 1 type named \"std$map$map$HashMap\" 0") }
+    ];
+    opaqueProg.entry = FullFunction {
+        defId: 0 - 1,
+        header: mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        meta: defaultFnMeta(FnKind::Entry),
+        spec: mirRow("spec requires 0 ensures 0 termination none writes 0 mutparams 0 from 0"),
+        env: [],
+        locals: [FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") }],
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [mirRow("call const fn \"<OpaqueUser as OpaqueTrait>::op\" 0 0 1"), mirRow("return")] }]
+    };
+    opaqueProg.arena = [AstNode::Statements { value: AstStatements::End }];
+    let opaqueOut: HashSet<String> = HashSet::new();
+    dOp = collectProgramStdMods(&opaqueProg, &idx18, &mut opaqueOut);
+    if !hashSetContainsStr(&opaqueOut, "time")
+        || !hashSetContainsStr(&opaqueOut, "core")
+        || hashSetContainsStr(&opaqueOut, "float")
+        || !hashSetContainsStr(&opaqueOut, "ops")
+        || !hashSetContainsStr(&opaqueOut, "map") {
+        return String::fromStr("collectProgramStdMods failed DefTable opaque <...> or Trait-for-UserType fallback test");
+    };
+
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
     sampleMir3 = String::fromStr("tersus-mir 3\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" int\nblock 0\nassign 1 use const int 42\nghost dissolve none 0 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
     sLines = splitLines(&sampleMir3);
@@ -4052,6 +4378,16 @@ fn testAll() -> Int ~ {
     p18bErr = testPhase18b();
     if size(&p18bErr.bytes) > 0 {
         return fail(&p18bErr);
+    };
+
+    e0p = startWorker(&tc.e0Path, false);
+    if !e0p.ok { return fail(String::fromStr("could not start E0 worker for Phase 18c")); };
+    evTmp18 = getEnv(String::fromStr("TMPDIR"));
+    workBase18 = if evTmp18.ok && size(&evTmp18.value.bytes) > 0 { evTmp18.value } else { clone(cacheDir) };
+    p18cErr = testPhase18c(&f0, &e0p, &stdRoot, &workBase18);
+    dcE18 = e0p.close();
+    if size(&p18cErr.bytes) > 0 {
+        return fail(&p18cErr);
     };
 
     return 0;
