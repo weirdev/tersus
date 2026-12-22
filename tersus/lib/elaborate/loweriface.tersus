@@ -1,10 +1,11 @@
 import data::arena::arena { remapNode };
-import data::ast::ast { AstAttrArg, AstEntry, AstNode, AstProgram, AstStatement };
+import data::ast::ast { AstAttrArg, AstEntry, AstExpression, AstNode, AstOptTermination, AstProgram, AstStatement, AstValidations, AstValue };
+import data::reader::reader { nodeRefs };
 import data::codec::codec { isRegionParamName, isUpperName, isLifetimeParamName, isInterfaceParamName, pushIntDigits, pushQuotedBytes };
 import data::meta::meta { LocalKind, FnKind, MirAttr, FnMeta, Span, defaultFnMeta, localExternSymbol, mirModelAttr };
 import elaborate::records { codecTypeAt, listItems, nameText, nodeIn, signatureOf };
-import elaborate::lowerstate { GenericRec, LBlock, LDecl, LFn, LowSt, TDecl, Term, fromCodecTy, hasText, isMutRefTy, isRefTy, lwBaseName };
-import elaborate::lowerbuild { isFunct, namesOf, stmtAt, terminationPayload, valOf, validationsPayload };
+import elaborate::lowerstate { GenericRec, LBlock, LDecl, LFn, LowSt, TDecl, Term, fromCodecTy, fromCodecTyIn, hasText, isMutRefTy, isRefTy, lwBaseName };
+import elaborate::lowerbuild { addNode, addNodeIn, isFunct, namesOf, statementsList, stmtAt, valOf };
 import elaborate::lower { fieldsTokens, setGlobalTy, sigType, structFieldTypes, variantMemberTypes };
 
 // What a module is lowered against: the structs, enums, structs with sizes and
@@ -12,7 +13,8 @@ import elaborate::lower { fieldsTokens, setGlobalTy, sigType, structFieldTypes, 
 // over all), their Copy, linear and drop marks, and each imported function as a stub (the last interface wins a
 // name), which the unit carries until the host finishes it.
 
-// The unit's arena: the elaborated program's records, then each interface's, then the builtin table's
+// The unit's arena: the elaborated program's records, then the builtin table's (interface contract subtrees are
+// copied on demand into ls.pn instead of copying all interface arenas up front).
 struct Src { pub nodes: List<AstNode>, pub bases: List<Int>, pub tableBase: Int };
 fn appendArena(nodes: List<AstNode>, program: &AstProgram) -> List<AstNode> ~ {
     base = size(nodes);
@@ -22,19 +24,62 @@ fn appendArena(nodes: List<AstNode>, program: &AstProgram) -> List<AstNode> ~ {
     for node in &program.nodes { nodes.push(remapNode(clone(node), &shift)); };
     return nodes;
 };
-fn joinArena(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram) -> Src ~ {
+fn joinArenaOutAndTable(out: &AstProgram, table: &AstProgram) -> Src ~ {
     total = size(out.nodes) + size(table.nodes);
-    for iface in ifaces { total = total + size(iface.nodes); };
     nodes = List::withCapacity(total);
     for node in &out.nodes { nodes.push(clone(node)); };
-    bases = List::withCapacity(size(ifaces));
-    for iface in ifaces {
-        bases.push(size(nodes));
-        nodes = appendArena(nodes, iface);
-    };
     tableBase = size(nodes);
     nodes = appendArena(nodes, table);
-    return Src { nodes: nodes, bases: bases, tableBase: tableBase };
+    return Src { nodes: nodes, bases: [], tableBase: tableBase };
+};
+fn joinArenaFromMap(out: &AstProgram, ifaces: &HashMap<String, AstProgram>, seen: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram) -> Src ~ {
+    return joinArenaOutAndTable(out, table);
+};
+fn joinArena(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram) -> Src ~ {
+    return joinArenaOutAndTable(out, table);
+};
+// Copy one AST subtree from an interface arena into ls.pn on demand, deduplicating shared nodes via per-interface map.
+fn copyIfaceNodeIn(ls: &mut LowSt, ifaceNodes: &List<AstNode>, id: Int, map: &mut List<Int>) -> Int ~ {
+    n = size(ifaceNodes);
+    if id < 0 || id >= n { return 0 - 1; };
+    if size(map) = 0 {
+        for i in 0..n { map.push(0 - 1); };
+    };
+    if id < size(map) {
+        existing = get(map, id);
+        if existing >= 0 { return existing; };
+    };
+    for ch in nodeRefs(&get(*ifaceNodes, id)) {
+        dCh = copyIfaceNodeIn(ls, ifaceNodes, ch, map);
+    };
+    newNode = remapNode(&get(*ifaceNodes, id), map);
+    newId = addNodeIn(ls, newNode);
+    if id < size(map) { map.set(id, newId); };
+    return newId;
+};
+fn validationsPayloadFromIface(ls: LowSt, ifaceNodes: &List<AstNode>, vs: Int, map: &mut List<Int>) -> LowSt ~ {
+    items = [];
+    for v in listItems(ifaceNodes, vs) {
+        mv = copyIfaceNodeIn(&mut ls, ifaceNodes, v, map);
+        items.push(addNodeIn(&mut ls, AstNode::Statement { value: AstStatement::ValidationStatement { v: mv } }));
+    };
+    ls = statementsList(ls, &items);
+    xs = ls.id;
+    return addNode(ls, AstNode::Statement { value: AstStatement::Block { xs: xs } });
+};
+fn terminationPayloadFromIface(ls: LowSt, ifaceNodes: &List<AstNode>, t: Int, map: &mut List<Int>) -> LowSt ~ {
+    node = nodeIn(ifaceNodes, t);
+    if !(node is AstNode::OptTermination) || !((node as AstNode::OptTermination).value is AstOptTermination::SomeTermination) {
+        lsu5 = 0 - 1; ls.id = lsu5; return ls;
+    };
+    mt = copyIfaceNodeIn(&mut ls, ifaceNodes, t, map);
+    v = addNodeIn(&mut ls, AstNode::Value { value: AstValue::VBool { b: true } });
+    e = addNodeIn(&mut ls, AstNode::Expression { value: AstExpression::Val { v: v } });
+    vs = addNodeIn(&mut ls, AstNode::Validations { value: AstValidations::End });
+    none = [];
+    ls = statementsList(ls, &none);
+    xs = ls.id;
+    return addNode(ls, AstNode::Statement { value: AstStatement::While { e: e, vs: vs, t: mt, xs: xs } });
 };
 fn entryAt(src: &List<AstNode>, e: Int) -> AstEntry ~ {
     node = nodeIn(src, e);
@@ -83,20 +128,49 @@ fn ownFunctionNames(src: &List<AstNode>, stmts: &List<Int>, out: HashSet<String>
     };
     return out;
 };
+fn seedInterfaceFromNodes(ls: LowSt, ifaceNodes: &List<AstNode>, ifaceRoot: Int, ownTypes: &HashSet<String>, ownFns: &HashSet<String>) -> LowSt ~ {
+    root = nodeIn(ifaceNodes, ifaceRoot);
+    if root is AstNode::OwnershipInterface {
+        root = nodeIn(ifaceNodes, (root as AstNode::OwnershipInterface).base);
+    };
+    if root is AstNode::Interface {
+        v = (root as AstNode::Interface).value;
+        let map: List<Int> = [];
+        ls = seedTypes(ls, ifaceNodes, v.types, v.ctors, v.generics, ownTypes);
+        ls = seedGenerics(ls, ifaceNodes, v.generics, ownTypes);
+        ls = seedInvariants(ls, ifaceNodes, v.invariants, ownTypes, &mut map);
+        ls = seedMarks(ls, ifaceNodes, v.copies, v.linearTypes, v.drops, ownTypes);
+        ls = seedStubs(ls, ifaceNodes, v.functions, v.templates, namesOf(ifaceNodes, v.externs), v.spans, v.attrs, ownFns, &mut map);
+    };
+    return ls;
+};
+fn seedModuleFromMap(ls: LowSt, src: &Src, stmts: &List<Int>, ifaces: &HashMap<String, AstProgram>, seen: &HashMap<String, AstProgram>, keys: &List<String>) -> LowSt ~ {
+    ownTypes = ownTypeNames(&src.nodes, stmts);
+    ownFns = ownFunctionNames(&src.nodes, stmts, HashSet::new());
+    k = 0;
+    while k < size(keys) && ls.ok = true [{ affirm k >= 0; }] shrinks size(keys) - k {
+        pIdx = ifaces.lookupIndex(get(keys, k));
+        if pIdx >= 0 {
+            ifP = ifaces.valueRefAt(pIdx);
+            ls = seedInterfaceFromNodes(ls, &(*ifP).nodes, (*ifP).root, &ownTypes, &ownFns);
+        } else {
+            sIdx = seen.lookupIndex(get(keys, k));
+            if sIdx >= 0 {
+                ifS = seen.valueRefAt(sIdx);
+                ls = seedInterfaceFromNodes(ls, &(*ifS).nodes, (*ifS).root, &ownTypes, &ownFns);
+            };
+        };
+        k = k + 1;
+    };
+    return ls;
+};
 fn seedModule(ls: LowSt, src: &Src, stmts: &List<Int>, ifaces: &List<AstProgram>) -> LowSt ~ {
     ownTypes = ownTypeNames(&src.nodes, stmts);
     ownFns = ownFunctionNames(&src.nodes, stmts, HashSet::new());
     k = 0;
-    while k < size(ifaces) && k < size(src.bases) && ls.ok = true [{ affirm k >= 0; }] shrinks size(ifaces) - k {
-        root = nodeIn(&src.nodes, get(src.bases, k) + get(ifaces, k).root);
-        if root is AstNode::Interface {
-            v = (root as AstNode::Interface).value;
-            ls = seedTypes(ls, &src.nodes, v.types, v.ctors, v.generics, &ownTypes);
-            ls = seedGenerics(ls, &src.nodes, v.generics, &ownTypes);
-            ls = seedInvariants(ls, &src.nodes, v.invariants, &ownTypes);
-            ls = seedMarks(ls, &src.nodes, v.copies, v.linearTypes, v.drops, &ownTypes);
-            ls = seedStubs(ls, &src.nodes, v.functions, v.templates, namesOf(&src.nodes, v.externs), v.spans, v.attrs, &ownFns);
-        };
+    while k < size(ifaces) && ls.ok = true [{ affirm k >= 0; }] shrinks size(ifaces) - k {
+        ifP = &get(*ifaces, k);
+        ls = seedInterfaceFromNodes(ls, &(*ifP).nodes, (*ifP).root, &ownTypes, &ownFns);
         k = k + 1;
     };
     return ls;
@@ -221,14 +295,14 @@ fn seedGenerics(ls: LowSt, src: &List<AstNode>, generics: Int, own: &HashSet<Str
     };
     return ls;
 };
-fn seedInvariants(ls: LowSt, src: &List<AstNode>, invariants: Int, own: &HashSet<String>) -> LowSt ~ {
+fn seedInvariants(ls: LowSt, src: &List<AstNode>, invariants: Int, own: &HashSet<String>, map: &mut List<Int>) -> LowSt ~ {
     for e in listItems(src, invariants) {
         entry = entryAt(src, e);
         if entry is AstEntry::InvariantEntry {
             ie = entry as AstEntry::InvariantEntry;
             name = nameText(src, ie.n);
             if !HashSet::contains(own, &name) && !HashMap::contains(&ls.invariants, &name) {
-                ls = validationsPayload(ls, src, ie.vs);
+                ls = validationsPayloadFromIface(ls, src, ie.vs, map);
                 pay = ls.id;
                 ls.invariants.insert(name, pay);
             };
@@ -260,7 +334,7 @@ fn readMirAttrs(src: &List<AstNode>, attrsNode: Int) -> List<MirAttr> ~ {
     };
     return out;
 };
-fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, externs: List<String>, spansNode: Int, attrsNode: Int, own: &HashSet<String>) -> LowSt ~ {
+fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, externs: List<String>, spansNode: Int, attrsNode: Int, own: &HashSet<String>, map: &mut List<Int>) -> LowSt ~ {
     let ifaceSpans: HashMap<String, Span> = HashMap::new();
     if spansNode >= 0 {
         for e in listItems(src, spansNode) {
@@ -308,7 +382,7 @@ fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, ext
                 atIdx = ifaceAttrs.lookupIndex(&name);
                 at = if atIdx >= 0 { clone(*ifaceAttrs.valueRefAt(atIdx)) } else { [] };
                 meta = FnMeta { kind: kind, spanLine: sp.line, spanCol: sp.col, hasExtern: hasExt, externSymbol: extSym, attrs: at, ..defaultFnMeta(kind) };
-                ls = stubFunction(ls, src, clone(mirName), meta, fe.ps, fe.sig, fe.ins, fe.outs, fe.term);
+                ls = stubFunctionWithMap(ls, src, clone(mirName), meta, fe.ps, fe.sig, fe.ins, fe.outs, fe.term, map);
                 ls = sigType(ls, src, fe.sig);
                 stubTy = ls.ty;
                 ls = setGlobalTy(ls, clone(name), stubTy);
@@ -331,7 +405,7 @@ fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, ext
                 sp = if spIdx2 >= 0 { *ifaceSpans.valueRefAt(spIdx2) } else { Span { line: 0, col: 0 } };
                 at = if atIdx2 >= 0 { clone(*ifaceAttrs.valueRefAt(atIdx2)) } else { [] };
                 meta = FnMeta { kind: FnKind::Fn, spanLine: sp.line, spanCol: sp.col, attrs: at, ..defaultFnMeta(FnKind::Fn) };
-                ls = stubFunction(ls, src, clone(mirName), meta, te.ps, te.sig, te.ins, te.outs, te.term);
+                ls = stubFunctionWithMap(ls, src, clone(mirName), meta, te.ps, te.sig, te.ins, te.outs, te.term, map);
                 ls = sigType(ls, src, te.sig);
                 stubTy = ls.ty;
                 ls = setGlobalTy(ls, clone(name), stubTy);
@@ -346,16 +420,18 @@ fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, ext
 
 // An imported function as a function with no body: its signature, parameters and contract
 fn stubFunction(ls: LowSt, src: &List<AstNode>, mirName: String, meta: FnMeta, ps: Int, sigNode: Int, ins: Int, outs: Int, term: Int) -> LowSt ~ {
+    let emptyMap: List<Int> = [];
+    return stubFunctionWithMap(ls, src, mirName, meta, ps, sigNode, ins, outs, term, &mut emptyMap);
+};
+fn stubFunctionWithMap(ls: LowSt, src: &List<AstNode>, mirName: String, meta: FnMeta, ps: Int, sigNode: Int, ins: Int, outs: Int, term: Int, map: &mut List<Int>) -> LowSt ~ {
     sig = signatureOf(src, sigNode);
     ptys = [];
     for t in listItems(src, sig.ts) {
         tyc = codecTypeAt(src, t);
-        ls = fromCodecTy(ls, &tyc);
-        ptys.push(ls.ty);
+        ptys.push(fromCodecTyIn(&mut ls, &tyc));
     };
     rtyc = codecTypeAt(src, sig.ret);
-    ls = fromCodecTy(ls, &rtyc);
-    rty = ls.ty;
+    rty = fromCodecTyIn(&mut ls, &rtyc);
     paramNames = namesOf(src, ps);
     froms = namesOf(src, sig.fs);
     locals = [LDecl { present: true, kind: LocalKind::Return, ty: rty, hasName: false, name: String::new() }];
@@ -376,11 +452,11 @@ fn stubFunction(ls: LowSt, src: &List<AstNode>, mirName: String, meta: FnMeta, p
         if i < size(paramNames) && isMutRefTy(&ls, t) { mutParams.push(clone(get(paramNames, i))); };
         i = i + 1;
     };
-    ls = validationsPayload(ls, src, ins);
+    ls = validationsPayloadFromIface(ls, src, ins, map);
     requires = ls.id;
-    ls = validationsPayload(ls, src, outs);
+    ls = validationsPayloadFromIface(ls, src, outs, map);
     ensures = ls.id;
-    ls = terminationPayload(ls, src, term);
+    ls = terminationPayloadFromIface(ls, src, term, map);
     termPay = ls.id;
     entry = LBlock { present: true, stmts: [], term: Term { k: 3, text: String::new(), x: 0 - 1, y: 0 - 1 } };
     f = LFn {

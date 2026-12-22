@@ -15,7 +15,7 @@ import elaborate::lowerbuild { addNode, biOf, bodyOf, builtinOfExpr, definedFunc
 import elaborate::asyncfn { asyncFutureName, asyncStateName };
 import elaborate::lower { functionNames, lowerProgram };
 import elaborate::lowercoroutine { collectAsyncFnNames, lowerCoroutines };
-import elaborate::loweriface { joinArena, seedBuiltins, seedModule };
+import elaborate::loweriface { Src, joinArena, joinArenaFromMap, seedBuiltins, seedModule, seedModuleFromMap };
 
 // A module's lowered unit as `tersus-mir 3` (MIR.md, "Version 3"; MirData.writeLowered): its lines up to the payload
 // block, and the payload block's records; or why the module does not lower
@@ -29,10 +29,7 @@ fn noLoweredUnit(msg: String) -> LoweredUnit ~ {
 
 // Prepare a lowered unit on System (long-lived LowSt + node arena); MIR text formatting and
 // payload reordering then run in the caller's active region via writeLoweredOutputInCtx.
-fn lowerUnitReady(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit ~ {
-    problem = arenasProblem(out, ifaces, table);
-    if size(problem.bytes) > 0 { return noLoweredUnit(lwCat(String::fromStr("Lowering: "), &problem)); };
-    src = joinArena(out, ifaces, table);
+fn lowerUnitReadyWithSrc(out: &AstProgram, src: Src, table: &AstProgram, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, useMap: Bool, ifaces: &List<AstProgram>, ifaceMap: &HashMap<String, AstProgram>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>) -> LoweredUnit ~ {
     root = nodeIn(&src.nodes, out.root);
     if !(root is AstNode::Elaborated) { return noLoweredUnit(String::fromStr("Lowering: the elaborated program is not one")); };
     e = (root as AstNode::Elaborated).value;
@@ -65,7 +62,7 @@ fn lowerUnitReady(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgra
     };
     ls.elab = elab; ls.nextElab = 0;
     ls = seedBuiltins(ls, &src, table);
-    ls = seedModule(ls, &src, &stmts, ifaces);
+    ls = if useMap { seedModuleFromMap(ls, &src, &stmts, ifaceMap, seenMap, keys) } else { seedModule(ls, &src, &stmts, ifaces) };
     ls = lowerProgram(ls, &src.nodes, &stmts, providers);
     if !ls.ok { return noLoweredUnit(clone(ls.msg)); };
     ls = lowerCoroutines(ls, &src.nodes, &stmts, providers);
@@ -98,9 +95,24 @@ fn lowerUnitReady(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgra
         ls.instances.insertIfAbsent(frame, clone(get(ordinaryFrames, i + 1)));
         i = i + 2;
     };
-    baseNodes = clone(src.nodes);
+    baseNodes = src.nodes;
     for node in &ls.pn { baseNodes.push(clone(node)); };
     return LoweredUnit { ok: true, msg: String::new(), ls: ls, baseNodes: baseNodes, declared: setTexts(&declared), nested: setTexts(&nested), assumes: assumes };
+};
+fn lowerUnitReady(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit ~ {
+    problem = arenasProblem(out, ifaces, table);
+    if size(problem.bytes) > 0 { return noLoweredUnit(lwCat(String::fromStr("Lowering: "), &problem)); };
+    src = joinArena(out, ifaces, table);
+    let noMap: HashMap<String, AstProgram> = HashMap::new();
+    let noKs: List<String> = [];
+    return lowerUnitReadyWithSrc(out, src, table, providers, unitKey, ordinaryFrames, unitMeta, false, ifaces, &noMap, &noMap, &noKs);
+};
+fn lowerUnitReadyFromMap(out: &AstProgram, ifaceMap: &HashMap<String, AstProgram>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit ~ {
+    problem = arenasProblemFromMap(out, ifaceMap, seenMap, keys, table, tableKey, validIfaces, reqValid);
+    if size(problem.bytes) > 0 { return noLoweredUnit(lwCat(String::fromStr("Lowering: "), &problem)); };
+    src = joinArenaFromMap(out, ifaceMap, seenMap, keys, table);
+    let noIfs: List<AstProgram> = [];
+    return lowerUnitReadyWithSrc(out, src, table, providers, unitKey, ordinaryFrames, unitMeta, true, &noIfs, ifaceMap, seenMap, keys);
 };
 
 // The lowering of an accepted module (its elaborated program, out) against the interfaces it is lowered with, in their
@@ -231,8 +243,7 @@ fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs
     };
     return MirOut { ok: true, msg: String::new(), lines: o.lines, payload: reorderArena(&nodes, tailId, String::fromStr("mir")) };
 };
-fn lowerUnitAndPrint(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, providers: &LangProviders, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, ar: Arena) -> Arena ~ {
-    u = lowerUnitReady(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta);
+fn lowerUnitAndPrintReady(u: LoweredUnit, providers: &LangProviders, templateFacts: &List<String>, ar: Arena) -> Arena ~ {
     if !u.ok {
         dErr = "mir refused ".print();
         dQ = quote(&u.msg).print();
@@ -263,20 +274,75 @@ fn lowerUnitAndPrint(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstPro
     dRst = ar.reset();
     return ar;
 };
+fn lowerUnitAndPrint(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram, providers: &LangProviders, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, ar: Arena) -> Arena ~ {
+    u = lowerUnitReady(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta);
+    return lowerUnitAndPrintReady(u, providers, templateFacts, ar);
+};
+fn lowerUnitAndPrintFromMap(out: &AstProgram, ifaceMap: &HashMap<String, AstProgram>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>, providers: &LangProviders, unitKey: &String, templateFacts: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, ar: Arena) -> Arena ~ {
+    u = lowerUnitReadyFromMap(out, ifaceMap, seenMap, keys, table, tableKey, validIfaces, reqValid, providers, unitKey, ordinaryFrames, unitMeta);
+    return lowerUnitAndPrintReady(u, providers, templateFacts, ar);
+};
 
 // Why the arenas the lowering reads (the elaborated program, the interfaces and the builtin table, each on its own before
 // they are joined) are not what the reader of AST data accepts, or "": nothing else checks them
+fn ifaceRootId(iface: &AstProgram) -> Int ~ {
+    if iface.root < 0 || iface.root >= size(iface.nodes) { return 0 - 1; };
+    node = get(iface.nodes, iface.root);
+    if node is AstNode::OwnershipInterface {
+        return (node as AstNode::OwnershipInterface).base;
+    };
+    return iface.root;
+};
+fn ifaceProblem(iface: &AstProgram) -> String ~ {
+    bad = lwBadRecord(&iface.nodes);
+    if bad >= 0 { return lwCat(String::fromStr("an interface is malformed at record "), intText(bad)); };
+    ir = ifaceRootId(iface);
+    if ir < 0 || ir >= size(iface.nodes) || nodeKind(&get(iface.nodes, ir)) != 40 {
+        return String::fromStr("an interface has a root of another kind");
+    };
+    if !interfaceHoldsAt(iface, ir) { return String::fromStr("an interface has a map or set that is out of order or holds entries of another kind"); };
+    return String::new();
+};
 fn arenasProblem(out: &AstProgram, ifaces: &List<AstProgram>, table: &AstProgram) -> String ~ {
     problem = arenaProblem(out, 35, "the elaborated program");
     if size(problem.bytes) > 0 { return problem; };
     for iface in ifaces {
-        problem = arenaProblem(iface, 40, "an interface");
+        problem = ifaceProblem(iface);
         if size(problem.bytes) > 0 { return problem; };
-        if !interfaceHolds(iface) { return String::fromStr("an interface has a map or set that is out of order or holds entries of another kind"); };
     };
     problem = arenaProblem(table, 37, "the builtin table");
     if size(problem.bytes) > 0 { return problem; };
     if !entriesAre(&table.nodes, table.root, 13) { return String::fromStr("the builtin table holds an entry that is not a builtin's"); };
+    return String::new();
+};
+fn arenasProblemFromMap(out: &AstProgram, ifaceMap: &HashMap<String, AstProgram>, seenMap: &HashMap<String, AstProgram>, keys: &List<String>, table: &AstProgram, tableKey: &String, validIfaces: &mut HashSet<String>, reqValid: &mut HashSet<String>) -> String ~ {
+    problem = arenaProblem(out, 35, "the elaborated program");
+    if size(problem.bytes) > 0 { return problem; };
+    for k in keys {
+        pIdx = ifaceMap.lookupIndex(k);
+        if pIdx >= 0 {
+            if !HashSet::contains(reqValid, k) {
+                problem = ifaceProblem(ifaceMap.valueRefAt(pIdx));
+                if size(problem.bytes) > 0 { return problem; };
+                reqValid.insert(clone(k));
+            };
+        } else {
+            sIdx = seenMap.lookupIndex(k);
+            if sIdx < 0 { return String::fromStr("an interface has a root of another kind"); };
+            if !HashSet::contains(validIfaces, k) {
+                problem = ifaceProblem(seenMap.valueRefAt(sIdx));
+                if size(problem.bytes) > 0 { return problem; };
+                validIfaces.insert(clone(k));
+            };
+        };
+    };
+    tableCached = tableKey.eqStr("$default-builtins") && HashSet::contains(validIfaces, tableKey);
+    if !tableCached {
+        problem = arenaProblem(table, 37, "the builtin table");
+        if size(problem.bytes) > 0 { return problem; };
+        if !entriesAre(&table.nodes, table.root, 13) { return String::fromStr("the builtin table holds an entry that is not a builtin's"); };
+        if tableKey.eqStr("$default-builtins") { validIfaces.insert(clone(*tableKey)); };
+    };
     return String::new();
 };
 fn arenaProblem<'a>(arena: &AstProgram, rootKind: Int, what: Str<'a>) -> String ~ {
@@ -287,9 +353,9 @@ fn arenaProblem<'a>(arena: &AstProgram, rootKind: Int, what: Str<'a>) -> String 
 };
 
 // (the maps and sets of an interface as the reader's interface record requires them)
-fn interfaceHolds(iface: &AstProgram) -> Bool ~ {
-    if iface.root < 0 || iface.root >= size(iface.nodes) { return false; };
-    node = get(iface.nodes, iface.root);
+fn interfaceHoldsAt(iface: &AstProgram, rootIdx: Int) -> Bool ~ {
+    if rootIdx < 0 || rootIdx >= size(iface.nodes) { return false; };
+    node = get(iface.nodes, rootIdx);
     if !(node is AstNode::Interface) { return false; };
     v = (node as AstNode::Interface).value;
     maps = [v.types, v.ctors, v.generics, v.invariants, v.traits, v.traitParams, v.functions, v.impls, v.assoc, v.implArgs, v.implBounds, v.templates, v.companions];
