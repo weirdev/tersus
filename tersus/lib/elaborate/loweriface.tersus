@@ -7,8 +7,8 @@ import data::codec::codec { isRegionParamName, isUpperName, isLifetimeParamName,
 import data::meta::meta { LocalKind, FnKind, MirAttr, FnMeta, Span, defaultFnMeta, localExternSymbol, mirModelAttr };
 import data::defs::defs { ModelKind, modelKindFromWord, modelKindIsFn };
 import elaborate::records { listItems, nameText, nodeIn };
-import elaborate::lowerstate { GenericRec, LBlock, LDecl, LFn, LowSt, TDecl, Term, functionType, hasText, isMutRefTy, isRefTy, lwBaseName };
-import elaborate::lowerbuild { addNode, addNodeIn, isFunct, namesOf, statementsList, stmtAt, valOf };
+import elaborate::lowerstate { GenericRec, LBlock, LDecl, LFn, LowSt, TDecl, functionType, hasText, isMutRefTy, isRefTy, lwBaseName };
+import elaborate::lowerbuild { addNode, addNodeIn, isFunct, namesOf, statementsList, stmtAt, valOf, returnTerm };
 import elaborate::lower { fieldsTokens, readSig, setGlobalTy, structFieldTypes, variantMemberTypes };
 
 // What a module is lowered against: the structs, enums, structs with sizes and
@@ -131,6 +131,25 @@ fn ownFunctionNames(src: &List<AstNode>, stmts: &List<Int>, out: HashSet<String>
     };
     return out;
 };
+fn ifaceCoroStates(src: &List<AstNode>, attrsNode: Int) -> HashSet<String> ~ {
+    out = HashSet::new();
+    if attrsNode < 0 { return out; };
+    for e in listItems(src, attrsNode) {
+        entry = entryAt(src, e);
+        if entry is AstEntry::AttrsEntry {
+            ae = entry as AstEntry::AttrsEntry;
+            isState = false;
+            for aId in listItems(src, ae.attrs) {
+                node = nodeIn(src, aId);
+                if node is AstNode::Attr && nameText(src, (node as AstNode::Attr).value.n).eqStr("$coroState") {
+                    isState = true;
+                };
+            };
+            if isState { out.insert(nameText(src, ae.n)); };
+        };
+    };
+    return out;
+};
 fn seedInterfaceFromNodes(ls: LowSt, ifaceNodes: &List<AstNode>, ifaceRoot: Int, ownTypes: &HashSet<String>, ownFns: &HashSet<String>) -> LowSt ~ {
     root = nodeIn(ifaceNodes, ifaceRoot);
     if root is AstNode::OwnershipInterface {
@@ -139,8 +158,9 @@ fn seedInterfaceFromNodes(ls: LowSt, ifaceNodes: &List<AstNode>, ifaceRoot: Int,
     if root is AstNode::Interface {
         v = (root as AstNode::Interface).value;
         let map: List<Int> = [];
-        ls = seedTypes(ls, ifaceNodes, v.types, v.ctors, v.generics, ownTypes);
-        ls = seedGenerics(ls, ifaceNodes, v.generics, ownTypes);
+        coroStates = ifaceCoroStates(ifaceNodes, v.attrs);
+        ls = seedTypes(ls, ifaceNodes, v.types, v.ctors, v.generics, ownTypes, &coroStates);
+        ls = seedGenerics(ls, ifaceNodes, v.generics, ownTypes, &coroStates);
         ls = seedInvariants(ls, ifaceNodes, v.invariants, ownTypes, &mut map);
         ls = seedMarks(ls, ifaceNodes, v.copies, v.linearTypes, v.drops, ownTypes);
         ls = seedStubs(ls, ifaceNodes, v.functions, v.templates, namesOf(ifaceNodes, v.externs), v.spans, v.attrs, ownFns, &mut map);
@@ -180,7 +200,7 @@ fn seedModule(ls: LowSt, src: &Src, stmts: &List<Int>, ifaces: &List<Arc<AstProg
 };
 
 // (a type with sizes is a generic of the interface, not a type)
-fn seedTypes(ls: LowSt, src: &List<AstNode>, types: Int, ctors: Int, generics: Int, own: &HashSet<String>) -> LowSt ~ {
+fn seedTypes(ls: LowSt, src: &List<AstNode>, types: Int, ctors: Int, generics: Int, own: &HashSet<String>, coroStates: &HashSet<String>) -> LowSt ~ {
     fieldsOf = HashMap::new();
     for e in listItems(src, ctors) {
         entry = entryAt(src, e);
@@ -196,7 +216,7 @@ fn seedTypes(ls: LowSt, src: &List<AstNode>, types: Int, ctors: Int, generics: I
         entry = entryAt(src, e);
         if entry is AstEntry::NamesEntry {
             name = nameText(src, (entry as AstEntry::NamesEntry).n);
-            if !name.endsWith("$State") && !HashSet::contains(&genericNames, &name) && !HashSet::contains(own, &name) && !HashMap::contains(&ls.types, &name) {
+            if !HashSet::contains(coroStates, &name) && !HashSet::contains(&genericNames, &name) && !HashSet::contains(own, &name) && !HashMap::contains(&ls.types, &name) {
                 variants = namesOf(src, (entry as AstEntry::NamesEntry).ns);
                 ls = seedType(ls, src, name, variants, &fieldsOf);
             };
@@ -230,7 +250,7 @@ fn seedType(ls: LowSt, src: &List<AstNode>, name: String, variants: List<String>
     ls.types.insert(name, TDecl { isStruct: false, fieldNames: [], fieldTypes: [], variants: variants, line: line });
     return ls;
 };
-fn seedGenerics(ls: LowSt, src: &List<AstNode>, generics: Int, own: &HashSet<String>) -> LowSt ~ {
+fn seedGenerics(ls: LowSt, src: &List<AstNode>, generics: Int, own: &HashSet<String>, coroStates: &HashSet<String>) -> LowSt ~ {
     for e in listItems(src, generics) {
         entry = entryAt(src, e);
         if entry is AstEntry::GenericEntry {
@@ -260,7 +280,7 @@ fn seedGenerics(ls: LowSt, src: &List<AstNode>, generics: Int, own: &HashSet<Str
         if entry is AstEntry::GenericEnumEntry {
             gee = entry as AstEntry::GenericEnumEntry;
             name = nameText(src, gee.n);
-            if !name.endsWith("$State") && !HashSet::contains(own, &name) && !HashMap::contains(&ls.generics, &name) {
+            if !HashSet::contains(coroStates, &name) && !HashSet::contains(own, &name) && !HashMap::contains(&ls.generics, &name) {
                 params = namesOf(src, gee.ps);
                 variants = listItems(src, gee.vs);
                 line = String::fromStr("genericenum ");
@@ -463,7 +483,7 @@ fn stubFunctionWithMap(ls: LowSt, src: &List<AstNode>, mirName: String, meta: Fn
     ensures = ls.id;
     ls = terminationPayloadFromIface(ls, src, term, map);
     termPay = ls.id;
-    entry = LBlock { present: true, stmts: [], term: Term { k: 3, text: String::new(), x: 0 - 1, y: 0 - 1 } };
+    entry = LBlock { present: true, stmts: [], term: returnTerm() };
     f = LFn {
         name: clone(mirName), meta: meta, params: params, hasReturns: true, returns: rty, locals: locals, sizes: clone(sig.sizes), typeParams: clone(sig.types),
         borrowed: borrowed, mutBorrowed: mutBorrowed, from: fromLocals, blocks: [entry], requires: requires, ensures: ensures, term: termPay,

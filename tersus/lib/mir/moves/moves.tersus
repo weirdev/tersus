@@ -2,7 +2,7 @@ import std::set::set { HashSet };
 import std::sync::parallel { parallel };
 import data::codec::codec { Token, pushIntDigits, isRegionParamName, regionParamBase };
 import data::meta::meta { LocalKind };
-import data::defs::defs { DefKind, defBaseDef };
+import data::defs::defs { DefKind, defBaseDef, defCoroDoneVariantName, defIsCoroState, defIsCoroType, defTableHasCoroTypes };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 import mir::full::full { FullBlock, FullFunction, FullProgram, programHasSendPack, programHasDuplicateFullLocal };
 import mir::full::records { keyOrder };
@@ -474,17 +474,14 @@ fn coroBaseEndsWith<'a>(name: &String, suffix: Str<'a>) -> Bool ~ {
     };
     return name.sub(0, cut).endsWith(suffix);
 };
-fn isCoroStateOrFutureBase(name: &String) -> Bool ~ {
-    return coroBaseEndsWith(name, "$State") || coroBaseEndsWith(name, "$Future");
-};
 fn programHasCoroTypes(program: &FullProgram) -> Bool ~ {
+    if defTableHasCoroTypes(&program.defs) { return true; };
+    // Spec types carry no coroutine DefTable attr; a program can reference one without its future.
     for ti in 0..size(&program.types) {
-        nm = &(*(&get(program.types, ti))).name;
-        if isCoroStateOrFutureBase(nm) || coroBaseEndsWith(nm, "$Spec") { return true; };
+        if coroBaseEndsWith(&(*(&get(program.types, ti))).name, "$Spec") { return true; };
     };
     for gi in 0..size(&program.generics) {
-        nm = &(*(&get(program.generics, gi))).name;
-        if isCoroStateOrFutureBase(nm) || coroBaseEndsWith(nm, "$Spec") { return true; };
+        if coroBaseEndsWith(&(*(&get(program.generics, gi))).name, "$Spec") { return true; };
     };
     return false;
 };
@@ -689,8 +686,10 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: 
     nTypes = size(&program.types);
     for ti in 0..nTypes {
         if ti < size(&program.types) {
-            tname = &(*(&get(program.types, ti))).name;
-            if isCoroStateOrFutureBase(tname) {
+            rec = &get(program.types, ti);
+            tname = &(*rec).name;
+            tid = if (*rec).defId >= 0 { (*rec).defId } else { HashMap::lookup(&mp.typeDefIds, tname, 0 - 1) };
+            if defIsCoroType(&program.defs, tid) {
                 if coroDeclHasValueCycle(mp, tname, &mut color) {
                     errs.push("recursive async fn future ".concatString(tname).concatStr(" has infinite size (cyclic value containment)"));
                 };
@@ -699,8 +698,11 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: 
     };
     for ti in 0..nTypes {
         if ti < size(&program.types) {
-            tname = &(*(&get(program.types, ti))).name;
-            if coroBaseEndsWith(tname, "$State") {
+            rec = &get(program.types, ti);
+            tname = &(*rec).name;
+            tid = if (*rec).defId >= 0 { (*rec).defId } else { HashMap::lookup(&mp.typeDefIds, tname, 0 - 1) };
+            if defIsCoroState(&program.defs, tid) {
+                doneName = defCoroDoneVariantName(&program.defs, tid);
                 dIdx = mp.table.decls.lookupIndex(tname);
                 if dIdx >= 0 {
                     d = mp.table.decls.valueRefAt(dIdx);
@@ -709,7 +711,7 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: 
                         for vi in 0..nV {
                             if vi < size(&(*d).enumVariants) {
                                 vr = &get((*d).enumVariants, vi);
-                                if !(*vr).name.endsWith("::Done") {
+                                if (*vr).name != doneName {
                                     nF = size(&(*vr).fields);
                                     for fi in 0..nF {
                                         if fi < size(&(*vr).fields) {

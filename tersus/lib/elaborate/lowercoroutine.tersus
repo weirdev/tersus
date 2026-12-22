@@ -1,12 +1,12 @@
 import data::ast::ast { AstArgs, AstBody, AstBuiltin, AstExpression, AstName, AstNames, AstNode, AstOptName, AstOptTermination, AstProof, AstProofs, AstRel, AstStatement, AstStatements, AstTermination, AstValidation, AstValidations, AstValue };
 import data::codec::codec { Lifetime, ParamKind, Region, Token, isLifetimeParamName, isRegionParamName, isUpperName, pushIntDigits, pushQuotedBytes, regionParamBase, tokenize };
 import data::intrinsics::intrinsics { AstPrim };
-import data::meta::meta { FnKind, LocalKind, defaultFnMeta };
+import data::meta::meta { FnKind, LocalKind, MirAttr, defaultFnMeta, hasMirAttr };
 import elaborate::asyncfn { asyncFutureName, asyncImplFnName, asyncSpecName, asyncStateName, attrsHaveAsync };
 import elaborate::records { nameText };
 import elaborate::state { TyKind, intText };
-import elaborate::lowerstate { BoundedRec, EnvRec, GenericRec, LangProviders, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, forNameOf, hasInt, hasText, intAt, lfail, ltyRef, lwBaseName, lwCat, lwCat3, lwCatStr, lwKind, lwLifetimeArg, lwRegionArg, lwSort, lwSp, lwSpStr, lwStrCat, lwStrSp, namedType, paramType, pushTyText, quote, simpleType, tyOf, tyText, typeNameOf, variantType, wrapType };
-import elaborate::lowerbuild { addName, addNode, emptyBlockPayload, ghostStmt, gotoTerm, returnTerm, statementsList, stmtAt, unreachableTerm };
+import elaborate::lowerstate { BoundedRec, EnvRec, GenericRec, LangProviders, LBlock, LDecl, LFn, LoopRec, LowSt, Stmt, TDecl, Term, forNameOf, hasInt, hasText, intAt, lfail, ltyRef, lwBaseName, lwCat, lwCat3, lwCatStr, lwKind, lwLifetimeArg, lwRegionArg, lwSort, lwSp, lwStrCat, namedType, paramType, pushTyText, quote, simpleType, tyOf, tyText, typeNameOf, variantType, wrapType, LRv, LStmt, Op, Step, noOp };
+import elaborate::lowerbuild { addName, addNode, emptyBlockPayload, ghostStmt, gotoTerm, returnTerm, statementsList, stmtAt, unreachableTerm, assignRefUseStmt, callTerm, constOp, copyOp, fnConst, switchTerm };
 
 // Lowers every `async fn` into:
 //   1. `enum <fn>$State` (Start, Await0..Await_{K-1}, optional Loop0..Loop_{M-1}, Done)
@@ -55,51 +55,91 @@ fn parseNonNegInt(text: &String) -> Int ~ {
     };
     return acc;
 };
-fn pushUniqueInt(xs: List<Int>, v: Int) -> List<Int> ~ {
-    if v >= 0 && !hasInt(&xs, v) { xs.push(v); };
-    return xs;
-};
+// Environment own-parts and instance specs stay textual; only those are tokenized here.
 fn coroTokens(text: &String) -> List<Token> ~ {
     p = tokenize(text);
     if p.out is Option::Some { return (p.out as Option::Some).value; };
     return [];
 };
-fn scanOperandsInTokens(ts: &List<Token>, start: Int, end: Int, reads: List<Int>) -> List<Int> ~ {
-    if start < 0 { return reads; };
-    i = start;
-    while i < end && i < size(ts) [{ affirm i >= 0; }] shrinks end - i {
-        tok = get(ts, i);
-        if !tok.quoted && (tok.text.eqStr("copy") || tok.text.eqStr("move") || tok.text.eqStr("borrow") || tok.text.eqStr("borrowmut")) {
-            if i + 1 < end && i + 1 < size(ts) {
-                ntok = get(ts, i + 1);
-                if !ntok.quoted {
-                    v = parseNonNegInt(&ntok.text);
-                    reads = pushUniqueInt(reads, v);
-                };
-            };
+fn pushUniqueInt(xs: List<Int>, v: Int) -> List<Int> ~ {
+    if v >= 0 && !hasInt(&xs, v) { xs.push(v); };
+    return xs;
+};
+fn pushOpRead(reads: List<Int>, o: &Op) -> List<Int> ~ {
+    if o.k = 0 || o.k = 1 { return pushUniqueInt(reads, o.l); };
+    return reads;
+};
+fn pushOpsReads(reads: List<Int>, ops: &List<Op>) -> List<Int> ~ {
+    for i in 0..size(ops) {
+        reads = pushOpRead(reads, &get(*ops, i));
+    };
+    return reads;
+};
+fn pushStepsReads(reads: List<Int>, steps: &List<Step>) -> List<Int> ~ {
+    for i in 0..size(steps) {
+        st = &get(*steps, i);
+        if !(*st).isField && !(*st).isTuple {
+            reads = pushOpRead(reads, &(*st).index);
         };
-        i = i + 1;
+    };
+    return reads;
+};
+fn pushRvReads(reads: List<Int>, rv: &LRv) -> List<Int> ~ {
+    match rv {
+        LRv::Use { op: o } => { return pushOpRead(reads, &o); },
+        LRv::MakeData { name: n, fields: fs, ops: ops } => { return pushOpsReads(reads, &ops); },
+        LRv::ReadField { op: o, name: n, field: f } => { return pushOpRead(reads, &o); },
+        LRv::Borrow { root: root, steps: steps, mutable: m } => {
+            reads = pushUniqueInt(reads, root);
+            return pushStepsReads(reads, &steps);
+        },
+        LRv::Unary { opName: opName, op: o } => { return pushOpRead(reads, &o); },
+        LRv::Binary { opName: opName, a: a, b: b } => {
+            reads = pushOpRead(reads, &a);
+            return pushOpRead(reads, &b);
+        },
+        LRv::ListOp { opName: opName, ops: ops } => { return pushOpsReads(reads, &ops); },
+        LRv::MakeTuple { ops: ops } => { return pushOpsReads(reads, &ops); },
+        LRv::TupleIndex { op: o, index: idx } => { return pushOpRead(reads, &o); },
+        LRv::IsVariant { op: o, variant: v } => { return pushOpRead(reads, &o); },
+        LRv::AsVariant { op: o, variant: v } => { return pushOpRead(reads, &o); },
+        LRv::PackClosure { capture: capture, thunk: thunk } => {
+            reads = pushUniqueInt(reads, capture);
+            return pushOpRead(reads, &thunk);
+        },
     };
     return reads;
 };
 fn scanStmtRW(s: &Stmt) -> ReadWrite ~ {
     reads = [];
     writes = [];
-    if s.k = 3 { return ReadWrite { reads: reads, writes: writes }; };
-    ts = coroTokens(&s.text);
-    if size(&ts) < 2 { return ReadWrite { reads: reads, writes: writes }; };
-    t0 = get(&ts, 0);
-    if !t0.quoted && t0.text.eqStr("assign") {
-        t1 = get(&ts, 1);
-        if !t1.quoted { writes = pushUniqueInt(writes, parseNonNegInt(&t1.text)); };
-        reads = scanOperandsInTokens(&ts, 2, size(&ts), reads);
-        return ReadWrite { reads: reads, writes: writes };
-    };
-    if !t0.quoted && t0.text.eqStr("assignref") {
-        t1 = get(&ts, 1);
-        if !t1.quoted { reads = pushUniqueInt(reads, parseNonNegInt(&t1.text)); };
-        reads = scanOperandsInTokens(&ts, 2, size(&ts), reads);
-        return ReadWrite { reads: reads, writes: writes };
+    match &s.kind {
+        LStmt::Assign { dest: dest, rv: rv, needsResolve: nr } => {
+            writes = pushUniqueInt(writes, dest);
+            reads = pushRvReads(reads, &rv);
+            return ReadWrite { reads: reads, writes: writes };
+        },
+        LStmt::AssignRefUse { root: root, steps: steps, op: o } => {
+            reads = pushUniqueInt(reads, root);
+            reads = pushStepsReads(reads, &steps);
+            reads = pushOpRead(reads, &o);
+            return ReadWrite { reads: reads, writes: writes };
+        },
+        LStmt::AssignRefListOp { root: root, steps: steps, opName: opName, ops: ops } => {
+            reads = pushUniqueInt(reads, root);
+            reads = pushStepsReads(reads, &steps);
+            reads = pushOpsReads(reads, &ops);
+            return ReadWrite { reads: reads, writes: writes };
+        },
+        LStmt::ScopeEnd { guardLocal: g, locals: ls } => {
+            return ReadWrite { reads: reads, writes: writes };
+        },
+        LStmt::Ghost { kind: k, env: e, pay: p, text: t } => {
+            return ReadWrite { reads: reads, writes: writes };
+        },
+        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => {
+            return ReadWrite { reads: reads, writes: writes };
+        },
     };
     return ReadWrite { reads: reads, writes: writes };
 };
@@ -107,18 +147,13 @@ fn scanTermRW(ls: &LowSt, t: &Term) -> ReadWrite ~ {
     reads = [];
     writes = [];
     if t.k = 1 {
-        ts = coroTokens(&t.text);
-        reads = scanOperandsInTokens(&ts, 0, size(&ts), reads);
+        reads = pushOpRead(reads, &t.op);
         return ReadWrite { reads: reads, writes: writes };
     };
     if t.k = 2 {
-        ts = coroTokens(&t.text);
-        n = size(&ts);
-        if n > 0 {
-            tlast = get(&ts, n - 1);
-            if !tlast.quoted { writes = pushUniqueInt(writes, parseNonNegInt(&tlast.text)); };
-        };
-        if n > 1 { reads = scanOperandsInTokens(&ts, 0, n - 1, reads); };
+        writes = pushUniqueInt(writes, t.dest);
+        reads = pushOpRead(reads, &t.op);
+        reads = pushOpsReads(reads, &t.args);
         return ReadWrite { reads: reads, writes: writes };
     };
     if t.k = 3 {
@@ -132,16 +167,6 @@ fn scanTermRW(ls: &LowSt, t: &Term) -> ReadWrite ~ {
     };
     return ReadWrite { reads: reads, writes: writes };
 };
-fn renderTokens(ts: &List<Token>) -> String ~ {
-    out = String::new();
-    i = 0;
-    for tok in ts {
-        if i > 0 { d0 = out.pushByte(toByte(32)); };
-        if tok.quoted { d1 = pushQuotedBytes(&mut out, &tok.text); } else { d1 = out.pushStr(&tok.text); };
-        i = i + 1;
-    };
-    return out;
-};
 
 fn refParamIndex(refParams: &List<Int>, target: Int) -> Int ~ {
     i = 0;
@@ -152,120 +177,129 @@ fn refParamIndex(refParams: &List<Int>, target: Int) -> Int ~ {
     return 0 - 1;
 };
 
-fn rewriteDerefRefParams(text: &String, refParams: &List<Int>, refParamLocals: &List<Int>) -> String ~ {
-    if size(refParams) = 0 { return clone(*text); };
-    ts = coroTokens(text);
-    n = size(&ts);
-    matchPos = 0 - 1;
-    matchIdx = 0 - 1;
-    if n >= 5 {
-        t0 = &get(ts, 0);
-        t2 = &get(ts, 2);
-        t3 = &get(ts, 3);
-        t4 = &get(ts, 4);
-        if !(*t0).quoted && (*t0).text.eqStr("assign") && !(*t2).quoted && (*t2).text.eqStr("deref") && !(*t3).quoted && ((*t3).text.eqStr("copy") || (*t3).text.eqStr("move")) && !(*t4).quoted {
-            rp = parseNonNegInt(&(*t4).text);
-            idx = refParamIndex(refParams, rp);
-            if idx >= 0 && idx < size(refParamLocals) {
-                matchPos = 4;
-                matchIdx = idx;
-            };
-        };
-    };
-    if matchPos < 0 && n >= 4 {
-        t0 = &get(ts, 0);
-        t2 = &get(ts, 2);
-        t3 = &get(ts, 3);
-        if !(*t0).quoted && (*t0).text.eqStr("assign") && !(*t2).quoted && (*t2).text.eqStr("borrow") && !(*t3).quoted {
-            rp = parseNonNegInt(&(*t3).text);
-            idx = refParamIndex(refParams, rp);
-            if idx >= 0 && idx < size(refParamLocals) {
-                matchPos = 3;
-                matchIdx = idx;
-            };
-        };
-    };
-    if matchPos >= 0 && matchPos < size(&ts) && matchIdx >= 0 && matchIdx < size(refParamLocals) {
-        ts.set(matchPos, Token { quoted: false, text: intText(get(refParamLocals, matchIdx)) });
-        return renderTokens(&ts);
-    };
-    return clone(*text);
+fn renameLocalZero(l: Int, origRet: Int) -> Int ~ {
+    if l = 0 { return origRet; };
+    return l;
 };
-fn renameZeroInStmtText(text: &String, origRet: Int) -> String ~ {
-    ts = coroTokens(text);
-    n = size(&ts);
-    if n < 2 { return clone(*text); };
-    rep = intText(origRet);
-    changed = false;
-    t0 = get(&ts, 0);
-    if !t0.quoted && (t0.text.eqStr("assign") || t0.text.eqStr("assignref")) {
-        if 1 < size(&ts) && !get(&ts, 1).quoted && get(&ts, 1).text.eqStr("0") {
-            ts.set(1, Token { quoted: false, text: clone(rep) });
-            changed = true;
+fn renameZeroInOp(o: &Op, origRet: Int) -> Op ~ {
+    if (o.k = 0 || o.k = 1) && o.l = 0 {
+        return Op { k: o.k, l: origRet, c: String::new(), isList: false, bytes: false, isFn: false };
+    };
+    return clone(*o);
+};
+fn renameZeroInOps(ops: &List<Op>, origRet: Int) -> List<Op> ~ {
+    out = List::withCapacity(size(ops));
+    for i in 0..size(ops) {
+        out.push(renameZeroInOp(&get(*ops, i), origRet));
+    };
+    return out;
+};
+fn renameZeroInSteps(steps: &List<Step>, origRet: Int) -> List<Step> ~ {
+    out = List::withCapacity(size(steps));
+    for i in 0..size(steps) {
+        st = &get(*steps, i);
+        if !(*st).isField && !(*st).isTuple {
+            out.push(Step { isField: false, isTuple: false, tupleIndex: 0, ctor: String::new(), field: String::new(), index: renameZeroInOp(&(*st).index, origRet) });
+        } else {
+            out.push(clone(*st));
         };
     };
-    i = 2;
-    while i + 1 < size(&ts) [{ affirm i >= 2; }] ~ {
-        ti = get(&ts, i);
-        if !ti.quoted && (ti.text.eqStr("copy") || ti.text.eqStr("move") || ti.text.eqStr("borrow") || ti.text.eqStr("borrowmut")) {
-            if i + 1 < size(&ts) {
-                tn = get(&ts, i + 1);
-                if !tn.quoted && tn.text.eqStr("0") {
-                    ts.set(i + 1, Token { quoted: false, text: clone(rep) });
-                    changed = true;
+    return out;
+};
+fn rewriteCoroRv(rv: &LRv, origRet: Int, refParams: &List<Int>, refParamLocals: &List<Int>) -> LRv ~ {
+    match rv {
+        LRv::Use { op: o } => { return LRv::Use { op: renameZeroInOp(&o, origRet) }; },
+        LRv::MakeData { name: name, fields: fields, ops: ops } => {
+            return LRv::MakeData { name: clone(name), fields: clone(fields), ops: renameZeroInOps(&ops, origRet) };
+        },
+        LRv::ReadField { op: o, name: name, field: field } => {
+            return LRv::ReadField { op: renameZeroInOp(&o, origRet), name: clone(name), field: clone(field) };
+        },
+        LRv::Borrow { root: root, steps: steps, mutable: mutable } => {
+            newRoot = renameLocalZero(root, origRet);
+            if !mutable && size(refParams) > 0 {
+                idx = refParamIndex(refParams, newRoot);
+                if idx >= 0 && idx < size(refParamLocals) {
+                    newRoot = get(refParamLocals, idx);
                 };
             };
-        };
-        i = i + 1;
+            return LRv::Borrow { root: newRoot, steps: renameZeroInSteps(&steps, origRet), mutable: mutable };
+        },
+        LRv::Unary { opName: opName, op: o } => {
+            no = renameZeroInOp(&o, origRet);
+            if opName.eqStr("deref") && size(refParams) > 0 && (no.k = 0 || no.k = 1) {
+                idx = refParamIndex(refParams, no.l);
+                if idx >= 0 && idx < size(refParamLocals) {
+                    no.l = get(refParamLocals, idx);
+                };
+            };
+            return LRv::Unary { opName: clone(opName), op: no };
+        },
+        LRv::Binary { opName: opName, a: a, b: b } => {
+            return LRv::Binary { opName: clone(opName), a: renameZeroInOp(&a, origRet), b: renameZeroInOp(&b, origRet) };
+        },
+        LRv::ListOp { opName: opName, ops: ops } => {
+            return LRv::ListOp { opName: clone(opName), ops: renameZeroInOps(&ops, origRet) };
+        },
+        LRv::MakeTuple { ops: ops } => {
+            return LRv::MakeTuple { ops: renameZeroInOps(&ops, origRet) };
+        },
+        LRv::TupleIndex { op: o, index: index } => {
+            return LRv::TupleIndex { op: renameZeroInOp(&o, origRet), index: index };
+        },
+        LRv::IsVariant { op: o, variant: variant } => {
+            return LRv::IsVariant { op: renameZeroInOp(&o, origRet), variant: clone(variant) };
+        },
+        LRv::AsVariant { op: o, variant: variant } => {
+            return LRv::AsVariant { op: renameZeroInOp(&o, origRet), variant: clone(variant) };
+        },
+        LRv::PackClosure { capture: capture, thunk: thunk } => {
+            return LRv::PackClosure { capture: renameLocalZero(capture, origRet), thunk: renameZeroInOp(&thunk, origRet) };
+        },
     };
-    if !changed { return clone(*text); };
-    return renderTokens(&ts);
+    return clone(*rv);
 };
-
-fn coroConstEnd(ts: &List<Token>, p: Int) -> Int ~ {
-    if p < 0 || p >= size(ts) { return 0 - 1; };
-    tp = &get(ts, p);
-    if (*tp).quoted { return 0 - 1; };
-    k = &(*tp).text;
-    if (*k).eqStr("int") || (*k).eqStr("bool") || (*k).eqStr("fn") || (*k).eqStr("byte") || (*k).eqStr("str") {
-        if p + 2 <= size(ts) { return p + 2; };
-        return 0 - 1;
+fn rewriteCoroStmt(st: &Stmt, origRet: Int, refParams: &List<Int>, refParamLocals: &List<Int>) -> Stmt ~ {
+    match &st.kind {
+        LStmt::Assign { dest: dest, rv: rv, needsResolve: nr } => {
+            return Stmt {
+                kind: LStmt::Assign {
+                    dest: renameLocalZero(dest, origRet),
+                    rv: rewriteCoroRv(&rv, origRet, refParams, refParamLocals),
+                    needsResolve: nr
+                },
+                readsPack: st.readsPack,
+                packLocal: st.packLocal
+            };
+        },
+        LStmt::AssignRefUse { root: root, steps: steps, op: o } => {
+            return Stmt {
+                kind: LStmt::AssignRefUse {
+                    root: renameLocalZero(root, origRet),
+                    steps: renameZeroInSteps(&steps, origRet),
+                    op: renameZeroInOp(&o, origRet)
+                },
+                readsPack: false,
+                packLocal: 0 - 1
+            };
+        },
+        LStmt::AssignRefListOp { root: root, steps: steps, opName: opName, ops: ops } => {
+            return Stmt {
+                kind: LStmt::AssignRefListOp {
+                    root: renameLocalZero(root, origRet),
+                    steps: renameZeroInSteps(&steps, origRet),
+                    opName: clone(opName),
+                    ops: renameZeroInOps(&ops, origRet)
+                },
+                readsPack: false,
+                packLocal: 0 - 1
+            };
+        },
+        LStmt::ScopeEnd { guardLocal: g, locals: ls } => { return clone(*st); },
+        LStmt::Ghost { kind: k, env: e, pay: p, text: t } => { return clone(*st); },
+        LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { return clone(*st); },
     };
-    if (*k).eqStr("word") || (*k).eqStr("float") {
-        if p + 3 <= size(ts) { return p + 3; };
-        return 0 - 1;
-    };
-    if (*k).eqStr("data") || (*k).eqStr("list") || (*k).eqStr("array") {
-        isData = (*k).eqStr("data");
-        at = p + 1;
-        if isData { at = at + 1; };
-        if at < 0 || at >= size(ts) { return 0 - 1; };
-        tAt = &get(ts, at);
-        if (*tAt).quoted { return 0 - 1; };
-        n = parseNonNegInt(&(*tAt).text);
-        if n < 0 { return 0 - 1; };
-        at = at + 1;
-        for i in 0..n {
-            if isData { at = at + 1; };
-            at = coroConstEnd(ts, at);
-            if at < 0 { return at; };
-        };
-        return at;
-    };
-    return 0 - 1;
-};
-
-fn coroOpEnd(ts: &List<Token>, p: Int) -> Int ~ {
-    if p < 0 || p >= size(ts) { return 0 - 1; };
-    tp = &get(ts, p);
-    if (*tp).quoted { return 0 - 1; };
-    w = &(*tp).text;
-    if (*w).eqStr("copy") || (*w).eqStr("move") {
-        if p + 2 <= size(ts) { return p + 2; };
-        return 0 - 1;
-    };
-    if (*w).eqStr("const") { return coroConstEnd(ts, p + 1); };
-    return 0 - 1;
+    return clone(*st);
 };
 
 fn calleeBaseName(name: &String) -> String ~ {
@@ -294,47 +328,38 @@ fn calleeBaseName(name: &String) -> String ~ {
     return clone(*name);
 };
 
-fn calleeArgIsRef(ls: &LowSt, f: &LFn, ts: &List<Token>, calleeEnd: Int, argIdx: Int) -> Bool ~ {
-    if calleeEnd = 3 && size(ts) >= 3 {
-        t0 = &get(ts, 0);
-        t1 = &get(ts, 1);
-        if !(*t0).quoted && (*t0).text.eqStr("const") && !(*t1).quoted && (*t1).text.eqStr("fn") {
-            t2 = &get(ts, 2);
-            cname = &(*t2).text;
-            cIdx = ls.functions.lookupIndex(cname);
-            if cIdx < 0 {
-                baseCname = calleeBaseName(cname);
-                cIdx = ls.functions.lookupIndex(&baseCname);
-            };
-            if cIdx >= 0 {
-                cf = ls.functions.valueRefAt(cIdx);
-                if argIdx >= 0 && argIdx < size(&(*cf).params) {
-                    pLocal = get(&(*cf).params, argIdx);
-                    if hasInt(&(*cf).borrowed, pLocal) || hasInt(&(*cf).mutBorrowed, pLocal) { return true; };
-                    pty = localTyAt(&(*cf).locals, pLocal);
-                    return lwKind(ls, pty) = TyKind::Ref || lwKind(ls, pty) = TyKind::MutRef;
-                };
-            };
-            return false;
+fn calleeArgIsRef(ls: &LowSt, f: &LFn, callee: &Op, argIdx: Int) -> Bool ~ {
+    if callee.k = 2 && callee.isFn {
+        cname = &callee.c;
+        cIdx = ls.functions.lookupIndex(cname);
+        if cIdx < 0 {
+            baseCname = calleeBaseName(cname);
+            cIdx = ls.functions.lookupIndex(&baseCname);
         };
+        if cIdx >= 0 {
+            cf = ls.functions.valueRefAt(cIdx);
+            if argIdx >= 0 && argIdx < size(&(*cf).params) {
+                pLocal = get(&(*cf).params, argIdx);
+                if hasInt(&(*cf).borrowed, pLocal) || hasInt(&(*cf).mutBorrowed, pLocal) { return true; };
+                pty = localTyAt(&(*cf).locals, pLocal);
+                return lwKind(ls, pty) = TyKind::Ref || lwKind(ls, pty) = TyKind::MutRef;
+            };
+        };
+        return false;
     };
-    if calleeEnd = 2 && size(ts) >= 2 {
-        t0 = &get(ts, 0);
-        t1 = &get(ts, 1);
-        if !(*t0).quoted && ((*t0).text.eqStr("copy") || (*t0).text.eqStr("move")) && !(*t1).quoted {
-            fnLoc = parseNonNegInt(&(*t1).text);
-            if fnLoc >= 0 {
-                fty = localTyAt(&f.locals, fnLoc);
-                if lwKind(ls, fty) = TyKind::Forall && fty >= 0 && fty < size(ls.tys) {
-                    ff = &get(ls.tys, fty);
-                    fty = intAt(&(*ff).args, 0);
-                };
-                if lwKind(ls, fty) = TyKind::Fn && fty >= 0 && fty < size(ls.tys) {
-                    fx = &get(ls.tys, fty);
-                    if argIdx >= 0 && argIdx + 1 < size(&(*fx).args) {
-                        aty = intAt(&(*fx).args, argIdx);
-                        return lwKind(ls, aty) = TyKind::Ref || lwKind(ls, aty) = TyKind::MutRef;
-                    };
+    if callee.k = 0 || callee.k = 1 {
+        fnLoc = callee.l;
+        if fnLoc >= 0 {
+            fty = localTyAt(&f.locals, fnLoc);
+            if lwKind(ls, fty) = TyKind::Forall && fty >= 0 && fty < size(ls.tys) {
+                ff = &get(ls.tys, fty);
+                fty = intAt(&(*ff).args, 0);
+            };
+            if lwKind(ls, fty) = TyKind::Fn && fty >= 0 && fty < size(ls.tys) {
+                fx = &get(ls.tys, fty);
+                if argIdx >= 0 && argIdx + 1 < size(&(*fx).args) {
+                    aty = intAt(&(*fx).args, argIdx);
+                    return lwKind(ls, aty) = TyKind::Ref || lwKind(ls, aty) = TyKind::MutRef;
                 };
             };
         };
@@ -342,75 +367,23 @@ fn calleeArgIsRef(ls: &LowSt, f: &LFn, ts: &List<Token>, calleeEnd: Int, argIdx:
     return false;
 };
 
-fn rewriteRefParamCall(ls: &LowSt, f: &LFn, text: &String, refParams: &List<Int>, refParamLocals: &List<Int>) -> String ~ {
-    if size(refParams) = 0 { return clone(*text); };
-    ts = coroTokens(text);
-    cEnd = coroOpEnd(&ts, 0);
-    if cEnd < 0 || cEnd >= size(&ts) { return clone(*text); };
-    tArc = &get(ts, cEnd);
-    if (*tArc).quoted { return clone(*text); };
-    argc = parseNonNegInt(&(*tArc).text);
-    if argc <= 0 { return clone(*text); };
-    at = cEnd + 1;
-    changed = false;
-    for ai in 0..argc {
-        nextAt = coroOpEnd(&ts, at);
-        if nextAt < 0 || nextAt > size(&ts) { return clone(*text); };
-        repIdx = 0 - 1;
-        if at >= 0 && nextAt = at + 2 && at + 1 < size(&ts) {
-            tAt = &get(ts, at);
-            tRp = &get(ts, at + 1);
-            if !(*tAt).quoted && ((*tAt).text.eqStr("copy") || (*tAt).text.eqStr("move")) && !(*tRp).quoted {
-                rp = parseNonNegInt(&(*tRp).text);
-                idx = refParamIndex(refParams, rp);
-                if idx >= 0 && idx < size(refParamLocals) { repIdx = idx; };
+fn rewriteCoroCallTerm(ls: &LowSt, f: &LFn, t: &Term, nextBlk: Int, origRet: Int, refParams: &List<Int>, refParamLocals: &List<Int>) -> Term ~ {
+    newCallee = renameZeroInOp(&t.op, origRet);
+    newDest = renameLocalZero(t.dest, origRet);
+    nArgs = size(&t.args);
+    newArgs = List::withCapacity(nArgs);
+    hasRefs = size(refParams) > 0;
+    for ai in 0..nArgs {
+        ao = renameZeroInOp(&get(t.args, ai), origRet);
+        if hasRefs && (ao.k = 0 || ao.k = 1) {
+            idx = refParamIndex(refParams, ao.l);
+            if idx >= 0 && idx < size(refParamLocals) && calleeArgIsRef(ls, f, &newCallee, ai) {
+                ao.l = get(refParamLocals, idx);
             };
         };
-        if repIdx >= 0 && repIdx < size(refParamLocals) && at >= 0 && at + 1 < size(&ts) && calleeArgIsRef(ls, f, &ts, cEnd, ai) {
-            ts.set(at + 1, Token { quoted: false, text: intText(get(refParamLocals, repIdx)) });
-            changed = true;
-        };
-        at = nextAt;
+        newArgs.push(ao);
     };
-    if !changed { return clone(*text); };
-    return renderTokens(&ts);
-};
-
-fn renameZeroInCallText(text: &String, origRet: Int) -> String ~ {
-    ts = coroTokens(text);
-    n = size(&ts);
-    if n < 1 { return clone(*text); };
-    rep = intText(origRet);
-    changed = false;
-    last = n - 1;
-    if last >= 0 && last < size(&ts) && !get(&ts, last).quoted && get(&ts, last).text.eqStr("0") {
-        ts.set(last, Token { quoted: false, text: clone(rep) });
-        changed = true;
-    };
-    i = 0;
-    while i + 2 < size(&ts) [{ affirm i >= 0; }] ~ {
-        ti = get(&ts, i);
-        if !ti.quoted && (ti.text.eqStr("copy") || ti.text.eqStr("move")) {
-            if i + 1 < size(&ts) {
-                tn = get(&ts, i + 1);
-                if !tn.quoted && tn.text.eqStr("0") {
-                    ts.set(i + 1, Token { quoted: false, text: clone(rep) });
-                    changed = true;
-                };
-            };
-        };
-        i = i + 1;
-    };
-    if !changed { return clone(*text); };
-    return renderTokens(&ts);
-};
-fn renameZeroInSwitchText(text: &String, origRet: Int) -> String ~ {
-    ts = coroTokens(text);
-    n = size(&ts);
-    if n = 2 && !get(&ts, 0).quoted && (get(&ts, 0).text.eqStr("copy") || get(&ts, 0).text.eqStr("move")) && !get(&ts, 1).quoted && get(&ts, 1).text.eqStr("0") {
-        return lwSp(clone(get(&ts, 0).text), intText(origRet));
-    };
-    return clone(*text);
+    return callTerm(newCallee, newArgs, newDest, nextBlk);
 };
 
 fn isLinearFieldList(ls: &LowSt, fts: &List<Int>, seen: HashSet<String>) -> LinearCheck ~ {
@@ -522,10 +495,29 @@ fn mentionsFutureGo(ls: &LowSt, t: Int, futName: &String, seen: HashSet<String>)
 fn mentionsFutureDirectly(ls: &LowSt, t: Int, futName: &String) -> Bool ~ {
     return mentionsFutureGo(ls, t, futName, HashSet::new()).found;
 };
-fn addRawStmt(ls: LowSt, text: String) -> LowSt ~ {
+fn addLStmt(ls: LowSt, st: Stmt) -> LowSt ~ {
     id = size(ls.stmts);
-    ls.stmts.push(Stmt { k: 0, a: 0 - 1, c: 0 - 1, pay: 0 - 1, name: String::new(), field: String::new(), text: text, readsPack: false, packLocal: 0 - 1 });
+    ls.stmts.push(st);
     ls.id = id; return ls;
+};
+fn addAssignLRv(ls: LowSt, dest: Int, rv: LRv) -> LowSt ~ {
+    return addLStmt(ls, Stmt { kind: LStmt::Assign { dest: dest, rv: rv, needsResolve: false }, readsPack: false, packLocal: 0 - 1 });
+};
+fn ensureUnitMirAttr(map: &mut HashMap<String, List<MirAttr>>, key: &String, attr: MirAttr) -> Int ~ {
+    idx = map.lookupIndex(key);
+    let cur: List<MirAttr> = if idx >= 0 {
+        existing = map.valueRefAt(idx);
+        if hasMirAttr(existing, attr.name.asStr()) { return 0; };
+        clone(*existing)
+    } else {
+        []
+    };
+    cur.push(attr);
+    map.insert(clone(*key), cur);
+    return 0;
+};
+fn coroFieldStep(ctor: String, field: String) -> Step ~ {
+    return Step { isField: true, isTuple: false, tupleIndex: 0, ctor: ctor, field: field, index: noOp() };
 };
 fn localTyAt(locals: &List<LDecl>, l: Int) -> Int ~ {
     if l >= 0 && l < size(locals) { return get(locals, l).ty; };
@@ -575,14 +567,15 @@ fn localDisplayName(locals: &List<LDecl>, l: Int) -> String ~ {
 fn awaitSiteAt(ls: &LowSt, idx: Int) -> AwaitSite ~ {
     if idx >= 0 && idx < size(ls.stmts) {
         st = get(&ls.stmts, idx);
-        if st.k = 5 {
+        if st.kind is LStmt::Await {
+            aw = st.kind as LStmt::Await;
             return AwaitSite {
-                fut: st.a,
-                futTy: st.pay,
-                pollTy: parseNonNegInt(&st.field),
-                outTy: parseNonNegInt(&st.text),
-                dest: st.c,
-                callee: clone(st.name)
+                fut: aw.fut,
+                futTy: aw.futTy,
+                pollTy: aw.pollTy,
+                outTy: aw.outTy,
+                dest: aw.dest,
+                callee: clone(aw.callee)
             };
         };
     };
@@ -1148,33 +1141,29 @@ fn coroUnmodifiedOwnedParams(ls: &LowSt, f: &LFn, ownedParams: &List<Int>) -> Li
                         sid = get(&(*blk).stmts, si);
                         if sid >= 0 && sid < size(&ls.stmts) {
                             st0 = &get(ls.stmts, sid);
-                            rw = scanStmtRW(st0);
-                            for wi in 0..size(&rw.writes) {
-                                if wi < size(&rw.writes) { written.insert(get(&rw.writes, wi)); };
-                            };
-                            if (*st0).k != 3 {
-                                toksS = coroTokens(&(*st0).text);
-                                ntS = size(&toksS);
-                                if ntS >= 4 && !get(&toksS, 0).quoted && get(&toksS, 0).text.eqStr("assign") && !get(&toksS, 2).quoted && get(&toksS, 2).text.eqStr("borrowmut") {
-                                    tkBm = &get(toksS, 3);
-                                    bmTarget = parseNonNegInt(&(*tkBm).text);
-                                    if bmTarget >= 0 { written.insert(bmTarget); };
-                                } else if ntS >= 2 && !get(&toksS, 0).quoted && get(&toksS, 0).text.eqStr("assignref") {
-                                    tkAr = &get(toksS, 1);
-                                    arTarget = parseNonNegInt(&(*tkAr).text);
-                                    if arTarget >= 0 { written.insert(arTarget); };
-                                };
+                            match &(*st0).kind {
+                                LStmt::Assign { dest: dest, rv: rv, needsResolve: nr } => {
+                                    if dest >= 0 { written.insert(dest); };
+                                    if rv is LRv::Borrow {
+                                        br = rv as LRv::Borrow;
+                                        if br.mutable && br.root >= 0 { written.insert(br.root); };
+                                    };
+                                },
+                                LStmt::AssignRefUse { root: root, steps: steps, op: o } => {
+                                    if root >= 0 { written.insert(root); };
+                                },
+                                LStmt::AssignRefListOp { root: root, steps: steps, opName: opName, ops: ops } => {
+                                    if root >= 0 { written.insert(root); };
+                                },
+                                LStmt::ScopeEnd { guardLocal: g, locals: ls0 } => { },
+                                LStmt::Ghost { kind: k, env: e, pay: p, text: t } => { },
+                                LStmt::Await { fut: fut, dest: d, futTy: ft, callee: c, pollTy: pt, outTy: ot } => { },
                             };
                         };
                     };
                 };
                 if (*blk).term.k = 2 {
-                    toks = coroTokens(&(*blk).term.text);
-                    if size(&toks) > 0 {
-                        tLast = &get(toks, size(&toks) - 1);
-                        dest = parseNonNegInt(&(*tLast).text);
-                        if dest >= 0 { written.insert(dest); };
-                    };
+                    if (*blk).term.dest >= 0 { written.insert((*blk).term.dest); };
                 } else if (*blk).term.k = 5 && (*blk).term.y >= 0 && (*blk).term.y < size(&ls.stmts) {
                     site = awaitSiteAt(ls, (*blk).term.y);
                     if site.dest >= 0 { written.insert(site.dest); };
@@ -1205,43 +1194,6 @@ fn emptyCoroCallIndex() -> CoroCallIndex ~ {
     return CoroCallIndex { borrowOrigins: HashMap::new(), useOrigins: HashMap::new(), callByDest: HashMap::new() };
 };
 
-fn coroSkipConstTok(toks: &List<Token>, p: Int) -> Int ~ {
-    n = size(toks);
-    if p < 0 || p >= n { return 0 - 1; };
-    if get(*toks, p).quoted { return 0 - 1; };
-    tag = &get(*toks, p).text;
-    if tag.eqStr("int") || tag.eqStr("bool") || tag.eqStr("fn") {
-        if p + 1 < n { return p + 2; };
-        return 0 - 1;
-    };
-    if tag.eqStr("float") {
-        if p + 2 < n { return p + 3; };
-        return 0 - 1;
-    };
-    isData = tag.eqStr("data");
-    if !(isData || tag.eqStr("list") || tag.eqStr("array")) { return 0 - 1; };
-    at = p + 1;
-    if isData {
-        if at >= n { return 0 - 1; };
-        at = at + 1;
-    };
-    if at >= n { return 0 - 1; };
-    cnt = parseNonNegInt(&get(*toks, at).text);
-    if cnt < 0 { return 0 - 1; };
-    at = at + 1;
-    i = 0;
-    while i < cnt [{ affirm i >= 0; }] ~ {
-        if isData {
-            if at >= n { return 0 - 1; };
-            at = at + 1;
-        };
-        at = coroSkipConstTok(toks, at);
-        if at < 0 { return 0 - 1; };
-        i = i + 1;
-    };
-    return at;
-};
-
 fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
     let borrowOrigins: HashMap<Int, Int> = HashMap::new();
     let useOrigins: HashMap<Int, Int> = HashMap::new();
@@ -1255,29 +1207,19 @@ fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
                         sid = get(&(*blk).stmts, si);
                         if sid >= 0 && sid < size(&ls.stmts) {
                             st0 = &get(ls.stmts, sid);
-                            if (*st0).k != 3 && (*st0).text.startsWith("assign ") {
-                                toks = coroTokens(&(*st0).text);
-                                nt = size(&toks);
-                                if nt >= 5 {
-                                    tk0 = &get(toks, 0);
-                                    tk1 = &get(toks, 1);
-                                    tk2 = &get(toks, 2);
-                                    tk3 = &get(toks, 3);
-                                    tk4 = &get(toks, 4);
-                                    if (*tk0).text.eqStr("assign") {
-                                        lhs = parseNonNegInt(&(*tk1).text);
-                                        if lhs >= 0 {
-                                            if (*tk2).text.eqStr("borrow") && (*tk4).text.eqStr("0") {
-                                                orig = parseNonNegInt(&(*tk3).text);
-                                                if orig >= 0 && !HashMap::contains(&borrowOrigins, &lhs) {
-                                                    borrowOrigins.insert(lhs, orig);
-                                                };
-                                            } else if nt = 5 && (*tk2).text.eqStr("use") && ((*tk3).text.eqStr("copy") || (*tk3).text.eqStr("move")) {
-                                                orig = parseNonNegInt(&(*tk4).text);
-                                                if orig >= 0 && orig != lhs && !HashMap::contains(&useOrigins, &lhs) {
-                                                    useOrigins.insert(lhs, orig);
-                                                };
-                                            };
+                            if (*st0).kind is LStmt::Assign {
+                                asg = (*st0).kind as LStmt::Assign;
+                                lhs = asg.dest;
+                                if lhs >= 0 {
+                                    if asg.rv is LRv::Borrow {
+                                        br = asg.rv as LRv::Borrow;
+                                        if !br.mutable && size(&br.steps) = 0 && br.root >= 0 && !HashMap::contains(&borrowOrigins, &lhs) {
+                                            borrowOrigins.insert(lhs, br.root);
+                                        };
+                                    } else if asg.rv is LRv::Use {
+                                        uo = (asg.rv as LRv::Use).op;
+                                        if (uo.k = 0 || uo.k = 1) && uo.l >= 0 && uo.l != lhs && !HashMap::contains(&useOrigins, &lhs) {
+                                            useOrigins.insert(lhs, uo.l);
                                         };
                                     };
                                 };
@@ -1285,44 +1227,25 @@ fn buildCoroCallIndex(ls: &LowSt, f: &LFn) -> CoroCallIndex ~ {
                         };
                     };
                 };
-                if (*blk).term.k = 2 && (*blk).term.text.startsWith("const fn ") {
-                    toks = coroTokens(&(*blk).term.text);
-                    n = size(&toks);
-                    if n >= 5 && get(&toks, 0).text.eqStr("const") && get(&toks, 1).text.eqStr("fn") {
-                        tkDest = &get(toks, n - 1);
-                        dest = parseNonNegInt(&(*tkDest).text);
-                        if dest >= 0 && !HashMap::contains(&callByDest, &dest) {
-                            callee = clone(get(&toks, 2).text);
-                            tkArgc = &get(toks, 3);
-                            argc = parseNonNegInt(&(*tkArgc).text);
-                            args = [];
-                            ok = true;
-                            ai = 0;
-                            pos = 4;
-                            while ai < argc && pos + 1 < n - 1 [{ affirm ai >= 0; affirm pos >= 0; }] ~ {
-                                if pos < size(&toks) && pos + 1 < size(&toks) && (get(&toks, pos).text.eqStr("copy") || get(&toks, pos).text.eqStr("move")) {
-                                    tkAl = &get(toks, pos + 1);
-                                    al = parseNonNegInt(&(*tkAl).text);
-                                    if al >= 0 { args.push(al); } else { ok = false; };
-                                    pos = pos + 2;
-                                } else if pos < size(&toks) && get(&toks, pos).text.eqStr("const") {
-                                    nxtP = coroSkipConstTok(&toks, pos + 1);
-                                    if nxtP > pos && nxtP <= n - 1 {
-                                        args.push(0 - 1);
-                                        pos = nxtP;
-                                    } else {
-                                        ok = false;
-                                        pos = n;
-                                    };
-                                } else {
-                                    ok = false;
-                                    pos = n;
-                                };
-                                ai = ai + 1;
+                if (*blk).term.k = 2 && (*blk).term.op.k = 2 && (*blk).term.op.isFn {
+                    dest = (*blk).term.dest;
+                    if dest >= 0 && !HashMap::contains(&callByDest, &dest) {
+                        callee = clone((*blk).term.op.c);
+                        argc = size(&(*blk).term.args);
+                        args = [];
+                        ok = true;
+                        for ai in 0..argc {
+                            ao = &get((*blk).term.args, ai);
+                            if ((*ao).k = 0 || (*ao).k = 1) && (*ao).l >= 0 {
+                                args.push((*ao).l);
+                            } else if (*ao).k = 2 {
+                                args.push(0 - 1);
+                            } else {
+                                ok = false;
                             };
-                            if ok && size(&args) = argc {
-                                callByDest.insert(dest, AwaitCalleeCall { found: true, callee: callee, argLocals: args });
-                            };
+                        };
+                        if ok && size(&args) = argc {
+                            callByDest.insert(dest, AwaitCalleeCall { found: true, callee: callee, argLocals: args });
                         };
                     };
                 };
@@ -1381,68 +1304,49 @@ fn coroEmitCtor(ls: LowSt, fnName: &String, futName: &String, specName: &String,
         rty = get(refFieldTys, ri);
         bl = size(&ctorLocals);
         ctorLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: rty, hasName: false, name: String::new() });
-        ls = addRawStmt(ls, lwCat3(lwCat(String::fromStr("assign "), intText(bl)), String::fromStr(" borrow "), lwSp(intText(rp), String::fromStr("0"))));
+        ls = addAssignLRv(ls, bl, LRv::Borrow { root: rp, steps: [], mutable: false });
         ctorStmts.push(ls.id);
         refBorrowLocals.push(bl);
         ri = ri + 1;
     };
     startLocal = size(&ctorLocals);
     ctorLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: String::new() });
-    mkStart = String::fromStr("assign ");
-    dm0 = pushIntDigits(&mut mkStart, startLocal);
-    dm1 = mkStart.pushStrView(" makedata ");
-    dm2 = pushQuotedBytes(&mut mkStart, startVariant);
-    dm3 = mkStart.pushByte(toByte(32));
-    dm4 = pushIntDigits(&mut mkStart, size(ownedParams));
+    startFields = [];
+    startOps = [];
     for p in ownedParams {
-        dp0 = mkStart.pushStrView(" \"p");
-        dp1 = pushIntDigits(&mut mkStart, p);
-        dp2 = mkStart.pushStrView("\" copy ");
-        dp3 = pushIntDigits(&mut mkStart, p);
+        startFields.push(lwCat(String::fromStr("p"), intText(p)));
+        startOps.push(copyOp(p));
     };
     specLocal = 0 - 1;
     if hasSpec {
         specLocal = size(&ctorLocals);
         ctorLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: specTy, hasName: false, name: String::new() });
-        mkSpec = String::fromStr("assign ");
-        ds0 = pushIntDigits(&mut mkSpec, specLocal);
-        ds1 = mkSpec.pushStrView(" makedata ");
-        ds2 = pushQuotedBytes(&mut mkSpec, specName);
-        ds3 = mkSpec.pushByte(toByte(32));
-        ds4 = pushIntDigits(&mut mkSpec, size(specParams));
+        specFields = [];
+        specOps = [];
         for fp in specParams {
-            pnm = localDisplayName(&f.locals, fp);
-            dsp0 = mkSpec.pushByte(toByte(32));
-            dsp1 = pushQuotedBytes(&mut mkSpec, &pnm);
-            dsp2 = mkSpec.pushStrView(" copy ");
-            dsp3 = pushIntDigits(&mut mkSpec, fp);
+            specFields.push(localDisplayName(&f.locals, fp));
+            specOps.push(copyOp(fp));
         };
-        ls = addRawStmt(ls, mkSpec);
+        ls = addAssignLRv(ls, specLocal, LRv::MakeData { name: clone(*specName), fields: specFields, ops: specOps });
         ctorStmts.push(ls.id);
     };
-    ls = addRawStmt(ls, mkStart);
+    ls = addAssignLRv(ls, startLocal, LRv::MakeData { name: clone(*startVariant), fields: startFields, ops: startOps });
     ctorStmts.push(ls.id);
-    futFieldCount = size(refParams) + 1 + (if hasSpec { 1 } else { 0 });
-    mkFut = String::fromStr("assign 0 makedata ");
-    df0 = pushQuotedBytes(&mut mkFut, futName);
-    df1 = mkFut.pushByte(toByte(32));
-    df2 = pushIntDigits(&mut mkFut, futFieldCount);
+    futFields = [];
+    futOps = [];
     rj = 0;
     while rj < size(refParams) && rj < size(&refBorrowLocals) [{ affirm rj >= 0; }] ~ {
-        rname = localDisplayName(&f.locals, get(refParams, rj));
-        dr0 = mkFut.pushByte(toByte(32));
-        dr1 = pushQuotedBytes(&mut mkFut, &rname);
-        dr2 = mkFut.pushStrView(" copy ");
-        dr3 = pushIntDigits(&mut mkFut, get(&refBorrowLocals, rj));
+        futFields.push(localDisplayName(&f.locals, get(refParams, rj)));
+        futOps.push(copyOp(get(&refBorrowLocals, rj)));
         rj = rj + 1;
     };
     if hasSpec {
-        dfS0 = mkFut.pushStrView(" \"spec\" copy ");
-        dfS1 = pushIntDigits(&mut mkFut, specLocal);
+        futFields.push(String::fromStr("spec"));
+        futOps.push(copyOp(specLocal));
     };
-    df3 = mkFut.pushStrView(" \"state\" copy ");
-    df4 = pushIntDigits(&mut mkFut, startLocal);
-    ls = addRawStmt(ls, mkFut);
+    futFields.push(String::fromStr("state"));
+    futOps.push(copyOp(startLocal));
+    ls = addAssignLRv(ls, 0, LRv::MakeData { name: clone(*futName), fields: futFields, ops: futOps });
     ctorStmts.push(ls.id);
     ctorEns = 0 - 1;
     if hasPost && hasSpec {
@@ -1804,13 +1708,13 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
     pollPendingName = pollVariantName(&ls, pollRetTy, "Pending");
 
     entryStmts = [];
-    ls = addRawStmt(ls, lwSp(lwSp(lwCat3(String::fromStr("assign "), intText(stateRefL), String::fromStr(" borrowmut ")), intText(selfL)), lwSp(String::fromStr("1 field"), lwSp(quote(futName), quote(String::fromStr("state"))))));
+    ls = addAssignLRv(ls, stateRefL, LRv::Borrow { root: selfL, steps: [coroFieldStep(clone(*futName), String::fromStr("state"))], mutable: true });
     entryStmts.push(ls.id);
-    ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(doneL), String::fromStr(" makedata ")), lwSp(quote(doneVariant), String::fromStr("0"))));
+    ls = addAssignLRv(ls, doneL, LRv::MakeData { name: clone(*doneVariant), fields: [], ops: [] });
     entryStmts.push(ls.id);
-    ls = addRawStmt(ls, lwCat3(lwCat(String::fromStr("assign "), intText(curL)), String::fromStr(" listop swapRef 2 copy "), lwSp(intText(stateRefL), lwCat(String::fromStr("copy "), intText(doneL)))));
+    ls = addAssignLRv(ls, curL, LRv::ListOp { opName: String::fromStr("swapRef"), ops: [copyOp(stateRefL), copyOp(doneL)] });
     entryStmts.push(ls.id);
-    ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(condL), String::fromStr(" isvariant copy ")), lwSp(intText(curL), quote(startVariant))));
+    ls = addAssignLRv(ls, condL, LRv::IsVariant { op: copyOp(curL), variant: clone(*startVariant) });
     entryStmts.push(ls.id);
     firstMissB = doneB;
     if numAwaits > 0 { firstMissB = baseAwaitB; } else if numLoopHeaders > 0 { firstMissB = baseLoopB; };
@@ -1818,10 +1722,10 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
         // Keep block 0 as a single-entry preheader so MirOwnership drop-flag
         // initializers run once on poll() entry instead of on every loop backedge.
         pollBlocks = setPollBlock(pollBlocks, 0, LBlock { present: true, stmts: [], term: gotoTerm(dispatchHeaderB) });
-        pollBlocks = setPollBlock(pollBlocks, dispatchHeaderB, LBlock { present: true, stmts: [], term: Term { k: 1, text: String::fromStr("const bool true"), x: dispatchBodyB, y: doneB } });
-        pollBlocks = setPollBlock(pollBlocks, dispatchBodyB, LBlock { present: true, stmts: entryStmts, term: Term { k: 1, text: lwCat(String::fromStr("copy "), intText(condL)), x: resumeStartB, y: firstMissB } });
+        pollBlocks = setPollBlock(pollBlocks, dispatchHeaderB, LBlock { present: true, stmts: [], term: switchTerm(constOp(String::fromStr("bool true")), dispatchBodyB, doneB) });
+        pollBlocks = setPollBlock(pollBlocks, dispatchBodyB, LBlock { present: true, stmts: entryStmts, term: switchTerm(copyOp(condL), resumeStartB, firstMissB) });
     } else {
-        pollBlocks = setPollBlock(pollBlocks, 0, LBlock { present: true, stmts: entryStmts, term: Term { k: 1, text: lwCat(String::fromStr("copy "), intText(condL)), x: resumeStartB, y: firstMissB } });
+        pollBlocks = setPollBlock(pollBlocks, 0, LBlock { present: true, stmts: entryStmts, term: switchTerm(copyOp(condL), resumeStartB, firstMissB) });
     };
 
     let refParamUsedVal: HashSet<Int> = HashSet::new();
@@ -1832,9 +1736,10 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
             for sid in &blk.stmts {
                 if sid >= 0 && sid < size(ls.stmts) {
                     st = get(&ls.stmts, sid);
-                    if st.k = 3 {
-                        if size(refParams) > 0 && st.c >= 0 && st.c < size(&ls.envs) {
-                            evRec = &get(ls.envs, st.c);
+                    if st.kind is LStmt::Ghost {
+                        gEnv = (st.kind as LStmt::Ghost).env;
+                        if size(refParams) > 0 && gEnv >= 0 && gEnv < size(&ls.envs) {
+                            evRec = &get(ls.envs, gEnv);
                             evToks = coroTokens(&(*evRec).ownPart);
                             evN = size(&evToks);
                             for ei in 0..evN {
@@ -1850,9 +1755,8 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
                         };
                         newStmts.push(sid);
                     } else {
-                        nt0 = renameZeroInStmtText(&st.text, origRetL);
-                        nt = rewriteDerefRefParams(&nt0, refParams, &refParamLocals);
-                        ls = addRawStmt(ls, nt);
+                        nst = rewriteCoroStmt(&st, origRetL, refParams, &refParamLocals);
+                        ls = addLStmt(ls, nst);
                         if ls.id >= 0 && ls.id < size(ls.stmts) {
                             rw = scanStmtRW(&get(ls.stmts, ls.id));
                             for ri in 0..size(&rw.reads) { refParamUsedVal.insert(get(&rw.reads, ri)); };
@@ -1873,17 +1777,15 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
                 ty2 = t.y + 1;
                 if intAt(&blockToLoop, t.x) >= 0 { tx = baseLoopB + 3 * intAt(&blockToLoop, t.x) + 2; };
                 if intAt(&blockToLoop, t.y) >= 0 { ty2 = baseLoopB + 3 * intAt(&blockToLoop, t.y) + 2; };
-                newTerm = Term { k: 1, text: renameZeroInSwitchText(&t.text, origRetL), x: tx, y: ty2 };
+                newTerm = switchTerm(renameZeroInOp(&t.op, origRetL), tx, ty2);
             };
             if t.k = 2 {
                 tx = t.x + 1;
                 if intAt(&blockToLoop, t.x) >= 0 { tx = baseLoopB + 3 * intAt(&blockToLoop, t.x) + 2; };
-                ct0 = renameZeroInCallText(&t.text, origRetL);
-                ct1 = rewriteRefParamCall(&ls, f, &ct0, refParams, &refParamLocals);
-                newTerm = Term { k: 2, text: ct1, x: tx, y: 0 - 1 };
+                newTerm = rewriteCoroCallTerm(&ls, f, &t, tx, origRetL, refParams, &refParamLocals);
             };
             if t.k = 3 {
-                ls = addRawStmt(ls, lwSp(lwSp(String::fromStr("assign 0 makedata"), quote(&pollReadyName)), lwSp(String::fromStr("1"), lwSp(quote(String::fromStr("value")), lwCat(String::fromStr("copy "), intText(origRetL))))));
+                ls = addAssignLRv(ls, 0, LRv::MakeData { name: clone(pollReadyName), fields: [String::fromStr("value")], ops: [copyOp(origRetL)] });
                 newStmts.push(ls.id);
                 newTerm = returnTerm();
             };
@@ -1910,9 +1812,9 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
             pfield = lwCat(String::fromStr("p"), intText(p));
             pty = localTyAt(&f.locals, p);
             tmpP = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: pty, hasName: false, name: String::new() });
-            ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(tmpP), String::fromStr(" readfield copy ")), lwSp(intText(curL), lwSp(quote(startVariant), quote(&pfield)))));
+            ls = addAssignLRv(ls, tmpP, LRv::ReadField { op: copyOp(curL), name: clone(*startVariant), field: pfield });
             rsStmts.push(ls.id);
-            ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(p), lwCat(String::fromStr(" use copy "), intText(tmpP))));
+            ls = addAssignLRv(ls, p, LRv::Use { op: copyOp(tmpP) });
             rsStmts.push(ls.id);
             if hasSpec && hasInt(unmod, p) && hasInt(specParams, p) {
                 pnmS = localDisplayName(&f.locals, p);
@@ -1923,17 +1825,17 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
     };
     if size(refParams) > 0 {
         svStart = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futTy, hasName: false, name: String::new() });
-        ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(svStart), lwCat(String::fromStr(" deref copy "), intText(selfL))));
+        ls = addAssignLRv(ls, svStart, LRv::Unary { opName: String::fromStr("deref"), op: copyOp(selfL) });
         rsStmts.push(ls.id);
         rk = 0;
         while rk < size(refParams) && rk < size(&refParamLocals) [{ affirm rk >= 0; }] ~ {
             rp = get(refParams, rk);
             refL = get(&refParamLocals, rk);
             rname = localDisplayName(&f.locals, rp);
-            ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(refL), String::fromStr(" readfield copy ")), lwSp(intText(svStart), lwSp(quote(futName), quote(&rname)))));
+            ls = addAssignLRv(ls, refL, LRv::ReadField { op: copyOp(svStart), name: clone(*futName), field: rname });
             rsStmts.push(ls.id);
             if HashSet::contains(&refParamUsedVal, rp) {
-                ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(rp), lwCat(String::fromStr(" deref copy "), intText(refL))));
+                ls = addAssignLRv(ls, rp, LRv::Unary { opName: String::fromStr("deref"), op: copyOp(refL) });
                 rsStmts.push(ls.id);
             };
             rk = rk + 1;
@@ -1944,7 +1846,7 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
     pollBlocks = setPollBlock(pollBlocks, resumeStartB, LBlock { present: true, stmts: rsStmts, term: gotoTerm(startTarget) });
 
     doneStmts = [];
-    ls = addRawStmt(ls, lwSp(String::fromStr("assign 0 makedata"), lwSp(quote(&pollPendingName), String::fromStr("0"))));
+    ls = addAssignLRv(ls, 0, LRv::MakeData { name: clone(pollPendingName), fields: [], ops: [] });
     doneStmts.push(ls.id);
     pollBlocks = setPollBlock(pollBlocks, doneB, LBlock { present: true, stmts: doneStmts, term: returnTerm() });
 
@@ -1964,18 +1866,18 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
 
         chkCondL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: boolTy, hasName: false, name: String::new() });
         chkStmts = [];
-        ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(chkCondL), String::fromStr(" isvariant copy ")), lwSp(intText(curL), quote(&avName))));
+        ls = addAssignLRv(ls, chkCondL, LRv::IsVariant { op: copyOp(curL), variant: clone(avName) });
         chkStmts.push(ls.id);
-        pollBlocks = setPollBlock(pollBlocks, chkB, LBlock { present: true, stmts: chkStmts, term: Term { k: 1, text: lwCat(String::fromStr("copy "), intText(chkCondL)), x: resB, y: missB } });
+        pollBlocks = setPollBlock(pollBlocks, chkB, LBlock { present: true, stmts: chkStmts, term: switchTerm(copyOp(chkCondL), resB, missB) });
 
         resStmts = [];
         for v in &saved {
             vfield = lwCat(String::fromStr("l"), intText(v));
             vty = localTyAt(&f.locals, v);
             tmpV = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: vty, hasName: false, name: String::new() });
-            ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(tmpV), String::fromStr(" readfield copy ")), lwSp(intText(curL), lwSp(quote(&avName), quote(&vfield)))));
+            ls = addAssignLRv(ls, tmpV, LRv::ReadField { op: copyOp(curL), name: clone(avName), field: vfield });
             resStmts.push(ls.id);
-            ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(v), lwCat(String::fromStr(" use copy "), intText(tmpV))));
+            ls = addAssignLRv(ls, v, LRv::Use { op: copyOp(tmpV) });
             resStmts.push(ls.id);
             if hasSpec && hasInt(unmod, v) && hasInt(specParams, v) {
                 pnmA = localDisplayName(&f.locals, v);
@@ -1984,9 +1886,9 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
             };
         };
         tmpFut = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: site.futTy, hasName: false, name: String::new() });
-        ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(tmpFut), String::fromStr(" readfield copy ")), lwSp(intText(curL), lwSp(quote(&avName), quote(String::fromStr("fut"))))));
+        ls = addAssignLRv(ls, tmpFut, LRv::ReadField { op: copyOp(curL), name: clone(avName), field: String::fromStr("fut") });
         resStmts.push(ls.id);
-        ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(site.fut), lwCat(String::fromStr(" use copy "), intText(tmpFut))));
+        ls = addAssignLRv(ls, site.fut, LRv::Use { op: copyOp(tmpFut) });
         resStmts.push(ls.id);
         if hasSpec {
             ls = coroEmitAwaitFutSpecAffirm(ls, f, callIdx, futureProto, futName, specName, selfL, site.fut, site.futTy, specParams, unmod, refParams);
@@ -1994,17 +1896,17 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
         };
         if size(refParams) > 0 {
             svRes = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futTy, hasName: false, name: String::new() });
-            ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(svRes), lwCat(String::fromStr(" deref copy "), intText(selfL))));
+            ls = addAssignLRv(ls, svRes, LRv::Unary { opName: String::fromStr("deref"), op: copyOp(selfL) });
             resStmts.push(ls.id);
             rk2 = 0;
             while rk2 < size(refParams) && rk2 < size(&refParamLocals) [{ affirm rk2 >= 0; }] ~ {
                 rp = get(refParams, rk2);
                 refL = get(&refParamLocals, rk2);
                 rname = localDisplayName(&f.locals, rp);
-                ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(refL), String::fromStr(" readfield copy ")), lwSp(intText(svRes), lwSp(quote(futName), quote(&rname)))));
+                ls = addAssignLRv(ls, refL, LRv::ReadField { op: copyOp(svRes), name: clone(*futName), field: rname });
                 resStmts.push(ls.id);
                 if HashSet::contains(&refParamUsedVal, rp) {
-                    ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(rp), lwCat(String::fromStr(" deref copy "), intText(refL))));
+                    ls = addAssignLRv(ls, rp, LRv::Unary { opName: String::fromStr("deref"), op: copyOp(refL) });
                     resStmts.push(ls.id);
                 };
                 rk2 = rk2 + 1;
@@ -2019,26 +1921,25 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
         futRefL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futMutRefTy, hasName: false, name: String::new() });
         cxRefL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: ctxMutRefTy, hasName: false, name: String::new() });
         pollResL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: site.pollTy, hasName: false, name: String::new() });
-        ls = addRawStmt(ls, lwCat3(lwCat(String::fromStr("assign "), intText(futRefL)), String::fromStr(" borrowmut "), lwSp(intText(site.fut), String::fromStr("0"))));
+        ls = addAssignLRv(ls, futRefL, LRv::Borrow { root: site.fut, steps: [], mutable: true });
         polStmts.push(ls.id);
-        ls = addRawStmt(ls, lwCat3(lwCat(String::fromStr("assign "), intText(cxRefL)), String::fromStr(" borrowmut "), lwSp(intText(cxL), String::fromStr("0"))));
+        ls = addAssignLRv(ls, cxRefL, LRv::Borrow { root: cxL, steps: [], mutable: true });
         polStmts.push(ls.id);
-        callTxt = lwSp(lwSp(lwSp(lwSp(clone(site.callee), String::fromStr("2")), lwCat(String::fromStr("copy "), intText(futRefL))), lwCat(String::fromStr("copy "), intText(cxRefL))), intText(pollResL));
-        pollBlocks = setPollBlock(pollBlocks, polB, LBlock { present: true, stmts: polStmts, term: Term { k: 2, text: callTxt, x: aftB, y: 0 - 1 } });
+        pollBlocks = setPollBlock(pollBlocks, polB, LBlock { present: true, stmts: polStmts, term: callTerm(fnConst(&site.callee), [copyOp(futRefL), copyOp(cxRefL)], pollResL, aftB) });
 
         innerReadyName = pollVariantName(&ls, site.pollTy, "Ready");
         aftCondL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: boolTy, hasName: false, name: String::new() });
         aftStmts = [];
-        ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(aftCondL), String::fromStr(" isvariant copy ")), lwSp(intText(pollResL), quote(&innerReadyName))));
+        ls = addAssignLRv(ls, aftCondL, LRv::IsVariant { op: copyOp(pollResL), variant: clone(innerReadyName) });
         aftStmts.push(ls.id);
-        pollBlocks = setPollBlock(pollBlocks, aftB, LBlock { present: true, stmts: aftStmts, term: Term { k: 1, text: lwCat(String::fromStr("copy "), intText(aftCondL)), x: rdyB, y: pndB } });
+        pollBlocks = setPollBlock(pollBlocks, aftB, LBlock { present: true, stmts: aftStmts, term: switchTerm(copyOp(aftCondL), rdyB, pndB) });
 
         rdyStmts = [];
         destTy = localTyAt(&f.locals, site.dest);
         tmpDest = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: destTy, hasName: false, name: String::new() });
-        ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(tmpDest), String::fromStr(" readfield copy ")), lwSp(intText(pollResL), lwSp(quote(&innerReadyName), quote(String::fromStr("value"))))));
+        ls = addAssignLRv(ls, tmpDest, LRv::ReadField { op: copyOp(pollResL), name: clone(innerReadyName), field: String::fromStr("value") });
         rdyStmts.push(ls.id);
-        ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(site.dest), lwCat(String::fromStr(" use copy "), intText(tmpDest))));
+        ls = addAssignLRv(ls, site.dest, LRv::Use { op: copyOp(tmpDest) });
         rdyStmts.push(ls.id);
         rdyTarget = ca.nextBlock + 1;
         if intAt(&blockToLoop, ca.nextBlock) >= 0 { rdyTarget = baseLoopB + 3 * intAt(&blockToLoop, ca.nextBlock) + 2; };
@@ -2046,25 +1947,19 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
 
         pndStmts = [];
         repackL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: String::new() });
-        mkAv = String::fromStr("assign ");
-        da0 = pushIntDigits(&mut mkAv, repackL);
-        da1 = mkAv.pushStrView(" makedata ");
-        da2 = pushQuotedBytes(&mut mkAv, &avName);
-        da3 = mkAv.pushByte(toByte(32));
-        da4 = pushIntDigits(&mut mkAv, size(&saved) + 1);
+        avFields = [];
+        avOps = [];
         for v in &saved {
-            dv0 = mkAv.pushStrView(" \"l");
-            dv1 = pushIntDigits(&mut mkAv, v);
-            dv2 = mkAv.pushStrView("\" copy ");
-            dv3 = pushIntDigits(&mut mkAv, v);
+            avFields.push(lwCat(String::fromStr("l"), intText(v)));
+            avOps.push(copyOp(v));
         };
-        da5 = mkAv.pushStrView(" \"fut\" copy ");
-        da6 = pushIntDigits(&mut mkAv, site.fut);
-        ls = addRawStmt(ls, mkAv);
+        avFields.push(String::fromStr("fut"));
+        avOps.push(copyOp(site.fut));
+        ls = addAssignLRv(ls, repackL, LRv::MakeData { name: clone(avName), fields: avFields, ops: avOps });
         pndStmts.push(ls.id);
-        ls = addRawStmt(ls, lwSp(lwSp(lwCat3(String::fromStr("assignref "), intText(selfL), String::fromStr(" 1 field ")), lwSp(quote(futName), quote(String::fromStr("state")))), lwCat(String::fromStr("use copy "), intText(repackL))));
+        ls = addLStmt(ls, assignRefUseStmt(selfL, [coroFieldStep(clone(*futName), String::fromStr("state"))], copyOp(repackL)));
         pndStmts.push(ls.id);
-        ls = addRawStmt(ls, lwSp(String::fromStr("assign 0 makedata"), lwSp(quote(&pollPendingName), String::fromStr("0"))));
+        ls = addAssignLRv(ls, 0, LRv::MakeData { name: clone(pollPendingName), fields: [], ops: [] });
         pndStmts.push(ls.id);
         pollBlocks = setPollBlock(pollBlocks, pndB, LBlock { present: true, stmts: pndStmts, term: returnTerm() });
 
@@ -2078,40 +1973,41 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
             futRefL2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futMutRefTy, hasName: false, name: String::new() });
             cxRefL2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: ctxMutRefTy, hasName: false, name: String::new() });
             pollResL2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: site.pollTy, hasName: false, name: String::new() });
-            ls = addRawStmt(ls, lwCat3(lwCat(String::fromStr("assign "), intText(futRefL2)), String::fromStr(" borrowmut "), lwSp(intText(site.fut), String::fromStr("0"))));
+            ls = addAssignLRv(ls, futRefL2, LRv::Borrow { root: site.fut, steps: [], mutable: true });
             polStmts2.push(ls.id);
-            ls = addRawStmt(ls, lwCat3(lwCat(String::fromStr("assign "), intText(cxRefL2)), String::fromStr(" borrowmut "), lwSp(intText(cxL), String::fromStr("0"))));
+            ls = addAssignLRv(ls, cxRefL2, LRv::Borrow { root: cxL, steps: [], mutable: true });
             polStmts2.push(ls.id);
-            callTxt2 = lwSp(lwSp(lwSp(lwSp(clone(site.callee), String::fromStr("2")), lwCat(String::fromStr("copy "), intText(futRefL2))), lwCat(String::fromStr("copy "), intText(cxRefL2))), intText(pollResL2));
-            pollBlocks = setPollBlock(pollBlocks, polB2, LBlock { present: true, stmts: polStmts2, term: Term { k: 2, text: callTxt2, x: aftB2, y: 0 - 1 } });
+            pollBlocks = setPollBlock(pollBlocks, polB2, LBlock { present: true, stmts: polStmts2, term: callTerm(fnConst(&site.callee), [copyOp(futRefL2), copyOp(cxRefL2)], pollResL2, aftB2) });
 
             aftCondL2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: boolTy, hasName: false, name: String::new() });
             aftStmts2 = [];
-            ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(aftCondL2), String::fromStr(" isvariant copy ")), lwSp(intText(pollResL2), quote(&innerReadyName))));
+            ls = addAssignLRv(ls, aftCondL2, LRv::IsVariant { op: copyOp(pollResL2), variant: clone(innerReadyName) });
             aftStmts2.push(ls.id);
-            pollBlocks = setPollBlock(pollBlocks, aftB2, LBlock { present: true, stmts: aftStmts2, term: Term { k: 1, text: lwCat(String::fromStr("copy "), intText(aftCondL2)), x: rdyB2, y: pndB2 } });
+            pollBlocks = setPollBlock(pollBlocks, aftB2, LBlock { present: true, stmts: aftStmts2, term: switchTerm(copyOp(aftCondL2), rdyB2, pndB2) });
 
             rdyStmts2 = [];
             tmpDest2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: destTy, hasName: false, name: String::new() });
-            ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(tmpDest2), String::fromStr(" readfield copy ")), lwSp(intText(pollResL2), lwSp(quote(&innerReadyName), quote(String::fromStr("value"))))));
+            ls = addAssignLRv(ls, tmpDest2, LRv::ReadField { op: copyOp(pollResL2), name: clone(innerReadyName), field: String::fromStr("value") });
             rdyStmts2.push(ls.id);
-            ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(site.dest), lwCat(String::fromStr(" use copy "), intText(tmpDest2))));
+            ls = addAssignLRv(ls, site.dest, LRv::Use { op: copyOp(tmpDest2) });
             rdyStmts2.push(ls.id);
             pollBlocks = setPollBlock(pollBlocks, rdyB2, LBlock { present: true, stmts: rdyStmts2, term: gotoTerm(rdyTarget) });
 
             pndStmts2 = [];
             repackL2 = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: String::new() });
-            mkAv2 = lwSp(lwSp(lwCat(String::fromStr("assign "), intText(repackL2)), String::fromStr("makedata")), lwSp(quote(&avName), intText(size(&saved) + 1)));
+            avFields2 = [];
+            avOps2 = [];
             for v in &saved {
-                vfield = lwCat(String::fromStr("l"), intText(v));
-                mkAv2 = lwSp(lwSp(mkAv2, quote(&vfield)), lwCat(String::fromStr("copy "), intText(v)));
+                avFields2.push(lwCat(String::fromStr("l"), intText(v)));
+                avOps2.push(copyOp(v));
             };
-            mkAv2 = lwSp(lwSp(mkAv2, quote(String::fromStr("fut"))), lwCat(String::fromStr("copy "), intText(site.fut)));
-            ls = addRawStmt(ls, mkAv2);
+            avFields2.push(String::fromStr("fut"));
+            avOps2.push(copyOp(site.fut));
+            ls = addAssignLRv(ls, repackL2, LRv::MakeData { name: clone(avName), fields: avFields2, ops: avOps2 });
             pndStmts2.push(ls.id);
-            ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assignref "), intText(selfL), String::fromStr(" 1 field ")), lwSp(quote(futName), lwSp(quote(String::fromStr("state")), lwCat(String::fromStr("use copy "), intText(repackL2))))));
+            ls = addLStmt(ls, assignRefUseStmt(selfL, [coroFieldStep(clone(*futName), String::fromStr("state"))], copyOp(repackL2)));
             pndStmts2.push(ls.id);
-            ls = addRawStmt(ls, lwSp(String::fromStr("assign 0 makedata"), lwSp(quote(&pollPendingName), String::fromStr("0"))));
+            ls = addAssignLRv(ls, 0, LRv::MakeData { name: clone(pollPendingName), fields: [], ops: [] });
             pndStmts2.push(ls.id);
             pollBlocks = setPollBlock(pollBlocks, pndB2, LBlock { present: true, stmts: pndStmts2, term: returnTerm() });
         };
@@ -2129,33 +2025,33 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
 
         chkLCond = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: boolTy, hasName: false, name: String::new() });
         chkLStmts = [];
-        ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(chkLCond), String::fromStr(" isvariant copy ")), lwSp(intText(curL), quote(&lpName))));
+        ls = addAssignLRv(ls, chkLCond, LRv::IsVariant { op: copyOp(curL), variant: clone(lpName) });
         chkLStmts.push(ls.id);
-        pollBlocks = setPollBlock(pollBlocks, chkLB, LBlock { present: true, stmts: chkLStmts, term: Term { k: 1, text: lwCat(String::fromStr("copy "), intText(chkLCond)), x: resLB, y: missLB } });
+        pollBlocks = setPollBlock(pollBlocks, chkLB, LBlock { present: true, stmts: chkLStmts, term: switchTerm(copyOp(chkLCond), resLB, missLB) });
 
         resLStmts = [];
         for v in &savedL {
             vfield = lwCat(String::fromStr("l"), intText(v));
             vtyL = localTyAt(&f.locals, v);
             tmpVL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: vtyL, hasName: false, name: String::new() });
-            ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(tmpVL), String::fromStr(" readfield copy ")), lwSp(intText(curL), lwSp(quote(&lpName), quote(&vfield)))));
+            ls = addAssignLRv(ls, tmpVL, LRv::ReadField { op: copyOp(curL), name: clone(lpName), field: vfield });
             resLStmts.push(ls.id);
-            ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(v), lwCat(String::fromStr(" use copy "), intText(tmpVL))));
+            ls = addAssignLRv(ls, v, LRv::Use { op: copyOp(tmpVL) });
             resLStmts.push(ls.id);
         };
         if size(refParams) > 0 {
             svLoop = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: futTy, hasName: false, name: String::new() });
-            ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(svLoop), lwCat(String::fromStr(" deref copy "), intText(selfL))));
+            ls = addAssignLRv(ls, svLoop, LRv::Unary { opName: String::fromStr("deref"), op: copyOp(selfL) });
             resLStmts.push(ls.id);
             rk3 = 0;
             while rk3 < size(refParams) && rk3 < size(&refParamLocals) [{ affirm rk3 >= 0; }] ~ {
                 rp = get(refParams, rk3);
                 refL = get(&refParamLocals, rk3);
                 rname = localDisplayName(&f.locals, rp);
-                ls = addRawStmt(ls, lwSp(lwCat3(String::fromStr("assign "), intText(refL), String::fromStr(" readfield copy ")), lwSp(intText(svLoop), lwSp(quote(futName), quote(&rname)))));
+                ls = addAssignLRv(ls, refL, LRv::ReadField { op: copyOp(svLoop), name: clone(*futName), field: rname });
                 resLStmts.push(ls.id);
                 if HashSet::contains(&refParamUsedVal, rp) {
-                    ls = addRawStmt(ls, lwCat3(String::fromStr("assign "), intText(rp), lwCat(String::fromStr(" deref copy "), intText(refL))));
+                    ls = addAssignLRv(ls, rp, LRv::Unary { opName: String::fromStr("deref"), op: copyOp(refL) });
                     resLStmts.push(ls.id);
                 };
                 rk3 = rk3 + 1;
@@ -2165,21 +2061,15 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
 
         trampStmts = [];
         trampL = size(&pollLocals); pollLocals.push(LDecl { kind: LocalKind::Temp, present: true, ty: stateTy, hasName: false, name: String::new() });
-        mkLp = String::fromStr("assign ");
-        dl0 = pushIntDigits(&mut mkLp, trampL);
-        dl1 = mkLp.pushStrView(" makedata ");
-        dl2 = pushQuotedBytes(&mut mkLp, &lpName);
-        dl3 = mkLp.pushByte(toByte(32));
-        dl4 = pushIntDigits(&mut mkLp, size(&savedL));
+        lpFields = [];
+        lpOps = [];
         for v in &savedL {
-            dv0 = mkLp.pushStrView(" \"l");
-            dv1 = pushIntDigits(&mut mkLp, v);
-            dv2 = mkLp.pushStrView("\" copy ");
-            dv3 = pushIntDigits(&mut mkLp, v);
+            lpFields.push(lwCat(String::fromStr("l"), intText(v)));
+            lpOps.push(copyOp(v));
         };
-        ls = addRawStmt(ls, mkLp);
+        ls = addAssignLRv(ls, trampL, LRv::MakeData { name: clone(lpName), fields: lpFields, ops: lpOps });
         trampStmts.push(ls.id);
-        ls = addRawStmt(ls, lwSp(lwSp(lwCat3(String::fromStr("assignref "), intText(selfL), String::fromStr(" 1 field ")), lwSp(quote(futName), quote(String::fromStr("state")))), lwCat(String::fromStr("use copy "), intText(trampL))));
+        ls = addLStmt(ls, assignRefUseStmt(selfL, [coroFieldStep(clone(*futName), String::fromStr("state"))], copyOp(trampL)));
         trampStmts.push(ls.id);
         pollBlocks = setPollBlock(pollBlocks, trampLB, LBlock { present: true, stmts: trampStmts, term: gotoTerm(dispatchHeaderB) });
     };
@@ -2352,9 +2242,9 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
         LDecl { kind: LocalKind::Temp, present: true, ty: ctxMutRefTy, hasName: false, name: String::new() }
     ];
     chkStmts = [];
-    ls = addRawStmt(ls, String::fromStr("assign 3 borrowmut 1 0"));
+    ls = addAssignLRv(ls, 3, LRv::Borrow { root: 1, steps: [], mutable: true });
     chkStmts.push(ls.id);
-    ls = addRawStmt(ls, String::fromStr("assign 4 borrowmut 2 0"));
+    ls = addAssignLRv(ls, 4, LRv::Borrow { root: 2, steps: [], mutable: true });
     chkStmts.push(ls.id);
     chkTarget = clone(*pollName);
     if isBoundedFn {
@@ -2365,7 +2255,6 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
         ls = coroEmitPolyInstance(ls, pollName, &f.typeParams, &f.sizes, &chkPNames, &chkPTys, pollRetTy, &chkBor, &chkBor, &chkWrites, pollTerm);
         chkTarget = clone(ls.name);
     };
-    chkCallTxt = lwSp(lwSp(String::fromStr("const fn"), quote(&chkTarget)), String::fromStr("2 copy 3 copy 4 0"));
     ls = emptyValidationsPayload(ls);
     chkReq = ls.id;
     ls = coroPollEnv(ls, f.env, 1, 2);
@@ -2383,7 +2272,7 @@ fn coroEmitPoll(ls: LowSt, callIdx: &CoroCallIndex, futureProto: &String, option
         mutBorrowed: [1, 2],
         from: [],
         blocks: [
-            LBlock { present: true, stmts: chkStmts, term: Term { k: 2, text: chkCallTxt, x: 1, y: 0 - 1 } },
+            LBlock { present: true, stmts: chkStmts, term: callTerm(fnConst(&chkTarget), [copyOp(3), copyOp(4)], 0, 1) },
             LBlock { present: true, stmts: [], term: returnTerm() }
         ],
         requires: chkReq,
@@ -2711,6 +2600,10 @@ fn lowerOneCoroutine(ls: LowSt, holdsIndex: &HashMap<String, String>, src: &List
     } else {
         ls.types.insert(clone(futName), TDecl { isStruct: true, fieldNames: [], fieldTypes: [], variants: [], line: structLine });
     };
+    dA0 = ensureUnitMirAttr(&mut ls.unitMeta.declAttrs, &futName, MirAttr { name: String::fromStr("$coroFuture"), hasArg: true, arg: clone(stateName), isStr: true });
+    dA1 = ensureUnitMirAttr(&mut ls.unitMeta.declAttrs, &stateName, MirAttr { name: String::fromStr("$coroState"), hasArg: true, arg: clone(futName), isStr: true });
+    dA2 = ensureUnitMirAttr(&mut ls.unitMeta.declAttrs, &stateName, MirAttr { name: String::fromStr("$coroDone"), hasArg: true, arg: String::fromStr("Done"), isStr: true });
+    dA3 = ensureUnitMirAttr(&mut ls.unitMeta.declAttrs, &fnName, MirAttr { name: String::fromStr("$coroCtor"), hasArg: true, arg: clone(futName), isStr: true });
 
     startInstVariant = lwCat(clone(stateInstName), String::fromStr("::Start"));
     doneInstVariant = lwCat(clone(stateInstName), String::fromStr("::Done"));
