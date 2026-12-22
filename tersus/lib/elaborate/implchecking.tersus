@@ -4,11 +4,180 @@ import elaborate::builtins { substitute };
 import elaborate::check { fnSigOf };
 import elaborate::records { nameText, namesText, signatureOf };
 import elaborate::refs { fromsOfStr, traitResultFrom };
-import elaborate::state { Defined, FnSig, St, Ty, TyKind, addTyIn, collectLifetimesInTy, fnTy, indexIn, indexOfByteIn, intText, isRegion, kindOf, lParam, normalizeTy, render, resolve, tyAt, typeError };
+import elaborate::state { Defined, FnSig, St, Ty, TyKind, addTyIn, collectLifetimesInTy, fnTy, indexIn, indexOfByteIn, intText, isRegion, kindOf, lParam, lifetimeOutlives, lifetimeText, normalizeTy, render, resolve, tyAt, typeError };
 import elaborate::traits { implFunctionName, listMinus, rawSame, substSelfAs, substTraitArgs, traitFnOf, traitSpecOf };
 
-fn checkTraitEffects(st: St, here: &String, fname: &String, fullImplFn: &String, fs: &FnSig, d: &Defined) -> St ~ {
+fn renameTraitLtName(
+    st: &St,
+    nm: &String,
+    trMethodLts: &List<String>,
+    dMethodLts: &List<String>,
+    traitParams: &List<String>,
+    traitArgs: &List<Int>
+) -> String ~ {
+    if nm.eqStr("'static") { return clone(*nm); };
+    // Method-level lifetime params shadow trait-level ones
+    mi = indexIn(trMethodLts, nm);
+    if mi >= 0 && mi < size(dMethodLts) { return clone(get(dMethodLts, mi)); };
+    ti = indexIn(traitParams, nm);
+    if ti >= 0 && ti < size(traitArgs) {
+        return lifetimeText(st, resolve(st, get(traitArgs, ti)), true);
+    };
+    return clone(*nm);
+};
+
+fn renameTraitTyName(
+    st: &St,
+    nm: &String,
+    selfType: Int,
+    mTypes: &List<String>,
+    dTypes: &List<String>,
+    traitParams: &List<String>,
+    traitArgs: &List<Int>
+) -> String ~ {
+    mi = indexIn(mTypes, nm);
+    if mi >= 0 && mi < size(dTypes) { return clone(get(dTypes, mi)); };
+    if nm.eqStr("Self") {
+        sx = tyAt(st, resolve(st, selfType));
+        if (sx.kind = TyKind::Param || sx.kind = TyKind::Named) && size(&sx.name.bytes) > 0 { return clone(sx.name); };
+        return String::fromStr("Self");
+    };
+    ti = indexIn(traitParams, nm);
+    if ti >= 0 && ti < size(traitArgs) {
+        tx = tyAt(st, resolve(st, get(traitArgs, ti)));
+        if (tx.kind = TyKind::Param || tx.kind = TyKind::Named) && size(&tx.name.bytes) > 0 { return clone(tx.name); };
+    };
+    return clone(*nm);
+};
+
+fn checkTraitLtRequires(
+    st: St,
+    here: &String,
+    fname: &String,
+    fullImplFn: &String,
+    traitParams: &List<String>,
+    traitArgs: &List<Int>,
+    trMethodLts: &List<String>,
+    dMethodLts: &List<String>
+) -> St ~ {
+    ilIdx = st.fnLtRequires.lookupIndex(fullImplFn);
+    if ilIdx < 0 { return st; };
+    implLts = clone(*st.fnLtRequires.valueRefAt(ilIdx));
+    if size(&implLts) = 0 { return st; };
+    tkIdx = st.defState.fnTargetName.lookupIndex(fullImplFn);
+    let trLtsRaw: List<String> = [];
+    if tkIdx >= 0 {
+        trKeyEff = clone(*st.defState.fnTargetName.valueRefAt(tkIdx));
+        tlIdx = st.fnLtRequires.lookupIndex(&trKeyEff);
+        if tlIdx >= 0 { trLtsRaw = clone(*st.fnLtRequires.valueRefAt(tlIdx)); };
+    };
+    let trLtsRen: List<String> = [];
+    tri = 0;
+    while tri + 1 < size(&trLtsRaw) [{ affirm tri >= 0; }] shrinks size(&trLtsRaw) - tri {
+        trLtA = get(&trLtsRaw, tri);
+        trLtB = get(&trLtsRaw, tri + 1);
+        trLtsRen.push(renameTraitLtName(&st, &trLtA, trMethodLts, dMethodLts, traitParams, traitArgs));
+        trLtsRen.push(renameTraitLtName(&st, &trLtB, trMethodLts, dMethodLts, traitParams, traitArgs));
+        tri = tri + 2;
+    };
+    ili = 0;
+    while ili + 1 < size(&implLts) [{ affirm ili >= 0; }] shrinks size(&implLts) - ili {
+        iLhs = get(&implLts, ili);
+        iRhs = get(&implLts, ili + 1);
+        coveredByTrait = false;
+        tli = 0;
+        while tli + 1 < size(&trLtsRen) [{ affirm tli >= 0; }] shrinks size(&trLtsRen) - tli {
+            if get(&trLtsRen, tli) = iLhs && get(&trLtsRen, tli + 1) = iRhs { coveredByTrait = true; };
+            tli = tli + 2;
+        };
+        if !coveredByTrait {
+            st = lParam(st, clone(iLhs));
+            lIdC = st.ty;
+            st = lParam(st, clone(iRhs));
+            rIdC = st.ty;
+            if !lifetimeOutlives(&st, lIdC, rIdC) {
+                return typeError(st, catStrings(catSStr(clone(here), ": "), catSStr(clone(fname), " adds a lifetime precondition not declared on the trait method")));
+            };
+        };
+        ili = ili + 2;
+    };
+    return st;
+};
+
+fn checkTraitTyRequires(
+    st: St,
+    here: &String,
+    fname: &String,
+    fullImplFn: &String,
+    fs: &FnSig,
+    selfType: Int,
+    traitParams: &List<String>,
+    traitArgs: &List<Int>,
+    trMethodLts: &List<String>,
+    dMethodLts: &List<String>,
+    dTypes: &List<String>
+) -> St ~ {
+    itIdx = st.fnTyRequires.lookupIndex(fullImplFn);
+    if itIdx < 0 { return st; };
+    implTys = clone(*st.fnTyRequires.valueRefAt(itIdx));
+    if size(&implTys) = 0 { return st; };
+    tkIdxT = st.defState.fnTargetName.lookupIndex(fullImplFn);
+    let trTysRaw: List<String> = [];
+    if tkIdxT >= 0 {
+        trKeyEffT = clone(*st.defState.fnTargetName.valueRefAt(tkIdxT));
+        ttIdx = st.fnTyRequires.lookupIndex(&trKeyEffT);
+        if ttIdx >= 0 { trTysRaw = clone(*st.fnTyRequires.valueRefAt(ttIdx)); };
+    };
+    let trTysRen: List<String> = [];
+    trti = 0;
+    while trti + 1 < size(&trTysRaw) [{ affirm trti >= 0; }] shrinks size(&trTysRaw) - trti {
+        trTyA = get(&trTysRaw, trti);
+        trTyB = get(&trTysRaw, trti + 1);
+        trTysRen.push(renameTraitTyName(&st, &trTyA, selfType, &fs.types, dTypes, traitParams, traitArgs));
+        trTysRen.push(renameTraitLtName(&st, &trTyB, trMethodLts, dMethodLts, traitParams, traitArgs));
+        trti = trti + 2;
+    };
+    iti = 0;
+    while iti + 1 < size(&implTys) [{ affirm iti >= 0; }] shrinks size(&implTys) - iti {
+        iTyNm = get(&implTys, iti);
+        iLtNm = get(&implTys, iti + 1);
+        coveredByTraitT = false;
+        tti = 0;
+        while tti + 1 < size(&trTysRen) [{ affirm tti >= 0; }] shrinks size(&trTysRen) - tti {
+            trTyC = get(&trTysRen, tti);
+            trLtC = get(&trTysRen, tti + 1);
+            rawSelfMatch = tti < size(&trTysRaw) && get(&trTysRaw, tti).eqStr("Self");
+            tyMatches = (trTyC = iTyNm) || (iTyNm.eqStr("Self") && rawSelfMatch);
+            if tyMatches && trLtC = iLtNm { coveredByTraitT = true; };
+            tti = tti + 2;
+        };
+        if !coveredByTraitT {
+            return typeError(st, catStrings(catSStr(clone(here), ": "), catSStr(clone(fname), " adds a type-outlives precondition not declared on the trait method")));
+        };
+        iti = iti + 2;
+    };
+    return st;
+};
+
+fn checkTraitEffects(
+    st: St,
+    here: &String,
+    fname: &String,
+    fullImplFn: &String,
+    fs: &FnSig,
+    d: &Defined,
+    selfType: Int,
+    traitParams: &List<String>,
+    traitArgs: &List<Int>,
+    trMethodLts: &List<String>,
+    dMethodLts: &List<String>,
+    dTypes: &List<String>
+) -> St ~ {
     sig = signatureOf(&st.nodes, d.sigNode);
+    st = checkTraitLtRequires(st, here, fname, fullImplFn, traitParams, traitArgs, trMethodLts, dMethodLts);
+    if st.status != 0 { return st; };
+    st = checkTraitTyRequires(st, here, fname, fullImplFn, fs, selfType, traitParams, traitArgs, trMethodLts, dMethodLts, dTypes);
+    if st.status != 0 { return st; };
     if size(fs.writes) > 0 {
         actualWrites = namesText(&st.nodes, sig.ws);
         if size(actualWrites) = 0 {
@@ -226,7 +395,16 @@ fn checkAgainstTrait(st: St, tname: &String, typeName: &String, traitArgs: &List
             st = fnTy(st, expected, expectedRet);
             return typeError(st, catStrings(catStrings(catSStr(catStrings(catSStr(catStrings(catSStr(clone(here), ": "), clone(fname)), " is "), render(st, actualTy)), ", but "), clone(tname)), catStrS(" declares ", render(st, st.ty))));
         };
-        st = checkTraitEffects(st, &here, &fname, &fullImplFn, &fs, &d);
+        let dTypesForEff: List<String> = [];
+        let dMethodLtsForEff: List<String> = [];
+        if d.sigNode >= 0 {
+            dSigEff = signatureOf(&st.nodes, d.sigNode);
+            dTypesForEff = namesText(&st.nodes, dSigEff.ps);
+            for dsE in namesText(&st.nodes, dSigEff.ss) {
+                if isLifetimeParamName(&dsE) && indexIn(&implFixedLts, &dsE) < 0 { dMethodLtsForEff.push(clone(dsE)); };
+            };
+        };
+        st = checkTraitEffects(st, &here, &fname, &fullImplFn, &fs, &d, selfType, traitParams, traitArgs, &trMethodLts, &dMethodLtsForEff, &dTypesForEff);
         if st.status != 0 { return st; };
         };
     };

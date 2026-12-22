@@ -33,7 +33,7 @@ import mir::encode::contracts {
     functionContract, functionRequiresContract, rewriteSteps, ruleAssertion
 };
 import mir::encode::lifetimes {
-    LifetimeModel, emptyLifetimeModel, encodeLifetimeValidationClause, initLifetimeModel,
+    LifetimeModel, emptyLifetimeModel, encodeLifetimeValidationClause, fnHasLifetimeRebind, initLifetimeModel,
     isLifetimeValidationClause, lifetimeStepsBeforeTerminator, updateLifetimeAfterCall, updateLifetimeAfterRow
 };
 import mir::encode::literalfacts { placeBlockLiterals };
@@ -1106,6 +1106,9 @@ fn scalarCall(
     caller: &FnInfo,
     termInfo: &TermInfo,
     id: Int,
+    srcBlockId: Int,
+    hasLiveOut: Bool,
+    liveOut: &HashSet<Int>,
     row: &List<Token>,
     endDefined: &HashSet<Int>,
     acc: BlockSteps
@@ -1121,7 +1124,7 @@ fn scalarCall(
     fxSteps = fx.steps;
     fxState = fx.state;
     if ctx.lifetimes.enabled {
-        ltCall = updateLifetimeAfterCall(penv, &ctx.lifetimes, caller, row, fxSteps, fxState);
+        ltCall = updateLifetimeAfterCall(penv, &ctx.lifetimes, caller, srcBlockId, hasLiveOut, liveOut, row, fxSteps, fxState);
         if !ltCall.ok { return rejectedBlock(fxExtra, ltCall.state); };
         fxSteps = ltCall.steps;
         fxState = ltCall.state;
@@ -1235,6 +1238,8 @@ fn finishScalarBlock(
     block: &FullBlock,
     emitId: Int,
     isFastLoop: Bool,
+    hasLiveOut: Bool,
+    liveOut: &HashSet<Int>,
     row: &List<Token>,
     endDefined: &HashSet<Int>,
     acc: BlockSteps
@@ -1246,7 +1251,7 @@ fn finishScalarBlock(
         };
     };
     id = emitId;
-    if wordIs(row, 0, "call") { return scalarCall(penv, ctx, fnInfo, termInfo, id, row, endDefined, acc); };
+    if wordIs(row, 0, "call") { return scalarCall(penv, ctx, fnInfo, termInfo, id, block.id, hasLiveOut, liveOut, row, endDefined, acc); };
     if ctx.lifetimes.enabled && (wordIs(row, 0, "switch") || wordIs(row, 0, "goto")) {
         ltTerm = lifetimeStepsBeforeTerminator(&ctx.lifetimes, id, row, acc.steps, acc.state);
         if !ltTerm.ok { return rejectedBlock(acc.extra, ltTerm.state); };
@@ -1494,6 +1499,8 @@ fn runBlockStatementNoLive(
     penv: &ProgramEnv,
     ctx: &ScalarContext,
     fnInfo: &FnInfo,
+    blockId: Int,
+    index: Int,
     row: &List<Token>,
     acc: BlockSteps
 ) -> BlockSteps ~ {
@@ -1502,7 +1509,8 @@ fn runBlockStatementNoLive(
     stepped = scalarStatement(penv, ctx, fnInfo, row, acc);
     done = afterBlockStatement(penv, ctx, fnInfo, row, stepped);
     if done.ok && ctx.lifetimes.enabled {
-        ltRow = updateLifetimeAfterRow(penv, &ctx.lifetimes, fnInfo, row, done.steps, done.state);
+        let noLiveRow: HashSet<Int> = HashSet::new();
+        ltRow = updateLifetimeAfterRow(penv, &ctx.lifetimes, fnInfo, blockId, index, false, &noLiveRow, row, done.steps, done.state);
         done = BlockSteps { ok: ltRow.ok, extra: done.extra, steps: ltRow.steps, state: ltRow.state, conditions: done.conditions };
     };
     return tagLineSteps(done, startLen);
@@ -1512,6 +1520,7 @@ fn runBlockStatement(
     ctx: &ScalarContext,
     fnInfo: &FnInfo,
     blkLive: &LocalBlockLiveness,
+    blockId: Int,
     index: Int,
     row: &List<Token>,
     acc: BlockSteps
@@ -1529,13 +1538,14 @@ fn runBlockStatement(
     } else {
         liveNow = clone(blkLive.liveOut);
     };
+    let liveSnap: HashSet<Int> = if ctx.lifetimes.enabled { clone(liveNow) } else { HashSet::new() };
     dHl = mem::replace(&mut st0.hasLive, true);
     dLv = mem::replace(&mut st0.live, liveNow);
     withLive = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: st0, conditions: accConds };
     stepped = scalarStatement(penv, ctx, fnInfo, row, withLive);
     done = afterBlockStatement(penv, ctx, fnInfo, row, stepped);
     if done.ok && ctx.lifetimes.enabled {
-        ltRow = updateLifetimeAfterRow(penv, &ctx.lifetimes, fnInfo, row, done.steps, done.state);
+        ltRow = updateLifetimeAfterRow(penv, &ctx.lifetimes, fnInfo, blockId, index, true, &liveSnap, row, done.steps, done.state);
         done = BlockSteps { ok: ltRow.ok, extra: done.extra, steps: ltRow.steps, state: ltRow.state, conditions: done.conditions };
     };
     return tagLineSteps(done, startLen);
@@ -1556,7 +1566,7 @@ fn finishScalarBlockAcc(
     if !acc.ok { return rejectedBlock(acc.extra, acc.state); };
     if !ctx.trackDefined && !hasLiveOut {
         let emptyDef: HashSet<Int> = HashSet::new();
-        return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, termRow, &emptyDef, acc);
+        return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, hasLiveOut, liveOut, termRow, &emptyDef, acc);
     };
     accOk = acc.ok;
     accExtra = acc.extra;
@@ -1570,7 +1580,7 @@ fn finishScalarBlockAcc(
         dLv = mem::replace(&mut stEnd.live, clone(liveOut));
     };
     finalAcc = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: stEnd, conditions: accConds };
-    return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, termRow, &endDefined, finalAcc);
+    return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, hasLiveOut, liveOut, termRow, &endDefined, finalAcc);
 };
 fn scalarBlockWithLive(
     penv: &ProgramEnv,
@@ -1588,7 +1598,7 @@ fn scalarBlockWithLive(
     acc = acc0;
     if n > 1 {
         for i in 0..n - 1 {
-            acc = runBlockStatement(penv, ctx, fnInfo, blkLive, i, get(&block.lines, i), acc);
+            acc = runBlockStatement(penv, ctx, fnInfo, blkLive, block.id, i, get(&block.lines, i), acc);
         };
     };
     return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, get(&block.lines, n - 1), true, &blkLive.liveOut, acc);
@@ -1624,7 +1634,7 @@ fn scalarBlock(
     };
     if n > 1 {
         for i in 0..n - 1 {
-            acc = runBlockStatementNoLive(penv, ctx, fnInfo, get(&block.lines, i), acc);
+            acc = runBlockStatementNoLive(penv, ctx, fnInfo, block.id, i, get(&block.lines, i), acc);
         };
     };
     let noLiveOut: HashSet<Int> = HashSet::new();
@@ -1763,7 +1773,7 @@ fn buildScalarContextFrom(
     candidates = candidatePlaces(&penv.storage, &penv.table, &penv.functions, info);
     modelled = candidateModelled(&awc.conflicted, &candidates);
     parentsOfLocals = invariantParents(prog, &penv.storage, &penv.table, &penv.functions, info);
-    trackLive = alias.unplaced.size() > 0 || alias.escaped.size() > 0 || size(&candidates.places.members) > 0;
+    trackLive = alias.unplaced.size() > 0 || alias.escaped.size() > 0 || size(&candidates.places.members) > 0 || fnHasLifetimeRebind(penv, info);
     live = validationLivenessWithFlag(&penv.baseArena, extra, &penv.sharedData, &penv.storage, &penv.table, &penv.functions, info, trackLive);
     let regions: HashMap<Int, HashSet<Int>> = HashMap::new();
     if size(&info.loops) > 0 { regions = loopRegions(info); };

@@ -3,6 +3,7 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstName, AstNode, AstProof, AstProofs, AstValidation };
 import data::codec::codec { Token, parseInt };
+import data::meta::meta { LocalKind };
 import data::validator::validator { ExecutionStep, ValueRef };
 import mir::full::full { FullBlock };
 import mir::full::records { splitNodeRef };
@@ -47,6 +48,20 @@ struct DiamondIte {
 };
 impl Clone for DiamondIte { };
 
+struct LiveRefSite {
+    pub lineIdx: Int,
+    pub endLineIdx: Int,    // inclusive statement index where deferral expires, or -1 if active through call terminator
+    pub targetLocal: Int
+};
+impl Clone for LiveRefSite { };
+
+struct ReborrowModel {
+    pub parents: HashMap<Int, Int>,
+    pub shared: HashSet<Int>,
+    pub savedExcl: HashMap<Int, Int>
+};
+impl Clone for ReborrowModel { };
+
 struct LifetimeModel {
     pub enabled: Bool,
     pub ltEnds: HashMap<String, Int>,
@@ -55,6 +70,13 @@ struct LifetimeModel {
     pub slotLocals: HashMap<String, Int>,
     pub validLocals: HashMap<Int, Int>,
     pub inFromLocals: HashMap<Int, Int>,
+    pub rootLocals: HashMap<Int, Int>,
+    pub rootConstLocals: HashMap<Int, Int>,
+    pub exclValidLocals: HashMap<Int, Int>,
+    pub staticRootLocal: Int,
+    pub unknownRootLocal: Int,
+    pub blockLiveSites: HashMap<Int, List<LiveRefSite>>,
+    pub reborrows: ReborrowModel,
     pub borrowDeps: HashMap<Int, List<Int>>,
     pub refRoots: HashMap<Int, List<Int>>,
     pub diamonds: List<DiamondIte>,
@@ -74,6 +96,13 @@ fn emptyLifetimeModel() -> LifetimeModel ~ {
         slotLocals: HashMap::new(),
         validLocals: HashMap::new(),
         inFromLocals: HashMap::new(),
+        rootLocals: HashMap::new(),
+        rootConstLocals: HashMap::new(),
+        exclValidLocals: HashMap::new(),
+        staticRootLocal: 0 - 1,
+        unknownRootLocal: 0 - 1,
+        blockLiveSites: HashMap::new(),
+        reborrows: ReborrowModel { parents: HashMap::new(), shared: HashSet::new(), savedExcl: HashMap::new() },
         borrowDeps: HashMap::new(),
         refRoots: HashMap::new(),
         diamonds: [],
@@ -135,7 +164,7 @@ fn parseLifetimeProofOp(base: &List<AstNode>, extra: &List<AstNode>, proofId: In
     fv = &(((*fnNd) as AstNode::Proof).value);
     if !((*fv) is AstProof::ATerm) { return empty; };
     op = splitNameValue(base, extra, ((*fv) as AstProof::ATerm).n);
-    if !op.eqStr("$outlives") && !op.eqStr("$ty_outlives") && !op.eqStr("$lt_param_idx") && !op.eqStr("$rebind_lt") {
+    if !op.eqStr("$outlives") && !op.eqStr("$ty_outlives") && !op.eqStr("$lt_param_idx") && !op.eqStr("$rebind_lt") && !op.eqStr("$live_ref") {
         return empty;
     };
     argIds = splitTermItems(base, extra, faXs);
@@ -202,6 +231,16 @@ fn addMapEdge(m: &mut HashMap<Int, List<Int>>, k: Int, v: Int) -> Bool ~ {
 // Compute both `borrowDeps[root] -> [all locals holding a ref derived from root]`
 // and `refRoots[refLocal] -> [all underlying root places that refLocal borrows]`
 // to a true fixpoint across all value-flowing MIR rows and calls.
+fn isLocalRef(fnInfo: &FnInfo, lid: Int) -> Bool ~ {
+    if intListHas(&fnInfo.borrowed, lid) || intListHas(&fnInfo.mutBorrowed, lid) { return true; };
+    tyOpt = localTypeOf(fnInfo, lid);
+    if tyOpt is Option::Some {
+        ty = (tyOpt as Option::Some).value;
+        return referenceType(&ty);
+    };
+    return false;
+};
+
 fn collectDepMaps(penv: &ProgramEnv, fnInfo: &FnInfo) -> DepMaps ~ {
     let deps: HashMap<Int, List<Int>> = HashMap::new();
     let roots: HashMap<Int, List<Int>> = HashMap::new();
@@ -220,7 +259,11 @@ fn collectDepMaps(penv: &ProgramEnv, fnInfo: &FnInfo) -> DepMaps ~ {
                             if rOpt is Option::Some {
                                 root = (rOpt as Option::Some).value;
                                 if addMapEdge(&mut deps, root, d) { changed = true; };
-                                if addMapEdge(&mut roots, d, root) { changed = true; };
+                                isParamRoot = intListHas(&fnInfo.borrowed, root) || intListHas(&fnInfo.mutBorrowed, root);
+                                isIntermLocalRef = !isParamRoot && isLocalRef(fnInfo, root);
+                                if !isIntermLocalRef {
+                                    if addMapEdge(&mut roots, d, root) { changed = true; };
+                                };
                                 rList = roots.lookup(&root, []);
                                 for rr in &rList {
                                     if addMapEdge(&mut deps, rr, d) { changed = true; };
@@ -318,8 +361,58 @@ fn allocGhostEpoch(name: String, state: BuildState, stepsIn: List<EncStep>) -> L
     return LifetimeInitResult { ok: true, model: m, steps: steps, state: st };
 };
 
-struct CollectedNames { pub lts: List<String>, pub tps: List<String>, pub rebindSrcs: HashSet<Int> };
+struct CollectedNames { pub lts: List<String>, pub tps: List<String>, pub rebindSrcs: HashSet<Int>, pub blockLiveSites: HashMap<Int, List<LiveRefSite>> };
 impl Clone for CollectedNames { };
+
+fn localHasSourceName(fnInfo: &FnInfo, l: Int) -> Bool ~ {
+    idx = fnInfo.locals.lookupIndex(&l);
+    if idx < 0 { return false; };
+    info = fnInfo.locals.valueRefAt(idx);
+    if (*info).kind != LocalKind::User && (*info).kind != LocalKind::PackElement { return false; };
+    return (*info).hasName && !(*info).name.startsWith("$");
+};
+
+// Mirror MirMoves::runBlock's exact single-statement deferral window for `affirm live(r);`:
+// returns the inclusive line index of the covered statement, or -1 when deferral extends to the block's call terminator.
+fn computeLiveSiteEnd(fnInfo: &FnInfo, blk: &FullBlock, startIdx: Int) -> Int ~ {
+    n = size(&blk.lines);
+    if n = 0 { return startIdx; };
+    termIdx = n - 1;
+    term = get(&blk.lines, termIdx);
+    isCallTerm = wordIs(&term, 0, "call");
+    let callArgs: HashSet<Int> = HashSet::new();
+    if isCallTerm {
+        call = parseCallTerm(&term);
+        for aToks in &call.args {
+            if wordIs(aToks, 0, "copy") || wordIs(aToks, 0, "move") {
+                alOpt = integerAt(aToks, 1);
+                if alOpt is Option::Some {
+                    al = (alOpt as Option::Some).value;
+                    if !localHasSourceName(fnInfo, al) { callArgs.insert(al); };
+                };
+            };
+        };
+    };
+    j = startIdx + 1;
+    if j < 0 { j = 0; };
+    while j < termIdx [{ affirm j >= 0; }] shrinks termIdx - j {
+        rowJ = get(&blk.lines, j);
+        if wordIs(&rowJ, 0, "ghost") && (wordIs(&rowJ, 1, "position") || wordIs(&rowJ, 1, "validation")) {
+            j = j + 1;
+        } else if wordIs(&rowJ, 0, "assign") {
+            dOpt = integerAt(&rowJ, 1);
+            isCallArgTemp = isCallTerm && (dOpt is Option::Some) && HashSet::contains(&callArgs, &(dOpt as Option::Some).value) && !localHasSourceName(fnInfo, (dOpt as Option::Some).value);
+            if isCallArgTemp {
+                j = j + 1;
+            } else {
+                return j;
+            };
+        } else {
+            return j;
+        };
+    };
+    return if isCallTerm { 0 - 1 } else { termIdx };
+};
 
 fn collectLifetimeNamesFromBlocks(penv: &ProgramEnv, fnInfo: &FnInfo) -> CollectedNames ~ {
     let allLts: List<String> = [];
@@ -329,9 +422,11 @@ fn collectLifetimeNamesFromBlocks(penv: &ProgramEnv, fnInfo: &FnInfo) -> Collect
     let allTps: List<String> = clone(fnInfo.typeParams);
     allTps.push(String::fromStr("Self"));
     let rebindSrcs: HashSet<Int> = HashSet::new();
+    let blockLiveSites: HashMap<Int, List<LiveRefSite>> = HashMap::new();
     let noExtraInit: List<AstNode> = [];
     for blkI in &fnInfo.blocks {
-        for rowI in &blkI.lines {
+        for liI in 0..size(&blkI.lines) {
+            rowI = get(&blkI.lines, liI);
             if wordIs(rowI, 0, "ghost") && wordIs(rowI, 1, "validation") {
                 payI = ghostValidationAt(rowI);
                 vIdI = splitValidationAt(&penv.baseArena, &noExtraInit, payI);
@@ -370,6 +465,17 @@ fn collectLifetimeNamesFromBlocks(penv: &ProgramEnv, fnInfo: &FnInfo) -> Collect
                                     if isLifetimeParamName(&lArgR) && !lArgR.eqStr("'static") && !lArgR.eqStr("'_") { allLts.push(lArgR); };
                                     aiR = aiR + 1;
                                 };
+                            } else if opI.op.eqStr("$live_ref") && size(&opI.args) = 1 {
+                                lArg0 = get(&opI.args, 0);
+                                lOpt = parseInt(&lArg0).out;
+                                if lOpt is Option::Some {
+                                    lTgt = (lOpt as Option::Some).value;
+                                    rebindSrcs.insert(lTgt);
+                                    endIdxL = computeLiveSiteEnd(fnInfo, blkI, liI);
+                                    curSites = blockLiveSites.lookup(&blkI.id, []);
+                                    curSites.push(LiveRefSite { lineIdx: liI, endLineIdx: endIdxL, targetLocal: lTgt });
+                                    blockLiveSites.insert(blkI.id, curSites);
+                                };
                             };
                         };
                     };
@@ -401,7 +507,7 @@ fn collectLifetimeNamesFromBlocks(penv: &ProgramEnv, fnInfo: &FnInfo) -> Collect
         };
         };
     };
-    return CollectedNames { lts: allLts, tps: allTps, rebindSrcs: rebindSrcs };
+    return CollectedNames { lts: allLts, tps: allTps, rebindSrcs: rebindSrcs, blockLiveSites: blockLiveSites };
 };
 
 struct BranchTrace {
@@ -570,16 +676,6 @@ fn traceDiamondBranch(penv: &ProgramEnv, fnInfo: &FnInfo, preds: &HashMap<Int, I
     return bad;
 };
 
-fn isLocalRef(fnInfo: &FnInfo, lid: Int) -> Bool ~ {
-    if intListHas(&fnInfo.borrowed, lid) || intListHas(&fnInfo.mutBorrowed, lid) { return true; };
-    tyOpt = localTypeOf(fnInfo, lid);
-    if tyOpt is Option::Some {
-        ty = (tyOpt as Option::Some).value;
-        return referenceType(&ty);
-    };
-    return false;
-};
-
 fn branchSlotValLocal(fnInfo: &FnInfo, localEnds: &HashMap<Int, Int>, slotLocals: &HashMap<String, Int>, tr: &BranchTrace, slotIdx: Int) -> Int ~ {
     if tr.srcIsBorrow && !isLocalRef(fnInfo, tr.srcLocal) {
         if slotIdx != 0 { return 0 - 1; };
@@ -591,6 +687,13 @@ fn branchSlotValLocal(fnInfo: &FnInfo, localEnds: &HashMap<Int, Int>, slotLocals
 
 struct DiamondsResult { pub diamonds: List<DiamondIte>, pub state: BuildState };
 
+fn branchRootValLocal(fnInfo: &FnInfo, rootConstLocals: &HashMap<Int, Int>, rootLocals: &HashMap<Int, Int>, tr: &BranchTrace) -> Int ~ {
+    if tr.srcIsBorrow && !isLocalRef(fnInfo, tr.srcLocal) {
+        return rootConstLocals.lookup(&tr.srcLocal, 0 - 1);
+    };
+    return rootLocals.lookup(&tr.srcLocal, 0 - 1);
+};
+
 fn detectDiamonds(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
@@ -598,6 +701,8 @@ fn detectDiamonds(
     localEnds: &HashMap<Int, Int>,
     slotLocals: &HashMap<String, Int>,
     inFromLocals: &HashMap<Int, Int>,
+    rootConstLocals: &HashMap<Int, Int>,
+    rootLocals: &HashMap<Int, Int>,
     state0: BuildState
 ) -> DiamondsResult ~ {
     let out: List<DiamondIte> = [];
@@ -666,6 +771,29 @@ fn detectDiamonds(
                                         iteLocal: flF.id
                                     });
                                 };
+                                // Also preserve exact root ID across the diamond (`slotIdx = -2`) for path-sensitive `affirm live(r)`
+                                // ONLY when both branch sources are borrows or params (whose rootLocals are already known at condBlock).
+                                yRootKnown = trY.srcIsBorrow || intListHas(&fnInfo.params, trY.srcLocal);
+                                nRootKnown = trN.srcIsBorrow || intListHas(&fnInfo.params, trN.srcLocal);
+                                if yRootKnown && nRootKnown {
+                                    rY = branchRootValLocal(fnInfo, rootConstLocals, rootLocals, &trY);
+                                    rN = branchRootValLocal(fnInfo, rootConstLocals, rootLocals, &trN);
+                                    if rY >= 0 && rN >= 0 && rY != rN {
+                                        flR = freshLocal(st);
+                                        st = flR.state;
+                                        out.push(DiamondIte {
+                                            condBlock: blk.id,
+                                            condLocal: condLocal,
+                                            yesEndBlock: trY.endBlock,
+                                            noEndBlock: trN.endBlock,
+                                            targetLocal: trY.targetLocal,
+                                            slotIdx: 0 - 2,
+                                            yesValLocal: rY,
+                                            noValLocal: rN,
+                                            iteLocal: flR.id
+                                        });
+                                    };
+                                };
                             };
                         };
                     };
@@ -707,7 +835,9 @@ fn lifetimeStepsBeforeTerminator(
         for d in &model.diamonds {
             if d.yesEndBlock = blockId || d.noEndBlock = blockId {
                 tSlot = if d.slotIdx >= 0 { lookupSlot(model, d.targetLocal, d.slotIdx) }
-                    else { model.inFromLocals.lookup(&d.targetLocal, 0 - 1) };
+                    else if d.slotIdx = 0 - 1 { model.inFromLocals.lookup(&d.targetLocal, 0 - 1) }
+                    else if d.slotIdx = 0 - 2 { model.rootLocals.lookup(&d.targetLocal, 0 - 1) }
+                    else { 0 - 1 };
                 if tSlot >= 0 {
                     // Self-certifying check: branch's actual slot/inFrom value must equal ite(cond, yesVal, noVal)
                     steps.push(checkStep(0, localRef(tSlot), localRef(d.iteLocal)));
@@ -717,6 +847,118 @@ fn lifetimeStepsBeforeTerminator(
         };
     };
     return StepsResult { ok: true, steps: steps, state: st };
+};
+
+fn isMutRefLocal(fnInfo: &FnInfo, lid: Int) -> Bool ~ {
+    if intListHas(&fnInfo.mutBorrowed, lid) { return true; };
+    tyOpt = localTypeOf(fnInfo, lid);
+    if tyOpt is Option::Some {
+        ty = (tyOpt as Option::Some).value;
+        return isMutRef(&ty);
+    };
+    return false;
+};
+
+struct ReborrowInfo {
+    pub parents: HashMap<Int, Int>,
+    pub shared: HashSet<Int>
+};
+impl Clone for ReborrowInfo { };
+
+fn collectReborrowParents(fnInfo: &FnInfo) -> ReborrowInfo ~ {
+    let defCounts: HashMap<Int, Int> = HashMap::new();
+    for p in &fnInfo.params {
+        c0 = defCounts.lookup(&p, 0);
+        defCounts.insert(p, c0 + 1);
+    };
+    for blk in &fnInfo.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "assign") {
+                dOpt = integerAt(row, 1);
+                if dOpt is Option::Some {
+                    d = (dOpt as Option::Some).value;
+                    c1 = defCounts.lookup(&d, 0);
+                    defCounts.insert(d, c1 + 1);
+                };
+            } else if wordIs(row, 0, "call") {
+                call = parseCallTerm(row);
+                if call.dest >= 0 {
+                    c2 = defCounts.lookup(&call.dest, 0);
+                    defCounts.insert(call.dest, c2 + 1);
+                };
+            };
+        };
+    };
+    let out: HashMap<Int, Int> = HashMap::new();
+    let shared: HashSet<Int> = HashSet::new();
+    for blk2 in &fnInfo.blocks {
+        for row2 in &blk2.lines {
+            if wordIs(row2, 0, "assign") && (wordIs(row2, 2, "borrowmut") || wordIs(row2, 2, "borrow")) {
+                isSh2 = wordIs(row2, 2, "borrow");
+                dOpt2 = integerAt(row2, 1);
+                rOpt2 = integerAt(row2, 3);
+                if dOpt2 is Option::Some && rOpt2 is Option::Some {
+                    d2 = (dOpt2 as Option::Some).value;
+                    root2 = (rOpt2 as Option::Some).value;
+                    parentOk = if isSh2 { isMutRefLocal(fnInfo, root2) } else { isLocalRef(fnInfo, root2) };
+                    if d2 != root2 && parentOk && defCounts.lookup(&d2, 0) = 1 && defCounts.lookup(&root2, 0) = 1 {
+                        out.insert(d2, root2);
+                        if isSh2 { shared.insert(d2); };
+                    };
+                };
+            };
+        };
+    };
+    return ReborrowInfo { parents: out, shared: shared };
+};
+
+fn allLocalsDead(locals: &List<Int>, live: &HashSet<Int>) -> Bool ~ {
+    for l in locals {
+        if HashSet::contains(live, &l) { return false; };
+    };
+    return true;
+};
+
+// When a single-def reborrow `d = &mut parent` or `d = &parent` (of a `&mut` parent) reaches its last use
+// and neither `d`, nor any dependent of `d`, nor any dependent of `parent` remains live, return `d`'s exact
+// saved token back to `parent` (consuming `d`'s token; never forging `true`).
+fn restoreReborrowIfDead(model: &LifetimeModel, startLocal: Int, hasLive: Bool, liveAfter: &HashSet<Int>, stepsIn: List<EncStep>) -> List<EncStep> ~ {
+    steps = stepsIn;
+    if !hasLive || model.reborrows.parents.size() = 0 { return steps; };
+    cur = startLocal;
+    for hop in 0..4 {
+        pIdx = model.reborrows.parents.lookupIndex(&cur);
+        if pIdx < 0 { return steps; };
+        parent = *model.reborrows.parents.valueRefAt(pIdx);
+        if HashSet::contains(liveAfter, &cur) { return steps; };
+        dDepsIdx = model.borrowDeps.lookupIndex(&cur);
+        if dDepsIdx >= 0 && !allLocalsDead(model.borrowDeps.valueRefAt(dDepsIdx), liveAfter) { return steps; };
+        pDepsIdx = model.borrowDeps.lookupIndex(&parent);
+        if pDepsIdx >= 0 && !allLocalsDead(model.borrowDeps.valueRefAt(pDepsIdx), liveAfter) { return steps; };
+        if model.reborrows.shared.contains(&cur) {
+            se = model.reborrows.savedExcl.lookup(&cur, 0 - 1);
+            pe = model.exclValidLocals.lookup(&parent, 0 - 1);
+            if se >= 0 && pe >= 0 {
+                steps.push(assignStep(pe, localRef(se)));
+                steps.push(assignStep(se, model.falseRef));
+            };
+        } else {
+            dv = model.validLocals.lookup(&cur, 0 - 1);
+            pv = model.validLocals.lookup(&parent, 0 - 1);
+            if dv >= 0 && pv >= 0 {
+                steps.push(assignStep(pv, localRef(dv)));
+                steps.push(assignStep(dv, model.falseRef));
+            };
+            de = model.exclValidLocals.lookup(&cur, 0 - 1);
+            pe = model.exclValidLocals.lookup(&parent, 0 - 1);
+            if de >= 0 && pe >= 0 {
+                steps.push(assignStep(pe, localRef(de)));
+                steps.push(assignStep(de, model.falseRef));
+            };
+        };
+        cur = parent;
+    };
+    return steps;
 };
 
 fn initLifetimeModel(penv: &ProgramEnv, fnInfo: &FnInfo, state0: BuildState) -> LifetimeInitResult ~ {
@@ -791,13 +1033,28 @@ fn initLifetimeModel(penv: &ProgramEnv, fnInfo: &FnInfo, state0: BuildState) -> 
         };
     };
 
+    let rootLocals: HashMap<Int, Int> = HashMap::new();
+    let rootConstLocals: HashMap<Int, Int> = HashMap::new();
+    let exclValidLocals: HashMap<Int, Int> = HashMap::new();
+    rStRoot = allocGhostEpoch(String::fromStr("$lt_root_static"), st, steps);
+    staticRootLocal = rStRoot.model.ltEnds.lookup(String::fromStr("$last"), 0);
+    st = rStRoot.state; steps = rStRoot.steps;
+    rUnkRoot = allocGhostEpoch(String::fromStr("$lt_root_unknown"), st, steps);
+    unknownRootLocal = rUnkRoot.model.ltEnds.lookup(String::fromStr("$last"), 0);
+    st = rUnkRoot.state; steps = rUnkRoot.steps;
+
     // For EVERY MIR local (including owned/by-value parameters!):
     //   - Every non-borrowed local & owned param gets a death epoch $lt_local_v < $fn_exit
-    //   - Allocate up to 4 slot locals, valid flag, and inFrom flag
+    //   - Allocate up to 4 slot locals, valid flag, inFrom flag, symbolic root ID, and &mut exclusivity flag
     for lid in &fnInfo.localIds {
         isParam = intListHas(&fnInfo.params, lid);
         isRefParam = intListHas(&fnInfo.borrowed, lid) || intListHas(&fnInfo.mutBorrowed, lid);
+        isMutParam = intListHas(&fnInfo.mutBorrowed, lid);
         isFromParam = intListHas(&fnInfo.fromLocals, lid);
+        rRootL = allocGhostEpoch("$lt_root_".concatString(String::fromInt(lid)), st, steps);
+        rcFlId = rRootL.model.ltEnds.lookup(String::fromStr("$last"), 0);
+        st = rRootL.state; steps = rRootL.steps;
+        rootConstLocals.insert(lid, rcFlId);
         locEndId = exitId;
         if !isRefParam {
             rLoc = allocGhostEpoch("$lt_local_".concatString(String::fromInt(lid)), st, steps);
@@ -822,10 +1079,28 @@ fn initLifetimeModel(penv: &ProgramEnv, fnInfo: &FnInfo, state0: BuildState) -> 
         st = flF.state;
         inFromLocals.insert(lid, flF.id);
         steps.push(assignStep(flF.id, if isFromParam { fromYesVal } else { fromNoVal }));
+        flRt = freshLocal(st);
+        st = flRt.state;
+        rootLocals.insert(lid, flRt.id);
+        steps.push(assignStep(flRt.id, localRef(if isRefParam { rcFlId } else { unknownRootLocal })));
+        flEx = freshLocal(st);
+        st = flEx.state;
+        exclValidLocals.insert(lid, flEx.id);
+        steps.push(assignStep(flEx.id, if isMutParam { trueVal } else { falseVal }));
     };
 
     depMaps = collectDepMaps(penv, fnInfo);
-    dRes = detectDiamonds(penv, fnInfo, &collected.rebindSrcs, &localEnds, &slotLocals, &inFromLocals, st);
+    reborrowInfo = collectReborrowParents(fnInfo);
+    let savedExclLocals: HashMap<Int, Int> = HashMap::new();
+    for lidSe in &fnInfo.localIds {
+        if reborrowInfo.shared.contains(&lidSe) {
+            flSe = freshLocal(st);
+            st = flSe.state;
+            savedExclLocals.insert(lidSe, flSe.id);
+            steps.push(assignStep(flSe.id, falseVal));
+        };
+    };
+    dRes = detectDiamonds(penv, fnInfo, &collected.rebindSrcs, &localEnds, &slotLocals, &inFromLocals, &rootConstLocals, &rootLocals, st);
     st = dRes.state;
     model = LifetimeModel {
         enabled: true,
@@ -835,6 +1110,13 @@ fn initLifetimeModel(penv: &ProgramEnv, fnInfo: &FnInfo, state0: BuildState) -> 
         slotLocals: slotLocals,
         validLocals: validLocals,
         inFromLocals: inFromLocals,
+        rootLocals: rootLocals,
+        rootConstLocals: rootConstLocals,
+        exclValidLocals: exclValidLocals,
+        staticRootLocal: staticRootLocal,
+        unknownRootLocal: unknownRootLocal,
+        blockLiveSites: collected.blockLiveSites,
+        reborrows: ReborrowModel { parents: reborrowInfo.parents, shared: reborrowInfo.shared, savedExcl: savedExclLocals },
         borrowDeps: depMaps.borrowDeps,
         refRoots: depMaps.refRoots,
         diamonds: dRes.diamonds,
@@ -858,18 +1140,38 @@ fn lifetimeLoopHavocs(model: &LifetimeModel, assigned: &List<Int>) -> List<Int> 
         if vl >= 0 { out.push(vl); };
         fl = model.inFromLocals.lookup(&l, 0 - 1);
         if fl >= 0 { out.push(fl); };
-        // Also havoc validLocals of every borrow dependent of `l` and of `l`'s underlying roots
+        rl = model.rootLocals.lookup(&l, 0 - 1);
+        if rl >= 0 { out.push(rl); };
+        el = model.exclValidLocals.lookup(&l, 0 - 1);
+        if el >= 0 { out.push(el); };
+        sel = model.reborrows.savedExcl.lookup(&l, 0 - 1);
+        if sel >= 0 { out.push(sel); };
+        // Also havoc validLocals, exclValidLocals, and savedExclLocals of every borrow dependent of `l` and of `l`'s underlying roots
         dList = model.borrowDeps.lookup(&l, []);
         for dep in &dList {
             dv = model.validLocals.lookup(&dep, 0 - 1);
             if dv >= 0 { out.push(dv); };
+            de = model.exclValidLocals.lookup(&dep, 0 - 1);
+            if de >= 0 { out.push(de); };
+            dse = model.reborrows.savedExcl.lookup(&dep, 0 - 1);
+            if dse >= 0 { out.push(dse); };
         };
         rList = model.refRoots.lookup(&l, []);
         for rr in &rList {
+            rvSelf = model.validLocals.lookup(&rr, 0 - 1);
+            if rvSelf >= 0 { out.push(rvSelf); };
+            reSelf = model.exclValidLocals.lookup(&rr, 0 - 1);
+            if reSelf >= 0 { out.push(reSelf); };
+            rseSelf = model.reborrows.savedExcl.lookup(&rr, 0 - 1);
+            if rseSelf >= 0 { out.push(rseSelf); };
             rdList = model.borrowDeps.lookup(&rr, []);
             for dep2 in &rdList {
                 dv2 = model.validLocals.lookup(&dep2, 0 - 1);
                 if dv2 >= 0 { out.push(dv2); };
+                de2 = model.exclValidLocals.lookup(&dep2, 0 - 1);
+                if de2 >= 0 { out.push(de2); };
+                dse2 = model.reborrows.savedExcl.lookup(&dep2, 0 - 1);
+                if dse2 >= 0 { out.push(dse2); };
             };
         };
     };
@@ -977,27 +1279,221 @@ fn encodeLifetimeValidationClause(
             if fLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
             steps.push(checkStep(0, localRef(fLoc), model.fromYesRef));
         };
+        // 4. For mutable reference rebinding (`&'a mut T -> &'b mut T`), prove exclusivity token is still held!
+        srcTyOptR = localTypeOf(fnInfo, srcId);
+        if srcTyOptR is Option::Some {
+            srcTyR = (srcTyOptR as Option::Some).value;
+            if isMutRef(&srcTyR) {
+                eLoc = model.exclValidLocals.lookup(&srcId, 0 - 1);
+                if eLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
+                steps.push(checkStep(0, localRef(eLoc), model.trueRef));
+            };
+        };
+        return StepsResult { ok: true, steps: steps, state: state0 };
+    };
+
+    if op.op.eqStr("$live_ref") && size(&op.args) = 1 {
+        tgtArg0 = get(&op.args, 0);
+        tgtOpt = parseInt(&tgtArg0).out;
+        if tgtOpt is Option::None { return StepsResult { ok: false, steps: [], state: state0 }; };
+        tgtId = (tgtOpt as Option::Some).value;
+        vLocL = model.validLocals.lookup(&tgtId, 0 - 1);
+        if vLocL < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
+        steps.push(checkStep(0, localRef(vLocL), model.trueRef));
+        tTyOptL = localTypeOf(fnInfo, tgtId);
+        if tTyOptL is Option::Some {
+            tTyL = (tTyOptL as Option::Some).value;
+            if isMutRef(&tTyL) {
+                eLocL = model.exclValidLocals.lookup(&tgtId, 0 - 1);
+                if eLocL < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
+                steps.push(checkStep(0, localRef(eLocL), model.trueRef));
+            };
+        };
         return StepsResult { ok: true, steps: steps, state: state0 };
     };
 
     return StepsResult { ok: false, steps: [], state: state0 };
 };
 
-fn invalidateRootDeps(model: &LifetimeModel, rootLocal: Int, stepsIn: List<EncStep>) -> List<EncStep> ~ {
+fn keepIfNeqStep(
+    model: &LifetimeModel,
+    depLocal: Int,
+    mutRootLocal: Int,
+    flagLocal: Int,
+    stepsIn: List<EncStep>,
+    state0: BuildState
+) -> StepsResult ~ {
     steps = stepsIn;
-    dList = model.borrowDeps.lookup(&rootLocal, []);
-    for dep in &dList {
-        vLoc = model.validLocals.lookup(&dep, 0 - 1);
-        if vLoc >= 0 { steps.push(assignStep(vLoc, model.falseRef)); };
+    st = state0;
+    rList = model.refRoots.lookup(&depLocal, []);
+    depRootLoc = model.rootLocals.lookup(&depLocal, 0 - 1);
+    mutRootConst = model.rootConstLocals.lookup(&mutRootLocal, 0 - 1);
+    if size(&rList) < 2 || depRootLoc < 0 || mutRootConst < 0 {
+        steps.push(assignStep(flagLocal, model.falseRef));
+        return StepsResult { ok: true, steps: steps, state: st };
     };
-    return steps;
+    symId = internSymbol(ValidatorSymbol::GhostOp { name: "$lt_keep_if_neq" }, &mut st);
+    vNew = freshLocal(st);
+    st = vNew.state;
+    steps.push(applySymStep(vNew.id, symId, [localRef(depRootLoc), localRef(mutRootConst), localRef(flagLocal)]));
+    // Axiom 1: when depRoot == mutRoot, result is false
+    fHit = freshLocal(st);
+    st = fHit.state;
+    steps.push(applySymStep(fHit.id, symId, [localRef(mutRootConst), localRef(mutRootConst), localRef(flagLocal)]));
+    steps.push(assumeStep(0, localRef(fHit.id), model.falseRef));
+    // Axiom 2: for every OTHER known candidate root r != mutRoot in refRoots[dep], result preserves flagLocal
+    for otherR in &rList {
+        if otherR != mutRootLocal {
+            otherConst = model.rootConstLocals.lookup(&otherR, 0 - 1);
+            if otherConst >= 0 {
+                fKeep = freshLocal(st);
+                st = fKeep.state;
+                steps.push(applySymStep(fKeep.id, symId, [localRef(otherConst), localRef(mutRootConst), localRef(flagLocal)]));
+                steps.push(assumeStep(0, localRef(fKeep.id), localRef(flagLocal)));
+            };
+        };
+    };
+    steps.push(assignStep(flagLocal, localRef(vNew.id)));
+    return StepsResult { ok: true, steps: steps, state: st };
 };
 
-fn invalidateMutPlaceAndRoots(model: &LifetimeModel, mutLocal: Int, stepsIn: List<EncStep>) -> List<EncStep> ~ {
-    steps = invalidateRootDeps(model, mutLocal, stepsIn);
+fn invalidateRootDeps(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, state0: BuildState) -> StepsResult ~ {
+    steps = stepsIn;
+    st = state0;
+    // Also invalidate `rootLocal` itself when it is a reference local/parameter (e.g. `&mut` param `s` passed to `f(&mut s, s)`)
+    if rootLocal != skipLocal && isLocalRef(fnInfo, rootLocal) {
+        rv0 = model.validLocals.lookup(&rootLocal, 0 - 1);
+        if rv0 >= 0 {
+            kr0 = keepIfNeqStep(model, rootLocal, rootLocal, rv0, steps, st);
+            steps = kr0.steps; st = kr0.state;
+        };
+        re0 = model.exclValidLocals.lookup(&rootLocal, 0 - 1);
+        if re0 >= 0 {
+            krE0 = keepIfNeqStep(model, rootLocal, rootLocal, re0, steps, st);
+            steps = krE0.steps; st = krE0.state;
+        };
+        rse0 = model.reborrows.savedExcl.lookup(&rootLocal, 0 - 1);
+        if rse0 >= 0 {
+            krSe0 = keepIfNeqStep(model, rootLocal, rootLocal, rse0, steps, st);
+            steps = krSe0.steps; st = krSe0.state;
+        };
+    };
+    dList = model.borrowDeps.lookup(&rootLocal, []);
+    for dep in &dList {
+        if dep != skipLocal {
+            vLoc = model.validLocals.lookup(&dep, 0 - 1);
+            if vLoc >= 0 {
+                kr = keepIfNeqStep(model, dep, rootLocal, vLoc, steps, st);
+                steps = kr.steps; st = kr.state;
+            };
+            eLoc = model.exclValidLocals.lookup(&dep, 0 - 1);
+            if eLoc >= 0 {
+                krE = keepIfNeqStep(model, dep, rootLocal, eLoc, steps, st);
+                steps = krE.steps; st = krE.state;
+            };
+            seLoc = model.reborrows.savedExcl.lookup(&dep, 0 - 1);
+            if seLoc >= 0 {
+                krSe = keepIfNeqStep(model, dep, rootLocal, seLoc, steps, st);
+                steps = krSe.steps; st = krSe.state;
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: st };
+};
+
+fn revokeExclOnRoot(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, state0: BuildState) -> StepsResult ~ {
+    steps = stepsIn;
+    st = state0;
+    if rootLocal != skipLocal && isLocalRef(fnInfo, rootLocal) {
+        re0 = model.exclValidLocals.lookup(&rootLocal, 0 - 1);
+        if re0 >= 0 {
+            krE0 = keepIfNeqStep(model, rootLocal, rootLocal, re0, steps, st);
+            steps = krE0.steps; st = krE0.state;
+        };
+        rse0 = model.reborrows.savedExcl.lookup(&rootLocal, 0 - 1);
+        if rse0 >= 0 {
+            krSe0 = keepIfNeqStep(model, rootLocal, rootLocal, rse0, steps, st);
+            steps = krSe0.steps; st = krSe0.state;
+        };
+    };
+    dList = model.borrowDeps.lookup(&rootLocal, []);
+    for dep in &dList {
+        if dep != skipLocal {
+            eLoc = model.exclValidLocals.lookup(&dep, 0 - 1);
+            if eLoc >= 0 {
+                krE = keepIfNeqStep(model, dep, rootLocal, eLoc, steps, st);
+                steps = krE.steps; st = krE.state;
+            };
+            seLoc = model.reborrows.savedExcl.lookup(&dep, 0 - 1);
+            if seLoc >= 0 {
+                krSe = keepIfNeqStep(model, dep, rootLocal, seLoc, steps, st);
+                steps = krSe.steps; st = krSe.state;
+            };
+        };
+    };
+    rList = model.refRoots.lookup(&rootLocal, []);
+    for rr in &rList {
+        if rr != skipLocal && isLocalRef(fnInfo, rr) {
+            reRr = model.exclValidLocals.lookup(&rr, 0 - 1);
+            if reRr >= 0 {
+                krEr = keepIfNeqStep(model, rr, rr, reRr, steps, st);
+                steps = krEr.steps; st = krEr.state;
+            };
+            rseRr = model.reborrows.savedExcl.lookup(&rr, 0 - 1);
+            if rseRr >= 0 {
+                krSer = keepIfNeqStep(model, rr, rr, rseRr, steps, st);
+                steps = krSer.steps; st = krSer.state;
+            };
+        };
+        rdList = model.borrowDeps.lookup(&rr, []);
+        for dep2 in &rdList {
+            if dep2 != skipLocal {
+                eLoc2 = model.exclValidLocals.lookup(&dep2, 0 - 1);
+                if eLoc2 >= 0 {
+                    krE2 = keepIfNeqStep(model, dep2, rr, eLoc2, steps, st);
+                    steps = krE2.steps; st = krE2.state;
+                };
+                seLoc2 = model.reborrows.savedExcl.lookup(&dep2, 0 - 1);
+                if seLoc2 >= 0 {
+                    krSe2 = keepIfNeqStep(model, dep2, rr, seLoc2, steps, st);
+                    steps = krSe2.steps; st = krSe2.state;
+                };
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: steps, state: st };
+};
+
+fn invalidateMutPlaceAndRoots(model: &LifetimeModel, fnInfo: &FnInfo, mutLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, state0: BuildState) -> StepsResult ~ {
+    r0 = invalidateRootDeps(model, fnInfo, mutLocal, skipLocal, stepsIn, state0);
+    steps = r0.steps; st = r0.state;
     rList = model.refRoots.lookup(&mutLocal, []);
     for rr in &rList {
-        steps = invalidateRootDeps(model, rr, steps);
+        r1 = invalidateRootDeps(model, fnInfo, rr, skipLocal, steps, st);
+        steps = r1.steps; st = r1.state;
+    };
+    return StepsResult { ok: true, steps: steps, state: st };
+};
+
+fn checkActiveLiveSites(model: &LifetimeModel, fnInfo: &FnInfo, blockId: Int, lineIdx: Int, stepsIn: List<EncStep>) -> List<EncStep> ~ {
+    steps = stepsIn;
+    if blockId < 0 || !model.blockLiveSites.contains(&blockId) { return steps; };
+    sites = model.blockLiveSites.lookup(&blockId, []);
+    for s in &sites {
+        // Re-check only `affirm live(r)` sites whose single-statement deferral window covers this line/call terminator
+        active = if lineIdx < 0 { s.endLineIdx < 0 } else { s.lineIdx < lineIdx && (s.endLineIdx < 0 || lineIdx <= s.endLineIdx) };
+        if active {
+            vLoc = model.validLocals.lookup(&s.targetLocal, 0 - 1);
+            if vLoc >= 0 { steps.push(checkStep(0, localRef(vLoc), model.trueRef)); };
+            tTyOpt = localTypeOf(fnInfo, s.targetLocal);
+            if tTyOpt is Option::Some {
+                tTy = (tTyOpt as Option::Some).value;
+                if isMutRef(&tTy) {
+                    eLoc = model.exclValidLocals.lookup(&s.targetLocal, 0 - 1);
+                    if eLoc >= 0 { steps.push(checkStep(0, localRef(eLoc), model.trueRef)); };
+                };
+            };
+        };
     };
     return steps;
 };
@@ -1014,6 +1510,12 @@ fn resetLocalSlotsClosed(model: &LifetimeModel, d: Int, stepsIn: List<EncStep>) 
     if dv >= 0 { steps.push(assignStep(dv, model.falseRef)); };
     df = model.inFromLocals.lookup(&d, 0 - 1);
     if df >= 0 { steps.push(assignStep(df, model.fromNoRef)); };
+    dr = model.rootLocals.lookup(&d, 0 - 1);
+    if dr >= 0 && model.unknownRootLocal >= 0 { steps.push(assignStep(dr, localRef(model.unknownRootLocal))); };
+    de = model.exclValidLocals.lookup(&d, 0 - 1);
+    if de >= 0 { steps.push(assignStep(de, model.falseRef)); };
+    dse = model.reborrows.savedExcl.lookup(&d, 0 - 1);
+    if dse >= 0 { steps.push(assignStep(dse, model.falseRef)); };
     return steps;
 };
 
@@ -1030,13 +1532,19 @@ fn copyAllSlots(model: &LifetimeModel, dst: Int, src: Int, stepsIn: List<EncStep
     sf = model.inFromLocals.lookup(&src, 0 - 1);
     df = model.inFromLocals.lookup(&dst, 0 - 1);
     if sf >= 0 && df >= 0 { steps.push(assignStep(df, localRef(sf))); };
+    sr = model.rootLocals.lookup(&src, 0 - 1);
+    dr = model.rootLocals.lookup(&dst, 0 - 1);
+    if sr >= 0 && dr >= 0 { steps.push(assignStep(dr, localRef(sr))); };
+    se = model.exclValidLocals.lookup(&src, 0 - 1);
+    de = model.exclValidLocals.lookup(&dst, 0 - 1);
+    if se >= 0 && de >= 0 { steps.push(assignStep(de, localRef(se))); };
     return steps;
 };
 
-// Count physical ref slots for a MIR type (`-1` if unmodelled enum/tuple/box/list/mutref/fn).
+// Count physical ref slots for a MIR type (`-1` if unmodelled enum/tuple/box/list/nested-mutref/fn).
 fn countTypeRefSlots(penv: &ProgramEnv, tyToks: &List<Token>, depth: Int) -> Int ~ {
     if depth > 8 || size(tyToks) = 0 { return 0 - 1; };
-    if referenceType(tyToks) { return if isMutRef(tyToks) { 0 - 1 } else { 1 }; };
+    if referenceType(tyToks) { return if isMutRef(tyToks) && depth > 0 { 0 - 1 } else { 1 }; };
     if wordIs(tyToks, 0, "int") || wordIs(tyToks, 0, "bool") || wordIs(tyToks, 0, "byte")
         || wordIs(tyToks, 0, "unit") || wordIs(tyToks, 0, "u8") || wordIs(tyToks, 0, "u16")
         || wordIs(tyToks, 0, "u32") || wordIs(tyToks, 0, "u64") || wordIs(tyToks, 0, "i8")
@@ -1083,7 +1591,7 @@ fn fieldSlotOffset(penv: &ProgramEnv, structTy: &List<Token>, fieldName: &String
         if fi < size(*fl.fields) {
             f = &get(*fl.fields, fi);
             if (*f).name = *fieldName { return off; };
-            c = countTypeRefSlots(penv, &(*f).ty, 0);
+            c = countTypeRefSlots(penv, &(*f).ty, 1);
             if c < 0 { return 0 - 1; };
             off = off + c;
         };
@@ -1119,7 +1627,7 @@ fn combineBoolAnd(aRef: ValueRef, bRef: ValueRef, yesRef: ValueRef, stepsIn: Lis
     return LifetimeInitResult { ok: true, model: m, steps: steps, state: st };
 };
 
-fn updateLifetimeAfterRow(
+fn updateLifetimeAfterRowCore(
     penv: &ProgramEnv,
     model: &LifetimeModel,
     fnInfo: &FnInfo,
@@ -1127,15 +1635,18 @@ fn updateLifetimeAfterRow(
     stepsIn: List<EncStep>,
     state0: BuildState
 ) -> StepsResult ~ {
-    if !model.enabled { return StepsResult { ok: true, steps: stepsIn, state: state0 }; };
     steps = stepsIn;
     st = state0;
 
-    // 1. Mutation through reference: invalidate ALL borrow dependents of `refTemp` AND its root place(s)
+    // 1. Mutation through reference: invalidate ALL borrow dependents of `refTemp` AND its root place(s),
+    //    preserving the writing `&mut` reference's own validity/exclusivity when `tLoc` is itself a reference local.
     if wordIs(row, 0, "assignref") {
         tOpt = integerAt(row, 1);
         if tOpt is Option::Some {
-            steps = invalidateMutPlaceAndRoots(model, (tOpt as Option::Some).value, steps);
+            tLoc = (tOpt as Option::Some).value;
+            skipLoc = if isLocalRef(fnInfo, tLoc) { tLoc } else { 0 - 1 };
+            ir = invalidateMutPlaceAndRoots(model, fnInfo, tLoc, skipLoc, steps, st);
+            steps = ir.steps; st = ir.state;
         };
         return StepsResult { ok: true, steps: steps, state: st };
     };
@@ -1144,7 +1655,8 @@ fn updateLifetimeAfterRow(
     if wordIs(row, 0, "drop") {
         tOpt = integerAt(row, 1);
         if tOpt is Option::Some {
-            steps = invalidateMutPlaceAndRoots(model, (tOpt as Option::Some).value, steps);
+            irD = invalidateMutPlaceAndRoots(model, fnInfo, (tOpt as Option::Some).value, 0 - 1, steps, st);
+            steps = irD.steps; st = irD.state;
         };
         return StepsResult { ok: true, steps: steps, state: st };
     };
@@ -1154,13 +1666,15 @@ fn updateLifetimeAfterRow(
     if dOpt is Option::None { return StepsResult { ok: true, steps: steps, state: st }; };
     d = (dOpt as Option::Some).value;
     // Assigning `d` invalidates any prior live borrows of `d`
-    steps = invalidateRootDeps(model, d, steps);
+    irA = invalidateRootDeps(model, fnInfo, d, d, steps, st);
+    steps = irA.steps; st = irA.state;
 
     exitEnd = lookupLtEndLit(model, "$fn_exit");
     dFallbackEnd = model.localEnds.lookup(&d, exitEnd);
 
     // 3a. `assign d borrow root` / `borrowmut root`
     if wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut") {
+        isMutB = wordIs(row, 2, "borrowmut");
         rOpt = integerAt(row, 3);
         if rOpt is Option::None {
             steps = resetLocalSlotsClosed(model, d, steps);
@@ -1169,22 +1683,79 @@ fn updateLifetimeAfterRow(
         root = (rOpt as Option::Some).value;
         isRefRoot = isLocalRef(fnInfo, root);
         dSlot0 = lookupSlot(model, d, 0);
-        if isRefRoot {
-            rSlot0 = lookupSlot(model, root, 0);
-            if dSlot0 >= 0 && rSlot0 >= 0 { steps.push(assignStep(dSlot0, localRef(rSlot0))); };
-            rv = model.validLocals.lookup(&root, 0 - 1);
-            dv = model.validLocals.lookup(&d, 0 - 1);
-            if rv >= 0 && dv >= 0 { steps.push(assignStep(dv, localRef(rv))); };
-            rf = model.inFromLocals.lookup(&root, 0 - 1);
-            df = model.inFromLocals.lookup(&d, 0 - 1);
-            if rf >= 0 && df >= 0 { steps.push(assignStep(df, localRef(rf))); };
+        if isMutB {
+            // Snapshot root's pre-reborrow validity/exclusivity before revoking conflicting borrows on root
+            preRvM = model.validLocals.lookup(&root, 0 - 1);
+            preReM = model.exclValidLocals.lookup(&root, 0 - 1);
+            preVCopy = freshLocal(st); st = preVCopy.state;
+            if preRvM >= 0 { steps.push(assignStep(preVCopy.id, localRef(preRvM))); } else { steps.push(assignStep(preVCopy.id, model.trueRef)); };
+            preECopy = freshLocal(st); st = preECopy.state;
+            if preReM >= 0 { steps.push(assignStep(preECopy.id, localRef(preReM))); } else { steps.push(assignStep(preECopy.id, model.trueRef)); };
+            irM = invalidateMutPlaceAndRoots(model, fnInfo, root, d, steps, st);
+            steps = irM.steps; st = irM.state;
+            dr = model.rootLocals.lookup(&d, 0 - 1);
+            de = model.exclValidLocals.lookup(&d, 0 - 1);
+            if isRefRoot {
+                rSlot0 = lookupSlot(model, root, 0);
+                if dSlot0 >= 0 && rSlot0 >= 0 { steps.push(assignStep(dSlot0, localRef(rSlot0))); };
+                dv = model.validLocals.lookup(&d, 0 - 1);
+                if dv >= 0 { steps.push(assignStep(dv, localRef(preVCopy.id))); };
+                rf = model.inFromLocals.lookup(&root, 0 - 1);
+                df = model.inFromLocals.lookup(&d, 0 - 1);
+                if rf >= 0 && df >= 0 { steps.push(assignStep(df, localRef(rf))); };
+                rrLoc = model.rootLocals.lookup(&root, 0 - 1);
+                if dr >= 0 && rrLoc >= 0 { steps.push(assignStep(dr, localRef(rrLoc))); };
+                if de >= 0 { steps.push(assignStep(de, localRef(preECopy.id))); };
+            } else {
+                locEnd = model.localEnds.lookup(&root, 0 - 1);
+                if dSlot0 >= 0 && locEnd >= 0 { steps.push(assignStep(dSlot0, localRef(locEnd))); };
+                dv = model.validLocals.lookup(&d, 0 - 1);
+                if dv >= 0 { steps.push(assignStep(dv, model.trueRef)); };
+                df = model.inFromLocals.lookup(&d, 0 - 1);
+                if df >= 0 { steps.push(assignStep(df, model.fromNoRef)); };
+                rcLoc = model.rootConstLocals.lookup(&root, 0 - 1);
+                if dr >= 0 && rcLoc >= 0 { steps.push(assignStep(dr, localRef(rcLoc))); };
+                if de >= 0 { steps.push(assignStep(de, model.trueRef)); };
+            };
         } else {
-            locEnd = model.localEnds.lookup(&root, 0 - 1);
-            if dSlot0 >= 0 && locEnd >= 0 { steps.push(assignStep(dSlot0, localRef(locEnd))); };
-            dv = model.validLocals.lookup(&d, 0 - 1);
-            if dv >= 0 { steps.push(assignStep(dv, model.trueRef)); };
-            df = model.inFromLocals.lookup(&d, 0 - 1);
-            if df >= 0 { steps.push(assignStep(df, model.fromNoRef)); };
+            // Snapshot root's pre-borrow exclusivity before revoking exclusivity of any prior `&mut` on `root`
+            dSeS = model.reborrows.savedExcl.lookup(&d, 0 - 1);
+            preESCopyId = 0 - 1;
+            if dSeS >= 0 {
+                preReS = model.exclValidLocals.lookup(&root, 0 - 1);
+                preESCopy = freshLocal(st); st = preESCopy.state;
+                preESCopyId = preESCopy.id;
+                if preReS >= 0 { steps.push(assignStep(preESCopyId, localRef(preReS))); } else { steps.push(assignStep(preESCopyId, model.falseRef)); };
+            };
+            // Shared borrow revokes exclusivity of any prior `&mut` on `root`
+            irS = revokeExclOnRoot(model, fnInfo, root, d, steps, st);
+            steps = irS.steps; st = irS.state;
+            if dSeS >= 0 && preESCopyId >= 0 { steps.push(assignStep(dSeS, localRef(preESCopyId))); };
+            dr = model.rootLocals.lookup(&d, 0 - 1);
+            de = model.exclValidLocals.lookup(&d, 0 - 1);
+            if isRefRoot {
+                rSlot0 = lookupSlot(model, root, 0);
+                if dSlot0 >= 0 && rSlot0 >= 0 { steps.push(assignStep(dSlot0, localRef(rSlot0))); };
+                rv = model.validLocals.lookup(&root, 0 - 1);
+                dv = model.validLocals.lookup(&d, 0 - 1);
+                if rv >= 0 && dv >= 0 { steps.push(assignStep(dv, localRef(rv))); };
+                rf = model.inFromLocals.lookup(&root, 0 - 1);
+                df = model.inFromLocals.lookup(&d, 0 - 1);
+                if rf >= 0 && df >= 0 { steps.push(assignStep(df, localRef(rf))); };
+                rrLoc = model.rootLocals.lookup(&root, 0 - 1);
+                if dr >= 0 && rrLoc >= 0 { steps.push(assignStep(dr, localRef(rrLoc))); };
+                if de >= 0 { steps.push(assignStep(de, model.falseRef)); };
+            } else {
+                locEnd = model.localEnds.lookup(&root, 0 - 1);
+                if dSlot0 >= 0 && locEnd >= 0 { steps.push(assignStep(dSlot0, localRef(locEnd))); };
+                dv = model.validLocals.lookup(&d, 0 - 1);
+                if dv >= 0 { steps.push(assignStep(dv, model.trueRef)); };
+                df = model.inFromLocals.lookup(&d, 0 - 1);
+                if df >= 0 { steps.push(assignStep(df, model.fromNoRef)); };
+                rcLoc = model.rootConstLocals.lookup(&root, 0 - 1);
+                if dr >= 0 && rcLoc >= 0 { steps.push(assignStep(dr, localRef(rcLoc))); };
+                if de >= 0 { steps.push(assignStep(de, model.falseRef)); };
+            };
         };
         // Reset slots 1..3 so no stale epoch survives reassignment
         for si in 1..4 {
@@ -1199,7 +1770,18 @@ fn updateLifetimeAfterRow(
         && (wordIs(row, 3, "copy") || wordIs(row, 3, "move")) {
         sOpt = integerAt(row, 4);
         if sOpt is Option::Some {
-            steps = copyAllSlots(model, d, (sOpt as Option::Some).value, steps);
+            srcM = (sOpt as Option::Some).value;
+            steps = copyAllSlots(model, d, srcM, steps);
+            if d != srcM {
+                sTyOptM = localTypeOf(fnInfo, srcM);
+                if sTyOptM is Option::Some {
+                    sTyM = (sTyOptM as Option::Some).value;
+                    if isMutRef(&sTyM) {
+                        seM = model.exclValidLocals.lookup(&srcM, 0 - 1);
+                        if seM >= 0 { steps.push(assignStep(seM, model.falseRef)); };
+                    };
+                };
+            };
             return StepsResult { ok: true, steps: steps, state: st };
         };
     };
@@ -1218,21 +1800,25 @@ fn updateLifetimeAfterRow(
         if dv >= 0 { steps.push(assignStep(dv, if isStrConst { model.trueRef } else { model.falseRef })); };
         df = model.inFromLocals.lookup(&d, 0 - 1);
         if df >= 0 { steps.push(assignStep(df, if isStrConst { model.fromYesRef } else { model.fromNoRef })); };
+        drC = model.rootLocals.lookup(&d, 0 - 1);
+        if drC >= 0 { steps.push(assignStep(drC, localRef(if isStrConst { model.staticRootLocal } else { model.unknownRootLocal }))); };
+        deC = model.exclValidLocals.lookup(&d, 0 - 1);
+        if deC >= 0 { steps.push(assignStep(deC, model.falseRef)); };
         return StepsResult { ok: true, steps: steps, state: st };
     };
 
-    // 3d. `assign d readfield copy/move s fieldName`
+    // 3d. `assign d readfield copy/move s <owner> <fieldName>` (or legacy `<fieldName>`)
     if wordIs(row, 2, "readfield") && (wordIs(row, 3, "copy") || wordIs(row, 3, "move")) && size(row) >= 6 {
         sOpt = integerAt(row, 4);
         if sOpt is Option::Some {
             s = (sOpt as Option::Some).value;
-            fName = textAt(row, 5);
+            fName = if size(row) >= 7 { textAt(row, 6) } else { textAt(row, 5) };
             sTyOpt = localTypeOf(fnInfo, s);
             if sTyOpt is Option::Some {
                 sTy = (sTyOpt as Option::Some).value;
                 off = fieldSlotOffset(penv, &sTy, &fName);
                 fTy = fieldTypeOf(penv, &sTy, &fName);
-                fSlots = countTypeRefSlots(penv, &fTy, 0);
+                fSlots = countTypeRefSlots(penv, &fTy, 1);
                 if off >= 0 && fSlots > 0 && off + fSlots <= 4 {
                     for fi in 0..fSlots {
                         ss = lookupSlot(model, s, off + fi);
@@ -1251,6 +1837,10 @@ fn updateLifetimeAfterRow(
                     sf = model.inFromLocals.lookup(&s, 0 - 1);
                     df = model.inFromLocals.lookup(&d, 0 - 1);
                     if sf >= 0 && df >= 0 { steps.push(assignStep(df, localRef(sf))); };
+                    drRf = model.rootLocals.lookup(&d, 0 - 1);
+                    if drRf >= 0 && model.unknownRootLocal >= 0 { steps.push(assignStep(drRf, localRef(model.unknownRootLocal))); };
+                    deRf = model.exclValidLocals.lookup(&d, 0 - 1);
+                    if deRf >= 0 { steps.push(assignStep(deRf, model.falseRef)); };
                     return StepsResult { ok: true, steps: steps, state: st };
                 };
             };
@@ -1260,8 +1850,8 @@ fn updateLifetimeAfterRow(
         return StepsResult { ok: true, steps: steps, state: st };
     };
 
-    // 3e. `assign d makedata <ctor> <arg0> <arg1> ...`
-    // Walk fields in physical declaration order using `fieldsOf(dTy)`, handling copy/move AND const operands.
+    // 3e. `assign d makedata <ctor> <nfields> <fname0> <op0> <fname1> <op1> ...`
+    // Walk fields in physical declaration order using `fieldsOfRef(dTy)`, handling copy/move AND const operands.
     // Fail closed if dTy is an enum/unmodelled container or has > 4 physical ref slots!
     if wordIs(row, 2, "makedata") {
         dTyOpt = localTypeOf(fnInfo, d);
@@ -1275,15 +1865,23 @@ fn updateLifetimeAfterRow(
             steps = resetLocalSlotsClosed(model, d, steps);
             return StepsResult { ok: true, steps: steps, state: st };
         };
-        // Parse operand tokens starting after `makedata <ctor>` (index 4)
-        let argStarts: List<Int> = [];
-        pos = 4;
-        while pos < size(row) [{ affirm pos >= 4; }] shrinks size(row) - pos {
-            argStarts.push(pos);
-            ePos = operandEnd(row, pos);
-            if ePos <= pos { pos = size(row); } else { pos = ePos; };
+        // Parse `makedata <ctor> <nfields> <fname0> <op0> ...`
+        let argByField: HashMap<String, Int> = HashMap::new();
+        nMdOpt = integerAt(row, 4);
+        if nMdOpt is Option::Some {
+            nMd = (nMdOpt as Option::Some).value;
+            pos = 5;
+            mi = 0;
+            while mi < nMd && pos + 1 < size(row) [{ affirm mi >= 0; }] shrinks nMd - mi {
+                fnMd = textAt(row, pos);
+                opStartMd = pos + 1;
+                argByField.insert(fnMd, opStartMd);
+                ePos = operandEnd(row, opStartMd);
+                if ePos <= opStartMd { pos = size(row); } else { pos = ePos; };
+                mi = mi + 1;
+            };
         };
-        if size(&argStarts) != size(*fl.fields) {
+        if argByField.size() != size(*fl.fields) {
             steps = resetLocalSlotsClosed(model, d, steps);
             return StepsResult { ok: true, steps: steps, state: st };
         };
@@ -1294,9 +1892,9 @@ fn updateLifetimeAfterRow(
         inFromAcc = model.fromYesRef;
         statEnd = lookupLtEndLit(model, "'static");
         for fi in 0..size(*fl.fields) {
-            if fi < size(*fl.fields) && fi < size(&argStarts) {
-            fTy = &get(*fl.fields, fi).ty;
-            fSlots = countTypeRefSlots(penv, fTy, 0);
+            if fi < size(*fl.fields) {
+            fEntryMd = &get(*fl.fields, fi);
+            fSlots = countTypeRefSlots(penv, &(*fEntryMd).ty, 1);
             if fSlots < 0 {
                 allOk = false;
             } else if fSlots > 0 {
@@ -1304,8 +1902,10 @@ fn updateLifetimeAfterRow(
                     allOk = false;
                 } else {
                     hasRefArg = true;
-                    aStart = get(&argStarts, fi);
-                    if wordIs(row, aStart, "copy") || wordIs(row, aStart, "move") {
+                    aStart = argByField.lookup(&(*fEntryMd).name, 0 - 1);
+                    if aStart < 0 {
+                        allOk = false;
+                    } else if wordIs(row, aStart, "copy") || wordIs(row, aStart, "move") {
                         alOpt = integerAt(row, aStart + 1);
                         if alOpt is Option::Some {
                             al = (alOpt as Option::Some).value;
@@ -1331,7 +1931,6 @@ fn updateLifetimeAfterRow(
                             allOk = false;
                         };
                     } else if wordIs(row, aStart, "const") {
-                        // Constant string / static view: every slot is 'static, valid=true, inFrom=true
                         for si in 0..fSlots {
                             dsLoc = lookupSlot(model, d, nextSlot + si);
                             if dsLoc >= 0 && statEnd >= 0 { steps.push(assignStep(dsLoc, localRef(statEnd))); };
@@ -1358,6 +1957,10 @@ fn updateLifetimeAfterRow(
         if dv >= 0 { steps.push(assignStep(dv, validAcc)); };
         df = model.inFromLocals.lookup(&d, 0 - 1);
         if df >= 0 { steps.push(assignStep(df, inFromAcc)); };
+        drMd = model.rootLocals.lookup(&d, 0 - 1);
+        if drMd >= 0 && model.unknownRootLocal >= 0 { steps.push(assignStep(drMd, localRef(model.unknownRootLocal))); };
+        deMd = model.exclValidLocals.lookup(&d, 0 - 1);
+        if deMd >= 0 { steps.push(assignStep(deMd, model.falseRef)); };
         return StepsResult { ok: true, steps: steps, state: st };
     };
 
@@ -1373,7 +1976,8 @@ fn updateLifetimeAfterRow(
                     if alTyOpt is Option::Some {
                         alTy = (alTyOpt as Option::Some).value;
                         if isMutRef(&alTy) {
-                            steps = invalidateMutPlaceAndRoots(model, al, steps);
+                            irL = invalidateMutPlaceAndRoots(model, fnInfo, al, 0 - 1, steps, st);
+                            steps = irL.steps; st = irL.state;
                         };
                     };
                 };
@@ -1389,10 +1993,110 @@ fn updateLifetimeAfterRow(
     return StepsResult { ok: true, steps: steps, state: st };
 };
 
+fn updateLifetimeAfterRow(
+    penv: &ProgramEnv,
+    model: &LifetimeModel,
+    fnInfo: &FnInfo,
+    blockId: Int,
+    lineIdx: Int,
+    hasLive: Bool,
+    liveAfter: &HashSet<Int>,
+    row: &List<Token>,
+    stepsIn: List<EncStep>,
+    state0: BuildState
+) -> StepsResult ~ {
+    if !model.enabled { return StepsResult { ok: true, steps: stepsIn, state: state0 }; };
+    r = updateLifetimeAfterRowCore(penv, model, fnInfo, row, stepsIn, state0);
+    if !r.ok { return r; };
+    // Unconditionally re-check active `affirm live(r);` sites BEFORE any dead-reborrow token return!
+    outSteps = checkActiveLiveSites(model, fnInfo, blockId, lineIdx, r.steps);
+    // Restore parent reference's token if a single-def `&mut` reborrow touched by this row just ended.
+    if hasLive && model.reborrows.parents.size() > 0 {
+        if wordIs(row, 0, "assignref") || wordIs(row, 0, "drop") {
+            tOptR = integerAt(row, 1);
+            if tOptR is Option::Some {
+                outSteps = restoreReborrowIfDead(model, (tOptR as Option::Some).value, hasLive, liveAfter, outSteps);
+            };
+        } else if wordIs(row, 0, "assign") {
+            if wordIs(row, 2, "borrowmut") || wordIs(row, 2, "borrow") {
+                dOptR = integerAt(row, 1);
+                if dOptR is Option::Some {
+                    outSteps = restoreReborrowIfDead(model, (dOptR as Option::Some).value, hasLive, liveAfter, outSteps);
+                };
+            } else if (wordIs(row, 2, "deref") || wordIs(row, 2, "use") || wordIs(row, 2, "clone") || wordIs(row, 2, "readfield") || wordIs(row, 2, "asvariant") || wordIs(row, 2, "tupleindex"))
+                && (wordIs(row, 3, "copy") || wordIs(row, 3, "move")) {
+                sOptR = integerAt(row, 4);
+                if sOptR is Option::Some {
+                    outSteps = restoreReborrowIfDead(model, (sOptR as Option::Some).value, hasLive, liveAfter, outSteps);
+                };
+            };
+        };
+    };
+    return StepsResult { ok: true, steps: outSteps, state: r.state };
+};
+
+fn revokeCallArgsExcl(model: &LifetimeModel, args: &List<List<Token>>, skipDest: Int, stepsIn: List<EncStep>) -> List<EncStep> ~ {
+    steps = stepsIn;
+    for argToks in args {
+        if wordIs(argToks, 0, "copy") || wordIs(argToks, 0, "move") {
+            alOpt = integerAt(argToks, 1);
+            if alOpt is Option::Some {
+                al = (alOpt as Option::Some).value;
+                if al != skipDest {
+                    faEx = model.exclValidLocals.lookup(&al, 0 - 1);
+                    if faEx >= 0 { steps.push(assignStep(faEx, model.falseRef)); };
+                    faSe = model.reborrows.savedExcl.lookup(&al, 0 - 1);
+                    if faSe >= 0 { steps.push(assignStep(faSe, model.falseRef)); };
+                };
+            };
+        };
+    };
+    return steps;
+};
+
+fn revokeLocalListExcl(model: &LifetimeModel, locals: &List<Int>, skipDest: Int, stepsIn: List<EncStep>) -> List<EncStep> ~ {
+    steps = stepsIn;
+    for loc in locals {
+        if loc != skipDest {
+            faEx = model.exclValidLocals.lookup(&loc, 0 - 1);
+            if faEx >= 0 { steps.push(assignStep(faEx, model.falseRef)); };
+            faSe = model.reborrows.savedExcl.lookup(&loc, 0 - 1);
+            if faSe >= 0 { steps.push(assignStep(faSe, model.falseRef)); };
+        };
+    };
+    return steps;
+};
+
+fn restoreCallReborrowArgs(
+    model: &LifetimeModel,
+    args: &List<List<Token>>,
+    argCounts: &HashMap<Int, Int>,
+    hasLive: Bool,
+    liveAfter: &HashSet<Int>,
+    stepsIn: List<EncStep>
+) -> List<EncStep> ~ {
+    steps = stepsIn;
+    for argToks in args {
+        if wordIs(argToks, 0, "copy") || wordIs(argToks, 0, "move") {
+            alOpt = integerAt(argToks, 1);
+            if alOpt is Option::Some {
+                al = (alOpt as Option::Some).value;
+                if argCounts.lookup(&al, 0) = 1 {
+                    steps = restoreReborrowIfDead(model, al, hasLive, liveAfter, steps);
+                };
+            };
+        };
+    };
+    return steps;
+};
+
 fn updateLifetimeAfterCall(
     penv: &ProgramEnv,
     model: &LifetimeModel,
     fnInfo: &FnInfo,
+    blockId: Int,
+    hasLiveOut: Bool,
+    liveOut: &HashSet<Int>,
     row: &List<Token>,
     stepsIn: List<EncStep>,
     state0: BuildState
@@ -1402,7 +2106,19 @@ fn updateLifetimeAfterCall(
     steps = stepsIn;
     st = state0;
 
-    // 1. Invalidate borrow dependents of any `&mut` argument AND its underlying root place(s)
+    // 1. Count occurrences of each argument local; skip self-invalidation ONLY when `al` appears in exactly 1 arg position!
+    let argCounts: HashMap<Int, Int> = HashMap::new();
+    for argToksC in &call.args {
+        if wordIs(argToksC, 0, "copy") || wordIs(argToksC, 0, "move") {
+            alOptC = integerAt(argToksC, 1);
+            if alOptC is Option::Some {
+                alC = (alOptC as Option::Some).value;
+                prevC = argCounts.lookup(&alC, 0);
+                argCounts.insert(alC, prevC + 1);
+            };
+        };
+    };
+    // Invalidate borrow dependents of any `&mut` argument AND its underlying root place(s)
     for argToks in &call.args {
         if wordIs(argToks, 0, "copy") || wordIs(argToks, 0, "move") {
             alOpt = integerAt(argToks, 1);
@@ -1412,25 +2128,46 @@ fn updateLifetimeAfterCall(
                 if alTyOpt2 is Option::Some {
                     alTy2 = (alTyOpt2 as Option::Some).value;
                     if isMutRef(&alTy2) {
-                        steps = invalidateMutPlaceAndRoots(model, al, steps);
+                        skipAl = if argCounts.lookup(&al, 0) = 1 { al } else { 0 - 1 };
+                        irC = invalidateMutPlaceAndRoots(model, fnInfo, al, skipAl, steps, st);
+                        steps = irC.steps; st = irC.state;
                     };
                 };
             };
         };
     };
 
-    if call.dest < 0 { return StepsResult { ok: true, steps: steps, state: st }; };
-    steps = invalidateRootDeps(model, call.dest, steps);
+    if call.dest >= 0 {
+        irDest = invalidateRootDeps(model, fnInfo, call.dest, call.dest, steps, st);
+        steps = irDest.steps; st = irDest.state;
+    };
+    // Re-check all active `affirm live(r);` sites AFTER both `&mut` arg invalidation and `call.dest` overwrite!
+    steps = checkActiveLiveSites(model, fnInfo, blockId, 0 - 1, steps);
+    isDirect = wordIs(&call.calleeOp, 0, "const") && wordIs(&call.calleeOp, 1, "fn") && size(&call.calleeOp) >= 3;
+    if call.dest < 0 {
+        if isDirect && size(&call.calleeOp) >= 3 {
+            cNmV = textAt(&call.calleeOp, 2);
+            cIdxV = fnTableIndex(&penv.functions, &cNmV);
+            if cIdxV >= 0 && cIdxV < size(&penv.functions.items) {
+                calleeV = &get(penv.functions.items, cIdxV);
+                if size(&(*calleeV).fromLocals) = 0 {
+                    steps = restoreCallReborrowArgs(model, &call.args, &argCounts, hasLiveOut, liveOut, steps);
+                };
+            };
+        };
+        return StepsResult { ok: true, steps: steps, state: st };
+    };
 
     // 2. Determine `from` arguments for direct calls; fail closed for indirect calls or 0-`from` calls!
-    isDirect = wordIs(&call.calleeOp, 0, "const") && wordIs(&call.calleeOp, 1, "fn") && size(&call.calleeOp) >= 3;
-    if !isDirect {
+    if !isDirect || size(&call.calleeOp) < 3 {
+        steps = revokeCallArgsExcl(model, &call.args, call.dest, steps);
         steps = resetLocalSlotsClosed(model, call.dest, steps);
         return StepsResult { ok: true, steps: steps, state: st };
     };
     cNm = textAt(&call.calleeOp, 2);
     cIdx = fnTableIndex(&penv.functions, &cNm);
     if cIdx < 0 || cIdx >= size(&penv.functions.items) {
+        steps = revokeCallArgsExcl(model, &call.args, call.dest, steps);
         steps = resetLocalSlotsClosed(model, call.dest, steps);
         return StepsResult { ok: true, steps: steps, state: st };
     };
@@ -1468,8 +2205,21 @@ fn updateLifetimeAfterCall(
             if dv >= 0 { steps.push(assignStep(dv, model.trueRef)); };
             df = model.inFromLocals.lookup(&call.dest, 0 - 1);
             if df >= 0 { steps.push(assignStep(df, model.fromYesRef)); };
+            drS = model.rootLocals.lookup(&call.dest, 0 - 1);
+            if drS >= 0 && model.staticRootLocal >= 0 { steps.push(assignStep(drS, localRef(model.staticRootLocal))); };
+            deS = model.exclValidLocals.lookup(&call.dest, 0 - 1);
+            if deS >= 0 { steps.push(assignStep(deS, model.falseRef)); };
         } else {
             steps = resetLocalSlotsClosed(model, call.dest, steps);
+            // Non-escaping direct call (no `from` params and ref-free return type): restore dead `&mut` reborrow args to their parent!
+            destSlots0 = 0 - 1;
+            if destTyOpt is Option::Some {
+                destTy0 = (destTyOpt as Option::Some).value;
+                destSlots0 = countTypeRefSlots(penv, &destTy0, 0);
+            };
+            if size(&(*callee).fromLocals) = 0 && destSlots0 = 0 {
+                steps = restoreCallReborrowArgs(model, &call.args, &argCounts, hasLiveOut, liveOut, steps);
+            };
         };
         return StepsResult { ok: true, steps: steps, state: st };
     };
@@ -1497,6 +2247,7 @@ fn updateLifetimeAfterCall(
         faSlotCounts.push(fc);
     };
     if !allArgsModelled {
+        steps = revokeLocalListExcl(model, &fromArgLocals, call.dest, steps);
         steps = resetLocalSlotsClosed(model, call.dest, steps);
         return StepsResult { ok: true, steps: steps, state: st };
     };
@@ -1505,7 +2256,7 @@ fn updateLifetimeAfterCall(
     dFallbackEndC = model.localEnds.lookup(&call.dest, exitEndC);
 
     // Direct 1-slot propagation ONLY when there is a single 1-slot `from` argument!
-    if size(&fromArgLocals) = 1 && get(&faSlotCounts, 0) = 1 {
+    if size(&fromArgLocals) = 1 && size(&faSlotCounts) >= 1 && get(&faSlotCounts, 0) = 1 {
         fa0 = get(&fromArgLocals, 0);
         s0 = lookupSlot(model, fa0, 0);
         for si in 0..4 {
@@ -1524,6 +2275,31 @@ fn updateLifetimeAfterCall(
         sf0 = model.inFromLocals.lookup(&fa0, 0 - 1);
         df0 = model.inFromLocals.lookup(&call.dest, 0 - 1);
         if sf0 >= 0 && df0 >= 0 { steps.push(assignStep(df0, localRef(sf0))); };
+        sr0 = model.rootLocals.lookup(&fa0, 0 - 1);
+        dr0 = model.rootLocals.lookup(&call.dest, 0 - 1);
+        if sr0 >= 0 && dr0 >= 0 { steps.push(assignStep(dr0, localRef(sr0))); };
+        de0 = model.exclValidLocals.lookup(&call.dest, 0 - 1);
+        destIsMut0 = false;
+        if destTyOpt2 is Option::Some {
+            dt0 = (destTyOpt2 as Option::Some).value;
+            destIsMut0 = isMutRef(&dt0);
+        };
+        if de0 >= 0 {
+            if destIsMut0 {
+                se0 = model.exclValidLocals.lookup(&fa0, 0 - 1);
+                if se0 >= 0 { steps.push(assignStep(de0, localRef(se0))); }
+                else { steps.push(assignStep(de0, model.falseRef)); };
+            } else {
+                steps.push(assignStep(de0, model.falseRef));
+            };
+        };
+        // Transfer/revoke exclusivity token on `fa0` so `fa0` and `call.dest` can never both hold `&mut` exclusivity!
+        if fa0 != call.dest {
+            faEx0 = model.exclValidLocals.lookup(&fa0, 0 - 1);
+            if faEx0 >= 0 { steps.push(assignStep(faEx0, model.falseRef)); };
+            faSe0 = model.reborrows.savedExcl.lookup(&fa0, 0 - 1);
+            if faSe0 >= 0 { steps.push(assignStep(faSe0, model.falseRef)); };
+        };
         return StepsResult { ok: true, steps: steps, state: st };
     };
 
@@ -1540,12 +2316,14 @@ fn updateLifetimeAfterCall(
                 symId = internSymbol(ValidatorSymbol::GhostOp { name: callResName.asStr() }, &mut st);
                 steps.push(applySymStep(fl.id, symId, []));
                 for fai in 0..size(&fromArgLocals) {
-                    fa = get(&fromArgLocals, fai);
-                    fc = get(&faSlotCounts, fai);
-                    for sk in 0..4 {
-                        if sk < fc {
-                            asLoc = lookupSlot(model, fa, sk);
-                            if asLoc >= 0 { steps.push(assumeStep(3, localRef(fl.id), localRef(asLoc))); };
+                    if fai < size(&faSlotCounts) {
+                        fa = get(&fromArgLocals, fai);
+                        fc = get(&faSlotCounts, fai);
+                        for sk in 0..4 {
+                            if sk < fc {
+                                asLoc = lookupSlot(model, fa, sk);
+                                if asLoc >= 0 { steps.push(assumeStep(3, localRef(fl.id), localRef(asLoc))); };
+                            };
                         };
                     };
                 };
@@ -1575,5 +2353,38 @@ fn updateLifetimeAfterCall(
     if dv >= 0 { steps.push(assignStep(dv, validAcc)); };
     df = model.inFromLocals.lookup(&call.dest, 0 - 1);
     if df >= 0 { steps.push(assignStep(df, inFromAcc)); };
+    drCall = model.rootLocals.lookup(&call.dest, 0 - 1);
+    deCall = model.exclValidLocals.lookup(&call.dest, 0 - 1);
+    if size(&fromArgLocals) = 1 {
+        onlyFa = get(&fromArgLocals, 0);
+        srCall = model.rootLocals.lookup(&onlyFa, 0 - 1);
+        if drCall >= 0 && srCall >= 0 { steps.push(assignStep(drCall, localRef(srCall))); };
+        destIsMutCall = false;
+        if destTyOpt2 is Option::Some {
+            dtC2 = (destTyOpt2 as Option::Some).value;
+            destIsMutCall = isMutRef(&dtC2);
+        };
+        if deCall >= 0 {
+            if destIsMutCall {
+                seCall = model.exclValidLocals.lookup(&onlyFa, 0 - 1);
+                if seCall >= 0 { steps.push(assignStep(deCall, localRef(seCall))); }
+                else { steps.push(assignStep(deCall, model.falseRef)); };
+            } else {
+                steps.push(assignStep(deCall, model.falseRef));
+            };
+        };
+    } else {
+        if drCall >= 0 && model.unknownRootLocal >= 0 { steps.push(assignStep(drCall, localRef(model.unknownRootLocal))); };
+        if deCall >= 0 { steps.push(assignStep(deCall, model.falseRef)); };
+    };
+    // Revoke exclusivity token on every `from` arg distinct from `call.dest`
+    for faRev in &fromArgLocals {
+        if faRev != call.dest {
+            faRevE = model.exclValidLocals.lookup(&faRev, 0 - 1);
+            if faRevE >= 0 { steps.push(assignStep(faRevE, model.falseRef)); };
+            faRevSe = model.reborrows.savedExcl.lookup(&faRev, 0 - 1);
+            if faRevSe >= 0 { steps.push(assignStep(faRevSe, model.falseRef)); };
+        };
+    };
     return StepsResult { ok: true, steps: steps, state: st };
 };
