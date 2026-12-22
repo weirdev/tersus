@@ -2,13 +2,13 @@ import data::ast::ast { AstExpression, AstNode, AstStatement };
 import data::codec::codec { catStrS, catSStr, catStrings, pushIntDigits };
 import data::meta::meta { stripLocalPrefix };
 import data::patternkeys::patternkeys { structuralCoverageIdentity };
-import elaborate::calls { coerce, head, popScope, pushScope, scopeLookup, teHead };
+import elaborate::calls { coerce, head, lookupVar, popScope, pushScope, scopeLookup, teHead };
 import elaborate::check { FlatSubject, FlatSubjectResult, bindCheckedLet, checkStatementLet, checkStatements, flatPatternExpr, freshMatchName, prepareFlatSubject };
 import elaborate::checkghost { isGhostFnInSt, isGhostTy };
 import elaborate::core { baseNameOf, ctorInfo, enforceFieldPrivacy, ensureInstance, fieldOf, isFieldPrivate, splitVariantName, tupleType, typeCtors };
-import elaborate::expr { branchType, derefProviderCall, derefTarget, inferExpected, inferExpr, routeReceiver, unwrapVariantOwnerTy, variantView };
+import elaborate::expr { branchType, derefProviderCall, derefTarget, implementsMarker, inferExpected, inferExpr, routeReceiver, unwrapVariantOwnerTy, variantView };
 import elaborate::out { emitBuiltinCall, emitExpressions, emitIn, emitName, emitStatements, emitVar };
-import elaborate::records { FlatArmView, exprOf, flatBindings, listItems, nameText, nodeIn, patFields, patItems, patternLineCol };
+import elaborate::records { FlatArmView, exprOf, flatBindings, isVar, listItems, mentionsVariable, nameText, nodeIn, patFields, patItems, patternLineCol, varName };
 import elaborate::refs { captureExpression, joinBranchReferences, refsOf, resetBranchReferences, withRefs };
 import elaborate::state { CtorInfo, Refs, St, TE, TyKind, argAt, expect, fail, firstText, indexIn, instanceName, intText, kindOf, namedTy, newCoverageTrialMemo, normalizeTy, render, resolve, simpleTy, tyAt, typeError, zonk };
 
@@ -2092,6 +2092,344 @@ fn inferRichMatchExpr(st: St, initializer: Int, arms: &List<FlatArmView>, requir
     for t in &setupTypes { totalTypes.push(t); };
     for t in &planTypes { totalTypes.push(t); };
     for t in &armTypes { totalTypes.push(t); };
+    st.te = TE { node: st.nid, types: totalTypes };
+    return st;
+};
+
+// ---- Irrefutable `let PAT = EXPR;` and refutable `let PAT = EXPR else { ... };` ----
+
+fn stmtStructurallyExits(nodes: &List<AstNode>, s: Int) -> Bool ~ {
+    nd = nodeIn(nodes, s);
+    if !(nd is AstNode::Statement) { return false; };
+    stmt = (nd as AstNode::Statement).value;
+    if stmt is AstStatement::Return { return true; };
+    if stmt is AstStatement::Block { return stmtsStructurallyExit(nodes, (stmt as AstStatement::Block).xs); };
+    if stmt is AstStatement::With { return stmtsStructurallyExit(nodes, (stmt as AstStatement::With).xs); };
+    if stmt is AstStatement::If {
+        x = stmt as AstStatement::If;
+        return stmtsStructurallyExit(nodes, x.a) && stmtsStructurallyExit(nodes, x.b);
+    };
+    if stmt is AstStatement::MatchPlan {
+        mp = stmt as AstStatement::MatchPlan;
+        armIds = listItems(nodes, mp.arms);
+        if size(&armIds) = 0 { return false; };
+        for ai in 0..size(&armIds) {
+            if !stmtStructurallyExits(nodes, get(&armIds, ai)) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+
+fn stmtsStructurallyExit(nodes: &List<AstNode>, stmtsId: Int) -> Bool ~ {
+    items = listItems(nodes, stmtsId);
+    for i in 0..size(&items) {
+        if stmtStructurallyExits(nodes, get(&items, i)) { return true; };
+    };
+    return false;
+};
+
+// Anchor existing named variables directly (< initMark) so mismatch ScopeEnd never drops an outer local
+// and outer locals preserve exact LIFO drop order; reborrow `&mut T` variables and bind temporaries as `$match`.
+fn prepareLetSubject(st: St, initializer: Int) -> FlatSubjectResult ~ {
+    if isVar(&st, initializer) {
+        orig = varName(&st, initializer);
+        rawTy = scopeLookup(&st, &orig);
+        if rawTy >= 0 && kindOf(&st, resolve(&st, rawTy)) != TyKind::MutRef {
+            st = lookupVar(st, &orig);
+            if st.status != 0 {
+                return FlatSubjectResult { state: st, subject: FlatSubject { name: orig, ty: -1, lets: [], types: [] } };
+            };
+            t = st.ty;
+            if st.hasProjections {
+                st = normalizeTy(st, t);
+                if st.status != 0 {
+                    return FlatSubjectResult { state: st, subject: FlatSubject { name: orig, ty: -1, lets: [], types: [] } };
+                };
+                t = st.ty;
+            };
+            return FlatSubjectResult { state: st, subject: FlatSubject { name: orig, ty: t, lets: [], types: [] } };
+        };
+    };
+    return prepareFlatSubject(st, initializer);
+};
+
+struct LetSubjectPrep {
+    pub st: St,
+    pub setupLets: List<Int>,
+    pub setupTypes: List<Int>,
+    pub rootSlots: List<SlotState>,
+    pub subjTy: Int,
+    pub decomposed: Bool,
+};
+
+fn exprMayMutate(nodes: &List<AstNode>, e: Int) -> Bool ~ {
+    nd = nodeIn(nodes, e);
+    if !(nd is AstNode::Expression) { return true; };
+    ex = (nd as AstNode::Expression).value;
+    if ex is AstExpression::Val || ex is AstExpression::StringLit || ex is AstExpression::Var { return false; };
+    if ex is AstExpression::TupleIndex { return exprMayMutate(nodes, (ex as AstExpression::TupleIndex).target); };
+    if ex is AstExpression::Ascribed { return exprMayMutate(nodes, (ex as AstExpression::Ascribed).e); };
+    if ex is AstExpression::Rebind { return exprMayMutate(nodes, (ex as AstExpression::Rebind).e); };
+    if ex is AstExpression::TupleLit {
+        items = listItems(nodes, (ex as AstExpression::TupleLit).xs);
+        for i in 0..size(&items) {
+            if exprMayMutate(nodes, get(&items, i)) { return true; };
+        };
+        return false;
+    };
+    return true;
+};
+
+struct LetSnapRes {
+    pub st: St,
+    pub snap: Bool,
+};
+
+fn letTupleElemNeedsSnapshot(st: St, elemExprs: &List<Int>, ei: Int) -> LetSnapRes ~ {
+    if ei < 0 || ei + 1 >= size(elemExprs) { return LetSnapRes { st: st, snap: false }; };
+    elem = get(elemExprs, ei);
+    if !isVar(&st, elem) { return LetSnapRes { st: st, snap: false }; };
+    orig = varName(&st, elem);
+    rawTy = scopeLookup(&st, &orig);
+    if rawTy < 0 { return LetSnapRes { st: st, snap: false }; };
+    resolvedTy = resolve(&st, rawTy);
+    if kindOf(&st, resolvedTy) = TyKind::MutRef { return LetSnapRes { st: st, snap: false }; };
+    laterMut = false;
+    laterMentions = false;
+    for j in 0..size(elemExprs) {
+        if j > ei {
+            je = get(elemExprs, j);
+            if !laterMut && exprMayMutate(&st.nodes, je) { laterMut = true; };
+            if !laterMentions && mentionsVariable(&st.nodes, je, &orig) { laterMentions = true; };
+        };
+    };
+    if !laterMut { return LetSnapRes { st: st, snap: false }; };
+    if laterMentions { return LetSnapRes { st: st, snap: true }; };
+    // Snapshot Copy locals before any potentially effectful later element; keep direct anchor for non-Copy Drop locals not mentioned later.
+    st = implementsMarker(st, String::fromStr("Copy"), resolvedTy);
+    ok = st.ok;
+    return LetSnapRes { st: st, snap: ok };
+};
+
+fn prepareLetRootSlots(st: St, patNode: Int, initializer: Int) -> LetSubjectPrep ~ {
+    ex0 = exprOf(&st, initializer);
+    pnd = nodeIn(&st.nodes, patNode);
+    let setupLets: List<Int> = [];
+    let setupTypes: List<Int> = [];
+    let rootSlots: List<SlotState> = [];
+    if ex0 is AstExpression::TupleLit && pnd is AstNode::PatTuple {
+        elemExprs = listItems(&st.nodes, (ex0 as AstExpression::TupleLit).xs);
+        pitems = patItems(&st.nodes, (pnd as AstNode::PatTuple).items);
+        if size(&elemExprs) > 0 && size(&elemExprs) = size(&pitems) {
+            let elemTys: List<Int> = List::withCapacity(size(&elemExprs));
+            for ei in 0..size(&elemExprs) {
+                LetSnapRes { st: st0, snap: snap } = letTupleElemNeedsSnapshot(st, &elemExprs, ei);
+                st = st0;
+                if st.status != 0 {
+                    return LetSubjectPrep { st: st, setupLets: setupLets, setupTypes: setupTypes, rootSlots: rootSlots, subjTy: -1, decomposed: false };
+                };
+                FlatSubjectResult { state: ns, subject: esub } = if snap {
+                    prepareFlatSubject(st, get(&elemExprs, ei))
+                } else {
+                    prepareLetSubject(st, get(&elemExprs, ei))
+                };
+                st = ns;
+                if st.status != 0 {
+                    return LetSubjectPrep { st: st, setupLets: setupLets, setupTypes: setupTypes, rootSlots: rootSlots, subjTy: -1, decomposed: false };
+                };
+                for l in &esub.lets { setupLets.push(l); };
+                for t in &esub.types { setupTypes.push(t); };
+                elemTys.push(esub.ty);
+                rootSlots.push(initRootSlot(intText(ei), esub.name, esub.ty, &st));
+            };
+            st = tupleType(st, &elemTys);
+            return LetSubjectPrep { st: st, setupLets: setupLets, setupTypes: setupTypes, rootSlots: rootSlots, subjTy: st.ty, decomposed: true };
+        };
+    };
+    FlatSubjectResult { state: ns, subject: subj } = prepareLetSubject(st, initializer);
+    st = ns;
+    if st.status != 0 {
+        return LetSubjectPrep { st: st, setupLets: setupLets, setupTypes: setupTypes, rootSlots: rootSlots, subjTy: -1, decomposed: false };
+    };
+    rootSlots.push(initRootSlot(String::fromStr("0"), subj.name, subj.ty, &st));
+    return LetSubjectPrep { st: st, setupLets: subj.lets, setupTypes: subj.types, rootSlots: rootSlots, subjTy: subj.ty, decomposed: false };
+};
+
+fn runIrrefutableCheck(st: St, pool: &List<TPat>, pid: Int, pos: (Int, Int)) -> St ~ {
+    steps = 0;
+    seenRows = [[pid]];
+    w = findWitness(&st, pool, &seenRows, 1, &mut steps);
+    if !w.ok {
+        st.curLine = pos.0; st.curCol = pos.1;
+        return typeError(st, String::fromStr("pattern coverage analysis exceeded complexity budget"));
+    };
+    if w.found && size(&w.cols) > 0 {
+        st.curLine = pos.0; st.curCol = pos.1;
+        msg = catStrings(catStrS("let pattern is refutable; missing pattern: ", clone(get(&w.cols, 0))), String::fromStr(" (use let ... else or match)"));
+        return typeError(st, msg);
+    };
+    return st;
+};
+
+fn checkIrrefutableLetCoverage(st: St, pool: &List<TPat>, pid: Int, patNode: Int, subjTy: Int) -> St ~ {
+    pos = patternLineCol(&st.nodes, patNode);
+    if st.trialRound {
+        subjKey = render(&st, resolve(&st, subjTy));
+        let pk = String::fromStr("let:");
+        dPk = patKey(pool, pid, &mut pk);
+        armKeys = [pk];
+        key = structuralCoverageIdentity(&st.unitKey, &st.current, pos.0, pos.1, &subjKey, &armKeys);
+        if size(&st.coverageTrial) = 0 { st.coverageTrial.push(newCoverageTrialMemo()); };
+        if size(&st.coverageTrial) <= 0 { return fail(st, String::fromStr("missing pattern coverage memo")); };
+        memo = &mut get(st.coverageTrial, 0);
+        if (*memo).successful.contains(&key) {
+            (*memo).hits = (*memo).hits + 1;
+            return st;
+        };
+        st = runIrrefutableCheck(st, pool, pid, pos);
+        if st.status != 0 { return st; };
+        if size(&st.coverageTrial) > 0 {
+            memo2 = &mut get(st.coverageTrial, 0);
+            d = (*memo2).successful.insert(key);
+            (*memo2).checks = (*memo2).checks + 1;
+        };
+        return st;
+    };
+    return runIrrefutableCheck(st, pool, pid, pos);
+};
+
+// Irrefutable `let PAT = EXPR;`: splices subject setup + checked projections directly into enclosing scope.
+fn checkLetPatternStatement(st: St, patNode: Int, initializer: Int) -> St ~ {
+    LetSubjectPrep { st: st0, setupLets: setupLets, setupTypes: setupTypes, rootSlots: rootSlots, subjTy: subjTy, decomposed: decomposed } = prepareLetRootSlots(st, patNode, initializer);
+    st = st0;
+    if st.status != 0 { return st; };
+
+    inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
+    subjGhost = isGhostTy(&st, resolve(&st, subjTy));
+    let pool: List<TPat> = [];
+    seenBinders = HashSet::new();
+    PatElabRes { st: st1, pool: pool1, id: pid } = elaboratePat(st, pool, patNode, subjTy, subjGhost, inGhostFn, &mut seenBinders);
+    st = st1; pool = pool1;
+    if st.status != 0 { return st; };
+
+    st = checkIrrefutableLetCoverage(st, &pool, pid, patNode, subjTy);
+    if st.status != 0 { return st; };
+
+    rowPats = if decomposed && pid >= 0 && pid < size(&pool) && get(&pool, pid) is TPat::Tuple {
+        clone((get(&pool, pid) as TPat::Tuple).elems)
+    } else { [pid] };
+    initRows = [DagRow { armIdx: 0, pats: rowPats, binders: [] }];
+    db = DagBuild {
+        steps: [], memo: HashMap::new(), pathLocals: HashMap::new(),
+        armBinders: [[]], armRecorded: [false], target: -1
+    };
+    st = compileDagMatrix(st, &mut db, &pool, &initRows, &rootSlots);
+    if st.status != 0 { return st; };
+    orderedSteps = normalizeDagOrder(db.steps, db.target);
+
+    let outStmts: List<Int> = setupLets;
+    let outTypes: List<Int> = setupTypes;
+    for i in 0..size(&orderedSteps) {
+        step = &get(orderedSteps, i);
+        if !(*step).isBind {
+            return fail(st, String::fromStr("irrefutable let pattern emitted unexpected decision switch"));
+        };
+        outStmts.push((*step).bindStmt);
+        for t in &(*step).bindTypes { outTypes.push(t); };
+    };
+    let emptyBinds: List<ArmBinder> = [];
+    ArmBindOut { st: st2, lets: bLets, types: bTypes } = if size(&db.armBinders) > 0 {
+        emitArmBindings(st, &get(db.armBinders, 0))
+    } else {
+        emitArmBindings(st, &emptyBinds)
+    };
+    st = st2;
+    if st.status != 0 { return st; };
+    for l in &bLets { outStmts.push(l); };
+    for t in &bTypes { outTypes.push(t); };
+    lastNode = if size(&outStmts) > 0 { get(&outStmts, size(&outStmts) - 1) } else { -1 };
+    st.outs = outStmts;
+    st.te = TE { node: lastNode, types: outTypes };
+    return st;
+};
+
+// Refutable `let PAT = EXPR else { ... };`:
+// checks initializer & failure block in pre-binding environment, discards failure ref mutations,
+// enforces structural non-fallthrough, and binds pattern names directly in the surrounding scope.
+fn checkLetElseStatement(st: St, patNode: Int, initializer: Int, otherwiseNode: Int) -> St ~ {
+    if st.inLocalOpen {
+        return typeError(st, String::fromStr("return is not allowed inside a local(...) invariant block"));
+    };
+    LetSubjectPrep { st: st0, setupLets: setupLets, setupTypes: setupTypes, rootSlots: rootSlots, subjTy: subjTy, decomposed: decomposed } = prepareLetRootSlots(st, patNode, initializer);
+    st = st0;
+    if st.status != 0 { return st; };
+
+    // Carry initializer effects onto both edges; check failure block in isolation and discard its ref mutations.
+    afterInitRefs = refsOf(&st);
+    st = pushScope(st);
+    elseItems = listItems(&st.nodes, otherwiseNode);
+    st = checkStatements(st, false, &elseItems);
+    st = popScope(st);
+    if st.status != 0 { return st; };
+    elseTE = clone(st.te);
+    if !stmtsStructurallyExit(&st.nodes, elseTE.node) {
+        pos = patternLineCol(&st.nodes, patNode);
+        if pos.0 > 0 { st.curLine = pos.0; st.curCol = pos.1; };
+        return typeError(st, String::fromStr("let ... else failure block must diverge (every path must return)"));
+    };
+    st = resetBranchReferences(st, &afterInitRefs);
+
+    inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
+    subjGhost = isGhostTy(&st, resolve(&st, subjTy));
+    let pool: List<TPat> = [];
+    seenBinders = HashSet::new();
+    PatElabRes { st: st1, pool: pool1, id: pid } = elaboratePat(st, pool, patNode, subjTy, subjGhost, inGhostFn, &mut seenBinders);
+    st = st1; pool = pool1;
+    if st.status != 0 { return st; };
+
+    rowPats0 = if decomposed && pid >= 0 && pid < size(&pool) && get(&pool, pid) is TPat::Tuple {
+        clone((get(&pool, pid) as TPat::Tuple).elems)
+    } else { [pid] };
+    let wildPats: List<Int> = List::withCapacity(size(&rootSlots));
+    for k in 0..size(&rootSlots) { wildPats.push(-1); };
+    initRows = [
+        DagRow { armIdx: 0, pats: rowPats0, binders: [] },
+        DagRow { armIdx: 1, pats: wildPats, binders: [] }
+    ];
+    db = DagBuild {
+        steps: [], memo: HashMap::new(), pathLocals: HashMap::new(),
+        armBinders: [[], []], armRecorded: [false, false], target: -1
+    };
+    st = compileDagMatrix(st, &mut db, &pool, &initRows, &rootSlots);
+    if st.status != 0 { return st; };
+    orderedSteps = normalizeDagOrder(db.steps, db.target);
+    PlanEmitRes { st: stP, node: planNode, types: planTypes } = emitDecisionPlan(st, &orderedSteps);
+    st = stP;
+    if st.status != 0 { return st; };
+
+    // Bind success pattern names directly in the ORIGINAL surrounding scope (no nested Block!).
+    let emptyBinds: List<ArmBinder> = [];
+    ArmBindOut { st: st2, lets: binderLets, types: binderTypes } = if size(&db.armBinders) > 0 {
+        emitArmBindings(st, &get(db.armBinders, 0))
+    } else {
+        emitArmBindings(st, &emptyBinds)
+    };
+    st = st2;
+    if st.status != 0 { return st; };
+
+    st = emitStatements(st, &setupLets);
+    setupNode = st.nid;
+    st = emitStatements(st, &binderLets);
+    bindersNode = st.nid;
+    dLEP = emitIn(&mut st, AstNode::Statement { value: AstStatement::LetElsePlan { setup: setupNode, plan: planNode, binders: bindersNode, otherwise: elseTE.node } });
+    // Claim order matches lowerLetElsePlan: setup, plan, otherwise, binders.
+    let totalTypes: List<Int> = List::withCapacity(size(&setupTypes) + size(&planTypes) + size(&elseTE.types) + size(&binderTypes));
+    for t in &setupTypes { totalTypes.push(t); };
+    for t in &planTypes { totalTypes.push(t); };
+    for t in &elseTE.types { totalTypes.push(t); };
+    for t in &binderTypes { totalTypes.push(t); };
+    st.outs = [st.nid];
     st.te = TE { node: st.nid, types: totalTypes };
     return st;
 };

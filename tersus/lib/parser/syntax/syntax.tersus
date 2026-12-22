@@ -1723,48 +1723,109 @@ fn ifExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
 fn letStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     Res { st: keywordState, out: keywordOk } = eatKind(sourceText, st, lex::TokenKind::KwLet);
     s0 = keywordState;
-    if atKind(sourceText, s0, lex::TokenKind::KwGhost) {
-        gSave = checkpoint(s0);
+    hasGhost = false;
+    if atKind(sourceText, &s0, lex::TokenKind::KwGhost) {
+        gSave = checkpoint(&s0);
         gk = eatKind(sourceText, s0, lex::TokenKind::KwGhost); Res { st: gState, out: gOk } = gk;
         afterG = gState;
-        if !atKind(sourceText, afterG, lex::TokenKind::Colon) && !atKind(sourceText, afterG, lex::TokenKind::Eq) { s0 = afterG; } else { s0 = restore(afterG, gSave); };
+        if !atKind(sourceText, &afterG, lex::TokenKind::Colon) && !atKind(sourceText, &afterG, lex::TokenKind::Eq) {
+            s0 = afterG;
+            hasGhost = true;
+        } else {
+            s0 = restore(afterG, gSave);
+        };
     };
+    // Preserve exact simple `let [ghost] x [: T] = e;` when no `else` follows (even if `x` also names a struct;
+    // write `let Name { }` or `let Name { .. }` for a struct pattern in `let`).
+    patSave = checkpoint(&s0);
+    namePos = s0.pos;
     Res { st: nameState, out: nameOk } = parseVariable(sourceText, s0);
-    if nameOk is Option::None { return Res<Int> { st: nameState, out: Option::None }; };
-    name = (nameOk as Option::Some).value;
-    s = nameState;
-    annotated = false;
-    ty = Type::TInt;
-    if atKind(sourceText, s, lex::TokenKind::Colon) {
-        s.pos = s.pos + 1;
-        Res { st: typeState, out: typeOk } = typeAnnotation(sourceText, s);
-        if typeOk is Option::None { return Res<Int> { st: typeState, out: Option::None }; };
-        parsedType = (typeOk as Option::Some).value;
-        s = typeState;
-        ty = parsedType;
-        annotated = true;
+    if nameOk is Option::Some {
+        name = (nameOk as Option::Some).value;
+        s = nameState;
+        isColon = atKind(sourceText, &s, lex::TokenKind::Colon);
+        isEq = atKind(sourceText, &s, lex::TokenKind::Eq) && !atKindAt(sourceText, &s, 1, lex::TokenKind::Eq);
+        if isColon || isEq {
+            annotated = false;
+            ty = Type::TInt;
+            if isColon {
+                s.pos = s.pos + 1;
+                Res { st: typeState, out: typeOk } = typeAnnotation(sourceText, s);
+                if typeOk is Option::None { return Res<Int> { st: typeState, out: Option::None }; };
+                ty = (typeOk as Option::Some).value;
+                s = typeState;
+                annotated = true;
+            };
+            if !atKind(sourceText, &s, lex::TokenKind::Eq) || atKindAt(sourceText, &s, 1, lex::TokenKind::Eq) {
+                return fail(s, String::fromStr("expected = in local declaration"));
+            };
+            s.pos = s.pos + 1;
+            Res { st: valueState, out: valueOk } = expression(sourceText, s);
+            if valueOk is Option::None { return Res<Int> { st: valueState, out: Option::None }; };
+            value = (valueOk as Option::Some).value;
+            s = valueState;
+            if atKind(sourceText, &s, lex::TokenKind::KwElse) {
+                if annotated { return fail(s, String::fromStr("type annotations are not allowed on let ... else")); };
+                if hasGhost { return fail(s, String::fromStr("ghost cannot be used with let ... else")); };
+                s.pos = s.pos + 1;
+                if !atKind(sourceText, &s, lex::TokenKind::LBrace) {
+                    return fail(s, String::fromStr("expected { after else in let ... else"));
+                };
+                Res { st: os, out: oStmts } = curlyBlock(sourceText, s);
+                if oStmts is Option::None { return Res<Int> { st: os, out: Option::None }; };
+                Res { st: ols, out: otherId } = statementsList(os, (oStmts as Option::Some).value);
+                if otherId is Option::None { return Res<Int> { st: ols, out: Option::None }; };
+                Res { st: ns, out: nid } = putName(ols, name);
+                if nid is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+                lc = inputLineCol(sourceText, namePos);
+                Res { st: ps, out: patId } = emit(ns, AstNode::PatBind { name: (nid as Option::Some).value, line: intAtOr(&lc, 0, 1), col: intAtOr(&lc, 1, 1) });
+                if patId is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+                return stmtNode(ps, AstStatement::LetElse { pattern: (patId as Option::Some).value, subject: value, otherwise: (otherId as Option::Some).value });
+            };
+            result = value;
+            if annotated {
+                Res { st: typeState, out: typeOk } = putTypeNode(s, ty);
+                if typeOk is Option::None { return Res<Int> { st: typeState, out: Option::None }; };
+                typeId = (typeOk as Option::Some).value;
+                Res { st: ascribedState, out: ascribedOk } = exprNode(typeState, AstExpression::Ascribed { e: value, ty: typeId });
+                if ascribedOk is Option::None { return Res<Int> { st: ascribedState, out: Option::None }; };
+                s = ascribedState;
+                result = (ascribedOk as Option::Some).value;
+            };
+            Res { st: next, out: valid } = putName(s, name);
+            if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
+            nameId = (valid as Option::Some).value;
+            return stmtNode(next, AstStatement::Let { n: nameId, e: result });
+        };
+        s0 = restore(s, patSave);
+    } else {
+        s0 = restore(nameState, patSave);
     };
-    if !atKind(sourceText, s, lex::TokenKind::Eq) { return fail(s, String::fromStr("expected = in local declaration")); };
+    Res { st: ps, out: pOk } = parsePattern(sourceText, s0);
+    if pOk is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+    patId = (pOk as Option::Some).value;
+    s = ps;
+    if !atKind(sourceText, &s, lex::TokenKind::Eq) || atKindAt(sourceText, &s, 1, lex::TokenKind::Eq) {
+        return fail(s, String::fromStr("expected = in local declaration"));
+    };
     s.pos = s.pos + 1;
-    Res { st: valueState, out: valueOk } = expression(sourceText, s);
-    if valueOk is Option::None { return Res<Int> { st: valueState, out: Option::None }; };
-    value = (valueOk as Option::Some).value;
-    s = valueState;
-    result = value;
-    if annotated {
-        Res { st: typeState, out: typeOk } = putTypeNode(s, ty);
-        if typeOk is Option::None { return Res<Int> { st: typeState, out: Option::None }; };
-        typeId = (typeOk as Option::Some).value;
-        Res { st: ascribedState, out: ascribedOk } = exprNode(typeState, AstExpression::Ascribed { e: value, ty: typeId });
-        if ascribedOk is Option::None { return Res<Int> { st: ascribedState, out: Option::None }; };
-        ascribed = (ascribedOk as Option::Some).value;
-        s = ascribedState;
-        result = ascribed;
+    Res { st: vs, out: vOk } = expression(sourceText, s);
+    if vOk is Option::None { return Res<Int> { st: vs, out: Option::None }; };
+    subject = (vOk as Option::Some).value;
+    s = vs;
+    if atKind(sourceText, &s, lex::TokenKind::KwElse) {
+        if hasGhost { return fail(s, String::fromStr("ghost cannot be used with let ... else")); };
+        s.pos = s.pos + 1;
+        if !atKind(sourceText, &s, lex::TokenKind::LBrace) {
+            return fail(s, String::fromStr("expected { after else in let ... else"));
+        };
+        Res { st: os, out: oStmts } = curlyBlock(sourceText, s);
+        if oStmts is Option::None { return Res<Int> { st: os, out: Option::None }; };
+        Res { st: ols, out: otherId } = statementsList(os, (oStmts as Option::Some).value);
+        if otherId is Option::None { return Res<Int> { st: ols, out: Option::None }; };
+        return stmtNode(ols, AstStatement::LetElse { pattern: patId, subject: subject, otherwise: (otherId as Option::Some).value });
     };
-    Res { st: next, out: valid } = putName(s, name);
-    if valid is Option::None { return Res<Int> { st: next, out: Option::None }; };
-    nameId = (valid as Option::Some).value;
-    return stmtNode(next, AstStatement::Let { n: nameId, e: result });
+    return stmtNode(s, AstStatement::LetPattern { pattern: patId, subject: subject });
 };
 fn matchExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     return parseFlatMatch(sourceText, st, true);
@@ -6467,6 +6528,9 @@ fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
             AstStatement::Match { subject: subject, arms: arms } => { isStruct = false; },
             AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { isStruct = false; },
             AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => { isStruct = false; },
+            AstStatement::LetPattern { pattern: pattern, subject: subject } => { isStruct = false; },
+            AstStatement::LetElse { pattern: pattern, subject: subject, otherwise: otherwise } => { isStruct = false; },
+            AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { isStruct = false; },
             AstStatement::Mark { line: a, col: b } => { isStruct = false; },
             AstStatement::CopyDef { n: a } => { isStruct = false; },
             AstStatement::LinearDef { n: a } => { isStruct = false; },
@@ -7497,6 +7561,14 @@ fn assignsScope(st: &St, var: &String, stmts: &List<Int>, result: Int) -> Bool ~
             } else if v is AstStatement::Match {
                 m = v as AstStatement::Match;
                 if flatArmsAssign(st, m.subject, m.arms, var) { return true; };
+            } else if v is AstStatement::LetPattern {
+                lp = v as AstStatement::LetPattern;
+                if assignsNode(st, var, lp.subject) { return true; };
+                if flatBindsName(st, lp.pattern, var) { return false; };
+            } else if v is AstStatement::LetElse {
+                le = v as AstStatement::LetElse;
+                if assignsNode(st, var, le.subject) || assignsNode(st, var, le.otherwise) { return true; };
+                if flatBindsName(st, le.pattern, var) { return false; };
             } else if v is AstStatement::Let {
                 binding = v as AstStatement::Let;
                 if assignsNode(st, var, binding.e) { return true; };
@@ -10969,6 +11041,9 @@ fn statementAssignParts(st: &St, id: Int) -> List<Int> ~ {
             AstStatement::Match { subject: subject, arms: arms } => { out = []; },
             AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { out = []; },
             AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => { out = []; },
+            AstStatement::LetPattern { pattern: pattern, subject: subject } => { out = []; },
+            AstStatement::LetElse { pattern: pattern, subject: subject, otherwise: otherwise } => { out = []; },
+            AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { out = []; },
             AstStatement::Mark { line: a, col: b } => { out = []; },
             AstStatement::CopyDef { n: a } => { out = []; },
             AstStatement::LinearDef { n: a } => { out = []; },
