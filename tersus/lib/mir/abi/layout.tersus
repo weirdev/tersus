@@ -1,0 +1,306 @@
+import std::core::types { Option, Result };
+import data::codec::codec { GenericArg, Region, Size, Type, floatKindOf, floatKindLlvmType, intKindOf, intKindLlvmType, typeNamedKey, wordKindBits };
+import mir::reader::reader { Field, TypeDecl, typeDeclDefId };
+import mir::support::support { Layout, declName, declaredName, joinWith, lookupDecl, noStrings, renderType, roundUp, showInt, simpleLayout, sizedArray, wordLayout };
+
+struct AbiLayout { pub layout: Layout, pub pointers: Bool };
+impl Clone for AbiLayout { };
+enum LayoutVisit { Active, Done { shape: AbiLayout } };
+impl Clone for LayoutVisit { };
+struct LayoutGraph {
+    pub checked: Bool,
+    pub index: HashMap<String, Int>,
+    pub visited: HashMap<Int, LayoutVisit>,
+    pub pending: List<Type>,
+    pub error: String,
+};
+
+fn layoutGraph(types: &List<TypeDecl>, checked: Bool) -> LayoutGraph ~ {
+    let index: HashMap<String, Int> = HashMap::new();
+    if checked {
+        for i in 0..size(types) { index.insertIfAbsent(declName(get(types, i)), i); };
+    };
+    return LayoutGraph { checked: checked, index: index, visited: HashMap::new(), pending: [], error: String::new() };
+};
+
+fn layoutRoundUp(n: Int, a: Int, checked: Bool) -> Option<Int> ~ {
+    if !checked { return Option::Some { value: roundUp(n, a) }; };
+    if a <= 1 { return Option::Some { value: n }; };
+    rem = n % a;
+    if rem = 0 { return Option::Some { value: n }; };
+    pad = a - rem;
+    if n > 9223372036854775807 - pad { return Option::None; };
+    return Option::Some { value: n + pad };
+};
+
+fn plainAbiLayout(size: Int, align: Int) -> AbiLayout ~ {
+    return AbiLayout { layout: Layout { size: size, align: align }, pointers: false };
+};
+
+fn placeLayoutField(total: &AbiLayout, field: &AbiLayout, checked: Bool) -> Option<AbiLayout> ~ {
+    start = layoutRoundUp(total.layout.size, field.layout.align, checked);
+    if start is Option::None { return Option::None; };
+    off = (start as Option::Some).value;
+    if checked && field.layout.size > 9223372036854775807 - off { return Option::None; };
+    align = if field.layout.align > total.layout.align { field.layout.align } else { total.layout.align };
+    return Option::Some { value: AbiLayout { layout: Layout { size: off + field.layout.size, align: align }, pointers: total.pointers || field.pointers } };
+};
+
+fn finishLayout(total: AbiLayout, checked: Bool) -> Option<AbiLayout> ~ {
+    n = layoutRoundUp(total.layout.size, total.layout.align, checked);
+    if n is Option::None { return Option::None; };
+    total.layout.size = (n as Option::Some).value;
+    return Option::Some { value: total };
+};
+
+fn resolvedLayoutIndex(types: &List<TypeDecl>, g: &LayoutGraph, t: &Type) -> Int ~ {
+    if !(t is Type::TNamed) { return 0 - 1; };
+    id = (t as Type::TNamed).defId;
+    i = g.index.lookup(typeNamedKey(t), 0 - 1);
+    if i < 0 || i >= size(types) || id < 0 || typeDeclDefId(get(types, i)) != id { return 0 - 1; };
+    return i;
+};
+
+fn validNativeArgs(types: &List<TypeDecl>, g: &LayoutGraph, args: &List<GenericArg<Type>>, fuel: Int) -> Bool ~ {
+    if fuel <= 0 { return size(args) = 0; };
+    for arg in args {
+        if arg is GenericArg::TypeArg {
+            a = arg as GenericArg::TypeArg;
+            if !validNativeOccurrence(types, g, &a.ty, fuel - 1) { return false; };
+        };
+        if arg is GenericArg::SizeArg && !((arg as GenericArg::SizeArg).sz is Size::SConst) { return false; };
+        if arg is GenericArg::RegionArg && !((arg as GenericArg::RegionArg).rg is Region::RSystem) { return false; };
+        if arg is GenericArg::LifetimeArg { return false; };
+    };
+    return true;
+};
+
+fn validNativeOccurrence(types: &List<TypeDecl>, g: &LayoutGraph, t: &Type, fuel: Int) -> Bool ~ {
+    if fuel <= 0 { return false; };
+    if t is Type::TNamed { return validNativeArgs(types, g, (t as Type::TNamed).args, fuel - 1) && resolvedLayoutIndex(types, g, t) >= 0; };
+    if t is Type::TAddr { return validNativeOccurrence(types, g, Box::unbox((t as Type::TAddr).inner), fuel - 1); };
+    if t is Type::TRef { return validNativeOccurrence(types, g, Box::unbox((t as Type::TRef).inner), fuel - 1); };
+    if t is Type::TMutRef { return validNativeOccurrence(types, g, Box::unbox((t as Type::TMutRef).inner), fuel - 1); };
+    if t is Type::TTuple {
+        for e in (t as Type::TTuple).elems { if !validNativeOccurrence(types, g, e, fuel - 1) { return false; }; };
+        return true;
+    };
+    if t is Type::TArray {
+        arr = sizedArray(t);
+        return arr.ok && arr.length >= 0 && validNativeOccurrence(types, g, &arr.elem, fuel - 1);
+    };
+    return t is Type::TInt || simpleLayout(t).ok;
+};
+
+fn pointerLayout(g: &mut LayoutGraph, pointee: &Type) -> Option<AbiLayout> ~ {
+    // Follow pointees only after finishing inline storage, so pointer cycles are not inline cycles.
+    if g.checked { g.pending.push(clone(pointee)); };
+    return Option::Some { value: AbiLayout { layout: wordLayout(), pointers: true } };
+};
+
+fn fieldListLayout(types: &List<TypeDecl>, fields: &List<Field>, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
+    total = plainAbiLayout(0, 1);
+    for f in fields {
+        field = walkLayout(types, &f.ty, &mut *g);
+        if field is Option::None { return Option::None; };
+        next = placeLayoutField(&total, (field as Option::Some).value, g.checked);
+        if next is Option::None { return Option::None; };
+        total = (next as Option::Some).value;
+    };
+    return finishLayout(total, g.checked);
+};
+
+fn nominalLayout(types: &List<TypeDecl>, decl: &TypeDecl, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
+    if decl is TypeDecl::DStruct { return fieldListLayout(types, (decl as TypeDecl::DStruct).fields, &mut *g); };
+    payload = plainAbiLayout(0, 1);
+    for v in (decl as TypeDecl::DEnum).variants {
+        shape = fieldListLayout(types, &v.fields, &mut *g);
+        if shape is Option::None { return Option::None; };
+        l = (shape as Option::Some).value;
+        if l.layout.align > payload.layout.align { payload.layout.align = l.layout.align; };
+        if l.layout.size > payload.layout.size { payload.layout.size = l.layout.size; };
+        if l.pointers { payload.pointers = true; };
+    };
+    start = layoutRoundUp(4, payload.layout.align, g.checked);
+    if start is Option::None { return Option::None; };
+    off = (start as Option::Some).value;
+    if g.checked && payload.layout.size > 9223372036854775807 - off { return Option::None; };
+    payload.layout.size = payload.layout.size + off;
+    if payload.layout.align < 4 { payload.layout.align = 4; };
+    return finishLayout(payload, g.checked);
+};
+
+fn walkLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Option<AbiLayout> ~ {
+    if t is Type::TBlock && !g.checked { return Option::Some { value: plainAbiLayout(0, 1) }; };
+    if t is Type::TUninit && !g.checked { return walkLayout(types, Box::unbox((t as Type::TUninit).inner), &mut *g); };
+    simple = simpleLayout(t);
+    if simple.ok { return Option::Some { value: AbiLayout { layout: simple.layout, pointers: false } }; };
+    if t is Type::TInt { return Option::Some { value: plainAbiLayout(8, 8) }; };
+    if t is Type::TAddr { return pointerLayout(&mut *g, Box::unbox((t as Type::TAddr).inner)); };
+    if t is Type::TRef { return pointerLayout(&mut *g, Box::unbox((t as Type::TRef).inner)); };
+    if t is Type::TMutRef { return pointerLayout(&mut *g, Box::unbox((t as Type::TMutRef).inner)); };
+    arr = sizedArray(t);
+    if arr.ok {
+        elem = walkLayout(types, arr.elem, &mut *g);
+        if elem is Option::None { return Option::None; };
+        e = (elem as Option::Some).value;
+        if g.checked && (arr.length < 0 || (e.layout.size > 0 && arr.length > 9223372036854775807 / e.layout.size)) { return Option::None; };
+        return Option::Some { value: AbiLayout { layout: Layout { size: arr.length * e.layout.size, align: e.layout.align }, pointers: arr.length > 0 && e.pointers } };
+    };
+    if t is Type::TTuple {
+        total = plainAbiLayout(0, 1);
+        for e in (t as Type::TTuple).elems {
+            field = walkLayout(types, e, &mut *g);
+            if field is Option::None { return Option::None; };
+            next = placeLayoutField(&total, (field as Option::Some).value, g.checked);
+            if next is Option::None { return Option::None; };
+            total = (next as Option::Some).value;
+        };
+        return finishLayout(total, g.checked);
+    };
+    if !g.checked {
+        n = declaredName(types, t);
+        if n.ok {
+            i = lookupDecl(types, n.text);
+            if i >= 0 { return nominalLayout(types, get(types, i), &mut *g); };
+        };
+        return Option::Some { value: plainAbiLayout(8, 8) };
+    };
+    // Match the codec namedTypeName fuel; a truncated key must not select a layout.
+    i = if t is Type::TNamed && validNativeArgs(types, g, (t as Type::TNamed).args, 64) { resolvedLayoutIndex(types, g, t) } else { 0 - 1 };
+    if i < 0 || i >= size(types) || !(t is Type::TNamed) {
+        g.error = "Unsupported erased native boundary type: ".concatString(renderType(t));
+        return Option::None;
+    };
+    for arg in (t as Type::TNamed).args {
+        if arg is GenericArg::TypeArg { g.pending.push(clone((arg as GenericArg::TypeArg).ty)); };
+    };
+    memo = g.visited.lookupIndex(&i);
+    if memo >= 0 {
+        visit = clone(*g.visited.valueRefAt(memo));
+        if visit is LayoutVisit::Done { return Option::Some { value: (visit as LayoutVisit::Done).shape }; };
+        g.error = "Recursive inline native layout: ".concatString(renderType(t));
+        return Option::None;
+    };
+    g.visited.insert(i, LayoutVisit::Active);
+    shape = nominalLayout(types, get(types, i), &mut *g);
+    if shape is Option::Some { g.visited.insert(i, LayoutVisit::Done { shape: clone((shape as Option::Some).value) }); };
+    return shape;
+};
+
+fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
+    g = layoutGraph(types, false);
+    r = walkLayout(types, t, &mut g);
+    if r is Option::Some { return (r as Option::Some).value.layout; };
+    return wordLayout();
+};
+
+fn checkNativeLayout(types: &List<TypeDecl>, t: &Type, g: &mut LayoutGraph) -> Result<AbiLayout, String> ~ {
+    root = walkLayout(types, t, &mut *g);
+    if root is Option::None { return badNativeLayout(t, g); };
+    i = 0;
+    while i < size(&g.pending) [{ affirm i >= 0; }] ~ {
+        ty = clone(get(&g.pending, i));
+        if walkLayout(types, &ty, &mut *g) is Option::None { return badNativeLayout(&ty, g); };
+        i = i + 1;
+    };
+    g.pending = [];
+    return Result::Ok { value: (root as Option::Some).value };
+};
+
+fn badNativeLayout(t: &Type, g: &LayoutGraph) -> Result<AbiLayout, String> ~ {
+    if size(&g.error.bytes) > 0 { return Result::Err { error: clone(g.error) }; };
+    return Result::Err { error: "Native layout size overflow: ".concatString(renderType(t)) };
+};
+
+fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
+    ik = intKindOf(t);
+    if ik is Option::Some { return Result::Ok { value: intKindLlvmType((ik as Option::Some).value) }; };
+    fk = floatKindOf(t);
+    if fk is Option::Some { return Result::Ok { value: floatKindLlvmType((fk as Option::Some).value) }; };
+    if t is Type::TBool { return Result::Ok { value: "i1" }; };
+    if t is Type::TAddr || t is Type::TRef || t is Type::TMutRef { return Result::Ok { value: "ptr" }; };
+    arr = sizedArray(t);
+    if arr.ok {
+        inner = llvmType(arr.elem);
+        if inner is Result::Err { return inner; };
+        return Result::Ok { value: "ptr" };
+    };
+    if t is Type::TNamed || t is Type::TVariant || t is Type::TTuple || t is Type::TFn || t is Type::TBoxedClosure { return Result::Ok { value: "ptr" }; };
+    return Result::Err { error: "Native code does not support ".concatString(renderType(t)).concatStr(" yet") };
+};
+
+struct RegWords { pub ok: Bool, pub words: List<String> };
+
+fn memoizedZeroLayout(types: &List<TypeDecl>, t: &Type, g: &LayoutGraph) -> Bool ~ {
+    if !g.checked || !(t is Type::TNamed) { return false; };
+    i = resolvedLayoutIndex(types, g, t);
+    at = g.visited.lookupIndex(&i);
+    if at < 0 { return false; };
+    visit = clone(*g.visited.valueRefAt(at));
+    return visit is LayoutVisit::Done && (visit as LayoutVisit::Done).shape.layout.size = 0;
+};
+
+fn flattenRegWords(types: &List<TypeDecl>, t: &Type, out: List<String>, depth: Int, g: &LayoutGraph) -> RegWords ~ {
+    if size(&out) > 3 { return RegWords { ok: false, words: noStrings() }; };
+    if memoizedZeroLayout(types, t, g) { return RegWords { ok: true, words: out }; };
+    if depth <= 0 { return RegWords { ok: false, words: noStrings() }; };
+    if t is Type::TBlock { return RegWords { ok: true, words: out }; };
+    if t is Type::TUninit { return flattenRegWords(types, Box::unbox((t as Type::TUninit).inner), out, depth - 1, g); };
+    if t is Type::TAddr || t is Type::TRef || t is Type::TMutRef || t is Type::TFn || t is Type::TBoxedClosure {
+        out.push(String::fromStr("ptr"));
+        return RegWords { ok: true, words: out };
+    };
+    if t is Type::TInt || (t is Type::TWord && wordKindBits((t as Type::TWord).kind) = 64) {
+        out.push(String::fromStr("i64"));
+        return RegWords { ok: true, words: out };
+    };
+    if t is Type::TTuple {
+        cur = out;
+        for e in (t as Type::TTuple).elems {
+            r = flattenRegWords(types, e, cur, depth - 1, g);
+            if !r.ok { return r; };
+            cur = r.words;
+        };
+        return RegWords { ok: true, words: cur };
+    };
+    if t is Type::TNamed {
+        i = lookupDecl(types, typeNamedKey(t));
+        if i >= 0 && i < size(types) {
+            d = get(types, i);
+            if d is TypeDecl::DStruct {
+                cur = out;
+                for f in (d as TypeDecl::DStruct).fields {
+                    r = flattenRegWords(types, &f.ty, cur, depth - 1, g);
+                    if !r.ok { return r; };
+                    cur = r.words;
+                };
+                return RegWords { ok: true, words: cur };
+            };
+        };
+    };
+    return RegWords { ok: false, words: noStrings() };
+};
+
+fn isRegLayout(l: &Layout) -> Bool [{ }] [{ }] {
+    return l.align >= 8 && (l.size = 8 || l.size = 16 || l.size = 24);
+};
+
+fn pointerRegAggregateText(types: &List<TypeDecl>, t: &Type, slots: Int) -> Option<String> ~ {
+    g = layoutGraph(types, false);
+    return pointerRegAggregateTextOf(types, t, slots, &g);
+};
+
+fn pointerRegAggregateTextOf(types: &List<TypeDecl>, t: &Type, slots: Int, g: &LayoutGraph) -> Option<String> ~ {
+    flat = flattenRegWords(types, t, noStrings(), 16, g);
+    if flat.ok && size(&flat.words) = slots && slots >= 1 && slots <= 3 {
+        for w in &flat.words {
+            if w.eqStr("ptr") { return Option::Some { value: "{ ".concatString(joinWith(", ", &flat.words)).concatStr(" }") }; };
+        };
+    };
+    return Option::None;
+};
+
+fn intRegAggregateText(slots: Int) -> String ~ {
+    return "[".concatString(showInt(slots)).concatStr(" x i64]");
+};

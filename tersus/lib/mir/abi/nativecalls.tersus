@@ -1,0 +1,64 @@
+import std::core::types { Option, Result };
+import data::codec::codec { Type };
+import mir::abi::layout { LayoutGraph, checkNativeLayout, intRegAggregateText, isRegLayout, layoutGraph, llvmType, pointerRegAggregateTextOf };
+import mir::reader::reader { TypeDecl };
+import mir::support::support { Layout, isAggregate };
+
+enum NativeMode { Owned, Shared, Update };
+struct NativeParam { pub ty: Type, pub mode: NativeMode };
+
+enum NativePass {
+    Direct { llvm: String },
+    Indirect,
+    Shared,
+    Update,
+};
+
+struct NativeValueShape { pub ty: Type, pub layout: Layout, pub pass: NativePass };
+struct NativeCallShape { pub params: List<NativeValueShape>, pub result: Option<NativeValueShape> };
+
+fn nativeValueShape(types: &List<TypeDecl>, ty: &Type, mode: &NativeMode, graph: &mut LayoutGraph) -> Result<NativeValueShape, String> ~ {
+    checked = checkNativeLayout(types, ty, &mut *graph);
+    if checked is Result::Err { return Result::Err { error: (checked as Result::Err).error }; };
+    shape = (checked as Result::Ok).value;
+    l = shape.layout;
+    pass = NativePass::Indirect;
+    if mode is NativeMode::Shared {
+        pass = NativePass::Shared;
+    } else if mode is NativeMode::Update {
+        pass = NativePass::Update;
+    } else if !isAggregate(ty) {
+        llvm = llvmType(ty);
+        if llvm is Result::Err { return Result::Err { error: (llvm as Result::Err).error }; };
+        pass = NativePass::Direct { llvm: (llvm as Result::Ok).value.toString() };
+    } else if isRegLayout(&l) {
+        slots = l.size / 8;
+        if shape.pointers {
+            packed = pointerRegAggregateTextOf(types, ty, slots, graph);
+            if packed is Option::Some { pass = NativePass::Direct { llvm: (packed as Option::Some).value }; };
+        } else {
+            pass = NativePass::Direct { llvm: intRegAggregateText(slots) };
+        };
+    };
+    return Result::Ok { value: NativeValueShape { ty: clone(ty), layout: l, pass: pass } };
+};
+
+// Linux x86-64, after ghost erasure. Shared and update parameters carry their referent type.
+// An indirect result is a leading caller-provided address and a void machine return.
+fn nativeCallShape(types: &List<TypeDecl>, params: &List<NativeParam>, result: Option<Type>) -> Result<NativeCallShape, String> ~ {
+    g = layoutGraph(types, true);
+    out = [];
+    for p in params {
+        s = nativeValueShape(types, &p.ty, &p.mode, &mut g);
+        if s is Result::Err { return Result::Err { error: (s as Result::Err).error }; };
+        out.push((s as Result::Ok).value);
+    };
+    ret = Option::None;
+    if result is Option::Some {
+        resultTy = (result as Option::Some).value;
+        s = nativeValueShape(types, &resultTy, NativeMode::Owned, &mut g);
+        if s is Result::Err { return Result::Err { error: (s as Result::Err).error }; };
+        ret = Option::Some { value: (s as Result::Ok).value };
+    };
+    return Result::Ok { value: NativeCallShape { params: out, result: ret } };
+};
