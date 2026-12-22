@@ -22,9 +22,9 @@ import mir::moves::base {
     MoveProgram, MoveCache,
     isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldReference, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, boxStorageInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee, isHiddenAsyncProjType,
     mayContainLinearGo, isNonLinearGhostType, isNonLinearGhostCopyGo,
-    foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf,
+    foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf, ownerOfStr, baseNameOfStr, fnTableIndexStr,
     cachedMayHoldRef, cachedMayHoldUpdate, cachedHoldsDrop, cachedHasLinearParts, cachedLinearPartsIndex, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
-    localTypeOf, placeTypeOf, projectedPlaceType
+    localTypeRef, localTypeRefOr, placeTypeOf, projectedPlaceType
 };
 import mir::moves::domain {
     FnCx, isCopyLocal, isReferenceLocal, isPackRoot, readLentParam, incomingRoot,
@@ -90,7 +90,9 @@ fn isReadOutListOp<'a>(op: &Str<'a>) -> Bool ~ {
 };
 fn sharedThrough(fnInfo: &FnInfo, st: &MoveState, l: Int) -> Bool ~ {
     if readLentParam(fnInfo, l) || HashSet::contains(&st.shared, &l) { return true; };
-    return isSharedRefAt(localTypeOf(fnInfo, l), 0);
+    tyOpt = localTypeRef(fnInfo, l);
+    if tyOpt is Option::Some { return isSharedRefAt((tyOpt as Option::Some).value, 0); };
+    return false;
 };
 fn sharedHeld(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, st: &MoveState, l: Int) -> Bool ~ {
     if isCopyLocal(mp, cache, fnInfo, cx, l) { return false; };
@@ -214,12 +216,12 @@ fn dropNameOf(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Op
     if bc is Option::Some { bv = (bc as Option::Some).value; return dropNameOf(mp, drops, &bv); };
     tag = textStrAt(ty, 0);
     if tag.same("named") {
-        base = textAt(ty, 1);
-        if ownDrop(drops, &mp.storage, &base) { return Option::Some { value: base }; };
+        base = textStrAt(ty, 1);
+        if drops.contains(&base) { return Option::Some { value: String::fromStr(&base) }; };
     };
     if tag.same("variant") {
-        v = textAt(ty, 1);
-        own = ownerOf(mp, &v);
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, &v);
         if size(own.bytes) > 0 {
             b = baseNameOf(&own);
             if ownDrop(drops, &mp.storage, &b) { return Option::Some { value: b }; };
@@ -327,10 +329,10 @@ fn accessMoveErrorOne(
         return [message(fnInfo, pos, &txt)];
     };
     if isPerm && !rootLent && !dropsPerm {
-        rty = localTypeOf(fnInfo, q.root);
-        if wordIs(&rty, 0, "named") {
-            rbase = textAt(&rty, 1);
-            throughDeref = boxStorageInner(mp, &rty) is Option::Some
+        rty = localTypeRefOr(fnInfo, q.root, &mp.intTy);
+        if wordIs(rty, 0, "named") {
+            rbase = textAt(rty, 1);
+            throughDeref = boxStorageInner(mp, rty) is Option::Some
                 && size(&q.steps) > 0
                 && (get(&q.steps, 0) is Step::SField)
                 && (get(&q.steps, 0) as Step::SField).owner != rbase;
@@ -395,9 +397,13 @@ fn accessMoveErrors(
     allCheck = clone(places);
     p5i166 = st.may.lookupIndex(&l);
     if p5i166 >= 0 {
-        loopListmpPlace = clone(*st.may.valueRefAt(p5i166)); for mpPlace in &loopListmpPlace {
-            cand = Place { root: mpPlace.root, steps: concatSteps(&mpPlace.steps, steps) };
-            if !placeListHas(places, &cand) { allCheck.push(cand); };
+        mps = st.may.valueRefAt(p5i166);
+        for mi in 0..size(mps) {
+            if mi < size(mps) {
+                mpPlace = &get(*mps, mi);
+                cand = Place { root: (*mpPlace).root, steps: concatSteps(&(*mpPlace).steps, steps) };
+                if !placeListHas(places, &cand) { allCheck.push(cand); };
+            };
         };
     };
     lSrc = localSource(fnInfo, l);
@@ -421,8 +427,8 @@ fn accessLoanErrors(
     allowGhostTransfer: Bool
 ) -> List<String> ~ {
     lrows = loanRows(mp, cache, fnInfo, st);
-    lTy = localTypeOf(fnInfo, l);
-    lIsGhostPerm = allowGhostTransfer && isGhostPermType(mp, &lTy);
+    lTy = localTypeRefOr(fnInfo, l, &mp.intTy);
+    lIsGhostPerm = allowGhostTransfer && isGhostPermType(mp, lTy);
     out = [];
     for q in places {
         for row in &lrows {
@@ -440,6 +446,16 @@ fn accessLoanErrors(
     return out;
 };
 
+fn pushUniqueExtraLoan(extras: &mut HashMap<Int, List<Place>>, k: Int, dp: Place) -> Int ~ {
+    exIdx = (*extras).lookupIndex(&k);
+    if exIdx >= 0 {
+        curEx = (*extras).valueMutAt(exIdx);
+        if !placeListHas(curEx, &dp) { (*curEx).push(dp); };
+    } else {
+        (*extras).insert(k, [dp]);
+    };
+    return 0;
+};
 // Transfer live shared loans from moved ghost-permission operands onto `dest` so
 // pure ghost steps (Block::unshare, ghost structs, ghost fns) never drop a live
 // borrow: any subsequent freeing op (Addr::free / Addr::dropValue) still sees the loan.
@@ -455,26 +471,21 @@ fn transferGhostPermLoans(
 ) -> MoveState ~ {
     hasAny = false;
     for ml in movedLocals {
-        mlTy = localTypeOf(fnInfo, ml);
-        if isGhostPermType(mp, &mlTy) { hasAny = true; };
+        mlTy = localTypeRefOr(fnInfo, ml, &mp.intTy);
+        if isGhostPermType(mp, mlTy) { hasAny = true; };
     };
     if !hasAny { return stAfter; };
     lrows = loanRows(mp, cache, fnInfo, stBefore);
     out = stAfter;
     for ml in movedLocals {
-        mlTy = localTypeOf(fnInfo, ml);
-        if isGhostPermType(mp, &mlTy) {
+        mlTy = localTypeRefOr(fnInfo, ml, &mp.intTy);
+        if isGhostPermType(mp, mlTy) {
             mPlaces = placesOf(stBefore, ml);
             for q in &mPlaces {
                 for row in &lrows {
                     if HashSet::contains(liveNow, &row.refLocal) && !row.mutable && row.refLocal != ml && row.refLocal != dest && overlaps(q, &row.place) {
                         dp = Place { root: dest, steps: [] };
-                        exIdx = out.extraLoans.lookupIndex(&row.refLocal);
-                        curEx = if exIdx >= 0 { clone(*out.extraLoans.valueRefAt(exIdx)) } else { [] };
-                        if !placeListHas(&curEx, &dp) {
-                            curEx.push(dp);
-                            out.extraLoans.insert(row.refLocal, curEx);
-                        };
+                        d0 = pushUniqueExtraLoan(&mut out.extraLoans, row.refLocal, dp);
                     };
                 };
             };
@@ -508,8 +519,12 @@ fn accessTakeState(
     };
     p5i167 = st.may.lookupIndex(&l);
     if p5i167 >= 0 {
-        loopListmpPlace = clone(*st.may.valueRefAt(p5i167)); for mpPlace in &loopListmpPlace {
-            usedPlaces.push(Place { root: mpPlace.root, steps: concatSteps(&mpPlace.steps, steps) });
+        mps = st.may.valueRefAt(p5i167);
+        for mi in 0..size(mps) {
+            if mi < size(mps) {
+                mpPlace = &get(*mps, mi);
+                usedPlaces.push(Place { root: (*mpPlace).root, steps: concatSteps(&(*mpPlace).steps, steps) });
+            };
         };
     };
     src = localSource(fnInfo, l);
@@ -770,8 +785,8 @@ fn holdState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, po
         };
     };
     if size(view) = 0 {
-        dTy = localTypeOf(fnInfo, d);
-        lpIdx = cachedLinearPartsIndex(cache, &dTy);
+        dTy = localTypeRefOr(fnInfo, d, &mp.intTy);
+        lpIdx = cachedLinearPartsIndex(cache, dTy);
         if lpIdx >= 0 && lpIdx < cache.linearParts.size() {
             lps = cache.linearParts.valueRefAt(lpIdx);
             for li in 0..size(*lps) {
@@ -781,7 +796,7 @@ fn holdState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, po
                 };
             };
         } else if lpIdx < 0 - 1 {
-            for steps in linearParts(mp, &cx.linearTypes, &cx.drops, &dTy) {
+            for steps in linearParts(mp, &cx.linearTypes, &cx.drops, dTy) {
                 p = Place { root: d, steps: clone(steps) };
                 st.held.insert(placeKey(&p), HeldEntry { place: p, pos: clone(pos) });
             };
@@ -793,8 +808,8 @@ fn externValues(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, pos: &Pos,
     out = [];
     for op in ops {
         if wordIs(op, 0, "const") && wordIs(op, 1, "fn") {
-            fname = textAt(op, 2);
-            fi = fnTableIndex(&mp.fns, &fname);
+            fname = textStrAt(op, 2);
+            fi = fnTableIndexStr(&mp.fns, &fname);
             if fi >= 0 && fi < size(&mp.fns.items) {
                 f = &get(mp.fns.items, fi);
                 if (*f).meta.kind = FnKind::ExternFn {
@@ -870,7 +885,8 @@ fn derefPlacesOf(st: &MoveState, src: Int) -> List<Place> ~ {
         out = [clone((*st.loans.valueRefAt(p5i169)).place)];
         p5i170 = st.extraLoans.lookupIndex(&src);
         if p5i170 >= 0 {
-            loopListp = clone(*st.extraLoans.valueRefAt(p5i170)); for p in &loopListp { out.push(clone(p)); };
+            xs = st.extraLoans.valueRefAt(p5i170);
+            for xi in 0..size(xs) { if xi < size(xs) { out.push(clone(*(&get(*xs, xi)))); }; };
         };
         return out;
     };
@@ -1052,8 +1068,12 @@ fn assignListLoans(
         lx = operandLocalTok(get(&ops, 2));
         if (lx is Option::Some) { for p in loansOfState(st1, (lx as Option::Some).value) { ps.push(clone(p)); }; };
         lxs = operandLocalTok(get(&ops, 0));
-        if (lxs is Option::Some) && st1.extraLoans.contains((lxs as Option::Some).value) {
-            loopListp = clone(*st1.extraLoans.lookupRef((lxs as Option::Some).value)); for p in &loopListp { ps.push(clone(p)); };
+        if lxs is Option::Some {
+            exIdx = st1.extraLoans.lookupIndex((lxs as Option::Some).value);
+            if exIdx >= 0 {
+                xs = st1.extraLoans.valueRefAt(exIdx);
+                for xi in 0..size(xs) { if xi < size(xs) { ps.push(clone(*(&get(*xs, xi)))); }; };
+            };
         };
         return LoanRuleOut { modelled: true, loans: clone(loansPrime), extras: keepExtrasMap(clone(base.extraLoans), d, ps), fields: clone(clearedFields) };
     };
@@ -1079,9 +1099,12 @@ fn assignListLoans(
         if size(&ops) > 0 {
             ol = operandLocalTok(get(&ops, 0));
             if (ol is Option::Some) {
-                exs = [];
-                if st1.extraLoans.contains((ol as Option::Some).value) { exs = clone(*st1.extraLoans.lookupRef((ol as Option::Some).value)); };
-                return readOutLoanRule(mp, cache, ty, pos, d, &base.loans, loansPrime, &base.extraLoans, clearedFields, &exs);
+                exIdx = st1.extraLoans.lookupIndex((ol as Option::Some).value);
+                if exIdx >= 0 {
+                    return readOutLoanRule(mp, cache, ty, pos, d, &base.loans, loansPrime, &base.extraLoans, clearedFields, st1.extraLoans.valueRefAt(exIdx));
+                };
+                let emptyExs: List<Place> = [];
+                return readOutLoanRule(mp, cache, ty, pos, d, &base.loans, loansPrime, &base.extraLoans, clearedFields, &emptyExs);
             };
         };
         return noneRule;
@@ -1337,14 +1360,13 @@ fn assignLoanRule(
         fl = clone(clearedFields);
         if n > 0 {
             for i in 0..n {
-                fname = textAt(line, p);
                 oe = operandEnd(line, p + 1);
                 ol = operandLocalAt(line, p + 1);
                 if (ol is Option::Some) {
                     ls = loansOfState(st1, (ol as Option::Some).value);
                     if size(&ls) > 0 {
                         for lp in &ls { allPlaces.push(clone(lp)); };
-                        fl = putFieldLoan(fl, d, fname, ls);
+                        fl = putFieldLoan(fl, d, textAt(line, p), ls);
                     };
                 };
                 p = oe;
@@ -1424,7 +1446,7 @@ fn assignLoanRule(
     };
     if tag.same("borrow") || tag.same("borrowmut") {
         root = integerAt(line, rvPos + 1).unwrapOr(0);
-        if !referenceType(localTypeOf(fnInfo, root)) { return makeNoneRule(base, loansPrime, clearedFields, d); };
+        if !referenceType(localTypeRefOr(fnInfo, root, &mp.intTy)) { return makeNoneRule(base, loansPrime, clearedFields, d); };
         pr = parseRefSteps(line, rvPos + 2);
         mappedSteps = mapRefStepsConst(&st1.consts, &pr.steps);
         hasPrim = loansPrime.contains(&d);
@@ -1433,8 +1455,12 @@ fn assignLoanRule(
         altsRaw = [];
         p5i171 = st1.extraLoans.lookupIndex(&root);
         if p5i171 >= 0 {
-            loopListep = clone(*st1.extraLoans.valueRefAt(p5i171)); for ep in &loopListep {
-                altsRaw.push(resolvePlace(fnInfo, st1, Place { root: ep.root, steps: concatSteps(&ep.steps, &mappedSteps) }));
+            eps = st1.extraLoans.valueRefAt(p5i171);
+            for ei in 0..size(eps) {
+                if ei < size(eps) {
+                    ep = &get(*eps, ei);
+                    altsRaw.push(resolvePlace(fnInfo, st1, Place { root: (*ep).root, steps: concatSteps(&(*ep).steps, &mappedSteps) }));
+                };
             };
         };
         alts = [];
@@ -1475,11 +1501,13 @@ fn assignParentsVal(
     if tag.same("borrow") || tag.same("borrowmut") {
         rawParents = clone(borrowParents);
     } else if tag.same("readfield") || tag.same("tupleindex") {
-        oe = operandEnd(line, rvPos + 1);
-        field = if tag.same("tupleindex") { textAt(line, oe) } else { textAt(line, oe + 1) };
         ol = operandLocalAt(line, rvPos + 1);
-        if isReferenceLocal(fnInfo, d) && (ol is Option::Some) && fieldLoansThrough(fnInfo, st1, (ol as Option::Some).value, &field) is Option::Some {
-            rawParents = readOutParents(fnInfo, st1, (ol as Option::Some).value);
+        if isReferenceLocal(fnInfo, d) && (ol is Option::Some) {
+            oe = operandEnd(line, rvPos + 1);
+            field = if tag.same("tupleindex") { textAt(line, oe) } else { textAt(line, oe + 1) };
+            if fieldLoansThrough(fnInfo, st1, (ol as Option::Some).value, &field) is Option::Some {
+                rawParents = readOutParents(fnInfo, st1, (ol as Option::Some).value);
+            };
         };
     } else if tag.same("listop") {
         op = textStrAt(line, rvPos + 1);
@@ -1523,14 +1551,19 @@ fn assignParentsVal(
         ol = operandLocalAt(line, rvPos + 1);
         if isReferenceLocal(fnInfo, d) && (ol is Option::Some) {
             rawParents = [(ol as Option::Some).value];
-            if st1.parents.contains((ol as Option::Some).value) {
-                loopListp = clone(*st1.parents.lookupRef((ol as Option::Some).value)); for p in &loopListp { rawParents.push(p); };
+            pIdx = st1.parents.lookupIndex((ol as Option::Some).value);
+            if pIdx >= 0 {
+                ps = st1.parents.valueRefAt(pIdx);
+                for pi in 0..size(ps) { if pi < size(ps) { rawParents.push(get(*ps, pi)); }; };
             };
         };
     } else if tag.same("asvariant") || tag.same("use") || tag.same("clone") {
         ol = operandLocalAt(line, rvPos + 1);
-        if (ol is Option::Some) && st1.parents.contains((ol as Option::Some).value) {
-            rawParents = clone(*st1.parents.lookupRef((ol as Option::Some).value));
+        if ol is Option::Some {
+            pIdx = st1.parents.lookupIndex((ol as Option::Some).value);
+            if pIdx >= 0 {
+                rawParents = clone(*st1.parents.valueRefAt(pIdx));
+            };
         };
     };
     if size(&rawParents) = 0 { return []; };
@@ -1539,7 +1572,8 @@ fn assignParentsVal(
         if pl = d {
             p5i172 = st1.parents.lookupIndex(&d);
             if p5i172 >= 0 {
-                loopListp = clone(*st1.parents.valueRefAt(p5i172)); for p in &loopListp { expanded.push(p); };
+                ps = st1.parents.valueRefAt(p5i172);
+                for pi in 0..size(ps) { if pi < size(ps) { expanded.push(get(*ps, pi)); }; };
             };
         } else {
             expanded.push(pl);
@@ -1570,7 +1604,8 @@ fn assignThroughVal(
     for a in rvalueAccesses(line, rvPos) {
         p5i173 = st1.through.lookupIndex(&a.local);
         if p5i173 >= 0 {
-            loopListt = clone(*st1.through.valueRefAt(p5i173)); for t in &loopListt { merged.push(t); };
+            ts = st1.through.valueRefAt(p5i173);
+            for ti in 0..size(ts) { if ti < size(ts) { merged.push(get(*ts, ti)); }; };
         };
     };
     if size(&merged) = 0 { return []; };
@@ -1690,10 +1725,10 @@ fn assignLoanAndReadErrors(
     return outErrs;
 };
 fn projStepLocal(row: &List<Token>) -> Option<Int> ~ {
-    tag = textAt(row, 2);
+    tag = textStrAt(row, 2);
     if isProjection(row, 2) { return sourceLocalOf(row, 2); };
-    if tag.eqStr("asvariant") { return operandLocalAt(row, 3); };
-    if tag.eqStr("borrow") { return Option::Some { value: integerAt(row, 3).unwrapOr(0 - 1) }; };
+    if tag.same("asvariant") { return operandLocalAt(row, 3); };
+    if tag.same("borrow") { return Option::Some { value: integerAt(row, 3).unwrapOr(0 - 1) }; };
     return Option::None;
 };
 
@@ -1808,8 +1843,8 @@ fn computeSelfReprojectingAllViews(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx)
                         if multiDefs.contains(&d) && !bad.contains(&d) {
                             anyDef.insert(d);
                             sk = takeSiteKey(blk.id, i);
-                            tag = textAt(row, 2);
-                            if HashSet::contains(&cx.takes, &sk) || !(isProjection(row, 2) || tag.eqStr("asvariant")) {
+                            tag = textStrAt(row, 2);
+                            if HashSet::contains(&cx.takes, &sk) || !(isProjection(row, 2) || tag.same("asvariant")) {
                                 bad.insert(d);
                             } else {
                                 ol = if isProjection(row, 2) { sourceLocalOf(row, 2) } else { operandLocalAt(row, 3) };
@@ -1828,8 +1863,8 @@ fn computeSelfReprojectingAllViews(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx)
                     if !(wordIs(&call.calleeOp, 0, "const") && wordIs(&call.calleeOp, 1, "fn")) {
                         bad.insert(d);
                     } else {
-                        cnOpt = Option::Some { value: textAt(&call.calleeOp, 2) };
-                        if !calleeModelTag(mp, &cnOpt).eqStr("boxUnbox") || size(&call.args) != 1 {
+                        cn = textStrAt(&call.calleeOp, 2);
+                        if !calleeModelTagStr(mp, &cn).eqStr("boxUnbox") || size(&call.args) != 1 {
                             bad.insert(d);
                         } else {
                             al = operandLocalTok(get(&call.args, 0));
@@ -1915,11 +1950,19 @@ fn assignTakenApart(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, st1: MoveState
     if !tag.same("readfield") && !tag.same("isvariant") && !tag.same("asvariant") { return st1; };
     ol = operandLocalAt(line, rvPos + 1);
     if (ol is Option::None) { return st1; };
-    lty = localTypeOf(fnInfo, (ol as Option::Some).value);
-    ownedBase = String::new();
-    if wordIs(&lty, 0, "named") { ownedBase = textAt(&lty, 1); }
-    else if wordIs(&lty, 0, "variant") { ownedBase = ownerOf(mp, textAt(&lty, 1)); };
-    if size(ownedBase.bytes) = 0 || !HashSet::contains(&cx.linearTypes, &ownedBase) || implOwnerOf(mp, fnInfo.meta.defId) != ownedBase {
+    lty = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
+    if wordIs(lty, 0, "named") {
+        ob = textStrAt(lty, 1);
+        if ob.bytes.len = 0 || !cx.linearTypes.contains(&ob) { return st1; };
+        implOwn = implOwnerOf(mp, fnInfo.meta.defId);
+        if !ob.sameString(&implOwn) { return st1; };
+    } else if wordIs(lty, 0, "variant") {
+        v = textStrAt(lty, 1);
+        ownedBase = ownerOfStr(mp, &v);
+        if size(ownedBase.bytes) = 0 || !HashSet::contains(&cx.linearTypes, &ownedBase) || implOwnerOf(mp, fnInfo.meta.defId) != ownedBase {
+            return st1;
+        };
+    } else {
         return st1;
     };
     lps = placesOf(&st1, (ol as Option::Some).value);
@@ -1952,7 +1995,7 @@ fn assignStmt(
     rvPos: Int
 ) -> StateErrs ~ {
     tag = textStrAt(line, rvPos);
-    ty = localTypeOf(fnInfo, d);
+    ty = localTypeRefOr(fnInfo, d, &mp.intTy);
     dIsCopy = isCopyLocal(mp, cache, fnInfo, cx, d);
 
     packSize = false;
@@ -1961,8 +2004,8 @@ fn assignStmt(
         if size(&ops) = 1 {
             ol = operandLocalTok(get(&ops, 0));
             if (ol is Option::Some) {
-                lty = localTypeOf(fnInfo, (ol as Option::Some).value);
-                if isPackParamAt(&lty, 0) { packSize = true; };
+                lty = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
+                if isPackParamAt(lty, 0) { packSize = true; };
             };
         };
     };
@@ -2015,9 +2058,9 @@ fn assignStmt(
 
     mdGhost = false;
     if tag.same("makedata") && size(line) > rvPos + 1 {
-        mdRaw = textAt(line, rvPos + 1);
-        mdBase = baseNameOf(&mdRaw);
-        mdGhost = HashSet::contains(&mp.ghostStructs, &mdBase);
+        mdRaw = textStrAt(line, rvPos + 1);
+        mdBase = baseNameOfStr(&mdRaw);
+        mdGhost = mp.ghostStructs.contains(&mdBase);
     };
     isGhostMerge = (tag.same("listop") && size(line) > rvPos + 1 && textStrAt(line, rvPos + 1).same("blockUnshare"))
         || mdGhost
@@ -2025,7 +2068,7 @@ fn assignStmt(
     needSt0 = false;
     if isGhostMerge && size(&consumedLocals) > 0 {
         for c in &consumedLocals {
-            if !needSt0 && isGhostPermType(mp, localTypeOf(fnInfo, c)) { needSt0 = true; };
+            if !needSt0 && isGhostPermType(mp, localTypeRefOr(fnInfo, c, &mp.intTy)) { needSt0 = true; };
         };
     };
     savedSt0 = if needSt0 { clone(st0) } else { emptyMoveState() };
@@ -2034,7 +2077,7 @@ fn assignStmt(
     st1 = assignTakenApart(mp, fnInfo, cx, acc.st, line, rvPos);
     errs = acc.errs;
 
-    view = assignView(mp, fnInfo, cx, &st1, dIsCopy, tuplePart, forLoopList, &ty, line, rvPos);
+    view = assignView(mp, fnInfo, cx, &st1, dIsCopy, tuplePart, forLoopList, ty, line, rvPos);
 
     hasBorrow = tag.same("borrow") || tag.same("borrowmut");
     borrowMut = tag.same("borrowmut");
@@ -2059,11 +2102,11 @@ fn assignStmt(
     let loanVal: Option<Loan> = Option::None;
     if hasBorrow {
         loanVal = Option::Some { value: Loan { place: clone(borrowTarget), mutable: borrowMut, pos: clone(pos) } };
-    } else if (tag.same("use") || tag.same("clone")) && referenceType(&ty) {
+    } else if (tag.same("use") || tag.same("clone")) && referenceType(ty) {
         ol = operandLocalAt(line, rvPos + 1);
         if (ol is Option::Some) && st1.loans.contains((ol as Option::Some).value) {
             srcLoan = st1.loans.lookupRef((ol as Option::Some).value);
-            loanVal = Option::Some { value: Loan { place: clone((*srcLoan).place), mutable: isMutRef(&ty), pos: clone((*srcLoan).pos) } };
+            loanVal = Option::Some { value: Loan { place: clone((*srcLoan).place), mutable: isMutRef(ty), pos: clone((*srcLoan).pos) } };
         };
     };
 
@@ -2121,7 +2164,7 @@ fn assignStmt(
             loansPrime.remove(&d);
         };
         clearedFields = if st1.fieldLoans.size() = 0 { HashMap::new() } else { removeFieldLoansFor(&st1.fieldLoans, d) };
-        lr = assignLoanRule(mp, cache, fnInfo, pos, &st1, &st1, &loansPrime, &clearedFields, d, &ty, line, rvPos);
+        lr = assignLoanRule(mp, cache, fnInfo, pos, &st1, &st1, &loansPrime, &clearedFields, d, ty, line, rvPos);
         lrModelled = lr.modelled;
         slowLoansOut = if lrModelled { lr.loans } else { loansPrime };
         slowExtrasOut = if lrModelled { lr.extras } else {
@@ -2141,11 +2184,12 @@ fn assignStmt(
         for link in &borrowChain {
             p5i174 = st1.reborrowedThrough.lookupIndex(&link);
             if p5i174 >= 0 {
-                loopListx = clone(*st1.reborrowedThrough.valueRefAt(p5i174)); for x in &loopListx { ch.push(x); };
+                xs = st1.reborrowedThrough.valueRefAt(p5i174);
+                for xi in 0..size(xs) { if xi < size(xs) { ch.push(get(*xs, xi)); }; };
             };
         };
         rebOut = Option::Some { value: sortInts(&ch) };
-    } else if !hasBorrow && (tag.same("use") || tag.same("clone")) && referenceType(&ty) {
+    } else if !hasBorrow && (tag.same("use") || tag.same("clone")) && referenceType(ty) {
         ol = operandLocalAt(line, rvPos + 1);
         if ol is Option::Some {
             ridx = st1.reborrowedThrough.lookupIndex((ol as Option::Some).value);
@@ -2177,10 +2221,10 @@ fn assignStmt(
                 };
             };
             if collectErrs {
-                coroStateSwap = isCoroutinePollState(mp, cache, fnInfo, &ty)
-                    && isCoroutineSelfStateTargets(fnInfo, &swapTargets, &ty)
+                coroStateSwap = isCoroutinePollState(mp, cache, fnInfo, ty)
+                    && isCoroutineSelfStateTargets(fnInfo, &swapTargets, ty)
                     && swapReplacementOnlyIncoming(&st1, line, rvPos);
-                if cachedRefContents(mp, cache, &ty) && !coroStateSwap {
+                if cachedRefContents(mp, cache, ty) && !coroStateSwap {
                     outErrs.push(message(fnInfo, pos, String::fromStr("mem::replace requires a value type known not to hold references")));
                 };
                 let noSrc: Option<Int> = Option::None;
@@ -2190,8 +2234,8 @@ fn assignStmt(
     };
     if collectErrs {
         outErrs = appendErrs(outErrs, lostErrors(mp, fnInfo, pos, &st1, d));
-        outErrs = appendErrs(outErrs, assignLoanAndReadErrors(mp, cache, fnInfo, cx, liveNow, callArgs, pos, &st1, d, dIsCopy, &ty, hasBorrow, borrowMut, &borrowTarget, &borrowParents, &view, &used, line, rvPos));
-        outErrs = appendErrs(outErrs, assignTailErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, d, &ty, hasBorrow, borrowMut, &borrowTarget, &view, lrModelled, line, rvPos));
+        outErrs = appendErrs(outErrs, assignLoanAndReadErrors(mp, cache, fnInfo, cx, liveNow, callArgs, pos, &st1, d, dIsCopy, ty, hasBorrow, borrowMut, &borrowTarget, &borrowParents, &view, &used, line, rvPos));
+        outErrs = appendErrs(outErrs, assignTailErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, d, ty, hasBorrow, borrowMut, &borrowTarget, &view, lrModelled, line, rvPos));
     };
 
     // Move st1 directly without cloning!
@@ -2256,6 +2300,28 @@ fn assignStmt(
     return StateErrs { st: base, errs: outErrs };
 };
 
+fn mergeFieldLoanPlaces(
+    fields: &mut HashMap<String, FieldLoanEntry>,
+    k: String,
+    owner: Int,
+    field: &String,
+    incoming: &List<Place>,
+    mergeExisting: Bool,
+    sortNew: Bool
+) -> Int ~ {
+    if mergeExisting {
+        faIdx = (*fields).lookupIndex(&k);
+        if faIdx >= 0 {
+            prevFe = (*fields).valueMutAt(faIdx);
+            merged = sortPlaces(concatPlaces(incoming, &(*prevFe).places));
+            (*prevFe).places = merged;
+            return 0;
+        };
+    };
+    ps = if sortNew { sortPlaces(incoming) } else { clone(incoming) };
+    (*fields).insert(k, FieldLoanEntry { local: owner, field: clone(field), places: ps });
+    return 0;
+};
 // Decomposed updatePlace helpers
 fn updatePlaceFields(
     st1Fields: &List<FieldLoanEntry>,
@@ -2274,19 +2340,7 @@ fn updatePlaceFields(
                 for fe in st1Fields {
                     if fe.local = (src as Option::Some).value {
                         k = fieldLoanKey(owner, &fe.field);
-                        mergedDone = false;
-                        if !strong {
-                            faIdx = fieldsAfter.lookupIndex(&k);
-                            if faIdx >= 0 {
-                                prevFe = fieldsAfter.valueRefAt(faIdx);
-                                merged = sortPlaces(concatPlaces(&fe.places, &(*prevFe).places));
-                                fieldsAfter.insert(clone(k), FieldLoanEntry { local: owner, field: clone(fe.field), places: merged });
-                                mergedDone = true;
-                            };
-                        };
-                        if !mergedDone {
-                            fieldsAfter.insert(k, FieldLoanEntry { local: owner, field: clone(fe.field), places: clone(fe.places) });
-                        };
+                        d0 = mergeFieldLoanPlaces(&mut fieldsAfter, k, owner, &fe.field, &fe.places, !strong, false);
                     };
                 };
             };
@@ -2297,15 +2351,7 @@ fn updatePlaceFields(
                 field = sf0.field;
                 k = fieldLoanKey(owner, &field);
                 replace = strong && size(&t.steps) = 1;
-                combined = clone(incoming);
-                if !replace {
-                    faIdx = fieldsAfter.lookupIndex(&k);
-                    if faIdx >= 0 {
-                        faRef = fieldsAfter.valueRefAt(faIdx);
-                        combined = concatPlaces(incoming, &(*faRef).places);
-                    };
-                };
-                fieldsAfter.insert(k, FieldLoanEntry { local: owner, field: clone(field), places: sortPlaces(&combined) });
+                d1 = mergeFieldLoanPlaces(&mut fieldsAfter, k, owner, &field, incoming, !replace, true);
             };
         };
     };
@@ -2335,8 +2381,12 @@ fn updatePlaceExtras(
         untracked = [];
         p5i175 = extrasAfter.lookupIndex(&owner);
         if p5i175 >= 0 {
-            loopListp = clone(*extrasAfter.valueRefAt(p5i175)); for p in &loopListp {
-                if !placeListHas(&oldFields, p) { untracked.push(clone(p)); };
+            xs = extrasAfter.valueRefAt(p5i175);
+            for xi in 0..size(xs) {
+                if xi < size(xs) {
+                    p = &get(*xs, xi);
+                    if !placeListHas(&oldFields, p) { untracked.push(clone(*p)); };
+                };
             };
         };
         refs = [];
@@ -2379,8 +2429,10 @@ fn updatePlaceErrors(
     };
     outErrs = appendErrs(outErrs, placeReads(mp, cache, fnInfo, liveNow, pos, st1, [], &prReqs));
 
+    rootTy = localTypeRefOr(fnInfo, root, &mp.intTy);
+    rootIsMutRef = isMutRef(rootTy);
     throughRoots = [];
-    if isMutRef(localTypeOf(fnInfo, root)) { throughRoots = [root]; };
+    if rootIsMutRef { throughRoots = [root]; };
     anc = ancestorsOrSelf(st1, &throughRoots);
     lrows = loanRows(mp, cache, fnInfo, st1);
     for place in targets {
@@ -2389,7 +2441,7 @@ fn updatePlaceErrors(
                 selfOwn = row.refLocal = root && row.mutable && containsPlace(&row.place, place);
                 viaMut = row.hasVia && mutableHolderLoan(mp, fnInfo, st1, row.via, place);
                 viaCellGuard = false;
-                if isMutRef(localTypeOf(fnInfo, root)) && isCellOrPermOrGuardType(mp, localTypeOf(fnInfo, row.refLocal)) {
+                if rootIsMutRef && isCellOrPermOrGuardType(mp, localTypeRefOr(fnInfo, row.refLocal, &mp.intTy)) {
                     for tg in targets {
                         if tg.root = row.refLocal { viaCellGuard = true; };
                     };
@@ -2405,8 +2457,6 @@ fn updatePlaceErrors(
         };
     };
 
-    rootTy = localTypeOf(fnInfo, root);
-    rootIsMutRef = isMutRef(rootTy);
     rootRefInner = if rootIsMutRef && size(rootTy) > 1 { sliceTokens(rootTy, 1, size(rootTy)) } else { [] };
     for h in sortedHeldEntries(st1) {
         hitLost = false;
@@ -2439,14 +2489,20 @@ fn updatePlaceErrors(
     };
 
     if !tag.same("use") && !tag.same("clone") {
-        opWord = textAt(line, rvPos + 1);
-        opOpt = mirIntrinsicFromWord(&opWord);
-        listMut = tag.same("listop") && opOpt is Option::Some && isListMutationIntrinsic((opOpt as Option::Some).value);
-        isSwap = tag.same("listop") && opOpt is Option::Some && (opOpt as Option::Some).value is MirIntrinsic::SwapRef;
+        listMut = false;
+        isSwap = false;
+        if tag.same("listop") {
+            opWord = textStrAt(line, rvPos + 1);
+            opOpt = mirIntrinsicFromStr(&opWord);
+            if opOpt is Option::Some {
+                listMut = isListMutationIntrinsic((opOpt as Option::Some).value);
+                isSwap = (opOpt as Option::Some).value is MirIntrinsic::SwapRef;
+            };
+        };
         mutation = listMut || isSwap;
         anyHolds = false;
         for t in targets {
-            if listMut && size(t.steps) = 0 && !intListContains(&fnInfo.mutBorrowed, t.root) && !intListContains(&fnInfo.borrowed, t.root) && !isRefAt(localTypeOf(fnInfo, t.root), 0) {
+            if listMut && size(t.steps) = 0 && !intListContains(&fnInfo.mutBorrowed, t.root) && !intListContains(&fnInfo.borrowed, t.root) && !isRefAt(localTypeRefOr(fnInfo, t.root, &mp.intTy), 0) {
                 // Direct owned local List/Array mutation tracks loans in extraLoans via assignRefStep.
             } else {
                 pt = projectedPlaceType(mp, fnInfo, t, mutation);
@@ -2513,8 +2569,8 @@ fn assignRefTargets(fnInfo: &FnInfo, st: &MoveState, root: Int, steps: &List<Ste
         bases = [clone((*st.loans.lookupRef(&root)).place)];
         p5i177 = st.extraLoans.lookupIndex(&root);
         if p5i177 >= 0 {
-            more = clone(*st.extraLoans.valueRefAt(p5i177));
-            for p in &more { bases.push(clone(p)); };
+            more = st.extraLoans.valueRefAt(p5i177);
+            for mi in 0..size(more) { if mi < size(more) { bases.push(clone(*(&get(*more, mi)))); }; };
         };
     } else {
         bases = placesOf(st, root);
@@ -2543,9 +2599,12 @@ fn updatePlace(
     rvAcc = rvalueAccesses(line, rvPos);
     rvConsumed = [];
     for a in &rvAcc { if a.consume { rvConsumed.push(a.local); }; };
-    opWord = textAt(line, rvPos + 1);
-    opOpt = mirIntrinsicFromWord(&opWord);
-    mutation = wordIs(line, rvPos, "listop") && opOpt is Option::Some && isListMutationIntrinsic((opOpt as Option::Some).value);
+    mutation = false;
+    if wordIs(line, rvPos, "listop") {
+        opWord = textStrAt(line, rvPos + 1);
+        opOpt = mirIntrinsicFromStr(&opWord);
+        if opOpt is Option::Some { mutation = isListMutationIntrinsic((opOpt as Option::Some).value); };
+    };
     same = [];
     if mutation && collectErrs {
         same = take1Err(lentAndMoved(mp, cache, fnInfo, cx, pos, &st0, String::fromStr("borrowed for this list mutation"), assignRefTargets(fnInfo, &st0, root, &mappedSteps), &rvConsumed, false, []));
@@ -2622,7 +2681,8 @@ fn argPlacesOf(st: &MoveState, l: Int) -> List<Place> ~ {
         out = [clone((*st.loans.valueRefAt(p5i178)).place)];
         p5i179 = st.extraLoans.lookupIndex(&l);
         if p5i179 >= 0 {
-            loopListp = clone(*st.extraLoans.valueRefAt(p5i179)); for p in &loopListp { out.push(clone(p)); };
+            xs = st.extraLoans.valueRefAt(p5i179);
+            for xi in 0..size(xs) { if xi < size(xs) { out.push(clone(*(&get(*xs, xi)))); }; };
         };
         return out;
     };
@@ -2661,8 +2721,8 @@ fn callPreCheckErrors(
         if al.borrowed {
             for q in mayPlacesOf(st, al.local) { lentPlaces.push(clone(q)); };
         } else {
-            alTy = localTypeOf(fnInfo, al.local);
-            if !(skipLocalCloseState && ai = nArgs - 1 && isGhostPermType(mp, &alTy)) {
+            alTy = localTypeRefOr(fnInfo, al.local, &mp.intTy);
+            if !(skipLocalCloseState && ai = nArgs - 1 && isGhostPermType(mp, alTy)) {
                 nonBorrowedLocals.push(al.local);
             };
         };
@@ -2694,14 +2754,15 @@ fn callPreCheckErrors(
             if (ol is Option::Some) {
                 l = (ol as Option::Some).value;
                 anc = ancestorsOrSelf(st, [l]);
-                reb = [];
-                if st.reborrowedThrough.contains(&l) { reb = clone(*st.reborrowedThrough.lookupRef(&l)); };
+                rebIdx = st.reborrowedThrough.lookupIndex(&l);
                 lArgPlaces = argPlacesOf(st, l);
+                lIsMutRef = isMutRef(localTypeRefOr(fnInfo, l, &mp.intTy));
                 for place in &lArgPlaces {
                     for row in &lrows {
-                        if HashSet::contains(&activeBorrowLoans, &row.refLocal) && !HashSet::contains(&anc, &row.refLocal) && !intListContains(&reb, row.refLocal) && overlaps(place, &row.place) {
+                        inReb = rebIdx >= 0 && intListContains(st.reborrowedThrough.valueRefAt(rebIdx), row.refLocal);
+                        if HashSet::contains(&activeBorrowLoans, &row.refLocal) && !HashSet::contains(&anc, &row.refLocal) && !inReb && overlaps(place, &row.place) {
                             viaCellGuard = false;
-                            if isMutRef(localTypeOf(fnInfo, l)) && isCellOrPermOrGuardType(mp, localTypeOf(fnInfo, row.refLocal)) {
+                            if lIsMutRef && isCellOrPermOrGuardType(mp, localTypeRefOr(fnInfo, row.refLocal, &mp.intTy)) {
                                 for ap in &lArgPlaces {
                                     if ap.root = row.refLocal { viaCellGuard = true; };
                                 };
@@ -2880,28 +2941,25 @@ fn callApplyResultState(
         if size(&(*bh).places) > 0 && (*bh).holder != dest && keep {
             p5i180 = stored.parents.lookupIndex(&(*bh).holder);
             if p5i180 >= 0 {
-                merged = unionInts(stored.parents.valueRefAt(p5i180), &(*bh).from);
-                stored.parents.insert((*bh).holder, merged);
+                pMut = stored.parents.valueMutAt(p5i180);
+                merged = unionInts(pMut, &(*bh).from);
+                *pMut = merged;
             } else {
                 stored.parents.insert((*bh).holder, clone((*bh).from));
             };
             p5i181 = stored.extraLoans.lookupIndex(&(*bh).holder);
             if p5i181 >= 0 {
-                merged = unionPlacesList(stored.extraLoans.valueRefAt(p5i181), &(*bh).places);
-                stored.extraLoans.insert((*bh).holder, merged);
+                eMut = stored.extraLoans.valueMutAt(p5i181);
+                merged = unionPlacesList(eMut, &(*bh).places);
+                *eMut = merged;
             } else {
                 stored.extraLoans.insert((*bh).holder, clone((*bh).places));
             };
             if fieldLoansHasLocal(&stored.fieldLoans, (*bh).holder) {
-                let flMap: HashMap<String, FieldLoanEntry> = HashMap::new();
-                for e in stored.fieldLoans.entries() {
-                    if e.value.local = (*bh).holder {
-                        flMap.insert(clone(e.key), FieldLoanEntry { local: e.value.local, field: clone(e.value.field), places: unionPlacesList(&e.value.places, &(*bh).places) });
-                    } else {
-                        flMap.insert(clone(e.key), clone(e.value));
-                    };
+                nFl = stored.fieldLoans.size();
+                for fi in 0..nFl {
+                    dFl = appendFieldLoanAt(&mut stored.fieldLoans, fi, (*bh).holder, &(*bh).places);
                 };
-                dFm = mem::replace(&mut stored.fieldLoans, flMap);
             };
         };
     };
@@ -2915,6 +2973,24 @@ fn callApplyResultState(
         };
     };
     return holdState(mp, cache, fnInfo, cx, pos, exactResult, dest, []);
+};
+fn appendFieldLoanAt(fields: &mut HashMap<String, FieldLoanEntry>, fi: Int, holder: Int, places: &List<Place>) -> Int ~ {
+    if fi >= 0 && fi < (*fields).size() {
+        fe = (*fields).valueMutAt(fi);
+        if (*fe).local = holder {
+            merged = unionPlacesList(&(*fe).places, places);
+            (*fe).places = merged;
+        };
+    };
+    return 0;
+};
+fn calleeModelTagStr<'a>(mp: &MoveProgram, cn: &Str<'a>) -> String ~ {
+    cfi = fnTableIndexStr(&mp.fns, cn);
+    if cfi >= 0 && cfi < size(&mp.fns.items) {
+        fi = &get(mp.fns.items, cfi);
+        return mirModelAttr(&(*fi).meta.attrs);
+    };
+    return String::new();
 };
 fn calleeModelTag(mp: &MoveProgram, callName: &Option<String>) -> String ~ {
     if callName is Option::Some {
@@ -3006,9 +3082,14 @@ fn callPostErrors(
 
     callersHolderErrs = [];
     for bh in boundary {
-        bhTy = localTypeOf(fnInfo, bh.holder);
-        bhInner = if isMutRef(bhTy) { unref(bhTy) } else { clone(bhTy) };
-        bhIsGhostPerm = isCellOrPermType(mp, &bhInner) || wordIs(&bhInner, 0, "block") || wordIs(&bhInner, 0, "blockr");
+        bhTy = localTypeRefOr(fnInfo, bh.holder, &mp.intTy);
+        bhIsGhostPerm = false;
+        if isMutRef(bhTy) {
+            bhInner = unref(bhTy);
+            bhIsGhostPerm = isCellOrPermType(mp, &bhInner) || wordIs(&bhInner, 0, "block") || wordIs(&bhInner, 0, "blockr");
+        } else {
+            bhIsGhostPerm = isCellOrPermType(mp, bhTy) || wordIs(bhTy, 0, "block") || wordIs(bhTy, 0, "blockr");
+        };
         if size(&callersHolderErrs) = 0 && !bhIsGhostPerm && callersPlace(fnInfo, cx, st, Place { root: bh.holder, steps: [] }) {
             heldP = incomingRoot();
             foundNonInc = false;
@@ -3046,7 +3127,7 @@ fn callPostErrors(
             anyFB = false;
             for a in &call.args {
                 ol = operandLocalTok(a);
-                if (ol is Option::Some) && foreignBlockType(mp, cache, localTypeOf(fnInfo, (ol as Option::Some).value)) { anyFB = true; };
+                if (ol is Option::Some) && foreignBlockType(mp, cache, localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy)) { anyFB = true; };
             };
             if anyFB {
                 foreignBlock = [message(fnInfo, pos, clone(shortName).concatStr(" is an extern fn and cannot accept a Block that may hold a reference"))];
@@ -3092,13 +3173,13 @@ fn checkCallTerminator(
     receiver = [];
     calLoc = operandLocalTok(&call.calleeOp);
     if (calLoc is Option::Some) {
-        cty = localTypeOf(fnInfo, (calLoc as Option::Some).value);
-        cInnerAt = if wordIs(&cty, 0, "lref") || wordIs(&cty, 0, "lmutref") { 2 } else { 1 };
-        if isMutRef(&cty) && wordIs(&cty, cInnerAt, "closuremut") {
+        cty = localTypeRefOr(fnInfo, (calLoc as Option::Some).value, &mp.intTy);
+        cInnerAt = if wordIs(cty, 0, "lref") || wordIs(cty, 0, "lmutref") { 2 } else { 1 };
+        if isMutRef(cty) && wordIs(cty, cInnerAt, "closuremut") {
             receiver.push(LoanArgItem { op: clone(call.calleeOp), borrowed: true, mutable: true });
-        } else if isRefAt(&cty, 0) && wordIs(&cty, refInnerAt(&cty, 0), "closure") {
+        } else if isRefAt(cty, 0) && wordIs(cty, refInnerAt(cty, 0), "closure") {
             receiver.push(LoanArgItem { op: clone(call.calleeOp), borrowed: true, mutable: false });
-        } else if wordIs(&cty, 0, "closureonce") {
+        } else if wordIs(cty, 0, "closureonce") {
             receiver.push(LoanArgItem { op: clone(call.calleeOp), borrowed: false, mutable: false });
         };
     };
@@ -3156,7 +3237,7 @@ fn checkCallTerminator(
         for a in &accItems { accF = accessStep(mp, cache, fnInfo, cx, liveNow, pos, false, true, &call.args, false, accF, a); };
         stPrimeF = accF.st;
         declaredF = resultFromArgs(mp, &stPrimeF, &call.calleeOp, &call.args);
-        resultTypeF = localTypeOf(fnInfo, call.dest);
+        resultTypeF = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
         defaultSourcesF = [];
         nDefF = size(&call.args);
         if size(&lent) < nDefF { nDefF = size(&lent); };
@@ -3166,8 +3247,8 @@ fn checkCallTerminator(
                 b = get(&lent, i);
                 ol = operandLocalTok(aOp);
                 if (ol is Option::Some) {
-                    argTy = localTypeOf(fnInfo, (ol as Option::Some).value);
-                    if b || cachedMayHoldRef(mp, cache, &argTy) || cachedMayHoldThreadHandle(mp, cache, &argTy) {
+                    argTy = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
+                    if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) {
                         defaultSourcesF.push(SourceArg { op: clone(aOp), borrowed: b });
                     };
                 };
@@ -3175,7 +3256,7 @@ fn checkCallTerminator(
         };
         sourcesF = [];
         for da in &declaredF { sourcesF.push(clone(da)); };
-        if (size(&declaredF) = 0 && (cachedMayHoldRef(mp, cache, &resultTypeF) || cachedMayHoldThreadHandle(mp, cache, &resultTypeF))) || cachedHoldsPermRefs(mp, cache, &resultTypeF) {
+        if (size(&declaredF) = 0 && (cachedMayHoldRef(mp, cache, resultTypeF) || cachedMayHoldThreadHandle(mp, cache, resultTypeF))) || cachedHoldsPermRefs(mp, cache, resultTypeF) {
             for ds in &defaultSourcesF { sourcesF.push(clone(ds)); };
         };
         for al in &argLocals {
@@ -3183,8 +3264,9 @@ fn checkCallTerminator(
                 pk = placeKey(Place { root: al.local, steps: [] });
                 p5i182f = stPrimeF.moved.lookupIndex(&pk);
                 if p5i182f >= 0 {
-                    old = clone(*stPrimeF.moved.valueRefAt(p5i182f));
-                    stPrimeF.moved.insert(pk, MovedEntry { place: old.place, pos: old.pos, hasVia: true, via: String::fromStr("$forwarded") });
+                    me = stPrimeF.moved.valueMutAt(p5i182f);
+                    (*me).hasVia = true;
+                    (*me).via = String::fromStr("$forwarded");
                 };
             };
         };
@@ -3192,7 +3274,7 @@ fn checkCallTerminator(
         if storingCallee(mp, cache, &callName) {
             returnedFieldsF = returnedArgumentLoans(mp, cache, fnInfo, &returnedFieldsF, &call.calleeOp, &call.args, &lent, &updFlags);
         };
-        finalStF = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFieldsF, call.dest, &resultTypeF, &declaredF, &sourcesF, &boundary, &boundaryKeep);
+        finalStF = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFieldsF, call.dest, resultTypeF, &declaredF, &sourcesF, &boundary, &boundaryKeep);
         return StateErrs { st: finalStF, errs: [] };
     };
     acc = StateErrs { st: clone(st), errs: [] };
@@ -3200,7 +3282,7 @@ fn checkCallTerminator(
     stPrime = acc.st;
 
     declared = resultFromArgs(mp, &stPrime, &call.calleeOp, &call.args);
-    resultType = localTypeOf(fnInfo, call.dest);
+    resultType = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
     defaultSources = [];
     nDef = size(&call.args);
     if size(&lent) < nDef { nDef = size(&lent); };
@@ -3210,8 +3292,8 @@ fn checkCallTerminator(
             b = get(&lent, i);
             ol = operandLocalTok(aOp);
             if (ol is Option::Some) {
-                argTy = localTypeOf(fnInfo, (ol as Option::Some).value);
-                if b || cachedMayHoldRef(mp, cache, &argTy) || cachedMayHoldThreadHandle(mp, cache, &argTy) {
+                argTy = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
+                if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) {
                     defaultSources.push(SourceArg { op: clone(aOp), borrowed: b });
                 };
             };
@@ -3219,14 +3301,14 @@ fn checkCallTerminator(
     };
     sources = [];
     for da in &declared { sources.push(clone(da)); };
-    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, &resultType) || cachedMayHoldThreadHandle(mp, cache, &resultType))) || cachedHoldsPermRefs(mp, cache, &resultType) {
+    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, resultType) || cachedMayHoldThreadHandle(mp, cache, resultType))) || cachedHoldsPermRefs(mp, cache, resultType) {
         for ds in &defaultSources { sources.push(clone(ds)); };
     };
 
     outErrs = [];
     if collectErrs {
         pre = callPreCheckErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &call, &loanArgs, &argLocals, &updLocals);
-        postErrs = callPostErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &stPrime, &call, &callName, &calLoc, &argLocals, &updLocals, &boundary, &sources, &resultType);
+        postErrs = callPostErrors(mp, cache, fnInfo, cx, liveNow, pos, &st, &stPrime, &call, &callName, &calLoc, &argLocals, &updLocals, &boundary, &sources, resultType);
         outErrs = take1Err(&pre.conflicts);
         outErrs = appendErrs(outErrs, take1Err(&pre.readAndUpdated));
         outErrs = appendErrs(outErrs, &acc.errs);
@@ -3237,17 +3319,17 @@ fn checkCallTerminator(
         if cx.hasDropSelf && call.dest = cx.dropSelf {
             outErrs.push(message(fnInfo, pos, String::fromStr("self cannot be reassigned inside Drop::drop")));
         };
-        if modelTag.eqStr("boxUnbox") && call.dest != 0 && !isCopyType(&cx.copies, mp, &resultType) && cx.defsCount.lookup(&call.dest, 0) > 1 {
+        if modelTag.eqStr("boxUnbox") && call.dest != 0 && !isCopyType(&cx.copies, mp, resultType) && cx.defsCount.lookup(&call.dest, 0) > 1 {
             if size(&call.args) >= 1 {
                 olBox = operandLocalTok(get(&call.args, 0));
                 if olBox is Option::Some {
                     boxSrc = (olBox as Option::Some).value;
                     if !cx.allViewLocals.contains(&call.dest) && !cx.consumingBoxBlocks.contains(&blockId) && (HashSet::contains(&cx.lent, &boxSrc) || HashSet::contains(liveNow, &boxSrc)) {
-                        if cachedHoldsDrop(mp, cache, &cx.drops, &resultType) {
+                        if cachedHoldsDrop(mp, cache, &cx.drops, resultType) {
                             txt = describeLocal(fnInfo, call.dest).concatStr(" looks at ").concat(describeLocal(fnInfo, boxSrc))
                                 .concatStr(", which holds a value with a drop, and is given a value elsewhere too: a look at a value with a drop is made in place, so give it a name of its own");
                             outErrs.push(message(fnInfo, pos, &txt));
-                        } else if ownsHeap(mp, &resultType) {
+                        } else if ownsHeap(mp, resultType) {
                             txt = describeLocal(fnInfo, call.dest).concatStr(" looks at ").concat(describeLocal(fnInfo, boxSrc))
                                 .concatStr(", and is given a value elsewhere too: give the view a name of its own, or write clone(...)");
                             outErrs.push(message(fnInfo, pos, &txt));
@@ -3263,8 +3345,9 @@ fn checkCallTerminator(
             pk = placeKey(Place { root: al.local, steps: [] });
             p5i182 = stPrime.moved.lookupIndex(&pk);
             if p5i182 >= 0 {
-                old = clone(*stPrime.moved.valueRefAt(p5i182));
-                stPrime.moved.insert(pk, MovedEntry { place: old.place, pos: old.pos, hasVia: true, via: String::fromStr("$forwarded") });
+                me = stPrime.moved.valueMutAt(p5i182);
+                (*me).hasVia = true;
+                (*me).via = String::fromStr("$forwarded");
             };
         };
     };
@@ -3272,7 +3355,7 @@ fn checkCallTerminator(
     if storingCallee(mp, cache, &callName) {
         returnedFields = returnedArgumentLoans(mp, cache, fnInfo, &returnedFields, &call.calleeOp, &call.args, &lent, &updFlags);
     };
-    finalSt = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFields, call.dest, &resultType, &declared, &sources, &boundary, &boundaryKeep);
+    finalSt = callApplyResultState(mp, cache, fnInfo, cx, pos, returnedFields, call.dest, resultType, &declared, &sources, &boundary, &boundaryKeep);
     if isReadOutModel && size(&call.args) >= 1 {
         olSrc = operandLocalTok(get(&call.args, 0));
         if olSrc is Option::Some {
@@ -3280,13 +3363,15 @@ fn checkCallTerminator(
             srcLoans = loansOfState(&st, srcLoc);
             clearedFl = removeFieldLoansFor(&finalSt.fieldLoans, call.dest);
             baseLoans = clone(finalSt.loans); baseLoans.remove(&call.dest);
-            ro = readOutLoanRule(mp, cache, &resultType, pos, call.dest, &finalSt.loans, &baseLoans, &finalSt.extraLoans, &clearedFl, &srcLoans);
-            finalSt = MoveState { loans: ro.loans, extraLoans: ro.extras, fieldLoans: ro.fields, ..finalSt };
+            ro = readOutLoanRule(mp, cache, resultType, pos, call.dest, &finalSt.loans, &baseLoans, &finalSt.extraLoans, &clearedFl, &srcLoans);
+            finalSt.loans = ro.loans;
+            finalSt.extraLoans = ro.extras;
+            finalSt.fieldLoans = ro.fields;
             if isReferenceLocal(fnInfo, call.dest) && size(&srcLoans) > 0 {
                 rp = readOutParents(fnInfo, &st, srcLoc);
                 finalSt.parents.insert(call.dest, nubInts(&rp));
             };
-            if modelTag.eqStr("boxUnbox") && !isCopyType(&cx.copies, mp, &resultType) && !cx.consumingBoxBlocks.contains(&blockId) {
+            if modelTag.eqStr("boxUnbox") && !isCopyType(&cx.copies, mp, resultType) && !cx.consumingBoxBlocks.contains(&blockId) {
                 finalSt = defineState(finalSt, call.dest, placesOf(&st, srcLoc));
             };
             if !modelTag.eqStr("boxUnbox") && sharedThrough(fnInfo, &st, srcLoc) {
@@ -3300,15 +3385,22 @@ fn checkCallTerminator(
         } else if modelTag.eqStr("seqFirstRef") {
             elemStep = Step::SElem { hasIdx: true, idx: String::fromStr("0") };
         };
-        if finalSt.loans.contains(&call.dest) {
-            curLoan = clone(*finalSt.loans.lookupRef(&call.dest));
-            finalSt.loans.insert(call.dest, Loan { place: Place { root: curLoan.place.root, steps: concatSteps(&curLoan.place.steps, [clone(elemStep)]) }, mutable: curLoan.mutable, pos: curLoan.pos });
-            if finalSt.extraLoans.contains(&call.dest) {
+        lIdx = finalSt.loans.lookupIndex(&call.dest);
+        if lIdx >= 0 {
+            curLoan = finalSt.loans.valueMutAt(lIdx);
+            newSteps = concatSteps(&(*curLoan).place.steps, [clone(elemStep)]);
+            (*curLoan).place.steps = newSteps;
+            exIdx = finalSt.extraLoans.lookupIndex(&call.dest);
+            if exIdx >= 0 {
+                exMut = finalSt.extraLoans.valueMutAt(exIdx);
                 newEx = [];
-                for ep in clone(*finalSt.extraLoans.lookupRef(&call.dest)) {
-                    newEx.push(Place { root: ep.root, steps: concatSteps(&ep.steps, [clone(elemStep)]) });
+                for ei in 0..size(exMut) {
+                    if ei < size(exMut) {
+                        ep = &get(*exMut, ei);
+                        newEx.push(Place { root: (*ep).root, steps: concatSteps(&(*ep).steps, [clone(elemStep)]) });
+                    };
                 };
-                finalSt.extraLoans.insert(call.dest, newEx);
+                *exMut = newEx;
             };
         } else if size(&call.args) >= 1 {
             olL = operandLocalTok(get(&call.args, 0));
@@ -3341,12 +3433,13 @@ fn checkReturnTerminator(
         acc = accessStep(mp, cache, fnInfo, cx, liveNow, pos, true, false, [], false, acc, AccessItem { local: 0, steps: [], consume: true });
     };
     ownReturned = [];
-    if fnInfo.locals.contains(0) && (cachedMayHoldRef(mp, cache, localTypeOf(fnInfo, 0)) || st.extraLoans.contains(0)) {
+    if fnInfo.locals.contains(0) && (cachedMayHoldRef(mp, cache, localTypeRefOr(fnInfo, 0, &mp.intTy)) || st.extraLoans.contains(0)) {
         ps = [];
         if st.loans.contains(0) { ps.push(clone((*st.loans.lookupRef(0)).place)); };
         p5i183 = st.extraLoans.lookupIndex(0);
         if p5i183 >= 0 {
-            loopListp = clone(*st.extraLoans.valueRefAt(p5i183)); for p in &loopListp { ps.push(clone(p)); };
+            xs = st.extraLoans.valueRefAt(p5i183);
+            for xi in 0..size(xs) { if xi < size(xs) { ps.push(clone(*(&get(*xs, xi)))); }; };
         };
         for fe in sortedFieldLoanEntries(&st) {
             if fe.local = 0 {
@@ -3464,7 +3557,7 @@ fn runBlock(
             } else if wordIs(row, 0, "peek") {
                 if collectErrs {
                     d = integerAt(row, 1).unwrapOr(0);
-                    if cachedMayHoldRef(mp, cache, localTypeOf(fnInfo, d)) {
+                    if cachedMayHoldRef(mp, cache, localTypeRefOr(fnInfo, d, &mp.intTy)) {
                         errs.push(unmodelledLoan(fnInfo, &pos, d));
                     };
                 };
@@ -3475,11 +3568,20 @@ fn runBlock(
     termRes = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, st, block.id, term);
     return StateErrs { st: termRes.st, errs: appendErrs(errs, &termRes.errs) };
 };
+fn bumpIntCount(counts: &mut HashMap<Int, Int>, k: Int) -> Int ~ {
+    ci = (*counts).lookupIndex(&k);
+    if ci >= 0 {
+        cv = (*counts).valueMutAt(ci);
+        *cv = *cv + 1;
+    } else {
+        (*counts).insert(k, 1);
+    };
+    return 0;
+};
 fn computeDefsCount(fnInfo: &FnInfo) -> HashMap<Int, Int> ~ {
     let counts: HashMap<Int, Int> = HashMap::new();
     for p in &fnInfo.params {
-        c = counts.lookup(&p, 0);
-        counts.insert(p, c + 1);
+        d0 = bumpIntCount(&mut counts, p);
     };
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
@@ -3489,16 +3591,14 @@ fn computeDefsCount(fnInfo: &FnInfo) -> HashMap<Int, Int> ~ {
                     row = get(&blk.lines, i);
                     if wordIs(row, 0, "assign") {
                         d = integerAt(row, 1).unwrapOr(0);
-                        c = counts.lookup(&d, 0);
-                counts.insert(d, c + 1);
+                        d1 = bumpIntCount(&mut counts, d);
                     };
                 };
             };
             term = get(&blk.lines, n - 1);
             if wordIs(term, 0, "call") {
                 call = parseCallTerm(term);
-                c = counts.lookup(&call.dest, 0);
-            counts.insert(call.dest, c + 1);
+                d2 = bumpIntCount(&mut counts, call.dest);
             };
         };
     };
@@ -3518,8 +3618,8 @@ fn buildEntryState(
     let entryHeld: HashMap<String, HeldEntry> = HashMap::new();
     for p in &fnInfo.params {
         if !HashSet::contains(&cx.lent, &p) {
-            pTy = localTypeOf(fnInfo, p);
-            lpIdx = cachedLinearPartsIndex(cache, &pTy);
+            pTy = localTypeRefOr(fnInfo, p, &mp.intTy);
+            lpIdx = cachedLinearPartsIndex(cache, pTy);
             if lpIdx >= 0 && lpIdx < cache.linearParts.size() {
                 lps = cache.linearParts.valueRefAt(lpIdx);
                 for li in 0..size(*lps) {
@@ -3529,7 +3629,7 @@ fn buildEntryState(
                     };
                 };
             } else if lpIdx < 0 - 1 {
-                for steps in linearParts(mp, linearTypes, drops, &pTy) {
+                for steps in linearParts(mp, linearTypes, drops, pTy) {
                     pl = Place { root: p, steps: clone(steps) };
                     entryHeld.insert(placeKey(&pl), HeldEntry { place: pl, pos: noPos() });
                 };
@@ -3538,7 +3638,7 @@ fn buildEntryState(
     };
     if hasDropSelf {
         dropsWithoutOwner = clone(drops); dropsWithoutOwner.remove(dropOwnerBase);
-        for steps in linearParts(mp, linearTypes, &dropsWithoutOwner, localTypeOf(fnInfo, dropSelf)) {
+        for steps in linearParts(mp, linearTypes, &dropsWithoutOwner, localTypeRefOr(fnInfo, dropSelf, &mp.intTy)) {
             if size(steps) > 0 {
                 pl = Place { root: dropSelf, steps: clone(steps) };
                 entryHeld.insert(placeKey(&pl), HeldEntry { place: pl, pos: noPos() });
@@ -3549,9 +3649,9 @@ fn buildEntryState(
     let incomingExtras: HashMap<Int, List<Place>> = HashMap::new();
     incRoot = [incomingRoot()];
     for p in &fnInfo.params {
-        pty = localTypeOf(fnInfo, p);
-        incomingFields = putRefFieldLoans(mp, cache, &pty, incomingFields, p, &incRoot);
-        if cachedRefContents(mp, cache, &pty) {
+        pty = localTypeRefOr(fnInfo, p, &mp.intTy);
+        incomingFields = putRefFieldLoans(mp, cache, pty, incomingFields, p, &incRoot);
+        if cachedRefContents(mp, cache, pty) {
             incomingExtras.insert(p, clone(incRoot));
         };
     };
