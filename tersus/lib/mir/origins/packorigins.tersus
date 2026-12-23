@@ -1,0 +1,260 @@
+import std::core::types { Option };
+import data::defs::defs { DefEntry, defKindIsFn };
+import data::codec::codec { Token, pushQuotedBytes, pushIntDigits };
+import mir::copies::keys { sameTokens, pushCopyKeyTypeTokens };
+import mir::full::full { FullProgram, FullFunction, FullRecord, fullFunctionHasDuplicateLocal, functionHasSendPack };
+import mir::full::tokens { integerAt, quotedAt, textAt, tokenLine, wordIs };
+import mir::mono::functions { monoGeneric };
+
+struct WorkerPackSite {
+    pub functionName: String,
+    pub functionLineage: List<Int>,
+    pub thunkLineage: List<Int>,
+    pub block: Int,
+    pub target: Int,
+    pub row: List<Token>,
+    pub capture: FullRecord,
+    pub destination: FullRecord
+};
+impl Clone for WorkerPackSite { };
+
+struct PackOriginIndex {
+    pub defsByName: HashMap<String, Int>,
+    pub bodiesByName: HashMap<String, Int>,
+    pub duplicateBodies: HashSet<Int>,
+    pub linkedRoots: HashSet<Int>,
+    pub requireLinkedRoot: Bool
+};
+fn indexPackBody(index: &mut PackOriginIndex, seen: &mut HashSet<Int>, defs: &List<DefEntry>, f: &FullFunction) -> Int ~ {
+    fname = textAt(&f.header, 1);
+    id = f.defId;
+    if !(*seen).insert(id) { (*index).duplicateBodies.insert(id); };
+    if (*index).bodiesByName.contains(&fname) {
+        (*index).bodiesByName.insert(fname, 0 - 1);
+        return 0;
+    };
+    if id < 0 || id >= size(defs) || id != f.meta.defId || (*index).defsByName.lookup(&fname, 0 - 1) != id || size(&f.blocks) = 0 {
+        (*index).bodiesByName.insert(fname, 0 - 1);
+        return 0;
+    };
+    (*index).bodiesByName.insert(fname, id);
+    if !f.meta.isCopy && !f.meta.isMono && f.meta.spanLine > 0 && f.meta.spanCol > 0 {
+        d = get(defs, id);
+        if d.originDef = 0 - 1 && d.span.line = f.meta.spanLine && d.span.col = f.meta.spanCol { (*index).linkedRoots.insert(id); };
+    };
+    return 0;
+};
+fn packOriginIndex(p: &FullProgram, requireLinkedRoot: Bool) -> PackOriginIndex ~ {
+    let defs: HashMap<String, Int> = HashMap::withCapacity(size(&p.defs));
+    let seenDefs: HashSet<Int> = HashSet::new();
+    let duplicateDefs: HashSet<Int> = HashSet::new();
+    for d in &p.defs { if !seenDefs.insert(d.id) { duplicateDefs.insert(d.id); }; };
+    for i in 0..size(&p.defs) {
+        d = get(&p.defs, i);
+        if defKindIsFn(d.kind) {
+            id = if defs.contains(&d.canonicalName) || d.id != i || duplicateDefs.contains(&d.id) { 0 - 1 } else { i };
+            defs.insert(clone(d.canonicalName), id);
+        };
+    };
+    index = PackOriginIndex {
+        defsByName: defs, bodiesByName: HashMap::withCapacity(size(&p.functions) + 1),
+        duplicateBodies: HashSet::new(), linkedRoots: HashSet::new(), requireLinkedRoot: requireLinkedRoot
+    };
+    let seen: HashSet<Int> = HashSet::new();
+    dc0 = indexPackBody(&mut index, &mut seen, &p.defs, &p.entry);
+    for f in &p.functions { dc1 = indexPackBody(&mut index, &mut seen, &p.defs, f); };
+    return index;
+};
+fn packOriginLineage(defs: &List<DefEntry>, index: &PackOriginIndex, expected: &String) -> List<Int> ~ {
+    id = index.bodiesByName.lookup(expected, 0 - 1);
+    if id < 0 || index.duplicateBodies.contains(&id) { return []; };
+    chain = [];
+    pos = id;
+    while pos >= 0 && pos < size(defs) && size(&chain) < 8 ~ {
+        d = get(defs, pos);
+        if d.id != pos || !defKindIsFn(d.kind) || index.defsByName.lookup(&d.canonicalName, 0 - 1) != pos || index.duplicateBodies.contains(&pos) { return []; };
+        for prior in &chain { if prior = pos { return []; }; };
+        chain.push(pos);
+        if d.originDef = 0 - 1 {
+            // registerMonoFnDef's missing-base fallback has no source span or original body.
+            if d.span.line <= 0 || d.span.col <= 0 { return []; };
+            if index.requireLinkedRoot && (!index.linkedRoots.contains(&pos) || index.bodiesByName.lookup(&d.canonicalName, 0 - 1) != pos) { return []; };
+            return chain;
+        };
+        pos = d.originDef;
+    };
+    return [];
+};
+
+fn appendWorkerPackSites(defs: &List<DefEntry>, index: &PackOriginIndex, f: &FullFunction, sitesIn: List<WorkerPackSite>) -> List<WorkerPackSite> ~ {
+    if !functionHasSendPack(f) || fullFunctionHasDuplicateLocal(f) || monoGeneric(f) { return sitesIn; };
+    fname = textAt(&f.header, 1);
+    fnChain = packOriginLineage(defs, index, &fname);
+    if size(&fnChain) = 0 { return sitesIn; };
+    let locals: HashMap<Int, Int> = HashMap::withCapacity(size(&f.locals));
+    for i in 0..size(&f.locals) {
+        r = get(&f.locals, i);
+        id = integerAt(&r.tokens, 1).unwrapOr(0 - 1);
+        if id >= 0 { locals.insert(id, i); };
+    };
+    let blocks: HashSet<Int> = HashSet::new();
+    let seenTargets: HashSet<Int> = HashSet::new();
+    let ambiguous: HashSet<Int> = HashSet::new();
+    for b in &f.blocks {
+        if !blocks.insert(b.id) { return sitesIn; };
+        for row in &b.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") {
+                dst = integerAt(row, 1).unwrapOr(0 - 1);
+                if !seenTargets.insert(dst) { ambiguous.insert(dst); };
+            };
+        };
+    };
+    sites = sitesIn;
+    for b in &f.blocks {
+        for row in &b.lines {
+            if size(row) = 8 && wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") && wordIs(row, 3, "move")
+                && wordIs(row, 5, "const") && wordIs(row, 6, "fn") && quotedAt(row, 7) {
+                dst = integerAt(row, 1).unwrapOr(0 - 1);
+                cap = integerAt(row, 4).unwrapOr(0 - 1);
+                di = locals.lookup(&dst, 0 - 1);
+                ci = locals.lookup(&cap, 0 - 1);
+                if !ambiguous.contains(&dst) && di >= 0 && di < size(&f.locals) && ci >= 0 && ci < size(&f.locals) {
+                    dest = get(&f.locals, di);
+                    at = if wordIs(&dest.tokens, 3, "some") { 5 } else { 4 };
+                    if wordIs(&dest.tokens, at, "sendclosureonce") {
+                        thunk = textAt(row, 7);
+                        thunkChain = packOriginLineage(defs, index, &thunk);
+                        if size(&thunkChain) > 0 {
+                            sites.push(WorkerPackSite {
+                                functionName: clone(fname), functionLineage: clone(fnChain), thunkLineage: thunkChain,
+                                block: b.id, target: dst, row: clone(row),
+                                capture: clone(get(&f.locals, ci)), destination: clone(dest)
+                            });
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return sites;
+};
+
+fn workerPackSitesAt(p: &FullProgram, requireLinkedRoot: Bool) -> List<WorkerPackSite> ~ {
+    index = packOriginIndex(p, requireLinkedRoot);
+    sites = appendWorkerPackSites(&p.defs, &index, &p.entry, []);
+    for f in &p.functions { sites = appendWorkerPackSites(&p.defs, &index, f, sites); };
+    return sites;
+};
+fn workerPackSites(p: &FullProgram) -> List<WorkerPackSite> ~ {
+    return workerPackSitesAt(p, true);
+};
+fn runtimeWorkerPackSites(p: &FullProgram) -> List<WorkerPackSite> ~ {
+    return workerPackSitesAt(p, false);
+};
+
+fn sameWorkerPackSite(a: &WorkerPackSite, b: &WorkerPackSite) -> Bool ~ {
+    return a.functionLineage = b.functionLineage && a.block = b.block && a.target = b.target;
+};
+fn workerPackSiteCount(sites: &List<WorkerPackSite>, site: &WorkerPackSite) -> Int ~ {
+    n = 0;
+    for s in sites { if sameWorkerPackSite(s, site) { n = n + 1; }; };
+    return n;
+};
+fn sameWorkerPackOperation(a: &WorkerPackSite, b: &WorkerPackSite) -> Bool ~ {
+    return sameWorkerPackSite(a, b) && a.functionName = b.functionName && a.thunkLineage = b.thunkLineage && sameTokens(&a.row, &b.row);
+};
+
+fn lineageWasGenerated(lineage: &List<Int>, generated: &HashSet<Int>) -> Bool ~ {
+    for id in lineage { if generated.contains(&id) { return true; }; };
+    return false;
+};
+
+// A reused DefId can belong to a coalesced specialization, not the original function body.
+fn stableSpecializedPackSites(before: &List<WorkerPackSite>, after: &List<WorkerPackSite>, generatedDefs: &List<Int>) -> List<WorkerPackSite> ~ {
+    let generated: HashSet<Int> = HashSet::withCapacity(size(generatedDefs));
+    for id in generatedDefs { generated.insert(id); };
+    out = [];
+    for s in before {
+        if size(&s.functionLineage) > 0 && size(&s.thunkLineage) > 0 && !lineageWasGenerated(&s.functionLineage, &generated) && !lineageWasGenerated(&s.thunkLineage, &generated)
+            && workerPackSiteCount(before, s) = 1 && workerPackSiteCount(after, s) = 1 {
+            for c in after {
+                if sameWorkerPackOperation(s, c) && sameTokens(&s.capture.tokens, &c.capture.tokens) && sameTokens(&s.destination.tokens, &c.destination.tokens) {
+                    out.push(clone(c));
+                };
+            };
+        };
+    };
+    return out;
+};
+
+// Encode the operation, not its operand declarations: storage lowering may change those.
+fn workerPackOperationKey(s: &WorkerPackSite) -> String ~ {
+    key = String::new();
+    d0 = pushQuotedBytes(&mut key, &s.functionName);
+    d1 = pushIntDigits(&mut key, s.block);
+    d2 = key.pushByte(toByte(58));
+    d3 = pushIntDigits(&mut key, s.target);
+    for id in &s.functionLineage {
+        ds = key.pushByte(toByte(58));
+        di = pushIntDigits(&mut key, id);
+    };
+    d4 = key.pushByte(toByte(59));
+    for id in &s.thunkLineage {
+        ds = key.pushByte(toByte(58));
+        di = pushIntDigits(&mut key, id);
+    };
+    d5 = key.pushByte(toByte(59));
+    d6 = pushCopyKeyTypeTokens(&mut key, &s.row);
+    out = String::new();
+    d7 = pushQuotedBytes(&mut out, &key);
+    return out;
+};
+
+fn workerPackOriginKeys(sites: &List<WorkerPackSite>) -> String ~ {
+    out = String::new();
+    for s in sites {
+        key = workerPackOperationKey(s);
+        dk = out.pushStr(&key);
+        dn = out.pushByte(toByte(10));
+    };
+    return out;
+};
+
+fn matchingWorkerPackOrigins(source: &List<WorkerPackSite>, keys: &List<String>) -> List<WorkerPackSite> ~ {
+    let known: HashSet<String> = HashSet::withCapacity(size(keys));
+    for key in keys { known.insert(clone(key)); };
+    sites = [];
+    for s in source {
+        if workerPackSiteCount(source, s) = 1 {
+            key = workerPackOperationKey(s);
+            if known.contains(&key) { sites.push(clone(s)); };
+        };
+    };
+    return sites;
+};
+
+fn printWorkerPackOrigins(sites: &List<WorkerPackSite>) -> Int ~ {
+    for s in sites {
+        d0 = "pack-origin ".printError();
+        d1 = s.functionName.printError();
+        for id in &s.functionLineage {
+            d2 = " def ".printError();
+            idText = String::fromInt(id);
+            d3 = idText.printError();
+        };
+        d4 = " block ".printError();
+        blockText = String::fromInt(s.block);
+        d5 = blockText.printError();
+        d6 = " ".printError();
+        rowText = tokenLine(&s.row);
+        d7 = rowText.printError();
+        d8 = " | ".printError();
+        captureText = tokenLine(&s.capture.tokens);
+        d9 = captureText.printError();
+        d10 = " | ".printError();
+        destinationText = tokenLine(&s.destination.tokens);
+        d11 = destinationText.printError();
+        d12 = "\n".printError();
+    };
+    return 0;
+};
