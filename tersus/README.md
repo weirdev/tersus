@@ -32,9 +32,9 @@ Keep `TERSUS_RUNTIME_SEED_FILE` exported if `runtime.ll` is outside `bootstrap/`
 Use `--compiler PATH` to test another binary. The runner sets `TERSUS_ROOT` and
 `TERSUS_BIN` for child processes and inherits `TERSUS_CACHE_DIR` if set.
 
-[`scripts/run_integration.py`](scripts/run_integration.py) defines the 48 top-level
+[`scripts/run_integration.py`](scripts/run_integration.py) defines the 49 top-level
 invocations in eight CI buckets, including the allocation and raw-task source
-checks and all three parts of the flat-pattern script. List them without a
+checks, all three parts of the flat-pattern script, and the impl-header script. List them without a
 compiler, select one or more exact names, or replay a GitHub Actions bucket:
 
 ```sh
