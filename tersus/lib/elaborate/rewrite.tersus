@@ -1,6 +1,6 @@
 import std::core::types { Option };
 import data::ast::ast { AstArg, AstAssocConstraint, AstAttrArg, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstStatement, AstTermination, AstValidation, AstValue, AstWherePred };
-import data::codec::codec { catStrS, catSStr, GenericArg, Parsed, Region, Size, Type, boxedClosureKeyOfType, catStrings, renderRegionForName, renderSizeForName, renderTypeForName, isSuperTraitName, superTraitBase, renderLifetimeForName };
+import data::codec::codec { typeAt, typeToTokens, sizeAt, sizeToTokens, pushTokens, catStrS, catSStr, GenericArg, Parsed, Region, Size, Type, boxedClosureKeyOfType, catStrings, renderRegionForName, renderSizeForName, renderTypeForName, isSuperTraitName, superTraitBase, renderLifetimeForName };
 import elaborate::builtintable { isQualifiedBuiltinSurface };
 import elaborate::core { baseNameOf };
 import elaborate::records { flatArms, flatBindings, listItems, nameText, nativeFn, nodeIn };
@@ -15,7 +15,7 @@ import elaborate::traits { implFunctionName, implFunctionPart };
 struct Canon { pub on: Bool, pub locals: HashSet<String>, pub prefix: String };
 impl Clone for Canon { };
 
-struct Rw { pub nodes: List<AstNode>, pub m: Maps, pub cn: Canon, pub bound: HashSet<String>, pub params: HashSet<String>, pub ok: Bool, pub msg: String };
+struct Rw { pub headerReceivers: HashMap<Int, Int>, pub nodes: List<AstNode>, pub m: Maps, pub cn: Canon, pub bound: HashSet<String>, pub params: HashSet<String>, pub ok: Bool, pub msg: String };
 fn rwFail(rw: Rw, msg: String) -> Rw ~ {
     if !rw.ok { return rw; };
     rw.ok = false; rw.msg = msg; return rw;
@@ -255,7 +255,60 @@ fn bindStorageType(t: &Type, list: &String, rawCell: &String, cellPerm: &String)
 fn storageBound(t: &Type, list: &String, rawCell: &String, cellPerm: &String) -> Parsed<Type> ~ {
     return Parsed<Type> { out: Option::Some { value: bindStorageType(t, list, rawCell, cellPerm) }, pos: 0 };
 };
-fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
+struct RwSz { pub ok: Bool, pub changed: Bool, pub sz: Size, pub msg: String };
+fn rwSzOk(sz: Size, changed: Bool) -> RwSz ~ { return RwSz { ok: true, changed: changed, sz: sz, msg: String::new() }; };
+fn rwSzFail(msg: String) -> RwSz ~ { return RwSz { ok: false, changed: false, sz: Size::SConst { n: 0 }, msg: msg }; };
+fn rwHeaderSize(m: &Maps, cn: &Canon, params: &HashSet<String>, sz: &Size) -> RwSz ~ {
+    if sz is Size::SParam {
+        name = (sz as Size::SParam).name;
+        if params.contains(&name) { return rwSzOk(clone(sz), false); };
+        i = m.fns.lookupIndex(&name);
+        if i >= 0 {
+            next = clone(*m.fns.valueRefAt(i));
+            return rwSzOk(Size::SParam { name: clone(next) }, next != name);
+        };
+        return rwSzOk(clone(sz), false);
+    };
+    if !(sz is Size::SAssoc) { return rwSzOk(clone(sz), false); };
+    a = sz as Size::SAssoc;
+    if size(&a.selfTokens) = 0 { return rwSzOk(clone(sz), false); };
+    parsed = typeAt(&a.selfTokens, 0);
+    if parsed.out is Option::None { return rwSzOk(clone(sz), false); };
+    owner = (parsed.out as Option::Some).value;
+    // file::N and A::WIDTH share a parse. Only a covered value path is a file alias.
+    if owner is Type::TNamed && size((owner as Type::TNamed).args) = 0 && size(&a.traitName.bytes) = 0 && size(&a.traitArgs) = 0 {
+        base = (owner as Type::TNamed).base;
+        path = catStrings(catSStr(clone(base), "::"), clone(a.assoc));
+        i = m.fns.lookupIndex(&path);
+        if !params.contains(&base) && i >= 0 { return rwSzOk(Size::SParam { name: clone(*m.fns.valueRefAt(i)) }, true); };
+    };
+    x = rwType(m, cn, params, true, &owner);
+    if !x.ok { return rwSzFail(x.msg); };
+    rows = [];
+    for row in &a.traitArgs {
+        if size(row) > 1 && get(row, 0).text.eqStr("type") {
+            t = typeAt(row, 1);
+            if t.out is Option::None { return rwSzOk(clone(sz), false); };
+            ty = (t.out as Option::Some).value;
+            y = rwType(m, cn, params, true, &ty);
+            if !y.ok { return rwSzFail(y.msg); };
+            tokens = typeToTokens(&y.ty);
+            rows.push(pushTokens([clone(get(row, 0))], &tokens));
+        } else if size(row) > 1 && get(row, 0).text.eqStr("size") {
+            v = sizeAt(row, 1);
+            if v.out is Option::None { return rwSzOk(clone(sz), false); };
+            inner = (v.out as Option::Some).value;
+            z = rwHeaderSize(m, cn, params, &inner);
+            if !z.ok { return z; };
+            tokens = sizeToTokens(&z.sz);
+            rows.push(pushTokens([clone(get(row, 0))], &tokens));
+        } else { rows.push(clone(row)); };
+    };
+    res = Size::SAssoc { selfTokens: typeToTokens(&x.ty), traitDef: a.traitDef, traitName: traitTarget(m, &a.traitName), traitArgs: rows, assoc: clone(a.assoc) };
+    changed = res != *sz;
+    return rwSzOk(res, changed);
+};
+fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, resolveSizes: Bool, t: &Type) -> RwTy ~ {
     match t {
         Type::TInt => { return rwTyOk(Type::TInt, false); },
         Type::TByte => { return rwTyOk(Type::TByte, false); },
@@ -263,50 +316,53 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
         Type::TWord { kind: kind } => { return rwTyOk(Type::TWord { kind: kind }, false); },
         Type::TFloat { kind: kind } => { return rwTyOk(Type::TFloat { kind: kind }, false); },
         Type::TRef { inner: e, lt: lt } => {
-            x = rwType(m, cn, params, &*e);
+            x = rwType(m, cn, params, resolveSizes, &*e);
             if !x.ok { return x; };
             return rwTyOk(Type::TRef { inner: Box::new(x.ty), lt: clone(lt) }, x.changed);
         },
         Type::TMutRef { inner: e, lt: lt } => {
-            x = rwType(m, cn, params, &*e);
+            x = rwType(m, cn, params, resolveSizes, &*e);
             if !x.ok { return x; };
             return rwTyOk(Type::TMutRef { inner: Box::new(x.ty), lt: clone(lt) }, x.changed);
         },
         Type::TAddr { inner: e } => {
-            x = rwType(m, cn, params, &*e);
+            x = rwType(m, cn, params, resolveSizes, &*e);
             if !x.ok { return x; };
             return rwTyOk(Type::TAddr { inner: Box::new(x.ty) }, x.changed);
         },
         Type::TBlock { inner: e, region: rg } => {
-            x = rwType(m, cn, params, &*e);
+            x = rwType(m, cn, params, resolveSizes, &*e);
             if !x.ok { return x; };
             return rwTyOk(Type::TBlock { inner: Box::new(x.ty), region: clone(rg) }, x.changed);
         },
         Type::TUninit { inner: e } => {
-            x = rwType(m, cn, params, &*e);
+            x = rwType(m, cn, params, resolveSizes, &*e);
             if !x.ok { return x; };
             return rwTyOk(Type::TUninit { inner: Box::new(x.ty) }, x.changed);
         },
         Type::TArray { elem: e, size: s } => {
-            x = rwType(m, cn, params, &*e);
+            x = rwType(m, cn, params, resolveSizes, &*e);
             if !x.ok { return x; };
-            return rwTyOk(Type::TArray { elem: Box::new(x.ty), size: clone(s) }, x.changed);
+            if !resolveSizes { return rwTyOk(Type::TArray { elem: Box::new(x.ty), size: clone(s) }, x.changed); };
+            z = rwHeaderSize(m, cn, params, s);
+            if !z.ok { return rwTyFail(z.msg); };
+            return rwTyOk(Type::TArray { elem: Box::new(x.ty), size: z.sz }, x.changed || z.changed);
         },
         Type::TFn { args: args, ret: r } => {
             outArgs = [];
             changed = false;
             for a in args {
-                x = rwType(m, cn, params, a);
+                x = rwType(m, cn, params, resolveSizes, a);
                 if !x.ok { return x; };
                 changed = changed || x.changed;
                 outArgs.push(x.ty);
             };
-            xr = rwType(m, cn, params, &*r);
+            xr = rwType(m, cn, params, resolveSizes, &*r);
             if !xr.ok { return xr; };
             return rwTyOk(Type::TFn { args: outArgs, ret: Box::new(xr.ty) }, changed || xr.changed);
         },
         Type::TBoxedClosure { mode: mode, signature: signature, key: key } => {
-            x = rwType(m, cn, params, &*signature);
+            x = rwType(m, cn, params, resolveSizes, &*signature);
             if !x.ok { return x; };
             if !x.changed { return rwTyOk(clone(t), false); };
             res = Type::TBoxedClosure { mode: mode, signature: Box::new(x.ty), key: String::new() };
@@ -317,12 +373,12 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
             outArgs = [];
             changed = false;
             for a in args {
-                x = rwType(m, cn, params, a);
+                x = rwType(m, cn, params, resolveSizes, a);
                 if !x.ok { return x; };
                 changed = changed || x.changed;
                 outArgs.push(x.ty);
             };
-            xr = rwType(m, cn, params, &*r);
+            xr = rwType(m, cn, params, resolveSizes, &*r);
             if !xr.ok { return xr; };
             return rwTyOk(Type::TFnContract { args: outArgs, ret: Box::new(xr.ty), contract: clone(contract) }, changed || xr.changed);
         },
@@ -333,11 +389,19 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
             outArgs = [];
             for arg in args {
                 match arg {
-                    GenericArg::SizeArg { sz: sz } => { outArgs.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::SizeArg { sz: sz } => {
+                        if !resolveSizes { outArgs.push(GenericArg::SizeArg { sz: clone(sz) }); }
+                        else {
+                            z = rwHeaderSize(m, cn, params, sz);
+                            if !z.ok { return rwTyFail(z.msg); };
+                            changed = changed || z.changed;
+                            outArgs.push(GenericArg::SizeArg { sz: z.sz });
+                        };
+                    },
                     GenericArg::RegionArg { rg: rg } => { outArgs.push(GenericArg::RegionArg { rg: clone(rg) }); },
                     GenericArg::LifetimeArg { lt: lt } => { outArgs.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
                     GenericArg::TypeArg { ty: ty } => {
-                        x = rwType(m, cn, params, ty);
+                        x = rwType(m, cn, params, resolveSizes, ty);
                         if !x.ok { return x; };
                         changed = changed || x.changed;
                         outArgs.push(GenericArg::TypeArg { ty: x.ty });
@@ -358,7 +422,8 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
         Type::TForall { sizes: sizes, types: types, body: body } => {
             inner = clone(params);
             for tp in types { inner.insert(clone(tp)); };
-            x = rwType(m, cn, &inner, &*body);
+            if resolveSizes { for sp in sizes { inner.insert(clone(sp)); }; };
+            x = rwType(m, cn, &inner, resolveSizes, &*body);
             if !x.ok { return x; };
             return rwTyOk(Type::TForall { sizes: clone(sizes), types: clone(types), body: Box::new(x.ty) }, x.changed);
         },
@@ -367,7 +432,7 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
             out = [];
             changed = false;
             for e in elems {
-                x = rwType(m, cn, params, e);
+                x = rwType(m, cn, params, resolveSizes, e);
                 if !x.ok { return x; };
                 changed = changed || x.changed;
                 out.push(x.ty);
@@ -375,7 +440,7 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
             return rwTyOk(Type::TTuple { elems: out }, changed);
         },
         Type::TProj { selfTy: selfTy, traitDef: traitDef, traitName: traitName, traitArgs: traitArgs, assoc: assoc, assocArgs: assocArgs } => {
-            sx = rwType(m, cn, params, &*selfTy);
+            sx = rwType(m, cn, params, resolveSizes, &*selfTy);
             if !sx.ok { return sx; };
             changed = sx.changed;
             tn = clone(traitName);
@@ -387,12 +452,20 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
             for arg in traitArgs {
                 match arg {
                     GenericArg::TypeArg { ty: ty } => {
-                        ax = rwType(m, cn, params, ty);
+                        ax = rwType(m, cn, params, resolveSizes, ty);
                         if !ax.ok { return ax; };
                         changed = changed || ax.changed;
                         nt.push(GenericArg::TypeArg { ty: ax.ty });
                     },
-                    GenericArg::SizeArg { sz: sz } => { nt.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::SizeArg { sz: sz } => {
+                        if !resolveSizes { nt.push(GenericArg::SizeArg { sz: clone(sz) }); }
+                        else {
+                            z = rwHeaderSize(m, cn, params, sz);
+                            if !z.ok { return rwTyFail(z.msg); };
+                            changed = changed || z.changed;
+                            nt.push(GenericArg::SizeArg { sz: z.sz });
+                        };
+                    },
                     GenericArg::RegionArg { rg: rg } => { nt.push(GenericArg::RegionArg { rg: clone(rg) }); },
                     GenericArg::LifetimeArg { lt: lt } => { nt.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
                 };
@@ -401,12 +474,20 @@ fn rwType(m: &Maps, cn: &Canon, params: &HashSet<String>, t: &Type) -> RwTy ~ {
             for arg in assocArgs {
                 match arg {
                     GenericArg::TypeArg { ty: ty } => {
-                        ax2 = rwType(m, cn, params, ty);
+                        ax2 = rwType(m, cn, params, resolveSizes, ty);
                         if !ax2.ok { return ax2; };
                         changed = changed || ax2.changed;
                         na.push(GenericArg::TypeArg { ty: ax2.ty });
                     },
-                    GenericArg::SizeArg { sz: sz } => { na.push(GenericArg::SizeArg { sz: clone(sz) }); },
+                    GenericArg::SizeArg { sz: sz } => {
+                        if !resolveSizes { na.push(GenericArg::SizeArg { sz: clone(sz) }); }
+                        else {
+                            z = rwHeaderSize(m, cn, params, sz);
+                            if !z.ok { return rwTyFail(z.msg); };
+                            changed = changed || z.changed;
+                            na.push(GenericArg::SizeArg { sz: z.sz });
+                        };
+                    },
                     GenericArg::RegionArg { rg: rg } => { na.push(GenericArg::RegionArg { rg: clone(rg) }); },
                     GenericArg::LifetimeArg { lt: lt } => { na.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
                 };
@@ -420,7 +501,7 @@ fn rwTypeAt(rw: Rw, id: Int) -> Rw ~ {
     node = nodeIn(&rw.nodes, id);
     if !(node is AstNode::Type) { return rw; };
     t = (node as AstNode::Type).value;
-    x = rwType(&rw.m, &rw.cn, &rw.params, &t);
+    x = rwType(&rw.m, &rw.cn, &rw.params, false, &t);
     if !x.ok { return rwFail(rw, x.msg); };
     if !x.changed { return rw; };
     rw.nodes.set(id, AstNode::Type { value: x.ty }); return rw;
@@ -1153,6 +1234,60 @@ fn rwImpl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
     rw = rwNamedAt(rw, a.n);
     rwOwner = nameText(&rw.nodes, a.n);
     rw = rwTypeAt(rw, a.ty);
+    implParams = clone(rw.params);
+    if rw.ok && a.ty >= 0 && a.ty < size(&rw.nodes) {
+        hnode = nodeIn(&rw.nodes, a.ty);
+        if hnode is AstNode::Type {
+            ht = (hnode as AstNode::Type).value;
+            if ht is Type::TForall {
+                for sp in &(ht as Type::TForall).sizes { implParams.insert(clone(sp)); };
+            };
+            hx = rwType(&rw.m, &rw.cn, &rw.params, true, &ht);
+            if !hx.ok { rw = rwFail(rw, hx.msg); }
+            else if hx.changed {
+                hid = size(&rw.nodes);
+                rw.nodes.push(AstNode::Type { value: hx.ty });
+                rw.headerReceivers.insert(a.ty, hid);
+            };
+        };
+    };
+    if rw.ok && a.args >= 0 && a.args < size(&rw.nodes) {
+        for argId in listItems(&rw.nodes, a.args) {
+            if rw.ok {
+                anode = nodeIn(&rw.nodes, argId);
+                if anode is AstNode::Arg {
+                    av = (anode as AstNode::Arg).value;
+                    if av is AstArg::ArgType {
+                        tid = (av as AstArg::ArgType).t;
+                        tnode = nodeIn(&rw.nodes, tid);
+                        if tnode is AstNode::Type {
+                            at = (tnode as AstNode::Type).value;
+                            ax = rwType(&rw.m, &rw.cn, &implParams, true, &at);
+                            if !ax.ok { rw = rwFail(rw, ax.msg); }
+                            else if ax.changed {
+                                hid = size(&rw.nodes);
+                                rw.nodes.push(AstNode::Type { value: ax.ty });
+                                rw.headerReceivers.insert(tid, hid);
+                            };
+                        };
+                    } else if av is AstArg::ArgSize {
+                        sid = (av as AstArg::ArgSize).s;
+                        snode = nodeIn(&rw.nodes, sid);
+                        if snode is AstNode::Size {
+                            szv = (snode as AstNode::Size).value;
+                            sx = rwHeaderSize(&rw.m, &rw.cn, &implParams, &szv);
+                            if !sx.ok { rw = rwFail(rw, sx.msg); }
+                            else if sx.changed {
+                                hid = size(&rw.nodes);
+                                rw.nodes.push(AstNode::Size { value: sx.sz });
+                                rw.headerReceivers.insert(sid, hid);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
     rw = rwBoundsAt(rw, a.bs);
     for s in listItems(&rw.nodes, a.xs) { rw = rwImplMethod(rw, s, &rwOwner, &rwTraitSpec); };
     return rw;
@@ -1778,21 +1913,21 @@ fn rwTermination(rw: Rw, t: Int) -> Rw ~ {
     return rw;
 };
 
-struct Prepared { pub nodes: List<AstNode>, pub stmts: List<Int>, pub ok: Bool, pub msg: String };
+struct Prepared { pub nodes: List<AstNode>, pub stmts: List<Int>, pub headerReceivers: HashMap<Int, Int>, pub ok: Bool, pub msg: String };
 fn prepareModule(nodes: List<AstNode>, p: &Pkg, key: &String, roots: &List<Int>) -> Prepared ~ {
-    rw = Rw { nodes: nodes, m: noMaps(), cn: Canon { on: false, locals: HashSet::new(), prefix: String::new() }, bound: HashSet::new(), params: HashSet::new(), ok: true, msg: String::new() };
+    rw = Rw { headerReceivers: HashMap::new(), nodes: nodes, m: noMaps(), cn: Canon { on: false, locals: HashSet::new(), prefix: String::new() }, bound: HashSet::new(), params: HashSet::new(), ok: true, msg: String::new() };
     all = [];
     k = 0;
     i = 0;
     for f in &p.files {
         if f.key = clone(key) {
-            if k >= size(roots) { return Prepared { nodes: rw.nodes, stmts: [], ok: false, msg: String::fromStr("a module file the request gives no statements for") }; };
+            if k >= size(roots) { return Prepared { nodes: rw.nodes, stmts: [], headerReceivers: HashMap::new(), ok: false, msg: String::fromStr("a module file the request gives no statements for") }; };
             ids = listItems(&rw.nodes, get(roots, k));
             rw = prepareFile(rw, p, f, i, &ids);
             if !rw.ok {
                 loc = catStrings(catSStr(catStrS("in module ", key), " file "), &f.name);
                 if size(key.bytes) = 0 { loc = catStrS("in file ", &f.name); };
-                return Prepared { nodes: rw.nodes, stmts: [], ok: false, msg: catStrings(loc, catStrS(": ", &rw.msg)) };
+                return Prepared { nodes: rw.nodes, stmts: [], headerReceivers: HashMap::new(), ok: false, msg: catStrings(loc, catStrS(": ", &rw.msg)) };
             };
             for s in &ids { all.push(s); };
             k = k + 1;
@@ -1801,7 +1936,7 @@ fn prepareModule(nodes: List<AstNode>, p: &Pkg, key: &String, roots: &List<Int>)
     };
     ordered = byCategory(&rw.nodes, &all);
     orphan = orphanImpl(&rw.nodes, &ordered, key);
-    return Prepared { nodes: rw.nodes, stmts: ordered, ok: size(orphan.bytes) = 0, msg: orphan };
+    return Prepared { nodes: rw.nodes, stmts: ordered, headerReceivers: rw.headerReceivers, ok: size(orphan.bytes) = 0, msg: orphan };
 };
 fn prepareFile(rw: Rw, p: &Pkg, f: &PFile, index: Int, ids: &List<Int>) -> Rw ~ {
     if !f.entry {

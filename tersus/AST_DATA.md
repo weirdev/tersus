@@ -252,6 +252,48 @@ Both readers refuse an entry of the wrong kind for its map and entries or set
 members out of order (Haskell in `InterfaceData`; names compare by code point,
 which is UTF-8 byte order, and a pair by its first name, then its second).
 
+The field after `CONSTS` is `IMPLHEADERS` (token 30, counting `Interface` as token 0).
+It is a list of `ImplHeaderEntry PACKAGE MODULE ID TRAITSPEC OWNER METHOD SELF ARGS TARGET`
+records, not a sorted map. `ID` is a nonnegative integer; `SELF` references a type,
+`ARGS` an argument list, and the other fields names. The checked module emits only its
+own records in declaration order. A trait impl has a record with empty method and
+target even when it supplies no methods. Explicit and derived methods carry their actual symbol;
+an empty trait name denotes an inherent method. Package, module and the local ordinal
+identify a declaration independently of the sorted definition table. An inherited
+default contributes an association for the local impl, not a new method definition.
+
+A parsed `ImplDef` with size binders wraps its receiver in `TForall` so the checker
+can distinguish impl bindings from file constants and method-local bindings. The
+checked `SELF` has no such wrapper: a resolved size constant is numeric, while a
+bound size remains a parameter. An associated size that depends on a type parameter
+uses `size sassoc` with its checked owner, trait and arguments, not a type variable.
+The declaration and its methods use the same receiver checked under the impl's
+bounds and `where` constraints. If a package constant or associated type projection
+is not yet available, the producer keeps the declaration scope with the pending
+receiver. The `IMPLARGS` record still describes ordinary dispatch without header
+rewriting. For example, `P<N>` keeps its size parameter there even when its
+coherence header says `P<3>`. Before checking a consumer, the loader normalizes the producer's `IMPLARGS`
+dispatch record under its producer scope (including `Array` receiver
+normalization) and cross-checks it against `IMPLHEADERS` after loading
+dependencies that may supply projection values. Canonical positions (outer
+heads, non-size type arguments, normalized `Type::TProj`, literal `SizeConst`,
+and `SizeAssoc` item names) must match structurally; for uncanonicalized legacy
+`SizeParam` and `SizeAssoc` positions whose impl-level size binders and
+file-local import tables are intentionally omitted from `IMPLARGS`,
+`IMPLHEADERS` is the authoritative producer-checked size record (validated
+recursively by receiver-shape checks and diamond origin consistency). It never
+substitutes the coherence header into the dispatch table.
+
+The reader still decodes older record lengths. The checker requires the new section,
+including an empty list when appropriate. It checks receiver shapes and matches each
+producer's headers against its own definitions, associations and trait impl records
+before checking coherence across dependencies. A previous import cannot supply a
+missing header. Associations are exported per origin, so a local trait method does
+not re-export an imported inherent method with the same name.
+Canonical type names and generic parameters are collected before decoding receiver types. Field or
+variant data and `where` constraints are filled independently: a zero-field type can
+still have bounds.
+
 `TraitDef NAME PARAMS SUPERS TRAITFNS ITEMS` and `FnTraitDef KIND NAME PARAMS SUPERS TRAITFNS ITEMS` carry structured supertraits (`AstTraitRefs` / `TraitRef NAME ARGS CONSTRAINTS`, replacing the legacy `":Super"` string-prefix encoding) and associated item declarations (`TraitTypeDef`, `TraitConstDef`). `Bound PARAM TRAIT TYPES CONSTRAINTS` carries associated constraints (`AssocTypeEq`, `AssocTypeBound`, `AssocConstEq`), and `WhereDef WHEREPREDS STMT`, `ImplTypeDef`, `ImplConstDef`, `ConstDef`, and `ConstFnDef` represent `where` clauses, associated impl items, and `const` / `const fn` declarations (see `ASSOC_TYPES_CONSTS.md`). In the shared codec, `Type::TProj` serializes as `proj <selfTy> "<trait>" <traitDef> <nTraitArgs> ... "<assoc>" <nAssocArgs> ...`, and `Size::SAssoc` serializes as `sassoc <selfTy> "<trait>" <traitDef> <nTraitArgs> ... "<assoc>"`.
 
 A builtin-table root is an `Entries` list of `BuiltinEntry BUILTIN SURFACES

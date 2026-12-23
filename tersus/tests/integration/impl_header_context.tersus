@@ -1,0 +1,490 @@
+import data::arena::arena { reorderArena };
+import data::ast::ast { AstArg, AstEntries, AstEntry, AstNode, AstProgram, pushAst };
+import data::codec::codec { GenericArg, ParamKind, Size, Type, catStrS };
+import data::reader::reader { parseAstStr };
+import elaborate::libraries { entryOf };
+import elaborate::elaborate { Answer, Program, Unit, loadInterface, malformedAnswer, appendInterface, contextFacts, elaborateUnit, newState, seedInterfaceGenerics };
+import elaborate::builtintable { defaultBuiltinTable };
+import elaborate::core { checkGenericBounds };
+import elaborate::traits { recordImplHeader, verifyImplWitnesses };
+import elaborate::decls { emptyDecls, fileDeclarations };
+import elaborate::load { parseWith };
+import elaborate::records { listItems, nameText, nodeIn };
+import elaborate::resolve { Decl, Imp, PFile, Pkg, finishPackage };
+import elaborate::state { St, TyKind, copyState, noGeneric, simpleTy };
+
+fn rejectChangedOrigin(st: &St) -> Bool ~ {
+    for original in &st.implHeaders.records {
+        if original.id = 0 {
+            changed = clone(original);
+            changed.pattern.ty = st.ty;
+            replayed = recordImplHeader(copyState(st), changed);
+            return replayed.status != 0 && replayed.msg.contains("inconsistent impl header");
+        };
+    };
+    return false;
+};
+
+fn producer(source: String, modu: String) -> Answer ~ {
+    initial = emptyDecls();
+    parsed = parseWith(&initial, &source);
+    if !parsed.ok { d = parsed.msg.print(); return malformedAnswer(); };
+    file = PFile { key: catStrS("app::", clone(modu)), pkg: String::fromStr("app"), modu: modu, hasModu: true, stem: String::fromStr("types"), name: String::fromStr("types.tersus"), imports: [], entry: false, collapsed: false, prefix: String::new() };
+    decls = [];
+    stmts = listItems(&parsed.program.nodes, parsed.program.root);
+    for d in fileDeclarations(&parsed.program.nodes, &stmts) {
+        decls.push(Decl { kind: d.kind, local: clone(d.name), fns: clone(d.fns), file: 0, canonical: String::new(), key: clone(file.key), pkg: clone(file.pkg), modu: clone(file.modu), hasModu: true, stem: clone(file.stem), collapsed: false, owner: 0 - 1, isImpl: d.isImpl, implOwner: clone(d.implOwner), implTrait: clone(d.implTrait), implMethod: clone(d.implMethod), implCanonOwner: String::new(), isFnTrait: d.isFnTrait });
+    };
+    unit = Unit { pkgName: clone(file.pkg), modu: clone(file.modu), hasModule: true, predeclaring: true, viewing: false, extracting: true, keepOrder: false, ifaces: [], ifaceKeys: [], definitions: [], definitionKeys: [], program: Program { nodes: clone(parsed.program.nodes), roots: [parsed.program.root] }, wireProtocols: HashMap::new() };
+    pkg = finishPackage(Pkg { ok: true, present: true, entry: String::fromStr("app"), files: [file], decls: decls, potentialTypes: HashMap::new(), potentialFns: HashMap::new() });
+    table = defaultBuiltinTable();
+    return elaborateUnit(&table, &pkg, unit);
+};
+
+enum Damage {
+    MissingLast, OnlyDef, NoDefs, NoAssoc, NoTraitFacts, WrongOrigin, WrongTarget,
+    Function, Variable, BoolHead, ExtraArg, WrongArgs, ChangedSize,
+    ChangedFirstType, ChangedAssocName, LostProjection, NestedVar, NestedSizeVar, NegativeSize, BadTraitArg,
+};
+impl Clone for Damage { };
+impl Copy for Damage { };
+
+fn replaceNode(iface: &mut AstProgram, id: Int, node: AstNode) -> Int writes(iface) ~ {
+    if id >= 0 && id < size(&(*iface).nodes) { (*iface).nodes.set(id, node); };
+    return 0;
+};
+
+fn damageInterface(iface: AstProgram, damage: Damage) -> Option<AstProgram> ~ {
+    root = nodeIn(&iface.nodes, iface.root);
+    if !(root is AstNode::OwnershipInterface) { return Option::None; };
+    inner = nodeIn(&iface.nodes, (root as AstNode::OwnershipInterface).base);
+    if !(inner is AstNode::Interface) { return Option::None; };
+    v = (inner as AstNode::Interface).value;
+    last = v.implHeaders;
+    next = nodeIn(&iface.nodes, last);
+    while next is AstNode::Entries && (next as AstNode::Entries).value is AstEntries::Cons ~ {
+        cell = (next as AstNode::Entries).value as AstEntries::Cons;
+        tail = nodeIn(&iface.nodes, cell.tail);
+        if tail is AstNode::Entries && (tail as AstNode::Entries).value is AstEntries::End {
+            entry = entryOf(&iface.nodes, cell.head);
+            if !(entry is AstEntry::ImplHeaderEntry) { return Option::None; };
+            h = entry as AstEntry::ImplHeaderEntry;
+            end = AstNode::Entries { value: AstEntries::End };
+            match damage {
+                Damage::MissingLast => { unused = replaceNode(&mut iface, last, end); },
+                Damage::OnlyDef => {
+                    unused = replaceNode(&mut iface, last, clone(end));
+                    unused = replaceNode(&mut iface, v.assoc, end);
+                },
+                Damage::NoTraitFacts => {
+                    unused = replaceNode(&mut iface, v.impls, clone(end));
+                    unused = replaceNode(&mut iface, v.implArgs, end);
+                },
+                Damage::NoDefs => { unused = replaceNode(&mut iface, v.defs, end); },
+                Damage::NoAssoc => { unused = replaceNode(&mut iface, v.assoc, end); },
+                Damage::WrongOrigin => { replacement = nodeIn(&iface.nodes, h.originModu); unused = replaceNode(&mut iface, h.originPkg, replacement); },
+                Damage::WrongTarget => { replacement = nodeIn(&iface.nodes, h.method); unused = replaceNode(&mut iface, h.targetSym, replacement); },
+                Damage::Function => { unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: Type::TFn { args: [], ret: Box::new(Type::TInt) } }); },
+                Damage::Variable => { unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: Type::TVar { n: 0 } }); },
+                Damage::BoolHead => { unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: Type::TBool }); },
+                Damage::ExtraArg => {
+                    ty = Type::TNamed { defId: 0 - 1, base: nameText(&iface.nodes, h.ownerHead), args: [GenericArg::TypeArg { ty: Type::TBool }] };
+                    unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: ty });
+                },
+                Damage::ChangedSize => {
+                    ty = Type::TNamed { defId: 0 - 1, base: nameText(&iface.nodes, h.ownerHead), args: [GenericArg::SizeArg { sz: Size::SConst { n: 4 } }] };
+                    unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: ty });
+                },
+                Damage::ChangedFirstType => {
+                    targetOwner = String::new();
+                    for eid in listItems(&iface.nodes, v.implHeaders) {
+                        en = entryOf(&iface.nodes, eid);
+                        if en is AstEntry::ImplHeaderEntry {
+                            eh = en as AstEntry::ImplHeaderEntry;
+                            tn = nodeIn(&iface.nodes, eh.selfTy);
+                            if tn is AstNode::Type {
+                                tv = (tn as AstNode::Type).value;
+                                if tv is Type::TNamed {
+                                    nm = tv as Type::TNamed;
+                                    if size(&nm.args) > 0 && size(targetOwner.bytes) = 0 { targetOwner = nameText(&iface.nodes, eh.ownerHead); };
+                                };
+                            };
+                        };
+                    };
+                    if size(targetOwner.bytes) = 0 { return Option::None; };
+                    for eid in listItems(&iface.nodes, v.implHeaders) {
+                        en = entryOf(&iface.nodes, eid);
+                        if en is AstEntry::ImplHeaderEntry {
+                            eh = en as AstEntry::ImplHeaderEntry;
+                            if nameText(&iface.nodes, eh.ownerHead) = targetOwner {
+                                tn = nodeIn(&iface.nodes, eh.selfTy);
+                                if !(tn is AstNode::Type) { return Option::None; };
+                                tv = (tn as AstNode::Type).value;
+                                if !(tv is Type::TNamed) { return Option::None; };
+                                nm = tv as Type::TNamed;
+                                if size(&nm.args) = 0 { return Option::None; };
+                                newArgs = clone(nm.args);
+                                newArgs.set(0, GenericArg::TypeArg { ty: Type::TBool });
+                                ty = Type::TNamed { defId: nm.defId, base: clone(nm.base), args: newArgs };
+                                unused = replaceNode(&mut iface, eh.selfTy, AstNode::Type { value: ty });
+                            };
+                        };
+                    };
+                },
+                Damage::ChangedAssocName => {
+                    owner = nameText(&iface.nodes, h.ownerHead);
+                    for eid in listItems(&iface.nodes, v.implHeaders) {
+                        en = entryOf(&iface.nodes, eid);
+                        if en is AstEntry::ImplHeaderEntry {
+                            eh = en as AstEntry::ImplHeaderEntry;
+                            if nameText(&iface.nodes, eh.ownerHead) = owner {
+                                tn = nodeIn(&iface.nodes, eh.selfTy);
+                                if !(tn is AstNode::Type) { return Option::None; };
+                                tv = (tn as AstNode::Type).value;
+                                if !(tv is Type::TNamed) { return Option::None; };
+                                nm = tv as Type::TNamed;
+                                newArgs = [];
+                                mutated = false;
+                                for a in &nm.args {
+                                    if a is GenericArg::SizeArg {
+                                        sz = (a as GenericArg::SizeArg).sz;
+                                        if sz is Size::SAssoc {
+                                            sa = sz as Size::SAssoc;
+                                            newArgs.push(GenericArg::SizeArg { sz: Size::SAssoc { selfTokens: clone(sa.selfTokens), traitDef: sa.traitDef, traitName: clone(sa.traitName), traitArgs: clone(sa.traitArgs), assoc: String::fromStr("HEIGHT") } });
+                                            mutated = true;
+                                        } else { newArgs.push(clone(a)); };
+                                    } else { newArgs.push(clone(a)); };
+                                };
+                                if !mutated { return Option::None; };
+                                ty = Type::TNamed { defId: nm.defId, base: clone(nm.base), args: newArgs };
+                                unused = replaceNode(&mut iface, eh.selfTy, AstNode::Type { value: ty });
+                            };
+                        };
+                    };
+                },
+                Damage::LostProjection => {
+                    ty = Type::TNamed { defId: 0 - 1, base: nameText(&iface.nodes, h.ownerHead), args: [GenericArg::TypeArg { ty: Type::TVar { n: 0 - 1 } }] };
+                    unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: ty });
+                },
+                Damage::NestedVar => {
+                    ty = Type::TNamed { defId: 0 - 1, base: nameText(&iface.nodes, h.ownerHead), args: [GenericArg::TypeArg { ty: Type::TVar { n: 0 } }] };
+                    unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: ty });
+                },
+                Damage::NestedSizeVar => {
+                    ty = Type::TNamed { defId: 0 - 1, base: nameText(&iface.nodes, h.ownerHead), args: [GenericArg::SizeArg { sz: Size::SVar { n: 0 } }] };
+                    unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: ty });
+                },
+                Damage::NegativeSize => {
+                    ty = Type::TNamed { defId: 0 - 1, base: nameText(&iface.nodes, h.ownerHead), args: [GenericArg::SizeArg { sz: Size::SConst { n: 0 - 1 } }] };
+                    unused = replaceNode(&mut iface, h.selfTy, AstNode::Type { value: ty });
+                },
+                Damage::BadTraitArg => {
+                    args = listItems(&iface.nodes, h.traitArgs);
+                    if size(&args) != 1 { return Option::None; };
+                    an = nodeIn(&iface.nodes, get(&args, 0));
+                    if !(an is AstNode::Arg) { return Option::None; };
+                    av = (an as AstNode::Arg).value;
+                    if !(av is AstArg::ArgType) { return Option::None; };
+                    unused = replaceNode(&mut iface, (av as AstArg::ArgType).t, AstNode::Type { value: Type::TVar { n: 0 } });
+                },
+                Damage::WrongArgs => {
+                    entries = listItems(&iface.nodes, v.implArgs);
+                    if size(&entries) != 1 { return Option::None; };
+                    args = entryOf(&iface.nodes, get(&entries, 0));
+                    if !(args is AstEntry::ImplArgsEntry) { return Option::None; };
+                    unused = replaceNode(&mut iface, (args as AstEntry::ImplArgsEntry).ty, AstNode::Type { value: Type::TBool });
+                },
+            };
+            // Rebuild references and require acceptance by the wire reader before testing the loader.
+            ordered = reorderArena(&iface.nodes, iface.root, String::fromStr("interface"));
+            text = String::new();
+            d = pushAst(&mut text, &ordered);
+            view = text.asStr();
+            return parseAstStr(&view).out;
+        };
+        last = cell.tail;
+        next = tail;
+    };
+    return Option::None;
+};
+
+fn loadProducer(st: St, iface: &AstProgram, direct: Bool) -> St ~ {
+    st = seedInterfaceGenerics(st, iface, direct, !direct);
+    st = appendInterface(st, iface);
+    base = st.n;
+    if direct { st = loadInterface(st, iface, base, true); }
+    else { st = contextFacts(st, iface, base); };
+    if st.status != 0 { return st; };
+    return verifyImplWitnesses(st);
+};
+
+fn rejected(iface: &AstProgram, damage: Damage, prior: &St, direct: Bool, reason: &Str<'static>) -> Bool ~ {
+    damaged = damageInterface(clone(*iface), damage);
+    if damaged is Option::None { d = "not a structurally valid mutation\n".print(); return false; };
+    input = (damaged as Option::Some).value;
+    result = loadProducer(copyState(prior), &input, direct);
+    if result.status != 0 && result.msg.contains(reason) { return true; };
+    d = "expected rejection: ".print(); d = reason.print(); d = " got: ".print(); d = result.msg.print(); d = "\n".print();
+    return false;
+};
+
+fn mutationTests() -> Int ~ {
+    local = producer(String::fromStr("struct X { }; impl X { fn pick() -> Int { return 7; }; };"), String::fromStr("local"));
+    marker = producer(String::fromStr("struct X { }; trait Marker { }; impl Marker for X { };"), String::fromStr("marker"));
+    tag = producer(String::fromStr("struct X { }; trait Tag { fn pick() -> Int; }; impl Tag for X { fn pick() -> Int { return 3; }; };"), String::fromStr("tag"));
+    generic = producer(String::fromStr("struct W<T> { }; trait Tag { fn pick() -> Int; }; impl Tag for W<Int> { fn pick() -> Int { return 3; }; };"), String::fromStr("generic"));
+    foreign = String::fromStr("impl Int { fn pick() -> Int { return 7; }; };");
+    first = producer(clone(foreign), String::fromStr("first"));
+    second = producer(foreign, String::fromStr("second"));
+    if generic.status != 0 { d = generic.msg.print(); return 15; };
+    if local.status != 0 || marker.status != 0 || tag.status != 0 || first.status != 0 || second.status != 0 {
+        d = local.msg.print(); d = marker.msg.print(); d = tag.msg.print(); d = first.msg.print(); d = second.msg.print(); return 12;
+    };
+    clean = newState();
+    failures = 0;
+    for direct in [true, false] {
+        for iface in [clone(local.iface), clone(marker.iface), clone(tag.iface), clone(generic.iface), clone(second.iface)] {
+            valid = loadProducer(newState(), &iface, direct);
+            if valid.status != 0 { d = valid.msg.print(); return 13; };
+        };
+        seen = loadProducer(newState(), &first.iface, !direct);
+        if seen.status != 0 { d = seen.msg.print(); return 14; };
+        if !rejected(&second.iface, Damage::MissingLast, &seen, direct, "missing inherent impl header") { failures = failures + 1; };
+        if !rejected(&second.iface, Damage::MissingLast, &clean, direct, "missing inherent impl header") { failures = failures + 1; };
+        if !rejected(&marker.iface, Damage::MissingLast, &clean, direct, "missing trait impl header") { failures = failures + 1; };
+        if !rejected(&tag.iface, Damage::MissingLast, &clean, direct, "missing impl method header") { failures = failures + 1; };
+        if !rejected(&marker.iface, Damage::WrongArgs, &clean, direct, "inconsistent trait impl header") { failures = failures + 1; };
+        if !rejected(&generic.iface, Damage::ExtraArg, &clean, direct, "inconsistent trait method header") { failures = failures + 1; };
+        if !rejected(&second.iface, Damage::OnlyDef, &seen, direct, "missing impl method header") { failures = failures + 1; };
+        if !rejected(&marker.iface, Damage::NoTraitFacts, &clean, direct, "missing trait impl declaration") { failures = failures + 1; };
+        if !rejected(&tag.iface, Damage::WrongTarget, &clean, direct, "invalid impl method header") { failures = failures + 1; };
+        if !rejected(&local.iface, Damage::WrongOrigin, &clean, direct, "invalid impl header origin") { failures = failures + 1; };
+        if !rejected(&local.iface, Damage::NoDefs, &clean, direct, "without method declaration") { failures = failures + 1; };
+        if !rejected(&local.iface, Damage::NoAssoc, &clean, direct, "missing impl association") { failures = failures + 1; };
+        for damage in [Damage::Function, Damage::Variable, Damage::BoolHead, Damage::ExtraArg] {
+            if !rejected(&local.iface, damage, &clean, direct, "wrong receiver") { failures = failures + 1; };
+            if !rejected(&marker.iface, damage, &clean, direct, "wrong receiver") { failures = failures + 1; };
+        };
+    };
+    return failures;
+};
+
+fn sizeReplayTests() -> Int ~ {
+    named = producer(String::fromStr("pub const N: Int = 3; pub struct P<n> { }; impl P<N> { fn f() -> Int { return 7; }; };"), String::fromStr("sizes"));
+    literal = producer(String::fromStr("pub const N: Int = 3; pub struct P<n> { }; impl P<3> { fn f() -> Int { return 7; }; };"), String::fromStr("sizes"));
+    changed = producer(String::fromStr("pub const N: Int = 4; pub struct P<n> { }; impl P<N> { fn f() -> Int { return 7; }; };"), String::fromStr("sizes"));
+    assoc = producer(String::fromStr("pub struct P<n> { }; pub struct A { }; impl A { const WIDTH: Int = 3; }; impl P<A::WIDTH> { fn f() -> Int { return 7; }; };"), String::fromStr("sizes"));
+    forward = producer(String::fromStr("pub struct P<n> { }; pub struct A { }; impl P<N> { fn f() -> Int { return 7; }; }; impl A { const WIDTH: Int = 3; }; const fn read() -> Int { return A::WIDTH; }; pub const N: Int = read();"), String::fromStr("sizes"));
+    if named.status != 0 || literal.status != 0 || changed.status != 0 || assoc.status != 0 || forward.status != 0 { d = forward.msg.print(); return 16; };
+    failures = 0;
+    for direct in [true, false] {
+        seen = loadProducer(newState(), &named.iface, !direct);
+        if seen.status != 0 || size(&seen.implHeaders.records) != 1 { return 17; };
+        same = loadProducer(copyState(&seen), &literal.iface, direct);
+        if same.status != 0 || size(&same.implHeaders.records) != 1 { d = same.msg.print(); failures = failures + 1; };
+        for input in [clone(assoc.iface), clone(forward.iface)] {
+            first = loadProducer(newState(), &input, !direct);
+            if first.status != 0 { d = first.msg.print(); return 18; };
+            if !rejected(&input, Damage::ChangedSize, &first, direct, "inconsistent impl header") { failures = failures + 1; };
+            if !rejected(&input, Damage::LostProjection, &first, direct, "wrong receiver") { failures = failures + 1; };
+            replay = loadProducer(first, &literal.iface, direct);
+            if replay.status != 0 || size(&replay.implHeaders.records) != 1 { d = replay.msg.print(); failures = failures + 1; };
+            reverse = loadProducer(copyState(&same), &input, !direct);
+            if reverse.status != 0 || size(&reverse.implHeaders.records) != 1 { d = reverse.msg.print(); failures = failures + 1; };
+        };
+        different = loadProducer(seen, &changed.iface, direct);
+        if different.status = 0 || !different.msg.contains("inconsistent impl header") { d = "changed size not rejected\n".print(); failures = failures + 1; };
+    };
+    return failures;
+};
+
+fn projectionReplayTests() -> Int ~ {
+    short = producer(String::fromStr("pub struct P<T,n> { }; pub trait Dim { const WIDTH: Int; }; impl<T: Dim> P<T, T::WIDTH> { fn f() -> Int { return 7; }; };"), String::fromStr("projection"));
+    qualified = producer(String::fromStr("pub struct P<T,n> { }; pub trait Dim { const WIDTH: Int; }; impl<T: Dim> P<T, <T as Dim>::WIDTH> { fn f() -> Int { return 7; }; };"), String::fromStr("projection"));
+    left = producer(String::fromStr("pub struct P<T,n> { }; pub struct A { }; pub struct B { }; pub trait Dim<U> { const WIDTH: Int; }; impl<T: Dim<A>> P<T, <T as Dim<A>>::WIDTH> { fn f() -> Int { return 7; }; };"), String::fromStr("inputs"));
+    right = producer(String::fromStr("pub struct P<T,n> { }; pub struct A { }; pub struct B { }; pub trait Dim<U> { const WIDTH: Int; }; impl<T: Dim<B>> P<T, <T as Dim<B>>::WIDTH> { fn f() -> Int { return 7; }; };"), String::fromStr("inputs"));
+    shorthandA = producer(String::fromStr("pub struct P<T,n> { }; pub struct A { }; pub struct B { }; pub trait Dim<U> { const WIDTH: Int; }; impl<T: Dim<A>> P<T, T::WIDTH> { fn f() -> Int { return 7; }; };"), String::fromStr("inputs"));
+    shorthandB = producer(String::fromStr("pub struct P<T,n> { }; pub struct A { }; pub struct B { }; pub trait Dim<U> { const WIDTH: Int; }; impl<T: Dim<B>> P<T, T::WIDTH> { fn f() -> Int { return 7; }; };"), String::fromStr("inputs"));
+    if shorthandA.status != 0 || shorthandB.status != 0 { return 23; };
+    if short.status != 0 || qualified.status != 0 || left.status != 0 || right.status != 0 { return 19; };
+    for direct in [true, false] {
+        st = loadProducer(newState(), &short.iface, direct);
+        st = loadProducer(st, &qualified.iface, !direct);
+        if st.status != 0 || size(&st.implHeaders.records) != 1 { d = st.msg.print(); return 20; };
+        first = loadProducer(newState(), &left.iface, direct);
+        if first.status != 0 { d = first.msg.print(); return 21; };
+        same = loadProducer(copyState(&first), &shorthandA.iface, !direct);
+        if same.status != 0 || size(&same.implHeaders.records) != 1 { d = same.msg.print(); return 24; };
+        changed = loadProducer(same, &shorthandB.iface, direct);
+        if changed.status = 0 || !changed.msg.contains("inconsistent impl header") { return 25; };
+        bad = loadProducer(first, &right.iface, !direct);
+        if bad.status = 0 || !bad.msg.contains("inconsistent impl header") { d = bad.msg.print(); return 22; };
+    };
+    return 0;
+};
+
+fn traitReceiverTests() -> Int ~ {
+    named = producer(String::fromStr("pub const N: Int = 3; pub struct P<n> { }; pub trait Tag { }; impl Tag for P<N> { };"), String::fromStr("traitSize"));
+    privNamed = producer(String::fromStr("const N: Int = 3; pub struct P<n> { }; pub trait Tag { }; impl Tag for P<N> { };"), String::fromStr("traitSize"));
+    literal = producer(String::fromStr("pub const N: Int = 3; pub struct P<n> { }; pub trait Tag { }; impl Tag for P<3> { };"), String::fromStr("traitSize"));
+    projected = producer(String::fromStr("pub struct P<T> { }; pub trait Elem { type Out; }; pub struct A { }; impl Elem for A { type Out = Int; }; pub trait Tag { fn f() -> Int; }; impl Tag for P<Array<<A as Elem>::Out, 3>> { fn f() -> Int { return 7; }; };"), String::fromStr("traitType"));
+    concrete = producer(String::fromStr("pub struct P<T> { }; pub trait Elem { type Out; }; pub struct A { }; impl Elem for A { type Out = Int; }; pub trait Tag { fn f() -> Int; }; impl Tag for P<Array<Int, 3>> { fn f() -> Int { return 7; }; };"), String::fromStr("traitType"));
+    lateProj = producer(String::fromStr("pub struct P<A, B, n> { }; pub trait Elem { type Out; }; impl Elem for Int { type Out = Int; }; pub trait Tag { fn f() -> Int; }; impl Tag for P<<Int as Elem>::Out, <Bool as Elem>::Out, 3> { fn f() -> Int { return 7; }; }; impl Elem for Bool { type Out = Bool; };"), String::fromStr("lateProj"));
+    lateConc = producer(String::fromStr("pub struct P<A, B, n> { }; pub trait Elem { type Out; }; impl Elem for Int { type Out = Int; }; pub trait Tag { fn f() -> Int; }; impl Tag for P<Int, Bool, 3> { fn f() -> Int { return 7; }; }; impl Elem for Bool { type Out = Bool; };"), String::fromStr("lateProj"));
+    ord0 = producer(String::fromStr("pub struct P<T, n> { }; pub trait Dim<U> { const WIDTH: Int; }; pub trait Tag<U> { fn f(x: U) -> Int; }; impl<T: Dim<Int, WIDTH = 3> + Dim<Bool, WIDTH = 4>> Tag<T> for P<T, <T as Dim<Bool>>::WIDTH> { fn f(x: T) -> Int { return 7; }; };"), String::fromStr("constOrder"));
+    ord1 = producer(String::fromStr("pub struct P<T, n> { }; pub trait Dim<U> { const WIDTH: Int; }; pub trait Tag<U> { fn f(x: U) -> Int; }; impl<T: Dim<Bool, WIDTH = 4> + Dim<Int, WIDTH = 3>> Tag<T> for P<T, <T as Dim<Bool>>::WIDTH> { fn f(x: T) -> Int { return 7; }; };"), String::fromStr("constOrder"));
+    if named.status != 0 || privNamed.status != 0 || literal.status != 0 || projected.status != 0 || concrete.status != 0 || lateProj.status != 0 || lateConc.status != 0 || ord0.status != 0 || ord1.status != 0 { return 26; };
+    clean = newState();
+    for direct in [true, false] {
+        st = loadProducer(newState(), &named.iface, direct);
+        st = loadProducer(st, &literal.iface, !direct);
+        if st.status != 0 || size(&st.implHeaders.records) != 1 { d = st.msg.print(); return 27; };
+        ps = loadProducer(newState(), &privNamed.iface, direct);
+        ps = loadProducer(ps, &literal.iface, !direct);
+        if ps.status != 0 || size(&ps.implHeaders.records) != 1 { d = ps.msg.print(); return 30; };
+        if !rejected(&literal.iface, Damage::ChangedSize, &clean, direct, "inconsistent trait impl header") { return 28; };
+        if !rejected(&lateProj.iface, Damage::ChangedFirstType, &clean, direct, "inconsistent trait impl header") { return 28; };
+        if !rejected(&lateConc.iface, Damage::ChangedFirstType, &clean, direct, "inconsistent trait impl header") { return 28; };
+        ty = loadProducer(newState(), &projected.iface, direct);
+        ty = loadProducer(ty, &concrete.iface, !direct);
+        if ty.status != 0 || size(&ty.implHeaders.records) != 3 { d = ty.msg.print(); return 29; };
+        lp = loadProducer(newState(), &lateProj.iface, direct);
+        lp = loadProducer(lp, &lateConc.iface, !direct);
+        if lp.status != 0 || size(&lp.implHeaders.records) != 4 { d = lp.msg.print(); return 31; };
+        co = loadProducer(newState(), &ord0.iface, direct);
+        co = loadProducer(co, &ord1.iface, !direct);
+        if co.status != 0 || size(&co.implHeaders.records) != 2 { d = co.msg.print(); return 32; };
+    };
+    return 0;
+};
+
+fn producerWithAlias(dimsSrc: String, libSrc: String, modu: String) -> (Answer, Answer) ~ {
+    initial = emptyDecls();
+    pDims = parseWith(&initial, &dimsSrc);
+    pLib = parseWith(&initial, &libSrc);
+    if !pDims.ok || !pLib.ok { return (malformedAnswer(), malformedAnswer()); };
+    fDims = PFile { key: String::fromStr("app::dims"), pkg: String::fromStr("app"), modu: String::fromStr("dims"), hasModu: true, stem: String::fromStr("types"), name: String::fromStr("types.tersus"), imports: [], entry: false, collapsed: false, prefix: String::new() };
+    imp = Imp { level: 1, target: String::fromStr("app::dims"), pkg: String::fromStr("app"), modu: String::fromStr("dims"), hasModu: true, file: String::fromStr("types"), hasFile: true, symbol: String::new(), hasSymbol: false, alias: String::fromStr("D"), hasAlias: true, names: [], hasNames: false, hasForcedPrefixes: false, forcedPrefixes: [] };
+    fLib = PFile { key: catStrS("app::", clone(modu)), pkg: String::fromStr("app"), modu: modu, hasModu: true, stem: String::fromStr("types"), name: String::fromStr("types.tersus"), imports: [imp], entry: false, collapsed: false, prefix: String::new() };
+    decls = [];
+    dStmts = listItems(&pDims.program.nodes, pDims.program.root);
+    for d in fileDeclarations(&pDims.program.nodes, &dStmts) {
+        decls.push(Decl { kind: d.kind, local: clone(d.name), fns: clone(d.fns), file: 0, canonical: String::new(), key: clone(fDims.key), pkg: clone(fDims.pkg), modu: clone(fDims.modu), hasModu: true, stem: clone(fDims.stem), collapsed: false, owner: 0 - 1, isImpl: d.isImpl, implOwner: clone(d.implOwner), implTrait: clone(d.implTrait), implMethod: clone(d.implMethod), implCanonOwner: String::new(), isFnTrait: d.isFnTrait });
+    };
+    lStmts = listItems(&pLib.program.nodes, pLib.program.root);
+    for d in fileDeclarations(&pLib.program.nodes, &lStmts) {
+        decls.push(Decl { kind: d.kind, local: clone(d.name), fns: clone(d.fns), file: 1, canonical: String::new(), key: clone(fLib.key), pkg: clone(fLib.pkg), modu: clone(fLib.modu), hasModu: true, stem: clone(fLib.stem), collapsed: false, owner: 0 - 1, isImpl: d.isImpl, implOwner: clone(d.implOwner), implTrait: clone(d.implTrait), implMethod: clone(d.implMethod), implCanonOwner: String::new(), isFnTrait: d.isFnTrait });
+    };
+    pkg = finishPackage(Pkg { ok: true, present: true, entry: String::fromStr("app"), files: [clone(fDims), clone(fLib)], decls: decls, potentialTypes: HashMap::new(), potentialFns: HashMap::new() });
+    table = defaultBuiltinTable();
+    uDims = Unit { pkgName: clone(fDims.pkg), modu: clone(fDims.modu), hasModule: true, predeclaring: true, viewing: false, extracting: true, keepOrder: false, ifaces: [], ifaceKeys: [], definitions: [], definitionKeys: [], program: Program { nodes: clone(pDims.program.nodes), roots: [pDims.program.root] }, wireProtocols: HashMap::new() };
+    aDims = elaborateUnit(&table, &pkg, uDims);
+    if aDims.status != 0 { return (aDims, malformedAnswer()); };
+    uLib = Unit { pkgName: clone(fLib.pkg), modu: clone(fLib.modu), hasModule: true, predeclaring: true, viewing: false, extracting: true, keepOrder: false, ifaces: [clone(aDims.iface)], ifaceKeys: [String::fromStr("app::dims")], definitions: [], definitionKeys: [], program: Program { nodes: clone(pLib.program.nodes), roots: [pLib.program.root] }, wireProtocols: HashMap::new() };
+    aLib = elaborateUnit(&table, &pkg, uLib);
+    return (aDims, aLib);
+};
+
+fn forgedR27Tests() -> Int ~ {
+    methodShadow = producer(String::fromStr("const n: Int = 3; pub struct P<n> { }; pub trait Tag { fn f<n>(x: &Self) -> Int; }; impl Tag for P<n> { fn f<n>(x: &Self) -> Int { return 7; }; };"), String::fromStr("methodShadow"));
+    methodShadowLit = producer(String::fromStr("pub struct P<n> { }; pub trait Tag { fn f(x: &Self) -> Int; }; impl Tag for P<3> { fn f(x: &Self) -> Int { return 7; }; };"), String::fromStr("methodShadow"));
+    unconstrainedAssoc = producer(String::fromStr("pub struct P<T, n> { }; pub trait Dim { const WIDTH: Int; }; pub trait Tag<U> { fn f(x: U) -> Int; }; impl<T: Dim> Tag<T> for P<T, T::WIDTH> { fn f(x: T) -> Int { return 7; }; };"), String::fromStr("forgedUncon"));
+    traitAssoc = producer(String::fromStr("pub struct P<n> { }; pub struct A { }; pub trait Dim { const WIDTH: Int; }; impl Dim for A { const WIDTH: Int = 3; }; pub trait Tag { }; impl Tag for P<<A as Dim>::WIDTH> { };"), String::fromStr("forgedAssoc"));
+    traitAssocLit = producer(String::fromStr("pub struct P<n> { }; pub struct A { }; pub trait Dim { const WIDTH: Int; }; impl Dim for A { const WIDTH: Int = 3; }; pub trait Tag { }; impl Tag for P<3> { };"), String::fromStr("forgedAssoc"));
+    genericTy = producer(String::fromStr("pub struct P<T> { }; impl P<Int> { fn f() -> Int { return 7; }; };"), String::fromStr("forgedTy"));
+    sizedTy = producer(String::fromStr("pub struct P<n> { }; impl P<3> { fn f() -> Int { return 7; }; };"), String::fromStr("forgedSz"));
+    genericTrait = producer(String::fromStr("pub struct P<n> { }; pub trait Tag<U> { }; impl Tag<Int> for P<3> { };"), String::fromStr("forgedTr"));
+    subUvSym = producer(String::fromStr("pub struct P<T, n> { }; pub trait Base<U> { const WIDTH: Int; }; pub trait Sub<U, V>: Base<U> { }; pub trait Tag<U> { fn f(x: U) -> Int; }; impl<T: Sub<Int, Bool>> Tag<T> for P<T, <T as Sub<Int, Bool>>::WIDTH> { fn f(x: T) -> Int { return 7; }; };"), String::fromStr("subUvSym"));
+    subUvFour = producer(String::fromStr("pub struct P<T, n> { }; pub trait Base<U> { const WIDTH: Int; }; pub trait Sub<U, V>: Base<U> { }; pub trait Tag<U> { fn f(x: U) -> Int; }; impl<T: Sub<Int, Bool, WIDTH = 4>> Tag<T> for P<T, <T as Sub<Int, Bool>>::WIDTH> { fn f(x: T) -> Int { return 7; }; };"), String::fromStr("subUvFour"));
+    subUBoolSym = producer(String::fromStr("pub struct P<T, n> { }; pub trait Base<U> { const WIDTH: Int; }; pub trait Sub<U>: Base<Bool> { }; pub trait Tag<U> { fn f(x: U) -> Int; }; impl<T: Sub<Int>> Tag<T> for P<T, <T as Sub<Int>>::WIDTH> { fn f(x: T) -> Int { return 7; }; };"), String::fromStr("subUBoolSym"));
+    subUBoolFour = producer(String::fromStr("pub struct P<T, n> { }; pub trait Base<U> { const WIDTH: Int; }; pub trait Sub<U>: Base<Bool> { }; pub trait Tag<U> { fn f(x: U) -> Int; }; impl<T: Sub<Int, WIDTH = 4>> Tag<T> for P<T, <T as Sub<Int>>::WIDTH> { fn f(x: T) -> Int { return 7; }; };"), String::fromStr("subUBoolFour"));
+    arrAssoc = producer(String::fromStr("pub struct A { }; impl A { const WIDTH: Int = 3; }; pub trait Tag { fn f() -> Int; }; impl Tag for Array<Int, A::WIDTH> { fn f() -> Int { return 7; }; };"), String::fromStr("arrAssoc"));
+    arrLit = producer(String::fromStr("pub struct A { }; impl A { const WIDTH: Int = 3; }; pub trait Tag { fn f() -> Int; }; impl Tag for Array<Int, 3> { fn f() -> Int { return 7; }; };"), String::fromStr("arrAssoc"));
+    otherD = producer(String::fromStr("pub struct D { };"), String::fromStr("otherD"));
+    (dimsAns, aliasD) = producerWithAlias(String::fromStr("pub const N: Int = 3;"), String::fromStr("import app::dims::types as D; pub struct P<n> { }; pub trait Tag { }; impl Tag for P<D::N> { };"), String::fromStr("aliasD"));
+    aliasDLit = producer(String::fromStr("pub struct P<n> { }; pub trait Tag { }; impl Tag for P<3> { };"), String::fromStr("aliasD"));
+    if methodShadow.status != 0 { d = "methodShadow: ".print(); d = methodShadow.msg.print(); d = "\n".print(); return 33; };
+    if methodShadowLit.status != 0 { d = "methodShadowLit: ".print(); d = methodShadowLit.msg.print(); d = "\n".print(); return 33; };
+    if unconstrainedAssoc.status != 0 { d = "unconstrainedAssoc: ".print(); d = unconstrainedAssoc.msg.print(); d = "\n".print(); return 33; };
+    if traitAssoc.status != 0 { d = "traitAssoc: ".print(); d = traitAssoc.msg.print(); d = "\n".print(); return 33; };
+    if traitAssocLit.status != 0 { d = "traitAssocLit: ".print(); d = traitAssocLit.msg.print(); d = "\n".print(); return 33; };
+    if genericTy.status != 0 { d = "genericTy: ".print(); d = genericTy.msg.print(); d = "\n".print(); return 33; };
+    if sizedTy.status != 0 { d = "sizedTy: ".print(); d = sizedTy.msg.print(); d = "\n".print(); return 33; };
+    if genericTrait.status != 0 { d = "genericTrait: ".print(); d = genericTrait.msg.print(); d = "\n".print(); return 33; };
+    if subUvSym.status != 0 || subUvFour.status != 0 || subUBoolSym.status != 0 || subUBoolFour.status != 0 || arrAssoc.status != 0 || arrLit.status != 0 || otherD.status != 0 || dimsAns.status != 0 || aliasD.status != 0 || aliasDLit.status != 0 { d = "r28 positive producer failed\n".print(); return 43; };
+    clean = newState();
+    for direct in [true, false] {
+        ms = loadProducer(newState(), &methodShadow.iface, direct);
+        if ms.status != 0 { d = ms.msg.print(); return 34; };
+        ms = loadProducer(ms, &methodShadowLit.iface, !direct);
+        if ms.status != 0 || size(&ms.implHeaders.records) != 2 { d = ms.msg.print(); return 35; };
+        if !rejected(&unconstrainedAssoc.iface, Damage::ChangedAssocName, &clean, direct, "inconsistent trait impl header") { return 36; };
+        okAssoc = loadProducer(newState(), &traitAssoc.iface, direct);
+        if okAssoc.status != 0 { d = okAssoc.msg.print(); return 37; };
+        if !rejected(&traitAssoc.iface, Damage::ChangedSize, &okAssoc, !direct, "inconsistent impl header") { return 37; };
+        okAssoc = loadProducer(okAssoc, &traitAssocLit.iface, !direct);
+        if okAssoc.status != 0 || size(&okAssoc.implHeaders.records) != 2 { d = okAssoc.msg.print(); return 38; };
+        if !rejected(&genericTy.iface, Damage::NestedVar, &clean, direct, "wrong receiver") { return 39; };
+        if !rejected(&sizedTy.iface, Damage::NestedSizeVar, &clean, direct, "wrong receiver") { return 40; };
+        if !rejected(&sizedTy.iface, Damage::NegativeSize, &clean, direct, "wrong receiver") { return 41; };
+        if !rejected(&genericTrait.iface, Damage::BadTraitArg, &clean, direct, "wrong receiver") { return 42; };
+        for pos in [clone(subUvSym.iface), clone(subUvFour.iface), clone(subUBoolSym.iface), clone(subUBoolFour.iface)] {
+            pOk = loadProducer(newState(), &pos, direct);
+            if pOk.status != 0 { d = pOk.msg.print(); return 44; };
+        };
+        ar = loadProducer(newState(), &arrAssoc.iface, direct);
+        ar = loadProducer(ar, &arrLit.iface, !direct);
+        if ar.status != 0 || size(&ar.implHeaders.records) != 2 { d = ar.msg.print(); return 45; };
+        ad = loadProducer(newState(), &otherD.iface, direct);
+        ad = loadProducer(ad, &dimsAns.iface, direct);
+        ad = loadProducer(ad, &aliasD.iface, direct);
+        ad = loadProducer(ad, &aliasDLit.iface, !direct);
+        if ad.status != 0 || size(&ad.implHeaders.records) != 1 { d = ad.msg.print(); return 46; };
+    };
+    return 0;
+};
+
+failures = forgedR27Tests();
+if failures != 0 { return failures; };
+failures = traitReceiverTests();
+if failures != 0 { return failures; };
+failures = mutationTests();
+if failures != 0 { return failures; };
+failures = projectionReplayTests();
+if failures != 0 { return failures; };
+failures = sizeReplayTests();
+if failures != 0 { return failures; };
+source = String::fromStr("trait Clone { }; impl Clone for Int { }; trait Make { type Out; }; impl Make for Int { type Out = Int; }; impl Make for Bool { type Out = Bool; }; struct Phantom<T> where T: Clone { }; struct Projected<T> where T: Make, T::Out = Int { }; impl Phantom<Int> { fn pick() -> Int { return 3; }; };");
+a = producer(source, String::fromStr("hidden"));
+if a.status != 0 { d = a.msg.print(); return 2; };
+iface = a.iface;
+st = seedInterfaceGenerics(newState(), &iface, false, true);
+phantom = String::fromStr("app$hidden$types$Phantom");
+projected = String::fromStr("app$hidden$types$Projected");
+if !st.generics.contains(&phantom) || !st.generics.contains(&projected) { return 3; };
+// Force a nonzero base, then replay the same declarations at a different base.
+st = appendInterface(st, &iface);
+for pass in 0..2 {
+    st = appendInterface(st, &iface);
+    base = st.n;
+    st = contextFacts(st, &iface, base);
+    if st.status != 0 { d = st.msg.print(); return 4; };
+    if st.assoc.size() != 0 || size(&st.implHeaders.records) != 4 || st.implHeaders.inherent.size() != 1 { return 5; };
+};
+g = st.generics.lookup(&phantom, noGeneric());
+p = st.generics.lookup(&projected, noGeneric());
+if size(&g.types) != 0 || size(&g.bounds) != 1 || size(&p.bounds) != 1 || size(&p.projEqs) != 1 { return 6; };
+if g.whereNode < size(&iface.nodes) || p.whereNode < size(&iface.nodes) || size(listItems(&st.nodes, g.whereNode)) != 1 || size(listItems(&st.nodes, p.whereNode)) != 2 { return 7; };
+st = simpleTy(st, TyKind::Int);
+valid = [st.ty];
+st = checkGenericBounds(st, &phantom, &g, &valid);
+st = checkGenericBounds(st, &projected, &p, &valid);
+if st.status != 0 { d = st.msg.print(); return 8; };
+st = simpleTy(st, TyKind::Bool);
+invalid = [st.ty];
+if !rejectChangedOrigin(&st) { return 11; };
+missing = checkGenericBounds(copyState(&st), &phantom, &g, &invalid);
+if missing.status = 0 || !missing.msg.contains("needs T to implement") { d = missing.msg.print(); return 9; };
+st = checkGenericBounds(st, &projected, &p, &invalid);
+if st.status = 0 || !st.msg.contains("associated type constraint not satisfied") { d = st.msg.print(); return 10; };
+return 0;

@@ -1,12 +1,13 @@
 import std::alloc { Arena };
 import std::core::types { Option };
 import data::arena::arena { remapNode, reorderArena, reorderArenaMapped };
-import data::ast::ast { AstElaborated, AstEntry, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProgram, AstStatement, AstTermination, printAst };
+import data::ast::ast { AstElaborated, AstEntry, AstInterface, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProgram, AstStatement, AstTermination, printAst };
 import data::codec::codec { catStrS, catSStr, Lifetime, Parsed, Token, Type, catStrings, done, intAt, pushIntDigits, pushQuotedBytes, tokenize };
 import data::reader::reader { parseAstLines, readAstRecords, readRecord, readRecords };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, preRegisterAsyncFnWith };
-import elaborate::traits { asyncSpecPredSpec };
+import elaborate::traits { asyncSpecPredSpec, implFunctionName, sameImplPattern, verifyImplWitnesses };
+import elaborate::state { resolve, tyAt, isTypeName, isRegion, isSizeArgument, isLifetime, floatNameOfTy, isWordTypeName, isFloatTypeName };
 import elaborate::builtintable { defaultBuiltinTable };
 import elaborate::builtins { loadBuiltins };
 import elaborate::check { checkStatements, fnSigOf, fnSigOfSystemRegion, functionValue, readAstAttrs, refResultFrom, stmtOf };
@@ -19,13 +20,13 @@ import elaborate::out { emit, emitStatements, emitTypes, hexText, pushTypeTokenT
 import elaborate::records { codecTypeAt, codecTypesAt, fieldCodecTypes, fieldNames, fieldPubs, fromCodec, fromCodecs, functionTypeFrom, listItems, nameText, namesText, nativeFn, nodeIn, sigData, signatureOf, superTraitRefs };
 import elaborate::refs { putRefResult, refResultIndex, traitResultFrom };
 import data::meta::meta { Span };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, defKindFromTag, defKindIsFn, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind, defFlagsLangItem, wireRoles };
+import data::defs::defs { DefEntry, DefKind, FnTraitKind, defKindFromTag, defKindTag, defKindIsFn, defFlagsGhost, defFlagsGeneric, defFlagsCovered, defFlagsFnKind, defFlagsLangItem, wireRoles };
 import elaborate::consteval { ConstVal, evalConstExpr };
-import elaborate::state { TyKind, Way, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, collectLifetimesInTy, drainPendingOutlives, emptyDefState, enumGeneric, genericHasTrailingRegion, indexIn, intText, kindOf, noBoundedParts, noConstInfo, noGeneric, noPackTuples, notModelled, oneScope, protocolName, rParam, structGeneric, structGenericWith };
-import data::codec::codec { isRegionParamName, regionParamBase };
-import data::reader::reader { before };
+import elaborate::state { TyKind, Way, ConstInfo, CtorInfo, DefState, FnSig, Generic, ImplArgs, ImplHeader, ImplWitness, HeaderScope, emptyHeaderScope, emptyImplHeaders, ImplAssocConst, ImplAssocType, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, allTrueFlags, collectLifetimesInTy, drainPendingOutlives, emptyDefState, enumGeneric, genericHasTrailingRegion, headOwnerOfTy, indexIn, intText, kindOf, noBoundedParts, noConstInfo, noGeneric, noPackTuples, notModelled, oneScope, protocolName, rParam, structGeneric, structGenericWith };
+import data::codec::codec { isLifetimeParamName, isRegionParamName, regionParamBase, tupleOwnerKey };
+import data::reader::reader { before, entriesAre };
 import elaborate::wire { wireComplete, wireOwnLangBindings, wireEntries, wireLoad, wireOwnerBindings, wireValidateBindings, wireWrapInterface };
-import elaborate::traits { argListOf, boundsOf, checkDefinitions, checkImplOverlap, emitInstances, isClosureValue, loadOutlivesFromWhere, selfOf, wherePredsOf };
+import elaborate::traits { argListOf, boundsOf, checkDefinitions, checkImplOverlap, finishImplHeaders, optName, recordImplHeader, emitInstances, isClosureValue, loadOutlivesFromWhere, selfOf, wherePredsOf };
 import elaborate::units { answerLoad, answerLoadWith, answerLoadWithCache };
 import elaborate::load { StdCache, newStdCache };
 import elaborate::lowerstate { LangProviders, UnitMeta, declAttrsToMir, emptyLangProviders, emptyUnitMeta };
@@ -41,13 +42,13 @@ fn newState() -> St ~ {
         nodes: [], tys: [], subst: HashMap::new(), sizeSubst: HashMap::new(), regionSubst: HashMap::new(), lifetimeSubst: HashMap::new(), next: 0, localNames: HashMap::new(), rewrittenNodes: [], trialRound: false, coverageTrial: [], trialTypes: [], trialCtors: [],
         wireProtocols: HashMap::new(), wireOwnership: HashMap::new(), unitKey: String::new(), templateFacts: [], ordinaryFrames: [], ownTypes: HashSet::new(), genericCalls: [], genericBodies: HashMap::new(), genericNested: [], way: Way { functions: [], params: [], given: [] },
         types: HashMap::new(), ctors: HashMap::new(), generics: HashMap::new(), linearTypes: HashSet::new(), ghostTypes: HashSet::new(), ghostFns: HashSet::new(), drops: HashSet::new(),
-        traits: HashSet::new(), traitFns: HashMap::new(), traitParams: HashMap::new(), traitSupers: HashMap::new(), traitWhere: HashMap::new(), traitAssocTypes: HashMap::new(), implAssocTypes: HashMap::new(), consts: HashMap::new(), constFns: HashSet::new(), constFnDefs: HashMap::new(), traitAssocConsts: HashMap::new(), implAssocConsts: HashMap::new(), constEqs: [], constEvalStack: [], projEqs: [], pendingProjEqs: [], activeBounds: [], currentTrait: String::new(), currentImplTrait: String::new(), currentImplOwner: String::new(), currentImplSelfParam: String::new(), eqScopeId: 0, hasProjections: false, scopedCtors: HashMap::new(), traitSelf: [], defState: emptyDefState(), declAttrs: HashMap::new(), declSpans: HashMap::new(), oldParams: HashMap::new(), curLine: 0, curCol: 0, derivedFns: [], inTrait: false, assoc: HashMap::new(), implArgs: HashMap::new(), implBounds: HashMap::new(), implBoundsNodes: HashMap::new(), implWhereNodes: HashMap::new(), implProjEqs: HashMap::new(), implSpecs: HashMap::new(), blanketStack: [], ownerViews: [], logging: false, implDefined: [], ghostCache: HashMap::new(), refCache: HashMap::new(), storeCache: HashMap::new(), boundedParts: noBoundedParts(), big: [], undo: [], sizeUndo: [], regionUndo: [], lifetimeUndo: [], templates: HashMap::new(), references: HashMap::new(), referenceList: [], boundStubs: HashMap::new(), boundStubSigs: [], boundMethodWhere: HashMap::new(), genericOut: [], genericTypes: [], fns: HashMap::new(), scopes: oneScope(),
+        traits: HashSet::new(), traitFns: HashMap::new(), traitParams: HashMap::new(), traitSupers: HashMap::new(), traitWhere: HashMap::new(), traitAssocTypes: HashMap::new(), implAssocTypes: HashMap::new(), consts: HashMap::new(), constFns: HashSet::new(), constFnDefs: HashMap::new(), traitAssocConsts: HashMap::new(), implAssocConsts: HashMap::new(), constEqs: [], constEvalStack: [], projEqs: [], pendingProjEqs: [], activeBounds: [], currentTrait: String::new(), currentImplTrait: String::new(), currentImplOwner: String::new(), currentImplSelfParam: String::new(), eqScopeId: 0, hasProjections: false, scopedCtors: HashMap::new(), traitSelf: [], defState: emptyDefState(), declAttrs: HashMap::new(), declSpans: HashMap::new(), oldParams: HashMap::new(), curLine: 0, curCol: 0, derivedFns: [], inTrait: false, assoc: HashMap::new(), implHeaders: emptyImplHeaders(), nextImplOriginId: 0, implArgs: HashMap::new(), implBounds: HashMap::new(), implBoundsNodes: HashMap::new(), implWhereNodes: HashMap::new(), implProjEqs: HashMap::new(), implSpecs: HashMap::new(), blanketStack: [], ownerViews: [], logging: false, implDefined: [], ghostCache: HashMap::new(), refCache: HashMap::new(), storeCache: HashMap::new(), boundedParts: noBoundedParts(), big: [], undo: [], sizeUndo: [], regionUndo: [], lifetimeUndo: [], templates: HashMap::new(), references: HashMap::new(), referenceList: [], boundStubs: HashMap::new(), boundStubSigs: [], boundMethodWhere: HashMap::new(), genericOut: [], genericTypes: [], fns: HashMap::new(), scopes: oneScope(),
         ret: 0 - 1, programReturn: 0 - 1, sizeScope: [], typeScope: [], regionScope: [], paramLifetimes: HashMap::new(), lifetimeOutlives: [], typeOutlives: [], pendingLtOutlives: [], pendingTyOutlives: [], currentRegion: 0 - 1, activeLocals: [], withTargets: [], withLocals: [], escapedLocals: HashMap::new(), implicitRegions: HashSet::new(), ignoreRegions: false, readOnly: [], mutParams: [], writes: [], aliasNames: [], aliasPlaces: [], originNames: [], originRoots: [], refResultNames: [], refResultParams: [], refResultFroms: [], resultFrom: [], params: [], current: String::new(), inGhost: false, inLocalOpen: false,
         predeclared: HashSet::new(), impls: HashSet::new(), builtinNames: HashMap::new(), builtinValues: [], builtinSchemes: [],
         builtinKinds: [], stdNames: HashMap::new(), pointer: HashMap::new(), intrinsics: HashMap::new(), ghostNames: HashMap::new(), methods: HashMap::new(),
         methodOf: HashMap::new(), ty: 0, ok: true, te: TE { node: 0 - 1, types: [] }, tes: [], outs: [], nid: 0 - 1, n: 0,
         gen: noGeneric(), ctor: CtorInfo { owner: String::new(), ownerTy: 0 - 1, names: [], types: [], pubFlags: [], imported: false }, names: [],
-        fnSig: FnSig { params: [], ptys: [], rty: 0, sizes: [], types: [], writes: [], froms: [] }, sigNode: 0 - 1, boundsOut: [], projEqsOut: [],
+        fnSig: FnSig { params: [], ptys: [], rty: 0, sizes: [], types: [], writes: [], froms: [] }, sigNode: 0 - 1, boundsOut: [], projEqsOut: [], constEqsOut: [],
         seen: [], defQueue: [], defChecking: false, hasGenericAsync: false, defAddedStubKeys: [], defAddedCallKeys: [], defAddedRefKeys: [],
         pack: String::new(), packType: String::new(), packLent: false, packBounds: [], packTuples: noPackTuples(), packIndexNames: [], packIndexTypes: [], packElements: [], packElementTexts: [], packCounter: 0, packCallOffset: 0, forwardNode: 0 - 1, forwardUsed: false, forwardLo: 0 - 1, forwardHi: 0 - 1, forwardRep: String::new(), eqImplBodies: HashMap::new(), exactEqCalls: HashSet::new(), explicitExactEqTypes: HashSet::new(), status: 0, msg: String::new()
     };
@@ -83,21 +84,29 @@ fn appendInterface(st: St, iface: &AstProgram) -> St ~ {
     for node in &iface.nodes { st.nodes.push(remapNode(clone(node), &shift)); };
     st.n = base; return st;
 };
-fn seedInterfaceGenerics(st: St, iface: &AstProgram) -> St ~ {
+fn seedInterfaceGenerics(st: St, iface: &AstProgram, collectBindings: Bool, canonicalOnly: Bool) -> St ~ {
     root = nodeIn(&iface.nodes, iface.root);
-    st = wireLoad(st, iface, &root, true);
+    if collectBindings { st = wireLoad(st, iface, &root, true); };
     if st.status != 0 { return st; };
     if !(root is AstNode::OwnershipInterface) { return st; };
     root = nodeIn(&iface.nodes, (root as AstNode::OwnershipInterface).base);
     if !(root is AstNode::Interface) { return st; };
     v = (root as AstNode::Interface).value;
     nodes = &iface.nodes;
+    // A foreign receiver can precede its definition. Seed names, not visible bindings.
+    for e in listItems(nodes, v.types) {
+        entry = entryOf(nodes, e);
+        if entry is AstEntry::NamesEntry {
+            name = nameText(nodes, (entry as AstEntry::NamesEntry).n);
+            if !canonicalOnly || canonicalName(&name) { st.implHeaders.nominal.insert(name); };
+        };
+    };
     for e in listItems(nodes, v.generics) {
         entry = entryOf(nodes, e);
         if entry is AstEntry::GenericEntry {
             ge = entry as AstEntry::GenericEntry;
             name = nameText(nodes, ge.n);
-            if !HashMap::contains(&st.generics, &name) {
+            if (!canonicalOnly || canonicalName(&name)) && !HashMap::contains(&st.generics, &name) {
                 gPs = namesText(nodes, ge.ps);
                 for gp in &gPs { if gp.eqStr("@$r") { st.implicitRegions.insert(clone(name)); }; };
                 st.generics.insert(name, structGenericWith(gPs, fieldNames(nodes, ge.fs), [], fieldPubs(nodes, ge.fs), true));
@@ -106,7 +115,7 @@ fn seedInterfaceGenerics(st: St, iface: &AstProgram) -> St ~ {
         if entry is AstEntry::GenericEnumEntry {
             gee = entry as AstEntry::GenericEnumEntry;
             name = nameText(nodes, gee.n);
-            if !HashMap::contains(&st.generics, &name) {
+            if (!canonicalOnly || canonicalName(&name)) && !HashMap::contains(&st.generics, &name) {
                 gPs = namesText(nodes, gee.ps);
                 for gp in &gPs { if gp.eqStr("@$r") { st.implicitRegions.insert(clone(name)); }; };
                 st.generics.insert(name, enumGeneric(gPs, [], [], []));
@@ -175,9 +184,13 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     st = rParam(st, geReg);
                     p9v1 = st.ty; st.currentRegion = p9v1;
                 };
+                outerGeSizes = clone(st.sizeScope);
+                for gp in &gPs {
+                    if !isTypeName(gp) && !isRegionParamName(gp) && !isLifetimeParamName(gp) && indexIn(&st.sizeScope, gp) < 0 { st.sizeScope.push(clone(gp)); };
+                };
                 tycs = fieldCodecTypes(nodes, ge.fs); st = fromCodecs(st, &tycs);
                 fieldTypes = clone(st.te.types);
-                st.currentRegion = outerGeReg; stu2 = HashMap::new(); st.storeCache = stu2;
+                st.currentRegion = outerGeReg; st.sizeScope = outerGeSizes; stu2 = HashMap::new(); st.storeCache = stu2;
                 st.generics.insert(name, structGenericWith(gPs, fieldNames(nodes, ge.fs), fieldTypes, fieldPubs(nodes, ge.fs), true));
             };
         };
@@ -201,6 +214,10 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     st = rParam(st, geeReg);
                     p9v2 = st.ty; st.currentRegion = p9v2;
                 };
+                outerGeeSizes = clone(st.sizeScope);
+                for gp in &gPs {
+                    if !isTypeName(gp) && !isRegionParamName(gp) && !isLifetimeParamName(gp) && indexIn(&st.sizeScope, gp) < 0 { st.sizeScope.push(clone(gp)); };
+                };
                 variantNames = [];
                 variantFieldNames = [];
                 variantFieldTypes = [];
@@ -214,7 +231,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                         variantFieldTypes.push(clone(st.te.types));
                     };
                 };
-                st.currentRegion = outerGeeReg; stu3 = HashMap::new(); st.storeCache = stu3;
+                st.currentRegion = outerGeeReg; st.sizeScope = outerGeeSizes; stu3 = HashMap::new(); st.storeCache = stu3;
                 st.generics.insert(name, enumGeneric(gPs, variantNames, variantFieldNames, variantFieldTypes));
             };
         };
@@ -339,23 +356,31 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
             st.assoc.insert(key, origins);
         };
     };
+    let producerArgs: HashMap<(String, String), ImplWitness> = HashMap::new();
     for e in listItems(nodes, v.implArgs) {
         entry = entryOf(nodes, e);
         if entry is AstEntry::ImplArgsEntry {
             ia = entry as AstEntry::ImplArgsEntry;
             key = (nameText(nodes, ia.a), nameText(nodes, ia.b));
+            outerIaReg = st.currentRegion;
+            if genericHasTrailingRegion(&st, &key.1) {
+                st = rParam(st, String::fromStr("$r"));
+                p9v3 = st.ty; st.currentRegion = p9v3;
+            };
+            tyc = codecTypeAt(nodes, ia.ty);
+            st = fromCodec(st, &tyc);
+            selfTy = st.ty;
+            st = argListOf(st, base + ia.args);
+            argTypes = clone(st.te.types);
+            st.currentRegion = outerIaReg;
+            if !validImplReceiver(&st, &key.1, &key.0, selfTy) { return notModelled(st, catStrS("inconsistent trait impl header: ", clone(key.1))); };
+            for ta in &argTypes {
+                if !validImplReceiverArg(&st, ta) { return notModelled(st, catStrS("inconsistent trait impl header: ", clone(key.1))); };
+            };
+            st = selfOf(st, &key.1, selfTy);
+            pattern = ImplArgs { ty: st.ty, args: clone(argTypes), tyNode: base + ia.ty, argsNode: base + ia.args };
+            producerArgs.insert(clone(key), ImplWitness { pattern: pattern, scope: emptyHeaderScope() });
             if !HashMap::contains(&st.implArgs, &key) {
-                outerIaReg = st.currentRegion;
-                if genericHasTrailingRegion(&st, &key.1) {
-                    st = rParam(st, String::fromStr("$r"));
-                    p9v3 = st.ty; st.currentRegion = p9v3;
-                };
-                tyc = codecTypeAt(nodes, ia.ty);
-                st = fromCodec(st, &tyc);
-                selfTy = st.ty;
-                st = argListOf(st, base + ia.args);
-                argTypes = clone(st.te.types);
-                st.currentRegion = outerIaReg;
                 baseTrName = baseNameOf(&key.0);
                 bChkKey = (clone(baseTrName), String::fromStr("$blanket"));
                 if key.1.eqStr("$blanket") || st.implSpecs.lookupIndex(&bChkKey) >= 0 {
@@ -375,10 +400,14 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
         if entry is AstEntry::ImplBoundsEntry {
             ib = entry as AstEntry::ImplBoundsEntry;
             key = (nameText(nodes, ib.a), nameText(nodes, ib.b));
-            if !HashMap::contains(&st.implBounds, &key) {
+            own = producerArgs.lookupIndex(&key);
+            fresh = !st.implBounds.contains(&key);
+            if fresh || own >= 0 {
                 st = boundsOf(st, base + ib.bs);
+                if st.status != 0 { return st; };
                 bounds = clone(st.boundsOut);
                 eqs = clone(st.projEqsOut);
+                constants = clone(st.constEqsOut);
                 if size(listItems(nodes, ib.wh)) > 0 {
                     outerAB = clone(st.activeBounds);
                     stu4 = clone(bounds); st.activeBounds = stu4;
@@ -387,10 +416,19 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     if st.status != 0 { return st; };
                     for wb in &st.boundsOut { bounds.push(clone(wb)); };
                     for we in &st.projEqsOut { eqs.push(clone(we)); };
-                    st.implWhereNodes.insert(clone(key), base + ib.wh);
+                    for wc in &st.constEqsOut { constants.push(clone(wc)); };
+                    if fresh { st.implWhereNodes.insert(clone(key), base + ib.wh); };
                 };
-                st.implBounds.insert(clone(key), bounds); st.implBoundsNodes.insert(clone(key), base + ib.bs);
-                if size(&eqs) > 0 { st.implProjEqs.insert(key, eqs); };
+                if own >= 0 {
+                    scope = HeaderScope { sizes: [], bounds: clone(bounds), projections: clone(eqs), constants: constants };
+                    witness = clone(*producerArgs.valueRefAt(own));
+                    witness.scope = scope;
+                    producerArgs.insert(clone(key), witness);
+                };
+                if fresh {
+                    st.implBounds.insert(clone(key), bounds); st.implBoundsNodes.insert(clone(key), base + ib.bs);
+                    if size(&eqs) > 0 { st.implProjEqs.insert(key, eqs); };
+                };
             };
         };
     };
@@ -542,8 +580,10 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     p9v4 = st.ty; st.currentRegion = p9v4;
                 };
                 st = boundsOf(st, base + tme.bs);
+                if st.status != 0 { st.currentRegion = outerTmReg; return st; };
                 bounds = clone(st.boundsOut);
                 tEqs = clone(st.projEqsOut);
+                tConstEqs = clone(st.constEqsOut);
                 tWhNode = 0 - 1;
                 if size(listItems(nodes, tme.wh)) > 0 {
                     tWhNode = base + tme.wh;
@@ -554,6 +594,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                     if st.status != 0 { st.currentRegion = outerTmReg; return st; };
                     for wb in &st.boundsOut { bounds.push(clone(wb)); };
                     for we in &st.projEqsOut { tEqs.push(clone(we)); };
+                    for wc in &st.constEqsOut { tConstEqs.push(clone(wc)); };
                 };
                 st.currentRegion = outerTmReg;
                 tmFrom = clone(fs.froms);
@@ -569,7 +610,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                         if st.status = 0 { tmFrom = clone(st.names); } else { st.status = 0; emptyMsgL = String::new(); st.msg = emptyMsgL; };
                     };
                 };
-                tm = Template { bounds: bounds, projEqs: tEqs, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: clone(fs.sizes), types: clone(fs.types), from: tmFrom, ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: base + tme.bs, whereNode: tWhNode, paramsNode: base + tme.ps, sigNode: base + tme.sig, retNode: base + tme.ret };
+                tm = Template { bounds: bounds, projEqs: tEqs, constEqs: tConstEqs, params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: clone(fs.sizes), types: clone(fs.types), from: tmFrom, ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: base + tme.bs, whereNode: tWhNode, paramsNode: base + tme.ps, sigNode: base + tme.sig, retNode: base + tme.ret };
                 if size(tm.from) > 0 { st = putRefResult(st, clone(name), clone(tm.params), clone(tm.from)); };
                 if isAsyncDecl(&st, &name) { st.hasGenericAsync = true; };
                 st.templates.insert(name, tm);
@@ -703,6 +744,195 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
             };
         };
     };
+    return loadImplHeaders(st, nodes, &v, base, collectBindings, &producerArgs);
+};
+fn validImplReceiverArg(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    k = (*x).kind;
+    if k = TyKind::Var || k = TyKind::SizeVar { return false; };
+    if k = TyKind::SizeConst { return (*x).n >= 0; };
+    for i in 0..size(&(*x).args) {
+        if !validImplReceiverArg(st, get(&(*x).args, i)) { return false; };
+    };
+    return true;
+};
+fn validImplReceiver(st: &St, owner: &String, spec: &String, t: Int) -> Bool ~ {
+    if !validImplReceiverArg(st, t) { return false; };
+    x = tyAt(st, resolve(st, t));
+    if x.kind = TyKind::Param { return size(spec.bytes) > 0 && owner.eqStr("$blanket"); };
+    if x.kind = TyKind::Float { return floatNameOfTy(&x) = *owner; };
+    if x.kind = TyKind::Tuple { return tupleOwnerKey(size(&x.args)) = *owner; };
+    if size(owner.bytes) = 0 || headOwnerOfTy(st, t) != *owner { return false; };
+    if x.kind != TyKind::Named { return true; };
+    if owner.eqStr("Array") { return size(&x.args) = 2 && !isSizeArgument(st, get(&x.args, 0)) && isSizeArgument(st, get(&x.args, 1)); };
+    idx = st.generics.lookupIndex(owner);
+    if idx < 0 {
+        return size(&x.args) = 0 && (st.implHeaders.nominal.contains(owner) || st.types.contains(owner) ||
+            owner.eqStr("Int") || owner.eqStr("Bool") || owner.eqStr("Byte") || isWordTypeName(owner) || isFloatTypeName(owner));
+    };
+    g = st.generics.valueRefAt(idx);
+    if size(&(*g).params) != size(&x.args) { return false; };
+    for i in 0..size(&x.args) {
+        if i < size(&(*g).params) {
+            p = get((*g).params, i);
+            a = get(&x.args, i);
+            if isRegionParamName(p) != isRegion(st, a) || isLifetimeParamName(p) != isLifetime(st, a) ||
+                isTypeName(p) != (!isSizeArgument(st, a) && !isRegion(st, a) && !isLifetime(st, a)) { return false; };
+        };
+    };
+    return true;
+};
+
+// Only this producer's declarations can witness its headers, even on a diamond replay.
+fn checkHeaderDeclarations(st: &St, nodes: &List<AstNode>, v: &AstInterface, headers: &List<ImplHeader>, base: Int, producerArgs: &HashMap<(String, String), ImplWitness>, witnesses: &mut List<(ImplHeader, ImplWitness)>) -> String writes(witnesses) ~ {
+    let methods: HashMap<String, Int> = HashMap::new();
+    let requiredAssoc: HashSet<String> = HashSet::new();
+    let impls: HashMap<(String, String), Int> = HashMap::new();
+    for i in 0..size(headers) {
+        h = get(headers, i);
+        key = (clone(h.traitSpec), clone(h.owner));
+        if size(h.method.bytes) = 0 {
+            if size(h.traitSpec.bytes) = 0 || size(h.target.bytes) != 0 || impls.contains(&key) { return String::fromStr("invalid trait impl header"); };
+            impls.insert(key, i);
+        } else {
+            if h.target != implFunctionName(&h.owner, &h.traitSpec, &h.method) || methods.contains(&h.target) { return catStrS("invalid impl method header: ", clone(h.target)); };
+            if size(h.traitSpec.bytes) > 0 {
+                j = HashMap::lookup(&impls, &key, 0 - 1);
+                if j < 0 || j >= size(headers) { return String::fromStr("missing trait impl header"); };
+                decl = get(headers, j);
+                if !sameImplPattern(st, &decl.pattern, &h.pattern) { return String::fromStr("inconsistent trait method header"); };
+            };
+            if size(h.traitSpec.bytes) = 0 || producerArgs.contains(&key) { requiredAssoc.insert(clone(h.target)); };
+            methods.insert(clone(h.target), i);
+        };
+    };
+    for e in listItems(nodes, v.assoc) {
+        entry = entryOf(nodes, e);
+        if entry is AstEntry::AssocEntry {
+            ae = entry as AstEntry::AssocEntry;
+            owner = nameText(nodes, ae.a);
+            method = nameText(nodes, ae.b);
+            for o in listItems(nodes, ae.origins) {
+                spec = optName(st, base + o);
+                target = implFunctionName(&owner, &spec, &method);
+                requiredAssoc.remove(&target);
+                if size(spec.bytes) = 0 {
+                    if !methods.contains(&target) { return String::fromStr("missing inherent impl header"); };
+                } else {
+                    key = (clone(spec), clone(owner));
+                    if !impls.contains(&key) { return catStrS("missing trait impl header: ", spec); };
+                };
+            };
+        };
+    };
+    let localNames: HashSet<String> = HashSet::new();
+    for e in listItems(nodes, v.defs) {
+        entry = entryOf(nodes, e);
+        if entry is AstEntry::DefEntryNode {
+            de = entry as AstEntry::DefEntryNode;
+            target = nameText(nodes, de.canonical);
+            // A synthesized Fn signature can recur across modules, including on private closures.
+            if de.kind = defKindTag(DefKind::Struct) || de.kind = defKindTag(DefKind::Enum) || de.kind = defKindTag(DefKind::Trait) {
+                localNames.insert(clone(target));
+            };
+            traitMethod = de.kind = defKindTag(DefKind::TraitImpl);
+            if traitMethod || (de.kind = defKindTag(DefKind::Fn) && target.startsWith("<")) {
+                j = HashMap::lookup(&methods, &target, 0 - 1);
+                if j < 0 || j >= size(headers) { return catStrS("missing impl method header: ", target); };
+                h = get(headers, j);
+                if traitMethod != (size(h.traitSpec.bytes) > 0) || h.method != nameText(nodes, de.display) { return catStrS("inconsistent impl method declaration: ", target); };
+                methods.remove(&target);
+            };
+        };
+    };
+    if methods.size() != 0 { return String::fromStr("impl header without method declaration"); };
+    if requiredAssoc.size() != 0 { return catStrS("missing impl association: ", clone(*requiredAssoc.elementRef(0))); };
+    // Visibility can omit a foreign trait on a foreign head with a local input argument.
+    for i in 0..impls.size() {
+        if i < impls.size() {
+            pair = impls.entryRef(i);
+            key = &(*pair).key;
+            if !producerArgs.contains(key) {
+                tr = baseNameOf(&(*key).0);
+                if localNames.contains(&tr) || localNames.contains(&(*key).1) || (*key).1.eqStr("$blanket") {
+                    return catStrS("missing trait impl declaration: ", tr);
+                };
+            };
+        };
+    };
+    pairs = listItems(nodes, v.impls);
+    if size(&pairs) != producerArgs.size() { return String::fromStr("missing trait impl declaration or arguments"); };
+    for e in &pairs {
+        entry = entryOf(nodes, e);
+        if entry is AstEntry::PairEntry {
+            pe = entry as AstEntry::PairEntry;
+            key = (nameText(nodes, pe.a), nameText(nodes, pe.b));
+            j = HashMap::lookup(&impls, &key, 0 - 1);
+            k = producerArgs.lookupIndex(&key);
+            if j < 0 || j >= size(headers) || k < 0 { return catStrS("missing trait impl header or arguments: ", clone(key.0)); };
+            h = &get(headers, j);
+            raw = producerArgs.valueRefAt(k);
+            if !sameImplPattern(st, &(*h).pattern, &(*raw).pattern) {
+                witnesses.push((clone(*h), clone(*raw)));
+            };
+        };
+    };
+    return String::new();
+};
+fn loadImplHeaders(st: St, nodes: &List<AstNode>, v: &AstInterface, base: Int, collectBindings: Bool, producerArgs: &HashMap<(String, String), ImplWitness>) -> St ~ {
+    if !entriesAre(nodes, v.implHeaders, 20) { return notModelled(st, String::fromStr("missing or malformed impl headers")); };
+    pkg = nameText(nodes, v.pkg);
+    modu = optName(&st, base + v.modu);
+    let headers: List<ImplHeader> = [];
+    expected = 0;
+    for e in listItems(nodes, v.implHeaders) {
+        entry = entryOf(nodes, e);
+        if !(entry is AstEntry::ImplHeaderEntry) { return notModelled(st, String::fromStr("invalid impl header entry")); };
+        h = entry as AstEntry::ImplHeaderEntry;
+        if h.originDefId != expected || nameText(nodes, h.originPkg) != pkg || nameText(nodes, h.originModu) != modu {
+            return notModelled(st, String::fromStr("invalid impl header origin"));
+        };
+        expected = expected + 1;
+        owner = nameText(nodes, h.ownerHead);
+        outer = st.currentRegion;
+        if genericHasTrailingRegion(&st, &owner) {
+            st = rParam(st, String::fromStr("$r"));
+            reg = st.ty; st.currentRegion = reg;
+        };
+        tyc = codecTypeAt(nodes, h.selfTy);
+        st = fromCodec(st, &tyc);
+        if st.status != 0 { return st; };
+        spec = nameText(nodes, h.traitSpec);
+        if !validImplReceiver(&st, &owner, &spec, st.ty) { return notModelled(st, catStrS("impl header has the wrong receiver: ", owner)); };
+        st = selfOf(st, &owner, st.ty);
+        selfTy = st.ty;
+        st = argListOf(st, base + h.traitArgs);
+        st.currentRegion = outer;
+        if st.status != 0 { return st; };
+        for ta in &st.te.types {
+            if !validImplReceiverArg(&st, ta) { return notModelled(st, catStrS("impl header has the wrong receiver: ", owner)); };
+        };
+        pattern = ImplArgs { ty: selfTy, args: clone(st.te.types), tyNode: base + h.selfTy, argsNode: base + h.traitArgs };
+        target = nameText(nodes, h.targetSym);
+        header = ImplHeader { pkg: clone(pkg), modu: clone(modu), id: h.originDefId, owner: owner,
+            traitSpec: spec, method: nameText(nodes, h.method), target: target, pattern: pattern };
+        headers.push(header);
+    };
+    witnesses = mem::replace(&mut st.implHeaders.witnesses, []);
+    err = checkHeaderDeclarations(&st, nodes, v, &headers, base, producerArgs, &mut witnesses);
+    st.implHeaders.witnesses = witnesses;
+    if size(err.bytes) > 0 { return notModelled(st, err); };
+    for header in &headers {
+        // Explicit <Owner>::method can look up a symbol without consulting assoc.
+        if !collectBindings && size(header.traitSpec.bytes) = 0 {
+            st.fns.remove(&header.target);
+            st.templates.remove(&header.target);
+        };
+        st = recordImplHeader(st, clone(header));
+        if st.status != 0 { return st; };
+    };
     return st;
 };
 
@@ -747,11 +977,41 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     // (its types are read with its own checked role providers)
     st = wireOwnerBindings(st, iface); if st.status != 0 { return st; };
     st = loadInterface(st, iface, base, false);
+    if st.status != 0 { return st; };
     for i in 0..st.templates.size() { if i < st.templates.size() { e = st.templates.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&templates, &(*e).key) { templates.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.fns.size() { if i < st.fns.size() { e = st.fns.entryRef(i); if canonicalName(&(*e).key) { fns.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
     for i in 0..st.types.size() { if i < st.types.size() { e = st.types.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&types, &(*e).key) { types.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.ctors.size() { if i < st.ctors.size() { e = st.ctors.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&ctors, &(*e).key) { ctors.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.generics.size() { if i < st.generics.size() { e = st.generics.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&generics, &(*e).key) { generics.insert(clone((*e).key), clone((*e).value)); }; }; };
+    for i in 0..st.generics.size() {
+        if i < st.generics.size() {
+            e = st.generics.entryRef(i);
+            if canonicalName(&(*e).key) {
+                idx = generics.lookupIndex(&(*e).key);
+                if idx < 0 { generics.insert(clone((*e).key), clone((*e).value)); } else {
+                    prev = generics.valueRefAt(idx);
+                    incoming = &(*e).value;
+                    fillStruct = size(&(*prev).types) = 0 && size(&(*prev).names) > 0 && size(&(*incoming).types) > 0;
+                    fillEnum = size(&(*prev).variantNames) = 0 && size(&(*incoming).variantNames) > 0;
+                    fillBounds = (*prev).whereNode < 0 && (*incoming).whereNode >= 0;
+                    if fillStruct || fillEnum || fillBounds {
+                        merged = clone(*prev);
+                        if fillStruct { merged.types = clone((*incoming).types); };
+                        if fillEnum {
+                            merged.variantNames = clone((*incoming).variantNames);
+                            merged.variantFieldNames = clone((*incoming).variantFieldNames);
+                            merged.variantFieldTypes = clone((*incoming).variantFieldTypes);
+                        };
+                        if fillBounds {
+                            merged.bounds = clone((*incoming).bounds);
+                            merged.projEqs = clone((*incoming).projEqs);
+                            merged.whereNode = (*incoming).whereNode;
+                        };
+                        generics.insert(clone((*e).key), merged);
+                    };
+                };
+            };
+        };
+    };
     for i in 0..st.linearTypes.size() { if i < st.linearTypes.size() { k = st.linearTypes.elementRef(i); if canonicalName(k) { linearTypes.insert(clone(*k)); }; }; };
     for i in 0..st.ghostTypes.size() { if i < st.ghostTypes.size() { k = st.ghostTypes.elementRef(i); if canonicalName(k) { ghostTypes.insert(clone(*k)); }; }; };
     for i in 0..st.ghostFns.size() { if i < st.ghostFns.size() { k = st.ghostFns.elementRef(i); if canonicalName(k) { ghostFns.insert(clone(*k)); }; }; };
@@ -909,7 +1169,7 @@ fn unresolvedState(st: St, msg: String) -> St ~ {
 
 struct Program { pub nodes: List<AstNode>, pub roots: List<Int> };
 fn preparedProgram(program: Program, raw: List<Int>, pkg: &Pkg, key: &String) -> Prepared ~ {
-    if !pkg.present { return Prepared { nodes: program.nodes, stmts: raw, ok: true, msg: String::new() }; };
+    if !pkg.present { return Prepared { nodes: program.nodes, stmts: raw, headerReceivers: HashMap::new(), ok: true, msg: String::new() }; };
     return prepareModule(program.nodes, pkg, key, &program.roots);
 };
 fn joinBlock(p: Program, block: &AstProgram) -> Program ~ {
@@ -1192,6 +1452,9 @@ fn noProgram(stage: String) -> AstProgram ~ { return AstProgram { stage: stage, 
 fn malformedAnswer() -> Answer ~ {
     return Answer { status: 0 - 1, msg: String::new(), out: noProgram(String::fromStr("elaborated")), iface: noProgram(String::fromStr("interface")), facts: noProgram(String::fromStr("ownership")), extracting: false, providers: emptyLangProviders(), templateFacts: [], ordinaryFrames: [], unitKey: String::new(), unitMeta: emptyUnitMeta(), lowered: 0, mir: noMir(String::new()) };
 };
+fn failedUnit(st: &St, extracting: Bool) -> Answer ~ {
+    return unitAnswer(st, noProgram(String::fromStr("elaborated")), noProgram(String::fromStr("interface")), noProgram(String::fromStr("ownership")), extracting);
+};
 fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
     st = newState();
     modKey = moduleKey(&unit.pkgName, &unit.modu, unit.hasModule);
@@ -1208,18 +1471,30 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
     for n in declaredTypeNames(&prepared.nodes, &stmts) { own.insert(clone(n)); };
     unitModuStr = if unit.hasModule { clone(unit.modu) } else { String::new() };
     ds0 = DefState { unitPkg: clone(unit.pkgName), unitModu: unitModuStr, ..st.defState };
+    headerReceivers = prepared.headerReceivers;
     st = St { ownTypes: own, nodes: prepared.nodes, unitKey: hexText(&modKey), defState: ds0, wireProtocols: clone(unit.wireProtocols), ..st };
+    st.implHeaders.packageOrder = pkg.present && !unit.keepOrder;
+    st.implHeaders.receivers = headerReceivers;
     if !prepared.ok { st = unresolvedState(st, prepared.msg); };
     st = localScopes(st, &stmts);
     scopedStmts = listItems(&st.nodes, st.nid);
     st = St { localNames: HashMap::new(), ..st };
     st = loadBuiltins(st, table);
+    if st.status != 0 { return failedUnit(&st, unit.extracting); };
     bases = noBases();
+    // A dependent's impl can precede its receiver's defining interface.
+    for context in &givenDefinitions {
+        for iface in context {
+            st = seedInterfaceGenerics(st, iface, false, true);
+            if st.status != 0 { return failedUnit(&st, unit.extracting); };
+        };
+    };
     nIfaces = size(&ifaces);
     nIfaceKeys = size(&ifaceKeys);
     k = 0;
     while k < nIfaces && k < nIfaceKeys [{ affirm k >= 0; affirm nIfaces = size(ifaces); affirm nIfaceKeys = size(ifaceKeys); }] shrinks nIfaces - k {
-        st = seedInterfaceGenerics(st, get(&ifaces, k));
+        st = seedInterfaceGenerics(st, get(&ifaces, k), true, false);
+        if st.status != 0 { return failedUnit(&st, unit.extracting); };
         k = k + 1;
     };
     k = 0;
@@ -1227,6 +1502,7 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
         st = appendInterface(st, get(&ifaces, k));
         bases.insert(clone(get(&ifaceKeys, k)), st.n);
         st = loadInterface(st, get(&ifaces, k), st.n, true);
+        if st.status != 0 { return failedUnit(&st, unit.extracting); };
         k = k + 1;
     };
     // (the interfaces of the modules that define the functions with bounds the module calls: a call is checked against a
@@ -1246,11 +1522,14 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
                 st = appendInterface(st, get(context, j));
                 bases.insert(clone(key), st.n);
                 st = contextFacts(st, get(context, j), st.n);
+                if st.status != 0 { return failedUnit(&st, unit.extracting); };
             };
             j = j + 1;
         };
         k = k + 1;
     };
+    st = verifyImplWitnesses(st);
+    if st.status != 0 { return failedUnit(&st, unit.extracting); };
     if unit.viewing {
         for oi in 0..size(&st.ownerViews) {
             if oi < size(&st.ownerViews) {
@@ -1273,6 +1552,7 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
         if st.status = 0 { st = gatherSignatures(st, &stmts); };
         if st.status = 0 { st = collectExplicitExactEq(st, &scopedStmts); };
         if st.status = 0 { st = checkStatements(st, true, &scopedStmts); };
+        if st.status = 0 { st = finishImplHeaders(st); };
         if st.status = 0 { st = drainPendingOutlives(st); };
     };
     out = noProgram(String::fromStr("elaborated"));

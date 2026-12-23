@@ -127,6 +127,8 @@ fn allTrueFlags(n: Int) -> List<Bool> ~ {
 // An active `where T::Assoc = Ty` or inline `Trait<Assoc = Ty>` equality assumption
 struct ProjEq { pub lhs: Int, pub rhs: Int };
 impl Clone for ProjEq { };
+struct ConstEq { pub lhs: Int, pub rhs: Int };
+impl Clone for ConstEq { };
 
 // A bound on a type parameter (or rigid projection): p is param name or "$proj ..." owner key
 struct BoundInfo { pub p: String, pub n: String, pub ts: List<Int>, pub fnKind: Option<FnTraitKind> };
@@ -187,10 +189,41 @@ impl Clone for ImplAssocType { };
 struct ImplArgs { pub ty: Int, pub args: List<Int>, pub tyNode: Int, pub argsNode: Int };
 impl Clone for ImplArgs { };
 
+struct ImplHeader {
+    pub pkg: String, pub modu: String, pub id: Int,
+    pub traitSpec: String, pub owner: String, pub method: String, pub target: String,
+    pub pattern: ImplArgs,
+};
+impl Clone for ImplHeader { };
+struct HeaderScope {
+    pub sizes: List<String>, pub bounds: List<BoundInfo>, pub projections: List<ProjEq>, pub constants: List<ConstEq>,
+};
+impl Clone for HeaderScope { };
+fn emptyHeaderScope() -> HeaderScope ~ {
+    return HeaderScope { sizes: [], bounds: [], projections: [], constants: [] };
+};
+struct ImplWitness { pub pattern: ImplArgs, pub scope: HeaderScope };
+impl Clone for ImplWitness { };
+struct ImplHeaders {
+    pub packageOrder: Bool,
+    pub receivers: HashMap<Int, Int>,
+    pub pending: List<(ImplHeader, HeaderScope)>,
+    pub witnesses: List<(ImplHeader, ImplWitness)>,
+    pub pendingTargets: HashSet<String>,
+    pub records: List<ImplHeader>,
+    pub origins: HashMap<(String, String, Int), Int>,
+    pub inherent: HashMap<(String, String), Int>,
+    pub nominal: HashSet<String>,
+};
+impl Clone for ImplHeaders { };
+fn emptyImplHeaders() -> ImplHeaders ~ {
+    return ImplHeaders { packageOrder: false, receivers: HashMap::new(), pending: [], witnesses: [], pendingTargets: HashSet::new(), records: [], origins: HashMap::new(), inherent: HashMap::new(), nominal: HashSet::new() };
+};
+
 // A function with bounds on its types (Template): its bounds, its parameters, its signature as types, and the records of
 // its contracts, termination and body (an imported one has only its signature and bounds)
 struct Template {
-    pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
+    pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub constEqs: List<ConstEq>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
     pub sizes: List<String>, pub types: List<String>, pub from: List<String>, pub ins: Int, pub outs: Int, pub term: Int, pub body: Int,
     pub boundsNode: Int, pub whereNode: Int, pub paramsNode: Int, pub sigNode: Int, pub retNode: Int
 };
@@ -269,9 +302,6 @@ impl Clone for TraitAssocConst { };
 
 struct ImplAssocConst { pub name: String, pub selfPatTy: Int, pub ty: Int, pub valNode: Int, pub hasInt: Bool, pub intVal: Int, pub symSize: Int };
 impl Clone for ImplAssocConst { };
-
-struct ConstEq { pub lhs: Int, pub rhs: Int };
-impl Clone for ConstEq { };
 
 struct EqImplBody {
     pub fnNode: Int,
@@ -367,6 +397,8 @@ struct St {
     pub curCol: Int,
     pub derivedFns: List<String>,
     pub assoc: HashMap<String, List<String>>,
+    pub implHeaders: ImplHeaders,
+    pub nextImplOriginId: Int,
     pub implArgs: HashMap<(String, String), ImplArgs>,
     pub implBounds: HashMap<(String, String), List<BoundInfo>>,
     pub implBoundsNodes: HashMap<(String, String), Int>,
@@ -452,6 +484,7 @@ struct St {
     pub fnSig: FnSig,
     pub boundsOut: List<BoundInfo>,
     pub projEqsOut: List<ProjEq>,
+    pub constEqsOut: List<ConstEq>,
     pub sigNode: Int,
     pub seen: List<String>,
     pub defQueue: List<String>,
@@ -549,6 +582,7 @@ fn copyState(st: &St) -> St ~ {
         derivedFns: clone(st.derivedFns),
         inTrait: clone(st.inTrait),
         assoc: clone(st.assoc),
+        implHeaders: clone(st.implHeaders), nextImplOriginId: st.nextImplOriginId,
         implArgs: clone(st.implArgs),
         implBounds: clone(st.implBounds),
         implBoundsNodes: clone(st.implBoundsNodes),
@@ -635,6 +669,7 @@ fn copyState(st: &St) -> St ~ {
         fnSig: clone(st.fnSig),
         boundsOut: clone(st.boundsOut),
         projEqsOut: clone(st.projEqsOut),
+        constEqsOut: clone(st.constEqsOut),
         sigNode: clone(st.sigNode),
         seen: clone(st.seen),
         defQueue: clone(st.defQueue),
@@ -1054,6 +1089,9 @@ fn freshSize(st: St) -> St ~ {
 };
 fn isSize(st: &St, t: Int) -> Bool ~ {
     return isSizeKind(kindOf(st, t));
+};
+fn isSizeArgument(st: &St, t: Int) -> Bool ~ {
+    return isSize(st, t) || kindOf(st, t) = TyKind::SizeAssoc;
 };
 fn isRegion(st: &St, t: Int) -> Bool ~ {
     return isRegionKind(kindOf(st, t));
@@ -1928,6 +1966,12 @@ fn traitDeclaresConst(st: &St, trName: &String, cname: &String, depth: Int) -> B
         tsRef = st.traitSupers.valueRefAt(tsIdx);
         for si in 0..size(tsRef) { if si < size(tsRef) && traitDeclaresConst(st, &get(*tsRef, si).name, cname, depth - 1) { return true; }; };
     };
+    wh = HashMap::lookup(&st.traitWhere, trName, 0 - 1);
+    if wh >= 0 {
+        for wsup in stateWhereSelfSupers(&st.nodes, wh) {
+            if traitDeclaresConst(st, &wsup, cname, depth - 1) { return true; };
+        };
+    };
     return false;
 };
 fn findConstTraitInSuper(st: &St, trName: &String, cname: &String, depth: Int) -> String ~ {
@@ -1948,6 +1992,16 @@ fn findConstTraitInSuper(st: &St, trName: &String, cname: &String, depth: Int) -
                     if size(found.bytes) = 0 { found = sub; }
                     else if found != sub { return String::fromStr("$ambig"); };
                 };
+            };
+        };
+    };
+    wh = HashMap::lookup(&st.traitWhere, trName, 0 - 1);
+    if wh >= 0 {
+        for wsup in stateWhereSelfSupers(&st.nodes, wh) {
+            sub = findConstTraitInSuper(st, &wsup, cname, depth - 1);
+            if size(sub.bytes) > 0 {
+                if size(found.bytes) = 0 { found = sub; }
+                else if found != sub { return String::fromStr("$ambig"); };
             };
         };
     };
@@ -1979,8 +2033,8 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> String ~ 
             if size(found.bytes) > 0 { return found; };
         };
     };
-    if sx.kind = TyKind::Param || sx.kind = TyKind::Proj {
-        okKey = projOwnerKey(st, sr);
+    if sx.kind = TyKind::Param || sx.kind = TyKind::Proj || (sx.kind = TyKind::Named && sx.name.eqStr("Self")) {
+        okKey = if sx.kind = TyKind::Named { String::fromStr("Self") } else { projOwnerKey(st, sr) };
         found = String::new();
         for b in &st.activeBounds {
             if b.p = okKey {
@@ -2347,18 +2401,20 @@ fn lookupImplAssocConst(st: St, trName: &String, curOwnerC: &String, cname: &Str
     };
     return (st, false, 0, 0);
 };
+fn namedSizeValue(st: &St, name: &String) -> Int ~ {
+    if indexIn(&st.sizeScope, name) >= 0 { return 0 - 1; };
+    i = st.consts.lookupIndex(name);
+    if i < 0 { return 0 - 1; };
+    ci = st.consts.valueRefAt(i);
+    if (*ci).hasInt { return (*ci).intVal; };
+    return 0 - 1;
+};
 fn normalizeSize(st: St, s: Int) -> St ~ {
     r = resolve(&st, s);
     x = tyAt(&st, r);
     if x.kind = TyKind::SizeParam {
-        cIdx = st.consts.lookupIndex(&x.name);
-        if cIdx >= 0 {
-            ci = st.consts.valueRefAt(cIdx);
-            if (*ci).hasInt && (*ci).intVal >= 0 {
-                iv = (*ci).intVal;
-                return sizeConst(st, iv);
-            };
-        };
+        n = namedSizeValue(&st, &x.name);
+        if n >= 0 { return sizeConst(st, n); };
         st.ty = r; return st;
     };
     if x.kind != TyKind::SizeAssoc { return withTy(st, r); };
@@ -2366,6 +2422,18 @@ fn normalizeSize(st: St, s: Int) -> St ~ {
     st = normalizeTy(st, get(&x.args, 0));
     if st.status != 0 { return st; };
     selfN = st.ty;
+    normArgs = [selfN];
+    argsChanged = selfN != get(&x.args, 0);
+    for ai in 1..size(&x.args) {
+        if ai < size(&x.args) {
+            aOrig = get(&x.args, ai);
+            if isSizeArgument(&st, aOrig) { st = normalizeSize(st, aOrig); }
+            else { st = normalizeTy(st, aOrig); };
+            if st.status != 0 { return st; };
+            if st.ty != aOrig { argsChanged = true; };
+            normArgs.push(st.ty);
+        };
+    };
     trName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
     cname = clone(x.name);
     if size(trName.bytes) = 0 {
@@ -2375,16 +2443,60 @@ fn normalizeSize(st: St, s: Int) -> St ~ {
         };
         if size(resTr.bytes) > 0 { trName = resTr; };
     };
-    for cei in 0..size(&st.constEqs) {
-        if cei < size(&st.constEqs) {
-            ceLhs = get(&st.constEqs, cei).lhs;
-            ceRhs = get(&st.constEqs, cei).rhs;
-            cl = resolve(&st, ceLhs);
-            cx = tyAt(&st, cl);
-            if cx.kind = TyKind::SizeAssoc && cx.name = cname && size(&cx.args) > 0 && sameTy(&st, get(&cx.args, 0), selfN) {
-                ctr = if size(&cx.types) > 0 { clone(get(&cx.types, 0)) } else { String::new() };
-                if size(ctr.bytes) = 0 || size(trName.bytes) = 0 || ctr = trName {
-                    return normalizeSize(st, ceRhs);
+    if size(&normArgs) = 1 && size(trName.bytes) > 0 {
+        foundShorthand = false;
+        shorthandVal = 0 - 1;
+        ambigShorthand = false;
+        for cei in 0..size(&st.constEqs) {
+            if cei < size(&st.constEqs) {
+                ceLhs = get(&st.constEqs, cei).lhs;
+                ceRhs = get(&st.constEqs, cei).rhs;
+                cl = resolve(&st, ceLhs);
+                cx = tyAt(&st, cl);
+                if cx.kind = TyKind::SizeAssoc && cx.name = cname && size(&cx.args) >= 1 {
+                    ctr = if size(&cx.types) > 0 { clone(get(&cx.types, 0)) } else { String::new() };
+                    if size(ctr.bytes) > 0 && ctr = trName {
+                        st = normalizeTy(st, get(&cx.args, 0));
+                        if st.status != 0 { return st; };
+                        if sameTy(&st, st.ty, selfN) {
+                            st = normalizeSize(st, ceRhs);
+                            if st.status != 0 { return st; };
+                            rhsN = st.ty;
+                            if !foundShorthand { foundShorthand = true; shorthandVal = rhsN; }
+                            else if !sameTy(&st, shorthandVal, rhsN) { ambigShorthand = true; };
+                        };
+                    };
+                };
+            };
+        };
+        if ambigShorthand {
+            return typeError(st, catStrings(catStrS("ambiguous associated constant ", render(&st, selfN)), catStrS("::", clone(cname))));
+        };
+        if foundShorthand { return withTy(st, shorthandVal); };
+    } else {
+        for cei in 0..size(&st.constEqs) {
+            if cei < size(&st.constEqs) {
+                ceLhs = get(&st.constEqs, cei).lhs;
+                ceRhs = get(&st.constEqs, cei).rhs;
+                cl = resolve(&st, ceLhs);
+                cx = tyAt(&st, cl);
+                if cx.kind = TyKind::SizeAssoc && cx.name = cname && size(&cx.args) = size(&normArgs) {
+                    ctr = if size(&cx.types) > 0 { clone(get(&cx.types, 0)) } else { String::new() };
+                    if size(ctr.bytes) > 0 && size(trName.bytes) > 0 && ctr = trName {
+                        allMatch = true;
+                        for aj in 0..size(&normArgs) {
+                            if allMatch && aj < size(&cx.args) && aj < size(&normArgs) {
+                                ca = get(&cx.args, aj);
+                                if isSizeArgument(&st, ca) { st = normalizeSize(st, ca); }
+                                else { st = normalizeTy(st, ca); };
+                                if st.status != 0 { return st; };
+                                if !sameTy(&st, st.ty, get(&normArgs, aj)) { allMatch = false; };
+                            };
+                        };
+                        if allMatch {
+                            return normalizeSize(st, ceRhs);
+                        };
+                    };
                 };
             };
         };
@@ -2404,20 +2516,18 @@ fn normalizeSize(st: St, s: Int) -> St ~ {
             sysReg = st.ty;
             st = lScoped(st);
             scopedLt = st.ty;
-            nSTrait = if size(&x.args) > 1 { size(&x.args) - 1 } else { 0 };
-            (st, hitC, kindC, valC) = lookupImplAssocConst(st, &trName, &ownerHead, &cname, selfN, &x.args, nSTrait, sysReg, scopedLt, true);
+            nSTrait = if size(&normArgs) > 1 { size(&normArgs) - 1 } else { 0 };
+            (st, hitC, kindC, valC) = lookupImplAssocConst(st, &trName, &ownerHead, &cname, selfN, &normArgs, nSTrait, sysReg, scopedLt, true);
             if !hitC && !ownerHead.eqStr("$blanket") {
                 bOwnerC = String::fromStr("$blanket");
-                (st, hitC, kindC, valC) = lookupImplAssocConst(st, &trName, &bOwnerC, &cname, selfN, &x.args, nSTrait, sysReg, scopedLt, false);
+                (st, hitC, kindC, valC) = lookupImplAssocConst(st, &trName, &bOwnerC, &cname, selfN, &normArgs, nSTrait, sysReg, scopedLt, false);
             };
             if hitC && kindC = 1 { return sizeConst(st, valC); };
             if hitC && kindC = 2 { return normalizeSize(st, valC); };
         };
     };
-    if selfN != get(&x.args, 0) || (size(&x.types) > 0 && trName != get(&x.types, 0)) {
-        newArgs = clone(x.args);
-        newArgs.set(0, selfN);
-        dAt9 = addTyIn(&mut st, Ty { args: newArgs, types: [trName], ..x }); return st;
+    if argsChanged || (size(&x.types) > 0 && trName != get(&x.types, 0)) {
+        dAt9 = addTyIn(&mut st, Ty { args: normArgs, types: [trName], ..x }); return st;
     };
     st.ty = r; return st;
 };

@@ -16,12 +16,12 @@ seeds (`bootstrap/tersus.sha256` for `tersus.ll`, `bootstrap/runtime.sha256` for
 sh bootstrap/build.sh ./tersus
 ```
 
-Run the native test suite (4,090 corpus cases in `tests/corpus/*.tests` plus
-5 native integration suites in `tests/integration/*.tersus`):
+Run the corpus and native integration tests:
 
 ```sh
 ./tersus validate-self
 ./tersus test tests/corpus
+bash scripts/check-impl-header-integration.sh ./tersus
 ./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
 ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/elf_audit_test.tersus
 ./tersus --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" --freestanding-checked run tests/integration/parser_unicode.tersus
