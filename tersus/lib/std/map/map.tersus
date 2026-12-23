@@ -1,18 +1,26 @@
-import std::string { String, Str };
+// Compact open-addressed HashMap<K, V> with dense contiguous entries and proved lookup-completeness.
 import std::core::types { List, Option };
 import std::core::ownership { Clone };
 import std::core::convert { ToOwned };
+import std::core::storage { listReplace };
 import std::eq { Eq, Equivalent };
 import std::ops { Hash };
-
-// Compact open-addressed HashMap<K, V> with dense contiguous entries (IndexMap layout):
-// - `entries` stores live Entry<K, V> values densely at indices 0..size(entries)-1 so iteration,
-//   entries(), entryRef(n), and rehashing are contiguous and cache-local.
-// - `index` holds slot -> dense entry index + 1 (0 = empty, > 0 = entryIdx + 1); empty maps have size(index) = 0 (zero allocations).
-// - `hashes` holds the cached hash at each occupied slot so linear probing skips key equality on
-//   hash mismatches and rehashing avoids both recomputing hashes and cloning keys/values.
-// - Deletion uses backward-shift on `index`/`hashes` (zero tombstones).
-// - Keys satisfy `Hash: Eq` with the validator-checked `Hash::hashEq` law (`a = b => Hash::hash(a) = Hash::hash(b)`).
+import std::string { String, Str };
+import std::table {
+    SlotMap, TableCore, TableSnap,
+    nextPow2Table, slotStart, nextSlot, probeDist,
+    countOcc, lemmaCountOccSet,
+    isGoodSlotEntry, firstBadSlotEntry, slotEntryOk,
+    isGoodIndexSlot, firstBadIndexSlot, indexSlotOk,
+    firstBadRunSlot, runSlotOk,
+    firstBadReachSlot, reachSlotOk,
+    isGoodRehashEntry, firstBadRehashEntry,
+    isGoodPresHash, firstBadPresHash,
+    lemmaRunNonEmpty, lemmaNextDist,
+    mkSlotMap, mkTableSnap, ghostCloneSlotMap, ghostCloneInts, ghostZeroInts, ghostSetInt, ghostPushInt, ghostPopInt,
+    tableEmpty, tableZero, findIndexPos, tableInsertStep, rehashTable,
+    patchTableSlot, backwardShiftTable
+};
 
 struct Entry<K, V> {
     pub key: K,
@@ -21,230 +29,1765 @@ struct Entry<K, V> {
 
 impl<K: Clone, V: Clone> Clone for Entry<K, V> { };
 
-struct HashMap<K, V> {
-    index: List<Int>,
-    hashes: List<Int>,
-    entries: List<Entry<K, V>>,
-};
-
-impl<K: Clone, V: Clone> Clone for HashMap<K, V> { };
-
-fn nextPow2Map(minCap: Int) -> Int [{ affirm minCap >= 1; }] [{ affirm return >= 8; affirm return >= minCap; }] {
-    cap = 8;
-    while cap < minCap && cap <= 2305843009213693952 [{
-        affirm cap >= 8;
-    }] shrinks minCap - cap {
-        cap = cap + cap;
-    };
-    if cap < minCap { return minCap; };
-    return cap;
-};
-
-fn zeroInts(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
-    out = List::withCapacity(n);
+// Smallest index in `entries` whose key equals `k`, or `size(entries)` when absent.
+ghost fn firstKeyMatch<K: Eq, V>(entries: &List<Entry<K, V>>, k: &K) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(entries);
+    affirm return < size(entries) => get(entries, return).key = k;
+    affirm forall j in 0..return: get(entries, j).key != k;
+}] {
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
-        push(&mut out, 0);
+    while i < size(entries) [{
+        affirm i >= 0; affirm i <= size(entries);
+        affirm forall j in 0..i: get(entries, j).key != k;
+    }] shrinks size(entries) - i {
+        if get(entries, i).key = k { return i; };
         i = i + 1;
     };
-    return out;
+    return size(entries);
 };
 
-// The slot index in `index` holding a key equivalent to `k` with hash `h`, or -1 when absent.
-fn findSlot<K, V, Q: Equivalent<K>>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &Q, h: Int) -> Int [{
-    affirm h >= 0;
+ghost fn lemmaFirstKeyMatchCong<K: Eq, V>(entries: &List<Entry<K, V>>, k1: &K, k2: &K) -> Int [{
+    affirm k1 = k2;
 }] [{
-    affirm return >= 0 - 1;
-    affirm return < size(index);
-    affirm return >= 0 => get(index, return) - 1 >= 0;
-    affirm return >= 0 => get(index, return) - 1 < size(entries);
+    affirm firstKeyMatch(entries, k1) = firstKeyMatch(entries, k2);
 }] {
-    cap = size(index);
-    if cap < 1 || size(hashes) != cap { return 0 - 1; };
-    idx = intrinsic::bitAnd(h, cap - 1);
-    if idx < 0 || idx >= cap { idx = 0; };
-    step = 0;
-    while step < cap [{
-        affirm step >= 0; affirm step <= cap;
-        affirm idx >= 0; affirm idx < cap;
-        affirm cap = size(index);
-        affirm size(hashes) = cap;
-    }] shrinks cap - step {
-        raw = get(index, idx);
-        if raw = 0 { return 0 - 1; };
-        ei = raw - 1;
-        if ei >= 0 && ei < size(entries) && get(hashes, idx) = h {
-            if k.equivalent(&get(entries, ei).key) { return idx; };
-        };
-        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
-        step = step + 1;
+    i1 = firstKeyMatch(entries, k1);
+    i2 = firstKeyMatch(entries, k2);
+    if i1 < i2 {
+        d1 = Eq::eqTrans(get(entries, i1).key, k1, k2);
+        affirm get(entries, i1).key = k2;
+        affirm get(entries, i1).key != k2;
+        return 0;
     };
-    return 0 - 1;
-};
-
-// The dense index in `entries` holding a key equivalent to `k` with hash `h`, or -1 when absent.
-fn findEntry<K, V, Q: Equivalent<K>>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, k: &Q, h: Int) -> Int [{
-    affirm h >= 0;
-}] [{
-    affirm return >= 0 - 1;
-    affirm return < size(entries);
-}] {
-    s = findSlot(index, hashes, entries, k, h);
-    if s < 0 { return 0 - 1; };
-    ei = get(index, s) - 1;
-    if ei >= 0 && ei < size(entries) { return ei; };
-    return 0 - 1;
-};
-
-// First empty (0) slot from `bitAnd(h, cap - 1)` for inserting a key known to be absent.
-fn findInsertSlot(index: &List<Int>, h: Int) -> Int [{
-    affirm size(index) >= 1;
-    affirm h >= 0;
-}] [{
-    affirm return >= 0;
-    affirm return < size(index);
-}] {
-    cap = size(index);
-    idx = intrinsic::bitAnd(h, cap - 1);
-    if idx < 0 || idx >= cap { idx = 0; };
-    step = 0;
-    while step < cap [{
-        affirm step >= 0; affirm step <= cap;
-        affirm idx >= 0; affirm idx < cap;
-        affirm cap = size(index);
-    }] shrinks cap - step {
-        if get(index, idx) = 0 { return idx; };
-        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
-        step = step + 1;
+    if i2 < i1 {
+        ds = Eq::eqSym(k1, k2);
+        d2 = Eq::eqTrans(get(entries, i2).key, k2, k1);
+        affirm get(entries, i2).key = k1;
+        affirm get(entries, i2).key != k1;
+        return 0;
     };
     return 0;
 };
 
-// Locate the slot storing raw value `target + 1` (for O(1) swap-remove index fixup).
-fn findIndexPos(index: &List<Int>, h: Int, target: Int) -> Int [{
-    affirm size(index) >= 1;
-    affirm h >= 0;
+ghost fn firstEquivMatch<K: Hash, V, Q: Hash + Equivalent<K>>(entries: &List<Entry<K, V>>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(entries);
+    affirm return < size(entries) => Hash::hash(get(entries, return).key) = Hash::hash(q);
+    affirm return < size(entries) => Equivalent::equivalent(q, get(entries, return).key) === true;
+    affirm forall j where j >= 0, j < return, Hash::hash(get(entries, j).key) = Hash::hash(q): Equivalent::equivalent(q, get(entries, j).key) === false;
+}] {
+    i = 0;
+    while i < size(entries) [{
+        affirm i >= 0; affirm i <= size(entries);
+        affirm forall j where j >= 0, j < i, Hash::hash(get(entries, j).key) = Hash::hash(q): Equivalent::equivalent(q, get(entries, j).key) === false;
+    }] shrinks size(entries) - i {
+        hk = Hash::hash(get(entries, i).key);
+        hq = Hash::hash(*q);
+        if hk = hq {
+            eq = q.equivalent(&get(entries, i).key);
+            if eq { return i; };
+            affirm eq === false;
+        };
+        i = i + 1;
+    };
+    return size(entries);
+};
+
+ghost fn isGoodMapEntry<K: Hash, V>(hashes: &List<Int>, entries: &List<Entry<K, V>>, slots: &List<Int>, ei: Int, s: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(slots) = size(entries) => ei >= 0 => ei < size(entries) => s = get(slots, ei) => s >= 0 => s < size(hashes) => return = 1 => get(hashes, s) = Hash::hash(get(entries, ei).key);
+    affirm size(slots) = size(entries) => ei >= 0 => ei < size(entries) => s = get(slots, ei) => s >= 0 => s < size(hashes) => return = 1 => firstKeyMatch(entries, get(entries, ei).key) = ei;
+    affirm size(slots) = size(entries) => ei >= 0 => ei < size(entries) => s = get(slots, ei) => s >= 0 => s < size(hashes) => get(hashes, s) = Hash::hash(get(entries, ei).key) => firstKeyMatch(entries, get(entries, ei).key) = ei => return = 1;
+}] {
+    if size(slots) != size(entries) || ei < 0 || ei >= size(entries) { return 0; };
+    if s < 0 || s >= size(hashes) { return 0; };
+    if get(hashes, s) = Hash::hash(get(entries, ei).key) && firstKeyMatch(entries, &get(entries, ei).key) = ei { return 1; };
+    return 0;
+};
+
+ghost fn firstBadMapEntry<K: Hash, V>(hashes: &List<Int>, entries: &List<Entry<K, V>>, slots: &List<Int>) -> Int [{
+    affirm size(slots) = size(entries);
+}] [{
+    affirm return >= 0;
+    affirm return <= size(entries);
+    affirm return < size(entries) => isGoodMapEntry(hashes, entries, slots, return, get(slots, return)) = 0;
+    affirm forall j in 0..return: isGoodMapEntry(hashes, entries, slots, j, get(slots, j)) = 1;
+}] {
+    i = 0;
+    while i < size(entries) [{
+        affirm i >= 0; affirm i <= size(entries);
+        affirm forall j in 0..i: isGoodMapEntry(hashes, entries, slots, j, get(slots, j)) = 1;
+    }] shrinks size(entries) - i {
+        if isGoodMapEntry(hashes, entries, slots, i, get(slots, i)) = 0 { return i; };
+        affirm isGoodMapEntry(hashes, entries, slots, i, get(slots, i)) = 1;
+        i = i + 1;
+    };
+    return size(entries);
+};
+
+ghost fn mapEntryOk<K: Hash, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, slots: &List<Int>, ei: Int) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(entries);
+    affirm ei >= 0; affirm ei < size(entries);
+    affirm firstBadSlotEntry(index, slots) = size(entries);
+    affirm firstBadMapEntry(hashes, entries, slots) = size(entries);
+}] [{
+    affirm get(slots, ei) >= 0;
+    affirm get(slots, ei) < size(index);
+    affirm get(index, get(slots, ei)) = ei + 1;
+    affirm get(hashes, get(slots, ei)) = Hash::hash(get(entries, ei).key);
+    affirm firstKeyMatch(entries, get(entries, ei).key) = ei;
+}] {
+    okS = slotEntryOk(index, slots, ei);
+    d = firstBadMapEntry(hashes, entries, slots);
+    g = isGoodMapEntry(hashes, entries, slots, ei, get(slots, ei));
+    affirm g = 1;
+    return 0;
+};
+
+ghost fn lemmaMapEntryScalar<K: Hash, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, slots: &List<Int>, ei: Int) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(entries);
+    affirm ei >= 0; affirm ei < size(entries);
+    affirm firstBadSlotEntry(index, slots) = size(entries);
+    affirm firstBadMapEntry(hashes, entries, slots) = size(entries);
+}] [{
+    affirm return = 0;
+    affirm get(hashes, get(slots, ei)) = Hash::hash(get(entries, ei).key);
+}] {
+    ok = mapEntryOk(index, hashes, entries, slots, ei);
+    return 0;
+};
+
+ghost fn lemmaMapNoDupPair<K: Hash, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, slots: &List<Int>, r: Int, k: Int) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(entries);
+    affirm r >= 0; affirm r < k; affirm k < size(entries);
+    affirm firstBadSlotEntry(index, slots) = size(entries);
+    affirm firstBadMapEntry(hashes, entries, slots) = size(entries);
+}] [{
+    affirm return = 0;
+    affirm get(entries, r).key != get(entries, k).key;
+}] {
+    ok = mapEntryOk(index, hashes, entries, slots, k);
+    f = firstKeyMatch(entries, &get(entries, k).key);
+    affirm f = k;
+    affirm get(entries, r).key != get(entries, k).key;
+    return 0;
+};
+
+ghost fn lemmaUniqueKeyIndex<K: Hash, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, slots: &List<Int>, ei: Int, k: &K) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(entries);
+    affirm ei >= 0; affirm ei < size(entries);
+    affirm get(entries, ei).key = k;
+    affirm firstBadSlotEntry(index, slots) = size(entries);
+    affirm firstBadMapEntry(hashes, entries, slots) = size(entries);
+}] [{
+    affirm firstKeyMatch(entries, k) = ei;
+}] {
+    ok = mapEntryOk(index, hashes, entries, slots, ei);
+    dc = lemmaFirstKeyMatchCong(entries, &get(entries, ei).key, k);
+    return 0;
+};
+
+ghost fn ghostTargetInfo<K: Hash, V>(t: &TableCore, entries: &List<Entry<K, V>>, k: &K, h: Int, slotOf: &SlotMap) -> (Int, Int) [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(k);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+}] [{
+    affirm return.0 >= 0; affirm return.0 < size(t.index);
+    affirm return.1 >= 0;
+    affirm return.1 != 0 => return.1 = size(t.index);
+    affirm return.1 = 0 => firstKeyMatch(entries, k) < size(entries);
+    affirm return.1 != 0 => firstKeyMatch(entries, k) = size(entries);
+    affirm return.1 = 0 => return.0 = get(slotOf.slots, firstKeyMatch(entries, k));
+    affirm probeDist(size(t.index), slotStart(h, size(t.index)), return.0) < get(t.runLen.lens, slotStart(h, size(t.index))) + return.1;
+}] {
+    ei = firstKeyMatch(entries, k);
+    if ei < size(entries) {
+        okT = mapEntryOk(&t.index, &t.hashes, entries, &slotOf.slots, ei);
+        ts = get(slotOf.slots, ei);
+        dh = Hash::hashEq(get(entries, ei).key, k);
+        okR = reachSlotOk(&t.index, &t.hashes, &t.runLen.lens, ts);
+        return (ts, 0);
+    };
+    ok0 = runSlotOk(&t.index, &t.runLen.lens, slotStart(h, size(t.index)));
+    d0 = probeDist(size(t.index), slotStart(h, size(t.index)), 0);
+    if get(t.index, slotStart(h, size(t.index))) = 0 { affirm get(t.runLen.lens, slotStart(h, size(t.index))) = 0; } else { affirm get(t.runLen.lens, slotStart(h, size(t.index))) >= 1; };
+    return (0, size(t.index));
+};
+
+ghost fn ghostSlotEmpty<K: Hash, V>(t: &TableCore, entries: &List<Entry<K, V>>, k: &K, h: Int, idx: Int, tSlot: Int, pad: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(k);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm tSlot = ghostTargetInfo(t, entries, k, h, slotOf).0;
+    affirm pad = ghostTargetInfo(t, entries, k, h, slotOf).1;
+    affirm get(t.index, idx) = 0;
+    affirm probeDist(size(t.index), idx, tSlot) < get(t.runLen.lens, idx) + pad;
+}] [{
+    affirm firstKeyMatch(entries, k) = size(entries);
+}] {
+    info = ghostTargetInfo(t, entries, k, h, slotOf);
+    if pad = 0 {
+        d = lemmaRunNonEmpty(&t.index, &t.runLen.lens, idx, tSlot);
+        affirm get(t.index, idx) > 0;
+        return 0;
+    };
+    affirm info.1 != 0;
+    return 0;
+};
+
+ghost fn ghostSlotLoopEnd<K: Hash, V>(t: &TableCore, entries: &List<Entry<K, V>>, k: &K, h: Int, start: Int, idx: Int, tSlot: Int, pad: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(k);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm start >= 0; affirm start < size(t.index);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm tSlot = ghostTargetInfo(t, entries, k, h, slotOf).0;
+    affirm pad = ghostTargetInfo(t, entries, k, h, slotOf).1;
+    affirm size(t.index) + probeDist(size(t.index), idx, tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+}] [{
+    affirm firstKeyMatch(entries, k) = size(entries);
+}] {
+    cap = size(t.index);
+    info = ghostTargetInfo(t, entries, k, h, slotOf);
+    if pad = 0 {
+        d1 = probeDist(cap, idx, tSlot);
+        d2 = probeDist(cap, start, tSlot);
+        affirm d1 >= 0; affirm d2 < cap;
+        return 0;
+    };
+    affirm info.1 != 0;
+    return 0;
+};
+
+ghost fn ghostNotAtTarget<K: Hash, V>(t: &TableCore, entries: &List<Entry<K, V>>, k: &K, h: Int, idx: Int, tSlot: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(k);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm tSlot = ghostTargetInfo(t, entries, k, h, slotOf).0;
+    affirm 0 = ghostTargetInfo(t, entries, k, h, slotOf).1;
+    affirm get(t.index, idx) > 0;
+    affirm get(t.index, idx) <= size(entries);
+    affirm get(t.hashes, idx) = h => get(entries, get(t.index, idx) - 1).key != k;
+}] [{
+    affirm idx != tSlot;
+}] {
+    info = ghostTargetInfo(t, entries, k, h, slotOf);
+    affirm info.1 = 0;
+    ei = firstKeyMatch(entries, k);
+    affirm ei < size(entries);
+    if idx = tSlot {
+        affirm info.0 = tSlot;
+        affirm tSlot = get(slotOf.slots, ei);
+        okT = mapEntryOk(&t.index, &t.hashes, entries, &slotOf.slots, ei);
+        dh = Hash::hashEq(get(entries, ei).key, k);
+        affirm get(t.hashes, idx) = h;
+        affirm get(t.index, idx) - 1 = ei;
+        affirm get(entries, ei).key = k;
+        affirm get(entries, get(t.index, idx) - 1).key != k;
+        affirm get(entries, ei).key != k;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn ghostSlotAdvanceHit<K: Hash, V>(t: &TableCore, entries: &List<Entry<K, V>>, k: &K, h: Int, start: Int, idx: Int, step: Int, tSlot: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(k);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm start >= 0; affirm start < size(t.index);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm step >= 0; affirm step < size(t.index);
+    affirm tSlot = ghostTargetInfo(t, entries, k, h, slotOf).0;
+    affirm 0 = ghostTargetInfo(t, entries, k, h, slotOf).1;
+    affirm get(t.index, idx) > 0;
+    affirm get(t.index, idx) <= size(entries);
+    affirm get(t.hashes, idx) = h => get(entries, get(t.index, idx) - 1).key != k;
+    affirm step + probeDist(size(t.index), idx, tSlot) <= probeDist(size(t.index), start, tSlot);
+    affirm probeDist(size(t.index), idx, tSlot) < get(t.runLen.lens, idx);
+}] [{
+    affirm (step + 1) + probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) <= probeDist(size(t.index), start, tSlot);
+    affirm probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) < get(t.runLen.lens, nextSlot(size(t.index), idx));
+}] {
+    cap = size(t.index);
+    nt = ghostNotAtTarget(t, entries, k, h, idx, tSlot, slotOf);
+    d = lemmaRunNonEmpty(&t.index, &t.runLen.lens, idx, tSlot);
+    dn = lemmaNextDist(cap, idx, tSlot);
+    return 0;
+};
+
+ghost fn ghostSlotAdvance<K: Hash, V>(t: &TableCore, entries: &List<Entry<K, V>>, k: &K, h: Int, start: Int, idx: Int, step: Int, tSlot: Int, pad: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(k);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm start >= 0; affirm start < size(t.index);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm step >= 0; affirm step < size(t.index);
+    affirm tSlot = ghostTargetInfo(t, entries, k, h, slotOf).0;
+    affirm pad = ghostTargetInfo(t, entries, k, h, slotOf).1;
+    affirm get(t.index, idx) > 0;
+    affirm get(t.index, idx) <= size(entries);
+    affirm get(t.hashes, idx) = h => get(entries, get(t.index, idx) - 1).key != k;
+    affirm step + probeDist(size(t.index), idx, tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+    affirm probeDist(size(t.index), idx, tSlot) < get(t.runLen.lens, idx) + pad;
+}] [{
+    affirm (step + 1) + probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+    affirm probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) < get(t.runLen.lens, nextSlot(size(t.index), idx)) + pad;
+}] {
+    cap = size(t.index);
+    ns = nextSlot(cap, idx);
+    d1 = probeDist(cap, ns, tSlot);
+    d2 = probeDist(cap, start, tSlot);
+    rlN = get(t.runLen.lens, ns);
+    if pad = 0 {
+        dh = ghostSlotAdvanceHit(t, entries, k, h, start, idx, step, tSlot, slotOf);
+        affirm (step + 1) + d1 <= d2 + pad + pad;
+        affirm d1 < rlN + pad;
+    } else {
+        info2 = ghostTargetInfo(t, entries, k, h, slotOf);
+        affirm info2.1 != 0;
+        affirm pad = cap;
+        okN = runSlotOk(&t.index, &t.runLen.lens, ns);
+        affirm d1 < cap;
+        affirm d2 >= 0;
+        affirm step + 1 <= cap;
+        affirm (step + 1) + d1 <= d2 + pad + pad;
+        if get(t.index, ns) = 0 { affirm rlN = 0; } else { affirm rlN >= 1; };
+        affirm rlN >= 0;
+        affirm d1 < rlN + pad;
+    };
+    affirm (step + 1) + d1 <= d2 + pad + pad;
+    affirm d1 < rlN + pad;
+    return 0;
+};
+
+fn slotMatches<K: Hash, V>(t: &TableCore, entries: &List<Entry<K, V>>, idx: Int, ei: Int, k: &K, h: Int) -> Bool [{
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm ei >= 0; affirm ei < size(entries);
+}] [{
+    affirm return === true => get(entries, ei).key = k;
+    affirm return === false => get(t.hashes, idx) = h => get(entries, ei).key != k;
+}] {
+    if get(t.hashes, idx) != h { return false; };
+    return get(entries, ei).key = k;
+};
+
+fn findSlotMap<K: Hash, V>(t: &TableCore, entries: &List<Entry<K, V>>, k: &K, h: Int, ghost slotOf: &SlotMap) -> Int [{
+    affirm h = Hash::hash(k);
+    affirm size(slotOf.slots) = size(entries);
+    affirm size(entries) > 0 => size(t.index) >= 8;
+    affirm size(entries) > 0 => size(entries) < size(t.index);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadIndexSlot(t.index, slotOf.slots, size(entries)) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
 }] [{
     affirm return >= 0 - 1;
-    affirm return < size(index);
+    affirm return < size(t.index);
+    affirm firstKeyMatch(entries, k) < size(entries) => return = get(slotOf.slots, firstKeyMatch(entries, k));
+    affirm firstKeyMatch(entries, k) < size(entries) => return >= 0;
+    affirm firstKeyMatch(entries, k) = size(entries) => return = 0 - 1;
+    affirm return >= 0 => get(t.index, return) - 1 = firstKeyMatch(entries, k);
+    affirm return >= 0 => get(t.index, return) - 1 >= 0;
+    affirm return >= 0 => get(t.index, return) - 1 < size(entries);
+    affirm return >= 0 => get(entries, get(t.index, return) - 1).key = k;
 }] {
-    cap = size(index);
-    idx = intrinsic::bitAnd(h, cap - 1);
-    if idx < 0 || idx >= cap { idx = 0; };
-    want = target + 1;
+    cap = size(t.index);
+    if cap < 1 {
+        affirm size(entries) = 0;
+        ghost f0 = firstKeyMatch(entries, k);
+        affirm f0 = 0;
+        return 0 - 1;
+    };
+    start = slotStart(h, cap);
+    (ghost tSlot, ghost pad) = ghostTargetInfo(t, entries, k, h, slotOf);
+    idx = start;
     step = 0;
     while step < cap [{
         affirm step >= 0; affirm step <= cap;
         affirm idx >= 0; affirm idx < cap;
-        affirm cap = size(index);
+        affirm step + probeDist(cap, idx, tSlot) <= probeDist(cap, start, tSlot) + pad + pad;
+        affirm probeDist(cap, idx, tSlot) < get(t.runLen.lens, idx) + pad;
     }] shrinks cap - step {
-        raw = get(index, idx);
-        if raw = want { return idx; };
-        if raw = 0 { return 0 - 1; };
-        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
+        raw = get(t.index, idx);
+        if raw = 0 {
+            ghost de = ghostSlotEmpty(t, entries, k, h, idx, tSlot, pad, slotOf);
+            return 0 - 1;
+        };
+        ghost okI = indexSlotOk(&t.index, &slotOf.slots, size(entries), idx);
+        ei = raw - 1;
+        sm = slotMatches(t, entries, idx, ei, k, h);
+        if sm {
+            ghost du = lemmaUniqueKeyIndex(&t.index, &t.hashes, entries, &slotOf.slots, ei, k);
+            return idx;
+        };
+        affirm sm === false;
+        ghost da = ghostSlotAdvance(t, entries, k, h, start, idx, step, tSlot, pad, slotOf);
+        idx = nextSlot(cap, idx);
         step = step + 1;
+    };
+    ghost dend = ghostSlotLoopEnd(t, entries, k, h, start, idx, tSlot, pad, slotOf);
+    return 0 - 1;
+};
+
+ghost fn ghostTargetInfoQ<K: Hash, V, Q: Hash + Equivalent<K>>(t: &TableCore, entries: &List<Entry<K, V>>, q: &Q, h: Int, slotOf: &SlotMap) -> (Int, Int) [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+}] [{
+    affirm return.0 >= 0; affirm return.0 < size(t.index);
+    affirm return.1 >= 0;
+    affirm return.1 != 0 => return.1 = size(t.index);
+    affirm return.1 = 0 => firstEquivMatch(entries, q) < size(entries);
+    affirm return.1 != 0 => firstEquivMatch(entries, q) = size(entries);
+    affirm return.1 = 0 => return.0 = get(slotOf.slots, firstEquivMatch(entries, q));
+    affirm probeDist(size(t.index), slotStart(h, size(t.index)), return.0) < get(t.runLen.lens, slotStart(h, size(t.index))) + return.1;
+}] {
+    ei = firstEquivMatch(entries, q);
+    if ei < size(entries) {
+        okT = mapEntryOk(&t.index, &t.hashes, entries, &slotOf.slots, ei);
+        ts = get(slotOf.slots, ei);
+        okR = reachSlotOk(&t.index, &t.hashes, &t.runLen.lens, ts);
+        return (ts, 0);
+    };
+    ok0 = runSlotOk(&t.index, &t.runLen.lens, slotStart(h, size(t.index)));
+    d0 = probeDist(size(t.index), slotStart(h, size(t.index)), 0);
+    if get(t.index, slotStart(h, size(t.index))) = 0 { affirm get(t.runLen.lens, slotStart(h, size(t.index))) = 0; } else { affirm get(t.runLen.lens, slotStart(h, size(t.index))) >= 1; };
+    return (0, size(t.index));
+};
+
+ghost fn ghostSlotEmptyQ<K: Hash, V, Q: Hash + Equivalent<K>>(t: &TableCore, entries: &List<Entry<K, V>>, q: &Q, h: Int, idx: Int, tSlot: Int, pad: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm tSlot = ghostTargetInfoQ(t, entries, q, h, slotOf).0;
+    affirm pad = ghostTargetInfoQ(t, entries, q, h, slotOf).1;
+    affirm get(t.index, idx) = 0;
+    affirm probeDist(size(t.index), idx, tSlot) < get(t.runLen.lens, idx) + pad;
+}] [{
+    affirm firstEquivMatch(entries, q) = size(entries);
+}] {
+    info = ghostTargetInfoQ(t, entries, q, h, slotOf);
+    if pad = 0 {
+        d = lemmaRunNonEmpty(&t.index, &t.runLen.lens, idx, tSlot);
+        affirm get(t.index, idx) > 0;
+        return 0;
+    };
+    affirm info.1 != 0;
+    return 0;
+};
+
+ghost fn ghostSlotLoopEndQ<K: Hash, V, Q: Hash + Equivalent<K>>(t: &TableCore, entries: &List<Entry<K, V>>, q: &Q, h: Int, start: Int, idx: Int, tSlot: Int, pad: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm start >= 0; affirm start < size(t.index);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm tSlot = ghostTargetInfoQ(t, entries, q, h, slotOf).0;
+    affirm pad = ghostTargetInfoQ(t, entries, q, h, slotOf).1;
+    affirm size(t.index) + probeDist(size(t.index), idx, tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+}] [{
+    affirm firstEquivMatch(entries, q) = size(entries);
+}] {
+    cap = size(t.index);
+    info = ghostTargetInfoQ(t, entries, q, h, slotOf);
+    if pad = 0 {
+        d1 = probeDist(cap, idx, tSlot);
+        d2 = probeDist(cap, start, tSlot);
+        affirm d1 >= 0; affirm d2 < cap;
+        return 0;
+    };
+    affirm info.1 != 0;
+    return 0;
+};
+
+ghost fn ghostNotAtTargetQ<K: Hash, V, Q: Hash + Equivalent<K>>(t: &TableCore, entries: &List<Entry<K, V>>, q: &Q, h: Int, idx: Int, tSlot: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm tSlot = ghostTargetInfoQ(t, entries, q, h, slotOf).0;
+    affirm 0 = ghostTargetInfoQ(t, entries, q, h, slotOf).1;
+    affirm get(t.index, idx) > 0;
+    affirm get(t.index, idx) <= size(entries);
+    affirm get(t.hashes, idx) = h => Equivalent::equivalent(q, get(entries, get(t.index, idx) - 1).key) === false;
+}] [{
+    affirm idx != tSlot;
+}] {
+    info = ghostTargetInfoQ(t, entries, q, h, slotOf);
+    affirm info.1 = 0;
+    ei = firstEquivMatch(entries, q);
+    affirm ei < size(entries);
+    if idx = tSlot {
+        affirm info.0 = tSlot;
+        affirm tSlot = get(slotOf.slots, ei);
+        okT = mapEntryOk(&t.index, &t.hashes, entries, &slotOf.slots, ei);
+        affirm get(t.hashes, idx) = h;
+        affirm get(t.index, idx) - 1 = ei;
+        affirm Equivalent::equivalent(q, get(entries, ei).key) === true;
+        affirm Equivalent::equivalent(q, get(entries, ei).key) === false;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn ghostSlotAdvanceHitQ<K: Hash, V, Q: Hash + Equivalent<K>>(t: &TableCore, entries: &List<Entry<K, V>>, q: &Q, h: Int, start: Int, idx: Int, step: Int, tSlot: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm start >= 0; affirm start < size(t.index);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm step >= 0; affirm step < size(t.index);
+    affirm tSlot = ghostTargetInfoQ(t, entries, q, h, slotOf).0;
+    affirm 0 = ghostTargetInfoQ(t, entries, q, h, slotOf).1;
+    affirm get(t.index, idx) > 0;
+    affirm get(t.index, idx) <= size(entries);
+    affirm get(t.hashes, idx) = h => Equivalent::equivalent(q, get(entries, get(t.index, idx) - 1).key) === false;
+    affirm step + probeDist(size(t.index), idx, tSlot) <= probeDist(size(t.index), start, tSlot);
+    affirm probeDist(size(t.index), idx, tSlot) < get(t.runLen.lens, idx);
+}] [{
+    affirm (step + 1) + probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) <= probeDist(size(t.index), start, tSlot);
+    affirm probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) < get(t.runLen.lens, nextSlot(size(t.index), idx));
+}] {
+    cap = size(t.index);
+    nt = ghostNotAtTargetQ(t, entries, q, h, idx, tSlot, slotOf);
+    d = lemmaRunNonEmpty(&t.index, &t.runLen.lens, idx, tSlot);
+    dn = lemmaNextDist(cap, idx, tSlot);
+    return 0;
+};
+
+ghost fn ghostSlotAdvanceQ<K: Hash, V, Q: Hash + Equivalent<K>>(t: &TableCore, entries: &List<Entry<K, V>>, q: &Q, h: Int, start: Int, idx: Int, step: Int, tSlot: Int, pad: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(entries);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
+    affirm start >= 0; affirm start < size(t.index);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm step >= 0; affirm step < size(t.index);
+    affirm tSlot = ghostTargetInfoQ(t, entries, q, h, slotOf).0;
+    affirm pad = ghostTargetInfoQ(t, entries, q, h, slotOf).1;
+    affirm get(t.index, idx) > 0;
+    affirm get(t.index, idx) <= size(entries);
+    affirm get(t.hashes, idx) = h => Equivalent::equivalent(q, get(entries, get(t.index, idx) - 1).key) === false;
+    affirm step + probeDist(size(t.index), idx, tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+    affirm probeDist(size(t.index), idx, tSlot) < get(t.runLen.lens, idx) + pad;
+}] [{
+    affirm (step + 1) + probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+    affirm probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) < get(t.runLen.lens, nextSlot(size(t.index), idx)) + pad;
+}] {
+    cap = size(t.index);
+    ns = nextSlot(cap, idx);
+    d1 = probeDist(cap, ns, tSlot);
+    d2 = probeDist(cap, start, tSlot);
+    rlN = get(t.runLen.lens, ns);
+    if pad = 0 {
+        dh = ghostSlotAdvanceHitQ(t, entries, q, h, start, idx, step, tSlot, slotOf);
+        affirm (step + 1) + d1 <= d2 + pad + pad;
+        affirm d1 < rlN + pad;
+    } else {
+        info2 = ghostTargetInfoQ(t, entries, q, h, slotOf);
+        affirm info2.1 != 0;
+        affirm pad = cap;
+        okN = runSlotOk(&t.index, &t.runLen.lens, ns);
+        affirm d1 < cap;
+        affirm d2 >= 0;
+        affirm step + 1 <= cap;
+        affirm (step + 1) + d1 <= d2 + pad + pad;
+        if get(t.index, ns) = 0 { affirm rlN = 0; } else { affirm rlN >= 1; };
+        affirm rlN >= 0;
+        affirm d1 < rlN + pad;
+    };
+    affirm (step + 1) + d1 <= d2 + pad + pad;
+    affirm d1 < rlN + pad;
+    return 0;
+};
+
+fn slotMatchesQ<K: Hash, V, Q: Hash + Equivalent<K>>(t: &TableCore, entries: &List<Entry<K, V>>, idx: Int, ei: Int, q: &Q, h: Int) -> Bool [{
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm ei >= 0; affirm ei < size(entries);
+}] [{
+    affirm return === true => get(t.hashes, idx) = h;
+    affirm return === true => Equivalent::equivalent(q, get(entries, ei).key) === true;
+    affirm return === false => get(t.hashes, idx) = h => Equivalent::equivalent(q, get(entries, ei).key) === false;
+}] {
+    if get(t.hashes, idx) != h { return false; };
+    return q.equivalent(&get(entries, ei).key);
+};
+
+ghost fn lastEquivMatch<K: Hash, V, Q: Hash + Equivalent<K>>(entries: &List<Entry<K, V>>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0 - 1;
+    affirm return < size(entries);
+    affirm return >= 0 => Hash::hash(get(entries, return).key) = Hash::hash(q);
+    affirm return >= 0 => Equivalent::equivalent(q, get(entries, return).key) === true;
+    affirm forall j where j > return, j < size(entries), Hash::hash(get(entries, j).key) = Hash::hash(q): Equivalent::equivalent(q, get(entries, j).key) === false;
+}] {
+    hq = Hash::hash(*q);
+    i = size(entries);
+    while i > 0 [{
+        affirm i >= 0;
+        affirm i <= size(entries);
+        affirm forall j where j >= i, j < size(entries), Hash::hash(get(entries, j).key) = hq: Equivalent::equivalent(q, get(entries, j).key) === false;
+    }] shrinks i {
+        i = i - 1;
+        hk = Hash::hash(get(entries, i).key);
+        if hk = hq {
+            eq = q.equivalent(&get(entries, i).key);
+            if eq { return i; };
+            affirm eq === false;
+        };
     };
     return 0 - 1;
 };
 
-fn patchSlotMap(xs: List<Int>, pos: Int, val: Int) -> List<Int> [{ }] [{ affirm size(return) = size(xs); }] {
-    if pos >= 0 && pos < size(xs) { xs.set(pos, val); return xs; };
-    return xs;
-};
-
-fn shouldShiftMap(cap: Int, hole: Int, next: Int, nh: Int) -> Bool [{ affirm cap >= 1; }] [{ }] {
-    ideal = if nh >= 0 { intrinsic::bitAnd(nh, cap - 1) } else { 0 };
-    if ideal < 0 || ideal >= cap { ideal = 0; };
-    if hole < next { return ideal <= hole || ideal > next; };
-    return ideal <= hole && ideal > next;
-};
-
-fn shiftStepMap(outI: List<Int>, outH: List<Int>, cap: Int, hole: Int, next: Int, val: Int, nh: Int) -> (List<Int>, List<Int>, Int) [{
-    affirm cap >= 1;
-    affirm size(outI) = cap;
-    affirm size(outH) = cap;
-    affirm hole >= 0; affirm hole < cap;
-    affirm next >= 0; affirm next < cap;
-}] [{
-    affirm size(return.0) = cap;
-    affirm size(return.1) = cap;
-    affirm return.2 >= 0; affirm return.2 < cap;
+ghost fn mapEntryOfRaw<K: Hash, V, Q: Hash + Equivalent<K>>(entries: &List<Entry<K, V>>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(entries) + 1;
+    affirm return <= size(entries) + size(entries);
+    affirm return = size(entries) => firstEquivMatch(entries, q) = size(entries);
+    affirm firstEquivMatch(entries, q) = size(entries) => return = size(entries);
+    affirm return < size(entries) => return = firstEquivMatch(entries, q);
+    affirm return < size(entries) => firstEquivMatch(entries, q) = lastEquivMatch(entries, q);
+    affirm firstEquivMatch(entries, q) < size(entries) => firstEquivMatch(entries, q) = lastEquivMatch(entries, q) => return = firstEquivMatch(entries, q);
 }] {
-    if shouldShiftMap(cap, hole, next, nh) {
-        i1 = outI; i1.set(hole, val);
-        i2 = i1; i2.set(next, 0);
-        h1 = outH; h1.set(hole, nh);
-        h2 = h1; h2.set(next, 0);
-        return (i2, h2, next);
+    fe = firstEquivMatch(entries, q);
+    if fe = size(entries) { return size(entries); };
+    le = lastEquivMatch(entries, q);
+    if fe = le { return fe; };
+    return size(entries) + 1;
+};
+
+ghost fn mapEntryOf<K: Hash, V, Q: Hash + Equivalent<K>>(entries: &List<Entry<K, V>>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm size(entries) = 0 => return = 0;
+    affirm return = mapEntryOfRaw(entries, q);
+}] {
+    return mapEntryOfRaw(entries, q);
+};
+
+ghost fn lemmaEquivFound<K: Hash, V, Q: Hash + Equivalent<K>>(entries: &List<Entry<K, V>>, q: &Q, ei: Int) -> Int [{
+    affirm ei >= 0; affirm ei < size(entries);
+    affirm Hash::hash(get(entries, ei).key) = Hash::hash(q);
+    affirm Equivalent::equivalent(q, get(entries, ei).key) === true;
+}] [{
+    affirm firstEquivMatch(entries, q) <= ei;
+    affirm firstEquivMatch(entries, q) < size(entries);
+    affirm lastEquivMatch(entries, q) >= ei;
+    affirm lastEquivMatch(entries, q) < size(entries);
+}] {
+    fe = firstEquivMatch(entries, q);
+    if fe > ei {
+        affirm Hash::hash(get(entries, ei).key) = Hash::hash(q);
+        affirm Equivalent::equivalent(q, get(entries, ei).key) === false;
     };
-    return (outI, outH, hole);
+    le = lastEquivMatch(entries, q);
+    if le < ei {
+        affirm Hash::hash(get(entries, ei).key) = Hash::hash(q);
+        affirm Equivalent::equivalent(q, get(entries, ei).key) === false;
+    };
+    return 0;
 };
 
-fn backwardShiftMap(index: List<Int>, hashes: List<Int>, start: Int) -> (List<Int>, List<Int>) [{
-    affirm size(index) >= 1;
-    affirm size(hashes) = size(index);
-    affirm start >= 0;
-    affirm start < size(index);
+fn findSlotMapQ<K: Hash, V, Q: Hash + Equivalent<K>>(t: &TableCore, entries: &List<Entry<K, V>>, q: &Q, h: Int, ghost slotOf: &SlotMap) -> Int [{
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(entries);
+    affirm size(entries) > 0 => size(t.index) >= 8;
+    affirm size(entries) > 0 => size(entries) < size(t.index);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(entries);
+    affirm firstBadIndexSlot(t.index, slotOf.slots, size(entries)) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, entries, slotOf.slots) = size(entries);
 }] [{
-    affirm size(return.0) = size(index);
-    affirm size(return.1) = size(hashes);
+    affirm return >= 0 - 1;
+    affirm return < size(t.index);
+    affirm firstEquivMatch(entries, q) < size(entries) => return >= 0;
+    affirm firstEquivMatch(entries, q) = size(entries) => return = 0 - 1;
+    affirm return >= 0 => firstEquivMatch(entries, q) < size(entries);
+    affirm return < 0 => firstEquivMatch(entries, q) = size(entries);
+    affirm return >= 0 => get(t.index, return) - 1 >= 0;
+    affirm return >= 0 => get(t.index, return) - 1 < size(entries);
+    affirm return >= 0 => Hash::hash(get(entries, get(t.index, return) - 1).key) = Hash::hash(q);
+    affirm return >= 0 => Equivalent::equivalent(q, get(entries, get(t.index, return) - 1).key) === true;
+    affirm return >= 0 => firstKeyMatch(entries, get(entries, get(t.index, return) - 1).key) = get(t.index, return) - 1;
 }] {
-    cap = size(index);
-    hole = start;
-    outI = index; outI.set(hole, 0);
-    outH = hashes; outH.set(hole, 0);
-    next = if hole + 1 < cap { hole + 1 } else { 0 };
+    cap = size(t.index);
+    if cap < 1 {
+        affirm size(entries) = 0;
+        ghost f0 = firstEquivMatch(entries, q);
+        affirm f0 = 0;
+        return 0 - 1;
+    };
+    start = slotStart(h, cap);
+    (ghost tSlot, ghost pad) = ghostTargetInfoQ(t, entries, q, h, slotOf);
+    idx = start;
     step = 0;
     while step < cap [{
         affirm step >= 0; affirm step <= cap;
-        affirm hole >= 0; affirm hole < cap;
-        affirm next >= 0; affirm next < cap;
-        affirm size(outI) = cap;
-        affirm size(outH) = cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm step + probeDist(cap, idx, tSlot) <= probeDist(cap, start, tSlot) + pad + pad;
+        affirm probeDist(cap, idx, tSlot) < get(t.runLen.lens, idx) + pad;
     }] shrinks cap - step {
-        val = get(outI, next);
-        if val = 0 { return (outI, outH); };
-        nh = get(outH, next);
-        (outI, outH, hole) = shiftStepMap(outI, outH, cap, hole, next, val, nh);
-        next = if next + 1 < cap { next + 1 } else { 0 };
+        raw = get(t.index, idx);
+        if raw = 0 {
+            ghost de = ghostSlotEmptyQ(t, entries, q, h, idx, tSlot, pad, slotOf);
+            return 0 - 1;
+        };
+        ghost okI = indexSlotOk(&t.index, &slotOf.slots, size(entries), idx);
+        ei = raw - 1;
+        sm = slotMatchesQ(t, entries, idx, ei, q, h);
+        if sm {
+            ghost okM = mapEntryOk(&t.index, &t.hashes, entries, &slotOf.slots, ei);
+            ghost df = lemmaEquivFound(entries, q, ei);
+            return idx;
+        };
+        affirm sm === false;
+        ghost da = ghostSlotAdvanceQ(t, entries, q, h, start, idx, step, tSlot, pad, slotOf);
+        idx = nextSlot(cap, idx);
         step = step + 1;
     };
-    return (outI, outH);
+    ghost dend = ghostSlotLoopEndQ(t, entries, q, h, start, idx, tSlot, pad, slotOf);
+    return 0 - 1;
 };
 
-fn rehashIndex(oldIndex: &List<Int>, oldHashes: &List<Int>, newCap: Int) -> (List<Int>, List<Int>) [{
-    affirm newCap >= 8;
+ghost fn ghostVerifyPushSlots(
+    oldI: &List<Int>, newI: &List<Int>, oldSlots: &List<Int>, newSlots: &List<Int>, slot: Int, n: Int
+) -> Int [{
+    affirm size(oldI) >= 1;
+    affirm size(newI) = size(oldI);
+    affirm n >= 0;
+    affirm size(oldSlots) = n;
+    affirm size(newSlots) = n + 1;
+    affirm slot >= 0; affirm slot < size(oldI);
+    affirm get(oldI, slot) = 0;
+    affirm get(newI, slot) = n + 1;
+    affirm get(newSlots, n) = slot;
+    affirm forall s where s >= 0, s < size(oldI), s != slot: get(newI, s) = get(oldI, s);
+    affirm forall j in 0..n: get(newSlots, j) = get(oldSlots, j);
+    affirm firstBadSlotEntry(oldI, oldSlots) = n;
+    affirm firstBadIndexSlot(oldI, oldSlots, n) = size(oldI);
 }] [{
-    affirm size(return.0) = newCap;
-    affirm size(return.1) = newCap;
+    affirm firstBadSlotEntry(newI, newSlots) = n + 1;
+    affirm firstBadIndexSlot(newI, newSlots, n + 1) = size(newI);
 }] {
-    newIndex = zeroInts(newCap);
-    newHashes = zeroInts(newCap);
-    n = size(oldIndex);
-    if size(oldHashes) = n {
-        j = 0;
-        while j < n [{
-            affirm j >= 0; affirm j <= n;
-            affirm n = size(oldIndex);
-            affirm size(oldHashes) = n;
-            affirm size(newIndex) = newCap;
-            affirm size(newHashes) = newCap;
-        }] shrinks n - j {
-            raw = get(oldIndex, j);
-            if raw > 0 {
-                h = get(oldHashes, j);
-                if h < 0 { h = 0; };
-                slot = findInsertSlot(&newIndex, h);
-                newIndex.set(slot, raw);
-                newHashes.set(slot, h);
-            };
-            j = j + 1;
+    cap = size(oldI);
+    ke = firstBadSlotEntry(newI, newSlots);
+    if ke < n + 1 {
+        if ke = n {
+            ge0 = isGoodSlotEntry(newI, newSlots, ke, get(newSlots, ke));
+            affirm ge0 = 1; affirm ge0 = 0;
+            return 0;
         };
+        okS = slotEntryOk(oldI, oldSlots, ke);
+        affirm get(oldSlots, ke) != slot;
+        ge1 = isGoodSlotEntry(newI, newSlots, ke, get(newSlots, ke));
+        affirm ge1 = 1; affirm ge1 = 0;
+        return 0;
     };
-    return (newIndex, newHashes);
+    ki = firstBadIndexSlot(newI, newSlots, n + 1);
+    if ki < cap {
+        if ki = slot {
+            gi0 = isGoodIndexSlot(newI, newSlots, n + 1, ki, get(newI, ki));
+            affirm gi0 = 1; affirm gi0 = 0;
+            return 0;
+        };
+        okI = indexSlotOk(oldI, oldSlots, n, ki);
+        if get(oldI, ki) = 0 {
+            gi1 = isGoodIndexSlot(newI, newSlots, n + 1, ki, get(newI, ki));
+            affirm gi1 = 1; affirm gi1 = 0;
+            return 0;
+        };
+        affirm get(oldI, ki) > 0;
+        gi2 = isGoodIndexSlot(newI, newSlots, n + 1, ki, get(newI, ki));
+        affirm gi2 = 1; affirm gi2 = 0;
+        return 0;
+    };
+    return 0;
 };
 
-impl<K, V> HashMap<K, V> {
+ghost fn ghostContradictPushDup<K: Hash, V>(
+    oldI: &List<Int>, oldH: &List<Int>, es: &List<Entry<K, V>>, oldSlots: &List<Int>, r: Int, km: Int
+) -> Int [{
+    affirm size(oldH) = size(oldI);
+    affirm size(es) >= 2;
+    affirm size(oldSlots) = size(es) - 1;
+    affirm r >= 0; affirm r < km; affirm km < size(es) - 1;
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(es) - 1;
+    affirm firstBadMapEntry(oldH, pop(es), oldSlots) = size(es) - 1;
+}] [{
+    affirm get(es, r).key != get(es, km).key;
+}] {
+    n = size(es) - 1;
+    affirm size(pop(es)) = n;
+    affirm get(pop(es), r) === get(es, r);
+    affirm get(pop(es), km) === get(es, km);
+    affirm lemmaMapNoDupPair(oldI, oldH, pop(es), oldSlots, r, km) = 0;
+    affirm get(pop(es), r).key != get(pop(es), km).key;
+    affirm get(es, r).key != get(es, km).key;
+    return 0;
+};
+
+ghost fn ghostPushHashOk<K: Hash, V>(
+    oldI: &List<Int>, oldH: &List<Int>, es: &List<Entry<K, V>>, oldSlots: &List<Int>, km: Int
+) -> Int [{
+    affirm size(oldH) = size(oldI);
+    affirm size(es) >= 2;
+    affirm size(oldSlots) = size(es) - 1;
+    affirm km >= 0; affirm km < size(es) - 1;
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(es) - 1;
+    affirm firstBadMapEntry(oldH, pop(es), oldSlots) = size(es) - 1;
+}] [{
+    affirm get(oldH, get(oldSlots, km)) = Hash::hash(get(es, km).key);
+}] {
+    n = size(es) - 1;
+    affirm size(pop(es)) = n;
+    affirm get(pop(es), km) === get(es, km);
+    affirm lemmaMapEntryScalar(oldI, oldH, pop(es), oldSlots, km) = 0;
+    affirm get(oldH, get(oldSlots, km)) = Hash::hash(get(pop(es), km).key);
+    return 0;
+};
+
+// Zero-Clone invariant maintenance after push(&mut es, e) (via pop(push(old, e)) === old).
+ghost fn ghostVerifyMapAfterPush<K: Hash, V>(
+    oldI: &List<Int>, oldH: &List<Int>, newI: &List<Int>, newH: &List<Int>,
+    es: &List<Entry<K, V>>, oldSlots: &List<Int>, newSlots: &List<Int>, slot: Int
+) -> Int [{
+    affirm size(oldI) >= 1;
+    affirm size(oldH) = size(oldI);
+    affirm size(newI) = size(oldI);
+    affirm size(newH) = size(oldI);
+    affirm size(es) >= 1;
+    affirm size(oldSlots) = size(es) - 1;
+    affirm size(newSlots) = size(es);
+    affirm slot >= 0; affirm slot < size(oldI);
+    affirm get(oldI, slot) = 0;
+    affirm get(newI, slot) = size(es);
+    affirm get(newH, slot) = Hash::hash(get(es, size(es) - 1).key);
+    affirm get(newSlots, size(es) - 1) = slot;
+    affirm forall s where s >= 0, s < size(oldI), s != slot: get(newI, s) = get(oldI, s);
+    affirm forall s where s >= 0, s < size(oldI), s != slot: get(newH, s) = get(oldH, s);
+    affirm forall j in 0..(size(es) - 1): get(newSlots, j) = get(oldSlots, j);
+    affirm forall j in 0..(size(es) - 1): get(es, j).key != get(es, size(es) - 1).key;
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(es) - 1;
+    affirm firstBadIndexSlot(oldI, oldSlots, size(es) - 1) = size(oldI);
+    affirm firstBadMapEntry(oldH, pop(es), oldSlots) = size(es) - 1;
+}] [{
+    affirm firstBadSlotEntry(newI, newSlots) = size(es);
+    affirm firstBadIndexSlot(newI, newSlots, size(es)) = size(newI);
+    affirm firstBadMapEntry(newH, es, newSlots) = size(es);
+    affirm firstKeyMatch(es, get(es, size(es) - 1).key) = size(es) - 1;
+}] {
+    n = size(es) - 1;
+    ds = ghostVerifyPushSlots(oldI, newI, oldSlots, newSlots, slot, n);
+    km = firstBadMapEntry(newH, es, newSlots);
+    if km < n + 1 {
+        r = firstKeyMatch(es, &get(es, km).key);
+        if r > km { affirm get(es, km).key != get(es, km).key; return 0; };
+        if r < km {
+            if km = n {
+                affirm get(es, r).key = get(es, n).key;
+                affirm get(es, r).key != get(es, n).key;
+                return 0;
+            };
+            dd = ghostContradictPushDup(oldI, oldH, es, oldSlots, r, km);
+            return 0;
+        };
+        affirm r = km;
+        if km = n {
+            gm0 = isGoodMapEntry(newH, es, newSlots, km, get(newSlots, km));
+            affirm gm0 = 1; affirm gm0 = 0;
+            return 0;
+        };
+        okS2 = slotEntryOk(oldI, oldSlots, km);
+        affirm get(oldSlots, km) != slot;
+        dh = ghostPushHashOk(oldI, oldH, es, oldSlots, km);
+        affirm get(newH, get(newSlots, km)) = Hash::hash(get(es, km).key);
+        gm1 = isGoodMapEntry(newH, es, newSlots, km, get(newSlots, km));
+        affirm gm1 = 1; affirm gm1 = 0;
+        return 0;
+    };
+    okN = mapEntryOk(newI, newH, es, newSlots, n);
+    return 0;
+};
+
+ghost fn ghostContradictReplaceDup<K: Hash, V>(
+    index: &List<Int>, hashes: &List<Int>, es: &List<Entry<K, V>>, slots: &List<Int>, ei: Int, oldEntry: &Entry<K, V>, r: Int, km: Int
+) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(es);
+    affirm ei >= 0; affirm ei < size(es);
+    affirm r >= 0; affirm r < km; affirm km < size(es);
+    affirm oldEntry.key = get(es, ei).key;
+    affirm firstBadSlotEntry(index, slots) = size(es);
+    affirm firstBadMapEntry(hashes, set(es, ei, oldEntry), slots) = size(es);
+}] [{
+    affirm get(es, r).key != get(es, km).key;
+}] {
+    n = size(es);
+    affirm size(set(es, ei, oldEntry)) = n;
+    affirm lemmaMapNoDupPair(index, hashes, set(es, ei, oldEntry), slots, r, km) = 0;
+    affirm get(set(es, ei, oldEntry), r).key != get(set(es, ei, oldEntry), km).key;
+    if r = ei {
+        affirm get(set(es, ei, oldEntry), r) === *oldEntry;
+        affirm get(set(es, ei, oldEntry), km) === get(es, km);
+        affirm (*oldEntry).key != get(es, km).key;
+        if get(es, r).key = get(es, km).key {
+            dt = Eq::eqTrans((*oldEntry).key, get(es, ei).key, get(es, km).key);
+            affirm (*oldEntry).key = get(es, km).key;
+            return 0;
+        };
+        return 0;
+    };
+    if km = ei {
+        affirm get(set(es, ei, oldEntry), r) === get(es, r);
+        affirm get(set(es, ei, oldEntry), km) === *oldEntry;
+        affirm get(es, r).key != (*oldEntry).key;
+        if get(es, r).key = get(es, km).key {
+            ds = Eq::eqSym((*oldEntry).key, get(es, ei).key);
+            dt = Eq::eqTrans(get(es, r).key, get(es, ei).key, (*oldEntry).key);
+            affirm get(es, r).key = (*oldEntry).key;
+            return 0;
+        };
+        return 0;
+    };
+    affirm get(set(es, ei, oldEntry), r) === get(es, r);
+    affirm get(set(es, ei, oldEntry), km) === get(es, km);
+    affirm get(es, r).key != get(es, km).key;
+    return 0;
+};
+
+ghost fn ghostReplaceHashOk<K: Hash, V>(
+    index: &List<Int>, hashes: &List<Int>, es: &List<Entry<K, V>>, slots: &List<Int>, ei: Int, oldEntry: &Entry<K, V>, km: Int
+) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(es);
+    affirm ei >= 0; affirm ei < size(es);
+    affirm km >= 0; affirm km < size(es);
+    affirm oldEntry.key = get(es, ei).key;
+    affirm firstBadSlotEntry(index, slots) = size(es);
+    affirm firstBadMapEntry(hashes, set(es, ei, oldEntry), slots) = size(es);
+}] [{
+    affirm get(hashes, get(slots, km)) = Hash::hash(get(es, km).key);
+}] {
+    n = size(es);
+    affirm size(set(es, ei, oldEntry)) = n;
+    affirm lemmaMapEntryScalar(index, hashes, set(es, ei, oldEntry), slots, km) = 0;
+    if km = ei {
+        affirm get(set(es, ei, oldEntry), ei) === oldEntry;
+        dh = Hash::hashEq((*oldEntry).key, get(es, ei).key);
+        affirm get(hashes, get(slots, ei)) = Hash::hash(get(es, ei).key);
+        return 0;
+    };
+    affirm get(set(es, ei, oldEntry), km) === get(es, km);
+    affirm get(hashes, get(slots, km)) = Hash::hash(get(es, km).key);
+    return 0;
+};
+
+// Zero-Clone invariant maintenance after listReplace(es, ei, e) (via set(set(old, ei, e), ei, oldEntry) === old).
+ghost fn ghostVerifyMapAfterReplace<K: Hash, V>(
+    index: &List<Int>, hashes: &List<Int>, es: &List<Entry<K, V>>, slots: &List<Int>, ei: Int, oldEntry: &Entry<K, V>
+) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(es);
+    affirm ei >= 0; affirm ei < size(es);
+    affirm oldEntry.key = get(es, ei).key;
+    affirm firstBadSlotEntry(index, slots) = size(es);
+    affirm firstBadMapEntry(hashes, set(es, ei, oldEntry), slots) = size(es);
+}] [{
+    affirm firstBadMapEntry(hashes, es, slots) = size(es);
+    affirm firstKeyMatch(es, get(es, ei).key) = ei;
+}] {
+    n = size(es);
+    km = firstBadMapEntry(hashes, es, slots);
+    if km < n {
+        okS = slotEntryOk(index, slots, km);
+        r = firstKeyMatch(es, &get(es, km).key);
+        if r > km { affirm get(es, km).key != get(es, km).key; return 0; };
+        if r < km {
+            dd = ghostContradictReplaceDup(index, hashes, es, slots, ei, oldEntry, r, km);
+            return 0;
+        };
+        affirm r = km;
+        dh = ghostReplaceHashOk(index, hashes, es, slots, ei, oldEntry, km);
+        gm = isGoodMapEntry(hashes, es, slots, km, get(slots, km));
+        affirm gm = 1; affirm gm = 0;
+        return 0;
+    };
+    affirm km = n;
+    okE = mapEntryOk(index, hashes, es, slots, ei);
+    return 0;
+};
+
+ghost fn lemmaMapRehashInv<K: Hash, V>(oldI: &List<Int>, oldH: &List<Int>, newI: &List<Int>, newH: &List<Int>, entries: &List<Entry<K, V>>, oldSlots: &List<Int>, newSlots: &List<Int>) -> Int [{
+    affirm size(oldH) = size(oldI);
+    affirm size(newH) = size(newI);
+    affirm size(oldSlots) = size(entries);
+    affirm size(newSlots) = size(entries);
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(entries);
+    affirm firstBadSlotEntry(newI, newSlots) = size(entries);
+    affirm firstBadMapEntry(oldH, entries, oldSlots) = size(entries);
+    affirm firstBadRehashEntry(newI, newH, oldH, oldSlots, newSlots, size(oldI)) = size(entries);
+}] [{
+    affirm firstBadMapEntry(newH, entries, newSlots) = size(entries);
+}] {
+    km = firstBadMapEntry(newH, entries, newSlots);
+    if km < size(entries) {
+        okO = mapEntryOk(oldI, oldH, entries, oldSlots, km);
+        okN = slotEntryOk(newI, newSlots, km);
+        dr = firstBadRehashEntry(newI, newH, oldH, oldSlots, newSlots, size(oldI));
+        gr = isGoodRehashEntry(newI, newH, oldH, oldSlots, newSlots, size(oldI), km, get(oldSlots, km));
+        affirm gr = 1;
+        gm = isGoodMapEntry(newH, entries, newSlots, km, get(newSlots, km));
+        affirm gm = 1; affirm gm = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaFkmPop<K: Hash, V>(oldI: &List<Int>, oldH: &List<Int>, oldE: &List<Entry<K, V>>, oldSlots: &List<Int>, newE: &List<Entry<K, V>>, q: &K) -> Int [{
+    affirm size(oldH) = size(oldI);
+    affirm size(oldSlots) = size(oldE);
+    affirm size(oldE) >= 1;
+    affirm size(newE) = size(oldE) - 1;
+    affirm forall j in 0..size(newE): get(newE, j) === get(oldE, j);
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(oldE);
+    affirm firstBadMapEntry(oldH, oldE, oldSlots) = size(oldE);
+}] [{
+    affirm get(oldE, size(newE)).key = q => firstKeyMatch(newE, q) = size(newE);
+    affirm firstKeyMatch(oldE, q) < size(newE) => firstKeyMatch(newE, q) = firstKeyMatch(oldE, q);
+    affirm firstKeyMatch(oldE, q) = size(oldE) => firstKeyMatch(newE, q) = size(newE);
+}] {
+    lastIdx = size(newE);
+    i1 = firstKeyMatch(oldE, q);
+    i2 = firstKeyMatch(newE, q);
+    if i2 < lastIdx {
+        affirm get(newE, i2) === get(oldE, i2);
+        affirm get(oldE, i2).key = q;
+        du = lemmaUniqueKeyIndex(oldI, oldH, oldE, oldSlots, i2, q);
+        affirm i1 = i2;
+        if get(oldE, lastIdx).key = q {
+            du2 = lemmaUniqueKeyIndex(oldI, oldH, oldE, oldSlots, lastIdx, q);
+            affirm i1 = lastIdx;
+            return 0;
+        };
+        return 0;
+    };
+    affirm i2 = lastIdx;
+    if i1 < lastIdx {
+        affirm get(newE, i1) === get(oldE, i1);
+        affirm get(newE, i1).key != q;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaFkmSwapPop<K: Hash, V>(oldI: &List<Int>, oldH: &List<Int>, oldE: &List<Entry<K, V>>, oldSlots: &List<Int>, newE: &List<Entry<K, V>>, ei: Int, q: &K) -> Int [{
+    affirm size(oldH) = size(oldI);
+    affirm size(oldSlots) = size(oldE);
+    affirm size(oldE) >= 2;
+    affirm size(newE) = size(oldE) - 1;
+    affirm ei >= 0; affirm ei < size(newE);
+    affirm get(newE, ei) === get(oldE, size(newE));
+    affirm forall j where j >= 0, j < size(newE), j != ei: get(newE, j) === get(oldE, j);
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(oldE);
+    affirm firstBadMapEntry(oldH, oldE, oldSlots) = size(oldE);
+}] [{
+    affirm get(oldE, ei).key = q => firstKeyMatch(newE, q) = size(newE);
+    affirm get(oldE, size(newE)).key = q => firstKeyMatch(newE, q) = ei;
+    affirm firstKeyMatch(oldE, q) < size(newE) => firstKeyMatch(oldE, q) != ei => firstKeyMatch(newE, q) = firstKeyMatch(oldE, q);
+    affirm firstKeyMatch(oldE, q) = size(oldE) => firstKeyMatch(newE, q) = size(newE);
+}] {
+    lastIdx = size(newE);
+    i1 = firstKeyMatch(oldE, q);
+    i2 = firstKeyMatch(newE, q);
+    if i2 < lastIdx {
+        if i2 = ei {
+            affirm get(oldE, lastIdx).key = q;
+            duL = lemmaUniqueKeyIndex(oldI, oldH, oldE, oldSlots, lastIdx, q);
+            affirm i1 = lastIdx;
+            if get(oldE, ei).key = q {
+                duE = lemmaUniqueKeyIndex(oldI, oldH, oldE, oldSlots, ei, q);
+                affirm i1 = ei;
+                return 0;
+            };
+            return 0;
+        };
+        affirm get(newE, i2) === get(oldE, i2);
+        affirm get(oldE, i2).key = q;
+        du2 = lemmaUniqueKeyIndex(oldI, oldH, oldE, oldSlots, i2, q);
+        affirm i1 = i2;
+        if get(oldE, ei).key = q {
+            duE = lemmaUniqueKeyIndex(oldI, oldH, oldE, oldSlots, ei, q);
+            affirm i1 = ei;
+            return 0;
+        };
+        if get(oldE, lastIdx).key = q {
+            duL = lemmaUniqueKeyIndex(oldI, oldH, oldE, oldSlots, lastIdx, q);
+            affirm i1 = lastIdx;
+            return 0;
+        };
+        return 0;
+    };
+    affirm i2 = lastIdx;
+    if get(oldE, lastIdx).key = q {
+        affirm get(newE, ei).key = q;
+        affirm get(newE, ei).key != q;
+        return 0;
+    };
+    if i1 < lastIdx && i1 != ei {
+        affirm get(newE, i1) === get(oldE, i1);
+        affirm get(newE, i1).key != q;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaMapPopPrepare(origI: &List<Int>, outI: &List<Int>, oldSlots: &List<Int>, newSlots: &List<Int>, s: Int, lastIdx: Int) -> Int [{
+    affirm size(origI) >= 2;
+    affirm size(outI) = size(origI);
+    affirm lastIdx >= 0;
+    affirm size(oldSlots) = lastIdx + 1;
+    affirm size(newSlots) = lastIdx;
+    affirm s >= 0; affirm s < size(origI);
+    affirm get(origI, s) = lastIdx + 1;
+    affirm get(outI, s) = 0;
+    affirm forall j where j >= 0, j < size(origI), j != s: get(outI, j) = get(origI, j);
+    affirm forall ei in 0..lastIdx: get(newSlots, ei) = get(oldSlots, ei);
+    affirm firstBadSlotEntry(origI, oldSlots) = lastIdx + 1;
+    affirm firstBadIndexSlot(origI, oldSlots, lastIdx + 1) = size(origI);
+}] [{
+    affirm firstBadSlotEntry(origI, newSlots) = lastIdx;
+    affirm firstBadSlotEntry(outI, newSlots) = lastIdx;
+    affirm firstBadIndexSlot(outI, newSlots, lastIdx) = size(origI);
+}] {
+    cap = size(origI);
+    okS = indexSlotOk(origI, oldSlots, lastIdx + 1, s);
+    affirm get(oldSlots, lastIdx) = s;
+    k1 = firstBadSlotEntry(origI, newSlots);
+    if k1 < lastIdx {
+        ok1 = slotEntryOk(origI, oldSlots, k1);
+        g1 = isGoodSlotEntry(origI, newSlots, k1, get(newSlots, k1));
+        affirm g1 = 1; affirm g1 = 0;
+        return 0;
+    };
+    k2 = firstBadSlotEntry(outI, newSlots);
+    if k2 < lastIdx {
+        ok2 = slotEntryOk(origI, oldSlots, k2);
+        affirm get(oldSlots, k2) != s;
+        g2 = isGoodSlotEntry(outI, newSlots, k2, get(newSlots, k2));
+        affirm g2 = 1; affirm g2 = 0;
+        return 0;
+    };
+    k3 = firstBadIndexSlot(outI, newSlots, lastIdx);
+    if k3 < cap {
+        if k3 = s {
+            g30 = isGoodIndexSlot(outI, newSlots, lastIdx, k3, get(outI, k3));
+            affirm g30 = 1; affirm g30 = 0;
+            return 0;
+        };
+        ok3 = indexSlotOk(origI, oldSlots, lastIdx + 1, k3);
+        if get(origI, k3) = 0 {
+            g31 = isGoodIndexSlot(outI, newSlots, lastIdx, k3, get(outI, k3));
+            affirm g31 = 1; affirm g31 = 0;
+            return 0;
+        };
+        affirm get(origI, k3) > 0;
+        affirm get(origI, k3) != lastIdx + 1;
+        g32 = isGoodIndexSlot(outI, newSlots, lastIdx, k3, get(outI, k3));
+        affirm g32 = 1; affirm g32 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaMapPopFinish<K: Hash, V>(origI: &List<Int>, origH: &List<Int>, newI: &List<Int>, newH: &List<Int>, oldE: &List<Entry<K, V>>, newE: &List<Entry<K, V>>, oldSlots: &List<Int>, midSlots: &List<Int>, newSlots: &List<Int>) -> Int [{
+    affirm size(origH) = size(origI);
+    affirm size(newH) = size(newI);
+    affirm size(oldE) >= 1;
+    affirm size(newE) = size(oldE) - 1;
+    affirm size(oldSlots) = size(oldE);
+    affirm size(midSlots) = size(newE);
+    affirm size(newSlots) = size(newE);
+    affirm forall j in 0..size(newE): get(newE, j) === get(oldE, j);
+    affirm forall j in 0..size(newE): get(midSlots, j) = get(oldSlots, j);
+    affirm firstBadSlotEntry(origI, oldSlots) = size(oldE);
+    affirm firstBadSlotEntry(newI, newSlots) = size(newE);
+    affirm firstBadMapEntry(origH, oldE, oldSlots) = size(oldE);
+    affirm firstBadPresHash(origH, newH, midSlots, newSlots) = size(newE);
+}] [{
+    affirm firstBadMapEntry(newH, newE, newSlots) = size(newE);
+}] {
+    km = firstBadMapEntry(newH, newE, newSlots);
+    if km < size(newE) {
+        okO = mapEntryOk(origI, origH, oldE, oldSlots, km);
+        okN = slotEntryOk(newI, newSlots, km);
+        dp = firstBadPresHash(origH, newH, midSlots, newSlots);
+        gp = isGoodPresHash(origH, newH, midSlots, newSlots, km, get(midSlots, km));
+        affirm gp = 1;
+        df = lemmaFkmPop(origI, origH, oldE, oldSlots, newE, &get(newE, km).key);
+        affirm get(newE, km) === get(oldE, km);
+        gm = isGoodMapEntry(newH, newE, newSlots, km, get(newSlots, km));
+        affirm gm = 1; affirm gm = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaMapSwapPrepare(origI: &List<Int>, patchedI: &List<Int>, outI: &List<Int>, oldSlots: &List<Int>, midSlots: &List<Int>, s: Int, ls: Int, ei: Int, lastIdx: Int) -> Int [{
+    affirm size(origI) >= 2;
+    affirm size(patchedI) = size(origI);
+    affirm size(outI) = size(origI);
+    affirm lastIdx >= 1;
+    affirm ei >= 0; affirm ei < lastIdx;
+    affirm size(oldSlots) = lastIdx + 1;
+    affirm size(midSlots) = lastIdx;
+    affirm s >= 0; affirm s < size(origI);
+    affirm ls >= 0; affirm ls < size(origI);
+    affirm get(origI, s) = ei + 1;
+    affirm get(origI, ls) = lastIdx + 1;
+    affirm get(patchedI, ls) = ei + 1;
+    affirm forall j where j >= 0, j < size(origI), j != ls: get(patchedI, j) = get(origI, j);
+    affirm get(outI, s) = 0;
+    affirm forall j where j >= 0, j < size(origI), j != s: get(outI, j) = get(patchedI, j);
+    affirm get(midSlots, ei) = ls;
+    affirm forall k where k >= 0, k < lastIdx, k != ei: get(midSlots, k) = get(oldSlots, k);
+    affirm firstBadSlotEntry(origI, oldSlots) = lastIdx + 1;
+    affirm firstBadIndexSlot(origI, oldSlots, lastIdx + 1) = size(origI);
+}] [{
+    affirm s != ls;
+    affirm get(oldSlots, lastIdx) = ls;
+    affirm get(patchedI, s) = ei + 1;
+    affirm firstBadSlotEntry(patchedI, midSlots) = lastIdx;
+    affirm firstBadSlotEntry(outI, midSlots) = lastIdx;
+    affirm firstBadIndexSlot(outI, midSlots, lastIdx) = size(origI);
+}] {
+    cap = size(origI);
+    okS = indexSlotOk(origI, oldSlots, lastIdx + 1, s);
+    okL = indexSlotOk(origI, oldSlots, lastIdx + 1, ls);
+    affirm s != ls;
+    affirm get(patchedI, s) = ei + 1;
+    k1 = firstBadSlotEntry(patchedI, midSlots);
+    if k1 < lastIdx {
+        if k1 = ei {
+            g10 = isGoodSlotEntry(patchedI, midSlots, k1, get(midSlots, k1));
+            affirm g10 = 1; affirm g10 = 0;
+            return 0;
+        };
+        ok1 = slotEntryOk(origI, oldSlots, k1);
+        if get(oldSlots, k1) = ls { affirm get(origI, ls) = k1 + 1; return 0; };
+        affirm get(oldSlots, k1) != ls;
+        g11 = isGoodSlotEntry(patchedI, midSlots, k1, get(midSlots, k1));
+        affirm g11 = 1; affirm g11 = 0;
+        return 0;
+    };
+    k2 = firstBadSlotEntry(outI, midSlots);
+    if k2 < lastIdx {
+        if k2 = ei {
+            g20 = isGoodSlotEntry(outI, midSlots, k2, get(midSlots, k2));
+            affirm g20 = 1; affirm g20 = 0;
+            return 0;
+        };
+        ok2 = slotEntryOk(origI, oldSlots, k2);
+        if get(oldSlots, k2) = s { affirm get(origI, s) = k2 + 1; return 0; };
+        if get(oldSlots, k2) = ls { affirm get(origI, ls) = k2 + 1; return 0; };
+        affirm get(oldSlots, k2) != s;
+        affirm get(oldSlots, k2) != ls;
+        g21 = isGoodSlotEntry(outI, midSlots, k2, get(midSlots, k2));
+        affirm g21 = 1; affirm g21 = 0;
+        return 0;
+    };
+    k3 = firstBadIndexSlot(outI, midSlots, lastIdx);
+    if k3 < cap {
+        if k3 = s {
+            g30 = isGoodIndexSlot(outI, midSlots, lastIdx, k3, get(outI, k3));
+            affirm g30 = 1; affirm g30 = 0;
+            return 0;
+        };
+        if k3 = ls {
+            g31 = isGoodIndexSlot(outI, midSlots, lastIdx, k3, get(outI, k3));
+            affirm g31 = 1; affirm g31 = 0;
+            return 0;
+        };
+        ok3 = indexSlotOk(origI, oldSlots, lastIdx + 1, k3);
+        if get(origI, k3) = 0 {
+            g32 = isGoodIndexSlot(outI, midSlots, lastIdx, k3, get(outI, k3));
+            affirm g32 = 1; affirm g32 = 0;
+            return 0;
+        };
+        affirm get(origI, k3) > 0;
+        affirm get(origI, k3) != ei + 1;
+        affirm get(origI, k3) != lastIdx + 1;
+        g33 = isGoodIndexSlot(outI, midSlots, lastIdx, k3, get(outI, k3));
+        affirm g33 = 1; affirm g33 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaMapSwapFinish<K: Hash, V>(origI: &List<Int>, origH: &List<Int>, newI: &List<Int>, newH: &List<Int>, oldE: &List<Entry<K, V>>, newE: &List<Entry<K, V>>, oldSlots: &List<Int>, midSlots: &List<Int>, newSlots: &List<Int>, ei: Int) -> Int [{
+    affirm size(origH) = size(origI);
+    affirm size(newH) = size(newI);
+    affirm size(oldE) >= 2;
+    affirm size(newE) = size(oldE) - 1;
+    affirm ei >= 0; affirm ei < size(newE);
+    affirm size(oldSlots) = size(oldE);
+    affirm size(midSlots) = size(newE);
+    affirm size(newSlots) = size(newE);
+    affirm get(newE, ei) === get(oldE, size(newE));
+    affirm forall j where j >= 0, j < size(newE), j != ei: get(newE, j) === get(oldE, j);
+    affirm get(midSlots, ei) = get(oldSlots, size(newE));
+    affirm forall j where j >= 0, j < size(newE), j != ei: get(midSlots, j) = get(oldSlots, j);
+    affirm firstBadSlotEntry(origI, oldSlots) = size(oldE);
+    affirm firstBadSlotEntry(newI, newSlots) = size(newE);
+    affirm firstBadMapEntry(origH, oldE, oldSlots) = size(oldE);
+    affirm firstBadPresHash(origH, newH, midSlots, newSlots) = size(newE);
+}] [{
+    affirm firstBadMapEntry(newH, newE, newSlots) = size(newE);
+}] {
+    lastIdx = size(newE);
+    km = firstBadMapEntry(newH, newE, newSlots);
+    if km < lastIdx {
+        okN = slotEntryOk(newI, newSlots, km);
+        dp = firstBadPresHash(origH, newH, midSlots, newSlots);
+        df = lemmaFkmSwapPop(origI, origH, oldE, oldSlots, newE, ei, &get(newE, km).key);
+        if km = ei {
+            okL = mapEntryOk(origI, origH, oldE, oldSlots, lastIdx);
+            gp0 = isGoodPresHash(origH, newH, midSlots, newSlots, km, get(midSlots, km));
+            affirm gp0 = 1;
+            gm0 = isGoodMapEntry(newH, newE, newSlots, km, get(newSlots, km));
+            affirm gm0 = 1; affirm gm0 = 0;
+            return 0;
+        };
+        okO = mapEntryOk(origI, origH, oldE, oldSlots, km);
+        gp1 = isGoodPresHash(origH, newH, midSlots, newSlots, km, get(midSlots, km));
+        affirm gp1 = 1;
+        affirm get(newE, km) === get(oldE, km);
+        gm1 = isGoodMapEntry(newH, newE, newSlots, km, get(newSlots, km));
+        affirm gm1 = 1; affirm gm1 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaEmptyMapInv<K: Hash, V>(t: &TableCore, es: &List<Entry<K, V>>, slots: &List<Int>) -> Int [{
+    affirm size(es) = 0;
+    affirm size(slots) = 0;
+    affirm forall s in 0..size(t.index): get(t.index, s) = 0;
+}] [{
+    affirm firstBadSlotEntry(t.index, slots) = 0;
+    affirm firstBadIndexSlot(t.index, slots, 0) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, es, slots) = 0;
+}] {
+    k1 = firstBadSlotEntry(&t.index, slots);
+    k2 = firstBadIndexSlot(&t.index, slots, 0);
+    if k2 < size(t.index) {
+        g = isGoodIndexSlot(&t.index, slots, 0, k2, get(t.index, k2));
+        affirm g = 1; affirm g = 0;
+        return 0;
+    };
+    k3 = firstBadMapEntry(&t.hashes, es, slots);
+    return 0;
+};
+
+// Zero-forall invariant: all table/bijection/key-uniqueness properties are carried as scalar witnesses.
+struct HashMap<K: Hash, V> {
+    tbl: TableCore,
+    entries: List<Entry<K, V>>,
+    ghost slotOf: SlotMap,
+} invariant [{
+    affirm size(slotOf.slots) = size(entries);
+    affirm size(entries) > 0 => size(tbl.index) >= 8;
+    affirm size(entries) > 0 => size(entries) < size(tbl.index);
+    affirm countOcc(tbl.index, size(tbl.index)) = size(entries);
+    affirm firstBadSlotEntry(tbl.index, slotOf.slots) = size(entries);
+    affirm firstBadIndexSlot(tbl.index, slotOf.slots, size(entries)) = size(tbl.index);
+    affirm firstBadMapEntry(tbl.hashes, entries, slotOf.slots) = size(entries);
+}];
+
+impl<K: Hash + Clone, V: Clone> Clone for HashMap<K, V> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return === *self; }] {
+        ghost sm = ghostCloneSlotMap(&self.slotOf);
+        return Self { tbl: self.tbl.cloneCore(), entries: clone(self.entries), slotOf: sm };
+    };
+};
+
+fn findEntryMap<K: Hash, V>(m: &HashMap<K, V>, k: &K) -> Int [{ }] [{
+    affirm return >= 0 - 1;
+    affirm return < size(m.entries);
+    affirm firstKeyMatch(m.entries, k) < size(m.entries) => return = firstKeyMatch(m.entries, k);
+    affirm firstKeyMatch(m.entries, k) = size(m.entries) => return = 0 - 1;
+    affirm return >= 0 => firstKeyMatch(m.entries, k) = return;
+    affirm return < 0 => firstKeyMatch(m.entries, k) = size(m.entries);
+    affirm return >= 0 => get(m.entries, return).key = k;
+}] {
+    h = Hash::hash(*k);
+    s = findSlotMap(&m.tbl, &m.entries, k, h, &m.slotOf);
+    if s < 0 { return 0 - 1; };
+    return get(m.tbl.index, s) - 1;
+};
+
+fn findEntryMapQ<K: Hash, V, Q: Hash + Equivalent<K>>(m: &HashMap<K, V>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0 - 1;
+    affirm return < size(m.entries);
+    affirm mapEntryOf(m.entries, q) = size(m.entries) => return = 0 - 1;
+    affirm mapEntryOf(m.entries, q) != size(m.entries) => return >= 0;
+    affirm mapEntryOf(m.entries, q) < size(m.entries) => return = mapEntryOf(m.entries, q);
+    affirm return < 0 => mapEntryOf(m.entries, q) = size(m.entries);
+    affirm return >= 0 => mapEntryOf(m.entries, q) != size(m.entries);
+}] {
+    h = Hash::hash(*q);
+    s = findSlotMapQ(&m.tbl, &m.entries, q, h, &m.slotOf);
+    if s < 0 {
+        ghost f0 = firstEquivMatch(&m.entries, q);
+        affirm f0 = size(m.entries);
+        ghost me0 = mapEntryOf(&m.entries, q);
+        affirm me0 = size(m.entries);
+        return 0 - 1;
+    };
+    ei = get(m.tbl.index, s) - 1;
+    ghost df = lemmaEquivFound(&m.entries, q, ei);
+    ghost me1 = mapEntryOf(&m.entries, q);
+    affirm me1 != size(m.entries);
+    affirm me1 < size(m.entries) => ei = me1;
+    return ei;
+};
+
+ghost fn lemmaEquivRemovedPop<K: Hash, V, Q: Hash + Equivalent<K>>(oldE: &List<Entry<K, V>>, newE: &List<Entry<K, V>>, q: &Q) -> Int [{
+    affirm size(oldE) >= 1;
+    affirm newE === pop(oldE);
+    affirm firstEquivMatch(oldE, q) = size(oldE) - 1;
+}] [{
+    affirm firstEquivMatch(newE, q) = size(newE);
+    affirm mapEntryOf(newE, q) = size(newE);
+}] {
+    feOld = firstEquivMatch(oldE, q);
+    fe = firstEquivMatch(newE, q);
+    if fe < size(newE) {
+        affirm get(pop(oldE), fe) === get(oldE, fe);
+        affirm get(newE, fe) === get(oldE, fe);
+        affirm Hash::hash(get(oldE, fe).key) = Hash::hash(q);
+        affirm Equivalent::equivalent(q, get(oldE, fe).key) === false;
+        affirm fe = size(newE);
+        affirm mapEntryOf(newE, q) = size(newE);
+        return 0;
+    };
+    affirm fe = size(newE);
+    me = mapEntryOf(newE, q);
+    affirm me = size(newE);
+    return 0;
+};
+
+ghost fn lemmaEquivRemovedSwap<K: Hash, V, Q: Hash + Equivalent<K>>(oldE: &List<Entry<K, V>>, newE: &List<Entry<K, V>>, ei: Int, q: &Q) -> Int [{
+    affirm size(oldE) >= 2;
+    affirm ei >= 0; affirm ei < size(oldE) - 1;
+    affirm newE === pop(set(oldE, ei, get(oldE, size(oldE) - 1)));
+    affirm firstEquivMatch(oldE, q) = ei;
+    affirm lastEquivMatch(oldE, q) = ei;
+}] [{
+    affirm firstEquivMatch(newE, q) = size(newE);
+    affirm mapEntryOf(newE, q) = size(newE);
+}] {
+    lastIdx = size(oldE) - 1;
+    feOld = firstEquivMatch(oldE, q);
+    leOld = lastEquivMatch(oldE, q);
+    fe = firstEquivMatch(newE, q);
+    if fe < size(newE) {
+        if fe = ei {
+            affirm get(set(oldE, ei, get(oldE, lastIdx)), ei) === get(oldE, lastIdx);
+            affirm get(pop(set(oldE, ei, get(oldE, lastIdx))), ei) === get(set(oldE, ei, get(oldE, lastIdx)), ei);
+            affirm get(newE, fe) === get(oldE, lastIdx);
+            affirm lastIdx > ei;
+            affirm Hash::hash(get(oldE, lastIdx).key) = Hash::hash(q);
+            affirm Equivalent::equivalent(q, get(oldE, lastIdx).key) === false;
+        } else {
+            affirm get(set(oldE, ei, get(oldE, lastIdx)), fe) === get(oldE, fe);
+            affirm get(pop(set(oldE, ei, get(oldE, lastIdx))), fe) === get(set(oldE, ei, get(oldE, lastIdx)), fe);
+            affirm get(newE, fe) === get(oldE, fe);
+            affirm Hash::hash(get(oldE, fe).key) = Hash::hash(q);
+            if fe < ei {
+                affirm Equivalent::equivalent(q, get(oldE, fe).key) === false;
+            } else {
+                affirm fe > ei;
+                affirm Equivalent::equivalent(q, get(oldE, fe).key) === false;
+            };
+        };
+        affirm fe = size(newE);
+        affirm mapEntryOf(newE, q) = size(newE);
+        return 0;
+    };
+    affirm fe = size(newE);
+    me = mapEntryOf(newE, q);
+    affirm me = size(newE);
+    return 0;
+};
+
+ghost fn lemmaKeyAbsent<K: Hash, V>(es: &List<Entry<K, V>>, k: &K) -> Int [{
+    affirm firstKeyMatch(es, k) = size(es);
+}] [{
+    affirm mapEntryOf(es, k) = size(es);
+}] {
+    fk = firstKeyMatch(es, k);
+    fEq0 = firstEquivMatch(es, k);
+    if fEq0 < size(es) {
+        affirm Equivalent::equivalent(k, get(es, fEq0).key) === true;
+        affirm k = get(es, fEq0).key;
+        ds0 = Eq::eqSym(k, &get(es, fEq0).key);
+        affirm get(es, fEq0).key != k;
+        affirm mapEntryOf(es, k) = size(es);
+        return 0;
+    };
+    affirm fEq0 = size(es);
+    me0 = mapEntryOf(es, k);
+    affirm me0 = size(es);
+    return 0;
+};
+
+ghost fn lemmaKeyPresentAt<K: Hash, V>(t: &TableCore, es: &List<Entry<K, V>>, sm: &SlotMap, k: &K, ei: Int) -> Int [{
+    affirm size(sm.slots) = size(es);
+    affirm size(es) > 0 => size(t.index) >= 8;
+    affirm size(es) > 0 => size(es) < size(t.index);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(es);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(es)) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, es, sm.slots) = size(es);
+    affirm ei >= 0; affirm ei < size(es);
+    affirm get(es, ei).key = k;
+    affirm firstKeyMatch(es, k) = ei;
+}] [{
+    affirm mapEntryOf(es, k) = ei;
+}] {
+    ds = Eq::eqSym(&get(es, ei).key, k);
+    dh = Hash::hashEq(&get(es, ei).key, k);
+    affirm Equivalent::equivalent(k, get(es, ei).key) === true;
+    df = lemmaEquivFound(es, k, ei);
+    fe = firstEquivMatch(es, k);
+    le = lastEquivMatch(es, k);
+    ts = tableSizesEq(t);
+    okF = mapEntryOk(&t.index, &t.hashes, es, &sm.slots, fe);
+    affirm Equivalent::equivalent(k, get(es, fe).key) === true;
+    affirm k = get(es, fe).key;
+    dsF = Eq::eqSym(k, &get(es, fe).key);
+    dcF = lemmaFirstKeyMatchCong(es, &get(es, fe).key, k);
+    affirm fe = ei;
+    okL = mapEntryOk(&t.index, &t.hashes, es, &sm.slots, le);
+    affirm Equivalent::equivalent(k, get(es, le).key) === true;
+    affirm k = get(es, le).key;
+    dsL = Eq::eqSym(k, &get(es, le).key);
+    dcL = lemmaFirstKeyMatchCong(es, &get(es, le).key, k);
+    affirm le = ei;
+    me = mapEntryOf(es, k);
+    affirm me = ei;
+    return 0;
+};
+
+ghost fn lemmaEquivRemovedPopIf<K: Hash, V, Q: Hash + Equivalent<K>>(oldE: &List<Entry<K, V>>, newE: &List<Entry<K, V>>, q: &Q) -> Int [{
+    affirm size(oldE) >= 1;
+    affirm newE === pop(oldE);
+    affirm Hash::hash(get(oldE, size(oldE) - 1).key) = Hash::hash(q);
+    affirm Equivalent::equivalent(q, get(oldE, size(oldE) - 1).key) === true;
+}] [{
+    affirm mapEntryOf(oldE, q) < size(oldE) => mapEntryOf(newE, q) = size(newE);
+}] {
+    lastIdx = size(oldE) - 1;
+    df = lemmaEquivFound(oldE, q, lastIdx);
+    meOld = mapEntryOf(oldE, q);
+    if meOld < size(oldE) {
+        affirm firstEquivMatch(oldE, q) = lastIdx;
+        dp = lemmaEquivRemovedPop(oldE, newE, q);
+    };
+    return 0;
+};
+
+ghost fn lemmaEquivRemovedSwapIf<K: Hash, V, Q: Hash + Equivalent<K>>(oldE: &List<Entry<K, V>>, newE: &List<Entry<K, V>>, ei: Int, q: &Q) -> Int [{
+    affirm size(oldE) >= 2;
+    affirm ei >= 0; affirm ei < size(oldE) - 1;
+    affirm newE === pop(set(oldE, ei, get(oldE, size(oldE) - 1)));
+    affirm Hash::hash(get(oldE, ei).key) = Hash::hash(q);
+    affirm Equivalent::equivalent(q, get(oldE, ei).key) === true;
+}] [{
+    affirm mapEntryOf(oldE, q) < size(oldE) => mapEntryOf(newE, q) = size(newE);
+}] {
+    df = lemmaEquivFound(oldE, q, ei);
+    meOld = mapEntryOf(oldE, q);
+    if meOld < size(oldE) {
+        affirm firstEquivMatch(oldE, q) = ei;
+        affirm lastEquivMatch(oldE, q) = ei;
+        ds = lemmaEquivRemovedSwap(oldE, newE, ei, q);
+    };
+    return 0;
+};
+
+ghost fn lemmaFindEntryAt<K: Hash, V>(m: &HashMap<K, V>, k: &K, ei: Int) -> Int [{
+    affirm ei >= 0; affirm ei < size(m.entries);
+    affirm get(m.entries, ei).key = k;
+    affirm firstKeyMatch(m.entries, k) = ei;
+}] [{
+    affirm mapEntryOf(m.entries, k) = ei;
+}] {
+    ds = Eq::eqSym(&get(m.entries, ei).key, k);
+    dh = Hash::hashEq(&get(m.entries, ei).key, k);
+    affirm Equivalent::equivalent(k, get(m.entries, ei).key) === true;
+    df = lemmaEquivFound(&m.entries, k, ei);
+    fe = firstEquivMatch(&m.entries, k);
+    le = lastEquivMatch(&m.entries, k);
+    ts = tableSizesEq(&m.tbl);
+    okF = mapEntryOk(&m.tbl.index, &m.tbl.hashes, &m.entries, &m.slotOf.slots, fe);
+    affirm Equivalent::equivalent(k, get(m.entries, fe).key) === true;
+    affirm k = get(m.entries, fe).key;
+    dsF = Eq::eqSym(k, &get(m.entries, fe).key);
+    dcF = lemmaFirstKeyMatchCong(&m.entries, &get(m.entries, fe).key, k);
+    affirm fe = ei;
+    okL = mapEntryOk(&m.tbl.index, &m.tbl.hashes, &m.entries, &m.slotOf.slots, le);
+    affirm Equivalent::equivalent(k, get(m.entries, le).key) === true;
+    affirm k = get(m.entries, le).key;
+    dsL = Eq::eqSym(k, &get(m.entries, le).key);
+    dcL = lemmaFirstKeyMatchCong(&m.entries, &get(m.entries, le).key, k);
+    affirm le = ei;
+    me = mapEntryOf(&m.entries, k);
+    affirm me = ei;
+    return 0;
+};
+
+ghost fn tableSizesEq(t: &TableCore) -> Int [{ }] [{
+    affirm size(t.hashes) = size(t.index);
+}] {
+    return 0;
+};
+
+fn insertReplaceEntry<K: Hash, V>(t: TableCore, es: List<Entry<K, V>>, ghost sm: SlotMap, ei: Int, k: K, v: V) -> HashMap<K, V> [{
+    affirm size(sm.slots) = size(es);
+    affirm size(es) >= 1;
+    affirm size(t.index) >= 8;
+    affirm size(es) < size(t.index);
+    affirm countOcc(t.index, size(t.index)) = size(es);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(es);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(es)) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, es, sm.slots) = size(es);
+    affirm ei >= 0; affirm ei < size(es);
+    affirm get(es, ei).key = k;
+}] [{
+    affirm return.entries === set(es, ei, Entry<K, V> { key: k, value: v });
+    affirm size(return.entries) = size(es);
+    affirm firstKeyMatch(return.entries, k) = ei;
+    affirm get(return.entries, ei).value === v;
+}] {
+    n = size(es);
+    e = Entry<K, V> { key: k, value: v };
+    (es2, oldEntry) = listReplace(es, ei, e);
+    affirm firstBadMapEntry(t.hashes, set(es2, ei, oldEntry), sm.slots) = n;
+    ghost dr = ghostVerifyMapAfterReplace(&t.index, &t.hashes, &es2, &sm.slots, ei, &oldEntry);
+    return HashMap<K, V> { tbl: t, entries: es2, slotOf: sm };
+};
+
+fn insertIntoReadyTable<K: Hash, V>(t: TableCore, es: List<Entry<K, V>>, ghost sm: SlotMap, k: K, v: V, h: Int) -> HashMap<K, V> [{
+    affirm h = Hash::hash(k);
+    affirm size(t.index) >= 8;
+    affirm size(es) + 1 < size(t.index);
+    affirm size(sm.slots) = size(es);
+    affirm countOcc(t.index, size(t.index)) = size(es);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(es);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(es)) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, es, sm.slots) = size(es);
+    affirm firstKeyMatch(es, k) = size(es);
+}] [{
+    affirm return.entries === push(es, Entry<K, V> { key: k, value: v });
+    affirm size(return.entries) = size(es) + 1;
+    affirm firstKeyMatch(return.entries, k) = size(es);
+    affirm get(return.entries, size(es)).value === v;
+}] {
+    n = size(es);
+    ghost d0 = firstKeyMatch(&es, &k);
+    ghost prevI = ghostCloneInts(&t.index);
+    ghost prevH = ghostCloneInts(&t.hashes);
+    (t3, slot) = tableInsertStep(t, h, n + 1);
+    affirm countOcc(t3.index, size(t3.index)) = n + 1;
+    ghost newSlots = ghostPushInt(ghostCloneInts(&sm.slots), slot);
+    e2 = Entry<K, V> { key: k, value: v };
+    push(&mut es, e2);
+    affirm firstBadMapEntry(prevH, pop(es), sm.slots) = n;
+    ghost dp = ghostVerifyMapAfterPush(&prevI, &prevH, &t3.index, &t3.hashes, &es, &sm.slots, &newSlots, slot);
+    affirm get(es, n).key === k;
+    affirm firstKeyMatch(es, k) = n;
+    ghost sm3 = mkSlotMap(newSlots);
+    affirm countOcc(t3.index, size(t3.index)) = size(es);
+    return HashMap<K, V> { tbl: t3, entries: es, slotOf: sm3 };
+};
+
+fn insertNewEntry<K: Hash, V>(t: TableCore, es: List<Entry<K, V>>, ghost sm: SlotMap, k: K, v: V, h: Int) -> HashMap<K, V> [{
+    affirm h = Hash::hash(k);
+    affirm size(sm.slots) = size(es);
+    affirm size(es) > 0 => size(t.index) >= 8;
+    affirm size(es) > 0 => size(es) < size(t.index);
+    affirm countOcc(t.index, size(t.index)) = size(es);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(es);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(es)) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, es, sm.slots) = size(es);
+    affirm firstKeyMatch(es, k) = size(es);
+}] [{
+    affirm return.entries === push(es, Entry<K, V> { key: k, value: v });
+    affirm size(return.entries) = size(es) + 1;
+    affirm firstKeyMatch(return.entries, k) = size(es);
+    affirm get(return.entries, size(es)).value === v;
+}] {
+    if size(t.index) < 8 || (size(es) + 1) * 4 > size(t.index) * 3 {
+        curCap = size(t.index);
+        if curCap < 8 {
+            affirm size(es) = 0;
+            (t2, ghost sm2) = rehashTable(&t, 8, size(es), &sm);
+            ghost ts2 = tableSizesEq(&t2);
+            ghost dr2 = lemmaMapRehashInv(&t.index, &t.hashes, &t2.index, &t2.hashes, &es, &sm.slots, &sm2.slots);
+            return insertIntoReadyTable(t2, es, sm2, k, v, h);
+        };
+        affirm size(es) < curCap;
+        newCap = curCap + curCap;
+        affirm size(es) + 1 < newCap;
+        (t2, ghost sm2) = rehashTable(&t, newCap, size(es), &sm);
+        ghost ts2 = tableSizesEq(&t2);
+        ghost dr2 = lemmaMapRehashInv(&t.index, &t.hashes, &t2.index, &t2.hashes, &es, &sm.slots, &sm2.slots);
+        return insertIntoReadyTable(t2, es, sm2, k, v, h);
+    };
+    affirm size(t.index) >= 8;
+    affirm (size(es) + 1) * 4 <= size(t.index) * 3;
+    affirm size(es) + 1 < size(t.index);
+    return insertIntoReadyTable(t, es, sm, k, v, h);
+};
+
+impl<K: Hash, V> HashMap<K, V> {
     fn size(self: &Self) -> Int [{ }] [{ affirm return = size(self.entries); }] {
         return size(self.entries);
     };
@@ -253,61 +1796,283 @@ impl<K, V> HashMap<K, V> {
         return size(self.entries) = 0;
     };
 
-    fn new() -> Self [{ }] [{ affirm size(return) = 0; }] {
-        return Self { index: [], hashes: [], entries: [] };
+    fn new() -> Self [{ }] [{ affirm size(return.entries) = 0; }] {
+        t = tableEmpty();
+        let es: List<Entry<K, V>> = [];
+        ghost slots = ghostZeroInts(0);
+        ghost de = lemmaEmptyMapInv(&t, &es, &slots);
+        ghost sm = mkSlotMap(slots);
+        return Self { tbl: t, entries: es, slotOf: sm };
     };
 
-    fn withCapacity(capacity: Int) -> Self [{ affirm capacity >= 0; }] [{ affirm size(return) = 0; }] {
-        if capacity = 0 { return Self::new(); };
+    fn withCapacity(capacity: Int) -> Self [{ affirm capacity >= 0; }] [{ affirm size(return.entries) = 0; }] {
+        if capacity = 0 {
+            t0 = tableEmpty();
+            let es0: List<Entry<K, V>> = [];
+            ghost slots0 = ghostZeroInts(0);
+            ghost de0 = lemmaEmptyMapInv(&t0, &es0, &slots0);
+            ghost sm0 = mkSlotMap(slots0);
+            return Self { tbl: t0, entries: es0, slotOf: sm0 };
+        };
         need = (capacity * 4) / 3 + 1;
-        cap = nextPow2Map(need);
-        return Self { index: zeroInts(cap), hashes: zeroInts(cap), entries: List::withCapacity(capacity) };
+        cap = nextPow2Table(need);
+        t = tableZero(cap);
+        let es: List<Entry<K, V>> = List::withCapacity(capacity);
+        ghost slots = ghostZeroInts(0);
+        ghost de = lemmaEmptyMapInv(&t, &es, &slots);
+        ghost sm = mkSlotMap(slots);
+        return Self { tbl: t, entries: es, slotOf: sm };
     };
 
     fn clear(self: &mut Self) -> Int writes(self) [{ }] [{ affirm size((*self).entries) = 0; }] {
-        (*self).index = [];
-        (*self).hashes = [];
-        (*self).entries = [];
+        t = tableEmpty();
+        let es: List<Entry<K, V>> = [];
+        ghost slots = ghostZeroInts(0);
+        ghost de = lemmaEmptyMapInv(&t, &es, &slots);
+        ghost sm = mkSlotMap(slots);
+        *self = Self { tbl: t, entries: es, slotOf: sm };
         return 0;
     };
 
     fn reserve(self: &mut Self, additional: Int) -> Int writes(self) [{ affirm additional >= 0; }] [{
+        affirm (*self).entries === old((*self).entries);
         affirm size((*self).entries) = old(size((*self).entries));
     }] {
         if additional = 0 { return 0; };
         target = size((*self).entries) + additional;
-        if target * 4 <= size((*self).index) * 3 && size((*self).hashes) = size((*self).index) { return 0; };
+        if target * 4 <= size((*self).tbl.index) * 3 { return 0; };
+        t0 = tableEmpty();
+        let es0: List<Entry<K, V>> = [];
+        ghost slots0 = ghostZeroInts(0);
+        ghost de0 = lemmaEmptyMapInv(&t0, &es0, &slots0);
+        ghost sm0 = mkSlotMap(slots0);
+        cur = mem::replace(self, Self { tbl: t0, entries: es0, slotOf: sm0 });
+        HashMap { tbl: oldT, entries: es, slotOf: oldSM } = cur;
         need = (target * 4) / 3 + 1;
-        cap = nextPow2Map(need);
-        (ni, nh) = rehashIndex(&(*self).index, &(*self).hashes, cap);
-        (*self).index = ni;
-        (*self).hashes = nh;
+        cap = nextPow2Table(need);
+        (newT, ghost newSM) = rehashTable(&oldT, cap, size(es), &oldSM);
+        ghost ts2 = tableSizesEq(&newT);
+        ghost dr = lemmaMapRehashInv(&oldT.index, &oldT.hashes, &newT.index, &newT.hashes, &es, &oldSM.slots, &newSM.slots);
+        *self = Self { tbl: newT, entries: es, slotOf: newSM };
         return 0;
     };
 
-    // Zero-copy read-only view of the stored entries (preserves encapsulation while avoiding cloning).
     fn entryList(self: &Self) -> &List<Entry<K, V>> from self [{ }] [{ affirm return === self.entries; }] {
         return &self.entries;
     };
 
-    fn entryRef(self: &Self, n: Int) -> &Entry<K, V> from self [{ affirm n >= 0; affirm n < size(self.entries); }] [{ }] {
-        return &get(self.entries, n);
+    fn entryRef(self: &Self, n: Int) -> &Entry<K, V> from self [{ affirm n >= 0; affirm n < size(self.entries); }] [{ affirm *return === get(self.entries, n); }] {
+        es = &self.entries;
+        return &get(*es, n);
     };
 
-    fn valueRefAt(self: &Self, idx: Int) -> &V from self [{ affirm idx >= 0; affirm idx < size(self.entries); }] [{ }] {
+    fn valueRefAt(self: &Self, idx: Int) -> &V from self [{ affirm idx >= 0; affirm idx < size(self.entries); }] [{ affirm *return === get(self.entries, idx).value; }] {
         e = self.entryRef(idx);
         return &(*e).value;
     };
 
     fn valueMutAt(self: &mut Self, idx: Int) -> &mut V from self [{ affirm idx >= 0; affirm idx < size((*self).entries); }] [{ }] {
-        e = &mut get((*self).entries, idx);
+        es = &mut (*self).entries;
+        e = &mut get(*es, idx);
         return &mut (*e).value;
+    };
+
+    fn contains<Q>(self: &Self, k: &Q) -> Bool [{ }] [{
+        affirm return === true => mapEntryOf(self.entries, k) != size(self.entries);
+        affirm return === false => mapEntryOf(self.entries, k) = size(self.entries);
+        affirm mapEntryOf(self.entries, k) != size(self.entries) => return === true;
+        affirm mapEntryOf(self.entries, k) = size(self.entries) => return === false;
+    }] where Q: Hash + Equivalent<K> {
+        i = findEntryMapQ(self, k);
+        if i >= 0 {
+            ghost m = mapEntryOf(&self.entries, k);
+            affirm m != size(self.entries);
+            return true;
+        };
+        ghost m2 = mapEntryOf(&self.entries, k);
+        affirm m2 = size(self.entries);
+        return false;
+    };
+
+    fn lookupIndex<Q>(self: &Self, k: &Q) -> Int [{ }] [{
+        affirm return >= 0 - 1;
+        affirm return < size(self.entries);
+        affirm mapEntryOf(self.entries, k) = size(self.entries) => return = 0 - 1;
+        affirm mapEntryOf(self.entries, k) != size(self.entries) => return >= 0;
+        affirm mapEntryOf(self.entries, k) < size(self.entries) => return = mapEntryOf(self.entries, k);
+        affirm return < 0 => mapEntryOf(self.entries, k) = size(self.entries);
+        affirm return >= 0 => mapEntryOf(self.entries, k) != size(self.entries);
+    }] where Q: Hash + Equivalent<K> {
+        return findEntryMapQ(self, k);
+    };
+
+    fn lookupRef<Q>(self: &Self, k: &Q) -> &V from self [{
+        affirm mapEntryOf(self.entries, k) != size(self.entries);
+    }] [{
+        affirm mapEntryOf(self.entries, k) < size(self.entries) => *return === get(self.entries, mapEntryOf(self.entries, k)).value;
+    }] where Q: Hash + Equivalent<K> {
+        i = findEntryMapQ(self, k);
+        return self.valueRefAt(i);
+    };
+
+    fn lookupRefOr<Q>(self: &Self, k: &Q, fallback: &V) -> &V from (self, fallback) [{ }] [{
+        affirm mapEntryOf(self.entries, k) < size(self.entries) => *return === get(self.entries, mapEntryOf(self.entries, k)).value;
+        affirm mapEntryOf(self.entries, k) = size(self.entries) => *return === *fallback;
+    }] where Q: Hash + Equivalent<K> {
+        i = findEntryMapQ(self, k);
+        if i >= 0 {
+            return self.valueRefAt(i);
+        };
+        return fallback;
+    };
+
+    fn lookupMut<Q>(self: &mut Self, k: &Q) -> &mut V from self [{
+        affirm mapEntryOf((*self).entries, k) != size((*self).entries);
+    }] [{ }] where Q: Hash + Equivalent<K> {
+        i = findEntryMapQ(self, k);
+        return self.valueMutAt(i);
+    };
+
+    ghost fn lemmaKeyEq(self: &Self, k1: &K, k2: &K) -> Int [{
+        affirm k1 = k2;
+    }] [{
+        affirm firstKeyMatch(self.entries, k1) = firstKeyMatch(self.entries, k2);
+        affirm mapEntryOf(self.entries, k1) = mapEntryOf(self.entries, k2);
+    }] {
+        d0 = lemmaFirstKeyMatchCong(&self.entries, k1, k2);
+        fk = firstKeyMatch(&self.entries, k1);
+        if fk < size(self.entries) {
+            d1 = lemmaFindEntryAt(self, k1, fk);
+            dt = Eq::eqTrans(&get(self.entries, fk).key, k1, k2);
+            d2 = lemmaFindEntryAt(self, k2, fk);
+        } else {
+            f1 = firstEquivMatch(&self.entries, k1);
+            if f1 < size(self.entries) {
+                affirm Equivalent::equivalent(k1, get(self.entries, f1).key) === true;
+                affirm k1 = get(self.entries, f1).key;
+                ds1 = Eq::eqSym(k1, &get(self.entries, f1).key);
+                affirm get(self.entries, f1).key != k1;
+            };
+            f2 = firstEquivMatch(&self.entries, k2);
+            if f2 < size(self.entries) {
+                affirm Equivalent::equivalent(k2, get(self.entries, f2).key) === true;
+                affirm k2 = get(self.entries, f2).key;
+                ds2 = Eq::eqSym(k2, &get(self.entries, f2).key);
+                affirm get(self.entries, f2).key != k2;
+            };
+            m1 = mapEntryOf(&self.entries, k1);
+            m2 = mapEntryOf(&self.entries, k2);
+            affirm m1 = size(self.entries);
+            affirm m2 = size(self.entries);
+        };
+        return 0;
+    };
+
+    fn insert(self: &mut Self, k: K, v: V) -> Bool writes(self) [{ }] [{
+        affirm size((*self).entries) >= old(size((*self).entries));
+        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
+        affirm mapEntryOf(old((*self).entries), k) < old(size((*self).entries)) => return === false;
+        affirm mapEntryOf(old((*self).entries), k) < old(size((*self).entries)) => (*self).entries === set(old((*self).entries), mapEntryOf(old((*self).entries), k), Entry<K, V> { key: k, value: v });
+        affirm mapEntryOf(old((*self).entries), k) = old(size((*self).entries)) => return === true;
+        affirm mapEntryOf(old((*self).entries), k) = old(size((*self).entries)) => (*self).entries === push(old((*self).entries), Entry<K, V> { key: k, value: v });
+        affirm mapEntryOf((*self).entries, k) < size((*self).entries);
+        affirm get((*self).entries, mapEntryOf((*self).entries, k)).value === v;
+    }] {
+        h = Hash::hash(k);
+        t0 = tableEmpty();
+        let es0: List<Entry<K, V>> = [];
+        ghost slots0 = ghostZeroInts(0);
+        ghost de0 = lemmaEmptyMapInv(&t0, &es0, &slots0);
+        ghost sm0 = mkSlotMap(slots0);
+        cur = mem::replace(self, Self { tbl: t0, entries: es0, slotOf: sm0 });
+        HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+        s = findSlotMap(&t, &es, &k, h, &sm);
+        if s >= 0 {
+            ghost f0 = firstKeyMatch(&es, &k);
+            affirm f0 < size(es);
+            ei = get(t.index, s) - 1;
+            affirm f0 = ei;
+            ghost dOld = lemmaKeyPresentAt(&t, &es, &sm, &k, ei);
+            *self = insertReplaceEntry(t, es, sm, ei, k, v);
+            ghost df = lemmaFindEntryAt(self, &get((*self).entries, ei).key, ei);
+            return false;
+        };
+        ghost f0 = firstKeyMatch(&es, &k);
+        affirm f0 = size(es);
+        ghost dAbs = lemmaKeyAbsent(&es, &k);
+        nIns = size(es);
+        *self = insertNewEntry(t, es, sm, k, v, h);
+        ghost df = lemmaFindEntryAt(self, &get((*self).entries, nIns).key, nIns);
+        return true;
+    };
+
+    fn insertIfAbsent(self: &mut Self, k: K, v: V) -> Bool writes(self) [{ }] [{
+        affirm size((*self).entries) >= old(size((*self).entries));
+        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
+        affirm mapEntryOf(old((*self).entries), k) < old(size((*self).entries)) => return === false;
+        affirm mapEntryOf(old((*self).entries), k) < old(size((*self).entries)) => (*self).entries === old((*self).entries);
+        affirm mapEntryOf(old((*self).entries), k) = old(size((*self).entries)) => return === true;
+        affirm mapEntryOf(old((*self).entries), k) = old(size((*self).entries)) => (*self).entries === push(old((*self).entries), Entry<K, V> { key: k, value: v });
+        affirm mapEntryOf(old((*self).entries), k) = old(size((*self).entries)) => mapEntryOf((*self).entries, k) = old(size((*self).entries));
+        affirm mapEntryOf(old((*self).entries), k) = old(size((*self).entries)) => get((*self).entries, mapEntryOf((*self).entries, k)).value === v;
+        affirm mapEntryOf((*self).entries, k) < size((*self).entries);
+    }] {
+        h = Hash::hash(k);
+        t0 = tableEmpty();
+        let es0: List<Entry<K, V>> = [];
+        ghost slots0 = ghostZeroInts(0);
+        ghost de0 = lemmaEmptyMapInv(&t0, &es0, &slots0);
+        ghost sm0 = mkSlotMap(slots0);
+        cur = mem::replace(self, Self { tbl: t0, entries: es0, slotOf: sm0 });
+        HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+        s = findSlotMap(&t, &es, &k, h, &sm);
+        if s >= 0 {
+            ghost f0 = firstKeyMatch(&es, &k);
+            affirm f0 < size(es);
+            *self = Self { tbl: t, entries: es, slotOf: sm };
+            ghost df = lemmaFindEntryAt(self, &k, f0);
+            return false;
+        };
+        ghost f0 = firstKeyMatch(&es, &k);
+        affirm f0 = size(es);
+        ghost dAbs = lemmaKeyAbsent(&es, &k);
+        nIns = size(es);
+        *self = insertNewEntry(t, es, sm, k, v, h);
+        ghost df = lemmaFindEntryAt(self, &get((*self).entries, nIns).key, nIns);
+        return true;
+    };
+
+    fn insertIfAbsentBorrowed<Q>(self: &mut Self, k: &Q, v: V) -> Bool writes(self) [{ }] [{
+        affirm size((*self).entries) >= old(size((*self).entries));
+        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
+    }] where Q: Hash + Equivalent<K> + ToOwned<K> {
+        h = Hash::hash(*k);
+        s = findSlotMapQ(&(*self).tbl, &(*self).entries, k, h, &(*self).slotOf);
+        if s >= 0 { return false; };
+        ownedKey = k.toOwned();
+        oh = Hash::hash(&ownedKey);
+        t0 = tableEmpty();
+        let es0: List<Entry<K, V>> = [];
+        ghost slots0 = ghostZeroInts(0);
+        ghost de0 = lemmaEmptyMapInv(&t0, &es0, &slots0);
+        ghost sm0 = mkSlotMap(slots0);
+        cur = mem::replace(self, Self { tbl: t0, entries: es0, slotOf: sm0 });
+        HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+        s2 = findSlotMap(&t, &es, &ownedKey, oh, &sm);
+        if s2 >= 0 {
+            *self = Self { tbl: t, entries: es, slotOf: sm };
+            return false;
+        };
+        ghost f0 = firstKeyMatch(&es, &ownedKey);
+        affirm f0 = size(es);
+        *self = insertNewEntry(t, es, sm, ownedKey, v, oh);
+        return true;
     };
 };
 
 // Higher-order functions over a map, over its dense contiguous `entries`.
 
-fn hashMapForEach<K: Hash + Eq, V, F: Fn(&mut self, &K, &V) -> Int>(m: &HashMap<K, V>, func: &mut F) -> Int [{ }] [{ }] {
+fn hashMapForEach<K: Hash, V, F: Fn(&mut self, &K, &V) -> Int>(m: &HashMap<K, V>, func: &mut F) -> Int [{ }] [{ }] {
     i = 0;
     while i < size(m.entries) [{ affirm i >= 0; affirm i <= size(m.entries); }] shrinks size(m.entries) - i {
         e = &get(m.entries, i);
@@ -317,7 +2082,7 @@ fn hashMapForEach<K: Hash + Eq, V, F: Fn(&mut self, &K, &V) -> Int>(m: &HashMap<
     return size(m.entries);
 };
 
-fn hashMapFold<K: Hash + Eq, V, A, F: Fn(&self, A, &K, &V) -> A>(m: &HashMap<K, V>, init: A, func: &F) -> A [{ }] [{ }] {
+fn hashMapFold<K: Hash, V, A, F: Fn(&self, A, &K, &V) -> A>(m: &HashMap<K, V>, init: A, func: &F) -> A [{ }] [{ }] {
     acc = init;
     i = 0;
     while i < size(m.entries) [{ affirm i >= 0; affirm i <= size(m.entries); }] shrinks size(m.entries) - i {
@@ -328,7 +2093,7 @@ fn hashMapFold<K: Hash + Eq, V, A, F: Fn(&self, A, &K, &V) -> A>(m: &HashMap<K, 
     return acc;
 };
 
-fn hashMapRetainIf<K: Hash + Eq + Clone, V: Clone, F: Fn(&self, &K, &V) -> Bool>(m: &HashMap<K, V>, func: &F) -> HashMap<K, V> [{ }] [{ }] {
+fn hashMapRetainIf<K: Hash + Clone, V: Clone, F: Fn(&self, &K, &V) -> Bool>(m: &HashMap<K, V>, func: &F) -> HashMap<K, V> [{ }] [{ }] {
     out = HashMap::new();
     i = 0;
     while i < size(m.entries) [{ affirm i >= 0; affirm i <= size(m.entries); }] shrinks size(m.entries) - i {
@@ -339,286 +2104,103 @@ fn hashMapRetainIf<K: Hash + Eq + Clone, V: Clone, F: Fn(&self, &K, &V) -> Bool>
     return out;
 };
 
-// Operations requiring no Clone bound on K or V
-impl<K: Hash + Eq, V> HashMap<K, V> {
-    fn contains<Q>(self: &Self, k: &Q) -> Bool [{ }] [{
-        affirm return = (findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0);
-    }] where Q: Hash + Equivalent<K> {
-        return findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0;
-    };
-
-    fn lookupIndex<Q>(self: &Self, k: &Q) -> Int [{ }] [{
-        affirm return >= 0 - 1;
-        affirm return < size(self.entries);
-        affirm return = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-    }] where Q: Hash + Equivalent<K> {
-        return findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-    };
-
-    fn lookupRef<Q>(self: &Self, k: &Q) -> &V from self [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] where Q: Hash + Equivalent<K> {
-        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-        return &get(self.entries, i).value;
-    };
-
-    fn lookupRefOr<Q>(self: &Self, k: &Q, fallback: &V) -> &V from (self, fallback) [{ }] [{ }] where Q: Hash + Equivalent<K> {
-        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-        if i >= 0 { return self.valueRefAt(i); };
-        return fallback;
-    };
-
-    fn lookupMut<Q>(self: &mut Self, k: &Q) -> &mut V from self [{ affirm findEntry((*self).index, (*self).hashes, (*self).entries, k, Hash::hash(k)) >= 0; }] [{ }] where Q: Hash + Equivalent<K> {
-        i = findEntry(&(*self).index, &(*self).hashes, &(*self).entries, k, Hash::hash(k));
-        return self.valueMutAt(i);
-    };
-
-    fn insert(self: &mut Self, k: K, v: V) -> Bool writes(self) [{ }] [{
-        affirm size((*self).entries) >= old(size((*self).entries));
-        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
-    }] {
-        h = Hash::hash(k);
-        s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, &k, h);
-        if s >= 0 {
-            ei = get((*self).index, s) - 1;
-            if ei >= 0 && ei < size((*self).entries) {
-                set(&mut (*self).entries, ei, Entry<K, V> { key: k, value: v });
-                return false;
-            };
-        };
-        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).entries) + 1) * 4 > size((*self).index) * 3 {
-            curCap = size((*self).index);
-            newCap = if curCap < 8 { 8 } else { curCap + curCap };
-            (ni, nh) = rehashIndex(&(*self).index, &(*self).hashes, newCap);
-            (*self).index = ni;
-            (*self).hashes = nh;
-            slot = findInsertSlot(&(*self).index, h);
-            pos = size((*self).entries);
-            push(&mut (*self).entries, Entry<K, V> { key: k, value: v });
-            set(&mut (*self).index, slot, pos + 1);
-            set(&mut (*self).hashes, slot, h);
-            return true;
-        };
-        slot = findInsertSlot(&(*self).index, h);
-        pos = size((*self).entries);
-        push(&mut (*self).entries, Entry<K, V> { key: k, value: v });
-        set(&mut (*self).index, slot, pos + 1);
-        set(&mut (*self).hashes, slot, h);
-        return true;
-    };
-
-    fn insertIfAbsent(self: &mut Self, k: K, v: V) -> Bool writes(self) [{ }] [{
-        affirm size((*self).entries) >= old(size((*self).entries));
-        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
-    }] {
-        h = Hash::hash(k);
-        s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, &k, h);
-        if s >= 0 { return false; };
-        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).entries) + 1) * 4 > size((*self).index) * 3 {
-            curCap = size((*self).index);
-            newCap = if curCap < 8 { 8 } else { curCap + curCap };
-            (ni, nh) = rehashIndex(&(*self).index, &(*self).hashes, newCap);
-            (*self).index = ni;
-            (*self).hashes = nh;
-            slot = findInsertSlot(&(*self).index, h);
-            pos = size((*self).entries);
-            push(&mut (*self).entries, Entry<K, V> { key: k, value: v });
-            set(&mut (*self).index, slot, pos + 1);
-            set(&mut (*self).hashes, slot, h);
-            return true;
-        };
-        slot = findInsertSlot(&(*self).index, h);
-        pos = size((*self).entries);
-        push(&mut (*self).entries, Entry<K, V> { key: k, value: v });
-        set(&mut (*self).index, slot, pos + 1);
-        set(&mut (*self).hashes, slot, h);
-        return true;
-    };
-
-    fn insertIfAbsentBorrowed<Q>(self: &mut Self, k: &Q, v: V) -> Bool writes(self) [{ }] [{
-        affirm size((*self).entries) >= old(size((*self).entries));
-        affirm size((*self).entries) <= old(size((*self).entries)) + 1;
-    }] where Q: Hash + Equivalent<K> + ToOwned<K> {
-        h = Hash::hash(k);
-        s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, k, h);
-        if s >= 0 { return false; };
-        ownedKey = k.toOwned();
-        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).entries) + 1) * 4 > size((*self).index) * 3 {
-            curCap = size((*self).index);
-            newCap = if curCap < 8 { 8 } else { curCap + curCap };
-            (ni, nh) = rehashIndex(&(*self).index, &(*self).hashes, newCap);
-            (*self).index = ni;
-            (*self).hashes = nh;
-            slot = findInsertSlot(&(*self).index, h);
-            pos = size((*self).entries);
-            push(&mut (*self).entries, Entry<K, V> { key: ownedKey, value: v });
-            set(&mut (*self).index, slot, pos + 1);
-            set(&mut (*self).hashes, slot, h);
-            return true;
-        };
-        slot = findInsertSlot(&(*self).index, h);
-        pos = size((*self).entries);
-        push(&mut (*self).entries, Entry<K, V> { key: ownedKey, value: v });
-        set(&mut (*self).index, slot, pos + 1);
-        set(&mut (*self).hashes, slot, h);
-        return true;
-    };
-};
-
-fn entryPairEq<K: Eq, V: Eq>(e: &Entry<K, V>, k: &K, v: &V) -> Bool [{ }] [{
-    affirm return === true => e.key = k;
-    affirm return === true => e.value = v;
-    affirm e.key = k => e.value = v => return === true;
+// Proved O(N) HashMap Eq (zero linear pair-scan fallback: b.lookupIndex is proved complete!).
+ghost fn mapHasEntry<K: Eq, V: Eq>(entries: &List<Entry<K, V>>, k: &K, v: &V) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm return = 1 => firstKeyMatch(entries, k) < size(entries);
+    affirm return = 1 => get(entries, firstKeyMatch(entries, k)).value = v;
+    affirm firstKeyMatch(entries, k) = size(entries) => return = 0;
+    affirm firstKeyMatch(entries, k) < size(entries) => get(entries, firstKeyMatch(entries, k)).value != v => return = 0;
+    affirm firstKeyMatch(entries, k) < size(entries) => get(entries, firstKeyMatch(entries, k)).value = v => return = 1;
 }] {
-    if e.key = k {
-        if e.value = v { return true; };
+    idx = firstKeyMatch(entries, k);
+    if idx < size(entries) {
+        if get(entries, idx).value = v { return 1; };
     };
-    return false;
-};
-
-fn mapPairScanFrom<K: Eq, V: Eq>(entries: &List<Entry<K, V>>, k: &K, v: &V, start: Int) -> Int [{
-    affirm start >= 0; affirm start <= size(entries);
-}] [{
-    affirm return >= start;
-    affirm return <= size(entries);
-    affirm return < size(entries) => get(entries, return).key = k;
-    affirm return < size(entries) => get(entries, return).value = v;
-    affirm start < size(entries) => entryPairEq(get(entries, start), k, v) === true => return = start;
-    affirm start < size(entries) => entryPairEq(get(entries, start), k, v) === false => return = mapPairScanFrom(entries, k, v, start + 1);
-}] shrinks size(entries) - start {
-    if start >= size(entries) { return size(entries); };
-    if entryPairEq(&get(entries, start), k, v) { return start; };
-    return mapPairScanFrom(entries, k, v, start + 1);
-};
-
-ghost fn lemmaMapScanFound<K: Eq, V: Eq>(entries: &List<Entry<K, V>>, k: &K, v: &V, start: Int, idx: Int) -> Int [{
-    affirm start >= 0; affirm start <= idx; affirm idx < size(entries);
-    affirm get(entries, idx).key = k;
-    affirm get(entries, idx).value = v;
-}] [{
-    affirm mapPairScanFrom(entries, k, v, start) < size(entries);
-}] shrinks size(entries) - start {
-    eq0 = entryPairEq(&get(entries, start), k, v);
-    sc = mapPairScanFrom(entries, k, v, start);
-    if eq0 {
-        affirm sc = start;
-        return 0;
-    };
-    if start = idx {
-        affirm eq0 === true;
-        return 0;
-    };
-    d = lemmaMapScanFound(entries, k, v, start + 1, idx);
-    affirm sc = mapPairScanFrom(entries, k, v, start + 1);
     return 0;
 };
 
-fn mapPairIndex<K: Hash + Eq, V: Eq>(m: &HashMap<K, V>, k: &K, v: &V) -> Int [{ }] [{
-    affirm return >= 0 - 1;
-    affirm return < size(m.entries);
-    affirm return >= 0 => get(m.entries, return).key = k;
-    affirm return >= 0 => get(m.entries, return).value = v;
-    affirm return < 0 => mapPairScanFrom(m.entries, k, v, 0) = size(m.entries);
-}] {
-    oi = m.lookupIndex(k);
-    if oi >= 0 && entryPairEq(&get(m.entries, oi), k, v) { return oi; };
-    j = mapPairScanFrom(&m.entries, k, v, 0);
-    if j < size(m.entries) { return j; };
-    return 0 - 1;
-};
-
-fn mapSubFirstMissFrom<K: Hash + Eq, V: Eq>(a: &HashMap<K, V>, b: &HashMap<K, V>, start: Int) -> Int [{
-    affirm start >= 0; affirm start <= size(a.entries);
+ghost fn lemmaMapNotSame<K: Hash, V: Eq>(a: &HashMap<K, V>, b: &HashMap<K, V>, i: Int) -> Int [{
+    affirm i >= 0; affirm i < size(a.entries);
+    affirm mapHasEntry(b.entries, get(a.entries, i).key, get(a.entries, i).value) = 0;
 }] [{
-    affirm return >= start;
-    affirm return <= size(a.entries);
-    affirm return < size(a.entries) => mapPairIndex(b, get(a.entries, return).key, get(a.entries, return).value) < 0;
-    affirm start < size(a.entries) => mapPairIndex(b, get(a.entries, start).key, get(a.entries, start).value) >= 0 => return = mapSubFirstMissFrom(a, b, start + 1);
-    affirm start < size(a.entries) => mapPairIndex(b, get(a.entries, start).key, get(a.entries, start).value) < 0 => return = start;
-}] shrinks size(a.entries) - start {
-    if start >= size(a.entries) { return size(a.entries); };
-    e = &get(a.entries, start);
-    if mapPairIndex(b, &(*e).key, &(*e).value) < 0 { return start; };
-    return mapSubFirstMissFrom(a, b, start + 1);
+    affirm a !== b;
+}] {
+    ts = tableSizesEq(&a.tbl);
+    ok = mapEntryOk(&a.tbl.index, &a.tbl.hashes, &a.entries, &a.slotOf.slots, i);
+    veq = (get(a.entries, i).value = get(a.entries, i).value);
+    affirm veq === true;
+    g = mapHasEntry(&a.entries, &get(a.entries, i).key, &get(a.entries, i).value);
+    affirm g = 1;
+    affirm a.entries !== b.entries;
+    return 0;
 };
 
-fn mapSubFirstMiss<K: Hash + Eq, V: Eq>(a: &HashMap<K, V>, b: &HashMap<K, V>) -> Int [{ }] [{
+fn mapSubFirstMiss<K: Hash, V: Eq>(a: &HashMap<K, V>, b: &HashMap<K, V>) -> Int [{ }] [{
     affirm return >= 0;
     affirm return <= size(a.entries);
-    affirm return = mapSubFirstMissFrom(a, b, 0);
-    affirm return < size(a.entries) => mapPairIndex(b, get(a.entries, return).key, get(a.entries, return).value) < 0;
+    affirm forall j in 0..return: mapHasEntry(b.entries, get(a.entries, j).key, get(a.entries, j).value) = 1;
+    affirm return < size(a.entries) => mapHasEntry(b.entries, get(a.entries, return).key, get(a.entries, return).value) = 0;
+    affirm a === b => return = size(a.entries);
+    affirm return < size(a.entries) => a !== b;
 }] {
-    return mapSubFirstMissFrom(a, b, 0);
-};
-
-ghost fn lemmaMapSubAt<K: Hash + Eq, V: Eq>(a: &HashMap<K, V>, b: &HashMap<K, V>, start: Int, idx: Int) -> Int [{
-    affirm start >= 0; affirm start <= idx; affirm idx < size(a.entries);
-    affirm mapSubFirstMissFrom(a, b, start) = size(a.entries);
-}] [{
-    affirm mapPairIndex(b, get(a.entries, idx).key, get(a.entries, idx).value) >= 0;
-}] shrinks size(a.entries) - start {
-    es = &a.entries;
-    e = &get(*es, start);
-    r = mapPairIndex(b, &(*e).key, &(*e).value);
-    m0 = mapSubFirstMissFrom(a, b, start);
-    if start = idx {
-        if r < 0 { affirm m0 = start; return 0; };
-        return 0;
+    i = 0;
+    while i < size(a.entries) [{
+        affirm i >= 0; affirm i <= size(a.entries);
+        affirm forall j in 0..i: mapHasEntry(b.entries, get(a.entries, j).key, get(a.entries, j).value) = 1;
+    }] shrinks size(a.entries) - i {
+        e = &get(a.entries, i);
+        oi = findEntryMap(b, &(*e).key);
+        if oi >= 0 {
+            if get(b.entries, oi).value = (*e).value {
+                ghost g = mapHasEntry(&b.entries, &(*e).key, &(*e).value);
+                affirm g = 1;
+            } else {
+                ghost g = mapHasEntry(&b.entries, &(*e).key, &(*e).value);
+                affirm g = 0;
+                ghost dn = lemmaMapNotSame(a, b, i);
+                return i;
+            };
+        } else {
+            ghost g = mapHasEntry(&b.entries, &(*e).key, &(*e).value);
+            affirm g = 0;
+            ghost dn = lemmaMapNotSame(a, b, i);
+            return i;
+        };
+        i = i + 1;
     };
-    if r < 0 { affirm m0 = start; return 0; };
-    return lemmaMapSubAt(a, b, start + 1, idx);
+    return size(a.entries);
 };
 
-ghost fn lemmaMapPairFound<K: Hash + Eq, V: Eq>(m: &HashMap<K, V>, idx: Int, k: &K, v: &V) -> Int [{
-    affirm idx >= 0; affirm idx < size(m.entries);
-    affirm get(m.entries, idx).key = k;
-    affirm get(m.entries, idx).value = v;
-}] [{
-    affirm mapPairIndex(m, k, v) >= 0;
-}] {
-    r = mapPairIndex(m, k, v);
-    if r < 0 {
-        d = lemmaMapScanFound(&m.entries, k, v, 0, idx);
-        affirm mapPairScanFrom(m.entries, k, v, 0) < size(m.entries);
-        return 0;
-    };
-    return 0;
-};
-
-ghost fn lemmaMapEqSelf<K: Hash + Eq, V: Eq>(m: &HashMap<K, V>) -> Int [{ }] [{
-    affirm mapSubFirstMiss(m, m) = size(m.entries);
-}] {
-    k = mapSubFirstMiss(m, m);
-    if k < size(m.entries) {
-        d = lemmaMapPairFound(m, k, &get(m.entries, k).key, &get(m.entries, k).value);
-        affirm mapPairIndex(m, get(m.entries, k).key, get(m.entries, k).value) >= 0;
-        return 0;
-    };
-    return 0;
-};
-
-ghost fn lemmaMapSubTrans<K: Hash + Eq, V: Eq>(a: &HashMap<K, V>, m: &HashMap<K, V>, b: &HashMap<K, V>) -> Int [{
+ghost fn lemmaMapSubTrans<K: Hash, V: Eq>(a: &HashMap<K, V>, m: &HashMap<K, V>, b: &HashMap<K, V>) -> Int [{
     affirm mapSubFirstMiss(a, m) = size(a.entries);
     affirm mapSubFirstMiss(m, b) = size(m.entries);
 }] [{
     affirm mapSubFirstMiss(a, b) = size(a.entries);
 }] {
-    k = mapSubFirstMiss(a, b);
-    if k < size(a.entries) {
-        da = lemmaMapSubAt(a, m, 0, k);
-        j = mapPairIndex(m, &get(a.entries, k).key, &get(a.entries, k).value);
-        affirm j >= 0; affirm j < size(m.entries);
-        dm = lemmaMapSubAt(m, b, 0, j);
-        p = mapPairIndex(b, &get(m.entries, j).key, &get(m.entries, j).value);
-        affirm p >= 0; affirm p < size(b.entries);
-        dk = Eq::eqTrans(get(b.entries, p).key, get(m.entries, j).key, get(a.entries, k).key);
-        dv = Eq::eqTrans(get(b.entries, p).value, get(m.entries, j).value, get(a.entries, k).value);
-        df = lemmaMapPairFound(b, p, &get(a.entries, k).key, &get(a.entries, k).value);
-        affirm mapPairIndex(b, get(a.entries, k).key, get(a.entries, k).value) >= 0;
+    d1 = mapSubFirstMiss(a, m);
+    d2 = mapSubFirstMiss(m, b);
+    i = mapSubFirstMiss(a, b);
+    if i < size(a.entries) {
+        g1 = mapHasEntry(&m.entries, &get(a.entries, i).key, &get(a.entries, i).value);
+        affirm g1 = 1;
+        mi = firstKeyMatch(&m.entries, &get(a.entries, i).key);
+        affirm mi < size(m.entries);
+        g2 = mapHasEntry(&b.entries, &get(m.entries, mi).key, &get(m.entries, mi).value);
+        affirm g2 = 1;
+        oi = firstKeyMatch(&b.entries, &get(m.entries, mi).key);
+        affirm oi < size(b.entries);
+        dc = lemmaFirstKeyMatchCong(&b.entries, &get(m.entries, mi).key, &get(a.entries, i).key);
+        dv = Eq::eqTrans(get(b.entries, oi).value, get(m.entries, mi).value, get(a.entries, i).value);
+        g3 = mapHasEntry(&b.entries, &get(a.entries, i).key, &get(a.entries, i).value);
+        affirm g3 = 1;
+        affirm g3 = 0;
         return 0;
     };
     return 0;
 };
 
-impl<K: Hash + Eq, V: Eq> Eq for HashMap<K, V> {
+impl<K: Hash, V: Eq> Eq for HashMap<K, V> {
     fn eq(self: &Self, other: &Self) -> Bool [{ }] [{
         affirm self === other => return === true;
         affirm return === false => self !== other;
@@ -627,63 +2209,80 @@ impl<K: Hash + Eq, V: Eq> Eq for HashMap<K, V> {
         affirm return === true => mapSubFirstMiss(other, self) = size(other.entries);
         affirm size(self.entries) = size(other.entries) => mapSubFirstMiss(self, other) = size(self.entries) => mapSubFirstMiss(other, self) = size(other.entries) => return === true;
     }] {
-        if size(self.entries) != size(other.entries) { affirm self !== other; return false; };
+        if size(self.entries) != size(other.entries) {
+            affirm self !== other;
+            return false;
+        };
         m1 = mapSubFirstMiss(self, other);
         if m1 < size(self.entries) {
-            ghost d1 = lemmaMapEqSelf(self);
             affirm self !== other;
             return false;
         };
         m2 = mapSubFirstMiss(other, self);
         if m2 < size(other.entries) {
-            ghost d2 = lemmaMapEqSelf(other);
             affirm self !== other;
             return false;
         };
         return true;
     };
-
     ghost fn eqSym(self: &Self, other: &Self) -> Int [{ affirm self = other; }] [{ affirm other = self; }] {
         return 0;
     };
-
     ghost fn eqTrans(self: &Self, mid: &Self, other: &Self) -> Int [{ affirm self = mid; affirm mid = other; }] [{ affirm self = other; }] {
-        d1 = lemmaMapSubTrans(self, mid, other);
-        d2 = lemmaMapSubTrans(other, mid, self);
+        g1 = lemmaMapSubTrans(self, mid, other);
+        g2 = lemmaMapSubTrans(other, mid, self);
         return 0;
     };
 };
 
-impl<K: Hash + Eq, V: Clone> HashMap<K, V> {
-    fn valueAt(self: &Self, idx: Int) -> V [{ affirm idx >= 0; affirm idx < size(self.entries); }] [{ }] {
+impl<K: Hash, V: Clone> HashMap<K, V> {
+    fn valueAt(self: &Self, idx: Int) -> V [{ affirm idx >= 0; affirm idx < size(self.entries); }] [{ affirm return === get(self.entries, idx).value; }] {
         return clone(get(self.entries, idx).value);
     };
 
-    fn lookup<Q>(self: &Self, k: &Q, fallback: V) -> V [{ }] [{ }] where Q: Hash + Equivalent<K> {
-        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-        if i >= 0 { return clone(get(self.entries, i).value); };
+    fn lookup<Q>(self: &Self, k: &Q, fallback: V) -> V [{ }] [{
+        affirm mapEntryOf(self.entries, k) < size(self.entries) => return === get(self.entries, mapEntryOf(self.entries, k)).value;
+        affirm mapEntryOf(self.entries, k) = size(self.entries) => return === fallback;
+    }] where Q: Hash + Equivalent<K> {
+        i = findEntryMapQ(self, k);
+        if i >= 0 {
+            return clone(get(self.entries, i).value);
+        };
         return fallback;
     };
 
-    fn get<Q>(self: &Self, k: &Q) -> Option<V> [{ }] [{ }] where Q: Hash + Equivalent<K> {
-        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-        if i >= 0 { return Option::Some { value: clone(get(self.entries, i).value) }; };
+    fn get<Q>(self: &Self, k: &Q) -> Option<V> [{ }] [{
+        affirm mapEntryOf(self.entries, k) < size(self.entries) => return === Option::Some { value: get(self.entries, mapEntryOf(self.entries, k)).value };
+        affirm mapEntryOf(self.entries, k) = size(self.entries) => return === Option::None;
+    }] where Q: Hash + Equivalent<K> {
+        i = findEntryMapQ(self, k);
+        if i >= 0 {
+            return Option::Some { value: clone(get(self.entries, i).value) };
+        };
         return Option::None;
     };
 
-    fn fetch<Q>(self: &Self, k: &Q) -> V [{ affirm findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k)) >= 0; }] [{ }] where Q: Hash + Equivalent<K> {
+    fn fetch<Q>(self: &Self, k: &Q) -> V [{
+        affirm mapEntryOf(self.entries, k) != size(self.entries);
+    }] [{
+        affirm mapEntryOf(self.entries, k) < size(self.entries) => return === get(self.entries, mapEntryOf(self.entries, k)).value;
+    }] where Q: Hash + Equivalent<K> {
         r = self.lookupRef(k);
         return clone(*r);
     };
 
-    fn lookupOrElse<Q, F: Fn(&self) -> V>(self: &Self, k: &Q, fallback: &F) -> V [{ }] [{ }] where Q: Hash + Equivalent<K> {
-        i = findEntry(self.index, self.hashes, self.entries, k, Hash::hash(k));
-        if i >= 0 { return clone(get(self.entries, i).value); };
+    fn lookupOrElse<Q, F: Fn(&self) -> V>(self: &Self, k: &Q, fallback: &F) -> V [{ }] [{
+        affirm mapEntryOf(self.entries, k) < size(self.entries) => return === get(self.entries, mapEntryOf(self.entries, k)).value;
+    }] where Q: Hash + Equivalent<K> {
+        i = findEntryMapQ(self, k);
+        if i >= 0 {
+            return clone(get(self.entries, i).value);
+        };
         return fallback();
     };
 };
 
-impl<K: Clone, V> HashMap<K, V> {
+impl<K: Hash + Clone, V> HashMap<K, V> {
     fn keys(self: &Self) -> List<K> [{ }] [{ affirm size(return) = size(self.entries); }] {
         out = List::withCapacity(size(self.entries));
         i = 0;
@@ -695,7 +2294,7 @@ impl<K: Clone, V> HashMap<K, V> {
     };
 };
 
-impl<K, V: Clone> HashMap<K, V> {
+impl<K: Hash, V: Clone> HashMap<K, V> {
     fn values(self: &Self) -> List<V> [{ }] [{ affirm size(return) = size(self.entries); }] {
         out = List::withCapacity(size(self.entries));
         i = 0;
@@ -707,39 +2306,261 @@ impl<K, V: Clone> HashMap<K, V> {
     };
 };
 
-impl<K: Hash + Eq + Clone, V: Clone> HashMap<K, V> {
+ghost fn ghostCloneEntries<K: Clone, V: Clone>(xs: &List<Entry<K, V>>) -> List<Entry<K, V>> [{ }] [{
+    affirm return === *xs;
+}] {
+    return clone(*xs);
+};
+
+fn removeLastEntry<K: Hash + Clone, V: Clone>(t: TableCore, es: List<Entry<K, V>>, ghost sm: SlotMap, s: Int) -> HashMap<K, V> [{
+    affirm size(sm.slots) = size(es);
+    affirm size(es) >= 1;
+    affirm size(t.index) >= 8;
+    affirm size(es) < size(t.index);
+    affirm countOcc(t.index, size(t.index)) = size(es);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(es);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(es)) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, es, sm.slots) = size(es);
+    affirm s >= 0; affirm s < size(t.index);
+    affirm get(t.index, s) = size(es);
+}] [{
+    affirm size(return.entries) = size(es) - 1;
+    affirm return.entries === pop(es);
+}] {
+    cap = size(t.index);
+    lastIdx = size(es) - 1;
+    ghost oldE = ghostCloneEntries(&es);
+    ghost origI = ghostCloneInts(&t.index);
+    ghost origH = ghostCloneInts(&t.hashes);
+    ghost oldSlots = ghostCloneInts(&sm.slots);
+    TableCore { index: outI, hashes: outH, runLen: origRL } = t;
+    set(&mut outI, s, 0);
+    set(&mut outH, s, 0);
+    ghost dc = lemmaCountOccSet(&origI, &outI, s, size(outI));
+    affirm countOcc(outI, size(outI)) = lastIdx;
+    ghost midSlots = ghostPopInt(sm.slots);
+    ghost dp = lemmaMapPopPrepare(&origI, &outI, &oldSlots, &midSlots, s, lastIdx);
+    ghost midSM = mkSlotMap(ghostCloneInts(&midSlots));
+    ghost snap = mkTableSnap(ghostCloneInts(&origI), ghostCloneInts(&origH), ghostCloneInts(&origRL.lens));
+    (newT, ghost newSM) = backwardShiftTable(&snap, outI, outH, s, lastIdx, midSM);
+    pop(&mut es);
+    ghost df = lemmaMapPopFinish(&origI, &origH, &newT.index, &newT.hashes, &oldE, &es, &oldSlots, &midSlots, &newSM.slots);
+    affirm size(newT.index) = cap;
+    affirm cap >= 8;
+    affirm size(es) < cap;
+    return HashMap<K, V> { tbl: newT, entries: es, slotOf: newSM };
+};
+
+fn finishSwapEntries<K: Hash + Clone, V: Clone>(
+    newT: TableCore, es: List<Entry<K, V>>, ghost newSM: SlotMap,
+    ghost orig: &TableSnap, ghost oldSlots: &SlotMap, ghost midSlots: &SlotMap,
+    ei: Int
+) -> HashMap<K, V> [{
+    affirm size(newT.index) >= 8;
+    affirm size(orig.index) = size(newT.index);
+    affirm size(orig.hashes) = size(orig.index);
+    affirm size(es) >= 2;
+    affirm size(es) < size(newT.index);
+    affirm ei >= 0; affirm ei < size(es) - 1;
+    affirm size(oldSlots.slots) = size(es);
+    affirm size(midSlots.slots) = size(es) - 1;
+    affirm size(newSM.slots) = size(es) - 1;
+    affirm get(midSlots.slots, ei) = get(oldSlots.slots, size(es) - 1);
+    affirm forall j where j >= 0, j < size(es) - 1, j != ei: get(midSlots.slots, j) = get(oldSlots.slots, j);
+    affirm countOcc(newT.index, size(newT.index)) = size(es) - 1;
+    affirm firstBadSlotEntry(orig.index, oldSlots.slots) = size(es);
+    affirm firstBadMapEntry(orig.hashes, es, oldSlots.slots) = size(es);
+    affirm firstBadSlotEntry(newT.index, newSM.slots) = size(es) - 1;
+    affirm firstBadIndexSlot(newT.index, newSM.slots, size(es) - 1) = size(newT.index);
+    affirm firstBadPresHash(orig.hashes, newT.hashes, midSlots.slots, newSM.slots) = size(es) - 1;
+}] [{
+    affirm size(return.entries) = size(es) - 1;
+    affirm return.entries === pop(set(es, ei, get(es, size(es) - 1)));
+}] {
+    lastIdx = size(es) - 1;
+    ghost oldE = ghostCloneEntries(&es);
+    moved = clone(get(es, lastIdx));
+    set(&mut es, ei, moved);
+    pop(&mut es);
+    ghost df = lemmaMapSwapFinish(&orig.index, &orig.hashes, &newT.index, &newT.hashes, &oldE, &es, &oldSlots.slots, &midSlots.slots, &newSM.slots, ei);
+    return HashMap<K, V> { tbl: newT, entries: es, slotOf: newSM };
+};
+
+fn swapPrepareTable(
+    t: TableCore, ghost sm: SlotMap, s: Int, ls: Int, ei: Int, lastIdx: Int
+) -> (List<Int>, List<Int>, ghost TableSnap, ghost SlotMap) [{
+    affirm size(t.index) >= 8;
+    affirm lastIdx >= 1;
+    affirm lastIdx + 1 < size(t.index);
+    affirm ei >= 0; affirm ei < lastIdx;
+    affirm s >= 0; affirm s < size(t.index);
+    affirm ls >= 0; affirm ls < size(t.index);
+    affirm size(sm.slots) = lastIdx + 1;
+    affirm get(t.index, s) = ei + 1;
+    affirm get(t.index, ls) = lastIdx + 1;
+    affirm countOcc(t.index, size(t.index)) = lastIdx + 1;
+    affirm firstBadSlotEntry(t.index, sm.slots) = lastIdx + 1;
+    affirm firstBadIndexSlot(t.index, sm.slots, lastIdx + 1) = size(t.index);
+}] [{
+    affirm size(return.2.index) = size(t.index);
+    affirm size(return.2.hashes) = size(t.index);
+    affirm size(return.2.lens) = size(t.index);
+    affirm return.2.hashes === t.hashes;
+    affirm size(return.0) = size(t.index);
+    affirm size(return.1) = size(t.index);
+    affirm size(return.3.slots) = lastIdx;
+    affirm get(return.3.slots, ei) = get(sm.slots, lastIdx);
+    affirm forall j where j >= 0, j < lastIdx, j != ei: get(return.3.slots, j) = get(sm.slots, j);
+    affirm get(return.2.index, s) > 0;
+    affirm get(return.0, s) = 0;
+    affirm countOcc(return.0, size(t.index)) = lastIdx;
+    affirm forall j where j >= 0, j < size(t.index), j != s: get(return.0, j) = get(return.2.index, j);
+    affirm forall j where j >= 0, j < size(t.index), j != s: get(return.1, j) = get(return.2.hashes, j);
+    affirm firstBadRunSlot(return.2.index, return.2.lens) = size(t.index);
+    affirm firstBadReachSlot(return.2.index, return.2.hashes, return.2.lens) = size(t.index);
+    affirm firstBadSlotEntry(return.2.index, return.3.slots) = lastIdx;
+    affirm firstBadSlotEntry(return.0, return.3.slots) = lastIdx;
+    affirm firstBadIndexSlot(return.0, return.3.slots, lastIdx) = size(t.index);
+}] {
+    cap = size(t.index);
+    ghost origI = ghostCloneInts(&t.index);
+    ghost origH = ghostCloneInts(&t.hashes);
+    ghost oldSlots = ghostCloneInts(&sm.slots);
+    tPatched = patchTableSlot(t, ls, ei + 1);
+    ghost patchedI = ghostCloneInts(&tPatched.index);
+    affirm size(patchedI) = cap;
+    affirm countOcc(patchedI, cap) = lastIdx + 1;
+    TableCore { index: outI, hashes: outH, runLen: patchedRL } = tPatched;
+    set(&mut outI, s, 0);
+    set(&mut outH, s, 0);
+    ghost dc = lemmaCountOccSet(&patchedI, &outI, s, cap);
+    affirm countOcc(outI, cap) = lastIdx;
+    ghost midSlots0 = ghostPopInt(sm.slots);
+    ghost midSlots = ghostSetInt(midSlots0, ei, ls);
+    ghost dp = lemmaMapSwapPrepare(&origI, &patchedI, &outI, &oldSlots, &midSlots, s, ls, ei, lastIdx);
+    affirm get(patchedI, s) = ei + 1;
+    affirm get(patchedI, s) > 0;
+    affirm get(oldSlots, lastIdx) = ls;
+    affirm get(midSlots, ei) = get(oldSlots, lastIdx);
+    ghost midSM = mkSlotMap(midSlots);
+    ghost snap = mkTableSnap(patchedI, origH, patchedRL.lens);
+    affirm size(snap.index) = cap;
+    affirm firstBadSlotEntry(snap.index, midSM.slots) = lastIdx;
+    affirm firstBadSlotEntry(outI, midSM.slots) = lastIdx;
+    affirm firstBadIndexSlot(outI, midSM.slots, lastIdx) = cap;
+    return (outI, outH, ghost snap, ghost midSM);
+};
+
+fn swapShiftTable(
+    t: TableCore, ghost sm: SlotMap, s: Int, ls: Int, ei: Int, lastIdx: Int
+) -> (TableCore, ghost SlotMap, ghost SlotMap) [{
+    affirm size(t.index) >= 8;
+    affirm lastIdx >= 1;
+    affirm lastIdx + 1 < size(t.index);
+    affirm ei >= 0; affirm ei < lastIdx;
+    affirm s >= 0; affirm s < size(t.index);
+    affirm ls >= 0; affirm ls < size(t.index);
+    affirm size(sm.slots) = lastIdx + 1;
+    affirm get(t.index, s) = ei + 1;
+    affirm get(t.index, ls) = lastIdx + 1;
+    affirm countOcc(t.index, size(t.index)) = lastIdx + 1;
+    affirm firstBadSlotEntry(t.index, sm.slots) = lastIdx + 1;
+    affirm firstBadIndexSlot(t.index, sm.slots, lastIdx + 1) = size(t.index);
+}] [{
+    affirm size(return.0.index) = size(t.index);
+    affirm size(return.1.slots) = lastIdx;
+    affirm size(return.2.slots) = lastIdx;
+    affirm get(return.2.slots, ei) = get(sm.slots, lastIdx);
+    affirm forall j where j >= 0, j < lastIdx, j != ei: get(return.2.slots, j) = get(sm.slots, j);
+    affirm countOcc(return.0.index, size(t.index)) = lastIdx;
+    affirm firstBadSlotEntry(return.0.index, return.1.slots) = lastIdx;
+    affirm firstBadIndexSlot(return.0.index, return.1.slots, lastIdx) = size(t.index);
+    affirm firstBadPresHash(t.hashes, return.0.hashes, return.2.slots, return.1.slots) = lastIdx;
+}] {
+    (outI, outH, ghost snap, ghost midSM) = swapPrepareTable(t, sm, s, ls, ei, lastIdx);
+    ghost midSM2 = ghostCloneSlotMap(&midSM);
+    (newT, ghost newSM) = backwardShiftTable(&snap, outI, outH, s, lastIdx, midSM);
+    return (newT, ghost newSM, ghost midSM2);
+};
+
+fn removeSwapEntry<K: Hash + Clone, V: Clone>(t: TableCore, es: List<Entry<K, V>>, ghost sm: SlotMap, s: Int, ei: Int) -> HashMap<K, V> [{
+    affirm size(sm.slots) = size(es);
+    affirm size(es) >= 2;
+    affirm size(t.index) >= 8;
+    affirm size(es) < size(t.index);
+    affirm countOcc(t.index, size(t.index)) = size(es);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(es);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(es)) = size(t.index);
+    affirm firstBadMapEntry(t.hashes, es, sm.slots) = size(es);
+    affirm s >= 0; affirm s < size(t.index);
+    affirm ei >= 0; affirm ei < size(es) - 1;
+    affirm get(t.index, s) = ei + 1;
+}] [{
+    affirm size(return.entries) = size(es) - 1;
+    affirm return.entries === pop(set(es, ei, get(es, size(es) - 1)));
+}] {
+    lastIdx = size(es) - 1;
+    ghost origI = ghostCloneInts(&t.index);
+    ghost origH = ghostCloneInts(&t.hashes);
+    ghost oldSlots = ghostCloneInts(&sm.slots);
+    ghost okLast = mapEntryOk(&origI, &origH, &es, &oldSlots, lastIdx);
+    lh = Hash::hash(get(es, lastIdx).key);
+    ls = findIndexPos(&t, lh, lastIdx, size(es), &sm);
+    (newT, ghost newSM, ghost midSM) = swapShiftTable(t, sm, s, ls, ei, lastIdx);
+    ghost origSnap = mkTableSnap(origI, origH, ghostZeroInts(0));
+    ghost oldSM = mkSlotMap(oldSlots);
+    return finishSwapEntries(newT, es, newSM, &origSnap, &oldSM, &midSM, ei);
+};
+
+impl<K: Hash + Clone, V: Clone> HashMap<K, V> {
     fn remove<Q>(self: &mut Self, k: &Q) -> Bool writes(self) [{ }] [{
         affirm size((*self).entries) <= old(size((*self).entries));
         affirm size((*self).entries) >= old(size((*self).entries)) - 1;
+        affirm mapEntryOf(old((*self).entries), k) = old(size((*self).entries)) => return === false;
+        affirm mapEntryOf(old((*self).entries), k) = old(size((*self).entries)) => (*self).entries === old((*self).entries);
+        affirm mapEntryOf(old((*self).entries), k) != old(size((*self).entries)) => return === true;
+        affirm mapEntryOf(old((*self).entries), k) != old(size((*self).entries)) => size((*self).entries) = old(size((*self).entries)) - 1;
+        affirm mapEntryOf(old((*self).entries), k) < old(size((*self).entries)) => mapEntryOf((*self).entries, k) = size((*self).entries);
     }] where Q: Hash + Equivalent<K> {
-        h = Hash::hash(k);
-        s = findSlot(&(*self).index, &(*self).hashes, &(*self).entries, k, h);
-        if s < 0 { return false; };
-        cap = size((*self).index);
-        if cap < 1 || size((*self).hashes) != cap { return false; };
-        ei = get((*self).index, s) - 1;
-        if ei < 0 || ei >= size((*self).entries) { return false; };
-        lastIdx = size((*self).entries) - 1;
-        if ei = lastIdx {
-            oldI = mem::replace(&mut (*self).index, []);
-            oldH = mem::replace(&mut (*self).hashes, []);
-            (ni, nh) = backwardShiftMap(oldI, oldH, s);
-            (*self).index = ni;
-            (*self).hashes = nh;
-            pop(&mut (*self).entries);
+        h = Hash::hash(*k);
+        t0 = tableEmpty();
+        let es0: List<Entry<K, V>> = [];
+        ghost slots0 = ghostZeroInts(0);
+        ghost de0 = lemmaEmptyMapInv(&t0, &es0, &slots0);
+        ghost sm0 = mkSlotMap(slots0);
+        cur = mem::replace(self, Self { tbl: t0, entries: es0, slotOf: sm0 });
+        HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+        s = findSlotMapQ(&t, &es, k, h, &sm);
+        if s < 0 {
+            ghost f0 = firstEquivMatch(&es, k);
+            affirm f0 = size(es);
+            ghost me0 = mapEntryOf(&es, k);
+            affirm me0 = size(es);
+            *self = Self { tbl: t, entries: es, slotOf: sm };
+            return false;
+        };
+        ghost f1 = firstEquivMatch(&es, k);
+        affirm f1 < size(es);
+        ghost me1 = mapEntryOf(&es, k);
+        affirm me1 != size(es);
+        ei = get(t.index, s) - 1;
+        affirm ei >= 0;
+        affirm ei < size(es);
+        ghost oldEs = ghostCloneEntries(&es);
+        affirm Hash::hash(get(oldEs, ei).key) = Hash::hash(k);
+        affirm Equivalent::equivalent(k, get(oldEs, ei).key) === true;
+        lastIdx = size(es) - 1;
+        if ei < lastIdx {
+            affirm size(es) >= 2;
+            *self = removeSwapEntry(t, es, sm, s, ei);
+            ghost drs = lemmaEquivRemovedSwapIf(&oldEs, &(*self).entries, ei, k);
             return true;
         };
-        lh = Hash::hash(get((*self).entries, lastIdx).key);
-        ls = findIndexPos(&(*self).index, lh, lastIdx);
-        oldI = mem::replace(&mut (*self).index, []);
-        oldH = mem::replace(&mut (*self).hashes, []);
-        oldI = patchSlotMap(oldI, ls, ei + 1);
-        (ni, nh) = backwardShiftMap(oldI, oldH, s);
-        (*self).index = ni;
-        (*self).hashes = nh;
-        moved = clone(get((*self).entries, lastIdx));
-        set(&mut (*self).entries, ei, moved);
-        pop(&mut (*self).entries);
+        affirm ei = lastIdx;
+        affirm Hash::hash(get(oldEs, size(oldEs) - 1).key) = Hash::hash(k);
+        affirm Equivalent::equivalent(k, get(oldEs, size(oldEs) - 1).key) === true;
+        *self = removeLastEntry(t, es, sm, s);
+        ghost drp = lemmaEquivRemovedPopIf(&oldEs, &(*self).entries, k);
         return true;
     };
 
@@ -748,29 +2569,26 @@ impl<K: Hash + Eq + Clone, V: Clone> HashMap<K, V> {
     };
 };
 
-
-// Borrowed Str lookups for HashMap<String, V> (H7: zero allocation, shared hashBytes).
+// Borrowed Str lookups for HashMap<String, V> (zero allocation, shared hashBytes).
 fn hashMapLookupIndexStr<'a, V>(m: &HashMap<String, V>, k: Str<'a>) -> Int [{ }] [{
     affirm return >= 0 - 1;
     affirm return < size(m.entries);
 }] {
-    cap = size(m.index);
-    if cap <= 0 || size(m.hashes) != cap { return 0 - 1; };
-    h = Hash::hash(k);
-    slot = intrinsic::bitAnd(h, cap - 1);
-    if slot < 0 || slot >= cap { slot = 0; };
+    cap = size(m.tbl.index);
+    if cap <= 0 { return 0 - 1; };
+    h = Hash::hash(&k);
+    slot = slotStart(h, cap);
     step = 0;
-    while step < cap [{ affirm cap > 0; affirm step >= 0; affirm step <= cap; affirm slot >= 0; affirm slot < cap; affirm cap = size(m.index); affirm cap = size(m.hashes); }] shrinks cap - step {
-        raw = get(m.index, slot);
+    while step < cap [{ affirm cap > 0; affirm step >= 0; affirm step <= cap; affirm slot >= 0; affirm slot < cap; affirm cap = size(m.tbl.index); }] shrinks cap - step {
+        raw = get(m.tbl.index, slot);
         if raw = 0 { return 0 - 1; };
-        if get(m.hashes, slot) = h {
+        if get(m.tbl.hashes, slot) = h {
             ei = raw - 1;
             if ei >= 0 && ei < size(m.entries) {
                 if get(m.entries, ei).key.eqStr(k) { return ei; };
             };
         };
-        slot = slot + 1;
-        if slot >= cap { slot = 0; };
+        slot = nextSlot(cap, slot);
         step = step + 1;
     };
     return 0 - 1;
@@ -782,18 +2600,24 @@ fn hashMapContainsStr<'a, V>(m: &HashMap<String, V>, k: Str<'a>) -> Bool [{ }] [
 
 fn hashMapLookupRefStr<'a, V>(m: &HashMap<String, V>, k: Str<'a>) -> &V from m [{ affirm hashMapLookupIndexStr(m, k) >= 0; }] [{ }] {
     idx = hashMapLookupIndexStr(m, k);
-    return m.valueRefAt(idx);
+    es = &m.entries;
+    e = &get(*es, idx);
+    return &(*e).value;
 };
 
 fn hashMapLookupRefOrStr<'a, V>(m: &HashMap<String, V>, k: Str<'a>, fallback: &V) -> &V from (m, fallback) [{ }] [{ }] {
     idx = hashMapLookupIndexStr(m, k);
-    if idx >= 0 { return m.valueRefAt(idx); };
+    if idx >= 0 {
+        es = &m.entries;
+        e = &get(*es, idx);
+        return &(*e).value;
+    };
     return fallback;
 };
 
 fn hashMapLookupStr<'a, V: Clone>(m: &HashMap<String, V>, k: Str<'a>, fallback: V) -> V [{ }] [{ }] {
     idx = hashMapLookupIndexStr(m, k);
-    if idx >= 0 { r = m.valueRefAt(idx); return clone(*r); };
+    if idx >= 0 { return clone(get(m.entries, idx).value); };
     return fallback;
 };
 
@@ -802,23 +2626,21 @@ fn hashMapLookupIndexStaticStr<'a, V>(m: &HashMap<Str<'static>, V>, k: Str<'a>) 
     affirm return >= 0 - 1;
     affirm return < size(m.entries);
 }] {
-    cap = size(m.index);
-    if cap <= 0 || size(m.hashes) != cap { return 0 - 1; };
-    h = Hash::hash(k);
-    slot = intrinsic::bitAnd(h, cap - 1);
-    if slot < 0 || slot >= cap { slot = 0; };
+    cap = size(m.tbl.index);
+    if cap <= 0 { return 0 - 1; };
+    h = Hash::hash(&k);
+    slot = slotStart(h, cap);
     step = 0;
-    while step < cap [{ affirm cap > 0; affirm step >= 0; affirm step <= cap; affirm slot >= 0; affirm slot < cap; affirm cap = size(m.index); affirm cap = size(m.hashes); }] shrinks cap - step {
-        raw = get(m.index, slot);
+    while step < cap [{ affirm cap > 0; affirm step >= 0; affirm step <= cap; affirm slot >= 0; affirm slot < cap; affirm cap = size(m.tbl.index); }] shrinks cap - step {
+        raw = get(m.tbl.index, slot);
         if raw = 0 { return 0 - 1; };
-        if get(m.hashes, slot) = h {
+        if get(m.tbl.hashes, slot) = h {
             ei = raw - 1;
             if ei >= 0 && ei < size(m.entries) {
-                if (*m.entryRef(ei)).key.same(k) { return ei; };
+                if get(m.entries, ei).key.same(k) { return ei; };
             };
         };
-        slot = slot + 1;
-        if slot >= cap { slot = 0; };
+        slot = nextSlot(cap, slot);
         step = step + 1;
     };
     return 0 - 1;
@@ -826,34 +2648,20 @@ fn hashMapLookupIndexStaticStr<'a, V>(m: &HashMap<Str<'static>, V>, k: Str<'a>) 
 
 fn hashMapLookupRefOrStaticStr<'a, V>(m: &HashMap<Str<'static>, V>, k: Str<'a>, fallback: &V) -> &V from (m, fallback) [{ }] [{ }] {
     idx = hashMapLookupIndexStaticStr(m, k);
-    if idx >= 0 { return m.valueRefAt(idx); };
+    if idx >= 0 {
+        es = &m.entries;
+        e = &get(*es, idx);
+        return &(*e).value;
+    };
     return fallback;
 };
 
 // Conditionally-owned insert: zero-alloc on hit, allocates String key only when absent.
-fn hashMapInsertIfAbsentStr<'a, V>(m: &mut HashMap<String, V>, k: Str<'a>, v: V) -> Bool writes(m) [{ }] [{
+// V: Clone keeps this a bounded MirCopies template so it can delegate to HashMap::insertIfAbsent.
+fn hashMapInsertIfAbsentStr<'a, V: Clone>(m: &mut HashMap<String, V>, k: Str<'a>, v: V) -> Bool writes(m) [{ }] [{
     affirm size((*m).entries) >= old(size((*m).entries));
     affirm size((*m).entries) <= old(size((*m).entries)) + 1;
 }] {
     if hashMapLookupIndexStr(m, k) >= 0 { return false; };
-    h = Hash::hash(k);
-    if size((*m).index) = 0 || size((*m).hashes) != size((*m).index) || (size((*m).entries) + 1) * 4 > size((*m).index) * 3 {
-        curCap = size((*m).index);
-        newCap = if curCap < 8 { 8 } else { curCap + curCap };
-        (ni, nh) = rehashIndex(&(*m).index, &(*m).hashes, newCap);
-        (*m).index = ni;
-        (*m).hashes = nh;
-        slot = findInsertSlot(&(*m).index, h);
-        pos = size((*m).entries);
-        push(&mut (*m).entries, Entry<String, V> { key: k.toString(), value: v });
-        set(&mut (*m).index, slot, pos + 1);
-        set(&mut (*m).hashes, slot, h);
-        return true;
-    };
-    slot = findInsertSlot(&(*m).index, h);
-    pos = size((*m).entries);
-    push(&mut (*m).entries, Entry<String, V> { key: k.toString(), value: v });
-    set(&mut (*m).index, slot, pos + 1);
-    set(&mut (*m).hashes, slot, h);
-    return true;
+    return m.insertIfAbsent(k.toString(), v);
 };

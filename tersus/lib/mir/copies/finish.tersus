@@ -675,8 +675,8 @@ fn closeStubDispatch(fun: FullFunction, index: &HashMap<String, HashSet<String>>
     m = FnMeta { hasDispatch: true, dispatchTargets: dt, ..fun.meta };
     return FullFunction { meta: m, ..fun };
 };
-fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, madeInvs: &List<FullRecord>, dispatch: List<DispatchEdge>) -> FullProgram ~ {
-    ix = finishIndex(&program); kept = retained(&program, &ix, used, made); stubs = emptyFinishFunctions();
+fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: List<CopyMade>, madeInvs: &List<FullRecord>, dispatch: List<DispatchEdge>) -> FullProgram ~ {
+    ix = finishIndex(&program); kept = retained(&program, &ix, used, &made); stubs = emptyFinishFunctions();
     keptRoots = roots;
     for b in &program.bounded {
         if isStubFn(&program, &ix, &b.name) {
@@ -708,9 +708,90 @@ fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &Ha
         if sIdx >= 0 { generic.insert(clone(n), clone(*stubs.valueRefAt(sIdx))); }
         else { generic.insert(clone(n), noFunction()); };
     };
+    program.functions = [];
+    stubs = emptyFinishFunctions();
     return finishWithGenerics(program, &ix, &kept, keptRoots, entry, made, madeInvs, &invTargets, generic, generated.arena, generated.variadic, dispatchIndex(&dispatch));
 };
-fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: &List<CopyMade>, madeInvs: &List<FullRecord>, invTargets: &HashMap<String, String>, generic: HashMap<String,FullFunction>, arena: List<AstNode>, variadic: Bool, dispatch: HashMap<String, HashSet<String>>) -> FullProgram ~ {
+fn populateMadeCopies(
+    madeIn: List<CopyMade>,
+    kept: &HashSet<String>,
+    defs: &mut List<DefEntry>,
+    fnDefIdx: &mut HashMap<String, Int>,
+    ghostFnNames: &mut HashSet<String>,
+    outGhostFns: &mut List<FullRecord>,
+    markers: &mut HashSet<String>,
+    names: &mut HashSet<String>,
+    keptCopies: &mut HashSet<String>,
+    fnIdx: &mut HashMap<String, Int>,
+    fnPool: &mut List<FullFunction>
+) -> Int ~ {
+    madeRem = madeIn;
+    revMade = List::withCapacity(size(&madeRem));
+    while size(&madeRem) > 0 [{ affirm size(madeRem) >= 0; }] shrinks size(madeRem) {
+        (madeRem2, m) = listPopValue(madeRem);
+        madeRem = madeRem2;
+        revMade.push(m);
+    };
+    let checkImplPairs: List<(String, String)> = [];
+    while size(&revMade) > 0 [{ affirm size(revMade) >= 0; }] shrinks size(revMade) {
+        (revMade2, m) = listPopValue(revMade);
+        revMade = revMade2;
+        n = functionName(&m.fun); (*markers).insertBorrowed(&n); (*names).insertBorrowed(&n);
+        if size(&m.implCopyName.bytes) > 0 { checkImplPairs.push((clone(n), m.implCopyName)); };
+        covered = HashSet::contains(kept, &m.generic);
+        if covered { (*keptCopies).insertBorrowed(&n); };
+        did = registerMonoFnDef(defs, fnDefIdx, &n, &m.generic, defKindFromFnKind(m.fun.meta.kind));
+        if HashSet::contains(ghostFnNames, &m.generic) {
+            if did >= 0 && did < size(defs) {
+                curG = clone(get(*defs, did));
+                (*defs).set(did, DefEntry { isGhost: true, ..curG });
+            };
+            if (*ghostFnNames).insertBorrowed(&n) {
+                (*outGhostFns).push(FullRecord { name: clone(n), defId: did, tokens: [word(String::fromStr("ghostfn")), name(clone(n))] });
+            };
+        };
+        mf = m.fun;
+        mf.defId = did;
+        mf.meta.defId = did;
+        mf.meta.isCopy = true;
+        (*fnIdx).insert(n, size(fnPool));
+        (*fnPool).push(mf);
+        lRem = m.lifted;
+        revLifted = List::withCapacity(size(&lRem));
+        while size(&lRem) > 0 [{ affirm size(lRem) >= 0; }] shrinks size(lRem) {
+            (lRem2, l) = listPopValue(lRem);
+            lRem = lRem2;
+            revLifted.push(l);
+        };
+        li = 0;
+        while size(&revLifted) > 0 [{ affirm size(revLifted) >= 0; affirm li >= 0; }] shrinks size(revLifted) {
+            (revLifted2, l) = listPopValue(revLifted);
+            revLifted = revLifted2;
+            ln = functionName(&l); (*names).insertBorrowed(&ln);
+            if covered { (*keptCopies).insertBorrowed(&ln); };
+            lOrig = if li < size(&m.liftedOrigNames) { clone(get(&m.liftedOrigNames, li)) } else { clone(m.generic) };
+            ldid = registerMonoFnDef(defs, fnDefIdx, &ln, &lOrig, defKindFromFnKind(l.meta.kind));
+            l.defId = ldid;
+            l.meta.defId = ldid;
+            l.meta.isCopy = true;
+            (*fnIdx).insert(ln, size(fnPool));
+            (*fnPool).push(l);
+            li = li + 1;
+        };
+    };
+    // Wire TraitCheck copy DefEntries to their corresponding TraitImpl copy DefEntries.
+    for pair in &checkImplPairs {
+        cIdx = (*fnDefIdx).lookupIndex(&pair.0);
+        checkId = if cIdx >= 0 { *(*fnDefIdx).valueRefAt(cIdx) } else { 0 - 1 };
+        implId = HashMap::lookup(fnDefIdx, &pair.1, 0 - 1);
+        if checkId >= 0 && checkId < size(defs) && implId >= 0 && implId < size(defs) {
+            cur = clone(get(*defs, checkId));
+            (*defs).set(checkId, DefEntry { targetDef: implId, ..cur });
+        };
+    };
+    return 0;
+};
+fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, madeIn: List<CopyMade>, madeInvs: &List<FullRecord>, invTargets: &HashMap<String, String>, generic: HashMap<String,FullFunction>, arena: List<AstNode>, variadic: Bool, dispatch: HashMap<String, HashSet<String>>) -> FullProgram ~ {
     list = if variadic { defNameByLangItem(&program.defs, LangItem::ListLiteral) } else { String::new() };
     defs = mem::replace(&mut program.defs, []);
     sysAlloc = defNameByLangItem(&defs, LangItem::SystemAllocator);
@@ -740,8 +821,9 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
     let ghostFnNames: HashSet<String> = HashSet::new();
     for gf in &outGhostFns { ghostFnNames.insertBorrowed(&gf.name); };
     fnPool = roots;
-    let fnIdx: HashMap<String, Int> = HashMap::withCapacity(size(&fnPool) + size(made) + 16);
-    let markers: HashSet<String> = HashSet::new(); let names: HashSet<String> = HashSet::withCapacity(size(&fnPool) + size(made) + 16); let keptCopies: HashSet<String> = HashSet::new();
+    nMade = size(&madeIn);
+    let fnIdx: HashMap<String, Int> = HashMap::withCapacity(size(&fnPool) + nMade + 16);
+    let markers: HashSet<String> = HashSet::new(); let names: HashSet<String> = HashSet::withCapacity(size(&fnPool) + nMade + 16); let keptCopies: HashSet<String> = HashSet::new();
     for fi in 0..size(&fnPool) {
         f = &get(fnPool, fi);
         n = functionName(f);
@@ -749,50 +831,7 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
         names.insertBorrowed(&n);
         if HashMap::contains(ix.bounded, &n) { markers.insert(n); };
     };
-    for mi in 0..size(made) {
-        m = &get(*made, mi);
-        n = functionName(&(*m).fun); markers.insertBorrowed(&n); names.insertBorrowed(&n);
-        covered = HashSet::contains(kept, &(*m).generic);
-        if covered { keptCopies.insertBorrowed(&n); };
-        did = registerMonoFnDef(&mut defs, &mut fnDefIdx, &n, &(*m).generic, defKindFromFnKind((*m).fun.meta.kind));
-        if HashSet::contains(&ghostFnNames, &(*m).generic) {
-            if did >= 0 && did < size(&defs) {
-                curG = clone(get(&defs, did));
-                defs.set(did, DefEntry { isGhost: true, ..curG });
-            };
-            if ghostFnNames.insertBorrowed(&n) {
-                outGhostFns.push(FullRecord { name: clone(n), defId: did, tokens: [word(String::fromStr("ghostfn")), name(clone(n))] });
-            };
-        };
-        mfMeta = FnMeta { defId: did, isCopy: true, ..clone((*m).fun.meta) };
-        mf = FullFunction { defId: did, meta: mfMeta, ..clone((*m).fun) };
-        fnIdx.insert(n, size(&fnPool));
-        fnPool.push(mf);
-        for li in 0..size(&(*m).lifted) {
-            l = &get((*m).lifted, li);
-            ln = functionName(l); names.insertBorrowed(&ln);
-            if covered { keptCopies.insertBorrowed(&ln); };
-            lOrig = if li < size(&(*m).liftedOrigNames) { clone(get(&(*m).liftedOrigNames, li)) } else { clone((*m).generic) };
-            ldid = registerMonoFnDef(&mut defs, &mut fnDefIdx, &ln, &lOrig, defKindFromFnKind((*l).meta.kind));
-            lm = FnMeta { defId: ldid, isCopy: true, ..clone((*l).meta) };
-            fnIdx.insert(ln, size(&fnPool));
-            fnPool.push(FullFunction { defId: ldid, meta: lm, ..clone(*l) });
-        };
-    };
-    // Wire TraitCheck copy DefEntries to their corresponding TraitImpl copy DefEntries.
-    for mi in 0..size(made) {
-        m = &get(*made, mi);
-        if size(&(*m).implCopyName.bytes) > 0 {
-            checkName = textStrAt(&(*m).fun.header, 1);
-            cIdx = fnDefIdx.lookupIndex(&checkName);
-            checkId = if cIdx >= 0 { *fnDefIdx.valueRefAt(cIdx) } else { 0 - 1 };
-            implId = HashMap::lookup(&fnDefIdx, &(*m).implCopyName, 0 - 1);
-            if checkId >= 0 && checkId < size(&defs) && implId >= 0 && implId < size(&defs) {
-                cur = clone(get(&defs, checkId));
-                defs.set(checkId, DefEntry { targetDef: implId, ..cur });
-            };
-        };
-    };
+    dPopMade = populateMadeCopies(madeIn, kept, &mut defs, &mut fnDefIdx, &mut ghostFnNames, &mut outGhostFns, &mut markers, &mut names, &mut keptCopies, &mut fnIdx, &mut fnPool);
     for n in HashMap::keys(&generic) {
         names.insertBorrowed(n);
         if HashMap::contains(&ix.bounded, &n) || !HashMap::contains(&ix.functions, &n) { markers.insertBorrowed(n); };
@@ -857,15 +896,16 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
     };
     outInvs = [];
     let seenInvs: HashSet<String> = HashSet::new();
-    for invRow in &program.invariants {
-        rn = namedPayload(arena, clone(invRow.tokens), invTargets);
-        arena = rn.arena;
-        outInvs.push(FullRecord { name: clone(invRow.name), defId: invRow.defId, tokens: rn.row });
-        seenInvs.insertBorrowed(&invRow.name);
-    };
     for mInv in madeInvs {
         if seenInvs.insertBorrowed(&mInv.name) {
             outInvs.push(clone(mInv));
+        };
+    };
+    for invRow in &program.invariants {
+        if seenInvs.insertBorrowed(&invRow.name) {
+            rn = namedPayload(arena, clone(invRow.tokens), invTargets);
+            arena = rn.arena;
+            outInvs.push(FullRecord { name: clone(invRow.name), defId: invRow.defId, tokens: rn.row });
         };
     };
     program.defs = defs;

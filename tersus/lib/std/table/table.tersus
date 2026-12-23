@@ -1,0 +1,2710 @@
+// Shared proved zero-forall open-addressing table core for HashMap<K, V> and HashSet<K>.
+// Uses linear probing with Knuth Algorithm R backward-shift deletion (no tombstones) and
+// zero `forall`s in `TableCore`'s invariant (backed by scalar `firstBad*` witnesses).
+import std::core::types { List };
+import std::core::ownership { Clone };
+
+ghost struct SlotMap {
+    pub slots: List<Int>,
+};
+
+ghost fn ghostCloneSlotMap(s: &SlotMap) -> SlotMap [{ }] [{
+    affirm return === *s;
+}] {
+    return SlotMap { slots: clone(s.slots) };
+};
+
+ghost struct TableSnap {
+    pub index: List<Int>,
+    pub hashes: List<Int>,
+    pub lens: List<Int>,
+};
+
+ghost fn mkTableSnap(index: List<Int>, hashes: List<Int>, lens: List<Int>) -> TableSnap [{ }] [{
+    affirm return.index === index;
+    affirm return.hashes === hashes;
+    affirm return.lens === lens;
+}] {
+    return TableSnap { index: index, hashes: hashes, lens: lens };
+};
+
+ghost fn mkSlotMap(slots: List<Int>) -> SlotMap [{ }] [{ affirm return.slots === slots; }] {
+    return SlotMap { slots: slots };
+};
+
+ghost fn ghostGetInt(xs: &List<Int>, i: Int) -> Int [{ affirm i >= 0; affirm i < size(xs); }] [{ affirm return = get(xs, i); }] {
+    return get(xs, i);
+};
+
+ghost fn ghostCloneInts(xs: &List<Int>) -> List<Int> [{ }] [{ affirm return === xs; }] {
+    return clone(*xs);
+};
+
+ghost fn ghostSetInt(xs: List<Int>, pos: Int, v: Int) -> List<Int> [{ affirm pos >= 0; affirm pos < size(xs); }] [{
+    affirm size(return) = size(xs);
+    affirm get(return, pos) = v;
+    affirm forall j where j >= 0, j < size(xs), j != pos: get(return, j) = get(xs, j);
+}] {
+    set(&mut xs, pos, v);
+    return xs;
+};
+
+ghost struct RunLen {
+    pub lens: List<Int>,
+};
+
+ghost fn ghostCloneRunLen(r: &RunLen) -> RunLen [{ }] [{
+    affirm return === *r;
+}] {
+    return RunLen { lens: clone(r.lens) };
+};
+
+fn nextPow2Table(minCap: Int) -> Int [{ affirm minCap >= 1; }] [{ affirm return >= 8; affirm return >= minCap; }] {
+    cap = 8;
+    while cap < minCap && cap <= 2305843009213693952 [{ affirm cap >= 8; }] shrinks minCap - cap {
+        cap = cap + cap;
+    };
+    if cap < minCap { return minCap; };
+    return cap;
+};
+
+fn zeroInts(n: Int) -> List<Int> [{ affirm n >= 0; }] [{
+    affirm size(return) = n;
+    affirm forall j in 0..n: get(return, j) = 0;
+}] {
+    out = List::withCapacity(n);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; affirm forall j in 0..i: get(out, j) = 0; }] shrinks n - i {
+        push(&mut out, 0);
+        i = i + 1;
+    };
+    return out;
+};
+
+fn slotStart(h: Int, cap: Int) -> Int [{ affirm h >= 0; affirm cap >= 1; }] [{
+    affirm return >= 0;
+    affirm return < cap;
+}] {
+    idx = intrinsic::bitAnd(h, cap - 1);
+    if idx < 0 || idx >= cap { return 0; };
+    return idx;
+};
+
+fn nextSlot(cap: Int, s: Int) -> Int [{ affirm cap >= 1; affirm s >= 0; affirm s < cap; }] [{
+    affirm return >= 0;
+    affirm return < cap;
+    affirm s + 1 < cap => return = s + 1;
+    affirm s + 1 = cap => return = 0;
+}] {
+    if s + 1 < cap { return s + 1; };
+    return 0;
+};
+
+fn probeDist(cap: Int, start: Int, slot: Int) -> Int [{
+    affirm cap >= 1;
+    affirm start >= 0; affirm start < cap;
+    affirm slot >= 0; affirm slot < cap;
+}] [{
+    affirm return >= 0;
+    affirm return < cap;
+    affirm slot = start => return = 0;
+    affirm slot >= start => return = slot - start;
+    affirm slot < start => return = cap - start + slot;
+    affirm return = 0 => slot = start;
+}] {
+    if slot >= start { return slot - start; };
+    return cap - start + slot;
+};
+
+ghost fn nextRunLen(lens: &List<Int>, s: Int) -> Int [{
+    affirm size(lens) >= 1;
+    affirm s >= 0; affirm s < size(lens);
+}] [{
+    affirm s + 1 < size(lens) => return = get(lens, s + 1);
+    affirm s + 1 = size(lens) => return = get(lens, 0);
+    affirm return = get(lens, nextSlot(size(lens), s));
+}] {
+    return get(lens, nextSlot(size(lens), s));
+};
+
+// --- Zero-forall table validity witnesses (each predicate takes bare `get(list, j)` trigger!) ---
+
+ghost fn isGoodRunSlotOcc(index: &List<Int>, lens: &List<Int>, s: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm size(lens) = size(index);
+    affirm s >= 0; affirm s < size(index);
+}] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm return = 1 => get(lens, s) >= 1;
+    affirm return = 1 => get(lens, s) < size(index);
+    affirm return = 1 => get(lens, s) = 1 + nextRunLen(lens, s);
+    affirm get(lens, s) >= 1 => get(lens, s) < size(index) => get(lens, s) = 1 + nextRunLen(lens, s) => return = 1;
+}] {
+    l = get(lens, s);
+    if l < 1 || l >= size(index) { return 0; };
+    if l = 1 + nextRunLen(lens, s) { return 1; };
+    return 0;
+};
+
+ghost fn isGoodRunSlot(index: &List<Int>, lens: &List<Int>, s: Int, raw: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(index) >= 1 => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw >= 0;
+    affirm size(index) >= 1 => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw = 0 => get(lens, s) = 0;
+    affirm size(index) >= 1 => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw > 0 => get(lens, s) >= 1;
+    affirm size(index) >= 1 => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw > 0 => get(lens, s) < size(index);
+    affirm size(index) >= 1 => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw > 0 => get(lens, s) = 1 + nextRunLen(lens, s);
+    affirm size(index) >= 1 => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => raw = 0 => get(lens, s) = 0 => return = 1;
+    affirm size(index) >= 1 => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => raw > 0 => get(lens, s) >= 1 => get(lens, s) < size(index) => get(lens, s) = 1 + nextRunLen(lens, s) => return = 1;
+}] {
+    if size(index) < 1 || size(lens) != size(index) || s < 0 || s >= size(index) { return 0; };
+    if raw < 0 { return 0; };
+    if raw = 0 { if get(lens, s) = 0 { return 1; }; return 0; };
+    return isGoodRunSlotOcc(index, lens, s);
+};
+
+ghost fn firstBadRunSlot(index: &List<Int>, lens: &List<Int>) -> Int [{
+    affirm size(lens) = size(index);
+}] [{
+    affirm return >= 0;
+    affirm return <= size(index);
+    affirm return < size(index) => isGoodRunSlot(index, lens, return, get(index, return)) = 0;
+    affirm forall j in 0..return: isGoodRunSlot(index, lens, j, get(index, j)) = 1;
+}] {
+    i = 0;
+    while i < size(index) [{
+        affirm i >= 0; affirm i <= size(index);
+        affirm forall j in 0..i: isGoodRunSlot(index, lens, j, get(index, j)) = 1;
+    }] shrinks size(index) - i {
+        if isGoodRunSlot(index, lens, i, get(index, i)) = 0 { return i; };
+        affirm isGoodRunSlot(index, lens, i, get(index, i)) = 1;
+        i = i + 1;
+    };
+    return size(index);
+};
+
+ghost fn isGoodReachSlot(index: &List<Int>, hashes: &List<Int>, lens: &List<Int>, s: Int, raw: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(index) >= 1 => size(hashes) = size(index) => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw > 0 => get(hashes, s) >= 0;
+    affirm size(index) >= 1 => size(hashes) = size(index) => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw > 0 => probeDist(size(index), slotStart(get(hashes, s), size(index)), s) < get(lens, slotStart(get(hashes, s), size(index)));
+    affirm size(index) >= 1 => size(hashes) = size(index) => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => raw <= 0 => return = 1;
+    affirm size(index) >= 1 => size(hashes) = size(index) => size(lens) = size(index) => s >= 0 => s < size(index) => raw = get(index, s) => raw > 0 => get(hashes, s) >= 0 => probeDist(size(index), slotStart(get(hashes, s), size(index)), s) < get(lens, slotStart(get(hashes, s), size(index))) => return = 1;
+}] {
+    if size(index) < 1 || size(hashes) != size(index) || size(lens) != size(index) || s < 0 || s >= size(index) { return 0; };
+    if raw <= 0 { return 1; };
+    h = get(hashes, s);
+    if h < 0 { return 0; };
+    st = slotStart(h, size(index));
+    if probeDist(size(index), st, s) < get(lens, st) { return 1; };
+    return 0;
+};
+
+ghost fn firstBadReachSlot(index: &List<Int>, hashes: &List<Int>, lens: &List<Int>) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(lens) = size(index);
+}] [{
+    affirm return >= 0;
+    affirm return <= size(index);
+    affirm return < size(index) => isGoodReachSlot(index, hashes, lens, return, get(index, return)) = 0;
+    affirm forall j in 0..return: isGoodReachSlot(index, hashes, lens, j, get(index, j)) = 1;
+}] {
+    i = 0;
+    while i < size(index) [{
+        affirm i >= 0; affirm i <= size(index);
+        affirm forall j in 0..i: isGoodReachSlot(index, hashes, lens, j, get(index, j)) = 1;
+    }] shrinks size(index) - i {
+        if isGoodReachSlot(index, hashes, lens, i, get(index, i)) = 0 { return i; };
+        affirm isGoodReachSlot(index, hashes, lens, i, get(index, i)) = 1;
+        i = i + 1;
+    };
+    return size(index);
+};
+
+ghost fn isGoodIndexSlot(index: &List<Int>, slots: &List<Int>, numEntries: Int, s: Int, raw: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(slots) = numEntries => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw >= 0;
+    affirm size(slots) = numEntries => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw <= numEntries;
+    affirm size(slots) = numEntries => s >= 0 => s < size(index) => raw = get(index, s) => return = 1 => raw > 0 => get(slots, raw - 1) = s;
+    affirm size(slots) = numEntries => s >= 0 => s < size(index) => raw = get(index, s) => raw = 0 => return = 1;
+    affirm size(slots) = numEntries => s >= 0 => s < size(index) => raw = get(index, s) => raw > 0 => raw <= numEntries => get(slots, raw - 1) = s => return = 1;
+}] {
+    if size(slots) != numEntries || s < 0 || s >= size(index) { return 0; };
+    if raw < 0 || raw > numEntries { return 0; };
+    if raw = 0 { return 1; };
+    if get(slots, raw - 1) = s { return 1; };
+    return 0;
+};
+
+ghost fn firstBadIndexSlot(index: &List<Int>, slots: &List<Int>, numEntries: Int) -> Int [{
+    affirm size(slots) = numEntries;
+}] [{
+    affirm return >= 0;
+    affirm return <= size(index);
+    affirm return < size(index) => isGoodIndexSlot(index, slots, numEntries, return, get(index, return)) = 0;
+    affirm forall j in 0..return: isGoodIndexSlot(index, slots, numEntries, j, get(index, j)) = 1;
+}] {
+    i = 0;
+    while i < size(index) [{
+        affirm i >= 0; affirm i <= size(index);
+        affirm forall j in 0..i: isGoodIndexSlot(index, slots, numEntries, j, get(index, j)) = 1;
+    }] shrinks size(index) - i {
+        if isGoodIndexSlot(index, slots, numEntries, i, get(index, i)) = 0 { return i; };
+        affirm isGoodIndexSlot(index, slots, numEntries, i, get(index, i)) = 1;
+        i = i + 1;
+    };
+    return size(index);
+};
+
+ghost fn isGoodSlotEntry(index: &List<Int>, slots: &List<Int>, ei: Int, s: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm ei >= 0 => ei < size(slots) => s = get(slots, ei) => return = 1 => s >= 0;
+    affirm ei >= 0 => ei < size(slots) => s = get(slots, ei) => return = 1 => s < size(index);
+    affirm ei >= 0 => ei < size(slots) => s = get(slots, ei) => return = 1 => get(index, s) = ei + 1;
+    affirm ei >= 0 => ei < size(slots) => s = get(slots, ei) => s >= 0 => s < size(index) => get(index, s) = ei + 1 => return = 1;
+}] {
+    if ei < 0 || ei >= size(slots) { return 0; };
+    if s < 0 || s >= size(index) { return 0; };
+    if get(index, s) = ei + 1 { return 1; };
+    return 0;
+};
+
+ghost fn firstBadSlotEntry(index: &List<Int>, slots: &List<Int>) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(slots);
+    affirm return < size(slots) => isGoodSlotEntry(index, slots, return, get(slots, return)) = 0;
+    affirm forall j in 0..return: isGoodSlotEntry(index, slots, j, get(slots, j)) = 1;
+}] {
+    i = 0;
+    while i < size(slots) [{
+        affirm i >= 0; affirm i <= size(slots);
+        affirm forall j in 0..i: isGoodSlotEntry(index, slots, j, get(slots, j)) = 1;
+    }] shrinks size(slots) - i {
+        if isGoodSlotEntry(index, slots, i, get(slots, i)) = 0 { return i; };
+        affirm isGoodSlotEntry(index, slots, i, get(slots, i)) = 1;
+        i = i + 1;
+    };
+    return size(slots);
+};
+
+// On-demand single-element unpackers (0 foralls in caller!)
+ghost fn runSlotOk(index: &List<Int>, lens: &List<Int>, s: Int) -> Int [{
+    affirm size(lens) = size(index);
+    affirm s >= 0; affirm s < size(index);
+    affirm firstBadRunSlot(index, lens) = size(index);
+}] [{
+    affirm get(index, s) >= 0;
+    affirm get(index, s) = 0 => get(lens, s) = 0;
+    affirm get(index, s) > 0 => get(lens, s) >= 1;
+    affirm get(index, s) > 0 => get(lens, s) < size(index);
+    affirm get(index, s) > 0 => get(lens, s) = 1 + nextRunLen(lens, s);
+}] {
+    d = firstBadRunSlot(index, lens);
+    affirm d = size(index);
+    g = isGoodRunSlot(index, lens, s, get(index, s));
+    affirm g = 1;
+    return 0;
+};
+
+ghost fn reachSlotOk(index: &List<Int>, hashes: &List<Int>, lens: &List<Int>, s: Int) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(lens) = size(index);
+    affirm s >= 0; affirm s < size(index);
+    affirm firstBadReachSlot(index, hashes, lens) = size(index);
+}] [{
+    affirm get(index, s) > 0 => get(hashes, s) >= 0;
+    affirm get(index, s) > 0 => probeDist(size(index), slotStart(get(hashes, s), size(index)), s) < get(lens, slotStart(get(hashes, s), size(index)));
+}] {
+    d = firstBadReachSlot(index, hashes, lens);
+    affirm d = size(index);
+    g = isGoodReachSlot(index, hashes, lens, s, get(index, s));
+    affirm g = 1;
+    return 0;
+};
+
+ghost fn indexSlotOk(index: &List<Int>, slots: &List<Int>, numEntries: Int, s: Int) -> Int [{
+    affirm size(slots) = numEntries;
+    affirm s >= 0; affirm s < size(index);
+    affirm firstBadIndexSlot(index, slots, numEntries) = size(index);
+}] [{
+    affirm get(index, s) >= 0;
+    affirm get(index, s) <= numEntries;
+    affirm get(index, s) > 0 => get(slots, get(index, s) - 1) = s;
+}] {
+    d = firstBadIndexSlot(index, slots, numEntries);
+    affirm d = size(index);
+    g = isGoodIndexSlot(index, slots, numEntries, s, get(index, s));
+    affirm g = 1;
+    return 0;
+};
+
+ghost fn slotEntryOk(index: &List<Int>, slots: &List<Int>, ei: Int) -> Int [{
+    affirm ei >= 0; affirm ei < size(slots);
+    affirm firstBadSlotEntry(index, slots) = size(slots);
+}] [{
+    affirm get(slots, ei) >= 0;
+    affirm get(slots, ei) < size(index);
+    affirm get(index, get(slots, ei)) = ei + 1;
+}] {
+    d = firstBadSlotEntry(index, slots);
+    affirm d = size(slots);
+    g = isGoodSlotEntry(index, slots, ei, get(slots, ei));
+    affirm g = 1;
+    return 0;
+};
+
+// ZERO-FORALL TableCore!
+struct TableCore {
+    pub index: List<Int>,
+    pub hashes: List<Int>,
+    pub ghost runLen: RunLen,
+} invariant [{
+    affirm size(hashes) = size(index);
+    affirm size(runLen.lens) = size(index);
+    affirm firstBadRunSlot(index, runLen.lens) = size(index);
+    affirm firstBadReachSlot(index, hashes, runLen.lens) = size(index);
+}];
+impl TableCore {
+    fn cloneCore(self: &Self) -> Self [{ }] [{ affirm return === *self; }] {
+        ghost rl = ghostCloneRunLen(&self.runLen);
+        return Self { index: clone(self.index), hashes: clone(self.hashes), runLen: rl };
+    };
+};
+
+ghost fn countOcc(index: &List<Int>, n: Int) -> Int [{
+    affirm n >= 0; affirm n <= size(index);
+}] [{
+    affirm return >= 0;
+    affirm return <= n;
+    affirm n = 0 => return = 0;
+    affirm n > 0 => get(index, n - 1) > 0 => return = countOcc(index, n - 1) + 1;
+    affirm n > 0 => get(index, n - 1) <= 0 => return = countOcc(index, n - 1);
+}] shrinks n {
+    if n = 0 { return 0; };
+    rest = countOcc(index, n - 1);
+    if get(index, n - 1) > 0 { return rest + 1; };
+    return rest;
+};
+
+ghost fn lemmaCountOccZero(index: &List<Int>, n: Int) -> Int [{
+    affirm n >= 0; affirm n <= size(index);
+    affirm forall j in 0..n: get(index, j) = 0;
+}] [{
+    affirm countOcc(index, n) = 0;
+}] shrinks n {
+    c = countOcc(index, n);
+    if n = 0 { return 0; };
+    d = lemmaCountOccZero(index, n - 1);
+    return 0;
+};
+
+ghost fn lemmaCountOccMono(index: &List<Int>, a: Int, b: Int) -> Int [{
+    affirm a >= 0; affirm a <= b; affirm b <= size(index);
+}] [{
+    affirm countOcc(index, a) <= countOcc(index, b);
+}] shrinks b - a {
+    if a = b { return 0; };
+    c = countOcc(index, b);
+    d = lemmaCountOccMono(index, a, b - 1);
+    return 0;
+};
+
+ghost fn lemmaCountOccSet(oldI: &List<Int>, newI: &List<Int>, pos: Int, n: Int) -> Int [{
+    affirm size(oldI) = size(newI);
+    affirm pos >= 0; affirm pos < size(oldI);
+    affirm n >= 0; affirm n <= size(oldI);
+    affirm forall j where j >= 0, j < size(oldI), j != pos: get(newI, j) = get(oldI, j);
+}] [{
+    affirm pos >= n => countOcc(newI, n) = countOcc(oldI, n);
+    affirm pos < n => get(oldI, pos) = 0 => get(newI, pos) > 0 => countOcc(newI, n) = countOcc(oldI, n) + 1;
+    affirm pos < n => get(oldI, pos) > 0 => get(newI, pos) = 0 => countOcc(newI, n) = countOcc(oldI, n) - 1;
+    affirm pos < n => get(oldI, pos) > 0 => get(newI, pos) > 0 => countOcc(newI, n) = countOcc(oldI, n);
+}] shrinks n {
+    co = countOcc(oldI, n);
+    cn = countOcc(newI, n);
+    if n = 0 { return 0; };
+    d = lemmaCountOccSet(oldI, newI, pos, n - 1);
+    if pos = n - 1 { affirm pos >= n - 1; return 0; };
+    affirm get(newI, n - 1) = get(oldI, n - 1);
+    if get(oldI, n - 1) > 0 { return 0; };
+    return 0;
+};
+
+ghost fn findEmptyIn(index: &List<Int>, n: Int) -> Int [{
+    affirm n >= 1; affirm n <= size(index);
+    affirm countOcc(index, n) < n;
+    affirm forall j in 0..size(index): get(index, j) >= 0;
+}] [{
+    affirm return >= 0; affirm return < n;
+    affirm get(index, return) = 0;
+}] shrinks n {
+    if get(index, n - 1) = 0 { return n - 1; };
+    affirm get(index, n - 1) > 0;
+    c = countOcc(index, n);
+    c2 = countOcc(index, n - 1);
+    affirm c = c2 + 1;
+    affirm c2 >= 0;
+    affirm n - 1 >= 1;
+    return findEmptyIn(index, n - 1);
+};
+
+ghost fn lemmaNextDist(cap: Int, cur: Int, target: Int) -> Int [{
+    affirm cap >= 1;
+    affirm cur >= 0; affirm cur < cap;
+    affirm target >= 0; affirm target < cap;
+    affirm cur != target;
+}] [{
+    affirm probeDist(cap, nextSlot(cap, cur), target) = probeDist(cap, cur, target) - 1;
+}] {
+    ns = nextSlot(cap, cur);
+    d1 = probeDist(cap, cur, target);
+    d2 = probeDist(cap, ns, target);
+    if cur + 1 < cap {
+        affirm ns = cur + 1;
+        if target > cur { affirm target >= ns; affirm d1 = target - cur; affirm d2 = target - ns; return 0; };
+        affirm target < cur;
+        affirm d1 = cap - cur + target;
+        affirm d2 = cap - ns + target;
+        return 0;
+    };
+    affirm cur = cap - 1;
+    affirm ns = 0;
+    affirm target < cur;
+    affirm d1 = cap - cur + target;
+    affirm d2 = target;
+    return 0;
+};
+
+ghost fn lemmaAdvanceDist(cap: Int, start: Int, cur: Int) -> Int [{
+    affirm cap >= 1;
+    affirm start >= 0; affirm start < cap;
+    affirm cur >= 0; affirm cur < cap;
+    affirm probeDist(cap, start, cur) < cap - 1;
+}] [{
+    affirm probeDist(cap, start, nextSlot(cap, cur)) = probeDist(cap, start, cur) + 1;
+    affirm probeDist(cap, start, nextSlot(cap, cur)) >= 1;
+    affirm nextSlot(cap, cur) != start;
+}] {
+    ns = nextSlot(cap, cur);
+    d1 = probeDist(cap, start, cur);
+    d2 = probeDist(cap, start, ns);
+    if cur + 1 < cap {
+        affirm ns = cur + 1;
+        if cur >= start { affirm ns > start; affirm d1 = cur - start; affirm d2 = ns - start; return 0; };
+        affirm cur < start;
+        affirm d1 = cap - start + cur;
+        if ns = start { affirm d1 = cap - 1; return 0; };
+        affirm ns < start;
+        affirm d2 = cap - start + ns;
+        return 0;
+    };
+    affirm cur = cap - 1;
+    affirm ns = 0;
+    affirm d1 = cur - start;
+    affirm start > 0;
+    affirm d2 = cap - start;
+    return 0;
+};
+
+ghost fn runStepVal(cell: Int, nextLen: Int) -> Int [{ affirm cell >= 0; affirm nextLen >= 0; }] [{
+    affirm cell = 0 => return = 0;
+    affirm cell > 0 => return = 1 + nextLen;
+    affirm return >= 0;
+    affirm return <= 1 + nextLen;
+}] {
+    if cell > 0 { return 1 + nextLen; };
+    return 0;
+};
+
+ghost fn computeRunLenLo(index: &List<Int>, emptySlot: Int) -> List<Int> [{
+    affirm size(index) >= 1;
+    affirm emptySlot >= 0; affirm emptySlot < size(index);
+    affirm get(index, emptySlot) = 0;
+    affirm forall j in 0..size(index): get(index, j) >= 0;
+}] [{
+    affirm size(return) = size(index);
+    affirm get(return, emptySlot) = 0;
+    affirm get(return, 0) >= 0;
+    affirm get(return, 0) <= emptySlot;
+    affirm forall j where j >= 0, j <= emptySlot, get(index, j) = 0: get(return, j) = 0;
+    affirm forall j where j >= 0, j <= emptySlot, get(index, j) > 0: get(return, j) >= 1;
+    affirm forall j where j >= 0, j <= emptySlot, get(index, j) > 0: get(return, j) < size(index);
+    affirm forall j where j >= 0, j < emptySlot, get(index, j) > 0: get(return, j) = 1 + get(return, j + 1);
+}] {
+    cap = size(index);
+    lens = zeroInts(cap);
+    k = emptySlot;
+    while k > 0 [{
+        affirm k >= 0; affirm k <= emptySlot;
+        affirm cap = size(index);
+        affirm size(lens) = cap;
+        affirm get(lens, k) >= 0;
+        affirm get(lens, k) <= emptySlot - k;
+        affirm get(lens, emptySlot) = 0;
+        affirm forall j where j >= k, j <= emptySlot, get(index, j) = 0: get(lens, j) = 0;
+        affirm forall j where j >= k, j <= emptySlot, get(index, j) > 0: get(lens, j) >= 1;
+        affirm forall j where j >= k, j <= emptySlot, get(index, j) > 0: get(lens, j) <= emptySlot - j;
+        affirm forall j where j >= k, j < emptySlot, get(index, j) > 0: get(lens, j) = 1 + get(lens, j + 1);
+    }] shrinks k {
+        p = k - 1;
+        vp = runStepVal(get(index, p), get(lens, k));
+        set(&mut lens, p, vp);
+        k = p;
+    };
+    return lens;
+};
+
+ghost fn computeRunLenHi(index: &List<Int>, emptySlot: Int, lensIn: List<Int>) -> List<Int> [{
+    affirm size(index) >= 1;
+    affirm emptySlot >= 0; affirm emptySlot < size(index);
+    affirm get(index, emptySlot) = 0;
+    affirm size(lensIn) = size(index);
+    affirm get(lensIn, emptySlot) = 0;
+    affirm get(lensIn, 0) >= 0;
+    affirm get(lensIn, 0) <= emptySlot;
+    affirm forall j in 0..size(index): get(index, j) >= 0;
+}] [{
+    affirm size(return) = size(index);
+    affirm forall j where j >= 0, j <= emptySlot: get(return, j) = get(lensIn, j);
+    affirm forall j where j > emptySlot, j < size(index), get(index, j) = 0: get(return, j) = 0;
+    affirm forall j where j > emptySlot, j < size(index), get(index, j) > 0: get(return, j) >= 1;
+    affirm forall j where j > emptySlot, j < size(index), get(index, j) > 0: get(return, j) <= emptySlot + size(index) - j;
+    affirm forall j where j > emptySlot, j + 1 < size(index), get(index, j) > 0: get(return, j) = 1 + get(return, j + 1);
+    affirm emptySlot + 1 < size(index) => get(index, size(index) - 1) > 0 => get(return, size(index) - 1) = 1 + get(return, 0);
+}] {
+    cap = size(index);
+    lens = lensIn;
+    if emptySlot + 1 >= cap { return lens; };
+    l0 = get(lens, 0);
+    m = cap - 1;
+    affirm m > 0;
+    v0 = runStepVal(get(index, m), l0);
+    set(&mut lens, m, v0);
+    while m > emptySlot + 1 [{
+        affirm m >= emptySlot + 1; affirm m < cap;
+        affirm cap = size(index);
+        affirm size(lens) = cap;
+        affirm get(lens, m) >= 0;
+        affirm get(lens, m) <= emptySlot + cap - m;
+        affirm get(index, cap - 1) > 0 => get(lens, cap - 1) = 1 + get(lens, 0);
+        affirm forall j where j >= 0, j <= emptySlot: get(lens, j) = get(lensIn, j);
+        affirm forall j where j >= m, j < cap, get(index, j) = 0: get(lens, j) = 0;
+        affirm forall j where j >= m, j < cap, get(index, j) > 0: get(lens, j) >= 1;
+        affirm forall j where j >= m, j < cap, get(index, j) > 0: get(lens, j) <= emptySlot + cap - j;
+        affirm forall j where j >= m, j + 1 < cap, get(index, j) > 0: get(lens, j) = 1 + get(lens, j + 1);
+    }] shrinks m {
+        p = m - 1;
+        vp = runStepVal(get(index, p), get(lens, m));
+        set(&mut lens, p, vp);
+        m = p;
+    };
+    return lens;
+};
+
+ghost fn computeRunLen(index: &List<Int>, emptySlot: Int) -> RunLen [{
+    affirm size(index) >= 1;
+    affirm emptySlot >= 0; affirm emptySlot < size(index);
+    affirm get(index, emptySlot) = 0;
+    affirm forall j in 0..size(index): get(index, j) >= 0;
+}] [{
+    affirm size(return.lens) = size(index);
+    affirm firstBadRunSlot(index, return.lens) = size(index);
+}] {
+    lo = computeRunLenLo(index, emptySlot);
+    lens = computeRunLenHi(index, emptySlot, lo);
+    k = firstBadRunSlot(index, &lens);
+    if k < size(index) {
+        if get(index, k) = 0 {
+            g0 = isGoodRunSlot(index, &lens, k, get(index, k));
+            affirm g0 = 1; affirm g0 = 0;
+            return RunLen { lens: lens };
+        };
+        affirm get(index, k) > 0;
+        nr = nextRunLen(&lens, k);
+        if k < emptySlot {
+            affirm get(lens, k) = 1 + get(lens, k + 1);
+            affirm nr = get(lens, k + 1);
+            affirm get(lens, k) >= 1; affirm get(lens, k) < size(index);
+            g1 = isGoodRunSlot(index, &lens, k, get(index, k));
+            affirm g1 = 1; affirm g1 = 0;
+            return RunLen { lens: lens };
+        };
+        affirm k > emptySlot;
+        affirm get(lens, k) >= 1;
+        affirm get(lens, k) <= emptySlot + size(index) - k;
+        affirm get(lens, k) < size(index);
+        if k + 1 < size(index) {
+            affirm get(lens, k) = 1 + get(lens, k + 1);
+            affirm nr = get(lens, k + 1);
+            g1 = isGoodRunSlot(index, &lens, k, get(index, k));
+            affirm g1 = 1; affirm g1 = 0;
+            return RunLen { lens: lens };
+        };
+        affirm k = size(index) - 1;
+        affirm get(lens, k) = 1 + get(lens, 0);
+        affirm nr = get(lens, 0);
+        g1 = isGoodRunSlot(index, &lens, k, get(index, k));
+        affirm g1 = 1; affirm g1 = 0;
+        return RunLen { lens: lens };
+    };
+    return RunLen { lens: lens };
+};
+
+ghost fn mkRunLen(lens: List<Int>) -> RunLen [{ }] [{
+    affirm return.lens === lens;
+}] {
+    return RunLen { lens: lens };
+};
+
+fn tableEmpty() -> TableCore [{ }] [{
+    affirm size(return.index) = 0;
+    affirm countOcc(return.index, 0) = 0;
+}] {
+    z = [];
+    hs = [];
+    ghost ls = ghostZeroInts(0);
+    ghost c0 = countOcc(&z, 0);
+    ghost br = firstBadRunSlot(&z, &ls);
+    ghost brc = firstBadReachSlot(&z, &hs, &ls);
+    ghost rl = mkRunLen(ls);
+    return TableCore { index: z, hashes: hs, runLen: rl };
+};
+
+ghost fn lemmaZeroReach(idx: &List<Int>, hs: &List<Int>, lens: &List<Int>) -> Int [{
+    affirm size(idx) >= 1;
+    affirm size(hs) = size(idx);
+    affirm size(lens) = size(idx);
+    affirm forall s in 0..size(idx): get(idx, s) = 0;
+}] [{
+    affirm firstBadReachSlot(idx, hs, lens) = size(idx);
+}] {
+    k = firstBadReachSlot(idx, hs, lens);
+    if k < size(idx) {
+        g = isGoodReachSlot(idx, hs, lens, k, get(idx, k));
+        affirm g = 1; affirm g = 0;
+        return 0;
+    };
+    return 0;
+};
+
+fn tableZero(cap: Int) -> TableCore [{ affirm cap >= 1; }] [{
+    affirm size(return.index) = cap;
+    affirm countOcc(return.index, cap) = 0;
+    affirm forall s in 0..cap: get(return.index, s) = 0;
+}] {
+    idx = zeroInts(cap);
+    hs = zeroInts(cap);
+    ghost d0 = lemmaCountOccZero(&idx, cap);
+    ghost rl = computeRunLen(&idx, 0);
+    ghost dr = lemmaZeroReach(&idx, &hs, &rl.lens);
+    return TableCore { index: idx, hashes: hs, runLen: rl };
+};
+
+ghost fn lemmaRunNonEmpty(index: &List<Int>, lens: &List<Int>, cur: Int, target: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm size(lens) = size(index);
+    affirm cur >= 0; affirm cur < size(index);
+    affirm target >= 0; affirm target < size(index);
+    affirm probeDist(size(index), cur, target) < get(lens, cur);
+    affirm firstBadRunSlot(index, lens) = size(index);
+}] [{
+    affirm get(index, cur) > 0;
+    affirm cur != target => probeDist(size(index), nextSlot(size(index), cur), target) < get(lens, nextSlot(size(index), cur));
+}] {
+    cap = size(index);
+    ok = runSlotOk(index, lens, cur);
+    if get(index, cur) = 0 { affirm get(lens, cur) = 0; return 0; };
+    if cur != target {
+        nr = nextRunLen(lens, cur);
+        dn = lemmaNextDist(cap, cur, target);
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaRunLenMonotone(oldI: &List<Int>, oldLens: &List<Int>, newI: &List<Int>, newLens: &List<Int>, slot: Int, s: Int, rem: Int) -> Int [{
+    affirm size(oldI) >= 1;
+    affirm size(oldLens) = size(oldI);
+    affirm size(newI) = size(oldI);
+    affirm size(newLens) = size(oldI);
+    affirm slot >= 0; affirm slot < size(oldI);
+    affirm s >= 0; affirm s < size(oldI);
+    affirm rem = get(oldLens, s);
+    affirm rem >= 0;
+    affirm get(oldI, slot) = 0;
+    affirm get(newI, slot) > 0;
+    affirm forall j where j >= 0, j < size(oldI), j != slot: get(newI, j) = get(oldI, j);
+    affirm firstBadRunSlot(oldI, oldLens) = size(oldI);
+    affirm firstBadRunSlot(newI, newLens) = size(newI);
+}] [{
+    affirm get(newLens, s) >= get(oldLens, s);
+}] shrinks rem {
+    ok1 = runSlotOk(oldI, oldLens, s);
+    ok2 = runSlotOk(newI, newLens, s);
+    if get(oldI, s) = 0 {
+        affirm get(oldLens, s) = 0;
+        if get(newI, s) = 0 { affirm get(newLens, s) = 0; return 0; };
+        affirm get(newLens, s) >= 1;
+        return 0;
+    };
+    affirm s != slot;
+    affirm get(newI, s) = get(oldI, s);
+    nr1 = nextRunLen(oldLens, s);
+    nr2 = nextRunLen(newLens, s);
+    ns = nextSlot(size(oldI), s);
+    rec = lemmaRunLenMonotone(oldI, oldLens, newI, newLens, slot, ns, rem - 1);
+    return 0;
+};
+
+ghost fn lemmaRunLenAtEndpoint(oldI: &List<Int>, oldLens: &List<Int>, newI: &List<Int>, newLens: &List<Int>, cur: Int, slot: Int, rem: Int) -> Int [{
+    affirm size(oldI) >= 1;
+    affirm size(oldLens) = size(oldI);
+    affirm size(newI) = size(oldI);
+    affirm size(newLens) = size(oldI);
+    affirm cur >= 0; affirm cur < size(oldI);
+    affirm slot >= 0; affirm slot < size(oldI);
+    affirm rem = get(oldLens, cur);
+    affirm rem >= 0;
+    affirm get(oldI, slot) = 0;
+    affirm get(newI, slot) > 0;
+    affirm probeDist(size(oldI), cur, slot) = get(oldLens, cur);
+    affirm forall j where j >= 0, j < size(oldI), j != slot: get(newI, j) = get(oldI, j);
+    affirm firstBadRunSlot(oldI, oldLens) = size(oldI);
+    affirm firstBadRunSlot(newI, newLens) = size(newI);
+}] [{
+    affirm probeDist(size(oldI), cur, slot) < get(newLens, cur);
+}] shrinks rem {
+    cap = size(oldI);
+    ok1 = runSlotOk(oldI, oldLens, cur);
+    ok2 = runSlotOk(newI, newLens, cur);
+    if get(oldI, cur) = 0 {
+        affirm get(oldLens, cur) = 0;
+        d0 = probeDist(cap, cur, slot);
+        affirm d0 = 0;
+        affirm cur = slot;
+        affirm get(newLens, cur) >= 1;
+        return 0;
+    };
+    affirm cur != slot;
+    affirm get(newI, cur) = get(oldI, cur);
+    nr1 = nextRunLen(oldLens, cur);
+    nr2 = nextRunLen(newLens, cur);
+    dn = lemmaNextDist(cap, cur, slot);
+    ns = nextSlot(cap, cur);
+    rec = lemmaRunLenAtEndpoint(oldI, oldLens, newI, newLens, ns, slot, rem - 1);
+    return 0;
+};
+
+ghost fn lemmaInsertReach(oldI: &List<Int>, oldH: &List<Int>, oldLens: &List<Int>, newI: &List<Int>, newH: &List<Int>, newLens: &List<Int>, slot: Int) -> Int [{
+    affirm size(oldI) >= 1;
+    affirm size(oldH) = size(oldI);
+    affirm size(oldLens) = size(oldI);
+    affirm size(newI) = size(oldI);
+    affirm size(newH) = size(oldI);
+    affirm size(newLens) = size(oldI);
+    affirm slot >= 0; affirm slot < size(oldI);
+    affirm get(oldI, slot) = 0;
+    affirm get(newI, slot) > 0;
+    affirm get(newH, slot) >= 0;
+    affirm probeDist(size(oldI), slotStart(get(newH, slot), size(oldI)), slot) = get(oldLens, slotStart(get(newH, slot), size(oldI)));
+    affirm forall j where j >= 0, j < size(oldI), j != slot: get(newI, j) = get(oldI, j);
+    affirm forall j where j >= 0, j < size(oldI), j != slot: get(newH, j) = get(oldH, j);
+    affirm firstBadRunSlot(oldI, oldLens) = size(oldI);
+    affirm firstBadRunSlot(newI, newLens) = size(newI);
+    affirm firstBadReachSlot(oldI, oldH, oldLens) = size(oldI);
+}] [{
+    affirm firstBadReachSlot(newI, newH, newLens) = size(newI);
+}] {
+    cap = size(oldI);
+    k = firstBadReachSlot(newI, newH, newLens);
+    if k < cap {
+        ok = runSlotOk(newI, newLens, k);
+        if get(newI, k) <= 0 {
+            g0 = isGoodReachSlot(newI, newH, newLens, k, get(newI, k));
+            return 0;
+        };
+        if k = slot {
+            st = slotStart(get(newH, k), cap);
+            okS = runSlotOk(oldI, oldLens, st);
+            rem = get(oldLens, st);
+            if get(oldI, st) = 0 {
+                affirm rem = 0;
+                d1 = lemmaRunLenAtEndpoint(oldI, oldLens, newI, newLens, st, slot, rem);
+            } else {
+                affirm get(oldI, st) > 0;
+                affirm rem >= 1;
+                d1 = lemmaRunLenAtEndpoint(oldI, oldLens, newI, newLens, st, slot, rem);
+            };
+            g1 = isGoodReachSlot(newI, newH, newLens, k, get(newI, k));
+            return 0;
+        };
+        affirm get(oldI, k) = get(newI, k);
+        affirm get(oldH, k) = get(newH, k);
+        okR = reachSlotOk(oldI, oldH, oldLens, k);
+        st = slotStart(get(newH, k), cap);
+        okS = runSlotOk(oldI, oldLens, st);
+        rem = get(oldLens, st);
+        if get(oldI, st) = 0 {
+            affirm rem = 0;
+            d2 = lemmaRunLenMonotone(oldI, oldLens, newI, newLens, slot, st, rem);
+        } else {
+            affirm get(oldI, st) > 0;
+            affirm rem >= 1;
+            d2 = lemmaRunLenMonotone(oldI, oldLens, newI, newLens, slot, st, rem);
+        };
+        g2 = isGoodReachSlot(newI, newH, newLens, k, get(newI, k));
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaAllNonNegFromRun(index: &List<Int>, lens: &List<Int>) -> Int [{
+    affirm size(lens) = size(index);
+    affirm firstBadRunSlot(index, lens) = size(index);
+}] [{
+    affirm forall j in 0..size(index): get(index, j) >= 0;
+}] {
+    n = size(index);
+    i = 0;
+    while i < n [{
+        affirm i >= 0; affirm i <= n;
+        affirm n = size(index);
+        affirm forall j in 0..i: get(index, j) >= 0;
+    }] shrinks n - i {
+        ok = runSlotOk(index, lens, i);
+        i = i + 1;
+    };
+    return 0;
+};
+
+ghost fn tableRunSlotOk(t: &TableCore, s: Int) -> Int [{
+    affirm size(t.index) >= 1; affirm s >= 0; affirm s < size(t.index);
+}] [{
+    affirm get(t.index, s) >= 0;
+    affirm get(t.runLen.lens, s) < size(t.index);
+    affirm get(t.index, s) = 0 => get(t.runLen.lens, s) = 0;
+    affirm get(t.index, s) > 0 => get(t.runLen.lens, s) >= 1;
+    affirm get(t.index, s) > 0 => get(t.runLen.lens, s) < size(t.index);
+    affirm get(t.index, s) > 0 => get(t.runLen.lens, s) = 1 + nextRunLen(t.runLen.lens, s);
+}] {
+    d = runSlotOk(&t.index, &t.runLen.lens, s);
+    if get(t.index, s) = 0 { affirm get(t.runLen.lens, s) = 0; } else { affirm get(t.runLen.lens, s) < size(t.index); };
+    return d;
+};
+
+ghost fn tableNextRunLen(t: &TableCore, s: Int) -> Int [{
+    affirm size(t.index) >= 1; affirm s >= 0; affirm s < size(t.index);
+}] [{
+    affirm return = nextRunLen(t.runLen.lens, s);
+    affirm return = get(t.runLen.lens, nextSlot(size(t.index), s));
+}] {
+    return nextRunLen(&t.runLen.lens, s);
+};
+
+ghost fn tableReachSlotOk(t: &TableCore, s: Int) -> Int [{
+    affirm size(t.index) >= 1; affirm s >= 0; affirm s < size(t.index);
+    affirm get(t.index, s) > 0;
+}] [{
+    affirm get(t.hashes, s) >= 0;
+    affirm probeDist(size(t.index), slotStart(get(t.hashes, s), size(t.index)), s) < get(t.runLen.lens, slotStart(get(t.hashes, s), size(t.index)));
+}] {
+    return reachSlotOk(&t.index, &t.hashes, &t.runLen.lens, s);
+};
+
+ghost fn tableRunNonEmpty(t: &TableCore, cur: Int, target: Int) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm cur >= 0; affirm cur < size(t.index);
+    affirm target >= 0; affirm target < size(t.index);
+    affirm probeDist(size(t.index), cur, target) < get(t.runLen.lens, cur);
+}] [{
+    affirm get(t.index, cur) > 0;
+    affirm cur != target => probeDist(size(t.index), nextSlot(size(t.index), cur), target) < get(t.runLen.lens, nextSlot(size(t.index), cur));
+}] {
+    return lemmaRunNonEmpty(&t.index, &t.runLen.lens, cur, target);
+};
+
+fn findInsertSlot(t: &TableCore, h: Int) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h >= 0;
+}] [{
+    affirm return >= 0;
+    affirm return < size(t.index);
+    affirm get(t.index, return) = 0;
+    affirm probeDist(size(t.index), slotStart(h, size(t.index)), return) = get(t.runLen.lens, slotStart(h, size(t.index)));
+}] {
+    cap = size(t.index);
+    start = slotStart(h, cap);
+    ghost okS = tableRunSlotOk(t, start);
+    affirm get(t.runLen.lens, start) < cap;
+    ghost d0 = ghostProbeDist(cap, start, start);
+    affirm d0 = 0;
+    idx = start;
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm cap = size(t.index);
+        affirm get(t.runLen.lens, start) < cap;
+        affirm probeDist(cap, start, idx) = step;
+        affirm step + get(t.runLen.lens, idx) = get(t.runLen.lens, start);
+    }] shrinks cap - step {
+        ghost okI = tableRunSlotOk(t, idx);
+        if get(t.index, idx) = 0 {
+            affirm get(t.runLen.lens, idx) = 0;
+            return idx;
+        };
+        affirm get(t.index, idx) > 0;
+        affirm get(t.runLen.lens, idx) >= 1;
+        affirm step < cap - 1;
+        ghost nr = tableNextRunLen(t, idx);
+        ghost da = lemmaAdvanceDist(cap, start, idx);
+        ns = nextSlot(cap, idx);
+        affirm get(t.runLen.lens, idx) = 1 + nr;
+        affirm nr = get(t.runLen.lens, ns);
+        idx = ns;
+        step = step + 1;
+    };
+    affirm get(t.runLen.lens, start) < cap;
+    return 0;
+};
+
+fn findIndexPos(t: &TableCore, h: Int, target: Int, numEntries: Int, ghost slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h >= 0;
+    affirm target >= 0; affirm target < numEntries;
+    affirm size(slotOf.slots) = numEntries;
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = numEntries;
+    affirm firstBadIndexSlot(t.index, slotOf.slots, numEntries) = size(t.index);
+    affirm get(t.hashes, get(slotOf.slots, target)) = h;
+}] [{
+    affirm return = get(slotOf.slots, target);
+}] {
+    cap = size(t.index);
+    start = slotStart(h, cap);
+    ghost okE = slotEntryOk(&t.index, &slotOf.slots, target);
+    ghost tSlot = ghostGetInt(&slotOf.slots, target);
+    ghost okR = tableReachSlotOk(t, tSlot);
+    idx = start;
+    want = target + 1;
+    step = 0;
+    while step < cap [{
+        affirm step >= 0; affirm step <= cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm cap = size(t.index);
+        affirm step + probeDist(cap, idx, tSlot) = probeDist(cap, start, tSlot);
+        affirm probeDist(cap, idx, tSlot) < get(t.runLen.lens, idx);
+    }] shrinks cap - step {
+        ghost d = tableRunNonEmpty(t, idx, tSlot);
+        raw = get(t.index, idx);
+        affirm raw > 0;
+        if raw = want {
+            ghost okI = indexSlotOk(&t.index, &slotOf.slots, numEntries, idx);
+            return idx;
+        };
+        affirm idx != tSlot;
+        ghost dn = lemmaNextDist(cap, idx, tSlot);
+        idx = nextSlot(cap, idx);
+        step = step + 1;
+    };
+    affirm probeDist(cap, start, tSlot) < cap;
+    return 0;
+};
+
+ghost fn ghostTableInsert(prevI: &List<Int>, prevH: &List<Int>, oldLens: &List<Int>, outI: &List<Int>, outH: &List<Int>, slot: Int, h: Int, raw: Int) -> RunLen [{
+    affirm size(prevI) >= 1;
+    affirm size(prevH) = size(prevI);
+    affirm size(oldLens) = size(prevI);
+    affirm size(outI) = size(prevI);
+    affirm size(outH) = size(prevI);
+    affirm slot >= 0; affirm slot < size(prevI);
+    affirm h >= 0; affirm raw > 0;
+    affirm get(prevI, slot) = 0;
+    affirm get(outI, slot) = raw;
+    affirm get(outH, slot) = h;
+    affirm probeDist(size(prevI), slotStart(h, size(prevI)), slot) = get(oldLens, slotStart(h, size(prevI)));
+    affirm countOcc(prevI, size(prevI)) + 1 < size(prevI);
+    affirm forall j where j >= 0, j < size(prevI), j != slot: get(outI, j) = get(prevI, j);
+    affirm forall j where j >= 0, j < size(prevI), j != slot: get(outH, j) = get(prevH, j);
+    affirm firstBadRunSlot(prevI, oldLens) = size(prevI);
+    affirm firstBadReachSlot(prevI, prevH, oldLens) = size(prevI);
+}] [{
+    affirm size(return.lens) = size(prevI);
+    affirm countOcc(outI, size(prevI)) = countOcc(prevI, size(prevI)) + 1;
+    affirm firstBadRunSlot(outI, return.lens) = size(prevI);
+    affirm firstBadReachSlot(outI, outH, return.lens) = size(prevI);
+}] {
+    cap = size(prevI);
+    nn = lemmaAllNonNegFromRun(prevI, oldLens);
+    dc = lemmaCountOccSet(prevI, outI, slot, cap);
+    affirm countOcc(outI, cap) = countOcc(prevI, cap) + 1;
+    e = findEmptyIn(outI, cap);
+    nextRL = computeRunLen(outI, e);
+    dr = lemmaInsertReach(prevI, prevH, oldLens, outI, outH, &nextRL.lens, slot);
+    return nextRL;
+};
+
+fn tableInsertStep(t: TableCore, h: Int, raw: Int) -> (TableCore, Int) [{
+    affirm size(t.index) >= 1;
+    affirm h >= 0;
+    affirm raw > 0;
+    affirm countOcc(t.index, size(t.index)) + 1 < size(t.index);
+}] [{
+    affirm size(return.0.index) = size(t.index);
+    affirm return.1 >= 0; affirm return.1 < size(t.index);
+    affirm get(t.index, return.1) = 0;
+    affirm get(return.0.index, return.1) = raw;
+    affirm get(return.0.hashes, return.1) = h;
+    affirm countOcc(return.0.index, size(t.index)) = countOcc(t.index, size(t.index)) + 1;
+    affirm forall j where j >= 0, j < size(t.index), j != return.1: get(return.0.index, j) = get(t.index, j);
+    affirm forall j where j >= 0, j < size(t.index), j != return.1: get(return.0.hashes, j) = get(t.hashes, j);
+}] {
+    slot = findInsertSlot(&t, h);
+    ghost prevI = ghostCloneInts(&t.index);
+    ghost prevH = ghostCloneInts(&t.hashes);
+    ghost c0 = countOcc(&t.index, size(t.index));
+    affirm prevI === t.index;
+    affirm countOcc(prevI, size(prevI)) = c0;
+    TableCore { index: outI, hashes: outH, runLen: oldRL } = t;
+    set(&mut outI, slot, raw);
+    set(&mut outH, slot, h);
+    ghost nextRL = ghostTableInsert(&prevI, &prevH, &oldRL.lens, &outI, &outH, slot, h, raw);
+    affirm countOcc(outI, size(prevI)) = c0 + 1;
+    outT = TableCore { index: outI, hashes: outH, runLen: nextRL };
+    return (outT, slot);
+};
+
+// ZERO-FORALL rehashTable!!
+ghost fn isGoodRehashSlot(curI: &List<Int>, oldSlotOf: &List<Int>, newSlots: &List<Int>, numEntries: Int, j: Int, s: Int, raw: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(oldSlotOf) = numEntries => size(newSlots) = numEntries => s >= 0 => s < size(curI) => raw = get(curI, s) => return = 1 => raw >= 0;
+    affirm size(oldSlotOf) = numEntries => size(newSlots) = numEntries => s >= 0 => s < size(curI) => raw = get(curI, s) => return = 1 => raw <= numEntries;
+    affirm size(oldSlotOf) = numEntries => size(newSlots) = numEntries => s >= 0 => s < size(curI) => raw = get(curI, s) => return = 1 => raw > 0 => get(oldSlotOf, raw - 1) < j;
+    affirm size(oldSlotOf) = numEntries => size(newSlots) = numEntries => s >= 0 => s < size(curI) => raw = get(curI, s) => return = 1 => raw > 0 => get(newSlots, raw - 1) = s;
+    affirm size(oldSlotOf) = numEntries => size(newSlots) = numEntries => s >= 0 => s < size(curI) => raw = get(curI, s) => raw = 0 => return = 1;
+    affirm size(oldSlotOf) = numEntries => size(newSlots) = numEntries => s >= 0 => s < size(curI) => raw = get(curI, s) => raw > 0 => raw <= numEntries => get(oldSlotOf, raw - 1) < j => get(newSlots, raw - 1) = s => return = 1;
+}] {
+    if size(oldSlotOf) != numEntries || size(newSlots) != numEntries || s < 0 || s >= size(curI) { return 0; };
+    if raw < 0 || raw > numEntries { return 0; };
+    if raw = 0 { return 1; };
+    if get(oldSlotOf, raw - 1) < j && get(newSlots, raw - 1) = s { return 1; };
+    return 0;
+};
+
+ghost fn firstBadRehashSlot(curI: &List<Int>, oldSlotOf: &List<Int>, newSlots: &List<Int>, numEntries: Int, j: Int) -> Int [{
+    affirm size(oldSlotOf) = numEntries;
+    affirm size(newSlots) = numEntries;
+}] [{
+    affirm return >= 0;
+    affirm return <= size(curI);
+    affirm return < size(curI) => isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j, return, get(curI, return)) = 0;
+    affirm forall k in 0..return: isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j, k, get(curI, k)) = 1;
+}] {
+    i = 0;
+    while i < size(curI) [{
+        affirm i >= 0; affirm i <= size(curI);
+        affirm forall k in 0..i: isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j, k, get(curI, k)) = 1;
+    }] shrinks size(curI) - i {
+        if isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j, i, get(curI, i)) = 0 { return i; };
+        affirm isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j, i, get(curI, i)) = 1;
+        i = i + 1;
+    };
+    return size(curI);
+};
+
+ghost fn isGoodRehashEntry(curI: &List<Int>, curH: &List<Int>, oldHashes: &List<Int>, oldSlotOf: &List<Int>, newSlots: &List<Int>, j: Int, ei: Int, os: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(curH) = size(curI) => size(newSlots) = size(oldSlotOf) => ei >= 0 => ei < size(oldSlotOf) => os = get(oldSlotOf, ei) => os >= 0 => os < size(oldHashes) => return = 1 => os < j => get(newSlots, ei) >= 0;
+    affirm size(curH) = size(curI) => size(newSlots) = size(oldSlotOf) => ei >= 0 => ei < size(oldSlotOf) => os = get(oldSlotOf, ei) => os >= 0 => os < size(oldHashes) => return = 1 => os < j => get(newSlots, ei) < size(curI);
+    affirm size(curH) = size(curI) => size(newSlots) = size(oldSlotOf) => ei >= 0 => ei < size(oldSlotOf) => os = get(oldSlotOf, ei) => os >= 0 => os < size(oldHashes) => return = 1 => os < j => get(curI, get(newSlots, ei)) = ei + 1;
+    affirm size(curH) = size(curI) => size(newSlots) = size(oldSlotOf) => ei >= 0 => ei < size(oldSlotOf) => os = get(oldSlotOf, ei) => os >= 0 => os < size(oldHashes) => return = 1 => os < j => get(curH, get(newSlots, ei)) = get(oldHashes, os);
+    affirm size(curH) = size(curI) => size(newSlots) = size(oldSlotOf) => ei >= 0 => ei < size(oldSlotOf) => os = get(oldSlotOf, ei) => os >= 0 => os < size(oldHashes) => os >= j => return = 1;
+    affirm size(curH) = size(curI) => size(newSlots) = size(oldSlotOf) => ei >= 0 => ei < size(oldSlotOf) => os = get(oldSlotOf, ei) => os >= 0 => os < size(oldHashes) => os < j => get(newSlots, ei) >= 0 => get(newSlots, ei) < size(curI) => get(curI, get(newSlots, ei)) = ei + 1 => get(curH, get(newSlots, ei)) = get(oldHashes, os) => return = 1;
+}] {
+    if size(curH) != size(curI) || size(newSlots) != size(oldSlotOf) || ei < 0 || ei >= size(oldSlotOf) || os < 0 || os >= size(oldHashes) { return 0; };
+    if os >= j { return 1; };
+    ns = get(newSlots, ei);
+    if ns < 0 || ns >= size(curI) { return 0; };
+    if get(curI, ns) = ei + 1 && get(curH, ns) = get(oldHashes, os) { return 1; };
+    return 0;
+};
+
+ghost fn firstBadRehashEntry(curI: &List<Int>, curH: &List<Int>, oldHashes: &List<Int>, oldSlotOf: &List<Int>, newSlots: &List<Int>, j: Int) -> Int [{
+    affirm size(curH) = size(curI);
+    affirm size(newSlots) = size(oldSlotOf);
+}] [{
+    affirm return >= 0;
+    affirm return <= size(oldSlotOf);
+    affirm return < size(oldSlotOf) => isGoodRehashEntry(curI, curH, oldHashes, oldSlotOf, newSlots, j, return, get(oldSlotOf, return)) = 0;
+    affirm forall k in 0..return: isGoodRehashEntry(curI, curH, oldHashes, oldSlotOf, newSlots, j, k, get(oldSlotOf, k)) = 1;
+}] {
+    i = 0;
+    while i < size(oldSlotOf) [{
+        affirm i >= 0; affirm i <= size(oldSlotOf);
+        affirm forall k in 0..i: isGoodRehashEntry(curI, curH, oldHashes, oldSlotOf, newSlots, j, k, get(oldSlotOf, k)) = 1;
+    }] shrinks size(oldSlotOf) - i {
+        if isGoodRehashEntry(curI, curH, oldHashes, oldSlotOf, newSlots, j, i, get(oldSlotOf, i)) = 0 { return i; };
+        affirm isGoodRehashEntry(curI, curH, oldHashes, oldSlotOf, newSlots, j, i, get(oldSlotOf, i)) = 1;
+        i = i + 1;
+    };
+    return size(oldSlotOf);
+};
+
+ghost fn lemmaRehashInit(curI: &List<Int>, curH: &List<Int>, oldI: &List<Int>, oldH: &List<Int>, oldSlotOf: &List<Int>, newSlots: &List<Int>, numEntries: Int) -> Int [{
+    affirm size(curH) = size(curI);
+    affirm size(oldH) = size(oldI);
+    affirm size(oldSlotOf) = numEntries;
+    affirm size(newSlots) = numEntries;
+    affirm forall s in 0..size(curI): get(curI, s) = 0;
+    affirm firstBadSlotEntry(oldI, oldSlotOf) = numEntries;
+}] [{
+    affirm firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, 0) = size(curI);
+    affirm firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, 0) = numEntries;
+}] {
+    bs = firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, 0);
+    if bs < size(curI) {
+        g = isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, 0, bs, get(curI, bs));
+        affirm g = 1; affirm g = 0;
+        return 0;
+    };
+    be = firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, 0);
+    if be < numEntries {
+        ok = slotEntryOk(oldI, oldSlotOf, be);
+        g2 = isGoodRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, 0, be, get(oldSlotOf, be));
+        affirm g2 = 1; affirm g2 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaRehashStepOccSlot(prevI: &List<Int>, curI: &List<Int>, oldSlotOf: &List<Int>, prevSlots: &List<Int>, newSlots: &List<Int>, numEntries: Int, j: Int, slot: Int, raw: Int) -> Int [{
+    affirm size(curI) = size(prevI);
+    affirm size(oldSlotOf) = numEntries;
+    affirm size(prevSlots) = numEntries;
+    affirm size(newSlots) = numEntries;
+    affirm j >= 0;
+    affirm slot >= 0; affirm slot < size(prevI);
+    affirm raw >= 1; affirm raw <= numEntries;
+    affirm get(oldSlotOf, raw - 1) = j;
+    affirm get(prevI, slot) = 0;
+    affirm get(curI, slot) = raw;
+    affirm get(newSlots, raw - 1) = slot;
+    affirm forall s where s >= 0, s < size(prevI), s != slot: get(curI, s) = get(prevI, s);
+    affirm forall ei where ei >= 0, ei < numEntries, ei != raw - 1: get(newSlots, ei) = get(prevSlots, ei);
+    affirm firstBadRehashSlot(prevI, oldSlotOf, prevSlots, numEntries, j) = size(prevI);
+}] [{
+    affirm firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1) = size(curI);
+}] {
+    cap = size(prevI);
+    ks = firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1);
+    if ks < cap {
+        if ks = slot {
+            gs1 = isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1, ks, get(curI, ks));
+            affirm gs1 = 1; affirm gs1 = 0;
+            return 0;
+        };
+        ds = firstBadRehashSlot(prevI, oldSlotOf, prevSlots, numEntries, j);
+        gp = isGoodRehashSlot(prevI, oldSlotOf, prevSlots, numEntries, j, ks, get(prevI, ks));
+        if get(prevI, ks) = 0 {
+            gs0 = isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1, ks, get(curI, ks));
+            affirm gs0 = 1; affirm gs0 = 0;
+            return 0;
+        };
+        affirm get(prevI, ks) > 0;
+        affirm get(oldSlotOf, get(prevI, ks) - 1) < j;
+        affirm get(prevI, ks) - 1 != raw - 1;
+        gs2 = isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1, ks, get(curI, ks));
+        affirm gs2 = 1; affirm gs2 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaRehashStepOccEntry(prevI: &List<Int>, prevH: &List<Int>, curI: &List<Int>, curH: &List<Int>, oldI: &List<Int>, oldH: &List<Int>, oldSlotOf: &List<Int>, prevSlots: &List<Int>, newSlots: &List<Int>, numEntries: Int, j: Int, slot: Int, raw: Int) -> Int [{
+    affirm size(curI) = size(prevI);
+    affirm size(prevH) = size(prevI);
+    affirm size(curH) = size(prevI);
+    affirm size(oldH) = size(oldI);
+    affirm size(oldSlotOf) = numEntries;
+    affirm size(prevSlots) = numEntries;
+    affirm size(newSlots) = numEntries;
+    affirm j >= 0; affirm j < size(oldI);
+    affirm slot >= 0; affirm slot < size(prevI);
+    affirm raw >= 1; affirm raw <= numEntries;
+    affirm get(oldI, j) = raw;
+    affirm get(oldSlotOf, raw - 1) = j;
+    affirm get(prevI, slot) = 0;
+    affirm get(curI, slot) = raw;
+    affirm get(curH, slot) = get(oldH, j);
+    affirm get(newSlots, raw - 1) = slot;
+    affirm forall s where s >= 0, s < size(prevI), s != slot: get(curI, s) = get(prevI, s);
+    affirm forall s where s >= 0, s < size(prevI), s != slot: get(curH, s) = get(prevH, s);
+    affirm forall ei where ei >= 0, ei < numEntries, ei != raw - 1: get(newSlots, ei) = get(prevSlots, ei);
+    affirm firstBadSlotEntry(oldI, oldSlotOf) = numEntries;
+    affirm firstBadRehashEntry(prevI, prevH, oldH, oldSlotOf, prevSlots, j) = numEntries;
+}] [{
+    affirm firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1) = numEntries;
+}] {
+    ke = firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1);
+    if ke < numEntries {
+        okKe = slotEntryOk(oldI, oldSlotOf, ke);
+        if ke = raw - 1 {
+            ge1 = isGoodRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1, ke, get(oldSlotOf, ke));
+            affirm ge1 = 1; affirm ge1 = 0;
+            return 0;
+        };
+        de = firstBadRehashEntry(prevI, prevH, oldH, oldSlotOf, prevSlots, j);
+        gp2 = isGoodRehashEntry(prevI, prevH, oldH, oldSlotOf, prevSlots, j, ke, get(oldSlotOf, ke));
+        if get(oldSlotOf, ke) >= j + 1 {
+            ge0 = isGoodRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1, ke, get(oldSlotOf, ke));
+            affirm ge0 = 1; affirm ge0 = 0;
+            return 0;
+        };
+        if get(oldSlotOf, ke) = j {
+            affirm get(oldI, j) = ke + 1;
+            affirm ke + 1 = raw;
+            return 0;
+        };
+        affirm get(oldSlotOf, ke) < j;
+        ps = get(prevSlots, ke);
+        affirm get(prevI, ps) = ke + 1;
+        affirm ps != slot;
+        ge2 = isGoodRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1, ke, get(oldSlotOf, ke));
+        affirm ge2 = 1; affirm ge2 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaRehashStepOcc(prevI: &List<Int>, prevH: &List<Int>, curI: &List<Int>, curH: &List<Int>, oldI: &List<Int>, oldH: &List<Int>, oldSlotOf: &List<Int>, prevSlots: &List<Int>, newSlots: &List<Int>, numEntries: Int, j: Int, slot: Int, raw: Int) -> Int [{
+    affirm size(curI) = size(prevI);
+    affirm size(prevH) = size(prevI);
+    affirm size(curH) = size(prevI);
+    affirm size(oldH) = size(oldI);
+    affirm size(oldSlotOf) = numEntries;
+    affirm size(prevSlots) = numEntries;
+    affirm size(newSlots) = numEntries;
+    affirm j >= 0; affirm j < size(oldI);
+    affirm slot >= 0; affirm slot < size(prevI);
+    affirm raw >= 1; affirm raw <= numEntries;
+    affirm get(oldI, j) = raw;
+    affirm get(oldSlotOf, raw - 1) = j;
+    affirm get(prevI, slot) = 0;
+    affirm get(curI, slot) = raw;
+    affirm get(curH, slot) = get(oldH, j);
+    affirm get(newSlots, raw - 1) = slot;
+    affirm forall s where s >= 0, s < size(prevI), s != slot: get(curI, s) = get(prevI, s);
+    affirm forall s where s >= 0, s < size(prevI), s != slot: get(curH, s) = get(prevH, s);
+    affirm forall ei where ei >= 0, ei < numEntries, ei != raw - 1: get(newSlots, ei) = get(prevSlots, ei);
+    affirm firstBadSlotEntry(oldI, oldSlotOf) = numEntries;
+    affirm firstBadRehashSlot(prevI, oldSlotOf, prevSlots, numEntries, j) = size(prevI);
+    affirm firstBadRehashEntry(prevI, prevH, oldH, oldSlotOf, prevSlots, j) = numEntries;
+}] [{
+    affirm firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1) = size(curI);
+    affirm firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1) = numEntries;
+}] {
+    ds = lemmaRehashStepOccSlot(prevI, curI, oldSlotOf, prevSlots, newSlots, numEntries, j, slot, raw);
+    de = lemmaRehashStepOccEntry(prevI, prevH, curI, curH, oldI, oldH, oldSlotOf, prevSlots, newSlots, numEntries, j, slot, raw);
+    return 0;
+};
+
+ghost fn lemmaRehashStepEmpty(curI: &List<Int>, curH: &List<Int>, oldI: &List<Int>, oldH: &List<Int>, oldSlotOf: &List<Int>, newSlots: &List<Int>, numEntries: Int, j: Int) -> Int [{
+    affirm size(curH) = size(curI);
+    affirm size(oldH) = size(oldI);
+    affirm size(oldSlotOf) = numEntries;
+    affirm size(newSlots) = numEntries;
+    affirm j >= 0; affirm j < size(oldI);
+    affirm get(oldI, j) = 0;
+    affirm firstBadSlotEntry(oldI, oldSlotOf) = numEntries;
+    affirm firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, j) = size(curI);
+    affirm firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j) = numEntries;
+}] [{
+    affirm firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1) = size(curI);
+    affirm firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1) = numEntries;
+}] {
+    ks = firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1);
+    if ks < size(curI) {
+        ds = firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, j);
+        gp = isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j, ks, get(curI, ks));
+        if get(curI, ks) = 0 {
+            gs = isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1, ks, get(curI, ks));
+            affirm gs = 1; affirm gs = 0;
+            return 0;
+        };
+        affirm get(curI, ks) > 0;
+        gs = isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, j + 1, ks, get(curI, ks));
+        affirm gs = 1; affirm gs = 0;
+        return 0;
+    };
+    affirm ks = size(curI);
+    ke = firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1);
+    if ke < numEntries {
+        okKe = slotEntryOk(oldI, oldSlotOf, ke);
+        de = firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j);
+        gp2 = isGoodRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j, ke, get(oldSlotOf, ke));
+        if get(oldSlotOf, ke) >= j + 1 {
+            ge2 = isGoodRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1, ke, get(oldSlotOf, ke));
+            affirm ge2 = 1; affirm ge2 = 0;
+            return 0;
+        };
+        if get(oldSlotOf, ke) = j {
+            affirm get(oldI, j) = ke + 1;
+            affirm ke + 1 = 0;
+            return 0;
+        };
+        affirm get(oldSlotOf, ke) < j;
+        ge2 = isGoodRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, j + 1, ke, get(oldSlotOf, ke));
+        affirm ge2 = 1; affirm ge2 = 0;
+        return 0;
+    };
+    affirm ke = numEntries;
+    return 0;
+};
+
+ghost fn lemmaRehashFinish(curI: &List<Int>, curH: &List<Int>, oldI: &List<Int>, oldH: &List<Int>, oldSlotOf: &List<Int>, newSlots: &List<Int>, numEntries: Int) -> Int [{
+    affirm size(curH) = size(curI);
+    affirm size(oldH) = size(oldI);
+    affirm size(oldSlotOf) = numEntries;
+    affirm size(newSlots) = numEntries;
+    affirm firstBadSlotEntry(oldI, oldSlotOf) = numEntries;
+    affirm firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, size(oldI)) = size(curI);
+    affirm firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, size(oldI)) = numEntries;
+}] [{
+    affirm firstBadIndexSlot(curI, newSlots, numEntries) = size(curI);
+    affirm firstBadSlotEntry(curI, newSlots) = numEntries;
+}] {
+    n = size(oldI);
+    fi = firstBadIndexSlot(curI, newSlots, numEntries);
+    if fi < size(curI) {
+        ds = firstBadRehashSlot(curI, oldSlotOf, newSlots, numEntries, n);
+        gr = isGoodRehashSlot(curI, oldSlotOf, newSlots, numEntries, n, fi, get(curI, fi));
+        if get(curI, fi) = 0 {
+            gi = isGoodIndexSlot(curI, newSlots, numEntries, fi, get(curI, fi));
+            affirm gi = 1; affirm gi = 0;
+            return 0;
+        };
+        affirm get(curI, fi) > 0;
+        gi = isGoodIndexSlot(curI, newSlots, numEntries, fi, get(curI, fi));
+        affirm gi = 1; affirm gi = 0;
+        return 0;
+    };
+    fe = firstBadSlotEntry(curI, newSlots);
+    if fe < numEntries {
+        okFe = slotEntryOk(oldI, oldSlotOf, fe);
+        de = firstBadRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, n);
+        gre = isGoodRehashEntry(curI, curH, oldH, oldSlotOf, newSlots, n, fe, get(oldSlotOf, fe));
+        gie = isGoodSlotEntry(curI, newSlots, fe, get(newSlots, fe));
+        affirm gie = 1; affirm gie = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn ghostCountOccNext(index: &List<Int>, j: Int) -> Int [{
+    affirm j >= 0; affirm j < size(index);
+}] [{
+    affirm return = countOcc(index, j + 1);
+}] {
+    return countOcc(index, j + 1);
+};
+
+ghost fn ghostCountOccMonoNext(index: &List<Int>, j: Int, n: Int) -> Int [{
+    affirm j >= 0; affirm j < n; affirm n <= size(index);
+}] [{
+    affirm countOcc(index, j + 1) <= countOcc(index, n);
+}] {
+    return lemmaCountOccMono(index, j + 1, n);
+};
+
+ghost fn ghostSetSlotEntry(xs: List<Int>, raw: Int, v: Int) -> List<Int> [{
+    affirm raw >= 1; affirm raw <= size(xs);
+}] [{
+    affirm size(return) = size(xs);
+    affirm get(return, raw - 1) = v;
+    affirm forall j where j >= 0, j < size(xs), j != raw - 1: get(return, j) = get(xs, j);
+}] {
+    set(&mut xs, raw - 1, v);
+    return xs;
+};
+
+// Rehash: ZERO foralls in the loop invariant AND ZERO foralls in requires/ensures!
+fn rehashTableOccStep(
+    cur: TableCore,
+    ghost prevSM: SlotMap,
+    oldT: &TableCore,
+    ghost oldSlotOf: &SlotMap,
+    numEntries: Int,
+    j: Int,
+    raw: Int
+) -> (TableCore, ghost SlotMap) [{
+    affirm size(cur.index) >= 8;
+    affirm numEntries >= 0;
+    affirm numEntries < size(cur.index);
+    affirm size(oldSlotOf.slots) = numEntries;
+    affirm size(prevSM.slots) = numEntries;
+    affirm j >= 0; affirm j < size(oldT.index);
+    affirm raw > 0;
+    affirm get(oldT.index, j) = raw;
+    affirm countOcc(oldT.index, size(oldT.index)) = numEntries;
+    affirm countOcc(cur.index, size(cur.index)) = countOcc(oldT.index, j);
+    affirm firstBadSlotEntry(oldT.index, oldSlotOf.slots) = numEntries;
+    affirm firstBadIndexSlot(oldT.index, oldSlotOf.slots, numEntries) = size(oldT.index);
+    affirm firstBadRehashSlot(cur.index, oldSlotOf.slots, prevSM.slots, numEntries, j) = size(cur.index);
+    affirm firstBadRehashEntry(cur.index, cur.hashes, oldT.hashes, oldSlotOf.slots, prevSM.slots, j) = numEntries;
+}] [{
+    affirm size(return.0.index) = size(cur.index);
+    affirm size(return.0.hashes) = size(cur.index);
+    affirm size(return.1.slots) = numEntries;
+    affirm countOcc(return.0.index, size(cur.index)) = countOcc(oldT.index, j + 1);
+    affirm firstBadRehashSlot(return.0.index, oldSlotOf.slots, return.1.slots, numEntries, j + 1) = size(cur.index);
+    affirm firstBadRehashEntry(return.0.index, return.0.hashes, oldT.hashes, oldSlotOf.slots, return.1.slots, j + 1) = numEntries;
+}] {
+    newCap = size(cur.index);
+    n = size(oldT.index);
+    ghost cj = ghostCountOccNext(&oldT.index, j);
+    ghost dm = ghostCountOccMonoNext(&oldT.index, j, n);
+    ghost prevCnt = countOcc(&cur.index, newCap);
+    affirm prevCnt = countOcc(oldT.index, j);
+    affirm cj = prevCnt + 1;
+    affirm cj <= numEntries;
+    affirm cj < newCap;
+    ghost okOld = indexSlotOk(&oldT.index, &oldSlotOf.slots, numEntries, j);
+    ghost okR = tableReachSlotOk(oldT, j);
+    h = get(oldT.hashes, j);
+    ghost prevI = ghostCloneInts(&cur.index);
+    ghost prevH = ghostCloneInts(&cur.hashes);
+    ghost pSlots = ghostCloneInts(&prevSM.slots);
+    (cur2, slot) = tableInsertStep(cur, h, raw);
+    affirm countOcc(cur2.index, newCap) = cj;
+    ghost newSlots = ghostSetSlotEntry(prevSM.slots, raw, slot);
+    ghost ds = lemmaRehashStepOcc(&prevI, &prevH, &cur2.index, &cur2.hashes, &oldT.index, &oldT.hashes, &oldSlotOf.slots, &pSlots, &newSlots, numEntries, j, slot, raw);
+    ghost outSM = mkSlotMap(newSlots);
+    return (cur2, ghost outSM);
+};
+
+fn rehashTable(oldT: &TableCore, newCap: Int, numEntries: Int, ghost oldSlotOf: &SlotMap) -> (TableCore, ghost SlotMap) [{
+    affirm newCap >= 8;
+    affirm numEntries >= 0;
+    affirm numEntries < newCap;
+    affirm size(oldSlotOf.slots) = numEntries;
+    affirm countOcc(oldT.index, size(oldT.index)) = numEntries;
+    affirm firstBadSlotEntry(oldT.index, oldSlotOf.slots) = numEntries;
+    affirm firstBadIndexSlot(oldT.index, oldSlotOf.slots, numEntries) = size(oldT.index);
+}] [{
+    affirm size(return.0.index) = newCap;
+    affirm size(return.0.hashes) = newCap;
+    affirm size(return.1.slots) = numEntries;
+    affirm countOcc(return.0.index, newCap) = numEntries;
+    affirm firstBadSlotEntry(return.0.index, return.1.slots) = numEntries;
+    affirm firstBadIndexSlot(return.0.index, return.1.slots, numEntries) = newCap;
+    affirm firstBadRehashEntry(return.0.index, return.0.hashes, oldT.hashes, oldSlotOf.slots, return.1.slots, size(oldT.index)) = numEntries;
+}] {
+    cur = tableZero(newCap);
+    ghost curSM = mkSlotMap(ghostZeroInts(numEntries));
+    ghost c0 = countOcc(&oldT.index, 0);
+    ghost di = lemmaRehashInit(&cur.index, &cur.hashes, &oldT.index, &oldT.hashes, &oldSlotOf.slots, &curSM.slots, numEntries);
+    n = size(oldT.index);
+    j = 0;
+    while j < n [{
+        affirm j >= 0; affirm j <= n;
+        affirm n = size(oldT.index);
+        affirm size(cur.index) = newCap;
+        affirm size(cur.hashes) = newCap;
+        affirm size(curSM.slots) = numEntries;
+        affirm countOcc(cur.index, newCap) = countOcc(oldT.index, j);
+        affirm firstBadRehashSlot(cur.index, oldSlotOf.slots, curSM.slots, numEntries, j) = newCap;
+        affirm firstBadRehashEntry(cur.index, cur.hashes, oldT.hashes, oldSlotOf.slots, curSM.slots, j) = numEntries;
+    }] shrinks n - j {
+        raw = get(oldT.index, j);
+        if raw > 0 {
+            (cur, ghost curSM) = rehashTableOccStep(cur, curSM, oldT, oldSlotOf, numEntries, j, raw);
+        } else {
+            ghost okOld = indexSlotOk(&oldT.index, &oldSlotOf.slots, numEntries, j);
+            affirm raw = 0;
+            ghost cj = ghostCountOccNext(&oldT.index, j);
+            affirm cj = countOcc(oldT.index, j);
+            ghost ds0 = lemmaRehashStepEmpty(&cur.index, &cur.hashes, &oldT.index, &oldT.hashes, &oldSlotOf.slots, &curSM.slots, numEntries, j);
+            affirm countOcc(cur.index, newCap) = cj;
+        };
+        j = j + 1;
+    };
+    affirm j = n;
+    affirm countOcc(cur.index, newCap) = numEntries;
+    ghost df = lemmaRehashFinish(&cur.index, &cur.hashes, &oldT.index, &oldT.hashes, &oldSlotOf.slots, &curSM.slots, numEntries);
+    return (cur, ghost curSM);
+};
+
+// --- Zero-forall backwardShiftTable (Algorithm R, Knuth TAOCP Vol 3 §6.4) ---
+
+fn shouldShift(cap: Int, hole: Int, next: Int, nh: Int) -> Bool [{
+    affirm cap >= 1;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm hole != next;
+    affirm nh >= 0;
+}] [{
+    affirm return === true => probeDist(cap, slotStart(nh, cap), hole) < probeDist(cap, slotStart(nh, cap), next);
+    affirm return === false => probeDist(cap, slotStart(nh, cap), next) < probeDist(cap, slotStart(nh, cap), hole);
+}] {
+    ideal = slotStart(nh, cap);
+    ghost dHole = ghostProbeDist(cap, ideal, hole);
+    ghost dNext = ghostProbeDist(cap, ideal, next);
+    if hole < next {
+        if ideal <= hole || ideal > next { affirm dHole < dNext; return true; };
+        affirm dNext < dHole;
+        return false;
+    };
+    if ideal <= hole && ideal > next { affirm dHole < dNext; return true; };
+    affirm dNext < dHole;
+    return false;
+};
+
+ghost fn lemmaCyclicNextBetween(cap: Int, hole: Int, next: Int, s: Int, ideal: Int) -> Int [{
+    affirm cap >= 1;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm s >= 0; affirm s < cap;
+    affirm ideal >= 0; affirm ideal < cap;
+    affirm hole != next;
+    affirm s != hole;
+    affirm s != next;
+    affirm probeDist(cap, hole, s) > probeDist(cap, hole, next);
+    affirm probeDist(cap, ideal, hole) <= probeDist(cap, ideal, s);
+}] [{
+    affirm probeDist(cap, ideal, next) < probeDist(cap, ideal, s);
+}] {
+    dhs = probeDist(cap, hole, s);
+    dhn = probeDist(cap, hole, next);
+    dis = probeDist(cap, ideal, s);
+    dih = probeDist(cap, ideal, hole);
+    din = probeDist(cap, ideal, next);
+    if hole < next {
+        if s > next {
+            if ideal <= hole { affirm dih = hole - ideal; affirm din = next - ideal; affirm dis = s - ideal; return 0; };
+            if ideal <= s { affirm dih = cap - ideal + hole; affirm dis = s - ideal; return 0; };
+            affirm ideal > s;
+            affirm dih = cap - ideal + hole; affirm din = cap - ideal + next; affirm dis = cap - ideal + s;
+            return 0;
+        };
+        if s > hole { affirm dhs = s - hole; affirm dhn = next - hole; affirm dhs < dhn; return 0; };
+        affirm s < hole;
+        if ideal <= s { affirm dis = s - ideal; affirm dih = hole - ideal; return 0; };
+        if ideal <= hole { affirm dih = hole - ideal; affirm din = next - ideal; affirm dis = cap - ideal + s; return 0; };
+        affirm ideal > hole;
+        if ideal > next { affirm dih = cap - ideal + hole; affirm dis = cap - ideal + s; return 0; };
+        affirm ideal <= next;
+        affirm dih = cap - ideal + hole; affirm dis = cap - ideal + s;
+        return 0;
+    };
+    affirm hole > next;
+    if s > hole { affirm dhs = s - hole; affirm dhn = cap - hole + next; affirm dhs < dhn; return 0; };
+    if s < next { affirm dhs = cap - hole + s; affirm dhn = cap - hole + next; affirm dhs < dhn; return 0; };
+    affirm s > next; affirm s < hole;
+    if ideal > hole { affirm dih = cap - ideal + hole; affirm dis = cap - ideal + s; return 0; };
+    if ideal <= next { affirm dih = hole - ideal; affirm dis = s - ideal; return 0; };
+    if ideal <= s { affirm dih = hole - ideal; affirm dis = s - ideal; return 0; };
+    affirm ideal > s; affirm ideal <= hole;
+    affirm dih = hole - ideal; affirm din = cap - ideal + next; affirm dis = cap - ideal + s;
+    return 0;
+};
+
+ghost fn lemmaCyclicExtend(cap: Int, hole: Int, next: Int, s: Int) -> Int [{
+    affirm cap >= 1;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm s >= 0; affirm s < cap;
+    affirm probeDist(cap, hole, next) < cap - 1;
+    affirm probeDist(cap, hole, s) > 0;
+    affirm probeDist(cap, hole, s) < probeDist(cap, hole, nextSlot(cap, next));
+}] [{
+    affirm s = next => probeDist(cap, hole, s) = probeDist(cap, hole, next);
+    affirm s != next => probeDist(cap, hole, s) < probeDist(cap, hole, next);
+}] {
+    da = lemmaAdvanceDist(cap, hole, next);
+    if s = next { return 0; };
+    dhs = probeDist(cap, hole, s);
+    dhn = probeDist(cap, hole, next);
+    affirm dhs <= dhn;
+    if dhs = dhn {
+        if hole <= s {
+            if hole <= next { affirm dhs = s - hole; affirm dhn = next - hole; affirm s = next; return 0; };
+            affirm dhs = s - hole; affirm dhn = cap - hole + next; return 0;
+        };
+        if hole <= next { affirm dhn = next - hole; affirm dhs = cap - hole + s; return 0; };
+        affirm dhs = cap - hole + s; affirm dhn = cap - hole + next; affirm s = next;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaReachNonEmpty(index: &List<Int>, lens: &List<Int>, cur: Int, target: Int, rem: Int) -> Int [{
+    affirm size(index) >= 1;
+    affirm size(lens) = size(index);
+    affirm cur >= 0; affirm cur < size(index);
+    affirm target >= 0; affirm target < size(index);
+    affirm rem = probeDist(size(index), cur, target);
+    affirm rem >= 0;
+    affirm probeDist(size(index), cur, target) < get(lens, cur);
+    affirm firstBadRunSlot(index, lens) = size(index);
+}] [{
+    affirm get(index, target) > 0;
+}] shrinks rem {
+    cap = size(index);
+    ok = runSlotOk(index, lens, cur);
+    if get(index, cur) = 0 { affirm get(lens, cur) = 0; return 0; };
+    affirm get(index, cur) > 0;
+    if cur = target { return 0; };
+    nr = nextRunLen(lens, cur);
+    dn = lemmaNextDist(cap, cur, target);
+    ns = nextSlot(cap, cur);
+    return lemmaReachNonEmpty(index, lens, ns, target, rem - 1);
+};
+
+ghost fn isGoodGapSlot(origI: &List<Int>, outI: &List<Int>, outH: &List<Int>, origLens: &List<Int>, hole: Int, next: Int, s: Int, raw: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => return = 1 => raw >= 0;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => return = 1 => s = hole => raw = 0;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => return = 1 => s != hole => raw = 0 => get(origI, s) = 0;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => return = 1 => s != hole => get(origI, s) > 0 => raw > 0;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => return = 1 => raw > 0 => get(origI, s) > 0;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => return = 1 => raw > 0 => get(outH, s) >= 0;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => return = 1 => raw > 0 => probeDist(size(origI), slotStart(get(outH, s), size(origI)), s) < get(origLens, slotStart(get(outH, s), size(origI)));
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => return = 1 => raw > 0 => probeDist(size(origI), hole, s) > 0 => probeDist(size(origI), hole, s) < probeDist(size(origI), hole, next) => probeDist(size(origI), slotStart(get(outH, s), size(origI)), s) < probeDist(size(origI), slotStart(get(outH, s), size(origI)), hole);
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => s = hole => raw = 0 => return = 1;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => s != hole => raw = 0 => get(origI, s) = 0 => return = 1;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => s != hole => raw > 0 => get(origI, s) > 0 => get(outH, s) >= 0 => probeDist(size(origI), slotStart(get(outH, s), size(origI)), s) < get(origLens, slotStart(get(outH, s), size(origI))) => probeDist(size(origI), hole, s) >= probeDist(size(origI), hole, next) => return = 1;
+    affirm size(origI) >= 1 => size(outI) = size(origI) => size(outH) = size(origI) => size(origLens) = size(origI) => hole >= 0 => hole < size(origI) => next >= 0 => next < size(origI) => s >= 0 => s < size(origI) => raw = get(outI, s) => s != hole => raw > 0 => get(origI, s) > 0 => get(outH, s) >= 0 => probeDist(size(origI), slotStart(get(outH, s), size(origI)), s) < get(origLens, slotStart(get(outH, s), size(origI))) => probeDist(size(origI), slotStart(get(outH, s), size(origI)), s) < probeDist(size(origI), slotStart(get(outH, s), size(origI)), hole) => return = 1;
+}] {
+    cap = size(origI);
+    if cap < 1 || size(outI) != cap || size(outH) != cap || size(origLens) != cap || hole < 0 || hole >= cap || next < 0 || next >= cap || s < 0 || s >= cap { return 0; };
+    if raw < 0 { return 0; };
+    if s = hole { if raw = 0 { return 1; }; return 0; };
+    if raw = 0 { if get(origI, s) = 0 { return 1; }; return 0; };
+    if get(origI, s) <= 0 { return 0; };
+    h = get(outH, s);
+    if h < 0 { return 0; };
+    ideal = slotStart(h, cap);
+    if probeDist(cap, ideal, s) >= get(origLens, ideal) { return 0; };
+    dhs = probeDist(cap, hole, s);
+    dhn = probeDist(cap, hole, next);
+    if dhs > 0 && dhs < dhn {
+        if probeDist(cap, ideal, s) < probeDist(cap, ideal, hole) { return 1; };
+        return 0;
+    };
+    return 1;
+};
+
+ghost fn firstBadGapSlot(origI: &List<Int>, outI: &List<Int>, outH: &List<Int>, origLens: &List<Int>, hole: Int, next: Int) -> Int [{
+    affirm size(origI) >= 1;
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm size(origLens) = size(origI);
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+}] [{
+    affirm return >= 0;
+    affirm return <= size(outI);
+    affirm return < size(outI) => isGoodGapSlot(origI, outI, outH, origLens, hole, next, return, get(outI, return)) = 0;
+    affirm forall j in 0..return: isGoodGapSlot(origI, outI, outH, origLens, hole, next, j, get(outI, j)) = 1;
+}] {
+    i = 0;
+    while i < size(outI) [{
+        affirm i >= 0; affirm i <= size(outI);
+        affirm forall j in 0..i: isGoodGapSlot(origI, outI, outH, origLens, hole, next, j, get(outI, j)) = 1;
+    }] shrinks size(outI) - i {
+        if isGoodGapSlot(origI, outI, outH, origLens, hole, next, i, get(outI, i)) = 0 { return i; };
+        affirm isGoodGapSlot(origI, outI, outH, origLens, hole, next, i, get(outI, i)) = 1;
+        i = i + 1;
+    };
+    return size(outI);
+};
+
+ghost fn lemmaGapSlotOk(origI: &List<Int>, outI: &List<Int>, outH: &List<Int>, origLens: &List<Int>, hole: Int, next: Int, s: Int) -> Int [{
+    affirm size(origI) >= 1;
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm size(origLens) = size(origI);
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+    affirm s >= 0; affirm s < size(origI);
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = size(origI);
+}] [{
+    affirm get(outI, s) >= 0;
+    affirm s = hole => get(outI, s) = 0;
+    affirm s != hole => get(outI, s) = 0 => get(origI, s) = 0;
+    affirm s != hole => get(origI, s) > 0 => get(outI, s) > 0;
+    affirm get(outI, s) > 0 => get(origI, s) > 0;
+    affirm get(outI, s) > 0 => get(outH, s) >= 0;
+    affirm get(outI, s) > 0 => probeDist(size(origI), slotStart(get(outH, s), size(origI)), s) < get(origLens, slotStart(get(outH, s), size(origI)));
+    affirm get(outI, s) > 0 => probeDist(size(origI), hole, s) > 0 => probeDist(size(origI), hole, s) < probeDist(size(origI), hole, next) => probeDist(size(origI), slotStart(get(outH, s), size(origI)), s) < probeDist(size(origI), slotStart(get(outH, s), size(origI)), hole);
+}] {
+    d = firstBadGapSlot(origI, outI, outH, origLens, hole, next);
+    g = isGoodGapSlot(origI, outI, outH, origLens, hole, next, s, get(outI, s));
+    affirm g = 1;
+    return 0;
+};
+
+ghost fn lemmaAllNonNegFromGap(origI: &List<Int>, outI: &List<Int>, outH: &List<Int>, origLens: &List<Int>, hole: Int, next: Int) -> Int [{
+    affirm size(origI) >= 1;
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm size(origLens) = size(origI);
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = size(origI);
+}] [{
+    affirm forall j in 0..size(outI): get(outI, j) >= 0;
+}] {
+    n = size(outI);
+    i = 0;
+    while i < n [{
+        affirm i >= 0; affirm i <= n;
+        affirm n = size(outI);
+        affirm forall j in 0..i: get(outI, j) >= 0;
+    }] shrinks n - i {
+        ok = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, i);
+        i = i + 1;
+    };
+    return 0;
+};
+
+ghost fn lemmaRunLenWithoutHole(origI: &List<Int>, origLens: &List<Int>, outI: &List<Int>, outH: &List<Int>, newLens: &List<Int>, hole: Int, next: Int, cur: Int, target: Int, rem: Int) -> Int [{
+    affirm size(origI) >= 1;
+    affirm size(origLens) = size(origI);
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm size(newLens) = size(origI);
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+    affirm cur >= 0; affirm cur < size(origI);
+    affirm target >= 0; affirm target < size(origI);
+    affirm rem = probeDist(size(origI), cur, target);
+    affirm rem >= 0;
+    affirm probeDist(size(origI), cur, target) < get(origLens, cur);
+    affirm probeDist(size(origI), cur, target) < probeDist(size(origI), cur, hole);
+    affirm cur != hole;
+    affirm firstBadRunSlot(origI, origLens) = size(origI);
+    affirm firstBadRunSlot(outI, newLens) = size(origI);
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = size(origI);
+}] [{
+    affirm probeDist(size(origI), cur, target) < get(newLens, cur);
+}] shrinks rem {
+    cap = size(origI);
+    okO = runSlotOk(origI, origLens, cur);
+    okG = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, cur);
+    okN = runSlotOk(outI, newLens, cur);
+    if get(origI, cur) = 0 { affirm get(origLens, cur) = 0; };
+    affirm get(origI, cur) > 0;
+    affirm get(outI, cur) > 0;
+    if cur = target {
+        d0 = probeDist(cap, cur, target);
+        affirm d0 = 0;
+        affirm get(newLens, cur) >= 1;
+        affirm rem = 0;
+    } else {
+        nrO = nextRunLen(origLens, cur);
+        nrN = nextRunLen(newLens, cur);
+        dnT = lemmaNextDist(cap, cur, target);
+        dnH = lemmaNextDist(cap, cur, hole);
+        ns = nextSlot(cap, cur);
+        affirm nrO = get(origLens, ns);
+        affirm nrN = get(newLens, ns);
+        affirm get(origLens, cur) = 1 + nrO;
+        affirm get(newLens, cur) = 1 + nrN;
+        affirm probeDist(cap, ns, target) = rem - 1;
+        affirm rem < 1 + nrO;
+        affirm rem - 1 < nrO;
+        affirm probeDist(cap, ns, target) < get(origLens, ns);
+        affirm probeDist(cap, ns, target) < probeDist(cap, ns, hole);
+        if ns = hole { z = probeDist(cap, ns, hole); affirm z = 0; };
+        affirm ns != hole;
+        rec = lemmaRunLenWithoutHole(origI, origLens, outI, outH, newLens, hole, next, ns, target, rem - 1);
+        affirm rem - 1 < nrN;
+    };
+    affirm rem < get(newLens, cur);
+    return 0;
+};
+
+ghost fn lemmaDistInjective(cap: Int, start: Int, a: Int, b: Int) -> Int [{
+    affirm cap >= 1;
+    affirm start >= 0; affirm start < cap;
+    affirm a >= 0; affirm a < cap;
+    affirm b >= 0; affirm b < cap;
+    affirm probeDist(cap, start, a) = probeDist(cap, start, b);
+}] [{
+    affirm a = b;
+}] {
+    da = probeDist(cap, start, a);
+    db = probeDist(cap, start, b);
+    if a >= start {
+        affirm da = a - start;
+        if b >= start { affirm db = b - start; return 0; };
+        affirm db = cap - start + b;
+        return 0;
+    };
+    affirm da = cap - start + a;
+    if b >= start { affirm db = b - start; return 0; };
+    affirm db = cap - start + b;
+    return 0;
+};
+
+ghost fn lemmaNoHoleOnPath(origI: &List<Int>, origLens: &List<Int>, outI: &List<Int>, outH: &List<Int>, hole: Int, next: Int, k: Int) -> Int [{
+    affirm size(origI) >= 2;
+    affirm size(origLens) = size(origI);
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+    affirm k >= 0; affirm k < size(origI);
+    affirm hole != next;
+    affirm get(outI, next) = 0;
+    affirm get(outI, k) > 0;
+    affirm firstBadRunSlot(origI, origLens) = size(origI);
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = size(origI);
+}] [{
+    affirm get(outH, k) >= 0;
+    affirm slotStart(get(outH, k), size(origI)) != hole;
+    affirm probeDist(size(origI), slotStart(get(outH, k), size(origI)), k) < get(origLens, slotStart(get(outH, k), size(origI)));
+    affirm probeDist(size(origI), slotStart(get(outH, k), size(origI)), k) < probeDist(size(origI), slotStart(get(outH, k), size(origI)), hole);
+}] {
+    cap = size(origI);
+    okG = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, k);
+    okP = lemmaGapPos(origI, outI, outH, origLens, hole, next, k);
+    okN = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, next);
+    if k = hole { affirm get(outI, k) = 0; return 0; };
+    if k = next { affirm get(outI, k) = 0; return 0; };
+    affirm k != hole;
+    affirm k != next;
+    affirm get(origI, next) = 0;
+    ideal = slotStart(get(outH, k), cap);
+    dk = probeDist(cap, ideal, k);
+    dh = probeDist(cap, ideal, hole);
+    dhs = probeDist(cap, hole, k);
+    dhn = probeDist(cap, hole, next);
+    if dhs = 0 { affirm k = hole; return 0; };
+    affirm dhs > 0;
+    if dhs < dhn {
+        affirm dk < dh;
+    } else {
+        if dhs = dhn {
+            di = lemmaDistInjective(cap, hole, k, next);
+            affirm k = next;
+            return 0;
+        };
+        affirm dhs > dhn;
+        if dh <= dk {
+            db = lemmaCyclicNextBetween(cap, hole, next, k, ideal);
+            dn = probeDist(cap, ideal, next);
+            affirm dk < get(origLens, ideal);
+            affirm dn < dk;
+            affirm dn < get(origLens, ideal);
+            drn = lemmaReachNonEmpty(origI, origLens, ideal, next, dn);
+            affirm get(origI, next) = 0;
+            affirm get(origI, next) > 0;
+            return 0;
+        };
+        affirm dk < dh;
+    };
+    if ideal = hole {
+        affirm dh = 0; affirm dk >= 0;
+        affirm dk < 0;
+        return 0;
+    };
+    affirm ideal != hole;
+    return 0;
+};
+
+ghost fn lemmaBackwardShiftReach(origI: &List<Int>, origLens: &List<Int>, outI: &List<Int>, outH: &List<Int>, newLens: &List<Int>, hole: Int, next: Int) -> Int [{
+    affirm size(origI) >= 2;
+    affirm size(origLens) = size(origI);
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm size(newLens) = size(origI);
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+    affirm hole != next;
+    affirm get(outI, next) = 0;
+    affirm firstBadRunSlot(origI, origLens) = size(origI);
+    affirm firstBadRunSlot(outI, newLens) = size(origI);
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = size(origI);
+}] [{
+    affirm firstBadReachSlot(outI, outH, newLens) = size(origI);
+}] {
+    cap = size(origI);
+    k = firstBadReachSlot(outI, outH, newLens);
+    if k < cap {
+        okG = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, k);
+        if get(outI, k) = 0 {
+            g0 = isGoodReachSlot(outI, outH, newLens, k, get(outI, k));
+            affirm g0 = 1; affirm g0 = 0;
+            return 0;
+        };
+        affirm get(outI, k) > 0;
+        nhp = lemmaNoHoleOnPath(origI, origLens, outI, outH, hole, next, k);
+        ideal = slotStart(get(outH, k), cap);
+        dk = probeDist(cap, ideal, k);
+        dw = lemmaRunLenWithoutHole(origI, origLens, outI, outH, newLens, hole, next, ideal, k, dk);
+        g1 = isGoodReachSlot(outI, outH, newLens, k, get(outI, k));
+        affirm g1 = 1; affirm g1 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn isGoodPresHash(origH: &List<Int>, outH: &List<Int>, origSlots: &List<Int>, outSlots: &List<Int>, ei: Int, os: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm ei >= 0 => ei < size(origSlots) => size(outSlots) = size(origSlots) => os = get(origSlots, ei) => os >= 0 => os < size(origH) => get(outSlots, ei) >= 0 => get(outSlots, ei) < size(outH) => return = 1 => get(outH, get(outSlots, ei)) = get(origH, os);
+    affirm ei >= 0 => ei < size(origSlots) => size(outSlots) = size(origSlots) => os = get(origSlots, ei) => os >= 0 => os < size(origH) => get(outSlots, ei) >= 0 => get(outSlots, ei) < size(outH) => get(outH, get(outSlots, ei)) = get(origH, os) => return = 1;
+}] {
+    if ei < 0 || ei >= size(origSlots) || size(outSlots) != size(origSlots) || os < 0 || os >= size(origH) { return 0; };
+    ns = get(outSlots, ei);
+    if ns < 0 || ns >= size(outH) { return 0; };
+    if get(outH, ns) = get(origH, os) { return 1; };
+    return 0;
+};
+
+ghost fn firstBadPresHash(origH: &List<Int>, outH: &List<Int>, origSlots: &List<Int>, outSlots: &List<Int>) -> Int [{
+    affirm size(outSlots) = size(origSlots);
+}] [{
+    affirm return >= 0;
+    affirm return <= size(origSlots);
+    affirm return < size(origSlots) => isGoodPresHash(origH, outH, origSlots, outSlots, return, get(origSlots, return)) = 0;
+    affirm forall j in 0..return: isGoodPresHash(origH, outH, origSlots, outSlots, j, get(origSlots, j)) = 1;
+}] {
+    i = 0;
+    while i < size(origSlots) [{
+        affirm i >= 0; affirm i <= size(origSlots);
+        affirm forall j in 0..i: isGoodPresHash(origH, outH, origSlots, outSlots, j, get(origSlots, j)) = 1;
+    }] shrinks size(origSlots) - i {
+        if isGoodPresHash(origH, outH, origSlots, outSlots, i, get(origSlots, i)) = 0 { return i; };
+        affirm isGoodPresHash(origH, outH, origSlots, outSlots, i, get(origSlots, i)) = 1;
+        i = i + 1;
+    };
+    return size(origSlots);
+};
+
+ghost fn lemmaBackwardShiftInit(origI: &List<Int>, origH: &List<Int>, origLens: &List<Int>, outI: &List<Int>, outH: &List<Int>, slots: &List<Int>, start: Int, numEntries: Int) -> Int [{
+    affirm size(origI) >= 2;
+    affirm size(origH) = size(origI);
+    affirm size(origLens) = size(origI);
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm size(slots) = numEntries;
+    affirm start >= 0; affirm start < size(origI);
+    affirm get(origI, start) > 0;
+    affirm get(outI, start) = 0;
+    affirm forall j where j >= 0, j < size(origI), j != start: get(outI, j) = get(origI, j);
+    affirm forall j where j >= 0, j < size(origI), j != start: get(outH, j) = get(origH, j);
+    affirm firstBadRunSlot(origI, origLens) = size(origI);
+    affirm firstBadReachSlot(origI, origH, origLens) = size(origI);
+    affirm firstBadSlotEntry(outI, slots) = numEntries;
+}] [{
+    affirm firstBadGapSlot(origI, outI, outH, origLens, start, nextSlot(size(origI), start)) = size(origI);
+    affirm firstBadPresHash(origH, outH, slots, slots) = numEntries;
+}] {
+    cap = size(origI);
+    nxt = nextSlot(cap, start);
+    da = lemmaAdvanceDist(cap, start, start);
+    d0 = probeDist(cap, start, start);
+    affirm probeDist(cap, start, nxt) = 1;
+    kg = firstBadGapSlot(origI, outI, outH, origLens, start, nxt);
+    if kg < cap {
+        if kg = start {
+            g0 = isGoodGapSlot(origI, outI, outH, origLens, start, nxt, kg, get(outI, kg));
+            affirm g0 = 1; affirm g0 = 0;
+            return 0;
+        };
+        okO = runSlotOk(origI, origLens, kg);
+        okR = reachSlotOk(origI, origH, origLens, kg);
+        if get(outI, kg) = 0 {
+            g1 = isGoodGapSlot(origI, outI, outH, origLens, start, nxt, kg, get(outI, kg));
+            affirm g1 = 1; affirm g1 = 0;
+            return 0;
+        };
+        affirm get(outI, kg) > 0;
+        dk = probeDist(cap, start, kg);
+        if dk = 0 { affirm kg = start; };
+        affirm dk >= 1;
+        g2 = isGoodGapSlot(origI, outI, outH, origLens, start, nxt, kg, get(outI, kg));
+        affirm g2 = 1; affirm g2 = 0;
+        return 0;
+    };
+    kp = firstBadPresHash(origH, outH, slots, slots);
+    if kp < numEntries {
+        okE = slotEntryOk(outI, slots, kp);
+        affirm get(slots, kp) != start;
+        gp = isGoodPresHash(origH, outH, slots, slots, kp, get(slots, kp));
+        affirm gp = 1; affirm gp = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaShiftKeep(origI: &List<Int>, outI: &List<Int>, outH: &List<Int>, origLens: &List<Int>, cap: Int, hole: Int, next: Int, nh: Int) -> Int [{
+    affirm cap >= 2;
+    affirm size(origI) = cap;
+    affirm size(outI) = cap;
+    affirm size(outH) = cap;
+    affirm size(origLens) = cap;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm hole != next;
+    affirm get(outI, next) > 0;
+    affirm nh = get(outH, next);
+    affirm nh >= 0;
+    affirm probeDist(cap, hole, next) < cap - 1;
+    affirm shouldShift(cap, hole, next, nh) === false;
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = cap;
+}] [{
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, nextSlot(cap, next)) = cap;
+}] {
+    sh = shouldShift(cap, hole, next, nh);
+    affirm sh === false;
+    n2 = nextSlot(cap, next);
+    k = firstBadGapSlot(origI, outI, outH, origLens, hole, n2);
+    if k < cap {
+        ok = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, k);
+        if k = hole {
+            g0 = isGoodGapSlot(origI, outI, outH, origLens, hole, n2, k, get(outI, k));
+            affirm g0 = 1; affirm g0 = 0;
+            return 0;
+        };
+        if get(outI, k) = 0 {
+            g1 = isGoodGapSlot(origI, outI, outH, origLens, hole, n2, k, get(outI, k));
+            affirm g1 = 1; affirm g1 = 0;
+            return 0;
+        };
+        affirm get(outI, k) > 0;
+        dhk = probeDist(cap, hole, k);
+        dhn2 = probeDist(cap, hole, n2);
+        if dhk >= dhn2 {
+            g2 = isGoodGapSlot(origI, outI, outH, origLens, hole, n2, k, get(outI, k));
+            affirm g2 = 1; affirm g2 = 0;
+            return 0;
+        };
+        if dhk = 0 { affirm k = hole; };
+        affirm dhk > 0;
+        de = lemmaCyclicExtend(cap, hole, next, k);
+        if k = next {
+            g3 = isGoodGapSlot(origI, outI, outH, origLens, hole, n2, k, get(outI, k));
+            affirm g3 = 1; affirm g3 = 0;
+            return 0;
+        };
+        affirm probeDist(cap, hole, k) < probeDist(cap, hole, next);
+        g4 = isGoodGapSlot(origI, outI, outH, origLens, hole, n2, k, get(outI, k));
+        affirm g4 = 1; affirm g4 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaShiftMoveSlots(origI: &List<Int>, origH: &List<Int>, prevI: &List<Int>, prevH: &List<Int>, newI: &List<Int>, newH: &List<Int>, origSlots: &List<Int>, prevSlots: &List<Int>, newSlots: &List<Int>, numEntries: Int, hole: Int, next: Int, val: Int, nh: Int) -> Int [{
+    affirm size(origI) >= 2;
+    affirm size(origH) = size(origI);
+    affirm size(prevI) = size(origI);
+    affirm size(prevH) = size(origI);
+    affirm size(newI) = size(origI);
+    affirm size(newH) = size(origI);
+    affirm size(origSlots) = numEntries;
+    affirm size(prevSlots) = numEntries;
+    affirm size(newSlots) = numEntries;
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+    affirm hole != next;
+    affirm val >= 1; affirm val <= numEntries;
+    affirm get(prevI, hole) = 0;
+    affirm get(prevI, next) = val;
+    affirm get(prevH, next) = nh;
+    affirm get(newI, hole) = val;
+    affirm get(newI, next) = 0;
+    affirm get(newH, hole) = nh;
+    affirm get(newSlots, val - 1) = hole;
+    affirm forall j where j >= 0, j < size(origI), j != hole, j != next: get(newI, j) = get(prevI, j);
+    affirm forall j where j >= 0, j < size(origI), j != hole, j != next: get(newH, j) = get(prevH, j);
+    affirm forall ei where ei >= 0, ei < numEntries, ei != val - 1: get(newSlots, ei) = get(prevSlots, ei);
+    affirm firstBadIndexSlot(prevI, prevSlots, numEntries) = size(origI);
+    affirm firstBadSlotEntry(prevI, prevSlots) = numEntries;
+    affirm firstBadPresHash(origH, prevH, origSlots, prevSlots) = numEntries;
+    affirm firstBadSlotEntry(origI, origSlots) = numEntries;
+}] [{
+    affirm firstBadIndexSlot(newI, newSlots, numEntries) = size(origI);
+    affirm firstBadSlotEntry(newI, newSlots) = numEntries;
+    affirm firstBadPresHash(origH, newH, origSlots, newSlots) = numEntries;
+}] {
+    cap = size(origI);
+    okPN = indexSlotOk(prevI, prevSlots, numEntries, next);
+    affirm get(prevI, next) > 0;
+    affirm get(prevSlots, val - 1) = next;
+    ki = firstBadIndexSlot(newI, newSlots, numEntries);
+    if ki < cap {
+        if ki = next {
+            g0 = isGoodIndexSlot(newI, newSlots, numEntries, ki, get(newI, ki));
+            affirm g0 = 1; affirm g0 = 0;
+            return 0;
+        };
+        if ki = hole {
+            g1 = isGoodIndexSlot(newI, newSlots, numEntries, ki, get(newI, ki));
+            affirm g1 = 1; affirm g1 = 0;
+            return 0;
+        };
+        okPI = indexSlotOk(prevI, prevSlots, numEntries, ki);
+        if get(prevI, ki) = 0 {
+            g2 = isGoodIndexSlot(newI, newSlots, numEntries, ki, get(newI, ki));
+            affirm g2 = 1; affirm g2 = 0;
+            return 0;
+        };
+        affirm get(prevI, ki) > 0;
+        affirm get(prevSlots, get(prevI, ki) - 1) = ki;
+        affirm get(prevI, ki) - 1 != val - 1;
+        g3 = isGoodIndexSlot(newI, newSlots, numEntries, ki, get(newI, ki));
+        affirm g3 = 1; affirm g3 = 0;
+        return 0;
+    };
+    ke = firstBadSlotEntry(newI, newSlots);
+    if ke < numEntries {
+        if ke = val - 1 {
+            ge0 = isGoodSlotEntry(newI, newSlots, ke, get(newSlots, ke));
+            affirm ge0 = 1; affirm ge0 = 0;
+            return 0;
+        };
+        okPE = slotEntryOk(prevI, prevSlots, ke);
+        ps = get(prevSlots, ke);
+        affirm ps != hole;
+        affirm ps != next;
+        ge1 = isGoodSlotEntry(newI, newSlots, ke, get(newSlots, ke));
+        affirm ge1 = 1; affirm ge1 = 0;
+        return 0;
+    };
+    kp = firstBadPresHash(origH, newH, origSlots, newSlots);
+    if kp < numEntries {
+        okOE = slotEntryOk(origI, origSlots, kp);
+        dp = firstBadPresHash(origH, prevH, origSlots, prevSlots);
+        gp0 = isGoodPresHash(origH, prevH, origSlots, prevSlots, kp, get(origSlots, kp));
+        okPE2 = slotEntryOk(prevI, prevSlots, kp);
+        if kp = val - 1 {
+            affirm get(prevSlots, kp) = next;
+            gp1 = isGoodPresHash(origH, newH, origSlots, newSlots, kp, get(origSlots, kp));
+            affirm gp1 = 1; affirm gp1 = 0;
+            return 0;
+        };
+        ps2 = get(prevSlots, kp);
+        affirm ps2 != hole;
+        affirm ps2 != next;
+        gp2 = isGoodPresHash(origH, newH, origSlots, newSlots, kp, get(origSlots, kp));
+        affirm gp2 = 1; affirm gp2 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn proveGoodGapSlotOut(origI: &List<Int>, outI: &List<Int>, outH: &List<Int>, origLens: &List<Int>, cap: Int, hole: Int, next: Int, s: Int, id: Int) -> Int [{
+    affirm cap >= 1;
+    affirm size(origI) = cap;
+    affirm size(outI) = cap;
+    affirm size(outH) = cap;
+    affirm size(origLens) = cap;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm s >= 0; affirm s < cap;
+    affirm s != hole;
+    affirm get(outI, s) > 0;
+    affirm get(origI, s) > 0;
+    affirm get(outH, s) >= 0;
+    affirm id = slotStart(get(outH, s), cap);
+    affirm id >= 0; affirm id < cap;
+    affirm probeDist(cap, id, s) < get(origLens, id);
+    affirm probeDist(cap, hole, s) >= probeDist(cap, hole, next);
+}] [{
+    affirm isGoodGapSlot(origI, outI, outH, origLens, hole, next, s, get(outI, s)) = 1;
+}] {
+    g = isGoodGapSlot(origI, outI, outH, origLens, hole, next, s, get(outI, s));
+    return 0;
+};
+
+ghost fn lemmaGapPosSimple(origI: &List<Int>, outI: &List<Int>, outH: &List<Int>, origLens: &List<Int>, cap: Int, hole: Int, next: Int, s: Int) -> Int [{
+    affirm cap >= 2;
+    affirm size(origI) = cap;
+    affirm size(outI) = cap;
+    affirm size(outH) = cap;
+    affirm size(origLens) = cap;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm s >= 0; affirm s < cap;
+    affirm get(outI, s) > 0;
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = cap;
+}] [{
+    affirm get(origI, s) > 0;
+    affirm get(outH, s) >= 0;
+    affirm probeDist(cap, slotStart(get(outH, s), cap), s) < get(origLens, slotStart(get(outH, s), cap));
+}] {
+    okG = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, s);
+    return 0;
+};
+
+ghost fn lemmaShiftMoveGapAt(origI: &List<Int>, origLens: &List<Int>, prevI: &List<Int>, prevH: &List<Int>, newI: &List<Int>, newH: &List<Int>, cap: Int, hole: Int, next: Int, val: Int, nh: Int, kg: Int) -> Int [{
+    affirm cap >= 2;
+    affirm size(origI) = cap;
+    affirm size(origLens) = cap;
+    affirm size(prevI) = cap;
+    affirm size(prevH) = cap;
+    affirm size(newI) = cap;
+    affirm size(newH) = cap;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm kg >= 0; affirm kg < cap;
+    affirm hole != next;
+    affirm val >= 1;
+    affirm nh >= 0;
+    affirm get(origI, hole) > 0;
+    affirm get(prevI, hole) = 0;
+    affirm get(prevI, next) = val;
+    affirm get(prevH, next) = nh;
+    affirm get(newI, hole) = val;
+    affirm get(newI, next) = 0;
+    affirm get(newH, hole) = nh;
+    affirm probeDist(cap, slotStart(nh, cap), hole) < probeDist(cap, slotStart(nh, cap), next);
+    affirm forall j where j >= 0, j < cap, j != hole, j != next: get(newI, j) = get(prevI, j);
+    affirm forall j where j >= 0, j < cap, j != hole, j != next: get(newH, j) = get(prevH, j);
+    affirm firstBadGapSlot(origI, prevI, prevH, origLens, hole, next) = cap;
+}] [{
+    affirm isGoodGapSlot(origI, newI, newH, origLens, next, nextSlot(cap, next), kg, get(newI, kg)) = 1;
+}] {
+    n2 = nextSlot(cap, next);
+    da = lemmaAdvanceDist(cap, next, next);
+    d0 = probeDist(cap, next, next);
+    affirm probeDist(cap, next, n2) = 1;
+    if kg = next {
+        gg0 = isGoodGapSlot(origI, newI, newH, origLens, next, n2, kg, get(newI, kg));
+        return 0;
+    };
+    dnk = probeDist(cap, next, kg);
+    if dnk = 0 { affirm kg = next; return 0; };
+    affirm dnk >= 1;
+    affirm dnk >= probeDist(cap, next, n2);
+    if kg = hole {
+        okGN = lemmaGapPosSimple(origI, prevI, prevH, origLens, cap, hole, next, next);
+        id = slotStart(nh, cap);
+        affirm probeDist(cap, id, hole) < get(origLens, id);
+        affirm get(newH, kg) = nh;
+        affirm id = slotStart(get(newH, kg), cap);
+        gg1 = proveGoodGapSlotOut(origI, newI, newH, origLens, cap, next, n2, kg, id);
+        return 0;
+    };
+    okGK = lemmaGapSlotOk(origI, prevI, prevH, origLens, hole, next, kg);
+    if get(newI, kg) = 0 {
+        gg2 = isGoodGapSlot(origI, newI, newH, origLens, next, n2, kg, get(newI, kg));
+        return 0;
+    };
+    affirm get(newI, kg) > 0;
+    affirm get(prevI, kg) = get(newI, kg);
+    affirm get(newH, kg) = get(prevH, kg);
+    okGK2 = lemmaGapPosSimple(origI, prevI, prevH, origLens, cap, hole, next, kg);
+    id2 = slotStart(get(prevH, kg), cap);
+    affirm id2 = slotStart(get(newH, kg), cap);
+    gg3 = proveGoodGapSlotOut(origI, newI, newH, origLens, cap, next, n2, kg, id2);
+    return 0;
+};
+
+ghost fn lemmaShiftMoveGap(origI: &List<Int>, origLens: &List<Int>, prevI: &List<Int>, prevH: &List<Int>, newI: &List<Int>, newH: &List<Int>, cap: Int, hole: Int, next: Int, val: Int, nh: Int) -> Int [{
+    affirm cap >= 2;
+    affirm size(origI) = cap;
+    affirm size(origLens) = cap;
+    affirm size(prevI) = cap;
+    affirm size(prevH) = cap;
+    affirm size(newI) = cap;
+    affirm size(newH) = cap;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm hole != next;
+    affirm val >= 1;
+    affirm nh >= 0;
+    affirm get(origI, hole) > 0;
+    affirm get(prevI, hole) = 0;
+    affirm get(prevI, next) = val;
+    affirm get(prevH, next) = nh;
+    affirm get(newI, hole) = val;
+    affirm get(newI, next) = 0;
+    affirm get(newH, hole) = nh;
+    affirm probeDist(cap, slotStart(nh, cap), hole) < probeDist(cap, slotStart(nh, cap), next);
+    affirm forall j where j >= 0, j < cap, j != hole, j != next: get(newI, j) = get(prevI, j);
+    affirm forall j where j >= 0, j < cap, j != hole, j != next: get(newH, j) = get(prevH, j);
+    affirm firstBadGapSlot(origI, prevI, prevH, origLens, hole, next) = cap;
+}] [{
+    affirm firstBadGapSlot(origI, newI, newH, origLens, next, nextSlot(cap, next)) = cap;
+}] {
+    n2 = nextSlot(cap, next);
+    kg = firstBadGapSlot(origI, newI, newH, origLens, next, n2);
+    if kg < cap {
+        d = lemmaShiftMoveGapAt(origI, origLens, prevI, prevH, newI, newH, cap, hole, next, val, nh, kg);
+        affirm isGoodGapSlot(origI, newI, newH, origLens, next, n2, kg, get(newI, kg)) = 0;
+        return 0;
+    };
+    return 0;
+};
+
+fn shiftMoveStep(ghost orig: &TableSnap, outI: List<Int>, outH: List<Int>, cap: Int, numEntries: Int, hole: Int, next: Int, val: Int, nh: Int, ghost origSM: &SlotMap, ghost curSM: SlotMap) -> (List<Int>, List<Int>, ghost SlotMap) [{
+    affirm cap >= 2;
+    affirm size(orig.index) = cap;
+    affirm size(orig.hashes) = cap;
+    affirm size(orig.lens) = cap;
+    affirm size(outI) = cap;
+    affirm size(outH) = cap;
+    affirm size(origSM.slots) = numEntries;
+    affirm size(curSM.slots) = numEntries;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm hole != next;
+    affirm val >= 1; affirm val <= numEntries;
+    affirm nh >= 0;
+    affirm get(orig.index, hole) > 0;
+    affirm get(outI, hole) = 0;
+    affirm get(outI, next) = val;
+    affirm get(outH, next) = nh;
+    affirm countOcc(outI, cap) = numEntries;
+    affirm shouldShift(cap, hole, next, nh) === true;
+    affirm firstBadIndexSlot(outI, curSM.slots, numEntries) = cap;
+    affirm firstBadSlotEntry(outI, curSM.slots) = numEntries;
+    affirm firstBadGapSlot(orig.index, outI, outH, orig.lens, hole, next) = cap;
+    affirm firstBadPresHash(orig.hashes, outH, origSM.slots, curSM.slots) = numEntries;
+    affirm firstBadSlotEntry(orig.index, origSM.slots) = numEntries;
+}] [{
+    affirm size(return.0) = cap;
+    affirm size(return.1) = cap;
+    affirm size(return.2.slots) = numEntries;
+    affirm countOcc(return.0, cap) = numEntries;
+    affirm firstBadIndexSlot(return.0, return.2.slots, numEntries) = cap;
+    affirm firstBadSlotEntry(return.0, return.2.slots) = numEntries;
+    affirm firstBadGapSlot(orig.index, return.0, return.1, orig.lens, next, nextSlot(cap, next)) = cap;
+    affirm firstBadPresHash(orig.hashes, return.1, origSM.slots, return.2.slots) = numEntries;
+}] {
+    ghost prevI = ghostCloneInts(&outI);
+    ghost prevH = ghostCloneInts(&outH);
+    ghost prevSlots = ghostCloneInts(&curSM.slots);
+    set(&mut outI, hole, val);
+    ghost dc1 = lemmaCountOccSet(&prevI, &outI, hole, cap);
+    affirm countOcc(outI, cap) = numEntries + 1;
+    ghost midI = ghostCloneInts(&outI);
+    affirm countOcc(midI, cap) = numEntries + 1;
+    set(&mut outI, next, 0);
+    ghost dc2 = lemmaCountOccSet(&midI, &outI, next, cap);
+    affirm countOcc(outI, cap) = numEntries;
+    set(&mut outH, hole, nh);
+    set(&mut outH, next, 0);
+    ghost nextSlots = ghostSetSlotEntry(curSM.slots, val, hole);
+    ghost dm1 = lemmaShiftMoveSlots(&orig.index, &orig.hashes, &prevI, &prevH, &outI, &outH, &origSM.slots, &prevSlots, &nextSlots, numEntries, hole, next, val, nh);
+    ghost sh0 = ghostShouldShiftTrue(cap, hole, next, nh);
+    ghost dm2 = lemmaShiftMoveGap(&orig.index, &orig.lens, &prevI, &prevH, &outI, &outH, cap, hole, next, val, nh);
+    ghost outSM = mkSlotMap(nextSlots);
+    return (outI, outH, ghost outSM);
+};
+
+ghost fn lemmaGapPos(origI: &List<Int>, outI: &List<Int>, outH: &List<Int>, origLens: &List<Int>, hole: Int, next: Int, s: Int) -> Int [{
+    affirm size(origI) >= 2;
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm size(origLens) = size(origI);
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+    affirm s >= 0; affirm s < size(origI);
+    affirm get(outI, s) > 0;
+    affirm firstBadRunSlot(origI, origLens) = size(origI);
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = size(origI);
+}] [{
+    affirm get(origI, s) > 0;
+    affirm get(outH, s) >= 0;
+    affirm probeDist(size(origI), slotStart(get(outH, s), size(origI)), s) < get(origLens, slotStart(get(outH, s), size(origI)));
+    affirm get(origLens, s) >= 1;
+    affirm get(origLens, s) = 1 + get(origLens, nextSlot(size(origI), s));
+}] {
+    okG = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, s);
+    okO = runSlotOk(origI, origLens, s);
+    nr = nextRunLen(origLens, s);
+    return 0;
+};
+
+ghost fn finishBackwardShift(origI: &List<Int>, origLens: &List<Int>, outI: &List<Int>, outH: &List<Int>, hole: Int, next: Int) -> RunLen [{
+    affirm size(origI) >= 2;
+    affirm size(origLens) = size(origI);
+    affirm size(outI) = size(origI);
+    affirm size(outH) = size(origI);
+    affirm hole >= 0; affirm hole < size(origI);
+    affirm next >= 0; affirm next < size(origI);
+    affirm hole != next;
+    affirm get(outI, next) = 0;
+    affirm firstBadRunSlot(origI, origLens) = size(origI);
+    affirm firstBadGapSlot(origI, outI, outH, origLens, hole, next) = size(origI);
+}] [{
+    affirm size(return.lens) = size(origI);
+    affirm firstBadRunSlot(outI, return.lens) = size(origI);
+    affirm firstBadReachSlot(outI, outH, return.lens) = size(origI);
+}] {
+    okHole = lemmaGapSlotOk(origI, outI, outH, origLens, hole, next, hole);
+    nn = lemmaAllNonNegFromGap(origI, outI, outH, origLens, hole, next);
+    rl = computeRunLen(outI, hole);
+    dr = lemmaBackwardShiftReach(origI, origLens, outI, outH, &rl.lens, hole, next);
+    return rl;
+};
+
+fn shiftStep(ghost orig: &TableSnap, outI: List<Int>, outH: List<Int>, cap: Int, numEntries: Int, hole: Int, next: Int, val: Int, nh: Int, ghost origSM: &SlotMap, ghost curSM: SlotMap) -> (List<Int>, List<Int>, Int, ghost SlotMap) [{
+    affirm cap >= 2;
+    affirm size(orig.index) = cap;
+    affirm size(orig.hashes) = cap;
+    affirm size(orig.lens) = cap;
+    affirm size(outI) = cap;
+    affirm size(outH) = cap;
+    affirm size(origSM.slots) = numEntries;
+    affirm size(curSM.slots) = numEntries;
+    affirm hole >= 0; affirm hole < cap;
+    affirm next >= 0; affirm next < cap;
+    affirm hole != next;
+    affirm val >= 1; affirm val <= numEntries;
+    affirm nh >= 0;
+    affirm get(orig.index, hole) > 0;
+    affirm get(orig.index, next) > 0;
+    affirm get(outI, next) = val;
+    affirm get(outH, next) = nh;
+    affirm countOcc(outI, cap) = numEntries;
+    affirm probeDist(cap, hole, next) < cap - 1;
+    affirm firstBadIndexSlot(outI, curSM.slots, numEntries) = cap;
+    affirm firstBadSlotEntry(outI, curSM.slots) = numEntries;
+    affirm firstBadGapSlot(orig.index, outI, outH, orig.lens, hole, next) = cap;
+    affirm firstBadPresHash(orig.hashes, outH, origSM.slots, curSM.slots) = numEntries;
+    affirm firstBadSlotEntry(orig.index, origSM.slots) = numEntries;
+}] [{
+    affirm size(return.0) = cap;
+    affirm size(return.1) = cap;
+    affirm return.2 >= 0; affirm return.2 < cap;
+    affirm return.2 != nextSlot(cap, next);
+    affirm get(orig.index, return.2) > 0;
+    affirm probeDist(cap, return.2, nextSlot(cap, next)) <= probeDist(cap, hole, next) + 1;
+    affirm size(return.3.slots) = numEntries;
+    affirm countOcc(return.0, cap) = numEntries;
+    affirm firstBadIndexSlot(return.0, return.3.slots, numEntries) = cap;
+    affirm firstBadSlotEntry(return.0, return.3.slots) = numEntries;
+    affirm firstBadGapSlot(orig.index, return.0, return.1, orig.lens, return.2, nextSlot(cap, next)) = cap;
+    affirm firstBadPresHash(orig.hashes, return.1, origSM.slots, return.3.slots) = numEntries;
+}] {
+    sh = shouldShift(cap, hole, next, nh);
+    if sh {
+        ghost okHole = lemmaGapSlotOk(&orig.index, &outI, &outH, &orig.lens, hole, next, hole);
+        (outI2, outH2, ghost nextSM) = shiftMoveStep(orig, outI, outH, cap, numEntries, hole, next, val, nh, origSM, curSM);
+        ghost da2 = lemmaAdvanceDist(cap, next, next);
+        ghost d02 = ghostProbeDist(cap, next, next);
+        affirm probeDist(cap, next, nextSlot(cap, next)) = 1;
+        affirm probeDist(cap, hole, next) >= 1;
+        affirm probeDist(cap, next, nextSlot(cap, next)) <= probeDist(cap, hole, next) + 1;
+        return (outI2, outH2, next, ghost nextSM);
+    };
+    affirm sh === false;
+    ghost dk = lemmaShiftKeep(&orig.index, &outI, &outH, &orig.lens, cap, hole, next, nh);
+    ghost da = lemmaAdvanceDist(cap, hole, next);
+    affirm probeDist(cap, hole, nextSlot(cap, next)) <= probeDist(cap, hole, next) + 1;
+    return (outI, outH, hole, ghost curSM);
+};
+
+ghost fn ghostSub(a: Int, b: Int) -> Int [{ }] [{ affirm return = a - b; }] {
+    return a - b;
+};
+
+fn backwardShiftTable(ghost orig: &TableSnap, outIIn: List<Int>, outHIn: List<Int>, start: Int, numEntries: Int, ghost slotsIn: SlotMap) -> (TableCore, ghost SlotMap) [{
+    affirm size(orig.index) >= 2;
+    affirm size(orig.hashes) = size(orig.index);
+    affirm size(orig.lens) = size(orig.index);
+    affirm size(outIIn) = size(orig.index);
+    affirm size(outHIn) = size(orig.index);
+    affirm size(slotsIn.slots) = numEntries;
+    affirm start >= 0; affirm start < size(orig.index);
+    affirm get(orig.index, start) > 0;
+    affirm get(outIIn, start) = 0;
+    affirm countOcc(outIIn, size(orig.index)) = numEntries;
+    affirm numEntries < size(orig.index);
+    affirm forall j where j >= 0, j < size(orig.index), j != start: get(outIIn, j) = get(orig.index, j);
+    affirm forall j where j >= 0, j < size(orig.index), j != start: get(outHIn, j) = get(orig.hashes, j);
+    affirm firstBadRunSlot(orig.index, orig.lens) = size(orig.index);
+    affirm firstBadReachSlot(orig.index, orig.hashes, orig.lens) = size(orig.index);
+    affirm firstBadIndexSlot(outIIn, slotsIn.slots, numEntries) = size(orig.index);
+    affirm firstBadSlotEntry(outIIn, slotsIn.slots) = numEntries;
+    affirm firstBadSlotEntry(orig.index, slotsIn.slots) = numEntries;
+}] [{
+    affirm size(return.0.index) = size(orig.index);
+    affirm size(return.1.slots) = numEntries;
+    affirm countOcc(return.0.index, size(orig.index)) = numEntries;
+    affirm firstBadIndexSlot(return.0.index, return.1.slots, numEntries) = size(orig.index);
+    affirm firstBadSlotEntry(return.0.index, return.1.slots) = numEntries;
+    affirm firstBadPresHash(orig.hashes, return.0.hashes, slotsIn.slots, return.1.slots) = numEntries;
+}] {
+    cap = size(outIIn);
+    ghost origSM = mkSlotMap(ghostCloneInts(&slotsIn.slots));
+    ghost okStart = runSlotOk(&orig.index, &orig.lens, start);
+    ghost nrStart = nextRunLen(&orig.lens, start);
+    nxt = nextSlot(cap, start);
+    affirm get(orig.lens, start) = 1 + nrStart;
+    affirm nrStart = get(orig.lens, nxt);
+    affirm get(orig.lens, start) < cap;
+    affirm get(orig.lens, nxt) <= cap - 2;
+    ghost d0 = lemmaAdvanceDist(cap, start, start);
+    ghost d00 = ghostProbeDist(cap, start, start);
+    affirm probeDist(cap, start, nxt) = 1;
+    affirm probeDist(cap, start, nxt) + (cap - 2) < cap;
+    ghost di = lemmaBackwardShiftInit(&orig.index, &orig.hashes, &orig.lens, &outIIn, &outHIn, &slotsIn.slots, start, numEntries);
+    affirm firstBadGapSlot(orig.index, outIIn, outHIn, orig.lens, start, nxt) = cap;
+    outI = outIIn;
+    outH = outHIn;
+    hole = start;
+    next = nxt;
+    ghost stepsLeft = ghostSub(cap, 2);
+    ghost curSM = slotsIn;
+    while get(outI, next) != 0 [{
+        affirm size(outI) = cap;
+        affirm size(outH) = cap;
+        affirm size(curSM.slots) = numEntries;
+        affirm hole >= 0; affirm hole < cap;
+        affirm next >= 0; affirm next < cap;
+        affirm hole != next;
+        affirm get(orig.index, hole) > 0;
+        affirm stepsLeft >= 0;
+        affirm get(orig.lens, next) <= stepsLeft;
+        affirm probeDist(cap, hole, next) + stepsLeft < cap;
+        affirm countOcc(outI, cap) = numEntries;
+        affirm firstBadIndexSlot(outI, curSM.slots, numEntries) = cap;
+        affirm firstBadSlotEntry(outI, curSM.slots) = numEntries;
+        affirm firstBadGapSlot(orig.index, outI, outH, orig.lens, hole, next) = cap;
+        affirm firstBadPresHash(orig.hashes, outH, origSM.slots, curSM.slots) = numEntries;
+    }] shrinks stepsLeft {
+        val = get(outI, next);
+        ghost okIN = indexSlotOk(&outI, &curSM.slots, numEntries, next);
+        affirm val > 0;
+        ghost okP = lemmaGapPos(&orig.index, &outI, &outH, &orig.lens, hole, next, next);
+        n2 = nextSlot(cap, next);
+        affirm get(orig.lens, next) = 1 + get(orig.lens, n2);
+        affirm get(orig.lens, n2) <= stepsLeft - 1;
+        affirm stepsLeft >= 1;
+        affirm probeDist(cap, hole, next) < cap - 1;
+        nh = get(outH, next);
+        (outI, outH, hole, ghost curSM) = shiftStep(orig, outI, outH, cap, numEntries, hole, next, val, nh, &origSM, curSM);
+        next = n2;
+        ghost stepsLeft = stepsLeft - 1;
+    };
+    ghost rl = finishBackwardShift(&orig.index, &orig.lens, &outI, &outH, hole, next);
+    return (TableCore { index: outI, hashes: outH, runLen: rl }, ghost curSM);
+};
+
+// Patching index[ls] = ei + 1 preserves TableCore (only nonzero -> nonzero, hashes & runLen untouched!)
+fn patchTableSlot(t: TableCore, pos: Int, val: Int) -> TableCore [{
+    affirm size(t.index) >= 1;
+    affirm pos >= 0; affirm pos < size(t.index);
+    affirm get(t.index, pos) > 0;
+    affirm val > 0;
+}] [{
+    affirm size(return.index) = size(t.index);
+    affirm return.hashes === t.hashes;
+    affirm return.runLen === t.runLen;
+    affirm get(return.index, pos) = val;
+    affirm countOcc(return.index, size(t.index)) = countOcc(t.index, size(t.index));
+    affirm forall j where j >= 0, j < size(t.index), j != pos: get(return.index, j) = get(t.index, j);
+}] {
+    cap = size(t.index);
+    ghost prevI = ghostCloneInts(&t.index);
+    ghost c0 = countOcc(&t.index, cap);
+    TableCore { index: outI, hashes: outH, runLen: rl } = t;
+    set(&mut outI, pos, val);
+    ghost dc = lemmaCountOccSet(&prevI, &outI, pos, cap);
+    ghost dr = lemmaPatchPreservesCore(&prevI, &outI, &outH, &rl.lens, pos);
+    return TableCore { index: outI, hashes: outH, runLen: rl };
+};
+
+ghost fn lemmaPatchPreservesCore(prevI: &List<Int>, outI: &List<Int>, hs: &List<Int>, lens: &List<Int>, pos: Int) -> Int [{
+    affirm size(prevI) >= 1;
+    affirm size(outI) = size(prevI);
+    affirm size(hs) = size(prevI);
+    affirm size(lens) = size(prevI);
+    affirm pos >= 0; affirm pos < size(prevI);
+    affirm get(prevI, pos) > 0;
+    affirm get(outI, pos) > 0;
+    affirm forall j where j >= 0, j < size(prevI), j != pos: get(outI, j) = get(prevI, j);
+    affirm firstBadRunSlot(prevI, lens) = size(prevI);
+    affirm firstBadReachSlot(prevI, hs, lens) = size(prevI);
+}] [{
+    affirm firstBadRunSlot(outI, lens) = size(outI);
+    affirm firstBadReachSlot(outI, hs, lens) = size(outI);
+}] {
+    cap = size(prevI);
+    kr = firstBadRunSlot(outI, lens);
+    if kr < cap {
+        ok1 = runSlotOk(prevI, lens, kr);
+        if kr = pos {
+            g1 = isGoodRunSlot(outI, lens, kr, get(outI, kr));
+            affirm g1 = 1; affirm g1 = 0;
+            return 0;
+        };
+        if get(prevI, kr) = 0 {
+            g2 = isGoodRunSlot(outI, lens, kr, get(outI, kr));
+            affirm g2 = 1; affirm g2 = 0;
+            return 0;
+        };
+        affirm get(prevI, kr) > 0;
+        g3 = isGoodRunSlot(outI, lens, kr, get(outI, kr));
+        affirm g3 = 1; affirm g3 = 0;
+        return 0;
+    };
+    krc = firstBadReachSlot(outI, hs, lens);
+    if krc < cap {
+        ok2 = reachSlotOk(prevI, hs, lens, krc);
+        ok1b = runSlotOk(prevI, lens, krc);
+        if krc = pos {
+            g4 = isGoodReachSlot(outI, hs, lens, krc, get(outI, krc));
+            affirm g4 = 1; affirm g4 = 0;
+            return 0;
+        };
+        if get(prevI, krc) = 0 {
+            g5 = isGoodReachSlot(outI, hs, lens, krc, get(outI, krc));
+            affirm g5 = 1; affirm g5 = 0;
+            return 0;
+        };
+        affirm get(prevI, krc) > 0;
+        g6 = isGoodReachSlot(outI, hs, lens, krc, get(outI, krc));
+        affirm g6 = 1; affirm g6 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn ghostProbeDist(cap: Int, start: Int, slot: Int) -> Int [{
+    affirm cap >= 1; affirm start >= 0; affirm start < cap; affirm slot >= 0; affirm slot < cap;
+}] [{
+    affirm return = probeDist(cap, start, slot);
+}] {
+    return probeDist(cap, start, slot);
+};
+
+ghost fn ghostShouldShiftTrue(cap: Int, hole: Int, next: Int, nh: Int) -> Int [{
+    affirm cap >= 2; affirm hole >= 0; affirm hole < cap; affirm next >= 0; affirm next < cap; affirm hole != next; affirm nh >= 0;
+    affirm shouldShift(cap, hole, next, nh) === true;
+}] [{
+    affirm probeDist(cap, slotStart(nh, cap), hole) < probeDist(cap, slotStart(nh, cap), next);
+}] {
+    sh = shouldShift(cap, hole, next, nh);
+    affirm sh === true;
+    return 0;
+};
+
+ghost fn ghostZeroInts(n: Int) -> List<Int> [{ affirm n >= 0; }] [{
+    affirm size(return) = n;
+    affirm forall j in 0..n: get(return, j) = 0;
+}] {
+    return zeroInts(n);
+};
+
+ghost fn ghostPushInt(xs: List<Int>, v: Int) -> List<Int> [{ }] [{
+    affirm size(return) = size(xs) + 1;
+    affirm get(return, size(xs)) = v;
+    affirm forall j in 0..size(xs): get(return, j) = get(xs, j);
+}] {
+    push(&mut xs, v);
+    return xs;
+};
+
+ghost fn ghostPopInt(xs: List<Int>) -> List<Int> [{ affirm size(xs) >= 1; }] [{
+    affirm size(return) = size(xs) - 1;
+    affirm forall j in 0..size(return): get(return, j) = get(xs, j);
+}] {
+    pop(&mut xs);
+    return xs;
+};

@@ -3,13 +3,13 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstNode };
 import data::codec::codec { ClosureMode, Token, closureModeFromWord, pushIntDigits };
-import data::defs::defs { DefKind, defBaseName, defCanonicalName, defKindIsType };
+import data::defs::defs { DefEntry, DefKind, defAt, defBaseName, defCanonicalName, defKindIsType };
 import mir::full::full { FullProgram, FullRecord };
 import mir::full::records { EnvEntry, entryAt, envEntries };
-import mir::full::tokens { genericParamsEnd, isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, refInnerAt, textAt, textStrAt, quotedAt, unwrapRefTokens, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
+import mir::full::tokens { genericParamsEnd, isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, paramEnd, refInnerAt, textAt, textStrAt, quotedAt, unwrapRefTokens, wordIs, numberAt, sliceTokens, typeEnd, argEnd, fnReturnEnd, namesEnd, normalizeType };
 import mir::instances::names { instanceNameAt };
 import mir::copies::keys { sameTokens, copyFind };
-import mir::encode::wire { EnvLookup, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, isFnConstTokens, isModelBoxName, isModelSequenceName, noStorage, ownSplitEnv, protocolStorageOf, sourceSuffix, isModelSliceName };
+import mir::encode::wire { EnvLookup, FnTable, ProofRule, SplitEnv, StorageInfo, emptyFnTable, fnTableIndex, isFnConstTokens, isModelBoxName, isModelSequenceName, noStorage, ownSplitEnv, protocolStorageOf, sourceSuffix, isModelSliceName };
 
 // Type-level helpers, FieldPaths.hs port (fieldPaths / mayBe), and reference-holder
 // predicates matching SelfHostedMir.hs.
@@ -39,6 +39,7 @@ struct TypeTable {
     pub modelElems: HashMap<String, List<Token>>,
     pub typeBaseNames: HashMap<String, String>,
     pub variantOwners: HashMap<String, String>,
+    pub interiorMutTypes: HashSet<String>,
     pub declHoldsMutRef: HashMap<String, Bool>,
     pub declHoldsRef: HashMap<String, Bool>,
     pub declHoldsRefStored: HashMap<String, Bool>,
@@ -54,6 +55,7 @@ fn emptyTypeTable() -> TypeTable ~ {
         modelElems: HashMap::new(),
         typeBaseNames: HashMap::new(),
         variantOwners: HashMap::new(),
+        interiorMutTypes: HashSet::new(),
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
         declHoldsRefStored: HashMap::new(),
@@ -157,6 +159,13 @@ fn splitEnvLookup(sharedData: &List<SharedEnvData>, env: &SplitEnv, name: &Strin
     return EnvLookup { found: false, value: [] };
 };
 
+struct BlanketStubSpec {
+    pub checkName: String,
+    pub typeParams: List<String>,
+    pub paramTys: List<List<Token>>
+};
+impl Clone for BlanketStubSpec { };
+
 struct ProgramEnv {
     pub baseArena: List<AstNode>,
     pub functions: FnTable,
@@ -170,6 +179,8 @@ struct ProgramEnv {
     pub table: TypeTable,
     pub invariants: HashMap<String, List<Int>>,
     pub checkToImpl: HashMap<String, String>,
+    pub stubBlankets: HashMap<String, BlanketStubSpec>,
+    pub genericStructParams: HashMap<String, List<String>>,
     pub instanceTargets: HashMap<String, String>
 };
 
@@ -186,6 +197,123 @@ fn lookupInvariantClauses(penv: &ProgramEnv, inst: &String, base: &String) -> Li
     return penv.invariants.lookup(base, []);
 };
 
+fn collectTypeParamsInTokens(ty: &List<Token>, out: &mut HashSet<String>) -> Int ~ {
+    i = 0;
+    n = size(ty);
+    while i < n [{ affirm i >= 0; }] shrinks n - i {
+        if wordIs(ty, i, "param") && i + 1 < n {
+            (*out).insert(textAt(ty, i + 1));
+            pe = paramEnd(ty, i);
+            if pe > i { i = pe; } else { i = i + 2; };
+        } else {
+            i = i + 1;
+        };
+    };
+    return 0;
+};
+fn buildStubBlanketSpecs(defs: &List<DefEntry>, fns: &FnTable) -> HashMap<String, BlanketStubSpec> ~ {
+    let byKey: HashMap<(Int, Int), String> = HashMap::new();
+    let ambig: HashSet<(Int, Int)> = HashSet::new();
+    n = size(defs);
+    for i in 0..n {
+        d = defAt(defs, i);
+        if d.originDef < 0 && d.kind = DefKind::TraitCheck && d.traitDef >= 0 && d.targetDef >= 0 && d.targetDef < n {
+            ti = defAt(defs, d.targetDef);
+            if ti.targetDef >= 0 {
+                k = (d.traitDef, ti.targetDef);
+                if copyFind(&d.canonicalName, String::fromStr(" for $blanket::"), 0) >= 0 {
+                    if byKey.contains(&k) {
+                        ambig.insert(k);
+                    } else {
+                        byKey.insert(k, clone(d.canonicalName));
+                    };
+                };
+            };
+        };
+    };
+    let out: HashMap<String, BlanketStubSpec> = HashMap::new();
+    if byKey.size() = 0 { return out; };
+    for i in 0..n {
+        d = defAt(defs, i);
+        if d.kind = DefKind::TraitStub && d.traitDef >= 0 && d.targetDef >= 0 {
+            k = (d.traitDef, d.targetDef);
+            if !ambig.contains(&k) {
+                bi = byKey.lookupIndex(&k);
+                if bi >= 0 {
+                    bcName = clone(*byKey.valueRefAt(bi));
+                    sfi = fnTableIndex(fns, &d.canonicalName);
+                    bfi = fnTableIndex(fns, &bcName);
+                    if sfi >= 0 && sfi < size(&fns.items) && bfi >= 0 && bfi < size(&fns.items) {
+                        sFn = &get(fns.items, sfi);
+                        bFn = &get(fns.items, bfi);
+                        nParams = size(&(*sFn).params);
+                        if nParams >= 1 && nParams = size(&(*bFn).params) {
+                            let sSeen: HashSet<String> = HashSet::new();
+                            let bSeen: HashSet<String> = HashSet::new();
+                            let bParamTys: List<List<Token>> = [];
+                            okSpec = true;
+                            for pi in 0..nParams {
+                                if pi < size(&(*sFn).params) && pi < size(&(*bFn).params) {
+                                    sLoc = get(&(*sFn).params, pi);
+                                    bLoc = get(&(*bFn).params, pi);
+                                    sLi = (*sFn).locals.lookupIndex(&sLoc);
+                                    bLi = (*bFn).locals.lookupIndex(&bLoc);
+                                    if sLi < 0 || bLi < 0 {
+                                        okSpec = false;
+                                    } else {
+                                        sTy = unref(&(*(*sFn).locals.valueRefAt(sLi)).ty);
+                                        bTy = unref(&(*(*bFn).locals.valueRefAt(bLi)).ty);
+                                        ds0 = collectTypeParamsInTokens(&sTy, &mut sSeen);
+                                        db0 = collectTypeParamsInTokens(&bTy, &mut bSeen);
+                                        bParamTys.push(bTy);
+                                    };
+                                } else {
+                                    okSpec = false;
+                                };
+                            };
+                            // Fail closed unless every trait/Self type param of the stub is determined by its method params.
+                            for stp in &(*sFn).typeParams {
+                                if !sSeen.contains(stp) { okSpec = false; };
+                            };
+                            for bpi in 0..bSeen.size() {
+                                if bpi < bSeen.size() && !listHasString(&(*bFn).typeParams, bSeen.elementRef(bpi)) {
+                                    okSpec = false;
+                                };
+                            };
+                            if okSpec {
+                                out.insert(clone(d.canonicalName), BlanketStubSpec {
+                                    checkName: bcName,
+                                    typeParams: clone((*bFn).typeParams),
+                                    paramTys: bParamTys
+                                });
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+fn buildGenericStructParams(prog: &FullProgram) -> HashMap<String, List<String>> ~ {
+    let out: HashMap<String, List<String>> = HashMap::new();
+    for g in &prog.generics {
+        ts = &g.tokens;
+        if (wordIs(ts, 0, "generic") || wordIs(ts, 0, "genericstruct")) && size(ts) >= 3 {
+            gc = numberAt(ts, 2);
+            if gc > 0 && 3 + 2 * gc <= size(ts) {
+                let ps: List<String> = [];
+                for k in 0..gc {
+                    if wordIs(ts, 4 + 2 * k, "type") {
+                        ps.push(textAt(ts, 3 + 2 * k));
+                    };
+                };
+                if size(&ps) > 0 { out.insert(clone(g.name), ps); };
+            };
+        };
+    };
+    return out;
+};
 fn buildInstanceTargets(prog: &FullProgram) -> HashMap<String, String> ~ {
     let out: HashMap<String, String> = HashMap::new();
     for rec in &prog.instances {
@@ -209,6 +337,8 @@ fn ruleProgramEnv(baseArena: List<AstNode>, rules: HashMap<String, ProofRule>) -
         table: emptyTypeTable(),
         invariants: HashMap::new(),
         checkToImpl: HashMap::new(),
+        stubBlankets: HashMap::new(),
+        genericStructParams: HashMap::new(),
         instanceTargets: HashMap::new()
     };
 };
@@ -294,8 +424,15 @@ fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeMo
     let modelElems: HashMap<String, List<Token>> = HashMap::new();
     let typeBaseNames: HashMap<String, String> = HashMap::new();
     let variantOwners: HashMap<String, String> = HashMap::new();
+    let interiorMutTypes: HashSet<String> = HashSet::new();
     for di in 0..size(&program.defs) {
         de = &get(program.defs, di);
+        for a in &(*de).attrs {
+            if a.name.eqStr("atomicInvariant") || a.name.eqStr("localInvariant") || a.name.eqStr("sharedMutable") {
+                interiorMutTypes.insert(clone((*de).canonicalName));
+                interiorMutTypes.insert(defBaseName(&program.defs, di));
+            };
+        };
         if defKindIsType((*de).kind) && (*de).originDef >= 0 {
             if !typeBaseNames.contains(&(*de).canonicalName) {
                 typeBaseNames.insert(clone((*de).canonicalName), defBaseName(&program.defs, di));
@@ -383,6 +520,7 @@ fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeMo
         modelElems: modelElems,
         typeBaseNames: typeBaseNames,
         variantOwners: variantOwners,
+        interiorMutTypes: interiorMutTypes,
         declHoldsMutRef: HashMap::new(),
         declHoldsRef: HashMap::new(),
         declHoldsRefStored: HashMap::new(),
@@ -943,6 +1081,106 @@ fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &Ty
     };
     return holdsWhereWork(storage, inSlots, sharedFlag, table, useCache, HashSet::new(), [clone(startTy)]);
 };
+fn holdsInteriorMutGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, visited: &mut HashSet<String>, depth: Int) -> Bool ~ {
+    if depth > 24 || size(ty) = 0 { return true; };
+    if scalarType(ty) { return false; };
+    if isMutRef(ty) { return true; };
+    if isSharedRefAt(ty, 0) {
+        inner = unwrapRefTokens(ty);
+        return holdsInteriorMutGo(storage, table, &inner, visited, depth + 1);
+    };
+    if wordIs(ty, 0, "array") {
+        elEnd = typeEnd(ty, 1);
+        if elEnd <= 1 || elEnd > size(ty) { return true; };
+        el = sliceTokens(ty, 1, elEnd);
+        return holdsInteriorMutGo(storage, table, &el, visited, depth + 1);
+    };
+    if wordIs(ty, 0, "tuple") {
+        elems = tupleElemTypes(ty);
+        for el in &elems {
+            if holdsInteriorMutGo(storage, table, el, visited, depth + 1) { return true; };
+        };
+        return false;
+    };
+    le = listElement(storage, ty);
+    if le is Option::Some {
+        lv = (le as Option::Some).value;
+        return holdsInteriorMutGo(storage, table, &lv, visited, depth + 1);
+    };
+    be = boxContent(storage, ty);
+    if be is Option::Some {
+        bv = (be as Option::Some).value;
+        return holdsInteriorMutGo(storage, table, &bv, visited, depth + 1);
+    };
+    if wordIs(ty, 0, "named") {
+        if size(ty) < 3 { return true; };
+        nm = textAt(ty, 1);
+        inst = instanceNameAt(ty, 0);
+        base = baseNameOf(&nm);
+        tbase = tableBaseName(table, &inst);
+        rcLen = size(&storage.rawCellName.bytes);
+        cpLen = size(&storage.cellPermName.bytes);
+        if rcLen > 0 && (nm = storage.rawCellName || base = storage.rawCellName || tbase = storage.rawCellName) { return true; };
+        if cpLen > 0 && (nm = storage.cellPermName || base = storage.cellPermName || tbase = storage.cellPermName) { return true; };
+        if table.interiorMutTypes.contains(&inst) || table.interiorMutTypes.contains(&nm) || table.interiorMutTypes.contains(&base) || table.interiorMutTypes.contains(&tbase) {
+            return true;
+        };
+        argc = numberAt(ty, 2);
+        if argc < 0 { return true; };
+        cur = 3;
+        for ai in 0..argc {
+            nxt = argEnd(ty, cur);
+            if nxt <= cur || nxt > size(ty) { return true; };
+            if wordIs(ty, cur, "type") {
+                argTy = sliceTokens(ty, cur + 1, nxt);
+                if holdsInteriorMutGo(storage, table, &argTy, visited, depth + 1) { return true; };
+            };
+            cur = nxt;
+        };
+        dIdx = table.decls.lookupIndex(&inst);
+        if dIdx < 0 { dIdx = table.decls.lookupIndex(&base); };
+        if dIdx < 0 { return true; };
+        if (*visited).contains(&inst) { return false; };
+        (*visited).insert(inst);
+        d = table.decls.valueRefAt(dIdx);
+        if (*d).isStruct {
+            sfs = &(*d).structFields;
+            for fi in 0..size(sfs) {
+                if fi < size(sfs) && holdsInteriorMutGo(storage, table, &get(*sfs, fi).ty, visited, depth + 1) { return true; };
+            };
+            return false;
+        };
+        evs = &(*d).enumVariants;
+        for vi in 0..size(evs) {
+            if vi < size(evs) {
+                vr = &get(*evs, vi);
+                vfs = &(*vr).fields;
+                for fi in 0..size(vfs) {
+                    if fi < size(vfs) && holdsInteriorMutGo(storage, table, &get(*vfs, fi).ty, visited, depth + 1) { return true; };
+                };
+            };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "variant") {
+        if size(ty) < 2 { return true; };
+        vname = textAt(ty, 1);
+        fr = fieldsOfRef(table, ty);
+        if !fr.found { return true; };
+        if (*visited).contains(&vname) { return false; };
+        (*visited).insert(vname);
+        for fi in 0..size(fr.fields) {
+            if fi < size(fr.fields) && holdsInteriorMutGo(storage, table, &get(*fr.fields, fi).ty, visited, depth + 1) { return true; };
+        };
+        return false;
+    };
+    // Fail closed on addr, block, blockr, uninit, param, proj, var, forall, fn, fnc, closures, and unknown tags.
+    return true;
+};
+fn holdsInteriorMut(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    let visited: HashSet<String> = HashSet::new();
+    return holdsInteriorMutGo(storage, table, ty, &mut visited, 0);
+};
 fn holdsMutRef(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
     return holdsWhere(storage, true, false, table, ty);
 };
@@ -1096,6 +1334,7 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         modelElems: baseTable.modelElems,
         typeBaseNames: baseTable.typeBaseNames,
         variantOwners: baseTable.variantOwners,
+        interiorMutTypes: baseTable.interiorMutTypes,
         declHoldsMutRef: mutRefCache,
         declHoldsRef: refCache,
         declHoldsRefStored: refStoredCache,
@@ -1122,6 +1361,7 @@ fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable 
         modelElems: midTable.modelElems,
         typeBaseNames: midTable.typeBaseNames,
         variantOwners: midTable.variantOwners,
+        interiorMutTypes: midTable.interiorMutTypes,
         declHoldsMutRef: midTable.declHoldsMutRef,
         declHoldsRef: midTable.declHoldsRef,
         declHoldsRefStored: midTable.declHoldsRefStored,

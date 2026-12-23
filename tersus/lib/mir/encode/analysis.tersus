@@ -25,7 +25,7 @@ import mir::encode::types {
     SharedEnvData, TypeTable, TypeDeclInfo, FieldSpec, FieldStep,
     buildSharedEnvData, splitEnvLookup, typeKey,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
-    fieldsOfRef, fieldTypeLookup, fieldPaths, holdsMutRef, holdsRef, holdsRefStored,
+    fieldsOfRef, fieldTypeLookup, fieldPaths, holdsInteriorMut, holdsMutRef, holdsRef, holdsRefStored,
     tupleElemTypes, typeContainsReferences, listHasString
 };
 
@@ -1194,7 +1194,29 @@ fn isNonEscapingMutModelCall(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
     if fi < 0 || fi >= size(&fns.items) { return false; };
     fiItem = &get(fns.items, fi);
     mtag = mirModelAttr(&(*fiItem).meta.attrs);
-    return mtag.eqStr("seqPushMut") || mtag.eqStr("seqPopMut") || mtag.eqStr("seqSetMut");
+    return mtag.eqStr("seqPushMut") || mtag.eqStr("seqPopMut") || mtag.eqStr("seqSetMut") || mtag.eqStr("seqReplace");
+};
+fn isNonEscapingDirectCall(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, fnInfo: &FnInfo, call: &ParsedCall) -> Bool ~ {
+    if !call.isCall || !call.isDirectFn { return false; };
+    fi = fnTableIndex(fns, &call.calleeName);
+    if fi < 0 || fi >= size(&fns.items) { return false; };
+    callee = &get(fns.items, fi);
+    if (*callee).meta.kind = FnKind::ExternFn || size(&(*callee).typeParams) > 0 { return false; };
+    if (*callee).hasReturn && holdsRefStored(storage, table, &(*callee).retType) { return false; };
+    dli = fnInfo.locals.lookupIndex(&call.dest);
+    if dli >= 0 && holdsRefStored(storage, table, &(*fnInfo.locals.valueRefAt(dli)).ty) { return false; };
+    for p in &(*callee).params {
+        li = (*callee).locals.lookupIndex(&p);
+        if li < 0 { return false; };
+        pty = &(*(*callee).locals.valueRefAt(li)).ty;
+        inner = unref(pty);
+        if isMutRef(pty) || intListHas(&(*callee).mutBorrowed, p) {
+            if holdsRefStored(storage, table, &inner) { return false; };
+        } else if holdsRefStored(storage, table, &inner) {
+            if holdsMutRef(storage, table, &inner) || holdsInteriorMut(storage, table, &inner) { return false; };
+        };
+    };
+    return true;
 };
 fn isReadOnlyModelCall(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
     if !call.isCall || !call.isDirectFn { return false; };
@@ -1392,6 +1414,8 @@ fn aliasingOfWithConflicted(storage: &StorageInfo, table: &TypeTable, fns: &FnTa
                     for ai in 1..size(&row.call.args) { valArgs.push(clone(get(&row.call.args, ai))); };
                     leaks = appendLenderLeaks(leaks, &valArgs, &borrows, fnInfo);
                 };
+            } else if isNonEscapingDirectCall(storage, table, fns, fnInfo, &row.call) {
+                // Direct non-extern calls with no reference-holding params or return cannot escape borrowed args.
             } else {
                 leaks = appendLenderLeaks(leaks, &row.call.args, &borrows, fnInfo);
             };
