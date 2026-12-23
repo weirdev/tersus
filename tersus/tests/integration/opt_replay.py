@@ -202,8 +202,8 @@ return outer(Row { a: 42, b: 0, c: 0, d: 0 });
     assert b'%l.1' in next(line for line in optimized.splitlines() if line.startswith(outer))
     assert b'%p.1' in next(line for line in plain.splitlines() if line.startswith(outer))
 
-    # A targeted owned-MIR test puts the leaf's pure Drop in its return block.
-    # The source normally lowers that Drop to a separate block, which is ineligible.
+    # A targeted owned-MIR test puts the leaf's Drop directly in its return block.
+    # Borrow promotion must leave it there even when CFG cleanup has coalesced the return.
     drop_src = root / 'borrow-drop-cascade.tersus'
     row, sep, body = cascade.partition(b'\n')
     drop_src.write_bytes(row + sep + b'impl Drop for Row { fn drop(self: Self) -> Int { return 0; }; };\n' + body)
@@ -218,10 +218,10 @@ return outer(Row { a: 42, b: 0, c: 0, d: 0 });
     req.write_bytes(b'pass optimize\n' + owned)
     result = command([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env | {'TERSUS_PROFILE': '1'})
     assert result.returncode == 0, result.stderr
-    check_borrow_work(result.stderr, (3, 3, 3, 3))
+    check_borrow_work(result.stderr, (1, 0, 0, 0))
     for callee in (b'leaf', b'relay', b'outer'):
-        assert b'call const fn "' + callee + b'" 1 copy 1 ' in result.stdout
-    assert result.stdout.splitlines().count(b'drop 1') == 1, 'expected one remaining caller Drop'
+        assert b'call const fn "' + callee + b'" 1 move 1 ' in result.stdout
+    assert read + b'drop 1\nreturn\nend\n' in result.stdout, 'leaf Drop must remain in the callee'
     req.write_bytes(b'pass verify\n' + result.stdout)
     succeed([tersus, 'replay-pass', 'em', req], env=env)
 
