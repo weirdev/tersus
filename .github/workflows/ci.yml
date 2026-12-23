@@ -39,6 +39,8 @@ jobs:
         working-directory: tersus
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.shard == 'integration-runtime' && 2 || 1 }}
 
       - name: Install lld for ThinLTO native builds
         run: |
@@ -54,9 +56,18 @@ jobs:
           echo "Haskell source/build files: $hs_count"
           test "$hs_count" -eq 0
 
-      - name: Cache verified bootstrap seeds
-        id: seeds-cache
+      - name: Cache verified bootstrap seeds (master push)
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+        id: seeds-cache-push
         uses: actions/cache@v4
+        with:
+          path: ~/.cache/tersus-seeds
+          key: seeds-v2-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256') }}
+
+      - name: Restore verified bootstrap seeds (read-only on PR)
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        id: seeds-cache-pr
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/tersus-seeds
           key: seeds-v2-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256') }}
@@ -87,7 +98,8 @@ jobs:
           fetch_seed runtime
           fetch_seed tersus
 
-      - name: Cache compiled native binary, validator, and std-cache
+      - name: Cache compiled native binary, validator, and std-cache (master push)
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         uses: actions/cache@v4
         with:
           path: |
@@ -99,14 +111,36 @@ jobs:
           restore-keys: |
             native-base-v4-${{ runner.os }}-
 
-      - name: Cache compiled verdicts per shard
+      - name: Restore compiled native binary, validator, and std-cache (read-only on PR)
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/tersus-native/tersus-*
+            ~/.cache/tersus-native/validator-*
+            ~/.cache/tersus-native/std-cache-*
+            ~/.cache/tersus-native/*.o
+          key: native-base-v4-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/validation/**', 'tersus/lib/std/**') }}
+          restore-keys: |
+            native-base-v4-${{ runner.os }}-
+
+      - name: Cache compiled verdicts per shard (master push)
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-native/verdicts-*
           key: native-verdicts-v3-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
           restore-keys: |
             native-verdicts-v3-${{ runner.os }}-${{ matrix.shard }}-
-            native-verdicts-v3-${{ runner.os }}-
+
+      - name: Restore compiled verdicts per shard (read-only on PR)
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/tersus-native/verdicts-*
+          key: native-verdicts-v3-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/**', 'tersus/compiler/**') }}
+          restore-keys: |
+            native-verdicts-v3-${{ runner.os }}-${{ matrix.shard }}-
 
       - name: Forget restored verdicts on master push
         if: ${{ (startsWith(matrix.shard, 'bootstrap-') || startsWith(matrix.shard, 'integration-')) && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -191,59 +225,69 @@ jobs:
           ./tersus check examples/hello.tersus
           bash scripts/check-flat-pattern-integration.sh
 
-      - name: Run native integration (runtime, self-check & perf, 2-way parallel)
+      - name: Run native integration (runtime, self-check & perf, 3-way parallel)
         if: ${{ matrix.shard == 'integration-runtime' }}
         run: |
           set -euo pipefail
           ./tersus check examples/hello.tersus
           (
             set -euo pipefail
+            export TERSUS_VAL_WORKERS=2
             TERSUS_CACHE_DIR=/tmp/tersus-valself-cache ./tersus validate-self
-            ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
-            ./tersus --freestanding-checked run tests/integration/parallel_passes_regression.tersus
-            ./tersus --freestanding-checked run tests/integration/mt_alloc_cache.tersus
-            ./tersus run tests/integration/mt_alloc_cache.tersus
-            ./tersus --freestanding-checked run tests/integration/alloc_reclaim_freestanding.tersus
-            ./tersus run tests/integration/alloc_reclaim_freestanding.tersus
-            ./tersus --freestanding-checked run tests/integration/inproc_workers.tersus
-            ./tersus run tests/integration/inproc_workers.tersus
-            ./tersus --freestanding-checked run tests/integration/os_linux_freestanding.tersus
-            ./tersus run tests/integration/os_linux_freestanding.tersus
-            ./tersus --freestanding-checked run tests/integration/process_freestanding.tersus
-            ./tersus run tests/integration/process_freestanding.tersus
-            ./tersus --freestanding-checked run tests/integration/timers_freestanding.tersus
-            ./tersus run tests/integration/timers_freestanding.tersus
+            python3 scripts/perf_guard.py check-alloc ./tersus
           ) > /tmp/int-r1.log 2>&1 &
           p1=$!
           (
             set -euo pipefail
-            ./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
-            ./tersus --freestanding-checked run tests/integration/fs_freestanding.tersus
-            ./tersus --freestanding-checked run tests/integration/env_time_freestanding.tersus alpha "" beta
+            export TERSUS_VAL_WORKERS=1
+            ./tersus -O1 --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/parallel_passes_regression.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/mt_alloc_cache.tersus
+            ./tersus run tests/integration/mt_alloc_cache.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/alloc_reclaim_freestanding.tersus
+            ./tersus run tests/integration/alloc_reclaim_freestanding.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/inproc_workers.tersus
+            ./tersus run tests/integration/inproc_workers.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/os_linux_freestanding.tersus
+            ./tersus run tests/integration/os_linux_freestanding.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/process_freestanding.tersus
+            ./tersus run tests/integration/process_freestanding.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/timers_freestanding.tersus
+            ./tersus run tests/integration/timers_freestanding.tersus
+          ) > /tmp/int-r2.log 2>&1 &
+          p2=$!
+          (
+            set -euo pipefail
+            export TERSUS_VAL_WORKERS=1
+            ./tersus -O1 --freestanding-checked run tests/integration/freestanding_sys.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/fs_freestanding.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/env_time_freestanding.tersus alpha "" beta
             ./tersus run tests/integration/env_time_freestanding.tersus one two
-            ./tersus --freestanding-checked run tests/integration/pool_freestanding.tersus
-            ./tersus --freestanding-checked run tests/integration/async_fs_freestanding.tersus
-            ./tersus --freestanding-checked run tests/integration/os_threads.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/pool_freestanding.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/async_fs_freestanding.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/os_threads.tersus
             ./tersus run tests/integration/os_threads.tersus
             ./tersus run tests/integration/os_threads_posix.tersus
-            ./tersus --freestanding-checked run tests/integration/native_threads.tersus
+            ./tersus -O1 --freestanding-checked run tests/integration/native_threads.tersus
             ./tersus run tests/integration/native_threads.tersus
             ./tersus -O1 --package-root data="$PWD/lib/data" --package-root parser="$PWD/lib/parser" --freestanding-checked run tests/integration/parser_unicode.tersus
             ./tersus -O1 --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/elf_audit_test.tersus
-            python3 scripts/perf_guard.py check-alloc ./tersus
-          ) > /tmp/int-r2.log 2>&1 &
-          p2=$!
+          ) > /tmp/int-r3.log 2>&1 &
+          p3=$!
           fail=0
           wait "$p1" || fail=1
           wait "$p2" || fail=1
-          for b in 1 2; do
-            echo "=== integration-runtime bucket ${b}/2 ==="
+          wait "$p3" || fail=1
+          for b in 1 2 3; do
+            echo "=== integration-runtime bucket ${b}/3 ==="
             cat "/tmp/int-r${b}.log"
           done
           if [ "$fail" -ne 0 ]; then exit "$fail"; fi
           if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
-            git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}" || true
-            python3 scripts/perf_guard.py lint --base "${{ github.event.pull_request.base.sha }}"
+            git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+            python3 scripts/perf_guard.py lint --base "${{ github.event.pull_request.base.sha }}" --strict-base
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            python3 scripts/perf_guard.py lint --base HEAD~1 --strict-base
           fi
 
       - name: Emit bootstrap unit IR in parallel across 3 runners
