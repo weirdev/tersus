@@ -1,0 +1,976 @@
+import data::ast::ast { AstArg, AstBody, AstBuiltin, AstExpression, AstNode, AstOptTermination, AstProof, AstStatement, AstTermination, AstValidation, AstValidations, AstValue, astRelWord };
+import data::codec::codec { FnContract, Token, catSStr, catStrS, catStrings };
+import data::intrinsics::intrinsics { astPrimWord };
+import elaborate::asyncfn { emitPublicFields, traitMethodIsAsync };
+import elaborate::builtins { substitute };
+import elaborate::calls { assignVar, popScope, pushScope, teHead };
+import elaborate::check { checkStatements, fnSigOf };
+import elaborate::core { baseNameOf, mayHoldRef };
+import elaborate::expr { emitCtorValue, emitFieldValue, inferExpected, inferExpr };
+import elaborate::out { emitBuiltinCall, emitCall, emitIn, emitName, emitNames, emitStatements, emitVal, emitVar };
+import elaborate::records { exprOf, isVar, listItems, nameText, nodeIn, varName };
+import elaborate::refs { captureExpression, recordAlias, recordOrigins };
+import elaborate::state { CtorInfo, St, TE, Ty, TyKind, addTyIn, allTrueFlags, argAt, firstText, fnContractSuffix, fnTy, fnTyWithContractIn, indexIn, instanceName, intText, isStaticRefTy, kindOf, lScoped, namedTy, normalizeTy, nth, protocolIs, protocolName, render, resolve, simpleTy, tyAt, typeError, wrapTy, zonk };
+import elaborate::traits { checkTypeImplementsInterface, implFunctionName, ownerOfValue, secondTextOr, traitArgumentsMatching, traitFnOf };
+
+struct DynSlot {
+    pub name: String,
+    pub fieldName: String,
+    pub available: Bool,
+    pub reason: String,
+    pub slotFnTy: Int,
+    pub paramNames: List<String>,
+    pub extraParamTys: List<Int>,
+    pub retTy: Int
+};
+impl Clone for DynSlot { };
+
+struct DynSlotsRes {
+    pub st: St,
+    pub slots: List<DynSlot>
+};
+
+fn dynTokWord(s: String) -> Token ~ { return Token { quoted: false, text: s }; };
+fn dynTokName(s: String) -> Token ~ { return Token { quoted: true, text: s }; };
+
+fn dynProofBuiltinName(st: &St, id: Int) -> String ~ {
+    node = nodeIn(&st.nodes, id);
+    if !(node is AstNode::Proof) { return String::new(); };
+    term = (node as AstNode::Proof).value;
+    if !(term is AstProof::CTerm) { return String::new(); };
+    vn = nodeIn(&st.nodes, (term as AstProof::CTerm).v);
+    if !(vn is AstNode::Value) { return String::new(); };
+    val = (vn as AstNode::Value).value;
+    if !(val is AstValue::VFunct) { return String::new(); };
+    bn = nodeIn(&st.nodes, (val as AstValue::VFunct).body);
+    if !(bn is AstNode::Body) { return String::new(); };
+    body = (bn as AstNode::Body).value;
+    if !(body is AstBody::BuiltinFunct) { return String::new(); };
+    bNode = nodeIn(&st.nodes, (body as AstBody::BuiltinFunct).b);
+    if !(bNode is AstNode::Builtin) { return String::new(); };
+    match (bNode as AstNode::Builtin).value {
+        AstBuiltin::Primitive { op: op } => { return astPrimWord(op).toString(); },
+        AstBuiltin::Rel { r: r } => { return astRelWord(r).toString(); },
+        AstBuiltin::Ctor { n: n, args: args, fs: fs } => { return String::new(); },
+        AstBuiltin::FieldBuiltin { owner: owner, n: n } => { return String::new(); },
+        AstBuiltin::Is { n: n } => { return String::new(); },
+        AstBuiltin::Project { n: n, f: f } => { return String::new(); },
+        AstBuiltin::Cast { n: n } => { return String::new(); },
+        AstBuiltin::ToWord { signed: signed, bits: bits } => { return String::new(); },
+        AstBuiltin::FromWord { signed: signed, bits: bits } => { return String::new(); },
+    };
+};
+
+fn dynProofBuiltinArity(name: &String, arity: Int) -> Bool ~ {
+    if name.eqStr("Size") { return arity = 1; };
+    return arity = 2 && (name.eqStr("Eq") || name.eqStr("NotEq") || name.eqStr("Identity") || name.eqStr("NotIdentity") || name.eqStr("Lt") || name.eqStr("Gt") || name.eqStr("LtEq") || name.eqStr("GtEq")
+        || name.eqStr("Plus") || name.eqStr("Minus") || name.eqStr("Times"));
+};
+
+// Encode a contract proof term into FnContract tokens; fail closed (return []) on any
+// identifier outside `allowedNames` (blocks `self`, unbound consts, and `return` in requires),
+// typed integers/floats whose types aren't preserved by FnContract tokens, or complex proof forms.
+fn dynProofToTokens(st: &St, id: Int, allowedNames: &List<String>, out: List<Token>) -> List<Token> ~ {
+    node = nodeIn(&st.nodes, id);
+    if !(node is AstNode::Proof) { return []; };
+    match (node as AstNode::Proof).value {
+        AstProof::ATerm { n: n } => {
+            nm = nameText(&st.nodes, n);
+            if indexIn(allowedNames, &nm) < 0 { return []; };
+            out.push(dynTokWord(String::fromStr("name")));
+            out.push(dynTokName(nm));
+            return out;
+        },
+        AstProof::CTerm { v: v } => {
+            vn = nodeIn(&st.nodes, v);
+            if !(vn is AstNode::Value) { return []; };
+            match (vn as AstNode::Value).value {
+                AstValue::VInt { n: n } => { out.push(dynTokWord(String::fromStr("int"))); out.push(dynTokWord(nameText(&st.nodes, n))); return out; },
+                AstValue::VTypedInt { n: n, kind: k } => { return []; },
+                AstValue::VFloat { n: n, kind: k, typed: t } => { return []; },
+                AstValue::VBool { b: b } => { out.push(dynTokWord(String::fromStr("bool"))); if b { out.push(dynTokWord(String::fromStr("true"))); } else { out.push(dynTokWord(String::fromStr("false"))); }; return out; },
+                AstValue::VList { xs: xs } => { return []; },
+                AstValue::VData { n: n, xs: xs } => { return []; },
+                AstValue::VFnRef { n: n } => { return []; },
+                AstValue::VFunct { ps: ps, ins: ins, outs: outs, body: body, exports: exports } => { return []; },
+            };
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            bname = dynProofBuiltinName(st, f);
+            args = listItems(&st.nodes, xs);
+            arity = size(&args);
+            if !dynProofBuiltinArity(&bname, arity) { return []; };
+            tokens = out;
+            tokens.push(dynTokWord(String::fromStr("app")));
+            tokens.push(dynTokWord(bname));
+            tokens.push(dynTokWord(intText(arity)));
+            for arg in &args {
+                tokens = dynProofToTokens(st, arg, allowedNames, tokens);
+                if size(&tokens) = 0 { return []; };
+            };
+            return tokens;
+        },
+        AstProof::Forall { n: n, gs: gs, b: b } => { return []; },
+        AstProof::Implies { lhs: l, rhs: r } => { return []; },
+        AstProof::TupleIndex { target: t, index: idx } => { return []; },
+        AstProof::StringLit { v: a } => { return []; },
+        AstProof::BVar { n: n } => { return []; },
+        AstProof::OldTerm { n: n } => { return []; },
+    };
+};
+
+fn dynValidationsToClauses(st: &St, vsId: Int, allowedNames: &List<String>) -> (Bool, List<List<Token>>) ~ {
+    clauses = [];
+    if vsId < 0 { return (true, clauses); };
+    for vid in listItems(&st.nodes, vsId) {
+        vn = nodeIn(&st.nodes, vid);
+        if !(vn is AstNode::Validation) { return (false, []); };
+        val = (vn as AstNode::Validation).value;
+        if !(val is AstValidation::ProofAssert) { return (false, []); };
+        toks = dynProofToTokens(st, (val as AstValidation::ProofAssert).p, allowedNames, []);
+        if size(&toks) = 0 { return (false, []); };
+        clauses.push(toks);
+    };
+    return (true, clauses);
+};
+
+fn dynIsSelfTy(st: &St, t0: Int) -> Bool ~ {
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    return (x.kind = TyKind::Param || x.kind = TyKind::Named) && x.name.eqStr("Self");
+};
+
+// Fail-closed: if depth exhausts, conservatively report true so deep Self never leaks into VTable<I>.
+fn dynTyMentionsSelf(st: &St, t0: Int, depth: Int) -> Bool ~ {
+    if depth <= 0 { return true; };
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    if (x.kind = TyKind::Param || x.kind = TyKind::Named) && x.name.eqStr("Self") { return true; };
+    for a in &x.args { if dynTyMentionsSelf(st, a, depth - 1) { return true; }; };
+    return false;
+};
+
+fn dynFindUnboundSelfAssoc(st: &St, t0: Int, depth: Int) -> String ~ {
+    if depth <= 0 { return String::new(); };
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Proj && size(&x.args) > 0 {
+        if dynIsSelfTy(st, get(&x.args, 0)) {
+            return clone(x.name);
+        };
+    };
+    for a in &x.args {
+        found = dynFindUnboundSelfAssoc(st, a, depth - 1);
+        if size(&found.bytes) > 0 { return found; };
+    };
+    return String::new();
+};
+
+fn dynSubstituteSelfAssocs(st: St, t0: Int, eqNames: &List<String>, eqTypes: &List<Int>, depth: Int) -> St ~ {
+    if depth <= 0 { st.ty = t0; return st; };
+    r = resolve(&st, t0);
+    x = tyAt(&st, r);
+    if x.kind = TyKind::Proj && size(&x.args) > 0 {
+        if dynIsSelfTy(&st, get(&x.args, 0)) {
+            at = indexIn(eqNames, &x.name);
+            if at >= 0 && at < size(eqTypes) {
+                st.ty = get(eqTypes, at);
+                return st;
+            };
+        };
+    };
+    if size(&x.args) = 0 { st.ty = r; return st; };
+    let newArgs: List<Int> = [];
+    changed = false;
+    for a in &x.args {
+        st = dynSubstituteSelfAssocs(st, a, eqNames, eqTypes, depth - 1);
+        if st.ty != a { changed = true; };
+        newArgs.push(st.ty);
+    };
+    if !changed { st.ty = r; return st; };
+    dAt = addTyIn(&mut st, Ty { args: newArgs, ..x });
+    return st;
+};
+
+fn dynMethodMayDiverge(st: &St, termNode: Int) -> Bool ~ {
+    if termNode < 0 { return false; };
+    tn = nodeIn(&st.nodes, termNode);
+    if !(tn is AstNode::OptTermination) { return false; };
+    ot = (tn as AstNode::OptTermination).value;
+    if !(ot is AstOptTermination::SomeTermination) { return false; };
+    inner = nodeIn(&st.nodes, (ot as AstOptTermination::SomeTermination).t);
+    if !(inner is AstNode::Termination) { return false; };
+    return (inner as AstNode::Termination).value is AstTermination::MayDiverge;
+};
+
+fn dynIsScopedSharedRef(st: &St, t0: Int) -> Bool ~ {
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    if x.kind != TyKind::Ref { return false; };
+    if isStaticRefTy(st, r) { return false; };
+    if size(&x.args) >= 2 {
+        lk = kindOf(st, resolve(st, get(&x.args, 1)));
+        if lk = TyKind::LifetimeParam || lk = TyKind::LifetimeScoped { return false; };
+    };
+    return true;
+};
+
+fn dynUnavailableSlot(mname: String, reason: String) -> DynSlot ~ {
+    return DynSlot {
+        name: clone(mname),
+        fieldName: catStrS("slot_", &mname),
+        available: false,
+        reason: reason,
+        slotFnTy: 0 - 1,
+        paramNames: [],
+        extraParamTys: [],
+        retTy: 0 - 1
+    };
+};
+
+// Collect all direct methods declared on a concrete ITrait and classify each for Phase-3 DynRef dispatch.
+fn dynCollectSlots(st: St, ifaceTy: Int) -> DynSlotsRes ~ {
+    ir = resolve(&st, ifaceTy);
+    ix = tyAt(&st, ir);
+    if ix.kind != TyKind::IfaceTrait { return DynSlotsRes { st: st, slots: [] }; };
+    trName = clone(ix.name);
+    tfIdx = st.traitFns.lookupIndex(&trName);
+    if tfIdx < 0 { return DynSlotsRes { st: st, slots: [] }; };
+    tfIds = clone(*st.traitFns.valueRefAt(tfIdx));
+    trParams = if st.traitParams.contains(&trName) { clone(*st.traitParams.lookupRef(&trName)) } else { [] };
+    trArgTys = dynTakePrefix(&ix.args, ix.n);
+    nTrArgs = size(&trArgTys);
+    let eqNames: List<String> = clone(ix.types);
+    let eqTys: List<Int> = [];
+    for ei in 0..size(&eqNames) {
+        if nTrArgs + ei < size(&ix.args) { eqTys.push(get(&ix.args, nTrArgs + ei)); };
+    };
+
+    outerTypeScope = clone(st.typeScope);
+    outerSizeScope = clone(st.sizeScope);
+    outerInTrait = st.inTrait;
+    outerCurTrait = clone(st.currentTrait);
+    st.typeScope = [String::fromStr("Self")];
+    for tp in &trParams { st.typeScope.push(clone(tp)); };
+    st.sizeScope = [];
+    st.inTrait = true;
+    st.currentTrait = clone(trName);
+
+    let slots: List<DynSlot> = [];
+    for fid in &tfIds {
+        tf = traitFnOf(&st, fid);
+        mname = nameText(&st.nodes, tf.n);
+        if tf.isGhost {
+            slots.push(dynUnavailableSlot(mname, catSStr(catStrS("ghost method ", &mname), " cannot be dispatched dynamically on DynRef")));
+        } else if traitMethodIsAsync(&st, &trName, &mname) {
+            slots.push(dynUnavailableSlot(mname, catSStr(catStrS("async method ", &mname), " is not supported on DynRef")));
+        } else if dynMethodMayDiverge(&st, tf.term) {
+            slots.push(dynUnavailableSlot(mname, catSStr(catStrS("diverging (~) method ", &mname), " is not supported on DynRef")));
+        } else if tf.wh >= 0 && size(listItems(&st.nodes, tf.wh)) > 0 {
+            slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " with method-level where bounds is not yet supported on DynRef")));
+        } else {
+            fs = fnSigOf(&mut st, tf.ps, tf.sig);
+            if st.status != 0 {
+                st.status = 0; st.msg = String::new();
+                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " signature cannot be represented on DynRef")));
+            } else {
+                if size(&fs.types) > 0 || size(&fs.sizes) > 0 {
+                    slots.push(dynUnavailableSlot(mname, catSStr(catStrS("generic method ", &mname), " cannot be dispatched dynamically on DynRef")));
+                } else if size(&fs.ptys) = 0 {
+                    slots.push(dynUnavailableSlot(mname, catSStr(catStrS("associated function ", &mname), " has no self: &Self receiver and cannot be dispatched on DynRef")));
+                } else if size(&fs.writes) > 0 {
+                    slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " with writes(...) is not supported on DynRef")));
+                } else {
+                    p0 = resolve(&st, get(&fs.ptys, 0));
+                    p0x = tyAt(&st, p0);
+                    isSharedSelf = dynIsScopedSharedRef(&st, p0) && size(&p0x.args) > 0 && dynIsSelfTy(&st, get(&p0x.args, 0));
+                    if !isSharedSelf {
+                        slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " requires receiver 'self: &Self' to dispatch on DynRef")));
+                    } else if size(&fs.froms) > 0 {
+                        slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " returning a reference borrowing self is not yet supported on DynRef")));
+                    } else {
+                        let noSN: List<String> = [];
+                        let noSV: List<Int> = [];
+                        let extraTys: List<Int> = [];
+                        badReason = String::new();
+                        for pi in 1..size(&fs.ptys) {
+                            pt = get(&fs.ptys, pi);
+                            if size(&trParams) > 0 && size(&trParams) = size(&trArgTys) {
+                                st = substitute(st, pt, &noSN, &noSV, &trParams, &trArgTys);
+                                pt = st.ty;
+                            };
+                            st = dynSubstituteSelfAssocs(st, pt, &eqNames, &eqTys, 32);
+                            pt = st.ty;
+                            if st.hasProjections { st = normalizeTy(st, pt); if st.status = 0 { pt = st.ty; }; };
+                            if kindOf(&st, resolve(&st, pt)) = TyKind::MutRef && size(&badReason.bytes) = 0 {
+                                badReason = catSStr(catStrS("method ", &mname), " taking a &mut parameter is not supported on DynRef");
+                            };
+                            unb = dynFindUnboundSelfAssoc(&st, pt, 32);
+                            if size(&unb.bytes) > 0 && size(&badReason.bytes) = 0 {
+                                badReason = catStrings(catStrS("associated type ", &unb), catStrS(" must be bound on DynRef to call ", &mname));
+                            } else if dynTyMentionsSelf(&st, pt, 32) && size(&badReason.bytes) = 0 {
+                                badReason = catSStr(catStrS("method ", &mname), " mentions Self outside the receiver and cannot dispatch on DynRef");
+                            };
+                            extraTys.push(pt);
+                        };
+                        rt = fs.rty;
+                        if size(&trParams) > 0 && size(&trParams) = size(&trArgTys) {
+                            st = substitute(st, rt, &noSN, &noSV, &trParams, &trArgTys);
+                            rt = st.ty;
+                        };
+                        st = dynSubstituteSelfAssocs(st, rt, &eqNames, &eqTys, 32);
+                        rt = st.ty;
+                        if st.hasProjections { st = normalizeTy(st, rt); if st.status = 0 { rt = st.ty; }; };
+                        unbR = dynFindUnboundSelfAssoc(&st, rt, 32);
+                        if size(&unbR.bytes) > 0 && size(&badReason.bytes) = 0 {
+                            badReason = catStrings(catStrS("associated type ", &unbR), catStrS(" must be bound on DynRef to call ", &mname));
+                        } else if dynTyMentionsSelf(&st, rt, 32) && size(&badReason.bytes) = 0 {
+                            badReason = catSStr(catStrS("method ", &mname), " returns Self and cannot dispatch on DynRef");
+                        };
+                        if size(&badReason.bytes) = 0 {
+                            rtR = resolve(&st, rt);
+                            rtK = kindOf(&st, rtR);
+                            if (rtK = TyKind::Ref && !isStaticRefTy(&st, rtR)) || rtK = TyKind::MutRef {
+                                badReason = catSStr(catStrS("method ", &mname), " returning a reference borrowing self is not yet supported on DynRef");
+                            } else {
+                                st = mayHoldRef(st, rtR);
+                                if st.status = 0 && st.ok {
+                                    badReason = catSStr(catStrS("method ", &mname), " returning a borrowed value is not yet supported on DynRef");
+                                };
+                                st.status = 0; st.msg = String::new();
+                            };
+                        };
+                        if size(&badReason.bytes) > 0 {
+                            slots.push(dynUnavailableSlot(mname, badReason));
+                        } else {
+                            let reqAllowed: List<String> = [];
+                            let ensAllowed: List<String> = [String::fromStr("return")];
+                            if size(&fs.params) > 1 {
+                                for pni in 1..size(&fs.params) {
+                                    pn = clone(get(&fs.params, pni));
+                                    reqAllowed.push(clone(pn));
+                                    ensAllowed.push(pn);
+                                };
+                            };
+                            (insOk, reqs) = dynValidationsToClauses(&st, tf.ins, &reqAllowed);
+                            (outsOk, enss) = dynValidationsToClauses(&st, tf.outs, &ensAllowed);
+                            if !insOk || !outsOk {
+                                slots.push(dynUnavailableSlot(mname, catSStr(catStrS("method ", &mname), " has a receiver-dependent or unsupported contract on DynRef")));
+                            } else {
+                                st = simpleTy(st, TyKind::Byte);
+                                st = wrapTy(st, TyKind::Addr, st.ty);
+                                addrByteTy = st.ty;
+                                let slotPs: List<Int> = [addrByteTy];
+                                for et in &extraTys { slotPs.push(et); };
+                                slotFnTy = 0 - 1;
+                                if size(&reqs) > 0 || size(&enss) > 0 {
+                                    fc = FnContract { names: clone(fs.params), requires: reqs, ensures: enss };
+                                    dFc = fnTyWithContractIn(&mut st, slotPs, rt, fnContractSuffix(&fc));
+                                    slotFnTy = st.ty;
+                                } else {
+                                    st = fnTy(st, slotPs, rt);
+                                    slotFnTy = st.ty;
+                                };
+                                slots.push(DynSlot {
+                                    name: clone(mname),
+                                    fieldName: catStrS("slot_", &mname),
+                                    available: true,
+                                    reason: String::new(),
+                                    slotFnTy: slotFnTy,
+                                    paramNames: clone(fs.params),
+                                    extraParamTys: extraTys,
+                                    retTy: rt
+                                });
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    st.typeScope = outerTypeScope;
+    st.sizeScope = outerSizeScope;
+    st.inTrait = outerInTrait;
+    st.currentTrait = outerCurTrait;
+    return DynSlotsRes { st: st, slots: slots };
+};
+
+// Ensure the concrete VTable<I> struct exists in st.types, st.ctors, and (outside trialRound) st.genericOut.
+fn ensureDynVTableForTy(st: St, vtTy: Int, ifaceTy: Int) -> St ~ {
+    vr = resolve(&st, vtTy);
+    ir = resolve(&st, ifaceTy);
+    if kindOf(&st, ir) != TyKind::IfaceTrait { return st; };
+    vtName = instanceName(&st, vr);
+    if !st.trialRound && HashSet::contains(&st.ownTypes, &vtName) {
+        return st;
+    };
+    if st.trialRound && HashMap::contains(&st.ctors, &vtName) && size(&(*st.ctors.lookupRef(&vtName)).names) > 0 {
+        return st;
+    };
+    res = dynCollectSlots(st, ir);
+    st = res.st;
+    let fnames: List<String> = [];
+    let ftypes: List<Int> = [];
+    for sl in &res.slots {
+        if sl.available {
+            fnames.push(clone(sl.fieldName));
+            ftypes.push(sl.slotFnTy);
+        };
+    };
+    if st.trialRound {
+        if !HashMap::contains(&st.types, &vtName) { st.trialTypes.push(clone(vtName)); };
+        st.trialCtors.push(clone(vtName));
+        st.types.insert(clone(vtName), [clone(vtName)]);
+        st.ctors.insert(clone(vtName), CtorInfo {
+            owner: clone(vtName),
+            ownerTy: vr,
+            names: fnames,
+            types: ftypes,
+            pubFlags: allTrueFlags(size(&fnames)),
+            imported: false
+        });
+        stuT = HashMap::new(); st.storeCache = stuT;
+        return st;
+    };
+    st.types.insert(clone(vtName), [clone(vtName)]);
+    st.ctors.insert(clone(vtName), CtorInfo {
+        owner: clone(vtName),
+        ownerTy: vr,
+        names: clone(fnames),
+        types: clone(ftypes),
+        pubFlags: allTrueFlags(size(&fnames)),
+        imported: false
+    });
+    st.ownTypes.insert(clone(vtName));
+    stu = HashMap::new(); st.storeCache = stu;
+
+    dEm = emitName(&mut st, clone(vtName));
+    nNode = st.nid;
+    let noPs: List<String> = [];
+    dEm = emitNames(&mut st, &noPs);
+    psNode = st.nid;
+    st = emitPublicFields(st, &fnames, &ftypes);
+    fsNode = st.nid;
+    dEm = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
+    vsNode = st.nid;
+    dEm2 = emitIn(&mut st, AstNode::Statement { value: AstStatement::StructDef { n: nNode, ps: psNode, fs: fsNode, vs: vsNode } });
+    st.genericOut.push(st.nid);
+    return st;
+};
+
+// Materialize every concrete VTable<I> referenced anywhere in this module (including signature-only DynRef<I> types)
+// before lowering so cross-module definitions agree identically at link time.
+fn ensureAllDynVTables(st: St) -> St ~ {
+    vtProv = protocolName(&st, "DynVTable");
+    drProv = protocolName(&st, "DynRef");
+    if size(&vtProv.bytes) = 0 { return st; };
+    let ifaceIds: List<Int> = [];
+    nTys = size(&st.tys);
+    for ti in 0..nTys {
+        if ti < size(&st.tys) {
+            tx = tyAt(&st, ti);
+            if tx.kind = TyKind::Named && tx.name = vtProv && size(&tx.args) = 1 {
+                ifId = resolve(&st, get(&tx.args, 0));
+                if kindOf(&st, ifId) = TyKind::IfaceTrait { ifaceIds.push(ifId); };
+            } else if size(&drProv.bytes) > 0 && tx.kind = TyKind::Named && tx.name = drProv && size(&tx.args) = 2 {
+                ifId = resolve(&st, get(&tx.args, 1));
+                if kindOf(&st, ifId) = TyKind::IfaceTrait { ifaceIds.push(ifId); };
+            };
+        };
+    };
+    for ifId in &ifaceIds {
+        st = namedTy(st, clone(vtProv), [ifId]);
+        vtTy = st.ty;
+        st = ensureDynVTableForTy(st, vtTy, ifId);
+    };
+    return st;
+};
+
+fn isDynRefTy(st: &St, t0: Int) -> Bool ~ {
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    return x.kind = TyKind::Named && size(&x.args) = 2 && protocolIs(st, "DynRef", &x.name);
+};
+
+fn dynRefInterfaceArg(st: &St, t0: Int) -> Int ~ {
+    r = resolve(st, t0);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Named && size(&x.args) = 2 && protocolIs(st, "DynRef", &x.name) {
+        return resolve(st, get(&x.args, 1));
+    };
+    return 0 - 1;
+};
+
+fn isDynRefBorrowHead(st: &St, headNode: Int) -> Bool ~ {
+    if !isVar(st, headNode) { return false; };
+    vn = varName(st, headNode);
+    drProv = protocolName(st, "DynRef");
+    if size(&drProv.bytes) = 0 { return false; };
+    return vn = catSStr(clone(drProv), "::borrow");
+};
+
+fn dynEmitFieldAccess(st: St, targetNode: Int, fieldName: String) -> St ~ {
+    st = emitFieldValue(st, String::new(), fieldName);
+    dEm = emitVal(&mut st, st.nid);
+    fNode = st.nid;
+    args = [targetNode];
+    dEm = emitCall(&mut st, fNode, &args);
+    return st;
+};
+
+fn dynEmitDeref(st: St, targetNode: Int) -> St ~ {
+    args = [targetNode];
+    dEm = emitBuiltinCall(&mut st, "DerefOf", &args);
+    return st;
+};
+
+fn dynEmitBorrow(st: St, targetNode: Int) -> St ~ {
+    args = [targetNode];
+    dEm = emitBuiltinCall(&mut st, "BorrowOf", &args);
+    return st;
+};
+
+fn dynEmitAssignStmt(st: St, varNm: String, exprNode: Int) -> St ~ {
+    dEm = emitName(&mut st, varNm);
+    nmNode = st.nid;
+    dEm = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: nmNode, e: exprNode } });
+    return st;
+};
+
+fn dynEmitTupleIndex(st: St, targetNode: Int, idx: Int) -> St ~ {
+    dEm = emitIn(&mut st, AstNode::Expression { value: AstExpression::TupleIndex { target: targetNode, index: idx } });
+    return st;
+};
+
+fn dynTakePrefix(xs: &List<Int>, n: Int) -> List<Int> ~ {
+    out = [];
+    i = 0;
+    while i < n && i < size(xs) [{ affirm i >= 0; affirm i <= size(xs); }] shrinks size(xs) - i {
+        out.push(get(xs, i));
+        i = i + 1;
+    };
+    return out;
+};
+
+fn dynBuildVTableExprs(st: St, ownerName: &String, traitSpec: &String, slots: &List<DynSlot>) -> (St, List<String>, List<Int>) ~ {
+    let vtFieldNames: List<String> = [];
+    let vtFieldExprs: List<Int> = [];
+    for sl in slots {
+        if sl.available {
+            implFn = implFunctionName(ownerName, traitSpec, &sl.name);
+            if !HashMap::contains(&st.fns, &implFn) {
+                st = typeError(st, catSStr(catStrS("DynRef::borrow could not find concrete implementation function ", &implFn), " (generic/default method specialization is coming in Phase 4)"));
+                return (st, [], []);
+            };
+            dEm = emitVar(&mut st, implFn);
+            fnVarNode = st.nid;
+            slotCallArgs = [fnVarNode];
+            dEm = emitBuiltinCall(&mut st, "DynSharedSlot", &slotCallArgs);
+            vtFieldNames.push(clone(sl.fieldName));
+            vtFieldExprs.push(st.nid);
+        };
+    };
+    return (st, vtFieldNames, vtFieldExprs);
+};
+
+// Emit the DynRef::borrow block reusing the already-inferred `srcTe` (ZERO double-elaboration,
+// ZERO `inDynInternal = true` exposure to user expressions).
+fn dynEmitBorrowBlock(st: St, srcTe: TE, srcRefTy: Int, ifaceTy: Int, vtProv: &String, drProv: &String, vtFieldNames: &List<String>, vtFieldExprs: &List<Int>) -> St ~ {
+    tag = intText(st.next);
+    st.next = st.next + 1;
+    vSrc = catStrS("$dyn_src_", &tag);
+    vVt = catStrS("$dyn_vt_", &tag);
+    vPair = catStrS("$dyn_pair_", &tag);
+    vD = catStrS("$dyn_d_", &tag);
+    vW = catStrS("$dyn_w_", &tag);
+
+    vtTyArgs = [ifaceTy];
+    st = emitCtorValue(st, clone(vtProv), &vtTyArgs, vtFieldNames);
+    dEm = emitVal(&mut st, st.nid);
+    vtCtorHead = st.nid;
+    dEm = emitCall(&mut st, vtCtorHead, vtFieldExprs);
+    vtLitNode = st.nid;
+    srArgs = [vtLitNode];
+    dEm = emitBuiltinCall(&mut st, "StaticRef", &srArgs);
+    srNode = st.nid;
+
+    dEm = emitVar(&mut st, clone(vSrc));
+    srcVarRef = st.nid;
+    dEm = emitVar(&mut st, clone(vVt));
+    vtVarRef = st.nid;
+    eraseArgs = [srcVarRef, vtVarRef];
+    dEm = emitBuiltinCall(&mut st, "DynSharedErasePair", &eraseArgs);
+    eraseNode = st.nid;
+
+    drGIdx = st.generics.lookupIndex(drProv);
+    if drGIdx < 0 {
+        st = typeError(st, String::fromStr("@lang(\"dyn_ref\") generic struct is missing"));
+        st.ok = true; return st;
+    };
+    drFieldNames = clone((*st.generics.valueRefAt(drGIdx)).names);
+    let drFieldExprs: List<Int> = [];
+    for fnm in &drFieldNames {
+        if fnm.eqStr("data") {
+            dEm = emitVar(&mut st, clone(vD));
+            drFieldExprs.push(st.nid);
+        } else if fnm.eqStr("table") {
+            dEm = emitVar(&mut st, clone(vVt));
+            drFieldExprs.push(st.nid);
+        } else if fnm.eqStr("loan") {
+            dEm = emitVar(&mut st, clone(vW));
+            drFieldExprs.push(st.nid);
+        } else {
+            st = typeError(st, catStrS("@lang(\"dyn_ref\") has unexpected field ", fnm));
+            st.ok = true; return st;
+        };
+    };
+    st = lScoped(st);
+    drLt = st.ty;
+    drTyArgs = [drLt, ifaceTy];
+    st = emitCtorValue(st, clone(drProv), &drTyArgs, &drFieldNames);
+    dEm = emitVal(&mut st, st.nid);
+    drCtorHead = st.nid;
+    dEm = emitCall(&mut st, drCtorHead, &drFieldExprs);
+    drLitNode = st.nid;
+
+    st = dynEmitAssignStmt(st, clone(vSrc), srcTe.node);
+    s1 = st.nid;
+    st = dynEmitAssignStmt(st, clone(vVt), srNode);
+    s2 = st.nid;
+    st = dynEmitAssignStmt(st, clone(vPair), eraseNode);
+    s3 = st.nid;
+    dEm = emitVar(&mut st, clone(vPair));
+    st = dynEmitTupleIndex(st, st.nid, 0);
+    st = dynEmitAssignStmt(st, clone(vD), st.nid);
+    s4 = st.nid;
+    dEm = emitVar(&mut st, clone(vPair));
+    st = dynEmitTupleIndex(st, st.nid, 1);
+    st = dynEmitAssignStmt(st, clone(vW), st.nid);
+    s5 = st.nid;
+
+    // Manually check synthetic statements in a fresh block scope, reusing `srcTe` for s1 without re-elaborating user code!
+    st = pushScope(st);
+    st = assignVar(st, &vSrc, srcRefTy);
+    st = recordAlias(st, &vSrc, srcRefTy, srcTe.node);
+    st = recordOrigins(st, &vSrc, srcRefTy, srcTe.node);
+    if st.status != 0 {
+        st = popScope(st);
+        st.ok = true; return st;
+    };
+    prevInDyn = st.inDynInternal;
+    st.inDynInternal = true;
+    synthStmts = [s2, s3, s4, s5];
+    st = checkStatements(st, false, &synthStmts);
+    if st.status != 0 {
+        st.inDynInternal = prevInDyn;
+        st = popScope(st);
+        st.ok = true; return st;
+    };
+    synthCheckedNodes = listItems(&st.nodes, st.te.node);
+    synthBodyTypes = clone(st.te.types);
+    st = inferExpr(st, drLitNode);
+    st.inDynInternal = prevInDyn;
+    if st.status != 0 {
+        st = popScope(st);
+        st.ok = true; return st;
+    };
+    tailTe = clone(st.te);
+    st = captureExpression(st, clone(tailTe));
+    if st.status != 0 {
+        st = popScope(st);
+        st.ok = true; return st;
+    };
+    tailTe = clone(st.te);
+    st = popScope(st);
+
+    let allStmts: List<Int> = [s1];
+    for sn in &synthCheckedNodes { allStmts.push(sn); };
+    dEm = emitStatements(&mut st, &allStmts);
+    xsNode = st.nid;
+    dEmBlk = emitIn(&mut st, AstNode::Expression { value: AstExpression::BlockExpr { xs: xsNode, e: tailTe.node } });
+    blkNode = st.nid;
+
+    let allTypes: List<Int> = [teHead(&tailTe)];
+    for t in &srcTe.types { allTypes.push(t); };
+    for t in &synthBodyTypes { allTypes.push(t); };
+    for t in &tailTe.types { allTypes.push(t); };
+    st.te = TE { node: blkNode, types: allTypes };
+    st.ok = true;
+    return st;
+};
+
+// Handle DynRef::borrow(&x) with seeded expected interface type (expectedTy >= 0 when known).
+// Sets st.ok = true when handled, st.ok = false when e is not a DynRef::borrow call.
+fn tryDynRefBorrow(st: St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<Int>, expectedTy: Int) -> St ~ {
+    if !cOk || !isDynRefBorrowHead(&st, cHead) {
+        st.ok = false; return st;
+    };
+    if size(cArgs) != 1 {
+        st = typeError(st, String::fromStr("DynRef::borrow expects exactly 1 argument (&T)"));
+        st.ok = true; return st;
+    };
+    ifaceTy = 0 - 1;
+    if expectedTy >= 0 {
+        ew = zonk(&mut st, expectedTy);
+        if isDynRefTy(&st, ew) {
+            ifaceTy = dynRefInterfaceArg(&st, ew);
+        };
+    };
+    if ifaceTy < 0 || kindOf(&st, ifaceTy) != TyKind::IfaceTrait {
+        st = typeError(st, String::fromStr("cannot infer dynamic interface for DynRef::borrow: add a type annotation such as DynRef<Trait>"));
+        st.ok = true; return st;
+    };
+
+    // Infer user argument ONCE with st.inDynInternal = false!
+    argNode = nth(cArgs, 0);
+    st = inferExpr(st, argNode);
+    if st.status != 0 { st.ok = true; return st; };
+    argTe0 = clone(st.te);
+    argTy = zonk(&mut st, teHead(&argTe0));
+    innerT = 0 - 1;
+    srcTe = clone(argTe0);
+    srcRefTy = argTy;
+    if kindOf(&st, argTy) = TyKind::Ref {
+        innerT = resolve(&st, argAt(&st, argTy, 0));
+    } else if isVar(&st, argNode) {
+        vnRo = varName(&st, argNode);
+        if indexIn(&st.readOnly, &vnRo) >= 0 {
+            st = dynEmitBorrow(st, argTe0.node);
+            bNode = st.nid;
+            st = wrapTy(st, TyKind::Ref, argTy);
+            srcRefTy = st.ty;
+            let bTypes: List<Int> = [srcRefTy];
+            for t in &argTe0.types { bTypes.push(t); };
+            srcTe = TE { node: bNode, types: bTypes };
+            innerT = resolve(&st, argTy);
+        } else {
+            st = typeError(st, catStrS("DynRef::borrow expects a shared reference &T, got ", render(&st, argTy)));
+            st.ok = true; return st;
+        };
+    } else {
+        st = typeError(st, catStrS("DynRef::borrow expects a shared reference &T, got ", render(&st, argTy)));
+        st.ok = true; return st;
+    };
+    if kindOf(&st, innerT) = TyKind::Param || kindOf(&st, innerT) = TyKind::Var {
+        st = typeError(st, String::fromStr("DynRef::borrow on a generic or unresolved type parameter is not yet supported"));
+        st.ok = true; return st;
+    };
+
+    fnB = String::fromStr("DynRef::borrow"); pmB = String::fromStr("T");
+    st = checkTypeImplementsInterface(st, &fnB, &pmB, innerT, ifaceTy);
+    if st.status != 0 { st.ok = true; return st; };
+
+    ix = tyAt(&st, ifaceTy);
+    trName = clone(ix.name);
+    trArgs = dynTakePrefix(&ix.args, ix.n);
+    st = traitArgumentsMatching(st, clone(trName), innerT, &trArgs);
+    if st.status != 0 || !st.ok {
+        st = typeError(st, catStrings(catSStr(render(&st, innerT), " does not implement "), render(&st, ifaceTy)));
+        st.ok = true; return st;
+    };
+    traitSpec = if size(&st.names) > 0 { firstText(&st.names) } else { clone(trName) };
+    isBlanket = secondTextOr(&st.names, String::new()).eqStr("$blanket");
+    ownerName = String::new();
+    if isBlanket {
+        ownerName = String::fromStr("$blanket");
+    } else {
+        st = ownerOfValue(st, String::fromStr("borrow"), innerT);
+        if st.status != 0 { st.ok = true; return st; };
+        ownerName = firstText(&st.names);
+    };
+
+    vtProv = protocolName(&st, "DynVTable");
+    drProv = protocolName(&st, "DynRef");
+    if size(&vtProv.bytes) = 0 || size(&drProv.bytes) = 0 {
+        st = typeError(st, String::fromStr("DynRef::borrow requires @lang(\"dyn_vtable\") and @lang(\"dyn_ref\") declarations"));
+        st.ok = true; return st;
+    };
+    st = namedTy(st, clone(vtProv), [ifaceTy]);
+    vtTy = st.ty;
+    st = ensureDynVTableForTy(st, vtTy, ifaceTy);
+    if st.status != 0 { st.ok = true; return st; };
+
+    res = dynCollectSlots(st, ifaceTy);
+    st = res.st;
+    (st, vtFieldNames, vtFieldExprs) = dynBuildVTableExprs(st, &ownerName, &traitSpec, &res.slots);
+    if st.status != 0 { st.ok = true; return st; };
+    return dynEmitBorrowBlock(st, srcTe, srcRefTy, ifaceTy, &vtProv, &drProv, &vtFieldNames, &vtFieldExprs);
+};
+
+fn isDynRefBorrowExpr(st: &St, e: Int) -> Bool ~ {
+    ex = exprOf(st, e);
+    if !(ex is AstExpression::F) { return false; };
+    return isDynRefBorrowHead(st, (ex as AstExpression::F).f);
+};
+
+// Forward recv.method(extraArgs...) on DynRef<'a, I> (called strictly AFTER real wrapper methods fail).
+// Reuses already-inferred `receiver: TE`, evaluates user extra arguments ONCE with `inDynInternal = false`
+// BEFORE `dynCheckShared` and `(*table).slot_<m>` (preventing both privacy leaks and block-splitting!).
+fn inferDynRefMethodCall(st: St, receiver: TE, receiverKind: TyKind, recvTy: Int, methodName: &String, args: &List<Int>) -> St ~ {
+    ifaceTy = dynRefInterfaceArg(&st, recvTy);
+    if ifaceTy < 0 || kindOf(&st, ifaceTy) != TyKind::IfaceTrait {
+        return typeError(st, catSStr(catStrS("cannot dynamically dispatch method ", methodName), " on an unresolved interface parameter"));
+    };
+    vtProv = protocolName(&st, "DynVTable");
+    st = namedTy(st, clone(vtProv), [ifaceTy]);
+    vtTy = st.ty;
+    st = ensureDynVTableForTy(st, vtTy, ifaceTy);
+    if st.status != 0 { return st; };
+
+    res = dynCollectSlots(st, ifaceTy);
+    st = res.st;
+    found = false;
+    slot = dynUnavailableSlot(String::new(), String::new());
+    for sl in &res.slots {
+        if sl.name = *methodName {
+            found = true;
+            slot = clone(sl);
+        };
+    };
+    if !found {
+        return typeError(st, catStrings(catSStr(render(&st, recvTy), " has no method "), clone(methodName)));
+    };
+    if !slot.available {
+        return typeError(st, slot.reason);
+    };
+    nExtra = size(args) - 1;
+    if nExtra != size(&slot.extraParamTys) {
+        return typeError(st, catStrings(catStrings(catSStr(catStrS("method ", methodName), " expects "), intText(size(&slot.extraParamTys))), catStrS(" arguments, got ", intText(nExtra))));
+    };
+
+    // Infer all user extra arguments ONCE with st.inDynInternal = false (seeded against slot.extraParamTys!)
+    let extraTEs: List<TE> = [];
+    for ei in 0..nExtra {
+        if ei < size(&slot.extraParamTys) && ei + 1 < size(args) {
+            wantArgTy = get(&slot.extraParamTys, ei);
+            argExpr = get(args, ei + 1);
+            // Auto-borrow readOnly (&T) parameter variables when the slot expects &T
+            if kindOf(&st, resolve(&st, wantArgTy)) = TyKind::Ref && isVar(&st, argExpr) {
+                vnArg = varName(&st, argExpr);
+                if indexIn(&st.readOnly, &vnArg) >= 0 {
+                    st = dynEmitBorrow(st, argExpr);
+                    argExpr = st.nid;
+                };
+            };
+            st = inferExpected(st, catStrings(catSStr(catStrS("argument ", intText(ei + 1)), " of "), clone(methodName)), wantArgTy, argExpr, false);
+            if st.status != 0 { return st; };
+            extraTEs.push(clone(st.te));
+        };
+    };
+
+    tag = intText(st.next);
+    st.next = st.next + 1;
+    vR = catStrS("$dyn_r_", &tag);
+    vP = catStrS("$dyn_p_", &tag);
+    vF = catStrS("$dyn_f_", &tag);
+
+    // Prepare receiver binding $dyn_r (reusing already-inferred `receiver` TE, auto-derefing &DynRef -> DynRef)
+    recvNodeOut = receiver.node;
+    recvTypesOut = clone(receiver.types);
+    if receiverKind = TyKind::Ref || receiverKind = TyKind::MutRef {
+        st = dynEmitDeref(st, receiver.node);
+        recvNodeOut = st.nid;
+        let derefTys: List<Int> = [recvTy];
+        for t in &receiver.types { derefTys.push(t); };
+        recvTypesOut = derefTys;
+    };
+    st = dynEmitAssignStmt(st, clone(vR), recvNodeOut);
+    sRecv = st.nid;
+
+    // Bind each pre-inferred extra argument BEFORE dynCheckShared so calls/branches in args NEVER split the slot block!
+    let preStmts: List<Int> = [sRecv];
+    let preTypes: List<Int> = recvTypesOut;
+    let argVarNames: List<String> = [];
+    for ei in 0..size(&extraTEs) {
+        if ei < size(&extraTEs) {
+            ate = &get(extraTEs, ei);
+            aVar = catStrings(catSStr(catStrS("$dyn_a_", &tag), "_"), intText(ei));
+            st = dynEmitAssignStmt(st, clone(aVar), (*ate).node);
+            preStmts.push(st.nid);
+            for t in &(*ate).types { preTypes.push(t); };
+            argVarNames.push(aVar);
+        };
+    };
+
+    // Emit ONLY synthetic statements ($dyn_p = dynCheckShared(...), $dyn_f = (*$dyn_r.table).slot_<m>, $dyn_f($dyn_p, $dyn_a_0..))
+    dEm = emitVar(&mut st, clone(vR));
+    st = dynEmitFieldAccess(st, st.nid, String::fromStr("data"));
+    dataAcc = st.nid;
+    dEm = emitVar(&mut st, clone(vR));
+    st = dynEmitFieldAccess(st, st.nid, String::fromStr("table"));
+    tabAcc1 = st.nid;
+    dEm = emitVar(&mut st, clone(vR));
+    st = dynEmitFieldAccess(st, st.nid, String::fromStr("loan"));
+    st = dynEmitBorrow(st, st.nid);
+    loanBorrow = st.nid;
+    chkArgs = [dataAcc, tabAcc1, loanBorrow];
+    dEm = emitBuiltinCall(&mut st, "DynCheckShared", &chkArgs);
+    st = dynEmitAssignStmt(st, clone(vP), st.nid);
+    sChk = st.nid;
+
+    dEm = emitVar(&mut st, clone(vR));
+    st = dynEmitFieldAccess(st, st.nid, String::fromStr("table"));
+    st = dynEmitDeref(st, st.nid);
+    st = dynEmitFieldAccess(st, st.nid, clone(slot.fieldName));
+    st = dynEmitAssignStmt(st, clone(vF), st.nid);
+    sSlot = st.nid;
+
+    dEm = emitVar(&mut st, clone(vF));
+    fHead = st.nid;
+    dEm = emitVar(&mut st, clone(vP));
+    let callArgs: List<Int> = [st.nid];
+    for av in &argVarNames {
+        dEm = emitVar(&mut st, clone(av));
+        callArgs.push(st.nid);
+    };
+    dEm = emitCall(&mut st, fHead, &callArgs);
+    callTail = st.nid;
+
+    st = pushScope(st);
+    st = assignVar(st, &vR, recvTy);
+    st = recordAlias(st, &vR, recvTy, recvNodeOut);
+    st = recordOrigins(st, &vR, recvTy, recvNodeOut);
+    if st.status != 0 { return popScope(st); };
+    for ei in 0..size(&argVarNames) {
+        if ei < size(&argVarNames) && ei < size(&slot.extraParamTys) {
+            st = assignVar(st, get(&argVarNames, ei), get(&slot.extraParamTys, ei));
+        };
+    };
+    prevInDyn = st.inDynInternal;
+    st.inDynInternal = true;
+    synthStmts = [sChk, sSlot];
+    st = checkStatements(st, false, &synthStmts);
+    if st.status != 0 {
+        st.inDynInternal = prevInDyn;
+        return popScope(st);
+    };
+    synthCheckedNodes = listItems(&st.nodes, st.te.node);
+    synthBodyTypes = clone(st.te.types);
+    st = inferExpr(st, callTail);
+    st.inDynInternal = prevInDyn;
+    if st.status != 0 {
+        return popScope(st);
+    };
+    tailTe = clone(st.te);
+    st = captureExpression(st, clone(tailTe));
+    if st.status != 0 {
+        return popScope(st);
+    };
+    tailTe = clone(st.te);
+    st = popScope(st);
+
+    let allStmts: List<Int> = preStmts;
+    for sn in &synthCheckedNodes { allStmts.push(sn); };
+    dEm = emitStatements(&mut st, &allStmts);
+    xsNode = st.nid;
+    dEmBlk = emitIn(&mut st, AstNode::Expression { value: AstExpression::BlockExpr { xs: xsNode, e: tailTe.node } });
+    blkNode = st.nid;
+
+    let allTypes: List<Int> = [teHead(&tailTe)];
+    for t in &preTypes { allTypes.push(t); };
+    for t in &synthBodyTypes { allTypes.push(t); };
+    for t in &tailTe.types { allTypes.push(t); };
+    st.te = TE { node: blkNode, types: allTypes };
+    return st;
+};

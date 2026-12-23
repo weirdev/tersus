@@ -20,7 +20,7 @@ import mir::moves::base {
     nubPlaces, unionPlacesList, sortPlaces, overlaps, containsPlace, concatSteps, takeSteps,
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
-    MoveProgram, MoveCache,
+    MoveProgram, MoveCache, localTypeOf,
     isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldReference, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, boxStorageInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee, isHiddenAsyncProjType,
     mayContainLinearGo, mayContainLinearGoWith, isNonLinearGhostType, isNonLinearGhostCopyGo,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf, ownerOfStr, baseNameOfStr, fnTableIndexStr,
@@ -535,6 +535,9 @@ fn accessTakeState(
     for q in &movedPlaces {
         k = placeKey(q);
         st.moved.insert(k, MovedEntry { place: clone(q), pos: clone(pos), hasVia: hasVia, via: clone(viaStr) });
+        if size(&q.steps) = 0 {
+            st.mayLiveDrop.remove(&q.root);
+        };
     };
     let newHeld: HashMap<String, HeldEntry> = HashMap::new();
     for hi in 0..st.held.size() {
@@ -3512,6 +3515,30 @@ fn checkReturnTerminator(
         };
     };
     outErrs = appendErrs(acc.errs, &ownReturned);
+    // Validate LIFO drop order (drops.tersus drops live owned locals in descending local-id order):
+    // if a live Drop-holding-ref local `w` borrows a local `h` declared after `w` (`h > w`),
+    // `h` would be dropped/freed before `w`'s destructor runs.
+    if st.mayLiveDrop.size() > 0 {
+        for wi in 0..st.mayLiveDrop.size() {
+            if wi < st.mayLiveDrop.size() {
+                w = *st.mayLiveDrop.elementRef(wi);
+                if w != 0 && !HashSet::contains(&cx.lent, &w) {
+                    for p in loansOfState(&st, w) {
+                        if p.root > w && p.root != 0 && !HashSet::contains(&cx.lent, &p.root) && !intListContains(&fnInfo.params, p.root) {
+                            hTy = localTypeOf(fnInfo, p.root);
+                            if ownsHeap(mp, &hTy) || cachedHoldsDrop(mp, cache, &cx.drops, &hTy) {
+                                txt = describeLocal(fnInfo, p.root).concatStr(" is declared after ").concat(describeLocal(fnInfo, w))
+                                    .concatStr(", so it would be dropped before ").concat(describeLocal(fnInfo, w))
+                                    .concatStr("'s destructor runs while borrowed: declare it earlier or dispose of ")
+                                    .concat(describeLocal(fnInfo, w)).concatStr(" first");
+                                outErrs.push(message(fnInfo, pos, &txt));
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
     for he in sortedHeldEntries(&acc.st) {
         outErrs.push(message(fnInfo, pos, unusedText(mp, fnInfo, &acc.st, &he.place, &he.pos)));
     };
@@ -3684,10 +3711,28 @@ fn runBlock(
                     errs.push(message(fnInfo, &pos, String::fromStr("self cannot be reassigned inside Drop::drop")));
                 };
                 res = StateErrs { st: st, errs: [] };
-                if i < size(&liveInfo.afters) {
-                    res = assignStmt(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2, &deferredLiveRefs);
+                if res.st.mayLiveDrop.size() = 0 {
+                    if i < size(&liveInfo.afters) {
+                        res = assignStmt(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2, &deferredLiveRefs);
+                    } else {
+                        res = assignStmt(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2, &deferredLiveRefs);
+                    };
                 } else {
-                    res = assignStmt(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2, &deferredLiveRefs);
+                    effLiveA = if i < size(&liveInfo.afters) { clone(get(&liveInfo.afters, i)) } else { clone(liveInfo.liveOut) };
+                    for mli in 0..res.st.mayLiveDrop.size() {
+                        if mli < res.st.mayLiveDrop.size() {
+                            mlv = *res.st.mayLiveDrop.elementRef(mli);
+                            if mlv != d { effLiveA.insert(mlv); };
+                        };
+                    };
+                    res = assignStmt(mp, cache, fnInfo, cx0, &effLiveA, &callArgs, &pos, collectErrs, res.st, block.id, i, d, row, 2, &deferredLiveRefs);
+                };
+                if HashSet::contains(&cx0.dropRefLocals, &d) {
+                    if !res.st.views.contains(&d) {
+                        res.st.mayLiveDrop.insert(d);
+                    } else {
+                        res.st.mayLiveDrop.remove(&d);
+                    };
                 };
                 st = res.st;
                 errs = appendErrs(errs, &res.errs);
@@ -3707,13 +3752,63 @@ fn runBlock(
                 root = integerAt(row, 1).unwrapOr(0);
                 pr = parseRefSteps(row, 2);
                 res = StateErrs { st: st, errs: [] };
-                if i < size(&liveInfo.afters) {
-                    res = updatePlace(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &pos, collectErrs, res.st, root, &pr.steps, row, pr.next);
+                if res.st.mayLiveDrop.size() = 0 {
+                    if i < size(&liveInfo.afters) {
+                        res = updatePlace(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &pos, collectErrs, res.st, root, &pr.steps, row, pr.next);
+                    } else {
+                        res = updatePlace(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, res.st, root, &pr.steps, row, pr.next);
+                    };
                 } else {
-                    res = updatePlace(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, res.st, root, &pr.steps, row, pr.next);
+                    effLiveU = if i < size(&liveInfo.afters) { clone(get(&liveInfo.afters, i)) } else { clone(liveInfo.liveOut) };
+                    for mli in 0..res.st.mayLiveDrop.size() {
+                        if mli < res.st.mayLiveDrop.size() { effLiveU.insert(*res.st.mayLiveDrop.elementRef(mli)); };
+                    };
+                    res = updatePlace(mp, cache, fnInfo, cx0, &effLiveU, &pos, collectErrs, res.st, root, &pr.steps, row, pr.next);
                 };
                 st = res.st;
                 errs = appendErrs(errs, &res.errs);
+            } else if wordIs(row, 0, "scopeend") {
+                seN = integerAt(row, 2).unwrapOr(0);
+                let seLocs: List<Int> = [];
+                if seN > 0 {
+                    for sei in 0..seN {
+                        if 3 + sei < size(row) {
+                            seLocs.push(integerAt(row, 3 + sei).unwrapOr(0 - 1));
+                        };
+                    };
+                };
+                if collectErrs && st.mayLiveDrop.size() > 0 && size(&seLocs) > 0 {
+                    // Check LIFO drop order within this scope exit: locals leaving scope are dropped
+                    // in descending local-id order (drops.tersus), so a live Drop local `w` staying alive
+                    // or dropping after `h` must not borrow `h` if `h` is dropped here before `w`.
+                    for seH in &seLocs {
+                        if seH >= 0 && seH != 0 && !HashSet::contains(&cx0.lent, &seH) && !intListContains(&fnInfo.params, seH) {
+                            hTySe = localTypeOf(fnInfo, seH);
+                            if ownsHeap(mp, &hTySe) || cachedHoldsDrop(mp, cache, &cx0.drops, &hTySe) {
+                                for wi in 0..st.mayLiveDrop.size() {
+                                    if wi < st.mayLiveDrop.size() {
+                                        wSe = *st.mayLiveDrop.elementRef(wi);
+                                        wLeaves = intListContains(&seLocs, wSe);
+                                        if wSe != seH && (!wLeaves || seH > wSe) {
+                                            for pSe in loansOfState(&st, wSe) {
+                                                if pSe.root = seH {
+                                                    txtSe = describeLocal(fnInfo, seH).concatStr(" is declared after ").concat(describeLocal(fnInfo, wSe))
+                                                        .concatStr(", so it would be dropped before ").concat(describeLocal(fnInfo, wSe))
+                                                        .concatStr("'s destructor runs while borrowed: declare it earlier or dispose of ")
+                                                        .concat(describeLocal(fnInfo, wSe)).concatStr(" first");
+                                                    errs.push(message(fnInfo, &pos, &txtSe));
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+                for seL in &seLocs {
+                    st.mayLiveDrop.remove(&seL);
+                };
             } else if wordIs(row, 0, "peek") {
                 pendingRebindDest = 0 - 1;
                 deferredLiveRefs = HashSet::new();
@@ -3730,7 +3825,26 @@ fn runBlock(
         };
     };
 
-    termRes = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, st, block.id, term, &deferredLiveRefs);
+    termRes = StateErrs { st: st, errs: [] };
+    if termRes.st.mayLiveDrop.size() = 0 {
+        termRes = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, termRes.st, block.id, term, &deferredLiveRefs);
+    } else {
+        effLiveT = clone(liveInfo.liveOut);
+        for mli in 0..termRes.st.mayLiveDrop.size() {
+            if mli < termRes.st.mayLiveDrop.size() { effLiveT.insert(*termRes.st.mayLiveDrop.elementRef(mli)); };
+        };
+        termRes = checkTerminator(mp, cache, fnInfo, cx0, &effLiveT, &pos, collectErrs, termRes.st, block.id, term, &deferredLiveRefs);
+    };
+    if wordIs(term, 0, "call") {
+        ct0 = parseCallTerm(term);
+        if ct0.isCall && HashSet::contains(&cx0.dropRefLocals, &ct0.dest) {
+            if !termRes.st.views.contains(&ct0.dest) {
+                termRes.st.mayLiveDrop.insert(ct0.dest);
+            } else {
+                termRes.st.mayLiveDrop.remove(&ct0.dest);
+            };
+        };
+    };
     return StateErrs { st: termRes.st, errs: appendErrs(errs, &termRes.errs) };
 };
 fn bumpIntCount(counts: &mut HashMap<Int, Int>, k: Int) -> Int ~ {
@@ -3820,10 +3934,17 @@ fn buildEntryState(
             incomingExtras.insert(p, clone(incRoot));
         };
     };
+    let entryMayLiveDrop: HashSet<Int> = HashSet::new();
+    for p in &fnInfo.params {
+        if !HashSet::contains(&cx.lent, &p) && HashSet::contains(&cx.dropRefLocals, &p) {
+            entryMayLiveDrop.insert(p);
+        };
+    };
     return MoveState {
         held: entryHeld,
         fieldLoans: incomingFields,
         extraLoans: incomingExtras,
+        mayLiveDrop: entryMayLiveDrop,
         ..emptyMoveState()
     };
 };
@@ -3892,6 +4013,9 @@ fn pruneDeadMoveState(stIn: MoveState, liveOut: &HashSet<Int>, params: &List<Int
     for pi in 0..size(params) { if pi < size(params) { d1 = addKeepWork(&mut keep, &mut work, get(params, pi)); }; };
     loItems = liveOut.keyList();
     for li in 0..size(loItems) { if li < size(loItems) { d2 = addKeepWork(&mut keep, &mut work, get(loItems, li)); }; };
+    for mldI in 0..st.mayLiveDrop.size() {
+        if mldI < st.mayLiveDrop.size() { dMld = addKeepWork(&mut keep, &mut work, *st.mayLiveDrop.elementRef(mldI)); };
+    };
     heldKs = st.held.keys();
     for hi in 0..size(&heldKs) {
         if hi < size(&heldKs) {
@@ -4083,6 +4207,19 @@ fn checkFunction(
             };
         };
     };
+    let dropRefLocals: HashSet<Int> = HashSet::new();
+    for li in 0..size(&fnInfo.localIds) {
+        lid = get(&fnInfo.localIds, li);
+        if lid != 0 && !HashSet::contains(&lent, &lid) && !isReferenceLocal(fnInfo, lid) && HashSet::contains(&mayHoldRefLocals, &lid) {
+            lIdx2 = fnInfo.locals.lookupIndex(&lid);
+            if lIdx2 >= 0 {
+                lTy2 = &(*fnInfo.locals.valueRefAt(lIdx2)).ty;
+                if cachedHoldsDrop(mp, cache, drops, lTy2) {
+                    dropRefLocals.insert(lid);
+                };
+            };
+        };
+    };
     cx = FnCx {
         copies: clone(copies),
         baseCopies: baseCopies,
@@ -4093,6 +4230,7 @@ fn checkFunction(
         mayHoldRefLocals: mayHoldRefLocals,
         linearTypes: clone(linearTypes),
         drops: clone(drops),
+        dropRefLocals: dropRefLocals,
         lent: lent,
         hasDropSelf: hasDropSelf,
         dropSelf: dropSelf,

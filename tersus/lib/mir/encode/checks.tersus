@@ -7,8 +7,8 @@ import mir::full::full { FullProgram, FullBlock };
 import mir::full::tokens { isClosureTypeTag, isSharedRefAt, refInnerAt, textAt, textStrAt, quotedAt, wordIs, numberAt, integerAt, sliceTokens, typeEnd, argEnd, operandEnd, fnReturnEnd };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::instances::names { instanceNameAt };
-import mir::encode::wire { StorageInfo, FnInfo, FnTable, LocalInfo, constItemEnd, emptyFnInfo, fnTableIndex, protocolStorageOf };
-import mir::encode::types { BoxedLoanInfo, FieldSpec, TypeTable, baseNameOf, boxedLoan, isFnValueType, listElement, unref, holdsRefStored, variantFamily };
+import mir::encode::wire { StorageInfo, FnInfo, FnTable, LocalInfo, constItemEnd, emptyFnInfo, fnTableIndex, noStorage, protocolStorageOf };
+import mir::encode::types { BoxedLoanInfo, FieldSpec, TypeTable, baseNameOf, boxedLoan, emptyTypeTable, isFnValueType, listElement, unref, holdsRefStored, variantFamily };
 import mir::encode::analysis {
     ParsedCall, blockTermLine, parseCallTerm, operandLocalAt, operandLocalTok,
     rvalueOperands, parseRefSteps, RefStepVal, intListHas, pushUniqueInt, swapRefRootTok
@@ -424,6 +424,13 @@ fn findUniqueStaticRefLine(fnInfo: &FnInfo, tblLoc: Int, mutExposed: &HashSet<In
     return [];
 };
 
+fn isEmptyStructDecl(table: &TypeTable, sname: &String) -> Bool ~ {
+    di = table.decls.lookupIndex(sname);
+    if di < 0 { return false; };
+    decl = table.decls.valueRefAt(di);
+    return (*decl).isStruct && size(&(*decl).structFields) = 0;
+};
+
 // Matches SelfHostedMir.fnConversions
 fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable, fnInfo: &FnInfo) -> ConversionsResult ~ {
     out = [];
@@ -520,7 +527,7 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                             srLine = findUniqueStaticRefLine(fnInfo, tblLoc, &mutExposed, &defIdx);
                         };
                         if size(&srLine) = 0 {
-                            return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynSharedErase requires a direct intrinsic::staticRef vtable with matching receiver type in ").concat(&fnInfo.name), conversions: [] };
+                            return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynSharedErase requires a direct intrinsic::staticRef vtable in ").concat(&fnInfo.name), conversions: [] };
                         };
                         let scratchOut: List<FnConversion> = [];
                         srScan0 = StaticRefScan { ok: true, error: String::new(), hasDynRecv: false, dynRecvTy: [] };
@@ -528,17 +535,26 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                         if !srScan.ok {
                             return ConversionsResult { ok: false, error: srScan.error.concatStr(" in ").concat(&fnInfo.name), conversions: [] };
                         };
-                        if !srScan.hasDynRecv || size(&srScan.dynRecvTy) = 0 {
-                            return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynSharedErase requires a direct intrinsic::staticRef vtable with matching receiver type in ").concat(&fnInfo.name), conversions: [] };
-                        };
-                        rTyO = localTypeOf(fnInfo, refLoc);
-                        if rTyO is Option::None {
-                            return ConversionsResult { ok: false, error: String::fromStr("dynSharedErase reference local has unknown type in ").concat(&fnInfo.name), conversions: [] };
-                        };
-                        rTyVal = (rTyO as Option::Some).value;
-                        gotRecv = unref(&rTyVal);
-                        if !sameTokens(&srScan.dynRecvTy, &gotRecv) {
-                            return ConversionsResult { ok: false, error: String::fromStr("dynSharedErase receiver type does not match staticRef vtable slots in ").concat(&fnInfo.name), conversions: [] };
+                        if srScan.hasDynRecv {
+                            rTyO = localTypeOf(fnInfo, refLoc);
+                            if rTyO is Option::None {
+                                return ConversionsResult { ok: false, error: String::fromStr("dynSharedErase reference local has unknown type in ").concat(&fnInfo.name), conversions: [] };
+                            };
+                            rTyVal = (rTyO as Option::Some).value;
+                            gotRecv = unref(&rTyVal);
+                            if !sameTokens(&srScan.dynRecvTy, &gotRecv) {
+                                return ConversionsResult { ok: false, error: String::fromStr("dynSharedErase receiver type does not match staticRef vtable slots in ").concat(&fnInfo.name), conversions: [] };
+                            };
+                        } else {
+                            // Allow 0-slot marker vtables ONLY when the target type itself is a 0-field struct (never an enum variant).
+                            emptyOk = false;
+                            if wordIs(&srLine, 6, "data") && numberAt(&srLine, 8) = 0 {
+                                snameEmpty = textAt(&srLine, 7);
+                                emptyOk = isEmptyStructDecl(table, &snameEmpty);
+                            };
+                            if !emptyOk {
+                                return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynSharedErase requires a direct intrinsic::staticRef vtable with matching receiver type in ").concat(&fnInfo.name), conversions: [] };
+                            };
                         };
                     } else if rvalueContainsFn(line, 2) {
                         return ConversionsResult { ok: false, error: String::fromStr("a function pointer not materialized with its declared type in ").concat(&fnInfo.name), conversions: [] };
@@ -601,13 +617,119 @@ fn buildCloneByOwner(prog: &FullProgram) -> HashMap<String, String> ~ {
     };
     return out;
 };
-fn callNamesWithClones(storage: &StorageInfo, fns: &FnTable, cloneByOwner: &HashMap<String, String>, fnInfo: &FnInfo) -> List<String> ~ {
+fn buildDropByOwner(prog: &FullProgram) -> HashMap<String, String> ~ {
+    let out: HashMap<String, String> = HashMap::new();
+    for rec in &prog.ownership {
+        if size(&rec.tokens) >= 5 {
+            df = textAt(&rec.tokens, 4);
+            if size(&df.bytes) > 0 { out.insert(clone(rec.name), df); };
+        };
+    };
+    return out;
+};
+fn collectDeclOwnershipFns(table: &TypeTable, byOwner: &HashMap<String, String>, ownerKey: &String, seenTys: &mut HashSet<String>, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Int ~ {
+    di = table.decls.lookupIndex(ownerKey);
+    if di < 0 || di >= table.decls.size() { return 0; };
+    decl = table.decls.valueRefAt(di);
+    if (*decl).isStruct {
+        for fi in 0..size(&(*decl).structFields) {
+            if fi < size(&(*decl).structFields) {
+                sf = &get((*decl).structFields, fi);
+                d2 = collectOwnershipFnsInType(table, byOwner, &(*sf).ty, seenTys, seenFns, out);
+            };
+        };
+    } else {
+        for vi in 0..size(&(*decl).enumVariants) {
+            if vi < size(&(*decl).enumVariants) {
+                ev = &get((*decl).enumVariants, vi);
+                for fi in 0..size(&(*ev).fields) {
+                    if fi < size(&(*ev).fields) {
+                        sf = &get((*ev).fields, fi);
+                        d3 = collectOwnershipFnsInType(table, byOwner, &(*sf).ty, seenTys, seenFns, out);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String>, ty: &List<Token>, seenTys: &mut HashSet<String>, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Int ~ {
+    if size(ty) = 0 { return 0; };
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") || wordIs(ty, 0, "sref") || wordIs(ty, 0, "lref") || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") {
+        return 0;
+    };
+    if wordIs(ty, 0, "tuple") {
+        n = numberAt(ty, 1);
+        at = 2;
+        if n > 0 {
+            for i in 0..n {
+                end = typeEnd(ty, at);
+                if end > at {
+                    et = sliceTokens(ty, at, end);
+                    d0 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+                    at = end;
+                };
+            };
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "array") || wordIs(ty, 0, "uninit") {
+        end = typeEnd(ty, 1);
+        if end > 1 {
+            et = sliceTokens(ty, 1, end);
+            d0 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "named") {
+        ownerKey = instanceNameAt(ty, 0);
+        if !seenTys.insert(clone(ownerKey)) { return 0; };
+        cfIdx = byOwner.lookupIndex(&ownerKey);
+        if cfIdx >= 0 {
+            cfRef = byOwner.valueRefAt(cfIdx);
+            if size(&(*cfRef).bytes) > 0 && seenFns.insert(clone(*cfRef)) {
+                out.push(clone(*cfRef));
+            };
+        };
+        n = numberAt(ty, 2);
+        at = 3;
+        if n > 0 {
+            for i in 0..n {
+                if wordIs(ty, at, "type") {
+                    end = typeEnd(ty, at + 1);
+                    if end > at + 1 {
+                        et = sliceTokens(ty, at + 1, end);
+                        d1 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+                    };
+                };
+                at = argEnd(ty, at);
+            };
+        };
+        return collectDeclOwnershipFns(table, byOwner, &ownerKey, seenTys, seenFns, out);
+    };
+    return 0;
+};
+fn callNamesWithClonesAndDrops(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, fnInfo: &FnInfo) -> List<String> ~ {
     out = callNamesOf(fnInfo);
     let seen: HashSet<String> = HashSet::new();
     for nm in &out { seen.insert(clone(nm)); };
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
         if n > 0 {
+            if n > 1 && cloneByOwner.size() > 0 {
+                for si in 0..n - 1 {
+                    sline = get(&blk.lines, si);
+                    if wordIs(sline, 0, "assign") && wordIs(sline, 2, "deref") {
+                        dLoc = integerAt(sline, 1).unwrapOr(0 - 1);
+                        dtyD = localTypeOf(fnInfo, dLoc);
+                        if dtyD is Option::Some {
+                            dtyDv = (dtyD as Option::Some).value;
+                            let seenDc: HashSet<String> = HashSet::new();
+                            dDc = collectOwnershipFnsInType(table, cloneByOwner, &dtyDv, &mut seenDc, &mut seen, &mut out);
+                        };
+                    };
+                };
+            };
             call = parseCallTerm(get(&blk.lines, n - 1));
             if call.isCall && call.isDirectFn {
                 fi = fnTableIndex(fns, &call.calleeName);
@@ -621,22 +743,39 @@ fn callNamesWithClones(storage: &StorageInfo, fns: &FnTable, cloneByOwner: &Hash
                             elemOpt = listElement(storage, &dty);
                             if elemOpt is Option::Some {
                                 elem = (elemOpt as Option::Some).value;
-                                if wordIs(&elem, 0, "named") {
-                                    ownerKey = instanceNameAt(&elem, 0);
-                                    cf = HashMap::lookup(cloneByOwner, &ownerKey, String::new());
-                                    if size(&cf.bytes) > 0 && !HashSet::contains(&seen, &cf) {
-                                        seen.insert(clone(cf));
-                                        out.push(cf);
-                                    };
-                                };
+                                let seenC: HashSet<String> = HashSet::new();
+                                d0 = collectOwnershipFnsInType(table, cloneByOwner, &elem, &mut seenC, &mut seen, &mut out);
                             };
+                        };
+                    } else if mtag.eqStr("seqGet") || mtag.eqStr("seqFirst") || mtag.eqStr("seqLast") || mtag.eqStr("sliceGet") {
+                        dtyOpt = localTypeOf(fnInfo, call.dest);
+                        if dtyOpt is Option::Some {
+                            dty = (dtyOpt as Option::Some).value;
+                            let seenC2: HashSet<String> = HashSet::new();
+                            d1 = collectOwnershipFnsInType(table, cloneByOwner, &dty, &mut seenC2, &mut seen, &mut out);
                         };
                     };
                 };
             };
         };
     };
+    if dropByOwner.size() > 0 {
+        let seenD: HashSet<String> = HashSet::new();
+        for li in 0..size(&fnInfo.locals) {
+            if li < size(&fnInfo.locals) {
+                locOpt = &get(fnInfo.locals, li);
+                if locOpt is Option::Some {
+                    d2 = collectOwnershipFnsInType(table, dropByOwner, &(locOpt as Option::Some).value.ty, &mut seenD, &mut seen, &mut out);
+                };
+            };
+        };
+    };
     return out;
+};
+fn callNamesWithClones(storage: &StorageInfo, fns: &FnTable, cloneByOwner: &HashMap<String, String>, fnInfo: &FnInfo) -> List<String> ~ {
+    emptyTbl = emptyTypeTable();
+    let emptyDrops: HashMap<String, String> = HashMap::new();
+    return callNamesWithClonesAndDrops(storage, &emptyTbl, fns, cloneByOwner, &emptyDrops, fnInfo);
 };
 fn buildCallGraph(prog: &FullProgram, fns: &FnTable, fnNames: &List<String>) -> HashMap<String, List<String>> ~ {
     storage = protocolStorageOf(prog);
@@ -1427,7 +1566,10 @@ fn checkProgramDynSlotCalls(allFns: &FnTable, mainInfo: &FnInfo, fnNames: &List<
 };
 
 // Returns the name of a function in an indirect cycle, or "" if none.
-fn indirectCycleWithMain(allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
+fn indirectCycleWithMainClones(storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
+    return indirectCycleWithMainCore(true, storage, table, cloneByOwner, dropByOwner, allFns, hasMain, mainInfo, fnNames, conversions);
+};
+fn indirectCycleWithMainCore(withClones: Bool, storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
     let addrTaken: HashMap<String, List<String>> = HashMap::new();
     let boxedTaken: HashMap<String, List<String>> = HashMap::new();
     for conv in conversions {
@@ -1455,17 +1597,18 @@ fn indirectCycleWithMain(allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnN
         };
     };
 
-    // Build direct + indirect adjacency lists
     let directMap: HashMap<String, List<String>> = HashMap::new();
     let indirectMap: HashMap<String, List<String>> = HashMap::new();
     for name in fnNames {
         if hasMain && name = mainInfo.name {
-            directMap.insert(clone(name), callNamesOf(mainInfo));
+            dEdges = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, mainInfo) } else { callNamesOf(mainInfo) };
+            directMap.insert(clone(name), dEdges);
             indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, mainInfo));
         } else {
             fi = fnTableIndex(allFns, name);
             if fi >= 0 && fi < size(&allFns.items) {
-                directMap.insert(clone(name), callNamesOf(&get(allFns.items, fi)));
+                dEdges = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, &get(allFns.items, fi)) } else { callNamesOf(&get(allFns.items, fi)) };
+                directMap.insert(clone(name), dEdges);
                 indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &get(allFns.items, fi)));
             } else {
                 directMap.insert(clone(name), emptyStringList());
@@ -1474,8 +1617,6 @@ fn indirectCycleWithMain(allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnN
         };
     };
 
-    // A node `u` is in an indirect cycle iff there exists an indirect edge `u -> v` such that `v` can reach `u`
-    // in the combined (direct U indirect) call graph! (Mathematically identical to CyclicSCC containing an indirect edge from u.)
     for name in fnNames {
         p5i60 = indirectMap.lookupIndex(name);
         if p5i60 >= 0 {
@@ -1485,6 +1626,13 @@ fn indirectCycleWithMain(allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnN
         };
     };
     return String::new();
+};
+fn indirectCycleWithMain(allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
+    emptySt = noStorage();
+    emptyTbl = emptyTypeTable();
+    let emptyCl: HashMap<String, String> = HashMap::new();
+    let emptyDr: HashMap<String, String> = HashMap::new();
+    return indirectCycleWithMainCore(false, &emptySt, &emptyTbl, &emptyCl, &emptyDr, allFns, hasMain, mainInfo, fnNames, conversions);
 };
 fn anyTargetReaches(directMap: &HashMap<String, List<String>>, indirectMap: &HashMap<String, List<String>>, inds: &List<String>, name: &String) -> Bool ~ {
     for target in inds {

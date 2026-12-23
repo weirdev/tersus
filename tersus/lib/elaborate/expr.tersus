@@ -8,6 +8,7 @@ import elaborate::builtins { builtinIndexStr, builtinKey, builtinOfValue, isList
 import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes, namedCovariantInLifetimeIdx, scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headKey, headPrim, inScope, inScopeStr, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typedChild, valueType, withResultType };
 import elaborate::check { checkStatements, emitProofAssertPair, expandPhysicalRefSlots, expandPhysicalRefSlotsTopMut, fnSigOf, mentionsParameter, FlatSubjectResult, flatCoverage, flatExpressionArm, flatExpressionChain, flatMatchDemand, flatPatternExpr, FlatArmCtor, flatVariant, prepareFlatSubject, stabilizeFlatSubject };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkNoInteriorMutability, checkType, ctorInfo, ctorInfoRef, ensureInstance, ensureInstanceAt, fieldOf, hasFunction, holdsGhost, holdsRef, literalOk, ownsHeap, readField, readTupleIndex, splitVariantName, tupleType, typeCtors, typeCtorsRef, typeHasDeclAttr, unrefOf };
+import elaborate::dyn { dynIsScopedSharedRef, isDynRefBorrowExpr, isDynRefTy, tryDynRefBorrow };
 import elaborate::exprmethods { autoBorrowMethodReceiver, inferDotArgs, inferMethodCall };
 import elaborate::exprnumeric { inferCheckedArith, inferIntOp, inferNotOp, inferOrdering };
 import elaborate::out { emitIn, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar, emitLifetime, emitStatements };
@@ -278,7 +279,8 @@ fn isExpectedTraitMethod(st: &St, e: Int) -> Bool ~ {
     return false;
 };
 fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
-    f = tyAt(st, ft);
+    f = tyAt(st, resolve(&st, ft));
+    if f.kind = TyKind::Forall && size(&f.args) > 0 { f = tyAt(st, resolve(&st, nth(&f.args, 0))); };
     params = [];
     if f.kind = TyKind::Fn { params = argsOfFn(&f); };
     if size(params) != size(args) { return inferAll(st, args); };
@@ -288,7 +290,19 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
         a = get(args, i);
         rawP = get(params, i);
         p = unrefOf(st, rawP);
-        if kindOf(&st, resolve(&st, rawP)) != TyKind::Var && isExpectedTraitMethod(&st, a) {
+        if isDynRefBorrowExpr(&st, a) && isDynRefTy(&st, rawP) {
+            drxA = tyAt(&st, resolve(&st, rawP));
+            if size(&drxA.args) = 2 && kindOf(&st, resolve(&st, get(&drxA.args, 1))) = TyKind::IfaceTrait {
+                st = lScoped(st);
+                seedLtA = st.ty;
+                st = namedTy(st, clone(drxA.name), [seedLtA, get(&drxA.args, 1)]);
+                st = inferExpected(st, String::fromStr("expression result"), st.ty, a, false);
+            } else {
+                st = inferExpected(st, String::fromStr("expression result"), rawP, a, false);
+            };
+        } else if isDynRefBorrowExpr(&st, a) {
+            st = inferExpected(st, String::fromStr("expression result"), rawP, a, false);
+        } else if kindOf(&st, resolve(&st, rawP)) != TyKind::Var && isExpectedTraitMethod(&st, a) {
             CallView { ok: cOkT, head: cHeadT, args: cArgsT, key: cKeyT, callee: cCalleeT, field: cFieldT } = callViewOf(&st, a);
             st = tryExpectedTraitMethod(st, a, cOkT, cHeadT, &cArgsT, rawP);
             if st.status != 0 { st.tes = tes; return st; };
@@ -1103,11 +1117,49 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
             return typed(st, st.nid, wanted, &noTes);
         };
     };
+    if !isPackTupleTy(&st, wanted) && ex is AstExpression::TupleLit {
+        wz = resolve(&st, wanted);
+        wxKind = kindOf(&st, wz);
+        wxArgs = clone(tyAt(&st, wz).args);
+        tparts2 = listItems(&st.nodes, (ex as AstExpression::TupleLit).xs);
+        if wxKind = TyKind::Tuple && size(&wxArgs) = size(&tparts2) && size(&tparts2) > 0 {
+            hasDynElem = false;
+            for tpNode in &tparts2 { if isDynRefBorrowExpr(&st, tpNode) { hasDynElem = true; }; };
+            if hasDynElem {
+                let tElems: List<TE> = [];
+                let tElemTys: List<Int> = [];
+                for ti in 0..size(&tparts2) {
+                    if ti < size(&wxArgs) {
+                        st = inferExpected(st, String::fromStr("tuple element"), get(&wxArgs, ti), get(&tparts2, ti), false);
+                        if st.status != 0 { return st; };
+                        tElems.push(clone(st.te));
+                        tElemTys.push(teHead(&st.te));
+                    };
+                };
+                elemNodes = nodesOf(&tElems);
+                dEmE = emitExpressions(&mut st, &elemNodes);
+                xsTNode = st.nid;
+                dEmT = emitIn(&mut st, AstNode::Expression { value: AstExpression::TupleLit { xs: xsTNode } });
+                tLitNode = st.nid;
+                st = tupleType(st, &tElemTys);
+                return typed(st, tLitNode, st.ty, &tElems);
+            };
+        };
+    };
     if isListTy(st, wanted) && cOk && headKey(st, cHead).same("ListPush") && size(&cArgs) = 2 && listBuilt(&st, get(&cArgs, 0)) {
         st = inferExpected(st, String::fromStr("argument 1 of push"), wanted, get(&cArgs, 0), false);
         if st.status != 0 { return st; };
         teP = takeTE(&mut st);
         return pushOnto(st, cHead, wanted, teP, get(&cArgs, 1));
+    };
+    st = tryDynRefBorrow(st, e, cOk, cHead, &cArgs, wanted);
+    if st.status != 0 { return st; };
+    if st.ok {
+        arg = takeTE(&mut st);
+        st = expect(st, context, wanted, teHead(&arg));
+        if st.status != 0 { return st; };
+        resTe = withResultType(&st, &arg, wanted);
+        st.te = resTe; return st;
     };
     st = tryExpectedTraitMethod(st, e, cOk, cHead, &cArgs, wanted);
     if st.status != 0 { return st; };
@@ -2375,6 +2427,34 @@ fn inferPlaceCall<'a>(st: St, e: Int, cHead: Int, cArgs: &List<Int>, namedKind: 
         if size(cArgs) != 1 { return typeError(st, String::fromStr("async block takes one block body")); };
         return synthesizeAsyncBlock(st, nth(cArgs, 0));
     };
+    if cKey.same("DynSharedSlot") || (isVar(&st, cHead) && varName(&st, cHead).eqStr("intrinsic::dynSharedSlot")) {
+        if size(cArgs) != 1 { return typeError(st, String::fromStr("intrinsic::dynSharedSlot takes one function value")); };
+        st = inferExpr(st, nth(cArgs, 0));
+        if st.status != 0 { return st; };
+        argTe = takeTE(&mut st);
+        fnT = resolve(&st, teHead(&argTe));
+        fx = tyAt(&st, fnT);
+        if fx.kind != TyKind::Fn || size(&fx.args) < 2 {
+            return typeError(st, String::fromStr("intrinsic::dynSharedSlot expects a function taking (&T, ...)"));
+        };
+        p0 = resolve(&st, get(&fx.args, 0));
+        if !dynIsScopedSharedRef(&st, p0) {
+            return typeError(st, String::fromStr("intrinsic::dynSharedSlot expects first parameter &T (scoped shared reference)"));
+        };
+        st = simpleTy(st, TyKind::Byte);
+        st = wrapTy(st, TyKind::Addr, st.ty);
+        let slotPs: List<Int> = [st.ty];
+        for ai in 1..(size(&fx.args) - 1) { slotPs.push(get(&fx.args, ai)); };
+        retT = get(&fx.args, size(&fx.args) - 1);
+        st = fnTy(st, slotPs, retT);
+        resTy = st.ty;
+        argNodesD = [argTe.node];
+        parts = [argTe];
+        dEmD = emitBuiltinCall(&mut st, "DynSharedSlot", &argNodesD);
+        return typed(st, st.nid, resTy, &parts);
+    };
+    st = tryDynRefBorrow(st, e, true, cHead, cArgs, 0 - 1);
+    if st.status != 0 || st.ok { return st; };
     return inferNamedCall(st, e, cHead, cArgs, namedKind, cKey);
 };
 fn inferTupleCons(st: St, args: &List<Int>) -> St ~ {
@@ -4099,7 +4179,22 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
         while i < size(args) [{ affirm i >= 0; affirm size(declared) = size(args); }] ~ {
             a = get(args, i);
             ty = get(declared, i);
-            if mentionsParameter(st, ty) || mentionsRegionParam(&st, ty) {
+            if isDynRefTy(&st, ty) && (mentionsParameter(st, ty) || mentionsRegionParam(&st, ty)) {
+                drx = tyAt(&st, resolve(&st, ty));
+                if size(&drx.args) = 2 && kindOf(&st, resolve(&st, get(&drx.args, 1))) = TyKind::IfaceTrait {
+                    st = lScoped(st);
+                    seedLt = st.ty;
+                    st = namedTy(st, clone(drx.name), [seedLt, get(&drx.args, 1)]);
+                    seedDrTy = st.ty;
+                    fieldNameD = String::new();
+                    if i < size(declaredFields) { fieldNameD = clone(get(declaredFields, i)); };
+                    st = inferExpected(st, catStrings(catSStr(catStrS("field ", fieldNameD), " of "), clone(name)), seedDrTy, a, false);
+                } else {
+                    st = inferExpr(st, a);
+                    if st.status != 0 { return st; };
+                    st = coerce(st, ty, clone(st.te));
+                };
+            } else if mentionsParameter(st, ty) || mentionsRegionParam(&st, ty) {
                 st = inferExpr(st, a);
                 if st.status != 0 { return st; };
                 teC = takeTE(&mut st);
@@ -5081,6 +5176,8 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
             st = substitute(st, nth(&ftz.args, 0), &ftz.sizes, &sysRegs, &noTyNames13, &noTyIds13);
             if st.status != 0 { return st; };
             st = inferArgs(st, st.ty, args);
+        } else if size(&ftz.types) = 0 {
+            st = inferArgs(st, ft, args);
         } else {
             st = inferAll(st, args);
         };

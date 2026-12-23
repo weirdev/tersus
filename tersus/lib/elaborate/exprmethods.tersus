@@ -1,12 +1,13 @@
 import data::ast::ast { AstExpression, AstNode };
 import data::codec::codec { catSStr, catStrS, catStrings };
-import elaborate::calls { head, scopeLookup, teHead };
+import elaborate::calls { argsOfFn, head, scopeLookup, teHead };
 import elaborate::core { baseNameOf, typeIsLocalCellElab, unrefOf };
-import elaborate::expr { borrowTypedPlace, callLocalAllocatorScoped, cloneCall, cloneTraitInput, constantInt, inferExpr, isLocalAllocatorOp, isPackSlice, isPackVar, ordinaryBuiltin, packIndexFolds, packValueText, regionMethodCall, requireBorrowPlace, typesHeads };
+import elaborate::dyn { inferDynRefMethodCall, isDynRefBorrowExpr, isDynRefTy };
+import elaborate::expr { borrowTypedPlace, callLocalAllocatorScoped, cloneCall, cloneTraitInput, constantInt, inferExpected, inferExpr, isLocalAllocatorOp, isPackSlice, isPackVar, ordinaryBuiltin, packIndexFolds, packValueText, regionMethodCall, requireBorrowPlace, typesHeads };
 import elaborate::out { emitExpressions, emitVal, emitVar };
 import elaborate::records { exprOf, isVar, listItems, nameText, varName };
 import elaborate::refs { captureExpression, checkCallWrites, placeForm };
-import elaborate::state { NodeRewrite, St, TE, TyKind, builtinValueAt, copyState, fail, firstText, forwardInProofText, indexIn, intText, isBoxTy, kindOf, nth, ownedParameter, protocolIs, protocolName, rawInstanceName, resolve, storageShape, tyAt, typeError, zonk, emptyTE, takeTE, takeTes };
+import elaborate::state { NodeRewrite, St, TE, TyKind, builtinValueAt, copyState, fail, firstText, forwardInProofText, indexIn, intText, isBoxTy, isListTy, kindOf, lScoped, namedTy, nth, ownedParameter, protocolIs, protocolName, rawInstanceName, resolve, storageShape, tyAt, typeError, zonk, emptyTE, takeTE, takeTes };
 import elaborate::traits { assocKey, callResolved, implFunctionName, implFunctionNameStr, isClosureExpr, lookupInheritedDefault, ownerOfValue, resolveAssociated, resolveMethodAssociated };
 
 fn inferMethodCall(st: St, callNode: Int, target: Int, methodNode: Int, argsNode: Int) -> St ~ {
@@ -264,7 +265,30 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
             st = checkCallWrites(st, receiver.node);
             if st.status != 0 { return st; };
         };
-        st = inferDotArgs(st, receiver, args, false);
+        seqElemExpected = 0 - 1;
+        if (method.eqStr("push") || method.eqStr("set")) && isListTy(&st, receiverTy) {
+            rxL = tyAt(&st, resolve(&st, receiverTy));
+            if size(&rxL.args) >= 1 { seqElemExpected = get(&rxL.args, 0); };
+        };
+        if seqElemExpected >= 0 {
+            let seqInferred: List<TE> = [receiver];
+            if size(args) > 1 {
+                for si in 1..size(args) {
+                    aiS = get(args, si);
+                    isValArg = (method.eqStr("push") && si = 1) || (method.eqStr("set") && si = 2);
+                    if isValArg && isDynRefBorrowExpr(&st, aiS) {
+                        st = inferExpected(st, String::fromStr("expression result"), seqElemExpected, aiS, false);
+                    } else {
+                        st = inferExpr(st, aiS);
+                    };
+                    if st.status != 0 { return st; };
+                    seqInferred.push(takeTE(&mut st));
+                };
+            };
+            st.tes = seqInferred;
+        } else {
+            st = inferDotArgs(st, receiver, args, false);
+        };
         if st.status != 0 { return st; };
         inferred = takeTes(&mut st);
         index = HashMap::lookup(&st.methods, &method, 0 - 1);
@@ -285,6 +309,29 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
     hasBlanketM = bMethodIdx >= 0;
     hasMultiBlanket = bMethodIdx >= 0 && size(st.assoc.valueRefAt(bMethodIdx)) > 1;
     hasConcreteM = st.assoc.lookupIndex(&cMethodKey) >= 0;
+    if isDynRefTy(&st, receiverTy) && !hasConcreteM {
+        if !hasBlanketM {
+            return inferDynRefMethodCall(st, receiver, receiverKind, receiverTy, &method, args);
+        };
+        specDyn = copyState(&st);
+        let emptyArgTysDyn: List<Int> = [];
+        specDyn = resolveMethodAssociated(specDyn, &owner, receiverTy, &method, false, &emptyArgTysDyn);
+        if specDyn.status = 0 {
+            bName = firstText(&specDyn.names);
+            specDyn = autoBorrowMethodReceiver(specDyn, methodReceiverKind(&specDyn, &bName), receiverKind, receiverTy, clone(receiver));
+            if specDyn.status = 0 {
+                specRecv = takeTE(&mut specDyn);
+                specDyn = inferDotArgs(specDyn, specRecv, args, HashMap::contains(&specDyn.templates, &bName) || size(lookupInheritedDefault(&specDyn, &bName).bytes) > 0);
+                if specDyn.status = 0 {
+                    specInf = takeTes(&mut specDyn);
+                    specDyn = callResolved(specDyn, bName, &specInf);
+                };
+            };
+        };
+        if specDyn.status != 0 {
+            return inferDynRefMethodCall(st, receiver, receiverKind, receiverTy, &method, args);
+        };
+    };
     hasClosureM = false;
     if hasBlanketM && (hasConcreteM || hasMultiBlanket) && size(args) > 1 {
         for ai in 1..size(args) { if isClosureExpr(&st, get(args, ai)) { hasClosureM = true; }; };
@@ -340,7 +387,7 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
         st = autoBorrowMethodReceiver(st, methodReceiverKind(&st, &name), receiverKind, receiverTy, receiver);
         if st.status != 0 { return st; };
         receiver = takeTE(&mut st);
-        st = inferDotArgs(st, receiver, args, HashMap::contains(&st.templates, &name) || size(lookupInheritedDefault(&st, &name).bytes) > 0);
+        st = inferDotArgsForMethod(st, &name, receiver, args, HashMap::contains(&st.templates, &name) || size(lookupInheritedDefault(&st, &name).bytes) > 0);
         if st.status != 0 { return st; };
         inferred = takeTes(&mut st);
     };
@@ -350,6 +397,46 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
         return callLocalAllocatorScoped(st, name, raw0, &inferred);
     };
     return callResolved(st, name, &inferred);
+};
+fn inferDotArgsForMethod(st: St, fnName: &String, receiver: TE, args: &List<Int>, deferClosures: Bool) -> St ~ {
+    let mParams: List<Int> = [];
+    ftIdx = st.fns.lookupIndex(fnName);
+    if ftIdx >= 0 {
+        f0 = tyAt(&st, resolve(&st, *st.fns.valueRefAt(ftIdx)));
+        if f0.kind = TyKind::Forall && size(&f0.args) > 0 { f0 = tyAt(&st, resolve(&st, nth(&f0.args, 0))); };
+        if f0.kind = TyKind::Fn { mParams = argsOfFn(&f0); };
+    };
+    inferred = [receiver];
+    i = 1;
+    while i < size(args) [{ affirm i >= 0; }] ~ {
+        ai = get(args, i);
+        if deferClosures && isClosureExpr(&st, ai) {
+            inferred.push(TE { node: ai, types: [] });
+        } else if isDynRefBorrowExpr(&st, ai) && i < size(&mParams) {
+            rawP = get(&mParams, i);
+            if isDynRefTy(&st, rawP) {
+                drx = tyAt(&st, resolve(&st, rawP));
+                if size(&drx.args) = 2 && kindOf(&st, resolve(&st, get(&drx.args, 1))) = TyKind::IfaceTrait {
+                    st = lScoped(st);
+                    seedLt = st.ty;
+                    st = namedTy(st, clone(drx.name), [seedLt, get(&drx.args, 1)]);
+                    st = inferExpected(st, String::fromStr("expression result"), st.ty, ai, false);
+                } else {
+                    st = inferExpr(st, ai);
+                };
+            } else {
+                st = inferExpr(st, ai);
+            };
+            if st.status != 0 { return st; };
+            inferred.push(takeTE(&mut st));
+        } else {
+            st = inferExpr(st, ai);
+            if st.status != 0 { return st; };
+            inferred.push(takeTE(&mut st));
+        };
+        i = i + 1;
+    };
+    st.tes = inferred; return st;
 };
 fn inferDotArgs(st: St, receiver: TE, args: &List<Int>, deferClosures: Bool) -> St ~ {
     inferred = [receiver];
