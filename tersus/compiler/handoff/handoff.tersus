@@ -462,7 +462,7 @@ fn decodeBatch(text: &String, frames: &List<ReplyFrame>, batchBytes: Int) -> Lis
     // Keep tiny batches serial and cap the wire data behind concurrent token buffers.
     count = size(frames);
     let cells: List<OnceCell<HandoffResult>> = [];
-    if count >= 2 && count <= 4 && batchBytes >= 262144 && batchBytes <= 25165824 {
+    if count >= 2 && count <= 4 && batchBytes >= 262144 && batchBytes <= 4194304 {
         for i in 0..count { cells.push(OnceCell::new()); };
         joined = launchDecodes(text, frames, &cells, 0);
     };
@@ -480,6 +480,63 @@ fn decodeBatch(text: &String, frames: &List<ReplyFrame>, batchBytes: Int) -> Lis
     return out;
 };
 
+struct ReplyBatchOut {
+    pub ok: Bool,
+    pub done: Bool,
+    pub error: String,
+    pub units: List<ElaboratedUnit>,
+    pub nextPos: Int
+};
+fn replyBatchErr(msg: String) -> ReplyBatchOut ~ {
+    return ReplyBatchOut { ok: false, done: true, error: msg, units: [], nextPos: 0 };
+};
+fn parsePackageReplyHeader(text: &String) -> (Bool, Int, String) ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    ls = Lines::new();
+    if ls.pos >= n {
+        return (false, 0, String::fromStr("elaborator returned empty reply"));
+    };
+    firstLine = ls.nextLine(tv);
+    if ls.pos >= n {
+        if !firstLine.same("tersus-elaborated 1") {
+            return (false, 0, "elaborator error: ".concat(firstLine));
+        };
+        return (false, 0, String::fromStr("elaborator returned empty reply"));
+    };
+    if !firstLine.same("tersus-elaborated 1") {
+        return (false, 0, "elaborator error: ".concat(firstLine));
+    };
+    return (true, ls.pos, String::new());
+};
+fn parsePackageReplyNextBatch(text: &String, pos: Int, keepIface: Bool) -> ReplyBatchOut ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    if pos < 0 || pos >= n {
+        return replyBatchErr(String::fromStr("ownership handoff: package reply missing end"));
+    };
+    ls = Lines { pos: pos };
+    let frames: List<ReplyFrame> = [];
+    start = ls.pos;
+    status = frameBatch(tv, &mut ls, keepIface, &mut frames);
+    results = decodeBatch(text, &frames, ls.pos - start);
+    for res in &results { if !res.ok { return replyBatchErr(clone(res.error)); }; };
+    if status is Result::Err { return replyBatchErr((status as Result::Err).error); };
+    if size(&frames) != size(&results) { return replyBatchErr(String::fromStr("ownership handoff: incomplete decode batch")); };
+    let rev: List<ElaboratedUnit> = [];
+    while size(&frames) > 0 && size(&results) > 0 ~ {
+        (results, res) = listPopValue(results);
+        (frames, frame) = listPopValue(frames);
+        rev.push(ElaboratedUnit { pkg: frame.pkg, hasSub: frame.hasSub, sub: frame.sub,
+            program: res.program, loweringStd: frame.loweringStd, ifaceLines: frame.ifaceLines });
+    };
+    let units: List<ElaboratedUnit> = List::withCapacity(size(&rev));
+    while size(&rev) > 0 ~ {
+        (rev, unit) = listPopValue(rev);
+        units.push(unit);
+    };
+    return ReplyBatchOut { ok: true, done: (status as Result::Ok).value, error: String::new(), units: units, nextPos: ls.pos };
+};
 fn parsePackageReplyText(text: &String) -> ReplyParseResult ~ {
     return parsePackageReplyTextWithIface(text, false);
 };

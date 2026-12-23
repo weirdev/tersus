@@ -9,11 +9,11 @@ import data::defs::defs { LangItem, defFnIndexMap, defIsModelStruct, defKindFrom
 import data::reader::reader { nameValue, nodeRefs };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, normalizeFunctionAssocWithSys, normalizeRecordAssocWithSys };
 import mir::full::environments { baseIndex, replaceEnvBase };
-import mir::full::read { fieldsEnd };
-import mir::full::records { EnvEntry, entryAt, envEnd, envEntries, envStart, orderEntries, payloadSlots };
+import mir::full::read { fieldsEnd, noFunction };
+import mir::full::records { EnvEntry, entryAt, envEnd, envEntries, envStart, keyOrder, orderEntries, payloadSlots };
 import mir::full::tokens { appendTokens, argEnd, decimalText, genericParamsEnd, intToken, integerAt, isClosureTypeAt, isRefAt, name, namesEnd, numberAt, operandEnd, regionEnd, sliceTokens, textAt, textStrAt, tokenLine, typeEnd, unwrapRefTokens, word, wordIs };
 import mir::full::write { sortFunctions };
-import mir::instances::complete { completeInstances, namedInLocals };
+import mir::instances::complete { completeInstances, completeInstanceTypesFromSeeds, namedInFieldsSeen, namedInLocals, namedInLocalsSeen, namedInRecordTypeSeen, namesInBody };
 import mir::instances::names { instanceNameAt };
 import mir::mono::functions { MonoKey, MonoCall, MonoRedirect, monoArgumentType, monoFunctionIndex, monoKept, monoLocal, monoRenameLine, monoReturn, monoSection, monoSectionTokens };
 import mir::mono::tokens { MonoBinding, monoBind, monoLookup, monoRenameLookup, monoRenameVariantTokens, monoSubstitute, stripLifetimeFromName };
@@ -890,12 +890,21 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     if !any { for di in 0..size(&p.types) { if tokensHaveRegionOrAllocCall(&allocTrait, &(*(&get(p.types, di))).tokens) { any = true; }; }; };
     if !any { for gi in 0..size(&p.generics) { if tokensHaveRegionOrAllocCall(&allocTrait, &(*(&get(p.generics, gi))).tokens) { any = true; }; }; };
     if !any { return p; };
-    entry = if fnHasRegionOrAllocCall(&allocTrait, &p.entry) { eraseRegionCallsInFn(&allocTrait, clone(p.entry)) } else { clone(p.entry) };
-    fs = [];
+    origEntry = mem::replace(&mut p.entry, noFunction());
+    entry = if fnHasRegionOrAllocCall(&allocTrait, &origEntry) { eraseRegionCallsInFn(&allocTrait, origEntry) } else { origEntry };
+    origFns = mem::replace(&mut p.functions, []);
+    revFns = List::withCapacity(size(&origFns));
+    while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
+        (origFns2, f) = listPopValue(origFns);
+        origFns = origFns2;
+        revFns.push(f);
+    };
+    fs = List::withCapacity(size(&revFns));
     seenFnNames = HashSet::new();
-    for fi in 0..size(&p.functions) {
-        f = &get(p.functions, fi);
-        ef = if fnHasRegionOrAllocCall(&allocTrait, f) { eraseRegionCallsInFn(&allocTrait, clone(*f)) } else { clone(*f) };
+    while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
+        (revFns2, f) = listPopValue(revFns);
+        revFns = revFns2;
+        ef = if fnHasRegionOrAllocCall(&allocTrait, &f) { eraseRegionCallsInFn(&allocTrait, f) } else { f };
         fnm = textAt(&ef.header, 1);
         if !HashSet::contains(&seenFnNames, &fnm) {
             seenFnNames.insert(fnm);
@@ -905,11 +914,12 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     tys = [];
     let seenTyNames: HashSet<String> = HashSet::new();
     for d in &p.types {
-        et = eraseRegionTokens(&d.tokens);
-        en = stripLifetimeFromName(&d.name);
+        en0 = stripLifetimeFromName(&d.name);
+        en = stripImplicitRegionArgs(&en0);
         if !HashSet::contains(&seenTyNames, &en) {
             seenTyNames.insert(clone(en));
-            tys.push(FullRecord { name: en, defId: d.defId, tokens: et });
+            et0 = eraseRegionTokens(&d.tokens);
+            tys.push(FullRecord { name: en, defId: d.defId, tokens: valStripImplicitRegionTokensOwned(et0) });
         };
     };
     gens = [];
@@ -944,6 +954,17 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
     for gf in &p.ghostFns {
         gfs.push(FullRecord { name: stripLifetimeFromName(&gf.name), defId: gf.defId, tokens: eraseRegionTokens(&gf.tokens) });
     };
+    invs = [];
+    let seenInvs: HashSet<String> = HashSet::new();
+    for inv in &p.invariants {
+        invStripped = stripLifetimeFromName(&inv.name);
+        iName = stripImplicitRegionArgs(&invStripped);
+        if !HashSet::contains(&seenInvs, &iName) {
+            seenInvs.insert(clone(iName));
+            invErased = eraseRegionTokens(&inv.tokens);
+            invs.push(FullRecord { name: iName, defId: inv.defId, tokens: valStripImplicitRegionTokensOwned(invErased) });
+        };
+    };
     arenaNeedsRewrite = false;
     for ai in 0..size(&p.arena) {
         nd = &get(p.arena, ai);
@@ -959,7 +980,7 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
         };
     };
     arenaOut = if !arenaNeedsRewrite {
-        p.arena
+        mem::replace(&mut p.arena, [])
     } else {
         let ao: List<AstNode> = [];
         for ai in 0..size(&p.arena) {
@@ -983,7 +1004,14 @@ fn eraseRegionsForValidation(p: FullProgram) -> FullProgram ~ {
         };
         ao
     };
-    return completeInstances(FullProgram { entry: entry, functions: fs, types: tys, generics: gens, ghostFns: gfs, arena: arenaOut, ..p });
+    p.entry = entry;
+    p.functions = fs;
+    p.types = tys;
+    p.generics = gens;
+    p.invariants = invs;
+    p.ghostFns = gfs;
+    p.arena = arenaOut;
+    return completeInstances(p);
 };
 fn normalizeValidationProgramAssoc(p: FullProgram) -> FullProgram ~ {
     if size(&p.assocTypes) = 0 { return p; };
@@ -1030,32 +1058,215 @@ fn monomorphizeForValidation(p: FullProgram) -> FullProgram ~ {
     normed = normalizeValidationProgramAssoc(p);
     return monomorphizeForValidationErased(eraseRegionsForValidation(normed));
 };
+fn winnerCopyIndexMap(done: &List<ValidationInstance>) -> HashMap<String, Int> ~ {
+    indexes = HashMap::new();
+    for i in 0..size(done) {
+        item = &get(*done, i); label = textAt(&(*item).function.header, 1);
+        j = indexes.lookup(&label, 0 - 1);
+        keep = true;
+        if j >= 0 && j < size(done) {
+            prev = &get(*done, j);
+            keep = compareKeys(&(*item).key, &(*prev).key) > 0;
+        };
+        if keep { indexes.insert(label, i); };
+    };
+    return indexes;
+};
+fn completedTypesBorrowed(
+    base: &FullProgram,
+    plain: &List<FullFunction>,
+    done: &List<ValidationInstance>,
+    winMap: &HashMap<String, Int>,
+    named: &HashMap<String, List<Token>>
+) -> List<FullRecord> ~ {
+    let fnNames: List<String> = [];
+    let fnSrcKind: List<Int> = [];
+    let fnSrcIdx: List<Int> = [];
+    for pi in 0..size(plain) {
+        f = &get(*plain, pi);
+        keep = size(&(*f).header) <= 1;
+        if !keep {
+            tok1 = &get((*f).header, 1);
+            keep = !winMap.contains(&(*tok1).text);
+        };
+        if keep {
+            fnNames.push(textAt(&(*f).header, 1));
+            fnSrcKind.push(0);
+            fnSrcIdx.push(pi);
+        };
+    };
+    for ei in 0..winMap.size() {
+        if ei < winMap.size() {
+            ci = *winMap.valueRefAt(ei);
+            if ci >= 0 && ci < size(done) {
+                cf = &get(*done, ci).function;
+                fnNames.push(textAt(&(*cf).header, 1));
+                fnSrcKind.push(1);
+                fnSrcIdx.push(ci);
+            };
+        };
+    };
+    order = keyOrder(&fnNames, false);
+    let seen: HashSet<String> = HashSet::withCapacity(256);
+    out = namedInLocalsSeen(&base.entry, [], &mut seen);
+    for oi in &order {
+        if oi >= 0 && oi < size(&fnSrcKind) && oi < size(&fnSrcIdx) {
+            k = get(&fnSrcKind, oi);
+            idx = get(&fnSrcIdx, oi);
+            if k = 0 && idx >= 0 && idx < size(plain) {
+                out = namedInLocalsSeen(&get(*plain, idx), out, &mut seen);
+            } else if k = 1 && idx >= 0 && idx < size(done) {
+                out = namedInLocalsSeen(&get(*done, idx).function, out, &mut seen);
+            };
+        };
+    };
+    out = namedInRecordTypeSeen(monoReturn(&base.entry), 0, out, &mut seen);
+    for oi in &order {
+        if oi >= 0 && oi < size(&fnSrcKind) && oi < size(&fnSrcIdx) {
+            k = get(&fnSrcKind, oi);
+            idx = get(&fnSrcIdx, oi);
+            if k = 0 && idx >= 0 && idx < size(plain) {
+                out = namedInRecordTypeSeen(monoReturn(&get(*plain, idx)), 0, out, &mut seen);
+            } else if k = 1 && idx >= 0 && idx < size(done) {
+                out = namedInRecordTypeSeen(monoReturn(&get(*done, idx).function), 0, out, &mut seen);
+            };
+        };
+    };
+    tKeys = [];
+    for di in 0..size(&base.types) { tKeys.push(clone((*(&get(base.types, di))).name)); };
+    tOrder = keyOrder(&tKeys, false);
+    for i in &tOrder {
+        if i >= 0 && i < size(&base.types) {
+            ts = &(*(&get(base.types, i))).tokens;
+            if wordIs(ts, 0, "struct") { out = namedInFieldsSeen(ts, 2, out, &mut seen); };
+        };
+    };
+    for i in &tOrder {
+        if i >= 0 && i < size(&base.types) {
+            ts = &(*(&get(base.types, i))).tokens; n = numberAt(ts, 2); p = 3;
+            if wordIs(ts, 0, "enum") && n >= 0 {
+                for j in 0..n {
+                    out = namedInFieldsSeen(ts, p + 1, out, &mut seen); p = fieldsEnd(ts, p + 1);
+                };
+            };
+        };
+    };
+    let bodySeen: HashSet<String> = HashSet::withCapacity(256);
+    bodyNames = namesInBody(&base.entry, [], &mut bodySeen);
+    for oi in &order {
+        if oi >= 0 && oi < size(&fnSrcKind) && oi < size(&fnSrcIdx) {
+            k = get(&fnSrcKind, oi);
+            idx = get(&fnSrcIdx, oi);
+            if k = 0 && idx >= 0 && idx < size(plain) {
+                bodyNames = namesInBody(&get(*plain, idx), bodyNames, &mut bodySeen);
+            } else if k = 1 && idx >= 0 && idx < size(done) {
+                bodyNames = namesInBody(&get(*done, idx).function, bodyNames, &mut bodySeen);
+            };
+        };
+    };
+    allTypes = completeInstanceTypesFromSeeds(base, &out, &bodyNames);
+    kept = List::withCapacity(size(&allTypes));
+    for d in &allTypes {
+        nIdx = named.lookupIndex(&d.name);
+        if nIdx < 0 || !symbolic(named.valueRefAt(nIdx), 0) { kept.push(clone(d)); };
+    };
+    return kept;
+};
+fn originalNamesBorrowed(
+    entry: &FullFunction,
+    plain: &List<FullFunction>,
+    done: &List<ValidationInstance>,
+    winMap: &HashMap<String, Int>,
+    curTypes: &List<FullRecord>
+) -> HashMap<String, List<Token>> ~ {
+    named = collectLocals(entry, []);
+    for pi in 0..size(plain) {
+        f = &get(*plain, pi);
+        keep = size(&(*f).header) <= 1;
+        if !keep {
+            tok1 = &get((*f).header, 1);
+            keep = !winMap.contains(&(*tok1).text);
+        };
+        if keep { named = collectLocals(f, named); };
+    };
+    for ei in 0..winMap.size() {
+        if ei < winMap.size() {
+            ci = *winMap.valueRefAt(ei);
+            if ci >= 0 && ci < size(done) {
+                named = collectLocals(&get(*done, ci).function, named);
+            };
+        };
+    };
+    named = namedTypes(monoReturn(entry), 0, named);
+    for pi in 0..size(plain) {
+        f = &get(*plain, pi);
+        keep = size(&(*f).header) <= 1;
+        if !keep {
+            tok1 = &get((*f).header, 1);
+            keep = !winMap.contains(&(*tok1).text);
+        };
+        if keep { named = namedTypes(monoReturn(f), 0, named); };
+    };
+    for ei in 0..winMap.size() {
+        if ei < winMap.size() {
+            ci = *winMap.valueRefAt(ei);
+            if ci >= 0 && ci < size(done) {
+                named = namedTypes(monoReturn(&get(*done, ci).function), 0, named);
+            };
+        };
+    };
+    for d in curTypes { if wordIs(&d.tokens, 0, "struct") { named = collectFields(&d.tokens, 2, named); }; };
+    for d in curTypes {
+        if wordIs(&d.tokens, 0, "enum") {
+            at = 3; n = numberAt(&d.tokens, 2);
+            if n >= 0 {
+                for i in 0..n { named = collectFields(&d.tokens, at + 1, named); at = fieldsEnd(&d.tokens, at + 1); };
+            };
+        };
+    };
+    let out: HashMap<String, List<Token>> = HashMap::withCapacity(size(&named));
+    for item in &named { out.insertIfAbsentBorrowed(&item.name, clone(item.tokens)); };
+    return out;
+};
 fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
     anyGeneric = false;
     fnIdx = emptyIntMap();
+    let originals: List<FullFunction> = [];
     nOrig = size(&p.functions);
     for i in 0..nOrig {
         f = &get(p.functions, i);
-        if generic(f) { anyGeneric = true; };
-        n = textAt(&(*f).header, 1);
-        fnIdx.insertIfAbsent(n, i);
-    };
-    if !anyGeneric { return p; };
-    named = originalNames(&p);
-    shared = rewritableEnvBases(&p.shared);
-    main = redirect(clone(p.entry), &p.functions, &fnIdx);
-    pending = main.needs; plain = [];
-    for fi in 0..nOrig {
-        f = &get(p.functions, fi);
-        if !generic(f) {
-            redirected = redirect(clone(*f), &p.functions, &fnIdx);
-            for k in &redirected.needs { pending.push(clone(k)); };
-            plain.push(redirected.function);
-        } else if hasMirModelAttr(&(*f).meta.attrs) {
-            plain.push(clone(*f));
+        if generic(f) {
+            anyGeneric = true;
+            n = textAt(&(*f).header, 1);
+            fnIdx.insertIfAbsent(n, size(&originals));
+            originals.push(clone(*f));
         };
     };
-    originals = mem::replace(&mut p.functions, []);
+    if !anyGeneric { return completeInstances(p); };
+    named = originalNames(&p);
+    shared = rewritableEnvBases(&p.shared);
+    origEntry = mem::replace(&mut p.entry, noFunction());
+    main = redirect(origEntry, &originals, &fnIdx);
+    pending = main.needs;
+    origAll = mem::replace(&mut p.functions, []);
+    revAll = List::withCapacity(size(&origAll));
+    while size(&origAll) > 0 [{ affirm size(origAll) >= 0; }] shrinks size(origAll) {
+        (origAll2, f) = listPopValue(origAll);
+        origAll = origAll2;
+        revAll.push(f);
+    };
+    plain = List::withCapacity(size(&revAll));
+    while size(&revAll) > 0 [{ affirm size(revAll) >= 0; }] shrinks size(revAll) {
+        (revAll2, f) = listPopValue(revAll);
+        revAll = revAll2;
+        if !generic(&f) {
+            redirected = redirect(f, &originals, &fnIdx);
+            for k in &redirected.needs { pending.push(clone(k)); };
+            plain.push(redirected.function);
+        } else if hasMirModelAttr(&f.meta.attrs) {
+            plain.push(f);
+        };
+    };
     ownership = mem::replace(&mut p.ownership, []);
     startArena = mem::replace(&mut p.arena, []);
     p.entry = main.function;
@@ -1076,14 +1287,11 @@ fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
     owners = []; let roleDone: HashSet<String> = HashSet::new(); roleTags = ["0", "1", "2"];
     round = 0;
     while round < 5 [{ affirm round >= 0; affirm round <= 5; }] ~ {
-        // `base.arena` and `base.ownership` are empty here, so cloning `base` skips the AST arena.
-        curBase = clone(base);
-        curFns = winners(&plain, &work.copies);
-        curBase.functions = curFns;
-        current = completed(curBase, &named);
-        held = originalNames(&current);
+        winMap = winnerCopyIndexMap(&work.copies);
+        curTypes = completedTypesBorrowed(&base, &plain, &work.copies, &winMap, &named);
+        held = originalNamesBorrowed(&base.entry, &plain, &work.copies, &winMap, &curTypes);
         pending = [];
-        for d in &current.types {
+        for d in &curTypes {
             at = ownershipIdx.lookup(&d.name, 0 - 1);
             if at >= 0 && at < nOwn {
                 row = &get(ownership, at);
@@ -1114,6 +1322,7 @@ fn monomorphizeForValidationErased(p: FullProgram) -> FullProgram ~ {
         if size(pending) = 0 || round = 4 { round = 5; }
         else { work = build(&originals, &fnIdx, pending, work, &shared); round = round + 1; };
     };
+    originals = [];
     defs = mem::replace(&mut base.defs, []);
     fnDefIdx = defFnIndexMap(&defs);
     origCopies = work.copies;

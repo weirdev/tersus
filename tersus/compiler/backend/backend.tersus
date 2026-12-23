@@ -6,6 +6,7 @@ import data::meta::meta { FnKind, MirAttr, defaultFnMeta, fnMetaAt, pushFnMeta }
 import data::defs::defs { DefEntry, DefKind, LangItem, defNameByLangItem, defRecordAt, pushDefs, defTypeIndexMap, defFnIndexMap, defIsTraitStub, defHasAttr };
 import mir::erase::erase { eraseDecls, plainProgram, plainType, typeText };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, extractOwnedElemRecords, fullAt };
+import mir::full::environments { replaceEnvBase };
 import mir::full::read { noFull, noFunction };
 import mir::full::records { EnvEntry, envEnd, envEntries, envStart, envTokens, orderEntries };
 import mir::full::tokens { argEnd, intToken, integerAt, intsEnd, namesEnd, numberAt, pushTokenLine, quotedAt, refPrefixLen, sizeEnd, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
@@ -924,6 +925,14 @@ fn scrubEnvEntries(entries: &List<EnvEntry>, ghostLocals: &HashSet<Int>) -> List
     };
     return out;
 };
+fn envEntriesHaveLocals(entries: &List<EnvEntry>) -> Bool ~ {
+    for e in entries {
+        if size(&e.value) >= 2 && (wordIs(&e.value, 0, "copy") || wordIs(&e.value, 0, "move")) {
+            return true;
+        };
+    };
+    return false;
+};
 fn envEntriesNeedScrub(entries: &List<EnvEntry>, ghostLocals: &HashSet<Int>) -> Bool ~ {
     for e in entries {
         if ghostLocals.size() > 0 && size(&e.value) >= 2 && (wordIs(&e.value, 0, "copy") || wordIs(&e.value, 0, "move")) {
@@ -936,33 +945,37 @@ fn envEntriesNeedScrub(entries: &List<EnvEntry>, ghostLocals: &HashSet<Int>) -> 
     };
     return false;
 };
-fn scrubEnvInRow(row: &List<Token>, shared: &List<List<Token>>, sharedOpaque: &List<Bool>, ghostLocals: &HashSet<Int>) -> List<Token> ~ {
+fn scrubEnvInRow(row: &List<Token>, shared: &List<List<Token>>, sharedHasLocals: &List<Bool>, ghostLocals: &HashSet<Int>) -> List<Token> ~ {
     es = envStart(row);
     if es < 0 || es > size(row) { return clone(row); };
     ee = envEnd(row, es);
     if ee < es || ee > size(row) { return clone(row); };
     ownEntries = envEntries(row, es);
-    needScrub = envEntriesNeedScrub(&ownEntries, ghostLocals);
+    ownNeedsScrub = envEntriesNeedScrub(&ownEntries, ghostLocals);
     hasBase = !wordIs(row, es, "none");
     baseId = 0 - 1;
+    baseNeedsScrub = false;
     if hasBase {
         sid = integerAt(row, es);
         if sid is Option::Some {
             sidv = (sid as Option::Some).value;
             if sidv >= 0 && sidv < size(shared) {
                 baseId = sidv;
-                if !needScrub {
-                    if baseId < size(sharedOpaque) && get(sharedOpaque, baseId) {
-                        needScrub = true;
-                    } else if ghostLocals.size() > 0 {
-                        baseEnts = envEntries(get(shared, baseId), 0);
-                        if envEntriesNeedScrub(&baseEnts, ghostLocals) { needScrub = true; };
-                    };
+                if ghostLocals.size() > 0 && baseId < size(sharedHasLocals) && get(sharedHasLocals, baseId) {
+                    baseEnts = envEntries(get(shared, baseId), 0);
+                    if envEntriesNeedScrub(&baseEnts, ghostLocals) { baseNeedsScrub = true; };
                 };
             };
         };
     };
-    if !needScrub { return clone(row); };
+    if !ownNeedsScrub && !baseNeedsScrub { return clone(row); };
+    // Preserve shared base reference whenever shared[baseId] holds no ghost locals,
+    // avoiding flattening 10k-entry global tables into every ghost validation row.
+    if !baseNeedsScrub {
+        keptOwn = scrubEnvEntries(&ownEntries, ghostLocals);
+        baseTok = if baseId >= 0 { intToken(baseId) } else { word(String::fromStr("none")) };
+        return replaceEnvBase(row, baseTok, &keptOwn);
+    };
     let combined: List<EnvEntry> = [];
     if baseId >= 0 && baseId < size(shared) {
         for be in envEntries(get(shared, baseId), 0) {
@@ -1175,11 +1188,10 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
     whyTypes = licensedTypes(&orig.defs, &sortedOrigTypes, &orig.ghostTypes, &erased.types);
     if size(&whyTypes.bytes) > 0 { return backendErr(whyTypes); };
 
-    let emptyGhosts: HashSet<Int> = HashSet::new();
-    let sharedOpaque: List<Bool> = [];
+    let sharedHasLocals: List<Bool> = [];
     for tbl in &orig.shared {
         ents = envEntries(tbl, 0);
-        sharedOpaque.push(envEntriesNeedScrub(&ents, &emptyGhosts));
+        sharedHasLocals.push(envEntriesHaveLocals(&ents));
     };
     ghostStructs = buildGhostStructNames(&orig.types, &orig.ghostTypes);
     let origFnIndex: HashMap<String, Int> = HashMap::withCapacity(size(&orig.functions));
@@ -1199,9 +1211,9 @@ fn mergeErasedProgram(orig: FullProgram, erased: &ParsedMir12) -> BackendResult 
         if !usedOrig.insert(oi) {
             return backendErr(String::fromStr("the eraser returned one original function twice"));
         };
-        fnsOut.push(mergeFnErased(&ghostStructs, &orig.shared, &sharedOpaque, get(&orig.functions, oi), ef));
+        fnsOut.push(mergeFnErased(&ghostStructs, &orig.shared, &sharedHasLocals, get(&orig.functions, oi), ef));
     };
-    mainOut = mergeFnErased(&ghostStructs, &orig.shared, &sharedOpaque, &orig.entry, &erased.entry);
+    mainOut = mergeFnErased(&ghostStructs, &orig.shared, &sharedHasLocals, &orig.entry, &erased.entry);
     let nonGhostOrigTypes: List<FullRecord> = [];
     for t in &orig.types {
         if !isGhostNameIn(&gTypeSet, &t.name) { nonGhostOrigTypes.push(clone(t)); };

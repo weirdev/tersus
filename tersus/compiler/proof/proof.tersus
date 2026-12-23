@@ -1,3 +1,4 @@
+import std::core::storage { listPopValue };
 import data::arena::arena { nodeChildren };
 import data::ast::ast { AstArgs, AstBounds, AstExpressions, AstFields, AstNames, AstNode, AstProofs, AstStatements, AstTraitFns, AstTypes, AstValidations, AstValueFields, AstValues, AstVariants };
 import data::codec::codec { Token, pushIntDigits };
@@ -5,8 +6,9 @@ import data::meta::meta { hasMirModelAttr, mirModelAttr };
 import data::defs::defs { modelKindFromWord, modelKindIsStruct };
 import data::reader::reader { tokenizeMirStr };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, rowIndex };
-import mir::full::read { noFull };
+import mir::full::read { noFull, noFunction };
 import mir::full::records { envEnd, keyOrder };
+import mir::full::write { sortFunctions };
 import mir::full::tokens { boxedClosureInFullRows, intToken, integerAt, intsEnd, namesEnd, numberAt, quotedAt, textAt, textStrAt, tokenLine, typeEnd, word, wordIs };
 import compiler::proofbatch { DecPos };
 
@@ -28,12 +30,22 @@ fn baseNameView(name: &String) -> Str from name ~ {
 fn baseNameOf(name: &String) -> String ~ {
     return baseNameView(name).toString();
 };
-fn sortBlocksNumeric(blocks: &List<FullBlock>) -> List<FullBlock> ~ {
-    out = clone(blocks);
-    d = sortByInPlace(&mut out, fn(a: &FullBlock, b: &FullBlock) -> Bool { return (*a).id < (*b).id; });
-    return out;
+fn blocksSortedNumeric(blocks: &List<FullBlock>) -> Bool ~ {
+    n = size(blocks);
+    if n <= 1 { return true; };
+    for i in 1..n {
+        if get(blocks, i - 1).id > get(blocks, i).id { return false; };
+    };
+    return true;
 };
-fn dedupeBlock(block: &FullBlock, seen: &mut HashSet<String>) -> FullBlock ~ {
+fn blockHasGhostFn(block: &FullBlock) -> Bool ~ {
+    for row in &block.lines {
+        if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") { return true; };
+    };
+    return false;
+};
+fn dedupeBlockOwned(block: FullBlock, seen: &mut HashSet<String>) -> FullBlock ~ {
+    if !blockHasGhostFn(&block) { return block; };
     let kept: List<List<Token>> = List::withCapacity(size(&block.lines));
     for row in &block.lines {
         if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") {
@@ -52,35 +64,56 @@ fn dedupeBlock(block: &FullBlock, seen: &mut HashSet<String>) -> FullBlock ~ {
     };
     return FullBlock { id: block.id, lines: kept };
 };
-fn dedupeFunction(fun: &FullFunction, seen: &mut HashSet<String>) -> FullFunction ~ {
-    ordered = sortBlocksNumeric(&fun.blocks);
-    let blocksOut: List<FullBlock> = List::withCapacity(size(&ordered));
-    for b in &ordered {
-        blocksOut.push(dedupeBlock(b, seen));
+fn dedupeFunctionOwned(fun: FullFunction, seen: &mut HashSet<String>) -> FullFunction ~ {
+    blocks = mem::replace(&mut fun.blocks, []);
+    if !blocksSortedNumeric(&blocks) {
+        d = sortByInPlace(&mut blocks, fn(a: &FullBlock, b: &FullBlock) -> Bool { return (*a).id < (*b).id; });
     };
-    out = clone(fun);
-    out.blocks = blocksOut;
-    return out;
+    anyGhost = false;
+    for bi in 0..size(&blocks) {
+        if blockHasGhostFn(get(&blocks, bi)) { anyGhost = true; };
+    };
+    if !anyGhost {
+        fun.blocks = blocks;
+        return fun;
+    };
+    revBlocks = List::withCapacity(size(&blocks));
+    while size(&blocks) > 0 [{ affirm size(blocks) >= 0; }] shrinks size(blocks) {
+        (blocks2, b) = listPopValue(blocks);
+        blocks = blocks2;
+        revBlocks.push(b);
+    };
+    let blocksOut: List<FullBlock> = List::withCapacity(size(&revBlocks));
+    while size(&revBlocks) > 0 [{ affirm size(revBlocks) >= 0; }] shrinks size(revBlocks) {
+        (rev2, b) = listPopValue(revBlocks);
+        revBlocks = rev2;
+        blocksOut.push(dedupeBlockOwned(b, seen));
+    };
+    fun.blocks = blocksOut;
+    return fun;
 };
-
 // Matches Pipeline.oneMarkerEach exact order: main first (blocks by ascending BlockId),
 // then functions in ascending lexicographic name order (blocks by ascending BlockId).
 fn oneMarkerEach(p: FullProgram) -> FullProgram ~ {
     let seen: HashSet<String> = HashSet::new();
-    mainOut = dedupeFunction(&p.entry, &mut seen);
+    origEntry = mem::replace(&mut p.entry, noFunction());
+    p.entry = dedupeFunctionOwned(origEntry, &mut seen);
 
-    let fnKeys: List<String> = List::withCapacity(size(&p.functions));
-    for f in &p.functions { fnKeys.push(textAt(&f.header, 1)); };
-    let fnsOut: List<FullFunction> = List::withCapacity(size(&p.functions));
-    for idx in keyOrder(&fnKeys, false) {
-        if idx >= 0 && idx < size(&p.functions) {
-            fnsOut.push(dedupeFunction(get(&p.functions, idx), &mut seen));
-        };
+    origFns = sortFunctions(mem::replace(&mut p.functions, []));
+    revFns = List::withCapacity(size(&origFns));
+    while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
+        (origFns2, f) = listPopValue(origFns);
+        origFns = origFns2;
+        revFns.push(f);
     };
-    out = p;
-    out.entry = mainOut;
-    out.functions = fnsOut;
-    return out;
+    let fnsOut: List<FullFunction> = List::withCapacity(size(&revFns));
+    while size(&revFns) > 0 [{ affirm size(revFns) >= 0; }] shrinks size(revFns) {
+        (rev2, f) = listPopValue(revFns);
+        revFns = rev2;
+        fnsOut.push(dedupeFunctionOwned(f, &mut seen));
+    };
+    p.functions = fnsOut;
+    return p;
 };
 fn functionHasPackClosure(fun: &FullFunction) -> Bool ~ {
     for b in &fun.blocks {

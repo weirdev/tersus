@@ -12,9 +12,10 @@ import std::pool { FixedThreadPool, ThreadPool };
 import std::sync::channel { MpmcChannel, RecvResult, SendResult };
 import std::process { Output, id };
 import std::async::process { AsyncCommand };
+import data::ast::ast { pushNode };
 import data::codec::codec { Token, pushIntDigits };
-import data::defs::defs { logicalModulePath };
-import data::meta::meta { mirModelAttr };
+import data::defs::defs { logicalModulePath, pushDefs };
+import data::meta::meta { mirModelAttr, pushFnMeta };
 import data::pathnames { importableModulePath };
 import data::prof::prof { profAllocIsEnabled };
 import data::reader::reader { tokenizeMirStr };
@@ -23,7 +24,7 @@ import data::validator::verdict { parseVerdictInts };
 import mir::full::full { FullFunction, FullProgram, FullRecord, fullAt, printFull, programHasSendPack };
 import mir::full::handoff { E0DirectUnit, E0EncodedEntry, E0DirectReq, E0DirectResp, E0DirectPair, emptyE0DirectResp, e0ReqProgram, e0ReqUnits, e0ReqEncode, e0ReqEmit };
 import mir::full::read { noFull };
-import mir::full::tokens { integerAt, name, quotedAt, regionEnd, sizeEnd, textAt, textStrAt, tokenLine, word, wordIs };
+import mir::full::tokens { integerAt, name, pushTokenLine, quotedAt, regionEnd, sizeEnd, textAt, textStrAt, tokenLine, word, wordIs };
 import mir::full::write { compactProgramArena, outputFull, writeFull };
 import mir::ownership::mono { ownershipRows, protocolOf };
 import mir::ownership::refwrites { expandRefWrites };
@@ -37,17 +38,17 @@ import compiler::singlefile { runSingleFileCommand };
 import compiler::corpus { runTestCommand };
 import compiler::elf { AuditResult, auditElfPath };
 import compiler::os {
-    ExecOut, ReadBytes, Worker, absPath,
+    ExecOut, ReadBytes, Sha256DigestBuf, Worker, absPath,
     countNewlines, dirName, emptyWorkerImage,
     ensureDir, execMemfd, getCwd, getEnvStr, getExePath, isDir, isFile,
     joinPath, joinPathStr, listPackageDirectory, monotonicMs, readFileAll,
-    removeTree, renamePath, sameFileOrDir, sha256FileStd, sha256Str, sha256String,
+    removeTree, renamePath, sameFileOrDir, sha256BufFinish, sha256BufMaybeFlush, sha256BufNew, sha256FileStd, sha256Str, sha256String,
     sortStrings, splitLines, startWorker, trimAscii, trimAsciiStr,
     unlinkPath, writeFileAtomic,
     writeFileMode, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
 };
 import compiler::capture { CaptureOpts, CaptureOut, PkgRoot, StdSnapshot, buildStdSnapshot, captureFileEntrySync, captureFileEntryWithRoots, captureFileEntryWithStd, captureSourceTextFromSnap, captureSourceTextSync, captureSourceTextWithStd, captureStdInventory, captureStdinSync, emptyStdSnapshot, findPackageRoot, quoteWire, virtualStdPrefix };
-import compiler::handoff { ElaboratedUnit, ReplyParseResult, parsePackageReplyText, parsePackageReplyTextWithIface };
+import compiler::handoff { ElaboratedUnit, ReplyBatchOut, ReplyParseResult, parsePackageReplyHeader, parsePackageReplyNextBatch, parsePackageReplyText, parsePackageReplyTextWithIface };
 import compiler::receipt { LangItemRow, LinkReceiptExpect, LinkUnit, ReceiptResult, captureLinkReceiptExpect, checkLinkReceipt, checkLinkReceiptExpect, extractLangItems, programHasPackClosure };
 import compiler::stddeps::index { StdModIndex, addStdUnitToIndex, emptyStdModIndex, extractStdUnitReverseDeps };
 import compiler::stddeps::stddeps { collectProgramStdMods, joinDelimList, manifestListSep, manifestListSepByte, splitDelimListStr };
@@ -250,6 +251,78 @@ fn parseFullText(text: &String) -> ParsedFull ~ {
     parsed = fullAt(&rows);
     if parsed.out is Option::None { return ParsedFull { ok: false, error: String::fromStr("could not parse MIR3 program"), program: noFull() }; };
     return ParsedFull { ok: true, error: String::new(), program: (parsed.out as Option::Some).value };
+};
+fn hashTokenLine(h: &mut Sha256DigestBuf, ts: &List<Token>) -> Int writes(h) ~ {
+    d0 = pushTokenLine(&mut (*h).chunk, ts);
+    d1 = (*h).chunk.pushByte(toByte(10));
+    return sha256BufMaybeFlush(h);
+};
+fn hashRecordList<'a>(h: &mut Sha256DigestBuf, tag: Str<'a>, rows: &List<FullRecord>) -> Int writes(h) ~ {
+    d0 = (*h).chunk.pushStrView(tag);
+    d1 = pushIntDigits(&mut (*h).chunk, size(rows));
+    d2 = (*h).chunk.pushByte(toByte(10));
+    for r in rows {
+        d3 = hashTokenLine(h, &r.tokens);
+    };
+    return sha256BufMaybeFlush(h);
+};
+fn hashFullFunction(h: &mut Sha256DigestBuf, f: &FullFunction) -> Int writes(h) ~ {
+    d0 = hashTokenLine(h, &f.header);
+    d1 = pushFnMeta(&mut (*h).chunk, &f.meta);
+    d2 = (*h).chunk.pushByte(toByte(10));
+    d3 = hashTokenLine(h, &f.spec);
+    d4 = hashTokenLine(h, &f.env);
+    d5 = hashRecordList(h, "L ", &f.locals);
+    d6 = hashRecordList(h, "P ", &f.loops);
+    for b in &f.blocks {
+        d7 = (*h).chunk.pushStrView("B ");
+        d8 = pushIntDigits(&mut (*h).chunk, b.id);
+        d9 = (*h).chunk.pushByte(toByte(10));
+        for ln in &b.lines {
+            d10 = hashTokenLine(h, ln);
+        };
+    };
+    return sha256BufMaybeFlush(h);
+};
+fn hashFullProgram(p: &FullProgram) -> String ~ {
+    h = sha256BufNew();
+    d0 = h.chunk.pushStrView("prog-sha-v1\n");
+    d1 = h.chunk.pushStrView(if p.checked { "checked 1\n" } else { "checked 0\n" });
+    d2 = pushDefs(&mut h.chunk, &p.defs);
+    d3 = sha256BufMaybeFlush(&mut h);
+    d4 = hashRecordList(&mut h, "T ", &p.types);
+    d5 = hashRecordList(&mut h, "G ", &p.generics);
+    d6 = hashRecordList(&mut h, "I ", &p.invariants);
+    d7 = hashRecordList(&mut h, "B ", &p.bounded);
+    d8 = hashRecordList(&mut h, "BF ", &p.boundedFacts);
+    d9 = hashRecordList(&mut h, "IN ", &p.instances);
+    d10 = hashRecordList(&mut h, "GT ", &p.ghostTypes);
+    d11 = hashRecordList(&mut h, "GF ", &p.ghostFns);
+    d12 = hashRecordList(&mut h, "AT ", &p.assocTypes);
+    d13 = hashRecordList(&mut h, "OE ", &p.ownedElems);
+    d14 = hashRecordList(&mut h, "OW ", &p.ownership);
+    for sh in &p.shared {
+        d15 = hashTokenLine(&mut h, sh);
+    };
+    d16 = h.chunk.pushStrView("F ");
+    d17 = pushIntDigits(&mut h.chunk, size(&p.functions));
+    d18 = h.chunk.pushByte(toByte(10));
+    for f in &p.functions {
+        d19 = hashFullFunction(&mut h, f);
+    };
+    d20 = hashFullFunction(&mut h, &p.entry);
+    for tr in &p.trailer {
+        d21 = hashTokenLine(&mut h, tr);
+    };
+    d22 = h.chunk.pushStrView("A ");
+    d23 = pushIntDigits(&mut h.chunk, size(&p.arena));
+    d24 = h.chunk.pushByte(toByte(10));
+    for ai in 0..size(&p.arena) {
+        d25 = pushNode(&mut h.chunk, &get(p.arena, ai));
+        d26 = h.chunk.pushByte(toByte(10));
+        d27 = sha256BufMaybeFlush(&mut h);
+    };
+    return sha256BufFinish(&mut h);
 };
 fn captureFullMir(p: &FullProgram) -> StatusOut ~ {
     out = outputFull(p);
@@ -1734,30 +1807,85 @@ fn elaborateAndLinkCachedWithClose(f0: &Worker, e0: &Worker, req: String, hasCom
         return linkErr(msg);
     };
     t1 = monotonicMs();
-    parsed = parsePackageReplyText(&f0Res.stdout);
-    f0Res = ExecOut { ok: true, exitedZero: true, code: 0, stdout: String::new(), stderr: String::new() };
-    dp1 = profLog(prof, "f0_parse", t1);
-    if !parsed.ok { return linkErr(parsed.error); };
-    nParsed = size(&parsed.units);
-    if nParsed = 0 { return linkErr(String::fromStr("elaborator returned zero units")); };
-
-    tFin = monotonicMs();
-    finAll = if nParsed < 4 {
-        finishUnitsSeq(e0, &mut parsed.units)
+    dTrim0 = systemTrimHeap();
+    let parsedUnits: List<ElaboratedUnit> = [];
+    finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: [], hasProgs: false };
+    if e0.directE0 {
+        (hdrOk, rPos, hdrErr) = parsePackageReplyHeader(&f0Res.stdout);
+        if !hdrOk { return linkErr(hdrErr); };
+        let finProgsAll: List<FullProgram> = [];
+        streamDone = false;
+        while !streamDone ~ {
+            bOut = parsePackageReplyNextBatch(&f0Res.stdout, rPos, false);
+            if !bOut.ok { return linkErr(bOut.error); };
+            rPos = bOut.nextPos;
+            streamDone = bOut.done;
+            bUnits = bOut.units;
+            if size(&bUnits) > 0 {
+                bFin = if size(&bUnits) < 2 {
+                    finishUnitsSeq(e0, &mut bUnits)
+                } else {
+                    finishUnitsParallel(e0, &mut bUnits)
+                };
+                if !bFin.ok { return linkErr(bFin.error); };
+                bProgs = bFin.progs;
+                let revBP: List<FullProgram> = List::withCapacity(size(&bProgs));
+                while size(&bProgs) > 0 [{ affirm size(bProgs) >= 0; }] shrinks size(bProgs) {
+                    (bProgs2, fp) = listPopValue(bProgs);
+                    bProgs = bProgs2;
+                    revBP.push(fp);
+                };
+                while size(&revBP) > 0 [{ affirm size(revBP) >= 0; }] shrinks size(revBP) {
+                    (revBP2, fp) = listPopValue(revBP);
+                    revBP = revBP2;
+                    finProgsAll.push(fp);
+                };
+                let revBU: List<ElaboratedUnit> = List::withCapacity(size(&bUnits));
+                while size(&bUnits) > 0 [{ affirm size(bUnits) >= 0; }] shrinks size(bUnits) {
+                    (bUnits2, u) = listPopValue(bUnits);
+                    bUnits = bUnits2;
+                    u.program = noFull();
+                    revBU.push(u);
+                };
+                while size(&revBU) > 0 [{ affirm size(revBU) >= 0; }] shrinks size(revBU) {
+                    (revBU2, u) = listPopValue(revBU);
+                    revBU = revBU2;
+                    parsedUnits.push(u);
+                };
+            };
+        };
+        f0Res = ExecOut { ok: true, exitedZero: true, code: 0, stdout: String::new(), stderr: String::new() };
+        dTrim1 = systemTrimHeap();
+        if size(&parsedUnits) = 0 { return linkErr(String::fromStr("elaborator returned zero units")); };
+        finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: finProgsAll, hasProgs: true };
+        dp2b = profLog(prof, "finish_lowered_e0", t1);
     } else {
-        finishUnitsParallel(e0, &mut parsed.units)
+        parsed = parsePackageReplyText(&f0Res.stdout);
+        f0Res = ExecOut { ok: true, exitedZero: true, code: 0, stdout: String::new(), stderr: String::new() };
+        dTrim1 = systemTrimHeap();
+        dp1 = profLog(prof, "f0_parse", t1);
+        if !parsed.ok { return linkErr(parsed.error); };
+        nParsed = size(&parsed.units);
+        if nParsed = 0 { return linkErr(String::fromStr("elaborator returned zero units")); };
+        tFin = monotonicMs();
+        finAll = if nParsed < 4 {
+            finishUnitsSeq(e0, &mut parsed.units)
+        } else {
+            finishUnitsParallel(e0, &mut parsed.units)
+        };
+        dp2b = profLog(prof, "finish_lowered_e0", tFin);
+        if !finAll.ok { return linkErr(finAll.error); };
+        parsedUnits = parsed.units;
     };
-    dp2b = profLog(prof, "finish_lowered_e0", tFin);
-    if !finAll.ok { return linkErr(finAll.error); };
 
     tFinParse = monotonicMs();
     hasProgs = finAll.hasProgs;
     pf = if hasProgs {
-        parseFinishedUnitsDirect(&parsed.units, finAll.progs, hasCompilerStd, useStd, sc)
+        parseFinishedUnitsDirect(&parsedUnits, finAll.progs, hasCompilerStd, useStd, sc)
     } else {
-        parseFinishedUnitsSync(&parsed.units, &finAll.mirs, hasCompilerStd, useStd, sc)
+        parseFinishedUnitsSync(&parsedUnits, &finAll.mirs, hasCompilerStd, useStd, sc)
     };
-    parsed = ReplyParseResult { ok: true, error: String::new(), units: [] };
+    parsedUnits = [];
     finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: [], hasProgs: false };
     ParsedFinUnits { ok: pfOk, error: pfError, libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys, userUnits: pfUserUnits, userProgs: pfUserProgs, userMirs: pfUserMirs, hasCore: hasCore, coreProg: coreProg, coreMir: coreMir, returnedStd: pfReturnedStd, neededStd: pfNeededStd } = pf;
     if !pfOk { return linkErr(pfError); };
@@ -2166,7 +2294,7 @@ fn makeReconcileExecError(msg: String) -> ReconcileResult ~ {
     };
 };
 
-fn formatReconciledFailure(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewMir: &String) -> StatusOut ~ {
+fn formatReconciledFailureWith(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewMir: &String, hasFallback: Bool, fallbackProg: &FullProgram) -> StatusOut ~ {
     if rec.hasExecError {
         if size(&rec.execError.bytes) > 0 { return statusErr(rec.execError.clone()); };
         return statusErr(String::fromStr("Validation failed: validator execution failed"));
@@ -2177,10 +2305,28 @@ fn formatReconciledFailure(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewM
             return statusErr(String::fromStr("Validation failed: malformed validator refusal outcome"));
         };
         outcome = (recOpt as Option::Some).value.outcome;
-        note = fetchFailureNote(e0, mono, viewMir, &rec.refusalFailName, outcome);
+        note = if size(&viewMir.bytes) = 0 && hasFallback {
+            failPrep = prepareProofView(fallbackProg.clone());
+            if failPrep.ok {
+                failMir = captureFullMir(&failPrep.view);
+                if failMir.ok {
+                    fetchFailureNote(e0, mono, &failMir.value, &rec.refusalFailName, outcome)
+                } else {
+                    fetchFailureNote(e0, mono, viewMir, &rec.refusalFailName, outcome)
+                }
+            } else {
+                fetchFailureNote(e0, mono, viewMir, &rec.refusalFailName, outcome)
+            }
+        } else {
+            fetchFailureNote(e0, mono, viewMir, &rec.refusalFailName, outcome)
+        };
         return statusErr("Validation failed: ".concatString(&note));
     };
     return statusErr(String::fromStr("Validation failed: validator batch reconciliation failed"));
+};
+fn formatReconciledFailure(rec: &ReconcileResult, e0: &Worker, mono: Bool, viewMir: &String) -> StatusOut ~ {
+    emptyFallback = noFull();
+    return formatReconciledFailureWith(rec, e0, mono, viewMir, false, &emptyFallback);
 };
 
 fn runValidatorSerialBatches(
@@ -2365,7 +2511,9 @@ fn runValidatorFrames(
     traceKeys: Bool,
     e0: &Worker,
     mono: Bool,
-    viewMir: &String
+    viewMir: &String,
+    hasFallback: Bool,
+    fallbackProg: &FullProgram
 ) -> StatusOut ~ {
     frames = framesIn;
     let uncached: List<EncodedFrame> = [];
@@ -2410,7 +2558,7 @@ fn runValidatorFrames(
             dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
         };
         if !rec.ok {
-            return formatReconciledFailure(&rec, e0, mono, viewMir);
+            return formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg);
         };
         return statusOk(String::fromStr("serial-ok"));
     };
@@ -2432,7 +2580,7 @@ fn runValidatorFrames(
         dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
     };
     if !rec.ok {
-        return formatReconciledFailure(&rec, e0, mono, viewMir);
+        return formatReconciledFailureWith(&rec, e0, mono, viewMir, hasFallback, fallbackProg);
     };
     return statusOk(String::fromStr("parallel-ok"));
 };
@@ -2803,7 +2951,7 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
                     return ProofOut { ok: false, error: String::fromStr("malformed validation encoder OK header") };
                 };
                 sFrames = directEntriesToFrames(seResp.entries);
-                runValidatorFrames(&val.path, &val.verdictNs, cacheDir, sFrames, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value)
+                runValidatorFrames(&val.path, &val.verdictNs, cacheDir, sFrames, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value, false, &linked.linkedProg)
             } else {
                 sN = size(&sMirRes.value.bytes);
                 sCap = if sN <= 9223372036854775730 { sN + 64 } else { sN };
@@ -2834,10 +2982,10 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
     if !prep.ok { return ProofOut { ok: false, error: prep.error }; };
 
     tSer = monotonicMs();
-    viewMirRes = captureFullMir(&prep.view);
+    viewMirRes = if !e0.directE0 { captureFullMir(&prep.view) } else { statusOk(String::new()) };
     if !viewMirRes.ok { return ProofOut { ok: false, error: viewMirRes.error }; };
     progMark = if usePreEncodeCache {
-        progSha = sha256String(&viewMirRes.value);
+        progSha = if e0.directE0 { hashFullProgram(&prep.view) } else { sha256String(&viewMirRes.value) };
         if size(&progSha.bytes) = 64 && (!linked.hasCore || size(&coreSelector.bytes) = 64) {
             mode = if prep.mono { "prog-mono-v3-" } else { "prog-plain-v3-" };
             // The physical proof view supplies the bridge set used to select logical frames.
@@ -2865,7 +3013,7 @@ fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: 
             rawFrames = directEntriesToFrames(eResp.entries);
             tRun = monotonicMs();
             framesToCheck = filterBridgeFrames(rawFrames, &physBridges);
-            vc0 = runValidatorFrames(&val.path, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value);
+            vc0 = runValidatorFrames(&val.path, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value, true, &linked.linkedProg);
             dpRun = profLog(prof, "val_run", tRun);
             vc0
         } else {

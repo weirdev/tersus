@@ -11,13 +11,13 @@ import mir::full::full { FullBlock, FullFunction, FullProgram };
 import mir::full::records { splitNodeRef, EnvEntry, beforeText, entryAt };
 import mir::full::tokens {
     appendTokens, argEnd, integerAt, intToken, isRefAt, isSharedRefAt, isUnaryTypeTag, name, normalizeType, numberAt, operandEnd,
-    quotedAt, refInnerAt, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs
+    paramEnd, quotedAt, refInnerAt, refPrefixLen, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs
 };
 import mir::copies::keys { copyFind, sameTokens };
 import mir::instances::names { instanceNameAt };
 import mir::pack::proofs { PackTerm };
 import mir::encode::analysis {
-    HeldParam, heldParams, identityResult, intListHas, nonEmptyInvariants
+    HeldParam, heldParams, identityResult, intListHas, nonEmptyInvariants, operandLocalTok
 };
 import mir::encode::checks { FnConversion, callNamesOf, fnConversions, localTypeOf, reachesNameGraph };
 import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
@@ -37,8 +37,8 @@ import mir::encode::references {
 import mir::encode::sequence { applyStep, firstSteps, getSteps, popSteps, pushSteps, setSteps };
 import mir::encode::sequencefacts { addFreeNames, lambdaNameKey, proofBuiltin };
 import mir::encode::types {
-    BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, boxedLoan, buildTypeTable, holdsRefStored,
-    listElement, listHasString, pushDeclFields, splitEnvLookup, unref, variantFamily
+    BlanketStubSpec, BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, boxedLoan, buildTypeTable,
+    fieldTypeLookup, fieldsOfRef, holdsRefStored, listElement, listHasString, pushDeclFields, splitEnvLookup, tupleElemTypes, unref, variantFamily
 };
 import mir::encode::variants { argumentVariantRequirement, narrowedValueParam, narrowedVariantType, requireNarrowedProofArgs };
 import mir::encode::wire {
@@ -1380,6 +1380,462 @@ fn remapCalleeSharedEnv(sd: &SharedEnvData, callee: &FnInfo, saved: &List<Int>, 
     };
     return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
+fn matchTypePattern(
+    pat: &List<Token>,
+    pAt: Int,
+    pEnd: Int,
+    actual: &List<Token>,
+    aAt: Int,
+    aEnd: Int,
+    patVars: &List<String>,
+    binds: &mut HashMap<String, List<Token>>,
+    depth: Int
+) -> Bool ~ {
+    if depth > 24 || pAt < 0 || pEnd > size(pat) || pAt >= pEnd || aAt < 0 || aEnd > size(actual) || aAt >= aEnd {
+        return false;
+    };
+    if wordIs(pat, pAt, "param") && pAt + 1 < pEnd {
+        pe = paramEnd(pat, pAt);
+        if pe = pEnd {
+            vname = textAt(pat, pAt + 1);
+            if listHasString(patVars, &vname) {
+                actSlice = sliceTokens(actual, aAt, aEnd);
+                bi = (*binds).lookupIndex(&vname);
+                if bi >= 0 {
+                    return sameTokens((*binds).valueRefAt(bi), &actSlice);
+                };
+                (*binds).insert(vname, actSlice);
+                return true;
+            };
+        };
+    };
+    pRef = refPrefixLen(pat, pAt);
+    aRef = refPrefixLen(actual, aAt);
+    if pRef > 0 || aRef > 0 {
+        if pRef = 0 || aRef = 0 { return false; };
+        if isSharedRefAt(pat, pAt) != isSharedRefAt(actual, aAt) { return false; };
+        return matchTypePattern(pat, pAt + pRef, pEnd, actual, aAt + aRef, aEnd, patVars, binds, depth + 1);
+    };
+    if wordIs(pat, pAt, "named") && wordIs(actual, aAt, "named") {
+        if pAt + 3 > pEnd || aAt + 3 > aEnd { return false; };
+        if textAt(pat, pAt + 1) != textAt(actual, aAt + 1) { return false; };
+        nP = numberAt(pat, pAt + 2);
+        nA = numberAt(actual, aAt + 2);
+        if nP < 0 || nP != nA { return false; };
+        pCur = pAt + 3;
+        aCur = aAt + 3;
+        for ai in 0..nP {
+            pNext = argEnd(pat, pCur);
+            aNext = argEnd(actual, aCur);
+            if pNext <= pCur || pNext > pEnd || aNext <= aCur || aNext > aEnd { return false; };
+            if wordIs(pat, pCur, "type") && wordIs(actual, aCur, "type") {
+                if !matchTypePattern(pat, pCur + 1, pNext, actual, aCur + 1, aNext, patVars, binds, depth + 1) {
+                    return false;
+                };
+            } else if wordIs(pat, pCur, "lifetime") && wordIs(actual, aCur, "lifetime") {
+                // Lifetimes are erased for validation dispatch.
+            } else if wordIs(pat, pCur, "region") && wordIs(actual, aCur, "region") {
+                // Regions are erased for validation dispatch.
+            } else {
+                pArgToks = sliceTokens(pat, pCur, pNext);
+                aArgToks = sliceTokens(actual, aCur, aNext);
+                if !sameTokens(&pArgToks, &aArgToks) { return false; };
+            };
+            pCur = pNext;
+            aCur = aNext;
+        };
+        return pCur = pEnd && aCur = aEnd;
+    };
+    if wordIs(pat, pAt, "tuple") && wordIs(actual, aAt, "tuple") {
+        if pAt + 2 > pEnd || aAt + 2 > aEnd { return false; };
+        nP = numberAt(pat, pAt + 1);
+        nA = numberAt(actual, aAt + 1);
+        if nP < 0 || nP != nA { return false; };
+        pCur = pAt + 2;
+        aCur = aAt + 2;
+        for ti in 0..nP {
+            pNext = typeEnd(pat, pCur);
+            aNext = typeEnd(actual, aCur);
+            if pNext <= pCur || pNext > pEnd || aNext <= aCur || aNext > aEnd { return false; };
+            if !matchTypePattern(pat, pCur, pNext, actual, aCur, aNext, patVars, binds, depth + 1) { return false; };
+            pCur = pNext;
+            aCur = aNext;
+        };
+        return pCur = pEnd && aCur = aEnd;
+    };
+    if wordIs(pat, pAt, "array") && wordIs(actual, aAt, "array") {
+        pElEnd = typeEnd(pat, pAt + 1);
+        aElEnd = typeEnd(actual, aAt + 1);
+        if pElEnd <= pAt + 1 || pElEnd > pEnd || aElEnd <= aAt + 1 || aElEnd > aEnd { return false; };
+        if !matchTypePattern(pat, pAt + 1, pElEnd, actual, aAt + 1, aElEnd, patVars, binds, depth + 1) { return false; };
+        pSz = sliceTokens(pat, pElEnd, pEnd);
+        aSz = sliceTokens(actual, aElEnd, aEnd);
+        return sameTokens(&pSz, &aSz);
+    };
+    pSlice = sliceTokens(pat, pAt, pEnd);
+    aSlice = sliceTokens(actual, aAt, aEnd);
+    return sameTokens(&pSlice, &aSlice);
+};
+
+fn substTypeTokens(ty: &List<Token>, subst: &HashMap<String, List<Token>>, reqVars: &List<String>) -> Option<List<Token>> ~ {
+    let out: List<Token> = [];
+    n = size(ty);
+    i = 0;
+    while i < n [{ affirm i >= 0; }] shrinks n - i {
+        if wordIs(ty, i, "param") && i + 1 < n {
+            pe = paramEnd(ty, i);
+            if pe <= i || pe > n { return Option::None; };
+            pn = textAt(ty, i + 1);
+            si = subst.lookupIndex(&pn);
+            if si >= 0 {
+                rep = subst.valueRefAt(si);
+                for ri in 0..size(rep) {
+                    if ri < size(rep) { out.push(clone(get(*rep, ri))); };
+                };
+            } else if listHasString(reqVars, &pn) {
+                return Option::None;
+            } else {
+                for ki in i..pe { out.push(clone(get(*ty, ki))); };
+            };
+            i = pe;
+        } else {
+            out.push(clone(get(*ty, i)));
+            i = i + 1;
+        };
+    };
+    return Option::Some { value: out };
+};
+
+fn fieldTypeOfStructTokens(penv: &ProgramEnv, objTy: &List<Token>, fld: &String) -> Option<List<Token>> ~ {
+    uTy = unref(objTy);
+    if !wordIs(&uTy, 0, "named") { return Option::None; };
+    inst = instanceNameAt(&uTy, 0);
+    iIdx = penv.table.decls.lookupIndex(&inst);
+    if iIdx >= 0 {
+        d = penv.table.decls.valueRefAt(iIdx);
+        if (*d).isStruct { return fieldTypeLookup(&(*d).structFields, fld); };
+        return Option::None;
+    };
+    base = textAt(&uTy, 1);
+    bIdx = penv.table.decls.lookupIndex(&base);
+    if bIdx < 0 { return Option::None; };
+    d = penv.table.decls.valueRefAt(bIdx);
+    if !(*d).isStruct { return Option::None; };
+    ftOpt = fieldTypeLookup(&(*d).structFields, fld);
+    if ftOpt is Option::None { return Option::None; };
+    ft = (ftOpt as Option::Some).value;
+    gpIdx = penv.genericStructParams.lookupIndex(&base);
+    if gpIdx < 0 { return Option::Some { value: ft }; };
+    gParams = penv.genericStructParams.valueRefAt(gpIdx);
+    nArgs = numberAt(&uTy, 2);
+    if nArgs < 0 { return Option::None; };
+    let typeArgs: List<List<Token>> = [];
+    cur = 3;
+    for ai in 0..nArgs {
+        nxt = argEnd(&uTy, cur);
+        if nxt <= cur || nxt > size(&uTy) { return Option::None; };
+        if wordIs(&uTy, cur, "type") {
+            typeArgs.push(sliceTokens(&uTy, cur + 1, nxt));
+        };
+        cur = nxt;
+    };
+    if size(&typeArgs) != size(gParams) { return Option::None; };
+    let gSubst: HashMap<String, List<Token>> = HashMap::new();
+    for gi in 0..size(gParams) {
+        if gi < size(gParams) && gi < size(&typeArgs) {
+            gSubst.insert(clone(get(*gParams, gi)), clone(get(&typeArgs, gi)));
+        };
+    };
+    return substTypeTokens(&ft, &gSubst, gParams);
+};
+
+fn inferCalleeProofTermType(penv: &ProgramEnv, callee: &FnInfo, id: Int, depth: Int) -> Option<List<Token>> ~ {
+    if depth > 32 { return Option::None; };
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if p is PackTerm::Atom || p is PackTerm::Old {
+        nId = 0 - 1;
+        if p is PackTerm::Atom { nId = (p as PackTerm::Atom).n; }
+        else if p is PackTerm::Old { nId = (p as PackTerm::Old).n; };
+        if nId < 0 { return Option::None; };
+        nm = splitNameValue(&penv.baseArena, &emptyExtra, nId);
+        if nm.eqStr("return") && callee.hasReturn {
+            return Option::Some { value: unref(&callee.retType) };
+        };
+        for pid in &callee.params {
+            li = callee.locals.lookupIndex(&pid);
+            if li >= 0 {
+                d = callee.locals.valueRefAt(li);
+                if (*d).hasName && (*d).name = nm {
+                    return Option::Some { value: unref(&(*d).ty) };
+                };
+            };
+        };
+        return Option::None;
+    };
+    if p is PackTerm::TupleIndex {
+        ti = p as PackTerm::TupleIndex;
+        tOpt = inferCalleeProofTermType(penv, callee, ti.target, depth + 1);
+        if tOpt is Option::None { return Option::None; };
+        tTy = unref(&(tOpt as Option::Some).value);
+        if !wordIs(&tTy, 0, "tuple") { return Option::None; };
+        elems = tupleElemTypes(&tTy);
+        if ti.index >= 0 && ti.index < size(&elems) {
+            return Option::Some { value: clone(get(&elems, ti.index)) };
+        };
+        return Option::None;
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+        sym = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        if sym.found {
+            if sym.value is AstBuiltin::Primitive && ((sym.value as AstBuiltin::Primitive).op is AstPrim::Get) && size(&args) = 2 {
+                lOpt = inferCalleeProofTermType(penv, callee, get(&args, 0), depth + 1);
+                if lOpt is Option::None { return Option::None; };
+                lTy = unref(&(lOpt as Option::Some).value);
+                return listElement(&penv.storage, &lTy);
+            };
+            if sym.value is AstBuiltin::Project && size(&args) = 1 {
+                fld = splitNameValue(&penv.baseArena, &emptyExtra, (sym.value as AstBuiltin::Project).f);
+                oOpt = inferCalleeProofTermType(penv, callee, get(&args, 0), depth + 1);
+                if oOpt is Option::None { return Option::None; };
+                return fieldTypeOfStructTokens(penv, &(oOpt as Option::Some).value, &fld);
+            };
+            if sym.value is AstBuiltin::FieldBuiltin && size(&args) = 1 {
+                fld = splitNameValue(&penv.baseArena, &emptyExtra, (sym.value as AstBuiltin::FieldBuiltin).n);
+                oOpt = inferCalleeProofTermType(penv, callee, get(&args, 0), depth + 1);
+                if oOpt is Option::None { return Option::None; };
+                return fieldTypeOfStructTokens(penv, &(oOpt as Option::Some).value, &fld);
+            };
+            return Option::None;
+        };
+        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        if head is PackTerm::Atom {
+            hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+            if hname.eqStr("get") && size(&args) = 2 {
+                lOpt = inferCalleeProofTermType(penv, callee, get(&args, 0), depth + 1);
+                if lOpt is Option::None { return Option::None; };
+                lTy = unref(&(lOpt as Option::Some).value);
+                return listElement(&penv.storage, &lTy);
+            };
+        };
+        return Option::None;
+    };
+    return Option::None;
+};
+
+fn matchBlanketStubArgs(
+    penv: &ProgramEnv,
+    callee: &FnInfo,
+    callSubst: &HashMap<String, List<Token>>,
+    args: &List<Int>,
+    patVars: &List<String>,
+    patTys: &List<List<Token>>
+) -> Bool ~ {
+    n = size(args);
+    if n != size(patTys) { return false; };
+    let blanketBinds: HashMap<String, List<Token>> = HashMap::new();
+    for ai in 0..n {
+        if ai >= size(patTys) { return false; };
+        aTyOpt = inferCalleeProofTermType(penv, callee, get(args, ai), 0);
+        if aTyOpt is Option::None { return false; };
+        subOpt = substTypeTokens(&(aTyOpt as Option::Some).value, callSubst, &callee.typeParams);
+        if subOpt is Option::None { return false; };
+        instTy = unref(&(subOpt as Option::Some).value);
+        patTy = get(patTys, ai);
+        if !matchTypePattern(patTy, 0, size(patTy), &instTy, 0, size(&instTy), patVars, &mut blanketBinds, 0) {
+            return false;
+        };
+    };
+    return true;
+};
+
+fn collectBlanketStubMatchesInTerm(
+    penv: &ProgramEnv,
+    callee: &FnInfo,
+    callSubst: &HashMap<String, List<Token>>,
+    id: Int,
+    seenStubs: &mut HashSet<String>,
+    failedStubs: &mut HashSet<String>,
+    depth: Int
+) -> Bool ~ {
+    if depth > 48 { return false; };
+    let emptyExtra: List<AstNode> = [];
+    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    if p is PackTerm::Atom || p is PackTerm::Bound || p is PackTerm::Old || p is PackTerm::Constant {
+        return true;
+    };
+    if p is PackTerm::TupleIndex {
+        return collectBlanketStubMatchesInTerm(penv, callee, callSubst, (p as PackTerm::TupleIndex).target, seenStubs, failedStubs, depth + 1);
+    };
+    if p is PackTerm::Implies {
+        im = p as PackTerm::Implies;
+        return collectBlanketStubMatchesInTerm(penv, callee, callSubst, im.lhs, seenStubs, failedStubs, depth + 1)
+            && collectBlanketStubMatchesInTerm(penv, callee, callSubst, im.rhs, seenStubs, failedStubs, depth + 1);
+    };
+    if p is PackTerm::Quantifier {
+        q = p as PackTerm::Quantifier;
+        gs = splitTermItems(&penv.baseArena, &emptyExtra, q.gs);
+        for g in &gs {
+            if !collectBlanketStubMatchesInTerm(penv, callee, callSubst, g, seenStubs, failedStubs, depth + 1) { return false; };
+        };
+        return collectBlanketStubMatchesInTerm(penv, callee, callSubst, q.b, seenStubs, failedStubs, depth + 1);
+    };
+    if p is PackTerm::Call {
+        call = p as PackTerm::Call;
+        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+        for a in &args {
+            if !collectBlanketStubMatchesInTerm(penv, callee, callSubst, a, seenStubs, failedStubs, depth + 1) { return false; };
+        };
+        sym = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        if sym.found { return true; };
+        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        if !(head is PackTerm::Atom) { return true; };
+        hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+        target = clone(hname);
+        lu = splitEnvLookup(&penv.sharedData, &callee.env, &hname);
+        if lu.found && isFnConstTokens(&lu.value) {
+            target = textAt(&lu.value, 2);
+        } else {
+            ti = penv.instanceTargets.lookupIndex(&hname);
+            if ti >= 0 { target = clone(*penv.instanceTargets.valueRefAt(ti)); };
+        };
+        si = penv.stubBlankets.lookupIndex(&target);
+        if si >= 0 {
+            (*seenStubs).insert(clone(target));
+            spec = penv.stubBlankets.valueRefAt(si);
+            if !matchBlanketStubArgs(penv, callee, callSubst, &args, &(*spec).typeParams, &(*spec).paramTys) {
+                (*failedStubs).insert(target);
+            };
+        };
+        return true;
+    };
+    return false;
+};
+
+fn collectBlanketStubMatchesInContract(
+    penv: &ProgramEnv,
+    callee: &FnInfo,
+    callSubst: &HashMap<String, List<Token>>,
+    nodeId: Int,
+    seenStubs: &mut HashSet<String>,
+    failedStubs: &mut HashSet<String>
+) -> Bool ~ {
+    if nodeId < 0 { return true; };
+    let emptyExtra: List<AstNode> = [];
+    cls = contractClauses(&penv.baseArena, &emptyExtra, nodeId);
+    if !cls.ok { return false; };
+    for cid in &cls.items {
+        if cid < 0 || cid >= size(&penv.baseArena) { return false; };
+        vn = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+        if !((*vn) is AstNode::Validation) { return false; };
+        vv = ((*vn) as AstNode::Validation).value;
+        if vv is AstValidation::ProofAssert {
+            if !collectBlanketStubMatchesInTerm(penv, callee, callSubst, (vv as AstValidation::ProofAssert).p, seenStubs, failedStubs, 0) { return false; };
+        } else if vv is AstValidation::Assume {
+            if !collectBlanketStubMatchesInTerm(penv, callee, callSubst, (vv as AstValidation::Assume).p, seenStubs, failedStubs, 0) { return false; };
+        } else {
+            return false;
+        };
+    };
+    return true;
+};
+
+fn callerOperandType(caller: &FnInfo, argTok: &List<Token>) -> Option<List<Token>> ~ {
+    loc = operandLocalTok(argTok);
+    if loc is Option::Some {
+        return localTypeOf(caller, (loc as Option::Some).value);
+    };
+    if size(argTok) >= 3 && wordIs(argTok, 0, "const") {
+        if wordIs(argTok, 1, "int") { return Option::Some { value: [word(String::fromStr("int"))] }; };
+        if wordIs(argTok, 1, "bool") { return Option::Some { value: [word(String::fromStr("bool"))] }; };
+    };
+    return Option::None;
+};
+
+fn applyCallSiteBlanketStubs(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    callee: &FnInfo,
+    args: &List<List<Token>>,
+    dest: Int,
+    env: SplitEnv
+) -> SplitEnv ~ {
+    if size(&caller.typeParams) = 0 || size(&callee.typeParams) = 0 || penv.stubBlankets.size() = 0 {
+        return env;
+    };
+    if size(args) != size(&callee.params) { return env; };
+    let callSubst: HashMap<String, List<Token>> = HashMap::new();
+    for i in 0..size(&callee.params) {
+        if i < size(&callee.params) && i < size(args) {
+            pLoc = get(&callee.params, i);
+            pTyOpt = localTypeOf(callee, pLoc);
+            aTyOpt = callerOperandType(caller, get(args, i));
+            if pTyOpt is Option::Some && aTyOpt is Option::Some {
+                pTy = (pTyOpt as Option::Some).value;
+                aTy = (aTyOpt as Option::Some).value;
+                pBorrowed = intListHas(&callee.borrowed, pLoc) || intListHas(&callee.mutBorrowed, pLoc);
+                aLocOpt = operandLocalTok(get(args, i));
+                aBorrowed = (aLocOpt is Option::Some) && (intListHas(&caller.borrowed, (aLocOpt as Option::Some).value) || intListHas(&caller.mutBorrowed, (aLocOpt as Option::Some).value));
+                pOff = 0;
+                aOff = 0;
+                if pBorrowed && !aBorrowed {
+                    aOff = refPrefixLen(&aTy, 0);
+                } else if !pBorrowed && aBorrowed {
+                    pOff = refPrefixLen(&pTy, 0);
+                };
+                if !matchTypePattern(&pTy, pOff, size(&pTy), &aTy, aOff, size(&aTy), &callee.typeParams, &mut callSubst, 0) {
+                    return env;
+                };
+            };
+        };
+    };
+    if callee.hasReturn && dest >= 0 {
+        dTyOpt = localTypeOf(caller, dest);
+        if dTyOpt is Option::Some {
+            dTy = (dTyOpt as Option::Some).value;
+            if !matchTypePattern(&callee.retType, 0, size(&callee.retType), &dTy, 0, size(&dTy), &callee.typeParams, &mut callSubst, 0) {
+                return env;
+            };
+        };
+    };
+    if callSubst.size() = 0 { return env; };
+    let seenStubs: HashSet<String> = HashSet::new();
+    let failedStubs: HashSet<String> = HashSet::new();
+    if !collectBlanketStubMatchesInContract(penv, callee, &callSubst, callee.requiresNode, &mut seenStubs, &mut failedStubs) {
+        return env;
+    };
+    if !collectBlanketStubMatchesInContract(penv, callee, &callSubst, callee.ensuresNode, &mut seenStubs, &mut failedStubs) {
+        return env;
+    };
+    if seenStubs.size() = 0 { return env; };
+    let remapped: List<EnvEntry> = [];
+    for si in 0..seenStubs.size() {
+        if si < seenStubs.size() {
+            stubName = seenStubs.elementRef(si);
+            if !failedStubs.contains(stubName) {
+                bi = penv.stubBlankets.lookupIndex(stubName);
+                if bi >= 0 {
+                    bc = clone((*penv.stubBlankets.valueRefAt(bi)).checkName);
+                    remapped.push(EnvEntry { name: clone(*stubName), value: [word(String::fromStr("const")), word(String::fromStr("fn")), name(bc)] });
+                };
+            };
+        };
+    };
+    if size(&remapped) = 0 { return env; };
+    own = env.own;
+    for r in &remapped {
+        idx = entryAt(&own, &r.name);
+        if idx >= 0 && idx < size(&own) {
+            own.set(idx, clone(r));
+        } else {
+            own.push(clone(r));
+        };
+    };
+    return SplitEnv { own: own, oldOwn: env.oldOwn, sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+};
+
 fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<Int>) -> SplitEnv ~ {
     own = [];
     for e in &callee.env.own {
@@ -1645,7 +2101,7 @@ fn directCall(
     if !heldOk { return badCallProof(heldExtra, heldState); };
 
     // 4. Size parameter checks & requires contract.
-    env = remapCalleeEnv(penv, callee, &snapLocals);
+    env = applyCallSiteBlanketStubs(penv, caller, callee, args, dest, remapCalleeEnv(penv, callee, &snapLocals));
     sized = sizeParameterSteps(false, callee, &snapLocals, StepsResult { ok: true, steps: [], state: heldState });
     if !sized.ok { return badCallProof(heldExtra, sized.state); };
     sizedSteps = sized.steps;

@@ -8,7 +8,7 @@ import data::defs::defs { DefEntry, DefKind, LangItem, defAt, defCanonicalName, 
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex, normalizeProjTypeWithSys, rowIndex };
 import mir::full::read { noFunction };
 import mir::full::environments { baseIndex, functionEntry };
-import mir::full::records { EnvEntry, envEntries, envNamesOrdered, envStart, keyOrder, mergeEntries, payloadSlots, replaceEnv, statementAt };
+import mir::full::records { EnvEntry, envEntries, envNamesOrdered, envStart, keyOrder, mergeEntries, orderEntries, payloadSlots, replaceEnv, statementAt };
 import mir::full::tokens { appendTokens, integerAt, intToken, interfaceEnd, intsEnd, isRefAt, isRootPackParamAt, isSharedRefAt, lifetimeEnd, name, namesEnd, numberAt, operandEnd, quotedAt, refInnerAt, refPrefixLen, regionEnd, sizeEnd, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::instances::complete { completeInstances, namedInLocals, namedInType, namedInFields, namedInEnum, instantiateFields };
 import mir::instances::names { instanceNameAt };
@@ -181,13 +181,147 @@ fn boundedCopyBases(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>,
     };
     return bases;
 };
+struct BoundedBaseTables {
+    pub extra: List<List<EnvEntry>>,
+    pub extraIdx: List<HashMap<String, Int>>
+};
+fn boundedCopyExtraTables(program: &FullProgram, sharedEntries: &List<List<EnvEntry>>, lifted: &HashSet<String>, boundCalls: &HashMap<String, Int>) -> BoundedBaseTables ~ {
+    mainName = textStrAt(&program.entry.header, 1);
+    aliases = HashSet::new();
+    for r in &program.instances { aliases.insert(clone(r.name)); };
+    stubs = HashSet::new();
+    for f in &program.functions {
+        if f.meta.kind = FnKind::TraitStub { stubs.insert(textAt(&f.header, 1)); };
+    };
+    let extras: List<List<EnvEntry>> = [];
+    let extraIdxs: List<HashMap<String, Int>> = [];
+    for si in 0..size(sharedEntries) {
+        entries = &get(sharedEntries, si);
+        let kept: List<EnvEntry> = [];
+        let idx: HashMap<String, Int> = HashMap::new();
+        for e in entries {
+            ev2 = textStrAt(&e.value, 2);
+            inRoot = !functionEntry(e) || !e.name.eqStr(ev2) || e.name.eqStr(mainName);
+            if !inRoot && (HashSet::contains(&aliases, &e.name) || boundCallOf(&program.defs, boundCalls, &e.name) is Option::Some || HashSet::contains(&stubs, &e.name) || HashSet::contains(lifted, &e.name)) {
+                idx.insertIfAbsent(clone(e.name), size(&kept));
+                kept.push(clone(e));
+            };
+        };
+        extras.push(kept);
+        extraIdxs.push(idx);
+    };
+    return BoundedBaseTables { extra: extras, extraIdx: extraIdxs };
+};
+fn collectRowNeededNames(payRow: &List<Token>, arena: &List<AstNode>, fnLifted: &HashSet<String>) -> HashSet<String> ~ {
+    out = payloadNames(payRow, arena, NameMode::Rename);
+    used = payloadNames(payRow, arena, NameMode::Used);
+    for ui in 0..used.size() {
+        if ui < used.size() { out.insert(clone(*used.elementRef(ui))); };
+    };
+    for li in 0..fnLifted.size() {
+        if li < fnLifted.size() { out.insert(clone(*fnLifted.elementRef(li))); };
+    };
+    return out;
+};
+fn materializeCopyEnvFiltered(row: &List<Token>, rootBases: &List<List<EnvEntry>>, extraTables: &BoundedBaseTables, needed: &HashSet<String>) -> List<Token> ~ {
+    id = baseIndex(row);
+    if id < 0 { return clone(row); };
+    at = envStart(row);
+    own = envEntries(row, at);
+    if id >= size(rootBases) || id >= size(&extraTables.extra) || id >= size(&extraTables.extraIdx) {
+        return replaceEnv(row, &own);
+    };
+    let basePick: List<EnvEntry> = [];
+    for re in get(rootBases, id) { basePick.push(clone(re)); };
+    extList = get(&extraTables.extra, id);
+    extIdx = get(&extraTables.extraIdx, id);
+    for ni in 0..needed.size() {
+        if ni < needed.size() {
+            nm = needed.elementRef(ni);
+            ei = extIdx.lookupIndex(nm);
+            if ei >= 0 {
+                pos = *extIdx.valueRefAt(ei);
+                if pos >= 0 && pos < size(extList) {
+                    basePick.push(clone(get(extList, pos)));
+                };
+            };
+        };
+    };
+    orderedBase = orderEntries(basePick);
+    return replaceEnv(row, mergeEntries(&own, &orderedBase));
+};
+fn isVariadicCopyFn(fun: &FullFunction) -> Bool ~ {
+    ps = copyTypeParams(fun);
+    for p in &ps {
+        if p.startsWith("..") { return true; };
+    };
+    return false;
+};
+fn materializeCopyBlockFiltered(b: &FullBlock, arena: &List<AstNode>, rootBases: &List<List<EnvEntry>>, boundedBases: &List<List<EnvEntry>>, extraTables: &BoundedBaseTables, fnLifted: &HashSet<String>) -> FullBlock ~ {
+    rows = [];
+    for row in &b.lines {
+        if baseIndex(row) >= 0 {
+            if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                needed = collectRowNeededNames(row, arena, fnLifted);
+                rows.push(materializeCopyEnvFiltered(row, rootBases, extraTables, &needed));
+            } else {
+                rows.push(materializeCopyEnv(row, boundedBases));
+            };
+        } else {
+            rows.push(clone(row));
+        };
+    };
+    return FullBlock { id: b.id, lines: rows };
+};
+fn prepareCopyFunctionBounded(fun: FullFunction, arena: &List<AstNode>, rootBases: &List<List<EnvEntry>>, boundedBases: &List<List<EnvEntry>>, extraTables: &BoundedBaseTables, fnLifted: &HashSet<String>) -> FullFunction ~ {
+    if isVariadicCopyFn(&fun) { return prepareCopyFunction(fun, boundedBases); };
+    env = fun.env;
+    if baseIndex(&env) >= 0 {
+        neededEnv = collectRowNeededNames(&fun.spec, arena, fnLifted);
+        env = materializeCopyEnvFiltered(&env, rootBases, extraTables, &neededEnv);
+    };
+    loops = fun.loops;
+    nLoops = size(&loops);
+    for i in 0..nLoops [{ affirm size(loops) = nLoops; }] {
+        if loopHasBase(get(&loops, i)) {
+            lp = get(&loops, i);
+            neededLp = collectRowNeededNames(&lp.tokens, arena, fnLifted);
+            updated = FullRecord { name: clone(lp.name), defId: 0 - 1, tokens: materializeCopyEnvFiltered(&lp.tokens, rootBases, extraTables, &neededLp) };
+            loops.set(i, updated);
+        };
+    };
+    blocks = fun.blocks;
+    nBlocks = size(&blocks);
+    for i in 0..nBlocks [{ affirm size(blocks) = nBlocks; }] {
+        if blockHasBase(get(&blocks, i)) {
+            updated = materializeCopyBlockFiltered(get(&blocks, i), arena, rootBases, boundedBases, extraTables, fnLifted);
+            blocks.set(i, updated);
+        };
+    };
+    if !blocksAreSorted(&blocks) {
+        dSb = sortByInPlace(&mut blocks, fn(a: &FullBlock, b: &FullBlock) -> Bool { return (*a).id < (*b).id; });
+    };
+    return FullFunction { env: env, locals: sortedCopyRecords(fun.locals), loops: sortedCopyRecords(loops), blocks: blocks, ..fun };
+};
 fn prepareCopies(program: FullProgram, lifted: &HashSet<String>, boundCalls: &HashMap<String, Int>) -> FullProgram ~ {
     sharedEntries = [];
     for row in &program.shared { sharedEntries.push(envEntries(row, 0)); };
     rootBases = rootCopyBases(&program, &sharedEntries);
     boundedBases = boundedCopyBases(&program, &sharedEntries, lifted, boundCalls);
+    extraTables = boundedCopyExtraTables(&program, &sharedEntries, lifted, boundCalls);
     let bounded: HashSet<String> = HashSet::new();
-    for r in &program.bounded { bounded.insertBorrowed(&r.name); };
+    let liftedByFn: HashMap<String, HashSet<String>> = HashMap::new();
+    for r in &program.bounded {
+        bounded.insertBorrowed(&r.name);
+        ls = boundedLifted(r);
+        if size(&ls) > 0 {
+            let lset: HashSet<String> = HashSet::new();
+            for ln in &ls { lset.insertBorrowed(ln); };
+            liftedByFn.insert(clone(r.name), clone(lset));
+            for ln in &ls { liftedByFn.insert(clone(ln), clone(lset)); };
+        };
+    };
+    let emptyLifted: HashSet<String> = HashSet::new();
     origFns = mem::replace(&mut program.functions, []);
     revFns = List::withCapacity(size(&origFns));
     while size(&origFns) > 0 [{ affirm size(origFns) >= 0; }] shrinks size(origFns) {
@@ -195,7 +329,12 @@ fn prepareCopies(program: FullProgram, lifted: &HashSet<String>, boundCalls: &Ha
         origFns = origFns2;
         n = textStrAt(&f.header, 1);
         if bounded.contains(&n) || lifted.contains(&n) {
-            revFns.push(prepareCopyFunction(f, &boundedBases));
+            li = liftedByFn.lookupIndex(&n);
+            if li >= 0 {
+                revFns.push(prepareCopyFunctionBounded(f, &program.arena, &rootBases, &boundedBases, &extraTables, liftedByFn.valueRefAt(li)));
+            } else {
+                revFns.push(prepareCopyFunctionBounded(f, &program.arena, &rootBases, &boundedBases, &extraTables, &emptyLifted));
+            };
         } else {
             revFns.push(prepareCopyFunction(f, &rootBases));
         };
@@ -2425,6 +2564,30 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
     };
     entry = transformFunction(&program, &rootCx, clone(program.entry), arena);
     if !entry.error.eqStr("") { return CopiesResult { value: program, error: entry.error }; };
+    // Strip bodies of non-bounded/non-lifted/non-library/non-trait-impl root functions from
+    // `program.functions` now that `roots` holds them (avoids holding 2x root bodies in `buildCopiesMore`).
+    let keepFnIdx: HashSet<Int> = HashSet::withCapacity(size(&sources.traitImplFns) + 16);
+    for ti in &sources.traitImplFns { keepFnIdx.insert(ti); };
+    for bi in 0..sources.blanketFns.size() {
+        if bi < sources.blanketFns.size() {
+            for bfi in sources.blanketFns.valueRefAt(bi) { keepFnIdx.insert(bfi); };
+        };
+    };
+    nProgFns = size(&program.functions);
+    for fi in 0..nProgFns {
+        if fi < size(&program.functions) && !keepFnIdx.contains(&fi) {
+            fRef = &get(program.functions, fi);
+            fnN = textStrAt(&(*fRef).header, 1);
+            if !sources.bounded.contains(&fnN) && !sources.lifted.contains(&fnN) && !library.contains(&fnN) && (*fRef).meta.kind != FnKind::PackContract {
+                stubF = FullFunction {
+                    defId: (*fRef).defId, header: clone((*fRef).header), meta: clone((*fRef).meta),
+                    spec: [], env: [], locals: [], loops: [], blocks: []
+                };
+                program.functions.set(fi, stubF);
+            };
+        };
+    };
+    program.entry = noFunction();
     needs = appendCopyNeeds(needs, &entry.needs); dispatch = appendDispatch(dispatch, &entry.dispatch); used = genericClosure(&program, &sources, clone(always));
     owners = HashSet::new();
     recordable = [];
@@ -2460,12 +2623,12 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
                 if !morePossible {
                     program.arena = built.arena;
                     program.ownership = built.facts;
-                    out = finishCopies(program, &named, &used, roots, entry.fun, &built.made, &madeInvs, appendDispatch(dispatch, &built.dispatch));
+                    out = finishCopies(program, &named, &used, roots, entry.fun, built.made, &madeInvs, appendDispatch(dispatch, &built.dispatch));
                     out = divergingCopies(completeInstances(out));
                     return checkCopyTermination(out);
                 };
                 shell = cloneProgramForFinish(&program, &sources.bounded, &sources.lifted, clone(built.arena), clone(built.facts));
-                out = finishCopies(shell, &named, &used, clone(roots), clone(entry.fun), &built.made, &madeInvs, appendDispatch(clone(dispatch), &built.dispatch));
+                out = finishCopies(shell, &named, &used, clone(roots), clone(entry.fun), clone(built.made), &madeInvs, appendDispatch(clone(dispatch), &built.dispatch));
                 out = divergingCopies(completeInstances(out));
                 idx = buildReachIndex(&out);
                 live = liveRootsWith(&out, &idx);

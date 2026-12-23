@@ -19,8 +19,8 @@ import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, ch
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings, patFields, patternLineCol };
 import elaborate::refs { CallView, assignPlaceForm, biIsCtor, biPrim, callViewOf, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isProjOwnerKey, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
-import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, templateOf, wherePredsOf };
+import elaborate::state { BoundInfo, ProjEq, StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isProjOwnerKey, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
+import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, drainPendingBoundCalls, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, templateOf, wherePredsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     nr = nodeRef(&st.nodes, s);
     if nr is Option::Some {
@@ -65,6 +65,15 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         // Dead statements are still type-checked, but cannot change a loop edge's provenance.
         st = resetBranchReferences(st, (dead as Option::Some).value);
         st.loopJumps = savedJumps;
+    };
+    if top {
+        out2 = [];
+        for s1 in &out {
+            st = finishDeferredStructInv(st, s1);
+            if st.status != 0 { return st; };
+            out2.push(st.nid);
+        };
+        out = out2;
     };
     if top && (st.ghostTypes.size() > 0 || st.ghostFns.size() > 0) {
         gInit = HashSet::new();
@@ -513,7 +522,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             return checkStatementValidationStatement(st, v);
         },
         AstStatement::StructDef { n: n, ps: ps, fs: fs, vs: vs } => {
-            return checkStatementStructDef(st, n, ps, fs, vs);
+            return checkStatementStructDef(st, top, n, ps, fs, vs);
         },
         AstStatement::EnumDef { n: n, vs: vs } => {
             return checkStatementEnumDef(st, s, n, vs);
@@ -1023,7 +1032,92 @@ fn rewriteVariantsWithNormalizedTypes(st: St, vs: Int, variantFieldTypes: &List<
     };
     st.nid = tail; return st;
 };
-fn checkStatementStructDef(st: St, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
+fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &List<String>, fieldTys: &List<Int>, invBounds: &List<BoundInfo>, invProjEqs: &List<ProjEq>, whereNode: Int, vs: Int) -> St ~ {
+    if size(listItems(&st.nodes, vs)) = 0 { st.nid = vs; return st; };
+    sizes = [];
+    types = [];
+    regions = [];
+    lifetimes = [];
+    for p in params {
+        if isTypeName(p) || isInterfaceParamName(p) { types.push(clone(p)); }
+        else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
+        else if isLifetimeParamName(p) { lifetimes.push(clone(p)); }
+        else { sizes.push(clone(p)); };
+    };
+    outerSizes = clone(st.sizeScope);
+    outerTypes = clone(st.typeScope);
+    outerRegions = clone(st.regionScope);
+    outerLifetimes = clone(st.lifetimeScope);
+    outerLtOut = clone(st.lifetimeOutlives);
+    outerTyOut = clone(st.typeOutlives);
+    outerDefChk = st.defChecking;
+    outerAB = clone(st.activeBounds);
+    outerPE = clone(st.projEqs);
+    hasInvBounds = size(invBounds) > 0;
+    savedImpls = if hasInvBounds { clone(st.impls) } else { HashSet::new() };
+    savedImplArgs = if hasInvBounds { clone(st.implArgs) } else { HashMap::new() };
+    savedImplSpecs = if hasInvBounds { clone(st.implSpecs) } else { HashMap::new() };
+    savedAssoc = if hasInvBounds { clone(st.assoc) } else { HashMap::new() };
+    savedFns = if hasInvBounds { clone(st.fns) } else { HashMap::new() };
+    savedGhostFns = if hasInvBounds { clone(st.ghostFns) } else { HashSet::new() };
+    savedBMW = if hasInvBounds { clone(st.boundMethodWhere) } else { HashMap::new() };
+    savedRefNames = if hasInvBounds { clone(st.refResultNames) } else { [] };
+    savedRefParams = if hasInvBounds { clone(st.refResultParams) } else { [] };
+    savedRefFroms = if hasInvBounds { clone(st.refResultFroms) } else { [] };
+    st.sizeScope = sizes; st.typeScope = types; st.regionScope = regions; st.lifetimeScope = lifetimes;
+    if whereNode >= 0 { st = loadOutlivesFromWhere(st, whereNode); };
+    if hasInvBounds {
+        st.activeBounds = clone(invBounds);
+        st.projEqs = clone(invProjEqs);
+        st.defChecking = true;
+        let invVis: HashSet<String> = HashSet::new();
+        for ab in clone(invBounds) {
+            if !isProjOwnerKey(&ab.p) && !isPackTypeName(&ab.p) {
+                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(ab.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                st = expandImpliedBound(st, &ab.p, st.ty, &ab.n, &ab.ts, &mut invVis, 16);
+            };
+        };
+    };
+    st = checkInvariant(st, fieldNamesList, fieldTys, vs);
+    if hasInvBounds {
+        st.activeBounds = outerAB; st.projEqs = outerPE;
+        st.defChecking = outerDefChk; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns;
+        st.ghostFns = savedGhostFns; st.boundMethodWhere = savedBMW; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms;
+    };
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions;
+    st.lifetimeScope = outerLifetimes; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
+    return st;
+};
+fn finishDeferredStructInv(st: St, s: Int) -> St ~ {
+    stmt = stmtOf(st, s);
+    if stmt is AstStatement::AttrDef {
+        ad = stmt as AstStatement::AttrDef;
+        st = finishDeferredStructInv(st, ad.s);
+        if st.status != 0 || st.nid = ad.s { st.nid = s; return st; };
+        innerNid = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: innerNid } });
+        return st;
+    };
+    if stmt is AstStatement::StructDef {
+        sd = stmt as AstStatement::StructDef;
+        if size(listItems(&st.nodes, sd.vs)) > 0 {
+            name = nameText(&st.nodes, sd.n);
+            gIdx = st.generics.lookupIndex(&name);
+            if gIdx >= 0 {
+                g = clone(*st.generics.valueRefAt(gIdx));
+                if size(&g.params) > 0 && size(&g.bounds) > 0 {
+                    st = checkGenericStructInvariant(st, &g.params, &g.names, &g.types, &g.bounds, &g.projEqs, g.whereNode, sd.vs);
+                    if st.status != 0 { return st; };
+                    newVs = st.nid;
+                    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::StructDef { n: sd.n, ps: sd.ps, fs: sd.fs, vs: newVs } });
+                    return st;
+                };
+            };
+        };
+    };
+    st.nid = s; return st;
+};
+fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     params = namesText(&st.nodes, ps);
     outerDefReg = st.currentRegion;
@@ -1047,46 +1141,13 @@ fn checkStatementStructDef(st: St, n: Int, ps: Int, fs: Int, vs: Int) -> St ~ {
             if st.status != 0 { return st; };
             outFs = st.nid;
         };
-        sizes = [];
-        types = [];
-        regions = [];
-        for p in &params {
-            if isTypeName(p) || isInterfaceParamName(p) { types.push(clone(p)); }
-            else if isRegionParamName(p) { regions.push(regionParamBase(p)); }
-            else if !isLifetimeParamName(p) { sizes.push(clone(p)); };
+        if top && size(&st.activeBounds) > 0 && size(listItems(&st.nodes, vs)) > 0 {
+            st.nid = vs;
+        } else {
+            invBs = clone(st.activeBounds);
+            invPEs = clone(st.projEqs);
+            st = checkGenericStructInvariant(st, &params, &fieldNamesList, &fieldTys, &invBs, &invPEs, 0 - 1, vs);
         };
-        outerSizes = clone(st.sizeScope);
-        outerTypes = clone(st.typeScope);
-        outerRegions = clone(st.regionScope);
-        outerDefChk = st.defChecking;
-        hasInvBounds = size(&st.activeBounds) > 0 && size(listItems(&st.nodes, vs)) > 0;
-        savedImpls = if hasInvBounds { clone(st.impls) } else { HashSet::new() };
-        savedImplArgs = if hasInvBounds { clone(st.implArgs) } else { HashMap::new() };
-        savedImplSpecs = if hasInvBounds { clone(st.implSpecs) } else { HashMap::new() };
-        savedAssoc = if hasInvBounds { clone(st.assoc) } else { HashMap::new() };
-        savedFns = if hasInvBounds { clone(st.fns) } else { HashMap::new() };
-        savedGhostFns = if hasInvBounds { clone(st.ghostFns) } else { HashSet::new() };
-        savedBMW = if hasInvBounds { clone(st.boundMethodWhere) } else { HashMap::new() };
-        savedRefNames = if hasInvBounds { clone(st.refResultNames) } else { [] };
-        savedRefParams = if hasInvBounds { clone(st.refResultParams) } else { [] };
-        savedRefFroms = if hasInvBounds { clone(st.refResultFroms) } else { [] };
-        st.sizeScope = sizes; st.typeScope = types; st.regionScope = regions;
-        if hasInvBounds {
-            st.defChecking = true;
-            let invVis: HashSet<String> = HashSet::new();
-            for ab in clone(st.activeBounds) {
-                if !isProjOwnerKey(&ab.p) && !isPackTypeName(&ab.p) {
-                    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(ab.p), args: [], n: 0, flag: false, sizes: [], types: [] });
-                    st = expandImpliedBound(st, &ab.p, st.ty, &ab.n, &ab.ts, &mut invVis, 16);
-                };
-            };
-        };
-        st = checkInvariant(st, &fieldNamesList, &fieldTys, vs);
-        if hasInvBounds {
-            st.defChecking = outerDefChk; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns;
-            st.ghostFns = savedGhostFns; st.boundMethodWhere = savedBMW; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms;
-        };
-        st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions;
     } else {
         if st.hasProjections {
             st = rewriteFieldsWithNormalizedTypes(st, fs, &fieldTys);
@@ -3104,6 +3165,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
         return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in requires/ensures contracts"));
     };
     insOutlivesRaw = extractInsOutlives(&st.nodes, ins);
+    pendingStart = size(&st.defState.pendingBoundCalls);
     st = checkValidations(st, ins);
     if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
     insNode = st.nid;
@@ -3143,9 +3205,11 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     st = checkStatements(st, false, &bodyStmts);
     st.loopJumps = outerLoop;
     if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
+    bodyTE = takeTE(&mut st);
+    st = drainPendingBoundCalls(st, pendingStart);
+    if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
     st = drainPendingOutlives(st);
     if st.status != 0 { st.lifetimeScope = outerFnLtScope; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; return st; };
-    bodyTE = takeTE(&mut st);
     checkedBodyStmts = listItems(&st.nodes, bodyTE.node);
     needLtFacts = validationsUseLifetimeOutlives(&st.nodes, ins) || stmtsUseLifetimeRebind(&st.nodes, &checkedBodyStmts);
     let entryLtFactStmts: List<Int> = [];
