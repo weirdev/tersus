@@ -1,0 +1,252 @@
+import std::env { arg };
+import std::sys::exit { rtEntryFinish };
+import data::codec::codec { Token };
+import data::defs::defs { DefKind, defBaseDef, defIdByName, emptyDefEntry };
+import data::reader::reader { tokenizeMir };
+import mir::copies::keys { sameTokens };
+import mir::full::full { FullProgram, fullAt };
+import mir::full::tokens { tokenLine };
+import mir::reader::reader { programAt };
+import mir::origins::packorigins { workerPackSites, matchingWorkerPackOrigins, workerPackOriginKeys, stableSpecializedPackSites };
+import compiler::os { execMemfd, getEnv, splitLines };
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL worker_pack_origins: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+fn mirRow<'a>(line: Str<'a>) -> List<Token> ~ {
+    s = line.toString();
+    tok = tokenizeMir(&s);
+    if tok.out is Option::Some { return (tok.out as Option::Some).value; };
+    return [];
+};
+
+fn tokenizeMirText(src: &String) -> List<List<Token>> ~ {
+    lines = splitLines(src);
+    let rows: List<List<Token>> = [];
+    for l in &lines {
+        tk = tokenizeMir(l);
+        if tk.out is Option::Some { rows.push((tk.out as Option::Some).value); };
+    };
+    return rows;
+};
+
+// Only import the fixture's dependencies so checked parsing does not retain unrelated prelude MIR.
+fn testGenericWorkerStorageViews(bin: &String) -> String ~ {
+    source = String::fromStr("import std::core::ownership { Drop };\nimport std::core::types { whole };\nstruct WorkerOwner<T> { ptr: Addr<T>, n: Int, ghost perm: Block<T> } invariant [{ affirm base(perm) = ptr; affirm whole(perm); affirm count(perm) = 0; }];\nimpl<T> Drop for WorkerOwner<T> { fn drop(self: Self) -> Int { return Addr::free(self.ptr, self.perm); }; };\nfn run() -> Int ~ {\n    (ip, ib) = Addr::alloc(1); i = WorkerOwner<Int> { ptr: ip, n: 19, perm: ib };\n    (bp, bb) = Addr::alloc(1); b = WorkerOwner<Bool> { ptr: bp, n: 23, perm: bb };\n    let first: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => i.n;\n    let second: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => b.n;\n    return first() + second();\n};\nreturn run();\n");
+    linked = execMemfd(bin, [String::fromStr("--no-prelude"), String::fromStr("mir"), String::fromStr("--ghost-data"), String::fromStr("-")], &source, true);
+    owned = execMemfd(bin, [String::fromStr("--no-prelude"), String::fromStr("owned"), String::fromStr("-")], &source, true);
+    if !linked.ok || linked.code != 0 || !owned.ok || owned.code != 0 {
+        return "could not inspect both generic worker storage views: ".concatString(&linked.stderr).concat(&owned.stderr);
+    };
+    if !linked.stdout.contains("generic \"WorkerOwner\" 1 \"T\" type 3 \"ptr\" addr param \"T\" type \"n\" int \"perm\" block param \"T\" type") {
+        return String::fromStr("linked worker owner lost its original generic permission declaration");
+    };
+    sourceMir = fullAt(tokenizeMirText(&linked.stdout));
+    runtimeMir = programAt(tokenizeMirText(&owned.stdout));
+    if sourceMir.out is Option::None || runtimeMir.out is Option::None {
+        return String::fromStr("could not parse both generic worker storage views");
+    };
+    original = (sourceMir.out as Option::Some).value;
+    runtime = (runtimeMir.out as Option::Some).value;
+    root = defIdByName(&original.defs, String::fromStr("WorkerOwner"));
+    if root < 0 { return String::fromStr("missing linked worker owner definition"); };
+    for ty in ["Int", "Bool"] {
+        n = String::fromStr("WorkerOwner<").concatStr(ty).concatStr(">");
+        sourceId = defIdByName(&original.defs, &n);
+        runtimeId = defIdByName(&runtime.defs, &n);
+        prefix = String::fromStr("struct \"").concat(&n).concatStr("\" ");
+        elem = if ty.same("Int") { "int" } else { "bool" };
+        linkedDecl = clone(prefix).concatStr("3 \"ptr\" addr ").concatStr(elem).concatStr(" \"n\" int \"perm\" block ").concatStr(elem);
+        runtimeDecl = prefix.concatStr("2 \"ptr\" addr ").concatStr(elem).concatStr(" \"n\" int\n");
+        if sourceId < 0 || runtimeId != sourceId || defBaseDef(&original.defs, sourceId) != root || defBaseDef(&runtime.defs, runtimeId) != root {
+            return "generic worker owner lost its definition lineage: ".concatString(&n);
+        };
+        if !linked.stdout.contains(linkedDecl.asStr()) || !owned.stdout.contains(runtimeDecl.asStr()) {
+            return "generic worker owner storage did not retain the permission only in linked MIR: ".concatString(&n);
+        };
+    };
+    ran = execMemfd(bin, [String::fromStr("--no-prelude"), String::fromStr("run"), String::fromStr("-")], &source, true);
+    if !ran.ok || ran.code != 0 || !ran.stdout.eqStr("42\n") {
+        return "generic worker owners did not run through native emission: ".concatString(&ran.stderr);
+    };
+    return String::new();
+};
+fn noPackOriginAtIngress(p: &FullProgram, leaf: Int, count: Int) -> Bool ~ {
+    sites = workerPackSites(p);
+    if size(&sites) != count { return false; };
+    for s in &sites {
+        if size(&s.functionLineage) > 0 && get(&s.functionLineage, 0) = leaf { return false; };
+    };
+    return true;
+};
+fn testDuplicatePackIngress(p: &FullProgram, leaf: Int, id: Int) -> String ~ {
+    if id < 0 || id >= size(&p.defs) { return String::fromStr("incomplete duplicate identity fixture"); };
+    declared = get(&p.defs, id);
+    duplicateDef = clone(p);
+    d = clone(declared);
+    d.id = size(&duplicateDef.defs);
+    duplicateDef.defs.push(d);
+    if !noPackOriginAtIngress(&duplicateDef, leaf, 1) { return String::fromStr("duplicate definition name offered a pack origin"); };
+    duplicateId = clone(p);
+    alias = clone(declared);
+    alias.canonicalName = String::fromStr("DifferentNameForTheSameId");
+    duplicateId.defs.push(alias);
+    if !noPackOriginAtIngress(&duplicateId, leaf, 1) { return String::fromStr("duplicate definition id offered a pack origin"); };
+    duplicateBody = clone(p);
+    found = false;
+    for f in &p.functions {
+        if f.defId = id { duplicateBody.functions.push(clone(f)); found = true; };
+    };
+    if !found || !noPackOriginAtIngress(&duplicateBody, leaf, 1) { return String::fromStr("duplicate function body offered a pack origin"); };
+    return String::new();
+};
+fn testBadThunkRootIngress(p: &FullProgram, leaf: Int, thunk: Int, missingBase: Bool) -> String ~ {
+    changed = clone(p);
+    if thunk < 0 || thunk >= size(&changed.defs) { return String::fromStr("incomplete thunk root fixture"); };
+    d = clone(get(&changed.defs, thunk));
+    if missingBase {
+        d.originDef = 0 - 1;
+        d.span.line = 0;
+        d.span.col = 0;
+    } else {
+        other = emptyDefEntry();
+        other.id = size(&changed.defs);
+        d.originDef = other.id;
+        other.kind = DefKind::Struct;
+        other.canonicalName = String::fromStr("NotAFunction");
+        changed.defs.push(other);
+    };
+    if thunk >= size(&changed.defs) { return String::fromStr("incomplete altered thunk root fixture"); };
+    changed.defs.set(thunk, d);
+    if !noPackOriginAtIngress(&changed, leaf, 1) { return String::fromStr("a missing-base fallback or non-function ancestor offered a pack origin"); };
+    return String::new();
+};
+fn testRootWithoutBodyIngress(p: &FullProgram, leaf: Int, thunkRoot: Int) -> String ~ {
+    absent = clone(p);
+    found = false;
+    for i in 0..size(&p.functions) {
+        f = get(&p.functions, i);
+        if f.defId = thunkRoot && i < size(&absent.functions) {
+            stub = clone(f);
+            stub.blocks = [];
+            absent.functions.set(i, stub);
+            found = true;
+        };
+    };
+    if !found || !noPackOriginAtIngress(&absent, leaf, 0) { return String::fromStr("a root without a linked body offered a pack origin"); };
+    return String::new();
+};
+fn testPackOriginRoots(p: &FullProgram, leaf: Int, thunk: Int, thunkRoot: Int) -> String ~ {
+    for missingBase in [false, true] {
+        why = testBadThunkRootIngress(p, leaf, thunk, missingBase);
+        if size(&why.bytes) > 0 { return why; };
+    };
+    return testRootWithoutBodyIngress(p, leaf, thunkRoot);
+};
+fn testWorkerPackOrigins(bin: &String, scenario: &String) -> String ~ {
+    source = String::fromStr("import std::core::ownership { NoRef, Send };\nfn packageJob<T: NoRef + Send>(x: T) -> SendClosureOnce<fn() -> T> {\n    let task: SendClosureOnce<fn() -> T> = move fn(self) -> T => x;\n    return task;\n};\nfirst = packageJob(19); second = packageJob(true);\nif second() { return first() + 23; };\nreturn first();\n");
+    linked = execMemfd(bin, [String::fromStr("--no-prelude"), String::fromStr("mir"), String::fromStr("--ghost-data"), String::fromStr("-")], &source, true);
+    if !linked.ok || linked.code != 0 { return "could not read worker pack origins: ".concatString(&linked.stderr); };
+    parsed = fullAt(tokenizeMirText(&linked.stdout));
+    if parsed.out is Option::None { return String::fromStr("could not parse linked worker pack origins"); };
+    p = (parsed.out as Option::Some).value;
+    sites = workerPackSites(&p);
+    if size(&sites) != 2 { return String::fromStr("expected distinct concrete worker pack origins and no template origin"); };
+    root = defIdByName(&p.defs, String::fromStr("packageJob"));
+    if root < 0 { return String::fromStr("missing worker producer definition"); };
+    let expected: List<String> = [];
+    for s in &sites {
+        id = defIdByName(&p.defs, &s.functionName);
+        if id < 0 || s.functionLineage != [id, root] || !(s.functionName.eqStr("packageJob[Bool]") || s.functionName.eqStr("packageJob[Int]")) {
+            return String::fromStr("pack origin was not bound to its concrete source definition and template");
+        };
+        leafText = String::fromInt(id);
+        rootText = String::fromInt(root);
+        blockText = String::fromInt(s.block);
+        rowText = tokenLine(&s.row);
+        captureText = tokenLine(&s.capture.tokens);
+        destinationText = tokenLine(&s.destination.tokens);
+        line = "pack-origin ".concatString(&s.functionName).concatStr(" def ").concat(&leafText).concatStr(" def ").concat(&rootText);
+        line = line.concatStr(" block ").concat(&blockText).concatStr(" ").concat(&rowText);
+        expected.push(line.concatStr(" | ").concat(&captureText).concatStr(" | ").concat(&destinationText).concatStr("\n"));
+    };
+    first = get(&sites, 0);
+    if size(&first.functionLineage) != 2 || size(&first.thunkLineage) != 2 { return String::fromStr("expected concrete definitions and their roots"); };
+    leaf = get(&first.functionLineage, 0);
+    thunk = get(&first.thunkLineage, 0);
+    if scenario.eqStr("duplicate-producer") { return testDuplicatePackIngress(&p, leaf, leaf); };
+    if scenario.eqStr("duplicate-thunk") { return testDuplicatePackIngress(&p, leaf, thunk); };
+    if scenario.eqStr("roots") { return testPackOriginRoots(&p, leaf, thunk, get(&first.thunkLineage, 1)); };
+    if !scenario.eqStr("retention") { return String::fromStr("unknown pack origin scenario"); };
+    dup = clone(sites);
+    dup.push(clone(first));
+    kept = stableSpecializedPackSites(&sites, &dup, []);
+    if size(&kept) != 1 || get(&kept, 0).functionLineage = first.functionLineage {
+        return String::fromStr("ambiguous observed sites must not get a pack origin");
+    };
+    projected = clone(sites);
+    if size(&projected) != 2 { return String::fromStr("missing storage projection fixture site"); };
+    projectedFirst = clone(first);
+    projectedFirst.capture.tokens = mirRow("local 2 temp none int");
+    projected.set(0, projectedFirst);
+    keyText = workerPackOriginKeys(&projected);
+    keys = splitLines(&keyText);
+    typed = matchingWorkerPackOrigins(&sites, &keys);
+    if size(&typed) != 2 { return String::fromStr("storage projection dropped a pack origin"); };
+    typedFirst = get(&typed, 0);
+    if !sameTokens(&typedFirst.capture.tokens, &first.capture.tokens) {
+        return String::fromStr("storage projection replaced the original typed operand");
+    };
+    changed = stableSpecializedPackSites(&sites, &projected, []);
+    if size(&changed) != 1 || get(&changed, 0).functionLineage = first.functionLineage {
+        return String::fromStr("a specialization that changes the operand must have no origin in this cut");
+    };
+    reused = [get(&first.functionLineage, 0)];
+    stable = stableSpecializedPackSites(&sites, &sites, &reused);
+    if size(&stable) != 1 || get(&stable, 0).functionLineage = first.functionLineage {
+        return String::fromStr("a reused specialization DefId must not inherit a pack origin");
+    };
+    trace = getEnv(String::fromStr("TERSUS_TRACE_PACK_ORIGINS"));
+    if trace.ok && trace.value.eqStr("1") {
+        for cmd in ["owned", "run"] {
+            got = execMemfd(bin, [String::fromStr("--no-prelude"), cmd.toString(), String::fromStr("-")], &source, true);
+            if !got.ok || got.code != 0 || (cmd.same("run") && !got.stdout.eqStr("42\n")) {
+                return "worker origin probe failed: ".concatString(&got.stderr);
+            };
+            for line in &expected {
+                if !got.stderr.contains(line.asStr()) { return "missing exact typed worker pack origin: ".concatString(line).concat(&got.stderr); };
+            };
+        };
+    };
+    return String::new();
+};
+
+fn testAll() -> Int ~ {
+    binArg = arg(0);
+    if binArg is Option::None { return fail(String::fromStr("missing tersus executable argument")); };
+    bin = (binArg as Option::Some).value;
+    scenarioArg = arg(1);
+    if scenarioArg is Option::Some {
+        scenario = (scenarioArg as Option::Some).value;
+        why = if scenario.eqStr("storage") { testGenericWorkerStorageViews(&bin) } else { testWorkerPackOrigins(&bin, &scenario) };
+        if size(&why.bytes) > 0 { return fail(&why); };
+        return 0;
+    };
+
+    // Checked frees keep protected mappings until exit. Give each case its own process.
+    exe = String::fromStr("/proc/self/exe");
+    noInput = String::new();
+    for scenario in ["storage", "duplicate-producer", "duplicate-thunk", "roots", "retention"] {
+        got = execMemfd(&exe, [clone(bin), scenario.toString()], &noInput, true);
+        if !got.ok || got.code != 0 {
+            return fail(String::fromStr("case ").concatStr(scenario).concatStr(" failed: ").concat(&got.stderr));
+        };
+    };
+    return 0;
+};
+
+rtEntryFinish(testAll());
