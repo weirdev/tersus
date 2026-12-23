@@ -1,14 +1,16 @@
-import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstBounds, AstEntries, AstEntry, AstInterface, AstNode, AstOptExpr, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProofs, AstSignature, AstStatement, AstStatements, AstTraitFn, AstTraitFns, AstValidations, AstWherePreds };
+import data::ast::ast { AstAssocConstraint, AstAttr, AstAttrArg, AstAttrs, AstBounds, AstEntries, AstEntry, AstExpression, AstInterface, AstNode, AstOptExpr, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProofs, AstSignature, AstStatement, AstStatements, AstTraitFn, AstTraitFns, AstValidations, AstValue, AstWherePred, AstWherePreds };
 import data::codec::codec { catStrS, catSStr, GenericArg, Region, Type, catStrings, isRegionParamName };
 import data::meta::meta { Span, localExternSymbol };
-import data::defs::defs { DefKind, FnTraitKind, LangItem, canonicalModulePath, defKindTag, defFlagsPackFull, langItemFromAttrName, splitDefPath };
+import data::reader::reader { nodeConsPair };
+import data::defs::defs { DefKind, DefEntry, FnTraitKind, LangItem, canonicalModulePath, defKindTag, defFlagsPackFull, langItemFromAttrName, splitDefPath };
 import elaborate::asyncfn { asyncAssocFutureName, asyncFutureName, asyncImplFnName, asyncSpecName, asyncStateName, emitAsyncAssocBoundsNode, emitAsyncStateStub, isAsyncDecl, isHiddenAsyncAssocName };
 import elaborate::check { functionValue, stmtOf };
+import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
 import elaborate::core { baseNameOf };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitStatements, emitType, emitTypes, emitValidations };
-import elaborate::records { fieldCodecTypes, fieldNames, fieldPubs, fromCodecs, listItems, nameText, namesText, nativeFn, nodeIn, signatureOf, superTraitRefs };
-import elaborate::state { TyKind, CtorInfo, DeclAttr, St, TraitAssocConst, TraitAssocType, Ty, addTyIn, allTrueFlags, enumGeneric, firstText, genericHasTrailingRegion, indexIn, indexInStr, isTypeName, joinWith, namedTy, notModelled, nth, protocolName, protocolStr, rParam, structGeneric, structGenericWith, tyAt, typeError, protocolIs };
-import elaborate::traits { optName, sortTexts };
+import elaborate::records { fieldCodecTypes, fieldNames, fieldPubs, fromCodecs, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs };
+import elaborate::state { TyKind, ConstInfo, CtorInfo, DeclAttr, Generic, ImplAssocConst, ImplAssocType, St, Template, TraitAssocConst, TraitAssocType, Ty, addTy, addTyIn, allTrueFlags, enumGeneric, firstText, genericHasTrailingRegion, implModuleKey, indexIn, indexInStr, isTypeName, joinWith, lookupImplOriginSlot, namedTy, noGeneric, notModelled, nth, protocolName, protocolStr, pushSizeParams, rParam, structGeneric, structGenericWith, truncateSizeScope, tyAt, typeError, protocolIs };
+import elaborate::traits { implFunctionName, optName, sortTexts };
 
 // What a module of a package brings to its own checking: its declarations predeclared, so that a definition can name a
 // type or trait declared after it (predeclareOwn), and none of its types holding itself by value (checkOwnFinite)
@@ -74,10 +76,11 @@ fn computeImplicitRegions(st: St, stmts: &List<Int>) -> St ~ {
                         ps2 = clone(params); ps2.push(String::fromStr("@$r"));
                         st.generics.insert(clone(name), structGeneric(clone(ps2), clone(fnames), []));
                         outerReg = st.currentRegion;
+                        outerSizesEx = pushSizeParams(&mut st, &params);
                         st = rParam(st, String::fromStr("$r"));
                         p9v1 = st.ty; st.currentRegion = p9v1;
                         ftys = fromCodecs(&mut st, &tycs);
-                        st.currentRegion = outerReg;
+                        st.currentRegion = outerReg; dTrEx = truncateSizeScope(&mut st, outerSizesEx);
                         stu1 = HashMap::new(); st.storeCache = stu1; stu1r = HashMap::new(); st.refWfGenCache = stu1r;
                         st.generics.insert(clone(name), structGeneric(ps2, fnames, ftys));
                         changed = true;
@@ -145,11 +148,12 @@ fn computeImplicitRegions(st: St, stmts: &List<Int>) -> St ~ {
                         ps2 = clone(params); ps2.push(String::fromStr("@$r"));
                         st.generics.insert(clone(name), enumGeneric(clone(ps2), clone(vNames), clone(vFNames), []));
                         outerReg = st.currentRegion;
+                        outerSizesGe = pushSizeParams(&mut st, &params);
                         st = rParam(st, String::fromStr("$r"));
                         p9v3 = st.ty; st.currentRegion = p9v3;
                         vFTys = [];
                         for tycs in &vFTycs { vFTys.push(fromCodecs(&mut st, tycs)); };
-                        st.currentRegion = outerReg;
+                        st.currentRegion = outerReg; dTrGe = truncateSizeScope(&mut st, outerSizesGe);
                         stu3 = HashMap::new(); st.storeCache = stu3; stu3r = HashMap::new(); st.refWfGenCache = stu3r;
                         st.generics.insert(clone(name), enumGeneric(ps2, vNames, vFNames, vFTys));
                         changed = true;
@@ -190,8 +194,10 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                 n = sd.n; ps = sd.ps; fs = sd.fs;
                 name = nameText(&st.nodes, n);
                 params = namesText(&st.nodes, ps);
+                outerPreSizes = pushSizeParams(&mut st, &params);
                 tycs = fieldCodecTypes(&st.nodes, fs);
                 fieldTypes = fromCodecs(&mut st, &tycs);
+                dTrPre = truncateSizeScope(&mut st, outerPreSizes);
                 names = fieldNames(&st.nodes, fs);
                 if size(params) = 0 {
                     stu4 = HashMap::new(); st.storeCache = stu4; stu4r = HashMap::new(); st.refWfGenCache = stu4r; st.types.insert(clone(name), [clone(name)]); st.ctors.insert(clone(name), CtorInfo { owner: clone(name), ownerTy: 0 - 1, pubFlags: fieldPubs(&st.nodes, fs), imported: false, names: names, types: fieldTypes });
@@ -232,6 +238,7 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                 ged = stmt as AstStatement::GenericEnumDef;
                 name = nameText(&st.nodes, ged.n);
                 params = namesText(&st.nodes, ged.ps);
+                outerPreESizes = pushSizeParams(&mut st, &params);
                 variantNames = [];
                 variantFieldNames = [];
                 variantFieldTypes = [];
@@ -245,6 +252,7 @@ fn predeclareOwn(st: St, stmts: &List<Int>) -> St ~ {
                         variantFieldTypes.push(fromCodecs(&mut st, &tycs));
                     };
                 };
+                dTrPreE = truncateSizeScope(&mut st, outerPreESizes);
                 stu7 = HashMap::new(); st.storeCache = stu7; stu7r = HashMap::new(); st.refWfGenCache = stu7r; st.generics.insert(clone(name), enumGeneric(params, variantNames, variantFieldNames, variantFieldTypes)); st.predeclared.insert(name);
         };
         if (stmt is AstStatement::TraitDef) {
@@ -526,7 +534,7 @@ fn breakOn(needle: &String, text: &String) -> Broken ~ {
 };
 
 // Which names are the module's own, and the rules of what its interface keeps (Interface.extractInterfaceWith)
-struct Scope { pub prefix: String, pub ownNames: List<String>, pub bounded: List<String>, pub declaredFns: List<String>, pub ownBlanketTraits: List<String> };
+struct Scope { pub prefix: String, pub ownNames: List<String>, pub bounded: List<String>, pub declaredFns: List<String>, pub ownBlanketTraits: List<String>, pub localImpls: HashSet<(String, String)> };
 impl Clone for Scope { };
 fn inModule(sc: &Scope, name: &String) -> Bool ~ {
     if startsWith(name, &sc.prefix) { return true; };
@@ -548,6 +556,8 @@ fn inModule(sc: &Scope, name: &String) -> Bool ~ {
     return false;
 };
 fn implHere(sc: &Scope, tname: &String, ty: &String) -> Bool ~ {
+    key = (clone(*tname), clone(*ty));
+    if !sc.localImpls.contains(&key) { return false; };
     base = baseNameOf(ty);
     tbase = baseNameOf(tname);
     if indexInStr(&sc.ownNames, tbase) >= 0 || indexInStr(&sc.ownNames, base) >= 0 { return true; };
@@ -626,7 +636,36 @@ fn extractInterface(st: St, storageProvider: Bool, pkg: String, modu: String, ha
     genericBoundsNode = st.nid;
     st = constsSection(st, &sc);
     constsNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Interface { value: AstInterface { pkg: nth(&first, 0), modu: nth(&first, 1), types: nth(&first, 2), ctors: nth(&first, 3), generics: nth(&first, 4), invariants: nth(&first, 5), traits: nth(&first, 6), traitParams: nth(&first, 7), functions: nth(&second, 0), impls: nth(&second, 1), assoc: nth(&second, 2), implArgs: nth(&second, 3), implBounds: nth(&second, 4), copies: nth(&second, 5), linearTypes: nth(&third, 0), drops: nth(&third, 1), axioms: nth(&third, 2), proofs: nth(&third, 3), externs: nth(&third, 4), templates: nth(&third, 5), companions: nth(&third, 6), ghostTypes: nth(&third, 7), ghostFns: nth(&third, 8), attrs: attrsNode, spans: spansNode, defs: defsNode, implAssocTypes: implAssocTypesNode, genericBounds: genericBoundsNode, consts: constsNode } }); return st;
+    st = implHeadersSection(st);
+    headersNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Interface { value: AstInterface { pkg: nth(&first, 0), modu: nth(&first, 1), types: nth(&first, 2), ctors: nth(&first, 3), generics: nth(&first, 4), invariants: nth(&first, 5), traits: nth(&first, 6), traitParams: nth(&first, 7), functions: nth(&second, 0), impls: nth(&second, 1), assoc: nth(&second, 2), implArgs: nth(&second, 3), implBounds: nth(&second, 4), copies: nth(&second, 5), linearTypes: nth(&third, 0), drops: nth(&third, 1), axioms: nth(&third, 2), proofs: nth(&third, 3), externs: nth(&third, 4), templates: nth(&third, 5), companions: nth(&third, 6), ghostTypes: nth(&third, 7), ghostFns: nth(&third, 8), attrs: attrsNode, spans: spansNode, defs: defsNode, implAssocTypes: implAssocTypesNode, genericBounds: genericBoundsNode, consts: constsNode, implHeaders: headersNode } }); return st;
+};
+fn implHeadersSection(st: St) -> St ~ {
+    d = emitIn(&mut st, AstNode::Entries { value: AstEntries::End });
+    tail = st.nid;
+    i = st.implHeaders.nextOriginId - 1;
+    if i < 0 { return st; };
+    modKey = implModuleKey(&st.defState.unitPkg, &st.defState.unitModu);
+    unitPkg = clone(st.defState.unitPkg);
+    unitModu = clone(st.defState.unitModu);
+    pkg = emitName(&mut st, unitPkg);
+    modu = emitName(&mut st, unitModu);
+    while i >= 0 [{ }] shrinks i + 1 {
+        idx = lookupImplOriginSlot(&st.implHeaders.originMods, &modKey, i);
+        if idx < 0 || idx >= size(&st.implHeaders.records) { return notModelled(st, String::fromStr("missing local impl header")); };
+        h = clone(get(&st.implHeaders.records, idx));
+        spec = emitName(&mut st, h.traitSpec);
+        owner = emitName(&mut st, h.owner);
+        method = emitName(&mut st, h.method);
+        target = emitName(&mut st, h.target);
+        entry = emitIn(&mut st, AstNode::Entry { value: AstEntry::ImplHeaderEntry {
+            originPkg: pkg, originModu: modu, originDefId: i, traitSpec: spec, ownerHead: owner, method: method,
+            selfTy: h.pattern.tyNode, traitArgs: h.pattern.argsNode, targetSym: target } });
+        tail = emitIn(&mut st, AstNode::Entries { value: AstEntries::Cons { head: entry, tail: tail } });
+        i = i - 1;
+    };
+    st.nid = tail;
+    return st;
 };
 fn constsSection(st: St, sc: &Scope) -> St ~ {
     entries = [];
@@ -691,6 +730,109 @@ fn constsSection(st: St, sc: &Scope) -> St ~ {
     };
     return emitEntries(st, &entries);
 };
+// Fold ConstEq RHS expressions to integer literals before interface serialization so const fns and transitive module consts work on import.
+fn foldConstEqExpr(st: St, eNode: Int) -> (St, Int) ~ {
+    if eNode < 0 || eNode >= size(&st.nodes) { return (st, eNode); };
+    nd = nodeIn(&st.nodes, eNode);
+    if nd is AstNode::Expression && (nd as AstNode::Expression).value is AstExpression::Val {
+        vn = nodeIn(&st.nodes, ((nd as AstNode::Expression).value as AstExpression::Val).v);
+        if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VInt { return (st, eNode); };
+    };
+    ev = evalConstExpr(&st, eNode);
+    if ev.ok && ev.val is ConstVal::CVInt {
+        st = emitConstValExpr(st, &ev.val);
+        return (st, st.nid);
+    };
+    return (st, eNode);
+};
+fn foldAssocCsConstEqs(st: St, csNode: Int) -> St ~ {
+    cur = csNode;
+    while cur >= 0 && cur < size(&st.nodes) [{ }] ~ {
+        (cid, nxt) = nodeConsPair(&get(st.nodes, cur));
+        if cid < 0 { return st; };
+        kind = 0;
+        ceN = 0 - 1;
+        ceE = 0 - 1;
+        tbBs = 0 - 1;
+        cr = nodeRef(&st.nodes, cid);
+        if cr is Option::Some {
+            cn = (cr as Option::Some).value;
+            if *cn is AstNode::AssocConstraint {
+                ac = &((*cn) as AstNode::AssocConstraint).value;
+                if *ac is AstAssocConstraint::ConstEq {
+                    kind = 1;
+                    ceN = ((*ac) as AstAssocConstraint::ConstEq).n;
+                    ceE = ((*ac) as AstAssocConstraint::ConstEq).e;
+                } else if *ac is AstAssocConstraint::TypeBound {
+                    kind = 2;
+                    tbBs = ((*ac) as AstAssocConstraint::TypeBound).bs;
+                };
+            };
+        };
+        if kind = 1 {
+            (st, folded) = foldConstEqExpr(st, ceE);
+            if folded != ceE && cid >= 0 && cid < size(&st.nodes) {
+                st.nodes.set(cid, AstNode::AssocConstraint { value: AstAssocConstraint::ConstEq { n: ceN, e: folded } });
+            };
+        } else if kind = 2 {
+            st = foldBoundsConstEqs(st, tbBs);
+        };
+        cur = nxt;
+    };
+    return st;
+};
+fn foldBoundsConstEqs(st: St, bsNode: Int) -> St ~ {
+    cur = bsNode;
+    while cur >= 0 && cur < size(&st.nodes) [{ }] ~ {
+        (bid, nxt) = nodeConsPair(&get(st.nodes, cur));
+        if bid < 0 { return st; };
+        csId = 0 - 1;
+        br = nodeRef(&st.nodes, bid);
+        if br is Option::Some {
+            bn = (br as Option::Some).value;
+            if *bn is AstNode::Bound { csId = ((*bn) as AstNode::Bound).value.cs; };
+        };
+        if csId >= 0 { st = foldAssocCsConstEqs(st, csId); };
+        cur = nxt;
+    };
+    return st;
+};
+fn foldWhereConstEqs(st: St, whNode: Int) -> St ~ {
+    cur = whNode;
+    while cur >= 0 && cur < size(&st.nodes) [{ }] ~ {
+        (pid, nxt) = nodeConsPair(&get(st.nodes, cur));
+        if pid < 0 { return st; };
+        kind = 0;
+        tbBs = 0 - 1;
+        ceLhs = 0 - 1;
+        ceRhs = 0 - 1;
+        pr = nodeRef(&st.nodes, pid);
+        if pr is Option::Some {
+            pn = (pr as Option::Some).value;
+            if *pn is AstNode::WherePred {
+                wp = &((*pn) as AstNode::WherePred).value;
+                if *wp is AstWherePred::TypeBound {
+                    kind = 1;
+                    tbBs = ((*wp) as AstWherePred::TypeBound).bs;
+                } else if *wp is AstWherePred::ConstEq {
+                    kind = 2;
+                    ceLhs = ((*wp) as AstWherePred::ConstEq).lhs;
+                    ceRhs = ((*wp) as AstWherePred::ConstEq).rhs;
+                };
+            };
+        };
+        if kind = 1 {
+            st = foldBoundsConstEqs(st, tbBs);
+        } else if kind = 2 {
+            (st, folded) = foldConstEqExpr(st, ceRhs);
+            if folded != ceRhs && pid >= 0 && pid < size(&st.nodes) {
+                st.nodes.set(pid, AstNode::WherePred { value: AstWherePred::ConstEq { lhs: ceLhs, rhs: folded } });
+            };
+        };
+        cur = nxt;
+    };
+    return st;
+};
 fn genericBoundsSection(st: St, sc: &Scope) -> St ~ {
     entries = [];
     nGen = st.generics.size();
@@ -700,6 +842,7 @@ fn genericBoundsSection(st: St, sc: &Scope) -> St ~ {
             whNode = (*e).value.whereNode;
             if whNode >= 0 && (inModule(sc, &(*e).key) || indexIn(&sc.ownNames, &(*e).key) >= 0) {
                 gname = clone((*e).key);
+                st = foldWhereConstEqs(st, whNode);
                 dP4v12 = emitName(&mut st, clone(gname));
                 nNode = st.nid;
                 dEm9 = emitIn(&mut st, AstNode::Entry { value: AstEntry::GenericBoundsEntry { n: nNode, wh: whNode } });
@@ -826,8 +969,6 @@ fn statementSections(st: St, elaborated: &List<Int>) -> St ~ {
     st.outs = out; return st;
 };
 
-// What decides what a module exposes: its prefix, the types and traits it declares, the impls a storage library module
-// declares, its functions with bounds and the functions it declares
 fn ownBlanketTraitsOf(st: &St, original: &List<Int>) -> List<String> ~ {
     let out: List<String> = [];
     for i in 0..size(original) {
@@ -848,7 +989,14 @@ fn scopeOf(st: &St, pkg: &String, modu: &String, hasModule: Bool, original: &Lis
     declaredFns = [];
     for s in original { for n in declaredIn(st, s) { declaredFns.push(clone(n)); }; };
     for n in &st.derivedFns { if indexIn(&declaredFns, n) < 0 { declaredFns.push(clone(n)); }; };
-    return Scope { prefix: prefix, ownNames: ownNamesOf(st, original), bounded: boundedOf(st, original), declaredFns: declaredFns, ownBlanketTraits: ownBlanketTraitsOf(st, original) };
+    // A synthesized Fn trait can be declared in more than one module. Its name alone does not establish ownership.
+    let localImpls: HashSet<(String, String)> = HashSet::new();
+    for h in &st.implHeaders.records {
+        if h.pkg = st.defState.unitPkg && h.modu = st.defState.unitModu && size(h.method.bytes) = 0 {
+            localImpls.insert((clone(h.traitSpec), clone(h.owner)));
+        };
+    };
+    return Scope { prefix: prefix, ownNames: ownNamesOf(st, original), bounded: boundedOf(st, original), declaredFns: declaredFns, ownBlanketTraits: ownBlanketTraitsOf(st, original), localImpls: localImpls };
 };
 fn boundedOf(st: &St, original: &List<Int>) -> List<String> ~ {
     bounded = [];
@@ -1190,6 +1338,27 @@ fn traitsSection(st: St, original: &List<Int>) -> St ~ {
             fsStripped = st.nid;
             st = appendHiddenTraitAssocItems(st, &name, td.items);
             itemsOut = st.nid;
+            for sid in listItems(&st.nodes, td.supers) {
+                snod = nodeIn(&st.nodes, sid);
+                if snod is AstNode::TraitRef {
+                    st = foldAssocCsConstEqs(st, (snod as AstNode::TraitRef).value.cs);
+                };
+            };
+            st = foldWhereConstEqs(st, whNode);
+            for iid in listItems(&st.nodes, itemsOut) {
+                inod = nodeIn(&st.nodes, iid);
+                if inod is AstNode::Statement && (inod as AstNode::Statement).value is AstStatement::TraitTypeDef {
+                    ttd = (inod as AstNode::Statement).value as AstStatement::TraitTypeDef;
+                    st = foldBoundsConstEqs(st, ttd.bs);
+                    st = foldWhereConstEqs(st, ttd.wh);
+                };
+            };
+            for fid in listItems(&st.nodes, fsStripped) {
+                fnod = nodeIn(&st.nodes, fid);
+                if fnod is AstNode::TraitFn {
+                    st = foldWhereConstEqs(st, (fnod as AstNode::TraitFn).value.wh);
+                };
+            };
             dP4v36 = emitName(&mut st, clone(name));
             ndEm9 = AstNode::Entry { value: AstEntry::TraitEntry { n: st.nid, supers: td.supers, wh: whNode, fs: fsStripped, items: itemsOut } }; dEm9 = emitIn(&mut st, ndEm9);
             traits = replaceKeyed(traits, Keyed { a: name, b: String::new(), node: st.nid });
@@ -1336,15 +1505,18 @@ fn copiesOf(st: &St, sc: &Scope, elaborated: &List<Int>) -> List<String> ~ {
     };
     return copies;
 };
-fn assocKept(sc: &Scope, owner: &String, fnName: &String, origins: &List<String>) -> Bool ~ {
-    ownerBase = baseNameOf(owner);
-    keep = indexInStr(&sc.ownNames, ownerBase) >= 0;
-    inherent = catStrings(catSStr(catStrS("<", clone(owner)), ">::"), clone(fnName));
+fn ownedOrigins(sc: &Scope, owner: &String, fnName: &String, origins: &List<String>) -> List<String> ~ {
+    kept = [];
     for o in origins {
-        if size(o.bytes) = 0 && indexIn(&sc.declaredFns, &inherent) >= 0 { keep = true; };
-        if size(o.bytes) > 0 && implHere(sc, o, owner) { keep = true; };
+        if size(o.bytes) = 0 {
+            target = implFunctionName(owner, o, fnName);
+            if indexIn(&sc.declaredFns, &target) >= 0 { kept.push(clone(o)); };
+        } else if implHere(sc, o, owner) {
+            // An inherited default belongs to the local impl even without a local function.
+            kept.push(clone(o));
+        };
     };
-    return keep;
+    return kept;
 };
 fn optNamesOf(st: St, names: &List<String>) -> St ~ {
     nodes = [];
@@ -1372,8 +1544,8 @@ fn assocSection(st: St, sc: &Scope) -> St ~ {
         if ai < st.assoc.size() {
             e = st.assoc.entryRef(ai);
             p = pairParts(&(*e).key);
-            if p.ok && assocKept(sc, &p.before, &p.after, &(*e).value) {
-                vals = clone((*e).value);
+            vals = ownedOrigins(sc, &p.before, &p.after, &(*e).value);
+            if p.ok && size(&vals) > 0 {
                 st = optNamesOf(st, &vals);
                 originsNode = st.nid;
                 dP4v50 = emitName(&mut st, clone(p.before));
@@ -1422,6 +1594,8 @@ fn implBoundsSection(st: St, sc: &Scope) -> St ~ {
                     dEm9 = emitIn(&mut st, AstNode::WherePreds { value: AstWherePreds::End });
                     whNode = st.nid;
                 };
+                st = foldBoundsConstEqs(st, bsNode);
+                st = foldWhereConstEqs(st, whNode);
                 dP4v54 = emitName(&mut st, clone(k0));
                 an = st.nid;
                 dP4v55 = emitName(&mut st, clone(k1));
@@ -1440,6 +1614,7 @@ fn implBoundsSection(st: St, sc: &Scope) -> St ~ {
                 wNode = (*we).value;
                 dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
                 emptyBs = st.nid;
+                st = foldWhereConstEqs(st, wNode);
                 dP4v56 = emitName(&mut st, clone(wk0));
                 an = st.nid;
                 dP4v57 = emitName(&mut st, clone(wk1));
@@ -1542,6 +1717,8 @@ fn templateEntry(st: St, name: &String, boundsNode: Int, whereNode0: Int, params
         dEm9 = emitIn(&mut st, AstNode::WherePreds { value: AstWherePreds::End });
         whNode = st.nid;
     };
+    st = foldBoundsConstEqs(st, boundsNode);
+    st = foldWhereConstEqs(st, whNode);
     dP4v61 = emitName(&mut st, clone(name));
     ndEm9 = AstNode::Entry { value: AstEntry::TemplateEntry { n: st.nid, bs: boundsNode, wh: whNode, fns: fnsNode, ret: retNode, ps: paramsNode, sig: sigNode, ins: insNode, outs: outsNode, term: termNode, body: bodyNode } }; dEm9 = emitIn(&mut st, ndEm9); return st;
 };
@@ -1755,8 +1932,14 @@ fn defsSection(st: St, sc: &Scope, pkg: &String, modu: &String, hasModule: Bool,
             };
         };
     };
-    // Functions and templates declared by this module
-    for fname in &sc.declaredFns {
+    // Closure methods need definition metadata, not a public function or template binding.
+    defFns = clone(sc.declaredFns);
+    for h in &st.implHeaders.records {
+        if h.pkg = *pkg && h.modu = modStr && size(h.method.bytes) > 0 && st.defState.closureStructs.contains(&h.owner) {
+            defFns.push(clone(h.target));
+        };
+    };
+    for fname in &defFns {
         isExt = HashSet::contains(&externSet, fname);
         fkind = DefKind::Fn;
         extSym = String::new();

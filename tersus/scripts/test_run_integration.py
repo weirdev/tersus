@@ -46,7 +46,8 @@ class ManifestTest(unittest.TestCase):
                   if arg.startswith('tests/integration/')}
         delegated = set()
         for script in ('scripts/check-flat-pattern-integration.sh',
-                       'scripts/check-owned-blocking-integration.sh'):
+                       'scripts/check-owned-blocking-integration.sh',
+                       'scripts/check-impl-header-integration.sh'):
             shell = (runner.ROOT / script).read_text()
             delegated.update(re.findall(r'tests/integration/([\w.]+)(?![\w./])', shell))
         helpers = {
@@ -55,6 +56,7 @@ class ManifestTest(unittest.TestCase):
         }
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
+            'impl_header_context.tersus',  # check-impl-header-integration.sh --with-context (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
         }
         files = {p.name for p in (runner.ROOT / 'tests/integration').iterdir() if p.is_file()}

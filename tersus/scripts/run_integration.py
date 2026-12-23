@@ -96,7 +96,10 @@ def manifest(compiler):
         Bucket('integration-proof-cache', [
             Lane(4, [python('proof_program_cache'), python('ghost_validation_modes')]),
         ]),
-        Bucket('integration-patterns-a', [Lane(4, [patterns('a')])]),
+        Bucket('integration-patterns-a', [Lane(4, [
+            patterns('a'),
+            Suite('impl-headers', ['bash', 'scripts/check-impl-header-integration.sh', compiler]),
+        ])]),
         Bucket('integration-patterns-b1', [
             Lane(2, [patterns('b1')]),
             Lane(2, [native('mir_passes_and_cli_p2', mir, entry_finish=True)]),
