@@ -68,7 +68,7 @@ CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero 
    ```sh
    python3 scripts/perf_guard.py check-ir compiler.ll frontend.ll emitter.ll t1.ll
    ```
-2. **Deterministic allocation & large-`mmap` budget (`integration-runtime`):**
+2. **Deterministic allocation & large-`mmap` budget (`integration-runtime`, `driver.tersus` + single-module corpus per-invocation check):**
    ```sh
    python3 scripts/perf_guard.py check-alloc ./tersus
    ```
@@ -78,7 +78,7 @@ CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero 
    ```
 4. **Static anti-pattern lint (<1s):**
    ```sh
-   python3 scripts/perf_guard.py lint --base origin/master
+   python3 scripts/perf_guard.py lint --base origin/master --strict-base
    ```
 5. **Local matched-hardware A/B benchmark (~60–75s default, opt-in `--bootstrap`):**
    ```sh
@@ -94,7 +94,7 @@ CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero 
 Run `bash scripts/check-f0-lower-arena.sh ./tersus` for the typed rejection cases and two exact streamed replies. The optional second argument selects another `tersus/` source root for comparison.
 
 ### Updating `bootstrap/perf_budgets.json`
-- When an optimization reduces IR size or allocations significantly, tighten the baselines/ceilings in `bootstrap/perf_budgets.json` (typical headroom: +15% on IR bytes/`llvm.memcpy`/allocs/bytes, +25% with a +3 floor on `large`).
+- When an optimization reduces IR size or allocations `> 15%` below baseline (flagged by `RATCHET NOTICE`), tighten the baselines/ceilings with `python3 scripts/perf_guard.py ratchet ./tersus --write` (passing `--ir compiler.ll frontend.ll emitter.ll tersus.ll` when IR shrank). Standard headroom: +8% on IR bytes/`llvm.memcpy`/driver allocs & bytes, +10% on corpus per-invocation allocs & bytes, +15% with a +2 floor on `large`.
 - If a feature PR legitimately needs a higher budget, update `bootstrap/perf_budgets.json` in the same PR and explain the increase in the PR summary.
 
 ## In-Process `F0`/`E0` Worker Threads

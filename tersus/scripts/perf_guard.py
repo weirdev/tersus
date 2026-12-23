@@ -143,6 +143,7 @@ def cmd_check_ir(args: argparse.Namespace) -> int:
 
     budget_failures = []
     invariant_failures = []
+    ratchet_notices = []
     rows = [
         "### Bootstrap IR Size, `llvm.memcpy` Budget & Zero-`clone.*` Invariant",
         "",
@@ -167,12 +168,18 @@ def cmd_check_ir(args: argparse.Namespace) -> int:
             budget_failures.append(f"{unit}.ll llvm.memcpy count {mc:,} > budget {b['max_memcpy']:,}")
         if not ok_cl:
             invariant_failures.append(f"{unit}.ll defines {cl} retired structural clone.* helper(s); expected 0 (no-implicit-clones invariant)")
+        if b["baseline_bytes"] > 0 and sz < b["baseline_bytes"] * 0.85:
+            ratchet_notices.append(f"{unit}.ll size {fmt_mb(sz)} ({fmt_pct(sz, b['baseline_bytes'])})")
+        if b["baseline_memcpy"] > 0 and mc < b["baseline_memcpy"] * 0.85:
+            ratchet_notices.append(f"{unit}.ll llvm.memcpy {mc:,} ({fmt_pct(mc, b['baseline_memcpy'])})")
         rows.append(
             f"| `{unit}` | {fmt_mb(sz)} | {fmt_mb(b['max_bytes'])} | {fmt_pct(sz, b['baseline_bytes'])} "
             f"| {mc:,} | {b['max_memcpy']:,} | {fmt_pct(mc, b['baseline_memcpy'])} | {cl} | {status} |"
         )
 
     md = "\n".join(rows) + "\n"
+    if ratchet_notices:
+        md += "\n> RATCHET NOTICE (>15% below baseline — run `python3 scripts/perf_guard.py ratchet ./tersus --write --ir compiler.ll frontend.ll emitter.ll tersus.ll` to tighten budgets): " + ", ".join(ratchet_notices) + "\n"
     print(md)
     append_step_summary(md)
 
@@ -187,14 +194,37 @@ def cmd_check_ir(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_check_alloc(args: argparse.Namespace) -> int:
-    budgets = load_budgets(Path(args.budgets))
-    wl = budgets["alloc_workload"]
-    tersus_bin = Path(args.tersus_bin).resolve()
-    if not tersus_bin.is_file():
-        print(f"ERROR: tersus binary not found: {tersus_bin}", file=sys.stderr)
-        return 2
+def parse_corpus_prof_output(text: str) -> dict[str, dict]:
+    """Aggregate [PROF:F0]/[PROF:E0] lines by base phase name (stripping :module suffix)."""
+    phases: dict[str, dict] = {}
+    for line in text.splitlines():
+        m = PROF_RE.match(line.strip())
+        if not m:
+            continue
+        raw_name = m.group(2)
+        base_name = raw_name.split(":", 1)[0]
+        entry = phases.setdefault(
+            base_name,
+            {"ms": 0, "allocs": None, "bytes": None, "large": None, "has_na": False, "count": 0},
+        )
+        entry["ms"] += int(m.group(3))
+        entry["count"] += 1
+        if m.group(4) is not None and not entry["has_na"]:
+            allocs = int(m.group(4))
+            nbytes = int(m.group(5))
+            large = int(m.group(7))
+            entry["allocs"] = allocs if entry["allocs"] is None else entry["allocs"] + allocs
+            entry["bytes"] = nbytes if entry["bytes"] is None else entry["bytes"] + nbytes
+            entry["large"] = large if entry["large"] is None else entry["large"] + large
+        else:
+            entry["has_na"] = True
+            entry["allocs"] = None
+            entry["bytes"] = None
+            entry["large"] = None
+    return phases
 
+
+def run_alloc_workloads(tersus_bin: Path, budgets: dict, skip_corpus: bool = False) -> tuple[dict, float, dict | None, float]:
     # Pre-warm validator and std-cache unprofiled so cold caches never emit
     # duplicate [PROF:F0]/[PROF:E0] lines inside the measured invocation.
     warm_env = os.environ.copy()
@@ -210,25 +240,54 @@ def cmd_check_alloc(args: argparse.Namespace) -> int:
         text=True,
     )
     if warm.returncode != 0:
-        print(f"ERROR: warm-up `check examples/hello.tersus` failed (rc={warm.returncode})", file=sys.stderr)
-        print(warm.stderr[-2000:], file=sys.stderr)
-        return warm.returncode
+        raise RuntimeError(f"warm-up `check examples/hello.tersus` failed (rc={warm.returncode}):\n{warm.stderr[-2000:]}")
 
     env = warm_env.copy()
     env["TERSUS_PROFILE"] = "1"
     env["TERSUS_ALLOC_STATS"] = "1"
 
+    wl = budgets["alloc_workload"]
     cmd = [str(tersus_bin), wl["command"], wl["target"]]
     t0 = time.monotonic()
     proc = subprocess.run(cmd, cwd=str(TERSUS_DIR), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     dt = time.monotonic() - t0
     if proc.returncode != 0:
-        print(f"ERROR: {' '.join(cmd)} exited with {proc.returncode}", file=sys.stderr)
-        print(proc.stderr[-2000:], file=sys.stderr)
-        return proc.returncode
-
+        raise RuntimeError(f"{' '.join(cmd)} exited with {proc.returncode}:\n{proc.stderr[-2000:]}")
     phases, _ = parse_prof_output(proc.stderr)
+
+    corpus_phases = None
+    c_dt = 0.0
+    cwl = budgets.get("corpus_workload")
+    if cwl and not skip_corpus:
+        c_env = env.copy()
+        c_env["TERSUS_VAL_WORKERS"] = str(cwl.get("workers", 1))
+        c_cmd = [str(tersus_bin)] + list(cwl["args"])
+        ct0 = time.monotonic()
+        c_proc = subprocess.run(c_cmd, cwd=str(TERSUS_DIR), env=c_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        c_dt = time.monotonic() - ct0
+        if c_proc.returncode != 0:
+            raise RuntimeError(f"{' '.join(c_cmd)} exited with {c_proc.returncode}:\n{c_proc.stderr[-2000:]}")
+        corpus_phases = parse_corpus_prof_output(c_proc.stderr)
+
+    return phases, dt, corpus_phases, c_dt
+
+
+def cmd_check_alloc(args: argparse.Namespace) -> int:
+    budgets = load_budgets(Path(args.budgets))
+    wl = budgets["alloc_workload"]
+    tersus_bin = Path(args.tersus_bin).resolve()
+    if not tersus_bin.is_file():
+        print(f"ERROR: tersus binary not found: {tersus_bin}", file=sys.stderr)
+        return 2
+
+    try:
+        phases, dt, corpus_phases, c_dt = run_alloc_workloads(tersus_bin, budgets, skip_corpus=args.skip_corpus)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     failures = []
+    ratchet_notices = []
     rows = [
         f"### Deterministic Allocation Budget (`{wl['command']} {wl['target']}`, {dt:.1f}s)",
         "",
@@ -251,13 +310,54 @@ def cmd_check_alloc(args: argparse.Namespace) -> int:
             failures.append(f"`{name}` bytes {got['bytes']:,} ({fmt_pct(got['bytes'], b['baseline_bytes'])}) > budget {b['max_bytes']:,}")
         if not ok_l:
             failures.append(f"`{name}` large allocs {got['large']} > budget {b['max_large']}")
+        if b["baseline_allocs"] > 0 and got["allocs"] < b["baseline_allocs"] * 0.85:
+            ratchet_notices.append(f"`{name}` allocs {fmt_pct(got['allocs'], b['baseline_allocs'])}")
+        if b["baseline_bytes"] > 0 and got["bytes"] < b["baseline_bytes"] * 0.85:
+            ratchet_notices.append(f"`{name}` bytes {fmt_pct(got['bytes'], b['baseline_bytes'])}")
         rows.append(
             f"| `{name}` | {got['allocs']:,} ({fmt_pct(got['allocs'], b['baseline_allocs'])}) | {b['max_allocs']:,} "
             f"| {fmt_mb(got['bytes'])} ({fmt_pct(got['bytes'], b['baseline_bytes'])}) | {fmt_mb(b['max_bytes'])} "
             f"| {got['large']} | {b['max_large']} | {status} |"
         )
 
+    cwl = budgets.get("corpus_workload")
+    if cwl and corpus_phases is not None:
+        rows.extend([
+            "",
+            f"### Corpus Per-Invocation Allocation Budget (`{' '.join(cwl['args'])}`, {c_dt:.1f}s)",
+            "",
+            "| Phase | Invocations | Allocs/inv | Budget | Bytes/inv | Budget | Status |",
+            "|---|---:|---:|---:|---:|---:|---|",
+        ])
+        for name, b in cwl["phases"].items():
+            got = corpus_phases.get(name)
+            if not got or got["allocs"] is None or got["count"] <= 0:
+                cnt_str = str(got["count"]) if got else "0"
+                val_str = "n/a" if (got and got["count"] > 0) else "missing"
+                failures.append(f"missing corpus alloc stats for phase `{name}`")
+                rows.append(f"| `{name}` | {cnt_str} | {val_str} | {b['max_allocs_per_inv']:,} | {val_str} | {fmt_mb(b['max_bytes_per_inv'])} | MISSING |")
+                continue
+            a_inv = got["allocs"] // got["count"]
+            b_inv = got["bytes"] // got["count"]
+            ok_a = a_inv <= b["max_allocs_per_inv"]
+            ok_b = b_inv <= b["max_bytes_per_inv"]
+            status = "OK" if (ok_a and ok_b) else "FAIL"
+            if not ok_a:
+                failures.append(f"corpus `{name}` allocs/inv {a_inv:,} ({fmt_pct(a_inv, b['baseline_allocs_per_inv'])}) > budget {b['max_allocs_per_inv']:,}")
+            if not ok_b:
+                failures.append(f"corpus `{name}` bytes/inv {b_inv:,} ({fmt_pct(b_inv, b['baseline_bytes_per_inv'])}) > budget {b['max_bytes_per_inv']:,}")
+            if b["baseline_allocs_per_inv"] > 0 and a_inv < b["baseline_allocs_per_inv"] * 0.85:
+                ratchet_notices.append(f"corpus `{name}` allocs/inv {fmt_pct(a_inv, b['baseline_allocs_per_inv'])}")
+            if b["baseline_bytes_per_inv"] > 0 and b_inv < b["baseline_bytes_per_inv"] * 0.85:
+                ratchet_notices.append(f"corpus `{name}` bytes/inv {fmt_pct(b_inv, b['baseline_bytes_per_inv'])}")
+            rows.append(
+                f"| `{name}` | {got['count']} | {a_inv:,} ({fmt_pct(a_inv, b['baseline_allocs_per_inv'])}) | {b['max_allocs_per_inv']:,} "
+                f"| {fmt_mb(b_inv)} ({fmt_pct(b_inv, b['baseline_bytes_per_inv'])}) | {fmt_mb(b['max_bytes_per_inv'])} | {status} |"
+            )
+
     md = "\n".join(rows) + "\n"
+    if ratchet_notices:
+        md += "\n> RATCHET NOTICE (>15% below baseline — run `python3 scripts/perf_guard.py ratchet ./tersus --write` to tighten budgets): " + ", ".join(ratchet_notices) + "\n"
     print(md)
     append_step_summary(md)
 
@@ -267,6 +367,88 @@ def cmd_check_alloc(args: argparse.Namespace) -> int:
             print(f"  - {msg}", file=sys.stderr)
         print("Update tersus/bootstrap/perf_budgets.json explicitly if this increase is intentional.", file=sys.stderr)
         return 1
+    return 0
+
+
+def round_ceiling(val: int, pct: float, step: int) -> int:
+    raw = int(val * (1.0 + pct))
+    return ((raw + step - 1) // step) * step
+
+
+def cmd_ratchet(args: argparse.Namespace) -> int:
+    budgets_path = Path(args.budgets)
+    budgets = load_budgets(budgets_path)
+    tersus_bin = Path(args.tersus_bin).resolve()
+    if not tersus_bin.is_file():
+        print(f"ERROR: tersus binary not found: {tersus_bin}", file=sys.stderr)
+        return 2
+
+    ir_pairs: list[tuple[str, Path]] = []
+    if args.ir:
+        unit_names = ("compiler", "frontend", "emitter", "tersus")
+        for unit, p_str in zip(unit_names, args.ir, strict=True):
+            p = Path(p_str)
+            if not p.is_file():
+                print(f"ERROR: missing IR file for {unit}: {p}", file=sys.stderr)
+                return 2
+            ir_pairs.append((unit, p))
+
+    try:
+        phases, _, corpus_phases, _ = run_alloc_workloads(tersus_bin, budgets, skip_corpus=False)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    sha = subprocess.run(
+        ["git", "-C", str(TERSUS_DIR.parent), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if sha:
+        budgets["baseline_commit"] = sha
+
+    for name, b in budgets["alloc_workload"]["phases"].items():
+        got = phases.get(name)
+        if not got or got["allocs"] is None:
+            print(f"ERROR: missing alloc stats for phase `{name}`", file=sys.stderr)
+            return 1
+        a = got["allocs"]
+        by = got["bytes"]
+        lg = got["large"]
+        b["baseline_allocs"] = a
+        b["max_allocs"] = round_ceiling(a, 0.08, 1000 if a < 1_000_000 else 10_000)
+        b["baseline_bytes"] = by
+        b["max_bytes"] = round_ceiling(by, 0.08, 100_000 if by < 50_000_000 else 1_000_000)
+        b["baseline_large"] = lg
+        b["max_large"] = max(lg + 2, int(lg * 1.15 + 0.999))
+
+    if "corpus_workload" in budgets and corpus_phases is not None:
+        for name, b in budgets["corpus_workload"]["phases"].items():
+            got = corpus_phases.get(name)
+            if not got or got["allocs"] is None or got["count"] <= 0:
+                print(f"ERROR: missing corpus alloc stats for phase `{name}`", file=sys.stderr)
+                return 1
+            a_inv = got["allocs"] // got["count"]
+            b_inv = got["bytes"] // got["count"]
+            b["baseline_allocs_per_inv"] = a_inv
+            b["max_allocs_per_inv"] = round_ceiling(a_inv, 0.10, 1000)
+            b["baseline_bytes_per_inv"] = b_inv
+            b["max_bytes_per_inv"] = round_ceiling(b_inv, 0.10, 100_000)
+
+    for unit, p in ir_pairs:
+        sz = p.stat().st_size
+        mc = count_memcpy(p)
+        ib = budgets["ir_units"][unit]
+        ib["baseline_bytes"] = sz
+        ib["max_bytes"] = round_ceiling(sz, 0.08, 100_000)
+        ib["baseline_memcpy"] = mc
+        ib["max_memcpy"] = round_ceiling(mc, 0.08, 100)
+
+    out_text = json.dumps(budgets, indent=2) + "\n"
+    if args.write:
+        budgets_path.write_text(out_text, encoding="utf-8")
+        print(f"Ratcheted budgets written to {budgets_path}")
+    else:
+        print(out_text)
     return 0
 
 
@@ -333,12 +515,19 @@ def cmd_summarize_unit(args: argparse.Namespace) -> int:
     return 0
 
 
-LARGE_UPDATE_RE = re.compile(r"\b(?:St|LowSt)\s*\{[^;\n]*\.\.(?:st|ls)\b")
-VAL_LARGE_UPDATE_RE = re.compile(
-    r"\b(?:ValidatorContext|ExecutionState|GoalSlice|FloatStatus|FactIndex|HullIndex|HullForm|SweepWork|EntailmentCache|LoopFrame|HullFacts|Arrival|Trunk)\s*\{[^;}\n]*\.\."
+LARGE_STRUCT_HEAD_RE = re.compile(
+    r"\b(?:St|LowSt|LS|MoveState|Program|FullProgram|CopyShared|EmitState|MirFn|Unit|Ifaces)\s*\{"
 )
-HOT_CLONE_RE = re.compile(r"\bclone\s*\(\s*(?:p\.functions|p\.types|st\.tys|st\.nodes)\s*\)")
-PAR_CALL_START_RE = re.compile(r"\bparseParallelFunctions\s*\(")
+VAL_LARGE_STRUCT_HEAD_RE = re.compile(
+    r"\b(?:ValidatorContext|ExecutionState|GoalSlice|FloatStatus|FactIndex|HullIndex|HullForm|SweepWork|EntailmentCache|LoopFrame|HullFacts|Arrival|Trunk)\s*\{"
+)
+HOT_CLONE_RE = re.compile(
+    r"\bclone\s*\(\s*(?:p\.functions|p\.types|p\.defs|st\.tys|st\.nodes|arena|nodes|stmts)\s*\)"
+)
+LOOKUP_CALL_RE = re.compile(r"(?:\bHashMap::lookup|\.\s*lookup)\s*\(")
+NONCOPY_DEFAULT_RE = re.compile(
+    r"^(?:\[\s*\]|String::new\(\)|String::fromStr\(|HashMap::new\(\)|HashSet::new\(\)|Option::None|[A-Z][A-Za-z0-9_]*\s*\{)"
+)
 
 
 def strip_strings_and_comments(line: str) -> str:
@@ -370,28 +559,70 @@ def strip_strings_and_comments(line: str) -> str:
     return "".join(out)
 
 
-def count_call_args_same_line(code: str, open_paren_idx: int) -> int | None:
-    """Return top-level argument count if the call closes on this line, else None."""
+def has_struct_spread(code: str, head_re: re.Pattern[str]) -> bool:
+    """Return True if `Type { ... ..base ... }` contains a top-level struct-update spread on this line."""
+    n = len(code)
+    for m in head_re.finditer(code):
+        # Skip function signatures (`-> Type { ... }`).
+        if code[: m.start()].rstrip().endswith("->"):
+            continue
+        depth = 1
+        i = m.end()
+        while i < n and depth > 0:
+            c = code[i]
+            if c in "{([":
+                depth += 1
+            elif c in "})]":
+                depth -= 1
+            elif depth == 1 and c == "." and i + 1 < n and code[i + 1] == ".":
+                # Spread must follow `{` or `,` (ignoring whitespace), never a range operand (`0..n`).
+                prev = code[m.end() : i].rstrip()
+                if not prev or prev.endswith(","):
+                    return True
+            i += 1
+    return False
+
+
+def extract_call_args_same_line(code: str, open_paren_idx: int) -> list[str] | None:
+    """Return top-level argument strings if the call closes on this line, else None."""
     depth = 1
     i = open_paren_idx + 1
     n = len(code)
-    commas = 0
-    has_token = False
+    args: list[str] = []
+    start = i
     while i < n and depth > 0:
         c = code[i]
         if c in "([{":
             depth += 1
-            has_token = True
         elif c in ")]}":
             depth -= 1
             if depth == 0:
-                return (commas + 1) if has_token else 0
+                tail = code[start:i].strip()
+                if tail or args:
+                    args.append(tail)
+                return args
         elif c == "," and depth == 1:
-            commas += 1
-        elif not c.isspace():
-            has_token = True
+            args.append(code[start:i].strip())
+            start = i + 1
         i += 1
     return None
+
+
+def has_noncopy_lookup(code: str) -> bool:
+    """Return True if a HashMap::lookup / .lookup call uses a heap-allocating non-Copy fallback."""
+    for m in LOOKUP_CALL_RE.finditer(code):
+        open_idx = m.end() - 1
+        args = extract_call_args_same_line(code, open_idx)
+        if not args:
+            continue
+        is_method = m.group(0).startswith(".")
+        expected_argc = 2 if is_method else 3
+        if len(args) != expected_argc:
+            continue
+        default_arg = args[-1]
+        if NONCOPY_DEFAULT_RE.match(default_arg):
+            return True
+    return False
 
 
 def check_line_antipatterns(rel_path: str, lineno: int, line: str) -> list[str]:
@@ -402,20 +633,33 @@ def check_line_antipatterns(rel_path: str, lineno: int, line: str) -> list[str]:
     if not stripped:
         return []
     issues = []
-    if rel_path.startswith("tersus/lib/elaborate/") and LARGE_UPDATE_RE.search(code):
+    if (
+        rel_path.startswith("tersus/lib/elaborate/")
+        or rel_path.startswith("tersus/lib/mir/")
+        or rel_path.startswith("tersus/compiler/")
+    ) and has_struct_spread(code, LARGE_STRUCT_HEAD_RE):
         issues.append(
-            f"{rel_path}:{lineno}: large struct `..st`/`..ls` update — prefer in-place field writes "
+            f"{rel_path}:{lineno}: large struct `..base` update — prefer in-place field writes "
             f"(`tmp = expr; st.field = tmp;`) or annotate with `// perf-lint: allow` if restoring partially moved fields"
         )
-    if rel_path.startswith("tersus/lib/validation/") and VAL_LARGE_UPDATE_RE.search(code):
+    if rel_path.startswith("tersus/lib/validation/") and has_struct_spread(code, VAL_LARGE_STRUCT_HEAD_RE):
         issues.append(
             f"{rel_path}:{lineno}: large validator struct `..base` update — prefer in-place field writes "
             f"(with `mem::replace` on partial moves) or annotate with `// perf-lint: allow`"
         )
     if (rel_path.startswith("tersus/lib/mir/") or rel_path.startswith("tersus/lib/elaborate/")) and HOT_CLONE_RE.search(code):
         issues.append(
-            f"{rel_path}:{lineno}: full table/list clone (`clone(p.functions|p.types|st.tys|st.nodes)`) — borrow by index instead "
+            f"{rel_path}:{lineno}: full table/arena clone (`clone(p.functions|p.types|p.defs|st.tys|st.nodes|arena|nodes|stmts)`) — borrow by index instead "
             f"(or annotate with `// perf-lint: allow` if required)"
+        )
+    if (
+        rel_path.startswith("tersus/lib/elaborate/")
+        or rel_path.startswith("tersus/lib/mir/")
+        or rel_path.startswith("tersus/lib/validation/")
+    ) and has_noncopy_lookup(code):
+        issues.append(
+            f"{rel_path}:{lineno}: `HashMap::lookup`/`.lookup` clones non-Copy values — use `lookupIndex` + `valueRefAt` or `lookupRef` "
+            f"(or annotate with `// perf-lint: allow` if an owned copy is required)"
         )
     return issues
 
@@ -439,6 +683,9 @@ def cmd_lint(args: argparse.Namespace) -> int:
         base_ref = args.base
         rev = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", base_ref], capture_output=True, text=True)
         if rev.returncode != 0:
+            if args.strict_base:
+                print(f"ERROR: lint base ref `{base_ref}` not present locally (--strict-base).", file=sys.stderr)
+                return 2
             print(f"lint: base ref `{base_ref}` not present locally; skipping diff-scoped lint.")
             return 0
         # Use triple-dot when a merge-base exists, falling back to two-dot for shallow CI clones.
@@ -460,7 +707,8 @@ def cmd_lint(args: argparse.Namespace) -> int:
                 if m:
                     cur_line = int(m.group(1))
             elif line.startswith("+") and not line.startswith("+++"):
-                issues.extend(check_line_antipatterns(cur_file, cur_line, line[1:]))
+                if cur_file.endswith(".tersus"):
+                    issues.extend(check_line_antipatterns(cur_file, cur_line, line[1:]))
                 cur_line += 1
 
     if issues:
@@ -607,10 +855,18 @@ def main() -> int:
     p_ir.add_argument("--budgets", default=str(DEFAULT_BUDGETS))
     p_ir.set_defaults(func=cmd_check_ir)
 
-    p_alloc = sub.add_parser("check-alloc", help="Run deterministic TERSUS_ALLOC_STATS budget check.")
+    p_alloc = sub.add_parser("check-alloc", help="Run deterministic TERSUS_ALLOC_STATS budget check (driver + corpus sample).")
     p_alloc.add_argument("tersus_bin")
     p_alloc.add_argument("--budgets", default=str(DEFAULT_BUDGETS))
+    p_alloc.add_argument("--skip-corpus", action="store_true", help="Skip the corpus per-invocation allocation check.")
     p_alloc.set_defaults(func=cmd_check_alloc)
+
+    p_ratchet = sub.add_parser("ratchet", help="Measure current binary and tighten perf_budgets.json ceilings.")
+    p_ratchet.add_argument("tersus_bin")
+    p_ratchet.add_argument("--budgets", default=str(DEFAULT_BUDGETS))
+    p_ratchet.add_argument("--ir", nargs=4, metavar=("COMPILER_LL", "FRONTEND_LL", "EMITTER_LL", "TERSUS_LL"), help="Also ratchet IR unit bytes and llvm.memcpy budgets.")
+    p_ratchet.add_argument("--write", action="store_true", help="Write updated budgets directly to --budgets.")
+    p_ratchet.set_defaults(func=cmd_ratchet)
 
     p_sum = sub.add_parser("summarize-unit", help="Summarize bootstrap unit [PROF] log and check peak RSS budget.")
     p_sum.add_argument("unit", choices=["compiler", "frontend", "emitter"])
@@ -621,6 +877,7 @@ def main() -> int:
     p_lint = sub.add_parser("lint", help="Fast static lint for compiler performance anti-patterns.")
     p_lint.add_argument("--base", default="origin/master", help="Git base ref for diff-scoped lint.")
     p_lint.add_argument("--all", action="store_true", help="Audit all files instead of only added lines vs --base.")
+    p_lint.add_argument("--strict-base", action="store_true", help="Fail instead of skipping if --base ref is missing.")
     p_lint.set_defaults(func=cmd_lint)
 
     p_ab = sub.add_parser("ab", help="Matched-hardware A/B benchmark (base binary vs head binary).")
