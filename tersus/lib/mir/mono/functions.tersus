@@ -9,10 +9,10 @@ struct MonoKey { pub name: String, pub types: List<List<Token>>, pub sizes: List
 impl Clone for MonoKey { };
 impl Eq for MonoKey { };
 
-struct MonoRedirect { pub function: FullFunction, pub needs: List<MonoKey>, pub error: String };
+struct MonoRedirect { pub function: FullFunction, pub needs: List<MonoKey>, pub unavailable: List<String>, pub error: String };
 impl Clone for MonoRedirect { };
 
-struct MonoCall { pub line: List<Token>, pub needs: List<MonoKey>, pub error: String };
+struct MonoCall { pub line: List<Token>, pub needs: List<MonoKey>, pub originComplete: Bool, pub error: String };
 impl Clone for MonoCall { };
 fn monoFind<'a>(ts: &List<Token>, word: Str<'a>) -> Int [{ }] [{ affirm return >= 0 - 1; affirm return < size(ts); }] ~ {
     for i in 0..size(ts) { if full::tokens::wordIs(ts, i, word) { return i; }; };
@@ -106,18 +106,44 @@ fn monoFunctionIndex(fs: &List<FullFunction>, name: &String) -> Int [{ }] [{ aff
     for i in 0..size(fs) { if full::tokens::textStrAt(&(*(&get(*fs, i))).header, 1).sameString(name) { return i; }; };
     return 0 - 1;
 };
-fn monoMatch(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>) -> List<MonoBinding> ~ {
-    return monoMatchWithSpan(bs, full::tokens::spanAll(pat), full::tokens::spanAll(actual), false);
+// Keep the first binding for codegen; a conflicting repeat only invalidates the witness.
+fn monoObserveBinding<'a, 'b>(bs: List<MonoBinding>, name: Str<'a>, tokens: full::tokens::TokenSpan<'b>, observe: Bool) -> List<MonoBinding> ~ {
+    if observe {
+        prior = monoLookupIndex(&bs, name);
+        if prior >= 0 && prior < size(&bs) {
+            binding = &get(bs, prior);
+            previous = &(*binding).tokens;
+            if size(previous) > 0 {
+                if !full::tokens::spanEqual(full::tokens::spanAll(previous), tokens) {
+                    bs.push(MonoBinding { name: name.toString(), tokens: full::tokens::spanToList(tokens) });
+                };
+                return bs;
+            };
+        };
+    };
+    return monoBindStrSpan(bs, name, tokens);
 };
-fn monoMatchWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'a>, actual: full::tokens::TokenSpan<'b>, ignoreReg: Bool) -> List<MonoBinding> ~ {
+fn monoObserveOwnedBinding<'a>(bs: List<MonoBinding>, name: String, tokens: full::tokens::TokenSpan<'a>, observe: Bool) -> List<MonoBinding> ~ {
+    if observe { return monoObserveBinding(bs, name.asStr(), tokens, true); };
+    return monoBindSpan(bs, name, tokens);
+};
+fn monoBindingsAgree(bs: &List<MonoBinding>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    for b in bs { if !seen.insertBorrowed(&b.name) { return false; }; };
+    return true;
+};
+fn monoMatch(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>) -> List<MonoBinding> ~ {
+    return monoMatchWithSpan(bs, full::tokens::spanAll(pat), full::tokens::spanAll(actual), false, false);
+};
+fn monoMatchWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'a>, actual: full::tokens::TokenSpan<'b>, ignoreReg: Bool, observe: Bool) -> List<MonoBinding> ~ {
     if full::tokens::spanLen(pat) = 0 || full::tokens::spanLen(actual) = 0 { return bs; };
     if full::tokens::spanWordIs(pat, 0, "param") {
         pname = full::tokens::spanTextStr(pat, 1);
-        return monoBindStrSpan(bs, pname, actual);
+        return monoObserveBinding(bs, pname, actual, observe);
     };
-    if full::tokens::spanIsSharedRefAt(pat, 0) { return monoMatchWithSpan(bs, full::tokens::spanUnwrapRef(pat), actual, true); };
-    if full::tokens::spanWordIs(pat, 0, "mutref") || full::tokens::spanWordIs(pat, 0, "lmutref") { return monoMatchWithSpan(bs, full::tokens::spanUnwrapRef(pat), actual, ignoreReg); };
-    if full::tokens::spanIsRefAt(actual, 0) { return monoMatchWithSpan(bs, pat, full::tokens::spanUnwrapRef(actual), ignoreReg); };
+    if full::tokens::spanIsSharedRefAt(pat, 0) { return monoMatchWithSpan(bs, full::tokens::spanUnwrapRef(pat), actual, true, observe); };
+    if full::tokens::spanWordIs(pat, 0, "mutref") || full::tokens::spanWordIs(pat, 0, "lmutref") { return monoMatchWithSpan(bs, full::tokens::spanUnwrapRef(pat), actual, ignoreReg, observe); };
+    if full::tokens::spanIsRefAt(actual, 0) { return monoMatchWithSpan(bs, pat, full::tokens::spanUnwrapRef(actual), ignoreReg, observe); };
     pw = full::tokens::spanTextStr(pat, 0);
     aw = full::tokens::spanTextStr(actual, 0);
     if !pw.same(aw) { return bs; };
@@ -125,11 +151,11 @@ fn monoMatchWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan
         pe = full::tokens::spanTypeEnd(pat, 1);
         ae = full::tokens::spanTypeEnd(actual, 1);
         if pe < 0 || ae < 0 { return bs; };
-        return monoMatchWithSpan(bs, full::tokens::spanSlice(pat, 1, pe), full::tokens::spanSlice(actual, 1, ae), ignoreReg);
+        return monoMatchWithSpan(bs, full::tokens::spanSlice(pat, 1, pe), full::tokens::spanSlice(actual, 1, ae), ignoreReg, observe);
     };
-    if pw.same("named") { return monoMatchNamedWithSpan(bs, pat, actual, ignoreReg); };
-    if pw.same("tuple") { return monoMatchTupleWithSpan(bs, pat, actual, ignoreReg); };
-    if pw.same("fn") || pw.same("fnc") { return monoMatchFnSpan(bs, pat, actual); };
+    if pw.same("named") { return monoMatchNamedWithSpan(bs, pat, actual, ignoreReg, observe); };
+    if pw.same("tuple") { return monoMatchTupleWithSpan(bs, pat, actual, ignoreReg, observe); };
+    if pw.same("fn") || pw.same("fnc") { return monoMatchFnSpan(bs, pat, actual, observe); };
     return bs;
 };
 fn monoRealSizeCount(snames: &List<String>) -> Int ~ {
@@ -137,22 +163,22 @@ fn monoRealSizeCount(snames: &List<String>) -> Int ~ {
     for s in snames { if !isRegionParamName(s) && !isLifetimeParamName(s) { n = n + 1; }; };
     return n;
 };
-fn monoMatchTupleWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'a>, actual: full::tokens::TokenSpan<'b>, ignoreReg: Bool) -> List<MonoBinding> ~ {
+fn monoMatchTupleWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'a>, actual: full::tokens::TokenSpan<'b>, ignoreReg: Bool, observe: Bool) -> List<MonoBinding> ~ {
     n = full::tokens::spanNumberAt(pat, 1);
     if n < 0 || n != full::tokens::spanNumberAt(actual, 1) { return bs; };
     p = 2; a = 2;
     for i in 0..n {
         pe = full::tokens::spanTypeEnd(pat, p); ae = full::tokens::spanTypeEnd(actual, a);
         if pe < 0 || ae < 0 { return bs; };
-        bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, p, pe), full::tokens::spanSlice(actual, a, ae), ignoreReg);
+        bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, p, pe), full::tokens::spanSlice(actual, a, ae), ignoreReg, observe);
         p = pe; a = ae;
     };
     return bs;
 };
 fn monoMatchNamed(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>) -> List<MonoBinding> ~ {
-    return monoMatchNamedWithSpan(bs, full::tokens::spanAll(pat), full::tokens::spanAll(actual), false);
+    return monoMatchNamedWithSpan(bs, full::tokens::spanAll(pat), full::tokens::spanAll(actual), false, false);
 };
-fn monoMatchNamedWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'a>, actual: full::tokens::TokenSpan<'b>, ignoreReg: Bool) -> List<MonoBinding> ~ {
+fn monoMatchNamedWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'a>, actual: full::tokens::TokenSpan<'b>, ignoreReg: Bool, observe: Bool) -> List<MonoBinding> ~ {
     n = full::tokens::spanNumberAt(pat, 2);
     na = full::tokens::spanNumberAt(actual, 2);
     p1 = full::tokens::spanTextStr(pat, 1); a1 = full::tokens::spanTextStr(actual, 1);
@@ -182,15 +208,17 @@ fn monoMatchNamedWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::Toke
         else if full::tokens::spanWordIs(actual, a, "interface") { ae = full::tokens::spanInterfaceEnd(actual, a + 1); };
         if pe < 0 || ae < 0 { return bs; };
         if full::tokens::spanWordIs(pat, p, "type") && full::tokens::spanWordIs(actual, a, "type") {
-            bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, p + 1, pe), full::tokens::spanSlice(actual, a + 1, ae), ignoreReg);
+            bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, p + 1, pe), full::tokens::spanSlice(actual, a + 1, ae), ignoreReg, observe);
         } else if !ignoreReg && full::tokens::spanWordIs(pat, p, "region") && full::tokens::spanWordIs(actual, a, "region") && full::tokens::spanWordIs(pat, p + 1, "rparam") {
-            bs = monoBindSpan(bs, "@".concatString(full::tokens::spanTextAt(pat, p + 2)), full::tokens::spanSlice(actual, a + 1, ae));
+            rn = "@".concatString(full::tokens::spanTextAt(pat, p + 2));
+            bs = monoObserveOwnedBinding(bs, rn, full::tokens::spanSlice(actual, a + 1, ae), observe);
         } else if full::tokens::spanWordIs(pat, p, "lifetime") && full::tokens::spanWordIs(actual, a, "lifetime") && full::tokens::spanWordIs(pat, p + 1, "lparam") {
             ln = full::tokens::spanTextStr(pat, p + 2);
-            bs = monoBindStrSpan(bs, ln, full::tokens::spanSlice(actual, a + 1, ae));
+            bs = monoObserveBinding(bs, ln, full::tokens::spanSlice(actual, a + 1, ae), observe);
         } else if full::tokens::spanWordIs(pat, p, "interface") && full::tokens::spanWordIs(actual, a, "interface") {
             if full::tokens::spanWordIs(pat, p + 1, "iparam") {
-                bs = monoBindSpan(bs, "^".concatString(full::tokens::spanTextAt(pat, p + 2)), full::tokens::spanSlice(actual, a + 1, ae));
+                inm = "^".concatString(full::tokens::spanTextAt(pat, p + 2));
+                bs = monoObserveOwnedBinding(bs, inm, full::tokens::spanSlice(actual, a + 1, ae), observe);
             } else if full::tokens::spanWordIs(pat, p + 1, "itrait") && full::tokens::spanWordIs(actual, a + 1, "itrait") {
                 pTr = full::tokens::spanTextStr(pat, p + 2); aTr = full::tokens::spanTextStr(actual, a + 2);
                 naP = full::tokens::spanNumberAt(pat, p + 3); naA = full::tokens::spanNumberAt(actual, a + 3);
@@ -199,7 +227,7 @@ fn monoMatchNamedWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::Toke
                     for k in 0..naP {
                         ppe = full::tokens::spanTypeEnd(pat, pp); aae = full::tokens::spanTypeEnd(actual, aa);
                         if ppe > pp && aae > aa {
-                            bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, pp, ppe), full::tokens::spanSlice(actual, aa, aae), ignoreReg);
+                            bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, pp, ppe), full::tokens::spanSlice(actual, aa, aae), ignoreReg, observe);
                             pp = ppe; aa = aae;
                         };
                     };
@@ -211,7 +239,7 @@ fn monoMatchNamedWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::Toke
                             if ppe > pp + 1 && aae > aa + 1 {
                                 pEqN = full::tokens::spanTextStr(pat, pp); aEqN = full::tokens::spanTextStr(actual, aa);
                                 if pEqN.same(aEqN) {
-                                    bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, pp + 1, ppe), full::tokens::spanSlice(actual, aa + 1, aae), ignoreReg);
+                                    bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, pp + 1, ppe), full::tokens::spanSlice(actual, aa + 1, aae), ignoreReg, observe);
                                 };
                                 pp = ppe; aa = aae;
                             };
@@ -224,7 +252,7 @@ fn monoMatchNamedWithSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::Toke
     };
     return bs;
 };
-fn monoMatchFnSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'a>, actual: full::tokens::TokenSpan<'b>) -> List<MonoBinding> ~ {
+fn monoMatchFnSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'a>, actual: full::tokens::TokenSpan<'b>, observe: Bool) -> List<MonoBinding> ~ {
     np = full::tokens::spanNumberAt(pat, 1); na = full::tokens::spanNumberAt(actual, 1);
     if np < 0 || na < 0 { return bs; };
     p = 2; a = 2;
@@ -243,12 +271,12 @@ fn monoMatchFnSpan<'a, 'b>(bs: List<MonoBinding>, pat: full::tokens::TokenSpan<'
         else { aStarts.push(a); aEnds.push(end); a = end; };
     };
     if p >= 0 && a >= 0 {
-        bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, p, full::tokens::spanLen(pat)), full::tokens::spanSlice(actual, a, full::tokens::spanLen(actual)), false);
+        bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, p, full::tokens::spanLen(pat)), full::tokens::spanSlice(actual, a, full::tokens::spanLen(actual)), false, observe);
     };
     minN = if np < na { np } else { na };
     for i in 0..minN {
         if i < size(&pStarts) && i < size(&pEnds) && i < size(&aStarts) && i < size(&aEnds) {
-            bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, get(&pStarts, i), get(&pEnds, i)), full::tokens::spanSlice(actual, get(&aStarts, i), get(&aEnds, i)), false);
+            bs = monoMatchWithSpan(bs, full::tokens::spanSlice(pat, get(&pStarts, i), get(&pEnds, i)), full::tokens::spanSlice(actual, get(&aStarts, i), get(&aEnds, i)), false, observe);
         };
     };
     return bs;
@@ -456,7 +484,7 @@ fn monoLocalIdByVarName(locals: &List<FullRecord>, varName: &String) -> String ~
     return String::new();
 };
 
-struct CallMatchOut { types: List<List<Token>>, regionKinds: List<String>, regionVars: List<String>, error: String };
+struct CallMatchOut { types: List<List<Token>>, regionKinds: List<String>, regionVars: List<String>, originComplete: Bool, error: String };
 impl Clone for CallMatchOut { };
 fn monoTokensUseTypeParam(ts: &List<Token>, name: &String) -> Bool ~ {
     isIf = isInterfaceParamName(name);
@@ -485,20 +513,21 @@ fn monoTargetUsesTypeParam(target: &FullFunction, name: &String) -> Bool ~ {
     };
     return false;
 };
-fn monoMatchOneArgSpan<'a, 'b>(bs: List<MonoBinding>, callerLocals: &List<FullRecord>, pat: full::tokens::TokenSpan<'a>, arg: full::tokens::TokenSpan<'b>, immBorrow: Bool) -> List<MonoBinding> ~ {
+fn monoMatchOneArgSpan<'a, 'b>(bs: List<MonoBinding>, callerLocals: &List<FullRecord>, pat: full::tokens::TokenSpan<'a>, arg: full::tokens::TokenSpan<'b>, immBorrow: Bool, observe: Bool) -> List<MonoBinding> ~ {
     if full::tokens::spanWordIs(arg, 0, "copy") || full::tokens::spanWordIs(arg, 0, "move") {
         aid = full::tokens::spanTextStr(arg, 1);
         locOpt = monoLocalInSpan(callerLocals, aid);
-        if locOpt is Option::Some { return monoMatchWithSpan(bs, pat, (locOpt as Option::Some).value, immBorrow); };
+        if locOpt is Option::Some { return monoMatchWithSpan(bs, pat, (locOpt as Option::Some).value, immBorrow, observe); };
         return bs;
     };
     if full::tokens::spanWordIs(arg, 0, "const") {
         ct = monoConstantType(arg.ts, arg.lo + 1);
-        if size(&ct) > 0 { return monoMatchWithSpan(bs, pat, full::tokens::spanAll(&ct), immBorrow); };
+        if size(&ct) > 0 { return monoMatchWithSpan(bs, pat, full::tokens::spanAll(&ct), immBorrow, observe); };
     };
     return bs;
 };
-fn monoFinishCallMatch(callerLocals: &List<FullRecord>, target: &FullFunction, bs: &List<MonoBinding>) -> CallMatchOut ~ {
+fn monoFinishCallMatch(callerLocals: &List<FullRecord>, target: &FullFunction, bs: &List<MonoBinding>, observed: Bool) -> CallMatchOut ~ {
+    originComplete = observed;
     out = [];
     err = String::new();
     tpP = monoFind(&(*target).header, "typeparams");
@@ -508,8 +537,12 @@ fn monoFinishCallMatch(callerLocals: &List<FullRecord>, target: &FullFunction, b
             tpView = full::tokens::textStrAt(&(*target).header, tpP + 2 + ti);
             bIdx = monoLookupIndex(bs, tpView);
             if bIdx >= 0 && bIdx < size(bs) && size(&get(*bs, bIdx).tokens) > 0 {
-                out.push(normalizeRlocalTokens(callerLocals, &get(*bs, bIdx).tokens));
+                raw = &get(*bs, bIdx).tokens;
+                normalized = normalizeRlocalTokens(callerLocals, raw);
+                if observed && normalized != *raw { originComplete = false; };
+                out.push(normalized);
             } else {
+                originComplete = false;
                 if !tpView.startsWith("..") && size(&err.bytes) = 0 {
                     tpOwned = tpView.toString();
                     if monoTargetUsesTypeParam(target, &tpOwned) {
@@ -531,6 +564,7 @@ fn monoFinishCallMatch(callerLocals: &List<FullRecord>, target: &FullFunction, b
             if idxTok < size(&(*target).header) {
                 snRef = &get((*target).header, idxTok).text;
                 if isRegionParamName(snRef) || isLifetimeParamName(snRef) {
+                    originComplete = false;
                     spView = (*snRef).asStr();
                     rIdx = monoLookupIndex(bs, spView);
                     if rIdx >= 0 && rIdx < size(bs) {
@@ -546,9 +580,9 @@ fn monoFinishCallMatch(callerLocals: &List<FullRecord>, target: &FullFunction, b
             };
         };
     };
-    return CallMatchOut { types: out, regionKinds: rks, regionVars: rvs, error: err };
+    return CallMatchOut { types: out, regionKinds: rks, regionVars: rvs, originComplete: originComplete && monoBindingsAgree(bs), error: err };
 };
-fn monoCallMatchInLineSpans<'a>(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, argStarts: &List<Int>, argEnds: &List<Int>, dest: Str<'a>) -> CallMatchOut ~ {
+fn monoCallMatchInLineSpans<'a>(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, argStarts: &List<Int>, argEnds: &List<Int>, dest: Str<'a>, observe: Bool) -> CallMatchOut ~ {
     bs = [];
     pP = monoFind(&(*target).header, "params");
     pN = if pP >= 0 { full::tokens::numberAt(&(*target).header, pP + 1) } else { 0 };
@@ -560,9 +594,10 @@ fn monoCallMatchInLineSpans<'a>(defs: &List<DefEntry>, callerLocals: &List<FullR
     retSpan = monoReturnSpan(target);
     destOpt = monoLocalInSpan(callerLocals, dest);
     if preserveReg && destOpt is Option::Some {
-        bs = monoMatchWithSpan(bs, retSpan, (destOpt as Option::Some).value, false);
+        bs = monoMatchWithSpan(bs, retSpan, (destOpt as Option::Some).value, false, observe);
     };
     nArgs = if size(argStarts) < size(argEnds) { size(argStarts) } else { size(argEnds) };
+    complete = observe && nArgs = pN - monoRealSizeCountHeader(&(*target).header);
     if pN > 0 {
         limit = if pN < nArgs { pN } else { nArgs };
         for i in 0..limit {
@@ -570,14 +605,23 @@ fn monoCallMatchInLineSpans<'a>(defs: &List<DefEntry>, callerLocals: &List<FullR
             immBorrow = !preserveReg && monoSectionContains(&(*target).header, bP, bN, pidView) && !monoSectionContains(&(*target).header, mbP, mbN, pidView);
             patOpt = monoLocalSpan(target, pidView);
             if patOpt is Option::Some {
-                bs = monoMatchOneArgSpan(bs, callerLocals, (patOpt as Option::Some).value, full::tokens::spanRange(line, get(argStarts, i), get(argEnds, i)), immBorrow);
+                pat = (patOpt as Option::Some).value;
+                arg = full::tokens::spanRange(line, get(argStarts, i), get(argEnds, i));
+                bs = monoMatchOneArgSpan(bs, callerLocals, pat, arg, immBorrow, observe);
+                if observe && !full::tokens::spanWordIs(arg, 0, "copy") && !full::tokens::spanWordIs(arg, 0, "move")
+                    && !(full::tokens::spanWordIs(arg, 0, "const") && full::tokens::spanWordIs(arg, 1, "bool")) {
+                    // `const int` also encodes sized integers, so it cannot witness a type binding.
+                    for at in 0..full::tokens::spanLen(pat) {
+                        if full::tokens::spanWordIs(pat, at, "param") { complete = false; };
+                    };
+                };
             };
         };
     };
     if !preserveReg && destOpt is Option::Some {
-        bs = monoMatchWithSpan(bs, retSpan, (destOpt as Option::Some).value, false);
+        bs = monoMatchWithSpan(bs, retSpan, (destOpt as Option::Some).value, false, observe);
     };
-    return monoFinishCallMatch(callerLocals, target, &bs);
+    return monoFinishCallMatch(callerLocals, target, &bs, complete);
 };
 fn monoCallMatchIn(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> CallMatchOut ~ {
     bs = [];
@@ -592,7 +636,7 @@ fn monoCallMatchIn(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, targe
     destView = dest.asStr();
     destOpt = monoLocalInSpan(callerLocals, destView);
     if preserveReg && destOpt is Option::Some {
-        bs = monoMatchWithSpan(bs, retSpan, (destOpt as Option::Some).value, false);
+        bs = monoMatchWithSpan(bs, retSpan, (destOpt as Option::Some).value, false, false);
     };
     nArgs = size(args);
     if pN > 0 {
@@ -602,14 +646,14 @@ fn monoCallMatchIn(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, targe
             immBorrow = !preserveReg && monoSectionContains(&(*target).header, bP, bN, pidView) && !monoSectionContains(&(*target).header, mbP, mbN, pidView);
             patOpt = monoLocalSpan(target, pidView);
             if patOpt is Option::Some {
-                bs = monoMatchOneArgSpan(bs, callerLocals, (patOpt as Option::Some).value, full::tokens::spanAll(get(args, i)), immBorrow);
+                bs = monoMatchOneArgSpan(bs, callerLocals, (patOpt as Option::Some).value, full::tokens::spanAll(get(args, i)), immBorrow, false);
             };
         };
     };
     if !preserveReg && destOpt is Option::Some {
-        bs = monoMatchWithSpan(bs, retSpan, (destOpt as Option::Some).value, false);
+        bs = monoMatchWithSpan(bs, retSpan, (destOpt as Option::Some).value, false, false);
     };
-    return monoFinishCallMatch(callerLocals, target, &bs);
+    return monoFinishCallMatch(callerLocals, target, &bs, false);
 };
 fn monoCallTypesIn(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, args: &List<List<Token>>, dest: &String) -> List<List<Token>> ~ {
     return monoCallMatchIn(defs, callerLocals, target, args, dest).types;
@@ -665,17 +709,17 @@ fn blockHasGenericCall(b: &FullBlock, genericIdx: &HashMap<String, Int>) -> Bool
 };
 fn monoRedirectStorage(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, callee: Int) -> MonoCall ~ {
     count = full::tokens::numberAt(line, 5);
-    if callee < 0 || callee >= size(line) || count < 1 { return MonoCall { line: clone(line), needs: [], error: String::new() }; };
+    if callee < 0 || callee >= size(line) || count < 1 { return MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() }; };
     root = full::tokens::textAt(line, 1);
     args = [[full::tokens::word(String::fromStr("copy")), full::tokens::word(clone(root))]];
     at = callee + 1;
     for i in 1..count {
         end = full::tokens::operandEnd(line, at);
-        if end <= at || end > size(line) { return MonoCall { line: clone(line), needs: [], error: String::new() }; };
+        if end <= at || end > size(line) { return MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() }; };
         args.push(full::tokens::sliceTokens(line, at, end));
         at = end;
     };
-    if at != size(line) { return MonoCall { line: clone(line), needs: [], error: String::new() }; };
+    if at != size(line) { return MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() }; };
     matched = monoCallMatchIn(defs, callerLocals, target, &args, &root);
     stSizes = [];
     hasStNonSys = false;
@@ -688,7 +732,7 @@ fn monoRedirectStorage(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, t
     };
     key = MonoKey { name: full::tokens::textAt(line, callee), types: matched.types, sizes: stSizes };
     out = clone(line); out.set(callee, full::tokens::name(monoInstanceName(key)));
-    return MonoCall { line: out, needs: [key], error: matched.error };
+    return MonoCall { line: out, needs: [key], originComplete: false, error: matched.error };
 };
 fn monoRefLocalKind(locals: &List<FullRecord>, localId: &String) -> String ~ {
     for d in locals {
@@ -809,8 +853,8 @@ fn monoResolveCallerHandle(
     if size(hl.bytes) = 0 { hl = monoFindHandleLocal(callerLocals, rk); };
     return hl;
 };
-fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, callee: Int) -> MonoCall ~ {
-    if callee < 0 || callee >= size(line) { return MonoCall { line: clone(line), needs: [], error: String::new() }; };
+fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, callee: Int, observe: Bool) -> MonoCall ~ {
+    if callee < 0 || callee >= size(line) { return MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() }; };
     capId = full::tokens::textStrAt(line, 4);
     capOpt = monoLocalInSpan(callerLocals, capId);
     pP = monoFind(&(*target).header, "params");
@@ -822,7 +866,7 @@ fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunctio
         p0Opt = monoLocalSpan(target, p0);
         if p0Opt is Option::Some {
             p0Span = full::tokens::spanUnwrapRef((p0Opt as Option::Some).value);
-            bs = monoMatchWithSpan(bs, p0Span, capSpan, false);
+            bs = monoMatchWithSpan(bs, p0Span, capSpan, false, observe);
         };
     };
     destId = full::tokens::textStrAt(line, 1);
@@ -840,18 +884,19 @@ fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunctio
                         pi = full::tokens::textStrAt(&(*target).header, pP + 2 + i + 1);
                         piOpt = monoLocalSpan(target, pi);
                         if piOpt is Option::Some {
-                            bs = monoMatchWithSpan(bs, (piOpt as Option::Some).value, full::tokens::spanSlice(destSpan, pos, e), false);
+                            bs = monoMatchWithSpan(bs, (piOpt as Option::Some).value, full::tokens::spanSlice(destSpan, pos, e), false, observe);
                         };
                     };
                     pos = e;
                 };
                 re = full::tokens::spanTypeEnd(destSpan, pos);
                 if re > pos {
-                    bs = monoMatchWithSpan(bs, monoReturnSpan(target), full::tokens::spanSlice(destSpan, pos, re), false);
+                    bs = monoMatchWithSpan(bs, monoReturnSpan(target), full::tokens::spanSlice(destSpan, pos, re), false, observe);
                 };
             };
         };
     };
+    complete = observe && monoSectionCount(&(*target).header, "sizeparams") = 0;
     outTypes = [];
     err = String::new();
     tpP = monoFind(&(*target).header, "typeparams");
@@ -863,6 +908,7 @@ fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunctio
             if bIdx >= 0 && bIdx < size(&bs) && size(&get(bs, bIdx).tokens) > 0 {
                 outTypes.push(clone(get(&bs, bIdx).tokens));
             } else {
+                complete = false;
                 if !tView.startsWith("..") && size(&err.bytes) = 0 {
                     tOwned = tView.toString();
                     if monoTargetUsesTypeParam(target, &tOwned) {
@@ -876,7 +922,7 @@ fn monoRedirectPackClosure(callerLocals: &List<FullRecord>, target: &FullFunctio
     };
     key = MonoKey { name: full::tokens::textAt(line, callee), types: outTypes, sizes: [] };
     out = clone(line); out.set(callee, full::tokens::name(monoInstanceName(key)));
-    return MonoCall { line: out, needs: [key], error: err };
+    return MonoCall { line: out, needs: [key], originComplete: complete && monoBindingsAgree(&bs), error: err };
 };
 fn monoRealSizeCountHeader(header: &List<Token>) -> Int ~ {
     spP = monoFind(header, "sizeparams");
@@ -893,14 +939,14 @@ fn monoRealSizeCountHeader(header: &List<Token>) -> Int ~ {
     };
     return n;
 };
-fn monoRedirectCallAt(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, varStack: &List<MonoBinding>, handleStack: &List<MonoBinding>, pendingHints: &List<String>, skipTypeRegs: &HashSet<String>, target: &FullFunction, line: &List<Token>) -> MonoCall ~ {
+fn monoRedirectCallAt(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, varStack: &List<MonoBinding>, handleStack: &List<MonoBinding>, pendingHints: &List<String>, skipTypeRegs: &HashSet<String>, target: &FullFunction, line: &List<Token>, observe: Bool) -> MonoCall ~ {
     pcat = monoPackClosureCalleeAt(line);
-    if pcat >= 0 { return monoRedirectPackClosure(callerLocals, target, line, pcat); };
+    if pcat >= 0 { return monoRedirectPackClosure(callerLocals, target, line, pcat, observe); };
     callee = monoStorageCalleeAt(line);
     if callee >= 0 { return monoRedirectStorage(defs, callerLocals, target, line, callee); };
-    if size(line) < 5 { return MonoCall { line: clone(line), needs: [], error: String::new() }; };
+    if size(line) < 5 { return MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() }; };
     count = full::tokens::numberAt(line, 4);
-    if count < 0 { return MonoCall { line: clone(line), needs: [], error: String::new() }; };
+    if count < 0 { return MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() }; };
     ns = monoRealSizeCountHeader(&(*target).header);
     kept = count - ns; if kept < 0 { kept = 0; };
     let argStarts: List<Int> = List::withCapacity(kept);
@@ -908,14 +954,14 @@ fn monoRedirectCallAt(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, va
     sizes = []; at = 5;
     for i in 0..count {
         end = full::tokens::operandEnd(line, at);
-        if end < 0 { return MonoCall { line: clone(line), needs: [], error: String::new() }; };
+        if end < 0 { return MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() }; };
         if i < kept { argStarts.push(at); argEnds.push(end); }
-        else { if !full::tokens::wordIs(line, at, "const") || !full::tokens::wordIs(line, at + 1, "int") { return MonoCall { line: clone(line), needs: [], error: String::new() }; }; sizes.push(full::tokens::textAt(line, at + 2)); };
+        else { if !full::tokens::wordIs(line, at, "const") || !full::tokens::wordIs(line, at + 1, "int") { return MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() }; }; sizes.push(full::tokens::textAt(line, at + 2)); };
         at = end;
     };
     name = full::tokens::textAt(line, 3);
     destView = full::tokens::textStrAt(line, at);
-    matched = monoCallMatchInLineSpans(defs, callerLocals, target, line, &argStarts, &argEnds, destView);
+    matched = monoCallMatchInLineSpans(defs, callerLocals, target, line, &argStarts, &argEnds, destView, observe);
     effKinds = [];
     effVars = [];
     for ri in 0..size(&matched.regionKinds) {
@@ -1009,7 +1055,7 @@ fn monoRedirectCallAt(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, va
     };
     for harg in &extraHandleArgs { d1 = full::tokens::appendTokensInto(&mut out, harg); };
     d2 = full::tokens::spanCopyInto(&mut out, full::tokens::spanRange(line, at, size(line)));
-    return MonoCall { line: out, needs: [key], error: matched.error };
+    return MonoCall { line: out, needs: [key], originComplete: matched.originComplete, error: matched.error };
 };
 fn blockHasRegionHint(b: &FullBlock) -> Bool ~ {
     for line in &b.lines {
@@ -1058,14 +1104,16 @@ fn monoCollectFnValueNeeds(b: &FullBlock, genericsOnly: &List<FullFunction>, gen
     };
     return needs;
 };
-fn monoRedirectWith(defs: &List<DefEntry>, function: FullFunction, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, skipTypeRegs: &HashSet<String>) -> MonoRedirect ~ {
+fn monoRedirectWith(defs: &List<DefEntry>, function: FullFunction, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, skipTypeRegs: &HashSet<String>, observe: Bool) -> MonoRedirect ~ {
     needs = [];
     for b0 in &function.blocks {
         needs = monoCollectFnValueNeeds(b0, genericsOnly, genericIdx, needs);
     };
+    unavailable = [];
+    if observe { for key in &needs { unavailable.push(clone(key.name)); }; };
     hasAny = false;
     for b in &function.blocks { if blockHasGenericCall(b, genericIdx) || blockHasRegionHint(b) { hasAny = true; }; };
-    if !hasAny { return MonoRedirect { function: function, needs: needs, error: String::new() }; };
+    if !hasAny { return MonoRedirect { function: function, needs: needs, unavailable: unavailable, error: String::new() }; };
     locals = function.locals;
     blocks = function.blocks;
     err = String::new();
@@ -1105,8 +1153,9 @@ fn monoRedirectWith(defs: &List<DefEntry>, function: FullFunction, genericsOnly:
                 if hasCall {
                     idx = monoCallTarget(line, genericIdx);
                     if idx >= 0 && idx < size(genericsOnly) {
-                        result = monoRedirectCallAt(defs, &locals, &varStack, &handleStack, &pendingHints, skipTypeRegs, get(genericsOnly, idx), line);
+                        result = monoRedirectCallAt(defs, &locals, &varStack, &handleStack, &pendingHints, skipTypeRegs, get(genericsOnly, idx), line, observe);
                         if size(err.bytes) = 0 && size(result.error.bytes) > 0 { err = clone(result.error); };
+                        if observe && !result.originComplete { unavailable.push(full::tokens::textAt(&get(genericsOnly, idx).header, 1)); };
                         for key in result.needs { needs.push(clone(key)); };
                         lines.push(result.line);
                     } else {
@@ -1122,7 +1171,7 @@ fn monoRedirectWith(defs: &List<DefEntry>, function: FullFunction, genericsOnly:
             newBlocks.push(clone(b));
         };
     };
-    return MonoRedirect { function: FullFunction { locals: locals, blocks: newBlocks, ..function }, needs: needs, error: err };
+    return MonoRedirect { function: FullFunction { locals: locals, blocks: newBlocks, ..function }, needs: needs, unavailable: unavailable, error: err };
 };
 fn monoRedirect(defs: &List<DefEntry>, function: FullFunction, originals: &List<FullFunction>) -> MonoRedirect ~ {
     blocks = [];
@@ -1138,10 +1187,10 @@ fn monoRedirect(defs: &List<DefEntry>, function: FullFunction, originals: &List<
         };
         blocks.push(FullBlock { lines: lines, ..b });
     };
-    return MonoRedirect { function: FullFunction { blocks: blocks, ..function }, needs: needs, error: err };
+    return MonoRedirect { function: FullFunction { blocks: blocks, ..function }, needs: needs, unavailable: [], error: err };
 };
 fn monoRedirectCall(defs: &List<DefEntry>, function: &FullFunction, originals: &List<FullFunction>, line: &List<Token>) -> MonoCall ~ {
-    unchanged = MonoCall { line: clone(line), needs: [], error: String::new() };
+    unchanged = MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() };
     if !full::tokens::wordIs(line, 0, "call") || !full::tokens::wordIs(line, 1, "const") || !full::tokens::wordIs(line, 2, "fn") { return unchanged; };
     name = full::tokens::textAt(line, 3);
     idx = monoFunctionIndex(originals, name);
@@ -1167,7 +1216,7 @@ fn monoRedirectCall(defs: &List<DefEntry>, function: &FullFunction, originals: &
     out.push(full::tokens::name(monoInstanceName(key))); out.push(full::tokens::word(String::fromInt(kept)));
     for arg in args { out = full::tokens::appendTokens(out, arg); };
     out = full::tokens::appendTokens(out, full::tokens::sliceTokens(line, at, size(line)));
-    return MonoCall { line: out, needs: [key], error: matched.error };
+    return MonoCall { line: out, needs: [key], originComplete: false, error: matched.error };
 };
 fn monoSectionTokens(label: String, values: &List<String>, quoted: Bool) -> List<Token> [{ }] [{ }] ~ {
     out = [full::tokens::word(label)]; out.push(full::tokens::word(String::fromInt(size(values))));

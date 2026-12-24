@@ -43,7 +43,7 @@ import compiler::os {
     ensureDir, execMemfd, execMemfdCapture, getCwd, getEnvStr, getExePath, isDir, isFile,
     joinPath, joinPathStr, listPackageDirectory, monotonicMs, readFileAll,
     removeTree, renamePath, sameFileOrDir, sha256BufFinish, sha256BufMaybeFlush, sha256BufNew, sha256FileStd, sha256Str, sha256String,
-    sortStrings, splitLines, startWorker, trimAscii, trimAsciiStr,
+    sortStrings, startWorker, trimAscii, trimAsciiStr,
     unlinkPath, writeFileAtomic,
     writeFileMode, callF0Worker, callE0Worker, startPersistentWorker, raiseSelfStack
 };
@@ -60,7 +60,6 @@ import compiler::proofbatch {
     verdictDirName, verdictMarkerPath, verifyBatchSchedule
 };
 import compiler::backend { BackendResult, ParsedMir12, checkEraseScope, checkVerifyScope, completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitMirForVerifyTo, emitOwnedMir1ForEmitterTo, hasAnyGenericFn, hasExpandableWrites, hasExpandableWritesFn, mergeErasedProgram, parseMir12Text, restoreMonoOwnershipText, restoreOwnershipProgram, withoutGenericProgram };
-import mir::origins::packorigins { WorkerPackSite, workerPackSites, matchingWorkerPackOrigins, printWorkerPackOrigins };
 import compiler::bootstrap::abi { assembleRuntimeCoreIr, combineUnifiedSeed };
 import compiler::bootstrap { BootstrapUnitSpec, EmitUnitOpts, StatusOut, Toolchain, bootstrapUnitEmitOpts, buildAndRunIrCaptured, combineUnifiedSeedFiles, defaultEmitUnitOpts, findBootstrapUnitSpec, isBootstrapUnitName, runtimeImportSource, statusErr, statusOk };
 import compiler::bootstrap::materialize { materializeExecutable };
@@ -364,6 +363,9 @@ fn captureEmitPrep(p: &FullProgram) -> StatusOut ~ {
 };
 fn runE0<'a>(e0: &Worker, body: &String, label: Str<'a>) -> StatusOut ~ {
     dd = maybeDumpPass("em", label, body);
+    return runE0WithoutDump(e0, body, label);
+};
+fn runE0WithoutDump<'a>(e0: &Worker, body: &String, label: Str<'a>) -> StatusOut ~ {
     res = callE0Worker(e0, body);
     if !res.ok { return statusErr("emitter worker failed during ".concat(label)); };
     if res.code != 0 {
@@ -3274,28 +3276,34 @@ fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -
 
 struct PostStorage {
     pub runtime: ParsedFull,
-    pub sourceSites: List<WorkerPackSite>
+    pub linkedForReplay: Option<Box<FullProgram>>
 };
 fn lowerToPostStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> PostStorage ~ {
     trace = getEnvStr("TERSUS_TRACE_PACK_ORIGINS");
-    let sites: List<WorkerPackSite> = [];
+    let linked: Option<Box<FullProgram>> = Option::None;
     if trace.ok && trace.value.eqStr("1") && programHasSendPack(&prog) {
         selfExe = getExePath();
-        if selfExe.ok && selfExe.value = e0.exePath { sites = workerPackSites(&prog); };
+        if selfExe.ok && selfExe.value = e0.exePath { linked = Option::Some { value: Box::new(clone(prog)) }; };
     };
-    return PostStorage { runtime: lowerRuntimeStorage(e0, prog, skipGeneralErase), sourceSites: sites };
+    return PostStorage { runtime: lowerRuntimeStorage(e0, prog, skipGeneralErase), linkedForReplay: linked };
 };
-fn traceTextPackOrigins(e0: &Worker, text: &String, source: &List<WorkerPackSite>) -> Int ~ {
-    if size(source) = 0 { return 0; };
-    prof = profEnabled();
-    tReplay = monotonicMs();
-    req = "pass pack-origin-replay\n".concatString(text);
-    out = runE0(e0, &req, "pack-origin-replay");
-    dReplay = profLog(prof, "pack_origin_replay", tReplay);
-    if !out.ok { return 0; };
-    keys = splitLines(&out.value);
-    sites = matchingWorkerPackOrigins(source, &keys);
-    return printWorkerPackOrigins(&sites);
+fn traceTextPackOrigins(e0: &Worker, text: &String, source: &Option<Box<FullProgram>>) -> Int ~ {
+    if let Option::Some { value: linked } = source {
+        prof = profEnabled();
+        tReplay = monotonicMs();
+        typed = captureFullMir(linked.borrow());
+        if !typed.ok { return 0; };
+        req = String::fromStr("pass pack-origin-replay\nprogram ");
+        d0 = pushIntDigits(&mut req, countNewlines(&typed.value));
+        d1 = req.pushByte(toByte(10));
+        d2 = req.pushStr(&typed.value);
+        d3 = req.pushStr(text);
+        // The pre-erasure witness is not part of the production pass dump.
+        out = runE0WithoutDump(e0, &req, "pack-origin-replay");
+        dReplay = profLog(prof, "pack_origin_replay", tReplay);
+        if out.ok { return out.value.printError(); };
+    };
+    return 0;
 };
 
 struct EmitOut {
@@ -3348,7 +3356,7 @@ fn parseEmitReply(raw: &String) -> EmitOut ~ {
 fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, opts: &EmitUnitOpts) -> EmitOut ~ {
     prof = profEnabled();
     post = lowerToPostStorage(e0, prog, skipGeneralErase);
-    sourceSites = post.sourceSites;
+    linked = post.linkedForReplay;
     runtime = post.runtime;
     if !runtime.ok { return emitErr(runtime.error); };
     cur = runtime.program;
@@ -3360,11 +3368,13 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     if e0.directE0 && !dumpPassE {
         vMode = if programHasPackClosure(&cur) { ValidatorMode::VerifyPackPruned } else { ValidatorMode::VerifyPruned };
         dpSer = profLog(prof, "emit_ser", tSer);
-        originKeys = String::new();
-        if size(&sourceSites) > 0 {
+        originTrace = String::new();
+        if linked is Option::Some {
             tReplay = monotonicMs();
-            replay = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::PackOriginReplay), clone(cur)));
-            if replay.ok { originKeys = replay.text; };
+            req = e0ReqProgram(e0OpcodeInt(E0Opcode::PackOriginReplay), clone(cur));
+            req.packOriginSource = linked;
+            replay = callE0Direct(req);
+            if replay.ok { originTrace = replay.text; };
             dReplay = profLog(prof, "pack_origin_replay", tReplay);
         };
         tE0 = monotonicMs();
@@ -3381,11 +3391,7 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
         ));
         dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
         if !feResp.ok { return emitErr(feResp.error); };
-        if size(&originKeys.bytes) > 0 {
-            keys = splitLines(&originKeys);
-            sites = matchingWorkerPackOrigins(&sourceSites, &keys);
-            dOrigins = printWorkerPackOrigins(&sites);
-        };
+        if size(&originTrace.bytes) > 0 { dOrigins = originTrace.printError(); };
         return EmitOut { ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted };
     };
     m = captureFullMir(&cur);
@@ -3405,7 +3411,7 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     out = runE0(e0, &req, "mono-ownership-emit");
     dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
     if !out.ok { return emitErr(out.error); };
-    dOrigins = traceTextPackOrigins(e0, &m.value, &sourceSites);
+    dOrigins = traceTextPackOrigins(e0, &m.value, &linked);
     return parseEmitReply(&out.value);
 };
 fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, trustedStd: Bool) -> EmitOut ~ {
@@ -3415,7 +3421,7 @@ fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, tru
 };
 fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
     post = lowerToPostStorage(e0, prog, skipGeneralErase);
-    sourceSites = post.sourceSites;
+    linked = post.linkedForReplay;
     runtime = post.runtime;
     if !runtime.ok { return statusErr(runtime.error); };
     cur = runtime.program;
@@ -3424,7 +3430,7 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
         if !mir.ok { return mir; };
         req = "pass mono-ownership-verify\n".concatString(&mir.value);
         owned = runE0(e0, &req, "mono-ownership-verify");
-        if owned.ok { dOrigins = traceTextPackOrigins(e0, &mir.value, &sourceSites); };
+        if owned.ok { dOrigins = traceTextPackOrigins(e0, &mir.value, &linked); };
         return owned;
     };
 
