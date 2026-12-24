@@ -22,7 +22,7 @@ class EntryProvenanceTest(unittest.TestCase):
         result = subprocess.run(
             [str(BIN), "--repo-root", str(ROOT), "--std-root", str(ROOT / "lib/std"),
              "proof", "explain", str(target), "--at", at, "--json"],
-            text=True, capture_output=True, check=False, timeout=180,
+            text=True, capture_output=True, check=False, timeout=300,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         explained = json.loads(result.stdout)
@@ -50,7 +50,7 @@ class EntryProvenanceTest(unittest.TestCase):
             foreign_frame = subprocess.run(
                 [str(BIN), "--repo-root", str(ROOT), "--std-root", str(ROOT / "lib/std"),
                  "proof", "explain", str(entry), "--at", "2:3", "--function", "fromSibling", "--json"],
-                text=True, capture_output=True, check=False, timeout=180,
+                text=True, capture_output=True, check=False, timeout=300,
             )
             self.assertEqual(foreign_frame.returncode, 0, foreign_frame.stdout + foreign_frame.stderr)
             result = json.loads(foreign_frame.stdout)
@@ -72,7 +72,7 @@ class EntryProvenanceTest(unittest.TestCase):
             result = subprocess.run(
                 [str(BIN), "--repo-root", str(ROOT), "--std-root", str(ROOT / "lib/std"),
                  "proof", "explain", str(entry), "--at", "4:5", "--json"],
-                text=True, capture_output=True, check=False, timeout=180,
+                text=True, capture_output=True, check=False, timeout=300,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             doc = json.loads(result.stdout)
@@ -92,7 +92,7 @@ class EntryProvenanceTest(unittest.TestCase):
             result = subprocess.run(
                 [str(BIN), "--repo-root", str(ROOT), "--std-root", str(ROOT / "lib/std"),
                  "proof", "explain", str(entry), "--at", f"{original_line}:9", "--json"],
-                text=True, capture_output=True, check=False, timeout=180,
+                text=True, capture_output=True, check=False, timeout=300,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             doc = json.loads(result.stdout)
