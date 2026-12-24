@@ -28,10 +28,7 @@ fi
 # Always ensure the current compiler's certified validator and std-cache are warm.
 "$compiler" check examples/hello.tersus
 
-# Deterministically resolve the certified validator binary matching `$compiler`
-# (avoiding mtime heuristics when a shared CI cache holds multiple validator-checked-* files):
-# probe with symlinks to cached objects/std-cache/validators (without verdicts-*) so
-# `$compiler check examples/hello.tersus` creates a single `verdicts-<valHash16>` dir.
+# Probe which validator+encoder namespace this compiler selects, without relying on mtimes.
 shopt -s nullglob
 PROBE_CACHE="$WORK_TMP/val-probe"
 mkdir -p "$PROBE_CACHE"
@@ -39,21 +36,26 @@ for entry in "$TERSUS_CACHE_DIR"/*.o "$TERSUS_CACHE_DIR"/std-cache-* "$TERSUS_CA
     ln -s "$entry" "$PROBE_CACHE/$(basename -- "$entry")"
 done
 TERSUS_CACHE_DIR="$PROBE_CACHE" "$compiler" check examples/hello.tersus >/dev/null
-verdict_dirs=("$PROBE_CACHE"/verdicts-*)
+verdict_dirs=("$PROBE_CACHE"/verdicts-v2-*)
 if [[ ${#verdict_dirs[@]} -ne 1 ]]; then
-    printf 'expected exactly one verdicts-<hash> dir from validator probe, found %s\n' "${#verdict_dirs[@]}" >&2
+    printf 'expected exactly one verdicts-v2 namespace from validator probe, found %s\n' "${#verdict_dirs[@]}" >&2
     exit 1
 fi
-val_hash=${verdict_dirs[0]##*/verdicts-}
+active_ns=${verdict_dirs[0]##*/verdicts-v2-}
+encoder_sha=$(sha256sum -- "$compiler" | awk '{print $1}')
 matches=()
 for cert in "$TERSUS_CACHE_DIR"/validator-checked-*.cert; do
-    if grep -Eq "^checks-v4 ${val_hash}[0-9a-f]{48}$" "$cert"; then
-        bin=${cert%.cert}
-        if [[ -x "$bin" ]]; then matches+=("$bin"); fi
+    read -r cert_version val_sha extra < "$cert" || continue
+    [[ $cert_version == checks-v5 && $val_sha =~ ^[0-9a-f]{64}$ && -z $extra ]] || continue
+    candidate_ns=$(printf 'verdict-v2\n%s\n%s' "$val_sha" "$encoder_sha" | sha256sum | awk '{print $1}')
+    [[ $candidate_ns == "$active_ns" ]] || continue
+    bin=${cert%.cert}
+    if [[ -x "$bin" && $(sha256sum -- "$bin" | awk '{print $1}') == "$val_sha" ]]; then
+        matches+=("$bin")
     fi
 done
 if [[ ${#matches[@]} -lt 1 ]]; then
-    printf 'expected at least one certified validator matching %s, found %s\n' "$val_hash" "${#matches[@]}" >&2
+    printf 'expected at least one checks-v5 validator matching namespace %s, found %s\n' "$active_ns" "${#matches[@]}" >&2
     exit 1
 fi
 VAL_BIN=${matches[0]}

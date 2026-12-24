@@ -1,8 +1,24 @@
-import std::process { id };
 import std::fs::fs { symlink };
+import std::io::io { SeekFrom, readAll };
+import std::os::linux { Memfd };
+import std::pool { FixedThreadPool, ThreadPool };
+import std::process { Command, ExitStatus, Stdio, id };
+import std::sync::channel { MpmcChannel, RecvResult };
 import std::sys::exit { rtEntryFinish };
-import compiler::os { ExecOut, MaybeString, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, joinPathStr, listDirectory, monotonicMs, readFileAll, removeTree, trimAscii, unlinkPath, writeFileMode };
 import compiler::elf { AuditResult, auditElfPath };
+import compiler::os {
+    DirListing, ExecOut, MaybeString, ReadBytes, WorkerImage,
+    ensureDir, execMemfd, execOutFromStatus, getCwd, getEnv, isDir, isFile, joinPath, joinPathStr,
+    listDirectory, monotonicMs, readFileAll, removeTree, sha256FileStd,
+    splitLines, trimAscii, unlinkPath, writeFileMode
+};
+import compiler::proofbatch {
+    BatchKind, BatchOutcome, ReconcileResult, ScheduledBatch, ScheduleCheck,
+    batchExecErr, buildScheduledBatches, buildSerialSchedule, canReusePreEncodeCache, canReuseVerdictCache,
+    computeVerdictNs, evaluateValidatorExec, publishReconciledMarkers,
+    reconcileBatchOutcomes, verdictDirName, verdictMarkerPath, verifyBatchSchedule
+};
+
 fn fail(msg: &String) -> Int ~ {
     d1 = "FAIL cache_and_seed_refusal: ".printError();
     d2 = msg.printError();
@@ -37,13 +53,843 @@ fn copyFile(src: &String, dst: &String) -> Bool ~ {
     if !rd.ok { return false; };
     return writeFileMode(dst, &rd.value, 384);
 };
+
+fn execWithProfile(exe: &String, args: &List<String>, stdinText: &String) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    let inHold: Option<Memfd> = Option::None;
+    inCfg = Stdio::null();
+    if size(&stdinText.bytes) > 0 {
+        inR = Memfd::fromString("t-prof-in", stdinText, false);
+        if inR is Result::Err { return bad; };
+        inM = inR.unwrap();
+        inCfg = Stdio::fromRawFd(inM.asRawFd());
+        inHold = Option::Some { value: inM };
+    };
+    outR = Memfd::create("t-prof-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("t-prof-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    cmd = Command::new(exe)
+        .args(args)
+        .envStr("TERSUS_PROFILE", "1")
+        .envStr("TERSUS_VAL_WORKERS", "4")
+        .stdin(inCfg)
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    st = (sr as Result::Ok).value;
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    outRead = readAll(&mut outM, 134217728);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
+};
+
+fn buildMultiFnProgram(nHelpers: Int, failIdx: Int) -> String ~ {
+    out = String::new();
+    if nHelpers < 0 { return out; };
+    for i in 0..nHelpers {
+        iStr = String::fromInt(i);
+        d0 = out.pushStrView("fn f");
+        d1 = out.pushStr(&iStr);
+        if i = failIdx {
+            d2 = out.pushStrView("(x: Int) -> Int [{ }] [{ affirm return > 0; }] { return x; };\n");
+        } else {
+            d2 = out.pushStrView("(x: Int) -> Int [{ }] [{ affirm return = x + ");
+            d3 = out.pushStr(&iStr);
+            d4 = out.pushStrView("; }] { return x + ");
+            d5 = out.pushStr(&iStr);
+            d6 = out.pushStrView("; };\n");
+        };
+    };
+    dM0 = out.pushStrView("s = 0;\n");
+    for i in 0..nHelpers {
+        iStr = String::fromInt(i);
+        dM1 = out.pushStrView("s = s + f");
+        dM2 = out.pushStr(&iStr);
+        dM3 = out.pushStrView("(1);\n");
+    };
+    dM4 = out.pushStrView("return s;\n");
+    return out;
+};
+
+fn findSingleMatchingFile(dir: &String, prefix: &String, suffix: &String) -> MaybeString ~ {
+    listing = listDirectory(dir);
+    if !listing.ok { return MaybeString { ok: false, value: String::new() }; };
+    found = String::new();
+    count = 0;
+    for f in &listing.files {
+        if f.startsWith(prefix.asStr()) && f.endsWith(suffix.asStr()) {
+            found = f.clone();
+            count = count + 1;
+        };
+    };
+    if count != 1 { return MaybeString { ok: false, value: String::new() }; };
+    return MaybeString { ok: true, value: found };
+};
+
+fn countVerdictMarkers(vDir: &String) -> (Int, Int, Int, Int) ~ {
+    listing = listDirectory(vDir);
+    if !listing.ok { return (0, 0, 0, 0); };
+    nFrame = 0;
+    nPlain = 0;
+    nMono = 0;
+    nPhys = 0;
+    for f in &listing.files {
+        if f.startsWith("prog-plain-") {
+            nPlain = nPlain + 1;
+        } else if f.startsWith("prog-mono-") {
+            nMono = nMono + 1;
+        } else if f.startsWith("phys-") {
+            nPhys = nPhys + 1;
+        } else {
+            nFrame = nFrame + 1;
+        };
+    };
+    return (nFrame, nPlain, nMono, nPhys);
+};
+
+fn copyDirFiles(srcDir: &String, dstDir: &String) -> Bool ~ {
+    if !ensureDir(dstDir) { return false; };
+    listing = listDirectory(srcDir);
+    if !listing.ok { return false; };
+    for f in &listing.files {
+        sp = joinPath(srcDir, f);
+        dp = joinPath(dstDir, f);
+        rd = readFileAll(&sp);
+        if !rd.ok || !writeFileMode(&dp, &rd.value, 384) { return false; };
+    };
+    return true;
+};
+
+fn removeProgMarkers(vDir: &String) -> Bool ~ {
+    listing = listDirectory(vDir);
+    if !listing.ok { return false; };
+    for f in &listing.files {
+        if f.startsWith("prog-") {
+            fp = joinPath(vDir, f);
+            if !unlinkPath(&fp) { return false; };
+        };
+    };
+    return true;
+};
+
+fn removeFirstNFrameMarkers(vDir: &String, limit: Int) -> Int ~ {
+    listing = listDirectory(vDir);
+    if !listing.ok { return 0; };
+    removed = 0;
+    for f in &listing.files {
+        if removed < limit && !f.startsWith("prog-") && !f.startsWith("phys-") {
+            fp = joinPath(vDir, f);
+            if unlinkPath(&fp) { removed = removed + 1; };
+        };
+    };
+    return removed;
+};
+
+fn removeAllVerdictDirs(cacheDir: &String) -> Bool ~ {
+    listing = listDirectory(cacheDir);
+    if !listing.ok { return false; };
+    for d in &listing.dirs {
+        if d.startsWith("verdicts-") {
+            dp = joinPath(cacheDir, d);
+            if !removeTree(&dp, 6) { return false; };
+        };
+    };
+    return true;
+};
+
+fn countLinesContaining(text: &String, needle: &String) -> Int ~ {
+    lines = splitLines(text);
+    cnt = 0;
+    for l in &lines {
+        if l.contains(needle.asStr()) { cnt = cnt + 1; };
+    };
+    return cnt;
+};
+
+fn markerMatchesFilter(name: &String, onlyPhys: Bool, onlyFrame: Bool) -> Bool ~ {
+    if onlyPhys { return name.startsWith("phys-"); };
+    if onlyFrame { return !name.startsWith("prog-") && !name.startsWith("phys-"); };
+    return false;
+};
+
+fn stampMarkersByFilter(vDir: &String, onlyPhys: Bool, onlyFrame: Bool, sentinel: &String) -> Int ~ {
+    listing = listDirectory(vDir);
+    if !listing.ok { return 0 - 1; };
+    stamped = 0;
+    for f in &listing.files {
+        if markerMatchesFilter(f, onlyPhys, onlyFrame) {
+            fp = joinPath(vDir, f);
+            if !writeFileMode(&fp, sentinel, 384) { return 0 - 1; };
+            stamped = stamped + 1;
+        };
+    };
+    return stamped;
+};
+
+fn verifyMarkersContentByFilter(vDir: &String, onlyPhys: Bool, onlyFrame: Bool, sentinel: &String) -> Int ~ {
+    listing = listDirectory(vDir);
+    if !listing.ok { return 0 - 1; };
+    checked = 0;
+    for f in &listing.files {
+        if markerMatchesFilter(f, onlyPhys, onlyFrame) {
+            fp = joinPath(vDir, f);
+            rd = readFileAll(&fp);
+            if !rd.ok || rd.value != *sentinel { return 0 - 1; };
+            checked = checked + 1;
+        };
+    };
+    return checked;
+};
+
+fn testUnitHelpers(tmpDir: &String) -> String ~ {
+    validOut = String::fromStr("0 0 -1 -1 -1\n0\n");
+    let names2: List<String> = [String::fromStr("fnA"), String::fromStr("fnB")];
+
+    // 1. Real ExitStatus conversion: normal-zero vs nonzero vs signal vs stopped (sig == 127)
+    eoZero = execOutFromStatus(ExitStatus::fromRaw(0), validOut.clone(), String::new());
+    if !eoZero.ok || !eoZero.exitedZero || eoZero.code != 0 {
+        return String::fromStr("ExitStatus(0) did not produce exitedZero=true, code=0");
+    };
+    boZero = evaluateValidatorExec(0, 2, &names2, &eoZero);
+    if !(boZero.kind is BatchKind::Valid) {
+        return String::fromStr("normal-zero valid verdict was not accepted");
+    };
+
+    eoNonZero = execOutFromStatus(ExitStatus::fromRaw(256), validOut.clone(), String::new());
+    if !eoNonZero.ok || eoNonZero.exitedZero || eoNonZero.code != 1 {
+        return String::fromStr("ExitStatus(256) did not produce exitedZero=false, code=1");
+    };
+    boNonZero = evaluateValidatorExec(0, 2, &names2, &eoNonZero);
+    if !(boNonZero.kind is BatchKind::ExecError) {
+        return String::fromStr("nonzero exit with valid stdout was not rejected as ExecError");
+    };
+
+    eoSig = execOutFromStatus(ExitStatus::fromRaw(9), validOut.clone(), String::new());
+    if !eoSig.ok || eoSig.exitedZero || eoSig.code != 137 {
+        return String::fromStr("ExitStatus(SIGKILL) did not produce exitedZero=false, code=137");
+    };
+    boSig = evaluateValidatorExec(0, 2, &names2, &eoSig);
+    if !(boSig.kind is BatchKind::ExecError) {
+        return String::fromStr("signal kill with valid stdout was not rejected as ExecError");
+    };
+
+    // Stopped status (sig == 127): exitCodeCompat() returns 0, but ExitStatus.success() is false!
+    eoStop1 = execOutFromStatus(ExitStatus::fromRaw(127), validOut.clone(), String::new());
+    if !eoStop1.ok || eoStop1.exitedZero || eoStop1.code != 0 {
+        return String::fromStr("ExitStatus(127) did not preserve exitedZero=false with compat code=0");
+    };
+    boStop1 = evaluateValidatorExec(0, 2, &names2, &eoStop1);
+    if !(boStop1.kind is BatchKind::ExecError) {
+        return String::fromStr("stopped status(127) with valid stdout was not rejected as ExecError");
+    };
+
+    eoStop2 = execOutFromStatus(ExitStatus::fromRaw(19 * 256 + 127), validOut.clone(), String::new());
+    if !eoStop2.ok || eoStop2.exitedZero || eoStop2.code != 0 {
+        return String::fromStr("ExitStatus(SIGSTOP) did not preserve exitedZero=false with compat code=0");
+    };
+    boStop2 = evaluateValidatorExec(0, 2, &names2, &eoStop2);
+    if !(boStop2.kind is BatchKind::ExecError) {
+        return String::fromStr("stopped status(SIGSTOP) with valid stdout was not rejected as ExecError");
+    };
+
+    // WIFCONTINUED (0xffff = 65535, sig == 127): exitCodeCompat() returns 0, ExitStatus.success() is false.
+    eoCont = execOutFromStatus(ExitStatus::fromRaw(65535), validOut.clone(), String::new());
+    if !eoCont.ok || eoCont.exitedZero || eoCont.code != 0 {
+        return String::fromStr("ExitStatus(WIFCONTINUED/65535) did not preserve exitedZero=false with compat code=0");
+    };
+    boCont = evaluateValidatorExec(0, 2, &names2, &eoCont);
+    if !(boCont.kind is BatchKind::ExecError) {
+        return String::fromStr("WIFCONTINUED status(65535) with valid stdout was not rejected as ExecError");
+    };
+
+    // Non-empty stderr and transport failure
+    eoStderr = execOutFromStatus(ExitStatus::fromRaw(0), validOut.clone(), String::fromStr("warn\n"));
+    if !(evaluateValidatorExec(0, 2, &names2, &eoStderr).kind is BatchKind::ExecError) {
+        return String::fromStr("non-empty stderr was not rejected as ExecError");
+    };
+    eoTransFail = ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: validOut.clone(), stderr: String::new() };
+    if !(evaluateValidatorExec(0, 2, &names2, &eoTransFail).kind is BatchKind::ExecError) {
+        return String::fromStr("transport failure was not rejected as ExecError");
+    };
+
+    // 2. Bad verdict indices vs valid refusal
+    eoValidBadIdx = execOutFromStatus(ExitStatus::fromRaw(0), String::fromStr("0 0 -1 -1 0\n0\n"), String::new());
+    if !(evaluateValidatorExec(0, 2, &names2, &eoValidBadIdx).kind is BatchKind::ExecError) {
+        return String::fromStr("Valid verdict with index != -1 was not rejected");
+    };
+    eoUnpNeg = execOutFromStatus(ExitStatus::fromRaw(0), String::fromStr("1 0 0 0 -1\n0\n"), String::new());
+    if !(evaluateValidatorExec(0, 2, &names2, &eoUnpNeg).kind is BatchKind::ExecError) {
+        return String::fromStr("Unproved verdict with index < 0 was not rejected");
+    };
+    eoUnpOob = execOutFromStatus(ExitStatus::fromRaw(0), String::fromStr("1 0 0 0 2\n0\n"), String::new());
+    if !(evaluateValidatorExec(0, 2, &names2, &eoUnpOob).kind is BatchKind::ExecError) {
+        return String::fromStr("Unproved verdict with index >= chunkLen was not rejected");
+    };
+    eoRefusal = execOutFromStatus(ExitStatus::fromRaw(0), String::fromStr("1 0 3 7 1\n0\n"), String::new());
+    boRef = evaluateValidatorExec(4, 2, &names2, &eoRefusal);
+    if !(boRef.kind is BatchKind::Refusal) || boRef.batchId != 4 || boRef.failLocalIdx != 1 || !boRef.failName.eqStr("fnB") || boRef.block != 3 || boRef.step != 7 {
+        return String::fromStr("valid Unproved refusal did not preserve exact frame/location");
+    };
+
+    // 3. Schedule verification (16 serial, 17 pooled, missing/dup/oob/bad batchId)
+    sched16 = buildSerialSchedule(16, 24);
+    if !verifyBatchSchedule(16, &sched16).ok || size(&sched16) != 1 {
+        return String::fromStr("serial schedule for 16 frames failed verification");
+    };
+    let ord17: List<Int> = [];
+    for k in 0..17 { ord17.push(16 - k); };
+    let starts17: List<Int> = [];
+    let ends17: List<Int> = [];
+    for k in 0..16 { starts17.push(k); ends17.push(k + 1); };
+    starts17.push(16); ends17.push(17);
+    sched17 = buildScheduledBatches(&ord17, &starts17, &ends17);
+    if !verifyBatchSchedule(17, &sched17).ok || size(&sched17) != 17 {
+        return String::fromStr("pooled schedule for 17 frames failed verification");
+    };
+
+    let badMissing: List<ScheduledBatch> = [
+        ScheduledBatch { batchId: 0, ordinals: [0] },
+        ScheduledBatch { batchId: 1, ordinals: [2] }
+    ];
+    if verifyBatchSchedule(3, &badMissing).ok {
+        return String::fromStr("schedule with missing ordinal was accepted");
+    };
+    let badDup: List<ScheduledBatch> = [
+        ScheduledBatch { batchId: 0, ordinals: [0, 1] },
+        ScheduledBatch { batchId: 1, ordinals: [1, 2] }
+    ];
+    if verifyBatchSchedule(3, &badDup).ok {
+        return String::fromStr("schedule with duplicate ordinal was accepted");
+    };
+    let badOob: List<ScheduledBatch> = [
+        ScheduledBatch { batchId: 0, ordinals: [0, 3] }
+    ];
+    if verifyBatchSchedule(2, &badOob).ok {
+        return String::fromStr("schedule with out-of-range ordinal was accepted");
+    };
+    let badId: List<ScheduledBatch> = [
+        ScheduledBatch { batchId: 1, ordinals: [0] }
+    ];
+    if verifyBatchSchedule(1, &badId).ok {
+        return String::fromStr("schedule with non-contiguous batchId was accepted");
+    };
+
+    // 4. Duplicate batchId masking a missing batch (same total count == expectedCount == 2)
+    ok0 = BatchOutcome { batchId: 0, kind: BatchKind::Valid, error: String::new(), failLocalIdx: 0 - 1, failName: String::new(), outcomeCode: 0, hintsMask: 0, block: 0 - 1, step: 0 - 1 };
+    ok1 = BatchOutcome { batchId: 1, kind: BatchKind::Valid, error: String::new(), failLocalIdx: 0 - 1, failName: String::new(), outcomeCode: 0, hintsMask: 0, block: 0 - 1, step: 0 - 1 };
+    let dupOuts: List<BatchOutcome> = [ok0.clone(), ok0.clone()];
+    recDup = reconcileBatchOutcomes(2, &dupOuts);
+    if recDup.ok || !recDup.hasExecError || size(&recDup.validBatchIds) != 0 {
+        return String::fromStr("duplicate batchId masking missing batch was not rejected with zero validBatchIds");
+    };
+
+    // 5. Missing completion message with real FixedThreadPool + MpmcChannel close/drain (bounded termination)
+    //    AND retry after failed collection confirms unaccounted work got no marker.
+    unitCache = joinPath(tmpDir, String::fromStr("unit-markers"));
+    unitNs = computeVerdictNs(String::fromStr("valsha-unit"), String::fromStr("e0sha-unit"));
+    let bh: List<List<String>> = [
+        [String::fromStr("hash-batch-0")],
+        [String::fromStr("hash-batch-1")]
+    ];
+    dPubDup = publishReconciledMarkers(&unitCache, &unitNs, &bh, &recDup.validBatchIds);
+    m0 = verdictMarkerPath(&unitCache, &unitNs, String::fromStr("hash-batch-0"));
+    m1 = verdictMarkerPath(&unitCache, &unitNs, String::fromStr("hash-batch-1"));
+    if isFile(&m0) || isFile(&m1) {
+        return String::fromStr("duplicate batch reconciliation wrote markers");
+    };
+
+    let resCh: MpmcChannel<BatchOutcome> = MpmcChannel::bounded(2);
+    pool = FixedThreadPool::new(2, 2);
+    wRes = resCh.share();
+    ok0Send = ok0.clone();
+    let tMiss: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        dS = wRes.send(ok0Send);
+        // Deliberately exit without sending batchId=1 (missing completion).
+        return 0;
+    };
+    if !(pool.execute(tMiss) is Result::Ok) {
+        dShBad = pool.shutdown();
+        return String::fromStr("could not submit missing-completion pool task");
+    };
+    shMiss = pool.shutdown();
+    if shMiss is Result::Err {
+        return String::fromStr("pool.shutdown failed on missing-completion test");
+    };
+    dClRes = resCh.close();
+    let drained: List<BatchOutcome> = [];
+    draining = true;
+    while draining ~ {
+        rr = resCh.recv();
+        if rr is RecvResult::Value {
+            drained.push((rr as RecvResult::Value).value);
+        } else {
+            draining = false;
+        };
+    };
+    recMiss = reconcileBatchOutcomes(2, &drained);
+    if recMiss.ok || !recMiss.hasExecError || size(&recMiss.validBatchIds) != 1 || get(&recMiss.validBatchIds, 0) != 0 {
+        return String::fromStr("missing completion message did not fail with ExecError and only batch 0 valid");
+    };
+    dPubMiss = publishReconciledMarkers(&unitCache, &unitNs, &bh, &recMiss.validBatchIds);
+    if !isFile(&m0) || isFile(&m1) {
+        return String::fromStr("missing completion published marker for unaccounted batch 1");
+    };
+    // Retry batch 1 -> now batch 1 succeeds and receives its marker.
+    let retryOuts: List<BatchOutcome> = [ok0.clone(), ok1.clone()];
+    recRetry = reconcileBatchOutcomes(2, &retryOuts);
+    if !recRetry.ok || size(&recRetry.validBatchIds) != 2 {
+        return String::fromStr("retry after failed collection did not reconcile cleanly");
+    };
+    dPubRetry = publishReconciledMarkers(&unitCache, &unitNs, &bh, &recRetry.validBatchIds);
+    if !isFile(&m0) || !isFile(&m1) {
+        return String::fromStr("retry after failed collection did not publish batch 1 marker");
+    };
+
+    // 6. Distinct frames with identical payload hashes across batches must both succeed
+    sameCache = joinPath(tmpDir, String::fromStr("unit-same-payload"));
+    let bhSame: List<List<String>> = [
+        [String::fromStr("identical-frame-sha")],
+        [String::fromStr("identical-frame-sha")]
+    ];
+    recSame = reconcileBatchOutcomes(2, &retryOuts);
+    if !recSame.ok || size(&recSame.validBatchIds) != 2 {
+        return String::fromStr("distinct frames with identical payloads failed reconciliation");
+    };
+    dPubSame = publishReconciledMarkers(&sameCache, &unitNs, &bhSame, &recSame.validBatchIds);
+    mSame = verdictMarkerPath(&sameCache, &unitNs, String::fromStr("identical-frame-sha"));
+    if !isFile(&mSame) {
+        return String::fromStr("identical payload frames did not publish marker");
+    };
+
+    // 7. Mixed execution error + proof refusal in BOTH completion orders -> ExecError takes precedence
+    ref0 = BatchOutcome { batchId: 0, kind: BatchKind::Refusal, error: String::new(), failLocalIdx: 0, failName: String::fromStr("fnA"), outcomeCode: 1, hintsMask: 0, block: 0, step: 0 };
+    err1 = batchExecErr(1, String::fromStr("Validation failed: crash"));
+    let mixAB: List<BatchOutcome> = [ref0.clone(), err1.clone()];
+    recAB = reconcileBatchOutcomes(2, &mixAB);
+    if recAB.ok || !recAB.hasExecError || !recAB.hasRefusal || size(&recAB.validBatchIds) != 0 {
+        return String::fromStr("mixed [Refusal, ExecError] did not give ExecError precedence");
+    };
+    let mixBA: List<BatchOutcome> = [err1, ref0];
+    recBA = reconcileBatchOutcomes(2, &mixBA);
+    if recBA.ok || !recBA.hasExecError || !recBA.hasRefusal || size(&recBA.validBatchIds) != 0 {
+        return String::fromStr("mixed [ExecError, Refusal] did not give ExecError precedence");
+    };
+
+    // 8. Namespace & encoder-mismatch cache-bypass predicate
+    nsA = computeVerdictNs(String::fromStr("valsha-1"), String::fromStr("e0sha-A"));
+    nsB = computeVerdictNs(String::fromStr("valsha-1"), String::fromStr("e0sha-B"));
+    if size(&nsA.bytes) != 64 || nsA = nsB || !verdictDirName(&nsA).startsWith("verdicts-v2-") {
+        return String::fromStr("computeVerdictNs/verdictDirName did not bind e0Sha under verdicts-v2-");
+    };
+    if !canReuseVerdictCache(false, &unitCache, &nsA, String::fromStr("e0sha-A"), String::fromStr("e0sha-A")) {
+        return String::fromStr("canReuseVerdictCache rejected matching encoder");
+    };
+    if canReuseVerdictCache(false, &unitCache, &nsA, String::fromStr("e0sha-A"), String::fromStr("e0sha-B")) {
+        return String::fromStr("canReuseVerdictCache allowed mismatched encoder");
+    };
+    if canReuseVerdictCache(true, &unitCache, &nsA, String::fromStr("e0sha-A"), String::fromStr("e0sha-A")) {
+        return String::fromStr("canReuseVerdictCache allowed skipCache=true");
+    };
+    if canReuseVerdictCache(false, &unitCache, String::new(), String::fromStr("e0sha-A"), String::fromStr("e0sha-A")) {
+        return String::fromStr("canReuseVerdictCache allowed empty verdictNs");
+    };
+
+    digest = String::fromStr("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    frameEligible = canReuseVerdictCache(false, &unitCache, &nsA, &digest, &digest);
+    fallback = WorkerImage { digest: MaybeString { ok: true, value: digest.clone() }, running: false };
+    live = WorkerImage { digest: MaybeString { ok: true, value: digest }, running: true };
+    if !frameEligible || canReusePreEncodeCache(frameEligible, true, &fallback) {
+        return String::fromStr("in-process pathname fallback must allow exact frames but not pre-encode cache");
+    };
+    if !canReusePreEncodeCache(frameEligible, true, &live) || canReusePreEncodeCache(frameEligible, false, &live) {
+        return String::fromStr("pre-encode cache must require in-process execution and running-image provenance");
+    };
+
+    return String::new();
+};
+
+fn refusedNamed<'a>(stderr: &String, name: Str<'a>) -> Bool ~ {
+    frame = " (in ".concat(name);
+    contract = " (in the contracts of ".concat(name);
+    frameEnd = frame.asStr().concat(")");
+    frameBlock = frame.asStr().concat(",");
+    contractEnd = contract.asStr().concat(")");
+    contractBlock = contract.asStr().concat(",");
+    lines = splitLines(stderr);
+    for line in &lines {
+        if line.contains("Could not prove:") && (line.contains(frameEnd.asStr()) || line.contains(frameBlock.asStr())
+            || line.contains(contractEnd.asStr()) || line.contains(contractBlock.asStr())) { return true; };
+    };
+    return false;
+};
+
+fn batchSummaryMatches<'a>(stderr: &String, prefix: Str<'a>, hasRefusal: Bool) -> Bool ~ {
+    lines = splitLines(stderr);
+    for line in &lines {
+        if line.startsWith(prefix) && line.contains(" refusal=") && line.endsWith(" refusal=-1") != hasRefusal {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn testEndToEndCacheAndCert(bin: &String, tmpDir: &String) -> String ~ {
+    binShaR = sha256FileStd(bin);
+    if !binShaR.ok { return String::fromStr("could not hash TERSUS_BIN"); };
+    binSha = binShaR.value;
+
+    certCache = joinPath(tmpDir, String::fromStr("cert-cache"));
+    if !ensureDir(&certCache) { return String::fromStr("could not create cert-cache dir"); };
+
+    // 1. validate-self writes checks-v5 cert, preserves VALIDATOR_SELF_CHECK_OK <hash16>,
+    //    and skips verdict cache (no verdicts-v2-* dir created).
+    let aVs: List<String> = [String::fromStr("--cache-dir"), certCache.clone(), String::fromStr("validate-self")];
+    rVs = execMemfd(bin, &aVs, String::new(), false);
+    if !rVs.ok || !rVs.exitedZero || !rVs.stdout.startsWith("VALIDATOR_SELF_CHECK_OK ") {
+        return "validate-self failed: ".concatString(&rVs.stderr).concatStr(" / ").concat(&rVs.stdout);
+    };
+    vsLine = trimAscii(&rVs.stdout);
+    if size(&vsLine.bytes) < 24 {
+        return "validate-self output too short: ".concatString(&vsLine);
+    };
+    hash16 = vsLine.slice(24, size(&vsLine.bytes));
+    if size(&hash16.bytes) != 16 {
+        return "validate-self did not print 16-hex hash16: ".concatString(&vsLine);
+    };
+
+    certFileOpt = findSingleMatchingFile(&certCache, String::fromStr("validator-checked-"), String::fromStr(".cert"));
+    if !certFileOpt.ok {
+        return String::fromStr("validate-self did not create a single validator-checked-*.cert file");
+    };
+    certPath = joinPath(&certCache, &certFileOpt.value);
+    certRd = readFileAll(&certPath);
+    if !certRd.ok || !certRd.value.startsWith("checks-v5 ") {
+        return "validate-self cert does not start with checks-v5: ".concatString(&certRd.value);
+    };
+    certTrim = trimAscii(&certRd.value);
+    if size(&certTrim.bytes) < 10 {
+        return String::fromStr("validate-self cert too short");
+    };
+    valBinSha = certTrim.slice(10, size(&certTrim.bytes));
+    if size(&valBinSha.bytes) != 64 || !valBinSha.startsWith(hash16.asStr()) {
+        return String::fromStr("validator certificate digest mismatch with VALIDATOR_SELF_CHECK_OK hash16");
+    };
+    expectedNs = computeVerdictNs(&valBinSha, &binSha);
+    expectedVDirName = verdictDirName(&expectedNs);
+    expectedVDir = joinPath(&certCache, &expectedVDirName);
+    if isDir(&expectedVDir) {
+        return String::fromStr("validate-self unexpectedly created verdict cache directory");
+    };
+
+    // 2. Prepopulate old checks-v4 certificate for candidate binary -> MUST be rejected,
+    //    re-certified freshly, and rewritten to checks-v5; fresh and cached ensureValidator
+    //    must produce identical verdictNs.
+    oldCertBody = "checks-v4 ".concatString(&valBinSha).concatStr("\n");
+    if !writeFileMode(&certPath, &oldCertBody, 384) {
+        return String::fromStr("could not write prepopulated checks-v4 certificate");
+    };
+    pSimple = String::fromStr("fn add1(x: Int) -> Int [{ }] [{ affirm return = x + 1; }] { return x + 1; };\nreturn add1(41);\n");
+    let aChkNp: List<String> = [String::fromStr("--cache-dir"), certCache.clone(), String::fromStr("--no-prelude"), String::fromStr("check"), String::fromStr("-")];
+    rFresh = execWithProfile(bin, &aChkNp, &pSimple);
+    if !rFresh.ok || !rFresh.exitedZero || !trimAscii(&rFresh.stdout).eqStr("OK") {
+        return "check after checks-v4 downgrade failed: ".concatString(&rFresh.stderr);
+    };
+    nFreshPhys = countLinesContaining(&rFresh.stderr, String::fromStr("[PROF] val_phys:"));
+    if nFreshPhys != 3 {
+        nFreshS = String::fromInt(nFreshPhys);
+        return "expected 3 [PROF] val_phys: lines on fresh checks-v4->checks-v5 recertification, got ".concatString(&nFreshS);
+    };
+    certAfter = readFileAll(&certPath);
+    if !certAfter.ok || !certAfter.value.startsWith("checks-v5 ") {
+        return String::fromStr("prepopulated checks-v4 certificate was not rejected and upgraded to checks-v5");
+    };
+    certAfterTrim = trimAscii(&certAfter.value);
+    if size(&certAfterTrim.bytes) < 10 {
+        return String::fromStr("upgraded checks-v5 cert too short");
+    };
+    valBinShaAfter = certAfterTrim.slice(10, size(&certAfterTrim.bytes));
+    if size(&valBinShaAfter.bytes) < 16 {
+        return String::fromStr("upgraded checks-v5 cert digest too short");
+    };
+    freshNs = computeVerdictNs(&valBinShaAfter, &binSha);
+    freshVDirName = verdictDirName(&freshNs);
+    freshVDir = joinPath(&certCache, &freshVDirName);
+    if !isDir(&freshVDir) {
+        return String::fromStr("fresh ensureValidator did not write verdicts under expected verdicts-v2-<ns>");
+    };
+    // Delete verdict dirs while keeping checks-v5 cert -> cached ensureValidator path must hit checks-v5 (1 val_phys) and use identical verdictNs.
+    if !removeAllVerdictDirs(&certCache) {
+        return String::fromStr("could not clear verdict dirs for cached ensureValidator check");
+    };
+    rCachedVal = execWithProfile(bin, &aChkNp, &pSimple);
+    if !rCachedVal.ok || !rCachedVal.exitedZero || !trimAscii(&rCachedVal.stdout).eqStr("OK") {
+        return "check on cached checks-v5 validator failed: ".concatString(&rCachedVal.stderr);
+    };
+    nCachedPhys = countLinesContaining(&rCachedVal.stderr, String::fromStr("[PROF] val_phys:"));
+    if nCachedPhys != 1 {
+        nCachedS = String::fromInt(nCachedPhys);
+        return "expected exactly 1 [PROF] val_phys: line on cached checks-v5 validator hit, got ".concatString(&nCachedS);
+    };
+    if !isDir(&freshVDir) {
+        return String::fromStr("cached ensureValidator produced different verdictNs than fresh ensureValidator");
+    };
+
+    // 3. Legacy verdicts-<hash16> marker ignored by ordinary CLI `check` AND `run`:
+    //    cold miss under new namespace -> new verdicts-v2-<ns> written -> genuine warm hit on repeat.
+    hash16After = valBinShaAfter.slice(0, 16);
+    legacyName = "verdicts-".concatString(&hash16After);
+    legacyVDir = joinPath(&certCache, &legacyName);
+    if !copyDirFiles(&freshVDir, &legacyVDir) {
+        return String::fromStr("could not populate legacy verdicts-<hash16> directory");
+    };
+    if !removeTree(&freshVDir, 6) {
+        return String::fromStr("could not remove verdicts-v2 dir before legacy check");
+    };
+    // Ordinary CLI `check`: cold miss despite legacy verdicts-<hash16>
+    rLegChkCold = execWithProfile(bin, &aChkNp, &pSimple);
+    if !rLegChkCold.ok || !rLegChkCold.exitedZero || !trimAscii(&rLegChkCold.stdout).eqStr("OK") {
+        return "legacy-ignore CLI check cold run failed: ".concatString(&rLegChkCold.stderr);
+    };
+    if !rLegChkCold.stderr.contains("[PROF] val_encode:") || !rLegChkCold.stderr.contains("[PROF] val_run:") {
+        return String::fromStr("ordinary CLI check did not suffer cold miss when only legacy verdicts-<hash16> existed");
+    };
+    if !isDir(&freshVDir) {
+        return String::fromStr("ordinary CLI check did not create verdicts-v2-<ns>");
+    };
+    // Repeat CLI `check`: genuine warm hit (no val_encode / val_run)
+    rLegChkWarm = execWithProfile(bin, &aChkNp, &pSimple);
+    if !rLegChkWarm.ok || !rLegChkWarm.exitedZero || !trimAscii(&rLegChkWarm.stdout).eqStr("OK") {
+        return "CLI check warm repeat failed: ".concatString(&rLegChkWarm.stderr);
+    };
+    if rLegChkWarm.stderr.contains("[PROF] val_encode:") || rLegChkWarm.stderr.contains("[PROF] val_run:") {
+        return String::fromStr("ordinary CLI check did not hit verdicts-v2-<ns> cache on warm repeat");
+    };
+
+    // Ordinary CLI `run`: cold miss despite legacy verdicts-<hash16>, then warm hit on repeat
+    if !removeTree(&freshVDir, 6) {
+        return String::fromStr("could not remove verdicts-v2 dir before legacy run check");
+    };
+    let aRunNp: List<String> = [String::fromStr("--cache-dir"), certCache.clone(), String::fromStr("--no-prelude"), String::fromStr("run"), String::fromStr("-")];
+    rLegRunCold = execWithProfile(bin, &aRunNp, &pSimple);
+    if !rLegRunCold.ok || !rLegRunCold.exitedZero || !rLegRunCold.stdout.eqStr("42\n") {
+        return "legacy-ignore CLI run cold run failed: ".concatString(&rLegRunCold.stderr);
+    };
+    if !rLegRunCold.stderr.contains("[PROF] val_encode:") || !rLegRunCold.stderr.contains("[PROF] val_run:") {
+        return String::fromStr("ordinary CLI run did not suffer cold miss when only legacy verdicts-<hash16> existed");
+    };
+    rLegRunWarm = execWithProfile(bin, &aRunNp, &pSimple);
+    if !rLegRunWarm.ok || !rLegRunWarm.exitedZero || !rLegRunWarm.stdout.eqStr("42\n") {
+        return "CLI run warm repeat failed: ".concatString(&rLegRunWarm.stderr);
+    };
+    if rLegRunWarm.stderr.contains("[PROF] val_encode:") || rLegRunWarm.stderr.contains("[PROF] val_run:") {
+        return String::fromStr("ordinary CLI run did not hit verdicts-v2-<ns> cache on warm repeat");
+    };
+    dRmLeg = removeTree(&legacyVDir, 6);
+
+    // 4. Physical + mono hit (prelude + generic function) and frame-only hit
+    if !removeTree(&freshVDir, 6) { return String::fromStr("could not clear verdicts dir for mono test"); };
+    pMono = String::fromStr("fn idG<T>(x: T) -> T { return x; };\nreturn idG(7);\n");
+    let aChkStd: List<String> = [String::fromStr("--cache-dir"), certCache.clone(), String::fromStr("check"), String::fromStr("-")];
+    rMonoCold = execWithProfile(bin, &aChkStd, &pMono);
+    if !rMonoCold.ok || !rMonoCold.exitedZero || !trimAscii(&rMonoCold.stdout).eqStr("OK") {
+        return "mono+phys cold check failed: ".concatString(&rMonoCold.stderr);
+    };
+    (mF, mPl, mMo, mPh) = countVerdictMarkers(&freshVDir);
+    physV3 = findSingleMatchingFile(&freshVDir, String::fromStr("phys-v3-typed-"), String::new());
+    monoV3 = findSingleMatchingFile(&freshVDir, String::fromStr("prog-mono-v3-typed-"), String::new());
+    if mPh != 1 || mMo != 1 || mPl != 0 || mF = 0 || !physV3.ok || !monoV3.ok {
+        return String::fromStr("mono+phys cold check did not write v3 typed outer and exact-frame markers");
+    };
+    physSentinel = String::fromStr("PHYS-SENTINEL\n");
+    frameSentinel = String::fromStr("HIT-SENTINEL\n");
+    nStampedPhys = stampMarkersByFilter(&freshVDir, true, false, &physSentinel);
+    if nStampedPhys != mPh {
+        return String::fromStr("could not stamp phys-* sentinel markers");
+    };
+    rMonoWarm = execWithProfile(bin, &aChkStd, &pMono);
+    if !rMonoWarm.ok || !rMonoWarm.exitedZero || rMonoWarm.stderr.contains("[PROF] val_encode:") || rMonoWarm.stderr.contains("[PROF] val_run:") {
+        return String::fromStr("mono+phys warm check did not reuse phys and prog-mono markers");
+    };
+    if verifyMarkersContentByFilter(&freshVDir, true, false, &physSentinel) != nStampedPhys {
+        return String::fromStr("phys-* sentinel was overwritten during warm mono+phys check");
+    };
+    // Frame-only reuse: stamp frame markers with sentinel, delete prog-mono-* only -> encodes, hits all frames without overwriting sentinels, preserves phys-* sentinel, recreates prog-mono-*.
+    nStampedFrames = stampMarkersByFilter(&freshVDir, false, true, &frameSentinel);
+    if nStampedFrames != mF {
+        return String::fromStr("could not stamp frame sentinel markers");
+    };
+    if !removeProgMarkers(&freshVDir) { return String::fromStr("could not remove prog-mono marker"); };
+    rFrameOnly = execWithProfile(bin, &aChkStd, &pMono);
+    if !rFrameOnly.ok || !rFrameOnly.exitedZero || !rFrameOnly.stderr.contains("[PROF] val_encode:")
+        || !rFrameOnly.stderr.contains("[PROF] val_phys_cache_hit:") || rFrameOnly.stderr.contains("[PROF] val_prog_cache_hit:") {
+        return String::fromStr("frame-only reuse did not re-encode the logical view and keep the physical hit");
+    };
+    (mF2, mPl2, mMo2, mPh2) = countVerdictMarkers(&freshVDir);
+    if mMo2 = 0 || mPh2 = 0 {
+        return String::fromStr("frame-only reuse did not restore prog-mono marker");
+    };
+    if verifyMarkersContentByFilter(&freshVDir, true, false, &physSentinel) != nStampedPhys {
+        return String::fromStr("phys-* sentinel was overwritten during frame-only reuse check");
+    };
+    if verifyMarkersContentByFilter(&freshVDir, false, true, &frameSentinel) != nStampedFrames {
+        return String::fromStr("frame sentinel was overwritten during frame-only reuse check (missed instead of hitting cache)");
+    };
+
+    // 5. 16 uncached frames (serial) vs 17 uncached frames (pooled), partially warm crossing 16/17,
+    //    and multi-frame chunk with a known failing frame index.
+    // 15 helpers + main = 16 frames (serial path)
+    if !removeTree(&freshVDir, 6) { return String::fromStr("could not clear verdicts dir for 16-frame test"); };
+    p16 = buildMultiFnProgram(15, 0 - 1);
+    r16 = execWithProfile(bin, &aChkNp, &p16);
+    if !batchSummaryMatches(&r16.stderr, "[PROF] val_batches: typed hits=0 misses=16 batches=1 received=1 valid=1 workers=1 ", false) || !r16.ok || !r16.exitedZero || !trimAscii(&r16.stdout).eqStr("OK") {
+        return "16-frame serial check failed: ".concatString(&r16.stderr);
+    };
+    (c16F, c16Pl, c16Mo, c16Ph) = countVerdictMarkers(&freshVDir);
+    if c16F != 16 || c16Pl != 1 {
+        c16FS = String::fromInt(c16F);
+        c16PlS = String::fromInt(c16Pl);
+        return "16-frame serial check unexpected marker counts: frames=".concatString(&c16FS).concatStr(" plain=").concat(&c16PlS);
+    };
+
+    // 16 helpers + main = 17 frames (pooled path)
+    if !removeTree(&freshVDir, 6) { return String::fromStr("could not clear verdicts dir for 17-frame test"); };
+    p17 = buildMultiFnProgram(16, 0 - 1);
+    r17 = execWithProfile(bin, &aChkNp, &p17);
+    if !batchSummaryMatches(&r17.stderr, "[PROF] val_batches: typed hits=0 misses=17 batches=17 received=17 valid=17 workers=4 ", false) || !r17.ok || !r17.exitedZero || !trimAscii(&r17.stdout).eqStr("OK") {
+        return "17-frame pooled check failed: ".concatString(&r17.stderr);
+    };
+    (c17F, c17Pl, c17Mo, c17Ph) = countVerdictMarkers(&freshVDir);
+    if c17F != 17 || c17Pl != 1 {
+        c17FS = String::fromInt(c17F);
+        c17PlS = String::fromInt(c17Pl);
+        return "17-frame pooled check unexpected marker counts: frames=".concatString(&c17FS).concatStr(" plain=").concat(&c17PlS);
+    };
+
+    // Partially warm crossing 16/17: 17-frame program with 1 cached frame -> 16 uncached (serial)
+    if !removeProgMarkers(&freshVDir) { return String::fromStr("could not clear prog marker for 17->16 test"); };
+    if removeFirstNFrameMarkers(&freshVDir, 16) != 16 {
+        return String::fromStr("could not remove 16 of 17 frame markers");
+    };
+    r17to16 = execWithProfile(bin, &aChkNp, &p17);
+    if !batchSummaryMatches(&r17to16.stderr, "[PROF] val_batches: typed hits=1 misses=16 batches=1 received=1 valid=1 workers=1 ", false) || !r17to16.ok || !r17to16.exitedZero || !trimAscii(&r17to16.stdout).eqStr("OK") {
+        return "partially warm 17->16 check failed: ".concatString(&r17to16.stderr);
+    };
+    (c17bF, c17bPl, c17bMo, c17bPh) = countVerdictMarkers(&freshVDir);
+    if c17bF != 17 || c17bPl != 1 {
+        return String::fromStr("partially warm 17->16 check did not restore all 17 frame + prog markers");
+    };
+
+    // Partially warm crossing 16/17: 18-frame program with 1 cached frame -> 17 uncached (pooled)
+    if !removeTree(&freshVDir, 6) { return String::fromStr("could not clear verdicts dir for 18-frame test"); };
+    p18 = buildMultiFnProgram(17, 0 - 1);
+    r18 = execMemfd(bin, &aChkNp, &p18, false);
+    if !r18.ok || !r18.exitedZero || !trimAscii(&r18.stdout).eqStr("OK") {
+        return "18-frame warm-up check failed: ".concatString(&r18.stderr);
+    };
+    if !removeProgMarkers(&freshVDir) || removeFirstNFrameMarkers(&freshVDir, 17) != 17 {
+        return String::fromStr("could not clear 17 of 18 frame markers");
+    };
+    r18to17 = execWithProfile(bin, &aChkNp, &p18);
+    if !batchSummaryMatches(&r18to17.stderr, "[PROF] val_batches: typed hits=1 misses=17 batches=17 received=17 valid=17 workers=4 ", false) || !r18to17.ok || !r18to17.exitedZero || !trimAscii(&r18to17.stdout).eqStr("OK") {
+        return "partially warm 18->17 pooled check failed: ".concatString(&r18to17.stderr);
+    };
+    (c18F, c18Pl, c18Mo, c18Ph) = countVerdictMarkers(&freshVDir);
+    if c18F != 18 || c18Pl != 1 {
+        return String::fromStr("partially warm 18->17 pooled check did not restore all 18 frame + prog markers");
+    };
+
+    // Multi-frame failing chunk: serial (16 frames, f10 invalid) + pooled (20 frames, f17 invalid -> in 4-frame chunk)
+    if !removeTree(&freshVDir, 6) { return String::fromStr("could not clear verdicts dir for serial failure test"); };
+    p16Bad = buildMultiFnProgram(15, 10);
+    r16Bad = execMemfd(bin, &aChkNp, &p16Bad, false);
+    if !r16Bad.ok || r16Bad.exitedZero || !refusedNamed(&r16Bad.stderr, "f10") {
+        return "16-frame serial failing chunk did not report f10 refusal: ".concatString(&r16Bad.stderr);
+    };
+    (b16F, b16Pl, b16Mo, b16Ph) = countVerdictMarkers(&freshVDir);
+    if b16F != 0 || b16Pl != 0 {
+        b16FS = String::fromInt(b16F);
+        b16PlS = String::fromInt(b16Pl);
+        return "16-frame failing serial batch unexpectedly published markers: frames=".concatString(&b16FS).concatStr(" plain=").concat(&b16PlS);
+    };
+
+    if !removeTree(&freshVDir, 6) { return String::fromStr("could not clear verdicts dir for pooled failure test"); };
+    p20Bad = buildMultiFnProgram(19, 17);
+    r20Bad = execWithProfile(bin, &aChkNp, &p20Bad);
+    if !batchSummaryMatches(&r20Bad.stderr, "[PROF] val_batches: typed hits=0 misses=20 batches=17 received=17 valid=16 workers=4 ", true) || !r20Bad.ok || r20Bad.exitedZero || !refusedNamed(&r20Bad.stderr, "f17") {
+        return "20-frame pooled multi-frame failing chunk did not report f17 refusal: ".concatString(&r20Bad.stderr);
+    };
+    (b20F, b20Pl, b20Mo, b20Ph) = countVerdictMarkers(&freshVDir);
+    if b20F != 16 || b20Pl != 0 {
+        b20FS = String::fromInt(b20F);
+        b20PlS = String::fromInt(b20Pl);
+        return "20-frame pooled failing chunk unexpectedly published markers: frames=".concatString(&b20FS).concatStr(" plain=").concat(&b20PlS);
+    };
+
+    // 6. Distinct encoder binary digest in shared cache -> distinct verdict namespace & cold miss (no cross-encoder reuse)
+    if !removeTree(&freshVDir, 6) { return String::fromStr("could not clear verdicts dir for cross-encoder test"); };
+    rWarm1 = execWithProfile(bin, &aChkNp, &pSimple);
+    if !rWarm1.ok || !rWarm1.exitedZero || !rWarm1.stderr.contains("[PROF] val_e0_typed:") {
+        return String::fromStr("encoder 1 did not warm the typed pre-encode cache");
+    };
+    rWarm1Cached = execWithProfile(bin, &aChkNp, &pSimple);
+    if !rWarm1Cached.ok || !rWarm1Cached.exitedZero || !rWarm1Cached.stderr.contains("[PROF] val_prog_cache_hit:") {
+        return String::fromStr("encoder 1 did not hit its warm pre-encode cache");
+    };
+    binRd = readFileAll(bin);
+    if !binRd.ok { return String::fromStr("could not read TERSUS_BIN for distinct-encoder copy"); };
+    altBytes = binRd.value;
+    dZ = altBytes.pushByte(toByte(0));
+    altBin = joinPath(tmpDir, String::fromStr("tersus-alt-encoder"));
+    if !writeFileMode(&altBin, &altBytes, 493) {
+        return String::fromStr("could not write distinct-encoder binary copy");
+    };
+    altShaR = sha256FileStd(&altBin);
+    if !altShaR.ok || altShaR.value = binSha {
+        return String::fromStr("distinct-encoder binary did not produce a distinct SHA-256");
+    };
+    rAltCold = execWithProfile(&altBin, &aChkNp, &pSimple);
+    if !rAltCold.ok || !rAltCold.exitedZero || !trimAscii(&rAltCold.stdout).eqStr("OK") {
+        return "distinct-encoder cold check failed: ".concatString(&rAltCold.stderr);
+    };
+    if !rAltCold.stderr.contains("[PROF] val_encode:") || !rAltCold.stderr.contains("[PROF] val_run:") {
+        return String::fromStr("distinct encoder unexpectedly reused verdict cache from original encoder");
+    };
+    rAltWarm = execWithProfile(&altBin, &aChkNp, &pSimple);
+    if !rAltWarm.ok || !rAltWarm.exitedZero || !rAltWarm.stderr.contains("[PROF] val_prog_cache_hit:")
+        || rAltWarm.stderr.contains("[PROF] val_encode:") || rAltWarm.stderr.contains("[PROF] val_run:") {
+        return String::fromStr("distinct encoder did not warm-hit its own verdict namespace on repeat");
+    };
+    // Verify two distinct verdicts-v2-* directories exist in certCache.
+    cList = listDirectory(&certCache);
+    if !cList.ok { return String::fromStr("could not list certCache after cross-encoder check"); };
+    v2Dirs = 0;
+    for d in &cList.dirs {
+        if d.startsWith("verdicts-v2-") { v2Dirs = v2Dirs + 1; };
+    };
+    if v2Dirs != 2 {
+        v2Str = String::fromInt(v2Dirs);
+        return "expected 2 distinct verdicts-v2-* directories for 2 distinct encoders, got ".concatString(&v2Str);
+    };
+
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
     evBin = getEnv(String::fromStr("TERSUS_BIN"));
     if !evBin.ok || size(&evBin.value.bytes) = 0 {
-        // When TERSUS_BIN is not set, skip CLI subprocess checks cleanly.
-        return 0;
+        return fail(String::fromStr("TERSUS_BIN is unset or empty; set TERSUS_BIN to the candidate compiler binary"));
     };
     bin = evBin.value;
+    if !isFile(&bin) {
+        return fail("TERSUS_BIN does not point to an existing file: ".concatString(&bin));
+    };
     evCache = getEnv(String::fromStr("TERSUS_CACHE_DIR"));
     cacheDir = if evCache.ok && size(&evCache.value.bytes) > 0 { evCache.value } else { String::fromStr("/tmp/tersus-cli-test-cache") };
 
@@ -55,28 +901,36 @@ fn testAll() -> Int ~ {
     tmpDir = joinPath(&tmpBase, &tmpName);
     if !ensureDir(&tmpDir) { return fail(String::fromStr("could not create temp dir")); };
 
+    // Unit tests of ExitStatus conversion, verdict evaluation, schedule partition,
+    // reconciliation, parent-only marker publication, and namespace/encoder binding.
+    unitErr = testUnitHelpers(&tmpDir);
+    if size(&unitErr.bytes) > 0 {
+        dr = removeTree(&tmpDir, 8);
+        return fail(&unitErr);
+    };
+
     // 1. check stdin (valid)
     srcOk = String::fromStr("x = 20 + 22;\nreturn x;\n");
     let a1: List<String> = [String::fromStr("check"), String::fromStr("-")];
     r1 = execMemfd(&bin, &a1, &srcOk, false);
-    if !r1.ok || r1.code != 0 || !trimAscii(&r1.stdout).eqStr("OK") {
-        dr = removeTree(&tmpDir, 4);
+    if !r1.ok || !r1.exitedZero || !trimAscii(&r1.stdout).eqStr("OK") {
+        dr = removeTree(&tmpDir, 8);
         return fail("tersus check - failed: ".concatString(&r1.stderr));
     };
 
     // 2. check stdin (validation refusal must exit 1 with Could not prove)
     srcBad = String::fromStr("fn f(x: Int) -> Int [{ }] [{ affirm return > 0; }] { return x; };\nreturn 0;\n");
     r2 = execMemfd(&bin, &a1, &srcBad, false);
-    if !r2.ok || r2.code = 0 || !r2.stderr.contains("Could not prove:") {
-        dr = removeTree(&tmpDir, 4);
+    if !r2.ok || r2.exitedZero || !r2.stderr.contains("Could not prove:") {
+        dr = removeTree(&tmpDir, 8);
         return fail("tersus check - did not refuse unproved contract: ".concatString(&r2.stderr));
     };
 
     // 3. run stdin (exit 0, prints 42)
     let a3: List<String> = [String::fromStr("run"), String::fromStr("-")];
     r3 = execMemfd(&bin, &a3, &srcOk, false);
-    if !r3.ok || r3.code != 0 || !r3.stdout.eqStr("42\n") {
-        dr = removeTree(&tmpDir, 4);
+    if !r3.ok || !r3.exitedZero || !r3.stdout.eqStr("42\n") {
+        dr = removeTree(&tmpDir, 8);
         return fail("tersus run - wrong output: ".concatString(&r3.stdout).concatStr(" / ").concat(&r3.stderr));
     };
 
@@ -84,44 +938,44 @@ fn testAll() -> Int ~ {
     srcFile = joinPath(&tmpDir, String::fromStr("p.tersus"));
     outBin = joinPath(&tmpDir, String::fromStr("p.elf"));
     if !writeFileMode(&srcFile, &srcOk, 384) {
-        dr = removeTree(&tmpDir, 4);
+        dr = removeTree(&tmpDir, 8);
         return fail(String::fromStr("could not write temp source file"));
     };
     let a4: List<String> = [String::fromStr("build"), srcFile.clone(), String::fromStr("-o"), outBin.clone()];
     r4 = execMemfd(&bin, &a4, String::new(), false);
-    if !r4.ok || r4.code != 0 || !isFile(&outBin) {
-        dr = removeTree(&tmpDir, 4);
+    if !r4.ok || !r4.exitedZero || !isFile(&outBin) {
+        dr = removeTree(&tmpDir, 8);
         return fail("tersus build failed: ".concatString(&r4.stderr));
     };
     aud = auditElfPath(&outBin);
     if !aud.ok {
-        dr = removeTree(&tmpDir, 4);
+        dr = removeTree(&tmpDir, 8);
         return fail("built executable failed freestanding ELF audit: ".concatString(&aud.error));
     };
     let noArgs: List<String> = [];
     r4run = execMemfd(&outBin, &noArgs, String::new(), false);
-    if !r4run.ok || r4run.code != 0 || !r4run.stdout.eqStr("42\n") {
-        dr = removeTree(&tmpDir, 4);
+    if !r4run.ok || !r4run.exitedZero || !r4run.stdout.eqStr("42\n") {
+        dr = removeTree(&tmpDir, 8);
         return fail(String::fromStr("built executable wrong output"));
     };
 
     // 5. llvm + owned + mir + assumptions
     let aLlvm: List<String> = [String::fromStr("llvm"), srcFile.clone()];
     rLlvm = execMemfd(&bin, &aLlvm, String::new(), false);
-    if !rLlvm.ok || rLlvm.code != 0 || !rLlvm.stdout.contains("define ") {
-        dr = removeTree(&tmpDir, 4);
+    if !rLlvm.ok || !rLlvm.exitedZero || !rLlvm.stdout.contains("define ") {
+        dr = removeTree(&tmpDir, 8);
         return fail(String::fromStr("tersus llvm failed"));
     };
     let aOwn: List<String> = [String::fromStr("owned"), srcFile.clone()];
     rOwn = execMemfd(&bin, &aOwn, String::new(), false);
-    if !rOwn.ok || rOwn.code != 0 || !rOwn.stdout.startsWith("tersus-mir 1\n") {
-        dr = removeTree(&tmpDir, 4);
+    if !rOwn.ok || !rOwn.exitedZero || !rOwn.stdout.startsWith("tersus-mir 1\n") {
+        dr = removeTree(&tmpDir, 8);
         return fail(String::fromStr("tersus owned failed"));
     };
     let aAssump: List<String> = [String::fromStr("assumptions"), srcFile.clone()];
     rAssump = execMemfd(&bin, &aAssump, String::new(), false);
-    if !rAssump.ok || rAssump.code != 0 || !rAssump.stdout.eqStr("No assumptions\n") {
-        dr = removeTree(&tmpDir, 4);
+    if !rAssump.ok || !rAssump.exitedZero || !rAssump.stdout.eqStr("No assumptions\n") {
+        dr = removeTree(&tmpDir, 8);
         return fail("tersus assumptions failed: ".concatString(&rAssump.stdout));
     };
 
@@ -129,8 +983,8 @@ fn testAll() -> Int ~ {
     srcNp = String::fromStr("return 9;\n");
     let a6: List<String> = [String::fromStr("--no-prelude"), String::fromStr("run"), String::fromStr("-")];
     r6 = execMemfd(&bin, &a6, &srcNp, false);
-    if !r6.ok || r6.code != 0 || !r6.stdout.eqStr("9\n") {
-        dr = removeTree(&tmpDir, 4);
+    if !r6.ok || !r6.exitedZero || !r6.stdout.eqStr("9\n") {
+        dr = removeTree(&tmpDir, 8);
         return fail(String::fromStr("tersus --no-prelude run failed"));
     };
 
@@ -138,8 +992,8 @@ fn testAll() -> Int ~ {
     rtOut = joinPath(&tmpDir, String::fromStr("runtime.ll"));
     let a7: List<String> = [String::fromStr("bootstrap"), String::fromStr("--emit-unit"), String::fromStr("runtime"), rtOut.clone()];
     r7 = execMemfd(&bin, &a7, String::new(), false);
-    if !r7.ok || r7.code != 0 || !r7.stdout.contains("BOOTSTRAP_UNIT_OK") || !isFile(&rtOut) {
-        dr = removeTree(&tmpDir, 4);
+    if !r7.ok || !r7.exitedZero || !r7.stdout.contains("BOOTSTRAP_UNIT_OK") || !isFile(&rtOut) {
+        dr = removeTree(&tmpDir, 8);
         return fail("tersus bootstrap --emit-unit runtime failed: ".concatString(&r7.stderr));
     };
     rtRead = readFileAll(&rtOut);
@@ -151,7 +1005,7 @@ fn testAll() -> Int ~ {
         || !rtRead.value.contains("define ptr @tersus_box_new(")
         || !rtRead.value.contains("define i64 @tersus_linux_thread_join(")
         || rtRead.value.contains("define i32 @main(") {
-        dr = removeTree(&tmpDir, 4);
+        dr = removeTree(&tmpDir, 8);
         return fail(String::fromStr("emitted runtime.ll missing ABI wrappers or still contains driver @main"));
     };
 
@@ -175,7 +1029,7 @@ fn testAll() -> Int ~ {
     };
     let a8: List<String> = [String::fromStr("run"), nestedEntry.clone()];
     r8 = execMemfd(&bin, &a8, String::new(), false);
-    if !r8.ok || r8.code != 0 || !r8.stdout.eqStr("42\n") {
+    if !r8.ok || !r8.exitedZero || !r8.stdout.eqStr("42\n") {
         dr = removeTree(&tmpDir, 8);
         return fail("nested entry failed: ".concatString(&r8.stderr));
     };
@@ -184,9 +1038,16 @@ fn testAll() -> Int ~ {
         return fail(String::fromStr("could not add import of invalid UTF-8 fixture"));
     };
     r9 = execMemfd(&bin, &a8, String::new(), false);
-    if !r9.ok || r9.code = 0 || !r9.stderr.contains("unreadable or invalid UTF-8") {
+    if !r9.ok || r9.exitedZero || !r9.stderr.contains("unreadable or invalid UTF-8") {
         dr = removeTree(&tmpDir, 8);
         return fail("selected invalid UTF-8 was not refused: ".concatString(&r9.stderr));
+    };
+
+    // 9. End-to-end verdict cache, certificate policy, 16 vs 17 frames, and cross-encoder isolation.
+    e2eErr = testEndToEndCacheAndCert(&bin, &tmpDir);
+    if size(&e2eErr.bytes) > 0 {
+        dr = removeTree(&tmpDir, 8);
+        return fail(&e2eErr);
     };
 
     // 9. Phase 16b S2: editing bootstrap/entry_fast.ll must invalidate the validator cache
