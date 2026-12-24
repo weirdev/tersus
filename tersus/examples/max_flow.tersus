@@ -1,0 +1,1034 @@
+// Edmonds–Karp on a directed multigraph, with an independently checked min-cut certificate.
+// From tersus/: ./tersus run examples/max_flow.tersus
+// The example scans the arc list per BFS vertex for simplicity. It is bounded to 64 vertices,
+// 256 arcs, and capacities from 0 to 1,000,000. The compiler checks the solver's flow
+// bounds, certificate acceptance, and the bound of any feasible flow by any valid cut.
+// The proof does not establish BFS shortestness or the Edmonds–Karp augmentation bound.
+
+struct Arc { tail: Int, head: Int, capacity: Int } invariant [{
+    affirm capacity >= 0;
+    affirm capacity <= 1000000;
+}];
+impl Clone for Arc { };
+impl Copy for Arc { };
+
+// With at most 256 arcs, all flow and cut sums fit comfortably in a signed 64-bit Int.
+struct Network { nodes: Int, source: Int, sink: Int, arcs: List<Arc> } invariant [{
+    affirm nodes >= 2; affirm nodes <= 64;
+    affirm source >= 0; affirm source < nodes;
+    affirm sink >= 0; affirm sink < nodes;
+    affirm source != sink;
+    affirm size(arcs) <= 256;
+}];
+
+struct Certificate { flow: List<Int>, sourceSide: List<Bool>, value: Int };
+
+pred endpointPrefix(g, n) [{
+    affirm forall j in 0..n: get(g.arcs, j).tail >= 0;
+    affirm forall j in 0..n: get(g.arcs, j).tail < g.nodes;
+    affirm forall j in 0..n: get(g.arcs, j).head >= 0;
+    affirm forall j in 0..n: get(g.arcs, j).head < g.nodes;
+}];
+
+fn validEndpoints(g: &Network) -> Bool
+    [{ }]
+    [{ affirm forall j in 0..size(g.arcs) where return = true: get(g.arcs, j).tail >= 0;
+       affirm forall j in 0..size(g.arcs) where return = true: get(g.arcs, j).tail < g.nodes;
+       affirm forall j in 0..size(g.arcs) where return = true: get(g.arcs, j).head >= 0;
+       affirm forall j in 0..size(g.arcs) where return = true: get(g.arcs, j).head < g.nodes; }]
+{
+    for i in 0..size(g.arcs) [{ affirm endpointPrefix(g, i); }] {
+        arc = get(g.arcs, i);
+        if arc.tail < 0 || arc.tail >= g.nodes || arc.head < 0 || arc.head >= g.nodes {
+            return false;
+        };
+    };
+    return true;
+};
+
+pred boundedFlow(g, flow) [{
+    affirm size(flow) = size(g.arcs);
+    affirm forall j in 0..size(g.arcs): get(flow, j) >= 0;
+    affirm forall j in 0..size(g.arcs): get(flow, j) <= get(g.arcs, j).capacity;
+}];
+
+fn validArcFlows(g: &Network, flow: &List<Int>) -> Bool
+    [{ affirm size(flow) = size(g.arcs); }]
+    [{ affirm forall j in 0..size(g.arcs) where return = true: get(flow, j) >= 0;
+       affirm forall j in 0..size(g.arcs) where return = true: get(flow, j) <= get(g.arcs, j).capacity; }]
+{
+    for i in 0..size(g.arcs) [{
+        affirm forall j in 0..i: get(flow, j) >= 0;
+        affirm forall j in 0..i: get(flow, j) <= get(g.arcs, j).capacity;
+    }] {
+        if get(flow, i) < 0 || get(flow, i) > get(g.arcs, i).capacity { return false; };
+    };
+    return true;
+};
+
+fn crossingCapacity(cap: Int, tail: Bool, head: Bool) -> Int
+    [{ affirm cap >= 0; affirm cap <= 1000000; }]
+    [{ affirm return >= 0; affirm return <= cap;
+       affirm tail = true && head = false => return = cap;
+       affirm tail = false => return = 0;
+       affirm head = true => return = 0; }]
+{
+    if tail && !head { return cap; };
+    return 0;
+};
+
+fn crossingNet(f: Int, tail: Bool, head: Bool) -> Int
+    [{ affirm f >= 0; affirm f <= 1000000; }]
+    [{ affirm return >= 0 - f; affirm return <= f;
+       affirm tail = true && head = false => return = f;
+       affirm tail = false && head = true => return = 0 - f;
+       affirm tail = head => return = 0; }]
+{
+    if tail {
+        if head { return 0; };
+        return f;
+    };
+    if head { return 0 - f; };
+    return 0;
+};
+
+ghost fn boundCrossing(cap: Int, f: Int, tail: Bool, head: Bool) -> Int
+    [{ affirm cap >= 0; affirm cap <= 1000000; affirm f >= 0; affirm f <= cap; }]
+    [{ affirm crossingNet(f, tail, head) <= crossingCapacity(cap, tail, head); }]
+{
+    if tail {
+        if head { return 0; };
+        return 0;
+    };
+    if head { return 0; };
+    return 0;
+};
+
+// The capacity trace does not depend on any flow or on the solver.
+ghost fn cutCapacityPrefixes(g: &Network, side: &List<Bool>) -> List<Int>
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); }]
+    [{ affirm size(return) = size(g.arcs) + 1;
+       affirm get(return, 0) = 0;
+       affirm forall j in 0..size(g.arcs): get(return, j + 1) = get(return, j) + crossingCapacity(get(g.arcs, j).capacity, get(side, get(g.arcs, j).tail), get(side, get(g.arcs, j).head)); }]
+{
+    trace = [0];
+    for i in 0..size(g.arcs) [{
+        affirm size(trace) = i + 1;
+        affirm get(trace, 0) = 0;
+        affirm forall j in 0..i: get(trace, j + 1) = get(trace, j) + crossingCapacity(get(g.arcs, j).capacity, get(side, get(g.arcs, j).tail), get(side, get(g.arcs, j).head));
+    }] {
+        e = get(g.arcs, i);
+        part = crossingCapacity(e.capacity, get(side, e.tail), get(side, e.head));
+        trace.push(get(trace, i) + part);
+    };
+    return trace;
+};
+
+ghost fn cutNetPrefixes(g: &Network, side: &List<Bool>, flow: &List<Int>) -> List<Int>
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow); }]
+    [{ affirm size(return) = size(g.arcs) + 1;
+       affirm get(return, 0) = 0;
+       affirm forall j in 0..size(g.arcs): get(return, j + 1) = get(return, j) + crossingNet(get(flow, j), get(side, get(g.arcs, j).tail), get(side, get(g.arcs, j).head)); }]
+{
+    trace = [0];
+    for i in 0..size(g.arcs) [{
+        affirm size(trace) = i + 1;
+        affirm get(trace, 0) = 0;
+        affirm forall j in 0..i: get(trace, j + 1) = get(trace, j) + crossingNet(get(flow, j), get(side, get(g.arcs, j).tail), get(side, get(g.arcs, j).head));
+    }] {
+        e = get(g.arcs, i);
+        part = crossingNet(get(flow, i), get(side, e.tail), get(side, e.head));
+        trace.push(get(trace, i) + part);
+    };
+    return trace;
+};
+
+struct CutTotals { net: Int, capacity: Int } invariant [{ affirm net <= capacity; }];
+
+fn sumCut(g: &Network, side: &List<Bool>, flow: &List<Int>) -> CutTotals
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow); }]
+    [{ affirm return.net = get(cutNetPrefixes(g, side, flow), size(g.arcs));
+       affirm return.capacity = get(cutCapacityPrefixes(g, side), size(g.arcs)); }]
+{
+    define nets = cutNetPrefixes(g, side, flow);
+    define caps = cutCapacityPrefixes(g, side);
+    net = 0;
+    capacity = 0;
+    for i in 0..size(g.arcs) [{
+        affirm net = get(nets, i); affirm capacity = get(caps, i);
+        affirm net <= capacity;
+        affirm net >= 0 - i * 1000000;
+        affirm capacity >= 0; affirm capacity <= i * 1000000;
+    }] {
+        e = get(g.arcs, i);
+        f = get(flow, i);
+        tail = get(side, e.tail);
+        head = get(side, e.head);
+        ghost inequality = boundCrossing(e.capacity, f, tail, head);
+        affirm get(nets, i + 1) = get(nets, i) + crossingNet(f, tail, head);
+        affirm get(caps, i + 1) = get(caps, i) + crossingCapacity(e.capacity, tail, head);
+        net = net + crossingNet(f, tail, head);
+        capacity = capacity + crossingCapacity(e.capacity, tail, head);
+    };
+    affirm net = get(nets, size(g.arcs));
+    affirm capacity = get(caps, size(g.arcs));
+    return CutTotals { net: net, capacity: capacity };
+};
+
+struct CheckedCut { ok: Bool, totals: CutTotals };
+
+fn cutTotals(g: &Network, c: &Certificate) -> CheckedCut
+    [{ affirm size(c.flow) = size(g.arcs); affirm size(c.sourceSide) = g.nodes; }]
+    [{ affirm forall j in 0..size(g.arcs) where return.ok = true: get(c.flow, j) >= 0;
+       affirm forall j in 0..size(g.arcs) where return.ok = true: get(c.flow, j) <= get(g.arcs, j).capacity;
+       affirm forall j in 0..size(g.arcs) where return.ok = true: get(g.arcs, j).tail >= 0;
+       affirm forall j in 0..size(g.arcs) where return.ok = true: get(g.arcs, j).tail < g.nodes;
+       affirm forall j in 0..size(g.arcs) where return.ok = true: get(g.arcs, j).head >= 0;
+       affirm forall j in 0..size(g.arcs) where return.ok = true: get(g.arcs, j).head < g.nodes;
+       affirm return.ok = true => return.totals.capacity = get(cutCapacityPrefixes(g, c.sourceSide), size(g.arcs)); }]
+{
+    if !validEndpoints(g) { return CheckedCut { ok: false, totals: CutTotals { net: 0, capacity: 0 } }; };
+    if !validArcFlows(g, c.flow) { return CheckedCut { ok: false, totals: CutTotals { net: 0, capacity: 0 } }; };
+    return CheckedCut { ok: true, totals: sumCut(g, c.sourceSide, c.flow) };
+};
+
+// Both ends of a self-loop cancel before the contribution is added.
+fn incidence(e: Arc, v: Int, f: Int) -> Int
+    [{ affirm f >= 0; affirm f <= e.capacity; }]
+    [{ affirm return >= 0 - f; affirm return <= f;
+       affirm e.tail = v && e.head = v => return = 0;
+       affirm e.tail = v && e.head != v => return = f;
+       affirm e.tail != v && e.head = v => return = 0 - f;
+       affirm e.tail != v && e.head != v => return = 0; }]
+{
+    if e.tail = v {
+        if e.head = v { return 0; };
+        return f;
+    };
+    if e.head = v { return 0 - f; };
+    return 0;
+};
+
+ghost fn balancePrefixes(g: &Network, flow: &List<Int>, v: Int) -> List<Int>
+    [{ affirm boundedFlow(g, flow); }]
+    [{ affirm size(return) = size(g.arcs) + 1;
+       affirm get(return, 0) = 0;
+       affirm forall j in 0..size(return): get(return, j) >= 0 - j * 1000000;
+       affirm forall j in 0..size(return): get(return, j) <= j * 1000000;
+       affirm forall j in 0..size(g.arcs): get(return, j + 1) = get(return, j) + incidence(get(g.arcs, j), v, get(flow, j)); }]
+{
+    trace = [0];
+    for i in 0..size(g.arcs) [{
+        affirm size(trace) = i + 1;
+        affirm get(trace, 0) = 0;
+        affirm forall j in 0..size(trace): get(trace, j) >= 0 - j * 1000000;
+        affirm forall j in 0..size(trace): get(trace, j) <= j * 1000000;
+        affirm forall j in 0..i: get(trace, j + 1) = get(trace, j) + incidence(get(g.arcs, j), v, get(flow, j));
+    }] {
+        f = get(flow, i);
+        delta = incidence(get(g.arcs, i), v, f);
+        affirm delta >= -1000000; affirm delta <= 1000000;
+        affirm get(trace, i) >= 0 - i * 1000000;
+        affirm get(trace, i) <= i * 1000000;
+        next = get(trace, i) + delta;
+        affirm next >= 0 - (i + 1) * 1000000;
+        affirm next <= (i + 1) * 1000000;
+        trace.push(next);
+    };
+    return trace;
+};
+
+// Give the checker an exact scalar contract without putting a trace read inside its
+// quantified conservation facts.
+ghost fn balanceScalar(g: &Network, flow: &List<Int>, v: Int) -> Int
+    [{ affirm boundedFlow(g, flow); }]
+    [{ affirm return = get(balancePrefixes(g, flow, v), size(g.arcs)); }]
+{
+    define trace = balancePrefixes(g, flow, v);
+    net = 0;
+    for i in 0..size(g.arcs) [{ affirm net = get(trace, i); }] {
+        part = incidence(get(g.arcs, i), v, get(flow, i));
+        affirm get(trace, i + 1) = get(trace, i) + part;
+        net = net + part;
+    };
+    affirm net = get(trace, size(g.arcs));
+    affirm net = balanceScalar(g, flow, v);
+    return net;
+};
+
+fn vertexBalance(g: &Network, flow: &List<Int>, v: Int) -> Int
+    [{ affirm boundedFlow(g, flow); }]
+    [{ affirm return >= -256000000; affirm return <= 256000000;
+       affirm return = balanceScalar(g, flow, v); }]
+{
+    define trace = balancePrefixes(g, flow, v);
+    net = 0;
+    for i in 0..size(g.arcs) [{
+        affirm net = get(trace, i);
+        affirm net >= 0 - i * 1000000;
+        affirm net <= i * 1000000;
+    }] {
+        arc = get(g.arcs, i);
+        f = get(flow, i);
+        affirm get(trace, i + 1) = get(trace, i) + incidence(arc, v, f);
+        net = net + incidence(arc, v, f);
+    };
+    affirm net = get(trace, size(g.arcs));
+    affirm net = balanceScalar(g, flow, v);
+    return net;
+};
+
+// The checker does not use the search tree or run the solver. Conservation makes the net
+// flow across any s/t cut equal the net flow out of s: sum the balances on the source side
+// and cancel arcs internal to that side. The ghost proof below checks this for any valid
+// cut; this executable checker still checks the certificate's own cut directly.
+fn checkCertificate(g: &Network, c: &Certificate) -> Bool
+    [{ }]
+    [{
+       affirm return = true => size(c.flow) = size(g.arcs);
+       affirm return = true => size(c.sourceSide) = g.nodes;
+       affirm return = true => c.value >= 0;
+       affirm return = true => get(c.sourceSide, g.source) = true;
+       affirm return = true => get(c.sourceSide, g.sink) = false;
+       affirm forall j in 0..size(g.arcs) where return = true: get(c.flow, j) >= 0;
+       affirm forall j in 0..size(g.arcs) where return = true: get(c.flow, j) <= get(g.arcs, j).capacity;
+       affirm forall j in 0..size(g.arcs) where return = true: get(g.arcs, j).tail >= 0;
+       affirm forall j in 0..size(g.arcs) where return = true: get(g.arcs, j).tail < g.nodes;
+       affirm forall j in 0..size(g.arcs) where return = true: get(g.arcs, j).head >= 0;
+       affirm forall j in 0..size(g.arcs) where return = true: get(g.arcs, j).head < g.nodes;
+       affirm return = true => cutTotals(g, c).ok = true;
+       affirm return = true => cutTotals(g, c).totals.net = c.value;
+       affirm return = true => cutTotals(g, c).totals.capacity = c.value;
+       affirm return = true => c.value = vertexBalance(g, c.flow, g.source);
+       affirm return = true => 0 - c.value = vertexBalance(g, c.flow, g.sink);
+       affirm forall j in 0..g.nodes where return = true, j != g.source, j != g.sink, get(c.sourceSide, j) = true: vertexBalance(g, c.flow, j) = 0;
+       affirm forall j in 0..g.nodes where return = true, j != g.source, j != g.sink, get(c.sourceSide, j) = false: vertexBalance(g, c.flow, j) = 0;
+    }]
+{
+    if size(c.flow) != size(g.arcs) || size(c.sourceSide) != g.nodes || c.value < 0 { return false; };
+    if !get(c.sourceSide, g.source) || get(c.sourceSide, g.sink) { return false; };
+    checked = cutTotals(g, c);
+    if !checked.ok { return false; };
+    cut = checked.totals;
+    if cut.net != c.value || cut.capacity != c.value { return false; };
+    affirm boundedFlow(g, c.flow);
+    if vertexBalance(g, c.flow, g.source) != c.value { return false; };
+    if vertexBalance(g, c.flow, g.sink) != 0 - c.value { return false; };
+    // Use cut membership to anchor the quantified facts at each vertex on either side.
+    for v in 0..g.nodes [{
+        affirm size(c.sourceSide) = g.nodes;
+        affirm forall j in 0..v where j != g.source, j != g.sink, get(c.sourceSide, j) = true: vertexBalance(g, c.flow, j) = 0;
+        affirm forall j in 0..v where j != g.source, j != g.sink, get(c.sourceSide, j) = false: vertexBalance(g, c.flow, j) = 0;
+    }] {
+        if v != g.source && v != g.sink {
+            if vertexBalance(g, c.flow, v) != 0 { return false; };
+        };
+    };
+    return true;
+};
+
+// Index the original arc and keep its direction. This distinguishes the reverse of an
+// arc from independent parallel or antiparallel arcs in the input.
+struct Parent { vertex: Int, arc: Int, forward: Bool };
+impl Clone for Parent { };
+impl Copy for Parent { };
+
+fn residualBfs(g: &Network, flow: &List<Int>) -> List<Parent>
+    [{ affirm size(flow) = size(g.arcs); }]
+    [{ affirm size(return) = g.nodes; }]
+{
+    let parents: List<Parent> = [];
+    missing = Parent { vertex: -1, arc: -1, forward: false };
+    for v in 0..g.nodes [{ affirm size(parents) = v; }] {
+        parents.push(missing);
+    };
+    parents.set(g.source, Parent { vertex: g.source, arc: -1, forward: false });
+    queue = [g.source];
+    // First discovery in FIFO order gives a shortest residual path.
+    for first in 0..g.nodes [{ affirm size(parents) = g.nodes; }] {
+        if first >= size(queue) { return parents; };
+        v = get(queue, first);
+        for i in 0..size(g.arcs) [{ affirm size(parents) = g.nodes; }] {
+            arc = get(g.arcs, i);
+            f = get(flow, i);
+            other = -1;
+            forward = true;
+            if arc.tail = v && f < arc.capacity {
+                other = arc.head;
+            } else if arc.head = v && f > 0 {
+                other = arc.tail;
+                forward = false;
+            };
+            if other >= 0 && other < g.nodes {
+                if get(parents, other).vertex < 0 {
+                    parents.set(other, Parent { vertex: v, arc: i, forward: forward });
+                    queue.push(other);
+                };
+            };
+        };
+    };
+    return parents;
+};
+
+fn sourceSide(parents: &List<Parent>) -> List<Bool>
+    [{ }]
+    [{ affirm size(return) = size(parents); }]
+{
+    let side: List<Bool> = [];
+    for v in 0..size(parents) [{ affirm size(side) = v; }] {
+        seen = get(parents, v).vertex >= 0;
+        side.push(seen);
+    };
+    return side;
+};
+
+struct Path { steps: List<Parent>, amount: Int };
+
+fn tracePath(g: &Network, parents: &List<Parent>, flow: &List<Int>) -> Option<Path>
+    [{ affirm size(parents) = g.nodes; affirm boundedFlow(g, flow); }]
+    [{ }]
+{
+    let steps: List<Parent> = [];
+    amount = 1000000;
+    v = g.sink;
+    for hops in 0..g.nodes {
+        if v = g.source {
+            path = Path { steps: steps, amount: amount };
+            return Option::Some { value: path };
+        };
+        if v < 0 || v >= g.nodes { return Option::None; };
+        p = get(parents, v);
+        if p.arc < 0 || p.arc >= size(g.arcs) { return Option::None; };
+        f = get(flow, p.arc);
+        room = f;
+        if p.forward { room = get(g.arcs, p.arc).capacity - f; };
+        if room <= 0 { return Option::None; };
+        if room < amount { amount = room; };
+        steps.push(p);
+        v = p.vertex;
+    };
+    return Option::None;
+};
+
+fn setBoundedFlow(g: &Network, flow: &mut List<Int>, i: Int, next: Int) -> Int
+    [{ affirm boundedFlow(g, *flow);
+       affirm i >= 0; affirm i < size(g.arcs);
+       affirm next >= 0; affirm next <= get(g.arcs, i).capacity; }]
+    [{ affirm boundedFlow(g, *flow); }]
+{
+    (*flow).set(i, next);
+    return 0;
+};
+
+fn augment(g: &Network, path: &Path, flow: &mut List<Int>) -> Bool
+    [{ affirm boundedFlow(g, *flow); }]
+    [{ affirm boundedFlow(g, *flow); }]
+{
+    for i in 0..size(path.steps) [{ affirm boundedFlow(g, *flow); }] {
+        p = get(path.steps, i);
+        if p.arc < 0 || p.arc >= size(g.arcs) { return false; };
+        f = get(*flow, p.arc);
+        e = get(g.arcs, p.arc);
+        if path.amount <= 0 { return false; };
+        if p.forward {
+            if path.amount > e.capacity - f { return false; };
+            updated = setBoundedFlow(g, flow, p.arc, f + path.amount);
+        } else {
+            if path.amount > f { return false; };
+            updated = setBoundedFlow(g, flow, p.arc, f - path.amount);
+        };
+    };
+    return true;
+};
+
+fn initialFlow(g: &Network) -> List<Int>
+    [{ }]
+    [{ affirm boundedFlow(g, return); }]
+{
+    let flow: List<Int> = [];
+    for i in 0..size(g.arcs) [{
+        affirm size(flow) = i;
+        affirm forall j in 0..i: get(flow, j) = 0;
+    }] { flow.push(0); };
+    affirm boundedFlow(g, flow);
+    return flow;
+};
+
+pred solved(g, result) [{ affirm result is Option::Some => checkCertificate(g, (result as Option::Some).value) = true;
+       affirm result is Option::Some => size((result as Option::Some).value.flow) = size(g.arcs);
+       affirm result is Option::Some => size((result as Option::Some).value.sourceSide) = g.nodes;
+       affirm result is Option::Some => (result as Option::Some).value.value >= 0;
+       affirm result is Option::Some => get((result as Option::Some).value.sourceSide, g.source) = true;
+       affirm result is Option::Some => get((result as Option::Some).value.sourceSide, g.sink) = false;
+       affirm result is Option::Some => cutTotals(g, (result as Option::Some).value).ok = true;
+       affirm result is Option::Some => cutTotals(g, (result as Option::Some).value).totals.capacity = (result as Option::Some).value.value;
+       affirm result is Option::Some => cutTotals(g, (result as Option::Some).value).totals.net = (result as Option::Some).value.value;
+       affirm forall j in 0..size(g.arcs) where result is Option::Some: get((result as Option::Some).value.flow, j) >= 0;
+       affirm forall j in 0..size(g.arcs) where result is Option::Some: get((result as Option::Some).value.flow, j) <= get(g.arcs, j).capacity;
+       affirm result is Option::Some => vertexBalance(g, (result as Option::Some).value.flow, g.source) = (result as Option::Some).value.value;
+       affirm result is Option::Some => vertexBalance(g, (result as Option::Some).value.flow, g.sink) = 0 - (result as Option::Some).value.value;
+       affirm forall j in 0..g.nodes where result is Option::Some, j != g.source, j != g.sink, get((result as Option::Some).value.sourceSide, j) = true: vertexBalance(g, (result as Option::Some).value.flow, j) = 0;
+       affirm forall j in 0..g.nodes where result is Option::Some, j != g.source, j != g.sink, get((result as Option::Some).value.sourceSide, j) = false: vertexBalance(g, (result as Option::Some).value.flow, j) = 0;
+       affirm forall j in 0..size(g.arcs) where result is Option::Some: get(g.arcs, j).tail >= 0;
+       affirm forall j in 0..size(g.arcs) where result is Option::Some: get(g.arcs, j).tail < g.nodes;
+       affirm forall j in 0..size(g.arcs) where result is Option::Some: get(g.arcs, j).head >= 0;
+       affirm forall j in 0..size(g.arcs) where result is Option::Some: get(g.arcs, j).head < g.nodes; }];
+
+fn finishFlow(g: &Network, parents: &List<Parent>, flow: List<Int>) -> Option<Certificate>
+    [{ affirm size(parents) = g.nodes; affirm boundedFlow(g, flow); }]
+    [{ affirm solved(g, return); }]
+{
+    side = sourceSide(parents);
+    value = vertexBalance(g, &flow, g.source);
+    cert = Certificate { flow: flow, sourceSide: side, value: value };
+    if !checkCertificate(g, &cert) { return Option::None; };
+    return Option::Some { value: cert };
+};
+
+fn maxFlow(g: &Network) -> Option<Certificate>
+    [{ }]
+    [{ affirm solved(g, return); }]
+{
+    if !validEndpoints(g) { return Option::None; };
+    flow = initialFlow(g);
+    // In Edmonds–Karp, successive saturations of one residual direction raise its
+    // tail distance by at least two. At most 32 per direction with <= 64 nodes,
+    // hence <= 2 * 256 * 32 augmentations. One more BFS yields the cut.
+    for round in 0..16385 [{ affirm boundedFlow(g, flow); }] {
+        parents = residualBfs(g, &flow);
+        if get(parents, g.sink).vertex < 0 {
+            return finishFlow(g, &parents, flow);
+        };
+        let Option::Some { value: path } = tracePath(g, &parents, &flow) else { return Option::None; };
+        if !augment(g, &path, &mut flow) { return Option::None; };
+    };
+    return Option::None;
+};
+
+fn reverseEdgeExample() -> Int {
+    // FIFO first picks s-a-c-t. The next path must cancel a-c via s-b-c-a-d-t.
+    g = Network { nodes: 6, source: 0, sink: 5, arcs: [
+        Arc { tail: 0, head: 1, capacity: 1 },
+        Arc { tail: 0, head: 2, capacity: 1 },
+        Arc { tail: 1, head: 3, capacity: 1 },
+        Arc { tail: 1, head: 4, capacity: 1 },
+        Arc { tail: 2, head: 3, capacity: 1 },
+        Arc { tail: 3, head: 5, capacity: 1 },
+        Arc { tail: 4, head: 5, capacity: 1 },
+    ] };
+    startingFlow = [0, 0, 0, 0, 0, 0, 0];
+    first = residualBfs(&g, &startingFlow);
+    if get(first, 5).vertex != 3 || get(first, 3).vertex != 1 { return 1; };
+    result = maxFlow(&g);
+    match result {
+        Option::None => { return 2; },
+        Option::Some { value: cert } => {
+            if cert.value != 2 || size(cert.flow) != 7 || size(cert.sourceSide) != 6 { return 3; };
+            if get(cert.flow, 2) != 0 || !checkCertificate(&g, &cert) { return 4; };
+            // One internal arc changes; all capacities and the source/sink cut still agree.
+            badFlow = clone(cert.flow);
+            badFlow.set(3, 0);
+            unbalanced = Certificate { flow: badFlow, sourceSide: clone(cert.sourceSide), value: 2 };
+            if checkCertificate(&g, &unbalanced) { return 5; };
+            overCap = clone(cert.flow);
+            overCap.set(3, 2);
+            overCapacity = Certificate { flow: overCap, sourceSide: clone(cert.sourceSide), value: 2 };
+            if checkCertificate(&g, &overCapacity) { return 6; };
+            // Adding a leaves net crossing flow at 2 but adds the unused a-c arc to the cut.
+            badCut = Certificate { flow: clone(cert.flow), sourceSide: [true, true, false, false, false, false], value: 2 };
+            if checkCertificate(&g, &badCut) { return 7; };
+            wrongValue = Certificate { flow: clone(cert.flow), sourceSide: clone(cert.sourceSide), value: 1 };
+            if checkCertificate(&g, &wrongValue) { return 8; };
+            shortFlow = Certificate { flow: [], sourceSide: clone(cert.sourceSide), value: 2 };
+            if checkCertificate(&g, &shortFlow) { return 9; };
+            totals = cutTotals(&g, &cert);
+            if !totals.ok { return 17; };
+            wrote = "max flow = {}, min cut = {}\n".format(cert.value, totals.totals.capacity).print();
+        },
+    };
+    return 0;
+};
+
+fn hasValue(g: &Network, want: Int) -> Bool {
+    return match maxFlow(g) {
+        Option::None => false,
+        Option::Some { value: c } => {
+            affirm checkCertificate(g, c) = true;
+            c.value = want
+        },
+    };
+};
+
+fn checkEdgeCases() -> Int {
+    let noArcs: List<Arc> = [];
+    empty = Network { nodes: 2, source: 0, sink: 1, arcs: noArcs };
+    if !hasValue(&empty, 0) { return 10; };
+    noSource = Certificate { flow: [], sourceSide: [false, false], value: 0 };
+    withSink = Certificate { flow: [], sourceSide: [true, true], value: 0 };
+    if checkCertificate(&empty, &noSource) || checkCertificate(&empty, &withSink) { return 16; };
+    disconnected = Network { nodes: 3, source: 0, sink: 2, arcs: [
+        Arc { tail: 0, head: 1, capacity: 1000000 },
+        Arc { tail: 1, head: 2, capacity: 0 },
+    ] };
+    if !hasValue(&disconnected, 0) { return 11; };
+    multi = Network { nodes: 2, source: 0, sink: 1, arcs: [
+        Arc { tail: 0, head: 1, capacity: 1000000 },
+        Arc { tail: 0, head: 1, capacity: 3 },
+        Arc { tail: 1, head: 0, capacity: 9 },
+        Arc { tail: 0, head: 0, capacity: 7 },
+    ] };
+    if !hasValue(&multi, 1000003) { return 12; };
+    // Legal incoming source/outgoing sink flows and a self-loop: use net balances, not gross totals.
+    cycles = Network { nodes: 4, source: 0, sink: 1, arcs: [
+        Arc { tail: 0, head: 2, capacity: 2 },
+        Arc { tail: 2, head: 0, capacity: 2 },
+        Arc { tail: 1, head: 3, capacity: 4 },
+        Arc { tail: 3, head: 1, capacity: 4 },
+        Arc { tail: 0, head: 1, capacity: 4 },
+        Arc { tail: 0, head: 0, capacity: 7 },
+    ] };
+    cycleFlow = Certificate { flow: [2, 2, 4, 4, 4, 7], sourceSide: [true, false, true, false], value: 4 };
+    if !checkCertificate(&cycles, &cycleFlow) { return 13; };
+    invalid = Network { nodes: 2, source: 0, sink: 1, arcs: [Arc { tail: 0, head: 2, capacity: 1 }] };
+    if maxFlow(&invalid) is Option::Some { return 14; };
+    invalidGraph = Certificate { flow: [0], sourceSide: [true, false], value: 0 };
+    if checkCertificate(&invalid, &invalidGraph) { return 15; };
+    return 0;
+};
+
+// Admit cut vertices in order. At each step compare two edge-prefix folds, so the
+// only quantified recurrences range over arcs; no table of vertex balances escapes.
+ghost fn scannedFlow(inside: Bool, endpoint: Int, p: Int, f: Int) -> Int
+    [{ affirm f >= 0; affirm f <= 1000000; }]
+    [{ affirm return >= 0; affirm return <= f;
+       affirm inside = false => return = 0;
+       affirm endpoint >= p => return = 0;
+       affirm inside = true && endpoint < p => return = f; }]
+{
+    if inside && endpoint < p { return f; };
+    return 0;
+};
+
+ghost fn scannedNet(f: Int, tail: Int, head: Int, tailInside: Bool, headInside: Bool, p: Int) -> Int
+    [{ affirm f >= 0; affirm f <= 1000000; }]
+    [{ affirm return = scannedFlow(tailInside, tail, p, f) - scannedFlow(headInside, head, p, f); }]
+{
+    return scannedFlow(tailInside, tail, p, f) - scannedFlow(headInside, head, p, f);
+};
+
+ghost fn prefixNets(g: &Network, side: &List<Bool>, flow: &List<Int>, p: Int) -> List<Int>
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow); }]
+    [{ affirm size(return) = size(g.arcs) + 1;
+       affirm get(return, 0) = 0;
+       affirm forall j in 0..size(g.arcs): get(return, j + 1) = get(return, j) + scannedNet(get(flow, j), get(g.arcs, j).tail, get(g.arcs, j).head, get(side, get(g.arcs, j).tail), get(side, get(g.arcs, j).head), p); }]
+{
+    trace = [0];
+    for i in 0..size(g.arcs) [{
+        affirm size(trace) = i + 1;
+        affirm get(trace, 0) = 0;
+        affirm forall j in 0..i: get(trace, j + 1) = get(trace, j) + scannedNet(get(flow, j), get(g.arcs, j).tail, get(g.arcs, j).head, get(side, get(g.arcs, j).tail), get(side, get(g.arcs, j).head), p);
+    }] {
+        e = get(g.arcs, i);
+        part = scannedNet(get(flow, i), e.tail, e.head, get(side, e.tail), get(side, e.head), p);
+        trace.push(get(trace, i) + part);
+    };
+    return trace;
+};
+
+ghost fn pointDelta(inside: Bool, endpoint: Int, p: Int, f: Int) -> Int
+    [{ }]
+    [{ affirm inside = true && endpoint = p => return = f;
+       affirm inside = false => return = 0;
+       affirm endpoint != p => return = 0; }]
+{
+    if inside && endpoint = p { return f; };
+    return 0;
+};
+
+ghost fn scanPointStep(inside: Bool, endpoint: Int, p: Int, f: Int) -> Int
+    [{ affirm f >= 0; affirm f <= 1000000; }]
+    [{ affirm scannedFlow(inside, endpoint, p + 1, f) - scannedFlow(inside, endpoint, p, f) = pointDelta(inside, endpoint, p, f); }]
+{
+    if !inside { return 0; };
+    if endpoint < p { return 0; };
+    if endpoint = p { return 0; };
+    affirm endpoint >= p + 1;
+    return 0;
+};
+
+ghost fn arcDelta(f: Int, tail: Int, head: Int, tailInside: Bool, headInside: Bool, p: Int) -> Int
+    [{ affirm f >= 0; affirm f <= 1000000; }]
+    [{ affirm return = pointDelta(tailInside, tail, p, f) - pointDelta(headInside, head, p, f); }]
+{
+    return pointDelta(tailInside, tail, p, f) - pointDelta(headInside, head, p, f);
+};
+
+ghost fn scanArcDifference(f: Int, tail: Int, head: Int, tailInside: Bool, headInside: Bool, p: Int) -> Int
+    [{ affirm f >= 0; affirm f <= 1000000; }]
+    [{ affirm scannedNet(f, tail, head, tailInside, headInside, p + 1) - scannedNet(f, tail, head, tailInside, headInside, p) = arcDelta(f, tail, head, tailInside, headInside, p); }]
+{
+    ghost t = scanPointStep(tailInside, tail, p, f);
+    ghost h = scanPointStep(headInside, head, p, f);
+    define ta = scannedFlow(tailInside, tail, p + 1, f);
+    define tb = scannedFlow(tailInside, tail, p, f);
+    define ha = scannedFlow(headInside, head, p + 1, f);
+    define hb = scannedFlow(headInside, head, p, f);
+    affirm (ta - ha) - (tb - hb) = (ta - tb) - (ha - hb);
+    affirm scannedNet(f, tail, head, tailInside, headInside, p + 1) = ta - ha;
+    affirm scannedNet(f, tail, head, tailInside, headInside, p) = tb - hb;
+    return 0;
+};
+
+ghost fn deltaIncidence(e: Arc, f: Int, p: Int, side: &List<Bool>) -> Int
+    [{ affirm f >= 0; affirm f <= e.capacity;
+       affirm p >= 0; affirm p < size(side);
+       affirm e.tail >= 0; affirm e.tail < size(side);
+       affirm e.head >= 0; affirm e.head < size(side); }]
+    [{ affirm get(side, p) = true => arcDelta(f, e.tail, e.head, get(side, e.tail), get(side, e.head), p) = incidence(e, p, f);
+       affirm get(side, p) = false => arcDelta(f, e.tail, e.head, get(side, e.tail), get(side, e.head), p) = 0; }]
+{
+    inside = get(side, p);
+    tailInside = get(side, e.tail);
+    headInside = get(side, e.head);
+    define dt = pointDelta(tailInside, e.tail, p, f);
+    define dh = pointDelta(headInside, e.head, p, f);
+    define d = arcDelta(f, e.tail, e.head, tailInside, headInside, p);
+    define inc = incidence(e, p, f);
+    affirm d = dt - dh;
+    if inside {
+        if e.tail = p {
+            affirm tailInside = true;
+            affirm dt = f;
+            if e.head = p {
+                affirm headInside = true;
+                affirm dh = f;
+                affirm inc = 0;
+                affirm d = inc;
+                return 0;
+            };
+            affirm dh = 0;
+            affirm inc = f;
+            affirm d = inc;
+            return 0;
+        };
+        affirm dt = 0;
+        if e.head = p {
+            affirm headInside = true;
+            affirm dh = f;
+            affirm inc = 0 - f;
+            affirm d = inc;
+            return 0;
+        };
+        affirm dh = 0;
+        affirm inc = 0;
+        affirm d = inc;
+        return 0;
+    };
+    if e.tail = p {
+        affirm tailInside = false;
+        affirm dt = 0;
+        if e.head = p {
+            affirm headInside = false;
+            affirm dh = 0;
+            return 0;
+        };
+        affirm dh = 0;
+        return 0;
+    };
+    affirm dt = 0;
+    if e.head = p { affirm headInside = false; affirm dh = 0; return 0; };
+    affirm dh = 0;
+    return 0;
+};
+
+
+
+ghost fn includedDelta(e: Arc, f: Int, p: Int, side: &List<Bool>) -> Int
+    [{ affirm f >= 0; affirm f <= e.capacity;
+       affirm p >= 0; affirm p < size(side);
+       affirm e.tail >= 0; affirm e.tail < size(side);
+       affirm e.head >= 0; affirm e.head < size(side);
+       affirm get(side, p) = true; }]
+    [{ affirm arcDelta(f, e.tail, e.head, get(side, e.tail), get(side, e.head), p) = incidence(e, p, f); }]
+{
+    ghost checkedDelta = deltaIncidence(e, f, p, side);
+    return 0;
+};
+
+struct DeltaPair { prev: Int, next: Int, contribution: Int } invariant [{ affirm next = prev + contribution; }];
+
+ghost fn edgePair(e: Arc, f: Int, side: &List<Bool>, p: Int) -> DeltaPair
+    [{ affirm f >= 0; affirm f <= e.capacity;
+       affirm p >= 0; affirm p < size(side); affirm get(side, p) = true;
+       affirm e.tail >= 0; affirm e.tail < size(side);
+       affirm e.head >= 0; affirm e.head < size(side); }]
+    [{ affirm return.prev = scannedNet(f, e.tail, e.head, get(side, e.tail), get(side, e.head), p);
+       affirm return.next = scannedNet(f, e.tail, e.head, get(side, e.tail), get(side, e.head), p + 1);
+       affirm return.contribution = incidence(e, p, f); }]
+{
+    t = get(side, e.tail);
+    h = get(side, e.head);
+    before = scannedNet(f, e.tail, e.head, t, h, p);
+    after = scannedNet(f, e.tail, e.head, t, h, p + 1);
+    part = incidence(e, p, f);
+    affirm before = scannedNet(f, e.tail, e.head, t, h, p);
+    affirm after = scannedNet(f, e.tail, e.head, t, h, p + 1);
+    affirm part = incidence(e, p, f);
+    ghost diff = scanArcDifference(f, e.tail, e.head, t, h, p);
+    ghost delta = includedDelta(e, f, p, side);
+    affirm arcDelta(f, e.tail, e.head, t, h, p) = part;
+    affirm after = before + part;
+    return DeltaPair { prev: before, next: after, contribution: part };
+};
+
+ghost fn runVertexIn(g: &Network, flow: &List<Int>, side: &List<Bool>, p: Int) -> Int
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow);
+       affirm p >= 0; affirm p < g.nodes; affirm get(side, p) = true; }]
+    [{ affirm get(prefixNets(g, side, flow, p + 1), size(g.arcs)) = get(prefixNets(g, side, flow, p), size(g.arcs)) + vertexBalance(g, flow, p); }]
+{
+    define before = prefixNets(g, side, flow, p);
+    define after = prefixNets(g, side, flow, p + 1);
+    oldNet = 0;
+    newNet = 0;
+    define balances = balancePrefixes(g, flow, p);
+    bal = 0;
+    for i in 0..size(g.arcs) [{
+        affirm oldNet = get(before, i);
+        affirm newNet = get(after, i);
+        affirm bal = get(balances, i);
+        affirm newNet = oldNet + bal;
+    }] {
+        e = get(g.arcs, i);
+        f = get(flow, i);
+        affirm f >= 0; affirm f <= e.capacity;
+        pair = edgePair(e, f, side, p);
+        affirm get(before, i + 1) = get(before, i) + pair.prev;
+        affirm get(after, i + 1) = get(after, i) + pair.next;
+        affirm get(balances, i + 1) = get(balances, i) + pair.contribution;
+        oldNet = oldNet + pair.prev;
+        newNet = newNet + pair.next;
+        bal = bal + pair.contribution;
+    };
+    affirm balanceScalar(g, flow, p) = get(balances, size(g.arcs));
+    affirm vertexBalance(g, flow, p) = balanceScalar(g, flow, p);
+    affirm vertexBalance(g, flow, p) = get(balances, size(g.arcs));
+    return 0;
+};
+
+ghost fn excludedDelta(e: Arc, f: Int, p: Int, side: &List<Bool>) -> Int
+    [{ affirm f >= 0; affirm f <= e.capacity;
+       affirm p >= 0; affirm p < size(side);
+       affirm e.tail >= 0; affirm e.tail < size(side);
+       affirm e.head >= 0; affirm e.head < size(side);
+       affirm get(side, p) = false; }]
+    [{ affirm arcDelta(f, e.tail, e.head, get(side, e.tail), get(side, e.head), p) = 0; }]
+{
+    ghost checkedDelta = deltaIncidence(e, f, p, side);
+    return 0;
+};
+
+ghost fn runVertexOut(g: &Network, flow: &List<Int>, side: &List<Bool>, p: Int) -> Int
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow);
+       affirm p >= 0; affirm p < g.nodes; affirm get(side, p) = false; }]
+    [{ affirm get(prefixNets(g, side, flow, p + 1), size(g.arcs)) = get(prefixNets(g, side, flow, p), size(g.arcs)); }]
+{
+    define before = prefixNets(g, side, flow, p);
+    define after = prefixNets(g, side, flow, p + 1);
+    oldNet = 0;
+    newNet = 0;
+    for i in 0..size(g.arcs) [{
+        affirm oldNet = get(before, i);
+        affirm newNet = get(after, i);
+        affirm newNet = oldNet;
+    }] {
+        e = get(g.arcs, i);
+        f = get(flow, i);
+        affirm f >= 0; affirm f <= e.capacity;
+        t = get(side, e.tail);
+        h = get(side, e.head);
+        prior = scannedNet(f, e.tail, e.head, t, h, p);
+        next = scannedNet(f, e.tail, e.head, t, h, p + 1);
+        affirm get(before, i + 1) = get(before, i) + prior;
+        affirm get(after, i + 1) = get(after, i) + next;
+        affirm t = get(side, e.tail);
+        affirm h = get(side, e.head);
+        affirm get(side, p) = false;
+        ghost diff = scanArcDifference(f, e.tail, e.head, t, h, p);
+        ghost delta = excludedDelta(e, f, p, side);
+        affirm arcDelta(f, e.tail, e.head, t, h, p) = 0;
+        affirm next - prior = arcDelta(f, e.tail, e.head, t, h, p);
+        affirm next = prior;
+        oldNet = oldNet + prior;
+        newNet = newNet + next;
+    };
+    return 0;
+};
+
+
+ghost fn scanEmpty(g: &Network, flow: &List<Int>, side: &List<Bool>) -> Int
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow); }]
+    [{ affirm get(prefixNets(g, side, flow, 0), size(g.arcs)) = 0; }]
+{
+    define nets = prefixNets(g, side, flow, 0);
+    for i in 0..size(g.arcs) [{ affirm get(nets, i) = 0; }] {
+        e = get(g.arcs, i);
+        f = get(flow, i);
+        t = get(side, e.tail);
+        h = get(side, e.head);
+        affirm get(nets, i + 1) = get(nets, i) + scannedNet(f, e.tail, e.head, t, h, 0);
+        affirm scannedFlow(t, e.tail, 0, f) = 0;
+        affirm scannedFlow(h, e.head, 0, f) = 0;
+    };
+    return 0;
+};
+
+ghost fn scanFullArc(e: Arc, f: Int, t: Bool, h: Bool, n: Int) -> Int
+    [{ affirm f >= 0; affirm f <= e.capacity; affirm e.tail < n; affirm e.head < n; }]
+    [{ affirm scannedNet(f, e.tail, e.head, t, h, n) = crossingNet(f, t, h); }]
+{
+    define a = scannedFlow(t, e.tail, n, f);
+    define b = scannedFlow(h, e.head, n, f);
+    define x = scannedNet(f, e.tail, e.head, t, h, n);
+    define y = crossingNet(f, t, h);
+    affirm x = a - b;
+    if t {
+        affirm a = f;
+        if h { affirm b = f; affirm y = 0; affirm x = y; return 0; };
+        affirm b = 0; affirm y = f; affirm x = y; return 0;
+    };
+    affirm a = 0;
+    if h { affirm b = f; affirm y = 0 - f; affirm x = y; return 0; };
+    affirm b = 0; affirm y = 0; affirm x = y;
+    return 0;
+};
+
+ghost fn scanFull(g: &Network, flow: &List<Int>, side: &List<Bool>) -> Int
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow); }]
+    [{ affirm get(prefixNets(g, side, flow, g.nodes), size(g.arcs)) = get(cutNetPrefixes(g, side, flow), size(g.arcs)); }]
+{
+    define scanned = prefixNets(g, side, flow, g.nodes);
+    define nets = cutNetPrefixes(g, side, flow);
+    for i in 0..size(g.arcs) [{ affirm get(scanned, i) = get(nets, i); }] {
+        e = get(g.arcs, i);
+        f = get(flow, i);
+        t = get(side, e.tail);
+        h = get(side, e.head);
+        ghost done = scanFullArc(e, f, t, h, g.nodes);
+        affirm get(scanned, i + 1) = get(scanned, i) + scannedNet(f, e.tail, e.head, t, h, g.nodes);
+        affirm get(nets, i + 1) = get(nets, i) + crossingNet(f, t, h);
+    };
+    return 0;
+};
+
+// Membership in the anchor list triggers the two conservation facts. It need not
+// be the cut being bounded; its Boolean values impose no restriction on the flow.
+pred conserved(g, flow, anchor) [{
+    affirm size(anchor) = g.nodes;
+    affirm forall j in 0..g.nodes where j != g.source, j != g.sink, get(anchor, j) = true: vertexBalance(g, flow, j) = 0;
+    affirm forall j in 0..g.nodes where j != g.source, j != g.sink, get(anchor, j) = false: vertexBalance(g, flow, j) = 0;
+}];
+
+pred validCut(g, side) [{
+    affirm size(side) = g.nodes;
+    affirm get(side, g.source) = true;
+    affirm get(side, g.sink) = false;
+}];
+
+ghost fn scanNetAt(g: &Network, flow: &List<Int>, side: &List<Bool>, p: Int) -> Int
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow); }]
+    [{ affirm return = get(prefixNets(g, side, flow, p), size(g.arcs)); }]
+{
+    define trace = prefixNets(g, side, flow, p);
+    value = 0;
+    for i in 0..size(g.arcs) [{ affirm value = get(trace, i); }] {
+        e = get(g.arcs, i);
+        f = get(flow, i);
+        t = get(side, e.tail);
+        h = get(side, e.head);
+        delta = scannedNet(f, e.tail, e.head, t, h, p);
+        affirm get(trace, i + 1) = get(trace, i) + delta;
+        value = value + delta;
+    };
+    affirm value = get(trace, size(g.arcs));
+    return value;
+};
+
+
+ghost fn vertexScalarIn(g: &Network, flow: &List<Int>, side: &List<Bool>, p: Int) -> Int
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow);
+       affirm p >= 0; affirm p < g.nodes; affirm get(side, p) = true; }]
+    [{ affirm scanNetAt(g, flow, side, p + 1) = scanNetAt(g, flow, side, p) + vertexBalance(g, flow, p); }]
+{
+    ghost step = runVertexIn(g, flow, side, p);
+    affirm scanNetAt(g, flow, side, p) = get(prefixNets(g, side, flow, p), size(g.arcs));
+    affirm scanNetAt(g, flow, side, p + 1) = get(prefixNets(g, side, flow, p + 1), size(g.arcs));
+    return 0;
+};
+
+
+ghost fn vertexScalarOut(g: &Network, flow: &List<Int>, side: &List<Bool>, p: Int) -> Int
+    [{ affirm size(side) = g.nodes; affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow);
+       affirm p >= 0; affirm p < g.nodes; affirm get(side, p) = false; }]
+    [{ affirm scanNetAt(g, flow, side, p + 1) = scanNetAt(g, flow, side, p); }]
+{
+    ghost step = runVertexOut(g, flow, side, p);
+    affirm scanNetAt(g, flow, side, p) = get(prefixNets(g, side, flow, p), size(g.arcs));
+    affirm scanNetAt(g, flow, side, p + 1) = get(prefixNets(g, side, flow, p + 1), size(g.arcs));
+    return 0;
+};
+
+ghost fn netIsSource(g: &Network, flow: &List<Int>, side: &List<Bool>, anchor: &List<Bool>) -> Int
+    [{ affirm validCut(g, side); affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow);
+       affirm conserved(g, flow, anchor); }]
+    [{ affirm get(cutNetPrefixes(g, side, flow), size(g.arcs)) = vertexBalance(g, flow, g.source); }]
+{
+    ghost empty = scanEmpty(g, flow, side);
+    affirm scanNetAt(g, flow, side, 0) = 0;
+    for p in 0..g.nodes [{
+        affirm p <= g.source => scanNetAt(g, flow, side, p) = 0;
+        affirm p > g.source => scanNetAt(g, flow, side, p) = vertexBalance(g, flow, g.source);
+    }] {
+        if p = g.source {
+            affirm get(side, p) = true;
+            ghost sourceStep = vertexScalarIn(g, flow, side, p);
+            affirm scanNetAt(g, flow, side, p) = 0;
+            affirm scanNetAt(g, flow, side, p + 1) = vertexBalance(g, flow, g.source);
+        } else if p = g.sink {
+            affirm get(side, p) = false;
+            ghost sinkStep = vertexScalarOut(g, flow, side, p);
+            affirm 0 + scanNetAt(g, flow, side, p + 1) = scanNetAt(g, flow, side, p);
+        } else if !get(side, p) {
+            ghost skip = vertexScalarOut(g, flow, side, p);
+            affirm scanNetAt(g, flow, side, p + 1) - scanNetAt(g, flow, side, p) = 0;
+        } else {
+            ghost interior = vertexScalarIn(g, flow, side, p);
+            if get(anchor, p) {
+                affirm vertexBalance(g, flow, p) = 0;
+                affirm scanNetAt(g, flow, side, p + 1) = scanNetAt(g, flow, side, p);
+            } else {
+                affirm vertexBalance(g, flow, p) = 0;
+                affirm scanNetAt(g, flow, side, p) = scanNetAt(g, flow, side, p + 1);
+            };
+        };
+    };
+    ghost full = scanFull(g, flow, side);
+    affirm scanNetAt(g, flow, side, g.nodes) = get(prefixNets(g, side, flow, g.nodes), size(g.arcs));
+    return 0;
+};
+// With the ghost identity proved, the existing checked cut fold gives the bound.
+ghost fn boundForCut(g: &Network, flow: &List<Int>, side: &List<Bool>, anchor: &List<Bool>) -> Int
+    [{ affirm validCut(g, side); affirm endpointPrefix(g, size(g.arcs)); affirm boundedFlow(g, flow);
+       affirm conserved(g, flow, anchor); }]
+    [{ affirm vertexBalance(g, flow, g.source) <= get(cutCapacityPrefixes(g, side), size(g.arcs)); }]
+{
+    ghost net = netIsSource(g, flow, side, anchor);
+    totals = sumCut(g, side, flow);
+    return 0;
+};
+
+reverse = reverseEdgeExample();
+if reverse != 0 { return reverse; };
+edgeCases = checkEdgeCases();
+if edgeCases != 0 { return edgeCases; };
+wrote = "reverse edge, tampered certificates, and edge cases: OK\n".print();
+return 0;
