@@ -13,56 +13,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  native:
-    name: ${{ matrix.label || format('Native tests ({0}/12)', matrix.shard) }}
+  prepare:
+    name: Prepare freestanding compiler, validators & std-cache
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-        include:
-          - shard: integration-heavy
-            label: Native integration (compiler & MIR)
-          - shard: integration-proof-helper
-            label: Native integration (proof helper & provenance)
-          - shard: integration-proof-cache
-            label: Native integration (proof cache & self-check)
-          - shard: integration-patterns
-            label: Native integration (flat patterns & cutpoints)
-          - shard: integration-runtime
-            label: Native integration (runtime & perf)
-          - shard: bootstrap-compiler
-            label: Cold bootstrap unit (compiler C1)
-          - shard: bootstrap-frontend
-            label: Cold bootstrap unit (frontend F1)
-          - shard: bootstrap-emitter
-            label: Cold bootstrap unit (emitter E1)
-    timeout-minutes: 45
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: tersus
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ matrix.shard == 'integration-runtime' && 2 || 1 }}
+          fetch-depth: 1
 
-      - name: Install lld for ThinLTO native builds
+      - name: Install lld and record clang fingerprint
+        id: toolchain
         run: |
           if ! command -v ld.lld >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq lld
           fi
-
-      - name: Verify zero Haskell files remain
-        if: ${{ matrix.shard == 'integration-runtime' }}
-        run: |
-          set -euo pipefail
-          hs_count=$(find . -name '*.hs' -o -name '*.hsc' -o -name '*.cabal' -o -name 'stack.yaml' -o -name 'package.yaml' | wc -l)
-          echo "Haskell source/build files: $hs_count"
-          test "$hs_count" -eq 0
+          clang_hash=$(sha256sum /usr/bin/clang | cut -c1-16)
+          echo "clang_hash=${clang_hash}" >> "$GITHUB_OUTPUT"
 
       - name: Cache verified bootstrap seeds (master push)
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
-        id: seeds-cache-push
         uses: actions/cache@v4
         with:
           path: ~/.cache/tersus-seeds
@@ -70,7 +43,6 @@ jobs:
 
       - name: Restore verified bootstrap seeds (read-only on PR)
         if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
-        id: seeds-cache-pr
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/tersus-seeds
@@ -102,7 +74,7 @@ jobs:
           fetch_seed runtime
           fetch_seed tersus
 
-      - name: Cache compiled native binary, validator, and std-cache (master push)
+      - name: Cache compiled native binary, validators, and std-cache (master push)
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         uses: actions/cache@v4
         with:
@@ -111,11 +83,9 @@ jobs:
             ~/.cache/tersus-native/validator-*
             ~/.cache/tersus-native/std-cache-*
             ~/.cache/tersus-native/*.o
-          key: native-base-v4-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/validation/**', 'tersus/lib/std/**') }}
-          restore-keys: |
-            native-base-v4-${{ runner.os }}-
+          key: native-base-v5-${{ runner.os }}-${{ steps.toolchain.outputs.clang_hash }}-${{ hashFiles('tersus/bootstrap/build.sh', 'tersus/bootstrap/entry_fast.ll', 'tersus/bootstrap/*.sha256', 'tersus/lib/validation/**', 'tersus/lib/data/**', 'tersus/lib/std/**') }}
 
-      - name: Restore compiled native binary, validator, and std-cache (read-only on PR)
+      - name: Restore compiled native binary, validators, and std-cache (read-only on PR)
         if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') }}
         uses: actions/cache/restore@v4
         with:
@@ -124,9 +94,132 @@ jobs:
             ~/.cache/tersus-native/validator-*
             ~/.cache/tersus-native/std-cache-*
             ~/.cache/tersus-native/*.o
-          key: native-base-v4-${{ runner.os }}-${{ hashFiles('tersus/bootstrap/*.sha256', 'tersus/lib/validation/**', 'tersus/lib/std/**') }}
-          restore-keys: |
-            native-base-v4-${{ runner.os }}-
+          key: native-base-v5-${{ runner.os }}-${{ steps.toolchain.outputs.clang_hash }}-${{ hashFiles('tersus/bootstrap/build.sh', 'tersus/bootstrap/entry_fast.ll', 'tersus/bootstrap/*.sha256', 'tersus/lib/validation/**', 'tersus/lib/data/**', 'tersus/lib/std/**') }}
+
+      - name: Build freestanding compiler once and pre-warm validators & std-cache
+        run: |
+          set -euo pipefail
+          rt_pin=$(awk '{print $1; exit}' bootstrap/runtime.sha256)
+          ts_pin=$(awk '{print $1; exit}' bootstrap/tersus.sha256)
+          export TERSUS_RUNTIME_SEED_FILE="$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll"
+          export TERSUS_SEED_FILE="$HOME/.cache/tersus-seeds/tersus-${ts_pin}.ll"
+          export TERSUS_CACHE_DIR="$HOME/.cache/tersus-native"
+          export TERSUS_ROOT="$PWD"
+          export TERSUS_BIN="$PWD/tersus"
+          export TERSUS_VAL_WORKERS=4
+          mkdir -p "$TERSUS_CACHE_DIR"
+          cached_bin="$TERSUS_CACHE_DIR/tersus-${ts_pin%"${ts_pin#????????????????}"}-${rt_pin%"${rt_pin#????????????????}"}"
+          if [ -x "$cached_bin" ]; then
+            echo "Reusing cached freestanding native compiler: $cached_bin"
+            cp "$cached_bin" "$PWD/tersus"
+          else
+            sh bootstrap/build.sh "$PWD/tersus"
+            cp "$PWD/tersus" "$cached_bin.tmp.$$" && mv "$cached_bin.tmp.$$" "$cached_bin"
+          fi
+          # Pre-warm runtime/entry objects, std-cache-v2-*, validator-checked-*, and validator-proof-checked-* ONCE.
+          ./tersus check examples/hello.tersus
+          ./tersus proof explain examples/hello.tersus --at 7:1 --json >/dev/null
+          rm -rf "$TERSUS_CACHE_DIR"/verdicts-* "$TERSUS_CACHE_DIR"/tmp
+          stage=/tmp/native-stage
+          rm -rf "$stage" /tmp/native-prepared
+          mkdir -p "$stage/cache" /tmp/native-prepared
+          cp -a "$PWD/tersus" "$stage/tersus"
+          cp -a "$TERSUS_RUNTIME_SEED_FILE" "$stage/runtime.ll"
+          shopt -s nullglob
+          for entry in "$TERSUS_CACHE_DIR"/*.o "$TERSUS_CACHE_DIR"/validator-* "$TERSUS_CACHE_DIR"/std-cache-*; do
+            cp -a "$entry" "$stage/cache/"
+          done
+          objs=( "$stage/cache"/*.o )
+          val_certs=( "$stage/cache"/validator-checked-*.cert )
+          proof_certs=( "$stage/cache"/validator-proof-checked-*.cert )
+          std_ready=( "$stage/cache"/std-cache-v2-*/READY )
+          test "${#objs[@]}" -gt 0
+          test "${#val_certs[@]}" -gt 0
+          test "${#proof_certs[@]}" -gt 0
+          test "${#std_ready[@]}" -gt 0
+          tar -cf /tmp/native-prepared/native-prepared.tar -C "$stage" .
+          ls -lh /tmp/native-prepared/native-prepared.tar
+
+      - name: Upload prepared compiler & warm cache artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-prepared
+          path: /tmp/native-prepared/native-prepared.tar
+          compression-level: 1
+          retention-days: 1
+
+  native:
+    name: ${{ matrix.label || format('Native tests ({0}/12)', matrix.shard) }}
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - shard: integration-heavy
+            label: Native integration (compiler & MIR)
+          - shard: integration-proof-helper
+            label: Native integration (proof helper & provenance)
+          - shard: integration-proof-cache
+            label: Native integration (proof cache & self-check)
+          - shard: integration-patterns
+            label: Native integration (flat patterns & cutpoints)
+          - shard: integration-runtime
+            label: Native integration (runtime & perf)
+          - shard: bootstrap-compiler
+            label: Cold bootstrap unit (compiler C1)
+          - shard: bootstrap-frontend
+            label: Cold bootstrap unit (frontend F1)
+          - shard: bootstrap-emitter
+            label: Cold bootstrap unit (emitter E1)
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: tersus
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.shard == 'integration-runtime' && 2 || 1 }}
+
+      - name: Install lld for native test linking
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq lld
+          fi
+
+      - name: Verify zero Haskell files remain
+        if: ${{ matrix.shard == 'integration-runtime' }}
+        run: |
+          set -euo pipefail
+          hs_count=$(find . -name '*.hs' -o -name '*.hsc' -o -name '*.cabal' -o -name 'stack.yaml' -o -name 'package.yaml' | wc -l)
+          echo "Haskell source/build files: $hs_count"
+          test "$hs_count" -eq 0
+
+      - name: Download prepared compiler & warm cache artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native-prepared
+          path: /tmp/native-prepared
+
+      - name: Unpack prepared compiler, runtime seed, validators & std-cache
+        run: |
+          set -euo pipefail
+          rt_pin=$(awk '{print $1; exit}' bootstrap/runtime.sha256)
+          mkdir -p /tmp/native-stage "$HOME/.cache/tersus-seeds" "$HOME/.cache/tersus-native"
+          tar -xf /tmp/native-prepared/native-prepared.tar -C /tmp/native-stage
+          mv /tmp/native-stage/tersus "$PWD/tersus"
+          chmod +x "$PWD/tersus"
+          mv /tmp/native-stage/runtime.ll "$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll"
+          cp -a /tmp/native-stage/cache/. "$HOME/.cache/tersus-native/"
+          rm -rf /tmp/native-stage /tmp/native-prepared
+          {
+            echo "TERSUS_RUNTIME_SEED_FILE=$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll"
+            echo "TERSUS_CACHE_DIR=$HOME/.cache/tersus-native"
+            echo "TERSUS_ROOT=$PWD"
+            echo "TERSUS_BIN=$PWD/tersus"
+            echo "TERSUS_VAL_WORKERS=4"
+          } >> "$GITHUB_ENV"
 
       - name: Cache compiled verdicts per shard (master push)
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
@@ -149,31 +242,6 @@ jobs:
       - name: Forget restored verdicts on master push
         if: ${{ (startsWith(matrix.shard, 'bootstrap-') || startsWith(matrix.shard, 'integration-')) && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
         run: rm -rf ~/.cache/tersus-native/verdicts-*
-
-      - name: Build freestanding native tersus binary
-        run: |
-          set -euo pipefail
-          rt_pin=$(awk '{print $1; exit}' bootstrap/runtime.sha256)
-          ts_pin=$(awk '{print $1; exit}' bootstrap/tersus.sha256)
-          {
-            echo "TERSUS_RUNTIME_SEED_FILE=$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll"
-            echo "TERSUS_SEED_FILE=$HOME/.cache/tersus-seeds/tersus-${ts_pin}.ll"
-            echo "TERSUS_CACHE_DIR=$HOME/.cache/tersus-native"
-            echo "TERSUS_ROOT=$PWD"
-            echo "TERSUS_BIN=$PWD/tersus"
-            echo "TERSUS_VAL_WORKERS=4"
-          } >> "$GITHUB_ENV"
-          mkdir -p "$HOME/.cache/tersus-native"
-          cached_bin="$HOME/.cache/tersus-native/tersus-${ts_pin%"${ts_pin#????????????????}"}-${rt_pin%"${rt_pin#????????????????}"}"
-          if [ "${{ matrix.shard }}" != "bootstrap-compiler" ] && [ -x "$cached_bin" ]; then
-            echo "Reusing cached freestanding native compiler: $cached_bin"
-            cp "$cached_bin" "$PWD/tersus"
-          else
-            TERSUS_SEED_FILE="$HOME/.cache/tersus-seeds/tersus-${ts_pin}.ll" \
-            TERSUS_RUNTIME_SEED_FILE="$HOME/.cache/tersus-seeds/runtime-${rt_pin}.ll" \
-              sh bootstrap/build.sh "$PWD/tersus"
-            cp "$PWD/tersus" "$cached_bin.tmp.$$" && mv "$cached_bin.tmp.$$" "$cached_bin"
-          fi
 
       - name: Run native corpus shard (4 parallel sub-shards of 48 per runner)
         if: ${{ !startsWith(matrix.shard, 'integration-') && !startsWith(matrix.shard, 'bootstrap-') }}
@@ -408,8 +476,8 @@ jobs:
   ci-pass:
     name: CI
     runs-on: ubuntu-latest
-    needs: [native, bootstrap-verify]
+    needs: [prepare, native, bootstrap-verify]
     if: always()
     steps:
-      - name: Require all native jobs and bootstrap fixpoint to succeed
-        run: test "${{ needs.native.result }}" = "success" && test "${{ needs.bootstrap-verify.result }}" = "success"
+      - name: Require prepare, all native jobs, and bootstrap fixpoint to succeed
+        run: test "${{ needs.prepare.result }}" = "success" && test "${{ needs.native.result }}" = "success" && test "${{ needs.bootstrap-verify.result }}" = "success"
