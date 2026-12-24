@@ -1,9 +1,9 @@
 import std::core::types { Option };
 import data::codec::codec { GenericArg, Region, Type, parseInt, typeNamedKey, taggedRegionVarsOf };
 import data::meta::meta { LocalKind };
-import mir::reader::reader { declIndex, dropOf, boxStorageElemOf, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, TypeDecl, Variant, Field };
+import mir::reader::reader { declIndex, derefAddrInner, boxStorageElemOf, sequenceElemOf, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, TypeDecl, Variant, Field };
 import mir::support::support { variantsOf, declName };
-import mir::ownership::common { Key, FieldName, Loan, LoanEntry, LoanSlot, LocalKinds, OwnIndex, LocalInfo, buildLocalInfo, needsDropFast, whole, fieldKey, stringLess, keyLess, keySetAdd, keySetUnion, keySetUnionVal, roles, localTypeIn, hasDrop, needsDrop, concatStatements, loanLookup, loanFindPos, sortBlocks, noOwnershipLocals, singleton, pair, dissolvedLocal, soleTypeArgument };
+import mir::ownership::common { Key, FieldName, dropOwnSlotCount, dropTypeSlotCount, Loan, LoanEntry, LoanSlot, LocalKinds, OwnIndex, LocalInfo, buildLocalInfo, needsDropFast, whole, fieldKey, stringLess, keyLess, keySetAdd, keySetUnion, keySetUnionVal, roles, localTypeIn, hasDrop, needsDrop, concatStatements, loanLookup, loanFindPos, sortBlocks, noOwnershipLocals, singleton, pair, dissolvedLocal, soleTypeArgument };
 import mir::ownership::analysis { loanEntriesFast, loanStatement };
 import mir::support::cfg { boolAt, intAtDef, makeBools, makeInts, localSpan, intSetHas, intSetAdd, intSetInsert, operandLocal, successors, blockSpan };
 
@@ -317,79 +317,127 @@ fn enumsWithVariant(types: &List<TypeDecl>, name: &String) -> List<TypeDecl> ~ {
     };
     return out;
 };
-fn dropFnAllocParamCount(ix: &OwnIndex, p: &Program, fnName: &String) -> Int ~ {
-    if size(fnName.bytes) = 0 { return 0; };
-    fi = HashMap::lookup(&ix.fnIdx, fnName, 0 - 1);
-    if fi < 0 || fi >= size(&p.functions) { return 0; };
-    f = &get(p.functions, fi);
-    cnt = 0;
-    pi = 1;
-    while pi < size(&(*f).params) [{ affirm pi >= 1; }] shrinks size((*f).params) - pi {
-        pid = get(&(*f).params, pi);
-        for li in 0..size(&(*f).locals) {
-            ld = &get((*f).locals, li);
-            if (*ld).id = pid && (*ld).ty is Type::TNamed { cnt = cnt + 1; };
+// The tags of the value a Box or sequence holds, from the container's tags at `cursor`. Its destructor drops that
+// value through an Addr local whose tags name the destructor's own handle parameters, so a held `Node<a, b>` takes
+// `a a b b` from a `List<Node<a, b>, a>` holding `a a b`. None when the destructor does not show them.
+fn heldDropTags(ix: &OwnIndex, p: &Program, containerTy: &Type, heldTy: &Type, tags: &List<String>, cursor: Int) -> Option<List<String>> ~ {
+    let out: List<String> = [];
+    let emptySeen: List<String> = [];
+    heldSlots = dropTypeSlotCount(ix, p, heldTy, &emptySeen);
+    if heldSlots <= 0 { return Option::Some { value: out }; };
+    own = dropOwnSlotCount(ix, p, containerTy);
+    if own <= 0 || cursor < 0 || cursor + own > size(tags) { return Option::None; };
+    ckey = typeNamedKey(containerTy);
+    di = declIndex(p, &ckey);
+    if di < 0 || di >= size(&ix.heldTagMap) { return Option::None; };
+    m = &get(ix.heldTagMap, di);
+    if size(m) != heldSlots { return Option::None; };
+    for k in 0..heldSlots {
+        ti = cursor + get(m, k);
+        if ti < 0 || ti >= size(tags) { return Option::None; };
+        out.push(clone(get(tags, ti)));
+    };
+    return Option::Some { value: out };
+};
+// The owner's positional drop-handle tags for the place `steps` projects out of it (own slots, then fields in
+// order, as dropTypeSlotCount counts them), or "" when the place is not a field, tuple or index path of a tagged owner.
+fn dropPlaceTag(ix: &OwnIndex, p: &Program, ownerDecl: &LocalDecl, ownerTy: &Type, steps: &List<RefStep>) -> String ~ {
+    if !ownerDecl.named { return String::new(); };
+    tags = taggedRegionVarsOf(&ownerDecl.name);
+    if size(&tags) = 0 { return String::new(); };
+    cursor = 0;
+    ty = clone(ownerTy);
+    let seen: List<String> = [];
+    for step in steps {
+        ctor = if step is RefStep::Field { clone((step as RefStep::Field).ctor) } else { String::new() };
+        unwrapping = true;
+        while unwrapping ~ {
+            da = derefAddrInner(p, &ty);
+            if da.out is Option::Some && typeNamedKey(&ty) != ctor {
+                daOut = da.out;
+                inner = (daOut as Option::Some).value;
+                held = heldDropTags(ix, p, &ty, &inner, &tags, cursor);
+                if !(held is Option::Some) { return String::new(); };
+                tags = (held as Option::Some).value;
+                cursor = 0;
+                seen = [];
+                ty = inner;
+            } else { unwrapping = false; };
         };
-        pi = pi + 1;
-    };
-    return cnt;
-};
-fn dropOwnSlotCount(ix: &OwnIndex, p: &Program, t: &Type) -> Int ~ {
-    if !(t is Type::TNamed) { return 0; };
-    nkey = typeNamedKey(t);
-    df = dropOf(p, &nkey);
-    if size(df.bytes) = 0 { return 0; };
-    di = declIndex(p, &nkey);
-    if di >= 0 && di < size(&ix.dropFnElided) && get(&ix.dropFnElided, di) { return 0; };
-    return dropFnAllocParamCount(ix, p, &df);
-};
-fn dropHasSeenStr(seen: &List<String>, s: &String) -> Bool ~ {
-    for x in seen { if x = s { return true; }; };
-    return false;
-};
-fn dropTypeSlotCount(ix: &OwnIndex, p: &Program, t: &Type, seen: &List<String>) -> Int ~ {
-    if t is Type::TArray {
-        arr = t as Type::TArray;
-        elem = Box::unbox(clone(arr.elem));
-        return dropTypeSlotCount(ix, p, &elem, seen);
-    };
-    if t is Type::TTuple {
-        total = 0;
-        for e in (t as Type::TTuple).elems {
-            if needsDropFast(p, ix, e) {
-                total = total + dropTypeSlotCount(ix, p, e, seen);
-            };
-        };
-        return total;
-    };
-    if !(t is Type::TNamed) { return 0; };
-    nkey = typeNamedKey(t);
-    if dropHasSeenStr(seen, &nkey) { return 0; };
-    nextSeen = clone(seen);
-    nextSeen.push(clone(nkey));
-    total = dropOwnSlotCount(ix, p, t);
-    di = declIndex(p, &nkey);
-    if di >= 0 && di < size(&p.types) {
-        d = get(&p.types, di);
-        if d is TypeDecl::DStruct {
-            ds = d as TypeDecl::DStruct;
-            for fd in &ds.fields {
-                if needsDropFast(p, ix, &fd.ty) {
-                    total = total + dropTypeSlotCount(ix, p, &fd.ty, &nextSeen);
+        found = false;
+        next = Type::TInt;
+        if step is RefStep::Field {
+            f = step as RefStep::Field;
+            if !(ty is Type::TNamed) { return String::new(); };
+            nkey = typeNamedKey(&ty);
+            cursor = cursor + dropOwnSlotCount(ix, p, &ty);
+            nextSeen = clone(seen);
+            nextSeen.push(clone(nkey));
+            di = declIndex(p, &nkey);
+            if di < 0 || di >= size(&p.types) { return String::new(); };
+            d = get(&p.types, di);
+            if d is TypeDecl::DStruct {
+                ds = d as TypeDecl::DStruct;
+                for fd in &ds.fields {
+                    if !found {
+                        if fd.name = f.field { found = true; next = clone(fd.ty); }
+                        else if needsDropFast(p, ix, &fd.ty) { cursor = cursor + dropTypeSlotCount(ix, p, &fd.ty, &nextSeen); };
+                    };
                 };
-            };
-        } else if d is TypeDecl::DEnum {
-            de = d as TypeDecl::DEnum;
-            for v in &de.variants {
-                for fd in &v.fields {
-                    if needsDropFast(p, ix, &fd.ty) {
-                        total = total + dropTypeSlotCount(ix, p, &fd.ty, &nextSeen);
+            } else if d is TypeDecl::DEnum {
+                de = d as TypeDecl::DEnum;
+                for v in &de.variants {
+                    for fd in &v.fields {
+                        if !found {
+                            if v.name = f.ctor && fd.name = f.field { found = true; next = clone(fd.ty); }
+                            else if needsDropFast(p, ix, &fd.ty) { cursor = cursor + dropTypeSlotCount(ix, p, &fd.ty, &nextSeen); };
+                        };
                     };
                 };
             };
+            seen = nextSeen;
+        } else if step is RefStep::TupleIndex {
+            idx = (step as RefStep::TupleIndex).index;
+            if !(ty is Type::TTuple) { return String::new(); };
+            elems = clone((ty as Type::TTuple).elems);
+            for i in 0..size(&elems) {
+                e = get(&elems, i);
+                if i = idx { found = true; next = clone(e); }
+                else if i < idx && needsDropFast(p, ix, e) { cursor = cursor + dropTypeSlotCount(ix, p, e, &seen); };
+            };
+        } else if step is RefStep::Index {
+            if ty is Type::TArray {
+                found = true;
+                next = clone(Box::unbox((ty as Type::TArray).elem));
+            } else {
+                se = sequenceElemOf(p, &ty);
+                if se.out is Option::Some {
+                    seOut = se.out;
+                    elemTy = (seOut as Option::Some).value;
+                    held = heldDropTags(ix, p, &ty, &elemTy, &tags, cursor);
+                    if !(held is Option::Some) { return String::new(); };
+                    tags = (held as Option::Some).value;
+                    cursor = 0;
+                    seen = [];
+                    found = true;
+                    next = elemTy;
+                };
+            };
+        };
+        if !found { return String::new(); };
+        ty = next;
+    };
+    count = dropTypeSlotCount(ix, p, &ty, &seen);
+    if count <= 0 || cursor < 0 || cursor + count > size(&tags) { return String::new(); };
+    tag = String::fromStr("$");
+    for si in 0..count {
+        ti = cursor + si;
+        if ti >= 0 && ti < size(&tags) {
+            d0 = tag.pushByte(toByte(64));
+            d1 = tag.pushStr(get(&tags, ti));
         };
     };
-    return total;
+    return tag;
 };
 fn dropBuildFieldTags(ix: &OwnIndex, p: &Program, ownerDecl: &LocalDecl, origTy: &Type, boxed: Bool, variants: &List<DropVariant>) -> HashMap<String, String> ~ {
     let fieldTags: HashMap<String, String> = HashMap::new();
