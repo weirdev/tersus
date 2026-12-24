@@ -39,14 +39,15 @@ def check(path, flags, expected):
 
 
 if __name__ == '__main__':
-    # Each spawn adds a 16-byte job (freed by the child) and an 8-byte result
-    # (freed by the parent). The caller, nested pair and unrelated worker do
-    # one, two and two payloads respectively. Only the process sees all five.
+    # Each spawn adds a 24-byte job (16-byte aligned header + 8-byte payload,
+    # freed by the child) and an 8-byte result (freed by the parent). The
+    # caller, nested pair and unrelated worker do one, two and two payloads
+    # respectively. Only the process sees all five.
     check(source, [], [
         ('serial', '(allocs=5 bytes=3328276 frees=5 large=2/3197153)'),
-        ('leaf', '(allocs=7 bytes=3328300 frees=6 large=2/3197153)'),
-        ('joined', '(allocs=19 bytes=9984876 frees=19 large=6/9591459)'),
-        ('process', '(allocs=29 bytes=16641428 frees=29 large=10/15985765)'),
+        ('leaf', '(allocs=7 bytes=3328308 frees=6 large=2/3197153)'),
+        ('joined', '(allocs=19 bytes=9984892 frees=19 large=6/9591459)'),
+        ('process', '(allocs=29 bytes=16641444 frees=29 large=10/15985765)'),
         ('reset', na), ('toggle', na),
     ])
     check(source, ['--freestanding-checked'], [('serial', na)])

@@ -2428,6 +2428,7 @@ Native code lays values out as C does, so that memory a program manages by hand 
 - **A struct is its fields in the order they are declared**, each at an offset that is a multiple of its alignment (its size, for a number), and its size is rounded up to the largest alignment: `struct Header { kind: U16, flags: Byte, length: I32 }` is 8 bytes, as the same struct of C is.
 - **An enum is a tag, a `U32`, and then the fields of its variant**, laid out as a struct from the first offset after the tag at which every variant's fields can start, with the room of the widest variant. C has no equivalent, so an enum is not given to C by address.
 - **An array is its elements**, each the size of one apart, as in C; a `List<Byte>` (and so a `String`) is a byte an element.
+- **Every place keeps a value's alignment**, up to 16 bytes: heap blocks, frame slots, the capture of a boxed closure (after a 32-byte header) and the argument of a thread job (after a 16-byte header), so an `I128` field is 16-byte aligned wherever its value lives.
 - **What does not change**: the validator sees values and not bytes, so no proof depends on the layout, and `eval` holds values and has none. An array held in a frame is still at most 8192 words (64 KB).
 
 ## Strings
