@@ -107,7 +107,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(checked & fast, {
             'mt_alloc_cache', 'alloc_reclaim_freestanding', 'inproc_workers', 'os_linux_freestanding',
             'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
-            'os_threads', 'native_threads',
+            'os_threads', 'io_pool_teardown_posix', 'native_threads',
         })
         self.assertEqual(fast - checked, {'native_interfaces', 'os_threads_posix'})
         for suite in native:

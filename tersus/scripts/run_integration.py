@@ -129,6 +129,8 @@ def manifest(compiler):
                 Suite('async_file_copy_cli', ['bash', 'tests/integration/async_file_copy_cli.sh', compiler]),
                 *both('os_threads'),
                 native('os_threads_posix', checked=False, opt=False),
+                native('io_pool_teardown'),
+                *both('io_pool_teardown_posix'),
                 *both('native_threads'),
                 native('parser_unicode', ('data', 'parser'), entry_finish=True),
                 native('elf_audit_test', ('compiler',), entry_finish=True),

@@ -1,7 +1,7 @@
 // Freestanding exit/teardown helpers (flushes stdout/stderr, cleans up I/O buffers, checks leaks / releases chunks, exits).
 // Kept separate from std::sys::runtime so binaries calling rtEntryFinish do not pull in @export runtime entry points.
-import std::sys::mem { rtWordAddr, slotIoPoolState, slotTimerDriverState };
-import std::sys::linux { sysExit, pageFree, sysFutexWaitShared, sysFutexWakeAll };
+import std::sys::mem { rtWordAddr, slotIoPoolState, slotIoPoolActive, slotIoPoolMeta, slotTimerDriverState };
+import std::sys::linux { sysExit, pageFree, sysGettid, sysFutexWait, sysFutexWaitShared, sysFutexWakeAll };
 import std::sys::console { rtFlushStdout, rtFlushStderr };
 import std::sys::allocstats { rtWorkerEpoch, rtAllocStatsEnabled };
 import std::sys::alloc { workerStatsCache, isCheckedMode, checkedCheckLeaks, systemReleaseChunks, rtFreePtr };
@@ -34,16 +34,69 @@ fn sysLinuxThreadJoin(ctrl: Int) -> Int [{ }] [{ }] ~ {
     return res;
 };
 
+fn ioPoolWorkerIndex(meta: Int, tid: Int) -> Int [{ }] [{ }] {
+    if meta = 0 || tid <= 0 { return 0 - 1; };
+    n = intrinsic::atomicLoad64(meta + 64, 1);
+    if n < 0 { n = 0; };
+    if n > 48 { n = 48; };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        if intrinsic::atomicLoad64(meta + 512 + i * 8, 1) = tid { return i; };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fn waitIoPoolIdle(activeAddr: Int) -> Int [{ }] [{ }] ~ {
+    a = intrinsic::atomicLoad64(activeAddr, 4);
+    while a != 0 [{ }] ~ {
+        dw = sysFutexWait(activeAddr, a);
+        a = intrinsic::atomicLoad64(activeAddr, 4);
+    };
+    return 0;
+};
+
+// A pool worker must never own or wait for teardown: the owner has to join it.
+fn isIoPoolWorkerThread(activeAddr: Int) -> Bool [{ }] [{ }] {
+    dIn = intrinsic::atomicRmw64(activeAddr, 1, 1, 4);
+    meta = intrinsic::atomicLoad64(rtWordAddr(slotIoPoolMeta()), 4);
+    isWorker = ioPoolWorkerIndex(meta, sysGettid()) >= 0;
+    prev = intrinsic::atomicRmw64(activeAddr, 2, 1, 4);
+    if prev = 1 { dw = sysFutexWakeAll(activeAddr); };
+    return isWorker;
+};
+
 // Raw process-exit teardown for DefaultIoPool (ioThreadPool()):
-// closes the queue control page, wakes all sleeping workers, joins every OS thread handle
-// stored in the pool metadata page, frees each spawnTask result slot, and releases the metadata page
+// parks slotIoPoolState() at 2 (shutting down), waits until no execute() call is still in flight,
+// closes the queue, joins every worker on both freestanding (0) and hosted pthread (1) backends,
+// frees each spawnTask result slot and the metadata page, and then publishes 3 (shut down)
 // — all BEFORE rtFlushStdout and checkedCheckLeaks, with zero std::sync imports in runtime.ll.
+// Concurrent callers return once the slot reaches 3. Returns 1, doing nothing, when called on a pool worker.
 fn rtShutdownDefaultIoPool() -> Int [{ }] [{ }] ~ {
     slotAddr = rtWordAddr(slotIoPoolState());
-    meta = intrinsic::atomicLoad64(slotAddr, 1);
-    if meta <= 1 { return 0; };
-    prev = intrinsic::atomicCmpXchg64(slotAddr, meta, 0, 3, 1);
-    if prev != meta { return 0; };
+    activeAddr = rtWordAddr(slotIoPoolActive());
+    meta = 0;
+    while meta = 0 [{ }] ~ {
+        cur = intrinsic::atomicLoad64(slotAddr, 4);
+        if cur = 3 { return 0; };
+        if cur >= 2 && isIoPoolWorkerThread(activeAddr) { return 1; };
+        if cur = 1 || cur = 2 {
+            // An initializer always publishes a page or resets to 0; returning now would strand its workers.
+            dw = sysFutexWait(slotAddr, cur);
+        } else {
+            next = if cur = 0 { 3 } else { 2 };
+            prev = intrinsic::atomicCmpXchg64(slotAddr, cur, next, 4, 4);
+            if prev = cur {
+                if cur = 0 {
+                    dWk0 = sysFutexWakeAll(slotAddr);
+                    return 0;
+                };
+                meta = cur;
+            };
+        };
+    };
+    // Waits out blocked senders too: the queue stays open and the workers keep draining it until then.
+    dIdle = waitIoPoolIdle(activeAddr);
 
     qCtrl = intrinsic::atomicLoad64(meta + 88, 1);
     if qCtrl != 0 {
@@ -67,15 +120,23 @@ fn rtShutdownDefaultIoPool() -> Int [{ }] [{ }] ~ {
     while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
         h = intrinsic::atomicLoad64(meta + 128 + i * 8, 1);
         sPtr = intrinsic::atomicLoad64(meta + 904 + i * 8, 1);
-        if h != 0 && bkMode = 0 {
-            dj = sysLinuxThreadJoin(h);
+        if h != 0 {
+            if bkMode = 0 {
+                dj = sysLinuxThreadJoin(h);
+            } else {
+                djH = intrinsic::threadJoin(h, bkMode);
+            };
         };
         if sPtr != 0 {
             ds = rtFreePtr(sPtr);
         };
         i = i + 1;
     };
+    dClr = intrinsic::atomicStore64(rtWordAddr(slotIoPoolMeta()), 0, 4);
+    dIdle2 = waitIoPoolIdle(activeAddr);
     dp = pageFree(meta, 4096);
+    dDone = intrinsic::atomicStore64(slotAddr, 3, 2);
+    dWk = sysFutexWakeAll(slotAddr);
     return 0;
 };
 
@@ -132,7 +193,13 @@ fn rtShutdownDefaultTimerDriver() -> Int [{ }] [{ }] ~ {
 };
 
 fn sysFinishNoExit() -> Int [{ }] [{ }] ~ {
-    dPool = rtShutdownDefaultIoPool();
+    poolDeclined = rtShutdownDefaultIoPool() != 0;
+    // On a pool worker (libc exit() from a task) the other workers still run and may use timers and heap memory.
+    if poolDeclined {
+        df0 = rtFlushStdout();
+        df1 = rtFlushStderr();
+        return 0;
+    };
     dTimer = rtShutdownDefaultTimerDriver();
     d0 = rtFlushStdout();
     de = rtFlushStderr();
