@@ -8,7 +8,7 @@ import data::validator::validator {
 import mir::full::records { splitNodeRef, EnvEntry };
 import mir::full::tokens { word, intToken, appendTokens, textAt };
 import mir::pack::proofs { PackTerm };
-import mir::encode::calls { indexInstances, lambdaOf, proofCallFacts, resolveProofCallee, uniqueSuffixFn };
+import mir::encode::calls { indexInstances, lambdaOf, proofCallFacts, proofCalleeAdmitted, proofSingleCalleePure, resolveProofCallee, uniqueSuffixFn };
 import mir::encode::constants { constantValueTokens, sequenceConstant };
 import mir::encode::notes { maybeWithNote };
 import mir::encode::sequence { applyStep, arraySteps, firstSteps, popSteps, proofLastSteps, pushSteps, setSteps };
@@ -29,7 +29,7 @@ import mir::encode::wire {
 struct ProofValue { pub ok: Bool, pub value: ValueRef, pub state: BuildState };
 struct ProofResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
 struct ProofCheckResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: EncStep, pub state: BuildState };
-fn unmodeledProof(extra: List<AstNode>, state: BuildState) -> ProofResult ~ {
+fn unmodeledProof(extra: List<AstNode>, state: BuildState) -> ProofResult [{ }] [{ affirm return.ok === false; }] ~ {
     return ProofResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
 };
 fn unmodeledCheck(extra: List<AstNode>, state: BuildState) -> ProofCheckResult ~ {
@@ -314,11 +314,17 @@ fn proofArg(penv: &ProgramEnv, env: &SplitEnv, id: Int, args: ProofArgs) -> Proo
     for s in &result.steps { steps.push(clone(s)); };
     args.values.push(result.value); p4t2 = mem::replace(&mut args.values, []); return ProofArgs { ok: true, extra: result.extra, steps: steps, values: p4t2, state: result.state };
 };
-fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, named: &String, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
-    resolved = resolveProofCallee(penv, &state, named);
-    if resolved is Option::None { return unmodeledProof(extra, state); };
-    callee = (resolved as Option::Some).value;
-    implCallee = validatorSymbol(&penv.checkToImpl, &callee);
+fn appendEncSteps(out: List<EncStep>, more: &List<EncStep>) -> List<EncStep> ~ {
+    for s in more { out.push(clone(s)); };
+    return out;
+};
+fn proofResolvedFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, callee: &String, ids: &List<Int>, state: BuildState) -> ProofResult [{ }] [{
+    affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+    affirm return.ok === true => proofSingleCalleePure(penv, callee) === true;
+    affirm return.ok === true => proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === true;
+}] ~ {
+    if !proofCalleeAdmitted(penv, callee) { return unmodeledProof(extra, state); };
+    implCallee = validatorSymbol(&penv.checkToImpl, callee);
     if !state.physical && size(ids) = 1 && isBoxDerefFn(&penv.storage, &implCallee) {
         return proofOperand(penv, extra, env, get(ids, 0), state);
     };
@@ -328,23 +334,27 @@ fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name
     if !state.physical && size(ids) = 2 && isSliceGetFn(&penv.storage, &implCallee) {
         return binaryOperand(penv, extra, env, ValidatorBuiltin::Get, ids, state);
     };
-    if penv.inputReaders.contains(&callee) { return unmodeledProof(extra, state); };
     args = ProofArgs { ok: true, extra: extra, steps: [], values: [], state: state };
     for id in ids {
         args = proofArg(penv, env, id, args);
         if !args.ok { return unmodeledProof(args.extra, args.state); };
     };
-    vSym = validatorSymbol(&penv.checkToImpl, &callee);
     stArgs = args.state;
-    calledId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut stArgs);
+    calledId = internSymbol(ValidatorSymbol::Call { name: implCallee.asStr() }, &mut stArgs);
     allocated = freshLocal(stArgs);
     local = allocated.id;
     apply = applySymStep(local, calledId, clone(args.values));
-    facts = proofCallFacts(penv, args.extra, &callee, &args.values, local, allocated.state);
+    facts = proofCallFacts(penv, args.extra, callee, &args.values, local, allocated.state);
     if !facts.ok { return unmodeledProof(facts.extra, facts.state); };
-    args.steps.push(apply); p4t3 = mem::replace(&mut args.steps, []); steps = p4t3;
-    for s in &facts.steps { steps.push(clone(s)); };
+    args.steps.push(apply); p4t3 = mem::replace(&mut args.steps, []);
+    steps = appendEncSteps(p4t3, &facts.steps);
     return ProofResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), state: facts.state };
+};
+fn proofUserFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, named: &String, ids: &List<Int>, state: BuildState) -> ProofResult ~ {
+    resolved = resolveProofCallee(penv, &state, named);
+    if resolved is Option::None { return unmodeledProof(extra, state); };
+    callee = (resolved as Option::Some).value;
+    return proofResolvedFnCall(penv, extra, env, &callee, ids, state);
 };
 
 struct ProofCtorFieldAcc { pub state: BuildState, pub added: List<CtorFieldId> };
@@ -759,11 +769,11 @@ fn emitPairFact(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, fact: &
 };
 fn forallFactSteps(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, guards: &List<Int>, body: Int, state: BuildState) -> ForallFactResult ~ {
     allowModelSliceGet = !state.physical;
-    constFact = constantSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet);
+    constFact = constantSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet, state.isGeneric);
     if constFact.found { return emitConstantFact(penv, extra, env, &constFact, state); };
-    lamFact = lambdaSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet);
+    lamFact = lambdaSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet, state.isGeneric);
     if lamFact.found { return emitLambdaFact(penv, extra, env, index, &lamFact, state); };
-    pairFact = pairSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet);
+    pairFact = pairSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet, state.isGeneric);
     if pairFact.found { return emitPairFact(penv, extra, env, &pairFact, state); };
     return ForallFactResult { matched: false, ok: false, extra: extra, steps: [], state: state };
 };

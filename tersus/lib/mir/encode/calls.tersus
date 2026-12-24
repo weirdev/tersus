@@ -45,7 +45,7 @@ import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LambdaInfo, LocalInfo, SplitEnv, SplitPayload, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, assignStep, assumeStep, bindSplitEnv, bindSplitLocal, bindSplitOldLocal, buildFnTable, checkStep, emptyFnInfo, emptySplitEnv, encStep,
     fnTableContains, fnTableIndex, fresh, freshLocal, havocStep, internSymbol, isBoxDerefFn, isFnConstTokens, isStubInTable,
-    literalInt, localRef, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
+    literalInt, localRef, mayDivergeInBase, operandAt, ownSeenBefore, ownSplitEnv, parseFnInfo, prependCtorFields, sourceSuffix,
     splitAddPayload, splitNameValue, splitTermItems, splitTermView, termRef, validatorSymbol
 };
 
@@ -219,8 +219,8 @@ fn applyIndexInstances(penv: &ProgramEnv, ops: &List<List<Token>>, acc: ArenaSte
 };
 
 // ---- User function calls inside proof terms (SelfHostedMir.hs:240-274, 818-845) ----
-fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String) -> Option<String> ~ {
-    if state.isGeneric || copyFind(named, String::fromStr("<"), 0) >= 0 {
+fn resolveProofCalleeName(penv: &ProgramEnv, isGeneric: Bool, named: &String) -> Option<String> ~ {
+    if isGeneric || copyFind(named, String::fromStr("<"), 0) >= 0 {
         return Option::Some { value: clone(named) };
     };
     matches = 0;
@@ -234,6 +234,29 @@ fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String) -> 
     if matches = 1 { return Option::Some { value: single }; };
     if matches = 0 { return Option::Some { value: clone(named) }; };
     if fnTableContains(&penv.functions, named) { return Option::Some { value: clone(named) }; };
+    return Option::None;
+};
+fn resolveProofCallee(penv: &ProgramEnv, state: &BuildState, named: &String) -> Option<String> ~ {
+    return resolveProofCalleeName(penv, state.isGeneric, named);
+};
+fn resolveEnvCallee(penv: &ProgramEnv, env: &SplitEnv, isGeneric: Bool, name: &String) -> Option<String> ~ {
+    lu = splitEnvLookup(&penv.sharedData, env, name);
+    if lu.found {
+        if isFnConstTokens(&lu.value) {
+            target = textAt(&lu.value, 2);
+            return resolveProofCalleeName(penv, isGeneric, &target);
+        };
+        return Option::None;
+    };
+    itIdx = penv.instanceTargets.lookupIndex(name);
+    if itIdx >= 0 {
+        itarget = clone(*penv.instanceTargets.valueRefAt(itIdx));
+        ilu = splitEnvLookup(&penv.sharedData, env, &itarget);
+        if ilu.found && isFnConstTokens(&ilu.value) {
+            itarget = textAt(&ilu.value, 2);
+        };
+        return resolveProofCalleeName(penv, isGeneric, &itarget);
+    };
     return Option::None;
 };
 
@@ -283,7 +306,107 @@ fn withInlineDepthState(state: BuildState, depth: Int) -> BuildState ~ {
     dId = mem::replace(&mut state.inlineDepth, depth);
     return state;
 };
-fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+fn proofFnInfoPure(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo) -> Bool [{ }] [{
+    affirm return === true => size(fnInfo.specWrites) = 0;
+    affirm return === true => size(fnInfo.specMutParams) = 0;
+    affirm return === true => size(fnInfo.mutBorrowed) = 0;
+    affirm return === true => fnInfo.meta.kind != FnKind::ExternFn;
+    affirm return === true => HashSet::contains(penv.inputReaders, callee) === false;
+    affirm return === true => HashSet::contains(penv.mutRefParamFns, callee) === false;
+    affirm return === true => mayDivergeInBase(penv.baseArena, fnInfo) === false;
+    affirm size(fnInfo.specWrites) > 0 => return === false;
+    affirm size(fnInfo.specMutParams) > 0 => return === false;
+    affirm size(fnInfo.mutBorrowed) > 0 => return === false;
+    affirm fnInfo.meta.kind = FnKind::ExternFn => return === false;
+    affirm HashSet::contains(penv.inputReaders, callee) === true => return === false;
+    affirm HashSet::contains(penv.mutRefParamFns, callee) === true => return === false;
+    affirm mayDivergeInBase(penv.baseArena, fnInfo) === true => return === false;
+    affirm size(fnInfo.specWrites) = 0 => size(fnInfo.specMutParams) = 0 => size(fnInfo.mutBorrowed) = 0 => fnInfo.meta.kind != FnKind::ExternFn => HashSet::contains(penv.inputReaders, callee) === false => HashSet::contains(penv.mutRefParamFns, callee) === false => mayDivergeInBase(penv.baseArena, fnInfo) === false => return === true;
+}] {
+    if size(&fnInfo.specWrites) > 0 { return false; };
+    if size(&fnInfo.specMutParams) > 0 { return false; };
+    if size(&fnInfo.mutBorrowed) > 0 { return false; };
+    if fnInfo.meta.kind = FnKind::ExternFn { return false; };
+    if penv.inputReaders.contains(callee) { return false; };
+    if penv.mutRefParamFns.contains(callee) { return false; };
+    if mayDivergeInBase(&penv.baseArena, fnInfo) { return false; };
+    return true;
+};
+fn proofSingleCalleePure(penv: &ProgramEnv, callee: &String) -> Bool [{ }] [{
+    affirm return === true => fnTableIndex(penv.functions, callee) >= 0;
+    affirm return === true => HashSet::contains(penv.inputReaders, callee) === false;
+    affirm return === true => HashSet::contains(penv.mutRefParamFns, callee) === false;
+    affirm fnTableIndex(penv.functions, callee) < 0 => return === false;
+    affirm HashSet::contains(penv.inputReaders, callee) === true => return === false;
+    affirm HashSet::contains(penv.mutRefParamFns, callee) === true => return === false;
+    affirm return === true => proofFnInfoPure(penv, callee, get(penv.functions.items, fnTableIndex(penv.functions, callee))) === true;
+}] {
+    if penv.inputReaders.contains(callee) { return false; };
+    if penv.mutRefParamFns.contains(callee) { return false; };
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi < 0 || fi >= size(&penv.functions.items) { return false; };
+    return proofFnInfoPure(penv, callee, &get(penv.functions.items, fi));
+};
+fn proofCalleeAdmitted(penv: &ProgramEnv, callee: &String) -> Bool [{ }] [{
+    affirm return === true => proofSingleCalleePure(penv, callee) === true;
+    affirm return === true => proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === true;
+    affirm proofSingleCalleePure(penv, callee) === false => return === false;
+    affirm proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === false => return === false;
+}] {
+    if !proofSingleCalleePure(penv, callee) { return false; };
+    idx = penv.checkToImpl.lookupIndex(callee);
+    if idx >= 0 {
+        implRef = penv.checkToImpl.valueRefAt(idx);
+        if !proofSingleCalleePure(penv, implRef) { return false; };
+        affirm validatorSymbol(penv.checkToImpl, callee) === *implRef;
+    } else {
+        affirm validatorSymbol(penv.checkToImpl, callee) === *callee;
+    };
+    return true;
+};
+fn proofCallFnAdmitted(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo) -> Bool [{ }] [{
+    affirm return === true => proofFnInfoPure(penv, callee, fnInfo) === true;
+    affirm return === true => proofCalleeAdmitted(penv, callee) === true;
+    affirm return === true => size(fnInfo.specWrites) = 0;
+    affirm return === true => size(fnInfo.specMutParams) = 0;
+    affirm return === true => size(fnInfo.mutBorrowed) = 0;
+    affirm return === true => fnInfo.meta.kind != FnKind::ExternFn;
+    affirm return === true => HashSet::contains(penv.inputReaders, callee) === false;
+    affirm return === true => HashSet::contains(penv.mutRefParamFns, callee) === false;
+    affirm return === true => mayDivergeInBase(penv.baseArena, fnInfo) === false;
+}] {
+    if !proofFnInfoPure(penv, callee, fnInfo) { return false; };
+    ghost okLegal = proofPurityLegalControl(penv, callee, fnInfo);
+    affirm okLegal === true;
+    return proofCalleeAdmitted(penv, callee);
+};
+ghost fn proofPurityLegalControl(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo) -> Bool [{
+    affirm size(fnInfo.specWrites) = 0;
+    affirm size(fnInfo.specMutParams) = 0;
+    affirm size(fnInfo.mutBorrowed) = 0;
+    affirm fnInfo.meta.kind != FnKind::ExternFn;
+    affirm HashSet::contains(penv.inputReaders, callee) === false;
+    affirm HashSet::contains(penv.mutRefParamFns, callee) === false;
+    affirm mayDivergeInBase(penv.baseArena, fnInfo) === false;
+}] [{
+    affirm return === true;
+}] {
+    return proofFnInfoPure(penv, callee, fnInfo);
+};
+fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult [{ }] [{
+    affirm return.ok === true => proofFnInfoPure(penv, callee, fnInfo) === true;
+    affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+    affirm return.ok === true => size(fnInfo.specWrites) = 0;
+    affirm return.ok === true => size(fnInfo.specMutParams) = 0;
+    affirm return.ok === true => size(fnInfo.mutBorrowed) = 0;
+    affirm return.ok === true => fnInfo.meta.kind != FnKind::ExternFn;
+    affirm return.ok === true => HashSet::contains(penv.inputReaders, callee) === false;
+    affirm return.ok === true => HashSet::contains(penv.mutRefParamFns, callee) === false;
+    affirm return.ok === true => mayDivergeInBase(penv.baseArena, fnInfo) === false;
+}] ~ {
+    if !proofCallFnAdmitted(penv, callee, fnInfo) {
+        return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
+    };
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
@@ -342,10 +465,17 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     };
     return ArenaStepsResult { ok: true, extra: pExtra, steps: pSteps, state: withInlineDepthState(pState, savedDepth) };
 };
-fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult [{ }] [{
+    affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+    affirm return.ok === true => proofSingleCalleePure(penv, callee) === true;
+    affirm return.ok === true => proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === true;
+}] ~ {
+    if !proofCalleeAdmitted(penv, callee) {
+        return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
+    };
     fi = fnTableIndex(&penv.functions, callee);
     if fi < 0 || fi >= size(&penv.functions.items) {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+        return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
     };
     return proofCallFactsFor(penv, extra, callee, &get(penv.functions.items, fi), refs, resultLocal, state);
 };

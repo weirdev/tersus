@@ -5,12 +5,14 @@ import std::set::set { HashSet };
 import data::ast::ast { AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstStatement, AstTermination, AstValidation, AstValue };
 import data::intrinsics::intrinsics { AstPrim };
 import data::codec::codec { Token };
+import data::meta::meta { FnKind };
 import data::validator::validator { ExecutionEnd, ExecutionStep, LoopTest, LoopVariantMode, LoopVariantTest, ValidatorBuiltin, ValidatorFn, ValidatorRelation, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt };
 import mir::full::tokens { integerAt, intToken, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, word, wordIs };
 import mir::pack::proofs { PackTerm };
 import mir::encode::analysis { AliasEffects, HeldParam, blockTermLine, heldParams, intListHas, operandLocalTok, parseCallTerm, pushUniqueInt, resolveRef, staleAfter, swapRefRootTok, termSuccessors, writeReach };
+import mir::encode::calls { proofCallFnAdmitted, proofCalleeAdmitted, proofFnInfoPure, proofSingleCalleePure, resolveEnvCallee, resolveProofCalleeName };
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { TypedSteps, typeSteps };
 import mir::encode::lifetimes { LifetimeModel, lifetimeLoopHavocs };
@@ -22,13 +24,13 @@ import mir::encode::quantifiers { assumedForall, assumedImplies };
 import mir::encode::references { RefContext, TypedStepsAcc, bindView, havocOne, keepsShape, loopReboundViews };
 import mir::encode::sequence { applyStep };
 import mir::encode::sequencefacts { proofBuiltin };
-import mir::encode::types { ProgramEnv, SharedEnvData, TypeTable, splitEnvLookup };
+import mir::encode::types { ProgramEnv, SharedEnvData, TypeTable, splitEnvHas, splitEnvLookup };
 import mir::encode::variants { requireNarrowedProofArgs, variantRequirement };
 import mir::encode::wire {
     BuildState, EncStep, FnInfo, FnTable, LoopInfo, SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, bindSplitLocal, checkStep, emptySplitEnv, encStep, fieldSymbol,
-    fnTableContains, fnTableIndex, freshLocal, internSymbol, isBoxDerefFn, isFnConstTokens, literalInt,
-    localRef, operandAt, relOfInt, splitNameValue, splitStatementAt, splitTermItems,
+    fnTableContains, fnTableIndex, freshLocal, internSymbol, isBoxDerefFn, literalInt,
+    localRef, mayDivergeInBase, operandAt, relOfInt, splitNameValue, splitStatementAt, splitTermItems,
     splitTermView, stripEncSteps, termRef, validatorSymbol
 };
 fn loopType(
@@ -122,14 +124,14 @@ fn noVariantTestInfo() -> VariantTestInfo ~ {
 
 struct ExprResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: ValueRef, pub state: BuildState };
 struct ExprArgs { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub values: List<ValueRef>, pub state: BuildState };
-fn unmodeledExpr(extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
+fn unmodeledExpr(extra: List<AstNode>, state: BuildState) -> ExprResult [{ }] [{ affirm return.ok === false; }] ~ {
     return ExprResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
 };
 fn withInlineDepth(state: BuildState, depth: Int) -> BuildState ~ {
     dId = mem::replace(&mut state.inlineDepth, depth);
     return state;
 };
-fn factsResult(ok: Bool, extra: List<AstNode>, steps: List<EncStep>, state: BuildState) -> RuleState ~ {
+fn factsResult(ok: Bool, extra: List<AstNode>, steps: List<EncStep>, state: BuildState) -> RuleState [{ }] [{ affirm return.ok === ok; }] ~ {
     return RuleState { ok: ok, extra: extra, steps: steps, state: state, env: emptySplitEnv(), nextLocal: 0 };
 };
 fn remapEntryValue(val: &List<Token>, bindings: &HashMap<Int, List<Token>>) -> List<Token> ~ {
@@ -164,7 +166,20 @@ fn remapProofCallEnv(penv: &ProgramEnv, baseEnv: &SplitEnv, bindings: &HashMap<I
     };
     return bindSplitLocal(SplitEnv { own: own, oldOwn: clone(baseEnv.oldOwn), sharedIdx: 0 - 1, onlyFnShared: false }, String::fromStr("return"), resultLocal);
 };
-fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
+fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState [{ }] [{
+    affirm return.ok === true => proofFnInfoPure(penv, callee, fnInfo) === true;
+    affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+    affirm return.ok === true => size(fnInfo.specWrites) = 0;
+    affirm return.ok === true => size(fnInfo.specMutParams) = 0;
+    affirm return.ok === true => size(fnInfo.mutBorrowed) = 0;
+    affirm return.ok === true => fnInfo.meta.kind != FnKind::ExternFn;
+    affirm return.ok === true => HashSet::contains(penv.inputReaders, callee) === false;
+    affirm return.ok === true => HashSet::contains(penv.mutRefParamFns, callee) === false;
+    affirm return.ok === true => mayDivergeInBase(penv.baseArena, fnInfo) === false;
+}] ~ {
+    if !proofCallFnAdmitted(penv, callee, fnInfo) {
+        return factsResult(false, extra, [], state);
+    };
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
@@ -218,9 +233,14 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     };
     return factsResult(true, pExtra, pSteps, withInlineDepth(pState, savedDepth));
 };
-fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
+fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState [{ }] [{
+    affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+    affirm return.ok === true => proofSingleCalleePure(penv, callee) === true;
+    affirm return.ok === true => proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === true;
+}] ~ {
+    if !proofCalleeAdmitted(penv, callee) { return factsResult(false, extra, [], state); };
     fi = fnTableIndex(&penv.functions, callee);
-    if fi < 0 || fi >= size(&penv.functions.items) { return factsResult(true, extra, [], state); };
+    if fi < 0 || fi >= size(&penv.functions.items) { return factsResult(false, extra, [], state); };
     return exprProofCallFactsFor(penv, callee, &get(penv.functions.items, fi), refs, resultLocal, extra, state);
 };
 fn exprApply1(penv: &ProgramEnv, env: &SplitEnv, fnVal: ValidatorFn, argId: Int, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
@@ -247,6 +267,34 @@ fn evalExprArg(penv: &ProgramEnv, env: &SplitEnv, argId: Int, acc: ExprArgs) -> 
     r = exprOperand(penv, env, argId, acc.extra, acc.state);
     if !r.ok { return ExprArgs { ok: false, extra: r.extra, steps: [], values: [], state: r.state }; };
     acc.values.push(r.value); p4t2 = mem::replace(&mut acc.values, []); return ExprArgs { ok: true, extra: r.extra, steps: appendSteps(acc.steps, &r.steps), values: p4t2, state: r.state };
+};
+fn exprResolvedFnCall(penv: &ProgramEnv, env: &SplitEnv, callee: &String, args: &List<Int>, extra: List<AstNode>, state: BuildState) -> ExprResult [{ }] [{
+    affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+    affirm return.ok === true => proofSingleCalleePure(penv, callee) === true;
+    affirm return.ok === true => proofSingleCalleePure(penv, validatorSymbol(penv.checkToImpl, callee)) === true;
+}] ~ {
+    if !proofCalleeAdmitted(penv, callee) { return unmodeledExpr(extra, state); };
+    vSym = validatorSymbol(&penv.checkToImpl, callee);
+    if !state.physical && size(args) = 1 && isBoxDerefFn(&penv.storage, &vSym) {
+        return exprOperand(penv, env, get(args, 0), extra, state);
+    };
+    argAcc = ExprArgs { ok: true, extra: extra, steps: [], values: [], state: state };
+    for argId in args {
+        argAcc = evalExprArg(penv, env, argId, argAcc);
+    };
+    if !argAcc.ok { return unmodeledExpr(argAcc.extra, argAcc.state); };
+    argExtra = argAcc.extra;
+    argSteps = argAcc.steps;
+    argValues = argAcc.values;
+    argState = argAcc.state;
+    namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut argState);
+    alloc = freshLocal(argState);
+    local = alloc.id;
+    apply = applySymStep(local, namedId, clone(argValues));
+    facts = exprProofCallFacts(penv, callee, &argValues, local, argExtra, alloc.state);
+    if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
+    p4t3 = argSteps; p4t3.push(apply); steps = appendSteps(p4t3, &facts.steps);
+    return ExprResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), state: facts.state };
 };
 fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extra: List<AstNode>, state: BuildState) -> ExprResult ~ {
     if (*expr) is AstExpression::Var {
@@ -297,34 +345,13 @@ fn exprOperandExpr(penv: &ProgramEnv, env: &SplitEnv, expr: &AstExpression, extr
     };
     if varNameId >= 0 {
         fname = splitNameValue(&penv.baseArena, &extra, varNameId);
-        if fname.eqStr("size") && size(&args) = 1 {
-            return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
+        resolved = resolveEnvCallee(penv, env, state.isGeneric, &fname);
+        if resolved is Option::Some {
+            callee = (resolved as Option::Some).value;
+            return exprResolvedFnCall(penv, env, &callee, &args, extra, state);
         };
-        lu = splitEnvLookup(&penv.sharedData, env, &fname);
-        if lu.found && isFnConstTokens(&lu.value) {
-            callee = textAt(&lu.value, 2);
-            if !state.physical && size(&args) = 1 && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
-                return exprOperand(penv, env, get(&args, 0), extra, state);
-            };
-            if penv.inputReaders.contains(&callee) { return unmodeledExpr(extra, state); };
-            argAcc = ExprArgs { ok: true, extra: extra, steps: [], values: [], state: state };
-            for argId in &args {
-                argAcc = evalExprArg(penv, env, argId, argAcc);
-            };
-            if !argAcc.ok { return unmodeledExpr(argAcc.extra, argAcc.state); };
-            argExtra = argAcc.extra;
-            argSteps = argAcc.steps;
-            argValues = argAcc.values;
-            argState = argAcc.state;
-            vSym = validatorSymbol(&penv.checkToImpl, &callee);
-            namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut argState);
-            alloc = freshLocal(argState);
-            local = alloc.id;
-            apply = applySymStep(local, namedId, clone(argValues));
-            facts = exprProofCallFacts(penv, &callee, &argValues, local, argExtra, alloc.state);
-            if !facts.ok { return unmodeledExpr(facts.extra, facts.state); };
-            p4t3 = argSteps; p4t3.push(apply); steps = appendSteps(p4t3, &facts.steps);
-            return ExprResult { ok: true, extra: facts.extra, steps: steps, value: localRef(local), state: facts.state };
+        if !splitEnvHas(&penv.sharedData, env, &fname) && !penv.instanceTargets.contains(&fname) && fname.eqStr("size") && size(&args) = 1 {
+            return exprApply1(penv, env, fnBuiltin(ValidatorBuiltin::Size), get(&args, 0), extra, state);
         };
         return unmodeledExpr(extra, state);
     };
@@ -436,7 +463,7 @@ fn allUpperStable(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, assi
     for v in &vars { if !upperStable(penv, env, assigned, v) { return false; }; };
     return true;
 };
-fn matchPartsVar(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, exprId: Int) -> Option<String> ~ {
+fn matchPartsVar(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, isGeneric: Bool, exprId: Int) -> Option<String> ~ {
     cur = exprId;
     steps = 0;
     while steps < 8 [{ affirm steps >= 0; }] ~ {
@@ -458,12 +485,16 @@ fn matchPartsVar(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, exprI
                     fNode = splitNodeRef(&penv.baseArena, extra, snId1);
                     if (*fNode) is AstNode::Expression && (((*fNode) as AstNode::Expression).value is AstExpression::Var) {
                         fname = splitNameValue(&penv.baseArena, extra, (((*fNode) as AstNode::Expression).value as AstExpression::Var).n);
-                        callee = clone(fname);
-                        lu = splitEnvLookup(&penv.sharedData, env, &fname);
-                        if lu.found && isFnConstTokens(&lu.value) { callee = textAt(&lu.value, 2); };
-                        if isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
-                            cur = get(&args, 0);
-                            steps = steps + 1;
+                        resolved = resolveEnvCallee(penv, env, isGeneric, &fname);
+                        if resolved is Option::None && !splitEnvHas(&penv.sharedData, env, &fname) && !penv.instanceTargets.contains(&fname) {
+                            resolved = resolveProofCalleeName(penv, isGeneric, &fname);
+                        };
+                        if resolved is Option::Some {
+                            callee = (resolved as Option::Some).value;
+                            if proofCalleeAdmitted(penv, &callee) && isBoxDerefFn(&penv.storage, validatorSymbol(&penv.checkToImpl, &callee)) {
+                                cur = get(&args, 0);
+                                steps = steps + 1;
+                            } else { return Option::None; };
                         } else { return Option::None; };
                     } else { return Option::None; };
                 } else { return Option::None; };
@@ -1209,7 +1240,7 @@ fn encodeLoopCore(
         };
     } else if termVal is AstTermination::Parts {
         exprId = (termVal as AstTermination::Parts).e;
-        v = matchPartsVar(penv, &ex1, &spec.env, exprId);
+        v = matchPartsVar(penv, &ex1, &spec.env, st1.isGeneric, exprId);
         if v is Option::None { return rejectedLoopCore(ex1, st1); };
         vName = (v as Option::Some).value;
         lu = splitEnvLookup(&penv.sharedData, &spec.env, &vName);
