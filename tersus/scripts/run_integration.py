@@ -112,6 +112,8 @@ def manifest(compiler):
                 native('fs_freestanding'),
                 *both('env_time_freestanding', ('alpha', '', 'beta'), ('one', 'two')),
                 native('pool_freestanding'),
+                native('thread_launch_failure'),
+                python('thread_launch_ir'),
                 native('async_fs_freestanding'),
                 *both('os_threads'),
                 native('os_threads_posix', checked=False, opt=False),

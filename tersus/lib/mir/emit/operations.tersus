@@ -295,6 +295,19 @@ fn operandLocalId(o: &Operand) -> Int [{ }] [{ }] {
     if o is Operand::Move { return (o as Operand::Move).local; };
     return 0 - 1;
 };
+// A failed launch yields `(0, null)`; joining it would read and free a slot that does not exist.
+fn guardJoinSlot(g: &mut Gen, h: &String, s: &String) -> Int writes(g) [{ }] [{ }] {
+    hOk = ins(g, "tjh_ok", "icmp ne i64 ".thenString(h).concatStr(", 0"));
+    sOk = ins(g, "tjs_ok", "icmp ne ptr ".thenString(s).concatStr(", null"));
+    ok = ins(g, "tj_ok", "and i1 ".thenString(&hOk).concatStr(", ").then(&sOk));
+    badLbl = freshLabel(g, "join_bad");
+    okLbl = freshLabel(g, "join_ok");
+    d0 = emit(g, "br i1 ".thenString(&ok).concatStr(", label %").then(&okLbl).concatStr(", label %").then(&badLbl));
+    d1 = label(g, badLbl);
+    d2 = ins(g, "tjtrap", "call i64 asm sideeffect \"syscall\", \"".concat(syscallConstraints(2)).concatStr("\"(i64 231, i64 103)"));
+    d3 = emit(g, String::fromStr("unreachable"));
+    return label(g, okLbl);
+};
 fn syscallConstraints(n: Int) -> Str<'static> [{ }] [{ }] {
     if n = 1 { return "={rax},{rax},~{rcx},~{r11},~{memory}"; };
     if n = 2 { return "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}"; };
@@ -822,6 +835,7 @@ fn rvalue(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &
         if op is MirIntrinsic::JoinTask && n = 2 {
             h = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
             s = operandValue(g, pool, cx, f, Type::TAddr { inner: Box::new(clone(destType)) }, get(args, 1));
+            dg = guardJoinSlot(g, &h, &s);
             dtj = ins(g, "tj", "call i64 @tersus_thread_join(i64 ".thenString(&h).concatStr(", i64 -1)"));
             val = loadAt(g, destType, &s);
             df = emit(g, "call void @tersus_addr_free(ptr ".thenString(&s).concatStr(")"));
@@ -1187,7 +1201,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
             tramp = threadTrampolineSymbol(&cx.symbolPrefix, callee);
             hVal = ins(g, "th", "call i64 @tersus_thread_spawn(ptr ".thenString(&tramp).concatStr(", i64 ").then(&ji).concatStr(", i64 -1)"));
             // If OS thread creation fails (`hVal == 0`), the trampoline never runs: drop the moved
-            // closure payload and free `jobPtr` here so `--freestanding-checked` reports zero leaks.
+            // closure payload and free both allocations, so a failed launch yields `(0, null)`.
             thOk = ins(g, "th_ok", "icmp ne i64 ".thenString(&hVal).concatStr(", 0"));
             failLbl = freshLabel(g, "spawn_fail");
             doneLbl = freshLabel(g, "spawn_done");
@@ -1199,17 +1213,20 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 de = emit(g, "call void ".thenString(dropSymbol(&cx.symbolPrefix, &cx.types, &argTy)).concatStr("(ptr ").then(&payPtr).then(&dExtra).concatStr(")"));
             };
             d3 = emit(g, "call void @tersus_addr_free(ptr ".thenString(&jobPtr).concatStr(")"));
+            d3s = emit(g, "call void @tersus_addr_free(ptr ".thenString(&slotPtr).concatStr(")"));
             d4 = emit(g, "br label %".thenString(&doneLbl));
             d5 = label(g, doneLbl);
+            slotOut = ins(g, "tslot_out", "select i1 ".thenString(&thOk).concatStr(", ptr ").then(&slotPtr).concatStr(", ptr null"));
             df = freeOld(g, cx, f, dropsOld, ty, dest);
             p0 = gepConst(g, "tp0", &target, tupleElemOffset(cx, &es, 0));
             d6 = emit(g, "store i64 ".thenString(&hVal).concatStr(", ptr ").then(&p0));
             p1 = gepConst(g, "tp1", &target, tupleElemOffset(cx, &es, 1));
-            return emit(g, "store ptr ".thenString(&slotPtr).concatStr(", ptr ").then(&p1));
+            return emit(g, "store ptr ".thenString(&slotOut).concatStr(", ptr ").then(&p1));
         };
         if op is MirIntrinsic::JoinTask && n = 2 {
             h = operandValue(g, pool, cx, f, Type::TInt, get(args, 0));
             s = operandValue(g, pool, cx, f, Type::TAddr { inner: Box::new(clone(ty)) }, get(args, 1));
+            dg = guardJoinSlot(g, &h, &s);
             dtj = ins(g, "tj", "call i64 @tersus_thread_join(i64 ".thenString(&h).concatStr(", i64 -1)"));
             df = freeOld(g, cx, f, dropsOld, ty, dest);
             dc = copyWords(g, &target, &s, bytes);
