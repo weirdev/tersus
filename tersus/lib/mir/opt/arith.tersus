@@ -595,18 +595,22 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
     if entryIdx < 0 || entryIdx >= nb { entryIdx = 0; };
     entryEnv = topEnv(nInt);
     if useParamSeed && HashSet::contains(&sum.hasParam, &f.name) {
-        plo = HashMap::lookup(&sum.paramLo, &f.name, []);
-        phi = HashMap::lookup(&sum.paramHi, &f.name, []);
-        pi = 0;
-        while pi < size(f.params) && pi < size(plo) && pi < size(phi) [{
-            affirm pi >= 0; affirm pi <= size(f.params);
-        }] shrinks size(f.params) - pi {
-            pl = get(&f.params, pi);
-            ps = intAtDef(&ii.map, pl, 0 - 1);
-            if ps >= 0 {
-                entryEnv = setSlotRange(entryEnv, ps, Range { lo: get(&plo, pi), hi: get(&phi, pi) });
+        ploIdx = sum.paramLo.lookupIndex(&f.name);
+        phiIdx = sum.paramHi.lookupIndex(&f.name);
+        if ploIdx >= 0 && phiIdx >= 0 {
+            plo = sum.paramLo.valueRefAt(ploIdx);
+            phi = sum.paramHi.valueRefAt(phiIdx);
+            pi = 0;
+            while pi < size(f.params) && pi < size(plo) && pi < size(phi) [{
+                affirm pi >= 0; affirm pi <= size(f.params);
+            }] shrinks size(f.params) - pi {
+                pl = get(&f.params, pi);
+                ps = intAtDef(&ii.map, pl, 0 - 1);
+                if ps >= 0 {
+                    entryEnv = setSlotRange(entryEnv, ps, Range { lo: get(*plo, pi), hi: get(*phi, pi) });
+                };
+                pi = pi + 1;
             };
-            pi = pi + 1;
         };
     };
     envs = setBlockEnv(envs, entryIdx, entryEnv);
@@ -862,6 +866,69 @@ fn collectAddrTakenFn(f: &Function, out: HashSet<String>) -> HashSet<String> ~ {
     return acc;
 };
 
+fn mergeParamLoInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, args: &List<Operand>) -> Int ~ {
+    na = size(args);
+    loIdx = (*m).lookupIndex(cname);
+    if loIdx >= 0 {
+        ploRef = (*m).valueMutAt(loIdx);
+        ai = 0;
+        while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
+            ar = opRange(imap, lo, hi, &get(*args, ai));
+            if ai < size(*ploRef) {
+                oldV = get(*ploRef, ai);
+                (*ploRef).set(ai, minInt(oldV, ar.lo));
+            } else {
+                (*ploRef).push(minInt(iMinVal(), ar.lo));
+            };
+            ai = ai + 1;
+        };
+        while size(*ploRef) > na && size(*ploRef) > 0 [{ affirm size(*ploRef) >= 0; }] shrinks size(*ploRef) {
+            (*ploRef).pop();
+        };
+    } else {
+        nlo = [];
+        ai = 0;
+        while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
+            ar = opRange(imap, lo, hi, &get(*args, ai));
+            nlo.push(minInt(iMinVal(), ar.lo));
+            ai = ai + 1;
+        };
+        (*m).insert(clone(cname), nlo);
+    };
+    return 0;
+};
+fn mergeParamHiInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, args: &List<Operand>) -> Int ~ {
+    na = size(args);
+    hiIdx = (*m).lookupIndex(cname);
+    if hiIdx >= 0 {
+        phiRef = (*m).valueMutAt(hiIdx);
+        ai = 0;
+        while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
+            ar = opRange(imap, lo, hi, &get(*args, ai));
+            if ai < size(*phiRef) {
+                oldV = get(*phiRef, ai);
+                (*phiRef).set(ai, maxInt(oldV, ar.hi));
+            } else {
+                (*phiRef).push(maxInt(iMaxVal(), ar.hi));
+            };
+            ai = ai + 1;
+        };
+        while size(*phiRef) > na && size(*phiRef) > 0 [{ affirm size(*phiRef) >= 0; }] shrinks size(*phiRef) {
+            (*phiRef).pop();
+        };
+    } else {
+        nhi = [];
+        ai = 0;
+        while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
+            ar = opRange(imap, lo, hi, &get(*args, ai));
+            nhi.push(maxInt(iMaxVal(), ar.hi));
+            ai = ai + 1;
+        };
+        (*m).insert(clone(cname), nhi);
+    };
+    return 0;
+};
+
 // Fast 1-pass call-site Int argument collector using already-known return ranges and simple block defs (no worklist!)
 fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String>, sum: FnRangeSummary) -> FnRangeSummary ~ {
     s = sum;
@@ -932,7 +999,6 @@ fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String
             tc = blk.term as Terminator::Call;
             cname = calleeNameOf(&tc.callee);
             if size(cname.bytes) > 0 && HashSet::contains(intParamFns, &cname) {
-                na = size(tc.args);
                 if !HashSet::contains(&s.hasParam, &cname) {
                     plo = [];
                     phi = [];
@@ -943,20 +1009,8 @@ fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String
                     };
                     s.hasParam.insert(clone(cname)); s.paramLo.insert(clone(cname), plo); s.paramHi.insert(cname, phi);
                 } else {
-                    oldLo = HashMap::lookup(&s.paramLo, &cname, []);
-                    oldHi = HashMap::lookup(&s.paramHi, &cname, []);
-                    nlo = [];
-                    nhi = [];
-                    ai = 0;
-                    while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
-                        ar = opRange(&ii.map, &lo, &hi, &get(tc.args, ai));
-                        olo = intAtDef(&oldLo, ai, iMinVal());
-                        ohi = intAtDef(&oldHi, ai, iMaxVal());
-                        nlo.push(minInt(olo, ar.lo));
-                        nhi.push(maxInt(ohi, ar.hi));
-                        ai = ai + 1;
-                    };
-                    s.paramLo.insert(clone(cname), nlo); s.paramHi.insert(cname, nhi);
+                    dPlo = mergeParamLoInPlace(&mut s.paramLo, &cname, &ii.map, &lo, &hi, &tc.args);
+                    dPhi = mergeParamHiInPlace(&mut s.paramHi, &cname, &ii.map, &lo, &hi, &tc.args);
                 };
             };
         };
