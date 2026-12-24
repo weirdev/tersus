@@ -1864,14 +1864,14 @@ fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompi
                 };
             };
         };
-        f0Res = ExecOut { ok: true, exitedZero: true, code: 0, stdout: String::new(), stderr: String::new() };
+        f0Res = ExecOut { ok: true, exitedZero: true, code: 0, signaled: false, stdout: String::new(), stderr: String::new() };
         dTrim1 = systemTrimHeap();
         if size(&parsedUnits) = 0 { return linkErr(String::fromStr("elaborator returned zero units")); };
         finAll = FinishUnitsOut { ok: true, error: String::new(), mirs: [], progs: finProgsAll, hasProgs: true };
         dp2b = profLog(prof, "finish_lowered_e0", t1);
     } else {
         parsed = parsePackageReplyText(&f0Res.stdout);
-        f0Res = ExecOut { ok: true, exitedZero: true, code: 0, stdout: String::new(), stderr: String::new() };
+        f0Res = ExecOut { ok: true, exitedZero: true, code: 0, signaled: false, stdout: String::new(), stderr: String::new() };
         dTrim1 = systemTrimHeap();
         dp1 = profLog(prof, "f0_parse", t1);
         if !parsed.ok { return linkErr(parsed.error); };
@@ -3764,7 +3764,7 @@ fn capturePkgTestCase(tc: &Toolchain, opts: &CaptureOpts, stdSnap: &StdSnapshot,
     return cap;
 };
 
-fn runDataCaseCaptured(tc: &Toolchain, ir: String, c: &TestCase, caseIdx: Int, hosted: Bool, checked: Bool) -> StatusOut ~ {
+fn runCaseWithData(tc: &Toolchain, ir: String, c: &TestCase, caseIdx: Int, hosted: Bool, checked: Bool) -> ExecOut ~ {
     workDir = String::new();
     if size(&c.dataFiles) > 0 {
         dName = String::new();
@@ -3775,10 +3775,14 @@ fn runDataCaseCaptured(tc: &Toolchain, ir: String, c: &TestCase, caseIdx: Int, h
         tmpBase = joinPathStr(&tc.cacheDir, "tmp");
         workDir = joinPath(&tmpBase, &dName);
         st = stageTestFiles(clone(workDir), &c.dataFiles, String::fromStr("DATA"));
-        if !st.ok { return st; };
+        if !st.ok { return ExecOut { ok: false, exitedZero: false, code: 0 - 1, signaled: false, stdout: String::new(), stderr: st.error }; };
     };
     ran = buildAndRunIrCaptured(tc, ir, clone((*c).args), c.stdinText.clone(), clone(workDir), hosted, checked);
     if size(&workDir.bytes) > 0 { dRm = removeTree(&workDir, 8); };
+    return ran;
+};
+
+fn checkRunEq(c: &TestCase, ran: &ExecOut) -> StatusOut ~ {
     if !ran.ok { return statusErr("run harness error: ".concatString(&ran.stderr)); };
     if ran.code != 0 {
         errMsg = String::new();
@@ -3794,7 +3798,32 @@ fn runDataCaseCaptured(tc: &Toolchain, ir: String, c: &TestCase, caseIdx: Int, h
     return statusOk(String::new());
 };
 
+fn checkRuntimeFail(c: &TestCase, ran: &ExecOut) -> StatusOut ~ {
+    if !ran.ok { return statusErr("run harness error: ".concatString(&ran.stderr)); };
+    if ran.code = 0 { return statusErr(String::fromStr("expected runtime failure, but exited 0")); };
+    if c.hasExit && (ran.signaled || ran.code != c.exitCode) {
+        errMsg = String::fromStr("expected exit ");
+        d0 = pushIntDigits(&mut errMsg, c.exitCode);
+        d1 = errMsg.pushStrView(if ran.signaled { ", got signal " } else { ", got " });
+        d2 = pushIntDigits(&mut errMsg, if ran.signaled { ran.code - 128 } else { ran.code });
+        d3 = errMsg.pushStrView(": ");
+        d4 = errMsg.pushStr(&ran.stderr);
+        return statusErr(errMsg);
+    };
+    return matchExpectedFail(c, &ran.stderr);
+};
+
+fn caseShapeError(c: &TestCase) -> String ~ {
+    isRuntimeFail = c.kind.eqStr("runtime-fail");
+    if c.hasExit && !isRuntimeFail { return String::fromStr("EXIT is only valid for runtime-fail"); };
+    if isRuntimeFail && c.hasExpect && size(&c.expect.bytes) = 0 { return String::fromStr("runtime-fail EXPECT must not be empty"); };
+    if isRuntimeFail && !c.hasExpect && !c.hasExit { return String::fromStr("runtime-fail needs EXPECT or EXIT"); };
+    return String::new();
+};
+
 fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &TestCase, caseIdx: Int, checked: Bool, stdSnap: &StdSnapshot, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>) -> StatusOut ~ {
+    shapeErr = caseShapeError(c);
+    if size(&shapeErr.bytes) > 0 { return statusErr(shapeErr); };
     isPkg = c.kind.startsWith("pkg-");
     let noRoots: List<PkgRoot> = [];
     catStr = selectCatalogFromCells(sc, ws, c.noPrelude, String::new());
@@ -3860,10 +3889,13 @@ fn runOneTestCase(tc: &Toolchain, f0: &Worker, e0: &Worker, val: &ValInfo, c: &T
         return statusOk(String::new());
     };
 
-    if c.kind.eqStr("run-eq") || c.kind.eqStr("pkg-run-eq") {
+    isRuntimeFail = c.kind.eqStr("runtime-fail");
+    if isRuntimeFail || c.kind.eqStr("run-eq") || c.kind.eqStr("pkg-run-eq") {
         ir = lowerAndEmitFused(e0, linked.linkedProg, false, cap.hasStd);
         if !ir.ok { return statusErr("backend failed: ".concatString(&ir.error)); };
-        return runDataCaseCaptured(tc, ir.ir, c, caseIdx, ir.hosted, checked);
+        ran = runCaseWithData(tc, ir.ir, c, caseIdx, ir.hosted, checked);
+        if isRuntimeFail { return checkRuntimeFail(c, &ran); };
+        return checkRunEq(c, &ran);
     };
 
     return statusErr("unknown test kind: ".concatString(&c.kind));

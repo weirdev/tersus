@@ -16,6 +16,7 @@ OPT arg <n>                       optional, repeatable: a program argument
 <n bytes>
 EXPECT <n>                        optional
 <n bytes>
+EXIT <status>                     optional, runtime-fail only: decimal 1..255, no blob
 STDIN <n>                         optional
 <n bytes>
 FILE <relative path> <n>          optional, repeatable (package cases)
@@ -37,10 +38,24 @@ then discard one newline.
 |---|---|---|
 | `check-pass` | `tersus check <entry>` | exit 0 and stdout `OK` |
 | `check-fail` | `tersus check <entry>` | non-zero exit, and `EXPECT` (when present) is a substring of stderr |
-| `run-eq` | `tersus --freestanding-checked run <entry> <args>` | exit 0 and stdout equals `EXPECT` exactly |
-| `run-fail` | `tersus --freestanding-checked run <entry>` | non-zero exit and `EXPECT` is a substring of stderr |
+| `run-eq` | `tersus run <entry> <args>` | exit 0 and stdout equals `EXPECT` exactly |
+| `run-fail` | `tersus run <entry> <args>` | fails at any stage (capture, elaboration, validation, backend, build, or the program itself), and `EXPECT` (when present) is a substring of that stage's error or the program's stderr |
+| `runtime-fail` | `tersus run <entry> <args>` | every stage through launch succeeds, the program exits non-zero, `EXPECT` (when present) is a substring of its stderr, and, when `EXIT` is present, the program exited normally (not killed by a signal) with that status |
 | `assumptions-eq` | `tersus assumptions <entry>` | stdout equals `EXPECT` |
 | `pkg-check-pass` / `pkg-check-fail` / `pkg-run-eq` / `pkg-assumptions-eq` | the same, over the `FILE` tree with `app/main.tersus` as the entry | as above |
+
+Use `runtime-fail` for a program that must compile and then fail while it
+runs; `run-fail` also passes when compilation fails, so it is for errors
+caught before the program starts. A `runtime-fail` case needs a non-empty
+`EXPECT`, an `EXIT`, or both, and an empty `EXPECT` is refused: a trap that
+prints nothing (`intrinsic::trap(n)` exits with status `n`) is pinned with
+`EXIT n`. `EXIT` matches only a normal exit, so `EXIT 139` does not match a
+program killed by `SIGSEGV`. `DATA`, `STDIN`, and `OPT arg` apply to `run-eq` and `runtime-fail`
+alike.
+
+The runner builds programs in checked mode (`--freestanding-checked`) only
+when `tersus test` itself is given `--freestanding-checked`; otherwise, as in
+CI, cases run unchecked.
 
 ## Options
 
