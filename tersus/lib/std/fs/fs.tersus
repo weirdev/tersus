@@ -1,14 +1,15 @@
 // Synchronous filesystem APIs: affine File, linear CheckedFile, OpenOptions,
 // Metadata/DirEntry/readDir, hardened writeAtomic, and bounded non-following removeDirAll.
-import std::core::types { List, Option, Result, Slice };
+import std::core::types { List, Result, Slice };
 import std::core::ownership { Clone, Copy, Drop };
 import std::core::storage { listByteSlicePtr, listByteFillFrom, sliceGetByte };
 import std::word { Byte, toByte, toInt };
 import std::eq { Eq };
 import std::string { String, Str };
-import std::io { IoError, IoErrorKind, SeekFrom, Read, Write, Seek, readAll, writeAll, writeSlice, writeStrView };
+import std::io::io;
+import std::io { IoError, IoErrorKind, SeekFrom, Read, Write, Seek, readAll, writeAll, writeStrView };
 import std::sys::mem { rtWordAddr, slotFsTmpSeq };
-import std::sys::directory { readDirectoryBatch, directoryNameLength, directoryBufferTooSmall };
+import std::sys::directory { readDirectoryBatch, directoryNameLength };
 import std::sys::linux {
     atFdcwd, atSymlinkNofollow, atRemovedir,
     oRdonly, oWronly, oRdwr, oCreat, oExcl, oTrunc, oAppend, oDirectory, oNofollow, oCloexec,
@@ -23,7 +24,7 @@ import std::sys::linux {
 
 // ---------------- Path buffer helper (per-call, zero global lock) ----------------
 
-fn makeCPathStr<'a>(path: Str<'a>) -> Result<List<Byte>, IoError> [{ }] [{ }] {
+fn makeCPath<'a>(path: Str<'a>) -> Result<List<Byte>, IoError> [{ }] [{ }] {
     n = path.bytes.len;
     if n = 0 || n > 4095 {
         return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
@@ -40,11 +41,6 @@ fn makeCPathStr<'a>(path: Str<'a>) -> Result<List<Byte>, IoError> [{ }] [{ }] {
     };
     out.push(toByte(0));
     return Result::Ok { value: out };
-};
-
-fn makeCPath(path: &String) -> Result<List<Byte>, IoError> [{ }] [{ }] {
-    v = path.asStr();
-    return makeCPathStr(v);
 };
 
 fn cpathPtr(cp: &List<Byte>) -> Int [{ }] [{ }] {
@@ -98,8 +94,8 @@ fn parseStatBuf(stMem: Int) -> Metadata [{ }] [{ }] {
     return Metadata { fileType: ft, size: sz, mode: mode32, mtimeSec: mt };
 };
 
-fn metadataStr<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
-    cpr = makeCPathStr(path);
+fn metadata<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
     stMem = pageAlloc(4096);
@@ -114,13 +110,8 @@ fn metadataStr<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: md };
 };
 
-fn metadata(path: &String) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return metadataStr(v);
-};
-
-fn symlinkMetadataStr<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
-    cpr = makeCPathStr(path);
+fn symlinkMetadata<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
     stMem = pageAlloc(4096);
@@ -135,19 +126,9 @@ fn symlinkMetadataStr<'a>(path: Str<'a>) -> Result<Metadata, IoError> [{ }] [{ }
     return Result::Ok { value: md };
 };
 
-fn symlinkMetadata(path: &String) -> Result<Metadata, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return symlinkMetadataStr(v);
-};
-
-fn existsStr<'a>(path: Str<'a>) -> Bool [{ }] [{ }] ~ {
-    r = metadataStr(path);
+fn exists<'a>(path: Str<'a>) -> Bool [{ }] [{ }] ~ {
+    r = metadata(path);
     return r is Result::Ok;
-};
-
-fn exists(path: &String) -> Bool [{ }] [{ }] ~ {
-    v = path.asStr();
-    return existsStr(v);
 };
 
 // ---------------- Affine File & Linear CheckedFile ----------------
@@ -224,7 +205,7 @@ impl OpenOptions {
         return Self { modeVal: m, ..self };
     };
 
-    fn openStr<'a>(self: &Self, path: Str<'a>) -> Result<File, IoError> [{ }] [{ }] ~ {
+    fn open<'a>(self: &Self, path: Str<'a>) -> Result<File, IoError> [{ }] [{ }] ~ {
         wantWrite = self.writeFlag || self.appendFlag;
         if !self.readFlag && !wantWrite {
             return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
@@ -247,7 +228,7 @@ impl OpenOptions {
             if self.createFlag { flags = intrinsic::bitOr(flags, oCreat()); };
             if self.truncateFlag { flags = intrinsic::bitOr(flags, oTrunc()); };
         };
-        cpr = makeCPathStr(path);
+        cpr = makeCPath(path);
         if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
         cp = (cpr as Result::Ok).value;
         fd = sysOpenAt(cpathPtr(&cp), flags, self.modeVal);
@@ -256,42 +237,22 @@ impl OpenOptions {
         };
         return Result::Ok { value: File { fd: fd } };
     };
-
-    fn open(self: &Self, path: &String) -> Result<File, IoError> [{ }] [{ }] ~ {
-        v = path.asStr();
-        return self.openStr(v);
-    };
 };
 
 impl File {
-    fn openStr<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
+    fn open<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
         opts = OpenOptions::new().read(true);
-        return opts.openStr(path);
+        return opts.open(path);
     };
 
-    fn open(path: &String) -> Result<Self, IoError> [{ }] [{ }] ~ {
-        v = path.asStr();
-        return Self::openStr(v);
-    };
-
-    fn createStr<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
+    fn create<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
         opts = OpenOptions::new().write(true).create(true).truncate(true);
-        return opts.openStr(path);
+        return opts.open(path);
     };
 
-    fn create(path: &String) -> Result<Self, IoError> [{ }] [{ }] ~ {
-        v = path.asStr();
-        return Self::createStr(v);
-    };
-
-    fn createNewStr<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
+    fn createNew<'a>(path: Str<'a>) -> Result<Self, IoError> [{ }] [{ }] ~ {
         opts = OpenOptions::new().write(true).createNew(true);
-        return opts.openStr(path);
-    };
-
-    fn createNew(path: &String) -> Result<Self, IoError> [{ }] [{ }] ~ {
-        v = path.asStr();
-        return Self::createNewStr(v);
+        return opts.open(path);
     };
 
     // Destructure self to suppress Drop and surface close(2) errors cleanly.
@@ -517,16 +478,12 @@ impl CheckedFile {
         return writeAll(&mut self.file, src);
     };
 
-    fn writeStr(self: &mut Self, s: &String) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
-        return writeAll(&mut self.file, &s.bytes);
+    fn writeStr<'a>(self: &mut Self, s: Str<'a>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
+        return writeStrView(&mut self.file, s);
     };
 
     fn writeSlice<'a>(self: &mut Self, s: Slice<'a, Byte>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
-        return writeSlice(&mut self.file, s);
-    };
-
-    fn writeStrView<'a>(self: &mut Self, s: Str<'a>) -> Result<Int, IoError> writes(self) [{ }] [{ }] ~ {
-        return writeStrView(&mut self.file, s);
+        return io::writeSlice(&mut self.file, s);
     };
 
     fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{ }] [{ }] {
@@ -565,8 +522,8 @@ impl CheckedFile {
 
 // ---------------- One-shot convenience helpers ----------------
 
-fn readStr<'a>(path: Str<'a>, limit: Int) -> Result<List<Byte>, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
-    fr = File::openStr(path);
+fn read<'a>(path: Str<'a>, limit: Int) -> Result<List<Byte>, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
+    fr = File::open(path);
     if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
     f = fr.unwrap();
     out = readAll(&mut f, limit);
@@ -574,24 +531,14 @@ fn readStr<'a>(path: Str<'a>, limit: Int) -> Result<List<Byte>, IoError> [{ affi
     return out;
 };
 
-fn read(path: &String, limit: Int) -> Result<List<Byte>, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
-    v = path.asStr();
-    return readStr(v, limit);
-};
-
-fn readToStringStr<'a>(path: Str<'a>, limit: Int) -> Result<String, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
-    r = readStr(path, limit);
+fn readToString<'a>(path: Str<'a>, limit: Int) -> Result<String, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
+    r = read(path, limit);
     if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
     return Result::Ok { value: String { bytes: r.unwrap() } };
 };
 
-fn readToString(path: &String, limit: Int) -> Result<String, IoError> [{ affirm limit >= 0; }] [{ }] ~ {
-    v = path.asStr();
-    return readToStringStr(v, limit);
-};
-
-fn writeBytesStr<'a>(path: Str<'a>, data: &List<Byte>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    fr = File::createStr(path);
+fn write<'a>(path: Str<'a>, data: &List<Byte>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fr = File::create(path);
     if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
     f = fr.unwrap();
     wr = writeAll(&mut f, data);
@@ -601,16 +548,11 @@ fn writeBytesStr<'a>(path: Str<'a>, data: &List<Byte>) -> Result<Int, IoError> [
     return Result::Ok { value: size(data) };
 };
 
-fn write(path: &String, data: &List<Byte>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return writeBytesStr(v, data);
-};
-
-fn writeSliceStr<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    fr = File::createStr(path);
+fn writeSlice<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fr = File::create(path);
     if fr is Result::Err { return Result::Err { error: (fr as Result::Err).error }; };
     f = fr.unwrap();
-    wr = writeSlice(&mut f, data);
+    wr = io::writeSlice(&mut f, data);
     cr = f.close();
     if wr is Result::Err { return wr; };
     if cr is Result::Err { return cr; };
@@ -618,18 +560,13 @@ fn writeSliceStr<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>) -> Result<Int, Io
 };
 
 fn writeStr<'a, 'b>(path: Str<'a>, s: Str<'b>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    return writeSliceStr(path, s.bytes);
+    return writeSlice(path, s.bytes);
 };
 
-fn writeString(path: &String, s: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return writeBytesStr(v, &s.bytes);
-};
-
-fn renameStr<'a, 'b>(from: Str<'a>, to: Str<'b>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    fcr = makeCPathStr(from);
+fn rename<'a, 'b>(from: Str<'a>, to: Str<'b>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    fcr = makeCPath(from);
     if fcr is Result::Err { return Result::Err { error: (fcr as Result::Err).error }; };
-    tcr = makeCPathStr(to);
+    tcr = makeCPath(to);
     if tcr is Result::Err { return Result::Err { error: (tcr as Result::Err).error }; };
     fc = (fcr as Result::Ok).value;
     tc = (tcr as Result::Ok).value;
@@ -638,14 +575,8 @@ fn renameStr<'a, 'b>(from: Str<'a>, to: Str<'b>) -> Result<Int, IoError> [{ }] [
     return Result::Ok { value: 0 };
 };
 
-fn rename(from: &String, to: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    vf = from.asStr();
-    vt = to.asStr();
-    return renameStr(vf, vt);
-};
-
-fn removeFileStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    cpr = makeCPathStr(path);
+fn removeFile<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
     rc = sysUnlink(cpathPtr(&cp));
@@ -653,15 +584,10 @@ fn removeFileStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: 0 };
 };
 
-fn removeFile(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return removeFileStr(v);
-};
-
-fn symlinkStr<'a, 'b>(target: Str<'a>, linkpath: Str<'b>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    tcr = makeCPathStr(target);
+fn symlink<'a, 'b>(target: Str<'a>, linkpath: Str<'b>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    tcr = makeCPath(target);
     if tcr is Result::Err { return Result::Err { error: (tcr as Result::Err).error }; };
-    lcr = makeCPathStr(linkpath);
+    lcr = makeCPath(linkpath);
     if lcr is Result::Err { return Result::Err { error: (lcr as Result::Err).error }; };
     tc = (tcr as Result::Ok).value;
     lc = (lcr as Result::Ok).value;
@@ -670,14 +596,8 @@ fn symlinkStr<'a, 'b>(target: Str<'a>, linkpath: Str<'b>) -> Result<Int, IoError
     return Result::Ok { value: 0 };
 };
 
-fn symlink(target: &String, linkpath: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    vt = target.asStr();
-    vl = linkpath.asStr();
-    return symlinkStr(vt, vl);
-};
-
-fn createDirStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    cpr = makeCPathStr(path);
+fn createDir<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
     rc = sysMkdir(cpathPtr(&cp), 493);
@@ -685,12 +605,7 @@ fn createDirStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: 0 };
 };
 
-fn createDir(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return createDirStr(v);
-};
-
-fn createDirAllStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+fn createDirAll<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
     n = path.bytes.len;
     if n = 0 || n > 4095 {
         return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
@@ -708,11 +623,11 @@ fn createDirAllStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
         if atSlash {
             sub = path.sub(0, i);
             if sub.bytes.len > 0 {
-                r = createDirStr(sub);
+                r = createDir(sub);
                 if r is Result::Err {
                     err = (r as Result::Err).error;
                     if err.kind = IoErrorKind::AlreadyExists {
-                        md = metadataStr(sub);
+                        md = metadata(sub);
                         if md is Result::Err || (md as Result::Ok).value.fileType != FileType::Directory {
                             return Result::Err { error: err };
                         };
@@ -727,23 +642,13 @@ fn createDirAllStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
     return Result::Ok { value: 0 };
 };
 
-fn createDirAll(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return createDirAllStr(v);
-};
-
-fn removeDirStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    cpr = makeCPathStr(path);
+fn removeDir<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
     rc = sysUnlinkAt(atFdcwd(), cpathPtr(&cp), atRemovedir());
     if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
     return Result::Ok { value: 0 };
-};
-
-fn removeDir(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return removeDirStr(v);
 };
 
 // ---------------- Directory reading (does not follow symlinks; dangling symlinks -> Symlink) ----------------
@@ -758,8 +663,8 @@ fn copyRawName(ptr: Int, len: Int) -> String [{ affirm len >= 0; }] [{ }] {
     return String { bytes: bs };
 };
 
-fn readDirStr<'a>(path: Str<'a>) -> Result<List<DirEntry>, IoError> [{ }] [{ }] ~ {
-    cpr = makeCPathStr(path);
+fn readDir<'a>(path: Str<'a>) -> Result<List<DirEntry>, IoError> [{ }] [{ }] ~ {
+    cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
     dfd = sysOpenAt(cpathPtr(&cp), intrinsic::bitOr(oRdonly(), intrinsic::bitOr(oDirectory(), oCloexec())), 0);
@@ -827,11 +732,6 @@ fn readDirStr<'a>(path: Str<'a>) -> Result<List<DirEntry>, IoError> [{ }] [{ }] 
     return Result::Ok { value: out };
 };
 
-fn readDir(path: &String) -> Result<List<DirEntry>, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return readDirStr(v);
-};
-
 // ---------------- Hardened writeAtomic(path, data, mode) ----------------
 
 struct PathParts<'a> {
@@ -840,7 +740,7 @@ struct PathParts<'a> {
 };
 
 // Split `path` into zero-copy `parent` and `base` slices; an empty `parent` denotes `.` (no '/' in `path`).
-fn splitParentBaseStr<'a>(path: Str<'a>) -> PathParts<'a> from path [{ }] [{ }] {
+fn splitParentBase<'a>(path: Str<'a>) -> PathParts<'a> from path [{ }] [{ }] {
     n = path.bytes.len;
     lastSlash = 0 - 1;
     i = 0;
@@ -857,15 +757,8 @@ fn splitParentBaseStr<'a>(path: Str<'a>) -> PathParts<'a> from path [{ }] [{ }] 
     return PathParts { parent: path.sub(0, lastSlash), base: path.sub(lastSlash + 1, n) };
 };
 
-fn splitParentBase(path: &String) -> (String, String) [{ }] [{ }] {
-    v = path.asStr();
-    parts = splitParentBaseStr(v);
-    parent = if parts.parent.isEmpty() { String::fromStr(".") } else { parts.parent.toString() };
-    return (parent, parts.base.toString());
-};
-
 fn writeAtomicOpen<'a>(path: Str<'a>, parent: Str<'a>, base: Str<'a>, mode: Int) -> Result<(File, String), IoError> [{ }] [{ }] ~ {
-    targetCr = makeCPathStr(path);
+    targetCr = makeCPath(path);
     if targetCr is Result::Err { return Result::Err { error: (targetCr as Result::Err).error }; };
 
     baseLen = base.bytes.len;
@@ -898,7 +791,7 @@ fn writeAtomicOpen<'a>(path: Str<'a>, parent: Str<'a>, base: Str<'a>, mode: Int)
         d4 = candPath.pushStr(&pidStr);
         d5 = candPath.pushStrView(".");
         d6 = candPath.pushStr(&seqStr);
-        tmpCr = makeCPath(&candPath);
+        tmpCr = makeCPath(candPath.asStr());
         if tmpCr is Result::Err { return Result::Err { error: (tmpCr as Result::Err).error }; };
         tmpCp = (tmpCr as Result::Ok).value;
         oFlags = intrinsic::bitOr(oWronly(), intrinsic::bitOr(oCreat(), intrinsic::bitOr(oExcl(), oCloexec())));
@@ -918,7 +811,7 @@ fn writeAtomicOpen<'a>(path: Str<'a>, parent: Str<'a>, base: Str<'a>, mode: Int)
     cm = sysFchmod(fd, mode);
     if cm < 0 {
         dc = sysClose(fd);
-        du = removeFile(&tmpPath);
+        du = removeFile(tmpPath.asStr());
         return Result::Err { error: IoError::fromErrno(cm) };
     };
     return Result::Ok { value: (File { fd: fd }, tmpPath) };
@@ -928,23 +821,22 @@ fn writeAtomicCommit<'a>(path: Str<'a>, parent: Str<'a>, tmpPath: &String, f: Fi
     sr = f.syncAll();
     if sr is Result::Err {
         dc = f.close();
-        du = removeFile(tmpPath);
+        du = removeFile(tmpPath.asStr());
         return sr;
     };
     cr = f.close();
     if cr is Result::Err {
-        du = removeFile(tmpPath);
+        du = removeFile(tmpPath.asStr());
         return cr;
     };
 
-    tmpV = tmpPath.asStr();
-    rr = renameStr(tmpV, path);
+    rr = rename(tmpPath.asStr(), path);
     if rr is Result::Err {
-        du = removeFile(tmpPath);
+        du = removeFile(tmpPath.asStr());
         return rr;
     };
 
-    parentCr = if parent.isEmpty() { makeCPathStr(".") } else { makeCPathStr(parent) };
+    parentCr = if parent.isEmpty() { makeCPath(".") } else { makeCPath(parent) };
     if parentCr is Result::Err { return Result::Err { error: (parentCr as Result::Err).error }; };
     parentCp = (parentCr as Result::Ok).value;
     dfd = sysOpenAt(cpathPtr(&parentCp), intrinsic::bitOr(oRdonly(), intrinsic::bitOr(oDirectory(), oCloexec())), 0);
@@ -962,15 +854,15 @@ fn writeAtomicCommit<'a>(path: Str<'a>, parent: Str<'a>, tmpPath: &String, f: Fi
     return Result::Ok { value: 0 };
 };
 
-fn writeAtomicStr<'a>(path: Str<'a>, data: &List<Byte>, mode: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    parts = splitParentBaseStr(path);
+fn writeAtomic<'a>(path: Str<'a>, data: &List<Byte>, mode: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    parts = splitParentBase(path);
     or = writeAtomicOpen(path, parts.parent, parts.base, mode);
     if or is Result::Err { return Result::Err { error: (or as Result::Err).error }; };
     (f, tmpPath) = or.unwrap();
     wr = writeAll(&mut f, data);
     if wr is Result::Err {
         dc = f.close();
-        du = removeFile(&tmpPath);
+        du = removeFile(tmpPath.asStr());
         return wr;
     };
     cm = writeAtomicCommit(path, parts.parent, &tmpPath, f);
@@ -978,25 +870,20 @@ fn writeAtomicStr<'a>(path: Str<'a>, data: &List<Byte>, mode: Int) -> Result<Int
     return Result::Ok { value: size(data) };
 };
 
-fn writeAtomicSliceStr<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>, mode: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    parts = splitParentBaseStr(path);
+fn writeAtomicSlice<'a, 'b>(path: Str<'a>, data: Slice<'b, Byte>, mode: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    parts = splitParentBase(path);
     or = writeAtomicOpen(path, parts.parent, parts.base, mode);
     if or is Result::Err { return Result::Err { error: (or as Result::Err).error }; };
     (f, tmpPath) = or.unwrap();
-    wr = writeSlice(&mut f, data);
+    wr = io::writeSlice(&mut f, data);
     if wr is Result::Err {
         dc = f.close();
-        du = removeFile(&tmpPath);
+        du = removeFile(tmpPath.asStr());
         return wr;
     };
     cm = writeAtomicCommit(path, parts.parent, &tmpPath, f);
     if cm is Result::Err { return cm; };
     return Result::Ok { value: data.len };
-};
-
-fn writeAtomic(path: &String, data: &List<Byte>, mode: Int) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return writeAtomicStr(v, data, mode);
 };
 
 // ---------------- Hardened removeDirAll(path) / removeDirAllBounded(path, maxDepth) ----------------
@@ -1098,14 +985,14 @@ fn removeDirFdContents(dfd: Int, depthLeft: Int) -> Result<Int, IoError> [{ affi
     return Result::Ok { value: 0 };
 };
 
-fn removeDirAllBoundedStr<'a>(path: Str<'a>, maxDepth: Int) -> Result<Int, IoError> [{ affirm maxDepth >= 0; }] [{ }] ~ {
-    mdr = symlinkMetadataStr(path);
+fn removeDirAllBounded<'a>(path: Str<'a>, maxDepth: Int) -> Result<Int, IoError> [{ affirm maxDepth >= 0; }] [{ }] ~ {
+    mdr = symlinkMetadata(path);
     if mdr is Result::Err { return Result::Err { error: (mdr as Result::Err).error }; };
     md = (mdr as Result::Ok).value;
     if md.fileType != FileType::Directory {
-        return removeFileStr(path);
+        return removeFile(path);
     };
-    cpr = makeCPathStr(path);
+    cpr = makeCPath(path);
     if cpr is Result::Err { return Result::Err { error: (cpr as Result::Err).error }; };
     cp = (cpr as Result::Ok).value;
     flags = intrinsic::bitOr(oRdonly(), intrinsic::bitOr(oDirectory(), intrinsic::bitOr(oNofollow(), oCloexec())));
@@ -1114,19 +1001,9 @@ fn removeDirAllBoundedStr<'a>(path: Str<'a>, maxDepth: Int) -> Result<Int, IoErr
     res = removeDirFdContents(dfd, maxDepth);
     dc = sysClose(dfd);
     if res is Result::Err { return res; };
-    return removeDirStr(path);
+    return removeDir(path);
 };
 
-fn removeDirAllBounded(path: &String, maxDepth: Int) -> Result<Int, IoError> [{ affirm maxDepth >= 0; }] [{ }] ~ {
-    v = path.asStr();
-    return removeDirAllBoundedStr(v, maxDepth);
-};
-
-fn removeDirAllStr<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    return removeDirAllBoundedStr(path, 256);
-};
-
-fn removeDirAll(path: &String) -> Result<Int, IoError> [{ }] [{ }] ~ {
-    v = path.asStr();
-    return removeDirAllStr(v);
+fn removeDirAll<'a>(path: Str<'a>) -> Result<Int, IoError> [{ }] [{ }] ~ {
+    return removeDirAllBounded(path, 256);
 };

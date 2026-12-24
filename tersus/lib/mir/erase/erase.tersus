@@ -5,7 +5,7 @@ import mir::support::support { Layout, showInt, joinWith, renderSize, lookupDecl
 import data::codec::codec { GenericArg, Interface, Region, Token, Size, Type, wordKindName, quoted, isWord, isRegionParamName, regionParamBase, namedTypeName, typeNamedKey, Lifetime, newLine, floatKindName, eraseUninitBlockInName };
 import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic };
 import data::meta::meta { LocalKind, MirAttr };
-import data::defs::defs { DefEntry, DefKind, LangItem, defIsGhost, defBaseName, defBaseLangItem, defCanonicalName, defHasAttr, printDefs };
+import data::defs::defs { DefEntry, DefKind, LangItem, defIsGhost, defBaseDef, defBaseName, defBaseLangItem, defBaseModelAttr, defCanonicalName, defHasAttr, printDefs };
 
 // The ghosts of a program, erased by a program in Tersus. The host runs this on every program (MirHousekeeping) after validation and before anything else. It is checked against the erasure it replaced by TestMirErase.
 // It reads the MIR as data before its ghosts are erased (`tersus mir --ghost-data`, version 2 of the data in MirData: the types
@@ -168,14 +168,65 @@ fn isGhostCallee(defs: &List<DefEntry>, meta: &ProgramMeta, callee: &Operand) ->
 struct GhostIndex {
     pub structs: HashSet<String>,
     pub variantOwners: HashMap<String, Int>,
+    pub staticViewBases: HashSet<String>,
     pub refDeclsNoParam: HashSet<String>,
     pub refDeclsParam: HashSet<String>,
     pub refVariantsNoParam: HashSet<String>,
     pub refVariantsParam: HashSet<String>,
+    pub refNoStaticDeclsNoParam: HashSet<String>,
+    pub refNoStaticDeclsParam: HashSet<String>,
+    pub refNoStaticVariantsNoParam: HashSet<String>,
+    pub refNoStaticVariantsParam: HashSet<String>,
     pub ghostLoanDeclsNoParam: HashSet<String>,
     pub ghostLoanDeclsParam: HashSet<String>,
     pub ghostLoanVariantsNoParam: HashSet<String>,
     pub ghostLoanVariantsParam: HashSet<String>,
+};
+fn typeHasStaticViewOnly(gi: &GhostIndex, t: &Type, depth: Int) -> (Bool, Bool) ~ {
+    // Returns (hasStaticView, hasNonStaticLtOrBareView).
+    if depth > 12 { return (false, true); };
+    if (*t) is Type::TRef {
+        inner = typeHasStaticViewOnly(gi, Box::unbox(((*t) as Type::TRef).inner), depth + 1);
+        isSt = ((*t) as Type::TRef).lt is Lifetime::LStatic;
+        return (inner.0, inner.1 || !isSt);
+    };
+    if (*t) is Type::TMutRef { return (false, true); };
+    if (*t) is Type::TArray { return typeHasStaticViewOnly(gi, Box::unbox(((*t) as Type::TArray).elem), depth + 1); };
+    if (*t) is Type::TAddr { return typeHasStaticViewOnly(gi, Box::unbox(((*t) as Type::TAddr).inner), depth + 1); };
+    if (*t) is Type::TBlock { return typeHasStaticViewOnly(gi, Box::unbox(((*t) as Type::TBlock).inner), depth + 1); };
+    if (*t) is Type::TUninit { return typeHasStaticViewOnly(gi, Box::unbox(((*t) as Type::TUninit).inner), depth + 1); };
+    if (*t) is Type::TTuple {
+        hs = false; hn = false;
+        for e in ((*t) as Type::TTuple).elems {
+            r = typeHasStaticViewOnly(gi, e, depth + 1);
+            if r.0 { hs = true; };
+            if r.1 { hn = true; };
+        };
+        return (hs, hn);
+    };
+    if (*t) is Type::TNamed {
+        nt = (*t) as Type::TNamed;
+        hs = false; hn = false;
+        hasStLt = false;
+        hasAnyLt = false;
+        for a in &nt.args {
+            if a is GenericArg::TypeArg {
+                ta = (a as GenericArg::TypeArg).ty;
+                r = typeHasStaticViewOnly(gi, &ta, depth + 1);
+                if r.0 { hs = true; };
+                if r.1 { hn = true; };
+            } else if a is GenericArg::LifetimeArg {
+                hasAnyLt = true;
+                if (a as GenericArg::LifetimeArg).lt is Lifetime::LStatic { hasStLt = true; }
+                else { hn = true; };
+            };
+        };
+        if HashSet::contains(&gi.staticViewBases, &nt.base) {
+            if hasStLt && !hn { hs = true; } else if !hasAnyLt { hn = true; };
+        };
+        return (hs, hn);
+    };
+    return (false, false);
 };
 fn buildVariantOwners(defs: &List<DefEntry>) -> HashMap<String, Int> [{ }] [{ }] {
     let out: HashMap<String, Int> = HashMap::new();
@@ -640,18 +691,18 @@ fn collectGhostFieldDeps(defs: &List<DefEntry>, meta: &ProgramMeta, variantOwner
     };
     return false;
 };
-fn typeMayHoldRefErase(defs: &List<DefEntry>, gi: &GhostIndex, t: &Type, allowParam: Bool, depth: Int) -> Bool ~ {
+fn typeMayHoldRefEraseMode(defs: &List<DefEntry>, gi: &GhostIndex, t: &Type, allowParam: Bool, ignoreStaticViews: Bool, depth: Int) -> Bool ~ {
     if depth > 12 { return false; };
     if (*t) is Type::TRef { return !(((*t) as Type::TRef).lt is Lifetime::LStatic); };
     if (*t) is Type::TMutRef { return true; };
     if (*t) is Type::TParam || (*t) is Type::TVar || (*t) is Type::TProj { return allowParam; };
-    if (*t) is Type::TArray { return typeMayHoldRefErase(defs, gi, Box::unbox(((*t) as Type::TArray).elem), allowParam, depth + 1); };
-    if (*t) is Type::TAddr { return typeMayHoldRefErase(defs, gi, Box::unbox(((*t) as Type::TAddr).inner), allowParam, depth + 1); };
-    if (*t) is Type::TBlock { return typeMayHoldRefErase(defs, gi, Box::unbox(((*t) as Type::TBlock).inner), allowParam, depth + 1); };
-    if (*t) is Type::TUninit { return typeMayHoldRefErase(defs, gi, Box::unbox(((*t) as Type::TUninit).inner), allowParam, depth + 1); };
+    if (*t) is Type::TArray { return typeMayHoldRefEraseMode(defs, gi, Box::unbox(((*t) as Type::TArray).elem), allowParam, ignoreStaticViews, depth + 1); };
+    if (*t) is Type::TAddr { return typeMayHoldRefEraseMode(defs, gi, Box::unbox(((*t) as Type::TAddr).inner), allowParam, ignoreStaticViews, depth + 1); };
+    if (*t) is Type::TBlock { return typeMayHoldRefEraseMode(defs, gi, Box::unbox(((*t) as Type::TBlock).inner), allowParam, ignoreStaticViews, depth + 1); };
+    if (*t) is Type::TUninit { return typeMayHoldRefEraseMode(defs, gi, Box::unbox(((*t) as Type::TUninit).inner), allowParam, ignoreStaticViews, depth + 1); };
     if (*t) is Type::TTuple {
         for e in ((*t) as Type::TTuple).elems {
-            if typeMayHoldRefErase(defs, gi, e, allowParam, depth + 1) { return true; };
+            if typeMayHoldRefEraseMode(defs, gi, e, allowParam, ignoreStaticViews, depth + 1) { return true; };
         };
         return false;
     };
@@ -662,16 +713,36 @@ fn typeMayHoldRefErase(defs: &List<DefEntry>, gi: &GhostIndex, t: &Type, allowPa
             if li is Option::Some && ((li as Option::Some).value = LangItem::DynSharedWitness || (li as Option::Some).value = LangItem::DynExclusiveWitness) { return true; };
             if defHasAttr(defs, nt.defId, "erasedBorrow") { return true; };
         };
+        if ignoreStaticViews && HashSet::contains(&gi.staticViewBases, &nt.base) {
+            for a in &nt.args {
+                if a is GenericArg::TypeArg {
+                    ta = (a as GenericArg::TypeArg).ty;
+                    if typeMayHoldRefEraseMode(defs, gi, &ta, allowParam, ignoreStaticViews, depth + 1) { return true; };
+                };
+            };
+            return false;
+        };
         if size(&nt.args) = 0 {
+            if ignoreStaticViews {
+                return if allowParam { HashSet::contains(&gi.refNoStaticDeclsParam, &nt.base) } else { HashSet::contains(&gi.refNoStaticDeclsNoParam, &nt.base) };
+            };
             return if allowParam { HashSet::contains(&gi.refDeclsParam, &nt.base) } else { HashSet::contains(&gi.refDeclsNoParam, &nt.base) };
         };
         for a in &nt.args {
             if a is GenericArg::TypeArg {
                 ta = (a as GenericArg::TypeArg).ty;
-                if typeMayHoldRefErase(defs, gi, &ta, allowParam, depth + 1) { return true; };
+                if typeMayHoldRefEraseMode(defs, gi, &ta, allowParam, ignoreStaticViews, depth + 1) { return true; };
             };
         };
         nm = typeNamedDeclKey(t);
+        if ignoreStaticViews {
+            if allowParam {
+                if HashSet::contains(&gi.refNoStaticDeclsParam, &nm) { return true; };
+            } else {
+                if HashSet::contains(&gi.refNoStaticDeclsNoParam, &nm) { return true; };
+            };
+            return HashSet::contains(&gi.refNoStaticDeclsNoParam, &nt.base);
+        };
         if allowParam {
             if HashSet::contains(&gi.refDeclsParam, &nm) { return true; };
         } else {
@@ -681,9 +752,21 @@ fn typeMayHoldRefErase(defs: &List<DefEntry>, gi: &GhostIndex, t: &Type, allowPa
     };
     if (*t) is Type::TVariant {
         vnm = ((*t) as Type::TVariant).name;
+        if ignoreStaticViews {
+            return if allowParam { HashSet::contains(&gi.refNoStaticVariantsParam, &vnm) } else { HashSet::contains(&gi.refNoStaticVariantsNoParam, &vnm) };
+        };
         return if allowParam { HashSet::contains(&gi.refVariantsParam, &vnm) } else { HashSet::contains(&gi.refVariantsNoParam, &vnm) };
     };
     return false;
+};
+fn typeMayHoldRefErase(defs: &List<DefEntry>, gi: &GhostIndex, t: &Type, allowParam: Bool, depth: Int) -> Bool ~ {
+    if depth = 0 {
+        sv = typeHasStaticViewOnly(gi, t, 0);
+        if sv.0 && !sv.1 {
+            return typeMayHoldRefEraseMode(defs, gi, t, allowParam, true, 0);
+        };
+    };
+    return typeMayHoldRefEraseMode(defs, gi, t, allowParam, false, depth);
 };
 fn typeMayCarryGhostLoan(defs: &List<DefEntry>, meta: &ProgramMeta, gi: &GhostIndex, t: &Type, allowParam: Bool, depth: Int) -> Bool ~ {
     if depth > 12 { return false; };
@@ -743,13 +826,32 @@ fn typeMayCarryGhostLoan(defs: &List<DefEntry>, meta: &ProgramMeta, gi: &GhostIn
     return false;
 };
 fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<TypeDecl>) -> GhostIndex ~ {
+    let staticViews: HashSet<String> = HashSet::new();
+    for di in 0..size(defs) {
+        if di < size(defs) {
+            dd = &get(defs, di);
+            if (*dd).kind = DefKind::Struct {
+                bd = defBaseDef(defs, di);
+                li = defBaseLangItem(defs, di);
+                if (li is Option::Some && (li as Option::Some).value = LangItem::StringLiteral)
+                    || defBaseModelAttr(defs, bd).eqStr("slice") {
+                    staticViews.insert(defBaseName(defs, di));
+                };
+            };
+        };
+    };
     gi = GhostIndex {
         structs: HashSet::new(),
         variantOwners: buildVariantOwners(defs),
+        staticViewBases: staticViews,
         refDeclsNoParam: HashSet::new(),
         refDeclsParam: HashSet::new(),
         refVariantsNoParam: HashSet::new(),
         refVariantsParam: HashSet::new(),
+        refNoStaticDeclsNoParam: HashSet::new(),
+        refNoStaticDeclsParam: HashSet::new(),
+        refNoStaticVariantsNoParam: HashSet::new(),
+        refNoStaticVariantsParam: HashSet::new(),
         ghostLoanDeclsNoParam: HashSet::new(),
         ghostLoanDeclsParam: HashSet::new(),
         ghostLoanVariantsNoParam: HashSet::new(),
@@ -876,6 +978,53 @@ fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<Typ
                 };
                 if needNo && hitNo { gi.refDeclsNoParam.insert(clone(ed.name)); changed = true; };
                 if needPa && hitPa { gi.refDeclsParam.insert(clone(ed.name)); changed = true; };
+            };
+        };
+    };
+    // Precompute ref-holding sets ignoring Str/Slice bases (used only when every Str/Slice in a type is 'static).
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for d in types {
+            if d is TypeDecl::DStruct {
+                sd = d as TypeDecl::DStruct;
+                needNo = !HashSet::contains(&gi.refNoStaticDeclsNoParam, &sd.name);
+                needPa = !HashSet::contains(&gi.refNoStaticDeclsParam, &sd.name);
+                if needNo || needPa {
+                    hitNo = false;
+                    hitPa = false;
+                    for fd in &sd.fields {
+                        if needNo && !hitNo && typeMayHoldRefEraseMode(defs, &gi, &fd.ty, false, true, 0) { hitNo = true; };
+                        if needPa && !hitPa && typeMayHoldRefEraseMode(defs, &gi, &fd.ty, true, true, 0) { hitPa = true; };
+                    };
+                    if hitNo { gi.refNoStaticDeclsNoParam.insert(clone(sd.name)); changed = true; };
+                    if hitPa { gi.refNoStaticDeclsParam.insert(clone(sd.name)); changed = true; };
+                };
+            } else {
+                ed = d as TypeDecl::DEnum;
+                needNo = !HashSet::contains(&gi.refNoStaticDeclsNoParam, &ed.name);
+                needPa = !HashSet::contains(&gi.refNoStaticDeclsParam, &ed.name);
+                hitNo = false;
+                hitPa = false;
+                for v in &ed.variants {
+                    vNeedNo = !HashSet::contains(&gi.refNoStaticVariantsNoParam, &v.name);
+                    vNeedPa = !HashSet::contains(&gi.refNoStaticVariantsParam, &v.name);
+                    if vNeedNo || vNeedPa {
+                        vHitNo = false;
+                        vHitPa = false;
+                        for fd in &v.fields {
+                            if vNeedNo && !vHitNo && typeMayHoldRefEraseMode(defs, &gi, &fd.ty, false, true, 0) { vHitNo = true; };
+                            if vNeedPa && !vHitPa && typeMayHoldRefEraseMode(defs, &gi, &fd.ty, true, true, 0) { vHitPa = true; };
+                        };
+                        if vHitNo { gi.refNoStaticVariantsNoParam.insert(clone(v.name)); changed = true; hitNo = true; };
+                        if vHitPa { gi.refNoStaticVariantsParam.insert(clone(v.name)); changed = true; hitPa = true; };
+                    } else {
+                        if needNo && HashSet::contains(&gi.refNoStaticVariantsNoParam, &v.name) { hitNo = true; };
+                        if needPa && HashSet::contains(&gi.refNoStaticVariantsParam, &v.name) { hitPa = true; };
+                    };
+                };
+                if needNo && hitNo { gi.refNoStaticDeclsNoParam.insert(clone(ed.name)); changed = true; };
+                if needPa && hitPa { gi.refNoStaticDeclsParam.insert(clone(ed.name)); changed = true; };
             };
         };
     };
