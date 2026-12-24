@@ -5,6 +5,7 @@ import data::meta::meta { hasMirAttr };
 import data::ast::ast { AstNode, AstOptTermination, AstTermination, AstProof, AstExpression, AstValue, AstValidation, AstRule, AstStatement };
 import data::reader::reader { nodeConsPair, nodeKind, nameValue };
 import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex };
+import mir::full::read { noFunction };
 import mir::full::tokens { appendTokens, argEnd, constantEnd, integerAt, interfaceEnd, intsEnd, intToken, isRefAt, isWrapperTypeTag, name, namedBoxAt, numberAt, operandEnd, namesEnd, refInnerAt, runtimeRefs, sizeEnd, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, wordIs, word, quotedAt };
 import mir::full::records { nodeAt, statementAt, envStart, envEnd, envEntries, envTokens, replaceEnv, EnvEntry };
 import mir::full::environments { replaceEnvBase };
@@ -119,30 +120,33 @@ fn validationRefs(nodes: &List<AstNode>, id: Int, full: Bool) -> List<String> ~ 
     return [];
 };
 fn validationsRefs(nodes: &List<AstNode>, id: Int, full: Bool) -> List<String> ~ { out = []; for v in listIds(nodes, id, 26) { out = addTexts(out, validationRefs(nodes, v, full)); }; return out; };
+fn terminationRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
+    n = nodeAt(nodes, id);
+    if !(n is AstNode::Termination) { return []; };
+    t = (n as AstNode::Termination).value;
+    if t is AstTermination::Shrinks { return exprRefs(nodes, (t as AstTermination::Shrinks).e); };
+    if t is AstTermination::Counting { return exprRefs(nodes, (t as AstTermination::Counting).e); };
+    if t is AstTermination::Parts { return exprRefs(nodes, (t as AstTermination::Parts).e); };
+    if t is AstTermination::Recursing { return optTerminationRefs(nodes, (t as AstTermination::Recursing).t); };
+    return [];
+};
 fn optTerminationRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
     optNode = nodeAt(nodes, id);
     if !(optNode is AstNode::OptTermination) { return []; };
     opt = (optNode as AstNode::OptTermination).value;
-    if !(opt is AstOptTermination::SomeTermination) { return []; };
-    termNode = nodeAt(nodes, (opt as AstOptTermination::SomeTermination).t);
-    if !(termNode is AstNode::Termination) { return []; };
-    term = (termNode as AstNode::Termination).value;
-    if term is AstTermination::Counting { return exprRefs(nodes, (term as AstTermination::Counting).e); };
-    if term is AstTermination::Parts { return exprRefs(nodes, (term as AstTermination::Parts).e); };
-    if term is AstTermination::Shrinks { return exprRefs(nodes, (term as AstTermination::Shrinks).e); };
-    return [];
-};
-fn terminationPayloadRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    s = statementAt(nodes, id);
-    if s is AstStatement::While { return optTerminationRefs(nodes, (s as AstStatement::While).t); };
+    if opt is AstOptTermination::SomeTermination { return terminationRefs(nodes, (opt as AstOptTermination::SomeTermination).t); };
     return [];
 };
 fn payloadRefs(nodes: &List<AstNode>, id: Int, full: Bool) -> List<String> ~ {
+    n = nodeAt(nodes, id);
+    if n is AstNode::OptTermination { return optTerminationRefs(nodes, id); };
+    if n is AstNode::Termination { return terminationRefs(nodes, id); };
     s = statementAt(nodes, id);
     if s is AstStatement::ValidationStatement { return validationRefs(nodes, (s as AstStatement::ValidationStatement).v, full); };
     if s is AstStatement::Block {
         out = []; for v in listIds(nodes, (s as AstStatement::Block).xs, 24) { inner = statementAt(nodes, v); if inner is AstStatement::ValidationStatement { out = addTexts(out, validationRefs(nodes, (inner as AstStatement::ValidationStatement).v, full)); }; }; return out;
     };
+    if s is AstStatement::While { return optTerminationRefs(nodes, (s as AstStatement::While).t); };
     if s is AstStatement::AxiomDef { v = s as AstStatement::AxiomDef; return addTexts(validationsRefs(nodes, v.ins, true), validationsRefs(nodes, v.outs, true)); };
     if s is AstStatement::ProofDef { v = s as AstStatement::ProofDef; return addTexts(addTexts(validationsRefs(nodes, v.ins, true), validationsRefs(nodes, v.outs, true)), validationsRefs(nodes, v.body, true)); };
     return [];
@@ -159,6 +163,7 @@ struct ReachIndex {
     pub baseOfType: HashMap<String, String>,
     pub exactImpls: HashMap<String, List<String>>,
     pub baseImpls: HashMap<String, List<String>>,
+    pub blanketChecks: HashMap<String, List<String>>,
     pub listRole: String,
     pub boxRole: String
 };
@@ -227,9 +232,44 @@ fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
     for ii in 0..size(&p.invariants) { r = &get(p.invariants, ii); invariants.insertIfAbsentBorrowed(&(*r).name, ii); };
     ownership = emptyIndexMap();
     for oi in 0..size(&p.ownership) { r = &get(p.ownership, oi); ownership.insertIfAbsentBorrowed(&(*r).name, oi); };
+    // Keep matching `for $blanket::` TraitCheck wrappers whenever a TraitStub survives pruning,
+    // so mir/encode `buildStubBlanketSpecs` can bridge blanket impls (e.g. Equivalent<K> for K).
+    let bkTraits: List<Int> = [];
+    let bkTargets: List<Int> = [];
+    let bkDefs: List<Int> = [];
+    let blanketChecks: HashMap<String, List<String>> = emptyListMap();
+    nDefs = size(&p.defs);
+    for di in 0..nDefs {
+        dd = &get(p.defs, di);
+        if (*dd).originDef < 0 && (*dd).kind = DefKind::TraitCheck && (*dd).traitDef >= 0 && (*dd).targetDef >= 0 && (*dd).targetDef < nDefs {
+            tiD = &get(p.defs, (*dd).targetDef);
+            if (*tiD).targetDef >= 0 && (*dd).canonicalName.contains(" for $blanket::") {
+                bkTraits.push((*dd).traitDef);
+                bkTargets.push((*tiD).targetDef);
+                bkDefs.push(di);
+            };
+        };
+    };
+    nBk = size(&bkDefs);
+    if nBk > 0 {
+        for di in 0..nDefs {
+            dd = &get(p.defs, di);
+            if (*dd).kind = DefKind::TraitStub && (*dd).traitDef >= 0 && (*dd).targetDef >= 0 {
+                for bi in 0..nBk {
+                    if get(&bkTraits, bi) = (*dd).traitDef && get(&bkTargets, bi) = (*dd).targetDef {
+                        bdi = get(&bkDefs, bi);
+                        if bdi >= 0 && bdi < nDefs {
+                            dBk = pushImplName(&mut blanketChecks, &(*dd).canonicalName, clone(get(&p.defs, bdi).canonicalName));
+                        };
+                    };
+                };
+            };
+        };
+    };
     return ReachIndex {
         fns: fns, types: types, invariants: invariants, ownership: ownership,
         ownerByCtor: ownerByCtor, baseOfType: baseOfType, exactImpls: exactImpls, baseImpls: baseImpls,
+        blanketChecks: blanketChecks,
         listRole: defNameByLangItem(&p.defs, LangItem::ListLiteral), boxRole: defNameByLangItem(&p.defs, LangItem::Box)
     };
 };
@@ -241,6 +281,12 @@ fn addKeptIndices(a: List<Int>, b: &List<String>, idx: &ReachIndex) -> List<Int>
 };
 fn functionRefsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> List<Int> ~ {
     out = [];
+    if size(&f.header) > 1 && idx.blanketChecks.size() > 0 {
+        bci = idx.blanketChecks.lookupIndex(&get(f.header, 1).text);
+        if bci >= 0 {
+            out = addKeptIndices(out, idx.blanketChecks.valueRefAt(bci), idx);
+        };
+    };
     for bi in 0..size(&f.blocks) {
         b = &get(f.blocks, bi);
         for ri in 0..size(&(*b).lines) {
@@ -252,14 +298,19 @@ fn functionRefsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> List
             };
         };
     };
-    out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 2).unwrapOr(0), false), idx); out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 4).unwrapOr(0), false), idx);
-    termSpec = integerAt(&f.spec, 6);
-    if termSpec is Option::Some { out = addKeptIndices(out, terminationPayloadRefs(&p.arena, (termSpec as Option::Some).value), idx); };
+    out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 2).unwrapOr(0), true), idx);
+    out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 4).unwrapOr(0), true), idx);
+    if !wordIs(&f.spec, 6, "none") {
+        tId = integerAt(&f.spec, 6);
+        if tId is Option::Some { out = addKeptIndices(out, payloadRefs(&p.arena, (tId as Option::Some).value, true), idx); };
+    };
     for li in 0..size(&f.loops) {
         lp = &get(f.loops, li);
-        out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&(*lp).tokens, 5).unwrapOr(0), false), idx);
-        termLoop = integerAt(&(*lp).tokens, 7);
-        if termLoop is Option::Some { out = addKeptIndices(out, terminationPayloadRefs(&p.arena, (termLoop as Option::Some).value), idx); };
+        out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&(*lp).tokens, 5).unwrapOr(0), true), idx);
+        if !wordIs(&(*lp).tokens, 7, "none") {
+            ltId = integerAt(&(*lp).tokens, 7);
+            if ltId is Option::Some { out = addKeptIndices(out, payloadRefs(&p.arena, (ltId as Option::Some).value, true), idx); };
+        };
     };
     return out;
 };
@@ -481,20 +532,29 @@ fn scrubEnv(row: List<Token>, kept: &HashSet<String>) -> List<Token> ~ {
     if at >= 0 && at < size(row) { return replaceEnvBase(&row, clone(get(&row, at)), &out); };
     return row;
 };
-fn scrubFunction(f: FullFunction, kept: &HashSet<String>) -> FullFunction ~ {
+fn scrubFunction(f: FullFunction, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> FullFunction ~ {
     loops = []; blocks = [];
     for r in &f.loops { loops.push(FullRecord { name: clone(r.name), defId: 0 - 1, tokens: scrubEnv(clone(r.tokens), kept) }); };
     for b in &f.blocks { rows = []; for row in &b.lines {
         keep = true; if wordIs(row, 0, "ghost") && wordIs(row, 1, "function") { ep = envEnd(row, 2); keep = ep >= 0 && ep < size(row) && HashSet::contains(kept, &get(row, ep).text); };
         if keep { rows.push(scrubEnv(clone(row), kept)); };
     }; blocks.push(FullBlock { lines: rows, ..b }); };
+    if f.meta.hasDispatch && size(&f.meta.dispatchTargets) > 0 {
+        anyDrop = false;
+        for t in &f.meta.dispatchTargets { if HashMap::contains(allFns, t) && !HashSet::contains(kept, t) { anyDrop = true; }; };
+        if anyDrop {
+            dt = [];
+            for t in &f.meta.dispatchTargets { if !HashMap::contains(allFns, t) || HashSet::contains(kept, t) { dt.push(clone(t)); }; };
+            f.meta.dispatchTargets = dt;
+        };
+    };
     return FullFunction { env: scrubEnv(f.env, kept), loops: loops, blocks: blocks, ..f };
 };
-fn keptFunctions(functions: &List<FullFunction>, kept: &HashSet<String>) -> List<FullFunction> ~ {
+fn keptFunctions(functions: &List<FullFunction>, allFns: &HashMap<String, Int>, kept: &HashSet<String>) -> List<FullFunction> ~ {
     out = [];
     for i in 0..size(functions) {
         f = &get(functions, i);
-        if size(&(*f).header) > 1 && HashSet::contains(kept, &get((*f).header, 1).text) { out.push(scrubFunction(clone(*f), kept)); };
+        if size(&(*f).header) > 1 && HashSet::contains(kept, &get((*f).header, 1).text) { out.push(scrubFunction(clone(*f), allFns, kept)); };
     };
     return out;
 };
@@ -1045,7 +1105,7 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
             fnQ = enqueueFns(fnQ, &fcIdx);
             i = HashMap::lookup(&idx.invariants, &n, 0 - 1);
             if i >= 0 && i < nInvs {
-                refs = payloadRefs(&p.arena, integerAt(&get(p.invariants, i).tokens, 2).unwrapOr(0), false);
+                refs = payloadRefs(&p.arena, integerAt(&get(p.invariants, i).tokens, 2).unwrapOr(0), true);
                 invIdx = addKeptIndices([], &refs, idx);
                 fnQ = enqueueFns(fnQ, &invIdx);
             };
@@ -1074,7 +1134,7 @@ fn liveRoots(p: &FullProgram) -> LiveRoots ~ {
 fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTypeRoots: &HashSet<String>, includeExports: Bool) -> FullProgram ~ {
     idx = buildReachIndex(&p);
     live = liveRootsWithExtra(&p, &idx, extraFnRoots, extraTypeRoots, includeExports); fns = live.functions; types = live.types;
-    functions = keptFunctions(&p.functions, &fns); decls = []; invariants = [];
+    functions = keptFunctions(&p.functions, &idx.fns, &fns); decls = []; invariants = [];
     for r in &p.types { if HashSet::contains(&types, &r.name) { decls.push(clone(r)); }; };
     let baseTypes: HashSet<String> = HashSet::new();
     for ty in types.elements() {
@@ -1088,7 +1148,13 @@ fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTy
         kept = []; for e in envEntries(table, 0) { if !(wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") && size(&e.value) > 2 && !HashSet::contains(&fns, &get(e.value, 2).text)) { kept.push(clone(e)); }; };
         shared.push(envTokens(&kept));
     };
-    return FullProgram { shared: shared, functions: functions, types: decls, invariants: invariants, entry: scrubFunction(p.entry, &fns), ..p };
+    p.shared = shared;
+    p.functions = functions;
+    p.types = decls;
+    p.invariants = invariants;
+    ent = mem::replace(&mut p.entry, noFunction());
+    p.entry = scrubFunction(ent, &idx.fns, &fns);
+    return p;
 };
 fn pruneProgram(p: FullProgram) -> FullProgram ~ {
     let emptyFns: HashSet<String> = HashSet::new();

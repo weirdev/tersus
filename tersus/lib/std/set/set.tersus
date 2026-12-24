@@ -1,224 +1,921 @@
-import std::string { String, Str };
+// Formally verified open-addressed HashSet<K: Hash> with dense contiguous keys and proved lookup-completeness.
 import std::core::types { List };
 import std::core::ownership { Clone };
 import std::core::convert { ToOwned };
 import std::eq { Eq, Equivalent };
 import std::ops { Hash };
-
-// Dedicated open-addressed HashSet<K> with dense contiguous keys:
-// - `keys` stores live K values densely at 0..size(keys)-1 (no Bool value padding or HashMap wrapper).
-// - `index` holds slot -> dense key index + 1 (0 = empty, > 0 = keyIdx + 1); empty sets have size(index) = 0 (zero allocations).
-// - `hashes` holds cached hashes per occupied slot.
-// - Deletion uses backward-shift on `index`/`hashes` (zero tombstones).
-// - Keys satisfy `Hash: Eq` with the validator-checked `Hash::hashEq` law (`a = b => Hash::hash(a) = Hash::hash(b)`).
-
-struct HashSet<K> {
-    index: List<Int>,
-    hashes: List<Int>,
-    keys: List<K>,
+import std::string { String, Str };
+import std::table {
+    SlotMap, TableCore, TableSnap,
+    nextPow2Table, slotStart, nextSlot, probeDist,
+    countOcc, lemmaCountOccSet,
+    isGoodSlotEntry, firstBadSlotEntry, slotEntryOk,
+    isGoodIndexSlot, firstBadIndexSlot, indexSlotOk,
+    firstBadRunSlot, runSlotOk,
+    firstBadReachSlot, reachSlotOk,
+    isGoodRehashEntry, firstBadRehashEntry,
+    isGoodPresHash, firstBadPresHash,
+    lemmaRunNonEmpty, lemmaNextDist,
+    mkSlotMap, mkTableSnap, ghostCloneSlotMap, ghostCloneInts, ghostZeroInts, ghostSetInt, ghostPushInt, ghostPopInt,
+    tableEmpty, tableZero, findIndexPos, tableInsertStep, rehashTable,
+    patchTableSlot, backwardShiftTable,
+    tableSizesEq, ghostVerifyPushSlots, lemmaTablePopPrepare, swapShiftTable
 };
 
-impl<K: Clone> Clone for HashSet<K> { };
-
-fn nextPow2Set(minCap: Int) -> Int [{ affirm minCap >= 1; }] [{ affirm return >= 8; affirm return >= minCap; }] {
-    cap = 8;
-    while cap < minCap && cap <= 2305843009213693952 [{
-        affirm cap >= 8;
-    }] shrinks minCap - cap {
-        cap = cap + cap;
-    };
-    if cap < minCap { return minCap; };
-    return cap;
-};
-
-fn zeroIntsSet(n: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
-    out = List::withCapacity(n);
+// Smallest index in `keys` equal to `k`, or `size(keys)` when absent.
+ghost fn firstSetKeyMatch<K: Eq>(keys: &List<K>, k: &K) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(keys);
+    affirm return < size(keys) => get(keys, return) = k;
+    affirm forall j in 0..return: get(keys, j) != k;
+}] {
     i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
-        push(&mut out, 0);
+    while i < size(keys) [{
+        affirm i >= 0; affirm i <= size(keys);
+        affirm forall j in 0..i: get(keys, j) != k;
+    }] shrinks size(keys) - i {
+        if get(keys, i) = k { return i; };
         i = i + 1;
     };
-    return out;
+    return size(keys);
 };
 
-fn findSetSlot<K, Q: Equivalent<K>>(index: &List<Int>, hashes: &List<Int>, keys: &List<K>, k: &Q, h: Int) -> Int [{
-    affirm h >= 0;
+ghost fn lemmaFirstSetKeyMatchCong<K: Eq>(keys: &List<K>, k1: &K, k2: &K) -> Int [{
+    affirm k1 = k2;
 }] [{
-    affirm return >= 0 - 1;
-    affirm return < size(index);
-    affirm return >= 0 => get(index, return) - 1 >= 0;
-    affirm return >= 0 => get(index, return) - 1 < size(keys);
+    affirm firstSetKeyMatch(keys, k1) = firstSetKeyMatch(keys, k2);
 }] {
-    cap = size(index);
-    if cap < 1 || size(hashes) != cap { return 0 - 1; };
-    idx = intrinsic::bitAnd(h, cap - 1);
-    if idx < 0 || idx >= cap { idx = 0; };
-    step = 0;
-    while step < cap [{
-        affirm step >= 0; affirm step <= cap;
-        affirm idx >= 0; affirm idx < cap;
-        affirm cap = size(index);
-        affirm size(hashes) = cap;
-    }] shrinks cap - step {
-        raw = get(index, idx);
-        if raw = 0 { return 0 - 1; };
-        ki = raw - 1;
-        if ki >= 0 && ki < size(keys) && get(hashes, idx) = h {
-            if k.equivalent(&get(keys, ki)) { return idx; };
-        };
-        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
-        step = step + 1;
+    i1 = firstSetKeyMatch(keys, k1);
+    i2 = firstSetKeyMatch(keys, k2);
+    if i1 < i2 {
+        d1 = Eq::eqTrans(get(keys, i1), k1, k2);
+        affirm get(keys, i1) = k2;
+        affirm get(keys, i1) != k2;
+        return 0;
     };
-    return 0 - 1;
-};
-
-fn findSetInsertSlot(index: &List<Int>, h: Int) -> Int [{
-    affirm size(index) >= 1;
-    affirm h >= 0;
-}] [{
-    affirm return >= 0;
-    affirm return < size(index);
-}] {
-    cap = size(index);
-    idx = intrinsic::bitAnd(h, cap - 1);
-    if idx < 0 || idx >= cap { idx = 0; };
-    step = 0;
-    while step < cap [{
-        affirm step >= 0; affirm step <= cap;
-        affirm idx >= 0; affirm idx < cap;
-        affirm cap = size(index);
-    }] shrinks cap - step {
-        if get(index, idx) = 0 { return idx; };
-        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
-        step = step + 1;
+    if i2 < i1 {
+        ds = Eq::eqSym(k1, k2);
+        d2 = Eq::eqTrans(get(keys, i2), k2, k1);
+        affirm get(keys, i2) = k1;
+        affirm get(keys, i2) != k1;
+        return 0;
     };
     return 0;
 };
 
-fn findSetIndexPos(index: &List<Int>, h: Int, target: Int) -> Int [{
-    affirm size(index) >= 1;
-    affirm h >= 0;
-}] [{
-    affirm return >= 0 - 1;
-    affirm return < size(index);
+ghost fn firstEquivSetMatch<K: Hash, Q: Hash + Equivalent<K>>(keys: &List<K>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(keys);
+    affirm return < size(keys) => Hash::hash(get(keys, return)) = Hash::hash(q);
+    affirm return < size(keys) => Equivalent::equivalent(q, get(keys, return)) === true;
+    affirm forall j where j >= 0, j < return, Hash::hash(get(keys, j)) = Hash::hash(q): Equivalent::equivalent(q, get(keys, j)) === false;
 }] {
-    cap = size(index);
-    idx = intrinsic::bitAnd(h, cap - 1);
-    if idx < 0 || idx >= cap { idx = 0; };
-    want = target + 1;
-    step = 0;
-    while step < cap [{
-        affirm step >= 0; affirm step <= cap;
-        affirm idx >= 0; affirm idx < cap;
-        affirm cap = size(index);
-    }] shrinks cap - step {
-        raw = get(index, idx);
-        if raw = want { return idx; };
-        if raw = 0 { return 0 - 1; };
-        if idx + 1 < cap { idx = idx + 1; } else { idx = 0; };
-        step = step + 1;
+    i = 0;
+    while i < size(keys) [{
+        affirm i >= 0; affirm i <= size(keys);
+        affirm forall j where j >= 0, j < i, Hash::hash(get(keys, j)) = Hash::hash(q): Equivalent::equivalent(q, get(keys, j)) === false;
+    }] shrinks size(keys) - i {
+        hk = Hash::hash(get(keys, i));
+        hq = Hash::hash(*q);
+        if hk = hq {
+            eq = q.equivalent(&get(keys, i));
+            if eq { return i; };
+            affirm eq === false;
+        };
+        i = i + 1;
+    };
+    return size(keys);
+};
+
+ghost fn isGoodSetKey<K: Hash>(hashes: &List<Int>, keys: &List<K>, slots: &List<Int>, ki: Int, s: Int) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(slots) = size(keys) => ki >= 0 => ki < size(keys) => s = get(slots, ki) => s >= 0 => s < size(hashes) => return = 1 => get(hashes, s) = Hash::hash(get(keys, ki));
+    affirm size(slots) = size(keys) => ki >= 0 => ki < size(keys) => s = get(slots, ki) => s >= 0 => s < size(hashes) => return = 1 => firstSetKeyMatch(keys, get(keys, ki)) = ki;
+    affirm size(slots) = size(keys) => ki >= 0 => ki < size(keys) => s = get(slots, ki) => s >= 0 => s < size(hashes) => get(hashes, s) = Hash::hash(get(keys, ki)) => firstSetKeyMatch(keys, get(keys, ki)) = ki => return = 1;
+}] {
+    if size(slots) != size(keys) || ki < 0 || ki >= size(keys) { return 0; };
+    if s < 0 || s >= size(hashes) { return 0; };
+    if get(hashes, s) = Hash::hash(get(keys, ki)) && firstSetKeyMatch(keys, &get(keys, ki)) = ki { return 1; };
+    return 0;
+};
+
+ghost fn firstBadSetKey<K: Hash>(hashes: &List<Int>, keys: &List<K>, slots: &List<Int>) -> Int [{
+    affirm size(slots) = size(keys);
+}] [{
+    affirm return >= 0;
+    affirm return <= size(keys);
+    affirm return < size(keys) => isGoodSetKey(hashes, keys, slots, return, get(slots, return)) = 0;
+    affirm forall j in 0..return: isGoodSetKey(hashes, keys, slots, j, get(slots, j)) = 1;
+}] {
+    i = 0;
+    while i < size(keys) [{
+        affirm i >= 0; affirm i <= size(keys);
+        affirm forall j in 0..i: isGoodSetKey(hashes, keys, slots, j, get(slots, j)) = 1;
+    }] shrinks size(keys) - i {
+        if isGoodSetKey(hashes, keys, slots, i, get(slots, i)) = 0 { return i; };
+        affirm isGoodSetKey(hashes, keys, slots, i, get(slots, i)) = 1;
+        i = i + 1;
+    };
+    return size(keys);
+};
+
+ghost fn setKeyOk<K: Hash>(index: &List<Int>, hashes: &List<Int>, keys: &List<K>, slots: &List<Int>, ki: Int) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(keys);
+    affirm ki >= 0; affirm ki < size(keys);
+    affirm firstBadSlotEntry(index, slots) = size(keys);
+    affirm firstBadSetKey(hashes, keys, slots) = size(keys);
+}] [{
+    affirm return = 0;
+    affirm get(slots, ki) >= 0;
+    affirm get(slots, ki) < size(index);
+    affirm get(index, get(slots, ki)) = ki + 1;
+    affirm get(hashes, get(slots, ki)) = Hash::hash(get(keys, ki));
+    affirm firstSetKeyMatch(keys, get(keys, ki)) = ki;
+}] {
+    okS = slotEntryOk(index, slots, ki);
+    d = firstBadSetKey(hashes, keys, slots);
+    g = isGoodSetKey(hashes, keys, slots, ki, get(slots, ki));
+    affirm g = 1;
+    return 0;
+};
+
+ghost fn lemmaEquivMatchEq<K: Hash>(keys: &List<K>, k: &K) -> Int [{ }] [{
+    affirm firstEquivSetMatch(keys, k) = size(keys) => firstSetKeyMatch(keys, k) = size(keys);
+    affirm firstEquivSetMatch(keys, k) < size(keys) => firstSetKeyMatch(keys, k) < size(keys);
+}] {
+    fk = firstSetKeyMatch(keys, k);
+    fe = firstEquivSetMatch(keys, k);
+    if fe < size(keys) {
+        if fk = size(keys) {
+            affirm Equivalent::equivalent(k, get(keys, fe)) === true;
+            affirm k = get(keys, fe);
+            ds = Eq::eqSym(k, &get(keys, fe));
+            affirm get(keys, fe) != k;
+            affirm fk < size(keys);
+        };
+        return 0;
+    };
+    affirm fe = size(keys);
+    if fk < size(keys) {
+        dh = Hash::hashEq(&get(keys, fk), k);
+        ds = Eq::eqSym(&get(keys, fk), k);
+        affirm Equivalent::equivalent(k, get(keys, fk)) === true;
+        affirm Equivalent::equivalent(k, get(keys, fk)) === false;
+        affirm fk = size(keys);
+    };
+    return 0;
+};
+
+ghost fn ghostSetTargetInfoQ<K: Hash, Q: Hash + Equivalent<K>>(t: &TableCore, keys: &List<K>, q: &Q, h: Int, slotOf: &SlotMap) -> (Int, Int) [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(keys);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(keys);
+    affirm firstBadSetKey(t.hashes, keys, slotOf.slots) = size(keys);
+}] [{
+    affirm return.0 >= 0; affirm return.0 < size(t.index);
+    affirm return.1 >= 0;
+    affirm return.1 != 0 => return.1 = size(t.index);
+    affirm return.1 = 0 => firstEquivSetMatch(keys, q) < size(keys);
+    affirm return.1 != 0 => firstEquivSetMatch(keys, q) = size(keys);
+    affirm return.1 = 0 => return.0 = get(slotOf.slots, firstEquivSetMatch(keys, q));
+    affirm probeDist(size(t.index), slotStart(h, size(t.index)), return.0) < get(t.runLen.lens, slotStart(h, size(t.index))) + return.1;
+}] {
+    ki = firstEquivSetMatch(keys, q);
+    if ki < size(keys) {
+        okT = setKeyOk(&t.index, &t.hashes, keys, &slotOf.slots, ki);
+        ts = get(slotOf.slots, ki);
+        okR = reachSlotOk(&t.index, &t.hashes, &t.runLen.lens, ts);
+        return (ts, 0);
+    };
+    ok0 = runSlotOk(&t.index, &t.runLen.lens, slotStart(h, size(t.index)));
+    d0 = probeDist(size(t.index), slotStart(h, size(t.index)), 0);
+    if get(t.index, slotStart(h, size(t.index))) = 0 { affirm get(t.runLen.lens, slotStart(h, size(t.index))) = 0; } else { affirm get(t.runLen.lens, slotStart(h, size(t.index))) >= 1; };
+    return (0, size(t.index));
+};
+
+ghost fn ghostSetSlotMissQ<K: Hash, Q: Hash + Equivalent<K>>(
+    t: &TableCore, keys: &List<K>, q: &Q, h: Int, start: Int, idx: Int, tSlot: Int, pad: Int, slotOf: &SlotMap, isEmpty: Bool
+) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(keys);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(keys);
+    affirm firstBadSetKey(t.hashes, keys, slotOf.slots) = size(keys);
+    affirm start >= 0; affirm start < size(t.index);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm pad != 0 => firstEquivSetMatch(keys, q) = size(keys);
+    affirm isEmpty === true => get(t.index, idx) = 0;
+    affirm isEmpty === true => probeDist(size(t.index), idx, tSlot) < get(t.runLen.lens, idx) + pad;
+    affirm isEmpty === false => size(t.index) + probeDist(size(t.index), idx, tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+}] [{
+    affirm firstEquivSetMatch(keys, q) = size(keys);
+}] {
+    cap = size(t.index);
+    if pad = 0 {
+        if isEmpty {
+            d = lemmaRunNonEmpty(&t.index, &t.runLen.lens, idx, tSlot);
+            affirm get(t.index, idx) > 0;
+            return 0;
+        };
+        d1 = probeDist(cap, idx, tSlot);
+        d2 = probeDist(cap, start, tSlot);
+        affirm d1 >= 0; affirm d2 < cap;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn ghostSetSlotAdvanceQ<K: Hash, Q: Hash + Equivalent<K>>(t: &TableCore, keys: &List<K>, q: &Q, h: Int, start: Int, idx: Int, step: Int, tSlot: Int, pad: Int, slotOf: &SlotMap) -> Int [{
+    affirm size(t.index) >= 1;
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(keys);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(keys);
+    affirm firstBadSetKey(t.hashes, keys, slotOf.slots) = size(keys);
+    affirm start >= 0; affirm start < size(t.index);
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm tSlot >= 0; affirm tSlot < size(t.index);
+    affirm step >= 0; affirm step < size(t.index);
+    affirm pad >= 0;
+    affirm pad != 0 => pad = size(t.index);
+    affirm pad = 0 => firstEquivSetMatch(keys, q) < size(keys);
+    affirm pad = 0 => tSlot = get(slotOf.slots, firstEquivSetMatch(keys, q));
+    affirm get(t.index, idx) > 0;
+    affirm get(t.index, idx) <= size(keys);
+    affirm get(t.hashes, idx) = h => Equivalent::equivalent(q, get(keys, get(t.index, idx) - 1)) === false;
+    affirm step + probeDist(size(t.index), idx, tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+    affirm probeDist(size(t.index), idx, tSlot) < get(t.runLen.lens, idx) + pad;
+}] [{
+    affirm (step + 1) + probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) <= probeDist(size(t.index), start, tSlot) + pad + pad;
+    affirm probeDist(size(t.index), nextSlot(size(t.index), idx), tSlot) < get(t.runLen.lens, nextSlot(size(t.index), idx)) + pad;
+}] {
+    cap = size(t.index);
+    ns = nextSlot(cap, idx);
+    d1 = probeDist(cap, ns, tSlot);
+    d2 = probeDist(cap, start, tSlot);
+    rlN = get(t.runLen.lens, ns);
+    if pad = 0 {
+        ki = firstEquivSetMatch(keys, q);
+        affirm ki < size(keys);
+        if idx = tSlot {
+            affirm tSlot = get(slotOf.slots, ki);
+            okT = setKeyOk(&t.index, &t.hashes, keys, &slotOf.slots, ki);
+            affirm get(t.hashes, idx) = h;
+            affirm get(t.index, idx) - 1 = ki;
+            affirm Equivalent::equivalent(q, get(keys, ki)) === true;
+            affirm Equivalent::equivalent(q, get(keys, ki)) === false;
+            return 0;
+        };
+        affirm idx != tSlot;
+        d = lemmaRunNonEmpty(&t.index, &t.runLen.lens, idx, tSlot);
+        dn = lemmaNextDist(cap, idx, tSlot);
+        affirm (step + 1) + d1 <= d2 + pad + pad;
+        affirm d1 < rlN + pad;
+    } else {
+        affirm pad = cap;
+        okN = runSlotOk(&t.index, &t.runLen.lens, ns);
+        affirm d1 < cap;
+        affirm d2 >= 0;
+        affirm step + 1 <= cap;
+        affirm (step + 1) + d1 <= d2 + pad + pad;
+        if get(t.index, ns) = 0 { affirm rlN = 0; } else { affirm rlN >= 1; };
+        affirm rlN >= 0;
+        affirm d1 < rlN + pad;
+    };
+    affirm (step + 1) + d1 <= d2 + pad + pad;
+    affirm d1 < rlN + pad;
+    return 0;
+};
+
+fn setSlotMatchesQ<K: Hash, Q: Hash + Equivalent<K>>(t: &TableCore, keys: &List<K>, idx: Int, ki: Int, q: &Q, h: Int) -> Bool [{
+    affirm idx >= 0; affirm idx < size(t.index);
+    affirm ki >= 0; affirm ki < size(keys);
+}] [{
+    affirm return === true => get(t.hashes, idx) = h;
+    affirm return === true => Equivalent::equivalent(q, get(keys, ki)) === true;
+    affirm return === false => get(t.hashes, idx) = h => Equivalent::equivalent(q, get(keys, ki)) === false;
+}] {
+    if get(t.hashes, idx) != h { return false; };
+    return q.equivalent(&get(keys, ki));
+};
+
+ghost fn lastEquivSetMatch<K: Hash, Q: Hash + Equivalent<K>>(keys: &List<K>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0 - 1;
+    affirm return < size(keys);
+    affirm return >= 0 => Hash::hash(get(keys, return)) = Hash::hash(q);
+    affirm return >= 0 => Equivalent::equivalent(q, get(keys, return)) === true;
+    affirm forall j where j > return, j < size(keys), Hash::hash(get(keys, j)) = Hash::hash(q): Equivalent::equivalent(q, get(keys, j)) === false;
+}] {
+    hq = Hash::hash(*q);
+    i = size(keys);
+    while i > 0 [{
+        affirm i >= 0;
+        affirm i <= size(keys);
+        affirm forall j where j >= i, j < size(keys), Hash::hash(get(keys, j)) = hq: Equivalent::equivalent(q, get(keys, j)) === false;
+    }] shrinks i {
+        i = i - 1;
+        hk = Hash::hash(get(keys, i));
+        if hk = hq {
+            eq = q.equivalent(&get(keys, i));
+            if eq { return i; };
+            affirm eq === false;
+        };
     };
     return 0 - 1;
 };
 
-fn patchSlotSet(xs: List<Int>, pos: Int, val: Int) -> List<Int> [{ }] [{ affirm size(return) = size(xs); }] {
-    if pos >= 0 && pos < size(xs) { xs.set(pos, val); return xs; };
-    return xs;
-};
-
-fn shouldShiftSet(cap: Int, hole: Int, next: Int, nh: Int) -> Bool [{ affirm cap >= 1; }] [{ }] {
-    ideal = if nh >= 0 { intrinsic::bitAnd(nh, cap - 1) } else { 0 };
-    if ideal < 0 || ideal >= cap { ideal = 0; };
-    if hole < next { return ideal <= hole || ideal > next; };
-    return ideal <= hole && ideal > next;
-};
-
-fn shiftStepSet(outI: List<Int>, outH: List<Int>, cap: Int, hole: Int, next: Int, val: Int, nh: Int) -> (List<Int>, List<Int>, Int) [{
-    affirm cap >= 1;
-    affirm size(outI) = cap;
-    affirm size(outH) = cap;
-    affirm hole >= 0; affirm hole < cap;
-    affirm next >= 0; affirm next < cap;
-}] [{
-    affirm size(return.0) = cap;
-    affirm size(return.1) = cap;
-    affirm return.2 >= 0; affirm return.2 < cap;
+ghost fn setKeyOfRaw<K: Hash, Q: Hash + Equivalent<K>>(keys: &List<K>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm return <= size(keys) + 1;
+    affirm return <= size(keys) + size(keys);
+    affirm return = size(keys) => firstEquivSetMatch(keys, q) = size(keys);
+    affirm firstEquivSetMatch(keys, q) = size(keys) => return = size(keys);
+    affirm return < size(keys) => return = firstEquivSetMatch(keys, q);
+    affirm return < size(keys) => firstEquivSetMatch(keys, q) = lastEquivSetMatch(keys, q);
+    affirm firstEquivSetMatch(keys, q) < size(keys) => firstEquivSetMatch(keys, q) = lastEquivSetMatch(keys, q) => return = firstEquivSetMatch(keys, q);
 }] {
-    if shouldShiftSet(cap, hole, next, nh) {
-        i1 = outI; i1.set(hole, val);
-        i2 = i1; i2.set(next, 0);
-        h1 = outH; h1.set(hole, nh);
-        h2 = h1; h2.set(next, 0);
-        return (i2, h2, next);
+    fe = firstEquivSetMatch(keys, q);
+    if fe = size(keys) { return size(keys); };
+    le = lastEquivSetMatch(keys, q);
+    if fe = le { return fe; };
+    return size(keys) + 1;
+};
+
+ghost fn setKeyOf<K: Hash, Q: Hash + Equivalent<K>>(keys: &List<K>, q: &Q) -> Int [{ }] [{
+    affirm return >= 0;
+    affirm size(keys) = 0 => return = 0;
+    affirm return = setKeyOfRaw(keys, q);
+}] {
+    return setKeyOfRaw(keys, q);
+};
+
+ghost fn lemmaSetEquivFound<K: Hash, Q: Hash + Equivalent<K>>(keys: &List<K>, q: &Q, ki: Int) -> Int [{
+    affirm ki >= 0; affirm ki < size(keys);
+    affirm Hash::hash(get(keys, ki)) = Hash::hash(q);
+    affirm Equivalent::equivalent(q, get(keys, ki)) === true;
+}] [{
+    affirm firstEquivSetMatch(keys, q) <= ki;
+    affirm firstEquivSetMatch(keys, q) < size(keys);
+    affirm lastEquivSetMatch(keys, q) >= ki;
+    affirm lastEquivSetMatch(keys, q) < size(keys);
+}] {
+    fe = firstEquivSetMatch(keys, q);
+    if fe > ki {
+        affirm Hash::hash(get(keys, ki)) = Hash::hash(q);
+        affirm Equivalent::equivalent(q, get(keys, ki)) === false;
     };
-    return (outI, outH, hole);
+    le = lastEquivSetMatch(keys, q);
+    if le < ki {
+        affirm Hash::hash(get(keys, ki)) = Hash::hash(q);
+        affirm Equivalent::equivalent(q, get(keys, ki)) === false;
+    };
+    return 0;
 };
 
-fn backwardShiftSet(index: List<Int>, hashes: List<Int>, start: Int) -> (List<Int>, List<Int>) [{
-    affirm size(index) >= 1;
-    affirm size(hashes) = size(index);
-    affirm start >= 0;
-    affirm start < size(index);
+fn findSetSlotQ<K: Hash, Q: Hash + Equivalent<K>>(t: &TableCore, keys: &List<K>, q: &Q, h: Int, ghost slotOf: &SlotMap) -> Int [{
+    affirm h = Hash::hash(q);
+    affirm size(slotOf.slots) = size(keys);
+    affirm size(keys) > 0 => size(t.index) >= 8;
+    affirm size(keys) > 0 => size(keys) < size(t.index);
+    affirm firstBadSlotEntry(t.index, slotOf.slots) = size(keys);
+    affirm firstBadIndexSlot(t.index, slotOf.slots, size(keys)) = size(t.index);
+    affirm firstBadSetKey(t.hashes, keys, slotOf.slots) = size(keys);
 }] [{
-    affirm size(return.0) = size(index);
-    affirm size(return.1) = size(hashes);
+    affirm return >= 0 - 1;
+    affirm return < size(t.index);
+    affirm firstEquivSetMatch(keys, q) < size(keys) => return >= 0;
+    affirm firstEquivSetMatch(keys, q) = size(keys) => return = 0 - 1;
+    affirm return >= 0 => firstEquivSetMatch(keys, q) < size(keys);
+    affirm return < 0 => firstEquivSetMatch(keys, q) = size(keys);
+    affirm return >= 0 => get(t.index, return) - 1 >= 0;
+    affirm return >= 0 => get(t.index, return) - 1 < size(keys);
+    affirm return >= 0 => Hash::hash(get(keys, get(t.index, return) - 1)) = Hash::hash(q);
+    affirm return >= 0 => Equivalent::equivalent(q, get(keys, get(t.index, return) - 1)) === true;
+    affirm return >= 0 => firstSetKeyMatch(keys, get(keys, get(t.index, return) - 1)) = get(t.index, return) - 1;
 }] {
-    cap = size(index);
-    hole = start;
-    outI = index; outI.set(hole, 0);
-    outH = hashes; outH.set(hole, 0);
-    next = if hole + 1 < cap { hole + 1 } else { 0 };
+    cap = size(t.index);
+    if cap < 1 {
+        affirm size(keys) = 0;
+        ghost f0 = firstEquivSetMatch(keys, q);
+        affirm f0 = 0;
+        return 0 - 1;
+    };
+    start = slotStart(h, cap);
+    (ghost tSlot, ghost pad) = ghostSetTargetInfoQ(t, keys, q, h, slotOf);
+    idx = start;
     step = 0;
     while step < cap [{
         affirm step >= 0; affirm step <= cap;
-        affirm hole >= 0; affirm hole < cap;
-        affirm next >= 0; affirm next < cap;
-        affirm size(outI) = cap;
-        affirm size(outH) = cap;
+        affirm idx >= 0; affirm idx < cap;
+        affirm step + probeDist(cap, idx, tSlot) <= probeDist(cap, start, tSlot) + pad + pad;
+        affirm probeDist(cap, idx, tSlot) < get(t.runLen.lens, idx) + pad;
     }] shrinks cap - step {
-        val = get(outI, next);
-        if val = 0 { return (outI, outH); };
-        nh = get(outH, next);
-        (outI, outH, hole) = shiftStepSet(outI, outH, cap, hole, next, val, nh);
-        next = if next + 1 < cap { next + 1 } else { 0 };
+        raw = get(t.index, idx);
+        if raw = 0 {
+            ghost de = ghostSetSlotMissQ(t, keys, q, h, start, idx, tSlot, pad, slotOf, true);
+            return 0 - 1;
+        };
+        ghost okI = indexSlotOk(&t.index, &slotOf.slots, size(keys), idx);
+        ki = raw - 1;
+        sm = setSlotMatchesQ(t, keys, idx, ki, q, h);
+        if sm {
+            ghost okM = setKeyOk(&t.index, &t.hashes, keys, &slotOf.slots, ki);
+            ghost df = lemmaSetEquivFound(keys, q, ki);
+            return idx;
+        };
+        affirm sm === false;
+        ghost da = ghostSetSlotAdvanceQ(t, keys, q, h, start, idx, step, tSlot, pad, slotOf);
+        idx = nextSlot(cap, idx);
         step = step + 1;
     };
-    return (outI, outH);
+    ghost dend = ghostSetSlotMissQ(t, keys, q, h, start, idx, tSlot, pad, slotOf, false);
+    return 0 - 1;
 };
 
-fn rehashSetIndex(oldIndex: &List<Int>, oldHashes: &List<Int>, newCap: Int) -> (List<Int>, List<Int>) [{
-    affirm newCap >= 8;
+ghost fn lemmaSetNoDupPair<K: Hash>(index: &List<Int>, hashes: &List<Int>, keys: &List<K>, slots: &List<Int>, r: Int, k: Int) -> Int [{
+    affirm size(hashes) = size(index);
+    affirm size(slots) = size(keys);
+    affirm r >= 0; affirm r < k; affirm k < size(keys);
+    affirm firstBadSlotEntry(index, slots) = size(keys);
+    affirm firstBadSetKey(hashes, keys, slots) = size(keys);
 }] [{
-    affirm size(return.0) = newCap;
-    affirm size(return.1) = newCap;
+    affirm return = 0;
+    affirm get(keys, r) != get(keys, k);
 }] {
-    newIndex = zeroIntsSet(newCap);
-    newHashes = zeroIntsSet(newCap);
-    n = size(oldIndex);
-    if size(oldHashes) = n {
-        j = 0;
-        while j < n [{
-            affirm j >= 0; affirm j <= n;
-            affirm n = size(oldIndex);
-            affirm size(oldHashes) = n;
-            affirm size(newIndex) = newCap;
-            affirm size(newHashes) = newCap;
-        }] shrinks n - j {
-            raw = get(oldIndex, j);
-            if raw > 0 {
-                h = get(oldHashes, j);
-                if h < 0 { h = 0; };
-                slot = findSetInsertSlot(&newIndex, h);
-                newIndex.set(slot, raw);
-                newHashes.set(slot, h);
-            };
-            j = j + 1;
-        };
-    };
-    return (newIndex, newHashes);
+    ok = setKeyOk(index, hashes, keys, slots, k);
+    f = firstSetKeyMatch(keys, &get(keys, k));
+    affirm f = k;
+    affirm get(keys, r) != get(keys, k);
+    return 0;
 };
 
-impl<K> HashSet<K> {
+ghost fn ghostSetPushHashOk<K: Hash>(
+    oldI: &List<Int>, oldH: &List<Int>, ks: &List<K>, oldSlots: &List<Int>, km: Int
+) -> Int [{
+    affirm size(oldH) = size(oldI);
+    affirm size(ks) >= 2;
+    affirm size(oldSlots) = size(ks) - 1;
+    affirm km >= 0; affirm km < size(ks) - 1;
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(ks) - 1;
+    affirm firstBadSetKey(oldH, pop(ks), oldSlots) = size(ks) - 1;
+}] [{
+    affirm get(oldH, get(oldSlots, km)) = Hash::hash(get(ks, km));
+}] {
+    n = size(ks) - 1;
+    affirm size(pop(ks)) = n;
+    affirm get(pop(ks), km) === get(ks, km);
+    affirm setKeyOk(oldI, oldH, pop(ks), oldSlots, km) = 0;
+    affirm get(oldH, get(oldSlots, km)) = Hash::hash(get(pop(ks), km));
+    return 0;
+};
+
+// Zero-Clone invariant maintenance after push(&mut ks, k) (via pop(push(old, k)) === old).
+ghost fn ghostVerifySetAfterPush<K: Hash>(
+    oldI: &List<Int>, oldH: &List<Int>, newI: &List<Int>, newH: &List<Int>,
+    ks: &List<K>, oldSlots: &List<Int>, newSlots: &List<Int>, slot: Int
+) -> Int [{
+    affirm size(oldI) >= 1;
+    affirm size(oldH) = size(oldI);
+    affirm size(newI) = size(oldI);
+    affirm size(newH) = size(oldI);
+    affirm size(ks) >= 1;
+    affirm size(oldSlots) = size(ks) - 1;
+    affirm size(newSlots) = size(ks);
+    affirm slot >= 0; affirm slot < size(oldI);
+    affirm get(oldI, slot) = 0;
+    affirm get(newI, slot) = size(ks);
+    affirm get(newH, slot) = Hash::hash(get(ks, size(ks) - 1));
+    affirm get(newSlots, size(ks) - 1) = slot;
+    affirm forall s where s >= 0, s < size(oldI), s != slot: get(newI, s) = get(oldI, s);
+    affirm forall s where s >= 0, s < size(oldI), s != slot: get(newH, s) = get(oldH, s);
+    affirm forall j in 0..(size(ks) - 1): get(newSlots, j) = get(oldSlots, j);
+    affirm forall j in 0..(size(ks) - 1): get(ks, j) != get(ks, size(ks) - 1);
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(ks) - 1;
+    affirm firstBadIndexSlot(oldI, oldSlots, size(ks) - 1) = size(oldI);
+    affirm firstBadSetKey(oldH, pop(ks), oldSlots) = size(ks) - 1;
+}] [{
+    affirm firstBadSlotEntry(newI, newSlots) = size(ks);
+    affirm firstBadIndexSlot(newI, newSlots, size(ks)) = size(newI);
+    affirm firstBadSetKey(newH, ks, newSlots) = size(ks);
+    affirm firstSetKeyMatch(ks, get(ks, size(ks) - 1)) = size(ks) - 1;
+}] {
+    n = size(ks) - 1;
+    ds = ghostVerifyPushSlots(oldI, newI, oldSlots, newSlots, slot, n);
+    km = firstBadSetKey(newH, ks, newSlots);
+    if km < n + 1 {
+        r = firstSetKeyMatch(ks, &get(ks, km));
+        if r > km { affirm get(ks, km) != get(ks, km); return 0; };
+        if r < km {
+            if km = n {
+                affirm get(ks, r) = get(ks, n);
+                affirm get(ks, r) != get(ks, n);
+                return 0;
+            };
+            affirm km < n;
+            affirm size(pop(ks)) = n;
+            affirm get(pop(ks), r) === get(ks, r);
+            affirm get(pop(ks), km) === get(ks, km);
+            affirm lemmaSetNoDupPair(oldI, oldH, pop(ks), oldSlots, r, km) = 0;
+            affirm get(pop(ks), r) != get(pop(ks), km);
+            affirm get(ks, r) != get(ks, km);
+            return 0;
+        };
+        affirm r = km;
+        if km = n {
+            gm0 = isGoodSetKey(newH, ks, newSlots, km, get(newSlots, km));
+            affirm gm0 = 1; affirm gm0 = 0;
+            return 0;
+        };
+        affirm km < n;
+        okS2 = slotEntryOk(oldI, oldSlots, km);
+        affirm get(oldSlots, km) != slot;
+        dh = ghostSetPushHashOk(oldI, oldH, ks, oldSlots, km);
+        affirm get(newH, get(newSlots, km)) = Hash::hash(get(ks, km));
+        gm1 = isGoodSetKey(newH, ks, newSlots, km, get(newSlots, km));
+        affirm gm1 = 1; affirm gm1 = 0;
+        return 0;
+    };
+    okN = setKeyOk(newI, newH, ks, newSlots, n);
+    return 0;
+};
+
+ghost fn lemmaSetRehashInv<K: Hash>(
+    oldI: &List<Int>, oldH: &List<Int>, newI: &List<Int>, newH: &List<Int>,
+    keys: &List<K>, oldSlots: &List<Int>, newSlots: &List<Int>
+) -> Int [{
+    affirm size(oldH) = size(oldI);
+    affirm size(newH) = size(newI);
+    affirm size(oldSlots) = size(keys);
+    affirm size(newSlots) = size(keys);
+    affirm firstBadSlotEntry(oldI, oldSlots) = size(keys);
+    affirm firstBadSlotEntry(newI, newSlots) = size(keys);
+    affirm firstBadSetKey(oldH, keys, oldSlots) = size(keys);
+    affirm firstBadRehashEntry(newI, newH, oldH, oldSlots, newSlots, size(oldI)) = size(keys);
+}] [{
+    affirm firstBadSetKey(newH, keys, newSlots) = size(keys);
+}] {
+    km = firstBadSetKey(newH, keys, newSlots);
+    if km < size(keys) {
+        okO = setKeyOk(oldI, oldH, keys, oldSlots, km);
+        okN = slotEntryOk(newI, newSlots, km);
+        dr = firstBadRehashEntry(newI, newH, oldH, oldSlots, newSlots, size(oldI));
+        gr = isGoodRehashEntry(newI, newH, oldH, oldSlots, newSlots, size(oldI), km, get(oldSlots, km));
+        affirm gr = 1;
+        gm = isGoodSetKey(newH, keys, newSlots, km, get(newSlots, km));
+        affirm gm = 1; affirm gm = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaSetPopFinish<K: Hash>(
+    origI: &List<Int>, origH: &List<Int>, newI: &List<Int>, newH: &List<Int>,
+    oldK: &List<K>, newK: &List<K>, oldSlots: &List<Int>, midSlots: &List<Int>, newSlots: &List<Int>
+) -> Int [{
+    affirm size(origH) = size(origI);
+    affirm size(newH) = size(newI);
+    affirm size(oldK) >= 1;
+    affirm size(newK) = size(oldK) - 1;
+    affirm size(oldSlots) = size(oldK);
+    affirm size(midSlots) = size(newK);
+    affirm size(newSlots) = size(newK);
+    affirm forall j in 0..size(newK): get(newK, j) === get(oldK, j);
+    affirm forall j in 0..size(newK): get(midSlots, j) = get(oldSlots, j);
+    affirm firstBadSlotEntry(origI, oldSlots) = size(oldK);
+    affirm firstBadSlotEntry(newI, newSlots) = size(newK);
+    affirm firstBadSetKey(origH, oldK, oldSlots) = size(oldK);
+    affirm firstBadPresHash(origH, newH, midSlots, newSlots) = size(newK);
+}] [{
+    affirm firstBadSetKey(newH, newK, newSlots) = size(newK);
+}] {
+    km = firstBadSetKey(newH, newK, newSlots);
+    if km < size(newK) {
+        okO = setKeyOk(origI, origH, oldK, oldSlots, km);
+        okN = slotEntryOk(newI, newSlots, km);
+        dp = firstBadPresHash(origH, newH, midSlots, newSlots);
+        gp = isGoodPresHash(origH, newH, midSlots, newSlots, km, get(midSlots, km));
+        affirm gp = 1;
+        affirm get(newK, km) === get(oldK, km);
+        i2 = firstSetKeyMatch(newK, &get(newK, km));
+        if i2 < km {
+            affirm get(newK, i2) === get(oldK, i2);
+            affirm get(oldK, i2) = get(oldK, km);
+            dnP = lemmaSetNoDupPair(origI, origH, oldK, oldSlots, i2, km);
+            affirm get(oldK, i2) != get(oldK, km);
+            return 0;
+        };
+        if i2 > km {
+            affirm get(newK, km) != get(newK, km);
+            return 0;
+        };
+        affirm i2 = km;
+        gm = isGoodSetKey(newH, newK, newSlots, km, get(newSlots, km));
+        affirm gm = 1; affirm gm = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaSetSwapFinish<K: Hash>(
+    origI: &List<Int>, origH: &List<Int>, newI: &List<Int>, newH: &List<Int>,
+    oldK: &List<K>, newK: &List<K>, oldSlots: &List<Int>, midSlots: &List<Int>, newSlots: &List<Int>, ki: Int
+) -> Int [{
+    affirm size(origH) = size(origI);
+    affirm size(newH) = size(newI);
+    affirm size(oldK) >= 2;
+    affirm size(newK) = size(oldK) - 1;
+    affirm ki >= 0; affirm ki < size(newK);
+    affirm size(oldSlots) = size(oldK);
+    affirm size(midSlots) = size(newK);
+    affirm size(newSlots) = size(newK);
+    affirm get(newK, ki) === get(oldK, size(newK));
+    affirm forall j where j >= 0, j < size(newK), j != ki: get(newK, j) === get(oldK, j);
+    affirm get(midSlots, ki) = get(oldSlots, size(newK));
+    affirm forall j where j >= 0, j < size(newK), j != ki: get(midSlots, j) = get(oldSlots, j);
+    affirm firstBadSlotEntry(origI, oldSlots) = size(oldK);
+    affirm firstBadSlotEntry(newI, newSlots) = size(newK);
+    affirm firstBadSetKey(origH, oldK, oldSlots) = size(oldK);
+    affirm firstBadPresHash(origH, newH, midSlots, newSlots) = size(newK);
+}] [{
+    affirm firstBadSetKey(newH, newK, newSlots) = size(newK);
+}] {
+    lastIdx = size(newK);
+    km = firstBadSetKey(newH, newK, newSlots);
+    if km < lastIdx {
+        okN = slotEntryOk(newI, newSlots, km);
+        dp = firstBadPresHash(origH, newH, midSlots, newSlots);
+        i2 = firstSetKeyMatch(newK, &get(newK, km));
+        if i2 > km {
+            affirm get(newK, km) != get(newK, km);
+            return 0;
+        };
+        if km = ki {
+            okL = setKeyOk(origI, origH, oldK, oldSlots, lastIdx);
+            if i2 < km {
+                affirm i2 != ki;
+                affirm get(newK, i2) === get(oldK, i2);
+                affirm get(oldK, i2) = get(oldK, lastIdx);
+                dnL = lemmaSetNoDupPair(origI, origH, oldK, oldSlots, i2, lastIdx);
+                affirm get(oldK, i2) != get(oldK, lastIdx);
+                return 0;
+            };
+            affirm i2 = km;
+            gp0 = isGoodPresHash(origH, newH, midSlots, newSlots, km, get(midSlots, km));
+            affirm gp0 = 1;
+            gm0 = isGoodSetKey(newH, newK, newSlots, km, get(newSlots, km));
+            affirm gm0 = 1; affirm gm0 = 0;
+            return 0;
+        };
+        okO = setKeyOk(origI, origH, oldK, oldSlots, km);
+        affirm get(newK, km) === get(oldK, km);
+        if i2 < km {
+            if i2 = ki {
+                affirm get(oldK, lastIdx) = get(oldK, km);
+                ds = Eq::eqSym(&get(oldK, lastIdx), &get(oldK, km));
+                affirm get(oldK, km) = get(oldK, lastIdx);
+                dnL2 = lemmaSetNoDupPair(origI, origH, oldK, oldSlots, km, lastIdx);
+                affirm get(oldK, km) != get(oldK, lastIdx);
+                return 0;
+            };
+            affirm get(newK, i2) === get(oldK, i2);
+            affirm get(oldK, i2) = get(oldK, km);
+            dnO = lemmaSetNoDupPair(origI, origH, oldK, oldSlots, i2, km);
+            affirm get(oldK, i2) != get(oldK, km);
+            return 0;
+        };
+        affirm i2 = km;
+        gp1 = isGoodPresHash(origH, newH, midSlots, newSlots, km, get(midSlots, km));
+        affirm gp1 = 1;
+        gm1 = isGoodSetKey(newH, newK, newSlots, km, get(newSlots, km));
+        affirm gm1 = 1; affirm gm1 = 0;
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn lemmaEmptySetInv<K: Hash>(t: &TableCore, ks: &List<K>, slots: &List<Int>) -> Int [{
+    affirm size(ks) = 0;
+    affirm size(slots) = 0;
+    affirm forall s in 0..size(t.index): get(t.index, s) = 0;
+}] [{
+    affirm firstBadSlotEntry(t.index, slots) = 0;
+    affirm firstBadIndexSlot(t.index, slots, 0) = size(t.index);
+    affirm firstBadSetKey(t.hashes, ks, slots) = 0;
+}] {
+    k1 = firstBadSlotEntry(&t.index, slots);
+    k2 = firstBadIndexSlot(&t.index, slots, 0);
+    if k2 < size(t.index) {
+        g = isGoodIndexSlot(&t.index, slots, 0, k2, get(t.index, k2));
+        affirm g = 1; affirm g = 0;
+        return 0;
+    };
+    k3 = firstBadSetKey(&t.hashes, ks, slots);
+    return 0;
+};
+
+// Zero-forall invariant: all table/bijection/key-uniqueness properties are carried as scalar witnesses.
+struct HashSet<K: Hash> {
+    tbl: TableCore,
+    keys: List<K>,
+    ghost slotOf: SlotMap,
+} invariant [{
+    affirm size(slotOf.slots) = size(keys);
+    affirm size(keys) > 0 => size(tbl.index) >= 8;
+    affirm size(keys) > 0 => size(keys) < size(tbl.index);
+    affirm countOcc(tbl.index, size(tbl.index)) = size(keys);
+    affirm firstBadSlotEntry(tbl.index, slotOf.slots) = size(keys);
+    affirm firstBadIndexSlot(tbl.index, slotOf.slots, size(keys)) = size(tbl.index);
+    affirm firstBadSetKey(tbl.hashes, keys, slotOf.slots) = size(keys);
+}];
+
+impl<K: Hash + Clone> Clone for HashSet<K> {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return === *self; }] {
+        ghost sm = ghostCloneSlotMap(&self.slotOf);
+        return Self { tbl: self.tbl.cloneCore(), keys: clone(self.keys), slotOf: sm };
+    };
+};
+
+ghost fn lemmaSetEquivRemovedPopIf<K: Hash, Q: Hash + Equivalent<K>>(oldK: &List<K>, newK: &List<K>, q: &Q) -> Int [{
+    affirm size(oldK) >= 1;
+    affirm newK === pop(oldK);
+    affirm Hash::hash(get(oldK, size(oldK) - 1)) = Hash::hash(q);
+    affirm Equivalent::equivalent(q, get(oldK, size(oldK) - 1)) === true;
+}] [{
+    affirm setKeyOf(oldK, q) < size(oldK) => setKeyOf(newK, q) = size(newK);
+}] {
+    lastIdx = size(oldK) - 1;
+    df = lemmaSetEquivFound(oldK, q, lastIdx);
+    meOld = setKeyOf(oldK, q);
+    if meOld < size(oldK) {
+        feOld = firstEquivSetMatch(oldK, q);
+        affirm feOld = lastIdx;
+        fe = firstEquivSetMatch(newK, q);
+        if fe < size(newK) {
+            affirm get(pop(oldK), fe) === get(oldK, fe);
+            affirm get(newK, fe) === get(oldK, fe);
+            affirm Hash::hash(get(oldK, fe)) = Hash::hash(q);
+            affirm Equivalent::equivalent(q, get(oldK, fe)) === false;
+            return 0;
+        };
+        affirm fe = size(newK);
+        me = setKeyOf(newK, q);
+        affirm me = size(newK);
+    };
+    return 0;
+};
+
+ghost fn lemmaSetEquivRemovedSwapIf<K: Hash, Q: Hash + Equivalent<K>>(oldK: &List<K>, newK: &List<K>, ki: Int, q: &Q) -> Int [{
+    affirm size(oldK) >= 2;
+    affirm ki >= 0; affirm ki < size(oldK) - 1;
+    affirm newK === pop(set(oldK, ki, get(oldK, size(oldK) - 1)));
+    affirm Hash::hash(get(oldK, ki)) = Hash::hash(q);
+    affirm Equivalent::equivalent(q, get(oldK, ki)) === true;
+}] [{
+    affirm setKeyOf(oldK, q) < size(oldK) => setKeyOf(newK, q) = size(newK);
+}] {
+    lastIdx = size(oldK) - 1;
+    df = lemmaSetEquivFound(oldK, q, ki);
+    meOld = setKeyOf(oldK, q);
+    if meOld < size(oldK) {
+        feOld = firstEquivSetMatch(oldK, q);
+        leOld = lastEquivSetMatch(oldK, q);
+        affirm feOld = ki;
+        affirm leOld = ki;
+        fe = firstEquivSetMatch(newK, q);
+        if fe < size(newK) {
+            if fe = ki {
+                affirm get(set(oldK, ki, get(oldK, lastIdx)), ki) === get(oldK, lastIdx);
+                affirm get(pop(set(oldK, ki, get(oldK, lastIdx))), ki) === get(set(oldK, ki, get(oldK, lastIdx)), ki);
+                affirm get(newK, fe) === get(oldK, lastIdx);
+                affirm lastIdx > ki;
+                affirm Hash::hash(get(oldK, lastIdx)) = Hash::hash(q);
+                affirm Equivalent::equivalent(q, get(oldK, lastIdx)) === false;
+                return 0;
+            } else {
+                affirm get(set(oldK, ki, get(oldK, lastIdx)), fe) === get(oldK, fe);
+                affirm get(pop(set(oldK, ki, get(oldK, lastIdx))), fe) === get(set(oldK, ki, get(oldK, lastIdx)), fe);
+                affirm get(newK, fe) === get(oldK, fe);
+                affirm Hash::hash(get(oldK, fe)) = Hash::hash(q);
+                if fe < ki {
+                    affirm Equivalent::equivalent(q, get(oldK, fe)) === false;
+                } else {
+                    affirm fe > ki;
+                    affirm Equivalent::equivalent(q, get(oldK, fe)) === false;
+                };
+                return 0;
+            };
+        };
+        affirm fe = size(newK);
+        me = setKeyOf(newK, q);
+        affirm me = size(newK);
+    };
+    return 0;
+};
+
+ghost fn lemmaFindSetKeyAt<K: Hash>(s: &HashSet<K>, k: &K, ki: Int) -> Int [{
+    affirm ki >= 0; affirm ki < size(s.keys);
+    affirm get(s.keys, ki) = k;
+    affirm firstSetKeyMatch(s.keys, k) = ki;
+}] [{
+    affirm setKeyOf(s.keys, k) = ki;
+}] {
+    ds = Eq::eqSym(&get(s.keys, ki), k);
+    dh = Hash::hashEq(&get(s.keys, ki), k);
+    affirm Equivalent::equivalent(k, get(s.keys, ki)) === true;
+    df = lemmaSetEquivFound(&s.keys, k, ki);
+    fe = firstEquivSetMatch(&s.keys, k);
+    le = lastEquivSetMatch(&s.keys, k);
+    ts = tableSizesEq(&s.tbl);
+    okF = setKeyOk(&s.tbl.index, &s.tbl.hashes, &s.keys, &s.slotOf.slots, fe);
+    affirm Equivalent::equivalent(k, get(s.keys, fe)) === true;
+    affirm k = get(s.keys, fe);
+    dsF = Eq::eqSym(k, &get(s.keys, fe));
+    dcF = lemmaFirstSetKeyMatchCong(&s.keys, &get(s.keys, fe), k);
+    affirm fe = ki;
+    okL = setKeyOk(&s.tbl.index, &s.tbl.hashes, &s.keys, &s.slotOf.slots, le);
+    affirm Equivalent::equivalent(k, get(s.keys, le)) === true;
+    affirm k = get(s.keys, le);
+    dsL = Eq::eqSym(k, &get(s.keys, le));
+    dcL = lemmaFirstSetKeyMatchCong(&s.keys, &get(s.keys, le), k);
+    affirm le = ki;
+    me = setKeyOf(&s.keys, k);
+    affirm me = ki;
+    return 0;
+};
+
+fn insertIntoReadySetTable<K: Hash>(t: TableCore, ks: List<K>, ghost sm: SlotMap, k: K, h: Int) -> HashSet<K> [{
+    affirm h = Hash::hash(k);
+    affirm size(t.index) >= 8;
+    affirm size(ks) + 1 < size(t.index);
+    affirm size(sm.slots) = size(ks);
+    affirm countOcc(t.index, size(t.index)) = size(ks);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(ks);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(ks)) = size(t.index);
+    affirm firstBadSetKey(t.hashes, ks, sm.slots) = size(ks);
+    affirm firstSetKeyMatch(ks, k) = size(ks);
+}] [{
+    affirm return.keys === push(ks, k);
+    affirm size(return.keys) = size(ks) + 1;
+    affirm firstSetKeyMatch(return.keys, k) = size(ks);
+}] {
+    n = size(ks);
+    ghost d0 = firstSetKeyMatch(&ks, &k);
+    ghost prevI = ghostCloneInts(&t.index);
+    ghost prevH = ghostCloneInts(&t.hashes);
+    (t3, slot) = tableInsertStep(t, h, n + 1);
+    affirm countOcc(t3.index, size(t3.index)) = n + 1;
+    ghost newSlots = ghostPushInt(ghostCloneInts(&sm.slots), slot);
+    push(&mut ks, k);
+    affirm firstBadSetKey(prevH, pop(ks), sm.slots) = n;
+    ghost dp = ghostVerifySetAfterPush(&prevI, &prevH, &t3.index, &t3.hashes, &ks, &sm.slots, &newSlots, slot);
+    affirm get(ks, n) === k;
+    affirm firstSetKeyMatch(ks, k) = n;
+    ghost sm3 = mkSlotMap(newSlots);
+    affirm countOcc(t3.index, size(t3.index)) = size(ks);
+    return HashSet<K> { tbl: t3, keys: ks, slotOf: sm3 };
+};
+
+fn insertNewSetKey<K: Hash>(t: TableCore, ks: List<K>, ghost sm: SlotMap, k: K, h: Int) -> HashSet<K> [{
+    affirm h = Hash::hash(k);
+    affirm size(sm.slots) = size(ks);
+    affirm size(ks) > 0 => size(t.index) >= 8;
+    affirm size(ks) > 0 => size(ks) < size(t.index);
+    affirm countOcc(t.index, size(t.index)) = size(ks);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(ks);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(ks)) = size(t.index);
+    affirm firstBadSetKey(t.hashes, ks, sm.slots) = size(ks);
+    affirm firstSetKeyMatch(ks, k) = size(ks);
+}] [{
+    affirm return.keys === push(ks, k);
+    affirm size(return.keys) = size(ks) + 1;
+    affirm firstSetKeyMatch(return.keys, k) = size(ks);
+}] {
+    if size(t.index) < 8 || (size(ks) + 1) * 4 > size(t.index) * 3 {
+        curCap = size(t.index);
+        if curCap < 8 {
+            affirm size(ks) = 0;
+            (t2, ghost sm2) = rehashTable(&t, 8, size(ks), &sm);
+            ghost ts2 = tableSizesEq(&t2);
+            ghost dr2 = lemmaSetRehashInv(&t.index, &t.hashes, &t2.index, &t2.hashes, &ks, &sm.slots, &sm2.slots);
+            return insertIntoReadySetTable(t2, ks, sm2, k, h);
+        };
+        affirm size(ks) < curCap;
+        newCap = curCap + curCap;
+        affirm size(ks) + 1 < newCap;
+        (t2, ghost sm2) = rehashTable(&t, newCap, size(ks), &sm);
+        ghost ts2 = tableSizesEq(&t2);
+        ghost dr2 = lemmaSetRehashInv(&t.index, &t.hashes, &t2.index, &t2.hashes, &ks, &sm.slots, &sm2.slots);
+        return insertIntoReadySetTable(t2, ks, sm2, k, h);
+    };
+    affirm size(t.index) >= 8;
+    affirm (size(ks) + 1) * 4 <= size(t.index) * 3;
+    affirm size(ks) + 1 < size(t.index);
+    return insertIntoReadySetTable(t, ks, sm, k, h);
+};
+
+impl<K: Hash> HashSet<K> {
     fn size(self: &Self) -> Int [{ }] [{ affirm return = size(self.keys); }] {
         return size(self.keys);
     };
@@ -227,51 +924,174 @@ impl<K> HashSet<K> {
         return size(self.keys) = 0;
     };
 
-    fn new() -> Self [{ }] [{ affirm size(return) = 0; }] {
-        return Self { index: [], hashes: [], keys: [] };
+    fn new() -> Self [{ }] [{ affirm size(return.keys) = 0; }] {
+        t = tableEmpty();
+        let ks: List<K> = [];
+        ghost slots = ghostZeroInts(0);
+        ghost d = lemmaEmptySetInv(&t, &ks, &slots);
+        ghost sm = mkSlotMap(slots);
+        return Self { tbl: t, keys: ks, slotOf: sm };
     };
 
-    fn withCapacity(capacity: Int) -> Self [{ affirm capacity >= 0; }] [{ affirm size(return) = 0; }] {
+    fn withCapacity(capacity: Int) -> Self [{ affirm capacity >= 0; }] [{ affirm size(return.keys) = 0; }] {
         if capacity = 0 { return Self::new(); };
         need = (capacity * 4) / 3 + 1;
-        cap = nextPow2Set(need);
-        return Self { index: zeroIntsSet(cap), hashes: zeroIntsSet(cap), keys: List::withCapacity(capacity) };
+        cap = nextPow2Table(need);
+        t = tableZero(cap);
+        let ks: List<K> = List::withCapacity(capacity);
+        ghost slots = ghostZeroInts(0);
+        ghost d = lemmaEmptySetInv(&t, &ks, &slots);
+        ghost sm = mkSlotMap(slots);
+        return Self { tbl: t, keys: ks, slotOf: sm };
     };
 
     fn clear(self: &mut Self) -> Int writes(self) [{ }] [{ affirm size((*self).keys) = 0; }] {
-        (*self).index = [];
-        (*self).hashes = [];
-        (*self).keys = [];
+        *self = Self::new();
         return 0;
     };
 
     fn reserve(self: &mut Self, additional: Int) -> Int writes(self) [{ affirm additional >= 0; }] [{
+        affirm (*self).keys === old((*self).keys);
         affirm size((*self).keys) = old(size((*self).keys));
     }] {
         if additional = 0 { return 0; };
         target = size((*self).keys) + additional;
-        if target * 4 <= size((*self).index) * 3 && size((*self).hashes) = size((*self).index) { return 0; };
+        if target * 4 <= size((*self).tbl.index) * 3 { return 0; };
+        cur = mem::replace(self, Self::new());
+        HashSet { tbl: oldT, keys: ks, slotOf: oldSM } = cur;
         need = (target * 4) / 3 + 1;
-        cap = nextPow2Set(need);
-        (ni, nh) = rehashSetIndex(&(*self).index, &(*self).hashes, cap);
-        (*self).index = ni;
-        (*self).hashes = nh;
+        cap = nextPow2Table(need);
+        (newT, ghost newSM) = rehashTable(&oldT, cap, size(ks), &oldSM);
+        ghost ts2 = tableSizesEq(&newT);
+        ghost dr = lemmaSetRehashInv(&oldT.index, &oldT.hashes, &newT.index, &newT.hashes, &ks, &oldSM.slots, &newSM.slots);
+        *self = Self { tbl: newT, keys: ks, slotOf: newSM };
         return 0;
     };
 
-    // Zero-copy read-only view of the stored keys (preserves encapsulation while avoiding cloning).
     fn keyList(self: &Self) -> &List<K> from self [{ }] [{ affirm return === self.keys; }] {
         return &self.keys;
     };
 
-    fn elementRef(self: &Self, n: Int) -> &K from self [{ affirm n >= 0; affirm n < size(self.keys); }] [{ }] {
-        return &get(self.keys, n);
+    fn elementRef(self: &Self, n: Int) -> &K from self [{ affirm n >= 0; affirm n < size(self.keys); }] [{ affirm *return === get(self.keys, n); }] {
+        ks = &self.keys;
+        return &get(*ks, n);
+    };
+
+    fn contains<Q>(self: &Self, k: &Q) -> Bool [{ }] [{
+        affirm return === true => setKeyOf(self.keys, k) != size(self.keys);
+        affirm return === false => setKeyOf(self.keys, k) = size(self.keys);
+        affirm setKeyOf(self.keys, k) != size(self.keys) => return === true;
+        affirm setKeyOf(self.keys, k) = size(self.keys) => return === false;
+        affirm size(self.keys) = 0 => return === false;
+    }] where Q: Hash + Equivalent<K> {
+        s = findSetSlotQ(&self.tbl, &self.keys, k, Hash::hash(*k), &self.slotOf);
+        if s >= 0 {
+            ghost f1 = firstEquivSetMatch(&self.keys, k);
+            affirm f1 < size(self.keys);
+            ghost m = setKeyOf(&self.keys, k);
+            affirm m != size(self.keys);
+            return true;
+        };
+        ghost f0 = firstEquivSetMatch(&self.keys, k);
+        affirm f0 = size(self.keys);
+        ghost m2 = setKeyOf(&self.keys, k);
+        affirm m2 = size(self.keys);
+        return false;
+    };
+
+    ghost fn lemmaKeyEq(self: &Self, k1: &K, k2: &K) -> Int [{
+        affirm k1 = k2;
+    }] [{
+        affirm firstSetKeyMatch(self.keys, k1) = firstSetKeyMatch(self.keys, k2);
+        affirm setKeyOf(self.keys, k1) = setKeyOf(self.keys, k2);
+    }] {
+        d0 = lemmaFirstSetKeyMatchCong(&self.keys, k1, k2);
+        fk = firstSetKeyMatch(&self.keys, k1);
+        if fk < size(self.keys) {
+            d1 = lemmaFindSetKeyAt(self, k1, fk);
+            dt = Eq::eqTrans(&get(self.keys, fk), k1, k2);
+            d2 = lemmaFindSetKeyAt(self, k2, fk);
+        } else {
+            f1 = firstEquivSetMatch(&self.keys, k1);
+            if f1 < size(self.keys) {
+                affirm Equivalent::equivalent(k1, get(self.keys, f1)) === true;
+                affirm k1 = get(self.keys, f1);
+                ds1 = Eq::eqSym(k1, &get(self.keys, f1));
+                affirm get(self.keys, f1) != k1;
+            };
+            f2 = firstEquivSetMatch(&self.keys, k2);
+            if f2 < size(self.keys) {
+                affirm Equivalent::equivalent(k2, get(self.keys, f2)) === true;
+                affirm k2 = get(self.keys, f2);
+                ds2 = Eq::eqSym(k2, &get(self.keys, f2));
+                affirm get(self.keys, f2) != k2;
+            };
+            m1 = setKeyOf(&self.keys, k1);
+            m2 = setKeyOf(&self.keys, k2);
+            affirm m1 = size(self.keys);
+            affirm m2 = size(self.keys);
+        };
+        return 0;
+    };
+
+    fn insert(self: &mut Self, k: K) -> Bool writes(self) [{ }] [{
+        affirm size((*self).keys) >= old(size((*self).keys));
+        affirm size((*self).keys) <= old(size((*self).keys)) + 1;
+        affirm old(size((*self).keys)) = 0 => return === true;
+        affirm setKeyOf(old((*self).keys), k) < old(size((*self).keys)) => return === false;
+        affirm setKeyOf(old((*self).keys), k) < old(size((*self).keys)) => (*self).keys === old((*self).keys);
+        affirm setKeyOf(old((*self).keys), k) = old(size((*self).keys)) => return === true;
+        affirm setKeyOf(old((*self).keys), k) = old(size((*self).keys)) => size((*self).keys) = old(size((*self).keys)) + 1;
+        affirm setKeyOf(old((*self).keys), k) = old(size((*self).keys)) => (*self).keys === push(old((*self).keys), k);
+        affirm setKeyOf((*self).keys, k) < size((*self).keys);
+    }] {
+        h = Hash::hash(k);
+        cur = mem::replace(self, Self::new());
+        HashSet { tbl: t, keys: ks, slotOf: sm } = cur;
+        s = findSetSlotQ(&t, &ks, &k, h, &sm);
+        ghost dm = lemmaEquivMatchEq(&ks, &k);
+        if s >= 0 {
+            ghost f0 = firstSetKeyMatch(&ks, &k);
+            affirm f0 < size(ks);
+            *self = Self { tbl: t, keys: ks, slotOf: sm };
+            ghost df = lemmaFindSetKeyAt(self, &k, f0);
+            return false;
+        };
+        ghost f0 = firstSetKeyMatch(&ks, &k);
+        affirm f0 = size(ks);
+        ghost me0 = setKeyOf(&ks, &k);
+        affirm me0 = size(ks);
+        *self = insertNewSetKey(t, ks, sm, k, h);
+        ghost lastPos = size((*self).keys) - 1;
+        ghost df = lemmaFindSetKeyAt(self, &get((*self).keys, lastPos), lastPos);
+        return true;
+    };
+
+    fn insertBorrowed<Q>(self: &mut Self, k: &Q) -> Bool writes(self) [{ }] [{
+        affirm size((*self).keys) >= old(size((*self).keys));
+        affirm size((*self).keys) <= old(size((*self).keys)) + 1;
+    }] where Q: Hash + Equivalent<K> + ToOwned<K> {
+        h = Hash::hash(*k);
+        s = findSetSlotQ(&(*self).tbl, &(*self).keys, k, h, &(*self).slotOf);
+        if s >= 0 { return false; };
+        ownedKey = k.toOwned();
+        return (*self).insert(ownedKey);
+    };
+
+    fn isSubset(self: &Self, other: &Self) -> Bool [{ }] [{
+        affirm return === true => setSubFirstMiss(self, other) = size(self.keys);
+        affirm size(self.keys) <= size(other.keys) => setSubFirstMiss(self, other) = size(self.keys) => return === true;
+        affirm size(self.keys) > size(other.keys) => return === false;
+        affirm setSubFirstMiss(self, other) < size(self.keys) => return === false;
+    }] {
+        if size(self.keys) > size(other.keys) { return false; };
+        return setSubFirstMiss(self, other) = size(self.keys);
     };
 };
 
 // Higher-order functions over a set, over its dense contiguous `keys`.
 
-fn hashSetForEach<K: Hash + Eq, F: Fn(&mut self, &K) -> Int>(s: &HashSet<K>, func: &mut F) -> Int [{ }] [{ }] {
+fn hashSetForEach<K: Hash, F: Fn(&mut self, &K) -> Int>(s: &HashSet<K>, func: &mut F) -> Int [{ }] [{ }] {
     i = 0;
     while i < size(s.keys) [{ affirm i >= 0; affirm i <= size(s.keys); }] shrinks size(s.keys) - i {
         func(&get(s.keys, i));
@@ -280,7 +1100,7 @@ fn hashSetForEach<K: Hash + Eq, F: Fn(&mut self, &K) -> Int>(s: &HashSet<K>, fun
     return size(s.keys);
 };
 
-fn hashSetFold<K: Hash + Eq, A, F: Fn(&self, A, &K) -> A>(s: &HashSet<K>, init: A, func: &F) -> A [{ }] [{ }] {
+fn hashSetFold<K: Hash, A, F: Fn(&self, A, &K) -> A>(s: &HashSet<K>, init: A, func: &F) -> A [{ }] [{ }] {
     acc = init;
     i = 0;
     while i < size(s.keys) [{ affirm i >= 0; affirm i <= size(s.keys); }] shrinks size(s.keys) - i {
@@ -290,7 +1110,7 @@ fn hashSetFold<K: Hash + Eq, A, F: Fn(&self, A, &K) -> A>(s: &HashSet<K>, init: 
     return acc;
 };
 
-fn hashSetRetainIf<K: Hash + Eq + Clone, F: Fn(&self, &K) -> Bool>(s: &HashSet<K>, func: &F) -> HashSet<K> [{ }] [{ }] {
+fn hashSetRetainIf<K: Hash + Clone, F: Fn(&self, &K) -> Bool>(s: &HashSet<K>, func: &F) -> HashSet<K> [{ }] [{ }] {
     out = HashSet::new();
     i = 0;
     while i < size(s.keys) [{ affirm i >= 0; affirm i <= size(s.keys); }] shrinks size(s.keys) - i {
@@ -301,212 +1121,75 @@ fn hashSetRetainIf<K: Hash + Eq + Clone, F: Fn(&self, &K) -> Bool>(s: &HashSet<K
     return out;
 };
 
-// Operations requiring no Clone bound on K
-impl<K: Hash + Eq> HashSet<K> {
-    fn contains<Q>(self: &Self, k: &Q) -> Bool [{ }] [{ }] where Q: Hash + Equivalent<K> {
-        return findSetSlot(self.index, self.hashes, self.keys, k, Hash::hash(k)) >= 0;
-    };
-
-    fn insert(self: &mut Self, k: K) -> Bool writes(self) [{ }] [{
-        affirm size((*self).keys) >= old(size((*self).keys));
-        affirm size((*self).keys) <= old(size((*self).keys)) + 1;
-    }] {
-        h = Hash::hash(k);
-        if findSetSlot(&(*self).index, &(*self).hashes, &(*self).keys, &k, h) >= 0 { return false; };
-        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).keys) + 1) * 4 > size((*self).index) * 3 {
-            curCap = size((*self).index);
-            newCap = if curCap < 8 { 8 } else { curCap + curCap };
-            (ni, nh) = rehashSetIndex(&(*self).index, &(*self).hashes, newCap);
-            (*self).index = ni;
-            (*self).hashes = nh;
-            slot = findSetInsertSlot(&(*self).index, h);
-            pos = size((*self).keys);
-            push(&mut (*self).keys, k);
-            set(&mut (*self).index, slot, pos + 1);
-            set(&mut (*self).hashes, slot, h);
-            return true;
-        };
-        slot = findSetInsertSlot(&(*self).index, h);
-        pos = size((*self).keys);
-        push(&mut (*self).keys, k);
-        set(&mut (*self).index, slot, pos + 1);
-        set(&mut (*self).hashes, slot, h);
-        return true;
-    };
-
-    fn insertBorrowed<Q>(self: &mut Self, k: &Q) -> Bool writes(self) [{ }] [{
-        affirm size((*self).keys) >= old(size((*self).keys));
-        affirm size((*self).keys) <= old(size((*self).keys)) + 1;
-    }] where Q: Hash + Equivalent<K> + ToOwned<K> {
-        h = Hash::hash(k);
-        if findSetSlot(&(*self).index, &(*self).hashes, &(*self).keys, k, h) >= 0 { return false; };
-        ownedKey = k.toOwned();
-        if size((*self).index) = 0 || size((*self).hashes) != size((*self).index) || (size((*self).keys) + 1) * 4 > size((*self).index) * 3 {
-            curCap = size((*self).index);
-            newCap = if curCap < 8 { 8 } else { curCap + curCap };
-            (ni, nh) = rehashSetIndex(&(*self).index, &(*self).hashes, newCap);
-            (*self).index = ni;
-            (*self).hashes = nh;
-            slot = findSetInsertSlot(&(*self).index, h);
-            pos = size((*self).keys);
-            push(&mut (*self).keys, ownedKey);
-            set(&mut (*self).index, slot, pos + 1);
-            set(&mut (*self).hashes, slot, h);
-            return true;
-        };
-        slot = findSetInsertSlot(&(*self).index, h);
-        pos = size((*self).keys);
-        push(&mut (*self).keys, ownedKey);
-        set(&mut (*self).index, slot, pos + 1);
-        set(&mut (*self).hashes, slot, h);
-        return true;
-    };
-
-    fn isSubset(self: &Self, other: &Self) -> Bool [{ }] [{ }] {
-        if size(self.keys) > size(other.keys) { return false; };
-        i = 0;
-        while i < size(self.keys) [{ affirm i >= 0; affirm i <= size(self.keys); }] shrinks size(self.keys) - i {
-            if !other.contains(&get(self.keys, i)) { return false; };
-            i = i + 1;
-        };
-        return true;
-    };
-};
-
-fn setKeyScanFrom<K: Eq>(keys: &List<K>, k: &K, start: Int) -> Int [{
-    affirm start >= 0; affirm start <= size(keys);
+// Pure O(N) semantic set equality with zero linear fallback.
+ghost fn lemmaSetNotSame<K: Hash>(a: &HashSet<K>, b: &HashSet<K>, i: Int) -> Int [{
+    affirm i >= 0; affirm i < size(a.keys);
+    affirm firstSetKeyMatch(b.keys, get(a.keys, i)) = size(b.keys);
 }] [{
-    affirm return >= start;
-    affirm return <= size(keys);
-    affirm return < size(keys) => get(keys, return) = k;
-    affirm start < size(keys) => get(keys, start) = k => return = start;
-    affirm start < size(keys) => get(keys, start) != k => return = setKeyScanFrom(keys, k, start + 1);
-}] shrinks size(keys) - start {
-    if start >= size(keys) { return size(keys); };
-    if get(keys, start) = k { return start; };
-    return setKeyScanFrom(keys, k, start + 1);
-};
-
-ghost fn lemmaSetScanFound<K: Eq>(keys: &List<K>, k: &K, start: Int, idx: Int) -> Int [{
-    affirm start >= 0; affirm start <= idx; affirm idx < size(keys);
-    affirm get(keys, idx) = k;
-}] [{
-    affirm setKeyScanFrom(keys, k, start) < size(keys);
-}] shrinks size(keys) - start {
-    sc = setKeyScanFrom(keys, k, start);
-    if get(keys, start) = k { affirm sc = start; return 0; };
-    if start = idx { return 0; };
-    d = lemmaSetScanFound(keys, k, start + 1, idx);
-    affirm sc = setKeyScanFrom(keys, k, start + 1);
+    affirm a !== b;
+}] {
+    if size(a.keys) != size(b.keys) {
+        affirm a.keys !== b.keys;
+        return 0;
+    };
+    ts = tableSizesEq(&a.tbl);
+    ok = setKeyOk(&a.tbl.index, &a.tbl.hashes, &a.keys, &a.slotOf.slots, i);
+    affirm firstSetKeyMatch(a.keys, get(a.keys, i)) = i;
+    affirm firstSetKeyMatch(a.keys, get(a.keys, i)) != firstSetKeyMatch(b.keys, get(a.keys, i));
+    affirm a.keys !== b.keys;
     return 0;
 };
 
-fn setKeyIndex<K: Hash + Eq>(s: &HashSet<K>, k: &K) -> Int [{ }] [{
-    affirm return >= 0 - 1;
-    affirm return < size(s.keys);
-    affirm return >= 0 => get(s.keys, return) = k;
-    affirm return < 0 => setKeyScanFrom(s.keys, k, 0) = size(s.keys);
-}] {
-    slot = findSetSlot(&s.index, &s.hashes, &s.keys, k, Hash::hash(k));
-    if slot >= 0 {
-        ki = get(s.index, slot) - 1;
-        if ki >= 0 && ki < size(s.keys) && get(s.keys, ki) = k { return ki; };
-    };
-    j = setKeyScanFrom(&s.keys, k, 0);
-    if j < size(s.keys) { return j; };
-    return 0 - 1;
-};
-
-fn setSubFirstMissFrom<K: Hash + Eq>(a: &HashSet<K>, b: &HashSet<K>, start: Int) -> Int [{
-    affirm start >= 0; affirm start <= size(a.keys);
-}] [{
-    affirm return >= start;
-    affirm return <= size(a.keys);
-    affirm return < size(a.keys) => setKeyIndex(b, get(a.keys, return)) < 0;
-    affirm start < size(a.keys) => setKeyIndex(b, get(a.keys, start)) >= 0 => return = setSubFirstMissFrom(a, b, start + 1);
-    affirm start < size(a.keys) => setKeyIndex(b, get(a.keys, start)) < 0 => return = start;
-}] shrinks size(a.keys) - start {
-    if start >= size(a.keys) { return size(a.keys); };
-    if setKeyIndex(b, &get(a.keys, start)) < 0 { return start; };
-    return setSubFirstMissFrom(a, b, start + 1);
-};
-
-fn setSubFirstMiss<K: Hash + Eq>(a: &HashSet<K>, b: &HashSet<K>) -> Int [{ }] [{
+fn setSubFirstMiss<K: Hash>(a: &HashSet<K>, b: &HashSet<K>) -> Int [{ }] [{
     affirm return >= 0;
     affirm return <= size(a.keys);
-    affirm return = setSubFirstMissFrom(a, b, 0);
-    affirm return < size(a.keys) => setKeyIndex(b, get(a.keys, return)) < 0;
+    affirm forall i in 0..return: firstSetKeyMatch(b.keys, get(a.keys, i)) < size(b.keys);
+    affirm return < size(a.keys) => firstSetKeyMatch(b.keys, get(a.keys, return)) = size(b.keys);
+    affirm a === b => return = size(a.keys);
+    affirm return < size(a.keys) => a !== b;
 }] {
-    return setSubFirstMissFrom(a, b, 0);
-};
-
-ghost fn lemmaSetSubAt<K: Hash + Eq>(a: &HashSet<K>, b: &HashSet<K>, start: Int, idx: Int) -> Int [{
-    affirm start >= 0; affirm start <= idx; affirm idx < size(a.keys);
-    affirm setSubFirstMissFrom(a, b, start) = size(a.keys);
-}] [{
-    affirm setKeyIndex(b, get(a.keys, idx)) >= 0;
-}] shrinks size(a.keys) - start {
-    ks = &a.keys;
-    r = setKeyIndex(b, &get(*ks, start));
-    m0 = setSubFirstMissFrom(a, b, start);
-    if start = idx {
-        if r < 0 { affirm m0 = start; return 0; };
-        return 0;
+    i = 0;
+    while i < size(a.keys) [{
+        affirm i >= 0; affirm i <= size(a.keys);
+        affirm forall t in 0..i: firstSetKeyMatch(b.keys, get(a.keys, t)) < size(b.keys);
+    }] shrinks size(a.keys) - i {
+        ak = &get(a.keys, i);
+        slot = findSetSlotQ(&b.tbl, &b.keys, ak, Hash::hash(*ak), &b.slotOf);
+        ghost dm = lemmaEquivMatchEq(&b.keys, ak);
+        if slot < 0 {
+            affirm firstSetKeyMatch(b.keys, get(a.keys, i)) = size(b.keys);
+            ghost dn = lemmaSetNotSame(a, b, i);
+            return i;
+        };
+        affirm firstSetKeyMatch(b.keys, get(a.keys, i)) < size(b.keys);
+        i = i + 1;
     };
-    if r < 0 { affirm m0 = start; return 0; };
-    return lemmaSetSubAt(a, b, start + 1, idx);
+    return size(a.keys);
 };
 
-ghost fn lemmaSetKeyFound<K: Hash + Eq>(s: &HashSet<K>, idx: Int, k: &K) -> Int [{
-    affirm idx >= 0; affirm idx < size(s.keys);
-    affirm get(s.keys, idx) = k;
-}] [{
-    affirm setKeyIndex(s, k) >= 0;
-}] {
-    r = setKeyIndex(s, k);
-    if r < 0 {
-        d = lemmaSetScanFound(&s.keys, k, 0, idx);
-        affirm setKeyScanFrom(s.keys, k, 0) < size(s.keys);
-        return 0;
-    };
-    return 0;
-};
-
-ghost fn lemmaSetEqSelf<K: Hash + Eq>(s: &HashSet<K>) -> Int [{ }] [{
-    affirm setSubFirstMiss(s, s) = size(s.keys);
-}] {
-    k = setSubFirstMiss(s, s);
-    if k < size(s.keys) {
-        d = lemmaSetKeyFound(s, k, &get(s.keys, k));
-        affirm setKeyIndex(s, get(s.keys, k)) >= 0;
-        return 0;
-    };
-    return 0;
-};
-
-ghost fn lemmaSetSubTrans<K: Hash + Eq>(a: &HashSet<K>, m: &HashSet<K>, b: &HashSet<K>) -> Int [{
+ghost fn lemmaSetSubTrans<K: Hash>(a: &HashSet<K>, m: &HashSet<K>, b: &HashSet<K>) -> Int [{
     affirm setSubFirstMiss(a, m) = size(a.keys);
     affirm setSubFirstMiss(m, b) = size(m.keys);
 }] [{
     affirm setSubFirstMiss(a, b) = size(a.keys);
 }] {
+    d1 = setSubFirstMiss(a, m);
+    d2 = setSubFirstMiss(m, b);
     k = setSubFirstMiss(a, b);
     if k < size(a.keys) {
-        da = lemmaSetSubAt(a, m, 0, k);
-        j = setKeyIndex(m, &get(a.keys, k));
+        j = firstSetKeyMatch(&m.keys, &get(a.keys, k));
         affirm j >= 0; affirm j < size(m.keys);
-        dm = lemmaSetSubAt(m, b, 0, j);
-        p = setKeyIndex(b, &get(m.keys, j));
+        p = firstSetKeyMatch(&b.keys, &get(m.keys, j));
         affirm p >= 0; affirm p < size(b.keys);
-        dk = Eq::eqTrans(get(b.keys, p), get(m.keys, j), get(a.keys, k));
-        df = lemmaSetKeyFound(b, p, &get(a.keys, k));
-        affirm setKeyIndex(b, get(a.keys, k)) >= 0;
+        dc = lemmaFirstSetKeyMatchCong(&b.keys, &get(m.keys, j), &get(a.keys, k));
+        affirm firstSetKeyMatch(b.keys, get(a.keys, k)) = p;
+        affirm firstSetKeyMatch(b.keys, get(a.keys, k)) < size(b.keys);
         return 0;
     };
     return 0;
 };
 
-impl<K: Hash + Eq> Eq for HashSet<K> {
+impl<K: Hash> Eq for HashSet<K> {
     fn eq(self: &Self, other: &Self) -> Bool [{ }] [{
         affirm self === other => return === true;
         affirm return === false => self !== other;
@@ -515,16 +1198,17 @@ impl<K: Hash + Eq> Eq for HashSet<K> {
         affirm return === true => setSubFirstMiss(other, self) = size(other.keys);
         affirm size(self.keys) = size(other.keys) => setSubFirstMiss(self, other) = size(self.keys) => setSubFirstMiss(other, self) = size(other.keys) => return === true;
     }] {
-        if size(self.keys) != size(other.keys) { affirm self !== other; return false; };
+        if size(self.keys) != size(other.keys) {
+            affirm self !== other;
+            return false;
+        };
         m1 = setSubFirstMiss(self, other);
         if m1 < size(self.keys) {
-            ghost d1 = lemmaSetEqSelf(self);
             affirm self !== other;
             return false;
         };
         m2 = setSubFirstMiss(other, self);
         if m2 < size(other.keys) {
-            ghost d2 = lemmaSetEqSelf(other);
             affirm self !== other;
             return false;
         };
@@ -542,39 +1226,127 @@ impl<K: Hash + Eq> Eq for HashSet<K> {
     };
 };
 
-impl<K: Hash + Eq + Clone> HashSet<K> {
+ghost fn ghostCloneKeys<K: Clone>(xs: &List<K>) -> List<K> [{ }] [{
+    affirm return === *xs;
+}] {
+    return clone(*xs);
+};
+
+fn removeLastSetKey<K: Hash + Clone>(t: TableCore, ks: List<K>, ghost sm: SlotMap, s: Int) -> HashSet<K> [{
+    affirm size(sm.slots) = size(ks);
+    affirm size(ks) >= 1;
+    affirm size(t.index) >= 8;
+    affirm size(ks) < size(t.index);
+    affirm countOcc(t.index, size(t.index)) = size(ks);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(ks);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(ks)) = size(t.index);
+    affirm firstBadSetKey(t.hashes, ks, sm.slots) = size(ks);
+    affirm s >= 0; affirm s < size(t.index);
+    affirm get(t.index, s) = size(ks);
+}] [{
+    affirm size(return.keys) = size(ks) - 1;
+    affirm return.keys === pop(ks);
+}] {
+    cap = size(t.index);
+    lastIdx = size(ks) - 1;
+    ghost oldK = ghostCloneKeys(&ks);
+    ghost origI = ghostCloneInts(&t.index);
+    ghost origH = ghostCloneInts(&t.hashes);
+    ghost oldSlots = ghostCloneInts(&sm.slots);
+    TableCore { index: outI, hashes: outH, runLen: origRL } = t;
+    set(&mut outI, s, 0);
+    set(&mut outH, s, 0);
+    ghost dc = lemmaCountOccSet(&origI, &outI, s, size(outI));
+    affirm countOcc(outI, size(outI)) = lastIdx;
+    ghost midSlots = ghostPopInt(sm.slots);
+    ghost dp = lemmaTablePopPrepare(&origI, &outI, &oldSlots, &midSlots, s, lastIdx);
+    ghost midSM = mkSlotMap(ghostCloneInts(&midSlots));
+    ghost snap = mkTableSnap(ghostCloneInts(&origI), ghostCloneInts(&origH), ghostCloneInts(&origRL.lens));
+    (newT, ghost newSM) = backwardShiftTable(&snap, outI, outH, s, lastIdx, midSM);
+    pop(&mut ks);
+    ghost df = lemmaSetPopFinish(&origI, &origH, &newT.index, &newT.hashes, &oldK, &ks, &oldSlots, &midSlots, &newSM.slots);
+    affirm size(newT.index) = cap;
+    affirm cap >= 8;
+    affirm size(ks) < cap;
+    return HashSet<K> { tbl: newT, keys: ks, slotOf: newSM };
+};
+
+fn removeSwapSetKey<K: Hash + Clone>(t: TableCore, ks: List<K>, ghost sm: SlotMap, s: Int, ki: Int) -> HashSet<K> [{
+    affirm size(sm.slots) = size(ks);
+    affirm size(ks) >= 2;
+    affirm size(t.index) >= 8;
+    affirm size(ks) < size(t.index);
+    affirm countOcc(t.index, size(t.index)) = size(ks);
+    affirm firstBadSlotEntry(t.index, sm.slots) = size(ks);
+    affirm firstBadIndexSlot(t.index, sm.slots, size(ks)) = size(t.index);
+    affirm firstBadSetKey(t.hashes, ks, sm.slots) = size(ks);
+    affirm s >= 0; affirm s < size(t.index);
+    affirm ki >= 0; affirm ki < size(ks) - 1;
+    affirm get(t.index, s) = ki + 1;
+}] [{
+    affirm size(return.keys) = size(ks) - 1;
+    affirm return.keys === pop(set(ks, ki, get(ks, size(ks) - 1)));
+}] {
+    lastIdx = size(ks) - 1;
+    ghost origI = ghostCloneInts(&t.index);
+    ghost origH = ghostCloneInts(&t.hashes);
+    ghost oldSlots = ghostCloneInts(&sm.slots);
+    ghost okLast = setKeyOk(&origI, &origH, &ks, &oldSlots, lastIdx);
+    lh = Hash::hash(get(ks, lastIdx));
+    ls = findIndexPos(&t, lh, lastIdx, size(ks), &sm);
+    (newT, ghost newSM, ghost midSM) = swapShiftTable(t, sm, s, ls, ki, lastIdx);
+    ghost oldK = ghostCloneKeys(&ks);
+    moved = clone(get(ks, lastIdx));
+    set(&mut ks, ki, moved);
+    pop(&mut ks);
+    ghost df = lemmaSetSwapFinish(&origI, &origH, &newT.index, &newT.hashes, &oldK, &ks, &oldSlots, &midSM.slots, &newSM.slots, ki);
+    return HashSet<K> { tbl: newT, keys: ks, slotOf: newSM };
+};
+
+impl<K: Hash + Clone> HashSet<K> {
     fn remove<Q>(self: &mut Self, k: &Q) -> Bool writes(self) [{ }] [{
         affirm size((*self).keys) <= old(size((*self).keys));
         affirm size((*self).keys) >= old(size((*self).keys)) - 1;
+        affirm setKeyOf(old((*self).keys), k) = old(size((*self).keys)) => return === false;
+        affirm setKeyOf(old((*self).keys), k) = old(size((*self).keys)) => (*self).keys === old((*self).keys);
+        affirm setKeyOf(old((*self).keys), k) != old(size((*self).keys)) => return === true;
+        affirm setKeyOf(old((*self).keys), k) != old(size((*self).keys)) => size((*self).keys) = old(size((*self).keys)) - 1;
+        affirm setKeyOf(old((*self).keys), k) < old(size((*self).keys)) => setKeyOf((*self).keys, k) = size((*self).keys);
     }] where Q: Hash + Equivalent<K> {
-        h = Hash::hash(k);
-        s = findSetSlot(&(*self).index, &(*self).hashes, &(*self).keys, k, h);
-        if s < 0 { return false; };
-        cap = size((*self).index);
-        if cap < 1 || size((*self).hashes) != cap { return false; };
-        ki = get((*self).index, s) - 1;
-        if ki < 0 || ki >= size((*self).keys) { return false; };
-        lastIdx = size((*self).keys) - 1;
-        if ki = lastIdx {
-            oldI = mem::replace(&mut (*self).index, []);
-            oldH = mem::replace(&mut (*self).hashes, []);
-            (ni, nh) = backwardShiftSet(oldI, oldH, s);
-            (*self).index = ni;
-            (*self).hashes = nh;
-            pop(&mut (*self).keys);
+        h = Hash::hash(*k);
+        cur = mem::replace(self, Self::new());
+        HashSet { tbl: t, keys: ks, slotOf: sm } = cur;
+        s = findSetSlotQ(&t, &ks, k, h, &sm);
+        if s < 0 {
+            ghost f0 = firstEquivSetMatch(&ks, k);
+            affirm f0 = size(ks);
+            ghost me0 = setKeyOf(&ks, k);
+            affirm me0 = size(ks);
+            *self = Self { tbl: t, keys: ks, slotOf: sm };
+            return false;
+        };
+        ghost f1 = firstEquivSetMatch(&ks, k);
+        affirm f1 < size(ks);
+        ghost me1 = setKeyOf(&ks, k);
+        affirm me1 != size(ks);
+        ki = get(t.index, s) - 1;
+        affirm ki >= 0;
+        affirm ki < size(ks);
+        ghost oldKs = ghostCloneKeys(&ks);
+        affirm Hash::hash(get(oldKs, ki)) = Hash::hash(k);
+        affirm Equivalent::equivalent(k, get(oldKs, ki)) === true;
+        lastIdx = size(ks) - 1;
+        if ki < lastIdx {
+            affirm size(ks) >= 2;
+            *self = removeSwapSetKey(t, ks, sm, s, ki);
+            ghost drs = lemmaSetEquivRemovedSwapIf(&oldKs, &(*self).keys, ki, k);
             return true;
         };
-        lh = Hash::hash(get((*self).keys, lastIdx));
-        ls = findSetIndexPos(&(*self).index, lh, lastIdx);
-        oldI = mem::replace(&mut (*self).index, []);
-        oldH = mem::replace(&mut (*self).hashes, []);
-        oldI = patchSlotSet(oldI, ls, ki + 1);
-        (ni, nh) = backwardShiftSet(oldI, oldH, s);
-        (*self).index = ni;
-        (*self).hashes = nh;
-        moved = clone(get((*self).keys, lastIdx));
-        set(&mut (*self).keys, ki, moved);
-        pop(&mut (*self).keys);
+        affirm ki = lastIdx;
+        affirm Hash::hash(get(oldKs, size(oldKs) - 1)) = Hash::hash(k);
+        affirm Equivalent::equivalent(k, get(oldKs, size(oldKs) - 1)) === true;
+        *self = removeLastSetKey(t, ks, sm, s);
+        ghost drp = lemmaSetEquivRemovedPopIf(&oldKs, &(*self).keys, k);
         return true;
     };
 
@@ -648,54 +1420,20 @@ impl<K: Hash + Eq + Clone> HashSet<K> {
     };
 };
 
-
-fn hashSetContainsStr<'a>(s: &HashSet<String>, k: Str<'a>) -> Bool [{ }] [{ }] {
-    cap = size(s.index);
-    if cap <= 0 || size(s.hashes) != cap { return false; };
-    h = Hash::hash(k);
-    slot = intrinsic::bitAnd(h, cap - 1);
-    if slot < 0 || slot >= cap { slot = 0; };
-    step = 0;
-    while step < cap [{ affirm cap > 0; affirm step >= 0; affirm step <= cap; affirm slot >= 0; affirm slot < cap; affirm cap = size(s.index); affirm cap = size(s.hashes); }] shrinks cap - step {
-        raw = get(s.index, slot);
-        if raw = 0 { return false; };
-        if get(s.hashes, slot) = h {
-            ki = raw - 1;
-            if ki >= 0 && ki < size(s.keys) {
-                if get(s.keys, ki).eqStr(k) { return true; };
-            };
-        };
-        slot = slot + 1;
-        if slot >= cap { slot = 0; };
-        step = step + 1;
-    };
-    return false;
+// Borrowed lookup helper (delegates to proved heterogeneous HashSet::contains without forcing eager HashSet<String> monomorphization).
+fn hashSetContainsStr<K: Hash, Q: Hash + Equivalent<K>>(s: &HashSet<K>, k: Q) -> Bool [{ }] [{
+    affirm return === true => setKeyOf(s.keys, k) != size(s.keys);
+    affirm return === false => setKeyOf(s.keys, k) = size(s.keys);
+    affirm setKeyOf(s.keys, k) != size(s.keys) => return === true;
+    affirm setKeyOf(s.keys, k) = size(s.keys) => return === false;
+}] {
+    return s.contains(&k);
 };
 
-// Conditionally-owned insert: zero-alloc on hit, allocates String only when absent.
-fn hashSetInsertStr<'a>(s: &mut HashSet<String>, k: Str<'a>) -> Bool writes(s) [{ }] [{
+// Conditionally-owned insert: zero-alloc on hit, allocates owned key only when absent.
+fn hashSetInsertStr<K: Hash, Q: Hash + Equivalent<K> + ToOwned<K>>(s: &mut HashSet<K>, k: Q) -> Bool writes(s) [{ }] [{
     affirm size((*s).keys) >= old(size((*s).keys));
     affirm size((*s).keys) <= old(size((*s).keys)) + 1;
 }] {
-    if hashSetContainsStr(s, k) { return false; };
-    h = Hash::hash(k);
-    if size((*s).index) = 0 || size((*s).hashes) != size((*s).index) || (size((*s).keys) + 1) * 4 > size((*s).index) * 3 {
-        curCap = size((*s).index);
-        newCap = if curCap < 8 { 8 } else { curCap + curCap };
-        (ni, nh) = rehashSetIndex(&(*s).index, &(*s).hashes, newCap);
-        (*s).index = ni;
-        (*s).hashes = nh;
-        slot = findSetInsertSlot(&(*s).index, h);
-        pos = size((*s).keys);
-        push(&mut (*s).keys, k.toString());
-        set(&mut (*s).index, slot, pos + 1);
-        set(&mut (*s).hashes, slot, h);
-        return true;
-    };
-    slot = findSetInsertSlot(&(*s).index, h);
-    pos = size((*s).keys);
-    push(&mut (*s).keys, k.toString());
-    set(&mut (*s).index, slot, pos + 1);
-    set(&mut (*s).hashes, slot, h);
-    return true;
+    return (*s).insertBorrowed(&k);
 };
