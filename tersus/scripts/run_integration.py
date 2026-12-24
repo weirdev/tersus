@@ -101,7 +101,11 @@ def manifest(compiler):
             Lane(4, [patterns('c')]),
         ], warm_proof=True),
         Bucket('integration-proof-cache', [
-            Lane(4, [python('proof_program_cache'), python('ghost_validation_modes')]),
+            Lane(4, [
+                python('proof_program_cache'),
+                python('ghost_validation_modes'),
+                python('validation_state_local_laws'),
+            ]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [
             patterns('a'),
