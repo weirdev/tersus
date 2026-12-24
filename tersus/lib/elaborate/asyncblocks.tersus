@@ -1,50 +1,627 @@
 import std::core::types { Option };
-import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstBody, AstBuiltin, AstExpression, AstNode, AstOptTermination, AstStatement, AstTermination, AstValidations, AstValue };
-import data::intrinsics::intrinsics { AstPrim, isListMutationAstPrim };
-import data::codec::codec { catStrS, catSStr, catStrings };
+import data::ast::ast { AstAttr, AstAttrArg, AstAttrs, AstBody, AstBuiltin, AstExpression, AstNode, AstOptTermination, AstScheme, AstStatement, AstTermination, AstTypes, AstValidations, AstValue };
+import data::codec::codec { Type, catStrS, catSStr, catStrings };
+import data::intrinsics::intrinsics { AstPrim, sameAstPrim };
 import elaborate::asyncfn { preRegisterAsyncFn };
+import elaborate::builtins { builtinIndexStr, builtinKey, builtinOfValue };
 import elaborate::calls { emitIntValue, intLiteral, scopeLookup };
 import elaborate::check { checkFunction };
-import elaborate::expr { implementsMarker, inferExpr };
+import elaborate::core { unrefOf };
+import elaborate::expr { functionOf, implementsMarker, inferExpr, pathOf };
 import elaborate::out { emitBuiltinCall, emitIn, emitName, emitNames, emitProofs, emitVal, emitVar };
-import elaborate::records { exprOf, listItems, nameText, nodeIn };
-import elaborate::state { DeclAttr, FnSig, St, TyKind, freshVar, indexIn, intText, kindOf, oneScope, protocolStr, simpleTy, typeError, wrapTy, zonk, takeTE, takeTes, takeNames, takeTeTypes };
-import elaborate::traits { callResolved, closureBoundNames, closureCapMoved, closureCapUpdated, closureHeadBuiltin, closureNodeName, closureNodes, closureParent, emitSignature };
+import elaborate::records { codecTypeAt, exprOf, listItems, nameText, nodeIn };
+import elaborate::state { DeclAttr, FnSig, St, TyKind, freshVar, indexIn, intText, kindOf, nth, oneScope, protocolName, resolve, simpleTy, storageShape, tyAt, typeError, wrapTy, zonk, takeTE, takeTes, takeNames, takeTeTypes };
+import elaborate::traits { assocKey, callResolved, closureBoundNames, closureCapMoved, closureCapUpdated, closureHeadBuiltin, closureNodeName, closureNodes, closureParent, emitSignature, implFunctionName, lookupInheritedDefault };
 
-fn asyncCapConsumed(st: &St, ids: &List<Int>, name: &String) -> Bool ~ {
-    if closureCapMoved(st, ids, name) { return true; };
-    boxProv = protocolStr(st, "Box");
-    for id in ids {
-        nd = nodeIn(&st.nodes, id);
-        if nd is AstNode::Expression {
-            ex = (nd as AstNode::Expression).value;
-            if ex is AstExpression::F {
-                hb = closureHeadBuiltin(st, id);
-                consumes = false;
-                if hb is Option::Some && (hb as Option::Some).value is AstBuiltin::Primitive {
-                    op = ((hb as Option::Some).value as AstBuiltin::Primitive).op;
-                    consumes = op is AstPrim::UnBox || isListMutationAstPrim(op);
-                } else {
-                    hf = exprOf(st, (ex as AstExpression::F).f);
-                    if hf is AstExpression::Var {
-                        hname = nameText(&st.nodes, (hf as AstExpression::Var).n);
-                        isBoxUnbox = !boxProv.isEmpty() && hname.startsWith(boxProv) && size(&hname.bytes) = boxProv.size() + 7 && hname.endsWith("::unbox");
-                        consumes = hname.eqStr("Box::unbox") || isBoxUnbox;
-                    };
-                };
-                if consumes {
-                    fargs = listItems(&st.nodes, (ex as AstExpression::F).xs);
-                    for fa in &fargs {
-                        fex = exprOf(st, fa);
-                        if fex is AstExpression::Var && nameText(&st.nodes, (fex as AstExpression::Var).n) = *name {
-                            return true;
-                        };
+struct AsyncLocalType { pub kind: TyKind, pub owner: String, pub isSeq: Bool, pub elems: List<AsyncLocalType> };
+impl Clone for AsyncLocalType {
+    fn clone(self: &Self) -> Self [{ }] [{ affirm return === self; }] shrinks self {
+        out = [];
+        i = 0;
+        while i < size(&self.elems) [{ affirm i >= 0; affirm i <= size(self.elems); affirm size(out) = i; affirm forall j in 0..i: get(out, j) === get(self.elems, j); }] shrinks size(self.elems) - i {
+            out.push(clone(get(&self.elems, i)));
+            i = i + 1;
+        };
+        return AsyncLocalType { kind: self.kind, owner: clone(self.owner), isSeq: self.isSeq, elems: out };
+    };
+};
+fn altSimple(kind: TyKind, owner: String, isSeq: Bool) -> AsyncLocalType ~ {
+    return AsyncLocalType { kind: kind, owner: owner, isSeq: isSeq, elems: [] };
+};
+fn noAsyncLocalType() -> AsyncLocalType ~ {
+    return altSimple(TyKind::Invalid, String::new(), false);
+};
+fn asyncLocalTypeFromTyDepth(st: &St, t0: Int, depth: Int) -> AsyncLocalType ~ {
+    if t0 < 0 || depth > 8 { return noAsyncLocalType(); };
+    baseTy = unrefOf(st, resolve(st, t0));
+    bx = tyAt(st, baseTy);
+    if bx.kind = TyKind::Tuple {
+        let es: List<AsyncLocalType> = [];
+        for a in &bx.args { es.push(asyncLocalTypeFromTyDepth(st, a, depth + 1)); };
+        return AsyncLocalType { kind: TyKind::Tuple, owner: String::new(), isSeq: false, elems: es };
+    };
+    sh = storageShape(st, baseTy);
+    isSeq = sh.isList || bx.kind = TyKind::Array || (sh.isBox && kindOf(st, sh.elem) = TyKind::Array);
+    owner = if bx.kind = TyKind::Named { clone(bx.name) } else if bx.kind = TyKind::Array { String::fromStr("Array") } else { String::new() };
+    return altSimple(bx.kind, owner, isSeq);
+};
+fn asyncLocalTypeFromTy(st: &St, t0: Int) -> AsyncLocalType ~ {
+    return asyncLocalTypeFromTyDepth(st, t0, 0);
+};
+fn asyncLocalTypeFromCodecDepth(st: &St, t: &Type, depth: Int) -> AsyncLocalType ~ {
+    if depth > 8 { return noAsyncLocalType(); };
+    if t is Type::TRef { tr = t as Type::TRef; return asyncLocalTypeFromCodecDepth(st, &*tr.inner, depth + 1); };
+    if t is Type::TMutRef { tm = t as Type::TMutRef; return asyncLocalTypeFromCodecDepth(st, &*tm.inner, depth + 1); };
+    if t is Type::TInt { return altSimple(TyKind::Int, String::new(), false); };
+    if t is Type::TByte { return altSimple(TyKind::Byte, String::new(), false); };
+    if t is Type::TBool { return altSimple(TyKind::Bool, String::new(), false); };
+    if t is Type::TWord { return altSimple(TyKind::Word, String::new(), false); };
+    if t is Type::TFloat { return altSimple(TyKind::Float, String::new(), false); };
+    if t is Type::TArray { return altSimple(TyKind::Array, String::fromStr("Array"), true); };
+    if t is Type::TTuple {
+        tup = t as Type::TTuple;
+        let es: List<AsyncLocalType> = [];
+        for i in 0..size(&tup.elems) {
+            if i < size(&tup.elems) { es.push(asyncLocalTypeFromCodecDepth(st, &get(tup.elems, i), depth + 1)); };
+        };
+        return AsyncLocalType { kind: TyKind::Tuple, owner: String::new(), isSeq: false, elems: es };
+    };
+    if t is Type::TNamed {
+        tn = t as Type::TNamed;
+        listProv = protocolName(st, "List");
+        isSeq = size(&listProv.bytes) > 0 && tn.base = listProv;
+        return altSimple(TyKind::Named, clone(tn.base), isSeq);
+    };
+    return noAsyncLocalType();
+};
+fn asyncLocalTypeFromCodec(st: &St, t: &Type) -> AsyncLocalType ~ {
+    return asyncLocalTypeFromCodecDepth(st, t, 0);
+};
+fn asyncFnReturnTy(st: &St, fname: &String) -> Int ~ {
+    tmIdx = st.templates.lookupIndex(fname);
+    if tmIdx >= 0 { return (*st.templates.valueRefAt(tmIdx)).rty; };
+    defName = lookupInheritedDefault(st, fname);
+    if size(&defName.bytes) > 0 {
+        dmIdx = st.templates.lookupIndex(&defName);
+        if dmIdx >= 0 { return (*st.templates.valueRefAt(dmIdx)).rty; };
+    };
+    fnIdx = st.fns.lookupIndex(fname);
+    if fnIdx >= 0 {
+        fx = tyAt(st, resolve(st, *st.fns.valueRefAt(fnIdx)));
+        if fx.kind = TyKind::Forall && size(&fx.args) > 0 { fx = tyAt(st, resolve(st, nth(&fx.args, 0))); };
+        if fx.kind = TyKind::Fn && size(&fx.args) > 0 { return get(&fx.args, size(&fx.args) - 1); };
+    };
+    return 0 - 1;
+};
+fn asyncFieldLocalType(st: &St, owner: &String, fname: &String) -> AsyncLocalType ~ {
+    if size(&owner.bytes) = 0 { return noAsyncLocalType(); };
+    cIdx = st.ctors.lookupIndex(owner);
+    if cIdx >= 0 {
+        ci = st.ctors.valueRefAt(cIdx);
+        fi = 0;
+        while fi < size(&(*ci).names) && fi < size(&(*ci).types) [{ affirm fi >= 0; }] ~ {
+            if get(&(*ci).names, fi) = *fname { return asyncLocalTypeFromTy(st, get(&(*ci).types, fi)); };
+            fi = fi + 1;
+        };
+    };
+    gIdx = st.generics.lookupIndex(owner);
+    if gIdx >= 0 {
+        g = st.generics.valueRefAt(gIdx);
+        fi = 0;
+        while fi < size(&(*g).names) && fi < size(&(*g).types) [{ affirm fi >= 0; }] ~ {
+            if get(&(*g).names, fi) = *fname { return asyncLocalTypeFromTy(st, get(&(*g).types, fi)); };
+            fi = fi + 1;
+        };
+    };
+    tIdx = st.types.lookupIndex(owner);
+    if tIdx >= 0 {
+        csRef = st.types.valueRefAt(tIdx);
+        for csi in 0..size(csRef) {
+            if csi < size(csRef) {
+                cName = &get(*csRef, csi);
+                ciIdx = st.ctors.lookupIndex(cName);
+                if ciIdx >= 0 {
+                    ci2 = st.ctors.valueRefAt(ciIdx);
+                    fi = 0;
+                    while fi < size(&(*ci2).names) && fi < size(&(*ci2).types) [{ affirm fi >= 0; }] ~ {
+                        if get(&(*ci2).names, fi) = *fname { return asyncLocalTypeFromTy(st, get(&(*ci2).types, fi)); };
+                        fi = fi + 1;
                     };
                 };
             };
         };
     };
-    return false;
+    return noAsyncLocalType();
+};
+fn asyncTyParamMode(st: &St, t: Int) -> Int ~ {
+    k = kindOf(st, resolve(st, t));
+    if k = TyKind::Ref { return 0; };
+    if k = TyKind::MutRef { return 2; };
+    return 1;
+};
+fn asyncFnParamTys(st: &St, fname: &String) -> (Bool, List<Int>) ~ {
+    tmIdx = st.templates.lookupIndex(fname);
+    if tmIdx >= 0 {
+        return (true, clone((*st.templates.valueRefAt(tmIdx)).ptys));
+    };
+    defName = lookupInheritedDefault(st, fname);
+    if size(&defName.bytes) > 0 {
+        dmIdx = st.templates.lookupIndex(&defName);
+        if dmIdx >= 0 {
+            return (true, clone((*st.templates.valueRefAt(dmIdx)).ptys));
+        };
+    };
+    fnIdx = st.fns.lookupIndex(fname);
+    if fnIdx >= 0 {
+        fx = tyAt(st, resolve(st, *st.fns.valueRefAt(fnIdx)));
+        if fx.kind = TyKind::Forall && size(&fx.args) > 0 { fx = tyAt(st, resolve(st, nth(&fx.args, 0))); };
+        if fx.kind = TyKind::Fn && size(&fx.args) >= 1 {
+            let pts: List<Int> = [];
+            i = 0;
+            while i + 1 < size(&fx.args) [{ affirm i >= 0; }] shrinks size(&fx.args) - i {
+                pts.push(get(&fx.args, i));
+                i = i + 1;
+            };
+            return (true, pts);
+        };
+    };
+    return (false, []);
+};
+fn asyncFnParamMode(st: &St, fname: &String, argIdx: Int) -> Int ~ {
+    (ok, pts) = asyncFnParamTys(st, fname);
+    if !ok { return 0 - 1; };
+    if argIdx >= 0 && argIdx < size(&pts) { return asyncTyParamMode(st, get(&pts, argIdx)); };
+    return 0;
+};
+fn asyncTyMatchesArg(st: &St, paramTy0: Int, argT: &AsyncLocalType, depth: Int) -> Bool ~ {
+    if depth > 8 || (*argT).kind = TyKind::Invalid { return true; };
+    pt = unrefOf(st, resolve(st, paramTy0));
+    px = tyAt(st, pt);
+    if px.kind = TyKind::Param || px.kind = TyKind::Var { return true; };
+    if px.kind != (*argT).kind { return false; };
+    if px.kind = TyKind::Named && size(&(*argT).owner.bytes) > 0 && px.name != (*argT).owner { return false; };
+    if px.kind = TyKind::Tuple {
+        if size(&px.args) != size(&(*argT).elems) { return false; };
+        for k in 0..size(&px.args) {
+            if k < size(&px.args) && k < size(&(*argT).elems) {
+                if !asyncTyMatchesArg(st, get(&px.args, k), &get((*argT).elems, k), depth + 1) { return false; };
+            };
+        };
+    };
+    return true;
+};
+fn asyncCandidateCompatible(st: &St, pts: &List<Int>, argTys: &List<AsyncLocalType>) -> Bool ~ {
+    if size(pts) != size(argTys) { return false; };
+    for j in 0..size(argTys) {
+        if j < size(argTys) && j < size(pts) {
+            if !asyncTyMatchesArg(st, get(pts, j), &get(*argTys, j), 0) { return false; };
+        };
+    };
+    return true;
+};
+fn combineCapMode(cur: Int, next: Int) -> Int ~ {
+    if next = 2 || cur = 2 { return 2; };
+    if next = 1 || cur = 1 { return 1; };
+    if next = 0 || cur = 0 { return 0; };
+    return 0 - 1;
+};
+fn asyncAssocOriginsMode(st: &St, owner: &String, origins: &List<String>, method: &String, argTys: &List<AsyncLocalType>, argIdx: Int) -> (Int, Int) ~ {
+    compatMode = 0 - 1;
+    arityMode = 0 - 1;
+    for i in 0..size(origins) {
+        if i < size(origins) {
+            cand = implFunctionName(owner, &get(*origins, i), method);
+            (ok, pts) = asyncFnParamTys(st, &cand);
+            if ok && argIdx >= 0 && argIdx < size(&pts) {
+                m = asyncTyParamMode(st, get(&pts, argIdx));
+                if size(&pts) = size(argTys) {
+                    arityMode = combineCapMode(arityMode, m);
+                    if asyncCandidateCompatible(st, &pts, argTys) {
+                        compatMode = combineCapMode(compatMode, m);
+                    };
+                };
+            };
+        };
+    };
+    return (compatMode, arityMode);
+};
+fn asyncAssocParamMode(st: &St, owner: &String, method: &String, argTys: &List<AsyncLocalType>, argIdx: Int) -> Int ~ {
+    cKey = assocKey(owner, method);
+    cIdx = st.assoc.lookupIndex(&cKey);
+    if cIdx >= 0 {
+        (cm, am) = asyncAssocOriginsMode(st, owner, st.assoc.valueRefAt(cIdx), method, argTys, argIdx);
+        if cm >= 0 { return cm; };
+        if am >= 0 { return am; };
+    };
+    bOwner = String::fromStr("$blanket");
+    bKey = assocKey(&bOwner, method);
+    bIdx = st.assoc.lookupIndex(&bKey);
+    if bIdx >= 0 {
+        (cm, am) = asyncAssocOriginsMode(st, &bOwner, st.assoc.valueRefAt(bIdx), method, argTys, argIdx);
+        if cm >= 0 { return cm; };
+        if am >= 0 { return am; };
+    };
+    return 0 - 1;
+};
+fn asyncBuiltinParamMode(st: &St, index: Int, argIdx: Int) -> Int ~ {
+    if index < 0 || index >= size(&st.builtinSchemes) || argIdx < 0 { return 0; };
+    sNode = nodeIn(&st.nodes, get(&st.builtinSchemes, index));
+    if !(sNode is AstNode::Scheme) { return 0; };
+    scheme = (sNode as AstNode::Scheme).value;
+    if scheme is AstScheme::SigFn {
+        cur = (scheme as AstScheme::SigFn).ts;
+        rem = argIdx;
+        while rem >= 0 [{ affirm rem >= 0; }] ~ {
+            tn = nodeIn(&st.nodes, cur);
+            if !(tn is AstNode::Types) { return 0; };
+            tv = (tn as AstNode::Types).value;
+            if !(tv is AstTypes::Cons) { return 0; };
+            c = tv as AstTypes::Cons;
+            if rem = 0 {
+                pt = codecTypeAt(&st.nodes, c.head);
+                if pt is Type::TRef { return 0; };
+                if pt is Type::TMutRef { return 2; };
+                return 1;
+            };
+            cur = c.tail;
+            rem = rem - 1;
+        };
+        return 0;
+    };
+    if scheme is AstScheme::SigValueError && index < size(&st.builtinValues) {
+        b = builtinOfValue(st, get(&st.builtinValues, index));
+        if b >= 0 {
+            bn = nodeIn(&st.nodes, b);
+            if bn is AstNode::Builtin {
+                bv = (bn as AstNode::Builtin).value;
+                if bv is AstBuiltin::Primitive {
+                    op = (bv as AstBuiltin::Primitive).op;
+                    if sameAstPrim(op, AstPrim::BorrowOf) || sameAstPrim(op, AstPrim::DerefOf) || sameAstPrim(op, AstPrim::OldOf) || sameAstPrim(op, AstPrim::CloneOf) {
+                        return 0;
+                    };
+                    if sameAstPrim(op, AstPrim::BorrowMutOf) { return 2; };
+                    return 1;
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn asyncCallArgMode(st: &St, fNode: Int, argTys: &List<AsyncLocalType>, argIdx: Int) -> Int ~ {
+    fex = exprOf(st, fNode);
+    if fex is AstExpression::Val {
+        b = builtinOfValue(st, (fex as AstExpression::Val).v);
+        if b < 0 { return 0; };
+        bn = nodeIn(&st.nodes, b);
+        if !(bn is AstNode::Builtin) { return 0; };
+        bv = (bn as AstNode::Builtin).value;
+        if bv is AstBuiltin::Ctor { return 1; };
+        if bv is AstBuiltin::Rel || bv is AstBuiltin::FieldBuiltin || bv is AstBuiltin::Is || bv is AstBuiltin::Cast || bv is AstBuiltin::Project { return 0; };
+        bIdx = builtinIndexStr(st, builtinKey(st, b));
+        if bIdx >= 0 { return asyncBuiltinParamMode(st, bIdx, argIdx); };
+        return 0;
+    };
+    if fex is AstExpression::Var {
+        fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
+        r = asyncFnParamMode(st, &fname, argIdx);
+        if r >= 0 { return r; };
+        owner = pathOf(&fname).toString();
+        if size(&owner.bytes) > 0 {
+            meth = functionOf(&fname).toString();
+            ar = asyncAssocParamMode(st, &owner, &meth, argTys, argIdx);
+            if ar >= 0 { return ar; };
+        };
+        sIdx = st.stdNames.lookupIndex(&fname);
+        if sIdx >= 0 { return asyncBuiltinParamMode(st, *st.stdNames.valueRefAt(sIdx), argIdx); };
+        pIdx = st.pointer.lookupIndex(&fname);
+        if pIdx >= 0 { return asyncBuiltinParamMode(st, *st.pointer.valueRefAt(pIdx), argIdx); };
+        iIdx = st.intrinsics.lookupIndex(&fname);
+        if iIdx >= 0 { return asyncBuiltinParamMode(st, *st.intrinsics.valueRefAt(iIdx), argIdx); };
+    };
+    return 0;
+};
+fn asyncMethodArgMode(st: &St, rec: &AsyncLocalType, method: &String, argTys: &List<AsyncLocalType>, argIdx: Int) -> Int ~ {
+    if (*rec).isSeq {
+        mIdx = st.methods.lookupIndex(method);
+        if mIdx >= 0 { return asyncBuiltinParamMode(st, *st.methods.valueRefAt(mIdx), argIdx); };
+    };
+    if size(&(*rec).owner.bytes) > 0 {
+        ar = asyncAssocParamMode(st, &(*rec).owner, method, argTys, argIdx);
+        if ar >= 0 { return ar; };
+    };
+    return 0;
+};
+fn recordCapMode(modes: &mut HashMap<String, Int>, nm: String, m: Int) -> Int writes(modes) ~ {
+    if m <= 0 { return 0; };
+    idx = modes.lookupIndex(&nm);
+    if idx >= 0 {
+        prev = *modes.valueRefAt(idx);
+        next = combineCapMode(prev, m);
+        if next != prev { modes.insert(nm, next); };
+    } else {
+        modes.insert(nm, m);
+    };
+    return 0;
+};
+fn asyncCallReturnType(st: &St, fNode: Int, argTys: &List<AsyncLocalType>) -> AsyncLocalType ~ {
+    fex = exprOf(st, fNode);
+    if fex is AstExpression::Val {
+        b = builtinOfValue(st, (fex as AstExpression::Val).v);
+        if b >= 0 {
+            bn = nodeIn(&st.nodes, b);
+            if bn is AstNode::Builtin {
+                bv = (bn as AstNode::Builtin).value;
+                if bv is AstBuiltin::Ctor {
+                    cname = nameText(&st.nodes, (bv as AstBuiltin::Ctor).n);
+                    cIdx = st.ctors.lookupIndex(&cname);
+                    if cIdx >= 0 {
+                        owner = clone((*st.ctors.valueRefAt(cIdx)).owner);
+                        listProv = protocolName(st, "List");
+                        return altSimple(TyKind::Named, owner, size(&listProv.bytes) > 0 && owner = listProv);
+                    };
+                    if st.generics.lookupIndex(&cname) >= 0 {
+                        listProv = protocolName(st, "List");
+                        return altSimple(TyKind::Named, cname, size(&listProv.bytes) > 0 && cname = listProv);
+                    };
+                } else if bv is AstBuiltin::FieldBuiltin {
+                    fname = nameText(&st.nodes, (bv as AstBuiltin::FieldBuiltin).n);
+                    if size(argTys) > 0 { return asyncFieldLocalType(st, &get(*argTys, 0).owner, &fname); };
+                } else if bv is AstBuiltin::Rel || bv is AstBuiltin::Is {
+                    return altSimple(TyKind::Bool, String::new(), false);
+                } else if bv is AstBuiltin::Primitive {
+                    op = (bv as AstBuiltin::Primitive).op;
+                    if sameAstPrim(op, AstPrim::Plus) || sameAstPrim(op, AstPrim::Minus) || sameAstPrim(op, AstPrim::Times) || sameAstPrim(op, AstPrim::Div) || sameAstPrim(op, AstPrim::Mod) {
+                        if size(argTys) > 0 { return clone(get(*argTys, 0)); };
+                        return altSimple(TyKind::Int, String::new(), false);
+                    };
+                    if sameAstPrim(op, AstPrim::And) || sameAstPrim(op, AstPrim::Or) || sameAstPrim(op, AstPrim::Not) {
+                        return altSimple(TyKind::Bool, String::new(), false);
+                    };
+                    if sameAstPrim(op, AstPrim::Size) {
+                        return altSimple(TyKind::Int, String::new(), false);
+                    };
+                    if sameAstPrim(op, AstPrim::NewArray) || sameAstPrim(op, AstPrim::ArrayFrom) || sameAstPrim(op, AstPrim::ArrayFromList) {
+                        return altSimple(TyKind::Array, String::fromStr("Array"), true);
+                    };
+                    if sameAstPrim(op, AstPrim::ListExtend) || sameAstPrim(op, AstPrim::ListSliceCopy) || sameAstPrim(op, AstPrim::ListPush) || sameAstPrim(op, AstPrim::ListPop) || sameAstPrim(op, AstPrim::ListSet) {
+                        return altSimple(TyKind::Named, protocolName(st, "List"), true);
+                    };
+                    if sameAstPrim(op, AstPrim::NewBox) {
+                        return altSimple(TyKind::Named, protocolName(st, "Box"), false);
+                    };
+                    if sameAstPrim(op, AstPrim::BorrowOf) || sameAstPrim(op, AstPrim::BorrowMutOf) || sameAstPrim(op, AstPrim::DerefOf) || sameAstPrim(op, AstPrim::CloneOf) {
+                        if size(argTys) > 0 { return clone(get(*argTys, 0)); };
+                    };
+                };
+            };
+        };
+        return noAsyncLocalType();
+    };
+    if fex is AstExpression::Var {
+        fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
+        rty = asyncFnReturnTy(st, &fname);
+        if rty >= 0 { return asyncLocalTypeFromTy(st, rty); };
+        if fname.eqStr("Array::fromList") || fname.eqStr("Array::filled") {
+            return altSimple(TyKind::Array, String::fromStr("Array"), true);
+        };
+        if fname.eqStr("List::extend") || fname.eqStr("List::sliceCopy") {
+            return altSimple(TyKind::Named, protocolName(st, "List"), true);
+        };
+        if fname.eqStr("Box::new") {
+            return altSimple(TyKind::Named, protocolName(st, "Box"), false);
+        };
+        owner = pathOf(&fname).toString();
+        if size(&owner.bytes) > 0 {
+            meth = functionOf(&fname).toString();
+            ck = assocKey(&owner, &meth);
+            cIdx = st.assoc.lookupIndex(&ck);
+            if cIdx >= 0 {
+                cOrigins = st.assoc.valueRefAt(cIdx);
+                if size(*cOrigins) > 0 {
+                    cand = implFunctionName(&owner, &get(*cOrigins, 0), &meth);
+                    rty2 = asyncFnReturnTy(st, &cand);
+                    if rty2 >= 0 { return asyncLocalTypeFromTy(st, rty2); };
+                };
+            };
+        };
+    };
+    return noAsyncLocalType();
+};
+fn asyncScanExpr(st: &St, e: Int, locals: &HashMap<String, AsyncLocalType>, modes: &mut HashMap<String, Int>) -> AsyncLocalType writes(modes) ~ {
+    ex = exprOf(st, e);
+    if ex is AstExpression::Var {
+        vn = nameText(&st.nodes, (ex as AstExpression::Var).n);
+        li = locals.lookupIndex(&vn);
+        if li >= 0 { return clone(*locals.valueRefAt(li)); };
+        return asyncLocalTypeFromTy(st, scopeLookup(st, &vn));
+    };
+    if ex is AstExpression::StringLit {
+        return altSimple(TyKind::Named, String::new(), false);
+    };
+    if ex is AstExpression::Val {
+        vn = nodeIn(&st.nodes, (ex as AstExpression::Val).v);
+        if vn is AstNode::Value {
+            vv = (vn as AstNode::Value).value;
+            if vv is AstValue::VInt { return altSimple(TyKind::Int, String::new(), false); };
+            if vv is AstValue::VTypedInt { return altSimple(TyKind::Word, String::new(), false); };
+            if vv is AstValue::VFloat { return altSimple(TyKind::Float, String::new(), false); };
+            if vv is AstValue::VBool { return altSimple(TyKind::Bool, String::new(), false); };
+            if vv is AstValue::VList {
+                return altSimple(TyKind::Named, protocolName(st, "List"), true);
+            };
+            if vv is AstValue::VData {
+                cname = nameText(&st.nodes, (vv as AstValue::VData).n);
+                cIdx = st.ctors.lookupIndex(&cname);
+                if cIdx >= 0 {
+                    owner = clone((*st.ctors.valueRefAt(cIdx)).owner);
+                    listProv = protocolName(st, "List");
+                    return altSimple(TyKind::Named, owner, size(&listProv.bytes) > 0 && owner = listProv);
+                };
+            };
+        };
+        return noAsyncLocalType();
+    };
+    if ex is AstExpression::F {
+        call = ex as AstExpression::F;
+        df = asyncScanExpr(st, call.f, locals, modes);
+        fargs = listItems(&st.nodes, call.xs);
+        let argTys: List<AsyncLocalType> = [];
+        for ai in 0..size(&fargs) {
+            if ai < size(&fargs) {
+                argTys.push(asyncScanExpr(st, get(&fargs, ai), locals, modes));
+            };
+        };
+        for ai in 0..size(&fargs) {
+            if ai < size(&fargs) {
+                fex = exprOf(st, get(&fargs, ai));
+                if fex is AstExpression::Var {
+                    vn = nameText(&st.nodes, (fex as AstExpression::Var).n);
+                    m = asyncCallArgMode(st, call.f, &argTys, ai);
+                    d0 = recordCapMode(modes, vn, m);
+                };
+            };
+        };
+        return asyncCallReturnType(st, call.f, &argTys);
+    };
+    if ex is AstExpression::MethodCall {
+        mc = ex as AstExpression::MethodCall;
+        rec = asyncScanExpr(st, mc.target, locals, modes);
+        mname = nameText(&st.nodes, mc.method);
+        margs = listItems(&st.nodes, mc.args);
+        let allTys: List<AsyncLocalType> = [clone(rec)];
+        for ma in &margs {
+            allTys.push(asyncScanExpr(st, ma, locals, modes));
+        };
+        tex = exprOf(st, mc.target);
+        if tex is AstExpression::Var {
+            tn = nameText(&st.nodes, (tex as AstExpression::Var).n);
+            m0 = asyncMethodArgMode(st, &rec, &mname, &allTys, 0);
+            d1 = recordCapMode(modes, tn, m0);
+        };
+        for ai in 0..size(&margs) {
+            if ai < size(&margs) {
+                aex = exprOf(st, get(&margs, ai));
+                if aex is AstExpression::Var {
+                    an = nameText(&st.nodes, (aex as AstExpression::Var).n);
+                    maMode = asyncMethodArgMode(st, &rec, &mname, &allTys, ai + 1);
+                    d2 = recordCapMode(modes, an, maMode);
+                };
+            };
+        };
+        if size(&rec.owner.bytes) > 0 {
+            ck = assocKey(&rec.owner, &mname);
+            cIdx = st.assoc.lookupIndex(&ck);
+            if cIdx >= 0 {
+                cOrigins = st.assoc.valueRefAt(cIdx);
+                if size(*cOrigins) > 0 {
+                    cand = implFunctionName(&rec.owner, &get(*cOrigins, 0), &mname);
+                    rty = asyncFnReturnTy(st, &cand);
+                    if rty >= 0 { return asyncLocalTypeFromTy(st, rty); };
+                };
+            };
+        };
+        return noAsyncLocalType();
+    };
+    if ex is AstExpression::TupleLit {
+        targs = listItems(&st.nodes, (ex as AstExpression::TupleLit).xs);
+        let es: List<AsyncLocalType> = [];
+        for ta in &targs { es.push(asyncScanExpr(st, ta, locals, modes)); };
+        return AsyncLocalType { kind: TyKind::Tuple, owner: String::new(), isSeq: false, elems: es };
+    };
+    if ex is AstExpression::TupleIndex {
+        ti = ex as AstExpression::TupleIndex;
+        tt = asyncScanExpr(st, ti.target, locals, modes);
+        if ti.index >= 0 && ti.index < size(&tt.elems) { return clone(get(&tt.elems, ti.index)); };
+        return noAsyncLocalType();
+    };
+    if ex is AstExpression::Ascribed {
+        ae = ex as AstExpression::Ascribed;
+        innerT = asyncScanExpr(st, ae.e, locals, modes);
+        tyc = codecTypeAt(&st.nodes, ae.ty);
+        lt = asyncLocalTypeFromCodec(st, &tyc);
+        if lt.kind != TyKind::Invalid { return lt; };
+        return innerT;
+    };
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        dc = asyncScanExpr(st, ie.c, locals, modes);
+        ta = asyncScanExpr(st, ie.a, locals, modes);
+        tb = asyncScanExpr(st, ie.b, locals, modes);
+        if ta.kind != TyKind::Invalid { return ta; };
+        return tb;
+    };
+    if ex is AstExpression::BlockExpr {
+        be = ex as AstExpression::BlockExpr;
+        bxs = listItems(&st.nodes, be.xs);
+        inner = clone(*locals);
+        ds = asyncScanStmts(st, &bxs, &mut inner, modes);
+        return asyncScanExpr(st, be.e, &inner, modes);
+    };
+    return noAsyncLocalType();
+};
+fn asyncScanStmts(st: &St, stmts: &List<Int>, locals: &mut HashMap<String, AsyncLocalType>, modes: &mut HashMap<String, Int>) -> Int writes(locals, modes) ~ {
+    for sid in stmts {
+        nd = nodeIn(&st.nodes, sid);
+        if nd is AstNode::Statement {
+            stmt = (nd as AstNode::Statement).value;
+            if stmt is AstStatement::Let {
+                l = stmt as AstStatement::Let;
+                lt = asyncScanExpr(st, l.e, locals, modes);
+                vn = nameText(&st.nodes, l.n);
+                locals.insert(vn, lt);
+            } else if stmt is AstStatement::Assign {
+                a = stmt as AstStatement::Assign;
+                lt = asyncScanExpr(st, a.e, locals, modes);
+                vn = nameText(&st.nodes, a.n);
+                if lt.kind != TyKind::Invalid { locals.insert(vn, lt); };
+            } else if stmt is AstStatement::Block {
+                bxs = listItems(&st.nodes, (stmt as AstStatement::Block).xs);
+                inner = clone(*locals);
+                d2 = asyncScanStmts(st, &bxs, &mut inner, modes);
+            } else if stmt is AstStatement::If {
+                ia = stmt as AstStatement::If;
+                d3 = asyncScanExpr(st, ia.e, locals, modes);
+                axs = listItems(&st.nodes, ia.a);
+                inA = clone(*locals);
+                d4 = asyncScanStmts(st, &axs, &mut inA, modes);
+                bxs = listItems(&st.nodes, ia.b);
+                inB = clone(*locals);
+                d5 = asyncScanStmts(st, &bxs, &mut inB, modes);
+            } else if stmt is AstStatement::While {
+                wa = stmt as AstStatement::While;
+                d6 = asyncScanExpr(st, wa.e, locals, modes);
+                wxs = listItems(&st.nodes, wa.xs);
+                inW = clone(*locals);
+                d7 = asyncScanStmts(st, &wxs, &mut inW, modes);
+            } else if stmt is AstStatement::With {
+                wt = stmt as AstStatement::With;
+                dw = asyncScanExpr(st, wt.target, locals, modes);
+                wxs = listItems(&st.nodes, wt.xs);
+                inWt = clone(*locals);
+                dw2 = asyncScanStmts(st, &wxs, &mut inWt, modes);
+            } else if stmt is AstStatement::PackLoop {
+                pl = stmt as AstStatement::PackLoop;
+                dl = asyncScanExpr(st, pl.lo, locals, modes);
+                dh = asyncScanExpr(st, pl.hi, locals, modes);
+                pxs = listItems(&st.nodes, pl.xs);
+                inPl = clone(*locals);
+                dp = asyncScanStmts(st, &pxs, &mut inPl, modes);
+            } else if stmt is AstStatement::Return {
+                d8 = asyncScanExpr(st, (stmt as AstStatement::Return).e, locals, modes);
+            } else if stmt is AstStatement::AssignDeref {
+                ad = stmt as AstStatement::AssignDeref;
+                d9 = asyncScanExpr(st, ad.a, locals, modes);
+                d10 = asyncScanExpr(st, ad.b, locals, modes);
+            };
+        };
+    };
+    return 0;
+};
+fn asyncScanCapModes(st: &St, stmts: &List<Int>) -> HashMap<String, Int> ~ {
+    let locals: HashMap<String, AsyncLocalType> = HashMap::new();
+    let modes: HashMap<String, Int> = HashMap::new();
+    d = asyncScanStmts(st, stmts, &mut locals, &mut modes);
+    return modes;
 };
 fn asyncBlockIsCopy(st: St, t: Int) -> St ~ {
     k = kindOf(&st, t);
@@ -179,6 +756,10 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
     mayDiverge = (flags / 2) % 2 = 1;
 
     ids = closureNodes(&st, &rawStmts);
+    let capModes: HashMap<String, Int> = HashMap::new();
+    if !isMove {
+        capModes = asyncScanCapModes(&st, &rawStmts);
+    };
     noBind = [];
     bound = closureBoundNames(&st, &ids, &noBind);
     capNames = [];
@@ -203,10 +784,12 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
                     capTys.push(vty);
                     capByRef.push(false);
                 } else {
-                    if closureCapUpdated(&st, &ids, &nm) {
+                    cmIdx = capModes.lookupIndex(&nm);
+                    capMode = if cmIdx >= 0 { *capModes.valueRefAt(cmIdx) } else { 0 };
+                    if closureCapUpdated(&st, &ids, &nm) || capMode = 2 {
                         return typeError(st, catSStr(catStrS("cannot mutate captured variable ", nm), " in async block; write async move { ... }"));
                     };
-                    if asyncCapConsumed(&st, &ids, &nm) {
+                    if capMode = 1 || closureCapMoved(&st, &ids, &nm) {
                         return typeError(st, catSStr(catStrS("cannot move non-Copy variable ", nm), " into async block; write async move { ... }"));
                     };
                     st = wrapTy(st, TyKind::Ref, vty);

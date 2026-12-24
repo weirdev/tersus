@@ -1,6 +1,8 @@
-import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstStatement, AstValue };
-import data::codec::codec { catStrS, Type };
+import data::ast::ast { AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstScheme, AstStatement, AstValue };
+import data::codec::codec { Type, parseInt };
+import data::defs::defs { LangItem, langTypeOf };
 import data::intrinsics::intrinsics { AstPrim, isImpureGhostPrim, isCollectionPrim, isPureOpPrim, isBlockResultPrim, isAddrPermPrim };
+import elaborate::builtins { builtinIndexStr };
 import elaborate::calls { headKey, headPrim, scopeLookup };
 import elaborate::check { functionValue, indexOfByte, stmtOf };
 import elaborate::records { codecTypeAt, decisionCases, decisionSteps, exprOf, listItems, nameText, nodeIn };
@@ -57,18 +59,401 @@ fn isPureOpKeyStr<'a>(k: Str<'a>) -> Bool ~ {
     return k.same("Rel 0") || k.same("Rel 1") || k.same("Rel 2") || k.same("Rel 3") || k.same("Rel 4") || k.same("Rel 5") || k.same("Rel 6") || k.same("Rel 7")
         || k.same("Is") || k.same("Cast") || k.same("Field") || k.same("Project");
 };
+fn isGhostCodecTy(st: &St, t: &Type, depth: Int) -> Bool ~ {
+    if depth > 16 { return false; };
+    if t is Type::TBlock { return true; };
+    if t is Type::TRef {
+        tr = t as Type::TRef;
+        return isGhostCodecTy(st, &*tr.inner, depth + 1);
+    };
+    if t is Type::TMutRef {
+        tm = t as Type::TMutRef;
+        return isGhostCodecTy(st, &*tm.inner, depth + 1);
+    };
+    if t is Type::TTuple {
+        tup = t as Type::TTuple;
+        if size(&tup.elems) = 0 { return false; };
+        for i in 0..size(&tup.elems) {
+            if i < size(&tup.elems) && !isGhostCodecTy(st, &get(tup.elems, i), depth + 1) { return false; };
+        };
+        return true;
+    };
+    if t is Type::TNamed {
+        tn = t as Type::TNamed;
+        liOpt = langTypeOf(tn.defId, &tn.base);
+        if liOpt is Option::Some {
+            li = (liOpt as Option::Some).value;
+            if li = LangItem::CellPerm {
+                cp = protocolName(st, "CellPerm");
+                return size(&cp.bytes) = 0 || HashSet::contains(&st.ghostTypes, &cp);
+            };
+            return false;
+        };
+        return HashSet::contains(&st.ghostTypes, &tn.base);
+    };
+    return false;
+};
+enum GhostShape {
+    Leaf { ghostVal: Bool, ghostTy: Bool },
+    Tuple { elems: List<GhostShape> },
+    FnVal { targets: List<String> },
+};
+impl Clone for GhostShape { };
+fn gsLeaf(g: Bool) -> GhostShape ~ {
+    return GhostShape::Leaf { ghostVal: g, ghostTy: false };
+};
+fn gsTypedLeaf(g: Bool, gTy: Bool) -> GhostShape ~ {
+    return GhostShape::Leaf { ghostVal: g, ghostTy: gTy };
+};
+fn shapeAllGhost(s: &GhostShape) -> Bool ~ {
+    if s is GhostShape::Leaf { return (s as GhostShape::Leaf).ghostVal; };
+    if s is GhostShape::FnVal { return false; };
+    tup = s as GhostShape::Tuple;
+    if size(&tup.elems) = 0 { return false; };
+    for i in 0..size(&tup.elems) {
+        if i < size(&tup.elems) && !shapeAllGhost(&get(tup.elems, i)) { return false; };
+    };
+    return true;
+};
+fn shapeAnyGhost(s: &GhostShape) -> Bool ~ {
+    if s is GhostShape::Leaf { return (s as GhostShape::Leaf).ghostVal; };
+    if s is GhostShape::FnVal { return false; };
+    tup = s as GhostShape::Tuple;
+    for i in 0..size(&tup.elems) {
+        if i < size(&tup.elems) && shapeAnyGhost(&get(tup.elems, i)) { return true; };
+    };
+    return false;
+};
+fn shapeAnyUntypedGhost(s: &GhostShape) -> Bool ~ {
+    if s is GhostShape::Leaf {
+        lf = s as GhostShape::Leaf;
+        return lf.ghostVal && !lf.ghostTy;
+    };
+    if s is GhostShape::FnVal { return false; };
+    tup = s as GhostShape::Tuple;
+    for i in 0..size(&tup.elems) {
+        if i < size(&tup.elems) && shapeAnyUntypedGhost(&get(tup.elems, i)) { return true; };
+    };
+    return false;
+};
+fn shapeIndex(s: &GhostShape, idx: Int) -> GhostShape ~ {
+    if s is GhostShape::Leaf {
+        lf = s as GhostShape::Leaf;
+        return gsTypedLeaf(lf.ghostVal, lf.ghostTy);
+    };
+    if s is GhostShape::FnVal { return gsLeaf(false); };
+    tup = s as GhostShape::Tuple;
+    if idx >= 0 && idx < size(&tup.elems) { return clone(get(&tup.elems, idx)); };
+    return gsLeaf(false);
+};
+fn joinFnTargets(a: &List<String>, b: &List<String>) -> List<String> ~ {
+    out = clone(*a);
+    let seen: HashSet<String> = HashSet::new();
+    for i in 0..size(&out) {
+        if i < size(&out) { seen.insert(clone(get(&out, i))); };
+    };
+    for i in 0..size(b) {
+        if i < size(b) {
+            cand = &get(*b, i);
+            if !HashSet::contains(&seen, cand) {
+                seen.insert(clone(*cand));
+                out.push(clone(*cand));
+            };
+        };
+    };
+    return out;
+};
+fn joinGhostShape(a: &GhostShape, b: &GhostShape) -> GhostShape ~ {
+    if a is GhostShape::FnVal && b is GhostShape::FnVal {
+        fa = a as GhostShape::FnVal;
+        fb = b as GhostShape::FnVal;
+        return GhostShape::FnVal { targets: joinFnTargets(&fa.targets, &fb.targets) };
+    };
+    if a is GhostShape::FnVal && b is GhostShape::Leaf {
+        bl = b as GhostShape::Leaf;
+        if !bl.ghostVal && !bl.ghostTy { return clone(*a); };
+    };
+    if a is GhostShape::Leaf && b is GhostShape::FnVal {
+        al = a as GhostShape::Leaf;
+        if !al.ghostVal && !al.ghostTy { return clone(*b); };
+    };
+    if a is GhostShape::Tuple && b is GhostShape::Tuple {
+        ta = a as GhostShape::Tuple;
+        tb = b as GhostShape::Tuple;
+        if size(&ta.elems) = size(&tb.elems) {
+            let out: List<GhostShape> = [];
+            for i in 0..size(&ta.elems) {
+                if i < size(&ta.elems) && i < size(&tb.elems) {
+                    out.push(joinGhostShape(&get(ta.elems, i), &get(tb.elems, i)));
+                };
+            };
+            return GhostShape::Tuple { elems: out };
+        };
+    };
+    if a is GhostShape::Tuple && b is GhostShape::Leaf {
+        bl = b as GhostShape::Leaf;
+        if !bl.ghostVal && !bl.ghostTy { return clone(*a); };
+        ta = a as GhostShape::Tuple;
+        let out: List<GhostShape> = [];
+        for i in 0..size(&ta.elems) {
+            if i < size(&ta.elems) { out.push(joinGhostShape(&get(ta.elems, i), b)); };
+        };
+        return GhostShape::Tuple { elems: out };
+    };
+    if a is GhostShape::Leaf && b is GhostShape::Tuple {
+        al = a as GhostShape::Leaf;
+        if !al.ghostVal && !al.ghostTy { return clone(*b); };
+        tb = b as GhostShape::Tuple;
+        let out: List<GhostShape> = [];
+        for i in 0..size(&tb.elems) {
+            if i < size(&tb.elems) { out.push(joinGhostShape(a, &get(tb.elems, i))); };
+        };
+        return GhostShape::Tuple { elems: out };
+    };
+    if a is GhostShape::Leaf && b is GhostShape::Leaf {
+        al = a as GhostShape::Leaf;
+        bl = b as GhostShape::Leaf;
+        return gsTypedLeaf(al.ghostVal || bl.ghostVal, al.ghostTy || bl.ghostTy);
+    };
+    return gsLeaf(shapeAnyGhost(a) || shapeAnyGhost(b));
+};
+fn markShapeGhost(s: &GhostShape) -> GhostShape ~ {
+    g = gsLeaf(true);
+    return joinGhostShape(s, &g);
+};
+fn ghostShapeOfTy(st: &St, t0: Int, depth: Int) -> GhostShape ~ {
+    if t0 < 0 { return gsLeaf(false); };
+    if depth > 16 { return gsLeaf(true); };
+    t = resolve(st, t0);
+    x = tyAt(st, t);
+    steps = 0;
+    while steps < 16 [{ affirm steps >= 0; }] ~ {
+        steps = steps + 1;
+        if (x.kind = TyKind::Ref || x.kind = TyKind::MutRef) && size(&x.args) > 0 {
+            t = resolve(st, nth(&x.args, 0));
+            x = tyAt(st, t);
+        } else {
+            steps = 16;
+        };
+    };
+    if x.kind = TyKind::Tuple {
+        let out: List<GhostShape> = [];
+        for a in &x.args { out.push(ghostShapeOfTy(st, a, depth + 1)); };
+        return GhostShape::Tuple { elems: out };
+    };
+    g = isGhostTy(st, t);
+    return gsTypedLeaf(g, g);
+};
+fn ghostShapeOfCodecTy(st: &St, t: &Type, depth: Int) -> GhostShape ~ {
+    if depth > 16 { return gsLeaf(true); };
+    if t is Type::TRef {
+        tr = t as Type::TRef;
+        return ghostShapeOfCodecTy(st, &*tr.inner, depth + 1);
+    };
+    if t is Type::TMutRef {
+        tm = t as Type::TMutRef;
+        return ghostShapeOfCodecTy(st, &*tm.inner, depth + 1);
+    };
+    if t is Type::TTuple {
+        tup = t as Type::TTuple;
+        let out: List<GhostShape> = [];
+        for i in 0..size(&tup.elems) {
+            if i < size(&tup.elems) { out.push(ghostShapeOfCodecTy(st, &get(tup.elems, i), depth + 1)); };
+        };
+        return GhostShape::Tuple { elems: out };
+    };
+    g = isGhostCodecTy(st, t, depth);
+    return gsTypedLeaf(g, g);
+};
+fn ghostShapeOfBuiltin<'a>(st: &St, hk: Str<'a>) -> GhostShape ~ {
+    idx = builtinIndexStr(st, hk);
+    if idx < 0 || idx >= size(&st.builtinSchemes) { return gsLeaf(false); };
+    sNode = nodeIn(&st.nodes, get(&st.builtinSchemes, idx));
+    if !(sNode is AstNode::Scheme) { return gsLeaf(false); };
+    scheme = (sNode as AstNode::Scheme).value;
+    if !(scheme is AstScheme::SigFn) { return gsLeaf(false); };
+    retTy = codecTypeAt(&st.nodes, (scheme as AstScheme::SigFn).ret);
+    return ghostShapeOfCodecTy(st, &retTy, 0);
+};
+fn fnSigFromTy(st: &St, t0: Int) -> (Bool, List<Int>, Int) ~ {
+    if t0 < 0 { return (false, [], 0 - 1); };
+    t = resolve(st, t0);
+    ft = tyAt(st, t);
+    steps = 0;
+    while steps < 8 [{ affirm steps >= 0; }] ~ {
+        steps = steps + 1;
+        if (ft.kind = TyKind::Ref || ft.kind = TyKind::MutRef || ft.kind = TyKind::Closure || ft.kind = TyKind::Forall) && size(&ft.args) >= 1 {
+            t = resolve(st, get(&ft.args, 0));
+            ft = tyAt(st, t);
+        } else {
+            steps = 8;
+        };
+    };
+    if ft.kind = TyKind::Fn && size(&ft.args) >= 1 {
+        let pts: List<Int> = [];
+        i = 0;
+        while i + 1 < size(&ft.args) [{ affirm i >= 0; }] shrinks size(&ft.args) - i {
+            pts.push(get(&ft.args, i));
+            i = i + 1;
+        };
+        return (true, pts, get(&ft.args, size(&ft.args) - 1));
+    };
+    return (false, [], 0 - 1);
+};
+fn fnParamTysAndRet(st: &St, fname: &String) -> (Bool, List<Int>, Int) ~ {
+    fIdx = st.fns.lookupIndex(fname);
+    if fIdx >= 0 {
+        (ok, pts, rty) = fnSigFromTy(st, *st.fns.valueRefAt(fIdx));
+        if ok { return (true, pts, rty); };
+    };
+    tIdx = st.templates.lookupIndex(fname);
+    if tIdx >= 0 {
+        tmRef = st.templates.valueRefAt(tIdx);
+        return (true, clone((*tmRef).ptys), (*tmRef).rty);
+    };
+    lb = indexOfByte(fname, 91);
+    if lb > 0 && lb < size(&fname.bytes) {
+        base = fname.slice(0, lb);
+        btIdx = st.templates.lookupIndex(&base);
+        if btIdx >= 0 {
+            tmRef2 = st.templates.valueRefAt(btIdx);
+            return (true, clone((*tmRef2).ptys), (*tmRef2).rty);
+        };
+        bfIdx = st.fns.lookupIndex(&base);
+        if bfIdx >= 0 {
+            (ok2, pts2, rty2) = fnSigFromTy(st, *st.fns.valueRefAt(bfIdx));
+            if ok2 { return (true, pts2, rty2); };
+        };
+    };
+    locTy = scopeLookup(st, fname);
+    if locTy >= 0 {
+        return fnSigFromTy(st, locTy);
+    };
+    return (false, [], 0 - 1);
+};
+fn ghostShapeOfFn(st: &St, fname: &String) -> GhostShape ~ {
+    (ok, ignoredPts, rty) = fnParamTysAndRet(st, fname);
+    if ok && rty >= 0 { return ghostShapeOfTy(st, rty, 0); };
+    return gsLeaf(false);
+};
+fn ghostLeaksIntoTy(st: &St, valShape: &GhostShape, destTy0: Int, depth: Int) -> Bool ~ {
+    if !shapeAnyGhost(valShape) { return false; };
+    if depth > 16 || destTy0 < 0 { return true; };
+    t = resolve(st, destTy0);
+    x = tyAt(st, t);
+    steps = 0;
+    while steps < 16 [{ affirm steps >= 0; }] ~ {
+        steps = steps + 1;
+        if (x.kind = TyKind::Ref || x.kind = TyKind::MutRef) && size(&x.args) > 0 {
+            t = resolve(st, nth(&x.args, 0));
+            x = tyAt(st, t);
+        } else {
+            steps = 16;
+        };
+    };
+    if isGhostTy(st, t) { return false; };
+    if x.kind = TyKind::Param { return shapeAnyUntypedGhost(valShape); };
+    if x.kind = TyKind::Tuple && valShape is GhostShape::Tuple {
+        vt = valShape as GhostShape::Tuple;
+        if size(&vt.elems) = size(&x.args) {
+            for i in 0..size(&x.args) {
+                if i < size(&vt.elems) && i < size(&x.args) {
+                    if ghostLeaksIntoTy(st, &get(vt.elems, i), get(&x.args, i), depth + 1) { return true; };
+                };
+            };
+            return false;
+        };
+    };
+    return true;
+};
+fn ghostLeaksIntoShape(valShape: &GhostShape, destShape: &GhostShape, depth: Int) -> Bool ~ {
+    if !shapeAnyGhost(valShape) { return false; };
+    if depth > 16 { return true; };
+    if shapeAllGhost(destShape) { return false; };
+    if valShape is GhostShape::Tuple && destShape is GhostShape::Tuple {
+        vt = valShape as GhostShape::Tuple;
+        dt = destShape as GhostShape::Tuple;
+        if size(&vt.elems) = size(&dt.elems) {
+            for i in 0..size(&vt.elems) {
+                if i < size(&vt.elems) && i < size(&dt.elems) {
+                    if ghostLeaksIntoShape(&get(vt.elems, i), &get(dt.elems, i), depth + 1) { return true; };
+                };
+            };
+            return false;
+        };
+    };
+    return true;
+};
+fn sameGhostShape(a: &GhostShape, b: &GhostShape) -> Bool ~ {
+    if a is GhostShape::Leaf && b is GhostShape::Leaf {
+        al = a as GhostShape::Leaf;
+        bl = b as GhostShape::Leaf;
+        return al.ghostVal = bl.ghostVal && al.ghostTy = bl.ghostTy;
+    };
+    if a is GhostShape::FnVal && b is GhostShape::FnVal {
+        fa = a as GhostShape::FnVal;
+        fb = b as GhostShape::FnVal;
+        if size(&fa.targets) != size(&fb.targets) { return false; };
+        for i in 0..size(&fa.targets) {
+            if i < size(&fa.targets) && i < size(&fb.targets) && get(&fa.targets, i) != get(&fb.targets, i) { return false; };
+        };
+        return true;
+    };
+    if a is GhostShape::Tuple && b is GhostShape::Tuple {
+        ta = a as GhostShape::Tuple;
+        tb = b as GhostShape::Tuple;
+        if size(&ta.elems) != size(&tb.elems) { return false; };
+        for i in 0..size(&ta.elems) {
+            if i < size(&ta.elems) && i < size(&tb.elems) && !sameGhostShape(&get(ta.elems, i), &get(tb.elems, i)) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+fn mergeOuterShapes(outer: HashMap<String, GhostShape>, branch: &HashMap<String, GhostShape>, shadowed: &HashSet<String>) -> (HashMap<String, GhostShape>, Bool) ~ {
+    changed = false;
+    ks = outer.keys();
+    for i in 0..size(&ks) {
+        if i < size(&ks) {
+            k = &get(ks, i);
+            if !HashSet::contains(shadowed, k) {
+                bi = branch.lookupIndex(k);
+                if bi >= 0 {
+                    oi = outer.lookupIndex(k);
+                    if oi >= 0 {
+                        cur = clone(*outer.valueRefAt(oi));
+                        joined = joinGhostShape(&cur, branch.valueRefAt(bi));
+                        if !sameGhostShape(&cur, &joined) {
+                            outer.insert(clone(*k), joined);
+                            changed = true;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return (outer, changed);
+};
 
-struct GhostRes { pub err: String, pub isGhost: Bool, pub gVars: HashSet<String>, pub rVars: HashSet<String> };
+struct GhostRes { pub err: String, pub isGhost: Bool, pub shape: GhostShape, pub gVars: HashSet<String>, pub rVars: HashSet<String>, pub varShapes: HashMap<String, GhostShape>, pub shadowed: HashSet<String> };
 impl Clone for GhostRes { };
-fn gOk(isGhost: Bool, gVars: HashSet<String>, rVars: HashSet<String>) -> GhostRes ~ {
-    return GhostRes { err: String::new(), isGhost: isGhost, gVars: gVars, rVars: rVars };
+fn gOk(isGhost: Bool, gVars: HashSet<String>, rVars: HashSet<String>, varShapes: HashMap<String, GhostShape>) -> GhostRes ~ {
+    return GhostRes { err: String::new(), isGhost: isGhost, shape: gsLeaf(isGhost), gVars: gVars, rVars: rVars, varShapes: varShapes, shadowed: HashSet::new() };
 };
-fn gErr(msg: String, gVars: HashSet<String>, rVars: HashSet<String>) -> GhostRes ~ {
-    return GhostRes { err: msg, isGhost: false, gVars: gVars, rVars: rVars };
+fn gOkShape(isGhost: Bool, shape: GhostShape, gVars: HashSet<String>, rVars: HashSet<String>, varShapes: HashMap<String, GhostShape>) -> GhostRes ~ {
+    return GhostRes { err: String::new(), isGhost: isGhost, shape: shape, gVars: gVars, rVars: rVars, varShapes: varShapes, shadowed: HashSet::new() };
 };
-fn checkGhostStmts(st: &St, inGhostFn: Bool, returnsGhost: Bool, stmts: &List<Int>, gVars0: HashSet<String>, rVars0: HashSet<String>) -> GhostRes ~ {
+fn gErr(msg: String, gVars: HashSet<String>, rVars: HashSet<String>, varShapes: HashMap<String, GhostShape>) -> GhostRes ~ {
+    return GhostRes { err: msg, isGhost: false, shape: gsLeaf(false), gVars: gVars, rVars: rVars, varShapes: varShapes, shadowed: HashSet::new() };
+};
+fn checkGhostStmts(st: &St, inGhostFn: Bool, retTy: Int, stmts: &List<Int>, gVars0: HashSet<String>, rVars0: HashSet<String>) -> GhostRes ~ {
+    return checkGhostStmtsWith(st, inGhostFn, retTy, stmts, gVars0, rVars0, HashMap::new());
+};
+fn checkGhostStmtsWith(st: &St, inGhostFn: Bool, retTy: Int, stmts: &List<Int>, gVars0: HashSet<String>, rVars0: HashSet<String>, varShapes0: HashMap<String, GhostShape>) -> GhostRes ~ {
     gVars = gVars0;
     rVars = rVars0;
+    varShapes = varShapes0;
+    shadowed = HashSet::new();
     for s in stmts {
         stmt = stmtOf(st, s);
         if stmt is AstStatement::ValidationStatement || stmt is AstStatement::AxiomDef || stmt is AstStatement::ProofDef
@@ -84,168 +469,234 @@ fn checkGhostStmts(st: &St, inGhostFn: Bool, returnsGhost: Bool, stmts: &List<In
             a = stmt as AstStatement::Assign;
             if functionValue(st, a.e) < 0 {
                 vname = nameText(&st.nodes, a.n);
-                er = checkGhostExpr(st, inGhostFn, returnsGhost, a.e, gVars, rVars);
+                er = checkGhostExpr(st, inGhostFn, retTy, a.e, gVars, rVars, varShapes);
                 if size(&er.err.bytes) > 0 { return er; };
                 gVars = er.gVars;
                 rVars = er.rVars;
+                varShapes = er.varShapes;
                 if !inGhostFn {
                     if er.isGhost {
                         if HashSet::contains(&rVars, &vname) {
-                            return gErr(String::fromStr("a ghost value cannot flow into a runtime variable"), gVars, rVars);
+                            return gErr(String::fromStr("a ghost value cannot flow into a runtime variable"), gVars, rVars, varShapes);
                         };
                         gVars.insert(clone(vname));
                     } else {
+                        if HashSet::contains(&rVars, &vname) && shapeAnyGhost(&er.shape) {
+                            prevIdx = varShapes.lookupIndex(&vname);
+                            prevShape = if prevIdx >= 0 { clone(*varShapes.valueRefAt(prevIdx)) } else { ghostShapeOfTy(st, scopeLookup(st, &vname), 0) };
+                            if ghostLeaksIntoShape(&er.shape, &prevShape, 0) {
+                                return gErr(String::fromStr("a ghost value cannot flow into a runtime variable"), gVars, rVars, varShapes);
+                            };
+                        };
                         if !HashSet::contains(&gVars, &vname) {
                             rVars.insert(clone(vname));
                         };
                     };
-                    // Mark tuple temps produced by AllocPair/TakePair/ResizePair so `.1` (Block<T>) stays ghost.
-                    aex = exprOf(st, a.e);
-                    if aex is AstExpression::F {
-                        ahk = headKey(st, (aex as AstExpression::F).f);
-                        if ahk.same("AllocPair") || ahk.same("TakePair") || ahk.same("ResizePair") || ahk.same("CellNewPair") || ahk.same("CellReplacePair") {
-                            gVars.insert(catStrS("$pair:", vname));
-                        };
-                    };
                 };
+                varShapes.insert(clone(vname), er.shape);
             };
         } else if stmt is AstStatement::Let {
             a = stmt as AstStatement::Let;
             vname = nameText(&st.nodes, a.n);
-            er = checkGhostExpr(st, inGhostFn, returnsGhost, a.e, gVars, rVars);
+            er = checkGhostExpr(st, inGhostFn, retTy, a.e, gVars, rVars, varShapes);
             if size(&er.err.bytes) > 0 { return er; };
             gVars = er.gVars;
             rVars = er.rVars;
+            varShapes = er.varShapes;
+            shadowed.insert(clone(vname));
+            varShapes.insert(clone(vname), er.shape);
             if !inGhostFn {
-                if er.isGhost { gVars.insert(vname); } else { rVars.insert(vname); };
+                if er.isGhost { rVars.remove(&vname); gVars.insert(vname); } else { gVars.remove(&vname); rVars.insert(vname); };
             };
         } else if stmt is AstStatement::AssignDeref {
             a = stmt as AstStatement::AssignDeref;
-            er1 = checkGhostExpr(st, inGhostFn, returnsGhost, a.a, gVars, rVars);
+            er1 = checkGhostExpr(st, inGhostFn, retTy, a.a, gVars, rVars, varShapes);
             if size(&er1.err.bytes) > 0 { return er1; };
-            er2 = checkGhostExpr(st, inGhostFn, returnsGhost, a.b, er1.gVars, er1.rVars);
+            er2 = checkGhostExpr(st, inGhostFn, retTy, a.b, er1.gVars, er1.rVars, er1.varShapes);
             if size(&er2.err.bytes) > 0 { return er2; };
             gVars = er2.gVars;
             rVars = er2.rVars;
+            varShapes = er2.varShapes;
             if derefRoot(st, a.a) >= 0 {
                 if inGhostFn {
-                    return gErr(String::fromStr("a ghost function cannot write through a mutable reference"), gVars, rVars);
+                    return gErr(String::fromStr("a ghost function cannot write through a mutable reference"), gVars, rVars, varShapes);
                 };
-                if er1.isGhost || er2.isGhost {
-                    return gErr(String::fromStr("a ghost value cannot be written through a runtime reference"), gVars, rVars);
+                lhsTyD = ghostExprStaticTy(st, a.a);
+                leaksD = if lhsTyD >= 0 { ghostLeaksIntoTy(st, &er2.shape, lhsTyD, 0) } else { shapeAnyGhost(&er2.shape) };
+                if er1.isGhost || er2.isGhost || leaksD {
+                    return gErr(String::fromStr("a ghost value cannot be written through a runtime reference"), gVars, rVars, varShapes);
                 };
             } else {
-                if !inGhostFn && !er1.isGhost && er2.isGhost {
-                    return gErr(String::fromStr("a ghost value cannot be assigned to a runtime field"), gVars, rVars);
+                lhsTyF = ghostExprStaticTy(st, a.a);
+                leaksF = if lhsTyF >= 0 { ghostLeaksIntoTy(st, &er2.shape, lhsTyF, 0) } else { er2.isGhost || shapeAnyGhost(&er2.shape) };
+                if !inGhostFn && !er1.isGhost && (er2.isGhost || leaksF) {
+                    return gErr(String::fromStr("a ghost value cannot be assigned to a runtime field"), gVars, rVars, varShapes);
                 };
             };
         } else if stmt is AstStatement::Return {
-            er = checkGhostExpr(st, inGhostFn, returnsGhost, (stmt as AstStatement::Return).e, gVars, rVars);
+            er = checkGhostExpr(st, inGhostFn, retTy, (stmt as AstStatement::Return).e, gVars, rVars, varShapes);
             if size(&er.err.bytes) > 0 { return er; };
             gVars = er.gVars;
             rVars = er.rVars;
-            if !inGhostFn && er.isGhost && !returnsGhost {
-                return gErr(String::fromStr("a ghost value cannot be returned from a runtime function"), gVars, rVars);
+            varShapes = er.varShapes;
+            if !inGhostFn && ghostLeaksIntoTy(st, &er.shape, retTy, 0) {
+                return gErr(String::fromStr("a ghost value cannot be returned from a runtime function"), gVars, rVars, varShapes);
             };
         } else if stmt is AstStatement::Block {
             bxs = listItems(&st.nodes, (stmt as AstStatement::Block).xs);
-            br = checkGhostStmts(st, inGhostFn, returnsGhost, &bxs, clone(gVars), clone(rVars));
+            br = checkGhostStmtsWith(st, inGhostFn, retTy, &bxs, clone(gVars), clone(rVars), clone(varShapes));
             if size(&br.err.bytes) > 0 { return br; };
+            (varShapes, ignoredBlkChg) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
         } else if stmt is AstStatement::If {
             a = stmt as AstStatement::If;
-            cr = checkGhostExpr(st, inGhostFn, returnsGhost, a.e, gVars, rVars);
+            cr = checkGhostExpr(st, inGhostFn, retTy, a.e, gVars, rVars, varShapes);
             if size(&cr.err.bytes) > 0 { return cr; };
             gVars = cr.gVars;
             rVars = cr.rVars;
+            varShapes = cr.varShapes;
             if !inGhostFn && cr.isGhost {
-                return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars);
+                return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars, varShapes);
             };
             axs = listItems(&st.nodes, a.a);
-            yr = checkGhostStmts(st, inGhostFn, returnsGhost, &axs, clone(gVars), clone(rVars));
+            yr = checkGhostStmtsWith(st, inGhostFn, retTy, &axs, clone(gVars), clone(rVars), clone(varShapes));
             if size(&yr.err.bytes) > 0 { return yr; };
             bxs = listItems(&st.nodes, a.b);
-            nr = checkGhostStmts(st, inGhostFn, returnsGhost, &bxs, clone(gVars), clone(rVars));
+            nr = checkGhostStmtsWith(st, inGhostFn, retTy, &bxs, clone(gVars), clone(rVars), clone(varShapes));
             if size(&nr.err.bytes) > 0 { return nr; };
-        } else if stmt is AstStatement::LoopStep {
-            step = [(stmt as AstStatement::LoopStep).s];
-            sr = checkGhostStmts(st, inGhostFn, returnsGhost, &step, gVars, rVars);
-            if size(&sr.err.bytes) > 0 { return sr; };
-            gVars = sr.gVars;
-            rVars = sr.rVars;
-        } else if stmt is AstStatement::With {
-            body = listItems(&st.nodes, (stmt as AstStatement::With).xs);
-            br = checkGhostStmts(st, inGhostFn, returnsGhost, &body, clone(gVars), clone(rVars));
-            if size(&br.err.bytes) > 0 { return br; };
-        } else if stmt is AstStatement::PackLoop {
-            body = listItems(&st.nodes, (stmt as AstStatement::PackLoop).xs);
-            br = checkGhostStmts(st, inGhostFn, returnsGhost, &body, clone(gVars), clone(rVars));
-            if size(&br.err.bytes) > 0 { return br; };
+            (varShapes, ignoredYChg) = mergeOuterShapes(varShapes, &yr.varShapes, &yr.shadowed);
+            (varShapes, ignoredNChg) = mergeOuterShapes(varShapes, &nr.varShapes, &nr.shadowed);
         } else if stmt is AstStatement::While {
             a = stmt as AstStatement::While;
-            cr = checkGhostExpr(st, inGhostFn, returnsGhost, a.e, gVars, rVars);
+            cr = checkGhostExpr(st, inGhostFn, retTy, a.e, gVars, rVars, varShapes);
             if size(&cr.err.bytes) > 0 { return cr; };
             gVars = cr.gVars;
             rVars = cr.rVars;
+            varShapes = cr.varShapes;
             if !inGhostFn && cr.isGhost {
-                return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars);
+                return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars, varShapes);
             };
             wxs = listItems(&st.nodes, a.xs);
-            br = checkGhostStmts(st, inGhostFn, returnsGhost, &wxs, clone(gVars), clone(rVars));
+            br = checkGhostStmtsWith(st, inGhostFn, retTy, &wxs, clone(gVars), clone(rVars), clone(varShapes));
             if size(&br.err.bytes) > 0 { return br; };
+            (varShapes, wChanged) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
+            if wChanged {
+                cr2 = checkGhostExpr(st, inGhostFn, retTy, a.e, gVars, rVars, varShapes);
+                if size(&cr2.err.bytes) > 0 { return cr2; };
+                gVars = cr2.gVars;
+                rVars = cr2.rVars;
+                varShapes = cr2.varShapes;
+                if !inGhostFn && cr2.isGhost {
+                    return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars, varShapes);
+                };
+                br2 = checkGhostStmtsWith(st, inGhostFn, retTy, &wxs, clone(gVars), clone(rVars), clone(varShapes));
+                if size(&br2.err.bytes) > 0 { return br2; };
+                (varShapes, ignoredW2) = mergeOuterShapes(varShapes, &br2.varShapes, &br2.shadowed);
+            };
+        } else if stmt is AstStatement::LoopStep {
+            step = [(stmt as AstStatement::LoopStep).s];
+            sr = checkGhostStmtsWith(st, inGhostFn, retTy, &step, gVars, rVars, varShapes);
+            if size(&sr.err.bytes) > 0 { return sr; };
+            dSh = unionShadowed(&mut shadowed, &sr.shadowed);
+            gVars = sr.gVars;
+            rVars = sr.rVars;
+            varShapes = sr.varShapes;
+        } else if stmt is AstStatement::With {
+            body = listItems(&st.nodes, (stmt as AstStatement::With).xs);
+            br = checkGhostStmtsWith(st, inGhostFn, retTy, &body, clone(gVars), clone(rVars), clone(varShapes));
+            if size(&br.err.bytes) > 0 { return br; };
+            (varShapes, ignoredWithChg) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
+        } else if stmt is AstStatement::PackLoop {
+            body = listItems(&st.nodes, (stmt as AstStatement::PackLoop).xs);
+            br = checkGhostStmtsWith(st, inGhostFn, retTy, &body, clone(gVars), clone(rVars), clone(varShapes));
+            if size(&br.err.bytes) > 0 { return br; };
+            (varShapes, pChanged) = mergeOuterShapes(varShapes, &br.varShapes, &br.shadowed);
+            if pChanged {
+                br2 = checkGhostStmtsWith(st, inGhostFn, retTy, &body, clone(gVars), clone(rVars), clone(varShapes));
+                if size(&br2.err.bytes) > 0 { return br2; };
+                (varShapes, ignoredP2) = mergeOuterShapes(varShapes, &br2.varShapes, &br2.shadowed);
+            };
         } else if stmt is AstStatement::MatchPlan {
             mp = stmt as AstStatement::MatchPlan;
-            pr = checkGhostMatchPlan(st, inGhostFn, returnsGhost, mp.setup, mp.plan, clone(gVars), clone(rVars));
+            pr = checkGhostMatchPlan(st, inGhostFn, retTy, mp.setup, mp.plan, clone(gVars), clone(rVars), clone(varShapes));
             if size(&pr.err.bytes) > 0 { return pr; };
+            let armShapes: List<HashMap<String, GhostShape>> = [];
+            let armShadowed: List<HashSet<String>> = [];
             for armNode in listItems(&st.nodes, mp.arms) {
-                ar = checkGhostStmts(st, inGhostFn, returnsGhost, [armNode], clone(pr.gVars), clone(pr.rVars));
+                ar = checkGhostStmtsWith(st, inGhostFn, retTy, [armNode], clone(pr.gVars), clone(pr.rVars), clone(pr.varShapes));
                 if size(&ar.err.bytes) > 0 { return ar; };
+                armShapes.push(ar.varShapes);
+                armShadowed.push(ar.shadowed);
             };
-            if !mp.wrapped { gVars = pr.gVars; rVars = pr.rVars; };
+            if !mp.wrapped {
+                dShM = unionShadowed(&mut shadowed, &pr.shadowed);
+                gVars = pr.gVars;
+                rVars = pr.rVars;
+                varShapes = pr.varShapes;
+            };
+            for ai in 0..size(&armShapes) {
+                if ai < size(&armShapes) && ai < size(&armShadowed) {
+                    (varShapes, ignoredArmChg) = mergeOuterShapes(varShapes, &get(armShapes, ai), &get(armShadowed, ai));
+                };
+            };
         } else if stmt is AstStatement::LetElsePlan {
             le = stmt as AstStatement::LetElsePlan;
-            pr = checkGhostMatchPlan(st, inGhostFn, returnsGhost, le.setup, le.plan, clone(gVars), clone(rVars));
+            pr = checkGhostMatchPlan(st, inGhostFn, retTy, le.setup, le.plan, clone(gVars), clone(rVars), clone(varShapes));
             if size(&pr.err.bytes) > 0 { return pr; };
             oxs = listItems(&st.nodes, le.otherwise);
-            or = checkGhostStmts(st, inGhostFn, returnsGhost, &oxs, clone(pr.gVars), clone(pr.rVars));
+            or = checkGhostStmtsWith(st, inGhostFn, retTy, &oxs, clone(pr.gVars), clone(pr.rVars), clone(pr.varShapes));
             if size(&or.err.bytes) > 0 { return or; };
+            dShL = unionShadowed(&mut shadowed, &pr.shadowed);
             bxs = listItems(&st.nodes, le.binders);
-            br = checkGhostStmts(st, inGhostFn, returnsGhost, &bxs, pr.gVars, pr.rVars);
+            br = checkGhostStmtsWith(st, inGhostFn, retTy, &bxs, pr.gVars, pr.rVars, pr.varShapes);
             if size(&br.err.bytes) > 0 { return br; };
+            dShB = unionShadowed(&mut shadowed, &br.shadowed);
             gVars = br.gVars;
             rVars = br.rVars;
+            varShapes = br.varShapes;
         };
     };
-    return gOk(false, gVars, rVars);
+    return GhostRes { err: String::new(), isGhost: false, shape: gsLeaf(false), gVars: gVars, rVars: rVars, varShapes: varShapes, shadowed: shadowed };
 };
-fn checkGhostMatchPlan(st: &St, inGhostFn: Bool, returnsGhost: Bool, setup: Int, plan: Int, gVars0: HashSet<String>, rVars0: HashSet<String>) -> GhostRes ~ {
+fn unionShadowed(into: &mut HashSet<String>, from: &HashSet<String>) -> Int writes(into) ~ {
+    for i in 0..from.size() {
+        if i < from.size() { (*into).insertBorrowed(from.elementRef(i)); };
+    };
+    return 0;
+};
+fn checkGhostMatchPlan(st: &St, inGhostFn: Bool, retTy: Int, setup: Int, plan: Int, gVars0: HashSet<String>, rVars0: HashSet<String>, varShapes0: HashMap<String, GhostShape>) -> GhostRes ~ {
     sxs = listItems(&st.nodes, setup);
-    sr = checkGhostStmts(st, inGhostFn, returnsGhost, &sxs, clone(gVars0), clone(rVars0));
+    sr = checkGhostStmtsWith(st, inGhostFn, retTy, &sxs, gVars0, rVars0, varShapes0);
     if size(&sr.err.bytes) > 0 { return sr; };
     gVars = sr.gVars;
     rVars = sr.rVars;
+    varShapes = sr.varShapes;
+    shadowed = sr.shadowed;
     for sid in decisionSteps(&st.nodes, plan) {
         snd = nodeIn(&st.nodes, sid);
         if snd is AstNode::DecisionBind {
-            br = checkGhostStmts(st, inGhostFn, returnsGhost, [(snd as AstNode::DecisionBind).stmt], gVars, rVars);
+            br = checkGhostStmtsWith(st, inGhostFn, retTy, [(snd as AstNode::DecisionBind).stmt], gVars, rVars, varShapes);
             if size(&br.err.bytes) > 0 { return br; };
+            dSh = unionShadowed(&mut shadowed, &br.shadowed);
             gVars = br.gVars;
             rVars = br.rVars;
+            varShapes = br.varShapes;
         } else if snd is AstNode::DecisionSwitch {
             for cid in decisionCases(&st.nodes, (snd as AstNode::DecisionSwitch).cases) {
                 cnd = nodeIn(&st.nodes, cid);
                 if cnd is AstNode::DecisionCase {
-                    cr = checkGhostExpr(st, inGhostFn, returnsGhost, (cnd as AstNode::DecisionCase).test, gVars, rVars);
+                    cr = checkGhostExpr(st, inGhostFn, retTy, (cnd as AstNode::DecisionCase).test, gVars, rVars, varShapes);
                     if size(&cr.err.bytes) > 0 { return cr; };
                     gVars = cr.gVars;
                     rVars = cr.rVars;
+                    varShapes = cr.varShapes;
                     if !inGhostFn && cr.isGhost {
-                        return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars);
+                        return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars, varShapes);
                     };
                 };
             };
         };
     };
-    return gOk(false, gVars, rVars);
+    return GhostRes { err: String::new(), isGhost: false, shape: gsLeaf(false), gVars: gVars, rVars: rVars, varShapes: varShapes, shadowed: shadowed };
 };
 fn staticDerefTarget(st: &St, t: Int) -> Int ~ {
     x = tyAt(st, t);
@@ -329,7 +780,23 @@ fn ghostExprStaticTy(st: &St, e: Int) -> Int ~ {
     ex = exprOf(st, e);
     if ex is AstExpression::Var {
         vn = nameText(&st.nodes, (ex as AstExpression::Var).n);
-        return scopeLookup(st, &vn);
+        lty = scopeLookup(st, &vn);
+        if lty >= 0 { return lty; };
+        fIdx = st.fns.lookupIndex(&vn);
+        if fIdx >= 0 { return *st.fns.valueRefAt(fIdx); };
+        return 0 - 1;
+    };
+    if ex is AstExpression::Ascribed {
+        return ghostExprStaticTy(st, (ex as AstExpression::Ascribed).e);
+    };
+    if ex is AstExpression::IfExpr {
+        ie = ex as AstExpression::IfExpr;
+        ta = ghostExprStaticTy(st, ie.a);
+        if ta >= 0 { return ta; };
+        return ghostExprStaticTy(st, ie.b);
+    };
+    if ex is AstExpression::BlockExpr {
+        return ghostExprStaticTy(st, (ex as AstExpression::BlockExpr).e);
     };
     if ex is AstExpression::TupleIndex {
         ti = ex as AstExpression::TupleIndex;
@@ -433,110 +900,170 @@ fn isGhostFnInSt(st: &St, name: &String) -> Bool ~ {
     };
     return false;
 };
-fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: HashSet<String>, rVars0: HashSet<String>) -> GhostRes ~ {
+fn checkFnValTargets(st: &St, inGhostFn: Bool, targets: &List<String>, argShapes: &List<GhostShape>) -> (Bool, String, Bool, GhostShape) ~ {
+    matched = false;
+    retGhost = false;
+    retShape = gsLeaf(false);
+    for ti in 0..size(targets) {
+        if ti < size(targets) {
+            tname = &get(*targets, ti);
+            tShape = ghostShapeOfFn(st, tname);
+            if isGhostFnInSt(st, tname) {
+                matched = true;
+                retGhost = true;
+                tsG = markShapeGhost(&tShape);
+                retShape = joinGhostShape(&retShape, &tsG);
+            } else {
+                (tOk, tPts, tRet) = fnParamTysAndRet(st, tname);
+                if tOk {
+                    matched = true;
+                    if !inGhostFn {
+                        pi = 0;
+                        while pi < size(argShapes) && pi < size(&tPts) [{ affirm pi >= 0; }] ~ {
+                            if ghostLeaksIntoTy(st, &get(*argShapes, pi), get(&tPts, pi), 0) {
+                                return (true, String::fromStr("a ghost value cannot be passed to a runtime parameter"), false, gsLeaf(false));
+                            };
+                            pi = pi + 1;
+                        };
+                    };
+                    if isGhostTy(st, tRet) { retGhost = true; };
+                    retShape = joinGhostShape(&retShape, &tShape);
+                };
+            };
+        };
+    };
+    return (matched, String::new(), retGhost || shapeAllGhost(&retShape), retShape);
+};
+fn checkGhostExpr(st: &St, inGhostFn: Bool, retTy: Int, e: Int, gVars0: HashSet<String>, rVars0: HashSet<String>, varShapes0: HashMap<String, GhostShape>) -> GhostRes ~ {
     ex = exprOf(st, e);
     if ex is AstExpression::Ascribed {
         ae = ex as AstExpression::Ascribed;
-        inner = checkGhostExpr(st, inGhostFn, returnsGhost, ae.e, gVars0, rVars0);
+        inner = checkGhostExpr(st, inGhostFn, retTy, ae.e, gVars0, rVars0, varShapes0);
         if size(&inner.err.bytes) > 0 { return inner; };
         tyc = codecTypeAt(&st.nodes, ae.ty);
-        if tyc is Type::TBlock { return gOk(true, inner.gVars, inner.rVars); };
-        if tyc is Type::TNamed {
-            tnBase = clone((tyc as Type::TNamed).base);
-            if HashSet::contains(&st.ghostTypes, &tnBase) { return gOk(true, inner.gVars, inner.rVars); };
-        };
-        return inner;
+        ascShape = ghostShapeOfCodecTy(st, &tyc, 0);
+        joined = joinGhostShape(&inner.shape, &ascShape);
+        return gOkShape(inner.isGhost || shapeAllGhost(&joined), joined, inner.gVars, inner.rVars, inner.varShapes);
     };
     if ex is AstExpression::Rebind {
-        return checkGhostExpr(st, inGhostFn, returnsGhost, (ex as AstExpression::Rebind).e, gVars0, rVars0);
+        return checkGhostExpr(st, inGhostFn, retTy, (ex as AstExpression::Rebind).e, gVars0, rVars0, varShapes0);
     };
     if ex is AstExpression::Var {
         vn = nameText(&st.nodes, (ex as AstExpression::Var).n);
         isG = HashSet::contains(&gVars0, &vn) || isGhostFnInSt(st, &vn);
-        return gOk(isG, gVars0, rVars0);
+        vsIdx = varShapes0.lookupIndex(&vn);
+        sh = if vsIdx >= 0 {
+            clone(*varShapes0.valueRefAt(vsIdx))
+        } else {
+            stTy = scopeLookup(st, &vn);
+            if stTy >= 0 {
+                (locFnOk, ignoredLPts, ignoredLRet) = fnSigFromTy(st, stTy);
+                if locFnOk { GhostShape::FnVal { targets: [clone(vn)] } } else { ghostShapeOfTy(st, stTy, 0) }
+            } else {
+                (isFnVar, ignoredPts, ignoredRet) = fnParamTysAndRet(st, &vn);
+                if isFnVar { GhostShape::FnVal { targets: [clone(vn)] } } else { gsLeaf(isG) }
+            }
+        };
+        if isG { sh = markShapeGhost(&sh); };
+        return gOkShape(isG || shapeAllGhost(&sh), sh, gVars0, rVars0, varShapes0);
     };
     if ex is AstExpression::Val || ex is AstExpression::StringLit {
-        return gOk(false, gVars0, rVars0);
+        return gOk(false, gVars0, rVars0, varShapes0);
     };
     if ex is AstExpression::IfExpr {
         ie = ex as AstExpression::IfExpr;
-        cr = checkGhostExpr(st, inGhostFn, returnsGhost, ie.c, gVars0, rVars0);
+        cr = checkGhostExpr(st, inGhostFn, retTy, ie.c, gVars0, rVars0, varShapes0);
         if size(&cr.err.bytes) > 0 { return cr; };
         if !inGhostFn && cr.isGhost {
-            return gErr(String::fromStr("a ghost value cannot control runtime branching"), cr.gVars, cr.rVars);
+            return gErr(String::fromStr("a ghost value cannot control runtime branching"), cr.gVars, cr.rVars, cr.varShapes);
         };
-        yr = checkGhostExpr(st, inGhostFn, returnsGhost, ie.a, clone(cr.gVars), clone(cr.rVars));
+        yr = checkGhostExpr(st, inGhostFn, retTy, ie.a, clone(cr.gVars), clone(cr.rVars), clone(cr.varShapes));
         if size(&yr.err.bytes) > 0 { return yr; };
-        nr = checkGhostExpr(st, inGhostFn, returnsGhost, ie.b, clone(cr.gVars), clone(cr.rVars));
+        nr = checkGhostExpr(st, inGhostFn, retTy, ie.b, clone(cr.gVars), clone(cr.rVars), clone(cr.varShapes));
         if size(&nr.err.bytes) > 0 { return nr; };
-        return gOk(yr.isGhost || nr.isGhost, cr.gVars, cr.rVars);
+        (vsOut, ignoredY) = mergeOuterShapes(cr.varShapes, &yr.varShapes, &yr.shadowed);
+        (vsOut, ignoredN) = mergeOuterShapes(vsOut, &nr.varShapes, &nr.shadowed);
+        shM = joinGhostShape(&yr.shape, &nr.shape);
+        return gOkShape(yr.isGhost || nr.isGhost || shapeAllGhost(&shM), shM, cr.gVars, cr.rVars, vsOut);
     };
     if ex is AstExpression::BlockExpr {
         be = ex as AstExpression::BlockExpr;
         bxs = listItems(&st.nodes, be.xs);
-        sr = checkGhostStmts(st, inGhostFn, returnsGhost, &bxs, clone(gVars0), clone(rVars0));
+        sr = checkGhostStmtsWith(st, inGhostFn, retTy, &bxs, clone(gVars0), clone(rVars0), clone(varShapes0));
         if size(&sr.err.bytes) > 0 { return sr; };
-        er = checkGhostExpr(st, inGhostFn, returnsGhost, be.e, sr.gVars, sr.rVars);
+        er = checkGhostExpr(st, inGhostFn, retTy, be.e, sr.gVars, sr.rVars, sr.varShapes);
         if size(&er.err.bytes) > 0 { return er; };
-        return gOk(er.isGhost, gVars0, rVars0);
+        (vsOut, ignoredB) = mergeOuterShapes(varShapes0, &er.varShapes, &sr.shadowed);
+        return gOkShape(er.isGhost, er.shape, gVars0, rVars0, vsOut);
     };
     if ex is AstExpression::MatchPlanExpr {
         mp = ex as AstExpression::MatchPlanExpr;
-        pr = checkGhostMatchPlan(st, inGhostFn, returnsGhost, mp.setup, mp.plan, clone(gVars0), clone(rVars0));
+        pr = checkGhostMatchPlan(st, inGhostFn, retTy, mp.setup, mp.plan, clone(gVars0), clone(rVars0), clone(varShapes0));
         if size(&pr.err.bytes) > 0 { return pr; };
         anyGhost = false;
+        firstArm = true;
+        shM = gsLeaf(false);
+        vsOut = varShapes0;
         for armExpr in listItems(&st.nodes, mp.arms) {
-            ar = checkGhostExpr(st, inGhostFn, returnsGhost, armExpr, clone(pr.gVars), clone(pr.rVars));
+            ar = checkGhostExpr(st, inGhostFn, retTy, armExpr, clone(pr.gVars), clone(pr.rVars), clone(pr.varShapes));
             if size(&ar.err.bytes) > 0 { return ar; };
             if ar.isGhost { anyGhost = true; };
+            (vsOut, ignoredMp) = mergeOuterShapes(vsOut, &ar.varShapes, &pr.shadowed);
+            if firstArm { shM = ar.shape; firstArm = false; } else { shM = joinGhostShape(&shM, &ar.shape); };
         };
-        return gOk(anyGhost, gVars0, rVars0);
+        return gOkShape(anyGhost || shapeAllGhost(&shM), shM, gVars0, rVars0, vsOut);
     };
     if ex is AstExpression::TupleLit {
         args = listItems(&st.nodes, (ex as AstExpression::TupleLit).xs);
         gVars = gVars0;
         rVars = rVars0;
+        varShapes = varShapes0;
+        let elems: List<GhostShape> = [];
         allG = size(&args) > 0;
         for a in &args {
-            ar = checkGhostExpr(st, inGhostFn, returnsGhost, a, gVars, rVars);
+            ar = checkGhostExpr(st, inGhostFn, retTy, a, gVars, rVars, varShapes);
             if size(&ar.err.bytes) > 0 { return ar; };
             gVars = ar.gVars;
             rVars = ar.rVars;
+            varShapes = ar.varShapes;
+            elems.push(ar.shape);
             if !ar.isGhost { allG = false; };
         };
-        return gOk(allG, gVars, rVars);
+        return gOkShape(allG, GhostShape::Tuple { elems: elems }, gVars, rVars, varShapes);
     };
     if ex is AstExpression::TupleIndex {
         ti = ex as AstExpression::TupleIndex;
-        tr = checkGhostExpr(st, inGhostFn, returnsGhost, ti.target, gVars0, rVars0);
+        tr = checkGhostExpr(st, inGhostFn, retTy, ti.target, gVars0, rVars0, varShapes0);
         if size(&tr.err.bytes) > 0 { return tr; };
-        if !tr.isGhost && ti.index = 1 {
-            tex = exprOf(st, ti.target);
-            if tex is AstExpression::Var {
-                pKey = catStrS("$pair:", nameText(&st.nodes, (tex as AstExpression::Var).n));
-                if HashSet::contains(&tr.gVars, &pKey) { return gOk(true, tr.gVars, tr.rVars); };
+        elemShape = shapeIndex(&tr.shape, ti.index);
+        if tr.isGhost { elemShape = markShapeGhost(&elemShape); };
+        if !(tr.shape is GhostShape::Tuple) {
+            tt = ghostExprStaticTy(st, e);
+            if tt >= 0 {
+                stShape = ghostShapeOfTy(st, tt, 0);
+                elemShape = joinGhostShape(&elemShape, &stShape);
             };
         };
-        if !tr.isGhost {
-            tt = ghostExprStaticTy(st, e);
-            if tt >= 0 && isGhostTy(st, tt) { return gOk(true, tr.gVars, tr.rVars); };
-        };
-        return tr;
+        return gOkShape(shapeAllGhost(&elemShape), elemShape, tr.gVars, tr.rVars, tr.varShapes);
     };
     if ex is AstExpression::F {
         call = ex as AstExpression::F;
         args = listItems(&st.nodes, call.xs);
         gVars = gVars0;
         rVars = rVars0;
-        let argGhosts: List<Bool> = [];
+        varShapes = varShapes0;
+        let argShapes: List<GhostShape> = [];
         anyArgGhost = false;
+        anyArgHasGhost = false;
         for a in &args {
-            ar = checkGhostExpr(st, inGhostFn, returnsGhost, a, gVars, rVars);
+            ar = checkGhostExpr(st, inGhostFn, retTy, a, gVars, rVars, varShapes);
             if size(&ar.err.bytes) > 0 { return ar; };
             gVars = ar.gVars;
             rVars = ar.rVars;
-            argGhosts.push(ar.isGhost);
+            varShapes = ar.varShapes;
             if ar.isGhost { anyArgGhost = true; };
+            if ar.isGhost || shapeAnyGhost(&ar.shape) { anyArgHasGhost = true; };
+            argShapes.push(ar.shape);
         };
         fex = exprOf(st, call.f);
         if fex is AstExpression::Val {
@@ -554,59 +1081,72 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: 
                             if cIdx >= 0 {
                                 ci = st.ctors.valueRefAt(cIdx);
                                 if HashSet::contains(&st.ghostTypes, &(*ci).owner) {
-                                    return gOk(true, gVars, rVars);
+                                    return gOkShape(true, gsTypedLeaf(true, true), gVars, rVars, varShapes);
                                 };
                                 allFieldsG = size(&(*ci).types) > 0;
                                 fi = 0;
-                                while fi < size(&argGhosts) && fi < size(&(*ci).types) [{ affirm fi >= 0; }] ~ {
-                                    fIsG = isGhostTy(st, get(&(*ci).types, fi));
-                                    if !fIsG { allFieldsG = false; };
-                                    if !inGhostFn && get(&argGhosts, fi) && !fIsG {
-                                        return gErr(String::fromStr("a ghost value cannot be stored in a runtime field"), gVars, rVars);
+                                while fi < size(&argShapes) && fi < size(&(*ci).types) [{ affirm fi >= 0; }] ~ {
+                                    fTy = get(&(*ci).types, fi);
+                                    if !isGhostTy(st, fTy) { allFieldsG = false; };
+                                    if !inGhostFn && ghostLeaksIntoTy(st, &get(argShapes, fi), fTy, 0) {
+                                        return gErr(String::fromStr("a ghost value cannot be stored in a runtime field"), gVars, rVars, varShapes);
                                     };
                                     fi = fi + 1;
                                 };
-                                return gOk(allFieldsG, gVars, rVars);
+                                return gOkShape(allFieldsG, gsTypedLeaf(allFieldsG, allFieldsG), gVars, rVars, varShapes);
                             };
-                            return gOk(HashSet::contains(&st.ghostTypes, &cname), gVars, rVars);
+                            isGhC = HashSet::contains(&st.ghostTypes, &cname);
+                            return gOkShape(isGhC, gsTypedLeaf(isGhC, isGhC), gVars, rVars, varShapes);
                         };
                         if bv is AstBuiltin::FieldBuiltin {
                             fb = bv as AstBuiltin::FieldBuiltin;
                             fname = nameText(&st.nodes, fb.n);
                             fTyG = fieldIsGhostType(st, fb.owner, &fname);
-                            if !fTyG && size(&args) = 1 {
-                                rTy = ghostExprStaticTy(st, get(&args, 0));
-                                ft = fieldTypeInStaticTy(st, rTy, &fname);
-                                if ft >= 0 && isGhostTy(st, ft) { fTyG = true; };
-                            };
-                            if !fTyG && fname.eqStr("1") && size(&args) = 1 {
-                                arg0ex = exprOf(st, get(&args, 0));
-                                if arg0ex is AstExpression::Var {
-                                    pKey = catStrS("$pair:", nameText(&st.nodes, (arg0ex as AstExpression::Var).n));
-                                    if HashSet::contains(&gVars, &pKey) { fTyG = true; };
+                            fShape = gsTypedLeaf(anyArgGhost || fTyG, fTyG);
+                            if size(&args) = 1 {
+                                idxOpt = parseInt(&fname).out;
+                                if idxOpt is Option::Some && get(&argShapes, 0) is GhostShape::Tuple {
+                                    tidx = (idxOpt as Option::Some).value;
+                                    a0Sh = shapeIndex(&get(argShapes, 0), tidx);
+                                    fShape = joinGhostShape(&fShape, &a0Sh);
+                                } else {
+                                    rTy = ghostExprStaticTy(st, get(&args, 0));
+                                    ft = fieldTypeInStaticTy(st, rTy, &fname);
+                                    if ft >= 0 {
+                                        stSh = ghostShapeOfTy(st, ft, 0);
+                                        fShape = joinGhostShape(&fShape, &stSh);
+                                    };
+                                    if idxOpt is Option::Some {
+                                        tidx = (idxOpt as Option::Some).value;
+                                        a0Sh = shapeIndex(&get(argShapes, 0), tidx);
+                                        fShape = joinGhostShape(&fShape, &a0Sh);
+                                    };
                                 };
                             };
-                            return gOk(anyArgGhost || fTyG, gVars, rVars);
+                            return gOkShape(shapeAllGhost(&fShape), fShape, gVars, rVars, varShapes);
                         };
                         if bv is AstBuiltin::Project {
                             pb = bv as AstBuiltin::Project;
                             cname = nameText(&st.nodes, pb.n);
                             fname = nameText(&st.nodes, pb.f);
-                            fTyG = false;
+                            pShape = gsLeaf(anyArgGhost);
                             cIdx = st.ctors.lookupIndex(&cname);
                             if cIdx >= 0 {
                                 ci = st.ctors.valueRefAt(cIdx);
-                                if HashSet::contains(&st.ghostTypes, &(*ci).owner) { fTyG = true; };
+                                if HashSet::contains(&st.ghostTypes, &(*ci).owner) { pShape = markShapeGhost(&pShape); };
                                 fi = 0;
                                 while fi < size(&(*ci).names) && fi < size(&(*ci).types) [{ affirm fi >= 0; }] ~ {
-                                    if get(&(*ci).names, fi) = fname && isGhostTy(st, get(&(*ci).types, fi)) { fTyG = true; };
+                                    if get(&(*ci).names, fi) = fname {
+                                        ftSh = ghostShapeOfTy(st, get(&(*ci).types, fi), 0);
+                                        pShape = joinGhostShape(&pShape, &ftSh);
+                                    };
                                     fi = fi + 1;
                                 };
                             };
-                            return gOk(anyArgGhost || fTyG, gVars, rVars);
+                            return gOkShape(shapeAllGhost(&pShape), pShape, gVars, rVars, varShapes);
                         };
                         if bv is AstBuiltin::Is || bv is AstBuiltin::Cast {
-                            return gOk(anyArgGhost, gVars, rVars);
+                            return gOk(anyArgGhost, gVars, rVars, varShapes);
                         };
                     };
                 };
@@ -616,51 +1156,113 @@ fn checkGhostExpr(st: &St, inGhostFn: Bool, returnsGhost: Bool, e: Int, gVars0: 
         if !hk.isEmpty() {
             hp = headPrim(st, call.f);
             if inGhostFn && hp is Option::Some && isImpureGhostPrim((hp as Option::Some).value) {
-                return gErr(String::fromStr("a ghost function cannot perform runtime side effects"), gVars, rVars);
+                return gErr(String::fromStr("a ghost function cannot perform runtime side effects"), gVars, rVars, varShapes);
             };
-            if hp is Option::Some && isBlockResultPrim((hp as Option::Some).value) { return gOk(true, gVars, rVars); };
-            if hp is Option::Some && isAddrPermPrim((hp as Option::Some).value) { return gOk(false, gVars, rVars); };
-            if !inGhostFn && anyArgGhost && hp is Option::Some && isCollectionPrim((hp as Option::Some).value) {
-                return gErr(String::fromStr("a ghost value cannot be stored in a runtime collection"), gVars, rVars);
+            if size(&argShapes) = 1 && (hk.same("BorrowOf") || hk.same("BorrowMutOf") || hk.same("DerefOf") || hk.same("CloneOf")) {
+                sh0 = clone(get(&argShapes, 0));
+                return gOkShape(shapeAllGhost(&sh0), sh0, gVars, rVars, varShapes);
             };
-            if isPureOpKeyStr(hk) || (hp is Option::Some && isPureOpPrim((hp as Option::Some).value)) { return gOk(anyArgGhost, gVars, rVars); };
-            if !inGhostFn && anyArgGhost {
-                return gErr(String::fromStr("a ghost value cannot be passed to a runtime operation"), gVars, rVars);
+            bShape = ghostShapeOfBuiltin(st, hk);
+            if hp is Option::Some && isBlockResultPrim((hp as Option::Some).value) { return gOkShape(true, markShapeGhost(&bShape), gVars, rVars, varShapes); };
+            if hp is Option::Some && isAddrPermPrim((hp as Option::Some).value) { return gOkShape(shapeAllGhost(&bShape), bShape, gVars, rVars, varShapes); };
+            if !inGhostFn && anyArgHasGhost && hp is Option::Some && isCollectionPrim((hp as Option::Some).value) {
+                return gErr(String::fromStr("a ghost value cannot be stored in a runtime collection"), gVars, rVars, varShapes);
             };
-            return gOk(false, gVars, rVars);
+            if isPureOpKeyStr(hk) || (hp is Option::Some && isPureOpPrim((hp as Option::Some).value)) {
+                outSh = if anyArgGhost { markShapeGhost(&bShape) } else { bShape };
+                return gOkShape(anyArgGhost || shapeAllGhost(&outSh), outSh, gVars, rVars, varShapes);
+            };
+            if !inGhostFn && anyArgHasGhost {
+                return gErr(String::fromStr("a ghost value cannot be passed to a runtime operation"), gVars, rVars, varShapes);
+            };
+            return gOkShape(shapeAllGhost(&bShape), bShape, gVars, rVars, varShapes);
         };
         if fex is AstExpression::Var {
             fname = nameText(&st.nodes, (fex as AstExpression::Var).n);
-            if isGhostFnInSt(st, &fname) {
-                return gOk(true, gVars, rVars);
-            };
-            p5i3 = st.fns.lookupIndex(&fname);
-            if p5i3 >= 0 {
-                ft = tyAt(st, resolve(st, *st.fns.valueRefAt(p5i3)));
-                if ft.kind = TyKind::Forall && size(&ft.args) >= 1 { ft = tyAt(st, resolve(st, get(&ft.args, 0))); };
-                if ft.kind = TyKind::Fn && size(&ft.args) >= 1 {
-                    retTy = get(&ft.args, size(&ft.args) - 1);
-                    if !inGhostFn {
-                        pi = 0;
-                        while pi < size(&argGhosts) && pi + 1 < size(&ft.args) [{ affirm pi >= 0; }] ~ {
-                            if get(&argGhosts, pi) && !isGhostTy(st, get(&ft.args, pi)) {
-                                return gErr(String::fromStr("a ghost value cannot be passed to a runtime parameter"), gVars, rVars);
-                            };
-                            pi = pi + 1;
-                        };
-                    };
-                    return gOk(isGhostTy(st, retTy), gVars, rVars);
+            fnVsIdx = varShapes.lookupIndex(&fname);
+            if fnVsIdx >= 0 {
+                fnVsSh = clone(*varShapes.valueRefAt(fnVsIdx));
+                if fnVsSh is GhostShape::FnVal {
+                    fv1 = fnVsSh as GhostShape::FnVal;
+                    (fvMatched, fvErr, fvGhost, fvShape) = checkFnValTargets(st, inGhostFn, &fv1.targets, &argShapes);
+                    if size(&fvErr.bytes) > 0 { return gErr(fvErr, gVars, rVars, varShapes); };
+                    if fvMatched { return gOkShape(fvGhost, fvShape, gVars, rVars, varShapes); };
                 };
             };
-            if !inGhostFn && anyArgGhost {
+            fShape = ghostShapeOfFn(st, &fname);
+            if isGhostFnInSt(st, &fname) {
+                return gOkShape(true, markShapeGhost(&fShape), gVars, rVars, varShapes);
+            };
+            (fnOk, fnPts, fnRetTy) = fnParamTysAndRet(st, &fname);
+            if fnOk {
+                if !inGhostFn {
+                    pi = 0;
+                    while pi < size(&argShapes) && pi < size(&fnPts) [{ affirm pi >= 0; }] ~ {
+                        if ghostLeaksIntoTy(st, &get(argShapes, pi), get(&fnPts, pi), 0) {
+                            return gErr(String::fromStr("a ghost value cannot be passed to a runtime parameter"), gVars, rVars, varShapes);
+                        };
+                        pi = pi + 1;
+                    };
+                };
+                return gOkShape(isGhostTy(st, fnRetTy), fShape, gVars, rVars, varShapes);
+            };
+            if !inGhostFn && anyArgHasGhost {
                 // Template/generic or closure call with ghost arg: allow if callee is a ghost fn base
                 lt = indexOfByte(&fname, 60);
                 fnv = fname.asStr();
                 bnameV = if lt > 0 && lt < fnv.bytes.len { fnv.sub(0, lt) } else { fnv.sub(0, fnv.bytes.len) };
-                if hashSetContainsStr(&st.ghostFns, bnameV) { return gOk(true, gVars, rVars); };
+                if hashSetContainsStr(&st.ghostFns, bnameV) { return gOkShape(true, markShapeGhost(&fShape), gVars, rVars, varShapes); };
+                for ai in 0..size(&argShapes) {
+                    if ai < size(&argShapes) && shapeAnyUntypedGhost(&get(argShapes, ai)) {
+                        return gErr(String::fromStr("a ghost value cannot be passed to a runtime parameter"), gVars, rVars, varShapes);
+                    };
+                };
+            };
+            return gOkShape(shapeAllGhost(&fShape), fShape, gVars, rVars, varShapes);
+        };
+        frShape = gsLeaf(false);
+        if !(fex is AstExpression::Val) {
+            fr = checkGhostExpr(st, inGhostFn, retTy, call.f, gVars, rVars, varShapes);
+            if size(&fr.err.bytes) > 0 { return fr; };
+            gVars = fr.gVars;
+            rVars = fr.rVars;
+            varShapes = fr.varShapes;
+            frShape = fr.shape;
+            if !inGhostFn && fr.isGhost {
+                return gErr(String::fromStr("a ghost value cannot control runtime branching"), gVars, rVars, varShapes);
             };
         };
-        return gOk(false, gVars, rVars);
+        if frShape is GhostShape::FnVal {
+            fv2 = frShape as GhostShape::FnVal;
+            (fvMatched2, fvErr2, fvGhost2, fvShape2) = checkFnValTargets(st, inGhostFn, &fv2.targets, &argShapes);
+            if size(&fvErr2.bytes) > 0 { return gErr(fvErr2, gVars, rVars, varShapes); };
+            if fvMatched2 { return gOkShape(fvGhost2, fvShape2, gVars, rVars, varShapes); };
+        };
+        indTy = ghostExprStaticTy(st, call.f);
+        if indTy >= 0 {
+            (indOk, indPts, indRetTy) = fnSigFromTy(st, indTy);
+            if indOk {
+                if !inGhostFn {
+                    pi = 0;
+                    while pi < size(&argShapes) && pi < size(&indPts) [{ affirm pi >= 0; }] ~ {
+                        if ghostLeaksIntoTy(st, &get(argShapes, pi), get(&indPts, pi), 0) {
+                            return gErr(String::fromStr("a ghost value cannot be passed to a runtime parameter"), gVars, rVars, varShapes);
+                        };
+                        pi = pi + 1;
+                    };
+                };
+                indShape = ghostShapeOfTy(st, indRetTy, 0);
+                return gOkShape(isGhostTy(st, indRetTy), indShape, gVars, rVars, varShapes);
+            };
+        };
+        if !inGhostFn {
+            for ai in 0..size(&argShapes) {
+                if ai < size(&argShapes) && shapeAnyUntypedGhost(&get(argShapes, ai)) {
+                    return gErr(String::fromStr("a ghost value cannot be passed to a runtime parameter"), gVars, rVars, varShapes);
+                };
+            };
+        };
+        return gOk(false, gVars, rVars, varShapes);
     };
-    return gOk(false, gVars0, rVars0);
+    return gOk(false, gVars0, rVars0, varShapes0);
 };
