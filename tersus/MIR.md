@@ -451,7 +451,16 @@ uses only the destination type when validating an indirect `call`. The call
 loans the owner for the first two modes (exclusively for `closuremut`), or
 consumes it for the once modes. The once modes use the same runtime ABI, not
 the same type. A `sendclosureonce` pack needs the linked capture check before
-erasure; standalone verification cannot establish that check from MIR1.
+erasure; standalone verification cannot establish that check from MIR1. For
+packs already concrete at erasure, the compiler checks the actual erase reply
+against the eraser's typed input: the same function and block must pack the same
+moved local, destination, and thunk. The reply must preserve the exact set of
+functions kept by the eraser. Nominal declarations must match the permitted
+projection and keep their original definition IDs. The producer header, the
+resolved thunk's header when it has a kept body, and the pack's local
+declarations must also match their projections. This receipt check does not bind
+symbolic pack sites or packs first created by runtime specialization; the fused
+backend still checks the concrete captures it produces.
 
 The heap allocation has one call entry, one drop entry chosen from the concrete
 environment's layout, a reserved null clone entry, and the environment inline.
