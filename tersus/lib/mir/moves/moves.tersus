@@ -6,10 +6,10 @@ import data::defs::defs { DefKind, defBaseDef, defCoroDoneVariantName, defIsCoro
 import data::prof::prof { profIsEnabled, profWorkerStart, profJoinedStart, profEnd };
 import mir::full::full { FullBlock, FullFunction, FullProgram, programHasSendPack, programHasDuplicateFullLocal };
 import mir::full::records { keyOrder };
-import mir::full::tokens { isClosureTypeAt, isClosureTypeTag, argEnd, integerAt, numberAt, sliceTokens, textAt, textStrAt, typeEnd, wordIs };
+import mir::full::tokens { isClosureTypeAt, isClosureTypeTag, argEnd, integerAt, numberAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, wordIs };
 import mir::instances::complete { completeInstances };
 import mir::instances::names { instanceNameAt, renderCopyType };
-import mir::mono::functions { monoGeneric, monoSection };
+import mir::mono::functions { monoGeneric, monoRealSizeCountHeader, monoSection, monoSectionCount };
 import mir::mono::mono { monomorphize, monomorphizeForMoves };
 import mir::mono::tokens { stripLifetimeFromName };
 import mir::moves::base { CaptureTransferIssue, captureTransferIssue, captureDefinitionEvidence, unresolvedCaptureType, MoveProgram, MoveCache, buildMoveProgram, buildMoveCache, baseNameOfStr, ownerOf, ownsHeap, holdsDrop, parameterCopy, mayHoldReference, mayHoldUpdate, mayHoldThreadHandle, mayHoldNonSystemRegion, mayHoldSharedLocalCell, mayHoldNotSend, mayContainLinearGo, mayContainLinearGoWith, localTypeRefOr, isGhostNamedBase, hasRuntimeLinearPart, intListContains };
@@ -363,11 +363,17 @@ fn spawnResultType(destTy: &List<Token>) -> List<Token> ~ {
     };
     return [];
 };
+// MIR3 also reads `peek` and `assignref` rows; the spawn and pack checks model only a plain `assign`, so those forms are refused.
+fn rowIsNoncanonicalSpawnOrPack(row: &List<Token>) -> Bool ~ {
+    at = if wordIs(row, 0, "peek") { 2 } else if wordIs(row, 0, "assignref") { stepsEnd(row, 2) } else { 0 - 1 };
+    if at < 0 { return false; };
+    return (wordIs(row, at, "listop") && wordIs(row, at + 1, "spawnTask")) || wordIs(row, at, "packclosure");
+};
 fn rowIsSpawnOrPack(row: &List<Token>) -> Bool ~ {
-    if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") {
-        return true;
+    if wordIs(row, 0, "assign") {
+        return (wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask")) || wordIs(row, 2, "packclosure");
     };
-    return wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure");
+    return rowIsNoncanonicalSpawnOrPack(row);
 };
 fn programHasSpawnOrPack(program: &FullProgram) -> Bool ~ {
     for f in &program.functions {
@@ -426,6 +432,9 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, afterMono: Bool, sendOnly
     fnInfo = parseFnInfo(f);
     for b in &f.blocks {
         for row in &b.lines {
+            if rowIsNoncanonicalSpawnOrPack(row) {
+                errs.push(String::fromStr("Thread::spawn and closure boxing must be a plain assignment to a local"));
+            };
             if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") {
                 capLocal = 0 - 1;
                 if size(row) >= 5 && (wordIs(row, 3, "move") || wordIs(row, 3, "copy")) {
@@ -466,13 +475,13 @@ fn checkSpawnsInFn(mp: &MoveProgram, f: &FullFunction, afterMono: Bool, sendOnly
                     if intListContains(&fnInfo.borrowed, capLocal) || mayHoldReference(mp, capTy) {
                         errs.push(String::fromStr("a boxed closure capture cannot contain references"));
                     };
+                    if mayHoldNonSystemRegion(mp, capTy) {
+                        errs.push(String::fromStr("a boxed closure capture cannot contain a value in a custom allocator region"));
+                    };
                     if sendBox {
                         capInfo = fnInfo.locals.lookupRef(&capLocal);
                         if (*capInfo).kind = LocalKind::Ghost {
                             errs.push(String::fromStr("SendClosureOnce cannot move a ghost capture"));
-                        };
-                        if mayHoldNonSystemRegion(mp, capTy) {
-                            errs.push(String::fromStr("a boxed closure capture cannot contain a value in a custom allocator region"));
                         };
                     };
                 };
@@ -817,9 +826,16 @@ fn entryMayHoldThreadHandle(program: &FullProgram) -> Bool ~ {
     };
     return true;
 };
-fn hasGenericFunctionInMoves(fns: &List<FullFunction>) -> Bool ~ {
-    for f in fns {
-        if size(&f.header) >= 3 && wordIs(&f.header, 2, "generics") { return true; };
+// Bounded generics are copied before this pass, so only an unbounded template can hide a capture type until mono.
+fn templateHasSpawnOrPack(fns: &List<FullFunction>) -> Bool ~ {
+    for fi in 0..size(fns) {
+        f = &get(*fns, fi);
+        h = &(*f).header;
+        if monoSectionCount(h, "typeparams") > 0 || monoRealSizeCountHeader(h) > 0 {
+            for b in &(*f).blocks {
+                for row in &b.lines { if rowIsSpawnOrPack(row) { return true; }; };
+            };
+        };
     };
     return false;
 };
@@ -1090,6 +1106,20 @@ fn collectPolyGhostMonoTargets(monoProg: &FullProgram, scan: &PolyGhostRecheck) 
     };
     return out;
 };
+// The pre-mono coroutine check lets a still-generic future, state or contract spec through; only its instances are concrete.
+fn coroTemplateMayHoldGeneric(program: &FullProgram, mp: &MoveProgram) -> Bool ~ {
+    for gi in 0..size(&program.generics) {
+        g = &get(program.generics, gi);
+        gid = if (*g).defId >= 0 { (*g).defId } else { HashMap::lookup(&mp.typeDefIds, &(*g).name, 0 - 1) };
+        if coroBaseEndsWith(&(*g).name, "$Spec") || defIsCoroType(&program.defs, gid) { return true; };
+    };
+    for ti in 0..size(&program.types) {
+        t = &get(program.types, ti);
+        tid = if (*t).defId >= 0 { (*t).defId } else { HashMap::lookup(&mp.typeDefIds, &(*t).name, 0 - 1) };
+        if (coroBaseEndsWith(&(*t).name, "$Spec") || defIsCoroType(&program.defs, tid)) && coroTypeHasParamOrProj(&(*t).tokens) { return true; };
+    };
+    return false;
+};
 fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     if programHasDuplicateFullLocal(&program) {
         return MoveCheckResult { ok: false, program: program, error: String::fromStr("duplicate local id") };
@@ -1105,6 +1135,8 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     };
     let errs: List<String> = [];
     sendPack = false;
+    templateMono = false;
+    coroMono = false;
     let original: HashSet<String> = HashSet::new();
     if hasCoro || hasSpawn || hasEntryThread {
         mp = buildMoveProgram(&program);
@@ -1114,7 +1146,9 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
         errs = checks.errors;
         if hasCoro {
             errs = checkCoroStateSafetyWith(&program, &mp, programHasGenericHeader(&program.functions), errs);
+            coroMono = coroTemplateMayHoldGeneric(&program, &mp);
         };
+        templateMono = hasSpawn && templateHasSpawnOrPack(&program.functions);
     };
     // Recheck MirCopies functions that instantiated a polymorphic non-$Spec ghost struct directly
     // on `program` (preserving lifetimes/payloads and avoiding monomorphize).
@@ -1125,9 +1159,8 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
         compA = completeInstances(clone(program));
         errs = checkMovesFiltered(&copiesA, &linearA, &dropsA, &polyScan.setA, true, false, &compA);
     };
-    legacyMono = (hasSpawn || hasCoro) && hasGenericFunctionInMoves(&program.functions);
-    needSpawnMono = legacyMono || (sendPack && hasMonoTemplates(&program));
-    // Only worker boxes or unbounded generic functions using poly ghost structs trigger monomorphize.
+    needSpawnMono = templateMono || coroMono || (sendPack && hasMonoTemplates(&program));
+    // Only worker boxes, generic coroutine specs or unbounded generic functions using poly ghost structs trigger monomorphize.
     if size(&errs) = 0 && (needSpawnMono || hasPolyB) {
         monoRes = if hasPolyB { monomorphizeForMoves(clone(program)) } else { monomorphize(clone(program)) };
         if !monoRes.ok {
@@ -1136,9 +1169,9 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
         monoProg = if hasCoro || hasPolyB { completeInstances(monoRes.program) } else { monoRes.program };
         if needSpawnMono {
             mpMono = buildMoveProgram(&monoProg);
-            checksMono = checkSpawnsOnProgramWith(&monoProg, &mpMono, true, !legacyMono, &original);
+            checksMono = checkSpawnsOnProgramWith(&monoProg, &mpMono, true, !templateMono, &original);
             errs = checksMono.errors;
-            if legacyMono && hasCoro {
+            if (templateMono || coroMono) && hasCoro {
                 errs = checkCoroStateSafetyWith(&monoProg, &mpMono, false, errs);
             };
         };
