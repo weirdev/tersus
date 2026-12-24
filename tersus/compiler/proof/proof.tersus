@@ -1,4 +1,5 @@
-import std::core::storage { listPopValue };
+import std::core::storage { listPopValue, sliceGetByte };
+import std::string::string { snapBytes, ghostByteLen, ghostIntAdd };
 
 import data::arena::arena { nodeChildren };
 import data::ast::ast {
@@ -17,7 +18,14 @@ import data::ast::ast {
     AstValues,
     AstVariants
 };
-import data::codec::codec { Token, pushIntDigits };
+import data::codec::codec {
+    Token,
+    decDigitsVal,
+    decIntLen,
+    decSignedVal,
+    lemmaDecValEqForCount,
+    pushIntDigits
+};
 import data::defs::defs { modelKindFromWord, modelKindIsStruct };
 import data::meta::meta { hasMirModelAttr, mirModelAttr };
 import data::reader::reader { tokenizeMirStr };
@@ -401,13 +409,56 @@ struct EncodedFrameSpan { pub nameStart: Int, pub nameEnd: Int, pub payStart: In
 impl Clone for EncodedFrameSpan { };
 impl Copy for EncodedFrameSpan { };
 
+fn clampSpanRange(lo: Int, hi: Int, n: Int) -> (Int, Int)
+    [{ affirm n >= 0; }]
+    [{
+        affirm return.0 >= 0;
+        affirm return.0 <= return.1;
+        affirm return.1 <= n;
+        affirm lo >= 0 && lo <= hi && hi <= n => return.0 = lo;
+        affirm lo >= 0 && lo <= hi && hi <= n => return.1 = hi;
+    }]
+{
+    if lo < 0 {
+        if hi >= 0 { if hi <= n { return (0, hi); }; };
+        return (0, 0);
+    };
+    if lo > n {
+        if hi >= 0 { if hi <= n { return (0, hi); }; };
+        return (0, 0);
+    };
+    if hi < lo { return (lo, lo); };
+    if hi > n { return (lo, lo); };
+    return (lo, hi);
+};
+
 impl EncodedFrameSpan {
-    fn view<'a>(self: &Self, encoded: Str<'a>) -> EncodedFrameView<'a> from encoded ~ {
+    fn view<'a>(self: &Self, encoded: Str<'a>) -> EncodedFrameView<'a> from encoded
+        [{}]
+        [{
+            affirm return.name.bytes.len >= 0;
+            affirm return.name.bytes.len <= encoded.bytes.len;
+            affirm return.payload.bytes.len >= 0;
+            affirm return.payload.bytes.len <= encoded.bytes.len;
+            affirm self.nameStart >= 0 && self.nameStart <= self.nameEnd && self.nameEnd
+                <= encoded.bytes.len
+                => return.name.bytes.len = self.nameEnd - self.nameStart;
+            affirm forall j in 0..return.name.bytes.len: self.nameStart >= 0 && self.nameStart
+                <= self.nameEnd && self.nameEnd <= encoded.bytes.len
+                => sliceGetByte(return.name.bytes, j)
+                    = sliceGetByte(encoded.bytes, self.nameStart + j);
+            affirm self.payStart >= 0 && self.payStart <= self.payEnd && self.payEnd
+                <= encoded.bytes.len
+                => return.payload.bytes.len = self.payEnd - self.payStart;
+            affirm forall j in 0..return.payload.bytes.len: self.payStart >= 0 && self.payStart
+                <= self.payEnd && self.payEnd <= encoded.bytes.len
+                => sliceGetByte(return.payload.bytes, j)
+                    = sliceGetByte(encoded.bytes, self.payStart + j);
+        }]
+    {
         n = encoded.bytes.len;
-        ns = if self.nameStart >= 0 && self.nameStart <= n { self.nameStart } else { 0 };
-        ne = if self.nameEnd >= ns && self.nameEnd <= n { self.nameEnd } else { ns };
-        ps = if self.payStart >= 0 && self.payStart <= n { self.payStart } else { 0 };
-        pe = if self.payEnd >= ps && self.payEnd <= n { self.payEnd } else { ps };
+        (ns, ne) = clampSpanRange(self.nameStart, self.nameEnd, n);
+        (ps, pe) = clampSpanRange(self.payStart, self.payEnd, n);
         return EncodedFrameView { name: encoded.sub(ns, ne), payload: encoded.sub(ps, pe) };
     };
 };
@@ -518,6 +569,67 @@ fn parseEncodedFrames<'a>(encoded: Str<'a>) -> EncodedBatch ~ {
     };
     return EncodedBatch { refused: false, ok: true, error: String::new(), spans: spans };
 };
+fn pushBatchHeader(out: &mut String, count: Int) -> Int writes(out)
+    [{}]
+    [{
+        affirm size((*out).bytes) = old(size((*out).bytes)) + decIntLen(count) + 1;
+        affirm forall j in 0..old(size((*out).bytes)): get((*out).bytes, j)
+            = old(get((*out).bytes, j));
+        affirm decSignedVal((*out).bytes, old(size((*out).bytes)), old(size((*out).bytes)) + decIntLen(count))
+            = count;
+        affirm count >= 0
+            => decDigitsVal((*out).bytes, old(size((*out).bytes)), old(size((*out).bytes)) + decIntLen(count))
+                = count;
+        affirm count > 0 => toInt(get((*out).bytes, old(size((*out).bytes)))) >= 49;
+        affirm forall j in old(size((*out).bytes))..old(size((*out).bytes))
+            + decIntLen(count): count >= 0
+            => toInt(get((*out).bytes, j)) >= 48;
+        affirm forall j in old(size((*out).bytes))..old(size((*out).bytes))
+            + decIntLen(count): count >= 0
+            => toInt(get((*out).bytes, j)) <= 57;
+        affirm get((*out).bytes, old(size((*out).bytes)) + decIntLen(count)) = toByte(10);
+    }]
+{
+    ghost start = ghostByteLen(&(*out).bytes);
+    d0 = pushIntDigits(out, count);
+    ghost afterDigits = ghostByteLen(&(*out).bytes);
+    ghost digitsSnap = snapBytes(&(*out).bytes);
+    d1 = out.pushByte(toByte(10));
+    ghost eq = lemmaDecValEqForCount(&digitsSnap, &(*out).bytes, start, afterDigits, count);
+    return 0;
+};
+fn pushBatchHeaderAndView<'a>(out: &mut String, count: Int, view: Str<'a>) -> Int writes(out)
+    [{}]
+    [{
+        affirm size((*out).bytes) = old(size((*out).bytes)) + decIntLen(count) + 1 + view.bytes.len;
+        affirm forall j in 0..old(size((*out).bytes)): get((*out).bytes, j)
+            = old(get((*out).bytes, j));
+        affirm decSignedVal((*out).bytes, old(size((*out).bytes)), old(size((*out).bytes)) + decIntLen(count))
+            = count;
+        affirm count >= 0
+            => decDigitsVal((*out).bytes, old(size((*out).bytes)), old(size((*out).bytes)) + decIntLen(count))
+                = count;
+        affirm count > 0 => toInt(get((*out).bytes, old(size((*out).bytes)))) >= 49;
+        affirm forall j in old(size((*out).bytes))..old(size((*out).bytes))
+            + decIntLen(count): count >= 0
+            => toInt(get((*out).bytes, j)) >= 48;
+        affirm forall j in old(size((*out).bytes))..old(size((*out).bytes))
+            + decIntLen(count): count >= 0
+            => toInt(get((*out).bytes, j)) <= 57;
+        affirm get((*out).bytes, old(size((*out).bytes)) + decIntLen(count)) = toByte(10);
+        affirm forall j in 0..view.bytes.len: get((*out).bytes, old(size((*out).bytes)) + decIntLen(count) + 1 + j)
+            = sliceGetByte(view.bytes, j);
+    }]
+{
+    ghost start = ghostByteLen(&(*out).bytes);
+    d0 = pushBatchHeader(out, count);
+    ghost dLen = decIntLen(count);
+    ghost digitsEnd = ghostIntAdd(start, dLen);
+    ghost headerSnap = snapBytes(&(*out).bytes);
+    d1 = out.pushStrView(view);
+    ghost eq = lemmaDecValEqForCount(&headerSnap, &(*out).bytes, start, digitsEnd, count);
+    return 0;
+};
 fn packFrameViewsBatch<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int) -> String ~ {
     nIdx = size(indices);
     hi = if end < 0 { 0 } else if end > nIdx { nIdx } else { end };
@@ -535,8 +647,7 @@ fn packFrameViewsBatch<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, ind
     };
     if total < 0 { total = 0; };
     out = String { bytes: List::withCapacity(total) };
-    d0 = pushIntDigits(&mut out, validCount);
-    d1 = out.pushByte(toByte(10));
+    d0 = pushBatchHeader(&mut out, validCount);
     for pos in lo..hi {
         idx = get(indices, pos);
         if idx >= 0 && idx < nf {
@@ -558,8 +669,7 @@ fn packFramesBatch(frames: &List<EncodedFrame>) -> String ~ {
     };
     if total < 0 { total = 0; };
     out = String { bytes: List::withCapacity(total) };
-    d0 = pushIntDigits(&mut out, size(frames));
-    d1 = out.pushByte(toByte(10));
+    d0 = pushBatchHeader(&mut out, size(frames));
     for f in frames {
         d2 = out.pushStr(&f.payload);
         pLen = size(&f.payload.bytes);

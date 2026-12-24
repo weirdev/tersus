@@ -1,4 +1,5 @@
 import std::core::types { Option };
+import std::string::string { snapBytes, ghostByteLen, ghostByteToInt, ghostIntId, ghostIntAdd };
 
 import data::unicode::unicode { parserUnicodeUpper };
 
@@ -3311,40 +3312,509 @@ fn printInt(n: Int) -> Int [{}] [{}] {
 fn printWord<'a>(w: Str<'a>) -> Int [{}] [{}] {
     return " ".print() + w.print();
 };
-fn pushIntDigits(buf: &mut String, n: Int) -> Int writes(buf) [{}] [{}] {
-    q = n / 10;
-    r = n % 10;
-    if n < 0 {
-        dNeg = buf.pushByte(toByte(45));
-        if r > 0 { q = q + 1; r = r - 10; };
-        q = 0 - q;
-        r = 0 - r;
-    };
-    if q > 0 {
-        start = size(&(*buf).bytes);
-        d0 = buf.pushByte(toByte(48 + r));
-        k = 1;
-        while q > 0 && k < 20
-            [{ affirm q >= 0; affirm k >= 1; affirm k <= 20; affirm size((*buf).bytes) >= start; }]
-            shrinks q
-        {
-            dDig = buf.pushByte(toByte(48 + q % 10));
-            k = k + 1;
-            q = q / 10;
-        };
-        lo = start;
-        hi = size(&(*buf).bytes) - 1;
-        while lo < hi [{ affirm lo >= 0; affirm hi < size((*buf).bytes); }] shrinks hi - lo {
-            a = get(&(*buf).bytes, lo);
-            b = get(&(*buf).bytes, hi);
-            (*buf).bytes.set(lo, b);
-            (*buf).bytes.set(hi, a);
-            lo = lo + 1;
-            hi = hi - 1;
-        };
+ghost fn decDiv10(m: Int) -> Int
+    [{}]
+    [{
+        affirm return = m / 10;
+        affirm m >= 0 => return >= 0;
+        affirm m > 0 => return < m;
+        affirm m >= 0 && m < 10 => return = 0;
+    }]
+{
+    return m / 10;
+};
+ghost fn decNatLen0(m: Int) -> Int
+    [{ affirm m >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm m = 0 => return = 0;
+        affirm m > 0 => return >= 1;
+        affirm m > 0 => return = 1 + decNatLen0(decDiv10(m));
+        affirm m > 0 && m < 10 => return = 1;
+    }]
+    shrinks m
+{
+    if m = 0 { return 0; };
+    return 1 + decNatLen0(decDiv10(m));
+};
+ghost fn decNatLen(m: Int) -> Int
+    [{ affirm m >= 0; }]
+    [{
+        affirm return >= 1;
+        affirm m = 0 => return = 1;
+        affirm m > 0 => return = decNatLen0(m);
+        affirm m < 10 => return = 1;
+        affirm m >= 10 => return = 1 + decNatLen0(decDiv10(m));
+    }]
+{
+    if m = 0 { return 1; };
+    return decNatLen0(m);
+};
+ghost fn decIntLen(n: Int) -> Int
+    [{}]
+    [{
+        affirm return >= 1;
+        affirm n >= 0 => return = decNatLen(n);
+        affirm n < 0 => return = 1 + decNatLen(0 - n);
+        affirm n < 0 => return >= 2;
+        affirm n = 0 => return = 1;
+    }]
+{
+    if n < 0 { return 1 + decNatLen(0 - n); };
+    return decNatLen(n);
+};
+ghost fn decDigitsVal(bs: &List<Byte>, lo: Int, hi: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(bs);
+    }]
+    [{
+        affirm lo = hi => return = 0;
+        affirm lo < hi
+            => return = decDigitsVal(bs, lo, hi - 1) * 10 + (toInt(get(bs, hi - 1)) - 48);
+    }]
+    shrinks hi - lo
+{
+    if lo >= hi { return 0; };
+    return decDigitsVal(bs, lo, hi - 1) * 10 + (toInt(get(bs, hi - 1)) - 48);
+};
+ghost fn decSignedVal(bs: &List<Byte>, lo: Int, hi: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo < hi;
+        affirm hi <= size(bs);
+    }]
+    [{
+        affirm toInt(get(bs, lo)) = 45 => return = 0 - decDigitsVal(bs, lo + 1, hi);
+        affirm toInt(get(bs, lo)) != 45 => return = decDigitsVal(bs, lo, hi);
+    }]
+{
+    if toInt(get(bs, lo)) = 45 { return 0 - decDigitsVal(bs, lo + 1, hi); };
+    return decDigitsVal(bs, lo, hi);
+};
+ghost fn decLsbWith(bs: &List<Byte>, lo: Int, hi: Int, rem: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(bs);
+    }]
+    [{
+        affirm lo = hi => return = rem;
+        affirm lo < hi => return = decLsbWith(bs, lo + 1, hi, rem) * 10 + (toInt(get(bs, lo)) - 48);
+    }]
+    shrinks hi - lo
+{
+    if lo >= hi { return rem; };
+    return decLsbWith(bs, lo + 1, hi, rem) * 10 + (toInt(get(bs, lo)) - 48);
+};
+ghost fn lemmaDecLsbPushStep(oldBs: &List<Byte>, newBs: &List<Byte>, lo: Int, cur: Int, q: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= cur;
+        affirm cur = size(oldBs);
+        affirm size(newBs) = cur + 1;
+        affirm q > 0;
+        affirm forall j in 0..cur: get(newBs, j) = get(oldBs, j);
+        affirm get(newBs, cur) = toByte(48 + q % 10);
+    }]
+    [{ affirm decLsbWith(newBs, lo, cur + 1, q / 10) = decLsbWith(oldBs, lo, cur, q); }]
+    shrinks cur - lo
+{
+    if lo = cur {
+        affirm toInt(get(newBs, cur)) = 48 + q % 10;
+        affirm decLsbWith(newBs, cur + 1, cur + 1, q / 10) = q / 10;
+        affirm (q / 10) * 10 + (q % 10) = q;
         return 0;
     };
-    dOne = buf.pushByte(toByte(48 + r));
+    d = lemmaDecLsbPushStep(oldBs, newBs, lo + 1, cur, q);
+    affirm get(newBs, lo) = get(oldBs, lo);
+    return 0;
+};
+ghost fn lemmaDecReverse(rev: &List<Byte>, buf: &List<Byte>, start: Int, end: Int, b: Int) -> Int
+    [{
+        affirm start >= 0;
+        affirm start <= b;
+        affirm b <= end;
+        affirm end <= size(rev);
+        affirm end <= size(buf);
+        affirm forall j in start..end: get(buf, j) = get(rev, start + end - 1 - j);
+    }]
+    [{ affirm decDigitsVal(buf, start, b) = decLsbWith(rev, start + end - b, end, 0); }]
+    shrinks b - start
+{
+    if b = start { affirm start + end - b = end; return 0; };
+    d = lemmaDecReverse(rev, buf, start, end, b - 1);
+    idx = b - 1;
+    xb = get(buf, idx);
+    xr = get(rev, start + end - 1 - idx);
+    affirm xb = xr;
+    a = start + end - b;
+    affirm start + end - 1 - idx = a;
+    affirm start + end - (b - 1) = a + 1;
+    v1 = decDigitsVal(buf, start, b - 1);
+    v2 = decLsbWith(rev, a + 1, end, 0);
+    affirm v1 = v2;
+    affirm decDigitsVal(buf, start, b) = v1 * 10 + (toInt(xb) - 48);
+    affirm decLsbWith(rev, a, end, 0) = v2 * 10 + (toInt(xr) - 48);
+    return 0;
+};
+ghost fn lemmaDecDigitsValEq(a: &List<Byte>, b: &List<Byte>, lo: Int, hi: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(a);
+        affirm hi <= size(b);
+        affirm forall j in lo..hi: get(a, j) = get(b, j);
+    }]
+    [{ affirm decDigitsVal(a, lo, hi) = decDigitsVal(b, lo, hi); }]
+    shrinks hi - lo
+{
+    if lo = hi { return 0; };
+    d = lemmaDecDigitsValEq(a, b, lo, hi - 1);
+    affirm get(a, hi - 1) = get(b, hi - 1);
+    return 0;
+};
+ghost fn lemmaDecSignedValEq(a: &List<Byte>, b: &List<Byte>, lo: Int, hi: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo < hi;
+        affirm hi <= size(a);
+        affirm hi <= size(b);
+        affirm forall j in lo..hi: get(a, j) = get(b, j);
+    }]
+    [{ affirm decSignedVal(a, lo, hi) = decSignedVal(b, lo, hi); }]
+{
+    affirm get(a, lo) = get(b, lo);
+    if toInt(get(a, lo)) = 45 {
+        d1 = lemmaDecDigitsValEq(a, b, lo + 1, hi);
+        return 0;
+    };
+    d2 = lemmaDecDigitsValEq(a, b, lo, hi);
+    return 0;
+};
+ghost fn lemmaDecValEqForCount(a: &List<Byte>, b: &List<Byte>, lo: Int, hi: Int, count: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo < hi;
+        affirm hi <= size(a);
+        affirm hi <= size(b);
+        affirm forall j in lo..hi: get(a, j) = get(b, j);
+    }]
+    [{
+        affirm decSignedVal(a, lo, hi) = decSignedVal(b, lo, hi);
+        affirm count >= 0 => decDigitsVal(a, lo, hi) = decDigitsVal(b, lo, hi);
+    }]
+{
+    d1 = lemmaDecSignedValEq(a, b, lo, hi);
+    if count >= 0 {
+        d2 = lemmaDecDigitsValEq(a, b, lo, hi);
+    };
+    return 0;
+};
+ghost fn lemmaDecReversedBounds(rev: &List<Byte>, buf: &List<Byte>, start: Int, end: Int) -> Int
+    [{
+        affirm start >= 0;
+        affirm start < end;
+        affirm end <= size(rev);
+        affirm end <= size(buf);
+        affirm forall j in start..end: toInt(get(rev, j)) >= 48;
+        affirm forall j in start..end: toInt(get(rev, j)) <= 57;
+        affirm toInt(get(rev, end - 1)) >= 49;
+        affirm forall j in start..end: get(buf, j) = get(rev, start + end - 1 - j);
+    }]
+    [{
+        affirm forall j in start..end: toInt(get(buf, j)) >= 48;
+        affirm forall j in start..end: toInt(get(buf, j)) <= 57;
+        affirm toInt(get(buf, start)) >= 49;
+    }]
+{
+    xb0 = get(buf, start);
+    xr0 = get(rev, start + end - 1 - start);
+    affirm xb0 = xr0;
+    affirm start + end - 1 - start = end - 1;
+    affirm toInt(xb0) >= 49;
+    k = start;
+    while k < end
+        [{
+            affirm k >= start;
+            affirm k <= end;
+            affirm forall j in start..k: toInt(get(buf, j)) >= 48;
+            affirm forall j in start..k: toInt(get(buf, j)) <= 57;
+        }]
+        shrinks end - k
+    {
+        rk = start + end - 1 - k;
+        affirm rk >= start;
+        affirm rk < end;
+        xb = get(buf, k);
+        xr = get(rev, rk);
+        affirm xb = xr;
+        affirm toInt(xr) >= 48;
+        affirm toInt(xr) <= 57;
+        affirm toInt(xb) >= 48;
+        affirm toInt(xb) <= 57;
+        k = k + 1;
+    };
+    return 0;
+};
+ghost fn decMag(q: Int, r: Int) -> Int [{}] [{ affirm return = q * 10 + r; }] {
+    return q * 10 + r;
+};
+ghost fn decNegNatLen(n: Int) -> Int [{ affirm n < 0; }] [{ affirm return = decNatLen(0 - n); }] {
+    return decNatLen(0 - n);
+};
+ghost fn lemmaDecLastDigit(bs: &List<Byte>, cur: Int, prevQ: Int, q: Int) -> Int
+    [{
+        affirm cur >= 0;
+        affirm cur < size(bs);
+        affirm prevQ > 0;
+        affirm q = prevQ / 10;
+        affirm get(bs, cur) = toByte(48 + prevQ % 10);
+    }]
+    [{ affirm q = 0 => toInt(get(bs, cur)) >= 49; }]
+{
+    if q = 0 {
+        affirm prevQ >= 1;
+        affirm prevQ < 10;
+        affirm prevQ % 10 = prevQ;
+        affirm toInt(get(bs, cur)) >= 49;
+    };
+    return 0;
+};
+ghost fn lemmaDecZeroByte(bs: &List<Byte>, origLen: Int, n: Int, q: Int, r: Int) -> Int
+    [{
+        affirm origLen >= 0;
+        affirm origLen < size(bs);
+        affirm q >= 0;
+        affirm r >= 0;
+        affirm r <= 9;
+        affirm q * 10 + r = n;
+        affirm q = 0 => get(bs, origLen) = toByte(48 + r);
+    }]
+    [{
+        affirm n = 0 => get(bs, origLen) = toByte(48);
+        affirm n = 0 => toInt(get(bs, origLen)) = 48;
+    }]
+{
+    if n = 0 {
+        affirm q = 0;
+        affirm r = 0;
+        affirm get(bs, origLen) = toByte(48);
+        affirm toInt(get(bs, origLen)) = 48;
+    };
+    return 0;
+};
+fn pushMagDigits(buf: &mut String, qIn: Int, r: Int) -> Int writes(buf)
+    [{
+        affirm qIn >= 0;
+        affirm r >= 0;
+        affirm r <= 9;
+    }]
+    [{
+        affirm size((*buf).bytes) = old(size((*buf).bytes)) + decNatLen(qIn * 10 + r);
+        affirm size((*buf).bytes) > old(size((*buf).bytes));
+        affirm forall j in 0..old(size((*buf).bytes)): get((*buf).bytes, j)
+            = old(get((*buf).bytes, j));
+        affirm qIn = 0 => size((*buf).bytes) = old(size((*buf).bytes)) + 1;
+        affirm qIn = 0 => get((*buf).bytes, old(size((*buf).bytes))) = toByte(48 + r);
+        affirm qIn * 10 + r > 0 => toInt(get((*buf).bytes, old(size((*buf).bytes)))) >= 49;
+        affirm forall j in old(size((*buf).bytes))..size((*buf).bytes): toInt(get((*buf).bytes, j))
+            >= 48;
+        affirm forall j in old(size((*buf).bytes))..size((*buf).bytes): toInt(get((*buf).bytes, j))
+            <= 57;
+        affirm decDigitsVal((*buf).bytes, old(size((*buf).bytes)), size((*buf).bytes)) = qIn * 10
+            + r;
+    }]
+{
+    ghost origBs = snapBytes(&(*buf).bytes);
+    ghost mag = decMag(qIn, r);
+    q = qIn;
+    if q = 0 {
+        affirm mag = r;
+        affirm mag < 10;
+        ghost dLen1 = decNatLen(mag);
+        affirm dLen1 = 1;
+        ghost start1 = ghostByteLen(&(*buf).bytes);
+        dig1 = toByte(48 + r);
+        dOne = buf.pushByte(dig1);
+        ghost t1 = ghostByteToInt(dig1);
+        affirm t1 = 48 + r;
+        affirm get((*buf).bytes, start1) = dig1;
+        ghost end1 = ghostIntAdd(start1, 1);
+        ghost dvE = decDigitsVal(&(*buf).bytes, start1, start1);
+        ghost dv1 = decDigitsVal(&(*buf).bytes, start1, end1);
+        affirm dvE = 0;
+        affirm dv1 = mag;
+        return 0;
+    };
+    start = size(&(*buf).bytes);
+    d0 = buf.pushByte(toByte(48 + r));
+    ghost dDivMag = decDiv10(mag);
+    affirm dDivMag = q;
+    ghost dLenMag = decNatLen(mag);
+    affirm dLenMag = 1 + decNatLen0(q);
+    affirm toInt(get((*buf).bytes, start)) = 48 + r;
+    ghost startPlus1 = ghostIntAdd(start, 1);
+    ghost lsbE = decLsbWith(&(*buf).bytes, startPlus1, startPlus1, q);
+    ghost lsb0 = decLsbWith(&(*buf).bytes, start, startPlus1, q);
+    affirm lsbE = q;
+    affirm lsb0 = mag;
+    while q > 0
+        [{
+            affirm q >= 0;
+            affirm size((*buf).bytes) >= start + 1;
+            affirm size((*buf).bytes) - start + decNatLen0(q) = dLenMag;
+            affirm forall j in 0..start: get((*buf).bytes, j) = get(origBs, j);
+            affirm forall j in start..size((*buf).bytes): toInt(get((*buf).bytes, j)) >= 48;
+            affirm forall j in start..size((*buf).bytes): toInt(get((*buf).bytes, j)) <= 57;
+            affirm q = 0 => toInt(get((*buf).bytes, size((*buf).bytes) - 1)) >= 49;
+            affirm decLsbWith((*buf).bytes, start, size((*buf).bytes), q) = mag;
+        }]
+        shrinks q
+    {
+        ghost prevBs = snapBytes(&(*buf).bytes);
+        ghost cur = ghostByteLen(&prevBs);
+        ghost prevQ = ghostIntId(q);
+        ghost dDivQ = decDiv10(prevQ);
+        ghost dLenQ = decNatLen0(prevQ);
+        dDig = buf.pushByte(toByte(48 + q % 10));
+        ghost dStep = lemmaDecLsbPushStep(&prevBs, &(*buf).bytes, start, cur, prevQ);
+        q = q / 10;
+        affirm q = dDivQ;
+        affirm dLenQ = 1 + decNatLen0(q);
+        ghost dLast = lemmaDecLastDigit(&(*buf).bytes, cur, prevQ, q);
+    };
+    ghost dq0 = decNatLen0(q);
+    affirm q = 0;
+    affirm dq0 = 0;
+    ghost end = ghostByteLen(&(*buf).bytes);
+    ghost rev = snapBytes(&(*buf).bytes);
+    affirm end - start + dq0 = dLenMag;
+    affirm end = start + dLenMag;
+    affirm decLsbWith(rev, start, end, 0) = mag;
+    lo = start;
+    hi = size(&(*buf).bytes) - 1;
+    while lo < hi
+        [{
+            affirm lo >= start;
+            affirm lo <= end;
+            affirm hi = start + end - 1 - lo;
+            affirm size((*buf).bytes) = end;
+            affirm forall j in 0..start: get((*buf).bytes, j) = get(rev, j);
+            affirm forall j in start..lo: get((*buf).bytes, j) = get(rev, start + end - 1 - j);
+            affirm forall j in lo..hi + 1: get((*buf).bytes, j) = get(rev, j);
+            affirm forall j in hi + 1..end: get((*buf).bytes, j) = get(rev, start + end - 1 - j);
+        }]
+        shrinks hi - lo
+    {
+        a = get(&(*buf).bytes, lo);
+        b = get(&(*buf).bytes, hi);
+        affirm a = get(rev, lo);
+        affirm b = get(rev, hi);
+        affirm start + end - 1 - hi = lo;
+        (*buf).bytes.set(lo, b);
+        (*buf).bytes.set(hi, a);
+        affirm get((*buf).bytes, lo) = get(rev, start + end - 1 - lo);
+        affirm get((*buf).bytes, hi) = get(rev, start + end - 1 - hi);
+        lo = lo + 1;
+        hi = hi - 1;
+    };
+    affirm forall j in start..end: get((*buf).bytes, j) = get(rev, start + end - 1 - j);
+    ghost dBnd = lemmaDecReversedBounds(&rev, &(*buf).bytes, start, end);
+    ghost dRev = lemmaDecReverse(&rev, &(*buf).bytes, start, end, end);
+    affirm decDigitsVal((*buf).bytes, start, end) = mag;
+    return 0;
+};
+fn pushIntDigits(buf: &mut String, n: Int) -> Int writes(buf)
+    [{}]
+    [{
+        affirm size((*buf).bytes) = old(size((*buf).bytes)) + decIntLen(n);
+        affirm size((*buf).bytes) > old(size((*buf).bytes));
+        affirm forall j in 0..old(size((*buf).bytes)): get((*buf).bytes, j)
+            = old(get((*buf).bytes, j));
+        affirm n < 0 => size((*buf).bytes) >= old(size((*buf).bytes)) + 2;
+        affirm n < 0 => get((*buf).bytes, old(size((*buf).bytes))) = toByte(45);
+        affirm n < 0 => toInt(get((*buf).bytes, old(size((*buf).bytes)))) = 45;
+        affirm n < 0 => toInt(get((*buf).bytes, old(size((*buf).bytes)) + 1)) >= 49;
+        affirm n = 0 => size((*buf).bytes) = old(size((*buf).bytes)) + 1;
+        affirm n = 0 => get((*buf).bytes, old(size((*buf).bytes))) = toByte(48);
+        affirm n = 0 => toInt(get((*buf).bytes, old(size((*buf).bytes)))) = 48;
+        affirm n > 0 => toInt(get((*buf).bytes, old(size((*buf).bytes)))) >= 49;
+        affirm forall j in old(size((*buf).bytes))..size((*buf).bytes): n >= 0
+            => toInt(get((*buf).bytes, j)) >= 48;
+        affirm forall j in old(size((*buf).bytes))..size((*buf).bytes): n >= 0
+            => toInt(get((*buf).bytes, j)) <= 57;
+        affirm forall j in old(size((*buf).bytes)) + 1..size((*buf).bytes): n < 0
+            => toInt(get((*buf).bytes, j)) >= 48;
+        affirm forall j in old(size((*buf).bytes)) + 1..size((*buf).bytes): n < 0
+            => toInt(get((*buf).bytes, j)) <= 57;
+        affirm decSignedVal((*buf).bytes, old(size((*buf).bytes)), size((*buf).bytes)) = n;
+        affirm n >= 0
+            => decDigitsVal((*buf).bytes, old(size((*buf).bytes)), size((*buf).bytes)) = n;
+        affirm n < 0
+            => decDigitsVal((*buf).bytes, old(size((*buf).bytes)) + 1, size((*buf).bytes)) = 0 - n;
+    }]
+{
+    ghost origLen = ghostByteLen(&(*buf).bytes);
+    ghost dLenN = decIntLen(n);
+    q = n / 10;
+    r = n % 10;
+    affirm q * 10 + r = n;
+    affirm r >= 0;
+    affirm r <= 9;
+    if n < 0 {
+        affirm q <= 0 - 1;
+        dNeg = buf.pushByte(toByte(45));
+        ghost digStart = ghostIntAdd(origLen, 1);
+        ghost dmNeg = decNegNatLen(n);
+        affirm dLenN = 1 + dmNeg;
+        if r > 0 {
+            q1 = 0 - (q + 1);
+            r1 = 10 - r;
+            affirm q1 * 10 + r1 = 0 - n;
+            dNeg1 = pushMagDigits(buf, q1, r1);
+            affirm get((*buf).bytes, origLen) = toByte(45);
+            affirm toInt(get((*buf).bytes, origLen)) = 45;
+            ghost curLen1 = ghostByteLen(&(*buf).bytes);
+            affirm curLen1 = digStart + dmNeg;
+            affirm curLen1 = origLen + dLenN;
+            ghost dv1 = decDigitsVal(&(*buf).bytes, digStart, curLen1);
+            affirm dv1 = 0 - n;
+            ghost sv1 = decSignedVal(&(*buf).bytes, origLen, curLen1);
+            affirm sv1 = 0 - dv1;
+            affirm sv1 = n;
+            return 0;
+        };
+        q0 = 0 - q;
+        affirm q0 * 10 + 0 = 0 - n;
+        dNeg0 = pushMagDigits(buf, q0, 0);
+        affirm get((*buf).bytes, origLen) = toByte(45);
+        affirm toInt(get((*buf).bytes, origLen)) = 45;
+        ghost curLen0 = ghostByteLen(&(*buf).bytes);
+        affirm curLen0 = digStart + dmNeg;
+        affirm curLen0 = origLen + dLenN;
+        ghost dv0 = decDigitsVal(&(*buf).bytes, digStart, curLen0);
+        affirm dv0 = 0 - n;
+        ghost sv0 = decSignedVal(&(*buf).bytes, origLen, curLen0);
+        affirm sv0 = 0 - dv0;
+        affirm sv0 = n;
+        return 0;
+    };
+    ghost dmP = decNatLen(n);
+    affirm dLenN = dmP;
+    dPos = pushMagDigits(buf, q, r);
+    affirm toInt(get((*buf).bytes, origLen)) >= 48;
+    affirm toInt(get((*buf).bytes, origLen)) != 45;
+    ghost curLenP = ghostByteLen(&(*buf).bytes);
+    affirm curLenP = origLen + dmP;
+    affirm curLenP = origLen + dLenN;
+    ghost dvP = decDigitsVal(&(*buf).bytes, origLen, curLenP);
+    affirm dvP = n;
+    ghost svP = decSignedVal(&(*buf).bytes, origLen, curLenP);
+    affirm svP = dvP;
+    affirm svP = n;
+    ghost dZero = lemmaDecZeroByte(&(*buf).bytes, origLen, n, q, r);
     return 0;
 };
 fn pushQuotedBytes(buf: &mut String, name: &String) -> Int writes(buf) [{}] [{}] {
