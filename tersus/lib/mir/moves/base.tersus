@@ -423,6 +423,8 @@ impl Clone for LifetimeDecl { };
 struct MoveProgram {
     pub defs: List<DefEntry>,
     pub hasDynSharedWitness: Bool,
+    pub hasDynExclusiveWitness: Bool,
+    pub dynNonStoringFns: HashSet<String>,
     pub boundCalls: HashSet<String>,
     pub futurePollBoundCalls: HashSet<String>,
     pub ghostFns: HashSet<String>,
@@ -880,14 +882,26 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         };
     };
     hasDynSharedWitness = false;
+    hasDynExclusiveWitness = false;
+    let dynNonStoringFns: HashSet<String> = HashSet::new();
     for d in &program.defs {
-        if d.langItem is Option::Some && (d.langItem as Option::Some).value = LangItem::DynSharedWitness {
-            hasDynSharedWitness = true;
+        if d.originDef < 0 && d.langItem is Option::Some {
+            dli = (d.langItem as Option::Some).value;
+            if dli = LangItem::DynSharedWitness { hasDynSharedWitness = true; };
+            if dli = LangItem::DynExclusiveWitness { hasDynExclusiveWitness = true; };
+            if dli = LangItem::DynRefMut {
+                dynNonStoringFns.insert("<".concatString(&d.canonicalName).concatStr(">::reborrow"));
+            };
+            if dli = LangItem::DynBox {
+                dynNonStoringFns.insert("<".concatString(&d.canonicalName).concatStr(">::asMut"));
+            };
         };
     };
     return MoveProgram {
         defs: clone(program.defs),
         hasDynSharedWitness: hasDynSharedWitness,
+        hasDynExclusiveWitness: hasDynExclusiveWitness,
+        dynNonStoringFns: dynNonStoringFns,
         boundCalls: boundCalls,
         futurePollBoundCalls: futurePollBoundCalls,
         ghostFns: ghostFns,
@@ -1201,6 +1215,38 @@ fn isDynSharedWitnessType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
     if tid >= 0 && isDynSharedWitnessDef(&mp.defs, tid) { return true; };
     tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
     if tid2 >= 0 && isDynSharedWitnessDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+fn isDynRefMutOrBoxDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    li = defBaseLangItem(defs, tid);
+    if li is Option::Some {
+        lv = (li as Option::Some).value;
+        return lv = LangItem::DynRefMut || lv = LangItem::DynBox;
+    };
+    return false;
+};
+fn isDynRefMutOrBoxType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && isDynRefMutOrBoxDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+    if tid2 >= 0 && isDynRefMutOrBoxDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+fn isDynExclusiveWitnessDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    li = defBaseLangItem(defs, tid);
+    return li is Option::Some && (li as Option::Some).value = LangItem::DynExclusiveWitness;
+};
+fn isDynExclusiveWitnessType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if !mp.hasDynExclusiveWitness || size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && isDynExclusiveWitnessDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+    if tid2 >= 0 && isDynExclusiveWitnessDef(&mp.defs, tid2) { return true; };
     return false;
 };
 fn isCopyTypeGo(copies: &HashSet<String>, mp: &MoveProgram, depth: Int, ty: &List<Token>) -> Bool ~ {
@@ -1685,6 +1731,7 @@ fn referenceReach(query: Int, mp: &MoveProgram, startTy: &List<Token>) -> Bool ~
             work.push(ReachItem { reach: nextR, ty: sliceTokens(t, 1, typeEnd(t, 1)) });
         } else if tag.same("named") {
             if (r = 0 || r = 3) && isDynSharedWitnessType(mp, t) { return true; };
+            if (r = 0 || r = 1 || r = 3) && isDynExclusiveWitnessType(mp, t) { return true; };
             inst = instanceNameAt(t, 0);
             ltKey = if typeHasLifetimeTok(t) { lifetimeKeyOf(t) } else { String::new() };
             key = String { bytes: List::withCapacity(size(&inst.bytes) + size(&ltKey.bytes) + 3) };
@@ -1847,9 +1894,9 @@ fn isDropMovableType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
     base = textAt(ty, 1);
     inst = instanceNameAt(ty, 0);
     tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
-    if tid >= 0 && (isCellOrPermDef(&mp.defs, tid) || defIsLocalCell(&mp.defs, tid)) { return true; };
+    if tid >= 0 && (isCellOrPermDef(&mp.defs, tid) || defIsLocalCell(&mp.defs, tid) || isDynOwnedWitnessDef(&mp.defs, tid)) { return true; };
     tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
-    if tid2 >= 0 && (isCellOrPermDef(&mp.defs, tid2) || defIsLocalCell(&mp.defs, tid2)) { return true; };
+    if tid2 >= 0 && (isCellOrPermDef(&mp.defs, tid2) || defIsLocalCell(&mp.defs, tid2) || isDynOwnedWitnessDef(&mp.defs, tid2)) { return true; };
     return false;
 };
 fn isLocalCellType(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
@@ -2032,7 +2079,7 @@ fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
                 };
                 queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
             } else if wordIs(&ty, 0, "named") {
-                if isDynSharedWitnessType(mp, &ty) { return true; };
+                if isDynSharedWitnessType(mp, &ty) || isDynExclusiveWitnessType(mp, &ty) { return true; };
                 targs = namedTypeArgTokens(&ty);
                 if isSharesInnerType(mp, &ty) && (mayHoldLocalCell(mp, &ty) || anyTypeArgHoldsLocalCell(mp, &targs)) {
                     return true;
@@ -2172,7 +2219,7 @@ fn captureTransferIssue(mp: &MoveProgram, startTy: &List<Token>, sendBox: Bool, 
                 if sendBox && !template && !mp.table.decls.contains(&own) { return CaptureTransferIssue::Unresolved; };
                 queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
             } else if wordIs(&ty, 0, "named") {
-                if isDynSharedWitnessType(mp, &ty) { return CaptureTransferIssue::NotSend; };
+                if isDynSharedWitnessType(mp, &ty) || isDynExclusiveWitnessType(mp, &ty) { return CaptureTransferIssue::NotSend; };
                 base = textAt(&ty, 1);
                 inst = instanceNameAt(&ty, 0);
                 if isNotSendType(mp, &base, &inst) { return CaptureTransferIssue::NotSend; };
@@ -2354,6 +2401,8 @@ fn refQualsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> RefQ
         return refQualsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
     };
     if tag.same("named") {
+        if isDynExclusiveWitnessType(mp, ty) { return RefQuals { hasRead: false, hasMut: true }; };
+        if isDynSharedWitnessType(mp, ty) { return RefQuals { hasRead: true, hasMut: false }; };
         inst = instanceNameAt(ty, 0);
         skey = namedSeenKey(ty, &inst);
         if HashSet::contains(&seen, &skey) { return RefQuals { hasRead: false, hasMut: false }; };
@@ -2427,6 +2476,7 @@ fn referenceContentsBy(mutableOnly: Bool, mp: &MoveProgram, startTy: &List<Token
         } else if tag.same("block") || tag.same("blockr") {
             work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
         } else if tag.same("named") {
+            if isDynExclusiveWitnessType(mp, &t) { return true; };
             if !mutableOnly && isDynSharedWitnessType(mp, &t) { return true; };
             inst = instanceNameAt(&t, 0);
             skey = namedSeenKey(&t, &inst);

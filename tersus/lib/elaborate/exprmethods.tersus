@@ -3,7 +3,7 @@ import data::codec::codec { Type, catSStr, catStrS, catStrings };
 import elaborate::check { mentionsParameter };
 import elaborate::calls { argsOfFn, head, scopeLookup, teHead };
 import elaborate::core { baseNameOf, typeIsLocalCellElab, unrefOf };
-import elaborate::dyn { inferDynBoxMethodCall, inferDynRefMethodCall, isDynBoxTy, isDynRefBorrowExpr, isDynRefTy };
+import elaborate::dyn { dynMethodIsMut, inferDynBoxMethodCall, inferDynRefMethodCall, inferDynRefMutMethodCall, isDynBoxTy, isDynRefBorrowExpr, isDynRefMutTy, isDynRefTy };
 import elaborate::expr { hasDynOrConvertExpr, borrowTypedPlace, callLocalAllocatorScoped, cloneCall, cloneTraitInput, constantInt, inferExpected, inferExpr, isLocalAllocatorOp, isPackSlice, isPackVar, ordinaryBuiltin, packIndexFolds, packValueText, regionMethodCall, requireBorrowPlace, typesHeads };
 import elaborate::out { emitExpressions, emitVal, emitVar };
 import elaborate::records { codecTypeAt, exprOf, isVar, listItems, nameText, nodeIn, varName };
@@ -252,6 +252,28 @@ fn autoBorrowMethodReceiver(st: St, recvKindWant: TyKind, receiverKind: TyKind, 
     st.te = receiver;
     return st;
 };
+fn dispatchDynMethodCall(st: St, receiver: TE, receiverKind: TyKind, receiverTy: Int, method: &String, args: &List<Int>) -> St ~ {
+    isBox = isDynBoxTy(&st, receiverTy);
+    isMut = !isBox && isDynRefMutTy(&st, receiverTy);
+    if isBox || isMut {
+        needMut = dynMethodIsMut(&st, receiverTy, method);
+        rKind = receiverKind;
+        recv = receiver;
+        if rKind != TyKind::Ref && rKind != TyKind::MutRef && placeForm(&st, recv.node) {
+            st = borrowTypedPlace(st, needMut, recv.node, recv);
+            if st.status != 0 { return st; };
+            bRecv = takeTE(&mut st);
+            st = captureExpression(st, clone(bRecv));
+            if st.status != 0 { return st; };
+            recv = takeTE(&mut st);
+            rKind = if needMut { TyKind::MutRef } else { TyKind::Ref };
+        };
+        if isBox { return inferDynBoxMethodCall(st, recv, rKind, receiverTy, method, args); };
+        return inferDynRefMutMethodCall(st, recv, rKind, receiverTy, method, args);
+    };
+    return inferDynRefMethodCall(st, receiver, receiverKind, receiverTy, method, args);
+};
+
 fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
     if size(args) > 0 && isVar(&st, nth(args, 0)) {
         rname = varName(&st, nth(args, 0));
@@ -313,21 +335,9 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
     hasBlanketM = bMethodIdx >= 0;
     hasMultiBlanket = bMethodIdx >= 0 && size(st.assoc.valueRefAt(bMethodIdx)) > 1;
     hasConcreteM = st.assoc.lookupIndex(&cMethodKey) >= 0;
-    if (isDynRefTy(&st, receiverTy) || isDynBoxTy(&st, receiverTy)) && !hasConcreteM {
+    if (isDynRefTy(&st, receiverTy) || isDynRefMutTy(&st, receiverTy) || isDynBoxTy(&st, receiverTy)) && !hasConcreteM {
         if !hasBlanketM {
-            if isDynBoxTy(&st, receiverTy) {
-                if receiverKind != TyKind::Ref && receiverKind != TyKind::MutRef && placeForm(&st, receiver.node) {
-                    st = borrowTypedPlace(st, false, receiver.node, receiver);
-                    if st.status != 0 { return st; };
-                    bRecv = takeTE(&mut st);
-                    st = captureExpression(st, clone(bRecv));
-                    if st.status != 0 { return st; };
-                    receiver = takeTE(&mut st);
-                    return inferDynBoxMethodCall(st, receiver, TyKind::Ref, receiverTy, &method, args);
-                };
-                return inferDynBoxMethodCall(st, receiver, receiverKind, receiverTy, &method, args);
-            };
-            return inferDynRefMethodCall(st, receiver, receiverKind, receiverTy, &method, args);
+            return dispatchDynMethodCall(st, receiver, receiverKind, receiverTy, &method, args);
         };
         specDyn = copyState(&st);
         let emptyArgTysDyn: List<Int> = [];
@@ -345,19 +355,7 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
             };
         };
         if specDyn.status != 0 {
-            if isDynBoxTy(&st, receiverTy) {
-                if receiverKind != TyKind::Ref && receiverKind != TyKind::MutRef && placeForm(&st, receiver.node) {
-                    st = borrowTypedPlace(st, false, receiver.node, receiver);
-                    if st.status != 0 { return st; };
-                    bRecv = takeTE(&mut st);
-                    st = captureExpression(st, clone(bRecv));
-                    if st.status != 0 { return st; };
-                    receiver = takeTE(&mut st);
-                    return inferDynBoxMethodCall(st, receiver, TyKind::Ref, receiverTy, &method, args);
-                };
-                return inferDynBoxMethodCall(st, receiver, receiverKind, receiverTy, &method, args);
-            };
-            return inferDynRefMethodCall(st, receiver, receiverKind, receiverTy, &method, args);
+            return dispatchDynMethodCall(st, receiver, receiverKind, receiverTy, &method, args);
         };
     };
     hasClosureM = false;
@@ -442,7 +440,7 @@ fn inferDotArgsForMethod(st: St, fnName: &String, receiver: TE, args: &List<Int>
             inferred.push(TE { node: ai, types: [] });
         } else if hasDynOrConvertExpr(&st, ai) && i < size(&mParams) {
             rawP = get(&mParams, i);
-            if isDynRefTy(&st, rawP) {
+            if isDynRefTy(&st, rawP) || isDynRefMutTy(&st, rawP) {
                 drx = tyAt(&st, resolve(&st, rawP));
                 if size(&drx.args) = 2 && kindOf(&st, resolve(&st, get(&drx.args, 1))) = TyKind::IfaceTrait {
                     st = lScoped(st);

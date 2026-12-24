@@ -22,13 +22,14 @@ import mir::moves::base {
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
     MoveProgram, MoveCache, localTypeOf,
-    isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldReference, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, boxStorageInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee, isHiddenAsyncProjType,
+    isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldReference, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, boxStorageInner, isCellOrPermType, isCellOrPermOrGuardType, isDynRefMutOrBoxType, isDynSharedWitnessType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee, isHiddenAsyncProjType,
     mayContainLinearGo, mayContainLinearGoWith, isNonLinearGhostType, isNonLinearGhostCopyGo,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf, ownerOfStr, baseNameOfStr, fnTableIndexStr,
     cachedMayHoldRef, cachedMayHoldUpdate, cachedHoldsDrop, cachedHasLinearParts, cachedLinearPartsIndex, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
     localTypeRef, localTypeRefOr, placeTypeOf, projectedPlaceType
 };
 import mir::moves::domain {
+    carriedBy,
     FnCx, isCopyLocal, isReferenceLocal, isPackRoot, readLentParam, incomingRoot,
     MovedEntry, HeldEntry, Loan, FieldLoanEntry, MoveState, emptyMoveState,
     joinState, sameShape, sameState, concatPlaces, concatInts,
@@ -1165,9 +1166,11 @@ fn assignListLoans(
         };
         return noneRule;
     };
-    if ((op.same("dynSharedWitnessNew") || op.same("dynCheckShared") || op.same("dynUpcastShared") || op.same("dynAsShared")) && size(&ops) >= 3) || (op.same("dynOwnBorrow") && size(&ops) >= 1) {
+    if ((op.same("dynSharedWitnessNew") || op.same("dynCheckShared") || op.same("dynUpcastShared") || op.same("dynAsShared") || op.same("dynMutWitnessNew") || op.same("dynCheckMut") || op.same("dynUpcastMut") || op.same("dynAsMut")) && size(&ops) >= 3) || ((op.same("dynOwnBorrow") || op.same("dynOwnBorrowMut") || op.same("dynMutAsShared") || op.same("dynMutReborrow")) && size(&ops) >= 1) || (op.same("dynAttachSharedLoan") && size(&ops) >= 2) {
         ps = [];
-        loanArgIdx = if op.same("dynUpcastShared") || op.same("dynOwnBorrow") { 0 } else { 2 };
+        loanArgIdx = if op.same("dynUpcastShared") || op.same("dynUpcastMut") || op.same("dynOwnBorrow") || op.same("dynOwnBorrowMut") || op.same("dynMutAsShared") || op.same("dynMutReborrow") { 0 } else if op.same("dynAttachSharedLoan") { 1 } else { 2 };
+        expandCarried = op.same("dynAsShared") || op.same("dynAsMut") || op.same("dynAttachSharedLoan");
+        keepHolder = op.same("dynAsMut") || op.same("dynAttachSharedLoan");
         if loanArgIdx < size(&ops) {
         olR = operandLocalTok(get(&ops, loanArgIdx));
         if olR is Option::Some {
@@ -1176,8 +1179,11 @@ fn assignListLoans(
             if size(&allSrc) > 0 {
                 for rp in &allSrc {
                     res = resolvePlaceChain(fnInfo, st1, clone(rp));
-                    if op.same("dynAsShared") {
+                    if expandCarried {
                         carried = carriedBy(mp, cache, fnInfo, st1, &res.place);
+                        if keepHolder && (op.same("dynAsMut") || (res.place.root >= 0 && isDynRefMutOrBoxType(mp, localTypeOf(fnInfo, res.place.root)))) {
+                            ps.push(clone(res.place));
+                        };
                         if size(&carried) > 0 {
                             for cr in &carried {
                                 resC = resolvePlaceChain(fnInfo, st1, clone(cr.place));
@@ -1193,8 +1199,11 @@ fn assignListLoans(
             } else {
                 for rp in placesOf(st1, srcLoc) {
                     res = resolvePlaceChain(fnInfo, st1, clone(rp));
-                    if op.same("dynAsShared") {
+                    if expandCarried {
                         carried = carriedBy(mp, cache, fnInfo, st1, &res.place);
+                        if keepHolder && (op.same("dynAsMut") || (res.place.root >= 0 && isDynRefMutOrBoxType(mp, localTypeOf(fnInfo, res.place.root)))) {
+                            ps.push(clone(res.place));
+                        };
                         if size(&carried) > 0 {
                             for cr in &carried {
                                 resC = resolvePlaceChain(fnInfo, st1, clone(cr.place));
@@ -2101,6 +2110,20 @@ fn assignTakenApart(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, st1: MoveState
     dHd1 = mem::replace(&mut st1.held, newHeld);
     return st1;
 };
+// dynAsShared reads the loan carried by the witness, not the address of the witness field.
+// Only discharge a single, unambiguous borrow of an incoming shared witness.
+fn readsCarriedDynLoan(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, line: &List<Token>, rvPos: Int, root: Int) -> Bool ~ {
+    if !readLentParam(fnInfo, root) || !wordIs(line, rvPos + 1, "dynAsShared") { return false; };
+    witness = operandLocalAt(line, operandEnd(line, operandEnd(line, rvPos + 3)));
+    if !(witness is Option::Some) { return false; };
+    loans = loansOfState(st, (witness as Option::Some).value);
+    if size(&loans) != 1 { return false; };
+    source = get(&loans, 0);
+    if source.root != root || size(&source.steps) != 1 || !(get(&source.steps, 0) is Step::SField) { return false; };
+    fieldTy = placeTypeOf(mp, fnInfo, source);
+    return fieldTy is Option::Some && isDynSharedWitnessType(mp, &(fieldTy as Option::Some).value);
+};
+
 fn assignStmt(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -2410,6 +2433,9 @@ fn assignStmt(
                 };
             };
             if size(&directBorrowVal) > 0 { directBorrowVal = nubInts(&directBorrowVal); };
+            if size(&directBorrowVal) = 1 && tag.same("listop") && readsCarriedDynLoan(mp, fnInfo, &st1, line, rvPos, get(&directBorrowVal, 0)) {
+                directBorrowVal = [];
+            };
         };
     };
 
@@ -3441,8 +3467,29 @@ fn callPostErrors(
     };
 
     isBoundAsyncProj = (callName is Option::Some) && HashSet::contains(&mp.boundCalls, &(callName as Option::Some).value) && isHiddenAsyncProjType(&mp.defs, &mp.traitDefIds, resultType);
+    isDynAttachNext = false;
+    if callName is Option::None && size(&call.args) >= 1 {
+        a0Lo = operandLocalTok(get(&call.args, 0));
+        if a0Lo is Option::Some && wordIs(localTypeOf(fnInfo, (a0Lo as Option::Some).value), 0, "addr") {
+            for nb in &fnInfo.blocks {
+                if nb.id = call.nextBlock && size(&nb.lines) > 0 {
+                    for ln in &nb.lines {
+                        if wordIs(ln, 0, "assign") && wordIs(ln, 2, "listop") && wordIs(ln, 3, "dynAttachSharedLoan") {
+                            dOps = rvalueOperands(ln, 2);
+                            if size(&dOps) >= 2 {
+                                dA0 = operandLocalTok(get(&dOps, 0));
+                                if dA0 is Option::Some && (dA0 as Option::Some).value = dest {
+                                    isDynAttachNext = true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
     unsourced = [];
-    if size(sources) = 0 && cachedMayHoldRef(mp, cache, resultType) && !genericCallee(mp, callName) && !isBoundAsyncProj && !cmTag.eqStr("seqNew") && !cmTag.eqStr("seqWithCapacity") {
+    if size(sources) = 0 && cachedMayHoldRef(mp, cache, resultType) && !genericCallee(mp, callName) && !isBoundAsyncProj && !isDynAttachNext && !cmTag.eqStr("seqNew") && !cmTag.eqStr("seqWithCapacity") {
         txt = "the loans of ".concatString(describeLocal(fnInfo, dest)).concatStr(" are not modelled: the call gives a value that can hold a reference and is given nothing it could hold or borrow");
         unsourced = [message(fnInfo, pos, &txt)];
     };

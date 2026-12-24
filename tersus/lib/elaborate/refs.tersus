@@ -361,35 +361,38 @@ fn expressionPlaces(st: &St, e: Int) -> List<Place> ~ {
         if place.ok { return resolveRefPlaces(st, clone(place.root), clone(place.steps)); };
         return expressionPlaces(st, blkArg);
     };
-    if c.ok && callPrim(&c, AstPrim::DynSharedErasePair) && size(&c.args) = 2 {
+    if c.ok && (callPrim(&c, AstPrim::DynSharedErasePair) || callPrim(&c, AstPrim::DynMutErasePair)) && size(&c.args) = 2 {
         outD = [];
         p0 = placeSteps(st, get(&c.args, 0));
         if p0.ok { for pl in resolveRefPlaces(st, clone(p0.root), clone(p0.steps)) { outD.push(clone(pl)); }; }
         else { for pl in expressionPlaces(st, get(&c.args, 0)) { outD.push(clone(pl)); }; };
         return uniquePlaces(&outD);
     };
-    if c.ok && callPrim(&c, AstPrim::DynUpcastShared) && size(&c.args) = 3 {
+    if c.ok && (callPrim(&c, AstPrim::DynUpcastShared) || callPrim(&c, AstPrim::DynUpcastMut)) && size(&c.args) = 3 {
         return expressionPlaces(st, get(&c.args, 0));
     };
-    if c.ok && callPrim(&c, AstPrim::DynOwnBorrow) && size(&c.args) = 1 {
+    if c.ok && (callPrim(&c, AstPrim::DynOwnBorrow) || callPrim(&c, AstPrim::DynOwnBorrowMut) || callPrim(&c, AstPrim::DynMutAsShared) || callPrim(&c, AstPrim::DynMutReborrow)) && size(&c.args) = 1 {
         outOb = [];
         pOb = placeSteps(st, get(&c.args, 0));
         if pOb.ok { for pl in resolveRefPlaces(st, clone(pOb.root), clone(pOb.steps)) { outOb.push(clone(pl)); }; }
         else { for pl in expressionPlaces(st, get(&c.args, 0)) { outOb.push(clone(pl)); }; };
         return uniquePlaces(&outOb);
     };
-    if c.ok && callPrim(&c, AstPrim::DynAsShared) && size(&c.args) = 4 {
+    if c.ok && ((size(&c.args) = 4 && (callPrim(&c, AstPrim::DynAsShared) || callPrim(&c, AstPrim::DynAsMut))) || (size(&c.args) = 3 && callPrim(&c, AstPrim::DynCheckMut)) || (size(&c.args) = 2 && callPrim(&c, AstPrim::DynAttachSharedLoan))) {
         outAs = [];
-        loanA = get(&c.args, 2);
-        cL = callViewOf(st, loanA);
-        srcL = if cL.ok && callPrim(&cL, AstPrim::BorrowOf) && size(&cL.args) = 1 { get(&cL.args, 0) } else { loanA };
-        origL = refOriginsOf(st, srcL);
-        if size(&origL.names) > 0 {
-            for rn in &origL.names { outAs.push(Place { ok: true, root: clone(rn), steps: [String::new()] }); };
-        } else {
-            pAs = placeSteps(st, srcL);
-            if pAs.ok { for pl in resolveRefPlaces(st, clone(pAs.root), clone(pAs.steps)) { outAs.push(clone(pl)); }; }
-            else { for pl in expressionPlaces(st, srcL) { outAs.push(clone(pl)); }; };
+        loanIdxA = if callPrim(&c, AstPrim::DynAttachSharedLoan) { 1 } else { 2 };
+        if loanIdxA >= 0 && loanIdxA < size(&c.args) {
+            loanA = get(&c.args, loanIdxA);
+            cL = callViewOf(st, loanA);
+            srcL = if cL.ok && (callPrim(&cL, AstPrim::BorrowOf) || callPrim(&cL, AstPrim::BorrowMutOf)) && size(&cL.args) = 1 { get(&cL.args, 0) } else { loanA };
+            origL = refOriginsOf(st, srcL);
+            if size(&origL.names) > 0 {
+                for rn in &origL.names { outAs.push(Place { ok: true, root: clone(rn), steps: [String::new()] }); };
+            } else {
+                pAs = placeSteps(st, srcL);
+                if pAs.ok { for pl in resolveRefPlaces(st, clone(pAs.root), clone(pAs.steps)) { outAs.push(clone(pl)); }; }
+                else { for pl in expressionPlaces(st, srcL) { outAs.push(clone(pl)); }; };
+            };
         };
         return uniquePlaces(&outAs);
     };
@@ -621,12 +624,71 @@ fn writesText(st: &St) -> String ~ {
 };
 
 // A call that is given a place of an update parameter for updating may change it (checkCallWrites)
+fn checkDynMutWrites(st: St, e: Int) -> St ~ {
+    if st.status != 0 { return st; };
+    if size(&st.writes) = 0 { return st; };
+    places0 = expressionPlaces(&st, e);
+    cur = e;
+    for depth in 0..8 {
+        c = callViewOf(&st, cur);
+        if c.ok && size(&c.args) = 1 && (callPrim(&c, AstPrim::BorrowOf) || callPrim(&c, AstPrim::BorrowMutOf) || callPrim(&c, AstPrim::DerefOf)) {
+            cur = get(&c.args, 0);
+        };
+    };
+    let allNames: List<String> = [];
+    orig = refOriginsOf(&st, cur);
+    if !orig.failed {
+        for rn in &orig.names { allNames.push(clone(rn)); };
+    };
+    if isVar(&st, cur) {
+        vn = varName(&st, cur);
+        vi = indexIn(&st.originNames, &vn);
+        if vi >= 0 && vi < size(&st.originRoots) {
+            for rn in get(&st.originRoots, vi) { allNames.push(clone(rn)); };
+        } else {
+            allNames.push(vn);
+        };
+    };
+    hasMutHolderOrigin = false;
+    for rn in &allNames {
+        br = declaredOrigin(&st, rn);
+        if indexIn(&st.contractParams.mutHolders, &br) >= 0 { hasMutHolderOrigin = true; };
+    };
+    if !hasMutHolderOrigin && size(&places0) > 0 {
+        for pl in &places0 {
+            if pl.ok {
+                brP = declaredOrigin(&st, &pl.root);
+                pP = Place { ok: true, root: clone(brP), steps: clone(pl.steps) };
+                if (indexIn(&st.mutParams, &brP) >= 0 || indexIn(&st.contractParams.mutHolders, &brP) >= 0) && !withinWrites(&st.writes, &pP) {
+                    return typeError(st, catStrings(catSStr(catStrS("this call may change ", writesTarget(&pP)), ", which the writes clause of the function does not allow "), writesText(st)));
+                };
+            };
+        };
+        return st;
+    };
+    if orig.failed || size(&allNames) = 0 {
+        return typeError(st, catStrS("cannot determine write origin of dynamic mutable view under ", writesText(st)));
+    };
+    for rn in &allNames {
+        baseRoot = declaredOrigin(&st, rn);
+        isMutP = indexIn(&st.mutParams, &baseRoot) >= 0 || indexIn(&st.contractParams.mutHolders, &baseRoot) >= 0;
+        pM = Place { ok: true, root: clone(baseRoot), steps: [] };
+        if isMutP && !withinWrites(&st.writes, &pM) {
+            return typeError(st, catStrings(catSStr(catStrS("this call may change ", baseRoot), ", which the writes clause of the function does not allow "), writesText(st)));
+        };
+    };
+    return st;
+};
 fn checkCallWrites(st: St, e: Int) -> St ~ {
     if st.status != 0 || size(st.writes) = 0 { return st; };
     places = expressionPlaces(st, e);
     for place in &places {
-        if place.ok && indexIn(&st.mutParams, &place.root) >= 0 && !withinWrites(&st.writes, &place) {
-            return typeError(st, catStrings(catSStr(catStrS("this call may change ", writesTarget(&place)), ", which the writes clause of the function does not allow "), writesText(st)));
+        if place.ok {
+            baseR = declaredOrigin(&st, &place.root);
+            pW = Place { ok: true, root: clone(baseR), steps: clone(place.steps) };
+            if (indexIn(&st.mutParams, &baseR) >= 0 || indexIn(&st.contractParams.mutHolders, &baseR) >= 0) && !withinWrites(&st.writes, &pW) {
+                return typeError(st, catStrings(catSStr(catStrS("this call may change ", writesTarget(&pW)), ", which the writes clause of the function does not allow "), writesText(st)));
+            };
         };
     };
     return st;
@@ -740,35 +802,38 @@ fn exprOriginCandidates(st: &St, e: Int) -> List<String> ~ {
         if size(&out) = 0 { out = exprOriginCandidates(st, blkArg); };
         return uniqueOrigins(&out);
     };
-    if c.ok && callPrim(&c, AstPrim::DynSharedErasePair) && size(&c.args) = 2 {
+    if c.ok && (callPrim(&c, AstPrim::DynSharedErasePair) || callPrim(&c, AstPrim::DynMutErasePair)) && size(&c.args) = 2 {
         outD = [];
         p0 = placeSteps(st, get(&c.args, 0));
         if p0.ok { for place in resolveRefPlaces(st, clone(p0.root), clone(p0.steps)) { outD.push(clone(place.root)); }; }
         else { for rn in exprOriginCandidates(st, get(&c.args, 0)) { outD.push(clone(rn)); }; };
         return uniqueOrigins(&outD);
     };
-    if c.ok && callPrim(&c, AstPrim::DynUpcastShared) && size(&c.args) = 3 {
+    if c.ok && (callPrim(&c, AstPrim::DynUpcastShared) || callPrim(&c, AstPrim::DynUpcastMut)) && size(&c.args) = 3 {
         return exprOriginCandidates(st, get(&c.args, 0));
     };
-    if c.ok && callPrim(&c, AstPrim::DynOwnBorrow) && size(&c.args) = 1 {
+    if c.ok && (callPrim(&c, AstPrim::DynOwnBorrow) || callPrim(&c, AstPrim::DynOwnBorrowMut) || callPrim(&c, AstPrim::DynMutAsShared) || callPrim(&c, AstPrim::DynMutReborrow)) && size(&c.args) = 1 {
         outOb2 = [];
         pOb2 = placeSteps(st, get(&c.args, 0));
         if pOb2.ok { for place in resolveRefPlaces(st, clone(pOb2.root), clone(pOb2.steps)) { outOb2.push(clone(place.root)); }; }
         else { for rn in exprOriginCandidates(st, get(&c.args, 0)) { outOb2.push(clone(rn)); }; };
         return uniqueOrigins(&outOb2);
     };
-    if c.ok && callPrim(&c, AstPrim::DynAsShared) && size(&c.args) = 4 {
+    if c.ok && ((size(&c.args) = 4 && (callPrim(&c, AstPrim::DynAsShared) || callPrim(&c, AstPrim::DynAsMut))) || (size(&c.args) = 3 && callPrim(&c, AstPrim::DynCheckMut)) || (size(&c.args) = 2 && callPrim(&c, AstPrim::DynAttachSharedLoan))) {
         outAs2 = [];
-        loanA2 = get(&c.args, 2);
-        cL2 = callViewOf(st, loanA2);
-        srcL2 = if cL2.ok && callPrim(&cL2, AstPrim::BorrowOf) && size(&cL2.args) = 1 { get(&cL2.args, 0) } else { loanA2 };
-        origL2 = refOriginsOf(st, srcL2);
-        if size(&origL2.names) > 0 {
-            for rn in &origL2.names { outAs2.push(clone(rn)); };
-        } else {
-            pAs2 = placeSteps(st, srcL2);
-            if pAs2.ok { for place in resolveRefPlaces(st, clone(pAs2.root), clone(pAs2.steps)) { outAs2.push(clone(place.root)); }; }
-            else { for rn in exprOriginCandidates(st, srcL2) { outAs2.push(clone(rn)); }; };
+        loanIdxA2 = if callPrim(&c, AstPrim::DynAttachSharedLoan) { 1 } else { 2 };
+        if loanIdxA2 >= 0 && loanIdxA2 < size(&c.args) {
+            loanA2 = get(&c.args, loanIdxA2);
+            cL2 = callViewOf(st, loanA2);
+            srcL2 = if cL2.ok && (callPrim(&cL2, AstPrim::BorrowOf) || callPrim(&cL2, AstPrim::BorrowMutOf)) && size(&cL2.args) = 1 { get(&cL2.args, 0) } else { loanA2 };
+            origL2 = refOriginsOf(st, srcL2);
+            if size(&origL2.names) > 0 {
+                for rn in &origL2.names { outAs2.push(clone(rn)); };
+            } else {
+                pAs2 = placeSteps(st, srcL2);
+                if pAs2.ok { for place in resolveRefPlaces(st, clone(pAs2.root), clone(pAs2.steps)) { outAs2.push(clone(place.root)); }; }
+                else { for rn in exprOriginCandidates(st, srcL2) { outAs2.push(clone(rn)); }; };
+            };
         };
         return uniqueOrigins(&outAs2);
     };
@@ -885,12 +950,13 @@ fn exprRefOrigins(st: St, e: Int) -> St ~ {
         st.names = out; return st;
     };
     if cOk && (readsThroughBi(&cBi) && size(&cArgs) = 1) { return exprRefOrigins(st, nth(&cArgs, 0)); };
-    if cOk && biPrim(&cBi, AstPrim::DynUpcastShared) && size(&cArgs) = 3 { return exprRefOrigins(st, nth(&cArgs, 0)); };
-    if cOk && biPrim(&cBi, AstPrim::DynOwnBorrow) && size(&cArgs) = 1 { return exprRefOrigins(st, nth(&cArgs, 0)); };
-    if cOk && biPrim(&cBi, AstPrim::DynAsShared) && size(&cArgs) = 4 {
-        loanA3 = nth(&cArgs, 2);
+    if cOk && (biPrim(&cBi, AstPrim::DynUpcastShared) || biPrim(&cBi, AstPrim::DynUpcastMut)) && size(&cArgs) = 3 { return exprRefOrigins(st, nth(&cArgs, 0)); };
+    if cOk && (biPrim(&cBi, AstPrim::DynOwnBorrow) || biPrim(&cBi, AstPrim::DynOwnBorrowMut) || biPrim(&cBi, AstPrim::DynMutAsShared) || biPrim(&cBi, AstPrim::DynMutReborrow)) && size(&cArgs) = 1 { return exprRefOrigins(st, nth(&cArgs, 0)); };
+    if cOk && ((size(&cArgs) = 4 && (biPrim(&cBi, AstPrim::DynAsShared) || biPrim(&cBi, AstPrim::DynAsMut))) || (size(&cArgs) = 3 && biPrim(&cBi, AstPrim::DynCheckMut)) || (size(&cArgs) = 2 && biPrim(&cBi, AstPrim::DynAttachSharedLoan))) {
+        loanIdxA3 = if biPrim(&cBi, AstPrim::DynAttachSharedLoan) { 1 } else { 2 };
+        loanA3 = nth(&cArgs, loanIdxA3);
         cL3 = callViewOf(&st, loanA3);
-        srcL3 = if cL3.ok && callPrim(&cL3, AstPrim::BorrowOf) && size(&cL3.args) = 1 { nth(&cL3.args, 0) } else { loanA3 };
+        srcL3 = if cL3.ok && (callPrim(&cL3, AstPrim::BorrowOf) || callPrim(&cL3, AstPrim::BorrowMutOf)) && size(&cL3.args) = 1 { nth(&cL3.args, 0) } else { loanA3 };
         return exprRefOrigins(st, srcL3);
     };
     candidates = exprOriginCandidates(st, e);
@@ -983,12 +1049,13 @@ fn refOriginsOf(st: &St, e: Int) -> Origins ~ {
         return Origins { names: out, failed: anyFailed };
     };
     if c.ok && (readsThroughCall(&c) && size(&c.args) = 1) { return refOriginsOf(st, nth(&c.args, 0)); };
-    if c.ok && callPrim(&c, AstPrim::DynUpcastShared) && size(&c.args) = 3 { return refOriginsOf(st, nth(&c.args, 0)); };
-    if c.ok && callPrim(&c, AstPrim::DynOwnBorrow) && size(&c.args) = 1 { return refOriginsOf(st, nth(&c.args, 0)); };
-    if c.ok && callPrim(&c, AstPrim::DynAsShared) && size(&c.args) = 4 {
-        loanA4 = nth(&c.args, 2);
+    if c.ok && (callPrim(&c, AstPrim::DynUpcastShared) || callPrim(&c, AstPrim::DynUpcastMut)) && size(&c.args) = 3 { return refOriginsOf(st, nth(&c.args, 0)); };
+    if c.ok && (callPrim(&c, AstPrim::DynOwnBorrow) || callPrim(&c, AstPrim::DynOwnBorrowMut) || callPrim(&c, AstPrim::DynMutAsShared) || callPrim(&c, AstPrim::DynMutReborrow)) && size(&c.args) = 1 { return refOriginsOf(st, nth(&c.args, 0)); };
+    if c.ok && ((size(&c.args) = 4 && (callPrim(&c, AstPrim::DynAsShared) || callPrim(&c, AstPrim::DynAsMut))) || (size(&c.args) = 3 && callPrim(&c, AstPrim::DynCheckMut)) || (size(&c.args) = 2 && callPrim(&c, AstPrim::DynAttachSharedLoan))) {
+        loanIdxA4 = if callPrim(&c, AstPrim::DynAttachSharedLoan) { 1 } else { 2 };
+        loanA4 = nth(&c.args, loanIdxA4);
         cL4 = callViewOf(st, loanA4);
-        srcL4 = if cL4.ok && callPrim(&cL4, AstPrim::BorrowOf) && size(&cL4.args) = 1 { nth(&cL4.args, 0) } else { loanA4 };
+        srcL4 = if cL4.ok && (callPrim(&cL4, AstPrim::BorrowOf) || callPrim(&cL4, AstPrim::BorrowMutOf)) && size(&cL4.args) = 1 { nth(&cL4.args, 0) } else { loanA4 };
         return refOriginsOf(st, srcL4);
     };
     return Origins { names: exprOriginCandidates(st, e), failed: false };
