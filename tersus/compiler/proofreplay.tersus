@@ -1,0 +1,240 @@
+import std::cell { RefCell };
+import compiler::bootstrap { StatusOut, statusErr };
+import compiler::capture { CaptureOut, captureEntry, captureOverlay };
+import compiler::cliargs { ProofQuery };
+import compiler::clioutput { eprintLine };
+import compiler::compiler { LinkOut, StdLibCache, ValInfo, WorkerCacheState, checkPostValidateErase, collectPhysicalBridges, elaborateAndLinkWithPositions, linkErr, validateLinkedProgram };
+import compiler::os { Worker, sha256String, startWorker };
+import compiler::proof { extractModelStorage, prepareProofView };
+import compiler::proofassist { ProofInput, ProofSite, appendProofJsonString, decodeProofFrameName, firstProofRefusal, proofFrameIndex, proofFrames, proofInputError, proofPrint, proofProbe, proofSites, proofSitesAt, selectEntryProofFrame };
+import compiler::proofedit { ProofEdit, proofCandidates, proofConditionAllowed, proofInsert };
+import data::codec::codec { pushIntDigits };
+import data::validator::validator { ValidationOutcome };
+import mir::full::full { FullProgram };
+
+struct ReplaySettings {
+    pub frontend: String,
+    pub validator: ValInfo,
+    pub diagnosticPath: String,
+    pub cacheDir: String,
+    pub usedCatalog: Bool
+};
+
+fn linkProofOverlay(opts: &ReplaySettings, e0: &Worker, stdCache: &RefCell<StdLibCache>, workers: &RefCell<WorkerCacheState>, capture: CaptureOut, keepPositions: Bool) -> LinkOut ~ {
+    f0 = startWorker(&opts.frontend, true);
+    if !f0.ok { return linkErr(String::fromStr("could not start proof overlay frontend")); };
+    return elaborateAndLinkWithPositions(&f0, e0, capture.request, capture.hasStd, stdCache, workers, opts.usedCatalog, true, keepPositions);
+};
+
+fn ordinaryReplay(opts: &ReplaySettings, e0: &Worker, stdCache: &RefCell<StdLibCache>, workers: &RefCell<WorkerCacheState>, capture: CaptureOut) -> StatusOut ~ {
+    if !capture.ok { return statusErr(capture.error); };
+    linked = linkProofOverlay(opts, e0, stdCache, workers, capture, false);
+    if !linked.ok { return statusErr(linked.error); };
+    checked = validateLinkedProgram(e0, &opts.validator, &opts.cacheDir, &linked, true);
+    if !checked.ok { return statusErr(checked.error); };
+    return checkPostValidateErase(e0, linked.linkedProg);
+};
+
+fn proofReplayInput(e0: &Worker, linked: &LinkOut, prog: &FullProgram, mono: Bool) -> ProofInput ~ {
+    let bridges: HashSet<String> = HashSet::new();
+    if linked.hasCore {
+        physical = extractModelStorage(clone(linked.coreProg));
+        if !physical.ok { return proofInputError(physical.error); };
+        bridges = collectPhysicalBridges(&physical.view.functions);
+    };
+    return proofFrames(e0, prog, mono, false, &bridges);
+};
+
+fn proofProbeForSite(valPath: &String, input: &ProofInput, site: &ProofSite, deep: Bool) -> StatusOut ~ {
+    idx = proofFrameIndex(input, &site.frame);
+    if idx < 0 { return statusErr(String::fromStr("no frame at this proof site")); };
+    return proofProbe(valPath, input, idx, site.block, site.step, deep);
+};
+
+fn exactProofStatus(doc: &String, proved: Bool) -> Bool ~ {
+    // These fixed fields come from the certified worker; it doesn't emit source strings.
+    return doc.contains("\"status\":\"selected\"") && doc.contains("\"loop_sweep\":false")
+        && (if proved { doc.contains("\"default\":\"proved\"") } else { doc.contains("\"default\":\"unproved\"") });
+};
+
+fn reportVerifiedPatch(query: &ProofQuery, snapshot: &String, digest: &String, edit: &ProofEdit) -> Int ~ {
+    if query.json {
+        out = String::fromStr("{\"version\":1,\"status\":\"verified\",\"replay\":\"normal-check\",\"snapshot_sha256\":");
+        d0 = appendProofJsonString(&mut out, snapshot);
+        d1 = out.pushStrView(",\"patch\":{\"path\":");
+        d2 = appendProofJsonString(&mut out, &query.target);
+        d3 = out.pushStrView(",\"expected_sha256\":");
+        d4 = appendProofJsonString(&mut out, digest);
+        d5 = out.pushStrView(",\"byte_offset\":");
+        d6 = pushIntDigits(&mut out, edit.offset);
+        d7 = out.pushStrView(",\"insert\":");
+        d8 = appendProofJsonString(&mut out, &edit.insertion);
+        d9 = out.pushStrView("}}\n");
+        d10 = out.print();
+    } else {
+        "passes tersus check with this insertion (source unchanged):\n".print();
+        edit.insertion.print();
+        "\n".print();
+    };
+    return 0;
+};
+
+fn proofGoalLabel(note: &String) -> String ~ {
+    raw = note.asStr();
+    withoutKind = raw.stripPrefix("check: ");
+    if withoutKind is Option::None { return String::new(); };
+    text = (withoutKind as Option::Some).value;
+    tab = text.find(toByte(9), 0);
+    return text.sub(0, tab).toString();
+};
+
+fn movedProofPosition(site: &ProofSite, edit: &ProofEdit) -> (Int, Int) ~ {
+    v = edit.insertion.asStr();
+    column = site.column;
+    line = site.line;
+    for i in 0..v.bytes.len {
+        if line <= 0 || line >= 1000000000 || column <= 0 || column >= 1000000000 { return (0, 0); };
+        b = toInt(v.get(i));
+        if b = 10 { line = line + 1; column = 1; }
+        else if b = 9 { column = column + 8 - (column - 1) % 8; }
+        else if b < 128 || b >= 192 { column = column + 1; };
+    };
+    return (line, column);
+};
+
+fn checkReplaySite(opts: &ReplaySettings, e0: &Worker, linked: &LinkOut, query: &ProofQuery, line: Int, column: Int, frame: &String, goal: &String) -> Int ~ {
+    prep = prepareProofView(clone(linked.linkedProg));
+    if !prep.ok { return 0 - 1; };
+    input = proofReplayInput(e0, linked, &prep.view, prep.mono);
+    if size(&input.error.bytes) > 0 { return 0 - 1; };
+    sites = proofSitesAt(e0, &input, frame, line, column);
+    if size(&sites.error.bytes) > 0 || sites.truncated { return 0 - 1; };
+    hits = 0;
+    for site in &sites.sites {
+        if site.note.startsWith("check: ") && (size(&frame.bytes) = 0 || site.frame = frame)
+            && (size(&goal.bytes) = 0 || proofGoalLabel(&site.note) = goal)
+            && selectEntryProofFrame(&site.frame, &prep.view, &query.target) {
+            diag = proofProbeForSite(&opts.diagnosticPath, &input, site, false);
+            if !diag.ok { return 0 - 1; };
+            if exactProofStatus(&diag.value, false) { return 0; };
+            if !exactProofStatus(&diag.value, true) { return 0 - 1; };
+            hits = hits + 1;
+        };
+    };
+    if hits = 0 || (size(&goal.bytes) > 0 && hits != 1) { return 0 - 1; };
+    return 1;
+};
+
+fn replayReached(opts: &ReplaySettings, e0: &Worker, stdCache: &RefCell<StdLibCache>, workers: &RefCell<WorkerCacheState>, modified: &CaptureOut, query: &ProofQuery, expected: &ProofSite, edit: &ProofEdit) -> Bool ~ {
+    goal = proofGoalLabel(&expected.note);
+    if size(&goal.bytes) = 0 { return false; };
+    linked = linkProofOverlay(opts, e0, stdCache, workers, clone(modified), true);
+    if !linked.ok { return false; };
+    (line, column) = movedProofPosition(expected, edit);
+    return checkReplaySite(opts, e0, &linked, query, line, column, &expected.frame, &goal) = 1;
+};
+
+fn tryProofSuggestions(opts: &ReplaySettings, e0: &Worker, stdCache: &RefCell<StdLibCache>, workers: &RefCell<WorkerCacheState>, query: &ProofQuery, snapshot: &String, capture: &CaptureOut, source: &String, site: &ProofSite, diagnostic: &String) -> Int ~ {
+    digest = sha256String(source);
+    goal = proofGoalLabel(&site.note);
+    cand = proofCandidates(source, site.line, site.column, &goal);
+    n = size(&cand);
+    trials = 0;
+    for width in 1..3 {
+        for left in 0..n {
+            end = if width = 1 { left + 1 } else { n };
+            for right in left..end {
+                if trials < 10 && (width = 1 || left < right) {
+                    trials = trials + 1;
+                    terms = [clone(get(&cand, left))];
+                    if width = 2 { terms.push(clone(get(&cand, right))); };
+                    edit = proofInsert(source, site.line, site.column, &terms);
+                    if edit.ok {
+                        overlay = captureOverlay(capture, &edit.source);
+                        ran = ordinaryReplay(opts, e0, stdCache, workers, clone(overlay));
+                        if ran.ok && replayReached(opts, e0, stdCache, workers, &overlay, query, site, &edit) {
+                            return reportVerifiedPatch(query, snapshot, &digest, &edit);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    detail = String::fromStr("no tested affirm chain passed normal check and reached the original obligation");
+    if diagnostic.contains("\"deep\":\"proved\"") {
+        detail = "Deep search found a proof, but ".concatString(&detail);
+    };
+    return proofPrint(query, snapshot, "no_suggestion", String::new(), &detail);
+};
+
+fn runExplicitProbe(opts: &ReplaySettings, e0: &Worker, stdCache: &RefCell<StdLibCache>, workers: &RefCell<WorkerCacheState>, query: &ProofQuery, snapshot: &String, capture: &CaptureOut, source: &String) -> Int ~ {
+    if !proofConditionAllowed(&query.goal) || query.goal.contains("=>") {
+        "proof: --goal must be a single ordinary proof condition\n".printError(); return 2;
+    };
+    terms = [clone(query.goal)];
+    edit = proofInsert(source, query.line, query.column, &terms);
+    if !edit.ok { d0 = eprintLine(&edit.error); return 2; };
+    overlay = captureOverlay(capture, &edit.source);
+    if !overlay.ok { d1 = eprintLine(&overlay.error); return 1; };
+    linked = linkProofOverlay(opts, e0, stdCache, workers, clone(overlay), true);
+    if !linked.ok { return proofPrint(query, snapshot, "not_confirmed", String::new(), &linked.error); };
+    seen = checkReplaySite(opts, e0, &linked, query, query.line, query.column, String::new(), String::new());
+    if seen = 0 {
+        return proofPrint(query, snapshot, "unproved", String::new(), String::fromStr("ordinary validation did not prove the inserted goal"));
+    };
+    if seen < 0 {
+        return proofPrint(query, snapshot, "not_confirmed", String::new(), String::fromStr("the inserted goal did not map to a reached ordinary check"));
+    };
+    run = ordinaryReplay(opts, e0, stdCache, workers, overlay);
+    if run.ok {
+        return proofPrint(query, snapshot, "verified", String::new(), String::fromStr("the source overlay passed ordinary check; no file was changed"));
+    };
+    detail = "The inserted goal passed on an observed path, but the full file did not validate. ".concatString(&run.error);
+    return proofPrint(query, snapshot, "observed_visit_proved_file_refused", String::new(), &detail);
+};
+
+fn runProofEditCommand(opts: &ReplaySettings, e0: &Worker, stdCache: &RefCell<StdLibCache>, workers: &RefCell<WorkerCacheState>, query: &ProofQuery, snapshot: &String, capture: &CaptureOut, linked: &LinkOut) -> Int ~ {
+    entry = captureEntry(capture);
+    if !entry.ok || entry.fromSource { d0 = eprintLine(&entry.error); return 1; };
+    if query.action.eqStr("probe") { return runExplicitProbe(opts, e0, stdCache, workers, query, snapshot, capture, &entry.source); };
+    prep = prepareProofView(clone(linked.linkedProg));
+    if !prep.ok { d1 = eprintLine(&prep.error); return 1; };
+    input = proofReplayInput(e0, linked, &prep.view, prep.mono);
+    if size(&input.error.bytes) > 0 { return proofPrint(query, snapshot, "unsupported", String::new(), &input.error); };
+    if query.line > 0 {
+        mapped = proofSitesAt(e0, &input, &query.frame, query.line, query.column);
+        if size(&mapped.error.bytes) > 0 { d2 = eprintLine(&mapped.error); return 1; };
+        if mapped.truncated { return proofPrint(query, snapshot, "ambiguous", String::new(), String::fromStr("too many matching checks; narrow the location or select a function")); };
+        for site in &mapped.sites {
+            if site.note.startsWith("check") && (size(&query.frame.bytes) = 0 || query.frame = site.frame) && selectEntryProofFrame(&site.frame, &prep.view, &query.target) {
+                observed = proofProbeForSite(&opts.diagnosticPath, &input, site, query.deep);
+                if observed.ok && exactProofStatus(&observed.value, false) {
+                    return tryProofSuggestions(opts, e0, stdCache, workers, query, snapshot, capture, &entry.source, site, &observed.value);
+                };
+            };
+        };
+    } else {
+        first = firstProofRefusal(&opts.diagnosticPath, &input, &query.frame);
+        if size(&first.error.bytes) > 0 { d3 = eprintLine(&first.error); return 1; };
+        if first.outcome is ValidationOutcome::Unproved && first.frame >= 0 && first.frame < size(&input.spans) {
+            v = first.outcome as ValidationOutcome::Unproved;
+            encoded = get(&input.spans, first.frame).view(input.encoded.asStr());
+            decoded = decodeProofFrameName(encoded.name);
+            if decoded is Option::None { "proof: invalid validation frame name\n".printError(); return 1; };
+            frame = (decoded as Option::Some).value;
+            if v.block >= 0 && v.step >= 0 && selectEntryProofFrame(&frame, &prep.view, &query.target) {
+                mapped = proofSites(e0, &input, &frame, v.block, v.step);
+                if size(&mapped.error.bytes) > 0 { d4 = eprintLine(&mapped.error); return 1; };
+                if mapped.truncated { return proofPrint(query, snapshot, "ambiguous", String::new(), String::fromStr("no unique source location for the first refusal")); };
+                if size(&mapped.sites) = 1 {
+                    site = get(&mapped.sites, 0);
+                    observed = proofProbe(&opts.diagnosticPath, &input, first.frame, 0 - 1, 0 - 1, query.deep);
+                    if observed.ok && exactProofStatus(&observed.value, false) {
+                        return tryProofSuggestions(opts, e0, stdCache, workers, query, snapshot, capture, &entry.source, site, &observed.value);
+                    };
+                };
+            };
+        };
+    };
+    return proofPrint(query, snapshot, "no_target", String::new(), String::fromStr("no reached, unproved ordinary check was identified in the entry file"));
+};

@@ -6,7 +6,7 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstNode, AstValidation, AstBuiltin, AstValue };
 import data::codec::codec { Token, IntKind, intKindBits, intKindSigned, intKindSuffix, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp, FloatKind, floatKindBits, floatKindFromWire, floatKindIsRaw, floatKindWire };
-import data::meta::meta { FnKind };
+import data::meta::meta { FnKind, Span };
 import data::defs::defs { defImplNameForCheckNameMap };
 import data::validator::validator {
     ExecutionEnd, ExecutionStep, LocalBindingPair, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef,
@@ -57,17 +57,17 @@ import mir::instances::names { instanceNameAt };
 import mir::encode::variants { variantFamily, variantPredicate };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, EncBlock, EncStep, FnInfo, FnTable, LoopInfo, ProofRule, RefResult,
-    SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
+    SplitEnv, SourceMark, StepsResult, StorageInfo, ValidatorSymbol,
     applyBuiltinStep, applySymStep, assignStep, assumeStep, buildFnTable, checkStep, contextWithApps,
     emptyBuildWithLocals, encStep, fresh, freshLocal, havocStep, internSymbol, isModelBoxName, isModelSequenceName, isModelSliceName,
     literalBigInt, literalBool, literalFloat, literalInt, localRef, maxLocalLimit, operandAt, parseFnInfo, protocolStorageOf,
     serializeFunction, splitEnvOf, splitNameValue, splitTermView, splitValidationAt, termRef
 };
 fn blockWire(id: Int, steps: List<EncStep>, ending: ExecutionEnd) -> EncBlock ~ {
-    return EncBlock { id: id, steps: steps, loopCheckNotes: [], end: ending };
+    return EncBlock { id: id, steps: steps, loopCheckNotes: [], sourceMarks: [], sourceStepLimit: 0, end: ending };
 };
 fn blockWireLoop(id: Int, steps: List<EncStep>, checkNotes: List<String>, ending: ExecutionEnd) -> EncBlock ~ {
-    return EncBlock { id: id, steps: steps, loopCheckNotes: checkNotes, end: ending };
+    return EncBlock { id: id, steps: steps, loopCheckNotes: checkNotes, sourceMarks: [], sourceStepLimit: 0, end: ending };
 };
 fn blockJump(target: Int) -> ExecutionEnd ~ {
     return ExecutionEnd::Jump { target: target };
@@ -1029,7 +1029,7 @@ fn scalarAssignment(
     row: &List<Token>,
     acc: BlockSteps
 ) -> BlockSteps ~ {
-    if wordIs(row, 0, "ghost") && wordIs(row, 1, "position") {
+    if wordIs(row, 0, "ghost") && (wordIs(row, 1, "position") || wordIs(row, 1, "continuation")) {
         if acc.state.keepNotes && size(row) >= 4 {
             ln = integerAt(row, size(row) - 2);
             if ln is Option::Some {
@@ -1581,6 +1581,27 @@ fn finishScalarBlockAcc(
     finalAcc = BlockSteps { ok: accOk, extra: accExtra, steps: accSteps, state: stEnd, conditions: accConds };
     return finishScalarBlock(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, hasLiveOut, liveOut, termRow, &endDefined, finalAcc);
 };
+fn tracksSourceMarks(info: &FnInfo, blockId: Int, emitId: Int, isFastLoop: Bool, state: &BuildState) -> Bool ~ {
+    return state.keepNotes && blockId = emitId && !isFastLoop && !info.meta.isMono
+        && (info.isMain || info.meta.kind = FnKind::Fn || info.meta.kind = FnKind::TraitImpl);
+};
+fn recordSourceMark(row: &List<Token>, step: Int, marks: &mut List<SourceMark>) -> Int writes(marks) ~ {
+    start = wordIs(row, 1, "position");
+    if !wordIs(row, 0, "ghost") || !(start || wordIs(row, 1, "continuation")) { return 0; };
+    n = size(row);
+    line = integerAt(row, n - 2).unwrapOr(0);
+    col = integerAt(row, n - 1).unwrapOr(0);
+    marks.push(SourceMark { span: Span { line: line, col: col }, step: step, statementStart: start });
+    return 0;
+};
+fn attachSourceMarks(marks: List<SourceMark>, bodySteps: Int, terminator: &List<Token>, enc: BlockEncoding) -> BlockEncoding ~ {
+    if !enc.ok || size(&marks) = 0 { return enc; };
+    // Calls encode ordinary statement steps. Exit contracts and branch bookkeeping do not.
+    limit = if wordIs(terminator, 0, "call") { size(&enc.value.steps) } else { bodySteps };
+    enc.value.sourceStepLimit = limit;
+    enc.value.sourceMarks = marks;
+    return enc;
+};
 fn scalarBlockWithLive(
     penv: &ProgramEnv,
     ctx: &ScalarContext,
@@ -1594,13 +1615,20 @@ fn scalarBlockWithLive(
 ) -> BlockEncoding ~ {
     n = size(&block.lines);
     if n = 0 { return rejectedBlock(acc0.extra, acc0.state); };
+    let marks: List<SourceMark> = [];
+    trackSource = tracksSourceMarks(fnInfo, block.id, emitId, isFastLoop, &acc0.state);
     acc = acc0;
     if n > 1 {
         for i in 0..n - 1 {
-            acc = runBlockStatement(penv, ctx, fnInfo, blkLive, block.id, i, get(&block.lines, i), acc);
+            row = get(&block.lines, i);
+            if trackSource { recordSourceMark(row, size(&acc.steps), &mut marks); };
+            acc = runBlockStatement(penv, ctx, fnInfo, blkLive, block.id, i, row, acc);
         };
     };
-    return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, get(&block.lines, n - 1), true, &blkLive.liveOut, acc);
+    bodySteps = size(&acc.steps);
+    terminator = get(&block.lines, n - 1);
+    encoded = finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, terminator, true, &blkLive.liveOut, acc);
+    return attachSourceMarks(marks, bodySteps, terminator, encoded);
 };
 fn scalarBlock(
     penv: &ProgramEnv,
@@ -1631,13 +1659,20 @@ fn scalarBlock(
         emptyLive = LocalBlockLiveness { afters: [], liveOut: HashSet::new() };
         return scalarBlockWithLive(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, &emptyLive, acc);
     };
+    let marks: List<SourceMark> = [];
+    trackSource = tracksSourceMarks(fnInfo, block.id, emitId, isFastLoop, &acc.state);
     if n > 1 {
         for i in 0..n - 1 {
-            acc = runBlockStatementNoLive(penv, ctx, fnInfo, block.id, i, get(&block.lines, i), acc);
+            row = get(&block.lines, i);
+            if trackSource { recordSourceMark(row, size(&acc.steps), &mut marks); };
+            acc = runBlockStatementNoLive(penv, ctx, fnInfo, block.id, i, row, acc);
         };
     };
+    bodySteps = size(&acc.steps);
+    terminator = get(&block.lines, n - 1);
     let noLiveOut: HashSet<Int> = HashSet::new();
-    return finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, get(&block.lines, n - 1), false, &noLiveOut, acc);
+    encoded = finishScalarBlockAcc(penv, ctx, fnInfo, termInfo, block, emitId, isFastLoop, terminator, false, &noLiveOut, acc);
+    return attachSourceMarks(marks, bodySteps, terminator, encoded);
 };
 fn appendScalarBlock(
     penv: &ProgramEnv,

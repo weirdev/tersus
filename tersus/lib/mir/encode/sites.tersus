@@ -1,0 +1,148 @@
+import data::codec::codec { quoteName };
+import data::defs::defs { DefKind };
+import data::meta::meta { Span };
+import data::validator::validator { ExecutionStep };
+import mir::full::full { FullProgram };
+import mir::full::tokens { textAt };
+import mir::encode::program { CoreEntry, encodeProgramCore };
+import mir::encode::wire { EncBlock, SourceMark };
+
+// The key form only resolves check obligations, not statement boundaries.
+enum SiteQuery {
+    Position { frame: String, line: Int, col: Int, entryOnly: Bool },
+    Obligation { frame: String, block: Int, step: Int },
+};
+struct ValidationSite {
+    pub frame: String,
+    pub sourceDef: Int,
+    pub block: Int,
+    pub step: Int,
+    pub span: Span,
+    pub note: String
+};
+fn siteRow(entry: &CoreEntry, blockId: Int, step: Int, span: Span, note: String) -> ValidationSite ~ {
+    return ValidationSite { frame: clone(entry.name), sourceDef: entry.sourceDef, block: blockId, step: step, span: span, note: note };
+};
+fn siteMatches(query: &SiteQuery, mark: &SourceMark, stop: Int) -> Bool ~ {
+    if mark.span.line <= 0 || mark.span.col <= 0 || mark.step < 0 || stop <= mark.step { return false; };
+    if query is SiteQuery::Position {
+        pos = query as SiteQuery::Position;
+        return pos.line = mark.span.line && (pos.col = 0 || pos.col = mark.span.col);
+    };
+    key = query as SiteQuery::Obligation;
+    return key.step >= mark.step && key.step < stop;
+};
+fn collectCheckSite(entry: &CoreEntry, block: &EncBlock, mark: &SourceMark, step: Int, byKey: Bool, sites: &mut List<ValidationSite>) -> Bool writes(sites) ~ {
+    if step < 0 || step >= size(&block.steps) { return true; };
+    st = get(&block.steps, step);
+    if !(st.step is ExecutionStep::Check) { return true; };
+    if size(sites) >= 64 || (byKey && size(sites) != 0) { return false; };
+    n = size(&st.note.bytes);
+    note = if n > 0 && n <= 512 { "check: ".concatString(&st.note) } else { String::fromStr("check") };
+    sites.push(siteRow(entry, block.id, step, mark.span, note));
+    return true;
+};
+fn collectBlockSites(entry: &CoreEntry, block: &EncBlock, query: &SiteQuery, sites: &mut List<ValidationSite>) -> Bool writes(sites) ~ {
+    for i in 0..size(&block.sourceMarks) {
+        mark = get(&block.sourceMarks, i);
+        stop = if i + 1 < size(&block.sourceMarks) {
+            get(&block.sourceMarks, i + 1).step
+        } else { block.sourceStepLimit };
+        if stop <= size(&block.steps) && siteMatches(query, mark, stop) {
+            if size(&entry.name.bytes) = 0 || size(&entry.name.bytes) > 1024 { return false; };
+            if query is SiteQuery::Obligation {
+                k = (query as SiteQuery::Obligation).step;
+                if !collectCheckSite(entry, block, mark, k, true, sites) { return false; };
+            } else {
+                if mark.statementStart {
+                    if size(sites) >= 64 { return false; };
+                    sites.push(siteRow(entry, block.id, mark.step, mark.span, String::fromStr("boundary")));
+                };
+                for j in 0..size(&block.steps) {
+                    if j >= mark.step && j < stop {
+                        if !collectCheckSite(entry, block, mark, j, false, sites) { return false; };
+                    };
+                };
+            };
+        };
+    };
+    return true;
+};
+struct ValidationSites { pub truncated: Bool, pub rows: List<ValidationSite> };
+
+fn siteFrameMatches(query: &SiteQuery, name: &String) -> Bool ~ {
+    if query is SiteQuery::Obligation { return (query as SiteQuery::Obligation).frame = name; };
+    pos = query as SiteQuery::Position;
+    return size(&pos.frame.bytes) = 0 || pos.frame = name;
+};
+fn siteBlockMatches(query: &SiteQuery, id: Int) -> Bool ~ {
+    if query is SiteQuery::Obligation { return (query as SiteQuery::Obligation).block = id; };
+    return true;
+};
+fn siteInEntryFile(prog: &FullProgram, entry: &CoreEntry, query: &SiteQuery) -> Bool ~ {
+    if !(query is SiteQuery::Position) { return true; };
+    if !(query as SiteQuery::Position).entryOnly { return true; };
+    if entry.name = textAt(&prog.entry.header, 1) { return true; };
+    root = prog.entry.defId;
+    n = size(&prog.defs);
+    id = entry.sourceDef;
+    if root < 0 || root >= n || id < 0 || id >= n { return false; };
+    owner = get(&prog.defs, root);
+    if owner.kind != DefKind::Entry { return false; };
+    if id = root { return true; };
+    decl = get(&prog.defs, id);
+    if !(decl.kind = DefKind::Fn || decl.kind = DefKind::TraitImpl) { return false; };
+    return size(&owner.fileStem.bytes) > 0 && decl.pkg = owner.pkg && decl.modu = owner.modu && decl.fileStem = owner.fileStem;
+};
+
+fn validationSites(prog: &FullProgram, entries: &List<CoreEntry>, query: &SiteQuery) -> ValidationSites ~ {
+    let sites: List<ValidationSite> = [];
+    for entry in entries {
+        if siteFrameMatches(query, &entry.name) && siteInEntryFile(prog, entry, query) {
+            for block in &entry.blocks {
+                if siteBlockMatches(query, block.id) {
+                    if !collectBlockSites(entry, block, query, &mut sites) {
+                        // Partial rows cannot establish that an obligation is unique.
+                        return ValidationSites { truncated: true, rows: [] };
+                    };
+                };
+            };
+        };
+    };
+    return ValidationSites { truncated: false, rows: sites };
+};
+fn printValidationSites(prog: &FullProgram, physical: Bool, query: &SiteQuery) -> Bool ~ {
+    res = encodeProgramCore(prog, physical, true);
+    if !res.ok {
+        res.error.printError(); "\n".printError(); return false;
+    };
+    sites = validationSites(prog, &res.entries, query);
+    "SITES 1\n".print();
+    if sites.truncated {
+        "TRUNCATED\n".print();
+        return true;
+    };
+    prev = String::new();
+    for site in &sites.rows {
+        frame = quoteName(&site.frame);
+        if site.frame != prev {
+            prev = clone(site.frame);
+            id = site.sourceDef;
+            if id >= 0 && id < size(&prog.defs) {
+                def = get(&prog.defs, id);
+                if def.id = id && size(&def.fileStem.bytes) > 0
+                    && size(&def.pkg.bytes) + size(&def.modu.bytes) + size(&def.fileStem.bytes) <= 1024 {
+                    "SOURCE ".concatString(&frame).concatStr(" ").concat(quoteName(&def.pkg))
+                        .concatStr(" ").concat(quoteName(&def.modu))
+                        .concatStr(" ").concat(quoteName(&def.fileStem)).concatStr("\n").print();
+                };
+            };
+        };
+        "SITE ".concatString(&frame).concatStr(" ").concat(String::fromInt(site.block))
+            .concatStr(" ").concat(String::fromInt(site.step))
+            .concatStr(" ").concat(String::fromInt(site.span.line))
+            .concatStr(" ").concat(String::fromInt(site.span.col))
+            .concatStr(" ").concat(quoteName(&site.note)).concatStr("\n").print();
+    };
+    return true;
+};

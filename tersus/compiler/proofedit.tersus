@@ -1,0 +1,328 @@
+import compiler::capture { validUtf8 };
+
+struct ProofEdit {
+    pub ok: Bool, pub error: String, pub offset: Int, pub insertion: String, pub source: String
+};
+
+fn proofByte<'a>(s: Str<'a>, i: Int) -> Int ~ {
+    if i < 0 || i >= s.bytes.len { return 0 - 1; };
+    return toInt(s.get(i));
+};
+
+fn proofSlice<'a>(s: Str<'a>, start: Int, end: Int) -> Str<'a> from s ~ {
+    if start < 0 || start > end || end > s.bytes.len { return ""; };
+    return s.sub(start, end);
+};
+
+fn proofLineEnd<'a>(s: Str<'a>, at: Int) -> Int ~ {
+    if at < 0 || at > s.bytes.len { return s.bytes.len; };
+    return s.find(toByte(10), at);
+};
+
+// Inverse of lexer::lineColAtByte on scalar boundaries; columns inside a tab have no byte.
+fn proofSourceOffset(source: &String, line: Int, column: Int) -> Int ~ {
+    if line < 1 || column < 1 || !validUtf8(source) { return 0 - 1; };
+    s = source.asStr();
+    i = 0;
+    row = 1;
+    col = 1;
+    while i <= s.bytes.len ~ {
+        if row = line && col = column { return i; };
+        if i = s.bytes.len || row > line || (row = line && col > column) { return 0 - 1; };
+        b = proofByte(s, i);
+        if b = 10 {
+            row = row + 1;
+            col = 1;
+        } else if b = 9 {
+            col = col + 8 - (col - 1) % 8;
+        } else {
+            col = col + 1;
+        };
+        i = i + 1;
+        if b >= 240 { i = i + 3; }
+        else if b >= 224 { i = i + 2; }
+        else if b >= 194 { i = i + 1; };
+    };
+    return 0 - 1;
+};
+
+fn proofHorizontal(b: Int) -> Bool ~ { return b = 9 || b = 32; };
+fn proofAsciiLetter(b: Int) -> Bool ~ { return (b >= 65 && b <= 90) || (b >= 97 && b <= 122); };
+fn proofDigit(b: Int) -> Bool ~ { return b >= 48 && b <= 57; };
+fn proofSkipSpace<'a>(s: Str<'a>, start: Int) -> Int ~ {
+    i = start;
+    while proofHorizontal(proofByte(s, i)) ~ { i = i + 1; };
+    return i;
+};
+
+fn proofNameEnd<'a>(s: Str<'a>, start: Int) -> Int ~ {
+    if !proofAsciiLetter(proofByte(s, start)) { return 0 - 1; };
+    i = start + 1;
+    while proofAsciiLetter(proofByte(s, i)) || proofDigit(proofByte(s, i)) ~ { i = i + 1; };
+    name = proofSlice(s, start, i);
+    for word in ["affirm", "as", "assume", "async", "await", "axiom", "builtin", "const", "define", "else", "enum", "extern", "fn", "for", "forall", "ghost", "if", "impl", "import", "in", "invariant", "is", "let", "linear", "match", "move", "mut", "pred", "proof", "pub", "return", "rewrite", "Self", "shrinks", "struct", "trait", "type", "where", "while"] {
+        if name.same(word) { return 0 - 1; };
+    };
+    return i;
+};
+
+fn proofOpWidth<'a>(s: Str<'a>, i: Int) -> Int ~ {
+    b = proofByte(s, i);
+    b1 = proofByte(s, i + 1);
+    b2 = proofByte(s, i + 2);
+    if (b = 61 || b = 33) && b1 = 61 && b2 = 61 { return 3; };
+    if ((b = 33 || b = 60 || b = 62) && b1 = 61) || (b = 38 && b1 = 38)
+        || (b = 124 && b1 = 124) || (b = 61 && b1 = 62) { return 2; };
+    if b = 47 && (b1 = 47 || b1 = 42) || b = 42 && b1 = 47 { return 0; };
+    if b = 43 || b = 45 || b = 42 || b = 47 || b = 37 || b = 61 || b = 60 || b = 62 { return 1; };
+    return 0;
+};
+
+fn proofAtomEnd<'a>(s: Str<'a>, start: Int, depth: Int) -> Int ~ {
+    if depth >= 24 { return 0 - 1; };
+    i = proofSkipSpace(s, start);
+    b = proofByte(s, i);
+    if b = 33 || b = 45 || b = 42 { return proofAtomEnd(s, i + 1, depth + 1); };
+    if b = 40 {
+        e = proofExprEnd(s, i + 1, depth + 1);
+        if e < 0 || proofByte(s, e) != 41 { return 0 - 1; };
+        i = e + 1;
+    } else if proofDigit(b) {
+        i = i + 1;
+        while proofDigit(proofByte(s, i)) ~ { i = i + 1; };
+        return i;
+    } else {
+        nameEnd = proofNameEnd(s, i);
+        if nameEnd < 0 { return 0 - 1; };
+        name = proofSlice(s, i, nameEnd);
+        i = proofSkipSpace(s, nameEnd);
+        if proofByte(s, i) = 40 {
+            if name.same("true") || name.same("false") { return 0 - 1; };
+            i = proofSkipSpace(s, i + 1);
+            if proofByte(s, i) != 41 {
+                i = proofExprEnd(s, i, depth + 1);
+                while i >= 0 && proofByte(s, i) = 44 ~ { i = proofExprEnd(s, i + 1, depth + 1); };
+            };
+            if i < 0 || proofByte(s, i) != 41 { return 0 - 1; };
+            i = i + 1;
+        };
+    };
+    i = proofSkipSpace(s, i);
+    while proofByte(s, i) = 46 ~ {
+        nameEnd = proofNameEnd(s, proofSkipSpace(s, i + 1));
+        if nameEnd < 0 { return 0 - 1; };
+        i = proofSkipSpace(s, nameEnd);
+    };
+    return i;
+};
+
+fn proofExprEnd<'a>(s: Str<'a>, start: Int, depth: Int) -> Int ~ {
+    i = proofAtomEnd(s, start, depth);
+    while i >= 0 ~ {
+        i = proofSkipSpace(s, i);
+        w = proofOpWidth(s, i);
+        if w = 0 { return i; };
+        i = proofAtomEnd(s, i + w, depth);
+    };
+    return 0 - 1;
+};
+
+// Only a bounded, ordinary proof expression subset. Replay still checks syntax, types, and proof.
+fn proofConditionAllowed(condition: &String) -> Bool ~ {
+    s = condition.asStr();
+    if s.bytes.len < 1 || s.bytes.len > 512 { return false; };
+    return proofExprEnd(s, 0, 0) = s.bytes.len;
+};
+
+struct ProofAnchor { pub offset: Int, pub lineStart: Int, pub prior: Int };
+
+fn proofAnchor(source: &String, line: Int, column: Int) -> ProofAnchor ~ {
+    bad = ProofAnchor { offset: 0 - 1, lineStart: 0, prior: 0 - 1 };
+    offset = proofSourceOffset(source, line, column);
+    if offset < 0 { return bad; };
+    s = source.asStr();
+    b = proofByte(s, offset);
+    if !proofAsciiLetter(b) && b < 128 && b != 40 && b != 42 && b != 38 { return bad; };
+    i = 0;
+    lineStart = 0;
+    prior = 0 - 1;
+    inString = false;
+    inComment = false;
+    while i < offset ~ {
+        b = proofByte(s, i);
+        if b = 10 {
+            if inString { return bad; };
+            inComment = false;
+            lineStart = i + 1;
+        } else if inString {
+            if b = 34 { inString = false; prior = i; }
+            else if b = 92 && proofByte(s, i + 1) != 10 { i = i + 1; };
+        } else if !inComment {
+            if b = 47 && proofByte(s, i + 1) = 47 { inComment = true; }
+            else if b = 34 { inString = true; }
+            else if !proofHorizontal(b) && b != 13 { prior = i; };
+        };
+        i = i + 1;
+    };
+    if inString || inComment || i != offset { return bad; };
+    priorByte = proofByte(s, prior);
+    if prior >= 0 && priorByte != 123 && priorByte != 59 { return bad; };
+    return ProofAnchor { offset: offset, lineStart: lineStart, prior: prior };
+};
+
+fn proofEditErr(msg: String) -> ProofEdit ~ {
+    return ProofEdit { ok: false, error: msg, offset: 0 - 1, insertion: String::new(), source: String::new() };
+};
+
+fn proofInsert(source: &String, line: Int, column: Int, conditions: &List<String>) -> ProofEdit ~ {
+    anchor = proofAnchor(source, line, column);
+    if anchor.offset < 0 { return proofEditErr(String::fromStr("not a supported statement start")); };
+    count = size(conditions);
+    if count < 1 || count > 8 { return proofEditErr(String::fromStr("expected one to eight proof conditions")); };
+    s = source.asStr();
+    indentOnly = proofSkipSpace(s, anchor.lineStart) = anchor.offset;
+    // Keep the statement's indentation and line ending; an inline anchor stays inline.
+    nl = proofLineEnd(s, anchor.offset);
+    crlf = if nl < s.bytes.len { proofByte(s, nl - 1) = 13 } else { proofByte(s, anchor.lineStart - 2) = 13 };
+    insertion = String::new();
+    for cond in conditions {
+        if !proofConditionAllowed(cond) { return proofEditErr(String::fromStr("unsupported or invalid proof condition")); };
+        text = cond.asStr();
+        start = proofSkipSpace(text, 0);
+        end = text.bytes.len;
+        while end > start && proofHorizontal(proofByte(text, end - 1)) ~ { end = end - 1; };
+        insertion.pushStrView("affirm ");
+        insertion.pushStrView(proofSlice(text, start, end));
+        if indentOnly {
+            insertion.pushStrView(if crlf { ";\r\n" } else { ";\n" });
+            insertion.pushStrView(proofSlice(s, anchor.lineStart, anchor.offset));
+        } else {
+            insertion.pushStrView("; ");
+        };
+    };
+    added = size(&insertion.bytes);
+    if added > 9223372036854775807 - s.bytes.len { return proofEditErr(String::fromStr("proof edit is too large")); };
+    edited = String { bytes: List::withCapacity(s.bytes.len + added) };
+    edited.pushStrView(proofSlice(s, 0, anchor.offset));
+    edited.pushStr(&insertion);
+    edited.pushStrView(proofSlice(s, anchor.offset, s.bytes.len));
+    return ProofEdit { ok: true, error: String::new(), offset: anchor.offset, insertion: insertion, source: edited };
+};
+
+fn pushProofCandidate(out: &mut List<String>, cond: &String) -> Int writes(out) ~ {
+    if !proofConditionAllowed(cond) { return 0; };
+    s = cond.asStr();
+    start = proofSkipSpace(s, 0);
+    end = s.bytes.len;
+    while end > start && proofHorizontal(proofByte(s, end - 1)) ~ { end = end - 1; };
+    trimmed = proofSlice(s, start, end);
+    for c in out { if c.asStr().same(trimmed) { return 0; }; };
+    out.push(trimmed.toString());
+    return 0;
+};
+
+struct ProofOrderEdge { pub left: String, pub right: String };
+
+fn simpleStrictOrder<'a>(text: Str<'a>) -> Option<ProofOrderEdge> ~ {
+    lo = proofSkipSpace(text, 0);
+    afterLeft = proofNameEnd(text, lo);
+    if afterLeft < 0 { return Option::None; };
+    op = proofSkipSpace(text, afterLeft);
+    if op < 0 || op >= text.bytes.len || proofByte(text, op) != 60 { return Option::None; };
+    fromRight = proofSkipSpace(text, op + 1);
+    afterRight = proofNameEnd(text, fromRight);
+    if afterRight < 0 || proofSkipSpace(text, afterRight) != text.bytes.len { return Option::None; };
+    return Option::Some { value: ProofOrderEdge {
+        left: proofSlice(text, lo, afterLeft).toString(), right: proofSlice(text, fromRight, afterRight).toString()
+    } };
+};
+
+fn precedingOrderEdges(source: &String, target: Int) -> List<ProofOrderEdge> ~ {
+    edges = [];
+    text = source.asStr();
+    if target <= 0 || target > text.bytes.len { return edges; };
+    at = 0;
+    if target > 8192 {
+        nl = proofLineEnd(text, target - 8192);
+        at = if nl < target { nl + 1 } else { target };
+    };
+    for ignored in 0..96 {
+        if at >= target { return edges; };
+        e = proofLineEnd(text, at);
+        stop = if e < target { e } else { target };
+        l = proofSkipSpace(text, at);
+        raw = proofSlice(text, l, stop);
+        body = raw.stripPrefix("affirm ");
+        if body is Option::Some {
+            condition = (body as Option::Some).value;
+            semi = condition.find(toByte(59), 0);
+            if semi < condition.bytes.len {
+                parsed = simpleStrictOrder(proofSlice(condition, 0, semi));
+                if parsed is Option::Some { edges.push((parsed as Option::Some).value); };
+            };
+        };
+        at = if stop < target { stop + 1 } else { target };
+    };
+    return edges;
+};
+
+fn orderSuccessor(edges: &List<ProofOrderEdge>, left: &String) -> String ~ {
+    for edge in edges { if edge.left = left { return edge.right.clone(); }; };
+    return String::new();
+};
+
+fn proofOrderMiddle(source: &String, offset: Int, goal: &ProofOrderEdge) -> String ~ {
+    edges = precedingOrderEdges(source, offset);
+    let path: List<String> = [];
+    item = goal.left.clone();
+    for ignored in 0..32 {
+        path.push(item.clone());
+        if item = goal.right {
+            n = size(&path);
+            if n < 3 { return String::new(); };
+            return get(&path, n / 2).clone();
+        };
+        item = orderSuccessor(&edges, &item);
+        if size(&item.bytes) = 0 { return String::new(); };
+    };
+    return String::new();
+};
+
+fn addOrderBridge(out: &mut List<String>, source: &String, offset: Int, goal: &String) -> Int writes(out) ~ {
+    order = simpleStrictOrder(goal.asStr());
+    if !(order is Option::Some) { return 0; };
+    relation = (order as Option::Some).value;
+    mid = proofOrderMiddle(source, offset, &relation);
+    if size(&mid.bytes) = 0 { return 0; };
+    // Source clauses provide names to try, not scope evidence. Replay decides which facts hold.
+    first = relation.left.concatStr(" < ").concat(&mid);
+    second = mid.concatStr(" < ").concat(&relation.right);
+    pushProofCandidate(out, &first);
+    pushProofCandidate(out, &second);
+    return 0;
+};
+
+fn proofCandidates(source: &String, line: Int, column: Int, goal: &String) -> List<String> ~ {
+    let out: List<String> = [];
+    a = proofAnchor(source, line, column);
+    if a.offset < 0 { return out; };
+    addOrderBridge(&mut out, source, a.offset, goal);
+    pushProofCandidate(&mut out, goal);
+    if a.prior < 0 || a.offset - a.prior > 512 { return out; };
+    s = source.asStr();
+    start = a.prior;
+    while start > 0 && a.prior - start < 519 && proofByte(s, start - 1) != 10 ~ { start = start - 1; };
+    if start > 0 && proofByte(s, start - 1) != 10 { return out; };
+    start = proofSkipSpace(s, start);
+    if start >= a.prior { return out; };
+    prefix = proofSlice(s, start, a.prior);
+    tail = proofByte(s, a.prior);
+    skip = 0;
+    if tail = 59 && prefix.startsWith("affirm ") { skip = 7; }
+    else if tail = 123 && prefix.startsWith("if ") { skip = 3; }
+    else if tail = 123 && prefix.startsWith("while ") { skip = 6; };
+    if skip > 0 && skip < prefix.bytes.len {
+        pushProofCandidate(&mut out, proofSlice(prefix, skip, prefix.bytes.len).toString());
+    };
+    return out;
+};

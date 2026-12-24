@@ -1,0 +1,376 @@
+// Compiled as the validation module entry only for proof requests.
+import std::string::string { Format };
+import data::validator::validator { StepOutcome, decodeWireFunction, wireReadInt, wireSkipWs, ValInt, ValidationOutcome, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, constantKindToTag, isBuiltinFn, validatorBuiltinToTag };
+import data::validator::verdict { outcomeBlock, outcomeHintsMask, outcomeStep, outcomeToCode, printVerdict };
+import validation::context { closeContext, integerValueIn };
+import validation::diagnosticFacts { ProofRead, ProofReadPair };
+import validation::diagnostics { ProofGoal, ProofObservation, ProofVisit, proofObservation };
+import validation::execution { checkInSlices, indexTo, maxScopeDepth, lastRung, localGoal, rowSplitBudgetDefault, rowSplitBudgetSmallContext, rowSplitMaxDepth, rungAnswer, satBudgetDefault, satBudgetLargeContext, satMaxDepth, sliceBudgets, templateHintThreshold };
+import validation::model { FactIndex, IntegerLookup, ValidatorGoal };
+import validation::relations { leastClasses, sameIn };
+import validation::validation { entailsGoal, goalSlice, goalSliceWithRadius, nearApplications };
+import validation::batch { driverReadAll, runBatch };
+import validation::flow { sweepObserved };
+
+struct ProofWriteHint { pub sameIndex: Bool, pub readIndex: Option<Int> };
+impl Clone for ProofWriteHint { };
+impl Copy for ProofWriteHint { };
+
+fn knownSmallInt(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int) -> Option<Int> {
+    found = integerValueIn(classes, context.constants, term);
+    if found is IntegerLookup::Found {
+        value = (found as IntegerLookup::Found).value;
+        if value is ValInt::Small { return Option::Some { value: (value as ValInt::Small).v }; };
+    };
+    return Option::None;
+};
+
+fn proofWriteHintFor(context: &ValidatorContext, index: &FactIndex, newer: ProofRead, older: ProofRead) -> Option<ProofWriteHint> {
+    nominal = nearApplications(context, index, newer.list);
+    for app in &nominal.applications {
+        if app.id = newer.list && isBuiltinFn(app.function, ValidatorBuiltin::Set) && size(&app.arguments) = 3 {
+            base = get(&app.arguments, 0);
+            written = get(&app.arguments, 1);
+            facts = goalSlice(context, index, [base, older.list, written, newer.index, older.index], 1024).slice;
+            classes = leastClasses(closeContext(facts));
+            if sameIn(classes, base, older.list) && sameIn(classes, newer.index, older.index) {
+                at = knownSmallInt(&facts, &classes, newer.index);
+                if sameIn(classes, written, newer.index) {
+                    return Option::Some { value: ProofWriteHint { sameIndex: true, readIndex: at } };
+                };
+                if !entailsGoal(facts, ValidatorGoal::Different { left: written, right: newer.index }) {
+                    return Option::Some { value: ProofWriteHint { sameIndex: false, readIndex: at } };
+                };
+            };
+        };
+    };
+    return Option::None;
+};
+
+fn proofWriteHint(context: &ValidatorContext, index: &FactIndex, reads: Option<ProofReadPair>) -> Option<ProofWriteHint> {
+    if !(reads is Option::Some) { return Option::None; };
+    pair = (reads as Option::Some).value;
+    hint = proofWriteHintFor(context, index, pair.left, pair.right);
+    if hint is Option::Some { return hint; };
+    return proofWriteHintFor(context, index, pair.right, pair.left);
+};
+
+fn relationName(relation: ValidatorRelation) -> Str<'static> {
+    match relation {
+        ValidatorRelation::Equal => { return "equal"; },
+        ValidatorRelation::Different => { return "different"; },
+        ValidatorRelation::Less => { return "less"; },
+        ValidatorRelation::AtMost => { return "at_most"; },
+    };
+};
+
+fn jsonInt(out: &mut String, value: Int) -> Int writes(out) {
+    return Format::writeTo(&value, out);
+};
+
+fn jsonBool(out: &mut String, value: Bool) -> Int writes(out) {
+    return Format::writeTo(&value, out);
+};
+
+fn jsonPair(out: &mut String, a: Int, b: Int) -> Int writes(out) {
+    out.pushStrView("[");
+    jsonInt(out, a);
+    out.pushStrView(",");
+    jsonInt(out, b);
+    return out.pushStrView("]");
+};
+
+fn boundedCount(count: Int, limit: Int) -> Int [{ }] [{ affirm return >= 0; }] {
+    if count < 0 || limit < 0 { return 0; };
+    return if count < limit { count } else { limit };
+};
+
+fn jsonInts(out: &mut String, values: &List<Int>, limit: Int) -> Int writes(out) {
+    out.pushStrView("[");
+    for i in 0..boundedCount(size(values), limit) {
+        if i > 0 { out.pushStrView(","); };
+        if i < size(values) { jsonInt(out, get(values, i)); };
+    };
+    return out.pushStrView("]");
+};
+
+fn jsonValInt(out: &mut String, value: &ValInt) -> Int writes(out) {
+    if value is ValInt::Small { return jsonInt(out, (value as ValInt::Small).v); };
+    big = Box::unbox((value as ValInt::Big).big);
+    out.pushStrView("{\"negative\":");
+    jsonBool(out, big.neg);
+    out.pushStrView(",\"limb_count\":");
+    jsonInt(out, size(big.limbs));
+    out.pushStrView(",\"limbs\":");
+    jsonInts(out, big.limbs, 8);
+    return out.pushStrView("}");
+};
+
+fn jsonFactCounts(out: &mut String, context: &ValidatorContext) -> Int writes(out) {
+    out.pushStrView("{\"equalities\":"); jsonInt(out, size(context.equalities));
+    out.pushStrView(",\"different\":"); jsonInt(out, size(context.different));
+    out.pushStrView(",\"orders\":"); jsonInt(out, size(context.orders));
+    out.pushStrView(",\"applications\":"); jsonInt(out, size(context.applications));
+    out.pushStrView(",\"constants\":"); jsonInt(out, size(context.constants));
+    out.pushStrView(",\"variants\":"); jsonInt(out, size(context.variants));
+    out.pushStrView(",\"differences\":"); jsonInt(out, size(context.differences));
+    return out.pushStrView("}");
+};
+
+fn proofFactLimit() -> Int { return 16; };
+fn deepSliceBudget() -> Int [{ }] [{ affirm return >= 0; }] { return 4096; };
+
+fn jsonFacts(out: &mut String, context: &ValidatorContext, stored: &ValidatorContext, focused: Bool) -> Int writes(out) {
+    limit = proofFactLimit();
+    out.pushStrView("{\"source\":\"");
+    out.pushStrView(if focused { "default_slice" } else { "state_prefix" });
+    out.pushStrView("\",\"state_counts\":"); jsonFactCounts(out, stored);
+    out.pushStrView(",\"source_counts\":"); jsonFactCounts(out, context);
+    out.pushStrView(",\"equalities\":[");
+    for i in 0..boundedCount(limit, size(context.equalities)) {
+        if i < size(context.equalities) {
+            if i > 0 { out.pushStrView(","); };
+            f = get(context.equalities, i);
+            jsonPair(out, f.left, f.right);
+        };
+    };
+    out.pushStrView("],\"different\":[");
+    for i in 0..boundedCount(limit, size(context.different)) {
+        if i < size(context.different) {
+            if i > 0 { out.pushStrView(","); };
+            f = get(context.different, i);
+            jsonPair(out, f.left, f.right);
+        };
+    };
+    out.pushStrView("],\"orders\":[");
+    for i in 0..boundedCount(limit, size(context.orders)) {
+        if i < size(context.orders) {
+            if i > 0 { out.pushStrView(","); };
+            f = get(context.orders, i);
+            out.pushStrView("["); jsonInt(out, f.smaller); out.pushStrView(",");
+            jsonInt(out, f.greater); out.pushStrView(","); jsonBool(out, f.strict); out.pushStrView("]");
+        };
+    };
+    out.pushStrView("],\"constants\":[");
+    for i in 0..boundedCount(limit, size(context.constants)) {
+        if i < size(context.constants) {
+            if i > 0 { out.pushStrView(","); };
+            f = get(context.constants, i);
+            out.pushStrView("["); jsonInt(out, f.id); out.pushStrView(",");
+            jsonInt(out, constantKindToTag(f.kind)); out.pushStrView(","); jsonValInt(out, f.value); out.pushStrView("]");
+        };
+    };
+    out.pushStrView("],\"applications\":[");
+    for i in 0..boundedCount(limit, size(context.applications)) {
+        if i < size(context.applications) {
+            if i > 0 { out.pushStrView(","); };
+            f = get(context.applications, i);
+            out.pushStrView("{\"term\":"); jsonInt(out, f.id);
+            if f.function is ValidatorFn::Builtin {
+                out.pushStrView(",\"builtin\":"); jsonInt(out, validatorBuiltinToTag((f.function as ValidatorFn::Builtin).op));
+            } else {
+                out.pushStrView(",\"symbol\":"); jsonInt(out, (f.function as ValidatorFn::Symbol).id);
+            };
+            out.pushStrView(",\"arity\":"); jsonInt(out, size(f.arguments));
+            out.pushStrView(",\"arguments\":"); jsonInts(out, f.arguments, 8);
+            out.pushStrView("}");
+        };
+    };
+    out.pushStrView("],\"variants\":[");
+    for i in 0..boundedCount(limit, size(context.variants)) {
+        if i < size(context.variants) {
+            if i > 0 { out.pushStrView(","); };
+            f = get(context.variants, i);
+            out.pushStrView("["); jsonInt(out, f.object); out.pushStrView(",");
+            jsonInt(out, f.family); out.pushStrView(","); jsonInt(out, f.constructor); out.pushStrView(",");
+            jsonBool(out, f.matches); out.pushStrView("]");
+        };
+    };
+    out.pushStrView("],\"differences\":[");
+    for i in 0..boundedCount(limit, size(context.differences)) {
+        if i < size(context.differences) {
+            if i > 0 { out.pushStrView(","); };
+            f = get(context.differences, i);
+            out.pushStrView("["); jsonInt(out, f.left); out.pushStrView(",");
+            jsonInt(out, f.right); out.pushStrView(","); jsonValInt(out, f.bound); out.pushStrView("]");
+        };
+    };
+    return out.pushStrView("]}");
+};
+
+fn jsonLimits(out: &mut String) -> Int writes(out) {
+    out.pushStrView("{\"slice_ladder\":"); jsonInts(out, sliceBudgets(), 8);
+    out.pushStrView(",\"chain_extra_budget\":"); jsonInt(out, lastRung());
+    out.pushStrView(",\"sat_depth\":"); jsonInt(out, satMaxDepth());
+    out.pushStrView(",\"sat_budget\":"); jsonPair(out, satBudgetDefault(), satBudgetLargeContext());
+    out.pushStrView(",\"row_depth\":"); jsonInt(out, rowSplitMaxDepth());
+    out.pushStrView(",\"row_budget\":"); jsonPair(out, rowSplitBudgetSmallContext(), rowSplitBudgetDefault());
+    out.pushStrView(",\"template_hint_threshold\":"); jsonInt(out, templateHintThreshold());
+    out.pushStrView(",\"deep_slice_budget\":"); jsonInt(out, deepSliceBudget());
+    out.pushStrView(",\"facts_per_kind\":"); jsonInt(out, proofFactLimit());
+    return out.pushStrView("}");
+};
+
+fn jsonGoal(out: &mut String, relation: ValidatorRelation, left: Int, right: Int) -> Int writes(out) {
+    out.pushStrView("{\"kind\":\""); out.pushStrView(relationName(relation));
+    out.pushStrView("\",\"left\":"); jsonInt(out, left);
+    out.pushStrView(",\"right\":"); jsonInt(out, right);
+    return out.pushStrView("}");
+};
+
+fn jsonCandidates(out: &mut String, goal: ProofGoal) -> Int writes(out) {
+    // These are syntactic probes, not independently established facts or source suggestions.
+    out.pushStrView("[");
+    if goal.relation is ValidatorRelation::Less {
+        jsonGoal(out, ValidatorRelation::AtMost, goal.left, goal.right);
+        out.pushStrView(",");
+        jsonGoal(out, ValidatorRelation::Different, goal.left, goal.right);
+    };
+    return out.pushStrView("]");
+};
+
+fn jsonOptionalInt(out: &mut String, value: Option<Int>) -> Int writes(out) {
+    if value is Option::Some { return jsonInt(out, (value as Option::Some).value); };
+    return out.pushStrView("null");
+};
+
+fn jsonExplanation(out: &mut String, visit: &ProofVisit, goal: &ProofGoal, index: &FactIndex, facts: &ValidatorContext) -> Int writes(out) {
+    out.pushStrView(",\"explanation\":");
+    if !(visit.outcome is StepOutcome::Unproved) || !(goal.relation is ValidatorRelation::Equal) { return out.pushStrView("null"); };
+    classes = leastClasses(closeContext(facts));
+    left = knownSmallInt(facts, &classes, goal.left);
+    right = knownSmallInt(facts, &classes, goal.right);
+    mismatch = left is Option::Some && right is Option::Some && (left as Option::Some).value != (right as Option::Some).value;
+    writeHint = proofWriteHint(visit.state.context, index, visit.reads);
+    kind = "known_integers_differ";
+    at = Option::None;
+    if writeHint is Option::Some {
+        w = (writeHint as Option::Some).value;
+        at = w.readIndex;
+        kind = if w.sameIndex { "set_overwrites_read" } else { "set_may_overwrite_read" };
+    } else if !mismatch { return out.pushStrView("null"); };
+    out.pushStrView("{\"kind\":\""); out.pushStrView(kind);
+    out.pushStrView("\",\"index\":"); jsonOptionalInt(out, at);
+    out.pushStrView(",\"left_int\":"); jsonOptionalInt(out, left);
+    out.pushStrView(",\"right_int\":"); jsonOptionalInt(out, right);
+    out.pushStrView(",\"message\":\"");
+    if kind.same("set_overwrites_read") {
+        out.pushStrView("set writes ");
+        if at is Option::Some { out.pushStrView("index "); jsonInt(out, (at as Option::Some).value); }
+        else { out.pushStrView("the same index"); };
+        out.pushStrView(" that this equality reads. The unchanged-element rule does not apply. ");
+    } else if kind.same("set_may_overwrite_read") {
+        out.pushStrView("The write may hit ");
+        if at is Option::Some { out.pushStrView("index "); jsonInt(out, (at as Option::Some).value); }
+        else { out.pushStrView("the index this equality reads"); };
+        out.pushStrView(". To use the unchanged-element rule, prove that the write and read indices differ.");
+    };
+    if mismatch {
+        if kind.same("set_may_overwrite_read") { out.pushStrView(" "); };
+        out.pushStrView("The two sides are known to be ");
+        jsonOptionalInt(out, left); out.pushStrView(" and "); jsonOptionalInt(out, right); out.pushStrView(".");
+    };
+    return out.pushStrView("\"}");
+};
+
+fn jsonVisit(out: &mut String, visit: &ProofVisit, deep: Bool) -> Int writes(out) {
+    kind = if visit.kind = 1 { "boundary" } else { if visit.kind = 2 { "scoped" } else { "step" } };
+    status = "ok";
+    if visit.kind = 1 { status = "reached"; };
+    if visit.outcome is StepOutcome::Unproved { status = "unproved"; };
+    if visit.outcome is StepOutcome::Malformed { status = "malformed"; };
+    if visit.outcome is StepOutcome::Unreachable { status = "unreachable"; };
+    if visit.goal is Option::Some && visit.outcome is StepOutcome::Ok { status = "proved"; };
+    out.pushStrView("{\"kind\":\""); out.pushStrView(kind);
+    out.pushStrView("\",\"block\":"); jsonInt(out, visit.block);
+    out.pushStrView(",\"step\":"); jsonInt(out, visit.step);
+    out.pushStrView(",\"loop_sweep\":"); jsonBool(out, visit.nested);
+    out.pushStrView(",\"default\":\""); out.pushStrView(status);
+    out.pushStrView("\",\"limits\":"); jsonLimits(out);
+    attempted = deep && (visit.outcome is StepOutcome::Unproved);
+    if visit.goal is Option::Some {
+        goal = (visit.goal as Option::Some).value;
+        index = indexTo(clone(visit.index), visit.state);
+        sliced = checkInSlices(visit.state.context, index, goal.relation, goal.left, goal.right);
+        out.pushStrView(",\"goal\":"); jsonGoal(out, goal.relation, goal.left, goal.right);
+        explained = jsonExplanation(out, visit, &goal, &index, &sliced.walk.slice);
+        out.pushStrView(",\"candidate_relations\":"); jsonCandidates(out, goal);
+        out.pushStrView(",\"stored_facts\":"); jsonFacts(out, sliced.walk.slice, visit.state.context, true);
+        out.pushStrView(",\"trace\":{\"slice_operations\":"); jsonInt(out, sliced.operations);
+        out.pushStrView(",\"slice_admitted\":"); jsonInt(out, sliced.admitted);
+        out.pushStrView(",\"slice_capped\":"); jsonBool(out, sliced.walk.capped);
+        out.pushStrView(",\"proved_rung\":"); jsonInt(out, sliced.budget);
+        out.pushStrView(",\"templates_in_state\":"); jsonInt(out, size(visit.state.templates));
+        if attempted {
+            walk = goalSliceWithRadius(visit.state.context, index, [goal.left, goal.right], deepSliceBudget(), 24);
+            retried = rungAnswer(walk, localGoal(goal.relation, goal.left, goal.right), Option::Some { value: goal.relation }, goal.left, goal.right, deepSliceBudget(), 0, 0);
+            out.pushStrView(",\"deep_slice_operations\":"); jsonInt(out, retried.operations);
+            out.pushStrView(",\"deep_slice_admitted\":"); jsonInt(out, retried.admitted);
+            out.pushStrView(",\"deep_slice_capped\":"); jsonBool(out, retried.walk.capped);
+            if retried.holds { return out.pushStrView("},\"deep\":\"proved\"}"); };
+            return out.pushStrView("},\"deep\":\"unproved\"}");
+        };
+        out.pushStrView("}");
+    } else {
+        out.pushStrView(",\"goal\":null,\"candidate_relations\":[],\"trace\":null,\"stored_facts\":"); jsonFacts(out, visit.state.context, visit.state.context, false);
+    };
+    if deep { return out.pushStrView(",\"deep\":\"not_applicable\"}"); };
+    return out.pushStrView(",\"deep\":\"not_requested\"}");
+};
+
+fn printProofDiagnostic(observation: &ProofObservation, normal: ValidationOutcome, deep: Bool) -> Int {
+    status = "partial";
+    if observation.selected is Option::Some {
+        visit = &(observation.selected as Option::Some).value;
+        if (*visit).kind != 2 && (!((*visit).outcome is StepOutcome::Unproved) || (*visit).goal is Option::Some) { status = "selected"; };
+    } else if normal is ValidationOutcome::Valid {
+        status = if observation.block = -1 { "no_failure" } else { "not_reached" };
+    };
+    out = "{\"version\":1,\"coverage\":\"partial\",\"status\":\"".toString();
+    out.pushStrView(status);
+    out.pushStrView("\",\"normal\":{\"code\":"); jsonInt(&mut out, outcomeToCode(normal));
+    out.pushStrView(",\"hints\":"); jsonInt(&mut out, outcomeHintsMask(normal));
+    out.pushStrView(",\"block\":"); jsonInt(&mut out, outcomeBlock(normal));
+    out.pushStrView(",\"step\":"); jsonInt(&mut out, outcomeStep(normal));
+    out.pushStrView("},\"visit\":");
+    if observation.selected is Option::Some {
+        shown = jsonVisit(&mut out, (observation.selected as Option::Some).value, deep);
+    } else { out.pushStrView("null"); };
+    out.pushStrView("}\n");
+    return out.print();
+};
+
+fn malformedDiagnostic() -> Int {
+    return "{\"version\":1,\"coverage\":\"partial\",\"status\":\"malformed\",\"normal\":null,\"visit\":null}\n".print();
+};
+
+fn runDiagnostic(bytes: &List<Int>, at: Int) -> Int [{ affirm at >= 0; affirm at <= size(bytes); }] [{ }] {
+    if wireSkipWs(bytes, at) = at { return malformedDiagnostic(); };
+    version = wireReadInt(bytes, at);
+    if !version.ok || version.value != 1 || wireSkipWs(bytes, version.pos) = version.pos { return malformedDiagnostic(); };
+    block = wireReadInt(bytes, version.pos);
+    if !block.ok || block.value < -1 || wireSkipWs(bytes, block.pos) = block.pos { return malformedDiagnostic(); };
+    step = wireReadInt(bytes, block.pos);
+    if !step.ok || step.value < -1 || (block.value = -1 && step.value != -1) || wireSkipWs(bytes, step.pos) = step.pos { return malformedDiagnostic(); };
+    deep = wireReadInt(bytes, step.pos);
+    if !deep.ok || (deep.value != 0 && deep.value != 1) || wireSkipWs(bytes, deep.pos) = deep.pos { return malformedDiagnostic(); };
+    decoded = decodeWireFunction(bytes, deep.pos, maxScopeDepth());
+    if !decoded.ok || wireSkipWs(bytes, decoded.pos) < size(bytes) { return malformedDiagnostic(); };
+    observation = proofObservation(true, block.value, step.value);
+    swept = sweepObserved(decoded.value.blocks, decoded.value.entry, decoded.value.initial, &mut observation);
+    return printProofDiagnostic(observation, swept.result.outcome, deep.value = 1);
+};
+
+bytes = driverReadAll();
+countParsed = wireReadInt(bytes, 0);
+if countParsed.ok && countParsed.value = -1 {
+    printed = runDiagnostic(bytes, countParsed.pos);
+} else {
+    if countParsed.ok = false || countParsed.value < 0 {
+        printed = printVerdict(ValidationOutcome::Malformed { block: -1, step: -1 }, 0);
+    } else {
+        printed = runBatch(bytes, countParsed.pos, countParsed.value);
+    };
+    // Preserve the legacy entry return line without appending it to diagnostic JSON.
+    printed = "0\n".print();
+};

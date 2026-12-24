@@ -5,10 +5,12 @@ import compiler::capture { CaptureOpts, captureFileEntrySync, captureStdinSync }
 import compiler::cliargs { CliArgs };
 import compiler::clioutput { eprintLine, eprintStr, renderAssumptions, renderFunctionSig };
 import compiler::compiler {
-    ValInfo, checkPostValidateErase, elaborateAndLinkCachedWithClose, emptyWorkerCache,
+    ValInfo, checkPostValidateErase, elaborateAndLinkWithPositions, emptyWorkerCache,
     ensureStdCache, lowerAndEmitFused, lowerToOwnedMir1, selectCatalogFromCells, validateLinkedProgram
 };
-import compiler::os { Worker, absPath, startWorker };
+import compiler::os { Worker, absPath, sha256String, startWorker };
+import compiler::proofassist { runProofCommand };
+import compiler::proofreplay { ReplaySettings, runProofEditCommand };
 
 fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
     code = 0;
@@ -19,7 +21,7 @@ fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
     return code;
 };
 
-fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
+fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, diagPath: &String, cli: &CliArgs, stdRoot: String) -> Int ~ {
     e0 = e0In;
     sc = RefCell::new(ensureStdCache(tc, &tc.e0Path, &f0, &e0, false));
     ws = RefCell::new(emptyWorkerCache());
@@ -38,12 +40,27 @@ fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo,
         return 1;
     };
 
-    linked = elaborateAndLinkCachedWithClose(&f0, &e0, cap.request, cap.hasStd, &sc, &ws, usedCat, true);
+    isProofQuery = cli.cmd.eqStr("proof");
+    proofSnapshot = if isProofQuery { sha256String(&cap.request) } else { String::new() };
+    editCapture = if isProofQuery && !cli.proofQuery.action.eqStr("explain") { Option::Some { value: clone(cap) } } else { Option::None };
+    linked = elaborateAndLinkWithPositions(&f0, &e0, cap.request, cap.hasStd, &sc, &ws, usedCat, true, isProofQuery);
     if !linked.ok {
         d = eprintLine(&linked.error);
         return 1;
     };
 
+    if cli.cmd.eqStr("proof") {
+        result = if editCapture is Option::Some {
+            captured = (editCapture as Option::Some).value;
+            settings = ReplaySettings {
+                frontend: tc.f0Path.clone(), validator: clone(*val), diagnosticPath: clone(diagPath),
+                cacheDir: tc.cacheDir.clone(), usedCatalog: usedCat
+            };
+            runProofEditCommand(&settings, &e0, &sc, &ws, &cli.proofQuery, &proofSnapshot, &captured, &linked)
+        } else { runProofCommand(&e0, diagPath, &cli.proofQuery, &proofSnapshot, &linked) };
+        dProofClose = e0.close();
+        return result;
+    };
     if cli.cmd.eqStr("sig") {
         q = if size(&cli.extraArgs) > 0 { clone(get(&cli.extraArgs, 0)) } else { String::new() };
         sigOut = renderFunctionSig(&linked.linkedProg, &q);

@@ -47,7 +47,7 @@ def expected_origins(linked):
         require(capture in body.splitlines() and destination in body.splitlines(), f"unexpected operands in {fn}")
         require("block 0" in body.splitlines(), f"unexpected block in {fn}")
         expected.append(f"pack-origin {fn} def {leaf} def {root} block 0 {thunk[0]} | {capture} | {destination}")
-    only(r'^def \d+ entry "main" "main" "" "" "" 0 0 .*$', linked)
+    only(r'^def \d+ entry "main" "main" "" "" "<source>" 0 0 .*$', linked)
     entry = only(r'^main "main" [^\n]*\n([\s\S]*?)^end$', linked)[1]
     require(any(" packclosure " in row for row in entry.splitlines()), "fixture lost its unanchored entry pack")
     return sorted(expected)

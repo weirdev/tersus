@@ -3,6 +3,7 @@ import validation::execution {
     entailsIn, executeIndexed, goalInSlices, indexTo, localGoal, maxScopeDepth, outcomeFailed,
     proveRelation, quietStep
 };
+import validation::diagnostics { ProofObservation, discardAttemptVisit, observeBoundary, observeFailedStep, observeStep, proofObservation };
 import std::multimap::multimap { MultiMap };
 import validation::joins {
     commonContext, emptyContext, linkAppend, linkedItems, maxTermInUse, mergeArrivals, noLinks
@@ -157,6 +158,14 @@ fn runOnTrunk(trunk: Trunk, steps: &List<ExecutionStep>) -> TrunkRun {
     StepsRun { result: result, index: after } = executeIndexed(state, index, steps);
     ExecutionResult { outcome: outcome, state: ran } = result;
     return TrunkRun { trunk: Trunk { state: ran, index: after, trail: trail, saved: saved }, outcome: outcome };
+};
+
+fn runRealSteps(trunk: Trunk, steps: &List<ExecutionStep>, block: Int, nested: Bool, observation: &mut ProofObservation) -> TrunkRun writes(observation) {
+    if observation.enabled = false { return runOnTrunk(trunk, steps); };
+    observed = observeStep(observation, block, nested, steps, trunk.state, trunk.index);
+    run = runOnTrunk(trunk, steps);
+    failed = observeFailedStep(observation, block, nested, steps, run.outcome, run.trunk.state, run.trunk.index);
+    return run;
 };
 
 fn rewindTrunk(trunk: Trunk, mark: &List<Int>) -> Trunk {
@@ -441,9 +450,9 @@ fn materialized(work: SweepWork, position: Int) -> SweepWork {
 
 struct TrunkRunWork { pub work: SweepWork, pub outcome: StepOutcome };
 
-fn runOnWork(work: SweepWork, steps: &List<ExecutionStep>) -> TrunkRunWork {
+fn runOnWork(work: SweepWork, block: &ExecutionBlock, nested: Bool, observation: &mut ProofObservation) -> TrunkRunWork writes(observation) {
     Opened { work: rest, trunk: trunk } = opened(work);
-    TrunkRun { trunk: ran, outcome: outcome } = runOnTrunk(trunk, steps);
+    TrunkRun { trunk: ran, outcome: outcome } = runRealSteps(trunk, (*block).steps, (*block).id, nested, observation);
     return TrunkRunWork { work: withTrunk(rest, ran), outcome: outcome };
 };
 
@@ -652,17 +661,18 @@ fn deliverEnd(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, end: &Ex
     return settleWith(work, ValidationOutcome::Malformed { block: id, step: -1 }, id);
 };
 
-fn runEachArrival(frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork, latch: Bool) -> SweepWork {
+fn runEachArrival(frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork, latch: Bool, observation: &mut ProofObservation) -> SweepWork writes(observation) {
     id = (*block).id;
     ran = work;
     for position in 0..size(taken) {
         if ran.settled = false {
             ready = materialized(ran, get(taken, position));
             if ready.settled { ran = ready; } else {
-                TrunkRunWork { work: after, outcome: outcome } = runOnWork(ready, (*block).steps);
+                TrunkRunWork { work: after, outcome: outcome } = runOnWork(ready, block, size(frame.active) > 0, observation);
                 if outcomeFailed(outcome) {
                     ran = settleWith(after, stepOutcomeToValidation(outcome, id, true), id);
                 } else if !(outcome is StepOutcome::Unreachable) {
+                    observed = observeBoundary(observation, id, size(frame.active) > 0, after.trunk.state, after.trunk.index);
                     if latch { ran = backEdge(frame, after); } else { ran = ranAt(after, id); };
                 } else { ran = after; };
             };
@@ -688,24 +698,25 @@ fn forwardArrivals(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, tar
     return moved;
 };
 
-fn runOnce(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork) -> SweepWork {
+fn runOnce(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork, observation: &mut ProofObservation) -> SweepWork writes(observation) {
     id = (*block).id;
     merged = mergeTaken(counted(work, 0, size(taken) - 1), taken);
     if merged.settled { return merged; };
-    TrunkRunWork { work: after, outcome: outcome } = runOnWork(merged, (*block).steps);
+    TrunkRunWork { work: after, outcome: outcome } = runOnWork(merged, block, size(frame.active) > 0, observation);
     if outcomeFailed(outcome) { return settleWith(after, stepOutcomeToValidation(outcome, id, true), id); };
     if outcome is StepOutcome::Unreachable { return after; };
+    observed = observeBoundary(observation, id, size(frame.active) > 0, after.trunk.state, after.trunk.index);
     return deliverEnd(blocks, frame, (*block).end, id, after);
 };
 
-fn sweepPlain(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork) -> SweepWork {
-    if (*block).end is ExecutionEnd::Done { return runEachArrival(frame, block, taken, work, false); };
+fn sweepPlain(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork, observation: &mut ProofObservation) -> SweepWork writes(observation) {
+    if (*block).end is ExecutionEnd::Done { return runEachArrival(frame, block, taken, work, false, observation); };
     if (*block).end is ExecutionEnd::Jump {
         target = ((*block).end as ExecutionEnd::Jump).target;
-        if activeHeader(frame.header, target) { return runEachArrival(frame, block, taken, work, true); };
+        if activeHeader(frame.header, target) { return runEachArrival(frame, block, taken, work, true, observation); };
         if size((*block).steps) = 0 { return forwardArrivals(blocks, frame, target, taken, work); };
     };
-    return runOnce(blocks, frame, block, taken, work);
+    return runOnce(blocks, frame, block, taken, work, observation);
 };
 
 struct TestTerms { pub found: Bool, pub left: Int, pub right: Int };
@@ -819,7 +830,7 @@ fn withEqualities(context: ValidatorContext, a: Int, b: Int) -> ValidatorContext
     return ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
 };
 
-fn loopIteration(block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps) -> LoopIteration {
+fn loopIteration(block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps, observation: &mut ProofObservation) -> LoopIteration writes(observation) {
     id = (*block).id;
     if (*block).end is ExecutionEnd::Loop {
         loop = (*block).end as ExecutionEnd::Loop;
@@ -836,7 +847,7 @@ fn loopIteration(block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps) -
         preCond = extendedTrunk(measured);
         terms = loopMeasureTerms(preCond, loop.variant, loop.variantOther, loop.zero);
         if terms.found = false { return iterationFailure(ValidationOutcome::Malformed { block: id, step: -1 }, preCond); };
-        TrunkRun { trunk: header, outcome: headerOutcome } = runOnTrunk(preCond, (*block).steps);
+        TrunkRun { trunk: header, outcome: headerOutcome } = runRealSteps(preCond, (*block).steps, id, true, observation);
         if outcomeFailed(headerOutcome) { return iterationFailure(stepOutcomeToValidation(headerOutcome, id, true), header); };
         header = extendedTrunk(header);
         tests = loopTests(loop.relation, loop.left, loop.right, loop.orTests);
@@ -936,7 +947,7 @@ fn mergeBodyArrivals(trunk: Trunk, arrivals: &List<Arrival>) -> MergedBody {
     return MergedBody { trunk: cur, arrival: folded };
 };
 
-fn loopCfgRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps, total: Int, measure: Int) -> LoopRound [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
+fn loopCfgRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps, total: Int, measure: Int, observation: &mut ProofObservation) -> LoopRound writes(observation) [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
     id = (*block).id;
     if !((*block).end is ExecutionEnd::LoopCfg) {
         return LoopRound { swept: sweepFailure(ValidationOutcome::Malformed { block: id, step: -1 }, trunk), exits: [] };
@@ -946,7 +957,7 @@ fn loopCfgRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, 
     for position in 0..size(loop.havoc) { havocSteps.push(ExecutionStep::Havoc { local: get(loop.havoc, position) }); };
     TrunkRun { trunk: changed, outcome: changedOutcome } = runOnTrunk(trunk, havocSteps);
     if outcomeFailed(changedOutcome) { return LoopRound { swept: sweepFailure(stepOutcomeToValidation(changedOutcome, id, false), changed), exits: [] }; };
-    TrunkRun { trunk: withLits, outcome: litsOutcome } = runOnTrunk(changed, (*block).steps);
+    TrunkRun { trunk: withLits, outcome: litsOutcome } = runRealSteps(changed, (*block).steps, id, true, observation);
     if outcomeFailed(litsOutcome) { return LoopRound { swept: sweepFailure(stepOutcomeToValidation(litsOutcome, id, false), withLits), exits: [] }; };
     TrunkRun { trunk: assumed, outcome: assumedOutcome } = runOnTrunk(withLits, loop.assumptions);
     if outcomeFailed(assumedOutcome) { return LoopRound { swept: sweepFailure(stepOutcomeToValidation(assumedOutcome, id, true), assumed), exits: [] }; };
@@ -977,7 +988,7 @@ fn loopCfgRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, 
         prior: terms.prior,
         priorOther: terms.priorOther,
     };
-    SweepResult { result: condRes, dropped: condDropped, exits: condExits, bodyArrivals: bodyArrivals, arrivals: condArr, merges: condMrg, trunk: condTrunk } = sweep(blocks, partners, condFrame, loop.testEntry, preCond, total, measure - 1);
+    SweepResult { result: condRes, dropped: condDropped, exits: condExits, bodyArrivals: bodyArrivals, arrivals: condArr, merges: condMrg, trunk: condTrunk } = sweep(blocks, partners, condFrame, loop.testEntry, preCond, total, measure - 1, observation);
     if !(condRes.outcome is ValidationOutcome::Valid) || size(condDropped) > 0 {
         return LoopRound { swept: SweepResult { result: condRes, dropped: condDropped, exits: [], bodyArrivals: [], arrivals: condArr, merges: condMrg, trunk: condTrunk }, exits: [] };
     };
@@ -1007,7 +1018,7 @@ fn loopCfgRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, 
         prior: terms.prior,
         priorOther: terms.priorOther,
     };
-    SweepResult { result: bodyRes, dropped: bodyDropped, exits: bodyExits, bodyArrivals: ignoredBody, arrivals: bodyArr, merges: bodyMrg, trunk: after } = sweep(blocks, partners, bodyFrame, loop.body, restore(preBodyTrunk, bodyEntry), total, measure - 1);
+    SweepResult { result: bodyRes, dropped: bodyDropped, exits: bodyExits, bodyArrivals: ignoredBody, arrivals: bodyArr, merges: bodyMrg, trunk: after } = sweep(blocks, partners, bodyFrame, loop.body, restore(preBodyTrunk, bodyEntry), total, measure - 1, observation);
     exits = [];
     if (bodyRes.outcome is ValidationOutcome::Valid) && size(bodyDropped) = 0 {
         for ce in condExits { exits.push(clone(ce)); };
@@ -1026,9 +1037,9 @@ fn loopBodyUnreachable(trunk: Trunk, tests: &List<LoopTest>) -> TrunkAnswer {
     return TrunkAnswer { trunk: trunk, holds: size(tests) > 0 };
 };
 
-fn loopRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps, total: Int, measure: Int) -> LoopRound [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
+fn loopRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps, total: Int, measure: Int, observation: &mut ProofObservation) -> LoopRound writes(observation) [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
     id = (*block).id;
-    LoopIteration { outcome: outcome, trunk: header, yes: yes, no: no, noFeasible: noFeasible, prior: prior, priorOther: priorOther } = loopIteration(block, trunk, cands);
+    LoopIteration { outcome: outcome, trunk: header, yes: yes, no: no, noFeasible: noFeasible, prior: prior, priorOther: priorOther } = loopIteration(block, trunk, cands, observation);
     if !(outcome is ValidationOutcome::Valid) { return LoopRound { swept: sweepFailure(outcome, header), exits: [] }; };
     if measure <= 0 { return LoopRound { swept: sweepFailure(ValidationOutcome::InvalidGraph { block: id }, header), exits: [] }; };
     if (*block).end is ExecutionEnd::Loop {
@@ -1058,7 +1069,7 @@ fn loopRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
         if unreachable {
             return LoopRound { swept: SweepResult { result: ExecutionFlowResult { outcome: ValidationOutcome::Valid, state: emptyState() }, dropped: [], exits: [], bodyArrivals: [], arrivals: 0, merges: 0, trunk: asked }, exits: exits };
         };
-        SweepResult { result: result, dropped: dropped, exits: bodyExits, bodyArrivals: ignoredBody, arrivals: arrivals, merges: merges, trunk: after } = sweep(blocks, partners, inner, loop.body, restore(asked, yes), total, measure - 1);
+        SweepResult { result: result, dropped: dropped, exits: bodyExits, bodyArrivals: ignoredBody, arrivals: arrivals, merges: merges, trunk: after } = sweep(blocks, partners, inner, loop.body, restore(asked, yes), total, measure - 1, observation);
         if !(result.outcome is ValidationOutcome::Valid) || size(dropped) > 0 { exits = []; } else {
             for leaving in bodyExits { exits.push(clone(leaving)); };
         };
@@ -1067,7 +1078,7 @@ fn loopRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
     return LoopRound { swept: sweepFailure(ValidationOutcome::Malformed { block: id, step: -1 }, header), exits: [] };
 };
 
-fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork, total: Int, measure: Int) -> SweepWork [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
+fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, work: SweepWork, total: Int, measure: Int, observation: &mut ProofObservation) -> SweepWork writes(observation) [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
     id = (*block).id;
     merged = mergeTaken(counted(work, 0, size(taken) - 1), taken);
     if merged.settled { return merged; };
@@ -1077,7 +1088,7 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
         entry = trunkMark(trunk);
         TrunkRun { trunk: checked, outcome: entryOutcome } = runOnTrunk(trunk, loop.checks);
         if outcomeFailed(entryOutcome) { return settleWith(withTrunk(looping, checked), stepOutcomeToValidation(entryOutcome, id, true), id); };
-        TrunkRun { trunk: before, outcome: beforeOutcome } = runOnTrunk(rewindTrunk(checked, entry), (*block).steps);
+        TrunkRun { trunk: before, outcome: beforeOutcome } = runRealSteps(rewindTrunk(checked, entry), (*block).steps, id, size(frame.active) > 0, observation);
         if outcomeFailed(beforeOutcome) { return settleWith(withTrunk(looping, before), stepOutcomeToValidation(beforeOutcome, id, true), id); };
         trunk = extendedTrunk(rewindTrunk(before, entry));
         if measure <= 0 { return settleWith(withTrunk(looping, trunk), ValidationOutcome::InvalidGraph { block: id }, id); };
@@ -1089,11 +1100,13 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
         failure = ExecutionFlowResult { outcome: ValidationOutcome::Malformed { block: id, step: -1 }, state: emptyState() };
         for attempt in 0..size(inferred) + 2 {
             if finished = false && failed = false {
-                LoopRound { swept: swept, exits: exits } = loopRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1);
+                hadVisit = observation.enabled && (observation.selected is Option::Some);
+                LoopRound { swept: swept, exits: exits } = loopRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1, observation);
                 SweepResult { result: result, dropped: dropped, exits: none, bodyArrivals: ignoredBody, arrivals: arrivals, merges: merges, trunk: after } = swept;
                 trunk = after;
                 looping = counted(looping, arrivals, merges);
                 if size(dropped) > 0 {
+                    discard = discardAttemptVisit(observation, hadVisit);
                     survivors = withoutCandidates(survivors, dropped);
                 } else {
                     if result.outcome is ValidationOutcome::Valid {
@@ -1106,7 +1119,7 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
                         if size(survivors) = 0 {
                             failed = true;
                             failure = result;
-                        };
+                        } else { discard = discardAttemptVisit(observation, hadVisit); };
                         survivors = [];
                     };
                 };
@@ -1118,7 +1131,7 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
     if (*block).end is ExecutionEnd::LoopCfg {
         loop = (*block).end as ExecutionEnd::LoopCfg;
         Opened { work: looping, trunk: trunk } = opened(merged);
-        TrunkRun { trunk: withLits, outcome: litsOutcome } = runOnTrunk(trunk, (*block).steps);
+        TrunkRun { trunk: withLits, outcome: litsOutcome } = runRealSteps(trunk, (*block).steps, id, size(frame.active) > 0, observation);
         if outcomeFailed(litsOutcome) { return settleWith(withTrunk(looping, withLits), stepOutcomeToValidation(litsOutcome, id, false), id); };
         entry = trunkMark(withLits);
         TrunkRun { trunk: checked, outcome: entryOutcome } = runOnTrunk(withLits, loop.checks);
@@ -1133,11 +1146,13 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
         failure = ExecutionFlowResult { outcome: ValidationOutcome::Malformed { block: id, step: -1 }, state: emptyState() };
         for attempt in 0..size(inferred) + 2 {
             if finished = false && failed = false {
-                LoopRound { swept: swept, exits: exits } = loopCfgRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1);
+                hadVisit = observation.enabled && (observation.selected is Option::Some);
+                LoopRound { swept: swept, exits: exits } = loopCfgRound(blocks, partners, frame, block, rewindTrunk(trunk, entry), candidateSteps(survivors), total, measure - 1, observation);
                 SweepResult { result: result, dropped: dropped, exits: none, bodyArrivals: ignoredBody, arrivals: arrivals, merges: merges, trunk: after } = swept;
                 trunk = after;
                 looping = counted(looping, arrivals, merges);
                 if size(dropped) > 0 {
+                    discard = discardAttemptVisit(observation, hadVisit);
                     survivors = withoutCandidates(survivors, dropped);
                 } else {
                     if result.outcome is ValidationOutcome::Valid {
@@ -1150,7 +1165,7 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
                         if size(survivors) = 0 {
                             failed = true;
                             failure = result;
-                        };
+                        } else { discard = discardAttemptVisit(observation, hadVisit); };
                         survivors = [];
                     };
                 };
@@ -1204,7 +1219,7 @@ fn sweepFinished(work: SweepWork) -> SweepResult {
     return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: emptyState() }, dropped: dropped, exits: leaving, bodyArrivals: entering, arrivals: arrivals, merges: merges, trunk: trunk };
 };
 
-fn sweep(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, start: Int, trunk: Trunk, total: Int, measure: Int) -> SweepResult [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
+fn sweep(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, start: Int, trunk: Trunk, total: Int, measure: Int, observation: &mut ProofObservation) -> SweepResult writes(observation) [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
     if activeHeader(frame.header, start) {
         BackEdge { trunk: after, outcome: outcome, dropped: dropped } = sweepBackEdge(trunk, frame);
         return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: emptyState() }, dropped: dropped, exits: [], bodyArrivals: [], arrivals: 1, merges: 0, trunk: after };
@@ -1225,8 +1240,8 @@ fn sweep(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, f
                 if p5i198 >= 0 {
                     block = blocks.valueRefAt(p5i198);
                     if ((*block).end is ExecutionEnd::Loop) || ((*block).end is ExecutionEnd::LoopCfg) {
-                        if measure <= 0 { work = settleWith(work, ValidationOutcome::InvalidGraph { block: id }, id); } else { work = sweepLoop(blocks, partners, frame, block, taken, work, total, measure - 1); };
-                    } else { work = sweepPlain(blocks, frame, block, taken, work); };
+                        if measure <= 0 { work = settleWith(work, ValidationOutcome::InvalidGraph { block: id }, id); } else { work = sweepLoop(blocks, partners, frame, block, taken, work, total, measure - 1, observation); };
+                    } else { work = sweepPlain(blocks, frame, block, taken, work, observation); };
                 } else { work = settleWith(work, ValidationOutcome::InvalidGraph { block: id }, id); };
             };
         };
@@ -1648,6 +1663,11 @@ fn blocksMaxLocal(blocks: &List<ExecutionBlock>, hi: Int) -> Int {
 };
 
 fn sweepExecution(blocks: &List<ExecutionBlock>, entry: Int, initial: &ExecutionState) -> SweepResult {
+    observation = proofObservation(false, -1, -1);
+    return sweepObserved(blocks, entry, initial, &mut observation);
+};
+
+fn sweepObserved(blocks: &List<ExecutionBlock>, entry: Int, initial: &ExecutionState, observation: &mut ProofObservation) -> SweepResult writes(observation) {
     if uniqueExecutionBlocks(blocks) = false { return withFinalState(sweepFailure(ValidationOutcome::InvalidGraph { block: entry }, Trunk { state: clone(initial), index: noFactIndex(), trail: [], saved: [] })); };
     whole = List::withCapacity(size(blocks));
     for blockPosition in 0..size(blocks) { whole.push(get(blocks, blockPosition).id); };
@@ -1686,7 +1706,7 @@ fn sweepExecution(blocks: &List<ExecutionBlock>, entry: Int, initial: &Execution
     start = clone(initial);
     start.alloc = TermAllocator { hostLimit: hostLimit, nextTerm: nextTerm };
     start.localLimit = localLimit;
-    return withFinalState(sweep(executionTable(blocks), copyPartners(blocks), outer, entry, Trunk { state: start, index: noFactIndex(), trail: [], saved: [] }, size(blocks), 3 * size(blocks) + 3));
+    return withFinalState(sweep(executionTable(blocks), copyPartners(blocks), outer, entry, Trunk { state: start, index: noFactIndex(), trail: [], saved: [] }, size(blocks), 3 * size(blocks) + 3, observation));
 };
 
 fn withFinalState(swept: SweepResult) -> SweepResult {

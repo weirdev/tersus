@@ -9,6 +9,11 @@ import mir::full::write { sortFunctions, sortRecords };
 import mir::link::link { takeRows };
 import mir::validationmono::mono { eraseRegionsForValidation, generic, monomorphizeForValidation, monomorphizeForValidationErased };
 import mir::encode::program { ProgramEncoding, encodeProgram, obligationNoteProgram };
+import mir::encode::sites { SiteQuery, printValidationSites };
+
+fn isSitesPass(row: &List<Token>) -> Bool ~ {
+    return wordIs(row, 1, "validation-sites") || wordIs(row, 1, "validation-mono-sites");
+};
 
 struct EncodeRequestHeader {
     pub ok: Bool,
@@ -17,7 +22,8 @@ struct EncodeRequestHeader {
     pub physical: Bool,
     pub targetName: String,
     pub blockId: Int,
-    pub stepIndex: Int
+    pub stepIndex: Int,
+    pub sites: Option<SiteQuery>
 };
 fn isValidationEncodeRequest(rows: &List<List<Token>>) -> Bool ~ {
     if size(rows) = 0 { return false; };
@@ -26,7 +32,8 @@ fn isValidationEncodeRequest(rows: &List<List<Token>>) -> Bool ~ {
         wordIs(row, 1, "validation-encode") ||
         wordIs(row, 1, "validation-mono-encode") ||
         wordIs(row, 1, "validation-note") ||
-        wordIs(row, 1, "validation-mono-note")
+        wordIs(row, 1, "validation-mono-note") ||
+        isSitesPass(row)
     );
 };
 fn validationEncodeError(message: &String) -> Bool ~ {
@@ -40,11 +47,41 @@ fn badEncodeHeader() -> EncodeRequestHeader ~ {
         physical: false,
         targetName: String::new(),
         blockId: 0,
-        stepIndex: 0
+        stepIndex: 0,
+        sites: Option::None
     };
+};
+fn parseSitesHeader(row: &List<Token>) -> EncodeRequestHeader ~ {
+    out = badEncodeHeader();
+    out.isMono = wordIs(row, 1, "validation-mono-sites");
+    start = if wordIs(row, 2, "physical") { 3 } else { 2 };
+    out.physical = start = 3;
+    entryOnly = wordIs(row, start, "entry-file");
+    base = if entryOnly { start + 1 } else { start };
+    filtered = wordIs(row, base, "function");
+    posAt = if filtered { base + 2 } else { base };
+    if size(row) = posAt + 2 {
+        if filtered && !quotedAt(row, base + 1) { return out; };
+        frame = if filtered { textAt(row, base + 1) } else { String::new() };
+        frameLen = size(&frame.bytes);
+        if filtered && (frameLen = 0 || frameLen > 1024) { return out; };
+        line = integerAt(row, posAt).unwrapOr(0);
+        col = integerAt(row, posAt + 1).unwrapOr(-1);
+        if line <= 0 || col < 0 { return out; };
+        out.sites = Option::Some { value: SiteQuery::Position { frame: frame, line: line, col: col, entryOnly: entryOnly } };
+    } else if !entryOnly && !filtered && size(row) = base + 3 && quotedAt(row, base) {
+        frame = textAt(row, base);
+        blk = integerAt(row, base + 1).unwrapOr(-2);
+        step = integerAt(row, base + 2).unwrapOr(-2);
+        if size(&frame.bytes) = 0 || size(&frame.bytes) > 1024 || blk < -1 || step < -1 { return out; };
+        out.sites = Option::Some { value: SiteQuery::Obligation { frame: frame, block: blk, step: step } };
+    } else { return out; };
+    out.ok = true;
+    return out;
 };
 fn parseEncodeHeader(row: &List<Token>) -> EncodeRequestHeader ~ {
     if !wordIs(row, 0, "pass") { return badEncodeHeader(); };
+    if isSitesPass(row) { return parseSitesHeader(row); };
     isEncode = wordIs(row, 1, "validation-encode");
     isMonoEncode = wordIs(row, 1, "validation-mono-encode");
     isNote = wordIs(row, 1, "validation-note");
@@ -62,7 +99,8 @@ fn parseEncodeHeader(row: &List<Token>) -> EncodeRequestHeader ~ {
                 physical: false,
                 targetName: String::new(),
                 blockId: 0,
-                stepIndex: 0
+                stepIndex: 0,
+                sites: Option::None
             };
         };
         if size(row) = 3 && wordIs(row, 2, "physical") {
@@ -73,7 +111,8 @@ fn parseEncodeHeader(row: &List<Token>) -> EncodeRequestHeader ~ {
                 physical: true,
                 targetName: String::new(),
                 blockId: 0,
-                stepIndex: 0
+                stepIndex: 0,
+                sites: Option::None
             };
         };
         return badEncodeHeader();
@@ -97,7 +136,8 @@ fn parseEncodeHeader(row: &List<Token>) -> EncodeRequestHeader ~ {
         physical: physical,
         targetName: textAt(row, baseIdx),
         blockId: (blk as Option::Some).value,
-        stepIndex: (stp as Option::Some).value
+        stepIndex: (stp as Option::Some).value,
+        sites: Option::None
     };
 };
 fn hasGenericFunction(fns: &List<FullFunction>) -> Bool ~ {
@@ -179,37 +219,17 @@ fn runValidationEncode(rows: &List<List<Token>>) -> Bool ~ {
         return validationEncodeError(String::fromStr("validation encode could not read MIR3"));
     };
     stop = 2 + (n as Option::Some).value;
-    if !req.isMono {
-        if stop != size(rows) { return validationEncodeError(String::fromStr("validation encode has trailing data")); };
-        parsed = fullAt(takeRows(rows, 2, stop));
-        if parsed.out is Option::None { return validationEncodeError(String::fromStr("validation encode could not read MIR3")); };
-        orig = (parsed.out as Option::Some).value;
-        if req.isNote {
-            return printObligationNote(&orig, req.physical, &req.targetName, req.blockId, req.stepIndex);
-        };
-        return printEncodedProgram(&orig, req.physical);
-    };
     if stop != size(rows) { return validationEncodeError(String::fromStr("validation encode has trailing data")); };
     parsed = fullAt(takeRows(rows, 2, stop));
     if parsed.out is Option::None { return validationEncodeError(String::fromStr("validation encode could not read MIR3")); };
-    prof = profIsEnabled();
-    spEr = profStart(prof);
-    orig = eraseRegionsForValidation((parsed.out as Option::Some).value);
-    dpEr = profEnd(String::fromStr("PROF:E0"), String::fromStr("val_erase_regions"), &spEr);
-    if hasGenericFunction(&orig.functions) {
-        spMn = profStart(prof);
-        mono = monomorphizeForValidationErased(clone(orig));
-        prepared = retainValidationTemplates(&orig, mono);
-        dpMn = profEnd(String::fromStr("PROF:E0"), String::fromStr("val_mono"), &spMn);
-        if req.isNote {
-            return printObligationNote(&prepared, req.physical, &req.targetName, req.blockId, req.stepIndex);
-        };
-        return printEncodedProgram(&prepared, req.physical);
+    prepared = prepareValidationProgDirect((parsed.out as Option::Some).value, req.isMono);
+    if req.sites is Option::Some {
+        return printValidationSites(&prepared, req.physical, &(req.sites as Option::Some).value);
     };
     if req.isNote {
-        return printObligationNote(&orig, req.physical, &req.targetName, req.blockId, req.stepIndex);
+        return printObligationNote(&prepared, req.physical, &req.targetName, req.blockId, req.stepIndex);
     };
-    return printEncodedProgram(&orig, req.physical);
+    return printEncodedProgram(&prepared, req.physical);
 };
 
 fn prepareValidationProgDirect(prog: FullProgram, mono: Bool) -> FullProgram ~ {
