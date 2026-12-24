@@ -4,10 +4,12 @@ import data::codec::codec { Token };
 import data::defs::defs { DefKind, defBaseDef, defIdByName, emptyDefEntry };
 import data::reader::reader { tokenizeMir };
 import mir::copies::keys { sameTokens };
-import mir::full::full { FullProgram, fullAt };
+import mir::full::full { FullProgram, FullRecord, fullAt };
 import mir::full::tokens { tokenLine };
 import mir::reader::reader { programAt };
-import mir::origins::packorigins { workerPackSites, matchingWorkerPackOrigins, workerPackOriginKeys, stableSpecializedPackSites };
+import mir::origins::packorigins { WorkerPackSite, PackOriginWitness, workerPackSites, retainWorkerPackOrigins, stableSpecializedPackSites, packSpecializations, matchesLatePackLineage, matchLatePackOrigins, noPackOriginTrace };
+import mir::mono::functions { MonoKey };
+import mir::mono::mono { MonoOrigin, emptyMonoDone, unavailableMonoOrigins };
 import compiler::os { execMemfd, getEnv, splitLines };
 
 fn fail(msg: &String) -> Int ~ {
@@ -149,6 +151,49 @@ fn testPackOriginRoots(p: FullProgram, leaf: Int, thunk: Int, thunkRoot: Int) ->
     if !found || !noPackOriginAtIngress(&p, leaf, 0) { return String::fromStr("a root without a linked body offered a pack origin"); };
     return String::new();
 };
+fn testLatePackOriginAmbiguity() -> String ~ {
+    done = emptyMonoDone([String::fromStr("missing")]);
+    done.byName.insert(String::fromStr("coalesced"), [0, 1]);
+    done.byName.insert(String::fromStr("unique"), [2]);
+    done.dependents.insert(String::fromStr("coalesced"), [String::fromStr("thunk")]);
+    unavailable = unavailableMonoOrigins(&done);
+    missing = String::fromStr("missing");
+    coalesced = String::fromStr("coalesced");
+    thunk = String::fromStr("thunk");
+    unique = String::fromStr("unique");
+    if !unavailable.contains(&missing) || !unavailable.contains(&coalesced)
+        || !unavailable.contains(&thunk) || unavailable.contains(&unique) {
+        return String::fromStr("missing and ambiguous substitutions must not supply downstream origins");
+    };
+    sourceKey = MonoKey { name: String::fromStr("f"), types: [mirRow("int")], sizes: [] };
+    otherKey = MonoKey { name: String::fromStr("f"), types: [mirRow("bool")], sizes: [] };
+    source = packSpecializations([3], [MonoOrigin { baseDef: 1, defId: 3, key: clone(sourceKey), typedBody: Option::None }]);
+    runtime = packSpecializations([4], [MonoOrigin { baseDef: 1, defId: 4, key: clone(sourceKey), typedBody: Option::None }]);
+    wrong = packSpecializations([4], [MonoOrigin { baseDef: 1, defId: 4, key: otherKey, typedBody: Option::None }]);
+    reused = packSpecializations([4, 4], [MonoOrigin { baseDef: 1, defId: 4, key: sourceKey, typedBody: Option::None }]);
+    if !matchesLatePackLineage(&source, &runtime, [3, 1], [4, 1]) || matchesLatePackLineage(&source, &wrong, [3, 1], [4, 1])
+        || matchesLatePackLineage(&source, &reused, [3, 1], [4, 1]) {
+        return String::fromStr("late pack origins must match the original key, not the emitted name or reused ID");
+    };
+    capture = FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none tuple 2 named \"Proof\" 0 int") };
+    site = WorkerPackSite {
+        functionName: String::fromStr("f<Int>"), functionLineage: [3, 1], thunkLineage: [2], block: 0, target: 2,
+        row: mirRow("assign 2 packclosure move 1 const fn \"thunk\""), capture: clone(capture),
+        destination: FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 temp none sendclosureonce fn 0 int") }
+    };
+    erased = clone(site);
+    erased.functionLineage = [4, 1];
+    projected = FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 temp none tuple 1 int") };
+    erased.capture = projected;
+    witness = PackOriginWitness { stable: [], late: [site], specializations: source, unstampedRoots: HashMap::new() };
+    trace = matchLatePackOrigins(&witness, [erased], &runtime, noPackOriginTrace());
+    if size(&trace.late) != 1 { return String::fromStr("expected one late pack origin after operand projection"); };
+    observed = get(&trace.late, 0);
+    if !sameTokens(&observed.site.capture.tokens, &capture.tokens) {
+        return String::fromStr("late pack origin substituted the erased operand for its typed witness");
+    };
+    return String::new();
+};
 fn testWorkerPackOrigins(bin: &String, scenario: &String) -> String ~ {
     source = String::fromStr("import std::core::ownership { NoRef, Send };\nfn packageJob<T: NoRef + Send>(x: T) -> SendClosureOnce<fn() -> T> {\n    let task: SendClosureOnce<fn() -> T> = move fn(self) -> T => x;\n    return task;\n};\nfirst = packageJob(19); second = packageJob(true);\nif second() { return first() + 23; };\nreturn first();\n");
     linked = execMemfd(bin, [String::fromStr("--no-prelude"), String::fromStr("mir"), String::fromStr("--ghost-data"), String::fromStr("-")], &source, true);
@@ -195,9 +240,7 @@ fn testWorkerPackOrigins(bin: &String, scenario: &String) -> String ~ {
     projectedFirst = clone(first);
     projectedFirst.capture.tokens = mirRow("local 2 temp none int");
     projected.set(0, projectedFirst);
-    keyText = workerPackOriginKeys(&projected);
-    keys = splitLines(&keyText);
-    typed = matchingWorkerPackOrigins(&sites, &keys);
+    typed = retainWorkerPackOrigins(&sites, &projected);
     if size(&typed) != 2 { return String::fromStr("storage projection dropped a pack origin"); };
     typedFirst = get(&typed, 0);
     if !sameTokens(&typedFirst.capture.tokens, &first.capture.tokens) {
@@ -234,7 +277,9 @@ fn testAll() -> Int ~ {
     scenarioArg = arg(1);
     if scenarioArg is Option::Some {
         scenario = (scenarioArg as Option::Some).value;
-        why = if scenario.eqStr("storage") { testGenericWorkerStorageViews(&bin) } else { testWorkerPackOrigins(&bin, &scenario) };
+        why = if scenario.eqStr("storage") { testGenericWorkerStorageViews(&bin) }
+            else if scenario.eqStr("late-ambiguity") { testLatePackOriginAmbiguity() }
+            else { testWorkerPackOrigins(&bin, &scenario) };
         if size(&why.bytes) > 0 { return fail(&why); };
         return 0;
     };
@@ -242,7 +287,7 @@ fn testAll() -> Int ~ {
     // Checked frees keep protected mappings until exit. Give each case its own process.
     exe = String::fromStr("/proc/self/exe");
     noInput = String::new();
-    for scenario in ["storage", "duplicate-producer", "duplicate-thunk", "roots", "retention"] {
+    for scenario in ["storage", "duplicate-producer", "duplicate-thunk", "roots", "retention", "late-ambiguity"] {
         got = execMemfd(&exe, [clone(bin), scenario.toString()], &noInput, true);
         if !got.ok || got.code != 0 {
             return fail(String::fromStr("case ").concatStr(scenario).concatStr(" failed: ").concat(&got.stderr));
