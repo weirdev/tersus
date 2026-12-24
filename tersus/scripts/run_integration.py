@@ -73,6 +73,7 @@ def manifest(compiler):
         Bucket('integration-heavy-a', [
             Lane(2, [native('mir_passes_and_cli', mir, entry_finish=True)]),
             Lane(2, [
+                native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
                 python('opt_replay'),
                 python('counted_loops'),
                 python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),

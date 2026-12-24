@@ -95,7 +95,7 @@ class ManifestTest(unittest.TestCase):
                 'env', 'TERSUS_THINLTO_JOBS=2', 'python3', f'tests/integration/{suite.name}.py', './tersus',
             ])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_a.lanes], [
-            ['mir_passes_and_cli:checked'], ['opt_replay', 'counted_loops', 'native_build_options'],
+            ['mir_passes_and_cli:checked'], ['d2a_partition_stripe:checked', 'opt_replay', 'counted_loops', 'native_build_options'],
         ])
         self.assertEqual(heavy_a.lanes[1].suites[-1].argv, [
             'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',

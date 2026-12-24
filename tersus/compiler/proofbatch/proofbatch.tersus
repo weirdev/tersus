@@ -1,4 +1,3 @@
-import std::bitset::bitset { BitSet };
 import compiler::os { ExecOut, WorkerImage, ensureDir, joinPath, sha256String, writeFileAtomic };
 
 struct DecPos { pub ok: Bool, pub value: Int, pub next: Int };
@@ -21,11 +20,82 @@ struct ScheduledBatch {
 };
 impl Clone for ScheduledBatch { };
 
+ghost struct SeenModel {
+    pub seen: List<Bool>,
+    pub ownerBatch: List<Int>,
+    pub ownerLocal: List<Int>
+};
+
+impl SeenModel {
+    ghost fn zeros(n: Int) -> Self
+        [{ affirm n >= 0; }]
+        [{
+            affirm size(return.seen) = n;
+            affirm size(return.ownerBatch) = n;
+            affirm size(return.ownerLocal) = n;
+            affirm forall j in 0..n: get(return.seen, j) = false;
+            affirm forall j in 0..n: get(return.ownerBatch, j) = 0 - 1;
+            affirm forall j in 0..n: get(return.ownerLocal, j) = 0 - 1;
+        }]
+    {
+        let bs: List<Bool> = List::withCapacity(n);
+        let ob: List<Int> = List::withCapacity(n);
+        let ol: List<Int> = List::withCapacity(n);
+        k = 0;
+        while k < n
+            [{
+                affirm k >= 0;
+                affirm k <= n;
+                affirm size(bs) = k;
+                affirm size(ob) = k;
+                affirm size(ol) = k;
+                affirm forall j in 0..k: get(bs, j) = false;
+                affirm forall j in 0..k: get(ob, j) = 0 - 1;
+                affirm forall j in 0..k: get(ol, j) = 0 - 1;
+            }]
+            shrinks n - k
+        {
+            bs.push(false);
+            ob.push(0 - 1);
+            ol.push(0 - 1);
+            k = k + 1;
+        };
+        return Self { seen: bs, ownerBatch: ob, ownerLocal: ol };
+    };
+
+    ghost fn mark(self: Self, ord: Int, bi: Int, oi: Int) -> Self
+        [{
+            affirm size(self.ownerBatch) = size(self.seen);
+            affirm size(self.ownerLocal) = size(self.seen);
+            affirm ord >= 0;
+            affirm ord < size(self.seen);
+            affirm get(self.seen, ord) = false;
+        }]
+        [{
+            affirm size(return.seen) = size(self.seen);
+            affirm size(return.ownerBatch) = size(self.seen);
+            affirm size(return.ownerLocal) = size(self.seen);
+            affirm get(return.seen, ord) = true;
+            affirm get(return.ownerBatch, ord) = bi;
+            affirm get(return.ownerLocal, ord) = oi;
+            affirm forall k where k >= 0, k < size(self.seen), k != ord: get(return.seen, k) = get(self.seen, k);
+            affirm forall k where k >= 0, k < size(self.seen), k != ord: get(return.ownerBatch, k) = get(self.ownerBatch, k);
+            affirm forall k where k >= 0, k < size(self.seen), k != ord: get(return.ownerLocal, k) = get(self.ownerLocal, k);
+        }]
+    {
+        SeenModel { seen: bs, ownerBatch: ob, ownerLocal: ol } = self;
+        bs.set(ord, true);
+        ob.set(ord, bi);
+        ol.set(ord, oi);
+        return Self { seen: bs, ownerBatch: ob, ownerLocal: ol };
+    };
+};
+
 struct ScheduleCheck {
     pub ok: Bool,
-    pub error: String
+    pub error: String,
+    pub ghost seenModel: SeenModel
 };
-impl Clone for ScheduleCheck { };
 
 enum BatchKind {
     Valid,
@@ -49,6 +119,49 @@ struct BatchOutcome {
 };
 impl Clone for BatchOutcome { };
 
+ghost struct ReconcileModel {
+    pub validSrc: List<Int>
+};
+
+impl ReconcileModel {
+    ghost fn empty(n: Int) -> Self
+        [{ affirm n >= 0; }]
+        [{
+            affirm size(return.validSrc) = n;
+            affirm forall j in 0..n: get(return.validSrc, j) = 0 - 1;
+        }]
+    {
+        let xs: List<Int> = List::withCapacity(n);
+        k = 0;
+        while k < n
+            [{
+                affirm k >= 0;
+                affirm k <= n;
+                affirm size(xs) = k;
+                affirm forall j in 0..k: get(xs, j) = 0 - 1;
+            }]
+            shrinks n - k
+        {
+            xs.push(0 - 1);
+            k = k + 1;
+        };
+        return Self { validSrc: xs };
+    };
+
+    ghost fn recordValid(self: Self, bid: Int, srcIdx: Int) -> Self
+        [{ affirm bid >= 0; affirm bid < size(self.validSrc); }]
+        [{
+            affirm size(return.validSrc) = size(self.validSrc);
+            affirm get(return.validSrc, bid) = srcIdx;
+            affirm forall k where k >= 0, k < size(self.validSrc), k != bid: get(return.validSrc, k) = get(self.validSrc, k);
+        }]
+    {
+        ReconcileModel { validSrc: xs } = self;
+        xs.set(bid, srcIdx);
+        return Self { validSrc: xs };
+    };
+};
+
 struct ReconcileResult {
     pub ok: Bool,
     pub receivedCount: Int,
@@ -62,9 +175,9 @@ struct ReconcileResult {
     pub refusalHintsMask: Int,
     pub refusalBlock: Int,
     pub refusalStep: Int,
-    pub validBatchIds: List<Int>
+    pub validBatchIds: List<Int>,
+    pub ghost validSrcModel: ReconcileModel
 };
-impl Clone for ReconcileResult { };
 
 fn parseDecAt(bs: &List<Byte>, pos: Int) -> DecPos [{ }] [{ }] {
     n = size(bs);
@@ -178,95 +291,1081 @@ fn parseRawValidatorVerdict(out: &String, err: &String) -> RawVerdict [{ }] [{ }
     return RawVerdict { ok: true, code: c.value, hintsMask: hm.value, block: b.value, step: st.value, index: idx.value, error: String::new() };
 };
 
-fn buildSerialSchedule(total: Int, chunkSize: Int) -> List<ScheduledBatch> [{ }] [{ }] {
-    let out: List<ScheduledBatch> = [];
-    if total <= 0 || chunkSize <= 0 { return out; };
-    pos = 0;
-    bid = 0;
-    while pos < total [{ affirm pos >= 0; affirm pos <= total; affirm bid >= 0; }] shrinks total - pos {
-        end = total;
-        if chunkSize < total - pos {
-            end = pos + chunkSize;
-            affirm end > pos;
-            affirm end < total;
+ghost struct BatchPermInv {
+    pub inv: List<Int>
+};
+
+impl BatchPermInv {
+    ghost fn empty() -> Self [{ }] [{ affirm size(return.inv) = 0; }] {
+        return Self { inv: [] };
+    };
+    ghost fn push(self: Self, v: Int) -> Self [{ }] [{
+        affirm size(return.inv) = size(self.inv) + 1;
+        affirm get(return.inv, size(self.inv)) = v;
+        affirm forall k in 0..size(self.inv): get(return.inv, k) = get(self.inv, k);
+    }] {
+        BatchPermInv { inv: xs } = self;
+        xs.push(v);
+        return Self { inv: xs };
+    };
+    ghost fn swapShift(self: Self, prevIdx: Int, keyIdx: Int, oj: Int) -> Self
+        [{
+            affirm prevIdx >= 0;
+            affirm prevIdx < size(self.inv);
+            affirm keyIdx >= 0;
+            affirm keyIdx < size(self.inv);
+            affirm prevIdx != keyIdx;
+        }]
+        [{
+            affirm size(return.inv) = size(self.inv);
+            affirm get(return.inv, prevIdx) = oj;
+            affirm get(return.inv, keyIdx) = oj - 1;
+            affirm forall k where k >= 0, k < size(self.inv), k != prevIdx, k != keyIdx: get(return.inv, k) = get(self.inv, k);
+        }]
+    {
+        BatchPermInv { inv: xs } = self;
+        xs.set(prevIdx, oj);
+        xs.set(keyIdx, oj - 1);
+        return Self { inv: xs };
+    };
+};
+
+struct BatchPermOrder {
+    pub order: List<Int>,
+    pub ghost invModel: BatchPermInv
+} invariant [{
+    affirm size(order) = size(invModel.inv);
+    affirm forall p in 0..size(order): get(order, p) >= 0;
+    affirm forall p in 0..size(order): get(order, p) < size(order);
+    affirm forall k in 0..size(invModel.inv): get(invModel.inv, k) >= 0;
+    affirm forall k in 0..size(invModel.inv): get(invModel.inv, k) < size(invModel.inv);
+    affirm forall p in 0..size(order): get(invModel.inv, get(order, p)) = p;
+    affirm forall k in 0..size(invModel.inv): get(order, get(invModel.inv, k)) = k;
+}];
+
+struct ChunkPartition {
+    pub total: Int,
+    pub starts: List<Int>,
+    pub ends: List<Int>
+} invariant [{
+    affirm total > 0;
+    affirm size(starts) = size(ends);
+    affirm size(starts) > 0;
+    affirm get(starts, 0) = 0;
+    affirm get(ends, size(ends) - 1) = total;
+    affirm forall i in 0..size(starts): get(starts, i) >= 0;
+    affirm forall i in 0..size(starts): get(starts, i) < get(ends, i);
+    affirm forall i in 0..size(starts): get(ends, i) <= total;
+    affirm forall i in 1..size(starts): get(starts, i) = get(ends, i - 1);
+}];
+
+fn lptOrderBySizes(sizes: &List<Int>) -> BatchPermOrder
+    [{ }]
+    [{ affirm size(return.order) = size(sizes); }]
+{
+    total = size(sizes);
+    let order: List<Int> = List::withCapacity(total);
+    ghost invM = BatchPermInv::empty();
+    i = 0;
+    while i < total
+        [{
+            affirm i >= 0;
+            affirm i <= total;
+            affirm total = size(sizes);
+            affirm size(order) = i;
+            affirm size(invM.inv) = i;
+            affirm forall p in 0..i: get(order, p) = p;
+            affirm forall k in 0..i: get(invM.inv, k) = k;
+        }]
+        shrinks total - i
+    {
+        order.push(i);
+        ghost invM = invM.push(i);
+        i = i + 1;
+    };
+    if total <= 1 { return BatchPermOrder { order: order, invModel: invM }; };
+    oi = 1;
+    while oi < total
+        [{
+            affirm oi >= 1;
+            affirm oi <= total;
+            affirm total = size(sizes);
+            affirm size(order) = total;
+            affirm size(invM.inv) = total;
+            affirm forall p in 0..total: get(order, p) >= 0;
+            affirm forall p in 0..total: get(order, p) < total;
+            affirm forall k in 0..total: get(invM.inv, k) >= 0;
+            affirm forall k in 0..total: get(invM.inv, k) < total;
+            affirm forall p in 0..total: get(invM.inv, get(order, p)) = p;
+            affirm forall k in 0..total: get(order, get(invM.inv, k)) = k;
+        }]
+        shrinks total - oi
+    {
+        keyIdx = get(&order, oi);
+        keySz = get(sizes, keyIdx);
+        oj = oi;
+        while oj > 0
+            [{
+                affirm oj >= 0;
+                affirm oj <= oi;
+                affirm oi < total;
+                affirm total = size(sizes);
+                affirm size(order) = total;
+                affirm size(invM.inv) = total;
+                affirm keyIdx >= 0;
+                affirm keyIdx < total;
+                affirm get(invM.inv, keyIdx) = oj;
+                affirm forall p in 0..total: get(order, p) >= 0;
+                affirm forall p in 0..total: get(order, p) < total;
+                affirm forall k in 0..total: get(invM.inv, k) >= 0;
+                affirm forall k in 0..total: get(invM.inv, k) < total;
+                affirm forall p in 0..total: p != oj => get(invM.inv, get(order, p)) = p;
+                affirm forall k in 0..total: k != keyIdx => get(order, get(invM.inv, k)) = k;
+                affirm forall k in 0..total: k != keyIdx => get(invM.inv, k) != oj;
+            }]
+            shrinks oj
+        {
+            prevIdx = get(&order, oj - 1);
+            prevSz = get(sizes, prevIdx);
+            if prevSz < keySz {
+                order.set(oj, prevIdx);
+                ghost invM = invM.swapShift(prevIdx, keyIdx, oj);
+                oj = oj - 1;
+            } else {
+                break;
+            };
         };
-        cap = end - pos;
-        let ords: List<Int> = List::withCapacity(cap);
-        i = pos;
-        while i < end [{ affirm i >= pos; affirm i <= end; affirm end > pos; affirm end <= total; }] shrinks end - i {
-            ords.push(i);
-            i = i + 1;
-        };
-        out.push(ScheduledBatch { batchId: bid, ordinals: ords });
-        bid = bid + 1;
+        order.set(oj, keyIdx);
+        oi = oi + 1;
+    };
+    return BatchPermOrder { order: order, invModel: invM };
+};
+
+ghost fn lemmaChunkMonotone(part: &ChunkPartition, i: Int, j: Int) -> Int
+    [{
+        affirm i >= 0;
+        affirm i < j;
+        affirm j < size(part.starts);
+    }]
+    [{ affirm get(part.ends, i) <= get(part.starts, j); }]
+    shrinks j - i
+{
+    if i + 1 >= j { return 0; };
+    d = lemmaChunkMonotone(part, i, j - 1);
+    return 0;
+};
+
+ghost fn lemmaFindChunkFrom(part: &ChunkPartition, k: Int, ci: Int) -> Int
+    [{
+        affirm k >= 0;
+        affirm k < part.total;
+        affirm ci >= 0;
+        affirm ci < size(part.starts);
+        affirm get(part.starts, ci) <= k;
+    }]
+    [{
+        affirm return >= ci;
+        affirm return < size(part.starts);
+        affirm get(part.starts, return) <= k;
+        affirm k < get(part.ends, return);
+    }]
+    shrinks size(part.starts) - ci
+{
+    if k < get(&part.ends, ci) { return ci; };
+    if ci + 1 >= size(&part.starts) {
+        affirm ci = size(part.ends) - 1;
+        affirm get(part.ends, ci) = part.total;
+        return ci;
+    };
+    return lemmaFindChunkFrom(part, k, ci + 1);
+};
+
+ghost fn lemmaChunkUnique(part: &ChunkPartition, i: Int, j: Int, k: Int) -> Int
+    [{
+        affirm i >= 0;
+        affirm i < size(part.starts);
+        affirm j >= 0;
+        affirm j < size(part.starts);
+        affirm get(part.starts, i) <= k;
+        affirm k < get(part.ends, i);
+        affirm get(part.starts, j) <= k;
+        affirm k < get(part.ends, j);
+    }]
+    [{ affirm i = j; }]
+{
+    if i < j {
+        d1 = lemmaChunkMonotone(part, i, j);
+        affirm get(part.ends, i) <= get(part.starts, j);
+        return 0;
+    };
+    if j < i {
+        d2 = lemmaChunkMonotone(part, j, i);
+        affirm get(part.ends, j) <= get(part.starts, i);
+        return 0;
+    };
+    return 0;
+};
+
+fn validatorChunkEnd(pos: Int, total: Int) -> Int
+    [{ affirm pos >= 0; affirm pos < total; }]
+    [{ affirm return > pos; affirm return <= total; }]
+{
+    // Fine-grained chunks for the largest functions prevent worker tail-straggler imbalance.
+    step = if pos < 16 { 1 } else if pos < 64 { 6 } else { 20 };
+    end = pos + step;
+    if end > total { return total; };
+    return end;
+};
+
+fn buildValidatorChunkPartition(total: Int) -> ChunkPartition
+    [{ affirm total > 0; }]
+    [{ affirm return.total = total; }]
+{
+    end0 = validatorChunkEnd(0, total);
+    let starts: List<Int> = [];
+    starts.push(0);
+    let ends: List<Int> = [];
+    ends.push(end0);
+    pos = end0;
+    while pos < total
+        [{
+            affirm pos > 0;
+            affirm pos <= total;
+            affirm size(starts) = size(ends);
+            affirm size(starts) > 0;
+            affirm get(starts, 0) = 0;
+            affirm get(ends, size(ends) - 1) = pos;
+            affirm forall i in 0..size(starts): get(starts, i) >= 0;
+            affirm forall i in 0..size(starts): get(starts, i) < get(ends, i);
+            affirm forall i in 0..size(starts): get(ends, i) <= pos;
+            affirm forall i in 1..size(starts): get(starts, i) = get(ends, i - 1);
+        }]
+        shrinks total - pos
+    {
+        end = validatorChunkEnd(pos, total);
+        starts.push(pos);
+        ends.push(end);
         pos = end;
+    };
+    return ChunkPartition { total: total, starts: starts, ends: ends };
+};
+
+fn buildValidatorWorkQueue(total: Int) -> (List<Int>, List<Int>)
+    [{ }]
+    [{
+        affirm size(return.0) = size(return.1);
+        affirm total <= 0 => size(return.0) = 0;
+        affirm total > 0 => size(return.0) > 0;
+        affirm forall i where i = 0, i < size(return.0): get(return.0, i) = 0;
+        affirm forall i where i >= 0, i < size(return.1), i = size(return.1) - 1: get(return.1, i) = total;
+        affirm forall i in 0..size(return.0): get(return.0, i) >= 0;
+        affirm forall i in 0..size(return.0): get(return.0, i) < get(return.1, i);
+        affirm forall i in 0..size(return.0): get(return.1, i) <= total;
+        affirm forall i in 1..size(return.0): get(return.0, i) = get(return.1, i - 1);
+    }]
+{
+    if total <= 0 { return ([], []); };
+    part = buildValidatorChunkPartition(total);
+    return (part.starts, part.ends);
+};
+
+fn serialChunkEnd(pos: Int, total: Int, chunkSize: Int) -> Int
+    [{ affirm pos >= 0; affirm pos < total; affirm chunkSize > 0; }]
+    [{
+        affirm return > pos;
+        affirm return <= total;
+        affirm return <= pos + chunkSize;
+    }]
+{
+    end = pos + chunkSize;
+    if end > total { return total; };
+    return end;
+};
+
+fn buildSerialChunkPartition(total: Int, chunkSize: Int) -> ChunkPartition
+    [{ affirm total > 0; affirm chunkSize > 0; }]
+    [{
+        affirm return.total = total;
+        affirm forall i in 0..size(return.starts): get(return.ends, i) <= get(return.starts, i) + chunkSize;
+    }]
+{
+    end0 = serialChunkEnd(0, total, chunkSize);
+    let starts: List<Int> = [];
+    starts.push(0);
+    let ends: List<Int> = [];
+    ends.push(end0);
+    pos = end0;
+    while pos < total
+        [{
+            affirm pos > 0;
+            affirm pos <= total;
+            affirm size(starts) = size(ends);
+            affirm size(starts) > 0;
+            affirm get(starts, 0) = 0;
+            affirm get(ends, size(ends) - 1) = pos;
+            affirm forall i in 0..size(starts): get(starts, i) >= 0;
+            affirm forall i in 0..size(starts): get(starts, i) < get(ends, i);
+            affirm forall i in 0..size(starts): get(ends, i) <= pos;
+            affirm forall i in 0..size(starts): get(ends, i) <= get(starts, i) + chunkSize;
+            affirm forall i in 1..size(starts): get(starts, i) = get(ends, i - 1);
+        }]
+        shrinks total - pos
+    {
+        end = serialChunkEnd(pos, total, chunkSize);
+        starts.push(pos);
+        ends.push(end);
+        pos = end;
+    };
+    return ChunkPartition { total: total, starts: starts, ends: ends };
+};
+
+fn buildContiguousRange(start: Int, end: Int) -> List<Int>
+    [{ affirm start >= 0; affirm end > start; }]
+    [{
+        affirm size(return) = end - start;
+        affirm forall j in 0..(end - start): get(return, j) = start + j;
+    }]
+{
+    let ords: List<Int> = List::withCapacity(end - start);
+    i = start;
+    while i < end
+        [{
+            affirm i >= start;
+            affirm i <= end;
+            affirm size(ords) = i - start;
+            affirm forall j in 0..(i - start): get(ords, j) = start + j;
+        }]
+        shrinks end - i
+    {
+        ords.push(i);
+        i = i + 1;
+    };
+    return ords;
+};
+
+ghost fn ordsMatchRangeFrom(ords: &List<Int>, st: Int, en: Int, oi: Int) -> Bool
+    [{
+        affirm st >= 0;
+        affirm en > st;
+        affirm size(ords) = en - st;
+        affirm oi >= 0;
+        affirm oi <= en - st;
+    }]
+    [{
+        affirm oi = en - st => return = true;
+        affirm (oi < en - st && get(ords, oi) = st + oi) => return = ordsMatchRangeFrom(ords, st, en, oi + 1);
+        affirm forall k where k >= oi, k < en - st, return = true: get(ords, k) = st + k;
+    }]
+    shrinks (en - st) - oi
+{
+    if oi = en - st { return true; };
+    if get(ords, oi) != st + oi { return false; };
+    return ordsMatchRangeFrom(ords, st, en, oi + 1);
+};
+
+ghost fn lemmaOrdsMatchRangeFrom(ords: &List<Int>, st: Int, en: Int, oi: Int) -> Int
+    [{
+        affirm st >= 0;
+        affirm en > st;
+        affirm size(ords) = en - st;
+        affirm oi >= 0;
+        affirm oi <= en - st;
+        affirm forall k where k >= oi, k < en - st: get(ords, k) = st + k;
+    }]
+    [{ affirm ordsMatchRangeFrom(ords, st, en, oi) = true; }]
+    shrinks (en - st) - oi
+{
+    if oi = en - st { return 0; };
+    d = lemmaOrdsMatchRangeFrom(ords, st, en, oi + 1);
+    return 0;
+};
+
+ghost fn lemmaOrdsMatchRangeAt(ords: &List<Int>, st: Int, en: Int, cur: Int, target: Int) -> Int
+    [{
+        affirm st >= 0;
+        affirm en > st;
+        affirm size(ords) = en - st;
+        affirm cur >= 0;
+        affirm cur <= target;
+        affirm target < en - st;
+        affirm ordsMatchRangeFrom(ords, st, en, cur) = true;
+    }]
+    [{ affirm get(ords, target) = st + target; }]
+    shrinks target - cur
+{
+    m = ordsMatchRangeFrom(ords, st, en, cur);
+    if cur = target {
+        affirm get(ords, cur) = st + cur;
+        return 0;
+    };
+    return lemmaOrdsMatchRangeAt(ords, st, en, cur + 1, target);
+};
+
+fn buildOneSerialBatch(bi: Int, st: Int, en: Int) -> ScheduledBatch
+    [{ affirm st >= 0; affirm en > st; }]
+    [{
+        affirm return.batchId = bi;
+        affirm size(return.ordinals) = en - st;
+        affirm size(return.ordinals) > 0;
+        affirm ordsMatchRangeFrom(return.ordinals, st, en, 0) = true;
+    }]
+{
+    ords = buildContiguousRange(st, en);
+    ghost dM = lemmaOrdsMatchRangeFrom(&ords, st, en, 0);
+    return ScheduledBatch { batchId: bi, ordinals: ords };
+};
+
+fn buildSerialBatchesFromPartition(part: &ChunkPartition) -> List<ScheduledBatch>
+    [{ }]
+    [{
+        affirm size(return) = size(part.starts);
+        affirm size(return) > 0;
+        affirm forall bi in 0..size(return): get(return, bi).batchId = bi;
+        affirm forall bi in 0..size(return): size(get(return, bi).ordinals) = get(part.ends, bi) - get(part.starts, bi);
+        affirm forall bi in 0..size(return): size(get(return, bi).ordinals) > 0;
+        affirm forall bi in 0..size(return): ordsMatchRangeFrom(get(return, bi).ordinals, get(part.starts, bi), get(part.ends, bi), 0) = true;
+    }]
+{
+    nChunks = size(&part.starts);
+    let out: List<ScheduledBatch> = List::withCapacity(nChunks);
+    bi = 0;
+    while bi < nChunks
+        [{
+            affirm bi >= 0;
+            affirm bi <= nChunks;
+            affirm nChunks > 0;
+            affirm nChunks = size(part.starts);
+            affirm size(out) = bi;
+            affirm forall j in 0..bi: get(out, j).batchId = j;
+            affirm forall j in 0..bi: size(get(out, j).ordinals) = get(part.ends, j) - get(part.starts, j);
+            affirm forall j in 0..bi: size(get(out, j).ordinals) > 0;
+            affirm forall j in 0..bi: ordsMatchRangeFrom(get(out, j).ordinals, get(part.starts, j), get(part.ends, j), 0) = true;
+        }]
+        shrinks nChunks - bi
+    {
+        st = get(&part.starts, bi);
+        en = get(&part.ends, bi);
+        out.push(buildOneSerialBatch(bi, st, en));
+        bi = bi + 1;
     };
     return out;
 };
 
-fn buildScheduledBatches(order: &List<Int>, cStarts: &List<Int>, cEnds: &List<Int>) -> List<ScheduledBatch> [{ }] [{ }] {
+fn buildSerialSchedule(total: Int, chunkSize: Int) -> List<ScheduledBatch>
+    [{ }]
+    [{
+        affirm total <= 0 => size(return) = 0;
+        affirm chunkSize <= 0 => size(return) = 0;
+        affirm (total > 0 && chunkSize > 0) => size(return) > 0;
+        affirm (total > 0 && total <= chunkSize) => size(return) = 1;
+        affirm forall bi in 0..size(return): get(return, bi).batchId = bi;
+        affirm forall bi in 0..size(return): size(get(return, bi).ordinals) > 0;
+        affirm forall bi where bi >= 0, bi < size(return), total > 0, total <= chunkSize: size(get(return, bi).ordinals) = total;
+        affirm forall bi where bi >= 0, bi < size(return), total > 0, total <= chunkSize: ordsMatchRangeFrom(get(return, bi).ordinals, 0, total, 0) = true;
+    }]
+{
+    if total <= 0 { return []; };
+    if chunkSize <= 0 { return []; };
+    if total <= chunkSize {
+        let one: List<ScheduledBatch> = List::withCapacity(1);
+        one.push(buildOneSerialBatch(0, 0, total));
+        return one;
+    };
+    part = buildSerialChunkPartition(total, chunkSize);
+    return buildSerialBatchesFromPartition(&part);
+};
+
+fn extractBatchOrdinals(order: &List<Int>, stPos: Int, enPos: Int) -> List<Int>
+    [{
+        affirm stPos >= 0;
+        affirm enPos > stPos;
+        affirm enPos <= size(order);
+    }]
+    [{
+        affirm size(return) = enPos - stPos;
+        affirm forall oi in 0..(enPos - stPos): get(return, oi) = get(order, stPos + oi);
+    }]
+{
+    let ords: List<Int> = List::withCapacity(enPos - stPos);
+    pos = stPos;
+    while pos < enPos
+        [{
+            affirm pos >= stPos;
+            affirm pos <= enPos;
+            affirm enPos <= size(order);
+            affirm size(ords) = pos - stPos;
+            affirm forall oi in 0..(pos - stPos): get(ords, oi) = get(order, stPos + oi);
+        }]
+        shrinks enPos - pos
+    {
+        ords.push(get(order, pos));
+        pos = pos + 1;
+    };
+    return ords;
+};
+
+fn buildScheduledBatches(order: &List<Int>, cStarts: &List<Int>, cEnds: &List<Int>) -> List<ScheduledBatch>
+    [{ }]
+    [{
+        affirm size(cStarts) != size(cEnds) => size(return) = 0;
+        affirm size(cStarts) = size(cEnds) => size(return) = size(cStarts);
+        affirm forall ci in 0..size(return): get(return, ci).batchId = ci;
+    }]
+{
     nChunks = size(cStarts);
     let out: List<ScheduledBatch> = List::withCapacity(nChunks);
     if nChunks != size(cEnds) {
         return out;
     };
     nOrd = size(order);
-    for ci in 0..nChunks [{ affirm nChunks = size(cStarts); affirm nChunks = size(cEnds); }] {
+    ci = 0;
+    while ci < nChunks
+        [{
+            affirm ci >= 0;
+            affirm ci <= nChunks;
+            affirm nChunks = size(cStarts);
+            affirm size(cEnds) = nChunks;
+            affirm size(out) = ci;
+            affirm forall j in 0..ci: get(out, j).batchId = j;
+        }]
+        shrinks nChunks - ci
+    {
         stPos = get(cStarts, ci);
         enPos = get(cEnds, ci);
-        let ords: List<Int> = [];
-        if stPos >= 0 && enPos > stPos && enPos <= nOrd {
-            pos = stPos;
-            while pos < enPos [{ affirm pos >= stPos; affirm pos <= enPos; affirm enPos <= nOrd; affirm nOrd = size(order); }] shrinks enPos - pos {
-                ords.push(get(order, pos));
-                pos = pos + 1;
-            };
+        let ords: List<Int> = if stPos >= 0 && enPos > stPos && enPos <= nOrd {
+            extractBatchOrdinals(order, stPos, enPos)
+        } else {
+            []
         };
         out.push(ScheduledBatch { batchId: ci, ordinals: ords });
+        ci = ci + 1;
     };
     return out;
 };
 
-fn verifyBatchSchedule(total: Int, batches: &List<ScheduledBatch>) -> ScheduleCheck [{ }] [{ }] {
+ghost fn ordsMatchOrderFrom(ords: &List<Int>, order: &List<Int>, stPos: Int, enPos: Int, oi: Int) -> Bool
+    [{
+        affirm stPos >= 0;
+        affirm enPos > stPos;
+        affirm enPos <= size(order);
+        affirm size(ords) = enPos - stPos;
+        affirm oi >= 0;
+        affirm oi <= enPos - stPos;
+    }]
+    [{
+        affirm oi = enPos - stPos => return = true;
+        affirm (oi < enPos - stPos && get(ords, oi) = get(order, stPos + oi)) => return = ordsMatchOrderFrom(ords, order, stPos, enPos, oi + 1);
+        affirm forall k where k >= oi, k < enPos - stPos, return = true: get(ords, k) = get(order, stPos + k);
+    }]
+    shrinks (enPos - stPos) - oi
+{
+    if oi = enPos - stPos { return true; };
+    if get(ords, oi) != get(order, stPos + oi) { return false; };
+    return ordsMatchOrderFrom(ords, order, stPos, enPos, oi + 1);
+};
+
+ghost fn lemmaOrdsMatchOrderFrom(ords: &List<Int>, order: &List<Int>, stPos: Int, enPos: Int, oi: Int) -> Int
+    [{
+        affirm stPos >= 0;
+        affirm enPos > stPos;
+        affirm enPos <= size(order);
+        affirm size(ords) = enPos - stPos;
+        affirm oi >= 0;
+        affirm oi <= enPos - stPos;
+        affirm forall k where k >= oi, k < enPos - stPos: get(ords, k) = get(order, stPos + k);
+    }]
+    [{ affirm ordsMatchOrderFrom(ords, order, stPos, enPos, oi) = true; }]
+    shrinks (enPos - stPos) - oi
+{
+    if oi = enPos - stPos { return 0; };
+    d = lemmaOrdsMatchOrderFrom(ords, order, stPos, enPos, oi + 1);
+    return 0;
+};
+
+ghost fn lemmaOrdsMatchOrderAt(ords: &List<Int>, order: &List<Int>, stPos: Int, enPos: Int, cur: Int, target: Int) -> Int
+    [{
+        affirm stPos >= 0;
+        affirm enPos > stPos;
+        affirm enPos <= size(order);
+        affirm size(ords) = enPos - stPos;
+        affirm cur >= 0;
+        affirm cur <= target;
+        affirm target < enPos - stPos;
+        affirm ordsMatchOrderFrom(ords, order, stPos, enPos, cur) = true;
+    }]
+    [{ affirm get(ords, target) = get(order, stPos + target); }]
+    shrinks target - cur
+{
+    m = ordsMatchOrderFrom(ords, order, stPos, enPos, cur);
+    if cur = target {
+        affirm get(ords, cur) = get(order, stPos + cur);
+        return 0;
+    };
+    return lemmaOrdsMatchOrderAt(ords, order, stPos, enPos, cur + 1, target);
+};
+
+fn buildOneVerifiedBatch(order: &List<Int>, ci: Int, stPos: Int, enPos: Int) -> ScheduledBatch
+    [{
+        affirm stPos >= 0;
+        affirm enPos > stPos;
+        affirm enPos <= size(order);
+    }]
+    [{
+        affirm return.batchId = ci;
+        affirm size(return.ordinals) = enPos - stPos;
+        affirm size(return.ordinals) > 0;
+        affirm ordsMatchOrderFrom(return.ordinals, order, stPos, enPos, 0) = true;
+    }]
+{
+    ords = extractBatchOrdinals(order, stPos, enPos);
+    ghost dM = lemmaOrdsMatchOrderFrom(&ords, order, stPos, enPos, 0);
+    return ScheduledBatch { batchId: ci, ordinals: ords };
+};
+
+fn buildVerifiedScheduledBatches(perm: &BatchPermOrder, part: &ChunkPartition) -> List<ScheduledBatch>
+    [{ affirm size(perm.order) = part.total; }]
+    [{
+        affirm size(return) = size(part.starts);
+        affirm forall ci in 0..size(return): get(return, ci).batchId = ci;
+        affirm forall ci in 0..size(return): size(get(return, ci).ordinals) = get(part.ends, ci) - get(part.starts, ci);
+        affirm forall ci in 0..size(return): size(get(return, ci).ordinals) > 0;
+        affirm forall ci in 0..size(return): ordsMatchOrderFrom(get(return, ci).ordinals, perm.order, get(part.starts, ci), get(part.ends, ci), 0) = true;
+    }]
+{
+    nChunks = size(&part.starts);
+    let out: List<ScheduledBatch> = List::withCapacity(nChunks);
+    ci = 0;
+    while ci < nChunks
+        [{
+            affirm ci >= 0;
+            affirm ci <= nChunks;
+            affirm nChunks = size(part.starts);
+            affirm size(out) = ci;
+            affirm forall j in 0..ci: get(out, j).batchId = j;
+            affirm forall j in 0..ci: size(get(out, j).ordinals) = get(part.ends, j) - get(part.starts, j);
+            affirm forall j in 0..ci: size(get(out, j).ordinals) > 0;
+            affirm forall j in 0..ci: ordsMatchOrderFrom(get(out, j).ordinals, perm.order, get(part.starts, j), get(part.ends, j), 0) = true;
+        }]
+        shrinks nChunks - ci
+    {
+        stPos = get(&part.starts, ci);
+        enPos = get(&part.ends, ci);
+        out.push(buildOneVerifiedBatch(&perm.order, ci, stPos, enPos));
+        ci = ci + 1;
+    };
+    return out;
+};
+
+ghost fn lemmaScheduledBatchExactCover(
+    perm: &BatchPermOrder,
+    part: &ChunkPartition,
+    batches: &List<ScheduledBatch>,
+    k: Int
+) -> (Int, Int)
+    [{
+        affirm size(perm.order) = part.total;
+        affirm size(batches) = size(part.starts);
+        affirm forall ci in 0..size(batches): size(get(batches, ci).ordinals) = get(part.ends, ci) - get(part.starts, ci);
+        affirm forall ci in 0..size(batches): ordsMatchOrderFrom(get(batches, ci).ordinals, perm.order, get(part.starts, ci), get(part.ends, ci), 0) = true;
+        affirm k >= 0;
+        affirm k < part.total;
+    }]
+    [{
+        affirm return.0 >= 0;
+        affirm return.0 < size(batches);
+        affirm return.1 >= 0;
+        affirm return.1 < size(get(batches, return.0).ordinals);
+        affirm get(get(batches, return.0).ordinals, return.1) = k;
+    }]
+{
+    pos = get(&perm.invModel.inv, k);
+    ci = lemmaFindChunkFrom(part, pos, 0);
+    stPos = get(&part.starts, ci);
+    enPos = get(&part.ends, ci);
+    oi = pos - stPos;
+    b = &get(*batches, ci);
+    dAt = lemmaOrdsMatchOrderAt(&(*b).ordinals, &perm.order, stPos, enPos, 0, oi);
+    affirm stPos + oi = pos;
+    affirm get((*b).ordinals, oi) = get(perm.order, stPos + oi);
+    affirm get(perm.order, pos) = k;
+    affirm get(get(batches, ci).ordinals, oi) = k;
+    return (ci, oi);
+};
+
+ghost fn lemmaPermInjective(perm: &BatchPermOrder, p1: Int, p2: Int) -> Int
+    [{
+        affirm p1 >= 0;
+        affirm p1 < size(perm.order);
+        affirm p2 >= 0;
+        affirm p2 < size(perm.order);
+        affirm get(perm.order, p1) = get(perm.order, p2);
+    }]
+    [{ affirm p1 = p2; }]
+{
+    k = get(&perm.order, p1);
+    affirm get(perm.invModel.inv, k) = p1;
+    affirm get(perm.invModel.inv, k) = p2;
+    return 0;
+};
+
+ghost fn lemmaScheduledBatchUnique(
+    perm: &BatchPermOrder,
+    part: &ChunkPartition,
+    batches: &List<ScheduledBatch>,
+    ci1: Int,
+    oi1: Int,
+    ci2: Int,
+    oi2: Int
+) -> Int
+    [{
+        affirm size(perm.order) = part.total;
+        affirm size(batches) = size(part.starts);
+        affirm forall ci in 0..size(batches): size(get(batches, ci).ordinals) = get(part.ends, ci) - get(part.starts, ci);
+        affirm forall ci in 0..size(batches): ordsMatchOrderFrom(get(batches, ci).ordinals, perm.order, get(part.starts, ci), get(part.ends, ci), 0) = true;
+        affirm ci1 >= 0;
+        affirm ci1 < size(batches);
+        affirm oi1 >= 0;
+        affirm oi1 < size(get(batches, ci1).ordinals);
+        affirm ci2 >= 0;
+        affirm ci2 < size(batches);
+        affirm oi2 >= 0;
+        affirm oi2 < size(get(batches, ci2).ordinals);
+        affirm get(get(batches, ci1).ordinals, oi1) = get(get(batches, ci2).ordinals, oi2);
+    }]
+    [{
+        affirm ci1 = ci2;
+        affirm oi1 = oi2;
+    }]
+{
+    st1 = get(&part.starts, ci1);
+    en1 = get(&part.ends, ci1);
+    st2 = get(&part.starts, ci2);
+    en2 = get(&part.ends, ci2);
+    dA1 = lemmaOrdsMatchOrderAt(&get(*batches, ci1).ordinals, &perm.order, st1, en1, 0, oi1);
+    dA2 = lemmaOrdsMatchOrderAt(&get(*batches, ci2).ordinals, &perm.order, st2, en2, 0, oi2);
+    p1 = st1 + oi1;
+    p2 = st2 + oi2;
+    affirm get(perm.order, p1) = get(perm.order, p2);
+    dInj = lemmaPermInjective(perm, p1, p2);
+    affirm p1 = p2;
+    dU = lemmaChunkUnique(part, ci1, ci2, p1);
+    affirm ci1 = ci2;
+    affirm oi1 = oi2;
+    return 0;
+};
+
+ghost fn countTrueFrom(seen: &List<Bool>, i: Int) -> Int
+    [{ affirm i >= 0; affirm i <= size(seen); }]
+    [{
+        affirm return >= 0;
+        affirm return <= size(seen) - i;
+        affirm i = size(seen) => return = 0;
+        affirm (i < size(seen) && get(seen, i) = false) => return = countTrueFrom(seen, i + 1);
+        affirm (i < size(seen) && get(seen, i) = true) => return = 1 + countTrueFrom(seen, i + 1);
+    }]
+    shrinks size(seen) - i
+{
+    if i = size(seen) { return 0; };
+    rest = countTrueFrom(seen, i + 1);
+    if get(seen, i) { return 1 + rest; };
+    return rest;
+};
+
+ghost fn lemmaCountTrueAllFalse(seen: &List<Bool>, i: Int) -> Int
+    [{
+        affirm i >= 0;
+        affirm i <= size(seen);
+        affirm forall k in i..size(seen): get(seen, k) = false;
+    }]
+    [{ affirm countTrueFrom(seen, i) = 0; }]
+    shrinks size(seen) - i
+{
+    if i = size(seen) { return 0; };
+    d = lemmaCountTrueAllFalse(seen, i + 1);
+    return 0;
+};
+
+ghost fn lemmaCountTrueSet(prev: &List<Bool>, next: &List<Bool>, idx: Int, i: Int) -> Int
+    [{
+        affirm size(next) = size(prev);
+        affirm idx >= 0;
+        affirm idx < size(prev);
+        affirm get(prev, idx) = false;
+        affirm get(next, idx) = true;
+        affirm forall k where k >= 0, k < size(prev), k != idx: get(next, k) = get(prev, k);
+        affirm i >= 0;
+        affirm i <= size(prev);
+    }]
+    [{
+        affirm i <= idx => countTrueFrom(next, i) = countTrueFrom(prev, i) + 1;
+        affirm i > idx => countTrueFrom(next, i) = countTrueFrom(prev, i);
+    }]
+    shrinks size(prev) - i
+{
+    cp = countTrueFrom(prev, i);
+    cn = countTrueFrom(next, i);
+    if i = size(prev) { return 0; };
+    d = lemmaCountTrueSet(prev, next, idx, i + 1);
+    if i = idx {
+        affirm cp = countTrueFrom(prev, i + 1);
+        affirm cn = 1 + countTrueFrom(next, i + 1);
+        return 0;
+    };
+    if get(prev, i) {
+        affirm get(next, i) = true;
+        affirm cp = 1 + countTrueFrom(prev, i + 1);
+        affirm cn = 1 + countTrueFrom(next, i + 1);
+        return 0;
+    };
+    affirm get(next, i) = false;
+    affirm cp = countTrueFrom(prev, i + 1);
+    affirm cn = countTrueFrom(next, i + 1);
+    return 0;
+};
+
+ghost fn lemmaCountTrueFull(seen: &List<Bool>, i: Int) -> Int
+    [{
+        affirm i >= 0;
+        affirm i <= size(seen);
+        affirm countTrueFrom(seen, i) = size(seen) - i;
+    }]
+    [{
+        affirm forall k where k >= i, k < size(seen): get(seen, k) = true;
+    }]
+    shrinks size(seen) - i
+{
+    if i = size(seen) { return 0; };
+    c = countTrueFrom(seen, i);
+    cNext = countTrueFrom(seen, i + 1);
+    if !get(seen, i) {
+        affirm c = cNext;
+        affirm cNext <= size(seen) - (i + 1);
+        return 0;
+    };
+    affirm c = 1 + cNext;
+    affirm cNext = size(seen) - (i + 1);
+    d = lemmaCountTrueFull(seen, i + 1);
+    return 0;
+};
+
+ghost fn lemmaCountTrueEq(a: &List<Bool>, b: &List<Bool>, i: Int) -> Int
+    [{
+        affirm size(a) = size(b);
+        affirm i >= 0;
+        affirm i <= size(a);
+        affirm forall k in i..size(a): get(a, k) = get(b, k);
+    }]
+    [{ affirm countTrueFrom(a, i) = countTrueFrom(b, i); }]
+    shrinks size(a) - i
+{
+    ca = countTrueFrom(a, i);
+    cb = countTrueFrom(b, i);
+    if i = size(a) { return 0; };
+    d = lemmaCountTrueEq(a, b, i + 1);
+    if get(a, i) {
+        affirm get(b, i) = true;
+        affirm ca = 1 + countTrueFrom(a, i + 1);
+        affirm cb = 1 + countTrueFrom(b, i + 1);
+        return 0;
+    };
+    affirm get(b, i) = false;
+    affirm ca = countTrueFrom(a, i + 1);
+    affirm cb = countTrueFrom(b, i + 1);
+    return 0;
+};
+
+struct BatchOrdVerify {
+    pub ok: Bool,
+    pub error: String,
+    pub seen: List<Bool>,
+    pub ghost model: SeenModel,
+    pub covered: Int
+};
+
+fn verifyBatchOrdinals(
+    ords: &List<Int>,
+    total: Int,
+    bi: Int,
+    seenIn: List<Bool>,
+    ghost modelIn: SeenModel,
+    coveredIn: Int
+) -> BatchOrdVerify
+    [{
+        affirm total > 0;
+        affirm bi >= 0;
+        affirm size(seenIn) = total;
+        affirm size(modelIn.seen) = total;
+        affirm size(modelIn.ownerBatch) = total;
+        affirm size(modelIn.ownerLocal) = total;
+        affirm coveredIn = countTrueFrom(seenIn, 0);
+        affirm forall j in 0..total: get(seenIn, j) = get(modelIn.seen, j);
+        affirm forall j where j >= 0, j < total, get(seenIn, j) = true: get(modelIn.ownerBatch, j) >= 0;
+        affirm forall j where j >= 0, j < total, get(seenIn, j) = true: get(modelIn.ownerBatch, j) < bi;
+    }]
+    [{
+        affirm return.ok = true => size(return.seen) = total;
+        affirm return.ok = true => size(return.model.seen) = total;
+        affirm return.ok = true => size(return.model.ownerBatch) = total;
+        affirm return.ok = true => size(return.model.ownerLocal) = total;
+        affirm return.ok = true => return.covered = coveredIn + size(ords);
+        affirm return.ok = true => return.covered = countTrueFrom(return.seen, 0);
+        affirm forall j where j >= 0, j < total, return.ok = true: get(return.seen, j) = get(return.model.seen, j);
+        affirm forall j where j >= 0, j < total, return.ok = true, get(seenIn, j) = true: get(return.seen, j) = true;
+        affirm forall j where j >= 0, j < total, return.ok = true, get(seenIn, j) = true: get(return.model.ownerBatch, j) = get(modelIn.ownerBatch, j);
+        affirm forall j where j >= 0, j < total, return.ok = true, get(seenIn, j) = true: get(return.model.ownerLocal, j) = get(modelIn.ownerLocal, j);
+        affirm forall oi where oi >= 0, oi < size(ords), return.ok = true: get(ords, oi) >= 0;
+        affirm forall oi where oi >= 0, oi < size(ords), return.ok = true: get(ords, oi) < total;
+        affirm forall oi where oi >= 0, oi < size(ords), return.ok = true: get(return.seen, get(ords, oi)) = true;
+        affirm forall j where j >= 0, j < total, return.ok = true, get(return.seen, j) = true: get(return.model.ownerBatch, j) >= 0;
+        affirm forall j where j >= 0, j < total, return.ok = true, get(return.seen, j) = true: get(return.model.ownerBatch, j) <= bi;
+        affirm forall j where j >= 0, j < total, return.ok = true, get(return.seen, j) = true, get(return.model.ownerBatch, j) = bi: get(return.model.ownerLocal, j) >= 0;
+        affirm forall j where j >= 0, j < total, return.ok = true, get(return.seen, j) = true, get(return.model.ownerBatch, j) = bi: get(return.model.ownerLocal, j) < size(ords);
+        affirm forall j where j >= 0, j < total, return.ok = true, get(return.seen, j) = true, get(return.model.ownerBatch, j) = bi: get(ords, get(return.model.ownerLocal, j)) = j;
+        affirm forall j where j >= 0, j < total, return.ok = true, get(return.seen, j) = true, get(return.model.ownerBatch, j) < bi: get(seenIn, j) = true;
+    }]
+{
+    seen = seenIn;
+    ghost model = modelIn;
+    covered = coveredIn;
+    nOrds = size(ords);
+    oi = 0;
+    while oi < nOrds
+        [{
+            affirm oi >= 0;
+            affirm oi <= nOrds;
+            affirm nOrds = size(ords);
+            affirm size(seen) = total;
+            affirm size(model.seen) = total;
+            affirm size(model.ownerBatch) = total;
+            affirm size(model.ownerLocal) = total;
+            affirm covered = coveredIn + oi;
+            affirm covered = countTrueFrom(seen, 0);
+            affirm forall j in 0..total: get(seen, j) = get(model.seen, j);
+            affirm forall j where j >= 0, j < total, get(seenIn, j) = true: get(seen, j) = true;
+            affirm forall j where j >= 0, j < total, get(seenIn, j) = true: get(model.ownerBatch, j) = get(modelIn.ownerBatch, j);
+            affirm forall j where j >= 0, j < total, get(seenIn, j) = true: get(model.ownerLocal, j) = get(modelIn.ownerLocal, j);
+            affirm forall k in 0..oi: get(ords, k) >= 0;
+            affirm forall k in 0..oi: get(ords, k) < total;
+            affirm forall k in 0..oi: get(seen, get(ords, k)) = true;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true: get(model.ownerBatch, j) >= 0;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true: get(model.ownerBatch, j) <= bi;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true, get(model.ownerBatch, j) = bi: get(model.ownerLocal, j) >= 0;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true, get(model.ownerBatch, j) = bi: get(model.ownerLocal, j) < oi;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true, get(model.ownerBatch, j) = bi: get(ords, get(model.ownerLocal, j)) = j;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true, get(model.ownerBatch, j) < bi: get(seenIn, j) = true;
+        }]
+        shrinks nOrds - oi
+    {
+        ord = get(ords, oi);
+        if ord < 0 || ord >= total {
+            return BatchOrdVerify { ok: false, error: String::fromStr("Validation failed: validator schedule ordinal out of range"), seen: seen, model: model, covered: covered };
+        };
+        if get(&seen, ord) {
+            return BatchOrdVerify { ok: false, error: String::fromStr("Validation failed: duplicate frame ordinal in validator schedule"), seen: seen, model: model, covered: covered };
+        };
+        ghost dEq = lemmaCountTrueEq(&model.seen, &seen, 0);
+        seen.set(ord, true);
+        ghost dM = lemmaCountTrueSet(&model.seen, &seen, ord, 0);
+        ghost model = model.mark(ord, bi, oi);
+        covered = covered + 1;
+        oi = oi + 1;
+    };
+    return BatchOrdVerify { ok: true, error: String::new(), seen: seen, model: model, covered: covered };
+};
+
+fn verifyBatchSchedule(total: Int, batches: &List<ScheduledBatch>) -> ScheduleCheck
+    [{ }]
+    [{
+        affirm return.ok = true => total >= 0;
+        affirm (return.ok = true && total = 0) => size(batches) = 0;
+        affirm (return.ok = true && total > 0) => size(batches) > 0;
+        affirm return.ok = true => size(return.seenModel.seen) = total;
+        affirm return.ok = true => size(return.seenModel.ownerBatch) = total;
+        affirm return.ok = true => size(return.seenModel.ownerLocal) = total;
+        affirm forall bi where bi >= 0, bi < size(batches), return.ok = true: get(batches, bi).batchId = bi;
+        affirm forall bi where bi >= 0, bi < size(batches), return.ok = true: size(get(batches, bi).ordinals) > 0;
+        affirm forall j where j >= 0, j < total, return.ok = true: get(return.seenModel.seen, j) = true;
+        affirm forall j where j >= 0, j < total, return.ok = true: get(return.seenModel.ownerBatch, j) >= 0;
+        affirm forall j where j >= 0, j < total, return.ok = true: get(return.seenModel.ownerBatch, j) < size(batches);
+        affirm forall j where j >= 0, j < total, return.ok = true: get(return.seenModel.ownerLocal, j) >= 0;
+        affirm forall j where j >= 0, j < total, return.ok = true: get(return.seenModel.ownerLocal, j) < size(get(batches, get(return.seenModel.ownerBatch, j)).ordinals);
+        affirm forall j where j >= 0, j < total, return.ok = true: get(get(batches, get(return.seenModel.ownerBatch, j)).ordinals, get(return.seenModel.ownerLocal, j)) = j;
+    }]
+{
     if total < 0 {
-        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: negative validator frame count") };
+        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: negative validator frame count"), seenModel: SeenModel::zeros(0) };
     };
     nBatches = size(batches);
     if total = 0 {
         if nBatches != 0 {
-            return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: non-empty schedule for zero frames") };
+            return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: non-empty schedule for zero frames"), seenModel: SeenModel::zeros(0) };
         };
-        return ScheduleCheck { ok: true, error: String::new() };
+        return ScheduleCheck { ok: true, error: String::new(), seenModel: SeenModel::zeros(0) };
     };
     if nBatches <= 0 {
-        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: empty validator schedule for uncached frames") };
+        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: empty validator schedule for uncached frames"), seenModel: SeenModel::zeros(0) };
     };
-    seen = BitSet::withCapacity(total);
+    let seen: List<Bool> = List::withCapacity(total);
+    k = 0;
+    while k < total
+        [{
+            affirm k >= 0;
+            affirm k <= total;
+            affirm size(seen) = k;
+            affirm forall j in 0..k: get(seen, j) = false;
+        }]
+        shrinks total - k
+    {
+        seen.push(false);
+        k = k + 1;
+    };
+    ghost model = SeenModel::zeros(total);
+    ghost dZero = lemmaCountTrueAllFalse(&seen, 0);
     covered = 0;
-    for bi in 0..nBatches [{ affirm nBatches = size(batches); }] {
+    bi = 0;
+    while bi < nBatches
+        [{
+            affirm bi >= 0;
+            affirm bi <= nBatches;
+            affirm nBatches = size(batches);
+            affirm size(seen) = total;
+            affirm size(model.seen) = total;
+            affirm size(model.ownerBatch) = total;
+            affirm size(model.ownerLocal) = total;
+            affirm covered = countTrueFrom(seen, 0);
+            affirm forall j in 0..total: get(seen, j) = get(model.seen, j);
+            affirm forall j in 0..bi: get(batches, j).batchId = j;
+            affirm forall j in 0..bi: size(get(batches, j).ordinals) > 0;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true: get(model.ownerBatch, j) >= 0;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true: get(model.ownerBatch, j) < bi;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true: get(model.ownerLocal, j) >= 0;
+            affirm forall j where j >= 0, j < total, get(seen, j) = true: get(model.ownerLocal, j) < size(get(batches, get(model.ownerBatch, j)).ordinals);
+            affirm forall j where j >= 0, j < total, get(seen, j) = true: get(get(batches, get(model.ownerBatch, j)).ordinals, get(model.ownerLocal, j)) = j;
+        }]
+        shrinks nBatches - bi
+    {
         b = &get(*batches, bi);
         if (*b).batchId != bi {
-            return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: non-contiguous validator batch id") };
+            return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: non-contiguous validator batch id"), seenModel: SeenModel::zeros(0) };
         };
-        nOrds = size(&(*b).ordinals);
-        if nOrds <= 0 {
-            return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: empty validator batch in schedule") };
+        if size(&(*b).ordinals) <= 0 {
+            return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: empty validator batch in schedule"), seenModel: SeenModel::zeros(0) };
         };
-        for oi in 0..nOrds [{ affirm nOrds = size((*b).ordinals); }] {
-            ord = get(&(*b).ordinals, oi);
-            if ord < 0 || ord >= total {
-                return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: validator schedule ordinal out of range") };
-            };
-            if !seen.insert(ord) {
-                return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: duplicate frame ordinal in validator schedule") };
-            };
-            covered = covered + 1;
+        step = verifyBatchOrdinals(&(*b).ordinals, total, bi, seen, ghost model, covered);
+        if !step.ok {
+            return ScheduleCheck { ok: false, error: step.error, seenModel: SeenModel::zeros(0) };
         };
+        seen = step.seen;
+        ghost model = step.model;
+        covered = step.covered;
+        bi = bi + 1;
     };
     if covered != total {
-        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: validator schedule omitted uncached frames") };
+        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: validator schedule omitted uncached frames"), seenModel: SeenModel::zeros(0) };
     };
-    return ScheduleCheck { ok: true, error: String::new() };
+    ghost dFull = lemmaCountTrueFull(&seen, 0);
+    affirm forall j in 0..total: get(seen, j) = true;
+    return ScheduleCheck { ok: true, error: String::new(), seenModel: model };
 };
 
 fn batchExecErr(batchId: Int, msg: String) -> BatchOutcome [{ }] [{ }] {
@@ -349,7 +1448,23 @@ fn evaluateValidatorExec(batchId: Int, chunkLen: Int, frameNames: &List<String>,
     return outcome;
 };
 
-fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> ReconcileResult [{ }] [{ }] {
+fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> ReconcileResult
+    [{ }]
+    [{
+        affirm return.ok = true => expectedCount >= 0;
+        affirm return.ok = true => return.hasExecError = false;
+        affirm return.ok = true => return.hasRefusal = false;
+        affirm return.ok = true => size(return.validBatchIds) = expectedCount;
+        affirm return.ok = true => size(return.validSrcModel.validSrc) = expectedCount;
+        affirm forall bi where bi >= 0, bi < expectedCount, return.ok = true: get(return.validBatchIds, bi) = bi;
+        affirm forall bi where bi >= 0, bi < expectedCount, return.ok = true: get(return.validSrcModel.validSrc, bi) >= 0;
+        affirm forall bi where bi >= 0, bi < expectedCount, return.ok = true: get(return.validSrcModel.validSrc, bi) < size(outcomes);
+        affirm forall bi where bi >= 0, bi < expectedCount, return.ok = true: get(outcomes, get(return.validSrcModel.validSrc, bi)).batchId = bi;
+        affirm forall bi where bi >= 0, bi < expectedCount, return.ok = true: get(outcomes, get(return.validSrcModel.validSrc, bi)).kind = BatchKind::Valid;
+        affirm forall vi in 0..size(return.validBatchIds): get(return.validBatchIds, vi) >= 0;
+        affirm forall vi in 0..size(return.validBatchIds): get(return.validBatchIds, vi) < expectedCount;
+    }]
+{
     if expectedCount < 0 {
         return ReconcileResult {
             ok: false,
@@ -364,13 +1479,27 @@ fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> 
             refusalHintsMask: 0,
             refusalBlock: 0 - 1,
             refusalStep: 0 - 1,
-            validBatchIds: []
+            validBatchIds: [],
+            validSrcModel: ReconcileModel::empty(0)
         };
     };
     // Per-batch state: 0 = unseen, 1 = valid once, 2 = refusal once, 3 = exec error once, 4 = duplicate.
     let states: List<Int> = List::withCapacity(expectedCount);
-    for k in 0..expectedCount [{ affirm size(states) = k; }] { states.push(0); };
+    k = 0;
+    while k < expectedCount
+        [{
+            affirm k >= 0;
+            affirm k <= expectedCount;
+            affirm size(states) = k;
+            affirm forall j in 0..k: get(states, j) = 0;
+        }]
+        shrinks expectedCount - k
+    {
+        states.push(0);
+        k = k + 1;
+    };
 
+    ghost srcModel = ReconcileModel::empty(expectedCount);
     hasExecError = false;
     execError = String::new();
     hasRefusal = false;
@@ -382,7 +1511,21 @@ fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> 
     refusalStep = 0 - 1;
 
     nOut = size(outcomes);
-    for i in 0..nOut [{ affirm nOut = size(outcomes); affirm size(states) = expectedCount; }] {
+    i = 0;
+    while i < nOut
+        [{
+            affirm i >= 0;
+            affirm i <= nOut;
+            affirm nOut = size(outcomes);
+            affirm size(states) = expectedCount;
+            affirm size(srcModel.validSrc) = expectedCount;
+            affirm forall b where b >= 0, b < expectedCount, get(states, b) = 1: get(srcModel.validSrc, b) >= 0;
+            affirm forall b where b >= 0, b < expectedCount, get(states, b) = 1: get(srcModel.validSrc, b) < i;
+            affirm forall b where b >= 0, b < expectedCount, get(states, b) = 1: get(outcomes, get(srcModel.validSrc, b)).batchId = b;
+            affirm forall b where b >= 0, b < expectedCount, get(states, b) = 1: get(outcomes, get(srcModel.validSrc, b)).kind = BatchKind::Valid;
+        }]
+        shrinks nOut - i
+    {
         o = &get(*outcomes, i);
         bid = (*o).batchId;
         if bid < 0 || bid >= expectedCount {
@@ -400,6 +1543,7 @@ fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> 
                 };
             } else if (*o).kind is BatchKind::Valid {
                 states.set(bid, 1);
+                ghost srcModel = srcModel.recordValid(bid, i);
             } else if (*o).kind is BatchKind::Refusal {
                 states.set(bid, 2);
                 oStd = (*o).failName.startsWith("std$") || (*o).failName.startsWith("<std$");
@@ -425,10 +1569,24 @@ fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> 
                 };
             };
         };
+        i = i + 1;
     };
 
     let validIds: List<Int> = [];
-    for bi in 0..expectedCount [{ affirm size(states) = expectedCount; }] {
+    bi = 0;
+    while bi < expectedCount
+        [{
+            affirm bi >= 0;
+            affirm bi <= expectedCount;
+            affirm size(states) = expectedCount;
+            affirm size(validIds) <= bi;
+            affirm forall vi in 0..size(validIds): get(validIds, vi) >= 0;
+            affirm forall vi in 0..size(validIds): get(validIds, vi) < bi;
+            affirm forall j where j >= 0, j < bi, size(validIds) = bi: get(validIds, j) = j;
+            affirm forall j where j >= 0, j < bi, size(validIds) = bi: get(states, j) = 1;
+        }]
+        shrinks expectedCount - bi
+    {
         st = get(&states, bi);
         if st = 0 {
             if !hasExecError {
@@ -438,6 +1596,7 @@ fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> 
         } else if st = 1 {
             validIds.push(bi);
         };
+        bi = bi + 1;
     };
 
     allOk = !hasExecError && !hasRefusal && size(&validIds) = expectedCount;
@@ -454,7 +1613,8 @@ fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> 
         refusalHintsMask: refusalHintsMask,
         refusalBlock: refusalBlock,
         refusalStep: refusalStep,
-        validBatchIds: validIds
+        validBatchIds: validIds,
+        validSrcModel: srcModel
     };
 };
 
