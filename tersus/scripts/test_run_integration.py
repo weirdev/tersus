@@ -63,6 +63,7 @@ class ManifestTest(unittest.TestCase):
         helpers = {
             'alloc_attribution.tersus', 'inspect_direct_guard.tersus',
             'proofedit_overlay.tersus', 'loop_exit_readback.tersus', 'counted_loops.tersus',
+            'validation_state_local_laws.tersus',
         }
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
@@ -113,7 +114,7 @@ class ManifestTest(unittest.TestCase):
             ['mir_passes_cli_subproc:checked'],
         ])
         self.assertEqual([s.name for s in proof_cache.lanes[0].suites],
-                         ['proof_program_cache', 'ghost_validation_modes'])
+                         ['proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws'])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
             ['flat-patterns-b2'], ['check_max_flow_certificate'],
         ])
