@@ -481,6 +481,65 @@ fn checkMonoDefIds(outProg: &FullProgram) -> String ~ {
     return String::new();
 };
 
+// PM10: mono threads a type argument's allocator handle into a generic that clones, replaces an
+// element of, or (through MirOwnership, which runs later) drops a value of it; move-only bodies skip it.
+fn monoHandleWire<'a, 'b, 'c>(ret: Str<'a>, locals: Str<'b>, stmts: Str<'c>) -> String ~ {
+    return String::fromStr("tersus-mir 4\ndefs 4\ndef 0 struct \"Heap\" \"Heap\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ndef 1 struct \"Tracked\" \"Tracked\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 1 0 0\ndef 2 fn \"dupVal\" \"dupVal\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 1 0 0\ndef 3 entry \"main\" \"main\" \"\" \"\" \"\" 4 1 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Heap\" 1 \"n\" int\ngeneric \"Tracked\" 1 \"@a\" region 1 \"val\" int\nownership 0\nshared 1 \"dupVal\" const fn \"dupVal\"\nfunction \"dupVal\" params 1 1 returns some ").concatStr(ret)
+        .concatStr(" sizeparams 0 typeparams 1 \"T\" borrowed 0\nfnmeta kind fn span 3 1 extern none flags 0 1 attrs 0 def 2\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\n").concatStr(locals)
+        .concatStr("block 0\n").concatStr(stmts).concatStr("return\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 4 1 extern none flags 0 0 attrs 0 def 3\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"h\" named \"Heap\" 0\nlocal 2 user some \"t\" named \"Tracked\" 1 region rlocal 1 \"h\"\nlocal 3 temp none named \"Tracked\" 1 region rlocal 1 \"h\"\nlocal 4 temp none ref named \"Heap\" 0\nblock 0\ncall const fn \"dupVal\" 1 copy 2 3 1\nblock 1\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 1 \"dupVal\"\nnested 0\nassumes 0\ndata 15\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nStatementsEnd\nBlock 7\nStatementsCons 8 6\nStatementsEnd\nBlock 10\nStatementsCons 11 9\nroot 12\n");
+};
+fn monoInstanceHasTreg(p: &FullProgram) -> Int ~ {
+    for f in &p.functions {
+        if textStrAt(&f.header, 1).same("dupVal<Tracked<Heap>>") {
+            for l in &f.locals {
+                if textStrAt(&l.tokens, 4).same("$treg_0") { return 1; };
+            };
+            return 0;
+        };
+    };
+    return 0 - 1;
+};
+fn checkMonoHandle<'a>(e0: &Worker, what: Str<'a>, wire: &String, wantHandle: Bool) -> String ~ {
+    res = callE0Pass(e0, "pass mono\n", wire);
+    if !res.ok || res.code != 0 { return "PM10: pass mono failed on the ".concat(what).concatStr(" generic: ").concat(&res.stderr); };
+    threaded = res.stdout.contains("function \"dupVal<Tracked<Heap>>\" params 2 1 ")
+        && res.stdout.contains(" some \"$treg_0\" named \"Heap\" 0\n")
+        && res.stdout.contains("call const fn \"dupVal<Tracked<Heap>>\" 2 copy 2 copy 1 3 1\n");
+    skipped = res.stdout.contains("function \"dupVal<Tracked<Heap>>\" params 1 1 ")
+        && res.stdout.contains("call const fn \"dupVal<Tracked<Heap>>\" 1 copy 2 3 1\n")
+        && !res.stdout.contains("$treg_");
+    if wantHandle && !threaded { return "PM10: pass mono did not thread the $treg allocator handle into the ".concat(what).concatStr(" generic"); };
+    if !wantHandle && !skipped { return "PM10: pass mono threaded a $treg allocator handle into the ".concat(what).concatStr(" generic"); };
+    rows = tokenizeMirText(wire);
+    parsed = fullAt(&rows);
+    if parsed.out is Option::None { return "PM10: fullAt failed to parse the ".concat(what).concatStr(" wire"); };
+    mem = monomorphize((parsed.out as Option::Some).value);
+    if !mem.ok { return "PM10: in-memory monomorphize failed on the ".concat(what).concatStr(" generic: ").concat(&mem.error); };
+    if monoInstanceHasTreg(&mem.program) != (if wantHandle { 1 } else { 0 }) {
+        return "PM10: in-memory monomorphize chose the wrong $treg handle rule for the ".concat(what).concatStr(" generic");
+    };
+    return String::new();
+};
+fn testMonoTypeRegionHandles(e0: &Worker) -> String ~ {
+    owned = "local 0 return none param \"T\" type\nlocal 1 user some \"x\" param \"T\" type\n";
+    views = "local 0 return none param \"T\" type\nlocal 1 user some \"x\" param \"T\" type\nlocal 2 temp none ref param \"T\" type\nlocal 3 temp none ref param \"T\" type\n";
+    w0 = monoHandleWire("param \"T\" type", owned, "assign 0 clone copy 1\n");
+    r0 = checkMonoHandle(e0, "clone-only", &w0, true);
+    if size(&r0.bytes) > 0 { return r0; };
+    w1 = monoHandleWire("param \"T\" type", owned, "assign 0 use copy 1\n");
+    r1 = checkMonoHandle(e0, "move-only", &w1, false);
+    if size(&r1.bytes) > 0 { return r1; };
+    w2 = monoHandleWire("int", "local 0 return none int\nlocal 1 user some \"x\" param \"T\" type\n", "assign 0 use const int 7\n");
+    r2 = checkMonoHandle(e0, "implicit-drop discard", &w2, true);
+    if size(&r2.bytes) > 0 { return r2; };
+    w3 = monoHandleWire("param \"T\" type", views, "assign 3 listop set 3 copy 2 const int 0 copy 2\nassign 0 use copy 1\n");
+    r3 = checkMonoHandle(e0, "listop set", &w3, true);
+    if size(&r3.bytes) > 0 { return r3; };
+    w4 = monoHandleWire("param \"T\" type", views, "assignref 2 0 listop setMut 2 const int 0 copy 3\nassign 0 use copy 1\n");
+    r4 = checkMonoHandle(e0, "assignref setMut", &w4, true);
+    if size(&r4.bytes) > 0 { return r4; };
+    return String::new();
+};
 fn testPhase16c(e0: &Worker) -> String ~ {
     // C6: lang item codes are one-based. Codes above 31 must not wrap to the low five bits.
     roles = wireRoles();
@@ -1765,6 +1824,12 @@ fn testAll() -> Int ~ {
     if size(&p16cErr.bytes) > 0 {
         dc = e0.close();
         return fail(&p16cErr);
+    };
+
+    pm10Err = testMonoTypeRegionHandles(&e0);
+    if size(&pm10Err.bytes) > 0 {
+        dc = e0.close();
+        return fail(&pm10Err);
     };
 
     p17bErr = testPhase17b(&e0, &tc.e0Path, &repo, &cacheDir);
