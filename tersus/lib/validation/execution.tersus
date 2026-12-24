@@ -840,7 +840,9 @@ fn satBudgetLargeContext() -> Int { return 24; };
 fn rowSplitMaxDepth() -> Int [{ }] [{ affirm return >= 0; }] { return 3; };
 fn rowSplitBudgetSmallContext() -> Int { return 24; };
 fn rowSplitBudgetDefault() -> Int { return 16; };
-fn templateHintThreshold() -> Int { return 96; };
+fn zeroBinderCandidateLimit() -> Int { return 96; };
+fn matchedTemplateLimit() -> Int { return 96; };
+fn saturationInstanceLimit() -> Int { return 240; };
 
 fn assumedTerms(state: &ExecutionState, step: &ExecutionStep) -> List<Int> {
     if step is ExecutionStep::Assume {
@@ -918,7 +920,7 @@ fn variantInSlices(context: &ValidatorContext, index: &FactIndex, term: Int, fam
     return false;
 };
 
-struct GuardSeeds { pub seeds: List<Int>, pub constSeeds: List<Int> };
+struct GuardSeeds { pub seeds: List<Int>, pub constSeeds: List<Int>, pub capped: Bool };
 struct TemplateSides { pub inBody: BitSet, pub inGuard: BitSet };
 struct RelationCheck { pub holds: Bool, pub hints: LimitHints };
 
@@ -1057,35 +1059,41 @@ fn hasAnyZeroBinderTemplate(templates: &List<ForallTemplate>) -> Bool {
 };
 
 struct ZeroBinderCandidate { pub tplIdx: Int, pub sides: TemplateSides, pub terms: List<Int>, pub has: List<Bool> };
+struct ZeroBinderCandidates { pub items: List<ZeroBinderCandidate>, pub capped: Bool };
 
-fn collectZeroBinderCandidates(state: &ExecutionState, index: &FactIndex) -> List<ZeroBinderCandidate> {
+fn collectZeroBinderCandidates(state: &ExecutionState, index: &FactIndex) -> ZeroBinderCandidates {
     out = [];
     count = size(state.templates);
     matchedZeroBinder = 0;
+    capped = false;
     for back in 0..count {
-        if matchedZeroBinder < 96 {
+        if capped = false {
             tplIdx = count - 1 - back;
             t = get(state.templates, tplIdx);
             if templateUsesIndex(t, templateDepends(t)) = false {
-                matchedZeroBinder = matchedZeroBinder + 1;
-                sides = markTemplateSides(t);
-                res = resolveTemplateNodes(state, index, t, sides.inBody);
-                if res.ok {
-                    out.push(ZeroBinderCandidate { tplIdx: tplIdx, sides: sides, terms: res.terms, has: res.has });
+                if matchedZeroBinder >= zeroBinderCandidateLimit() {
+                    capped = true;
+                } else {
+                    matchedZeroBinder = matchedZeroBinder + 1;
+                    sides = markTemplateSides(t);
+                    res = resolveTemplateNodes(state, index, t, sides.inBody);
+                    if res.ok {
+                        out.push(ZeroBinderCandidate { tplIdx: tplIdx, sides: sides, terms: res.terms, has: res.has });
+                    };
                 };
             };
         };
     };
-    return out;
+    return ZeroBinderCandidates { items: out, capped: capped };
 };
 
 fn templateGuardSeeds(state: &ExecutionState, index: &FactIndex, chainedWalk: &GoalSlice) -> GuardSeeds {
     if hasAnyZeroBinderTemplate(state.templates) = false {
-        return GuardSeeds { seeds: [], constSeeds: [] };
+        return GuardSeeds { seeds: [], constSeeds: [], capped: false };
     };
-    candidates = collectZeroBinderCandidates(state, index);
+    ZeroBinderCandidates { items: candidates, capped: capped } = collectZeroBinderCandidates(state, index);
     if size(candidates) = 0 {
-        return GuardSeeds { seeds: [], constSeeds: [] };
+        return GuardSeeds { seeds: [], constSeeds: [], capped: capped };
     };
     known = clone(chainedWalk.reached);
     for li in 0..size(chainedWalk.next) {
@@ -1139,7 +1147,7 @@ fn templateGuardSeeds(state: &ExecutionState, index: &FactIndex, chainedWalk: &G
             if added = 0 { keepGoing = false; };
         };
     };
-    return GuardSeeds { seeds: seeds, constSeeds: constSeeds };
+    return GuardSeeds { seeds: seeds, constSeeds: constSeeds, capped: capped };
 };
 
 fn proveRelation(state: &ExecutionState, index: &FactIndex, relation: ValidatorRelation, a: Int, b: Int, quiet: Bool) -> RelationCheck {
@@ -1148,6 +1156,7 @@ fn proveRelation(state: &ExecutionState, index: &FactIndex, relation: ValidatorR
     sliceCapped = walk.capped;
     satCapped = false;
     rowCapped = false;
+    templateCapped = false;
     if ok = false && quiet = false {
         alloc = state.alloc;
         chained = chainWalk(state.context, index, [a, b], lastRung(), walk);
@@ -1157,31 +1166,36 @@ fn proveRelation(state: &ExecutionState, index: &FactIndex, relation: ValidatorR
         if ok = false {
             near = ExecutionState { context: nearCtx, locals: clone(state.locals), templates: clone(state.templates), alloc: state.alloc, localLimit: state.localLimit };
             if size(near.templates) > 0 {
-                saturations = 40;
-                if size(near.context.applications) > 250 { saturations = 24; };
-                satRes = proveBySaturation(Saturation { state: clone(near), births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, 8, saturations, noBlocked(), alloc);
+                saturations = satBudgetDefault();
+                if size(near.context.applications) > largeContextAppThreshold() { saturations = satBudgetLargeContext(); };
+                satRes = proveBySaturation(Saturation { state: clone(near), births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, satMaxDepth(), saturations, noBlocked(), alloc);
                 ok = satRes.holds;
-                if ok = false && satRes.used >= saturations { satCapped = true; };
+                satCapped = satRes.capped;
+                templateCapped = satRes.templateCapped;
                 if ok = false {
                     gs = templateGuardSeeds(state, index, chained);
+                    if gs.capped { templateCapped = true; };
                     if size(gs.seeds) > 0 || size(gs.constSeeds) > 0 {
                         extended = extendGoalSlice(chained, state.context, index, gs.seeds, gs.constSeeds, 512, 4);
                         sliceCapped = sliceCapped || extended.capped;
                         satNear = ExecutionState { context: inContextOrder(state.context, extended), locals: clone(state.locals), templates: clone(state.templates), alloc: state.alloc, localLimit: state.localLimit };
-                        extSaturations = 40;
-                        if size(satNear.context.applications) > 250 { extSaturations = 24; };
-                        extRes = proveBySaturation(Saturation { state: satNear, births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, 8, extSaturations, noBlocked(), alloc);
+                        extSaturations = satBudgetDefault();
+                        if size(satNear.context.applications) > largeContextAppThreshold() { extSaturations = satBudgetLargeContext(); };
+                        extRes = proveBySaturation(Saturation { state: satNear, births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() }, relation, a, b, satMaxDepth(), extSaturations, noBlocked(), alloc);
                         ok = extRes.holds;
-                        if ok = false && extRes.used >= extSaturations { satCapped = true; };
+                        if extRes.capped { satCapped = true; };
+                        if extRes.templateCapped { templateCapped = true; };
                     };
                 };
             };
             if ok = false {
-                budget = 16;
-                if size(near.context.applications) < 250 { budget = 24; };
-                rowRes = splitReadOverWrite(near, localGoal(relation, a, b), 3, budget, alloc);
+                budget = rowSplitBudgetDefault();
+                if size(near.context.applications) < largeContextAppThreshold() { budget = rowSplitBudgetSmallContext(); };
+                rowRes = splitReadOverWrite(near, localGoal(relation, a, b), rowSplitMaxDepth(), budget, alloc);
                 ok = rowRes.holds;
-                if ok = false && rowRes.used >= budget { rowCapped = true; };
+                rowCapped = rowRes.hints.rowCapped;
+                if rowRes.hints.satCapped { satCapped = true; };
+                if rowRes.hints.templateCapped { templateCapped = true; };
             };
         };
     };
@@ -1191,7 +1205,7 @@ fn proveRelation(state: &ExecutionState, index: &FactIndex, relation: ValidatorR
             sliceCapped: sliceCapped,
             satCapped: satCapped,
             rowCapped: rowCapped,
-            templateCapped: size(state.templates) > 96,
+            templateCapped: templateCapped,
         };
     };
     return RelationCheck { holds: ok, hints: hints };
