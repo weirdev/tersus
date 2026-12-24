@@ -257,6 +257,62 @@ return x;
 
     compare('early-drop-trivial', temporary % (b'', b'return 0;', b''), b'B3\n', check_ir=drop_moved)
 
+    literal = b'''struct Wrapped { items: List<Int> };
+%s
+w = Wrapped { items: [10, 20, 30] };
+writeByte(66u8);
+return size(w.items);
+'''
+    bomb = b'''@noinline
+fn boom(n: Int) -> Int { return n * 4611686018427387904; };
+'''
+    destructor = b'impl Drop for Wrapped { fn drop(self: Self) -> Int { return boom(size(self.items)); }; };'
+    compare('literal-custom-drop', bomb + literal % destructor, b'Integer overflow', trap=True, trap_stdout=b'B')
+    optimized, plain = compare('literal-storage-only', literal % b'', b'B3\n')
+    alloc = b'call ptr @tersus_addr_alloc(i64 3, i64 8)'
+    assert alloc in plain and alloc not in optimized, 'ordinary readonly literal should still use static storage'
+
+    # Rename the concrete sequence fields consistently in verified owned MIR. This
+    # exercises the layout/role check without overriding the validator's stdlib.
+    fixture = root / 'literal-storage-only'
+    captured, = fixture.glob('*_em_mono-ownership-emit.req')
+    req = root / 'literal-storage-role.req'
+    req.write_bytes(b'pass mono-ownership-verify\n' + captured.read_bytes().partition(b'\n')[2])
+    owned = succeed([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env)
+    owner = b'"std$core$types$List<Int>"'
+    rename = {b'"addr"': b'"backing"', b'"len"': b'"used"', b'"cap"': b'"reserved"'}
+
+    def renamed(line):
+        if owner in line and (line.startswith(b'struct ') or b' readfield ' in line or b' makedata ' in line):
+            for before, after in rename.items():
+                line = line.replace(before, after)
+        return line
+
+    role_fixture = b''.join(map(renamed, owned.splitlines(keepends=True)))
+    assert b'struct ' + owner + b' 3 "backing" addr int "used" int "reserved" int' in role_fixture
+
+    def optimize_owned(mir):
+        req.write_bytes(b'pass verify\n' + mir)
+        succeed([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env)
+        req.write_bytes(b'pass optimize\n' + mir)
+        result = succeed([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env)
+        req.write_bytes(b'pass verify\n' + result)
+        succeed([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env)
+        return result.rsplit(b'\nmain ', 1)[1]
+
+    role_main = optimize_owned(role_fixture)
+    assert any(line.startswith(b'peek ') and b' listop staticList ' in line for line in role_main.splitlines())
+    # The same registered role must refuse a destructor with a potentially trapping body.
+    drop = b'\nfunction "<std$core$types$List as std$core$ownership$Drop>::drop<Int>" '
+    prefix, found, tail = role_fixture.partition(drop)
+    body, end, rest = tail.partition(b'\nend\n')
+    free = next(line for line in body.splitlines() if line.startswith(b'assign 0 listop addrFree '))
+    assert found and end and body.count(free) == 1
+    body = body.replace(free, free + b'\nassign 0 binary mul const int 3 const int 4611686018427387904')
+    retained = optimize_owned(prefix + found + body + end + rest)
+    assert any(line.startswith(b'assign ') and b' listop staticList ' in line for line in retained.splitlines())
+    print('literal-storage-role: renamed fields elide; unproved Drop keeps owned storage', flush=True)
+
     req = root / 'ordinary-emit.req'
     req.write_bytes(b'pass emit replay-no-opt\n')
     proc = command([tersus, 'replay-pass', 'em', req], env=env)
