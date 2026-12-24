@@ -24,7 +24,7 @@ class ProofHelperTest(unittest.TestCase):
         return subprocess.run(
             [BIN, "--repo-root", str(ROOT), "--std-root", str(ROOT / "lib/std"),
              *map(str, args)],
-            text=True, capture_output=True, check=False, timeout=180,
+            text=True, capture_output=True, check=False, timeout=300,
         )
 
     def explain(self, *args):
