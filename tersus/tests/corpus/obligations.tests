@@ -323,3 +323,120 @@ d2 = ch2.send(2, ghost obl1);
 return d1 + d2;
 
 END
+CASE obligations / parked FUTEX_WAIT OblOneshot::send and OblCondVar::signalOne/signalAll return 0
+KIND run-eq
+EXPECT 2
+0
+
+SOURCE 3512
+import std::atomic::atomic { AtomicInt, Ordering };
+import std::time { Duration, sleep };
+import std::sync::ordered { Held, OrderedMutex };
+import std::sync::obligations { OblDebt, MustSend, MustSignal, OblOneshot, OblCondVar };
+
+fn waitParked(flag: &AtomicInt, target: Int) -> Int [{ }] [{ }] ~ {
+    while flag.load(Ordering::Acquire) < target [{ }] ~ {
+        d = intrinsic::spinHint();
+    };
+    return sleep(Duration::fromMillis(10));
+};
+
+fn recvParked(ch: &OblOneshot<Int>, flag: &AtomicInt) -> Int [{ }] [{ }] ~ {
+    if ch.level <= 0 { return 0; };
+    d0 = flag.store(1, Ordering::Release);
+    ghost h0 = Held::empty();
+    ghost d0b = OblDebt::empty();
+    (val, ghost h1, ghost d1) = ch.recv(ghost h0, ghost d0b);
+    ghost dh = h1.finish();
+    ghost dd = d1.finish();
+    return val;
+};
+
+fn oneParkedSend(payload: Int) -> Int [{ }] [{ }] ~ {
+    let p: (OblOneshot<Int>, ghost MustSend<Int>) = OblOneshot::new(10);
+    (ch, ghost obl) = p;
+    flag = AtomicInt::new(0);
+    f = fn(&self) -> Int ~ => recvParked(&ch, &flag);
+    t = Thread::spawn(&f);
+    dw = waitParked(&flag, 1);
+    rSend = ch.send(payload, ghost obl);
+    affirm rSend = 0;
+    got = t.join();
+    if rSend != 0 || got != payload { return 1; };
+    return 0;
+};
+
+fn cvWaiter(m: &OrderedMutex<Int>, cv: &OblCondVar, flag: &AtomicInt) -> Int [{ }] [{ }] ~ {
+    if !(m.level > 0 && cv.level > 0) { return 0; };
+    ghost h0 = Held::empty();
+    ghost d0 = OblDebt::empty();
+    (gm, ghost h1) = m.lock(ghost h0);
+    dF = flag.fetchAdd(1, Ordering::Release);
+    v = m.get(&gm);
+    while v = 0 [{
+        affirm gm.lockAddr = m.data;
+        affirm gm.level = m.level;
+        affirm gm.prev.value = 0;
+        affirm h1.maxLevel = m.level;
+        affirm d0.pending = 0;
+    }] ~ {
+        (gm2, ghost h1b, ghost d0b) = cv.wait(gm, ghost h1, ghost d0);
+        gm = gm2;
+        ghost h1 = h1b;
+        ghost d0 = d0b;
+        v = m.get(&gm);
+    };
+    ghost h0b = m.unlock(gm, ghost h1);
+    ghost dh = h0b.finish();
+    ghost dd = d0.finish();
+    return v;
+};
+
+// 1. OblOneshot::send must return 0 even when receiver is parked in FUTEX_WAIT (5 rounds)
+i = 0;
+while i < 5 [{ affirm i >= 0; affirm i <= 5; }] shrinks 5 - i {
+    if oneParkedSend(100 + i) != 0 { return 10 + i; };
+    i = i + 1;
+};
+
+// 2. OblCondVar::signalOne must return 0 when waiter is parked in FUTEX_WAIT
+m1 = OrderedMutex::new(0, 1);
+cv1 = OblCondVar::new(2);
+ghost sig1 = cv1.reserve();
+flag1 = AtomicInt::new(0);
+fw1 = fn(&self) -> Int ~ => cvWaiter(&m1, &cv1, &flag1);
+tw1 = Thread::spawn(&fw1);
+dw1 = waitParked(&flag1, 1);
+ghost h1a = Held::empty();
+(gm1, ghost h1b) = m1.lock(ghost h1a);
+ds1 = m1.set(&gm1, 77);
+ghost h1c = m1.unlock(gm1, ghost h1b);
+ghost dh1 = h1c.finish();
+rSig1 = cv1.signalOne(ghost sig1);
+affirm rSig1 = 0;
+v1 = tw1.join();
+if rSig1 != 0 || v1 != 77 { return 21; };
+
+// 3. OblCondVar::signalAll must return 0 when 2 waiters are parked in FUTEX_WAIT
+m2 = OrderedMutex::new(0, 1);
+cv2 = OblCondVar::new(2);
+ghost sig2 = cv2.reserve();
+flag2 = AtomicInt::new(0);
+fw2 = fn(&self) -> Int ~ => cvWaiter(&m2, &cv2, &flag2);
+tw2a = Thread::spawn(&fw2);
+tw2b = Thread::spawn(&fw2);
+dw2 = waitParked(&flag2, 2);
+ghost h2a = Held::empty();
+(gm2, ghost h2b) = m2.lock(ghost h2a);
+ds2 = m2.set(&gm2, 88);
+ghost h2c = m2.unlock(gm2, ghost h2b);
+ghost dh2 = h2c.finish();
+rSigAll = cv2.signalAll(ghost sig2);
+affirm rSigAll = 0;
+v2a = tw2a.join();
+v2b = tw2b.join();
+if rSigAll != 0 || v2a != 88 || v2b != 88 { return 22; };
+
+return 0;
+
+END
