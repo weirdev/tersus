@@ -16,7 +16,13 @@ import compiler::elf { auditElfPath };
 import compiler::os { Worker, countNewlines, emptyWorkerImage, ensureDir, execMemfd, execMemfdCapture, getEnvStr, isFile, joinPath, joinPathStr, monotonicMs, readFileAll, renamePath, sha256FileStd, sha256Str, sha256String, trimAsciiStr, unlinkPath, writeFileAtomic, callE0Worker, StatusOut, parseNonNegInt, statusErr, statusOk, statusRefused };
 import compiler::capture { CaptureOpts, PkgRoot, buildStdSnapshot, captureOverlay, captureFileEntryWithRoots, captureSourceTextFromSnap };
 import compiler::proof { EncodedFrame, EncodedFrameSpan, extractModelStorage, packFramesBatch, packFrameViewsBatch, parseEncodedFrames, prepareProofView };
-import compiler::proofbatch { BatchKind, BatchOutcome, ReconcileResult, ScheduledBatch, buildScheduledBatches, buildSerialSchedule, canReusePreEncodeCache, canReuseVerdictCache, computeVerdictNs, evaluateValidatorExec, evaluateValidatorExecRaw, publishReconciledMarkers, reconcileBatchOutcomes, verdictDirName, verdictMarkerPath, verifyBatchSchedule };
+import compiler::proofbatch {
+    BatchKind, BatchOutcome, BatchPermOrder, ChunkPartition, ReconcileModel, ReconcileResult, ScheduledBatch,
+    buildSerialSchedule, buildValidatorChunkPartition, buildVerifiedScheduledBatches,
+    canReusePreEncodeCache, canReuseVerdictCache, computeVerdictNs,
+    evaluateValidatorExec, evaluateValidatorExecRaw, lptOrderBySizes, publishReconciledMarkers, reconcileBatchOutcomes,
+    verdictDirName, verdictMarkerPath, verifyBatchSchedule
+};
 import compiler::bootstrap { Toolchain, runtimeImportSource };
 import compiler::bootstrap::materialize { materializeExecutable };
 import compiler::bootstrap::toolchain { profileBuildEnabled };
@@ -296,24 +302,50 @@ fn submitValidatorWorker(
     return pool.execute(task) is Result::Ok;
 };
 
-fn takeEncodedFrame(frames: &mut List<EncodedFrame>, idx: Int) -> EncodedFrame writes(frames) ~ {
+fn takeEncodedFrame(frames: &mut List<EncodedFrame>, idx: Int) -> EncodedFrame
+    writes(frames)
+    [{ }]
+    [{
+        affirm size(*frames) = size(old(*frames));
+        affirm (idx >= 0 && idx < size(old(*frames))) => return === get(old(*frames), idx);
+        affirm forall j where j >= 0, j < size(old(*frames)), j != idx: get(*frames, j) === get(old(*frames), j);
+    }]
+{
     cur = mem::replace(frames, []);
-    if idx < 0 || idx >= size(&cur) {
+    if idx < 0 {
         d0 = mem::replace(frames, cur);
         return EncodedFrame { name: String::new(), payload: String::new() };
     };
-    (cur2, fr) = listReplace(cur, idx, EncodedFrame { name: String::new(), payload: String::new() });
+    if idx >= size(&cur) {
+        d0 = mem::replace(frames, cur);
+        return EncodedFrame { name: String::new(), payload: String::new() };
+    };
+    empty = EncodedFrame { name: String::new(), payload: String::new() };
+    (cur2, fr) = listReplace(cur, idx, empty);
     d1 = mem::replace(frames, cur2);
     return fr;
 };
 
-fn takeStringAt(xs: &mut List<String>, idx: Int) -> String writes(xs) ~ {
+fn takeStringAt(xs: &mut List<String>, idx: Int) -> String
+    writes(xs)
+    [{ }]
+    [{
+        affirm size(*xs) = size(old(*xs));
+        affirm (idx >= 0 && idx < size(old(*xs))) => return === get(old(*xs), idx);
+        affirm forall j where j >= 0, j < size(old(*xs)), j != idx: get(*xs, j) === get(old(*xs), j);
+    }]
+{
     cur = mem::replace(xs, []);
-    if idx < 0 || idx >= size(&cur) {
+    if idx < 0 {
         d0 = mem::replace(xs, cur);
         return String::new();
     };
-    (cur2, s) = listReplace(cur, idx, String::new());
+    if idx >= size(&cur) {
+        d0 = mem::replace(xs, cur);
+        return String::new();
+    };
+    empty = String::new();
+    (cur2, s) = listReplace(cur, idx, empty);
     d1 = mem::replace(xs, cur2);
     return s;
 };
@@ -399,70 +431,89 @@ fn runValidatorChunkEvalObserved(
     return bo;
 };
 
-fn lptFrameOrder(frames: &List<EncodedFrame>) -> List<Int> ~ {
+fn lptFrameOrder(frames: &List<EncodedFrame>) -> BatchPermOrder
+    [{ }]
+    [{ affirm size(return.order) = size(frames); }]
+~ {
     total = size(frames);
-    let order: List<Int> = [];
-    let sizes: List<Int> = [];
-    for i in 0..total {
-        order.push(i);
+    let sizes: List<Int> = List::withCapacity(total);
+    i = 0;
+    while i < total
+        [{ affirm i >= 0; affirm i <= total; affirm total = size(frames); affirm size(sizes) = i; }]
+        shrinks total - i
+    {
         uf = &get(*frames, i);
         sz = size(&(*uf).payload.bytes);
         if !isStdFrameViewName((*uf).name.asStr()) { sz = sz + 1073741824; };
         sizes.push(sz);
+        i = i + 1;
     };
-    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
-    oi = 1;
-    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
-        keyIdx = get(&order, oi);
-        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
-        oj = oi;
-        shifting = true;
-        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
-            prevIdx = get(&order, oj - 1);
-            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
-            if prevSz < keySz {
-                order.set(oj, prevIdx);
-                oj = oj - 1;
-            } else {
-                shifting = false;
-            };
-        };
-        order.set(oj, keyIdx);
-        oi = oi + 1;
-    };
-    return order;
+    return lptOrderBySizes(&sizes);
 };
 
-fn buildValidatorWorkQueue(total: Int) -> (List<Int>, List<Int>) ~ {
-    let starts: List<Int> = [];
-    let ends: List<Int> = [];
-    if total <= 0 { return (starts, ends); };
-    pos = 0;
-    while pos < total [{ affirm pos >= 0; affirm pos <= total; }] ~ {
-        // Fine-grained chunks for the largest functions prevent worker tail-straggler imbalance.
-        step = if pos < 16 { 1 } else if pos < 64 { 6 } else { 20 };
-        end = pos + step;
-        if end > total { end = total; };
-        starts.push(pos);
-        ends.push(end);
-        pos = end;
-    };
-    return (starts, ends);
+fn takeFrameAndHash(
+    uncached: &mut List<EncodedFrame>,
+    uncachedHashes: &mut List<String>,
+    idx: Int
+) -> (EncodedFrame, String)
+    writes(uncached, uncachedHashes)
+    [{
+        affirm size(*uncached) = size(*uncachedHashes);
+        affirm idx >= 0;
+        affirm idx < size(*uncached);
+    }]
+    [{
+        affirm size(*uncached) = size(old(*uncached));
+        affirm size(*uncachedHashes) = size(old(*uncachedHashes));
+        affirm return.0 === get(old(*uncached), idx);
+        affirm return.1 === get(old(*uncachedHashes), idx);
+        affirm forall j where j >= 0, j < size(old(*uncached)), j != idx: get(*uncached, j) === get(old(*uncached), j);
+        affirm forall j where j >= 0, j < size(old(*uncachedHashes)), j != idx: get(*uncachedHashes, j) === get(old(*uncachedHashes), j);
+    }]
+{
+    fr = takeEncodedFrame(uncached, idx);
+    fh = takeStringAt(uncachedHashes, idx);
+    return (fr, fh);
 };
 
-fn buildBatchSlice(uncached: &mut List<EncodedFrame>, uncachedHashes: &mut List<String>, ordinals: &List<Int>) -> (List<EncodedFrame>, List<String>) writes(uncached, uncachedHashes) ~ {
+fn buildBatchSlice(
+    uncached: &mut List<EncodedFrame>,
+    uncachedHashes: &mut List<String>,
+    ordinals: &List<Int>
+) -> (List<EncodedFrame>, List<String>)
+    writes(uncached, uncachedHashes)
+    [{ affirm size(*uncached) = size(*uncachedHashes); }]
+    [{
+        affirm size(*uncached) = size(old(*uncached));
+        affirm size(*uncachedHashes) = size(old(*uncachedHashes));
+        affirm size(return.0) = size(return.1);
+        affirm size(return.0) <= size(ordinals);
+    }]
+{
     nOrds = size(ordinals);
     let subF: List<EncodedFrame> = List::withCapacity(nOrds);
     let subH: List<String> = List::withCapacity(nOrds);
     total = size(uncached);
-    for oi in 0..nOrds {
-        if oi < size(ordinals) {
-            idx = get(ordinals, oi);
-            if idx >= 0 && idx < total && idx < size(uncachedHashes) {
-                subF.push(takeEncodedFrame(uncached, idx));
-                subH.push(takeStringAt(uncachedHashes, idx));
-            };
+    oi = 0;
+    while oi < nOrds
+        [{
+            affirm oi >= 0;
+            affirm oi <= nOrds;
+            affirm nOrds = size(ordinals);
+            affirm size(*uncached) = total;
+            affirm size(*uncachedHashes) = total;
+            affirm size(subF) = size(subH);
+            affirm size(subF) <= oi;
+        }]
+        shrinks nOrds - oi
+    {
+        idx = get(ordinals, oi);
+        if idx >= 0 && idx < total {
+            (fr, fh) = takeFrameAndHash(uncached, uncachedHashes, idx);
+            subF.push(fr);
+            subH.push(fh);
         };
+        oi = oi + 1;
     };
     return (subF, subH);
 };
@@ -481,7 +532,8 @@ fn makeReconcileExecError(msg: String) -> ReconcileResult ~ {
         refusalHintsMask: 0,
         refusalBlock: 0 - 1,
         refusalStep: 0 - 1,
-        validBatchIds: []
+        validBatchIds: [],
+        validSrcModel: ReconcileModel::empty(0)
     };
 };
 
@@ -531,24 +583,35 @@ fn runValidatorSerialBatches(
     uncachedHashesIn: List<String>,
     batches: &List<ScheduledBatch>,
     observeLogical: Bool
-) -> (ReconcileResult, List<List<String>>) ~ {
+) -> (ReconcileResult, List<List<String>>)
+    [{ affirm size(uncachedIn) = size(uncachedHashesIn); }]
+    [{ }]
+~ {
     uncached = uncachedIn;
     uncachedHashes = uncachedHashesIn;
     nChunks = size(batches);
     let batchHashes: List<List<String>> = List::withCapacity(nChunks);
     let outcomes: List<BatchOutcome> = List::withCapacity(nChunks);
-    for bi in 0..nChunks {
-        if bi < size(batches) {
-            b = &get(*batches, bi);
-            (subF, subH) = buildBatchSlice(&mut uncached, &mut uncachedHashes, &(*b).ordinals);
-            bo = if nChunks = 1 && observeLogical {
-                runValidatorChunkEvalObserved(valPath, valHash16, cacheDir, (*b).batchId, &subF, true)
-            } else {
-                runValidatorChunkEval(valPath, (*b).batchId, &subF)
-            };
-            batchHashes.push(subH);
-            outcomes.push(bo);
+    bi = 0;
+    while bi < nChunks
+        [{
+            affirm bi >= 0;
+            affirm bi <= nChunks;
+            affirm nChunks = size(batches);
+            affirm size(uncached) = size(uncachedHashes);
+        }]
+        shrinks nChunks - bi
+    {
+        b = &get(*batches, bi);
+        (subF, subH) = buildBatchSlice(&mut uncached, &mut uncachedHashes, &(*b).ordinals);
+        bo = if nChunks = 1 && observeLogical {
+            runValidatorChunkEvalObserved(valPath, valHash16, cacheDir, (*b).batchId, &subF, true)
+        } else {
+            runValidatorChunkEval(valPath, (*b).batchId, &subF)
         };
+        batchHashes.push(subH);
+        outcomes.push(bo);
+        bi = bi + 1;
     };
     return (reconcileBatchOutcomes(nChunks, &outcomes), batchHashes);
 };
@@ -559,7 +622,10 @@ fn runValidatorPoolBatches(
     uncachedHashesIn: List<String>,
     batches: &List<ScheduledBatch>,
     workers: Int
-) -> (ReconcileResult, List<List<String>>) ~ {
+) -> (ReconcileResult, List<List<String>>)
+    [{ affirm size(uncachedIn) = size(uncachedHashesIn); }]
+    [{ }]
+~ {
     uncached = uncachedIn;
     uncachedHashes = uncachedHashesIn;
     nChunks = size(batches);
@@ -574,22 +640,30 @@ fn runValidatorPoolBatches(
 
     let workCh: MpmcChannel<ValChunkWork> = MpmcChannel::bounded(nChunks);
     pushed = 0;
-    for ci in 0..nChunks {
-        if ci < size(batches) {
-            b = &get(*batches, ci);
-            (subF, subH) = buildBatchSlice(&mut uncached, &mut uncachedHashes, &(*b).ordinals);
-            if size(&subF) != size(&(*b).ordinals) || size(&subF) <= 0 {
-                dClBad = workCh.close();
-                return (makeReconcileExecError(String::fromStr("Validation failed: incomplete validator batch slice")), batchHashes);
-            };
-            sr = workCh.send(ValChunkWork { batchId: (*b).batchId, frames: subF });
-            if !(sr is SendResult::Sent) {
-                dClSend = workCh.close();
-                return (makeReconcileExecError(String::fromStr("Validation failed: could not enqueue validator batch")), batchHashes);
-            };
-            batchHashes.push(subH);
-            pushed = pushed + 1;
+    ci = 0;
+    while ci < nChunks
+        [{
+            affirm ci >= 0;
+            affirm ci <= nChunks;
+            affirm nChunks = size(batches);
+            affirm size(uncached) = size(uncachedHashes);
+        }]
+        shrinks nChunks - ci
+    {
+        b = &get(*batches, ci);
+        (subF, subH) = buildBatchSlice(&mut uncached, &mut uncachedHashes, &(*b).ordinals);
+        if size(&subF) != size(&(*b).ordinals) || size(&subF) <= 0 {
+            dClBad = workCh.close();
+            return (makeReconcileExecError(String::fromStr("Validation failed: incomplete validator batch slice")), batchHashes);
         };
+        sr = workCh.send(ValChunkWork { batchId: (*b).batchId, frames: subF });
+        if !(sr is SendResult::Sent) {
+            dClSend = workCh.close();
+            return (makeReconcileExecError(String::fromStr("Validation failed: could not enqueue validator batch")), batchHashes);
+        };
+        batchHashes.push(subH);
+        pushed = pushed + 1;
+        ci = ci + 1;
     };
     dCl = workCh.close();
     if pushed != nChunks {
@@ -689,6 +763,59 @@ fn traceValidatorFrame<'a>(ordinal: Int, name: Str<'a>, payloadSize: Int, hash: 
     return 0;
 };
 
+ghost struct CachePartitionModel {
+    pub hitCount: Int,
+    pub isCachedHit: List<Bool>,
+    pub uncachedOrigin: List<Int>
+};
+
+impl CachePartitionModel {
+    ghost fn empty() -> Self [{ }] [{
+        affirm return.hitCount = 0;
+        affirm size(return.isCachedHit) = 0;
+        affirm size(return.uncachedOrigin) = 0;
+    }] {
+        return Self { hitCount: 0, isCachedHit: [], uncachedOrigin: [] };
+    };
+
+    ghost fn recordHit(self: Self) -> Self [{ }] [{
+        affirm return.hitCount = self.hitCount + 1;
+        affirm size(return.isCachedHit) = size(self.isCachedHit) + 1;
+        affirm get(return.isCachedHit, size(self.isCachedHit)) = true;
+        affirm size(return.uncachedOrigin) = size(self.uncachedOrigin);
+        affirm forall k in 0..size(self.isCachedHit): get(return.isCachedHit, k) = get(self.isCachedHit, k);
+        affirm forall u in 0..size(self.uncachedOrigin): get(return.uncachedOrigin, u) = get(self.uncachedOrigin, u);
+    }] {
+        CachePartitionModel { hitCount: hc, isCachedHit: ch, uncachedOrigin: uo } = self;
+        ch.push(true);
+        return Self { hitCount: hc + 1, isCachedHit: ch, uncachedOrigin: uo };
+    };
+
+    ghost fn recordMiss(self: Self, origIdx: Int) -> Self [{ }] [{
+        affirm return.hitCount = self.hitCount;
+        affirm size(return.isCachedHit) = size(self.isCachedHit) + 1;
+        affirm get(return.isCachedHit, size(self.isCachedHit)) = false;
+        affirm size(return.uncachedOrigin) = size(self.uncachedOrigin) + 1;
+        affirm get(return.uncachedOrigin, size(self.uncachedOrigin)) = origIdx;
+        affirm forall k in 0..size(self.isCachedHit): get(return.isCachedHit, k) = get(self.isCachedHit, k);
+        affirm forall u in 0..size(self.uncachedOrigin): get(return.uncachedOrigin, u) = get(self.uncachedOrigin, u);
+    }] {
+        CachePartitionModel { hitCount: hc, isCachedHit: ch, uncachedOrigin: uo } = self;
+        ch.push(false);
+        uo.push(origIdx);
+        return Self { hitCount: hc, isCachedHit: ch, uncachedOrigin: uo };
+    };
+};
+
+fn isVerdictCacheHit(useCache: Bool, cacheDir: &String, verdictNs: &String, fh: &String) -> Bool
+    [{ }]
+    [{ affirm return => useCache; }]
+~ {
+    if !useCache { return false; };
+    mp = verdictMarkerPath(cacheDir, verdictNs, fh);
+    return size(&mp.bytes) > 0 && isFile(&mp);
+};
+
 struct ValFramesDetailedOut {
     pub ok: Bool,
     pub refused: Bool,
@@ -718,29 +845,45 @@ fn runValidatorFramesDetailed(
     frames = framesIn;
     let uncached: List<EncodedFrame> = [];
     let uncachedHashes: List<String> = [];
+    ghost cModel = CachePartitionModel::empty();
     nf = size(&frames);
     fi = 0;
-    while fi < nf ~ {
-        if fi >= 0 && fi < size(&frames) {
-            fh = if useCache { framePayloadSha256(&frames, fi) } else { String::new() };
-            hit = false;
-            if useCache {
-                mp = verdictMarkerPath(cacheDir, verdictNs, &fh);
-                if size(&mp.bytes) > 0 && isFile(&mp) { hit = true; };
-            };
-            if traceKeys && useCache && nf <= 32 {
-                f = &get(frames, fi);
-                dTrace = traceValidatorFrame(fi, (*f).name.asStr(), size(&(*f).payload.bytes), &fh, hit);
-            };
-            if !hit {
-                uncached.push(takeEncodedFrame(&mut frames, fi));
-                uncachedHashes.push(fh);
-            };
+    while fi < nf
+        [{
+            affirm fi >= 0;
+            affirm fi <= nf;
+            affirm size(frames) = nf;
+            affirm size(uncached) = size(uncachedHashes);
+            affirm size(cModel.uncachedOrigin) = size(uncached);
+            affirm size(cModel.isCachedHit) = fi;
+            affirm cModel.hitCount >= 0;
+            affirm cModel.hitCount + size(uncached) = fi;
+            affirm !useCache => cModel.hitCount = 0;
+            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.uncachedOrigin, u) >= 0;
+            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.uncachedOrigin, u) < fi;
+            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.isCachedHit, get(cModel.uncachedOrigin, u)) = false;
+        }]
+        shrinks nf - fi
+    {
+        fh = if useCache { framePayloadSha256(&frames, fi) } else { String::new() };
+        hit = isVerdictCacheHit(useCache, cacheDir, verdictNs, &fh);
+        if traceKeys && useCache && nf <= 32 {
+            f = &get(frames, fi);
+            dTrace = traceValidatorFrame(fi, (*f).name.asStr(), size(&(*f).payload.bytes), &fh, hit);
+        };
+        if hit {
+            ghost cModel = cModel.recordHit();
+        } else {
+            uncached.push(takeEncodedFrame(&mut frames, fi));
+            uncachedHashes.push(fh);
+            ghost cModel = cModel.recordMiss(fi);
         };
         fi = fi + 1;
     };
     total = size(&uncached);
+    affirm cModel.hitCount + total = nf;
     if total = 0 {
+        affirm cModel.hitCount = nf;
         if prof {
             emptyRec = reconcileBatchOutcomes(0, []);
             dLog = profileValidatorBatches("typed", nf, 0, 0, [], &emptyRec, traceKeys);
@@ -750,6 +893,7 @@ fn runValidatorFramesDetailed(
 
     if total <= 16 {
         batches = buildSerialSchedule(total, 24);
+        affirm size(batches) = 1;
         sc = verifyBatchSchedule(total, &batches);
         if !sc.ok {
             return ValFramesDetailedOut { ok: false, refused: false, error: sc.error, uncachedFrames: total, usedPool: false, noteReplayed: false };
@@ -773,9 +917,9 @@ fn runValidatorFramesDetailed(
         wp = parseNonNegInt(&wEnv.value);
         if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
     };
-    order = lptFrameOrder(&uncached);
-    (cStarts, cEnds) = buildValidatorWorkQueue(total);
-    batches = buildScheduledBatches(&order, &cStarts, &cEnds);
+    perm = lptFrameOrder(&uncached);
+    part = buildValidatorChunkPartition(total);
+    batches = buildVerifiedScheduledBatches(&perm, &part);
     sc = verifyBatchSchedule(total, &batches);
     if !sc.ok {
         return ValFramesDetailedOut { ok: false, refused: false, error: sc.error, uncachedFrames: total, usedPool: true, noteReplayed: false };
@@ -943,13 +1087,18 @@ fn runValidatorSerialViews<'a>(
     return reconcileBatchOutcomes(1, [outcome]);
 };
 
-fn lptFrameViewOrder<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, uncachedIdx: &List<Int>) -> List<Int> ~ {
+fn lptFrameViewOrder<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, uncachedIdx: &List<Int>) -> BatchPermOrder
+    [{ }]
+    [{ affirm size(return.order) = size(uncachedIdx); }]
+~ {
     total = size(uncachedIdx);
     nf = size(spans);
-    let order: List<Int> = List::withCapacity(total);
     let sizes: List<Int> = List::withCapacity(total);
-    for i in 0..total {
-        order.push(i);
+    i = 0;
+    while i < total
+        [{ affirm i >= 0; affirm i <= total; affirm total = size(uncachedIdx); affirm size(sizes) = i; }]
+        shrinks total - i
+    {
         fIdx = get(uncachedIdx, i);
         sz = if fIdx >= 0 && fIdx < nf {
             sp = get(spans, fIdx);
@@ -958,28 +1107,37 @@ fn lptFrameViewOrder<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, uncac
             if !isStdFrameViewName(fv.name) { raw + 1073741824 } else { raw }
         } else { 0 };
         sizes.push(sz);
+        i = i + 1;
     };
-    if total <= 1 || size(&order) != total || size(&sizes) != total { return order; };
-    oi = 1;
-    while oi < total [{ affirm oi >= 1; affirm oi <= total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
-        keyIdx = get(&order, oi);
-        keySz = if keyIdx >= 0 && keyIdx < total { get(&sizes, keyIdx) } else { 0 };
-        oj = oi;
-        shifting = true;
-        while oj > 0 && shifting [{ affirm oj >= 0; affirm oj <= oi; affirm oi < total; affirm size(order) = total; affirm size(sizes) = total; }] ~ {
-            prevIdx = get(&order, oj - 1);
-            prevSz = if prevIdx >= 0 && prevIdx < total { get(&sizes, prevIdx) } else { 0 };
-            if prevSz < keySz {
-                order.set(oj, prevIdx);
-                oj = oj - 1;
-            } else {
-                shifting = false;
-            };
-        };
-        order.set(oj, keyIdx);
-        oi = oi + 1;
-    };
-    return order;
+    return lptOrderBySizes(&sizes);
+};
+
+fn takeFrameViewAndHash<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    hashes: &mut List<String>,
+    ord: Int
+) -> (EncodedFrame, String)
+    writes(hashes)
+    [{
+        affirm size(indices) = size(*hashes);
+        affirm ord >= 0;
+        affirm ord < size(indices);
+        affirm get(indices, ord) >= 0;
+        affirm get(indices, ord) < size(spans);
+    }]
+    [{
+        affirm size(*hashes) = size(old(*hashes));
+        affirm return.1 === get(old(*hashes), ord);
+        affirm forall j where j >= 0, j < size(old(*hashes)), j != ord: get(*hashes, j) === get(old(*hashes), j);
+    }]
+~ {
+    fi = get(indices, ord);
+    fv = get(spans, fi).view(encoded);
+    fr = EncodedFrame { name: fv.name.toString(), payload: fv.payload.toString() };
+    fh = takeStringAt(hashes, ord);
+    return (fr, fh);
 };
 
 // Materialize payloads once, only when they cross the owned work channel.
@@ -989,20 +1147,42 @@ fn buildBatchSliceViews<'a>(
     indices: &List<Int>,
     hashes: &mut List<String>,
     ordinals: &List<Int>
-) -> (List<EncodedFrame>, List<String>) writes(hashes) ~ {
+) -> (List<EncodedFrame>, List<String>)
+    writes(hashes)
+    [{ affirm size(indices) = size(*hashes); }]
+    [{
+        affirm size(*hashes) = size(old(*hashes));
+        affirm size(return.0) = size(return.1);
+        affirm size(return.0) <= size(ordinals);
+    }]
+~ {
     n = size(ordinals);
     let frames: List<EncodedFrame> = List::withCapacity(n);
     let batchHashes: List<String> = List::withCapacity(n);
-    for i in 0..n {
+    nIdx = size(indices);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(ordinals);
+            affirm nIdx = size(indices);
+            affirm size(*hashes) = nIdx;
+            affirm size(frames) = size(batchHashes);
+            affirm size(frames) <= i;
+        }]
+        shrinks n - i
+    {
         ord = get(ordinals, i);
-        if ord >= 0 && ord < size(indices) && ord < size(hashes) {
+        if ord >= 0 && ord < nIdx {
             fi = get(indices, ord);
             if fi >= 0 && fi < size(spans) {
-                fv = get(spans, fi).view(encoded);
-                frames.push(EncodedFrame { name: fv.name.toString(), payload: fv.payload.toString() });
-                batchHashes.push(takeStringAt(hashes, ord));
+                (fr, fh) = takeFrameViewAndHash(encoded, spans, indices, hashes, ord);
+                frames.push(fr);
+                batchHashes.push(fh);
             };
         };
+        i = i + 1;
     };
     return (frames, batchHashes);
 };
@@ -1015,7 +1195,10 @@ fn runValidatorPoolViews<'a>(
     hashesIn: List<String>,
     batches: &List<ScheduledBatch>,
     workers: Int
-) -> (ReconcileResult, List<List<String>>) ~ {
+) -> (ReconcileResult, List<List<String>>)
+    [{ affirm size(indices) = size(hashesIn); }]
+    [{ }]
+~ {
     hashes = hashesIn;
     n = size(batches);
     let batchHashes: List<List<String>> = List::withCapacity(n);
@@ -1023,7 +1206,16 @@ fn runValidatorPoolViews<'a>(
         return (makeReconcileExecError(String::fromStr("Validation failed: invalid validator worker or batch count")), batchHashes);
     };
     let workCh: MpmcChannel<ValChunkWork> = MpmcChannel::bounded(n);
-    for i in 0..n {
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(batches);
+            affirm size(indices) = size(hashes);
+        }]
+        shrinks n - i
+    {
         b = &get(*batches, i);
         (frames, fh) = buildBatchSliceViews(encoded, spans, indices, &mut hashes, &(*b).ordinals);
         if size(&frames) <= 0 || size(&frames) != size(&(*b).ordinals) || size(&fh) != size(&frames) {
@@ -1036,6 +1228,7 @@ fn runValidatorPoolViews<'a>(
             return (makeReconcileExecError(String::fromStr("Validation failed: could not enqueue validator batch")), batchHashes);
         };
         batchHashes.push(fh);
+        i = i + 1;
     };
     dCl = workCh.close();
     if size(&batchHashes) != n {
@@ -1060,30 +1253,51 @@ fn runValidatorFrameViews<'a>(
 ) -> StatusOut ~ {
     let uncachedIdx: List<Int> = [];
     let uncachedHashes: List<String> = [];
+    ghost cModel = CachePartitionModel::empty();
     nf = size(spans);
     nk = size(keptIndices);
-    for ki in 0..nk {
+    ki = 0;
+    while ki < nk
+        [{
+            affirm ki >= 0;
+            affirm ki <= nk;
+            affirm nk = size(keptIndices);
+            affirm nf = size(spans);
+            affirm size(uncachedIdx) = size(uncachedHashes);
+            affirm size(cModel.uncachedOrigin) = size(uncachedIdx);
+            affirm size(cModel.isCachedHit) = ki;
+            affirm cModel.hitCount >= 0;
+            affirm cModel.hitCount + size(uncachedIdx) = ki;
+            affirm !useCache => cModel.hitCount = 0;
+            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.uncachedOrigin, u) >= 0;
+            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.uncachedOrigin, u) < ki;
+            affirm forall u in 0..size(cModel.uncachedOrigin): get(cModel.isCachedHit, get(cModel.uncachedOrigin, u)) = false;
+        }]
+        shrinks nk - ki
+    {
         fi = get(keptIndices, ki);
         if fi < 0 || fi >= nf {
             return statusErr(String::fromStr("Validation failed: invalid validator frame index"));
         };
         fv = get(spans, fi).view(encoded);
         fh = if useCache { sha256Str(fv.payload) } else { String::new() };
-        hit = false;
-        if useCache {
-            mp = verdictMarkerPath(cacheDir, verdictNs, &fh);
-            if size(&mp.bytes) > 0 && isFile(&mp) { hit = true; };
-        };
+        hit = isVerdictCacheHit(useCache, cacheDir, verdictNs, &fh);
         if traceKeys && useCache && nk <= 32 {
             dTrace = traceValidatorFrame(ki, fv.name, fv.payload.bytes.len, &fh, hit);
         };
-        if !hit {
+        if hit {
+            ghost cModel = cModel.recordHit();
+        } else {
             uncachedIdx.push(fi);
             uncachedHashes.push(fh);
+            ghost cModel = cModel.recordMiss(ki);
         };
+        ki = ki + 1;
     };
     total = size(&uncachedIdx);
+    affirm cModel.hitCount + total = nk;
     if total = 0 {
+        affirm cModel.hitCount = nk;
         if prof {
             emptyRec = reconcileBatchOutcomes(0, []);
             dLog = profileValidatorBatches("framed", nk, 0, 0, [], &emptyRec, traceKeys);
@@ -1093,6 +1307,7 @@ fn runValidatorFrameViews<'a>(
 
     if total <= 16 {
         batches = buildSerialSchedule(total, 24);
+        affirm size(batches) = 1;
         sc = verifyBatchSchedule(total, &batches);
         if !sc.ok { return statusErr(sc.error); };
         if size(&batches) != 1 {
@@ -1114,9 +1329,9 @@ fn runValidatorFrameViews<'a>(
         wp = parseNonNegInt(&wEnv.value);
         if wp.ok && wp.value >= 1 && wp.value <= 16 { workers = wp.value; };
     };
-    order = lptFrameViewOrder(encoded, spans, &uncachedIdx);
-    (cStarts, cEnds) = buildValidatorWorkQueue(total);
-    batches = buildScheduledBatches(&order, &cStarts, &cEnds);
+    perm = lptFrameViewOrder(encoded, spans, &uncachedIdx);
+    part = buildValidatorChunkPartition(total);
+    batches = buildVerifiedScheduledBatches(&perm, &part);
     sc = verifyBatchSchedule(total, &batches);
     if !sc.ok { return statusErr(sc.error); };
     (rec, batchHashes) = runValidatorPoolViews(valPath, encoded, spans, &uncachedIdx, uncachedHashes, &batches, workers);
