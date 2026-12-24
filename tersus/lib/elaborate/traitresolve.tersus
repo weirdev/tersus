@@ -16,10 +16,12 @@ import elaborate::expr { coerceArguments, genericCall, implementsMarker, isAllow
 import elaborate::out { emitCall, emitNames, emitProofs, emitVal, emitValidations, emitVar };
 import elaborate::records { exprOf, listItems, nameText, namesText, nodeIn, signatureOf };
 import elaborate::state { keepFatalNormIn, StrPair, TyKind, TraitLookup, isProjOwnerKey, isNonTypeKind, isSizeKind, wordNameOfTy, indexOfByteIn, isPackTypeName, teHeadAt, BoundInfo, BoundMethodWhere, ConstEq, ProjEq, St, TE, Template, Ty, addTy, addTyIn, beginTry, builtinValueAt, endTry, expect, findAssocTraitInSuper, firstLocalRegionName, firstText, freshLifetime, iTrait, cloneConstEqs, indexIn, instanceName, intText, interfaceText, isImplicitRenderRegion, isInterface, isLifetime, isRegion, isSize, isStaticRefTy, isStorageTy, joinWith, kindOf, lScoped, lifetimeText, matchTyPat, nameOf, normalizeSize, normalizeTy, notModelled, nth, ownedParameter, parameterOwner, parametersClone, parseIntCount, projOwnerKey, projTy, protocolName, protocolStr, protocolIs, rSystem, render, resolve, sameTy, sizeText, storageShape, substAssocTy, tyAt, tyRef, tyContainsVar, typeError, typeNameText, undoTry, unify, unifyArg, withTy, zonk, stubTraitParameter, floatNameOfTy, takeTE, takeTes, takeTeTypes, takeBoundsOut, takeProjEqsOut, takeConstEqsOut, PatMatchOut, headOwnerOfTy, lScopedIn, rSystemIn };
-import elaborate::traits { argListOf, assocKey, boundTraitArguments, boundsWithEqsOf, checkWhereOutlives, collapseFnTraitWantedArg, collectImpliedProjEqs, defaultFnName, directFnArgRecord, fnTraitDisplay, fnTraitKindOf, implFunctionName, implFunctionNameStr, implSpecsOf, isDropCheckContext, isDropImplFn, isFnTrait, substSelfAs, substTraitArgs, traitFnNamed, traitFnOf, traitSpecOf, whereNodeHasOutlives, wherePredsOf };
+import elaborate::traits { splitUfcsTarget, argListOf, assocKey, boundTraitArguments, boundsWithEqsOf, checkWhereOutlives, collapseFnTraitWantedArg, collectImpliedProjEqs, defaultFnName, directFnArgRecord, fnTraitDisplay, fnTraitKindOf, implFunctionName, implFunctionNameStr, implSpecsOf, isDropCheckContext, isDropImplFn, isFnTrait, isInherentOrigin, substSelfAs, substTraitArgs, traitFnNamed, traitFnOf, traitSpecOf, whereNodeHasOutlives, wherePredsOf };
 import elaborate::closures { makeClosureImplForType };
-import elaborate::templates { boundParameterText, checkProjBound, findProjTyByKey, internalInvCallError, packParameter, reconstructProjTy, templateCall, templateCallSeeded };
+import elaborate::templates { boundParameterText, checkProjBound, findProjTyByKey, internalInvCallError, packParameter, reconstructProjTy, templateCallSeeded };
 import elaborate::traitimpls { freshenImplHeader, selfOf };
+import elaborate::state { lexicalInputs, lexicalMatchesHeader };
+import elaborate::templates { bindInstantiatedSelf };
 
 fn ifaceParamReaches(active: &List<BoundInfo>, fromKey: &String, targetKey: &String, depth: Int) -> Bool ~ {
     if fromKey = targetKey { return true; };
@@ -1208,27 +1210,10 @@ fn normalizeImplicitRegionParamToSystem(st: St, t: Int, sysReg: Int) -> St ~ {
     return st;
 };
 fn parseImplFnParts(name: &String) -> List<String> ~ {
-    n = size(name.bytes);
-    if n < 10 || get(&name.bytes, 0) != toByte(60) { return []; };
-    depth = 0;
-    asAt = 0 - 1;
-    gtAt = 0 - 1;
-    i = 0;
-    while i < n [{ affirm i >= 0; }] shrinks n - i {
-        b = get(&name.bytes, i);
-        if b = toByte(60) { depth = depth + 1; }
-        else if b = toByte(62) && (i = 0 || get(&name.bytes, i - 1) != toByte(45)) {
-            depth = depth - 1;
-            if depth = 0 && gtAt < 0 { gtAt = i; };
-        } else if depth = 1 && asAt < 0 && i + 4 <= n && name.sub(i, i + 4).same(" as ") {
-            asAt = i;
-        };
-        i = i + 1;
-    };
-    if asAt > 1 && gtAt > asAt + 4 && gtAt + 3 < n && name.sub(gtAt + 1, gtAt + 3).same("::") {
-        return [name.slice(1, asAt), name.slice(asAt + 4, gtAt), name.slice(gtAt + 3, n)];
-    };
-    return [];
+    if size(&name.bytes) < 10 || !name.startsWith("<") { return []; };
+    (ok, owner, tr, method) = splitUfcsTarget(name);
+    if !ok || size(&tr.bytes) = 0 { return []; };
+    return [owner, tr, method];
 };
 
 // If `name` is an inherited default method `<Owner as TraitSpec>::method`, return `BaseTrait::$default::method`; else "".
@@ -1245,7 +1230,7 @@ fn lookupInheritedDefault(st: &St, name: &String) -> String ~ {
     if HashMap::contains(&st.templates, &defName) { return defName; };
     return String::new();
 };
-fn defaultTemplateCall(st: St, defName: String, owner: &String, traitSpec: &String, inferred: &List<TE>) -> St ~ {
+fn defaultTemplateCall(st: St, defName: String, owner: &String, traitSpec: &String, inferred: &List<TE>, lexicalPat: Int) -> St ~ {
     tmIdx = st.templates.lookupIndex(&defName);
     tm = if tmIdx >= 0 { clone(*st.templates.valueRefAt(tmIdx)) } else { emptyTemplate() };
     let seedTys: List<Int> = [];
@@ -1262,12 +1247,16 @@ fn defaultTemplateCall(st: St, defName: String, owner: &String, traitSpec: &Stri
             selfT = st.ty;
         };
         (st, fSelf, fArgs) = freshenImplHeader(st, selfT, &iaArgs);
+        if lexicalPat >= 0 {
+            st = bindInstantiatedSelf(st, fSelf);
+            if st.status != 0 { return st; };
+        };
         seedTys.push(fSelf);
         for a in &fArgs {
             if isLifetime(&st, a) { seedSizes.push(a); } else { seedTys.push(a); };
         };
     };
-    return templateCallSeeded(st, defName, tm, inferred, &seedTys, &seedSizes);
+    return templateCallSeeded(st, defName, tm, inferred, &seedTys, &seedSizes, 0 - 1);
 };
 fn emptyBoundMethodWhere() -> BoundMethodWhere ~ {
     return BoundMethodWhere { whNode: 0 - 1, tname: String::new(), selfTy: 0 - 1, tparams: [], targs: [], mtypes: [] };
@@ -1493,7 +1482,7 @@ fn canonicalizeBoundImplCallName(st: &St, name: String) -> String ~ {
 };
 fn callResolved(st: St, name: String, inferred: &List<TE>) -> St ~ {
     resolvedName = canonicalizeBoundImplCallName(&st, name);
-    st = callResolvedCore(st, clone(resolvedName), inferred);
+    st = callResolvedCore(st, clone(resolvedName), inferred, 0 - 1);
     if st.status != 0 { return st; };
     if size(inferred) = 2 && isLangEqCallName(&st, &resolvedName) && !HashSet::contains(&st.defState.traitWrappers, &st.current) {
         exactProto = protocolStr(&st, "ExactEq");
@@ -1569,7 +1558,7 @@ fn finishResolvedCall(st: St, name: &String, resultTy: Int, args: &List<TE>, xSi
     callTECR = takeTE(&mut st);
     return wrapCallWithLtPreconditions(st, name, &szNamesCR, &szVarsCR, &tyNamesCR, &tyVarsCR, callTECR);
 };
-fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
+fn callResolvedCore(st: St, name: String, inferred: &List<TE>, lexicalPat: Int) -> St ~ {
     if st.status != 0 { return st; };
     if st.inLocalOpen && !isAllowedInLocalOpen(&st, &name) {
         return typeError(st, catSStr(catStrS("cannot call ", &name), " inside a local(...) invariant block (must be non-reentrant)"));
@@ -1588,7 +1577,8 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     tmIdx = st.templates.lookupIndex(&name);
     if tmIdx >= 0 {
         tm = clone(*st.templates.valueRefAt(tmIdx));
-        return templateCall(st, name, tm, inferred);
+        let empty: List<Int> = [];
+        return templateCallSeeded(st, name, tm, inferred, &empty, &empty, lexicalPat);
     };
     defName = lookupInheritedDefault(&st, &name);
     if size(&defName.bytes) > 0 {
@@ -1596,7 +1586,7 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
         if size(&parts) = 3 {
             p0 = get(&parts, 0);
             p1 = get(&parts, 1);
-            return defaultTemplateCall(st, defName, &p0, &p1, inferred);
+            return defaultTemplateCall(st, defName, &p0, &p1, inferred, lexicalPat);
         };
     };
     if !HashMap::contains(&st.fns, &name) {
@@ -1609,7 +1599,7 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     x = tyAt(st, st.ty);
     if x.kind = TyKind::Forall {
         beforeGC = size(&st.genericCalls);
-        st = genericCall(st, clone(name), &x.sizes, &x.types, nth(&x.args, 0), inferred);
+        st = genericCall(st, clone(name), &x.sizes, &x.types, nth(&x.args, 0), inferred, lexicalPat);
         if st.status != 0 { return st; };
         resultTy = st.ty;
         args = takeTes(&mut st);
@@ -1664,7 +1654,7 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     return finishResolvedCall(st, &name, resultTy, &args, &noS, &noI, &noS, &noI, false);
 };
 fn emptyTemplate() -> Template ~ {
-    return Template { bounds: [], projEqs: [], constEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1 };
+    return Template { bounds: [], projEqs: [], constEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1, lexicalSelfTy: 0 - 1, lexicalImplTrait: String::new() };
 };
 fn popBlanketStack(xs: &mut List<String>) -> Int ~ {
     if size(xs) > 0 { dropped = xs.pop(); };
@@ -2729,7 +2719,16 @@ fn candidateIsReceiverBearing(st: &St, owner: &String, name: &String) -> Bool ~ 
     uxr = tyRef(st, u);
     if !(uxr is Option::Some) { return false; };
     ux = (uxr as Option::Some).value;
-    if (*owner).eqStr("$blanket") { return (*ux).kind = TyKind::Param; };
+    if (*owner).eqStr("$blanket") {
+        if (*ux).kind != TyKind::Param { return false; };
+        (selfPat, ia, tp) = lookupDefaultImplCtx(st, name);
+        if selfPat < 0 || !sameTy(st, u, selfPat) { return false; };
+        // An inherited method's own binder can have the same spelling as the impl binder.
+        (tmIdx, inherited) = lookupCandTemplate(st, name);
+        if !inherited { return true; };
+        raw = nameOf(st, unrefOf(st, p0));
+        return raw.eqStr("Self") || (tp >= 0 && tp < st.traitParams.size() && indexIn(st.traitParams.valueRefAt(tp), &raw) >= 0);
+    };
     ownedP = ownedParameter(owner);
     if !ownedP.isEmpty() { return (*ux).kind = TyKind::Param && ownedP.sameString(&(*ux).name); };
     if isProjOwnerKey(owner) { return (*ux).kind = TyKind::Proj && projOwnerKey(st, u) = *owner; };
@@ -2826,9 +2825,17 @@ fn matchCandArg(st: &St, env: &mut CandEnv, selfPat: Int, traitParamNames: &List
     };
     return matchCandTy(st, env, selfPat, traitParamNames, traitArgTys, bindTypes, bindSizes, inImpl, ep, unrefOf(st, at), 0, argFlags);
 };
-fn matchCandArgRange(st: &St, selfPat: Int, traitParamNames: &List<String>, traitArgTys: &List<Int>, bindTypes: &List<String>, bindSizes: &List<String>, ptys: &List<Int>, argTys: &List<Int>, argBoxable: &List<Int>, matchLimit: Int) -> Bool ~ {
+fn matchCandArgRange(st: &St, lexicalPat: Int, selfPat: Int, traitParamNames: &List<String>, traitArgTys: &List<Int>, bindTypes: &List<String>, bindSizes: &List<String>, ptys: &List<Int>, argTys: &List<Int>, argBoxable: &List<Int>, matchLimit: Int) -> Bool ~ {
     if matchLimit <= 0 { return true; };
     env = CandEnv { inImpl: [], kinds: [], names: [], vals: [], topArgFlags: [] };
+    if lexicalPat >= 0 {
+        let pairs: List<(Int, Int)> = [];
+        d = lexicalInputs(st, lexicalPat, st.implHeaders.lexicalSelfTy, &mut pairs);
+        for p in &pairs {
+            key = nameOf(st, p.0);
+            dP = pushCandEnv(&mut env, selfPat >= 0, kindOf(st, p.0), &key, p.1, false);
+        };
+    };
     for i in 0..matchLimit {
         if i < size(ptys) && i < size(argTys) {
             allowFlags = if i < size(argBoxable) { get(*argBoxable, i) } else { 0 };
@@ -2838,6 +2845,9 @@ fn matchCandArgRange(st: &St, selfPat: Int, traitParamNames: &List<String>, trai
     return true;
 };
 fn candidateFitsArgs(st: &St, name: &String, totalArity: Int, argTys: &List<Int>, argBoxable: &List<Int>) -> Bool ~ {
+    return candidateFitsHeader(st, 0 - 1, name, totalArity, argTys, argBoxable);
+};
+fn candidateFitsHeader(st: &St, lexicalPat: Int, name: &String, totalArity: Int, argTys: &List<Int>, argBoxable: &List<Int>) -> Bool ~ {
     let emptyStrs: List<String> = [];
     let emptyInts: List<Int> = [];
     (fnId, forallId) = resolveCandFn(st, name);
@@ -2852,9 +2862,9 @@ fn candidateFitsArgs(st: &St, name: &String, totalArity: Int, argTys: &List<Int>
         if size(argTys) = 0 { return true; };
         if forallId >= 0 && forallId < size(&st.tys) {
             fx0 = &get(st.tys, forallId);
-            return matchCandArgRange(st, 0 - 1, &emptyStrs, &emptyInts, &(*fx0).types, &(*fx0).sizes, &(*fxF).args, argTys, argBoxable, size(argTys));
+            return matchCandArgRange(st, lexicalPat, 0 - 1, &emptyStrs, &emptyInts, &(*fx0).types, &(*fx0).sizes, &(*fxF).args, argTys, argBoxable, size(argTys));
         };
-        return matchCandArgRange(st, 0 - 1, &emptyStrs, &emptyInts, &emptyStrs, &emptyStrs, &(*fxF).args, argTys, argBoxable, size(argTys));
+        return matchCandArgRange(st, lexicalPat, 0 - 1, &emptyStrs, &emptyInts, &emptyStrs, &emptyStrs, &(*fxF).args, argTys, argBoxable, size(argTys));
     };
     (tmIdx, isDef) = lookupCandTemplate(st, name);
     if tmIdx < 0 || tmIdx >= st.templates.size() { return false; };
@@ -2876,11 +2886,11 @@ fn candidateFitsArgs(st: &St, name: &String, totalArity: Int, argTys: &List<Int>
         (selfPat, iaIdxD, tpIdxD) = lookupDefaultImplCtx(st, name);
         if tpIdxD >= 0 && tpIdxD < st.traitParams.size() && iaIdxD >= 0 && iaIdxD < st.implArgs.size() {
             iaRefD2 = st.implArgs.valueRefAt(iaIdxD);
-            return matchCandArgRange(st, selfPat, st.traitParams.valueRefAt(tpIdxD), &(*iaRefD2).args, &(*tm).types, &(*tm).sizes, &(*tm).ptys, argTys, argBoxable, matchLimit);
+            return matchCandArgRange(st, lexicalPat, selfPat, st.traitParams.valueRefAt(tpIdxD), &(*iaRefD2).args, &(*tm).types, &(*tm).sizes, &(*tm).ptys, argTys, argBoxable, matchLimit);
         };
-        return matchCandArgRange(st, selfPat, &emptyStrs, &emptyInts, &(*tm).types, &(*tm).sizes, &(*tm).ptys, argTys, argBoxable, matchLimit);
+        return matchCandArgRange(st, lexicalPat, selfPat, &emptyStrs, &emptyInts, &(*tm).types, &(*tm).sizes, &(*tm).ptys, argTys, argBoxable, matchLimit);
     };
-    return matchCandArgRange(st, 0 - 1, &emptyStrs, &emptyInts, &(*tm).types, &(*tm).sizes, &(*tm).ptys, argTys, argBoxable, matchLimit);
+    return matchCandArgRange(st, lexicalPat, 0 - 1, &emptyStrs, &emptyInts, &(*tm).types, &(*tm).sizes, &(*tm).ptys, argTys, argBoxable, matchLimit);
 };
 fn filterConcreteOrigins(st: &St, owner: &String, function: &String, origins: &List<String>, totalArity: Int, argTys: &List<Int>, argBoxable: &List<Int>, dotSyntax: Bool) -> List<String> ~ {
     let matched: List<String> = [];
@@ -2953,11 +2963,97 @@ fn singleBlanketFallbackOrigin(st: St, bOwner: &String, function: &String, bOrig
     };
     return (st, String::new());
 };
+fn inherentPattern(st: &St, cand: &String) -> (Int, Int) ~ {
+    hIdx = st.implHeaders.byTarget.lookupIndex(cand);
+    if hIdx >= 0 {
+        recIdx = *st.implHeaders.byTarget.valueRefAt(hIdx);
+        if recIdx >= 0 && recIdx < size(&st.implHeaders.records) {
+            header = &get(st.implHeaders.records, recIdx);
+            if size(&(*header).traitSpec.bytes) = 0 { return ((*header).pattern.ty, 0 - 1); };
+        };
+    } else {
+        for pi in 0..size(&st.implHeaders.pending) {
+            if pi < size(&st.implHeaders.pending) {
+                h = &get(st.implHeaders.pending, pi).0;
+                if (*h).target = *cand && size(&(*h).traitSpec.bytes) = 0 { return ((*h).pattern.ty, pi); };
+            };
+        };
+    };
+    return (0 - 1, 0 - 1);
+};
+fn seedLexicalHeader(st: St, pat: Int, actual: Int) -> St ~ {
+    let pairs: List<(Int, Int)> = [];
+    d = lexicalInputs(&st, pat, actual, &mut pairs);
+    for p in &pairs { st = unifyArg(st, p.0, p.1); };
+    return st;
+};
+fn lexicalCallPattern(st: &St, owner: &String, cand: &String, bare: Bool) -> Int ~ {
+    if bare {
+        if cand.startsWith("<$blanket as ") {
+            if candidateIsReceiverBearing(st, String::fromStr("$blanket"), cand) { return 0 - 1; };
+        } else if candidateIsReceiverBearing(st, owner, cand) { return 0 - 1; };
+    };
+    (pat, pi) = inherentPattern(st, cand);
+    if pat >= 0 || !bare { return pat; };
+    (selfPat, ia, tp) = lookupDefaultImplCtx(st, cand);
+    return selfPat;
+};
+fn filterInherentOrigins(st: &St, owner: &String, function: &String, origins: &List<String>, lexSelfTy: Int) -> List<String> ~ {
+    return filterLexicalOrigins(st, owner, function, origins, lexSelfTy, true, true);
+};
+fn filterSelfOrigins(st: &St, owner: &String, function: &String, origins: &List<String>, lexSelfTy: Int, filterRecvToo: Bool) -> List<String> ~ {
+    return filterLexicalOrigins(st, owner, function, origins, lexSelfTy, filterRecvToo, false);
+};
+fn filterLexicalOrigins(st: &St, owner: &String, function: &String, origins: &List<String>, lexSelfTy: Int, filterRecvToo: Bool, inherentOnly: Bool) -> List<String> ~ {
+    let out: List<String> = [];
+    for oi in 0..size(origins) {
+        o = &get(*origins, oi);
+        inherent = isInherentOrigin(o);
+        if inherent || !inherentOnly {
+            cand = implFunctionName(owner, o, function);
+            keep = lexSelfTy < 0 || (!filterRecvToo && candidateIsReceiverBearing(st, owner, &cand));
+            if !keep {
+                if inherent {
+                    (pat, pi) = inherentPattern(st, &cand);
+                    keep = lexicalMatchesHeader(st, pat, pi, lexSelfTy);
+                } else {
+                    (traitPat, ia, tp) = lookupDefaultImplCtx(st, &cand);
+                    keep = traitPat < 0 || sameTy(st, traitPat, lexSelfTy) || lexicalMatchesHeader(st, traitPat, 0 - 1, lexSelfTy);
+                };
+            };
+            if keep { out.push(clone(*o)); };
+        };
+    };
+    return out;
+};
 fn matchConcreteMethodOrigins(st: &St, owner: &String, function: &String, origins: &List<String>, hasArgs: Bool, totalArity: Int, argTys: &List<Int>, argBoxable: &List<Int>, dotSyntax: Bool) -> (Bool, Int, String, List<String>) ~ {
     if size(origins) = 0 { return (false, 0, String::new(), []); };
     let filtered: List<String> = [];
     if hasArgs {
         filtered = filterConcreteOrigins(st, owner, function, origins, totalArity, argTys, argBoxable, dotSyntax);
+        if !dotSyntax && size(origins) > 1 {
+            // Without a matching receiver, ordinary parameters cannot select a static impl's size.
+            let statics: List<String> = [];
+            for oi in 0..size(origins) {
+                if oi < size(origins) {
+                    o = &get(*origins, oi);
+                    if isInherentOrigin(o) {
+                        cand = implFunctionName(owner, o, function);
+                        if !candidateIsReceiverBearing(st, owner, &cand) { statics.push(clone(*o)); };
+                    };
+                };
+            };
+            if size(&statics) > 1 {
+                hasReceiver = false;
+                for mi in 0..size(&filtered) {
+                    if mi < size(&filtered) {
+                        cand = implFunctionName(owner, &get(filtered, mi), function);
+                        if candidateIsReceiverBearing(st, owner, &cand) { hasReceiver = true; };
+                    };
+                };
+                if !hasReceiver { return (true, 2, String::new(), statics); };
+            };
+        };
     } else if dotSyntax {
         for oi in 0..size(origins) {
             if oi < size(origins) {
@@ -3005,6 +3101,9 @@ fn resolveAssociatedFrom(st: St, owner: &String, function: &String, origins: &Li
     named = [];
     for oi in 0..nOrig {
         if oi < size(origins) {
+            if get(*origins, oi).startsWith("$$sz$") {
+                return typeError(st, catSStr(&path, " is ambiguous, several impls define it for different targets"));
+            };
             named.push(catSStr(implFunctionName(owner, &get(*origins, oi), function), "(...)"));
         };
     };
@@ -3064,7 +3163,21 @@ fn resolveMethodAfterConcrete(st: St, owner: &String, receiverTy: Int, function:
 fn resolveMethodAssociatedWith(st: St, owner: &String, receiverTy: Int, function: &String, cOrigins: &List<String>, bOrigins: &List<String>, hasRawConcrete: Bool, hasArgs: Bool, totalArity: Int, argTys: &List<Int>, argBoxable: &List<Int>, dotSyntax: Bool, allowBlankets: Bool) -> St ~ {
     (hasConc, concKind, concName, matchedC) = matchConcreteMethodOrigins(&st, owner, function, cOrigins, hasArgs, totalArity, argTys, argBoxable, dotSyntax);
     if concKind = 1 { st.names = [concName]; return st; };
-    if concKind = 2 { return resolveAssociatedFrom(st, owner, function, &matchedC); };
+    if concKind = 2 {
+        // Only bare Self mixes filtered inherent and trait origins without a dot receiver.
+        hasTrait = false;
+        for o in &matchedC { if !isInherentOrigin(o) { hasTrait = true; }; };
+        if !dotSyntax && hasTrait && st.implHeaders.lexicalSelfTy >= 0 && size(argTys) > 0 {
+            let kept: List<String> = [];
+            for o in &matchedC {
+                cand = implFunctionName(owner, o, function);
+                pat = lexicalCallPattern(&st, owner, &cand, true);
+                if pat < 0 || candidateFitsHeader(&st, pat, &cand, totalArity, argTys, argBoxable) { kept.push(clone(o)); };
+            };
+            return resolveAssociatedFrom(st, owner, function, &kept);
+        };
+        return resolveAssociatedFrom(st, owner, function, &matchedC);
+    };
     return resolveMethodAfterConcrete(st, owner, receiverTy, function, cOrigins, bOrigins, &matchedC, hasRawConcrete, hasArgs, totalArity, argTys, argBoxable, dotSyntax, allowBlankets);
 };
 fn resolveMethodAssociatedForPrefix(st: St, owner: &String, receiverTy: Int, function: &String, totalArity: Int, argTys: &List<Int>, argBoxable: &List<Int>, dotSyntax: Bool, allowBlankets: Bool) -> St ~ {
@@ -3367,7 +3480,7 @@ fn primitiveEqSymTransCall(st: St, tname: &String, fns: &List<Int>, function: &S
     pr4a169 = st.ty; dP4v170 = zonk(&mut st, pr4a169);
     hx = tyAt(st, st.ty);
     if hx.kind != TyKind::Forall { st.ok = false; return st; };
-    st = genericCall(st, clone(helperName), &hx.sizes, &hx.types, nth(&hx.args, 0), inferred);
+    st = genericCall(st, clone(helperName), &hx.sizes, &hx.types, nth(&hx.args, 0), inferred, 0 - 1);
     if st.status != 0 { return st; };
     resultTy = st.ty;
     args = takeTes(&mut st);

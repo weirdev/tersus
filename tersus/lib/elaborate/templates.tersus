@@ -1,7 +1,7 @@
 import data::ast::ast { AstArg, AstArgs, AstExpression, AstNode, AstSignature, AstStatement };
 import data::codec::codec { catStrS, catSStr, Size, catStrings, pushIntDigits, isRegionParamName, isLifetimeParamName, isInterfaceParamName };
 import elaborate::asyncfn { isAsyncDecl };
-import elaborate::builtins { substitute };
+import elaborate::builtins { substitute, substituteIn };
 import elaborate::callableargs { wrapFnArgs };
 import elaborate::implchecking { realSizeCount };
 import elaborate::calls { argsOfFn, coerce, emitIntValue, instantiateGenerics, intLiteral, scopeLookup, sizeArgument, teHead, bodyFunction };
@@ -15,6 +15,9 @@ import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes };
 import elaborate::state { PendingBoundCall, activeContextRegion, defaultRegions, TyKind, OwnerKeyKind, classifyOwnerKey, isProjOwnerKey, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, ConstEq, FnSig, ProjEq, St, TE, Template, Ty, addTy, addTyIn, argAt, checkRefWellFormed, collectLifetimesInTy, drainPendingProjs, expect, fail, firstText, fnTy, indexIn, intText, isInterface, isLifetime, isRegion, isStaticRefTy, joinWith, kindOf, lifetimeNameOutlives, namedTy, normalizeTy, nth, projOwnerKey, refLifetimeOf, Reference, render, resolve, simpleTy, sizeText, tyAt, tyHasScopedLifetime, tyContainsVar, typeError, typeNameText, unify, unifyArg, withTy, zonk, GenericCall, takeTE, takeTes, takeNames, takeTeTypes };
 import elaborate::traits { PackedTemplate, checkWhereOutlives, isFnTrait, sortTexts, tyHasProj, unknownIn };
 import elaborate::closures { synthesizeClosureArgs };
+import elaborate::traitresolve { seedLexicalHeader };
+import elaborate::traitresolve { lookupDefaultImplCtx };
+import elaborate::state { sameTy };
 import elaborate::traitresolve { checkBound, checkBoundCore, checkConstEqs, checkInterfaceProjEq, checkSubstProjGhosts, checkTemplateBoundAssocGhosts, parseImplFnParts };
 
 // A call of a function with bounds: the types of the arguments give the function's types and each meets its bounds, and
@@ -23,7 +26,7 @@ import elaborate::traitresolve { checkBound, checkBoundCore, checkConstEqs, chec
 fn templateCall(st: St, name: String, tm0: Template, inferred: &List<TE>) -> St ~ {
     let noSeeds: List<Int> = [];
     let noSizeSeeds: List<Int> = [];
-    return templateCallSeeded(st, name, tm0, inferred, &noSeeds, &noSizeSeeds);
+    return templateCallSeeded(st, name, tm0, inferred, &noSeeds, &noSizeSeeds, 0 - 1);
 };
 fn internalInvCallError(st: &St, callee: &String) -> String ~ {
     roleIdx = st.defState.localInvMethodRole.lookupIndex(callee);
@@ -63,7 +66,28 @@ fn internalInvCallError(st: &St, callee: &String) -> String ~ {
     };
     return String::new();
 };
-fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, seedTys: &List<Int>, seedSizes: &List<Int>) -> St ~ {
+fn bindLexicalSelf(st: St, name: &String, pat: Int, sizes: &List<String>, sizeVars: &List<Int>, types: &List<String>, typeVars: &List<Int>) -> St ~ {
+    if pat < 0 {
+        // The generated trait check calls its own implementation without a receiver to infer from.
+        target = st.defState.fnTargetName.lookupIndex(&st.current);
+        if target < 0 || *st.defState.fnTargetName.valueRefAt(target) != *name { return st; };
+        (selfPat, ia, tp) = lookupDefaultImplCtx(&st, name);
+        if selfPat < 0 { return st; };
+        instantiated = substituteIn(&mut st, selfPat, sizes, sizeVars, types, typeVars);
+        return seedLexicalHeader(st, instantiated, selfPat);
+    };
+    header = substituteIn(&mut st, pat, sizes, sizeVars, types, typeVars);
+    return bindInstantiatedSelf(st, header);
+};
+fn bindInstantiatedSelf(st: St, header: Int) -> St ~ {
+    if st.hasProjections {
+        st = seedLexicalHeader(st, header, st.implHeaders.lexicalSelfTy);
+        // unifyArg does not treat a symbolic associated size as a size, even against itself.
+        if sameTy(&st, header, st.implHeaders.lexicalSelfTy) { st.ok = true; return st; };
+    };
+    return expect(st, String::fromStr("inherent Self"), st.implHeaders.lexicalSelfTy, header);
+};
+fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, seedTys: &List<Int>, seedSizes: &List<Int>, lexicalPat: Int) -> St ~ {
     if st.inLocalOpen && !isAllowedInLocalOpen(&st, &name) {
         return typeError(st, catSStr(catStrS("cannot call ", clone(name)), " inside a local(...) invariant block (must be non-reentrant)"));
     };
@@ -118,6 +142,10 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     while i < size(vars) [{ affirm i >= 0; }] shrinks size(vars) - i {
         if i < size(tm.sizes) { sizeVars.push(get(vars, i)); } else { typeVars.push(get(vars, i)); };
         i = i + 1;
+    };
+    if lexicalPat >= 0 || st.defState.traitWrappers.contains(&st.current) {
+        st = bindLexicalSelf(st, &name, lexicalPat, &tm.sizes, &sizeVars, &tm.types, &typeVars);
+        if st.status != 0 { return st; };
     };
     si = 0;
     while si < size(seedTys) && si < size(&typeVars) [{ affirm si >= 0; }] shrinks size(seedTys) - si {

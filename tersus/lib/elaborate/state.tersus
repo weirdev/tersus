@@ -191,21 +191,29 @@ fn emptyHeaderScope() -> HeaderScope ~ {
 };
 struct ImplWitness { pub pattern: ImplArgs, pub scope: HeaderScope };
 impl Clone for ImplWitness { };
+struct HeaderRequest { pub source: Int, pub receiver: Int, pub methods: List<Int>, pub scope: HeaderScope };
+impl Clone for HeaderRequest { };
 struct ImplHeaders {
+    pub lexicalSelfTy: Int,
+    pub lexicalImplTrait: String,
+    pub headerSystem: Int, pub headerScoped: Int,
     pub packageOrder: Bool,
     pub nextOriginId: Int,
     pub receivers: HashMap<Int, Int>,
     pub pending: List<(ImplHeader, HeaderScope)>,
     pub witnesses: List<(ImplHeader, ImplWitness)>,
-    pub pendingTargets: HashSet<String>,
+    pub packageStmts: Int,
+    pub collectingHeaders: Bool,
+    pub requests: List<HeaderRequest>,
     pub records: List<ImplHeader>,
     pub originMods: HashMap<String, List<Int>>,
-    pub inherent: HashMap<(String, String), Int>,
+    pub inherent: HashMap<String, List<Int>>,
+    pub byTarget: HashMap<String, Int>,
     pub nominal: HashSet<String>,
 };
 impl Clone for ImplHeaders { };
 fn emptyImplHeaders() -> ImplHeaders ~ {
-    return ImplHeaders { packageOrder: false, nextOriginId: 0, receivers: HashMap::new(), pending: [], witnesses: [], pendingTargets: HashSet::new(), records: [], originMods: HashMap::new(), inherent: HashMap::new(), nominal: HashSet::new() };
+    return ImplHeaders { headerSystem: 0 - 1, headerScoped: 0 - 1, lexicalSelfTy: 0 - 1, lexicalImplTrait: String::new(), packageOrder: false, nextOriginId: 0, receivers: HashMap::new(), pending: [], witnesses: [], packageStmts: 0 - 1, collectingHeaders: false, requests: [], records: [], originMods: HashMap::new(), inherent: HashMap::new(), byTarget: HashMap::new(), nominal: HashSet::new() };
 };
 fn implModuleKey(pkg: &String, modu: &String) -> String ~ {
     out = String { bytes: List::withCapacity(size(&pkg.bytes) + size(&modu.bytes) + 1) };
@@ -264,7 +272,8 @@ fn emptyBoundsResult() -> BoundsResult ~ { return BoundsResult { bounds: [], pro
 struct Template {
     pub bounds: List<BoundInfo>, pub projEqs: List<ProjEq>, pub constEqs: List<ConstEq>, pub params: List<String>, pub ptys: List<Int>, pub rty: Int,
     pub sizes: List<String>, pub types: List<String>, pub from: List<String>, pub ins: Int, pub outs: Int, pub term: Int, pub body: Int,
-    pub boundsNode: Int, pub whereNode: Int, pub paramsNode: Int, pub sigNode: Int, pub retNode: Int
+    pub boundsNode: Int, pub whereNode: Int, pub paramsNode: Int, pub sigNode: Int, pub retNode: Int,
+    pub lexicalSelfTy: Int, pub lexicalImplTrait: String
 };
 impl Clone for Template { };
 
@@ -336,7 +345,7 @@ fn noPackTuples() -> PackTupleInfo ~ {
     return PackTupleInfo { results: [], varNames: [], varLos: [], nodeIds: [], nodeLos: [] };
 };
 
-struct ConstInfo { pub ty: Int, pub tyNode: Int, pub valNode: Int, pub hasInt: Bool, pub intVal: Int, pub isPub: Bool };
+struct ConstInfo { pub selfPatTy: Int, pub ty: Int, pub tyNode: Int, pub valNode: Int, pub hasInt: Bool, pub intVal: Int, pub isPub: Bool };
 impl Clone for ConstInfo { };
 
 struct ConstFnInfo { pub params: List<String>, pub body: Int };
@@ -662,6 +671,17 @@ struct St {
 // A copy of the checker state for a loop's speculative round. It is not St's Clone: that clone has to prove
 // `return = self` over every field at once, which no goal slice holds
 fn copyState(st: &St) -> St ~ {
+    headers = emptyImplHeaders();
+    // A speculative argument can contain Self::m even before its impl header is finalized.
+    headers.headerSystem = st.implHeaders.headerSystem;
+    headers.headerScoped = st.implHeaders.headerScoped;
+    headers.lexicalSelfTy = st.implHeaders.lexicalSelfTy;
+    headers.lexicalImplTrait = clone(st.implHeaders.lexicalImplTrait);
+    if st.implHeaders.lexicalSelfTy >= 0 {
+        headers.byTarget = clone(st.implHeaders.byTarget);
+        headers.records = clone(st.implHeaders.records);
+        headers.pending = clone(st.implHeaders.pending);
+    };
     return St {
         nodes: clone(st.nodes),
         tys: clone(st.tys),
@@ -729,7 +749,7 @@ fn copyState(st: &St) -> St ~ {
         derivedFns: clone(st.derivedFns),
         inTrait: clone(st.inTrait),
         assoc: clone(st.assoc),
-        implHeaders: emptyImplHeaders(),
+        implHeaders: headers,
         implArgs: clone(st.implArgs),
         implBounds: clone(st.implBounds),
         implBoundsNodes: clone(st.implBoundsNodes),
@@ -3054,7 +3074,7 @@ fn resolveShorthandConstTrait(st: &St, selfTy: Int, cname: &String) -> TraitLook
     };
     if size(st.currentImplTrait.bytes) > 0 {
         h = headOwnerOfTy(st, sr);
-        isCurSelfC = (sx.kind != TyKind::Param && (h = st.currentImplOwner || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))))
+        isCurSelfC = (sx.kind != TyKind::Param && ((size(h.bytes) > 0 && h = st.currentImplOwner) || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))))
             || isCurrentBlanketSelfParam(st, sr);
         if isCurSelfC {
             baseCur = baseNameOf(&st.currentImplTrait).toString();
@@ -3509,6 +3529,63 @@ fn namedSizeValue(st: &St, name: &String) -> Int ~ {
     if (*ci).hasInt { return (*ci).intVal; };
     return 0 - 1;
 };
+fn inherentConstApplies(st: &St, pat: Int, actual: Int) -> Bool ~ {
+    return pat < 0 || actual < 0 || sameTy(st, pat, actual) || lexicalMatchesHeader(st, pat, 0 - 1, actual);
+};
+// A static Self call has no receiver argument to check a deferred match against.
+fn lexicalHeaderKnown(st: &St, t: Int, depth: Int, pending: Int, needsProbe: &mut Bool) -> Bool ~ {
+    r = resolve(st, t);
+    if depth >= 32 || r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    k = (*x).kind;
+    if k = TyKind::Var || k = TyKind::SizeVar || k = TyKind::IfaceVar { return false; };
+    if k = TyKind::Proj || k = TyKind::SizeAssoc { *needsProbe = true; };
+    // A pending size name outside the header scope is a constant, not a binder.
+    if k = TyKind::SizeParam && pending >= 0 && pending < size(&st.implHeaders.pending) && indexIn(&get(st.implHeaders.pending, pending).1.sizes, &(*x).name) < 0 { return false; };
+    for a in &(*x).args { if !lexicalHeaderKnown(st, a, depth + 1, pending, needsProbe) { return false; }; };
+    return true;
+};
+// Bind the inputs first: a projected slot may precede the argument that determines it.
+fn lexicalInputs(st: &St, pat: Int, actual: Int, pairs: &mut List<(Int, Int)>) -> Int writes(pairs) ~ {
+    k = kindOf(st, pat);
+    if k = TyKind::Param || k = TyKind::SizeParam || k = TyKind::IfaceParam || k = TyKind::RegionParam || k = TyKind::LifetimeParam || k = TyKind::Var || k = TyKind::SizeVar || k = TyKind::IfaceVar || k = TyKind::RegionVar || k = TyKind::LifetimeVar {
+        pairs.push((pat, actual));
+    } else if k = kindOf(st, actual) {
+        for i in 0..argsLen(st, pat) {
+            if i < argsLen(st, actual) {
+                d = lexicalInputs(st, argAt(st, pat, i), argAt(st, actual, i), pairs);
+            };
+        };
+    };
+    return 0;
+};
+fn lexicalMatchesHeader(st: &St, pat: Int, pi: Int, actual: Int) -> Bool ~ {
+    if pat < 0 || actual < 0 { return false; };
+    // Structural matches need neither speculative normalization nor its recursion cap.
+    if pi < 0 && matchTyPat(st, pat, actual, [], [], st.implHeaders.headerSystem, st.implHeaders.headerScoped).ok { return true; };
+    needsProbe = false;
+    if !lexicalHeaderKnown(st, pat, 0, pi, &mut needsProbe) || !lexicalHeaderKnown(st, actual, 0, 0 - 1, &mut needsProbe) { return false; };
+    if pi >= 0 && matchTyPat(st, pat, actual, [], [], st.implHeaders.headerSystem, st.implHeaders.headerScoped).ok { return true; };
+    if !needsProbe { return false; };
+    // Size normalization can look up this same inherent constant again.
+    key = catStrS("$header:", intText(pat));
+    if indexIn(&st.constEvalStack, &key) >= 0 { return false; };
+    probe = copyState(st);
+    probe.constEvalStack.push(key);
+    let pairs: List<(Int, Int)> = [];
+    d = lexicalInputs(st, pat, actual, &mut pairs);
+    names = [];
+    vals = [];
+    for p in &pairs {
+        n = nameOf(st, p.0);
+        names.push(patBindKey(kindOf(st, p.0), &n));
+        vals.push(p.1);
+    };
+    header = substAssocTyIn(&mut probe, pat, &names, &vals);
+    lhs = normalizeTyIn(&mut probe, header);
+    rhs = normalizeTyIn(&mut probe, actual);
+    return probe.status = 0 && lexicalHeaderKnown(&probe, lhs, 0, 0 - 1, &mut needsProbe) && lexicalHeaderKnown(&probe, rhs, 0, 0 - 1, &mut needsProbe) && sameTy(&probe, lhs, rhs);
+};
 fn normalizeSizeIn(st: &mut St, s: Int) -> Int writes(st) ~ {
     r = resolve(st, s);
     x = tyAt(st, r);
@@ -3610,7 +3687,15 @@ fn normalizeSizeIn(st: &mut St, s: Int) -> Int writes(st) ~ {
             icIdx = st.consts.lookupIndex(&inhKey);
             if icIdx >= 0 {
                 ci = st.consts.valueRefAt(icIdx);
-                if (*ci).hasInt && (*ci).intVal >= 0 { iv = (*ci).intVal; return sizeConstIn(st, iv); };
+                if (*ci).hasInt && (*ci).intVal >= 0 {
+                    iv = (*ci).intVal;
+                    pat = (*ci).selfPatTy;
+                    if argsLen(st, selfN) > 0 && !inherentConstApplies(st, pat, selfN) {
+                        dErr = typeErrorIn(st, catStrS("inherent constant does not apply to this Self: ", &inhKey));
+                        return st.ty;
+                    };
+                    return sizeConstIn(st, iv);
+                };
             };
         };
         if size(trName.bytes) > 0 {
@@ -3869,7 +3954,7 @@ fn resolveShorthandProjTrait(st: &mut St, selfTy: Int, assoc: &String, stack: &L
     };
     if size(st.currentImplTrait.bytes) > 0 {
         h = headOwnerOfTy(st, sr);
-        isCurSelfP = (sx.kind != TyKind::Param && (h = st.currentImplOwner || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))))
+        isCurSelfP = (sx.kind != TyKind::Param && ((size(h.bytes) > 0 && h = st.currentImplOwner) || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))))
             || isCurrentBlanketSelfParam(st, sr);
         if isCurSelfP {
             baseCur = baseNameOf(&st.currentImplTrait).toString();

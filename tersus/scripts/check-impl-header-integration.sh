@@ -42,9 +42,9 @@ for arg in 'fn(Int) -> Int' '(fn(Int) -> Int, Int)'; do
     printf 'pub struct Packet<T, n> { pub cells: Array<T, n> };\nimpl Packet<%s, 3> { fn pick() -> Int { return 7; }; };\n' "$arg" > "$tmp/app/lib/packet.tersus"
     printf 'import app::lib::packet { Packet };\nreturn Packet::pick();\n' > "$tmp/app/main.tersus"
     "$compiler" --package-root "app=$tmp/app" mir "$tmp/app/main.tersus" > "$tmp/imported.mir"
-    grep -F 'call const fn "<app$lib$packet$Packet>::pick" 0 ' "$tmp/imported.mir"
+    grep -F 'call const fn "<app$lib$packet$Packet$$sz$3>::pick" 0 ' "$tmp/imported.mir"
     sed 's/pub //g' "$tmp/app/lib/packet.tersus" > "$tmp/local.tersus"
     printf 'return Packet::pick();\n' >> "$tmp/local.tersus"
     "$compiler" mir "$tmp/local.tersus" > "$tmp/local.mir"
-    grep -F 'call const fn "<Packet>::pick" 0 ' "$tmp/local.mir"
+    grep -F 'call const fn "<Packet$$sz$3>::pick" 0 ' "$tmp/local.mir"
 done

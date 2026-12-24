@@ -6,12 +6,12 @@ import std::core::storage { listPopValue };
 import std::core::types { Option };
 import data::arena::arena { remapNode, reorderArena, reorderArenaMappedDag };
 import data::ast::ast { AstArgs, AstElaborated, AstEntries, AstEntry, AstInterface, AstNode, AstOptExpr, AstOptName, AstOptNames, AstOptTermination, AstOptType, AstProgram, AstStatement, AstTermination, printAst };
-import data::codec::codec { catStrS, catSStr, Lifetime, Parsed, Token, Type, catStrings, done, intAt, pushIntDigits, pushQuotedBytes, tokenize };
+import data::codec::codec { typeAt, catStrS, catSStr, Lifetime, Parsed, Token, Type, catStrings, done, intAt, pushIntDigits, pushQuotedBytes, tokenize };
 import data::reader::reader { nodeConsPair, parseAstLines, readAstRecords, readRecord, readRecords };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 import elaborate::asyncfn { asyncOptionTypeName, attrsHaveAsync, isAsyncDecl, preRegisterAsyncFn, preRegisterAsyncFnWith };
 import elaborate::dyn { ensureAllDynVTables };
-import elaborate::traits { asyncSpecPredSpec, argListOfIn, matchesImplFunctionName, recordImplHeaderWithKey, sameImplPattern, verifyImplWitnesses };
+import elaborate::traits { asyncSpecPredSpec, argListOfIn, implFunctionPart, inherentTargetName, isInherentOrigin, matchesImplFunctionName, recordImplHeaderWithKey, sameImplPattern, verifyImplWitnesses };
 import elaborate::state { resolve, tyAt, isTypeName, isRegion, isSizeArgument, isLifetime, isInterface, floatNameOfTy, isWordTypeName, isFloatTypeName };
 import elaborate::builtintable { defaultBuiltinTable };
 import elaborate::builtins { loadBuiltins };
@@ -123,7 +123,7 @@ fn appendInterface(st: St, iface: &AstProgram) -> St ~ {
 // Records the DefState names of the impl function an interface assoc entry declares for a trait origin. fnTargetName
 // stays with the imported DefEntry: isCloneImplFn reads it to treat Clone impls as ones this unit checks.
 fn noteAssocImplFn(st: &mut St, owner: &String, origin: &String, method: &String) -> Int writes(st) ~ {
-    if size(&origin.bytes) = 0 { return 0; };
+    if isInherentOrigin(origin) { return 0; };
     implName = implFunctionName(owner, origin, method);
     baseTr = baseNameOf(origin).toString();
     st.defState.traitImplFns.insertBorrowed(&implName);
@@ -438,7 +438,7 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
                         tmFrom = takeNames(&mut st);
                     };
                 };
-                tm = Template { bounds: bounds, projEqs: tEqs, constEqs: tConstEqs, params: fsParams, ptys: fsPtys, rty: fsRty, sizes: fsSizes, types: fsTypes, from: tmFrom, ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: base + tme.bs, whereNode: tWhNode, paramsNode: base + tme.ps, sigNode: base + tme.sig, retNode: base + tme.ret };
+                tm = Template { bounds: bounds, projEqs: tEqs, constEqs: tConstEqs, params: fsParams, ptys: fsPtys, rty: fsRty, sizes: fsSizes, types: fsTypes, from: tmFrom, ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: base + tme.bs, whereNode: tWhNode, paramsNode: base + tme.ps, sigNode: base + tme.sig, retNode: base + tme.ret, lexicalSelfTy: 0 - 1, lexicalImplTrait: String::new() };
                 if size(tm.from) > 0 { st = putRefResult(st, clone(name), clone(tm.params), clone(tm.from)); };
                 tmInsOut = extractInsOutlives(nodes, tme.ins);
                 if size(&tmInsOut.ltReqs) > 0 && !st.fnLtRequires.contains(&name) { st.fnLtRequires.insert(clone(name), tmInsOut.ltReqs); };
@@ -481,6 +481,23 @@ fn loadInterfaceConsts(st: St, nodes: &List<AstNode>, constsNode: Int, base: Int
             cTrait = nameText(nodes, ce.a);
             cOwner = nameText(nodes, ce.b);
             cName = nameText(nodes, ce.n);
+            selfPat = 0 - 1;
+            if size(&cTrait.bytes) = 0 && size(&cOwner.bytes) > 0 {
+                sep = cOwner.find(toByte(9), 0);
+                if sep > 0 && sep < size(&cOwner.bytes) {
+                    encoded = cOwner.slice(sep + 1, size(&cOwner.bytes));
+                    cOwner = cOwner.slice(0, sep);
+                    toks = tokenize(&encoded);
+                    if toks.out is Option::None { return notModelled(st, String::fromStr("invalid inherent const receiver")); };
+                    tv = (toks.out as Option::Some).value;
+                    if size(&tv) = 0 { return notModelled(st, String::fromStr("missing inherent const receiver")); };
+                    receiver = typeAt(&tv, 0);
+                    if receiver.out is Option::None || receiver.pos != size(&tv) { return notModelled(st, String::fromStr("invalid inherent const receiver type")); };
+                    selfPat = fromCodec(&mut st, &(receiver.out as Option::Some).value);
+                    if st.status != 0 { return st; };
+                    if headOwnerOfTy(&st, selfPat) != cOwner { return notModelled(st, String::fromStr("inconsistent inherent const owner")); };
+                };
+            };
             tyC = codecTypeAt(nodes, ce.ty);
             cTyId = fromCodec(&mut st, &tyC);
             valAbs = base + ce.val;
@@ -490,7 +507,7 @@ fn loadInterfaceConsts(st: St, nodes: &List<AstNode>, constsNode: Int, base: Int
             if size(cTrait.bytes) = 0 {
                 fullK = if size(cOwner.bytes) > 0 { catStrings(catSStr(clone(cOwner), "::"), clone(cName)) } else { clone(cName) };
                 if !HashMap::contains(&st.consts, &fullK) {
-                    st.consts.insert(fullK, ConstInfo { ty: cTyId, tyNode: base + ce.ty, valNode: valAbs, hasInt: hasI, intVal: iv, isPub: true });
+                    st.consts.insert(fullK, ConstInfo { selfPatTy: selfPat, ty: cTyId, tyNode: base + ce.ty, valNode: valAbs, hasInt: hasI, intVal: iv, isPub: true });
                 };
             } else {
                 selfPatId = 0 - 1;
@@ -1201,7 +1218,7 @@ fn checkHeaderDeclarations(st: &St, nodes: &List<AstNode>, v: &AstInterface, hea
             if impls.lookupIndex(StrPair { a: (*h).traitSpec.asStr(), b: (*h).owner.asStr() }) >= 0 { return String::fromStr("invalid trait impl header"); };
             impls.insert((clone((*h).traitSpec), clone((*h).owner)), i);
         } else {
-            if !matchesImplFunctionName((*h).target.asStr(), (*h).owner.asStr(), (*h).traitSpec.asStr(), (*h).method.asStr()) || methods.contains(&(*h).target) { return catStrS("invalid impl method header: ", clone((*h).target)); };
+            if methods.contains(&(*h).target) || (hasTrait && !matchesImplFunctionName((*h).target.asStr(), (*h).owner.asStr(), (*h).traitSpec.asStr(), (*h).method.asStr())) { return catStrS("invalid impl method header: ", clone((*h).target)); };
             if hasTrait {
                 jIdx = impls.lookupIndex(StrPair { a: (*h).traitSpec.asStr(), b: (*h).owner.asStr() });
                 if jIdx < 0 { return String::fromStr("missing trait impl header"); };
@@ -1213,6 +1230,12 @@ fn checkHeaderDeclarations(st: &St, nodes: &List<AstNode>, v: &AstInterface, hea
                     if i < size(&methodReq) { methodReq.set(i, true); reqRemaining = reqRemaining + 1; };
                 };
             } else {
+                if !(*h).target.startsWith("<") || !implFunctionPart(&(*h).target).sameString(&(*h).method) {
+                    return catStrS("invalid impl method header: ", clone((*h).target));
+                };
+                if (*h).target != inherentTargetName(st, &(*h).owner, (*h).pattern.ty, &(*h).method) {
+                    return catStrS("inconsistent impl header target: ", clone((*h).target));
+                };
                 if i < size(&methodReq) { methodReq.set(i, true); reqRemaining = reqRemaining + 1; };
             };
             methods.insert(clone((*h).target), i);
@@ -1242,8 +1265,9 @@ fn checkHeaderDeclarations(st: &St, nodes: &List<AstNode>, v: &AstInterface, hea
                                 dClr = buf.clear();
                                 dB0 = buf.pushByte(toByte(60));
                                 dB1 = buf.pushStrView(ownerCs.asStr());
+                                inherent = specCs.asStr().bytes.len = 0 || specCs.asStr().startsWith("$$sz$");
                                 if specCs.asStr().bytes.len > 0 {
-                                    dB2 = buf.pushStrView(" as ");
+                                    if !inherent { dB2 = buf.pushStrView(" as "); };
                                     dB3 = buf.pushStrView(specCs.asStr());
                                 };
                                 dB4 = buf.pushStrView(">::");
@@ -1256,7 +1280,7 @@ fn checkHeaderDeclarations(st: &St, nodes: &List<AstNode>, v: &AstInterface, hea
                                         reqRemaining = reqRemaining - 1;
                                     };
                                 };
-                                if specCs.asStr().bytes.len = 0 {
+                                if inherent {
                                     if mIdx < 0 { return String::fromStr("missing inherent impl header"); };
                                 } else {
                                     if impls.lookupIndex(StrPair { a: specCs.asStr(), b: ownerCs.asStr() }) < 0 { return catStrS("missing trait impl header: ", specCs.intoOwned()); };
@@ -1495,6 +1519,24 @@ fn loadImplHeaders(st: St, nodes: &List<AstNode>, v: &AstInterface, base: Int, c
     return st;
 };
 
+fn mergeContextNames(dst: &mut HashSet<String>, src: &HashSet<String>) -> Int writes(dst) ~ {
+    for i in 0..src.size() {
+        if i < src.size() {
+            k = src.elementRef(i);
+            if canonicalName(k) { dst.insertBorrowed(k); };
+        };
+    };
+    return 0;
+};
+fn mergeContextNameLists(dst: &mut HashMap<String, List<String>>, src: &HashMap<String, List<String>>) -> Int writes(dst) ~ {
+    for i in 0..src.size() {
+        if i < src.size() {
+            e = src.entryRef(i);
+            if canonicalName(&(*e).key) && !dst.contains(&(*e).key) { dst.insert(clone((*e).key), clone((*e).value)); };
+        };
+    };
+    return 0;
+};
 // What a module the module does not import declares under canonical names (its types, traits and impls), which the
 // signature and bounds of a function with bounds it calls may name: a call of one is checked against them, and nothing
 // is made visible by a name the module can write (its functions and associated functions are not taken; its canonical
@@ -1544,7 +1586,7 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     for i in 0..st.fns.size() { if i < st.fns.size() { e = st.fns.entryRef(i); if canonicalName(&(*e).key) { fns.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
     for i in 0..st.fnLtRequires.size() { if i < st.fnLtRequires.size() { e = st.fnLtRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnLtRequires, &(*e).key) { fnLtRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.fnTyRequires.size() { if i < st.fnTyRequires.size() { e = st.fnTyRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnTyRequires, &(*e).key) { fnTyRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.types.size() { if i < st.types.size() { e = st.types.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&types, &(*e).key) { types.insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMergetypes = mergeContextNameLists(&mut types, &st.types);
     for i in 0..st.ctors.size() { if i < st.ctors.size() { e = st.ctors.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&ctors, &(*e).key) { ctors.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.generics.size() {
         if i < st.generics.size() {
@@ -1576,13 +1618,13 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
             };
         };
     };
-    for i in 0..st.linearTypes.size() { if i < st.linearTypes.size() { k = st.linearTypes.elementRef(i); if canonicalName(k) { linearTypes.insert(clone(*k)); }; }; };
-    for i in 0..st.ghostTypes.size() { if i < st.ghostTypes.size() { k = st.ghostTypes.elementRef(i); if canonicalName(k) { ghostTypes.insert(clone(*k)); }; }; };
-    for i in 0..st.ghostFns.size() { if i < st.ghostFns.size() { k = st.ghostFns.elementRef(i); if canonicalName(k) { ghostFns.insert(clone(*k)); }; }; };
-    for i in 0..st.drops.size() { if i < st.drops.size() { k = st.drops.elementRef(i); if canonicalName(k) { drops.insert(clone(*k)); }; }; };
-    for i in 0..st.traits.size() { if i < st.traits.size() { k = st.traits.elementRef(i); if canonicalName(k) { traits.insert(clone(*k)); }; }; };
+    dMergelinearTypes = mergeContextNames(&mut linearTypes, &st.linearTypes);
+    dMergeghostTypes = mergeContextNames(&mut ghostTypes, &st.ghostTypes);
+    dMergeghostFns = mergeContextNames(&mut ghostFns, &st.ghostFns);
+    dMergedrops = mergeContextNames(&mut drops, &st.drops);
+    dMergetraits = mergeContextNames(&mut traits, &st.traits);
     for i in 0..st.traitFns.size() { if i < st.traitFns.size() { e = st.traitFns.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitFns, &(*e).key) { traitFns.insert(clone((*e).key), clone((*e).value)); }; }; };
-    for i in 0..st.traitParams.size() { if i < st.traitParams.size() { e = st.traitParams.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitParams, &(*e).key) { traitParams.insert(clone((*e).key), clone((*e).value)); }; }; };
+    dMergetraitParams = mergeContextNameLists(&mut traitParams, &st.traitParams);
     for i in 0..st.traitSupers.size() { if i < st.traitSupers.size() { e = st.traitSupers.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitSupers, &(*e).key) { traitSupers.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.traitWhere.size() { if i < st.traitWhere.size() { e = st.traitWhere.entryRef(i); if canonicalName(&(*e).key) { traitWhere.insertIfAbsent(clone((*e).key), (*e).value); }; }; };
     for i in 0..st.traitAssocTypes.size() { if i < st.traitAssocTypes.size() { e = st.traitAssocTypes.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&traitAssocTypes, &(*e).key) { traitAssocTypes.insert(clone((*e).key), clone((*e).value)); }; }; };
@@ -2163,6 +2205,7 @@ fn extractFinalUnitPayload(st: St, unitPkg: String, unitModu: String, hasModule:
     iface = noProgram(String::fromStr("interface"));
     if extracting {
         st.implHeaders.inherent = HashMap::new();
+        st.implHeaders.byTarget = HashMap::new();
         let elaborated: List<Int> = [];
         for gi in 0..size(&st.genericOut) {
             gid = get(&st.genericOut, gi);
@@ -2236,6 +2279,7 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
     if !prepared.ok { st = unresolvedState(st, prepared.msg); };
     st = localScopes(st, &stmts);
     scopedStmts = listItems(&st.nodes, st.nid);
+    if st.implHeaders.packageOrder { st.implHeaders.packageStmts = st.nid; };
     ln0 = HashMap::new(); st.localNames = ln0;
     st = loadBuiltins(st, table);
     if st.status != 0 { return failedUnit(&mut st, unit.extracting); };
@@ -2329,6 +2373,7 @@ fn elaborateUnit(table: &AstProgram, pkg: &Pkg, unit: Unit) -> Answer ~ {
         if st.status = 0 { st = gatherSignatures(st, &stmts); };
         if st.status = 0 { st = collectExplicitExactEq(st, &scopedStmts); };
         if st.status = 0 { st = checkStatements(st, true, &scopedStmts); };
+        st.implHeaders.packageStmts = 0 - 1;
         if st.status = 0 { st = finishImplHeaders(st); };
         st.implHeaders.receivers = HashMap::new();
         if st.status = 0 { st = drainPendingOutlives(st); };

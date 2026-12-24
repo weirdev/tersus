@@ -213,6 +213,35 @@ fn mapExtendDeclAttrs(m: &mut HashMap<String, List<DeclAttr>>, targetName: &Stri
     };
     return 0;
 };
+fn unwrappedStatement(st: &St, s: Int) -> AstStatement ~ {
+    stmt = stmtOf(st, s);
+    if stmt is AstStatement::AttrDef { return unwrappedStatement(st, (stmt as AstStatement::AttrDef).s); };
+    if stmt is AstStatement::WhereDef { return unwrappedStatement(st, (stmt as AstStatement::WhereDef).s); };
+    if stmt is AstStatement::BoundedDef { return unwrappedStatement(st, (stmt as AstStatement::BoundedDef).s); };
+    return stmt;
+};
+fn checkHeaderProviders(st: St, stmts: &List<Int>, startTy: Int) -> St ~ {
+    let constFns: HashSet<String> = HashSet::new();
+    for s in stmts {
+        marker = stmtOf(&st, s);
+        if marker is AstStatement::ConstFnDef { constFns.insert(nameText(&st.nodes, (marker as AstStatement::ConstFnDef).n)); };
+    };
+    started = false;
+    for s in stmts {
+        item = unwrappedStatement(&st, s);
+        if item is AstStatement::ImplDef && (item as AstStatement::ImplDef).ty = startTy { started = true; };
+        provider = item is AstStatement::ImplDef || item is AstStatement::ConstDef || item is AstStatement::ConstFnDef;
+        if started && item is AstStatement::Assign {
+            name = nameText(&st.nodes, (item as AstStatement::Assign).n);
+            provider = constFns.contains(&name);
+        };
+        if started && provider {
+            st = checkItem(st, true, s);
+            if st.status != 0 { return st; };
+        };
+    };
+    return st;
+};
 fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     if top && st.trialLent { st.status = 0 - 2; return st; };
     stmt = stmtOf(st, s);
@@ -810,7 +839,7 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     valNode = st.nid;
     hasI = ev.val is ConstVal::CVInt;
     iv = if ev.val is ConstVal::CVInt { (ev.val as ConstVal::CVInt).v } else { 0 };
-    st.consts.insert(clone(cname), ConstInfo { ty: cty, tyNode: tyNode, valNode: valNode, hasInt: hasI, intVal: iv, isPub: isPub });
+    st.consts.insert(clone(cname), ConstInfo { selfPatTy: 0 - 1, ty: cty, tyNode: tyNode, valNode: valNode, hasInt: hasI, intVal: iv, isPub: isPub });
     if hasI && iv >= 0 { st.hasProjections = true; };
     if size(&st.constEvalStack) > 0 { st.constEvalStack.pop(); };
     initName = catStrS("$const_init$", clone(cname));
@@ -935,16 +964,17 @@ fn exprRefFreeReturn(st: St, e: Int) -> St ~ {
     if !cOk { st.ok = false; return st; };
     if biPrim(&cBi, AstPrim::Trap) { st.ok = true; return st; };
     if !biIsCtor(&cBi) { st.ok = false; return st; };
+    savedNames = mem::replace(&mut st.names, []);
     for a in &cArgs {
         st = inferExpr(st, a);
-        if st.status != 0 { st.ok = false; return st; };
+        if st.status != 0 { st.names = savedNames; st.ok = false; return st; };
         aty = head(&st.te.types);
         k = kindOf(st, aty);
-        if k = TyKind::Ref || k = TyKind::MutRef { st.ok = false; return st; };
+        if k = TyKind::Ref || k = TyKind::MutRef { st.names = savedNames; st.ok = false; return st; };
         st = holdsRef(st, aty);
-        if st.status != 0 || st.ok { st.ok = false; return st; };
+        if st.status != 0 || st.ok { st.names = savedNames; st.ok = false; return st; };
     };
-    st.ok = true; return st;
+    st.names = savedNames; st.ok = true; return st;
 };
 fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
     if st.ret >= 0 { st = inferExpected(st, String::fromStr("returned value"), st.ret, e, true); } else { st = inferExpr(st, e); };
@@ -986,8 +1016,9 @@ fn checkStatementReturn(st: St, s: Int, e: Int) -> St ~ {
                         st = exprRefFreeReturn(st, texpr.node);
                         if st.status != 0 { return st; };
                         if st.ok { allFrom = true; };
+                    } else {
+                        for o in &st.names { root = declaredOrigin(st, o); if indexIn(&st.resultFrom, &root) < 0 { allFrom = false; }; };
                     };
-                    for o in &st.names { root = declaredOrigin(st, o); if indexIn(&st.resultFrom, &root) < 0 { allFrom = false; }; };
                 };
                 if !allFrom {
                     functionName = clone(st.current);
