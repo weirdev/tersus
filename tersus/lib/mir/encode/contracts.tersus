@@ -1,7 +1,7 @@
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::ast::ast { AstExpression, AstNode, AstProof, AstRel, AstRule, AstStatement, AstStatements, AstValidation, AstValidations };
+import data::ast::ast { AstExpression, AstName, AstNode, AstProof, AstRel, AstRule, AstStatement, AstStatements, AstValidation, AstValidations };
 import data::codec::codec { Token };
 import data::reader::reader { nameValue, transportNames };
 import data::validator::validator { ExecutionStep };
@@ -1338,4 +1338,629 @@ fn functionRequiresContractWithDefs(penv: &ProgramEnv, root: Int, input: RuleSta
 fn calleeEnsuresContractWithDefs(penv: &ProgramEnv, entryDefs: &List<EnvEntry>, ensuresRoot: Int, input: RuleState) -> ContractSectionResult ~ {
     ensEnv = applyEntryContractDefs(penv, input.env, entryDefs);
     return functionContractWithDefs(penv, ensuresRoot, true, RuleState { ok: input.ok, extra: input.extra, steps: input.steps, state: input.state, env: ensEnv, nextLocal: input.nextLocal });
+};
+
+// D1b: Noncircular proof-rule dependency graph, well-founded rank certification,
+// and cycle-impossibility proofs covering inputs, bodies, and outputs of every
+// nontrusted (`proof`, `hasBody == true`) rule.
+
+fn ruleIndexSize(nameIdx: &HashMap<String, Int>) -> Int [{ }] [{ }] {
+    return nameIdx.size();
+};
+
+fn lookupRuleNameIndex(nameIdx: &HashMap<String, Int>, name: &String) -> Int [{ }] [{ }] {
+    pos = nameIdx.lookupIndex(name);
+    if pos < 0 { return -1; };
+    return *nameIdx.valueRefAt(pos);
+};
+
+fn verifyNameIndex(names: &List<String>, nameIdx: &HashMap<String, Int>) -> Bool [{ }] [{
+    affirm return = true => ruleIndexSize(nameIdx) = size(names);
+    affirm forall j in 0..size(names): return = true => lookupRuleNameIndex(nameIdx, get(names, j)) = j;
+}] {
+    n = size(names);
+    if ruleIndexSize(nameIdx) != n { return false; };
+    i = 0;
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm n = size(names);
+        affirm ruleIndexSize(nameIdx) = n;
+        affirm forall j in 0..i: lookupRuleNameIndex(nameIdx, get(names, j)) = j;
+    }] shrinks n - i {
+        if lookupRuleNameIndex(nameIdx, &get(*names, i)) != i { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn astNameEquals(nodes: &List<AstNode>, start: Int, target: &String) -> Bool [{ }] [{ }] {
+    id = start;
+    pos = 0;
+    tLen = size(&target.bytes);
+    fuel = size(nodes);
+    while fuel > 0 [{
+        affirm fuel >= 0;
+        affirm pos >= 0;
+        affirm pos <= tLen;
+        affirm tLen = size(target.bytes);
+    }] shrinks fuel {
+        if id < 0 || id >= size(nodes) { return pos = tLen; };
+        match &get(*nodes, id) {
+            AstNode::Name { value: nv } => {
+                match nv {
+                    AstName::End => { return pos = tLen; },
+                    AstName::Part { text: text, tail: tail } => {
+                        pLen = size(&text.bytes);
+                        if pos + pLen > tLen { return false; };
+                        bi = 0;
+                        while bi < pLen [{
+                            affirm bi >= 0;
+                            affirm bi <= pLen;
+                            affirm pLen = size(text.bytes);
+                            affirm pos >= 0;
+                            affirm pos + pLen <= tLen;
+                            affirm tLen = size(target.bytes);
+                        }] shrinks pLen - bi {
+                            if get(&text.bytes, bi) != get(&target.bytes, pos + bi) { return false; };
+                            bi = bi + 1;
+                        };
+                        pos = pos + pLen;
+                        id = tail;
+                    },
+                };
+            },
+            _ => { return pos = tLen; },
+        };
+        fuel = fuel - 1;
+    };
+    return pos = tLen;
+};
+
+fn findRuleNameIndexFallback(arena: &List<AstNode>, names: &List<String>, nameId: Int) -> Int [{ }] [{
+    affirm return >= -1;
+    affirm return < size(names);
+}] {
+    n = size(names);
+    i = 0;
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm n = size(names);
+    }] shrinks n - i {
+        if astNameEquals(arena, nameId, &get(*names, i)) { return i; };
+        i = i + 1;
+    };
+    return -1;
+};
+
+fn lookupAstNameIndex(
+    arena: &List<AstNode>,
+    names: &List<String>,
+    nameIdx: &HashMap<String, Int>,
+    nameId: Int
+) -> Int [{ }] [{ }] {
+    if nameId >= 0 && nameId < size(arena) {
+        match &get(*arena, nameId) {
+            AstNode::Name { value: nv } => {
+                match nv {
+                    AstName::Part { text: text, tail: tail } => {
+                        if tail < 0 || tail >= size(arena) {
+                            return lookupRuleNameIndex(nameIdx, text);
+                        };
+                        match &get(*arena, tail) {
+                            AstNode::Name { value: tv } => {
+                                match tv {
+                                    AstName::End => { return lookupRuleNameIndex(nameIdx, text); },
+                                    AstName::Part { text: _, tail: _ } => {
+                                        return findRuleNameIndexFallback(arena, names, nameId);
+                                    },
+                                };
+                            },
+                            _ => { return lookupRuleNameIndex(nameIdx, text); },
+                        };
+                    },
+                    AstName::End => { },
+                };
+            },
+            _ => { },
+        };
+    };
+    empty = String::new();
+    return lookupRuleNameIndex(nameIdx, &empty);
+};
+
+// Mirrors genericClause -> rewriteSteps -> applyUserRewrite on base-arena clauses:
+// -2 on malformed clause/rule node, -1 if non-UserRewrite or trusted/unresolved target,
+// or target index in 0..size(names) via O(1) lookup in nameIdx for a nontrusted (`hasBody == true`) rule.
+fn clauseNontrustedTarget(
+    arena: &List<AstNode>,
+    names: &List<String>,
+    nameIdx: &HashMap<String, Int>,
+    clauseId: Int
+) -> Int [{ }] [{ }] {
+    if clauseId < 0 || clauseId >= size(arena) { return -2; };
+    match &get(*arena, clauseId) {
+        AstNode::Validation { value: v } => {
+            match v {
+                AstValidation::Rewrite { r: ruleId } => {
+                    if ruleId < 0 || ruleId >= size(arena) { return -2; };
+                    match &get(*arena, ruleId) {
+                        AstNode::Rule { value: rv } => {
+                            match rv {
+                                AstRule::UserRewrite { n: nameId, xs: _ } => {
+                                    return lookupAstNameIndex(arena, names, nameIdx, nameId);
+                                },
+                                _ => { return -1; },
+                            };
+                        },
+                        _ => { return -2; },
+                    };
+                },
+                _ => { return -1; },
+            };
+        },
+        _ => { return -2; },
+    };
+};
+
+fn appendClauseDeps(
+    arena: &List<AstNode>,
+    names: &List<String>,
+    nameIdx: &HashMap<String, Int>,
+    fromIdx: Int,
+    clauses: &List<Int>,
+    clauseFrom: &mut List<Int>,
+    clauseIds: &mut List<Int>,
+    edgeFrom: &mut List<Int>,
+    edgeTo: &mut List<Int>
+) -> Bool [{
+    affirm fromIdx >= 0;
+    affirm fromIdx < size(names);
+    affirm size(clauseFrom) = size(clauseIds);
+    affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) >= 0;
+    affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) < size(names);
+    affirm size(edgeFrom) = size(edgeTo);
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) < size(names);
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) < size(names);
+}] [{
+    affirm size(clauseFrom) = size(clauseIds);
+    affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) >= 0;
+    affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) < size(names);
+    affirm size(edgeFrom) = size(edgeTo);
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) < size(names);
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) < size(names);
+}] {
+    m = size(clauses);
+    i = 0;
+    while i < m [{
+        affirm i >= 0;
+        affirm i <= m;
+        affirm m = size(clauses);
+        affirm size(clauseFrom) = size(clauseIds);
+        affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) >= 0;
+        affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) < size(names);
+        affirm size(edgeFrom) = size(edgeTo);
+        affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) >= 0;
+        affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) < size(names);
+        affirm forall e in 0..size(edgeFrom): get(edgeTo, e) >= 0;
+        affirm forall e in 0..size(edgeFrom): get(edgeTo, e) < size(names);
+    }] shrinks m - i {
+        cid = get(clauses, i);
+        clauseFrom.push(fromIdx);
+        clauseIds.push(cid);
+        tgt = clauseNontrustedTarget(arena, names, nameIdx, cid);
+        if tgt < -1 || tgt >= size(names) { return false; };
+        if tgt >= 0 {
+            edgeFrom.push(fromIdx);
+            edgeTo.push(tgt);
+        };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn computeRuleRanks(n: Int, edgeFrom: &List<Int>, edgeTo: &List<Int>) -> List<Int> [{
+    affirm n >= 0;
+    affirm size(edgeFrom) = size(edgeTo);
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) < n;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) < n;
+}] [{ }] {
+    let ranks: List<Int> = [];
+    if n > 0 {
+        m = size(edgeFrom);
+        if m = 0 {
+            i = 0;
+            while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+                ranks.push(0);
+                i = i + 1;
+            };
+        } else {
+            let outDeg: List<Int> = [];
+            let revHead: List<Int> = [];
+            i = 0;
+            while i < n [{
+                affirm i >= 0;
+                affirm i <= n;
+                affirm size(outDeg) = i;
+                affirm size(revHead) = i;
+                affirm size(ranks) = i;
+                affirm forall v in 0..i: get(revHead, v) >= -1;
+                affirm forall v in 0..i: get(revHead, v) < 0;
+            }] shrinks n - i {
+                outDeg.push(0);
+                revHead.push(-1);
+                ranks.push(-1);
+                i = i + 1;
+            };
+            let revFrom: List<Int> = [];
+            let revNext: List<Int> = [];
+            ei = 0;
+            while ei < m [{
+                affirm ei >= 0;
+                affirm ei <= m;
+                affirm m = size(edgeFrom);
+                affirm size(edgeTo) = m;
+                affirm size(outDeg) = n;
+                affirm size(revHead) = n;
+                affirm size(revFrom) = ei;
+                affirm size(revNext) = ei;
+                affirm forall v in 0..n: get(revHead, v) >= -1;
+                affirm forall v in 0..n: get(revHead, v) < ei;
+                affirm forall k in 0..ei: get(revFrom, k) >= 0;
+                affirm forall k in 0..ei: get(revFrom, k) < n;
+                affirm forall k in 0..ei: get(revNext, k) >= -1;
+                affirm forall k in 0..ei: get(revNext, k) < k;
+            }] shrinks m - ei {
+                u = get(edgeFrom, ei);
+                v = get(edgeTo, ei);
+                prevDeg = get(&outDeg, u);
+                outDeg.set(u, prevDeg + 1);
+                prevHead = get(&revHead, v);
+                revFrom.push(u);
+                revNext.push(prevHead);
+                revHead.set(v, ei);
+                ei = ei + 1;
+            };
+            let ready: List<Int> = [];
+            ri = 0;
+            while ri < n [{
+                affirm ri >= 0;
+                affirm ri <= n;
+                affirm size(outDeg) = n;
+            }] shrinks n - ri {
+                if get(&outDeg, ri) = 0 { ready.push(ri); };
+                ri = ri + 1;
+            };
+            nextRank = 0;
+            steps = 0;
+            maxSteps = n + m;
+            while size(&ready) > 0 && nextRank < n && steps < maxSteps [{
+                affirm steps >= 0;
+                affirm steps <= maxSteps;
+                affirm nextRank >= 0;
+                affirm nextRank <= n;
+                affirm size(ranks) = n;
+                affirm size(outDeg) = n;
+                affirm size(revHead) = n;
+                affirm size(revFrom) = m;
+                affirm size(revNext) = m;
+                affirm forall v in 0..n: get(revHead, v) >= -1;
+                affirm forall v in 0..n: get(revHead, v) < m;
+                affirm forall k in 0..m: get(revFrom, k) >= 0;
+                affirm forall k in 0..m: get(revFrom, k) < n;
+                affirm forall k in 0..m: get(revNext, k) >= -1;
+                affirm forall k in 0..m: get(revNext, k) < k;
+            }] shrinks maxSteps - steps {
+                steps = steps + 1;
+                v = get(&ready, size(&ready) - 1);
+                ready.pop();
+                if v >= 0 && v < n && get(&ranks, v) < 0 {
+                    ranks.set(v, nextRank);
+                    nextRank = nextRank + 1;
+                    cur = get(&revHead, v);
+                    while cur >= 0 [{
+                        affirm cur >= -1;
+                        affirm cur < m;
+                        affirm size(outDeg) = n;
+                        affirm size(revFrom) = m;
+                        affirm size(revNext) = m;
+                        affirm forall k in 0..m: get(revFrom, k) >= 0;
+                        affirm forall k in 0..m: get(revFrom, k) < n;
+                        affirm forall k in 0..m: get(revNext, k) >= -1;
+                        affirm forall k in 0..m: get(revNext, k) < k;
+                    }] shrinks cur + 1 {
+                        u = get(&revFrom, cur);
+                        d = get(&outDeg, u) - 1;
+                        outDeg.set(u, d);
+                        if d = 0 { ready.push(u); };
+                        cur = get(&revNext, cur);
+                    };
+                };
+            };
+        };
+    };
+    return ranks;
+};
+
+fn checkRankBounds(n: Int, ranks: &List<Int>) -> Bool [{
+    affirm n >= 0;
+}] [{
+    affirm return = true => size(ranks) = n;
+    affirm forall u in 0..n: return = true => get(ranks, u) >= 0;
+    affirm forall u in 0..n: return = true => get(ranks, u) < n;
+}] {
+    if size(ranks) != n { return false; };
+    i = 0;
+    while i < n [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm size(ranks) = n;
+        affirm forall u in 0..i: get(ranks, u) >= 0;
+        affirm forall u in 0..i: get(ranks, u) < n;
+    }] shrinks n - i {
+        r = get(ranks, i);
+        if r < 0 || r >= n { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn checkEdgesDecrease(n: Int, edgeFrom: &List<Int>, edgeTo: &List<Int>, ranks: &List<Int>) -> Bool [{
+    affirm n >= 0;
+    affirm size(edgeFrom) = size(edgeTo);
+    affirm size(ranks) = n;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) < n;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) < n;
+}] [{
+    affirm forall e in 0..size(edgeFrom): return = true => get(ranks, get(edgeTo, e)) < get(ranks, get(edgeFrom, e));
+}] {
+    m = size(edgeFrom);
+    i = 0;
+    while i < m [{
+        affirm i >= 0;
+        affirm i <= m;
+        affirm m = size(edgeFrom);
+        affirm size(edgeTo) = m;
+        affirm size(ranks) = n;
+        affirm forall e in 0..i: get(ranks, get(edgeTo, e)) < get(ranks, get(edgeFrom, e));
+    }] shrinks m - i {
+        u = get(edgeFrom, i);
+        v = get(edgeTo, i);
+        if get(ranks, v) >= get(ranks, u) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn verifyClausesDecrease(
+    arena: &List<AstNode>,
+    names: &List<String>,
+    nameIdx: &HashMap<String, Int>,
+    clauseFrom: &List<Int>,
+    clauseIds: &List<Int>,
+    ranks: &List<Int>
+) -> Bool [{
+    affirm size(clauseFrom) = size(clauseIds);
+    affirm size(ranks) = size(names);
+    affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) >= 0;
+    affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) < size(names);
+}] [{
+    affirm forall k in 0..size(clauseIds): return = true => clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, k)) >= -1;
+    affirm forall k in 0..size(clauseIds): return = true => clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, k)) < size(names);
+    affirm forall k in 0..size(clauseIds): return = true => clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, k)) >= 0 => get(ranks, clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, k))) < get(ranks, get(clauseFrom, k));
+}] {
+    m = size(clauseIds);
+    i = 0;
+    while i < m [{
+        affirm i >= 0;
+        affirm i <= m;
+        affirm m = size(clauseIds);
+        affirm size(clauseFrom) = m;
+        affirm size(ranks) = size(names);
+        affirm forall k in 0..i: clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, k)) >= -1;
+        affirm forall k in 0..i: clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, k)) < size(names);
+        affirm forall k in 0..i: clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, k)) >= 0 => get(ranks, clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, k))) < get(ranks, get(clauseFrom, k));
+    }] shrinks m - i {
+        u = get(clauseFrom, i);
+        tgt = clauseNontrustedTarget(arena, names, nameIdx, get(clauseIds, i));
+        if tgt < -1 || tgt >= size(names) { return false; };
+        if tgt >= 0 && get(ranks, tgt) >= get(ranks, u) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+ghost fn lemmaWalkStrictlyDecreases(
+    n: Int,
+    edgeFrom: &List<Int>,
+    edgeTo: &List<Int>,
+    ranks: &List<Int>,
+    walkEdges: &List<Int>,
+    step: Int
+) -> Int [{
+    affirm n >= 0;
+    affirm size(edgeFrom) = size(edgeTo);
+    affirm size(ranks) = n;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) < n;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) < n;
+    affirm forall e in 0..size(edgeFrom): get(ranks, get(edgeTo, e)) < get(ranks, get(edgeFrom, e));
+    affirm size(walkEdges) > 0;
+    affirm step >= 0;
+    affirm step < size(walkEdges);
+    affirm forall k in 0..size(walkEdges): get(walkEdges, k) >= 0;
+    affirm forall k in 0..size(walkEdges): get(walkEdges, k) < size(edgeFrom);
+    affirm forall k in 0..(size(walkEdges) - 1): get(edgeTo, get(walkEdges, k)) = get(edgeFrom, get(walkEdges, k + 1));
+}] [{
+    affirm get(ranks, get(edgeTo, get(walkEdges, step))) < get(ranks, get(edgeFrom, get(walkEdges, 0)));
+}] shrinks step {
+    e = get(walkEdges, step);
+    affirm get(ranks, get(edgeTo, e)) < get(ranks, get(edgeFrom, e));
+    if step = 0 {
+        return 0;
+    };
+    prev = lemmaWalkStrictlyDecreases(n, edgeFrom, edgeTo, ranks, walkEdges, step - 1);
+    ePrev = get(walkEdges, step - 1);
+    affirm get(edgeTo, ePrev) = get(edgeFrom, e);
+    return 0;
+};
+
+ghost fn lemmaNoDirectedCycle(
+    n: Int,
+    edgeFrom: &List<Int>,
+    edgeTo: &List<Int>,
+    ranks: &List<Int>,
+    walkEdges: &List<Int>
+) -> Int [{
+    affirm n >= 0;
+    affirm size(edgeFrom) = size(edgeTo);
+    affirm size(ranks) = n;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) < n;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) >= 0;
+    affirm forall e in 0..size(edgeFrom): get(edgeTo, e) < n;
+    affirm forall e in 0..size(edgeFrom): get(ranks, get(edgeTo, e)) < get(ranks, get(edgeFrom, e));
+    affirm size(walkEdges) > 0;
+    affirm forall k in 0..size(walkEdges): get(walkEdges, k) >= 0;
+    affirm forall k in 0..size(walkEdges): get(walkEdges, k) < size(edgeFrom);
+    affirm forall k in 0..(size(walkEdges) - 1): get(edgeTo, get(walkEdges, k)) = get(edgeFrom, get(walkEdges, k + 1));
+}] [{
+    affirm get(edgeTo, get(walkEdges, size(walkEdges) - 1)) != get(edgeFrom, get(walkEdges, 0));
+}] {
+    lastIdx = size(walkEdges) - 1;
+    d = lemmaWalkStrictlyDecreases(n, edgeFrom, edgeTo, ranks, walkEdges, lastIdx);
+    affirm get(ranks, get(edgeTo, get(walkEdges, lastIdx))) < get(ranks, get(edgeFrom, get(walkEdges, 0)));
+    return 0;
+};
+
+struct RuleAcyclicity {
+    pub ok: Bool,
+    pub names: List<String>,
+    pub nameIdx: HashMap<String, Int>,
+    pub clauseFrom: List<Int>,
+    pub clauseIds: List<Int>,
+    pub edgeFrom: List<Int>,
+    pub edgeTo: List<Int>,
+    pub ranks: List<Int>
+};
+
+fn checkRulesAcyclicity(arena: &List<AstNode>, rules: &HashMap<String, ProofRule>) -> RuleAcyclicity [{ }] [{
+    affirm size(return.clauseFrom) = size(return.clauseIds);
+    affirm forall k in 0..size(return.clauseFrom): get(return.clauseFrom, k) >= 0;
+    affirm forall k in 0..size(return.clauseFrom): get(return.clauseFrom, k) < size(return.names);
+    affirm size(return.edgeFrom) = size(return.edgeTo);
+    affirm forall e in 0..size(return.edgeFrom): get(return.edgeFrom, e) >= 0;
+    affirm forall e in 0..size(return.edgeFrom): get(return.edgeFrom, e) < size(return.names);
+    affirm forall e in 0..size(return.edgeFrom): get(return.edgeTo, e) >= 0;
+    affirm forall e in 0..size(return.edgeFrom): get(return.edgeTo, e) < size(return.names);
+    affirm return.ok = true => ruleIndexSize(return.nameIdx) = size(return.names);
+    affirm forall j in 0..size(return.names): return.ok = true => lookupRuleNameIndex(return.nameIdx, get(return.names, j)) = j;
+    affirm return.ok = true => size(return.ranks) = size(return.names);
+    affirm forall u in 0..size(return.names): return.ok = true => get(return.ranks, u) >= 0;
+    affirm forall u in 0..size(return.names): return.ok = true => get(return.ranks, u) < size(return.names);
+    affirm forall e in 0..size(return.edgeFrom): return.ok = true => get(return.ranks, get(return.edgeTo, e)) < get(return.ranks, get(return.edgeFrom, e));
+    affirm forall k in 0..size(return.clauseIds): return.ok = true => clauseNontrustedTarget(arena, return.names, return.nameIdx, get(return.clauseIds, k)) >= -1;
+    affirm forall k in 0..size(return.clauseIds): return.ok = true => clauseNontrustedTarget(arena, return.names, return.nameIdx, get(return.clauseIds, k)) < size(return.names);
+    affirm forall k in 0..size(return.clauseIds): return.ok = true => clauseNontrustedTarget(arena, return.names, return.nameIdx, get(return.clauseIds, k)) >= 0 => get(return.ranks, clauseNontrustedTarget(arena, return.names, return.nameIdx, get(return.clauseIds, k))) < get(return.ranks, get(return.clauseFrom, k));
+}] ~ {
+    let names: List<String> = [];
+    for row in rules.entries() {
+        if row.value.hasBody { names.push(clone(row.key)); };
+    };
+    dSrn = sortStringsInPlace(&mut names);
+    n = size(&names);
+    let nameIdx: HashMap<String, Int> = HashMap::new();
+    ni = 0;
+    while ni < n [{
+        affirm ni >= 0;
+        affirm ni <= n;
+        affirm n = size(names);
+    }] shrinks n - ni {
+        dIns = nameIdx.insert(clone(get(&names, ni)), ni);
+        ni = ni + 1;
+    };
+    let clauseFrom: List<Int> = [];
+    let clauseIds: List<Int> = [];
+    let edgeFrom: List<Int> = [];
+    let edgeTo: List<Int> = [];
+    graphOk = true;
+    i = 0;
+    while i < n && graphOk [{
+        affirm i >= 0;
+        affirm i <= n;
+        affirm n = size(names);
+        affirm size(clauseFrom) = size(clauseIds);
+        affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) >= 0;
+        affirm forall k in 0..size(clauseFrom): get(clauseFrom, k) < n;
+        affirm size(edgeFrom) = size(edgeTo);
+        affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) >= 0;
+        affirm forall e in 0..size(edgeFrom): get(edgeFrom, e) < n;
+        affirm forall e in 0..size(edgeFrom): get(edgeTo, e) >= 0;
+        affirm forall e in 0..size(edgeFrom): get(edgeTo, e) < n;
+    }] shrinks n - i {
+        rIdx = rules.lookupIndex(&get(names, i));
+        if rIdx < 0 {
+            graphOk = false;
+        } else {
+            r = rules.valueRefAt(rIdx);
+            if !appendClauseDeps(arena, &names, &nameIdx, i, &(*r).ins, &mut clauseFrom, &mut clauseIds, &mut edgeFrom, &mut edgeTo) {
+                graphOk = false;
+            } else if !appendClauseDeps(arena, &names, &nameIdx, i, &(*r).body, &mut clauseFrom, &mut clauseIds, &mut edgeFrom, &mut edgeTo) {
+                graphOk = false;
+            } else if !appendClauseDeps(arena, &names, &nameIdx, i, &(*r).outs, &mut clauseFrom, &mut clauseIds, &mut edgeFrom, &mut edgeTo) {
+                graphOk = false;
+            };
+        };
+        i = i + 1;
+    };
+    let ranks: List<Int> = [];
+    ok = false;
+    if graphOk {
+        if verifyNameIndex(&names, &nameIdx) {
+            ranks = computeRuleRanks(n, &edgeFrom, &edgeTo);
+            if checkRankBounds(n, &ranks) {
+                if checkEdgesDecrease(n, &edgeFrom, &edgeTo, &ranks) {
+                    ok = verifyClausesDecrease(arena, &names, &nameIdx, &clauseFrom, &clauseIds, &ranks);
+                };
+            };
+        };
+    };
+    return RuleAcyclicity { ok: ok, names: names, nameIdx: nameIdx, clauseFrom: clauseFrom, clauseIds: clauseIds, edgeFrom: edgeFrom, edgeTo: edgeTo, ranks: ranks };
+};
+
+ghost fn certifyAcyclicRuleAcceptance(arena: &List<AstNode>, ac: &RuleAcyclicity) -> Int [{
+    affirm ac.ok = true;
+    affirm ruleIndexSize(ac.nameIdx) = size(ac.names);
+    affirm forall j in 0..size(ac.names): lookupRuleNameIndex(ac.nameIdx, get(ac.names, j)) = j;
+    affirm size(ac.ranks) = size(ac.names);
+    affirm size(ac.clauseFrom) = size(ac.clauseIds);
+    affirm forall k in 0..size(ac.clauseFrom): get(ac.clauseFrom, k) >= 0;
+    affirm forall k in 0..size(ac.clauseFrom): get(ac.clauseFrom, k) < size(ac.names);
+    affirm size(ac.edgeFrom) = size(ac.edgeTo);
+    affirm forall e in 0..size(ac.edgeFrom): get(ac.edgeFrom, e) >= 0;
+    affirm forall e in 0..size(ac.edgeFrom): get(ac.edgeFrom, e) < size(ac.names);
+    affirm forall e in 0..size(ac.edgeFrom): get(ac.edgeTo, e) >= 0;
+    affirm forall e in 0..size(ac.edgeFrom): get(ac.edgeTo, e) < size(ac.names);
+    affirm forall u in 0..size(ac.names): get(ac.ranks, u) >= 0;
+    affirm forall u in 0..size(ac.names): get(ac.ranks, u) < size(ac.names);
+    affirm forall e in 0..size(ac.edgeFrom): get(ac.ranks, get(ac.edgeTo, e)) < get(ac.ranks, get(ac.edgeFrom, e));
+    affirm forall k in 0..size(ac.clauseIds): clauseNontrustedTarget(arena, ac.names, ac.nameIdx, get(ac.clauseIds, k)) >= -1;
+    affirm forall k in 0..size(ac.clauseIds): clauseNontrustedTarget(arena, ac.names, ac.nameIdx, get(ac.clauseIds, k)) < size(ac.names);
+    affirm forall k in 0..size(ac.clauseIds): clauseNontrustedTarget(arena, ac.names, ac.nameIdx, get(ac.clauseIds, k)) >= 0 => get(ac.ranks, clauseNontrustedTarget(arena, ac.names, ac.nameIdx, get(ac.clauseIds, k))) < get(ac.ranks, get(ac.clauseFrom, k));
+}] [{ }] {
+    if size(&ac.edgeFrom) > 0 {
+        w = [0];
+        dWalk = lemmaNoDirectedCycle(size(&ac.names), &ac.edgeFrom, &ac.edgeTo, &ac.ranks, &w);
+    };
+    return 0;
 };
