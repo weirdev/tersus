@@ -1,0 +1,492 @@
+import compiler::os { ExecOut, WorkerImage, ensureDir, joinPath, sha256String, writeFileAtomic };
+
+struct DecPos { pub ok: Bool, pub value: Int, pub next: Int };
+impl Clone for DecPos { };
+
+struct RawVerdict {
+    pub ok: Bool,
+    pub code: Int,
+    pub hintsMask: Int,
+    pub block: Int,
+    pub step: Int,
+    pub index: Int,
+    pub error: String
+};
+impl Clone for RawVerdict { };
+
+struct ScheduledBatch {
+    pub batchId: Int,
+    pub ordinals: List<Int>
+};
+impl Clone for ScheduledBatch { };
+
+struct ScheduleCheck {
+    pub ok: Bool,
+    pub error: String
+};
+impl Clone for ScheduleCheck { };
+
+enum BatchKind {
+    Valid,
+    Refusal,
+    ExecError
+};
+impl Clone for BatchKind { };
+impl Copy for BatchKind { };
+impl Eq for BatchKind { };
+
+struct BatchOutcome {
+    pub batchId: Int,
+    pub kind: BatchKind,
+    pub error: String,
+    pub failLocalIdx: Int,
+    pub failName: String,
+    pub outcomeCode: Int,
+    pub hintsMask: Int,
+    pub block: Int,
+    pub step: Int
+};
+impl Clone for BatchOutcome { };
+
+struct ReconcileResult {
+    pub ok: Bool,
+    pub receivedCount: Int,
+    pub launchedWorkers: Int,
+    pub hasExecError: Bool,
+    pub execError: String,
+    pub hasRefusal: Bool,
+    pub refusalBatchId: Int,
+    pub refusalFailName: String,
+    pub refusalCode: Int,
+    pub refusalHintsMask: Int,
+    pub refusalBlock: Int,
+    pub refusalStep: Int,
+    pub validBatchIds: List<Int>
+};
+impl Clone for ReconcileResult { };
+
+fn parseDecAt(bs: &List<Byte>, pos: Int) -> DecPos ~ {
+    n = size(bs);
+    if pos < 0 || pos >= n { return DecPos { ok: false, value: 0, next: pos }; };
+    first = toInt(get(bs, pos));
+    if first < 48 || first > 57 { return DecPos { ok: false, value: 0, next: pos }; };
+    val = 0;
+    i = pos;
+    digits = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        c = toInt(get(bs, i));
+        if c >= 48 && c <= 57 {
+            if digits > 12 { return DecPos { ok: false, value: 0, next: i }; };
+            if digits = 1 && val = 0 { return DecPos { ok: false, value: 0, next: i }; };
+            val = val * 10 + (c - 48);
+            digits = digits + 1;
+            i = i + 1;
+        } else {
+            return DecPos { ok: true, value: val, next: i };
+        };
+    };
+    return DecPos { ok: true, value: val, next: i };
+};
+
+fn parseSignedAt(bs: &List<Byte>, pos: Int) -> DecPos ~ {
+    n = size(bs);
+    if pos < 0 || pos >= n { return DecPos { ok: false, value: 0, next: pos }; };
+    if toInt(get(bs, pos)) = 45 {
+        d = parseDecAt(bs, pos + 1);
+        if !d.ok { return d; };
+        return DecPos { ok: true, value: 0 - d.value, next: d.next };
+    };
+    return parseDecAt(bs, pos);
+};
+
+fn computeVerdictNs(valBinSha: &String, e0Sha: &String) -> String ~ {
+    vn = size(&valBinSha.bytes);
+    en = size(&e0Sha.bytes);
+    if vn <= 0 || en <= 0 { return String::new(); };
+    cap = if vn <= 1048576 && en <= 1048576 { 12 + vn + en } else { 0 };
+    if cap < 0 { cap = 0; };
+    buf = String { bytes: List::withCapacity(cap) };
+    d0 = buf.pushStrView("verdict-v2\n");
+    d1 = buf.pushStr(valBinSha);
+    d2 = buf.pushByte(toByte(10));
+    d3 = buf.pushStr(e0Sha);
+    return sha256String(&buf);
+};
+
+fn verdictDirName(verdictNs: &String) -> String ~ {
+    if size(&verdictNs.bytes) = 0 { return String::new(); };
+    return "verdicts-v2-".concatString(verdictNs);
+};
+
+fn verdictMarkerPath(cacheDir: &String, verdictNs: &String, key: &String) -> String ~ {
+    vDirName = verdictDirName(verdictNs);
+    if size(&cacheDir.bytes) = 0 || size(&vDirName.bytes) = 0 { return String::new(); };
+    vDir = joinPath(cacheDir, &vDirName);
+    return joinPath(&vDir, key);
+};
+
+fn canReuseVerdictCache(
+    skipCache: Bool,
+    cacheDir: &String,
+    verdictNs: &String,
+    valE0Sha: &String,
+    activeE0Sha: &String
+) -> Bool ~ {
+    if skipCache { return false; };
+    if size(&cacheDir.bytes) = 0 || size(&verdictNs.bytes) = 0 { return false; };
+    if size(&valE0Sha.bytes) = 0 || size(&activeE0Sha.bytes) = 0 { return false; };
+    return *valE0Sha = *activeE0Sha;
+};
+
+fn canReusePreEncodeCache(frameEligible: Bool, inproc: Bool, image: &WorkerImage) -> Bool ~ {
+    return frameEligible && inproc && image.running && image.digest.ok && size(&image.digest.value.bytes) = 64;
+};
+
+fn parseRawValidatorVerdict(out: &String, err: &String) -> RawVerdict ~ {
+    bad = RawVerdict { ok: false, code: 0 - 1, hintsMask: 0, block: 0 - 1, step: 0 - 1, index: 0, error: String::fromStr("malformed validator verdict") };
+    if size(&err.bytes) > 0 {
+        return RawVerdict { ok: false, code: 0 - 1, hintsMask: 0, block: 0 - 1, step: 0 - 1, index: 0, error: "validator wrote to stderr: ".concatString(err) };
+    };
+    bs = &out.bytes;
+    n = size(bs);
+    if n < 10 { return bad; };
+    c = parseSignedAt(bs, 0);
+    if !c.ok || c.next < 0 || c.next >= n || toInt(get(bs, c.next)) != 32 { return bad; };
+    hm = parseSignedAt(bs, c.next + 1);
+    if !hm.ok || hm.next < 0 || hm.next >= n || toInt(get(bs, hm.next)) != 32 { return bad; };
+    b = parseSignedAt(bs, hm.next + 1);
+    if !b.ok || b.next < 0 || b.next >= n || toInt(get(bs, b.next)) != 32 { return bad; };
+    st = parseSignedAt(bs, b.next + 1);
+    if !st.ok || st.next < 0 || st.next >= n || toInt(get(bs, st.next)) != 32 { return bad; };
+    idx = parseSignedAt(bs, st.next + 1);
+    if !idx.ok || idx.next < 0 || idx.next + 3 != n { return bad; };
+    if toInt(get(bs, idx.next)) != 10 || toInt(get(bs, idx.next + 1)) != 48 || toInt(get(bs, idx.next + 2)) != 10 {
+        return bad;
+    };
+    if hm.value < 0 || hm.value >= 16 { return bad; };
+    if c.value < 0 || c.value > 4 { return bad; };
+    if c.value = 0 {
+        if hm.value != 0 || b.value != 0 - 1 || st.value != 0 - 1 || idx.value != 0 - 1 {
+            return bad;
+        };
+    };
+    return RawVerdict { ok: true, code: c.value, hintsMask: hm.value, block: b.value, step: st.value, index: idx.value, error: String::new() };
+};
+
+fn buildSerialSchedule(total: Int, chunkSize: Int) -> List<ScheduledBatch> ~ {
+    let out: List<ScheduledBatch> = [];
+    if total <= 0 || chunkSize <= 0 { return out; };
+    pos = 0;
+    bid = 0;
+    while pos < total [{ affirm pos >= 0; affirm pos <= total; affirm bid >= 0; }] ~ {
+        end = pos + chunkSize;
+        if end > total { end = total; };
+        cap = if end > pos { end - pos } else { 0 };
+        let ords: List<Int> = List::withCapacity(cap);
+        i = pos;
+        while i < end [{ affirm i >= pos; affirm i <= end; }] shrinks end - i {
+            ords.push(i);
+            i = i + 1;
+        };
+        out.push(ScheduledBatch { batchId: bid, ordinals: ords });
+        bid = bid + 1;
+        pos = end;
+    };
+    return out;
+};
+
+fn buildScheduledBatches(order: &List<Int>, cStarts: &List<Int>, cEnds: &List<Int>) -> List<ScheduledBatch> ~ {
+    nChunks = size(cStarts);
+    let out: List<ScheduledBatch> = List::withCapacity(nChunks);
+    if nChunks != size(cEnds) {
+        return out;
+    };
+    nOrd = size(order);
+    for ci in 0..nChunks {
+        if ci < size(cStarts) && ci < size(cEnds) {
+            stPos = get(cStarts, ci);
+            enPos = get(cEnds, ci);
+            let ords: List<Int> = [];
+            if stPos >= 0 && enPos > stPos && enPos <= nOrd {
+                pos = stPos;
+                while pos < enPos [{ affirm pos >= stPos; affirm pos <= enPos; affirm enPos <= nOrd; affirm nOrd = size(order); }] shrinks enPos - pos {
+                    ords.push(get(order, pos));
+                    pos = pos + 1;
+                };
+            };
+            out.push(ScheduledBatch { batchId: ci, ordinals: ords });
+        };
+    };
+    return out;
+};
+
+fn verifyBatchSchedule(total: Int, batches: &List<ScheduledBatch>) -> ScheduleCheck ~ {
+    if total < 0 {
+        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: negative validator frame count") };
+    };
+    nBatches = size(batches);
+    if total = 0 {
+        if nBatches != 0 {
+            return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: non-empty schedule for zero frames") };
+        };
+        return ScheduleCheck { ok: true, error: String::new() };
+    };
+    if nBatches <= 0 {
+        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: empty validator schedule for uncached frames") };
+    };
+    let seen: List<Bool> = List::withCapacity(total);
+    for k in 0..total { seen.push(false); };
+    covered = 0;
+    for bi in 0..nBatches {
+        if bi < size(batches) {
+            b = &get(*batches, bi);
+            if (*b).batchId != bi {
+                return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: non-contiguous validator batch id") };
+            };
+            nOrds = size(&(*b).ordinals);
+            if nOrds <= 0 {
+                return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: empty validator batch in schedule") };
+            };
+            for oi in 0..nOrds {
+                if oi < size(&(*b).ordinals) {
+                    ord = get(&(*b).ordinals, oi);
+                    if ord < 0 || ord >= total || ord >= size(&seen) {
+                        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: validator schedule ordinal out of range") };
+                    };
+                    if get(&seen, ord) {
+                        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: duplicate frame ordinal in validator schedule") };
+                    };
+                    seen.set(ord, true);
+                    covered = covered + 1;
+                };
+            };
+        };
+    };
+    if covered != total {
+        return ScheduleCheck { ok: false, error: String::fromStr("Validation failed: validator schedule omitted uncached frames") };
+    };
+    return ScheduleCheck { ok: true, error: String::new() };
+};
+
+fn batchExecErr(batchId: Int, msg: String) -> BatchOutcome ~ {
+    return BatchOutcome {
+        batchId: batchId,
+        kind: BatchKind::ExecError,
+        error: msg,
+        failLocalIdx: 0 - 1,
+        failName: String::new(),
+        outcomeCode: 0 - 1,
+        hintsMask: 0,
+        block: 0 - 1,
+        step: 0 - 1
+    };
+};
+
+fn evaluateValidatorExecRaw(batchId: Int, chunkLen: Int, vRes: &ExecOut) -> BatchOutcome ~ {
+    if chunkLen <= 0 {
+        return batchExecErr(batchId, String::fromStr("Validation failed: invalid validator batch size"));
+    };
+    if !vRes.ok {
+        return batchExecErr(batchId, String::fromStr("could not run certified validator"));
+    };
+    if !vRes.exitedZero || vRes.code != 0 {
+        codeStr = String::fromInt(vRes.code);
+        return batchExecErr(batchId, "Validation failed: certified validator did not exit normally with status 0 (code ".concatString(&codeStr).concatStr(")"));
+    };
+    rv = parseRawValidatorVerdict(&vRes.stdout, &vRes.stderr);
+    if !rv.ok {
+        return batchExecErr(batchId, "Validation failed: ".concatString(&rv.error));
+    };
+    if rv.code = 0 {
+        if rv.index != 0 - 1 {
+            return batchExecErr(batchId, String::fromStr("Validation failed: validator returned Valid with invalid frame index"));
+        };
+        return BatchOutcome {
+            batchId: batchId,
+            kind: BatchKind::Valid,
+            error: String::new(),
+            failLocalIdx: 0 - 1,
+            failName: String::new(),
+            outcomeCode: 0,
+            hintsMask: 0,
+            block: 0 - 1,
+            step: 0 - 1
+        };
+    };
+    if rv.index < 0 || rv.index >= chunkLen {
+        return batchExecErr(batchId, String::fromStr("Validation failed: validator returned out-of-range failing frame index"));
+    };
+    return BatchOutcome {
+        batchId: batchId,
+        kind: BatchKind::Refusal,
+        error: String::new(),
+        failLocalIdx: rv.index,
+        failName: String::new(),
+        outcomeCode: rv.code,
+        hintsMask: rv.hintsMask,
+        block: rv.block,
+        step: rv.step
+    };
+};
+
+fn evaluateValidatorExec(batchId: Int, chunkLen: Int, frameNames: &List<String>, vRes: &ExecOut) -> BatchOutcome ~ {
+    if chunkLen != size(frameNames) {
+        return batchExecErr(batchId, String::fromStr("Validation failed: invalid validator batch size"));
+    };
+    outcome = evaluateValidatorExecRaw(batchId, chunkLen, vRes);
+    if outcome.kind is BatchKind::Refusal {
+        idx = outcome.failLocalIdx;
+        if idx < 0 || idx >= size(frameNames) {
+            return batchExecErr(batchId, String::fromStr("Validation failed: validator returned out-of-range failing frame index"));
+        };
+        outcome.failName = get(frameNames, idx).clone();
+    };
+    return outcome;
+};
+
+fn reconcileBatchOutcomes(expectedCount: Int, outcomes: &List<BatchOutcome>) -> ReconcileResult ~ {
+    if expectedCount < 0 {
+        return ReconcileResult {
+            ok: false,
+            receivedCount: size(outcomes),
+            launchedWorkers: 0,
+            hasExecError: true,
+            execError: String::fromStr("Validation failed: invalid expected validator batch count"),
+            hasRefusal: false,
+            refusalBatchId: 0 - 1,
+            refusalFailName: String::new(),
+            refusalCode: 0 - 1,
+            refusalHintsMask: 0,
+            refusalBlock: 0 - 1,
+            refusalStep: 0 - 1,
+            validBatchIds: []
+        };
+    };
+    // Per-batch state: 0 = unseen, 1 = valid once, 2 = refusal once, 3 = exec error once, 4 = duplicate.
+    let states: List<Int> = List::withCapacity(expectedCount);
+    for k in 0..expectedCount { states.push(0); };
+
+    hasExecError = false;
+    execError = String::new();
+    hasRefusal = false;
+    refusalBatchId = 0 - 1;
+    refusalFailName = String::new();
+    refusalCode = 0 - 1;
+    refusalHintsMask = 0;
+    refusalBlock = 0 - 1;
+    refusalStep = 0 - 1;
+
+    nOut = size(outcomes);
+    for i in 0..nOut {
+        if i < size(outcomes) {
+            o = &get(*outcomes, i);
+            bid = (*o).batchId;
+            if bid < 0 || bid >= expectedCount || bid >= size(&states) {
+                if !hasExecError {
+                    hasExecError = true;
+                    execError = String::fromStr("Validation failed: validator returned invalid batch id");
+                };
+            } else {
+                prev = get(&states, bid);
+                if prev != 0 {
+                    states.set(bid, 4);
+                    if !hasExecError {
+                        hasExecError = true;
+                        execError = String::fromStr("Validation failed: duplicate validator batch result");
+                    };
+                } else if (*o).kind is BatchKind::Valid {
+                    states.set(bid, 1);
+                } else if (*o).kind is BatchKind::Refusal {
+                    states.set(bid, 2);
+                    if !hasRefusal || bid < refusalBatchId {
+                        hasRefusal = true;
+                        refusalBatchId = bid;
+                        refusalFailName = (*o).failName.clone();
+                        refusalCode = (*o).outcomeCode;
+                        refusalHintsMask = (*o).hintsMask;
+                        refusalBlock = (*o).block;
+                        refusalStep = (*o).step;
+                    };
+                } else {
+                    states.set(bid, 3);
+                    if !hasExecError {
+                        hasExecError = true;
+                        execError = if size(&(*o).error.bytes) > 0 {
+                            (*o).error.clone()
+                        } else {
+                            String::fromStr("Validation failed: validator batch execution failed")
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    let validIds: List<Int> = [];
+    for bi in 0..expectedCount {
+        if bi < size(&states) {
+            st = get(&states, bi);
+            if st = 0 {
+                if !hasExecError {
+                    hasExecError = true;
+                    execError = String::fromStr("Validation failed: missing validator batch completion");
+                };
+            } else if st = 1 {
+                validIds.push(bi);
+            };
+        };
+    };
+
+    allOk = !hasExecError && !hasRefusal && size(&validIds) = expectedCount;
+    return ReconcileResult {
+        ok: allOk,
+        receivedCount: nOut,
+        launchedWorkers: 0,
+        hasExecError: hasExecError,
+        execError: execError,
+        hasRefusal: hasRefusal,
+        refusalBatchId: refusalBatchId,
+        refusalFailName: refusalFailName,
+        refusalCode: refusalCode,
+        refusalHintsMask: refusalHintsMask,
+        refusalBlock: refusalBlock,
+        refusalStep: refusalStep,
+        validBatchIds: validIds
+    };
+};
+
+fn publishReconciledMarkers(
+    cacheDir: &String,
+    verdictNs: &String,
+    batchHashes: &List<List<String>>,
+    validBatchIds: &List<Int>
+) -> Int ~ {
+    vDirName = verdictDirName(verdictNs);
+    if size(&cacheDir.bytes) = 0 || size(&vDirName.bytes) = 0 { return 0; };
+    nValid = size(validBatchIds);
+    if nValid = 0 { return 0; };
+    vDir = joinPath(cacheDir, &vDirName);
+    dMk = ensureDir(&vDir);
+    written = 0;
+    for vi in 0..nValid {
+        if vi < size(validBatchIds) {
+            bid = get(validBatchIds, vi);
+            if bid >= 0 && bid < size(batchHashes) {
+                hashes = &get(*batchHashes, bid);
+                nh = size(hashes);
+                for hi in 0..nh {
+                    if hi < size(hashes) {
+                        fh = get(hashes, hi);
+                        if size(&fh.bytes) > 0 {
+                            mp = joinPath(&vDir, fh);
+                            if writeFileAtomic(&mp, String::fromStr("ok\n"), 384) {
+                                written = written + 1;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return written;
+};

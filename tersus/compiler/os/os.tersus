@@ -1,4 +1,4 @@
-import std::cell { Cell };
+import std::cell { Cell, RefCell };
 import std::core::types { Option };
 import std::core::storage { listByteFillFrom, listByteSlicePtr };
 import std::sys::mem {
@@ -20,15 +20,18 @@ import std::fs::fs { FileType, Metadata, OpenOptions };
 import std::env { var, currentDir, currentExe };
 import std::time { Instant };
 import std::os::linux { Memfd, raiseStackLimit };
-import std::process { Command, Stdio, pollPipeEvents, setFdNonblocking, waitPid, writeFdChunk };
+import std::process { Command, ExitStatus, Stdio, pollPipeEvents, setFdNonblocking, waitPid, writeFdChunk };
 
 struct MaybeString { pub ok: Bool, pub value: String };
 impl Clone for MaybeString { };
 
+struct WorkerImage { pub digest: MaybeString, pub running: Bool };
+impl Clone for WorkerImage { };
+
 struct ReadBytes { pub ok: Bool, pub value: String };
 impl Clone for ReadBytes { };
 
-struct ExecOut { pub ok: Bool, pub code: Int, pub stdout: String, pub stderr: String };
+struct ExecOut { pub ok: Bool, pub exitedZero: Bool, pub code: Int, pub stdout: String, pub stderr: String };
 impl Clone for ExecOut { };
 
 @notSend
@@ -44,7 +47,8 @@ struct Worker {
     pub threadHandle: Int,
     pub directE0: Bool,
     pub directF0: Bool,
-    closed: Cell<Bool>
+    closed: Cell<Bool>,
+    exeShaCached: RefCell<WorkerImage>
 };
 
 fn teardownWorkerHandles(w: &Worker) -> Int ~ {
@@ -70,6 +74,22 @@ fn teardownWorkerHandles(w: &Worker) -> Int ~ {
     return waitPidExit(w.pid);
 };
 
+fn emptyWorkerImage() -> WorkerImage ~ {
+    return WorkerImage { digest: MaybeString { ok: false, value: String::new() }, running: false };
+};
+
+fn readCachedWorkerImage(c: &RefCell<WorkerImage>) -> WorkerImage ~ {
+    g = c.borrow();
+    return (*g).clone();
+};
+
+fn storeCachedWorkerImage(c: &RefCell<WorkerImage>, v: WorkerImage) -> Int ~ {
+    g = c.borrowMut();
+    dst = g.getMut();
+    *dst = v;
+    return 0;
+};
+
 impl Worker {
     fn close(self: &Self) -> Int ~ {
         if !self.ok { return 0; };
@@ -77,6 +97,26 @@ impl Worker {
             return teardownWorkerHandles(self);
         };
         return 0;
+    };
+
+    fn exeIdentity(self: &Self) -> WorkerImage ~ {
+        cur = readCachedWorkerImage(&self.exeShaCached);
+        if cur.digest.ok { return cur; };
+        if self.inproc {
+            // The launch pathname is not a handle to the running image.
+            h = sha256FileStd(String::fromStr("/proc/self/exe"));
+            if h.ok {
+                image = WorkerImage { digest: h, running: true };
+                dS = storeCachedWorkerImage(&self.exeShaCached, image.clone());
+                return image;
+            };
+        };
+        h = sha256FileStd(&self.exePath);
+        image = WorkerImage { digest: h, running: false };
+        if image.digest.ok {
+            dS = storeCachedWorkerImage(&self.exeShaCached, image.clone());
+        };
+        return image;
     };
 };
 
@@ -525,8 +565,16 @@ fn waitPidExit(pid: Int) -> Int ~ {
     return (wr as Result::Ok).value.exitCodeCompat();
 };
 
+fn execOutFromStatus(st: ExitStatus, stdout: String, stderr: String) -> ExecOut ~ {
+    code = st.exitCodeCompat();
+    if code < 0 {
+        return ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    };
+    return ExecOut { ok: true, exitedZero: st.success(), code: code, stdout: stdout, stderr: stderr };
+};
+
 fn execMemfdInDir(exe: &String, args: &List<String>, stdinText: &String, raiseStack: Bool, workDir: &String) -> ExecOut ~ {
-    bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     let inHold: Option<Memfd> = Option::None;
     inCfg = Stdio::null();
     if size(&stdinText.bytes) > 0 {
@@ -551,7 +599,7 @@ fn execMemfdInDir(exe: &String, args: &List<String>, stdinText: &String, raiseSt
         .raiseStackLimit(raiseStack);
     sr = cmd.status();
     if sr is Result::Err { return bad; };
-    code = (sr as Result::Ok).value.exitCodeCompat();
+    st = (sr as Result::Ok).value;
     outLenR = outM.len();
     errLenR = errM.len();
     if (outLenR is Result::Err) || (errLenR is Result::Err) { return bad; };
@@ -561,8 +609,8 @@ fn execMemfdInDir(exe: &String, args: &List<String>, stdinText: &String, raiseSt
     };
     outRead = readAll(&mut outM, 134217728);
     errRead = readAll(&mut errM, 16777216);
-    if (outRead is Result::Err) || (errRead is Result::Err) || code < 0 { return bad; };
-    return ExecOut { ok: true, code: code, stdout: String::fromBytes((outRead as Result::Ok).value), stderr: String::fromBytes((errRead as Result::Ok).value) };
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
 };
 
 // One-shot execution with memfd stdin/stdout/stderr: zero temp files, zero pipe deadlocks.
@@ -583,7 +631,7 @@ fn execSealedFd(memFd: Int, progName: &String, args: &List<String>) -> Int ~ {
 };
 
 fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, stdinText: &String, workDir: &String) -> ExecOut ~ {
-    bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     let inHold: Option<Memfd> = Option::None;
     inCfg = Stdio::null();
     if size(&stdinText.bytes) > 0 {
@@ -607,7 +655,7 @@ fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, stdi
         .stderr(Stdio::fromRawFd(errM.asRawFd()));
     sr = cmd.status();
     if sr is Result::Err { return bad; };
-    code = (sr as Result::Ok).value.exitCodeCompat();
+    st = (sr as Result::Ok).value;
     outLenR = outM.len();
     errLenR = errM.len();
     if (outLenR is Result::Err) || (errLenR is Result::Err) { return bad; };
@@ -617,8 +665,8 @@ fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, stdi
     };
     outRead = readAll(&mut outM, 67108864);
     errRead = readAll(&mut errM, 16777216);
-    if (outRead is Result::Err) || (errRead is Result::Err) || code < 0 { return bad; };
-    return ExecOut { ok: true, code: code, stdout: String::fromBytes((outRead as Result::Ok).value), stderr: String::fromBytes((errRead as Result::Ok).value) };
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
 };
 fn removeTree(path: &String, depth: Int) -> Bool ~ {
     if depth <= 0 { return false; };
@@ -658,11 +706,15 @@ fn readLineBlocking(fd: Int, cap: Int) -> MaybeString ~ {
     return MaybeString { ok: true, value: String::fromBytes(bs) };
 };
 
+fn emptyWorkerShaCell() -> RefCell<WorkerImage> ~ {
+    return RefCell::new(emptyWorkerImage());
+};
+
 fn failedWorker() -> Worker ~ {
     return Worker {
         ok: false, pid: 0 - 1, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1,
         exePath: String::new(), inproc: false, mailbox: 0, threadHandle: 0,
-        directE0: false, directF0: false, closed: Cell::new(true)
+        directE0: false, directF0: false, closed: Cell::new(true), exeShaCached: emptyWorkerShaCell()
     };
 };
 
@@ -727,13 +779,13 @@ fn startInprocWorker(exe: &String, unitFn: Int) -> Worker ~ {
         dFm = pageFree(mb, ioCtxPageBytes());
         return failedWorker();
     };
-    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: mb, threadHandle: ctrl, directE0: false, directF0: false, closed: Cell::new(false) };
+    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: mb, threadHandle: ctrl, directE0: false, directF0: false, closed: Cell::new(false), exeShaCached: emptyWorkerShaCell() };
 };
 
 // Synchronous one-shot in-process call into @__tersus_unit_f0_oneshot or @__tersus_unit_e0_oneshot.
 // Runs directly on caller's thread (keeps slotThreadsStarted == 0).
 fn callDirectOneShot(mode: Int, reqBytes: &String) -> ExecOut ~ {
-    bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     mb = pageAlloc(ioCtxPageBytes());
     if mb = 0 { return bad; };
     reqLen = size(&reqBytes.bytes);
@@ -760,7 +812,7 @@ fn callDirectOneShot(mode: Int, reqBytes: &String) -> ExecOut ~ {
     dFb1 = freeMailboxBuffers(mb, 0);
     dFm1 = pageFree(mb, ioCtxPageBytes());
     dTr = systemTrimHeap();
-    return ExecOut { ok: true, code: rc, stdout: outStr, stderr: errStr };
+    return ExecOut { ok: true, exitedZero: rc = 0, code: rc, stdout: outStr, stderr: errStr };
 };
 
 fn startWorkerImpl(exe: &String, isF0: Bool, persistent: Bool) -> Worker ~ {
@@ -780,12 +832,12 @@ fn startWorkerImpl(exe: &String, isF0: Bool, persistent: Bool) -> Worker ~ {
                     dumpEnv = getEnvStr("TERSUS_DUMP_PASS_DIR");
                     dumping = dumpEnv.ok && size(&dumpEnv.value.bytes) > 0;
                     if !dumping {
-                        return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: 0, threadHandle: 0, directE0: true, directF0: false, closed: Cell::new(false) };
+                        return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: 0, threadHandle: 0, directE0: true, directF0: false, closed: Cell::new(false), exeShaCached: emptyWorkerShaCell() };
                     };
                     return startInprocWorker(exe, unitFn);
                 };
                 if !persistent {
-                    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: 0, threadHandle: 0, directE0: false, directF0: true, closed: Cell::new(false) };
+                    return Worker { ok: true, pid: 0, inFd: 0 - 1, outFd: 0 - 1, errFd: 0 - 1, exePath: exe.clone(), inproc: true, mailbox: 0, threadHandle: 0, directE0: false, directF0: true, closed: Cell::new(false), exeShaCached: emptyWorkerShaCell() };
                 };
                 return startInprocWorker(exe, unitFn);
             };
@@ -816,7 +868,7 @@ fn startWorkerImpl(exe: &String, isF0: Bool, persistent: Bool) -> Worker ~ {
         dw3 = waitPidExit(pid);
         return failedWorker();
     };
-    return Worker { ok: true, pid: pid, inFd: inW, outFd: outR, errFd: errR, exePath: exe.clone(), inproc: false, mailbox: 0, threadHandle: 0, directE0: false, directF0: false, closed: Cell::new(false) };
+    return Worker { ok: true, pid: pid, inFd: inW, outFd: outR, errFd: errR, exePath: exe.clone(), inproc: false, mailbox: 0, threadHandle: 0, directE0: false, directF0: false, closed: Cell::new(false), exeShaCached: emptyWorkerShaCell() };
 };
 
 fn startWorker(exe: &String, isF0: Bool) -> Worker ~ {
@@ -866,7 +918,7 @@ fn poisonInprocMailbox(mb: Int) -> Int ~ {
 };
 
 fn callInprocWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
-    bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     mb = w.mailbox;
     reqLen = size(&reqBytes.bytes);
     if !w.ok || w.closed.get() || mb = 0 || reqLen <= 0 { return bad; };
@@ -923,12 +975,12 @@ fn callInprocWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     };
     outStr = outStr.slice(0, mark);
     errStr = errStr.slice(0, eLen - 2);
-    return ExecOut { ok: true, code: code, stdout: outStr, stderr: errStr };
+    return ExecOut { ok: true, exitedZero: code = 0, code: code, stdout: outStr, stderr: errStr };
 };
 
 // Poll-driven duplex exchange with a persistent F0 or E0 worker. Zero pipe deadlocks for any payload size.
 fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
-    bad = ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     if !w.ok || w.closed.get() { return bad; };
     if w.inproc { return callInprocWorkerRaw(w, reqBytes); };
     reqLen = size(&reqBytes.bytes);
@@ -1025,7 +1077,7 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
     };
     outStr = String::fromBytes(outBs);
     errStr = String::fromBytes(errBs);
-    return ExecOut { ok: true, code: code, stdout: outStr, stderr: errStr };
+    return ExecOut { ok: true, exitedZero: code = 0, code: code, stdout: outStr, stderr: errStr };
 };
 // Raise the main thread's RLIMIT_STACK to 256 MiB (capped by rlim_max) so synchronous
 // one-shot F0 elaboration on the main thread has the same stack headroom as worker threads.
@@ -1036,7 +1088,7 @@ fn raiseSelfStack() -> Int ~ {
 
 fn callF0Worker(w: &Worker, req: &String) -> ExecOut ~ {
     if !w.ok || w.closed.get() {
-        return ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+        return ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     };
     n = size(&req.bytes);
     cap = if n <= 9223372036854775795 { n + 12 } else { n };
@@ -1050,7 +1102,7 @@ fn callF0Worker(w: &Worker, req: &String) -> ExecOut ~ {
 };
 fn callE0Worker(w: &Worker, body: &String) -> ExecOut ~ {
     if !w.ok || w.closed.get() {
-        return ExecOut { ok: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+        return ExecOut { ok: false, exitedZero: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
     };
     if w.directE0 {
         return callDirectOneShot(threadModeOneShotE0(), body);
