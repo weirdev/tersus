@@ -1,4 +1,4 @@
-import data::codec::codec { closureModeConsumes, Lifetime, Type, typeNamedKey };
+import data::codec::codec { closureModeConsumes, Lifetime, Type, typeNamedKey, taggedRegionVarsOf };
 import std::core::storage { listPopValue };
 import std::sync::parallel { parallel };
 import mir::writer::writer { lptFnOrder };
@@ -7,9 +7,9 @@ import data::meta::meta { LocalKind, mirModelAttr };
 import mir::abi::nativecalls { NativeMode };
 import mir::abi::selected { SelectedBinding };
 import mir::reader::reader { Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, swapRefRoot };
-import mir::ownership::common { BlockLives, Context, Rewrite, Key, FieldName, OwnIndex, LocalInfo, buildOwnIndex, buildOwnIndexWithSelected, buildLocalInfo, needsDropFast, holdsOwnDropFast, interiorMutFast, ownDropFast, typeHasRefStep, carriesErasedLoanAddrFast, fieldNames, fieldsOf, blockIndex, Alias, Site, UseSite, RoleOperand, Count, getLocal, needsDrop, stepsType, forgetLocal, role, keySetHas, whole, fieldKey, roles, freshLocal, projectionSource, isProjection, concatStatements, blockIn, nextLocal, nextBlock, isDropFunction, singleton, pair, noOwnershipLocals, localsOf, statementRoles, stmtDef, termDef, ownDrop, heldThrough, dissolvedLocal, holdsOwnDrop, dropHolders };
+import mir::ownership::common { BlockLives, Context, MutBorrowOrigin, Rewrite, Key, FieldName, OwnIndex, LocalInfo, buildOwnIndex, buildOwnIndexWithSelected, buildLocalInfo, needsDropFast, holdsOwnDropFast, interiorMutFast, ownDropFast, typeHasRefStep, carriesErasedLoanAddrFast, fieldNames, fieldsOf, blockIndex, Alias, Site, UseSite, RoleOperand, Count, getLocal, needsDrop, stepsType, forgetLocal, role, keySetHas, whole, fieldKey, roles, freshLocal, freshLocalTaggedAs, freshTaggedLocal, projectionSource, isProjection, concatStatements, blockIn, nextLocal, nextBlock, isDropFunction, singleton, pair, noOwnershipLocals, localsOf, statementRoles, stmtDef, termDef, ownDrop, heldThrough, dissolvedLocal, holdsOwnDrop, dropHolders };
 import mir::ownership::analysis { countOf, countAdd, termUses, fuseCasts, definitionsFast, liveness, livesAt, livesIndex, loanStates, loanStatesWith, loanStatesFull, addrGetLocals, reaches };
-import mir::ownership::drops { elaborateDrops };
+import mir::ownership::drops { dropPlaceTag, elaborateDrops };
 import mir::support::cfg { boolAt, intAtDef, makeBools, makeInts, intSetHas, intSetAdd, intSetInsert, operandLocal, successors, blockSpan };
 
 struct End { pub ok: Bool, pub index: Int };
@@ -587,13 +587,178 @@ fn rewriteAssign(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index: In
             body.push(Statement::Assign { local: made, rv: clone(updated) });
             value = Rvalue::Use { o: Operand::Move { local: made } };
         };
-        old = freshLocal(&mut *r, clone(declTy));
+        old = if dpos >= 0 && dpos < size(cx.function.locals) { freshLocalTaggedAs(&mut *r, clone(declTy), &get(cx.function.locals, dpos)) } else { freshLocal(&mut *r, clone(declTy)) };
         body.push(Statement::Assign { local: old, rv: Rvalue::Use { o: Operand::Copy { local: d } } }); body.push(Statement::Drop { local: old });
         p4t1 = body; p4t1.push(Statement::Assign { local: d, rv: value }); return concatStatements(p4t1, &ops.after);
     };
     ops.before.push(Statement::Assign { local: d, rv: updated }); p4t2 = mem::replace(&mut ops.before, []); return concatStatements(p4t2, &ops.after);
 };
 
+fn anyRegionTaggedLocal(f: &Function) -> Bool ~ {
+    for d in &f.locals { if d.named && d.name.contains("@") { return true; }; };
+    return false;
+};
+// The `&mut` argument a direct call's result reborrows (`reborrowCallParam`).
+fn reborrowedCallArg(p: &Program, ix: &OwnIndex, t: &Terminator) -> Int ~ {
+    if !(t is Terminator::Call) { return 0 - 1; };
+    c = t as Terminator::Call;
+    if !(c.callee is Operand::Const) || !((c.callee as Operand::Const).value is Constant::CFn) { return 0 - 1; };
+    fi = HashMap::lookup(&ix.fnIdx, ((c.callee as Operand::Const).value as Constant::CFn).name, 0 - 1);
+    if fi < 0 || fi >= size(&ix.reborrowCallParam) { return 0 - 1; };
+    pi = get(&ix.reborrowCallParam, fi);
+    if pi < 0 || pi >= size(c.args) { return 0 - 1; };
+    return operandLocal(&get(c.args, pi));
+};
+// Indexed by local id. A local's origin is known when every definition borrows the same place: `seen` is 0 before
+// its first definition, 1 while they agree, and 2 once one disagrees or is not a known borrow (parameters start at 2).
+fn mutBorrowOriginsOf(p: &Program, ix: &OwnIndex, f: &Function, info: &LocalInfo, defCounts: &List<Int>) -> List<MutBorrowOrigin> ~ {
+    let out: List<MutBorrowOrigin> = [];
+    for i in 0..size(defCounts) { out.push(MutBorrowOrigin { ok: false, root: 0 - 1, steps: [] }); };
+    seen = makeInts(size(defCounts), 0);
+    for pid in &f.params { if pid >= 0 && pid < size(&seen) { seen.set(pid, 2); }; };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                l = a.local;
+                if l >= 0 && l < size(&out) {
+                    cand = MutBorrowOrigin { ok: false, root: 0 - 1, steps: [] };
+                    if a.rv is Rvalue::Borrow {
+                        bw = a.rv as Rvalue::Borrow;
+                        if bw.mutable { cand = MutBorrowOrigin { ok: true, root: bw.root, steps: clone(bw.steps) }; };
+                    } else if a.rv is Rvalue::Use {
+                        u = a.rv as Rvalue::Use;
+                        src = operandLocal(&u.o);
+                        if src != l && boolAt(&info.isMutRef, src) { cand = MutBorrowOrigin { ok: true, root: src, steps: [] }; };
+                    };
+                    d = mergeMutBorrowDef(&mut out, &mut seen, l, cand);
+                };
+            } else if st is Statement::Peek {
+                l = (st as Statement::Peek).local;
+                if l >= 0 && l < size(&out) { d = mergeMutBorrowDef(&mut out, &mut seen, l, MutBorrowOrigin { ok: false, root: 0 - 1, steps: [] }); };
+            };
+        };
+        l = termDef(&b.term);
+        if l >= 0 && l < size(&out) {
+            cand = MutBorrowOrigin { ok: false, root: 0 - 1, steps: [] };
+            if boolAt(&info.isMutRef, l) {
+                src = reborrowedCallArg(p, ix, &b.term);
+                if src >= 0 && src != l && boolAt(&info.isMutRef, src) { cand = MutBorrowOrigin { ok: true, root: src, steps: [] }; };
+            };
+            d = mergeMutBorrowDef(&mut out, &mut seen, l, cand);
+        };
+    };
+    return resolveMutBorrowChains(out, info);
+};
+fn mergeMutBorrowDef(out: &mut List<MutBorrowOrigin>, seen: &mut List<Int>, l: Int, cand: MutBorrowOrigin) -> Int ~ {
+    if l < 0 || l >= size(&*out) || l >= size(&*seen) { return 0; };
+    state = get(&*seen, l);
+    if state = 2 { return 0; };
+    agrees = false;
+    if cand.ok && state = 1 {
+        prior = &get(*out, l);
+        agrees = (*prior).root = cand.root && sameRefSteps(&(*prior).steps, &cand.steps);
+    };
+    if agrees { return 0; };
+    next = if cand.ok && state = 0 { 1 } else { 2 };
+    origin = if next = 1 { cand } else { MutBorrowOrigin { ok: false, root: 0 - 1, steps: [] } };
+    if l < size(&*seen) { (*seen).set(l, next); };
+    if l < size(&*out) { (*out).set(l, origin); };
+    return 0;
+};
+// Index steps match whatever they index: a place's allocator tags depend on its path's types, not on which element.
+fn sameRefSteps(a: &List<RefStep>, b: &List<RefStep>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if i >= size(b) { return false; };
+        x = get(a, i);
+        y = get(b, i);
+        if x is RefStep::Field {
+            if !(y is RefStep::Field) { return false; };
+            fx = x as RefStep::Field;
+            fy = y as RefStep::Field;
+            if fx.defId != fy.defId || fx.ctor != fy.ctor || fx.field != fy.field { return false; };
+        } else if x is RefStep::TupleIndex {
+            if !(y is RefStep::TupleIndex) || (x as RefStep::TupleIndex).index != (y as RefStep::TupleIndex).index { return false; };
+        } else if !(y is RefStep::Index) { return false; };
+    };
+    return true;
+};
+// Rewrites each origin that borrows another `&mut` local to the owner at the end of the chain, with the owner's
+// steps first. Each local is walked once (0 unvisited, 1 on the current walk, 2 resolved); a chain that loops or
+// ends at a `&` or at a `&mut` of unknown origin is not known.
+fn resolveMutBorrowChains(out: List<MutBorrowOrigin>, info: &LocalInfo) -> List<MutBorrowOrigin> ~ {
+    n = size(&out);
+    state = makeInts(n, 0);
+    hops = n + 1;
+    for l in 0..n {
+        if intAtDef(&state, l, 2) = 0 {
+            let path: List<Int> = [];
+            cur = l;
+            looped = false;
+            for hop in 0..hops {
+                s = intAtDef(&state, cur, 2);
+                if s = 2 { break; };
+                if s = 1 { looped = true; break; };
+                if cur >= 0 && cur < size(&state) { state.set(cur, 1); };
+                path.push(cur);
+                if cur < 0 || cur >= size(&out) { break; };
+                org = &get(out, cur);
+                next = (*org).root;
+                if !(*org).ok || !boolAt(&info.isMutRef, next) || next < 0 || next >= n { break; };
+                cur = next;
+            };
+            i = size(&path);
+            while i > 0 [{ affirm i >= 0; affirm i <= size(path); }] shrinks i {
+                i = i - 1;
+                node = get(&path, i);
+                if node >= 0 && node < size(&out) {
+                    org = &get(out, node);
+                    ok = (*org).ok && !looped;
+                    root = (*org).root;
+                    if ok && boolAt(&info.isMutRef, root) {
+                        ok = false;
+                        if root >= 0 && root < size(&out) {
+                            owner = &get(out, root);
+                            if (*owner).ok {
+                                steps = clone((*owner).steps);
+                                for st in &(*org).steps { steps.push(clone(st)); };
+                                ownerRoot = (*owner).root;
+                                if node < size(&out) { out.set(node, MutBorrowOrigin { ok: true, root: ownerRoot, steps: steps }); };
+                                ok = true;
+                            };
+                        };
+                    } else if ok && boolAt(&info.isRef, root) {
+                        ok = false;
+                    };
+                    if !ok && node < size(&out) { out.set(node, MutBorrowOrigin { ok: false, root: 0 - 1, steps: [] }); };
+                };
+                if node >= 0 && node < size(&state) { state.set(node, 2); };
+            };
+        };
+    };
+    return out;
+};
+// The positional allocator tags of the place `steps` reaches through the `&mut` local `l`, taken from the owner
+// its resolved origin borrows, or "" when the owner is not known.
+fn mutRefPlaceTag(p: &Program, ix: &OwnIndex, cx: &Context, l: Int, steps: &List<RefStep>) -> String ~ {
+    if !cx.hasRegionTaggedLocal || l < 0 || l >= size(&cx.mutBorrowOrigins) { return String::new(); };
+    org = &get(cx.mutBorrowOrigins, l);
+    if !(*org).ok { return String::new(); };
+    full = clone((*org).steps);
+    for st in steps { full.push(clone(st)); };
+    root = (*org).root;
+    pos = intAtDef(&cx.info.pos, root, 0 - 1);
+    if pos < 0 || pos >= size(&cx.function.locals) { return String::new(); };
+    owner = &get(cx.function.locals, pos);
+    return dropPlaceTag(ix, p, owner, &(*owner).ty, &full);
+};
+// The tags a list mutation through the untagged `&mut` local `d` needs (those of the place `steps` reaches), or "".
+// MirOwnership must keep `d` as declared, so the mutation goes through a fresh tagged copy of it instead.
+fn mutRefMutationTag(p: &Program, ix: &OwnIndex, cx: &Context, d: &LocalDecl, steps: &List<RefStep>) -> String ~ {
+    if (*d).named { for b in &(*d).name.bytes { if toInt(b) = 64 || toInt(b) = 126 { return String::new(); }; }; };
+    return mutRefPlaceTag(p, ix, cx, (*d).id, steps);
+};
 // Native code stores over the place, so what it owned is freed here, through a shallow copy that owns it
 fn releaseReferent(p: &Program, ix: &OwnIndex, cx: &Context, root: Int, steps: &List<RefStep>, r: &mut Rewrite) -> List<Statement> ~ {
     isMutRef = boolAt(&cx.info.isMutRef, root);
@@ -617,7 +782,15 @@ fn releaseReferent(p: &Program, ix: &OwnIndex, cx: &Context, root: Int, steps: &
         place = freshLocal(&mut *r, Type::TMutRef { inner: Box::new(clone(placeTy)), lt: Lifetime::LScoped });
         out.push(Statement::Assign { local: place, rv: Rvalue::Borrow { root: root, steps: clone(steps), mutable: true } });
     };
-    old = freshLocal(&mut *r, placeTy);
+    old = 0;
+    if size(steps) = 0 && isMutParam {
+        old = freshLocalTaggedAs(&mut *r, placeTy, &get(cx.function.locals, rpos));
+    } else if !isMutRef {
+        placeTag = dropPlaceTag(ix, p, &get(cx.function.locals, rpos), &baseTy, steps);
+        old = freshTaggedLocal(&mut *r, placeTy, placeTag);
+    } else {
+        old = freshTaggedLocal(&mut *r, placeTy, mutRefPlaceTag(p, ix, cx, root, steps));
+    };
     if size(steps) = 0 && isMutParam {
         out.push(Statement::Assign { local: old, rv: Rvalue::Use { o: Operand::Copy { local: root } } });
     } else {
@@ -630,10 +803,21 @@ fn rewriteStatement(p: &Program, ix: &OwnIndex, cx: &Context, block: Int, index:
         a = st as Statement::AssignRef;
         ops = rewriteOperands(cx, after, roles(&a.rv), &mut *r);
         stmts = ops.before;
+        target = a.local;
         if !(a.rv is Rvalue::ListOp && isListMutationIntrinsic((a.rv as Rvalue::ListOp).op)) {
             stmts = concatStatements(stmts, releaseReferent(p, ix, cx, a.local, &a.steps, &mut *r));
+        } else if cx.hasRegionTaggedLocal && boolAt(&cx.info.isMutRef, a.local) {
+            pos = intAtDef(&cx.info.pos, a.local, 0 - 1);
+            if pos >= 0 && pos < size(&cx.function.locals) {
+                d = &get(cx.function.locals, pos);
+                tag = mutRefMutationTag(p, ix, cx, d, &a.steps);
+                if size(&tag.bytes) > 0 {
+                    target = freshTaggedLocal(&mut *r, clone((*d).ty), tag);
+                    stmts.push(Statement::Assign { local: target, rv: Rvalue::Use { o: Operand::Copy { local: a.local } } });
+                };
+            };
         };
-        p4t3 = stmts; p4t3.push(Statement::AssignRef { local: a.local, steps: clone(a.steps), rv: withOperands(&a.rv, &ops.operands) }); return concatStatements(p4t3, &ops.after);
+        p4t3 = stmts; p4t3.push(Statement::AssignRef { local: target, steps: clone(a.steps), rv: withOperands(&a.rv, &ops.operands) }); return concatStatements(p4t3, &ops.after);
     };
     if st is Statement::Assign {
         a = st as Statement::Assign;
@@ -1008,6 +1192,8 @@ fn buildBoxUnboxContext(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
         isMutated: isMutated,
         peekScrutinees: makeBools(span, false),
         allViewPeeks: makeBools(span, false),
+        hasRegionTaggedLocal: false,
+        mutBorrowOrigins: [],
     };
 };
 
@@ -1207,6 +1393,8 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
             isMutated: isMutated,
             peekScrutinees: makeBools(span, false),
             allViewPeeks: makeBools(span, false),
+            hasRegionTaggedLocal: false,
+            mutBorrowOrigins: [],
         };
         peekScrutinees = computePeekScrutinees(p, ix, &cx0, span);
         allViewPeeks = computeAllViewPeeks(p, ix, &cx0, span);
@@ -1249,6 +1437,9 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
             };
         };
     };
+    hasRegionTaggedLocal = anyRegionTaggedLocal(&f);
+    let mutBorrowOrigins: List<MutBorrowOrigin> = [];
+    if hasRegionTaggedLocal { mutBorrowOrigins = mutBorrowOriginsOf(p, ix, &f, &info, &defCounts); };
     if !anyCand {
         emptySkip = [];
         loans = if haveLoans0 && !anyPeekScrut { savedLoans0 } else { loanStatesFull(p, ix, &f, &info, &emptySkip, &peekScrutinees) };
@@ -1272,6 +1463,8 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
             isMutated: isMutated,
             peekScrutinees: peekScrutinees,
             allViewPeeks: allViewPeeks,
+            hasRegionTaggedLocal: hasRegionTaggedLocal,
+            mutBorrowOrigins: mutBorrowOrigins,
         };
     };
     loans = [];
@@ -1299,6 +1492,8 @@ fn contextOf(p: &Program, ix: &OwnIndex, f: Function) -> Context ~ {
         isMutated: isMutated,
         peekScrutinees: peekScrutinees,
         allViewPeeks: allViewPeeks,
+        hasRegionTaggedLocal: hasRegionTaggedLocal,
+        mutBorrowOrigins: mutBorrowOrigins,
     };
     while !converged ~ {
         loans = loanStatesFull(p, ix, &cx.function, &cx.info, &skip, &cx.peekScrutinees);

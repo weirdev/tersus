@@ -1,13 +1,13 @@
 import std::core::types { Option };
 import std::core::storage { listPopValue };
-import data::codec::codec { GenericArg, Lifetime, Region, Type, Parsed, namedTypeName, typeNamedKey };
+import data::codec::codec { GenericArg, Lifetime, Region, Type, Parsed, namedTypeName, typeNamedKey, taggedRegionVarsOf };
 import data::defs::defs { LangItem, defTypeIndexMap, defBaseDef, defBaseLangItem, defBaseModelAttr, defHasAttr, defIsLocalCell, defIsLocalCellByName };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::meta::meta { LocalKind };
 import mir::abi::selected { SelectedBinding };
-import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, derefAddrInner, sequenceElemOf, isTrustedStorageDecl, computeProgramDropTable, typeNeedsDropWithFlags, typeDeclDefId, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Rvalue, RefStep, Field, TypeDecl };
+import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, derefAddrInner, sequenceElemOf, declSingleAddrLayoutElem, declSequenceLayoutElem, isTrustedStorageDecl, computeProgramDropTable, typeNeedsDropWithFlags, typeDeclDefId, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Rvalue, RefStep, Field, TypeDecl };
 import mir::support::support { ownerOf, variantsOf, declName };
-import mir::support::cfg { makeBools, makeInts, operandLocal, intSetInsert, localSpan };
+import mir::support::cfg { makeBools, makeInts, operandLocal, intSetHas, intSetInsert, localSpan };
 
 fn noOwnershipBlocks() -> List<MirBlock> { return []; };
 fn noOwnershipLocals() -> List<LocalDecl> { return []; };
@@ -61,6 +61,13 @@ struct OwnIndex {
     pub ctorOwner: HashMap<String, Int>,
     pub typeNeedsDrop: List<Bool>,
     pub dropFnElided: List<Bool>,
+    // By type: the allocator handles its own drop takes, and those plus its fields' (positional tag order), counted once per program.
+    pub dropOwnSlots: List<Int>,
+    pub typeDropSlots: List<Int>,
+    pub typeDropCyclic: List<Bool>,
+    // By type, the container handle each slot of its held value takes ([] when unknown); by function, the parameter a call's `&mut` result reborrows, or -1.
+    pub heldTagMap: List<List<Int>>,
+    pub reborrowCallParam: List<Int>,
     pub typeHasRef: List<Bool>,
     pub typeHasMutRef: List<Bool>,
     pub fieldHoldsRef: List<Bool>,
@@ -85,6 +92,9 @@ struct LocalInfo {
     pub isMutBorrowed: List<Bool>,
 };
 impl Clone for LocalInfo { };
+// What a `&mut` local borrows, when its only definition is a `&mut` borrow of a place or a move or copy of another `&mut` local.
+struct MutBorrowOrigin { pub ok: Bool, pub root: Int, pub steps: List<RefStep> };
+impl Clone for MutBorrowOrigin { };
 struct Context {
     pub function: Function,
     pub info: LocalInfo,
@@ -104,6 +114,8 @@ struct Context {
     pub isMutated: List<Bool>,
     pub peekScrutinees: List<Bool>,
     pub allViewPeeks: List<Bool>,
+    pub hasRegionTaggedLocal: Bool,
+    pub mutBorrowOrigins: List<MutBorrowOrigin>,
 };
 // (taken: the locals given their only value by a field taken out of another value, which own what they hold)
 impl Clone for Context { };
@@ -356,6 +368,27 @@ fn freshLocal(r: &mut Rewrite, ty: Type) -> Int ~ {
     (*r).next = n + 1;
     (*r).locals.push(LocalDecl { id: n, kind: LocalKind::Temp, named: false, name: String::new(), ty: ty });
     return n;
+};
+// A shallow copy of `source` holds its allocator handles in the same slots, so it takes the same positional tags
+// (MirEmit resolves an untagged drop only when the function has a single handle of that kind).
+fn freshLocalTaggedAs(r: &mut Rewrite, ty: Type, source: &LocalDecl) -> Int ~ {
+    return freshTaggedLocal(&mut *r, ty, regionTagsOfDecl(source));
+};
+fn freshTaggedLocal(r: &mut Rewrite, ty: Type, tag: String) -> Int ~ {
+    n = (*r).next;
+    (*r).next = n + 1;
+    tagged = size(&tag.bytes) > 0;
+    (*r).locals.push(LocalDecl { id: n, kind: LocalKind::Temp, named: tagged, name: tag, ty: ty });
+    return n;
+};
+fn regionTagsOfDecl(d: &LocalDecl) -> String ~ {
+    if !d.named { return String::new(); };
+    n = size(&d.name.bytes);
+    at = d.name.find(toByte(64), 0);
+    tl = d.name.find(toByte(126), 0);
+    start = if at >= 0 && (tl < 0 || at < tl) { at } else { tl };
+    if start < 0 || start >= n { return String::new(); };
+    return "$".concatString(d.name.slice(start, n));
 };
 fn isDropFunction(p: &Program, name: &String) -> Bool ~ { return isDropOf(p, name); };
 fn hasDrop(p: &Program, name: &String) -> Bool ~ { return size(dropOf(p, name).bytes) > 0; };
@@ -1121,7 +1154,7 @@ fn buildOwnIndexWithSelected(p: &Program, selected: &List<SelectedBinding>) -> O
     for h in &holders { holderSet.insert(clone(h)); };
     names = fieldNames(p);
     fieldHoldsRef = buildFieldHoldsRef(p, &ctorOwner, &typeHasRef, &names);
-    return OwnIndex {
+    ix = OwnIndex {
         names: names,
         holders: holders,
         holderSet: holderSet,
@@ -1137,7 +1170,233 @@ fn buildOwnIndexWithSelected(p: &Program, selected: &List<SelectedBinding>) -> O
         typeCarriesAddr: typeCarriesAddr,
         selected: clone(selected),
         selectedByName: selectedByName,
+        dropOwnSlots: [],
+        typeDropSlots: [],
+        typeDropCyclic: [],
+        heldTagMap: [],
+        reborrowCallParam: reborrowCallParamByFn(p),
     };
+    own = ownDropSlotsByType(p, &ix);
+    ix.dropOwnSlots = own;
+    cyc = makeBools(size(&p.types), false);
+    slots = typeDropSlotsByType(p, &ix, &mut cyc);
+    ix.typeDropSlots = slots;
+    ix.typeDropCyclic = cyc;
+    held = heldTagMapByType(p, &ix);
+    ix.heldTagMap = held;
+    return ix;
+};
+fn dropFnAllocParams(p: &Program, fnIdx: &HashMap<String, Int>, dropFn: &String) -> Int ~ {
+    if size(dropFn.bytes) = 0 { return 0; };
+    fi = HashMap::lookup(fnIdx, dropFn, 0 - 1);
+    if fi < 0 || fi >= size(&p.functions) { return 0; };
+    f = &get(p.functions, fi);
+    let allocParams: HashSet<Int> = HashSet::new();
+    for pi in 0..size(&(*f).params) { if pi > 0 { allocParams.insert(get(&(*f).params, pi)); }; };
+    cnt = 0;
+    for ld in &(*f).locals { if ld.ty is Type::TNamed && allocParams.contains(&ld.id) { cnt = cnt + 1; }; };
+    return cnt;
+};
+fn ownDropSlotsByType(p: &Program, ix: &OwnIndex) -> List<Int> ~ {
+    out = makeInts(size(&p.types), 0);
+    for di in 0..size(&p.types) {
+        if !(di < size(&ix.dropFnElided) && get(&ix.dropFnElided, di)) {
+            name = declName(&get(p.types, di));
+            df = dropOf(p, &name);
+            n = dropFnAllocParams(p, &ix.fnIdx, &df);
+            if di < size(&out) { out.set(di, n); };
+        };
+    };
+    return out;
+};
+// -1 not yet counted, -2 being counted: a type reached again through its own fields adds nothing.
+// cyc marks types that reach a cycle; their memo depends on where the walk entered the cycle.
+fn typeDropSlotsByType(p: &Program, ix: &OwnIndex, cyc: &mut List<Bool>) -> List<Int> ~ {
+    memo = makeInts(size(&p.types), 0 - 1);
+    for di in 0..size(&p.types) { reach = false; n = declDropSlots(p, ix, &mut memo, &mut *cyc, &mut reach, di); };
+    return memo;
+};
+fn declDropSlots(p: &Program, ix: &OwnIndex, memo: &mut List<Int>, cyc: &mut List<Bool>, reach: &mut Bool, di: Int) -> Int ~ {
+    if di < 0 || di >= size(&*memo) || di >= size(&p.types) { return 0; };
+    m = get(&*memo, di);
+    if m >= 0 { if di < size(&*cyc) && get(&*cyc, di) { *reach = true; }; return m; };
+    if m = 0 - 2 { *reach = true; return 0; };
+    (*memo).set(di, 0 - 2);
+    own = false;
+    total = if di < size(&ix.dropOwnSlots) { get(&ix.dropOwnSlots, di) } else { 0 };
+    d = &get(p.types, di);
+    if (*d) is TypeDecl::DStruct {
+        for fd in &((*d) as TypeDecl::DStruct).fields { total = total + fieldDropSlots(p, ix, &mut *memo, &mut *cyc, &mut own, &fd.ty); };
+    } else if (*d) is TypeDecl::DEnum {
+        for v in &((*d) as TypeDecl::DEnum).variants {
+            for fd in &v.fields { total = total + fieldDropSlots(p, ix, &mut *memo, &mut *cyc, &mut own, &fd.ty); };
+        };
+    };
+    // dropPlaceTag also steps through a Box or sequence into what its Addr holds, so a cycle through that edge
+    // makes the memo path-dependent too; those slots are already in the container's own, so none are added.
+    held = declSingleAddrLayoutElem(&*d);
+    if !(held.out is Option::Some) { held = declSequenceLayoutElem(&*d); };
+    if held.out is Option::Some { heldOut = held.out; heldTy = (heldOut as Option::Some).value; n = fieldDropSlots(p, ix, &mut *memo, &mut *cyc, &mut own, &heldTy); };
+    if di < size(&*memo) { (*memo).set(di, total); };
+    if own { if di < size(&*cyc) { (*cyc).set(di, true); }; *reach = true; };
+    return total;
+};
+fn fieldDropSlots(p: &Program, ix: &OwnIndex, memo: &mut List<Int>, cyc: &mut List<Bool>, reach: &mut Bool, t: &Type) -> Int ~ {
+    if !needsDropFast(p, ix, t) { return 0; };
+    return typeDropSlotsIn(p, ix, &mut *memo, &mut *cyc, &mut *reach, t);
+};
+fn typeDropSlotsIn(p: &Program, ix: &OwnIndex, memo: &mut List<Int>, cyc: &mut List<Bool>, reach: &mut Bool, t: &Type) -> Int ~ {
+    if t is Type::TArray {
+        elem = Box::unbox(clone((t as Type::TArray).elem));
+        return typeDropSlotsIn(p, ix, &mut *memo, &mut *cyc, &mut *reach, &elem);
+    };
+    if t is Type::TTuple {
+        total = 0;
+        for e in (t as Type::TTuple).elems { total = total + fieldDropSlots(p, ix, &mut *memo, &mut *cyc, &mut *reach, e); };
+        return total;
+    };
+    if !(t is Type::TNamed) { return 0; };
+    nkey = typeNamedKey(t);
+    di = declIndex(p, &nkey);
+    if di < 0 {
+        df = dropOf(p, &nkey);
+        return dropFnAllocParams(p, &ix.fnIdx, &df);
+    };
+    return declDropSlots(p, ix, &mut *memo, &mut *cyc, &mut *reach, di);
+};
+fn dropOwnSlotCount(ix: &OwnIndex, p: &Program, t: &Type) -> Int ~ {
+    if !(t is Type::TNamed) { return 0; };
+    nkey = typeNamedKey(t);
+    di = declIndex(p, &nkey);
+    if di >= 0 && di < size(&ix.dropOwnSlots) { return get(&ix.dropOwnSlots, di); };
+    df = dropOf(p, &nkey);
+    return dropFnAllocParams(p, &ix.fnIdx, &df);
+};
+fn dropHasSeenStr(seen: &List<String>, s: &String) -> Bool ~ {
+    for x in seen { if x = s { return true; }; };
+    return false;
+};
+fn dropTypeSlotCount(ix: &OwnIndex, p: &Program, t: &Type, seen: &List<String>) -> Int ~ {
+    if t is Type::TArray {
+        arr = t as Type::TArray;
+        elem = Box::unbox(clone(arr.elem));
+        return dropTypeSlotCount(ix, p, &elem, seen);
+    };
+    if t is Type::TTuple {
+        total = 0;
+        for e in (t as Type::TTuple).elems {
+            if needsDropFast(p, ix, e) {
+                total = total + dropTypeSlotCount(ix, p, e, seen);
+            };
+        };
+        return total;
+    };
+    if !(t is Type::TNamed) { return 0; };
+    nkey = typeNamedKey(t);
+    if dropHasSeenStr(seen, &nkey) { return 0; };
+    di = declIndex(p, &nkey);
+    if di < 0 || di >= size(&p.types) || di >= size(&ix.typeDropSlots) { return dropOwnSlotCount(ix, p, t); };
+    if !(di < size(&ix.typeDropCyclic) && get(&ix.typeDropCyclic, di)) { return get(&ix.typeDropSlots, di); };
+    nextSeen = clone(seen);
+    nextSeen.push(clone(nkey));
+    total = dropOwnSlotCount(ix, p, t);
+    d = &get(p.types, di);
+    if (*d) is TypeDecl::DStruct {
+        for fd in &((*d) as TypeDecl::DStruct).fields { if needsDropFast(p, ix, &fd.ty) { total = total + dropTypeSlotCount(ix, p, &fd.ty, &nextSeen); }; };
+    } else if (*d) is TypeDecl::DEnum {
+        for v in &((*d) as TypeDecl::DEnum).variants {
+            for fd in &v.fields { if needsDropFast(p, ix, &fd.ty) { total = total + dropTypeSlotCount(ix, p, &fd.ty, &nextSeen); }; };
+        };
+    };
+    return total;
+};
+fn heldTagMapByType(p: &Program, ix: &OwnIndex) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    let emptySeen: List<String> = [];
+    for di in 0..size(&p.types) {
+        let m: List<Int> = [];
+        d = &get(p.types, di);
+        own = if di < size(&ix.dropOwnSlots) { get(&ix.dropOwnSlots, di) } else { 0 };
+        held = declSingleAddrLayoutElem(&*d);
+        if !(held.out is Option::Some) { held = declSequenceLayoutElem(&*d); };
+        if own > 0 && held.out is Option::Some {
+            heldOut = held.out;
+            heldTy = (heldOut as Option::Some).value;
+            heldSlots = dropTypeSlotCount(ix, p, &heldTy, &emptySeen);
+            if heldSlots > 0 {
+                name = declName(&*d);
+                df = dropOf(p, &name);
+                fi = HashMap::lookup(&ix.fnIdx, &df, 0 - 1);
+                if fi >= 0 && fi < size(&p.functions) { m = heldTagSlots(&get(p.functions, fi), &heldTy, heldSlots, own); };
+            };
+        };
+        out.push(m);
+    };
+    return out;
+};
+fn heldTagSlots(g: &Function, heldTy: &Type, heldSlots: Int, own: Int) -> List<Int> ~ {
+    let none: List<Int> = [];
+    np = size(&(*g).params);
+    let paramPos: HashMap<Int, Int> = HashMap::new();
+    for pi in 0..np { if pi > 0 { paramPos.insertIfAbsent(get(&(*g).params, pi), pi); }; };
+    let slotName: List<String> = [];
+    for pi in 0..np { slotName.push(String::new()); };
+    slotSet = makeBools(np, false);
+    for ld in &(*g).locals {
+        if ld.named && ld.ty is Type::TNamed {
+            pi = HashMap::lookup(&paramPos, &ld.id, 0 - 1);
+            if pi > 0 && pi < np {
+                if get(&slotSet, pi) { return none; };
+                slotSet.set(pi, true);
+                slotName.set(pi, clone(ld.name));
+            };
+        };
+    };
+    handleIdx = emptyOwnIntMap();
+    handles = 0;
+    for pi in 0..np {
+        if get(&slotSet, pi) {
+            handleIdx.insertIfAbsentBorrowed(&get(slotName, pi), handles);
+            handles = handles + 1;
+        };
+    };
+    if handles != own { return none; };
+    for ld in &(*g).locals {
+        if let Type::TAddr { inner: ai } = &ld.ty {
+            if ld.named && *Deref::deref(ai) = *heldTy {
+                names = taggedRegionVarsOf(&ld.name);
+                if size(&names) = heldSlots {
+                    let m: List<Int> = [];
+                    for nm in &names {
+                        pos = HashMap::lookup(&handleIdx, nm, 0 - 1);
+                        if pos < 0 { return none; };
+                        m.push(pos);
+                    };
+                    return m;
+                };
+            };
+        };
+    };
+    return none;
+};
+fn reborrowCallParamByFn(p: &Program) -> List<Int> ~ {
+    let out: List<Int> = [];
+    for fi in 0..size(&p.functions) { out.push(reborrowParamOf(&get(p.functions, fi))); };
+    return out;
+};
+// The callee returns `&mut` of the type its single `from` parameter refers to, and every allocator tag of that
+// parameter names one region, so the place it returns has the argument's positional tags.
+fn reborrowParamOf(g: &Function) -> Int ~ {
+    if size((*g).from) != 1 || size(&(*g).fromThrough) != 0 || !((*g).returns is Type::TMutRef) { return 0 - 1; };
+    pid = get((*g).from, 0);
+    if pid < 0 || pid >= size((*g).locals) || !intSetHas(&(*g).mutBorrowed, pid) { return 0 - 1; };
+    d = &get((*g).locals, pid);
+    if (*d).id != pid || (*d).ty != *Deref::deref(((*g).returns as Type::TMutRef).inner) { return 0 - 1; };
+    tags = taggedRegionVarsOf(&(*d).name);
+    if size(&tags) = 0 { return 0 - 1; };
+    for i in 1..size(&tags) { if get(&tags, i) != get(&tags, 0) { return 0 - 1; }; };
+    for pi in 0..size((*g).params) { if get((*g).params, pi) = pid { return pi; }; };
+    return 0 - 1;
 };
 fn buildOwnIndex(p: &Program) -> OwnIndex ~ {
     let emptySel: List<SelectedBinding> = [];

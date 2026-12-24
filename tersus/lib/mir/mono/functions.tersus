@@ -484,7 +484,9 @@ fn monoLocalIdByVarName(locals: &List<FullRecord>, varName: &String) -> String ~
     return String::new();
 };
 
-struct CallMatchOut { types: List<List<Token>>, regionKinds: List<String>, regionVars: List<String>, originComplete: Bool, error: String };
+// `typeRegionKinds`/`typeRegionVars` hold one entry per allocator region nested in `types`, in the order the
+// callee's `$treg_<n>` handles are made, so same-kind regions keep the caller's variable at each position.
+struct CallMatchOut { types: List<List<Token>>, regionKinds: List<String>, regionVars: List<String>, typeRegionKinds: List<String>, typeRegionVars: List<String>, originComplete: Bool, error: String };
 impl Clone for CallMatchOut { };
 fn monoTokensUseTypeParam(ts: &List<Token>, name: &String) -> Bool ~ {
     isIf = isInterfaceParamName(name);
@@ -526,9 +528,45 @@ fn monoMatchOneArgSpan<'a, 'b>(bs: List<MonoBinding>, callerLocals: &List<FullRe
     };
     return bs;
 };
+// `normalizeRlocalTokens` that also records, for each slot left as `rkind`, its kind and the caller variable it
+// came from ("" for an `rkind` already there), in order and with repeats, before normalization forgets them.
+fn normalizeRlocalTokensRecording(locals: &List<FullRecord>, ts: &List<Token>, kinds: &mut List<String>, vars: &mut List<String>) -> List<Token> ~ {
+    out = List::withCapacity(size(ts));
+    i = 0;
+    while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] shrinks size(ts) - i {
+        if i + 2 < size(ts) && full::tokens::wordIs(ts, i, "rlocal") {
+            vname = full::tokens::textAt(ts, i + 2);
+            kname = monoLocalKindByName(locals, &vname);
+            if size(kname.bytes) > 0 {
+                out.push(full::tokens::word(String::fromStr("rkind"))); out.push(full::tokens::name(clone(kname)));
+                (*kinds).push(kname);
+                (*vars).push(vname);
+            } else {
+                out.push(full::tokens::word(String::fromStr("rsys")));
+            };
+            i = i + 3;
+        } else if i + 1 < size(ts) && (full::tokens::wordIs(ts, i, "rparam") || full::tokens::wordIs(ts, i, "rvar")) {
+            out.push(full::tokens::word(String::fromStr("rsys")));
+            i = i + 2;
+        } else {
+            if i + 1 < size(ts) && full::tokens::wordIs(ts, i, "rkind") {
+                kname = full::tokens::textAt(ts, i + 1);
+                if size(kname.bytes) > 0 {
+                    (*kinds).push(kname);
+                    (*vars).push(String::new());
+                };
+            };
+            out.push(clone(get(ts, i)));
+            i = i + 1;
+        };
+    };
+    return out;
+};
 fn monoFinishCallMatch(callerLocals: &List<FullRecord>, target: &FullFunction, bs: &List<MonoBinding>, observed: Bool) -> CallMatchOut ~ {
     originComplete = observed;
     out = [];
+    trks = [];
+    trvs = [];
     err = String::new();
     tpP = monoFind(&(*target).header, "typeparams");
     tpN = if tpP >= 0 { full::tokens::numberAt(&(*target).header, tpP + 1) } else { 0 };
@@ -538,7 +576,7 @@ fn monoFinishCallMatch(callerLocals: &List<FullRecord>, target: &FullFunction, b
             bIdx = monoLookupIndex(bs, tpView);
             if bIdx >= 0 && bIdx < size(bs) && size(&get(*bs, bIdx).tokens) > 0 {
                 raw = &get(*bs, bIdx).tokens;
-                normalized = normalizeRlocalTokens(callerLocals, raw);
+                normalized = normalizeRlocalTokensRecording(callerLocals, raw, &mut trks, &mut trvs);
                 if observed && normalized != *raw { originComplete = false; };
                 out.push(normalized);
             } else {
@@ -580,7 +618,7 @@ fn monoFinishCallMatch(callerLocals: &List<FullRecord>, target: &FullFunction, b
             };
         };
     };
-    return CallMatchOut { types: out, regionKinds: rks, regionVars: rvs, originComplete: originComplete && monoBindingsAgree(bs), error: err };
+    return CallMatchOut { types: out, regionKinds: rks, regionVars: rvs, typeRegionKinds: trks, typeRegionVars: trvs, originComplete: originComplete && monoBindingsAgree(bs), error: err };
 };
 fn monoCallMatchInLineSpans<'a>(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, target: &FullFunction, line: &List<Token>, argStarts: &List<Int>, argEnds: &List<Int>, dest: Str<'a>, observe: Bool) -> CallMatchOut ~ {
     bs = [];
@@ -1013,32 +1051,11 @@ fn monoRedirectCallAt(defs: &List<DefEntry>, callerLocals: &List<FullRecord>, va
         };
     };
     if !monoSkipTypeRegionHandles(skipTypeRegs, &name) {
-        for rawTy in &matched.types {
-            ti = 0;
-            while ti < size(rawTy) [{ affirm ti >= 0; affirm ti <= size(rawTy); }] ~ {
-                if ti + 2 < size(rawTy) && full::tokens::wordIs(rawTy, ti, "rlocal") {
-                    rv = full::tokens::textAt(rawTy, ti + 2);
-                    rk = monoLocalKindByName(callerLocals, &rv);
-                    if size(rk.bytes) > 0 {
-                        hl = monoResolveCallerHandle(callerLocals, varStack, handleStack, &rv, &rk);
-                        if size(hl.bytes) > 0 {
-                            extraHandleArgs.push([full::tokens::word(String::fromStr("copy")), full::tokens::word(hl)]);
-                        };
-                    };
-                    ti = ti + 3;
-                } else if ti + 1 < size(rawTy) && full::tokens::wordIs(rawTy, ti, "rkind") {
-                    rk = full::tokens::textAt(rawTy, ti + 1);
-                    if size(rk.bytes) > 0 {
-                        noVar = String::new();
-                        hl = monoResolveCallerHandle(callerLocals, varStack, handleStack, &noVar, &rk);
-                        if size(hl.bytes) > 0 {
-                            extraHandleArgs.push([full::tokens::word(String::fromStr("copy")), full::tokens::word(hl)]);
-                        };
-                    };
-                    ti = ti + 2;
-                } else {
-                    ti = ti + 1;
-                };
+        nSlots = if size(&matched.typeRegionKinds) < size(&matched.typeRegionVars) { size(&matched.typeRegionKinds) } else { size(&matched.typeRegionVars) };
+        for ti in 0..nSlots {
+            hl = monoResolveCallerHandle(callerLocals, varStack, handleStack, get(&matched.typeRegionVars, ti), get(&matched.typeRegionKinds, ti));
+            if size(hl.bytes) > 0 {
+                extraHandleArgs.push([full::tokens::word(String::fromStr("copy")), full::tokens::word(hl)]);
             };
         };
     };

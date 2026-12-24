@@ -1,4 +1,4 @@
-import data::codec::codec { Token, isRegionParamName };
+import data::codec::codec { Token, isImplicitRegionParamStr, isRegionParamName };
 import std::core::storage { listPopValue };
 import data::ast::ast { AstNode };
 import data::defs::defs { DefKind, LangItem, defCanonicalName };
@@ -10,7 +10,7 @@ import mir::full::records { LexicalExit, loopHeader, loopBody, loopExit, setLoop
 import mir::full::tokens { appendTokens, appendTokensInto, argEnd, constantEnd, integerAt, intToken, intsEnd, isPrimitiveTypeTag, isRefAt, name, namedBoxAt, namesEnd, numberAt, operandEnd, paramEnd, quotedAt, refInnerAt, sliceTokens, stepsEnd, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites, targets };
 import std::core::types { Option };
-import mir::copies::keys { CloneBoundFn, CopyCx, CopyKey, CopyNeed, CopiedFunction, copyGround, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, copyLookupIndex, instanceAtListIndexed, mentionsParam, nameOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned, traitBaseOf };
+import mir::copies::keys { CloneBoundFn, CopyCx, RegionArity, CopyKey, CopyNeed, CopiedFunction, copyGround, CopyBinding, CopyInstance, DispatchEdge, containsDispatch, boundCallOf, boundCallInCx, concreteKey, copyLookup, copyLookupIndex, instanceAtListIndexed, mentionsParam, nameOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned, traitBaseOf };
 import mir::copies::types { renameVariantTokens, renamesOf, substituteArg, substituteType, typeNameIn };
 import mir::copies::calls { CopyCall, CopyTarget, boxedArray, checkedClone, cloneTarget, cloneTargetIndexed, copyRoleIs, inlineClone, isReference, matchPairedBindings, matchTy, ownerOfType, resolveBound, target, unref };
 import mir::copies::proofs { rewriteCopyPayload };
@@ -409,20 +409,33 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
 };
 struct ForwardedBoundCall { pub rootParam: String, pub traitName: String, pub method: String, pub stubDef: Int };
 struct PlainCopyHeader { pub header: List<Token>, pub types: List<CopyBinding>, pub headerChanged: Bool };
-fn trailingRegionGenericArity(program: &FullProgram) -> HashMap<String, Int> ~ {
+// Each generic type whose last parameters are regions: its parameter count and how many trailing regions it has.
+fn trailingRegionGenericArity(program: &FullProgram) -> HashMap<String, RegionArity> ~ {
     out = HashMap::new();
     for g in &program.generics {
         ts = &g.tokens;
         n = numberAt(ts, 2);
         if n > 0 && 3 + 2 * n <= size(ts) {
-            if wordIs(ts, 4 + 2 * (n - 1), "region") || textStrAt(ts, 3 + 2 * (n - 1)).startsWith("@") {
-                out.insertIfAbsentBorrowed(&g.name, n);
+            k = 0;
+            scanning = true;
+            for back in 0..n {
+                pi = n - 1 - back;
+                pName = textStrAt(ts, 3 + 2 * pi);
+                if scanning && (wordIs(ts, 4 + 2 * pi, "region") || pName.startsWith("@")) {
+                    k = k + 1;
+                } else {
+                    scanning = false;
+                };
             };
+            if k > 0 { out.insertIfAbsentBorrowed(&g.name, RegionArity { total: n, trailing: k }); };
         };
     };
     return out;
 };
-fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<String, Int>) -> List<Token> ~ {
+// Puts back the regions copy-key normalization erased from a copy key type: each missing trailing region of a
+// named type, and each `rsys`, becomes `fixed`, or a fresh `$r`, `$r1`, ... per slot when `fixed` is empty, so
+// same-kind allocators at different positions stay distinct.
+fn bindRegionInCopyTy(ts: &List<Token>, fixed: &String, avoid: &String, regArity: &HashMap<String, RegionArity>, slots: &mut List<String>) -> List<Token> ~ {
     out = [];
     i = 0;
     n = size(ts);
@@ -431,26 +444,29 @@ fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<Strin
             nm = textStrAt(ts, i + 1);
             argc = numberAt(ts, i + 2);
             gaIdx = regArity.lookupIndex(&nm);
-            ga = if gaIdx >= 0 { *regArity.valueRefAt(gaIdx) } else { 0 };
-            if argc >= 0 && ga = argc + 1 {
+            total = if gaIdx >= 0 { (*regArity.valueRefAt(gaIdx)).total } else { 0 };
+            trailing = if gaIdx >= 0 { (*regArity.valueRefAt(gaIdx)).trailing } else { 0 };
+            if argc >= 0 && argc < total && total - argc <= trailing {
                 p = i + 3;
                 kept = [];
                 for k in 0..argc {
                     ae = argEnd(ts, p);
                     if ae > p && ae <= n {
                         sl = sliceTokens(ts, p, ae);
-                        sub = bindRegionInCopyTy(&sl, rname, regArity);
+                        sub = bindRegionInCopyTy(&sl, fixed, avoid, regArity, slots);
                         kept = appendTokens(kept, &sub);
                         p = ae;
                     };
                 };
                 out.push(word(String::fromStr("named")));
                 out.push(clone(get(ts, i + 1)));
-                out.push(intToken(ga));
+                out.push(intToken(total));
                 out = appendTokens(out, &kept);
-                out.push(word(String::fromStr("region")));
-                out.push(word(String::fromStr("rparam")));
-                out.push(name(clone(rname)));
+                for m in argc..total {
+                    out.push(word(String::fromStr("region")));
+                    out.push(word(String::fromStr("rparam")));
+                    out.push(name(copyRegionSlotName(fixed, avoid, slots)));
+                };
                 if p > i && p <= n { i = p; } else { i = i + 1; };
             } else {
                 out.push(clone(get(ts, i)));
@@ -458,7 +474,7 @@ fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<Strin
             };
         } else if !get(ts, i).quoted && get(ts, i).text.eqStr("rsys") {
             out.push(word(String::fromStr("rparam")));
-            out.push(name(clone(rname)));
+            out.push(name(copyRegionSlotName(fixed, avoid, slots)));
             i = i + 1;
         } else {
             out.push(clone(get(ts, i)));
@@ -466,6 +482,22 @@ fn bindRegionInCopyTy(ts: &List<Token>, rname: &String, regArity: &HashMap<Strin
         };
     };
     return out;
+};
+// Fresh slots count up from past `avoid` (the function's own region) when that is itself `$r` or `$r<n>`.
+fn copyRegionSlotName(fixed: &String, avoid: &String, slots: &mut List<String>) -> String ~ {
+    if size(&fixed.bytes) > 0 { return clone(fixed); };
+    first = 0;
+    av = avoid.asStr();
+    an = size(&avoid.bytes);
+    if an >= 2 && isImplicitRegionParamStr(av) && !av.same("ctx") {
+        v = 0;
+        for ci in 2..an { v = v * 10 + toInt(get(&avoid.bytes, ci)) - 48; };
+        first = v + 1;
+    };
+    idx = first + size(slots);
+    nm = if idx = 0 { String::fromStr("$r") } else { "$r".concatString(String::fromInt(idx)) };
+    (*slots).push(clone(nm));
+    return nm;
 };
 fn singleRegionParamOfFn(fun: &FullFunction) -> String ~ {
     h = &fun.header;
@@ -486,7 +518,7 @@ fn singleRegionParamOfFn(fun: &FullFunction) -> String ~ {
     };
     return String::new();
 };
-fn addRegionSizeParamToHeader(header: &List<Token>, rparam: &String) -> List<Token> ~ {
+fn addRegionSizeParamsToHeader(header: &List<Token>, rparams: &List<String>) -> List<Token> ~ {
     out = [];
     i = 0;
     n = size(header);
@@ -496,11 +528,11 @@ fn addRegionSizeParamToHeader(header: &List<Token>, rparam: &String) -> List<Tok
             cnt = numberAt(header, i + 1);
             if cnt >= 0 {
                 out.push(clone(get(header, i)));
-                out.push(intToken(cnt + 1));
+                out.push(intToken(cnt + size(rparams)));
                 for k in 0..cnt {
                     if i + 2 + k < n { out.push(clone(get(header, i + 2 + k))); };
                 };
-                out.push(name(clone(rparam)));
+                for rp in rparams { out.push(name(String::fromStr("@").concat(rp))); };
                 done = true;
                 step = 2 + cnt;
                 if step > 0 && i + step <= n { i = i + step; } else { i = i + 1; };
@@ -530,31 +562,32 @@ fn headerHasZeroSizeParams(header: &List<Token>) -> Bool ~ {
     };
     return false;
 };
-fn plainCopyHeader(regArity: &HashMap<String, Int>, fun: &FullFunction, params: &List<String>, key: &CopyKey) -> PlainCopyHeader ~ {
+// A copy key's types lost their regions. A copy that can take new region parameters (no function-typed key,
+// and no size parameters or just its own region) gets one per erased slot after its own; any other copy with
+// one region parameter keeps binding every slot to it.
+fn plainCopyHeader(regArity: &HashMap<String, RegionArity>, fun: &FullFunction, params: &List<String>, key: &CopyKey) -> PlainCopyHeader ~ {
     regParam = singleRegionParamOfFn(fun);
-    synthReg = false;
     hasFnKey = false;
     for kt0 in &key.types { if copyTypeHasFnOrClosure(kt0) { hasFnKey = true; }; };
-    if size(&regParam.bytes) = 0 && !hasFnKey && headerHasZeroSizeParams(&fun.header) {
-        regParam = String::fromStr("$r");
-        synthReg = true;
-    };
+    freshSlots = !hasFnKey && (size(&regParam.bytes) > 0 || headerHasZeroSizeParams(&fun.header));
+    bindSlots = freshSlots || size(&regParam.bytes) > 0;
+    fixed = if freshSlots { String::new() } else { clone(regParam) };
     bindings = [];
+    slots = [];
     anyChanged = false;
     for i in 0..size(params) {
         if i < size(key.types) {
             orig = get(&key.types, i);
             kt = clone(orig);
-            if size(&regParam.bytes) > 0 {
-                kt = bindRegionInCopyTy(&kt, &regParam, regArity);
+            if bindSlots {
+                kt = bindRegionInCopyTy(&kt, &fixed, &regParam, regArity, &mut slots);
                 if kt != orig { anyChanged = true; };
             };
             bindings.push(CopyBinding { name: clone(get(params, i)), tokens: kt });
         };
     };
-    rpTag = String::fromStr("@$r");
-    if synthReg && anyChanged {
-        return PlainCopyHeader { header: addRegionSizeParamToHeader(&fun.header, &rpTag), types: bindings, headerChanged: true };
+    if freshSlots && anyChanged && size(&slots) > 0 {
+        return PlainCopyHeader { header: addRegionSizeParamsToHeader(&fun.header, &slots), types: bindings, headerChanged: true };
     };
     return PlainCopyHeader { header: [], types: bindings, headerChanged: false };
 };
