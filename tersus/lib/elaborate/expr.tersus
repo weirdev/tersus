@@ -2539,8 +2539,24 @@ fn inferTupleCons(st: St, args: &List<Int>) -> St ~ {
 };
 fn inferNamedCall(st: St, e: Int, funct: Int, args: &List<Int>, namedKind: Int, bi: &Option<AstBuiltin>) -> St ~ {
     if namedKind = 1 { return inferTupleCons(st, args); };
-    if namedKind = 2 { return inferBoxNew(st, args); };
-    if namedKind = 3 { return inferUnbox(st, args); };
+    if namedKind = 2 {
+        boxProv = protocolName(&st, "Box");
+        fnPart = String::fromStr("new");
+        ak = assocKey(&boxProv, &fnPart);
+        if size(&boxProv.bytes) > 0 && st.assoc.lookupIndex(&ak) >= 0 {
+            return traitCall(st, funct, boxProv, fnPart, args);
+        };
+        return inferBoxNew(st, args);
+    };
+    if namedKind = 3 {
+        boxProv = protocolName(&st, "Box");
+        fnPart = String::fromStr("unbox");
+        ak = assocKey(&boxProv, &fnPart);
+        if size(&boxProv.bytes) > 0 && st.assoc.lookupIndex(&ak) >= 0 {
+            return traitCall(st, funct, boxProv, fnPart, args);
+        };
+        return inferUnbox(st, args);
+    };
     return inferArrayCall(st, e, funct, args, namedKind, bi);
 };
 fn inferArrayCall(st: St, e: Int, funct: Int, args: &List<Int>, namedKind: Int, bi: &Option<AstBuiltin>) -> St ~ {
@@ -2660,6 +2676,17 @@ fn inferCallDispatch(st: St, funct: Int, args: &List<Int>) -> St ~ {
         if inIdx >= 0 && !inScope(st, &fname) && !HashMap::contains(&st.fns, &fname) && !HashMap::contains(&st.templates, &fname) {
             iVal = *st.intrinsics.valueRefAt(inIdx);
             return pointerCall(st, fname, iVal, args);
+        };
+        if fname.eqStr("List::extend") || fname.eqStr("List::sliceCopy") {
+            listProv = protocolName(&st, "List");
+            fnPart = functionOf(&fname).toString();
+            ak = assocKey(&listProv, &fnPart);
+            if size(&listProv.bytes) > 0 && st.assoc.lookupIndex(&ak) >= 0 {
+                lpIdx = st.pointer.lookupIndex(&fname);
+                if lpIdx < 0 { return traitCall(st, funct, listProv, fnPart, args); };
+                lpVal = *st.pointer.valueRefAt(lpIdx);
+                return langListCopyCall(st, fname, lpVal, listProv, fnPart, args);
+            };
         };
         ptIdx = st.pointer.lookupIndex(&fname);
         if ptIdx >= 0 && !inScope(st, &fname) && !HashMap::contains(&st.fns, &fname) && !HashMap::contains(&st.templates, &fname) {
@@ -3159,6 +3186,40 @@ fn spawnTaskCall(st: St, key: String, inferred0: &List<TE>) -> St ~ {
     dP4v73 = emitBuiltinCall(&mut st, kv, &argNodes);
     return typed(st, st.nid, resultT, &spawnTes);
 };
+// Impls are seen in program order, so an element type whose Clone impl comes later fails the stdlib impl's T: Clone bound
+// here; the builtin then keeps the earlier behaviour, where the copy step finds that impl.
+fn langListCopyCall(st: St, fname: String, index: Int, listProv: String, fnPart: String, args: &List<Int>) -> St ~ {
+    st = inferAll(st, args);
+    if st.status != 0 { return st; };
+    inferred = takeTes(&mut st);
+    cloneHolds = false;
+    if size(&inferred) > 0 {
+        dZl = zonk(&mut st, teHead(&get(inferred, 0)));
+        recvTy = unrefOf(&st, st.ty);
+        shL = storageShape(&st, recvTy);
+        cloneProv = protocolName(&st, "Clone");
+        if shL.isList && size(&cloneProv.bytes) > 0 {
+            noArgs = [];
+            st = traitArgumentsMatching(st, cloneProv, shL.elem, &noArgs);
+            if st.status != 0 { return st; };
+            cloneHolds = st.ok;
+        };
+    };
+    if cloneHolds {
+        ats = typesHeads(&inferred);
+        st = resolveAssociatedForArgs(st, &listProv, &fnPart, &ats);
+        if st.status != 0 { return st; };
+        return callResolved(st, firstText(&st.names), &inferred);
+    };
+    bIdxOpt = builtinOfIndex(&st, index);
+    hasPrimIdx = false;
+    primIdx = AstPrim::Size;
+    if bIdxOpt is Option::Some && (bIdxOpt as Option::Some).value is AstBuiltin::Primitive {
+        hasPrimIdx = true;
+        primIdx = ((bIdxOpt as Option::Some).value as AstBuiltin::Primitive).op;
+    };
+    return pointerCallInferred(st, fname, index, bIdxOpt, hasPrimIdx, primIdx, inferred);
+};
 fn pointerCall(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
     bIdxOpt = builtinOfIndex(&st, index);
     hasPrimIdx = false;
@@ -3180,6 +3241,9 @@ fn pointerCall(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
     st = inferAll(st, args);
     if st.status != 0 { return st; };
     inferred0 = takeTes(&mut st);
+    return pointerCallInferred(st, name, index, bIdxOpt, hasPrimIdx, primIdx, inferred0);
+};
+fn pointerCallInferred(st: St, name: String, index: Int, bIdxOpt: Option<AstBuiltin>, hasPrimIdx: Bool, primIdx: AstPrim, inferred0: List<TE>) -> St ~ {
     st = builtinIndexType(st, index);
     if st.status != 0 { return st; };
     ft = st.ty;
@@ -5639,6 +5703,12 @@ fn foldedMod(a: Int, c: Int) -> Folded ~ {
     return Folded { value: a % c, status: 0, msg: String::new() };
 };
 
+fn isLangBoxMethod<'a>(st: &St, name: &String, method: Str<'a>) -> Bool ~ {
+    boxProv = protocolName(st, "Box");
+    if size(&boxProv.bytes) = 0 { return false; };
+    empty = String::new();
+    return *name = implFunctionNameStr(&boxProv, &empty, method);
+};
 // A call of a function with size and type parameters (genericCall): st.ty the result, st.tes the arguments and the sizes
 fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>, inner: Int, inferred: &List<TE>) -> St ~ {
     st = instantiateGenerics(st, names, types, inner);
@@ -5742,6 +5812,9 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
                 };
                 errMsgG10 = catStrings(catSStr(argContext(&name, i + 1), ": expected "), catStrings(render(&st, ptz), catStrS(", got ", argLblG)));
                 genLtCs.push(OuterLtConstraint { pLt: tLtG10, aLt: pLtG10, mutToStatic: false, msg: errMsgG10 });
+            } else if ak = TyKind::Ref && pk != TyKind::Ref && pk != TyKind::MutRef && isLangBoxMethod(&st, &name, "unbox") {
+                st = expect(st, argContext(&name, i + 1), ptz, argAt(st, atz, 0));
+                if st.status != 0 { return st; };
             } else {
                 st = expect(st, argContext(&name, i + 1), unrefOf(st, ptz), atz);
                 if st.status != 0 { return st; };
@@ -5766,12 +5839,14 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
     };
     st = solveCallOuterLifetimes(st, &genLtCs);
     if st.status != 0 { return st; };
+    // Box::new / Box::unbox leave an open region for the statement to decide, as the NewBox builtin's fresh region did.
+    isBoxStorageOp = isLangBoxMethod(&st, &name, "new") || isLangBoxMethod(&st, &name, "unbox");
     given = [];
     j = 0;
     while j < size(names) && j < size(vars) [{ affirm j >= 0; }] ~ {
         if isRegionParamName(&get(names, j)) || isLifetimeParamName(&get(names, j)) {
             dP4v209 = zonk(&mut st, get(vars, j));
-            if kindOf(st, st.ty) = TyKind::RegionVar {
+            if kindOf(st, st.ty) = TyKind::RegionVar && !isBoxStorageOp {
                 st = activeContextRegion(st);
                 ctxReg = st.ty;
                 st = defaultRegions(st, get(vars, j), ctxReg);
@@ -5789,7 +5864,7 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
         dP4v211 = zonk(&mut st, nth(&vars, size(names) + k));
         t = st.ty;
         n = get(types, k);
-        if hasFunction(st, t) {
+        if !isBoxStorageOp && hasFunction(st, t) {
             return typeError(st, catSStr(catStrings(catStrings(catSStr(catStrS("the type ", clone(n)), " of "), clone(name)), catStrS(" would be ", render(st, t))), ", and a type parameter is not a function"));
         };
         st = holdsGhost(st, t);
