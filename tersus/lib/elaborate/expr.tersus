@@ -9,7 +9,7 @@ import elaborate::builtins { builtinAt, builtinIndexStr, builtinKey, builtinOfIn
 import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes, namedCovariantInLifetimeIdx, scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headPrim, inScope, inScopeStr, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typedChild, valueType, withResultType };
 import elaborate::check { checkStatements, emitProofAssertPair, expandPhysicalRefSlots, expandPhysicalRefSlotsTopMut, fnSigOf, mentionsParameter, FlatSubjectResult, flatCoverage, flatExpressionArm, flatExpressionChain, flatMatchDemand, flatPatternExpr, FlatArmCtor, flatVariant, prepareFlatSubject, stabilizeFlatSubject };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkNoInteriorMutability, checkType, ctorInfo, ctorInfoRef, ensureInstance, ensureInstanceAt, fieldOf, hasFunction, holdsGhost, holdsRef, literalOk, ownsHeap, readField, readTupleIndex, splitVariantName, tupleType, typeCtors, typeCtorsRef, typeHasDeclAttr, unrefOf };
-import elaborate::dyn { dynIsScopedSharedRef, inferDynBoxMethodCall, inferDynCast, inferDynIs, inferDynRefMethodCall, isDynBoxExpr, isDynBoxTy, isDynRefBorrowExpr, isDynRefFromExpr, isDynRefMutBorrowExpr, isDynRefMutFromExpr, isDynRefMutTy, isDynRefTy, tryDynBoxFrom, tryDynBoxFromBox, tryDynBoxInto, tryDynBoxNew, tryDynRefBorrow, tryDynRefFrom, tryDynRefInto, tryDynRefMutBorrow, tryDynRefMutFrom, tryDynRefMutInto, tyMayHoldMutDyn };
+import elaborate::dyn { dynCalleeSeedBinders, dynIsScopedSharedRef, dynNoBinders, dynSeedInterface, inferDynBoxMethodCall, inferDynCast, inferDynIs, inferDynRefMethodCall, isDynBoxExpr, isDynBoxTy, isDynRefBorrowExpr, isDynRefFromExpr, isDynRefMutBorrowExpr, isDynRefMutFromExpr, isDynRefMutTy, isDynRefTy, tryDynBoxFrom, tryDynBoxFromBox, tryDynBoxInto, tryDynBoxNew, tryDynRefBorrow, tryDynRefFrom, tryDynRefInto, tryDynRefMutBorrow, tryDynRefMutFrom, tryDynRefMutInto, tyMayHoldMutDyn };
 import elaborate::exprmethods { autoBorrowMethodReceiver, inferDotArgs, inferMethodCall };
 import elaborate::exprnumeric { inferCheckedArith, inferIntOp, inferNotOp, inferOrdering };
 import elaborate::out { emitIn, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar, emitLifetime, emitStatements };
@@ -294,7 +294,8 @@ fn isExpectedTraitMethod(st: &St, e: Int) -> Bool ~ {
     };
     return false;
 };
-fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
+// binders: the callee's own type and size parameters still named by ft; callee: its node (see dynSeedInterface)
+fn inferArgs(st: St, ft: Int, args: &List<Int>, binders: &List<String>, callee: Int) -> St ~ {
     f = tyAt(st, resolve(&st, ft));
     if f.kind = TyKind::Forall && size(&f.args) > 0 { f = tyAt(st, resolve(&st, nth(&f.args, 0))); };
     params = [];
@@ -308,11 +309,16 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
         p = unrefOf(st, rawP);
         if hasDynOrConvertExpr(&st, a) && (isDynRefTy(&st, rawP) || isDynRefMutTy(&st, rawP)) {
             drxA = tyAt(&st, resolve(&st, rawP));
-            if size(&drxA.args) = 2 && kindOf(&st, resolve(&st, get(&drxA.args, 1))) = TyKind::IfaceTrait {
+            seedB = dynCalleeSeedBinders(&st, callee, binders);
+            seedIfA = dynSeedInterface(&st, rawP, &seedB);
+            if seedIfA >= 0 {
                 st = lScoped(st);
                 seedLtA = st.ty;
-                st = namedTy(st, clone(drxA.name), [seedLtA, get(&drxA.args, 1)]);
+                st = namedTy(st, clone(drxA.name), [seedLtA, seedIfA]);
                 st = inferExpected(st, String::fromStr("expression result"), st.ty, a, false);
+            } else if size(&drxA.args) = 2 && kindOf(&st, resolve(&st, get(&drxA.args, 1))) = TyKind::IfaceTrait {
+                // (the interface names the callee's own parameters, so it cannot seed)
+                st = inferExpr(st, a);
             } else {
                 st = inferExpected(st, String::fromStr("expression result"), rawP, a, false);
             };
@@ -4541,17 +4547,30 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
         declaredFields = clone(st.ctor.names);
     };
     inferred = [];
+    // (written without type arguments, a generic constructor's field types still name its own parameters)
+    ctorSeed = dynNoBinders();
+    if size(&ctorArgs) = 0 {
+        gBindIdx = st.generics.lookupIndex(&base);
+        if gBindIdx >= 0 {
+            hasDynField = false;
+            for dt in &declared { if isDynRefTy(&st, dt) || isDynRefMutTy(&st, dt) { hasDynField = true; }; };
+            if hasDynField { ctorSeed.names = clone((*st.generics.valueRefAt(gBindIdx)).params); };
+        };
+    };
     if size(declared) = size(args) {
         i = 0;
         while i < size(args) [{ affirm i >= 0; affirm size(declared) = size(args); }] ~ {
             a = get(args, i);
             ty = get(declared, i);
-            if (isDynRefTy(&st, ty) || isDynRefMutTy(&st, ty)) && (mentionsParameter(st, ty) || mentionsRegionParam(&st, ty)) {
+            isDynField = isDynRefTy(&st, ty) || isDynRefMutTy(&st, ty);
+            seedIf = if isDynField { dynSeedInterface(&st, ty, &ctorSeed) } else { 0 - 1 };
+            // (a parameter hidden inside the interface, such as a region, still makes the field generic)
+            if isDynField && (mentionsParameter(st, ty) || mentionsRegionParam(&st, ty) || seedIf < 0) {
                 drx = tyAt(&st, resolve(&st, ty));
-                if size(&drx.args) = 2 && kindOf(&st, resolve(&st, get(&drx.args, 1))) = TyKind::IfaceTrait {
+                if seedIf >= 0 {
                     st = lScoped(st);
                     seedLt = st.ty;
-                    st = namedTy(st, clone(drx.name), [seedLt, get(&drx.args, 1)]);
+                    st = namedTy(st, clone(drx.name), [seedLt, seedIf]);
                     seedDrTy = st.ty;
                     fieldNameD = String::new();
                     if i < size(declaredFields) { fieldNameD = clone(get(declaredFields, i)); };
@@ -5563,9 +5582,10 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
             let noTyIds13: List<Int> = [];
             st = substitute(st, nth(&ftz.args, 0), &ftz.sizes, &sysRegs, &noTyNames13, &noTyIds13);
             if st.status != 0 { return st; };
-            st = inferArgs(st, st.ty, args);
+            let noBinders13: List<String> = [];
+            st = inferArgs(st, st.ty, args, &noBinders13, funct);
         } else if size(&ftz.types) = 0 {
-            st = inferArgs(st, ft, args);
+            st = inferArgs(st, ft, args, &ftz.sizes, funct);
         } else {
             st = inferAll(st, args);
         };
@@ -5608,7 +5628,8 @@ fn headTExpr(st: &St, functT: &TE) -> List<TE> ~ {
     return [];
 };
 fn ordinary(st: St, funct: Int, functT: TE, ft: Int, args: &List<Int>) -> St ~ {
-    st = inferArgs(st, ft, args);
+    let noBinders: List<String> = [];
+    st = inferArgs(st, ft, args, &noBinders, funct);
     if st.status != 0 { return st; };
     inferred0 = takeTes(&mut st);
     return dispatchOrdinary(st, funct, functT, ft, &inferred0);
