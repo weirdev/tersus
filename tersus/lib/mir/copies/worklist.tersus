@@ -32,7 +32,7 @@ import mir::mono::functions { MonoKey, monoGeneric, monoSection, monoInstantiate
 struct ForwardedFact { pub factIdx: Int, pub rootShape: List<Token> };
 struct GhostElideInfo { pub canElide: Bool, pub bodyBoundCalls: List<ForwardedBoundCall>, pub extraFacts: List<ForwardedFact> };
 struct CopySources { pub functions: HashMap<String, Int>, pub bounded: HashMap<String, Int>, pub order: List<String>, pub boundCalls: HashMap<String, Int>, pub checkForImpl: HashMap<String, String>, pub fnDefs: HashMap<String, Int>, pub ghostFns: HashSet<String>, pub lifted: HashSet<String>, pub boundedFactIdxs: HashMap<String, List<Int>>, pub traitImplFns: List<Int>, pub traitDefs: HashMap<String, Int>, pub blanketFns: HashMap<String, List<Int>>, pub sysAlloc: String, pub boxName: String, pub regArity: HashMap<String, Int> };
-struct CopyBuild { pub done: HashSet<String>, pub facts: List<FullRecord>, pub factIdx: HashMap<String, Int>, pub made: List<CopyMade>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub elideCache: HashMap<String, GhostElideInfo>, pub error: String };
+struct CopyBuild { pub done: HashSet<String>, pub facts: List<FullRecord>, pub factIdx: HashMap<String, Int>, pub made: List<CopyMade>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub elideCache: HashMap<String, GhostElideInfo>, pub ngCache: HashSet<String>, pub error: String };
 struct RecordableOwner { pub owner: String, pub needs: List<CopyNeed> };
 struct CopyBody {
     pub fun: FullFunction, pub arena: List<AstNode>, pub types: List<CopyBinding>,
@@ -476,18 +476,18 @@ fn copySetEqual(a: &HashSet<String>, b: &HashSet<String>) -> Bool ~ {
     for i in 0..a.size() { if i < a.size() && !HashSet::contains(b, a.elementRef(i)) { return false; }; };
     return true;
 };
-fn genericReferences(program: &FullProgram, sources: &CopySources, generic: &String) -> List<CopyInstance> ~ {
+fn genericReferences(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>, generic: &String) -> List<CopyInstance> ~ {
     names = [clone(generic)]; out = [];
     i = HashMap::lookup(&sources.bounded, generic, -1);
     if i >= 0 && i < size(program.bounded) { for n in boundedLifted(get(&program.bounded, i)) { names.push(clone(n)); }; };
     for fnName in &names {
         fi = HashMap::lookup(&sources.functions, fnName, -1);
         if fi >= 0 && fi < size(&program.functions) {
-            refs = usedNames(&get(program.functions, fi), &program.arena);
+            refs = usedNames(&get(program.functions, fi), arena);
             dSr = sortStringsInPlace(&mut refs);
             for n in &refs {
                 if boundCallOf(&program.defs, &sources.boundCalls, n) is Option::None {
-                    instance = instanceAt(program, n);
+                    instance = instanceAtIndexed(program, instMap, n);
                     if instance is Option::Some {
                         iv = (instance as Option::Some).value;
                         if HashMap::contains(&sources.bounded, &iv.function) && !isStubInSources(program, sources, &iv.function) {
@@ -500,13 +500,13 @@ fn genericReferences(program: &FullProgram, sources: &CopySources, generic: &Str
     };
     return out;
 };
-fn invariantReferences(program: &FullProgram, sources: &CopySources) -> List<CopyInstance> ~ {
+fn invariantReferences(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>) -> List<CopyInstance> ~ {
     out = [];
     for row in &program.invariants {
-        pns = payloadNames(&row.tokens, &program.arena, NameMode::Used);
+        pns = payloadNames(&row.tokens, arena, NameMode::Used);
         for n in sortedCopyNames(pns.keyList()) {
             if boundCallOf(&program.defs, &sources.boundCalls, &n) is Option::None {
-                instance = instanceAt(program, &n);
+                instance = instanceAtIndexed(program, instMap, &n);
                 if instance is Option::Some {
                     iv = (instance as Option::Some).value;
                     if HashMap::contains(&sources.bounded, &iv.function) && !isStubInSources(program, sources, &iv.function) {
@@ -518,17 +518,25 @@ fn invariantReferences(program: &FullProgram, sources: &CopySources) -> List<Cop
     };
     return out;
 };
-fn genericClosure(program: &FullProgram, sources: &CopySources, used: HashSet<String>) -> HashSet<String> ~ {
-    for instance in invariantReferences(program, sources) {
-        if !HashSet::contains(&used, &instance.function) && concreteKey(&sources.fnDefs, &instance) is Option::None {
+fn genericClosure(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>, invRefs: &List<CopyInstance>, genRefCache: &mut HashMap<String, List<CopyInstance>>, used: HashSet<String>) -> HashSet<String> ~ {
+    for instance in invRefs {
+        if !HashSet::contains(&used, &instance.function) && concreteKey(&sources.fnDefs, instance) is Option::None {
             used.insert(clone(instance.function));
         };
     };
     more = used.elements(); i = 0;
-    while i < size(more) ~ {
-        for instance in genericReferences(program, sources, get(&more, i)) {
-            if !HashSet::contains(&used, &instance.function) && concreteKey(&sources.fnDefs, &instance) is Option::None {
-                more.push(clone(instance.function)); used.insert(clone(instance.function));
+    while i < size(more) [{ affirm i >= 0; }] ~ {
+        gIdx = (*genRefCache).lookupIndex(get(&more, i));
+        if gIdx < 0 {
+            gRefs = genericReferences(program, sources, instMap, arena, get(&more, i));
+            (*genRefCache).insert(clone(get(&more, i)), gRefs);
+            gIdx = (*genRefCache).lookupIndex(get(&more, i));
+        };
+        if gIdx >= 0 && gIdx < (*genRefCache).size() {
+            for instance in (*genRefCache).valueRefAt(gIdx) {
+                if !HashSet::contains(&used, &instance.function) && concreteKey(&sources.fnDefs, instance) is Option::None {
+                    more.push(clone(instance.function)); used.insert(clone(instance.function));
+                };
             };
         };
         i = i + 1;
@@ -539,15 +547,23 @@ fn appendCopyNeeds(needs: List<CopyNeed>, more: &List<CopyNeed>) -> List<CopyNee
     for n in more { needs.push(clone(n)); };
     return needs;
 };
-fn genericCopyNeeds(program: &FullProgram, sources: &CopySources, used: &HashSet<String>, needs: List<CopyNeed>) -> List<CopyNeed> ~ {
-    for ref in invariantReferences(program, sources) {
-        key = concreteKey(&sources.fnDefs, &ref);
+fn genericCopyNeeds(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>, invRefs: &List<CopyInstance>, genRefCache: &mut HashMap<String, List<CopyInstance>>, used: &HashSet<String>, needs: List<CopyNeed>) -> List<CopyNeed> ~ {
+    for ref in invRefs {
+        key = concreteKey(&sources.fnDefs, ref);
         if key is Option::Some { needs.push(CopyNeed { key: (key as Option::Some).value, chain: [] }); };
     };
     for n in sortedCopyNames(used.keyList()) {
-        for ref in genericReferences(program, sources, &n) {
-            key = concreteKey(&sources.fnDefs, &ref);
-            if key is Option::Some { needs.push(CopyNeed { key: (key as Option::Some).value, chain: [] }); };
+        gIdx = (*genRefCache).lookupIndex(&n);
+        if gIdx < 0 {
+            gRefs = genericReferences(program, sources, instMap, arena, &n);
+            (*genRefCache).insert(clone(n), gRefs);
+            gIdx = (*genRefCache).lookupIndex(&n);
+        };
+        if gIdx >= 0 && gIdx < (*genRefCache).size() {
+            for ref in (*genRefCache).valueRefAt(gIdx) {
+                key = concreteKey(&sources.fnDefs, ref);
+                if key is Option::Some { needs.push(CopyNeed { key: (key as Option::Some).value, chain: [] }); };
+            };
         };
     };
     return needs;
@@ -964,13 +980,13 @@ fn fnHasIntSizeParams(header: &List<Token>) -> Bool ~ {
     };
     return false;
 };
-fn invTransitiveGenerics(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, invByGeneric: &HashMap<String, FullRecord>) -> HashSet<String> ~ {
+fn invTransitiveGenerics(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>, invByGeneric: &HashMap<String, FullRecord>) -> HashSet<String> ~ {
     let out: HashSet<String> = HashSet::new();
     if HashMap::size(invByGeneric) = 0 { return out; };
     for i in 0..invByGeneric.size() {
         if i < invByGeneric.size() {
             ent = invByGeneric.entryRef(i);
-            if proofNamesNeedTransform(program, sources, instMap, &(*ent).value.tokens) {
+            if proofNamesNeedTransform(program, sources, instMap, arena, &(*ent).value.tokens) {
                 out.insertBorrowed(&(*ent).key);
             };
         };
@@ -1156,6 +1172,7 @@ fn elideAddTarget(
     program: &FullProgram,
     sources: &CopySources,
     instMap: &HashMap<String, Int>,
+    ngCache: &HashSet<String>,
     curFnName: &String,
     curParams: &List<String>,
     curParamMap: &HashMap<String, String>,
@@ -1224,7 +1241,7 @@ fn elideAddTarget(
         return true;
     };
     if !tname.startsWith("builtin::") && (fromCall || HashMap::contains(&sources.functions, tname)) {
-        if isPureReadStdModel(program, sources, tname) { return true; };
+        if isPureReadStdModel(program, sources, tname) || HashSet::contains(ngCache, tname) { return true; };
         edges.push(ElideEdge { fromFn: clone(*curFnName), toFn: clone(*tname), unmapped: false });
         pending.push(ElideFrame { fnName: clone(*tname), paramMap: HashMap::new(), inProof: edgeInProof, isRoot: false });
     };
@@ -1234,6 +1251,8 @@ fn analyzeProofRow(
     program: &FullProgram,
     sources: &CopySources,
     instMap: &HashMap<String, Int>,
+    arena: &List<AstNode>,
+    ngCache: &HashSet<String>,
     row: &List<Token>,
     curEnvFns: &HashMap<String, String>,
     curFnName: &String,
@@ -1250,28 +1269,28 @@ fn analyzeProofRow(
         if idOpt is Option::Some {
             pid = (idOpt as Option::Some).value;
             if wordIs(row, 0, "ghost") {
-                if wordIs(row, 1, "validation") && validationIdIsAssume(&program.arena, pid) { return false; };
+                if wordIs(row, 1, "validation") && validationIdIsAssume(arena, pid) { return false; };
             } else {
-                s = statementAt(&program.arena, pid);
+                s = statementAt(arena, pid);
                 if s is AstStatement::Block {
-                    for vid in validationBlockItems(&program.arena, pid) {
-                        if validationIdIsAssume(&program.arena, vid) { return false; };
+                    for vid in validationBlockItems(arena, pid) {
+                        if validationIdIsAssume(arena, vid) { return false; };
                     };
                 };
             };
         };
     };
-    pns = payloadNames(row, &program.arena, NameMode::Rename);
+    pns = payloadNames(row, arena, NameMode::Rename);
     if pns.size() = 0 { return true; };
     for ni in 0..pns.size() {
         if ni < pns.size() {
             nm = pns.elementRef(ni);
-            if !elideAddTarget(program, sources, instMap, curFnName, curParams, curParamMap, nm, true, false, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+            if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curParams, curParamMap, nm, true, false, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                 return false;
             };
             eIdx = curEnvFns.lookupIndex(nm);
             if eIdx >= 0 {
-                if !elideAddTarget(program, sources, instMap, curFnName, curParams, curParamMap, curEnvFns.valueRefAt(eIdx), true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+                if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curParams, curParamMap, curEnvFns.valueRefAt(eIdx), true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                     return false;
                 };
             };
@@ -1288,7 +1307,7 @@ fn analyzeProofRow(
                     if eend > eat + 1 {
                         if eat < size(row) && HashSet::contains(&pns, &get(row, eat).text) && eend = eat + 4 && wordIs(row, eat + 1, "const") && wordIs(row, eat + 2, "fn") {
                             tn = textAt(row, eat + 3);
-                            if !elideAddTarget(program, sources, instMap, curFnName, curParams, curParamMap, &tn, true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
+                            if !elideAddTarget(program, sources, instMap, ngCache, curFnName, curParams, curParamMap, &tn, true, true, pending, edges, seenBodyBc, bodyBoundCalls, proofBcKeys) {
                                 return false;
                             };
                         };
@@ -1382,9 +1401,11 @@ fn analyzeGhostBodyElision(
     program: &FullProgram,
     sources: &CopySources,
     instMap: &HashMap<String, Int>,
+    arena: &List<AstNode>,
     retainedSet: &HashSet<String>,
     invGenerics: &HashSet<String>,
-    root: &String
+    root: &String,
+    ngCache: &mut HashSet<String>
 ) -> GhostElideInfo ~ {
     if !HashSet::contains(retainedSet, root) { return noElideInfo(); };
     rfi = HashMap::lookup(&sources.functions, root, 0 - 1);
@@ -1397,6 +1418,9 @@ fn analyzeGhostBodyElision(
         rootParamMap.insert(clone(rp), clone(rp));
     };
     let visited: HashSet<String> = HashSet::new();
+    let visitedFns: HashSet<String> = HashSet::new();
+    let tainted: HashSet<String> = HashSet::new();
+    tainted.insertBorrowed(root);
     seenBodyBc = HashSet::new();
     proofBcKeys = HashSet::new();
     let bodyBoundCalls: List<ForwardedBoundCall> = [];
@@ -1414,12 +1438,16 @@ fn analyzeGhostBodyElision(
         curParams = copyTypeParams(fun);
         fkey = elideFrameKey(&frame.fnName, &curParams, &frame.paramMap, frame.inProof);
         if visited.insertBorrowed(&fkey) {
+            visitedFns.insertBorrowed(&frame.fnName);
+            if frame.isRoot || size(&curParams) > 0 || sources.boundedFactIdxs.lookupIndex(&frame.fnName) >= 0 {
+                tainted.insertBorrowed(&frame.fnName);
+            };
             visits = visits + 1;
             if visits > 64 { return noElideInfo(); };
             if fun.meta.kind = FnKind::TraitStub || fun.meta.kind = FnKind::TraitCheck || fun.meta.kind = FnKind::ExternFn || defIsTraitStub(&program.defs, fun.defId) || fnHasDisqualifyingModelAttr(fun, frame.isRoot) {
                 return noElideInfo();
             };
-            if fnHasIntSizeParams(&fun.header) || hasMayDiverge(fun, &program.arena) {
+            if fnHasIntSizeParams(&fun.header) || hasMayDiverge(fun, arena) {
                 return noElideInfo();
             };
             if !frame.isRoot {
@@ -1478,12 +1506,12 @@ fn analyzeGhostBodyElision(
                     retEnd = typeEnd(&fun.header, retAt + 1);
                     if typeRangeDisqualifiesElision(&fun.header, retAt + 1, retEnd, invGenerics) { return noElideInfo(); };
                 };
-                if !analyzeProofRow(program, sources, instMap, &fun.spec, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                if !analyzeProofRow(program, sources, instMap, arena, ngCache, &fun.spec, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                     return noElideInfo();
                 };
             };
             for lp in &fun.loops {
-                if !analyzeProofRow(program, sources, instMap, &lp.tokens, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                if !analyzeProofRow(program, sources, instMap, arena, ngCache, &lp.tokens, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                     return noElideInfo();
                 };
             };
@@ -1494,7 +1522,7 @@ fn analyzeGhostBodyElision(
                     if w0.same("ghost") {
                         if wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") || wordIs(row, 1, "function") { return noElideInfo(); };
                         if wordIs(row, 1, "validation") {
-                            if !analyzeProofRow(program, sources, instMap, row, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                            if !analyzeProofRow(program, sources, instMap, arena, ngCache, row, &curEnvFns, &frame.fnName, &curParams, &frame.paramMap, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                                 return noElideInfo();
                             };
                         };
@@ -1513,7 +1541,7 @@ fn analyzeGhostBodyElision(
                         if !(wordIs(row, 1, "const") && wordIs(row, 2, "fn")) || size(row) < 5 { return noElideInfo(); };
                         if rowHasConstFnFrom(row, 5) { return noElideInfo(); };
                         callee = textAt(row, 3);
-                        if !elideAddTarget(program, sources, instMap, &frame.fnName, &curParams, &frame.paramMap, &callee, frame.inProof, true, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
+                        if !elideAddTarget(program, sources, instMap, ngCache, &frame.fnName, &curParams, &frame.paramMap, &callee, frame.inProof, true, &mut pending, &mut edges, &mut seenBodyBc, &mut bodyBoundCalls, &mut proofBcKeys) {
                             return noElideInfo();
                         };
                     } else if rowHasConstFnFrom(row, 1) {
@@ -1529,6 +1557,25 @@ fn analyzeGhostBodyElision(
         };
     };
     if elideHasUnmappedCycle(&edges) { return noElideInfo(); };
+    // Cache pure non-generic, fact-free callees whose entire reachable subgraph passed elision.
+    taintChanged = true;
+    while taintChanged ~ {
+        taintChanged = false;
+        for ei in 0..size(&edges) {
+            ed = &get(edges, ei);
+            if ((*ed).unmapped || HashSet::contains(&tainted, &(*ed).toFn)) && tainted.insertBorrowed(&(*ed).fromFn) {
+                taintChanged = true;
+            };
+        };
+    };
+    for vi in 0..visitedFns.size() {
+        if vi < visitedFns.size() {
+            vfn = visitedFns.elementRef(vi);
+            if !HashSet::contains(&tainted, vfn) {
+                (*ngCache).insertBorrowed(vfn);
+            };
+        };
+    };
     return GhostElideInfo { canElide: true, bodyBoundCalls: bodyBoundCalls, extraFacts: extraFacts };
 };
 fn appendExtraFacts(program: &FullProgram, cx: &CopyCx, extraFacts: &List<ForwardedFact>, factRows: List<FullRecord>) -> List<FullRecord> ~ {
@@ -1634,7 +1681,7 @@ fn copyOneElided(
     ghostCx = CopyCx { sh: &ghostSh, types: ph.types, sizes: sizeArgs, lifted: HashMap::new(), copy: copy, chain: chain, blockTypes: HashMap::new(), localTypes: HashMap::new() };
     return copyOneElidedWithCx(program, sources, elideInfo, generic, key, lifted, &ghostCx, ph.headerChanged, ph.header, arena);
 };
-fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, need: &CopyNeed, arena: List<AstNode>, elideCache: &mut HashMap<String, GhostElideInfo>) -> CopyStep ~ {
+fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, need: &CopyNeed, arena: List<AstNode>, elideCache: &mut HashMap<String, GhostElideInfo>, ngCache: &mut HashSet<String>) -> CopyStep ~ {
     key = clone(need.key); f = &key.function; copy = nameOf(named, &key);
     gi = HashMap::lookup(&sources.functions, f, -1); bi = HashMap::lookup(&sources.bounded, f, -1);
     if gi < 0 || gi >= size(program.functions) || bi < 0 || bi >= size(program.bounded) {
@@ -1679,7 +1726,7 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
     if size(packs) = 0 && size(&lifted) = 0 && HashSet::contains(library, f) && HashSet::contains(&sources.ghostFns, f) && HashSet::contains(retainedSet, f) {
         eIdx = elideCache.lookupIndex(f);
         if eIdx < 0 {
-            info = analyzeGhostBodyElision(program, sources, instMap, retainedSet, invGenerics, f);
+            info = analyzeGhostBodyElision(program, sources, instMap, &arena, retainedSet, invGenerics, f, ngCache);
             if info.canElide {
                 step = copyOneElided(program, sources, named, instMap, &info, generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
                 elideCache.insert(clone(*f), info);
@@ -2048,7 +2095,7 @@ fn initCopyBuild(program: &FullProgram, arena: List<AstNode>) -> CopyBuild ~ {
     facts = clone(program.ownership);
     factIdx = emptyFactIndex(); fi = 0;
     for r in &facts { factIdx.insertIfAbsentBorrowed(&r.name, fi); fi = fi + 1; };
-    return CopyBuild { done: emptyCopyDone(), facts: facts, factIdx: factIdx, made: [], dispatch: [], arena: arena, elideCache: emptyElideCache(), error: String::new() };
+    return CopyBuild { done: emptyCopyDone(), facts: facts, factIdx: factIdx, made: [], dispatch: [], arena: arena, elideCache: emptyElideCache(), ngCache: HashSet::new(), error: String::new() };
 };
 fn ownedCalleeAgree(a: &String, b: &String) -> Bool ~ {
     as0 = stripImplicitRegionArgsStringCow(a, true, true);
@@ -2105,21 +2152,21 @@ fn mergeOwnershipRows(existing: &List<Token>, candidate: &List<Token>) -> List<T
     };
     return out;
 };
-fn buildCopiesMore(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, queue: List<CopyNeed>, done: HashSet<String>, facts: List<FullRecord>, factIdx: HashMap<String, Int>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>, elideCache: HashMap<String, GhostElideInfo>) -> CopyBuild ~ {
+fn buildCopiesMore(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, queue: List<CopyNeed>, done: HashSet<String>, facts: List<FullRecord>, factIdx: HashMap<String, Int>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>, elideCache: HashMap<String, GhostElideInfo>, ngCache: HashSet<String>) -> CopyBuild ~ {
     i = 0;
     while i < size(queue) ~ {
         need = clone(get(&queue, i)); i = i + 1;
         kid = copyKeyId(&need.key);
         if !HashSet::contains(&done, &kid) {
-            result = copyOne(program, library, sources, named, instMap, retainedSet, invGenerics, &need, arena, &mut elideCache);
-            if !result.error.eqStr("") { return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), error: result.error }; };
+            result = copyOne(program, library, sources, named, instMap, retainedSet, invGenerics, &need, arena, &mut elideCache, &mut ngCache);
+            if !result.error.eqStr("") { return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), ngCache: HashSet::new(), error: result.error }; };
             for row in &result.facts {
                 at = HashMap::lookup(&factIdx, &row.name, 0 - 1);
                 if at >= 0 && at < size(facts) {
                     existing = clone(get(&facts, at));
                     if !ownershipRowsAgree(&existing.tokens, &row.tokens) {
                         message = "Type error: ".concatString(textAt(&result.made.fun.header, 1)).concatStr(" has a ").concat(&row.name).concatStr(" whose facts under its bounds disagree with its checked facts");
-                        return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), error: message };
+                        return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), ngCache: HashSet::new(), error: message };
                     };
                     merged = mergeOwnershipRows(&existing.tokens, &row.tokens);
                     facts.set(at, FullRecord { name: existing.name, defId: existing.defId, tokens: merged });
@@ -2133,7 +2180,7 @@ fn buildCopiesMore(program: &FullProgram, library: &HashSet<String>, sources: &C
             dispatch = appendDispatch(dispatch, &result.dispatch);
         };
     };
-    return CopyBuild { done: done, facts: facts, factIdx: factIdx, made: made, dispatch: dispatch, arena: arena, elideCache: elideCache, error: String::new() };
+    return CopyBuild { done: done, facts: facts, factIdx: factIdx, made: made, dispatch: dispatch, arena: arena, elideCache: elideCache, ngCache: ngCache, error: String::new() };
 };
 struct InvMonoResult {
     pub done: HashSet<String>,
@@ -2412,8 +2459,8 @@ fn envRowNeedsTransform(program: &FullProgram, sources: &CopySources, instMap: &
     };
     return false;
 };
-fn proofNamesNeedTransform(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, row: &List<Token>) -> Bool ~ {
-    pns = payloadNames(row, &program.arena, NameMode::Rename);
+fn proofNamesNeedTransform(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>, row: &List<Token>) -> Bool ~ {
+    pns = payloadNames(row, arena, NameMode::Rename);
     for ni in 0..pns.size() {
         if ni < pns.size() {
             nm = pns.elementRef(ni);
@@ -2424,7 +2471,7 @@ fn proofNamesNeedTransform(program: &FullProgram, sources: &CopySources, instMap
     };
     return false;
 };
-fn rootNeedsTransform(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, fun: &FullFunction) -> Bool ~ {
+fn rootNeedsTransform(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>, fun: &FullFunction) -> Bool ~ {
     if size(&program.assocTypes) > 0 {
         if tokensHaveProj(&fun.header) { return true; };
         for d in &fun.locals {
@@ -2432,17 +2479,17 @@ fn rootNeedsTransform(program: &FullProgram, sources: &CopySources, instMap: &Ha
         };
     };
     if envRowNeedsTransform(program, sources, instMap, &fun.env) { return true; };
-    if proofNamesNeedTransform(program, sources, instMap, &fun.spec) { return true; };
+    if proofNamesNeedTransform(program, sources, instMap, arena, &fun.spec) { return true; };
     for lp in &fun.loops {
         if envRowNeedsTransform(program, sources, instMap, &lp.tokens) { return true; };
-        if proofNamesNeedTransform(program, sources, instMap, &lp.tokens) { return true; };
+        if proofNamesNeedTransform(program, sources, instMap, arena, &lp.tokens) { return true; };
     };
     for b in &fun.blocks {
         for row in &b.lines {
             if wordIs(row, 0, "ghost") {
                 if wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") { return true; };
                 if envRowNeedsTransform(program, sources, instMap, row) { return true; };
-                if wordIs(row, 1, "validation") && proofNamesNeedTransform(program, sources, instMap, row) { return true; };
+                if wordIs(row, 1, "validation") && proofNamesNeedTransform(program, sources, instMap, arena, row) { return true; };
             } else {
                 if (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) && wordIs(row, 2, "packclosure") { return true; };
                 rn = size(row);
@@ -2519,6 +2566,7 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
     program = prepareCopies(program, &sources.lifted, &sources.boundCalls);
     fIdx = finishIndex(&program);
     retainedSet = retained(&program, &fIdx, &allBounded, &allMade);
+    arena = mem::replace(&mut program.arena, []);
     rootSh = CopyShared {
         named: &named, defs: &program.defs, instList: &program.instances,
         instances: &instMap, boundCalls: &sources.boundCalls,
@@ -2528,7 +2576,7 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
         sysAlloc: &sources.sysAlloc, boxName: &sources.boxName, regArity: &sources.regArity
     };
     rootCx = CopyCx { sh: &rootSh, types: [], sizes: [], lifted: HashMap::new(), copy: String::new(), chain: [], blockTypes: HashMap::new(), localTypes: HashMap::new() };
-    roots = []; arena = clone(program.arena); needs = []; dispatch = [];
+    roots = []; needs = []; dispatch = [];
     for n in &sources.order {
         if !HashMap::contains(&sources.bounded, n) && !HashSet::contains(&sources.lifted, n) {
             i = HashMap::lookup(&sources.functions, n, -1);
@@ -2536,7 +2584,7 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
                 return CopiesResult { value: program, error: String::fromStr("internal compiler error: the copy worklist refers to a missing root ").concat(n) };
             };
             f = &get(program.functions, i);
-            if rootNeedsTransform(&program, &sources, &instMap, f) {
+            if rootNeedsTransform(&program, &sources, &instMap, &arena, f) {
                 result = transformFunction(&program, &rootCx, clone(*f), arena);
                 if !result.error.eqStr("") { return CopiesResult { value: program, error: result.error }; };
                 arena = result.arena; roots.push(result.fun); needs = appendCopyNeeds(needs, &result.needs);
@@ -2572,7 +2620,9 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
         };
     };
     program.entry = noFunction();
-    needs = appendCopyNeeds(needs, &entry.needs); dispatch = appendDispatch(dispatch, &entry.dispatch); used = genericClosure(&program, &sources, clone(always));
+    invRefs = invariantReferences(&program, &sources, &instMap, &entry.arena);
+    let genRefCache: HashMap<String, List<CopyInstance>> = HashMap::new();
+    needs = appendCopyNeeds(needs, &entry.needs); dispatch = appendDispatch(dispatch, &entry.dispatch); used = genericClosure(&program, &sources, &instMap, &entry.arena, &invRefs, &mut genRefCache, clone(always));
     owners = HashSet::new();
     recordable = [];
     if recording && program.checked { recordable = recordableOwners(&program, &sources); };
@@ -2583,12 +2633,12 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
     for inv in &program.invariants {
         if HashMap::contains(&genericByName, &inv.name) { invByGeneric.insert(clone(inv.name), clone(inv)); };
     };
-    invGenerics = invTransitiveGenerics(&program, &sources, &instMap, &invByGeneric);
+    invGenerics = invTransitiveGenerics(&program, &sources, &instMap, &built.arena, &invByGeneric);
     doneInvs = HashSet::new();
     madeInvs = [];
-    pendingQueue = genericCopyNeeds(&program, &sources, &used, needs);
+    pendingQueue = genericCopyNeeds(&program, &sources, &instMap, &built.arena, &invRefs, &mut genRefCache, &used, needs);
     while true ~ {
-        built = buildCopiesMore(&program, library, &sources, &named, &instMap, &retainedSet, &invGenerics, pendingQueue, built.done, built.facts, built.factIdx, built.made, built.dispatch, built.arena, built.elideCache);
+        built = buildCopiesMore(&program, library, &sources, &named, &instMap, &retainedSet, &invGenerics, pendingQueue, built.done, built.facts, built.factIdx, built.made, built.dispatch, built.arena, built.elideCache, built.ngCache);
         if !built.error.eqStr("") { return CopiesResult { value: program, error: built.error }; };
         curArena = mem::replace(&mut built.arena, []);
         invRes = monomorphizeInvariantsMore(&program, &sources, &used, &named, &instMap, &invByGeneric, &genericByName, &roots, &entry.fun, &built.made, doneInvs, madeInvs, curArena);
@@ -2601,7 +2651,7 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
         if size(&invRes.needs) > 0 {
             pendingQueue = invRes.needs;
         } else {
-            next = genericClosure(&program, &sources, copyUsedAfter(&built.made, &always));
+            next = genericClosure(&program, &sources, &instMap, &built.arena, &invRefs, &mut genRefCache, copyUsedAfter(&built.made, &always));
             if copySetEqual(&used, &next) {
                 morePossible = recording && program.checked && hasUnbuiltRecordable(&recordable, &owners, &built.done);
                 if !morePossible {
@@ -2629,7 +2679,7 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
                 pendingQueue = extraNeeds;
             } else {
                 used = next;
-                pendingQueue = genericCopyNeeds(&program, &sources, &used, []);
+                pendingQueue = genericCopyNeeds(&program, &sources, &instMap, &built.arena, &invRefs, &mut genRefCache, &used, []);
             };
         };
     };
