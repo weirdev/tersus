@@ -7,7 +7,7 @@ import std::core::ownership { Clone, Copy, Drop, NoRef };
 import std::eq { Eq };
 import std::arc { Arc };
 import std::atomic::atomic { AtomicU32, Ordering, fence, load64Ord, store32Ord, store64Ord, rmw64Add, rmw64Sub, cmpxchg64Raw };
-import std::sys::mem { rtWordAddr, slotIoPoolState, rtThreadBackend };
+import std::sys::mem { rtWordAddr, slotIoPoolState, slotIoPoolActive, slotIoPoolMeta, rtThreadBackend };
 import std::sys::linux { pageAlloc, pageFree, sysGettid, sysFutexWait, sysFutexWakeAll };
 import std::sync::park { defaultBackend, waitWordWith, wakeAllWith };
 import std::sync::locks { Mutex };
@@ -542,10 +542,14 @@ impl ThreadPool for SpawnPerTaskPool {
 
 // ---------------- DefaultIoPool & ioThreadPool() ----------------
 //
-// 3-state lazy initialization in @tersus_rt_state[slotIoPoolState()]:
+// Lazy lifecycle in @tersus_rt_state[slotIoPoolState()]:
 //   0    = uninitialized
-//   1    = initializing (contending callers futex-wait until > 1)
-//   ptr  = ready `meta` page (torndown cleanly in std::sys::exit::rtShutdownDefaultIoPool)
+//   1    = initializing (contending callers futex-wait until != 1)
+//   2    = shutting down at process exit (std::sys::exit::rtShutdownDefaultIoPool)
+//   3    = shut down; execute returns PoolError::Shutdown in both 2 and 3
+//   > 3  = ready `meta` page, also published in slotIoPoolMeta() for teardown's worker check
+// execute() counts itself in slotIoPoolActive() from before it reads the state until its queue share has
+// dropped, and teardown waits for that count to drain before it closes the queue and unmaps `meta`.
 //
 // Zero Block::assumeRaw: workers own the shared MpmcChannel<ClosureOnce<fn() -> Int>> directly
 // (via JoinHandle::spawn), and meta + 88/96/104/112 stores (qCtrl, qCap, ringWord, ringPtr) so
@@ -577,8 +581,8 @@ fn attachIoPoolQueue(meta: Int) -> MpmcChannel<ClosureOnce<fn() -> Int>> [{ }] [
 
 fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
     slotAddr = rtWordAddr(slotIoPoolState());
-    cur = load64Ord(slotAddr, Ordering::Acquire);
-    if cur > 1 { return cur; };
+    cur = load64Ord(slotAddr, Ordering::SeqCst);
+    if cur >= 2 { return cur; };
     while cur = 0 || cur = 1 [{ }] ~ {
         if cur = 0 {
             prev = cmpxchg64Raw(slotAddr, 0, 1, Ordering::AcqRel, Ordering::Acquire);
@@ -623,6 +627,7 @@ fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
                 d2 = store64Ord(meta + 80, started, Ordering::Release);
                 // Local `q` drops here; the started workers hold the live refs, and when rtShutdownDefaultIoPool
                 // closes qCtrl and joins them, the last exiting worker frees qCtrl + the ring buffer!
+                dPubM = store64Ord(rtWordAddr(slotIoPoolMeta()), meta, Ordering::Release);
                 dPub = store64Ord(slotAddr, meta, Ordering::Release);
                 dWake = sysFutexWakeAll(slotAddr);
                 return meta;
@@ -637,27 +642,56 @@ fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
     return cur;
 };
 
+enum IoPoolSend {
+    Sent,
+    RunInline { task: ClosureOnce<fn() -> Int> },
+    Closed,
+};
+
+// The attached queue share drops when this returns, so execute() can leave slotIoPoolActive() right after.
+fn sendIoPoolTask(meta: Int, task: ClosureOnce<fn() -> Int>) -> IoPoolSend [{ }] [{ }] ~ {
+    q = attachIoPoolQueue(meta);
+    if isPoolWorker(meta) {
+        tr = q.trySend(task);
+        return match tr {
+            TrySendResult::Sent => IoPoolSend::Sent,
+            TrySendResult::Full { value: t } => IoPoolSend::RunInline { task: t },
+            TrySendResult::Closed { value: t } => IoPoolSend::Closed,
+        };
+    };
+    sr = q.send(task);
+    return match sr {
+        SendResult::Sent => IoPoolSend::Sent,
+        SendResult::Closed { value: t } => IoPoolSend::Closed,
+    };
+};
+
+fn leaveIoPool(activeAddr: Int) -> Int [{ }] [{ }] {
+    prev = rmw64Sub(activeAddr, 1, Ordering::SeqCst);
+    if prev = 1 { return sysFutexWakeAll(activeAddr); };
+    return 0;
+};
+
 impl ThreadPool for DefaultIoPool {
     fn execute(self: &Self, task: ClosureOnce<fn() -> Int>) -> Result<Int, PoolError> [{ }] [{ }] ~ {
         if defaultThreadBackend() is ThreadBackend::InlineSequential {
             d = task();
             return Result::Ok { value: 0 };
         };
+        activeAddr = rtWordAddr(slotIoPoolActive());
+        dIn = rmw64Add(activeAddr, 1, Ordering::SeqCst);
         meta = ensureDefaultIoPool();
-        if meta <= 1 { return Result::Err { error: PoolError::SpawnFailed }; };
-        q = attachIoPoolQueue(meta);
-        if isPoolWorker(meta) {
-            tr = q.trySend(task);
-            return match tr {
-                TrySendResult::Sent => Result::Ok { value: 0 },
-                TrySendResult::Full { value: t } => { d = t(); Result::Ok { value: 0 } },
-                TrySendResult::Closed { value: t } => Result::Err { error: PoolError::Shutdown },
-            };
+        if meta <= 3 {
+            dOut = leaveIoPool(activeAddr);
+            if meta = 0 { return Result::Err { error: PoolError::SpawnFailed }; };
+            return Result::Err { error: PoolError::Shutdown };
         };
-        sr = q.send(task);
-        return match sr {
-            SendResult::Sent => Result::Ok { value: 0 },
-            SendResult::Closed { value: t } => Result::Err { error: PoolError::Shutdown },
+        sent = sendIoPoolTask(meta, task);
+        dOut = leaveIoPool(activeAddr);
+        return match sent {
+            IoPoolSend::Sent => Result::Ok { value: 0 },
+            IoPoolSend::RunInline { task: t } => { d = t(); Result::Ok { value: 0 } },
+            IoPoolSend::Closed => Result::Err { error: PoolError::Shutdown },
         };
     };
 };

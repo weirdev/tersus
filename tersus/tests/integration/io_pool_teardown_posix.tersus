@@ -1,0 +1,128 @@
+// DefaultIoPool process-exit teardown on hosted pthread workers: rtShutdownDefaultIoPool must pthread_join every
+// worker before freeing its result slot and the pool metadata, and execute then returns PoolError::Shutdown.
+import std::pool { PoolError, ThreadPool, ioThreadPool };
+import std::sys::alloc { rtAllocBytes, rtFreePtr };
+import std::sys::mem { rtWordAddr, slotIoPoolState };
+import std::sys::exit { rtShutdownDefaultIoPool };
+import std::process { exit };
+import std::sync::thread { ThreadBackend, defaultThreadBackend };
+
+extern fn labs(x: Int) -> Int [{ }] [{ affirm return >= 0; }];
+fn fail<'a>(msg: Str<'a>) -> Int ~ {
+    d0 = "FAIL io_pool_teardown_posix: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn poolState() -> Int [{ }] [{ }] {
+    return intrinsic::atomicLoad64(rtWordAddr(slotIoPoolState()), 1);
+};
+
+fn waitPoolState(target: Int) -> Bool [{ }] [{ }] ~ {
+    spins = 0;
+    while poolState() != target && spins < 200000000 [{ affirm spins >= 0; affirm spins <= 200000000; }] shrinks 200000000 - spins {
+        dh = intrinsic::spinHint();
+        spins = spins + 1;
+    };
+    return spins < 200000000;
+};
+
+fn shutdownCode(r: Result<Int, PoolError>) -> Int [{ }] [{ }] {
+    if r is Result::Ok { return 1; };
+    return if (r as Result::Err).error is PoolError::Shutdown { 2 } else { 3 };
+};
+
+// shared layout: [0] finished counter, [8] blocker started, [16] late execute result code,
+// [24] slot state when the concurrent teardown returned, [32] blocker done, [40] concurrent teardown started,
+// [48] blocker done when the concurrent teardown returned, [56] 10 + a worker's own teardown result
+fn runTeardown(shared: Int) -> Int ~ {
+    pool = ioThreadPool();
+    let selfTeardown: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        r = rtShutdownDefaultIoPool();
+        return intrinsic::atomicStore64(shared + 56, 10 + r, 2);
+    };
+    if pool.execute(selfTeardown) is Result::Err { return fail("DefaultIoPool refused the self-teardown task"); };
+    while intrinsic::atomicLoad64(shared + 56, 1) = 0 [{ }] ~ {
+        dh0 = intrinsic::spinHint();
+    };
+    if intrinsic::atomicLoad64(shared + 56, 1) != 11 || poolState() <= 3 {
+        return fail("teardown called on a pool worker did not decline and leave the pool running");
+    };
+    // Holds one worker until both late callers are in flight, so they land inside teardown's join.
+    let blocker: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ {
+        d0 = intrinsic::atomicStore64(shared + 8, 1, 2);
+        spins = 0;
+        while (intrinsic::atomicLoad64(shared + 16, 1) = 0 || intrinsic::atomicLoad64(shared + 40, 1) = 0) && spins < 400000000 [{ affirm spins >= 0; affirm spins <= 400000000; }] shrinks 400000000 - spins {
+            dh = intrinsic::spinHint();
+            spins = spins + 1;
+        };
+        settle = 0;
+        while settle < 2000000 [{ affirm settle >= 0; affirm settle <= 2000000; }] shrinks 2000000 - settle {
+            dh2 = intrinsic::spinHint();
+            settle = settle + 1;
+        };
+        d1 = intrinsic::atomicStore64(shared + 32, 1, 2);
+        return 0;
+    };
+    if pool.execute(blocker) is Result::Err { return fail("DefaultIoPool refused the blocker task"); };
+    for i in 0..8 {
+        let counted: ClosureOnce<fn() -> Int> = move fn(self) -> Int => intrinsic::atomicRmw64(shared, 1, 1, 2);
+        if pool.execute(counted) is Result::Err { return fail("DefaultIoPool refused a counted task"); };
+    };
+    while intrinsic::atomicLoad64(shared, 1) < 8 || intrinsic::atomicLoad64(shared + 8, 1) = 0 [{ }] ~ {
+        dh = intrinsic::spinHint();
+    };
+    if poolState() <= 3 { return fail("DefaultIoPool slot does not hold a live meta page"); };
+
+    lateCaller = Thread::spawn(move fn(self) -> Int ~ {
+        seen = waitPoolState(2);
+        late = ioThreadPool();
+        let lateTask: ClosureOnce<fn() -> Int> = move fn(self) -> Int => 0;
+        code = if seen { shutdownCode(late.execute(lateTask)) } else { 4 };
+        d1 = intrinsic::atomicStore64(shared + 16, code, 2);
+        return 0;
+    });
+    secondTeardown = Thread::spawn(move fn(self) -> Int ~ {
+        if !waitPoolState(2) {
+            d0 = intrinsic::atomicStore64(shared + 24, 0 - 1, 2);
+            return intrinsic::atomicStore64(shared + 40, 1, 2);
+        };
+        d1 = intrinsic::atomicStore64(shared + 40, 1, 2);
+        dShut = rtShutdownDefaultIoPool();
+        d2 = intrinsic::atomicStore64(shared + 24, poolState(), 2);
+        d3 = intrinsic::atomicStore64(shared + 48, intrinsic::atomicLoad64(shared + 32, 1), 2);
+        return 0;
+    });
+    dShut = rtShutdownDefaultIoPool();
+    dLate = lateCaller.join();
+    dSecond = secondTeardown.join();
+    if poolState() != 3 { return fail("teardown did not finish at state 3"); };
+    code = intrinsic::atomicLoad64(shared + 16, 1);
+    if code = 4 { return fail("the late caller never observed the shutdown sentinel"); };
+    if code != 2 { return fail("execute during teardown did not return PoolError::Shutdown"); };
+    if intrinsic::atomicLoad64(shared + 24, 1) = 0 - 1 { return fail("the concurrent teardown never observed state 2"); };
+    if intrinsic::atomicLoad64(shared + 24, 1) != 3 || intrinsic::atomicLoad64(shared + 48, 1) != 1 {
+        return fail("a concurrent teardown returned before the first one joined the workers");
+    };
+
+    afterTask = ioThreadPool();
+    let rejected: ClosureOnce<fn() -> Int> = move fn(self) -> Int => intrinsic::atomicRmw64(shared, 1, 1, 2);
+    if shutdownCode(afterTask.execute(rejected)) != 2 { return fail("execute after teardown did not return PoolError::Shutdown"); };
+    dShut2 = rtShutdownDefaultIoPool();
+    if poolState() != 3 { return fail("a later teardown changed state 3"); };
+    if intrinsic::atomicLoad64(shared, 1) != 8 { return fail("a rejected task ran"); };
+    return 0;
+};
+
+if labs(0 - 3) != 3 { return exit(fail("hosted extern fn labs failed")); };
+if defaultThreadBackend() != ThreadBackend::PosixPthread { return exit(fail("expected PosixPthread default backend in hosted mode")); };
+shared = rtAllocBytes(64);
+for k in 0..8 {
+    dz = intrinsic::atomicStore64(shared + k * 8, 0, 2);
+};
+rc = runTeardown(shared);
+df = rtFreePtr(shared);
+if rc != 0 { return exit(rc); };
+"IO_POOL_TEARDOWN_POSIX_OK\n".print();
+return 0;

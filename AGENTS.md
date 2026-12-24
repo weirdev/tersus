@@ -76,6 +76,9 @@ python3 tests/integration/thread_launch_ir.py ./tersus
 ./tersus --freestanding-checked run tests/integration/os_threads.tersus
 ./tersus run tests/integration/os_threads.tersus
 ./tersus run tests/integration/os_threads_posix.tersus
+./tersus --freestanding-checked run tests/integration/io_pool_teardown.tersus
+./tersus --freestanding-checked run tests/integration/io_pool_teardown_posix.tersus
+./tersus run tests/integration/io_pool_teardown_posix.tersus
 ./tersus --freestanding-checked run tests/integration/native_threads.tersus
 ./tersus run tests/integration/native_threads.tersus
 ./tersus --freestanding-checked run tests/integration/mt_alloc_cache.tersus
