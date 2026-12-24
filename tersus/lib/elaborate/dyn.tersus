@@ -1,16 +1,16 @@
 import data::ast::ast { AstArg, AstAssocConstraint, AstBody, AstBuiltin, AstExpression, AstNode, AstOptName, AstOptTermination, AstProof, AstProofs, AstSignature, AstStatement, AstTermination, AstTraitRef, AstValidation, AstValidations, AstValue, AstWherePred, astRelWord };
-import data::codec::codec { FnContract, Token, Type, catSStr, catStrS, catStrings, dynMangleSegment, dynTypeTag };
+import data::codec::codec { FnContract, Token, Type, catSStr, catStrS, catStrings, dynMangleSegment, dynTypeTag, isLifetimeParamName };
 import data::intrinsics::intrinsics { AstPrim, AstRel, astPrimWord };
 import elaborate::asyncfn { emitPublicFields, traitMethodIsAsync };
 import elaborate::builtins { substitute };
-import elaborate::calls { assignVar, popScope, pushScope, teHead };
+import elaborate::calls { assignVar, bodyFunction, popScope, pushScope, teHead };
 import elaborate::check { checkFunction, checkStatements, fnSigOf, fnTypeOf };
 import elaborate::core { baseNameOf, ensureInstance, holdsGhost, mayHoldRef };
 import elaborate::expr { borrowTypedPlace, emitCtorValue, emitFieldValue, inferExpected, inferExpr };
 import elaborate::out { emitBuiltinCall, emitCall, emitExpressions, emitIn, emitName, emitNames, emitProofs, emitStatements, emitVal, emitValidations, emitVar };
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, nodeIn, varName };
 import elaborate::refs { captureExpression, checkCallWrites, checkDynMutWrites, putRefResult, recordAlias, recordOrigins };
-import elaborate::state { isBoxTy, BoundInfo, CtorInfo, FnSig, ProjEq, St, StrPair, TE, TraitLookup, Ty, TyKind, addTyIn, allRegionsSystem, allTrueFlags, argAt, arrayTy, boxTy, boxTyIn, cloneConstEqs, copyState, expect, findAssocTraitInSuper, firstText, floatTyOfName, fnContractSuffix, fnTy, fnTyWithContractIn, genericHasTrailingRegion, iTrait, indexIn, instanceName, intText, interfaceInstanceTextWith, isFloatTypeName, isInterface, isLifetime, isRegion, isSize, isStaticRefTy, isWordTypeName, joinWith, kindOf, lScoped, lStatic, namedTy, normalizeTy, nth, projTy, protocolIs, protocolName, rSystem, refLifetimeOf, regionKeyText, render, resolve, sameTy, simpleTy, sizeConst, sizeText, traitDeclaresAssoc, tyAt, typeError, typeNameText, unifyRegion, wordTyOfName, wrapTy, zonk , simpleTyIn, wrapTyIn, namedTyIn, tupleTyIn, fnTyIn, sizeConstIn, iTraitIn, lScopedIn, lStaticIn, lParamIn, rSystemIn, normalizeTyIn, typeErrorIn};
+import elaborate::state { isBoxTy, BoundInfo, CtorInfo, FnSig, ProjEq, St, StrPair, TE, TraitLookup, Ty, TyKind, addTyIn, allRegionsSystem, allTrueFlags, argAt, arrayTy, boxTy, boxTyIn, cloneConstEqs, copyState, expect, findAssocTraitInSuper, firstText, floatTyOfName, fnContractSuffix, fnTy, fnTyWithContractIn, genericHasTrailingRegion, iTrait, indexIn, instanceName, intText, interfaceInstanceTextWith, isFloatTypeName, isTypeName, isInterface, isLifetime, isRegion, isSize, isStaticRefTy, isWordTypeName, joinWith, kindOf, lScoped, lStatic, namedTy, normalizeTy, nth, projTy, protocolIs, protocolName, rSystem, refLifetimeOf, regionKeyText, render, resolve, sameTy, simpleTy, sizeConst, sizeText, traitDeclaresAssoc, tyAt, tyRef, typeError, typeNameText, unifyRegion, wordTyOfName, wrapTy, zonk , simpleTyIn, wrapTyIn, namedTyIn, tupleTyIn, fnTyIn, sizeConstIn, iTraitIn, lScopedIn, lStaticIn, lParamIn, rSystemIn, normalizeTyIn, typeErrorIn};
 import elaborate::traits { argListOf, checkConcreteTraitImplies, checkTypeImplementsInterface, collectImpliedProjEqs, emitSignature, implFunctionName, lookupInheritedDefault, ownerOfValue, secondTextOr, substSelfAs, substTraitArgs, traitArgumentsMatching, traitFnOf, traitOwner, traitSpecOf, wherePredsOf };
 
 fn emitSyncSpecializedDecl(st: St, fnName: &String, fsConcrete: &FnSig, parts: &List<Int>, bodyTypes: &List<Int>) -> St ~ {
@@ -1244,6 +1244,125 @@ fn dynRefInterfaceArg(st: &St, t0: Int) -> Int ~ {
         return resolve(st, get(&x.args, 1));
     };
     return 0 - 1;
+};
+
+// The parameters that a seed site's declared types may still name from their own, uninstantiated declaration:
+// type, size, region (@a), interface (^I), and lifetime ('a) binders; with ownLifetimes, every lifetime that is not
+// one of the caller's (callerLifetimes) is the declaration's own.
+struct DynSeedBinders {
+    pub names: List<String>,
+    pub ownLifetimes: Bool,
+    pub callerLifetimes: List<String>
+};
+
+fn dynNoBinders() -> DynSeedBinders ~ {
+    return DynSeedBinders { names: [], ownLifetimes: false, callerLifetimes: [] };
+};
+
+// A call of the named function (or bound method) `fnName`: its lifetimes are its own, except that a bound method's
+// signature already holds the caller's types and lifetimes.
+fn dynCallSeedBinders(st: &St, fnName: &String, binders: &List<String>) -> DynSeedBinders ~ {
+    callerLts = if HashMap::contains(&st.boundStubs, fnName) { clone(st.lifetimeScope) } else { [] };
+    return DynSeedBinders { names: clone(binders), ownLifetimes: true, callerLifetimes: callerLts };
+};
+
+// The binders of the callee at `calleeNode`: a named function's (or bound method's), or none for a function value.
+fn dynCalleeSeedBinders(st: &St, calleeNode: Int, binders: &List<String>) -> DynSeedBinders ~ {
+    if isVar(st, calleeNode) {
+        fnName = varName(st, calleeNode);
+        if HashMap::contains(&st.fns, &fnName) && !bodyFunction(st, &fnName) { return dynCallSeedBinders(st, &fnName, binders); };
+    };
+    return DynSeedBinders { names: clone(binders), ownLifetimes: false, callerLifetimes: [] };
+};
+
+fn dynLifetimeIsBinder(b: &DynSeedBinders, name: &String) -> Bool ~ {
+    if indexIn(&b.names, name) >= 0 { return true; };
+    if !b.ownLifetimes || name.eqStr("'static") || name.eqStr("'_") { return false; };
+    return indexIn(&b.callerLifetimes, name) < 0;
+};
+
+fn dynIsBinder(b: &DynSeedBinders, kind: TyKind, name: &String) -> Bool ~ {
+    if indexIn(&b.names, name) >= 0 { return true; };
+    if kind != TyKind::RegionParam && kind != TyKind::IfaceParam { return false; };
+    prefixed = if kind = TyKind::RegionParam { catStrS("@", name) } else { catStrS("^", name) };
+    return indexIn(&b.names, &prefixed) >= 0;
+};
+
+fn dynNameSeparator(c: Byte) -> Bool ~ {
+    k = toInt(c);
+    return k = 60 || k = 62 || k = 44 || k = 32 || k = 40 || k = 41 || k = 38 || k = 91 || k = 93 || k = 58 || k = 59 || k = 61;
+};
+
+// A token of a variant type's name: 'T is a type parameter, 'a a lifetime, and a bare name a size, region, or interface.
+fn dynNameTokenIsBinder(tok: &String, b: &DynSeedBinders) -> Bool ~ {
+    n = size(&tok.bytes);
+    if n = 0 { return false; };
+    if get(&tok.bytes, 0) = toByte(39) {
+        if isLifetimeParamName(tok) { return dynLifetimeIsBinder(b, tok); };
+        rest = tok.slice(1, n);
+        return indexIn(&b.names, &rest) >= 0;
+    };
+    // (a type parameter is always spelled 'T, so a bare type name is a concrete type)
+    if !isTypeName(tok) && indexIn(&b.names, tok) >= 0 { return true; };
+    regionName = catStrS("@", tok);
+    ifaceName = catStrS("^", tok);
+    return indexIn(&b.names, &regionName) >= 0 || indexIn(&b.names, &ifaceName) >= 0;
+};
+
+// A variant type with no registered owner keeps its owner's arguments only in its name (E<'T>::One, E<Int>::One):
+// scan the argument span between the first < and the last >, not the enum or variant name.
+fn dynVariantNameMentionsBinder(name: &String, b: &DynSeedBinders) -> Bool ~ {
+    n = size(&name.bytes);
+    open = name.find(toByte(60), 0);
+    close = 0 - 1;
+    for j in 0..n { if get(&name.bytes, j) = toByte(62) { close = j; }; };
+    if open < 0 || open >= close { return false; };
+    start = open + 1;
+    limit = close + 1;
+    for i in 0..limit {
+        if i >= start || i = close {
+            atSep = i = close;
+            if i < n && !atSep { atSep = dynNameSeparator(get(&name.bytes, i)); };
+            if atSep {
+                if start >= 0 && start < i && i <= n {
+                    tok = name.slice(start, i);
+                    if dynNameTokenIsBinder(&tok, b) { return true; };
+                };
+                start = i + 1;
+            };
+        };
+    };
+    return false;
+};
+
+fn dynTyMentionsBinder(st: &St, t0: Int, b: &DynSeedBinders, depth: Int) -> Bool ~ {
+    if depth <= 0 { return true; };
+    xo = tyRef(st, resolve(st, t0));
+    if !(xo is Option::Some) { return false; };
+    x = (xo as Option::Some).value;
+    if (*x).kind = TyKind::LifetimeParam && dynLifetimeIsBinder(b, &(*x).name) { return true; };
+    if ((*x).kind = TyKind::Param || (*x).kind = TyKind::SizeParam || (*x).kind = TyKind::RegionParam || (*x).kind = TyKind::IfaceParam) && dynIsBinder(b, (*x).kind, &(*x).name) { return true; };
+    // A variant type keeps its owner's arguments on its constructor's ownerTy, not in args.
+    if (*x).kind = TyKind::Variant {
+        cIdx = st.ctors.lookupIndex(&(*x).name);
+        ownerTy = if cIdx >= 0 { (*st.ctors.valueRefAt(cIdx)).ownerTy } else { 0 - 1 };
+        if ownerTy >= 0 {
+            if dynTyMentionsBinder(st, ownerTy, b, depth - 1) { return true; };
+        } else if dynVariantNameMentionsBinder(&(*x).name, b) {
+            return true;
+        };
+    };
+    for a in &(*x).args { if dynTyMentionsBinder(st, a, b, depth - 1) { return true; }; };
+    return false;
+};
+
+// The interface a declared DynRef<'_, I> seeds DynRef::borrow(...) with, or -1. An I naming one of the
+// declaration's own binders would leak its parameter into the caller; caller-scoped parameters still seed.
+fn dynSeedInterface(st: &St, declared: Int, b: &DynSeedBinders) -> Int ~ {
+    ifc = if isDynRefMutTy(st, declared) { dynRefMutInterfaceArg(st, declared) } else { dynRefInterfaceArg(st, declared) };
+    if ifc < 0 || kindOf(st, ifc) != TyKind::IfaceTrait { return 0 - 1; };
+    if (b.ownLifetimes || size(&b.names) > 0) && dynTyMentionsBinder(st, ifc, b, 32) { return 0 - 1; };
+    return ifc;
 };
 
 fn isDynRefBorrowHead(st: &St, headNode: Int) -> Bool ~ {
