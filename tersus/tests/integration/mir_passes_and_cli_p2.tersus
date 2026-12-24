@@ -21,7 +21,7 @@ import mir::copies::transform { opaqueType, transformFunction };
 import mir::copies::worklist { buildCloneBoundFns, buildFnSigTypesMap, buildOwnershipCloneMap, buildVariantOwnersMap, copySources };
 import mir::erase::erase { plainName };
 import compiler::backend { buildGhostStructNames, emitMirForEraseTo, mergeErasedProgram, parseMir12Text, scrubPermissionFieldsInRecord };
-import compiler::os { Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
+import compiler::os { ExecOut, Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
 import compiler::proofbatch { BatchKind, evaluateValidatorExecRaw };
 import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
 import std::async::block { blockOn };
@@ -1709,6 +1709,12 @@ fn collectMatchingDefLines<'a>(s: Str<'a>, fromPos: Int) -> List<String> ~ {
     return out;
 };
 
+// A check-spawns request for a one-function program whose block 0 starts with `row`.
+fn checkSpawnsRow<'a>(e0: &Worker, row: Str<'a>) -> ExecOut ~ {
+    body = String::fromStr("tersus-mir 4\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\nownership 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none mutref int\nlocal 2 temp none tuple 2 int addr int\nblock 0\n").concatStr(row).concatStr("\nassign 0 use const int 0\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
+    req = "pass check-spawns\nprogram ".concatString(String::fromInt(size(splitLines(&body)))).concatStr("\n").concat(&body);
+    return callE0Worker(e0, &req);
+};
 fn testPhase18c(f0: &Worker, e0: &Worker, stdRoot: &String, workBase: &String) -> String ~ {
     baseDef = emptyDefEntry();
 
@@ -1836,6 +1842,21 @@ fn testPhase18c(f0: &Worker, e0: &Worker, stdRoot: &String, workBase: &String) -
     cStRes = callE0Worker(e0, &coroStateMir);
     if !cStRes.ok || cStRes.code = 0 || !cStRes.stderr.contains("linear value cannot be held across await") {
         return "moves check-spawns failed to reject real $coroState holding linear Block<Int>: ".concatString(&cStRes.stderr);
+    };
+
+    // 1d. moves check-spawns: a spawnTask capturing &mut Int is refused as a plain `assign`; the `peek` and `assignref` forms
+    // that MIR3 also reads must be refused too rather than skipping the spawn checks.
+    spawnAssignRes = checkSpawnsRow(e0, "assign 2 listop spawnTask 2 const fn \"f\" copy 1");
+    if !spawnAssignRes.ok || spawnAssignRes.code = 0 || !spawnAssignRes.stderr.contains("for updating") {
+        return "moves check-spawns accepted a plain-assign spawnTask capturing &mut Int: ".concatString(&spawnAssignRes.stderr);
+    };
+    spawnPeekRes = checkSpawnsRow(e0, "peek 2 listop spawnTask 2 const fn \"f\" copy 1");
+    if !spawnPeekRes.ok || spawnPeekRes.code = 0 || !spawnPeekRes.stderr.contains("must be a plain assignment to a local") {
+        return "moves check-spawns accepted a peek spawnTask row: ".concatString(&spawnPeekRes.stderr);
+    };
+    spawnRefRes = checkSpawnsRow(e0, "assignref 2 1 tupleindex 0 listop spawnTask 2 const fn \"f\" copy 1");
+    if !spawnRefRes.ok || spawnRefRes.code = 0 || !spawnRefRes.stderr.contains("must be a plain assignment to a local") {
+        return "moves check-spawns accepted an assignref spawnTask row: ".concatString(&spawnRefRes.stderr);
     };
 
     // 2. Real async fn with borrow, postcondition, and await emits structured DefTable coroutine metadata.
