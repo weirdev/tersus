@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the pre-encode cache on ordinary compiler-produced proof MIR."""
 import argparse
+import fnmatch
 import hashlib
 import os
 from pathlib import Path
@@ -97,9 +98,37 @@ def file_sha(path):
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
 
+WARM_PREBUILT_PATTERNS = ("runtime-*.o", "entry-*.o", "hosted-*.o", "std-cache-*")
+
+
+def seed_prebuilt_artifacts(dst: Path) -> None:
+    """Symlink only completed non-validator, non-verdict prebuilt artifacts so validate-self and verdict tests stay clean."""
+    src_env = os.environ.get("TERSUS_CACHE_DIR")
+    if not src_env:
+        return
+    src = Path(src_env).resolve()
+    if not src.is_dir():
+        return
+    for item in src.iterdir():
+        if not any(fnmatch.fnmatch(item.name, pat) for pat in WARM_PREBUILT_PATTERNS):
+            continue
+        if item.name.startswith("std-cache-"):
+            if not (item.is_dir() and (item / "READY").is_file()):
+                continue
+        elif not item.is_file():
+            continue
+        target = dst / item.name
+        if not target.exists():
+            try:
+                target.symlink_to(item)
+            except OSError:
+                pass
+
+
 def exercise(binary, legacy, root):
     cache = root / 'cache'
     cache.mkdir()
+    seed_prebuilt_artifacts(cache)
     src = root / 'input.tersus'
     src.write_text(SOURCE)
     env = dict(os.environ, TERSUS_CACHE_DIR=str(cache), TERSUS_ROOT=str(REPO),
