@@ -1,43 +1,157 @@
 import std::core::types { List };
 import std::core::ownership { Clone };
 import std::core::convert { ToOwned };
-import std::eq { Equivalent };
+import std::eq { Eq, Equivalent };
 import std::ops { Hash };
-import std::map { HashMap };
+import std::map { Entry, HashMap, firstKeyMatch, mapEntryOf, hashMapEntries, findEntryMap, lemmaFindEntryAt, lemmaKeyAbsent };
 
 // Dense index-set / interner assigning sequential 0..N-1 IDs to unique keys.
-// `intern` avoids cloning on hits and keeps insertion-ordered items in `items`.
+// `intern` and `internBorrowed` avoid cloning/allocating on hits and keep insertion-ordered items in `items`.
+
+ghost fn isGoodInternEntry<K>(entries: &List<Entry<K, Int>>, items: &List<K>, i: Int, e: &Entry<K, Int>) -> Int [{ }] [{
+    affirm return >= 0; affirm return <= 1;
+    affirm size(entries) = size(items) => i >= 0 => i < size(items) => e === get(entries, i) => return = 1 => get(entries, i).value = i;
+    affirm size(entries) = size(items) => i >= 0 => i < size(items) => e === get(entries, i) => return = 1 => get(entries, i).key === get(items, i);
+    affirm size(entries) = size(items) => i >= 0 => i < size(items) => e === get(entries, i) => get(entries, i).value = i => get(entries, i).key === get(items, i) => return = 1;
+}] {
+    if size(entries) != size(items) || i < 0 || i >= size(items) { return 0; };
+    if (*e).value = i && (*e).key === get(items, i) { return 1; };
+    return 0;
+};
+
+ghost fn firstBadInternEntry<K>(entries: &List<Entry<K, Int>>, items: &List<K>) -> Int [{
+    affirm size(entries) = size(items);
+}] [{
+    affirm return >= 0;
+    affirm return <= size(items);
+    affirm return < size(items) => isGoodInternEntry(entries, items, return, get(entries, return)) = 0;
+    affirm forall j in 0..return: isGoodInternEntry(entries, items, j, get(entries, j)) = 1;
+}] {
+    i = 0;
+    while i < size(items) [{
+        affirm i >= 0; affirm i <= size(items);
+        affirm forall j in 0..i: isGoodInternEntry(entries, items, j, get(entries, j)) = 1;
+    }] shrinks size(items) - i {
+        if isGoodInternEntry(entries, items, i, &get(entries, i)) = 0 { return i; };
+        affirm isGoodInternEntry(entries, items, i, get(entries, i)) = 1;
+        i = i + 1;
+    };
+    return size(items);
+};
+
+ghost fn internEntryOk<K>(entries: &List<Entry<K, Int>>, items: &List<K>, i: Int) -> Int [{
+    affirm size(entries) = size(items);
+    affirm i >= 0; affirm i < size(items);
+    affirm firstBadInternEntry(entries, items) = size(items);
+}] [{
+    affirm return = 0;
+    affirm get(entries, i).value = i;
+    affirm get(entries, i).key === get(items, i);
+}] {
+    d = firstBadInternEntry(entries, items);
+    g = isGoodInternEntry(entries, items, i, &get(entries, i));
+    affirm g = 1;
+    return 0;
+};
+
+ghost fn internLookupKeyEq<K: Eq>(entries: &List<Entry<K, Int>>, items: &List<K>, idx: Int, k: &K) -> Int [{
+    affirm size(entries) = size(items);
+    affirm idx >= 0; affirm idx < size(items);
+    affirm firstBadInternEntry(entries, items) = size(items);
+    affirm get(entries, idx).key = k;
+}] [{
+    affirm return = 0;
+    affirm get(items, idx) = k;
+}] {
+    ok = internEntryOk(entries, items, idx);
+    return 0;
+};
+
+ghost fn lemmaInternPushInv<K: Eq>(entries: &List<Entry<K, Int>>, items: &List<K>) -> Int [{
+    affirm size(entries) = size(items);
+    affirm size(items) >= 1;
+    affirm get(entries, size(items) - 1).value = size(items) - 1;
+    affirm get(entries, size(items) - 1).key === get(items, size(items) - 1);
+    affirm firstBadInternEntry(pop(entries), pop(items)) = size(items) - 1;
+}] [{
+    affirm firstBadInternEntry(entries, items) = size(items);
+    affirm get(items, size(items) - 1) = get(items, size(items) - 1);
+}] {
+    n = size(items) - 1;
+    km = firstBadInternEntry(entries, items);
+    if km < n + 1 {
+        if km = n {
+            g0 = isGoodInternEntry(entries, items, n, &get(entries, n));
+            affirm g0 = 1; affirm g0 = 0;
+            return 0;
+        };
+        affirm km < n;
+        affirm size(pop(entries)) = n;
+        affirm size(pop(items)) = n;
+        affirm get(pop(entries), km) === get(entries, km);
+        affirm get(pop(items), km) === get(items, km);
+        affirm internEntryOk(pop(entries), pop(items), km) = 0;
+        affirm get(entries, km).value = km;
+        affirm get(entries, km).key === get(items, km);
+        g1 = isGoodInternEntry(entries, items, km, &get(entries, km));
+        affirm g1 = 1; affirm g1 = 0;
+        return 0;
+    };
+    return 0;
+};
 
 struct Interner<K: Hash> {
     index: HashMap<K, Int>,
     items: List<K>,
-};
+} invariant [{
+    affirm size(hashMapEntries(index)) = size(items);
+    affirm firstBadInternEntry(hashMapEntries(index), items) = size(items);
+}];
 
 impl<K: Hash + Clone> Clone for Interner<K> { };
 
 impl<K: Hash> Interner<K> {
-    fn new() -> Self [{ }] [{ affirm size(return.items) = 0; }] {
-        return Self { index: HashMap::new(), items: [] };
+    fn new() -> Self [{ }] [{
+        affirm size(return.items) = 0;
+        affirm size(hashMapEntries(return.index)) = 0;
+    }] {
+        let ix: HashMap<K, Int> = HashMap::new();
+        let its: List<K> = [];
+        ghost es = hashMapEntries(&ix);
+        ghost b = firstBadInternEntry(es, &its);
+        return Self { index: ix, items: its };
     };
 
-    fn withCapacity(capacity: Int) -> Self [{ affirm capacity >= 0; }] [{ affirm size(return.items) = 0; }] {
+    fn withCapacity(capacity: Int) -> Self [{ affirm capacity >= 0; }] [{
+        affirm size(return.items) = 0;
+        affirm size(hashMapEntries(return.index)) = 0;
+    }] {
         if capacity = 0 { return Self::new(); };
-        return Self { index: HashMap::withCapacity(capacity), items: List::withCapacity(capacity) };
+        let ix: HashMap<K, Int> = HashMap::withCapacity(capacity);
+        let its: List<K> = List::withCapacity(capacity);
+        ghost es = hashMapEntries(&ix);
+        ghost b = firstBadInternEntry(es, &its);
+        return Self { index: ix, items: its };
     };
 
     fn size(self: &Self) -> Int [{ }] [{ affirm return >= 0; affirm return = size(self.items); }] {
         return size(self.items);
     };
 
-    fn isEmpty(self: &Self) -> Bool [{ }] [{ }] {
-        return size(self.items) = 0;
+    fn isEmpty(self: &Self) -> Bool [{ }] [{
+        affirm return = (size(self.items) = 0);
+        affirm size(self.items) = 0 => return === true;
+        affirm size(self.items) > 0 => return === false;
+    }] {
+        if size(self.items) = 0 { return true; };
+        return false;
     };
 
     fn itemList(self: &Self) -> &List<K> from self [{ }] [{ affirm return === self.items; }] {
         return &self.items;
     };
 
-    fn indexRef(self: &Self) -> &HashMap<K, Int> from self [{ }] [{ }] {
+    fn indexRef(self: &Self) -> &HashMap<K, Int> from self [{ }] [{ affirm return === self.index; }] {
         return &self.index;
     };
 
@@ -45,53 +159,174 @@ impl<K: Hash> Interner<K> {
         return self.items;
     };
 
-    fn getRef(self: &Self, id: Int) -> &K from self [{ affirm id >= 0; affirm id < size(self.items); }] [{ }] {
+    fn getRef(self: &Self, id: Int) -> &K from self [{
+        affirm id >= 0;
+        affirm id < size(self.items);
+    }] [{
+        affirm *return === get(self.items, id);
+    }] {
         it = &self.items;
         return &get(*it, id);
     };
 
-    fn clear(self: &mut Self) -> Int writes(self) [{ }] [{ affirm size((*self).items) = 0; }] {
-        (*self).index.clear();
-        (*self).items = [];
+    fn clear(self: &mut Self) -> Int writes(self) [{ }] [{
+        affirm size((*self).items) = 0;
+        affirm size(hashMapEntries((*self).index)) = 0;
+    }] {
+        *self = Self::new();
         return 0;
     };
 
-    fn contains<Q>(self: &Self, k: &Q) -> Bool [{ }] [{ }] where Q: Hash + Equivalent<K> {
-        return self.index.contains(k);
+    ghost fn lemmaKeyEq(self: &Self, k1: &K, k2: &K) -> Int [{
+        affirm k1 = k2;
+    }] [{
+        affirm firstKeyMatch(hashMapEntries(self.index), k1) = firstKeyMatch(hashMapEntries(self.index), k2);
+        affirm mapEntryOf(hashMapEntries(self.index), k1) = mapEntryOf(hashMapEntries(self.index), k2);
+    }] {
+        es = hashMapEntries(&self.index);
+        return self.index.lemmaKeyEq(k1, k2);
     };
 
-    fn lookup<Q>(self: &Self, k: &Q) -> Int [{ }] [{ affirm return >= -1; affirm return < size(self.items); }] where Q: Hash + Equivalent<K> {
+    ghost fn lemmaEntryKeyMatch(self: &Self, k: &K) -> Int [{ }] [{
+        affirm mapEntryOf(hashMapEntries(self.index), k) = firstKeyMatch(hashMapEntries(self.index), k);
+        affirm mapEntryOf(hashMapEntries(self.index), k) <= size(self.items);
+        affirm firstKeyMatch(hashMapEntries(self.index), k) < size(self.items) => get(self.items, firstKeyMatch(hashMapEntries(self.index), k)) = k;
+    }] {
+        es = hashMapEntries(&self.index);
+        fk = firstKeyMatch(es, k);
+        if fk < size(self.items) {
+            d1 = lemmaFindEntryAt(&self.index, k, fk);
+            ok = internLookupKeyEq(es, &self.items, fk, k);
+            return 0;
+        };
+        d0 = lemmaKeyAbsent(es, k);
+        return 0;
+    };
+
+    fn contains<Q>(self: &Self, k: &Q) -> Bool [{ }] [{
+        affirm return === true => mapEntryOf(hashMapEntries(self.index), k) != size(self.items);
+        affirm return === false => mapEntryOf(hashMapEntries(self.index), k) = size(self.items);
+        affirm mapEntryOf(hashMapEntries(self.index), k) != size(self.items) => return === true;
+        affirm mapEntryOf(hashMapEntries(self.index), k) = size(self.items) => return === false;
+        affirm size(self.items) = 0 => return === false;
+    }] where Q: Hash + Equivalent<K> {
+        ghost es = hashMapEntries(&self.index);
+        c = self.index.contains(k);
+        ghost m = mapEntryOf(es, k);
+        if c {
+            affirm m != size(self.items);
+            return true;
+        };
+        affirm m = size(self.items);
+        return false;
+    };
+
+    fn lookup<Q>(self: &Self, k: &Q) -> Int [{ }] [{
+        affirm return >= 0 - 1;
+        affirm return < size(self.items);
+        affirm mapEntryOf(hashMapEntries(self.index), k) = size(self.items) => return = 0 - 1;
+        affirm mapEntryOf(hashMapEntries(self.index), k) != size(self.items) => return >= 0;
+        affirm mapEntryOf(hashMapEntries(self.index), k) < size(self.items) => return = mapEntryOf(hashMapEntries(self.index), k);
+        affirm return < 0 => mapEntryOf(hashMapEntries(self.index), k) = size(self.items);
+        affirm return >= 0 => mapEntryOf(hashMapEntries(self.index), k) != size(self.items);
+        affirm return >= 0 => get(hashMapEntries(self.index), return).key === get(self.items, return);
+    }] where Q: Hash + Equivalent<K> {
+        ghost es = hashMapEntries(&self.index);
         idx = self.index.lookupIndex(k);
         if idx < 0 { return 0 - 1; };
-        id = *self.index.valueRefAt(idx);
-        if id < 0 || id >= size(self.items) { return 0 - 1; };
-        return id;
+        ghost ok = internEntryOk(es, &self.items, idx);
+        return idx;
     };
 };
 
+fn internerInsertNew<K: Hash + Clone>(ix: HashMap<K, Int>, its: List<K>, k: K) -> Interner<K> [{
+    affirm size(hashMapEntries(ix)) = size(its);
+    affirm firstBadInternEntry(hashMapEntries(ix), its) = size(its);
+    affirm firstKeyMatch(hashMapEntries(ix), k) = size(its);
+}] [{
+    affirm size(hashMapEntries(return.index)) = size(its) + 1;
+    affirm return.items === push(its, k);
+    affirm pop(*hashMapEntries(return.index)) === *hashMapEntries(ix);
+    affirm get(hashMapEntries(return.index), size(its)).key === k;
+    affirm get(hashMapEntries(return.index), size(its)).value = size(its);
+    affirm mapEntryOf(hashMapEntries(return.index), k) = size(its);
+    affirm get(return.items, size(its)) = k;
+}] {
+    id = size(its);
+    kc = clone(k);
+    affirm kc === k;
+    ix.insertAbsent(kc, id);
+    its.push(k);
+    ghost es2 = hashMapEntries(&ix);
+    ghost df = lemmaFindEntryAt(&ix, &get(its, id), id);
+    ghost dp = lemmaInternPushInv(es2, &its);
+    return Interner<K> { index: ix, items: its };
+};
+
 impl<K: Hash + Clone> Interner<K> {
-    fn intern(self: &mut Self, k: K) -> Int writes(self) [{ }] [{ affirm return >= 0; affirm return < size((*self).items); }] {
-        idx = (*self).index.lookupIndex(&k);
+    fn get(self: &Self, id: Int) -> K [{
+        affirm id >= 0;
+        affirm id < size(self.items);
+    }] [{
+        affirm return === get(self.items, id);
+    }] {
+        return clone(get(self.items, id));
+    };
+
+    fn intern(self: &mut Self, k: K) -> Int writes(self) [{ }] [{
+        affirm return >= 0;
+        affirm return < size((*self).items);
+        affirm size((*self).items) >= old(size((*self).items));
+        affirm size((*self).items) <= old(size((*self).items)) + 1;
+        affirm old(size((*self).items)) = 0 => return = 0;
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) < old(size((*self).items)) => return = mapEntryOf(old(hashMapEntries((*self).index)), k);
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) < old(size((*self).items)) => (*self).items === old((*self).items);
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) < old(size((*self).items)) => *hashMapEntries((*self).index) === old(*hashMapEntries((*self).index));
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) = old(size((*self).items)) => return = old(size((*self).items));
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) = old(size((*self).items)) => (*self).items === push(old((*self).items), k);
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) = old(size((*self).items)) => pop(*hashMapEntries((*self).index)) === old(*hashMapEntries((*self).index));
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) = old(size((*self).items)) => get(hashMapEntries((*self).index), return).key === k;
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) = old(size((*self).items)) => get(hashMapEntries((*self).index), return).value = return;
+        affirm mapEntryOf(hashMapEntries((*self).index), k) = return;
+        affirm get((*self).items, return) = k;
+    }] {
+        ghost es0 = hashMapEntries(&(*self).index);
+        idx = findEntryMap(&(*self).index, &k);
         if idx >= 0 {
-            id = *(*self).index.valueRefAt(idx);
-            if id >= 0 && id < size((*self).items) { return id; };
+            affirm size(*es0) > 0;
+            ghost df = lemmaFindEntryAt(&(*self).index, &k, idx);
+            ghost dk = internLookupKeyEq(es0, &(*self).items, idx, &k);
+            return idx;
         };
-        id = size((*self).items);
-        (*self).index.insert(clone(k), id);
-        (*self).items.push(k);
+        ghost da = lemmaKeyAbsent(es0, &k);
+        cur = mem::replace(self, Self::new());
+        Interner { index: ix, items: its } = cur;
+        id = size(its);
+        *self = internerInsertNew(ix, its, k);
+        affirm size(hashMapEntries((*self).index)) > 0;
         return id;
     };
 
-    fn internBorrowed<Q>(self: &mut Self, k: &Q) -> Int writes(self) [{ }] [{ affirm return >= 0; affirm return < size((*self).items); }] where Q: Hash + Equivalent<K> + ToOwned<K> {
+    fn internBorrowed<Q>(self: &mut Self, k: &Q) -> Int writes(self) [{ }] [{
+        affirm return >= 0;
+        affirm return < size((*self).items);
+        affirm size((*self).items) >= old(size((*self).items));
+        affirm size((*self).items) <= old(size((*self).items)) + 1;
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) != old(size((*self).items)) => size((*self).items) = old(size((*self).items));
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) != old(size((*self).items)) => (*self).items === old((*self).items);
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) != old(size((*self).items)) => *hashMapEntries((*self).index) === old(*hashMapEntries((*self).index));
+        affirm mapEntryOf(old(hashMapEntries((*self).index)), k) < old(size((*self).items)) => return = mapEntryOf(old(hashMapEntries((*self).index)), k);
+    }] where Q: Hash + Equivalent<K> + ToOwned<K> {
+        ghost es0 = hashMapEntries(&(*self).index);
         idx = (*self).index.lookupIndex(k);
         if idx >= 0 {
-            id = *(*self).index.valueRefAt(idx);
-            if id >= 0 && id < size((*self).items) { return id; };
+            return idx;
         };
-        id = size((*self).items);
         owned = k.toOwned();
-        (*self).index.insert(clone(owned), id);
-        (*self).items.push(owned);
-        return id;
+        return (*self).intern(owned);
     };
+};
+
+ghost fn internerItems<K: Hash>(it: &Interner<K>) -> &List<K> from it [{ }] [{ affirm return === it.items; }] {
+    return &it.items;
 };
