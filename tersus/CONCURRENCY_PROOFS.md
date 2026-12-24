@@ -101,9 +101,11 @@ source, so the frontend does not need a separate copy of SHA-256. If the file
 changes, review both pairing paths and run `python3 scripts/update_raw_task_source.py`.
 Use `Thread::spawn` and join
 its typed handle to carry borrowed data until join. The separate `fn(Int)` OS
-thread entry point is outside this guarantee. OS launch failure is a separate
-runtime follow-up: a failed launch must not let `Thread::join` consume a
-result that was never produced.
+thread entry point is outside this guarantee. A failed OS launch drops the
+moved closure, frees the job and result slot, and yields `(0, null)`:
+`Thread::spawn` then traps with status 103, `Thread::trySpawn` returns a handle
+whose `tryJoin` gives `None`, and joining such a handle traps before it reads
+or frees a slot.
 
 ### Before
 ```tersus

@@ -420,8 +420,15 @@ impl FixedThreadPool {
         let ws: List<JoinHandle> = [];
         i = 0;
         while i < capped [{ affirm i >= 0; affirm i <= capped; }] shrinks capped - i {
-            ws.push(spawnPoolWorker(q.share(), meta, i));
+            jh = spawnPoolWorker(q.share(), meta, i);
+            if jh.isValid() { ws.push(jh); };
             i = i + 1;
+        };
+        // After a partial failure meta+64 stays `capped`: it bounds worker indices, whose TID slots are not compacted.
+        if size(&ws) = 0 {
+            d3 = store64Ord(meta + 64, 0, Ordering::Release);
+            d4 = store64Ord(meta + 72, 2, Ordering::Release);
+            return Self { queue: q, meta: meta, workers: ws, inlineOnly: true, shutDown: false };
         };
         return Self { queue: q, meta: meta, workers: ws, inlineOnly: false, shutDown: false };
     };
@@ -585,7 +592,6 @@ fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
                 (ringWord, ringPtr) = q.ringRawParts();
                 d0 = store64Ord(meta + 64, nWorkers, Ordering::Release);
                 d1 = store64Ord(meta + 72, bkMode, Ordering::Release);
-                d2 = store64Ord(meta + 80, nWorkers, Ordering::Release);
                 d3 = store64Ord(meta + 88, qCtrl, Ordering::Release);
                 d4 = store64Ord(meta + 96, qCap, Ordering::Release);
                 d5 = store64Ord(meta + 104, ringWord, Ordering::Release);
@@ -597,16 +603,26 @@ fn ensureDefaultIoPool() -> Int [{ }] [{ }] ~ {
                     dS = store64Ord(meta + 904 + z * 8, 0, Ordering::Relaxed);
                     z = z + 1;
                 };
+                started = 0;
                 i = 0;
                 while i < nWorkers [{ affirm i >= 0; affirm i <= nWorkers; }] shrinks nWorkers - i {
                     jh = spawnPoolWorker(q.share(), meta, i);
                     (h, sPtr) = jh.intoRawParts();
+                    if h != 0 { started = started + 1; };
                     dH = store64Ord(meta + 128 + i * 8, h, Ordering::Release);
                     dS = store64Ord(meta + 904 + i * 8, sPtr, Ordering::Release);
                     i = i + 1;
                 };
-                // Local `q` drops here; the 4 workers hold the 4 live refs, and when rtShutdownDefaultIoPool
-                // closes qCtrl and joins all 4 workers, the last exiting worker frees qCtrl + the ring buffer!
+                // With no worker holding a queue ref, dropping `q` frees qCtrl, so `meta` must not be published.
+                if started = 0 {
+                    dfM = pageFree(meta, 4096);
+                    dFail = store64Ord(slotAddr, 0, Ordering::Release);
+                    dWkF = sysFutexWakeAll(slotAddr);
+                    return 0;
+                };
+                d2 = store64Ord(meta + 80, started, Ordering::Release);
+                // Local `q` drops here; the started workers hold the live refs, and when rtShutdownDefaultIoPool
+                // closes qCtrl and joins them, the last exiting worker frees qCtrl + the ring buffer!
                 dPub = store64Ord(slotAddr, meta, Ordering::Release);
                 dWake = sysFutexWakeAll(slotAddr);
                 return meta;
