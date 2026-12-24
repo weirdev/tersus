@@ -1,9 +1,9 @@
 import elaborate::checklocals { localScopes };
 import data::ast::ast { AstArg, AstArgs, AstAssocConstraint, AstAssocConstraints, AstAttr, AstAttrArg, AstAttrs, AstBody, AstBound, AstBounds, AstBuiltin, AstExpression, AstField, AstFields, AstNode, AstOptExpr, AstOptName, AstOptTermination, AstOptType, AstProof, AstRule, AstSignature, AstStatement, AstTermination, AstTraitFn, AstTypes, AstValidation, AstValidations, AstValue, AstValueField, AstValueFields, AstValues, AstWherePred, AstWherePreds };
-import data::codec::codec { catStrS, catSStr, Lifetime, Size, Type, catStrings, pushIntDigits, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
+import data::codec::codec { GenericArg, boxedClosureKeyOfType, catStrS, catSStr, Lifetime, Size, Type, catStrings, pushIntDigits, tupleOwnerKey, isTupleOwnerKey, isRegionParamName, regionParamBase, isLifetimeParamName };
 import data::defs::defs { FnTraitKind, fnTraitKindRank, fnTraitKindWord, wireOwnershipRole };
 import data::intrinsics::intrinsics { AstPrim };
-import elaborate::asyncfn { asyncAllTrueFlags, asyncAssocFutureName, asyncFutureName, asyncGenericParams, asyncImplFnName, asyncOptionTypeName, asyncOutputTy, asyncSanitizeName, asyncSpecFields, asyncSpecName, attrsHaveAsync, emitAsyncAssocBoundsNode, emitPublicFields, isAsyncDecl, isHiddenAsyncAssocName, preRegisterAsyncFnWith, preRegisterAsyncFnWithBounds, traitMethodIsAsync };
+import elaborate::asyncfn { asyncAllTrueFlags, asyncAssocFutureName, asyncFutureName, asyncGenericParams, asyncImplFnName, asyncOptionTypeName, asyncOutputTy, asyncSanitizeName, asyncSpecFields, asyncSpecName, asyncStateName, attrsHaveAsync, emitAsyncAssocBoundsNode, emitPrivateFields, emitPublicFields, isAsyncDecl, isHiddenAsyncAssocName, preRegisterAsyncFnWith, preRegisterAsyncFnWithBounds, traitMethodIsAsync };
 import elaborate::builtins { builtinIndex, builtinKey, builtinOfValue, builtinValueOf, builtinValueOfStr, substitute };
 import elaborate::callableargs { wrapFnArgs };
 import elaborate::implchecking { checkAgainstTrait, realSizeCount, wrapperParams };
@@ -89,13 +89,131 @@ fn sortTexts(xs: List<String>) -> List<String> ~ {
     return xs;
 };
 
-// <Type>::f and <Type as Trait>::f (Syntax.implFunctionName); trait is "" for an impl of the type itself
+fn isInherentOrigin(origin: &String) -> Bool ~ {
+    return size(origin.bytes) = 0 || origin.startsWith("$$sz$");
+};
+fn encodeInherentSizes(st: &St, selfTy: Int) -> String ~ {
+    r = resolve(st, selfTy);
+    if r < 0 || r >= size(&st.tys) { return String::new(); };
+    x = &get(st.tys, r);
+    if (*x).kind = TyKind::Array && size(&(*x).args) = 2 {
+        sr = resolve(st, get(&(*x).args, 1));
+        if sr >= 0 && sr < size(&st.tys) {
+            sx = &get(st.tys, sr);
+            if (*sx).kind = TyKind::SizeConst && (*sx).n >= 0 {
+                return catStrS("$$sz$", intText((*sx).n));
+            };
+        };
+        return String::new();
+    };
+    if (*x).kind != TyKind::Named || size(&(*x).args) = 0 { return String::new(); };
+    hasConcrete = false;
+    let parts: List<String> = [];
+    for a in &(*x).args {
+        if isSizeArgument(st, a) {
+            ar = resolve(st, a);
+            if ar >= 0 && ar < size(&st.tys) {
+                ax = &get(st.tys, ar);
+                if (*ax).kind = TyKind::SizeConst && (*ax).n >= 0 {
+                    hasConcrete = true;
+                    parts.push(intText((*ax).n));
+                } else {
+                    parts.push(String::fromStr("any"));
+                };
+            } else {
+                parts.push(String::fromStr("any"));
+            };
+        };
+    };
+    if !hasConcrete { return String::new(); };
+    return catStrS("$$sz$", joinWith(&parts, "_"));
+};
+fn inherentTargetName(st: &St, owner: &String, selfTy: Int, method: &String) -> String ~ {
+    suffix = encodeInherentSizes(st, selfTy);
+    return implFunctionName(owner, &suffix, method);
+};
+fn inherentOriginFromTarget(name: &String) -> String ~ {
+    n = size(name.bytes);
+    if n < 5 || get(&name.bytes, 0) != toByte(60) { return String::new(); };
+    depth = 1;
+    close = 0 - 1;
+    i = 1;
+    while i < n && close < 0 [{ affirm i >= 1; affirm i <= n; }] shrinks n - i {
+        b = get(&name.bytes, i);
+        isArrow = b = toByte(62) && get(&name.bytes, i - 1) = toByte(45);
+        if b = toByte(60) { depth = depth + 1; }
+        else if b = toByte(62) && !isArrow {
+            depth = depth - 1;
+            if depth = 0 { close = i; };
+        };
+        i = i + 1;
+    };
+    if close <= 1 { return String::new(); };
+    j = 1;
+    while j + 4 < close [{ affirm j >= 1; affirm j <= close; }] shrinks close - j {
+        if get(&name.bytes, j) = toByte(36) && get(&name.bytes, j + 1) = toByte(36) && get(&name.bytes, j + 2) = toByte(115) && get(&name.bytes, j + 3) = toByte(122) && get(&name.bytes, j + 4) = toByte(36) {
+            return name.slice(j, close);
+        };
+        j = j + 1;
+    };
+    return String::new();
+};
+fn ownerHeadOfTy(st: &St, t: Int) -> String ~ {
+    if t < 0 { return String::new(); };
+    r = resolve(st, unrefOf(st, t));
+    if r < 0 || r >= size(&st.tys) { return String::new(); };
+    x = tyAt(st, r);
+    if x.kind = TyKind::Variant {
+        (vOk, vOwner, vTy) = variantOwnerTyOf(st, &x.name);
+        if vOk && size(&vOwner.bytes) > 0 { return vOwner; };
+    };
+    if x.kind = TyKind::Named { return clone(x.name); };
+    if x.kind = TyKind::Array { return String::fromStr("Array"); };
+    if x.kind = TyKind::Tuple { return tupleOwnerKey(size(&x.args)); };
+    if x.kind = TyKind::Int { return String::fromStr("Int"); };
+    if x.kind = TyKind::Byte { return String::fromStr("Byte"); };
+    if x.kind = TyKind::Bool { return String::fromStr("Bool"); };
+    if x.kind = TyKind::Word { return wordNameOfTy(&x); };
+    if x.kind = TyKind::Float { return floatNameOfTy(&x); };
+    return String::new();
+};
+fn splitUfcsTarget(name: &String) -> (Bool, String, String, String) ~ {
+    n = size(name.bytes);
+    if n < 5 || get(&name.bytes, 0) != toByte(60) { return (false, String::new(), String::new(), String::new()); };
+    depth = 0;
+    asAt = 0 - 1;
+    gtAt = 0 - 1;
+    i = 0;
+    while i < n && gtAt < 0 [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        b = get(&name.bytes, i);
+        isArrow = b = toByte(62) && i > 0 && get(&name.bytes, i - 1) = toByte(45);
+        if b = toByte(60) { depth = depth + 1; }
+        else if b = toByte(62) && !isArrow {
+            depth = depth - 1;
+            if depth = 0 { gtAt = i; };
+        } else if depth = 1 && asAt < 0 && i + 4 <= n && name.sub(i, i + 4).same(" as ") {
+            asAt = i;
+        };
+        i = i + 1;
+    };
+    if gtAt <= 1 || gtAt + 3 >= n || !name.sub(gtAt + 1, gtAt + 3).same("::") {
+        return (false, String::new(), String::new(), String::new());
+    };
+    method = name.slice(gtAt + 3, n);
+    if asAt > 1 && gtAt > asAt + 4 {
+        return (true, name.slice(1, asAt), name.slice(asAt + 4, gtAt), method);
+    };
+    return (true, name.slice(1, gtAt), String::new(), method);
+};
+
+// <Type>::f and <Type as Trait>::f (Syntax.implFunctionName); trait is "" or "$$sz$..." for an impl of the type itself
 fn implFunctionName(owner: &String, tname: &String, function: &String) -> String ~ {
     fv = function.asStr();
     return implFunctionNameStr(owner, tname, &fv);
 };
 fn implFunctionNameStr<'a>(owner: &String, tname: &String, function: &Str<'a>) -> String ~ {
     if size(tname.bytes) = 0 { return catSStr(catSStr(catStrS("<", owner), ">::"), function); };
+    if tname.startsWith("$$sz$") { return catSStr(catSStr(catStrings(catStrS("<", owner), tname), ">::"), function); };
     return catSStr(catSStr(catStrings(catSStr(catStrS("<", owner), " as "), tname), ">::"), function);
 };
 
@@ -108,8 +226,9 @@ fn implFunctionPart(name: &String) -> String ~ {
     i = 1;
     while i < n && at < 0 [{ affirm i >= 1; affirm i <= n; }] shrinks n - i {
         b = get(&name.bytes, i);
+        isArrow = b = toByte(62) && get(&name.bytes, i - 1) = toByte(45);
         if b = toByte(60) { depth = depth + 1; }
-        else if b = toByte(62) {
+        else if b = toByte(62) && !isArrow {
             depth = depth - 1;
             if depth = 0 { at = i; };
         };
@@ -987,7 +1106,8 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int, 
         bounds: bounds, projEqs: defProjEqs, constEqs: defConstEqs, params: clone(defFs.params), ptys: ptys, rty: tmRty,
         sizes: clone(defFs.sizes), types: allTypes, from: clone(tmFroms),
         ins: tf.ins, outs: tf.outs, term: tf.term, body: bodyId,
-        boundsNode: boundsNode, whereNode: defWhNode, paramsNode: tf.ps, sigNode: sigNode, retNode: 0 - 1
+        boundsNode: boundsNode, whereNode: defWhNode, paramsNode: tf.ps, sigNode: sigNode, retNode: 0 - 1,
+        lexicalSelfTy: 0 - 1, lexicalImplTrait: String::new()
     };
     st.templates.insert(clone(dname), tm);
     st.defQueue.push(clone(dname));
@@ -1851,7 +1971,7 @@ fn templateOf(st: &St, v: Int, bounds: &List<BoundInfo>, boundsNode: Int, fs: &F
     value = nativeFn(&st.nodes, v);
     sig = sigNode;
     if sig < 0 { sig = value.sig; };
-    return Template { bounds: clone(bounds), projEqs: [], constEqs: [], params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: clone(fs.sizes), types: clone(fs.types), from: clone(fs.froms), ins: value.ins, outs: value.outs, term: value.term, body: value.stmts, boundsNode: boundsNode, whereNode: 0 - 1, paramsNode: value.ps, sigNode: sig, retNode: 0 - 1 };
+    return Template { bounds: clone(bounds), projEqs: [], constEqs: [], params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: clone(fs.sizes), types: clone(fs.types), from: clone(fs.froms), ins: value.ins, outs: value.outs, term: value.term, body: value.stmts, boundsNode: boundsNode, whereNode: 0 - 1, paramsNode: value.ps, sigNode: sig, retNode: 0 - 1, lexicalSelfTy: st.lexicalSelfTy, lexicalImplTrait: clone(st.lexicalImplTrait) };
 };
 
 // Whether a type still has an unknown in it (templateCall's unknown)
@@ -4316,8 +4436,9 @@ fn parseImplFnParts(name: &String) -> List<String> ~ {
     i = 0;
     while i < n [{ affirm i >= 0; }] shrinks n - i {
         b = get(&name.bytes, i);
+        isArrow = b = toByte(62) && i > 0 && get(&name.bytes, i - 1) = toByte(45);
         if b = toByte(60) { depth = depth + 1; }
-        else if b = toByte(62) {
+        else if b = toByte(62) && !isArrow {
             depth = depth - 1;
             if depth = 0 && gtAt < 0 { gtAt = i; };
         } else if depth = 1 && asAt < 0 && i + 4 <= n && name.sub(i, i + 4).same(" as ") {
@@ -4736,7 +4857,7 @@ fn callResolvedCore(st: St, name: String, inferred: &List<TE>) -> St ~ {
     return typed(st, st.nid, resultTy, &args);
 };
 fn emptyTemplate() -> Template ~ {
-    return Template { bounds: [], projEqs: [], constEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1 };
+    return Template { bounds: [], projEqs: [], constEqs: [], params: [], ptys: [], rty: 0, sizes: [], types: [], from: [], ins: 0 - 1, outs: 0 - 1, term: 0 - 1, body: 0 - 1, boundsNode: 0 - 1, whereNode: 0 - 1, paramsNode: 0 - 1, sigNode: 0 - 1, retNode: 0 - 1, lexicalSelfTy: 0 - 1, lexicalImplTrait: String::new() };
 };
 fn popBlanketStack(xs: &mut List<String>) -> Int ~ {
     if size(xs) > 0 { dropped = xs.pop(); };
@@ -5462,16 +5583,113 @@ fn singleFallbackOrigin(st: &St, owner: &String, function: &String, origins: &Li
     };
     return String::new();
 };
+fn lexicalMatchesInherentOrigin(st: &St, owner: &String, origin: &String, function: &String, lexSelfTy: Int) -> Bool ~ {
+    if lexSelfTy < 0 || !isInherentOrigin(origin) { return false; };
+    cand = implFunctionName(owner, origin, function);
+    patTy = 0 - 1;
+    let bindSizes: List<String> = [];
+    fromPending = false;
+    hIdx = st.implHeaders.byTarget.lookupIndex(&cand);
+    if hIdx >= 0 {
+        recIdx = *st.implHeaders.byTarget.valueRefAt(hIdx);
+        if recIdx >= 0 && recIdx < size(&st.implHeaders.records) {
+            patTy = get(&st.implHeaders.records, recIdx).pattern.ty;
+        };
+    } else {
+        for pi in 0..size(&st.implHeaders.pending) {
+            if patTy < 0 && pi < size(&st.implHeaders.pending) {
+                pair = &get(st.implHeaders.pending, pi);
+                if (*pair).0.target = cand {
+                    patTy = (*pair).0.pattern.ty;
+                    bindSizes = clone((*pair).1.sizes);
+                    fromPending = true;
+                };
+            };
+        };
+    };
+    if patTy < 0 { return false; };
+    let bindTypes: List<String> = [];
+    bindTypes = collectTyParamNames(st, patTy, bindTypes);
+    if !fromPending { bindSizes = collectSizeParamNames(st, patTy, bindSizes); };
+    env = CandEnv { names: [], vals: [], topArgTys: HashSet::new(), selfPat: 0 - 1, traitParamNames: [], traitArgTys: [], bindTypes: bindTypes, bindSizes: bindSizes };
+    return matchCandTy(st, &mut env, false, patTy, lexSelfTy, 0);
+};
+fn filterInherentOrigins(st: &St, owner: &String, function: &String, origins: &List<String>, lexSelfTy: Int) -> List<String> ~ {
+    let out: List<String> = [];
+    for oi in 0..size(origins) {
+        if oi < size(origins) {
+            o = &get(*origins, oi);
+            if isInherentOrigin(o) {
+                if lexSelfTy < 0 || lexicalMatchesInherentOrigin(st, owner, o, function, lexSelfTy) {
+                    out.push(clone(*o));
+                };
+            };
+        };
+    };
+    return out;
+};
+fn filterSelfOrigins(st: &St, owner: &String, function: &String, origins: &List<String>, lexSelfTy: Int, filterRecvToo: Bool) -> List<String> ~ {
+    let out: List<String> = [];
+    for oi in 0..size(origins) {
+        if oi < size(origins) {
+            o = &get(*origins, oi);
+            if !isInherentOrigin(o) {
+                out.push(clone(*o));
+            } else {
+                cand = implFunctionName(owner, o, function);
+                if !filterRecvToo && candidateIsReceiverBearing(st, owner, &cand) {
+                    out.push(clone(*o));
+                } else if lexicalMatchesInherentOrigin(st, owner, o, function, lexSelfTy) {
+                    out.push(clone(*o));
+                };
+            };
+        };
+    };
+    return out;
+};
 fn matchConcreteMethodOrigins(st: &St, owner: &String, function: &String, origins: &List<String>, hasArgs: Bool, totalArity: Int, argTys: &List<Int>, dotSyntax: Bool) -> (Bool, Int, String, List<String>) ~ {
     if size(origins) = 0 { return (false, 0, String::new(), []); };
     if hasArgs {
-        matchedC = filterConcreteOrigins(st, owner, function, origins, totalArity, argTys, dotSyntax);
-        if size(&matchedC) = 1 {
-            m0 = get(&matchedC, 0);
-            return (true, 1, implFunctionName(owner, &m0, function), matchedC);
+        let matchedRecv: List<String> = [];
+        let matchedStatic: List<String> = [];
+        let staticInh: List<String> = [];
+        for oi in 0..size(origins) {
+            if oi < size(origins) {
+                o = &get(*origins, oi);
+                cand = implFunctionName(owner, o, function);
+                isRecv = candidateIsReceiverBearing(st, owner, &cand);
+                if !isRecv && isInherentOrigin(o) {
+                    staticInh.push(clone(*o));
+                };
+                dotOk = true;
+                if dotSyntax {
+                    (okA, fixedA, packA) = candidateSourceArity(st, &cand);
+                    dotOk = okA && (packA >= 0 || fixedA >= 1);
+                };
+                if dotOk && candidateFitsArgs(st, &cand, totalArity, argTys) {
+                    if isRecv { matchedRecv.push(clone(*o)); }
+                    else { matchedStatic.push(clone(*o)); };
+                };
+            };
         };
-        if size(&matchedC) > 1 { return (true, 2, String::new(), matchedC); };
-        return (true, 0, String::new(), matchedC);
+        if size(&matchedRecv) > 0 {
+            let combined: List<String> = clone(matchedRecv);
+            for si in 0..size(&matchedStatic) { combined.push(clone(get(&matchedStatic, si))); };
+            if size(&combined) = 1 {
+                m0 = get(&combined, 0);
+                return (true, 1, implFunctionName(owner, &m0, function), combined);
+            };
+            return (true, 2, String::new(), combined);
+        };
+        if !dotSyntax && size(&staticInh) > 1 {
+            return (true, 2, String::new(), staticInh);
+        };
+        if size(&matchedStatic) = 1 {
+            s0 = get(&matchedStatic, 0);
+            return (true, 1, implFunctionName(owner, &s0, function), matchedStatic);
+        };
+        if size(&matchedStatic) > 1 { return (true, 2, String::new(), matchedStatic); };
+        return (true, 0, String::new(), matchedStatic);
     };
     if dotSyntax {
         let dotC: List<String> = [];
@@ -8307,8 +8525,9 @@ fn sameImplPattern(st: &St, a: &ImplArgs, b: &ImplArgs) -> Bool ~ {
 };
 fn recordImplHeader(st: St, h: ImplHeader) -> St ~ {
     inherent = size(h.traitSpec.bytes) = 0;
+    expectedTarget = if inherent { inherentTargetName(&st, &h.owner, h.pattern.ty, &h.method) } else { implFunctionName(&h.owner, &h.traitSpec, &h.method) };
     if h.id < 0 || size(h.owner.bytes) = 0 || (size(h.method.bytes) = 0) != (size(h.target.bytes) = 0) ||
-        (inherent && (size(h.method.bytes) = 0 || size(h.pattern.args) != 0 || h.target != implFunctionName(&h.owner, &h.traitSpec, &h.method))) {
+        (inherent && (size(h.method.bytes) = 0 || size(h.pattern.args) != 0 || h.target != expectedTarget)) {
         return notModelled(st, String::fromStr("invalid impl header"));
     };
     origin = (clone(h.pkg), clone(h.modu), h.id);
@@ -8320,20 +8539,36 @@ fn recordImplHeader(st: St, h: ImplHeader) -> St ~ {
     idx = size(&st.implHeaders.records);
     if inherent {
         key = (clone(h.owner), clone(h.method));
-        other = HashMap::lookup(&st.implHeaders.inherent, &key, 0 - 1);
-        if other >= 0 && other < size(&st.implHeaders.records) {
-            prev = &get(st.implHeaders.records, other);
-            oldTy = (*prev).pattern.ty;
-            both = catStrings(catSStr(implOrigin(prev), " and "), implOrigin(&h));
-            let empty: List<Int> = [];
-            (st, overlap) = implHeadersOverlap(st, oldTy, &empty, h.pattern.ty, &empty, true);
-            label = catStrings(catSStr(clone(h.owner), "::"), clone(h.method));
-            message = if overlap { catStrS("overlapping inherent impls of ", label) } else {
-                catSStr(catStrS("multiple disjoint sized inherent impls of ", label), " are not yet supported")
+        eIdx = st.implHeaders.inherent.lookupIndex(&key);
+        let prevIdxs: List<Int> = if eIdx >= 0 { clone(*st.implHeaders.inherent.valueRefAt(eIdx)) } else { [] };
+        for oi in 0..size(&prevIdxs) {
+            other = get(&prevIdxs, oi);
+            if other >= 0 && other < size(&st.implHeaders.records) {
+                prev = &get(st.implHeaders.records, other);
+                oldTy = (*prev).pattern.ty;
+                prevTarget = clone((*prev).target);
+                both = if (*prev).pkg = h.pkg && (*prev).modu = h.modu && h.id < (*prev).id {
+                    catStrings(catSStr(implOrigin(&h), " and "), implOrigin(prev))
+                } else {
+                    catStrings(catSStr(implOrigin(prev), " and "), implOrigin(&h))
+                };
+                let empty: List<Int> = [];
+                (st, overlap) = implHeadersOverlap(st, oldTy, &empty, h.pattern.ty, &empty, true);
+                if overlap {
+                    label = catStrings(catSStr(clone(h.owner), "::"), clone(h.method));
+                    return typeError(st, catStrings(catSStr(catStrS("overlapping inherent impls of ", label), ": "), both));
+                };
+                if h.target = prevTarget {
+                    label = catStrings(catSStr(clone(h.owner), "::"), clone(h.method));
+                    return typeError(st, catStrings(catSStr(catSStr(catStrS("multiple disjoint sized inherent impls of ", label), " are not yet supported"), ": "), both));
+                };
             };
-            return typeError(st, catStrings(catSStr(message, ": "), both));
         };
-        st.implHeaders.inherent.insert(key, idx);
+        prevIdxs.push(idx);
+        st.implHeaders.inherent.insert(key, prevIdxs);
+    };
+    if size(h.target.bytes) > 0 {
+        st.implHeaders.byTarget.insert(clone(h.target), idx);
     };
     st.implHeaders.origins.insert(origin, idx);
     st.implHeaders.records.push(h);
@@ -8566,17 +8801,1161 @@ fn checkedImplHeader(st: St, h: ImplHeader) -> St ~ {
     h.pattern.argsNode = st.nid;
     return recordImplHeader(st, h);
 };
+fn normalizeResolvedFnSig(st: St, target: &String, v: Int) -> St ~ {
+    if v < 0 { return st; };
+    rec = nativeFn(&st.nodes, v);
+    if !rec.ok || rec.body < 0 || rec.body >= size(&st.nodes) { return st; };
+    fIdx = st.fns.lookupIndex(target);
+    if fIdx < 0 { return st; };
+    ft = *st.fns.valueRefAt(fIdx);
+    fx0 = tyAt(&st, resolve(&st, ft));
+    hadSz0 = fx0.kind = TyKind::Forall && size(&fx0.sizes) > 0;
+    outerSz0 = if hadSz0 { mem::replace(&mut st.sizeScope, clone(fx0.sizes)) } else { [] };
+    st = normalizeHeaderTy(st, ft);
+    if hadSz0 { st.sizeScope = outerSz0; };
+    if st.status != 0 { return st; };
+    normFt = st.ty;
+    if normFt = ft { return st; };
+    st.fns.insert(clone(*target), normFt);
+    fx = tyAt(&st, resolve(&st, normFt));
+    if fx.kind = TyKind::Forall && size(&fx.args) > 0 {
+        fx = tyAt(&st, resolve(&st, nth(&fx.args, 0)));
+    };
+    if fx.kind != TyKind::Fn || size(&fx.args) < 1 { return st; };
+    let pts: List<Int> = [];
+    pi = 0;
+    while pi + 1 < size(&fx.args) [{ affirm pi >= 0; }] shrinks size(fx.args) - pi {
+        pts.push(get(&fx.args, pi));
+        pi = pi + 1;
+    };
+    rty = get(&fx.args, size(&fx.args) - 1);
+    sigRetTy = rty;
+    if isAsyncDecl(&st, target) {
+        aOutN = asyncOutputTy(&st, target);
+        if aOutN >= 0 {
+            st = normalizeHeaderTy(st, aOutN);
+            if st.status != 0 { return st; };
+            sigRetTy = st.ty;
+        };
+    };
+    sig = signatureOf(&st.nodes, rec.sig);
+    st = emitTypes(st, &pts);
+    tsNode = st.nid;
+    st = emitType(st, sigRetTy);
+    retNode = st.nid;
+    dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: sig.ss, ps: sig.ps, ws: sig.ws, fs: sig.fs } });
+    newSig = st.nid;
+    bNode = nodeIn(&st.nodes, rec.body);
+    if bNode is AstNode::Body && (bNode as AstNode::Body).value is AstBody::NativeFunct && rec.body >= 0 && rec.body < size(&st.nodes) {
+        nf = (bNode as AstNode::Body).value as AstBody::NativeFunct;
+        st.nodes.set(rec.body, AstNode::Body { value: AstBody::NativeFunct { sig: newSig, term: nf.term, stmts: nf.stmts } });
+    };
+    return st;
+};
+fn renamePendingSymbol(renames: &HashMap<String, String>, name: &String) -> Option<String> ~ {
+    rIdx = renames.lookupIndex(name);
+    if rIdx >= 0 {
+        return Option::Some { value: clone(*renames.valueRefAt(rIdx)) };
+    };
+    n = size(&name.bytes);
+    br = 0;
+    while br < n && get(&name.bytes, br) != toByte(91) [{ affirm br >= 0; affirm br <= n; }] shrinks n - br {
+        br = br + 1;
+    };
+    if br > 0 && br < n {
+        base = name.slice(0, br);
+        bIdx = renames.lookupIndex(&base);
+        if bIdx >= 0 {
+            return Option::Some { value: catStrings(clone(*renames.valueRefAt(bIdx)), name.slice(br, n)) };
+        };
+    };
+    return Option::None;
+};
+fn replacePendingSubstr(s: &String, pat: &String, rep: &String) -> (Bool, String) ~ {
+    sn = size(&s.bytes);
+    pn = size(&pat.bytes);
+    if pn <= 0 || pn > sn { return (false, String::new()); };
+    let out: List<Byte> = [];
+    changed = false;
+    i = 0;
+    while i < sn [{ affirm i >= 0; affirm i <= sn; }] shrinks sn - i {
+        hit = false;
+        if i + pn <= sn {
+            hit = true;
+            j = 0;
+            while hit && j < pn [{ affirm j >= 0; affirm j <= pn; }] shrinks pn - j {
+                if get(&s.bytes, i + j) != get(&pat.bytes, j) { hit = false; };
+                j = j + 1;
+            };
+        };
+        if hit && i + pn <= sn {
+            for rb in &rep.bytes { out.push(rb); };
+            changed = true;
+            i = i + pn;
+        } else {
+            out.push(get(&s.bytes, i));
+            i = i + 1;
+        };
+    };
+    if !changed { return (false, String::new()); };
+    return (true, String { bytes: out });
+};
+fn renamePendingSymbolWithTypes(renames: &HashMap<String, String>, typeRenames: &HashMap<String, String>, name: &String) -> Option<String> ~ {
+    r0 = renamePendingSymbol(renames, name);
+    changed = r0 is Option::Some;
+    if !changed && (typeRenames.size() = 0 || !name.contains("$$sz$p")) { return Option::None; };
+    cur = if r0 is Option::Some { (r0 as Option::Some).value } else { clone(*name) };
+    if typeRenames.size() > 0 && cur.contains("$$sz$p") {
+        for ti in 0..typeRenames.size() {
+            if ti < typeRenames.size() {
+                te = typeRenames.entryRef(ti);
+                (hit, next) = replacePendingSubstr(&cur, &(*te).key, &(*te).value);
+                if hit { cur = next; changed = true; };
+            };
+        };
+    };
+    if changed { return Option::Some { value: cur }; };
+    return Option::None;
+};
+fn expandPendingAsyncRenames(st: &St, renames: &HashMap<String, String>) -> (HashMap<String, String>, HashMap<String, String>, HashMap<String, String>) ~ {
+    allRenames = clone(*renames);
+    let typeRenames: HashMap<String, String> = HashMap::new();
+    let ctorRenames: HashMap<String, String> = HashMap::new();
+    futureProto = protocolName(st, "Future");
+    fpLen = size(&futureProto.bytes);
+    fpPrefix = if fpLen >= 6 { futureProto.slice(0, fpLen - 6) } else { String::new() };
+    specPredBase = catSStr(fpPrefix, "SpecPred");
+    for ri in 0..renames.size() {
+        if ri < renames.size() {
+            e = renames.entryRef(ri);
+            oldN = &(*e).key;
+            newN = &(*e).value;
+            if isAsyncDecl(st, oldN) {
+                oldFut = asyncFutureName(oldN);
+                newFut = asyncFutureName(newN);
+                oldState = asyncStateName(oldN);
+                newState = asyncStateName(newN);
+                oldSpec = asyncSpecName(oldN);
+                newSpec = asyncSpecName(newN);
+                oldStart = catSStr(&oldState, "::Start");
+                newStart = catSStr(&newState, "::Start");
+                oldDone = catSStr(&oldState, "::Done");
+                newDone = catSStr(&newState, "::Done");
+                typeRenames.insert(clone(oldFut), clone(newFut));
+                typeRenames.insert(clone(oldState), clone(newState));
+                typeRenames.insert(clone(oldSpec), clone(newSpec));
+                ctorRenames.insert(clone(oldFut), clone(newFut));
+                ctorRenames.insert(clone(oldState), clone(newState));
+                ctorRenames.insert(clone(oldSpec), clone(newSpec));
+                ctorRenames.insert(oldStart, newStart);
+                ctorRenames.insert(oldDone, newDone);
+                if size(&futureProto.bytes) > 0 {
+                    allRenames.insert(asyncImplFnName(&oldFut, &futureProto, String::fromStr("poll")), asyncImplFnName(&newFut, &futureProto, String::fromStr("poll")));
+                    allRenames.insert(catSStr(catStrings(catSStr(clone(futureProto), " for "), clone(oldFut)), "::poll"), catSStr(catStrings(catSStr(clone(futureProto), " for "), clone(newFut)), "::poll"));
+                    allRenames.insert(asyncImplFnName(&oldFut, &futureProto, String::fromStr("spec")), asyncImplFnName(&newFut, &futureProto, String::fromStr("spec")));
+                    allRenames.insert(catSStr(catStrings(catSStr(clone(futureProto), " for "), clone(oldFut)), "::spec"), catSStr(catStrings(catSStr(clone(futureProto), " for "), clone(newFut)), "::spec"));
+                    spKey = (clone(specPredBase), clone(oldSpec));
+                    spIdx = st.implSpecs.lookupIndex(&spKey);
+                    if spIdx >= 0 {
+                        spList = st.implSpecs.valueRefAt(spIdx);
+                        for si in 0..size(spList) {
+                            if si < size(spList) {
+                                sp = &get(*spList, si);
+                                allRenames.insert(asyncImplFnName(&oldSpec, sp, String::fromStr("holds")), asyncImplFnName(&newSpec, sp, String::fromStr("holds")));
+                                allRenames.insert(catSStr(catStrings(catSStr(clone(*sp), " for "), clone(oldSpec)), "::holds"), catSStr(catStrings(catSStr(clone(*sp), " for "), clone(newSpec)), "::holds"));
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return (allRenames, typeRenames, ctorRenames);
+};
+fn renameCodecArgs(args: &List<GenericArg<Type>>, typeRenames: &HashMap<String, String>, ctorRenames: &HashMap<String, String>) -> (Bool, List<GenericArg<Type>>) ~ {
+    changed = false;
+    let out: List<GenericArg<Type>> = [];
+    for arg in args {
+        match arg {
+            GenericArg::TypeArg { ty: ty } => {
+                (ch, nt) = renameCodecType(ty, typeRenames, ctorRenames);
+                if ch { changed = true; out.push(GenericArg::TypeArg { ty: nt }); }
+                else { out.push(GenericArg::TypeArg { ty: clone(ty) }); };
+            },
+            GenericArg::SizeArg { sz: sz } => { out.push(GenericArg::SizeArg { sz: clone(sz) }); },
+            GenericArg::RegionArg { rg: rg } => { out.push(GenericArg::RegionArg { rg: clone(rg) }); },
+            GenericArg::LifetimeArg { lt: lt } => { out.push(GenericArg::LifetimeArg { lt: clone(lt) }); },
+        };
+    };
+    return (changed, out);
+};
+fn renameCodecType(t: &Type, typeRenames: &HashMap<String, String>, ctorRenames: &HashMap<String, String>) -> (Bool, Type) ~ {
+    match t {
+        Type::TInt => { return (false, Type::TInt); },
+        Type::TByte => { return (false, Type::TByte); },
+        Type::TBool => { return (false, Type::TBool); },
+        Type::TWord { kind: kind } => { return (false, Type::TWord { kind: kind }); },
+        Type::TFloat { kind: kind } => { return (false, Type::TFloat { kind: kind }); },
+        Type::TVar { n: n } => { return (false, Type::TVar { n: n }); },
+        Type::TParam { name: name, kind: kind } => { return (false, Type::TParam { name: clone(name), kind: kind }); },
+        Type::TRef { inner: e, lt: lt } => {
+            (ch, ne) = renameCodecType(&*e, typeRenames, ctorRenames);
+            if !ch { return (false, Type::TInt); };
+            return (true, Type::TRef { inner: Box::new(ne), lt: clone(lt) });
+        },
+        Type::TMutRef { inner: e, lt: lt } => {
+            (ch, ne) = renameCodecType(&*e, typeRenames, ctorRenames);
+            if !ch { return (false, Type::TInt); };
+            return (true, Type::TMutRef { inner: Box::new(ne), lt: clone(lt) });
+        },
+        Type::TAddr { inner: e } => {
+            (ch, ne) = renameCodecType(&*e, typeRenames, ctorRenames);
+            if !ch { return (false, Type::TInt); };
+            return (true, Type::TAddr { inner: Box::new(ne) });
+        },
+        Type::TBlock { inner: e, region: rg } => {
+            (ch, ne) = renameCodecType(&*e, typeRenames, ctorRenames);
+            if !ch { return (false, Type::TInt); };
+            return (true, Type::TBlock { inner: Box::new(ne), region: clone(rg) });
+        },
+        Type::TUninit { inner: e } => {
+            (ch, ne) = renameCodecType(&*e, typeRenames, ctorRenames);
+            if !ch { return (false, Type::TInt); };
+            return (true, Type::TUninit { inner: Box::new(ne) });
+        },
+        Type::TArray { elem: e, size: s } => {
+            (ch, ne) = renameCodecType(&*e, typeRenames, ctorRenames);
+            if !ch { return (false, Type::TInt); };
+            return (true, Type::TArray { elem: Box::new(ne), size: clone(s) });
+        },
+        Type::TFn { args: args, ret: r } => {
+            changed = false;
+            let outArgs: List<Type> = [];
+            for a in args {
+                (ca, na) = renameCodecType(a, typeRenames, ctorRenames);
+                if ca { changed = true; outArgs.push(na); } else { outArgs.push(clone(a)); };
+            };
+            (cr, nr) = renameCodecType(&*r, typeRenames, ctorRenames);
+            if !changed && !cr { return (false, Type::TInt); };
+            rFinal = if cr { nr } else { clone(*r) };
+            return (true, Type::TFn { args: outArgs, ret: Box::new(rFinal) });
+        },
+        Type::TFnContract { args: args, ret: r, contract: contract } => {
+            changed = false;
+            let outArgs: List<Type> = [];
+            for a in args {
+                (ca, na) = renameCodecType(a, typeRenames, ctorRenames);
+                if ca { changed = true; outArgs.push(na); } else { outArgs.push(clone(a)); };
+            };
+            (cr, nr) = renameCodecType(&*r, typeRenames, ctorRenames);
+            if !changed && !cr { return (false, Type::TInt); };
+            rFinal = if cr { nr } else { clone(*r) };
+            return (true, Type::TFnContract { args: outArgs, ret: Box::new(rFinal), contract: clone(contract) });
+        },
+        Type::TBoxedClosure { mode: mode, signature: signature, key: key } => {
+            (cs, ns) = renameCodecType(&*signature, typeRenames, ctorRenames);
+            if !cs { return (false, Type::TInt); };
+            res = Type::TBoxedClosure { mode: mode, signature: Box::new(ns), key: String::new() };
+            resKey = boxedClosureKeyOfType(&res);
+            return (true, Type::TBoxedClosure { key: resKey, ..res });
+        },
+        Type::TNamed { defId: defId, base: base, args: args } => {
+            bIdx = typeRenames.lookupIndex(base);
+            (ca, na) = renameCodecArgs(args, typeRenames, ctorRenames);
+            if bIdx < 0 && !ca { return (false, Type::TInt); };
+            nb = if bIdx >= 0 { clone(*typeRenames.valueRefAt(bIdx)) } else { clone(base) };
+            return (true, Type::TNamed { defId: defId, base: nb, args: na });
+        },
+        Type::TVariant { name: name } => {
+            vOpt = renamePendingSymbolWithTypes(ctorRenames, typeRenames, name);
+            if vOpt is Option::None { return (false, Type::TInt); };
+            return (true, Type::TVariant { name: (vOpt as Option::Some).value });
+        },
+        Type::TForall { sizes: sizes, types: types, body: body } => {
+            (cb, nb) = renameCodecType(&*body, typeRenames, ctorRenames);
+            if !cb { return (false, Type::TInt); };
+            return (true, Type::TForall { sizes: clone(sizes), types: clone(types), body: Box::new(nb) });
+        },
+        Type::TTuple { elems: elems } => {
+            changed = false;
+            let out: List<Type> = [];
+            for e in elems {
+                (ce, ne) = renameCodecType(e, typeRenames, ctorRenames);
+                if ce { changed = true; out.push(ne); } else { out.push(clone(e)); };
+            };
+            if !changed { return (false, Type::TInt); };
+            return (true, Type::TTuple { elems: out });
+        },
+        Type::TProj { selfTy: selfTy, traitDef: traitDef, traitName: traitName, traitArgs: traitArgs, assoc: assoc, assocArgs: assocArgs } => {
+            (cs, ns) = renameCodecType(&*selfTy, typeRenames, ctorRenames);
+            (ct, nt) = renameCodecArgs(traitArgs, typeRenames, ctorRenames);
+            (ca, na) = renameCodecArgs(assocArgs, typeRenames, ctorRenames);
+            if !cs && !ct && !ca { return (false, Type::TInt); };
+            sFinal = if cs { ns } else { clone(*selfTy) };
+            return (true, Type::TProj { selfTy: Box::new(sFinal), traitDef: traitDef, traitName: clone(traitName), traitArgs: nt, assoc: clone(assoc), assocArgs: na });
+        },
+    };
+};
+fn renamePendingAsyncTypes(st: St, typeRenames: &HashMap<String, String>, ctorRenames: &HashMap<String, String>) -> (St, HashSet<String>) ~ {
+    let normStructs: HashSet<String> = HashSet::new();
+    if typeRenames.size() = 0 { return (st, normStructs); };
+    for ti in 0..size(&st.tys) {
+        if ti < size(&st.tys) {
+            tkind = (*(&get(st.tys, ti))).kind;
+            if tkind = TyKind::Named {
+                tIdx = typeRenames.lookupIndex(&(*(&get(st.tys, ti))).name);
+                if tIdx >= 0 {
+                    t0 = clone(get(&st.tys, ti));
+                    t0.name = clone(*typeRenames.valueRefAt(tIdx));
+                    st.tys.set(ti, t0);
+                };
+            } else if tkind = TyKind::Variant {
+                vOpt = renamePendingSymbolWithTypes(ctorRenames, typeRenames, &(*(&get(st.tys, ti))).name);
+                if vOpt is Option::Some {
+                    t0 = clone(get(&st.tys, ti));
+                    t0.name = (vOpt as Option::Some).value;
+                    st.tys.set(ti, t0);
+                };
+            };
+        };
+    };
+    st.storeCache = HashMap::new();
+    st.ghostCache = HashMap::new();
+    st.refCache = HashMap::new();
+    for ri in 0..typeRenames.size() {
+        if ri < typeRenames.size() {
+            e = typeRenames.entryRef(ri);
+            oldT = clone((*e).key);
+            newT = clone((*e).value);
+            tyIdx = st.types.lookupIndex(&oldT);
+            if tyIdx >= 0 {
+                oldCts = clone(*st.types.valueRefAt(tyIdx));
+                st.types.remove(&oldT);
+                let newCts: List<String> = [];
+                for ct in &oldCts {
+                    cIdx = ctorRenames.lookupIndex(ct);
+                    if cIdx >= 0 { newCts.push(clone(*ctorRenames.valueRefAt(cIdx))); }
+                    else { newCts.push(clone(ct)); };
+                };
+                st.types.insert(clone(newT), newCts);
+            };
+            gIdx = st.generics.lookupIndex(&oldT);
+            if gIdx >= 0 {
+                g = clone(*st.generics.valueRefAt(gIdx));
+                st.generics.remove(&oldT);
+                let newVns: List<String> = [];
+                for vn in &g.variantNames {
+                    vIdx = ctorRenames.lookupIndex(vn);
+                    if vIdx >= 0 { newVns.push(clone(*ctorRenames.valueRefAt(vIdx))); }
+                    else { newVns.push(clone(vn)); };
+                };
+                g.variantNames = newVns;
+                outerGSz = mem::replace(&mut st.sizeScope, clone(g.params));
+                gChanged = false;
+                let normGTys: List<Int> = [];
+                for gt in &g.types {
+                    st = normalizeHeaderTy(st, gt);
+                    if st.status != 0 { st.sizeScope = outerGSz; return (st, normStructs); };
+                    if st.ty != gt { gChanged = true; };
+                    normGTys.push(st.ty);
+                };
+                g.types = normGTys;
+                let normVFTys: List<List<Int>> = [];
+                for vft in &g.variantFieldTypes {
+                    let row: List<Int> = [];
+                    for vt in vft {
+                        st = normalizeHeaderTy(st, vt);
+                        if st.status != 0 { st.sizeScope = outerGSz; return (st, normStructs); };
+                        row.push(st.ty);
+                    };
+                    normVFTys.push(row);
+                };
+                g.variantFieldTypes = normVFTys;
+                st.sizeScope = outerGSz;
+                if gChanged && !g.isEnum { normStructs.insert(clone(newT)); };
+                st.generics.insert(clone(newT), g);
+            };
+            if st.ownTypes.contains(&oldT) {
+                st.ownTypes.remove(&oldT);
+                st.ownTypes.insert(clone(newT));
+            };
+            if st.ghostTypes.contains(&oldT) {
+                st.ghostTypes.remove(&oldT);
+                st.ghostTypes.insert(clone(newT));
+            };
+            woIdx = st.wireOwnership.lookupIndex(&oldT);
+            if woIdx >= 0 {
+                wo = clone(*st.wireOwnership.valueRefAt(woIdx));
+                st.wireOwnership.remove(&oldT);
+                st.wireOwnership.insert(clone(newT), wo);
+            };
+        };
+    };
+    for ci in 0..ctorRenames.size() {
+        if ci < ctorRenames.size() {
+            ce = ctorRenames.entryRef(ci);
+            oldC = clone((*ce).key);
+            newC = clone((*ce).value);
+            ctIdx = st.ctors.lookupIndex(&oldC);
+            if ctIdx >= 0 {
+                cinfo = clone(*st.ctors.valueRefAt(ctIdx));
+                st.ctors.remove(&oldC);
+                oIdx = typeRenames.lookupIndex(&cinfo.owner);
+                if oIdx >= 0 { cinfo.owner = clone(*typeRenames.valueRefAt(oIdx)); };
+                cChanged = false;
+                let normCTys: List<Int> = [];
+                for ct in &cinfo.types {
+                    st = normalizeHeaderTy(st, ct);
+                    if st.status != 0 { return (st, normStructs); };
+                    if st.ty != ct { cChanged = true; };
+                    normCTys.push(st.ty);
+                };
+                cinfo.types = normCTys;
+                if cChanged && newC = cinfo.owner { normStructs.insert(clone(newC)); };
+                st.ctors.insert(newC, cinfo);
+            };
+        };
+    };
+    let moveInstTypes: List<(String, String, List<String>)> = [];
+    for ti in 0..st.types.size() {
+        if ti < st.types.size() {
+            te = st.types.entryRef(ti);
+            tk = &(*te).key;
+            tcts = &(*te).value;
+            hasPendingCt = false;
+            for ct in tcts {
+                if ct.contains("$$sz$p") { hasPendingCt = true; };
+            };
+            if tk.contains("$$sz$p") || hasPendingCt {
+                tkOpt = renamePendingSymbolWithTypes(typeRenames, typeRenames, tk);
+                ctChanged = false;
+                let newCts: List<String> = [];
+                for ct in tcts {
+                    cOpt = renamePendingSymbolWithTypes(ctorRenames, typeRenames, ct);
+                    if cOpt is Option::Some { newCts.push((cOpt as Option::Some).value); ctChanged = true; }
+                    else { newCts.push(clone(ct)); };
+                };
+                if (tkOpt is Option::Some) || ctChanged {
+                    newTk = if tkOpt is Option::Some { (tkOpt as Option::Some).value } else { clone(*tk) };
+                    moveInstTypes.push((clone(*tk), newTk, newCts));
+                };
+            };
+        };
+    };
+    for mt in &moveInstTypes {
+        if mt.0 != mt.1 { st.types.remove(&mt.0); };
+        st.types.insert(clone(mt.1), clone(mt.2));
+    };
+    let moveInstCtors: List<(String, String, String)> = [];
+    for ci in 0..st.ctors.size() {
+        if ci < st.ctors.size() {
+            ce = st.ctors.entryRef(ci);
+            ck = &(*ce).key;
+            cown = &(*ce).value.owner;
+            if ck.contains("$$sz$p") || cown.contains("$$sz$p") {
+                ckOpt = renamePendingSymbolWithTypes(ctorRenames, typeRenames, ck);
+                coOpt = renamePendingSymbolWithTypes(typeRenames, typeRenames, cown);
+                if (ckOpt is Option::Some) || (coOpt is Option::Some) {
+                    newCk = if ckOpt is Option::Some { (ckOpt as Option::Some).value } else { clone(*ck) };
+                    newCo = if coOpt is Option::Some { (coOpt as Option::Some).value } else { clone(*cown) };
+                    moveInstCtors.push((clone(*ck), newCk, newCo));
+                };
+            };
+        };
+    };
+    for mc in &moveInstCtors {
+        ctIdx = st.ctors.lookupIndex(&mc.0);
+        if ctIdx >= 0 {
+            cinfo = clone(*st.ctors.valueRefAt(ctIdx));
+            if mc.0 != mc.1 { st.ctors.remove(&mc.0); };
+            cinfo.owner = clone(mc.2);
+            st.ctors.insert(clone(mc.1), cinfo);
+        };
+    };
+    let moveInstWire: List<(String, String)> = [];
+    for wi in 0..st.wireOwnership.size() {
+        if wi < st.wireOwnership.size() {
+            we = st.wireOwnership.entryRef(wi);
+            wk = &(*we).key;
+            if wk.contains("$$sz$p") {
+                wkOpt = renamePendingSymbolWithTypes(typeRenames, typeRenames, wk);
+                if wkOpt is Option::Some { moveInstWire.push((clone(*wk), (wkOpt as Option::Some).value)); };
+            };
+        };
+    };
+    for mw in &moveInstWire {
+        woIdx = st.wireOwnership.lookupIndex(&mw.0);
+        if woIdx >= 0 {
+            wo = clone(*st.wireOwnership.valueRefAt(woIdx));
+            st.wireOwnership.remove(&mw.0);
+            st.wireOwnership.insert(clone(mw.1), wo);
+        };
+    };
+    return (st, normStructs);
+};
+fn renamePendingAsyncImpls(st: St, allRenames: &HashMap<String, String>, typeRenames: &HashMap<String, String>) -> St ~ {
+    if typeRenames.size() = 0 { return st; };
+    let moveImpls: List<(String, String, String)> = [];
+    for ii in 0..st.impls.size() {
+        if ii < st.impls.size() {
+            ip = st.impls.elementRef(ii);
+            oIdx = typeRenames.lookupIndex(&(*ip).1);
+            if oIdx >= 0 { moveImpls.push((clone((*ip).0), clone((*ip).1), clone(*typeRenames.valueRefAt(oIdx)))); };
+        };
+    };
+    for m in &moveImpls {
+        rmKey = (clone(m.0), clone(m.1));
+        st.impls.remove(&rmKey);
+        st.impls.insert((clone(m.0), clone(m.2)));
+    };
+    let moveArgs: List<(String, String, String)> = [];
+    for iai in 0..st.implArgs.size() {
+        if iai < st.implArgs.size() {
+            ae = st.implArgs.entryRef(iai);
+            oIdx = typeRenames.lookupIndex(&(*ae).key.1);
+            if oIdx >= 0 { moveArgs.push((clone((*ae).key.0), clone((*ae).key.1), clone(*typeRenames.valueRefAt(oIdx)))); };
+        };
+    };
+    for m in &moveArgs {
+        okKey = (clone(m.0), clone(m.1));
+        nkKey = (clone(m.0), clone(m.2));
+        idxA = st.implArgs.lookupIndex(&okKey);
+        if idxA >= 0 { v = clone(*st.implArgs.valueRefAt(idxA)); st.implArgs.remove(&okKey); st.implArgs.insert(clone(nkKey), v); };
+        idxB = st.implBounds.lookupIndex(&okKey);
+        if idxB >= 0 { v = clone(*st.implBounds.valueRefAt(idxB)); st.implBounds.remove(&okKey); st.implBounds.insert(clone(nkKey), v); };
+        idxBN = st.implBoundsNodes.lookupIndex(&okKey);
+        if idxBN >= 0 { v = *st.implBoundsNodes.valueRefAt(idxBN); st.implBoundsNodes.remove(&okKey); st.implBoundsNodes.insert(clone(nkKey), v); };
+        idxWN = st.implWhereNodes.lookupIndex(&okKey);
+        if idxWN >= 0 { v = *st.implWhereNodes.valueRefAt(idxWN); st.implWhereNodes.remove(&okKey); st.implWhereNodes.insert(clone(nkKey), v); };
+        idxPE = st.implProjEqs.lookupIndex(&okKey);
+        if idxPE >= 0 { v = clone(*st.implProjEqs.valueRefAt(idxPE)); st.implProjEqs.remove(&okKey); st.implProjEqs.insert(clone(nkKey), v); };
+        idxAT = st.implAssocTypes.lookupIndex(&okKey);
+        if idxAT >= 0 {
+            ats = clone(*st.implAssocTypes.valueRefAt(idxAT));
+            st.implAssocTypes.remove(&okKey);
+            let newAts: List<ImplAssocType> = [];
+            for iat in &ats {
+                ia = clone(iat);
+                st = normalizeHeaderTy(st, ia.rhsTy);
+                if st.status != 0 { return st; };
+                if st.ty != ia.rhsTy {
+                    ia.rhsTy = st.ty;
+                    st = emitType(st, ia.rhsTy);
+                    if st.status != 0 { return st; };
+                    ia.rhsNode = st.nid;
+                };
+                newAts.push(ia);
+            };
+            st.implAssocTypes.insert(nkKey, newAts);
+        };
+    };
+    let moveSpecs: List<(String, String, String)> = [];
+    for isi in 0..st.implSpecs.size() {
+        if isi < st.implSpecs.size() {
+            se = st.implSpecs.entryRef(isi);
+            oIdx = typeRenames.lookupIndex(&(*se).key.1);
+            if oIdx >= 0 { moveSpecs.push((clone((*se).key.0), clone((*se).key.1), clone(*typeRenames.valueRefAt(oIdx)))); };
+        };
+    };
+    for m in &moveSpecs {
+        okS = (clone(m.0), clone(m.1));
+        idxS = st.implSpecs.lookupIndex(&okS);
+        if idxS >= 0 {
+            v = clone(*st.implSpecs.valueRefAt(idxS));
+            st.implSpecs.remove(&okS);
+            st.implSpecs.insert((clone(m.0), clone(m.2)), v);
+        };
+    };
+    let asyncMethods: List<String> = [String::fromStr("poll"), String::fromStr("spec"), String::fromStr("holds")];
+    for ti in 0..typeRenames.size() {
+        if ti < typeRenames.size() {
+            te = typeRenames.entryRef(ti);
+            oldO = &(*te).key;
+            newO = &(*te).value;
+            for am in &asyncMethods {
+                okA = assocKey(oldO, am);
+                aIdx = st.assoc.lookupIndex(&okA);
+                if aIdx >= 0 {
+                    v = clone(*st.assoc.valueRefAt(aIdx));
+                    st.assoc.remove(&okA);
+                    st.assoc.insert(assocKey(newO, am), v);
+                };
+            };
+        };
+    };
+    for hi in 0..size(&st.implHeaders.records) {
+        if hi < size(&st.implHeaders.records) {
+            h = clone(get(&st.implHeaders.records, hi));
+            hCh = false;
+            oIdx = typeRenames.lookupIndex(&h.owner);
+            if oIdx >= 0 { h.owner = clone(*typeRenames.valueRefAt(oIdx)); hCh = true; };
+            tIdx = allRenames.lookupIndex(&h.target);
+            if tIdx >= 0 { h.target = clone(*allRenames.valueRefAt(tIdx)); hCh = true; };
+            if hCh { st.implHeaders.records.set(hi, h); };
+        };
+    };
+    let moveByT: List<(String, String, Int)> = [];
+    for bi in 0..st.implHeaders.byTarget.size() {
+        if bi < st.implHeaders.byTarget.size() {
+            be = st.implHeaders.byTarget.entryRef(bi);
+            tIdx = allRenames.lookupIndex(&(*be).key);
+            if tIdx >= 0 { moveByT.push((clone((*be).key), clone(*allRenames.valueRefAt(tIdx)), (*be).value)); };
+        };
+    };
+    for mb in &moveByT {
+        st.implHeaders.byTarget.remove(&mb.0);
+        st.implHeaders.byTarget.insert(clone(mb.1), mb.2);
+    };
+    for wi in 0..size(&st.implHeaders.witnesses) {
+        if wi < size(&st.implHeaders.witnesses) {
+            w = clone(get(&st.implHeaders.witnesses, wi));
+            wCh = false;
+            oIdx = typeRenames.lookupIndex(&w.0.owner);
+            if oIdx >= 0 { w.0.owner = clone(*typeRenames.valueRefAt(oIdx)); wCh = true; };
+            tIdx = allRenames.lookupIndex(&w.0.target);
+            if tIdx >= 0 { w.0.target = clone(*allRenames.valueRefAt(tIdx)); wCh = true; };
+            if wCh { st.implHeaders.witnesses.set(wi, w); };
+        };
+    };
+    return st;
+};
+fn renamePendingAstNodes(st: St, renames: &HashMap<String, String>, typeRenames: &HashMap<String, String>, ctorRenames: &HashMap<String, String>, normStructs: &HashSet<String>) -> St ~ {
+    nNodes = size(&st.nodes);
+    hasAsyncTypes = typeRenames.size() > 0;
+    for i in 0..nNodes {
+        if i < size(&st.nodes) {
+            nd = clone(get(&st.nodes, i));
+            if nd is AstNode::Statement {
+                sv = (nd as AstNode::Statement).value;
+                if sv is AstStatement::Assign {
+                    a = sv as AstStatement::Assign;
+                    oldN = nameText(&st.nodes, a.n);
+                    rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, &oldN);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Statement { value: AstStatement::Assign { n: nn, e: a.e } });
+                        };
+                    };
+                } else if sv is AstStatement::GhostFnDef {
+                    gn = (sv as AstStatement::GhostFnDef).n;
+                    oldN = nameText(&st.nodes, gn);
+                    rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, &oldN);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Statement { value: AstStatement::GhostFnDef { n: nn } });
+                        };
+                    };
+                } else if sv is AstStatement::ConstFnDef {
+                    cn = (sv as AstStatement::ConstFnDef).n;
+                    oldN = nameText(&st.nodes, cn);
+                    rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, &oldN);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Statement { value: AstStatement::ConstFnDef { n: nn } });
+                        };
+                    };
+                } else if sv is AstStatement::Instance {
+                    inst = sv as AstStatement::Instance;
+                    oldIn = nameText(&st.nodes, inst.n);
+                    oldIf = nameText(&st.nodes, inst.f);
+                    rnIn = renamePendingSymbolWithTypes(renames, typeRenames, &oldIn);
+                    rnIf = renamePendingSymbolWithTypes(renames, typeRenames, &oldIf);
+                    if (rnIn is Option::Some) || (rnIf is Option::Some) {
+                        nnIn = inst.n;
+                        nnIf = inst.f;
+                        if rnIn is Option::Some { st = emitName(st, (rnIn as Option::Some).value); nnIn = st.nid; };
+                        if rnIf is Option::Some { st = emitName(st, (rnIf as Option::Some).value); nnIf = st.nid; };
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Statement { value: AstStatement::Instance { n: nnIn, f: nnIf, args: inst.args, ps: inst.ps, sig: inst.sig, isBuiltin: inst.isBuiltin } });
+                        };
+                    };
+                } else if hasAsyncTypes && (sv is AstStatement::StructDef) {
+                    sd = sv as AstStatement::StructDef;
+                    oldN = nameText(&st.nodes, sd.n);
+                    tIdx = typeRenames.lookupIndex(&oldN);
+                    if tIdx >= 0 {
+                        newN = clone(*typeRenames.valueRefAt(tIdx));
+                        st = emitName(st, clone(newN));
+                        nn = st.nid;
+                        newFs = sd.fs;
+                        if normStructs.contains(&newN) {
+                            gIdx = st.generics.lookupIndex(&newN);
+                            if gIdx >= 0 {
+                                gRef = clone(*st.generics.valueRefAt(gIdx));
+                                st = emitPrivateFields(st, &gRef.names, &gRef.types);
+                                newFs = st.nid;
+                            } else {
+                                cIdx = st.ctors.lookupIndex(&newN);
+                                if cIdx >= 0 {
+                                    cRef = clone(*st.ctors.valueRefAt(cIdx));
+                                    if newN.endsWith("$Spec") { st = emitPublicFields(st, &cRef.names, &cRef.types); }
+                                    else { st = emitPrivateFields(st, &cRef.names, &cRef.types); };
+                                    newFs = st.nid;
+                                };
+                            };
+                        };
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Statement { value: AstStatement::StructDef { n: nn, ps: sd.ps, fs: newFs, vs: sd.vs } });
+                        };
+                    };
+                } else if hasAsyncTypes && (sv is AstStatement::GhostDef) {
+                    oldN = nameText(&st.nodes, (sv as AstStatement::GhostDef).n);
+                    tIdx = typeRenames.lookupIndex(&oldN);
+                    if tIdx >= 0 {
+                        st = emitName(st, clone(*typeRenames.valueRefAt(tIdx)));
+                        nn = st.nid;
+                        if i < size(&st.nodes) { st.nodes.set(i, AstNode::Statement { value: AstStatement::GhostDef { n: nn } }); };
+                    };
+                } else if hasAsyncTypes && (sv is AstStatement::EnumDef) {
+                    ed = sv as AstStatement::EnumDef;
+                    oldN = nameText(&st.nodes, ed.n);
+                    tIdx = typeRenames.lookupIndex(&oldN);
+                    if tIdx >= 0 {
+                        st = emitName(st, clone(*typeRenames.valueRefAt(tIdx)));
+                        nn = st.nid;
+                        if i < size(&st.nodes) { st.nodes.set(i, AstNode::Statement { value: AstStatement::EnumDef { n: nn, vs: ed.vs } }); };
+                    };
+                } else if hasAsyncTypes && (sv is AstStatement::GenericEnumDef) {
+                    ged = sv as AstStatement::GenericEnumDef;
+                    oldN = nameText(&st.nodes, ged.n);
+                    tIdx = typeRenames.lookupIndex(&oldN);
+                    if tIdx >= 0 {
+                        st = emitName(st, clone(*typeRenames.valueRefAt(tIdx)));
+                        nn = st.nid;
+                        if i < size(&st.nodes) { st.nodes.set(i, AstNode::Statement { value: AstStatement::GenericEnumDef { n: nn, ps: ged.ps, vs: ged.vs } }); };
+                    };
+                };
+            } else if nd is AstNode::Expression {
+                ev = (nd as AstNode::Expression).value;
+                if ev is AstExpression::Var {
+                    vn = (ev as AstExpression::Var).n;
+                    oldN = nameText(&st.nodes, vn);
+                    rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, &oldN);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Expression { value: AstExpression::Var { n: nn } });
+                        };
+                    };
+                };
+            } else if nd is AstNode::Value {
+                vv = (nd as AstNode::Value).value;
+                if vv is AstValue::VFnRef {
+                    vn = (vv as AstValue::VFnRef).n;
+                    oldN = nameText(&st.nodes, vn);
+                    rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, &oldN);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Value { value: AstValue::VFnRef { n: nn } });
+                        };
+                    };
+                };
+            } else if nd is AstNode::Proof {
+                pv = (nd as AstNode::Proof).value;
+                if pv is AstProof::ATerm {
+                    pn = (pv as AstProof::ATerm).n;
+                    oldN = nameText(&st.nodes, pn);
+                    rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, &oldN);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Proof { value: AstProof::ATerm { n: nn } });
+                        };
+                    };
+                };
+            } else if nd is AstNode::Rule {
+                rv = (nd as AstNode::Rule).value;
+                if rv is AstRule::Eval {
+                    rn = (rv as AstRule::Eval).n;
+                    oldN = nameText(&st.nodes, rn);
+                    rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, &oldN);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Rule { value: AstRule::Eval { n: nn } });
+                        };
+                    };
+                } else if rv is AstRule::UserRewrite {
+                    ur = rv as AstRule::UserRewrite;
+                    oldN = nameText(&st.nodes, ur.n);
+                    rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, &oldN);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) {
+                            st.nodes.set(i, AstNode::Rule { value: AstRule::UserRewrite { n: nn, xs: ur.xs } });
+                        };
+                    };
+                };
+            } else if hasAsyncTypes && (nd is AstNode::Type) {
+                tv = (nd as AstNode::Type).value;
+                (chT, newTv) = renameCodecType(&tv, typeRenames, ctorRenames);
+                if chT && i < size(&st.nodes) {
+                    st.nodes.set(i, AstNode::Type { value: newTv });
+                };
+            } else if hasAsyncTypes && (nd is AstNode::Builtin) {
+                bv = (nd as AstNode::Builtin).value;
+                if bv is AstBuiltin::Ctor {
+                    cb = bv as AstBuiltin::Ctor;
+                    oldC = nameText(&st.nodes, cb.n);
+                    rnOpt = renamePendingSymbolWithTypes(ctorRenames, typeRenames, &oldC);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) { st.nodes.set(i, AstNode::Builtin { value: AstBuiltin::Ctor { n: nn, args: cb.args, fs: cb.fs } }); };
+                    };
+                } else if bv is AstBuiltin::FieldBuiltin {
+                    fb = bv as AstBuiltin::FieldBuiltin;
+                    on = nodeIn(&st.nodes, fb.owner);
+                    if on is AstNode::OptName && (on as AstNode::OptName).value is AstOptName::SomeName {
+                        oldO = nameText(&st.nodes, ((on as AstNode::OptName).value as AstOptName::SomeName).n);
+                        rnOpt = renamePendingSymbolWithTypes(typeRenames, typeRenames, &oldO);
+                        if rnOpt is Option::Some {
+                            st = emitName(st, (rnOpt as Option::Some).value);
+                            nnO = st.nid;
+                            dEm9 = emitIn(&mut st, AstNode::OptName { value: AstOptName::SomeName { n: nnO } });
+                            newOwn = st.nid;
+                            if i < size(&st.nodes) { st.nodes.set(i, AstNode::Builtin { value: AstBuiltin::FieldBuiltin { owner: newOwn, n: fb.n } }); };
+                        };
+                    };
+                } else if bv is AstBuiltin::Is {
+                    ib = bv as AstBuiltin::Is;
+                    oldC = nameText(&st.nodes, ib.n);
+                    rnOpt = renamePendingSymbolWithTypes(ctorRenames, typeRenames, &oldC);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) { st.nodes.set(i, AstNode::Builtin { value: AstBuiltin::Is { n: nn } }); };
+                    };
+                } else if bv is AstBuiltin::Project {
+                    pb = bv as AstBuiltin::Project;
+                    oldC = nameText(&st.nodes, pb.n);
+                    rnOpt = renamePendingSymbolWithTypes(ctorRenames, typeRenames, &oldC);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) { st.nodes.set(i, AstNode::Builtin { value: AstBuiltin::Project { n: nn, f: pb.f } }); };
+                    };
+                } else if bv is AstBuiltin::Cast {
+                    kb = bv as AstBuiltin::Cast;
+                    oldC = nameText(&st.nodes, kb.n);
+                    rnOpt = renamePendingSymbolWithTypes(ctorRenames, typeRenames, &oldC);
+                    if rnOpt is Option::Some {
+                        st = emitName(st, (rnOpt as Option::Some).value);
+                        nn = st.nid;
+                        if i < size(&st.nodes) { st.nodes.set(i, AstNode::Builtin { value: AstBuiltin::Cast { n: nn } }); };
+                    };
+                };
+            };
+        };
+    };
+    return st;
+};
+fn renamePendingStateMaps(st: St, renames: &HashMap<String, String>, typeRenames: &HashMap<String, String>, resolvedSelfs: &HashMap<String, Int>) -> St ~ {
+    for ri in 0..renames.size() {
+        if ri < renames.size() {
+            e = renames.entryRef(ri);
+            oldN = clone((*e).key);
+            newN = clone((*e).value);
+            fIdx = st.fns.lookupIndex(&oldN);
+            if fIdx >= 0 {
+                ft = *st.fns.valueRefAt(fIdx);
+                st.fns.remove(&oldN);
+                st.fns.insert(clone(newN), ft);
+            };
+            tIdx = st.templates.lookupIndex(&oldN);
+            if tIdx >= 0 {
+                tm = clone(*st.templates.valueRefAt(tIdx));
+                st.templates.remove(&oldN);
+                sIdx = resolvedSelfs.lookupIndex(&newN);
+                if sIdx >= 0 { tm.lexicalSelfTy = *resolvedSelfs.valueRefAt(sIdx); };
+                outerTmSz = mem::replace(&mut st.sizeScope, clone(tm.sizes));
+                sigChanged = false;
+                let normPts: List<Int> = [];
+                for pt in &tm.ptys {
+                    st = normalizeHeaderTy(st, pt);
+                    if st.status != 0 { st.sizeScope = outerTmSz; return st; };
+                    if st.ty != pt { sigChanged = true; };
+                    normPts.push(st.ty);
+                };
+                tm.ptys = normPts;
+                st = normalizeHeaderTy(st, tm.rty);
+                st.sizeScope = outerTmSz;
+                if st.status != 0 { return st; };
+                if st.ty != tm.rty { sigChanged = true; };
+                tm.rty = st.ty;
+                if sigChanged && tm.sigNode >= 0 {
+                    sig = signatureOf(&st.nodes, tm.sigNode);
+                    st = emitTypes(st, &tm.ptys);
+                    tsNode = st.nid;
+                    st = emitType(st, tm.rty);
+                    retNode = st.nid;
+                    dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: tsNode, ret: retNode, ss: sig.ss, ps: sig.ps, ws: sig.ws, fs: sig.fs } });
+                    tm.sigNode = st.nid;
+                };
+                st.templates.insert(clone(newN), tm);
+            };
+            gbIdx = st.genericBodies.lookupIndex(&oldN);
+            if gbIdx >= 0 {
+                gb = clone(*st.genericBodies.valueRefAt(gbIdx));
+                st.genericBodies.remove(&oldN);
+                st.genericBodies.insert(clone(newN), gb);
+            };
+            if st.ghostFns.contains(&oldN) {
+                st.ghostFns.remove(&oldN);
+                st.ghostFns.insert(clone(newN));
+            };
+            if st.constFns.contains(&oldN) {
+                st.constFns.remove(&oldN);
+                st.constFns.insert(clone(newN));
+            };
+            cfIdx = st.constFnDefs.lookupIndex(&oldN);
+            if cfIdx >= 0 {
+                cf = clone(*st.constFnDefs.valueRefAt(cfIdx));
+                st.constFnDefs.remove(&oldN);
+                st.constFnDefs.insert(clone(newN), cf);
+            };
+            daIdx = st.declAttrs.lookupIndex(&oldN);
+            if daIdx >= 0 {
+                das = clone(*st.declAttrs.valueRefAt(daIdx));
+                st.declAttrs.remove(&oldN);
+                st.declAttrs.insert(clone(newN), das);
+            };
+            dsIdx = st.declSpans.lookupIndex(&oldN);
+            if dsIdx >= 0 {
+                dsp = clone(*st.declSpans.valueRefAt(dsIdx));
+                st.declSpans.remove(&oldN);
+                st.declSpans.insert(clone(newN), dsp);
+            };
+            foIdx = st.defState.fnOwnerName.lookupIndex(&oldN);
+            if foIdx >= 0 {
+                fo = clone(*st.defState.fnOwnerName.valueRefAt(foIdx));
+                foTIdx = typeRenames.lookupIndex(&fo);
+                if foTIdx >= 0 { fo = clone(*typeRenames.valueRefAt(foTIdx)); };
+                st.defState.fnOwnerName.remove(&oldN);
+                st.defState.fnOwnerName.insert(clone(newN), fo);
+            };
+            fmIdx = st.defState.fnMethodName.lookupIndex(&oldN);
+            if fmIdx >= 0 {
+                fm = clone(*st.defState.fnMethodName.valueRefAt(fmIdx));
+                st.defState.fnMethodName.remove(&oldN);
+                st.defState.fnMethodName.insert(clone(newN), fm);
+            };
+            ftIdx = st.defState.fnTraitName.lookupIndex(&oldN);
+            if ftIdx >= 0 {
+                ftn = clone(*st.defState.fnTraitName.valueRefAt(ftIdx));
+                st.defState.fnTraitName.remove(&oldN);
+                st.defState.fnTraitName.insert(clone(newN), ftn);
+            };
+            if st.defState.traitImplFns.contains(&oldN) {
+                st.defState.traitImplFns.remove(&oldN);
+                st.defState.traitImplFns.insert(clone(newN));
+            };
+            if st.defState.traitWrappers.contains(&oldN) {
+                st.defState.traitWrappers.remove(&oldN);
+                st.defState.traitWrappers.insert(clone(newN));
+            };
+            loIdx = st.defState.localInvObsOwner.lookupIndex(&oldN);
+            if loIdx >= 0 {
+                lo = clone(*st.defState.localInvObsOwner.valueRefAt(loIdx));
+                st.defState.localInvObsOwner.remove(&oldN);
+                st.defState.localInvObsOwner.insert(clone(newN), lo);
+            };
+            lrIdx = st.defState.localInvMethodRole.lookupIndex(&oldN);
+            if lrIdx >= 0 {
+                lr = clone(*st.defState.localInvMethodRole.valueRefAt(lrIdx));
+                st.defState.localInvMethodRole.remove(&oldN);
+                st.defState.localInvMethodRole.insert(clone(newN), lr);
+            };
+        };
+    };
+    return st;
+};
+fn renamePendingRefLists(st: St, renames: &HashMap<String, String>, typeRenames: &HashMap<String, String>) -> St ~ {
+    let renamedTargets: List<(String, String, String)> = [];
+    for fti in 0..st.defState.fnTargetName.size() {
+        if fti < st.defState.fnTargetName.size() {
+            fte = st.defState.fnTargetName.entryRef(fti);
+            fkOpt = renamePendingSymbolWithTypes(renames, typeRenames, &(*fte).key);
+            fvOpt = renamePendingSymbolWithTypes(renames, typeRenames, &(*fte).value);
+            if (fkOpt is Option::Some) || (fvOpt is Option::Some) {
+                nk = if fkOpt is Option::Some { (fkOpt as Option::Some).value } else { clone((*fte).key) };
+                nv = if fvOpt is Option::Some { (fvOpt as Option::Some).value } else { clone((*fte).value) };
+                renamedTargets.push((clone((*fte).key), nk, nv));
+            };
+        };
+    };
+    for rt in &renamedTargets {
+        if rt.0 != rt.1 { st.defState.fnTargetName.remove(&rt.0); };
+        st.defState.fnTargetName.insert(clone(rt.1), clone(rt.2));
+    };
+    for si in 0..size(&st.scopes.names) {
+        if si < size(&st.scopes.names) {
+            snOpt = renamePendingSymbolWithTypes(renames, typeRenames, get(&st.scopes.names, si));
+            if snOpt is Option::Some { st.scopes.names.set(si, (snOpt as Option::Some).value); };
+        };
+    };
+    for qi in 0..size(&st.defQueue) {
+        if qi < size(&st.defQueue) {
+            qnOpt = renamePendingSymbolWithTypes(renames, typeRenames, get(&st.defQueue, qi));
+            if qnOpt is Option::Some { st.defQueue.set(qi, (qnOpt as Option::Some).value); };
+        };
+    };
+    for di in 0..size(&st.derivedFns) {
+        if di < size(&st.derivedFns) {
+            dnOpt = renamePendingSymbolWithTypes(renames, typeRenames, get(&st.derivedFns, di));
+            if dnOpt is Option::Some { st.derivedFns.set(di, (dnOpt as Option::Some).value); };
+        };
+    };
+    for rni in 0..size(&st.refResultNames) {
+        if rni < size(&st.refResultNames) {
+            rnOpt = renamePendingSymbolWithTypes(renames, typeRenames, get(&st.refResultNames, rni));
+            if rnOpt is Option::Some { st.refResultNames.set(rni, (rnOpt as Option::Some).value); };
+        };
+    };
+    for rli in 0..size(&st.referenceList) {
+        if rli < size(&st.referenceList) {
+            rf = clone(get(&st.referenceList, rli).f);
+            rfOpt = renamePendingSymbolWithTypes(renames, typeRenames, &rf);
+            if rfOpt is Option::Some {
+                rr = clone(get(&st.referenceList, rli));
+                rr.f = (rfOpt as Option::Some).value;
+                outerRefSz = mem::replace(&mut st.sizeScope, clone(rr.sig.sizes));
+                let normRTypes: List<Int> = [];
+                for rt in &rr.types {
+                    st = normalizeHeaderTy(st, rt);
+                    if st.status != 0 { st.sizeScope = outerRefSz; return st; };
+                    normRTypes.push(st.ty);
+                };
+                rr.types = normRTypes;
+                let normRSizes: List<Int> = [];
+                for rs in &rr.sizes {
+                    st = normalizeHeaderTy(st, rs);
+                    if st.status != 0 { st.sizeScope = outerRefSz; return st; };
+                    normRSizes.push(st.ty);
+                };
+                rr.sizes = normRSizes;
+                let normRPts: List<Int> = [];
+                for rpt in &rr.sig.ptys {
+                    st = normalizeHeaderTy(st, rpt);
+                    if st.status != 0 { st.sizeScope = outerRefSz; return st; };
+                    normRPts.push(st.ty);
+                };
+                rr.sig.ptys = normRPts;
+                st = normalizeHeaderTy(st, rr.sig.rty);
+                st.sizeScope = outerRefSz;
+                if st.status != 0 { return st; };
+                rr.sig.rty = st.ty;
+                if rli < size(&st.referenceList) { st.referenceList.set(rli, rr); };
+            };
+        };
+    };
+    let newRefs: HashMap<String, Int> = HashMap::withCapacity(st.references.size());
+    for rki in 0..st.references.size() {
+        if rki < st.references.size() {
+            re = st.references.entryRef(rki);
+            rk = clone((*re).key);
+            rv = (*re).value;
+            rkOpt = renamePendingSymbolWithTypes(renames, typeRenames, &rk);
+            if rkOpt is Option::Some {
+                newRefs.insertIfAbsent((rkOpt as Option::Some).value, rv);
+            } else {
+                newRefs.insert(rk, rv);
+            };
+        };
+    };
+    st.references = newRefs;
+    for gci in 0..size(&st.genericCalls) {
+        if gci < size(&st.genericCalls) {
+            gc = clone(get(&st.genericCalls, gci));
+            gChanged = false;
+            cOpt = renamePendingSymbolWithTypes(renames, typeRenames, &gc.caller);
+            if cOpt is Option::Some { gc.caller = (cOpt as Option::Some).value; gChanged = true; };
+            eOpt = renamePendingSymbolWithTypes(renames, typeRenames, &gc.callee);
+            if eOpt is Option::Some { gc.callee = (eOpt as Option::Some).value; gChanged = true; };
+            if gChanged { st.genericCalls.set(gci, gc); };
+        };
+    };
+    return st;
+};
+fn applyPendingInherentRenames(st: St, renames: &HashMap<String, String>, assocMoves: &List<(String, String, String, String)>, resolvedSelfs: &HashMap<String, Int>) -> St ~ {
+    if renames.size() = 0 { return st; };
+    nNodes = size(&st.nodes);
+    (allRenames, typeRenames, ctorRenames) = expandPendingAsyncRenames(&st, renames);
+    (st, normStructs) = renamePendingAsyncTypes(st, &typeRenames, &ctorRenames);
+    if st.status != 0 { return st; };
+    st = renamePendingAsyncImpls(st, &allRenames, &typeRenames);
+    if st.status != 0 { return st; };
+    st = renamePendingAstNodes(st, &allRenames, &typeRenames, &ctorRenames, &normStructs);
+    st = renamePendingStateMaps(st, &allRenames, &typeRenames, resolvedSelfs);
+    if st.status != 0 { return st; };
+    st = renamePendingRefLists(st, &allRenames, &typeRenames);
+    if st.status != 0 { return st; };
+    for am in assocMoves {
+        ak = assocKey(&am.0, &am.1);
+        aIdx = st.assoc.lookupIndex(&ak);
+        if aIdx >= 0 {
+            cur = clone(*st.assoc.valueRefAt(aIdx));
+            let next: List<String> = [];
+            for o in &cur {
+                rep = if o = am.2 { clone(am.3) } else { clone(o) };
+                if indexIn(&next, &rep) < 0 { next.push(rep); };
+            };
+            st.assoc.insert(ak, next);
+        };
+    };
+    let renamedTargets: HashSet<String> = HashSet::new();
+    for ri in 0..allRenames.size() {
+        if ri < allRenames.size() { renamedTargets.insert(clone((*allRenames.entryRef(ri)).value)); };
+    };
+    // Re-normalize function signatures on the renamed Assign nodes for exported interfaces.
+    for i in 0..nNodes {
+        if i < size(&st.nodes) {
+            nd = get(&st.nodes, i);
+            if nd is AstNode::Statement {
+                sv = (nd as AstNode::Statement).value;
+                if sv is AstStatement::Assign {
+                    a = sv as AstStatement::Assign;
+                    an = nameText(&st.nodes, a.n);
+                    if resolvedSelfs.contains(&an) || (typeRenames.size() > 0 && renamedTargets.contains(&an)) {
+                        av = functionValue(&st, a.e);
+                        if av >= 0 {
+                            st = normalizeResolvedFnSig(st, &an, av);
+                            if st.status != 0 { return st; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return st;
+};
 fn finishImplHeaders(st: St) -> St ~ {
     if size(&st.implHeaders.pending) = 0 { return st; };
     pending = mem::replace(&mut st.implHeaders.pending, []);
     st.implHeaders.pendingTargets = HashSet::new();
     saved = mem::replace(&mut st.te, TE { node: 0 - 1, types: [] });
+    let renames: HashMap<String, String> = HashMap::new();
+    let assocMoves: List<(String, String, String, String)> = [];
+    let resolvedSelfs: HashMap<String, Int> = HashMap::new();
     for pair in &pending {
         h = clone(pair.0);
         (st, outer) = swapHeaderScope(st, clone(pair.1));
         st = normalizeHeaderTy(st, h.pattern.ty);
         if st.status != 0 { (st, used) = swapHeaderScope(st, outer); st.te = saved; return st; };
         h.pattern.ty = st.ty;
+        h.pattern.selfTy = st.ty;
         normArgs = [];
         for ta in &h.pattern.args {
             st = normalizeHeaderTy(st, ta);
@@ -8589,9 +9968,26 @@ fn finishImplHeaders(st: St) -> St ~ {
             st.te = saved;
             return typeError(st, catStrS("unresolved size in impl for ", clone(h.owner)));
         };
-        if h.id >= 0 { st = checkedImplHeader(st, h); };
+        if h.id >= 0 {
+            if size(h.traitSpec.bytes) = 0 && size(h.method.bytes) > 0 {
+                oldTarget = clone(h.target);
+                finalTarget = inherentTargetName(&st, &h.owner, h.pattern.ty, &h.method);
+                if finalTarget != oldTarget {
+                    h.target = clone(finalTarget);
+                    oldOrig = inherentOriginFromTarget(&oldTarget);
+                    newOrig = inherentOriginFromTarget(&finalTarget);
+                    renames.insert(oldTarget, clone(finalTarget));
+                    assocMoves.push((clone(h.owner), clone(h.method), oldOrig, newOrig));
+                    resolvedSelfs.insert(finalTarget, h.pattern.ty);
+                };
+            };
+            st = checkedImplHeader(st, h);
+        };
         (st, used) = swapHeaderScope(st, outer);
         if st.status != 0 { st.te = saved; return st; };
+    };
+    if renames.size() > 0 {
+        st = applyPendingInherentRenames(st, &renames, &assocMoves, &resolvedSelfs);
     };
     st.te = saved;
     return st;
@@ -8618,9 +10014,40 @@ fn localImplHeader(st: St, spec: &String, owner: &String, method: String, target
 fn checkImplDef(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int, tyNode: Int, boundsNode: Int, fnsNode: Int) -> St ~ {
     return checkImplDefWithWhere(st, top, traitNode, argsNode, nameNode, tyNode, boundsNode, fnsNode, 0 - 1);
 };
+fn renameInherentMethodStmt(st: St, fid: Int, newTarget: &String) -> (St, Int) ~ {
+    stmt = stmtOf(&st, fid);
+    if stmt is AstStatement::AttrDef {
+        ad = stmt as AstStatement::AttrDef;
+        (st, inner) = renameInherentMethodStmt(st, ad.s, newTarget);
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: inner } });
+        return (st, st.nid);
+    };
+    if stmt is AstStatement::WhereDef {
+        wd = stmt as AstStatement::WhereDef;
+        (st, inner) = renameInherentMethodStmt(st, wd.s, newTarget);
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::WhereDef { wh: wd.wh, s: inner } });
+        return (st, st.nid);
+    };
+    if stmt is AstStatement::BoundedDef {
+        bd = stmt as AstStatement::BoundedDef;
+        (st, inner) = renameInherentMethodStmt(st, bd.s, newTarget);
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::BoundedDef { bs: bd.bs, s: inner } });
+        return (st, st.nid);
+    };
+    if stmt is AstStatement::Assign {
+        a = stmt as AstStatement::Assign;
+        st = emitName(st, clone(*newTarget));
+        nn = st.nid;
+        dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: nn, e: a.e } });
+        return (st, st.nid);
+    };
+    return (st, fid);
+};
 fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int, tyNode: Int, boundsNode: Int, fnsNode: Int, whereNode: Int) -> St ~ {
     outerSizes = mem::replace(&mut st.sizeScope, []);
     outerConstants = mem::replace(&mut st.constEqs, []);
+    outerLexSelf = st.lexicalSelfTy;
+    outerLexTrait = clone(st.lexicalImplTrait);
     headerTyNode = HashMap::lookup(&st.implHeaders.receivers, &tyNode, tyNode);
     header = codecTypeAt(&st.nodes, tyNode);
     if header is Type::TForall {
@@ -8641,6 +10068,8 @@ fn checkImplDefWithWhere(st: St, top: Bool, traitNode: Int, argsNode: Int, nameN
     st = checkScopedImpl(st, top, traitNode, argsNode, nameNode, tyNode, headerTyNode, boundsNode, fnsNode, whereNode);
     st.constEqs = outerConstants;
     st.sizeScope = outerSizes;
+    st.lexicalSelfTy = outerLexSelf;
+    st.lexicalImplTrait = outerLexTrait;
     return st;
 };
 fn checkScopedImpl(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: Int, tyNode: Int, headerTyNode: Int, boundsNode: Int, fnsNode: Int, whereNode: Int) -> St ~ {
@@ -8762,6 +10191,8 @@ fn checkScopedImpl(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: I
         headerTraitArgs.push(st.ty);
     };
     pattern = ImplArgs { ty: headerSelf, selfTy: headerSelf, args: headerTraitArgs, tyNode: headerTyNode, argsNode: argsNode };
+    st.lexicalSelfTy = headerSelf;
+    st.lexicalImplTrait = clone(st.currentImplTrait);
     skipStandaloneHeader = !st.implHeaders.packageOrder && patternUnresolvedHeaderSize(&st, &pattern);
     if size(tSpec.bytes) > 0 && !skipStandaloneHeader {
         st = localImplHeader(st, &tSpec, &typeName, String::new(), String::new(), clone(pattern), false);
@@ -8882,16 +10313,47 @@ fn checkScopedImpl(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: I
         };
     };
     hadMethodHeader = false;
+    inhPending = size(tSpec.bytes) = 0 && st.implHeaders.packageOrder && !st.trialRound && (patternUnresolvedHeaderSize(&st, &pattern) || patternHasHeaderProj(&st, &pattern));
+    inhSizeSuffix = if size(tSpec.bytes) = 0 {
+        if inhPending { catStrS("$$sz$p", intText(st.nextImplOriginId)) } else { encodeInherentSizes(&st, headerSelf) }
+    } else { String::new() };
     retained = [];
-    for fid in &functions {
+    for fid0 in &functions {
+        fid = fid0;
+        fStmt = stmtOf(&st, fid);
+        if size(tSpec.bytes) = 0 && size(inhSizeSuffix.bytes) > 0 && (fStmt is AstStatement::GhostFnDef) {
+            gRaw = nameText(&st.nodes, (fStmt as AstStatement::GhostFnDef).n);
+            gMethod = if gRaw.startsWith("<") { implFunctionPart(&gRaw) } else { gRaw };
+            if size(&gMethod.bytes) > 0 {
+                gNew = implFunctionName(&typeName, &inhSizeSuffix, &gMethod);
+                st = emitName(st, gNew);
+                gnNode = st.nid;
+                dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::GhostFnDef { n: gnNode } });
+                fid = st.nid;
+            };
+        } else if size(tSpec.bytes) = 0 && size(inhSizeSuffix.bytes) > 0 && (fStmt is AstStatement::ConstFnDef) {
+            cRaw = nameText(&st.nodes, (fStmt as AstStatement::ConstFnDef).n);
+            cMethod = if cRaw.startsWith("<") { implFunctionPart(&cRaw) } else { cRaw };
+            if size(&cMethod.bytes) > 0 {
+                cNew = implFunctionName(&typeName, &inhSizeSuffix, &cMethod);
+                st = emitName(st, cNew);
+                cnNode = st.nid;
+                dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::ConstFnDef { n: cnNode } });
+                fid = st.nid;
+            };
+        };
         target = explicitImplTarget(&st, fid);
         collision = false;
         if size(target.bytes) > 0 {
             hadMethodHeader = true;
             method = afterLastColons(&target);
             if size(tSpec.bytes) = 0 {
-                key = (clone(typeName), clone(method));
-                collision = st.implHeaders.pendingTargets.contains(&target) || st.implHeaders.inherent.contains(&key);
+                newTarget = implFunctionName(&typeName, &inhSizeSuffix, &method);
+                if newTarget != target {
+                    (st, fid) = renameInherentMethodStmt(st, fid, &newTarget);
+                    target = newTarget;
+                };
+                collision = st.implHeaders.pendingTargets.contains(&target) || st.implHeaders.byTarget.contains(&target);
             };
             if !skipStandaloneHeader {
                 st = localImplHeader(st, &tSpec, &typeName, method, target, clone(pattern), false);
@@ -8913,10 +10375,11 @@ fn checkScopedImpl(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: I
     if whereNode >= 0 {
         st = loadOutlivesFromWhere(st, whereNode);
     };
+    effectiveSelfInput = if size(tSpec.bytes) = 0 { headerSelf } else { selfInput };
     if size(bounds) > 0 || isBlanket || implHasOutlives {
-        st = checkBoundedImpl(st, tname, traitArgs, clone(typeName), selfInput, bounds, clone(implProjEqs), functions, tyNode, argsNode, boundsNode, whereNode);
+        st = checkBoundedImpl(st, tname, traitArgs, clone(typeName), effectiveSelfInput, clone(sName), bounds, clone(implProjEqs), functions, tyNode, argsNode, boundsNode, whereNode);
     } else {
-        st = checkImpl(st, tname, traitArgs, clone(typeName), nameNode, selfInput, functions, tyNode, argsNode);
+        st = checkImpl(st, tname, traitArgs, clone(typeName), nameNode, effectiveSelfInput, clone(sName), functions, tyNode, argsNode);
     };
     if st.status = 0 {
         if skipStandaloneHeader {
@@ -9214,9 +10677,9 @@ fn bindImplAsyncAssocFuture(st: St, traitSpec: &String, typeName: &String, selfT
     let noArgs: List<Int> = [];
     return bindImplAsyncAssocFutureWithArgs(st, traitSpec, typeName, selfType, method, futName, &noArgs);
 };
-fn checkImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, nameNode: Int, selfInput: Int, functions: List<Int>, tyNode: Int, argsNode: Int) -> St ~ {
+fn checkImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, nameNode: Int, selfInput: Int, rawSelfName: String, functions: List<Int>, tyNode: Int, argsNode: Int) -> St ~ {
     st = selfOf(st, &typeName, selfInput);
-    selfName = firstText(&st.names);
+    selfName = if size(rawSelfName.bytes) > 0 { rawSelfName } else { firstText(&st.names) };
     selfType = st.ty;
     if !(typeName.eqStr("Array") || typeName.eqStr("Int") || typeName.eqStr("Byte") || typeName.eqStr("Bool") || isWordTypeName(&typeName) || isFloatTypeName(&typeName) || isTupleOwnerKey(&typeName) || HashMap::contains(&st.generics, &typeName)) {
         st = typeCtors(st, &typeName);
@@ -9708,7 +11171,8 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
             a = stmt as AstStatement::Assign;
             name = nameText(&st.nodes, a.n);
             part = implFunctionPart(&name);
-            st = addAssoc(st, typeName, &part, tname);
+            assocOrigin0 = if size(tname.bytes) = 0 { inherentOriginFromTarget(&name) } else { clone(*tname) };
+            st = addAssoc(st, typeName, &part, &assocOrigin0);
             v = functionValue(st, a.e);
             if v >= 0 {
                 st.defState.fnOwnerName.insert(clone(name), clone(typeName));
@@ -9898,9 +11362,9 @@ fn implCheckFunctions(st: St, tname: &String, typeName: &String, required: &List
 
 // An impl with bounds implements its trait for the types that meet them: its functions, and the checks of them against
 // the trait, are templates (checkImpl with bounds)
-fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, selfInput: Int, bounds: List<BoundInfo>, projEqs: List<ProjEq>, functions: List<Int>, tyNode: Int, argsNode: Int, boundsNode: Int, whereNode: Int) -> St ~ {
+fn checkBoundedImpl(st: St, tname: String, traitArgs: List<Int>, typeName: String, selfInput: Int, rawSelfName: String, bounds: List<BoundInfo>, projEqs: List<ProjEq>, functions: List<Int>, tyNode: Int, argsNode: Int, boundsNode: Int, whereNode: Int) -> St ~ {
     st = selfOf(st, &typeName, selfInput);
-    selfName = firstText(&st.names);
+    selfName = if size(rawSelfName.bytes) > 0 { rawSelfName } else { firstText(&st.names) };
     selfType = st.ty;
     implWhere = catStrS(" of the impl for ", clone(typeName));
     savedImplBoundAB = clone(st.activeBounds);
@@ -10371,7 +11835,8 @@ fn boundedMethod(st: St, tname: &String, typeName: &String, selfName: &String, s
     };
     nativeBm = nativeFn(&st.nodes, v);
     st.implDefined.push(Defined { name: clone(part), params: clone(fs.params), ptys: clone(fs.ptys), rty: fs.rty, sizes: realSizeCount(&fs.sizes), term: nativeBm.term, sigNode: sigNode });
-    return addAssoc(st, typeName, &part, tname);
+    assocOriginBm = if size(tname.bytes) = 0 { inherentOriginFromTarget(&name) } else { clone(*tname) };
+    return addAssoc(st, typeName, &part, &assocOriginBm);
 };
 
 // A bounds record of the bound records given (st.nid)
@@ -10548,7 +12013,8 @@ fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &St
                 st.defState.fnTraitName.insert(clone(name), clone(baseTr));
                 st.defState.fnTargetName.insert(clone(name), catStrings(catSStr(baseTr, "::"), clone(part)));
             };
-            st = addAssoc(st, typeName, &part, tname);
+            assocOriginBt = if size(tname.bytes) = 0 { inherentOriginFromTarget(&name) } else { clone(*tname) };
+            st = addAssoc(st, typeName, &part, &assocOriginBt);
             if size(tm.from) > 0 { st = putRefResult(st, clone(name), clone(tm.params), clone(tm.from)); };
             st.templates.insert(clone(name), tm);
             st.defQueue.push(name);
@@ -10748,14 +12214,23 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     stub = HashSet::contains(&st.defState.traitStubs, name);
     isDefBody = !stub && !HashSet::contains(&st.defState.traitImplFns, name) && size(HashMap::lookup(&st.defState.fnTraitName, name, String::new()).bytes) > 0;
     outerCurTrait = clone(st.currentTrait);
+    outerLexSelfD = st.lexicalSelfTy;
+    outerLexTraitD = clone(st.lexicalImplTrait);
     if stub {
         stubTr = HashMap::lookup(&st.defState.fnTraitName, name, String::new());
         st.inTrait = true; st.currentTrait = stubTr;
+        st.lexicalSelfTy = 0 - 1; st.lexicalImplTrait = String::new();
     } else if isDefBody {
         defTr = HashMap::lookup(&st.defState.fnTraitName, name, String::new());
         st.currentTrait = defTr;
+        st.lexicalSelfTy = 0 - 1; st.lexicalImplTrait = String::new();
+    } else {
+        st.lexicalSelfTy = tm.lexicalSelfTy;
+        st.lexicalImplTrait = clone(tm.lexicalImplTrait);
     };
     st = checkFunction(st, name, clone(fs), tm.ins, tm.outs, tm.term, tm.body);
+    st.lexicalSelfTy = outerLexSelfD;
+    st.lexicalImplTrait = outerLexTraitD;
     if stub { st.inTrait = false; st.currentTrait = outerCurTrait; }
     else if isDefBody { st.currentTrait = outerCurTrait; };
     if st.status != 0 {

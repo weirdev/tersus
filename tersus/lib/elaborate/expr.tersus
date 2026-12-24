@@ -14,7 +14,7 @@ import elaborate::out { emit, emitBuiltinCall, emitCall, emitExpressions, emitNa
 import elaborate::records { codecTypeAt, exprOf, fromCodec, isVar, listItems, nameText, namesText, nodeIn, varName, flatArms };
 import elaborate::refs { Call, callOf, captureExpression, checkCallWrites, copyExpressionOrigins, derefRoot, joinBranchReferences, placeForm, placeRoot, recordCallFieldOrigins, refResultIndex, resetBranchReferences, refsOf };
 import elaborate::state { TyKind, lScoped, lStatic, lifetimeOutlives, refLifetimeOf, unifyLifetime, isPrimitiveTypeName, isWordTypeName, wordTyOfName, isFloatTypeName, floatTyOfName, intKindOfTy, intKindTy, GenericCall, forwardInProofText, BoundInfo, ConstInfo, ImplAssocConst, NodeRewrite, ProjEq, St, TE, Ty, activeContextRegion, addTy, argAt, arrayTy, beginTry, boxTy, boxTyIn, builtinKindAt, builtinValueAt, defaultRegions, endTry, expect, fail, findConstTraitInSuper, firstLocalRegionName, firstText, fnTy, freshRegion, freshSize, freshVar, freshenRegions, genericHasTrailingRegion, headOwnerOfTy, indexIn, indexOfByteIn, instanceName, intText, isBoxTy, isListTy, isPackTupleTy, isPackTypeName, isRegion, isSize, isStorageTy, isWholePackName, joinWith, kindOf, listTy, listTyIn, matchTyPat, maxInt, namedTy, noConstInfo, noGeneric, normalizeTy, notModelled, nth, ownedParameter, packTupleNodeLo, packTupleVarLo, parameterOwner, parametersClone, productFits, projOwnerKey, projTy, rLocal, rParam, rSystem, rawInstanceName, recordPackTupleNodeLo, regionText, render, resolve, resolveShorthandConstTrait, sameTy, simpleTy, sizeConst, storageShape, teHeadAt, traitDeclaresAssoc, traitDeclaresConst, tyAt, typeError, typeRegionLabel, unclonedParameter, undoTry, unify, unifyRegion, withTy, wrapTy, zonk, protocolName, protocolIs, stubTraitParameter, isLifetime, floatKindOfTy, floatTy };
-import elaborate::traits { assocKey, boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, filterBlanketOrigins, filterConcreteOrigins, findProjTyByKey, fnBoundCall, fnTraitKindOf, implFunctionName, implFunctionNameStr, implSpecsOf, isClosureExpr, isClosureValue, lookupInheritedDefault, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedForArgs, resolveAssociatedForArgsNoBlankets, resolveAssociatedForPrefix, satisfiesExactEq, secondTextOr, singleFallbackOrigin, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitArgumentsOf, traitFnNamed, traitFnOf, traitOwner };
+import elaborate::traits { assocKey, boundAsImpl, callResolved, emptyTemplate, expandImpliedBound, filterBlanketOrigins, filterConcreteOrigins, filterInherentOrigins, filterSelfOrigins, findProjTyByKey, fnBoundCall, fnTraitKindOf, implFunctionName, implFunctionNameStr, implSpecsOf, isClosureExpr, isClosureValue, lookupInheritedDefault, matchConcreteMethodOrigins, ownerHeadOfTy, ownerOfValue, ownerThroughTrait, pairKey, primitiveTraitCall, resolveAssociated, resolveAssociatedFrom, resolveAssociatedForArgs, resolveAssociatedForArgsNoBlankets, resolveAssociatedForPrefix, resolveMethodAssociatedWith, satisfiesExactEq, secondTextOr, singleFallbackOrigin, splitUfcsTarget, synthesizeClosure, templateCall, traitArguments, traitArgumentsMatching, traitArgumentsOf, traitFnNamed, traitFnOf, traitOwner };
 fn leaf(st: St, t: Int, node: Int) -> St ~ {
     stu1 = TE { node: node, types: [t] }; st.te = stu1; return st;
 };
@@ -666,6 +666,39 @@ fn isDropImplFn(st: &St, name: &String) -> Bool ~ {
     if pre.bytes.len < dtv.bytes.len || !pre.endsWith(&dtv) { return false; };
     return pre.sub(0, pre.bytes.len - dtv.bytes.len).endsWith(" as ");
 };
+fn resolveFnValueFromOrigins(st: St, displayName: &String, owner: &String, function: &String, origins: &List<String>) -> St ~ {
+    st = resolveAssociatedFrom(st, owner, function, origins);
+    if st.status != 0 { return st; };
+    resolved = firstText(&st.names);
+    if isDropImplFn(&st, &resolved) {
+        return typeError(st, catSStr(clone(resolved), " is a drop, which is called where a value goes out of scope, and cannot be used as a function value"));
+    };
+    tmIdx = st.templates.lookupIndex(&resolved);
+    if tmIdx >= 0 {
+        tmRef = st.templates.valueRefAt(tmIdx);
+        namesT = clone((*tmRef).types);
+        tmSizes = clone((*tmRef).sizes);
+        for s in &tmSizes { if !isRegionParamName(s) { namesT.push(clone(s)); }; };
+        if size(&namesT) > 0 {
+            return typeError(st, catSStr(catStrings(catSStr(catStrings(catSStr(clone(*displayName), " has parameters <"), joinWith(&namesT, ", ")), ">, so it is called, as in "), clone(*displayName)), "(...), and cannot be used as a value"));
+        };
+    };
+    st = lookupVar(st, &resolved);
+    if st.status != 0 { return st; };
+    t = st.ty;
+    st = zonk(st, t);
+    x = tyAt(st, st.ty);
+    if isRegionOnlyForall(&x) {
+        st = instantiateGenerics(st, &x.sizes, &x.types, nth(&x.args, 0));
+        t = st.ty;
+    } else if x.kind = TyKind::Forall {
+        names = clone(x.types);
+        for s in &x.sizes { if !isRegionParamName(s) { names.push(clone(s)); }; };
+        return typeError(st, catSStr(catStrings(catSStr(catStrings(catSStr(clone(*displayName), " has parameters <"), joinWith(&names, ", ")), ">, so it is called, as in "), clone(*displayName)), "(...), and cannot be used as a value"));
+    };
+    st = emitVar(st, resolved);
+    return leaf(st, t, st.nid);
+};
 fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
     name = nameText(&st.nodes, n);
     if HashMap::contains(&st.intrinsics, &name) && !inScope(st, &name) && !HashMap::contains(&st.fns, &name) {
@@ -685,43 +718,44 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
         };
     };
     if !inScope(&st, &name) && !HashMap::contains(&st.fns, &name) && (traitPath(&name) || (size(name.bytes) > 0 && get(&name.bytes, 0) = toByte(60))) {
-        // Qualified `<Self as Tr>::CONST` or shorthand `Owner::CONST`
+        // Qualified `<Self as Tr>::CONST` or shorthand `Owner::CONST` / `Self::CONST`
         qOwner = String::new();
         qTrait = String::new();
         qItem = String::new();
         if size(name.bytes) > 0 && get(&name.bytes, 0) = toByte(60) {
-            asPos = 0 - 1;
-            gtPos = 0 - 1;
-            k = 1;
-            while k + 3 < size(name.bytes) [{ affirm k >= 0; }] shrinks size(name.bytes) - k {
-                if asPos < 0 && get(&name.bytes, k) = toByte(32) && get(&name.bytes, k + 1) = toByte(97) && get(&name.bytes, k + 2) = toByte(115) && get(&name.bytes, k + 3) = toByte(32) {
-                    asPos = k;
-                };
-                if get(&name.bytes, k) = toByte(62) && get(&name.bytes, k + 1) = toByte(58) && get(&name.bytes, k + 2) = toByte(58) {
-                    gtPos = k;
-                };
-                k = k + 1;
-            };
-            if asPos > 1 && gtPos > asPos + 4 && gtPos + 3 < size(name.bytes) {
-                qOwner = name.slice(1, asPos);
-                qTrait = name.slice(asPos + 4, gtPos);
-                qItem = name.slice(gtPos + 3, size(name.bytes));
+            (isU, uOwner, uTrait, uItem) = splitUfcsTarget(&name);
+            if isU && size(uTrait.bytes) > 0 {
+                qOwner = uOwner;
+                qTrait = uTrait;
+                qItem = uItem;
             };
         } else {
             qOwner = pathOf(&name);
             qItem = functionOf(&name);
         };
         if size(qOwner.bytes) > 0 && size(qItem.bytes) > 0 {
-            if qOwner.eqStr("Self") && size(st.currentImplOwner.bytes) > 0 {
-                qOwner = clone(st.currentImplOwner);
-                if size(qTrait.bytes) = 0 && size(st.currentImplTrait.bytes) > 0 {
-                    baseCurC = baseNameOf(&st.currentImplTrait);
+            blanketSelfFallback = false;
+            lexTrForBlanket = String::new();
+            if qOwner.eqStr("Self") {
+                lexOwnerC = if st.lexicalSelfTy >= 0 { ownerHeadOfTy(&st, st.lexicalSelfTy) } else { String::new() };
+                if size(&lexOwnerC.bytes) > 0 {
+                    qOwner = lexOwnerC;
+                } else if st.lexicalSelfTy >= 0 && kindOf(&st, resolve(&st, st.lexicalSelfTy)) = TyKind::Param {
+                    qOwner = tyAt(&st, resolve(&st, st.lexicalSelfTy)).name;
+                    blanketSelfFallback = true;
+                } else if size(st.currentImplOwner.bytes) > 0 {
+                    qOwner = clone(st.currentImplOwner);
+                };
+                lexTrC = if size(st.lexicalImplTrait.bytes) > 0 { clone(st.lexicalImplTrait) } else { clone(st.currentImplTrait) };
+                lexTrForBlanket = clone(lexTrC);
+                if size(qTrait.bytes) = 0 && size(lexTrC.bytes) > 0 && !qOwner.eqStr("Self") {
+                    baseCurC = baseNameOf(&lexTrC);
                     if traitDeclaresConst(&st, &baseCurC, &qItem, 1) {
-                        qTrait = clone(st.currentImplTrait);
+                        qTrait = lexTrC;
                     } else {
                         supC = findConstTraitInSuper(&st, &baseCurC, &qItem, 16);
-                        if size(&supC.bytes) > 0 && !supC.eqStr("$ambig") { qTrait = supC; }
-                        else { qTrait = clone(st.currentImplTrait); };
+                        if supC.eqStr("$ambig") { return typeError(st, catStrS("ambiguous associated constant ", clone(name))); };
+                        if size(&supC.bytes) > 0 { qTrait = supC; };
                     };
                 };
             };
@@ -766,6 +800,12 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
                     };
                 };
             };
+            if blanketSelfFallback && size(qTrait.bytes) > 0 && size(lexTrForBlanket.bytes) > 0 {
+                baseLexB = baseNameOf(&lexTrForBlanket);
+                if qTrait = lexTrForBlanket || baseNameOf(&qTrait) = baseLexB || findConstTraitInSuper(&st, &baseLexB, &qItem, 16) = qTrait {
+                    qOwner = String::fromStr("$blanket");
+                };
+            };
             // Concrete type associated constant `Foo::CONST` / `<Foo as Tr>::CONST`
             ownerBase = baseNameOf(&qOwner);
             st = concreteOwnerTyForConst(st, &ownerBase);
@@ -789,31 +829,50 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
             };
         };
     };
+    if !inScope(&st, &name) && size(name.bytes) > 0 && get(&name.bytes, 0) = toByte(60) {
+        (isU2, uOwner2, uTrait2, uMethod2) = splitUfcsTarget(&name);
+        if isU2 && size(uTrait2.bytes) = 0 && !uOwner2.contains("$$sz$") {
+            if uOwner2.eqStr("Self") {
+                if st.lexicalSelfTy < 0 { return typeError(st, catSStr(clone(name), " can only be used inside an impl")); };
+                lexOwnerV = ownerHeadOfTy(&st, st.lexicalSelfTy);
+                if size(&lexOwnerV.bytes) = 0 { return typeError(st, catSStr(clone(name), " has no concrete inherent owner")); };
+                ckV = assocKey(&lexOwnerV, &uMethod2);
+                cIdxV = st.assoc.lookupIndex(&ckV);
+                let rawV: List<String> = if cIdxV >= 0 { clone(*st.assoc.valueRefAt(cIdxV)) } else { [] };
+                inhV = filterInherentOrigins(&st, &lexOwnerV, &uMethod2, &rawV, st.lexicalSelfTy);
+                if size(&inhV) = 0 { return typeError(st, catSStr(clone(name), " is not defined before this call (there is no such function, or its impl comes later)")); };
+                return resolveFnValueFromOrigins(st, &name, &lexOwnerV, &uMethod2, &inhV);
+            };
+            ckO = assocKey(&uOwner2, &uMethod2);
+            cIdxO = st.assoc.lookupIndex(&ckO);
+            let rawO: List<String> = if cIdxO >= 0 { clone(*st.assoc.valueRefAt(cIdxO)) } else { [] };
+            inhO = filterInherentOrigins(&st, &uOwner2, &uMethod2, &rawO, 0 - 1);
+            if size(&inhO) > 0 {
+                return resolveFnValueFromOrigins(st, &name, &uOwner2, &uMethod2, &inhO);
+            };
+            if !HashMap::contains(&st.fns, &name) && !HashMap::contains(&st.templates, &name) {
+                return typeError(st, catSStr(clone(name), " is not defined before this call (there is no such function, or its impl comes later)"));
+            };
+        };
+    };
     if traitPath(&name) && !inScope(st, &name) && !HashMap::contains(&st.fns, &name) {
         path = pathOf(&name);
         function = functionOf(&name);
+        if path.eqStr("Self") && st.lexicalSelfTy >= 0 {
+            lexOwnerS = ownerHeadOfTy(&st, st.lexicalSelfTy);
+            if size(&lexOwnerS.bytes) > 0 {
+                ckS = assocKey(&lexOwnerS, &function);
+                cIdxS = st.assoc.lookupIndex(&ckS);
+                let rawS: List<String> = if cIdxS >= 0 { clone(*st.assoc.valueRefAt(cIdxS)) } else { [] };
+                selfV = filterSelfOrigins(&st, &lexOwnerS, &function, &rawS, st.lexicalSelfTy, true);
+                return resolveFnValueFromOrigins(st, &name, &lexOwnerS, &function, &selfV);
+            };
+        };
         if HashMap::contains(&st.types, &path) || HashMap::contains(&st.generics, &path) || isPrimitiveTypeName(&path) {
-            st = resolveAssociated(st, &path, &function);
-            if st.status != 0 { return st; };
-            resolved = firstText(&st.names);
-            if isDropImplFn(&st, &resolved) {
-                return typeError(st, catSStr(clone(resolved), " is a drop, which is called where a value goes out of scope, and cannot be used as a function value"));
-            };
-            st = lookupVar(st, &resolved);
-            if st.status != 0 { return st; };
-            t = st.ty;
-            st = zonk(st, t);
-            x = tyAt(st, st.ty);
-            if isRegionOnlyForall(&x) {
-                st = instantiateGenerics(st, &x.sizes, &x.types, nth(&x.args, 0));
-                t = st.ty;
-            } else if x.kind = TyKind::Forall {
-                names = clone(x.types);
-                for s in &x.sizes { if !isRegionParamName(s) { names.push(clone(s)); }; };
-                return typeError(st, catSStr(catStrings(catSStr(catStrings(catSStr(clone(name), " has parameters <"), joinWith(&names, ", ")), ">, so it is called, as in "), clone(name)), "(...), and cannot be used as a value"));
-            };
-            st = emitVar(st, resolved);
-            return leaf(st, t, st.nid);
+            ckP = assocKey(&path, &function);
+            cIdxP = st.assoc.lookupIndex(&ckP);
+            let rawP: List<String> = if cIdxP >= 0 { clone(*st.assoc.valueRefAt(cIdxP)) } else { [] };
+            return resolveFnValueFromOrigins(st, &name, &path, &function, &rawP);
         };
     };
     if isDropImplFn(&st, &name) {
@@ -1590,6 +1649,31 @@ fn inferCallDispatch(st: St, funct: Int, args: &List<Int>) -> St ~ {
             return pointerCall(st, fname, pVal, args);
         };
         if size(fname.bytes) > 0 && get(fname.bytes, 0) = toByte(60) {
+            (isUc, uOwnerC, uTraitC, uMethodC) = splitUfcsTarget(&fname);
+            if isUc && size(uTraitC.bytes) = 0 && !uOwnerC.contains("$$sz$") {
+                let emptyBU: List<String> = [];
+                if uOwnerC.eqStr("Self") {
+                    if st.lexicalSelfTy < 0 { return typeError(st, catSStr(clone(fname), " can only be used inside an impl")); };
+                    lexOwnerU = ownerHeadOfTy(&st, st.lexicalSelfTy);
+                    if size(&lexOwnerU.bytes) = 0 { return typeError(st, catSStr(clone(fname), " has no concrete inherent owner")); };
+                    ckU = assocKey(&lexOwnerU, &uMethodC);
+                    cIdxU = st.assoc.lookupIndex(&ckU);
+                    let rawU: List<String> = if cIdxU >= 0 { clone(*st.assoc.valueRefAt(cIdxU)) } else { [] };
+                    inhU = filterInherentOrigins(&st, &lexOwnerU, &uMethodC, &rawU, st.lexicalSelfTy);
+                    if size(&inhU) = 0 { return typeError(st, catSStr(clone(fname), " is not defined before this call (there is no such function, or its impl comes later)")); };
+                    return resolveAssociatedCallWith(st, lexOwnerU, uMethodC, &inhU, &emptyBU, false, args);
+                };
+                ckUO = assocKey(&uOwnerC, &uMethodC);
+                cIdxUO = st.assoc.lookupIndex(&ckUO);
+                let rawUO: List<String> = if cIdxUO >= 0 { clone(*st.assoc.valueRefAt(cIdxUO)) } else { [] };
+                inhUO = filterInherentOrigins(&st, &uOwnerC, &uMethodC, &rawUO, 0 - 1);
+                if size(&inhUO) > 0 {
+                    return resolveAssociatedCallWith(st, uOwnerC, uMethodC, &inhUO, &emptyBU, false, args);
+                };
+                if !HashMap::contains(&st.fns, &fname) && !HashMap::contains(&st.templates, &fname) {
+                    return typeError(st, catSStr(clone(fname), " is not defined before this call (there is no such function, or its impl comes later)"));
+                };
+            };
             st = inferAll(st, args);
             if st.status != 0 { return st; };
             inferred = clone(st.tes);
@@ -3481,6 +3565,101 @@ fn functionOf(name: &String) -> String ~ {
     return String::new();
 };
 
+fn resolveAssociatedCallWith(st: St, path: String, function: String, cOrigins: &List<String>, bOrigins: &List<String>, allowBlankets: Bool, args: &List<Int>) -> St ~ {
+    hasClosure = false;
+    for a in args { if isClosureExpr(&st, a) { hasClosure = true; }; };
+    assocFn = String::new();
+    inferred = [];
+    hasRawC = size(cOrigins) > 0;
+    if hasClosure {
+        if size(args) > 0 && !isClosureExpr(&st, nth(args, 0)) {
+            st = inferExpr(st, nth(args, 0));
+            if st.status != 0 { return st; };
+            arg0 = clone(st.te);
+            st = zonk(st, teHead(&arg0));
+            arg0Tys = [st.ty];
+            st = resolveMethodAssociatedWith(st, &path, st.ty, &function, cOrigins, bOrigins, hasRawC, true, size(args), &arg0Tys, false, allowBlankets);
+            if st.status != 0 { return st; };
+            assocFn = firstText(&st.names);
+            deferCl = HashMap::contains(&st.templates, &assocFn) || size(lookupInheritedDefault(&st, &assocFn).bytes) > 0;
+            inferred.push(arg0);
+            ai = 1;
+            while ai < size(args) [{ affirm ai >= 1; }] ~ {
+                a = get(args, ai);
+                if deferCl && isClosureExpr(&st, a) {
+                    inferred.push(TE { node: a, types: [] });
+                } else {
+                    st = inferExpr(st, a);
+                    if st.status != 0 { return st; };
+                    inferred.push(clone(st.te));
+                };
+                ai = ai + 1;
+            };
+        } else {
+            let emptyPre: List<Int> = [];
+            st = resolveMethodAssociatedWith(st, &path, 0 - 1, &function, cOrigins, bOrigins, hasRawC, true, size(args), &emptyPre, false, allowBlankets);
+            if st.status != 0 { return st; };
+            assocFn = firstText(&st.names);
+            if HashMap::contains(&st.templates, &assocFn) || size(lookupInheritedDefault(&st, &assocFn).bytes) > 0 {
+                for a in args {
+                    if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
+                    else {
+                        st = inferExpr(st, a);
+                        if st.status != 0 { return st; };
+                        inferred.push(clone(st.te));
+                    };
+                };
+            } else {
+                st = inferAll(st, args);
+                if st.status != 0 { return st; };
+                inferred = clone(st.tes);
+            };
+        };
+    } else if size(args) > 1 {
+        st = inferExpr(st, nth(args, 0));
+        if st.status != 0 { return st; };
+        arg0 = clone(st.te);
+        st = zonk(st, teHead(&arg0));
+        arg0Ty = st.ty;
+        arg0Tys = [arg0Ty];
+        (hasCT, kindCT, nameCT, matchedCT) = matchConcreteMethodOrigins(&st, &path, &function, cOrigins, true, size(args), &arg0Tys, false);
+        if kindCT = 0 {
+            bOwnerT = String::fromStr("$blanket");
+            eligBT = if allowBlankets { filterBlanketOrigins(&st, &bOwnerT, &function, bOrigins, size(args), &arg0Tys, false) } else { [] };
+            if size(&eligBT) = 0 && size(singleFallbackOrigin(&st, &path, &function, cOrigins, &arg0Tys, false).bytes) = 0 {
+                return resolveMethodAssociatedWith(st, &path, arg0Ty, &function, cOrigins, bOrigins, hasRawC, true, size(args), &arg0Tys, false, allowBlankets);
+            };
+        };
+        inferred.push(arg0);
+        ai = 1;
+        while ai < size(args) [{ affirm ai >= 1; }] ~ {
+            st = inferExpr(st, get(args, ai));
+            if st.status != 0 { return st; };
+            inferred.push(clone(st.te));
+            ai = ai + 1;
+        };
+        ats = typesHeads(&inferred);
+        recvTy = if size(&ats) > 0 { get(&ats, 0) } else { 0 - 1 };
+        st = resolveMethodAssociatedWith(st, &path, recvTy, &function, cOrigins, bOrigins, hasRawC, true, size(&ats), &ats, false, allowBlankets);
+        if st.status != 0 { return st; };
+        assocFn = firstText(&st.names);
+    } else {
+        st = inferAll(st, args);
+        if st.status != 0 { return st; };
+        inferred = clone(st.tes);
+        ats = typesHeads(&inferred);
+        recvTy = if size(&ats) > 0 { get(&ats, 0) } else { 0 - 1 };
+        st = resolveMethodAssociatedWith(st, &path, recvTy, &function, cOrigins, bOrigins, hasRawC, true, size(&ats), &ats, false, allowBlankets);
+        if st.status != 0 { return st; };
+        assocFn = firstText(&st.names);
+    };
+    if isLocalAllocatorOp(&st, &assocFn) {
+        raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
+        return callLocalAllocatorScoped(st, assocFn, raw0, &inferred);
+    };
+    return callResolved(st, assocFn, &inferred);
+};
+
 // Trait::f(x) and Type::f(x) (traitCall)
 fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int>) -> St ~ {
     p5i7 = st.traitFns.lookupIndex(&path);
@@ -3503,99 +3682,43 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
         };
         return callResolved(st, implFn, &inferred);
     };
+    if path.eqStr("Self") && st.lexicalSelfTy >= 0 {
+        lexOwnerT = ownerHeadOfTy(&st, st.lexicalSelfTy);
+        if size(&lexOwnerT.bytes) > 0 {
+            cKeyS = assocKey(&lexOwnerT, &function);
+            cIdxS = st.assoc.lookupIndex(&cKeyS);
+            let rawCS: List<String> = if cIdxS >= 0 { clone(*st.assoc.valueRefAt(cIdxS)) } else { [] };
+            selfOrigins = filterSelfOrigins(&st, &lexOwnerT, &function, &rawCS, st.lexicalSelfTy, false);
+            bOwnerS = String::fromStr("$blanket");
+            bKeyS = assocKey(&bOwnerS, &function);
+            bIdxS = st.assoc.lookupIndex(&bKeyS);
+            let bOriginsS: List<String> = if bIdxS >= 0 { clone(*st.assoc.valueRefAt(bIdxS)) } else { [] };
+            return resolveAssociatedCallWith(st, lexOwnerT, function, &selfOrigins, &bOriginsS, true, args);
+        };
+        lexRes = resolve(&st, st.lexicalSelfTy);
+        if kindOf(&st, lexRes) = TyKind::Param {
+            pNameL = tyAt(&st, lexRes).name;
+            if st.defChecking && indexIn(&st.typeScope, &pNameL) >= 0 {
+                pownerL = parameterOwner(&pNameL);
+                st = inferAll(st, args);
+                if st.status != 0 { return st; };
+                inferredL = clone(st.tes);
+                atsL = typesHeads(&inferredL);
+                st = resolveAssociatedForArgs(st, &pownerL, &function, &atsL);
+                if st.status != 0 { return st; };
+                return callResolved(st, firstText(&st.names), &inferredL);
+            };
+        };
+    };
     if HashMap::contains(&st.types, &path) || HashMap::contains(&st.generics, &path) || isPrimitiveTypeName(&path) {
-        hasClosure = false;
-        for a in args { if isClosureExpr(&st, a) { hasClosure = true; }; };
-        assocFn = String::new();
-        inferred = [];
-        if hasClosure {
-            if size(args) > 0 && !isClosureExpr(&st, nth(args, 0)) {
-                st = inferExpr(st, nth(args, 0));
-                if st.status != 0 { return st; };
-                arg0 = clone(st.te);
-                st = zonk(st, teHead(&arg0));
-                arg0Tys = [st.ty];
-                st = resolveAssociatedForPrefix(st, &path, &function, size(args), &arg0Tys, true);
-                if st.status != 0 { return st; };
-                assocFn = firstText(&st.names);
-                deferCl = HashMap::contains(&st.templates, &assocFn) || size(lookupInheritedDefault(&st, &assocFn).bytes) > 0;
-                inferred.push(arg0);
-                ai = 1;
-                while ai < size(args) [{ affirm ai >= 1; }] ~ {
-                    a = get(args, ai);
-                    if deferCl && isClosureExpr(&st, a) {
-                        inferred.push(TE { node: a, types: [] });
-                    } else {
-                        st = inferExpr(st, a);
-                        if st.status != 0 { return st; };
-                        inferred.push(clone(st.te));
-                    };
-                    ai = ai + 1;
-                };
-            } else {
-                let emptyPre: List<Int> = [];
-                st = resolveAssociatedForPrefix(st, &path, &function, size(args), &emptyPre, true);
-                if st.status != 0 { return st; };
-                assocFn = firstText(&st.names);
-                if HashMap::contains(&st.templates, &assocFn) || size(lookupInheritedDefault(&st, &assocFn).bytes) > 0 {
-                    for a in args {
-                        if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
-                        else {
-                            st = inferExpr(st, a);
-                            if st.status != 0 { return st; };
-                            inferred.push(clone(st.te));
-                        };
-                    };
-                } else {
-                    st = inferAll(st, args);
-                    if st.status != 0 { return st; };
-                    inferred = clone(st.tes);
-                };
-            };
-        } else if size(args) > 1 {
-            st = inferExpr(st, nth(args, 0));
-            if st.status != 0 { return st; };
-            arg0 = clone(st.te);
-            st = zonk(st, teHead(&arg0));
-            arg0Tys = [st.ty];
-            cKeyT = assocKey(&path, &function);
-            cIdxT = st.assoc.lookupIndex(&cKeyT);
-            let cOriginsT: List<String> = if cIdxT >= 0 { clone(*st.assoc.valueRefAt(cIdxT)) } else { [] };
-            bOwnerT = String::fromStr("$blanket");
-            bKeyT = assocKey(&bOwnerT, &function);
-            bIdxT = st.assoc.lookupIndex(&bKeyT);
-            let bOriginsT: List<String> = if bIdxT >= 0 { clone(*st.assoc.valueRefAt(bIdxT)) } else { [] };
-            eligCT = filterConcreteOrigins(&st, &path, &function, &cOriginsT, size(args), &arg0Tys, false);
-            eligBT = if size(&eligCT) = 0 { filterBlanketOrigins(&st, &bOwnerT, &function, &bOriginsT, size(args), &arg0Tys, false) } else { [] };
-            if size(&eligCT) = 0 && size(&eligBT) = 0 && size(singleFallbackOrigin(&st, &path, &function, &cOriginsT, &arg0Tys, false).bytes) = 0 {
-                return resolveAssociatedForPrefix(st, &path, &function, size(args), &arg0Tys, true);
-            };
-            inferred.push(arg0);
-            ai = 1;
-            while ai < size(args) [{ affirm ai >= 1; }] ~ {
-                st = inferExpr(st, get(args, ai));
-                if st.status != 0 { return st; };
-                inferred.push(clone(st.te));
-                ai = ai + 1;
-            };
-            ats = typesHeads(&inferred);
-            st = resolveAssociatedForArgs(st, &path, &function, &ats);
-            if st.status != 0 { return st; };
-            assocFn = firstText(&st.names);
-        } else {
-            st = inferAll(st, args);
-            if st.status != 0 { return st; };
-            inferred = clone(st.tes);
-            ats = typesHeads(&inferred);
-            st = resolveAssociatedForArgs(st, &path, &function, &ats);
-            if st.status != 0 { return st; };
-            assocFn = firstText(&st.names);
-        };
-        if isLocalAllocatorOp(&st, &assocFn) {
-            raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
-            return callLocalAllocatorScoped(st, assocFn, raw0, &inferred);
-        };
-        return callResolved(st, assocFn, &inferred);
+        cKeyT = assocKey(&path, &function);
+        cIdxT = st.assoc.lookupIndex(&cKeyT);
+        let cOriginsT: List<String> = if cIdxT >= 0 { clone(*st.assoc.valueRefAt(cIdxT)) } else { [] };
+        bOwnerT = String::fromStr("$blanket");
+        bKeyT = assocKey(&bOwnerT, &function);
+        bIdxT = st.assoc.lookupIndex(&bKeyT);
+        let bOriginsT: List<String> = if bIdxT >= 0 { clone(*st.assoc.valueRefAt(bIdxT)) } else { [] };
+        return resolveAssociatedCallWith(st, path, function, &cOriginsT, &bOriginsT, true, args);
     };
     if st.defChecking && indexIn(&st.typeScope, &path) >= 0 {
         powner = parameterOwner(&path);
