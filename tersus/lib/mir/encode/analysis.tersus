@@ -6,7 +6,7 @@ import std::map::map { HashMap, findEntryMap };
 import std::set::set { HashSet };
 import data::codec::codec { Token };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
-import data::intrinsics::intrinsics { mirIntrinsicFromWord, isWorldReaderIntrinsic };
+import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicFromWord, isWorldReaderIntrinsic };
 import data::meta::meta { LocalKind, FnKind, mirModelAttr };
 import mir::abi::selected { SelectedBinding };
 import mir::full::full { FullProgram };
@@ -19,10 +19,10 @@ import mir::copies::keys { sameTokens, copyFind };
 import mir::support::order { sortedOrder, intAt };
 import mir::analysis::rows { RefStepVal, parseRefSteps, operandLocalAt, operandLocalTok, blockTermLine, termSuccessors, ParsedCall, parseCallTerm, rvalueOperands };
 import mir::analysis::liveness { LocalLiveTransfer, LocalBlockLiveness, addLocalUse, localStmtTransfer, localLiveBlock, solveLocalLiveness, bitSetToIdSet };
-import mir::encode::wire { splitListItems, splitNameValue, splitStatementAt, splitTermItems, splitTermView, splitValidationAt, splitWithoutAscription };
+import mir::encode::wire { mayDivergeInBase, splitListItems, splitNameValue, splitStatementAt, splitTermItems, splitTermView, splitValidationAt, splitWithoutAscription };
 import mir::encode::types { SharedEnvData, buildSharedEnvData, splitEnvLookup };
 import mir::analysis::fninfo { StorageInfo, FnInfo, FnTable, LocalInfo, SplitEnv, fnTableContains, fnTableIndex, lookupSplitOldLocal, parseFnInfo, splitEnvOf };
-import mir::analysis::types { TypeTable, TypeDeclInfo, referenceType, isMutRef, unref, scalarType, listElement, boxContent, fieldsOfRef, fieldPaths, holdsInteriorMut, holdsMutRef, holdsRef, holdsRefStored, holdsSharedInteriorMut, isDynMutHolderTy, tupleElemTypes, typeContainsReferences, listHasString };
+import mir::analysis::types { TypeTable, TypeDeclInfo, referenceType, isMutRef, unref, scalarType, listElement, boxContent, fieldsOfRef, fieldPaths, holdsInteriorMut, holdsMutRef, holdsRef, holdsRefStored, holdsSharedInteriorMut, isDynMutHolderTy, tupleElemTypes, typeContainsReferences, typeMayMutate, listHasString };
 import mir::encode::candidates { candidateBlockOrder };
 pub import mir::encode::candidates { CandidateMember, CandidatePassResult, candidateMemberLookup, candidateModelled, candidatePlaces };
 
@@ -1729,11 +1729,22 @@ fn statementRvaluePos(line: &List<Token>) -> Int ~ {
     if wordIs(line, 0, "assignref") { return stepsEnd(line, 2); };
     return 0 - 1;
 };
+fn isWorldWriterIntrinsic(op: MirIntrinsic) -> Bool [{ }] [{ }] {
+    return op is MirIntrinsic::WriteByte
+        || op is MirIntrinsic::WriteError
+        || op is MirIntrinsic::WriteBytes
+        || op is MirIntrinsic::WriteErrorBytes
+        || op is MirIntrinsic::CellBorrowMut
+        || op is MirIntrinsic::CellReplace;
+};
 fn readsStatement(includeAlloc: Bool, line: &List<Token>) -> Bool ~ {
     rvPos = statementRvaluePos(line);
     if rvPos < 0 || !wordIs(line, rvPos, "listop") || rvPos + 1 >= size(line) { return false; };
     op = mirIntrinsicFromWord(&get(line, rvPos + 1).text);
-    if op is Option::Some { return isWorldReaderIntrinsic((op as Option::Some).value, includeAlloc); };
+    if op is Option::Some {
+        opv = (op as Option::Some).value;
+        return isWorldReaderIntrinsic(opv, includeAlloc) || (!includeAlloc && isWorldWriterIntrinsic(opv));
+    };
     return false;
 };
 fn collectConstantFns(ts: &List<Token>, at: Int, out: List<String>) -> List<String> ~ {
@@ -1833,7 +1844,7 @@ fn addWorldReaderInfo(
     acc: WorldReadersAcc
 ) -> WorldReadersAcc ~ {
     dispatch = dispatchEnvOf(info);
-    direct = unknownDispatch(defs, info, &dispatch, fnNames);
+    direct = unknownDispatch(defs, info, &dispatch, fnNames) || (!includeAlloc && info.meta.kind = FnKind::ExternFn);
     if !direct {
         for blk in &info.blocks {
             n = size(&blk.lines);
@@ -1926,6 +1937,109 @@ fn readersOfInput(prog: &FullProgram) -> HashSet<String> ~ {
 };
 fn inputReadersOf(prog: &FullProgram) -> HashSet<String> ~ {
     return worldReadersBy(prog, false);
+};
+fn paramHasMutRefAt(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo, idx: Int) -> Bool ~ {
+    if idx < 0 || idx >= size(&fnInfo.params) { return false; };
+    p = get(&fnInfo.params, idx);
+    li = fnInfo.locals.lookupIndex(&p);
+    if li < 0 { return true; };
+    return typeMayMutate(storage, table, &(*fnInfo.locals.valueRefAt(li)).ty);
+};
+fn fnInfoHasMutRefParam(storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
+    for i in 0..size(&fnInfo.params) {
+        if paramHasMutRefAt(storage, table, fnInfo, i) { return true; };
+    };
+    return false;
+};
+fn stubParamIsMut(stub: &FnInfo, idx: Int) -> Bool ~ {
+    if idx < 0 || idx >= size(&stub.params) { return false; };
+    p = get(&stub.params, idx);
+    if intListHas(&stub.mutBorrowed, p) { return true; };
+    li = stub.locals.lookupIndex(&p);
+    return li >= 0 && isMutRef(&(*stub.locals.valueRefAt(li)).ty);
+};
+fn targetHasHiddenUpdateCap(storage: &StorageInfo, table: &TypeTable, stub: &FnInfo, target: &FnInfo) -> Bool ~ {
+    for w in &target.specWrites {
+        if !listHasString(&stub.specWrites, w) { return true; };
+    };
+    for mp in &target.specMutParams {
+        if !listHasString(&stub.specMutParams, mp) { return true; };
+    };
+    for i in 0..size(&target.params) {
+        if !stubParamIsMut(stub, i) {
+            tp = get(&target.params, i);
+            if intListHas(&target.mutBorrowed, tp) || paramHasMutRefAt(storage, table, target, i) {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+fn fnInfoHasLocalUpdateCap(fnInfo: &FnInfo) -> Bool ~ {
+    return size(&fnInfo.specWrites) > 0 || size(&fnInfo.specMutParams) > 0 || size(&fnInfo.mutBorrowed) > 0;
+};
+fn mutRefParamFnsOf(baseArena: &List<AstNode>, storage: &StorageInfo, table: &TypeTable, fns: &FnTable) -> HashSet<String> ~ {
+    let direct: HashSet<String> = HashSet::new();
+    nFns = size(&fns.items);
+    for i in 0..nFns {
+        info = &get(fns.items, i);
+        if fnInfoHasMutRefParam(storage, table, info) {
+            direct.insertBorrowed(&(*info).name);
+        };
+    };
+    let stubSeeds: HashSet<String> = HashSet::new();
+    for i in 0..nFns {
+        info = &get(fns.items, i);
+        if (*info).meta.kind = FnKind::TraitStub {
+            stubImpure = false;
+            hasHiddenCap = false;
+            for target in &(*info).meta.dispatchTargets {
+                tfi = fnTableIndex(fns, target);
+                if tfi < 0 || tfi >= nFns {
+                    stubImpure = true;
+                    hasHiddenCap = true;
+                } else {
+                    tInfo = &get(fns.items, tfi);
+                    if direct.contains(target) || fnInfoHasLocalUpdateCap(tInfo) {
+                        stubImpure = true;
+                        if targetHasHiddenUpdateCap(storage, table, info, tInfo) {
+                            hasHiddenCap = true;
+                        };
+                    };
+                    if mayDivergeInBase(baseArena, tInfo) {
+                        stubImpure = true;
+                        if !mayDivergeInBase(baseArena, info) {
+                            hasHiddenCap = true;
+                        };
+                    };
+                };
+            };
+            if stubImpure {
+                direct.insertBorrowed(&(*info).name);
+                if hasHiddenCap {
+                    stubSeeds.insertBorrowed(&(*info).name);
+                };
+            };
+        };
+    };
+    if stubSeeds.size() > 0 {
+        let nodes: List<WorldReaderNode> = [];
+        for i in 0..nFns {
+            info = &get(fns.items, i);
+            deps = functionsNamed(info);
+            if (*info).meta.kind = FnKind::TraitStub {
+                for target in &(*info).meta.dispatchTargets { deps.push(clone(target)); };
+            };
+            nodes.push(WorldReaderNode { name: clone((*info).name), deps: deps });
+        };
+        propagated = closeWorldReaders(stubSeeds, &nodes);
+        for i in 0..propagated.size() {
+            if i < propagated.size() {
+                direct.insertBorrowed(propagated.elementRef(i));
+            };
+        };
+    };
+    return direct;
 };
 fn sortedStrings(items: &HashSet<String>) -> List<String> ~ {
     n = items.size();
