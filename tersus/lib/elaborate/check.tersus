@@ -13,7 +13,7 @@ import elaborate::builtins { builtinPrimAt };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, builtinHead, coerce, head, inScope, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild };
 import elaborate::checkghost { checkGhostStmts, isGhostTy };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, ctorInfoRef, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, invariantDestructureError, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
-import elaborate::dyn { isDynBoxTy, isDynRefTy };
+import elaborate::dyn { isDynBoxTy, isDynRefMutTy, isDynRefTy, tyMayHoldMutDyn };
 import elaborate::expr { derefExpr, freshElementType, hasDynOrConvertExpr, inferAssignLhs, inferExpected, inferExpr, listBuilt, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitBuiltinCall, emitCall, emitVar };
 import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, checkRichMatchStatement, checkWhileLetStatement, isFlatMatchArms, isFlatPatternNode, runWhileLetTrialRound, stmtsStructurallyExit, stmtStructurallyExits };
@@ -588,7 +588,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
                         if st.ctor.imported { privField = firstPrivateField(&st.ctor); };
                     };
                     disBase = baseNameOf(&dName).toString();
-                    if size(&privField.bytes) > 0 && !(st.inDynInternal && (protocolIs(&st, "Box", &disBase) || protocolIs(&st, "DynBox", &disBase) || protocolIs(&st, "DynRef", &disBase))) {
+                    if size(&privField.bytes) > 0 && !(st.inDynInternal && (protocolIs(&st, "Box", &disBase) || protocolIs(&st, "DynBox", &disBase) || protocolIs(&st, "DynRef", &disBase) || protocolIs(&st, "DynRefMut", &disBase))) {
                         return typeError(st, catStrings(catSStr(catStrS("cannot dissolve ", clone(dName)), " because field "), catSStr(privField, " is private")));
                     };
                 };
@@ -839,7 +839,7 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
         return typeError(st, catSStr(clone(name), " is lent by its with block and cannot be assigned inside it"));
     };
     existing = scopeLookup(st, &name);
-    if existing >= 0 && (isDynBoxTy(&st, existing) || isDynRefTy(&st, existing) || hasDynOrConvertExpr(&st, e) || listBuilt(&st, e)) {
+    if existing >= 0 && (isDynBoxTy(&st, existing) || isDynRefTy(&st, existing) || isDynRefMutTy(&st, existing) || hasDynOrConvertExpr(&st, e) || listBuilt(&st, e)) {
         st = inferExpected(st, catStrS("assignment to ", clone(name)), existing, e, false);
     } else {
         st = inferExpr(st, e);
@@ -3094,13 +3094,20 @@ fn checkWriteTargets(st: St, name: &String, params: &List<String>, ptys: &List<I
         dot = indexOfByte(w, 46);
         if dot >= 0 && dot < size(w.bytes) { root = w.slice(0, dot); field = w.slice(dot + 1, size(w.bytes)); };
         at = indexIn(params, &root);
-        if at < 0 || at >= size(ptys) || kindOf(st, get(ptys, at)) != TyKind::MutRef {
-            return typeError(st, catSStr(catStrings(catSStr(catStrS("writes(", clone(w)), ") in "), clone(name)), " does not name an update parameter (&mut T) of the function"));
+        isMutRefP = at >= 0 && at < size(ptys) && kindOf(st, get(ptys, at)) = TyKind::MutRef;
+        isDynMutP = at >= 0 && at < size(ptys) && isDynRefMutTy(&st, get(ptys, at));
+        if !isMutRefP && !isDynMutP {
+            return typeError(st, catSStr(catStrings(catSStr(catStrS("writes(", clone(w)), ") in "), clone(name)), " does not name an update parameter (&mut T or DynRefMut<I>) of the function"));
         };
         if dot >= 0 {
-            st = readField(st, String::new(), &field, argAt(st, get(ptys, at), 0));
-            if st.status != 0 { return st; };
-            pr4a47 = st.ty; dP4v48 = zonk(&mut st, pr4a47);
+            if isDynMutP {
+                return typeError(st, catSStr(catStrings(catSStr(catStrS("writes(", clone(w)), ") in "), clone(name)), " cannot name a field of DynRefMut"));
+            };
+            if at >= 0 && at < size(ptys) {
+                st = readField(st, String::new(), &field, argAt(st, get(ptys, at), 0));
+                if st.status != 0 { return st; };
+                pr4a47 = st.ty; dP4v48 = zonk(&mut st, pr4a47);
+            };
         };
     };
     return st;
@@ -3111,10 +3118,12 @@ fn bindOldParams(st: St, params: &List<String>, ptys: &List<Int>) -> St ~ {
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
         if kindOf(st, get(ptys, i)) = TyKind::MutRef {
             oldMap.insert(clone(get(params, i)), unrefOf(st, get(ptys, i)));
+        } else if isDynRefMutTy(&st, get(ptys, i)) {
+            oldMap.insert(clone(get(params, i)), get(ptys, i));
         };
         i = i + 1;
     };
-    st.oldParams = oldMap; return st;
+    st.contractParams.old = oldMap; return st;
 };
 
 // The body sees its parameters and the functions known at the top, itself among them (checkFunction)
@@ -3157,7 +3166,7 @@ fn checkFunctionBody(
     st.typeOutlives = savedOutsTyOut;
     if st.status != 0 { return st; };
     outsNode = st.nid;
-    st.scopes = paramScope; stu56 = HashMap::new(); st.oldParams = stu56;
+    st.scopes = paramScope; stu56 = HashMap::new(); st.contractParams.old = stu56;
     if size(writes) > 0 && HashSet::contains(&st.defState.traitWrappers, name) { stu57 = []; st.writes = stu57; };
     st = pushScope(st);
     entryLtBounds = clone(st.lifetimeOutlives);
@@ -3257,7 +3266,7 @@ fn checkFunctionBody(
 };
 fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: Int, body: Int) -> St ~ {
     if st.curLine > 0 { st.declSpans.insertIfAbsent(clone(name), Span { line: st.curLine, col: st.curCol }); };
-    outerOldParams = mem::replace(&mut st.oldParams, HashMap::new());
+    outerOldParams = mem::replace(&mut st.contractParams.old, HashMap::new());
     FnSig { params: params, ptys: ptys, rty: rty, sizes: sizes, types: types, writes: writes, froms: froms } = fs;
     outerRegion = st.currentRegion;
     outerFnLtOut = clone(st.lifetimeOutlives);
@@ -3364,7 +3373,14 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     outerPackElements = mem::replace(&mut st.packElements, []);
     outerPackElementTexts = mem::replace(&mut st.packElementTexts, []);
     outerReadOnly = mem::replace(&mut st.readOnly, readOnly);
+    let mutHolders: List<String> = [];
+    for mhi in 0..size(&params) {
+        if mhi < size(&ptys) && kindOf(&st, get(&ptys, mhi)) != TyKind::Ref && kindOf(&st, get(&ptys, mhi)) != TyKind::MutRef && tyMayHoldMutDyn(&st, get(&ptys, mhi)) {
+            mutHolders.push(clone(get(&params, mhi)));
+        };
+    };
     outerMut = mem::replace(&mut st.mutParams, clone(mutParams));
+    outerMutHolders = mem::replace(&mut st.contractParams.mutHolders, mutHolders);
     outerWrites = mem::replace(&mut st.writes, clone(writes));
     outerAliasNames = mem::replace(&mut st.aliasNames, []);
     outerAliasPlaces = mem::replace(&mut st.aliasPlaces, []);
@@ -3399,7 +3415,7 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     stu55 = clone(paramScope);
     outerScopes = mem::replace(&mut st.scopes, stu55);
     st = checkFunctionBody(st, name, isTopFn, bodyStart, &params, &ptys, rty, &realSizes, &types, &writes, paramScope, ins, outs, term, body);
-    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeScope = outerFnLtScope; st.paramLifetimes = outerParamLifetimes; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.oldParams = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
+    st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeScope = outerFnLtScope; st.paramLifetimes = outerParamLifetimes; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.contractParams.old = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.contractParams.mutHolders = outerMutHolders; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
     if st.status = 0 { st.names = from; };
     return st;
 };

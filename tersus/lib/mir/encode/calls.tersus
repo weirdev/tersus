@@ -1,10 +1,10 @@
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
-import data::ast::ast { AstBody, AstBuiltin, AstName, AstNames, AstNode, AstProof, AstProofs, AstRel, AstStatement, AstStatements, AstTermination, AstValidation, AstValidations, AstValue, astRelFromWord };
+import data::ast::ast { AstBuiltin, AstNode, AstRel, AstStatement, AstStatements, AstTermination, AstValidation, AstValue, astRelFromWord };
 import data::intrinsics::intrinsics { AstPrim, astPrimProofName };
 import data::meta::meta { LocalKind, FnKind, defaultFnMeta, mirModelAttr };
-import data::codec::codec { closureModeConsumes, ClosureMode, Token, closureModeTag, parseInt };
+import data::codec::codec { closureModeConsumes, ClosureMode, Token, closureModeTag, dynTypeTag, parseInt };
 import data::defs::defs { parseRegionAllocCall };
 import data::validator::validator { ExecutionStep, ValidatorBuiltin, ValueRef, fnBuiltin, fnSymbol };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
@@ -14,9 +14,9 @@ import mir::full::tokens {
     paramEnd, quotedAt, refInnerAt, refPrefixLen, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs
 };
 import mir::copies::keys { copyFind, sameTokens };
-import mir::instances::names { instanceNameAt };
+import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::pack::proofs { PackTerm };
-import mir::analysis::rows { operandLocalTok };
+import mir::analysis::rows { operandLocalAt, rvalueOperands,  operandLocalTok };
 import mir::encode::analysis { HeldParam, heldParams, identityResult, intListHas, nonEmptyInvariants };
 import mir::encode::checks { FnConversion, callNamesOf, dynProgramCheckInit, fnConversions, localTypeOf, reachesNameGraph };
 import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
@@ -27,18 +27,19 @@ import mir::encode::contracts {
 import mir::encode::loops { exprOperand, mayDivergeFn, remapProofCallEnv, terminationAt };
 import mir::encode::notes { maybeWithNote, tagStepsContext };
 import mir::encode::pointersteps { pointerStatement };
-import mir::encode::proofbuilders { mkAssert, mkAtom, mkBool, mkInt, mkPrimApp, mkPrimOp, mkRel };
-import mir::encode::proofs { refOperandTokens };
+import mir::encode::proofbuilders { mkApp, mkAssert, mkAtom, mkAtomStr, mkBool, mkInt, mkOld, mkPrimApp, mkPrimOp, mkRel };
+import mir::encode::proofs { ProofResult, proofOperand, proofValue, refOperandTokens };
 import mir::encode::references {
     CallProofResult, HeldLocalEntry, HeldOutput, PostLocalEntry, PostOutput, RefContext,
     badCallProof, lookupNamedParamLocal, lookupParamIndex, paramNameLocalsOf, replacePlace
 };
 import mir::encode::sequence { applyStep, firstSteps, getSteps, popSteps, pushSteps, setSteps };
 import mir::encode::recipes { instantiateRecipe };
+import mir::encode::specs { dynSingleSlotBlockClauses };
 import mir::encode::sequencefacts { proofBuiltin };
 import mir::encode::types {
     BlanketStubSpec, BoxedLoanInfo, ProgramEnv, SharedEnvData, SuffixFnEntry, TypeDeclInfo, TypeTable, baseNameOf, boxContent, boxedLoan, buildTypeTable,
-    fieldTypeLookup, fieldsOfRef, fnIsUpdateCapable, holdsRefStored, listElement, listHasString, pushDeclFields, splitEnvLookup, tupleElemTypes, unref, variantFamily
+    fieldTypeLookup, fieldsOfRef, fnIsUpdateCapable, holdsMutRef, holdsRefStored, isDynMutHolderTy, listElement, listHasString, pushDeclFields, splitEnvLookup, tupleElemTypes, unref, variantFamily
 };
 import mir::encode::variants { argumentVariantRequirement, narrowedValueParam, narrowedVariantType, requireNarrowedProofArgs };
 import mir::encode::wire {
@@ -596,13 +597,72 @@ struct FnTermResult { pub ok: Bool, pub ty: List<Token>, pub id: Int, pub isRel:
 fn badFnTerm(extra: List<AstNode>, pos: Int) -> FnTermResult ~ {
     return FnTermResult { ok: false, ty: [], id: 0 - 1, isRel: false, next: pos, extra: extra };
 };
-fn parseFnClauseTerm(
+fn dynStripTypeArgs(s: &String) -> (String, String) ~ {
+    lt = s.find(toByte(60), 0);
+    n = size(&s.bytes);
+    if lt > 0 && n > lt + 1 && get(&s.bytes, n - 1) = toByte(62) {
+        return (s.slice(0, lt), s.slice(lt + 1, n - 1));
+    };
+    return (clone(*s), String::new());
+};
+
+fn dynResolveConcreteQueryFn(functions: &FnTable, selfTy: &List<Token>, qKey: &String) -> (Bool, String, List<Token>) ~ {
+    nQ = size(&qKey.bytes);
+    cAt = 0 - 1;
+    qi = 0;
+    while qi + 1 < nQ [{ affirm qi >= 0; }] shrinks nQ - qi {
+        if get(&qKey.bytes, qi) = toByte(58) && get(&qKey.bytes, qi + 1) = toByte(58) {
+            cAt = qi;
+        };
+        qi = qi + 1;
+    };
+    if cAt < 0 || cAt + 2 >= nQ { return (false, String::new(), []); };
+    trPart = qKey.slice(0, cAt);
+    mPart = qKey.slice(cAt + 2, nQ);
+    owner = renderCopyType(selfTy, 0, true);
+    exact = "<".concatString(&owner).concatStr(" as ").concat(&trPart).concatStr(">::").concat(&mPart);
+    fi = fnTableIndex(functions, &exact);
+    if fi >= 0 && fi < size(&functions.items) {
+        cf = &get(functions.items, fi);
+        return (true, clone((*cf).name), clone((*cf).retType));
+    };
+    (ownBase, ownArgs) = dynStripTypeArgs(&owner);
+    (trBase, trArgs) = dynStripTypeArgs(&trPart);
+    if size(&ownArgs.bytes) > 0 {
+        monoExact = "<".concatString(&ownBase).concatStr(" as ").concat(&trPart).concatStr(">::").concat(&mPart).concatStr("[").concat(&ownArgs).concatStr("]");
+        fi2 = fnTableIndex(functions, &monoExact);
+        if fi2 >= 0 && fi2 < size(&functions.items) {
+            cf2 = &get(functions.items, fi2);
+            return (true, clone((*cf2).name), clone((*cf2).retType));
+        };
+        monoBase = "<".concatString(&ownBase).concatStr(" as ").concat(&trBase).concatStr(">::").concat(&mPart).concatStr("[").concat(&ownArgs).concatStr("]");
+        fi3 = fnTableIndex(functions, &monoBase);
+        if fi3 >= 0 && fi3 < size(&functions.items) {
+            cf3 = &get(functions.items, fi3);
+            return (true, clone((*cf3).name), clone((*cf3).retType));
+        };
+    };
+    if size(&trArgs.bytes) > 0 {
+        baseTry = "<".concatString(&owner).concatStr(" as ").concat(&trBase).concatStr(">::").concat(&mPart);
+        fi4 = fnTableIndex(functions, &baseTry);
+        if fi4 >= 0 && fi4 < size(&functions.items) {
+            cf4 = &get(functions.items, fi4);
+            return (true, clone((*cf4).name), clone((*cf4).retType));
+        };
+    };
+    return (false, String::new(), []);
+};
+
+fn parseFnClauseTermWith(
     base: &List<AstNode>,
     storage: &StorageInfo,
     env: &HashMap<String, List<Token>>,
     toks: &List<FnClauseTok>,
     pos: Int,
-    extra: List<AstNode>
+    extra: List<AstNode>,
+    concreteSelf: &List<Token>,
+    functions: &FnTable,
+    inEnsures: Bool
 ) -> FnTermResult ~ {
     n = size(toks);
     if pos < 0 || pos >= n { return badFnTerm(extra, pos); };
@@ -614,6 +674,94 @@ fn parseFnClauseTerm(
         ty = env.lookup(&t1.text, []);
         built = mkAtom(base, extra, clone(t1.text));
         return FnTermResult { ok: true, ty: ty, id: built.id, isRel: false, next: pos + 2, extra: built.extra };
+    };
+    if t0.text.eqStr("old") && pos + 1 < n {
+        t1 = get(toks, pos + 1);
+        if t1.isWord { return badFnTerm(extra, pos); };
+        if size(concreteSelf) > 0 {
+            envIdx = env.lookupIndex(&t1.text);
+            if envIdx < 0 { return badFnTerm(extra, pos); };
+            ty = clone(*env.valueRefAt(envIdx));
+            built = mkOld(base, extra, clone(t1.text));
+            return FnTermResult { ok: true, ty: ty, id: built.id, isRel: false, next: pos + 2, extra: built.extra };
+        };
+        builtE = mkAtomStr(base, extra, "$dyn_pre_state");
+        return FnTermResult { ok: true, ty: [word(String::fromStr("int"))], id: builtE.id, isRel: false, next: pos + 2, extra: builtE.extra };
+    };
+    if t0.text.eqStr("deref") {
+        inner = parseFnClauseTermWith(base, storage, env, toks, pos + 1, extra, concreteSelf, functions, inEnsures);
+        if !inner.ok { return inner; };
+        uTy = unref(&inner.ty);
+        dArgs = [inner.id];
+        built = mkPrimOp(base, inner.extra, AstPrim::DerefOf, &dArgs);
+        return FnTermResult { ok: true, ty: uTy, id: built.id, isRel: false, next: inner.next, extra: built.extra };
+    };
+    if t0.text.eqStr("qapp") && pos + 2 < n {
+        t1 = get(toks, pos + 1);
+        t2 = get(toks, pos + 2);
+        if t1.isWord || !t2.isWord { return badFnTerm(extra, pos); };
+        arP = parseInt(&t2.text);
+        if arP.out is Option::None { return badFnTerm(extra, pos); };
+        arity = (arP.out as Option::Some).value;
+        if arity < 1 { return badFnTerm(extra, pos); };
+        qKey = clone(t1.text);
+        curPos = pos + 3;
+        curExtra = extra;
+        selfIsOld = curPos < n && get(toks, curPos).isWord && get(toks, curPos).text.eqStr("old");
+        selfRes = parseFnClauseTermWith(base, storage, env, toks, curPos, curExtra, concreteSelf, functions, inEnsures);
+        if !selfRes.ok { return selfRes; };
+        curPos = selfRes.next;
+        curExtra = selfRes.extra;
+        let restIds: List<Int> = [];
+        for ai in 1..arity {
+            ar = parseFnClauseTermWith(base, storage, env, toks, curPos, curExtra, concreteSelf, functions, inEnsures);
+            if !ar.ok { return ar; };
+            restIds.push(ar.id);
+            curPos = ar.next;
+            curExtra = ar.extra;
+        };
+        if size(concreteSelf) > 0 {
+            (foundQ, qFnName, qRetTy) = dynResolveConcreteQueryFn(functions, concreteSelf, &qKey);
+            if foundQ {
+                fnAtom = mkAtom(base, curExtra, qFnName);
+                let cArgs: List<Int> = [selfRes.id];
+                for rid in &restIds { cArgs.push(rid); };
+                builtC = mkApp(base, fnAtom.extra, fnAtom.id, &cArgs);
+                return FnTermResult { ok: true, ty: qRetTy, id: builtC.id, isRel: false, next: curPos, extra: builtC.extra };
+            };
+            seqV = storage.sequenceTraitName.asStr();
+            isSeqTr = size(&storage.sequenceTraitName.bytes) > 0 && qKey.startsWith(seqV) && (qKey.endsWith("::size") || qKey.endsWith("::atSpec"));
+            if isSeqTr && arity = 1 && qKey.endsWith("::size") && isSizedContractType(storage, concreteSelf) {
+                szArgs = [selfRes.id];
+                builtS = mkPrimOp(base, curExtra, AstPrim::Size, &szArgs);
+                return FnTermResult { ok: true, ty: [word(String::fromStr("int"))], id: builtS.id, isRel: false, next: curPos, extra: builtS.extra };
+            };
+            if isSeqTr && arity = 2 && qKey.endsWith("::atSpec") && isSizedContractType(storage, concreteSelf) && size(&restIds) = 1 {
+                let elemTyS: List<Token> = [];
+                if wordIs(concreteSelf, 0, "list") && size(concreteSelf) > 1 {
+                    elemTyS = sliceTokens(concreteSelf, 1, size(concreteSelf));
+                } else if wordIs(concreteSelf, 0, "array") && size(concreteSelf) > 2 {
+                    elemTyS = sliceTokens(concreteSelf, 1, typeEnd(concreteSelf, 1));
+                } else if wordIs(concreteSelf, 0, "named") && size(concreteSelf) > 4 && wordIs(concreteSelf, 3, "type") {
+                    elemTyS = sliceTokens(concreteSelf, 4, typeEnd(concreteSelf, 4));
+                };
+                if size(&elemTyS) > 0 {
+                    gArgs = [selfRes.id, get(&restIds, 0)];
+                    builtG = mkPrimOp(base, curExtra, AstPrim::Get, &gArgs);
+                    return FnTermResult { ok: true, ty: elemTyS, id: builtG.id, isRel: false, next: curPos, extra: builtG.extra };
+                };
+            };
+            return badFnTerm(curExtra, curPos);
+        };
+        stAtomName = if selfIsOld || !inEnsures { "$dyn_pre_state" } else { "$dyn_post_state" };
+        kInt = mkInt(base, curExtra, dynTypeTag(&qKey));
+        stAtom = mkAtomStr(base, kInt.extra, stAtomName);
+        let qArgsE: List<Int> = [kInt.id, stAtom.id];
+        for rid in &restIds { qArgsE.push(rid); };
+        builtQ = mkPrimOp(base, stAtom.extra, AstPrim::DynQuery, &qArgsE);
+        seqV2 = storage.sequenceTraitName.asStr();
+        resTyQ = if size(&storage.sequenceTraitName.bytes) > 0 && qKey.startsWith(seqV2) && qKey.endsWith("::size") { [word(String::fromStr("int"))] } else { [word(String::fromStr("$any"))] };
+        return FnTermResult { ok: true, ty: resTyQ, id: builtQ.id, isRel: false, next: curPos, extra: builtQ.extra };
     };
     if t0.text.eqStr("int") && pos + 1 < n {
         t1 = get(toks, pos + 1);
@@ -635,30 +783,34 @@ fn parseFnClauseTerm(
         t2 = get(toks, pos + 2);
         if !t1.isWord || !t2.isWord { return badFnTerm(extra, pos); };
         if t1.text.eqStr("Size") && t2.text.eqStr("1") {
-            arg = parseFnClauseTerm(base, storage, env, toks, pos + 3, extra);
+            arg = parseFnClauseTermWith(base, storage, env, toks, pos + 3, extra, concreteSelf, functions, inEnsures);
             if !arg.ok || !isSizedContractType(storage, &arg.ty) { return badFnTerm(arg.extra, arg.next); };
             sizeArgs = [arg.id];
             built = mkPrimOp(base, arg.extra, AstPrim::Size, &sizeArgs);
             return FnTermResult { ok: true, ty: [word(String::fromStr("int"))], id: built.id, isRel: false, next: arg.next, extra: built.extra };
         };
         if t2.text.eqStr("2") {
-            lhs = parseFnClauseTerm(base, storage, env, toks, pos + 3, extra);
+            lhs = parseFnClauseTermWith(base, storage, env, toks, pos + 3, extra, concreteSelf, functions, inEnsures);
             if !lhs.ok { return lhs; };
-            rhs = parseFnClauseTerm(base, storage, env, toks, lhs.next, lhs.extra);
+            rhs = parseFnClauseTermWith(base, storage, env, toks, lhs.next, lhs.extra, concreteSelf, functions, inEnsures);
             if !rhs.ok { return rhs; };
-            if !sameTokens(&lhs.ty, &rhs.ty) { return badFnTerm(rhs.extra, rhs.next); };
-            isInt = size(&lhs.ty) = 1 && wordIs(&lhs.ty, 0, "int");
-            isBool = size(&lhs.ty) = 1 && wordIs(&lhs.ty, 0, "bool");
+            lhsAny = size(&lhs.ty) = 1 && wordIs(&lhs.ty, 0, "$any");
+            rhsAny = size(&rhs.ty) = 1 && wordIs(&rhs.ty, 0, "$any");
+            if !lhsAny && !rhsAny && !sameTokens(&lhs.ty, &rhs.ty) { return badFnTerm(rhs.extra, rhs.next); };
+            effTy = if lhsAny { &rhs.ty } else { &lhs.ty };
+            bothAny = lhsAny && rhsAny;
+            isInt = size(effTy) = 1 && wordIs(effTy, 0, "int");
+            isBool = size(effTy) = 1 && wordIs(effTy, 0, "bool");
             relOpt = astRelFromWord(&t1.text);
             if relOpt is Option::Some {
                 rel = (relOpt as Option::Some).value;
-                if isInt || (isBool && (rel = AstRel::Eq || rel = AstRel::NotEq || rel = AstRel::Identity || rel = AstRel::NotIdentity)) {
+                if isInt || ((isBool || lhsAny || rhsAny) && (rel = AstRel::Eq || rel = AstRel::NotEq)) || rel = AstRel::Identity || rel = AstRel::NotIdentity {
                     built = mkRel(base, rhs.extra, rel, lhs.id, rhs.id);
                     return FnTermResult { ok: true, ty: [word(String::fromStr("bool"))], id: built.id, isRel: true, next: rhs.next, extra: built.extra };
                 };
                 return badFnTerm(rhs.extra, rhs.next);
             };
-            if isInt && (t1.text.eqStr("Plus") || t1.text.eqStr("Minus") || t1.text.eqStr("Times")) {
+            if isInt && !bothAny && (t1.text.eqStr("Plus") || t1.text.eqStr("Minus") || t1.text.eqStr("Times")) {
                 binArgs = [lhs.id, rhs.id];
                 built = mkPrimApp(base, rhs.extra, &t1.text, &binArgs);
                 return FnTermResult { ok: true, ty: [word(String::fromStr("int"))], id: built.id, isRel: false, next: rhs.next, extra: built.extra };
@@ -669,16 +821,32 @@ fn parseFnClauseTerm(
     return badFnTerm(extra, pos);
 };
 
-struct FnClausesSpec { pub ok: Bool, pub items: List<Int>, pub extra: List<AstNode> };
-fn parseOneFnClause(
+fn parseFnClauseTerm(
     base: &List<AstNode>,
     storage: &StorageInfo,
     env: &HashMap<String, List<Token>>,
     toks: &List<FnClauseTok>,
-    acc: FnClausesSpec
+    pos: Int,
+    extra: List<AstNode>
+) -> FnTermResult ~ {
+    emptyFns = FnTable { items: [], index: HashMap::new() };
+    let noSelf: List<Token> = [];
+    return parseFnClauseTermWith(base, storage, env, toks, pos, extra, &noSelf, &emptyFns, false);
+};
+
+struct FnClausesSpec { pub ok: Bool, pub items: List<Int>, pub extra: List<AstNode> };
+fn parseOneFnClauseWith(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    env: &HashMap<String, List<Token>>,
+    toks: &List<FnClauseTok>,
+    acc: FnClausesSpec,
+    concreteSelf: &List<Token>,
+    functions: &FnTable,
+    inEnsures: Bool
 ) -> FnClausesSpec ~ {
     if !acc.ok { return acc; };
-    res = parseFnClauseTerm(base, storage, env, toks, 0, acc.extra);
+    res = parseFnClauseTermWith(base, storage, env, toks, 0, acc.extra, concreteSelf, functions, inEnsures);
     isBool = size(&res.ty) = 1 && wordIs(&res.ty, 0, "bool");
     if !res.ok || !isBool || !res.isRel || res.next != size(toks) {
         return FnClausesSpec { ok: false, items: [], extra: res.extra };
@@ -686,22 +854,25 @@ fn parseOneFnClause(
     built = mkAssert(base, res.extra, res.id);
     acc.items.push(built.id); p4t2 = mem::replace(&mut acc.items, []); return FnClausesSpec { ok: true, items: p4t2, extra: built.extra };
 };
-fn parseFnClauseList(
+fn parseFnClauseListWith(
     base: &List<AstNode>,
     storage: &StorageInfo,
     env: &HashMap<String, List<Token>>,
     clauses: &List<List<FnClauseTok>>,
-    extra: List<AstNode>
+    extra: List<AstNode>,
+    concreteSelf: &List<Token>,
+    functions: &FnTable,
+    inEnsures: Bool
 ) -> FnClausesSpec ~ {
     acc = FnClausesSpec { ok: true, items: [], extra: extra };
     for toks in clauses {
-        acc = parseOneFnClause(base, storage, env, toks, acc);
+        acc = parseOneFnClauseWith(base, storage, env, toks, acc, concreteSelf, functions, inEnsures);
     };
     return acc;
 };
 
 struct FnContractSpecResult { pub ok: Bool, pub requires: List<Int>, pub ensures: List<Int>, pub extra: List<AstNode> };
-fn fnContractSpec(
+fn fnContractSpecWith(
     base: &List<AstNode>,
     storage: &StorageInfo,
     args: &List<List<Token>>,
@@ -709,7 +880,9 @@ fn fnContractSpec(
     paramNames: &List<String>,
     reqClauses: &List<List<FnClauseTok>>,
     ensClauses: &List<List<FnClauseTok>>,
-    extra: List<AstNode>
+    extra: List<AstNode>,
+    concreteSelf: &List<Token>,
+    functions: &FnTable
 ) -> FnContractSpecResult ~ {
     if size(args) != size(paramNames) {
         return FnContractSpecResult { ok: false, requires: [], ensures: [], extra: extra };
@@ -724,16 +897,31 @@ fn fnContractSpec(
             };
             seenNames.insert(clone(pname));
             if i < size(args) {
-                params.insert(clone(pname), unref(get(args, i)));
+                pTy = if i = 0 && size(concreteSelf) > 0 { clone(*concreteSelf) } else { unref(get(args, i)) };
+                params.insert(clone(pname), pTy);
             };
         };
     };
-    reqs = parseFnClauseList(base, storage, &params, reqClauses, extra);
+    reqs = parseFnClauseListWith(base, storage, &params, reqClauses, extra, concreteSelf, functions, false);
     if !reqs.ok { return FnContractSpecResult { ok: false, requires: [], ensures: [], extra: reqs.extra }; };
     retParams = params; retParams.insert(String::fromStr("return"), clone(result));
-    enss = parseFnClauseList(base, storage, &retParams, ensClauses, reqs.extra);
+    enss = parseFnClauseListWith(base, storage, &retParams, ensClauses, reqs.extra, concreteSelf, functions, true);
     if !enss.ok { return FnContractSpecResult { ok: false, requires: [], ensures: [], extra: enss.extra }; };
     return FnContractSpecResult { ok: true, requires: reqs.items, ensures: enss.items, extra: enss.extra };
+};
+fn fnContractSpec(
+    base: &List<AstNode>,
+    storage: &StorageInfo,
+    args: &List<List<Token>>,
+    result: &List<Token>,
+    paramNames: &List<String>,
+    reqClauses: &List<List<FnClauseTok>>,
+    ensClauses: &List<List<FnClauseTok>>,
+    extra: List<AstNode>
+) -> FnContractSpecResult ~ {
+    emptyFns = FnTable { items: [], index: HashMap::new() };
+    let noSelf: List<Token> = [];
+    return fnContractSpecWith(base, storage, args, result, paramNames, reqClauses, ensClauses, extra, &noSelf, &emptyFns);
 };
 
 struct FnValueSigResult {
@@ -748,13 +936,16 @@ struct FnValueSigResult {
 fn badFnValueSig(extra: List<AstNode>) -> FnValueSigResult ~ {
     return FnValueSigResult { ok: false, args: [], result: [], paramNames: [], requires: [], ensures: [], extra: extra };
 };
-fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, extra: List<AstNode>) -> FnValueSigResult ~ {
+fn fnValueSignatureWith(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, extra: List<AstNode>, concreteSelf: &List<Token>, functions: &FnTable) -> FnValueSigResult ~ {
     info = fnValueType(ty);
     if !info.found { return badFnValueSig(extra); };
-    if holdsRefStored(storage, table, &info.result) || mentionsParameter(&info.result) {
+    isDynSlotTy = size(&info.args) >= 1 && wordIs(get(&info.args, 0), 0, "addr") && wordIs(get(&info.args, 0), 1, "byte");
+    resUnref = unref(&info.result);
+    resRefAllowed = isDynSlotTy && (wordIs(&info.result, 0, "ref") || wordIs(&info.result, 0, "lref")) && !holdsRefStored(storage, table, &resUnref);
+    if (!resRefAllowed && holdsRefStored(storage, table, &info.result)) || mentionsParameter(&info.result) {
         return badFnValueSig(extra);
     };
-    checkPerm = [clone(info.result)];
+    checkPerm = [resUnref];
     for a in &info.args {
         if wordIs(a, 0, "mutref") || mentionsParameter(a) { return badFnValueSig(extra); };
         ua = unref(a);
@@ -762,7 +953,7 @@ fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTab
         checkPerm.push(ua);
     };
     if !permissionFree(storage, table, &checkPerm) { return badFnValueSig(extra); };
-    spec = fnContractSpec(base, storage, &info.args, &info.result, &info.paramNames, &info.requires, &info.ensures, extra);
+    spec = fnContractSpecWith(base, storage, &info.args, &info.result, &info.paramNames, &info.requires, &info.ensures, extra, concreteSelf, functions);
     if !spec.ok { return badFnValueSig(spec.extra); };
     return FnValueSigResult {
         ok: true,
@@ -773,6 +964,11 @@ fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTab
         ensures: spec.ensures,
         extra: spec.extra
     };
+};
+fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, extra: List<AstNode>) -> FnValueSigResult ~ {
+    emptyFns = FnTable { items: [], index: HashMap::new() };
+    let noSelf: List<Token> = [];
+    return fnValueSignatureWith(base, storage, table, ty, extra, &noSelf, &emptyFns);
 };
 
 struct CallSnapshots { pub ok: Bool, pub state: BuildState, pub steps: List<EncStep>, pub locals: List<Int>, pub refs: List<ValueRef> };
@@ -803,9 +999,110 @@ fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapsh
     };
     return CallSnapshots { ok: true, state: state, steps: steps, locals: locals, refs: refs };
 };
+struct DynCallWitnessTrace { pub found: Bool, pub isMut: Bool, pub loanRefLoc: Int };
+fn traceRootDynMutWitnessRef(blk: &FullBlock, fromIdx: Int, startRefLoc: Int) -> Int ~ {
+    curRef = startRefLoc;
+    si = fromIdx;
+    hops = 0;
+    while si >= 0 && hops < 16 [{ affirm hops >= 0; }] ~ {
+        if si < size(&blk.lines) {
+            row = get(&blk.lines, si);
+            if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0 - 1) = curRef {
+                if wordIs(row, 2, "use") {
+                    srcO = operandLocalAt(row, 3);
+                    if srcO is Option::Some { curRef = (srcO as Option::Some).value; hops = hops + 1; };
+                } else if wordIs(row, 2, "borrowmut") && size(row) = 5 && wordIs(row, 4, "0") {
+                    wValLoc = integerAt(row, 3).unwrapOr(0 - 1);
+                    if wValLoc >= 0 {
+                        foundRoot = 0 - 1;
+                        wi = si - 1;
+                        curW = wValLoc;
+                        wHops = 0;
+                        while wi >= 0 && foundRoot < 0 && wHops < 16 [{ affirm wHops >= 0; }] ~ {
+                            if wi < size(&blk.lines) {
+                                wrow = get(&blk.lines, wi);
+                                if wordIs(wrow, 0, "assign") && integerAt(wrow, 1).unwrapOr(0 - 1) = curW {
+                                    if wordIs(wrow, 2, "use") {
+                                        soW = operandLocalAt(wrow, 3);
+                                        if soW is Option::Some { curW = (soW as Option::Some).value; wHops = wHops + 1; }
+                                        else { wi = 0; };
+                                    } else if wordIs(wrow, 2, "listop") && wordIs(wrow, 3, "dynUpcastMut") {
+                                        uOps = rvalueOperands(wrow, 2);
+                                        if size(&uOps) >= 1 {
+                                            uo0 = operandLocalTok(get(&uOps, 0));
+                                            if uo0 is Option::Some { curW = (uo0 as Option::Some).value; wHops = wHops + 1; }
+                                            else { wi = 0; };
+                                        } else { wi = 0; };
+                                    } else if wordIs(wrow, 2, "listop") && (wordIs(wrow, 3, "dynMutReborrow") || wordIs(wrow, 3, "dynOwnBorrowMut")) {
+                                        rOps = rvalueOperands(wrow, 2);
+                                        if size(&rOps) >= 1 {
+                                            ro0 = operandLocalTok(get(&rOps, 0));
+                                            if ro0 is Option::Some { foundRoot = (ro0 as Option::Some).value; };
+                                        };
+                                        wi = 0;
+                                    } else {
+                                        wi = 0;
+                                    };
+                                };
+                            };
+                            wi = wi - 1;
+                        };
+                        if foundRoot >= 0 {
+                            curRef = foundRoot;
+                            hops = hops + 1;
+                        } else {
+                            return curRef;
+                        };
+                    } else {
+                        return curRef;
+                    };
+                } else {
+                    return curRef;
+                };
+            };
+        };
+        si = si - 1;
+    };
+    return curRef;
+};
+
+fn traceDynCallWitnessInBlock(blk: &FullBlock, ptrLoc: Int) -> DynCallWitnessTrace ~ {
+    cur = ptrLoc;
+    si = size(&blk.lines) - 1;
+    while si >= 0 [{ }] ~ {
+        if si < size(&blk.lines) {
+            row = get(&blk.lines, si);
+            if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0 - 1) = cur {
+                if wordIs(row, 2, "use") {
+                    srcO = operandLocalAt(row, 3);
+                    if srcO is Option::None { return DynCallWitnessTrace { found: false, isMut: false, loanRefLoc: 0 - 1 }; };
+                    cur = (srcO as Option::Some).value;
+                } else if wordIs(row, 2, "listop") && (wordIs(row, 3, "dynCheckShared") || wordIs(row, 3, "dynCheckMut")) {
+                    isM = wordIs(row, 3, "dynCheckMut");
+                    ops = rvalueOperands(row, 2);
+                    if size(&ops) >= 3 {
+                        lO = operandLocalTok(get(&ops, 2));
+                        if lO is Option::Some {
+                            rawLoc = (lO as Option::Some).value;
+                            effLoc = if isM { traceRootDynMutWitnessRef(blk, si - 1, rawLoc) } else { rawLoc };
+                            return DynCallWitnessTrace { found: true, isMut: isM, loanRefLoc: effLoc };
+                        };
+                    };
+                    return DynCallWitnessTrace { found: false, isMut: false, loanRefLoc: 0 - 1 };
+                } else {
+                    return DynCallWitnessTrace { found: false, isMut: false, loanRefLoc: 0 - 1 };
+                };
+            };
+        };
+        si = si - 1;
+    };
+    return DynCallWitnessTrace { found: false, isMut: false, loanRefLoc: 0 - 1 };
+};
+
 fn indirectCall(
     penv: &ProgramEnv,
     caller: &FnInfo,
+    blk: &FullBlock,
     calleeLocal: Int,
     args: &List<List<Token>>,
     dest: Int,
@@ -836,6 +1133,56 @@ fn indirectCall(
     snapState = snap.state;
     snapSteps = snap.steps;
     snapLocals = snap.locals;
+    let dynPreSteps: List<EncStep> = [];
+    let dynPostSteps: List<EncStep> = [];
+    let dynPosts: List<PostOutput> = [];
+    let dynPostArgs: List<List<Token>> = [];
+    preStateLoc = 0 - 1;
+    postStateLoc = 0 - 1;
+    if size(args) >= 1 {
+        arg0LocO = operandLocalTok(get(args, 0));
+        if arg0LocO is Option::Some {
+            wTr = traceDynCallWitnessInBlock(blk, (arg0LocO as Option::Some).value);
+            if wTr.found && wTr.loanRefLoc >= 0 {
+                symWsId = internSymbol(ValidatorSymbol::Op { name: "witnessstate" }, &mut snapState);
+                preStAlloc = freshLocal(snapState);
+                preStateLoc = preStAlloc.id;
+                snapState = preStAlloc.state;
+                dynPreSteps.push(applySymStep(preStateLoc, symWsId, [localRef(wTr.loanRefLoc)]));
+                postStateLoc = preStateLoc;
+                if wTr.isMut {
+                    postWAlloc = freshLocal(snapState);
+                    postWLoc = postWAlloc.id;
+                    mutSt = postWAlloc.state;
+                    symWaId = internSymbol(ValidatorSymbol::Op { name: "witnessaddr" }, &mut mutSt);
+                    symWtId = internSymbol(ValidatorSymbol::Op { name: "witnesstable" }, &mut mutSt);
+                    symWtyId = internSymbol(ValidatorSymbol::Op { name: "witnesstype" }, &mut mutSt);
+                    aPre = freshLocal(mutSt);
+                    aPost = freshLocal(aPre.state);
+                    tPre = freshLocal(aPost.state);
+                    tPost = freshLocal(tPre.state);
+                    tyPre = freshLocal(tPost.state);
+                    tyPost = freshLocal(tyPre.state);
+                    postStAlloc = freshLocal(tyPost.state);
+                    postStateLoc = postStAlloc.id;
+                    snapState = postStAlloc.state;
+                    dynPostSteps.push(havocStep(postWLoc));
+                    dynPostSteps.push(applySymStep(aPre.id, symWaId, [localRef(wTr.loanRefLoc)]));
+                    dynPostSteps.push(applySymStep(aPost.id, symWaId, [localRef(postWLoc)]));
+                    dynPostSteps.push(assumeStep(0, localRef(aPost.id), localRef(aPre.id)));
+                    dynPostSteps.push(applySymStep(tPre.id, symWtId, [localRef(wTr.loanRefLoc)]));
+                    dynPostSteps.push(applySymStep(tPost.id, symWtId, [localRef(postWLoc)]));
+                    dynPostSteps.push(assumeStep(0, localRef(tPost.id), localRef(tPre.id)));
+                    dynPostSteps.push(applySymStep(tyPre.id, symWtyId, [localRef(wTr.loanRefLoc)]));
+                    dynPostSteps.push(applySymStep(tyPost.id, symWtyId, [localRef(postWLoc)]));
+                    dynPostSteps.push(assumeStep(0, localRef(tyPost.id), localRef(tyPre.id)));
+                    dynPostSteps.push(applySymStep(postStateLoc, symWsId, [localRef(postWLoc)]));
+                    dynPosts.push(PostOutput { name: String::fromStr("$dyn_mut_loan"), refVal: localRef(postWLoc) });
+                    dynPostArgs.push([word(String::fromStr("copy")), intToken(wTr.loanRefLoc)]);
+                };
+            };
+        };
+    };
     env = emptySplitEnv();
     for i in 0..size(&sigParamNames) {
         if i < size(&snapLocals) {
@@ -844,6 +1191,10 @@ fn indirectCall(
                 env = bindSplitLocal(env, clone(pname), get(&snapLocals, i));
             };
         };
+    };
+    if preStateLoc >= 0 {
+        env = bindSplitLocal(env, String::fromStr("$dyn_pre_state"), preStateLoc);
+        env = bindSplitLocal(env, String::fromStr("$dyn_post_state"), postStateLoc);
     };
     resultEnv = bindSplitLocal(clone(env), String::fromStr("return"), dest);
     checks = contractStepsWithDefs(penv, false, &sigRequires, RuleState { ok: true, extra: sigExtra, steps: [], state: snapState, env: env, nextLocal: 0 });
@@ -866,21 +1217,25 @@ fn indirectCall(
         divNote = "that a ClosureOnce call ends: it may diverge, and ".concatString(&caller.name).concatStr(" may not");
         steps.push(maybeWithNote(zState.keepNotes, divNote, checkStep(2, termRef(zero.id), termRef(zero.id))));
         steps = appendSteps(steps, &snapSteps);
+        steps = appendSteps(steps, &dynPreSteps);
         steps = appendSteps(steps, &chkSteps);
+        steps = appendSteps(steps, &dynPostSteps);
         steps.push(havocStep(dest));
         steps = appendSteps(steps, &postSteps);
         return CallProofResult {
-            ok: true, extra: postExtra, steps: steps, posts: [], heldPosts: [],
-            state: zState, dest: dest, target: target, isDirect: false, calleeName: String::new(), args: []
+            ok: true, extra: postExtra, steps: steps, posts: dynPosts, heldPosts: [],
+            state: zState, dest: dest, target: target, isDirect: false, calleeName: String::new(), args: dynPostArgs
         };
     };
     steps = appendSteps(steps, &snapSteps);
+    steps = appendSteps(steps, &dynPreSteps);
     steps = appendSteps(steps, &chkSteps);
+    steps = appendSteps(steps, &dynPostSteps);
     steps.push(havocStep(dest));
     steps = appendSteps(steps, &postSteps);
     return CallProofResult {
-        ok: true, extra: postExtra, steps: steps, posts: [], heldPosts: [],
-        state: postState, dest: dest, target: target, isDirect: false, calleeName: String::new(), args: []
+        ok: true, extra: postExtra, steps: steps, posts: dynPosts, heldPosts: [],
+        state: postState, dest: dest, target: target, isDirect: false, calleeName: String::new(), args: dynPostArgs
     };
 };
 
@@ -974,70 +1329,6 @@ fn wrapContractBlock(base: &List<AstNode>, extra: List<AstNode>, clauses: &List<
     return splitAddPayload(base, chain.extra, AstNode::Statement { value: AstStatement::Block { xs: chain.id } });
 };
 
-fn dynDropNodeId(base: &List<AstNode>, extra: &List<AstNode>) -> Int ~ { return size(base) + size(extra); };
-fn dynDropPrim1(base: &List<AstNode>, extra: List<AstNode>, prim: AstPrim, arg0: Int) -> (List<AstNode>, Int) ~ {
-    ex = extra;
-    pEnd = dynDropNodeId(base, &ex); ex.push(AstNode::Names { value: AstNames::End });
-    n0 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::End });
-    n1 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::Part { text: String::fromStr("a1"), tail: n0 } });
-    ps = dynDropNodeId(base, &ex); ex.push(AstNode::Names { value: AstNames::Cons { head: n1, tail: pEnd } });
-    vi = dynDropNodeId(base, &ex); ex.push(AstNode::Validations { value: AstValidations::End });
-    vo = dynDropNodeId(base, &ex); ex.push(AstNode::Validations { value: AstValidations::End });
-    bi = dynDropNodeId(base, &ex); ex.push(AstNode::Builtin { value: AstBuiltin::Primitive { op: prim } });
-    bd = dynDropNodeId(base, &ex); ex.push(AstNode::Body { value: AstBody::BuiltinFunct { b: bi } });
-    pe = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::End });
-    vf = dynDropNodeId(base, &ex); ex.push(AstNode::Value { value: AstValue::VFunct { ps: ps, ins: vi, outs: vo, body: bd, exports: pe } });
-    fc = dynDropNodeId(base, &ex); ex.push(AstNode::Proof { value: AstProof::CTerm { v: vf } });
-    aEnd = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::End });
-    aList = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::Cons { head: arg0, tail: aEnd } });
-    app = dynDropNodeId(base, &ex); ex.push(AstNode::Proof { value: AstProof::FApp { f: fc, xs: aList } });
-    return (ex, app);
-};
-fn dynDropPrim2(base: &List<AstNode>, extra: List<AstNode>, prim: AstPrim, arg0: Int, arg1: Int) -> (List<AstNode>, Int) ~ {
-    ex = extra;
-    pEnd = dynDropNodeId(base, &ex); ex.push(AstNode::Names { value: AstNames::End });
-    nb0 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::End });
-    nb1 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::Part { text: String::fromStr("index"), tail: nb0 } });
-    ps1 = dynDropNodeId(base, &ex); ex.push(AstNode::Names { value: AstNames::Cons { head: nb1, tail: pEnd } });
-    na0 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::End });
-    na1 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::Part { text: String::fromStr("list"), tail: na0 } });
-    ps = dynDropNodeId(base, &ex); ex.push(AstNode::Names { value: AstNames::Cons { head: na1, tail: ps1 } });
-    vi = dynDropNodeId(base, &ex); ex.push(AstNode::Validations { value: AstValidations::End });
-    vo = dynDropNodeId(base, &ex); ex.push(AstNode::Validations { value: AstValidations::End });
-    bi = dynDropNodeId(base, &ex); ex.push(AstNode::Builtin { value: AstBuiltin::Primitive { op: prim } });
-    bd = dynDropNodeId(base, &ex); ex.push(AstNode::Body { value: AstBody::BuiltinFunct { b: bi } });
-    pe = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::End });
-    vf = dynDropNodeId(base, &ex); ex.push(AstNode::Value { value: AstValue::VFunct { ps: ps, ins: vi, outs: vo, body: bd, exports: pe } });
-    fc = dynDropNodeId(base, &ex); ex.push(AstNode::Proof { value: AstProof::CTerm { v: vf } });
-    aEnd = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::End });
-    a1 = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::Cons { head: arg1, tail: aEnd } });
-    a0 = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::Cons { head: arg0, tail: a1 } });
-    app = dynDropNodeId(base, &ex); ex.push(AstNode::Proof { value: AstProof::FApp { f: fc, xs: a0 } });
-    return (ex, app);
-};
-fn dynDropEqAssert(base: &List<AstNode>, extra: List<AstNode>, lhs: Int, rhs: Int) -> (List<AstNode>, Int) ~ {
-    ex = extra;
-    pEnd = dynDropNodeId(base, &ex); ex.push(AstNode::Names { value: AstNames::End });
-    nb0 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::End });
-    nb1 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::Part { text: String::fromStr("b"), tail: nb0 } });
-    ps1 = dynDropNodeId(base, &ex); ex.push(AstNode::Names { value: AstNames::Cons { head: nb1, tail: pEnd } });
-    na0 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::End });
-    na1 = dynDropNodeId(base, &ex); ex.push(AstNode::Name { value: AstName::Part { text: String::fromStr("a"), tail: na0 } });
-    ps = dynDropNodeId(base, &ex); ex.push(AstNode::Names { value: AstNames::Cons { head: na1, tail: ps1 } });
-    vi = dynDropNodeId(base, &ex); ex.push(AstNode::Validations { value: AstValidations::End });
-    vo = dynDropNodeId(base, &ex); ex.push(AstNode::Validations { value: AstValidations::End });
-    bi = dynDropNodeId(base, &ex); ex.push(AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } });
-    bd = dynDropNodeId(base, &ex); ex.push(AstNode::Body { value: AstBody::BuiltinFunct { b: bi } });
-    pe = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::End });
-    vf = dynDropNodeId(base, &ex); ex.push(AstNode::Value { value: AstValue::VFunct { ps: ps, ins: vi, outs: vo, body: bd, exports: pe } });
-    fc = dynDropNodeId(base, &ex); ex.push(AstNode::Proof { value: AstProof::CTerm { v: vf } });
-    aEnd = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::End });
-    a1 = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::Cons { head: rhs, tail: aEnd } });
-    a0 = dynDropNodeId(base, &ex); ex.push(AstNode::Proofs { value: AstProofs::Cons { head: lhs, tail: a1 } });
-    app = dynDropNodeId(base, &ex); ex.push(AstNode::Proof { value: AstProof::FApp { f: fc, xs: a0 } });
-    va = dynDropNodeId(base, &ex); ex.push(AstNode::Validation { value: AstValidation::ProofAssert { p: app } });
-    return (ex, va);
-};
 fn dynDropSlotWitness(
     base: &List<AstNode>,
     wName: String,
@@ -1056,42 +1347,9 @@ fn dynDropSlotWitness(
         EnvEntry { name: String::fromStr("a"), value: [word(String::fromStr("copy")), intToken(1)] },
         EnvEntry { name: String::fromStr("k"), value: [word(String::fromStr("copy")), intToken(2)] }
     ]);
-    let dEx: List<AstNode> = extra;
-    kN = dynDropNodeId(base, &dEx); dEx.push(AstNode::Name { value: AstName::End });
-    kN2 = dynDropNodeId(base, &dEx); dEx.push(AstNode::Name { value: AstName::Part { text: String::fromStr("k"), tail: kN } });
-    aN = dynDropNodeId(base, &dEx); dEx.push(AstNode::Name { value: AstName::End });
-    aN2 = dynDropNodeId(base, &dEx); dEx.push(AstNode::Name { value: AstName::Part { text: String::fromStr("a"), tail: aN } });
-    kAt = dynDropNodeId(base, &dEx); dEx.push(AstNode::Proof { value: AstProof::ATerm { n: kN2 } });
-    aAt = dynDropNodeId(base, &dEx); dEx.push(AstNode::Proof { value: AstProof::ATerm { n: aN2 } });
-    zN = dynDropNodeId(base, &dEx); dEx.push(AstNode::Name { value: AstName::End });
-    zN2 = dynDropNodeId(base, &dEx); dEx.push(AstNode::Name { value: AstName::Part { text: String::fromStr("0"), tail: zN } });
-    zV = dynDropNodeId(base, &dEx); dEx.push(AstNode::Value { value: AstValue::VInt { n: zN2 } });
-    zCt = dynDropNodeId(base, &dEx); dEx.push(AstNode::Proof { value: AstProof::CTerm { v: zV } });
-    oN = dynDropNodeId(base, &dEx); dEx.push(AstNode::Name { value: AstName::End });
-    oN2 = dynDropNodeId(base, &dEx); dEx.push(AstNode::Name { value: AstName::Part { text: String::fromStr("1"), tail: oN } });
-    oV = dynDropNodeId(base, &dEx); dEx.push(AstNode::Value { value: AstValue::VInt { n: oN2 } });
-    oCt = dynDropNodeId(base, &dEx); dEx.push(AstNode::Proof { value: AstProof::CTerm { v: oV } });
-    tV = dynDropNodeId(base, &dEx); dEx.push(AstNode::Value { value: AstValue::VBool { b: true } });
-    tCt = dynDropNodeId(base, &dEx); dEx.push(AstNode::Proof { value: AstProof::CTerm { v: tV } });
-    (dEx, pBase) = dynDropPrim1(base, dEx, AstPrim::BlockBase, kAt);
-    (dEx, pStart) = dynDropPrim1(base, dEx, AstPrim::BlockStart, kAt);
-    (dEx, pCap) = dynDropPrim1(base, dEx, AstPrim::BlockCap, kAt);
-    (dEx, pOrig) = dynDropPrim1(base, dEx, AstPrim::BlockOrigin, kAt);
-    (dEx, pExt) = dynDropPrim1(base, dEx, AstPrim::BlockExtent, pOrig);
-    (dEx, pFrac) = dynDropPrim1(base, dEx, AstPrim::BlockFrac, kAt);
-    (dEx, pFull) = dynDropPrim1(base, dEx, AstPrim::BlockFull, kAt);
-    (dEx, pCnt) = dynDropPrim1(base, dEx, AstPrim::BlockCount, kAt);
-    (dEx, pFill) = dynDropPrim1(base, dEx, AstPrim::BlockFilled, kAt);
-    (dEx, pFill0) = dynDropPrim2(base, dEx, AstPrim::Get, pFill, zCt);
-    (dEx, c1) = dynDropEqAssert(base, dEx, pBase, aAt);
-    (dEx, c2) = dynDropEqAssert(base, dEx, pStart, zCt);
-    (dEx, c3) = dynDropEqAssert(base, dEx, pCap, pExt);
-    (dEx, c4) = dynDropEqAssert(base, dEx, pFrac, pFull);
-    (dEx, c5) = dynDropEqAssert(base, dEx, pCap, oCt);
-    (dEx, c6) = dynDropEqAssert(base, dEx, pCnt, oCt);
-    (dEx, c7) = dynDropEqAssert(base, dEx, pFill0, tCt);
-    dReqList = [c1, c2, c3, c4, c5, c6, c7];
-    dReqBlk = wrapContractBlock(base, dEx, &dReqList);
+    // Drop gets the same whole, initialized one-slot block guaranteed by owned erasure.
+    req = dynSingleSlotBlockClauses(base, extra, "k", "a");
+    dReqBlk = wrapContractBlock(base, req.extra, &req.clauses);
     dropCallLine = [
         word(String::fromStr("call")), word(String::fromStr("const")), word(String::fromStr("fn")),
         name(clone(convName)), intToken(2),
@@ -1128,9 +1386,10 @@ fn conversionWitnessFor(
     if callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::TraitStub || (mayDivergeFn(base, &sig.extra, callee) && !(conv.isBoxed && closureModeConsumes(conv.mode))) {
         return badWitness(sig.extra);
     };
-    if size(&callee.sizeParams) != 0 || size(&callee.typeParams) != 0 || size(&callee.fromLocals) != 0 {
+    if size(&callee.sizeParams) != 0 || size(&callee.typeParams) != 0 {
         return badWitness(sig.extra);
     };
+    shape = functionShape(callee);
     receiverNames = [];
     receiverTypes = [];
     if conv.isBoxed {
@@ -1151,23 +1410,49 @@ fn conversionWitnessFor(
             receiverTypes = [appendTokens([word(String::fromStr("ref"))], &conv.captureType)];
         };
     };
-    if !sameStringList(&callee.specMutParams, &receiverNames) || size(&callee.specWrites) != 0 || size(&callee.specFrom) != 0 {
-        return badWitness(sig.extra);
-    };
-    shape = functionShape(callee);
     expectedArgs = receiverTypes;
     for a in &sig.args { expectedArgs.push(clone(a)); };
     matchesDynSharedSlot = false;
+    matchesDynMutSlot = false;
     if !conv.isBoxed && shape.ok && size(&shape.args) >= 1 && size(&shape.args) = size(&expectedArgs) {
         s0 = get(&shape.args, 0);
         e0 = get(&expectedArgs, 0);
-        if wordIs(s0, 0, "ref") && wordIs(e0, 0, "addr") && wordIs(e0, 1, "byte") {
+        if (wordIs(s0, 0, "ref") || wordIs(s0, 0, "lref") || wordIs(s0, 0, "sref") || wordIs(s0, 0, "mutref") || wordIs(s0, 0, "lmutref")) && wordIs(e0, 0, "addr") && wordIs(e0, 1, "byte") {
             restMatch = true;
             for ri in 1..size(&shape.args) {
                 if !paramCompatibleType(get(&shape.args, ri), get(&expectedArgs, ri)) { restMatch = false; };
             };
-            matchesDynSharedSlot = restMatch;
+            if restMatch {
+                if wordIs(s0, 0, "mutref") || wordIs(s0, 0, "lmutref") { matchesDynMutSlot = true; } else { matchesDynSharedSlot = true; };
+            };
         };
+    };
+    selfPNameW = String::new();
+    if (matchesDynSharedSlot || matchesDynMutSlot) && size(&callee.params) >= 1 {
+        p0w = get(&callee.params, 0);
+        p0IdxW = callee.locals.lookupIndex(&p0w);
+        if p0IdxW >= 0 {
+            d0w = callee.locals.valueRefAt(p0IdxW);
+            if (*d0w).hasName { selfPNameW = clone((*d0w).name); };
+        };
+    };
+    mutParamsOk = if matchesDynMutSlot {
+        size(&callee.specMutParams) = 1 && get(&callee.specMutParams, 0) = selfPNameW
+    } else {
+        sameStringList(&callee.specMutParams, &receiverNames)
+    };
+    writesOkW = if matchesDynMutSlot {
+        size(&callee.specWrites) = 0 || (size(&callee.specWrites) = 1 && get(&callee.specWrites, 0) = selfPNameW)
+    } else {
+        size(&callee.specWrites) = 0
+    };
+    fromsOkW = if matchesDynSharedSlot {
+        size(&callee.specFrom) = 0 || (size(&callee.specFrom) = 1 && get(&callee.specFrom, 0) = selfPNameW)
+    } else {
+        size(&callee.specFrom) = 0 && size(&callee.fromLocals) = 0
+    };
+    if !mutParamsOk || !writesOkW || !fromsOkW {
+        return badWitness(sig.extra);
     };
     matchesDynDropSlot = false;
     if !conv.isBoxed && shape.ok && size(&shape.args) = 2 && size(&expectedArgs) = 1 && wordIs(&sig.result, 0, "int") && size(&sig.ensures) = 0 && !mayDivergeFn(base, &sig.extra, callee) {
@@ -1180,7 +1465,7 @@ fn conversionWitnessFor(
             if sameTokens(&elemA, &elemB) { matchesDynDropSlot = true; };
         };
     };
-    if !shape.ok || (!sameTypeList(&shape.args, &expectedArgs) && !matchesDynSharedSlot && !matchesDynDropSlot) || !retCompatibleType(&shape.ret, &sig.result) {
+    if !shape.ok || (!sameTypeList(&shape.args, &expectedArgs) && !matchesDynSharedSlot && !matchesDynMutSlot && !matchesDynDropSlot) || !retCompatibleType(&shape.ret, &sig.result) {
         return badWitness(sig.extra);
     };
     arity = size(&sig.args);
@@ -1190,12 +1475,26 @@ fn conversionWitnessFor(
     receiverParams = [];
     mutations = [];
     specMut = [];
+    let specWritesW: List<String> = [];
+    let specFromW: List<String> = [];
+    let fromLocalsW: List<Int> = [];
     if conv.isBoxed {
         receiverParams = [selfLocal];
         if conv.mode = ClosureMode::Mut {
             mutations = [selfLocal];
             specMut = [String::fromStr("$capture")];
         };
+    };
+    if matchesDynMutSlot && arity >= 1 {
+        mutations = [1];
+        p0SigNm = if size(&sig.paramNames) >= 1 && size(get(&sig.paramNames, 0).bytes) > 0 { clone(get(&sig.paramNames, 0)) } else { clone(selfPNameW) };
+        specMut = [clone(p0SigNm)];
+        specWritesW = [p0SigNm];
+    };
+    if matchesDynSharedSlot && size(&callee.specFrom) = 1 && arity >= 1 {
+        p0SigNmF = if size(&sig.paramNames) >= 1 && size(get(&sig.paramNames, 0).bytes) > 0 { clone(get(&sig.paramNames, 0)) } else { clone(selfPNameW) };
+        specFromW = [p0SigNmF];
+        fromLocalsW = [1];
     };
     wEnvEntries = [];
     for i in 0..arity {
@@ -1217,12 +1516,12 @@ fn conversionWitnessFor(
     for i in 0..arity {
         if i < size(&params) && i < size(&sig.args) && i < size(&sig.paramNames) {
             pid = get(&params, i);
-            argTy = if matchesDynSharedSlot && i = 0 && size(&shape.args) > 0 { clone(get(&shape.args, 0)) } else { clone(get(&sig.args, i)) };
+            argTy = if (matchesDynSharedSlot || matchesDynMutSlot) && i = 0 && size(&shape.args) > 0 { clone(get(&shape.args, 0)) } else { clone(get(&sig.args, i)) };
             pname = get(&sig.paramNames, i);
             hasN = size(pname.bytes) > 0;
             localIds.push(pid);
             locs.insert(pid, LocalInfo { id: pid, kind: LocalKind::User, hasName: hasN, name: clone(pname), ty: unref(argTy) });
-            if isSharedRefAt(argTy, 0) { borrowed.push(pid); };
+            if isSharedRefAt(argTy, 0) || wordIs(&argTy, 0, "mutref") || wordIs(&argTy, 0, "lmutref") { borrowed.push(pid); };
         };
     };
     if conv.isBoxed {
@@ -1239,9 +1538,9 @@ fn conversionWitnessFor(
         };
         wInfo = FnInfo {
             name: wName, isMain: false, meta: defaultFnMeta(FnKind::Fn), params: params, hasReturn: true, retType: sig.result,
-            sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: [], fromThroughLocals: [],
+            sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: fromLocalsW, fromThroughLocals: [],
             requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: false, termNode: 0 - 1,
-            specWrites: [], specMutParams: specMut, specFrom: [], specFromThrough: [], env: witnessEnv,
+            specWrites: specWritesW, specMutParams: specMut, specFrom: specFromW, specFromThrough: [], env: witnessEnv,
             localIds: localIds, locals: locs, loops: [], blocks: clone(callee.blocks)
         };
         return WitnessResult { ok: true, fnInfo: wInfo, extra: ensBlk.extra };
@@ -1265,9 +1564,9 @@ fn conversionWitnessFor(
     };
     wInfo = FnInfo {
         name: wName, isMain: false, meta: defaultFnMeta(FnKind::Fn), params: allParams, hasReturn: true, retType: sig.result,
-        sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: [], fromThroughLocals: [],
+        sizeParams: [], typeParams: [], borrowed: borrowed, mutBorrowed: mutations, fromLocals: fromLocalsW, fromThroughLocals: [],
         requiresNode: reqBlk.id, ensuresNode: ensBlk.id, hasTerm: wHasTerm, termNode: wTermNode,
-        specWrites: [], specMutParams: specMut, specFrom: [], specFromThrough: [], env: witnessEnv,
+        specWrites: specWritesW, specMutParams: specMut, specFrom: specFromW, specFromThrough: [], env: witnessEnv,
         localIds: localIds, locals: locs, loops: [], blocks: blocks
     };
     return WitnessResult { ok: true, fnInfo: wInfo, extra: ensBlk.extra };
@@ -1281,11 +1580,22 @@ fn conversionWitness(
     conv: &FnConversion,
     extra: List<AstNode>
 ) -> WitnessResult ~ {
-    sig = fnValueSignature(base, storage, table, &conv.targetType, extra);
-    if !sig.ok { return badWitness(sig.extra); };
     fi = fnTableIndex(functions, &conv.name);
-    if fi < 0 || fi >= size(&functions.items) { return badWitness(sig.extra); };
-    return conversionWitnessFor(base, storage, table, &get(functions.items, fi), index, conv, sig);
+    if fi < 0 || fi >= size(&functions.items) { return badWitness(extra); };
+    callee = &get(functions.items, fi);
+    let concreteSelf: List<Token> = [];
+    if !conv.isBoxed && size(&(*callee).params) >= 1 {
+        shC = functionShape(callee);
+        if shC.ok && size(&shC.args) >= 1 {
+            a0c = get(&shC.args, 0);
+            if wordIs(a0c, 0, "ref") || wordIs(a0c, 0, "lref") || wordIs(a0c, 0, "sref") || wordIs(a0c, 0, "mutref") || wordIs(a0c, 0, "lmutref") {
+                concreteSelf = unref(a0c);
+            };
+        };
+    };
+    sig = fnValueSignatureWith(base, storage, table, &conv.targetType, extra, &concreteSelf, functions);
+    if !sig.ok { return badWitness(sig.extra); };
+    return conversionWitnessFor(base, storage, table, callee, index, conv, sig);
 };
 fn sameConversion(a: &FnConversion, b: &FnConversion) -> Bool ~ {
     return a.isBoxed = b.isBoxed && a.name = b.name && a.mode = b.mode
@@ -2208,6 +2518,24 @@ fn directCall(
         postEnv = bindSplitOldLocal(postEnv, clone(pe.name), pe.snapLocal);
         postEnv = bindSplitLocal(postEnv, clone(pe.name), pe.postLocal);
     };
+    let byValWriteSteps: List<EncStep> = [];
+    for wi in 0..size(&callee.params) {
+        if wi < size(&snapLocals) {
+            wp = get(&callee.params, wi);
+            wlIdx = callee.locals.lookupIndex(&wp);
+            if wlIdx >= 0 {
+                wd = callee.locals.valueRefAt(wlIdx);
+                if (*wd).hasName && !intListHas(&callee.borrowed, wp) && !listHasString(&callee.specMutParams, &(*wd).name)
+                    && (listHasString(&callee.specWrites, &(*wd).name) || (size(&callee.specWrites) = 0 && isDynMutHolderTy(&penv.storage, &penv.table, &(*wd).ty))) {
+                    wAlloc = freshLocal(vState2);
+                    vState2 = wAlloc.state;
+                    byValWriteSteps.push(havocStep(wAlloc.id));
+                    postEnv = bindSplitOldLocal(postEnv, clone((*wd).name), get(&snapLocals, wi));
+                    postEnv = bindSplitLocal(postEnv, clone((*wd).name), wAlloc.id);
+                };
+            };
+        };
+    };
     for he in &heldEntries {
         postEnv = bindSplitLocal(postEnv, clone(he.name), he.holderLocal);
     };
@@ -2260,6 +2588,7 @@ fn directCall(
     };
 
     allSteps = appendSteps(snapSteps, &postSteps);
+    allSteps = appendSteps(allSteps, &byValWriteSteps);
     allSteps = appendSteps(allSteps, &sizedSteps);
     allSteps = appendSteps(allSteps, &reqSteps);
     allSteps = appendSteps(allSteps, &variantSteps);
@@ -2587,6 +2916,7 @@ fn callProof(
     penv: &ProgramEnv,
     caller: &FnInfo,
     termInfo: &TermInfo,
+    blk: &FullBlock,
     row: &List<Token>,
     extra: List<AstNode>,
     state: BuildState
@@ -2659,7 +2989,7 @@ fn callProof(
     if wordIs(row, 1, "copy") && ce = 3 {
         calleeLoc = integerAt(row, 2);
         if calleeLoc is Option::None { return badCallProof(extra, state); };
-        return indirectCall(penv, caller, (calleeLoc as Option::Some).value, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
+        return indirectCall(penv, caller, blk, (calleeLoc as Option::Some).value, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
     };
     return badCallProof(extra, state);
 };

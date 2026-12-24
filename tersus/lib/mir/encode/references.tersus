@@ -30,7 +30,7 @@ import mir::encode::sequence { applyStep, getSteps, popSteps, pushSteps, setStep
 import mir::encode::variants { isEnumVariantName, variantRequirement };
 import mir::encode::types {
     FieldSpec, ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, baseNameView, baseNameViewStr, boxContent,
-    fieldTypeLookup, fieldsOfRef, holdsInteriorMut, holdsMutRef, holdsRef, invariantSplitEnv, isMutRef, listElement, listHasString, lookupInvariantClauses, pushDeclFields, scalarType, tableBaseName, tupleElemTypes, typeKey, unref, variantFamily, variantFamilyStr
+    fieldTypeLookup, fieldsOfRef, holdsInteriorMut, holdsMutRef, holdsRef, invariantSplitEnv, isDynMutHolderTy, isMutRef, listElement, listHasString, lookupInvariantClauses, pushDeclFields, scalarType, tableBaseName, tupleElemTypes, typeKey, unref, variantFamily, variantFamilyStr
 };
 import mir::encode::wire {
     BuildState, CtorFieldId, EncStep, FnInfo, FnTable, LocalInfo, SplitEnv, StepsResult, StorageInfo, ValidatorSymbol,
@@ -1679,6 +1679,35 @@ fn isImmutableParamDisjointFromLocals(penv: &ProgramEnv, fnInfo: &FnInfo, roots:
     return true;
 };
 
+fn fnHasDynMutBorrow(penv: &ProgramEnv, fnInfo: &FnInfo) -> Bool ~ {
+    for blk in &fnInfo.blocks {
+        for row in &blk.lines {
+            if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") {
+                if wordIs(row, 3, "dynMutToAddr") || wordIs(row, 3, "dynMutWitnessNew") || wordIs(row, 3, "dynOwnBorrowMut") || wordIs(row, 3, "dynMutReborrow") || wordIs(row, 3, "dynCheckMut") || wordIs(row, 3, "dynAsMut") {
+                    return true;
+                };
+            };
+        };
+    };
+    for lid in &fnInfo.localIds {
+        lt = localTypeOf(fnInfo, lid);
+        if lt is Option::Some {
+            lty = (lt as Option::Some).value;
+            if isDynMutHolderTy(&penv.storage, &penv.table, &lty) { return true; };
+        };
+    };
+    return false;
+};
+fn escapedOnlyWholeValue(alias: &AliasEffects, local: Int) -> Bool ~ {
+    epIdx = alias.escapedPaths.lookupIndex(&local);
+    if epIdx < 0 { return false; };
+    paths = alias.escapedPaths.valueRefAt(epIdx);
+    if size(paths) = 0 { return false; };
+    for p in paths {
+        if size(p) > 0 { return false; };
+    };
+    return true;
+};
 fn checkedWhenStale(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>, local: Int) -> Bool ~ {
     if !(hasDefined && defined.contains(&local)) { return true; };
     lt = localTypeOf(fnInfo, local);
@@ -1686,6 +1715,7 @@ fn checkedWhenStale(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, hasDef
     if lt is Option::Some { ty = (lt as Option::Some).value; };
     if invariantFree(penv, &ty) { return true; };
     if isImmutableParamDisjointFromLocals(penv, fnInfo, roots, local) { return true; };
+    if fnHasDynMutBorrow(penv, fnInfo) && escapedOnlyWholeValue(&ctx.alias, local) && (!holdsRef(&penv.storage, &penv.table, &ty) || !mayHoldInto(ctx, roots, local)) { return true; };
     return !intListHas(roots, local) && !mayHoldInto(ctx, roots, local);
 };
 fn keepsShape(alias: &AliasEffects, local: Int) -> Bool ~ {
@@ -1999,6 +2029,16 @@ fn holderUpdates(
                     if rootLeaves.ok {
                         for rl in &rootLeaves.leaves {
                             if sameRefSteps(&rl.path, &entry.path) && isSharedRefAt(&rl.ty, 0) {
+                                skipExternalSharedLeaf = true;
+                            };
+                        };
+                    };
+                };
+                if !skipExternalSharedLeaf {
+                    holderLeaves = localReferenceLeaves(&penv.storage, &penv.table, fnInfo, holder);
+                    if holderLeaves.ok {
+                        for hl in &holderLeaves.leaves {
+                            if sameRefSteps(&hl.path, &entry.path) && wordIs(&hl.ty, 0, "sref") {
                                 skipExternalSharedLeaf = true;
                             };
                         };
@@ -2548,7 +2588,7 @@ fn reassignedParamsWith(
     };
     return out;
 };
-fn entryOldAndReassignedSteps(fnInfo: &FnInfo, reassigned: &List<ReassignedParam>, b0: BuildState) -> ParamSnapshotMap ~ {
+fn entryOldAndReassignedSteps(penv: &ProgramEnv, fnInfo: &FnInfo, reassigned: &List<ReassignedParam>, b0: BuildState) -> ParamSnapshotMap ~ {
     let oldLocals: HashMap<Int, Int> = HashMap::new();
     let reassignedLocals: HashMap<Int, Int> = HashMap::new();
     out = [];
@@ -2557,7 +2597,7 @@ fn entryOldAndReassignedSteps(fnInfo: &FnInfo, reassigned: &List<ReassignedParam
         p5i71 = fnInfo.locals.lookupIndex(&p);
         if p5i71 >= 0 {
             d = clone(*fnInfo.locals.valueRefAt(p5i71));
-            if d.hasName && listHasString(&fnInfo.specMutParams, &d.name) {
+            if d.hasName && (listHasString(&fnInfo.specMutParams, &d.name) || listHasString(&fnInfo.specWrites, &d.name) || isDynMutHolderTy(&penv.storage, &penv.table, &d.ty)) {
                 alloc = freshLocal(st);
                 st = alloc.state;
                 oldLocals.insert(p, alloc.id);
@@ -2590,7 +2630,7 @@ fn returnContractEnv(
         p5i72 = fnInfo.locals.lookupIndex(&p);
         if p5i72 >= 0 {
             d = clone(*fnInfo.locals.valueRefAt(p5i72));
-            if d.hasName && listHasString(&fnInfo.specMutParams, &d.name) {
+            if d.hasName && (listHasString(&fnInfo.specMutParams, &d.name) || listHasString(&fnInfo.specWrites, &d.name) || isDynMutHolderTy(&penv.storage, &penv.table, &d.ty)) {
                 snap = oldLocals.lookup(&p, p);
                 env = bindSplitOldLocal(env, clone(d.name), snap);
             };
@@ -2955,6 +2995,7 @@ fn finishCallEffects(
     postSteps = [];
     heldSteps = [];
     checked = [];
+    let dynMutVersioned: List<Int> = [];
     if callIsDirect && (size(&callPosts) > 0 || size(&callHeld) > 0) {
         fi = fnTableIndex(&penv.functions, &callCallee);
         if fi >= 0 && fi < size(&penv.functions.items) {
@@ -2969,8 +3010,25 @@ fn finishCallEffects(
             curExtra = heldRes.extra;
             curState = heldRes.state;
         };
+    } else if !callIsDirect && size(&callPosts) = 1 && size(&callArgs) = 1 {
+        locO = operandLocalTok(get(&callArgs, 0));
+        if locO is Option::Some {
+            locId = (locO as Option::Some).value;
+            postRef = get(&callPosts, 0).refVal;
+            reqState = requiring(ctx, locId, curState);
+            let emptyPathD: List<RefStepVal> = [];
+            wrD = writeVia(penv, ctx, caller, hasDefined, defined, locId, &emptyPathD, postRef, curExtra, reqState);
+            if !wrD.ok { return badTypedSteps(wrD.extra, wrD.state); };
+            ctD = completeTargets(ctx, locId);
+            if ctD.ok && size(&ctD.points) = 1 {
+                dynMutVersioned = pushUniqueInt(dynMutVersioned, get(&ctD.points, 0).root);
+            };
+            postSteps = wrD.steps;
+            curExtra = wrD.extra;
+            curState = wrD.state;
+        };
     };
-    if ctx.alias.holders.size() = 0 && ctx.alias.escaped.size() = 0 && ctx.alias.unplaced.size() = 0
+    if ctx.alias.holders.size() = 0 && ctx.alias.escaped.size() = 0 && ctx.alias.mutEscaped.size() = 0 && ctx.alias.unplaced.size() = 0
         && size(&ctx.alias.borrows.keys) = 0 && size(&ctx.candidates.places.members) = 0 && ctx.candidates.places.targets.size() = 0 {
         tf = typeSteps(penv, caller, callDest, TypedSteps { ok: true, extra: curExtra, steps: [], state: curState });
         if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
@@ -2984,6 +3042,11 @@ fn finishCallEffects(
     };
     parsedCall = parseCallTerm(row);
     rawStale = heldStale(&penv.functions, &ctx.alias, &parsedCall);
+    if !callIsDirect && size(&callPosts) > 0 && ctx.alias.mutEscaped.size() > 0 {
+        for sl in sortedIntSet(&ctx.alias.mutEscaped) {
+            rawStale = pushUniqueInt(rawStale, sl);
+        };
+    };
     hasCellInnerMutArg = false;
     for aTok in &parsedCall.args {
         if size(aTok) = 2 && (wordIs(aTok, 0, "copy") || wordIs(aTok, 0, "move")) {
@@ -2991,7 +3054,7 @@ fn finishCallEffects(
             if al >= 0 && isCellInnerMutRef(penv, caller, al) { hasCellInnerMutArg = true; };
         };
     };
-    versionedOwners = [];
+    versionedOwners = dynMutVersioned;
     callMutOwners = [];
     callMutAllKnown = false;
     if callIsDirect {

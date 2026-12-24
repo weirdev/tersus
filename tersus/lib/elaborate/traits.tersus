@@ -15,12 +15,12 @@ import elaborate::check { attrTargetName, bindOldParams, checkFunction, checkFun
 import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
 import elaborate::derive { DeriveShape, ShapeRes, collectDeriveParams, collectDeriveShapeParams, deriveAutoBounds, deriveCloneFn, deriveEqFnWith, deriveEqSymFn, deriveEqTransFn, resolveDeriveShape, shapeHasListSelf };
 import elaborate::core { assocLinearError, baseNameOf, checkType, ctorInfo, ctorInfoRef, ensureInstance, hasFunction, holdsGhost, tupleType, typeCtors, typeCtorsRef, unrefOf };
-import elaborate::dyn { dynEnsureBoxFromImpl, dynEnsureFromImpl, isDynBoxTy, isDynRefTy };
+import elaborate::dyn { dynEnsureBoxFromImpl, dynEnsureFromImpl, dynEnsureMutFromImpl, isDynBoxTy, isDynRefMutTy, isDynRefTy, tyMayHoldMutDyn };
 import elaborate::expr { coerceArguments, emitCtorValue, emitFieldValue, emitVariantBuiltinValue, genericCall, implementsMarker, inferAll, inferExpr, isAllowedInLocalOpen, nodesOf, packArgument, packSize, primitiveEq, typed, typesHeads, wrapCallWithLtPreconditions };
 import elaborate::out { emit, emitBuiltinCall, emitCall, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitVar };
 import elaborate::records { NativeFn, childRefs, hasRawPattern, codecRegion, codecRegionAt, codecSize, codecSizeAt, codecTypeAt, codecTypeRef, codecTypesAt, exprOf, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, varName, codecLifetime, codecLifetimeAt };
 import elaborate::proofs { rewriteOldStatements };
-import elaborate::refs { checkCallWrites, copyExpressionOrigins, fromsOfStr, putRefResult, refResultIndex };
+import elaborate::refs { checkDynMutWrites,  checkCallWrites, copyExpressionOrigins, fromsOfStr, putRefResult, refResultIndex };
 import elaborate::wire { wireTemplateFacts };
 import elaborate::calls { BoundCallInfo, OuterLtConstraint, solveCallOuterLifetimes };
 import elaborate::state { PendingBoundCall, keepFatalNormIn, activeContextRegion, defaultRegions, StrPair, TyKind, TraitLookup, OwnerKeyKind, classifyOwnerKey, isProjOwnerKey, isSyntheticOwnerKey, isSizeKind, isNonTypeKind, isWordTypeName, wordNameOfTy, wordTyOfName, indexOfByteIn, isPackTupleTy, isPackTypeName, isWholePackName, recordPackTupleNodeLo, teHeadAt, BoundInfo, BoundMethodWhere, ConstEq, ConstInfo, CtorInfo, DeclAttr, Defined, EqImplBody, FnSig, ImplArgs, ImplAssocConst, ImplAssocType, LifetimeOutlivesBound, ProjEq, St, TE, Template, TraitAssocConst, TraitAssocType, TraitSuper, Ty, TypeOutlivesBound, addTy, addTyIn, argAt, arrayTy, beginTry, builtinValueAt, checkRefWellFormed, collectLifetimesInTy, drainPendingProjs, endTry, expect, fail, findAssocTraitInSuper, findConstTraitInSuper, firstText, fnTy, freshInterface, freshLifetime, freshRegion, freshSize, freshVar, genericHasTrailingRegion, iTrait, indexIn, indexInStr, instanceName, intText, interfaceText, isImplicitRenderRegion, isInterface, isLifetime, isRegion, isSize, isStaticRefTy, isStorageTy, joinWith, kindOf, lParam, lScoped, lifetimeNameOutlives, lifetimeOutlives, lifetimeText, loadImpliedParamOutlives, matchTyPat, nameOf, namedTy, noBoundedParts, normalizeTy, notModelled, nth, oneScope, ownedParameter, parameterOwner, parametersClone, parseIntCount, patBindKey, projOwnerKey, projTy, protocolName, protocolStr, protocolIs, rParam, rSystem, rawInstanceName, refLifetimeOf, Reference, render, resolve, sameTy, simpleTy, sizeConst, sizeText, storageShape, structGenericWith, substAssocTy, takeFnSig, traitDeclaresAssoc, traitDeclaresConst, tyAt, tyHasScopedLifetime, tyRef, tyContainsVar, typeError, typeNameText, typeOutlives, typesChanged, undoTry, unify, unifyArg, withTy, wrapTy, zonk, stubTraitParameter, GenericCall, isFloatTypeName, floatNameOfTy, floatTyOfName, takeTE, takeTes, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut, prependTE, PatMatchOut, headOwnerOfTy, lScopedIn, rSystemIn };
@@ -860,6 +860,7 @@ fn checkTraitOneMethodBody(st: St, name: &String, params: &List<String>, selfPar
     paramScope = oneScope();
     readOnly = [];
     mutParams = [];
+    let mutHoldersTr: List<String> = [];
     let tmParamLts: HashMap<String, Int> = HashMap::new();
     i = 0;
     while i < size(fs.params) && i < size(&ptysSelf) [{ affirm i >= 0; }] ~ {
@@ -871,9 +872,11 @@ fn checkTraitOneMethodBody(st: St, name: &String, params: &List<String>, selfPar
             pltTr = refLifetimeOf(&st, t);
             if pltTr >= 0 { tmParamLts.insert(clone(p), pltTr); };
         };
+        if kindOf(st, t) != TyKind::Ref && kindOf(st, t) != TyKind::MutRef && tyMayHoldMutDyn(&st, t) { mutHoldersTr.push(clone(p)); };
         paramScope = bindIn(paramScope, &p, unrefOf(st, t));
         i = i + 1;
     };
+    st.contractParams.mutHolders = mutHoldersTr;
     st.ret = rtySelf; st.scopes = paramScope; st.readOnly = readOnly; st.mutParams = mutParams; st.paramLifetimes = tmParamLts; st.writes = clone(fs.writes);
     if validationsUseLifetimeOutlives(&st.nodes, tf.outs) {
         return typeError(st, String::fromStr("outlives assertions in trait method postconditions (ensures) are not supported; use requires or where bounds"));
@@ -934,11 +937,13 @@ fn checkTraitOneMethod(st: St, name: &String, params: &List<String>, selfParamTy
     st.sizeScope = mSizeScope;
     st.regionScope = mRegScope;
     outerTrMLtScope = clone(st.lifetimeScope);
+    savedMutHolders = mem::replace(&mut st.contractParams.mutHolders, []);
     savedTmParamLts = clone(st.paramLifetimes);
     savedTmLtOut = clone(st.lifetimeOutlives);
     savedTmTyOut = clone(st.typeOutlives);
     st = checkTraitOneMethodBody(st, name, params, selfParamTy, f, &tf, &fs, &fname, refNames, refParams, refFroms);
     st.lifetimeScope = outerTrMLtScope;
+    st.contractParams.mutHolders = savedMutHolders;
     st.paramLifetimes = savedTmParamLts;
     st.lifetimeOutlives = savedTmLtOut;
     st.typeOutlives = savedTmTyOut;
@@ -4588,6 +4593,10 @@ fn templateArguments(st: St, name: &String, pts: &List<Int>, inferred: &List<TE>
                 st = copyExpressionOrigins(st, sourceNode, st.te.node);
                 arg = takeTE(&mut st);
             } else {
+                if size(&st.writes) > 0 && pk != TyKind::Ref && tyMayHoldMutDyn(&st, atz) {
+                    st = checkDynMutWrites(st, arg.node);
+                    if st.status != 0 { return st; };
+                };
                 st = expect(st, clone(what), unrefOf(st, ptz), atz);
                 if st.status != 0 { return st; };
                 if pk = TyKind::Ref {
@@ -7165,7 +7174,8 @@ fn implementsNoRefIn(st: St, tname: &String, t0: Int, seen: &HashSet<String>) ->
         TyKind::Named => {
             if isStorageTy(&st, t) { return implementsNoRefIn(st, tname, nth(&x.args, 0), seen); };
             dwProv = protocolName(&st, "DynSharedWitness");
-            if size(&dwProv.bytes) > 0 && x.name = dwProv { st.ok = false; return st; };
+            ewProv = protocolName(&st, "DynExclusiveWitness");
+            if (size(&dwProv.bytes) > 0 && x.name = dwProv) || (size(&ewProv.bytes) > 0 && x.name = ewProv) { st.ok = false; return st; };
             if x.name.eqStr("Self") {
                 selfOwner = parameterOwner(String::fromStr("Self"));
                 declared = st.defChecking && st.impls.contains(StrPair { a: tname.asStr(), b: selfOwner.asStr() });
@@ -7381,12 +7391,14 @@ fn traitArgumentsMatching(st: St, tname: String, t: Int, wantedArgs: &List<Int>)
             };
         };
     };
-    if (protocolIs(&st, "From", &tname) || protocolIs(&st, "Into", &tname)) && size(wantedArgs) = 1 && ((isDynRefTy(&st, t) && isDynRefTy(&st, get(wantedArgs, 0))) || (isDynBoxTy(&st, t) && isDynBoxTy(&st, get(wantedArgs, 0)))) {
+    if (protocolIs(&st, "From", &tname) || protocolIs(&st, "Into", &tname)) && size(wantedArgs) = 1 && ((isDynRefTy(&st, t) && isDynRefTy(&st, get(wantedArgs, 0))) || (isDynRefMutTy(&st, t) && isDynRefMutTy(&st, get(wantedArgs, 0))) || (isDynBoxTy(&st, t) && isDynBoxTy(&st, get(wantedArgs, 0)))) {
         isIntoD = protocolIs(&st, "Into", &tname);
         subDynD = if isIntoD { t } else { get(wantedArgs, 0) };
         supDynD = if isIntoD { get(wantedArgs, 0) } else { t };
         (st, dynOk, dynSpec) = if isDynBoxTy(&st, subDynD) && isDynBoxTy(&st, supDynD) {
             dynEnsureBoxFromImpl(st, subDynD, supDynD, isIntoD)
+        } else if isDynRefMutTy(&st, subDynD) && isDynRefMutTy(&st, supDynD) {
+            dynEnsureMutFromImpl(st, subDynD, supDynD, isIntoD)
         } else {
             dynEnsureFromImpl(st, subDynD, supDynD, isIntoD)
         };

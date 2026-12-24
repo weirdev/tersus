@@ -30,7 +30,7 @@ import mir::encode::types {
     SharedEnvData, TypeTable, TypeDeclInfo, FieldSpec, FieldStep,
     buildSharedEnvData, splitEnvLookup, typeKey,
     referenceType, isMutRef, unref, scalarType, listElement, boxContent,
-    fieldsOfRef, fieldTypeLookup, fieldPaths, holdsInteriorMut, holdsMutRef, holdsRef, holdsRefStored,
+    fieldsOfRef, fieldTypeLookup, fieldPaths, holdsInteriorMut, holdsMutRef, holdsRef, holdsRefStored, isDynMutHolderTy,
     tupleElemTypes, typeContainsReferences, listHasString
 };
 
@@ -860,12 +860,15 @@ fn statementLeaks(leaks: List<AliasLeak>, line: &List<Token>, borrows: &TrackedB
     if wordIs(line, rv, "deref") || wordIs(line, rv, "readfield") || wordIs(line, rv, "tupleindex") || wordIs(line, rv, "binary") || wordIs(line, rv, "isvariant") {
         return leaks;
     };
-    p5i40 = fnInfo.locals.lookupIndex(&dest);
-    if p5i40 >= 0 {
-        d = clone(*fnInfo.locals.valueRefAt(p5i40));
-        ty = d.ty;
-        if through { ty = unref(&ty); };
-        if !holdsRefStored(storage, table, &ty) { return leaks; };
+    isDynMutErase = wordIs(line, rv, "listop") && (wordIs(line, rv + 1, "dynMutToAddr") || wordIs(line, rv + 1, "dynMutWitnessNew"));
+    if !isDynMutErase {
+        p5i40 = fnInfo.locals.lookupIndex(&dest);
+        if p5i40 >= 0 {
+            d = clone(*fnInfo.locals.valueRefAt(p5i40));
+            ty = d.ty;
+            if through { ty = unref(&ty); };
+            if !holdsRefStored(storage, table, &ty) { return leaks; };
+        };
     };
     ops = rvalueOperands(line, rv);
     return appendLenderLeaks(leaks, &ops, borrows, fnInfo);
@@ -911,10 +914,30 @@ fn isModelCalleeCall(fns: &FnTable, call: &ParsedCall) -> Bool ~ {
 };
 fn heldStale(fns: &FnTable, alias: &AliasEffects, call: &ParsedCall) -> List<Int> ~ {
     if alias.holders.size() = 0 || skipsHeldEffects(fns, call) || isModelCalleeCall(fns, call) { return []; };
-    for arg in &call.args {
+    let calleeOpt: Option<Int> = if call.isDirectFn {
+        fi = fnTableIndex(fns, &call.calleeName);
+        if fi >= 0 && fi < size(&fns.items) { Option::Some { value: fi } } else { Option::None }
+    } else { Option::None };
+    for ai in 0..size(&call.args) {
+        arg = get(&call.args, ai);
         l = operandLocalTok(arg);
         if (l is Option::Some) && HashSet::contains(&alias.holders, (l as Option::Some).value) {
-            return staleLocals(alias, true, Option::None);
+            isSharedParamOnly = false;
+            if calleeOpt is Option::Some {
+                cfi = (calleeOpt as Option::Some).value;
+                if cfi >= 0 && cfi < size(&fns.items) {
+                    cf = &get(fns.items, cfi);
+                    if ai >= 0 && ai < size(&(*cf).params) {
+                        pid = get(&(*cf).params, ai);
+                        if intListHas(&(*cf).borrowed, pid) && !intListHas(&(*cf).mutBorrowed, pid) {
+                            isSharedParamOnly = true;
+                        };
+                    };
+                };
+            };
+            if !isSharedParamOnly {
+                return staleLocals(alias, true, Option::None);
+            };
         };
     };
     return [];
@@ -963,7 +986,7 @@ fn classifyAliasLocal(
         if isMutRef(&d.ty) && !intListHas(mutBorrowed, l) { refRoots.insert(l); };
     };
     referent = unref(&d.ty);
-    if holdsMutRef(storage, table, &referent) { holders.insert(l); };
+    if holdsMutRef(storage, table, &referent) || isDynMutHolderTy(storage, table, &referent) { holders.insert(l); };
     return AliasLocalSets { unplaced: unplaced, refRoots: refRoots, holders: holders };
 };
 
