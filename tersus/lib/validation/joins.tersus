@@ -2,8 +2,8 @@ import validation::context { analyzeContext, contextDifferent, knownNonnegativeW
 import std::interner::interner { Interner };
 import std::multimap::multimap { MultiMap };
 import validation::linear { linearEntails };
-import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, ForallTemplate, OrderFact, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef, VariantFact, fnBuiltin, isBuiltinFn, isHostTerm, isMintedTerm, sameConstantKind, sameValidatorFn };
-import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf };
+import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, ForallTemplate, LimitHints, OrderFact, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef, VariantFact, fnBuiltin, isBuiltinFn, isHostTerm, isMintedTerm, noLimitHints, sameConstantKind, sameValidatorFn };
+import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, Instantiated, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf };
 import validation::relations { applicationAt, emptyIntMap, intAt, maxInt, minInt, sameIn, ufFind, ufUnion };
 import validation::saturation { withInstances };
 import validation::sequenceFacts { sizeTermOf };
@@ -54,9 +54,21 @@ fn equalToAny(classes: &HashMap<Int, Int>, term: Int, terms: &List<Int>) -> Bool
     return false;
 };
 
+fn withHints(a: LimitHints, b: LimitHints) -> LimitHints {
+    return LimitHints { sliceCapped: a.sliceCapped || b.sliceCapped, satCapped: a.satCapped || b.satCapped, rowCapped: a.rowCapped || b.rowCapped, templateCapped: a.templateCapped || b.templateCapped };
+};
+
+fn instantiatedHints(made: &Instantiated) -> LimitHints {
+    return LimitHints { sliceCapped: false, satCapped: made.instancesCapped, rowCapped: false, templateCapped: made.templatesCapped };
+};
+
+// With the budget spent, the scans still run to the first split they would
+// have taken: rowCapped means a split was actually skipped, not that used >= budget.
 fn splitReadOverWrite(state: &ExecutionState, goal: ValidatorGoal, depth: Int, budget: Int, alloc: TermAllocator) -> SplitResult [{ affirm depth >= 0; }] [{ }] shrinks 2 * depth + 1 {
-    if depth <= 0 || budget <= 0 { return SplitResult { holds: false, used: 0 }; };
+    if depth <= 0 { return SplitResult { holds: false, used: 0, hints: noLimitHints() }; };
     used = 0;
+    hints = noLimitHints();
+    stopped = false;
     analysis = analyzeContext(state.context);
     signs = SignFacts { classes: emptyIntMap(), equalities: [], orders: [], zero: 0, zeroFound: false };
     signsReady = false;
@@ -64,49 +76,27 @@ fn splitReadOverWrite(state: &ExecutionState, goal: ValidatorGoal, depth: Int, b
     tried = 0;
     count = size(state.context.applications);
     for back in 0..count {
-        appOpt = applicationAt(state.context.applications, count - 1 - back);
-        if appOpt is Option::Some {
-            app = (appOpt as Option::Some).value;
-            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && tried < rowMaxWriteSplits() && used < budget && size(state.templates) = 0 {
-                if equalToAny(analysis.classes, app.id, near) {
-                    k = get(app.arguments, 1);
-                    if signsReady = false { signs = signFacts(state.context); signsReady = true; };
-                    for setAppPosition in 0..size(state.context.applications) {
-                        w = writeOf(state.context, analysis.classes, signs, k, get(state.context.applications, setAppPosition));
-                        if w.written {
-                            if sameIn(analysis.classes, get(state.context.applications, setAppPosition).id, get(app.arguments, 0)) {
-                                tried = tried + 1;
-                                r = splitAtWrite(state, analysis, goal, depth, budget - used, app.id, k, w, alloc);
-                                used = used + r.used;
-                                if r.holds { return SplitResult { holds: true, used: used }; };
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    rangeTried = 0;
-    for back in 0..count {
-        appOpt = applicationAt(state.context.applications, count - 1 - back);
-        if appOpt is Option::Some {
-            app = (appOpt as Option::Some).value;
-            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && rangeTried < rowMaxRangeSplits() && used < budget {
-                if equalToAny(analysis.classes, app.id, near) {
-                    k = get(app.arguments, 1);
-                    list = get(app.arguments, 0);
-                    for factPosition in 0..size(state.context.applications) {
-                        fact = get(state.context.applications, factPosition);
-                        if isBuiltinFn(fact.function, ValidatorBuiltin::ForallEqRange) && size(fact.arguments) = 5 && rangeTried < rowMaxRangeSplits() && used < budget {
-                            if sameIn(analysis.classes, get(fact.arguments, 0), list) || sameIn(analysis.classes, get(fact.arguments, 1), list) {
-                                for side in 0..2 {
-                                    bound = get(fact.arguments, 2 + side);
-                                    if rangeTried < rowMaxRangeSplits() && used < budget {
-                                        if linearEntails(state.context, bound, k, 0) = false && linearEntails(state.context, k, bound, -1) = false {
-                                            rangeTried = rangeTried + 1;
-                                            r = splitAtBound(state, goal, depth, budget - used, k, bound, alloc);
+        if stopped = false {
+            appOpt = applicationAt(state.context.applications, count - 1 - back);
+            if appOpt is Option::Some {
+                app = (appOpt as Option::Some).value;
+                if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && tried < rowMaxWriteSplits() && size(state.templates) = 0 {
+                    if equalToAny(analysis.classes, app.id, near) {
+                        k = get(app.arguments, 1);
+                        if signsReady = false { signs = signFacts(state.context); signsReady = true; };
+                        for setAppPosition in 0..size(state.context.applications) {
+                            if stopped = false {
+                                w = writeOf(state.context, analysis.classes, signs, k, get(state.context.applications, setAppPosition));
+                                if w.written {
+                                    if sameIn(analysis.classes, get(state.context.applications, setAppPosition).id, get(app.arguments, 0)) {
+                                        if used >= budget {
+                                            stopped = true;
+                                        } else {
+                                            tried = tried + 1;
+                                            r = splitAtWrite(state, analysis, goal, depth, budget - used, app.id, k, w, alloc);
                                             used = used + r.used;
-                                            if r.holds { return SplitResult { holds: true, used: used }; };
+                                            hints = withHints(hints, r.hints);
+                                            if r.holds { return SplitResult { holds: true, used: used, hints: hints }; };
                                         };
                                     };
                                 };
@@ -117,11 +107,51 @@ fn splitReadOverWrite(state: &ExecutionState, goal: ValidatorGoal, depth: Int, b
             };
         };
     };
-    return SplitResult { holds: false, used: used };
+    rangeTried = 0;
+    for back in 0..count {
+        if stopped = false && rangeTried < rowMaxRangeSplits() {
+            appOpt = applicationAt(state.context.applications, count - 1 - back);
+            if appOpt is Option::Some {
+                app = (appOpt as Option::Some).value;
+                if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 {
+                    if equalToAny(analysis.classes, app.id, near) {
+                        k = get(app.arguments, 1);
+                        list = get(app.arguments, 0);
+                        for factPosition in 0..size(state.context.applications) {
+                            fact = get(state.context.applications, factPosition);
+                            if isBuiltinFn(fact.function, ValidatorBuiltin::ForallEqRange) && size(fact.arguments) = 5 && rangeTried < rowMaxRangeSplits() && stopped = false {
+                                if sameIn(analysis.classes, get(fact.arguments, 0), list) || sameIn(analysis.classes, get(fact.arguments, 1), list) {
+                                    for side in 0..2 {
+                                        bound = get(fact.arguments, 2 + side);
+                                        if rangeTried < rowMaxRangeSplits() && stopped = false {
+                                            if linearEntails(state.context, bound, k, 0) = false && linearEntails(state.context, k, bound, -1) = false {
+                                                if used >= budget {
+                                                    stopped = true;
+                                                } else {
+                                                    rangeTried = rangeTried + 1;
+                                                    r = splitAtBound(state, goal, depth, budget - used, k, bound, alloc);
+                                                    used = used + r.used;
+                                                    hints = withHints(hints, r.hints);
+                                                    if r.holds { return SplitResult { holds: true, used: used, hints: hints }; };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if stopped { hints.rowCapped = true; };
+    return SplitResult { holds: false, used: used, hints: hints };
 };
 
 fn splitAtWrite(state: &ExecutionState, analysis: &ContextAnalysis, goal: &ValidatorGoal, depth: Int, budget: Int, readId: Int, k: Int, w: &WriteOf, alloc: TermAllocator) -> SplitResult [{ affirm depth >= 1; }] [{ }] shrinks 2 * depth {
     used = 0;
+    hints = noLimitHints();
     context = clone(state.context);
     sameIndex = sameIn(analysis.classes, k, w.idx);
     atOk = contextDifferent(analysis.equalities, context.applications, context.orders, context.different, analysis.differences, k, w.idx);
@@ -131,15 +161,16 @@ fn splitAtWrite(state: &ExecutionState, analysis: &ContextAnalysis, goal: &Valid
         atIdx.equalities.push(EqualityFact { left: readId, right: w.value });
         atOk = analyzeContext(atIdx).contradictory;
         if atOk = false { used = used + 1; atOk = entailsGoal(atIdx, clone(goal)); };
-        if atOk = false && used < budget {
+        if atOk = false {
             stAt = clone(state); stAt.context = clone(atIdx);
             deeper = splitReadOverWrite(stAt, clone(goal), depth - 1, budget - used, alloc);
             used = used + deeper.used;
+            hints = deeper.hints;
             atOk = deeper.holds;
         };
     };
-    if atOk = false { return SplitResult { holds: false, used: used }; };
-    if sameIndex { return SplitResult { holds: true, used: used }; };
+    if atOk = false { return SplitResult { holds: false, used: used, hints: hints }; };
+    if sameIndex { return SplitResult { holds: true, used: used, hints: hints }; };
     fa = freshAlloc(state, alloc);
     newRead = fa.nextTerm;
     nextAlloc = TermAllocator { hostLimit: fa.hostLimit, nextTerm: newRead + 1 };
@@ -156,37 +187,44 @@ fn splitAtWrite(state: &ExecutionState, analysis: &ContextAnalysis, goal: &Valid
         stEl = clone(state); stEl.context = clone(elsewhere); stEl.alloc = nextAlloc;
         deeper = splitReadOverWrite(stEl, clone(goal), depth - 1, budget - used, nextAlloc);
         used = used + deeper.used;
+        hints = withHints(hints, deeper.hints);
         elseOk = deeper.holds;
     };
-    return SplitResult { holds: elseOk, used: used };
+    return SplitResult { holds: elseOk, used: used, hints: hints };
 };
 
 fn splitAtBound(state: &ExecutionState, goal: &ValidatorGoal, depth: Int, budget: Int, k: Int, bound: Int, alloc: TermAllocator) -> SplitResult [{ affirm depth >= 1; }] [{ }] shrinks 2 * depth {
     used = 0;
-    below = clone(state.context);
-    below.orders.push(OrderFact { smaller: k, greater: bound, strict: true });
-    below = withInstances(state, below, alloc);
+    belowOrders = clone(state.context);
+    belowOrders.orders.push(OrderFact { smaller: k, greater: bound, strict: true });
+    madeBelow = withInstances(state, belowOrders, alloc);
+    hints = instantiatedHints(madeBelow);
+    below = madeBelow.context;
     belowOk = analyzeContext(below).contradictory;
     if belowOk = false { used = used + 1; belowOk = entailsGoal(below, clone(goal)); };
     if belowOk = false {
         stBe = clone(state); stBe.context = clone(below);
         deeper = splitReadOverWrite(stBe, clone(goal), depth - 1, budget - used, alloc);
         used = used + deeper.used;
+        hints = withHints(hints, deeper.hints);
         belowOk = deeper.holds;
     };
-    if belowOk = false { return SplitResult { holds: false, used: used }; };
-    above = clone(state.context);
-    above.orders.push(OrderFact { smaller: bound, greater: k, strict: false });
-    above = withInstances(state, above, alloc);
+    if belowOk = false { return SplitResult { holds: false, used: used, hints: hints }; };
+    aboveOrders = clone(state.context);
+    aboveOrders.orders.push(OrderFact { smaller: bound, greater: k, strict: false });
+    madeAbove = withInstances(state, aboveOrders, alloc);
+    hints = withHints(hints, instantiatedHints(madeAbove));
+    above = madeAbove.context;
     aboveOk = analyzeContext(above).contradictory;
     if aboveOk = false { used = used + 1; aboveOk = entailsGoal(above, clone(goal)); };
     if aboveOk = false {
         stAb = clone(state); stAb.context = clone(above);
         deeper = splitReadOverWrite(stAb, clone(goal), depth - 1, budget - used, alloc);
         used = used + deeper.used;
+        hints = withHints(hints, deeper.hints);
         aboveOk = deeper.holds;
     };
-    return SplitResult { holds: aboveOk, used: used };
+    return SplitResult { holds: aboveOk, used: used, hints: hints };
 };
 
 fn mint(state: ExecutionState) -> Minted {

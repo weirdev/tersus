@@ -2,10 +2,10 @@ import std::core::types { Option };
 import data::codec::codec { Token };
 import data::reader::reader { tokenizeMir };
 import data::validator::validator {
-    ApplicationTerm, ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
-    LocalBindingPair, LoopVariantMode, ValidatorBuiltin, ValidatorContext, ValidatorRelation,
-    ValueRef, emptyValidatorContext, encodeWireFunctionWithBindings, fnBuiltin, isBuiltinFn,
-    viSmall, wireMaxScopeDepth
+    ApplicationTerm, ConstantKind, ConstantTerm, EqualityFact, ExecutionBlock, ExecutionEnd, ExecutionStep, ForallTemplate,
+    LocalBindingPair, LoopVariantMode, TemplateNode, TemplateNodeKind, TemplateRelation,
+    ValidatorBuiltin, ValidatorContext, ValidatorRelation, ValueRef, emptyValidatorContext,
+    encodeWireFunctionWithBindings, fnBuiltin, fnSymbol, isBuiltinFn, viSmall, wireMaxScopeDepth
 };
 import mir::full::full { fullAt };
 import mir::encode::literalfacts { placeBlockLiterals };
@@ -223,6 +223,324 @@ fn verifyFastLoopCancelingWire(validator: &String) -> Int ~ {
     if verdict.startsWith("1 ") { return 0; };
     d = verdict.printError();
     return 1;
+};
+
+// Zero-binder template `0 <= local 1`: only saturation (not slice entailment) can use it.
+fn nonNegativeTemplate(id: Int) -> ForallTemplate ~ {
+    return ForallTemplate {
+        id: id,
+        nodes: [
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 1 }, arguments: [] },
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Local { local: 1 }, arguments: [] },
+        ],
+        guards: [],
+        body: TemplateRelation { relation: ValidatorRelation::AtMost, left: 0, right: 1 },
+    };
+};
+
+fn expectVerdict(verdict: &String, expectCode: Int) -> Int ~ {
+    if expectCode = 0 && verdict.eqStr("0 0 -1 -1 -1") { return 0; };
+    if expectCode = 1 && verdict.startsWith("1 ") { return 0; };
+    d = verdict.printError();
+    return 1;
+};
+
+// Fast-path `ExecutionEnd::Loop` counting n down while n != 0: the bound 0 <= n
+// comes only from a template the header assumes. withTemplate = false must fail.
+fn verifyFastTemplateBoundWire(withTemplate: Bool, validator: &String) -> Int ~ {
+    ctx = wireProbeContext();
+    binds = [LocalBindingPair { local: 1, term: 5 }];
+    let hdrSteps: List<ExecutionStep> = [];
+    if withTemplate { hdrSteps.push(ExecutionStep::AssumeForall { template: nonNegativeTemplate(1) }); };
+    let bodySteps: List<ExecutionStep> = [];
+    bodySteps.push(ExecutionStep::ApplyFresh { local: 1, function: fnBuiltin(ValidatorBuiltin::Sub), arguments: [ValueRef::Local { local: 1 }, ValueRef::Term { term: 2 }] });
+    blks = [
+        ExecutionBlock { id: 0, steps: [], end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock {
+            id: 1,
+            steps: hdrSteps,
+            end: ExecutionEnd::Loop {
+                exit: 3,
+                body: 2,
+                region: [1, 2],
+                checks: [],
+                assumptions: [],
+                measureSteps: [],
+                havoc: [1],
+                relation: ValidatorRelation::Different,
+                left: ValueRef::Local { local: 1 },
+                right: ValueRef::Term { term: 1 },
+                variant: ValueRef::Local { local: 1 },
+                variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 },
+                zero: ValueRef::Term { term: 1 },
+                variantTest: Option::None,
+                orTests: [],
+            },
+        },
+        ExecutionBlock { id: 2, steps: bodySteps, end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
+    ];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 10, 5, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    return expectVerdict(&verdict, if withTemplate { 0 } else { 1 });
+};
+
+// The same loop as `ExecutionEnd::LoopCfg`. Each body arrival must prove 0 <= n on its own:
+//   mode 0 = condition block assumes the template, one body edge -> Valid (pairs with the fast path)
+//   mode 1 = two body edges, both assume the template -> Valid
+//   mode 2 = two body edges, only the first assumes it -> Unproved
+//   mode 3 = two body edges, only the second assumes it -> Unproved
+//   mode 4 = one body edge, no template -> Unproved
+fn verifyCfgTemplateBoundWire(mode: Int, validator: &String) -> Int ~ {
+    ctx = wireProbeContext();
+    binds = [LocalBindingPair { local: 1, term: 5 }, LocalBindingPair { local: 2, term: 6 }];
+    split = mode >= 1 && mode <= 3;
+    let testSteps: List<ExecutionStep> = [];
+    if mode = 0 { testSteps.push(ExecutionStep::AssumeForall { template: nonNegativeTemplate(1) }); };
+    let firstSteps: List<ExecutionStep> = [];
+    if mode = 1 || mode = 2 { firstSteps.push(ExecutionStep::AssumeForall { template: nonNegativeTemplate(1) }); };
+    let secondSteps: List<ExecutionStep> = [];
+    if mode = 1 || mode = 3 { secondSteps.push(ExecutionStep::AssumeForall { template: nonNegativeTemplate(2) }); };
+    let bodySteps: List<ExecutionStep> = [];
+    bodySteps.push(ExecutionStep::ApplyFresh { local: 1, function: fnBuiltin(ValidatorBuiltin::Sub), arguments: [ValueRef::Local { local: 1 }, ValueRef::Term { term: 2 }] });
+    blks = [
+        ExecutionBlock { id: 0, steps: [], end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock {
+            id: 1,
+            steps: [],
+            end: ExecutionEnd::LoopCfg {
+                testEntry: 4,
+                exit: 3,
+                body: 2,
+                region: if split { [1, 2, 4, 5, 6, 7] } else { [1, 2, 4] },
+                checks: [],
+                assumptions: [],
+                measureSteps: [],
+                havoc: [1],
+                variant: ValueRef::Local { local: 1 },
+                variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 },
+                zero: ValueRef::Term { term: 1 },
+            },
+        },
+        ExecutionBlock { id: 2, steps: bodySteps, end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
+        ExecutionBlock {
+            id: 4,
+            steps: testSteps,
+            end: ExecutionEnd::Branch {
+                yes: if split { 5 } else { 2 },
+                no: 3,
+                yesSteps: [ExecutionStep::Assume { relation: ValidatorRelation::Different, left: ValueRef::Local { local: 1 }, right: ValueRef::Term { term: 1 } }],
+                noSteps: [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 1 }, right: ValueRef::Term { term: 1 } }],
+            },
+        },
+        ExecutionBlock {
+            id: 5,
+            steps: [],
+            end: ExecutionEnd::Branch {
+                yes: 6,
+                no: 7,
+                yesSteps: [ExecutionStep::Assume { relation: ValidatorRelation::Less, left: ValueRef::Local { local: 2 }, right: ValueRef::Term { term: 1 } }],
+                noSteps: [ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 2 } }],
+            },
+        },
+        ExecutionBlock { id: 6, steps: firstSteps, end: ExecutionEnd::Jump { target: 2 } },
+        ExecutionBlock { id: 7, steps: secondSteps, end: ExecutionEnd::Jump { target: 2 } },
+    ];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 10, 5, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    return expectVerdict(&verdict, if mode <= 1 { 0 } else { 1 });
+};
+
+// `templateCapped` (hint mask bit 8) must report a template scan cut short, not
+// how many templates are stored. 100 stored templates fail an unprovable 0 <= n:
+//   zeroBinder = false: index templates no read matches, nothing is skipped -> bit 8 clear
+//   zeroBinder = true: zero-binder templates overflow the guard-seed candidate scan -> bit 8 set
+fn verifyTemplateCapHintWire(zeroBinder: Bool, validator: &String) -> Int ~ {
+    ctx = wireProbeContext();
+    for i in 0..100 {
+        ctx.constants.push(ConstantTerm { id: 10 + i, kind: ConstantKind::IntConst, value: viSmall(10 + i) });
+    };
+    binds = [LocalBindingPair { local: 1, term: 5 }];
+    let steps: List<ExecutionStep> = [];
+    for i in 0..100 {
+        first = if zeroBinder {
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 10 + i }, arguments: [] }
+        } else {
+            TemplateNode { kind: TemplateNodeKind::Index, function: fnSymbol(0), value: ValueRef::Term { term: 0 }, arguments: [] }
+        };
+        steps.push(ExecutionStep::AssumeForall {
+            template: ForallTemplate {
+                id: 1 + i,
+                nodes: [first, TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 10 + i }, arguments: [] }],
+                guards: [],
+                body: TemplateRelation { relation: ValidatorRelation::AtMost, left: 1, right: 0 },
+            },
+        });
+    };
+    steps.push(ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 }, quiet: false });
+    blks = [ExecutionBlock { id: 0, steps: steps, end: ExecutionEnd::Done }];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 200, 5, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    if !verdict.startsWith("1 ") { d = verdict.printError(); return 1; };
+    templateCapped = verdict.startsWith("1 8 ") || verdict.startsWith("1 9 ") || (verdict.startsWith("1 1") && !verdict.startsWith("1 1 "));
+    if templateCapped != zeroBinder { d = verdict.printError(); return 2; };
+    return 0;
+};
+
+// Hint mask (bits: 1 slice, 2 saturation, 4 read-over-write split, 8 template) of an
+// Unproved verdict `1 <mask> <block> <step> <index>`, or -1 for any other verdict.
+fn unprovedMask(verdict: &String) -> Int ~ {
+    if verdict.startsWith("1 0 ") { return 0; };
+    if verdict.startsWith("1 1 ") { return 1; };
+    if verdict.startsWith("1 2 ") { return 2; };
+    if verdict.startsWith("1 3 ") { return 3; };
+    if verdict.startsWith("1 4 ") { return 4; };
+    if verdict.startsWith("1 5 ") { return 5; };
+    if verdict.startsWith("1 6 ") { return 6; };
+    if verdict.startsWith("1 7 ") { return 7; };
+    if verdict.startsWith("1 8 ") { return 8; };
+    if verdict.startsWith("1 9 ") { return 9; };
+    if verdict.startsWith("1 10 ") { return 10; };
+    if verdict.startsWith("1 11 ") { return 11; };
+    if verdict.startsWith("1 12 ") { return 12; };
+    if verdict.startsWith("1 13 ") { return 13; };
+    if verdict.startsWith("1 14 ") { return 14; };
+    if verdict.startsWith("1 15 ") { return 15; };
+    return -1;
+};
+
+fn expectHintBit(verdict: &String, bit: Int, set: Bool) -> Int ~ {
+    mask = unprovedMask(verdict);
+    if mask < 0 { d = verdict.printError(); return 1; };
+    isSet = if bit = 2 { (mask / 2) % 2 != 0 } else if bit = 4 { (mask / 4) % 2 != 0 } else { (mask / 8) % 2 != 0 };
+    if isSet != set { d = verdict.printError(); return 2; };
+    return 0;
+};
+
+// `forall i: i < 0 && i < 0 -> bound <= get(list, i)`: every instance's guards fail, so no
+// instance is accepted, none blocks a guard, and one saturation round sees them all.
+fn unusableReadTemplate(id: Int, list: Int, bound: Int) -> ForallTemplate ~ {
+    return ForallTemplate {
+        id: id,
+        nodes: [
+            TemplateNode { kind: TemplateNodeKind::Index, function: fnSymbol(0), value: ValueRef::Term { term: 0 }, arguments: [] },
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: list }, arguments: [] },
+            TemplateNode { kind: TemplateNodeKind::Call, function: fnBuiltin(ValidatorBuiltin::Get), value: ValueRef::Term { term: 0 }, arguments: [1, 0] },
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: bound }, arguments: [] },
+        ],
+        guards: [
+            TemplateRelation { relation: ValidatorRelation::Less, left: 0, right: 3 },
+            TemplateRelation { relation: ValidatorRelation::Less, left: 0, right: 3 },
+        ],
+        body: TemplateRelation { relation: ValidatorRelation::AtMost, left: 3, right: 2 },
+    };
+};
+
+// Up to 31 reads get(7, 10 + i) of list term 7.
+fn readsContext(reads: Int) -> ValidatorContext ~ {
+    ctx = wireProbeContext();
+    for i in 0..31 {
+        if i < reads {
+            ctx.applications.push(ApplicationTerm { id: 300 + i, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [7, 10 + i] });
+        };
+    };
+    return ctx;
+};
+
+// Eight distinct read templates over list 7: one instance each per read of list 7.
+fn withReadTemplates(steps: List<ExecutionStep>) -> List<ExecutionStep> ~ {
+    out = steps;
+    for t in 0..8 {
+        out.push(ExecutionStep::AssumeForall { template: unusableReadTemplate(1 + t, 7, 60 + t) });
+    };
+    return out;
+};
+
+// Saturation hint (bit 2) at the 240-instance cap on an unprovable 0 <= get(7, 10):
+// 8 templates x 30 reads fill the cap exactly (and the template over list 8, scanned
+// last, has no read, so nothing is dropped) -> clear; a 31st read drops instances -> set.
+fn verifyInstanceCapHintWire(reads: Int, validator: &String) -> Int ~ {
+    ctx = readsContext(reads);
+    binds = [LocalBindingPair { local: 1, term: 5 }];
+    steps = withReadTemplates([ExecutionStep::AssumeForall { template: unusableReadTemplate(9, 8, 1) }]);
+    steps.push(ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Term { term: 300 }, quiet: false });
+    blks = [ExecutionBlock { id: 0, steps: steps, end: ExecutionEnd::Done }];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 600, 5, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    return expectHintBit(&verdict, 2, reads > 30);
+};
+
+// Read-over-write hint (bit 4) on an unprovable 0 <= get(l1, k), where each of `writes`
+// writes set(l0, i_j, v_j) equals l1. One write stops at the depth limit (3 splits)
+// -> clear; four writes branch past the 24-split budget with splits left -> set.
+fn verifyRowCapHintWire(writes: Int, validator: &String) -> Int ~ {
+    ctx = wireProbeContext();
+    for j in 0..4 {
+        if j < writes {
+            ctx.applications.push(ApplicationTerm { id: 40 + j, function: fnBuiltin(ValidatorBuiltin::Set), arguments: [7, 20 + j, 30 + j] });
+            ctx.equalities.push(EqualityFact { left: 40 + j, right: 8 });
+        };
+    };
+    ctx.applications.push(ApplicationTerm { id: 50, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [8, 9] });
+    binds = [LocalBindingPair { local: 1, term: 5 }];
+    steps = [ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Term { term: 50 }, quiet: false }];
+    blks = [ExecutionBlock { id: 0, steps: steps, end: ExecutionEnd::Done }];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 100, 5, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    return expectHintBit(&verdict, 4, writes > 1);
+};
+
+// A LoopCfg body arrival (n = get(7, 10)) whose well-foundedness proof hits the
+// instance cap reports that hint (bit 2) instead of an empty one.
+fn verifyCfgArrivalHintWire(validator: &String) -> Int ~ {
+    ctx = readsContext(31);
+    binds = [LocalBindingPair { local: 1, term: 5 }];
+    testSteps = withReadTemplates([]);
+    let bodySteps: List<ExecutionStep> = [];
+    bodySteps.push(ExecutionStep::ApplyFresh { local: 1, function: fnBuiltin(ValidatorBuiltin::Sub), arguments: [ValueRef::Local { local: 1 }, ValueRef::Term { term: 2 }] });
+    blks = [
+        ExecutionBlock { id: 0, steps: [], end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock {
+            id: 1,
+            steps: [],
+            end: ExecutionEnd::LoopCfg {
+                testEntry: 4,
+                exit: 3,
+                body: 2,
+                region: [1, 2, 4],
+                checks: [],
+                assumptions: [],
+                measureSteps: [],
+                havoc: [1],
+                variant: ValueRef::Local { local: 1 },
+                variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 },
+                zero: ValueRef::Term { term: 1 },
+            },
+        },
+        ExecutionBlock { id: 2, steps: bodySteps, end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
+        ExecutionBlock {
+            id: 4,
+            steps: testSteps,
+            end: ExecutionEnd::Branch {
+                yes: 2,
+                no: 3,
+                yesSteps: [
+                    ExecutionStep::Assume { relation: ValidatorRelation::Different, left: ValueRef::Local { local: 1 }, right: ValueRef::Term { term: 1 } },
+                    ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 1 }, right: ValueRef::Term { term: 300 } },
+                ],
+                noSteps: [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 1 }, right: ValueRef::Term { term: 1 } }],
+            },
+        },
+    ];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 600, 5, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    if !verdict.startsWith("1 ") || !verdict.contains(" 1 -1 ") { d = verdict.printError(); return 1; };
+    return expectHintBit(&verdict, 2, true);
 };
 
 fn baseMirLines() -> List<String> ~ {
@@ -649,5 +967,33 @@ if rFast != 0 { return 110 + rFast; };
 // 6. Fast-loop literal placement unit checks (variant/variantOther/zero, scalar zero, note alignment, LoopCfg).
 rLit = verifyFastLoopLiteralPlacement();
 if rLit != 0 { return 130 + rLit; };
+
+// 7. Loop well-foundedness from a template: fast path and LoopCfg agree, and each
+//    LoopCfg body arrival proves the bound alone (no template leaks across edges).
+for withTemplate in [true, false] {
+    rft = verifyFastTemplateBoundWire(withTemplate, &validator.value);
+    if rft != 0 { return if withTemplate { 170 } else { 171 }; };
+};
+for mode in 0..5 {
+    rct = verifyCfgTemplateBoundWire(mode, &validator.value);
+    if rct != 0 { return 180 + mode; };
+};
+
+// 8. Limit hints report a scan or search actually cut short: not the stored template
+//    count, not a full instance list with nothing dropped, not a depth-limited split.
+for zeroBinder in [false, true] {
+    rcap = verifyTemplateCapHintWire(zeroBinder, &validator.value);
+    if rcap != 0 { return if zeroBinder { 192 + rcap } else { 190 + rcap }; };
+};
+for reads in [30, 31] {
+    rinst = verifyInstanceCapHintWire(reads, &validator.value);
+    if rinst != 0 { return if reads > 30 { 202 + rinst } else { 200 + rinst }; };
+};
+for writes in [1, 4] {
+    rrow = verifyRowCapHintWire(writes, &validator.value);
+    if rrow != 0 { return if writes > 1 { 212 + rrow } else { 210 + rrow }; };
+};
+rarr = verifyCfgArrivalHintWire(&validator.value);
+if rarr != 0 { return 220 + rarr; };
 
 return 0;
