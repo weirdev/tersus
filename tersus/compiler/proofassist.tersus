@@ -1,0 +1,431 @@
+import compiler::bootstrap { StatusOut, statusErr, statusOk };
+import compiler::cliargs { ProofQuery };
+import compiler::clioutput { eprintLine };
+import compiler::compiler { LinkOut, captureFullMir, collectPhysicalBridges, filterBridgeFrameIndices, runE0 };
+import compiler::os { Worker, countNewlines, execMemfd, splitLines, trimAscii };
+import compiler::proof { EncodedFrameSpan, extractModelStorage, packFrameViewsBatch, parseEncodedFrames, prepareProofView };
+import compiler::proofbatch { parseRawValidatorVerdict };
+import data::validator::verdict { parseVerdictInts };
+import data::codec::codec { pushIntDigits, quoteName };
+import data::defs::defs { DefKind };
+import data::reader::reader { tokenizeMirStr };
+import data::validator::validator { ValidationOutcome };
+import mir::full::full { FullProgram };
+import mir::full::tokens { integerAt, quotedAt, textAt, wordIs };
+
+struct ProofInput {
+    pub error: String,
+    pub mono: Bool,
+    pub physical: Bool,
+    pub mir: String,
+    pub encoded: String,
+    pub spans: List<EncodedFrameSpan>,
+    pub kept: List<Int>
+};
+
+struct ProofRefusal {
+    pub error: String,
+    pub frame: Int,
+    pub outcome: ValidationOutcome
+};
+
+struct ProofSite {
+    pub frame: String,
+    pub block: Int,
+    pub step: Int,
+    pub line: Int,
+    pub column: Int,
+    pub note: String
+};
+impl Clone for ProofSite { };
+
+struct ProofOrigin { pub frame: String, pub pkg: String, pub moduleName: String, pub stem: String };
+impl Clone for ProofOrigin { };
+
+struct ProofSites { pub error: String, pub truncated: Bool, pub sites: List<ProofSite>, pub origins: List<ProofOrigin> };
+
+fn proofInputError(error: String) -> ProofInput ~ {
+    return ProofInput { error: error, mono: false, physical: false, mir: String::new(), encoded: String::new(), spans: [], kept: [] };
+};
+
+fn proofEncodeRequest<'a>(header: String, mir: &String, e0: &Worker, label: Str<'a>) -> StatusOut ~ {
+    text = header;
+    d0 = text.pushStrView("\nprogram ");
+    d1 = pushIntDigits(&mut text, countNewlines(mir));
+    d2 = text.pushByte(toByte(10));
+    d3 = text.pushStr(mir);
+    return runE0(e0, &text, label);
+};
+
+fn proofFrames(e0: &Worker, prog: &FullProgram, mono: Bool, physical: Bool, filtered: &HashSet<String>) -> ProofInput ~ {
+    mir = captureFullMir(prog);
+    if !mir.ok { return proofInputError(mir.error); };
+    header = String::fromStr(if mono { "pass validation-mono-encode" } else { "pass validation-encode" });
+    if physical { d0 = header.pushStrView(" physical"); };
+    got = proofEncodeRequest(header, &mir.value, e0, "proof encoding");
+    if !got.ok { return proofInputError(got.error); };
+    frames = parseEncodedFrames(got.value.asStr());
+    if !frames.ok { return proofInputError(frames.error); };
+    kept = filterBridgeFrameIndices(got.value.asStr(), &frames.spans, filtered);
+    return ProofInput { error: String::new(), mono: mono, physical: physical, mir: mir.value, encoded: got.value, spans: frames.spans, kept: kept };
+};
+
+// ENTRY spans borrow escaped bytes; decode only when the proof CLI needs a source name.
+fn decodeProofFrameName<'a>(raw: Str<'a>) -> Option<String> ~ {
+    quoted = "\"".concat(raw).concatStr("\"");
+    row = tokenizeMirStr(quoted.asStr());
+    if row.out is Option::None { return Option::None; };
+    ts = (row.out as Option::Some).value;
+    if size(&ts) != 1 || !quotedAt(&ts, 0) { return Option::None; };
+    return Option::Some { value: textAt(&ts, 0) };
+};
+
+fn proofFrameNameBody(quoted: &String) -> Str from quoted ~ {
+    n = size(&quoted.bytes);
+    if n < 2 { return ""; };
+    return quoted.sub(1, n - 1);
+};
+
+fn proofFrameIndex(input: &ProofInput, frame: &String) -> Int ~ {
+    encoded = input.encoded.asStr();
+    quoted = quoteName(frame);
+    raw = proofFrameNameBody(&quoted);
+    for i in &input.kept {
+        if i >= 0 && i < size(&input.spans) && get(&input.spans, i).view(encoded).name.same(raw) { return i; };
+    };
+    return 0 - 1;
+};
+
+fn firstProofRefusal(valPath: &String, input: &ProofInput, onlyFrame: &String) -> ProofRefusal ~ {
+    let args: List<String> = [];
+    encoded = input.encoded.asStr();
+    quoted = quoteName(onlyFrame);
+    raw = proofFrameNameBody(&quoted);
+    let indices: List<Int> = [];
+    for i in &input.kept {
+        if i >= 0 && i < size(&input.spans) {
+            fv = get(&input.spans, i).view(encoded);
+            if size(&onlyFrame.bytes) = 0 || fv.name.same(raw) {
+                indices.push(i);
+            };
+        };
+    };
+    if size(&onlyFrame.bytes) > 0 && size(&indices) = 0 {
+        return ProofRefusal { error: "proof: no validation frame named ".concatString(onlyFrame), frame: 0 - 1, outcome: ValidationOutcome::Valid };
+    };
+    if size(&indices) = 0 {
+        return ProofRefusal { error: String::new(), frame: 0 - 1, outcome: ValidationOutcome::Valid };
+    };
+    req = packFrameViewsBatch(encoded, &input.spans, &indices, 0, size(&indices));
+    res = execMemfd(valPath, &args, &req, true);
+    if !res.ok || res.code != 0 {
+        return ProofRefusal { error: String::fromStr("proof: certified validator did not return a verdict"), frame: 0 - 1, outcome: ValidationOutcome::Valid };
+    };
+    rawVerdict = parseRawValidatorVerdict(&res.stdout, &res.stderr);
+    if !rawVerdict.ok {
+        return ProofRefusal { error: rawVerdict.error, frame: 0 - 1, outcome: ValidationOutcome::Valid };
+    };
+    parsed = parseVerdictInts(rawVerdict.code, rawVerdict.hintsMask, rawVerdict.block, rawVerdict.step, rawVerdict.index);
+    if parsed is Option::None {
+        return ProofRefusal { error: String::fromStr("proof: invalid validator verdict"), frame: 0 - 1, outcome: ValidationOutcome::Valid };
+    };
+    v = (parsed as Option::Some).value;
+    if !(v.outcome is ValidationOutcome::Valid) {
+        if v.index < 0 || v.index >= size(&indices) {
+            return ProofRefusal { error: String::fromStr("proof: invalid validator frame index"), frame: 0 - 1, outcome: ValidationOutcome::Valid };
+        };
+        return ProofRefusal { error: String::new(), frame: get(&indices, v.index), outcome: v.outcome };
+    };
+    return ProofRefusal { error: String::new(), frame: 0 - 1, outcome: ValidationOutcome::Valid };
+};
+
+fn proofSitesError(error: String) -> ProofSites ~ {
+    return ProofSites { error: error, truncated: false, sites: [], origins: [] };
+};
+
+fn proofSitesAt(e0: &Worker, input: &ProofInput, frame: &String, line: Int, column: Int) -> ProofSites ~ {
+    return proofSitesQuery(e0, input, frame, line, column, true);
+};
+
+fn proofSites(e0: &Worker, input: &ProofInput, frame: &String, block: Int, step: Int) -> ProofSites ~ {
+    return proofSitesQuery(e0, input, frame, block, step, size(&frame.bytes) = 0);
+};
+
+fn proofSitesQuery(e0: &Worker, input: &ProofInput, frame: &String, first: Int, second: Int, byPosition: Bool) -> ProofSites ~ {
+    hdr = String::fromStr(if input.mono { "pass validation-mono-sites " } else { "pass validation-sites " });
+    if input.physical { d0 = hdr.pushStrView("physical "); };
+    if byPosition { dSource = hdr.pushStrView("entry-file "); };
+    if size(&frame.bytes) > 0 {
+        if byPosition { dFilter = hdr.pushStrView("function "); };
+        frameText = quoteName(frame);
+        d1 = hdr.pushStr(&frameText);
+        d2 = hdr.pushByte(toByte(32));
+    };
+    d3 = pushIntDigits(&mut hdr, first);
+    d4 = hdr.pushByte(toByte(32));
+    d5 = pushIntDigits(&mut hdr, second);
+    got = proofEncodeRequest(hdr, &input.mir, e0, "proof source map");
+    if !got.ok { return proofSitesError(got.error); };
+    if got.value.eqStr("SITES 1\nTRUNCATED\n") {
+        return ProofSites { error: String::new(), truncated: true, sites: [], origins: [] };
+    };
+    lines = splitLines(&got.value);
+    if size(&lines) = 0 || !get(&lines, 0).eqStr("SITES 1") {
+        return proofSitesError(String::fromStr("proof: invalid source map response"));
+    };
+    sites = [];
+    origins = [];
+    for i in 1..size(&lines) {
+        line = get(&lines, i);
+        if size(&line.bytes) > 0 {
+            row = tokenizeMirStr(line.asStr());
+            if row.out is Option::None { return proofSitesError(String::fromStr("proof: invalid source map row")); };
+            ts = (row.out as Option::Some).value;
+            if size(&ts) = 5 && wordIs(&ts, 0, "SOURCE") && quotedAt(&ts, 1) && quotedAt(&ts, 2) && quotedAt(&ts, 3) && quotedAt(&ts, 4) {
+                origins.push(ProofOrigin { frame: textAt(&ts, 1), pkg: textAt(&ts, 2), moduleName: textAt(&ts, 3), stem: textAt(&ts, 4) });
+            } else {
+                if size(&ts) != 7 || !wordIs(&ts, 0, "SITE") || !quotedAt(&ts, 1) || !quotedAt(&ts, 6) {
+                    return proofSitesError(String::fromStr("proof: invalid source map row"));
+                };
+                b = integerAt(&ts, 2);
+                s = integerAt(&ts, 3);
+                l = integerAt(&ts, 4);
+                c = integerAt(&ts, 5);
+                if b is Option::None || s is Option::None || l is Option::None || c is Option::None {
+                    return proofSitesError(String::fromStr("proof: invalid source map coordinates"));
+                };
+                sites.push(ProofSite { frame: textAt(&ts, 1), block: (b as Option::Some).value, step: (s as Option::Some).value, line: (l as Option::Some).value, column: (c as Option::Some).value, note: textAt(&ts, 6) });
+            };
+        };
+    };
+    return ProofSites { error: String::new(), truncated: false, sites: sites, origins: origins };
+};
+
+fn proofProbe(valPath: &String, input: &ProofInput, idx: Int, block: Int, step: Int, deep: Bool) -> StatusOut ~ {
+    if idx < 0 || idx >= size(&input.spans) { return statusErr(String::fromStr("proof: missing validation frame")); };
+    frame = get(&input.spans, idx).view(input.encoded.asStr());
+    req = String::fromStr("-1 1 ");
+    d0 = pushIntDigits(&mut req, block);
+    d1 = req.pushByte(toByte(32));
+    d2 = pushIntDigits(&mut req, step);
+    d3 = req.pushStrView(if deep { " 1 " } else { " 0 " });
+    d4 = req.pushStrView(frame.payload);
+    let args: List<String> = [];
+    res = execMemfd(valPath, &args, &req, true);
+    if !res.ok || res.code != 0 || size(&res.stdout.bytes) > 1048576 {
+        return statusErr(String::fromStr("proof: diagnostic validator failed"));
+    };
+    doc = trimAscii(&res.stdout);
+    if !doc.startsWith("{") || !doc.endsWith("}") {
+        return statusErr(String::fromStr("proof: validator did not return a diagnostic object"));
+    };
+    return statusOk(doc);
+};
+
+fn appendProofJsonString(out: &mut String, text: &String) -> Int writes(out) ~ {
+    d0 = out.pushByte(toByte(34));
+    for b in &text.bytes {
+        n = toInt(b);
+        if n = 34 || n = 92 {
+            d1 = out.pushByte(toByte(92));
+            d2 = out.pushByte(b);
+        } else if n < 32 {
+            d3 = out.pushStrView("\\u00");
+            h = n / 16;
+            l = n % 16;
+            d4 = out.pushByte(toByte(if h < 10 { h + 48 } else { h + 87 }));
+            d5 = out.pushByte(toByte(if l < 10 { l + 48 } else { l + 87 }));
+        } else {
+            d6 = out.pushByte(b);
+        };
+    };
+    return out.pushByte(toByte(34));
+};
+
+fn proofExplanationMessage(diagnostic: &String) -> Str from diagnostic ~ {
+    // The certified worker emits at most one message, using fixed ASCII prose and integers.
+    marker = "\"message\":\"";
+    at = diagnostic.findStr(marker, 0);
+    n = size(&diagnostic.bytes);
+    if at < 0 || at > n || n - at < marker.bytes.len { return ""; };
+    start = at + marker.bytes.len;
+    stop = diagnostic.find(toByte(34), start);
+    if stop < start || stop >= n { return ""; };
+    return diagnostic.sub(start, stop);
+};
+
+fn appendProofTextSite(out: &mut String, site: &ProofSite, diagnostic: &String) -> Int writes(out) ~ {
+    d0 = out.pushStr(&site.frame);
+    if site.line > 0 {
+        d1 = out.pushStrView(":"); d2 = pushIntDigits(out, site.line);
+        d3 = out.pushStrView(":"); d4 = pushIntDigits(out, site.column);
+    };
+    d5 = out.pushStrView(": ");
+    if site.note.eqStr("boundary") { d6 = out.pushStrView("context before statement"); }
+    else if size(&site.note.bytes) > 0 {
+        note = site.note.asStr();
+        d7 = out.pushStrView(note.sub(0, note.find(toByte(9), 0)));
+    } else { d8 = out.pushStrView("no source label for this obligation"); };
+    if diagnostic.contains("\"default\":\"unproved\"") { d9 = out.pushStrView(" (unproved at the normal budget)"); }
+    else if diagnostic.contains("\"default\":\"proved\"") { d10 = out.pushStrView(" (proved on the first observed visit)"); }
+    else if diagnostic.contains("\"visit\":null") { d11 = out.pushStrView(" (no observed state)"); };
+    d12 = out.pushStrView("\n");
+    reason = proofExplanationMessage(diagnostic);
+    if !reason.isEmpty() { d13 = out.pushStrView("  "); d14 = out.pushStrView(reason); d15 = out.pushStrView("\n"); };
+    if diagnostic.contains("\"default\":\"proved\"") && diagnostic.contains("\"normal\":{") && !diagnostic.contains("\"normal\":{\"code\":0,") {
+        dRef = out.pushStrView("  Ordinary validation refused this frame; the first visit is not the whole result.\n");
+    };
+    if diagnostic.contains("\"deep\":\"proved\"") { d16 = out.pushStrView("  Deep search found a proof; the ordinary verdict is unchanged.\n"); }
+    else if diagnostic.contains("\"deep\":\"unproved\"") { d17 = out.pushStrView("  Deep search did not find a proof.\n"); };
+    return 0;
+};
+
+fn appendProofSite(out: &mut String, site: &ProofSite, origins: &List<ProofOrigin>, diagnostic: &String, asJson: Bool) -> Int writes(out) ~ {
+    if !asJson { return appendProofTextSite(out, site, diagnostic); };
+    d0 = out.pushStrView("{\"frame\":");
+    d1 = appendProofJsonString(out, &site.frame);
+    d2 = out.pushStrView(",\"block\":");
+    d3 = pushIntDigits(out, site.block);
+    d4 = out.pushStrView(",\"step\":");
+    d5 = pushIntDigits(out, site.step);
+    d6 = out.pushStrView(",\"line\":");
+    d7 = pushIntDigits(out, site.line);
+    d8 = out.pushStrView(",\"column\":");
+    d9 = pushIntDigits(out, site.column);
+    d10 = out.pushStrView(",\"note\":");
+    d11 = appendProofJsonString(out, &site.note);
+    found = false;
+    for origin in origins {
+        if !found && origin.frame = site.frame {
+            found = true;
+            dPkg = out.pushStrView(",\"source\":{\"package\":");
+            dPkgVal = appendProofJsonString(out, &origin.pkg);
+            dMod = out.pushStrView(",\"module\":");
+            dModVal = appendProofJsonString(out, &origin.moduleName);
+            dStem = out.pushStrView(",\"stem\":");
+            dStemVal = appendProofJsonString(out, &origin.stem);
+            dEnd = out.pushByte(toByte(125));
+        };
+    };
+    d12 = out.pushStrView(",\"diagnostic\":");
+    d13 = out.pushStr(diagnostic);
+    return out.pushByte(toByte(125));
+};
+
+fn proofPrint<'a>(query: &ProofQuery, snapshot: &String, state: Str<'a>, entries: &String, detail: &String) -> Int ~ {
+    if query.json {
+        out = String::fromStr("{\"version\":1,\"status\":");
+        stateText = state.toString();
+        d0 = appendProofJsonString(&mut out, &stateText);
+        d1 = out.pushStrView(",\"entry\":");
+        d2 = appendProofJsonString(&mut out, &query.target);
+        d3 = out.pushStrView(",\"snapshot_sha256\":");
+        d4 = appendProofJsonString(&mut out, snapshot);
+        d5 = out.pushStrView(",\"sites\":[");
+        d6 = out.pushStr(entries);
+        d7 = out.pushStrView("],\"message\":");
+        d8 = appendProofJsonString(&mut out, detail);
+        d9 = out.pushStrView("}\n");
+        d10 = out.print();
+    } else {
+        d11 = state.print(); d12 = ": ".print(); d13 = detail.print(); d14 = "\n".print();
+        if size(&entries.bytes) > 0 { d15 = entries.print(); d16 = "Use --json for the stored facts and search limits.\n".print(); };
+    };
+    return 0;
+};
+
+fn selectEntryProofFrame(frame: &String, prog: &FullProgram, target: &String) -> Bool ~ {
+    if textAt(&prog.entry.header, 1) = frame { return true; };
+    id = prog.entry.defId;
+    if id < 0 || id >= size(&prog.defs) { return false; };
+    entry = get(&prog.defs, id);
+    if entry.kind != DefKind::Entry || size(&entry.fileStem.bytes) = 0 { return false; };
+    fnName = frame.asStr();
+    for def in &prog.defs {
+        if (def.kind = DefKind::Fn || def.kind = DefKind::TraitImpl) && def.pkg = entry.pkg && def.modu = entry.modu && def.fileStem = entry.fileStem {
+            if def.canonicalName = frame { return true; };
+            if def.isGeneric && fnName.startsWith(def.canonicalName.asStr()) && fnName.find(toByte(60), 0) = size(&def.canonicalName.bytes) { return true; };
+        };
+    };
+    return false;
+};
+
+fn explainProofAt(e0: &Worker, valPath: &String, query: &ProofQuery, snap: &String, input: &ProofInput, prog: &FullProgram) -> Int ~ {
+    sites = proofSitesAt(e0, input, &query.frame, query.line, query.column);
+    if size(&sites.error.bytes) > 0 { d0 = eprintLine(&sites.error); return 1; };
+    if sites.truncated {
+        return proofPrint(query, snap, "ambiguous", String::new(), String::fromStr("source map truncated; narrow the selection by column or --function"));
+    };
+    entries = String::new();
+    count = 0;
+    for site in &sites.sites {
+        selected = (size(&query.frame.bytes) = 0 || query.frame = site.frame) && selectEntryProofFrame(&site.frame, prog, &query.target);
+        if selected {
+            idx = proofFrameIndex(input, &site.frame);
+            if idx >= 0 {
+                if count >= 16 {
+                    return proofPrint(query, snap, "ambiguous", String::new(), String::fromStr("too many validation sites; narrow the selection by column or --function"));
+                };
+                observed = proofProbe(valPath, input, idx, site.block, site.step, query.deep);
+                if !observed.ok { d1 = eprintLine(&observed.error); return 1; };
+                if count > 0 && query.json { d2 = entries.pushByte(toByte(44)); };
+                d3 = appendProofSite(&mut entries, site, &sites.origins, &observed.value, query.json);
+                count = count + 1;
+            };
+        };
+    };
+    if count = 0 { return proofPrint(query, snap, "unmapped", String::new(), String::fromStr("no validation site found at that location")); };
+    return proofPrint(query, snap, "mapped", &entries, String::fromStr("validation sites at the selected location (see each diagnostic for coverage)"));
+};
+
+fn explainFirstRefusal(e0: &Worker, valPath: &String, query: &ProofQuery, snap: &String, input: &ProofInput, refused: &ProofRefusal) -> Int ~ {
+    if size(&refused.error.bytes) > 0 { d0 = eprintLine(&refused.error); return 1; };
+    if refused.outcome is ValidationOutcome::Valid {
+        return proofPrint(query, snap, "no_failure", String::new(), String::fromStr("no validation refusal found"));
+    };
+    if refused.frame < 0 || refused.frame >= size(&input.spans) { d1 = "proof: missing failing frame\n".printError(); return 1; };
+    decoded = decodeProofFrameName(get(&input.spans, refused.frame).view(input.encoded.asStr()).name);
+    if decoded is Option::None { dName = "proof: invalid failing frame name\n".printError(); return 1; };
+    frame = (decoded as Option::Some).value;
+    if !(refused.outcome is ValidationOutcome::Unproved) {
+        detail = "cannot explain an unmodeled operation or graph in ".concatString(&frame);
+        return proofPrint(query, snap, "unsupported", String::new(), &detail);
+    };
+    v = refused.outcome as ValidationOutcome::Unproved;
+    site = ProofSite { frame: clone(frame), block: v.block, step: v.step, line: 0, column: 0, note: String::new() };
+    result = proofProbe(valPath, input, refused.frame, 0 - 1, 0 - 1, query.deep);
+    if !result.ok { d2 = eprintLine(&result.error); return 1; };
+    // Synthetic checks can reuse a block/step number. Only a real observed step has a source site.
+    observed = result.value.contains("\"status\":\"selected\"") && result.value.contains("\"loop_sweep\":false") && result.value.contains("\"default\":\"unproved\"");
+    moved = if observed && v.block >= 0 && v.step >= 0 { proofSites(e0, input, &frame, v.block, v.step) } else { proofSitesError(String::new()) };
+    if !moved.truncated && size(&moved.error.bytes) = 0 && size(&moved.sites) = 1 { site = clone(get(&moved.sites, 0)); };
+    out = String::new();
+    d3 = appendProofSite(&mut out, &site, &moved.origins, &result.value, query.json);
+    detail = String::fromStr(if moved.truncated { "ordinary validation did not prove this obligation; source map truncated" } else { "ordinary validation did not prove this obligation" });
+    return proofPrint(query, snap, "unproved", &out, &detail);
+};
+
+fn runProofCommand(e0: &Worker, valPath: &String, query: &ProofQuery, snap: &String, linked: &LinkOut) -> Int ~ {
+    let bridges: HashSet<String> = HashSet::new();
+    if linked.hasCore {
+        physical = extractModelStorage(clone(linked.coreProg));
+        if !physical.ok { d0 = eprintLine(&physical.error); return 1; };
+        bridges = collectPhysicalBridges(&physical.view.functions);
+        if query.line = 0 && size(&query.frame.bytes) = 0 {
+            let none: HashSet<String> = HashSet::new();
+            core = proofFrames(e0, &physical.view, true, true, &none);
+            if size(&core.error.bytes) > 0 { return proofPrint(query, snap, "unsupported", String::new(), &core.error); };
+            first = firstProofRefusal(valPath, &core, String::new());
+            if !(first.outcome is ValidationOutcome::Valid) || size(&first.error.bytes) > 0 {
+                return explainFirstRefusal(e0, valPath, query, snap, &core, &first);
+            };
+        };
+    };
+    prep = prepareProofView(clone(linked.linkedProg));
+    if !prep.ok { d1 = eprintLine(&prep.error); return 1; };
+    input = proofFrames(e0, &prep.view, prep.mono, false, &bridges);
+    if size(&input.error.bytes) > 0 { return proofPrint(query, snap, "unsupported", String::new(), &input.error); };
+    if query.line > 0 { return explainProofAt(e0, valPath, query, snap, &input, &prep.view); };
+    first = firstProofRefusal(valPath, &input, &query.frame);
+    return explainFirstRefusal(e0, valPath, query, snap, &input, &first);
+};

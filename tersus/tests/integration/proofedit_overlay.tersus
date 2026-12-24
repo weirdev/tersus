@@ -1,0 +1,148 @@
+import std::sys::exit { rtEntryFinish };
+import compiler::capture { CaptureOpts, CaptureOut, DirNode, captureEntry, captureOverlay, serializeRequest };
+import compiler::os { sha256String };
+import compiler::proofedit { proofCandidates, proofConditionAllowed, proofInsert, proofSourceOffset };
+
+fn fail<'a>(msg: Str<'a>) -> Int ~ {
+    "FAIL proofedit_overlay: ".printError();
+    msg.printError();
+    "\n".printError();
+    return 1;
+};
+
+fn wireFixture(source: &String, fromSource: Bool) -> CaptureOut ~ {
+    opts = CaptureOpts { noPrelude: false, stdRoot: String::new(), pkgRoots: [], catalog: String::fromStr("catalog fixture\n") };
+    entry = String::fromStr(if fromSource { "<source>" } else { "/project/m\"ain.tersus" });
+    let baseDirs: HashMap<String, DirNode> = HashMap::new();
+    let baseFiles: HashMap<String, String> = HashMap::new();
+    let dirs: HashMap<String, DirNode> = HashMap::new();
+    let files: HashMap<String, String> = HashMap::new();
+    dirs.insert(String::fromStr("/project"), DirNode { subdirs: [], files: [String::fromStr("m\"ain.tersus")] });
+    baseFiles.insert(String::fromStr("/project/a.tersus"), String::fromStr("files 1\nfile \"/project/m\\\"ain.tersus\" 9\nreturn 0;\n"));
+    files.insert(String::fromStr("/project/z.tersus"), String::fromStr("// later dependency without trailing newline"));
+    files.insert(entry.clone(), source.clone());
+    let noCanon: List<String> = [];
+    return serializeRequest(&opts, true, &entry, fromSource, &noCanon, &noCanon, &baseDirs, &baseFiles, &dirs, &files);
+};
+
+fn testCapture() -> Int ~ {
+    orig = String::fromStr("// α\n");
+    updated = String::fromStr("// αβ\nreturn 42;\n");
+    cap = wireFixture(&orig, false);
+    before = sha256String(&cap.request);
+    entry = captureEntry(&cap);
+    if !entry.ok || entry.fromSource || !entry.path.eqStr("/project/m\"ain.tersus") || entry.source != orig {
+        return fail("wrong original entry");
+    };
+    if entry.start < 0 || entry.end < entry.start || entry.end >= size(&cap.request.bytes) {
+        return fail("invalid original byte range");
+    };
+    if entry.end - entry.start != 6 || !cap.request.sub(entry.start, entry.end).same(orig.asStr()) {
+        return fail("source range is not byte-exact");
+    };
+    over = captureOverlay(&cap, &updated);
+    expected = wireFixture(&updated, false);
+    if !over.ok || !over.hasStd || over.request != expected.request {
+        return fail("overlay differs from clean serialization of the same dependency tree");
+    };
+    after = captureEntry(&over);
+    if !after.ok || after.source != updated || after.start != entry.start + 1 || sha256String(&cap.request) != before {
+        return fail("length-width shift or original hash changed incorrectly");
+    };
+    same = captureOverlay(&cap, &orig);
+    if !same.ok || same.request != cap.request { return fail("identity overlay changed bytes"); };
+    empty = captureOverlay(&cap, String::new());
+    zero = captureEntry(&empty);
+    if !empty.ok || !zero.ok || zero.start != zero.end || !zero.source.eqStr("") { return fail("empty body failed"); };
+    stdin = wireFixture(&orig, true);
+    stdinEntry = captureEntry(&stdin);
+    if !stdinEntry.ok || !stdinEntry.fromSource || stdinEntry.source != orig || captureOverlay(&stdin, &updated).ok {
+        return fail("stdin source location or edit refusal failed");
+    };
+    bad = CaptureOut { ok: true, error: String::new(), request: String::fromStr("not a capture"), hasStd: false };
+    if captureEntry(&bad).ok || captureOverlay(&bad, &updated).ok { return fail("malformed request accepted"); };
+    invalid = String { bytes: [toByte(192)] };
+    if captureOverlay(&cap, &invalid).ok { return fail("invalid UTF-8 overlay accepted"); };
+    return 0;
+};
+
+fn testOffsets() -> Int ~ {
+    s = String::fromStr("\tα中😀\tx\r\n\treturn 0;\n");
+    if proofSourceOffset(&s, 1, 1) != 0 || proofSourceOffset(&s, 1, 9) != 1
+        || proofSourceOffset(&s, 1, 10) != 3 || proofSourceOffset(&s, 1, 11) != 6
+        || proofSourceOffset(&s, 1, 12) != 10 || proofSourceOffset(&s, 1, 17) != 11
+        || proofSourceOffset(&s, 1, 19) != 13 || proofSourceOffset(&s, 2, 9) != 15
+        || proofSourceOffset(&s, 3, 1) != size(&s.bytes) {
+        return fail("UTF-8, tab, CRLF, or EOF offset mismatch");
+    };
+    if proofSourceOffset(&s, 0, 1) >= 0 || proofSourceOffset(&s, 1, 2) >= 0
+        || proofSourceOffset(&s, 1, 13) >= 0 || proofSourceOffset(&s, 1, 20) >= 0
+        || proofSourceOffset(&s, 3, 2) >= 0 || proofSourceOffset(&s, 4, 1) >= 0 {
+        return fail("invalid coordinates accepted");
+    };
+    invalid = String { bytes: [toByte(244), toByte(144), toByte(128), toByte(128)] };
+    if proofSourceOffset(&invalid, 1, 1) >= 0 { return fail("invalid UTF-8 coordinate accepted"); };
+    return 0;
+};
+
+fn testProofEdit() -> Int ~ {
+    s = String::fromStr("fn f(i: Int, xs: &List<Int>) -> Int ~ {\r\n\tα = i; // mention ; affirm\r\n\treturn α;\r\n};\r\n");
+    before = sha256String(&s);
+    let conditions: List<String> = [String::fromStr("  i >= 0\t"), String::fromStr("i < size(xs)")];
+    edit = proofInsert(&s, 3, 9, &conditions);
+    if !edit.ok || !edit.insertion.eqStr("affirm i >= 0;\r\n\taffirm i < size(xs);\r\n\t") {
+        return fail("ordered multiline edit did not preserve indentation or CRLF");
+    };
+    expected = String::fromStr("fn f(i: Int, xs: &List<Int>) -> Int ~ {\r\n\tα = i; // mention ; affirm\r\n\taffirm i >= 0;\r\n\taffirm i < size(xs);\r\n\treturn α;\r\n};\r\n");
+    if edit.source != expected || edit.offset != proofSourceOffset(&s, 3, 9) || sha256String(&s) != before {
+        return fail("ordered edit was not an exact splice of unchanged source");
+    };
+    inline = String::fromStr("if i >= 0 { return i; };");
+    let inlineConditions: List<String> = [String::fromStr("i >= 0")];
+    insert = proofInsert(&inline, 1, 13, &inlineConditions);
+    if !insert.ok || !insert.source.eqStr("if i >= 0 { affirm i >= 0; return i; };") {
+        return fail("inline splice failed");
+    };
+    for rejected in ["", " ", "x; return 0", "x;", "x\n", "x // ignored", "x/*ignored*/", "assume true", "if true { true }", "x y", "(x", "x)", "x, y", "f(x,)", "f(x); f(y)", "x >", "x == y", "x = \"y\"", "x = y\r", "i : y"] {
+        cond = rejected.toString();
+        let probes: List<String> = [cond.clone()];
+        if proofConditionAllowed(&cond) || proofInsert(&inline, 1, 13, &probes).ok {
+            return fail("non-expression or injection input was accepted");
+        };
+    };
+    let single: List<String> = [String::fromStr("true")];
+    let noConditions: List<String> = [];
+    badAnchor = String::fromStr("{ // return 0;\n  x = \"return 1\";\n  return x;\n}");
+    if proofInsert(&badAnchor, 1, 6, &single).ok || proofInsert(&badAnchor, 2, 8, &single).ok
+        || proofInsert(&badAnchor, 3, 10, &single).ok || proofInsert(&badAnchor, 3, 3, &noConditions).ok {
+        return fail("non-statement anchor or empty edit accepted");
+    };
+    return 0;
+};
+
+fn testCandidates() -> Int ~ {
+    s = String::fromStr("if i >= 0 {\n  affirm i < size(xs);\n  return get(xs, i);\n};\n");
+    candidates = proofCandidates(&s, 3, 3, String::fromStr("  i >= 0 "));
+    if size(&candidates) != 2 || !get(&candidates, 0).eqStr("i >= 0") || !get(&candidates, 1).eqStr("i < size(xs)") {
+        return fail("expected explicit goal followed by nearby affirm");
+    };
+    guard = proofCandidates(&s, 2, 3, String::fromStr("i >= 0"));
+    if size(&guard) != 1 || !get(&guard, 0).eqStr("i >= 0") { return fail("guard deduplication failed"); };
+    guardOnly = proofCandidates(&s, 2, 3, String::fromStr("not a source goal"));
+    if size(&guardOnly) != 1 || !get(&guardOnly, 0).eqStr("i >= 0") { return fail("guard extraction failed"); };
+    ladder = String::fromStr("affirm a < b;\naffirm b < c;\nreturn 0;\n");
+    bridge = proofCandidates(&ladder, 3, 1, String::fromStr("a < c"));
+    if size(&bridge) != 3 || !get(&bridge, 0).eqStr("a < b") || !get(&bridge, 1).eqStr("b < c") {
+        return fail("strict order bridge was not split at the shared term");
+    };
+    return 0;
+};
+
+fn testAll() -> Int ~ {
+    for result in [testCapture(), testOffsets(), testProofEdit(), testCandidates()] {
+        if result != 0 { return result; };
+    };
+    return 0;
+};
+
+rtEntryFinish(testAll());

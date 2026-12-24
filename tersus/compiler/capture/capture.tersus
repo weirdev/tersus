@@ -383,6 +383,188 @@ fn serializeRequest(
     return CaptureOut { ok: true, error: String::new(), request: out, hasStd: hasStd };
 };
 
+struct CaptureEntry {
+    pub ok: Bool, pub error: String, pub path: String, pub fromSource: Bool,
+    pub start: Int, pub end: Int, pub source: String
+};
+
+struct CaptureEntrySpan {
+    pub ok: Bool, pub error: String, pub path: String, pub fromSource: Bool,
+    pub lengthStart: Int, pub start: Int, pub end: Int
+};
+
+fn entrySpanErr(msg: String) -> CaptureEntrySpan ~ {
+    return CaptureEntrySpan { ok: false, error: msg, path: String::new(), fromSource: false, lengthStart: 0, start: 0, end: 0 };
+};
+
+fn capturePrefix<'a, 'b>(req: Str<'a>, at: Int, prefix: Str<'b>) -> Bool ~ {
+    n = req.bytes.len;
+    if at < 0 || at > n || prefix.bytes.len > n - at { return false; };
+    return req.sub(at, at + prefix.bytes.len).same(prefix);
+};
+
+fn captureLineEnd<'a>(req: Str<'a>, at: Int) -> Int ~ {
+    if at < 0 || at > req.bytes.len { return req.bytes.len; };
+    return req.find(toByte(10), at);
+};
+
+fn captureByte<'a>(req: Str<'a>, at: Int) -> Int ~ {
+    if at < 0 || at >= req.bytes.len { return 0 - 1; };
+    return toInt(req.get(at));
+};
+
+fn captureRawByte<'a>(req: Str<'a>, at: Int) -> Byte ~ {
+    if at < 0 || at >= req.bytes.len { return toByte(0); };
+    return req.get(at);
+};
+
+fn captureSlice<'a>(req: Str<'a>, start: Int, end: Int) -> Str<'a> from req ~ {
+    if start < 0 || start > end || end > req.bytes.len { return ""; };
+    return req.sub(start, end);
+};
+
+fn wireQuoteEnd<'a>(req: Str<'a>, start: Int, limit: Int) -> Int ~ {
+    n = req.bytes.len;
+    if start < 0 || start >= limit || limit > n || toInt(req.get(start)) != 34 { return 0 - 1; };
+    i = start + 1;
+    while i >= 0 && i < limit ~ {
+        b = toInt(req.get(i));
+        if b = 34 { return i + 1; };
+        if b = 92 {
+            i = i + 1;
+            if i >= limit { return 0 - 1; };
+            escaped = toInt(req.get(i));
+            if escaped != 34 && escaped != 92 { return 0 - 1; };
+        };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fn wireCount<'a>(req: Str<'a>, start: Int, end: Int) -> Int ~ {
+    n = req.bytes.len;
+    if start < 0 || start >= end || end > n { return 0 - 1; };
+    value = 0;
+    for i in start..end {
+        if i < 0 || i >= n { return 0 - 1; };
+        d = toInt(req.get(i)) - 48;
+        if d < 0 || d > 9 || d > n || value > (n - d) / 10 { return 0 - 1; };
+        value = value * 10 + d;
+    };
+    return value;
+};
+
+// Follow the serializer's framing: a dependency body can contain arbitrary header-like lines.
+fn captureEntrySpan(captured: &CaptureOut) -> CaptureEntrySpan ~ {
+    if !captured.ok { return entrySpanErr(captured.error.clone()); };
+    req = captured.request.asStr();
+    n = req.bytes.len;
+    bad = "malformed capture request";
+    header = "tersus-elaborate 2\nload package\nprotocols 0\n";
+    if !capturePrefix(req, 0, header) { return entrySpanErr(bad.toString()); };
+    at = header.bytes.len;
+    for prefix in ["noPrelude ", "reserving ", "roots ", "std "] {
+        if !capturePrefix(req, at, prefix) { return entrySpanErr(bad.toString()); };
+        nl = captureLineEnd(req, at);
+        if nl < at || nl >= n { return entrySpanErr(bad.toString()); };
+        at = nl + 1;
+    };
+    if !capturePrefix(req, at, "entry ") { return entrySpanErr(bad.toString()); };
+    entryLine = captureLineEnd(req, at);
+    pathStart = at + 6;
+    pathEnd = wireQuoteEnd(req, pathStart, entryLine);
+    if pathEnd <= pathStart || entryLine < pathEnd || entryLine >= n { return entrySpanErr(bad.toString()); };
+    mode = captureSlice(req, pathEnd, entryLine);
+    fromSource = mode.same(" source");
+    if !fromSource && !mode.same(" file") { return entrySpanErr(bad.toString()); };
+    at = entryLine + 1;
+
+    if !capturePrefix(req, at, "canonical ") { return entrySpanErr(bad.toString()); };
+    nl = captureLineEnd(req, at);
+    if nl < at || nl >= n { return entrySpanErr(bad.toString()); };
+    at = nl + 1;
+    if !capturePrefix(req, at, "dirs ") { return entrySpanErr(bad.toString()); };
+    nl = captureLineEnd(req, at);
+    dirCount = wireCount(req, at + 5, nl);
+    if dirCount < 0 || nl >= n { return entrySpanErr(bad.toString()); };
+    at = nl + 1;
+    for i in 0..dirCount {
+        if !capturePrefix(req, at, "dir ") { return entrySpanErr(bad.toString()); };
+        dl = captureLineEnd(req, at);
+        if dl < at || dl >= n { return entrySpanErr(bad.toString()); };
+        at = dl + 1;
+    };
+    if !capturePrefix(req, at, "files ") { return entrySpanErr(bad.toString()); };
+    nl = captureLineEnd(req, at);
+    fileCount = wireCount(req, at + 6, nl);
+    if fileCount < 0 || nl >= n { return entrySpanErr(bad.toString()); };
+    at = nl + 1;
+    lengthStart = 0 - 1;
+    start = 0;
+    end = 0;
+    for i in 0..fileCount {
+        if !capturePrefix(req, at, "file ") { return entrySpanErr(bad.toString()); };
+        nl = captureLineEnd(req, at);
+        fp = at + 5;
+        ep = wireQuoteEnd(req, fp, nl);
+        if ep <= fp || ep >= nl || nl >= n || captureByte(req, ep) != 32 { return entrySpanErr(bad.toString()); };
+        count = wireCount(req, ep + 1, nl);
+        if count < 0 || count >= n - nl - 1 { return entrySpanErr(bad.toString()); };
+        bodyStart = nl + 1;
+        bodyEnd = bodyStart + count;
+        if bodyEnd < 0 || bodyEnd >= n || captureByte(req, bodyEnd) != 10 { return entrySpanErr(bad.toString()); };
+        if captureSlice(req, fp, ep).same(captureSlice(req, pathStart, pathEnd)) {
+            if lengthStart >= 0 { return entrySpanErr(String::fromStr("duplicate entry record in capture request")); };
+            lengthStart = ep + 1;
+            start = bodyStart;
+            end = bodyEnd;
+        };
+        at = bodyEnd + 1;
+    };
+    if !capturePrefix(req, at, "sources 0\nbuiltins default\n") { return entrySpanErr(bad.toString()); };
+    if lengthStart < 0 { return entrySpanErr(String::fromStr("entry file is absent from capture request")); };
+
+    path = String::new();
+    i = pathStart + 1;
+    while i >= 0 && i < pathEnd - 1 && i < n ~ {
+        b = captureRawByte(req, i);
+        if toInt(b) = 92 {
+            i = i + 1;
+            if i >= pathEnd - 1 { return entrySpanErr(bad.toString()); };
+            b = captureRawByte(req, i);
+        };
+        path.pushByte(b);
+        i = i + 1;
+    };
+    return CaptureEntrySpan { ok: true, error: String::new(), path: path, fromSource: fromSource, lengthStart: lengthStart, start: start, end: end };
+};
+
+// start and end delimit the source bytes (not the framing LF) in captured.request.
+fn captureEntry(captured: &CaptureOut) -> CaptureEntry ~ {
+    span = captureEntrySpan(captured);
+    if !span.ok { return CaptureEntry { ok: false, error: span.error, path: String::new(), fromSource: false, start: 0, end: 0, source: String::new() }; };
+    source = captureSlice(captured.request.asStr(), span.start, span.end).toString();
+    return CaptureEntry { ok: true, error: String::new(), path: span.path, fromSource: span.fromSource, start: span.start, end: span.end, source: source };
+};
+
+fn captureOverlay(captured: &CaptureOut, source: &String) -> CaptureOut ~ {
+    span = captureEntrySpan(captured);
+    if !span.ok { return captureErr(span.error); };
+    if span.fromSource { return captureErr(String::fromStr("source overlays require a file entry")); };
+    if !validUtf8(source) { return captureErr(String::fromStr("invalid UTF-8 in source overlay")); };
+    req = captured.request.asStr();
+    n = req.bytes.len;
+    m = size(&source.bytes);
+    if m > 9223372036854775807 - n - 20 { return captureErr(String::fromStr("source overlay is too large")); };
+    remaining = n - (span.end - span.lengthStart);
+    if remaining < 0 || remaining > n { return captureErr(String::fromStr("invalid entry range in capture request")); };
+    out = String { bytes: List::withCapacity(remaining + m + 20) };
+    out.pushStrView(captureSlice(req, 0, span.lengthStart));
+    pushFileBody(&mut out, source);
+    out.pushStrView(captureSlice(req, span.end + 1, n));
+    return CaptureOut { ok: true, error: String::new(), request: out, hasStd: captured.hasStd };
+};
+
 struct StdSnapshot {
     pub ok: Bool,
     pub error: String,

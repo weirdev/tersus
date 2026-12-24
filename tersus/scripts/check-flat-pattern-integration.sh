@@ -59,6 +59,13 @@ if [[ ${#matches[@]} -lt 1 ]]; then
     exit 1
 fi
 VAL_BIN=${matches[0]}
+TERSUS_CACHE_DIR="$PROBE_CACHE" "$compiler" proof explain examples/hello.tersus --json >/dev/null
+proof_bins=("$PROBE_CACHE"/validator-proof-checked-*.cert)
+if [[ ${#proof_bins[@]} -ne 1 ]]; then
+    printf 'expected exactly one certified proof diagnostic executable, found %s\n' "${#proof_bins[@]}" >&2
+    exit 1
+fi
+python3 tests/integration/validator_proof_diagnostics.py "${proof_bins[0]%.cert}" "$VAL_BIN"
 
 run_zero() {
     local output

@@ -33,6 +33,12 @@ Use `./tersus test --shard k/n tests/corpus` to shard the corpus across CI
 runners, and `./tersus bootstrap --parallel --check-fixpoints` to rebuild and
 verify the unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`).
 
+### Debugging proofs
+
+Use [`tersus proof`](PROOF_HELPER.md) to see why an obligation failed or what facts
+are in scope at a statement. It can retry selected goals with a larger budget
+without changing what `tersus check` accepts.
+
 ### Profiling and Pass Replay
 
 Opt-in compiler diagnostics (disabled by default with zero stderr output):

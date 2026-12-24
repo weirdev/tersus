@@ -1,0 +1,88 @@
+// Diagnostic selection is observational: the sweep never consumes a retry verdict.
+import data::validator::validator { ExecutionState, ExecutionStep, StepOutcome, ValidatorRelation };
+import validation::diagnosticFacts { ProofReadPair, directProofReadPair };
+import validation::execution { executeStepsWithin, maxScopeDepth, outcomeFailed };
+import validation::model { FactIndex, StepsRun, ValueLookup };
+import validation::state { resolveValue };
+
+struct ProofGoal { pub relation: ValidatorRelation, pub left: Int, pub right: Int };
+impl Clone for ProofGoal { };
+impl Copy for ProofGoal { };
+
+struct ProofVisit {
+    pub block: Int,
+    pub step: Int,
+    pub kind: Int,
+    pub nested: Bool,
+    pub outcome: StepOutcome,
+    pub goal: Option<ProofGoal>,
+    pub reads: Option<ProofReadPair>,
+    pub state: ExecutionState,
+    pub index: FactIndex,
+};
+
+struct ProofObservation {
+    pub enabled: Bool,
+    pub block: Int,
+    pub step: Int,
+    pub selected: Option<ProofVisit>,
+};
+
+fn proofObservation(enabled: Bool, block: Int, step: Int) -> ProofObservation {
+    return ProofObservation { enabled: enabled, block: block, step: step, selected: Option::None };
+};
+
+fn discardAttemptVisit(observation: &mut ProofObservation, hadVisit: Bool) -> Int writes(observation) {
+    if observation.enabled && hadVisit = false { observation.selected = Option::None; };
+    return 0;
+};
+
+fn proofGoal(state: &ExecutionState, step: &ExecutionStep) -> Option<ProofGoal> {
+    if step is ExecutionStep::Check {
+        check = step as ExecutionStep::Check;
+        left = resolveValue(state, check.left);
+        right = resolveValue(state, check.right);
+        if left is ValueLookup::Found && right is ValueLookup::Found {
+            return Option::Some { value: ProofGoal { relation: check.relation, left: (left as ValueLookup::Found).term, right: (right as ValueLookup::Found).term } };
+        };
+    };
+    return Option::None;
+};
+
+fn stepVisit(block: Int, i: Int, nested: Bool, steps: &List<ExecutionStep>, step: &ExecutionStep, outcome: StepOutcome, state: ExecutionState, index: FactIndex) -> ProofVisit {
+    kind = if step is ExecutionStep::Scoped { 2 } else { 0 };
+    goal = proofGoal(state, step);
+    reads = if outcome is StepOutcome::Unproved { directProofReadPair(state, steps, i) } else { Option::None };
+    return ProofVisit { block: block, step: i, kind: kind, nested: nested, outcome: outcome, goal: goal, reads: reads, state: state, index: index };
+};
+
+fn observeStep(observation: &mut ProofObservation, block: Int, nested: Bool, steps: &List<ExecutionStep>, state: &ExecutionState, index: &FactIndex) -> Int writes(observation) {
+    i = observation.step;
+    if observation.enabled = false || observation.block != block || i < 0 || i >= size(steps) { return 0; };
+    if observation.selected is Option::Some { return 0; };
+    // Replay the prefix with the actual incoming index; rebuilding it can change walk order.
+    prefix = [];
+    for at in 0..i { prefix.push(clone(get(steps, at))); };
+    StepsRun { result: before, index: beforeIndex } = executeStepsWithin(clone(state), clone(index), prefix, maxScopeDepth());
+    if !(before.outcome is StepOutcome::Ok) { return 0; };
+    step = get(steps, i);
+    tryStep = executeStepsWithin(clone(before.state), clone(beforeIndex), [clone(step)], maxScopeDepth());
+    observation.selected = Option::Some { value: stepVisit(block, i, nested, steps, step, tryStep.result.outcome, before.state, beforeIndex) };
+    return 0;
+};
+
+fn observeFailedStep(observation: &mut ProofObservation, block: Int, nested: Bool, steps: &List<ExecutionStep>, outcome: StepOutcome, state: &ExecutionState, index: &FactIndex) -> Int writes(observation) {
+    if observation.enabled = false || observation.block != -1 || outcomeFailed(outcome) = false { return 0; };
+    i = -1;
+    if outcome is StepOutcome::Unproved { i = (outcome as StepOutcome::Unproved).step; };
+    if outcome is StepOutcome::Malformed { i = (outcome as StepOutcome::Malformed).step; };
+    if i < 0 || i >= size(steps) { return 0; };
+    observation.selected = Option::Some { value: stepVisit(block, i, nested, steps, get(steps, i), outcome, clone(state), clone(index)) };
+    return 0;
+};
+
+fn observeBoundary(observation: &mut ProofObservation, block: Int, nested: Bool, state: &ExecutionState, index: &FactIndex) -> Int writes(observation) {
+    if observation.enabled = false || observation.block != block || observation.step != -1 || observation.selected is Option::Some { return 0; };
+    observation.selected = Option::Some { value: ProofVisit { block: block, step: -1, kind: 1, nested: nested, outcome: StepOutcome::Ok, goal: Option::None, reads: Option::None, state: clone(state), index: clone(index) } };
+    return 0;
+};

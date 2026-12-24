@@ -587,9 +587,13 @@ ghost axiom ENV P
 ghost proof ENV P
 ghost function ENV "name" "source name" true|false
 ghost position ENV LINE COLUMN
+ghost continuation ENV LINE COLUMN
 ghost dissolve ENV L
 ghost packread ENV LINE COLUMN
 ```
+
+`position` marks an explicit source position. `continuation` carries a
+position into a later block for diagnostics, but does not mark a new statement.
 
 `ghost packread` records source line/column spans for pack element reads (replacing synthetic `$pack read at LINE:COL` proof defines). Postcondition `old(...)` terms use structured `AstProof::OldTerm { n }` nodes resolved through `SplitEnv.oldOwn` rather than `"$old "` variable prefixes.
 

@@ -46,6 +46,7 @@ sh bootstrap/build.sh ./tersus
 ### CLI commands
 Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=dir>`, `--no-prelude`, `--freestanding-checked`, `--cache-dir <dir>`, `--repo-root <dir>`.
 - `./tersus check <file|->`: elaborate, link, validate, and verify ghost erasure.
+- `./tersus proof <explain|suggest|probe> <file>`: inspect proof state, retry a check with a larger budget, or replay an `affirm` in memory. See `tersus/PROOF_HELPER.md`.
 - `./tersus run <file|-> [args...]`: validate, compile to native code, audit, and run in a sealed immutable `memfd`.
 - `./tersus build <file|-> -o <output>`: validate, compile, audit, and write a freestanding static ELF executable (or hosted binary when foreign `extern fn` is declared).
 - `./tersus llvm <file|->`: print validated LLVM IR.
