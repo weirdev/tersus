@@ -2,7 +2,7 @@ import std::core::types { Option, Result };
 import std::set::set { HashSet };
 import mir::emit::types { Ctx, Held, LT, allocaAlign, bytesIn, cloneFieldKindsIn, cloneImplKindsIn, cloneImplName, cloneTakesPtr, ctorAt, ctorIndex, derefAddrElem, dropKindsIn, dropSymbol, fieldIndex, fieldIndex2, fieldOffset, functionSymbolIn, global, globalWith, isArray, isListLayout, isNumberWord, isRegAggregate, layoutIn, llvmType, localTypeOf, noTypes, ownsIn, refTargetOf, regAggregateText, resolveAllocLocalWith, sequenceElem, slotsIn, tupleElemOffset };
 import mir::support::support { Res, noStrings, showInt, joinWith, renderType, sizedArray, isAggregate, canonical };
-import data::codec::codec { Type, intKindOf, intKindLlvmType, parseInt, typeNamedKey, pushIntDigits, FloatKind, floatKindOf, floatKindBits, floatKindLlvmType };
+import data::codec::codec { Size, Type, intKindOf, intKindLlvmType, parseInt, typeNamedKey, pushIntDigits, FloatKind, floatKindOf, floatKindBits, floatKindLlvmType };
 import mir::reader::reader { Constant, Operand, RefStep, Function };
 
 // The code of a function
@@ -440,8 +440,32 @@ fn formatLlvmByteString(ws: &List<String>) -> String ~ {
     return String::fromBytes(out);
 };
 
+// `.rodata` words carry no shape or type, so each nested array must have exactly the length its type
+// gives and each leaf must be a scalar constant of its slot's kind.
+fn flatConstantFits(t: &Type, c: &Constant) -> Bool ~ {
+    if t is Type::TArray {
+        if !(c is Constant::CArray) { return false; };
+        at = t as Type::TArray;
+        items = (c as Constant::CArray).items;
+        if !(at.size is Size::SConst) || (at.size as Size::SConst).n != size(&items) { return false; };
+        elem = Box::unbox(clone(at.elem));
+        for x in &items { if !flatConstantFits(&elem, x) { return false; }; };
+        return true;
+    };
+    if c is Constant::CInt || c is Constant::CBigInt { return intKindOf(t) is Option::Some; };
+    if c is Constant::CFloat { return floatKindOf(t) is Option::Some && (floatKindOf(t) as Option::Some).value = (c as Constant::CFloat).kind; };
+    if c is Constant::CBool { return t is Type::TBool; };
+    return false;
+};
+fn flatConstantError() -> String ~ {
+    return String::fromStr("A constant array can hold only int, float and bool constants and arrays of them, shaped as its type");
+};
+
 // The words of a constant array of elements of a type as a deduplicated `.rodata` global
 fn constantWords(g: &mut Gen, pool: &mut ConstPool, elementTy: &Type, cs: &List<Constant>) -> String ~ {
+    for c in cs {
+        if !flatConstantFits(elementTy, c) { return failGS(g, flatConstantError()); };
+    };
     ws = noStrings();
     for c in cs { ws = flattenConstant(ws, c); };
     inner = innermostElement(elementTy);
@@ -665,6 +689,7 @@ fn writeConstant(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &St
         return emit(g, "store ptr ".thenString(functionSymbolIn(cx, clone(fnName))).concatStr(", ptr ").then(at));
     };
     if c is Constant::CArray {
+        if !flatConstantFits(ty, c) { return failG(g, flatConstantError()); };
         elementTy = arrayElement(ty);
         from = constantWords(g, pool, &elementTy, (c as Constant::CArray).items);
         return copyWords(g, at, from, bytesIn(cx, ty));
@@ -694,6 +719,7 @@ fn writeConstant(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, at: &St
 // made then)
 fn constantAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, ty: &Type, c: &Constant) -> String ~ {
     if c is Constant::CArray {
+        if !flatConstantFits(ty, c) { return failGS(g, flatConstantError()); };
         elementTy = arrayElement(ty);
         return constantWords(g, pool, &elementTy, (c as Constant::CArray).items);
     };
