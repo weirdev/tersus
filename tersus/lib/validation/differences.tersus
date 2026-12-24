@@ -1,11 +1,9 @@
+import std::map::map { Entry, mapEntryOf };
 import validation::context { edgeNodes };
 import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, DifferenceFact, DisequalityFact, EqualityFact, OrderFact, ValInt, ValidatorBuiltin, isBuiltinFn, sameConstantKind };
-import validation::model { DifferencePotential, DistanceTable, Representative, SumResult, TightPotential };
-import validation::relations { applicationFacts, canonicalIn, congruenceClosure, containsValue, contradictoryDisequalities, contradictoryOrders, emptyIntMap, hasEquality, hasOrderIn, leastClasses, orderReachPair, representativeOf, sameIn };
-import validation::valint { viAdd, viAsSmall, viCmp, viEq, viGt, viIsNeg, viIsSmall, viLe, viLt, viNegOne, viSmall, viSub, viZero };
-fn emptyValIntMap() -> HashMap<Int, ValInt> {
-    return HashMap::new();
-};
+import validation::model { DifferencePotential, DistanceTable, Representative, TightPotential };
+import validation::relations { canonicalIn, congruenceClosure, containsValue, emptyIntMap, leastClasses, orderReachPair, representativeOf };
+import validation::valint { ghostIsSmall, ghostNoteSmall, viAdd, viAsSmall, viCmp, viEq, viGt, viIsNeg, viLe, viLt, viNegOne, viSmall, viSub, viZero };
 
 // The difference facts with each term named by its class's least member
 fn canonicalDifferencesIn(classes: &HashMap<Int, Int>, facts: &List<DifferenceFact>) -> List<DifferenceFact> {
@@ -146,70 +144,719 @@ fn canonicalDifferences(reps: &List<Representative>, facts: &List<DifferenceFact
     return result;
 };
 
+// Erased valuation and dense-index invariants for canonicalHasDifference (100% erased by MirErase).
+ghost struct GraphValuation { pub keys: List<Int>, pub vals: List<Int> };
+ghost struct SmallGraphCap { pub maxAbs: Int };
+ghost struct DenseNodes { pub ids: List<Int> };
+ghost struct EntrySnap { pub entries: List<Entry<Int, Int>> };
+ghost struct DistSnap { pub reached: List<Bool>, pub dist: List<ValInt> };
+ghost struct StepBudget { pub curCap: Int, pub remInner: Int, pub remOuter: Int };
+ghost struct GraphProofUnit { };
+
+ghost fn emptyValuation() -> GraphValuation [{ }] [{
+    affirm size(return.keys) = 0 && size(return.vals) = 0;
+}] { return GraphValuation { keys: [], vals: [] }; };
+
+ghost fn mkSmallCap(maxAbs: Int) -> SmallGraphCap [{ }] [{ affirm return.maxAbs = maxAbs; }] {
+    return SmallGraphCap { maxAbs: maxAbs };
+};
+
+ghost fn valAtIndex(keys: &List<Int>, vals: &List<Int>, node: Int, i: Int) -> Int [{
+    affirm size(keys) = size(vals) && i >= 0 && i <= size(keys);
+}] [{
+    affirm i = size(keys) => return = 0;
+    affirm i < size(keys) && get(keys, i) = node => return = get(vals, i);
+    affirm i < size(keys) && get(keys, i) != node => return = valAtIndex(keys, vals, node, i + 1);
+}] shrinks size(keys) - i {
+    if i = size(keys) { return 0; };
+    if get(keys, i) = node { return get(vals, i); };
+    return valAtIndex(keys, vals, node, i + 1);
+};
+
+ghost fn valAt(v: &GraphValuation, node: Int) -> Int [{ }] [{
+    affirm size(v.keys) = size(v.vals) => return = valAtIndex(v.keys, v.vals, node, 0);
+}] {
+    if size(v.keys) != size(v.vals) { return 0; };
+    return valAtIndex(&v.keys, &v.vals, node, 0);
+};
+
+ghost fn edgeSatAt(edges: &List<DifferenceFact>, v: &GraphValuation, maxAbs: Int, i: Int) -> Int [{
+    affirm i >= 0 && i < size(edges);
+}] [{
+    affirm return >= 0 && return <= 1;
+    affirm return = 1 => ghostIsSmall(get(edges, i).bound) === true && viAsSmall(get(edges, i).bound) >= 0 - maxAbs && viAsSmall(get(edges, i).bound) <= maxAbs && valAt(v, get(edges, i).left) - valAt(v, get(edges, i).right) <= viAsSmall(get(edges, i).bound);
+    affirm ghostIsSmall(get(edges, i).bound) === true && viAsSmall(get(edges, i).bound) >= 0 - maxAbs && viAsSmall(get(edges, i).bound) <= maxAbs && valAt(v, get(edges, i).left) - valAt(v, get(edges, i).right) <= viAsSmall(get(edges, i).bound) => return = 1;
+}] {
+    e = get(edges, i);
+    if ghostIsSmall(&e.bound) {
+        w = viAsSmall(&e.bound);
+        if w >= 0 - maxAbs && w <= maxAbs && valAt(v, e.left) - valAt(v, e.right) <= w { return 1; };
+    };
+    return 0;
+};
+
+ghost fn firstBadEdge(edges: &List<DifferenceFact>, v: &GraphValuation, maxAbs: Int) -> Int [{ }] [{
+    affirm return >= 0 && return <= size(edges);
+    affirm forall j in 0..return: ghostIsSmall(get(edges, j).bound) === true;
+    affirm forall j in 0..return: viAsSmall(get(edges, j).bound) >= 0 - maxAbs;
+    affirm forall j in 0..return: viAsSmall(get(edges, j).bound) <= maxAbs;
+    affirm forall j in 0..return: valAt(v, get(edges, j).left) - valAt(v, get(edges, j).right) <= viAsSmall(get(edges, j).bound);
+    affirm return < size(edges) => edgeSatAt(edges, v, maxAbs, return) = 0;
+}] {
+    i = 0;
+    while i < size(edges) [{
+        affirm i >= 0 && i <= size(edges);
+        affirm forall j in 0..i: ghostIsSmall(get(edges, j).bound) === true;
+        affirm forall j in 0..i: viAsSmall(get(edges, j).bound) >= 0 - maxAbs;
+        affirm forall j in 0..i: viAsSmall(get(edges, j).bound) <= maxAbs;
+        affirm forall j in 0..i: valAt(v, get(edges, j).left) - valAt(v, get(edges, j).right) <= viAsSmall(get(edges, j).bound);
+    }] shrinks size(edges) - i {
+        if edgeSatAt(edges, v, maxAbs, i) = 0 { return i; };
+        i = i + 1;
+    };
+    return size(edges);
+};
+
+ghost fn mulPos(a: Int, b: Int) -> Int [{ affirm a >= 0 && b >= 0; }] [{
+    affirm return >= 0;
+    affirm a = 0 => return = 0;
+    affirm a > 0 => return = mulPos(a - 1, b) + b;
+}] shrinks a {
+    if a = 0 { return 0; };
+    return mulPos(a - 1, b) + b;
+};
+
+ghost fn smallGraphOk(edges: &List<DifferenceFact>, v: &GraphValuation, cap: &SmallGraphCap) -> Int [{ }] [{
+    affirm return >= 0 && return <= 1;
+    affirm return = 1 => cap.maxAbs >= 0 && mulPos(size(edges), mulPos(size(edges), cap.maxAbs)) <= 9223372036854775807 && firstBadEdge(edges, v, cap.maxAbs) = size(edges);
+    affirm cap.maxAbs >= 0 && mulPos(size(edges), mulPos(size(edges), cap.maxAbs)) <= 9223372036854775807 && firstBadEdge(edges, v, cap.maxAbs) = size(edges) => return = 1;
+}] {
+    if cap.maxAbs >= 0 {
+        if mulPos(size(edges), mulPos(size(edges), cap.maxAbs)) <= 9223372036854775807 {
+            if firstBadEdge(edges, v, cap.maxAbs) = size(edges) { return 1; };
+        };
+    };
+    return 0;
+};
+
+ghost fn nodeEntryOk(entries: &List<Entry<Int, Int>>, nodeIds: &List<Int>, j: Int, nid: Int) -> Int [{
+    affirm j >= 0 && j < size(nodeIds) && size(entries) = size(nodeIds);
+}] [{
+    affirm return >= 0 && return <= 1;
+    affirm nid = get(nodeIds, j) && return = 1 => get(entries, j).key = get(nodeIds, j) && get(entries, j).value = j;
+    affirm nid = get(nodeIds, j) && get(entries, j).key = get(nodeIds, j) && get(entries, j).value = j => return = 1;
+}] {
+    if get(entries, j).key = get(nodeIds, j) && get(entries, j).value = j { return 1; };
+    return 0;
+};
+
+ghost fn firstBadNodeEntry(entries: &List<Entry<Int, Int>>, nodeIds: &List<Int>) -> Int [{
+    affirm size(entries) = size(nodeIds);
+}] [{
+    affirm return >= 0 && return <= size(nodeIds);
+    affirm return < size(nodeIds) => nodeEntryOk(entries, nodeIds, return, get(nodeIds, return)) = 0;
+    affirm forall j in 0..return: nodeEntryOk(entries, nodeIds, j, get(nodeIds, j)) = 1;
+}] {
+    i = 0;
+    while i < size(nodeIds) [{
+        affirm i >= 0 && i <= size(nodeIds);
+        affirm forall j in 0..i: nodeEntryOk(entries, nodeIds, j, get(nodeIds, j)) = 1;
+    }] shrinks size(nodeIds) - i {
+        if nodeEntryOk(entries, nodeIds, i, get(nodeIds, i)) = 0 { return i; };
+        affirm nodeEntryOk(entries, nodeIds, i, get(nodeIds, i)) = 1;
+        i = i + 1;
+    };
+    return size(nodeIds);
+};
+
+ghost fn edgeIdxOk(edges: &List<DifferenceFact>, eLeft: &List<Int>, eRight: &List<Int>, nodeIds: &List<Int>, j: Int, rIdx: Int) -> Int [{
+    affirm j >= 0 && j < size(edges) && j < size(eLeft) && j < size(eRight);
+}] [{
+    affirm return >= 0 && return <= 1;
+    affirm rIdx = get(eRight, j) && return = 1 => get(eRight, j) >= 0 && get(eRight, j) < size(nodeIds) && get(eLeft, j) >= 0 && get(eLeft, j) < size(nodeIds) && get(nodeIds, get(eRight, j)) = get(edges, j).right && get(nodeIds, get(eLeft, j)) = get(edges, j).left;
+    affirm rIdx = get(eRight, j) && get(eRight, j) >= 0 && get(eRight, j) < size(nodeIds) && get(eLeft, j) >= 0 && get(eLeft, j) < size(nodeIds) && get(nodeIds, get(eRight, j)) = get(edges, j).right && get(nodeIds, get(eLeft, j)) = get(edges, j).left => return = 1;
+}] {
+    ri = get(eRight, j); li = get(eLeft, j);
+    if ri >= 0 && ri < size(nodeIds) && li >= 0 && li < size(nodeIds) && get(nodeIds, ri) = get(edges, j).right && get(nodeIds, li) = get(edges, j).left { return 1; };
+    return 0;
+};
+
+ghost fn firstBadEdgeIdx(edges: &List<DifferenceFact>, eLeft: &List<Int>, eRight: &List<Int>, nodeIds: &List<Int>, count: Int) -> Int [{
+    affirm count >= 0 && count <= size(edges) && count <= size(eLeft) && count <= size(eRight);
+}] [{
+    affirm return >= 0 && return <= count;
+    affirm return < count => edgeIdxOk(edges, eLeft, eRight, nodeIds, return, get(eRight, return)) = 0;
+    affirm forall j in 0..return: edgeIdxOk(edges, eLeft, eRight, nodeIds, j, get(eRight, j)) = 1;
+}] {
+    i = 0;
+    while i < count [{
+        affirm i >= 0 && i <= count;
+        affirm forall j in 0..i: edgeIdxOk(edges, eLeft, eRight, nodeIds, j, get(eRight, j)) = 1;
+    }] shrinks count - i {
+        if edgeIdxOk(edges, eLeft, eRight, nodeIds, i, get(eRight, i)) = 0 { return i; };
+        affirm edgeIdxOk(edges, eLeft, eRight, nodeIds, i, get(eRight, i)) = 1;
+        i = i + 1;
+    };
+    return count;
+};
+
+ghost fn lemmaEdgeIdxAt(edges: &List<DifferenceFact>, eLeft: &List<Int>, eRight: &List<Int>, nodeIds: &List<Int>, ei: Int) -> GraphProofUnit [{
+    affirm ei >= 0 && ei < size(edges) && size(eLeft) = size(edges) && size(eRight) = size(edges);
+    affirm firstBadEdgeIdx(edges, eLeft, eRight, nodeIds, size(edges)) = size(edges);
+}] [{
+    affirm get(eRight, ei) >= 0 && get(eRight, ei) < size(nodeIds) && get(eLeft, ei) >= 0 && get(eLeft, ei) < size(nodeIds);
+    affirm get(nodeIds, get(eRight, ei)) = get(edges, ei).right && get(nodeIds, get(eLeft, ei)) = get(edges, ei).left;
+}] {
+    f = firstBadEdgeIdx(edges, eLeft, eRight, nodeIds, size(edges));
+    ok = edgeIdxOk(edges, eLeft, eRight, nodeIds, ei, get(eRight, ei));
+    affirm ok = 1;
+    return GraphProofUnit { };
+};
+
+ghost fn snapEntriesView(m: &HashMap<Int, Int>) -> EntrySnap [{ }] [{ affirm return.entries === HashMap::entriesView(m); }] {
+    return EntrySnap { entries: m.entriesView() };
+};
+ghost fn snapDense(xs: &List<Int>) -> DenseNodes [{ }] [{ affirm return.ids === *xs; }] {
+    return DenseNodes { ids: clone(*xs) };
+};
+
+ghost fn ghostInitDense(m: &HashMap<Int, Int>, source: Int) -> DenseNodes [{
+    affirm size(HashMap::entriesView(m)) = 1 && get(HashMap::entriesView(m), 0).key = source && get(HashMap::entriesView(m), 0).value = 0;
+}] [{
+    affirm size(return.ids) = 1 && get(return.ids, 0) = source && firstBadNodeEntry(HashMap::entriesView(m), return.ids) = 1;
+}] {
+    es = m.entriesView();
+    ids = [source];
+    k = firstBadNodeEntry(&es, &ids);
+    if k < 1 {
+        ok0 = nodeEntryOk(&es, &ids, 0, get(ids, 0));
+        affirm ok0 = 1; affirm ok0 = 0;
+    };
+    return DenseNodes { ids: ids };
+};
+
+ghost fn ghostLookupCheck(m: &HashMap<Int, Int>, dense: &DenseNodes, key: Int, res: Int) -> GraphProofUnit [{
+    affirm size(HashMap::entriesView(m)) = size(dense.ids) && firstBadNodeEntry(HashMap::entriesView(m), dense.ids) = size(dense.ids);
+    affirm mapEntryOf(HashMap::entriesView(m), key) < size(dense.ids) => res = get(HashMap::entriesView(m), mapEntryOf(HashMap::entriesView(m), key)).value;
+    affirm mapEntryOf(HashMap::entriesView(m), key) = size(dense.ids) => res = -1;
+}] [{
+    affirm res < 0 => mapEntryOf(HashMap::entriesView(m), key) = size(dense.ids);
+    affirm res >= 0 => res < size(dense.ids) && get(dense.ids, res) = key;
+}] {
+    d = m.lemmaEntryUniqueView(&key);
+    es = m.entriesView();
+    me = mapEntryOf(&es, &key);
+    if me < size(dense.ids) {
+        f = firstBadNodeEntry(&es, &dense.ids);
+        okM = nodeEntryOk(&es, &dense.ids, me, get(dense.ids, me));
+        affirm okM = 1;
+        affirm res = me; affirm res >= 0; affirm get(dense.ids, res) = key;
+    };
+    return GraphProofUnit { };
+};
+
+ghost fn ghostPushDense(
+    dense: &mut DenseNodes,
+    oldEntries: &List<Entry<Int, Int>>,
+    m: &HashMap<Int, Int>,
+    key: Int
+) -> GraphProofUnit writes(dense) [{
+    affirm size((*dense).ids) >= 1 && size(oldEntries) = size((*dense).ids) && firstBadNodeEntry(oldEntries, (*dense).ids) = size((*dense).ids);
+    affirm size(HashMap::entriesView(m)) = size((*dense).ids) + 1;
+    affirm get(HashMap::entriesView(m), size((*dense).ids)).key = key && get(HashMap::entriesView(m), size((*dense).ids)).value = size((*dense).ids);
+    affirm forall j in 0..size((*dense).ids): get(HashMap::entriesView(m), j) === get(*oldEntries, j);
+}] [{
+    affirm size((*dense).ids) = old(size((*dense).ids)) + 1 && get((*dense).ids, 0) = get(old((*dense).ids), 0) && get((*dense).ids, old(size((*dense).ids))) = key;
+    affirm forall j in 0..old(size((*dense).ids)): get((*dense).ids, j) = get(old((*dense).ids), j);
+    affirm firstBadNodeEntry(HashMap::entriesView(m), (*dense).ids) = size((*dense).ids);
+}] {
+    es = m.entriesView();
+    oldN = size((*dense).ids);
+    oldIds = clone((*dense).ids);
+    (*dense).ids.push(key);
+    k = firstBadNodeEntry(&es, &(*dense).ids);
+    if k < oldN + 1 {
+        if k = oldN {
+            okLast = nodeEntryOk(&es, &(*dense).ids, oldN, get((*dense).ids, oldN));
+            affirm okLast = 1; affirm okLast = 0;
+        } else {
+            fOldN = firstBadNodeEntry(oldEntries, &oldIds);
+            okOldN = nodeEntryOk(oldEntries, &oldIds, k, get(oldIds, k));
+            affirm okOldN = 1;
+            affirm get(es, k) === get(*oldEntries, k);
+            affirm get((*dense).ids, k) = get(oldIds, k);
+            okPrev = nodeEntryOk(&es, &(*dense).ids, k, get((*dense).ids, k));
+            affirm okPrev = 1; affirm okPrev = 0;
+        };
+    };
+    return GraphProofUnit { };
+};
+
+ghost fn ghostAfterPushEdgeIdx(
+    edges: &List<DifferenceFact>,
+    oldL: &List<Int>, oldR: &List<Int>, newL: &List<Int>, newR: &List<Int>,
+    oldIds: &List<Int>, dense: &DenseNodes, ei: Int, li: Int, ri: Int
+) -> GraphProofUnit [{
+    affirm ei >= 0 && ei < size(edges) && size(oldL) = ei && size(oldR) = ei && size(newL) = ei + 1 && size(newR) = ei + 1;
+    affirm get(newL, ei) = li && get(newR, ei) = ri;
+    affirm forall j in 0..ei: get(newL, j) = get(oldL, j);
+    affirm forall j in 0..ei: get(newR, j) = get(oldR, j);
+    affirm size(dense.ids) >= size(oldIds);
+    affirm forall j in 0..size(oldIds): get(dense.ids, j) = get(oldIds, j);
+    affirm ri >= 0 && ri < size(dense.ids) && li >= 0 && li < size(dense.ids);
+    affirm get(dense.ids, ri) = get(edges, ei).right && get(dense.ids, li) = get(edges, ei).left;
+    affirm firstBadEdgeIdx(edges, oldL, oldR, oldIds, ei) = ei;
+}] [{
+    affirm firstBadEdgeIdx(edges, newL, newR, dense.ids, ei + 1) = ei + 1;
+}] {
+    k = firstBadEdgeIdx(edges, newL, newR, &dense.ids, ei + 1);
+    if k < ei + 1 {
+        if k = ei {
+            okL = edgeIdxOk(edges, newL, newR, &dense.ids, ei, get(newR, ei));
+            affirm okL = 1; affirm okL = 0;
+        } else {
+            fe = firstBadEdgeIdx(edges, oldL, oldR, oldIds, ei);
+            okOld = edgeIdxOk(edges, oldL, oldR, oldIds, k, get(oldR, k));
+            affirm okOld = 1;
+            affirm get(newL, k) = get(oldL, k); affirm get(newR, k) = get(oldR, k);
+            rk = get(oldR, k); lk = get(oldL, k);
+            affirm get(dense.ids, rk) = get(oldIds, rk); affirm get(dense.ids, lk) = get(oldIds, lk);
+            okNew = edgeIdxOk(edges, newL, newR, &dense.ids, k, get(newR, k));
+            affirm okNew = 1; affirm okNew = 0;
+        };
+    };
+    return GraphProofUnit { };
+};
+
+ghost fn distInvAt(
+    nodeIds: &List<Int>, reached: &List<Bool>, dist: &List<ValInt>, v: &GraphValuation, source: Int, stepCap: Int, i: Int
+) -> Int [{
+    affirm i >= 0 && i < size(nodeIds) && size(reached) = size(nodeIds) && size(dist) = size(nodeIds);
+}] [{
+    affirm return >= 0 && return <= 1;
+    affirm return = 1 && get(reached, i) === true => ghostIsSmall(get(dist, i)) === true && viAsSmall(get(dist, i)) >= 0 - stepCap && viAsSmall(get(dist, i)) <= stepCap && valAt(v, get(nodeIds, i)) - valAt(v, source) <= viAsSmall(get(dist, i));
+    affirm get(reached, i) === false => return = 1;
+    affirm get(reached, i) === true && ghostIsSmall(get(dist, i)) === true && viAsSmall(get(dist, i)) >= 0 - stepCap && viAsSmall(get(dist, i)) <= stepCap && valAt(v, get(nodeIds, i)) - valAt(v, source) <= viAsSmall(get(dist, i)) => return = 1;
+}] {
+    if !get(reached, i) { return 1; };
+    if ghostIsSmall(&get(dist, i)) {
+        d = viAsSmall(&get(dist, i));
+        if d >= 0 - stepCap && d <= stepCap && valAt(v, get(nodeIds, i)) - valAt(v, source) <= d { return 1; };
+    };
+    return 0;
+};
+
+ghost fn firstBadDistInv(
+    nodeIds: &List<Int>,
+    reached: &List<Bool>,
+    dist: &List<ValInt>,
+    v: &GraphValuation,
+    source: Int,
+    stepCap: Int
+) -> Int [{
+    affirm size(reached) = size(nodeIds) && size(dist) = size(nodeIds);
+}] [{
+    affirm return >= 0 && return <= size(nodeIds);
+    affirm forall j in 0..return where get(reached, j) === true: ghostIsSmall(get(dist, j)) === true;
+    affirm forall j in 0..return where get(reached, j) === true: viAsSmall(get(dist, j)) >= 0 - stepCap;
+    affirm forall j in 0..return where get(reached, j) === true: viAsSmall(get(dist, j)) <= stepCap;
+    affirm forall j in 0..return where get(reached, j) === true: valAt(v, get(nodeIds, j)) - valAt(v, source) <= viAsSmall(get(dist, j));
+    affirm return < size(nodeIds) => distInvAt(nodeIds, reached, dist, v, source, stepCap, return) = 0;
+}] {
+    i = 0;
+    while i < size(nodeIds) [{
+        affirm i >= 0 && i <= size(nodeIds);
+        affirm forall j in 0..i where get(reached, j) === true: ghostIsSmall(get(dist, j)) === true;
+        affirm forall j in 0..i where get(reached, j) === true: viAsSmall(get(dist, j)) >= 0 - stepCap;
+        affirm forall j in 0..i where get(reached, j) === true: viAsSmall(get(dist, j)) <= stepCap;
+        affirm forall j in 0..i where get(reached, j) === true: valAt(v, get(nodeIds, j)) - valAt(v, source) <= viAsSmall(get(dist, j));
+    }] shrinks size(nodeIds) - i {
+        if distInvAt(nodeIds, reached, dist, v, source, stepCap, i) = 0 { return i; };
+        i = i + 1;
+    };
+    return size(nodeIds);
+};
+
+ghost fn copyBools(xs: &List<Bool>) -> List<Bool> [{ }] [{ affirm return === *xs; }] {
+    let out: List<Bool> = [];
+    i = 0;
+    while i < size(xs) [{
+        affirm i >= 0 && i <= size(xs) && size(out) = i;
+        affirm forall j in 0..i: get(out, j) = get(xs, j);
+    }] shrinks size(xs) - i {
+        out.push(get(xs, i));
+        i = i + 1;
+    };
+    return out;
+};
+
+ghost fn snapDist(reached: &List<Bool>, dist: &List<ValInt>) -> DistSnap [{ }] [{
+    affirm return.reached === *reached && return.dist === *dist;
+}] { return DistSnap { reached: copyBools(reached), dist: clone(*dist) }; };
+
+ghost fn ghostInitStep(
+    edges: &List<DifferenceFact>,
+    dense: &DenseNodes,
+    reached: &List<Bool>,
+    dist: &List<ValInt>,
+    v: &GraphValuation,
+    source: Int,
+    cap: &SmallGraphCap
+) -> StepBudget [{
+    affirm size(dense.ids) >= 1 && size(reached) = size(dense.ids) && size(dist) = size(dense.ids);
+    affirm get(dense.ids, 0) = source && get(reached, 0) === true && ghostIsSmall(get(dist, 0)) === true && viAsSmall(get(dist, 0)) = 0;
+    affirm forall j in 1..size(dense.ids): get(reached, j) === false;
+}] [{
+    affirm return.curCap = 0 && return.remInner = 0;
+    affirm cap.maxAbs >= 0 => return.remOuter = mulPos(size(edges), mulPos(size(edges), cap.maxAbs)) && return.curCap + return.remOuter <= mulPos(size(edges), mulPos(size(edges), cap.maxAbs));
+    affirm smallGraphOk(edges, v, cap) = 1 => firstBadDistInv(dense.ids, reached, dist, v, source, 0) = size(dense.ids);
+}] {
+    if smallGraphOk(edges, v, cap) = 1 {
+        k = firstBadDistInv(&dense.ids, reached, dist, v, source, 0);
+        if k < size(dense.ids) {
+            if k = 0 {
+                affirm valAt(v, get(dense.ids, 0)) - valAt(v, source) <= viAsSmall(get(dist, 0));
+                ok0 = distInvAt(&dense.ids, reached, dist, v, source, 0, 0);
+                affirm ok0 = 1; affirm ok0 = 0;
+            } else {
+                affirm get(reached, k) === false;
+                okK = distInvAt(&dense.ids, reached, dist, v, source, 0, k);
+                affirm okK = 1; affirm okK = 0;
+            };
+            return StepBudget { curCap: 0, remInner: 0, remOuter: 0 };
+        };
+        affirm firstBadDistInv(dense.ids, reached, dist, v, source, 0) = size(dense.ids);
+        rc0 = mulPos(size(edges), cap.maxAbs);
+        return StepBudget { curCap: 0, remInner: 0, remOuter: mulPos(size(edges), rc0) };
+    };
+    if cap.maxAbs >= 0 {
+        rc = mulPos(size(edges), cap.maxAbs);
+        return StepBudget { curCap: 0, remInner: 0, remOuter: mulPos(size(edges), rc) };
+    };
+    return StepBudget { curCap: 0, remInner: 0, remOuter: 0 };
+};
+
+ghost fn ghostRoundStep(nEdges: Int, round: Int, cap: &SmallGraphCap, budget: &StepBudget) -> StepBudget [{
+    affirm round >= 0 && round < nEdges && budget.curCap >= 0;
+    affirm cap.maxAbs >= 0 => budget.remOuter = mulPos(nEdges - round, mulPos(nEdges, cap.maxAbs)) && budget.curCap + budget.remOuter <= mulPos(nEdges, mulPos(nEdges, cap.maxAbs));
+}] [{
+    affirm return.curCap = budget.curCap && return.remInner >= 0 && return.remOuter >= 0;
+    affirm cap.maxAbs >= 0 => return.remInner = mulPos(nEdges, cap.maxAbs) && return.remOuter = mulPos(nEdges - round - 1, mulPos(nEdges, cap.maxAbs)) && return.curCap + return.remInner + return.remOuter <= mulPos(nEdges, mulPos(nEdges, cap.maxAbs));
+}] {
+    if cap.maxAbs >= 0 {
+        rc = mulPos(nEdges, cap.maxAbs);
+        m1 = mulPos(nEdges - round, rc);
+        ro = mulPos(nEdges - round - 1, rc);
+        affirm m1 = ro + rc;
+        return StepBudget { curCap: budget.curCap, remInner: rc, remOuter: ro };
+    };
+    return StepBudget { curCap: budget.curCap, remInner: 0, remOuter: 0 };
+};
+
+ghost fn ghostEdgeStep(nEdges: Int, ei: Int, cap: &SmallGraphCap, budget: &StepBudget) -> StepBudget [{
+    affirm ei >= 0 && ei < nEdges && budget.curCap >= 0 && budget.remOuter >= 0;
+    affirm cap.maxAbs >= 0 => budget.remInner = mulPos(nEdges - ei, cap.maxAbs) && budget.curCap + budget.remInner + budget.remOuter <= mulPos(nEdges, mulPos(nEdges, cap.maxAbs));
+}] [{
+    affirm return.curCap >= 0 && return.curCap >= budget.curCap && return.remInner >= 0 && return.remOuter = budget.remOuter && return.remOuter >= 0;
+    affirm cap.maxAbs >= 0 => return.curCap = budget.curCap + cap.maxAbs && return.remInner = mulPos(nEdges - (ei + 1), cap.maxAbs) && return.curCap + return.remInner + return.remOuter <= mulPos(nEdges, mulPos(nEdges, cap.maxAbs)) && return.curCap <= mulPos(nEdges, mulPos(nEdges, cap.maxAbs));
+}] {
+    if cap.maxAbs >= 0 {
+        m1 = mulPos(nEdges - ei, cap.maxAbs);
+        affirm (nEdges - ei) - 1 = nEdges - (ei + 1);
+        ri2 = mulPos((nEdges - ei) - 1, cap.maxAbs);
+        affirm ri2 >= 0; affirm budget.remInner = ri2 + cap.maxAbs;
+        return StepBudget { curCap: budget.curCap + cap.maxAbs, remInner: ri2, remOuter: budget.remOuter };
+    };
+    return StepBudget { curCap: budget.curCap, remInner: 0, remOuter: budget.remOuter };
+};
+
+ghost fn ghostKeepCap(oldB: &StepBudget, nextB: &StepBudget) -> StepBudget [{
+    affirm oldB.curCap >= 0 && nextB.curCap >= oldB.curCap && nextB.remInner >= 0 && nextB.remOuter >= 0;
+}] [{
+    affirm return.curCap = oldB.curCap && return.remInner = nextB.remInner && return.remOuter = nextB.remOuter;
+    affirm return.curCap + return.remInner + return.remOuter <= nextB.curCap + nextB.remInner + nextB.remOuter;
+}] {
+    return StepBudget { curCap: oldB.curCap, remInner: nextB.remInner, remOuter: nextB.remOuter };
+};
+
+ghost fn ghostCandidateOk(
+    edges: &List<DifferenceFact>,
+    dense: &DenseNodes,
+    snap: &DistSnap,
+    v: &GraphValuation,
+    source: Int,
+    cap: &SmallGraphCap,
+    oldCap: Int,
+    newCap: Int,
+    ei: Int,
+    ri: Int,
+    li: Int,
+    candidate: &ValInt
+) -> GraphProofUnit [{
+    affirm ei >= 0 && ei < size(edges) && ri >= 0 && ri < size(dense.ids) && li >= 0 && li < size(dense.ids);
+    affirm size(snap.reached) = size(dense.ids) && size(snap.dist) = size(dense.ids) && get(snap.reached, ri) === true;
+    affirm get(dense.ids, ri) = get(edges, ei).right && get(dense.ids, li) = get(edges, ei).left && oldCap >= 0;
+    affirm cap.maxAbs >= 0 => newCap = oldCap + cap.maxAbs && newCap <= mulPos(size(edges), mulPos(size(edges), cap.maxAbs));
+    affirm smallGraphOk(edges, v, cap) = 1 => firstBadDistInv(dense.ids, snap.reached, snap.dist, v, source, oldCap) = size(dense.ids);
+    affirm ghostIsSmall(get(snap.dist, ri)) === true && ghostIsSmall(get(edges, ei).bound) === true && viAsSmall(get(snap.dist, ri)) + viAsSmall(get(edges, ei).bound) >= -9223372036854775808 && viAsSmall(get(snap.dist, ri)) + viAsSmall(get(edges, ei).bound) <= 9223372036854775807 => ghostIsSmall(candidate) === true && viAsSmall(candidate) = viAsSmall(get(snap.dist, ri)) + viAsSmall(get(edges, ei).bound);
+}] [{
+    affirm smallGraphOk(edges, v, cap) = 1 => ghostIsSmall(candidate) === true && viAsSmall(candidate) >= 0 - newCap && viAsSmall(candidate) <= newCap && valAt(v, get(dense.ids, li)) - valAt(v, source) <= viAsSmall(candidate);
+}] {
+    if smallGraphOk(edges, v, cap) = 1 {
+        affirm cap.maxAbs >= 0; affirm newCap = oldCap + cap.maxAbs; affirm oldCap <= newCap;
+        fd = firstBadDistInv(&dense.ids, &snap.reached, &snap.dist, v, source, oldCap);
+        dv = viAsSmall(&get(snap.dist, ri));
+        affirm ghostIsSmall(get(snap.dist, ri)) === true;
+        affirm dv >= 0 - oldCap; affirm dv <= oldCap;
+        affirm valAt(v, get(dense.ids, ri)) - valAt(v, source) <= dv;
+        fe = firstBadEdge(edges, v, cap.maxAbs);
+        wv = viAsSmall(&get(edges, ei).bound);
+        affirm ghostIsSmall(get(edges, ei).bound) === true;
+        affirm wv >= 0 - cap.maxAbs; affirm wv <= cap.maxAbs;
+        affirm valAt(v, get(edges, ei).left) - valAt(v, get(edges, ei).right) <= wv;
+        affirm newCap <= 9223372036854775807;
+        affirm dv + wv >= 0 - newCap; affirm dv + wv <= newCap;
+        affirm dv + wv >= -9223372036854775808; affirm dv + wv <= 9223372036854775807;
+        affirm valAt(v, get(dense.ids, li)) - valAt(v, source) <= dv + wv;
+    };
+    return GraphProofUnit { };
+};
+
+ghost fn ghostRelaxInv(
+    edges: &List<DifferenceFact>, dense: &DenseNodes, snap: &DistSnap, newReached: &List<Bool>, newDist: &List<ValInt>,
+    v: &GraphValuation, source: Int, cap: &SmallGraphCap, oldCap: Int, newCap: Int, li: Int
+) -> GraphProofUnit [{
+    affirm size(snap.reached) = size(dense.ids) && size(snap.dist) = size(dense.ids) && size(newReached) = size(dense.ids) && size(newDist) = size(dense.ids);
+    affirm li >= 0 && li < size(dense.ids) && oldCap <= newCap;
+    affirm smallGraphOk(edges, v, cap) = 1 => firstBadDistInv(dense.ids, snap.reached, snap.dist, v, source, oldCap) = size(dense.ids) && ghostIsSmall(get(newDist, li)) === true && viAsSmall(get(newDist, li)) >= 0 - newCap && viAsSmall(get(newDist, li)) <= newCap && valAt(v, get(dense.ids, li)) - valAt(v, source) <= viAsSmall(get(newDist, li));
+    affirm forall j where j >= 0, j < size(dense.ids), j != li: get(newReached, j) === get(snap.reached, j);
+    affirm forall j where j >= 0, j < size(dense.ids), j != li: get(newDist, j) === get(snap.dist, j);
+}] [{
+    affirm smallGraphOk(edges, v, cap) = 1 => firstBadDistInv(dense.ids, newReached, newDist, v, source, newCap) = size(dense.ids);
+}] {
+    if smallGraphOk(edges, v, cap) = 1 {
+        k = firstBadDistInv(&dense.ids, newReached, newDist, v, source, newCap);
+        if k < size(dense.ids) {
+            if k = li {
+                if !get(newReached, li) {
+                    okLF = distInvAt(&dense.ids, newReached, newDist, v, source, newCap, li);
+                    affirm okLF = 1; affirm okLF = 0;
+                } else {
+                    affirm get(newReached, li) === true;
+                    okLT = distInvAt(&dense.ids, newReached, newDist, v, source, newCap, li);
+                    affirm okLT = 1; affirm okLT = 0;
+                };
+            } else {
+                fd = firstBadDistInv(&dense.ids, &snap.reached, &snap.dist, v, source, oldCap);
+                affirm get(newReached, k) === get(snap.reached, k); affirm get(newDist, k) === get(snap.dist, k);
+                if !get(newReached, k) {
+                    okKF = distInvAt(&dense.ids, newReached, newDist, v, source, newCap, k);
+                    affirm okKF = 1; affirm okKF = 0;
+                } else {
+                    affirm get(snap.reached, k) === true;
+                    affirm viAsSmall(get(newDist, k)) >= 0 - newCap; affirm viAsSmall(get(newDist, k)) <= newCap;
+                    okKT = distInvAt(&dense.ids, newReached, newDist, v, source, newCap, k);
+                    affirm okKT = 1; affirm okKT = 0;
+                };
+            };
+        };
+    };
+    return GraphProofUnit { };
+};
+
+ghost fn ghostFinalCheck(
+    edges: &List<DifferenceFact>, dense: &DenseNodes, reached: &List<Bool>, dist: &List<ValInt>,
+    v: &GraphValuation, source: Int, cap: &SmallGraphCap, curCap: Int, targetIdx: Int
+) -> GraphProofUnit [{
+    affirm targetIdx >= 0 && targetIdx < size(dense.ids) && size(reached) = size(dense.ids) && size(dist) = size(dense.ids) && get(reached, targetIdx) === true;
+    affirm smallGraphOk(edges, v, cap) = 1 => firstBadDistInv(dense.ids, reached, dist, v, source, curCap) = size(dense.ids);
+}] [{
+    affirm smallGraphOk(edges, v, cap) = 1 => ghostIsSmall(get(dist, targetIdx)) === true && valAt(v, get(dense.ids, targetIdx)) - valAt(v, source) <= viAsSmall(get(dist, targetIdx));
+}] {
+    if smallGraphOk(edges, v, cap) = 1 { f = firstBadDistInv(&dense.ids, reached, dist, v, source, curCap); };
+    return GraphProofUnit { };
+};
+
+fn lookupOrInsertNode(
+    nodeIdx: &mut HashMap<Int, Int>,
+    nNodes: &mut Int,
+    key: Int,
+    ghost dense: &mut DenseNodes
+) -> Int writes(nodeIdx, nNodes, dense) [{
+    affirm *nNodes >= 1 && size((*dense).ids) = *nNodes && size(HashMap::entriesView(*nodeIdx)) = *nNodes;
+    affirm firstBadNodeEntry(HashMap::entriesView(*nodeIdx), (*dense).ids) = *nNodes;
+}] [{
+    affirm *nNodes >= old(*nNodes) && *nNodes <= old(*nNodes) + 1 && size((*dense).ids) = *nNodes && size(HashMap::entriesView(*nodeIdx)) = *nNodes;
+    affirm get((*dense).ids, 0) = get(old((*dense).ids), 0) && return >= 0 && return < *nNodes && get((*dense).ids, return) = key;
+    affirm forall j in 0..old(*nNodes): get((*dense).ids, j) = get(old((*dense).ids), j);
+    affirm firstBadNodeEntry(HashMap::entriesView(*nodeIdx), (*dense).ids) = *nNodes;
+}] {
+    ghost dPre = (*nodeIdx).lemmaEntryUniqueView(&key);
+    idx = (*nodeIdx).lookup(key, -1);
+    ghost dChk = ghostLookupCheck(nodeIdx, dense, key, idx);
+    if idx < 0 {
+        ghost es0 = snapEntriesView(nodeIdx);
+        idx = *nNodes;
+        (*nodeIdx).insert(key, idx);
+        ghost dSync = (*nodeIdx).lemmaEntryUniqueView(&key);
+        ghost dPush = ghostPushDense(dense, &es0.entries, nodeIdx, key);
+        *nNodes = *nNodes + 1;
+    };
+    return idx;
+};
+
+fn searchDenseDistances(
+    edges: &List<DifferenceFact>,
+    eLeft: &List<Int>,
+    eRight: &List<Int>,
+    nNodes: Int,
+    target: Int,
+    targetIdx: Int,
+    source: Int,
+    bound: &ValInt,
+    ghost dense: &DenseNodes,
+    ghost v: &GraphValuation,
+    ghost cap: &SmallGraphCap
+) -> Bool [{
+    affirm size(edges) >= 1 && nNodes >= 1 && size(dense.ids) = nNodes && get(dense.ids, 0) = source;
+    affirm targetIdx >= 0 && targetIdx < nNodes && get(dense.ids, targetIdx) = target;
+    affirm size(eLeft) = size(edges) && size(eRight) = size(edges);
+    affirm firstBadEdgeIdx(edges, eLeft, eRight, dense.ids, size(edges)) = size(edges);
+}] [{
+    affirm smallGraphOk(edges, v, cap) = 1 && ghostIsSmall(bound) === true && return === true => valAt(v, target) - valAt(v, source) <= viAsSmall(bound);
+}] {
+    nEdges = size(edges);
+    let dist: List<ValInt> = List::withCapacity(nNodes);
+    let reached: List<Bool> = List::withCapacity(nNodes);
+    for ni in 0..nNodes [{
+        affirm size(dist) = ni && size(reached) = ni;
+        affirm ni > 0 => get(reached, 0) === true && ghostIsSmall(get(dist, 0)) === true && viAsSmall(get(dist, 0)) = 0;
+        affirm forall j in 1..ni: get(reached, j) === false;
+    }] {
+        z = viZero();
+        ghost dz = ghostNoteSmall(&z);
+        dist.push(z);
+        isZero = (ni = 0);
+        reached.push(isZero);
+        affirm ni = 0 => isZero === true;
+        affirm ni > 0 => isZero === false;
+    };
+    ghost bInit = ghostInitStep(edges, dense, &reached, &dist, v, source, cap);
+    round = 0;
+    changed = true;
+    while changed && round < nEdges [{
+        affirm round >= 0 && round <= nEdges && size(reached) = nNodes && size(dist) = nNodes && bInit.curCap >= 0;
+        affirm cap.maxAbs >= 0 => bInit.remOuter = mulPos(nEdges - round, mulPos(nEdges, cap.maxAbs)) && bInit.curCap + bInit.remOuter <= mulPos(nEdges, mulPos(nEdges, cap.maxAbs));
+        affirm smallGraphOk(edges, v, cap) = 1 => firstBadDistInv(dense.ids, reached, dist, v, source, bInit.curCap) = nNodes;
+    }] shrinks nEdges - round {
+        changed = false;
+        bInit = ghostRoundStep(nEdges, round, cap, &bInit);
+        ghost roundRemOuter = bInit;
+        for ei in 0..nEdges [{
+            affirm size(reached) = nNodes && size(dist) = nNodes && bInit.curCap >= 0 && bInit.remInner >= 0 && bInit.remOuter = roundRemOuter.remOuter;
+            affirm cap.maxAbs >= 0 => bInit.remInner = mulPos(nEdges - ei, cap.maxAbs);
+            affirm cap.maxAbs >= 0 => bInit.curCap + bInit.remInner + bInit.remOuter <= mulPos(nEdges, mulPos(nEdges, cap.maxAbs));
+            affirm smallGraphOk(edges, v, cap) = 1 => firstBadDistInv(dense.ids, reached, dist, v, source, bInit.curCap) = nNodes;
+        }] {
+            ghost nextCapVal = ghostEdgeStep(nEdges, ei, cap, &bInit);
+            ghost dEdgeIdx = lemmaEdgeIdxAt(edges, eLeft, eRight, &dense.ids, ei);
+            ri = get(eRight, ei);
+            li = get(eLeft, ei);
+            if get(reached, ri) {
+                ghost snap = snapDist(&reached, &dist);
+                candidate = viAdd(get(dist, ri), &get(edges, ei).bound);
+                ghost dCand = ghostCandidateOk(edges, dense, &snap, v, source, cap, bInit.curCap, nextCapVal.curCap, ei, ri, li, &candidate);
+                if li = targetIdx && viLe(&candidate, bound) {
+                    affirm smallGraphOk(edges, v, cap) = 1 && ghostIsSmall(bound) === true => valAt(v, target) - valAt(v, source) <= viAsSmall(bound);
+                    return true;
+                };
+                if get(reached, li) = false {
+                    reached.set(li, true);
+                    dist.set(li, candidate);
+                    changed = true;
+                    ghost dUp1 = ghostRelaxInv(edges, dense, &snap, &reached, &dist, v, source, cap, bInit.curCap, nextCapVal.curCap, li);
+                    bInit = nextCapVal;
+                } else if viLt(&candidate, get(dist, li)) {
+                    dist.set(li, candidate);
+                    changed = true;
+                    ghost dUp2 = ghostRelaxInv(edges, dense, &snap, &reached, &dist, v, source, cap, bInit.curCap, nextCapVal.curCap, li);
+                    bInit = nextCapVal;
+                } else {
+                    bInit = ghostKeepCap(&bInit, &nextCapVal);
+                };
+            } else {
+                bInit = ghostKeepCap(&bInit, &nextCapVal);
+            };
+        };
+        affirm cap.maxAbs >= 0 => bInit.curCap + bInit.remOuter <= mulPos(nEdges, mulPos(nEdges, cap.maxAbs));
+        affirm nEdges - (round + 1) = nEdges - round - 1;
+        round = round + 1;
+    };
+    if targetIdx >= 0 && targetIdx < size(reached) && targetIdx < size(dist) && get(reached, targetIdx) {
+        ghost dFin = ghostFinalCheck(edges, dense, &reached, &dist, v, source, cap, bInit.curCap, targetIdx);
+        res = viLe(get(dist, targetIdx), bound);
+        if res {
+            affirm smallGraphOk(edges, v, cap) = 1 && ghostIsSmall(bound) === true => valAt(v, target) - valAt(v, source) <= viAsSmall(bound);
+        };
+        return res;
+    };
+    return false;
+};
+
 // Search paths from right to left. A simple path has at most size(facts) edges.
 // Negative cycles are not yet used to prove unrelated goals. Equal terms are
 // one node, named by its class representative.
 // hasDifference over edges whose nodes are already class representatives.
-fn canonicalHasDifference(edges: &List<DifferenceFact>, target: Int, source: Int, bound: &ValInt) -> Bool {
-    if !viIsNeg(bound) && target = source { return true; };
+fn canonicalHasDifference(
+    edges: &List<DifferenceFact>,
+    target: Int,
+    source: Int,
+    bound: &ValInt,
+    ghost v: &GraphValuation,
+    ghost cap: &SmallGraphCap
+) -> Bool [{ }] [{
+    affirm smallGraphOk(edges, v, cap) = 1 && ghostIsSmall(bound) === true && return === true => valAt(v, target) - valAt(v, source) <= viAsSmall(bound);
+}] {
+    if !viIsNeg(bound) && target = source {
+        affirm ghostIsSmall(bound) === true => viAsSmall(bound) >= 0 && valAt(v, target) - valAt(v, source) <= viAsSmall(bound);
+        return true;
+    };
     nEdges = size(edges);
     if nEdges = 0 { return false; };
     let nodeIdx: HashMap<Int, Int> = HashMap::withCapacity(nEdges + 2);
+    ghost d0 = nodeIdx.lemmaEntryUniqueView(&source);
     nodeIdx.insert(source, 0);
+    ghost d1 = nodeIdx.lemmaEntryUniqueView(&source);
+    ghost dense = ghostInitDense(&nodeIdx, source);
     nNodes = 1;
-    eLeft = List::withCapacity(nEdges);
-    eRight = List::withCapacity(nEdges);
-    for ei in 0..nEdges {
+    let eLeft: List<Int> = List::withCapacity(nEdges);
+    let eRight: List<Int> = List::withCapacity(nEdges);
+    for ei in 0..nEdges [{
+        affirm nNodes >= 1 && size(dense.ids) = nNodes && size(HashMap::entriesView(nodeIdx)) = nNodes && get(dense.ids, 0) = source;
+        affirm firstBadNodeEntry(HashMap::entriesView(nodeIdx), dense.ids) = nNodes;
+        affirm size(eLeft) = ei && size(eRight) = ei && firstBadEdgeIdx(edges, eLeft, eRight, dense.ids, ei) = ei;
+    }] {
         e = get(edges, ei);
-        ri = nodeIdx.lookup(e.right, -1);
-        if ri < 0 { ri = nNodes; nodeIdx.insert(e.right, ri); nNodes = nNodes + 1; };
-        li = nodeIdx.lookup(e.left, -1);
-        if li < 0 { li = nNodes; nodeIdx.insert(e.left, li); nNodes = nNodes + 1; };
+        ghost oldIds = snapDense(&dense.ids);
+        ri = lookupOrInsertNode(&mut nodeIdx, &mut nNodes, e.right, &mut dense);
+        li = lookupOrInsertNode(&mut nodeIdx, &mut nNodes, e.left, &mut dense);
+        ghost sl = snapDense(&eLeft);
+        ghost sr = snapDense(&eRight);
         eLeft.push(li);
         eRight.push(ri);
+        ghost dEdge = ghostAfterPushEdgeIdx(edges, &sl.ids, &sr.ids, &eLeft, &eRight, &oldIds.ids, &dense, ei, li, ri);
     };
+    ghost dPreT = nodeIdx.lemmaEntryUniqueView(&target);
     targetIdx = nodeIdx.lookup(target, -1);
+    ghost dChkT = ghostLookupCheck(&nodeIdx, &dense, target, targetIdx);
     if targetIdx < 0 { return false; };
-    dist = List::withCapacity(nNodes);
-    reached = List::withCapacity(nNodes);
-    for ni in 0..nNodes {
-        dist.push(viZero());
-        reached.push(ni = 0);
-    };
-    round = 0;
-    changed = true;
-    while changed && round < nEdges [{ affirm round >= 0; affirm round <= nEdges; }] shrinks nEdges - round {
-        changed = false;
-        for ei in 0..nEdges {
-            if ei < size(eLeft) && ei < size(eRight) {
-                ri = get(eRight, ei);
-                li = get(eLeft, ei);
-                if ri >= 0 && ri < size(reached) && li >= 0 && li < size(reached) && ri < size(dist) && li < size(dist) {
-                    if get(reached, ri) {
-                        candidate = viAdd(get(dist, ri), &get(edges, ei).bound);
-                        if li = targetIdx && viLe(&candidate, bound) { return true; };
-                        if get(reached, li) = false {
-                            reached.set(li, true);
-                            dist.set(li, candidate);
-                            changed = true;
-                        } else if viLt(&candidate, get(dist, li)) {
-                            dist.set(li, candidate);
-                            changed = true;
-                        };
-                    };
-                };
-            };
-        };
-        round = round + 1;
-    };
-    if targetIdx >= 0 && targetIdx < size(reached) && targetIdx < size(dist) && get(reached, targetIdx) {
-        return viLe(get(dist, targetIdx), bound);
-    };
-    return false;
+    return searchDenseDistances(edges, &eLeft, &eRight, nNodes, target, targetIdx, source, bound, &dense, v, cap);
 };
 fn hasDifference(equalities: &List<EqualityFact>, facts: &List<DifferenceFact>, left: Int, right: Int, bound: &ValInt) -> Bool {
     classes = leastClasses(equalities);
-    return canonicalHasDifference(canonicalDifferencesIn(classes, facts), canonicalIn(classes, left), canonicalIn(classes, right), bound);
+    ghost v = emptyValuation();
+    ghost cap = mkSmallCap(0);
+    return canonicalHasDifference(canonicalDifferencesIn(classes, facts), canonicalIn(classes, left), canonicalIn(classes, right), bound, &v, &cap);
 };
 
 // The shortest distances from a source over edges whose nodes are class
@@ -276,13 +923,6 @@ fn canonicalDistances(edges: &List<DifferenceFact>, source: Int) -> HashMap<Int,
     };
     return distances;
 };
-fn hasDistanceTable(tables: &List<DistanceTable>, source: Int) -> Bool {
-    for tablePosition in 0..size(tables) {
-        table = get(tables, tablePosition);
-        if table.source = source { return true; };
-    };
-    return false;
-};
 fn tableDistanceAtMost(tables: &List<DistanceTable>, from: Int, to: Int, bound: &ValInt) -> Bool {
     for tablePosition in 0..size(tables) {
         if get(tables, tablePosition).source = from {
@@ -294,9 +934,6 @@ fn tableDistanceAtMost(tables: &List<DistanceTable>, from: Int, to: Int, bound: 
         };
     };
     return false;
-};
-fn hasApplicationDifference(equalities: &List<EqualityFact>, terms: &List<ApplicationTerm>, facts: &List<DifferenceFact>, left: Int, right: Int, bound: &ValInt) -> Bool {
-    return hasDifference(applicationFacts(equalities, terms), facts, left, right, bound);
 };
 
 // A non-strict bound between values known to differ is strict. This rule can
@@ -331,35 +968,6 @@ fn refinedOrders(classes: &HashMap<Int, Int>, orders: &List<OrderFact>, differen
     };
     return known;
 };
-fn entailsRefinedOrder(equalities: &List<EqualityFact>, terms: &List<ApplicationTerm>, orders: &List<OrderFact>, different: &List<DisequalityFact>, left: Int, right: Int, strict: Bool) -> Bool {
-    closed = applicationFacts(equalities, terms);
-    closedClasses = leastClasses(closed);
-    if contradictoryDisequalities(closedClasses, different) {
-        return true;
-    };
-    refined = refinedOrders(closedClasses, orders, different);
-    if contradictoryOrders(closed, refined) {
-        return true;
-    };
-    return hasOrderIn(closedClasses, refined, left, right, strict);
-};
-fn constantEqualities(equalities: &List<EqualityFact>, constants: &List<ConstantTerm>) -> List<EqualityFact> {
-    known = clone(equalities);
-    for aPosition in 0..size(constants) {
-        a = get(constants, aPosition);
-        for bPosition in 0..size(constants) {
-            b = get(constants, bPosition);
-            if sameConstantKind(a.kind, b.kind) {
-                if viEq(&a.value, &b.value) {
-                    if hasEquality(known, a.id, b.id) = false {
-                        known.push(EqualityFact { left: a.id, right: b.id });
-                    };
-                };
-            };
-        };
-    };
-    return known;
-};
 
 // Two different literal values cannot occupy the same equality class.
 fn contradictoryConstants(classes: &HashMap<Int, Int>, constants: &List<ConstantTerm>) -> Bool {
@@ -382,14 +990,6 @@ fn contradictoryConstants(classes: &HashMap<Int, Int>, constants: &List<Constant
 };
 fn semanticFacts(equalities: &List<EqualityFact>, terms: &List<ApplicationTerm>, constants: &List<ConstantTerm>) -> List<EqualityFact> {
     return congruenceClosure(equalities, terms, constants, [], []);
-};
-fn entailsSemanticEquality(equalities: &List<EqualityFact>, terms: &List<ApplicationTerm>, constants: &List<ConstantTerm>, left: Int, right: Int) -> Bool {
-    known = semanticFacts(equalities, terms, constants);
-    knownClasses = leastClasses(known);
-    if contradictoryConstants(knownClasses, constants) {
-        return true;
-    };
-    return sameIn(knownClasses, left, right);
 };
 
 // Concrete integer values also provide their exact order. Booleans do not
@@ -445,21 +1045,6 @@ fn constantOrders(orders: &List<OrderFact>, constants: &List<ConstantTerm>) -> L
     };
     return known;
 };
-fn entailsSemanticOrder(equalities: &List<EqualityFact>, terms: &List<ApplicationTerm>, constants: &List<ConstantTerm>, orders: &List<OrderFact>, different: &List<DisequalityFact>, left: Int, right: Int, strict: Bool) -> Bool {
-    closed = semanticFacts(equalities, terms, constants);
-    closedClasses = leastClasses(closed);
-    if contradictoryConstants(closedClasses, constants) {
-        return true;
-    };
-    if contradictoryDisequalities(closedClasses, different) {
-        return true;
-    };
-    refined = refinedOrders(closedClasses, constantOrders(orders, constants), different);
-    if contradictoryOrders(closed, refined) {
-        return true;
-    };
-    return hasOrderIn(closedClasses, refined, left, right, strict);
-};
 fn comparisonDifferences(orders: &List<OrderFact>, facts: &List<DifferenceFact>) -> List<DifferenceFact> {
     result = clone(facts);
     for orderPosition in 0..size(orders) {
@@ -510,6 +1095,49 @@ fn constantDifferences(constants: &List<ConstantTerm>, facts: &List<DifferenceFa
     };
     return result;
 };
+ghost fn lemmaNoSmallValuation(edges: &List<DifferenceFact>, v: &GraphValuation, cap: &SmallGraphCap, node: Int) -> GraphProofUnit [{
+    affirm smallGraphOk(edges, v, cap) = 1 => valAt(v, node) - valAt(v, node) <= -1;
+}] [{
+    affirm smallGraphOk(edges, v, cap) = 0;
+}] {
+    s = smallGraphOk(edges, v, cap);
+    if s = 1 {
+        x = valAt(v, node);
+        affirm x - x <= -1;
+        affirm x - x = 0;
+        affirm smallGraphOk(edges, v, cap) = 0;
+        return GraphProofUnit { };
+    };
+    affirm s = 0;
+    return GraphProofUnit { };
+};
+
+fn contradictoryCanonicalDifferences(
+    edges: &List<DifferenceFact>,
+    ghost v: &GraphValuation,
+    ghost cap: &SmallGraphCap
+) -> Bool [{ }] [{
+    affirm return === true => smallGraphOk(edges, v, cap) = 0;
+}] {
+    if differencePotential(edges).valid { return false; };
+    searched = [];
+    negOne = viNegOne();
+    ghost dNeg = ghostNoteSmall(&negOne);
+    for edgePosition in 0..size(edges) {
+        edge = get(edges, edgePosition);
+        if viIsNeg(&edge.bound) {
+            if containsValue(searched, edge.left) = false {
+                searched.push(edge.left);
+                if canonicalHasDifference(edges, edge.left, edge.left, &negOne, v, cap) {
+                    ghost dNoVal = lemmaNoSmallValuation(edges, v, cap, edge.left);
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+
 fn contradictoryDifferences(classes: &HashMap<Int, Int>, facts: &List<DifferenceFact>) -> Bool {
     negative = false;
     for factPosition in 0..size(facts) {
@@ -518,19 +1146,7 @@ fn contradictoryDifferences(classes: &HashMap<Int, Int>, facts: &List<Difference
     };
     if negative = false { return false; };
     edges = canonicalDifferencesIn(classes, facts);
-    if differencePotential(edges).valid { return false; };
-    searched = [];
-    negOne = viNegOne();
-    for edgePosition in 0..size(edges) {
-        edge = get(edges, edgePosition);
-        if viIsNeg(&edge.bound) {
-            if containsValue(searched, edge.left) = false {
-                searched.push(edge.left);
-                if canonicalHasDifference(edges, edge.left, edge.left, &negOne) {
-                    return true;
-                };
-            };
-        };
-    };
-    return false;
+    ghost v = emptyValuation();
+    ghost cap = mkSmallCap(0);
+    return contradictoryCanonicalDifferences(&edges, &v, &cap);
 };

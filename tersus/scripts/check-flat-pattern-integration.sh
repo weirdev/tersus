@@ -129,6 +129,13 @@ p_proj=$!
         printf 'expected bounded MIR block count in classify (1..48), found %s\n' "$classify_blocks" >&2
         exit 1
     fi
+    VAL_MODS="$WORK_TMP/validation"
+    mkdir -p "$VAL_MODS"
+    for vf in package.tersus differences.tersus valint.tersus model.tersus relations.tersus context.tersus; do
+        ln -s "$PWD/lib/validation/$vf" "$VAL_MODS/$vf"
+    done
+    run_zero "$compiler" -O1 --package-root data="$PWD/lib/data" --package-root validation="$VAL_MODS" \
+        --freestanding-checked run tests/integration/difference_valuation_invariant.tersus
 ) > "$WORK_TMP/rest.log" 2>&1 &
 p_rest=$!
 
