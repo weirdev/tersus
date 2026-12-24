@@ -5,6 +5,7 @@ import data::codec::codec { catStrS, catSStr, IntKind, catStrings, floatKindBits
 import elaborate::builtins { builtinAt, builtinIndexStr, builtinKey, builtinOfIndex, builtinOfValue, builtinPrimAt, builtinRelAt, builtinValueOf, builtinValueOfStr, isLookThroughBuiltin, isPureBuiltin };
 import elaborate::calls { bindInner, builtinIndexType, builtinRecord, checkCall, ctorArgTypes, emitIntValue, inScope, keyType, lookupProofVar, lookupVar, popScope, pushScope, teHead, valueInt, valueType };
 import elaborate::check { fnSigOf, stmtOf };
+import elaborate::dyn { isDynBoxTy, isDynRefTy, proofDynIs };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, ctorInfo, ctorInfoRef, ensureInstance, fieldOf, holdsGhost, literalOk, readField, readTupleIndex, splitVariantName, typeCtorsRef, unrefOf };
 import elaborate::expr { stringLiteralTarget, elementTypeNamed, freshElementType, Folded, argsCountText, arrayCall, constantArithmetic, derefOwner, derefTarget, emitCtorValue, emitFieldValue, emitVariantBuiltinValue, functionOf, genericCall, invariantCtorError, noConstantSize, nodesOf, pathOf, permissionType, takesNoPermission, traitPath, unwrapVariantOwnerTy };
 import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
@@ -326,6 +327,52 @@ fn packProofCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
 fn proofArrayCall<'a>(st: St, p: Int, funct: Int, args: &List<Int>, key: Str<'a>) -> St ~ {
     if key.same("NewArray") { return proofNewArrayCall(st, funct, args); };
     if key.same("ArrayFrom") && size(args) = 1 && proofListLiteral(st, nth(args, 0)) { return proofArrayLiteral(st, p, nth(args, 0)); };
+    if (key.same("WitnessAddr") || key.same("WitnessTable") || key.same("WitnessType")) && size(args) = 1 {
+        st = inferProofs(st, args);
+        if st.status != 0 { return st; };
+        argTysW = clone(st.te.types);
+        argNodesW = clone(st.outs);
+        dZw = zonk(&mut st, nth(&argTysW, 0));
+        a0w = st.ty;
+        a0kw = kindOf(&st, a0w);
+        inner0w = if a0kw = TyKind::Ref || a0kw = TyKind::MutRef { argAt(&st, a0w, 0) } else { a0w };
+        dZw2 = zonk(&mut st, inner0w);
+        inner0w = st.ty;
+        if kindOf(&st, inner0w) = TyKind::Named {
+            nm0w = tyAt(&st, inner0w).name;
+            owW = protocolName(&st, "DynOwnedWitness");
+            if size(owW.bytes) > 0 && nm0w = owW {
+                dArgNodesW = clone(argNodesW);
+                if a0kw = TyKind::Ref || a0kw = TyKind::MutRef {
+                    st = emitBuiltinTerm(st, "DerefOf");
+                    st = emitFApp(st, st.nid, &argNodesW);
+                    dArgNodesW = [st.nid];
+                };
+                owArgsW = tyAt(&st, inner0w).args;
+                if size(&owArgsW) != 1 {
+                    return typeError(st, String::fromStr("argument 1 of witness query must be an OwnedWitness<V>"));
+                };
+                resultTw = 0;
+                if key.same("WitnessAddr") {
+                    st = simpleTy(st, TyKind::Byte);
+                    bTyW2 = st.ty;
+                    dAtW2 = addTyIn(&mut st, Ty { kind: TyKind::Addr, name: String::new(), args: [bTyW2], n: 0, flag: false, sizes: [], types: [] });
+                    resultTw = st.ty;
+                } else if key.same("WitnessType") {
+                    st = simpleTy(st, TyKind::Int);
+                    resultTw = st.ty;
+                } else {
+                    st = lStatic(st);
+                    ltW2 = st.ty;
+                    dAtW2 = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [get(&owArgsW, 0), ltW2], n: 0, flag: false, sizes: [], types: [] });
+                    resultTw = st.ty;
+                };
+                st = emitBuiltinTerm(st, key);
+                st = emitFApp(st, st.nid, &dArgNodesW);
+                st.ty = resultTw; return st;
+            };
+        };
+    };
     return inferProofHead(st, funct, args);
 };
 fn proofDerefCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
@@ -354,7 +401,28 @@ fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St
     if rec is AstBuiltin::Cast { vname = nameText(&st.nodes, (rec as AstBuiltin::Cast).n); };
     if rec is AstBuiltin::Project { pr = rec as AstBuiltin::Project; vname = nameText(&st.nodes, pr.n); fname = nameText(&st.nodes, pr.f); };
     vparts = splitVariantName(&vname);
-    if size(vparts) != 2 { argList = [arg]; return proofArrayCall(st, p, funct, &argList, key); };
+    if size(vparts) != 2 {
+        if rec is AstBuiltin::Is || rec is AstBuiltin::Cast {
+            savedNextP = st.next;
+            st = beginTry(st);
+            st = inferProof(st, arg);
+            if st.status = 0 {
+                pArgN = st.nid;
+                dZp = zonk(&mut st, st.ty);
+                pArgT = st.ty;
+                pBase = unrefOf(&st, pArgT);
+                if isDynRefTy(&st, pBase) || isDynBoxTy(&st, pBase) {
+                    st = endTry(st);
+                    if rec is AstBuiltin::Cast {
+                        return typeError(st, String::fromStr("dynamic concrete cast 'as' is an expression operation; use 'is' in proofs"));
+                    };
+                    return proofDynIs(st, pArgN, pArgT, &vname);
+                };
+            };
+            st = undoTry(st, savedNextP);
+        };
+        argList = [arg]; return proofArrayCall(st, p, funct, &argList, key);
+    };
     vowner = clone(get(&vparts, 0));
     vsuffix = clone(get(&vparts, 1));
     vbase = baseNameOf(&vowner);
@@ -698,7 +766,7 @@ fn ghostProof(st: St, funct: Int, name: String, index: Int, args: &List<Int>) ->
             ow = protocolName(&st, "DynOwnedWitness");
             isDw = size(dw.bytes) > 0 && nm0 = dw;
             isOw = size(ow.bytes) > 0 && nm0 = ow;
-            if (isDw || isOw) && (key.eqStr("WitnessAddr") || key.eqStr("WitnessTable")) {
+            if (isDw || isOw) && (key.eqStr("WitnessAddr") || key.eqStr("WitnessTable") || key.eqStr("WitnessType")) {
                 dArgNodes = clone(argNodes);
                 dArgTys = [inner0];
                 if a0k = TyKind::Ref || a0k = TyKind::MutRef {
@@ -717,6 +785,9 @@ fn ghostProof(st: St, funct: Int, name: String, index: Int, args: &List<Int>) ->
                         st = simpleTy(st, TyKind::Byte);
                         bTyW = st.ty;
                         dAtW = addTyIn(&mut st, Ty { kind: TyKind::Addr, name: String::new(), args: [bTyW], n: 0, flag: false, sizes: [], types: [] });
+                        resultT = st.ty;
+                    } else if key.eqStr("WitnessType") {
+                        st = simpleTy(st, TyKind::Int);
                         resultT = st.ty;
                     } else {
                         st = lStatic(st);

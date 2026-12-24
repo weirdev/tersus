@@ -5,7 +5,7 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 import data::ast::ast { AstNode, AstValidation, AstBuiltin, AstValue };
-import data::codec::codec { Token, IntKind, intKindBits, intKindSigned, intKindSuffix, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp, FloatKind, floatKindBits, floatKindFromWire, floatKindIsRaw, floatKindWire };
+import data::codec::codec { dynTypeTag,  Token, IntKind, intKindBits, intKindSigned, intKindSuffix, intKindFromWire, intKindMinDecimal, intKindMaxDecimal, intKindMaxPlusOneDecimal, decimalCmp, FloatKind, floatKindBits, floatKindFromWire, floatKindIsRaw, floatKindWire };
 import data::meta::meta { FnKind, Span };
 import data::defs::defs { defImplNameForCheckNameMap };
 import data::validator::validator {
@@ -13,7 +13,7 @@ import data::validator::validator {
     emptyValidatorContext, fnBuiltin, fnSymbol, isBuiltinFn, isComparisonBuiltin, wireMaxScopeDepth
 };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
-import mir::full::tokens { integerAt, intToken, isRefAt, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, word, wordIs };
+import mir::full::tokens { integerAt, intToken, isRefAt, operandEnd, quotedAt, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
 import mir::analysis::rows { blockTermLine, parseCallTerm, parseRefSteps, termSuccessors };
 import mir::analysis::liveness { LocalBlockLiveness };
@@ -55,7 +55,7 @@ import mir::encode::references {
 };
 import mir::encode::sequence { applyStep };
 import mir::encode::types { ProgramEnv, TypeDeclInfo, TypeTable, baseNameOf, buildGenericStructParams, buildInstanceTargets, buildSharedEnvData, buildStubBlanketSpecs, buildTypeTable, lookupInvariantClauses, splitEnvHas };
-import mir::instances::names { instanceNameAt };
+import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::encode::variants { variantPredicate };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, EncBlock, EncStep, FnInfo, FnTable, LambdaInfo, LoopInfo, ProofRule, RefResult,
@@ -987,6 +987,46 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
         return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: high.state };
     };
     result = pointerStatement(penv, op, dest, row, 5, argc, extra, acc.state);
+    if result.ok && (op.eqStr("dynSharedWitnessNew") || op.eqStr("dynOwnWitnessNew")) && argc = 3 {
+        p0End = operandEnd(row, 5);
+        p1End = if p0End > 5 { operandEnd(row, p0End) } else { 0 - 1 };
+        if p1End > p0End && p1End + 1 < size(row) && (wordIs(row, p1End, "copy") || wordIs(row, p1End, "move")) {
+            srcLocO = integerAt(row, p1End + 1);
+            if srcLocO is Option::Some {
+                sTyO = localTypeOf(fnInfo, (srcLocO as Option::Some).value);
+                if sTyO is Option::Some {
+                    sTy = (sTyO as Option::Some).value;
+                    let elemTy: List<Token> = [];
+                    if op.eqStr("dynSharedWitnessNew") {
+                        if wordIs(&sTy, 0, "lref") && size(&sTy) > 2 {
+                            elemTy = sliceTokens(&sTy, 2, size(&sTy));
+                        } else if (wordIs(&sTy, 0, "ref") || wordIs(&sTy, 0, "mutref") || wordIs(&sTy, 0, "sref")) && size(&sTy) > 1 {
+                            elemTy = sliceTokens(&sTy, 1, size(&sTy));
+                        };
+                    } else if op.eqStr("dynOwnWitnessNew") {
+                        if wordIs(&sTy, 0, "block") && size(&sTy) > 1 {
+                            elemTy = sliceTokens(&sTy, 1, size(&sTy));
+                        } else if wordIs(&sTy, 0, "blockr") && size(&sTy) > 2 {
+                            elemTy = sliceTokens(&sTy, 1, typeEnd(&sTy, 1));
+                        };
+                    };
+                    if size(&elemTy) > 0 {
+                        canonT = renderCopyType(&elemTy, 0, true);
+                        tTag = dynTypeTag(&canonT);
+                        symWt = internSymbol(ValidatorSymbol::Op { name: String::fromStr("witnesstype") }, result.state);
+                        wtTmp = freshLocal(symWt.state);
+                        tagLit = literalInt(tTag, wtTmp.state);
+                        stOut = appendSteps(acc.steps, &result.steps);
+                        if tagLit.ok {
+                            stOut.push(applySymStep(wtTmp.id, symWt.id, [localRef(dest)]));
+                            stOut.push(assumeStep(0, localRef(wtTmp.id), termRef(tagLit.id)));
+                        };
+                        return ArenaStepsResult { ok: true, extra: result.extra, steps: stOut, state: tagLit.state };
+                    };
+                };
+            };
+        };
+    };
     return ArenaStepsResult { ok: result.ok, extra: result.extra, steps: appendSteps(acc.steps, &result.steps), state: result.state };
 };
 
