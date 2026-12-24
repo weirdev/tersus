@@ -1,12 +1,12 @@
 import std::core::types { Option };
 import data::ast::ast { AstEntries, AstEntry, AstInterface, AstNode, AstStatement, AstExpression, AstProgram };
-import data::codec::codec { catStrS, catSStr, catStrings, isInterfaceParamName, isLifetimeParamName, isRegionParamName, pushIntDigits, pushQuotedBytes };
+import data::codec::codec { Lifetime, Type, catStrS, catSStr, catStrings, isInterfaceParamName, isLifetimeParamName, isRegionParamName, pushIntDigits, pushQuotedBytes };
 import data::defs::defs { LangItem, langItemAttrName, langItemFromAttrName, langItemFromRoleName, langItemIsEnum, langItemIsType, langItemRoleName, modelKindFromWord, modelKindIsStruct, wireOwnershipRole };
 import data::reader::reader { entryKey, transportNames };
 import elaborate::check { attrTargetName, mapExtendDeclAttrs, readAstAttrs, stmtOf };
 import data::transfer::transfer { transferDeclAttr };
 import elaborate::out { emitIn, emitName, emitNames, pushTypeTokenText, typeTokenText };
-import elaborate::records { listItems, nameText, nodeIn };
+import elaborate::records { codecTypeAt, listItems, nameText, nodeIn };
 import elaborate::builtins { substitute };
 import elaborate::state { StrPair, TyKind, beginTry, endTry, undoTry, DeclAttr, GenericCall, St, TE, Ty, Way, addTy, addTyIn, firstText, indexIn, joinWith, kindOf, notModelled, rawInstanceName, protocolName, protocolStr, resolve, simpleTy, tyAt, typeError, zonk, rSystem, takeTE, takeNames };
 import elaborate::traits { emptyTemplate, implFunctionNameStr, implSpecsOf, sortTexts, templateCall, traitArguments };
@@ -291,6 +291,88 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
                             };
                             if !hasNotSend {
                                 return typeError(st, String::fromStr("@lang(\"dyn_ref\") struct must be marked @notSend"));
+                            };
+                        } else if li = LangItem::DynOwnedWitness {
+                            isGhDecl = HashSet::contains(&st.ghostTypes, &target);
+                            isLinDecl = HashSet::contains(&st.linearTypes, &target);
+                            if !isGhDecl || !isLinDecl {
+                                for s0 in stmts {
+                                    st0 = stmtOf(&st, s0);
+                                    if st0 is AstStatement::GhostDef && nameText(&st.nodes, (st0 as AstStatement::GhostDef).n) = target { isGhDecl = true; };
+                                    if st0 is AstStatement::LinearDef && nameText(&st.nodes, (st0 as AstStatement::LinearDef).n) = target { isLinDecl = true; };
+                                };
+                            };
+                            if !isGhDecl || !isLinDecl {
+                                return typeError(st, String::fromStr("@lang(\"dyn_owned_witness\") must be declared as a ghost linear struct"));
+                            };
+                            psItems = listItems(&st.nodes, sd.ps);
+                            fsItems = listItems(&st.nodes, sd.fs);
+                            vsItems = listItems(&st.nodes, sd.vs);
+                            if size(&fsItems) != 0 {
+                                return typeError(st, String::fromStr("@lang(\"dyn_owned_witness\") struct must have zero fields"));
+                            };
+                            if size(&vsItems) != 0 {
+                                return typeError(st, String::fromStr("@lang(\"dyn_owned_witness\") struct cannot declare an invariant"));
+                            };
+                            if size(&psItems) != 1 {
+                                return typeError(st, String::fromStr("@lang(\"dyn_owned_witness\") struct must have exact parameter <V>"));
+                            };
+                            p0NameO = nameText(&st.nodes, get(&psItems, 0));
+                            if isLifetimeParamName(&p0NameO) || isRegionParamName(&p0NameO) {
+                                return typeError(st, String::fromStr("@lang(\"dyn_owned_witness\") struct must have exact parameter <V>"));
+                            };
+                        } else if li = LangItem::DynBox {
+                            psItems = listItems(&st.nodes, sd.ps);
+                            fsItems = listItems(&st.nodes, sd.fs);
+                            vsItems = listItems(&st.nodes, sd.vs);
+                            if size(&psItems) != 1 {
+                                return typeError(st, String::fromStr("@lang(\"dyn_box\") struct must have exact parameter <trait I>"));
+                            };
+                            p0NameB = nameText(&st.nodes, get(&psItems, 0));
+                            if !isInterfaceParamName(&p0NameB) {
+                                return typeError(st, String::fromStr("@lang(\"dyn_box\") struct must have exact parameter <trait I>"));
+                            };
+                            if size(&fsItems) != 3 {
+                                return typeError(st, String::fromStr("@lang(\"dyn_box\") struct must declare fields data, table, and ghost owner"));
+                            };
+                            hasDataB = false; hasTableB = false; hasOwnerB = false; hasPubB = false; typesOkB = true;
+                            for fId in &fsItems {
+                                fnod = nodeIn(&st.nodes, fId);
+                                if fnod is AstNode::Field {
+                                    fv = (fnod as AstNode::Field).value;
+                                    fnm = nameText(&st.nodes, fv.n);
+                                    ftyB = codecTypeAt(&st.nodes, fv.ty);
+                                    if fv.isPub { hasPubB = true; };
+                                    if fnm.eqStr("data") {
+                                        hasDataB = true;
+                                        if !(ftyB is Type::TAddr) || !(Box::unbox((ftyB as Type::TAddr).inner) is Type::TByte) { typesOkB = false; };
+                                    } else if fnm.eqStr("table") {
+                                        hasTableB = true;
+                                        if !(ftyB is Type::TRef) || !((ftyB as Type::TRef).lt is Lifetime::LStatic) { typesOkB = false; };
+                                    } else if fnm.eqStr("owner") {
+                                        hasOwnerB = true;
+                                        if !(ftyB is Type::TNamed) { typesOkB = false; };
+                                    };
+                                };
+                            };
+                            if !hasDataB || !hasTableB || !hasOwnerB {
+                                return typeError(st, String::fromStr("@lang(\"dyn_box\") struct must declare fields named data, table, and owner"));
+                            };
+                            if !typesOkB {
+                                return typeError(st, String::fromStr("@lang(\"dyn_box\") fields must have types data: Addr<Byte>, table: &'static VTable<I>, owner: OwnedWitness<VTable<I>>"));
+                            };
+                            if hasPubB {
+                                return typeError(st, String::fromStr("@lang(\"dyn_box\") fields must be private"));
+                            };
+                            if size(&vsItems) = 0 {
+                                return typeError(st, String::fromStr("@lang(\"dyn_box\") struct must declare its witness pairing invariant"));
+                            };
+                            hasNotSendB = false;
+                            for a2 in &allAttrs {
+                                if a2.name.eqStr("notSend") { hasNotSendB = true; };
+                            };
+                            if !hasNotSendB {
+                                return typeError(st, String::fromStr("@lang(\"dyn_box\") struct must be marked @notSend"));
                             };
                         };
                     } else {
