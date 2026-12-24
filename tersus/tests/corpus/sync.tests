@@ -1041,3 +1041,166 @@ dj = jh.join();
 if toWake || (*m).get() != 42 { return 15; };
 return 77;
 END
+CASE std::sync / parked FUTEX_WAIT wakes in OneshotTx::close, unlockMutex, MutexValGuard::unlock, Mutex::set, unlockRead, unlockWrite, CondVar::notifyOne/All return 0
+KIND run-eq
+EXPECT 2
+0
+
+SOURCE 4322
+import std::arc { Arc };
+import std::atomic::atomic { AtomicInt, Ordering };
+import std::time { Duration, sleep };
+import std::sync::channel { Oneshot, OneshotTx, RecvResult };
+import std::sync::locks { Mutex, RwLock, CondVar, unlockMutex, unlockRead, unlockWrite };
+
+fn waitParked(flag: &AtomicInt, target: Int) -> Int [{ }] [{ }] ~ {
+    while flag.load(Ordering::Acquire) < target [{ }] ~ {
+        d = intrinsic::spinHint();
+    };
+    return sleep(Duration::fromMillis(10));
+};
+
+// 1. OneshotTx::close when receiver is parked in FUTEX_WAIT
+let p1: (Oneshot<Int>, OneshotTx<Int>) = Oneshot::new();
+(rx1, tx1) = p1;
+flag1 = Arc::new(AtomicInt::new(0));
+flag1c = flag1.clone();
+t1 = Thread::spawn(move fn(self) -> Int ~ {
+    d = (*flag1c).store(1, Ordering::Release);
+    r = rx1.recv();
+    return if r is RecvResult::Closed { 1 } else { 0 };
+});
+dw1 = waitParked(&*flag1, 1);
+rClose = tx1.close();
+affirm rClose = 0;
+v1 = t1.join();
+if rClose != 0 || v1 != 1 { return 1; };
+
+// 2. unlockMutex when contender is parked in FUTEX_WAIT
+m2 = Mutex::new(10);
+tok2 = m2.rawLock();
+flag2 = AtomicInt::new(0);
+f2 = fn(&self) -> Int ~ {
+    d = flag2.store(1, Ordering::Release);
+    return m2.get();
+};
+t2 = Thread::spawn(&f2);
+dw2 = waitParked(&flag2, 1);
+rUnlockM = unlockMutex(tok2);
+affirm rUnlockM = 0;
+v2 = t2.join();
+if rUnlockM != 0 || v2 != 10 { return 2; };
+
+// 3. MutexValGuard::unlock when contender is parked in FUTEX_WAIT
+m3 = Arc::new(Mutex::new(20));
+m3c = m3.clone();
+flag3 = Arc::new(AtomicInt::new(0));
+flag3c = flag3.clone();
+g3 = (*m3).lockVal();
+t3 = Thread::spawn(move fn(self) -> Int ~ {
+    d = (*flag3c).store(1, Ordering::Release);
+    return (*m3c).get();
+});
+dw3 = waitParked(&*flag3, 1);
+g3.value = 25;
+rGuardU = g3.unlock();
+affirm rGuardU = 0;
+v3 = t3.join();
+if rGuardU != 0 || v3 != 25 { return 3; };
+
+// 4. Mutex::set under concurrent contention
+m4 = Mutex::new(0);
+stop4 = AtomicInt::new(0);
+f4 = fn(&self) -> Int ~ {
+    acc = 0;
+    while stop4.load(Ordering::Acquire) = 0 [{ }] ~ {
+        acc = acc + m4.get();
+    };
+    return acc;
+};
+t4 = Thread::spawn(&f4);
+badSet = false;
+k = 0;
+while k < 20 [{ affirm k >= 0; affirm k <= 20; }] shrinks 20 - k {
+    rSet = m4.set(k);
+    affirm rSet = 0;
+    if rSet != 0 { badSet = true; };
+    k = k + 1;
+};
+ds4 = stop4.store(1, Ordering::Release);
+dj4 = t4.join();
+if badSet { return 4; };
+
+// 5. unlockRead when writer is parked in FUTEX_WAIT
+rw5 = RwLock::new(50);
+rt5 = rw5.rawReadLock();
+flag5 = AtomicInt::new(0);
+f5 = fn(&self) -> Int ~ {
+    d = flag5.store(1, Ordering::Release);
+    return rw5.withWrite(fn(x: &mut Int) -> Int { *x = 55; return *x; });
+};
+t5 = Thread::spawn(&f5);
+dw5 = waitParked(&flag5, 1);
+rUnlockR = unlockRead(rt5);
+affirm rUnlockR = 0;
+v5 = t5.join();
+if rUnlockR != 0 || v5 != 55 { return 5; };
+
+// 6. unlockWrite when reader is parked in FUTEX_WAIT
+rw6 = RwLock::new(60);
+wt6 = rw6.rawWriteLock();
+flag6 = AtomicInt::new(0);
+f6 = fn(&self) -> Int ~ {
+    d = flag6.store(1, Ordering::Release);
+    return rw6.withRead(fn(x: &Int) -> Int => *x);
+};
+t6 = Thread::spawn(&f6);
+dw6 = waitParked(&flag6, 1);
+rUnlockW = unlockWrite(wt6);
+affirm rUnlockW = 0;
+v6 = t6.join();
+if rUnlockW != 0 || v6 != 60 { return 6; };
+
+// 7. CondVar::notifyOne when waiter is parked in FUTEX_WAIT
+m7 = Mutex::new(0);
+cv7 = CondVar::new();
+flag7 = AtomicInt::new(0);
+f7 = fn(&self) -> Int ~ {
+    tok = m7.rawLock();
+    d = flag7.store(1, Ordering::Release);
+    tok = cv7.waitWhile(&m7, tok, fn(v: &Int) -> Bool => *v = 0);
+    du = unlockMutex(tok);
+    return m7.get();
+};
+t7 = Thread::spawn(&f7);
+dw7 = waitParked(&flag7, 1);
+d7 = m7.set(70);
+rN1 = cv7.notifyOne();
+affirm rN1 = 0;
+v7 = t7.join();
+if rN1 != 0 || v7 != 70 { return 7; };
+
+// 8. CondVar::notifyAll when 2 waiters are parked in FUTEX_WAIT
+m8 = Mutex::new(0);
+cv8 = CondVar::new();
+flag8 = AtomicInt::new(0);
+f8 = fn(&self) -> Int ~ {
+    tok = m8.rawLock();
+    d = flag8.fetchAdd(1, Ordering::Release);
+    tok = cv8.waitWhile(&m8, tok, fn(v: &Int) -> Bool => *v = 0);
+    du = unlockMutex(tok);
+    return m8.get();
+};
+t8a = Thread::spawn(&f8);
+t8b = Thread::spawn(&f8);
+dw8 = waitParked(&flag8, 2);
+d8 = m8.set(80);
+rNAll = cv8.notifyAll();
+affirm rNAll = 0;
+v8a = t8a.join();
+v8b = t8b.join();
+if rNAll != 0 || v8a != 80 || v8b != 80 { return 8; };
+
+return 0;
+
+END
