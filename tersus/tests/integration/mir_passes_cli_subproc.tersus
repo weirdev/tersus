@@ -1101,6 +1101,94 @@ fn testLegacyNativeCalls(tool: &String, repo: &String) -> String ~ {
     };
     return String::new();
 };
+fn hasName<'a>(names: &List<String>, name: Str<'a>) -> Bool ~ {
+    for n in names { if n.eqStr(name) { return true; }; };
+    return false;
+};
+// Counts borrowed wide-constant stores into `%t.` scratch, or -1 when one lands in a temp that is not `[2 x i64], align 16`.
+fn wideConstScratchStores(ir: &String) -> Int ~ {
+    let twoWord: List<String> = [];
+    stores = 0;
+    for line in splitLines(ir) {
+        if line.startsWith("define ") { twoWord = []; };
+        decl = line.asStr().stripSuffix(" = alloca [2 x i64], align 16");
+        if decl is Option::Some {
+            name = (decl as Option::Some).value.stripPrefix("    ");
+            if name is Option::Some { twoWord.push((name as Option::Some).value.toString()); };
+        };
+        signed = line.asStr().stripPrefix("    store i128 -170141183460469231731687303715884105728, ptr %t.");
+        unsigned = line.asStr().stripPrefix("    store i128 340282366920938463463374607431768211455, ptr %t.");
+        target = if signed is Option::Some { "%t.".concat((signed as Option::Some).value) }
+            else if unsigned is Option::Some { "%t.".concat((unsigned as Option::Some).value) }
+            else { String::new() };
+        if size(&target.bytes) > 0 {
+            if !hasName(&twoWord, target.asStr()) { return 0 - 1; };
+            stores = stores + 1;
+        };
+    };
+    return stores;
+};
+fn testAlign16Captures(tool: &String, repo: &String) -> String ~ {
+    fixture = joinPath(repo, String::fromStr("tests/fixtures/align16_captures.tersus"));
+    llvmArgs = [String::fromStr("llvm"), clone(fixture)];
+    ir = execMemfd(tool, &llvmArgs, String::new(), true);
+    if !ir.ok || ir.code != 0 { return "align16 llvm failed: ".concatString(&ir.stderr); };
+    closureEnv = false;
+    closurePayload = false;
+    closureCall = false;
+    closureDrop = false;
+    jobAlloc = false;
+    jobPayload = false;
+    trampPayload = false;
+    workerBuf = false;
+    onceBuf = false;
+    entryOut = false;
+    localSlot = false;
+    scratch = false;
+    for line in splitLines(&ir.stdout) {
+        if line.startsWith("    %env") && line.contains("= call ptr @tersus_addr_alloc(i64 1, i64 64)") { closureEnv = true; };
+        if line.startsWith("    %capture") && line.contains("= getelementptr ptr, ptr %") {
+            if !line.contains(", i64 4") { return "align16 closure payload is not at pointer index 4: ".concat(line.asStr()); };
+            if line.contains("ptr %env") { closurePayload = true; } else { closureCall = true; };
+        };
+        if line.eqStr("    %payload = getelementptr ptr, ptr %env, i64 4") { closureDrop = true; };
+        if line.startsWith("    %tjob") && line.contains("= call ptr @tersus_addr_alloc(i64 1, i64 64)") { jobAlloc = true; };
+        if line.startsWith("    %tpay") && line.contains("= getelementptr i8, ptr %tjob") {
+            if !line.contains(", i64 16") { return "align16 worker payload is not at byte 16: ".concat(line.asStr()); };
+            jobPayload = true;
+        };
+        if line.startsWith("    %payload = getelementptr i8, ptr %job, ") {
+            if !line.eqStr("    %payload = getelementptr i8, ptr %job, i64 16") { return "align16 trampoline payload is not at byte 16: ".concat(line.asStr()); };
+            trampPayload = true;
+        };
+        if line.eqStr("    %abuf = alloca [6 x i64], align 16") { workerBuf = true; };
+        if line.eqStr("    %cbuf = alloca [4 x i64], align 16") { onceBuf = true; };
+        if line.eqStr("    %out = alloca [6 x i64], align 16") { entryOut = true; };
+        if line.startsWith("    %l.") && line.contains(" = alloca [4 x i64], align 16") { localSlot = true; };
+        if line.startsWith("    %t.") && line.contains(" x i64], align 16") { scratch = true; };
+    };
+    if !closureEnv || !closurePayload || !closureCall || !closureDrop {
+        return String::fromStr("align16 LLVM is missing the 32-byte closure header (alloc 64, store/call/drop payload at index 4)");
+    };
+    if !jobAlloc || !jobPayload || !trampPayload { return String::fromStr("align16 LLVM is missing the 16-byte worker job header"); };
+    if wideConstScratchStores(&ir.stdout) < 2 {
+        return String::fromStr("align16 borrowed I128/U128 constant arguments must be stored in [2 x i64], align 16 scratch");
+    };
+    if !workerBuf || !onceBuf || !entryOut || !localSlot || !scratch {
+        return String::fromStr("align16 LLVM is missing an `, align 16` worker, once, entry, local, or scratch alloca");
+    };
+    fastArgs = [String::fromStr("run"), clone(fixture)];
+    fast = execMemfd(tool, &fastArgs, String::new(), true);
+    if !fast.ok || fast.code != 0 || !fast.stdout.eqStr("ggggggReport { tag: 8, wide: -170141183460469231731687303715884105728, failures: 0 }\n") {
+        return "align16 fast run mismatch: ".concatString(&fast.stdout).concat(&fast.stderr);
+    };
+    checkedArgs = [String::fromStr("--freestanding-checked"), String::fromStr("run"), fixture];
+    checked = execMemfd(tool, &checkedArgs, String::new(), true);
+    if !checked.ok || checked.code != 0 || !checked.stdout.eqStr("ggggggReport { tag: 8, wide: -170141183460469231731687303715884105728, failures: 0 }\n") {
+        return "align16 checked run mismatch: ".concatString(&checked.stdout).concat(&checked.stderr);
+    };
+    return String::new();
+};
 fn buildInterfaceAstLines(nFields: Int) -> List<String> ~ {
     let lines: List<String> = [String::fromStr("tersus-ast 2 interface")];
     i = 0;
@@ -1491,6 +1579,8 @@ fn testAll() -> Int ~ {
 
     legacyAbiErr = testLegacyNativeCalls(&tc.e0Path, &repo);
     if size(&legacyAbiErr.bytes) > 0 { return fail(&legacyAbiErr); };
+    align16Err = testAlign16Captures(&tc.e0Path, &repo);
+    if size(&align16Err.bytes) > 0 { return fail(&align16Err); };
 
     e0 = startWorker(&tc.e0Path, false);
     if !e0.ok { return fail(String::fromStr("could not start E0 worker")); };
