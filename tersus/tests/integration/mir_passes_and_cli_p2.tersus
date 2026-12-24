@@ -23,6 +23,7 @@ import mir::erase::erase { plainName };
 import mir::encode::wire { isSliceCloneFn, storageOf };
 import compiler::backend { buildGhostStructNames, emitMirForEraseTo, mergeErasedProgram, parseMir12Text, scrubPermissionFieldsInRecord };
 import compiler::os { Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
+import compiler::proofbatch { BatchKind, evaluateValidatorExecRaw };
 import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
 import std::async::block { blockOn };
 import compiler::bootstrap::abi { runtimeAbiIr };
@@ -2185,6 +2186,107 @@ fn testPhase18d(f0: &Worker, stdRoot: &String) -> String ~ {
 };
 
 
+fn corpusBlob<'a, 'b>(key: Str<'a>, body: Str<'b>) -> String ~ {
+    return key.concat(" ").concat(String::fromInt(body.bytes.len)).concatStr("\n").concatStr(body).concatStr("\n");
+};
+fn corpusCase<'a, 'b, 'c>(name: Str<'a>, kind: Str<'b>, fields: &String, source: Str<'c>) -> String ~ {
+    return "CASE ".concat(name).concatStr("\nKIND ").concatStr(kind).concatStr("\n").concat(fields).concat(corpusBlob("SOURCE", source)).concatStr("END\n");
+};
+fn testRuntimeFailKind(tool: &String, repo: &String, cacheDir: &String, tmpBase: &String) -> String ~ {
+    parseErr = "fn (;;;\n";
+    overflowSrc = "return 9223372036854775807 + String::fileSize(\"in.txt\");\n";
+    trapSrc = "return intrinsic::trap(42);\n";
+    segvSrc = "import std::sys::linux { sysGetPid, sysKill };\nd = sysKill(sysGetPid(), 11);\nreturn 0;\n";
+    corpus = corpusCase("rtf compile error", "runtime-fail", corpusBlob("EXPECT", "Parse error"), parseErr)
+        .concat(corpusCase("rf compile error", "run-fail", corpusBlob("EXPECT", "Parse error"), parseErr))
+        .concat(corpusCase("rtf data overflow", "runtime-fail", corpusBlob("EXPECT", "Integer overflow").concat(corpusBlob("DATA in.txt", "ab")), overflowSrc))
+        .concat(corpusCase("rtf no data exits 0", "runtime-fail", corpusBlob("EXPECT", "Integer overflow"), overflowSrc))
+        .concat(corpusCase("rtf trap exit", "runtime-fail", String::fromStr("EXIT 42\n"), trapSrc))
+        .concat(corpusCase("rtf trap wrong exit", "runtime-fail", String::fromStr("EXIT 43\n"), trapSrc))
+        .concat(corpusCase("rtf empty expect", "runtime-fail", corpusBlob("EXPECT", "").concatStr("EXIT 42\n"), trapSrc))
+        .concat(corpusCase("rtf segv exit 139", "runtime-fail", String::fromStr("EXIT 139\n"), segvSrc))
+        .concat(corpusCase("rtf neither expect nor exit", "runtime-fail", String::new(), trapSrc))
+        .concat(corpusCase("run-eq with exit", "run-eq", corpusBlob("EXPECT", "42\n").concatStr("EXIT 42\n"), "return 42;\n"));
+    dir = joinPath(tmpBase, "tersus-rtf-".concatString(String::fromInt(id())));
+    dRm0 = removeTree(&dir, 4);
+    if !ensureDir(&dir) { return String::fromStr("runtime-fail: could not create temp dir"); };
+    path = joinPath(&dir, String::fromStr("rtf.tests"));
+    exit0Path = joinPath(&dir, String::fromStr("exit0.tests"));
+    exit256Path = joinPath(&dir, String::fromStr("exit256.tests"));
+    d0 = writeFileMode(&exit0Path, corpusCase("rtf exit 0", "runtime-fail", String::fromStr("EXIT 0\n"), trapSrc), 420);
+    d1 = writeFileMode(&exit256Path, corpusCase("rtf exit 256", "runtime-fail", String::fromStr("EXIT 256\n"), trapSrc), 420);
+    if !writeFileMode(&path, &corpus, 420) || !d0 || !d1 { return String::fromStr("runtime-fail: could not write corpus"); };
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(repo),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("test"), clone(path)
+    ];
+    res = execMemfd(tool, &args, String::new(), true);
+    let badArgs: List<String> = [
+        String::fromStr("--repo-root"), clone(repo),
+        String::fromStr("--cache-dir"), clone(cacheDir),
+        String::fromStr("test"), clone(exit0Path), clone(exit256Path)
+    ];
+    badRes = execMemfd(tool, &badArgs, String::new(), true);
+    dRm1 = removeTree(&dir, 4);
+    if !res.ok || res.code = 0 { return "runtime-fail: tersus test passed a corpus with failing cases: ".concatString(&res.stdout); };
+    let failing: List<Str<'static>> = [
+        "rtf compile error: elaborate/link failed: Parse error",
+        "rtf no data exits 0: expected runtime failure, but exited 0",
+        "rtf trap wrong exit: expected exit 43, got 42",
+        "rtf empty expect: runtime-fail EXPECT must not be empty",
+        "rtf segv exit 139: expected exit 139, got signal 11",
+        "rtf neither expect nor exit: runtime-fail needs EXPECT or EXIT",
+        "run-eq with exit: EXIT is only valid for runtime-fail"
+    ];
+    let passing: List<Str<'static>> = ["rf compile error", "rtf data overflow", "rtf trap exit"];
+    for line in &failing {
+        tag = "[FAIL] ".concat(line);
+        if !res.stdout.contains(tag.asStr()) { return "runtime-fail: expected ".concatString(&tag).concatStr("\n").concat(&res.stdout); };
+    };
+    for name in &passing {
+        tag = "[FAIL] ".concat(name).concatStr(": ");
+        if res.stdout.contains(tag.asStr()) { return "runtime-fail: case should pass: ".concat(name).concatStr("\n").concat(&res.stdout); };
+    };
+    if !res.stdout.contains(" 3 passed, 7 failed (") { return "runtime-fail: unexpected tally\n".concatString(&res.stdout); };
+    if !badRes.ok || badRes.code = 0
+        || !badRes.stderr.contains("FAIL corpus load: EXIT must be a status in 1..255 in rtf exit 0\n")
+        || !badRes.stderr.contains("FAIL corpus load: EXIT must be a status in 1..255 in rtf exit 256\n") {
+        return "runtime-fail: EXIT 0 / EXIT 256 were not refused\n".concatString(&badRes.stdout).concat(&badRes.stderr);
+    };
+    return String::new();
+};
+fn testValidatorExitGate(tmpBase: &String) -> String ~ {
+    dir = joinPath(tmpBase, "tersus-valgate-".concatString(String::fromInt(id())));
+    dRm0 = removeTree(&dir, 4);
+    if !ensureDir(&dir) { return String::fromStr("validator gate: could not create temp dir"); };
+    batch = String::fromStr("0\n");
+    let noArgs: List<String> = [];
+    crashed = joinPath(&dir, String::fromStr("val-crashed"));
+    killed = joinPath(&dir, String::fromStr("val-killed"));
+    clean = joinPath(&dir, String::fromStr("val-clean"));
+    validVerdict = "#!/bin/sh\ncat >/dev/null\necho '0 0 -1 -1 -1'\necho 0\n";
+    d0 = writeFileMode(&crashed, validVerdict.concat("echo boom >&2\nexit 3\n"), 448);
+    d1 = writeFileMode(&killed, validVerdict.concat("kill -SEGV $$\n"), 448);
+    d2 = writeFileMode(&clean, validVerdict.concat("exit 0\n"), 448);
+    crashedRun = execMemfd(&crashed, &noArgs, &batch, true);
+    killedRun = execMemfd(&killed, &noArgs, &batch, true);
+    cleanRun = execMemfd(&clean, &noArgs, &batch, true);
+    dRm1 = removeTree(&dir, 4);
+    bad = evaluateValidatorExecRaw(0, 1, &crashedRun);
+    if !(bad.kind is BatchKind::ExecError) || !bad.error.eqStr("certified validator exited with status 3: boom\n") {
+        return "validator gate: wrong outcome for a validator that exited 3: ".concatString(&bad.error);
+    };
+    sig = evaluateValidatorExecRaw(0, 1, &killedRun);
+    if !(sig.kind is BatchKind::ExecError) || !sig.error.eqStr("certified validator was killed by signal 11") {
+        return "validator gate: wrong outcome for a validator killed by SIGSEGV: ".concatString(&sig.error);
+    };
+    good = evaluateValidatorExecRaw(0, 1, &cleanRun);
+    if !(good.kind is BatchKind::Valid) {
+        return "validator gate: rejected a clean Valid verdict: ".concatString(&good.error);
+    };
+    return String::new();
+};
 fn testAll() -> Int ~ {
     p15bErr = testPhase15b();
     if size(&p15bErr.bytes) > 0 { return fail(&p15bErr); };
@@ -2228,6 +2330,11 @@ fn testAll() -> Int ~ {
     hasTmp = evTmp.ok && size(&evTmp.value.bytes) > 0;
     isoTmpBase = if hasTmp { clone(evTmp.value) } else { String::fromStr("/tmp") };
     workBase18 = if hasTmp { clone(evTmp.value) } else { clone(cacheDir) };
+    gateErr = testValidatorExitGate(&isoTmpBase);
+    if size(&gateErr.bytes) > 0 { dcFg = f0.close(); return fail(&gateErr); };
+    rtfErr = testRuntimeFailKind(&tc.e0Path, &repo, &cacheDir, &isoTmpBase);
+    if size(&rtfErr.bytes) > 0 { dcFr = f0.close(); return fail(&rtfErr); };
+
     p16bErr = testPhase16b(&tc.e0Path, &f0, &stdRoot, &isoTmpBase, &isoPid, &isoTs);
     if size(&p16bErr.bytes) > 0 {
         dcF16 = f0.close();
