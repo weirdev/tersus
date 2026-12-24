@@ -9,7 +9,7 @@ import elaborate::builtins { builtinAt, builtinIndexStr, builtinKey, builtinOfIn
 import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes, namedCovariantInLifetimeIdx, scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headPrim, inScope, inScopeStr, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typedChild, valueType, withResultType };
 import elaborate::check { checkStatements, emitProofAssertPair, expandPhysicalRefSlots, expandPhysicalRefSlotsTopMut, fnSigOf, mentionsParameter, FlatSubjectResult, flatCoverage, flatExpressionArm, flatExpressionChain, flatMatchDemand, flatPatternExpr, FlatArmCtor, flatVariant, prepareFlatSubject, stabilizeFlatSubject };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkNoInteriorMutability, checkType, ctorInfo, ctorInfoRef, ensureInstance, ensureInstanceAt, fieldOf, hasFunction, holdsGhost, holdsRef, literalOk, ownsHeap, readField, readTupleIndex, splitVariantName, tupleType, typeCtors, typeCtorsRef, typeHasDeclAttr, unrefOf };
-import elaborate::dyn { dynIsScopedSharedRef, inferDynRefMethodCall, isDynRefBorrowExpr, isDynRefFromExpr, isDynRefTy, tryDynRefBorrow, tryDynRefFrom, tryDynRefInto };
+import elaborate::dyn { dynIsScopedSharedRef, inferDynBoxMethodCall, inferDynRefMethodCall, isDynBoxExpr, isDynBoxTy, isDynRefBorrowExpr, isDynRefFromExpr, isDynRefTy, tryDynBoxFrom, tryDynBoxFromBox, tryDynBoxInto, tryDynBoxNew, tryDynRefBorrow, tryDynRefFrom, tryDynRefInto };
 import elaborate::exprmethods { autoBorrowMethodReceiver, inferDotArgs, inferMethodCall };
 import elaborate::exprnumeric { inferCheckedArith, inferIntOp, inferNotOp, inferOrdering };
 import elaborate::out { emitIn, emitBuiltinCall, emitCall, emitExpressions, emitName, emitNames, emitProofs, emitRegion, emitSize, emitType, emitVal, emitValidations, emitVar, emitLifetime, emitStatements };
@@ -244,7 +244,7 @@ fn fromBridgeMethod(st: &St, mname: &String, extraCount: Int) -> (Bool, String, 
     return (false, String::new(), String::new());
 };
 fn hasDynOrConvertExpr(st: &St, e: Int) -> Bool ~ {
-    if isDynRefBorrowExpr(st, e) || isDynRefFromExpr(st, e) || isExpectedTraitMethod(st, e) { return true; };
+    if isDynRefBorrowExpr(st, e) || isDynRefFromExpr(st, e) || isDynBoxExpr(st, e) || isExpectedTraitMethod(st, e) { return true; };
     ex = exprOf(st, e);
     if ex is AstExpression::IfExpr {
         ie = ex as AstExpression::IfExpr;
@@ -252,6 +252,11 @@ fn hasDynOrConvertExpr(st: &St, e: Int) -> Bool ~ {
     };
     if ex is AstExpression::BlockExpr {
         return hasDynOrConvertExpr(st, (ex as AstExpression::BlockExpr).e);
+    };
+    if ex is AstExpression::TupleLit {
+        for tp in listItems(&st.nodes, (ex as AstExpression::TupleLit).xs) {
+            if hasDynOrConvertExpr(st, tp) { return true; };
+        };
     };
     return false;
 };
@@ -1113,7 +1118,7 @@ fn tryExpectedTraitMethod(st: St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<In
     dZs = zonk(&mut specSt, teHead(&specRecv));
     specSrcVal = unrefOf(&specSt, specSt.ty);
     if kindOf(&specSt, specSrcVal) = TyKind::Var { st.ok = false; return st; };
-    if mname.eqStr("into") && size(&extraArgs) = 0 && isDynRefTy(&specSt, specSrcVal) && isDynRefTy(&specSt, target) {
+    if mname.eqStr("into") && size(&extraArgs) = 0 && ((isDynRefTy(&specSt, specSrcVal) && isDynRefTy(&specSt, target)) || (isDynBoxTy(&specSt, specSrcVal) && isDynBoxTy(&specSt, target))) {
         st = inferExpr(st, recvNode);
         if st.status != 0 { return st; };
         recvD = takeTE(&mut st);
@@ -1121,6 +1126,8 @@ fn tryExpectedTraitMethod(st: St, e: Int, cOk: Bool, cHead: Int, cArgs: &List<In
         srcRawD = st.ty;
         srcValD = unrefOf(&st, srcRawD);
         st = tryDynRefInto(st, clone(recvD), srcRawD, srcValD, target);
+        if st.status != 0 || st.ok { return st; };
+        st = tryDynBoxInto(st, clone(recvD), srcRawD, srcValD, target);
         if st.status != 0 || st.ok { return st; };
     };
     rawHits = findExpectedTraitHits(&specSt, &cands, &mname, specSrcVal, target, canBridgeFrom, &fromTr, &fromMethod);
@@ -1241,6 +1248,33 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
         if st.status != 0 { return st; };
         resTeF = withResultType(&st, &argF, wanted);
         st.te = resTeF; return st;
+    };
+    st = tryDynBoxNew(st, e, cOk, cHead, &cArgs, wanted);
+    if st.status != 0 { return st; };
+    if st.ok {
+        argBn = takeTE(&mut st);
+        st = expect(st, context, wanted, teHead(&argBn));
+        if st.status != 0 { return st; };
+        resTeBn = withResultType(&st, &argBn, wanted);
+        st.te = resTeBn; return st;
+    };
+    st = tryDynBoxFromBox(st, e, cOk, cHead, &cArgs, wanted);
+    if st.status != 0 { return st; };
+    if st.ok {
+        argBf = takeTE(&mut st);
+        st = expect(st, context, wanted, teHead(&argBf));
+        if st.status != 0 { return st; };
+        resTeBf = withResultType(&st, &argBf, wanted);
+        st.te = resTeBf; return st;
+    };
+    st = tryDynBoxFrom(st, e, cOk, cHead, &cArgs, wanted);
+    if st.status != 0 { return st; };
+    if st.ok {
+        argBfr = takeTE(&mut st);
+        st = expect(st, context, wanted, teHead(&argBfr));
+        if st.status != 0 { return st; };
+        resTeBfr = withResultType(&st, &argBfr, wanted);
+        st.te = resTeBfr; return st;
     };
     st = tryExpectedTraitMethod(st, e, cOk, cHead, &cArgs, wanted);
     if st.status != 0 { return st; };
@@ -2521,10 +2555,32 @@ fn inferPlaceCall(st: St, e: Int, cHead: Int, cArgs: &List<Int>, namedKind: Int,
         if size(cArgs) != 1 { return typeError(st, String::fromStr("async block takes one block body")); };
         return synthesizeAsyncBlock(st, nth(cArgs, 0));
     };
-    if biPrim(cBi, AstPrim::DynUpcastShared) {
+    if biPrim(cBi, AstPrim::DynUpcastShared) || biPrim(cBi, AstPrim::DynUpcastOwned) || biPrim(cBi, AstPrim::DynOwnErasePair) || biPrim(cBi, AstPrim::DynOwnFromAddr) || biPrim(cBi, AstPrim::DynOwnWitnessNew) || biPrim(cBi, AstPrim::DynDropSlot) {
         if !st.inDynInternal {
-            return typeError(st, String::fromStr("intrinsic::dynUpcastShared is compiler-internal and cannot be called directly"));
+            return typeError(st, String::fromStr("dyn internal intrinsic cannot be called directly"));
         };
+    };
+    if biPrim(cBi, AstPrim::DynDropSlot) {
+        if size(cArgs) != 1 { return typeError(st, String::fromStr("DynDropSlot takes one function value")); };
+        st = inferExpr(st, nth(cArgs, 0));
+        if st.status != 0 { return st; };
+        argTeDs = takeTE(&mut st);
+        fnTDs = resolve(&st, teHead(&argTeDs));
+        fxDs = tyAt(&st, fnTDs);
+        if fxDs.kind != TyKind::Fn || size(&fxDs.args) != 3 {
+            return typeError(st, String::fromStr("DynDropSlot expects fn(Addr<T>, Block<T, System>) -> Int"));
+        };
+        st = simpleTy(st, TyKind::Byte);
+        st = wrapTy(st, TyKind::Addr, st.ty);
+        byteAddrDs = st.ty;
+        st = simpleTy(st, TyKind::Int);
+        intDs = st.ty;
+        st = fnTy(st, [byteAddrDs], intDs);
+        resTyDs = st.ty;
+        argNodesDs = [argTeDs.node];
+        partsDs = [argTeDs];
+        dEmDs = emitBuiltinCall(&mut st, "DynDropSlot", &argNodesDs);
+        return typed(st, st.nid, resTyDs, &partsDs);
     };
     if biPrim(cBi, AstPrim::DynSharedSlot) || (isVar(&st, cHead) && varName(&st, cHead).eqStr("intrinsic::dynSharedSlot")) {
         if size(cArgs) != 1 { return typeError(st, String::fromStr("intrinsic::dynSharedSlot takes one function value")); };
@@ -2553,6 +2609,12 @@ fn inferPlaceCall(st: St, e: Int, cHead: Int, cArgs: &List<Int>, namedKind: Int,
         return typed(st, st.nid, resTy, &parts);
     };
     st = tryDynRefBorrow(st, e, true, cHead, cArgs, 0 - 1);
+    if st.status != 0 || st.ok { return st; };
+    st = tryDynBoxNew(st, e, true, cHead, cArgs, 0 - 1);
+    if st.status != 0 || st.ok { return st; };
+    st = tryDynBoxFromBox(st, e, true, cHead, cArgs, 0 - 1);
+    if st.status != 0 || st.ok { return st; };
+    st = tryDynBoxFrom(st, e, true, cHead, cArgs, 0 - 1);
     if st.status != 0 || st.ok { return st; };
     return inferNamedCall(st, e, cHead, cArgs, namedKind, cBi);
 };
@@ -2997,7 +3059,8 @@ fn permissionType(st: St, key: &String, t0: Int) -> St ~ {
                 stu7 = key.eqStr("CellId"); st.ok = stu7; return st;
             };
             dw = protocolName(&st, "DynSharedWitness");
-            if size(dw.bytes) > 0 && nm = dw {
+            ow = protocolName(&st, "DynOwnedWitness");
+            if (size(dw.bytes) > 0 && nm = dw) || (size(ow.bytes) > 0 && nm = ow) {
                 stu8 = key.eqStr("WitnessAddr") || key.eqStr("WitnessTable"); st.ok = stu8; return st;
             };
         },
@@ -3062,7 +3125,10 @@ fn ghostExpr(st: St, name: String, index: Int, key: String, funct: Int, args: &L
                 return typed(st, st.nid, resultT, &cParts);
             };
             dw = protocolName(&st, "DynSharedWitness");
-            if size(dw.bytes) > 0 && nm0 = dw && (key.eqStr("WitnessAddr") || key.eqStr("WitnessTable")) {
+            ow = protocolName(&st, "DynOwnedWitness");
+            isDw = size(dw.bytes) > 0 && nm0 = dw;
+            isOw = size(ow.bytes) > 0 && nm0 = ow;
+            if (isDw || isOw) && (key.eqStr("WitnessAddr") || key.eqStr("WitnessTable")) {
                 arg0Te = clone(get(&inferred, 0));
                 if a0k = TyKind::Ref || a0k = TyKind::MutRef {
                     dn = [arg0Te.node];
@@ -3073,11 +3139,30 @@ fn ghostExpr(st: St, name: String, index: Int, key: String, funct: Int, args: &L
                 };
                 dTys = [inner0];
                 keyV = key.asStr();
-                st = keyType(st, keyV);
-                if st.status != 0 { return st; };
-                st = checkCall(st, &name, st.ty, &dTys);
-                if st.status != 0 { return st; };
-                resultT = st.ty;
+                resultT = 0;
+                if isOw {
+                    owArgs = tyAt(&st, inner0).args;
+                    if size(&owArgs) != 1 {
+                        return typeError(st, catStrS("argument 1 of ", &name).concatStr(" must be an OwnedWitness<V>"));
+                    };
+                    if key.eqStr("WitnessAddr") {
+                        st = simpleTy(st, TyKind::Byte);
+                        bTyW = st.ty;
+                        dAtW = addTyIn(&mut st, Ty { kind: TyKind::Addr, name: String::new(), args: [bTyW], n: 0, flag: false, sizes: [], types: [] });
+                        resultT = st.ty;
+                    } else {
+                        st = lStatic(st);
+                        ltW = st.ty;
+                        dAtW = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [get(&owArgs, 0), ltW], n: 0, flag: false, sizes: [], types: [] });
+                        resultT = st.ty;
+                    };
+                } else {
+                    st = keyType(st, keyV);
+                    if st.status != 0 { return st; };
+                    st = checkCall(st, &name, st.ty, &dTys);
+                    if st.status != 0 { return st; };
+                    resultT = st.ty;
+                };
                 dNodes = [arg0Te.node];
                 dW1 = emitBuiltinCall(&mut st, keyV, &dNodes);
                 cParts = [arg0Te];
@@ -4276,6 +4361,9 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
     };
     if protocolIs(&st, "DynSharedWitness", &base) {
         return typeError(st, catSStr(clone(base), " cannot be constructed directly; use intrinsic::dynSharedErase"));
+    };
+    if protocolIs(&st, "DynOwnedWitness", &base) {
+        return typeError(st, catSStr(clone(base), " cannot be constructed directly; use DynBox::new or DynBox::fromBox"));
     };
     invCtorErr = invariantCtorError(&st, &base);
     if size(&invCtorErr.bytes) > 0 { return typeError(st, invCtorErr); };

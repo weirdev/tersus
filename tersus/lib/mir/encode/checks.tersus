@@ -8,7 +8,7 @@ import mir::full::tokens { isClosureTypeTag, isSharedRefAt, refInnerAt, textAt, 
 import mir::copies::keys { sameTokens, copyFind };
 import mir::instances::names { instanceNameAt };
 import mir::encode::wire { StorageInfo, FnInfo, FnTable, LocalInfo, constItemEnd, emptyFnInfo, fnTableIndex, noStorage, protocolStorageOf };
-import mir::encode::types { BoxedLoanInfo, FieldSpec, TypeTable, baseNameOf, baseNameView, boxedLoan, emptyTypeTable, isFnValueType, listElement, unref, holdsRefStored, variantFamily };
+import mir::encode::types { BoxedLoanInfo, FieldSpec, TypeTable, baseNameOf, boxedLoan, emptyTypeTable, isFnValueType, listElement, unref, holdsRefStored, variantFamily };
 import mir::analysis::rows {
     ParsedCall, blockTermLine, parseCallTerm, operandLocalAt, operandLocalTok, rvalueOperands,
     parseRefSteps, RefStepVal
@@ -24,13 +24,14 @@ struct FnConversion {
     pub mode: ClosureMode,
     pub captureType: List<Token>,
     pub targetType: List<Token>,
-    pub dynSlotField: String
+    pub vtableField: String
 };
 impl Clone for FnConversion { };
 
 struct ConversionsResult { pub ok: Bool, pub error: String, pub conversions: List<FnConversion> };
 
 fn emptyStringList() -> List<String> ~ { return []; };
+fn emptyOpList() -> List<List<Token>> ~ { return []; };
 fn constContainsFn(ts: &List<Token>, at: Int) -> Bool ~ {
     if wordIs(ts, at, "int") || wordIs(ts, at, "bool") { return false; };
     if wordIs(ts, at, "fn") { return true; };
@@ -217,103 +218,159 @@ fn staticRefFieldType(table: &TypeTable, sname: &String, fname: &String) -> Opti
     };
     return Option::None;
 };
-struct StaticRefScan { pub ok: Bool, pub error: String, pub hasDynRecv: Bool, pub dynRecvTy: List<Token> };
+struct StaticRefScan {
+    pub ok: Bool,
+    pub error: String,
+    pub hasDynRecv: Bool,
+    pub dynRecvTy: List<Token>,
+    pub hasDynDrop: Bool,
+    pub dynDropTy: List<Token>,
+    pub sawNoopDrop: Bool
+};
+fn dynScanInit() -> StaticRefScan ~ {
+    return StaticRefScan { ok: true, error: String::new(), hasDynRecv: false, dynRecvTy: [], hasDynDrop: false, dynDropTy: [], sawNoopDrop: false };
+};
+fn dynScanFail(msg: String) -> StaticRefScan ~ {
+    return StaticRefScan { ok: false, error: msg, hasDynRecv: false, dynRecvTy: [], hasDynDrop: false, dynDropTy: [], sawNoopDrop: false };
+};
+fn isDynDropFnType(fty: &List<Token>) -> Bool ~ {
+    return size(fty) = 5 && wordIs(fty, 0, "fn") && numberAt(fty, 1) = 1 && wordIs(fty, 2, "addr") && wordIs(fty, 3, "byte") && wordIs(fty, 4, "int");
+};
+fn isDynNoopDropFn(allFns: &FnTable, cname: &String) -> Bool ~ {
+    if !cname.startsWith("$dyn_noop_drop") { return false; };
+    fi = fnTableIndex(allFns, cname);
+    if fi < 0 || fi >= size(&allFns.items) { return false; };
+    callee = &get(allFns.items, fi);
+    if size(&(*callee).params) != 1 || size(&(*callee).blocks) != 1 { return false; };
+    p0 = get(&(*callee).params, 0);
+    lt0 = localTypeOf(callee, p0);
+    if lt0 is Option::None { return false; };
+    t0 = (lt0 as Option::Some).value;
+    if size(&t0) != 2 || !wordIs(&t0, 0, "addr") || !wordIs(&t0, 1, "byte") { return false; };
+    blk = &get((*callee).blocks, 0);
+    if size(&(*blk).lines) != 2 { return false; };
+    l0 = get(&(*blk).lines, 0);
+    l1 = get(&(*blk).lines, 1);
+    return wordIs(l0, 0, "assign") && integerAt(l0, 1).unwrapOr(0 - 1) = 0 && wordIs(l0, 2, "use") && wordIs(l0, 3, "const") && wordIs(l0, 4, "int") && wordIs(l1, 0, "return");
+};
+fn dynDropCalleeElemType(allFns: &FnTable, cname: &String) -> Option<List<Token>> ~ {
+    fi = fnTableIndex(allFns, cname);
+    if fi < 0 || fi >= size(&allFns.items) { return Option::None; };
+    callee = &get(allFns.items, fi);
+    if size(&(*callee).params) != 2 { return Option::None; };
+    lt0 = localTypeOf(callee, get(&(*callee).params, 0));
+    lt1 = localTypeOf(callee, get(&(*callee).params, 1));
+    if lt0 is Option::None || lt1 is Option::None { return Option::None; };
+    t0 = (lt0 as Option::Some).value;
+    t1 = (lt1 as Option::Some).value;
+    if !wordIs(&t0, 0, "addr") || size(&t0) <= 1 { return Option::None; };
+    if !wordIs(&t1, 0, "block") || size(&t1) <= 1 { return Option::None; };
+    e0 = sliceTokens(&t0, 1, size(&t0));
+    e1 = sliceTokens(&t1, 1, size(&t1));
+    if sameTokens(&e0, &e1) { return Option::Some { value: e0 }; };
+    return Option::None;
+};
 fn collectStaticRefConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable, ts: &List<Token>, at: Int, out: &mut List<FnConversion>, scan: StaticRefScan) -> StaticRefScan ~ {
     if !scan.ok { return scan; };
     if wordIs(ts, at, "int") || wordIs(ts, at, "bool") || wordIs(ts, at, "float") { return scan; };
     if wordIs(ts, at, "data") {
         sname = textAt(ts, at + 1);
-        sb = baseNameView(&sname);
-        if HashSet::contains(progInvs, &sname) || progInvs.contains(&sb) {
-            return StaticRefScan { ok: false, error: String::fromStr("intrinsic::staticRef does not support structs with invariants: ").concat(&sname), hasDynRecv: false, dynRecvTy: [] };
+        sb = baseNameOf(&sname);
+        if HashSet::contains(progInvs, &sname) || HashSet::contains(progInvs, &sb) {
+            return dynScanFail(String::fromStr("intrinsic::staticRef does not support structs with invariants: ").concat(&sname));
         };
         n = numberAt(ts, at + 2);
-        if n < 0 { return StaticRefScan { ok: false, error: String::fromStr("malformed staticRef constant"), hasDynRecv: false, dynRecvTy: [] }; };
+        if n < 0 { return dynScanFail(String::fromStr("malformed staticRef constant")); };
         p = at + 3;
         cur = scan;
         for i in 0..n {
-            if p >= size(ts) { return StaticRefScan { ok: false, error: String::fromStr("malformed staticRef field"), hasDynRecv: false, dynRecvTy: [] }; };
+            if p >= size(ts) { return dynScanFail(String::fromStr("malformed staticRef field")); };
             fname = textAt(ts, p);
             valAt = p + 1;
             ftOpt = staticRefFieldType(table, &sname, &fname);
             if ftOpt is Option::None {
-                return StaticRefScan { ok: false, error: String::fromStr("unknown field in staticRef: ").concat(&sname).concatStr(".").concat(&fname), hasDynRecv: false, dynRecvTy: [] };
+                return dynScanFail(String::fromStr("unknown field in staticRef: ").concat(&sname).concatStr(".").concat(&fname));
             };
             fty = (ftOpt as Option::Some).value;
             if wordIs(ts, valAt, "fn") {
                 if !isFnValueType(&fty) {
-                    return StaticRefScan { ok: false, error: String::fromStr("non-function field initialized with function in staticRef"), hasDynRecv: false, dynRecvTy: [] };
+                    return dynScanFail(String::fromStr("non-function field initialized with function in staticRef"));
                 };
                 cname = textAt(ts, valAt + 1);
-                slotFieldKey = String::new();
-                if isDynSharedSlotFnType(&fty) {
+                sBaseVt = baseNameOf(&sname);
+                vtFieldTag = String::new();
+                if fname.eqStr("drop_fn") && isDynDropFnType(&fty) {
+                    dtOpt = dynDropCalleeElemType(allFns, &cname);
+                    if dtOpt is Option::Some {
+                        if cur.sawNoopDrop {
+                            return dynScanFail(String::fromStr("mixed noop and owned drop_fn inside intrinsic::staticRef"));
+                        };
+                        dt = (dtOpt as Option::Some).value;
+                        if cur.hasDynDrop && !sameTokens(&cur.dynDropTy, &dt) {
+                            return dynScanFail(String::fromStr("mismatched dynDropSlot element types inside intrinsic::staticRef"));
+                        };
+                        if cur.hasDynRecv && !sameTokens(&cur.dynRecvTy, &dt) {
+                            return dynScanFail(String::fromStr("mismatched drop_fn and dynSharedSlot receiver types inside intrinsic::staticRef"));
+                        };
+                        cur = StaticRefScan { ok: true, error: String::new(), hasDynRecv: cur.hasDynRecv, dynRecvTy: cur.dynRecvTy, hasDynDrop: true, dynDropTy: dt, sawNoopDrop: false };
+                        vtFieldTag = String::fromStr("DROP:").concat(&sname).concatStr("|").concat(&sBaseVt).concatStr(".").concat(&fname);
+                    } else if isDynNoopDropFn(allFns, &cname) {
+                        if cur.hasDynDrop {
+                            return dynScanFail(String::fromStr("mixed noop and owned drop_fn inside intrinsic::staticRef"));
+                        };
+                        cur = StaticRefScan { ok: true, error: String::new(), hasDynRecv: cur.hasDynRecv, dynRecvTy: cur.dynRecvTy, hasDynDrop: false, dynDropTy: [], sawNoopDrop: true };
+                        vtFieldTag = String::fromStr("NOOP:").concat(&sBaseVt).concatStr(".").concat(&fname);
+                    } else {
+                        return dynScanFail(String::fromStr("invalid drop_fn inside intrinsic::staticRef"));
+                    };
+                } else if isDynSharedSlotFnType(&fty) {
                     rtOpt = dynCalleeReceiverType(allFns, &cname);
                     if rtOpt is Option::Some {
                         rt = (rtOpt as Option::Some).value;
-                        slotFieldKey = clone(sname).concatStr("::").concat(&fname);
                         if cur.hasDynRecv {
                             if !sameTokens(&cur.dynRecvTy, &rt) {
-                                return StaticRefScan { ok: false, error: String::fromStr("mismatched dynSharedSlot receiver types inside intrinsic::staticRef"), hasDynRecv: false, dynRecvTy: [] };
+                                return dynScanFail(String::fromStr("mismatched dynSharedSlot receiver types inside intrinsic::staticRef"));
                             };
                         } else {
-                            cur = StaticRefScan { ok: true, error: String::new(), hasDynRecv: true, dynRecvTy: rt };
+                            if cur.hasDynDrop && !sameTokens(&cur.dynDropTy, &rt) {
+                                return dynScanFail(String::fromStr("mismatched drop_fn and dynSharedSlot receiver types inside intrinsic::staticRef"));
+                            };
+                            cur = StaticRefScan { ok: true, error: String::new(), hasDynRecv: true, dynRecvTy: rt, hasDynDrop: cur.hasDynDrop, dynDropTy: cur.dynDropTy, sawNoopDrop: cur.sawNoopDrop };
                         };
+                        vtFieldTag = String::fromStr("SLOT:").concat(&sname).concatStr(".").concat(&fname).concatStr("|").concat(&sBaseVt).concatStr(".").concat(&fname);
                     };
                 };
-                out.push(FnConversion { isBoxed: false, name: cname, mode: ClosureMode::Ref, captureType: [], targetType: fty, dynSlotField: slotFieldKey });
+                out.push(FnConversion { isBoxed: false, name: cname, mode: ClosureMode::Ref, captureType: [], targetType: fty, vtableField: vtFieldTag });
             } else {
                 cur = collectStaticRefConversions(progInvs, table, allFns, ts, valAt, out, cur);
                 if !cur.ok { return cur; };
             };
             p = constItemEnd(ts, valAt);
-            if p < 0 { return StaticRefScan { ok: false, error: String::fromStr("malformed staticRef field value"), hasDynRecv: false, dynRecvTy: [] }; };
+            if p < 0 { return dynScanFail(String::fromStr("malformed staticRef field value")); };
         };
         return cur;
     };
     if wordIs(ts, at, "list") || wordIs(ts, at, "array") {
         n = numberAt(ts, at + 1);
-        if n < 0 { return StaticRefScan { ok: false, error: String::fromStr("malformed staticRef array"), hasDynRecv: false, dynRecvTy: [] }; };
+        if n < 0 { return dynScanFail(String::fromStr("malformed staticRef array")); };
         p = at + 2;
         cur = scan;
         for i in 0..n {
             cur = collectStaticRefConversions(progInvs, table, allFns, ts, p, out, cur);
             if !cur.ok { return cur; };
             p = constItemEnd(ts, p);
-            if p < 0 { return StaticRefScan { ok: false, error: String::fromStr("malformed staticRef element"), hasDynRecv: false, dynRecvTy: [] }; };
+            if p < 0 { return dynScanFail(String::fromStr("malformed staticRef element")); };
         };
         return cur;
     };
     if wordIs(ts, at, "fn") {
-        return StaticRefScan { ok: false, error: String::fromStr("top-level function pointer inside intrinsic::staticRef"), hasDynRecv: false, dynRecvTy: [] };
+        return dynScanFail(String::fromStr("top-level function pointer inside intrinsic::staticRef"));
     };
     return scan;
 };
 
-// Collect every local whose address is mutably borrowed (`borrowmut`) or written via `assignref`,
-// plus `mutBorrowed` params; table provenance must fail closed for any mutably exposed local.
-fn collectMutExposedLocals(fnInfo: &FnInfo) -> HashSet<Int> ~ {
-    let out: HashSet<Int> = HashSet::new();
-    for mb in &fnInfo.mutBorrowed { out.insert(mb); };
-    for blk in &fnInfo.blocks {
-        n = size(&blk.lines);
-        if n > 1 {
-            for si in 0..n - 1 {
-                row = get(&blk.lines, si);
-                if wordIs(row, 0, "assign") && wordIs(row, 2, "borrowmut") {
-                    root = integerAt(row, 3).unwrapOr(0 - 1);
-                    if root >= 0 { out.insert(root); };
-                } else if wordIs(row, 0, "assignref") {
-                    root = integerAt(row, 1).unwrapOr(0 - 1);
-                    if root >= 0 { out.insert(root); };
-                };
-            };
-        };
-    };
-    return out;
-};
-
-// Trace `tblLoc` backward strictly within `blk` to a dominating `staticRef` with no intervening
-// clobber and no mutable alias exposure on any local in the chain.
+// Trace `tblLoc` backward strictly within `blk` (no cross-block CFG leakage!) to a dominating
+// `assign <loc> listop staticRef 1 const ...` with no intervening clobber.
 fn traceStaticRefInBlock(blk: &FullBlock, beforeIdx: Int, tblLoc: Int, mutExposed: &HashSet<Int>) -> Int ~ {
     curLoc = tblLoc;
     if HashSet::contains(mutExposed, &curLoc) { return 0 - 1; };
@@ -345,16 +402,9 @@ fn traceStaticRefInBlock(blk: &FullBlock, beforeIdx: Int, tblLoc: Int, mutExpose
     return 0 - 1;
 };
 
-struct FnDefIndex {
-    pub built: Bool,
-    pub defCount: HashMap<Int, Int>,
-    pub defBlk: HashMap<Int, Int>,
-    pub defRow: HashMap<Int, Int>
-};
-fn emptyFnDefIndex() -> FnDefIndex ~ {
-    return FnDefIndex { built: false, defCount: HashMap::new(), defBlk: HashMap::new(), defRow: HashMap::new() };
-};
-fn buildFnDefIndex(fnInfo: &FnInfo) -> FnDefIndex ~ {
+// Cross-block fallback: ONLY follow locals defined EXACTLY ONCE across the entire function
+// and never mutably exposed (never parameters, never if/else-reassigned, never `&mut`-borrowed).
+fn findUniqueStaticRefLine(fnInfo: &FnInfo, tblLoc: Int, mutExposed: &HashSet<Int>) -> List<Token> ~ {
     let defCount: HashMap<Int, Int> = HashMap::new();
     let defBlk: HashMap<Int, Int> = HashMap::new();
     let defRow: HashMap<Int, Int> = HashMap::new();
@@ -388,21 +438,15 @@ fn buildFnDefIndex(fnInfo: &FnInfo) -> FnDefIndex ~ {
             };
         };
     };
-    return FnDefIndex { built: true, defCount: defCount, defBlk: defBlk, defRow: defRow };
-};
-
-// Cross-block fallback: ONLY follow locals defined EXACTLY ONCE across the entire function
-// and never mutably exposed (never parameters, never if/else-reassigned, never `&mut`-borrowed).
-fn findUniqueStaticRefLine(fnInfo: &FnInfo, tblLoc: Int, mutExposed: &HashSet<Int>, defIdx: &FnDefIndex) -> List<Token> ~ {
     cur = tblLoc;
     let visited: HashSet<Int> = HashSet::new();
     steps = 0;
     while steps < 32 [{ affirm steps >= 0; }] shrinks 32 - steps {
         if !visited.insert(cur) { return []; };
         if intListHas(&fnInfo.params, cur) || HashSet::contains(mutExposed, &cur) { return []; };
-        if HashMap::lookup(&defIdx.defCount, &cur, 0) != 1 { return []; };
-        bi = HashMap::lookup(&defIdx.defBlk, &cur, 0 - 1);
-        si = HashMap::lookup(&defIdx.defRow, &cur, 0 - 1);
+        if HashMap::lookup(&defCount, &cur, 0) != 1 { return []; };
+        bi = HashMap::lookup(&defBlk, &cur, 0 - 1);
+        si = HashMap::lookup(&defRow, &cur, 0 - 1);
         if bi < 0 || bi >= size(&fnInfo.blocks) { return []; };
         blk = &get(fnInfo.blocks, bi);
         if si < 0 || si >= size(&(*blk).lines) { return []; };
@@ -451,9 +495,14 @@ fn staticRefIsMarkerVTableTree(table: &TypeTable, ts: &List<Token>, at: Int, dep
     for i in 0..n {
         if p >= size(ts) { return false; };
         fname = textAt(ts, p);
-        if !fname.startsWith("super_") { return false; };
         valAt = p + 1;
-        if !staticRefIsMarkerVTableTree(table, ts, valAt, depth - 1) { return false; };
+        if fname.eqStr("drop_fn") {
+            if !wordIs(ts, valAt, "fn") { return false; };
+        } else if fname.startsWith("super_") {
+            if !staticRefIsMarkerVTableTree(table, ts, valAt, depth - 1) { return false; };
+        } else {
+            return false;
+        };
         p = constItemEnd(ts, valAt);
         if p < 0 { return false; };
     };
@@ -492,7 +541,7 @@ fn traceStaticDerefInBlockIdx(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, lo
                     srcO = operandLocalAt(row, 3);
                     if srcO is Option::Some {
                         srcL = (srcO as Option::Some).value;
-                        if !HashSet::contains(mutExposed, &srcL) && localIsStaticRef(fnInfo, srcL) && rootUnmodifiedBetween(blk, si + 1, fromIdx + 1, srcL, mutExposed) {
+                        if !HashSet::contains(mutExposed, &srcL) && localIsStaticRef(fnInfo, srcL) && rootUnmodifiedBetween(blk, si + 1, fromIdx + 1, srcL) {
                             return StaticDerefTrace { ok: true, derefIdx: si, srcLoc: srcL };
                         };
                     };
@@ -521,7 +570,7 @@ fn traceDynUpcastChainInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, su
                     srcO = operandLocalAt(row, 3);
                     if srcO is Option::None { return false; };
                     nextL = (srcO as Option::Some).value;
-                    if HashSet::contains(mutExposed, &nextL) || !rootUnmodifiedBetween(blk, si + 1, fromIdx + 1, nextL, mutExposed) { return false; };
+                    if HashSet::contains(mutExposed, &nextL) || !rootUnmodifiedBetween(blk, si + 1, fromIdx + 1, nextL) { return false; };
                     cur = nextL;
                     if cur = subTblLoc { return localIsStaticRef(fnInfo, cur); };
                 } else if wordIs(row, 2, "readfield") {
@@ -532,7 +581,7 @@ fn traceDynUpcastChainInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, su
                     if !fld.startsWith("super_") || !localIsStaticRef(fnInfo, cur) { return false; };
                     trD = traceStaticDerefInBlockIdx(fnInfo, blk, si - 1, (srcO as Option::Some).value, mutExposed);
                     if !trD.ok { return false; };
-                    if !rootUnmodifiedBetween(blk, trD.derefIdx + 1, fromIdx + 1, trD.srcLoc, mutExposed) { return false; };
+                    if !rootUnmodifiedBetween(blk, trD.derefIdx + 1, fromIdx + 1, trD.srcLoc) { return false; };
                     cur = trD.srcLoc;
                     steps = steps + 1;
                     if cur = subTblLoc { return localIsStaticRef(fnInfo, cur); };
@@ -547,8 +596,6 @@ fn traceDynUpcastChainInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, su
 };
 fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable, fnInfo: &FnInfo) -> ConversionsResult ~ {
     out = [];
-    mutExposed = collectMutExposedLocals(fnInfo);
-    defIdx = emptyFnDefIndex();
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
         if n > 0 {
@@ -572,10 +619,7 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                         if dt is Option::Some {
                             dtTy = (dt as Option::Some).value;
                             if isFnValueType(&dtTy) {
-                                if isDynSharedSlotFnType(&dtTy) && dynCalleeReceiverType(allFns, &cname) is Option::Some {
-                                    return ConversionsResult { ok: false, error: String::fromStr("erased-receiver function conversion is only allowed inside intrinsic::staticRef in ").concat(&fnInfo.name), conversions: [] };
-                                };
-                                out.push(FnConversion { isBoxed: false, name: cname, mode: ClosureMode::Ref, captureType: [], targetType: dtTy, dynSlotField: String::new() });
+                                out.push(FnConversion { isBoxed: false, name: cname, mode: ClosureMode::Ref, captureType: [], targetType: dtTy, vtableField: String::new() });
                             } else {
                                 return ConversionsResult { ok: false, error: String::fromStr("a function pointer without a function type in ").concat(&fnInfo.name), conversions: [] };
                             };
@@ -595,7 +639,7 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                             dtTy = (dt as Option::Some).value;
                             bl = boxedLoan(&dtTy);
                             if bl.found && !intListHas(&fnInfo.borrowed, src) && !intListHas(&fnInfo.mutBorrowed, src) {
-                                out.push(FnConversion { isBoxed: true, name: thunk, mode: bl.mode, captureType: stTy, targetType: bl.signature, dynSlotField: String::new() });
+                                out.push(FnConversion { isBoxed: true, name: thunk, mode: bl.mode, captureType: stTy, targetType: bl.signature, vtableField: String::new() });
                             } else {
                                 return ConversionsResult { ok: false, error: String::fromStr("an invalid boxed closure allocation in ").concat(&fnInfo.name), conversions: [] };
                             };
@@ -614,7 +658,7 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                     } else if wordIs(line, 2, "listop") && wordIs(line, 3, "spawnTask") {
                         // arg 0 is the direct thread-spawn callee, not a materialized function pointer
                     } else if wordIs(line, 2, "listop") && wordIs(line, 3, "staticRef") && wordIs(line, 5, "const") {
-                        scan0 = StaticRefScan { ok: true, error: String::new(), hasDynRecv: false, dynRecvTy: [] };
+                        scan0 = dynScanInit();
                         scan = collectStaticRefConversions(progInvs, table, allFns, line, 6, &mut out, scan0);
                         if !scan.ok {
                             return ConversionsResult { ok: false, error: scan.error.concatStr(" in ").concat(&fnInfo.name), conversions: [] };
@@ -631,20 +675,19 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                         };
                         tblLoc = (tblLocO as Option::Some).value;
                         refLoc = (refLocO as Option::Some).value;
-                        srIdx = traceStaticRefInBlock(blk, si, tblLoc, &mutExposed);
+                        mutExposedS = collectDynMutExposedLocals(fnInfo);
+                        srIdx = traceStaticRefInBlock(blk, si, tblLoc, &mutExposedS);
                         let srLine: List<Token> = [];
                         if srIdx >= 0 && srIdx < size(&blk.lines) {
                             srLine = clone(get(&blk.lines, srIdx));
                         } else {
-                            if !defIdx.built { defIdx = buildFnDefIndex(fnInfo); };
-                            srLine = findUniqueStaticRefLine(fnInfo, tblLoc, &mutExposed, &defIdx);
+                            srLine = findUniqueStaticRefLine(fnInfo, tblLoc, &mutExposedS);
                         };
                         if size(&srLine) = 0 {
                             return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynSharedErase requires a direct intrinsic::staticRef vtable in ").concat(&fnInfo.name), conversions: [] };
                         };
                         let scratchOut: List<FnConversion> = [];
-                        srScan0 = StaticRefScan { ok: true, error: String::new(), hasDynRecv: false, dynRecvTy: [] };
-                        srScan = collectStaticRefConversions(progInvs, table, allFns, &srLine, 6, &mut scratchOut, srScan0);
+                        srScan = collectStaticRefConversions(progInvs, table, allFns, &srLine, 6, &mut scratchOut, dynScanInit());
                         if !srScan.ok {
                             return ConversionsResult { ok: false, error: srScan.error.concatStr(" in ").concat(&fnInfo.name), conversions: [] };
                         };
@@ -659,24 +702,69 @@ fn fnConversions(progInvs: &HashSet<String>, table: &TypeTable, allFns: &FnTable
                                 return ConversionsResult { ok: false, error: String::fromStr("dynSharedErase receiver type does not match staticRef vtable slots in ").concat(&fnInfo.name), conversions: [] };
                             };
                         } else {
-                            // Allow 0-slot marker vtables (including marker supertrait hierarchies with only super_* fields).
                             if !staticRefIsMarkerVTableTree(table, &srLine, 6, 16) {
                                 return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynSharedErase requires a direct intrinsic::staticRef vtable with matching receiver type in ").concat(&fnInfo.name), conversions: [] };
                             };
                         };
-                    } else if wordIs(line, 2, "listop") && wordIs(line, 3, "dynUpcastShared") {
+                    } else if wordIs(line, 2, "listop") && wordIs(line, 3, "dynOwnWitnessNew") {
+                        ops2 = rvalueOperands(line, 2);
+                        if size(&ops2) < 3 {
+                            return ConversionsResult { ok: false, error: String::fromStr("malformed dynOwnWitnessNew in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        tblLocO2 = operandLocalTok(get(&ops2, 1));
+                        blkLocO2 = operandLocalTok(get(&ops2, 2));
+                        if tblLocO2 is Option::None || blkLocO2 is Option::None {
+                            return ConversionsResult { ok: false, error: String::fromStr("dynOwnWitnessNew requires local table and block operands in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        tblLoc2 = (tblLocO2 as Option::Some).value;
+                        blkLoc2 = (blkLocO2 as Option::Some).value;
+                        mutExposedO = collectDynMutExposedLocals(fnInfo);
+                        srIdx2 = traceStaticRefInBlock(blk, si, tblLoc2, &mutExposedO);
+                        let srLine2: List<Token> = [];
+                        if srIdx2 >= 0 && srIdx2 < size(&blk.lines) {
+                            srLine2 = clone(get(&blk.lines, srIdx2));
+                        } else {
+                            srLine2 = findUniqueStaticRefLine(fnInfo, tblLoc2, &mutExposedO);
+                        };
+                        if size(&srLine2) = 0 {
+                            return ConversionsResult { ok: false, error: String::fromStr("dynOwnWitnessNew requires a direct intrinsic::staticRef vtable in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        let scratchOut2: List<FnConversion> = [];
+                        srScan2 = collectStaticRefConversions(progInvs, table, allFns, &srLine2, 6, &mut scratchOut2, dynScanInit());
+                        if !srScan2.ok {
+                            return ConversionsResult { ok: false, error: srScan2.error.concatStr(" in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        if !srScan2.hasDynDrop || srScan2.sawNoopDrop {
+                            return ConversionsResult { ok: false, error: String::fromStr("dynOwnWitnessNew requires a staticRef vtable with a verified owned drop_fn in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        bTyO = localTypeOf(fnInfo, blkLoc2);
+                        if bTyO is Option::None {
+                            return ConversionsResult { ok: false, error: String::fromStr("dynOwnWitnessNew block local has unknown type in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        bTyVal = (bTyO as Option::Some).value;
+                        if !wordIs(&bTyVal, 0, "block") || size(&bTyVal) <= 1 {
+                            return ConversionsResult { ok: false, error: String::fromStr("dynOwnWitnessNew requires Block<T, System> in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        gotElem = sliceTokens(&bTyVal, 1, size(&bTyVal));
+                        if !sameTokens(&srScan2.dynDropTy, &gotElem) {
+                            return ConversionsResult { ok: false, error: String::fromStr("dynOwnWitnessNew block element type does not match vtable drop_fn in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                        if srScan2.hasDynRecv && !sameTokens(&srScan2.dynRecvTy, &gotElem) {
+                            return ConversionsResult { ok: false, error: String::fromStr("dynOwnWitnessNew block element type does not match vtable slots in ").concat(&fnInfo.name), conversions: [] };
+                        };
+                    } else if wordIs(line, 2, "listop") && (wordIs(line, 3, "dynUpcastShared") || wordIs(line, 3, "dynUpcastOwned")) {
                         opsU = rvalueOperands(line, 2);
                         if size(&opsU) < 3 {
-                            return ConversionsResult { ok: false, error: String::fromStr("malformed dynUpcastShared in ").concat(&fnInfo.name), conversions: [] };
+                            return ConversionsResult { ok: false, error: String::fromStr("malformed dynUpcast in ").concat(&fnInfo.name), conversions: [] };
                         };
                         subTO = operandLocalTok(get(&opsU, 1));
                         supTO = operandLocalTok(get(&opsU, 2));
                         if subTO is Option::None || supTO is Option::None {
-                            return ConversionsResult { ok: false, error: String::fromStr("dynUpcastShared requires local table operands in ").concat(&fnInfo.name), conversions: [] };
+                            return ConversionsResult { ok: false, error: String::fromStr("dynUpcast requires local table operands in ").concat(&fnInfo.name), conversions: [] };
                         };
                         mutExposedU = collectDynMutExposedLocals(fnInfo);
                         if !traceDynUpcastChainInBlock(fnInfo, blk, si - 1, (supTO as Option::Some).value, (subTO as Option::Some).value, &mutExposedU) {
-                            return ConversionsResult { ok: false, error: String::fromStr("intrinsic::dynUpcastShared requires supTable loaded through immutable super_* fields of subTable in ").concat(&fnInfo.name), conversions: [] };
+                            return ConversionsResult { ok: false, error: String::fromStr("dynUpcast requires supTable loaded through immutable super_* fields of subTable in ").concat(&fnInfo.name), conversions: [] };
                         };
                     } else if rvalueContainsFn(line, 2) {
                         return ConversionsResult { ok: false, error: String::fromStr("a function pointer not materialized with its declared type in ").concat(&fnInfo.name), conversions: [] };
@@ -704,18 +792,20 @@ fn callNamesOf(fnInfo: &FnInfo) -> List<String> ~ {
         for si in 0..n {
             row = get(&blk.lines, si);
             if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "spawnTask") && wordIs(row, 5, "const") && wordIs(row, 6, "fn") {
-                cname = textStrAt(row, 7);
-                if seen.insertBorrowed(&cname) {
-                    out.push(cname.toString());
+                cname = textAt(row, 7);
+                if !HashSet::contains(&seen, &cname) {
+                    seen.insert(clone(cname));
+                    out.push(cname);
                 };
             };
         };
         if n > 0 {
             term = get(&blk.lines, n - 1);
             if wordIs(term, 0, "call") && wordIs(term, 1, "const") && wordIs(term, 2, "fn") {
-                cname = textStrAt(term, 3);
-                if seen.insertBorrowed(&cname) {
-                    out.push(cname.toString());
+                cname = textAt(term, 3);
+                if !HashSet::contains(&seen, &cname) {
+                    seen.insert(clone(cname));
+                    out.push(cname);
                 };
             };
         };
@@ -803,13 +893,10 @@ fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String
     };
     if wordIs(ty, 0, "named") {
         ownerKey = instanceNameAt(ty, 0);
-        if !seenTys.insertBorrowed(&ownerKey) { return 0; };
-        cfIdx = byOwner.lookupIndex(&ownerKey);
-        if cfIdx >= 0 {
-            cfRef = byOwner.valueRefAt(cfIdx);
-            if size(&(*cfRef).bytes) > 0 && seenFns.insertBorrowed(cfRef) {
-                out.push(clone(*cfRef));
-            };
+        if !seenTys.insert(clone(ownerKey)) { return 0; };
+        cf = HashMap::lookup(byOwner, &ownerKey, String::new());
+        if size(&cf.bytes) > 0 && seenFns.insert(clone(cf)) {
+            out.push(cf);
         };
         n = numberAt(ty, 2);
         at = 3;
@@ -832,20 +919,33 @@ fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String
 fn callNamesWithClonesAndDrops(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, fnInfo: &FnInfo) -> List<String> ~ {
     out = callNamesOf(fnInfo);
     let seen: HashSet<String> = HashSet::new();
-    for nm in &out { seen.insertBorrowed(nm); };
+    for nm in &out { seen.insert(clone(nm)); };
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
         if n > 0 {
-            if n > 1 && cloneByOwner.size() > 0 {
+            if n > 1 && (cloneByOwner.size() > 0 || dropByOwner.size() > 0) {
                 for si in 0..n - 1 {
                     sline = get(&blk.lines, si);
-                    if wordIs(sline, 0, "assign") && wordIs(sline, 2, "deref") {
+                    if cloneByOwner.size() > 0 && wordIs(sline, 0, "assign") && wordIs(sline, 2, "deref") {
                         dLoc = integerAt(sline, 1).unwrapOr(0 - 1);
                         dtyD = localTypeOf(fnInfo, dLoc);
                         if dtyD is Option::Some {
                             dtyDv = (dtyD as Option::Some).value;
                             let seenDc: HashSet<String> = HashSet::new();
                             dDc = collectOwnershipFnsInType(table, cloneByOwner, &dtyDv, &mut seenDc, &mut seen, &mut out);
+                        };
+                    } else if dropByOwner.size() > 0 && wordIs(sline, 0, "assign") && wordIs(sline, 2, "listop") && (wordIs(sline, 3, "addrDropValue") || wordIs(sline, 3, "addrDropRange")) {
+                        a0LocO = operandLocalAt(sline, 5);
+                        if a0LocO is Option::Some {
+                            a0TyO = localTypeOf(fnInfo, (a0LocO as Option::Some).value);
+                            if a0TyO is Option::Some {
+                                a0Ty = (a0TyO as Option::Some).value;
+                                if wordIs(&a0Ty, 0, "addr") && size(&a0Ty) > 1 {
+                                    elemTy = sliceTokens(&a0Ty, 1, size(&a0Ty));
+                                    let seenAd: HashSet<String> = HashSet::new();
+                                    dAd = collectOwnershipFnsInType(table, dropByOwner, &elemTy, &mut seenAd, &mut seen, &mut out);
+                                };
+                            };
                         };
                     };
                 };
@@ -910,16 +1010,16 @@ fn buildCallGraph(prog: &FullProgram, fns: &FnTable, fnNames: &List<String>) -> 
     return graph;
 };
 fn reachesNameGraph(graph: &HashMap<String, List<String>>, caller: &FnInfo, start: &String, target: &String) -> Bool ~ {
-    let seen: HashSet<String> = HashSet::new();
+    seen = HashSet::new();
     work = [clone(start)];
     while size(&work) > 0 ~ {
         cur = clone(get(&work, size(&work) - 1));
         work.pop();
         if cur = target { return true; };
-        if seen.insertBorrowed(&cur) {
-            gIdx = graph.lookupIndex(&cur);
-            if gIdx >= 0 {
-                work = pushGraphNeighbors(graph.valueRefAt(gIdx), work);
+        if !HashSet::contains(&seen, &cur) {
+            seen.insert(clone(cur));
+            if graph.contains(&cur) {
+                work = pushGraphNeighbors(graph.lookupRef(&cur), work);
             } else if cur = caller.name {
                 cs = callNamesOf(caller);
                 work = pushGraphNeighbors(&cs, work);
@@ -929,13 +1029,14 @@ fn reachesNameGraph(graph: &HashMap<String, List<String>>, caller: &FnInfo, star
     return false;
 };
 fn reachesName(fns: &FnTable, caller: &FnInfo, start: &String, target: &String) -> Bool ~ {
-    let seen: HashSet<String> = HashSet::new();
+    seen = HashSet::new();
     work = [clone(start)];
     while size(&work) > 0 ~ {
         cur = clone(get(&work, size(&work) - 1));
         work.pop();
         if cur = target { return true; };
-        if seen.insertBorrowed(&cur) {
+        if !HashSet::contains(&seen, &cur) {
+            seen.insert(clone(cur));
             if cur = caller.name {
                 cs = callNamesOf(caller);
                 work = pushGraphNeighbors(&cs, work);
@@ -966,24 +1067,6 @@ fn escapeCalleeMutArgs(callee: &FnInfo, args: &List<List<Token>>, escaped: HashS
     };
     return out;
 };
-fn pushDefOp(defs: &mut HashMap<Int, List<List<Token>>>, d: Int, op: List<Token>) -> Int ~ {
-    dIdx = defs.lookupIndex(&d);
-    if dIdx >= 0 {
-        (*defs.valueMutAt(dIdx)).push(op);
-    } else {
-        defs.insert(d, [op]);
-    };
-    return 0;
-};
-fn pushStringMapEntry(m: &mut HashMap<String, List<String>>, k: String, v: String) -> Int ~ {
-    idx = m.lookupIndex(&k);
-    if idx >= 0 {
-        (*m.valueMutAt(idx)).push(v);
-    } else {
-        m.insert(k, [v]);
-    };
-    return 0;
-};
 fn localTerminationTargets(allFns: &FnTable, fnInfo: &FnInfo, local: Int) -> TargetsResult ~ {
     let defs: HashMap<Int, List<List<Token>>> = HashMap::new();
     let badDef: HashSet<Int> = HashSet::new();
@@ -999,7 +1082,8 @@ fn localTerminationTargets(allFns: &FnTable, fnInfo: &FnInfo, local: Int) -> Tar
                     if wordIs(line, 2, "use") {
                         oe = operandEnd(line, 3);
                         op = sliceTokens(line, 3, oe);
-                        dDef = pushDefOp(&mut defs, d, op);
+                        cur = defs.lookup(&d, emptyOpList());
+                        p4t0 = cur; p4t0.push(op); defs.insert(d, p4t0);
                     } else {
                         badDef.insert(d);
                     };
@@ -1040,7 +1124,7 @@ fn localTerminationTargets(allFns: &FnTable, fnInfo: &FnInfo, local: Int) -> Tar
     };
 
     seen = HashSet::new();
-    let targets: HashSet<String> = HashSet::new();
+    targets = HashSet::new();
     todo = [local];
     while size(&todo) > 0 ~ {
         l = get(&todo, size(&todo) - 1);
@@ -1056,8 +1140,7 @@ fn localTerminationTargets(allFns: &FnTable, fnInfo: &FnInfo, local: Int) -> Tar
                 if wi < size(wRef) {
                     op = &get(*wRef, wi);
                     if wordIs(op, 0, "const") && wordIs(op, 1, "fn") {
-                        tn = textStrAt(op, 2);
-                        targets.insertBorrowed(&tn);
+                        targets.insert(textAt(op, 2));
                     } else {
                         ol = operandLocalTok(op);
                         if (ol is Option::None) { return TargetsResult { ok: false, targets: HashSet::new() }; };
@@ -1091,7 +1174,7 @@ fn functionShapeKey(fnInfo: &FnInfo) -> String ~ {
 fn fnTypeShapeKey(ty: &List<Token>) -> String ~ {
     start = 0;
     tag0 = textStrAt(ty, 0);
-    if isClosureTypeTag(tag0) { start = 1; };
+    if isClosureTypeTag(&tag0) { start = 1; };
     if !wordIs(ty, start, "fn") && !wordIs(ty, start, "fnc") { return String::new(); };
     argc = numberAt(ty, start + 1);
     if argc < 0 { return String::new(); };
@@ -1099,13 +1182,13 @@ fn fnTypeShapeKey(ty: &List<Token>) -> String ~ {
     p = start + 2;
     for i in 0..argc {
         e = typeEnd(ty, p);
-        if e >= p { for k in p..e { tk = textStrAt(ty, k); d0 = out.pushStrView(tk); d1 = out.pushStrView(" "); }; };
+        if e >= p { for k in p..e { tk = textStrAt(ty, k); d0 = out.pushStrView(&tk); d1 = out.pushStrView(" "); }; };
         d2 = out.pushStrView("|");
         p = e;
     };
     re = typeEnd(ty, p);
     d3 = out.pushStrView("->");
-    if re >= p { for k in p..re { tk = textStrAt(ty, k); d4 = out.pushStrView(tk); d5 = out.pushStrView(" "); }; };
+    if re >= p { for k in p..re { tk = textStrAt(ty, k); d4 = out.pushStrView(&tk); d5 = out.pushStrView(" "); }; };
     return out;
 };
 fn boxedKey(mode: ClosureMode, sig: &List<Token>) -> String ~ {
@@ -1114,11 +1197,8 @@ fn boxedKey(mode: ClosureMode, sig: &List<Token>) -> String ~ {
     return prefix;
 };
 fn boxedLoanCallSite(ty: &List<Token>) -> BoxedLoanInfo ~ {
-    if isSharedRefAt(ty, 0) {
-        ia = refInnerAt(ty, 0);
-        if wordIs(ty, ia, "closure") {
-            return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, ia + 1, size(ty)) };
-        };
+    if wordIs(ty, 0, "ref") && wordIs(ty, 1, "closure") {
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, size(ty)) };
     };
     if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closure") {
         return BoxedLoanInfo { found: true, mode: ClosureMode::Ref, signature: sliceTokens(ty, 2, size(ty)) };
@@ -1126,14 +1206,91 @@ fn boxedLoanCallSite(ty: &List<Token>) -> BoxedLoanInfo ~ {
     if wordIs(ty, 0, "mutref") && wordIs(ty, 1, "closuremut") {
         return BoxedLoanInfo { found: true, mode: ClosureMode::Mut, signature: sliceTokens(ty, 2, size(ty)) };
     };
-    owner = boxedLoan(ty);
-    if owner.found && closureModeConsumes(owner.mode) { return owner; };
+    if wordIs(ty, 0, "closureonce") {
+        return BoxedLoanInfo { found: true, mode: ClosureMode::Once, signature: sliceTokens(ty, 1, size(ty)) };
+    };
     return BoxedLoanInfo { found: false, mode: ClosureMode::Ref, signature: [] };
 };
-fn indirectTargetsOfFn(allFns: &FnTable, fnNames: &List<String>, boxedTaken: &HashMap<String, List<String>>, addrTaken: &HashMap<String, List<String>>, f: &FnInfo) -> List<String> ~ {
+fn typeNamedInstance(ty: &List<Token>) -> String ~ {
+    p = 0;
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") || wordIs(ty, 0, "sref") { p = 1; };
+    if wordIs(ty, p, "named") && p + 1 < size(ty) {
+        return instanceNameAt(ty, p);
+    };
+    return String::new();
+};
+fn traceDirectSlotFieldKeyInBlock(blk: &FullBlock, beforeIdx: Int, calleeLoc: Int) -> String ~ {
+    cur = calleeLoc;
+    si = beforeIdx;
+    if si >= size(&blk.lines) { si = size(&blk.lines) - 1; };
+    while si >= 0 [{ affirm si < size(blk.lines); }] ~ {
+        row = get(&blk.lines, si);
+        if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0 - 1) = cur {
+            if wordIs(row, 2, "use") {
+                srcO = operandLocalAt(row, 3);
+                if srcO is Option::Some { cur = (srcO as Option::Some).value; } else { return String::new(); };
+            } else if wordIs(row, 2, "readfield") {
+                opEnd = operandEnd(row, 3);
+                if opEnd >= 0 && opEnd + 1 < size(row) {
+                    sfF = textAt(row, opEnd + 1);
+                    return textAt(row, opEnd).concatStr(".").concat(&sfF);
+                };
+                return String::new();
+            } else {
+                return String::new();
+            };
+        };
+        si = si - 1;
+    };
+    return String::new();
+};
+fn indirectTargetsOfFn(allFns: &FnTable, fnNames: &List<String>, boxedTaken: &HashMap<String, List<String>>, addrTaken: &HashMap<String, List<String>>, dropTaken: &HashMap<String, List<String>>, slotTaken: &HashMap<String, List<String>>, f: &FnInfo) -> List<String> ~ {
     ind = [];
     let indSet: HashSet<String> = HashSet::new();
+    hasDropTaken = dropTaken.size() > 0;
     for blk in &f.blocks {
+        if hasDropTaken {
+            for row in &blk.lines {
+                if wordIs(row, 0, "assign") && wordIs(row, 2, "listop") && wordIs(row, 3, "dynDropOwned") {
+                    tOpAt = operandEnd(row, 5);
+                    tblLocO = if tOpAt >= 0 { operandLocalAt(row, tOpAt) } else { Option::None };
+                    matchedSpecific = false;
+                    if tblLocO is Option::Some {
+                        tTyO = localTypeOf(f, (tblLocO as Option::Some).value);
+                        if tTyO is Option::Some {
+                            tTy = (tTyO as Option::Some).value;
+                            vtInst = typeNamedInstance(&tTy);
+                            if size(&vtInst.bytes) > 0 {
+                                dkIdx = dropTaken.lookupIndex(&vtInst);
+                                if dkIdx >= 0 {
+                                    matchedSpecific = true;
+                                    dkRef = dropTaken.valueRefAt(dkIdx);
+                                    for di in 0..size(dkRef) {
+                                        if di < size(dkRef) {
+                                            dc = &get(*dkRef, di);
+                                            if !HashSet::contains(&indSet, dc) { indSet.insert(clone(*dc)); ind.push(clone(*dc)); };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    if !matchedSpecific {
+                        for dki in 0..dropTaken.size() {
+                            if dki < dropTaken.size() {
+                                dkRef2 = dropTaken.valueRefAt(dki);
+                                for di in 0..size(dkRef2) {
+                                    if di < size(dkRef2) {
+                                        dc2 = &get(*dkRef2, di);
+                                        if !HashSet::contains(&indSet, dc2) { indSet.insert(clone(*dc2)); ind.push(clone(*dc2)); };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
         term = blockTermLine(blk);
         call = parseCallTerm(&term);
         if call.isCall && !call.isDirectFn {
@@ -1151,7 +1308,7 @@ fn indirectTargetsOfFn(allFns: &FnTable, fnNames: &List<String>, boxedTaken: &Ha
                             for bi in 0..size(btRef) {
                                 if bi < size(btRef) {
                                     c = &get(*btRef, bi);
-                                    if indSet.insertBorrowed(c) { ind.push(clone(*c)); };
+                                    if !HashSet::contains(&indSet, c) { indSet.insert(clone(*c)); ind.push(clone(*c)); };
                                 };
                             };
                         };
@@ -1159,19 +1316,39 @@ fn indirectTargetsOfFn(allFns: &FnTable, fnNames: &List<String>, boxedTaken: &Ha
                         ltt = localTerminationTargets(allFns, f, (ol as Option::Some).value);
                         if ltt.ok {
                             for cand in fnNames {
-                                if HashSet::contains(&ltt.targets, cand) && indSet.insertBorrowed(cand) {
+                                if HashSet::contains(&ltt.targets, cand) && !HashSet::contains(&indSet, cand) {
+                                    indSet.insert(clone(cand));
                                     ind.push(clone(cand));
                                 };
                             };
                         } else {
-                            sk = fnTypeShapeKey(&ltTy);
-                            atIdx = addrTaken.lookupIndex(&sk);
-                            if atIdx >= 0 {
-                                atRef = addrTaken.valueRefAt(atIdx);
-                                for ai in 0..size(atRef) {
-                                    if ai < size(atRef) {
-                                        c = &get(*atRef, ai);
-                                        if indSet.insertBorrowed(c) { ind.push(clone(*c)); };
+                            matchedSlot = false;
+                            if slotTaken.size() > 0 && size(&blk.lines) > 1 {
+                                sfKey = traceDirectSlotFieldKeyInBlock(blk, size(&blk.lines) - 2, (ol as Option::Some).value);
+                                if size(&sfKey.bytes) > 0 {
+                                    stIdx = slotTaken.lookupIndex(&sfKey);
+                                    if stIdx >= 0 {
+                                        matchedSlot = true;
+                                        stRef = slotTaken.valueRefAt(stIdx);
+                                        for siT in 0..size(stRef) {
+                                            if siT < size(stRef) {
+                                                cS = &get(*stRef, siT);
+                                                if !HashSet::contains(&indSet, cS) { indSet.insert(clone(*cS)); ind.push(clone(*cS)); };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                            if !matchedSlot {
+                                sk = fnTypeShapeKey(&ltTy);
+                                atIdx = addrTaken.lookupIndex(&sk);
+                                if atIdx >= 0 {
+                                    atRef = addrTaken.valueRefAt(atIdx);
+                                    for ai in 0..size(atRef) {
+                                        if ai < size(atRef) {
+                                            c = &get(*atRef, ai);
+                                            if !HashSet::contains(&indSet, c) { indSet.insert(clone(*c)); ind.push(clone(*c)); };
+                                        };
                                     };
                                 };
                             };
@@ -1196,8 +1373,7 @@ fn rowWritesLocal(row: &List<Token>, loc: Int) -> Bool ~ {
     if wordIs(row, 0, "assign") && wordIs(row, 2, "borrowmut") && integerAt(row, 3).unwrapOr(0 - 1) = loc { return true; };
     return false;
 };
-fn traceStaticDerefInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, loc: Int, mutExposed: &HashSet<Int>) -> Option<Int> ~ {
-    if HashSet::contains(mutExposed, &loc) { return Option::None; };
+fn traceStaticDerefInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, loc: Int) -> Option<Int> ~ {
     si = fromIdx;
     while si >= 0 [{ }] ~ {
         if si < size(&blk.lines) {
@@ -1208,7 +1384,7 @@ fn traceStaticDerefInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, loc: 
                     srcO = operandLocalAt(row, 3);
                     if srcO is Option::Some {
                         srcL = (srcO as Option::Some).value;
-                        if localIsStaticRef(fnInfo, srcL) && !HashSet::contains(mutExposed, &srcL) { return Option::Some { value: srcL }; };
+                        if localIsStaticRef(fnInfo, srcL) { return Option::Some { value: srcL }; };
                     };
                 };
                 return Option::None;
@@ -1218,7 +1394,7 @@ fn traceStaticDerefInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, loc: 
     };
     return Option::None;
 };
-fn traceTableOriginInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, startLoc: Int, mutExposed: &HashSet<Int>) -> DynTableTrace ~ {
+fn traceTableOriginInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, startLoc: Int) -> DynTableTrace ~ {
     cur = startLoc;
     si = fromIdx;
     while si >= 0 [{ }] ~ {
@@ -1228,9 +1404,6 @@ fn traceTableOriginInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, start
                 return DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: si };
             };
             if wordIs(row, 0, "assign") && integerAt(row, 1).unwrapOr(0 - 1) = cur {
-                if HashSet::contains(mutExposed, &cur) {
-                    return DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: si };
-                };
                 if wordIs(row, 2, "use") {
                     srcO = operandLocalAt(row, 3);
                     if srcO is Option::None { return DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: si }; };
@@ -1250,7 +1423,7 @@ fn traceTableOriginInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, start
                     oe = operandEnd(row, 3);
                     fld = textAt(row, oe + 1);
                     // Only peel a parent-table &'static field when reading from a deref of an sref vtable.
-                    parentSrefO = if localIsStaticRef(fnInfo, cur) { traceStaticDerefInBlock(fnInfo, blk, si - 1, srcL, mutExposed) } else { Option::None };
+                    parentSrefO = if localIsStaticRef(fnInfo, cur) { traceStaticDerefInBlock(fnInfo, blk, si - 1, srcL) } else { Option::None };
                     if parentSrefO is Option::Some {
                         cur = (parentSrefO as Option::Some).value;
                     } else {
@@ -1268,11 +1441,8 @@ fn traceTableOriginInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, start
     return DynTableTrace { ok: true, rootLoc: cur, fieldPath: String::new(), readIdx: 0 - 1 };
 };
 struct DynPtrTrace { pub ok: Bool, pub chkIdx: Int, pub tblTrace: DynTableTrace };
-fn traceDynCheckPtrInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, startLoc: Int, mutExposed: &HashSet<Int>) -> DynPtrTrace ~ {
+fn traceDynCheckPtrInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, startLoc: Int) -> DynPtrTrace ~ {
     cur = startLoc;
-    if HashSet::contains(mutExposed, &cur) {
-        return DynPtrTrace { ok: false, chkIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
-    };
     si = fromIdx;
     while si >= 0 [{ }] ~ {
         if si < size(&blk.lines) {
@@ -1287,15 +1457,12 @@ fn traceDynCheckPtrInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, start
                         return DynPtrTrace { ok: false, chkIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
                     };
                     cur = (srcO as Option::Some).value;
-                    if HashSet::contains(mutExposed, &cur) {
-                        return DynPtrTrace { ok: false, chkIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
-                    };
                 } else if wordIs(row, 2, "listop") && wordIs(row, 3, "dynCheckShared") {
                     ops = rvalueOperands(row, 2);
                     if size(&ops) >= 2 {
                         tblO = operandLocalTok(get(&ops, 1));
                         if tblO is Option::Some {
-                            tt = traceTableOriginInBlock(fnInfo, blk, si - 1, (tblO as Option::Some).value, mutExposed);
+                            tt = traceTableOriginInBlock(fnInfo, blk, si - 1, (tblO as Option::Some).value);
                             return DynPtrTrace { ok: tt.ok, chkIdx: si, tblTrace: tt };
                         };
                     };
@@ -1310,11 +1477,8 @@ fn traceDynCheckPtrInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, start
     return DynPtrTrace { ok: false, chkIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
 };
 struct DynSlotTrace { pub ok: Bool, pub slotIdx: Int, pub tblTrace: DynTableTrace };
-fn traceDynSlotFnInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, startLoc: Int, mutExposed: &HashSet<Int>) -> DynSlotTrace ~ {
+fn traceDynSlotFnInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, startLoc: Int) -> DynSlotTrace ~ {
     cur = startLoc;
-    if HashSet::contains(mutExposed, &cur) {
-        return DynSlotTrace { ok: false, slotIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
-    };
     si = fromIdx;
     while si >= 0 [{ }] ~ {
         if si < size(&blk.lines) {
@@ -1329,13 +1493,10 @@ fn traceDynSlotFnInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, startLo
                         return DynSlotTrace { ok: false, slotIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
                     };
                     cur = (srcO as Option::Some).value;
-                    if HashSet::contains(mutExposed, &cur) {
-                        return DynSlotTrace { ok: false, slotIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
-                    };
                 } else if wordIs(row, 2, "readfield") {
                     srcO = operandLocalAt(row, 3);
                     if srcO is Option::Some {
-                        tt = traceTableOriginInBlock(fnInfo, blk, si - 1, (srcO as Option::Some).value, mutExposed);
+                        tt = traceTableOriginInBlock(fnInfo, blk, si - 1, (srcO as Option::Some).value);
                         return DynSlotTrace { ok: tt.ok, slotIdx: si, tblTrace: tt };
                     };
                     return DynSlotTrace { ok: false, slotIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
@@ -1348,315 +1509,230 @@ fn traceDynSlotFnInBlock(fnInfo: &FnInfo, blk: &FullBlock, fromIdx: Int, startLo
     };
     return DynSlotTrace { ok: false, slotIdx: 0 - 1, tblTrace: DynTableTrace { ok: false, rootLoc: 0 - 1, fieldPath: String::new(), readIdx: 0 - 1 } };
 };
-fn rootUnmodifiedBetween(blk: &FullBlock, aIdx: Int, bIdx: Int, rootLoc: Int, mutExposed: &HashSet<Int>) -> Bool ~ {
+fn rootUnmodifiedBetween(blk: &FullBlock, aIdx: Int, bIdx: Int, rootLoc: Int) -> Bool ~ {
     lo = if aIdx < bIdx { aIdx } else { bIdx };
     hi = if aIdx > bIdx { aIdx } else { bIdx };
     if lo < 0 { lo = 0; };
-    rootMut = HashSet::contains(mutExposed, &rootLoc);
     k = lo;
     while k < hi [{ affirm k >= 0; }] shrinks hi - k {
-        if k < size(&blk.lines) {
-            row = get(&blk.lines, k);
-            if rowWritesLocal(row, rootLoc) { return false; };
-            if rootMut && wordIs(row, 0, "assignref") { return false; };
-        };
+        if k < size(&blk.lines) && rowWritesLocal(get(&blk.lines, k), rootLoc) { return false; };
         k = k + 1;
     };
     return true;
 };
-fn dynSlotFieldMatches(dynSlotFields: &HashSet<String>, sname: &String, fname: &String) -> Bool ~ {
-    exact = clone(sname).concatStr("::").concat(fname);
-    if HashSet::contains(dynSlotFields, &exact) { return true; };
-    sb = baseNameView(sname);
-    if sb.bytes.len != size(sname.bytes) {
-        baseKey = sb.concat("::").concat(fname);
-        if HashSet::contains(dynSlotFields, &baseKey) { return true; };
-    };
-    return false;
-};
-fn refStepsTouchDynSlotField(ts: &List<Token>, countPos: Int, dynSlotFields: &HashSet<String>) -> Bool ~ {
-    n = numberAt(ts, countPos);
-    if n <= 0 { return false; };
-    p = countPos + 1;
-    for i in 0..n {
-        if p >= size(ts) { return false; };
-        if wordIs(ts, p, "field") {
-            owner = textAt(ts, p + 1);
-            fld = textAt(ts, p + 2);
-            if dynSlotFieldMatches(dynSlotFields, &owner, &fld) { return true; };
-            p = p + 3;
-        } else if wordIs(ts, p, "index") {
-            oe = operandEnd(ts, p + 1);
-            if oe <= p + 1 { return false; };
-            p = oe;
-        } else if wordIs(ts, p, "tupleindex") || wordIs(ts, p, "asvariant") {
-            p = p + 2;
-        } else if wordIs(ts, p, "deref") {
-            p = p + 1;
-        } else {
-            return false;
+fn rowUsesLocalAsNonCallee(row: &List<Token>, loc: Int) -> Bool ~ {
+    if size(row) < 2 { return false; };
+    if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
+        if (wordIs(row, 2, "takefield") || wordIs(row, 2, "taketupleindex")) && size(row) >= 4 && integerAt(row, 3).unwrapOr(0 - 1) = loc {
+            return true;
         };
-    };
-    return false;
-};
-fn rowReadsAnyLocal(row: &List<Token>, locs: &HashSet<Int>) -> Bool ~ {
-    if locs.size() = 0 { return false; };
-    if wordIs(row, 0, "assign") {
-        if wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut") {
-            r = integerAt(row, 3).unwrapOr(0 - 1);
-            return HashSet::contains(locs, &r);
-        };
-        for op in rvalueOperands(row, 2) {
-            lo = operandLocalTok(&op);
-            if lo is Option::Some && HashSet::contains(locs, &(lo as Option::Some).value) { return true; };
+        k = 2;
+        while k + 1 < size(row) [{ affirm k >= 2; }] shrinks size(row) - k {
+            if (wordIs(row, k, "copy") || wordIs(row, k, "move") || wordIs(row, k, "borrow") || wordIs(row, k, "borrowmut"))
+                && integerAt(row, k + 1).unwrapOr(0 - 1) = loc {
+                return true;
+            };
+            k = k + 1;
         };
         return false;
     };
     if wordIs(row, 0, "assignref") {
-        r = integerAt(row, 1).unwrapOr(0 - 1);
-        if HashSet::contains(locs, &r) { return true; };
-        sc = refStepsContainFn(row, 2);
-        for op in rvalueOperands(row, sc.next) {
-            lo = operandLocalTok(&op);
-            if lo is Option::Some && HashSet::contains(locs, &(lo as Option::Some).value) { return true; };
+        k = 1;
+        while k < size(row) [{ affirm k >= 1; }] shrinks size(row) - k {
+            if k = 1 && integerAt(row, 1).unwrapOr(0 - 1) = loc { return true; };
+            if (wordIs(row, k, "copy") || wordIs(row, k, "move")) && k + 1 < size(row) && integerAt(row, k + 1).unwrapOr(0 - 1) = loc {
+                return true;
+            };
+            k = k + 1;
         };
         return false;
     };
-    if wordIs(row, 0, "switch") {
-        lo = operandLocalAt(row, 1);
-        return lo is Option::Some && HashSet::contains(locs, &(lo as Option::Some).value);
+    if wordIs(row, 0, "call") {
+        call = parseCallTerm(row);
+        for a in &call.args {
+            ao = operandLocalTok(a);
+            if ao is Option::Some && (ao as Option::Some).value = loc { return true; };
+        };
+        return false;
+    };
+    if wordIs(row, 0, "return") || wordIs(row, 0, "switch") || wordIs(row, 0, "branch") {
+        k = 1;
+        while k + 1 < size(row) [{ affirm k >= 1; }] shrinks size(row) - k {
+            if (wordIs(row, k, "copy") || wordIs(row, k, "move")) && integerAt(row, k + 1).unwrapOr(0 - 1) = loc {
+                return true;
+            };
+            k = k + 1;
+        };
     };
     return false;
 };
-fn checkDynSlotCallsInFn(dynSlotFields: &HashSet<String>, fnInfo: &FnInfo) -> String ~ {
-    mutExposed = collectMutExposedLocals(fnInfo);
-    // First pass: collect every local loaded from an erased dyn vtable slot field (and copies of it)
-    // and ensure erased slots NEVER escape (returned, stored, borrowed, passed as args, or used cross-block).
-    let allTainted: HashSet<Int> = HashSet::new();
+fn localUsedInOtherBlock(fnInfo: &FnInfo, skipBlkIdx: Int, loc: Int) -> Bool ~ {
+    for bi in 0..size(&fnInfo.blocks) {
+        if bi != skipBlkIdx && bi < size(&fnInfo.blocks) {
+            blk = &get(fnInfo.blocks, bi);
+            for si in 0..size(&(*blk).lines) {
+                if si < size(&(*blk).lines) {
+                    row = get(&(*blk).lines, si);
+                    if rowUsesLocalAsNonCallee(row, loc) { return true; };
+                    if wordIs(row, 0, "call") {
+                        c = parseCallTerm(row);
+                        co = operandLocalTok(&c.calleeOp);
+                        if co is Option::Some && (co as Option::Some).value = loc { return true; };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn checkDynSlotCallsInFn(dynSlotFields: &HashSet<String>, dynDropFields: &HashSet<String>, dynSlotSigs: &HashSet<String>, fnInfo: &FnInfo) -> String ~ {
     for bi in 0..size(&fnInfo.blocks) {
         if bi < size(&fnInfo.blocks) {
             blk = &get(fnInfo.blocks, bi);
-            let tainted: HashSet<Int> = HashSet::new();
             n = size(&(*blk).lines);
+            let slotLocals: HashSet<Int> = HashSet::new();
             if n > 1 {
-                for si in 0..n - 1 {
+                for si in 0..(n - 1) {
                     row = get(&(*blk).lines, si);
-                    if wordIs(row, 0, "assign") {
-                        d = integerAt(row, 1).unwrapOr(0 - 1);
-                        if wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut") {
-                            if refStepsTouchDynSlotField(row, 4, dynSlotFields) {
-                                return String::fromStr("an erased dyn vtable slot field may not be borrowed by reference; load and call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
-                            };
-                            if rowReadsAnyLocal(row, &tainted) {
-                                return String::fromStr("an erased dyn vtable slot function may not escape; call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
-                            };
-                            tainted.remove(&d);
-                        } else if wordIs(row, 2, "takefield") {
-                            if rowReadsAnyLocal(row, &tainted) {
-                                return String::fromStr("an erased dyn vtable slot function may not escape; call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
-                            };
-                            snameT = textAt(row, 4);
-                            fnameT = textAt(row, 5);
-                            if dynSlotFieldMatches(dynSlotFields, &snameT, &fnameT) {
-                                if d = 0 {
-                                    return String::fromStr("an erased dyn vtable slot function may not be returned in ").concat(&fnInfo.name);
+                    if (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) && (wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut")) {
+                        sp = 5;
+                        if size(row) > 5 {
+                            while sp < size(row) [{ affirm sp >= 5; affirm sp <= size(row); }] shrinks size(row) - sp {
+                                if wordIs(row, sp, "field") && sp + 2 < size(row) {
+                                    ownTokB = textAt(row, sp + 1);
+                                    fldTokB = textAt(row, sp + 2);
+                                    fkB = baseNameOf(&ownTokB).concatStr(".").concat(&fldTokB);
+                                    if HashSet::contains(dynSlotFields, &fkB) || HashSet::contains(dynDropFields, &fkB) {
+                                        return String::fromStr("cannot take reference to dyn vtable slot field in ").concat(&fnInfo.name);
+                                    };
+                                    sp = sp + 3;
+                                } else {
+                                    sp = sp + 1;
                                 };
-                                tainted.insert(d);
-                                allTainted.insert(d);
-                            } else {
-                                tainted.remove(&d);
                             };
-                        } else if wordIs(row, 2, "readfield") {
-                            if rowReadsAnyLocal(row, &tainted) {
-                                return String::fromStr("an erased dyn vtable slot function may not escape; call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
+                        };
+                    } else if (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) && wordIs(row, 2, "readfield") {
+                        dstLoc = integerAt(row, 1).unwrapOr(0 - 1);
+                        opEnd = operandEnd(row, 3);
+                        if dstLoc >= 0 && opEnd >= 0 && opEnd + 1 < size(row) {
+                            ownTokR = textAt(row, opEnd);
+                            fldTokR = textAt(row, opEnd + 1);
+                            fk = baseNameOf(&ownTokR).concatStr(".").concat(&fldTokR);
+                            if HashSet::contains(dynDropFields, &fk) {
+                                return String::fromStr("dyn vtable drop_fn cannot be read directly; only intrinsic::dynDropOwned may invoke it in ").concat(&fnInfo.name);
                             };
-                            oe = operandEnd(row, 3);
-                            sname = textAt(row, oe);
-                            fname = textAt(row, oe + 1);
-                            if dynSlotFieldMatches(dynSlotFields, &sname, &fname) {
-                                if d = 0 {
-                                    return String::fromStr("an erased dyn vtable slot function may not be returned in ").concat(&fnInfo.name);
+                            if HashSet::contains(dynSlotFields, &fk) {
+                                if dstLoc = 0 {
+                                    return String::fromStr("dyn vtable slot function pointer cannot be returned in ").concat(&fnInfo.name);
                                 };
-                                tainted.insert(d);
-                                allTainted.insert(d);
-                            } else {
-                                tainted.remove(&d);
+                                slotLocals.insert(dstLoc);
                             };
-                        } else if wordIs(row, 2, "use") {
-                            srcO = operandLocalAt(row, 3);
-                            if srcO is Option::Some && HashSet::contains(&tainted, &(srcO as Option::Some).value) {
-                                if d = 0 {
-                                    return String::fromStr("an erased dyn vtable slot function may not be returned in ").concat(&fnInfo.name);
+                        };
+                    } else if (wordIs(row, 0, "assign") || wordIs(row, 0, "peek")) && wordIs(row, 2, "takefield") {
+                        dstLocT = integerAt(row, 1).unwrapOr(0 - 1);
+                        if dstLocT >= 0 && size(row) >= 6 {
+                            ownTokT = textAt(row, 4);
+                            fldTokT = textAt(row, 5);
+                            fkT = baseNameOf(&ownTokT).concatStr(".").concat(&fldTokT);
+                            if HashSet::contains(dynDropFields, &fkT) {
+                                return String::fromStr("dyn vtable drop_fn cannot be read directly; only intrinsic::dynDropOwned may invoke it in ").concat(&fnInfo.name);
+                            };
+                            if HashSet::contains(dynSlotFields, &fkT) {
+                                if dstLocT = 0 {
+                                    return String::fromStr("dyn vtable slot function pointer cannot be returned in ").concat(&fnInfo.name);
                                 };
-                                tainted.insert(d);
-                                allTainted.insert(d);
-                            } else {
-                                tainted.remove(&d);
-                            };
-                        } else {
-                            if rowReadsAnyLocal(row, &tainted) {
-                                return String::fromStr("an erased dyn vtable slot function may not escape; call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
-                            };
-                            tainted.remove(&d);
-                        };
-                    } else if wordIs(row, 0, "assignref") {
-                        if refStepsTouchDynSlotField(row, 2, dynSlotFields) || rowReadsAnyLocal(row, &tainted) {
-                            return String::fromStr("an erased dyn vtable slot function may not escape; call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
-                        };
-                    } else if wordIs(row, 0, "peek") {
-                        if (wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut")) && refStepsTouchDynSlotField(row, 4, dynSlotFields) {
-                            return String::fromStr("an erased dyn vtable slot field may not be borrowed by reference; load and call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
-                        };
-                        if wordIs(row, 2, "readfield") {
-                            oeP = operandEnd(row, 3);
-                            snP = textAt(row, oeP);
-                            fnP = textAt(row, oeP + 1);
-                            if dynSlotFieldMatches(dynSlotFields, &snP, &fnP) {
-                                return String::fromStr("an erased dyn vtable slot field may not be peeked by reference; load and call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
+                                slotLocals.insert(dstLocT);
                             };
                         };
-                        if wordIs(row, 2, "takefield") {
-                            snPt = textAt(row, 4);
-                            fnPt = textAt(row, 5);
-                            if dynSlotFieldMatches(dynSlotFields, &snPt, &fnPt) {
-                                return String::fromStr("an erased dyn vtable slot field may not be peeked by reference; load and call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
+                    };
+                };
+            };
+            if slotLocals.size() > 0 && n > 1 {
+                changedSl = true;
+                for roundsSl in 0..32 {
+                    if changedSl {
+                        changedSl = false;
+                        for si in 0..(n - 1) {
+                            row = get(&(*blk).lines, si);
+                            if wordIs(row, 0, "assign") && wordIs(row, 2, "use") {
+                                dstLocU = integerAt(row, 1).unwrapOr(0 - 1);
+                                srcOU = operandLocalAt(row, 3);
+                                if dstLocU >= 0 && srcOU is Option::Some {
+                                    srcLocU = (srcOU as Option::Some).value;
+                                    if HashSet::contains(&slotLocals, &srcLocU) {
+                                        if dstLocU = 0 {
+                                            return String::fromStr("dyn vtable slot function pointer cannot be returned in ").concat(&fnInfo.name);
+                                        };
+                                        if slotLocals.insert(dstLocU) { changedSl = true; };
+                                    };
+                                };
                             };
                         };
-                        if rowReadsAnyLocal(row, &tainted) {
-                            return String::fromStr("an erased dyn vtable slot function may not escape; call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
+                    };
+                };
+            };
+            if slotLocals.size() > 0 {
+                if n > 1 {
+                    for si in 0..(n - 1) {
+                        row = get(&(*blk).lines, si);
+                        isPureUseCopy = wordIs(row, 0, "assign") && wordIs(row, 2, "use");
+                        if !isPureUseCopy {
+                            for sli in 0..slotLocals.size() {
+                                if sli < slotLocals.size() {
+                                    slv = *slotLocals.elementRef(sli);
+                                    if rowUsesLocalAsNonCallee(row, slv) {
+                                        return String::fromStr("a dyn vtable slot may only be called directly with the pointer returned by intrinsic::dynCheckShared for the same table in ").concat(&fnInfo.name);
+                                    };
+                                };
+                            };
                         };
-                    } else if rowReadsAnyLocal(row, &tainted) {
-                        return String::fromStr("an erased dyn vtable slot function may not escape; call it directly with intrinsic::dynCheckShared in ").concat(&fnInfo.name);
+                    };
+                };
+                for sli in 0..slotLocals.size() {
+                    if sli < slotLocals.size() {
+                        slv = *slotLocals.elementRef(sli);
+                        if localUsedInOtherBlock(fnInfo, bi, slv) || (n > 0 && rowUsesLocalAsNonCallee(get(&(*blk).lines, n - 1), slv)) {
+                            return String::fromStr("a dyn vtable slot may only be called directly with the pointer returned by intrinsic::dynCheckShared for the same table in ").concat(&fnInfo.name);
+                        };
                     };
                 };
             };
             if n > 0 {
                 term = get(&(*blk).lines, n - 1);
-                if wordIs(term, 0, "call") {
-                    call = parseCallTerm(term);
-                    if call.isCall {
-                        for a in &call.args {
-                            ao = operandLocalTok(a);
-                            if ao is Option::Some && HashSet::contains(&tainted, &(ao as Option::Some).value) {
-                                return String::fromStr("an erased dyn vtable slot function may not be passed as an argument in ").concat(&fnInfo.name);
-                            };
-                        };
-                        if !call.isDirectFn {
-                            calleeLocO = operandLocalTok(&call.calleeOp);
-                            if calleeLocO is Option::Some {
-                                calleeLoc = (calleeLocO as Option::Some).value;
-                                if HashSet::contains(&tainted, &calleeLoc) {
-                                    if size(&call.args) < 1 {
-                                        return String::fromStr("dyn vtable slot call missing receiver in ").concat(&fnInfo.name);
-                                    };
-                                    arg0LocO = operandLocalTok(get(&call.args, 0));
-                                    if arg0LocO is Option::None {
-                                        return String::fromStr("a dyn vtable slot may only be called with a pointer from intrinsic::dynCheckShared in ").concat(&fnInfo.name);
-                                    };
-                                    ptrTr = traceDynCheckPtrInBlock(fnInfo, blk, n - 2, (arg0LocO as Option::Some).value, &mutExposed);
-                                    fnTr = traceDynSlotFnInBlock(fnInfo, blk, n - 2, calleeLoc, &mutExposed);
-                                    if !ptrTr.ok || !fnTr.ok
-                                        || ptrTr.tblTrace.rootLoc != fnTr.tblTrace.rootLoc
-                                        || ptrTr.tblTrace.fieldPath != fnTr.tblTrace.fieldPath
-                                        || !rootUnmodifiedBetween(blk, ptrTr.tblTrace.readIdx, fnTr.tblTrace.readIdx, ptrTr.tblTrace.rootLoc, &mutExposed)
-                                        || !rootUnmodifiedBetween(blk, ptrTr.chkIdx, fnTr.slotIdx, ptrTr.tblTrace.rootLoc, &mutExposed) {
-                                        return String::fromStr("a dyn vtable slot may only be called with the pointer returned by intrinsic::dynCheckShared for the same table in ").concat(&fnInfo.name);
-                                    };
+                call = parseCallTerm(term);
+                if call.isCall && !call.isDirectFn {
+                    calleeLocO = operandLocalTok(&call.calleeOp);
+                    if calleeLocO is Option::Some {
+                        calleeLoc = (calleeLocO as Option::Some).value;
+                        mustCheck = HashSet::contains(&slotLocals, &calleeLoc);
+                        if !mustCheck && dynSlotSigs.size() > 0 {
+                            ctO = localTypeOf(fnInfo, calleeLoc);
+                            if ctO is Option::Some {
+                                ct = (ctO as Option::Some).value;
+                                if isDynSharedSlotFnType(&ct) {
+                                    sk = fnTypeShapeKey(&ct);
+                                    if HashSet::contains(dynSlotSigs, &sk) { mustCheck = true; };
                                 };
                             };
                         };
-                    };
-                } else if rowReadsAnyLocal(term, &tainted) {
-                    return String::fromStr("an erased dyn vtable slot function may not escape in ").concat(&fnInfo.name);
-                };
-            };
-        };
-    };
-    // Pass 2: track intra-block taint statement-by-statement so any cross-block use of a tainted
-    // dyn-slot local (including `g = f; f = (*vt).f;` before `f` is reloaded in the block) is rejected.
-    if allTainted.size() > 0 {
-        for bi in 0..size(&fnInfo.blocks) {
-            if bi < size(&fnInfo.blocks) {
-                blk = &get(fnInfo.blocks, bi);
-                let stmtTaint: HashSet<Int> = HashSet::new();
-                n = size(&(*blk).lines);
-                if n > 1 {
-                    for si in 0..n - 1 {
-                        row = get(&(*blk).lines, si);
-                        if wordIs(row, 0, "assign") {
-                            d = integerAt(row, 1).unwrapOr(0 - 1);
-                            if wordIs(row, 2, "readfield") {
-                                if rowReadsAnyLocal(row, &allTainted) {
-                                    return String::fromStr("an erased dyn vtable slot function may not escape across blocks in ").concat(&fnInfo.name);
-                                };
-                                oe2 = operandEnd(row, 3);
-                                sn2 = textAt(row, oe2);
-                                fn2 = textAt(row, oe2 + 1);
-                                if dynSlotFieldMatches(dynSlotFields, &sn2, &fn2) {
-                                    stmtTaint.insert(d);
-                                } else {
-                                    stmtTaint.remove(&d);
-                                };
-                            } else if wordIs(row, 2, "takefield") {
-                                if rowReadsAnyLocal(row, &allTainted) {
-                                    return String::fromStr("an erased dyn vtable slot function may not escape across blocks in ").concat(&fnInfo.name);
-                                };
-                                snT2 = textAt(row, 4);
-                                fnT2 = textAt(row, 5);
-                                if dynSlotFieldMatches(dynSlotFields, &snT2, &fnT2) {
-                                    stmtTaint.insert(d);
-                                } else {
-                                    stmtTaint.remove(&d);
-                                };
-                            } else if wordIs(row, 2, "use") {
-                                so = operandLocalAt(row, 3);
-                                if so is Option::Some {
-                                    sl = (so as Option::Some).value;
-                                    if HashSet::contains(&allTainted, &sl) {
-                                        if !HashSet::contains(&stmtTaint, &sl) {
-                                            return String::fromStr("an erased dyn vtable slot function may not escape across blocks in ").concat(&fnInfo.name);
-                                        };
-                                        stmtTaint.insert(d);
-                                    } else {
-                                        stmtTaint.remove(&d);
-                                    };
-                                } else {
-                                    stmtTaint.remove(&d);
-                                };
-                            } else {
-                                if rowReadsAnyLocal(row, &allTainted) {
-                                    return String::fromStr("an erased dyn vtable slot function may not escape across blocks in ").concat(&fnInfo.name);
-                                };
-                                stmtTaint.remove(&d);
+                        if mustCheck {
+                            if size(&call.args) < 1 {
+                                return String::fromStr("dyn vtable slot call missing receiver in ").concat(&fnInfo.name);
                             };
-                        } else if rowReadsAnyLocal(row, &allTainted) {
-                            return String::fromStr("an erased dyn vtable slot function may not escape across blocks in ").concat(&fnInfo.name);
-                        };
-                    };
-                };
-                if n > 0 {
-                    term = get(&(*blk).lines, n - 1);
-                    if wordIs(term, 0, "call") {
-                        call = parseCallTerm(term);
-                        if call.isCall {
-                            if !call.isDirectFn {
-                                co = operandLocalTok(&call.calleeOp);
-                                if co is Option::Some {
-                                    cl = (co as Option::Some).value;
-                                    if HashSet::contains(&allTainted, &cl) && !HashSet::contains(&stmtTaint, &cl) {
-                                        return String::fromStr("a dyn vtable slot may only be called with the pointer returned by intrinsic::dynCheckShared for the same table in ").concat(&fnInfo.name);
-                                    };
-                                };
+                            arg0LocO = operandLocalTok(get(&call.args, 0));
+                            if arg0LocO is Option::None {
+                                return String::fromStr("a dyn vtable slot may only be called with a pointer from intrinsic::dynCheckShared in ").concat(&fnInfo.name);
                             };
-                            for a in &call.args {
-                                ao = operandLocalTok(a);
-                                if ao is Option::Some && HashSet::contains(&allTainted, &(ao as Option::Some).value) {
-                                    return String::fromStr("an erased dyn vtable slot function may not be passed as an argument in ").concat(&fnInfo.name);
-                                };
+                            ptrTr = traceDynCheckPtrInBlock(fnInfo, blk, n - 2, (arg0LocO as Option::Some).value);
+                            fnTr = traceDynSlotFnInBlock(fnInfo, blk, n - 2, calleeLoc);
+                            if !ptrTr.ok || !fnTr.ok
+                                || ptrTr.tblTrace.rootLoc != fnTr.tblTrace.rootLoc
+                                || ptrTr.tblTrace.fieldPath != fnTr.tblTrace.fieldPath
+                                || !rootUnmodifiedBetween(blk, ptrTr.tblTrace.readIdx, fnTr.tblTrace.readIdx, ptrTr.tblTrace.rootLoc)
+                                || !rootUnmodifiedBetween(blk, ptrTr.chkIdx, fnTr.slotIdx, ptrTr.tblTrace.rootLoc) {
+                                return String::fromStr("a dyn vtable slot may only be called with the pointer returned by intrinsic::dynCheckShared for the same table in ").concat(&fnInfo.name);
                             };
                         };
-                    } else if rowReadsAnyLocal(term, &allTainted) {
-                        return String::fromStr("an erased dyn vtable slot function may not escape across blocks in ").concat(&fnInfo.name);
                     };
                 };
             };
@@ -1666,18 +1742,39 @@ fn checkDynSlotCallsInFn(dynSlotFields: &HashSet<String>, fnInfo: &FnInfo) -> St
 };
 fn checkProgramDynSlotCalls(allFns: &FnTable, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
     let dynSlotFields: HashSet<String> = HashSet::new();
+    let dynDropFields: HashSet<String> = HashSet::new();
+    let dynSlotSigs: HashSet<String> = HashSet::new();
     for conv in conversions {
-        if !conv.isBoxed && size(&conv.dynSlotField.bytes) > 0 {
-            dynSlotFields.insertBorrowed(&conv.dynSlotField);
+        if !conv.isBoxed && size(&conv.vtableField.bytes) > 0 {
+            if size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("DROP:") {
+                barAt = conv.vtableField.find(toByte(124), 5);
+                if barAt >= 5 && barAt + 1 < size(&conv.vtableField.bytes) {
+                    dynDropFields.insert(conv.vtableField.sub(barAt + 1, size(&conv.vtableField.bytes)).toString());
+                };
+            } else if size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("NOOP:") {
+                dynDropFields.insert(conv.vtableField.sub(5, size(&conv.vtableField.bytes)).toString());
+            } else if size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("SLOT:") {
+                barAtS = conv.vtableField.find(toByte(124), 5);
+                if barAtS >= 5 && barAtS + 1 < size(&conv.vtableField.bytes) {
+                    dynSlotFields.insert(conv.vtableField.sub(barAtS + 1, size(&conv.vtableField.bytes)).toString());
+                };
+            } else {
+                dynSlotFields.insert(clone(conv.vtableField));
+            };
+        } else if !conv.isBoxed && isDynSharedSlotFnType(&conv.targetType) {
+            if dynCalleeReceiverType(allFns, &conv.name) is Option::Some {
+                sk = fnTypeShapeKey(&conv.targetType);
+                if size(&sk.bytes) > 0 { dynSlotSigs.insert(sk); };
+            };
         };
     };
-    if dynSlotFields.size() = 0 { return String::new(); };
-    mErr = checkDynSlotCallsInFn(&dynSlotFields, mainInfo);
+    if dynSlotFields.size() = 0 && dynDropFields.size() = 0 && dynSlotSigs.size() = 0 { return String::new(); };
+    mErr = checkDynSlotCallsInFn(&dynSlotFields, &dynDropFields, &dynSlotSigs, mainInfo);
     if size(&mErr.bytes) > 0 { return mErr; };
     for name in fnNames {
         fi = fnTableIndex(allFns, name);
         if fi >= 0 && fi < size(&allFns.items) {
-            fErr = checkDynSlotCallsInFn(&dynSlotFields, &get(allFns.items, fi));
+            fErr = checkDynSlotCallsInFn(&dynSlotFields, &dynDropFields, &dynSlotSigs, &get(allFns.items, fi));
             if size(&fErr.bytes) > 0 { return fErr; };
         };
     };
@@ -1691,26 +1788,51 @@ fn indirectCycleWithMainClones(storage: &StorageInfo, table: &TypeTable, cloneBy
 fn indirectCycleWithMainCore(withClones: Bool, storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
     let addrTaken: HashMap<String, List<String>> = HashMap::new();
     let boxedTaken: HashMap<String, List<String>> = HashMap::new();
+    let dropTaken: HashMap<String, List<String>> = HashMap::new();
+    let slotTaken: HashMap<String, List<String>> = HashMap::new();
     for conv in conversions {
-        if conv.isBoxed {
+        if !conv.isBoxed && size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("DROP:") {
+            barAt = conv.vtableField.find(toByte(124), 5);
+            if barAt > 5 && barAt < size(&conv.vtableField.bytes) {
+                vtKey = conv.vtableField.sub(5, barAt).toString();
+                curD = dropTaken.lookup(&vtKey, emptyStringList());
+                p4td = curD; p4td.push(clone(conv.name)); dropTaken.insert(vtKey, p4td);
+            };
+        } else if !conv.isBoxed && size(&conv.vtableField.bytes) >= 5 && conv.vtableField.startsWith("SLOT:") {
+            barAtS2 = conv.vtableField.find(toByte(124), 5);
+            if barAtS2 > 5 && barAtS2 < size(&conv.vtableField.bytes) {
+                slKey = conv.vtableField.sub(5, barAtS2).toString();
+                curS = slotTaken.lookup(&slKey, emptyStringList());
+                p4ts = curS; p4ts.push(clone(conv.name)); slotTaken.insert(slKey, p4ts);
+            };
+            tskS = fnTypeShapeKey(&conv.targetType);
+            if size(tskS.bytes) > 0 {
+                curTS = addrTaken.lookup(&tskS, emptyStringList());
+                p4ts2 = curTS; p4ts2.push(clone(conv.name)); addrTaken.insert(tskS, p4ts2);
+            };
+        } else if conv.isBoxed {
             k = boxedKey(conv.mode, &conv.targetType);
-            dBt = pushStringMapEntry(&mut boxedTaken, k, clone(conv.name));
+            bc = boxedTaken.lookup(&k, emptyStringList());
+            p4t1 = bc; p4t1.push(clone(conv.name)); boxedTaken.insert(k, p4t1);
         } else if hasMain && conv.name = mainInfo.name {
             sk = functionShapeKey(mainInfo);
             if size(sk.bytes) > 0 {
-                dAt = pushStringMapEntry(&mut addrTaken, sk, clone(conv.name));
+                cur = addrTaken.lookup(&sk, emptyStringList());
+                p4t2 = cur; p4t2.push(clone(conv.name)); addrTaken.insert(sk, p4t2);
             };
         } else {
             fi = fnTableIndex(allFns, &conv.name);
             if fi >= 0 && fi < size(&allFns.items) {
                 sk = functionShapeKey(&get(allFns.items, fi));
                 if size(sk.bytes) > 0 {
-                    dAt = pushStringMapEntry(&mut addrTaken, sk, clone(conv.name));
+                    cur = addrTaken.lookup(&sk, emptyStringList());
+                    p4t3 = cur; p4t3.push(clone(conv.name)); addrTaken.insert(sk, p4t3);
                 };
             };
             tsk = fnTypeShapeKey(&conv.targetType);
             if size(tsk.bytes) > 0 {
-                dAt = pushStringMapEntry(&mut addrTaken, tsk, clone(conv.name));
+                curT = addrTaken.lookup(&tsk, emptyStringList());
+                p4t4 = curT; p4t4.push(clone(conv.name)); addrTaken.insert(tsk, p4t4);
             };
         };
     };
@@ -1721,13 +1843,13 @@ fn indirectCycleWithMainCore(withClones: Bool, storage: &StorageInfo, table: &Ty
         if hasMain && name = mainInfo.name {
             dEdges = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, mainInfo) } else { callNamesOf(mainInfo) };
             directMap.insert(clone(name), dEdges);
-            indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, mainInfo));
+            indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, mainInfo));
         } else {
             fi = fnTableIndex(allFns, name);
             if fi >= 0 && fi < size(&allFns.items) {
                 dEdges = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, &get(allFns.items, fi)) } else { callNamesOf(&get(allFns.items, fi)) };
                 directMap.insert(clone(name), dEdges);
-                indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &get(allFns.items, fi)));
+                indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, &get(allFns.items, fi)));
             } else {
                 directMap.insert(clone(name), emptyStringList());
                 indirectMap.insert(clone(name), emptyStringList());
@@ -1765,17 +1887,16 @@ fn indirectCycle(allFns: &FnTable, fnNames: &List<String>, conversions: &List<Fn
     return indirectCycleWithMain(allFns, false, &empty, fnNames, conversions);
 };
 fn canReachCombined(directMap: &HashMap<String, List<String>>, indirectMap: &HashMap<String, List<String>>, start: &String, goal: &String) -> Bool ~ {
-    let seen: HashSet<String> = HashSet::new();
+    seen = HashSet::new();
     work = [clone(start)];
     while size(&work) > 0 ~ {
         cur = clone(get(&work, size(&work) - 1));
         work.pop();
         if cur = goal { return true; };
-        if seen.insertBorrowed(&cur) {
-            dIdx = directMap.lookupIndex(&cur);
-            if dIdx >= 0 { work = pushGraphNeighbors(directMap.valueRefAt(dIdx), work); };
-            iIdx = indirectMap.lookupIndex(&cur);
-            if iIdx >= 0 { work = pushGraphNeighbors(indirectMap.valueRefAt(iIdx), work); };
+        if !HashSet::contains(&seen, &cur) {
+            seen.insert(clone(cur));
+            if directMap.contains(&cur) { work = pushGraphNeighbors(directMap.lookupRef(&cur), work); };
+            if indirectMap.contains(&cur) { work = pushGraphNeighbors(indirectMap.lookupRef(&cur), work); };
         };
     };
     return false;
