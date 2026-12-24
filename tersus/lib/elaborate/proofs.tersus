@@ -9,7 +9,7 @@ import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
 import elaborate::records { exprOf, listItems, nameText, namesText, nodeIn, varName };
 import elaborate::refs { callOf };
 import elaborate::state { TyKind, lStatic, isPrimitiveTypeName, intKindOfTy, intKindTy, isPureIntrinsicKey, stubTraitParameter, forwardInProofText, intText, St, TE, Ty, addTy, argAt, arrayTy, beginTry, builtinKindAt, endTry, expect, fail, firstText, freshVar, indexIn, instanceName, isStorageTy, kindOf, listTy, namedTy, normalizeTy, notModelled, nth, parameterOwner, render, simpleTy, sizeConst, storageShape, tyAt, typeError, undoTry, zonk, builtinValueAt, protocolIs, protocolName, floatKindOfTy };
-import elaborate::traits { argListOf, bareRelValue, emptyTemplate, implFunctionName, implFunctionNameStr, implSpecsOf, lookupInheritedDefault, ownerThroughTrait, resolveAssociated, satisfiesExactEq, secondTextOr, substSelfAs, substTraitArgs, templateCall, traitArguments, traitFnName, traitFnOf, traitOwner };
+import elaborate::traits { argListOf, bareRelValue, defaultTemplateCall, emptyTemplate, implFunctionName, implFunctionNameStr, implSpecsOf, lookupInheritedDefault, ownerThroughTrait, parseImplFnParts, resolveAssociatedForArgsNoBlankets, satisfiesExactEq, secondTextOr, substSelfAs, substTraitArgs, templateCall, traitArguments, traitFnName, traitFnOf, traitOwner };
 fn proofOf(st: &St, p: Int) -> AstProof ~ {
     node = nodeIn(&st.nodes, p);
     if node is AstNode::Proof { return clone((node as AstNode::Proof).value); };
@@ -509,13 +509,13 @@ fn inferProofOther(st: St, funct: Int, args: &List<Int>) -> St ~ {
             };
             if x.kind = TyKind::Named && !isStorageTy(&st, unrefOf(st, st.ty)) {
                 owner = clone(x.name);
-                st = resolveAssociated(st, &owner, &fname);
+                st = resolveAssociatedForArgsNoBlankets(st, &owner, &fname, &argTys);
                 if st.status != 0 { return st; };
                 return ghostCall(st, 0 - 1, firstText(&st.names), &argTys, &argNodes);
             };
             if x.kind = TyKind::Param && st.defChecking && !stubTraitParameter(&st, &x.name) {
                 powner = parameterOwner(&x.name);
-                st = resolveAssociated(st, &powner, &fname);
+                st = resolveAssociatedForArgsNoBlankets(st, &powner, &fname, &argTys);
                 if st.status != 0 { return st; };
                 return ghostCall(st, 0 - 1, firstText(&st.names), &argTys, &argNodes);
             };
@@ -906,7 +906,7 @@ fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~
             return ghostCall(st, funct, implFunctionName(&owner, &spec, &function), &argTys, &argNodes);
         };
         if HashMap::contains(&st.types, &path) || HashMap::contains(&st.generics, &path) || isPrimitiveTypeName(&path) {
-            st = resolveAssociated(st, &path, &function);
+            st = resolveAssociatedForArgsNoBlankets(st, &path, &function, &argTys);
             if st.status != 0 { return st; };
             return ghostCall(st, funct, firstText(&st.names), &argTys, &argNodes);
         };
@@ -1030,11 +1030,38 @@ fn templateProofCall(st: St, name: String, argTys: &List<Int>, argNodes: &List<I
     st = emitFApp(st, st.nid, &all);
     st.ty = t; return st;
 };
+fn defaultTemplateProofCall(st: St, defName: String, owner: &String, traitSpec: &String, argTys: &List<Int>, argNodes: &List<Int>) -> St ~ {
+    tmIdx = st.templates.lookupIndex(&defName);
+    tm = if tmIdx >= 0 { clone(*st.templates.valueRefAt(tmIdx)) } else { emptyTemplate() };
+    st = wrapProofParamLifetimes(st, argTys, argNodes, &tm.ptys);
+    effArgTys = clone(st.te.types);
+    st = zeroArguments(st, &effArgTys);
+    fakes = clone(st.tes);
+    st = defaultTemplateCall(st, defName, owner, traitSpec, &fakes);
+    if st.status != 0 { return st; };
+    t = teHead(&st.te);
+    call = callOf(st, st.te.node);
+    instance = varName(st, call.head);
+    st = sizeProofs(st, &call.args, size(argTys));
+    all = clone(argNodes);
+    for n in &st.outs { all.push(n); };
+    st = emitATerm(st, instance);
+    st = emitFApp(st, st.nid, &all);
+    st.ty = t; return st;
+};
 fn ghostCall(st: St, funct: Int, name: String, argTys: &List<Int>, argNodes: &List<Int>) -> St ~ {
     // (a function of an impl with bounds, as a trait's function or a method resolves to, is a function with bounds)
     if HashMap::contains(&st.templates, &name) { return templateProofCall(st, name, argTys, argNodes); };
     defName = lookupInheritedDefault(&st, &name);
-    if size(&defName.bytes) > 0 { return templateProofCall(st, defName, argTys, argNodes); };
+    if size(&defName.bytes) > 0 {
+        parts = parseImplFnParts(&name);
+        if size(&parts) = 3 {
+            p0 = get(&parts, 0);
+            p1 = get(&parts, 1);
+            return defaultTemplateProofCall(st, defName, &p0, &p1, argTys, argNodes);
+        };
+        return templateProofCall(st, defName, argTys, argNodes);
+    };
     st = lookupVar(st, &name);
     if st.status != 0 { return st; };
     ft = st.ty;

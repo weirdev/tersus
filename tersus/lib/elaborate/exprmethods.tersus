@@ -6,8 +6,9 @@ import elaborate::expr { borrowTypedPlace, callLocalAllocatorScoped, cloneCall, 
 import elaborate::out { emitExpressions, emitVal, emitVar };
 import elaborate::records { exprOf, isVar, listItems, nameText, varName };
 import elaborate::refs { captureExpression, checkCallWrites, placeForm };
-import elaborate::state { NodeRewrite, St, TE, TyKind, builtinValueAt, copyState, fail, firstText, forwardInProofText, indexIn, isBoxTy, kindOf, nth, ownedParameter, protocolName, rawInstanceName, resolve, storageShape, tyAt, typeError, zonk };
-import elaborate::traits { assocKey, callResolved, implFunctionName, implFunctionNameStr, isClosureExpr, lookupInheritedDefault, ownerOfValue, resolveAssociated, resolveMethodAssociated };
+import elaborate::state { NodeRewrite, St, TE, TyKind, builtinValueAt, copyState, fail, firstText, forwardInProofText, indexIn, indexOfByteIn, isBoxTy, kindOf, nth, ownedParameter, protocolName, rawInstanceName, resolve, storageShape, tyAt, typeError, zonk };
+import elaborate::implchecking { realSizeCount };
+import elaborate::traits { assocKey, callResolved, filterBlanketOrigins, filterConcreteOrigins, implFunctionName, implFunctionNameStr, isClosureExpr, lookupInheritedDefault, ownerOfValue, resolveAssociatedForArgsNoBlankets, resolveMethodAssociatedWith };
 
 fn inferMethodCall(st: St, callNode: Int, target: Int, methodNode: Int, argsNode: Int) -> St ~ {
     mname = nameText(&st.nodes, methodNode);
@@ -109,32 +110,31 @@ fn isInteriorMutElab(st: &St, t0: Int, depth: Int) -> Bool ~ {
     };
     return false;
 };
-fn uniformMethodReceiverKind(st: &St, owner: &String, method: &String) -> (Bool, TyKind) ~ {
+fn hasParameterizedOrigin(origins: &List<String>) -> Bool ~ {
+    for i in 0..size(origins) {
+        if i < size(origins) {
+            o = &get(*origins, i);
+            if indexOfByteIn(o, 60) >= 0 { return true; };
+        };
+    };
+    return false;
+};
+fn uniformMethodReceiverKindFor(st: &St, owner: &String, method: &String, cOrigins: &List<String>, bOrigins: &List<String>) -> (Bool, TyKind) ~ {
     hasAny = false;
     rk = TyKind::Invalid;
-    cKey = assocKey(owner, method);
-    cIdx = st.assoc.lookupIndex(&cKey);
-    if cIdx >= 0 {
-        cOrigins = st.assoc.valueRefAt(cIdx);
-        for i in 0..size(*cOrigins) {
-            if i < size(*cOrigins) {
-                cand = implFunctionName(owner, &get(*cOrigins, i), method);
-                k = methodReceiverKind(st, &cand);
-                if !hasAny { hasAny = true; rk = k; } else if k != rk { return (false, TyKind::Invalid); };
-            };
+    for i in 0..size(cOrigins) {
+        if i < size(cOrigins) {
+            cand = implFunctionName(owner, &get(*cOrigins, i), method);
+            k = methodReceiverKind(st, &cand);
+            if !hasAny { hasAny = true; rk = k; } else if k != rk { return (false, TyKind::Invalid); };
         };
     };
     bOwner = String::fromStr("$blanket");
-    bKey = assocKey(&bOwner, method);
-    bIdx = st.assoc.lookupIndex(&bKey);
-    if bIdx >= 0 {
-        bOrigins = st.assoc.valueRefAt(bIdx);
-        for i in 0..size(*bOrigins) {
-            if i < size(*bOrigins) {
-                cand = implFunctionName(&bOwner, &get(*bOrigins, i), method);
-                k = methodReceiverKind(st, &cand);
-                if !hasAny { hasAny = true; rk = k; } else if k != rk { return (false, TyKind::Invalid); };
-            };
+    for i in 0..size(bOrigins) {
+        if i < size(bOrigins) {
+            cand = implFunctionName(&bOwner, &get(*bOrigins, i), method);
+            k = methodReceiverKind(st, &cand);
+            if !hasAny { hasAny = true; rk = k; } else if k != rk { return (false, TyKind::Invalid); };
         };
     };
     return (hasAny, rk);
@@ -210,20 +210,26 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
     st = ownerOfValue(st, &method, receiverTy);
     if st.status != 0 { return st; };
     owner = firstText(&st.names);
-    bMethodKey = assocKey(String::fromStr("$blanket"), &method);
+    bOwnerM = String::fromStr("$blanket");
+    bMethodKey = assocKey(&bOwnerM, &method);
     cMethodKey = assocKey(&owner, &method);
+    cMethodIdx = st.assoc.lookupIndex(&cMethodKey);
+    let rawCOrigins: List<String> = if cMethodIdx >= 0 { clone(*st.assoc.valueRefAt(cMethodIdx)) } else { [] };
     bMethodIdx = st.assoc.lookupIndex(&bMethodKey);
-    hasBlanketM = bMethodIdx >= 0;
-    hasMultiBlanket = bMethodIdx >= 0 && size(st.assoc.valueRefAt(bMethodIdx)) > 1;
-    hasConcreteM = st.assoc.lookupIndex(&cMethodKey) >= 0;
+    let rawBOrigins: List<String> = if bMethodIdx >= 0 { clone(*st.assoc.valueRefAt(bMethodIdx)) } else { [] };
+    preTys = [receiverTy];
+    totalArity = size(args);
+    eligC = filterConcreteOrigins(&st, &owner, &method, &rawCOrigins, totalArity, &preTys, true);
+    eligB = filterBlanketOrigins(&st, &bOwnerM, &method, &rawBOrigins, totalArity, &preTys, true);
+    needTailDisambig = ((size(&eligB) > 0 && size(&eligC) + size(&eligB) > 1) || (size(&eligC) > 1 && hasParameterizedOrigin(&eligC))) && size(args) > 1;
     hasClosureM = false;
-    if hasBlanketM && (hasConcreteM || hasMultiBlanket) && size(args) > 1 {
+    if needTailDisambig && size(args) > 1 {
         for ai in 1..size(args) { if isClosureExpr(&st, get(args, ai)) { hasClosureM = true; }; };
     };
     name = String::new();
     let inferred: List<TE> = [];
-    if hasBlanketM && (hasConcreteM || hasMultiBlanket) && size(args) > 1 && !hasClosureM {
-        (sameRk, rk) = uniformMethodReceiverKind(&st, &owner, &method);
+    if needTailDisambig && !hasClosureM {
+        (sameRk, rk) = uniformMethodReceiverKindFor(&st, &owner, &method, &eligC, &eligB);
         if sameRk {
             // Standard order: auto-borrow receiver and checkCallWrites BEFORE inferring remaining args
             (st, receiver) = autoBorrowMethodReceiver(st, rk, receiverKind, receiverTy, receiver);
@@ -232,22 +238,21 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
             if st.status != 0 { return st; };
             inferred = clone(st.tes);
             argTys = typesHeads(&inferred);
-            st = resolveMethodAssociated(st, &owner, receiverTy, &method, true, &argTys);
+            st = resolveMethodAssociatedWith(st, &owner, receiverTy, &method, &eligC, &eligB, size(&rawCOrigins) > 0, true, totalArity, &argTys, true, true);
             if st.status != 0 { return st; };
             name = firstText(&st.names);
         } else {
-            // Mixed receiver kinds across concrete/blanket candidates: infer arg types and resolve speculatively on specSt so live borrow/write state stays clean
+            // Mixed receiver kinds across eligible candidates: infer arg types and resolve speculatively on specSt so live borrow/write state stays clean
             specSt = copyState(&st);
             specSt = inferDotArgs(specSt, clone(receiver), args, false);
             if specSt.status = 0 {
                 specTys = typesHeads(&specSt.tes);
-                specSt = resolveMethodAssociated(specSt, &owner, receiverTy, &method, true, &specTys);
+                specSt = resolveMethodAssociatedWith(specSt, &owner, receiverTy, &method, &eligC, &eligB, size(&rawCOrigins) > 0, true, totalArity, &specTys, true, true);
             };
             if specSt.status = 0 {
                 name = firstText(&specSt.names);
             } else {
-                let emptyArgTysM: List<Int> = [];
-                st = resolveMethodAssociated(st, &owner, receiverTy, &method, false, &emptyArgTysM);
+                st = resolveMethodAssociatedWith(st, &owner, receiverTy, &method, &eligC, &eligB, size(&rawCOrigins) > 0, true, totalArity, &preTys, true, true);
                 if st.status != 0 { return st; };
                 name = firstText(&st.names);
             };
@@ -258,12 +263,7 @@ fn methodCall(st: St, callNode: Int, method: String, args: &List<Int>) -> St ~ {
             inferred = clone(st.tes);
         };
     } else {
-        if hasBlanketM {
-            let emptyArgTys2: List<Int> = [];
-            st = resolveMethodAssociated(st, &owner, receiverTy, &method, false, &emptyArgTys2);
-        } else {
-            st = resolveAssociated(st, &owner, &method);
-        };
+        st = resolveMethodAssociatedWith(st, &owner, receiverTy, &method, &rawCOrigins, &rawBOrigins, size(&rawCOrigins) > 0, true, totalArity, &preTys, true, true);
         if st.status != 0 { return st; };
         name = firstText(&st.names);
         (st, receiver) = autoBorrowMethodReceiver(st, methodReceiverKind(&st, &name), receiverKind, receiverTy, receiver);
@@ -299,6 +299,7 @@ fn methodReceiverKind(st: &St, name: &String) -> TyKind ~ {
     tmIdx = st.templates.lookupIndex(name);
     if tmIdx >= 0 {
         tmRef = st.templates.valueRefAt(tmIdx);
+        if size(&(*tmRef).ptys) - realSizeCount(&(*tmRef).sizes) < 1 { return TyKind::Invalid; };
         return kindOf(st, resolve(st, nth(&(*tmRef).ptys, 0)));
     };
     defName = lookupInheritedDefault(st, name);
@@ -306,13 +307,18 @@ fn methodReceiverKind(st: &St, name: &String) -> TyKind ~ {
         dmIdx = st.templates.lookupIndex(&defName);
         if dmIdx >= 0 {
             dmRef = st.templates.valueRefAt(dmIdx);
+            if size(&(*dmRef).ptys) - realSizeCount(&(*dmRef).sizes) < 1 { return TyKind::Invalid; };
             return kindOf(st, resolve(st, nth(&(*dmRef).ptys, 0)));
         };
     };
     ft = HashMap::lookup(&st.fns, name, 0 - 1);
     x = tyAt(st, resolve(st, ft));
-    if x.kind = TyKind::Forall { x = tyAt(st, resolve(st, nth(&x.args, 0))); };
-    if x.kind != TyKind::Fn || size(x.args) < 2 { return TyKind::Invalid; };
+    nRealSz = 0;
+    if x.kind = TyKind::Forall {
+        nRealSz = realSizeCount(&x.sizes);
+        x = tyAt(st, resolve(st, nth(&x.args, 0)));
+    };
+    if x.kind != TyKind::Fn || size(x.args) - 1 - nRealSz < 1 { return TyKind::Invalid; };
     return kindOf(st, resolve(st, nth(&x.args, 0)));
 };
 fn throughTraitMethod(st: St, callNode: Int, owner: &String, function: &String, allArgs: &List<Int>) -> St ~ {
@@ -356,7 +362,8 @@ fn cloneMethod(st: St, args: &List<Int>) -> St ~ {
     st = ownerOfValue(st, String::fromStr("clone"), teHead(&receiver));
     if st.status != 0 { return st; };
     owner = firstText(&st.names);
-    st = resolveAssociated(st, &owner, String::fromStr("clone"));
+    cloneArgTys = [teHead(&receiver)];
+    st = resolveAssociatedForArgsNoBlankets(st, &owner, String::fromStr("clone"), &cloneArgTys);
     if st.status != 0 { return st; };
     name = firstText(&st.names);
     input = clone(receiver);
