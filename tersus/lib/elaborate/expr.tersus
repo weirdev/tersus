@@ -1815,6 +1815,10 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
             if isDropImplFn(&st, &resolved) {
                 return typeError(st, catSStr(clone(resolved), " is a drop, which is called where a value goes out of scope, and cannot be used as a function value"));
             };
+            invErrV1 = internalInvCallError(&st, &resolved);
+            if size(&invErrV1.bytes) > 0 {
+                return typeError(st, invErrV1);
+            };
             if st.fnLtRequires.contains(&resolved) || st.fnTyRequires.contains(&resolved) {
                 return typeError(st, catSStr(clone(resolved), " has a lifetime precondition in requires and must be called directly, not used as a function value"));
             };
@@ -1837,6 +1841,10 @@ fn inferVarExpr(st: St, e: Int, n: Int) -> St ~ {
     };
     if isDropImplFn(&st, &name) {
         return typeError(st, catSStr(clone(name), " is a drop, which is called where a value goes out of scope, and cannot be used as a function value"));
+    };
+    invErrV2 = internalInvCallError(&st, &name);
+    if size(&invErrV2.bytes) > 0 {
+        return typeError(st, invErrV2);
     };
     if !inScope(&st, &name) && (st.fnLtRequires.contains(&name) || st.fnTyRequires.contains(&name)) {
         return typeError(st, catSStr(clone(name), " has a lifetime precondition in requires and must be called directly, not used as a function value"));
@@ -3403,33 +3411,46 @@ fn requireBorrowPlace(st: St, place: Int) -> St ~ {
     if placeForm(st, place) { return st; };
     return fail(st, String::fromStr("Type error: & is to a place (a variable, a field of one, an element of one, or through a reference, as in &p.x, &get(xs, 0) or &*r): bind the value to a variable first if it needs borrowing"));
 };
-fn placeMutatesLocalInvField(st: &St, placeT: &TE, e: Int, depth: Int) -> Bool ~ {
-    if depth > 16 || e < 0 { return false; };
-    ex = exprOf(st, e);
-    if ex is AstExpression::TupleIndex {
-        return placeMutatesLocalInvField(st, placeT, (ex as AstExpression::TupleIndex).target, depth + 1);
-    };
-    c = callViewOf(st, e);
-    if c.ok && size(&c.args) >= 1 {
-        if callIsField(&c) && size(&c.args) = 1 {
-            baseNode = nth(&c.args, 0);
-            baseTe = typedChild(st, placeT, baseNode);
-            if baseTe.node >= 0 && size(&baseTe.types) > 0 {
-                bt = resolve(st, teHead(&baseTe));
-                bx = tyAt(st, bt);
-                if (bx.kind = TyKind::Ref || bx.kind = TyKind::MutRef) && size(&bx.args) > 0 {
-                    bt = resolve(st, nth(&bx.args, 0));
-                    bx = tyAt(st, bt);
+fn placeMutatesInvField(st: &St, placeT: &TE, startNode: Int) -> Int ~ {
+    cur = startNode;
+    limit = size(&st.nodes) + 1;
+    steps = 0;
+    while cur >= 0 ~ {
+        if steps >= limit { return 3; };
+        steps = steps + 1;
+        ex = exprOf(st, cur);
+        if ex is AstExpression::TupleIndex {
+            cur = (ex as AstExpression::TupleIndex).target;
+        } else {
+            c = callViewOf(st, cur);
+            if c.ok && size(&c.args) >= 1 {
+                if callIsField(&c) && size(&c.args) = 1 {
+                    baseNode = nth(&c.args, 0);
+                    baseTe = typedChild(st, placeT, baseNode);
+                    if baseTe.node >= 0 && size(&baseTe.types) > 0 {
+                        bt = resolve(st, teHead(&baseTe));
+                        bx = tyAt(st, bt);
+                        if (bx.kind = TyKind::Ref || bx.kind = TyKind::MutRef) && size(&bx.args) > 0 {
+                            bt = resolve(st, nth(&bx.args, 0));
+                            bx = tyAt(st, bt);
+                        };
+                        if bx.kind = TyKind::Named {
+                            if typeHasLocalInvAttr(st, &bx.name) || typeHasLocalInvObsAttr(st, &bx.name) { return 1; };
+                            if typeHasAtomicInvAttr(st, &bx.name) || typeHasAtomicInvObsAttr(st, &bx.name) { return 2; };
+                        };
+                    };
+                    cur = baseNode;
+                } else if callIsCast(&c) || callPrim(&c, AstPrim::DerefOf) || callIsProject(&c) || callPrim(&c, AstPrim::Get) {
+                    cur = nth(&c.args, 0);
+                } else {
+                    return 0;
                 };
-                if bx.kind = TyKind::Named && (typeHasLocalInvAttr(st, &bx.name) || typeHasLocalInvObsAttr(st, &bx.name)) { return true; };
+            } else {
+                return 0;
             };
-            return placeMutatesLocalInvField(st, placeT, baseNode, depth + 1);
-        };
-        if callIsCast(&c) || callPrim(&c, AstPrim::DerefOf) || callIsProject(&c) || callPrim(&c, AstPrim::Get) {
-            return placeMutatesLocalInvField(st, placeT, nth(&c.args, 0), depth + 1);
         };
     };
-    return false;
+    return 0;
 };
 fn borrowTypedPlace(st: St, mutable: Bool, place: Int, placeT: TE) -> St ~ {
     dP4v95 = zonk(&mut st, teHead(&placeT));
@@ -3437,8 +3458,15 @@ fn borrowTypedPlace(st: St, mutable: Bool, place: Int, placeT: TE) -> St ~ {
     pk = kindOf(st, ptz);
     if pk = TyKind::Ref || pk = TyKind::MutRef { return fail(st, String::fromStr("Type error: a reference to a reference is not in the language: write &*r to borrow what a reference is to")); };
     if mutable {
-        if placeMutatesLocalInvField(&st, &placeT, placeT.node, 0) {
+        invMutKind = placeMutatesInvField(&st, &placeT, placeT.node);
+        if invMutKind = 1 {
             return typeError(st, String::fromStr("fields of a local_invariant are immutable and cannot be borrowed with &mut"));
+        };
+        if invMutKind = 2 {
+            return typeError(st, String::fromStr("fields of an atomic_invariant are immutable and cannot be borrowed with &mut"));
+        };
+        if invMutKind = 3 {
+            return typeError(st, String::fromStr("place expression exceeds nesting limit for &mut borrow check"));
         };
         root = placeRoot(st, place);
         if size(root.bytes) > 0 && indexIn(&st.readOnly, &root) >= 0 {
@@ -3970,8 +3998,13 @@ fn inferAssignField(st: St, funct: Int, owner: String, name: String, structExpr:
         dP4v125 = zonk(&mut st, nth(&cxAssign.args, 0));
         cxAssign = tyAt(st, st.ty);
     };
-    if cxAssign.kind = TyKind::Named && (typeHasLocalInvAttr(&st, &cxAssign.name) || typeHasLocalInvObsAttr(&st, &cxAssign.name)) {
-        return typeError(st, catSStr(catStrS("fields of local_invariant ", clone(cxAssign.name)), " are immutable"));
+    if cxAssign.kind = TyKind::Named {
+        if typeHasLocalInvAttr(&st, &cxAssign.name) || typeHasLocalInvObsAttr(&st, &cxAssign.name) {
+            return typeError(st, catSStr(catStrS("fields of local_invariant ", clone(cxAssign.name)), " are immutable"));
+        };
+        if typeHasAtomicInvAttr(&st, &cxAssign.name) || typeHasAtomicInvObsAttr(&st, &cxAssign.name) {
+            return typeError(st, catSStr(catStrS("fields of atomic_invariant ", clone(cxAssign.name)), " are immutable"));
+        };
     };
     f = funct;
     if size(owner.bytes) = 0 && kindOf(st, ty) = TyKind::Named && size(tyAt(st, ty).args) = 0 {
@@ -4119,6 +4152,65 @@ fn mentionsRegionParam(st: &St, t: Int) -> Bool ~ {
     };
     return false;
 };
+fn invariantCtorError(st: &St, base: &String) -> String ~ {
+    if typeHasLocalInvAttr(st, base) {
+        curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
+        curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
+        okNewCtor = curOwnerIdx >= 0 && curRoleIdx >= 0
+            && *st.defState.fnOwnerName.valueRefAt(curOwnerIdx) = *base
+            && st.defState.localInvMethodRole.valueRefAt(curRoleIdx).eqStr("new");
+        if !okNewCtor {
+            return catSStr(clone(*base), " is a local_invariant and cannot be constructed directly; use ::new");
+        };
+    };
+    if typeHasLocalInvObsAttr(st, base) {
+        okObsCtor = false;
+        obsOwnerIdx = st.defState.localInvObsOwner.lookupIndex(base);
+        if obsOwnerIdx >= 0 {
+            invOwner = st.defState.localInvObsOwner.valueRefAt(obsOwnerIdx);
+            curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
+            curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
+            if curOwnerIdx >= 0 && curRoleIdx >= 0
+                && *st.defState.fnOwnerName.valueRefAt(curOwnerIdx) = *invOwner
+                && st.defState.localInvMethodRole.valueRefAt(curRoleIdx).eqStr("observe") {
+                okObsCtor = true;
+            };
+        };
+        if !okObsCtor {
+            return catSStr(clone(*base), " is a local_invariant observation and cannot be constructed directly; use ::observe");
+        };
+    };
+    if typeHasAtomicInvAttr(st, base) {
+        curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
+        curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
+        okAtomCtor = false;
+        if curOwnerIdx >= 0 && curRoleIdx >= 0 && *st.defState.fnOwnerName.valueRefAt(curOwnerIdx) = *base {
+            curRole = st.defState.localInvMethodRole.valueRefAt(curRoleIdx);
+            okAtomCtor = curRole.eqStr("atomicNew") || curRole.eqStr("atomicShare") || curRole.eqStr("atomicAttachShared");
+        };
+        if !okAtomCtor {
+            return catSStr(clone(*base), " is an atomic_invariant and cannot be constructed directly; use ::new or ::share");
+        };
+    };
+    if typeHasAtomicInvObsAttr(st, base) {
+        okAtomObs = false;
+        obsOwnerIdx = st.defState.localInvObsOwner.lookupIndex(base);
+        if obsOwnerIdx >= 0 {
+            invOwner = st.defState.localInvObsOwner.valueRefAt(obsOwnerIdx);
+            curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
+            curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
+            if curOwnerIdx >= 0 && curRoleIdx >= 0
+                && *st.defState.fnOwnerName.valueRefAt(curOwnerIdx) = *invOwner
+                && st.defState.localInvMethodRole.valueRefAt(curRoleIdx).eqStr("atomicObserve") {
+                okAtomObs = true;
+            };
+        };
+        if !okAtomObs {
+            return catSStr(clone(*base), " is an atomic_invariant observation and cannot be constructed directly; use ::observe");
+        };
+    };
+    return String::new();
+};
 fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St ~ {
     name = nameText(&st.nodes, ctor.n);
     fields = namesText(&st.nodes, ctor.fs);
@@ -4131,33 +4223,8 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
     if protocolIs(&st, "DynSharedWitness", &base) {
         return typeError(st, catSStr(clone(base), " cannot be constructed directly; use intrinsic::dynSharedErase"));
     };
-    if typeHasLocalInvAttr(&st, &base) {
-        curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
-        curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
-        okNewCtor = curOwnerIdx >= 0 && curRoleIdx >= 0
-            && *st.defState.fnOwnerName.valueRefAt(curOwnerIdx) = base
-            && st.defState.localInvMethodRole.valueRefAt(curRoleIdx).eqStr("new");
-        if !okNewCtor {
-            return typeError(st, catSStr(clone(base), " is a local_invariant and cannot be constructed directly; use ::new"));
-        };
-    };
-    if typeHasLocalInvObsAttr(&st, &base) {
-        okObsCtor = false;
-        obsOwnerIdx = st.defState.localInvObsOwner.lookupIndex(&base);
-        if obsOwnerIdx >= 0 {
-            invOwner = st.defState.localInvObsOwner.valueRefAt(obsOwnerIdx);
-            curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
-            curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
-            if curOwnerIdx >= 0 && curRoleIdx >= 0
-                && *st.defState.fnOwnerName.valueRefAt(curOwnerIdx) = *invOwner
-                && st.defState.localInvMethodRole.valueRefAt(curRoleIdx).eqStr("observe") {
-                okObsCtor = true;
-            };
-        };
-        if !okObsCtor {
-            return typeError(st, catSStr(clone(base), " is a local_invariant observation and cannot be constructed directly; use ::observe"));
-        };
-    };
+    invCtorErr = invariantCtorError(&st, &base);
+    if size(&invCtorErr.bytes) > 0 { return typeError(st, invCtorErr); };
     st = ctorArgTypes(st, ctor.args);
     ctorArgs = takeTeTypes(&mut st);
     gCtorIdx = st.generics.lookupIndex(&base);
@@ -4448,6 +4515,12 @@ fn typeHasLocalInvAttr(st: &St, name: &String) -> Bool ~ {
 };
 fn typeHasLocalInvObsAttr(st: &St, name: &String) -> Bool ~ {
     return typeHasDeclAttr(st, name, "$localInvariantObs");
+};
+fn typeHasAtomicInvAttr(st: &St, name: &String) -> Bool ~ {
+    return typeHasDeclAttr(st, name, "$atomicInvariant");
+};
+fn typeHasAtomicInvObsAttr(st: &St, name: &String) -> Bool ~ {
+    return typeHasDeclAttr(st, name, "$atomicInvariantObs");
 };
 // A call of a function a bound gives, written as the call of the trait's function (Tr::f), whose signature says what a
 // reference it returns is from
@@ -5116,6 +5189,10 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
         name = varName(st, funct);
         if st.inLocalOpen && !isAllowedInLocalOpen(&st, &name) {
             return typeError(st, catSStr(catStrS("cannot call ", clone(name)), " inside a local(...) invariant block (must be non-reentrant)"));
+        };
+        invErrG = internalInvCallError(&st, &name);
+        if size(&invErrG.bytes) > 0 {
+            return typeError(st, invErrG);
         };
         st = lookupVar(st, &name);
         if st.status != 0 { return st; };
