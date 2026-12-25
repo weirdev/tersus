@@ -1,0 +1,2458 @@
+import std::core::types { Option };
+import data::codec::codec { catStrS, catSStr, Region, Type, catStrings };
+import data::ast::ast { AstAttr, AstAttrArg, AstValue, AstBody, AstExpression, AstTermination, AstValidation, AstRule, AstStatement, AstOptName, AstOptTermination, AstBuiltin, AstRel, AstStatements, AstNode };
+import data::arena::arena { nodeChildren };
+import data::reader::reader { nodeRefs };
+import data::intrinsics::intrinsics { AstPrim, astPrimDeclName };
+import parser::lexer::lexer as lex;
+import parser::syntax::arena { nodeAt, emit, putName, attrsList, putTypeNode, namesList, statementsList, validationsList, proofsList, emptyValidations, emptyProofs };
+import parser::syntax::text { bytesToString, parseNonNegativeStr };
+import parser::syntax::types { typeAnnotation, ghostTypeOf };
+import parser::syntax::syntax { FieldInfo, FlatArmInput, HeaderOut, MatchHead, PredInfo, Res, St, atContextual, atEnd, atKind, atKindAt, castExprOf, cat3, checkpoint, condExpression, containsText, eatKind, exprListIds, exprNode, exprParts, exprVarName, expression, fail, failStr, fieldExprOf, findCtorPath, hasCtor, hasDupStrings, ifLet, isCastTargetNode, letStatement, nameAtOr, nameText, namedTypeOf, nonInfixExpr, ok, parsePattern, parseVariable, primExpr, qualifiedName, relExprOfIdx, removeGenerics, restore, setCtor, setFields, setGenerics, setTypeInfo, shadowCtors, srcLineCol, stmtNode, stringBytes, typeAtOr, valExpr, varExprNode, withPos };
+import parser::syntax::proofs { atermProof, optContract, parseProof, relProofOf, splitAffirm, validationBlock, validationNode, validationStatement, valueBuiltinPrim };
+import parser::syntax::decls { constFnStatements, constStatement, enumStatement, functHeader, functStatement, implStatement, isBuiltinTypeName, signatureNode, statementAssignParts, structFieldsNodes, structStatement, terminationClause, traitStatement };
+
+// ---- statement blocks ----
+fn statementBlock(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    // statements separated by ';', with Marks when locating
+    s = st;
+    out = [];
+    loop = true;
+    while loop ~ {
+        if atEnd(sourceText, s) || atKind(sourceText, s, lex::TokenKind::RBrace) { loop = false; }
+        else {
+            startPos = s.pos;
+            group = statements(sourceText, s); Res { st: resultPartsgroupState, out: resultPartsgroupOk } = group;
+            if resultPartsgroupOk is Option::None { return Res<List<Int>> { st: resultPartsgroupState, out: resultPartsgroupOk }; };
+            resultPartsgroupValue = (resultPartsgroupOk as Option::Some).value;
+            s = resultPartsgroupState;
+            if s.locate {
+                lc = srcLineCol(sourceText, s, startPos);
+                m = emit(s, AstNode::Statement { value: AstStatement::Mark { line: get(lc, 0), col: get(lc, 1) } }); Res { st: resultPartsmState, out: resultPartsmOk } = m;
+                if resultPartsmOk is Option::None { return Res<List<Int>> { st: resultPartsmState, out: Option::None }; };
+                resultPartsmValue = (resultPartsmOk as Option::Some).value;
+                s = resultPartsmState;
+                // the Mark must precede the group in the final list, but nodes are emitted in AstData order:
+                // Haskell's Mark is a statement in the list; its record has no children, so emission order is list order.
+                out.push(resultPartsmValue);
+            };
+            for x in resultPartsgroupValue { out.push(x); };
+            if atKind(sourceText, s, lex::TokenKind::Semi) {
+                while atKind(sourceText, s, lex::TokenKind::Semi) ~ { s.pos = s.pos + 1; };
+            } else { loop = false; };
+        };
+    };
+    return ok(s, out);
+};
+fn curlyBlock(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    s = st;
+    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return failStr(s, "expected {"); };
+    s.pos = s.pos + 1;
+    inner = statementBlock(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+    if resultPartsinnerOk is Option::None { return Res<List<Int>> { st: resultPartsinnerState, out: resultPartsinnerOk }; };
+    resultPartsinnerValue = (resultPartsinnerOk as Option::Some).value;
+    s = resultPartsinnerState;
+    if !atKind(sourceText, s, lex::TokenKind::RBrace) { return failStr(s, "expected }"); };
+    s.pos = s.pos + 1;
+    return ok(s, resultPartsinnerValue);
+};
+fn atImportKeyword(sourceText: &lex::LexedSource, st: &St) -> Bool ~ {
+    return atKind(sourceText, st, lex::TokenKind::KwImport);
+};
+fn parseAttr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    if !atKind(sourceText, &st, lex::TokenKind::At) { return failStr(st, "expected @"); };
+    s = st; s.pos = s.pos + 1;
+    nv = parseVariable(sourceText, s); Res { st: nvState, out: nvOk } = nv;
+    if nvOk is Option::None { return failStr(nvState, "expected an attribute name after @"); };
+    attrName = (nvOk as Option::Some).value;
+    s = nvState;
+    nn = putName(s, attrName); Res { st: nnState, out: nnOk } = nn;
+    if nnOk is Option::None { return Res<Int> { st: nnState, out: Option::None }; };
+    nameId = (nnOk as Option::Some).value;
+    s = nnState;
+    arg = AstAttrArg::NoArg;
+    if atKind(sourceText, &s, lex::TokenKind::LParen) {
+        s.pos = s.pos + 1;
+        if atKind(sourceText, &s, lex::TokenKind::StringLit) || atKind(sourceText, &s, lex::TokenKind::UnterminatedString) {
+            sb = stringBytes(sourceText, s); Res { st: sbState, out: sbOk } = sb;
+            if sbOk is Option::None { return Res<Int> { st: sbState, out: Option::None }; };
+            strText = bytesToString((sbOk as Option::Some).value);
+            sn = putName(sbState, strText); Res { st: snState, out: snOk } = sn;
+            if snOk is Option::None { return Res<Int> { st: snState, out: Option::None }; };
+            s = snState;
+            arg = AstAttrArg::StrArg { v: (snOk as Option::Some).value };
+        } else if atKind(sourceText, &s, lex::TokenKind::Ident) {
+            iv = parseVariable(sourceText, s); Res { st: ivState, out: ivOk } = iv;
+            if ivOk is Option::None { return Res<Int> { st: ivState, out: Option::None }; };
+            inNode = putName(ivState, (ivOk as Option::Some).value); Res { st: inState, out: inOk } = inNode;
+            if inOk is Option::None { return Res<Int> { st: inState, out: Option::None }; };
+            s = inState;
+            arg = AstAttrArg::IdentArg { n: (inOk as Option::Some).value };
+        } else {
+            return failStr(s, "expected a string literal or identifier in attribute argument");
+        };
+        if !atKind(sourceText, &s, lex::TokenKind::RParen) { return failStr(s, "expected ) after attribute argument"); };
+        s.pos = s.pos + 1;
+    };
+    return emit(s, AstNode::Attr { value: AstAttr { n: nameId, arg: arg } });
+};
+fn parseAttrs(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    s = st;
+    out = [];
+    while atKind(sourceText, &s, lex::TokenKind::At) ~ {
+        a = parseAttr(sourceText, s); Res { st: aState, out: aOk } = a;
+        if aOk is Option::None { return Res<List<Int>> { st: aState, out: Option::None }; };
+        s = aState;
+        out.push((aOk as Option::Some).value);
+    };
+    return ok(s, out);
+};
+fn startsAttrDeclAt(sourceText: &lex::LexedSource, pos: Int) -> Bool ~ {
+    match lex::tokKindAt(sourceText, pos) {
+        lex::TokenKind::KwPub => { return startsAttrDeclAt(sourceText, pos + 1); },
+        lex::TokenKind::KwStruct | lex::TokenKind::KwEnum
+        | lex::TokenKind::KwTrait | lex::TokenKind::KwImpl
+        | lex::TokenKind::KwFn | lex::TokenKind::KwExtern
+        | lex::TokenKind::KwBuiltin | lex::TokenKind::KwLinear
+        | lex::TokenKind::KwAxiom | lex::TokenKind::KwProof
+        | lex::TokenKind::KwPred | lex::TokenKind::KwConst => { return true; },
+        lex::TokenKind::KwAsync => {
+            match lex::tokKindAt(sourceText, pos + 1) {
+                lex::TokenKind::KwFn => { return true; },
+                _ => { return false; },
+            };
+        },
+        lex::TokenKind::KwGhost => {
+            match lex::tokKindAt(sourceText, pos + 1) {
+                lex::TokenKind::KwStruct | lex::TokenKind::KwEnum
+                | lex::TokenKind::KwLinear | lex::TokenKind::KwFn => { return true; },
+                _ => { return false; },
+            };
+        },
+        _ => { return false; },
+    };
+};
+fn startsAttrDecl(sourceText: &lex::LexedSource, s: &St) -> Bool ~ {
+    return startsAttrDeclAt(sourceText, s.pos);
+};
+fn makeAsyncAttr(st: St) -> Res<Int> ~ {
+    an = putName(st, String::fromStr("$async")); Res { st: anState, out: anOk } = an;
+    if anOk is Option::None { return Res<Int> { st: anState, out: Option::None }; };
+    return emit(anState, AstNode::Attr { value: AstAttr { n: (anOk as Option::Some).value, arg: AstAttrArg::NoArg } });
+};
+fn statements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    s = st;
+    if atImportKeyword(sourceText, s) || (atKind(sourceText, &s, lex::TokenKind::KwPub) && atKindAt(sourceText, &s, 1, lex::TokenKind::KwImport)) {
+        return failStr(s, "import statements must come before any declaration in a file");
+    };
+    attrIds = [];
+    if atKind(sourceText, &s, lex::TokenKind::At) {
+        pa = parseAttrs(sourceText, s); Res { st: paState, out: paOk } = pa;
+        if paOk is Option::None { return Res<List<Int>> { st: paState, out: Option::None }; };
+        attrIds = (paOk as Option::Some).value;
+        s = paState;
+        if !startsAttrDecl(sourceText, &s) { return failStr(s, "attributes can only be written on declarations"); };
+    };
+    isPubDecl = false;
+    if atKind(sourceText, &s, lex::TokenKind::KwPub) {
+        if !startsAttrDeclAt(sourceText, s.pos + 1) {
+            return failStr(s, "pub can only be written before a declaration");
+        };
+        isPubDecl = true;
+        s.pos = s.pos + 1;
+    };
+    if isPubDecl && atKind(sourceText, &s, lex::TokenKind::KwConst) && !atKindAt(sourceText, &s, 1, lex::TokenKind::KwFn) {
+        cd = constStatement(sourceText, s, true); Res { st: cdState, out: cdOk } = cd;
+        if cdOk is Option::None { return Res<List<Int>> { st: cdState, out: Option::None }; };
+        stmts = [(cdOk as Option::Some).value];
+        if size(attrIds) = 0 { return ok(cdState, stmts); };
+        al = attrsList(cdState, &attrIds); Res { st: alState, out: alOk } = al;
+        if alOk is Option::None { return Res<List<Int>> { st: alState, out: Option::None }; };
+        wrapped = stmtNode(alState, AstStatement::AttrDef { attrs: (alOk as Option::Some).value, s: get(&stmts, 0) });
+        Res { st: wState, out: wOk } = wrapped;
+        if wOk is Option::None { return Res<List<Int>> { st: wState, out: Option::None }; };
+        return ok(wState, [(wOk as Option::Some).value]);
+    };
+    if atKind(sourceText, &s, lex::TokenKind::KwAsync) {
+        if !atKindAt(sourceText, &s, 1, lex::TokenKind::KwFn) {
+            return failStr(s, "async can only be written before fn");
+        };
+        s.pos = s.pos + 1;
+        aa = makeAsyncAttr(s); Res { st: aaState, out: aaOk } = aa;
+        if aaOk is Option::None { return Res<List<Int>> { st: aaState, out: Option::None }; };
+        s = aaState;
+        attrIds.push((aaOk as Option::Some).value);
+    };
+    res = statementsAfterReturn(sourceText, s); Res { st: resState, out: resOk } = res;
+    if resOk is Option::None { return Res<List<Int>> { st: resState, out: Option::None }; };
+    stmts = (resOk as Option::Some).value;
+    if size(attrIds) = 0 { return ok(resState, stmts); };
+    if size(stmts) = 0 { return failStr(resState, "attributes can only be written on declarations"); };
+    al = attrsList(resState, &attrIds); Res { st: alState, out: alOk } = al;
+    if alOk is Option::None { return Res<List<Int>> { st: alState, out: Option::None }; };
+    wrapped = stmtNode(alState, AstStatement::AttrDef { attrs: (alOk as Option::Some).value, s: get(&stmts, 0) });
+    Res { st: wState, out: wOk } = wrapped;
+    if wOk is Option::None { return Res<List<Int>> { st: wState, out: Option::None }; };
+    out = [(wOk as Option::Some).value];
+    i = 1;
+    while i < size(stmts) [{ affirm i >= 1; }] ~ {
+        out.push(get(&stmts, i));
+        i = i + 1;
+    };
+    return ok(wState, out);
+};
+fn statementsAfterReturn(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    s = st;
+    if atKind(sourceText, s, lex::TokenKind::KwMatch) {
+        return matchStatement(sourceText, s);
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwFor) {
+        return forStatement(sourceText, s);
+    };
+    ta = tryTupleAssign(sourceText, s); Res { st: resultPartstaState, out: resultPartstaOk } = ta;
+    if resultPartstaOk is Option::Some { return Res<List<Int>> { st: resultPartstaState, out: resultPartstaOk }; };
+    return statementsAfterTuple(sourceText, resultPartstaState);
+};
+fn statementsAfterTuple(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    s = st;
+    sa = tryStructAssign(sourceText, s); Res { st: resultPartssaState, out: resultPartssaOk } = sa;
+    if resultPartssaOk is Option::Some { return Res<List<Int>> { st: resultPartssaState, out: resultPartssaOk }; };
+    return statementsFinal(sourceText, resultPartssaState);
+};
+fn tryPredStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    save = checkpoint(&st);
+    k = eatKind(sourceText, st, lex::TokenKind::KwPred); Res { st: kState, out: kOk } = k;
+    kVal = (kOk as Option::Some).value;
+    if !kVal { return Res<List<Int>> { st: restore(kState, save), out: Option::None }; };
+    s = kState;
+    v = parseVariable(sourceText, s); Res { st: vState, out: vOk } = v;
+    if vOk is Option::None { return Res<List<Int>> { st: restore(vState, save), out: Option::None }; };
+    vName = (vOk as Option::Some).value;
+    s = vState;
+    if !atKind(sourceText, s, lex::TokenKind::LParen) { return Res<List<Int>> { st: restore(s, save), out: Option::None }; };
+    s.pos = s.pos + 1;
+    params = [];
+    if !atKind(sourceText, s, lex::TokenKind::RParen) {
+        ploop = true;
+        while ploop ~ {
+            w = parseVariable(sourceText, s); Res { st: wState, out: wOk } = w;
+            if wOk is Option::None { return Res<List<Int>> { st: wState, out: Option::None }; };
+            wName = (wOk as Option::Some).value;
+            s = wState;
+            params.push(wName);
+            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { ploop = false; };
+        };
+    };
+    if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
+    s.pos = s.pos + 1;
+    cls = validationBlock(sourceText, s); Res { st: cState, out: cOk } = cls;
+    if cOk is Option::None { return Res<List<Int>> { st: cState, out: Option::None }; };
+    cVal = (cOk as Option::Some).value;
+    s = cState;
+    s.preds.push(PredInfo { name: clone(vName), params: clone(params), clauses: clone(cVal) });
+    pn = putName(s, vName); Res { st: pnState, out: pnOk } = pn;
+    if pnOk is Option::None { return Res<List<Int>> { st: pnState, out: Option::None }; };
+    psn = namesList(pnState, &params); Res { st: psnState, out: psnOk } = psn;
+    if psnOk is Option::None { return Res<List<Int>> { st: psnState, out: Option::None }; };
+    vsn = validationsList(psnState, &cVal); Res { st: vsnState, out: vsnOk } = vsn;
+    if vsnOk is Option::None { return Res<List<Int>> { st: vsnState, out: Option::None }; };
+    pd = stmtNode(vsnState, AstStatement::PredDef { n: (pnOk as Option::Some).value, ps: (psnOk as Option::Some).value, vs: (vsnOk as Option::Some).value });
+    Res { st: pdState, out: pdOk } = pd;
+    if pdOk is Option::None { return Res<List<Int>> { st: pdState, out: Option::None }; };
+    return ok(pdState, [(pdOk as Option::Some).value]);
+};
+
+fn atInvariantDecl<'a>(sourceText: &lex::LexedSource, st: &St, word: Str<'a>) -> Bool ~ {
+    if !atContextual(sourceText, st, word) { return false; };
+    if !atKindAt(sourceText, st, 1, lex::TokenKind::Unknown) { return false; };
+    if !lex::tokIsText(sourceText, st.pos + 1, "_") { return false; };
+    if !atKindAt(sourceText, st, 2, lex::TokenKind::KwInvariant) { return false; };
+    return lex::tokEndAt(sourceText, st.pos) = lex::tokStartAt(sourceText, st.pos + 1)
+        && lex::tokEndAt(sourceText, st.pos + 1) = lex::tokStartAt(sourceText, st.pos + 2);
+};
+// The structs an invariant declaration introduces are known to the rest of the file as if they were written out.
+fn declareInvStruct(st: St, name: String, params: &List<String>, fieldNames: &List<String>, fieldTypes: &List<Type>) -> Res<Int> ~ {
+    s = st;
+    if isBuiltinTypeName(&name) { return fail(s, cat3(clone(name), String::fromStr(" is a builtin type and cannot be a struct name"), String::new())); };
+    if hasDupStrings(fieldNames) { return fail(s, cat3(String::fromStr("Struct "), clone(name), String::fromStr(" repeats a field"))); };
+    if size(params) > 0 { s = setGenerics(s, &name, params); } else { s = removeGenerics(s, &name); };
+    s = shadowCtors(s, &name);
+    s = setCtor(s, &name, fieldNames);
+    variants = [clone(name)];
+    s = setTypeInfo(s, &name, &variants);
+    finfos = [];
+    i = 0;
+    for fname in fieldNames { finfos.push(FieldInfo { name: clone(fname), ty: typeAtOr(fieldTypes, i) }); i = i + 1; };
+    return ok(setFields(s, &name, &finfos), 0);
+};
+// The structs an invariant declaration introduces, in the order the lowering defines them.
+struct InvStructShape { pub name: String, pub generic: Bool, pub fields: List<String>, pub types: List<Type> };
+impl Clone for InvStructShape { };
+fn declareInvariantTypes(st: St, atomic: Bool, shared: Bool, hasStep: Bool, monotonic: Bool, name: &String, params: &List<String>, stateFields: &List<String>, stateTypes: &List<Type>, ctxNames: &List<String>, ctxTypes: &List<Type>) -> Res<Int> ~ {
+    addrTy = Type::TAddr { inner: Box::new(Type::TInt) };
+    blkTy = Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem };
+    ctxFields = [String::fromStr("dummy")];
+    ctxTys = [Type::TInt];
+    for cn in ctxNames { ctxFields.push(clone(cn)); };
+    for ct in ctxTypes { ctxTys.push(clone(ct)); };
+    shapes = [
+        InvStructShape { name: catSStr(clone(name), "State"), generic: true, fields: clone(stateFields), types: clone(stateTypes) },
+        InvStructShape { name: catSStr(clone(name), "Ctx"), generic: true, fields: ctxFields, types: ctxTys }
+    ];
+    invFields = [];
+    invTys = [];
+    if !atomic {
+        invFields.push(String::fromStr("stateWord"));
+        invTys.push(Type::TInt);
+        if monotonic && hasStep {
+            obsIdName = catSStr(clone(name), "ObsId");
+            noArgs = [];
+            shapes.push(InvStructShape { name: clone(obsIdName), generic: false, fields: [String::fromStr("id")], types: [Type::TInt] });
+            shapes.push(InvStructShape { name: catSStr(clone(name), "Obs"), generic: false, fields: [String::fromStr("id"), String::fromStr("minState")], types: [Type::TInt, Type::TInt] });
+            invFields.push(String::fromStr("obsId"));
+            invTys.push(namedTypeOf(&obsIdName, &noArgs));
+        };
+    } else {
+        if monotonic {
+            shapes.push(InvStructShape { name: catSStr(clone(name), "Obs"), generic: false, fields: [String::fromStr("wordAddr"), String::fromStr("minState")], types: [clone(addrTy), Type::TInt] });
+        };
+        invFields.push(String::fromStr("wordAddr"));
+        invTys.push(clone(addrTy));
+        if shared {
+            shapes.push(InvStructShape { name: catSStr(clone(name), "Word"), generic: false, fields: [String::fromStr("dummy"), String::fromStr("wordAddr"), String::fromStr("wordBlk")], types: [Type::TInt, clone(addrTy), clone(blkTy)] });
+            shapes.push(InvStructShape { name: catSStr(clone(name), "WordCtx"), generic: false, fields: [String::fromStr("dummy"), String::fromStr("wordAddr")], types: [Type::TInt, clone(addrTy)] });
+        } else {
+            invFields.push(String::fromStr("wordBlk"));
+            invTys.push(blkTy);
+        };
+    };
+    for cn in ctxNames { invFields.push(clone(cn)); };
+    for ct in ctxTypes { invTys.push(clone(ct)); };
+    shapes.push(InvStructShape { name: clone(name), generic: true, fields: invFields, types: invTys });
+    s = st;
+    noParams = [];
+    for sh in &shapes {
+        r = if sh.generic { declareInvStruct(s, clone(sh.name), params, &sh.fields, &sh.types) } else { declareInvStruct(s, clone(sh.name), &noParams, &sh.fields, &sh.types) };
+        Res { st: ds, out: dOk } = r;
+        if dOk is Option::None { return Res<Int> { st: ds, out: Option::None }; };
+        s = ds;
+    };
+    return ok(s, 0);
+};
+fn validationIsAffirm(st: &St, id: Int) -> Bool ~ {
+    n = nodeAt(st, id);
+    return n is AstNode::Validation && (n as AstNode::Validation).value is AstValidation::ProofAssert;
+};
+// The name bound by `define name = e;`, or empty for any other validation
+fn validationDefineName(st: &St, id: Int) -> String ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Validation) || !((n as AstNode::Validation).value is AstValidation::AssignProofVar) { return String::new(); };
+    return nameText(st, ((n as AstNode::Validation).value as AstValidation::AssignProofVar).n);
+};
+// The name in `rewrite eval name;`, or empty for any other validation
+fn validationEvalName(st: &St, id: Int) -> String ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Validation) || !((n as AstNode::Validation).value is AstValidation::Rewrite) { return String::new(); };
+    r = nodeAt(st, ((n as AstNode::Validation).value as AstValidation::Rewrite).r);
+    if !(r is AstNode::Rule) || !((r as AstNode::Rule).value is AstRule::Eval) { return String::new(); };
+    return nameText(st, ((r as AstNode::Rule).value as AstRule::Eval).n);
+};
+// Whether `id` is `define x = e;` with `e` reading the variable `name` (seen through any nested node).
+fn validationDefineReads(st: &St, id: Int, name: &String) -> Bool ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Validation) || !((n as AstNode::Validation).value is AstValidation::AssignProofVar) { return false; };
+    todo = [((n as AstNode::Validation).value as AstValidation::AssignProofVar).e];
+    while size(&todo) > 0 ~ {
+        cur = get(&todo, size(&todo) - 1);
+        todo.pop();
+        cn = nodeAt(st, cur);
+        if cn is AstNode::Expression && (cn as AstNode::Expression).value is AstExpression::Var {
+            if nameText(st, ((cn as AstNode::Expression).value as AstExpression::Var).n) = *name { return true; };
+        } else {
+            for c in nodeRefs(&cn) { todo.push(c); };
+        };
+    };
+    return false;
+};
+struct InvParam { pub name: String, pub ty: Type, pub isPub: Bool, pub isGhost: Bool };
+impl Clone for InvParam { };
+fn invariantStatement(sourceText: &lex::LexedSource, st: St, atomic: Bool) -> Res<List<Int>> ~ {
+    label = if atomic { String::fromStr("atomic_invariant") } else { String::fromStr("local_invariant") };
+    s = st; s.pos = s.pos + 3;
+    shared = atomic && atContextual(sourceText, &s, "shared");
+    if shared { s.pos = s.pos + 1; };
+    Res { st: nmState, out: nmOk } = parseVariable(sourceText, s);
+    if nmOk is Option::None { return fail(nmState, catStrS("expected ", catSStr(clone(label), " name"))); };
+    invName = (nmOk as Option::Some).value;
+    s = nmState;
+    tparams = [];
+    if atKind(sourceText, &s, lex::TokenKind::Lt) {
+        s.pos = s.pos + 1;
+        tloop = true;
+        while tloop ~ {
+            Res { st: tpState, out: tpOk } = parseVariable(sourceText, s);
+            if tpOk is Option::None { return fail(tpState, catStrS("expected type parameter name in ", clone(label))); };
+            tparams.push((tpOk as Option::Some).value);
+            s = tpState;
+            if atKind(sourceText, &s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { tloop = false; };
+        };
+        if !atKind(sourceText, &s, lex::TokenKind::Gt) { return fail(s, catStrS("expected > closing ", catSStr(clone(label), " type parameters"))); };
+        s.pos = s.pos + 1;
+    };
+    outerParams = clone(s.typeParams);
+    scoped = clone(outerParams);
+    for tp in &tparams { scoped.push(clone(tp)); };
+    s.typeParams = scoped;
+    if !atKind(sourceText, &s, lex::TokenKind::LParen) { return fail(s, catStrS("expected ( after ", catSStr(clone(label), " name"))); };
+    s.pos = s.pos + 1;
+    params = [];
+    if !atKind(sourceText, &s, lex::TokenKind::RParen) {
+        ploop = true;
+        while ploop ~ {
+            isPub = atKind(sourceText, &s, lex::TokenKind::KwPub);
+            if isPub { s.pos = s.pos + 1; };
+            isGhost = atKind(sourceText, &s, lex::TokenKind::KwGhost);
+            if isGhost { s.pos = s.pos + 1; };
+            Res { st: pnState, out: pnOk } = parseVariable(sourceText, s);
+            if pnOk is Option::None { return fail(pnState, catStrS("expected parameter name in ", clone(label))); };
+            s = pnState;
+            if !atKind(sourceText, &s, lex::TokenKind::Colon) { return failStr(s, "expected : after parameter name"); };
+            s.pos = s.pos + 1;
+            Res { st: tyState, out: tyOk } = typeAnnotation(sourceText, s);
+            if tyOk is Option::None { return Res<List<Int>> { st: tyState, out: Option::None }; };
+            ty = (tyOk as Option::Some).value;
+            s = tyState;
+            if isGhost && !ghostTypeOf(clone(ty)) { return fail(s, String::fromStr("ghost is written before a type that is a permission or a ghost type")); };
+            if !atKind(sourceText, &s, lex::TokenKind::Comma) && !atKind(sourceText, &s, lex::TokenKind::RParen) {
+                return fail(s, catStrS("expected , or ) after parameter type in ", clone(label)));
+            };
+            params.push(InvParam { name: (pnOk as Option::Some).value, ty: ty, isPub: isPub, isGhost: isGhost });
+            if atKind(sourceText, &s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { ploop = false; };
+        };
+    };
+    if !atKind(sourceText, &s, lex::TokenKind::RParen) { return fail(s, String::fromStr("expected )")); };
+    s.pos = s.pos + 1;
+    stateParam = String::new();
+    stateOk = false;
+    first = true;
+    stateFields = [];
+    stateTypes = [Type::TInt];
+    ctxNames = [];
+    ctxTypes = [];
+    ctxGhost = [];
+    ghostNames = [];
+    ghostTypes = [];
+    ghostPubs = [];
+    for prm in &params {
+        if first {
+            first = false;
+            stateOk = !prm.isGhost && prm.ty is Type::TInt;
+            stateParam = clone(prm.name);
+        } else if prm.isGhost && !prm.isPub {
+            ghostNames.push(clone(prm.name));
+            ghostTypes.push(clone(prm.ty));
+            ghostPubs.push(false);
+        } else {
+            ctxNames.push(clone(prm.name));
+            ctxTypes.push(clone(prm.ty));
+            ctxGhost.push(prm.isGhost);
+        };
+    };
+    if !stateOk { return fail(s, catSStr(clone(label), " first parameter must be a runtime Int state")); };
+    if !atKind(sourceText, &s, lex::TokenKind::LBrace) { return fail(s, catStrS("expected { for ", catSStr(clone(label), " body"))); };
+    s.pos = s.pos + 1;
+    hasInv = false;
+    hasStep = false;
+    monotonic = false;
+    invIds = [];
+    stepIds = [];
+    bloop = true;
+    while bloop ~ {
+        if atEnd(sourceText, &s) || atKind(sourceText, &s, lex::TokenKind::RBrace) { bloop = false; }
+        else if atKind(sourceText, &s, lex::TokenKind::KwInvariant) {
+            s.pos = s.pos + 1;
+            Res { st: ivState, out: ivOk } = validationBlock(sourceText, s);
+            if ivOk is Option::None { return Res<List<Int>> { st: ivState, out: Option::None }; };
+            invIds = (ivOk as Option::Some).value;
+            hasInv = true;
+            s = ivState;
+            if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
+        } else if atContextual(sourceText, &s, "monotonic") || atContextual(sourceText, &s, "step") {
+            if atContextual(sourceText, &s, "monotonic") { monotonic = true; s.pos = s.pos + 1; };
+            if !atContextual(sourceText, &s, "step") { return failStr(s, "expected step after monotonic"); };
+            s.pos = s.pos + 1;
+            Res { st: spState, out: spOk } = validationBlock(sourceText, s);
+            if spOk is Option::None { return Res<List<Int>> { st: spState, out: Option::None }; };
+            stepIds = (spOk as Option::Some).value;
+            hasStep = true;
+            s = spState;
+            if atKind(sourceText, &s, lex::TokenKind::Semi) { s.pos = s.pos + 1; };
+        } else {
+            return fail(s, catStrS("expected invariant or step inside ", clone(label)));
+        };
+    };
+    if !atKind(sourceText, &s, lex::TokenKind::RBrace) { return fail(s, catStrS("expected } closing ", clone(label))); };
+    s.pos = s.pos + 1;
+    if atomic && (!hasInv || !hasStep) { return failStr(s, "atomic_invariant requires both invariant [{ ... }] and step [{ ... }]"); };
+    if !hasInv { return failStr(s, "local_invariant requires invariant [{ ... }]"); };
+    for sv in &stepIds {
+        if !validationIsAffirm(&s, sv) { return fail(s, catSStr(clone(label), " step clauses must be affirm statements")); };
+    };
+    paramNames = HashSet::new();
+    for prm in &params { paramNames.insert(clone(prm.name)); };
+    for iv in &invIds {
+        if HashSet::contains(&paramNames, &stateParam) && validationDefineReads(&s, iv, &stateParam) {
+            return fail(s, catStrings(catSStr(clone(label), " invariant: a define cannot read the state parameter "), clone(stateParam)));
+        };
+        evalName = validationEvalName(&s, iv);
+        if HashSet::contains(&paramNames, &evalName) {
+            return fail(s, catStrings(catSStr(clone(label), " invariant: rewrite eval cannot name the parameter "), evalName));
+        };
+        defName = validationDefineName(&s, iv);
+        dp = paramNames.remove(&defName);
+    };
+    s.typeParams = outerParams;
+    stateFields.push(clone(stateParam));
+    for cn in &ctxNames { stateFields.push(clone(cn)); };
+    for ct in &ctxTypes { stateTypes.push(clone(ct)); };
+    for gn in &ghostNames { stateFields.push(clone(gn)); };
+    for gt in &ghostTypes { stateTypes.push(clone(gt)); };
+    if hasStep { s.preds.push(PredInfo { name: catStrS("step", clone(invName)), params: [String::fromStr("old"), String::fromStr("new")], clauses: clone(stepIds) }); };
+    Res { st: dtState, out: dtOk } = declareInvariantTypes(s, atomic, shared, hasStep, monotonic, &invName, &tparams, &stateFields, &stateTypes, &ctxNames, &ctxTypes);
+    if dtOk is Option::None { return Res<List<Int>> { st: dtState, out: Option::None }; };
+    s = dtState;
+    Res { st: n1, out: nameOk } = putName(s, &invName);
+    Res { st: n2, out: psOk } = namesList(n1, &tparams);
+    Res { st: n3, out: stateNameOk } = putName(n2, &stateParam);
+    Res { st: n4, out: ctxOk } = structFieldsNodes(n3, &ctxNames, &ctxTypes, &ctxGhost);
+    Res { st: n5, out: ghostsOk } = structFieldsNodes(n4, &ghostNames, &ghostTypes, &ghostPubs);
+    Res { st: n6, out: invOk } = validationsList(n5, &invIds);
+    Res { st: n7, out: stepOk } = validationsList(n6, &stepIds);
+    if nameOk is Option::None || psOk is Option::None || stateNameOk is Option::None || ctxOk is Option::None || ghostsOk is Option::None || invOk is Option::None || stepOk is Option::None {
+        return Res<List<Int>> { st: n7, out: Option::None };
+    };
+    Res { st: n8, out: defOk } = stmtNode(n7, AstStatement::InvariantDef {
+        atomic: atomic, shared: shared, n: (nameOk as Option::Some).value, ps: (psOk as Option::Some).value, state: (stateNameOk as Option::Some).value,
+        ctx: (ctxOk as Option::Some).value, ghosts: (ghostsOk as Option::Some).value, inv: (invOk as Option::Some).value, step: (stepOk as Option::Some).value,
+        hasStep: hasStep, monotonic: monotonic
+    });
+    if defOk is Option::None { return Res<List<Int>> { st: n8, out: Option::None }; };
+    return ok(n8, [(defOk as Option::Some).value]);
+};
+fn statementsFinal(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    s = st;
+    if atInvariantDecl(sourceText, &s, "atomic") { return invariantStatement(sourceText, s, true); };
+    if atInvariantDecl(sourceText, &s, "local") { return invariantStatement(sourceText, s, false); };
+    if atKind(sourceText, s, lex::TokenKind::KwPred) {
+        startPos = s.pos;
+        pr = tryPredStatement(sourceText, s); Res { st: prState, out: prOk } = pr;
+        if prOk is Option::Some { return Res<List<Int>> { st: prState, out: prOk }; };
+        if size(prState.err.bytes) > 0 && prState.pos > startPos {
+            return Res<List<Int>> { st: prState, out: Option::None };
+        };
+        s = prState;
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwAssume) {
+        return assumeStatements(sourceText, s);
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwLinear) {
+        return linearStatements(sourceText, s);
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwGhost) {
+        if atKindAt(sourceText, s, 1, lex::TokenKind::KwStruct) || atKindAt(sourceText, s, 1, lex::TokenKind::KwEnum) || atKindAt(sourceText, s, 1, lex::TokenKind::KwLinear) || atKindAt(sourceText, s, 1, lex::TokenKind::KwFn) {
+            return ghostStatements(sourceText, s);
+        };
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwConst) {
+        if atKindAt(sourceText, s, 1, lex::TokenKind::KwFn) {
+            return constFnStatements(sourceText, s);
+        };
+        cd = constStatement(sourceText, s, false); Res { st: cdState, out: cdOk } = cd;
+        if cdOk is Option::None { return Res<List<Int>> { st: cdState, out: Option::None }; };
+        return ok(cdState, [(cdOk as Option::Some).value]);
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwExtern) {
+        return externStatements(sourceText, s);
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwBuiltin) {
+        return builtinStatements(sourceText, s);
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwAffirm) {
+        v = validationStatement(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+        if resultPartsvOk is Option::None { return Res<List<Int>> { st: resultPartsvState, out: Option::None }; };
+        resultPartsvValue = (resultPartsvOk as Option::Some).value;
+        sp = splitAffirm(resultPartsvState, resultPartsvValue); Res { st: resultPartsspState, out: resultPartsspOk } = sp;
+        if resultPartsspOk is Option::None { return Res<List<Int>> { st: resultPartsspState, out: resultPartsspOk }; };
+        resultPartsspValue = (resultPartsspOk as Option::Some).value;
+        s = resultPartsspState;
+        out = [];
+        for x in resultPartsspValue {
+            w = emit(s, AstNode::Statement { value: AstStatement::ValidationStatement { v: x } }); Res { st: resultPartswState, out: resultPartswOk } = w;
+            if resultPartswOk is Option::None { return Res<List<Int>> { st: resultPartswState, out: Option::None }; };
+            resultPartswValue = (resultPartswOk as Option::Some).value;
+            s = resultPartswState;
+            out.push(resultPartswValue);
+        };
+        return ok(s, out);
+    };
+    one = statement(sourceText, s); Res { st: resultPartsoneState, out: resultPartsoneOk } = one;
+    if resultPartsoneOk is Option::None { return Res<List<Int>> { st: resultPartsoneState, out: Option::None }; };
+    resultPartsoneValue = (resultPartsoneOk as Option::Some).value;
+    return ok(resultPartsoneState, [resultPartsoneValue]);
+};
+fn assumeStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwAssume); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    p = parseProof(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
+    if resultPartspOk is Option::None { return Res<List<Int>> { st: resultPartspState, out: Option::None }; };
+    resultPartspValue = (resultPartspOk as Option::Some).value;
+    s = resultPartspState;
+    pa = validationNode(s, AstValidation::ProofAssert { p: resultPartspValue }); Res { st: resultPartspaState, out: resultPartspaOk } = pa;
+    if resultPartspaOk is Option::None { return Res<List<Int>> { st: resultPartspaState, out: Option::None }; };
+    resultPartspaValue = (resultPartspaOk as Option::Some).value;
+    sp = splitAffirm(resultPartspaState, resultPartspaValue); Res { st: resultPartsspState, out: resultPartsspOk } = sp;
+    if resultPartsspOk is Option::None { return Res<List<Int>> { st: resultPartsspState, out: resultPartsspOk }; };
+    resultPartsspValue = (resultPartsspOk as Option::Some).value;
+    s = resultPartsspState;
+    out = [];
+    for x in resultPartsspValue {
+        // ProofAssert becomes Assume; other split results stay as they are (expanded pred ProofAsserts become Assume too)
+        nx = nodeAt(s, x);
+        vid = x;
+        if nx is AstNode::Validation {
+            vv = (nx as AstNode::Validation).value;
+            match vv {
+                AstValidation::ProofAssert { p: pp } => {
+                    a = validationNode(s, AstValidation::Assume { p: pp }); Res { st: resultPartsaState, out: resultPartsaOk } = a;
+                    if resultPartsaOk is Option::None { return Res<List<Int>> { st: resultPartsaState, out: Option::None }; };
+                    resultPartsaValue = (resultPartsaOk as Option::Some).value;
+                    s = resultPartsaState;
+                    vid = resultPartsaValue;
+                },
+                AstValidation::Rewrite { r: a } => { vid = x; },
+                AstValidation::AssignProofVar { n: a, e: b } => { vid = x; },
+                AstValidation::Assume { p: a } => { vid = x; },
+            };
+        };
+        w = stmtNode(s, AstStatement::ValidationStatement { v: vid }); Res { st: resultPartswState, out: resultPartswOk } = w;
+        if resultPartswOk is Option::None { return Res<List<Int>> { st: resultPartswState, out: Option::None }; };
+        resultPartswValue = (resultPartswOk as Option::Some).value;
+        s = resultPartswState;
+        out.push(resultPartswValue);
+    };
+    return ok(s, out);
+};
+fn linearStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwLinear); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    isGhost = false;
+    if atKind(sourceText, s, lex::TokenKind::KwGhost) {
+        gk = eatKind(sourceText, s, lex::TokenKind::KwGhost); Res { st: gState, out: gOk } = gk;
+        isGhost = true;
+        s = gState;
+    };
+    declared = statement(sourceText, s); Res { st: resultPartsdeclaredState, out: resultPartsdeclaredOk } = declared;
+    if resultPartsdeclaredOk is Option::None { return Res<List<Int>> { st: resultPartsdeclaredState, out: Option::None }; };
+    resultPartsdeclaredValue = (resultPartsdeclaredOk as Option::Some).value;
+    s = resultPartsdeclaredState;
+    n = nodeAt(s, resultPartsdeclaredValue);
+    name = String::new();
+    isStruct = false;
+    if n is AstNode::Statement {
+        v = (n as AstNode::Statement).value;
+        match v {
+            AstStatement::StructDef { n: a, ps: b, fs: c, vs: d } => { name = nameText(s, a); isStruct = true; },
+            AstStatement::EnumDef { n: a, vs: b } => { name = nameText(s, a); isStruct = true; },
+            AstStatement::GenericEnumDef { n: a, ps: p, vs: b } => { name = nameText(s, a); isStruct = true; },
+            AstStatement::Assign { n: a, e: b } => { isStruct = false; },
+            AstStatement::AssignDeref { a: a, b: b } => { isStruct = false; },
+            AstStatement::Let { n: a, e: b } => { isStruct = false; },
+            AstStatement::Return { e: a } => { isStruct = false; },
+            AstStatement::ValidationStatement { v: a } => { isStruct = false; },
+            AstStatement::AxiomDef { n: a, ps: b, ins: c, outs: d } => { isStruct = false; },
+            AstStatement::ProofDef { n: a, ps: b, ins: c, outs: d, body: e } => { isStruct = false; },
+            AstStatement::Block { xs: a } => { isStruct = false; },
+            AstStatement::If { e: a, a: b, b: c } => { isStruct = false; },
+            AstStatement::While { e: a, vs: b, t: c, xs: d } => { isStruct = false; },
+            AstStatement::TraitDef { n: a, ps: b, supers: sup, fs: c, items: itms, fnKind: fk } => { isStruct = false; },
+            AstStatement::ImplDef { traitName: a, args: b, n: c, ty: d, bs: e, xs: f } => { isStruct = false; },
+            AstStatement::BoundedDef { bs: a, s: b } => { isStruct = false; },
+            AstStatement::Instance { n: a, f: b, args: c, ps: d, sig: e, isBuiltin: bi } => { isStruct = false; },
+            AstStatement::PackLoop { i: a, a: b, p: c, lo: d, hi: e, take: f, inv: h, xs: g } => { isStruct = false; },
+            AstStatement::Match { subject: subject, arms: arms } => { isStruct = false; },
+            AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { isStruct = false; },
+            AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => { isStruct = false; },
+            AstStatement::LetPattern { pattern: pattern, subject: subject } => { isStruct = false; },
+            AstStatement::LetElse { pattern: pattern, subject: subject, otherwise: otherwise } => { isStruct = false; },
+            AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { isStruct = false; },
+            AstStatement::WhileLet { pattern: pattern, subject: subject, vs: vs, t: t, xs: xs } => { isStruct = false; },
+            AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: vs, t: t, xs: xs } => { isStruct = false; },
+            AstStatement::Mark { line: a, col: b } => { isStruct = false; },
+            AstStatement::CopyDef { n: a } => { isStruct = false; },
+            AstStatement::LinearDef { n: a } => { isStruct = false; },
+            AstStatement::ExternDef { n: a, line: l, col: c } => { isStruct = false; },
+            AstStatement::DropDef { n: a } => { isStruct = false; },
+            AstStatement::GhostDef { n: a } => { isStruct = false; },
+            AstStatement::GhostFnDef { n: a } => { isStruct = false; },
+            AstStatement::Dissolve { n: a } => { isStruct = false; },
+            AstStatement::AttrDef { attrs: a, s: b } => { isStruct = false; },
+            AstStatement::PredDef { n: a, ps: b, vs: c } => { isStruct = false; },
+            AstStatement::With { target: a, xs: b } => { isStruct = false; },
+            AstStatement::WhereDef { wh: a, s: b } => { isStruct = false; },
+            AstStatement::TraitTypeDef { n: a } => { isStruct = false; },
+            AstStatement::TraitConstDef { n: a } => { isStruct = false; },
+            AstStatement::ImplTypeDef { n: a } => { isStruct = false; },
+            AstStatement::ImplConstDef { n: a } => { isStruct = false; },
+            AstStatement::ConstDef { n: a } => { isStruct = false; },
+            AstStatement::Break => { isStruct = false; },
+            AstStatement::Continue => { isStruct = false; },
+            AstStatement::LoopStep { s: a } => { isStruct = false; },
+            AstStatement::ConstFnDef { n: a } => { isStruct = false; },
+            AstStatement::InvariantDef { atomic: atomic, shared: shared, n: n, ps: ps, state: state, ctx: ctx, ghosts: ghosts, inv: inv, step: step, hasStep: hasStep, monotonic: monotonic } => { isStruct = false; },
+        };
+    };
+    if !isStruct { return failStr(s, "linear is written before a struct or an enum"); };
+    nn = putName(s, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<List<Int>> { st: resultPartsnnState, out: Option::None }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    ld = stmtNode(resultPartsnnState, AstStatement::LinearDef { n: resultPartsnnValue }); Res { st: resultPartsldState, out: resultPartsldOk } = ld;
+    if resultPartsldOk is Option::None { return Res<List<Int>> { st: resultPartsldState, out: Option::None }; };
+    resultPartsldValue = (resultPartsldOk as Option::Some).value;
+    out = [resultPartsdeclaredValue, resultPartsldValue];
+    sOut = resultPartsldState;
+    if isGhost {
+        gn = putName(sOut, name); Res { st: gnState, out: gnOk } = gn;
+        if gnOk is Option::None { return Res<List<Int>> { st: gnState, out: Option::None }; };
+        gd = stmtNode(gnState, AstStatement::GhostDef { n: (gnOk as Option::Some).value }); Res { st: gdState, out: gdOk } = gd;
+        if gdOk is Option::None { return Res<List<Int>> { st: gdState, out: Option::None }; };
+        sOut = gdState;
+        out.push((gdOk as Option::Some).value);
+    };
+    return ok(sOut, out);
+};
+fn ghostStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwGhost); Res { st: kState, out: kOk } = k;
+    s = kState;
+    isLinear = false;
+    if atKind(sourceText, s, lex::TokenKind::KwLinear) {
+        lk = eatKind(sourceText, s, lex::TokenKind::KwLinear); Res { st: lState, out: lOk } = lk;
+        isLinear = true;
+        s = lState;
+    };
+    if !isLinear && atKind(sourceText, s, lex::TokenKind::KwFn) {
+        d = functStatement(sourceText, s); Res { st: dState, out: dOk } = d;
+        if dOk is Option::None { return Res<List<Int>> { st: dState, out: Option::None }; };
+        dVal = (dOk as Option::Some).value;
+        assignParts = statementAssignParts(dState, dVal);
+        if size(assignParts) != 2 { return failStr(dState, "ghost fn must declare a named function"); };
+        fname = nameText(dState, get(assignParts, 0));
+        gn = putName(dState, fname); Res { st: gnState, out: gnOk } = gn;
+        if gnOk is Option::None { return Res<List<Int>> { st: gnState, out: Option::None }; };
+        gd = stmtNode(gnState, AstStatement::GhostFnDef { n: (gnOk as Option::Some).value }); Res { st: gdState, out: gdOk } = gd;
+        if gdOk is Option::None { return Res<List<Int>> { st: gdState, out: Option::None }; };
+        return ok(gdState, [dVal, (gdOk as Option::Some).value]);
+    };
+    declared = statement(sourceText, s); Res { st: dState, out: dOk } = declared;
+    if dOk is Option::None { return Res<List<Int>> { st: dState, out: Option::None }; };
+    dVal = (dOk as Option::Some).value;
+    s = dState;
+    n = nodeAt(s, dVal);
+    name = String::new();
+    isType = false;
+    if n is AstNode::Statement {
+        v = (n as AstNode::Statement).value;
+        if v is AstStatement::StructDef { name = nameText(s, (v as AstStatement::StructDef).n); isType = true; };
+        if v is AstStatement::EnumDef { name = nameText(s, (v as AstStatement::EnumDef).n); isType = true; };
+        if v is AstStatement::GenericEnumDef { name = nameText(s, (v as AstStatement::GenericEnumDef).n); isType = true; };
+    };
+    if !isType { return failStr(s, "ghost is written before a struct, an enum, or a fn"); };
+    out = [dVal];
+    if isLinear {
+        ln = putName(s, clone(name)); Res { st: lnState, out: lnOk } = ln;
+        if lnOk is Option::None { return Res<List<Int>> { st: lnState, out: Option::None }; };
+        ld = stmtNode(lnState, AstStatement::LinearDef { n: (lnOk as Option::Some).value }); Res { st: ldState, out: ldOk } = ld;
+        if ldOk is Option::None { return Res<List<Int>> { st: ldState, out: Option::None }; };
+        s = ldState;
+        out.push((ldOk as Option::Some).value);
+    };
+    gn = putName(s, name); Res { st: gnState, out: gnOk } = gn;
+    if gnOk is Option::None { return Res<List<Int>> { st: gnState, out: Option::None }; };
+    gd = stmtNode(gnState, AstStatement::GhostDef { n: (gnOk as Option::Some).value }); Res { st: gdState, out: gdOk } = gd;
+    if gdOk is Option::None { return Res<List<Int>> { st: gdState, out: Option::None }; };
+    out.push((gdOk as Option::Some).value);
+    return ok(gdState, out);
+};
+fn cWordType(t: Type) -> Bool ~ {
+    out = false;
+    match t {
+        Type::TInt => { out = true; },
+        Type::TByte => { out = true; },
+        Type::TBool => { out = true; },
+        Type::TAddr { inner: e } => { out = true; },
+        Type::TBlock { inner: e, region: rg } => { out = true; },
+        Type::TRef { inner: e } => { out = matchRefBlock(Box::unbox(e)); },
+        Type::TArray { elem: e, size: s } => { out = false; },
+        Type::TFn { args: a, ret: r } => { out = false; },
+        Type::TBoxedClosure { mode: mode, signature: signature } => { out = false; },
+        Type::TFnContract { args: a, ret: r, contract: contract } => { out = false; },
+        Type::TNamed { base: b, args: args } => { out = false; },
+        Type::TVariant { name: a } => { out = false; },
+        Type::TVar { n: a } => { out = false; },
+        Type::TForall { sizes: a, types: b, body: c } => { out = false; },
+        Type::TParam { name: a, kind: k } => { out = false; },
+        Type::TMutRef { inner: e } => { out = false; },
+        Type::TUninit { inner: e } => { out = false; },
+        Type::TWord { kind: a } => { out = false; },
+        Type::TFloat { kind: a } => { out = false; },
+        Type::TTuple { elems: elems } => { out = false; },
+        Type::TProj { selfTy: st } => { out = false; },
+    };
+    return out;
+};
+fn matchRefBlock(inner: Type) -> Bool ~ {
+    out = false;
+    match inner {
+        Type::TBlock { inner: x, region: rg } => { out = true; },
+        Type::TInt => { out = false; },
+        Type::TByte => { out = false; },
+        Type::TBool => { out = false; },
+        Type::TArray { elem: x, size: s } => { out = false; },
+        Type::TFn { args: a, ret: r } => { out = false; },
+        Type::TBoxedClosure { mode: mode, signature: signature } => { out = false; },
+        Type::TFnContract { args: a, ret: r, contract: contract } => { out = false; },
+        Type::TNamed { base: b, args: args } => { out = false; },
+        Type::TVariant { name: a } => { out = false; },
+        Type::TVar { n: a } => { out = false; },
+        Type::TForall { sizes: a, types: b, body: c } => { out = false; },
+        Type::TParam { name: a, kind: k } => { out = false; },
+        Type::TRef { inner: x } => { out = false; },
+        Type::TMutRef { inner: x } => { out = false; },
+        Type::TAddr { inner: x } => { out = false; },
+        Type::TUninit { inner: x } => { out = false; },
+        Type::TWord { kind: a } => { out = false; },
+        Type::TFloat { kind: a } => { out = false; },
+        Type::TTuple { elems: elems } => { out = false; },
+        Type::TProj { selfTy: st } => { out = false; },
+    };
+    return out;
+};
+fn externStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    startPos = st.pos;
+    lc = srcLineCol(sourceText, st, startPos);
+    extLine = get(lc, 0);
+    extCol = get(lc, 1);
+    k = eatKind(sourceText, st, lex::TokenKind::KwExtern); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    k2 = eatKind(sourceText, s, lex::TokenKind::KwFn); Res { st: resultPartsk2State, out: resultPartsk2Ok } = k2;
+    resultPartsk2Value = (resultPartsk2Ok as Option::Some).value;
+    if !resultPartsk2Value { return failStr(resultPartsk2State, "expected fn"); };
+    s = resultPartsk2State;
+    v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+    if resultPartsvOk is Option::None { return Res<List<Int>> { st: resultPartsvState, out: Option::None }; };
+    resultPartsvValue = (resultPartsvOk as Option::Some).value;
+    name = resultPartsvValue;
+    s = resultPartsvState;
+    h = functHeader(sourceText, s); Res { st: resultPartshState, out: resultPartshOk } = h;
+    if resultPartshOk is Option::None { return Res<List<Int>> { st: resultPartshState, out: Option::None }; };
+    resultPartshValue = (resultPartshOk as Option::Some).value;
+    s = resultPartshState;
+    term = terminationClause(sourceText, s); Res { st: resultPartstermState, out: resultPartstermOk } = term;
+    if resultPartstermOk is Option::None { return Res<List<Int>> { st: resultPartstermState, out: Option::None }; };
+    resultPartstermValue = (resultPartstermOk as Option::Some).value;
+    s = resultPartstermState;
+    i = 0;
+    for t in resultPartshValue.types {
+        if !cWordType(clone(t)) { return fail(s, cat3(cat3(String::fromStr("the parameter "), nameAtOr(&resultPartshValue.names, i, ""), String::fromStr(" of extern fn ")), cat3(name, String::fromStr(" is not an Int, a Byte, a Bool, an address or a permission"), String::new()), String::new())); };
+        i = i + 1;
+    };
+    if !cWordType(clone(resultPartshValue.ret)) { return fail(s, cat3(String::fromStr("extern fn "), name, String::fromStr(" gives a value that is not an Int, a Byte, a Bool, an address or a permission"))); };
+    edName = putName(s, name); Res { st: edNameState, out: edNameOk } = edName;
+    if edNameOk is Option::None { return Res<List<Int>> { st: edNameState, out: Option::None }; };
+    ed = stmtNode(edNameState, AstStatement::ExternDef { n: (edNameOk as Option::Some).value, line: extLine, col: extCol }); Res { st: resultPartsedState, out: resultPartsedOk } = ed;
+    if resultPartsedOk is Option::None { return Res<List<Int>> { st: resultPartsedState, out: Option::None }; };
+    resultPartsedValue = (resultPartsedOk as Option::Some).value;
+    s = resultPartsedState;
+    fnAssign = functAssign(s, name, resultPartshValue, resultPartstermValue, []); Res { st: resultPartsfnAssignState, out: resultPartsfnAssignOk } = fnAssign;
+    if resultPartsfnAssignOk is Option::None { return Res<List<Int>> { st: resultPartsfnAssignState, out: Option::None }; };
+    resultPartsfnAssignValue = (resultPartsfnAssignOk as Option::Some).value;
+    return ok(resultPartsfnAssignState, [resultPartsedValue, resultPartsfnAssignValue]);
+};
+fn functAssign(st: St, name: &String, h: HeaderOut, termNode: Int, body: &List<Int>) -> Res<Int> ~ {
+    // Assign name (Val (VFunct names ins outs (NativeFunct sig term body) []))
+    sig = signatureNode(st, &h.types, h.ret, [], [], &h.writes, &h.froms); Res { st: resultPartssigState, out: resultPartssigOk } = sig;
+    if resultPartssigOk is Option::None { return Res<Int> { st: resultPartssigState, out: resultPartssigOk }; };
+    resultPartssigValue = (resultPartssigOk as Option::Some).value;
+    s = resultPartssigState;
+    stmts = statementsList(s, body); Res { st: resultPartsstmtsState, out: resultPartsstmtsOk } = stmts;
+    if resultPartsstmtsOk is Option::None { return Res<Int> { st: resultPartsstmtsState, out: resultPartsstmtsOk }; };
+    resultPartsstmtsValue = (resultPartsstmtsOk as Option::Some).value;
+    s = resultPartsstmtsState;
+    bodyNode = emit(s, AstNode::Body { value: AstBody::NativeFunct { sig: resultPartssigValue, term: termNode, stmts: resultPartsstmtsValue } }); Res { st: resultPartsbodyNodeState, out: resultPartsbodyNodeOk } = bodyNode;
+    if resultPartsbodyNodeOk is Option::None { return Res<Int> { st: resultPartsbodyNodeState, out: resultPartsbodyNodeOk }; };
+    resultPartsbodyNodeValue = (resultPartsbodyNodeOk as Option::Some).value;
+    s = resultPartsbodyNodeState;
+    ps = namesList(s, &h.names); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
+    if resultPartspsOk is Option::None { return Res<Int> { st: resultPartspsState, out: resultPartspsOk }; };
+    resultPartspsValue = (resultPartspsOk as Option::Some).value;
+    s = resultPartspsState;
+    insL = validationsList(s, &h.ins); Res { st: resultPartsinsLState, out: resultPartsinsLOk } = insL;
+    if resultPartsinsLOk is Option::None { return Res<Int> { st: resultPartsinsLState, out: resultPartsinsLOk }; };
+    resultPartsinsLValue = (resultPartsinsLOk as Option::Some).value;
+    s = resultPartsinsLState;
+    outsL = validationsList(s, &h.outs); Res { st: resultPartsoutsLState, out: resultPartsoutsLOk } = outsL;
+    if resultPartsoutsLOk is Option::None { return Res<Int> { st: resultPartsoutsLState, out: resultPartsoutsLOk }; };
+    resultPartsoutsLValue = (resultPartsoutsLOk as Option::Some).value;
+    s = resultPartsoutsLState;
+    ex = emptyProofs(s); Res { st: resultPartsexState, out: resultPartsexOk } = ex;
+    if resultPartsexOk is Option::None { return Res<Int> { st: resultPartsexState, out: resultPartsexOk }; };
+    resultPartsexValue = (resultPartsexOk as Option::Some).value;
+    s = resultPartsexState;
+    vf = emit(s, AstNode::Value { value: AstValue::VFunct { ps: resultPartspsValue, ins: resultPartsinsLValue, outs: resultPartsoutsLValue, body: resultPartsbodyNodeValue, exports: resultPartsexValue } }); Res { st: resultPartsvfState, out: resultPartsvfOk } = vf;
+    if resultPartsvfOk is Option::None { return Res<Int> { st: resultPartsvfState, out: resultPartsvfOk }; };
+    resultPartsvfValue = (resultPartsvfOk as Option::Some).value;
+    s = resultPartsvfState;
+    ve = valExpr(s, resultPartsvfValue); Res { st: resultPartsveState, out: resultPartsveOk } = ve;
+    if resultPartsveOk is Option::None { return Res<Int> { st: resultPartsveState, out: resultPartsveOk }; };
+    resultPartsveValue = (resultPartsveOk as Option::Some).value;
+    s = resultPartsveState;
+    nn = putName(s, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return stmtNode(resultPartsnnState, AstStatement::Assign { n: resultPartsnnValue, e: resultPartsveValue });
+};
+fn builtinStatements(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwBuiltin); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    k2 = eatKind(sourceText, s, lex::TokenKind::KwFn); Res { st: resultPartsk2State, out: resultPartsk2Ok } = k2;
+    resultPartsk2Value = (resultPartsk2Ok as Option::Some).value;
+    if !resultPartsk2Value { return failStr(resultPartsk2State, "expected fn"); };
+    s = resultPartsk2State;
+    v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+    if resultPartsvOk is Option::None { return Res<List<Int>> { st: resultPartsvState, out: Option::None }; };
+    resultPartsvValue = (resultPartsvOk as Option::Some).value;
+    name = resultPartsvValue;
+    s = resultPartsvState;
+    h = functHeader(sourceText, s); Res { st: resultPartshState, out: resultPartshOk } = h;
+    if resultPartshOk is Option::None { return Res<List<Int>> { st: resultPartshState, out: Option::None }; };
+    resultPartshValue = (resultPartshOk as Option::Some).value;
+    s = resultPartshState;
+    primOpt = astPrimDeclName(name);
+    if primOpt is Option::None { return fail(s, cat3(String::fromStr("builtin fn "), name, String::fromStr(" is not a builtin of the standard library (BuiltinRegistry.builtinDecls)"))); };
+    prim = (primOpt as Option::Some).value;
+    exported = [];
+    for o in resultPartshValue.outs {
+        on = nodeAt(s, o);
+        isA = false;
+        pid = 0;
+        if on is AstNode::Validation {
+            ov = (on as AstNode::Validation).value;
+            match ov {
+                AstValidation::ProofAssert { p: pp } => { isA = true; pid = pp; },
+                AstValidation::Rewrite { r: a } => { isA = false; },
+                AstValidation::AssignProofVar { n: a, e: b } => { isA = false; },
+                AstValidation::Assume { p: a } => { isA = false; },
+            };
+        };
+        if !isA { return fail(s, cat3(String::fromStr("builtin fn "), name, String::fromStr(" promises only affirmations in its output contract"))); };
+        exported.push(pid);
+    };
+    // Assign name (Val (VFunct params ins [] (BuiltinFunct b) exported))
+    ps = namesList(s, &resultPartshValue.names); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
+    if resultPartspsOk is Option::None { return Res<List<Int>> { st: resultPartspsState, out: Option::None }; };
+    resultPartspsValue = (resultPartspsOk as Option::Some).value;
+    s = resultPartspsState;
+    insL = validationsList(s, &resultPartshValue.ins); Res { st: resultPartsinsLState, out: resultPartsinsLOk } = insL;
+    if resultPartsinsLOk is Option::None { return Res<List<Int>> { st: resultPartsinsLState, out: Option::None }; };
+    resultPartsinsLValue = (resultPartsinsLOk as Option::Some).value;
+    s = resultPartsinsLState;
+    outsL = emptyValidations(s); Res { st: resultPartsoutsLState, out: resultPartsoutsLOk } = outsL;
+    if resultPartsoutsLOk is Option::None { return Res<List<Int>> { st: resultPartsoutsLState, out: Option::None }; };
+    resultPartsoutsLValue = (resultPartsoutsLOk as Option::Some).value;
+    s = resultPartsoutsLState;
+    bn = primBuiltinNode(s, prim); Res { st: resultPartsbnState, out: resultPartsbnOk } = bn;
+    if resultPartsbnOk is Option::None { return Res<List<Int>> { st: resultPartsbnState, out: Option::None }; };
+    resultPartsbnValue = (resultPartsbnOk as Option::Some).value;
+    s = resultPartsbnState;
+    bodyNode = emit(s, AstNode::Body { value: AstBody::BuiltinFunct { b: resultPartsbnValue } }); Res { st: resultPartsbodyNodeState, out: resultPartsbodyNodeOk } = bodyNode;
+    if resultPartsbodyNodeOk is Option::None { return Res<List<Int>> { st: resultPartsbodyNodeState, out: Option::None }; };
+    resultPartsbodyNodeValue = (resultPartsbodyNodeOk as Option::Some).value;
+    s = resultPartsbodyNodeState;
+    exL = proofsList(s, exported); Res { st: resultPartsexLState, out: resultPartsexLOk } = exL;
+    if resultPartsexLOk is Option::None { return Res<List<Int>> { st: resultPartsexLState, out: Option::None }; };
+    resultPartsexLValue = (resultPartsexLOk as Option::Some).value;
+    s = resultPartsexLState;
+    vf = emit(s, AstNode::Value { value: AstValue::VFunct { ps: resultPartspsValue, ins: resultPartsinsLValue, outs: resultPartsoutsLValue, body: resultPartsbodyNodeValue, exports: resultPartsexLValue } }); Res { st: resultPartsvfState, out: resultPartsvfOk } = vf;
+    if resultPartsvfOk is Option::None { return Res<List<Int>> { st: resultPartsvfState, out: Option::None }; };
+    resultPartsvfValue = (resultPartsvfOk as Option::Some).value;
+    s = resultPartsvfState;
+    ve = valExpr(s, resultPartsvfValue); Res { st: resultPartsveState, out: resultPartsveOk } = ve;
+    if resultPartsveOk is Option::None { return Res<List<Int>> { st: resultPartsveState, out: Option::None }; };
+    resultPartsveValue = (resultPartsveOk as Option::Some).value;
+    s = resultPartsveState;
+    nn = putName(s, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<List<Int>> { st: resultPartsnnState, out: Option::None }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    a = stmtNode(resultPartsnnState, AstStatement::Assign { n: resultPartsnnValue, e: resultPartsveValue }); Res { st: resultPartsaState, out: resultPartsaOk } = a;
+    if resultPartsaOk is Option::None { return Res<List<Int>> { st: resultPartsaState, out: Option::None }; };
+    resultPartsaValue = (resultPartsaOk as Option::Some).value;
+    return ok(resultPartsaState, [resultPartsaValue]);
+};
+fn primBuiltinNode(st: St, prim: AstPrim) -> Res<Int> ~ {
+    return emit(st, AstNode::Builtin { value: AstBuiltin::Primitive { op: prim } });
+};
+fn statement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    match lex::tokKindAt(sourceText, s.pos) {
+        lex::TokenKind::KwLet => { return letStatement(sourceText, s); },
+        lex::TokenKind::KwReturn => {
+            s.pos = s.pos + 1;
+            e = expression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
+            if resultPartseOk is Option::None { return Res<Int> { st: resultPartseState, out: resultPartseOk }; };
+            return stmtNode(resultPartseState, AstStatement::Return { e: (resultPartseOk as Option::Some).value });
+        },
+        lex::TokenKind::KwBreak => {
+            s.pos = s.pos + 1;
+            return stmtNode(s, AstStatement::Break);
+        },
+        lex::TokenKind::KwContinue => {
+            s.pos = s.pos + 1;
+            return stmtNode(s, AstStatement::Continue);
+        },
+        lex::TokenKind::KwIf => { return ifStatement(sourceText, s); },
+        lex::TokenKind::KwWhile => { return whileStatement(sourceText, s); },
+        lex::TokenKind::KwAxiom => { return axiomStatement(sourceText, s); },
+        lex::TokenKind::KwProof => { return proofDefStatement(sourceText, s); },
+        lex::TokenKind::KwRewrite | lex::TokenKind::KwAffirm | lex::TokenKind::KwDefine => {
+            v = validationStatement(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+            if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+            return stmtNode(resultPartsvState, AstStatement::ValidationStatement { v: (resultPartsvOk as Option::Some).value });
+        },
+        lex::TokenKind::KwStruct => { return structStatement(sourceText, s); },
+        lex::TokenKind::KwEnum => { return enumStatement(sourceText, s); },
+        lex::TokenKind::KwTrait => { return traitStatement(sourceText, s); },
+        lex::TokenKind::KwImpl => { return implStatement(sourceText, s); },
+        lex::TokenKind::KwFn => { return functStatement(sourceText, s); },
+        lex::TokenKind::LBrace => {
+            inner = curlyBlock(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+            if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: Option::None }; };
+            lst = statementsList(resultPartsinnerState, (resultPartsinnerOk as Option::Some).value); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
+            if resultPartslstOk is Option::None { return Res<Int> { st: resultPartslstState, out: resultPartslstOk }; };
+            return stmtNode(resultPartslstState, AstStatement::Block { xs: (resultPartslstOk as Option::Some).value });
+        },
+        _ => { },
+    };
+    ws = tryWithStatement(sourceText, s); Res { st: wsState, out: wsOk } = ws;
+    if wsOk is Option::Some { return Res<Int> { st: wsState, out: wsOk }; };
+    s = wsState;
+    // deref or direct field assignment, then call/assign
+    da = tryDerefAssign(sourceText, s); Res { st: resultPartsdaState, out: resultPartsdaOk } = da;
+    if resultPartsdaOk is Option::Some { return Res<Int> { st: resultPartsdaState, out: resultPartsdaOk }; };
+    s = resultPartsdaState;
+    fa = tryFieldAssign(sourceText, s); Res { st: resultPartsfaState, out: resultPartsfaOk } = fa;
+    if resultPartsfaOk is Option::Some { return Res<Int> { st: resultPartsfaState, out: resultPartsfaOk }; };
+    s = resultPartsfaState;
+    // assign: [ghost] variable = (not ==)
+    save = checkpoint(s);
+    sAssign = s;
+    if atKind(sourceText, sAssign, lex::TokenKind::KwGhost) {
+        agSave = checkpoint(sAssign);
+        agk = eatKind(sourceText, sAssign, lex::TokenKind::KwGhost); Res { st: agState, out: agOk } = agk;
+        afterAg = agState;
+        if !atKind(sourceText, afterAg, lex::TokenKind::Eq) { sAssign = afterAg; } else { sAssign = restore(afterAg, agSave); };
+    };
+    v = parseVariable(sourceText, sAssign); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+    if resultPartsvOk is Option::Some {
+        resultPartsvValue = (resultPartsvOk as Option::Some).value;
+        s2 = resultPartsvState;
+        if atKind(sourceText, s2, lex::TokenKind::Eq) && !atKindAt(sourceText, s2, 1, lex::TokenKind::Eq) {
+            s2.pos = s2.pos + 1;
+            s2 = s2;
+            e = expression(sourceText, s2); Res { st: resultPartseState, out: resultPartseOk } = e;
+            if resultPartseOk is Option::None { return Res<Int> { st: resultPartseState, out: resultPartseOk }; };
+            resultPartseValue = (resultPartseOk as Option::Some).value;
+            s = resultPartseState;
+            nn = putName(s, resultPartsvValue); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+            if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+            resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+            return stmtNode(resultPartsnnState, AstStatement::Assign { n: resultPartsnnValue, e: resultPartseValue });
+        };
+        cop = compoundAssignOpAt(sourceText, &s2);
+        if cop.ok {
+            e = expression(sourceText, withPos(s2, s2.pos + cop.step)); Res { st: eSt, out: eOk } = e;
+            if eOk is Option::None { return Res<Int> { st: eSt, out: eOk }; };
+            rhs = (eOk as Option::Some).value;
+            vn = putName(eSt, clone(resultPartsvValue)); Res { st: vnSt, out: vnOk } = vn;
+            if vnOk is Option::None { return Res<Int> { st: vnSt, out: vnOk }; };
+            ve = exprNode(vnSt, AstExpression::Var { n: (vnOk as Option::Some).value }); Res { st: veSt, out: veOk } = ve;
+            if veOk is Option::None { return Res<Int> { st: veSt, out: veOk }; };
+            comb = primExpr(veSt, cop.prim, [(veOk as Option::Some).value, rhs]); Res { st: cSt, out: cOk } = comb;
+            if cOk is Option::None { return Res<Int> { st: cSt, out: cOk }; };
+            nn = putName(cSt, resultPartsvValue); Res { st: nnSt, out: nnOk } = nn;
+            if nnOk is Option::None { return Res<Int> { st: nnSt, out: nnOk }; };
+            return stmtNode(nnSt, AstStatement::Assign { n: (nnOk as Option::Some).value, e: (cOk as Option::Some).value });
+        };
+        s = s2;
+    } else { s = resultPartsvState; };
+    s = restore(s, save);
+    // call statement
+    startPos = s.pos;
+    e = expression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
+    if resultPartseOk is Option::None { return Res<Int> { st: resultPartseState, out: resultPartseOk }; };
+    resultPartseValue = (resultPartseOk as Option::Some).value;
+    s = resultPartseState;
+    enode = nodeAt(&s, resultPartseValue);
+    isCallStmt = enode is AstNode::Expression && (enode as AstNode::Expression).value is AstExpression::MethodCall;
+    if !isCallStmt {
+        parts = exprParts(s, resultPartseValue);
+        if size(parts) = 2 {
+            fname = exprVarName(s, get(parts, 0));
+            if size(fname.bytes) > 0 || nodeIsVar(s, get(parts, 0)) { isCallStmt = true; };
+        };
+    };
+    if isCallStmt {
+        lc = srcLineCol(sourceText, s, startPos);
+        held = cat3(String::fromStr("$call "), String::fromInt(get(lc, 0)), catStrS(":", String::fromInt(get(lc, 1))));
+        nn = putName(s, held); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+        if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+        resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+        return stmtNode(resultPartsnnState, AstStatement::Assign { n: resultPartsnnValue, e: resultPartseValue });
+    };
+    return failStr(s, "a statement that is a call, or an assignment");
+};
+fn tryWithStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    save = checkpoint(st);
+    w = parseVariable(sourceText, st); Res { st: wState, out: wOk } = w;
+    if wOk is Option::None || !(wOk as Option::Some).value.eqStr("with") { return Res<Int> { st: restore(wState, save), out: Option::None }; };
+    s = wState;
+    t = parseVariable(sourceText, s); Res { st: tState, out: tOk } = t;
+    if tOk is Option::None || !atKind(sourceText, tState, lex::TokenKind::LBrace) { return Res<Int> { st: restore(tState, save), out: Option::None }; };
+    target = (tOk as Option::Some).value;
+    inner = curlyBlock(sourceText, tState); Res { st: inState, out: inOk } = inner;
+    if inOk is Option::None { return Res<Int> { st: inState, out: Option::None }; };
+    tn = putName(inState, target); Res { st: tnState, out: tnOk } = tn;
+    if tnOk is Option::None { return Res<Int> { st: tnState, out: Option::None }; };
+    xs = statementsList(tnState, (inOk as Option::Some).value); Res { st: xsState, out: xsOk } = xs;
+    if xsOk is Option::None { return Res<Int> { st: xsState, out: Option::None }; };
+    return stmtNode(xsState, AstStatement::With { target: (tnOk as Option::Some).value, xs: (xsOk as Option::Some).value });
+};
+fn nodeIsVar(st: &St, id: Int) -> Bool ~ {
+    n = nodeAt(st, id);
+    if n is AstNode::Expression {
+        v = (n as AstNode::Expression).value;
+        out = false;
+        match v {
+            AstExpression::Var { n: a } => { out = true; },
+            AstExpression::Val { v: a } => { out = false; },
+            AstExpression::F { f: a, xs: b } => { out = false; },
+            AstExpression::MethodCall { target: t, method: m, args: a } => { out = false; },
+            AstExpression::TupleLit { xs: xs } => { out = false; },
+            AstExpression::TupleIndex { target: t, index: idx } => { out = false; },
+            AstExpression::StringLit { v: a } => { out = false; },
+            AstExpression::IfExpr { c: c, a: a, b: b } => { out = false; },
+            AstExpression::BlockExpr { xs: xs, e: e } => { out = false; },
+            AstExpression::Ascribed { e: e, ty: ty } => { out = false; },
+            AstExpression::MatchExpr { subject: subject, arms: arms } => { out = false; },
+            AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { out = false; },
+            AstExpression::Rebind { e: e, ty: ty, slots: slots } => { out = false; },
+            AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => { out = false; },
+            AstExpression::InvOpen { target: target, binders: binders, body: body } => { out = false; },
+        };
+        return out;
+    };
+    return false;
+};
+fn ifStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwIf); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    if atKind(sourceText, s, lex::TokenKind::KwLet) { return ifLet(sourceText, s, false); };
+    cond = condExpression(sourceText, s); Res { st: resultPartscondState, out: resultPartscondOk } = cond;
+    if resultPartscondOk is Option::None { return Res<Int> { st: resultPartscondState, out: resultPartscondOk }; };
+    resultPartscondValue = (resultPartscondOk as Option::Some).value;
+    s = resultPartscondState;
+    thenB = curlyBlock(sourceText, s); Res { st: resultPartsthenBState, out: resultPartsthenBOk } = thenB;
+    if resultPartsthenBOk is Option::None { return Res<Int> { st: resultPartsthenBState, out: Option::None }; };
+    resultPartsthenBValue = (resultPartsthenBOk as Option::Some).value;
+    s = resultPartsthenBState;
+    elseStmts = [];
+    ek = eatKind(sourceText, s, lex::TokenKind::KwElse); Res { st: resultPartsekState, out: resultPartsekOk } = ek;
+    resultPartsekValue = (resultPartsekOk as Option::Some).value;
+    ekSt = resultPartsekState;
+    if resultPartsekValue {
+        s = ekSt;
+        if atKind(sourceText, s, lex::TokenKind::KwIf) {
+            nested = ifStatement(sourceText, s); Res { st: resultPartsnestedState, out: resultPartsnestedOk } = nested;
+            if resultPartsnestedOk is Option::None { return Res<Int> { st: resultPartsnestedState, out: resultPartsnestedOk }; };
+            resultPartsnestedValue = (resultPartsnestedOk as Option::Some).value;
+            s = resultPartsnestedState;
+            elseStmts = [resultPartsnestedValue];
+        } else {
+            eb = curlyBlock(sourceText, s); Res { st: resultPartsebState, out: resultPartsebOk } = eb;
+            if resultPartsebOk is Option::None { return Res<Int> { st: resultPartsebState, out: Option::None }; };
+            resultPartsebValue = (resultPartsebOk as Option::Some).value;
+            s = resultPartsebState;
+            elseStmts = resultPartsebValue;
+        };
+    } else { s = ekSt; };
+    a = statementsList(s, resultPartsthenBValue); Res { st: resultPartsaState, out: resultPartsaOk } = a;
+    if resultPartsaOk is Option::None { return Res<Int> { st: resultPartsaState, out: resultPartsaOk }; };
+    resultPartsaValue = (resultPartsaOk as Option::Some).value;
+    b = statementsList(resultPartsaState, elseStmts); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+    if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+    resultPartsbValue = (resultPartsbOk as Option::Some).value;
+    return stmtNode(resultPartsbState, AstStatement::If { e: resultPartscondValue, a: resultPartsaValue, b: resultPartsbValue });
+};
+fn whileLetStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    Res { st: kw, out: kwOk } = eatKind(sourceText, st, lex::TokenKind::KwLet);
+    Res { st: s, out: p } = parsePattern(sourceText, kw);
+    if p is Option::None { return Res<Int> { st: s, out: Option::None }; };
+    if !atKind(sourceText, s, lex::TokenKind::Eq) || atKindAt(sourceText, s, 1, lex::TokenKind::Eq) {
+        return fail(s, String::fromStr("expected = in while let"));
+    };
+    s.pos = s.pos + 1;
+    Res { st: init, out: subj } = condExpression(sourceText, s);
+    if subj is Option::None { return Res<Int> { st: init, out: Option::None }; };
+    Res { st: invSt, out: invOk } = optContract(sourceText, init);
+    if invOk is Option::None { return Res<Int> { st: invSt, out: Option::None }; };
+    Res { st: termSt, out: termOk } = terminationClause(sourceText, invSt);
+    if termOk is Option::None { return Res<Int> { st: termSt, out: termOk }; };
+    Res { st: bodySt, out: bodyOk } = curlyBlock(sourceText, termSt);
+    if bodyOk is Option::None { return Res<Int> { st: bodySt, out: Option::None }; };
+    Res { st: vsSt, out: vsOk } = validationsList(bodySt, (invOk as Option::Some).value);
+    if vsOk is Option::None { return Res<Int> { st: vsSt, out: vsOk }; };
+    Res { st: xsSt, out: xsOk } = statementsList(vsSt, (bodyOk as Option::Some).value);
+    if xsOk is Option::None { return Res<Int> { st: xsSt, out: xsOk }; };
+    return stmtNode(xsSt, AstStatement::WhileLet {
+        pattern: (p as Option::Some).value,
+        subject: (subj as Option::Some).value,
+        vs: (vsOk as Option::Some).value,
+        t: (termOk as Option::Some).value,
+        xs: (xsOk as Option::Some).value,
+    });
+};
+fn whileStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwWhile); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    if atKind(sourceText, s, lex::TokenKind::KwLet) { return whileLetStatement(sourceText, s); };
+    cond = condExpression(sourceText, s); Res { st: resultPartscondState, out: resultPartscondOk } = cond;
+    if resultPartscondOk is Option::None { return Res<Int> { st: resultPartscondState, out: resultPartscondOk }; };
+    resultPartscondValue = (resultPartscondOk as Option::Some).value;
+    s = resultPartscondState;
+    inv = optContract(sourceText, s); Res { st: resultPartsinvState, out: resultPartsinvOk } = inv;
+    if resultPartsinvOk is Option::None { return Res<Int> { st: resultPartsinvState, out: Option::None }; };
+    resultPartsinvValue = (resultPartsinvOk as Option::Some).value;
+    s = resultPartsinvState;
+    term = terminationClause(sourceText, s); Res { st: resultPartstermState, out: resultPartstermOk } = term;
+    if resultPartstermOk is Option::None { return Res<Int> { st: resultPartstermState, out: resultPartstermOk }; };
+    resultPartstermValue = (resultPartstermOk as Option::Some).value;
+    s = resultPartstermState;
+    body = curlyBlock(sourceText, s); Res { st: resultPartsbodyState, out: resultPartsbodyOk } = body;
+    if resultPartsbodyOk is Option::None { return Res<Int> { st: resultPartsbodyState, out: Option::None }; };
+    resultPartsbodyValue = (resultPartsbodyOk as Option::Some).value;
+    s = resultPartsbodyState;
+    vs = validationsList(s, resultPartsinvValue); Res { st: resultPartsvsState, out: resultPartsvsOk } = vs;
+    if resultPartsvsOk is Option::None { return Res<Int> { st: resultPartsvsState, out: resultPartsvsOk }; };
+    resultPartsvsValue = (resultPartsvsOk as Option::Some).value;
+    xs = statementsList(resultPartsvsState, resultPartsbodyValue); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+    if resultPartsxsOk is Option::None { return Res<Int> { st: resultPartsxsState, out: resultPartsxsOk }; };
+    resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+    return stmtNode(resultPartsxsState, AstStatement::While { e: resultPartscondValue, vs: resultPartsvsValue, t: resultPartstermValue, xs: resultPartsxsValue });
+};
+fn axiomStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwAxiom); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+    if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+    resultPartsvValue = (resultPartsvOk as Option::Some).value;
+    name = resultPartsvValue;
+    s = resultPartsvState;
+    if !atKind(sourceText, s, lex::TokenKind::LParen) { return failStr(s, "expected ("); };
+    s.pos = s.pos + 1;
+    args = [];
+    if !atKind(sourceText, s, lex::TokenKind::RParen) {
+        loop = true;
+        while loop ~ {
+            w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
+            if resultPartswOk is Option::None { return Res<Int> { st: resultPartswState, out: Option::None }; };
+            resultPartswValue = (resultPartswOk as Option::Some).value;
+            s = resultPartswState;
+            args.push(resultPartswValue);
+            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+        };
+    };
+    if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
+    s.pos = s.pos + 1;
+    ins = validationBlock(sourceText, s); Res { st: resultPartsinsState, out: resultPartsinsOk } = ins;
+    if resultPartsinsOk is Option::None { return Res<Int> { st: resultPartsinsState, out: Option::None }; };
+    resultPartsinsValue = (resultPartsinsOk as Option::Some).value;
+    s = resultPartsinsState;
+    outs = validationBlock(sourceText, s); Res { st: resultPartsoutsState, out: resultPartsoutsOk } = outs;
+    if resultPartsoutsOk is Option::None { return Res<Int> { st: resultPartsoutsState, out: Option::None }; };
+    resultPartsoutsValue = (resultPartsoutsOk as Option::Some).value;
+    s = resultPartsoutsState;
+    nn = putName(s, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    ps = namesList(resultPartsnnState, args); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
+    if resultPartspsOk is Option::None { return Res<Int> { st: resultPartspsState, out: resultPartspsOk }; };
+    resultPartspsValue = (resultPartspsOk as Option::Some).value;
+    il = validationsList(resultPartspsState, resultPartsinsValue); Res { st: resultPartsilState, out: resultPartsilOk } = il;
+    if resultPartsilOk is Option::None { return Res<Int> { st: resultPartsilState, out: resultPartsilOk }; };
+    resultPartsilValue = (resultPartsilOk as Option::Some).value;
+    ol = validationsList(resultPartsilState, resultPartsoutsValue); Res { st: resultPartsolState, out: resultPartsolOk } = ol;
+    if resultPartsolOk is Option::None { return Res<Int> { st: resultPartsolState, out: resultPartsolOk }; };
+    resultPartsolValue = (resultPartsolOk as Option::Some).value;
+    return stmtNode(resultPartsolState, AstStatement::AxiomDef { n: resultPartsnnValue, ps: resultPartspsValue, ins: resultPartsilValue, outs: resultPartsolValue });
+};
+fn proofDefStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwProof); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+    if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+    resultPartsvValue = (resultPartsvOk as Option::Some).value;
+    name = resultPartsvValue;
+    s = resultPartsvState;
+    if !atKind(sourceText, s, lex::TokenKind::LParen) { return failStr(s, "expected ("); };
+    s.pos = s.pos + 1;
+    args = [];
+    if !atKind(sourceText, s, lex::TokenKind::RParen) {
+        loop = true;
+        while loop ~ {
+            w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
+            if resultPartswOk is Option::None { return Res<Int> { st: resultPartswState, out: Option::None }; };
+            resultPartswValue = (resultPartswOk as Option::Some).value;
+            s = resultPartswState;
+            args.push(resultPartswValue);
+            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+        };
+    };
+    if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
+    s.pos = s.pos + 1;
+    ins = validationBlock(sourceText, s); Res { st: resultPartsinsState, out: resultPartsinsOk } = ins;
+    if resultPartsinsOk is Option::None { return Res<Int> { st: resultPartsinsState, out: Option::None }; };
+    resultPartsinsValue = (resultPartsinsOk as Option::Some).value;
+    s = resultPartsinsState;
+    outs = validationBlock(sourceText, s); Res { st: resultPartsoutsState, out: resultPartsoutsOk } = outs;
+    if resultPartsoutsOk is Option::None { return Res<Int> { st: resultPartsoutsState, out: Option::None }; };
+    resultPartsoutsValue = (resultPartsoutsOk as Option::Some).value;
+    s = resultPartsoutsState;
+    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return failStr(s, "expected {"); };
+    s.pos = s.pos + 1;
+    bodyVals = [];
+    loop = true;
+    while loop ~ {
+        if atKind(sourceText, s, lex::TokenKind::RBrace) { s.pos = s.pos + 1; loop = false; }
+        else {
+            vv = validationStatement(sourceText, s); Res { st: resultPartsvvState, out: resultPartsvvOk } = vv;
+            if resultPartsvvOk is Option::None { return Res<Int> { st: resultPartsvvState, out: Option::None }; };
+            resultPartsvvValue = (resultPartsvvOk as Option::Some).value;
+            s = resultPartsvvState;
+            sp = splitAffirm(s, resultPartsvvValue); Res { st: resultPartsspState, out: resultPartsspOk } = sp;
+            if resultPartsspOk is Option::None { return Res<Int> { st: resultPartsspState, out: Option::None }; };
+            resultPartsspValue = (resultPartsspOk as Option::Some).value;
+            s = resultPartsspState;
+            for x in resultPartsspValue { bodyVals.push(x); };
+            if atKind(sourceText, s, lex::TokenKind::Semi) { while atKind(sourceText, s, lex::TokenKind::Semi) ~ { s.pos = s.pos + 1; }; };
+        };
+    };
+    nn = putName(s, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    ps = namesList(resultPartsnnState, args); Res { st: resultPartspsState, out: resultPartspsOk } = ps;
+    if resultPartspsOk is Option::None { return Res<Int> { st: resultPartspsState, out: resultPartspsOk }; };
+    resultPartspsValue = (resultPartspsOk as Option::Some).value;
+    il = validationsList(resultPartspsState, resultPartsinsValue); Res { st: resultPartsilState, out: resultPartsilOk } = il;
+    if resultPartsilOk is Option::None { return Res<Int> { st: resultPartsilState, out: resultPartsilOk }; };
+    resultPartsilValue = (resultPartsilOk as Option::Some).value;
+    ol = validationsList(resultPartsilState, resultPartsoutsValue); Res { st: resultPartsolState, out: resultPartsolOk } = ol;
+    if resultPartsolOk is Option::None { return Res<Int> { st: resultPartsolState, out: resultPartsolOk }; };
+    resultPartsolValue = (resultPartsolOk as Option::Some).value;
+    bl = validationsList(resultPartsolState, bodyVals); Res { st: resultPartsblState, out: resultPartsblOk } = bl;
+    if resultPartsblOk is Option::None { return Res<Int> { st: resultPartsblState, out: resultPartsblOk }; };
+    resultPartsblValue = (resultPartsblOk as Option::Some).value;
+    return stmtNode(resultPartsblState, AstStatement::ProofDef { n: resultPartsnnValue, ps: resultPartspsValue, ins: resultPartsilValue, outs: resultPartsolValue, body: resultPartsblValue });
+};
+
+struct CompoundOp {
+    ok: Bool,
+    step: Int,
+    prim: AstPrim,
+};
+fn compoundAssignOpAt(sourceText: &lex::LexedSource, st: &St) -> CompoundOp ~ {
+    match lex::tokKindAt(sourceText, st.pos) {
+        lex::TokenKind::PlusEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::Plus }; },
+        lex::TokenKind::MinusEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::Minus }; },
+        lex::TokenKind::StarEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::Times }; },
+        lex::TokenKind::SlashEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::Div }; },
+        lex::TokenKind::PercentEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::Mod }; },
+        lex::TokenKind::PlusPercentEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::WrapAdd }; },
+        lex::TokenKind::MinusPercentEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::WrapSub }; },
+        lex::TokenKind::StarPercentEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::WrapMul }; },
+        lex::TokenKind::PlusPipeEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::SatAdd }; },
+        lex::TokenKind::MinusPipeEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::SatSub }; },
+        lex::TokenKind::StarPipeEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::SatMul }; },
+        lex::TokenKind::AmpEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::BitAnd }; },
+        lex::TokenKind::PipeEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::BitOr }; },
+        lex::TokenKind::CaretEq => { return CompoundOp { ok: true, step: 1, prim: AstPrim::BitXor }; },
+        lex::TokenKind::Lt if st.pos >= 0 && st.pos + 1 < size(&sourceText.tokens)
+            && get(&sourceText.tokens, st.pos).end = get(&sourceText.tokens, st.pos + 1).start
+            && match get(&sourceText.tokens, st.pos + 1).kind { lex::TokenKind::LtEq => true, _ => false } => {
+            return CompoundOp { ok: true, step: 2, prim: AstPrim::Shl };
+        },
+        lex::TokenKind::Gt if st.pos >= 0 && st.pos + 1 < size(&sourceText.tokens)
+            && get(&sourceText.tokens, st.pos).end = get(&sourceText.tokens, st.pos + 1).start
+            && match get(&sourceText.tokens, st.pos + 1).kind { lex::TokenKind::GtEq => true, _ => false } => {
+            return CompoundOp { ok: true, step: 2, prim: AstPrim::Shr };
+        },
+        _ => { return CompoundOp { ok: false, step: 0, prim: AstPrim::Plus }; },
+    };
+};
+fn tryDerefAssign(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    savePos = s.pos;
+    save = checkpoint(s);
+    lhs = derefPlace(sourceText, s); Res { st: resultPartslhsState, out: resultPartslhsOk } = lhs;
+    if resultPartslhsOk is Option::None { return Res<Int> { st: restore(resultPartslhsState, save), out: Option::None }; };
+    resultPartslhsValue = (resultPartslhsOk as Option::Some).value;
+    s = resultPartslhsState;
+    if atKind(sourceText, s, lex::TokenKind::Eq) && !atKindAt(sourceText, s, 1, lex::TokenKind::Eq) {
+        s.pos = s.pos + 1;
+        e = expression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
+        if resultPartseOk is Option::None { return Res<Int> { st: resultPartseState, out: resultPartseOk }; };
+        resultPartseValue = (resultPartseOk as Option::Some).value;
+        s = resultPartseState;
+        return stmtNode(s, AstStatement::AssignDeref { a: resultPartslhsValue, b: resultPartseValue });
+    };
+    cop = compoundAssignOpAt(sourceText, &s);
+    if cop.ok {
+        e = expression(sourceText, withPos(s, s.pos + cop.step)); Res { st: eSt, out: eOk } = e;
+        if eOk is Option::None { return Res<Int> { st: eSt, out: eOk }; };
+        rhs = (eOk as Option::Some).value;
+        endPos = eSt.pos;
+        lhs2 = derefPlace(sourceText, withPos(eSt, savePos)); Res { st: l2St, out: l2Ok } = lhs2;
+        if l2Ok is Option::None { return Res<Int> { st: l2St, out: l2Ok }; };
+        comb = primExpr(withPos(l2St, endPos), cop.prim, [(l2Ok as Option::Some).value, rhs]); Res { st: cSt, out: cOk } = comb;
+        if cOk is Option::None { return Res<Int> { st: cSt, out: cOk }; };
+        return stmtNode(cSt, AstStatement::AssignDeref { a: resultPartslhsValue, b: (cOk as Option::Some).value });
+    };
+    return Res<Int> { st: restore(s, save), out: Option::None };
+};
+fn derefPlace(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    // withFields over (derefExpression | parens derefExpression), no method calls
+    s = st;
+    base = derefBase(sourceText, s); Res { st: resultPartsbaseState, out: resultPartsbaseOk } = base;
+    if resultPartsbaseOk is Option::None { return Res<Int> { st: resultPartsbaseState, out: resultPartsbaseOk }; };
+    resultPartsbaseValue = (resultPartsbaseOk as Option::Some).value;
+    acc = resultPartsbaseValue;
+    s = resultPartsbaseState;
+    loop = true;
+    while loop ~ {
+        k = eatKind(sourceText, s, lex::TokenKind::KwAs); Res { st: resultPartskState, out: resultPartskOk } = k;
+        resultPartskValue = (resultPartskOk as Option::Some).value;
+        if resultPartskValue {
+            s2 = resultPartskState;
+            dc = isCastTargetNode(sourceText, s2); Res { st: resultPartsdcState, out: resultPartsdcOk } = dc;
+            if resultPartsdcOk is Option::None { return Res<Int> { st: resultPartsdcState, out: Option::None }; };
+            resultPartsdcValue = (resultPartsdcOk as Option::Some).value;
+            s = resultPartsdcState;
+            cast = castExprOf(s, resultPartsdcValue, acc); Res { st: resultPartscastState, out: resultPartscastOk } = cast;
+            if resultPartscastOk is Option::None { return Res<Int> { st: resultPartscastState, out: resultPartscastOk }; };
+            resultPartscastValue = (resultPartscastOk as Option::Some).value;
+            s = resultPartscastState;
+            acc = resultPartscastValue;
+        } else {
+            s = resultPartskState;
+            if atKind(sourceText, s, lex::TokenKind::Dot) {
+                s.pos = s.pos + 1;
+                if atKind(sourceText, s, lex::TokenKind::IntLit) {
+                    idxText = lex::tokStr(sourceText, s.pos);
+                    s.pos = s.pos + 1;
+                    idx = parseNonNegativeStr(idxText);
+                    if idx < 0 { return failStr(s, "expected a tuple index"); };
+                    ti = exprNode(s, AstExpression::TupleIndex { target: acc, index: idx }); Res { st: tiState, out: tiOk } = ti;
+                    if tiOk is Option::None { return Res<Int> { st: tiState, out: tiOk }; };
+                    s = tiState;
+                    acc = (tiOk as Option::Some).value;
+                } else {
+                    v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+                    if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+                    fname = (resultPartsvOk as Option::Some).value;
+                    s = resultPartsvState;
+                    fe = fieldExprOf(s, fname, acc); Res { st: resultPartsfeState, out: resultPartsfeOk } = fe;
+                    if resultPartsfeOk is Option::None { return Res<Int> { st: resultPartsfeState, out: resultPartsfeOk }; };
+                    resultPartsfeValue = (resultPartsfeOk as Option::Some).value;
+                    s = resultPartsfeState;
+                    acc = resultPartsfeValue;
+                };
+            } else { loop = false; };
+        };
+    };
+    return ok(s, acc);
+};
+fn derefBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    if atKind(sourceText, s, lex::TokenKind::Star) {
+        s.pos = s.pos + 1;
+        inner = nonInfixExpr(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+        if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: resultPartsinnerOk }; };
+        resultPartsinnerValue = (resultPartsinnerOk as Option::Some).value;
+        return primExpr(resultPartsinnerState, AstPrim::DerefOf, [resultPartsinnerValue]);
+    };
+    if atKind(sourceText, s, lex::TokenKind::LParen) {
+        s.pos = s.pos + 1;
+        inner = derefPlace(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+        if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: resultPartsinnerOk }; };
+        resultPartsinnerValue = (resultPartsinnerOk as Option::Some).value;
+        s = resultPartsinnerState;
+        if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
+        s.pos = s.pos + 1;
+        return ok(s, resultPartsinnerValue);
+    };
+    return failStr(s, "expected a dereference");
+};
+fn tryFieldAssign(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    savePos = s.pos;
+    save = checkpoint(s);
+    lhs = fieldAssignPlace(sourceText, s, true); Res { st: lhsState, out: lhsOk } = lhs;
+    if lhsOk is Option::None { return Res<Int> { st: restore(lhsState, save), out: Option::None }; };
+    lhsVal = (lhsOk as Option::Some).value;
+    s = lhsState;
+    if atKind(sourceText, s, lex::TokenKind::Eq) && !atKindAt(sourceText, s, 1, lex::TokenKind::Eq) {
+        s.pos = s.pos + 1;
+        e = expression(sourceText, s); Res { st: eState, out: eOk } = e;
+        if eOk is Option::None { return Res<Int> { st: eState, out: eOk }; };
+        return stmtNode(eState, AstStatement::AssignDeref { a: lhsVal, b: (eOk as Option::Some).value });
+    };
+    cop = compoundAssignOpAt(sourceText, &s);
+    if cop.ok {
+        e = expression(sourceText, withPos(s, s.pos + cop.step)); Res { st: eSt, out: eOk } = e;
+        if eOk is Option::None { return Res<Int> { st: eSt, out: eOk }; };
+        rhs = (eOk as Option::Some).value;
+        endPos = eSt.pos;
+        lhs2 = fieldAssignPlace(sourceText, withPos(eSt, savePos), true); Res { st: l2St, out: l2Ok } = lhs2;
+        if l2Ok is Option::None { return Res<Int> { st: l2St, out: l2Ok }; };
+        comb = primExpr(withPos(l2St, endPos), cop.prim, [(l2Ok as Option::Some).value, rhs]); Res { st: cSt, out: cOk } = comb;
+        if cOk is Option::None { return Res<Int> { st: cSt, out: cOk }; };
+        return stmtNode(cSt, AstStatement::AssignDeref { a: lhsVal, b: (cOk as Option::Some).value });
+    };
+    return Res<Int> { st: restore(s, save), out: Option::None };
+};
+fn fieldAssignPlace(sourceText: &lex::LexedSource, st: St, requireField: Bool) -> Res<Int> ~ {
+    s = st;
+    base = fieldAssignBase(sourceText, s); Res { st: baseState, out: baseOk } = base;
+    if baseOk is Option::None { return Res<Int> { st: baseState, out: baseOk }; };
+    acc = (baseOk as Option::Some).value;
+    s = baseState;
+    hasField = false;
+    lastWasField = false;
+    loop = true;
+    while loop ~ {
+        k = eatKind(sourceText, s, lex::TokenKind::KwAs); Res { st: kState, out: kOk } = k;
+        kVal = (kOk as Option::Some).value;
+        if kVal {
+            s2 = kState;
+            dc = isCastTargetNode(sourceText, s2); Res { st: dcState, out: dcOk } = dc;
+            if dcOk is Option::None { return Res<Int> { st: dcState, out: Option::None }; };
+            cast = castExprOf(dcState, (dcOk as Option::Some).value, acc); Res { st: castState, out: castOk } = cast;
+            if castOk is Option::None { return Res<Int> { st: castState, out: castOk }; };
+            s = castState;
+            acc = (castOk as Option::Some).value;
+            lastWasField = false;
+        } else {
+            s = kState;
+            if atKind(sourceText, s, lex::TokenKind::Dot) {
+                s.pos = s.pos + 1;
+                if atKind(sourceText, s, lex::TokenKind::IntLit) {
+                    idxText = lex::tokStr(sourceText, s.pos);
+                    s.pos = s.pos + 1;
+                    idx = parseNonNegativeStr(idxText);
+                    if idx < 0 { return failStr(s, "expected a tuple index"); };
+                    ti = exprNode(s, AstExpression::TupleIndex { target: acc, index: idx }); Res { st: tiState, out: tiOk } = ti;
+                    if tiOk is Option::None { return Res<Int> { st: tiState, out: tiOk }; };
+                    s = tiState;
+                    acc = (tiOk as Option::Some).value;
+                    hasField = true;
+                    lastWasField = true;
+                } else {
+                    v = parseVariable(sourceText, s); Res { st: vState, out: vOk } = v;
+                    if vOk is Option::None { return Res<Int> { st: vState, out: Option::None }; };
+                    fname = (vOk as Option::Some).value;
+                    fe = fieldExprOf(vState, fname, acc); Res { st: feState, out: feOk } = fe;
+                    if feOk is Option::None { return Res<Int> { st: feState, out: feOk }; };
+                    s = feState;
+                    acc = (feOk as Option::Some).value;
+                    hasField = true;
+                    lastWasField = true;
+                };
+            } else { loop = false; };
+        };
+    };
+    if requireField && (!hasField || !lastWasField) { return failStr(s, "expected a field place"); };
+    return ok(s, acc);
+};
+fn fieldAssignBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    if atKind(sourceText, s, lex::TokenKind::LParen) {
+        s.pos = s.pos + 1;
+        inner = fieldAssignPlace(sourceText, s, false); Res { st: inState, out: inOk } = inner;
+        if inOk is Option::None { return Res<Int> { st: inState, out: inOk }; };
+        s = inState;
+        if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
+        s.pos = s.pos + 1;
+        return ok(s, (inOk as Option::Some).value);
+    };
+    v = parseVariable(sourceText, s); Res { st: vState, out: vOk } = v;
+    if vOk is Option::None { return Res<Int> { st: vState, out: Option::None }; };
+    nn = putName(vState, (vOk as Option::Some).value); Res { st: nnState, out: nnOk } = nn;
+    if nnOk is Option::None { return Res<Int> { st: nnState, out: nnOk }; };
+    return exprNode(nnState, AstExpression::Var { n: (nnOk as Option::Some).value });
+};
+
+// ---- match ----
+
+
+fn matchHead(sourceText: &lex::LexedSource, st: St) -> Res<MatchHead> ~ {
+    k = eatKind(sourceText, st, lex::TokenKind::KwMatch); Res { st: resultPartskState, out: resultPartskOk } = k;
+    resultPartskValue = (resultPartskOk as Option::Some).value;
+    if !resultPartskValue { return failStr(resultPartskState, "expected match"); };
+    s = resultPartskState;
+    sc = condExpression(sourceText, s); Res { st: resultPartsscState, out: resultPartsscOk } = sc;
+    if resultPartsscOk is Option::None { return Res<MatchHead> { st: resultPartsscState, out: Option::None }; };
+    resultPartsscValue = (resultPartsscOk as Option::Some).value;
+    s = resultPartsscState;
+    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return failStr(s, "expected {"); };
+    s.pos = s.pos + 1;
+    return ok(s, MatchHead { scrutinee: resultPartsscValue });
+};
+fn parseFlatMatch(sourceText: &lex::LexedSource, st: St, valueForm: Bool) -> Res<Int> ~ {
+    Res { st: s, out: head } = matchHead(sourceText, st);
+    if head is Option::None { return Res<Int> { st: s, out: Option::None }; };
+    subject = (head as Option::Some).value.scrutinee;
+    let arms: List<FlatArmInput> = [];
+    while !atKind(sourceText, s, lex::TokenKind::RBrace) ~ {
+        Res { st: ps, out: p } = parsePattern(sourceText, s);
+        if p is Option::None { return Res<Int> { st: ps, out: Option::None }; };
+        s = ps;
+        guardId = -1;
+        if atKind(sourceText, s, lex::TokenKind::KwIf) {
+            s.pos = s.pos + 1;
+            Res { st: gs, out: g } = expression(sourceText, s);
+            if g is Option::None { return Res<Int> { st: gs, out: Option::None }; };
+            s = gs;
+            guardId = (g as Option::Some).value;
+        };
+        if !atKind(sourceText, s, lex::TokenKind::FatArrow) { return failStr(s, "expected =>"); };
+        s.pos = s.pos + 1;
+        body = -1;
+        if valueForm {
+            Res { st: es, out: e } = expression(sourceText, s);
+            if e is Option::None { return Res<Int> { st: es, out: Option::None }; };
+            s = es;
+            body = (e as Option::Some).value;
+        } else {
+            Res { st: bs, out: xs } = curlyBlock(sourceText, s);
+            if xs is Option::None { return Res<Int> { st: bs, out: Option::None }; };
+            Res { st: ss, out: lst } = statementsList(bs, (xs as Option::Some).value);
+            if lst is Option::None { return Res<Int> { st: ss, out: Option::None }; };
+            s = ss;
+            body = (lst as Option::Some).value;
+        };
+        arms.push(FlatArmInput { pattern: (p as Option::Some).value, guard: guardId, body: body });
+        if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; };
+    };
+    s.pos = s.pos + 1;
+    if size(&arms) = 0 { return failStr(s, "A match needs at least one arm"); };
+    end = if valueForm { AstNode::FlatExprArmEnd } else { AstNode::FlatStmtArmEnd };
+    Res { st: es, out: endId } = emit(s, end);
+    s = es;
+    tail = (endId as Option::Some).value;
+    i = size(&arms) - 1;
+    while i >= 0 [{ affirm i < size(arms); affirm i >= -1; }] shrinks i + 1 {
+        a = &get(arms, i);
+        arm = if valueForm {
+            if (*a).guard >= 0 { AstNode::GuardedExprArm { pattern: (*a).pattern, guard: (*a).guard, body: (*a).body, tail: tail } }
+            else { AstNode::FlatExprArm { pattern: (*a).pattern, body: (*a).body, tail: tail } }
+        } else {
+            if (*a).guard >= 0 { AstNode::GuardedStmtArm { pattern: (*a).pattern, guard: (*a).guard, body: (*a).body, tail: tail } }
+            else { AstNode::FlatStmtArm { pattern: (*a).pattern, body: (*a).body, tail: tail } }
+        };
+        Res { st: ns, out: n } = emit(s, arm);
+        s = ns;
+        tail = (n as Option::Some).value;
+        i = i - 1;
+    };
+    if valueForm { return exprNode(s, AstExpression::MatchExpr { subject: subject, arms: tail }); };
+    return stmtNode(s, AstStatement::Match { subject: subject, arms: tail });
+};
+fn matchStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    Res { st: s, out: m } = parseFlatMatch(sourceText, st, false);
+    if m is Option::None { return Res<List<Int>> { st: s, out: Option::None }; };
+    return ok(s, [(m as Option::Some).value]);
+};
+
+// ---- for loops ----
+fn assignsVar(st: &St, var: &String, stmts: &List<Int>) -> Bool ~ {
+    return assignsScope(st, var, stmts, -1);
+};
+fn flatBindsPatItemList(st: &St, head: Int, name: &String) -> Bool ~ {
+    i = head;
+    while i >= 0 ~ {
+        item = nodeAt(st, i);
+        if !(item is AstNode::PatItem) { return false; };
+        it = item as AstNode::PatItem;
+        if flatBindsName(st, it.pattern, name) { return true; };
+        i = it.tail;
+    };
+    return false;
+};
+fn flatBindsName(st: &St, pat: Int, name: &String) -> Bool ~ {
+    nd = nodeAt(st, pat);
+    if nd is AstNode::PatWild || nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange || nd is AstNode::PatIntRangeIncl || nd is AstNode::PatTypedInt || nd is AstNode::PatTypedIntRange || nd is AstNode::PatStr { return false; };
+    if nd is AstNode::PatBind { return nameText(st, (nd as AstNode::PatBind).name) = name; };
+    if nd is AstNode::PatAt {
+        pa = nd as AstNode::PatAt;
+        if nameText(st, pa.name) = name { return true; };
+        return flatBindsName(st, pa.pattern, name);
+    };
+    if nd is AstNode::PatTuple { return flatBindsPatItemList(st, (nd as AstNode::PatTuple).items, name); };
+    if nd is AstNode::PatOr { return flatBindsPatItemList(st, (nd as AstNode::PatOr).items, name); };
+    if nd is AstNode::PatCtor {
+        i = (nd as AstNode::PatCtor).fields;
+        while i >= 0 ~ {
+            fld = nodeAt(st, i);
+            if !(fld is AstNode::PatField) { return false; };
+            f = fld as AstNode::PatField;
+            if flatBindsName(st, f.pattern, name) { return true; };
+            i = f.tail;
+        };
+        return false;
+    };
+    if nd is AstNode::PatSeq {
+        ps = nd as AstNode::PatSeq;
+        if flatBindsPatItemList(st, ps.prefix, name) { return true; };
+        rNd = nodeAt(st, ps.rest);
+        if rNd is AstNode::OptName {
+            ov = (rNd as AstNode::OptName).value;
+            if ov is AstOptName::SomeName {
+                if nameText(st, (ov as AstOptName::SomeName).n) = name { return true; };
+            };
+        };
+        return flatBindsPatItemList(st, ps.suffix, name);
+    };
+    if !(nd is AstNode::FlatPattern) { return false; };
+    i = (nd as AstNode::FlatPattern).bindings;
+    while i >= 0 ~ {
+        b = nodeAt(st, i);
+        if !(b is AstNode::FlatBinding) { return false; };
+        f = b as AstNode::FlatBinding;
+        if nameText(st, f.binder) = name { return true; };
+        i = f.tail;
+    };
+    return false;
+};
+fn flatArmsAssign(st: &St, subject: Int, arms: Int, var: &String) -> Bool ~ {
+    if assignsNode(st, var, subject) { return true; };
+    i = arms;
+    while i >= 0 ~ {
+        n = nodeAt(st, i);
+        if n is AstNode::FlatStmtArm {
+            a = n as AstNode::FlatStmtArm;
+            if !flatBindsName(st, a.pattern, var) && assignsNode(st, var, a.body) { return true; };
+            i = a.tail;
+        } else if n is AstNode::GuardedStmtArm {
+            a = n as AstNode::GuardedStmtArm;
+            if !flatBindsName(st, a.pattern, var) && (assignsNode(st, var, a.guard) || assignsNode(st, var, a.body)) { return true; };
+            i = a.tail;
+        } else if n is AstNode::FlatExprArm {
+            a = n as AstNode::FlatExprArm;
+            if !flatBindsName(st, a.pattern, var) && assignsNode(st, var, a.body) { return true; };
+            i = a.tail;
+        } else if n is AstNode::GuardedExprArm {
+            a = n as AstNode::GuardedExprArm;
+            if !flatBindsName(st, a.pattern, var) && (assignsNode(st, var, a.guard) || assignsNode(st, var, a.body)) { return true; };
+            i = a.tail;
+        } else { return false; };
+    };
+    return false;
+};
+fn assignsScope(st: &St, var: &String, stmts: &List<Int>, result: Int) -> Bool ~ {
+    for id in stmts {
+        n = nodeAt(st, id);
+        if n is AstNode::Statement {
+            v = (n as AstNode::Statement).value;
+            if v is AstStatement::IfLet {
+                f = v as AstStatement::IfLet;
+                if assignsNode(st, var, f.subject) || assignsNode(st, var, f.no) { return true; };
+                if !flatBindsName(st, f.pattern, var) && assignsNode(st, var, f.yes) { return true; };
+            } else if v is AstStatement::Match {
+                m = v as AstStatement::Match;
+                if flatArmsAssign(st, m.subject, m.arms, var) { return true; };
+            } else if v is AstStatement::LetPattern {
+                lp = v as AstStatement::LetPattern;
+                if assignsNode(st, var, lp.subject) { return true; };
+                if flatBindsName(st, lp.pattern, var) { return false; };
+            } else if v is AstStatement::LetElse {
+                le = v as AstStatement::LetElse;
+                if assignsNode(st, var, le.subject) || assignsNode(st, var, le.otherwise) { return true; };
+                if flatBindsName(st, le.pattern, var) { return false; };
+            } else if v is AstStatement::WhileLet {
+                wl = v as AstStatement::WhileLet;
+                if assignsNode(st, var, wl.subject) || assignsNode(st, var, wl.vs) || assignsNode(st, var, wl.t) { return true; };
+                if !flatBindsName(st, wl.pattern, var) && assignsNode(st, var, wl.xs) { return true; };
+            } else if v is AstStatement::Let {
+                binding = v as AstStatement::Let;
+                if assignsNode(st, var, binding.e) { return true; };
+                if nameText(st, binding.n) = var { return false; };
+            } else {
+                if v is AstStatement::Assign {
+                    assignment = v as AstStatement::Assign;
+                    if nameText(st, assignment.n) = var { return true; };
+                };
+                if v is AstStatement::PackLoop {
+                    pack = v as AstStatement::PackLoop;
+                    if nameText(st, pack.i) = var || nameText(st, pack.a) = var { return true; };
+                };
+                for child in nodeChildren(n) { if assignsNode(st, var, child) { return true; }; };
+            };
+        };
+    };
+    return assignsNode(st, var, result);
+};
+fn assignsNode(st: &St, var: &String, id: Int) -> Bool ~ {
+    if id < 0 { return false; };
+    n = nodeAt(st, id);
+    if n is AstNode::Value {
+        if (n as AstNode::Value).value is AstValue::VFunct { return false; };
+    };
+    if n is AstNode::Expressions {
+        for child in exprListIds(st, id) { if assignsNode(st, var, child) { return true; }; };
+        return false;
+    };
+    if n is AstNode::Statements { return assignsVar(st, var, statementsListIds(st, id)); };
+    if n is AstNode::Statement { return assignsVar(st, var, [id]); };
+    if n is AstNode::Expression {
+        value = (n as AstNode::Expression).value;
+        if value is AstExpression::F {
+            call = value as AstExpression::F;
+            headNode = nodeAt(st, call.f);
+            if headNode is AstNode::Expression {
+                headValue = (headNode as AstNode::Expression).value;
+                if headValue is AstExpression::Val {
+                    if valueBuiltinPrim(st, (headValue as AstExpression::Val).v).eqStr("BorrowMutOf") {
+                        args = exprListIds(st, call.xs);
+                        if size(args) = 1 { if exprVarName(st, get(args, 0)) = var { return true; }; };
+                    };
+                };
+            };
+        };
+        if value is AstExpression::MatchExpr {
+            m = value as AstExpression::MatchExpr;
+            return flatArmsAssign(st, m.subject, m.arms, var);
+        };
+        if value is AstExpression::IfLetExpr {
+            f = value as AstExpression::IfLetExpr;
+            return flatArmsAssign(st, f.subject, f.arm, var) || assignsNode(st, var, f.no);
+        };
+        if value is AstExpression::BlockExpr {
+            block = value as AstExpression::BlockExpr;
+            return assignsScope(st, var, statementsListIds(st, block.xs), block.e);
+        };
+    };
+    for child in nodeChildren(n) { if assignsNode(st, var, child) { return true; }; };
+    return false;
+};
+fn statementsListIds(st: &St, id: Int) -> List<Int> ~ {
+    out = [];
+    cur = id;
+    loop = true;
+    while loop ~ {
+        n = nodeAt(st, cur);
+        if n is AstNode::Statements {
+            v = (n as AstNode::Statements).value;
+            match v {
+                AstStatements::End => { loop = false; },
+                AstStatements::Cons { head: h, tail: t } => { out.push(h); cur = t; },
+            };
+        } else { loop = false; };
+    };
+    return out;
+};
+fn forStatement(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    startPos = st.pos;
+    k = eatKind(sourceText, st, lex::TokenKind::KwFor); Res { st: resultPartskState, out: resultPartskOk } = k;
+    s = resultPartskState;
+    first = parseVariable(sourceText, s); Res { st: resultPartsfirstState, out: resultPartsfirstOk } = first;
+    if resultPartsfirstOk is Option::None { return Res<List<Int>> { st: resultPartsfirstState, out: Option::None }; };
+    resultPartsfirstValue = (resultPartsfirstOk as Option::Some).value;
+    s = resultPartsfirstState;
+    second = String::new();
+    hasSecond = false;
+    if atKind(sourceText, s, lex::TokenKind::Comma) {
+        s.pos = s.pos + 1;
+        w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
+        if resultPartswOk is Option::None { return Res<List<Int>> { st: resultPartswState, out: Option::None }; };
+        resultPartswValue = (resultPartswOk as Option::Some).value;
+        second = resultPartswValue;
+        hasSecond = true;
+        s = resultPartswState;
+    };
+    ik = eatKind(sourceText, s, lex::TokenKind::KwIn); Res { st: resultPartsikState, out: resultPartsikOk } = ik;
+    resultPartsikValue = (resultPartsikOk as Option::Some).value;
+    if !resultPartsikValue { return failStr(resultPartsikState, "expected in"); };
+    s = resultPartsikState;
+    start = condExpression(sourceText, s); Res { st: resultPartsstartState, out: resultPartsstartOk } = start;
+    if resultPartsstartOk is Option::None { return Res<List<Int>> { st: resultPartsstartState, out: Option::None }; };
+    resultPartsstartValue = (resultPartsstartOk as Option::Some).value;
+    s = resultPartsstartState;
+    hasEnd = false;
+    endExpr = 0;
+    if atKind(sourceText, s, lex::TokenKind::DotDotEq) {
+        return fail(s, String::fromStr("inclusive ranges (..=) are only supported in patterns; write a..(b + 1) in loops/quantifiers"));
+    };
+    if atKind(sourceText, s, lex::TokenKind::DotDot) {
+        s.pos = s.pos + 1;
+        e = condExpression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
+        if resultPartseOk is Option::None { return Res<List<Int>> { st: resultPartseState, out: Option::None }; };
+        resultPartseValue = (resultPartseOk as Option::Some).value;
+        endExpr = resultPartseValue;
+        hasEnd = true;
+        s = resultPartseState;
+    };
+    inv = optContract(sourceText, s); Res { st: resultPartsinvState, out: resultPartsinvOk } = inv;
+    if resultPartsinvOk is Option::None { return Res<List<Int>> { st: resultPartsinvState, out: Option::None }; };
+    resultPartsinvValue = (resultPartsinvOk as Option::Some).value;
+    s = resultPartsinvState;
+    body = curlyBlock(sourceText, s); Res { st: resultPartsbodyState, out: resultPartsbodyOk } = body;
+    if resultPartsbodyOk is Option::None { return Res<List<Int>> { st: resultPartsbodyState, out: Option::None }; };
+    resultPartsbodyValue = (resultPartsbodyOk as Option::Some).value;
+    s = resultPartsbodyState;
+    lc = srcLineCol(sourceText, s, startPos);
+    place = catStrings(String::fromInt(get(lc, 0)), catStrS(":", String::fromInt(get(lc, 1))));
+    if hasSecond && hasEnd { return failStr(s, "A for loop over a range has one variable, as in for i in 0..n"); };
+    pack = clone(s.pack);
+    if size(pack.bytes) > 0 {
+        overPack = false;
+        takes = false;
+        if hasEnd { overPack = exprMentionsVar(&s, resultPartsstartValue, &pack) || exprMentionsVar(&s, endExpr, &pack); }
+        else {
+            takes = exprVarName(&s, resultPartsstartValue) = pack;
+            overPack = takes || exprIsBorrowOfVar(&s, resultPartsstartValue, &pack);
+        };
+        if overPack {
+            return packLoop(s, place, resultPartsfirstValue, second, hasSecond, hasEnd, &pack, takes, resultPartsstartValue, endExpr, resultPartsinvValue, resultPartsbodyValue);
+        };
+    };
+    if hasEnd {
+        return countingLoop(s, resultPartsfirstValue, resultPartsstartValue, endExpr, resultPartsinvValue, resultPartsbodyValue);
+    };
+    if hasSecond {
+        indexName = resultPartsfirstValue;
+        element = second;
+        listName = catStrS("$list ", place);
+        an = putName(s, listName); Res { st: resultPartsanState, out: resultPartsanOk } = an;
+        if resultPartsanOk is Option::None { return Res<List<Int>> { st: resultPartsanState, out: Option::None }; };
+        resultPartsanValue = (resultPartsanOk as Option::Some).value;
+        s = resultPartsanState;
+        assignList = stmtNode(s, AstStatement::Assign { n: resultPartsanValue, e: resultPartsstartValue }); Res { st: resultPartsassignListState, out: resultPartsassignListOk } = assignList;
+        if resultPartsassignListOk is Option::None { return Res<List<Int>> { st: resultPartsassignListState, out: Option::None }; };
+        resultPartsassignListValue = (resultPartsassignListOk as Option::Some).value;
+        s = resultPartsassignListState;
+        loopStmts = elementLoopBody(s, place, indexName, element, listName, resultPartsinvValue, resultPartsbodyValue); Res { st: resultPartsloopStmtsState, out: resultPartsloopStmtsOk } = loopStmts;
+        if resultPartsloopStmtsOk is Option::None { return Res<List<Int>> { st: resultPartsloopStmtsState, out: resultPartsloopStmtsOk }; };
+        resultPartsloopStmtsValue = (resultPartsloopStmtsOk as Option::Some).value;
+        s = resultPartsloopStmtsState;
+        out = [resultPartsassignListValue];
+        for x in resultPartsloopStmtsValue { out.push(x); };
+        return ok(s, out);
+    };
+    indexName = catStrS("$index ", place);
+    element = resultPartsfirstValue;
+    listName = catStrS("$list ", place);
+    an = putName(s, listName); Res { st: resultPartsanState, out: resultPartsanOk } = an;
+    if resultPartsanOk is Option::None { return Res<List<Int>> { st: resultPartsanState, out: Option::None }; };
+    resultPartsanValue = (resultPartsanOk as Option::Some).value;
+    s = resultPartsanState;
+    assignList = stmtNode(s, AstStatement::Assign { n: resultPartsanValue, e: resultPartsstartValue }); Res { st: resultPartsassignListState, out: resultPartsassignListOk } = assignList;
+    if resultPartsassignListOk is Option::None { return Res<List<Int>> { st: resultPartsassignListState, out: Option::None }; };
+    resultPartsassignListValue = (resultPartsassignListOk as Option::Some).value;
+    s = resultPartsassignListState;
+    loopStmts = elementLoopBody(s, place, indexName, element, listName, resultPartsinvValue, resultPartsbodyValue); Res { st: resultPartsloopStmtsState, out: resultPartsloopStmtsOk } = loopStmts;
+    if resultPartsloopStmtsOk is Option::None { return Res<List<Int>> { st: resultPartsloopStmtsState, out: resultPartsloopStmtsOk }; };
+    resultPartsloopStmtsValue = (resultPartsloopStmtsOk as Option::Some).value;
+    s = resultPartsloopStmtsState;
+    out = [resultPartsassignListValue];
+    for x in resultPartsloopStmtsValue { out.push(x); };
+    return ok(s, out);
+};
+fn exprIsBorrowOfVar(st: &St, id: Int, name: &String) -> Bool ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Expression) { return false; };
+    value = (n as AstNode::Expression).value;
+    if !(value is AstExpression::F) { return false; };
+    call = value as AstExpression::F;
+    headNode = nodeAt(st, call.f);
+    if !(headNode is AstNode::Expression) { return false; };
+    headValue = (headNode as AstNode::Expression).value;
+    if !(headValue is AstExpression::Val) { return false; };
+    if !valueBuiltinPrim(st, (headValue as AstExpression::Val).v).eqStr("BorrowOf") { return false; };
+    args = exprListIds(st, call.xs);
+    return size(args) = 1 && exprVarName(st, get(args, 0)) = name;
+};
+fn exprMentionsVar(st: &St, id: Int, name: &String) -> Bool ~ {
+    if id < 0 { return false; };
+    n = nodeAt(st, id);
+    if n is AstNode::Expressions {
+        for child in exprListIds(st, id) { if exprMentionsVar(st, child, name) { return true; }; };
+        return false;
+    };
+    if n is AstNode::Statements {
+        for child in statementsListIds(st, id) { if exprMentionsVar(st, child, name) { return true; }; };
+        return false;
+    };
+    if n is AstNode::Expression {
+        value = (n as AstNode::Expression).value;
+        if value is AstExpression::Var { return exprVarName(st, id) = name; };
+    };
+    if n is AstNode::Value {
+        if (n as AstNode::Value).value is AstValue::VFunct { return false; };
+    };
+    for child in nodeChildren(n) {
+        if exprMentionsVar(st, child, name) { return true; };
+    };
+    return false;
+};
+
+// A loop over the pack of the enclosing function, which each copy of it unrolls: its record keeps the index, the element and the bounds
+fn packLoop(st: St, place: &String, first: &String, second: &String, hasSecond: Bool, hasEnd: Bool, pack: &String, takes: Bool, start: Int, endExpr: Int, inv: &List<Int>, body: &List<Int>) -> Res<List<Int>> ~ {
+    s = st;
+    indexName = catStrS("$index ", place);
+    elementName = catStrS("$element ", place);
+    if hasEnd { indexName = clone(first); }
+    else { if hasSecond { indexName = clone(first); elementName = clone(second); } else { elementName = clone(first); }; };
+    if assignsVar(s, &indexName, body) { return fail(s, cat3(String::fromStr("The body of a for loop over a pack cannot assign its index "), indexName, String::new())); };
+    if assignsVar(s, &elementName, body) { return fail(s, cat3(String::fromStr("The body of a for loop over a pack cannot assign its element "), elementName, String::new())); };
+    lo = start;
+    hi = endExpr;
+    if !hasEnd {
+        z = intExpr(s, 0); Res { st: resultPartszState, out: resultPartszOk } = z;
+        if resultPartszOk is Option::None { return Res<List<Int>> { st: resultPartszState, out: Option::None }; };
+        resultPartszValue = (resultPartszOk as Option::Some).value;
+        s = resultPartszState;
+        lo = resultPartszValue;
+        pv = varExprNode(s, pack); Res { st: resultPartspvState, out: resultPartspvOk } = pv;
+        if resultPartspvOk is Option::None { return Res<List<Int>> { st: resultPartspvState, out: Option::None }; };
+        resultPartspvValue = (resultPartspvOk as Option::Some).value;
+        s = resultPartspvState;
+        se = primExpr(s, AstPrim::Size, [resultPartspvValue]); Res { st: resultPartsseState, out: resultPartsseOk } = se;
+        if resultPartsseOk is Option::None { return Res<List<Int>> { st: resultPartsseState, out: Option::None }; };
+        resultPartsseValue = (resultPartsseOk as Option::Some).value;
+        s = resultPartsseState;
+        hi = resultPartsseValue;
+    };
+    iName = putName(s, &indexName); Res { st: resultPartsiNameState, out: resultPartsiNameOk } = iName;
+    if resultPartsiNameOk is Option::None { return Res<List<Int>> { st: resultPartsiNameState, out: Option::None }; };
+    resultPartsiNameValue = (resultPartsiNameOk as Option::Some).value;
+    s = resultPartsiNameState;
+    aName = putName(s, &elementName); Res { st: resultPartsaNameState, out: resultPartsaNameOk } = aName;
+    if resultPartsaNameOk is Option::None { return Res<List<Int>> { st: resultPartsaNameState, out: Option::None }; };
+    resultPartsaNameValue = (resultPartsaNameOk as Option::Some).value;
+    s = resultPartsaNameState;
+    pName = putName(s, pack); Res { st: resultPartspNameState, out: resultPartspNameOk } = pName;
+    if resultPartspNameOk is Option::None { return Res<List<Int>> { st: resultPartspNameState, out: Option::None }; };
+    resultPartspNameValue = (resultPartspNameOk as Option::Some).value;
+    s = resultPartspNameState;
+    vs = validationsList(s, inv); Res { st: resultPartsvsState, out: resultPartsvsOk } = vs;
+    if resultPartsvsOk is Option::None { return Res<List<Int>> { st: resultPartsvsState, out: Option::None }; };
+    resultPartsvsValue = (resultPartsvsOk as Option::Some).value;
+    s = resultPartsvsState;
+    xs = statementsList(s, body); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+    if resultPartsxsOk is Option::None { return Res<List<Int>> { st: resultPartsxsState, out: Option::None }; };
+    resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+    s = resultPartsxsState;
+    node = stmtNode(s, AstStatement::PackLoop { i: resultPartsiNameValue, a: resultPartsaNameValue, p: resultPartspNameValue, lo: lo, hi: hi, take: takes, inv: resultPartsvsValue, xs: resultPartsxsValue }); Res { st: resultPartsnodeState, out: resultPartsnodeOk } = node;
+    if resultPartsnodeOk is Option::None { return Res<List<Int>> { st: resultPartsnodeState, out: Option::None }; };
+    resultPartsnodeValue = (resultPartsnodeOk as Option::Some).value;
+    return ok(resultPartsnodeState, [resultPartsnodeValue]);
+};
+fn elementLoopBody(st: St, place: &String, indexName: &String, element: &String, listName: &String, inv: &List<Int>, body: &List<Int>) -> Res<List<Int>> ~ {
+    s = st;
+    listVar = varExprNode(s, listName); Res { st: resultPartslistVarState, out: resultPartslistVarOk } = listVar;
+    if resultPartslistVarOk is Option::None { return Res<List<Int>> { st: resultPartslistVarState, out: Option::None }; };
+    resultPartslistVarValue = (resultPartslistVarOk as Option::Some).value;
+    s = resultPartslistVarState;
+    sizeE = primExpr(s, AstPrim::Size, [resultPartslistVarValue]); Res { st: resultPartssizeEState, out: resultPartssizeEOk } = sizeE;
+    if resultPartssizeEOk is Option::None { return Res<List<Int>> { st: resultPartssizeEState, out: Option::None }; };
+    resultPartssizeEValue = (resultPartssizeEOk as Option::Some).value;
+    s = resultPartssizeEState;
+    listVar2 = varExprNode(s, listName); Res { st: resultPartslistVar2State, out: resultPartslistVar2Ok } = listVar2;
+    if resultPartslistVar2Ok is Option::None { return Res<List<Int>> { st: resultPartslistVar2State, out: Option::None }; };
+    resultPartslistVar2Value = (resultPartslistVar2Ok as Option::Some).value;
+    s = resultPartslistVar2State;
+    idxVar = varExprNode(s, indexName); Res { st: resultPartsidxVarState, out: resultPartsidxVarOk } = idxVar;
+    if resultPartsidxVarOk is Option::None { return Res<List<Int>> { st: resultPartsidxVarState, out: Option::None }; };
+    resultPartsidxVarValue = (resultPartsidxVarOk as Option::Some).value;
+    s = resultPartsidxVarState;
+    getE = primExpr(s, AstPrim::Get, [resultPartslistVar2Value, resultPartsidxVarValue]); Res { st: resultPartsgetEState, out: resultPartsgetEOk } = getE;
+    if resultPartsgetEOk is Option::None { return Res<List<Int>> { st: resultPartsgetEState, out: Option::None }; };
+    resultPartsgetEValue = (resultPartsgetEOk as Option::Some).value;
+    s = resultPartsgetEState;
+    en = putName(s, element); Res { st: resultPartsenState, out: resultPartsenOk } = en;
+    if resultPartsenOk is Option::None { return Res<List<Int>> { st: resultPartsenState, out: Option::None }; };
+    resultPartsenValue = (resultPartsenOk as Option::Some).value;
+    s = resultPartsenState;
+    letNode = stmtNode(s, AstStatement::Let { n: resultPartsenValue, e: resultPartsgetEValue }); Res { st: resultPartsletNodeState, out: resultPartsletNodeOk } = letNode;
+    if resultPartsletNodeOk is Option::None { return Res<List<Int>> { st: resultPartsletNodeState, out: Option::None }; };
+    resultPartsletNodeValue = (resultPartsletNodeOk as Option::Some).value;
+    s = resultPartsletNodeState;
+    innerBody = [resultPartsletNodeValue];
+    for x in &body { innerBody.push(x); };
+    zero = intExpr(s, 0); Res { st: resultPartszeroState, out: resultPartszeroOk } = zero;
+    if resultPartszeroOk is Option::None { return Res<List<Int>> { st: resultPartszeroState, out: Option::None }; };
+    resultPartszeroValue = (resultPartszeroOk as Option::Some).value;
+    s = resultPartszeroState;
+    return countingLoop(s, indexName, resultPartszeroValue, resultPartssizeEValue, inv, innerBody);
+};
+fn intExpr(st: St, n: Int) -> Res<Int> ~ {
+    nm = putName(st, String::fromInt(n)); Res { st: resultPartsnmState, out: resultPartsnmOk } = nm;
+    if resultPartsnmOk is Option::None { return Res<Int> { st: resultPartsnmState, out: resultPartsnmOk }; };
+    resultPartsnmValue = (resultPartsnmOk as Option::Some).value;
+    vn = emit(resultPartsnmState, AstNode::Value { value: AstValue::VInt { n: resultPartsnmValue } }); Res { st: resultPartsvnState, out: resultPartsvnOk } = vn;
+    if resultPartsvnOk is Option::None { return Res<Int> { st: resultPartsvnState, out: resultPartsvnOk }; };
+    resultPartsvnValue = (resultPartsvnOk as Option::Some).value;
+    return valExpr(resultPartsvnState, resultPartsvnValue);
+};
+fn countingLoop(st: St, var: &String, lo: Int, hi: Int, inv: &List<Int>, body: &List<Int>) -> Res<List<Int>> ~ {
+    if assignsVar(st, var, body) { return fail(st, cat3(String::fromStr("The body of a for loop cannot assign its loop variable "), var, String::new())); };
+    s = st;
+    loName = catStrS("$lo ", var);
+    hiName = catStrS("$hi ", var);
+    an1 = putName(s, loName); Res { st: resultPartsan1State, out: resultPartsan1Ok } = an1;
+    if resultPartsan1Ok is Option::None { return Res<List<Int>> { st: resultPartsan1State, out: Option::None }; };
+    resultPartsan1Value = (resultPartsan1Ok as Option::Some).value;
+    s = resultPartsan1State;
+    a1 = stmtNode(s, AstStatement::Assign { n: resultPartsan1Value, e: lo }); Res { st: resultPartsa1State, out: resultPartsa1Ok } = a1;
+    if resultPartsa1Ok is Option::None { return Res<List<Int>> { st: resultPartsa1State, out: Option::None }; };
+    resultPartsa1Value = (resultPartsa1Ok as Option::Some).value;
+    s = resultPartsa1State;
+    an2 = putName(s, hiName); Res { st: resultPartsan2State, out: resultPartsan2Ok } = an2;
+    if resultPartsan2Ok is Option::None { return Res<List<Int>> { st: resultPartsan2State, out: Option::None }; };
+    resultPartsan2Value = (resultPartsan2Ok as Option::Some).value;
+    s = resultPartsan2State;
+    a2 = stmtNode(s, AstStatement::Assign { n: resultPartsan2Value, e: hi }); Res { st: resultPartsa2State, out: resultPartsa2Ok } = a2;
+    if resultPartsa2Ok is Option::None { return Res<List<Int>> { st: resultPartsa2State, out: Option::None }; };
+    resultPartsa2Value = (resultPartsa2Ok as Option::Some).value;
+    s = resultPartsa2State;
+    an3 = putName(s, var); Res { st: resultPartsan3State, out: resultPartsan3Ok } = an3;
+    if resultPartsan3Ok is Option::None { return Res<List<Int>> { st: resultPartsan3State, out: Option::None }; };
+    resultPartsan3Value = (resultPartsan3Ok as Option::Some).value;
+    s = resultPartsan3State;
+    loVar = varExprNode(s, loName); Res { st: resultPartsloVarState, out: resultPartsloVarOk } = loVar;
+    if resultPartsloVarOk is Option::None { return Res<List<Int>> { st: resultPartsloVarState, out: Option::None }; };
+    resultPartsloVarValue = (resultPartsloVarOk as Option::Some).value;
+    s = resultPartsloVarState;
+    a3 = stmtNode(s, AstStatement::Assign { n: resultPartsan3Value, e: resultPartsloVarValue }); Res { st: resultPartsa3State, out: resultPartsa3Ok } = a3;
+    if resultPartsa3Ok is Option::None { return Res<List<Int>> { st: resultPartsa3State, out: Option::None }; };
+    resultPartsa3Value = (resultPartsa3Ok as Option::Some).value;
+    s = resultPartsa3State;
+    // invariant facts
+    v1 = varProofAtom(s, var); Res { st: resultPartsv1State, out: resultPartsv1Ok } = v1;
+    if resultPartsv1Ok is Option::None { return Res<List<Int>> { st: resultPartsv1State, out: Option::None }; };
+    resultPartsv1Value = (resultPartsv1Ok as Option::Some).value;
+    s = resultPartsv1State;
+    n1 = atermProof(s, loName); Res { st: resultPartsn1State, out: resultPartsn1Ok } = n1;
+    if resultPartsn1Ok is Option::None { return Res<List<Int>> { st: resultPartsn1State, out: Option::None }; };
+    resultPartsn1Value = (resultPartsn1Ok as Option::Some).value;
+    s = resultPartsn1State;
+    ge = relProofOf(s, AstRel::GtEq, resultPartsv1Value, resultPartsn1Value); Res { st: resultPartsgeState, out: resultPartsgeOk } = ge;
+    if resultPartsgeOk is Option::None { return Res<List<Int>> { st: resultPartsgeState, out: Option::None }; };
+    resultPartsgeValue = (resultPartsgeOk as Option::Some).value;
+    s = resultPartsgeState;
+    geV = validationNode(s, AstValidation::ProofAssert { p: resultPartsgeValue }); Res { st: resultPartsgeVState, out: resultPartsgeVOk } = geV;
+    if resultPartsgeVOk is Option::None { return Res<List<Int>> { st: resultPartsgeVState, out: Option::None }; };
+    resultPartsgeVValue = (resultPartsgeVOk as Option::Some).value;
+    s = resultPartsgeVState;
+    v2 = varProofAtom(s, var); Res { st: resultPartsv2State, out: resultPartsv2Ok } = v2;
+    if resultPartsv2Ok is Option::None { return Res<List<Int>> { st: resultPartsv2State, out: Option::None }; };
+    resultPartsv2Value = (resultPartsv2Ok as Option::Some).value;
+    s = resultPartsv2State;
+    n2 = atermProof(s, hiName); Res { st: resultPartsn2State, out: resultPartsn2Ok } = n2;
+    if resultPartsn2Ok is Option::None { return Res<List<Int>> { st: resultPartsn2State, out: Option::None }; };
+    resultPartsn2Value = (resultPartsn2Ok as Option::Some).value;
+    s = resultPartsn2State;
+    le = relProofOf(s, AstRel::LtEq, resultPartsv2Value, resultPartsn2Value); Res { st: resultPartsleState, out: resultPartsleOk } = le;
+    // Haskell uses GtEq for lo and LtEq for hi; rel indices: Eq0 NotEq1 Lt2 Gt3 LtEq4 GtEq5
+    if resultPartsleOk is Option::None { return Res<List<Int>> { st: resultPartsleState, out: Option::None }; };
+    resultPartsleValue = (resultPartsleOk as Option::Some).value;
+    s = resultPartsleState;
+    leV = validationNode(s, AstValidation::ProofAssert { p: resultPartsleValue }); Res { st: resultPartsleVState, out: resultPartsleVOk } = leV;
+    if resultPartsleVOk is Option::None { return Res<List<Int>> { st: resultPartsleVState, out: Option::None }; };
+    resultPartsleVValue = (resultPartsleVOk as Option::Some).value;
+    s = resultPartsleVState;
+    allInv = [resultPartsgeVValue, resultPartsleVValue];
+    for x in &inv { allInv.push(x); };
+    // condition var < hi
+    c1 = varExprNode(s, var); Res { st: resultPartsc1State, out: resultPartsc1Ok } = c1;
+    if resultPartsc1Ok is Option::None { return Res<List<Int>> { st: resultPartsc1State, out: Option::None }; };
+    resultPartsc1Value = (resultPartsc1Ok as Option::Some).value;
+    s = resultPartsc1State;
+    c2 = varExprNode(s, hiName); Res { st: resultPartsc2State, out: resultPartsc2Ok } = c2;
+    if resultPartsc2Ok is Option::None { return Res<List<Int>> { st: resultPartsc2State, out: Option::None }; };
+    resultPartsc2Value = (resultPartsc2Ok as Option::Some).value;
+    s = resultPartsc2State;
+    cond = relExprOfIdx(s, AstRel::Lt, resultPartsc1Value, resultPartsc2Value); Res { st: resultPartscondState, out: resultPartscondOk } = cond;
+    if resultPartscondOk is Option::None { return Res<List<Int>> { st: resultPartscondState, out: Option::None }; };
+    resultPartscondValue = (resultPartscondOk as Option::Some).value;
+    s = resultPartscondState;
+    // shrinks hi - var
+    t1 = varExprNode(s, hiName); Res { st: resultPartst1State, out: resultPartst1Ok } = t1;
+    if resultPartst1Ok is Option::None { return Res<List<Int>> { st: resultPartst1State, out: Option::None }; };
+    resultPartst1Value = (resultPartst1Ok as Option::Some).value;
+    s = resultPartst1State;
+    t2 = varExprNode(s, var); Res { st: resultPartst2State, out: resultPartst2Ok } = t2;
+    if resultPartst2Ok is Option::None { return Res<List<Int>> { st: resultPartst2State, out: Option::None }; };
+    resultPartst2Value = (resultPartst2Ok as Option::Some).value;
+    s = resultPartst2State;
+    rem = primExpr(s, AstPrim::Minus, [resultPartst1Value, resultPartst2Value]); Res { st: resultPartsremState, out: resultPartsremOk } = rem;
+    if resultPartsremOk is Option::None { return Res<List<Int>> { st: resultPartsremState, out: Option::None }; };
+    resultPartsremValue = (resultPartsremOk as Option::Some).value;
+    s = resultPartsremState;
+    termNode = emit(s, AstNode::Termination { value: AstTermination::Shrinks { e: resultPartsremValue } }); Res { st: resultPartstermNodeState, out: resultPartstermNodeOk } = termNode;
+    if resultPartstermNodeOk is Option::None { return Res<List<Int>> { st: resultPartstermNodeState, out: Option::None }; };
+    resultPartstermNodeValue = (resultPartstermNodeOk as Option::Some).value;
+    s = resultPartstermNodeState;
+    optTerm = emit(s, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: resultPartstermNodeValue } }); Res { st: resultPartsoptTermState, out: resultPartsoptTermOk } = optTerm;
+    if resultPartsoptTermOk is Option::None { return Res<List<Int>> { st: resultPartsoptTermState, out: Option::None }; };
+    resultPartsoptTermValue = (resultPartsoptTermOk as Option::Some).value;
+    s = resultPartsoptTermState;
+    // step var = var + 1
+    sv = varExprNode(s, var); Res { st: resultPartssvState, out: resultPartssvOk } = sv;
+    if resultPartssvOk is Option::None { return Res<List<Int>> { st: resultPartssvState, out: Option::None }; };
+    resultPartssvValue = (resultPartssvOk as Option::Some).value;
+    s = resultPartssvState;
+    one = intExpr(s, 1); Res { st: resultPartsoneState, out: resultPartsoneOk } = one;
+    if resultPartsoneOk is Option::None { return Res<List<Int>> { st: resultPartsoneState, out: Option::None }; };
+    resultPartsoneValue = (resultPartsoneOk as Option::Some).value;
+    s = resultPartsoneState;
+    plus = primExpr(s, AstPrim::Plus, [resultPartssvValue, resultPartsoneValue]); Res { st: resultPartsplusState, out: resultPartsplusOk } = plus;
+    if resultPartsplusOk is Option::None { return Res<List<Int>> { st: resultPartsplusState, out: Option::None }; };
+    resultPartsplusValue = (resultPartsplusOk as Option::Some).value;
+    s = resultPartsplusState;
+    an4 = putName(s, var); Res { st: resultPartsan4State, out: resultPartsan4Ok } = an4;
+    if resultPartsan4Ok is Option::None { return Res<List<Int>> { st: resultPartsan4State, out: Option::None }; };
+    resultPartsan4Value = (resultPartsan4Ok as Option::Some).value;
+    s = resultPartsan4State;
+    step = stmtNode(s, AstStatement::Assign { n: resultPartsan4Value, e: resultPartsplusValue }); Res { st: resultPartsstepState, out: resultPartsstepOk } = step;
+    if resultPartsstepOk is Option::None { return Res<List<Int>> { st: resultPartsstepState, out: Option::None }; };
+    resultPartsstepValue = (resultPartsstepOk as Option::Some).value;
+    s = resultPartsstepState;
+    userBody = statementsList(s, body); Res { st: userBodyState, out: userBodyOk } = userBody;
+    if userBodyOk is Option::None { return Res<List<Int>> { st: userBodyState, out: Option::None }; };
+    userBodyValue = (userBodyOk as Option::Some).value;
+    scopedBody = stmtNode(userBodyState, AstStatement::Block { xs: userBodyValue }); Res { st: scopedBodyState, out: scopedBodyOk } = scopedBody;
+    if scopedBodyOk is Option::None { return Res<List<Int>> { st: scopedBodyState, out: Option::None }; };
+    scopedBodyValue = (scopedBodyOk as Option::Some).value;
+    s = scopedBodyState;
+    latch = stmtNode(s, AstStatement::LoopStep { s: resultPartsstepValue });
+    Res { st: latchState, out: latchNode } = latch;
+    if latchNode is Option::None { return Res<List<Int>> { st: latchState, out: Option::None }; };
+    s = latchState;
+    loopBody = [scopedBodyValue, (latchNode as Option::Some).value];
+    vs = validationsList(s, allInv); Res { st: resultPartsvsState, out: resultPartsvsOk } = vs;
+    if resultPartsvsOk is Option::None { return Res<List<Int>> { st: resultPartsvsState, out: Option::None }; };
+    resultPartsvsValue = (resultPartsvsOk as Option::Some).value;
+    s = resultPartsvsState;
+    xs = statementsList(s, loopBody); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+    if resultPartsxsOk is Option::None { return Res<List<Int>> { st: resultPartsxsState, out: Option::None }; };
+    resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+    s = resultPartsxsState;
+    w = stmtNode(s, AstStatement::While { e: resultPartscondValue, vs: resultPartsvsValue, t: resultPartsoptTermValue, xs: resultPartsxsValue }); Res { st: resultPartswState, out: resultPartswOk } = w;
+    if resultPartswOk is Option::None { return Res<List<Int>> { st: resultPartswState, out: Option::None }; };
+    resultPartswValue = (resultPartswOk as Option::Some).value;
+    return ok(resultPartswState, [resultPartsa1Value, resultPartsa2Value, resultPartsa3Value, resultPartswValue]);
+};
+fn varProofAtom(st: St, name: &String) -> Res<Int> ~ { return atermProof(st, name); };
+fn tryTupleAssign(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    save = checkpoint(st);
+    startPos = st.pos;
+    s = st;
+    if !atKind(sourceText, s, lex::TokenKind::LParen) { return Res<List<Int>> { st: restore(s, save), out: Option::None }; };
+    s.pos = s.pos + 1;
+    names = [];
+    trailing = false;
+    loop = !atKind(sourceText, s, lex::TokenKind::RParen);
+    while loop ~ {
+        if atKind(sourceText, s, lex::TokenKind::KwGhost) {
+            tgSave = checkpoint(s);
+            tgk = eatKind(sourceText, s, lex::TokenKind::KwGhost); Res { st: tgState, out: tgOk } = tgk;
+            afterTg = tgState;
+            if !atKind(sourceText, afterTg, lex::TokenKind::Comma) && !atKind(sourceText, afterTg, lex::TokenKind::RParen) { s = afterTg; } else { s = restore(afterTg, tgSave); };
+        };
+        v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+        if resultPartsvOk is Option::None { return Res<List<Int>> { st: restore(resultPartsvState, save), out: Option::None }; };
+        resultPartsvValue = (resultPartsvOk as Option::Some).value;
+        s = resultPartsvState;
+        names.push(resultPartsvValue);
+        trailing = false;
+        if atKind(sourceText, s, lex::TokenKind::Comma) {
+            s.pos = s.pos + 1; trailing = true;
+            if atKind(sourceText, s, lex::TokenKind::RParen) { loop = false; };
+        } else { loop = false; };
+    };
+    if !atKind(sourceText, s, lex::TokenKind::RParen) { return Res<List<Int>> { st: restore(s, save), out: Option::None }; };
+    s.pos = s.pos + 1;
+    if !atKind(sourceText, s, lex::TokenKind::Eq) || atKindAt(sourceText, s, 1, lex::TokenKind::Eq) { return Res<List<Int>> { st: restore(s, save), out: Option::None }; };
+    s.pos = s.pos + 1;
+    if size(names) = 1 { if !trailing { return failStr(s, "a tuple of one part is taken apart as (x,) = ...; (x) = ... is x = ..."); }; };
+    if hasDupStrings(names) { return failStr(s, "a tuple is taken apart into a name twice"); };
+    e = expression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
+    if resultPartseOk is Option::None { return Res<List<Int>> { st: resultPartseState, out: Option::None }; };
+    resultPartseValue = (resultPartseOk as Option::Some).value;
+    s = resultPartseState;
+    lc = srcLineCol(sourceText, s, startPos);
+    held = cat3(String::fromStr("$tuple "), String::fromInt(get(lc, 0)), catStrS(":", String::fromInt(get(lc, 1))));
+    hn = putName(s, held); Res { st: resultPartshnState, out: resultPartshnOk } = hn;
+    if resultPartshnOk is Option::None { return Res<List<Int>> { st: resultPartshnState, out: Option::None }; };
+    resultPartshnValue = (resultPartshnOk as Option::Some).value;
+    s = resultPartshnState;
+    firstExpr = resultPartseValue;
+    if size(names) = 0 {
+        t0 = putTypeNode(s, Type::TTuple { elems: [] }); Res { st: t0St, out: t0Ok } = t0;
+        if t0Ok is Option::None { return Res<List<Int>> { st: t0St, out: Option::None }; };
+        t0v = (t0Ok as Option::Some).value;
+        ascr = exprNode(t0St, AstExpression::Ascribed { e: resultPartseValue, ty: t0v }); Res { st: ascSt, out: ascOk } = ascr;
+        if ascOk is Option::None { return Res<List<Int>> { st: ascSt, out: Option::None }; };
+        ascv = (ascOk as Option::Some).value;
+        s = ascSt;
+        firstExpr = ascv;
+    };
+    first = stmtNode(s, AstStatement::Assign { n: resultPartshnValue, e: firstExpr }); Res { st: resultPartsfirstState, out: resultPartsfirstOk } = first;
+    if resultPartsfirstOk is Option::None { return Res<List<Int>> { st: resultPartsfirstState, out: Option::None }; };
+    resultPartsfirstValue = (resultPartsfirstOk as Option::Some).value;
+    s = resultPartsfirstState;
+    out = [resultPartsfirstValue];
+    i = 0;
+    for name in names {
+        hv = varExprNode(s, held); Res { st: resultPartshvState, out: resultPartshvOk } = hv;
+        if resultPartshvOk is Option::None { return Res<List<Int>> { st: resultPartshvState, out: Option::None }; };
+        resultPartshvValue = (resultPartshvOk as Option::Some).value;
+        s = resultPartshvState;
+        fe = tupleFieldExpr(s, i, resultPartshvValue); Res { st: resultPartsfeState, out: resultPartsfeOk } = fe;
+        if resultPartsfeOk is Option::None { return Res<List<Int>> { st: resultPartsfeState, out: Option::None }; };
+        resultPartsfeValue = (resultPartsfeOk as Option::Some).value;
+        s = resultPartsfeState;
+        nn = putName(s, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+        if resultPartsnnOk is Option::None { return Res<List<Int>> { st: resultPartsnnState, out: Option::None }; };
+        resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+        s = resultPartsnnState;
+        a = stmtNode(s, AstStatement::Assign { n: resultPartsnnValue, e: resultPartsfeValue }); Res { st: resultPartsaState, out: resultPartsaOk } = a;
+        if resultPartsaOk is Option::None { return Res<List<Int>> { st: resultPartsaState, out: Option::None }; };
+        resultPartsaValue = (resultPartsaOk as Option::Some).value;
+        s = resultPartsaState;
+        out.push(resultPartsaValue);
+        i = i + 1;
+    };
+    return ok(s, out);
+};
+fn tupleFieldExpr(st: St, i: Int, of: Int) -> Res<Int> ~ {
+    return exprNode(st, AstExpression::TupleIndex { target: of, index: i });
+};
+fn tryStructAssign(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    save = checkpoint(st);
+    startPos = st.pos;
+    s = st;
+    q = qualifiedName(sourceText, s); Res { st: resultPartsqState, out: resultPartsqOk } = q;
+    if resultPartsqOk is Option::None { return Res<List<Int>> { st: restore(resultPartsqState, save), out: Option::None }; };
+    resultPartsqValue = (resultPartsqOk as Option::Some).value;
+    if !hasCtor(resultPartsqState, resultPartsqValue) { return Res<List<Int>> { st: restore(resultPartsqState, save), out: Option::None }; };
+    declared = findCtorPath(resultPartsqState, resultPartsqValue);
+    name = resultPartsqValue;
+    s = resultPartsqState;
+    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return Res<List<Int>> { st: restore(s, save), out: Option::None }; };
+    s.pos = s.pos + 1;
+    fields = [];
+    vars = [];
+    if !atKind(sourceText, s, lex::TokenKind::RBrace) {
+        loop = true;
+        while loop ~ {
+            f = parseVariable(sourceText, s); Res { st: resultPartsfState, out: resultPartsfOk } = f;
+            if resultPartsfOk is Option::None { return Res<List<Int>> { st: restore(resultPartsfState, save), out: Option::None }; };
+            resultPartsfValue = (resultPartsfOk as Option::Some).value;
+            s = resultPartsfState;
+            if !atKind(sourceText, s, lex::TokenKind::Colon) { return Res<List<Int>> { st: restore(s, save), out: Option::None }; };
+            s.pos = s.pos + 1;
+            v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+            if resultPartsvOk is Option::None { return Res<List<Int>> { st: restore(resultPartsvState, save), out: Option::None }; };
+            resultPartsvValue = (resultPartsvOk as Option::Some).value;
+            s = resultPartsvState;
+            fields.push(resultPartsfValue);
+            vars.push(resultPartsvValue);
+            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; if atKind(sourceText, s, lex::TokenKind::RBrace) { loop = false; }; } else { loop = false; };
+        };
+    };
+    if !atKind(sourceText, s, lex::TokenKind::RBrace) { return Res<List<Int>> { st: restore(s, save), out: Option::None }; };
+    s.pos = s.pos + 1;
+    if !atKind(sourceText, s, lex::TokenKind::Eq) || atKindAt(sourceText, s, 1, lex::TokenKind::Eq) { return Res<List<Int>> { st: restore(s, save), out: Option::None }; };
+    s.pos = s.pos + 1;
+    if containsText(name, "::") { return failStr(s, "a variant is taken apart with match, which says what to do with the other variants"); };
+    same = size(fields) = size(declared);
+    if same {
+        i = 0;
+        for f in fields { if f != nameAtOr(&declared, i, "") { same = false; }; i = i + 1; };
+    };
+    if !same {
+        msg = String::fromStr("Struct ");
+        d0 = msg.pushStr(&name);
+        d1 = msg.pushStrView(" is taken apart into every one of its fields, in the order it declares them (");
+        j = 0;
+        for d in declared { if j > 0 { d2 = msg.pushStrView(", "); }; d3 = msg.pushStr(&d); j = j + 1; };
+        d4 = msg.pushByte(toByte(41));
+        return fail(s, msg);
+    };
+    if hasDupStrings(vars) { return failStr(s, "a struct is taken apart into a name twice"); };
+    e = expression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
+    if resultPartseOk is Option::None { return Res<List<Int>> { st: resultPartseState, out: Option::None }; };
+    resultPartseValue = (resultPartseOk as Option::Some).value;
+    s = resultPartseState;
+    lc = srcLineCol(sourceText, s, startPos);
+    held = cat3(String::fromStr("$struct "), String::fromInt(get(lc, 0)), catStrS(":", String::fromInt(get(lc, 1))));
+    hn = putName(s, held); Res { st: resultPartshnState, out: resultPartshnOk } = hn;
+    if resultPartshnOk is Option::None { return Res<List<Int>> { st: resultPartshnState, out: Option::None }; };
+    resultPartshnValue = (resultPartshnOk as Option::Some).value;
+    s = resultPartshnState;
+    first = stmtNode(s, AstStatement::Assign { n: resultPartshnValue, e: resultPartseValue }); Res { st: resultPartsfirstState, out: resultPartsfirstOk } = first;
+    if resultPartsfirstOk is Option::None { return Res<List<Int>> { st: resultPartsfirstState, out: Option::None }; };
+    resultPartsfirstValue = (resultPartsfirstOk as Option::Some).value;
+    s = resultPartsfirstState;
+    out = [resultPartsfirstValue];
+    i = 0;
+    for field in fields {
+        var = nameAtOr(&vars, i, "");
+        hv = varExprNode(s, held); Res { st: resultPartshvState, out: resultPartshvOk } = hv;
+        if resultPartshvOk is Option::None { return Res<List<Int>> { st: resultPartshvState, out: Option::None }; };
+        resultPartshvValue = (resultPartshvOk as Option::Some).value;
+        s = resultPartshvState;
+        fe = fieldExprOf(s, field, resultPartshvValue); Res { st: resultPartsfeState, out: resultPartsfeOk } = fe;
+        if resultPartsfeOk is Option::None { return Res<List<Int>> { st: resultPartsfeState, out: Option::None }; };
+        resultPartsfeValue = (resultPartsfeOk as Option::Some).value;
+        s = resultPartsfeState;
+        nn = putName(s, var); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+        if resultPartsnnOk is Option::None { return Res<List<Int>> { st: resultPartsnnState, out: Option::None }; };
+        resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+        s = resultPartsnnState;
+        a = stmtNode(s, AstStatement::Assign { n: resultPartsnnValue, e: resultPartsfeValue }); Res { st: resultPartsaState, out: resultPartsaOk } = a;
+        if resultPartsaOk is Option::None { return Res<List<Int>> { st: resultPartsaState, out: Option::None }; };
+        resultPartsaValue = (resultPartsaOk as Option::Some).value;
+        s = resultPartsaState;
+        out.push(resultPartsaValue);
+        i = i + 1;
+    };
+    dn = putName(s, held); Res { st: resultPartsdnState, out: resultPartsdnOk } = dn;
+    if resultPartsdnOk is Option::None { return Res<List<Int>> { st: resultPartsdnState, out: Option::None }; };
+    resultPartsdnValue = (resultPartsdnOk as Option::Some).value;
+    s = resultPartsdnState;
+    d = stmtNode(s, AstStatement::Dissolve { n: resultPartsdnValue }); Res { st: resultPartsdState, out: resultPartsdOk } = d;
+    if resultPartsdOk is Option::None { return Res<List<Int>> { st: resultPartsdState, out: Option::None }; };
+    resultPartsdValue = (resultPartsdOk as Option::Some).value;
+    out.push(resultPartsdValue);
+    return ok(resultPartsdState, out);
+};

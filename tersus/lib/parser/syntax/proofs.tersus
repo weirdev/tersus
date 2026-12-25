@@ -1,0 +1,1778 @@
+import std::core::types { Option };
+import data::codec::codec { catSStr, Token, Size, Region, Type, GenericArg, FnContract, IntKind, catStrings, Lifetime, FloatKind };
+import data::ast::ast { AstValue, AstBody, AstValidation, AstProof, AstRule, AstValueField, AstArg, AstOptName, AstBuiltin, AstRel, astRelWord, AstNames, AstValues, AstProofs, AstValueFields, AstArgs, AstNode };
+import data::intrinsics::intrinsics { AstPrim, astPrimParams, astPrimProofName, astPrimWord };
+import parser::lexer::lexer as lex;
+import parser::syntax::arena { nodeAt, setNodeAt, emit, putName, proofsList, valuesList, valueFieldsList, optNameNode, builtinValue, primValue, relValue };
+import parser::syntax::text { parseNonNegativeStr };
+import parser::syntax::syntax { ArgV, IdPair, LitOut, Res, St, atContextual, atKind, atKindAt, cat3, checkpoint, containsName, containsText, ctorValue, eatContextual, eatKind, expression, fail, failStr, hasDupStrings, indexOfName, isCastTargetNode, litHead, nameText, nameTok, noInterface, ok, parseVariable, qualifiedName, relationOpAt, restore, stringBytes, valueNode, withPos, wordTok };
+
+// ---- proofs ----
+fn proofNode(st: St, node: AstProof) -> Res<Int> ~ { return emit(st, AstNode::Proof { value: node }); };
+fn ctermProof(st: St, valueNode: Int) -> Res<Int> ~ { return proofNode(st, AstProof::CTerm { v: valueNode }); };
+fn atermProof(st: St, name: &String) -> Res<Int> ~ {
+    n = putName(st, name); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+    if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
+    resultPartsnValue = (resultPartsnOk as Option::Some).value;
+    return proofNode(resultPartsnState, AstProof::ATerm { n: resultPartsnValue });
+};
+fn builtinProof(st: St, b: AstBuiltin, params: &List<Str<'static>>, args: &List<Int>) -> Res<Int> ~ {
+    bv = builtinValue(st, b, params); Res { st: resultPartsbvState, out: resultPartsbvOk } = bv;
+    if resultPartsbvOk is Option::None { return Res<Int> { st: resultPartsbvState, out: resultPartsbvOk }; };
+    resultPartsbvValue = (resultPartsbvOk as Option::Some).value;
+    ct = ctermProof(resultPartsbvState, resultPartsbvValue); Res { st: resultPartsctState, out: resultPartsctOk } = ct;
+    if resultPartsctOk is Option::None { return Res<Int> { st: resultPartsctState, out: resultPartsctOk }; };
+    resultPartsctValue = (resultPartsctOk as Option::Some).value;
+    xs = proofsList(resultPartsctState, args); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+    if resultPartsxsOk is Option::None { return Res<Int> { st: resultPartsxsState, out: resultPartsxsOk }; };
+    resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+    return proofNode(resultPartsxsState, AstProof::FApp { f: resultPartsctValue, xs: resultPartsxsValue });
+};
+fn primProof(st: St, op: AstPrim, args: &List<Int>) -> Res<Int> ~ {
+    return builtinProof(st, AstBuiltin::Primitive { op: op }, astPrimParams(op), args);
+};
+fn parseProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    if atKind(sourceText, s, lex::TokenKind::KwForall) {
+        f = forallProof(sourceText, s); Res { st: resultPartsfState, out: resultPartsfOk } = f;
+        if resultPartsfOk is Option::Some { return Res<Int> { st: resultPartsfState, out: resultPartsfOk }; };
+        return Res<Int> { st: resultPartsfState, out: resultPartsfOk };
+    };
+    return proofImplies(sourceText, s);
+};
+fn proofImplies(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    l = proofOr(sourceText, st); Res { st: lState, out: lOk } = l;
+    if lOk is Option::None { return Res<Int> { st: lState, out: lOk }; };
+    lValue = (lOk as Option::Some).value;
+    s = lState;
+    if !atKind(sourceText, s, lex::TokenKind::FatArrow) { return ok(s, lValue); };
+    s.pos = s.pos + 1;
+    r = proofImplies(sourceText, s); Res { st: rState, out: rOk } = r;
+    if rOk is Option::None { return Res<Int> { st: rState, out: rOk }; };
+    rValue = (rOk as Option::Some).value;
+    s = rState;
+    if proofHasForall(s, lValue) { return failStr(s, "forall cannot appear on the left of =>"); };
+    if proofHasForall(s, rValue) { return failStr(s, "forall cannot appear on the right of =>"); };
+    return proofNode(s, AstProof::Implies { lhs: lValue, rhs: rValue });
+};
+fn proofOr(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    l = proofAnd(sourceText, st); Res { st: resultPartslState, out: resultPartslOk } = l;
+    if resultPartslOk is Option::None { return Res<Int> { st: resultPartslState, out: resultPartslOk }; };
+    resultPartslValue = (resultPartslOk as Option::Some).value;
+    s = resultPartslState;
+    left = resultPartslValue;
+    loop = true;
+    while loop ~ {
+        s2 = s;
+        if atKind(sourceText, s2, lex::TokenKind::PipePipe) {
+            s2.pos = s2.pos + 1;
+            s2 = s2;
+            r = proofAnd(sourceText, s2); Res { st: resultPartsrState, out: resultPartsrOk } = r;
+            if resultPartsrOk is Option::None { return Res<Int> { st: resultPartsrState, out: resultPartsrOk }; };
+            resultPartsrValue = (resultPartsrOk as Option::Some).value;
+            s = resultPartsrState;
+            b = primProof(s, AstPrim::Or, [left, resultPartsrValue]); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+            if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+            resultPartsbValue = (resultPartsbOk as Option::Some).value;
+            s = resultPartsbState;
+            left = resultPartsbValue;
+        } else { s = s2; loop = false; };
+    };
+    return ok(s, left);
+};
+fn proofAnd(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    l = proofRel(sourceText, st); Res { st: resultPartslState, out: resultPartslOk } = l;
+    if resultPartslOk is Option::None { return Res<Int> { st: resultPartslState, out: resultPartslOk }; };
+    resultPartslValue = (resultPartslOk as Option::Some).value;
+    s = resultPartslState;
+    left = resultPartslValue;
+    loop = true;
+    while loop ~ {
+        s2 = s;
+        if atKind(sourceText, s2, lex::TokenKind::AmpAmp) {
+            s2.pos = s2.pos + 1;
+            s2 = s2;
+            r = proofRel(sourceText, s2); Res { st: resultPartsrState, out: resultPartsrOk } = r;
+            if resultPartsrOk is Option::None { return Res<Int> { st: resultPartsrState, out: resultPartsrOk }; };
+            resultPartsrValue = (resultPartsrOk as Option::Some).value;
+            s = resultPartsrState;
+            b = primProof(s, AstPrim::And, [left, resultPartsrValue]); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+            if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+            resultPartsbValue = (resultPartsbOk as Option::Some).value;
+            s = resultPartsbState;
+            left = resultPartsbValue;
+        } else { s = s2; loop = false; };
+    };
+    return ok(s, left);
+};
+fn proofRel(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    l = proofAdd(sourceText, st); Res { st: resultPartslState, out: resultPartslOk } = l;
+    if resultPartslOk is Option::None { return Res<Int> { st: resultPartslState, out: resultPartslOk }; };
+    resultPartslValue = (resultPartslOk as Option::Some).value;
+    s = resultPartslState;
+    left = resultPartslValue;
+    loop = true;
+    while loop ~ {
+
+        s2 = s;
+        opOpt = relationOpAt(sourceText, &s2);
+        if opOpt is Option::Some {
+            opRel = (opOpt as Option::Some).value;
+            s2.pos = s2.pos + 1;
+            s2 = s2;
+            r = proofAdd(sourceText, s2); Res { st: resultPartsrState, out: resultPartsrOk } = r;
+            if resultPartsrOk is Option::None { return Res<Int> { st: resultPartsrState, out: resultPartsrOk }; };
+            resultPartsrValue = (resultPartsrOk as Option::Some).value;
+            s = resultPartsrState;
+            b = relProofOf(s, opRel, left, resultPartsrValue); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+            if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+            resultPartsbValue = (resultPartsbOk as Option::Some).value;
+            s = resultPartsbState;
+            left = resultPartsbValue;
+        } else { loop = false; s = s2; };
+    };
+    s2 = s;
+    k = eatKind(sourceText, s2, lex::TokenKind::KwIs); Res { st: resultPartskState, out: resultPartskOk } = k;
+    resultPartskValue = (resultPartskOk as Option::Some).value;
+    if resultPartskValue {
+        s3 = resultPartskState;
+        dc = isCastTargetNode(sourceText, s3); Res { st: resultPartsdcState, out: resultPartsdcOk } = dc;
+        if resultPartsdcOk is Option::None { return Res<Int> { st: resultPartsdcState, out: Option::None }; };
+        resultPartsdcValue = (resultPartsdcOk as Option::Some).value;
+        s = resultPartsdcState;
+        n = putName(s, resultPartsdcValue); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+        if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
+        resultPartsnValue = (resultPartsnOk as Option::Some).value;
+        b = builtinProof(resultPartsnState, AstBuiltin::Is { n: resultPartsnValue }, ["value"], [left]); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+        if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+        resultPartsbValue = (resultPartsbOk as Option::Some).value;
+        s = resultPartsbState;
+        left = resultPartsbValue;
+    } else { s = resultPartskState; };
+    return ok(s, left);
+};
+fn proofAdd(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    l = proofMul(sourceText, st); Res { st: resultPartslState, out: resultPartslOk } = l;
+    if resultPartslOk is Option::None { return Res<Int> { st: resultPartslState, out: resultPartslOk }; };
+    resultPartslValue = (resultPartslOk as Option::Some).value;
+    s = resultPartslState;
+    left = resultPartslValue;
+    loop = true;
+    while loop ~ {
+
+        s2 = s;
+        isPlus = atKind(sourceText, s2, lex::TokenKind::Plus);
+        isMinus = atKind(sourceText, s2, lex::TokenKind::Minus);
+        if isPlus || isMinus {
+            s2.pos = s2.pos + 1;
+            r = proofMul(sourceText, s2); Res { st: resultPartsrState, out: resultPartsrOk } = r;
+            if resultPartsrOk is Option::None { return Res<Int> { st: resultPartsrState, out: resultPartsrOk }; };
+            resultPartsrValue = (resultPartsrOk as Option::Some).value;
+            s = resultPartsrState;
+            op = AstPrim::Plus;
+            if isMinus { op = AstPrim::Minus; };
+            b = primProof(s, op, [left, resultPartsrValue]); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+            if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+            resultPartsbValue = (resultPartsbOk as Option::Some).value;
+            s = resultPartsbState;
+            left = resultPartsbValue;
+        } else { s = s2; loop = false; };
+    };
+    return ok(s, left);
+};
+fn proofMul(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    l = nonInfixProof(sourceText, st); Res { st: resultPartslState, out: resultPartslOk } = l;
+    if resultPartslOk is Option::None { return Res<Int> { st: resultPartslState, out: resultPartslOk }; };
+    resultPartslValue = (resultPartslOk as Option::Some).value;
+    s = resultPartslState;
+    left = resultPartslValue;
+    loop = true;
+    while loop ~ {
+
+        s2 = s;
+        isStar = atKind(sourceText, s2, lex::TokenKind::Star);
+        isSlash = atKind(sourceText, s2, lex::TokenKind::Slash);
+        isPercent = atKind(sourceText, s2, lex::TokenKind::Percent);
+        if isStar || isSlash || isPercent {
+            if false { s = s2; loop = false; }
+            else {
+                s2.pos = s2.pos + 1;
+                r = nonInfixProof(sourceText, s2); Res { st: resultPartsrState, out: resultPartsrOk } = r;
+                if resultPartsrOk is Option::None { return Res<Int> { st: resultPartsrState, out: resultPartsrOk }; };
+                resultPartsrValue = (resultPartsrOk as Option::Some).value;
+                s = resultPartsrState;
+                op = AstPrim::Times;
+                if isSlash { op = AstPrim::Div; };
+                if isPercent { op = AstPrim::Mod; };
+                b = primProof(s, op, [left, resultPartsrValue]); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+                if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+                resultPartsbValue = (resultPartsbOk as Option::Some).value;
+                s = resultPartsbState;
+                left = resultPartsbValue;
+            };
+        } else { s = s2; loop = false; };
+    };
+    return ok(s, left);
+};
+fn forallProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    k = eatKind(sourceText, s, lex::TokenKind::KwForall); Res { st: resultPartskState, out: resultPartskOk } = k;
+    resultPartskValue = (resultPartskOk as Option::Some).value;
+    if !resultPartskValue { return failStr(resultPartskState, "expected forall"); };
+    s = resultPartskState;
+    idx = parseVariable(sourceText, s); Res { st: resultPartsidxState, out: resultPartsidxOk } = idx;
+    if resultPartsidxOk is Option::None { return Res<Int> { st: resultPartsidxState, out: Option::None }; };
+    resultPartsidxValue = (resultPartsidxOk as Option::Some).value;
+    index = resultPartsidxValue;
+    s = resultPartsidxState;
+    guards = [];
+    body = 0;
+    if atKind(sourceText, s, lex::TokenKind::KwIn) {
+        k2 = eatKind(sourceText, s, lex::TokenKind::KwIn); Res { st: resultPartsk2State, out: resultPartsk2Ok } = k2;
+        resultPartsk2Value = (resultPartsk2Ok as Option::Some).value;
+        s = resultPartsk2State;
+        lower = parseProof(sourceText, s); Res { st: resultPartslowerState, out: resultPartslowerOk } = lower;
+        if resultPartslowerOk is Option::None { return Res<Int> { st: resultPartslowerState, out: resultPartslowerOk }; };
+        resultPartslowerValue = (resultPartslowerOk as Option::Some).value;
+        s = resultPartslowerState;
+        if atKind(sourceText, s, lex::TokenKind::DotDotEq) {
+            return failStr(s, "inclusive ranges (..=) are only supported in patterns; write a..(b + 1) in loops/quantifiers");
+        };
+        if !atKind(sourceText, s, lex::TokenKind::DotDot) { return failStr(s, "expected .."); };
+        s.pos = s.pos + 1;
+        upper = parseProof(sourceText, s); Res { st: resultPartsupperState, out: resultPartsupperOk } = upper;
+        if resultPartsupperOk is Option::None { return Res<Int> { st: resultPartsupperState, out: resultPartsupperOk }; };
+        resultPartsupperValue = (resultPartsupperOk as Option::Some).value;
+        s = resultPartsupperState;
+        extraGuards = [];
+        if atKind(sourceText, s, lex::TokenKind::KwWhere) {
+            kw = eatKind(sourceText, s, lex::TokenKind::KwWhere); Res { st: kwState, out: kwOk } = kw;
+            s = kwState;
+            wloop = true;
+            while wloop ~ {
+                eg = parseProof(sourceText, s); Res { st: egState, out: egOk } = eg;
+                if egOk is Option::None { return Res<Int> { st: egState, out: egOk }; };
+                egValue = (egOk as Option::Some).value;
+                s = egState;
+                extraGuards.push(egValue);
+                if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { wloop = false; };
+            };
+        };
+        if !atKind(sourceText, s, lex::TokenKind::Colon) { return failStr(s, "expected :"); };
+        s.pos = s.pos + 1;
+        b = parseProof(sourceText, s); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+        if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+        resultPartsbValue = (resultPartsbOk as Option::Some).value;
+        s = resultPartsbState;
+        body = resultPartsbValue;
+        ai = atermProof(s, index); Res { st: resultPartsaiState, out: resultPartsaiOk } = ai;
+        if resultPartsaiOk is Option::None { return Res<Int> { st: resultPartsaiState, out: resultPartsaiOk }; };
+        resultPartsaiValue = (resultPartsaiOk as Option::Some).value;
+        s = resultPartsaiState;
+        ge = relProofOf(s, AstRel::GtEq, resultPartsaiValue, resultPartslowerValue); Res { st: resultPartsgeState, out: resultPartsgeOk } = ge;
+        if resultPartsgeOk is Option::None { return Res<Int> { st: resultPartsgeState, out: resultPartsgeOk }; };
+        resultPartsgeValue = (resultPartsgeOk as Option::Some).value;
+        s = resultPartsgeState;
+        ai2 = atermProof(s, index); Res { st: resultPartsai2State, out: resultPartsai2Ok } = ai2;
+        if resultPartsai2Ok is Option::None { return Res<Int> { st: resultPartsai2State, out: resultPartsai2Ok }; };
+        resultPartsai2Value = (resultPartsai2Ok as Option::Some).value;
+        s = resultPartsai2State;
+        lt = relProofOf(s, AstRel::Lt, resultPartsai2Value, resultPartsupperValue); Res { st: resultPartsltState, out: resultPartsltOk } = lt;
+        if resultPartsltOk is Option::None { return Res<Int> { st: resultPartsltState, out: resultPartsltOk }; };
+        resultPartsltValue = (resultPartsltOk as Option::Some).value;
+        s = resultPartsltState;
+        guards = [resultPartsgeValue, resultPartsltValue];
+        for eg in extraGuards { guards.push(eg); };
+    } else {
+        k2 = eatKind(sourceText, s, lex::TokenKind::KwWhere); Res { st: resultPartsk2State, out: resultPartsk2Ok } = k2;
+        resultPartsk2Value = (resultPartsk2Ok as Option::Some).value;
+        if !resultPartsk2Value { return failStr(resultPartsk2State, "expected where or in"); };
+        s = resultPartsk2State;
+        loop = true;
+        while loop ~ {
+            g = parseProof(sourceText, s); Res { st: resultPartsgState, out: resultPartsgOk } = g;
+            if resultPartsgOk is Option::None { return Res<Int> { st: resultPartsgState, out: resultPartsgOk }; };
+            resultPartsgValue = (resultPartsgOk as Option::Some).value;
+            s = resultPartsgState;
+            guards.push(resultPartsgValue);
+            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+        };
+        if !atKind(sourceText, s, lex::TokenKind::Colon) { return failStr(s, "expected :"); };
+        s.pos = s.pos + 1;
+        b = parseProof(sourceText, s); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+        if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+        resultPartsbValue = (resultPartsbOk as Option::Some).value;
+        s = resultPartsbState;
+        body = resultPartsbValue;
+    };
+    peelingImplies = true;
+    while peelingImplies ~ {
+        bn = nodeAt(s, body);
+        if bn is AstNode::Proof && (bn as AstNode::Proof).value is AstProof::Implies {
+            bi = (bn as AstNode::Proof).value as AstProof::Implies;
+            cs = conjunctsOf(s, bi.lhs); Res { st: csState, out: csOk } = cs;
+            if csOk is Option::None { return Res<Int> { st: csState, out: Option::None }; };
+            s = csState;
+            for g in (csOk as Option::Some).value { guards.push(g); };
+            body = bi.rhs;
+        } else {
+            peelingImplies = false;
+        };
+    };
+    if proofHasForall(s, body) { return failStr(s, "forall does not nest"); };
+    for g in guards { if proofHasForall(s, g) { return failStr(s, "forall does not nest"); }; };
+    boundGuards = [];
+    for g in guards {
+        bg = bindIndex(s, g, index);
+        s = bg;
+        boundGuards.push(g);
+        // bindIndex mutates nodes in place; the id is unchanged
+    };
+    s2 = bindIndex(s, body, index);
+    n = putName(s2, index); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+    if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
+    resultPartsnValue = (resultPartsnOk as Option::Some).value;
+    s = resultPartsnState;
+    gl = proofsList(s, boundGuards); Res { st: resultPartsglState, out: resultPartsglOk } = gl;
+    if resultPartsglOk is Option::None { return Res<Int> { st: resultPartsglState, out: resultPartsglOk }; };
+    resultPartsglValue = (resultPartsglOk as Option::Some).value;
+    return proofNode(resultPartsglState, AstProof::Forall { n: resultPartsnValue, gs: resultPartsglValue, b: body });
+};
+fn relProofOf(st: St, r: AstRel, l: Int, rr: Int) -> Res<Int> ~ {
+    bv = relValue(st, r); Res { st: resultPartsbvState, out: resultPartsbvOk } = bv;
+    if resultPartsbvOk is Option::None { return Res<Int> { st: resultPartsbvState, out: resultPartsbvOk }; };
+    resultPartsbvValue = (resultPartsbvOk as Option::Some).value;
+    ct = ctermProof(resultPartsbvState, resultPartsbvValue); Res { st: resultPartsctState, out: resultPartsctOk } = ct;
+    if resultPartsctOk is Option::None { return Res<Int> { st: resultPartsctState, out: resultPartsctOk }; };
+    resultPartsctValue = (resultPartsctOk as Option::Some).value;
+    xs = proofsList(resultPartsctState, [l, rr]); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+    if resultPartsxsOk is Option::None { return Res<Int> { st: resultPartsxsState, out: resultPartsxsOk }; };
+    resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+    return proofNode(resultPartsxsState, AstProof::FApp { f: resultPartsctValue, xs: resultPartsxsValue });
+};
+fn proofHasForall(st: &St, id: Int) -> Bool ~ {
+    n = nodeAt(st, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        exists = false;
+        match v {
+            AstProof::Forall { n: a, gs: b, b: c } => { exists = true; },
+            AstProof::Implies { lhs: l, rhs: r } => { exists = proofHasForall(st, l) || proofHasForall(st, r); },
+            AstProof::TupleIndex { target: t, index: idx } => { exists = proofHasForall(st, t); },
+            AstProof::StringLit { v: a } => { exists = false; },
+            AstProof::FApp { f: f, xs: xs } => {
+                exists = proofHasForall(st, f);
+                for x in proofListIds(st, xs) { if proofHasForall(st, x) { exists = true; }; };
+            },
+            AstProof::ATerm { n: a } => { exists = false; },
+            AstProof::CTerm { v: a } => { exists = false; },
+            AstProof::BVar { n: a } => { exists = false; },
+            AstProof::OldTerm { n: a } => { exists = false; },
+        };
+        return exists;
+    };
+    return false;
+};
+fn proofListIds(st: &St, id: Int) -> List<Int> ~ {
+    out = [];
+    cur = id;
+    loop = true;
+    while loop ~ {
+        n = nodeAt(st, cur);
+        if n is AstNode::Proofs {
+            v = (n as AstNode::Proofs).value;
+            match v {
+                AstProofs::End => { loop = false; },
+                AstProofs::Cons { head: h, tail: t } => { out.push(h); cur = t; },
+            };
+        } else { loop = false; };
+    };
+    return out;
+};
+fn bindIndex(st: St, id: Int, index: &String) -> St ~ {
+    s = st;
+    n = nodeAt(s, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        match v {
+            AstProof::ATerm { n: a } => {
+                if nameText(s, a) = index {
+                    s = setNodeAt(s, id, AstNode::Proof { value: AstProof::BVar { n: a } });
+                };
+            },
+            AstProof::FApp { f: f, xs: xs } => {
+                s = bindIndex(s, f, index);
+                for x in proofListIds(s, xs) { s = bindIndex(s, x, index); };
+            },
+            AstProof::CTerm { v: a } => { },
+            AstProof::Forall { n: a, gs: b, b: c } => { },
+            AstProof::Implies { lhs: l, rhs: r } => {
+                s = bindIndex(s, l, index);
+                s = bindIndex(s, r, index);
+            },
+            AstProof::TupleIndex { target: t, index: idx } => {
+                s = bindIndex(s, t, index);
+            },
+            AstProof::StringLit { v: a } => { },
+            AstProof::BVar { n: a } => { },
+            AstProof::OldTerm { n: a } => { },
+        };
+    };
+    return s;
+};
+fn nonInfixProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    if atContextual(sourceText, s, "old") {
+        save = checkpoint(s);
+        k = eatContextual(sourceText, s, "old"); Res { st: resultPartskState, out: resultPartskOk } = k;
+        s2 = resultPartskState;
+        if atKind(sourceText, s2, lex::TokenKind::LParen) {
+            s2.pos = s2.pos + 1;
+            s2 = s2;
+            inner = parseProof(sourceText, s2); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+            if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: resultPartsinnerOk }; };
+            resultPartsinnerValue = (resultPartsinnerOk as Option::Some).value;
+            s2 = resultPartsinnerState;
+            if !atKind(sourceText, s2, lex::TokenKind::RParen) { return failStr(s2, "expected )"); };
+            s2.pos = s2.pos + 1;
+            s2 = s2;
+            return primProof(s2, AstPrim::OldOf, [resultPartsinnerValue]);
+        };
+        s = restore(s2, save);
+    };
+    if atKind(sourceText, s, lex::TokenKind::Bang) {
+        s.pos = s.pos + 1;
+        inner = nonInfixProof(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+        if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: resultPartsinnerOk }; };
+        resultPartsinnerValue = (resultPartsinnerOk as Option::Some).value;
+        return primProof(resultPartsinnerState, AstPrim::Not, [resultPartsinnerValue]);
+    };
+    if atKind(sourceText, s, lex::TokenKind::Star) {
+        s.pos = s.pos + 1;
+        inner = nonInfixProof(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+        if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: resultPartsinnerOk }; };
+        resultPartsinnerValue = (resultPartsinnerOk as Option::Some).value;
+        return primProof(resultPartsinnerState, AstPrim::DerefOf, [resultPartsinnerValue]);
+    };
+    if atKind(sourceText, s, lex::TokenKind::StringLit) || atKind(sourceText, s, lex::TokenKind::UnterminatedString) {
+        lit = stringLiteralProof(sourceText, s); Res { st: resultPartslitState, out: resultPartslitOk } = lit;
+        if resultPartslitOk is Option::None { return Res<Int> { st: resultPartslitState, out: resultPartslitOk }; };
+        resultPartslitValue = (resultPartslitOk as Option::Some).value;
+        return withFieldsProof(sourceText, resultPartslitState, resultPartslitValue);
+    };
+    if atKind(sourceText, s, lex::TokenKind::Hash) {
+        s.pos = s.pos + 1;
+        v = valueNode(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+        if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+        resultPartsvValue = (resultPartsvOk as Option::Some).value;
+        ct = ctermProof(resultPartsvState, resultPartsvValue); Res { st: resultPartsctState, out: resultPartsctOk } = ct;
+        if resultPartsctOk is Option::None { return Res<Int> { st: resultPartsctState, out: resultPartsctOk }; };
+        resultPartsctValue = (resultPartsctOk as Option::Some).value;
+        return builtinProof(resultPartsctState, AstBuiltin::Primitive { op: AstPrim::ArrayFrom }, ["list"], [resultPartsctValue]);
+        // Haskell: FApp (CTerm ArrayFromSym) [CTerm items]; the argument is the value itself as CTerm
+    };
+    base = proofBase(sourceText, s); Res { st: resultPartsbaseState, out: resultPartsbaseOk } = base;
+    if resultPartsbaseOk is Option::None { return Res<Int> { st: resultPartsbaseState, out: resultPartsbaseOk }; };
+    resultPartsbaseValue = (resultPartsbaseOk as Option::Some).value;
+    return withFieldsProof(sourceText, resultPartsbaseState, resultPartsbaseValue);
+};
+fn stringLiteralProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    sb = stringBytes(sourceText, st); Res { st: resultPartssbState, out: resultPartssbOk } = sb;
+    if resultPartssbOk is Option::None { return Res<Int> { st: resultPartssbState, out: Option::None }; };
+    resultPartssbValue = (resultPartssbOk as Option::Some).value;
+    s = resultPartssbState;
+    vals = [];
+    for b in resultPartssbValue {
+        nm = putName(s, String::fromInt(b)); Res { st: resultPartsnmState, out: resultPartsnmOk } = nm;
+        if resultPartsnmOk is Option::None { return Res<Int> { st: resultPartsnmState, out: resultPartsnmOk }; };
+        resultPartsnmValue = (resultPartsnmOk as Option::Some).value;
+        s = resultPartsnmState;
+        vn = emit(s, AstNode::Value { value: AstValue::VInt { n: resultPartsnmValue } }); Res { st: resultPartsvnState, out: resultPartsvnOk } = vn;
+        resultPartsvnValue = (resultPartsvnOk as Option::Some).value;
+        s = resultPartsvnState;
+        vals.push(resultPartsvnValue);
+    };
+    lst = valuesList(s, vals); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
+    if resultPartslstOk is Option::None { return Res<Int> { st: resultPartslstState, out: resultPartslstOk }; };
+    resultPartslstValue = (resultPartslstOk as Option::Some).value;
+    lv = emit(resultPartslstState, AstNode::Value { value: AstValue::VList { xs: resultPartslstValue } }); Res { st: resultPartslvState, out: resultPartslvOk } = lv;
+    resultPartslvValue = (resultPartslvOk as Option::Some).value;
+    return proofNode(resultPartslvState, AstProof::StringLit { v: resultPartslvValue });
+};
+fn proofBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    if atKind(sourceText, s, lex::TokenKind::LParen) {
+        s.pos = s.pos + 1;
+        inner = parseProof(sourceText, s); Res { st: resultPartsinnerState, out: resultPartsinnerOk } = inner;
+        if resultPartsinnerOk is Option::None { return Res<Int> { st: resultPartsinnerState, out: resultPartsinnerOk }; };
+        resultPartsinnerValue = (resultPartsinnerOk as Option::Some).value;
+        s = resultPartsinnerState;
+        if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
+        s.pos = s.pos + 1;
+        return ok(s, resultPartsinnerValue);
+    };
+    if atKind(sourceText, &s, lex::TokenKind::KwSelf) && atKindAt(sourceText, &s, 1, lex::TokenKind::ColonColon) {
+        saveSP = checkpoint(&s);
+        sSelfP = s; sSelfP.pos = sSelfP.pos + 2;
+        svp = parseVariable(sourceText, sSelfP); Res { st: svpState, out: svpOk } = svp;
+        if svpOk is Option::Some {
+            selfPrefP = if size(&svpState.selfName.bytes) > 0 { clone(svpState.selfName) } else { String::fromStr("Self") };
+            selfP = catStrings(catSStr(selfPrefP, "::"), (svpOk as Option::Some).value);
+            return atermProof(svpState, &selfP);
+        };
+        s = restore(svpState, saveSP);
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwReturn) {
+        return atermProof(withPos(s, s.pos + 1), String::fromStr("return"));
+    };
+    // value (concrete)
+    if atKind(sourceText, s, lex::TokenKind::Minus) && !atKindAt(sourceText, s, 1, lex::TokenKind::IntLit) && !atKindAt(sourceText, s, 1, lex::TokenKind::FloatLit) {
+        s.pos = s.pos + 1;
+        inner = proofBase(sourceText, s); Res { st: iSt, out: iOk } = inner;
+        if iOk is Option::None { return Res<Int> { st: iSt, out: Option::None }; };
+        zn = putName(iSt, String::fromStr("0")); Res { st: znSt, out: znOk } = zn;
+        if znOk is Option::None { return Res<Int> { st: znSt, out: Option::None }; };
+        zv = emit(znSt, AstNode::Value { value: AstValue::VInt { n: (znOk as Option::Some).value } }); Res { st: zvSt, out: zvOk } = zv;
+        if zvOk is Option::None { return Res<Int> { st: zvSt, out: Option::None }; };
+        zp = ctermProof(zvSt, (zvOk as Option::Some).value); Res { st: zpSt, out: zpOk } = zp;
+        if zpOk is Option::None { return Res<Int> { st: zpSt, out: Option::None }; };
+        return primProof(zpSt, AstPrim::Minus, [(zpOk as Option::Some).value, (iOk as Option::Some).value]);
+    };
+    if atKind(sourceText, s, lex::TokenKind::IntLit) || atKind(sourceText, s, lex::TokenKind::FloatLit) || atKind(sourceText, s, lex::TokenKind::Minus) || atKind(sourceText, s, lex::TokenKind::LBracket) || atKind(sourceText, s, lex::TokenKind::KwTrue) || atKind(sourceText, s, lex::TokenKind::KwFalse) {
+        v = valueNode(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+        if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+        resultPartsvValue = (resultPartsvOk as Option::Some).value;
+        return ctermProof(resultPartsvState, resultPartsvValue);
+    };
+    // struct literal in proof form
+    lit = tryStructLiteralProof(sourceText, s); Res { st: resultPartslitState, out: resultPartslitOk } = lit;
+    if resultPartslitOk is Option::Some { return Res<Int> { st: resultPartslitState, out: resultPartslitOk }; };
+    s = resultPartslitState;
+    // function proof or abstract term
+    q = qualifiedName(sourceText, s); Res { st: resultPartsqState, out: resultPartsqOk } = q;
+    if resultPartsqOk is Option::None { return Res<Int> { st: resultPartsqState, out: Option::None }; };
+    resultPartsqValue = (resultPartsqOk as Option::Some).value;
+    s = resultPartsqState;
+    if atKind(sourceText, s, lex::TokenKind::LParen) {
+        s.pos = s.pos + 1;
+        args = [];
+        if !atKind(sourceText, s, lex::TokenKind::RParen) {
+            loop = true;
+            while loop ~ {
+                a = parseProof(sourceText, s); Res { st: resultPartsaState, out: resultPartsaOk } = a;
+                if resultPartsaOk is Option::None { return Res<Int> { st: resultPartsaState, out: resultPartsaOk }; };
+                resultPartsaValue = (resultPartsaOk as Option::Some).value;
+                s = resultPartsaState;
+                args.push(resultPartsaValue);
+                if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; } else { loop = false; };
+            };
+        };
+        if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
+        s.pos = s.pos + 1;
+        prim = astPrimProofName(resultPartsqValue);
+        funct = 0;
+        if prim is Option::Some {
+            bv = primValue(s, (prim as Option::Some).value); Res { st: resultPartsbvState, out: resultPartsbvOk } = bv;
+            if resultPartsbvOk is Option::None { return Res<Int> { st: resultPartsbvState, out: resultPartsbvOk }; };
+            resultPartsbvValue = (resultPartsbvOk as Option::Some).value;
+            ct = ctermProof(resultPartsbvState, resultPartsbvValue); Res { st: resultPartsctState, out: resultPartsctOk } = ct;
+            if resultPartsctOk is Option::None { return Res<Int> { st: resultPartsctState, out: resultPartsctOk }; };
+            resultPartsctValue = (resultPartsctOk as Option::Some).value;
+            s = resultPartsctState;
+            funct = resultPartsctValue;
+        } else {
+            at = atermProof(s, resultPartsqValue); Res { st: resultPartsatState, out: resultPartsatOk } = at;
+            if resultPartsatOk is Option::None { return Res<Int> { st: resultPartsatState, out: resultPartsatOk }; };
+            resultPartsatValue = (resultPartsatOk as Option::Some).value;
+            s = resultPartsatState;
+            funct = resultPartsatValue;
+        };
+        xs = proofsList(s, args); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+        if resultPartsxsOk is Option::None { return Res<Int> { st: resultPartsxsState, out: resultPartsxsOk }; };
+        resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+        return proofNode(resultPartsxsState, AstProof::FApp { f: funct, xs: resultPartsxsValue });
+    };
+    return atermProof(s, resultPartsqValue);
+};
+fn withFieldsProof(sourceText: &lex::LexedSource, st: St, base: Int) -> Res<Int> ~ {
+    s = st;
+    acc = base;
+    loop = true;
+    while loop ~ {
+        k = eatKind(sourceText, s, lex::TokenKind::KwAs); Res { st: resultPartskState, out: resultPartskOk } = k;
+        resultPartskValue = (resultPartskOk as Option::Some).value;
+        if resultPartskValue {
+            s2 = resultPartskState;
+            dc = isCastTargetNode(sourceText, s2); Res { st: resultPartsdcState, out: resultPartsdcOk } = dc;
+            if resultPartsdcOk is Option::None { return Res<Int> { st: resultPartsdcState, out: Option::None }; };
+            resultPartsdcValue = (resultPartsdcOk as Option::Some).value;
+            s = resultPartsdcState;
+            n = putName(s, resultPartsdcValue); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+            if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
+            resultPartsnValue = (resultPartsnOk as Option::Some).value;
+            cast = builtinProof(resultPartsnState, AstBuiltin::Cast { n: resultPartsnValue }, ["value"], [acc]); Res { st: resultPartscastState, out: resultPartscastOk } = cast;
+            if resultPartscastOk is Option::None { return Res<Int> { st: resultPartscastState, out: resultPartscastOk }; };
+            resultPartscastValue = (resultPartscastOk as Option::Some).value;
+            s = resultPartscastState;
+            acc = resultPartscastValue;
+        } else {
+            s = resultPartskState;
+            if atKind(sourceText, s, lex::TokenKind::Dot) {
+                s.pos = s.pos + 1;
+                if atKind(sourceText, s, lex::TokenKind::IntLit) {
+                    idxText = lex::tokStr(sourceText, s.pos);
+                    s.pos = s.pos + 1;
+                    idx = parseNonNegativeStr(idxText);
+                    if idx < 0 { return failStr(s, "expected a tuple index"); };
+                    ti = proofNode(s, AstProof::TupleIndex { target: acc, index: idx }); Res { st: tiState, out: tiOk } = ti;
+                    if tiOk is Option::None { return Res<Int> { st: tiState, out: tiOk }; };
+                    s = tiState;
+                    acc = (tiOk as Option::Some).value;
+                } else {
+                    v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+                    if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+                    fname = (resultPartsvOk as Option::Some).value;
+                    s = resultPartsvState;
+                    n = putName(s, fname); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+                    if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
+                    resultPartsnValue = (resultPartsnOk as Option::Some).value;
+                    on = optNameNode(resultPartsnState, false, String::new()); Res { st: resultPartsonState, out: resultPartsonOk } = on;
+                    if resultPartsonOk is Option::None { return Res<Int> { st: resultPartsonState, out: resultPartsonOk }; };
+                    resultPartsonValue = (resultPartsonOk as Option::Some).value;
+                    fe = builtinProof(resultPartsonState, AstBuiltin::FieldBuiltin { owner: resultPartsonValue, n: resultPartsnValue }, ["struct"], [acc]); Res { st: resultPartsfeState, out: resultPartsfeOk } = fe;
+                    if resultPartsfeOk is Option::None { return Res<Int> { st: resultPartsfeState, out: resultPartsfeOk }; };
+                    resultPartsfeValue = (resultPartsfeOk as Option::Some).value;
+                    s = resultPartsfeState;
+                    acc = resultPartsfeValue;
+                };
+            } else { loop = false; };
+        };
+    };
+    return ok(s, acc);
+};
+fn tryStructLiteralProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    save = checkpoint(st);
+    head = litHead(sourceText, st); Res { st: resultPartsheadState, out: resultPartsheadOk } = head;
+    if resultPartsheadOk is Option::None {
+        if resultPartsheadState.err.eqStr("Integer literal out of range (Int is 64 bits)") {
+            return Res<Int> { st: resultPartsheadState, out: Option::None };
+        };
+        return Res<Int> { st: restore(resultPartsheadState, save), out: Option::None };
+    };
+    resultPartsheadValue = (resultPartsheadOk as Option::Some).value;
+    s = resultPartsheadState;
+    h = resultPartsheadValue;
+    if size(h.declared) = 0 && h.isVariant {
+        ctor = ctorSymbolProof(s, &h.name, &h.ctorArgs, []); Res { st: resultPartsctorState, out: resultPartsctorOk } = ctor;
+        if resultPartsctorOk is Option::None { return Res<Int> { st: resultPartsctorState, out: resultPartsctorOk }; };
+        resultPartsctorValue = (resultPartsctorOk as Option::Some).value;
+        xs = proofsList(resultPartsctorState, []); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+        if resultPartsxsOk is Option::None { return Res<Int> { st: resultPartsxsState, out: resultPartsxsOk }; };
+        resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+        return proofNode(resultPartsxsState, AstProof::FApp { f: resultPartsctorValue, xs: resultPartsxsValue });
+    };
+    return structFieldsProof(sourceText, s, h);
+};
+fn ctorSymbolProof(st: St, name: &String, args: &List<ArgV>, fields: &List<String>) -> Res<Int> ~ {
+    cv = ctorValue(st, name, args, fields); Res { st: resultPartscvState, out: resultPartscvOk } = cv;
+    if resultPartscvOk is Option::None { return Res<Int> { st: resultPartscvState, out: resultPartscvOk }; };
+    resultPartscvValue = (resultPartscvOk as Option::Some).value;
+    return ctermProof(resultPartscvState, resultPartscvValue);
+};
+fn structFieldsProof(sourceText: &lex::LexedSource, st: St, h: LitOut) -> Res<Int> ~ {
+    s = st;
+    initNames = [];
+    initVals = [];
+    hasBase = false;
+    base = 0;
+    loop = true;
+    while loop ~ {
+        s2 = s;
+        if atKind(sourceText, s2, lex::TokenKind::DotDot) {
+            s2.pos = s2.pos + 1;
+            s2 = s2;
+            b = parseProof(sourceText, s2); Res { st: resultPartsbState, out: resultPartsbOk } = b;
+            if resultPartsbOk is Option::None { return Res<Int> { st: resultPartsbState, out: resultPartsbOk }; };
+            resultPartsbValue = (resultPartsbOk as Option::Some).value;
+            s = resultPartsbState;
+            hasBase = true;
+            base = resultPartsbValue;
+            if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; };
+            loop = false;
+        } else {
+            if atKind(sourceText, s2, lex::TokenKind::RBrace) { s = s2; loop = false; }
+            else {
+                f = parseVariable(sourceText, s2); Res { st: resultPartsfState, out: resultPartsfOk } = f;
+                if resultPartsfOk is Option::None { return Res<Int> { st: resultPartsfState, out: Option::None }; };
+                resultPartsfValue = (resultPartsfOk as Option::Some).value;
+                s = resultPartsfState;
+                if !atKind(sourceText, s, lex::TokenKind::Colon) { return failStr(s, "expected :"); };
+                s.pos = s.pos + 1;
+                v = parseProof(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+                if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: resultPartsvOk }; };
+                resultPartsvValue = (resultPartsvOk as Option::Some).value;
+                s = resultPartsvState;
+                initNames.push(resultPartsfValue);
+                initVals.push(resultPartsvValue);
+                if atKind(sourceText, s, lex::TokenKind::Comma) { s.pos = s.pos + 1; };
+            };
+        };
+    };
+    if !atKind(sourceText, s, lex::TokenKind::RBrace) { return failStr(s, "expected }"); };
+    s.pos = s.pos + 1;
+    for n in initNames { if !containsName(&h.declared, n) { return fail(s, cat3(cat3(String::fromStr("Struct "), &h.name, String::fromStr(" has no field ")), n, String::new())); }; };
+    if hasDupStrings(initNames) { return fail(s, cat3(String::fromStr("Struct "), &h.name, String::fromStr(" literal repeats a field"))); };
+    if hasBase {
+        allGiven = true;
+        for d in h.declared { if !containsName(initNames, d) { allGiven = false; }; };
+        if allGiven { return fail(s, cat3(String::fromStr("Struct "), &h.name, String::fromStr(" literal gives every field, so ..base copies nothing"))); };
+    };
+    args = [];
+    for field in h.declared {
+        idx = indexOfName(initNames, field);
+        if idx >= 0 { args.push(get(initVals, idx)); }
+        else {
+            if !hasBase { return fail(s, cat3(cat3(String::fromStr("Struct "), &h.name, String::fromStr(" literal lacks field ")), field, String::new())); };
+            fv = fieldFromProof(s, &h.name, base, field); Res { st: resultPartsfvState, out: resultPartsfvOk } = fv;
+            if resultPartsfvOk is Option::None { return Res<Int> { st: resultPartsfvState, out: resultPartsfvOk }; };
+            resultPartsfvValue = (resultPartsfvOk as Option::Some).value;
+            s = resultPartsfvState;
+            args.push(resultPartsfvValue);
+        };
+    };
+    ctor = ctorSymbolProof(s, &h.name, &h.ctorArgs, &h.declared); Res { st: resultPartsctorState, out: resultPartsctorOk } = ctor;
+    if resultPartsctorOk is Option::None { return Res<Int> { st: resultPartsctorState, out: resultPartsctorOk }; };
+    resultPartsctorValue = (resultPartsctorOk as Option::Some).value;
+    xs = proofsList(resultPartsctorState, args); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+    if resultPartsxsOk is Option::None { return Res<Int> { st: resultPartsxsState, out: resultPartsxsOk }; };
+    resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+    return proofNode(resultPartsxsState, AstProof::FApp { f: resultPartsctorValue, xs: resultPartsxsValue });
+};
+fn fieldFromProof(st: St, litName: &String, from: Int, field: &String) -> Res<Int> ~ {
+    if containsText(litName, "::") {
+        n = putName(st, litName); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+        if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
+        resultPartsnValue = (resultPartsnOk as Option::Some).value;
+        cast = builtinProof(resultPartsnState, AstBuiltin::Cast { n: resultPartsnValue }, ["value"], [from]); Res { st: resultPartscastState, out: resultPartscastOk } = cast;
+        if resultPartscastOk is Option::None { return Res<Int> { st: resultPartscastState, out: resultPartscastOk }; };
+        resultPartscastValue = (resultPartscastOk as Option::Some).value;
+        fn2 = putName(resultPartscastState, field); Res { st: resultPartsfn2State, out: resultPartsfn2Ok } = fn2;
+        if resultPartsfn2Ok is Option::None { return Res<Int> { st: resultPartsfn2State, out: resultPartsfn2Ok }; };
+        resultPartsfn2Value = (resultPartsfn2Ok as Option::Some).value;
+        on = optNameNode(resultPartsfn2State, false, String::new()); Res { st: resultPartsonState, out: resultPartsonOk } = on;
+        if resultPartsonOk is Option::None { return Res<Int> { st: resultPartsonState, out: resultPartsonOk }; };
+        resultPartsonValue = (resultPartsonOk as Option::Some).value;
+        return builtinProof(resultPartsonState, AstBuiltin::FieldBuiltin { owner: resultPartsonValue, n: resultPartsfn2Value }, ["struct"], [resultPartscastValue]);
+    };
+    n = putName(st, field); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+    if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
+    resultPartsnValue = (resultPartsnOk as Option::Some).value;
+    on = optNameNode(resultPartsnState, true, litName); Res { st: resultPartsonState, out: resultPartsonOk } = on;
+    if resultPartsonOk is Option::None { return Res<Int> { st: resultPartsonState, out: resultPartsonOk }; };
+    resultPartsonValue = (resultPartsonOk as Option::Some).value;
+    return builtinProof(resultPartsonState, AstBuiltin::FieldBuiltin { owner: resultPartsonValue, n: resultPartsnValue }, ["struct"], [from]);
+};
+
+// ---- validation statements ----
+fn validationNode(st: St, node: AstValidation) -> Res<Int> ~ { return emit(st, AstNode::Validation { value: node }); };
+fn proofBuiltinKind(st: &St, id: Int) -> String ~ {
+    // the primitive name of a CTerm builtin proof, or ""
+    n = nodeAt(st, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        out = String::new();
+        match v {
+            AstProof::CTerm { v: vv } => { out = valueBuiltinPrim(st, vv); },
+            AstProof::FApp { f: a, xs: b } => { out = String::new(); },
+            AstProof::ATerm { n: a } => { out = String::new(); },
+            AstProof::Forall { n: a, gs: b, b: c } => { out = String::new(); },
+            AstProof::Implies { lhs: l, rhs: r } => { out = String::new(); },
+            AstProof::TupleIndex { target: t, index: idx } => { out = String::new(); },
+            AstProof::StringLit { v: a } => { out = String::new(); },
+            AstProof::BVar { n: a } => { out = String::new(); },
+            AstProof::OldTerm { n: a } => { out = String::new(); },
+        };
+        return out;
+    };
+    return String::new();
+};
+fn valueBuiltinPrim(st: &St, valueId: Int) -> String ~ {
+    n = nodeAt(st, valueId);
+    if n is AstNode::Value {
+        v = (n as AstNode::Value).value;
+        out = String::new();
+        match v {
+            AstValue::VFunct { ps: a, ins: b, outs: c, body: d, exports: e } => { out = bodyPrimName(st, d); },
+            AstValue::VInt { n: a } => { out = String::new(); },
+            AstValue::VTypedInt { n: a, kind: k } => { out = String::new(); },
+            AstValue::VFloat { n: a, kind: k, typed: t } => { out = String::new(); },
+            AstValue::VList { xs: a } => { out = String::new(); },
+            AstValue::VBool { b: a } => { out = String::new(); },
+            AstValue::VData { n: a, xs: b } => { out = String::new(); },
+            AstValue::VFnRef { n: a } => { out = String::new(); },
+        };
+        return out;
+    };
+    return String::new();
+};
+fn bodyPrimName(st: &St, bodyId: Int) -> String ~ {
+    n = nodeAt(st, bodyId);
+    if n is AstNode::Body {
+        v = (n as AstNode::Body).value;
+        out = String::new();
+        match v {
+            AstBody::BuiltinFunct { b: b } => { out = builtinPrimName(st, b); },
+            AstBody::NativeFunct { sig: a, term: b, stmts: c } => { out = String::new(); },
+        };
+        return out;
+    };
+    return String::new();
+};
+fn builtinPrim(st: &St, builtinId: Int) -> Option<AstPrim> ~ {
+    n = nodeAt(st, builtinId);
+    if n is AstNode::Builtin {
+        v = (n as AstNode::Builtin).value;
+        if v is AstBuiltin::Primitive { return Option::Some { value: (v as AstBuiltin::Primitive).op }; };
+    };
+    return Option::None;
+};
+fn builtinPrimName(st: &St, builtinId: Int) -> String ~ {
+    p = builtinPrim(st, builtinId);
+    if p is Option::Some { return astPrimWord((p as Option::Some).value).toString(); };
+    return String::new();
+};
+fn proofFAppParts(st: &St, id: Int) -> List<Int> ~ {
+    n = nodeAt(st, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        out = [];
+        match v {
+            AstProof::FApp { f: f, xs: xs } => { out = [f, xs]; },
+            AstProof::ATerm { n: a } => { out = []; },
+            AstProof::CTerm { v: a } => { out = []; },
+            AstProof::Forall { n: a, gs: b, b: c } => { out = []; },
+            AstProof::Implies { lhs: l, rhs: r } => { out = []; },
+            AstProof::TupleIndex { target: t, index: idx } => { out = []; },
+            AstProof::StringLit { v: a } => { out = []; },
+            AstProof::BVar { n: a } => { out = []; },
+            AstProof::OldTerm { n: a } => { out = []; },
+        };
+        return out;
+    };
+    return [];
+};
+fn proofATermName(st: &St, id: Int) -> String ~ {
+    n = nodeAt(st, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        out = String::new();
+        match v {
+            AstProof::ATerm { n: a } => { out = nameText(st, a); },
+            AstProof::FApp { f: a, xs: b } => { out = String::new(); },
+            AstProof::CTerm { v: a } => { out = String::new(); },
+            AstProof::Forall { n: a, gs: b, b: c } => { out = String::new(); },
+            AstProof::Implies { lhs: l, rhs: r } => { out = String::new(); },
+            AstProof::TupleIndex { target: t, index: idx } => { out = String::new(); },
+            AstProof::StringLit { v: a } => { out = String::new(); },
+            AstProof::BVar { n: a } => { out = String::new(); },
+            AstProof::OldTerm { n: a } => { out = String::new(); },
+        };
+        return out;
+    };
+    return String::new();
+};
+fn conjunctsOf(st: St, id: Int) -> Res<List<Int>> ~ {
+    parts = proofFAppParts(st, id);
+    if size(parts) = 2 && proofBuiltinKind(st, get(parts, 0)).eqStr("And") {
+        args = proofListIds(st, get(parts, 1));
+        if size(args) = 2 {
+            l = conjunctsOf(st, get(args, 0)); Res { st: resultPartslState, out: resultPartslOk } = l;
+            if resultPartslOk is Option::None { return Res<List<Int>> { st: resultPartslState, out: resultPartslOk }; };
+            resultPartslValue = (resultPartslOk as Option::Some).value;
+            r = conjunctsOf(resultPartslState, get(args, 1)); Res { st: resultPartsrState, out: resultPartsrOk } = r;
+            if resultPartsrOk is Option::None { return Res<List<Int>> { st: resultPartsrState, out: resultPartsrOk }; };
+            resultPartsrValue = (resultPartsrOk as Option::Some).value;
+            out = clone(resultPartslValue);
+            for x in resultPartsrValue { out.push(x); };
+            return ok(resultPartsrState, out);
+        };
+    };
+    return ok(st, [id]);
+};
+fn mentionsConnectiveInImplies(st: &St, id: Int, allowImplies: Bool) -> Bool ~ {
+    parts = proofFAppParts(st, id);
+    if size(parts) = 2 && proofBuiltinKind(st, get(parts, 0)).eqStr("And") {
+        args = proofListIds(st, get(parts, 1));
+        if size(args) = 2 {
+            return mentionsConnectiveInImplies(st, get(args, 0), false) || mentionsConnectiveInImplies(st, get(args, 1), false);
+        };
+    };
+    if allowImplies {
+        n = nodeAt(st, id);
+        if n is AstNode::Proof {
+            v = (n as AstNode::Proof).value;
+            if v is AstProof::Implies {
+                imp = v as AstProof::Implies;
+                return mentionsConnectiveInImplies(st, imp.lhs, false) || mentionsConnectiveInImplies(st, imp.rhs, true);
+            };
+        };
+    };
+    return mentionsConnective(st, id);
+};
+fn mentionsConnective(st: &St, id: Int) -> Bool ~ {
+    k = proofBuiltinKind(st, id);
+    if k.eqStr("And") || k.eqStr("Or") { return true; };
+    parts = proofFAppParts(st, id);
+    if size(parts) = 2 {
+        if mentionsConnective(st, get(parts, 0)) { return true; };
+        for x in proofListIds(st, get(parts, 1)) { if mentionsConnective(st, x) { return true; }; };
+        return false;
+    };
+    n = nodeAt(st, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        out = false;
+        match v {
+            AstProof::Forall { n: a, gs: gs, b: b } => {
+                out = mentionsConnective(st, b);
+                for g in proofListIds(st, gs) { if mentionsConnective(st, g) { out = true; }; };
+            },
+            AstProof::Implies { lhs: l, rhs: r } => {
+                out = mentionsConnectiveInImplies(st, l, false) || mentionsConnectiveInImplies(st, r, true);
+            },
+            AstProof::TupleIndex { target: t, index: idx } => { out = mentionsConnective(st, t); },
+            AstProof::StringLit { v: a } => { out = false; },
+            AstProof::FApp { f: a, xs: b } => { out = false; },
+            AstProof::ATerm { n: a } => { out = false; },
+            AstProof::CTerm { v: a } => { out = false; },
+            AstProof::BVar { n: a } => { out = false; },
+            AstProof::OldTerm { n: a } => { out = false; },
+        };
+        return out;
+    };
+    return false;
+};
+fn copyProof(st: St, id: Int) -> Res<Int> ~ {
+    n = nodeAt(st, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        match v {
+            AstProof::ATerm { n: a } => { return copyATerm(st, a); },
+            AstProof::BVar { n: a } => { return copyBVar(st, a); },
+            AstProof::OldTerm { n: a } => { return copyOldTerm(st, a); },
+            AstProof::CTerm { v: a } => { return copyCTerm(st, a); },
+            AstProof::FApp { f: f, xs: xs } => { return copyFApp(st, f, xs); },
+            AstProof::Forall { n: a, gs: b, b: c } => { return copyForall(st, a, b, c); },
+            AstProof::Implies { lhs: l, rhs: r } => { return copyImplies(st, l, r); },
+            AstProof::TupleIndex { target: t, index: idx } => {
+                ct = copyProof(st, t); Res { st: ctState, out: ctOk } = ct;
+                if ctOk is Option::None { return Res<Int> { st: ctState, out: ctOk }; };
+                return proofNode(ctState, AstProof::TupleIndex { target: (ctOk as Option::Some).value, index: idx });
+            },
+            AstProof::StringLit { v: a } => {
+                cv = copyValue(st, a); Res { st: cvState, out: cvOk } = cv;
+                if cvOk is Option::None { return Res<Int> { st: cvState, out: cvOk }; };
+                return proofNode(cvState, AstProof::StringLit { v: (cvOk as Option::Some).value });
+            },
+        };
+    };
+    return failStr(st, "internal: not a proof");
+};
+fn copyImplies(st: St, lhs: Int, rhs: Int) -> Res<Int> ~ {
+    cl = copyProof(st, lhs); Res { st: clState, out: clOk } = cl;
+    if clOk is Option::None { return Res<Int> { st: clState, out: clOk }; };
+    clValue = (clOk as Option::Some).value;
+    cr = copyProof(clState, rhs); Res { st: crState, out: crOk } = cr;
+    if crOk is Option::None { return Res<Int> { st: crState, out: crOk }; };
+    crValue = (crOk as Option::Some).value;
+    return proofNode(crState, AstProof::Implies { lhs: clValue, rhs: crValue });
+};
+fn copyNameId(st: St, id: Int) -> Res<Int> ~ {
+    // a fresh copy of a name node chain
+    text = nameText(st, id);
+    return putName(st, text);
+};
+fn copyATerm(st: St, nameId: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return proofNode(resultPartsnnState, AstProof::ATerm { n: resultPartsnnValue });
+};
+fn copyOldTerm(st: St, nameId: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return proofNode(resultPartsnnState, AstProof::OldTerm { n: resultPartsnnValue });
+};
+fn copyBVar(st: St, nameId: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return proofNode(resultPartsnnState, AstProof::BVar { n: resultPartsnnValue });
+};
+fn copyCTerm(st: St, valueId: Int) -> Res<Int> ~ {
+    cv = copyValue(st, valueId); Res { st: resultPartscvState, out: resultPartscvOk } = cv;
+    if resultPartscvOk is Option::None { return Res<Int> { st: resultPartscvState, out: resultPartscvOk }; };
+    resultPartscvValue = (resultPartscvOk as Option::Some).value;
+    return proofNode(resultPartscvState, AstProof::CTerm { v: resultPartscvValue });
+};
+fn copyFApp(st: St, f: Int, xs: Int) -> Res<Int> ~ {
+    cf = copyProof(st, f); Res { st: resultPartscfState, out: resultPartscfOk } = cf;
+    if resultPartscfOk is Option::None { return Res<Int> { st: resultPartscfState, out: resultPartscfOk }; };
+    resultPartscfValue = (resultPartscfOk as Option::Some).value;
+    s = resultPartscfState;
+    ids = [];
+    for x in proofListIds(s, xs) {
+        cx = copyProof(s, x); Res { st: resultPartscxState, out: resultPartscxOk } = cx;
+        if resultPartscxOk is Option::None { return Res<Int> { st: resultPartscxState, out: resultPartscxOk }; };
+        resultPartscxValue = (resultPartscxOk as Option::Some).value;
+        s = resultPartscxState;
+        ids.push(resultPartscxValue);
+    };
+    lst = proofsList(s, ids); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
+    if resultPartslstOk is Option::None { return Res<Int> { st: resultPartslstState, out: resultPartslstOk }; };
+    resultPartslstValue = (resultPartslstOk as Option::Some).value;
+    return proofNode(resultPartslstState, AstProof::FApp { f: resultPartscfValue, xs: resultPartslstValue });
+};
+fn copyForall(st: St, nameId: Int, gs: Int, b: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    s = resultPartsnnState;
+    ids = [];
+    for g in proofListIds(s, gs) {
+        cg = copyProof(s, g); Res { st: resultPartscgState, out: resultPartscgOk } = cg;
+        if resultPartscgOk is Option::None { return Res<Int> { st: resultPartscgState, out: resultPartscgOk }; };
+        resultPartscgValue = (resultPartscgOk as Option::Some).value;
+        s = resultPartscgState;
+        ids.push(resultPartscgValue);
+    };
+    cb = copyProof(s, b); Res { st: resultPartscbState, out: resultPartscbOk } = cb;
+    if resultPartscbOk is Option::None { return Res<Int> { st: resultPartscbState, out: resultPartscbOk }; };
+    resultPartscbValue = (resultPartscbOk as Option::Some).value;
+    lst = proofsList(resultPartscbState, ids); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
+    if resultPartslstOk is Option::None { return Res<Int> { st: resultPartslstState, out: resultPartslstOk }; };
+    resultPartslstValue = (resultPartslstOk as Option::Some).value;
+    return proofNode(resultPartslstState, AstProof::Forall { n: resultPartsnnValue, gs: resultPartslstValue, b: resultPartscbValue });
+};
+fn copyValue(st: St, id: Int) -> Res<Int> ~ {
+    // values in proofs are literals and builtin symbols; copy the node kinds that occur
+    n = nodeAt(st, id);
+    if n is AstNode::Value {
+        v = (n as AstNode::Value).value;
+        match v {
+            AstValue::VInt { n: a } => { return copyVInt(st, a); },
+            AstValue::VTypedInt { n: a, kind: k } => { return copyVTypedInt(st, a, k); },
+            AstValue::VFloat { n: a, kind: k, typed: t } => { return copyVFloat(st, a, k, t); },
+            AstValue::VBool { b: b } => { return emit(st, AstNode::Value { value: AstValue::VBool { b: b } }); },
+            AstValue::VList { xs: xs } => { return copyVList(st, xs); },
+            AstValue::VData { n: a, xs: b } => { return copyVData(st, a, b); },
+            AstValue::VFnRef { n: a } => { return copyVFnRef(st, a); },
+            AstValue::VFunct { ps: a, ins: b, outs: c, body: d, exports: e } => { return copyVFunct(st, a, b, c, d, e); },
+        };
+    };
+    return failStr(st, "internal: not a value");
+};
+fn copyVInt(st: St, nameId: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return emit(resultPartsnnState, AstNode::Value { value: AstValue::VInt { n: resultPartsnnValue } });
+};
+fn copyVTypedInt(st: St, nameId: Int, kind: IntKind) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return emit(resultPartsnnState, AstNode::Value { value: AstValue::VTypedInt { n: resultPartsnnValue, kind: kind } });
+};
+fn copyVFloat(st: St, nameId: Int, kind: FloatKind, typed: Bool) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: nnSt, out: nnOk } = nn;
+    if nnOk is Option::None { return Res<Int> { st: nnSt, out: nnOk }; };
+    return emit(nnSt, AstNode::Value { value: AstValue::VFloat { n: (nnOk as Option::Some).value, kind: kind, typed: typed } });
+};
+fn copyVFnRef(st: St, nameId: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return emit(resultPartsnnState, AstNode::Value { value: AstValue::VFnRef { n: resultPartsnnValue } });
+};
+fn valuesListIds(st: &St, id: Int) -> List<Int> ~ {
+    out = [];
+    cur = id;
+    loop = true;
+    while loop ~ {
+        n = nodeAt(st, cur);
+        if n is AstNode::Values {
+            v = (n as AstNode::Values).value;
+            match v {
+                AstValues::End => { loop = false; },
+                AstValues::Cons { head: h, tail: t } => { out.push(h); cur = t; },
+            };
+        } else { loop = false; };
+    };
+    return out;
+};
+fn copyVList(st: St, xs: Int) -> Res<Int> ~ {
+    s = st;
+    ids = [];
+    for x in valuesListIds(s, xs) {
+        cx = copyValue(s, x); Res { st: resultPartscxState, out: resultPartscxOk } = cx;
+        if resultPartscxOk is Option::None { return Res<Int> { st: resultPartscxState, out: resultPartscxOk }; };
+        resultPartscxValue = (resultPartscxOk as Option::Some).value;
+        s = resultPartscxState;
+        ids.push(resultPartscxValue);
+    };
+    lst = valuesList(s, ids); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
+    if resultPartslstOk is Option::None { return Res<Int> { st: resultPartslstState, out: resultPartslstOk }; };
+    resultPartslstValue = (resultPartslstOk as Option::Some).value;
+    return emit(resultPartslstState, AstNode::Value { value: AstValue::VList { xs: resultPartslstValue } });
+};
+fn valueFieldsListIds(st: &St, id: Int) -> List<IdPair> ~ {
+    out = [];
+    cur = id;
+    loop = true;
+    while loop ~ {
+        n = nodeAt(st, cur);
+        if n is AstNode::ValueFields {
+            v = (n as AstNode::ValueFields).value;
+            match v {
+                AstValueFields::End => { loop = false; },
+                AstValueFields::Cons { head: h, tail: t } => {
+                    hn = nodeAt(st, h);
+                    if hn is AstNode::ValueField {
+                        hv = (hn as AstNode::ValueField).value;
+                        out.push(IdPair { a: hv.n, b: hv.v });
+                    };
+                    cur = t;
+                },
+            };
+        } else { loop = false; };
+    };
+    return out;
+};
+fn copyVData(st: St, nameId: Int, xs: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    s = resultPartsnnState;
+    ids = [];
+    for pair in valueFieldsListIds(s, xs) {
+        fnn = copyNameId(s, pair.a); Res { st: resultPartsfnnState, out: resultPartsfnnOk } = fnn;
+        if resultPartsfnnOk is Option::None { return Res<Int> { st: resultPartsfnnState, out: resultPartsfnnOk }; };
+        resultPartsfnnValue = (resultPartsfnnOk as Option::Some).value;
+        s = resultPartsfnnState;
+        cv = copyValue(s, pair.b); Res { st: resultPartscvState, out: resultPartscvOk } = cv;
+        if resultPartscvOk is Option::None { return Res<Int> { st: resultPartscvState, out: resultPartscvOk }; };
+        resultPartscvValue = (resultPartscvOk as Option::Some).value;
+        s = resultPartscvState;
+        vf = emit(s, AstNode::ValueField { value: AstValueField { n: resultPartsfnnValue, v: resultPartscvValue } }); Res { st: resultPartsvfState, out: resultPartsvfOk } = vf;
+        resultPartsvfValue = (resultPartsvfOk as Option::Some).value;
+        s = resultPartsvfState;
+        ids.push(resultPartsvfValue);
+    };
+    lst = valueFieldsList(s, ids); Res { st: resultPartslstState, out: resultPartslstOk } = lst;
+    if resultPartslstOk is Option::None { return Res<Int> { st: resultPartslstState, out: resultPartslstOk }; };
+    resultPartslstValue = (resultPartslstOk as Option::Some).value;
+    return emit(resultPartslstState, AstNode::Value { value: AstValue::VData { n: resultPartsnnValue, xs: resultPartslstValue } });
+};
+fn copyVFunct(st: St, ps: Int, ins: Int, outs: Int, body: Int, exports: Int) -> Res<Int> ~ {
+    // only builtin symbols occur in proofs: params names, two empty validation lists, a Builtin body, empty proofs
+    bn = nodeAt(st, body);
+    let prim: Option<AstPrim> = Option::None;
+    if bn is AstNode::Body {
+        bv = (bn as AstNode::Body).value;
+        match bv {
+            AstBody::BuiltinFunct { b: b } => { prim = builtinPrim(st, b); },
+            AstBody::NativeFunct { sig: a, term: b, stmts: c } => { },
+        };
+    };
+    if prim is Option::None {
+        // a Ctor/Field/etc symbol: rebuild from the builtin node copy
+        return copyVFunctGeneric(st, ps, ins, outs, body, exports);
+    };
+    return primValue(st, (prim as Option::Some).value);
+};
+fn copyVFunctGeneric(st: St, ps: Int, ins: Int, outs: Int, body: Int, exports: Int) -> Res<Int> ~ {
+    bn = nodeAt(st, body);
+    if bn is AstNode::Body {
+        bv = (bn as AstNode::Body).value;
+        match bv {
+            AstBody::BuiltinFunct { b: b } => { return copyBuiltinSymbolValue(st, b, ps); },
+            AstBody::NativeFunct { sig: a, term: b, stmts: c } => { return failStr(st, "internal: cannot copy function value"); },
+        };
+    };
+    return failStr(st, "internal: cannot copy function value");
+};
+fn copyBuiltinSymbolValue(st: St, builtinId: Int, ps: Int) -> Res<Int> ~ {
+    n = nodeAt(st, builtinId);
+    if n is AstNode::Builtin {
+        v = (n as AstNode::Builtin).value;
+        match v {
+            AstBuiltin::Primitive { op: op } => { return primValue(st, op); },
+            AstBuiltin::Rel { r: r } => { return relValue(st, r); },
+            AstBuiltin::ToWord { signed: a, bits: b } => { return builtinValue(st, AstBuiltin::ToWord { signed: a, bits: b }, ["x"]); },
+            AstBuiltin::FromWord { signed: a, bits: b } => { return builtinValue(st, AstBuiltin::FromWord { signed: a, bits: b }, ["x"]); },
+            AstBuiltin::Ctor { n: a, args: b, fs: c } => { return copyCtorSymbol(st, a, b, c); },
+            AstBuiltin::FieldBuiltin { owner: a, n: b } => { return copyFieldSymbol(st, a, b); },
+            AstBuiltin::Is { n: a } => { return copyIsSymbol(st, a); },
+            AstBuiltin::Project { n: a, f: b } => { return copyProjectSymbol(st, a, b); },
+            AstBuiltin::Cast { n: a } => { return copyCastSymbol(st, a); },
+        };
+    };
+    return failStr(st, "internal: cannot copy builtin");
+};
+fn namesListIds(st: &St, id: Int) -> List<Int> ~ {
+    out = [];
+    cur = id;
+    loop = true;
+    while loop ~ {
+        n = nodeAt(st, cur);
+        if n is AstNode::Names {
+            v = (n as AstNode::Names).value;
+            match v {
+                AstNames::End => { loop = false; },
+                AstNames::Cons { head: h, tail: t } => { out.push(h); cur = t; },
+            };
+        } else { loop = false; };
+    };
+    return out;
+};
+fn argsListValues(st: &St, id: Int) -> List<ArgV> ~ {
+    out = [];
+    cur = id;
+    loop = true;
+    while loop ~ {
+        n = nodeAt(st, cur);
+        if n is AstNode::Args {
+            v = (n as AstNode::Args).value;
+            match v {
+                AstArgs::End => { loop = false; },
+                AstArgs::Cons { head: h, tail: t } => {
+                    hn = nodeAt(st, h);
+                    if hn is AstNode::Arg {
+                        hv = (hn as AstNode::Arg).value;
+                        match hv {
+                            AstArg::ArgSize { s: s } => { sn = nodeAt(st, s); if sn is AstNode::Size { out.push(ArgV { isInterface: false, iface: noInterface(), isSize: true, isRegion: false, isLifetime: false, lifetime: Lifetime::LScoped, size: (sn as AstNode::Size).value, region: Region::RSystem, ty: Type::TInt }); }; },
+                            AstArg::ArgType { t: t } => {
+                                tn = nodeAt(st, t);
+                                if tn is AstNode::Type {
+                                    tyv = (tn as AstNode::Type).value;
+                                    pushedIf = false;
+                                    if tyv is Type::TNamed {
+                                        nt = tyv as Type::TNamed;
+                                        if nt.base.eqStr("$iface") && size(&nt.args) = 1 && get(&nt.args, 0) is GenericArg::InterfaceArg {
+                                            ia = get(&nt.args, 0) as GenericArg::InterfaceArg;
+                                            out.push(ArgV { isInterface: true, iface: clone(ia.iface), isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: Type::TInt });
+                                            pushedIf = true;
+                                        };
+                                    };
+                                    if !pushedIf {
+                                        out.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: false, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: Lifetime::LScoped, ty: tyv });
+                                    };
+                                };
+                            },
+                            AstArg::ArgRegion { r: r } => { rn = nodeAt(st, r); if rn is AstNode::Region { out.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: true, isLifetime: false, size: Size::SConst { n: 0 }, lifetime: Lifetime::LScoped, region: (rn as AstNode::Region).value, ty: Type::TInt }); }; },
+                            AstArg::ArgLifetime { l: l } => { ln = nodeAt(st, l); if ln is AstNode::Lifetime { out.push(ArgV { isInterface: false, iface: noInterface(), isSize: false, isRegion: false, isLifetime: true, size: Size::SConst { n: 0 }, region: Region::RSystem, lifetime: (ln as AstNode::Lifetime).value, ty: Type::TInt }); }; },
+                        };
+                    };
+                    cur = t;
+                },
+            };
+        } else { loop = false; };
+    };
+    return out;
+};
+fn copyCtorSymbol(st: St, nameId: Int, argsId: Int, fsId: Int) -> Res<Int> ~ {
+    name = nameText(st, nameId);
+    args = argsListValues(st, argsId);
+    fields = [];
+    for nid in namesListIds(st, fsId) { fields.push(nameText(st, nid)); };
+    return ctorValue(st, name, args, fields);
+};
+fn copyFieldSymbol(st: St, ownerId: Int, nameId: Int) -> Res<Int> ~ {
+    name = nameText(st, nameId);
+    on = nodeAt(st, ownerId);
+    has = false;
+    owner = String::new();
+    if on is AstNode::OptName {
+        ov = (on as AstNode::OptName).value;
+        match ov {
+            AstOptName::NoName => { has = false; },
+            AstOptName::SomeName { n: a } => { has = true; owner = nameText(st, a); },
+        };
+    };
+    nn = putName(st, name); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    onn = optNameNode(resultPartsnnState, has, owner); Res { st: resultPartsonnState, out: resultPartsonnOk } = onn;
+    if resultPartsonnOk is Option::None { return Res<Int> { st: resultPartsonnState, out: resultPartsonnOk }; };
+    resultPartsonnValue = (resultPartsonnOk as Option::Some).value;
+    return builtinValue(resultPartsonnState, AstBuiltin::FieldBuiltin { owner: resultPartsonnValue, n: resultPartsnnValue }, ["struct"]);
+};
+fn copyIsSymbol(st: St, nameId: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return builtinValue(resultPartsnnState, AstBuiltin::Is { n: resultPartsnnValue }, ["value"]);
+};
+fn copyCastSymbol(st: St, nameId: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    return builtinValue(resultPartsnnState, AstBuiltin::Cast { n: resultPartsnnValue }, ["value"]);
+};
+fn copyProjectSymbol(st: St, nameId: Int, fieldId: Int) -> Res<Int> ~ {
+    nn = copyNameId(st, nameId); Res { st: resultPartsnnState, out: resultPartsnnOk } = nn;
+    if resultPartsnnOk is Option::None { return Res<Int> { st: resultPartsnnState, out: resultPartsnnOk }; };
+    resultPartsnnValue = (resultPartsnnOk as Option::Some).value;
+    ff = copyNameId(resultPartsnnState, fieldId); Res { st: resultPartsffState, out: resultPartsffOk } = ff;
+    if resultPartsffOk is Option::None { return Res<Int> { st: resultPartsffState, out: resultPartsffOk }; };
+    resultPartsffValue = (resultPartsffOk as Option::Some).value;
+    return builtinValue(resultPartsffState, AstBuiltin::Project { n: resultPartsnnValue, f: resultPartsffValue }, ["value"]);
+};
+
+// `affirm a && b;` is two statements, and `pred` applications expand into their clauses
+fn splitAffirm(st: St, validationId: Int) -> Res<List<Int>> ~ {
+    n = nodeAt(st, validationId);
+    isAssert = false;
+    proofId = 0;
+    if n is AstNode::Validation {
+        v = (n as AstNode::Validation).value;
+        match v {
+            AstValidation::ProofAssert { p: p } => { isAssert = true; proofId = p; },
+            AstValidation::Rewrite { r: a } => { isAssert = false; },
+            AstValidation::AssignProofVar { n: a, e: b } => { isAssert = false; },
+            AstValidation::Assume { p: a } => { isAssert = false; },
+        };
+    };
+    if !isAssert { return ok(st, [validationId]); };
+    cs = conjunctsOf(st, proofId); Res { st: resultPartscsState, out: resultPartscsOk } = cs;
+    if resultPartscsOk is Option::None { return Res<List<Int>> { st: resultPartscsState, out: resultPartscsOk }; };
+    resultPartscsValue = (resultPartscsOk as Option::Some).value;
+    s = resultPartscsState;
+    out = [];
+    for q in resultPartscsValue {
+        if mentionsConnective(s, q) { return failStr(s, "a proof is not made of ||: `affirm a && b;` is two statements, and a condition that is not a conjunction is not provable by this validator"); };
+        facts = expandPred(s, q, 8); Res { st: resultPartsfactsState, out: resultPartsfactsOk } = facts;
+        if resultPartsfactsOk is Option::None { return Res<List<Int>> { st: resultPartsfactsState, out: resultPartsfactsOk }; };
+        resultPartsfactsValue = (resultPartsfactsOk as Option::Some).value;
+        s = resultPartsfactsState;
+        for f in resultPartsfactsValue { out.push(f); };
+    };
+    return ok(s, out);
+};
+fn findPred(st: &St, name: &String, arity: Int) -> Int ~ {
+    n = size(st.preds);
+    for back in 0..n {
+        idx = n - 1 - back;
+        p = get(st.preds, idx);
+        if p.name = name && size(p.params) = arity { return idx; };
+    };
+    return -1;
+};
+fn substProof(st: St, id: Int, params: &List<String>, args: &List<Int>) -> Res<Int> ~ {
+    n = nodeAt(st, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        match v {
+            AstProof::ATerm { n: a } => {
+                nm = nameText(st, a);
+                for k in 0..size(params) {
+                    if get(params, k) = nm && k < size(args) {
+                        return copyProof(st, get(args, k));
+                    };
+                };
+                return copyATerm(st, a);
+            },
+            AstProof::BVar { n: a } => { return copyBVar(st, a); },
+            AstProof::OldTerm { n: a } => { return copyOldTerm(st, a); },
+            AstProof::CTerm { v: a } => { return copyCTerm(st, a); },
+            AstProof::FApp { f: f, xs: xs } => {
+                sf = substProof(st, f, params, args); Res { st: sfState, out: sfOk } = sf;
+                if sfOk is Option::None { return Res<Int> { st: sfState, out: sfOk }; };
+                sfValue = (sfOk as Option::Some).value;
+                s = sfState;
+                out = [];
+                for item in proofListIds(s, xs) {
+                    si = substProof(s, item, params, args); Res { st: siState, out: siOk } = si;
+                    if siOk is Option::None { return Res<Int> { st: siState, out: siOk }; };
+                    siValue = (siOk as Option::Some).value;
+                    s = siState;
+                    out.push(siValue);
+                };
+                lst = proofsList(s, out); Res { st: lstState, out: lstOk } = lst;
+                if lstOk is Option::None { return Res<Int> { st: lstState, out: lstOk }; };
+                lstValue = (lstOk as Option::Some).value;
+                return proofNode(lstState, AstProof::FApp { f: sfValue, xs: lstValue });
+            },
+            AstProof::Forall { n: a, gs: gs, b: b } => {
+                boundName = nameText(st, a);
+                keptParams = [];
+                keptArgs = [];
+                for k in 0..size(params) {
+                    if get(params, k) != boundName && k < size(args) {
+                        keptParams.push(clone(get(params, k)));
+                        keptArgs.push(get(args, k));
+                    };
+                };
+                nn = copyNameId(st, a); Res { st: nnState, out: nnOk } = nn;
+                if nnOk is Option::None { return Res<Int> { st: nnState, out: nnOk }; };
+                nnValue = (nnOk as Option::Some).value;
+                s = nnState;
+                outGs = [];
+                for g in proofListIds(s, gs) {
+                    sg = substProof(s, g, &keptParams, &keptArgs); Res { st: sgState, out: sgOk } = sg;
+                    if sgOk is Option::None { return Res<Int> { st: sgState, out: sgOk }; };
+                    sgValue = (sgOk as Option::Some).value;
+                    s = sgState;
+                    outGs.push(sgValue);
+                };
+                sb = substProof(s, b, &keptParams, &keptArgs); Res { st: sbState, out: sbOk } = sb;
+                if sbOk is Option::None { return Res<Int> { st: sbState, out: sbOk }; };
+                sbValue = (sbOk as Option::Some).value;
+                lst = proofsList(sbState, outGs); Res { st: lstState, out: lstOk } = lst;
+                if lstOk is Option::None { return Res<Int> { st: lstState, out: lstOk }; };
+                lstValue = (lstOk as Option::Some).value;
+                return proofNode(lstState, AstProof::Forall { n: nnValue, gs: lstValue, b: sbValue });
+            },
+            AstProof::Implies { lhs: l, rhs: r } => {
+                sl = substProof(st, l, params, args); Res { st: slState, out: slOk } = sl;
+                if slOk is Option::None { return Res<Int> { st: slState, out: slOk }; };
+                slValue = (slOk as Option::Some).value;
+                sr = substProof(slState, r, params, args); Res { st: srState, out: srOk } = sr;
+                if srOk is Option::None { return Res<Int> { st: srState, out: srOk }; };
+                srValue = (srOk as Option::Some).value;
+                return proofNode(srState, AstProof::Implies { lhs: slValue, rhs: srValue });
+            },
+            AstProof::TupleIndex { target: t, index: idx } => {
+                st2 = substProof(st, t, params, args); Res { st: stState, out: stOk } = st2;
+                if stOk is Option::None { return Res<Int> { st: stState, out: stOk }; };
+                return proofNode(stState, AstProof::TupleIndex { target: (stOk as Option::Some).value, index: idx });
+            },
+            AstProof::StringLit { v: a } => {
+                cv = copyValue(st, a); Res { st: cvState, out: cvOk } = cv;
+                if cvOk is Option::None { return Res<Int> { st: cvState, out: cvOk }; };
+                return proofNode(cvState, AstProof::StringLit { v: (cvOk as Option::Some).value });
+            },
+        };
+    };
+    return failStr(st, "internal: not a proof");
+};
+fn expandPred(st: St, q: Int, depth: Int) -> Res<List<Int>> ~ {
+    if depth > 0 {
+        parts = proofFAppParts(st, q);
+        if size(parts) = 2 {
+            fname = proofATermName(st, get(parts, 0));
+            args = proofListIds(st, get(parts, 1));
+            idx = findPred(&st, &fname, size(&args));
+            if idx >= 0 && idx < size(st.preds) {
+                predInfo = clone(get(st.preds, idx));
+                s = st;
+                out = [];
+                for vid in predInfo.clauses {
+                    vn = nodeAt(s, vid);
+                    if vn is AstNode::Validation {
+                        vv = (vn as AstNode::Validation).value;
+                        if vv is AstValidation::ProofAssert {
+                            sub = substProof(s, (vv as AstValidation::ProofAssert).p, &predInfo.params, &args); Res { st: subState, out: subOk } = sub;
+                            if subOk is Option::None { return Res<List<Int>> { st: subState, out: Option::None }; };
+                            subValue = (subOk as Option::Some).value;
+                            more = expandPred(subState, subValue, depth - 1); Res { st: moreState, out: moreOk } = more;
+                            if moreOk is Option::None { return Res<List<Int>> { st: moreState, out: Option::None }; };
+                            moreValue = (moreOk as Option::Some).value;
+                            s = moreState;
+                            for x in moreValue { out.push(x); };
+                        };
+                    };
+                };
+                return ok(s, out);
+            };
+        };
+    };
+    single = validationNode(st, AstValidation::ProofAssert { p: q }); Res { st: singleState, out: singleOk } = single;
+    if singleOk is Option::None { return Res<List<Int>> { st: singleState, out: Option::None }; };
+    singleValue = (singleOk as Option::Some).value;
+    return ok(singleState, [singleValue]);
+};
+fn validationStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
+    s = st;
+    if atKind(sourceText, s, lex::TokenKind::KwRewrite) {
+        k = eatKind(sourceText, s, lex::TokenKind::KwRewrite); Res { st: resultPartskState, out: resultPartskOk } = k;
+        resultPartskValue = (resultPartskOk as Option::Some).value;
+        s = resultPartskState;
+        r = rwRule(sourceText, s); Res { st: resultPartsrState, out: resultPartsrOk } = r;
+        if resultPartsrOk is Option::None { return Res<Int> { st: resultPartsrState, out: Option::None }; };
+        resultPartsrValue = (resultPartsrOk as Option::Some).value;
+        s = resultPartsrState;
+        rn = emit(s, AstNode::Rule { value: resultPartsrValue }); Res { st: resultPartsrnState, out: resultPartsrnOk } = rn;
+        resultPartsrnValue = (resultPartsrnOk as Option::Some).value;
+        // rwRule returns a rule value wrapped: see rwRule
+        return validationNode(resultPartsrnState, AstValidation::Rewrite { r: resultPartsrnValue });
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwAffirm) {
+        k = eatKind(sourceText, s, lex::TokenKind::KwAffirm); Res { st: resultPartskState, out: resultPartskOk } = k;
+        resultPartskValue = (resultPartskOk as Option::Some).value;
+        s = resultPartskState;
+        // Proof-gated lifetime outlives assertion: `affirm 'a: 'b;`
+        if atKind(sourceText, &s, lex::TokenKind::Lifetime) && atKindAt(sourceText, &s, 1, lex::TokenKind::Colon) {
+            lhsLtText = lex::tokStr(sourceText, s.pos).toString();
+            if lhsLtText.eqStr("'_") { return failStr(s, "cannot use anonymous lifetime '_ in affirm outlives"); };
+            s.pos = s.pos + 2;
+            if !atKind(sourceText, &s, lex::TokenKind::Lifetime) { return failStr(s, "expected lifetime after : in affirm outlives"); };
+            rhsLtText = lex::tokStr(sourceText, s.pos).toString();
+            if rhsLtText.eqStr("'_") { return failStr(s, "cannot use anonymous lifetime '_ in affirm outlives"); };
+            s.pos = s.pos + 1;
+            hdR = atermProof(s, String::fromStr("$outlives")); Res { st: hdSt, out: hdOk } = hdR;
+            if hdOk is Option::None { return Res<Int> { st: hdSt, out: Option::None }; };
+            n1R = putName(hdSt, &lhsLtText); Res { st: n1St, out: n1Ok } = n1R;
+            if n1Ok is Option::None { return Res<Int> { st: n1St, out: Option::None }; };
+            p1R = proofNode(n1St, AstProof::ATerm { n: (n1Ok as Option::Some).value }); Res { st: p1St, out: p1Ok } = p1R;
+            if p1Ok is Option::None { return Res<Int> { st: p1St, out: Option::None }; };
+            n2R = putName(p1St, &rhsLtText); Res { st: n2St, out: n2Ok } = n2R;
+            if n2Ok is Option::None { return Res<Int> { st: n2St, out: Option::None }; };
+            p2R = proofNode(n2St, AstProof::ATerm { n: (n2Ok as Option::Some).value }); Res { st: p2St, out: p2Ok } = p2R;
+            if p2Ok is Option::None { return Res<Int> { st: p2St, out: Option::None }; };
+            plR = proofsList(p2St, [(p1Ok as Option::Some).value, (p2Ok as Option::Some).value]); Res { st: plSt, out: plOk } = plR;
+            if plOk is Option::None { return Res<Int> { st: plSt, out: Option::None }; };
+            faR = proofNode(plSt, AstProof::FApp { f: (hdOk as Option::Some).value, xs: (plOk as Option::Some).value }); Res { st: faSt, out: faOk } = faR;
+            if faOk is Option::None { return Res<Int> { st: faSt, out: Option::None }; };
+            return validationNode(faSt, AstValidation::ProofAssert { p: (faOk as Option::Some).value });
+        };
+        // Proof-gated type outlives assertion: `affirm T: 'a;` or `affirm Self: 'a;`
+        if (atKind(sourceText, &s, lex::TokenKind::KwSelf) || atKind(sourceText, &s, lex::TokenKind::Ident))
+            && atKindAt(sourceText, &s, 1, lex::TokenKind::Colon)
+            && atKindAt(sourceText, &s, 2, lex::TokenKind::Lifetime) {
+            lhsTyName = if atKind(sourceText, &s, lex::TokenKind::KwSelf) { String::fromStr("Self") } else { lex::tokStr(sourceText, s.pos).toString() };
+            rhsLtTextT = lex::tokStr(sourceText, s.pos + 2).toString();
+            if rhsLtTextT.eqStr("'_") { return failStr(s, "cannot use anonymous lifetime '_ in affirm outlives"); };
+            s.pos = s.pos + 3;
+            hdRT = atermProof(s, String::fromStr("$ty_outlives")); Res { st: hdStT, out: hdOkT } = hdRT;
+            if hdOkT is Option::None { return Res<Int> { st: hdStT, out: Option::None }; };
+            n1RT = putName(hdStT, &lhsTyName); Res { st: n1StT, out: n1OkT } = n1RT;
+            if n1OkT is Option::None { return Res<Int> { st: n1StT, out: Option::None }; };
+            p1RT = proofNode(n1StT, AstProof::ATerm { n: (n1OkT as Option::Some).value }); Res { st: p1StT, out: p1OkT } = p1RT;
+            if p1OkT is Option::None { return Res<Int> { st: p1StT, out: Option::None }; };
+            n2RT = putName(p1StT, &rhsLtTextT); Res { st: n2StT, out: n2OkT } = n2RT;
+            if n2OkT is Option::None { return Res<Int> { st: n2StT, out: Option::None }; };
+            p2RT = proofNode(n2StT, AstProof::ATerm { n: (n2OkT as Option::Some).value }); Res { st: p2StT, out: p2OkT } = p2RT;
+            if p2OkT is Option::None { return Res<Int> { st: p2StT, out: Option::None }; };
+            plRT = proofsList(p2StT, [(p1OkT as Option::Some).value, (p2OkT as Option::Some).value]); Res { st: plStT, out: plOkT } = plRT;
+            if plOkT is Option::None { return Res<Int> { st: plStT, out: Option::None }; };
+            faRT = proofNode(plStT, AstProof::FApp { f: (hdOkT as Option::Some).value, xs: (plOkT as Option::Some).value }); Res { st: faStT, out: faOkT } = faRT;
+            if faOkT is Option::None { return Res<Int> { st: faStT, out: Option::None }; };
+            return validationNode(faStT, AstValidation::ProofAssert { p: (faOkT as Option::Some).value });
+        };
+        p = parseProof(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
+        if resultPartspOk is Option::None { return Res<Int> { st: resultPartspState, out: resultPartspOk }; };
+        resultPartspValue = (resultPartspOk as Option::Some).value;
+        s = resultPartspState;
+        return validationNode(s, AstValidation::ProofAssert { p: resultPartspValue });
+    };
+    if atKind(sourceText, s, lex::TokenKind::KwDefine) {
+        k = eatKind(sourceText, s, lex::TokenKind::KwDefine); Res { st: resultPartskState, out: resultPartskOk } = k;
+        s = resultPartskState;
+        v = parseVariable(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+        if resultPartsvOk is Option::None { return Res<Int> { st: resultPartsvState, out: Option::None }; };
+        resultPartsvValue = (resultPartsvOk as Option::Some).value;
+        s = resultPartsvState;
+        if !atKind(sourceText, s, lex::TokenKind::Eq) { return failStr(s, "expected ="); };
+        s.pos = s.pos + 1;
+        e = expression(sourceText, s); Res { st: resultPartseState, out: resultPartseOk } = e;
+        if resultPartseOk is Option::None { return Res<Int> { st: resultPartseState, out: resultPartseOk }; };
+        resultPartseValue = (resultPartseOk as Option::Some).value;
+        s = resultPartseState;
+        n = putName(s, resultPartsvValue); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+        if resultPartsnOk is Option::None { return Res<Int> { st: resultPartsnState, out: resultPartsnOk }; };
+        resultPartsnValue = (resultPartsnOk as Option::Some).value;
+        return validationNode(resultPartsnState, AstValidation::AssignProofVar { n: resultPartsnValue, e: resultPartseValue });
+    };
+    return failStr(s, "expected a validation statement");
+};
+fn rwRule(sourceText: &lex::LexedSource, st: St) -> Res<AstRule> ~ {
+    v = parseVariable(sourceText, st); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+    if resultPartsvOk is Option::None { return Res<AstRule> { st: resultPartsvState, out: Option::None }; };
+    resultPartsvValue = (resultPartsvOk as Option::Some).value;
+    s = resultPartsvState;
+    name = resultPartsvValue;
+    if name.eqStr("refl") {
+        p = parseProof(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
+        if resultPartspOk is Option::None { return Res<AstRule> { st: resultPartspState, out: Option::None }; };
+        resultPartspValue = (resultPartspOk as Option::Some).value;
+        return ok(resultPartspState, AstRule::Refl { p: resultPartspValue });
+    };
+    if name.eqStr("eval") {
+        w = parseVariable(sourceText, s); Res { st: resultPartswState, out: resultPartswOk } = w;
+        if resultPartswOk is Option::None { return Res<AstRule> { st: resultPartswState, out: Option::None }; };
+        resultPartswValue = (resultPartswOk as Option::Some).value;
+        n = putName(resultPartswState, resultPartswValue); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+        if resultPartsnOk is Option::None { return Res<AstRule> { st: resultPartsnState, out: Option::None }; };
+        resultPartsnValue = (resultPartsnOk as Option::Some).value;
+        return ok(resultPartsnState, AstRule::Eval { n: resultPartsnValue });
+    };
+    if name.eqStr("evalAll") { return ok(s, AstRule::EvalAll); };
+    if name.eqStr("checkGtZero") {
+        p = parseProof(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
+        if resultPartspOk is Option::None { return Res<AstRule> { st: resultPartspState, out: Option::None }; };
+        resultPartspValue = (resultPartspOk as Option::Some).value;
+        return ok(resultPartspState, AstRule::CheckGtZero { p: resultPartspValue });
+    };
+    if name.eqStr("checkRel") {
+        p = parseProof(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
+        if resultPartspOk is Option::None { return Res<AstRule> { st: resultPartspState, out: Option::None }; };
+        resultPartspValue = (resultPartspOk as Option::Some).value;
+        return ok(resultPartspState, AstRule::CheckRel { p: resultPartspValue });
+    };
+    args = [];
+    loop = true;
+    while loop ~ {
+        save = checkpoint(s);
+        p = parseProof(sourceText, s); Res { st: resultPartspState, out: resultPartspOk } = p;
+        if resultPartspOk is Option::Some { s = resultPartspState; args.push((resultPartspOk as Option::Some).value); } else { s = restore(resultPartspState, save); loop = false; };
+    };
+    n = putName(s, name); Res { st: resultPartsnState, out: resultPartsnOk } = n;
+    if resultPartsnOk is Option::None { return Res<AstRule> { st: resultPartsnState, out: Option::None }; };
+    resultPartsnValue = (resultPartsnOk as Option::Some).value;
+    xs = proofsList(resultPartsnState, args); Res { st: resultPartsxsState, out: resultPartsxsOk } = xs;
+    if resultPartsxsOk is Option::None { return Res<AstRule> { st: resultPartsxsState, out: Option::None }; };
+    resultPartsxsValue = (resultPartsxsOk as Option::Some).value;
+    return ok(resultPartsxsState, AstRule::UserRewrite { n: resultPartsnValue, xs: resultPartsxsValue });
+};
+fn validationBlock(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    // [{ affirm ...; ... }] -> validations; st is at '['
+    s = st;
+    if !atKind(sourceText, s, lex::TokenKind::LBracket) { return failStr(s, "expected ["); };
+    s.pos = s.pos + 1;
+    if !atKind(sourceText, s, lex::TokenKind::LBrace) { return failStr(s, "expected {"); };
+    s.pos = s.pos + 1;
+    out = [];
+    loop = true;
+    while loop ~ {
+        if atKind(sourceText, s, lex::TokenKind::RBrace) { s.pos = s.pos + 1; loop = false; }
+        else {
+            v = validationStatement(sourceText, s); Res { st: resultPartsvState, out: resultPartsvOk } = v;
+            if resultPartsvOk is Option::None { return Res<List<Int>> { st: resultPartsvState, out: Option::None }; };
+            resultPartsvValue = (resultPartsvOk as Option::Some).value;
+            s = resultPartsvState;
+            parts = splitAffirm(s, resultPartsvValue); Res { st: resultPartspartsState, out: resultPartspartsOk } = parts;
+            if resultPartspartsOk is Option::None { return Res<List<Int>> { st: resultPartspartsState, out: resultPartspartsOk }; };
+            resultPartspartsValue = (resultPartspartsOk as Option::Some).value;
+            s = resultPartspartsState;
+            for x in resultPartspartsValue { out.push(x); };
+            if atKind(sourceText, s, lex::TokenKind::Semi) {
+                while atKind(sourceText, s, lex::TokenKind::Semi) ~ { s.pos = s.pos + 1; };
+            };
+        };
+    };
+    if !atKind(sourceText, s, lex::TokenKind::RBracket) { return failStr(s, "expected ]"); };
+    s.pos = s.pos + 1;
+    return ok(s, out);
+};
+fn optContract(sourceText: &lex::LexedSource, st: St) -> Res<List<Int>> ~ {
+    s = st;
+    if atKind(sourceText, s, lex::TokenKind::LBracket) { return validationBlock(sourceText, s); };
+    return ok(s, []);
+};
+fn functionTypeContract(sourceText: &lex::LexedSource, st: St, names: List<String>, args: List<Type>, ret: Type) -> Res<Type> ~ {
+    Res { st: afterRequires, out: parsedRequires } = functionTypeClauses(sourceText, st);
+    if parsedRequires is Option::None { return Res<Type> { st: afterRequires, out: Option::None }; };
+    requires = (parsedRequires as Option::Some).value;
+    Res { st: afterEnsures, out: parsedEnsures } = functionTypeClauses(sourceText, afterRequires);
+    if parsedEnsures is Option::None { return Res<Type> { st: afterEnsures, out: Option::None }; };
+    ensures = (parsedEnsures as Option::Some).value;
+    contract = FnContract { names: names, requires: requires, ensures: ensures };
+    return ok(afterEnsures, Type::TFnContract { args: args, ret: Box::new(ret), contract: Box::new(contract) });
+};
+fn functionTypeClauses(sourceText: &lex::LexedSource, st: St) -> Res<List<List<Token>>> ~ {
+    if !atKind(sourceText, st, lex::TokenKind::LBracket) { return Res<List<List<Token>>> { st: st, out: Option::Some { value: [] } }; };
+    saved = checkpoint(st);
+    Res { st: s, out: parsed } = validationBlock(sourceText, st);
+    if parsed is Option::None { return Res<List<List<Token>>> { st: s, out: Option::None }; };
+    validations = (parsed as Option::Some).value;
+    clauses = [];
+    for id in validations {
+        node = nodeAt(s, id);
+        if !(node is AstNode::Validation) { return failStr(s, "expected a contract validation"); };
+        validation = (node as AstNode::Validation).value;
+        if !(validation is AstValidation::ProofAssert) { return failStr(s, "a function type contract only supports affirm"); };
+        tokens = functionTypeProofTokens(&s, (validation as AstValidation::ProofAssert).p, []);
+        if size(tokens) = 0 { return failStr(s, "unsupported proof in a function type contract"); };
+        clauses.push(tokens);
+    };
+    end = s.pos;
+    restored = restore(s, saved);
+    return ok(withPos(restored, end), clauses);
+};
+fn functionTypeProofTokens(st: &St, id: Int, out: List<Token>) -> List<Token> ~ {
+    node = nodeAt(st, id);
+    if !(node is AstNode::Proof) { return []; };
+    match (node as AstNode::Proof).value {
+        AstProof::ATerm { n: n } => { out.push(wordTok(String::fromStr("name"))); out.push(nameTok(nameText(st, n))); return out; },
+        AstProof::CTerm { v: v } => {
+            value = nodeAt(st, v);
+            if !(value is AstNode::Value) { return []; };
+            match (value as AstNode::Value).value {
+                AstValue::VInt { n: n } => { out.push(wordTok(String::fromStr("int"))); out.push(wordTok(nameText(st, n))); return out; },
+                AstValue::VTypedInt { n: n, kind: k } => { out.push(wordTok(String::fromStr("int"))); out.push(wordTok(nameText(st, n))); return out; },
+                AstValue::VFloat { n: n, kind: k, typed: t } => { out.push(wordTok(String::fromStr("float"))); out.push(wordTok(nameText(st, n))); return out; },
+                AstValue::VBool { b: b } => { out.push(wordTok(String::fromStr("bool"))); if b { out.push(wordTok(String::fromStr("true"))); } else { out.push(wordTok(String::fromStr("false"))); }; return out; },
+                AstValue::VList { xs: xs } => { return []; },
+                AstValue::VData { n: n, xs: xs } => { return []; },
+                AstValue::VFnRef { n: n } => { return []; },
+                AstValue::VFunct { ps: ps, ins: ins, outs: outs, body: body, exports: exports } => { return []; },
+            };
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            name = functionTypeBuiltin(st, f);
+            args = proofListIds(st, xs);
+            arity = size(args);
+            if !functionTypeBuiltinArity(&name, arity) { return []; };
+            tokens = out;
+            tokens.push(wordTok(String::fromStr("app")));
+            tokens.push(wordTok(&name));
+            tokens.push(wordTok(String::fromInt(arity)));
+            for arg in args {
+                tokens = functionTypeProofTokens(st, arg, tokens);
+                if size(tokens) = 0 { return []; };
+            };
+            return tokens;
+        },
+        AstProof::Forall { n: n, gs: gs, b: b } => { return []; },
+        AstProof::Implies { lhs: l, rhs: r } => { return []; },
+        AstProof::TupleIndex { target: t, index: idx } => { return []; },
+        AstProof::StringLit { v: a } => { return []; },
+        AstProof::BVar { n: n } => { return []; },
+        AstProof::OldTerm { n: n } => { return []; },
+    };
+};
+fn functionTypeBuiltinArity(name: &String, arity: Int) -> Bool ~ {
+    if name.eqStr("Size") { return arity = 1; };
+    return arity = 2 && (name.eqStr("Eq") || name.eqStr("NotEq") || name.eqStr("Identity") || name.eqStr("NotIdentity") || name.eqStr("Lt") || name.eqStr("Gt") || name.eqStr("LtEq") || name.eqStr("GtEq")
+        || name.eqStr("Plus") || name.eqStr("Minus") || name.eqStr("Times"));
+};
+fn functionTypeBuiltin(st: &St, id: Int) -> String ~ {
+    node = nodeAt(st, id);
+    if !(node is AstNode::Proof) { return String::new(); };
+    term = (node as AstNode::Proof).value;
+    if !(term is AstProof::CTerm) { return String::new(); };
+    node = nodeAt(st, (term as AstProof::CTerm).v);
+    if !(node is AstNode::Value) { return String::new(); };
+    value = (node as AstNode::Value).value;
+    if !(value is AstValue::VFunct) { return String::new(); };
+    node = nodeAt(st, (value as AstValue::VFunct).body);
+    if !(node is AstNode::Body) { return String::new(); };
+    body = (node as AstNode::Body).value;
+    if !(body is AstBody::BuiltinFunct) { return String::new(); };
+    node = nodeAt(st, (body as AstBody::BuiltinFunct).b);
+    if !(node is AstNode::Builtin) { return String::new(); };
+    match (node as AstNode::Builtin).value {
+        AstBuiltin::Primitive { op: op } => { return astPrimWord(op).toString(); },
+        AstBuiltin::Rel { r: r } => { return astRelWord(r).toString(); },
+        AstBuiltin::Ctor { n: n, args: args, fs: fs } => { return String::new(); },
+        AstBuiltin::FieldBuiltin { owner: owner, n: n } => { return String::new(); },
+        AstBuiltin::Is { n: n } => { return String::new(); },
+        AstBuiltin::Project { n: n, f: f } => { return String::new(); },
+        AstBuiltin::Cast { n: n } => { return String::new(); },
+        AstBuiltin::ToWord { signed: signed, bits: bits } => { return String::new(); },
+        AstBuiltin::FromWord { signed: signed, bits: bits } => { return String::new(); },
+    };
+};
