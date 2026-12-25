@@ -1,6 +1,7 @@
 // Pure-Tersus freestanding runtime entry points (backing @tersus_* symbols with zero C runtime or libc).
 // Compiled through the normal Tersus pipeline and linked against freestanding Linux x86-64 executables.
-import std::sys::mem { rtMarkThreadsStarted, rtMarkThreadExited, rtSetThreadBackend, rtStoreWord, rtWordAddr, slotMainTlsSelf, slotMainTlsCache, slotMainTlsIo, threadModeLinux, threadModePosix };
+import std::sys::allocstats { rtWorkerEpoch, rtWorkerStat, rtAllocStatsEnabled };
+import std::sys::mem { rtThreadBackend, rtMarkThreadsStarted, rtMarkThreadExited, rtSetThreadBackend, rtStoreWord, rtWordAddr, slotMainTlsSelf, slotMainTlsCache, slotMainTlsIo, threadModeLinux, threadModePosix };
 import std::sys::linux { protNone, isSysError, pageAlloc, pageFree, pageProtect, sysArchSetFs };
 import std::sys::console { rtWriteByteIo, rtWriteBytesIo, rtWriteErrorIo, rtWriteErrorBytesIo, rtReadByteIo, rtInprocWorkerExited, rtFailOverflow };
 import std::sys::alloc { setCheckedMode, allocThreadExit, rtAllocBytesTls, rtAllocSlotsTls, rtResizeSlotsTls, rtFreePtrTls };
@@ -21,6 +22,7 @@ fn rtInitMainTls() -> Int [{ }] [{ }] {
 fn rtEntryStart(sp: Int, checked: Int) -> Int [{ }] [{ }] {
     dt = rtInitMainTls();
     db = rtSetThreadBackend(threadModeLinux());
+    if dt = 0 && checked = 0 { de = rtStoreWord(1823, 1); };
     d0 = setCheckedMode(checked != 0);
     return rtInitFromStack(sp);
 };
@@ -131,7 +133,18 @@ fn rtSymAddrResizeTls(addr: Int, count: Int, bytes: Int, tlsSlot: Int) -> Int [{
 fn rtSymAddrFreeTls(addr: Int, tlsSlot: Int) -> Int [{ }] [{ }] ~ { return rtFreePtrTls(addr, tlsSlot); };
 @runtimeProvided
 @export("__tersus_rt_alloc_thread_exit")
-fn rtSymAllocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ { return allocThreadExit(tlsSlot); };
+fn rtSymAllocThreadExit(tlsSlot: Int) -> Int [{ }] [{ }] ~ {
+    // Only a freestanding clone has a control block around its TLS slot.
+    if rtAllocStatsEnabled() && rtThreadBackend() = threadModeLinux() && tlsSlot != 0 && tlsSlot != rtWordAddr(slotMainTlsCache()) {
+        cache = intrinsic::rawLoadInt(tlsSlot);
+        ctrl = tlsSlot - 56;
+        if cache != 0 {
+            de = intrinsic::rawStoreInt(ctrl + 112, rtWorkerEpoch());
+            for i in 0..5 { ds = intrinsic::rawStoreInt(ctrl + 72 + i * 8, rtWorkerStat(cache, i, true)); };
+        };
+    };
+    return allocThreadExit(tlsSlot);
+};
 
 // Thread runtime helpers (used by freestanding Linux SYS_clone and hosted POSIX pthread entry shims)
 @runtimeProvided
@@ -168,6 +181,7 @@ fn rtSymLinuxThreadAllocStack() -> Int [{ }] [{ }] {
     //   +48 tlsSelf (ctrl + 48; %fs:0 points here via CLONE_SETTLS)
     //   +56 tlsCache (%fs:8 per-thread allocator cache page ptr, initialized to 0)
     //   +64 tlsIoCtx (%fs:16 per-thread in-process worker IoCtx ptr, initialized to 0)
+    //   +72..111 joined allocation counters, +112 epoch (anonymous mapping starts zeroed)
     ctrl = base + total - 128;
     d0 = intrinsic::atomicStore32(ctrl, 1, 0);
     d1 = intrinsic::rawStoreInt(ctrl + 24, 0);

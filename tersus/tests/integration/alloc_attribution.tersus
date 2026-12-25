@@ -1,0 +1,174 @@
+// alloc_attribution.py asserts the five counters on each emitted row.
+import data::prof::prof { AllocScope, profStart, profWorkerStart, profJoinedStart, profEnd };
+import std::thread::thread { JoinHandle };
+import std::sys::mem { rtActiveThreads, rtThreadBackend };
+import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWakeOne };
+import std::sys::alloc { systemAlloc, systemFree, isCheckedMode };
+import std::sys::allocstats {
+    rtSetAllocStats, rtAllocStatsReset, rtAllocStatsCalls, rtAllocStatsBytes,
+    rtAllocStatsFrees, rtAllocStatsLargeCalls, rtAllocStatsLargeBytes, rtWorkerSlot, rtWorkerStat
+};
+
+fn signal(p: Int, n: Int) -> Int {
+    d = intrinsic::atomicStore32(p, n, 2);
+    return sysFutexWakeOne(p);
+};
+fn waitFor(p: Int, n: Int) -> Int ~ {
+    seen = intrinsic::atomicLoad32(p, 1);
+    while seen != n ~ {
+        d = sysFutexWait(p, seen);
+        seen = intrinsic::atomicLoad32(p, 1);
+    };
+    return 0;
+};
+fn waitForFlush() -> Int ~ {
+    while rtActiveThreads() != 0 ~ { dh = intrinsic::spinHint(); };
+    return 0;
+};
+
+// Explicit System (null slot) and ABI TLS, including global slabs and mmap.
+fn payload() -> Int ~ {
+    a = systemAlloc(1100001);
+    b = systemAlloc(19);
+    let c: List<Byte> = List::withCapacity(131072);
+    let d: List<Byte> = List::withCapacity(32);
+    let e: List<Byte> = List::withCapacity(2097152);
+    da = systemFree(a);
+    db = systemFree(b);
+    return size(&c) + size(&d) + size(&e);
+};
+fn noise(p: Int) -> Int ~ {
+    ready = signal(p, 1);
+    d0 = waitFor(p, 2);
+    same = rtSetAllocStats(true);
+    r = payload() + payload();
+    d1 = signal(p, 3);
+    d2 = waitFor(p, 4);
+    return r;
+};
+fn nested() -> Int ~ {
+    child = JoinHandle::spawn(move fn(self) -> Int ~ => payload());
+    if !child.isValid() { return 1; };
+    return child.join() + payload();
+};
+fn totals(calls: Int, bytes: Int, frees: Int, large: Int, largeBytes: Int) -> Bool ~ {
+    return rtAllocStatsCalls() = calls && rtAllocStatsBytes() = bytes && rtAllocStatsFrees() = frees
+        && rtAllocStatsLargeCalls() = large && rtAllocStatsLargeBytes() = largeBytes;
+};
+fn overlap(scope: AllocScope, label: &String, prefix: &String, gate: Int) -> Int ~ {
+    clear = signal(gate, 0);
+    t = JoinHandle::spawn(move fn(self) -> Int ~ => noise(gate));
+    if !t.isValid() { return 2; };
+    // Exclude the worker trampoline's job free and hold it until the span opens.
+    ready = waitFor(gate, 1);
+    z = rtAllocStatsReset();
+    sp = if scope is AllocScope::Worker { profWorkerStart(true) }
+        else if scope is AllocScope::Joined { profJoinedStart(true) }
+        else { profStart(true) };
+    d1 = signal(gate, 2);
+    r = payload();
+    x = JoinHandle::spawn(move fn(self) -> Int ~ => nested());
+    if !x.isValid() { ds = waitFor(gate, 3); du = signal(gate, 4); return 3; };
+    rx = x.join();
+    d2 = waitFor(gate, 3);
+    // Five payloads, two job/result pairs and the clock read (one 16-byte buffer).
+    live = totals(30, 16641444, 30, 10, 15985765);
+    d3 = signal(gate, 4);
+    flushed = waitForFlush();
+    drained = totals(30, 16641444, 30, 10, 15985765);
+    de = profEnd(prefix, label, &sp);
+    rn = t.join();
+    if !live || !drained || r + rx + rn != 0 { return 4; };
+    return 0;
+};
+fn resetBanks() -> Int ~ {
+    x = JoinHandle::spawn(move fn(self) -> Int ~ => nested());
+    if !x.isValid() { return 5; };
+    d = waitForFlush();
+    z = rtAllocStatsReset();
+    slot = rtWorkerSlot();
+    if slot = 0 || !totals(0, 0, 0, 0, 0) { return 6; };
+    cache = intrinsic::rawLoadInt(slot);
+    if cache = 0 { return 7; };
+    for i in 0..5 {
+        if rtWorkerStat(cache, i, false) != 0 || rtWorkerStat(cache, i, true) != 0 { return 8; };
+    };
+    // Only the result slot is freed now; the completed child predates reset.
+    r = x.join();
+    if r != 0 || !totals(0, 0, 1, 0, 0) { return 9; };
+    for i in 0..5 {
+        if rtWorkerStat(cache, i, true) != rtWorkerStat(cache, i, false) { return 10; };
+    };
+    return 0;
+};
+// No allocations on the toggler between the barriers. Whether a racing
+// event counts or not, its process charge and worker mirror must agree.
+fn toggleLoop(gate: Int) -> Int ~ {
+    ready = signal(gate, 1);
+    go = waitFor(gate, 2);
+    off0 = rtSetAllocStats(false);
+    on0 = rtSetAllocStats(true);
+    started = signal(gate, 5);
+    while intrinsic::atomicLoad32(gate, 1) = 5 ~ {
+        off = rtSetAllocStats(false);
+        on = rtSetAllocStats(true);
+    };
+    done = signal(gate, 4);
+    return 0;
+};
+fn checkParity(gate: Int) -> Int ~ {
+    clear = signal(gate, 0);
+    t = JoinHandle::spawn(move fn(self) -> Int ~ => toggleLoop(gate));
+    if !t.isValid() { return 15; };
+    ready = waitFor(gate, 1);
+    z = rtAllocStatsReset();
+    go = signal(gate, 2);
+    started = waitFor(gate, 5);
+    for i in 0..4096 {
+        a = systemAlloc(1100001);
+        b = systemAlloc(131072);
+        da = systemFree(a);
+        db = systemFree(b);
+    };
+    stop = signal(gate, 3);
+    done = waitFor(gate, 4);
+    slot = rtWorkerSlot();
+    if slot = 0 { return 17; };
+    cache = intrinsic::rawLoadInt(slot);
+    parity = totals(rtWorkerStat(cache, 0, false), rtWorkerStat(cache, 1, false),
+        rtWorkerStat(cache, 2, false), rtWorkerStat(cache, 3, false), rtWorkerStat(cache, 4, false));
+    r = t.join();
+    return if parity { r } else { 16 };
+};
+fn test() -> Int ~ {
+    prefix = String::fromStr("PROF:TEST");
+    serial = String::fromStr("serial");
+    reset = String::fromStr("reset");
+    toggle = String::fromStr("toggle");
+    on = rtSetAllocStats(true);
+    a = profWorkerStart(true);
+    r0 = payload();
+    da = profEnd(&prefix, &serial, &a);
+    if isCheckedMode() || rtThreadBackend() != 0 { return if rtWorkerSlot() = 0 { 0 } else { 11 }; };
+    gate = pageAlloc(4096);
+    if gate = 0 { return 12; };
+    leaf = overlap(AllocScope::Worker, String::fromStr("leaf"), &prefix, gate);
+    joined = overlap(AllocScope::Joined, String::fromStr("joined"), &prefix, gate);
+    process = overlap(AllocScope::Process, String::fromStr("process"), &prefix, gate);
+    old = profWorkerStart(true);
+    banks = resetBanks();
+    dz = profEnd(&prefix, &reset, &old);
+    parity = checkParity(gate);
+    df = pageFree(gate, 4096);
+    clear = rtAllocStatsReset();
+    span = profWorkerStart(true);
+    r1 = payload();
+    off = rtSetAllocStats(false);
+    r2 = payload();
+    again = rtSetAllocStats(true);
+    r3 = payload();
+    if !totals(11, 6656568, 11, 4, 6394306) { return 13; };
+    dt = profEnd(&prefix, &toggle, &span);
+    return r0 + r1 + r2 + r3 + banks + leaf + joined + process + parity;
+};
+return test();
