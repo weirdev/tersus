@@ -198,7 +198,7 @@ Omitting `writes(...)` on `trait Future` defaults to `writes(self, cx)`, letting
 
 #### Owned input on a blocking pool
 
-Use `std::async::pool::spawnBlockingOwned(&ioThreadPool(), input, work)` when a scheduling failure must return owned input. Implement `OwnedBlockingWork<B, R>` for the type that owns the run-only resources. Its `runOwned(self, input)` consumes both. Keep resources that must be released before completion out of `R`.
+Use `std::async::blocking::spawnBlockingOwned(&ioThreadPool(), input, work)` when a scheduling failure must return owned input. Implement `OwnedBlockingWork<B, R>` for the type that owns the run-only resources. Its `runOwned(self, input)` consumes both. Keep resources that must be released before completion out of `R`.
 
 `OwnedBlockingFuture<B, W, R>` returns `Ok(result)` once the worker claims and finishes the job, or `Err((input, poolError))` if the worker never claims it. A job discarded after acceptance reports `Shutdown`; a rejected job keeps the actual pool error. Dropping the future revokes a queued job or discards its eventual result if it is already running. It neither returns input nor interrupts a running worker.
 
