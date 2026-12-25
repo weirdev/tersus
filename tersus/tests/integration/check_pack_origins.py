@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise the diagnostic through the source CLI on both E0 transports."""
+"""Exercise the pack-origin diagnostic through the source CLI on both E0 transports,
+and the proof dispatch of a pack bound on two instantiations of one trait."""
 import os
 from pathlib import Path
 import re
@@ -50,6 +51,17 @@ a = lateJob(7, 19);
 b = lateJob(8, 23);
 return a() + b();
 """
+
+BOUND_SOURCE = b"""\
+trait Tr<E> { fn w(self: &Self, k: E) -> Int [{ }] [{ affirm return >= 0; }] { return 3; }; }; impl Tr<Int> for Int { }; impl Tr<Bool> for Int { fn w(self: &Self, k: Bool) -> Int [{ }] [{ affirm return >= 0; }] { return 4; }; }; impl Tr<Int> for Bool { fn w(self: &Self, k: Int) -> Int [{ }] [{ affirm return >= 0; }] { return 5; }; }; impl Tr<Bool> for Bool { }; fn f<..T: Tr<Int> + Tr<Bool>>(args: &..T) -> Int { for i in 0..size(args) { define a = Tr::w(get(args, i), 0); define b = Tr::w(get(args, i), true); for c in args { affirm a >= 0; affirm b >= 0; }; }; t = 0; for x in args { t = t * 100 + Tr::w(x, 0) * 10 + Tr::w(x, true); }; return t; }; return f(5, true);
+"""
+
+PROOF_CALLEES = {
+    "a in iteration 0": "Tr::$default::w[Int, Int]",
+    "a in iteration 1": "Tr<Int> for Bool::w",
+    "b in iteration 0": "Tr<Bool> for Int::w",
+    "b in iteration 1": "Tr::$default::w[Bool, Bool]",
+}
 
 
 def require(condition, message):
@@ -167,9 +179,50 @@ def check_dump_isolation(binary):
     print("pack origins: trace works with pass dumping without dumping the linked witness")
 
 
+def arena_nodes(linked):
+    lines = linked.splitlines()
+    head = lines.index("tersus-ast 2 mir")
+    count = int(only(r"^data (\d+)$", linked)[1])
+    return lines[head + 1:head + 1 + count]
+
+
+def name_at(nodes, i):
+    m = re.fullmatch(r'NamePart "([^"]*)" \d+', nodes[i])
+    require(m is not None, f"node {i} is not a name: {nodes[i]!r}")
+    return m[1]
+
+
+def check_pack_bound_dispatch(binary):
+    ran = subprocess.run([binary, "--freestanding-checked", "run", "-"], input=BOUND_SOURCE, capture_output=True)
+    require(ran.returncode == 0 and ran.stdout == b"3453\n", f"pack bound dispatch: run gave {ran.stdout!r} {ran.stderr!r}")
+    mir = subprocess.run([binary, "mir", "--ghost-data", "-"], input=BOUND_SOURCE, capture_output=True)
+    require(mir.returncode == 0, f"pack bound dispatch: linked MIR failed: {mir.stderr!r}")
+    linked = mir.stdout.decode()
+    stub = only(r'^function "Tr for \$Self::w" [^\n]*\nfnmeta kind trait_stub .* dispatch (\d+) (.*) def \d+$', linked)
+    targets = sorted(re.findall(r'"([^"]*)"', stub[2]))
+    require(int(stub[1]) == len(targets) and targets == sorted(PROOF_CALLEES.values()), f"pack bound dispatch: stub targets {targets!r}")
+    nodes = arena_nodes(linked)
+    callees = {}
+    for row in nodes:
+        m = re.fullmatch(r"AssignProofVar (\d+) (\d+)", row)
+        if m is None:
+            continue
+        var = name_at(nodes, int(m[1]))
+        if var not in PROOF_CALLEES:
+            continue
+        call = re.fullmatch(r"F (\d+) \d+", nodes[int(m[2])])
+        fn = re.fullmatch(r"Var (\d+)", nodes[int(call[1])]) if call else None
+        require(fn is not None, f"pack bound dispatch: {var} is not a direct call")
+        require(var not in callees, f"pack bound dispatch: {var} assigned twice")
+        callees[var] = name_at(nodes, int(fn[1]))
+    require(callees == PROOF_CALLEES, f"pack bound dispatch: proof callees {callees!r}")
+    print("pack bound dispatch: each instantiation's proof calls reach its own impl")
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     check_dump_isolation(binary)
+    check_pack_bound_dispatch(binary)
     direct = None
     for mode in ("1", "0"):
         linked = invoke(binary, mode, "0", "mir", "--ghost-data")
