@@ -1,0 +1,2250 @@
+import std::core::types { Option };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import data::codec::codec { Token, pushIntDigits };
+import data::defs::defs { DefEntry, LangItem, defOwner, defBaseDef, defCanonicalName, defKindIsType, defBaseModelAttr, defBaseLangItem, defIsGhost, defBaseHasAttr, defIsLocalCell, defIsLocalCellByName, defIsCoroStateName, defIsHiddenAsyncAssoc };
+import mir::full::full { FullProgram, FullRecord, programHasSendPack };
+import mir::full::tokens { isClosureTypeAt, isClosureTypeTag, textAt, textStrAt, wordIs, numberAt, integerAt, isRefAt, isRefTag, isSharedRefAt, isSharedRefTag, refInnerAt, sliceTokens, typeEnd, argEnd, unwrapRefTokens };
+import mir::instances::names { instanceNameAt, renderCopyType };
+import mir::copies::keys { symbolicAt };
+import mir::analysis::fninfo { StorageInfo };
+import mir::analysis::types { TypeDeclInfo, FieldSpec, parseFieldList, baseNameOf, referenceType, typeKey, scalarType, listElement, boxContent, pushDeclFieldsByKey };
+import mir::moves::base { LinearPart, LinearPartKind, MoveProgram, Step, baseNameOfStr, instantiateGenericRecord, ownerOf, ownerOfStr };
+
+fn parameterCopy(p: &String) -> String ~ {
+    return "$param ".concatString(p);
+};
+fn paramRootName(p: &String) -> String ~ {
+    n = size(p.bytes);
+    for i in 0..n {
+        b = get(p.bytes, i);
+        if b = toByte(35) || b = toByte(64) { return p.slice(0, i); };
+    };
+    return clone(p);
+};
+fn tupleElementTypes(ty: &List<Token>) -> List<List<Token>> ~ {
+    out = [];
+    if !wordIs(ty, 0, "tuple") { return out; };
+    n = numberAt(ty, 1);
+    p = 2;
+    if n > 0 {
+        for i in 0..n {
+            end = typeEnd(ty, p);
+            if end <= p || end > size(ty) { return out; };
+            out.push(sliceTokens(ty, p, end));
+            p = end;
+        };
+    };
+    return out;
+};
+fn singleAddrLayoutElem(fields: &List<List<Token>>) -> Option<List<Token>> ~ {
+    rtCount = 0;
+    addrIdx = 0 - 1;
+    for i in 0..size(fields) {
+        ft = &get(*fields, i);
+        ftag = textStrAt(ft, 0);
+        if !ftag.same("block") && !ftag.same("blockr") {
+            rtCount = rtCount + 1;
+            if rtCount = 1 && ftag.same("addr") { addrIdx = i; };
+        };
+    };
+    if rtCount = 1 && addrIdx >= 0 && addrIdx < size(fields) {
+        ft = &get(*fields, addrIdx);
+        return Option::Some { value: sliceTokens(ft, 1, size(ft)) };
+    };
+    return Option::None;
+};
+fn singleAddrDerefInner(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
+    if !wordIs(ty, 0, "named") { return Option::None; };
+    base = textStrAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    if !mp.derefTypes.contains(&inst) && !mp.derefTypes.contains(&base) {
+        return Option::None;
+    };
+    ld = loanDeclaration(mp, ty, &inst);
+    if ld.found { return singleAddrLayoutElem(&ld.fields); };
+    return Option::None;
+};
+fn sequenceStorageElemOf(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
+    if !wordIs(ty, 0, "named") { return Option::None; };
+    base = textStrAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    did = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if did < 0 { did = mp.typeDefIds.lookup(&base, 0 - 1); };
+    if did < 0 { return Option::None; };
+    bm = defBaseModelAttr(&mp.defs, did);
+    bl = defBaseLangItem(&mp.defs, did);
+    if !bm.eqStr("sequence") && !(bl is Option::Some && (bl as Option::Some).value = LangItem::ListLiteral) {
+        return Option::None;
+    };
+    ld = loanDeclaration(mp, ty, &inst);
+    if !ld.found { return Option::None; };
+    rtCount = 0;
+    ok = true;
+    addrIdx = 0 - 1;
+    for i in 0..size(&ld.fields) {
+        ft = &get(ld.fields, i);
+        ftag = textStrAt(ft, 0);
+        if !ftag.same("block") && !ftag.same("blockr") {
+            if rtCount = 0 {
+                if ftag.same("addr") { addrIdx = i; }
+                else { ok = false; };
+            } else if rtCount = 1 || rtCount = 2 {
+                if !ftag.same("int") { ok = false; };
+            } else {
+                ok = false;
+            };
+            rtCount = rtCount + 1;
+        };
+    };
+    if ok && rtCount = 3 && addrIdx >= 0 && addrIdx < size(&ld.fields) {
+        ft = &get(ld.fields, addrIdx);
+        return Option::Some { value: sliceTokens(ft, 1, size(ft)) };
+    };
+    return Option::None;
+};
+fn boxStorageInner(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
+    if !wordIs(ty, 0, "named") { return Option::None; };
+    base = textStrAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    did = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if did < 0 { did = mp.typeDefIds.lookup(&base, 0 - 1); };
+    if did < 0 { return Option::None; };
+    bm = defBaseModelAttr(&mp.defs, did);
+    bl = defBaseLangItem(&mp.defs, did);
+    if !bm.eqStr("box") && !(bl is Option::Some && (bl as Option::Some).value = LangItem::Box) {
+        return Option::None;
+    };
+    ld = loanDeclaration(mp, ty, &inst);
+    if !ld.found { return Option::None; };
+    return singleAddrLayoutElem(&ld.fields);
+};
+fn isTrustedStorageMove(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return (sequenceStorageElemOf(mp, ty) is Option::Some) || (boxStorageInner(mp, ty) is Option::Some);
+};
+struct HeapContainerScan { pub addrIdx: Int, pub hasBlock: Bool, pub sawNonBlock: Bool };
+fn scanHeapContainerToken(st: HeapContainerScan, ft: &List<Token>, idx: Int) -> HeapContainerScan ~ {
+    ftag = textStrAt(ft, 0);
+    if ftag.same("block") || ftag.same("blockr") {
+        return HeapContainerScan { addrIdx: st.addrIdx, hasBlock: true, sawNonBlock: st.sawNonBlock };
+    };
+    if !st.sawNonBlock {
+        ai = if ftag.same("addr") { idx } else { 0 - 1 };
+        return HeapContainerScan { addrIdx: ai, hasBlock: st.hasBlock, sawNonBlock: true };
+    };
+    return st;
+};
+fn heapContainerElemOf(fields: &List<List<Token>>) -> Option<List<Token>> ~ {
+    st = HeapContainerScan { addrIdx: 0 - 1, hasBlock: false, sawNonBlock: false };
+    for i in 0..size(fields) {
+        st = scanHeapContainerToken(st, &get(*fields, i), i);
+    };
+    if st.hasBlock && st.addrIdx >= 0 && st.addrIdx < size(fields) {
+        ft = &get(*fields, st.addrIdx);
+        return Option::Some { value: sliceTokens(ft, 1, size(ft)) };
+    };
+    return Option::None;
+};
+fn heapContainerFieldAddrIdx(fields: &List<FieldSpec>) -> Int ~ {
+    st = HeapContainerScan { addrIdx: 0 - 1, hasBlock: false, sawNonBlock: false };
+    for i in 0..size(fields) {
+        st = scanHeapContainerToken(st, &get(*fields, i).ty, i);
+    };
+    if st.hasBlock && st.addrIdx >= 0 { return st.addrIdx; };
+    return 0 - 1;
+};
+fn heapContainerFieldElem(fields: &List<FieldSpec>) -> Option<List<Token>> ~ {
+    ai = heapContainerFieldAddrIdx(fields);
+    if ai >= 0 && ai < size(fields) {
+        ft = &get(*fields, ai).ty;
+        return Option::Some { value: sliceTokens(ft, 1, size(ft)) };
+    };
+    return Option::None;
+};
+fn isHeapContainerFields(fields: &List<FieldSpec>) -> Bool ~ {
+    return heapContainerFieldAddrIdx(fields) >= 0;
+};
+fn ownsHeapGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    tag = textStrAt(ty, 0);
+    if tag.same("block") || tag.same("blockr") || tag.same("closure") || tag.same("closuremut") { return true; };
+    if tag.same("array") {
+        return ownsHeapGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag.same("tuple") {
+        for et in tupleElementTypes(ty) {
+            if ownsHeapGo(mp, clone(seen), &et) { return true; };
+        };
+        return false;
+    };
+    if tag.same("uninit") {
+        return ownsHeapGo(mp, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag.same("named") {
+        inst = instanceNameAt(ty, 0);
+        if HashSet::contains(&seen, &inst) { return false; };
+        seen.insert(clone(inst));
+        ld = loanDeclaration(mp, ty, &inst);
+        if ld.found {
+            for ft in &ld.fields {
+                if ownsHeapGo(mp, clone(seen), ft) { return true; };
+            };
+            return false;
+        };
+        return ownsHeapDecl(mp, seen, &inst);
+    };
+    if tag.same("variant") {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(own.bytes) = 0 { return false; };
+        return ownsHeapDecl(mp, seen, &own);
+    };
+    return false;
+};
+fn ownsHeapDecl(mp: &MoveProgram, seen: HashSet<String>, name: &String) -> Bool ~ {
+    p5i94 = mp.table.decls.lookupIndex(name);
+    if p5i94 < 0 { return false; };
+    d = mp.table.decls.valueRefAt(p5i94);
+    if (*d).isStruct {
+        for fi in 0..size(&(*d).structFields) {
+            if fi < size(&(*d).structFields) {
+                f = &get((*d).structFields, fi);
+                if ownsHeapGo(mp, clone(seen), &(*f).ty) { return true; };
+            };
+        };
+        return false;
+    };
+    for vi in 0..size(&(*d).enumVariants) {
+        if vi < size(&(*d).enumVariants) {
+            vr = &get((*d).enumVariants, vi);
+            for fi in 0..size(&(*vr).fields) {
+                if fi < size(&(*vr).fields) {
+                    f = &get((*vr).fields, fi);
+                    if ownsHeapGo(mp, clone(seen), &(*f).ty) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn ownsHeap(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return ownsHeapGo(mp, HashSet::new(), ty);
+};
+fn isPrimitiveScalarTag<'a>(tag: Str<'a>) -> Bool ~ {
+    if tag.same("int") { return true; };
+    if tag.same("byte") { return true; };
+    if tag.same("bool") { return true; };
+    if tag.same("i8") { return true; };
+    if tag.same("i16") { return true; };
+    if tag.same("i32") { return true; };
+    if tag.same("i128") { return true; };
+    if tag.same("isize") { return true; };
+    if tag.same("u16") { return true; };
+    if tag.same("u32") { return true; };
+    if tag.same("u64") { return true; };
+    if tag.same("u128") { return true; };
+    if tag.same("usize") { return true; };
+    if tag.same("f32") || tag.same("f64") || tag.same("rawf32") || tag.same("rawf64") { return true; };
+    return false;
+};
+fn isDynSharedWitnessDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    li = defBaseLangItem(defs, tid);
+    return li is Option::Some && (li as Option::Some).value = LangItem::DynSharedWitness;
+};
+fn isDynSharedWitnessType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if !mp.hasDynSharedWitness || size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textStrAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && isDynSharedWitnessDef(&mp.defs, tid) { return true; };
+    tid2 = mp.typeDefIds.lookup(&base, 0 - 1);
+    if tid2 >= 0 && isDynSharedWitnessDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+fn isDynRefMutOrBoxDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    li = defBaseLangItem(defs, tid);
+    if li is Option::Some {
+        lv = (li as Option::Some).value;
+        return lv = LangItem::DynRefMut || lv = LangItem::DynBox;
+    };
+    return false;
+};
+fn isDynRefMutOrBoxType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && isDynRefMutOrBoxDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+    if tid2 >= 0 && isDynRefMutOrBoxDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+fn isDynExclusiveWitnessDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    li = defBaseLangItem(defs, tid);
+    return li is Option::Some && (li as Option::Some).value = LangItem::DynExclusiveWitness;
+};
+fn isDynExclusiveWitnessType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if !mp.hasDynExclusiveWitness || size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && isDynExclusiveWitnessDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+    if tid2 >= 0 && isDynExclusiveWitnessDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+fn isCopyTypeGo(copies: &HashSet<String>, mp: &MoveProgram, depth: Int, ty: &List<Token>) -> Bool ~ {
+    if depth > 32 { return false; };
+    tag = textStrAt(ty, 0);
+    if isPrimitiveScalarTag(tag) || tag.same("fn") || tag.same("fnc") || tag.same("addr") || isSharedRefTag(tag) {
+        return true;
+    };
+    if isClosureTypeTag(tag) { return false; };
+    if tag.same("uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return !ownsHeap(mp, &inner) && isCopyTypeGo(copies, mp, depth + 1, &inner);
+    };
+    if tag.same("array") {
+        return isCopyTypeGo(copies, mp, depth + 1, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag.same("tuple") {
+        for et in tupleElementTypes(ty) {
+            if !isCopyTypeGo(copies, mp, depth + 1, &et) { return false; };
+        };
+        return true;
+    };
+    if tag.same("named") {
+        if isDynSharedWitnessType(mp, ty) { return true; };
+        inst = instanceNameAt(ty, 0);
+        return isCopyDeclared(copies, mp, depth, &inst);
+    };
+    if tag.same("variant") {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(own.bytes) = 0 { return false; };
+        return isCopyDeclared(copies, mp, depth, &own);
+    };
+    if tag.same("param") {
+        p = textAt(ty, 1);
+        root = paramRootName(&p);
+        return HashSet::contains(copies, parameterCopy(&root));
+    };
+    if tag.same("proj") {
+        // Projection Copy bounds are registered in copies via parameterCopy("$proj <rendered>")
+        rawProj = "$proj ".concatString(renderCopyType(ty, 0, false));
+        pkey = parameterCopy(&rawProj);
+        return HashSet::contains(copies, &pkey);
+    };
+    return false;
+};
+fn isCopyDeclared(copies: &HashSet<String>, mp: &MoveProgram, depth: Int, name: &String) -> Bool ~ {
+    base = baseNameOf(name);
+    if !HashSet::contains(copies, &base) { return false; };
+    p5i95 = mp.table.decls.lookupIndex(name);
+    if p5i95 < 0 { return true; };
+    d = mp.table.decls.valueRefAt(p5i95);
+    if (*d).isStruct {
+        for fi in 0..size(&(*d).structFields) {
+            if fi < size(&(*d).structFields) {
+                f = &get((*d).structFields, fi);
+                if !isCopyTypeGo(copies, mp, depth + 1, &(*f).ty) { return false; };
+            };
+        };
+        return true;
+    };
+    for vi in 0..size(&(*d).enumVariants) {
+        if vi < size(&(*d).enumVariants) {
+            vr = &get((*d).enumVariants, vi);
+            for fi in 0..size(&(*vr).fields) {
+                if fi < size(&(*vr).fields) {
+                    f = &get((*vr).fields, fi);
+                    if !isCopyTypeGo(copies, mp, depth + 1, &(*f).ty) { return false; };
+                };
+            };
+        };
+    };
+    return true;
+};
+fn isCopyType(copies: &HashSet<String>, mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return isCopyTypeGo(copies, mp, 0, ty);
+};
+fn ownDrop(drops: &HashSet<String>, storage: &StorageInfo, base: &String) -> Bool ~ {
+    return HashSet::contains(drops, base);
+};
+fn namedTypeArgs(ty: &List<Token>) -> List<List<Token>> ~ {
+    out = [];
+    if !wordIs(ty, 0, "named") { return out; };
+    n = numberAt(ty, 2);
+    p = 3;
+    if n > 0 {
+        for i in 0..n {
+            if wordIs(ty, p, "type") {
+                end = typeEnd(ty, p + 1);
+                out.push(sliceTokens(ty, p + 1, end));
+                p = end;
+            } else {
+                p = argEnd(ty, p);
+            };
+        };
+    };
+    return out;
+};
+fn holdsDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    tag = textStrAt(ty, 0);
+    if isClosureTypeTag(tag) { return true; };
+    if tag.same("array") {
+        return holdsDropGo(mp, drops, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag.same("tuple") {
+        for et in tupleElementTypes(ty) {
+            if holdsDropGo(mp, drops, clone(seen), &et) { return true; };
+        };
+        return false;
+    };
+    if tag.same("uninit") || tag.same("addr") {
+        return holdsDropGo(mp, drops, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag.same("named") {
+        base = textStrAt(ty, 1);
+        inst = instanceNameAt(ty, 0);
+        targs = namedTypeArgs(ty);
+        if HashSet::contains(&mp.cloned, &inst) {
+            argHolds = false;
+            for at in &targs {
+                if holdsDropGo(mp, drops, clone(seen), at) { argHolds = true; };
+            };
+            if !argHolds { return false; };
+        };
+        if drops.contains(&base) && !isTrustedStorageMove(mp, ty) { return true; };
+        if HashSet::contains(&seen, &inst) { return false; };
+        if mp.table.decls.contains(&inst) {
+            seen.insert(clone(inst));
+            return holdsDropDecl(mp, drops, seen, &inst);
+        };
+        for at in &targs {
+            if holdsDropGo(mp, drops, clone(seen), at) { return true; };
+        };
+        return false;
+    };
+    if tag.same("variant") {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(own.bytes) = 0 { return false; };
+        base = baseNameOf(&own);
+        if base = own && HashSet::contains(&mp.cloned, &own) { return false; };
+        if ownDrop(drops, &mp.storage, &base) { return true; };
+        if mp.table.decls.contains(&own) && !HashSet::contains(&seen, &own) {
+            seen.insert(clone(own));
+            return holdsDropDecl(mp, drops, seen, &own);
+        };
+        return false;
+    };
+    return false;
+};
+fn holdsDropDecl(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>, name: &String) -> Bool ~ {
+    p5i96 = mp.table.decls.lookupIndex(name);
+    if p5i96 < 0 { return false; };
+    d = mp.table.decls.valueRefAt(p5i96);
+    if (*d).isStruct {
+        for fi in 0..size(&(*d).structFields) {
+            if fi < size(&(*d).structFields) {
+                f = &get((*d).structFields, fi);
+                if holdsDropGo(mp, drops, clone(seen), &(*f).ty) { return true; };
+            };
+        };
+        return false;
+    };
+    for vi in 0..size(&(*d).enumVariants) {
+        if vi < size(&(*d).enumVariants) {
+            vr = &get((*d).enumVariants, vi);
+            for fi in 0..size(&(*vr).fields) {
+                if fi < size(&(*vr).fields) {
+                    f = &get((*vr).fields, fi);
+                    if holdsDropGo(mp, drops, clone(seen), &(*f).ty) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn holdsDrop(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    return holdsDropGo(mp, drops, HashSet::new(), ty);
+};
+fn isNonLinearLeafTag<'a>(tag: Str<'a>) -> Bool ~ {
+    return isPrimitiveScalarTag(tag) || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc");
+};
+fn linearPartsGo(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    ty: &List<Token>
+) -> List<LinearPart> ~ {
+    if size(ty) = 0 { return []; };
+    tag = textStrAt(ty, 0);
+    if tag.same("block") || tag.same("blockr") {
+        return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+    };
+    if isNonLinearLeafTag(tag) || isClosureTypeTag(tag) {
+        return [];
+    };
+    if tag.same("array") {
+        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+        subArr = linearPartsGo(mp, linearTypes, drops, seen, &elem);
+        if size(&subArr) > 0 {
+            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+        };
+        return [];
+    };
+    if tag.same("tuple") {
+        out = [];
+        ets = tupleElementTypes(ty);
+        for i in 0..size(&ets) {
+            sub = linearPartsGo(mp, linearTypes, drops, seen, get(&ets, i));
+            for lp in &sub {
+                row = [Step::SField { owner: String::fromStr("$tuple"), field: String::fromInt(i) }];
+                for st in &lp.steps { row.push(clone(st)); };
+                out.push(LinearPart { steps: row, kind: lp.kind, variant: clone(lp.variant) });
+            };
+        };
+        return out;
+    };
+    if tag.same("uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        subUn = linearPartsGo(mp, linearTypes, drops, seen, &inner);
+        if ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || size(&subUn) > 0 {
+            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+        };
+        return [];
+    };
+    if tag.same("named") {
+        base = textStrAt(ty, 1);
+        if drops.contains(&base) { return []; };
+        out = [];
+        if linearTypes.contains(&base) {
+            out.push(LinearPart { steps: [], kind: LinearPartKind::Nominal, variant: String::new() });
+        };
+        inst = instanceNameAt(ty, 0);
+        sub = linearPartsDecl(mp, linearTypes, drops, seen, &inst);
+        for lp in &sub { out.push(clone(lp)); };
+        return out;
+    };
+    if tag.same("variant") {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(own.bytes) = 0 { return []; };
+        base = baseNameOf(&own);
+        if HashSet::contains(drops, &base) { return []; };
+        out = [];
+        if HashSet::contains(linearTypes, &base) {
+            out.push(LinearPart { steps: [], kind: LinearPartKind::Nominal, variant: String::new() });
+        };
+        sub = linearPartsDecl(mp, linearTypes, drops, seen, &own);
+        for lp in &sub { out.push(clone(lp)); };
+        return out;
+    };
+    return [];
+};
+fn linearPartsDecl(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    name: &String
+) -> List<LinearPart> ~ {
+    if (*seen).contains(name) {
+        return [];
+    };
+    p5i97 = mp.table.decls.lookupIndex(name);
+    if p5i97 < 0 { return []; };
+    (*seen).insert(clone(*name));
+    d = mp.table.decls.valueRefAt(p5i97);
+    out = [];
+    if (*d).isStruct {
+        for fi in 0..size(&(*d).structFields) {
+            if fi < size(&(*d).structFields) {
+                f = &get((*d).structFields, fi);
+                sub = linearPartsGo(mp, linearTypes, drops, seen, &(*f).ty);
+                for lp in &sub {
+                    row = [Step::SField { owner: clone(*name), field: clone((*f).name) }];
+                    for st in &lp.steps { row.push(clone(st)); };
+                    out.push(LinearPart { steps: row, kind: lp.kind, variant: clone(lp.variant) });
+                };
+            };
+        };
+    } else {
+        for vi in 0..size(&(*d).enumVariants) {
+            if vi < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, vi);
+                varHasLin = false;
+                for fi in 0..size(&(*vr).fields) {
+                    if !varHasLin && fi < size(&(*vr).fields) {
+                        f = &get((*vr).fields, fi);
+                        subVar = linearPartsGo(mp, linearTypes, drops, seen, &(*f).ty);
+                        if size(&subVar) > 0 {
+                            varHasLin = true;
+                        };
+                    };
+                };
+                if varHasLin {
+                    out.push(LinearPart { steps: [], kind: LinearPartKind::EnumPayload, variant: clone((*vr).name) });
+                };
+            };
+        };
+    };
+    (*seen).remove(name);
+    return out;
+};
+fn linearParts(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> List<LinearPart> ~ {
+    if size(ty) = 0 { return []; };
+    tag = textStrAt(ty, 0);
+    if isNonLinearLeafTag(tag) || isClosureTypeTag(tag) {
+        return [];
+    };
+    if tag.same("block") || tag.same("blockr") {
+        return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+    };
+    let seen: HashSet<String> = HashSet::new();
+    return linearPartsGo(mp, linearTypes, drops, &mut seen, ty);
+};
+fn variantFieldLinearParts(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    variantName: &String
+) -> List<LinearPart> ~ {
+    own = ownerOf(mp, variantName);
+    if size(&own.bytes) = 0 { return []; };
+    dIdx = mp.table.decls.lookupIndex(&own);
+    if dIdx < 0 { return []; };
+    d = mp.table.decls.valueRefAt(dIdx);
+    if (*d).isStruct { return []; };
+    let seen: HashSet<String> = HashSet::new();
+    out = [];
+    for vi in 0..size(&(*d).enumVariants) {
+        if vi < size(&(*d).enumVariants) {
+            vr = &get((*d).enumVariants, vi);
+            if (*vr).name = *variantName {
+                for fi in 0..size(&(*vr).fields) {
+                    if fi < size(&(*vr).fields) {
+                        f = &get((*vr).fields, fi);
+                        sub = linearPartsGo(mp, linearTypes, drops, &mut seen, &(*f).ty);
+                        for lp in &sub {
+                            row = [Step::SField { owner: clone(*variantName), field: clone((*f).name) }];
+                            for st in &lp.steps { row.push(clone(st)); };
+                            out.push(LinearPart { steps: row, kind: lp.kind, variant: clone(lp.variant) });
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+// ReferenceReach: 0 = AnyReference, 1 = UpdateReference, 2 = SlotReference
+struct ReachItem { pub reach: Int, pub ty: List<Token> };
+impl Clone for ReachItem { };
+struct LoanDecl { pub found: Bool, pub fields: List<List<Token>> };
+fn declFieldTypes(d: &TypeDeclInfo) -> List<List<Token>> ~ {
+    out = [];
+    if d.isStruct {
+        for f in &d.structFields { out.push(clone(f.ty)); };
+    } else {
+        for vr in &d.enumVariants {
+            for f in &vr.fields { out.push(clone(f.ty)); };
+        };
+    };
+    return out;
+};
+fn typeHasLifetimeTok(ts: &List<Token>) -> Bool ~ {
+    for tok in ts { if !tok.quoted && tok.text.eqStr("lifetime") { return true; }; };
+    return false;
+};
+fn lifetimeKeyOf(ts: &List<Token>) -> String ~ {
+    out = String::new();
+    i = 0;
+    while i < size(ts) [{ affirm i >= 0; }] shrinks size(ts) - i {
+        if wordIs(ts, i, "lifetime") && i + 1 < size(ts) {
+            d0 = out.pushByte(toByte(124));
+            d1 = out.pushStr(&get(ts, i + 1).text);
+            if wordIs(ts, i + 1, "lparam") && i + 2 < size(ts) {
+                d2 = out.pushByte(toByte(58));
+                d3 = out.pushStr(&get(ts, i + 2).text);
+                i = i + 3;
+            } else {
+                i = i + 2;
+            };
+        } else if wordIs(ts, i, "ref") || wordIs(ts, i, "sref") || wordIs(ts, i, "mutref") {
+            d0 = out.pushByte(toByte(124));
+            d1 = out.pushStr(&get(ts, i).text);
+            i = i + 1;
+        } else if wordIs(ts, i, "lref") && i + 1 < size(ts) {
+            d0 = out.pushStrView("|lref:");
+            d1 = out.pushStr(&get(ts, i + 1).text);
+            i = i + 2;
+        } else if wordIs(ts, i, "lmutref") && i + 1 < size(ts) {
+            out = out.concatStr("|lmutref:").concat(&get(ts, i + 1).text);
+            i = i + 2;
+        } else {
+            i = i + 1;
+        };
+    };
+    return out;
+};
+fn namedSeenKey(ty: &List<Token>, inst: &String) -> String ~ {
+    if typeHasLifetimeTok(ty) {
+        ltKey = lifetimeKeyOf(ty);
+        out = String { bytes: List::withCapacity(size(&inst.bytes) + size(&ltKey.bytes)) };
+        d0 = out.pushStr(inst);
+        d1 = out.pushStr(&ltKey);
+        return out;
+    };
+    return clone(inst);
+};
+fn genericHasLifetimeParam(mp: &MoveProgram, ownerName: &String) -> Bool ~ {
+    base = baseNameOf(ownerName);
+    return HashSet::contains(&mp.lifetimeGenericBases, &base);
+};
+fn softenStaticRefToks(ts: &List<Token>) -> List<Token> ~ {
+    hasStatic = false;
+    for tok in ts {
+        if !tok.quoted && (tok.text.eqStr("sref") || tok.text.eqStr("lstatic")) { hasStatic = true; };
+    };
+    if !hasStatic { return clone(ts); };
+    out = List::withCapacity(size(ts));
+    for tok in ts {
+        if !tok.quoted && tok.text.eqStr("sref") {
+            out.push(Token { quoted: false, text: String::fromStr("ref") });
+        } else if !tok.quoted && tok.text.eqStr("lstatic") {
+            out.push(Token { quoted: false, text: String::fromStr("lscoped") });
+        } else {
+            out.push(clone(tok));
+        };
+    };
+    return out;
+};
+fn softenLStaticToks(ts: &List<Token>) -> List<Token> ~ {
+    hasStatic = false;
+    for tok in ts {
+        if !tok.quoted && tok.text.eqStr("lstatic") { hasStatic = true; };
+    };
+    if !hasStatic { return clone(ts); };
+    out = List::withCapacity(size(ts));
+    for tok in ts {
+        if !tok.quoted && tok.text.eqStr("lstatic") {
+            out.push(Token { quoted: false, text: String::fromStr("lscoped") });
+        } else {
+            out.push(clone(tok));
+        };
+    };
+    return out;
+};
+fn softenVariantFieldToks(mp: &MoveProgram, own: &String, ts: &List<Token>) -> List<Token> ~ {
+    if genericHasLifetimeParam(mp, own) { return softenStaticRefToks(ts); };
+    if baseNameOf(own) != *own { return softenLStaticToks(ts); };
+    return clone(ts);
+};
+fn loanEnumFields(toks: &List<Token>) -> List<List<Token>> ~ {
+    vc = numberAt(toks, 2);
+    vp = 3;
+    out = [];
+    if vc > 0 {
+        for vi in 0..vc {
+            if vp + 1 < size(toks) {
+                pf = parseFieldList(toks, vp + 1);
+                for f in &pf.fields { out.push(clone(f.ty)); };
+                vp = pf.next;
+            };
+        };
+    };
+    return out;
+};
+fn loanDeclFromMade(made: &FullRecord) -> Option<LoanDecl> ~ {
+    if size(&made.tokens) > 0 && wordIs(&made.tokens, 0, "struct") {
+        pf = parseFieldList(&made.tokens, 2);
+        out = [];
+        for f in &pf.fields { out.push(clone(f.ty)); };
+        return Option::Some { value: LoanDecl { found: true, fields: out } };
+    };
+    if size(&made.tokens) > 0 && wordIs(&made.tokens, 0, "enum") {
+        return Option::Some { value: LoanDecl { found: true, fields: loanEnumFields(&made.tokens) } };
+    };
+    return Option::None;
+};
+fn loanDeclaration(mp: &MoveProgram, ty: &List<Token>, inst: &String) -> LoanDecl ~ {
+    if typeHasLifetimeTok(ty) {
+        skey = namedSeenKey(ty, inst);
+        ldi = mp.lifetimeDecls.lookupIndex(&skey);
+        if ldi >= 0 {
+            return LoanDecl { found: true, fields: clone((*mp.lifetimeDecls.valueRefAt(ldi)).fieldTyList) };
+        };
+        made0 = instantiateGenericRecord(&mp.generics, &mp.genericByName, inst, ty);
+        ld0 = loanDeclFromMade(&made0);
+        if ld0 is Option::Some { return (ld0 as Option::Some).value; };
+    };
+    p5i98 = mp.table.decls.lookupIndex(inst);
+    if p5i98 >= 0 {
+        return LoanDecl { found: true, fields: declFieldTypes(mp.table.decls.valueRefAt(p5i98)) };
+    };
+    made = instantiateGenericRecord(&mp.generics, &mp.genericByName, inst, ty);
+    ld1 = loanDeclFromMade(&made);
+    if ld1 is Option::Some { return (ld1 as Option::Some).value; };
+    base = textAt(ty, 1);
+    p5i99 = mp.table.decls.lookupIndex(&base);
+    if p5i99 >= 0 {
+        return LoanDecl { found: true, fields: declFieldTypes(mp.table.decls.valueRefAt(p5i99)) };
+    };
+    return LoanDecl { found: false, fields: [] };
+};
+fn isHiddenAsyncProjType(defs: &List<DefEntry>, traitDefIds: &HashMap<String, Int>, t: &List<Token>) -> Bool ~ {
+    if !wordIs(t, 0, "proj") { return false; };
+    se = typeEnd(t, 1);
+    if se <= 1 || se + 2 >= size(t) { return false; };
+    trName = textAt(t, se);
+    tdId = integerAt(t, se + 1).unwrapOr(0 - 1);
+    n1 = numberAt(t, se + 2);
+    if n1 < 0 { return false; };
+    p = se + 3;
+    for i in 0..n1 {
+        if p >= 0 { p = argEnd(t, p); };
+    };
+    if p < 0 || p >= size(t) { return false; };
+    an = textAt(t, p);
+    return defIsHiddenAsyncAssoc(defs, traitDefIds, tdId, &trName, &an);
+};
+fn projHasScopedLifetime(ts: &List<Token>) -> Bool ~ {
+    i = 0;
+    while i < size(ts) [{ affirm i >= 0; }] ~ {
+        if wordIs(ts, i, "ref") || wordIs(ts, i, "mutref") || wordIs(ts, i, "lref") || wordIs(ts, i, "lmutref") { return true; };
+        if i + 1 < size(ts) && wordIs(ts, i, "lifetime") && !wordIs(ts, i + 1, "lstatic") { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+fn isCellPermNamed(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return size(&mp.storage.cellPermName.bytes) > 0 && size(ty) >= 2 && textAt(ty, 1) = mp.storage.cellPermName;
+};
+fn referenceReach(query: Int, mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    work = [ReachItem { reach: query, ty: clone(startTy) }];
+    while size(&work) > 0 ~ {
+        item = clone(last(&work));
+        work.pop();
+        r = item.reach;
+        t = &item.ty;
+        if r = 3 {
+            for tok in t {
+                if !tok.quoted && (tok.text.eqStr("rkind") || tok.text.eqStr("rlocal")) { return true; };
+            };
+        };
+        tag = textStrAt(t, 0);
+        if tag.same("ref") {
+            if r = 0 { return true; };
+            work.push(ReachItem { reach: r, ty: sliceTokens(t, 1, size(t)) });
+        } else if tag.same("sref") {
+            work.push(ReachItem { reach: r, ty: sliceTokens(t, 1, size(t)) });
+        } else if tag.same("lref") {
+            if r = 0 { return true; };
+            work.push(ReachItem { reach: r, ty: sliceTokens(t, 2, size(t)) });
+        } else if tag.same("mutref") {
+            match r {
+                0 | 1 => { return true; },
+                _ => { work.push(ReachItem { reach: r, ty: sliceTokens(t, 1, size(t)) }); },
+            };
+        } else if tag.same("lmutref") {
+            if r = 0 || r = 1 { return true; };
+            if size(t) > 2 { work.push(ReachItem { reach: r, ty: sliceTokens(t, 2, size(t)) }); };
+        } else if tag.same("var") {
+            if r != 3 { return true; };
+        } else if tag.same("proj") {
+            if r = 0 && isHiddenAsyncProjType(&mp.defs, &mp.traitDefIds, t) { return true; };
+            if (r = 0 || r = 1) && projHasScopedLifetime(t) { return true; };
+        } else if tag.same("array") {
+            work.push(ReachItem { reach: r, ty: sliceTokens(t, 1, typeEnd(t, 1)) });
+        } else if tag.same("tuple") {
+            for et in tupleElementTypes(t) { work.push(ReachItem { reach: r, ty: clone(et) }); };
+        } else if tag.same("uninit") {
+            work.push(ReachItem { reach: r, ty: sliceTokens(t, 1, size(t)) });
+        } else if tag.same("block") || tag.same("blockr") {
+            nextR = r;
+            if r = 2 { nextR = 0; };
+            work.push(ReachItem { reach: nextR, ty: sliceTokens(t, 1, typeEnd(t, 1)) });
+        } else if tag.same("named") {
+            if (r = 0 || r = 3) && isDynSharedWitnessType(mp, t) { return true; };
+            if (r = 0 || r = 1 || r = 3) && isDynExclusiveWitnessType(mp, t) { return true; };
+            inst = instanceNameAt(t, 0);
+            ltKey = if typeHasLifetimeTok(t) { lifetimeKeyOf(t) } else { String::new() };
+            key = String { bytes: List::withCapacity(size(&inst.bytes) + size(&ltKey.bytes) + 3) };
+            dk0 = pushIntDigits(&mut key, r);
+            dk1 = key.pushByte(toByte(58));
+            dk2 = key.pushStr(&inst);
+            dk3 = key.pushStr(&ltKey);
+            if !HashSet::contains(&seen, &key) {
+                seen.insert(key);
+                if isCellPermNamed(mp, t) {
+                    nextR = if r = 2 { 0 } else { r };
+                    for argTy in namedTypeArgs(t) { work.push(ReachItem { reach: nextR, ty: clone(argTy) }); };
+                };
+                ld = loanDeclaration(mp, t, &inst);
+                if ld.found {
+                    for ft in &ld.fields { work.push(ReachItem { reach: r, ty: clone(ft) }); };
+                } else if r != 3 && size(t) > 1 {
+                    t1 = textStrAt(t, 1);
+                    if !t1.same("$packtuple") && !t1.same("$packlist") {
+                        t1Name = textAt(t, 1);
+                        if !defIsCoroStateName(&mp.defs, &mp.typeDefIds, &t1Name) { return true; };
+                    };
+                };
+            };
+        } else if tag.same("variant") {
+            v = textAt(t, 1);
+            own = ownerOf(mp, &v);
+            if size(own.bytes) = 0 { if r != 3 { return true; }; }
+            else {
+                key = String { bytes: List::withCapacity(size(&own.bytes) + 5) };
+                dk0 = pushIntDigits(&mut key, r);
+                dk1 = key.pushStrView(":v:");
+                dk2 = key.pushStr(&own);
+                if !HashSet::contains(&seen, &key) {
+                    seen.insert(key);
+                    p5i100 = mp.table.decls.lookupIndex(&own);
+                    if p5i100 >= 0 {
+                        fts = declFieldTypes(mp.table.decls.valueRefAt(p5i100));
+                        for ft in &fts {
+                            work.push(ReachItem { reach: r, ty: softenVariantFieldToks(mp, &own, ft) });
+                        };
+                    } else if r != 3 {
+                        return true;
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn mayHoldReference(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return referenceReach(0, mp, ty);
+};
+fn mayHoldUpdate(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return referenceReach(1, mp, ty);
+};
+fn holdsPermissionReferences(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return referenceReach(2, mp, ty);
+};
+fn mayHoldNonSystemRegion(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    return referenceReach(3, mp, ty);
+};
+fn isThreadHandleType(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
+    tid = HashMap::lookup(&mp.typeDefIds, inst, 0 - 1);
+    if tid < 0 { tid = HashMap::lookup(&mp.typeDefIds, base, 0 - 1); };
+    if tid >= 0 {
+        li = defBaseLangItem(&mp.defs, tid);
+        return li is Option::Some
+            && ((li as Option::Some).value = LangItem::Thread || (li as Option::Some).value = LangItem::OsThread);
+    };
+    return false;
+};
+fn mayHoldThreadHandle(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = [clone(startTy)];
+    qi = 0;
+    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
+        ty = clone(get(&queue, qi));
+        qi = qi + 1;
+        if size(&ty) > 0 {
+            if isRefAt(&ty, 0) {
+                queue.push(unwrapRefTokens(&ty));
+            } else if wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+                queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
+            } else if wordIs(&ty, 0, "tuple") {
+                for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if wordIs(&ty, 0, "variant") {
+                v = textAt(&ty, 1);
+                own = ownerOf(mp, &v);
+                if size(&own.bytes) > 0 {
+                    ownBase = baseNameOf(&own);
+                    if isThreadHandleType(mp, &ownBase, &own) { return true; };
+                };
+                vkey = "v:".concatString(&v);
+                if !HashSet::contains(&seen, &vkey) {
+                    seen.insert(vkey);
+                    for f in referenceFields(mp, &ty) { queue.push(clone(f.ty)); };
+                };
+            } else if wordIs(&ty, 0, "named") {
+                base = textAt(&ty, 1);
+                inst = instanceNameAt(&ty, 0);
+                if isThreadHandleType(mp, &base, &inst) { return true; };
+                skey = namedSeenKey(&ty, &inst);
+                if !HashSet::contains(&seen, &skey) {
+                    seen.insert(skey);
+                    ld = loanDeclaration(mp, &ty, &inst);
+                    if ld.found {
+                        for ft in &ld.fields { queue.push(clone(ft)); };
+                    };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn isCellOrPermDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    bd = defBaseDef(defs, tid);
+    if bd < 0 || bd >= size(defs) { return false; };
+    d = &get(*defs, bd);
+    if (*d).langItem is Option::Some {
+        li = ((*d).langItem as Option::Some).value;
+        return li = LangItem::RawCell || li = LangItem::CellPerm;
+    };
+    return false;
+};
+fn isCellOrPermType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && isCellOrPermDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+    if tid2 >= 0 && isCellOrPermDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+fn isCellOrPermOrGuardType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if isCellOrPermType(mp, ty) { return true; };
+    if size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    inst = instanceNameAt(ty, 0);
+    dIdx = mp.table.decls.lookupIndex(&inst);
+    if dIdx >= 0 {
+        d = mp.table.decls.valueRefAt(dIdx);
+        if (*d).isStruct {
+            for fi in 0..size(&(*d).structFields) {
+                if fi < size(&(*d).structFields) {
+                    f = &get((*d).structFields, fi);
+                    if isCellOrPermType(mp, &(*f).ty) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn isDynOwnedWitnessDef(defs: &List<DefEntry>, did: Int) -> Bool ~ {
+    li = defBaseLangItem(defs, did);
+    return li is Option::Some && (li as Option::Some).value = LangItem::DynOwnedWitness;
+};
+fn isDropMovableType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 || !wordIs(ty, 0, "named") { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    tid = HashMap::lookup(&mp.typeDefIds, &inst, 0 - 1);
+    if tid >= 0 && (isCellOrPermDef(&mp.defs, tid) || defIsLocalCell(&mp.defs, tid) || isDynOwnedWitnessDef(&mp.defs, tid)) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+    if tid2 >= 0 && (isCellOrPermDef(&mp.defs, tid2) || defIsLocalCell(&mp.defs, tid2) || isDynOwnedWitnessDef(&mp.defs, tid2)) { return true; };
+    return false;
+};
+fn isLocalCellType(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
+    return defIsLocalCellByName(&mp.defs, &mp.typeDefIds, inst)
+        || defIsLocalCellByName(&mp.defs, &mp.typeDefIds, base);
+};
+fn mayHoldLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = [clone(startTy)];
+    qi = 0;
+    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
+        ty = clone(get(&queue, qi));
+        qi = qi + 1;
+        if size(&ty) > 0 {
+            if isRefAt(&ty, 0) {
+                queue.push(unwrapRefTokens(&ty));
+            } else if wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+                queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
+            } else if wordIs(&ty, 0, "tuple") {
+                for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if isClosureTypeAt(&ty, 0) || wordIs(&ty, 0, "proj") {
+                return true;
+            } else if wordIs(&ty, 0, "variant") {
+                v = textAt(&ty, 1);
+                own = ownerOf(mp, &v);
+                if size(&own.bytes) > 0 {
+                    ownBase = baseNameOf(&own);
+                    if isLocalCellType(mp, &ownBase, &own) { return true; };
+                    ownArgs = ownerTypeArgs(mp, &own);
+                    dVa = pushTokenLists(&mut queue, &ownArgs);
+                };
+                queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
+            } else if wordIs(&ty, 0, "named") {
+                base = textAt(&ty, 1);
+                inst = instanceNameAt(&ty, 0);
+                if isLocalCellType(mp, &base, &inst) { return true; };
+                targs = namedTypeArgTokens(&ty);
+                dTa = pushTokenLists(&mut queue, &targs);
+                queue = pushNamedFields(mp, &ty, &inst, &mut seen, queue);
+            };
+        };
+    };
+    return false;
+};
+fn namedTypeArgTokensAt(ty: &List<Token>, at: Int) -> List<List<Token>> ~ {
+    let out: List<List<Token>> = [];
+    if at < 0 || !wordIs(ty, at, "named") || at + 2 >= size(ty) { return out; };
+    n = numberAt(ty, at + 2);
+    if n <= 0 { return out; };
+    p = at + 3;
+    for i in 0..n {
+        if p >= 0 && p < size(ty) {
+            if wordIs(ty, p, "type") {
+                end = typeEnd(ty, p + 1);
+                if end > p + 1 { out.push(sliceTokens(ty, p + 1, end)); };
+                p = end;
+            } else {
+                p = argEnd(ty, p);
+            };
+        };
+    };
+    return out;
+};
+fn namedTypeArgTokens(ty: &List<Token>) -> List<List<Token>> ~ {
+    return namedTypeArgTokensAt(ty, 0);
+};
+fn ownerTypeArgs(mp: &MoveProgram, own: &String) -> List<List<Token>> ~ {
+    pIdx = mp.instTypeArgs.lookupIndex(own);
+    if pIdx >= 0 { return clone(*mp.instTypeArgs.valueRefAt(pIdx)); };
+    return [];
+};
+fn anyTypeArgHoldsLocalCell(mp: &MoveProgram, targs: &List<List<Token>>) -> Bool ~ {
+    for ta in targs {
+        if mayHoldLocalCell(mp, ta) { return true; };
+    };
+    return false;
+};
+fn pushTokenLists(dst: &mut List<List<Token>>, src: &List<List<Token>>) -> Int ~ {
+    for t in src { (*dst).push(clone(t)); };
+    return 0;
+};
+fn pushNamedFields(mp: &MoveProgram, ty: &List<Token>, inst: &String, seen: &mut HashSet<String>, queueIn: List<List<Token>>) -> List<List<Token>> ~ {
+    queue = queueIn;
+    skey = namedSeenKey(ty, inst);
+    if !HashSet::contains(seen, &skey) {
+        (*seen).insert(skey);
+        ld = loanDeclaration(mp, ty, inst);
+        if ld.found {
+            for ft in &ld.fields { queue.push(clone(ft)); };
+        } else {
+            queue = pushDeclFieldsByKey(queue, &mp.table.decls, inst);
+        };
+    };
+    return queue;
+};
+fn pushVariantFieldsFromDecl(queueIn: List<List<Token>>, d: &TypeDeclInfo, v: &String) -> List<List<Token>> ~ {
+    queue = queueIn;
+    if !d.isStruct {
+        for vr in &d.enumVariants {
+            if vr.name = *v {
+                for f in &vr.fields { queue.push(clone(f.ty)); };
+            };
+        };
+    };
+    return queue;
+};
+fn pushVariantFields(mp: &MoveProgram, own: &String, v: &String, seen: &mut HashSet<String>, queueIn: List<List<Token>>) -> List<List<Token>> ~ {
+    queue = queueIn;
+    vkey = "v:".concatString(v);
+    if !HashSet::contains(seen, &vkey) {
+        (*seen).insert(vkey);
+        if size(&own.bytes) > 0 {
+            pIdx = mp.table.decls.lookupIndex(own);
+            if pIdx >= 0 {
+                queue = pushVariantFieldsFromDecl(queue, mp.table.decls.valueRefAt(pIdx), v);
+            };
+        };
+    };
+    return queue;
+};
+fn isSharesInnerDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    return defBaseHasAttr(defs, tid, "sharesInner");
+};
+fn isSharesInnerName(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
+    tid = HashMap::lookup(&mp.typeDefIds, inst, 0 - 1);
+    if tid >= 0 && isSharesInnerDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, base, 0 - 1);
+    if tid2 >= 0 && isSharesInnerDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+fn isSharesInnerType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if !wordIs(ty, 0, "named") || size(ty) < 2 { return false; };
+    base = textAt(ty, 1);
+    inst = instanceNameAt(ty, 0);
+    return isSharesInnerName(mp, &base, &inst);
+};
+// Whether a type (e.g. a Thread::spawn closure capture, return value, or boxed closure capture)
+// shares a reference (directly via `&`/`&mut`/`sref`/`lref` or through a `@sharesInner` handle
+// like `Arc`/`Weak`) to a !Sync RawCell, local_invariant, or opaque boxed closure.
+fn mayHoldSharedLocalCell(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = [clone(startTy)];
+    qi = 0;
+    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
+        ty = clone(get(&queue, qi));
+        qi = qi + 1;
+        if size(&ty) > 0 {
+            if isRefAt(&ty, 0) {
+                inner = unwrapRefTokens(&ty);
+                if mayHoldLocalCell(mp, &inner) { return true; };
+                queue.push(inner);
+            } else if wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+                queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
+            } else if wordIs(&ty, 0, "tuple") {
+                for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if wordIs(&ty, 0, "proj") {
+                return true;
+            } else if wordIs(&ty, 0, "variant") {
+                v = textAt(&ty, 1);
+                own = ownerOf(mp, &v);
+                if size(&own.bytes) > 0 {
+                    ownBase = baseNameOf(&own);
+                    ownArgs = ownerTypeArgs(mp, &own);
+                    if isSharesInnerName(mp, &ownBase, &own) && (mayHoldLocalCell(mp, &ty) || anyTypeArgHoldsLocalCell(mp, &ownArgs)) {
+                        return true;
+                    };
+                    dVa = pushTokenLists(&mut queue, &ownArgs);
+                };
+                queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
+            } else if wordIs(&ty, 0, "named") {
+                if isDynSharedWitnessType(mp, &ty) || isDynExclusiveWitnessType(mp, &ty) { return true; };
+                targs = namedTypeArgTokens(&ty);
+                if isSharesInnerType(mp, &ty) && (mayHoldLocalCell(mp, &ty) || anyTypeArgHoldsLocalCell(mp, &targs)) {
+                    return true;
+                };
+                dTa = pushTokenLists(&mut queue, &targs);
+                inst = instanceNameAt(&ty, 0);
+                queue = pushNamedFields(mp, &ty, &inst, &mut seen, queue);
+            };
+        };
+    };
+    return false;
+};
+fn isGhostPermType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    if wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") { return true; };
+    if wordIs(ty, 0, "named") && size(ty) >= 2 {
+        base = textAt(ty, 1);
+        cpLen = size(&mp.storage.cellPermName.bytes);
+        if cpLen > 0 && base = mp.storage.cellPermName { return true; };
+        if HashSet::contains(&mp.ghostStructs, &base) { return true; };
+        inst = instanceNameAt(ty, 0);
+        if HashSet::contains(&mp.ghostStructs, &inst) { return true; };
+    };
+    if wordIs(ty, 0, "tuple") {
+        ets = tupleElementTypes(ty);
+        if size(&ets) = 0 { return false; };
+        hasGhost = false;
+        for et in &ets {
+            if isGhostPermType(mp, et) {
+                hasGhost = true;
+            } else if !(size(et) = 1 && (wordIs(et, 0, "int") || wordIs(et, 0, "bool") || wordIs(et, 0, "byte"))) {
+                return false;
+            };
+        };
+        return hasGhost;
+    };
+    return false;
+};
+fn isGhostFnName(mp: &MoveProgram, name: &String) -> Bool ~ {
+    if mp.ghostFns.size() = 0 || size(&name.bytes) = 0 { return false; };
+    if HashSet::contains(&mp.ghostFns, name) { return true; };
+    p = mp.instances.lookupIndex(name);
+    if p >= 0 {
+        gen = &(*mp.instances.valueRefAt(p)).generic;
+        if HashSet::contains(&mp.ghostFns, gen) { return true; };
+    };
+    bn = baseNameOfStr(name.asStr());
+    return mp.ghostFns.contains(&bn);
+};
+// Strictly identifies `@$localInvariantGen(close)` hooks recorded in `mp.localCloseFns` from `program.defs`.
+fn isLocalCloseCallee(mp: &MoveProgram, name: &String) -> Bool ~ {
+    if size(&name.bytes) = 0 { return false; };
+    if HashSet::contains(&mp.localCloseFns, name) { return true; };
+    if mp.fnDefIds.contains(name) { return false; };
+    p = mp.instances.lookupIndex(name);
+    if p >= 0 {
+        gen = clone((*mp.instances.valueRefAt(p)).generic);
+        if HashSet::contains(&mp.localCloseFns, &gen) { return true; };
+    };
+    return false;
+};
+fn isNotSendDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    return defBaseHasAttr(defs, tid, "notSend");
+};
+fn isNotSendType(mp: &MoveProgram, base: &String, inst: &String) -> Bool ~ {
+    tid = HashMap::lookup(&mp.typeDefIds, inst, 0 - 1);
+    if tid >= 0 && isNotSendDef(&mp.defs, tid) { return true; };
+    tid2 = HashMap::lookup(&mp.typeDefIds, base, 0 - 1);
+    if tid2 >= 0 && isNotSendDef(&mp.defs, tid2) { return true; };
+    return false;
+};
+enum CaptureTransferIssue { None, NotSend, Unresolved, Erased, OpaqueInvariant, MissingDefinition };
+fn captureDefinitionEvidence(p: &FullProgram) -> HashSet<String> ~ {
+    let roots: HashSet<String> = HashSet::new();
+    if !programHasSendPack(p) { return roots; };
+    for d in &p.defs {
+        if d.originDef < 0 && defKindIsType(d.kind) { roots.insert(clone(d.canonicalName)); };
+    };
+    return roots;
+};
+fn captureTypeDef(mp: &MoveProgram, base: &String, inst: &String, original: &HashSet<String>) -> Int ~ {
+    id = HashMap::lookup(&mp.typeDefIds, inst, 0 - 1);
+    if id < 0 { id = HashMap::lookup(&mp.typeDefIds, base, 0 - 1); };
+    root = defBaseDef(&mp.defs, id);
+    if root < 0 || root >= size(&mp.defs) { return 0 - 1; };
+    name = &get(mp.defs, root).canonicalName;
+    if (*name != *base && *name != *inst) || !HashSet::contains(original, name) { return 0 - 1; };
+    return root;
+};
+fn captureHasOpaqueInvariant(mp: &MoveProgram, d: Int) -> Bool ~ {
+    if d < 0 || d >= size(&mp.defs) { return false; };
+    decl = &get(mp.defs, d);
+    for a in &(*decl).attrs {
+        if a.name.eqStr("$atomicInvariant") || a.name.eqStr("$localInvariant") { return true; };
+    };
+    return false;
+};
+fn unresolvedCaptureType(ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 || wordIs(ty, 0, "proj") || symbolicAt(ty, 0, false) { return true; };
+    for tok in ty {
+        if !tok.quoted && (tok.text.eqStr("rvar") || tok.text.eqStr("rparam") || tok.text.eqStr("sassoc")) { return true; };
+    };
+    return false;
+};
+fn captureTransferIssue(mp: &MoveProgram, startTy: &List<Token>, sendBox: Bool, template: Bool, original: &HashSet<String>) -> CaptureTransferIssue ~ {
+    let seen: HashSet<String> = HashSet::new();
+    queue = [clone(startTy)];
+    qi = 0;
+    while qi < size(&queue) [{ affirm qi >= 0; }] ~ {
+        ty = clone(get(&queue, qi));
+        qi = qi + 1;
+        if sendBox {
+            if wordIs(&ty, 0, "var") || (!template && unresolvedCaptureType(&ty)) { return CaptureTransferIssue::Unresolved; };
+            if isClosureTypeAt(&ty, 0) && !wordIs(&ty, 0, "sendclosureonce") { return CaptureTransferIssue::Erased; };
+        };
+        if size(&ty) > 0 {
+            if isRefAt(&ty, 0) {
+                queue.push(unwrapRefTokens(&ty));
+            } else if wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "block") || wordIs(&ty, 0, "blockr") || wordIs(&ty, 0, "uninit") || wordIs(&ty, 0, "array") {
+                queue.push(sliceTokens(&ty, 1, typeEnd(&ty, 1)));
+            } else if wordIs(&ty, 0, "tuple") {
+                for et in tupleElementTypes(&ty) { queue.push(clone(et)); };
+            } else if wordIs(&ty, 0, "proj") {
+                return CaptureTransferIssue::NotSend;
+            } else if wordIs(&ty, 0, "variant") {
+                v = textAt(&ty, 1);
+                own = ownerOf(mp, &v);
+                if size(&own.bytes) > 0 {
+                    ownBase = baseNameOf(&own);
+                    if isNotSendType(mp, &ownBase, &own) { return CaptureTransferIssue::NotSend; };
+                    if sendBox && captureTypeDef(mp, &ownBase, &own, original) < 0 { return CaptureTransferIssue::MissingDefinition; };
+                    ownArgs = ownerTypeArgs(mp, &own);
+                    dVa = pushTokenLists(&mut queue, &ownArgs);
+                };
+                if sendBox && !template && !mp.table.decls.contains(&own) { return CaptureTransferIssue::Unresolved; };
+                queue = pushVariantFields(mp, &own, &v, &mut seen, queue);
+            } else if wordIs(&ty, 0, "named") {
+                if isDynSharedWitnessType(mp, &ty) || isDynExclusiveWitnessType(mp, &ty) { return CaptureTransferIssue::NotSend; };
+                base = textAt(&ty, 1);
+                inst = instanceNameAt(&ty, 0);
+                if isNotSendType(mp, &base, &inst) { return CaptureTransferIssue::NotSend; };
+                if sendBox {
+                    decl = captureTypeDef(mp, &base, &inst, original);
+                    if decl < 0 { return CaptureTransferIssue::MissingDefinition; };
+                    if captureHasOpaqueInvariant(mp, decl) { return CaptureTransferIssue::OpaqueInvariant; };
+                };
+                targs = namedTypeArgTokens(&ty);
+                dTa = pushTokenLists(&mut queue, &targs);
+                if sendBox {
+                    skey = namedSeenKey(&ty, &inst);
+                    if !HashSet::contains(&seen, &skey) {
+                        seen.insert(skey);
+                        ld = loanDeclaration(mp, &ty, &inst);
+                        if !ld.found && !template { return CaptureTransferIssue::Unresolved; };
+                        dFields = pushTokenLists(&mut queue, &ld.fields);
+                    };
+                } else {
+                    queue = pushNamedFields(mp, &ty, &inst, &mut seen, queue);
+                };
+            };
+        };
+    };
+    return CaptureTransferIssue::None;
+};
+fn mayHoldNotSend(mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let empty: HashSet<String> = HashSet::new();
+    return captureTransferIssue(mp, startTy, false, false, &empty) is CaptureTransferIssue::NotSend;
+};
+fn filterStructRefFields(mp: &MoveProgram, fields: &List<FieldSpec>) -> List<FieldSpec> ~ {
+    if isHeapContainerFields(fields) {
+        extra = [];
+        for f in fields {
+            ftag = textStrAt(&f.ty, 0);
+            if !ftag.same("addr") && !ftag.same("block") && !ftag.same("blockr") && referenceContentsBy(false, mp, &f.ty) {
+                extra.push(clone(f));
+            };
+        };
+        return extra;
+    };
+    return clone(fields);
+};
+fn referenceFieldsFromMade(mp: &MoveProgram, made: &FullRecord) -> Option<List<FieldSpec>> ~ {
+    if size(&made.tokens) > 0 && wordIs(&made.tokens, 0, "struct") {
+        pf = parseFieldList(&made.tokens, 2);
+        return Option::Some { value: filterStructRefFields(mp, &pf.fields) };
+    };
+    if size(&made.tokens) > 0 && wordIs(&made.tokens, 0, "enum") {
+        vc = numberAt(&made.tokens, 2);
+        vp = 3;
+        out = [];
+        if vc > 0 {
+            for vi in 0..vc {
+                if vp + 1 < size(&made.tokens) {
+                    pf = parseFieldList(&made.tokens, vp + 1);
+                    for f in &pf.fields { out.push(clone(f)); };
+                    vp = pf.next;
+                };
+            };
+        };
+        return Option::Some { value: out };
+    };
+    return Option::None;
+};
+fn referenceFields(mp: &MoveProgram, ty: &List<Token>) -> List<FieldSpec> ~ {
+    tag = textStrAt(ty, 0);
+    if isRefTag(tag) {
+        return referenceFields(mp, unwrapRefTokens(ty));
+    };
+    if (tag.same("lref") || tag.same("lmutref")) && size(ty) > 2 {
+        return referenceFields(mp, sliceTokens(ty, 2, size(ty)));
+    };
+    if tag.same("array") {
+        return [];
+    };
+    if tag.same("tuple") {
+        out = [];
+        ets = tupleElementTypes(ty);
+        for i in 0..size(&ets) { out.push(FieldSpec { name: String::fromInt(i), ty: clone(get(&ets, i)) }); };
+        return out;
+    };
+    if tag.same("named") {
+        inst = instanceNameAt(ty, 0);
+        if typeHasLifetimeTok(ty) {
+            skey = namedSeenKey(ty, &inst);
+            ldi = mp.lifetimeDecls.lookupIndex(&skey);
+            if ldi >= 0 {
+                ld = mp.lifetimeDecls.valueRefAt(ldi);
+                if (*ld).isStruct { return filterStructRefFields(mp, &(*ld).allFields); };
+                return clone((*ld).allFields);
+            };
+            made0 = instantiateGenericRecord(&mp.generics, &mp.genericByName, &inst, ty);
+            rf0 = referenceFieldsFromMade(mp, &made0);
+            if rf0 is Option::Some { return (rf0 as Option::Some).value; };
+        };
+        p5i101 = mp.table.decls.lookupIndex(&inst);
+        if p5i101 < 0 {
+            made1 = instantiateGenericRecord(&mp.generics, &mp.genericByName, &inst, ty);
+            rf1 = referenceFieldsFromMade(mp, &made1);
+            if rf1 is Option::Some { return (rf1 as Option::Some).value; };
+            return [];
+        };
+        d = mp.table.decls.valueRefAt(p5i101);
+        if (*d).isStruct {
+            return filterStructRefFields(mp, &(*d).structFields);
+        };
+        out = [];
+        for vi in 0..size(&(*d).enumVariants) {
+            if vi < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, vi);
+                for fi in 0..size(&(*vr).fields) {
+                    if fi < size(&(*vr).fields) { out.push(clone(*(&get((*vr).fields, fi)))); };
+                };
+            };
+        };
+        return out;
+    };
+    if tag.same("variant") {
+        v = textStrAt(ty, 1);
+        out = [];
+        pvo = mp.variantOwner.lookupIndex(&v);
+        if pvo >= 0 {
+            own = mp.variantOwner.valueRefAt(pvo);
+            p5i102 = mp.table.decls.lookupIndex(own);
+            if p5i102 >= 0 {
+                d = mp.table.decls.valueRefAt(p5i102);
+                if !(*d).isStruct {
+                    for vi in 0..size(&(*d).enumVariants) {
+                        if vi < size(&(*d).enumVariants) {
+                            vr = &get((*d).enumVariants, vi);
+                            if v.sameString(&(*vr).name) {
+                                for fi in 0..size(&(*vr).fields) {
+                                    if fi < size(&(*vr).fields) {
+                                        f = &get((*vr).fields, fi);
+                                        out.push(FieldSpec { name: clone((*f).name), ty: softenVariantFieldToks(mp, own, &(*f).ty) });
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        return out;
+    };
+    return [];
+};
+struct RefQuals { pub hasRead: Bool, pub hasMut: Bool };
+impl Clone for RefQuals { };
+fn refQualsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> RefQuals ~ {
+    tag = textStrAt(ty, 0);
+    if tag.same("ref") || tag.same("lref") { return RefQuals { hasRead: true, hasMut: false }; };
+    if tag.same("sref") { return refQualsGo(mp, seen, unwrapRefTokens(ty)); };
+    if tag.same("mutref") || tag.same("lmutref") { return RefQuals { hasRead: false, hasMut: true }; };
+    if tag.same("sref") { return RefQuals { hasRead: false, hasMut: false }; };
+    if tag.same("proj") {
+        if projHasScopedLifetime(ty) { return RefQuals { hasRead: true, hasMut: true }; };
+        return RefQuals { hasRead: false, hasMut: false };
+    };
+    if tag.same("array") {
+        return refQualsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag.same("tuple") {
+        hr = false;
+        hm = false;
+        for et in tupleElementTypes(ty) {
+            q = refQualsGo(mp, clone(seen), &et);
+            if q.hasRead { hr = true; };
+            if q.hasMut { hm = true; };
+        };
+        return RefQuals { hasRead: hr, hasMut: hm };
+    };
+    if tag.same("uninit") {
+        return refQualsGo(mp, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag.same("block") || tag.same("blockr") {
+        return refQualsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag.same("named") {
+        if isDynExclusiveWitnessType(mp, ty) { return RefQuals { hasRead: false, hasMut: true }; };
+        if isDynSharedWitnessType(mp, ty) { return RefQuals { hasRead: true, hasMut: false }; };
+        inst = instanceNameAt(ty, 0);
+        skey = namedSeenKey(ty, &inst);
+        if HashSet::contains(&seen, &skey) { return RefQuals { hasRead: false, hasMut: false }; };
+        nextSeen = seen; nextSeen.insert(skey);
+        hr = false;
+        hm = false;
+        if isCellPermNamed(mp, ty) {
+            for argTy in namedTypeArgs(ty) {
+                q = refQualsGo(mp, clone(nextSeen), &argTy);
+                if q.hasRead { hr = true; };
+                if q.hasMut { hm = true; };
+            };
+        };
+        ld = loanDeclaration(mp, ty, &inst);
+        if ld.found {
+            hc = heapContainerElemOf(&ld.fields);
+            if hc is Option::Some {
+                hv = (hc as Option::Some).value;
+                qh = refQualsGo(mp, clone(nextSeen), &hv);
+                if qh.hasRead { hr = true; };
+                if qh.hasMut { hm = true; };
+            };
+            for ft in &ld.fields {
+                q = refQualsGo(mp, clone(nextSeen), ft);
+                if q.hasRead { hr = true; };
+                if q.hasMut { hm = true; };
+            };
+        };
+        return RefQuals { hasRead: hr, hasMut: hm };
+    };
+    if tag.same("variant") {
+        key = "v:".concatString(textAt(ty, 1));
+        if HashSet::contains(&seen, &key) { return RefQuals { hasRead: false, hasMut: false }; };
+        nextSeen = seen; nextSeen.insert(key);
+        hr = false;
+        hm = false;
+        for f in referenceFields(mp, ty) {
+            q = refQualsGo(mp, clone(nextSeen), &f.ty);
+            if q.hasRead { hr = true; };
+            if q.hasMut { hm = true; };
+        };
+        return RefQuals { hasRead: hr, hasMut: hm };
+    };
+    return RefQuals { hasRead: false, hasMut: false };
+};
+fn referenceQualifiers(mp: &MoveProgram, ty: &List<Token>) -> RefQuals ~ {
+    return refQualsGo(mp, HashSet::new(), ty);
+};
+fn referenceContentsBy(mutableOnly: Bool, mp: &MoveProgram, startTy: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    work = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        t = clone(last(&work));
+        work.pop();
+        tag = textStrAt(&t, 0);
+        if tag.same("ref") || tag.same("lref") {
+            if !mutableOnly { return true; };
+            work.push(unwrapRefTokens(&t));
+        } else if tag.same("sref") {
+            work.push(unwrapRefTokens(&t));
+        } else if tag.same("mutref") || tag.same("lmutref") {
+            return true;
+        } else if tag.same("proj") {
+            if projHasScopedLifetime(&t) { return true; };
+        } else if tag.same("array") {
+            work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
+        } else if tag.same("tuple") {
+            for et in tupleElementTypes(&t) { work.push(clone(et)); };
+        } else if tag.same("uninit") {
+            work.push(sliceTokens(&t, 1, size(&t)));
+        } else if tag.same("block") || tag.same("blockr") {
+            work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
+        } else if tag.same("named") {
+            if isDynExclusiveWitnessType(mp, &t) { return true; };
+            if !mutableOnly && isDynSharedWitnessType(mp, &t) { return true; };
+            inst = instanceNameAt(&t, 0);
+            skey = namedSeenKey(&t, &inst);
+            if !HashSet::contains(&seen, &skey) {
+                seen.insert(skey);
+                if isCellPermNamed(mp, &t) {
+                    for argTy in namedTypeArgs(&t) { work.push(clone(argTy)); };
+                };
+                ld = loanDeclaration(mp, &t, &inst);
+                if ld.found {
+                    hc = heapContainerElemOf(&ld.fields);
+                    if hc is Option::Some {
+                        work.push((hc as Option::Some).value);
+                    };
+                    for ft in &ld.fields { work.push(clone(ft)); };
+                };
+            };
+        } else if tag.same("variant") {
+            key = "v:".concatString(textAt(&t, 1));
+            if !HashSet::contains(&seen, &key) {
+                seen.insert(key);
+                for f in referenceFields(mp, &t) { work.push(clone(f.ty)); };
+            };
+        };
+    };
+    return false;
+};
+fn refFieldNamesUncached(mp: &MoveProgram, ty: &List<Token>) -> List<String> ~ {
+    if referenceType(ty) || wordIs(ty, 0, "sref") { return []; };
+    out = [];
+    for f in referenceFields(mp, ty) {
+        if referenceContentsBy(false, mp, &f.ty) { out.push(clone(f.name)); };
+    };
+    return out;
+};
+struct PointeeResult { pub ok: Bool, pub types: List<List<Token>> };
+fn nubTypes(ts: &List<List<Token>>) -> List<List<Token>> ~ {
+    out = [];
+    let seen: HashSet<String> = HashSet::new();
+    for t in ts {
+        k = typeKey(t);
+        if !HashSet::contains(&seen, &k) {
+            seen.insert(k);
+            out.push(clone(t));
+        };
+    };
+    return out;
+};
+fn pointeeTypesGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> PointeeResult ~ {
+    tag = textStrAt(ty, 0);
+    if isRefTag(tag) {
+        return PointeeResult { ok: true, types: [unwrapRefTokens(ty)] };
+    };
+    if (tag.same("lref") || tag.same("lmutref")) && size(ty) > 2 {
+        return PointeeResult { ok: true, types: [sliceTokens(ty, 2, size(ty))] };
+    };
+    if tag.same("array") { return pointeeTypesGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1))); };
+    if tag.same("tuple") {
+        out = [];
+        for et in tupleElementTypes(ty) {
+            sub = pointeeTypesGo(mp, clone(seen), &et);
+            if !sub.ok { return sub; };
+            for t in &sub.types { out.push(clone(t)); };
+        };
+        return PointeeResult { ok: true, types: out };
+    };
+    if tag.same("uninit") { return pointeeTypesGo(mp, seen, sliceTokens(ty, 1, size(ty))); };
+    if tag.same("addr") || tag.same("block") || tag.same("blockr") { return PointeeResult { ok: true, types: [] }; };
+    if isPrimitiveScalarTag(tag) || tag.same("fn") || tag.same("fnc") {
+        return PointeeResult { ok: true, types: [] };
+    };
+    if isClosureTypeTag(tag) {
+        return PointeeResult { ok: false, types: [] };
+    };
+    if tag.same("named") {
+        name = instanceNameAt(ty, 0);
+        skey = namedSeenKey(ty, &name);
+        if HashSet::contains(&seen, &skey) { return PointeeResult { ok: true, types: [] }; };
+        ld = loanDeclaration(mp, ty, &name);
+        if !ld.found { return PointeeResult { ok: false, types: [] }; };
+        isStructDecl = true;
+        di = mp.table.decls.lookupIndex(&name);
+        if di >= 0 { isStructDecl = (*mp.table.decls.valueRefAt(di)).isStruct; };
+        nextSeen = seen; nextSeen.insert(skey);
+        out = [];
+        if isStructDecl {
+            hc = heapContainerElemOf(&ld.fields);
+            if hc is Option::Some {
+                hv = (hc as Option::Some).value;
+                subH = pointeeTypesGo(mp, clone(nextSeen), &hv);
+                if !subH.ok { return subH; };
+                for t in &subH.types { out.push(clone(t)); };
+            };
+        };
+        for ft in &ld.fields {
+            sub = pointeeTypesGo(mp, clone(nextSeen), ft);
+            if !sub.ok { return sub; };
+            for t in &sub.types { out.push(clone(t)); };
+        };
+        return PointeeResult { ok: true, types: out };
+    };
+    if tag.same("variant") {
+        v = textAt(ty, 1);
+        if HashSet::contains(&seen, &v) { return PointeeResult { ok: true, types: [] }; };
+        matches = 0;
+        foundFields = [];
+        for key in &mp.table.order {
+            p5i103 = mp.table.decls.lookupIndex(key);
+            if p5i103 >= 0 {
+                d = mp.table.decls.valueRefAt(p5i103);
+                if !(*d).isStruct {
+                    for vi in 0..size(&(*d).enumVariants) {
+                        if vi < size(&(*d).enumVariants) {
+                            vr = &get((*d).enumVariants, vi);
+                            if (*vr).name = v {
+                                matches = matches + 1;
+                                foundFields = clone((*vr).fields);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        if matches != 1 { return PointeeResult { ok: false, types: [] }; };
+        nextSeen = seen; nextSeen.insert(v);
+        out = [];
+        for f in &foundFields {
+            sub = pointeeTypesGo(mp, clone(nextSeen), &f.ty);
+            if !sub.ok { return sub; };
+            for t in &sub.types { out.push(clone(t)); };
+        };
+        return PointeeResult { ok: true, types: out };
+    };
+    return PointeeResult { ok: false, types: [] };
+};
+fn pointeeTypes(mp: &MoveProgram, ty: &List<Token>) -> PointeeResult ~ {
+    r = pointeeTypesGo(mp, HashSet::new(), ty);
+    if !r.ok { return r; };
+    return PointeeResult { ok: true, types: nubTypes(&r.types) };
+};
+fn mutableReferenceReferentsGo(mp: &MoveProgram, seen: HashSet<String>, ty: &List<Token>) -> List<List<Token>> ~ {
+    tag = textStrAt(ty, 0);
+    if tag.same("mutref") {
+        inner = sliceTokens(ty, 1, size(ty));
+        if referenceContentsBy(false, mp, &inner) { return [inner]; };
+        return [];
+    };
+    if tag.same("lmutref") && size(ty) > 2 {
+        inner = sliceTokens(ty, 2, size(ty));
+        if referenceContentsBy(false, mp, &inner) { return [inner]; };
+        return [];
+    };
+    if isSharedRefTag(tag) {
+        return mutableReferenceReferentsGo(mp, seen, unwrapRefTokens(ty));
+    };
+    if tag.same("lref") && size(ty) > 2 {
+        return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 2, size(ty)));
+    };
+    if tag.same("array") {
+        return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag.same("tuple") {
+        out = [];
+        for et in tupleElementTypes(ty) {
+            for r in mutableReferenceReferentsGo(mp, clone(seen), &et) { out.push(clone(r)); };
+        };
+        return out;
+    };
+    if tag.same("uninit") {
+        return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    if tag.same("block") || tag.same("blockr") {
+        return mutableReferenceReferentsGo(mp, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag.same("named") {
+        inst = instanceNameAt(ty, 0);
+        skey = namedSeenKey(ty, &inst);
+        if HashSet::contains(&seen, &skey) { return []; };
+        nextSeen = seen; nextSeen.insert(skey);
+        out = [];
+        if isCellPermNamed(mp, ty) {
+            for argTy in namedTypeArgs(ty) {
+                for r in mutableReferenceReferentsGo(mp, clone(nextSeen), &argTy) { out.push(clone(r)); };
+            };
+        };
+        ld = loanDeclaration(mp, ty, &inst);
+        if ld.found {
+            hc = heapContainerElemOf(&ld.fields);
+            if hc is Option::Some {
+                hv = (hc as Option::Some).value;
+                for r in mutableReferenceReferentsGo(mp, clone(nextSeen), &hv) { out.push(clone(r)); };
+            };
+            for ft in &ld.fields {
+                for r in mutableReferenceReferentsGo(mp, clone(nextSeen), ft) { out.push(clone(r)); };
+            };
+        };
+        return out;
+    };
+    if tag.same("variant") {
+        key = "v:".concatString(textAt(ty, 1));
+        if HashSet::contains(&seen, &key) { return []; };
+        nextSeen = seen; nextSeen.insert(key);
+        out = [];
+        for f in referenceFields(mp, ty) {
+            for r in mutableReferenceReferentsGo(mp, clone(nextSeen), &f.ty) { out.push(clone(r)); };
+        };
+        return out;
+    };
+    return [];
+};
+fn mutableReferenceReferents(mp: &MoveProgram, ty: &List<Token>) -> List<List<Token>> ~ {
+    return mutableReferenceReferentsGo(mp, HashSet::new(), ty);
+};
+fn foreignSharedBlock(ty: &List<Token>) -> Bool ~ {
+    if !(wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr")) || !isSharedRefAt(ty, 1) { return false; };
+    t = textStrAt(ty, refInnerAt(ty, 1));
+    return isPrimitiveScalarTag(t);
+};
+fn implOwnerOf(mp: &MoveProgram, defId: Int) -> String ~ {
+    oid = defOwner(&mp.defs, defId);
+    if oid >= 0 { return defCanonicalName(&mp.defs, oid); };
+    return String::new();
+};
+fn mayContainLinearSeen(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    ty: &List<Token>,
+    seen: &mut HashSet<String>,
+    allowPolyParam: Bool
+) -> Bool ~ {
+    if size(ty) = 0 { return true; };
+    tag = textStrAt(ty, 0);
+    if allowPolyParam && (tag.same("param") || tag.same("proj")) {
+        return false;
+    };
+    if tag.same("var") || tag.same("typevar") || tag.same("block") || tag.same("blockr") || tag.same("mutref") || tag.same("lmutref") {
+        return true;
+    };
+    if isCellOrPermOrGuardType(mp, ty) { return true; };
+    if scalarType(ty) || tag.same("addr") || tag.same("fn") || tag.same("fnc") || tag.same("ref") || tag.same("sref") || tag.same("lref") {
+        return false;
+    };
+    if tag.same("tuple") {
+        ets = tupleElementTypes(ty);
+        for ei in 0..size(&ets) {
+            if mayContainLinearSeen(mp, linearTypes, get(&ets, ei), seen, allowPolyParam) { return true; };
+        };
+        return false;
+    };
+    if tag.same("uninit") {
+        if size(ty) <= 1 { return true; };
+        inner = sliceTokens(ty, 1, size(ty));
+        return mayContainLinearSeen(mp, linearTypes, &inner, seen, allowPolyParam);
+    };
+    if tag.same("array") {
+        endElem = typeEnd(ty, 1);
+        if endElem <= 1 || endElem > size(ty) { return true; };
+        elem = sliceTokens(ty, 1, endElem);
+        return mayContainLinearSeen(mp, linearTypes, &elem, seen, allowPolyParam);
+    };
+    le = listElement(&mp.storage, ty);
+    if le is Option::Some {
+        elem = (le as Option::Some).value;
+        return mayContainLinearSeen(mp, linearTypes, &elem, seen, allowPolyParam);
+    };
+    be = boxContent(&mp.storage, ty);
+    if be is Option::Some {
+        inner = (be as Option::Some).value;
+        return mayContainLinearSeen(mp, linearTypes, &inner, seen, allowPolyParam);
+    };
+    if tag.same("named") {
+        nm = textAt(ty, 1);
+        base = baseNameOf(&nm);
+        inst = instanceNameAt(ty, 0);
+        if HashSet::contains(linearTypes, &base) || isThreadHandleType(mp, &base, &inst) || isLocalCellType(mp, &base, &inst) { return true; };
+        if (*seen).contains(&inst) { return false; };
+        (*seen).insert(clone(inst));
+        meIdx = mp.table.modelElems.lookupIndex(&inst);
+        if meIdx < 0 { meIdx = mp.table.modelElems.lookupIndex(&base); };
+        if meIdx >= 0 {
+            res = mayContainLinearSeen(mp, linearTypes, mp.table.modelElems.valueRefAt(meIdx), seen, allowPolyParam);
+            (*seen).remove(&inst);
+            return res;
+        };
+        decl = loanDeclaration(mp, ty, &inst);
+        if !decl.found { (*seen).remove(&inst); return true; };
+        for fi in 0..size(&decl.fields) {
+            if mayContainLinearSeen(mp, linearTypes, get(&decl.fields, fi), seen, allowPolyParam) {
+                (*seen).remove(&inst);
+                return true;
+            };
+        };
+        (*seen).remove(&inst);
+        return false;
+    };
+    if tag.same("variant") {
+        v = textAt(ty, 1);
+        own = ownerOf(mp, &v);
+        if size(own.bytes) = 0 { return true; };
+        base = baseNameOf(&own);
+        if HashSet::contains(linearTypes, &base) || isThreadHandleType(mp, &base, &own) || isLocalCellType(mp, &base, &own) { return true; };
+        if (*seen).contains(&own) { return false; };
+        dIdx = mp.table.decls.lookupIndex(&own);
+        if dIdx < 0 { return true; };
+        (*seen).insert(clone(own));
+        fts = declFieldTypes(mp.table.decls.valueRefAt(dIdx));
+        for fi in 0..size(&fts) {
+            if mayContainLinearSeen(mp, linearTypes, get(&fts, fi), seen, allowPolyParam) {
+                (*seen).remove(&own);
+                return true;
+            };
+        };
+        (*seen).remove(&own);
+        return false;
+    };
+    return true;
+};
+fn mayContainLinearGoWith(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>, depth: Int, allowPolyParam: Bool) -> Bool ~ {
+    if size(ty) = 0 { return true; };
+    tag = textStrAt(ty, 0);
+    if allowPolyParam && (tag.same("param") || tag.same("proj")) { return false; };
+    if tag.same("var") || tag.same("typevar") || tag.same("block") || tag.same("blockr") || tag.same("mutref") || tag.same("lmutref") { return true; };
+    if scalarType(ty) || tag.same("addr") || tag.same("fn") || tag.same("fnc") || tag.same("ref") || tag.same("sref") || tag.same("lref") { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    return mayContainLinearSeen(mp, linearTypes, ty, &mut seen, allowPolyParam);
+};
+fn mayContainLinearGo(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>, depth: Int) -> Bool ~ {
+    return mayContainLinearGoWith(mp, linearTypes, ty, depth, false);
+};
+fn isCellPermDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    li = defBaseLangItem(defs, tid);
+    return li is Option::Some && (li as Option::Some).value = LangItem::CellPerm;
+};
+fn isGhostNamedBase(mp: &MoveProgram, base: &String) -> Bool ~ {
+    if HashSet::contains(&mp.ghostStructs, base) { return true; };
+    if size(&mp.storage.cellPermName.bytes) > 0 && *base = mp.storage.cellPermName { return true; };
+    dIdx = mp.typeDefIds.lookupIndex(base);
+    if dIdx < 0 { return false; };
+    dId = *mp.typeDefIds.valueRefAt(dIdx);
+    return dId >= 0 && (defIsGhost(&mp.defs, dId) || isCellPermDef(&mp.defs, dId));
+};
+fn isGhostNamedBaseStr<'a>(mp: &MoveProgram, base: Str<'a>) -> Bool ~ {
+    if mp.ghostStructs.contains(&base) { return true; };
+    if size(&mp.storage.cellPermName.bytes) > 0 && base.sameString(&mp.storage.cellPermName) { return true; };
+    dIdx = mp.typeDefIds.lookupIndex(&base);
+    if dIdx < 0 { return false; };
+    dId = *mp.typeDefIds.valueRefAt(dIdx);
+    return dId >= 0 && (defIsGhost(&mp.defs, dId) || isCellPermDef(&mp.defs, dId));
+};
+fn isGhostType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if tag.same("block") || tag.same("blockr") { return true; };
+    if isRefTag(tag) {
+        uInner = unwrapRefTokens(ty);
+        return isGhostType(mp, &uInner);
+    };
+    if (tag.same("lref") || tag.same("lmutref")) && size(ty) > 2 {
+        lInner = sliceTokens(ty, 2, size(ty));
+        return isGhostType(mp, &lInner);
+    };
+    if tag.same("named") && size(ty) >= 2 {
+        nm = textStrAt(ty, 1);
+        base = baseNameOfStr(nm);
+        if isGhostNamedBaseStr(mp, base) { return true; };
+        inst = instanceNameAt(ty, 0);
+        return HashSet::contains(&mp.ghostStructs, &inst);
+    };
+    if tag.same("variant") && size(ty) >= 2 {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(&own.bytes) = 0 { return false; };
+        base = baseNameOf(&own);
+        return isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, &own);
+    };
+    if tag.same("tuple") {
+        ets = tupleElementTypes(ty);
+        if size(&ets) = 0 { return false; };
+        for i in 0..size(&ets) {
+            if !isGhostType(mp, get(&ets, i)) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+fn hasRuntimeLinearPartGo(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    ty: &List<Token>
+) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if isNonLinearLeafTag(tag) || tag.same("block") || tag.same("blockr") || isClosureTypeTag(tag) {
+        return false;
+    };
+    if tag.same("array") {
+        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+        return hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, &elem);
+    };
+    if tag.same("tuple") {
+        ets = tupleElementTypes(ty);
+        for i in 0..size(&ets) {
+            if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, get(&ets, i)) { return true; };
+        };
+        return false;
+    };
+    if tag.same("uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, &inner);
+    };
+    if tag.same("named") && size(ty) >= 2 {
+        baseStr = textStrAt(ty, 1);
+        base = baseNameOfStr(baseStr).toString();
+        inst = instanceNameAt(ty, 0);
+        if size(&mp.storage.cellPermName.bytes) > 0 && base = mp.storage.cellPermName { return false; };
+        tidCp = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+        if tidCp >= 0 && isCellPermDef(&mp.defs, tidCp) { return false; };
+        if isLocalCellType(mp, &base, &inst) || isThreadHandleType(mp, &base, &inst) { return true; };
+        isGhost = isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, &inst);
+        if !isGhost {
+            if HashSet::contains(drops, &base) {
+                targs = namedTypeArgs(ty);
+                for ai in 0..size(&targs) {
+                    if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, get(&targs, ai)) { return true; };
+                };
+                return false;
+            };
+            if HashSet::contains(linearTypes, &base) { return true; };
+        };
+        return hasRuntimeLinearDecl(mp, linearTypes, drops, seen, &inst);
+    };
+    if tag.same("variant") && size(ty) >= 2 {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(&own.bytes) = 0 { return false; };
+        base = baseNameOf(&own);
+        if isLocalCellType(mp, &base, &own) || isThreadHandleType(mp, &base, &own) { return true; };
+        isGhost = isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, &own);
+        if !isGhost {
+            if HashSet::contains(drops, &base) { return false; };
+            if HashSet::contains(linearTypes, &base) { return true; };
+        };
+        return hasRuntimeLinearDecl(mp, linearTypes, drops, seen, &own);
+    };
+    return false;
+};
+fn hasRuntimeLinearDecl(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    name: &String
+) -> Bool ~ {
+    if (*seen).contains(name) { return false; };
+    dIdx = mp.table.decls.lookupIndex(name);
+    if dIdx < 0 { return false; };
+    (*seen).insert(clone(*name));
+    d = mp.table.decls.valueRefAt(dIdx);
+    found = false;
+    if (*d).isStruct {
+        for fi in 0..size(&(*d).structFields) {
+            if !found && fi < size(&(*d).structFields) {
+                f = &get((*d).structFields, fi);
+                if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, &(*f).ty) { found = true; };
+            };
+        };
+    } else {
+        for vi in 0..size(&(*d).enumVariants) {
+            if !found && vi < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, vi);
+                for fi in 0..size(&(*vr).fields) {
+                    if !found && fi < size(&(*vr).fields) {
+                        f = &get((*vr).fields, fi);
+                        if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, &(*f).ty) { found = true; };
+                    };
+                };
+            };
+        };
+    };
+    (*seen).remove(name);
+    return found;
+};
+fn hasRuntimeLinearPart(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if isNonLinearLeafTag(tag) || tag.same("block") || tag.same("blockr") || isClosureTypeTag(tag) {
+        return false;
+    };
+    let seen: HashSet<String> = HashSet::new();
+    return hasRuntimeLinearPartGo(mp, linearTypes, drops, &mut seen, ty);
+};
+fn hasCustomDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: &mut HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if isNonLinearLeafTag(tag) || tag.same("block") || tag.same("blockr") {
+        return false;
+    };
+    if isClosureTypeTag(tag) { return true; };
+    if tag.same("array") {
+        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+        return hasCustomDropGo(mp, drops, seen, &elem);
+    };
+    if tag.same("tuple") {
+        ets = tupleElementTypes(ty);
+        for i in 0..size(&ets) {
+            if hasCustomDropGo(mp, drops, seen, get(&ets, i)) { return true; };
+        };
+        return false;
+    };
+    if tag.same("uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return hasCustomDropGo(mp, drops, seen, &inner);
+    };
+    if tag.same("named") && size(ty) >= 2 {
+        base = textStrAt(ty, 1);
+        inst = instanceNameAt(ty, 0);
+        if drops.contains(&base) && !isTrustedStorageMove(mp, ty) { return true; };
+        if isTrustedStorageMove(mp, ty) {
+            targs = namedTypeArgs(ty);
+            for ai in 0..size(&targs) {
+                if hasCustomDropGo(mp, drops, seen, get(&targs, ai)) { return true; };
+            };
+            return false;
+        };
+        if (*seen).contains(&inst) { return false; };
+        dIdx = mp.table.decls.lookupIndex(&inst);
+        if dIdx < 0 { return false; };
+        (*seen).insert(clone(inst));
+        d = mp.table.decls.valueRefAt(dIdx);
+        found = false;
+        if (*d).isStruct {
+            for fi in 0..size(&(*d).structFields) {
+                if !found && fi < size(&(*d).structFields) {
+                    if hasCustomDropGo(mp, drops, seen, &(*(&get((*d).structFields, fi))).ty) { found = true; };
+                };
+            };
+        } else {
+            for vi in 0..size(&(*d).enumVariants) {
+                if !found && vi < size(&(*d).enumVariants) {
+                    vr = &get((*d).enumVariants, vi);
+                    for fi in 0..size(&(*vr).fields) {
+                        if !found && fi < size(&(*vr).fields) {
+                            if hasCustomDropGo(mp, drops, seen, &(*(&get((*vr).fields, fi))).ty) { found = true; };
+                        };
+                    };
+                };
+            };
+        };
+        (*seen).remove(&inst);
+        return found;
+    };
+    if tag.same("variant") && size(ty) >= 2 {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(&own.bytes) = 0 { return false; };
+        base = baseNameOf(&own);
+        if HashSet::contains(drops, &base) { return true; };
+        if (*seen).contains(&own) { return false; };
+        dIdx = mp.table.decls.lookupIndex(&own);
+        if dIdx < 0 { return false; };
+        (*seen).insert(clone(own));
+        d = mp.table.decls.valueRefAt(dIdx);
+        found = false;
+        if !(*d).isStruct {
+            for vi in 0..size(&(*d).enumVariants) {
+                if !found && vi < size(&(*d).enumVariants) {
+                    vr = &get((*d).enumVariants, vi);
+                    for fi in 0..size(&(*vr).fields) {
+                        if !found && fi < size(&(*vr).fields) {
+                            if hasCustomDropGo(mp, drops, seen, &(*(&get((*vr).fields, fi))).ty) { found = true; };
+                        };
+                    };
+                };
+            };
+        };
+        (*seen).remove(&own);
+        return found;
+    };
+    return false;
+};
+fn hasCustomDropType(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if isPrimitiveScalarTag(tag) || tag.same("block") || tag.same("blockr") || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") {
+        return false;
+    };
+    let seen: HashSet<String> = HashSet::new();
+    return hasCustomDropGo(mp, drops, &mut seen, ty);
+};
+// Check O(1) ghost declaration membership before any referenceReach/linear traversal.
+fn isNonLinearGhostType(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if !wordIs(ty, 0, "named") { return false; };
+    nm = textStrAt(ty, 1);
+    base = baseNameOfStr(nm);
+    if !isGhostNamedBaseStr(mp, base) { return false; };
+    if linearTypes.contains(&base) { return false; };
+    if mayHoldUpdate(mp, ty) { return false; };
+    return !mayContainLinearGo(mp, linearTypes, ty, 0);
+};
+fn isNonLinearGhostCopySeen(
+    copies: &HashSet<String>,
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    ty: &List<Token>,
+    seen: &mut HashSet<String>
+) -> Bool ~ {
+    if !wordIs(ty, 0, "named") { return false; };
+    nm = textStrAt(ty, 1);
+    base = baseNameOfStr(nm);
+    if isGhostNamedBaseStr(mp, base) {
+        if linearTypes.contains(&base) { return false; };
+        if mayHoldUpdate(mp, ty) { return false; };
+        return !mayContainLinearGo(mp, linearTypes, ty, 0);
+    };
+    if !copies.contains(&base) { return false; };
+    inst = instanceNameAt(ty, 0);
+    if (*seen).contains(&inst) { return false; };
+    args = namedTypeArgs(ty);
+    if size(&args) = 0 { return false; };
+    (*seen).insert(clone(inst));
+    hasGhostArg = false;
+    for ai in 0..size(&args) {
+        a = get(&args, ai);
+        if isNonLinearGhostCopySeen(copies, mp, linearTypes, a, seen) {
+            hasGhostArg = true;
+        } else if !isCopyType(copies, mp, a) {
+            (*seen).remove(&inst);
+            return false;
+        };
+    };
+    (*seen).remove(&inst);
+    if !hasGhostArg { return false; };
+    return !mayHoldUpdate(mp, ty);
+};
+fn isNonLinearGhostCopyGo(
+    copies: &HashSet<String>,
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    ty: &List<Token>,
+    depth: Int
+) -> Bool ~ {
+    if !wordIs(ty, 0, "named") { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    return isNonLinearGhostCopySeen(copies, mp, linearTypes, ty, &mut seen);
+};
