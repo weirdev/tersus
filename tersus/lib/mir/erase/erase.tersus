@@ -33,75 +33,6 @@ import mir::reader::reader { Field, Variant, TypeDecl, Constant, Operand, RefSte
 import mir::writer::writer { printProgramAsRead, printDecl, printMeta, printFunction, pushFunction, lptFnOrder };
 
 
-fn layoutOf(types: &List<TypeDecl>, t: &Type) -> Layout ~ {
-    if t is Type::TBlock { return Layout { size: 0, align: 1 }; };
-    if t is Type::TUninit { return layoutOf(types, Box::unbox((t as Type::TUninit).inner)); };
-    simple = simpleLayout(t);
-    if simple.ok { return clone(simple.layout); };
-    arr = sizedArray(t);
-    if arr.ok {
-        e = layoutOf(types, arr.elem);
-        return Layout { size: arr.length * e.size, align: e.align };
-    };
-    if t is Type::TTuple {
-        align = 1;
-        end = 0;
-        for e in (t as Type::TTuple).elems {
-            l = layoutOf(types, e);
-            if l.align > align { align = l.align; };
-            end = roundUp(end, l.align) + l.size;
-        };
-        return Layout { size: roundUp(end, align), align: align };
-    };
-    n = declaredName(types, t);
-    if !n.ok { return wordLayout(); };
-    i = lookupDecl(types, n.text);
-    if i < 0 { return wordLayout(); };
-    r = wordLayout();
-    match get(types, i) {
-        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
-            align = 1;
-            end = 0;
-            for f in fields {
-                l = layoutOf(types, f.ty);
-                if l.align > align { align = l.align; };
-                end = roundUp(end, l.align) + l.size;
-            };
-            r = Layout { size: roundUp(end, align), align: align };
-        },
-        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
-            payload = 1;
-            widest = 0;
-            for v in variants {
-                align = 1;
-                end = 0;
-                for f in v.fields {
-                    l = layoutOf(types, f.ty);
-                    if l.align > align { align = l.align; };
-                    end = roundUp(end, l.align) + l.size;
-                };
-                if align > payload { payload = align; };
-                if roundUp(end, align) > widest { widest = roundUp(end, align); };
-            };
-            start = roundUp(4, payload);
-            align = payload;
-            if align < 4 { align = 4; };
-            r = Layout { size: roundUp(start + widest, align), align: align };
-        },
-    };
-    return r;
-};
-fn fieldsLayout(types: &List<TypeDecl>, fields: &List<Field>) -> Layout ~ {
-    align = 1;
-    end = 0;
-    for f in fields {
-        l = layoutOf(types, f.ty);
-        if l.align > align { align = l.align; };
-        end = roundUp(end, l.align) + l.size;
-    };
-    return Layout { size: roundUp(end, align), align: align };
-};
-
 struct TyRes { pub ok: Bool, pub ty: Type };
 
 impl Clone for TyRes { };
@@ -2256,64 +2187,91 @@ fn eraseProgram(p: &Program, ghostStructs: &GhostIndex, indexes: &List<HashMap<I
 };
 
 // ---- the casts of permissions ----
-fn knownLayoutAt(types: &List<TypeDecl>, t: &Type, depth: Int) -> Bool ~ {
-    if depth > 16 { return true; };
-    r = true;
-    match clone(t) {
-        Type::TParam { name: name, kind: kind } => { r = false; },
-        Type::TArray { elem: e, size: s } => { r = s is Size::SConst && knownLayoutAt(types, Box::unbox(e), depth + 1); },
-        Type::TAddr { inner: e } => { r = knownLayoutAt(types, Box::unbox(e), depth + 1); },
-        Type::TBlock { inner: e } => { r = knownLayoutAt(types, Box::unbox(e), depth + 1); },
-        Type::TUninit { inner: e } => { r = knownLayoutAt(types, Box::unbox(e), depth + 1); },
-        Type::TNamed { base: base, args: args } => {
-            if size(args) = 0 {
-                i = lookupDecl(types, &base);
-                if i >= 0 {
-                    d = get(types, i);
-                    match clone(d) {
-                        TypeDecl::DStruct { defId: defId, name: dn, fields: fields } => {
-                            for fd in fields {
-                                if !knownLayoutAt(types, fd.ty, depth + 1) { r = false; };
-                            };
-                        },
-                        TypeDecl::DEnum { defId: defId, name: dn, variants: variants } => {
-                            for v in variants {
-                                for fd in v.fields {
-                                    if !knownLayoutAt(types, fd.ty, depth + 1) { r = false; };
-                                };
-                            };
-                        },
-                    };
-                };
-            } else {
-                for arg in args {
-                    match arg {
-                        GenericArg::SizeArg { sz: sz } => { if !(sz is Size::SConst) { r = false; }; },
-                        GenericArg::RegionArg { rg: rg } => { },
-                        GenericArg::LifetimeArg { lt: lt } => { },
-                        GenericArg::InterfaceArg { iface: iface } => { },
-                        GenericArg::TypeArg { ty: ty } => { if !knownLayoutAt(types, &ty, depth + 1) { r = false; }; },
-                    };
-                };
+struct CastLayout { pub ok: Bool, pub layout: Layout };
+fn unknownLayout() -> CastLayout [{ }] [{ }] {
+    return CastLayout { ok: false, layout: wordLayout() };
+};
+fn declOnPath(path: &List<String>, name: &String) -> Bool ~ {
+    for i in 0..size(path) { if (*(&get(*path, i))) = *name { return true; }; };
+    return false;
+};
+fn fieldsCastLayout(types: &List<TypeDecl>, fields: &List<Field>, path: &List<String>, depth: Int) -> CastLayout ~ {
+    align = 1;
+    end = 0;
+    for f in fields {
+        l = castLayoutAt(types, f.ty, path, depth + 1);
+        if !l.ok { return unknownLayout(); };
+        if l.layout.align > align { align = l.layout.align; };
+        end = roundUp(end, l.layout.align) + l.layout.size;
+    };
+    return CastLayout { ok: true, layout: Layout { size: roundUp(end, align), align: align } };
+};
+// The layout of a slot of `t` as the ghost data declares it, or not ok where it is not known. An `Uninit<T>` is a `T`; an
+// address, a reference or a function is a word and a permission is nothing, whatever they are to, so the walk stops
+// there (a `struct Node { next: Addr<Node> }` is sized). A named type is sized from its own declaration, the one with
+// its `Uninit` arguments (`W<Uninit<Int>>`); a parameter, a variant, an inference variable, a missing declaration, a
+// by-value cycle or nesting past the cap is not known, where a word would only be a guess.
+fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: Int) -> CastLayout ~ {
+    if depth > 16 { return unknownLayout(); };
+    if t is Type::TBlock { return CastLayout { ok: true, layout: Layout { size: 0, align: 1 } }; };
+    if t is Type::TUninit { return castLayoutAt(types, Box::unbox((t as Type::TUninit).inner), path, depth + 1); };
+    simple = simpleLayout(t);
+    if simple.ok { return CastLayout { ok: true, layout: clone(simple.layout) }; };
+    if t is Type::TInt || t is Type::TAddr || t is Type::TRef || t is Type::TMutRef || t is Type::TFn || t is Type::TFnContract || t is Type::TForall {
+        return CastLayout { ok: true, layout: wordLayout() };
+    };
+    if t is Type::TArray {
+        arr = sizedArray(t);
+        if !arr.ok { return unknownLayout(); };
+        e = castLayoutAt(types, arr.elem, path, depth + 1);
+        if !e.ok { return unknownLayout(); };
+        return CastLayout { ok: true, layout: Layout { size: arr.length * e.layout.size, align: e.layout.align } };
+    };
+    if t is Type::TTuple {
+        align = 1;
+        end = 0;
+        for e in (t as Type::TTuple).elems {
+            l = castLayoutAt(types, e, path, depth + 1);
+            if !l.ok { return unknownLayout(); };
+            if l.layout.align > align { align = l.layout.align; };
+            end = roundUp(end, l.layout.align) + l.layout.size;
+        };
+        return CastLayout { ok: true, layout: Layout { size: roundUp(end, align), align: align } };
+    };
+    if !(t is Type::TNamed) { return unknownLayout(); };
+    n = declaredName(types, t);
+    i = if n.ok { lookupDecl(types, n.text) } else { 0 - 1 };
+    if i < 0 {
+        // A declaration may be kept under its plain name only (no lifetime arguments); both name the same layout.
+        pt = plainType(t);
+        n = declaredName(types, &pt);
+        i = if n.ok { lookupDecl(types, n.text) } else { 0 - 1 };
+    };
+    if i < 0 || declOnPath(path, &n.text) { return unknownLayout(); };
+    nextPath = clone(*path);
+    nextPath.push(clone(n.text));
+    r = unknownLayout();
+    match get(types, i) {
+        TypeDecl::DStruct { defId: defId, name: name, fields: fields } => {
+            r = fieldsCastLayout(types, &fields, &nextPath, depth);
+        },
+        TypeDecl::DEnum { defId: defId, name: name, variants: variants } => {
+            payload = 1;
+            widest = 0;
+            known = true;
+            for v in variants {
+                l = fieldsCastLayout(types, &v.fields, &nextPath, depth);
+                if !l.ok { known = false; };
+                if l.layout.align > payload { payload = l.layout.align; };
+                if l.layout.size > widest { widest = l.layout.size; };
+            };
+            if known {
+                start = roundUp(4, payload);
+                align = payload;
+                if align < 4 { align = 4; };
+                r = CastLayout { ok: true, layout: Layout { size: roundUp(start + widest, align), align: align } };
             };
         },
-        Type::TInt => { },
-        Type::TByte => { },
-        Type::TBool => { },
-        Type::TFn { args: args, ret: ret } => { },
-        Type::TBoxedClosure { mode: mode, signature: signature } => { r = false; },
-        Type::TFnContract { args: args, ret: ret, contract: contract } => { },
-        Type::TVariant { name: name } => { },
-        Type::TVar { n: n } => { },
-        Type::TRef { inner: e } => { },
-        Type::TMutRef { inner: e } => { },
-        Type::TForall { sizes: sizes, types: types2, body: body } => { },
-        Type::TWord { kind: kind } => { },
-        Type::TFloat { kind: kind } => { },
-        Type::TTuple { elems: elems } => {
-            for e in elems { if !knownLayoutAt(types, e, depth + 1) { r = false; }; };
-        },
-        Type::TProj { selfTy: selfTy } => { r = false; },
     };
     return r;
 };
@@ -2342,11 +2300,14 @@ fn castProblemIn(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, Loc
                             if (*dtDecl).ty is Type::TBlock && (*srcDecl).ty is Type::TBlock {
                                 to = Box::unbox(((*dtDecl).ty as Type::TBlock).inner);
                                 from = Box::unbox(((*srcDecl).ty as Type::TBlock).inner);
-                                if !knownLayoutAt(types, from, 0) || !knownLayoutAt(types, to, 0) {
-                                    return "in ".concatString(clone(f.name)).concatStr(": Block::cast from ").concat(typeText(from)).concatStr(" to ").concat(typeText(to)).concatStr(", where the layout of a type parameter or a size parameter is not known");
+                                let noPath: List<String> = [];
+                                fromL = castLayoutAt(types, from, &noPath, 0);
+                                toL = castLayoutAt(types, to, &noPath, 0);
+                                if !fromL.ok || !toL.ok {
+                                    return "in ".concatString(clone(f.name)).concatStr(": Block::cast from ").concat(typeText(from)).concatStr(" to ").concat(typeText(to)).concatStr(", where the layout of a type parameter or a size parameter, or of a type the erasure cannot size from its declarations, is not known");
                                 };
-                                lf = layoutOf(types, plainType(from));
-                                lt = layoutOf(types, plainType(to));
+                                lf = fromL.layout;
+                                lt = toL.layout;
                                 if lf.size != lt.size || lt.align > lf.align {
                                     return "in ".concatString(clone(f.name)).concatStr(": Block::cast from ").concat(typeText(from)).concatStr(" to ").concat(typeText(to)).concatStr(", whose slots are not the same size, or are aligned more strictly (").concat(showInt(lf.size)).concatStr(",").concat(showInt(lf.align)).concatStr(") and (").concat(showInt(lt.size)).concatStr(",").concat(showInt(lt.align)).concatStr("), as bytes and alignment)");
                                 };
