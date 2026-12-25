@@ -66,8 +66,10 @@ and returned nothing:
 | `Int` | the decimal digits (`42`) |
 | `Bool` | `true` / `false` |
 | list | `[1, 2, 3]` |
-| struct / enum with fields | `Name { f: 1, g: true }` |
-| struct / enum without fields | `Name` |
+| struct with fields | `Name { f: 1, g: true }` (no type arguments) |
+| struct without fields | `Name` |
+| enum variant with fields | `Enum::Variant { f: 1 }` (no type arguments) |
+| enum variant without fields | `Enum::Variant` |
 | a string | its struct, e.g. `std$string$string$String { bytes: [97, 98] }` |
 | function | `<function>` |
 
