@@ -5,7 +5,7 @@ import data::prof::prof { profIsEnabled };
 import data::ast::ast { AstAttrArg, AstAttrs, AstBody, AstBounds, AstBuiltin, AstExpression, AstExpressions, AstField, AstFields, AstNode, AstOptTermination, AstProof, AstRel, AstRule, AstSignature, AstStatement, AstStatements, AstTermination, AstValidation, AstValidations, AstValue, AstVariant, AstVariants };
 import data::intrinsics::intrinsics { AstPrim, isMutatingAstPrim };
 import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, regionParamBase, isLifetimeParamName, isInterfaceParamName, interfaceParamBase };
-import data::defs::defs { splitDefPath };
+import data::defs::defs { physicalRefSlotDepthLimit, physicalRefSlotLimit, splitDefPath };
 import data::meta::meta { Span, isRuntimeExportOwner, isRuntimeProvidedSymbol };
 import elaborate::asyncfn { attrsHaveAsync, isAsyncDecl, isHiddenAsyncAssocName, preRegisterAsyncFnWith };
 import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, evalConstExpr };
@@ -19,7 +19,7 @@ import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, ch
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings, patFields, patternLineCol };
 import elaborate::refs { CallView, assignPlaceForm, biIsCtor, biPrim, callViewOf, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { BoundInfo, ProjEq, Scopes, StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isProjOwnerKey, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
+import elaborate::state { BoundInfo, ProjEq, Scopes, StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isProjOwnerKey, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut, isModelSliceStruct };
 import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, drainPendingBoundCalls, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, templateOf, wherePredsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     nr = nodeRef(&st.nodes, s);
@@ -3620,10 +3620,13 @@ fn expandPhysicalRefSlotsTopMut(st: &St, t0: Int) -> SlotExpandRes ~ {
 
 // Canonical physical field-order expansion of reference/lifetime slots for a type.
 // Shared between `$lt_param_idx` and `$rebind_lt` so slot indices match `makedata`/`readfield` 1-to-1.
-// Fails closed (`ok = false`) on enums/tuples/arrays/Box/List/mutref/fn/abstract-T or > 4 slots.
+// `mir::encode::lifetimes::countTypeRefSlots` walks the same shapes with the same depth and fails closed
+// at the same places: nested `&mut`, fns, lifetime-carrying tuples/arrays/containers/enums, other type
+// parameters, undeclared named types, or more than `physicalRefSlotLimit()` slots.
 fn expandPhysicalRefSlots(st: &St, t0: Int, accIn: List<String>, depth: Int) -> SlotExpandRes ~ {
     acc = accIn;
-    if depth > 12 || t0 < 0 { return SlotExpandRes { ok: false, slots: acc }; };
+    slotLimit = physicalRefSlotLimit();
+    if depth > physicalRefSlotDepthLimit() || t0 < 0 { return SlotExpandRes { ok: false, slots: acc }; };
     r = resolve(st, t0);
     x = tyAt(st, r);
     match x.kind {
@@ -3635,81 +3638,98 @@ fn expandPhysicalRefSlots(st: &St, t0: Int, accIn: List<String>, depth: Int) -> 
         TyKind::Ref => {
             rl = refLifetimeOf(st, r);
             acc.push(if rl >= 0 { lifetimeText(st, rl, true) } else { String::fromStr("'_") });
-            if size(&acc) > 4 { return SlotExpandRes { ok: false, slots: acc }; };
-            innerR = resolve(st, nth(&x.args, 0));
-            match tyAt(st, innerR).kind {
-                TyKind::Ref | TyKind::MutRef | TyKind::Forall | TyKind::Fn | TyKind::Closure => { return SlotExpandRes { ok: false, slots: acc }; },
-                _ => { },
-            };
-            if tyHasAnyLifetime(st, innerR, 0) { return SlotExpandRes { ok: false, slots: acc }; };
-            return SlotExpandRes { ok: true, slots: acc };
+            if size(&acc) > slotLimit { return SlotExpandRes { ok: false, slots: acc }; };
+            // Reject pointees that themselves carry lifetimes/refs (e.g., &'a RefBox<'b>, &'a Str<'b>)
+            // so inner lifetimes behind a reference cannot be silently ignored by `$rebind_lt`.
+            return SlotExpandRes { ok: refPointeeLifetimeFree(st, nth(&x.args, 0)), slots: acc };
         },
-        TyKind::MutRef | TyKind::Forall | TyKind::Fn | TyKind::Closure | TyKind::Var | TyKind::Proj => {
-            return SlotExpandRes { ok: false, slots: acc };
+        TyKind::Tuple | TyKind::Array | TyKind::Block | TyKind::Uninit => {
+            return SlotExpandRes { ok: slotFreeTypeArgs(st, &x.args, depth), slots: acc };
         },
-        TyKind::Array | TyKind::Block | TyKind::Uninit | TyKind::Tuple => {
-            if size(collectLifetimesInTy(st, r, [], 0)) > 0 || tyHasScopedLifetime(st, r, 0) {
-                return SlotExpandRes { ok: false, slots: acc };
-            };
-            return SlotExpandRes { ok: true, slots: acc };
-        },
-        TyKind::Param => {
-            for ab in &st.activeBounds {
-                if ab.p = x.name && protocolIs(st, "NoRef", &ab.n) { return SlotExpandRes { ok: true, slots: acc }; };
-            };
-            return SlotExpandRes { ok: false, slots: acc };
-        },
-        TyKind::Named => {
-            if isListTy(st, r) || isBoxTy(st, r) {
-                if size(collectLifetimesInTy(st, r, [], 0)) > 0 || tyHasScopedLifetime(st, r, 0) {
-                    return SlotExpandRes { ok: false, slots: acc };
-                };
-                return SlotExpandRes { ok: true, slots: acc };
-            };
-            if x.name.eqStr("std$string$string$Str") || x.name.eqStr("Str") {
-                ltS = if size(&x.args) > 0 && isLifetime(st, get(&x.args, 0)) { lifetimeText(st, get(&x.args, 0), true) } else { String::fromStr("'_") };
-                acc.push(ltS);
-                return SlotExpandRes { ok: size(&acc) <= 4, slots: acc };
-            };
-            if x.name.eqStr("std$core$types$Slice") || x.name.eqStr("Slice") {
-                ltSl = if size(&x.args) > 0 && isLifetime(st, get(&x.args, 0)) { lifetimeText(st, get(&x.args, 0), true) } else { String::fromStr("'_") };
-                acc.push(ltSl);
-                if size(&x.args) > 1 {
-                    elemArg = get(&x.args, 1);
-                    if size(collectLifetimesInTy(st, elemArg, [], 0)) > 0 || tyHasScopedLifetime(st, elemArg, 0) {
-                        return SlotExpandRes { ok: false, slots: acc };
-                    };
-                };
-                return SlotExpandRes { ok: size(&acc) <= 4, slots: acc };
-            };
-            rn = rawInstanceName(st, r);
-            tIdx = st.types.lookupIndex(&rn);
-            if tIdx < 0 {
-                if size(collectLifetimesInTy(st, r, [], 0)) = 0 && !tyHasScopedLifetime(st, r, 0) {
-                    return SlotExpandRes { ok: true, slots: acc };
-                };
-                return SlotExpandRes { ok: false, slots: acc };
-            };
-            ctors = clone(*st.types.valueRefAt(tIdx));
-            if size(&ctors) != 1 {
-                if size(collectLifetimesInTy(st, r, [], 0)) > 0 || tyHasScopedLifetime(st, r, 0) {
-                    return SlotExpandRes { ok: false, slots: acc };
-                };
-                return SlotExpandRes { ok: true, slots: acc };
-            };
-            cName = get(&ctors, 0);
-            cIdx = st.ctors.lookupIndex(&cName);
-            if cIdx < 0 { return SlotExpandRes { ok: false, slots: acc }; };
-            ftys = clone((*st.ctors.valueRefAt(cIdx)).types);
-            for ft in &ftys {
-                sub = expandPhysicalRefSlots(st, ft, acc, depth + 1);
-                if !sub.ok { return sub; };
-                acc = sub.slots;
-            };
-            return SlotExpandRes { ok: size(&acc) <= 4, slots: acc };
-        },
+        TyKind::Param => { return SlotExpandRes { ok: paramOutlivesStatic(st, &x.name), slots: acc }; },
+        TyKind::Named => { },
         _ => { return SlotExpandRes { ok: false, slots: acc }; },
     };
+    if isListTy(st, r) || isBoxTy(st, r) {
+        return SlotExpandRes { ok: slotFreeTypeArgs(st, &x.args, depth), slots: acc };
+    };
+    rn = rawInstanceName(st, r);
+    tIdx = st.types.lookupIndex(&rn);
+    if tIdx < 0 { return SlotExpandRes { ok: false, slots: acc }; };
+    ctors = clone(*st.types.valueRefAt(tIdx));
+    isStructDecl = false;
+    if size(&ctors) = 1 { c0 = get(&ctors, 0); isStructDecl = c0 = rn; };
+    if !isStructDecl {
+        // Enum (any variant count): every variant field must hold no slot, or the type is not rebindable.
+        for vi in 0..size(&ctors) {
+            vName = get(&ctors, vi);
+            vIdx = st.ctors.lookupIndex(&vName);
+            if vIdx < 0 { return SlotExpandRes { ok: false, slots: acc }; };
+            vTys = clone((*st.ctors.valueRefAt(vIdx)).types);
+            for vt in &vTys {
+                vSub = expandPhysicalRefSlots(st, vt, [], depth + 1);
+                if !vSub.ok || size(&vSub.slots) > 0 { return SlotExpandRes { ok: false, slots: acc }; };
+            };
+        };
+        return SlotExpandRes { ok: true, slots: acc };
+    };
+    cIdx = st.ctors.lookupIndex(&rn);
+    if cIdx < 0 { return SlotExpandRes { ok: false, slots: acc }; };
+    ctor = st.ctors.valueRefAt(cIdx);
+    if isModelSliceStruct(st, &x.name) {
+        // A validated `@model(slice)` view's only slot is its `blk: &'a Block<T>` field, read from the
+        // instance itself so the generic parameter order cannot pick the wrong lifetime.
+        for fi in 0..size(&(*ctor).names) {
+            if fi < size(&(*ctor).names) && fi < size(&(*ctor).types) && get(&(*ctor).names, fi).eqStr("blk") {
+                blkR = resolve(st, get(&(*ctor).types, fi));
+                if kindOf(st, blkR) != TyKind::Ref { return SlotExpandRes { ok: false, slots: acc }; };
+                blkLt = refLifetimeOf(st, blkR);
+                acc.push(if blkLt >= 0 { lifetimeText(st, blkLt, true) } else { String::fromStr("'_") });
+                blkX = tyAt(st, blkR);
+                blkOk = refPointeeLifetimeFree(st, nth(&blkX.args, 0));
+                return SlotExpandRes { ok: blkOk && size(&acc) <= slotLimit, slots: acc };
+            };
+        };
+        return SlotExpandRes { ok: false, slots: acc };
+    };
+    ftys = clone((*ctor).types);
+    for ft in &ftys {
+        sub = expandPhysicalRefSlots(st, ft, acc, depth + 1);
+        if !sub.ok { return sub; };
+        acc = sub.slots;
+    };
+    return SlotExpandRes { ok: size(&acc) <= slotLimit, slots: acc };
+};
+// The pointee of a slot reference may carry no lifetime of its own (it would escape the rebind).
+fn refPointeeLifetimeFree(st: &St, pointee: Int) -> Bool ~ {
+    innerR = resolve(st, pointee);
+    ik = kindOf(st, innerR);
+    if ik = TyKind::Ref || ik = TyKind::MutRef || ik = TyKind::Forall || ik = TyKind::Fn || ik = TyKind::Closure { return false; };
+    return !tyHasAnyLifetime(st, innerR, 0);
+};
+// Tuple elements and container/array/block element types must hold no slot; size and region
+// arguments are skipped and a lifetime argument makes the container unmodelled.
+fn slotFreeTypeArgs(st: &St, args: &List<Int>, depth: Int) -> Bool ~ {
+    for a in args {
+        if isLifetime(st, a) { return false; };
+        if !isSize(st, a) && !isRegion(st, a) {
+            sub = expandPhysicalRefSlots(st, a, [], depth + 1);
+            if !sub.ok || size(&sub.slots) > 0 { return false; };
+        };
+    };
+    return true;
+};
+// A type parameter holds no slot only when it outlives 'static (`T: NoRef` implies it); the frontend
+// emits that fact as `$ty_outlives T 'static`, which is what the encoder keys on.
+fn paramOutlivesStatic(st: &St, name: &String) -> Bool ~ {
+    for ab in &st.activeBounds {
+        if ab.p = *name && protocolIs(st, "NoRef", &ab.n) { return true; };
+    };
+    for tb in &st.typeOutlives {
+        tbx = tyAt(st, resolve(st, tb.ty));
+        if tbx.kind = TyKind::Param && tbx.name = *name && kindOf(st, resolve(st, tb.lt)) = TyKind::LifetimeStatic { return true; };
+    };
+    return false;
 };
 fn validationsUseLiveRef(st: &St, vs: Int) -> Bool ~ {
     if vs < 0 { return false; };
@@ -4051,6 +4071,25 @@ fn checkRule(st: St, r: Int) -> St ~ {
     return st;
 };
 
+// Borrow checking and the ref-slot layout read a `@model(slice)` view's lifetime as its generic
+// parameter 0, so that parameter must be the lifetime of its `blk` field (the validator erases lifetimes).
+fn modelSliceDeclCanonical(st: &St, params: &List<String>, names: &List<String>, types: &List<Int>) -> Bool ~ {
+    if size(params) != 2 { return false; };
+    p0 = get(params, 0);
+    p1 = get(params, 1);
+    if !isLifetimeParamName(&p0) || !isTypeName(&p1) { return false; };
+    for i in 0..size(names) {
+        if i < size(names) && i < size(types) && get(names, i).eqStr("blk") {
+            bt = resolve(st, get(types, i));
+            if kindOf(st, bt) != TyKind::Ref { return false; };
+            bl = refLifetimeOf(st, bt);
+            if bl < 0 { return false; };
+            blText = lifetimeText(st, bl, true);
+            return blText = p0;
+        };
+    };
+    return false;
+};
 // A struct with sizes and types (declareGeneric)
 fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<String>, types: &List<Int>) -> St ~ {
     if st.status != 0 { return st; };
@@ -4074,6 +4113,9 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
     } else {
         if !distinct { return typeError(st, catSStr(clone(name), " names a parameter twice")); };
         stu60 = HashMap::new(); st.storeCache = stu60; stu60r = HashMap::new(); st.refWfGenCache = stu60r; st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types)));
+    };
+    if isModelSliceStruct(&st, name) && !modelSliceDeclCanonical(&st, params, names, types) {
+        return typeError(st, catSStr(catStrS("@model(slice) struct ", clone(name)), " must declare exactly <'a, T> with blk: &'a Block<T>"));
     };
     for t in types {
         if selfExpands(st, name, t) {
