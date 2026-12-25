@@ -1,4 +1,4 @@
-import mir::full::records { splitNodeRef };
+import mir::full::records { EnvEntry, splitNodeRef };
 import data::reader::reader { nodeRefs };
 import data::intrinsics::intrinsics { AstPrim };
 import std::core::types { Option };
@@ -31,8 +31,8 @@ import mir::encode::composites {
     sizeParameterSteps, typeSteps, validOperand, validSizeParams
 };
 import mir::encode::contracts {
-    RuleState, appendSteps, contractClauses, contractSteps, defineContractClauses, definitionEnvSplit, exprToProof,
-    functionContract, functionRequiresContract, rewriteSteps, ruleAssertion
+    ContractSectionResult, RuleState, appendSteps, contractSteps, definitionEnvSplit, exportContractDefs, exprToProof,
+    functionContract, functionContractWithDefs, functionRequiresContractWithDefs, rewriteSteps, ruleAssertion
 };
 import mir::encode::lifetimes {
     LifetimeModel, emptyLifetimeModel, encodeLifetimeValidationClause, fnHasLifetimeRebind, initLifetimeModel,
@@ -1003,6 +1003,7 @@ struct ScalarContext {
     pub reassigned: List<ReassignedParam>,
     pub oldLocals: HashMap<Int, Int>,
     pub reassignedLocals: HashMap<Int, Int>,
+    pub entryDefs: List<EnvEntry>,
     pub trackDefined: Bool,
     pub trackLive: Bool,
     pub lifetimes: LifetimeModel
@@ -1266,7 +1267,7 @@ fn finishScalarBlock(
         if fnInfo.hasReturn && (!fnInfo.name.eqStr("main") || size(&fnInfo.params) != 0) {
             accSteps.push(encStep(ExecutionStep::RequireDefined { value: localRef(0) }));
         };
-        env = returnContractEnv(penv, fnInfo, &ctx.reassigned, &ctx.oldLocals, &ctx.reassignedLocals, &accState);
+        env = returnContractEnv(penv, fnInfo, &ctx.reassigned, &ctx.oldLocals, &ctx.reassignedLocals, &ctx.entryDefs);
         startLen = size(&accSteps);
         initial = RuleState { ok: true, extra: accExtra, steps: accSteps, state: accState, env: env, nextLocal: 0 };
         checked = functionContract(penv, fnInfo.ensuresNode, false, initial);
@@ -1841,6 +1842,7 @@ fn buildScalarContextFrom(
             reassigned: reassigned,
             oldLocals: emptyOld,
             reassignedLocals: emptyReassigned,
+            entryDefs: [],
             trackDefined: trackDefined,
             trackLive: trackLive,
             lifetimes: emptyLifetimeModel()
@@ -1978,31 +1980,35 @@ fn encodeFunctionWire(
     required = if size(&mtag.bytes) > 0 && !mtag.eqStr("physicalBridge") {
         mpre = modelPreClauses(&penv.baseArena, initialContract.extra, &mtag, info);
         if !mpre.ok {
-            RuleState { ok: false, extra: mpre.extra, steps: initialContract.steps, state: initialContract.state, env: initialContract.env, nextLocal: 0 }
+            ContractSectionResult {
+                ruleState: RuleState { ok: false, extra: mpre.extra, steps: initialContract.steps, state: initialContract.state, env: initialContract.env, nextLocal: 0 },
+                defs: []
+            }
         } else {
             assumedPre = contractSteps(penv, true, &mpre.clauses, RuleState { ok: true, extra: mpre.extra, steps: initialContract.steps, state: initialContract.state, env: initialContract.env, nextLocal: 0 });
-            if !assumedPre.ok { assumedPre } else {
-                checkedPre = functionContract(penv, info.requiresNode, false, assumedPre);
-                if !checkedPre.ok { checkedPre } else {
-                    reqCls = contractClauses(&penv.baseArena, &checkedPre.extra, info.requiresNode);
-                    if !reqCls.ok {
-                        RuleState { ok: false, ..checkedPre }
-                    } else {
-                        cEnv = checkedPre.env;
-                        cNext = checkedPre.nextLocal;
-                        defs = defineContractClauses(penv, false, &cEnv, &reqCls.items, checkedPre.extra, checkedPre.steps, checkedPre.state);
-                        RuleState { ok: defs.ok, extra: defs.extra, steps: defs.steps, state: defs.state, env: cEnv, nextLocal: cNext }
+            if !assumedPre.ok {
+                ContractSectionResult { ruleState: assumedPre, defs: [] }
+            } else {
+                checkedPre = functionContractWithDefs(penv, info.requiresNode, false, assumedPre);
+                if !checkedPre.ruleState.ok { checkedPre } else {
+                    crs = checkedPre.ruleState;
+                    st = exportContractDefs(crs.state, &checkedPre.defs);
+                    ContractSectionResult {
+                        ruleState: RuleState { ok: true, extra: crs.extra, steps: crs.steps, state: st, env: crs.env, nextLocal: crs.nextLocal },
+                        defs: checkedPre.defs
                     }
                 }
             }
         }
     } else {
-        functionRequiresContract(penv, info.requiresNode, initialContract)
+        functionRequiresContractWithDefs(penv, info.requiresNode, initialContract)
     };
-    if !required.ok { return badFunctionWire(required.extra); };
-    reqExtra = required.extra;
-    reqSteps = required.steps;
-    reqState = required.state;
+    reqRs = required.ruleState;
+    if !reqRs.ok { return badFunctionWire(reqRs.extra); };
+    dEd = mem::replace(&mut ctx.entryDefs, required.defs);
+    reqExtra = reqRs.extra;
+    reqSteps = reqRs.steps;
+    reqState = reqRs.state;
     variant = entryVariantSteps(penv, info, &info.env, reqExtra, reqState);
     if !variant.ok { return badFunctionWire(variant.extra); };
     varExtra = variant.extra;

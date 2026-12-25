@@ -21,8 +21,8 @@ import mir::encode::analysis { HeldParam, heldParams, identityResult, intListHas
 import mir::encode::checks { FnConversion, callNamesOf, fnConversions, localTypeOf, reachesNameGraph };
 import mir::encode::composites { TypedSteps, lastSteps, sizeParameterSteps, typeFacts, validOperand };
 import mir::encode::contracts {
-    RuleState, appendSteps, appendTermSteps, bindRuleLocal, calleeEnsuresContract, contractClauses,
-    contractSteps, defineContractClauses, definitionEnvSplit, functionContract
+    RuleState, appendSteps, appendTermSteps, applyEntryContractDefs, bindRuleLocal, calleeEnsuresContractWithDefs,
+    contractClauses, contractSteps, contractStepsWithDefs, exportContractDefs, functionContractWithDefs
 };
 import mir::encode::loops { exprOperand, mayDivergeFn, remapProofCallEnv, terminationAt };
 import mir::encode::notes { maybeWithNote, tagStepsContext };
@@ -320,17 +320,19 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
     env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
     savedDepth = state.inlineDepth;
     deeper = withInlineDepthState(state, savedDepth + 1);
-    required = functionContract(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: tagSteps, state: deeper, env: env, nextLocal: 0 });
-    if !required.ok {
-        return ArenaStepsResult { ok: false, extra: required.extra, steps: [], state: withInlineDepthState(required.state, savedDepth) };
+    required = functionContractWithDefs(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: tagSteps, state: deeper, env: clone(env), nextLocal: 0 });
+    reqRs = required.ruleState;
+    if !reqRs.ok {
+        return ArenaStepsResult { ok: false, extra: reqRs.extra, steps: [], state: withInlineDepthState(reqRs.state, savedDepth) };
     };
-    promised = calleeEnsuresContract(penv, fnInfo.requiresNode, fnInfo.ensuresNode, RuleState { ok: true, extra: required.extra, steps: required.steps, state: required.state, env: required.env, nextLocal: 0 });
-    if !promised.ok {
-        return ArenaStepsResult { ok: false, extra: promised.extra, steps: [], state: withInlineDepthState(promised.state, savedDepth) };
+    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: reqRs.state, env: env, nextLocal: 0 });
+    promRs = promised.ruleState;
+    if !promRs.ok {
+        return ArenaStepsResult { ok: false, extra: promRs.extra, steps: [], state: withInlineDepthState(promRs.state, savedDepth) };
     };
-    pExtra = promised.extra;
-    pSteps = promised.steps;
-    pState = promised.state;
+    pExtra = promRs.extra;
+    pSteps = promRs.steps;
+    pState = promRs.state;
     implName = validatorSymbol(&penv.checkToImpl, callee);
     if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
         implFacts = proofCallFacts(penv, pExtra, &implName, refs, resultLocal, withInlineDepthState(pState, 0));
@@ -892,11 +894,13 @@ fn indirectCall(
         };
     };
     resultEnv = bindSplitLocal(clone(env), String::fromStr("return"), dest);
-    checks = contractSteps(penv, false, &sigRequires, RuleState { ok: true, extra: sigExtra, steps: [], state: snapState, env: env, nextLocal: 0 });
-    if !checks.ok { return badCallProof(checks.extra, checks.state); };
-    chkExtra = checks.extra;
-    chkSteps = checks.steps;
-    chkState = checks.state;
+    checks = contractStepsWithDefs(penv, false, &sigRequires, RuleState { ok: true, extra: sigExtra, steps: [], state: snapState, env: env, nextLocal: 0 });
+    chkRs = checks.ruleState;
+    if !chkRs.ok { return badCallProof(chkRs.extra, chkRs.state); };
+    chkExtra = chkRs.extra;
+    chkSteps = chkRs.steps;
+    chkState = chkRs.state;
+    resultEnv = applyEntryContractDefs(penv, resultEnv, &checks.defs);
     posts = contractSteps(penv, true, &sigEnsures, RuleState { ok: true, extra: chkExtra, steps: [], state: chkState, env: resultEnv, nextLocal: 0 });
     if !posts.ok { return badCallProof(posts.extra, posts.state); };
     postExtra = posts.extra;
@@ -1910,36 +1914,6 @@ fn addHeldPost(
         entries: p4t9
     };
 };
-fn encodeCalleeOutputClauses(
-    penv: &ProgramEnv,
-    hasHeld: Bool,
-    requiresNode: Int,
-    ensuresNode: Int,
-    ensClauses: &List<Int>,
-    extra: List<AstNode>,
-    state: BuildState,
-    env: SplitEnv
-) -> RuleState ~ {
-    if !hasHeld {
-        return calleeEnsuresContract(penv, requiresNode, ensuresNode, RuleState { ok: true, extra: extra, state: state, steps: [], env: env, nextLocal: 0 });
-    };
-    return contractSteps(penv, true, ensClauses, RuleState { ok: true, extra: extra, state: state, steps: [], env: env, nextLocal: 0 });
-};
-
-struct HeldDefsStep { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub state: BuildState };
-fn maybeHeldRequiresDefs(
-    penv: &ProgramEnv,
-    hasHeld: Bool,
-    env: &SplitEnv,
-    clauses: &List<Int>,
-    extra: List<AstNode>,
-    state: BuildState
-) -> HeldDefsStep ~ {
-    if !hasHeld { return HeldDefsStep { ok: true, extra: extra, steps: [], state: state }; };
-    defs = defineContractClauses(penv, false, env, clauses, extra, [], state);
-    return HeldDefsStep { ok: defs.ok, extra: defs.extra, steps: defs.steps, state: defs.state };
-};
-
 struct ReaderTagStep { pub ok: Bool, pub argRefs: List<ValueRef>, pub state: BuildState };
 fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, argRefs: List<ValueRef>, state: BuildState) -> ReaderTagStep ~ {
     if !penv.readers.contains(calleeName) {
@@ -1959,7 +1933,7 @@ fn directCallVariantSteps(
     recursiveCall: Bool,
     extra: List<AstNode>,
     state: BuildState
-) -> HeldDefsStep ~ {
+) -> ArenaStepsResult ~ {
     calleeHasTerm = callee.hasTerm;
     calleeTerm = terminationAt(&penv.baseArena, &extra, callee.termNode);
     if termInfo.hasTerm && recursiveCall && calleeHasTerm && calleeTerm is Option::Some {
@@ -1970,10 +1944,10 @@ fn directCallVariantSteps(
         } else if ctVal is AstTermination::Parts {
             expr = (ctVal as AstTermination::Parts).e;
         } else {
-            return HeldDefsStep { ok: false, extra: extra, steps: [], state: state };
+            return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
         };
         ev = exprOperand(penv, env, expr, extra, state);
-        if !ev.ok { return HeldDefsStep { ok: false, extra: ev.extra, steps: [], state: ev.state }; };
+        if !ev.ok { return ArenaStepsResult { ok: false, extra: ev.extra, steps: [], state: ev.state }; };
         measureNote = "the measure of ".concatString(&callee.name).concatStr(" (its shrinks) is smaller at this call");
         chk = checkStep(2, ev.value, termInfo.callerRef);
         if termInfo.isParts {
@@ -1981,21 +1955,21 @@ fn directCallVariantSteps(
         } else {
             chk = maybeWithNote(ev.state.keepNotes, measureNote, checkStep(2, ev.value, termInfo.callerRef));
         };
-        ev.steps.push(chk); p4t11 = mem::replace(&mut ev.steps, []); return HeldDefsStep { ok: true, extra: ev.extra, steps: p4t11, state: ev.state };
+        ev.steps.push(chk); p4t11 = mem::replace(&mut ev.steps, []); return ArenaStepsResult { ok: true, extra: ev.extra, steps: p4t11, state: ev.state };
     };
     if recursiveCall && (!calleeHasTerm || calleeTerm is Option::None) {
         zero = literalInt(0, state);
-        if !zero.ok { return HeldDefsStep { ok: false, extra: extra, steps: [], state: zero.state }; };
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
         shrinksNote = "a shrinks clause of ".concatString(&callee.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
-        return HeldDefsStep { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, shrinksNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, shrinksNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
     };
     if calleeHasTerm && calleeTerm is Option::Some && (calleeTerm as Option::Some).value is AstTermination::MayDiverge && !mayDivergeFn(&penv.baseArena, &extra, caller) {
         zero = literalInt(0, state);
-        if !zero.ok { return HeldDefsStep { ok: false, extra: extra, steps: [], state: zero.state }; };
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
         divNote = "that ".concatString(&callee.name).concatStr(" ends: it may diverge, and ").concat(&caller.name).concatStr(" may not");
-        return HeldDefsStep { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, divNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
+        return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, divNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
     };
-    return HeldDefsStep { ok: true, extra: extra, steps: [], state: state };
+    return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
 };
 fn localIsExactEq(caller: &FnInfo, local: Int) -> Bool ~ {
     for l in &caller.meta.exactEqLocals {
@@ -2099,7 +2073,7 @@ fn directCall(
     heldEntries = heldAcc.entries;
     if !heldOk { return badCallProof(heldExtra, heldState); };
 
-    // 4. Size parameter checks & requires contract.
+    // 4. Size parameter checks & requires contract (captures entry definitions on argument snapshots).
     env = applyCallSiteBlanketStubs(penv, caller, callee, args, dest, remapCalleeEnv(penv, callee, &snapLocals));
     sized = sizeParameterSteps(false, callee, &snapLocals, StepsResult { ok: true, steps: [], state: heldState });
     if !sized.ok { return badCallProof(heldExtra, sized.state); };
@@ -2107,29 +2081,23 @@ fn directCall(
     sizedState = sized.state;
     reqClauses = contractClauses(&penv.baseArena, &heldExtra, callee.requiresNode);
     if !reqClauses.ok { return badCallProof(heldExtra, sizedState); };
-    reqRes = contractSteps(penv, false, &reqClauses.items, RuleState { ok: true, extra: heldExtra, steps: [], state: sizedState, env: clone(env), nextLocal: 0 });
-    if !reqRes.ok { return badCallProof(reqRes.extra, reqRes.state); };
-    reqExtra = reqRes.extra;
+    reqSec = contractStepsWithDefs(penv, false, &reqClauses.items, RuleState { ok: true, extra: heldExtra, steps: [], state: sizedState, env: clone(env), nextLocal: 0 });
+    reqRs = reqSec.ruleState;
+    if !reqRs.ok { return badCallProof(reqRs.extra, reqRs.state); };
+    entryDefs = reqSec.defs;
+    reqExtra = reqRs.extra;
     callCtx = "calling ".concatString(&callee.name);
-    reqSteps = tagStepsContext(reqRes.state.keepNotes, reqRes.steps, 0, &callCtx);
-    reqState = reqRes.state;
+    reqSteps = tagStepsContext(reqRs.state.keepNotes, reqRs.steps, 0, &callCtx);
+    reqState = reqRs.state;
 
-    // 5. Requires definitions (when held is non-empty).
-    hasHeld = size(&held.params) > 0;
-    heldDefs = maybeHeldRequiresDefs(penv, hasHeld, &env, &reqClauses.items, reqExtra, reqState);
-    if !heldDefs.ok { return badCallProof(heldDefs.extra, heldDefs.state); };
-    defSteps = heldDefs.steps;
-    vExtra = heldDefs.extra;
-    vState = heldDefs.state;
-
-    // 6. Termination variant checks (SelfHostedMir.hs:1936-1947).
-    varStep = directCallVariantSteps(penv, caller, callee, &env, termInfo, recursiveCall, vExtra, vState);
+    // 5. Termination variant checks (SelfHostedMir.hs:1936-1947).
+    varStep = directCallVariantSteps(penv, caller, callee, &env, termInfo, recursiveCall, reqExtra, reqState);
     if !varStep.ok { return badCallProof(varStep.extra, varStep.state); };
     variantSteps = varStep.steps;
     vExtra2 = varStep.extra;
     vState2 = varStep.state;
 
-    // 7. Postconditions & exported definitions (SelfHostedMir.hs:1948-1958).
+    // 6. Postconditions & exported definitions (SelfHostedMir.hs:1948-1958).
     postEnv = env;
     for pe in &postEntries {
         postEnv = bindSplitOldLocal(postEnv, clone(pe.name), pe.snapLocal);
@@ -2139,27 +2107,19 @@ fn directCall(
         postEnv = bindSplitLocal(postEnv, clone(he.name), he.holderLocal);
     };
     resultEnv = bindSplitLocal(postEnv, String::fromStr("return"), dest);
-    if hasHeld {
-        resultEnv = definitionEnvSplit(penv, resultEnv, &vState2);
-    };
+    resultEnv = applyEntryContractDefs(penv, resultEnv, &entryDefs);
 
     ensClauses = contractClauses(&penv.baseArena, &vExtra2, callee.ensuresNode);
     if !ensClauses.ok { return badCallProof(vExtra2, vState2); };
-    ensRes = encodeCalleeOutputClauses(penv, hasHeld, callee.requiresNode, callee.ensuresNode, &ensClauses.items, vExtra2, vState2, clone(resultEnv));
-    if !ensRes.ok { return badCallProof(ensRes.extra, ensRes.state); };
+    ensSec = contractStepsWithDefs(penv, true, &ensClauses.items, RuleState { ok: true, extra: vExtra2, steps: [], state: vState2, env: resultEnv, nextLocal: 0 });
+    ensRs = ensSec.ruleState;
+    if !ensRs.ok { return badCallProof(ensRs.extra, ensRs.state); };
+    expExtra = ensRs.extra;
+    expSteps = ensRs.steps;
+    expState = exportContractDefs(ensRs.state, &entryDefs);
+    expState = exportContractDefs(expState, &ensSec.defs);
 
-    exportClauses = [];
-    if !hasHeld {
-        for cid in &reqClauses.items { exportClauses.push(cid); };
-    };
-    for cid in &ensClauses.items { exportClauses.push(cid); };
-    exported = defineContractClauses(penv, false, &resultEnv, &exportClauses, ensRes.extra, ensRes.steps, ensRes.state);
-    if !exported.ok { return badCallProof(exported.extra, exported.state); };
-    expExtra = exported.extra;
-    expSteps = exported.steps;
-    expState = exported.state;
-
-    // 8. Named function symbol, world-reader tag, and result step (Assign vs ApplyFresh).
+    // 7. Named function symbol, world-reader tag, and result step (Assign vs ApplyFresh).
     exactEqRes = maybeExactEqSteps(caller, dest, &snapRefs, expState);
     stCall = exactEqRes.state;
     vSym = validatorSymbol(&penv.checkToImpl, &callee.name);
@@ -2197,7 +2157,6 @@ fn directCall(
     allSteps = appendSteps(snapSteps, &postSteps);
     allSteps = appendSteps(allSteps, &sizedSteps);
     allSteps = appendSteps(allSteps, &reqSteps);
-    allSteps = appendSteps(allSteps, &defSteps);
     allSteps = appendSteps(allSteps, &variantSteps);
     allSteps = appendSteps(allSteps, &heldSteps);
     allSteps.push(resultStep);
