@@ -5,7 +5,7 @@ import mir::full::tokens { TokenSpan, appendTokensInto, argsEnd, decimalText, in
 import std::core::types { Option };
 import data::defs::defs { DefKind, LangItem, defCanonicalName, defNameByLangItem };
 import data::meta::meta { FnKind };
-import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, DispatchEdge, blanketIndexKey, boundCallOf, companionCheckOf, instanceAtListIndexed, concreteKey, nameOf, renderCopyType, copyHasBinding, copyLookup, copyLookupIndex, traitBaseOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned };
+import mir::copies::keys { CopyKey, CopyBinding, CopyInstance, CopyCx, CopyNeed, CopyShared, DispatchEdge, blanketIndexKey, boundCallOf, companionCheckOf, instanceAtListIndexed, concreteKey, nameOf, renderCopyType, copyHasBinding, copyLookup, copyLookupIndex, traitBaseOf, stripRegionsInKeyTy, stripRegionsInKeyTyOwned };
 import mir::copies::types { substituteArg };
 import mir::instances::names { instanceNameAt };
 import mir::mono::tokens { monoSizeName };
@@ -204,6 +204,38 @@ fn checkedClone(program: &FullProgram, ty: &List<Token>) -> String ~ {
                     if size(cl.bytes) > 0 { return cl; };
                 };
             };
+        };
+    };
+    return String::new();
+};
+fn checkedCloneIndexed(shared: &CopyShared, ty: &List<Token>) -> String ~ {
+    ownershipClone = (*shared).ownershipClone;
+    vOwners = (*shared).variantOwners;
+    owner = String::new();
+    if wordIs(ty, 0, "named") { owner = instanceNameAt(ty, 0); };
+    if wordIs(ty, 0, "variant") {
+        vName = textAt(ty, 1);
+        vi = vOwners.lookupIndex(&vName);
+        if vi >= 0 && vi < vOwners.size() { owner = clone(*vOwners.valueRefAt(vi)); };
+    };
+    if size(&owner.bytes) > 0 {
+        i0 = ownershipClone.lookupIndex(&owner);
+        if i0 >= 0 && i0 < ownershipClone.size() { return clone(*ownershipClone.valueRefAt(i0)); };
+    };
+    stripped = stripImplicitRegionArgsStringCow(&owner, true, true);
+    if stripped.isOwned() {
+        sv = stripped.asStr();
+        if !owner.eqStr(sv) {
+            sStr = sv.toString();
+            i1 = ownershipClone.lookupIndex(&sStr);
+            if i1 >= 0 && i1 < ownershipClone.size() { return clone(*ownershipClone.valueRefAt(i1)); };
+        };
+    };
+    if wordIs(ty, 0, "named") {
+        ob = textAt(ty, 1);
+        if owner.cmp(&ob) != 0 {
+            i2 = ownershipClone.lookupIndex(&ob);
+            if i2 >= 0 && i2 < ownershipClone.size() { return clone(*ownershipClone.valueRefAt(i2)); };
         };
     };
     return String::new();
@@ -1502,6 +1534,180 @@ fn traitClone(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, Strin
     };
     return callError("internal compiler error: a copy of ".concatString(&cx.copy).concatStr(" clones a ").concat(renderCopyType(&base)).concatStr(", which has no checked Clone"));
 };
+fn cloneTargetIndexed(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    return traitCloneIndexed(program, cx, constants, caller, ty, args, dest);
+};
+fn tupleElementwiseCloneIndexed(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>) -> CopyCall ~ {
+    k = integerAt(ty, 1).unwrapOr(0 - 1);
+    if k < 0 { return callError(String::fromStr("internal compiler error: malformed tuple type in Clone")); };
+    allNeeds = [];
+    allDispatch = [];
+    let noArgs: List<List<Token>> = [];
+    at = 2;
+    i = 0;
+    while i < k [{ affirm i >= 0; }] shrinks k - i {
+        if at >= size(ty) { return callError(String::fromStr("internal compiler error: malformed tuple type in Clone")); };
+        end = typeEnd(ty, at);
+        elem = sliceTokens(ty, at, end);
+        sub = cloneTargetIndexed(program, cx, constants, caller, &elem, &noArgs, Option::None);
+        if !sub.error.eqStr("") { return sub; };
+        for nd in &sub.needs { allNeeds.push(clone(nd)); };
+        for dp in &sub.dispatch { allDispatch.push(clone(dp)); };
+        at = end;
+        i = i + 1;
+    };
+    return CopyCall { target: CopyTarget::TupleClone, error: String::new(), needs: allNeeds, dispatch: allDispatch };
+};
+fn callingCheckIndexed(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    shared = cx.sh;
+    check = companionCheckOf((*shared).checkForImpl, callee);
+    if check is Option::Some {
+        cv = (check as Option::Some).value;
+        cIdx = HashMap::lookup((*shared).functions, &cv, 0 - 1);
+        if cIdx >= 0 && cIdx < size(&program.functions) {
+            if size(args) = 0 && dest is Option::None && !HashMap::contains((*shared).bounded, &cv) {
+                return resolved(CopyTarget::Named { name: cv, extras: [] });
+            };
+            return callingIndexed(program, cx, constants, caller, witness, &cv, cIdx, args, dest);
+        };
+    };
+    if callee.contains("::$const$") {
+        cIdx2 = HashMap::lookup((*shared).functions, callee, 0 - 1);
+        if cIdx2 >= 0 && cIdx2 < size(&program.functions) {
+            return callingIndexed(program, cx, constants, caller, witness, callee, cIdx2, args, dest);
+        };
+    };
+    return callError("internal compiler error: ".concatString(callee).concatStr(" has no check function, which a call through a bound in ").concat(&cx.copy).concatStr(" calls"));
+};
+fn callingIndexed(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, idx: Int, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    if idx < 0 || idx >= size(&program.functions) {
+        return callError("internal compiler error: ".concatString(callee).concatStr(", which a copy of ").concat(&cx.copy).concatStr(" calls, is not a function of the program"));
+    };
+    shared = cx.sh;
+    generic = get(program.functions, idx);
+    let sizes: List<CopyBinding> = [];
+    let types: List<CopyBinding> = [];
+    usedFastSig = false;
+    if size(args) = 0 && dest is Option::None {
+        fnSigs = (*shared).fnSigTypes;
+        sigIdx = fnSigs.lookupIndex(callee);
+        if sigIdx >= 0 && sigIdx < fnSigs.size() {
+            usedFastSig = true;
+            if witness is Option::Some {
+                wv = &(witness as Option::Some).value;
+                wSpan = spanAll(wv);
+                sigList = fnSigs.valueRefAt(sigIdx);
+                for si in 0..size(sigList) {
+                    if si < size(sigList) {
+                        pSpan = spanAll(get(sigList, si));
+                        if sameOwnerSpan(pSpan, wSpan) {
+                            sizes = matchBindingsSpan(sizes, pSpan, wSpan, true);
+                            types = matchBindingsSpan(types, pSpan, wSpan, false);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if !usedFastSig {
+        sizes = matchCallTypes(caller, generic, &witness, args, &dest, true);
+    };
+    extras = [];
+    for s in sizeParams(&generic.header) {
+        if !isRegionParamName(&s) && !isLifetimeParamName(&s) {
+            value = copyLookup(&sizes, &s);
+            if size(value) = 0 { return missingArg(cx, callee, String::fromStr("size"), &s); };
+            op = sizeOperand(constants, caller, &value);
+            if size(op) = 0 { return callError("internal compiler error: the size ".concatString(s).concatStr(" of ").concat(callee).concatStr(" is not known in ").concat(&cx.copy)); };
+            extras.push(op);
+        };
+    };
+    bounded = HashMap::lookup((*shared).bounded, callee, 0 - 1);
+    if bounded < 0 || bounded >= size(&program.bounded) { return resolved(CopyTarget::Named { name: clone(callee), extras: extras }); };
+    if !usedFastSig {
+        types = matchCallTypes(caller, generic, &witness, args, &dest, false);
+    };
+    if witness is Option::Some && !copyHasBinding(&types, "Self") {
+        types.push(CopyBinding { name: String::fromStr("Self"), tokens: unref(&(witness as Option::Some).value) });
+    };
+    genTps = typeParams(&generic.header);
+    if witness is Option::Some && (callee.contains(" for $blanket::") || callee.startsWith("<$blanket as ")) && size(&genTps) > 0 {
+        bSelfP = blanketSelfParamName(generic);
+        if size(&bSelfP.bytes) > 0 && !copyHasBinding(&types, bSelfP.asStr()) {
+            types.push(CopyBinding { name: bSelfP, tokens: unref(&(witness as Option::Some).value) });
+        };
+    };
+    tys = [];
+    for v in genTps {
+        ty = copyLookup(&types, &v);
+        if size(ty) = 0 { return missingArg(cx, callee, String::fromStr("type"), &v); };
+        tys.push(ty);
+    };
+    boundSizes = [];
+    boundedRecord = get(program.bounded, bounded);
+    for s in itemsAt(&boundedRecord.tokens, 2) {
+        if !isRegionParamName(&s) && !isLifetimeParamName(&s) {
+            value = copyLookup(&sizes, &s);
+            if !wordIs(&value, 0, "c") { return missingArg(cx, callee, String::fromStr("size"), &s); };
+            boundSizes.push(textAt(&value, 1));
+        };
+    };
+    normTys = [];
+    hasAssocC = size(&program.assocTypes) > 0;
+    for ti in 0..size(&tys) {
+        t = &get(tys, ti);
+        if hasAssocC {
+            tn = normalizeProjTypeWithSys(t, &program.assocTypes, (*shared).sysAlloc, 64);
+            normTys.push(stripRegionsInKeyTyOwned(tn));
+        } else {
+            normTys.push(stripRegionsInKeyTy(t));
+        };
+    };
+    return namedCopy(cx, CopyKey { defId: HashMap::lookup((*shared).fnDefs, callee, 0 - 1), function: clone(callee), types: normTys, sizes: boundSizes }, extras);
+};
+fn traitCloneIndexed(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, ty: &List<Token>, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
+    shared = cx.sh;
+    destIsNonRef = false;
+    if dest is Option::Some {
+        destTy = localType(caller, String::fromInt((dest as Option::Some).value));
+        if size(&destTy) > 0 && !isReference(&destTy) { destIsNonRef = true; };
+    };
+    provider = (*shared).cloneProvider;
+    if wordIs(ty, 0, "tuple") || (inlineClone(ty) && !(isSharedRefAt(ty, 0) && destIsNonRef)) {
+        if inlineClone(ty) { return resolved(CopyTarget::InlineCopy); };
+        if !(*provider).eqStr("") {
+            k = integerAt(ty, 1).unwrapOr(0 - 1);
+            if k >= 0 && k <= 4 {
+                tOwner = tupleOwnerKey(k);
+                callee = "<".concatString(&tOwner).concatStr(" as ").concat(provider).concatStr(">::clone");
+                if instanceAtListIndexed((*shared).instList, (*shared).instances, &callee) is Option::Some { return target(program, cx, constants, caller, &callee, args, dest); };
+                if HashMap::contains((*shared).functions, &callee) {
+                    return callingCheckIndexed(program, cx, constants, caller, Option::Some { value: clone(*ty) }, &callee, args, dest);
+                };
+            } else {
+                return tupleElementwiseCloneIndexed(program, cx, constants, caller, ty);
+            };
+        };
+    };
+    base = unref(ty);
+    if inlineClone(&base) { return resolved(CopyTarget::InlineCopy); };
+    callee = checkedCloneIndexed(shared, &base);
+    if wordIs(&base, 0, "array") && !(*provider).eqStr("") { callee = "<Array as ".concatString(provider).concatStr(">::clone"); };
+    if wordIs(&base, 0, "tuple") && !(*provider).eqStr("") {
+        k = integerAt(&base, 1).unwrapOr(0 - 1);
+        if k >= 0 && k <= 4 {
+            tOwner = tupleOwnerKey(k);
+            callee = "<".concatString(&tOwner).concatStr(" as ").concat(provider).concatStr(">::clone");
+        } else {
+            return tupleElementwiseCloneIndexed(program, cx, constants, caller, &base);
+        };
+    };
+    if !callee.eqStr("") && instanceAtListIndexed((*shared).instList, (*shared).instances, &callee) is Option::Some { return target(program, cx, constants, caller, &callee, args, dest); };
+    if !callee.eqStr("") && HashMap::contains((*shared).functions, &callee) {
+        return callingCheckIndexed(program, cx, constants, caller, Option::Some { value: clone(*ty) }, &callee, args, dest);
+    };
+    return callError("internal compiler error: a copy of ".concatString(&cx.copy).concatStr(" clones a ").concat(renderCopyType(&base)).concatStr(", which has no checked Clone"));
+};
 fn callingCheck(program: &FullProgram, cx: &CopyCx, constants: &HashMap<Int, String>, caller: &FullFunction, witness: Option<List<Token>>, callee: &String, args: &List<List<Token>>, dest: Option<Int>) -> CopyCall ~ {
     let noNamed: List<CopyBinding> = [];
     return callingCheckWithNamedSeeds(program, cx, constants, caller, witness, callee, args, dest, &noNamed);
@@ -1896,6 +2102,7 @@ fn callingWithAllSeeds(program: &FullProgram, cx: &CopyCx, constants: &HashMap<I
 };
 fn matchTy(pat: &List<Token>, actual: &List<Token>) -> List<CopyBinding> ~ { return matchBindingsSpan([], spanAll(pat), spanAll(actual), false); };
 fn matchSizes(pat: &List<Token>, actual: &List<Token>) -> List<CopyBinding> ~ { return matchBindingsSpan([], spanAll(pat), spanAll(actual), true); };
+fn matchPairedBindings(bs: List<CopyBinding>, pat: &List<Token>, actual: &List<Token>) -> List<CopyBinding> ~ { return matchBindingsSpan(bs, spanAll(pat), spanAll(actual), false); };
 fn matchSizeSpan<'a, 'b>(bs: List<CopyBinding>, pat: TokenSpan<'a>, p: Int, actual: TokenSpan<'b>, a: Int) -> List<CopyBinding> ~ {
     if !spanWordIs(pat, p, "p") { return bs; };
     ae = spanSizeEnd(actual, a);

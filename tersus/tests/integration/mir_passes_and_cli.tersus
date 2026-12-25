@@ -21,13 +21,13 @@ import data::ast::ast {
 };
 import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, renderTypeForName, sizeAt, tokenize, typeAt, typeNamedKey, stripImplicitRegionArgs, stripImplicitRegionArgsStringCow };
 import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
-import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defCoroDoneVariantName, defCoroFutureForFn, defCoroFutureForState, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsCoroFuture, defIsCoroState, defIsCoroType, defIsHiddenAsyncAssoc, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, defRecordAt, defTableHasCoroTypes, defTraitIndexMap, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, langItemTag, langTypeOf, modelTypeOf, wireRoles };
+import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defCoroDoneVariantName, defCoroFutureForFn, defCoroFutureForState, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsCoroFuture, defIsCoroState, defIsCoroType, defIsHiddenAsyncAssoc, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, defRecordAt, defTableHasCoroTypes, defTraitIndexMap, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, langItemTag, langTypeOf, modelTypeOf, registerMonoFnDef, wireRoles };
 import data::intrinsics::intrinsics {
     AstPrim, MirBinOp, MirIntrinsic, astPrimToMirBinOp, astPrimToMirIntrinsic,
     astRelIsEq, astRelIsOrd, astRelNegate, isGhostIntrinsic, isListMutationAstPrim, isMutatingAstPrim,
     isPureAstPrim, mirIntrinsicFromWord, mirIntrinsicNeedsLocalArg, mirIntrinsicWord, sameMirIntrinsic
 };
-import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
+import data::meta::meta { FnKind, LocalKind, MirAttr, SyntheticLocalTag, classifyLocalName, decodeLocalName, defaultFnMeta, hasMirAttr, isPackElementLocalName, isScopedLocalName, stripLocalPrefix };
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt, normalizeProjTypeWithSys };
 import mir::full::read { noFull, noFunction };
@@ -37,13 +37,13 @@ import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::mono::mono { monomorphize };
 import mir::mono::tokens { monoNamedName };
 import mir::mono::types { monoBuildDropCtx, monoDropSlotTag, monoEraseGenerics };
-import mir::copies::keys { CopyBinding, CopyCx, CopyShared, blanketIndexKey, sameTokens };
+import mir::copies::keys { CloneBoundFn, CopyBinding, CopyCx, CopyShared, blanketIndexKey, sameTokens };
 import mir::encode::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths, ruleProgramEnv };
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
 import mir::copies::calls { CopyTarget, boxedArray, cloneTarget, findBlanketTraitCallee, inlineClone };
 import mir::copies::finish { collectRefHoldingGenericFutures };
-import mir::copies::transform { opaqueType };
-import mir::copies::worklist { copySources, makeCopiesWithPolicy };
+import mir::copies::transform { opaqueType, transformFunction };
+import mir::copies::worklist { buildCloneBoundFns, buildFnSigTypesMap, buildOwnershipCloneMap, buildVariantOwnersMap, copySources, makeCopiesWithPolicy };
 import mir::reachability::prune { buildReachIndex, listImage, storageImagesWith };
 import mir::erase::erase { plainName };
 import mir::encode::wire { emptyBuildWithLocals, isSliceCloneFn, isSliceFromSeqFn, isSliceGetFn, ownSplitEnv, protocolStorageOf, storageOf };
@@ -1350,12 +1350,16 @@ fn testNamedCopies() -> String ~ {
     emptySys = String::new();
     boxNm = defNameByLangItem(&boxProg.defs, LangItem::Box);
     let emptyBlankets: HashMap<String, List<Int>> = HashMap::new();
+    let emptyCbfs: HashMap<String, CloneBoundFn> = HashMap::new();
+    let emptySigs: HashMap<String, List<List<Token>>> = HashMap::new();
     sh = CopyShared {
         named: &emptyNamed, defs: &boxProg.defs, instList: &boxProg.instances,
         instances: &emptyInts, boundCalls: &emptyInts,
         checkForImpl: &emptyNamed, fnDefs: &emptyInts, functions: &emptyInts, bounded: &emptyInts,
         traitImplFns: &emptyFns, traitDefs: &emptyInts, blanketFns: &emptyBlankets,
-        sysAlloc: &emptySys, boxName: &boxNm, regArity: &emptyInts
+        sysAlloc: &emptySys, boxName: &boxNm, regArity: &emptyInts,
+        cloneBoundFns: &emptyCbfs, ownershipClone: &emptyNamed, variantOwners: &emptyNamed,
+        fnSigTypes: &emptySigs, cloneProvider: &emptySys
     };
     cx = CopyCx {
         sh: &sh,
@@ -1410,6 +1414,264 @@ fn testNamedCopies() -> String ~ {
     ctVal = cloneTarget(&boxProg, &cx, &noConsts, &callerRef, &refC, &noArgs, Option::Some { value: 1 });
     if ctVal.target is CopyTarget::InlineCopy {
         return String::fromStr("cloneTarget falsely returned InlineCopy when dest is non-ref C");
+    };
+
+    return testM1CloneWorklist();
+};
+
+fn testM1CloneWorklist() -> String ~ {
+    baseDef = emptyDefEntry();
+    // 4. M1 general bounded-call element-Clone worklist rule: a user generic function with DefEntry
+    //    `clone_param(T)` called directly (no instance alias, not named listSliceCopy/listExtend)
+    //    must enqueue its concrete element Clone copy need for both `&List<T>` and direct `&T`,
+    //    and specialized copies must strip `clone_param` from both FnMeta.attrs and DefEntry.attrs.
+    userDupMeta = defaultFnMeta(FnKind::Fn);
+    userDupMeta.attrs = [MirAttr { name: String::fromStr("clone_param"), hasArg: true, arg: String::fromStr("T"), isStr: false }];
+    userDupFn = FullFunction {
+        defId: 2,
+        header: mirRow("function \"userDup\" params 1 1 returns some named \"MyList\" 1 type param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 1 1"),
+        meta: clone(userDupMeta), spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none named \"MyList\" 1 type param \"T\" type") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"xs\" ref named \"MyList\" 1 type param \"T\" type") }
+        ],
+        loops: [], blocks: []
+    };
+    userBorrowDupFn = FullFunction {
+        defId: 5,
+        header: mirRow("function \"userBorrowDup\" params 1 1 returns some param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 1 1"),
+        meta: clone(userDupMeta), spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none param \"T\" type") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"x\" ref param \"T\" type") }
+        ],
+        loops: [], blocks: []
+    };
+    userCbDupFn = FullFunction {
+        defId: 6,
+        header: mirRow("function \"userCbDup\" params 2 1 2 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 1 2"),
+        meta: userDupMeta, spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"cb\" fn 1 ref param \"T\" type int") },
+            FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 user some \"x\" ref param \"T\" type") }
+        ],
+        loops: [], blocks: []
+    };
+    wrapCloneImpl = FullFunction {
+        defId: 3,
+        header: mirRow("function \"<Wrap as Clone>::clone\" params 1 1 returns some named \"Wrap\" 1 type param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 1 1"),
+        meta: defaultFnMeta(FnKind::TraitImpl), spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none named \"Wrap\" 1 type param \"T\" type") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"self\" ref named \"Wrap\" 1 type param \"T\" type") }
+        ],
+        loops: [], blocks: []
+    };
+    wrapCloneCheck = FullFunction {
+        defId: 4,
+        header: mirRow("function \"Clone for Wrap::clone\" params 1 1 returns some named \"Wrap\" 1 type param \"T\" type sizeparams 0 typeparams 1 \"T\" borrowed 1 1"),
+        meta: defaultFnMeta(FnKind::TraitCheck), spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none named \"Wrap\" 1 type param \"T\" type") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"self\" ref named \"Wrap\" 1 type param \"T\" type") }
+        ],
+        loops: [], blocks: []
+    };
+    m1Caller = FullFunction {
+        defId: 0 - 1,
+        header: mirRow("function \"m1Caller\" params 1 1 returns some named \"MyList\" 1 type named \"Wrap\" 1 type int sizeparams 0 typeparams 0 borrowed 1 1"),
+        meta: defaultFnMeta(FnKind::Fn), spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none named \"MyList\" 1 type named \"Wrap\" 1 type int") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"xs\" ref named \"MyList\" 1 type named \"Wrap\" 1 type int") }
+        ],
+        loops: [],
+        blocks: [
+            FullBlock { id: 0, lines: [mirRow("call const fn \"userDup\" 1 copy 1 0 1")] },
+            FullBlock { id: 1, lines: [mirRow("return")] }
+        ]
+    };
+    m1RefCaller = FullFunction {
+        defId: 0 - 1,
+        header: mirRow("function \"m1RefCaller\" params 1 1 returns some named \"Wrap\" 1 type int sizeparams 0 typeparams 0 borrowed 1 1"),
+        meta: defaultFnMeta(FnKind::Fn), spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none named \"Wrap\" 1 type int") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"x\" ref named \"Wrap\" 1 type int") }
+        ],
+        loops: [],
+        blocks: [
+            FullBlock { id: 0, lines: [mirRow("call const fn \"userBorrowDup\" 1 copy 1 0 1")] },
+            FullBlock { id: 1, lines: [mirRow("return")] }
+        ]
+    };
+    m1CbCaller = FullFunction {
+        defId: 0 - 1,
+        header: mirRow("function \"m1CbCaller\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 1 2"),
+        meta: defaultFnMeta(FnKind::Fn), spec: [], env: [],
+        locals: [
+            FullRecord { name: String::fromStr("0"), defId: 0 - 1, tokens: mirRow("local 0 return none int") },
+            FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"cb\" fn 1 ref named \"Wrap\" 1 type int int") },
+            FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 2 user some \"x\" ref named \"Wrap\" 1 type int") }
+        ],
+        loops: [],
+        blocks: [
+            FullBlock { id: 0, lines: [mirRow("call const fn \"userCbDup\" 2 copy 1 copy 2 0 1")] },
+            FullBlock { id: 1, lines: [mirRow("return")] }
+        ]
+    };
+    m1Prog = noFull();
+    m1Prog.defs = [
+        DefEntry { id: 0, kind: DefKind::Trait, canonicalName: String::fromStr("Clone"), displayName: String::fromStr("Clone"), langItem: Option::Some { value: LangItem::Clone }, ..clone(baseDef) },
+        DefEntry { id: 1, kind: DefKind::Struct, canonicalName: String::fromStr("Wrap"), displayName: String::fromStr("Wrap"), ..clone(baseDef) },
+        DefEntry { id: 2, kind: DefKind::Fn, canonicalName: String::fromStr("userDup"), displayName: String::fromStr("userDup"), attrs: [MirAttr { name: String::fromStr("clone_param"), hasArg: true, arg: String::fromStr("T"), isStr: false }], isGeneric: true, ..clone(baseDef) },
+        DefEntry { id: 3, kind: DefKind::TraitImpl, canonicalName: String::fromStr("<Wrap as Clone>::clone"), displayName: String::fromStr("clone"), owner: 1, traitDef: 0, isGeneric: true, ..clone(baseDef) },
+        DefEntry { id: 4, kind: DefKind::TraitCheck, canonicalName: String::fromStr("Clone for Wrap::clone"), displayName: String::fromStr("clone"), owner: 1, traitDef: 0, targetDef: 3, isGeneric: true, ..clone(baseDef) },
+        DefEntry { id: 5, kind: DefKind::Fn, canonicalName: String::fromStr("userBorrowDup"), displayName: String::fromStr("userBorrowDup"), attrs: [MirAttr { name: String::fromStr("clone_param"), hasArg: true, arg: String::fromStr("T"), isStr: false }], isGeneric: true, ..clone(baseDef) },
+        DefEntry { id: 6, kind: DefKind::Fn, canonicalName: String::fromStr("userCbDup"), displayName: String::fromStr("userCbDup"), attrs: [MirAttr { name: String::fromStr("clone_param"), hasArg: true, arg: String::fromStr("T"), isStr: false }], isGeneric: true, ..clone(baseDef) }
+    ];
+    m1Prog.bounded = [
+        FullRecord { name: String::fromStr("userDup"), defId: 2, tokens: mirRow("bounded \"userDup\" 0 0 0 0") },
+        FullRecord { name: String::fromStr("Clone for Wrap::clone"), defId: 4, tokens: mirRow("bounded \"Clone for Wrap::clone\" 0 0 0 0") },
+        FullRecord { name: String::fromStr("userBorrowDup"), defId: 5, tokens: mirRow("bounded \"userBorrowDup\" 0 0 0 0") },
+        FullRecord { name: String::fromStr("userCbDup"), defId: 6, tokens: mirRow("bounded \"userCbDup\" 0 0 0 0") }
+    ];
+    m1Prog.ownership = [
+        FullRecord { name: String::fromStr("Wrap<Int>"), defId: 0 - 1, tokens: mirRow("owned \"Wrap<Int>\" \"\" \"\" \"\" \"Clone\" \"<Wrap as Clone>::clone\" \"\" \"\"") }
+    ];
+    m1Prog.checked = true;
+    m1Prog.functions = [clone(userDupFn), wrapCloneImpl, wrapCloneCheck, userBorrowDupFn, userCbDupFn];
+    let m1FnMap: HashMap<String, Int> = HashMap::new();
+    m1FnMap.insert(String::fromStr("userDup"), 0);
+    m1FnMap.insert(String::fromStr("<Wrap as Clone>::clone"), 1);
+    m1FnMap.insert(String::fromStr("Clone for Wrap::clone"), 2);
+    m1FnMap.insert(String::fromStr("userBorrowDup"), 3);
+    m1FnMap.insert(String::fromStr("userCbDup"), 4);
+    let m1BoundedMap: HashMap<String, Int> = HashMap::new();
+    m1BoundedMap.insert(String::fromStr("userDup"), 0);
+    m1BoundedMap.insert(String::fromStr("Clone for Wrap::clone"), 1);
+    m1BoundedMap.insert(String::fromStr("userBorrowDup"), 2);
+    m1BoundedMap.insert(String::fromStr("userCbDup"), 3);
+    let m1FnDefs: HashMap<String, Int> = HashMap::new();
+    m1FnDefs.insert(String::fromStr("userDup"), 2);
+    m1FnDefs.insert(String::fromStr("<Wrap as Clone>::clone"), 3);
+    m1FnDefs.insert(String::fromStr("Clone for Wrap::clone"), 4);
+    m1FnDefs.insert(String::fromStr("userBorrowDup"), 5);
+    m1FnDefs.insert(String::fromStr("userCbDup"), 6);
+    let m1CheckForImpl: HashMap<String, String> = HashMap::new();
+    m1CheckForImpl.insert(String::fromStr("<Wrap as Clone>::clone"), String::fromStr("Clone for Wrap::clone"));
+    let m1BoundCalls: HashMap<String, Int> = HashMap::new();
+    m1CloneProv = String::fromStr("Clone");
+    m1Cbfs = buildCloneBoundFns(&m1Prog, &m1FnMap, &m1BoundCalls, &m1FnDefs, &m1CloneProv);
+    m1OwnClone = buildOwnershipCloneMap(&m1Prog);
+    m1VarOwners = buildVariantOwnersMap(&m1Prog);
+    m1FnSigs = buildFnSigTypesMap(&m1Prog, &m1FnMap, &m1CheckForImpl);
+    let m1Named: HashMap<String, String> = HashMap::new();
+    let m1Insts: HashMap<String, Int> = HashMap::new();
+    let m1TraitImpls: List<Int> = [];
+    let m1TraitDefs: HashMap<String, Int> = HashMap::new();
+    let m1Blankets: HashMap<String, List<Int>> = HashMap::new();
+    let m1RegArity: HashMap<String, Int> = HashMap::new();
+    m1EmptyStr = String::new();
+    udKey = String::fromStr("userDup");
+    if !HashMap::contains(&m1Cbfs, &udKey) {
+        return String::fromStr("M1 buildCloneBoundFns failed to index userDup from DefEntry clone_param");
+    };
+    m1Sh = CopyShared {
+        named: &m1Named, defs: &m1Prog.defs, instList: &m1Prog.instances,
+        instances: &m1Insts, boundCalls: &m1BoundCalls,
+        checkForImpl: &m1CheckForImpl, fnDefs: &m1FnDefs, functions: &m1FnMap, bounded: &m1BoundedMap,
+        traitImplFns: &m1TraitImpls, traitDefs: &m1TraitDefs, blanketFns: &m1Blankets,
+        sysAlloc: &m1EmptyStr, boxName: &m1EmptyStr, regArity: &m1RegArity,
+        cloneBoundFns: &m1Cbfs, ownershipClone: &m1OwnClone, variantOwners: &m1VarOwners,
+        fnSigTypes: &m1FnSigs, cloneProvider: &m1CloneProv
+    };
+    m1Cx = CopyCx {
+        sh: &m1Sh,
+        types: [], sizes: [], lifted: HashMap::new(), copy: String::new(), chain: [],
+        blockTypes: HashMap::new(), localTypes: HashMap::new()
+    };
+    intToks = mirRow("int");
+    m1Res = transformFunction(&m1Prog, &m1Cx, m1Caller, []);
+    if !m1Res.error.eqStr("") {
+        return "M1 transformFunction failed on userDup<Wrap<Int>>: ".concatString(&m1Res.error);
+    };
+    foundWrapClone = false;
+    for nd in &m1Res.needs {
+        if nd.key.function.eqStr("Clone for Wrap::clone") && size(&nd.key.types) = 1 && get(&nd.key.types, 0) = intToks {
+            foundWrapClone = true;
+        };
+    };
+    if !foundWrapClone {
+        return String::fromStr("M1 general bounded-call rule did not enqueue Clone for Wrap::clone[Int] for userDup<Wrap<Int>>");
+    };
+    m1RefRes = transformFunction(&m1Prog, &m1Cx, m1RefCaller, []);
+    if !m1RefRes.error.eqStr("") {
+        return "M1 transformFunction failed on direct &T userBorrowDup<Wrap<Int>>: ".concatString(&m1RefRes.error);
+    };
+    foundRefWrapClone = false;
+    for nd in &m1RefRes.needs {
+        if nd.key.function.eqStr("Clone for Wrap::clone") && size(&nd.key.types) = 1 && get(&nd.key.types, 0) = intToks {
+            foundRefWrapClone = true;
+        };
+    };
+    if !foundRefWrapClone {
+        return String::fromStr("M1 direct-call &T matching did not unwrap both ref layers to enqueue Clone for Wrap::clone[Int]");
+    };
+    return testM1CbAndStripping(&m1Prog, &m1Cx, m1CbCaller, userDupFn, &m1FnDefs, &udKey, &intToks);
+};
+
+fn testM1CbAndStripping(
+    m1Prog: &FullProgram,
+    m1Cx: &CopyCx,
+    m1CbCaller: FullFunction,
+    userDupFn: FullFunction,
+    m1FnDefs: &HashMap<String, Int>,
+    udKey: &String,
+    intToks: &List<Token>
+) -> String ~ {
+    m1CbRes = transformFunction(m1Prog, m1Cx, m1CbCaller, []);
+    if !m1CbRes.error.eqStr("") {
+        return "M1 transformFunction failed on callback-first userCbDup<Wrap<Int>>: ".concatString(&m1CbRes.error);
+    };
+    foundCbWrapClone = false;
+    for nd in &m1CbRes.needs {
+        if nd.key.function.eqStr("Clone for Wrap::clone") && size(&nd.key.types) = 1 && get(&nd.key.types, 0) = *intToks {
+            foundCbWrapClone = true;
+        };
+    };
+    if !foundCbWrapClone {
+        return String::fromStr("M1 recursive paired ref matching did not enqueue Clone for Wrap::clone[Int] on callback-first fn(&T)");
+    };
+    baseDef = emptyDefEntry();
+    m1SpecCx = CopyCx { sh: (*m1Cx).sh, copy: String::fromStr("userDup[Int]"), types: [CopyBinding { name: String::fromStr("T"), tokens: clone(*intToks) }], sizes: [], lifted: HashMap::new(), chain: [], blockTypes: HashMap::new(), localTypes: HashMap::new() };
+    m1SpecRes = transformFunction(m1Prog, &m1SpecCx, userDupFn, []);
+    if !m1SpecRes.error.eqStr("") || hasMirAttr(&m1SpecRes.fun.meta.attrs, "clone_param") {
+        return String::fromStr("M1 specialized copy retained clone_param in FnMeta.attrs");
+    };
+    m1Defs = clone(m1Prog.defs);
+    m1DefIdx = clone(*m1FnDefs);
+    instInt = String::fromStr("userDup[Int]");
+    m1NewId = registerMonoFnDef(&mut m1Defs, &mut m1DefIdx, &instInt, udKey, DefKind::Fn);
+    if m1NewId < 0 || m1NewId >= size(&m1Defs) {
+        return String::fromStr("M1 registerMonoFnDef returned out-of-range id");
+    };
+    dNew = get(&m1Defs, m1NewId);
+    if hasMirAttr(&dNew.attrs, "clone_param") {
+        return String::fromStr("M1 registerMonoFnDef retained clone_param in new DefEntry.attrs");
+    };
+    existingId = size(&m1Defs);
+    instBool = String::fromStr("userDup[Bool]");
+    m1Defs.push(DefEntry { id: existingId, kind: DefKind::Fn, canonicalName: clone(instBool), displayName: clone(instBool), ..clone(baseDef) });
+    m1DefIdx.insert(clone(instBool), existingId);
+    m1ReplId = registerMonoFnDef(&mut m1Defs, &mut m1DefIdx, &instBool, udKey, DefKind::Fn);
+    if m1ReplId != existingId || m1ReplId < 0 || m1ReplId >= size(&m1Defs) {
+        return String::fromStr("M1 registerMonoFnDef returned wrong id on existing-def replacement");
+    };
+    dRepl = get(&m1Defs, m1ReplId);
+    if hasMirAttr(&dRepl.attrs, "clone_param") {
+        return String::fromStr("M1 registerMonoFnDef retained clone_param on existing-def replacement");
     };
 
     return String::new();
@@ -3328,7 +3590,9 @@ fn testPhase18b() -> String ~ {
         checkForImpl: &bSources.checkForImpl, fnDefs: &bSources.fnDefs,
         functions: &bSources.functions, bounded: &bSources.bounded,
         traitImplFns: &bSources.traitImplFns, traitDefs: &bSources.traitDefs, blanketFns: &bSources.blanketFns,
-        sysAlloc: &bSources.sysAlloc, boxName: &bSources.boxName, regArity: &bSources.regArity
+        sysAlloc: &bSources.sysAlloc, boxName: &bSources.boxName, regArity: &bSources.regArity,
+        cloneBoundFns: &bSources.cloneBoundFns, ownershipClone: &bSources.ownershipClone, variantOwners: &bSources.variantOwners,
+        fnSigTypes: &bSources.fnSigTypes, cloneProvider: &bSources.cloneProvider
     };
     bCx = CopyCx {
         sh: &bSh, types: [], sizes: [], lifted: HashMap::new(),

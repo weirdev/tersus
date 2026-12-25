@@ -2615,7 +2615,7 @@ use the compiler-owned unit contract described in [MIR.md](MIR.md).
   a full push grows the allocation with `Addr::resize`. The List Drop impl
   frees its live elements and allocation. Clones have independent storage.
 - **Box operations.** A scalar `Box<T>` has one runtime field, `addr`;
-  `boxNew` and `boxUnbox` allocate and take its value. Its Drop impl drops the
+  `Box::new` and `Box::unbox` (`@model(boxNew)` / `@model(boxUnbox)` on `Box<T, A>` in `std::core::types`) allocate and take its value. Its Drop impl drops the
   value and frees the slot. A Box of an array uses List storage:
   `BoxSlice::filled` and `BoxSlice::empty` delegate to `List` storage, and
   boxing/unboxing an inline array moves its elements into/out of that storage.
