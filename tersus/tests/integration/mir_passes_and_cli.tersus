@@ -19,7 +19,7 @@ import data::ast::ast {
     AstArgs, AstBody, AstBuiltin, AstExpression, AstName, AstNode, AstProof, AstProofs,
     AstRel, AstRule, AstStatement, AstStatements, AstValidation, AstValue, AstValueField, AstValueFields
 };
-import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, renderTypeForName, sizeAt, tokenize, typeAt, typeNamedKey, stripImplicitRegionArgs, stripImplicitRegionArgsStringCow };
+import data::codec::codec { GenericArg, Lifetime, Region, Size, Type, Token, pushIntDigits, renderTypeForName, sizeAt, tokenize, typeAt, typeNamedKey, stripImplicitRegionArgs, stripImplicitRegionArgsStringCow };
 import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, NativeValueShape, nativeCallShape };
 import data::defs::defs { DefEntry, DefKind, FnTraitKind, LangItem, defBaseAttrArg, defBaseDef, defCoroDoneVariantName, defCoroFutureForFn, defCoroFutureForState, defFlagsCovered, defFlagsFnKind, defFlagsGeneric, defFlagsGhost, defFlagsLangItem, defFlagsPackFull, defIdByName, defIsCoroFuture, defIsCoroState, defIsCoroType, defIsHiddenAsyncAssoc, defIsLocalCell, defLocalInvariantGenRole, defNameByLangItem, defRecordAt, defTableHasCoroTypes, defTraitIndexMap, emptyDefEntry, emptyLangItems, langItemCount, langItemFromTag, langItemRoleName, langItemTag, langTypeOf, modelTypeOf, registerMonoFnDef, wireRoles };
 import data::intrinsics::intrinsics {
@@ -69,7 +69,7 @@ import data::validator::verdict {
     limitHintsFromMask, limitHintsToMask, outcomeBlock, outcomeHintsMask, outcomeStep,
     outcomeToCode, parseVerdictInts
 };
-import compiler::os { ExecOut, Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
+import compiler::os { ExecOut, Worker, callE0Worker, callF0Worker, ensureDir, execMemfd, getCwd, getEnv, isFile, joinPath, monotonicMs, readFileAll, removeTree, splitLines, startWorker, trimAscii, writeFileMode };
 import compiler::handoff { parsePackageReplyTextWithIface };
 import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText, virtualStdMount, virtualStdPrefix };
 import std::async::block { blockOn };
@@ -3273,6 +3273,117 @@ fn buildInterfaceAstLines(nFields: Int) -> List<String> ~ {
     return lines;
 };
 
+// `tersus assumptions` lists the user's own assumptions: the entry module's, another module's of its package, another
+// package's and those of a package that is only named std, and none of the installed (trusted) std's.
+fn runAssumptions(binPath: &String, globals: List<String>, target: String, stdin: &String) -> ExecOut ~ {
+    args = globals;
+    args.push(String::fromStr("assumptions"));
+    args.push(target);
+    return execMemfd(binPath, &args, stdin, false);
+};
+// The `line L:C: Block::assumeRaw` lines of a source whose Block::assumeRaw calls each sit in a statement of its own line
+fn assumeRawLines(text: &String) -> String ~ {
+    out = String::new();
+    lines = splitLines(text);
+    for i in 0..size(&lines) {
+        ln = &get(lines, i);
+        if (*ln).contains("Block::assumeRaw(") {
+            col = 1;
+            indent = true;
+            for j in 0..size(&(*ln).bytes) {
+                if indent && toInt(get(&(*ln).bytes, j)) = 32 { col = col + 1; } else { indent = false; };
+            };
+            d0 = out.pushStrView("line ");
+            d1 = pushIntDigits(&mut out, i + 1);
+            d2 = out.pushStrView(":");
+            d3 = pushIntDigits(&mut out, col);
+            d4 = out.pushStrView(": Block::assumeRaw\n");
+        };
+    };
+    return out;
+};
+fn testUserAssumptions(binPath: &String, repo: &String, cacheDir: &String, workBase: &String) -> String ~ {
+    base = [String::fromStr("--repo-root"), clone(repo), String::fromStr("--cache-dir"), clone(cacheDir)];
+    rootSrc = String::fromStr("fn positive(n: Int) -> Int [{ }] [{ affirm return > 0; }] ~ {\n    if n > 0 { return n; };\n    assume false;\n    return 1;\n};\nx = positive(3);\nassume x = 3;\nreturn x;\n");
+    rRoot = runAssumptions(binPath, clone(base), String::fromStr("-"), &rootSrc);
+    if !rRoot.ok || rRoot.code != 0 || !rRoot.stdout.eqStr("line 3:5: assume\nline 7:1: assume\n") {
+        return "tersus assumptions did not list the entry module's assumes: ".concatString(&rRoot.stdout).concatStr(" / ").concat(&rRoot.stderr);
+    };
+
+    pidText = String::fromInt(id());
+    tsText = String::fromInt(monotonicMs());
+    dir = joinPath(workBase, "user-assumptions-".concatString(&pidText).concatStr("-").concat(&tsText));
+    appDir = joinPath(&dir, String::fromStr("app"));
+    utilDir = joinPath(&appDir, String::fromStr("util"));
+    vendorDir = joinPath(&dir, String::fromStr("vendor"));
+    fakeStdDir = joinPath(&dir, String::fromStr("fakestd"));
+    fakeFooDir = joinPath(&fakeStdDir, String::fromStr("foo"));
+    for d in [clone(dir), clone(appDir), clone(utilDir), clone(vendorDir), clone(fakeStdDir), clone(fakeFooDir)] { dD = ensureDir(&d); };
+    dW0 = writeFileMode(joinPath(&appDir, String::fromStr("package.tersus")), String::new(), 420);
+    dW1 = writeFileMode(joinPath(&utilDir, String::fromStr("util.tersus")), String::fromStr("axiom halfIsSmall(n) [{ affirm n >= 0; }] [{ affirm n / 2 <= n; }];\npub fn half(n: Int) -> Int [{ }] [{ affirm return >= 0; }] ~ {\n    assume n >= 0;\n    return n / 2;\n};\n"), 420);
+    dW2 = writeFileMode(joinPath(&vendorDir, String::fromStr("package.tersus")), String::new(), 420);
+    dW3 = writeFileMode(joinPath(&vendorDir, String::fromStr("vendor.tersus")), String::fromStr("pub fn positive(n: Int) -> Int [{ }] [{ affirm return > 0; }] ~ {\n    if n > 0 { return n; };\n    assume false;\n    return 1;\n};\n"), 420);
+    mainPath = joinPath(&appDir, String::fromStr("main.tersus"));
+    dW4 = writeFileMode(&mainPath, String::fromStr("import app::util { half };\nimport vendor { positive };\naxiom isFour(x) [{ }] [{ affirm x = 4; }];\nx = half(8);\nassume x = 4 && x > 0;\nreturn positive(x);\n"), 420);
+    dW5 = writeFileMode(joinPath(&fakeStdDir, String::fromStr("package.tersus")), String::fromStr("noPrelude = true;\n"), 420);
+    dW6 = writeFileMode(joinPath(&fakeFooDir, String::fromStr("foo.tersus")), String::fromStr("pub fn trustMe(x: Int) -> Int [{ }] [{ affirm return > 0; }] ~ {\n    assume x > 0;\n    return x;\n};\n"), 420);
+    vendAllocDir = joinPath(&dir, String::fromStr("vend/alloc"));
+    vendRoot = joinPath(&dir, String::fromStr("vend"));
+    dDv = ensureDir(&vendRoot);
+    dDa = ensureDir(&vendAllocDir);
+    dW8 = writeFileMode(joinPath(&dir, String::fromStr("vend/package.tersus")), String::fromStr("noPrelude = true;\n"), 420);
+    allocSrc = readFileAll(joinPath(repo, String::fromStr("lib/std/alloc/alloc.tersus")));
+    if !allocSrc.ok { dRm0 = removeTree(&dir, 8); return String::fromStr("could not read lib/std/alloc/alloc.tersus"); };
+    dW9 = writeFileMode(joinPath(&vendAllocDir, String::fromStr("alloc.tersus")), &allocSrc.value, 420);
+    vendMainPath = joinPath(&dir, String::fromStr("vend_main.tersus"));
+    dW10 = writeFileMode(&vendMainPath, String::fromStr("import vend::alloc { Arena };\nar = Arena::new(64);\nreturn 0;\n"), 420);
+    fakeMainPath = joinPath(&dir, String::fromStr("fake_main.tersus"));
+    dW7 = writeFileMode(&fakeMainPath, String::fromStr("import std::foo { trustMe };\nreturn trustMe(3);\n"), 420);
+    noStdin = String::new();
+
+    pkgArgs = clone(base);
+    pkgArgs.push(String::fromStr("--package-root"));
+    pkgArgs.push("vendor=".concatString(&vendorDir));
+    rPkg = runAssumptions(binPath, pkgArgs, clone(mainPath), &noStdin);
+    fakeArgs = clone(base);
+    fakeArgs.push(String::fromStr("--no-prelude"));
+    fakeArgs.push(String::fromStr("--package-root"));
+    fakeArgs.push("std=".concatString(&fakeStdDir));
+    rFake = runAssumptions(binPath, fakeArgs, clone(fakeMainPath), &noStdin);
+    vendArgs = clone(base);
+    vendArgs.push(String::fromStr("--package-root"));
+    vendDir = joinPath(&dir, String::fromStr("vend"));
+    vendArgs.push("vend=".concatString(&vendDir));
+    rVend = runAssumptions(binPath, vendArgs, clone(vendMainPath), &noStdin);
+    dRm = removeTree(&dir, 8);
+    if !rPkg.ok || rPkg.code != 0 || !rPkg.stdout.eqStr("line 1:1: axiom app::util::util::halfIsSmall\nline 3:5: assume\nline 3:5: assume\nline 3:1: axiom isFour\nline 5:1: assume\n") {
+        return "tersus assumptions did not list a package module's and another package's assumes: ".concatString(&rPkg.stdout).concatStr(" / ").concat(&rPkg.stderr);
+    };
+    if !rFake.ok || rFake.code != 0 || !rFake.stdout.eqStr("line 2:5: assume\n") {
+        return "tersus assumptions treated a package named std as the trusted std: ".concatString(&rFake.stdout).concatStr(" / ").concat(&rFake.stderr);
+    };
+
+    // (std::alloc copied into an ordinary package lists its Block::assumeRaw calls, each the tuple a `return` gives)
+    vendExpected = assumeRawLines(&allocSrc.value);
+    if !rVend.ok || rVend.code != 0 || rVend.stdout != vendExpected || size(&vendExpected.bytes) = 0 {
+        return "tersus assumptions did not list a copied std::alloc's Block::assumeRaw calls: ".concatString(&rVend.stdout).concatStr(" / ").concat(&rVend.stderr);
+    };
+    stdSrc = String::fromStr("import std::alloc { Arena };\nar = Arena::new(64);\nreturn 0;\n");
+    rStd = runAssumptions(binPath, clone(base), String::fromStr("-"), &stdSrc);
+    if !rStd.ok || rStd.code != 0 || !rStd.stdout.eqStr("No assumptions\n") {
+        return "tersus assumptions listed the installed std's Block::assumeRaw: ".concatString(&rStd.stdout).concatStr(" / ").concat(&rStd.stderr);
+    };
+    mirArgs = clone(base);
+    mirArgs.push(String::fromStr("mir"));
+    mirArgs.push(String::fromStr("--ghost-data"));
+    mirArgs.push(String::fromStr("-"));
+    rMir = execMemfd(binPath, &mirArgs, &stdSrc, false);
+    if !rMir.ok || rMir.code != 0 || !rMir.stdout.contains("\nassumes 0\ndata ") {
+        return "linking kept the installed std's assumptions in the linked assumes record: ".concatString(&rMir.stderr);
+    };
+    return String::new();
+};
+
 fn testPhase17b(e0: &Worker, binPath: &String, repo: &String, cacheDir: &String) -> String ~ {
     // 1. F7: MirIntrinsic::Trap wire token, lowering, verification, and exit status
     if !mirIntrinsicWord(MirIntrinsic::Trap).same("trap") {
@@ -4454,6 +4565,14 @@ fn testAll() -> Int ~ {
     if size(&p17bErr.bytes) > 0 {
         dc = e0.close();
         return fail(&p17bErr);
+    };
+
+    evTmpA = getEnv(String::fromStr("TMPDIR"));
+    workBaseA = if evTmpA.ok && size(&evTmpA.value.bytes) > 0 { evTmpA.value } else { clone(cacheDir) };
+    uaErr = testUserAssumptions(&tc.e0Path, &repo, &cacheDir, &workBaseA);
+    if size(&uaErr.bytes) > 0 {
+        dc = e0.close();
+        return fail(&uaErr);
     };
 
     p17aErr = testPhase17a(&e0);

@@ -24,9 +24,11 @@ import elaborate::loweriface { Src, collectImportedAsyncTraitStubs, collectImpor
 struct MirOut { pub ok: Bool, pub msg: String, pub lines: List<String>, pub payload: AstProgram };
 fn noMir(msg: String) -> MirOut ~ { return MirOut { ok: false, msg: msg, lines: [], payload: AstProgram { stage: String::fromStr("mir"), nodes: [], root: 0 } }; };
 
-struct LoweredUnit { pub ok: Bool, pub msg: String, pub ls: LowSt, pub baseNodes: List<AstNode>, pub names: List<String>, pub declared: List<String>, pub nested: List<String>, pub assumes: List<Int> };
+// (assumes: the payload node of each assumption; assumeTail: for each, whether the unit is the trusted std and the line
+// and column of its statement, as the `assumes` record ends)
+struct LoweredUnit { pub ok: Bool, pub msg: String, pub ls: LowSt, pub baseNodes: List<AstNode>, pub names: List<String>, pub declared: List<String>, pub nested: List<String>, pub assumes: List<Int>, pub assumeTail: String };
 fn noLoweredUnit(msg: String) -> LoweredUnit ~ {
-    return LoweredUnit { ok: false, msg: msg, ls: newLowSt(0, String::new()), baseNodes: [], names: [], declared: [], nested: [], assumes: [] };
+    return LoweredUnit { ok: false, msg: msg, ls: newLowSt(0, String::new()), baseNodes: [], names: [], declared: [], nested: [], assumes: [], assumeTail: String::new() };
 };
 
 fn noteFnName(used: &mut HashSet<String>, name: &String) -> Int ~ {
@@ -237,15 +239,25 @@ fn lowerUnitReadyWithSrc(out: &AstProgram, src: Src, table: &AstProgram, provide
         stmt = stmtAt(&src.nodes, s);
         if !(stmt is AstStatement::StructDef) && !(stmt is AstStatement::EnumDef) && !(stmt is AstStatement::GenericEnumDef) && !(stmt is AstStatement::TraitDef) { nested = lwDeclaredNames(&src.nodes, [s], nested); };
     };
-    assumesRaw = assumesIn(&src.nodes, &stmts, []);
+    assumesRaw = assumesIn(&src.nodes, &stmts, Span { line: 0, col: 0 }, []);
+    trusted = if ls.unitMeta.trustedStd { " 1" } else { " 0" };
     assumes = [];
+    assumeTail = String::new();
+    k = 0;
     for a in &assumesRaw {
-        if a >= 0 {
-            assumes.push(a);
+        if k = 0 {
+            if a < 0 {
+                ls = addNode(ls, AstNode::Statement { value: AstStatement::Return { e: 0 - 1 - a } });
+                assumes.push(ls.id);
+            } else {
+                assumes.push(a);
+            };
+            dT = assumeTail.pushStrView(trusted);
         } else {
-            ls = addNode(ls, AstNode::Statement { value: AstStatement::Return { e: 0 - 1 - a } });
-            assumes.push(ls.id);
+            dS = assumeTail.pushByte(toByte(32));
+            dN = pushIntDigits(&mut assumeTail, a);
         };
+        k = if k = 2 { 0 } else { k + 1 };
     };
     baseNodes = src.nodes;
     pn = mem::replace(&mut ls.pn, []);
@@ -255,7 +267,7 @@ fn lowerUnitReadyWithSrc(out: &AstProgram, src: Src, table: &AstProgram, provide
         pn = pn2;
         baseNodes.push(node);
     };
-    return LoweredUnit { ok: true, msg: String::new(), ls: ls, baseNodes: baseNodes, names: names, declared: sortedOutputNames(declared.elements()), nested: sortedOutputNames(nested.elements()), assumes: assumes };
+    return LoweredUnit { ok: true, msg: String::new(), ls: ls, baseNodes: baseNodes, names: names, declared: sortedOutputNames(declared.elements()), nested: sortedOutputNames(nested.elements()), assumes: assumes, assumeTail: assumeTail };
 };
 fn lowerUnitReady(out: &mut AstProgram, ifaces: &List<Arc<AstProgram>>, table: &AstProgram, providers: &LangProviders, unitKey: &String, ordinaryFrames: &List<String>, unitMeta: &UnitMeta) -> LoweredUnit ~ {
     problem = arenasProblem(out, ifaces, table);
@@ -284,7 +296,7 @@ fn lowerUnit(out: &mut AstProgram, ifaces: &List<Arc<AstProgram>>, table: &AstPr
     if !u.ok { return noMir(clone(u.msg)); };
     shared = sharedOf(&u.ls, &u.names);
     ud = buildUnitDefs(&u.ls, &u.names, providers);
-    return writeLoweredOutputInCtx(&u.ls, &u.names, &shared, &ud, &u.baseNodes, &u.declared, &u.nested, &u.assumes, templateFacts);
+    return writeLoweredOutputInCtx(&u.ls, &u.names, &shared, &ud, &u.baseNodes, &u.declared, &u.nested, &u.assumes, &u.assumeTail, templateFacts);
 };
 fn boundedOutLine(n: &String, b: &BoundedRec) -> String ~ {
     line = String::fromStr("bounded ");
@@ -330,7 +342,7 @@ fn taggedQuotedLine<'a>(tag: Str<'a>, n: &String) -> String ~ {
     return line;
 };
 // The joined nodes stay in the caller's region without choosing the output region for lines and payload.
-fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs, ud: &UnitDefs, nodes: &List<AstNode>, declared: &List<String>, nested: &List<String>, assumes: &List<Int>, templateFacts: &List<String>) -> MirOut ~ {
+fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs, ud: &UnitDefs, nodes: &List<AstNode>, declared: &List<String>, nested: &List<String>, assumes: &List<Int>, assumeTail: &String, templateFacts: &List<String>) -> MirOut ~ {
     initLines = List::withCapacity(size(&ud.defs) + size(names) * 64 + 64);
     initLines.push(String::fromStr(proofMirHeader()));
     o = Out { lines: initLines, payloads: [], bad: false };
@@ -392,6 +404,7 @@ fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs
         dA2 = pushIntDigits(&mut text, size(o.payloads));
         o = payloadRef(o, a);
     };
+    dA3 = text.pushStr(assumeTail);
     o = outLine(o, text);
     if o.bad { return noMir(String::fromStr("Lowering: a block holds a statement the function does not")); };
     return MirOut { ok: true, msg: String::new(), lines: o.lines, payload: reorderArenaFromRoots(nodes, &o.payloads, String::fromStr("mir")) };
@@ -406,7 +419,7 @@ fn lowerUnitAndPrintReady(u: LoweredUnit, providers: &LangProviders, templateFac
     with ar {
         shared = sharedOf(&u.ls, &u.names);
         ud = buildUnitDefs(&u.ls, &u.names, providers);
-        m = writeLoweredOutputInCtx(&u.ls, &u.names, &shared, &ud, &u.baseNodes, &u.declared, &u.nested, &u.assumes, templateFacts);
+        m = writeLoweredOutputInCtx(&u.ls, &u.names, &shared, &ud, &u.baseNodes, &u.declared, &u.nested, &u.assumes, &u.assumeTail, templateFacts);
         if !m.ok {
             d4 = "mir refused ".print();
             dQ4 = quote(&m.msg).print();
@@ -939,69 +952,233 @@ fn lwDefinedNames(src: &List<AstNode>, stmts: &List<Int>, out: HashSet<String>) 
     return out;
 };
 
-// Every assume of the statements, in order, dead code included (as their ValidationStatement records), and every
-// Block::assumeRaw or Block::assumeShared call among them
-fn assumesIn(src: &List<AstNode>, stmts: &List<Int>, out: List<Int>) -> List<Int> ~ {
+// Every assume statement, axiom and Block::assumeRaw or Block::assumeShared call of the statements, in order, dead code
+// included, each followed by the line and column of the last position mark before it (at, when there is none). An axiom
+// is its AxiomDef record, a call is -1 - e, and an assume is its first ValidationStatement record under its mark
+// (`assume a && b;` is lowered as one per conjunct).
+fn assumesIn(src: &List<AstNode>, stmts: &List<Int>, at: Span, out: List<Int>) -> List<Int> ~ {
+    cur = at;
+    assumedHere = false;
     for s in stmts {
         stmt = stmtAt(src, s);
+        if stmt is AstStatement::Mark {
+            mark = stmt as AstStatement::Mark;
+            cur = Span { line: mark.line, col: mark.col };
+            assumedHere = false;
+        };
+        isAssume = false;
         if stmt is AstStatement::ValidationStatement {
             v = nodeIn(src, (stmt as AstStatement::ValidationStatement).v);
-            if v is AstNode::Validation && (v as AstNode::Validation).value is AstValidation::Assume { out.push(s); };
+            isAssume = v is AstNode::Validation && (v as AstNode::Validation).value is AstValidation::Assume;
         };
-        f = definedFunction(src, clone(stmt));
-        if f >= 0 { out = assumesIn(src, bodyOf(src, f), out); } else {
-            for e in statementExpressions(&stmt) { out = assumesInExpression(src, e, out); };
+        if stmt is AstStatement::AxiomDef || (isAssume && !assumedHere) {
+            out.push(s); out.push(cur.line); out.push(cur.col);
+            if isAssume && cur.line > 0 { assumedHere = true; };
         };
-        if !(stmt is AstStatement::TraitDef) { for inner in innerStatements(src, &stmt) { out = assumesIn(src, [inner], out); }; };
+        // (a trait's default bodies are lowered, and listed, with each impl that takes them)
+        if !(stmt is AstStatement::TraitDef) {
+            f = definedFunction(src, clone(stmt));
+            if f >= 0 { out = assumesIn(src, bodyOf(src, f), cur, out); } else {
+                for e in assumeScanExpressions(src, &stmt) { out = assumesInExpression(src, e, cur, out); };
+            };
+            inner = assumeScanStatements(src, &stmt);
+            out = assumesIn(src, &inner, cur, out);
+        };
+    };
+    return out;
+};
+// The expressions a statement evaluates itself (assumesIn); every statement is named so a new one must say
+fn assumeScanExpressions(src: &List<AstNode>, stmt: &AstStatement) -> List<Int> ~ {
+    match stmt {
+        AstStatement::Assign { n: n, e: e } => { return [e]; },
+        AstStatement::AssignDeref { a: a, b: b } => { return [a, b]; },
+        AstStatement::Let { n: n, e: e } => { return [e]; },
+        AstStatement::Return { e: e } => { return [e]; },
+        AstStatement::If { e: e, a: a, b: b } => { return [e]; },
+        AstStatement::While { e: e, vs: vs, t: t, xs: xs } => { return [e]; },
+        AstStatement::PackLoop { i: i, a: a, p: p, lo: lo, hi: hi, take: take, inv: inv, xs: xs } => { return [lo, hi]; },
+        AstStatement::ImplConstDef { n: n, ty: ty, e: e } => { return [e]; },
+        AstStatement::ConstDef { n: n, ty: ty, e: e, isPub: isPub } => { return [e]; },
+        AstStatement::Match { subject: subject, arms: arms } => { return [subject]; },
+        AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { return [subject]; },
+        AstStatement::LetPattern { pattern: pattern, subject: subject } => { return [subject]; },
+        AstStatement::LetElse { pattern: pattern, subject: subject, otherwise: otherwise } => { return [subject]; },
+        AstStatement::WhileLet { pattern: pattern, subject: subject, vs: vs, t: t, xs: xs } => { return [subject]; },
+        AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => { return decisionTests(src, plan); },
+        AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { return decisionTests(src, plan); },
+        AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: vs, t: t, xs: xs } => { return decisionTests(src, plan); },
+        AstStatement::ValidationStatement { v: v } => { return []; },
+        AstStatement::StructDef { n: n, ps: ps, fs: fs, vs: vs } => { return []; },
+        AstStatement::EnumDef { n: n, vs: vs } => { return []; },
+        AstStatement::GenericEnumDef { n: n, ps: ps, vs: vs } => { return []; },
+        AstStatement::AxiomDef { n: n, ps: ps, ins: ins, outs: outs } => { return []; },
+        AstStatement::ProofDef { n: n, ps: ps, ins: ins, outs: outs, body: body } => { return []; },
+        AstStatement::Block { xs: xs } => { return []; },
+        AstStatement::TraitDef { n: n, ps: ps, supers: supers, fs: fs, items: items, fnKind: fnKind } => { return []; },
+        AstStatement::ImplDef { traitName: traitName, args: args, n: n, ty: ty, bs: bs, xs: xs } => { return []; },
+        AstStatement::BoundedDef { bs: bs, s: s } => { return []; },
+        AstStatement::Mark { line: line, col: col } => { return []; },
+        AstStatement::CopyDef { n: n } => { return []; },
+        AstStatement::LinearDef { n: n } => { return []; },
+        AstStatement::ExternDef { n: n, line: line, col: col } => { return []; },
+        AstStatement::DropDef { n: n } => { return []; },
+        AstStatement::GhostDef { n: n } => { return []; },
+        AstStatement::GhostFnDef { n: n } => { return []; },
+        AstStatement::Dissolve { n: n } => { return []; },
+        AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig, isBuiltin: isBuiltin } => { return []; },
+        AstStatement::AttrDef { attrs: attrs, s: s } => { return []; },
+        AstStatement::PredDef { n: n, ps: ps, vs: vs } => { return []; },
+        AstStatement::With { target: target, xs: xs } => { return []; },
+        AstStatement::WhereDef { wh: wh, s: s } => { return []; },
+        AstStatement::TraitTypeDef { n: n, ps: ps, bs: bs, wh: wh, defTy: defTy } => { return []; },
+        AstStatement::TraitConstDef { n: n, ty: ty, ins: ins, defExpr: defExpr } => { return []; },
+        AstStatement::ImplTypeDef { n: n, ps: ps, wh: wh, ty: ty } => { return []; },
+        AstStatement::Break => { return []; },
+        AstStatement::Continue => { return []; },
+        AstStatement::LoopStep { s: s } => { return []; },
+        AstStatement::ConstFnDef { n: n } => { return []; },
+        AstStatement::InvariantDef { atomic: atomic, shared: shared, n: n, ps: ps, state: state, ctx: ctx, ghosts: ghosts, inv: inv, step: step, hasStep: hasStep, monotonic: monotonic } => { return []; },
+    };
+};
+// The statements a statement holds (assumesIn); every statement is named so a new one must say
+fn assumeScanStatements(src: &List<AstNode>, stmt: &AstStatement) -> List<Int> ~ {
+    match stmt {
+        AstStatement::Block { xs: xs } => { return listItems(src, xs); },
+        AstStatement::If { e: e, a: a, b: b } => { return appendItems(listItems(src, a), src, b); },
+        AstStatement::While { e: e, vs: vs, t: t, xs: xs } => { return listItems(src, xs); },
+        AstStatement::ImplDef { traitName: traitName, args: args, n: n, ty: ty, bs: bs, xs: xs } => { return listItems(src, xs); },
+        AstStatement::BoundedDef { bs: bs, s: s } => { return [s]; },
+        AstStatement::AttrDef { attrs: attrs, s: s } => { return [s]; },
+        AstStatement::WhereDef { wh: wh, s: s } => { return [s]; },
+        AstStatement::LoopStep { s: s } => { return [s]; },
+        AstStatement::With { target: target, xs: xs } => { return listItems(src, xs); },
+        AstStatement::PackLoop { i: i, a: a, p: p, lo: lo, hi: hi, take: take, inv: inv, xs: xs } => { return listItems(src, xs); },
+        AstStatement::Match { subject: subject, arms: arms } => { return flatStmtArmBodies(src, arms); },
+        AstStatement::IfLet { subject: subject, pattern: pattern, yes: yes, no: no } => { return appendItems(listItems(src, yes), src, no); },
+        AstStatement::LetElse { pattern: pattern, subject: subject, otherwise: otherwise } => { return listItems(src, otherwise); },
+        AstStatement::WhileLet { pattern: pattern, subject: subject, vs: vs, t: t, xs: xs } => { return listItems(src, xs); },
+        AstStatement::MatchPlan { setup: setup, plan: plan, arms: arms, wrapped: wrapped } => { return appendItems(decisionBinds(src, plan, listItems(src, setup)), src, arms); },
+        AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { return appendItems(appendItems(decisionBinds(src, plan, listItems(src, setup)), src, otherwise), src, binders); },
+        AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: vs, t: t, xs: xs } => { return appendItems(appendItems(decisionBinds(src, plan, listItems(src, setup)), src, binders), src, xs); },
+        AstStatement::Assign { n: n, e: e } => { return []; },
+        AstStatement::AssignDeref { a: a, b: b } => { return []; },
+        AstStatement::Let { n: n, e: e } => { return []; },
+        AstStatement::Return { e: e } => { return []; },
+        AstStatement::ValidationStatement { v: v } => { return []; },
+        AstStatement::StructDef { n: n, ps: ps, fs: fs, vs: vs } => { return []; },
+        AstStatement::EnumDef { n: n, vs: vs } => { return []; },
+        AstStatement::GenericEnumDef { n: n, ps: ps, vs: vs } => { return []; },
+        AstStatement::AxiomDef { n: n, ps: ps, ins: ins, outs: outs } => { return []; },
+        AstStatement::ProofDef { n: n, ps: ps, ins: ins, outs: outs, body: body } => { return []; },
+        AstStatement::TraitDef { n: n, ps: ps, supers: supers, fs: fs, items: items, fnKind: fnKind } => { return []; },
+        AstStatement::Mark { line: line, col: col } => { return []; },
+        AstStatement::CopyDef { n: n } => { return []; },
+        AstStatement::LinearDef { n: n } => { return []; },
+        AstStatement::ExternDef { n: n, line: line, col: col } => { return []; },
+        AstStatement::DropDef { n: n } => { return []; },
+        AstStatement::GhostDef { n: n } => { return []; },
+        AstStatement::GhostFnDef { n: n } => { return []; },
+        AstStatement::Dissolve { n: n } => { return []; },
+        AstStatement::Instance { n: n, f: f, args: args, ps: ps, sig: sig, isBuiltin: isBuiltin } => { return []; },
+        AstStatement::PredDef { n: n, ps: ps, vs: vs } => { return []; },
+        AstStatement::TraitTypeDef { n: n, ps: ps, bs: bs, wh: wh, defTy: defTy } => { return []; },
+        AstStatement::TraitConstDef { n: n, ty: ty, ins: ins, defExpr: defExpr } => { return []; },
+        AstStatement::ImplTypeDef { n: n, ps: ps, wh: wh, ty: ty } => { return []; },
+        AstStatement::ImplConstDef { n: n, ty: ty, e: e } => { return []; },
+        AstStatement::ConstDef { n: n, ty: ty, e: e, isPub: isPub } => { return []; },
+        AstStatement::LetPattern { pattern: pattern, subject: subject } => { return []; },
+        AstStatement::Break => { return []; },
+        AstStatement::Continue => { return []; },
+        AstStatement::ConstFnDef { n: n } => { return []; },
+        AstStatement::InvariantDef { atomic: atomic, shared: shared, n: n, ps: ps, state: state, ctx: ctx, ghosts: ghosts, inv: inv, step: step, hasStep: hasStep, monotonic: monotonic } => { return []; },
+    };
+};
+fn appendItems(out: List<Int>, src: &List<AstNode>, list: Int) -> List<Int> ~ {
+    for s in listItems(src, list) { out.push(s); };
+    return out;
+};
+// The statements a decision plan binds, after out
+fn decisionBinds(src: &List<AstNode>, plan: Int, out: List<Int>) -> List<Int> ~ {
+    for sid in decisionSteps(src, plan) {
+        snd = nodeIn(src, sid);
+        if snd is AstNode::DecisionBind { out.push((snd as AstNode::DecisionBind).stmt); };
+    };
+    return out;
+};
+// The expressions a decision plan tests
+fn decisionTests(src: &List<AstNode>, plan: Int) -> List<Int> ~ {
+    out = [];
+    for sid in decisionSteps(src, plan) {
+        snd = nodeIn(src, sid);
+        if snd is AstNode::DecisionSwitch {
+            for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
+                cnd = nodeIn(src, cid);
+                if cnd is AstNode::DecisionCase { out.push((cnd as AstNode::DecisionCase).test); };
+            };
+        };
+    };
+    return out;
+};
+fn flatStmtArmBodies(src: &List<AstNode>, arms: Int) -> List<Int> ~ {
+    out = [];
+    at = arms;
+    while at >= 0 && at < size(src) [{ }] ~ {
+        arm = nodeIn(src, at);
+        if !(arm is AstNode::FlatStmtArm) { return out; };
+        out = appendItems(out, src, (arm as AstNode::FlatStmtArm).body);
+        at = (arm as AstNode::FlatStmtArm).tail;
+    };
+    return out;
+};
+fn flatExprArmBodies(src: &List<AstNode>, arms: Int) -> List<Int> ~ {
+    out = [];
+    at = arms;
+    while at >= 0 && at < size(src) [{ }] ~ {
+        arm = nodeIn(src, at);
+        if !(arm is AstNode::FlatExprArm) { return out; };
+        out.push((arm as AstNode::FlatExprArm).body);
+        at = (arm as AstNode::FlatExprArm).tail;
     };
     return out;
 };
 
-// (an assume inside an expression's block, a function value or a branch of an if expression)
-fn assumesInExpression(src: &List<AstNode>, e: Int, out: List<Int>) -> List<Int> ~ {
+// The assumptions of an expression and of the expressions and statements it holds; every expression is named so a new
+// one must say
+fn assumesInExpression(src: &List<AstNode>, e: Int, at: Span, out: List<Int>) -> List<Int> ~ {
     if !(nodeIn(src, e) is AstNode::Expression) { return out; };
     x = exprAt(src, e);
-    if x is AstExpression::Val {
-        v = (x as AstExpression::Val).v;
-        return assumesIn(src, bodyOf(src, v), out);
-    };
-    if x is AstExpression::F {
-        call = x as AstExpression::F;
-        // (a Block::assumeRaw or Block::assumeShared is trusted too: it is listed as the call, never as a proof; it is -1 - e)
-        if isBlockAssume(src, call.f) {
-            out.push(0 - 1 - e);
-        } else {
-            out = assumesInExpression(src, call.f, out);
-        };
-        for a in listItems(src, call.xs) { out = assumesInExpression(src, a, out); };
-        return out;
-    };
-    if x is AstExpression::IfExpr {
-        branch = x as AstExpression::IfExpr;
-        return assumesInExpression(src, branch.b, assumesInExpression(src, branch.a, assumesInExpression(src, branch.c, out)));
-    };
-    if x is AstExpression::BlockExpr {
-        block = x as AstExpression::BlockExpr;
-        return assumesInExpression(src, block.e, assumesIn(src, listItems(src, block.xs), out));
-    };
-    if x is AstExpression::MatchPlanExpr {
-        mp = x as AstExpression::MatchPlanExpr;
-        out = assumesIn(src, listItems(src, mp.setup), out);
-        for sid in decisionSteps(src, mp.plan) {
-            snd = nodeIn(src, sid);
-            if snd is AstNode::DecisionBind { out = assumesIn(src, [(snd as AstNode::DecisionBind).stmt], out); }
-            else if snd is AstNode::DecisionSwitch {
-                for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
-                    cnd = nodeIn(src, cid);
-                    if cnd is AstNode::DecisionCase { out = assumesInExpression(src, (cnd as AstNode::DecisionCase).test, out); };
-                };
+    match x {
+        AstExpression::Val { v: v } => { return assumesIn(src, bodyOf(src, v), at, out); },
+        AstExpression::F { f: f, xs: xs } => {
+            // (a Block::assumeRaw or Block::assumeShared is trusted too: it is listed as the call, never as a proof)
+            if isBlockAssume(src, f) {
+                out.push(0 - 1 - e); out.push(at.line); out.push(at.col);
+            } else {
+                out = assumesInExpression(src, f, at, out);
             };
-        };
-        for a in listItems(src, mp.arms) { out = assumesInExpression(src, a, out); };
-        return out;
+            return assumesInExpressions(src, listItems(src, xs), at, out);
+        },
+        AstExpression::MethodCall { target: target, method: method, args: args } => { return assumesInExpressions(src, listItems(src, args), at, assumesInExpression(src, target, at, out)); },
+        AstExpression::TupleLit { xs: xs } => { return assumesInExpressions(src, listItems(src, xs), at, out); },
+        AstExpression::TupleIndex { target: target, index: index } => { return assumesInExpression(src, target, at, out); },
+        AstExpression::IfExpr { c: c, a: a, b: b } => { return assumesInExpression(src, b, at, assumesInExpression(src, a, at, assumesInExpression(src, c, at, out))); },
+        AstExpression::BlockExpr { xs: xs, e: tail } => { return assumesInExpression(src, tail, at, assumesIn(src, listItems(src, xs), at, out)); },
+        AstExpression::Ascribed { e: inner, ty: ty } => { return assumesInExpression(src, inner, at, out); },
+        AstExpression::Rebind { e: inner, ty: ty, slots: slots } => { return assumesInExpression(src, inner, at, out); },
+        AstExpression::MatchExpr { subject: subject, arms: arms } => { return assumesInExpressions(src, flatExprArmBodies(src, arms), at, assumesInExpression(src, subject, at, out)); },
+        AstExpression::IfLetExpr { subject: subject, arm: arm, no: no } => { return assumesInExpression(src, no, at, assumesInExpressions(src, flatExprArmBodies(src, arm), at, assumesInExpression(src, subject, at, out))); },
+        AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => {
+            binds = decisionBinds(src, plan, listItems(src, setup));
+            out = assumesIn(src, &binds, at, out);
+            return assumesInExpressions(src, listItems(src, arms), at, assumesInExpressions(src, decisionTests(src, plan), at, out));
+        },
+        AstExpression::InvOpen { atomic: atomic, target: target, binders: binders, body: body } => { return assumesInExpression(src, body, at, assumesInExpression(src, target, at, out)); },
+        AstExpression::Var { n: n } => { return out; },
+        AstExpression::StringLit { v: v } => { return out; },
     };
-    if x is AstExpression::Ascribed { return assumesInExpression(src, (x as AstExpression::Ascribed).e, out); };
-    if x is AstExpression::Rebind { return assumesInExpression(src, (x as AstExpression::Rebind).e, out); };
+};
+fn assumesInExpressions(src: &List<AstNode>, es: List<Int>, at: Span, out: List<Int>) -> List<Int> ~ {
+    for e in &es { out = assumesInExpression(src, e, at, out); };
     return out;
 };
 fn isBlockAssume(src: &List<AstNode>, f: Int) -> Bool ~ {
@@ -1009,17 +1186,6 @@ fn isBlockAssume(src: &List<AstNode>, f: Int) -> Bool ~ {
     if b < 0 { return false; };
     bi = biOf(src, b);
     return bi.kind = 0 && astPrimIsBlockAssume(bi.prim);
-};
-
-// The expressions a statement evaluates itself, not those of the statements it holds
-fn statementExpressions(stmt: &AstStatement) -> List<Int> ~ {
-    if stmt is AstStatement::Assign { return [(stmt as AstStatement::Assign).e]; };
-    if stmt is AstStatement::Let { return [(stmt as AstStatement::Let).e]; };
-    if stmt is AstStatement::AssignDeref { return [(stmt as AstStatement::AssignDeref).a, (stmt as AstStatement::AssignDeref).b]; };
-    if stmt is AstStatement::Return { return [(stmt as AstStatement::Return).e]; };
-    if stmt is AstStatement::If { return [(stmt as AstStatement::If).e]; };
-    if stmt is AstStatement::While { return [(stmt as AstStatement::While).e]; };
-    return [];
 };
 
 struct Out { pub lines: List<String>, pub payloads: List<Int>, pub bad: Bool };

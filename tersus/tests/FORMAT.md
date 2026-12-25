@@ -40,7 +40,7 @@ then discard one newline.
 | `run-eq` | `tersus --freestanding-checked run <entry> <args>` | exit 0 and stdout equals `EXPECT` exactly |
 | `run-fail` | `tersus --freestanding-checked run <entry>` | non-zero exit and `EXPECT` is a substring of stderr |
 | `assumptions-eq` | `tersus assumptions <entry>` | stdout equals `EXPECT` |
-| `pkg-check-pass` / `pkg-check-fail` / `pkg-run-eq` | the same, over the `FILE` tree with `app/main.tersus` as the entry | as above |
+| `pkg-check-pass` / `pkg-check-fail` / `pkg-run-eq` / `pkg-assumptions-eq` | the same, over the `FILE` tree with `app/main.tersus` as the entry | as above |
 
 ## Options
 

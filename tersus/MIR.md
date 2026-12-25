@@ -583,7 +583,7 @@ drops N "x"...
 stubs N "x"...                         the imported functions seeded as stubs
 declared N "x"...                      the names the module declares at its top
 nested N "x"...                        the names it declares inside its functions
-assumes N P...                         each `assume`, `Block::assumeRaw` and `Block::assumeShared` in its statements
+assumes N P... (T LINE COLUMN)...      each `assume`, `axiom`, `Block::assumeRaw` and `Block::assumeShared` in its statements
 data N
 N lines of AST data, stage mir
 ```
@@ -632,8 +632,13 @@ functions at its top and in its impls, the names a package module's library
 units do not declare again (`PackageCompile.moduleDeclaredNames`); `nested`
 holds the structs, enums and traits declared inside its functions and blocks,
 which a single file's library units do not declare again either
-(`Compile.ownNames` is both). `assumes` holds every `assume`, `Block::assumeRaw`
-and `Block::assumeShared` in order, dead code included.
+(`Compile.ownNames` is both). `assumes` holds every `assume` statement (once for
+`assume a && b;`), `axiom`, `Block::assumeRaw` and `Block::assumeShared` call in
+order, in any statement or expression, dead code included: the N payloads, then for
+each assumption `T` (1 when the module was loaded from the trusted installed `std`
+root, 0 otherwise) and the line and column of the statement it is in (`0 0` when
+the module was parsed without positions). Linking keeps the root unit's assumptions and those of every other unit
+with `T` 0; `tersus assumptions` lists the linked entries with `T` 0.
 
 A count is nonnegative and no more than the tokens that follow it in its
 record. A local, a block, a line or column and an index are signed 64-bit
@@ -653,7 +658,7 @@ does for its payloads.
 | `ghost proof` | `ProofDef NAME PARAMS REQUIRES ENSURES BODY` |
 | `requires`, `ensures`, `invariant` (of a loop or a struct) | `Block STATEMENTS`, each a `ValidationStatement` |
 | `termination` | `While` with the condition `true` (`Val (VBool true)`), no invariant, the termination and no body |
-| `assumes` | `ValidationStatement (Assume PROOF)` for an `assume`; `Return CALL` for a `Block::assumeRaw` or `Block::assumeShared` call |
+| `assumes` | `ValidationStatement (Assume PROOF)` for an `assume`; `AxiomDef` for an `axiom`; `Return CALL` for a `Block::assumeRaw` or `Block::assumeShared` call |
 
 The reader refuses a payload of the wrong kind, an index with no payload, a
 payload referred to twice or not at all, a shared environment that does not
