@@ -370,7 +370,7 @@ Not every collection needs addresses. `Uninit<T>` is room for one `T` that may h
 - **`eval` needs a heap for `Addr`.** Addresses can be shared, so `MirEval` gets a store of allocations (a map from an allocation to its slots, with an address encoded as an allocation and an index) that the operations work on. It runs after ghost values are erased. It fails on a read of an empty or freed slot and on a double free, which a proved program cannot do, so on such a program it is a check of the assumptions. The older executor in `StdLib` refuses addresses. `Uninit` needs no heap: it is `VUninit (Maybe Value)`.
 - **MIR.** The operations are `ListOp`s (`AddrAlloc`, `AddrNull`, `AddrOffset`, `AddrCast`, `AddrToInt`, `AddrFromInt`, `AddrGet`, `AddrWrite`, `AddrTake`, `AddrDropValue`, `AddrDropRange`, `AddrResize`, `AddrFree`, and the `Uninit`, `replace` and tuple operations), with words in `MirData`. `Addr T`, `Block T`, `Uninit T` and tuple types are new `Type` constructors; a ghost local has a flag. The ghost operations (`Block::split`, `join`, `cast`, `assume`) erase to nothing.
 - **Native code.** An `Addr` is an `i64`. `alloc`, `resize` and `free` call the runtime's `allocate`, `reallocate` and `release`, so `TERSUS_CHECK` counts the blocks. `get`, `write` and `take` copy `size(T)` bytes at `p + i * size(T)`, `offset` adds `i * size(T)`, and `dropValue` and `dropRange` call the `drop$T` function the emitter makes for `T`. An `Uninit<T>` is laid out as a `T`, and dropping, copying and comparing it is nothing.
-- **The emitter, in step.** `lib/mir/emit/emit.tersus` gains the same cases, `lib/mir/mir_reader/mir_reader.tersus` reads the new words, and the bootstrap seed (`bootstrap/tersus.sha256`) is regenerated.
+- **The emitter, in step.** `lib/mir/emit/emit.tersus` gains the same cases, `lib/mir/reader/reader.tersus` reads the new words, and the bootstrap seed (`bootstrap/tersus.sha256`) is regenerated.
 
 ## Order of work
 
@@ -407,7 +407,7 @@ Built, as LANGUAGE.md (Tuples, Addresses and permissions, Linear types, Uninit, 
 1. **Tuples**: `(A, B)`, `(a, b)`, `t.0` and `(a, b) = e;`. Tuples are a first-class built-in product type (`Type::TTuple(List<Type>)`) with `MakeTuple`, `TupleIndex(Int)`, `TakeTupleIndex`, and `RefStep::TupleIndex` across the AST, elaborator, MIR, ghost erasure, validator encoder, ownership pass, and LLVM emitter (arbitrary arity, C-struct layout, no synthetic `TupleN` structs).
 2. **Linear types**: `linear struct` and `linear enum`, and every permission, struct or tuple that holds one, and `Uninit` of a value that owns something. `MirMoves` follows the places that hold a linear value along every path and reports one that is still held at a return or when its local is given another value. A linear value is used by giving it on, or by a function of its own impl that takes it apart (reads a field, or matches it); a linear type has no `Clone` or `Copy`, and is in no list, array, Box, function value or type parameter.
 3. **`Uninit<T>` and `replace`**: `Uninit::empty`, `new`, `get`, `take` and `discard`, `filled(u)` and `at(u)` in proofs, `Array::uninit(n)`, and `replace(a, i, x)` on a list or an array (the element is copied out, then `set`). Natively an `Uninit<T>` is a `T` (the ghost erasure makes it one, before native code), an empty one its bytes cleared.
-4. **Ghost values**, by type: a value is ghost when its type is `Block<T>` (or a struct made only of them, as the tuple `Block::split` gives). `ghost` before a parameter, a field or a part of a tuple is checked to be before such a type. The ghost erasure (`lib/mir/mir_erase/mir_erase.tersus`, run by `MirHousekeeping`) runs after `validateProgram` and before everything else, as written above, and also checks that `Block::cast` is between slots laid out alike.
+4. **Ghost values**, by type: a value is ghost when its type is `Block<T>` (or a struct made only of them, as the tuple `Block::split` gives). `ghost` before a parameter, a field or a part of a tuple is checked to be before such a type. The ghost erasure (`lib/mir/erase/erase.tersus`, dispatched via `lib/mir/emit/emit.tersus`) runs after validation and before ownership/emission, as written above, and also checks that `Block::cast` is between slots laid out alike.
 5. **Layout in bytes**: `Byte` and `Bool` are 8 bits, the fixed-width integers `I8`, `I16`, `I32`, `U16` and `U32` exist (with `I32::from` and the others, and `toInt` to widen), structs use C's rules, an enum is a `U32` tag and its variant, and arrays are their elements (`Mir.layoutOf`, `Mir.fieldOffsets`). In both emitters a number is an `i64` in a register and its own width in memory; the runtime's descriptors hold a size in bytes and each field's offset, and `tersus_drop`, `tersus_clone`, `tersus_equal` and `tersus_print` walk values by them. The array that a frame can hold is still counted in words (8192), not in bytes.
 6. **`Addr<T>` and `Block<T>`**: the types, every operation of the tables above, the ghost functions, `Block::split`, `join`, `cast` and `assume`, the heap in `MirEval`, both emitters (an address is an `i64`) and the runtime (`tersus_addr_alloc`, `tersus_addr_resize`, `tersus_addr_free`, `tersus_drop_slots`), and `examples/addresses.tersus` with a buffer, a `Vec<T>` (`examples/vec.tersus` on an address), a buffer split between two functions and an arena-linked list, all proved; `TestPointers` has a rejected program for each contract.
 7. **Assumptions**: `assume e;`, `Block::assumeRaw`, `extern fn` (a function of C with no body: native code declares and calls it, `eval` refuses to, and its contract is assumed) and `tersus assumptions`.
@@ -423,30 +423,23 @@ Where the built form differs from the text above:
 - **Facts with a `forall` are not kept where two paths meet**, so a function that changes a block in one branch of an `if` returns there (as `Vec::push` does), and a loop that changes a block names what it keeps of the first one with `define` (`define o = origin(b);`), which can read what the validator knows of a permission.
 - **An `extern fn`** takes and gives an `Int`, a `Byte`, a `Bool`, an address and permissions (which are not given to C), as 64-bit words: what the C function is given and gives must fit that.
 
-The native storage helpers (`std::lists` and `std::box`, the temporary
-storage-operation hooks) are modules of the package `std`, introduced only after
-user validation. They import the physical layouts from `std::core::types`, which
-owns the List and Box structs and their drops, and are linked by unit identity, never
-concatenated with user source or merged with a left-biased function map. The
-phase and proof boundary is described in
-[MIR.md](MIR.md#canonical-names-and-linking-packages).
+The storage helpers live in `std::core::storage` (`lib/std/core/storage.tersus`) alongside the `List<T, A>` and `Box<T, A>` structs, physical invariants, and `Drop` impls in `std::core::types` (`lib/std/core/types.tersus`). List literals and container operations lower directly during elaboration via `@lang(...)` and `@model(...)` attributes (see item 12 below and [MIR.md](MIR.md#canonical-names-and-linking-packages)).
 
-8. **List storage on an address**: `lib/std/core/types.tersus` owns `List<T>` and its
-physical invariant; `lib/std/lists/lists.tersus` imports it and provides the native
-helpers. Runtime fields remain the address, count and room, in that order.
+8. **List storage on an address**: `lib/std/core/types.tersus` owns `List<T, A>` and its
+physical invariant; `lib/std/core/storage.tersus` (`std::core::storage`) imports it and provides the `@model(...)`
+storage helpers. Runtime fields remain the address, count and room, in that order.
 Set and pop drop their removed element, and a full push resizes the allocation.
 The native Drop impl frees live elements and memory. A helper that reuses a
 List's memory takes it apart so its old Drop impl does not free that memory.
 
 9. **Drops (step 26)**: `impl Drop for T { fn drop(self: Self) -> Int ... }` (the trait is `Drop` of `lib/std/core/ownership.tersus`), which settles decision 1: the drop takes `Self`, so it can use the permission, and the fields are freed by the runtime after it, which frees only what they own (an `Addr` owns nothing). A type with a drop is not linear (`MirMoves`), a value is taken apart without its drop by `T { f: x, ... } = v;` (`GhostDissolve` in the MIR, which clears the value's bytes in native code), a permission is not moved out of a value with a drop by a field read, and a drop is not called by the program. Only the value a drop is given has permissions to use up, each once: a permission in any other value that is lent (`&T`) is lent on, never used up. Any non-`Copy`, non-`linear` struct or enum may implement `Drop` (it need not hold a permission): the ownership pass drops a local only where the flow of the program leaves it holding a value, under a flag local where the paths differ, and a value that was taken apart is dissolved with no drop emitted. `MirMono` makes the drop of each instance of a generic type (`<Vec<Int> as Drop>::drop`), `needsDrop` is true for a type with a drop, and the descriptor of a struct or an enum has the address of its drop, which `tersus_drop` calls before it walks the fields (both emitters). `examples/drops.tersus` is a `Vec<T>` with a drop, in a struct and in a list.
 
-10. **Box storage on an address**: `lib/std/box/box.tersus` imports the `Box<T>`
-layout and invariant from `std::core::types`. Native `boxNew` and `boxUnbox` allocate
-and take one filled slot; the Drop impl drops its value and frees the slot.
-Fields, variant tests and casts still read through its only runtime word,
-`addr`. A Box of an array uses List storage (`listFilled` for `Array::boxed`,
-with inline array boxing/unboxing moving elements into/out of the allocation).
-The layouts, printing, cloning and ownership rules are unchanged; the storage types carry core's canonical names
+10. **Box storage on an address**: `lib/std/core/types.tersus` owns `Box<T, A>`, its
+layout, invariant, `Drop` impl, and `@model(boxNew)`/`@model(boxUnbox)` (`Box::new` and `Box::unbox`),
+which allocate and take one filled slot; the Drop impl drops its value and frees the slot.
+Fields, variant tests and casts read through `Box<T, A>`'s `Deref` impl over its only runtime word,
+`addr`. `BoxSlice<T>` (`lib/std/slice/slice.tersus`) wraps `List<T>` storage for runtime-sized heap arrays.
+The storage types carry core's canonical names
 (`std$core$types$List`, `std$core$types$Box`).
 
 11. **The deref and the traits of a list (step 29, part of the language items)**: the look-through is now a general rule. `@lang("deref") trait Deref { type Target; fn deref(self: &Self) -> &Self::Target from self }` and `@lang("deref_mut") trait DerefMut: Deref { fn derefMut(self: &mut Self) -> &mut Self::Target from self }` live in `lib/std/core/ownership.tersus`. `Box<T, a>` implements `Deref` (`type Target = T;`) directly in `lib/std/core/types.tersus` via `Addr::getRef(self.addr, 0, self.blk)`, and all `Box`-only auto-deref bypasses (`isBoxTy` field/deref overrides and `field != "addr" && field != "blk"`) are gone: visible inherent fields resolve first, and otherwise auto-deref steps through `Deref` (and `&mut *w` through `DerefMut`). Likewise, `@lang("sequence") trait Sequence { type Elem; ... }` and `@lang("growable") trait Growable: Sequence` dispatch through ordinary trait impls in `lib/std/ops/ops.tersus` with no `$builtin` stub interception. Any user-defined struct implementing `@lang("drop")` consumes its linear `Block<T>` fields in `Drop::drop` uniformly with `List` and `Box`.
