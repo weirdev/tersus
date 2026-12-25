@@ -1847,7 +1847,7 @@ define s = size(xs);
 affirm s > 0;
 ```
 
-Proof variables are especially useful in function contracts, where they can be exported from input or output validation sections.
+Proof variables are especially useful in function contracts, where they can be exported from input or output validation sections. A contract `define` may not collide with `return`, a function parameter, another non-function binding already in contract scope, or an earlier contract `define` of the same function. Contract `define` clauses are checked in clause order (earlier `affirm` and `rewrite` clauses are in scope; later clauses are not): callers must prove every input `define` well-defined (such as nonzero divisors for `/` and `%`, bounds, and callee preconditions), and providers must prove every output `define` well-defined on every normal return, even when no later `affirm` references that name.
 
 ### `rewrite`
 
@@ -1936,9 +1936,9 @@ fn add1(i: Int) -> Int [{}] [{
 
 A caller knows a function by its contracts alone. The validator does not read the body of a callee for facts, and it does not run a callee when the arguments are known, so `fn id(n: Int) -> Int { return n; }` promises nothing and `x = id(3); affirm x = 3;` is refused until `id` says `affirm return = n;`. The body is checked against the contracts once, where the function is defined, and can change without changing which callers are valid. (The builtins are the exception: their contracts are in the standard library, and a builtin on known values is evaluated.)
 
-Input contracts are checked at call sites before the function body's exported proofs are instantiated. They are also assumed while validating the function body.
+Input contracts are checked at call sites before the function body's exported proofs are instantiated. They are also assumed while validating the function body. Any `define` in an input contract is evaluated once on the entry argument values (before any `&mut` parameter updates and isolated from the caller's ambient proof definitions).
 
-Output contracts are validated after the body has been validated. Proofs involving argument names, `return`, and proof variables defined in the input or output contract can be exported to callers.
+Output contracts are validated on every normal return after the body has been validated. Proofs involving argument names, `return`, and proof variables defined in the input or output contract can be exported to callers. Inside the function body, entry contract definitions begin in ordinary lexical scope and may be shadowed locally by a body `define` or a nested call's exported `define` for subsequent body statements, but output contract checks always read the immutable entry contract definitions rather than body-mutated exports. At direct call sites, output contracts likewise see the callee's saved entry definitions alongside post-call `&mut` values, `old(...)` snapshots, and `return`, and on normal return the callee's entry and output definitions are exported to the caller without replaying entry expressions in the post-call environment or disturbing unrelated caller exports.
 
 Example:
 
