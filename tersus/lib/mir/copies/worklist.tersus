@@ -1,5 +1,5 @@
 import std::core::types { Option };
-import std::core::storage { listPopValue };
+import std::core::storage { listPopValue, listReplace };
 import data::ast::ast { AstNode, AstStatement, AstValidation };
 import data::codec::codec { Token, parseInt, utf8Point, isRegionParamName, isLifetimeParamName, isInterfaceParamName, pushIntDigits, stripImplicitRegionArgsStringCow };
 import data::intrinsics::intrinsics { mirIntrinsicFromWord, isWorldReaderIntrinsic };
@@ -22,7 +22,7 @@ import mir::copies::keys { CloneBoundFn, CopyBinding, CopyInstance, CopyKey, bou
 import mir::copies::keys { CopiesResult, CopyAncestor, CopyCx, CopyMade, CopyNeed, CopyShared, DispatchEdge, appendDispatch, blanketIndexKey, copyFind };
 import mir::copies::transform { ForwardedBoundCall, ResolvedGhostCalls, isForbiddenBoundTraitArgByte, plainCopyHeader, resolveGhostBoundCalls, trailingRegionGenericArity, transformFunction, transformGhostContractFunction };
 import mir::copies::finish { finishCopies, finishIndex, retained, usedNames };
-import mir::copies::frame { frameRefusal };
+import mir::copies::frame { frameRefusal, frameRefusalLocals };
 import mir::copies::keys { copyGround, copyMentionsPack, sameCopyType };
 import mir::copies::types { collectRenames, substituteArg, substituteType };
 import mir::copies::termination { checkCopyTermination, divergingCopies, hasMayDiverge };
@@ -2124,11 +2124,12 @@ fn transformLiftedCopies(program: &FullProgram, expanded: &FullProgram, sources:
     return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, error: String::new() };
 };
 fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &CopySources, cx: &CopyCx, key: &CopyKey, lifted: &List<String>, body: FullFunction, arena: List<AstNode>) -> CopyStep ~ {
-    result = transformFunction(expanded, cx, clone(body), arena);
+    origLocals = clone(body.locals);
+    result = transformFunction(expanded, cx, body, arena);
     if !result.error.eqStr("") { return failedCopyStep(program, result.error); };
     liftedDone = transformLiftedCopies(program, expanded, sources, cx, &key.function, lifted, result.arena, result.needs);
     if !liftedDone.error.eqStr("") { return failedCopyStep(program, liftedDone.error); };
-    error = frameRefusal(program, &key.function, &cx.copy, &body, &result.fun);
+    error = frameRefusalLocals(program, &key.function, &cx.copy, &origLocals, &result.fun);
     if !error.eqStr("") { return failedCopyStep(program, error); };
     for i in 0..size(liftedDone.funs) {
         error = frameRefusal(program, &key.function, &cx.copy, get(&program.functions, get(&liftedDone.originals, i)), get(&liftedDone.funs, i));
@@ -2143,12 +2144,15 @@ fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &
     };
     facts = copyBodyFacts(program, sources, cx, key, lifted, needs);
     if !facts.error.eqStr("") { return failedCopyStep(program, facts.error); };
-    copyMeta = FnMeta { isCopy: true, ..clone(result.fun.meta) };
-    copyFun = FullFunction { meta: copyMeta, ..result.fun };
-    liftedFuns = [];
-    for lf in &liftedDone.funs {
-        lm = FnMeta { isCopy: true, ..clone(lf.meta) };
-        liftedFuns.push(FullFunction { meta: lm, ..clone(lf) });
+    copyFun = result.fun;
+    copyFun.meta.isCopy = true;
+    liftedFuns = liftedDone.funs;
+    li = 0;
+    while li < size(&liftedFuns) [{ affirm li >= 0; }] ~ {
+        (liftedFuns, lf) = listReplace(liftedFuns, li, noFunction());
+        lf.meta.isCopy = true;
+        liftedFuns.set(li, lf);
+        li = li + 1;
     };
     implCopyName = String::new();
     origDefId = if key.defId >= 0 { key.defId } else { HashMap::lookup(&sources.fnDefs, &key.function, 0 - 1) };
@@ -2471,24 +2475,46 @@ fn mergeOwnershipRows(existing: &List<Token>, candidate: &List<Token>) -> List<T
     };
     return out;
 };
+fn ownershipNeedsMerge(existing: &List<Token>, candidate: &List<Token>) -> Bool ~ {
+    if size(existing) != 9 || size(candidate) != 9 { return false; };
+    if textStrAt(existing, 2).isEmpty() && !textStrAt(candidate, 2).isEmpty() { return true; };
+    if textStrAt(existing, 6).isEmpty() && !textStrAt(candidate, 6).isEmpty() { return true; };
+    return false;
+};
+fn copyNeedKeyAt(queue: &List<CopyNeed>, i: Int) -> String [{ affirm i >= 0; affirm i < size(queue); }] [{ }] ~ {
+    nr = &get(queue, i);
+    return copyKeyId(&(*nr).key);
+};
+fn copyOneAt(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, queue: &List<CopyNeed>, i: Int, arena: List<AstNode>, elideCache: &mut HashMap<String, GhostElideInfo>, ngCache: &mut HashSet<String>) -> CopyStep [{ affirm i >= 0; affirm i < size(queue); }] [{ }] ~ {
+    nr = &get(queue, i);
+    return copyOne(program, library, sources, named, instMap, retainedSet, invGenerics, nr, arena, elideCache, ngCache);
+};
+fn checkAndMergeFactAt(facts: &mut List<FullRecord>, at: Int, row: &FullRecord) -> Bool writes(facts) [{ affirm at >= 0; affirm at < size(*facts); }] [{ }] ~ {
+    ex = &get(*facts, at);
+    if !ownershipRowsAgree(&(*ex).tokens, &row.tokens) { return false; };
+    if ownershipNeedsMerge(&(*ex).tokens, &row.tokens) {
+        merged = mergeOwnershipRows(&(*ex).tokens, &row.tokens);
+        eName = clone((*ex).name);
+        eDefId = (*ex).defId;
+        (*facts).set(at, FullRecord { name: eName, defId: eDefId, tokens: merged });
+    };
+    return true;
+};
 fn buildCopiesMore(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, queue: List<CopyNeed>, done: HashSet<String>, facts: List<FullRecord>, factIdx: HashMap<String, Int>, made: List<CopyMade>, dispatch: List<DispatchEdge>, arena: List<AstNode>, elideCache: HashMap<String, GhostElideInfo>, ngCache: HashSet<String>) -> CopyBuild ~ {
     i = 0;
-    while i < size(queue) ~ {
-        need = clone(get(&queue, i)); i = i + 1;
-        kid = copyKeyId(&need.key);
+    while i < size(queue) [{ affirm i >= 0; }] ~ {
+        kid = copyNeedKeyAt(&queue, i);
         if !HashSet::contains(&done, &kid) {
-            result = copyOne(program, library, sources, named, instMap, retainedSet, invGenerics, &need, arena, &mut elideCache, &mut ngCache);
+            result = copyOneAt(program, library, sources, named, instMap, retainedSet, invGenerics, &queue, i, arena, &mut elideCache, &mut ngCache);
             if !result.error.eqStr("") { return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), ngCache: HashSet::new(), error: result.error }; };
             for row in &result.facts {
-                at = HashMap::lookup(&factIdx, &row.name, 0 - 1);
+                fAtIdx = factIdx.lookupIndex(&row.name);
+                at = if fAtIdx >= 0 { *factIdx.valueRefAt(fAtIdx) } else { 0 - 1 };
                 if at >= 0 && at < size(facts) {
-                    existing = clone(get(&facts, at));
-                    if !ownershipRowsAgree(&existing.tokens, &row.tokens) {
+                    if !checkAndMergeFactAt(&mut facts, at, row) {
                         message = "Type error: ".concatString(textAt(&result.made.fun.header, 1)).concatStr(" has a ").concat(&row.name).concatStr(" whose facts under its bounds disagree with its checked facts");
                         return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), ngCache: HashSet::new(), error: message };
                     };
-                    merged = mergeOwnershipRows(&existing.tokens, &row.tokens);
-                    facts.set(at, FullRecord { name: existing.name, defId: existing.defId, tokens: merged });
                 } else {
                     factIdx.insert(clone(row.name), size(facts));
                     facts.push(clone(row));
@@ -2498,6 +2524,7 @@ fn buildCopiesMore(program: &FullProgram, library: &HashSet<String>, sources: &C
             arena = result.arena; p4v1 = result.made; made.push(p4v1); queue = appendCopyNeeds(queue, &result.needs);
             dispatch = appendDispatch(dispatch, &result.dispatch);
         };
+        i = i + 1;
     };
     return CopyBuild { done: done, facts: facts, factIdx: factIdx, made: made, dispatch: dispatch, arena: arena, elideCache: elideCache, ngCache: ngCache, error: String::new() };
 };
