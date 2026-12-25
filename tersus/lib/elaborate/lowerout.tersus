@@ -11,7 +11,7 @@ import data::ast::ast { AstArg, AstAttrArg, AstAttrs, AstTraitRefs, AstAssocCons
 import data::reader::reader { appendNodeRefs, entriesAre, entriesAscending, namesAscending, nodeKind, nodeRefs };
 import elaborate::records { codecTypeAt, decisionCases, decisionSteps, listItems, nameText, nodeIn };
 import elaborate::state { intText };
-import elaborate::lowerstate { BoundedRec, LangProviders, PackLoopRec, EnvRec, LFn, LoopRec, LowSt, Stmt, TDecl, Term, UnitMeta, cloneUnitMeta, fromCodecTy, lwCat, lwStrSp, newLowSt, pushTyText, quote, LStmt };
+import elaborate::lowerstate { BoundedRec, LangProviders, PackLoopRec, EnvRec, LFn, LoopRec, LowSt, LRv, Op, Step, Stmt, TDecl, Term, UnitMeta, cloneUnitMeta, fromCodecTy, lwCat, lwStrSp, newLowSt, pushTyText, quote, LStmt };
 import elaborate::lowerbuild { addNode, biOf, bodyOf, builtinOfExpr, definedFunction, exprAt, isFunct, isPrim, stmtAt, valOf, pushOpText, pushOpsText, pushRvText, pushStepsText };
 import elaborate::asyncfn { asyncFutureName, asyncStateName };
 import elaborate::lower { lowerProgram };
@@ -26,6 +26,116 @@ fn noMir(msg: String) -> MirOut ~ { return MirOut { ok: false, msg: msg, lines: 
 struct LoweredUnit { pub ok: Bool, pub msg: String, pub ls: LowSt, pub baseNodes: List<AstNode>, pub names: List<String>, pub declared: List<String>, pub nested: List<String>, pub assumes: List<Int> };
 fn noLoweredUnit(msg: String) -> LoweredUnit ~ {
     return LoweredUnit { ok: false, msg: msg, ls: newLowSt(0, String::new()), baseNodes: [], names: [], declared: [], nested: [], assumes: [] };
+};
+
+fn noteFnName(used: &mut HashSet<String>, name: &String) -> Int ~ {
+    n = size(&(*name).bytes);
+    if n = 0 { return 0; };
+    used.insertBorrowed(name);
+    // Strip a trailing balanced `[...]` generic-argument list from the end so `[...]` inside
+    // contracted function types (e.g. `<Wrap<fn(...) [{ ... }]>> ::m[Int]`) is never truncated.
+    if get((*name).bytes, n - 1) = toByte(93) {
+        depth = 0;
+        i = n;
+        while i > 0 [{ affirm i >= 0; affirm i <= n; }] shrinks i {
+            i = i - 1;
+            b = get((*name).bytes, i);
+            if b = toByte(93) {
+                depth = depth + 1;
+            } else if b = toByte(91) {
+                depth = depth - 1;
+                if depth = 0 {
+                    prefix = (*name).sub(0, i);
+                    used.insertBorrowed(&prefix);
+                    return 0;
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn noteFnOp(used: &mut HashSet<String>, op: &Op) -> Int ~ {
+    if (*op).k = 2 && (*op).isFn {
+        return noteFnName(used, &(*op).c);
+    };
+    return 0;
+};
+fn noteFnOps(used: &mut HashSet<String>, ops: &List<Op>) -> Int ~ {
+    for i in 0..size(ops) {
+        if i < size(ops) {
+            d = noteFnOp(used, &get(*ops, i));
+        };
+    };
+    return 0;
+};
+fn noteFnSteps(used: &mut HashSet<String>, steps: &List<Step>) -> Int ~ {
+    for i in 0..size(steps) {
+        if i < size(steps) {
+            d = noteFnOp(used, &(*(&get(*steps, i))).index);
+        };
+    };
+    return 0;
+};
+fn noteFnRv(used: &mut HashSet<String>, rv: &LRv) -> Int ~ {
+    match rv {
+        LRv::Use { op: op } => { return noteFnOp(used, op); },
+        LRv::MakeData { name: name, fields: fields, ops: ops } => { return noteFnOps(used, ops); },
+        LRv::ReadField { op: op, name: name, field: field } => { return noteFnOp(used, op); },
+        LRv::Borrow { root: root, steps: steps, mutable: mutable } => { return noteFnSteps(used, steps); },
+        LRv::Unary { opName: opName, op: op } => { return noteFnOp(used, op); },
+        LRv::Binary { opName: opName, a: a, b: b } => { d0 = noteFnOp(used, a); return noteFnOp(used, b); },
+        LRv::ListOp { opName: opName, ops: ops } => { return noteFnOps(used, ops); },
+        LRv::MakeTuple { ops: ops } => { return noteFnOps(used, ops); },
+        LRv::TupleIndex { op: op, index: index } => { return noteFnOp(used, op); },
+        LRv::IsVariant { op: op, variant: variant } => { return noteFnOp(used, op); },
+        LRv::AsVariant { op: op, variant: variant } => { return noteFnOp(used, op); },
+        LRv::PackClosure { capture: capture, thunk: thunk } => { return noteFnOp(used, thunk); },
+    };
+};
+fn collectReferencedStubs(ls: &LowSt) -> HashSet<String> ~ {
+    used = HashSet::new();
+    for fi in 0..ls.functions.size() {
+        if fi < ls.functions.size() {
+            fe = ls.functions.entryRef(fi);
+            if !HashSet::contains(&ls.stubs, &(*fe).key) {
+                f = &(*fe).value;
+                for bi in 0..size(&(*f).blocks) {
+                    if bi < size(&(*f).blocks) {
+                        blk = &get((*f).blocks, bi);
+                        for si in 0..size(&(*blk).stmts) {
+                            if si < size(&(*blk).stmts) {
+                                sid = get((*blk).stmts, si);
+                                if sid >= 0 && sid < size(&ls.stmts) {
+                                    st = &get(ls.stmts, sid);
+                                    match &(*st).kind {
+                                        LStmt::Assign { dest: dest, rv: rv, needsResolve: nr } => { d0 = noteFnRv(&mut used, rv); },
+                                        LStmt::AssignRefUse { root: root, steps: steps, op: op } => { d1 = noteFnSteps(&mut used, steps); d2 = noteFnOp(&mut used, op); },
+                                        LStmt::AssignRefListOp { root: root, steps: steps, opName: opName, ops: ops } => { d3 = noteFnSteps(&mut used, steps); d4 = noteFnOps(&mut used, ops); },
+                                        LStmt::ScopeEnd { guardLocal: gl, locals: locs } => { },
+                                        LStmt::Ghost { kind: gk, env: ge, pay: gp, text: gt } => { },
+                                        LStmt::Await { fut: fut, dest: dest, futTy: futTy, callee: callee, pollTy: pollTy, outTy: outTy } => { d5 = noteFnName(&mut used, callee); },
+                                    };
+                                };
+                            };
+                        };
+                        dt0 = noteFnOp(&mut used, &(*blk).term.op);
+                        dt1 = noteFnOps(&mut used, &(*blk).term.args);
+                    };
+                };
+            };
+        };
+    };
+    for ii in 0..ls.instances.size() {
+        if ii < ls.instances.size() {
+            ie = ls.instances.entryRef(ii);
+            diKey = noteFnName(&mut used, &(*ie).key);
+            baseFn = extractQuotedHead(&(*ie).value);
+            if size(&baseFn.bytes) > 0 {
+                diBase = noteFnName(&mut used, &baseFn);
+            };
+        };
+    };
+    return used;
 };
 
 fn sortedOutputNames(xs: List<String>) -> List<String> ~ {
@@ -84,14 +194,34 @@ fn lowerUnitReadyWithSrc(out: &AstProgram, src: Src, table: &AstProgram, provide
     };
     declared = topNames(&src.nodes, &stmts, HashSet::new());
     declared = lwDefinedNames(&src.nodes, &stmts, declared);
+    i = 0;
+    while i + 1 < size(ordinaryFrames) [{ affirm i >= 0; }] shrinks size(ordinaryFrames) - i {
+        frame = clone(get(ordinaryFrames, i));
+        ls.instances.insertIfAbsent(frame, clone(get(ordinaryFrames, i + 1)));
+        i = i + 2;
+    };
     // The empty key is main, emitted separately after the named functions.
+    // Prune imported stubs that are never referenced by any non-stub function or instance:
+    // MirMoves only inspects stubs called by this module and strips every stub before link_merge.
+    usedStubs = collectReferencedStubs(&ls);
+    keptStubs = HashSet::new();
     names = List::withCapacity(ls.fnKeys.size());
     for i in 0..ls.fnKeys.size() {
         if i < ls.fnKeys.size() {
             key = ls.fnKeys.elementRef(i);
-            if size(&(*key).bytes) > 0 { names.push(clone(*key)); declared.insert(clone(*key)); };
+            if size(&(*key).bytes) > 0 {
+                if !HashSet::contains(&ls.stubs, key) {
+                    names.push(clone(*key));
+                    declared.insert(clone(*key));
+                } else if HashSet::contains(&usedStubs, key) {
+                    names.push(clone(*key));
+                    declared.insert(clone(*key));
+                    keptStubs.insert(clone(*key));
+                };
+            };
         };
     };
+    ls.stubs = keptStubs;
     names = sortedOutputNames(names);
     for afn in &asyncFnNames {
         declared.insert(asyncFutureName(&afn));
@@ -113,12 +243,6 @@ fn lowerUnitReadyWithSrc(out: &AstProgram, src: Src, table: &AstProgram, provide
             ls = addNode(ls, AstNode::Statement { value: AstStatement::Return { e: 0 - 1 - a } });
             assumes.push(ls.id);
         };
-    };
-    i = 0;
-    while i + 1 < size(ordinaryFrames) [{ affirm i >= 0; }] shrinks size(ordinaryFrames) - i {
-        frame = clone(get(ordinaryFrames, i));
-        ls.instances.insertIfAbsent(frame, clone(get(ordinaryFrames, i + 1)));
-        i = i + 2;
     };
     baseNodes = src.nodes;
     for node in &ls.pn { baseNodes.push(clone(node)); };
