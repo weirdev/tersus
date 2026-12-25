@@ -1,0 +1,335 @@
+import std::bitset::bitset { BitSet };
+import data::codec::codec { Token };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, extractOwnedElemRecords };
+import mir::full::read { noFunction };
+import mir::full::tokens { intToken, integerAt, numberAt, refPrefixLen, textStrAt, tokenLine, typeEnd, wordIs };
+import mir::full::write { sortFunctions, sortRecords };
+import mir::instances::complete { completeInstances };
+import compiler::backend::wire { BackendResult, ParsedMir12, backendErr, emptyTrailer, sortBlocksNumeric };
+
+fn recordsExactEqual(a: &List<FullRecord>, b: &List<FullRecord>) -> Bool ~ {
+    sa = sortRecords(clone(a));
+    sb = sortRecords(clone(b));
+    if size(&sa) != size(&sb) { return false; };
+    for i in 0..size(&sa) [{ affirm size(sa) = size(sb); }] {
+        ra = get(&sa, i);
+        rb = get(&sb, i);
+        if tokenLine(&ra.tokens) != tokenLine(&rb.tokens) { return false; };
+    };
+    return true;
+};
+
+struct RestoreFnOut { pub ok: Bool, pub error: String, pub fun: FullFunction, pub nextId: Int };
+impl Clone for RestoreFnOut { };
+fn restoreOneFn(orig: &FullFunction, owned: &FullFunction, startId: Int) -> RestoreFnOut ~ {
+    badFn = noFunction();
+    if tokenLine(&orig.header) != tokenLine(&owned.header) {
+        return RestoreFnOut { ok: false, error: String::fromStr("the ownership tool changed the function header"), fun: badFn, nextId: startId };
+    };
+    // Verify every original local is retained identically.
+    let ownedLocals: HashMap<String, String> = HashMap::withCapacity(size(&owned.locals));
+    for lr in &owned.locals {
+        ownedLocals.insert(clone(lr.name), tokenLine(&lr.tokens));
+    };
+    for lr in &orig.locals {
+        lIdx = ownedLocals.lookupIndex(&lr.name);
+        if lIdx < 0 || *ownedLocals.valueRefAt(lIdx) != tokenLine(&lr.tokens) {
+            return RestoreFnOut { ok: false, error: String::fromStr("the ownership tool changed or removed an original local declaration"), fun: badFn, nextId: startId };
+        };
+    };
+    // Verify every original block exists in owned.
+    ownedBlockIds = BitSet::withCapacity(size(&owned.blocks));
+    for b in &owned.blocks {
+        if b.id >= 0 { ownedBlockIds.insert(b.id); };
+    };
+    for b in &orig.blocks {
+        if !ownedBlockIds.contains(b.id) {
+            return RestoreFnOut { ok: false, error: String::fromStr("the ownership tool removed an original block"), fun: badFn, nextId: startId };
+        };
+    };
+    // Collect original ghosts in exact ownershipInput order (ascending BlockId, then statement order).
+    let ghostList: List<List<Token>> = [];
+    for b in sortBlocksNumeric(&orig.blocks) {
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") {
+                ghostList.push(clone(row));
+            };
+        };
+    };
+    gCount = size(&ghostList);
+    nextId = startId + gCount;
+
+    // Restore ghosts by exact ID; reject duplicates, unnumbered ghosts, unrecognized IDs, or missing IDs.
+    seenIds = BitSet::withCapacity(gCount);
+    let restoredBlocks: List<FullBlock> = List::withCapacity(size(&owned.blocks));
+    for b in &owned.blocks {
+        let newLines: List<List<Token>> = List::withCapacity(size(&b.lines));
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") {
+                gid = integerAt(row, 1);
+                if size(row) != 2 || gid is Option::None {
+                    return RestoreFnOut { ok: false, error: String::fromStr("the ownership tool returned an unnumbered ghost"), fun: badFn, nextId: nextId };
+                };
+                gidv = (gid as Option::Some).value;
+                idx = gidv - startId;
+                if idx < 0 || idx >= gCount {
+                    return RestoreFnOut { ok: false, error: String::fromStr("the ownership tool returned an unrecognized ghost ID"), fun: badFn, nextId: nextId };
+                };
+                if !seenIds.insert(idx) {
+                    return RestoreFnOut { ok: false, error: String::fromStr("the ownership tool duplicated a ghost ID"), fun: badFn, nextId: nextId };
+                };
+                newLines.push(clone(get(&ghostList, idx)));
+            } else {
+                newLines.push(clone(row));
+            };
+        };
+        restoredBlocks.push(FullBlock { id: b.id, lines: newLines });
+    };
+    if seenIds.size() != gCount {
+        return RestoreFnOut { ok: false, error: String::fromStr("the ownership tool returned missing or unrecognized ghost IDs"), fun: badFn, nextId: nextId };
+    };
+    restored = FullFunction {
+        defId: orig.defId,
+        header: clone(owned.header), meta: clone(orig.meta), spec: clone(orig.spec), env: clone(orig.env),
+        locals: clone(owned.locals), loops: clone(orig.loops), blocks: restoredBlocks
+    };
+    return RestoreFnOut { ok: true, error: String::new(), fun: restored, nextId: nextId };
+};
+
+// Exact MirOwnershipData.restoreOwnership: numbers ghosts in sorted functions first, then main.
+// Mirrors Mir.completeErasedInstances: drops TBlock permission fields from progTypes & progGenerics,
+// then reuses mir::instances::complete::completeInstances.
+fn isPermissionFieldAt(ts: &List<Token>, at: Int) -> Bool ~ {
+    inner = at + refPrefixLen(ts, at);
+    return wordIs(ts, inner, "block") || wordIs(ts, inner, "blockr");
+};
+fn scrubPermissionFieldsInRecord(rec: &FullRecord) -> FullRecord ~ {
+    ts = &rec.tokens;
+    if wordIs(ts, 0, "struct") {
+        fCount = numberAt(ts, 2);
+        if fCount < 0 { return clone(rec); };
+        let keptToks: List<Token> = [];
+        keptCount = 0;
+        p = 3;
+        for fi in 0..fCount [{ affirm p >= 0; }] {
+            if p + 1 < size(ts) {
+                tyEnd = typeEnd(ts, p + 1);
+                if tyEnd > p + 1 && tyEnd <= size(ts) {
+                    if !isPermissionFieldAt(ts, p + 1) {
+                        keptToks.push(clone(get(ts, p)));
+                        for j in (p + 1)..tyEnd [{ affirm tyEnd <= size(ts); }] {
+                            keptToks.push(clone(get(ts, j)));
+                        };
+                        keptCount = keptCount + 1;
+                    };
+                    p = tyEnd;
+                };
+            };
+        };
+        let out: List<Token> = [];
+        if size(ts) >= 2 { out.push(clone(get(ts, 0))); out.push(clone(get(ts, 1))); };
+        out.push(intToken(keptCount));
+        for t in &keptToks { out.push(clone(t)); };
+        return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: out };
+    };
+    if wordIs(ts, 0, "enum") {
+        vCount = numberAt(ts, 2);
+        if vCount < 0 { return clone(rec); };
+        let out: List<Token> = [];
+        if size(ts) >= 3 { out.push(clone(get(ts, 0))); out.push(clone(get(ts, 1))); out.push(clone(get(ts, 2))); };
+        p = 3;
+        for vi in 0..vCount [{ affirm p >= 0; }] {
+            if p + 1 < size(ts) {
+                out.push(clone(get(ts, p)));
+                fCount = numberAt(ts, p + 1);
+                let keptToks: List<Token> = [];
+                keptCount = 0;
+                fp = p + 2;
+                if fCount > 0 {
+                    for fi in 0..fCount [{ affirm fp >= 0; }] {
+                        if fp + 1 < size(ts) {
+                            tyEnd = typeEnd(ts, fp + 1);
+                            if tyEnd > fp + 1 && tyEnd <= size(ts) {
+                                if !isPermissionFieldAt(ts, fp + 1) {
+                                    keptToks.push(clone(get(ts, fp)));
+                                    for j in (fp + 1)..tyEnd [{ affirm tyEnd <= size(ts); }] {
+                                        keptToks.push(clone(get(ts, j)));
+                                    };
+                                    keptCount = keptCount + 1;
+                                };
+                                fp = tyEnd;
+                            };
+                        };
+                    };
+                };
+                out.push(intToken(keptCount));
+                for t in &keptToks { out.push(clone(t)); };
+                p = fp;
+            };
+        };
+        return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: out };
+    };
+    if wordIs(ts, 0, "generic") {
+        pCount = numberAt(ts, 2);
+        if pCount < 0 { return clone(rec); };
+        fCountAt = 3 + 2 * pCount;
+        if fCountAt >= size(ts) { return clone(rec); };
+        fCount = numberAt(ts, fCountAt);
+        if fCount < 0 { return clone(rec); };
+        let keptToks: List<Token> = [];
+        keptCount = 0;
+        p = fCountAt + 1;
+        for fi in 0..fCount [{ affirm p >= 0; }] {
+            if p + 1 < size(ts) {
+                tyEnd = typeEnd(ts, p + 1);
+                if tyEnd > p + 1 && tyEnd <= size(ts) {
+                    if !isPermissionFieldAt(ts, p + 1) {
+                        keptToks.push(clone(get(ts, p)));
+                        for j in (p + 1)..tyEnd [{ affirm tyEnd <= size(ts); }] {
+                            keptToks.push(clone(get(ts, j)));
+                        };
+                        keptCount = keptCount + 1;
+                    };
+                    p = tyEnd;
+                };
+            };
+        };
+        let out: List<Token> = [];
+        for i in 0..fCountAt [{ affirm fCountAt <= size(ts); }] {
+            out.push(clone(get(ts, i)));
+        };
+        out.push(intToken(keptCount));
+        for t in &keptToks { out.push(clone(t)); };
+        return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: out };
+    };
+    if wordIs(ts, 0, "genericenum") {
+        pCount = numberAt(ts, 2);
+        if pCount < 0 { return clone(rec); };
+        vCountAt = 3 + 2 * pCount;
+        if vCountAt >= size(ts) { return clone(rec); };
+        vCount = numberAt(ts, vCountAt);
+        if vCount < 0 { return clone(rec); };
+        let out: List<Token> = [];
+        for i in 0..(vCountAt + 1) [{ affirm vCountAt + 1 <= size(ts); }] {
+            out.push(clone(get(ts, i)));
+        };
+        p = vCountAt + 1;
+        for vi in 0..vCount [{ affirm p >= 0; }] {
+            if p + 1 < size(ts) {
+                out.push(clone(get(ts, p)));
+                fCount = numberAt(ts, p + 1);
+                let keptToks: List<Token> = [];
+                keptCount = 0;
+                fp = p + 2;
+                if fCount > 0 {
+                    for fi in 0..fCount [{ affirm fp >= 0; }] {
+                        if fp + 1 < size(ts) {
+                            tyEnd = typeEnd(ts, fp + 1);
+                            if tyEnd > fp + 1 && tyEnd <= size(ts) {
+                                if !isPermissionFieldAt(ts, fp + 1) {
+                                    keptToks.push(clone(get(ts, fp)));
+                                    for j in (fp + 1)..tyEnd [{ affirm tyEnd <= size(ts); }] {
+                                        keptToks.push(clone(get(ts, j)));
+                                    };
+                                    keptCount = keptCount + 1;
+                                };
+                                fp = tyEnd;
+                            };
+                        };
+                    };
+                };
+                out.push(intToken(keptCount));
+                for t in &keptToks { out.push(clone(t)); };
+                p = fp;
+            };
+        };
+        return FullRecord { name: clone(rec.name), defId: rec.defId, tokens: out };
+    };
+    return clone(rec);
+};
+fn completeErasedInstancesProgram(p: FullProgram) -> FullProgram ~ {
+    preservedOwned = extractOwnedElemRecords(&p.types, &p.generics, &p.ownedElems);
+    let scrubbedTypes: List<FullRecord> = List::withCapacity(size(&p.types));
+    for r in &p.types { scrubbedTypes.push(scrubPermissionFieldsInRecord(r)); };
+    let scrubbedGenerics: List<FullRecord> = List::withCapacity(size(&p.generics));
+    for r in &p.generics { scrubbedGenerics.push(scrubPermissionFieldsInRecord(r)); };
+    cleaned = p;
+    cleaned.types = scrubbedTypes;
+    cleaned.generics = scrubbedGenerics;
+    cleaned.ownedElems = preservedOwned;
+    cleaned.trailer = emptyTrailer();
+    return completeInstances(cleaned);
+};
+
+// Exact mirror of MirPass.agreeing + MirData.metaFrom ownership-order checks.
+fn checkOwnershipAgreement(receipt: &FullProgram, owned: &ParsedMir12) -> String ~ {
+    if !receipt.checked && !owned.hasOwnership { return String::new(); };
+    if !receipt.checked || !owned.hasOwnership {
+        return String::fromStr("the ownership tool and its receipt disagree on whether the program has checked facts");
+    };
+    declared = sortRecords(clone(receipt.types));
+    if size(&owned.ownedRows) != size(&declared) {
+        return String::fromStr("the ownership tool wrote checked facts of other types than its receipt declares");
+    };
+    let receiptMap: HashMap<String, String> = HashMap::withCapacity(size(&receipt.ownership));
+    for rec in &receipt.ownership {
+        receiptMap.insert(clone(rec.name), tokenLine(&rec.tokens));
+    };
+    for i in 0..size(&declared) [{ affirm size(declared) = size(owned.ownedRows); }] {
+        dRec = get(&declared, i);
+        oRec = get(&owned.ownedRows, i);
+        if oRec.name != dRec.name {
+            return String::fromStr("the ownership tool wrote checked facts of other types than its receipt declares");
+        };
+        p5i217 = receiptMap.lookupIndex(&dRec.name);
+        if p5i217 >= 0 {
+            if tokenLine(&oRec.tokens) != *receiptMap.valueRefAt(p5i217) {
+                return String::fromStr("the ownership tool wrote other checked facts than its receipt has");
+            };
+        } else {
+            return String::fromStr("the ownership tool wrote other checked facts than its receipt has");
+        };
+    };
+    return String::new();
+};
+fn restoreOwnershipProgram(orig: FullProgram, owned: &ParsedMir12) -> BackendResult ~ {
+    if !recordsExactEqual(&orig.types, &owned.types) {
+        return backendErr(String::fromStr("the ownership tool changed type declarations"));
+    };
+    if size(&orig.functions) != size(&owned.functions) {
+        return backendErr(String::fromStr("the ownership tool changed the function set"));
+    };
+    sortedOrigFns = sortFunctions(clone(orig.functions));
+    sortedOwnedFns = sortFunctions(clone(owned.functions));
+    let fnsOut: List<FullFunction> = [];
+    curId = 0;
+    if size(&sortedOrigFns) != size(&sortedOwnedFns) {
+        return backendErr(String::fromStr("the ownership tool changed the function set"));
+    };
+    for i in 0..size(&sortedOrigFns) [{ affirm size(sortedOrigFns) = size(sortedOwnedFns); }] {
+        ofn = get(&sortedOrigFns, i);
+        wfn = get(&sortedOwnedFns, i);
+        oName = textStrAt(&ofn.header, 1);
+        wName = textStrAt(&wfn.header, 1);
+        if !oName.same(wName) {
+            return backendErr(String::fromStr("the ownership tool changed the function set"));
+        };
+        res = restoreOneFn(ofn, wfn, curId);
+        if !res.ok { return backendErr(res.error); };
+        curId = res.nextId;
+        fnsOut.push(res.fun);
+    };
+    mainRes = restoreOneFn(&orig.entry, &owned.entry, curId);
+    if !mainRes.ok { return backendErr(mainRes.error); };
+    updated = FullProgram {
+        defs: orig.defs,
+        types: orig.types, generics: orig.generics, invariants: orig.invariants,
+        bounded: orig.bounded, boundedFacts: orig.boundedFacts, instances: orig.instances,
+        ghostTypes: orig.ghostTypes, ghostFns: orig.ghostFns, assocTypes: orig.assocTypes,
+        ownedElems: orig.ownedElems,
+        ownership: orig.ownership, checked: orig.checked,
+        functions: fnsOut, entry: mainRes.fun, trailer: emptyTrailer(), arena: orig.arena, shared: orig.shared,
+        selected: orig.selected
+    };
+    return BackendResult { ok: true, error: String::new(), program: updated };
+};
