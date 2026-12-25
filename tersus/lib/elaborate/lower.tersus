@@ -68,6 +68,13 @@ fn skipCompound(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
         ls = skipStatements(ls, src, listItems(src, le.otherwise));
         return skipStatements(ls, src, listItems(src, le.binders));
     };
+    if stmt is AstStatement::WhileLetPlan {
+        wl = stmt as AstStatement::WhileLetPlan;
+        ls = skipStatements(ls, src, listItems(src, wl.setup));
+        ls = skipDecisionPlan(ls, src, wl.plan);
+        ls = skipStatements(ls, src, listItems(src, wl.binders));
+        return skipStatements(ls, src, listItems(src, wl.xs));
+    };
     if stmt is AstStatement::While {
         w = stmt as AstStatement::While;
         ls = skipExpr(ls, src, w.e);
@@ -349,6 +356,8 @@ fn lowerTypeDef(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
                 vname = nameText(src, vv.n);
                 ls = fieldsTokens(ls, src, vv.fs);
                 for ft in &ls.tyList { allTys.push(ft); };
+                ls.variantFields.insert(clone(vname), clone(ls.tyList));
+                ls.variantFields.insert(lwCat3(clone(name), String::fromStr("::"), &vname), clone(ls.tyList));
                 dv0 = line.pushByte(toByte(32));
                 dv1 = pushQuotedBytes(&mut line, &vname);
                 dv2 = line.pushByte(toByte(32));
@@ -504,6 +513,10 @@ fn lowerControl(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
     if stmt is AstStatement::LetElsePlan {
         le = stmt as AstStatement::LetElsePlan;
         return lowerLetElsePlan(ls, src, le.setup, le.plan, le.binders, le.otherwise);
+    };
+    if stmt is AstStatement::WhileLetPlan {
+        wl = stmt as AstStatement::WhileLetPlan;
+        return lowerWhileLetPlan(ls, src, wl.setup, wl.plan, wl.binders, wl.vs, wl.t, listItems(src, wl.xs));
     };
     if stmt is AstStatement::While {
         w = stmt as AstStatement::While;
@@ -780,7 +793,109 @@ fn lowerLetElsePlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, binde
     bindList = listItems(src, binders);
     return lowerStatements(ls, src, &bindList);
 };
+fn planHasArmTarget(src: &List<AstNode>, steps: &List<Int>, armIdx: Int) -> Bool ~ {
+    target = -(armIdx + 1);
+    for sid in steps {
+        snd = nodeIn(src, sid);
+        if snd is AstNode::DecisionBind {
+            if (snd as AstNode::DecisionBind).next = target { return true; };
+        } else if snd is AstNode::DecisionSwitch {
+            ds = snd as AstNode::DecisionSwitch;
+            if ds.fallback = target { return true; };
+            for cid in decisionCases(src, ds.cases) {
+                cnd = nodeIn(src, cid);
+                if cnd is AstNode::DecisionCase && (cnd as AstNode::DecisionCase).target = target { return true; };
+            };
+        };
+    };
+    return false;
+};
+fn prependHeaderValidations(ls: LowSt, src: &List<AstNode>, header: Int, env: Int, vs: Int) -> LowSt ~ {
+    invItems = listItems(src, vs);
+    if size(&invItems) = 0 || header < 0 || header >= size(ls.bBlocks) { return ls; };
+    if !get(&ls.bBlocks, header).present { return ls; };
+    hdrBlk = clone(get(&ls.bBlocks, header));
+    let prepended: List<Int> = List::withCapacity(size(&invItems) + size(&hdrBlk.stmts));
+    for v in &invItems {
+        ls = addNode(ls, AstNode::Statement { value: AstStatement::ValidationStatement { v: v } });
+        vsId = ls.id;
+        gid = size(ls.stmts);
+        ls.stmts.push(ghostStmt(0, env, vsId, String::new()));
+        prepended.push(gid);
+    };
+    for sid in &hdrBlk.stmts { prepended.push(sid); };
+    if header >= 0 && header < size(ls.bBlocks) {
+        ls.bBlocks.set(header, LBlock { present: true, stmts: prepended, term: hdrBlk.term });
+    };
+    return ls;
+};
+fn lowerWhileLetPlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, binders: Int, vs: Int, t: Int, body: List<Int>) -> LowSt ~ {
+    ls.bHasLoopSyntax = true;
+    ls = newBlock(ls);
+    header = ls.id;
+    ls = newBlock(ls);
+    bodyB = ls.id;
+    ls = newBlock(ls);
+    failB = ls.id;
+    ls = newBlock(ls);
+    exitB = ls.id;
+    ls = terminate(ls, gotoTerm(header));
+    ls = openBlock(ls, header);
+    ls = visibleEnv(ls);
+    env = ls.id;
+
+    ls = enterScope(ls);
+    initMark = ls.bNextLocal;
+    ls = lowerStatements(ls, src, listItems(src, setup));
+    if !ls.ok { return ls; };
+    if !ls.bHasOpen {
+        ls = prependHeaderValidations(ls, src, header, env, vs);
+        ls = leaveScope(ls);
+        ls = skipDecisionPlan(ls, src, plan);
+        ls = skipStatements(ls, src, listItems(src, binders));
+        return skipStatements(ls, src, &body);
+    };
+    ls = validationsPayload(ls, src, vs);
+    inv = ls.id;
+    ls = terminationPayload(ls, src, t);
+    term = ls.id;
+    ls.bLoops.push(LoopRec { header: header, body: bodyB, inv: inv, term: term, env: env });
+    steps = decisionSteps(src, plan);
+    let stepBlocks: List<Int> = List::withCapacity(size(&steps));
+    for i in 0..size(&steps) { ls = newBlock(ls); stepBlocks.push(ls.id); };
+    armBlocks = [bodyB, failB];
+    firstTarget = if size(&steps) > 0 && size(&stepBlocks) > 0 { get(&stepBlocks, 0) } else { bodyB };
+    if planHasArmTarget(src, &steps, 1) {
+        ls = terminate(ls, gotoTerm(firstTarget));
+    } else {
+        ls = terminate(ls, switchTerm(constOp(String::fromStr("bool true")), firstTarget, failB));
+    };
+    ls = lowerDecisionSteps(ls, src, &steps, &stepBlocks, &armBlocks);
+    if !ls.ok { return ls; };
+
+    ls = openBlock(ls, failB);
+    ls = emitScopeEnd(ls, initMark, 0 - 1);
+    ls = terminate(ls, gotoTerm(exitB));
+
+    ls = openBlock(ls, bodyB);
+    ls.bLoopTargets.push(LoopTarget { exit: exitB, next: header, localMark: initMark, withDepth: size(ls.bWithScopes) });
+    ls = enterScope(ls);
+    ls = lowerStatements(ls, src, listItems(src, binders));
+    if !ls.ok { return ls; };
+    ls = lowerStatements(ls, src, &body);
+    if !ls.ok { return ls; };
+    if size(ls.bLoopTargets) = 0 { return lfail(ls, String::fromStr("Missing loop target")); };
+    ls.bLoopTargets.pop();
+    ls = leaveScope(ls);
+    if ls.bHasOpen {
+        ls = emitScopeEnd(ls, initMark, 0 - 1);
+        ls = terminate(ls, gotoTerm(header));
+    };
+    ls = leaveScope(ls);
+    return openBlock(ls, exitB);
+};
 fn lowerWhile(ls: LowSt, src: &List<AstNode>, cond: Int, vs: Int, t: Int, body: List<Int>) -> LowSt ~ {
+    ls.bHasLoopSyntax = true;
     ls = newBlock(ls);
     header = ls.id;
     ls = newBlock(ls);
@@ -1183,7 +1298,7 @@ fn buildFunction(ls: LowSt, src: &List<AstNode>, ins: Int, outs: Int, term: Int,
     f = LFn {
         name: clone(ls.bName), meta: clone(ls.bMeta), params: clone(ls.bParams), hasReturns: ls.bHasReturns, returns: ls.bReturns, locals: clone(ls.bLocals),
         sizes: clone(ls.bSizes), typeParams: clone(ls.bTypeParams), borrowed: clone(ls.bBorrowed), mutBorrowed: clone(ls.bMutBorrowed),
-        from: fnFrom, blocks: blocks, requires: requires, ensures: ensures, term: termPay, loops: loops, env: env,
+        from: fnFrom, blocks: blocks, requires: requires, ensures: ensures, term: termPay, loops: loops, hasLoopSyntax: ls.bHasLoopSyntax, env: env,
         writes: writes, mutParams: mutParams, specFrom: specFrom
     };
     ls.fnKeys.insert(clone(key));
@@ -1314,6 +1429,32 @@ fn scanStatements(src: &List<AstNode>, stmts: &List<Int>, tail: Int, bindings: H
                     bindings.remove(nameText(src, bl.n));
                 };
             };
+        };
+        if stmt is AstStatement::WhileLetPlan {
+            wl = stmt as AstStatement::WhileLetPlan;
+            scan = scanStatements(src, listItems(src, wl.setup), 0 - 1, clone(bindings), scan);
+            for sid in decisionSteps(src, wl.plan) {
+                snd = nodeIn(src, sid);
+                if snd is AstNode::DecisionBind { scan = scanStatements(src, [(snd as AstNode::DecisionBind).stmt], 0 - 1, clone(bindings), scan); }
+                else if snd is AstNode::DecisionSwitch {
+                    for cid in decisionCases(src, (snd as AstNode::DecisionSwitch).cases) {
+                        cnd = nodeIn(src, cid);
+                        if cnd is AstNode::DecisionCase { scan = scanExpression(src, (cnd as AstNode::DecisionCase).test, &bindings, scan); };
+                    };
+                };
+            };
+            bodyBinds = clone(bindings);
+            for bsid in listItems(src, wl.binders) {
+                bst = stmtAt(src, bsid);
+                if bst is AstStatement::Let {
+                    lb = bst as AstStatement::Let;
+                    scan = scanExpression(src, lb.e, &bodyBinds, scan);
+                    bodyBinds.remove(nameText(src, lb.n));
+                } else {
+                    scan = scanStatements(src, [bsid], 0 - 1, clone(bodyBinds), scan);
+                };
+            };
+            scan = scanStatements(src, listItems(src, wl.xs), 0 - 1, bodyBinds, scan);
         };
         if stmt is AstStatement::While {
             w = stmt as AstStatement::While;
@@ -1876,5 +2017,5 @@ fn resolveStmt(ls: LowSt, id: Int, s: Stmt, locals: &List<LDecl>, oldNamed: &Has
 fn withText(ls: LowSt, text: String) -> LowSt ~ { ls.name = text; return ls; };
 fn emptyFn() -> LFn ~ {
     return LFn { name: String::new(), meta: defaultFnMeta(FnKind::Fn), params: [], hasReturns: false, returns: 0 - 1, locals: [], sizes: [], typeParams: [], borrowed: [], mutBorrowed: [], from: [], blocks: [],
-        requires: 0 - 1, ensures: 0 - 1, term: 0 - 1, loops: [], env: 0 - 1, writes: [], mutParams: [], specFrom: [] };
+        requires: 0 - 1, ensures: 0 - 1, term: 0 - 1, loops: [], hasLoopSyntax: false, env: 0 - 1, writes: [], mutParams: [], specFrom: [] };
 };

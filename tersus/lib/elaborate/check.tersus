@@ -15,7 +15,7 @@ import elaborate::checkghost { checkGhostStmts, isGhostTy };
 import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, ctorInfoRef, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
 import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitBuiltinCall, emitCall, emitVar };
-import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, checkRichMatchStatement, isFlatMatchArms, isFlatPatternNode, stmtsStructurallyExit, stmtStructurallyExits };
+import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, checkRichMatchStatement, checkWhileLetStatement, isFlatMatchArms, isFlatPatternNode, runWhileLetTrialRound, stmtsStructurallyExit, stmtStructurallyExits };
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings, patFields, patternLineCol };
 import elaborate::refs { CallView, assignPlaceForm, biIsCtor, biPrim, callViewOf, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
@@ -214,6 +214,10 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     if stmt is AstStatement::LetElse {
         a = stmt as AstStatement::LetElse;
         return checkLetElseStatement(st, a.pattern, a.subject, a.otherwise);
+    };
+    if stmt is AstStatement::WhileLet {
+        a = stmt as AstStatement::WhileLet;
+        return checkWhileLetStatement(st, a.pattern, a.subject, a.vs, a.t, a.xs);
     };
     if stmt is AstStatement::PredDef {
         stu4 = []; st.outs = stu4; stu5 = TE { node: 0 - 1, types: [] }; st.te = stu5; return st;
@@ -608,6 +612,11 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
         AstStatement::LetPattern { pattern: pattern, subject: subject } => { return checkLetPatternStatement(st, pattern, subject); },
         AstStatement::LetElse { pattern: pattern, subject: subject, otherwise: otherwise } => { return checkLetElseStatement(st, pattern, subject, otherwise); },
         AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => { return fail(st, String::fromStr("Type error: a checked let-else plan is written by the elaborator, not by a program")); },
+        AstStatement::WhileLet { pattern: pattern, subject: subject, vs: vs, t: t, xs: xs } => {
+            if st.inLocalOpen { return typeError(st, String::fromStr("loops are not allowed inside a local(...) invariant block")); };
+            return checkWhileLetStatement(st, pattern, subject, vs, t, xs);
+        },
+        AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: vs, t: t, xs: xs } => { return fail(st, String::fromStr("Type error: a checked while-let plan is written by the elaborator, not by a program")); },
         AstStatement::With { target: target, xs: xs } => { return checkStatementWith(st, target, xs); },
         AstStatement::WhereDef { wh: wh, s: inner } => { return fail(st, String::fromStr("Type error: where clauses are parsed but not yet supported in elaboration (Phase 2)")); },
         AstStatement::TraitTypeDef { n: n, ps: ps, bs: bs, wh: wh, defTy: defTy } => { return fail(st, String::fromStr("Type error: associated types are parsed but not yet supported in elaboration (Phase 2)")); },
@@ -2242,6 +2251,12 @@ fn stmtNodeHaveDecl(nodes: &List<AstNode>, s: Int) -> Bool ~ {
         AstStatement::LetElsePlan { setup: setup, plan: plan, binders: binders, otherwise: otherwise } => {
             return stmtListHaveDecl(nodes, setup) || decisionPlanHaveDecl(nodes, plan) || stmtListHaveDecl(nodes, binders) || stmtListHaveDecl(nodes, otherwise);
         },
+        AstStatement::WhileLet { pattern: pat, subject: subj, vs: wvs, t: wt, xs: wxs } => {
+            return exprHaveDecl(nodes, subj) || validationsHaveDecl(nodes, wvs) || optTerminationHaveDecl(nodes, wt) || stmtListHaveDecl(nodes, wxs);
+        },
+        AstStatement::WhileLetPlan { setup: setup, plan: plan, binders: binders, vs: wvs, t: wt, xs: wxs } => {
+            return stmtListHaveDecl(nodes, setup) || decisionPlanHaveDecl(nodes, plan) || stmtListHaveDecl(nodes, binders) || validationsHaveDecl(nodes, wvs) || optTerminationHaveDecl(nodes, wt) || stmtListHaveDecl(nodes, wxs);
+        },
         AstStatement::While { e: we, vs: wvs, t: wt, xs: wxs } => {
             return exprHaveDecl(nodes, we) || validationsHaveDecl(nodes, wvs) || optTerminationHaveDecl(nodes, wt) || stmtListHaveDecl(nodes, wxs);
         },
@@ -2345,6 +2360,9 @@ fn loopNeedsRefFixpoint(st: St) -> St ~ {
 };
 
 fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
+    return prepareLoopReferencesWithPat(st, 0 - 1, cond, xs);
+};
+fn prepareLoopReferencesWithPat(st: St, patNode: Int, cond: Int, xs: Int) -> St ~ {
     // Fast path: if no outer-scope variable that can be reassigned or mutably borrowed
     // can hold a reference (and no unresolved type var is in outer scope), no outer
     // variable's reference aliases or origins can change across iterations.
@@ -2537,10 +2555,14 @@ fn prepareLoopReferences(st: St, cond: Int, xs: Int) -> St ~ {
             working.defState.localInvObsOwner = savedDsLocalInvObsOwner;
             working.defState.localInvMethodRole = savedDsLocalInvMethodRole;
         };
-        if cond >= 0 { working = inferWhileGuard(working, cond); };
-        if working.status = 0 {
-            working = pushScope(working);
-            working = checkLoopBody(working, &body, &known, false);
+        if patNode >= 0 {
+            working = runWhileLetTrialRound(working, patNode, cond, &body, &known);
+        } else {
+            if cond >= 0 { working = inferWhileGuard(working, cond); };
+            if working.status = 0 {
+                working = pushScope(working);
+                working = checkLoopBody(working, &body, &known, false);
+            };
         };
         bailToClone = lendDecls && working.status = 0 - 2;
         if working.status != 0 && !bailToClone { return working; };
@@ -3766,6 +3788,10 @@ fn stmtsUseLifetimeRebind(nodes: &List<AstNode>, stmts: &List<Int>) -> Bool ~ {
                 wh = stV as AstStatement::While;
                 xsW = listItems(nodes, wh.xs);
                 if exprUsesLifetimeRebind(nodes, wh.e) || validationsUseLifetimeOutlives(nodes, wh.vs) || stmtsUseLifetimeRebind(nodes, &xsW) { return true; };
+            } else if stV is AstStatement::WhileLet {
+                wl = stV as AstStatement::WhileLet;
+                xsWl = listItems(nodes, wl.xs);
+                if exprUsesLifetimeRebind(nodes, wl.subject) || validationsUseLifetimeOutlives(nodes, wl.vs) || stmtsUseLifetimeRebind(nodes, &xsWl) { return true; };
             } else if stV is AstStatement::PackLoop {
                 pl = stV as AstStatement::PackLoop;
                 xsPl = listItems(nodes, pl.xs);

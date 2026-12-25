@@ -600,6 +600,89 @@ fn seedForwardReach(
     };
     return order;
 };
+fn seedIsDirectReturn(fnInfo: &FnInfo, blockId: Int) -> Bool ~ {
+    bi = blockIndexById(fnInfo, blockId);
+    if bi < 0 || bi >= size(&fnInfo.blocks) { return false; };
+    term = blockTermLine(&get(fnInfo.blocks, bi));
+    return wordIs(&term, 0, "return") || wordIs(&term, 0, "unreachable");
+};
+fn seedIsPureReturn(
+    fnInfo: &FnInfo,
+    succMap: &HashMap<Int, List<Int>>,
+    blockSet: &HashSet<Int>,
+    otherHeaders: &HashSet<Int>,
+    loopReg: &HashSet<Int>,
+    headerId: Int,
+    bodyId: Int,
+    seed: Int
+) -> Bool ~ {
+    if !blockSet.contains(&seed) || seed = headerId || seed = bodyId || loopReg.contains(&seed) || otherHeaders.contains(&seed) {
+        return false;
+    };
+    let seen: HashSet<Int> = HashSet::new();
+    let order: List<Int> = [seed];
+    seen.insert(seed);
+    at = 0;
+    while at < size(&order) [{ affirm at >= 0; }] ~ {
+        u = get(&order, at);
+        at = at + 1;
+        si = succMap.lookupIndex(&u);
+        hasSucc = false;
+        if si >= 0 {
+            sRef = succMap.valueRefAt(si);
+            if size(sRef) > 0 {
+                hasSucc = true;
+                for k in 0..size(sRef) {
+                    if k < size(sRef) {
+                        t = get(*sRef, k);
+                        if t = headerId || t = bodyId || loopReg.contains(&t) || otherHeaders.contains(&t) || !blockSet.contains(&t) {
+                            return false;
+                        };
+                        if !seen.contains(&t) {
+                            seen.insert(t);
+                            order.push(t);
+                        };
+                    };
+                };
+            };
+        };
+        if !hasSucc && !seedIsDirectReturn(fnInfo, u) { return false; };
+    };
+    return true;
+};
+fn commonExitBlock(
+    succMap: &HashMap<Int, List<Int>>,
+    blockSet: &HashSet<Int>,
+    otherHeaders: &HashSet<Int>,
+    loopReg: &HashSet<Int>,
+    headerId: Int,
+    bodyId: Int,
+    seeds: &List<Int>
+) -> Int ~ {
+    if size(seeds) = 0 { return 0 - 1; };
+    if size(seeds) = 1 { return get(seeds, 0); };
+    firstOrder = seedForwardReach(succMap, blockSet, otherHeaders, loopReg, headerId, bodyId, get(seeds, 0));
+    if size(&firstOrder) = 0 { return 0 - 1; };
+    let common: HashSet<Int> = HashSet::new();
+    for x in &firstOrder { common.insert(x); };
+    for si in 1..size(seeds) {
+        if si < size(seeds) {
+            ord = seedForwardReach(succMap, blockSet, otherHeaders, loopReg, headerId, bodyId, get(seeds, si));
+            if size(&ord) = 0 { return 0 - 1; };
+            let ordSet: HashSet<Int> = HashSet::new();
+            for x in &ord { ordSet.insert(x); };
+            let nextCommon: HashSet<Int> = HashSet::new();
+            for x in &firstOrder {
+                if common.contains(&x) && ordSet.contains(&x) { nextCommon.insert(x); };
+            };
+            common = nextCommon;
+        };
+    };
+    for x in &firstOrder {
+        if common.contains(&x) { return x; };
+    };
+    return 0 - 1;
+};
 fn analyzeLoopConditionCfg(fnInfo: &FnInfo, spec: &LoopInfo, loopReg: &HashSet<Int>) -> CondCfgInfo ~ {
     headerId = spec.header;
     bodyId = spec.body;
@@ -698,27 +781,24 @@ fn analyzeLoopConditionCfg(fnInfo: &FnInfo, spec: &LoopInfo, loopReg: &HashSet<I
     if size(&exitSeeds) = 1 {
         return CondCfgInfo { ok: true, exitBlock: get(&exitSeeds, 0), condBlocks: condSorted };
     };
-    if size(&exitSeeds) < 2 { return badCondCfg(); };
-    firstOrder = seedForwardReach(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, get(&exitSeeds, 0));
-    if size(&firstOrder) = 0 { return badCondCfg(); };
-    let common: HashSet<Int> = HashSet::new();
-    for x in &firstOrder { common.insert(x); };
-    for si in 1..size(&exitSeeds) {
-        if si < size(&exitSeeds) {
-            ord = seedForwardReach(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, get(&exitSeeds, si));
-            if size(&ord) = 0 { return badCondCfg(); };
-            let ordSet: HashSet<Int> = HashSet::new();
-            for x in &ord { ordSet.insert(x); };
-            let nextCommon: HashSet<Int> = HashSet::new();
-            for x in &firstOrder {
-                if common.contains(&x) && ordSet.contains(&x) { nextCommon.insert(x); };
+    chosen = commonExitBlock(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, &exitSeeds);
+    if chosen < 0 {
+        let nonPureRet: List<Int> = [];
+        let nonDirectRet: List<Int> = [];
+        for s in &exitSeeds {
+            if !seedIsPureReturn(fnInfo, &succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, s) {
+                nonPureRet.push(s);
             };
-            common = nextCommon;
+            if !seedIsDirectReturn(fnInfo, s) {
+                nonDirectRet.push(s);
+            };
         };
-    };
-    chosen = 0 - 1;
-    for x in &firstOrder {
-        if chosen < 0 && common.contains(&x) { chosen = x; };
+        if size(&nonPureRet) > 0 {
+            chosen = commonExitBlock(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, &nonPureRet);
+        } else if size(&nonDirectRet) > 0 {
+            chosen = commonExitBlock(&succMap, &blockSet, &otherHeaders, loopReg, headerId, bodyId, &nonDirectRet);
+            if chosen < 0 { chosen = get(&nonDirectRet, 0); };
+        };
     };
     if chosen < 0 || chosen = headerId || chosen = bodyId || loopReg.contains(&chosen) { return badCondCfg(); };
     return CondCfgInfo { ok: true, exitBlock: chosen, condBlocks: condSorted };

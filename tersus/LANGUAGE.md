@@ -1370,6 +1370,10 @@ must be inside a loop body in the same function or closure. Neither can jump
 out of a block used as a value, a `while` guard, or an open `local(...)` invariant block.
 A loop inside a block used as a value can still use `break` and `continue` in its own body.
 
+#### `while let`
+
+`while let pattern = expr [{ inv }] [shrinks measure | ~] { body };` follows the same verified loop rules as `while`, reusing the structural pattern grammar (`_`, bindings, tuples, nested constructors, field shorthand, trailing `..`). The subject `expr` is evaluated once on first entry and once per backedge, including the final mismatch; only a match binds the pattern variables and enters `body`. The loop invariant and `shrinks` measure are checked at the cutpoint **before** `expr` in the outer scope; pattern names exist only inside `body` (invisible in `expr`, invariants, measures, and after the loop). Owned per-attempt temporaries are dropped on mismatch before exiting and in LIFO order after body bindings on each backedge without dropping existing named or borrowed sources. An irrefutable pattern does not remove the termination obligation (`shrinks` or `~`). In `async fn`, a suspending `while let` initializer runs pre-`await` effects once per attempt across `Pending` resumptions and performs final mismatch cleanup; local borrows, linear values, and owned `Drop` temporaries deferred across `await` are rejected explicitly.
+
 #### Loop invariants
 
 The validator does not unroll loops. A loop can carry an invariant, written with the same `[{ ... }]` contract syntax as functions, between the condition and the body:
