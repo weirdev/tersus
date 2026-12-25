@@ -13,6 +13,7 @@ import mir::encode::types {
 import mir::analysis::rows { operandLocalTok };
 import mir::moves::base {
     Step, Place, Pos, noPos, samePos, samePlace, placeBefore, placeKey, placeListHas,
+    LinearPartKind, linearPartKindRank,
     nubPlaces, unionPlacesList, sortPlaces, mergeSortedPlaces, samePlaceList, samePlaceSet,
     overlaps, containsPlace, concatSteps, filterNoDeref,
     unionInts, nubInts, sortInts, sameIntList, intListContains,
@@ -38,10 +39,13 @@ struct FnCx {
     pub lent: HashSet<Int>,
     pub hasDropSelf: Bool,
     pub dropSelf: Int,
+    pub isGhostFn: Bool,
     pub defsCount: HashMap<Int, Int>,
     pub takes: HashSet<String>,
     pub allViewLocals: HashSet<Int>,
     pub fusedCasts: HashSet<Int>,
+    pub fusedProjs: HashSet<Int>,
+    pub ghostOriginLocals: HashSet<Int>,
     pub consumingBoxBlocks: HashSet<Int>
 };
 
@@ -75,8 +79,36 @@ fn fieldLoanKey(local: Int, field: &String) -> String ~ {
 struct MovedEntry { pub place: Place, pub pos: Pos, pub hasVia: Bool, pub via: String };
 impl Clone for MovedEntry { };
 
-struct HeldEntry { pub place: Place, pub pos: Pos };
+struct HeldEntry { pub place: Place, pub kind: LinearPartKind, pub variant: String, pub pos: Pos };
 impl Clone for HeldEntry { };
+
+fn heldKey(place: &Place, kind: LinearPartKind, variant: &String) -> String ~ {
+    pk = placeKey(place);
+    tag = match kind {
+        LinearPartKind::Value => "V|",
+        LinearPartKind::Nominal => "N|",
+        LinearPartKind::EnumPayload => "E|",
+    };
+    out = String { bytes: List::withCapacity(size(&pk.bytes) + size(&variant.bytes) + 4) };
+    d0 = out.pushStrView(tag);
+    d1 = out.pushStr(&pk);
+    d2 = out.pushByte(toByte(124));
+    d3 = out.pushStr(variant);
+    return out;
+};
+fn heldBefore(a: &HeldEntry, b: &HeldEntry) -> Bool ~ {
+    if !samePlace(&a.place, &b.place) { return placeBefore(&a.place, &b.place); };
+    ra = linearPartKindRank(a.kind);
+    rb = linearPartKindRank(b.kind);
+    if ra != rb { return ra < rb; };
+    return a.variant.cmp(&b.variant) < 0;
+};
+
+struct IsVarTestEntry { pub cond: Int, pub place: Place, pub variant: String };
+impl Clone for IsVarTestEntry { };
+
+struct RuledOutEntry { pub place: Place, pub variant: String };
+impl Clone for RuledOutEntry { };
 
 struct Loan { pub place: Place, pub mutable: Bool, pub pos: Pos };
 impl Clone for Loan { };
@@ -99,7 +131,10 @@ struct MoveState {
     pub reborrowedThrough: HashMap<Int, List<Int>>,
     pub exact: HashMap<Int, Place>,
     pub shared: HashSet<Int>,
-    pub mayLiveDrop: HashSet<Int>
+    pub mayLiveDrop: HashSet<Int>,
+    pub isVarTests: List<IsVarTestEntry>,
+    pub ruledOut: List<RuledOutEntry>,
+    pub widenedLocals: List<Int>
 };
 impl Clone for MoveState { };
 fn emptyMoveState() -> MoveState ~ {
@@ -118,8 +153,62 @@ fn emptyMoveState() -> MoveState ~ {
         reborrowedThrough: HashMap::new(),
         exact: HashMap::new(),
         shared: HashSet::new(),
-        mayLiveDrop: HashSet::new()
+        mayLiveDrop: HashSet::new(),
+        isVarTests: [],
+        ruledOut: [],
+        widenedLocals: []
     };
+};
+fn sameIsVarTest(a: &IsVarTestEntry, b: &IsVarTestEntry) -> Bool ~ {
+    return a.cond = b.cond && samePlace(&a.place, &b.place) && a.variant = b.variant;
+};
+fn sameIsVarTestList(a: &List<IsVarTestEntry>, b: &List<IsVarTestEntry>) -> Bool ~ {
+    na = size(a);
+    if na != size(b) { return false; };
+    if na = 0 { return true; };
+    for i in 0..na {
+        if !sameIsVarTest(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+fn joinIsVarTests(a: &List<IsVarTestEntry>, b: &List<IsVarTestEntry>) -> List<IsVarTestEntry> ~ {
+    if size(a) = 0 || size(b) = 0 { return []; };
+    out = [];
+    for x in a {
+        found = false;
+        for y in b { if !found && sameIsVarTest(x, y) { found = true; }; };
+        if found { out.push(clone(x)); };
+    };
+    return out;
+};
+fn sameRuledOut(a: &RuledOutEntry, b: &RuledOutEntry) -> Bool ~ {
+    return samePlace(&a.place, &b.place) && a.variant = b.variant;
+};
+fn sameRuledOutList(a: &List<RuledOutEntry>, b: &List<RuledOutEntry>) -> Bool ~ {
+    na = size(a);
+    if na != size(b) { return false; };
+    if na = 0 { return true; };
+    for i in 0..na {
+        if !sameRuledOut(get(a, i), get(b, i)) { return false; };
+    };
+    return true;
+};
+fn joinRuledOut(a: &List<RuledOutEntry>, b: &List<RuledOutEntry>) -> List<RuledOutEntry> ~ {
+    if size(a) = 0 || size(b) = 0 { return []; };
+    out = [];
+    for x in a {
+        found = false;
+        for y in b { if !found && sameRuledOut(x, y) { found = true; }; };
+        if found { out.push(clone(x)); };
+    };
+    return out;
+};
+fn joinWidenedLocals(a: &List<Int>, b: &List<Int>) -> List<Int> ~ {
+    if size(a) = 0 && size(b) = 0 { return []; };
+    if size(a) = 0 { return clone(b); };
+    if size(b) = 0 { return clone(a); };
+    if sameIntList(a, b) { return clone(a); };
+    return sortInts(concatInts(a, b));
 };
 fn sameMovedEntry(a: &MovedEntry, b: &MovedEntry) -> Bool ~ {
     if !samePlace(&a.place, &b.place) || !samePos(&a.pos, &b.pos) || a.hasVia != b.hasVia { return false; };
@@ -221,7 +310,10 @@ fn sameShape(a: &MoveState, b: &MoveState) -> Bool ~ {
     if !sameIntListMap(&a.reborrowedThrough, &b.reborrowedThrough) { return false; };
     if !sameExactMap(&a.exact, &b.exact) { return false; };
     if !sameIntSet(&a.shared, &b.shared) { return false; };
-    return sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop);
+    if !sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop) { return false; };
+    if !sameIsVarTestList(&a.isVarTests, &b.isVarTests) { return false; };
+    if !sameRuledOutList(&a.ruledOut, &b.ruledOut) { return false; };
+    return sameIntList(&a.widenedLocals, &b.widenedLocals);
 };
 fn sameState(a: &MoveState, b: &MoveState) -> Bool ~ {
     if a.moved.size() != b.moved.size() { return false; };
@@ -279,7 +371,10 @@ fn sameState(a: &MoveState, b: &MoveState) -> Bool ~ {
     if !sameIntListMap(&a.reborrowedThrough, &b.reborrowedThrough) { return false; };
     if !sameExactMap(&a.exact, &b.exact) { return false; };
     if !sameIntSet(&a.shared, &b.shared) { return false; };
-    return sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop);
+    if !sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop) { return false; };
+    if !sameIsVarTestList(&a.isVarTests, &b.isVarTests) { return false; };
+    if !sameRuledOutList(&a.ruledOut, &b.ruledOut) { return false; };
+    return sameIntList(&a.widenedLocals, &b.widenedLocals);
 };
 fn concatPlaces(a: &List<Place>, b: &List<Place>) -> List<Place> ~ {
     out = clone(a);
@@ -510,7 +605,10 @@ fn joinState(a: &MoveState, b: &MoveState) -> MoveState ~ {
         reborrowedThrough: reborrowedThrough,
         exact: exact,
         shared: shared,
-        mayLiveDrop: mayLiveDrop
+        mayLiveDrop: mayLiveDrop,
+        isVarTests: joinIsVarTests(&a.isVarTests, &b.isVarTests),
+        ruledOut: joinRuledOut(&a.ruledOut, &b.ruledOut),
+        widenedLocals: joinWidenedLocals(&a.widenedLocals, &b.widenedLocals)
     };
 };
 
@@ -579,8 +677,8 @@ fn siftDownHeld(xs: &mut List<HeldEntry>, start: Int, end: Int) -> Int writes(xs
         child = root + root + 1;
         right = child + 1;
         best = child;
-        if right < end && placeBefore(get(*xs, child).place, get(*xs, right).place) { best = right; };
-        if best < 0 || best >= end || !placeBefore(get(*xs, root).place, get(*xs, best).place) { return 0; };
+        if right < end && heldBefore(get(*xs, child), get(*xs, right)) { best = right; };
+        if best < 0 || best >= end || !heldBefore(get(*xs, root), get(*xs, best)) { return 0; };
         d = (*xs).swap(root, best);
         root = best;
     };
@@ -596,7 +694,7 @@ fn sortedHeldEntries(st: &MoveState) -> List<HeldEntry> ~ {
         i = 1;
         while i < m [{ affirm i >= 1; affirm i <= m; affirm size(raw) = m; }] ~ {
             j = i;
-            while j > 0 && placeBefore(get(&raw, j).place, get(&raw, j - 1).place) [{ affirm j >= 0; affirm j <= i; affirm i < m; affirm size(raw) = m; }] ~ {
+            while j > 0 && heldBefore(get(&raw, j), get(&raw, j - 1)) [{ affirm j >= 0; affirm j <= i; affirm i < m; affirm size(raw) = m; }] ~ {
                 d = raw.swap(j - 1, j);
                 j = j - 1;
             };

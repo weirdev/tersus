@@ -283,8 +283,31 @@ fn exactStepPrefix(prefix: &List<Step>, path: &List<Step>) -> Bool ~ {
     };
     return true;
 };
+enum LinearPartKind { Value, Nominal, EnumPayload };
+impl Clone for LinearPartKind { };
+impl Copy for LinearPartKind { };
+impl Eq for LinearPartKind { };
+
+fn linearPartKindRank(k: LinearPartKind) -> Int [{ }] [{ }] {
+    match k {
+        LinearPartKind::Value => { return 0; },
+        LinearPartKind::Nominal => { return 1; },
+        LinearPartKind::EnumPayload => { return 2; },
+    };
+};
+
+struct LinearPart {
+    pub steps: List<Step>,
+    pub kind: LinearPartKind,
+    pub variant: String
+};
+impl Clone for LinearPart { };
+
 fn containsPlace(a: &Place, b: &Place) -> Bool ~ {
     return a.root = b.root && exactStepPrefix(&a.steps, &b.steps);
+};
+fn containsPlaceCompat(a: &Place, b: &Place) -> Bool ~ {
+    return a.root = b.root && stepPrefix(&a.steps, &b.steps);
 };
 fn concatSteps(a: &List<Step>, b: &List<Step>) -> List<Step> ~ {
     out = clone(a);
@@ -728,11 +751,17 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         };
         if (*d).isGhost {
             if (*d).kind = DefKind::Fn { ghostFns.insert(clone((*d).canonicalName)); }
-            else if (*d).kind = DefKind::Struct { ghostStructs.insert(clone((*d).canonicalName)); };
+            else if (*d).kind = DefKind::Struct || (*d).kind = DefKind::Enum { ghostStructs.insert(clone((*d).canonicalName)); };
         };
         if (*d).kind = DefKind::Fn && defLocalInvariantGenRole(&program.defs, di).eqStr("close") {
             localCloseFns.insert(clone((*d).canonicalName));
         };
+    };
+    for gfi in 0..size(&program.ghostFns) {
+        ghostFns.insert(clone((*(&get(program.ghostFns, gfi))).name));
+    };
+    for gti in 0..size(&program.ghostTypes) {
+        ghostStructs.insert(clone((*(&get(program.ghostTypes, gti))).name));
     };
     let genericByName: HashMap<String, Int> = HashMap::withCapacity(size(&program.generics));
     let lifetimeGenericBases: HashSet<String> = HashSet::new();
@@ -1380,34 +1409,63 @@ fn holdsDropDecl(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String
 fn holdsDrop(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
     return holdsDropGo(mp, drops, HashSet::new(), ty);
 };
-fn linearPartsGo(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, depth: Int, ty: &List<Token>) -> List<List<Step>> ~ {
-    if depth > 8 { return []; };
+fn linearPartsGo(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    memo: &mut HashMap<String, List<LinearPart>>,
+    hitCycle: &mut Bool,
+    ty: &List<Token>
+) -> List<LinearPart> ~ {
+    if size(ty) = 0 { return []; };
     tag = textStrAt(ty, 0);
-    if tag.same("block") || tag.same("blockr") { return [[]]; };
+    if tag.same("block") || tag.same("blockr") {
+        return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+    };
+    if isPrimitiveScalarTag(tag) || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") || isClosureTypeTag(tag) {
+        return [];
+    };
+    if tag.same("array") {
+        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+        subArr = linearPartsGo(mp, linearTypes, drops, seen, memo, hitCycle, &elem);
+        if size(&subArr) > 0 {
+            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+        };
+        return [];
+    };
     if tag.same("tuple") {
         out = [];
         ets = tupleElementTypes(ty);
         for i in 0..size(&ets) {
-            sub = linearPartsGo(mp, linearTypes, drops, depth + 1, get(&ets, i));
-            for path in &sub {
+            sub = linearPartsGo(mp, linearTypes, drops, seen, memo, hitCycle, get(&ets, i));
+            for lp in &sub {
                 row = [Step::SField { owner: String::fromStr("$tuple"), field: String::fromInt(i) }];
-                for st in path { row.push(clone(st)); };
-                out.push(row);
+                for st in &lp.steps { row.push(clone(st)); };
+                out.push(LinearPart { steps: row, kind: lp.kind, variant: clone(lp.variant) });
             };
         };
         return out;
     };
     if tag.same("uninit") {
         inner = sliceTokens(ty, 1, size(ty));
-        if ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || size(linearPartsGo(mp, linearTypes, drops, depth + 1, &inner)) > 0 { return [[]]; };
+        subUn = linearPartsGo(mp, linearTypes, drops, seen, memo, hitCycle, &inner);
+        if ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || size(&subUn) > 0 {
+            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+        };
         return [];
     };
     if tag.same("named") {
         base = textStrAt(ty, 1);
         if drops.contains(&base) { return []; };
-        if linearTypes.contains(&base) { return [[]]; };
+        out = [];
+        if linearTypes.contains(&base) {
+            out.push(LinearPart { steps: [], kind: LinearPartKind::Nominal, variant: String::new() });
+        };
         inst = instanceNameAt(ty, 0);
-        return linearPartsDecl(mp, linearTypes, drops, depth, &inst);
+        sub = linearPartsDecl(mp, linearTypes, drops, seen, memo, hitCycle, &inst);
+        for lp in &sub { out.push(clone(lp)); };
+        return out;
     };
     if tag.same("variant") {
         v = textStrAt(ty, 1);
@@ -1415,45 +1473,125 @@ fn linearPartsGo(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSe
         if size(own.bytes) = 0 { return []; };
         base = baseNameOf(&own);
         if HashSet::contains(drops, &base) { return []; };
-        if HashSet::contains(linearTypes, &base) { return [[]]; };
-        return linearPartsDecl(mp, linearTypes, drops, depth, &own);
+        out = [];
+        if HashSet::contains(linearTypes, &base) {
+            out.push(LinearPart { steps: [], kind: LinearPartKind::Nominal, variant: String::new() });
+        };
+        sub = linearPartsDecl(mp, linearTypes, drops, seen, memo, hitCycle, &own);
+        for lp in &sub { out.push(clone(lp)); };
+        return out;
     };
     return [];
 };
-fn linearPartsDecl(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, depth: Int, name: &String) -> List<List<Step>> ~ {
+fn linearPartsDecl(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    memo: &mut HashMap<String, List<LinearPart>>,
+    hitCycle: &mut Bool,
+    name: &String
+) -> List<LinearPart> ~ {
+    mi = (*memo).lookupIndex(name);
+    if mi >= 0 { return clone(*(*memo).valueRefAt(mi)); };
+    if (*seen).contains(name) {
+        *hitCycle = true;
+        return [];
+    };
     p5i97 = mp.table.decls.lookupIndex(name);
     if p5i97 < 0 { return []; };
+    (*seen).insert(clone(*name));
+    prevHit = *hitCycle;
+    *hitCycle = false;
     d = mp.table.decls.valueRefAt(p5i97);
+    out = [];
     if (*d).isStruct {
-        out = [];
         for fi in 0..size(&(*d).structFields) {
             if fi < size(&(*d).structFields) {
                 f = &get((*d).structFields, fi);
-                sub = linearPartsGo(mp, linearTypes, drops, depth + 1, &(*f).ty);
-                for path in &sub {
-                    row = [Step::SField { owner: clone(name), field: clone((*f).name) }];
-                    for st in path { row.push(clone(st)); };
-                    out.push(row);
+                sub = linearPartsGo(mp, linearTypes, drops, seen, memo, hitCycle, &(*f).ty);
+                for lp in &sub {
+                    row = [Step::SField { owner: clone(*name), field: clone((*f).name) }];
+                    for st in &lp.steps { row.push(clone(st)); };
+                    out.push(LinearPart { steps: row, kind: lp.kind, variant: clone(lp.variant) });
                 };
             };
         };
-        return out;
+    } else {
+        for vi in 0..size(&(*d).enumVariants) {
+            if vi < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, vi);
+                varHasLin = false;
+                for fi in 0..size(&(*vr).fields) {
+                    if !varHasLin && fi < size(&(*vr).fields) {
+                        f = &get((*vr).fields, fi);
+                        subVar = linearPartsGo(mp, linearTypes, drops, seen, memo, hitCycle, &(*f).ty);
+                        if size(&subVar) > 0 {
+                            varHasLin = true;
+                        };
+                    };
+                };
+                if varHasLin {
+                    out.push(LinearPart { steps: [], kind: LinearPartKind::EnumPayload, variant: clone((*vr).name) });
+                };
+            };
+        };
     };
+    (*seen).remove(name);
+    myHit = *hitCycle;
+    if !myHit { (*memo).insert(clone(*name), clone(out)); };
+    if prevHit { *hitCycle = true; };
+    return out;
+};
+fn linearParts(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> List<LinearPart> ~ {
+    if size(ty) = 0 { return []; };
+    tag = textStrAt(ty, 0);
+    if isPrimitiveScalarTag(tag) || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") || isClosureTypeTag(tag) {
+        return [];
+    };
+    if tag.same("block") || tag.same("blockr") {
+        return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+    };
+    let seen: HashSet<String> = HashSet::new();
+    let memo: HashMap<String, List<LinearPart>> = HashMap::new();
+    hitCycle = false;
+    return linearPartsGo(mp, linearTypes, drops, &mut seen, &mut memo, &mut hitCycle, ty);
+};
+fn variantFieldLinearParts(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    variantName: &String
+) -> List<LinearPart> ~ {
+    own = ownerOf(mp, variantName);
+    if size(&own.bytes) = 0 { return []; };
+    dIdx = mp.table.decls.lookupIndex(&own);
+    if dIdx < 0 { return []; };
+    d = mp.table.decls.valueRefAt(dIdx);
+    if (*d).isStruct { return []; };
+    let seen: HashSet<String> = HashSet::new();
+    let memo: HashMap<String, List<LinearPart>> = HashMap::new();
+    hitCycle = false;
+    out = [];
     for vi in 0..size(&(*d).enumVariants) {
         if vi < size(&(*d).enumVariants) {
             vr = &get((*d).enumVariants, vi);
-            for fi in 0..size(&(*vr).fields) {
-                if fi < size(&(*vr).fields) {
-                    f = &get((*vr).fields, fi);
-                    if size(linearPartsGo(mp, linearTypes, drops, depth + 1, &(*f).ty)) > 0 { return [[]]; };
+            if (*vr).name = *variantName {
+                for fi in 0..size(&(*vr).fields) {
+                    if fi < size(&(*vr).fields) {
+                        f = &get((*vr).fields, fi);
+                        sub = linearPartsGo(mp, linearTypes, drops, &mut seen, &mut memo, &mut hitCycle, &(*f).ty);
+                        for lp in &sub {
+                            row = [Step::SField { owner: clone(*variantName), field: clone((*f).name) }];
+                            for st in &lp.steps { row.push(clone(st)); };
+                            out.push(LinearPart { steps: row, kind: lp.kind, variant: clone(lp.variant) });
+                        };
+                    };
                 };
             };
         };
     };
-    return [];
-};
-fn linearParts(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> List<List<Step>> ~ {
-    return linearPartsGo(mp, linearTypes, drops, 0, ty);
+    return out;
 };
 
 // ReferenceReach: 0 = AnyReference, 1 = UpdateReference, 2 = SlotReference
@@ -2061,15 +2199,15 @@ fn isGhostPermType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
     return false;
 };
 fn isGhostFnName(mp: &MoveProgram, name: &String) -> Bool ~ {
-    if size(&name.bytes) = 0 { return false; };
+    if mp.ghostFns.size() = 0 || size(&name.bytes) = 0 { return false; };
     if HashSet::contains(&mp.ghostFns, name) { return true; };
     p = mp.instances.lookupIndex(name);
     if p >= 0 {
-        gen = clone((*mp.instances.valueRefAt(p)).generic);
-        if HashSet::contains(&mp.ghostFns, &gen) { return true; };
+        gen = &(*mp.instances.valueRefAt(p)).generic;
+        if HashSet::contains(&mp.ghostFns, gen) { return true; };
     };
-    bn = baseNameOf(name);
-    return HashSet::contains(&mp.ghostFns, &bn);
+    bn = baseNameOfStr(name.asStr());
+    return mp.ghostFns.contains(&bn);
 };
 
 // Strictly identifies `@localInvariantGen(close)` hooks recorded in `mp.localCloseFns` from `program.defs`.
@@ -2620,8 +2758,14 @@ fn implOwnerOf(mp: &MoveProgram, defId: Int) -> String ~ {
     return String::new();
 };
 
-fn mayContainLinearGoWith(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>, depth: Int, allowPolyParam: Bool) -> Bool ~ {
-    if depth > 8 || size(ty) = 0 { return true; };
+fn mayContainLinearSeen(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    ty: &List<Token>,
+    seen: &mut HashSet<String>,
+    allowPolyParam: Bool
+) -> Bool ~ {
+    if size(ty) = 0 { return true; };
     tag = textStrAt(ty, 0);
     if allowPolyParam && (tag.same("param") || tag.same("proj")) {
         return false;
@@ -2636,46 +2780,54 @@ fn mayContainLinearGoWith(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &
     if tag.same("tuple") {
         ets = tupleElementTypes(ty);
         for ei in 0..size(&ets) {
-            if mayContainLinearGoWith(mp, linearTypes, get(&ets, ei), depth + 1, allowPolyParam) { return true; };
+            if mayContainLinearSeen(mp, linearTypes, get(&ets, ei), seen, allowPolyParam) { return true; };
         };
         return false;
     };
     if tag.same("uninit") {
         if size(ty) <= 1 { return true; };
         inner = sliceTokens(ty, 1, size(ty));
-        return mayContainLinearGoWith(mp, linearTypes, &inner, depth + 1, allowPolyParam);
+        return mayContainLinearSeen(mp, linearTypes, &inner, seen, allowPolyParam);
     };
     if tag.same("array") {
         endElem = typeEnd(ty, 1);
         if endElem <= 1 || endElem > size(ty) { return true; };
         elem = sliceTokens(ty, 1, endElem);
-        return mayContainLinearGoWith(mp, linearTypes, &elem, depth + 1, allowPolyParam);
+        return mayContainLinearSeen(mp, linearTypes, &elem, seen, allowPolyParam);
     };
     le = listElement(&mp.storage, ty);
     if le is Option::Some {
         elem = (le as Option::Some).value;
-        return mayContainLinearGoWith(mp, linearTypes, &elem, depth + 1, allowPolyParam);
+        return mayContainLinearSeen(mp, linearTypes, &elem, seen, allowPolyParam);
     };
     be = boxContent(&mp.storage, ty);
     if be is Option::Some {
         inner = (be as Option::Some).value;
-        return mayContainLinearGoWith(mp, linearTypes, &inner, depth + 1, allowPolyParam);
+        return mayContainLinearSeen(mp, linearTypes, &inner, seen, allowPolyParam);
     };
     if tag.same("named") {
         nm = textAt(ty, 1);
         base = baseNameOf(&nm);
         inst = instanceNameAt(ty, 0);
         if HashSet::contains(linearTypes, &base) || isThreadHandleType(mp, &base, &inst) || isLocalCellType(mp, &base, &inst) { return true; };
+        if (*seen).contains(&inst) { return false; };
+        (*seen).insert(clone(inst));
         meIdx = mp.table.modelElems.lookupIndex(&inst);
         if meIdx < 0 { meIdx = mp.table.modelElems.lookupIndex(&base); };
         if meIdx >= 0 {
-            return mayContainLinearGoWith(mp, linearTypes, mp.table.modelElems.valueRefAt(meIdx), depth + 1, allowPolyParam);
+            res = mayContainLinearSeen(mp, linearTypes, mp.table.modelElems.valueRefAt(meIdx), seen, allowPolyParam);
+            (*seen).remove(&inst);
+            return res;
         };
         decl = loanDeclaration(mp, ty, &inst);
-        if !decl.found { return true; };
+        if !decl.found { (*seen).remove(&inst); return true; };
         for fi in 0..size(&decl.fields) {
-            if mayContainLinearGoWith(mp, linearTypes, get(&decl.fields, fi), depth + 1, allowPolyParam) { return true; };
+            if mayContainLinearSeen(mp, linearTypes, get(&decl.fields, fi), seen, allowPolyParam) {
+                (*seen).remove(&inst);
+                return true;
+            };
         };
+        (*seen).remove(&inst);
         return false;
     };
     if tag.same("variant") {
@@ -2684,33 +2836,321 @@ fn mayContainLinearGoWith(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &
         if size(own.bytes) = 0 { return true; };
         base = baseNameOf(&own);
         if HashSet::contains(linearTypes, &base) || isThreadHandleType(mp, &base, &own) || isLocalCellType(mp, &base, &own) { return true; };
+        if (*seen).contains(&own) { return false; };
         dIdx = mp.table.decls.lookupIndex(&own);
         if dIdx < 0 { return true; };
+        (*seen).insert(clone(own));
         fts = declFieldTypes(mp.table.decls.valueRefAt(dIdx));
         for fi in 0..size(&fts) {
-            if mayContainLinearGoWith(mp, linearTypes, get(&fts, fi), depth + 1, allowPolyParam) { return true; };
+            if mayContainLinearSeen(mp, linearTypes, get(&fts, fi), seen, allowPolyParam) {
+                (*seen).remove(&own);
+                return true;
+            };
         };
+        (*seen).remove(&own);
         return false;
     };
     return true;
+};
+
+fn mayContainLinearGoWith(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>, depth: Int, allowPolyParam: Bool) -> Bool ~ {
+    if size(ty) = 0 { return true; };
+    tag = textStrAt(ty, 0);
+    if allowPolyParam && (tag.same("param") || tag.same("proj")) { return false; };
+    if tag.same("var") || tag.same("typevar") || tag.same("block") || tag.same("blockr") || tag.same("mutref") || tag.same("lmutref") { return true; };
+    if scalarType(ty) || tag.same("addr") || tag.same("fn") || tag.same("fnc") || tag.same("ref") || tag.same("sref") || tag.same("lref") { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    return mayContainLinearSeen(mp, linearTypes, ty, &mut seen, allowPolyParam);
 };
 
 fn mayContainLinearGo(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &List<Token>, depth: Int) -> Bool ~ {
     return mayContainLinearGoWith(mp, linearTypes, ty, depth, false);
 };
 
+fn isCellPermDef(defs: &List<DefEntry>, tid: Int) -> Bool ~ {
+    li = defBaseLangItem(defs, tid);
+    return li is Option::Some && (li as Option::Some).value = LangItem::CellPerm;
+};
 fn isGhostNamedBase(mp: &MoveProgram, base: &String) -> Bool ~ {
+    if HashSet::contains(&mp.ghostStructs, base) { return true; };
+    if size(&mp.storage.cellPermName.bytes) > 0 && *base = mp.storage.cellPermName { return true; };
     dIdx = mp.typeDefIds.lookupIndex(base);
     if dIdx < 0 { return false; };
     dId = *mp.typeDefIds.valueRefAt(dIdx);
-    return dId >= 0 && defIsGhost(&mp.defs, dId);
+    return dId >= 0 && (defIsGhost(&mp.defs, dId) || isCellPermDef(&mp.defs, dId));
 };
 
 fn isGhostNamedBaseStr<'a>(mp: &MoveProgram, base: Str<'a>) -> Bool ~ {
+    if mp.ghostStructs.contains(&base) { return true; };
+    if size(&mp.storage.cellPermName.bytes) > 0 && base.sameString(&mp.storage.cellPermName) { return true; };
     dIdx = mp.typeDefIds.lookupIndex(&base);
     if dIdx < 0 { return false; };
     dId = *mp.typeDefIds.valueRefAt(dIdx);
-    return dId >= 0 && defIsGhost(&mp.defs, dId);
+    return dId >= 0 && (defIsGhost(&mp.defs, dId) || isCellPermDef(&mp.defs, dId));
+};
+
+fn isGhostType(mp: &MoveProgram, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if tag.same("block") || tag.same("blockr") { return true; };
+    if isRefTag(tag) {
+        uInner = unwrapRefTokens(ty);
+        return isGhostType(mp, &uInner);
+    };
+    if (tag.same("lref") || tag.same("lmutref")) && size(ty) > 2 {
+        lInner = sliceTokens(ty, 2, size(ty));
+        return isGhostType(mp, &lInner);
+    };
+    if tag.same("named") && size(ty) >= 2 {
+        nm = textStrAt(ty, 1);
+        base = baseNameOfStr(nm);
+        if isGhostNamedBaseStr(mp, base) { return true; };
+        inst = instanceNameAt(ty, 0);
+        return HashSet::contains(&mp.ghostStructs, &inst);
+    };
+    if tag.same("variant") && size(ty) >= 2 {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(&own.bytes) = 0 { return false; };
+        base = baseNameOf(&own);
+        return isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, &own);
+    };
+    if tag.same("tuple") {
+        ets = tupleElementTypes(ty);
+        if size(&ets) = 0 { return false; };
+        for i in 0..size(&ets) {
+            if !isGhostType(mp, get(&ets, i)) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+
+fn hasRuntimeLinearPartGo(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    memo: &mut HashMap<String, Bool>,
+    hitCycle: &mut Bool,
+    ty: &List<Token>
+) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if isPrimitiveScalarTag(tag) || tag.same("block") || tag.same("blockr") || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") || isClosureTypeTag(tag) {
+        return false;
+    };
+    if tag.same("array") {
+        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+        return hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, memo, hitCycle, &elem);
+    };
+    if tag.same("tuple") {
+        ets = tupleElementTypes(ty);
+        for i in 0..size(&ets) {
+            if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, memo, hitCycle, get(&ets, i)) { return true; };
+        };
+        return false;
+    };
+    if tag.same("uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, memo, hitCycle, &inner);
+    };
+    if tag.same("named") && size(ty) >= 2 {
+        baseStr = textStrAt(ty, 1);
+        base = baseNameOfStr(baseStr).toString();
+        inst = instanceNameAt(ty, 0);
+        if size(&mp.storage.cellPermName.bytes) > 0 && base = mp.storage.cellPermName { return false; };
+        tidCp = HashMap::lookup(&mp.typeDefIds, &base, 0 - 1);
+        if tidCp >= 0 && isCellPermDef(&mp.defs, tidCp) { return false; };
+        if isLocalCellType(mp, &base, &inst) || isThreadHandleType(mp, &base, &inst) { return true; };
+        isGhost = isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, &inst);
+        if !isGhost {
+            if HashSet::contains(drops, &base) {
+                targs = namedTypeArgs(ty);
+                for ai in 0..size(&targs) {
+                    if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, memo, hitCycle, get(&targs, ai)) { return true; };
+                };
+                return false;
+            };
+            if HashSet::contains(linearTypes, &base) { return true; };
+        };
+        return hasRuntimeLinearDecl(mp, linearTypes, drops, seen, memo, hitCycle, &inst);
+    };
+    if tag.same("variant") && size(ty) >= 2 {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(&own.bytes) = 0 { return false; };
+        base = baseNameOf(&own);
+        if isLocalCellType(mp, &base, &own) || isThreadHandleType(mp, &base, &own) { return true; };
+        isGhost = isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, &own);
+        if !isGhost {
+            if HashSet::contains(drops, &base) { return false; };
+            if HashSet::contains(linearTypes, &base) { return true; };
+        };
+        return hasRuntimeLinearDecl(mp, linearTypes, drops, seen, memo, hitCycle, &own);
+    };
+    return false;
+};
+
+fn hasRuntimeLinearDecl(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    memo: &mut HashMap<String, Bool>,
+    hitCycle: &mut Bool,
+    name: &String
+) -> Bool ~ {
+    mi = (*memo).lookupIndex(name);
+    if mi >= 0 { return *(*memo).valueRefAt(mi); };
+    if (*seen).contains(name) {
+        *hitCycle = true;
+        return false;
+    };
+    dIdx = mp.table.decls.lookupIndex(name);
+    if dIdx < 0 { return false; };
+    (*seen).insert(clone(*name));
+    prevHit = *hitCycle;
+    *hitCycle = false;
+    d = mp.table.decls.valueRefAt(dIdx);
+    found = false;
+    if (*d).isStruct {
+        for fi in 0..size(&(*d).structFields) {
+            if !found && fi < size(&(*d).structFields) {
+                f = &get((*d).structFields, fi);
+                if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, memo, hitCycle, &(*f).ty) { found = true; };
+            };
+        };
+    } else {
+        for vi in 0..size(&(*d).enumVariants) {
+            if !found && vi < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, vi);
+                for fi in 0..size(&(*vr).fields) {
+                    if !found && fi < size(&(*vr).fields) {
+                        f = &get((*vr).fields, fi);
+                        if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, memo, hitCycle, &(*f).ty) { found = true; };
+                    };
+                };
+            };
+        };
+    };
+    (*seen).remove(name);
+    myHit = *hitCycle;
+    if !myHit { (*memo).insert(clone(*name), found); };
+    if prevHit { *hitCycle = true; };
+    return found;
+};
+
+fn hasRuntimeLinearPart(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if isPrimitiveScalarTag(tag) || tag.same("block") || tag.same("blockr") || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") || isClosureTypeTag(tag) {
+        return false;
+    };
+    let seen: HashSet<String> = HashSet::new();
+    let memo: HashMap<String, Bool> = HashMap::new();
+    hitCycle = false;
+    return hasRuntimeLinearPartGo(mp, linearTypes, drops, &mut seen, &mut memo, &mut hitCycle, ty);
+};
+
+fn hasCustomDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: &mut HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if isPrimitiveScalarTag(tag) || tag.same("block") || tag.same("blockr") || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") {
+        return false;
+    };
+    if isClosureTypeTag(tag) { return true; };
+    if tag.same("array") {
+        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+        return hasCustomDropGo(mp, drops, seen, &elem);
+    };
+    if tag.same("tuple") {
+        ets = tupleElementTypes(ty);
+        for i in 0..size(&ets) {
+            if hasCustomDropGo(mp, drops, seen, get(&ets, i)) { return true; };
+        };
+        return false;
+    };
+    if tag.same("uninit") {
+        inner = sliceTokens(ty, 1, size(ty));
+        return hasCustomDropGo(mp, drops, seen, &inner);
+    };
+    if tag.same("named") && size(ty) >= 2 {
+        base = textStrAt(ty, 1);
+        inst = instanceNameAt(ty, 0);
+        if drops.contains(&base) && !isTrustedStorageMove(mp, ty) { return true; };
+        if isTrustedStorageMove(mp, ty) {
+            targs = namedTypeArgs(ty);
+            for ai in 0..size(&targs) {
+                if hasCustomDropGo(mp, drops, seen, get(&targs, ai)) { return true; };
+            };
+            return false;
+        };
+        if (*seen).contains(&inst) { return false; };
+        dIdx = mp.table.decls.lookupIndex(&inst);
+        if dIdx < 0 { return false; };
+        (*seen).insert(clone(inst));
+        d = mp.table.decls.valueRefAt(dIdx);
+        found = false;
+        if (*d).isStruct {
+            for fi in 0..size(&(*d).structFields) {
+                if !found && fi < size(&(*d).structFields) {
+                    if hasCustomDropGo(mp, drops, seen, &(*(&get((*d).structFields, fi))).ty) { found = true; };
+                };
+            };
+        } else {
+            for vi in 0..size(&(*d).enumVariants) {
+                if !found && vi < size(&(*d).enumVariants) {
+                    vr = &get((*d).enumVariants, vi);
+                    for fi in 0..size(&(*vr).fields) {
+                        if !found && fi < size(&(*vr).fields) {
+                            if hasCustomDropGo(mp, drops, seen, &(*(&get((*vr).fields, fi))).ty) { found = true; };
+                        };
+                    };
+                };
+            };
+        };
+        (*seen).remove(&inst);
+        return found;
+    };
+    if tag.same("variant") && size(ty) >= 2 {
+        v = textStrAt(ty, 1);
+        own = ownerOfStr(mp, v);
+        if size(&own.bytes) = 0 { return false; };
+        base = baseNameOf(&own);
+        if HashSet::contains(drops, &base) { return true; };
+        if (*seen).contains(&own) { return false; };
+        dIdx = mp.table.decls.lookupIndex(&own);
+        if dIdx < 0 { return false; };
+        (*seen).insert(clone(own));
+        d = mp.table.decls.valueRefAt(dIdx);
+        found = false;
+        if !(*d).isStruct {
+            for vi in 0..size(&(*d).enumVariants) {
+                if !found && vi < size(&(*d).enumVariants) {
+                    vr = &get((*d).enumVariants, vi);
+                    for fi in 0..size(&(*vr).fields) {
+                        if !found && fi < size(&(*vr).fields) {
+                            if hasCustomDropGo(mp, drops, seen, &(*(&get((*vr).fields, fi))).ty) { found = true; };
+                        };
+                    };
+                };
+            };
+        };
+        (*seen).remove(&own);
+        return found;
+    };
+    return false;
+};
+
+fn hasCustomDropType(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if size(ty) = 0 { return false; };
+    tag = textStrAt(ty, 0);
+    if isPrimitiveScalarTag(tag) || tag.same("block") || tag.same("blockr") || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") {
+        return false;
+    };
+    let seen: HashSet<String> = HashSet::new();
+    return hasCustomDropGo(mp, drops, &mut seen, ty);
 };
 
 // Check O(1) ghost declaration membership before any referenceReach/linear traversal.
@@ -2724,14 +3164,14 @@ fn isNonLinearGhostType(mp: &MoveProgram, linearTypes: &HashSet<String>, ty: &Li
     return !mayContainLinearGo(mp, linearTypes, ty, 0);
 };
 
-fn isNonLinearGhostCopyGo(
+fn isNonLinearGhostCopySeen(
     copies: &HashSet<String>,
     mp: &MoveProgram,
     linearTypes: &HashSet<String>,
     ty: &List<Token>,
-    depth: Int
+    seen: &mut HashSet<String>
 ) -> Bool ~ {
-    if depth > 8 || !wordIs(ty, 0, "named") { return false; };
+    if !wordIs(ty, 0, "named") { return false; };
     nm = textStrAt(ty, 1);
     base = baseNameOfStr(nm);
     if isGhostNamedBaseStr(mp, base) {
@@ -2740,29 +3180,47 @@ fn isNonLinearGhostCopyGo(
         return !mayContainLinearGo(mp, linearTypes, ty, 0);
     };
     if !copies.contains(&base) { return false; };
+    inst = instanceNameAt(ty, 0);
+    if (*seen).contains(&inst) { return false; };
     args = namedTypeArgs(ty);
     if size(&args) = 0 { return false; };
+    (*seen).insert(clone(inst));
     hasGhostArg = false;
     for ai in 0..size(&args) {
         a = get(&args, ai);
-        if isNonLinearGhostCopyGo(copies, mp, linearTypes, a, depth + 1) {
+        if isNonLinearGhostCopySeen(copies, mp, linearTypes, a, seen) {
             hasGhostArg = true;
         } else if !isCopyType(copies, mp, a) {
+            (*seen).remove(&inst);
             return false;
         };
     };
+    (*seen).remove(&inst);
     if !hasGhostArg { return false; };
     return !mayHoldUpdate(mp, ty);
+};
+
+fn isNonLinearGhostCopyGo(
+    copies: &HashSet<String>,
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    ty: &List<Token>,
+    depth: Int
+) -> Bool ~ {
+    if !wordIs(ty, 0, "named") { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    return isNonLinearGhostCopySeen(copies, mp, linearTypes, ty, &mut seen);
 };
 
 // MoveCache.flags bitmask:
 //   1 = mayHoldRef, 2 = refContents, 4 = copy, 8 = holdsDrop,
 //   16 = mayHoldThread, 32 = holdsPermRef,
 //   64 = non-empty linearParts entry, 128 = non-empty refFieldNames entry,
-//   256 = nonLinearGhost, 512 = mayHoldUpdate, 1024 = ghostSnapUnsafe.
+//   256 = nonLinearGhost, 512 = mayHoldUpdate, 1024 = ghostSnapUnsafe,
+//   2048 = hasRuntimeLinearPart (runtime linear / local_invariant / RawCell / Thread / Uninit).
 struct MoveCache {
     pub flags: HashMap<String, Int>,
-    pub linearParts: HashMap<String, List<List<Step>>>,
+    pub linearParts: HashMap<String, List<LinearPart>>,
     pub refFieldNames: HashMap<String, List<String>>
 };
 fn buildMoveCache(
@@ -2773,7 +3231,7 @@ fn buildMoveCache(
     checkedFns: &List<FnInfo>
 ) -> MoveCache ~ {
     let flags: HashMap<String, Int> = HashMap::new();
-    let lp: HashMap<String, List<List<Step>>> = HashMap::new();
+    let lp: HashMap<String, List<LinearPart>> = HashMap::new();
     let rfn: HashMap<String, List<String>> = HashMap::new();
     for fi in 0..size(checkedFns) {
         info = &get(*checkedFns, fi);
@@ -2817,6 +3275,9 @@ fn buildMoveCache(
                         bits = bits + 128;
                         rfn.insert(clone(k), rfnVal);
                     };
+                    if hasRuntimeLinearPart(mp, linearTypes, drops, &(*d).ty) {
+                        bits = bits + 2048;
+                    };
                     flags.insert(k, bits);
                 };
             };
@@ -2827,6 +3288,12 @@ fn buildMoveCache(
         linearParts: lp,
         refFieldNames: rfn
     };
+};
+fn cachedHasRuntimeLinearPart(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    k = typeKey(ty);
+    p = cache.flags.lookupIndex(&k);
+    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 2048) != 0; };
+    return hasRuntimeLinearPart(mp, linearTypes, drops, ty);
 };
 fn cachedIsNonLinearGhostType(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
     if !wordIs(ty, 0, "named") { return false; };
@@ -2986,9 +3453,9 @@ fn localTypeOf(fnInfo: &FnInfo, local: Int) -> List<Token> ~ {
 fn placeTypeOf(mp: &MoveProgram, fnInfo: &FnInfo, place: &Place) -> Option<List<Token>> ~ {
     return projectedPlaceType(mp, fnInfo, place, false);
 };
-fn projectedPlaceType(mp: &MoveProgram, fnInfo: &FnInfo, place: &Place, indexed: Bool) -> Option<List<Token>> ~ {
-    cur = Option::Some { value: localTypeOf(fnInfo, place.root) };
-    for s in &place.steps {
+fn projectedTypeFrom(mp: &MoveProgram, startTy: &List<Token>, steps: &List<Step>, indexed: Bool) -> Option<List<Token>> ~ {
+    cur = Option::Some { value: clone(*startTy) };
+    for s in steps {
         if cur is Option::None { return cur; };
         if s is Step::SField {
             sf = s as Step::SField;
@@ -3036,6 +3503,12 @@ fn projectedPlaceType(mp: &MoveProgram, fnInfo: &FnInfo, place: &Place, indexed:
         };
     };
     return cur;
+};
+fn projectedPlaceType(mp: &MoveProgram, fnInfo: &FnInfo, place: &Place, indexed: Bool) -> Option<List<Token>> ~ {
+    if place.root < 0 { return Option::None; };
+    rTyOpt = localTypeRef(fnInfo, place.root);
+    if rTyOpt is Option::None { return Option::None; };
+    return projectedTypeFrom(mp, (rTyOpt as Option::Some).value, &place.steps, indexed);
 };
 fn indexedElementType(mp: &MoveProgram, ty: &List<Token>) -> Option<List<Token>> ~ {
     if wordIs(ty, 0, "array") { return Option::Some { value: sliceTokens(ty, 1, typeEnd(ty, 1)) }; };

@@ -4,7 +4,7 @@ import std::set::set { HashSet };
 import data::codec::codec { Token };
 import data::meta::meta { LocalKind };
 import mir::full::full { FullBlock };
-import mir::full::tokens { textAt, textStrAt, wordIs, integerAt, operandEnd };
+import mir::full::tokens { textAt, textStrAt, wordIs, integerAt, numberAt, operandEnd };
 import mir::encode::wire { FnInfo };
 import mir::encode::types { baseNameOf };
 import mir::analysis::rows {
@@ -1221,4 +1221,113 @@ fn computeTakes(
         if same { converged = true; } else { skip = clone(takes); };
     };
     return takes;
+};
+fn markRowCopyUsesBad(
+    row: &List<Token>,
+    bid: Int,
+    rowIdx: Int,
+    candBlk: &HashMap<Int, Int>,
+    candUseIdx: &HashMap<Int, Int>,
+    bad: &mut HashSet<Int>
+) -> Int ~ {
+    rn = size(row);
+    if rn = 0 || wordIs(row, 0, "ghost") { return 0; };
+    if wordIs(row, 0, "assignref") {
+        ar = integerAt(row, 1).unwrapOr(0 - 1);
+        if candBlk.contains(&ar) { (*bad).insert(ar); };
+    } else if wordIs(row, 0, "peek") {
+        pk = integerAt(row, 1).unwrapOr(0 - 1);
+        if candBlk.contains(&pk) { (*bad).insert(pk); };
+    } else if wordIs(row, 0, "assign") && (wordIs(row, 2, "borrow") || wordIs(row, 2, "borrowmut")) {
+        br = integerAt(row, 3).unwrapOr(0 - 1);
+        cbIdx = candBlk.lookupIndex(&br);
+        if cbIdx >= 0 {
+            allowed = *candBlk.valueRefAt(cbIdx) = bid && candUseIdx.lookup(&br, 0 - 1) = rowIdx && numberAt(row, 4) > 0;
+            if !allowed { (*bad).insert(br); };
+        };
+    };
+    isAssign = wordIs(row, 0, "assign");
+    for k in 0..rn {
+        if k + 1 < rn && (wordIs(row, k, "copy") || wordIs(row, k, "move")) {
+            lv = integerAt(row, k + 1).unwrapOr(0 - 1);
+            cbIdx = candBlk.lookupIndex(&lv);
+            if cbIdx >= 0 {
+                allowed = k = 3 && isAssign && wordIs(row, 3, "copy")
+                    && *candBlk.valueRefAt(cbIdx) = bid && candUseIdx.lookup(&lv, 0 - 1) = rowIdx;
+                if !allowed { (*bad).insert(lv); };
+            };
+        };
+    };
+    return 0;
+};
+fn computeFusedProjs(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx: &FnCx
+) -> HashSet<Int> ~ {
+    let candBlk: HashMap<Int, Int> = HashMap::new();
+    let candUseIdx: HashMap<Int, Int> = HashMap::new();
+    hasTakes = cx.takes.size() > 0;
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 2 {
+            stmtCount = n - 1;
+            for i in 0..stmtCount {
+                row = get(&blk.lines, i);
+                if wordIs(row, 0, "assign") && (wordIs(row, 2, "readfield") || wordIs(row, 2, "tupleindex")) && wordIs(row, 3, "copy") {
+                    d = integerAt(row, 1).unwrapOr(0 - 1);
+                    if d > 0 && !isCopyLocal(mp, cache, fnInfo, cx, d) && cx.defsCount.lookup(&d, 0) = 1 && localKindOf(fnInfo, d) = LocalKind::Temp {
+                        li = fnInfo.locals.lookupIndex(&d);
+                        if li >= 0 && !(*fnInfo.locals.valueRefAt(li)).hasName {
+                            isTake = false;
+                            if hasTakes {
+                                tkP = takeSiteKey(blk.id, i);
+                                isTake = cx.takes.contains(&tkP);
+                            };
+                            if !isTake {
+                                nextI = i + 1;
+                                while nextI < stmtCount && wordIs(get(&blk.lines, nextI), 0, "ghost") [{ affirm nextI >= 0; affirm nextI <= stmtCount; }] shrinks stmtCount - nextI {
+                                    nextI = nextI + 1;
+                                };
+                                if nextI < stmtCount {
+                                    nrow = get(&blk.lines, nextI);
+                                    if wordIs(nrow, 0, "assign") {
+                                        d2 = integerAt(nrow, 1).unwrapOr(0 - 1);
+                                        if d2 != d {
+                                            ntag = textStrAt(nrow, 2);
+                                            isNextProj = (ntag.same("readfield") || ntag.same("tupleindex") || ntag.same("asvariant") || ntag.same("isvariant"))
+                                                && wordIs(nrow, 3, "copy") && integerAt(nrow, 4).unwrapOr(0 - 1) = d;
+                                            isNextBorrow = (ntag.same("borrow") || ntag.same("borrowmut"))
+                                                && integerAt(nrow, 3).unwrapOr(0 - 1) = d && numberAt(nrow, 4) > 0;
+                                            if isNextProj || isNextBorrow {
+                                                candBlk.insert(d, blk.id);
+                                                candUseIdx.insert(d, nextI);
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if candBlk.size() = 0 { return HashSet::new(); };
+    let bad: HashSet<Int> = HashSet::new();
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        for ri in 0..n {
+            d0 = markRowCopyUsesBad(get(&blk.lines, ri), blk.id, ri, &candBlk, &candUseIdx, &mut bad);
+        };
+    };
+    let out: HashSet<Int> = HashSet::new();
+    for ci in 0..candBlk.size() {
+        if ci < candBlk.size() {
+            ck = (*candBlk.entryRef(ci)).key;
+            if !bad.contains(&ck) { out.insert(ck); };
+        };
+    };
+    return out;
 };

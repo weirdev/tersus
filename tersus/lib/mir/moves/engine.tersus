@@ -18,19 +18,21 @@ import mir::analysis::rows {
 import mir::analysis::liveness { LocalBlockLiveness, localLiveness };
 import mir::moves::base {
     Step, Place, Pos, noPos, samePlace, decimalBefore, placeKey, placeListHas,
+    LinearPartKind, LinearPart, containsPlaceCompat, variantFieldLinearParts,
     nubPlaces, unionPlacesList, sortPlaces, overlaps, containsPlace, concatSteps, takeSteps,
     filterNoDeref, stepsHasDeref, stepsHasSlot, stepsHasElem,
     nubStrings, unionInts, nubInts, sortInts, intListContains,
-    MoveProgram, MoveCache, localTypeOf,
+    MoveProgram, MoveCache, localTypeOf, tupleElementTypes, lookupFieldInType,
     isCopyType, ownsHeap, ownDrop, holdsDrop, linearParts, mayHoldReference, mayHoldUpdate, holdsPermissionReferences, mayHoldThreadHandle, boxStorageInner, isCellOrPermType, isCellOrPermOrGuardType, isDropMovableType, isGhostPermType, isGhostFnName, isLocalCloseCallee, isHiddenAsyncProjType,
+    isGhostType, hasRuntimeLinearPart, hasCustomDropType, cachedHasRuntimeLinearPart,
     mayContainLinearGo, mayContainLinearGoWith, isNonLinearGhostType, isNonLinearGhostCopyGo,
     foreignSharedBlock, foreignBlockType, implOwnerOf, ownerOf, ownerOfStr, baseNameOfStr, fnTableIndexStr,
     cachedMayHoldRef, cachedMayHoldUpdate, cachedHoldsDrop, cachedHasLinearParts, cachedLinearPartsIndex, cachedRefContents, cachedRefFieldNamesIndex, refFieldNamesUncached, cachedMayHoldThreadHandle, cachedHoldsPermRefs,
-    localTypeRef, localTypeRefOr, placeTypeOf, projectedPlaceType
+    localTypeRef, localTypeRefOr, placeTypeOf, projectedPlaceType, projectedTypeFrom
 };
 import mir::moves::domain {
     FnCx, isCopyLocal, isReferenceLocal, isPackRoot, readLentParam, incomingRoot,
-    MovedEntry, HeldEntry, Loan, FieldLoanEntry, MoveState, emptyMoveState,
+    MovedEntry, HeldEntry, heldKey, IsVarTestEntry, RuledOutEntry, Loan, FieldLoanEntry, MoveState, emptyMoveState,
     joinState, sameShape, sameState, concatPlaces, concatInts,
     sortedMovedEntries, sortedHeldEntries, sortedFieldLoanEntries, sortedLoanKeys,
     fieldLoanKey, fieldLoansLookup, fieldLoansHas, putFieldLoan, removeFieldLoansFor,
@@ -46,7 +48,7 @@ import mir::moves::domain {
     message, sharedPathError, unmodelledLoan, unusedText, lostErrors, viewsDisturbed
 };
 
-import mir::moves::liveness { takeSiteKey, buildFnBlockAsVar, computeTakes };
+import mir::moves::liveness { takeSiteKey, buildFnBlockAsVar, computeTakes, computeFusedProjs };
 import mir::moves::operands {
     AccessItem, canonicalInt, constIntOf, refStepConst, mapRefSteps, mapRefStepsConst,
     isProjection, rvalueAccesses, rvalueUseLocals, sourceLocalOf, stepOfRvalue
@@ -213,9 +215,7 @@ fn take1Err(es: &List<String>) -> List<String> ~ {
     if size(es) > 0 { return [clone(get(es, 0))]; };
     return [];
 };
-fn dropNameOf(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Option<String> ~ {
-    bc = boxStorageInner(mp, ty);
-    if bc is Option::Some { bv = (bc as Option::Some).value; return dropNameOf(mp, drops, &bv); };
+fn directDropNameOf(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Option<String> ~ {
     tag = textStrAt(ty, 0);
     if tag.same("named") {
         base = textStrAt(ty, 1);
@@ -231,11 +231,40 @@ fn dropNameOf(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Op
     };
     return Option::None;
 };
+fn dropNameOf(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Option<String> ~ {
+    bc = boxStorageInner(mp, ty);
+    if bc is Option::Some { bv = (bc as Option::Some).value; return dropNameOf(mp, drops, &bv); };
+    return directDropNameOf(mp, drops, ty);
+};
 fn takenApartLocal(fnInfo: &FnInfo, local: Int) -> Bool ~ {
     return localKindOf(fnInfo, local) = LocalKind::Destructure;
 };
 
 struct DroppedOwner { pub found: Bool, pub name: String, pub owner: Place };
+fn interveningDropOwner(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, q: &Place) -> DroppedOwner ~ {
+    n = size(&q.steps);
+    if n <= 1 { return DroppedOwner { found: false, name: String::new(), owner: Place { root: 0, steps: [] } }; };
+    for k in 1..n {
+        prefix = Place { root: q.root, steps: takeSteps(&q.steps, k) };
+        pt = placeTypeOf(mp, fnInfo, &prefix);
+        if pt is Option::Some {
+            pv = (pt as Option::Some).value;
+            dn = directDropNameOf(mp, &cx.drops, &pv);
+            if dn is Option::Some { return DroppedOwner { found: true, name: (dn as Option::Some).value, owner: prefix }; };
+        };
+    };
+    return DroppedOwner { found: false, name: String::new(), owner: Place { root: 0, steps: [] } };
+};
+fn isAuthorizedDropSelfMove(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, q: &Place) -> Bool ~ {
+    if !cx.hasDropSelf || q.root != cx.dropSelf || size(&q.steps) = 0 { return false; };
+    if stepsHasDeref(&q.steps) || stepsHasSlot(&q.steps) || stepsHasElem(&q.steps) { return false; };
+    pt = placeTypeOf(mp, fnInfo, q);
+    if pt is Option::None { return false; };
+    pv = (pt as Option::Some).value;
+    isPerm = wordIs(&pv, 0, "block") || wordIs(&pv, 0, "blockr");
+    if !isPerm && !isDropMovableType(mp, &pv) { return false; };
+    return !interveningDropOwner(mp, fnInfo, cx, q).found;
+};
 fn droppedOwnerOf(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, accessLocal: Int, accessStepsLen: Int, q: &Place) -> DroppedOwner ~ {
     n = size(&q.steps);
     for k in 0..n {
@@ -246,7 +275,7 @@ fn droppedOwnerOf(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, accessLocal: Int
                 pt = placeTypeOf(mp, fnInfo, &prefix);
                 if pt is Option::Some {
                     pv = (pt as Option::Some).value;
-                    dn = dropNameOf(mp, &cx.drops, &pv);
+                    dn = if k > 0 { directDropNameOf(mp, &cx.drops, &pv) } else { dropNameOf(mp, &cx.drops, &pv) };
                     if dn is Option::Some { return DroppedOwner { found: true, name: (dn as Option::Some).value, owner: prefix }; };
                 };
             };
@@ -316,13 +345,11 @@ fn accessMoveErrorOne(
     };
     pt = placeTypeOf(mp, fnInfo, q);
     isPerm = false;
-    isDropMov = false;
     if pt is Option::Some {
         pv = (pt as Option::Some).value;
         isPerm = wordIs(&pv, 0, "block") || wordIs(&pv, 0, "blockr");
-        isDropMov = isDropMovableType(mp, &pv);
     };
-    dropsPerm = (isPerm || isDropMov) && cx.hasDropSelf && q.root = cx.dropSelf;
+    dropsPerm = isAuthorizedDropSelfMove(mp, fnInfo, cx, q);
     rootLent = HashSet::contains(&cx.lent, &q.root);
 
     if stepsHasDeref(&q.steps) {
@@ -369,11 +396,18 @@ fn accessMoveErrorOne(
             return [message(fnInfo, pos, &txt)];
         };
     };
-    if rootLent && isPerm && !dropsPerm {
-        txt = clone(namedQ).concatStr(" is a permission in a value that is lent (&T) to this function, which can lend it to an operation (Addr::get) but not use it up");
-        return [message(fnInfo, pos, &txt)];
-    };
     if rootLent && !dropsPerm {
+        if cx.hasDropSelf && q.root = cx.dropSelf {
+            ido = interveningDropOwner(mp, fnInfo, cx, q);
+            if ido.found {
+                txt = "cannot move ".concatString(&namedQ).concatStr(" out of a value of ").concat(&ido.name).concatStr(", whose drop is given the whole value: write clone(").concat(&cloneArg).concatStr(") to copy it, or take the value apart, as in ").concat(&ido.name).concatStr(" { ... } = ").concat(describePlace(fnInfo, &ido.owner)).concatStr(";");
+                return [message(fnInfo, pos, &txt)];
+            };
+        };
+        if isPerm {
+            txt = clone(namedQ).concatStr(" is a permission in a value that is lent (&T) to this function, which can lend it to an operation (Addr::get) but not use it up");
+            return [message(fnInfo, pos, &txt)];
+        };
         txt = clone(qDesc).concatStr(" is lent (&T) to this function and can only be read: write clone(").concat(&qDesc).concatStr(") to get a value of its own");
         return [message(fnInfo, pos, &txt)];
     };
@@ -505,28 +539,15 @@ fn accessTakeState(
     steps: &List<Step>,
     places: &List<Place>
 ) -> MoveState ~ {
+    lWidened = size(&st.widenedLocals) > 0 && intListContains(&st.widenedLocals, l);
     movedPlaces = [];
     usedPlaces = [];
     for q in places {
-        pt = placeTypeOf(mp, fnInfo, q);
-        isPerm = false;
-        if pt is Option::Some { pv = (pt as Option::Some).value; isPerm = wordIs(&pv, 0, "block") || wordIs(&pv, 0, "blockr"); };
-        dropsPerm = isPerm && cx.hasDropSelf && q.root = cx.dropSelf;
+        dropsPerm = isAuthorizedDropSelfMove(mp, fnInfo, cx, q);
         rootLent = HashSet::contains(&cx.lent, &q.root);
         if !stepsHasElem(&q.steps) && !stepsHasSlot(&q.steps) && (!rootLent || dropsPerm) {
             movedPlaces.push(clone(q));
-            usedPlaces.push(clone(q));
-        };
-        if rootLent { usedPlaces.push(clone(q)); };
-    };
-    p5i167 = st.may.lookupIndex(&l);
-    if p5i167 >= 0 {
-        mps = st.may.valueRefAt(p5i167);
-        for mi in 0..size(mps) {
-            if mi < size(mps) {
-                mpPlace = &get(*mps, mi);
-                usedPlaces.push(Place { root: (*mpPlace).root, steps: concatSteps(&(*mpPlace).steps, steps) });
-            };
+            if !lWidened { usedPlaces.push(clone(q)); };
         };
     };
     src = localSource(fnInfo, l);
@@ -540,16 +561,27 @@ fn accessTakeState(
             st.mayLiveDrop.remove(&q.root);
         };
     };
-    let newHeld: HashMap<String, HeldEntry> = HashMap::new();
-    for hi in 0..st.held.size() {
-        if hi < st.held.size() {
-            e = st.held.entryRef(hi);
-            keep = true;
-            for u in &usedPlaces { if overlaps(&(*e).value.place, u) { keep = false; }; };
-            if keep { newHeld.insert(clone((*e).key), clone((*e).value)); };
+    if st.held.size() > 0 && !lWidened && size(&usedPlaces) = 1 {
+        u0 = get(&usedPlaces, 0);
+        anyDrop = false;
+        for hi in 0..st.held.size() {
+            if !anyDrop && hi < st.held.size() && containsPlaceCompat(u0, &(*st.held.entryRef(hi)).value.place) {
+                anyDrop = true;
+            };
+        };
+        if anyDrop {
+            let newHeld: HashMap<String, HeldEntry> = HashMap::new();
+            for hi in 0..st.held.size() {
+                if hi < st.held.size() {
+                    e = st.held.entryRef(hi);
+                    if !containsPlaceCompat(u0, &(*e).value.place) {
+                        newHeld.insert(clone((*e).key), clone((*e).value));
+                    };
+                };
+            };
+            dHd = mem::replace(&mut st.held, newHeld);
         };
     };
-    dHd = mem::replace(&mut st.held, newHeld);
     return st;
 };
 fn accessStep(
@@ -716,6 +748,540 @@ fn placeReads(
     };
     return nubStrings(&out);
 };
+struct TrimStepsResult { pub steps: List<Step>, pub widened: Bool };
+fn trimCyclicSteps(steps: &List<Step>) -> TrimStepsResult ~ {
+    n = size(steps);
+    if n = 0 { return TrimStepsResult { steps: [], widened: false }; };
+    out = [];
+    for i in 0..n {
+        if i >= 64 { return TrimStepsResult { steps: out, widened: true }; };
+        s = get(steps, i);
+        if s is Step::SField {
+            sf = s as Step::SField;
+            if !sf.owner.eqStr("$tuple") {
+                for j in 0..size(&out) {
+                    prev = get(&out, j);
+                    if prev is Step::SField {
+                        pf = prev as Step::SField;
+                        if pf.owner = sf.owner && pf.field = sf.field {
+                            return TrimStepsResult { steps: out, widened: true };
+                        };
+                    };
+                };
+            };
+        };
+        out.push(clone(s));
+    };
+    return TrimStepsResult { steps: out, widened: false };
+};
+fn removeWidenedLocal(st: &mut MoveState, d: Int) -> Int ~ {
+    if size(&(*st).widenedLocals) = 0 || !intListContains(&(*st).widenedLocals, d) { return 0; };
+    kept = [];
+    for x in &(*st).widenedLocals { if x != d { kept.push(x); }; };
+    (*st).widenedLocals = kept;
+    return 0;
+};
+fn addWidenedLocal(st: &mut MoveState, d: Int) -> Int ~ {
+    if intListContains(&(*st).widenedLocals, d) { return 0; };
+    (*st).widenedLocals.push(d);
+    if size(&(*st).widenedLocals) > 1 {
+        dS = sortIntsInPlace(&mut (*st).widenedLocals);
+    };
+    return 0;
+};
+fn invalidateEnumTrackingForLocal(st: &mut MoveState, d: Int) -> Int ~ {
+    if size(&(*st).isVarTests) > 0 {
+        anyDrop = false;
+        for e in &(*st).isVarTests { if e.cond = d || e.place.root = d { anyDrop = true; }; };
+        if anyDrop {
+            kept = [];
+            for e in &(*st).isVarTests {
+                if e.cond != d && e.place.root != d { kept.push(clone(e)); };
+            };
+            (*st).isVarTests = kept;
+        };
+    };
+    if size(&(*st).ruledOut) > 0 {
+        anyDropR = false;
+        for e in &(*st).ruledOut { if e.place.root = d { anyDropR = true; }; };
+        if anyDropR {
+            keptR = [];
+            for e in &(*st).ruledOut {
+                if e.place.root != d { keptR.push(clone(e)); };
+            };
+            (*st).ruledOut = keptR;
+        };
+    };
+    return 0;
+};
+fn invalidateEnumTrackingForPlace(st: &mut MoveState, target: &Place) -> Int ~ {
+    if size(&(*st).isVarTests) > 0 {
+        anyDrop = false;
+        for e in &(*st).isVarTests { if overlaps(&e.place, target) { anyDrop = true; }; };
+        if anyDrop {
+            kept = [];
+            for e in &(*st).isVarTests {
+                if !overlaps(&e.place, target) { kept.push(clone(e)); };
+            };
+            (*st).isVarTests = kept;
+        };
+    };
+    if size(&(*st).ruledOut) > 0 {
+        anyDropR = false;
+        for e in &(*st).ruledOut { if overlaps(&e.place, target) { anyDropR = true; }; };
+        if anyDropR {
+            keptR = [];
+            for e in &(*st).ruledOut {
+                if !overlaps(&e.place, target) { keptR.push(clone(e)); };
+            };
+            (*st).ruledOut = keptR;
+        };
+    };
+    return 0;
+};
+fn setIsVarTest(st: &mut MoveState, cond: Int, place: Place, variant: String) -> Int ~ {
+    kept = [];
+    for e in &(*st).isVarTests {
+        if e.cond != cond { kept.push(clone(e)); };
+    };
+    kept.push(IsVarTestEntry { cond: cond, place: place, variant: variant });
+    (*st).isVarTests = kept;
+    return 0;
+};
+fn lookupIsVarTest(st: &MoveState, cond: Int) -> Option<IsVarTestEntry> ~ {
+    if size(&st.isVarTests) = 0 { return Option::None; };
+    for e in &st.isVarTests {
+        if e.cond = cond { return Option::Some { value: clone(e) }; };
+    };
+    return Option::None;
+};
+fn addRuledOut(st: &mut MoveState, place: &Place, variant: &String) -> Int ~ {
+    for e in &(*st).ruledOut {
+        if samePlace(&e.place, place) && e.variant = *variant { return 0; };
+    };
+    (*st).ruledOut.push(RuledOutEntry { place: clone(*place), variant: clone(*variant) });
+    return 0;
+};
+fn isOwnedLocalPlace(fnInfo: &FnInfo, cx: &FnCx, p: &Place) -> Bool ~ {
+    return p.root >= 0 && !HashSet::contains(&cx.lent, &p.root) && !isReferenceLocal(fnInfo, p.root) && !intListContains(&fnInfo.mutBorrowed, p.root);
+};
+fn clearHeldForLocal(st: &mut MoveState, d: Int) -> Int ~ {
+    if (*st).held.size() = 0 { return 0; };
+    hasHeldD = false;
+    for hi in 0..(*st).held.size() {
+        if !hasHeldD && hi < (*st).held.size() && (*(*st).held.entryRef(hi)).value.place.root = d { hasHeldD = true; };
+    };
+    if !hasHeldD { return 0; };
+    let newHeld: HashMap<String, HeldEntry> = HashMap::new();
+    for hi in 0..(*st).held.size() {
+        if hi < (*st).held.size() {
+            e = (*st).held.entryRef(hi);
+            if (*e).value.place.root != d { newHeld.insert(clone((*e).key), clone((*e).value)); };
+        };
+    };
+    dHeld = mem::replace(&mut (*st).held, newHeld);
+    return 0;
+};
+fn clearHeldUnder(st: &mut MoveState, target: &Place) -> Int ~ {
+    if (*st).held.size() = 0 { return 0; };
+    anyDrop = false;
+    for hi in 0..(*st).held.size() {
+        if !anyDrop && hi < (*st).held.size() && containsPlaceCompat(target, &(*(*st).held.entryRef(hi)).value.place) { anyDrop = true; };
+    };
+    if !anyDrop { return 0; };
+    let newHeld: HashMap<String, HeldEntry> = HashMap::new();
+    for hi in 0..(*st).held.size() {
+        if hi < (*st).held.size() {
+            e = (*st).held.entryRef(hi);
+            if !containsPlaceCompat(target, &(*e).value.place) { newHeld.insert(clone((*e).key), clone((*e).value)); };
+        };
+    };
+    dHeld = mem::replace(&mut (*st).held, newHeld);
+    return 0;
+};
+fn insertLinearPartsAt(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    cx: &FnCx,
+    pos: &Pos,
+    st: &mut MoveState,
+    target: &Place,
+    ty: &List<Token>
+) -> Int ~ {
+    lpIdx = cachedLinearPartsIndex(cache, ty);
+    if lpIdx >= 0 && lpIdx < cache.linearParts.size() {
+        lps = cache.linearParts.valueRefAt(lpIdx);
+        for li in 0..size(*lps) {
+            if li < size(*lps) {
+                lp = &get(*lps, li);
+                p = Place { root: target.root, steps: concatSteps(&target.steps, &(*lp).steps) };
+                k = heldKey(&p, (*lp).kind, &(*lp).variant);
+                (*st).held.insert(k, HeldEntry { place: p, kind: (*lp).kind, variant: clone((*lp).variant), pos: clone(*pos) });
+            };
+        };
+    } else if lpIdx < 0 - 1 {
+        for lp in linearParts(mp, &cx.linearTypes, &cx.drops, ty) {
+            p = Place { root: target.root, steps: concatSteps(&target.steps, &lp.steps) };
+            k = heldKey(&p, lp.kind, &lp.variant);
+            (*st).held.insert(k, HeldEntry { place: p, kind: lp.kind, variant: clone(lp.variant), pos: clone(*pos) });
+        };
+    };
+    return 0;
+};
+fn sliceStepsFrom(steps: &List<Step>, start: Int) -> List<Step> ~ {
+    n = size(steps);
+    if start < 0 || start >= n { return []; };
+    out = [];
+    for i in start..n { out.push(clone(get(steps, i))); };
+    return out;
+};
+fn extractHeldRelative(st0: &MoveState, srcPlace: &Place, pos: &Pos) -> List<HeldEntry> ~ {
+    if st0.held.size() = 0 { return []; };
+    out = [];
+    prefixLen = size(&srcPlace.steps);
+    for hi in 0..st0.held.size() {
+        if hi < st0.held.size() {
+            h = &(*st0.held.entryRef(hi)).value;
+            if containsPlaceCompat(srcPlace, &(*h).place) {
+                rel = sliceStepsFrom(&(*h).place.steps, prefixLen);
+                hPos = if (*h).pos.has { clone((*h).pos) } else { clone(*pos) };
+                out.push(HeldEntry { place: Place { root: 0, steps: rel }, kind: (*h).kind, variant: clone((*h).variant), pos: hPos });
+            };
+        };
+    };
+    return out;
+};
+fn insertRelativeHeldAt(st: &mut MoveState, target: &Place, entries: &List<HeldEntry>) -> Int ~ {
+    for e in entries {
+        pl = Place { root: target.root, steps: concatSteps(&target.steps, &e.place.steps) };
+        k = heldKey(&pl, e.kind, &e.variant);
+        (*st).held.insert(k, HeldEntry { place: pl, kind: e.kind, variant: clone(e.variant), pos: clone(e.pos) });
+    };
+    return 0;
+};
+fn placePrefixHasDrop(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, place: &Place) -> Bool ~ {
+    if place.root < 0 { return false; };
+    n = size(&place.steps);
+    if n = 0 { return false; };
+    for k in 0..n {
+        pref = Place { root: place.root, steps: takeSteps(&place.steps, k) };
+        pt = placeTypeOf(mp, fnInfo, &pref);
+        if pt is Option::Some {
+            pv = (pt as Option::Some).value;
+            if directDropNameOf(mp, &cx.drops, &pv) is Option::Some { return true; };
+        };
+    };
+    return false;
+};
+fn extractLocalPreMoveHeld(
+    mp: &MoveProgram,
+    fnInfo: &FnInfo,
+    cx: &FnCx,
+    st0: &MoveState,
+    srcLocal: Int,
+    extraSteps: &List<Step>,
+    pos: &Pos
+) -> Option<List<HeldEntry>> ~ {
+    if size(&st0.widenedLocals) > 0 && intListContains(&st0.widenedLocals, srcLocal) { return Option::None; };
+    bps = placesOf(st0, srcLocal);
+    if size(&bps) != 1 { return Option::None; };
+    bp = get(&bps, 0);
+    if bp.root < 0 { return Option::None; };
+    isLentNonDrop = HashSet::contains(&cx.lent, &bp.root) && !(cx.hasDropSelf && bp.root = cx.dropSelf);
+    if isLentNonDrop || isReferenceLocal(fnInfo, bp.root) { return Option::None; };
+    srcPlace = Place { root: bp.root, steps: concatSteps(&bp.steps, extraSteps) };
+    if !(cx.hasDropSelf && bp.root = cx.dropSelf) && placePrefixHasDrop(mp, fnInfo, cx, &srcPlace) {
+        return Option::None;
+    };
+    return Option::Some { value: extractHeldRelative(st0, &srcPlace, pos) };
+};
+fn appendPrefixedLinearParts(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    cx: &FnCx,
+    pos: &Pos,
+    ty: &List<Token>,
+    prefixStep: &Step,
+    out: &mut List<HeldEntry>
+) -> Int ~ {
+    lpIdx = cachedLinearPartsIndex(cache, ty);
+    if lpIdx >= 0 && lpIdx < cache.linearParts.size() {
+        lps = cache.linearParts.valueRefAt(lpIdx);
+        for li in 0..size(*lps) {
+            if li < size(*lps) {
+                lp = &get(*lps, li);
+                steps = [clone(*prefixStep)];
+                for s in &(*lp).steps { steps.push(clone(s)); };
+                (*out).push(HeldEntry { place: Place { root: 0, steps: steps }, kind: (*lp).kind, variant: clone((*lp).variant), pos: clone(*pos) });
+            };
+        };
+    } else if lpIdx < 0 - 1 {
+        for lp in linearParts(mp, &cx.linearTypes, &cx.drops, ty) {
+            steps = [clone(*prefixStep)];
+            for s in &lp.steps { steps.push(clone(s)); };
+            (*out).push(HeldEntry { place: Place { root: 0, steps: steps }, kind: lp.kind, variant: clone(lp.variant), pos: clone(*pos) });
+        };
+    };
+    return 0;
+};
+fn extractRvaluePreMoveHeld(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx: &FnCx,
+    st0: &MoveState,
+    pos: &Pos,
+    targetTy: &List<Token>,
+    line: &List<Token>,
+    rvPos: Int,
+    tuplePart: Bool,
+    ghostSnap: Bool
+) -> Option<List<HeldEntry>> ~ {
+    tag = textStrAt(line, rvPos);
+    if tag.same("use") {
+        if wordIs(line, rvPos + 1, "const") || ghostSnap { return Option::None; };
+        ol = operandLocalAt(line, rvPos + 1);
+        if ol is Option::None { return Option::None; };
+        src = (ol as Option::Some).value;
+        if isCopyLocal(mp, cache, fnInfo, cx, src) { return Option::None; };
+        return extractLocalPreMoveHeld(mp, fnInfo, cx, st0, src, [], pos);
+    };
+    if (tag.same("readfield") || tag.same("tupleindex")) && tuplePart {
+        ol = operandLocalAt(line, rvPos + 1);
+        if ol is Option::None { return Option::None; };
+        src = (ol as Option::Some).value;
+        fStep = stepOfRvalue(&st0.consts, line, rvPos);
+        return extractLocalPreMoveHeld(mp, fnInfo, cx, st0, src, [fStep], pos);
+    };
+    if tag.same("makedata") {
+        if wordIs(targetTy, 0, "named") {
+            base = textStrAt(targetTy, 1);
+            if cx.drops.contains(&base) { return Option::Some { value: [] }; };
+        } else if wordIs(targetTy, 0, "variant") {
+            own = ownerOfStr(mp, textStrAt(targetTy, 1));
+            ownBase = baseNameOf(&own);
+            if size(&own.bytes) > 0 && HashSet::contains(&cx.drops, &ownBase) { return Option::Some { value: [] }; };
+        };
+        out = [];
+        if wordIs(targetTy, 0, "named") {
+            base = textStrAt(targetTy, 1);
+            if cx.linearTypes.contains(&base) {
+                out.push(HeldEntry { place: Place { root: 0, steps: [] }, kind: LinearPartKind::Nominal, variant: String::new(), pos: clone(*pos) });
+            };
+        } else if wordIs(targetTy, 0, "variant") {
+            own = ownerOfStr(mp, textStrAt(targetTy, 1));
+            ownBase = baseNameOf(&own);
+            if size(&own.bytes) > 0 && HashSet::contains(&cx.linearTypes, &ownBase) {
+                out.push(HeldEntry { place: Place { root: 0, steps: [] }, kind: LinearPartKind::Nominal, variant: String::new(), pos: clone(*pos) });
+            };
+        };
+        ctor = textAt(line, rvPos + 1);
+        n = numberAt(line, rvPos + 2);
+        p = rvPos + 3;
+        if n > 0 {
+            for i in 0..n {
+                fname = textAt(line, p);
+                oe = operandEnd(line, p + 1);
+                ol = operandLocalAt(line, p + 1);
+                fStep = Step::SField { owner: clone(ctor), field: clone(fname) };
+                if ol is Option::Some {
+                    al = (ol as Option::Some).value;
+                    if !isCopyLocal(mp, cache, fnInfo, cx, al) {
+                        subOpt = extractLocalPreMoveHeld(mp, fnInfo, cx, st0, al, [], pos);
+                        if subOpt is Option::Some {
+                            for se in (subOpt as Option::Some).value {
+                                steps = [clone(fStep)];
+                                for s in &se.place.steps { steps.push(clone(s)); };
+                                out.push(HeldEntry { place: Place { root: 0, steps: steps }, kind: se.kind, variant: clone(se.variant), pos: clone(se.pos) });
+                            };
+                        } else {
+                            alTy = localTypeRefOr(fnInfo, al, &mp.intTy);
+                            d0 = appendPrefixedLinearParts(mp, cache, cx, pos, alTy, &fStep, &mut out);
+                        };
+                    };
+                } else {
+                    ftOpt = lookupFieldInType(mp, &ctor, &fname);
+                    if ftOpt is Option::Some {
+                        ft = (ftOpt as Option::Some).value;
+                        d1 = appendPrefixedLinearParts(mp, cache, cx, pos, &ft, &fStep, &mut out);
+                    };
+                };
+                p = oe;
+            };
+        };
+        return Option::Some { value: out };
+    };
+    if tag.same("maketuple") {
+        out = [];
+        ets = tupleElementTypes(targetTy);
+        n = numberAt(line, rvPos + 1);
+        p = rvPos + 2;
+        if n > 0 {
+            for i in 0..n {
+                oe = operandEnd(line, p);
+                ol = operandLocalAt(line, p);
+                fStep = Step::SField { owner: String::fromStr("$tuple"), field: String::fromInt(i) };
+                if ol is Option::Some {
+                    al = (ol as Option::Some).value;
+                    if !isCopyLocal(mp, cache, fnInfo, cx, al) {
+                        subOpt = extractLocalPreMoveHeld(mp, fnInfo, cx, st0, al, [], pos);
+                        if subOpt is Option::Some {
+                            for se in (subOpt as Option::Some).value {
+                                steps = [clone(fStep)];
+                                for s in &se.place.steps { steps.push(clone(s)); };
+                                out.push(HeldEntry { place: Place { root: 0, steps: steps }, kind: se.kind, variant: clone(se.variant), pos: clone(se.pos) });
+                            };
+                        } else {
+                            alTy = localTypeRefOr(fnInfo, al, &mp.intTy);
+                            d0 = appendPrefixedLinearParts(mp, cache, cx, pos, alTy, &fStep, &mut out);
+                        };
+                    };
+                } else if i < size(&ets) {
+                    d1 = appendPrefixedLinearParts(mp, cache, cx, pos, get(&ets, i), &fStep, &mut out);
+                };
+                p = oe;
+            };
+        };
+        return Option::Some { value: out };
+    };
+    return Option::None;
+};
+fn refineEnumYes(mp: &MoveProgram, cx: &FnCx, stIn: MoveState, target: &Place, variant: &String) -> MoveState ~ {
+    st = stIn;
+    if st.held.size() = 0 { return st; };
+    enumOwn = ownerOf(mp, variant);
+    tLen = size(&target.steps);
+    hadExactEnum = false;
+    matchedPos = noPos();
+    needRebuild = false;
+    for hi in 0..st.held.size() {
+        if hi < st.held.size() {
+            h = &(*st.held.entryRef(hi)).value;
+            if (*h).kind = LinearPartKind::EnumPayload && samePlace(&(*h).place, target) {
+                needRebuild = true;
+                if (*h).variant = *variant {
+                    hadExactEnum = true;
+                    matchedPos = clone((*h).pos);
+                };
+            } else if containsPlace(target, &(*h).place) && size(&(*h).place.steps) > tLen {
+                stAt = get(&(*h).place.steps, tLen);
+                if stAt is Step::SField {
+                    ownS = &(stAt as Step::SField).owner;
+                    if *ownS != *variant && size(&enumOwn.bytes) > 0 && ownerOf(mp, ownS) = enumOwn {
+                        needRebuild = true;
+                    };
+                };
+            };
+        };
+    };
+    if !needRebuild { return st; };
+    let newHeld: HashMap<String, HeldEntry> = HashMap::new();
+    for hi in 0..st.held.size() {
+        if hi < st.held.size() {
+            e = st.held.entryRef(hi);
+            h = &(*e).value;
+            dropIt = false;
+            if (*h).kind = LinearPartKind::EnumPayload && samePlace(&(*h).place, target) {
+                dropIt = true;
+            } else if containsPlace(target, &(*h).place) && size(&(*h).place.steps) > tLen {
+                stAt = get(&(*h).place.steps, tLen);
+                if stAt is Step::SField {
+                    ownS = &(stAt as Step::SField).owner;
+                    if *ownS != *variant && size(&enumOwn.bytes) > 0 && ownerOf(mp, ownS) = enumOwn {
+                        dropIt = true;
+                    };
+                };
+            };
+            if !dropIt { newHeld.insert(clone((*e).key), clone(*h)); };
+        };
+    };
+    if hadExactEnum {
+        vParts = variantFieldLinearParts(mp, &cx.linearTypes, &cx.drops, variant);
+        for lp in &vParts {
+            pl = Place { root: target.root, steps: concatSteps(&target.steps, &lp.steps) };
+            k = heldKey(&pl, lp.kind, &lp.variant);
+            newHeld.insert(k, HeldEntry { place: pl, kind: lp.kind, variant: clone(lp.variant), pos: clone(matchedPos) });
+        };
+    };
+    dHd = mem::replace(&mut st.held, newHeld);
+    return st;
+};
+fn refineEnumNo(mp: &MoveProgram, stIn: MoveState, target: &Place, variant: &String) -> MoveState ~ {
+    st = stIn;
+    dRo = addRuledOut(&mut st, target, variant);
+    if st.held.size() = 0 { return st; };
+    tLen = size(&target.steps);
+    needRebuild = false;
+    for hi in 0..st.held.size() {
+        if !needRebuild && hi < st.held.size() {
+            h = &(*st.held.entryRef(hi)).value;
+            if (*h).kind = LinearPartKind::EnumPayload && samePlace(&(*h).place, target) && (*h).variant = *variant {
+                needRebuild = true;
+            } else if containsPlace(target, &(*h).place) && size(&(*h).place.steps) > tLen {
+                stAt = get(&(*h).place.steps, tLen);
+                if stAt is Step::SField && (stAt as Step::SField).owner = *variant {
+                    needRebuild = true;
+                };
+            };
+        };
+    };
+    if !needRebuild { return st; };
+    let newHeld: HashMap<String, HeldEntry> = HashMap::new();
+    for hi in 0..st.held.size() {
+        if hi < st.held.size() {
+            e = st.held.entryRef(hi);
+            h = &(*e).value;
+            dropIt = false;
+            if (*h).kind = LinearPartKind::EnumPayload && samePlace(&(*h).place, target) && (*h).variant = *variant {
+                dropIt = true;
+            } else if containsPlace(target, &(*h).place) && size(&(*h).place.steps) > tLen {
+                stAt = get(&(*h).place.steps, tLen);
+                if stAt is Step::SField && (stAt as Step::SField).owner = *variant {
+                    dropIt = true;
+                };
+            };
+            if !dropIt { newHeld.insert(clone((*e).key), clone(*h)); };
+        };
+    };
+    dHd = mem::replace(&mut st.held, newHeld);
+    return st;
+};
+fn placeHasGhostPrefix(
+    mp: &MoveProgram,
+    fnInfo: &FnInfo,
+    root: Int,
+    mappedSteps: &List<Step>,
+    target: &Place
+) -> Bool ~ {
+    if localKindOf(fnInfo, root) = LocalKind::Ghost { return true; };
+    rTy = localTypeRefOr(fnInfo, root, &mp.intTy);
+    if isGhostType(mp, rTy) { return true; };
+    if target.root >= 0 {
+        if localKindOf(fnInfo, target.root) = LocalKind::Ghost { return true; };
+        tRootOpt = localTypeRef(fnInfo, target.root);
+        if tRootOpt is Option::Some {
+            if isGhostType(mp, (tRootOpt as Option::Some).value) { return true; };
+            nTs = size(&target.steps);
+            if nTs > 0 {
+                for k in 0..nTs {
+                    pref = Place { root: target.root, steps: takeSteps(&target.steps, k + 1) };
+                    pt = placeTypeOf(mp, fnInfo, &pref);
+                    if pt is Option::Some && isGhostType(mp, &(pt as Option::Some).value) { return true; };
+                };
+            };
+        };
+    };
+    nMs = size(mappedSteps);
+    if nMs > 0 {
+        rInner = unref(rTy);
+        for k in 0..nMs {
+            sub = takeSteps(mappedSteps, k + 1);
+            pt2 = projectedTypeFrom(mp, &rInner, &sub, true);
+            if pt2 is Option::Some && isGhostType(mp, &(pt2 as Option::Some).value) { return true; };
+        };
+    };
+    return false;
+};
 fn defineState(st: MoveState, d: Int, view0: &List<Place>) -> MoveState ~ {
     hasMovedD = false;
     for mi in 0..st.moved.size() {
@@ -731,17 +1297,23 @@ fn defineState(st: MoveState, d: Int, view0: &List<Place>) -> MoveState ~ {
         };
         dMv = mem::replace(&mut st.moved, newMoved);
     };
+    dInv = invalidateEnumTrackingForLocal(&mut st, d);
     if size(view0) = 0 {
         st.views.remove(&d);
         st.may.remove(&d);
+        dRw = removeWidenedLocal(&mut st, d);
     } else {
         trimmed = [];
+        anyWidened = false;
         for p in view0 {
-            trimmed.push(Place { root: p.root, steps: takeSteps(&p.steps, 6) });
+            tr = trimCyclicSteps(&p.steps);
+            if tr.widened { anyWidened = true; };
+            trimmed.push(Place { root: p.root, steps: tr.steps });
         };
         sorted = sortPlaces(&trimmed);
         st.views.insert(d, clone(sorted));
         st.may.insert(d, sorted);
+        if anyWidened { dAw = addWidenedLocal(&mut st, d); } else { dRw2 = removeWidenedLocal(&mut st, d); };
     };
     if st.reborrowedThrough.size() > 0 {
         hasRebD = st.reborrowedThrough.contains(&d);
@@ -773,39 +1345,11 @@ fn defineState(st: MoveState, d: Int, view0: &List<Place>) -> MoveState ~ {
     return st;
 };
 fn holdState(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, pos: &Pos, st: MoveState, d: Int, view: &List<Place>) -> MoveState ~ {
-    if st.held.size() > 0 {
-        hasHeldD = false;
-        for hi in 0..st.held.size() {
-            if hi < st.held.size() && (*st.held.entryRef(hi)).value.place.root = d { hasHeldD = true; };
-        };
-        if hasHeldD {
-            let newHeld: HashMap<String, HeldEntry> = HashMap::new();
-            for hi in 0..st.held.size() {
-                if hi < st.held.size() {
-                    e = st.held.entryRef(hi);
-                    if (*e).value.place.root != d { newHeld.insert(clone((*e).key), clone((*e).value)); };
-                };
-            };
-            dHeld = mem::replace(&mut st.held, newHeld);
-        };
-    };
+    dClr = clearHeldForLocal(&mut st, d);
     if size(view) = 0 {
         dTy = localTypeRefOr(fnInfo, d, &mp.intTy);
-        lpIdx = cachedLinearPartsIndex(cache, dTy);
-        if lpIdx >= 0 && lpIdx < cache.linearParts.size() {
-            lps = cache.linearParts.valueRefAt(lpIdx);
-            for li in 0..size(*lps) {
-                if li < size(*lps) {
-                    p = Place { root: d, steps: clone(*(&get(*lps, li))) };
-                    st.held.insert(placeKey(&p), HeldEntry { place: p, pos: clone(pos) });
-                };
-            };
-        } else if lpIdx < 0 - 1 {
-            for steps in linearParts(mp, &cx.linearTypes, &cx.drops, dTy) {
-                p = Place { root: d, steps: clone(steps) };
-                st.held.insert(placeKey(&p), HeldEntry { place: p, pos: clone(pos) });
-            };
-        };
+        dp = Place { root: d, steps: [] };
+        dIns = insertLinearPartsAt(mp, cache, cx, pos, &mut st, &dp, dTy);
     };
     return st;
 };
@@ -2008,32 +2552,36 @@ fn assignTakenApart(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, st1: MoveState
     if !tag.same("readfield") && !tag.same("isvariant") && !tag.same("asvariant") { return st1; };
     ol = operandLocalAt(line, rvPos + 1);
     if (ol is Option::None) { return st1; };
-    lty = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
+    srcLoc = (ol as Option::Some).value;
+    if size(&st1.widenedLocals) > 0 && intListContains(&st1.widenedLocals, srcLoc) { return st1; };
+    lty = localTypeRefOr(fnInfo, srcLoc, &mp.intTy);
+    isDestr = takenApartLocal(fnInfo, srcLoc);
     if wordIs(lty, 0, "named") {
         ob = textStrAt(lty, 1);
         if ob.bytes.len = 0 || !cx.linearTypes.contains(&ob) { return st1; };
-        implOwn = implOwnerOf(mp, fnInfo.meta.defId);
-        if !ob.sameString(&implOwn) { return st1; };
+        if !isDestr {
+            implOwn = implOwnerOf(mp, fnInfo.meta.defId);
+            if !ob.sameString(&implOwn) { return st1; };
+        };
     } else if wordIs(lty, 0, "variant") {
         v = textStrAt(lty, 1);
         ownedBase = ownerOfStr(mp, v);
-        if size(ownedBase.bytes) = 0 || !HashSet::contains(&cx.linearTypes, &ownedBase) || implOwnerOf(mp, fnInfo.meta.defId) != ownedBase {
+        if size(ownedBase.bytes) = 0 || !HashSet::contains(&cx.linearTypes, &ownedBase) { return st1; };
+        if !isDestr && implOwnerOf(mp, fnInfo.meta.defId) != ownedBase {
             return st1;
         };
     } else {
         return st1;
     };
-    lps = placesOf(&st1, (ol as Option::Some).value);
-    let newHeld: HashMap<String, HeldEntry> = HashMap::new();
-    for hi in 0..st1.held.size() {
-        if hi < st1.held.size() {
-            e = st1.held.entryRef(hi);
-            keep = true;
-            for lp in &lps { if overlaps(&(*e).value.place, lp) { keep = false; }; };
-            if keep { newHeld.insert(clone((*e).key), clone((*e).value)); };
-        };
+    if st1.held.size() = 0 { return st1; };
+    lps = placesOf(&st1, srcLoc);
+    if size(&lps) != 1 { return st1; };
+    lp0 = get(&lps, 0);
+    emptyVar = String::new();
+    nomKey = heldKey(lp0, LinearPartKind::Nominal, &emptyVar);
+    if st1.held.contains(&nomKey) {
+        st1.held.remove(&nomKey);
     };
-    dHd1 = mem::replace(&mut st1.held, newHeld);
     return st1;
 };
 fn assignStmt(
@@ -2100,8 +2648,10 @@ fn assignStmt(
     };
 
     rawAcc = rvalueAccesses(line, rvPos);
+    isFusedCast = tag.same("asvariant") && cx.fusedCasts.contains(&d);
+    isFusedProj = (tag.same("readfield") || tag.same("tupleindex")) && cx.fusedProjs.contains(&d);
     used = [];
-    if !packSize && !(tag.same("asvariant") && cx.fusedCasts.contains(&d)) {
+    if !packSize && !isFusedCast && !isFusedProj {
         if forLoopList {
             for a in &rawAcc { used.push(AccessItem { local: a.local, steps: clone(a.steps), consume: false }); };
         } else if tuplePart {
@@ -2132,6 +2682,110 @@ fn assignStmt(
     sameStmt = [];
     if collectErrs {
         sameStmt = take1Err(lentAndMoved(mp, cache, fnInfo, cx, pos, &st0, String::fromStr("borrowed in this expression"), loanPlacesOf(mp, cache, fnInfo, &st0, rvalueUseLocals(line, rvPos)), &consumedLocals, false, []));
+        if !cx.isGhostFn && (tag.same("use") || tag.same("makedata") || tag.same("maketuple")) {
+            dIsGhostDest = dKind = LocalKind::Ghost || isGhostType(mp, ty);
+            if dIsGhostDest {
+                for a in &used {
+                    if !isCopyLocal(mp, cache, fnInfo, cx, a.local) && !HashSet::contains(&cx.ghostOriginLocals, &a.local) {
+                        aTyG = localTypeRefOr(fnInfo, a.local, &mp.intTy);
+                        if !isGhostType(mp, aTyG) {
+                            if cachedHasRuntimeLinearPart(mp, cache, &cx.linearTypes, &cx.drops, aTyG) {
+                                txtG = "cannot move runtime linear value ".concatString(describeLocal(fnInfo, a.local)).concatStr(" into erased ghost code");
+                                sameStmt.push(message(fnInfo, pos, &txtG));
+                            } else if a.consume && (cachedHoldsDrop(mp, cache, &cx.drops, aTyG) || ownsHeap(mp, aTyG)) {
+                                txtG = "cannot move runtime resource ".concatString(describeLocal(fnInfo, a.local)).concatStr(" into erased ghost code");
+                                sameStmt.push(message(fnInfo, pos, &txtG));
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    // If readfield directly reads a variant field (no preceding asvariant), refine EnumPayload on st0 first.
+    if tag.same("readfield") && st0.held.size() > 0 {
+        olRf = operandLocalAt(line, rvPos + 1);
+        if olRf is Option::Some {
+            srcRf = (olRf as Option::Some).value;
+            if !(size(&st0.widenedLocals) > 0 && intListContains(&st0.widenedLocals, srcRf)) {
+                rfCtor = textAt(line, operandEnd(line, rvPos + 1));
+                if mp.variantOwner.contains(&rfCtor) {
+                    bpsRf = placesOf(&st0, srcRf);
+                    if size(&bpsRf) = 1 {
+                        bpRf0 = clone(get(&bpsRf, 0));
+                        st0 = refineEnumYes(mp, cx, st0, &bpRf0, &rfCtor);
+                    };
+                };
+            };
+        };
+    };
+
+    // Capture exact pre-move held obligations before accessStep consumes operands.
+    isSwapAssign = tag.same("listop") && textStrAt(line, rvPos + 1).same("swapRef");
+    let preMoveHeld: Option<List<HeldEntry>> = Option::None;
+    let swapClearTargets: List<Place> = [];
+    let swapAllTargets: List<Place> = [];
+    let swapRepHeld: Option<List<HeldEntry>> = Option::None;
+    swapStrong = false;
+    if isSwapAssign {
+        sr0 = operandLocalAt(line, rvPos + 3);
+        if sr0 is Option::Some {
+            srId0 = (sr0 as Option::Some).value;
+            swapAllTargets = assignRefTargets(fnInfo, &st0, srId0, []);
+            for t in &swapAllTargets {
+                if isOwnedLocalPlace(fnInfo, cx, t) {
+                    tTyOpt = placeTypeOf(mp, fnInfo, t);
+                    cellW = (tTyOpt is Option::Some) && isCellOrPermOrGuardType(mp, &(tTyOpt as Option::Some).value) && !isCellOrPermOrGuardType(mp, ty);
+                    if !cellW { swapClearTargets.push(clone(t)); };
+                };
+            };
+            swapStrong = size(&swapAllTargets) = 1 && size(&swapClearTargets) = 1;
+            if swapStrong && size(&swapClearTargets) > 0 {
+                ct0 = get(&swapClearTargets, 0);
+                if !(size(&st0.widenedLocals) > 0 && intListContains(&st0.widenedLocals, ct0.root)) {
+                    preMoveHeld = Option::Some { value: extractHeldRelative(&st0, ct0, pos) };
+                };
+            };
+            p1s = operandEnd(line, rvPos + 3);
+            repOpt = operandLocalAt(line, p1s);
+            if repOpt is Option::Some {
+                repId = (repOpt as Option::Some).value;
+                if !isCopyLocal(mp, cache, fnInfo, cx, repId) {
+                    swapRepHeld = extractLocalPreMoveHeld(mp, fnInfo, cx, &st0, repId, [], pos);
+                };
+            };
+        };
+    } else if !forLoopList && !dIsCopy {
+        preMoveHeld = extractRvaluePreMoveHeld(mp, cache, fnInfo, cx, &st0, pos, ty, line, rvPos, tuplePart, ghostSnap);
+    };
+
+    let useCopyRuledOut: List<RuledOutEntry> = [];
+    if tag.same("use") && !forLoopList && size(&st0.ruledOut) > 0 {
+        olR = operandLocalAt(line, rvPos + 1);
+        if olR is Option::Some {
+            srcR = (olR as Option::Some).value;
+            if !(size(&st0.widenedLocals) > 0 && intListContains(&st0.widenedLocals, srcR)) {
+                bpsR = placesOf(&st0, srcR);
+                if size(&bpsR) = 1 {
+                    bpR = get(&bpsR, 0);
+                    pLenR = size(&bpR.steps);
+                    for re in &st0.ruledOut {
+                        if containsPlace(bpR, &re.place) {
+                            useCopyRuledOut.push(RuledOutEntry { place: Place { root: d, steps: sliceStepsFrom(&re.place.steps, pLenR) }, variant: clone(re.variant) });
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    let useCopyIsVarTest: Option<IsVarTestEntry> = Option::None;
+    if tag.same("use") && size(&st0.isVarTests) > 0 {
+        olIv = operandLocalAt(line, rvPos + 1);
+        if olIv is Option::Some {
+            useCopyIsVarTest = lookupIsVarTest(&st0, (olIv as Option::Some).value);
+        };
     };
 
     mdGhost = false;
@@ -2306,7 +2960,8 @@ fn assignStmt(
                     outErrs.push(message(fnInfo, pos, String::fromStr("mem::replace requires a value type known not to hold references")));
                 };
                 let noSrc: Option<Int> = Option::None;
-                outErrs = appendErrs(outErrs, updatePlaceErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, srId, &swapTargets, &used, &noSrc, line, rvPos));
+                let emptySteps: List<Step> = [];
+                outErrs = appendErrs(outErrs, updatePlaceErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, srId, &emptySteps, &swapTargets, &used, &noSrc, line, rvPos));
             };
         };
     };
@@ -2316,8 +2971,85 @@ fn assignStmt(
         outErrs = appendErrs(outErrs, assignTailErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, d, ty, hasBorrow, borrowMut, &borrowTarget, &view, lrModelled, line, rvPos));
     };
 
+    // Capture enum-refinement & widening metadata from &st1 before moving st1 into defineState.
+    viewSrcWidened = false;
+    if size(&view) > 0 && size(&st1.widenedLocals) > 0 {
+        slW = sourceLocalOf(line, rvPos);
+        if slW is Option::Some && intListContains(&st1.widenedLocals, (slW as Option::Some).value) { viewSrcWidened = true; };
+        if !viewSrcWidened && (tag.same("asvariant") || tag.same("use")) {
+            olW = operandLocalAt(line, rvPos + 1);
+            if olW is Option::Some && intListContains(&st1.widenedLocals, (olW as Option::Some).value) { viewSrcWidened = true; };
+        };
+    };
+    let isVarRecordPlace: Option<Place> = Option::None;
+    isVarRecordVariant = String::new();
+    if tag.same("isvariant") {
+        olIv2 = operandLocalAt(line, rvPos + 1);
+        if olIv2 is Option::Some {
+            srcIv = (olIv2 as Option::Some).value;
+            if !(size(&st1.widenedLocals) > 0 && intListContains(&st1.widenedLocals, srcIv)) {
+                bpsIv = placesOf(&st1, srcIv);
+                if size(&bpsIv) = 1 {
+                    isVarRecordPlace = Option::Some { value: clone(get(&bpsIv, 0)) };
+                    isVarRecordVariant = textAt(line, operandEnd(line, rvPos + 1));
+                };
+            };
+        };
+    };
+    let asVarRefinePlace: Option<Place> = Option::None;
+    asVarRefineVariant = String::new();
+    if tag.same("asvariant") {
+        olAv = operandLocalAt(line, rvPos + 1);
+        if olAv is Option::Some {
+            srcAv = (olAv as Option::Some).value;
+            if !(size(&st1.widenedLocals) > 0 && intListContains(&st1.widenedLocals, srcAv)) {
+                bpsAv = placesOf(&st1, srcAv);
+                if size(&bpsAv) = 1 {
+                    asVarRefinePlace = Option::Some { value: clone(get(&bpsAv, 0)) };
+                    asVarRefineVariant = textAt(line, operandEnd(line, rvPos + 1));
+                };
+            };
+        };
+    };
+
     // Move st1 directly without cloning!
-    base = holdState(mp, cache, fnInfo, cx, pos, defineState(st1, d, &view), d, &view);
+    defSt0 = defineState(st1, d, &view);
+    if viewSrcWidened { dAwV = addWidenedLocal(&mut defSt0, d); };
+    base = defSt0;
+    if size(&view) = 0 && (preMoveHeld is Option::Some) {
+        dClrP = clearHeldForLocal(&mut base, d);
+        dpP = Place { root: d, steps: [] };
+        dInsP = insertRelativeHeldAt(&mut base, &dpP, &(preMoveHeld as Option::Some).value);
+    } else {
+        base = holdState(mp, cache, fnInfo, cx, pos, base, d, &view);
+    };
+    if isSwapAssign {
+        if swapStrong && size(&swapClearTargets) > 0 {
+            dClrS = clearHeldUnder(&mut base, get(&swapClearTargets, 0));
+        };
+        for ct in &swapClearTargets {
+            if swapRepHeld is Option::Some {
+                dInsS = insertRelativeHeldAt(&mut base, ct, &(swapRepHeld as Option::Some).value);
+            } else {
+                dInsS2 = insertLinearPartsAt(mp, cache, cx, pos, &mut base, ct, ty);
+            };
+        };
+        for stTgt in &swapAllTargets {
+            dInvS = invalidateEnumTrackingForPlace(&mut base, stTgt);
+        };
+    };
+    if isVarRecordPlace is Option::Some {
+        dSetIv = setIsVarTest(&mut base, d, (isVarRecordPlace as Option::Some).value, isVarRecordVariant);
+    } else if useCopyIsVarTest is Option::Some {
+        ivtC = (useCopyIsVarTest as Option::Some).value;
+        dSetIv2 = setIsVarTest(&mut base, d, ivtC.place, ivtC.variant);
+    };
+    if asVarRefinePlace is Option::Some {
+        base = refineEnumYes(mp, cx, base, &(asVarRefinePlace as Option::Some).value, &asVarRefineVariant);
+    };
+    for re in &useCopyRuledOut {
+        dRoC = addRuledOut(&mut base, &re.place, &re.variant);
+    };
 
     if tag.same("use") {
         ci = constIntOf(sliceTokens(line, rvPos + 1, operandEnd(line, rvPos + 1)));
@@ -2484,6 +3216,7 @@ fn updatePlaceErrors(
     pos: &Pos,
     st1: &MoveState,
     root: Int,
+    mappedSteps: &List<Step>,
     targets: &List<Place>,
     rvAcc: &List<AccessItem>,
     src: &Option<Int>,
@@ -2491,7 +3224,34 @@ fn updatePlaceErrors(
     rvPos: Int
 ) -> List<String> ~ {
     tag = textStrAt(line, rvPos);
+    listMut = false;
+    isSwap = false;
+    if tag.same("listop") {
+        opWord0 = textStrAt(line, rvPos + 1);
+        opOpt0 = mirIntrinsicFromStr(opWord0);
+        if opOpt0 is Option::Some {
+            listMut = isListMutationIntrinsic((opOpt0 as Option::Some).value);
+            isSwap = (opOpt0 as Option::Some).value is MirIntrinsic::SwapRef;
+        };
+    };
     outErrs = [];
+    if !cx.isGhostFn {
+        anyGhostTgt = false;
+        for t in targets {
+            if !anyGhostTgt && placeHasGhostPrefix(mp, fnInfo, root, mappedSteps, t) { anyGhostTgt = true; };
+        };
+        if anyGhostTgt {
+            for a in rvAcc {
+                if a.consume && !isCopyLocal(mp, cache, fnInfo, cx, a.local) && !HashSet::contains(&cx.ghostOriginLocals, &a.local) {
+                    aTyG = localTypeRefOr(fnInfo, a.local, &mp.intTy);
+                    if !isGhostType(mp, aTyG) && (cachedHasRuntimeLinearPart(mp, cache, &cx.linearTypes, &cx.drops, aTyG) || cachedHoldsDrop(mp, cache, &cx.drops, aTyG) || ownsHeap(mp, aTyG)) {
+                        txtG = "cannot move runtime value ".concatString(describeLocal(fnInfo, a.local)).concatStr(" into erased ghost storage");
+                        outErrs.push(message(fnInfo, pos, &txtG));
+                    };
+                };
+            };
+        };
+    };
     if cx.hasDropSelf {
         for place in targets {
             if place.root = cx.dropSelf && size(&place.steps) = 0 {
@@ -2509,6 +3269,7 @@ fn updatePlaceErrors(
 
     rootTy = localTypeRefOr(fnInfo, root, &mp.intTy);
     rootIsMutRef = isMutRef(rootTy);
+    rootThroughMut = rootIsMutRef || intListContains(&fnInfo.mutBorrowed, root);
     throughRoots = [];
     if rootIsMutRef { throughRoots = [root]; };
     anc = ancestorsOrSelf(st1, &throughRoots);
@@ -2535,55 +3296,87 @@ fn updatePlaceErrors(
         };
     };
 
-    rootRefInner = if rootIsMutRef && size(rootTy) > 1 { sliceTokens(rootTy, 1, size(rootTy)) } else { [] };
-    for h in sortedHeldEntries(st1) {
-        hitLost = false;
-        for t in targets {
-            if !hitLost {
-                if containsPlace(t, &h.place) {
-                    // Writing through `&mut T` obtained from `RawCell::borrowMut` overwrites the
-                    // inner `T`, not the linear `RawCell<T>` or `CellPerm<T>` wrapper itself.
-                    tTyOpt = placeTypeOf(mp, fnInfo, t);
-                    cellWrite = rootIsMutRef && (tTyOpt is Option::Some) && isCellOrPermOrGuardType(mp, &(tTyOpt as Option::Some).value) && size(&rootRefInner) > 0 && !isCellOrPermOrGuardType(mp, &rootRefInner);
-                    if cellWrite {
-                        if cachedHasLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &rootRefInner) { hitLost = true; };
-                    } else {
-                        hitLost = true;
+    rootRefInner = if rootIsMutRef && size(rootTy) > 1 { unref(rootTy) } else { [] };
+    anyHeldHit = false;
+    if !isSwap {
+        for h in sortedHeldEntries(st1) {
+            hitLost = false;
+            for t in targets {
+                if !hitLost {
+                    if containsPlace(t, &h.place) {
+                        // Writing through `&mut T` obtained from `RawCell::borrowMut` overwrites the
+                        // inner `T`, not the linear `RawCell<T>` or `CellPerm<T>` wrapper itself.
+                        tTyOpt = placeTypeOf(mp, fnInfo, t);
+                        cellWrite = rootIsMutRef && (tTyOpt is Option::Some) && isCellOrPermOrGuardType(mp, &(tTyOpt as Option::Some).value) && size(&rootRefInner) > 0 && !isCellOrPermOrGuardType(mp, &rootRefInner);
+                        if cellWrite {
+                            if cachedHasLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &rootRefInner) { hitLost = true; };
+                        } else {
+                            hitLost = true;
+                        };
+                    } else if overlaps(t, &h.place) {
+                        tTy = placeTypeOf(mp, fnInfo, t);
+                        if tTy is Option::Some {
+                            tVal = (tTy as Option::Some).value;
+                            if cachedHasLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &tVal) { hitLost = true; };
+                        };
                     };
-                } else if overlaps(t, &h.place) {
-                    tTy = placeTypeOf(mp, fnInfo, t);
-                    if tTy is Option::Some {
-                        tVal = (tTy as Option::Some).value;
-                        if cachedHasLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &tVal) { hitLost = true; };
+                    if hitLost {
+                        anyHeldHit = true;
+                        txt = unusedText(mp, fnInfo, st1, &h.place, &h.pos)
+                            .concatStr(", and ").concat(describePlace(fnInfo, t)).concatStr(" is given another value here");
+                        outErrs.push(message(fnInfo, pos, &txt));
                     };
                 };
-                if hitLost {
-                    txt = unusedText(mp, fnInfo, st1, &h.place, &h.pos)
-                        .concatStr(", and ").concat(describePlace(fnInfo, t)).concatStr(" is given another value here");
-                    outErrs.push(message(fnInfo, pos, &txt));
+            };
+        };
+        if !listMut && rootThroughMut && !anyHeldHit {
+            mutLinearHit = false;
+            for t in targets {
+                if !mutLinearHit {
+                    let overTy: Option<List<Token>> = Option::None;
+                    if t.root < 0 {
+                        uRoot = unref(rootTy);
+                        overTy = projectedTypeFrom(mp, &uRoot, mappedSteps, false);
+                    } else {
+                        tTyOpt2 = placeTypeOf(mp, fnInfo, t);
+                        if tTyOpt2 is Option::Some {
+                            tVal2 = (tTyOpt2 as Option::Some).value;
+                            cellWrite2 = rootIsMutRef && isCellOrPermOrGuardType(mp, &tVal2) && size(&rootRefInner) > 0 && !isCellOrPermOrGuardType(mp, &rootRefInner);
+                            if cellWrite2 {
+                                overTy = Option::Some { value: clone(rootRefInner) };
+                            } else if size(&t.steps) = 0 && isReferenceLocal(fnInfo, t.root) {
+                                overTy = Option::Some { value: unref(&tVal2) };
+                            } else {
+                                overTy = Option::Some { value: tVal2 };
+                            };
+                        };
+                    };
+                    if overTy is Option::Some {
+                        ov = (overTy as Option::Some).value;
+                        if cachedHasLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &ov) {
+                            mutLinearHit = true;
+                            txtM = String::fromStr("cannot overwrite a linear value through a mutable reference: use mem::replace to take out the existing value");
+                            outErrs.push(message(fnInfo, pos, &txtM));
+                        };
+                    };
                 };
             };
         };
     };
 
     if !tag.same("use") && !tag.same("clone") {
-        listMut = false;
-        isSwap = false;
-        if tag.same("listop") {
-            opWord = textStrAt(line, rvPos + 1);
-            opOpt = mirIntrinsicFromStr(opWord);
-            if opOpt is Option::Some {
-                listMut = isListMutationIntrinsic((opOpt as Option::Some).value);
-                isSwap = (opOpt as Option::Some).value is MirIntrinsic::SwapRef;
-            };
-        };
         mutation = listMut || isSwap;
         anyHolds = false;
         for t in targets {
             if listMut && size(t.steps) = 0 && !intListContains(&fnInfo.mutBorrowed, t.root) && !intListContains(&fnInfo.borrowed, t.root) && !isRefAt(localTypeRefOr(fnInfo, t.root, &mp.intTy), 0) {
                 // Direct owned local List/Array mutation tracks loans in extraLoans via assignRefStep.
             } else {
-                pt = projectedPlaceType(mp, fnInfo, t, mutation);
+                pt = if t.root < 0 {
+                    uRoot2 = unref(rootTy);
+                    projectedTypeFrom(mp, &uRoot2, mappedSteps, mutation)
+                } else {
+                    projectedPlaceType(mp, fnInfo, t, mutation)
+                };
                 if pt is Option::None { anyHolds = true; }
                 else {
                     pv = (pt as Option::Some).value;
@@ -2687,6 +3480,18 @@ fn updatePlace(
     if mutation && collectErrs {
         same = take1Err(lentAndMoved(mp, cache, fnInfo, cx, pos, &st0, String::fromStr("borrowed for this list mutation"), assignRefTargets(fnInfo, &st0, root, &mappedSteps), &rvConsumed, false, []));
     };
+    rootTyU = localTypeRefOr(fnInfo, root, &mp.intTy);
+    rootIsMutRefU = isMutRef(rootTyU);
+    rootRefInnerU = if rootIsMutRefU && size(rootTyU) > 1 { unref(rootTyU) } else { [] };
+    let upPreHeld: Option<List<HeldEntry>> = Option::None;
+    if !mutation {
+        uRootU = unref(rootTyU);
+        tgtTyOptU = projectedTypeFrom(mp, &uRootU, &mappedSteps, false);
+        if tgtTyOptU is Option::Some {
+            tgtTyU = (tgtTyOptU as Option::Some).value;
+            upPreHeld = extractRvaluePreMoveHeld(mp, cache, fnInfo, cx, &st0, pos, &tgtTyU, line, rvPos, false, false);
+        };
+    };
     acc = StateErrs { st: st0, errs: same };
     if mutation {
         rhsLive = clone(liveNow); rhsLive.insert(root);
@@ -2739,8 +3544,37 @@ fn updatePlace(
     dEx1 = mem::replace(&mut defined.extraLoans, extrasAfter);
     updated = defined;
 
+    for t in &targets {
+        dInvU = invalidateEnumTrackingForPlace(&mut updated, t);
+    };
+    if !mutation {
+        let ownedTargets: List<Place> = [];
+        for t in &targets {
+            if isOwnedLocalPlace(fnInfo, cx, t) {
+                tTyOptU = placeTypeOf(mp, fnInfo, t);
+                cellWU = rootIsMutRefU && (tTyOptU is Option::Some) && isCellOrPermOrGuardType(mp, &(tTyOptU as Option::Some).value) && size(&rootRefInnerU) > 0 && !isCellOrPermOrGuardType(mp, &rootRefInnerU);
+                if !cellWU { ownedTargets.push(clone(t)); };
+            };
+        };
+        strongOwned = strong && size(&ownedTargets) = 1;
+        if strongOwned && size(&ownedTargets) > 0 {
+            dClrU = clearHeldUnder(&mut updated, get(&ownedTargets, 0));
+        };
+        for ot in &ownedTargets {
+            if upPreHeld is Option::Some {
+                dInsU = insertRelativeHeldAt(&mut updated, ot, &(upPreHeld as Option::Some).value);
+            } else {
+                otTyOpt = placeTypeOf(mp, fnInfo, ot);
+                if otTyOpt is Option::Some {
+                    otTy = (otTyOpt as Option::Some).value;
+                    dInsU2 = insertLinearPartsAt(mp, cache, cx, pos, &mut updated, ot, &otTy);
+                };
+            };
+        };
+    };
+
     outErrs = acc.errs;
-    if collectErrs { outErrs = appendErrs(outErrs, updatePlaceErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, root, &targets, &rvAcc, &src, line, rvPos)); };
+    if collectErrs { outErrs = appendErrs(outErrs, updatePlaceErrors(mp, cache, fnInfo, cx, liveNow, pos, &st1, root, &mappedSteps, &targets, &rvAcc, &src, line, rvPos)); };
     return StateErrs { st: updated, errs: outErrs };
 };
 
@@ -3319,7 +4153,20 @@ fn checkCallTerminator(
 
     isReadOutModel = modelTag.eqStr("boxUnbox") || modelTag.eqStr("seqGet") || modelTag.eqStr("seqFirst") || modelTag.eqStr("seqLast");
     isRefOutModel = modelTag.eqStr("seqGetRef") || modelTag.eqStr("seqFirstRef") || modelTag.eqStr("seqLastRef");
-    needPreSt = collectErrs || isReadOutModel || isRefOutModel || isGhostCallee;
+    anyArgMayHoldUpdate = false;
+    for al in &argLocals {
+        if !anyArgMayHoldUpdate && HashSet::contains(&cx.mayHoldUpdateLocals, &al.local) { anyArgMayHoldUpdate = true; };
+    };
+    anyMutArgHasLinear = false;
+    for ml in &updLocals {
+        if !anyMutArgHasLinear {
+            mlTy = localTypeRefOr(fnInfo, ml, &mp.intTy);
+            mlInner = if isMutRef(mlTy) { unref(mlTy) } else { clone(*mlTy) };
+            if cachedHasLinearParts(mp, cache, &cx.linearTypes, &cx.drops, &mlInner) { anyMutArgHasLinear = true; };
+        };
+    };
+    needMutHeldUpdate = (size(&updLocals) > 0 && (anyMutArgHasLinear || st.held.size() > 0 || size(&st.isVarTests) > 0 || size(&st.ruledOut) > 0)) || anyArgMayHoldUpdate;
+    needPreSt = collectErrs || isReadOutModel || isRefOutModel || isGhostCallee || needMutHeldUpdate;
 
     if !needPreSt {
         accF = StateErrs { st: st, errs: [] };
@@ -3405,6 +4252,17 @@ fn checkCallTerminator(
         outErrs = appendErrs(outErrs, &pre.heldErrs);
         outErrs = appendErrs(outErrs, &pre.sharedLentErrs);
         outErrs = appendErrs(outErrs, &postErrs);
+        if !cx.isGhostFn && isGhostCallee {
+            for al in &argLocals {
+                if !al.borrowed && !isCopyLocal(mp, cache, fnInfo, cx, al.local) && !HashSet::contains(&cx.ghostOriginLocals, &al.local) {
+                    aTyG = localTypeRefOr(fnInfo, al.local, &mp.intTy);
+                    if !isGhostType(mp, aTyG) && (cachedHasRuntimeLinearPart(mp, cache, &cx.linearTypes, &cx.drops, aTyG) || cachedHoldsDrop(mp, cache, &cx.drops, aTyG) || ownsHeap(mp, aTyG)) {
+                        txtG = "cannot move runtime value ".concatString(describeLocal(fnInfo, al.local)).concatStr(" into ghost function ").concat(&callNameEarly).concatStr(": borrow it (&T) instead");
+                        outErrs.push(message(fnInfo, pos, &txtG));
+                    };
+                };
+            };
+        };
         if cx.hasDropSelf && call.dest = cx.dropSelf {
             outErrs.push(message(fnInfo, pos, String::fromStr("self cannot be reassigned inside Drop::drop")));
         };
@@ -3496,6 +4354,44 @@ fn checkCallTerminator(
             if olL is Option::Some {
                 srcL = (olL as Option::Some).value;
                 finalSt.loans.insert(call.dest, Loan { place: Place { root: srcL, steps: [clone(elemStep)] }, mutable: false, pos: clone(pos) });
+            };
+        };
+    };
+    if needMutHeldUpdate {
+        for ml in &updLocals {
+            aps = argPlacesOf(&st, ml);
+            mTy = localTypeRefOr(fnInfo, ml, &mp.intTy);
+            mInner = if isMutRef(mTy) { unref(mTy) } else { clone(*mTy) };
+            strongM = size(&aps) = 1;
+            for ap in &aps {
+                dInvM = invalidateEnumTrackingForPlace(&mut finalSt, ap);
+                if isOwnedLocalPlace(fnInfo, cx, ap) {
+                    apTyOpt = placeTypeOf(mp, fnInfo, ap);
+                    if apTyOpt is Option::Some {
+                        apTy = (apTyOpt as Option::Some).value;
+                        cellWM = isMutRef(mTy) && isCellOrPermOrGuardType(mp, &apTy) && !isCellOrPermOrGuardType(mp, &mInner);
+                        if !cellWM {
+                            if strongM { dClrM = clearHeldUnder(&mut finalSt, ap); };
+                            dInsM = insertLinearPartsAt(mp, cache, cx, pos, &mut finalSt, ap, &apTy);
+                        };
+                    };
+                };
+            };
+        };
+        if anyArgMayHoldUpdate {
+            for hm in heldMutationPlaces(mp, fnInfo, &st, &call.calleeOp, &call.args) {
+                strongH = size(&hm.mutable) = 1;
+                for target in &hm.mutable {
+                    dInvH = invalidateEnumTrackingForPlace(&mut finalSt, target);
+                    if isOwnedLocalPlace(fnInfo, cx, target) {
+                        tTyOpt = placeTypeOf(mp, fnInfo, target);
+                        if tTyOpt is Option::Some {
+                            tTy = (tTyOpt as Option::Some).value;
+                            if strongH { dClrH = clearHeldUnder(&mut finalSt, target); };
+                            dInsH = insertLinearPartsAt(mp, cache, cx, pos, &mut finalSt, target, &tTy);
+                        };
+                    };
+                };
             };
         };
     };
@@ -3912,6 +4808,95 @@ fn computeDefsCount(fnInfo: &FnInfo) -> HashMap<Int, Int> ~ {
     };
     return counts;
 };
+fn computeGhostOriginLocals(mp: &MoveProgram, fnInfo: &FnInfo) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    if mp.ghostFns.size() = 0 && mp.ghostStructs.size() = 0 { return out; };
+    let intrinsicGhost: HashSet<Int> = HashSet::new();
+    let runtimeDef: HashSet<Int> = HashSet::new();
+    let anySeed = false;
+    for li in 0..size(&fnInfo.localIds) {
+        lid = get(&fnInfo.localIds, li);
+        lIdx = fnInfo.locals.lookupIndex(&lid);
+        if lIdx >= 0 {
+            lInfo = fnInfo.locals.valueRefAt(lIdx);
+            if (*lInfo).kind = LocalKind::Ghost || isGhostType(mp, &(*lInfo).ty) {
+                intrinsicGhost.insert(lid);
+                out.insert(lid);
+                anySeed = true;
+            };
+        };
+    };
+    for p in &fnInfo.params {
+        if !intrinsicGhost.contains(&p) { runtimeDef.insert(p); };
+    };
+    for blk in &fnInfo.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") {
+                call = parseCallTerm(term);
+                if call.isCall {
+                    if call.isDirectFn && isGhostFnName(mp, &call.calleeName) {
+                        if !runtimeDef.contains(&call.dest) { out.insert(call.dest); anySeed = true; };
+                    } else if !intrinsicGhost.contains(&call.dest) {
+                        runtimeDef.insert(call.dest);
+                    };
+                };
+            };
+            if n > 1 {
+                for i in 0..n - 1 {
+                    row = get(&blk.lines, i);
+                    if wordIs(row, 0, "assign") {
+                        d = integerAt(row, 1).unwrapOr(0 - 1);
+                        if d >= 0 && !intrinsicGhost.contains(&d) {
+                            tag = textStrAt(row, 2);
+                            isFwd = tag.same("use") || tag.same("readfield") || tag.same("tupleindex") || tag.same("asvariant") || tag.same("clone");
+                            if !isFwd { runtimeDef.insert(d); };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if !anySeed { return out; };
+    // Propagate ghost-origin locals across pure forwarding assignments whose source is ghost-originated and never runtime-defined.
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for blk in &fnInfo.blocks {
+            n = size(&blk.lines);
+            if n > 1 {
+                for i in 0..n - 1 {
+                    row = get(&blk.lines, i);
+                    if wordIs(row, 0, "assign") {
+                        d = integerAt(row, 1).unwrapOr(0 - 1);
+                        if d >= 0 && !intrinsicGhost.contains(&d) && !runtimeDef.contains(&d) {
+                            tag = textStrAt(row, 2);
+                            if tag.same("use") || tag.same("readfield") || tag.same("tupleindex") || tag.same("asvariant") || tag.same("clone") {
+                                ol = operandLocalAt(row, 3);
+                                if ol is Option::Some {
+                                    s = (ol as Option::Some).value;
+                                    if runtimeDef.contains(&s) {
+                                        runtimeDef.insert(d);
+                                        if out.contains(&d) { out.remove(&d); };
+                                        changed = true;
+                                    } else if out.contains(&s) {
+                                        if !out.contains(&d) { out.insert(d); changed = true; };
+                                    };
+                                } else {
+                                    runtimeDef.insert(d);
+                                    if out.contains(&d) { out.remove(&d); };
+                                    changed = true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
 fn buildEntryState(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -3932,24 +4917,28 @@ fn buildEntryState(
                 lps = cache.linearParts.valueRefAt(lpIdx);
                 for li in 0..size(*lps) {
                     if li < size(*lps) {
-                        pl = Place { root: p, steps: clone(*(&get(*lps, li))) };
-                        entryHeld.insert(placeKey(&pl), HeldEntry { place: pl, pos: noPos() });
+                        lp = &get(*lps, li);
+                        pl = Place { root: p, steps: clone((*lp).steps) };
+                        k = heldKey(&pl, (*lp).kind, &(*lp).variant);
+                        entryHeld.insert(k, HeldEntry { place: pl, kind: (*lp).kind, variant: clone((*lp).variant), pos: noPos() });
                     };
                 };
             } else if lpIdx < 0 - 1 {
-                for steps in linearParts(mp, linearTypes, drops, pTy) {
-                    pl = Place { root: p, steps: clone(steps) };
-                    entryHeld.insert(placeKey(&pl), HeldEntry { place: pl, pos: noPos() });
+                for lp in linearParts(mp, linearTypes, drops, pTy) {
+                    pl = Place { root: p, steps: clone(lp.steps) };
+                    k = heldKey(&pl, lp.kind, &lp.variant);
+                    entryHeld.insert(k, HeldEntry { place: pl, kind: lp.kind, variant: clone(lp.variant), pos: noPos() });
                 };
             };
         };
     };
     if hasDropSelf {
         dropsWithoutOwner = clone(drops); dropsWithoutOwner.remove(dropOwnerBase);
-        for steps in linearParts(mp, linearTypes, &dropsWithoutOwner, localTypeRefOr(fnInfo, dropSelf, &mp.intTy)) {
-            if size(steps) > 0 {
-                pl = Place { root: dropSelf, steps: clone(steps) };
-                entryHeld.insert(placeKey(&pl), HeldEntry { place: pl, pos: noPos() });
+        for lp in linearParts(mp, linearTypes, &dropsWithoutOwner, localTypeRefOr(fnInfo, dropSelf, &mp.intTy)) {
+            if size(&lp.steps) > 0 {
+                pl = Place { root: dropSelf, steps: clone(lp.steps) };
+                k = heldKey(&pl, lp.kind, &lp.variant);
+                entryHeld.insert(k, HeldEntry { place: pl, kind: lp.kind, variant: clone(lp.variant), pos: noPos() });
             };
         };
     };
@@ -3969,13 +4958,12 @@ fn buildEntryState(
             entryMayLiveDrop.insert(p);
         };
     };
-    return MoveState {
-        held: entryHeld,
-        fieldLoans: incomingFields,
-        extraLoans: incomingExtras,
-        mayLiveDrop: entryMayLiveDrop,
-        ..emptyMoveState()
-    };
+    entrySt = emptyMoveState();
+    entrySt.held = entryHeld;
+    entrySt.fieldLoans = incomingFields;
+    entrySt.extraLoans = incomingExtras;
+    entrySt.mayLiveDrop = entryMayLiveDrop;
+    return entrySt;
 };
 fn addKeepWork(keep: &mut HashSet<Int>, work: &mut List<Int>, id: Int) -> Int ~ {
     if id >= 0 && !keep.contains(&id) {
@@ -4108,6 +5096,11 @@ fn pruneDeadMoveState(stIn: MoveState, liveOut: &HashSet<Int>, params: &List<Int
                 for j in 0..nFps { if j < size(fps) { da = addKeepWork(&mut keep, &mut work, (*(&get(*fps, j))).root); }; };
             };
         };
+        if size(&st.isVarTests) > 0 {
+            for iv in &st.isVarTests {
+                if iv.cond = k { da = addKeepWork(&mut keep, &mut work, iv.place.root); };
+            };
+        };
     };
 
     dp1 = pruneIntPlaceListMap(&mut st.views, &keep);
@@ -4147,6 +5140,27 @@ fn pruneDeadMoveState(stIn: MoveState, liveOut: &HashSet<Int>, params: &List<Int
             if !keep.contains(&sv) { st.shared.remove(&sv); };
         };
     };
+    if size(&st.isVarTests) > 0 {
+        keptIv = [];
+        for iv in &st.isVarTests {
+            if keep.contains(&iv.cond) && keep.contains(&iv.place.root) { keptIv.push(clone(iv)); };
+        };
+        st.isVarTests = keptIv;
+    };
+    if size(&st.ruledOut) > 0 {
+        keptRo = [];
+        for ro in &st.ruledOut {
+            if keep.contains(&ro.place.root) { keptRo.push(clone(ro)); };
+        };
+        st.ruledOut = keptRo;
+    };
+    if size(&st.widenedLocals) > 0 {
+        keptW = [];
+        for wl in &st.widenedLocals {
+            if keep.contains(&wl) { keptW.push(wl); };
+        };
+        st.widenedLocals = keptW;
+    };
     return st;
 };
 fn checkFunction(
@@ -4158,6 +5172,42 @@ fn checkFunction(
     drops: &HashSet<String>,
     fnInfo: &FnInfo
 ) -> List<String> ~ {
+    isGhostFn = isGhostFnName(mp, &fnInfo.name);
+    if isGhostFn {
+        ghostParamErrs = [];
+        gpPos = noPos();
+        for p in &fnInfo.params {
+            if !intListContains(&fnInfo.borrowed, p) && !isReferenceLocal(fnInfo, p) {
+                pTy = localTypeRefOr(fnInfo, p, &mp.intTy);
+                if !isGhostType(mp, pTy) && !isCopyType(copies, mp, pTy) && (cachedHasRuntimeLinearPart(mp, cache, linearTypes, drops, pTy) || hasCustomDropType(mp, drops, pTy)) {
+                    txtGp = "ghost function parameter ".concatString(describeLocal(fnInfo, p)).concatStr(" cannot take a runtime linear or Drop value by value: borrow it (&T) instead");
+                    ghostParamErrs.push(message(fnInfo, &gpPos, &txtGp));
+                };
+            };
+        };
+        if size(&ghostParamErrs) > 0 { return ghostParamErrs; };
+        hasLinearOrMut = false;
+        for li in 0..size(&fnInfo.localIds) {
+            if !hasLinearOrMut {
+                lid = get(&fnInfo.localIds, li);
+                lIdx = fnInfo.locals.lookupIndex(&lid);
+                if lIdx >= 0 {
+                    lTy = &(*fnInfo.locals.valueRefAt(lIdx)).ty;
+                    k = typeKey(lTy);
+                    fIdx = cache.flags.lookupIndex(&k);
+                    if fIdx >= 0 {
+                        fb = *cache.flags.valueRefAt(fIdx);
+                        if intrinsic::bitAnd(fb, 64) != 0 || intrinsic::bitAnd(fb, 512) != 0 { hasLinearOrMut = true; };
+                    } else {
+                        lpsG = linearParts(mp, linearTypes, drops, lTy);
+                        if mayHoldUpdate(mp, lTy) || size(&lpsG) > 0 { hasLinearOrMut = true; };
+                    };
+                };
+            };
+        };
+        if !hasLinearOrMut { return []; };
+    };
+
     hasDropSelf = false;
     dropSelf = 0;
     dropOwnerBase = String::new();
@@ -4263,10 +5313,13 @@ fn checkFunction(
         lent: lent,
         hasDropSelf: hasDropSelf,
         dropSelf: dropSelf,
+        isGhostFn: isGhostFn,
         defsCount: computeDefsCount(fnInfo),
         takes: HashSet::new(),
         allViewLocals: HashSet::new(),
         fusedCasts: HashSet::new(),
+        fusedProjs: HashSet::new(),
+        ghostOriginLocals: computeGhostOriginLocals(mp, fnInfo),
         consumingBoxBlocks: HashSet::new()
     };
     fnAsVar = buildFnBlockAsVar(fnInfo, &cx);
@@ -4284,6 +5337,7 @@ fn checkFunction(
     fnTakes = computeTakes(mp, cache, fnInfo, &cx, &liveMap, &fnAsVar, &mut consumingBoxes);
     cx.consumingBoxBlocks = consumingBoxes;
     cx.takes = fnTakes;
+    cx.fusedProjs = computeFusedProjs(mp, cache, fnInfo, &cx);
     allViews = computeSelfReprojectingAllViews(mp, fnInfo, &cx);
     cx.allViewLocals = allViews;
     entry = buildEntryState(mp, cache, linearTypes, drops, fnInfo, &cx, hasDropSelf, dropSelf, &dropOwnerBase);
@@ -4335,14 +5389,28 @@ fn checkFunction(
                             };
                         };
                     } else {
+                        let swIvt: Option<IsVarTestEntry> = Option::None;
+                        if wordIs(&term, 0, "switch") && size(&outSt.isVarTests) > 0 {
+                            olSw = operandLocalAt(&term, 1);
+                            if olSw is Option::Some {
+                                swIvt = lookupIsVarTest(&outSt, (olSw as Option::Some).value);
+                            };
+                        };
                         for si in 0..nSucc {
                             s = get(&succs, si);
+                            edgeSt = if swIvt is Option::Some {
+                                ivt = (swIvt as Option::Some).value;
+                                if si = 0 { refineEnumYes(mp, &cx, clone(outSt), &ivt.place, &ivt.variant) }
+                                else { refineEnumNo(mp, clone(outSt), &ivt.place, &ivt.variant) }
+                            } else {
+                                clone(outSt)
+                            };
                             ki = known.lookupIndex(&s);
                             if ki < 0 {
-                                known.insert(s, clone(outSt));
+                                known.insert(s, edgeSt);
                                 if !nextChangedSet.contains(&s) { nextChangedSet.insert(s); nextChanged.push(s); };
-                            } else if !sameState(known.valueRefAt(ki), &outSt) {
-                                joined = joinState(known.valueRefAt(ki), &outSt);
+                            } else if !sameState(known.valueRefAt(ki), &edgeSt) {
+                                joined = joinState(known.valueRefAt(ki), &edgeSt);
                                 if !sameState(&joined, known.valueRefAt(ki)) {
                                     known.insert(s, joined);
                                     if !nextChangedSet.contains(&s) { nextChangedSet.insert(s); nextChanged.push(s); };
