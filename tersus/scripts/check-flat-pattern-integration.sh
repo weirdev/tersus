@@ -105,7 +105,7 @@ p_proj=$!
     for printer in print push; do
         run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
     done
-    for suffix in let letplan whilelet whileletplan; do
+    for suffix in let letplan whilelet whileletplan scalar; do
         for printer in print push; do
             "$CODEC_BIN" "${printer}-${suffix}" > "$WORK_TMP/${printer}-${suffix}.stdout"
             [[ $(tail -n1 "$WORK_TMP/${printer}-${suffix}.stdout") == 0 ]]

@@ -89,6 +89,9 @@ Pattern nodes (kind `55`, `parsed` stage only):
 - `PatBind NAME LINE COL` binds a value to a local name.
 - `PatTuple ITEMS LINE COL` matches a unit or tuple using a list of `PatItem PATTERN TAIL` records ending in `PatItemEnd` (kind `59`).
 - `PatCtor CTOR FIELDS HAS_REST LINE COL` matches a struct or variant constructor using a list of `PatField FIELD PATTERN TAIL LINE COL` records ending in `PatFieldEnd` (kind `60`).
+- `PatBool VALUE LINE COL` matches a `Bool` literal (`true` or `false`).
+- `PatInt NAME LINE COL` matches an unsuffixed 64-bit signed `Int` literal (`NAME` holds the canonical signed decimal string).
+- `PatIntRange LO HI LINE COL` matches a half-open 64-bit signed `Int` range `LO..HI` (`LO <= x && x < HI`, `LO < HI`, both `Name` records holding canonical signed decimal strings).
 
 Checked decision plan nodes (`elaborated` stage only):
 - `MatchPlan SETUP PLAN ARMS WRAPPED` (statement), `MatchPlanExpr SETUP PLAN ARMS` (expression), `LetElsePlan SETUP PLAN BINDERS OTHERWISE` (statement), and `WhileLetPlan SETUP PLAN BINDERS VS T XS` (statement) carry checked setup statements, a `DecisionStep` list (kind `61`: `DecisionStepEnd`, `DecisionBind STMT NEXT TAIL`, `DecisionSwitch CASES FALLBACK TAIL`), and checked arm bodies (`LetElsePlan` keeps success `BINDERS` in the surrounding scope and drops owned initializer/test temporaries before `OTHERWISE`, which must structurally diverge with no CFG edge to the continuation; `WhileLetPlan` lowers to a `LoopRec` whose `LoopCfg` cutpoint sits before `SETUP`, checking `VS`/`T` in the outer scope, dropping owned per-attempt temporaries on mismatch before exiting and in LIFO order after `BINDERS`/`XS` on each latch).
