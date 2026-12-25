@@ -1,18 +1,19 @@
 import std::core::types { Option };
 import std::core::storage { listPopValue };
-import data::codec::codec { GenericArg, Lifetime, Region, Type, Size, Token, Parsed, namedTypeName, typeNamedKey };
-import data::defs::defs { LangItem, defTypeIndexMap, defNameByLangItem, defBaseDef, defBaseLangItem, defBaseModelAttr, defHasAttr, defIsLocalCell, defIsLocalCellByName };
+import data::codec::codec { GenericArg, Lifetime, Region, Type, Parsed, namedTypeName, typeNamedKey };
+import data::defs::defs { LangItem, defTypeIndexMap, defBaseDef, defBaseLangItem, defBaseModelAttr, defHasAttr, defIsLocalCell, defIsLocalCellByName };
 import data::intrinsics::intrinsics { MirIntrinsic };
 import data::meta::meta { LocalKind };
 import mir::abi::selected { SelectedBinding };
-import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, derefAddrInner, sequenceElemOf, isTrustedStorageDecl, computeProgramDropTable, typeNeedsDropWithFlags, typeDeclDefId, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep, Field, Variant, TypeDecl };
-import mir::support::support { ownerOf, lookupDecl, variantsOf, declName };
+import mir::reader::reader { declIndex, dropOf, cloneOf, isDropOf, derefAddrInner, sequenceElemOf, isTrustedStorageDecl, computeProgramDropTable, typeNeedsDropWithFlags, typeDeclDefId, Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Rvalue, RefStep, Field, TypeDecl };
+import mir::support::support { ownerOf, variantsOf, declName };
+import mir::support::cfg { makeBools, makeInts, operandLocal, intSetInsert, localSpan };
+
 fn noOwnershipBlocks() -> List<MirBlock> { return []; };
 fn noOwnershipLocals() -> List<LocalDecl> { return []; };
 fn singleton<T>(value: T) -> List<T> { return [value]; };
 fn pair<T>(a: T, b: T) -> List<T> { return [a, b]; };
 fn triple<T>(a: T, b: T, c: T) -> List<T> { return [a, b, c]; };
-
 // A field is named by its place in the program's sorted list of (constructor, field) names, so keys order as their names do
 struct Key { pub local: Int, pub kind: Int, pub name: Int };
 impl Clone for Key { };
@@ -106,42 +107,6 @@ struct Context {
 };
 // (taken: the locals given their only value by a field taken out of another value, which own what they hold)
 impl Clone for Context { };
-fn boolAt(xs: &List<Bool>, i: Int) -> Bool ~ {
-    if i >= 0 && i < size(xs) { return get(xs, i); };
-    return false;
-};
-fn intAtDef(xs: &List<Int>, i: Int, def: Int) -> Int ~ {
-    if i >= 0 && i < size(xs) { return get(xs, i); };
-    return def;
-};
-fn makeBools(n: Int, val: Bool) -> List<Bool> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
-    out = List::withCapacity(n);
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
-        out.push(val);
-        i = i + 1;
-    };
-    return out;
-};
-fn makeInts(n: Int, val: Int) -> List<Int> [{ affirm n >= 0; }] [{ affirm size(return) = n; }] {
-    out = List::withCapacity(n);
-    i = 0;
-    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
-        out.push(val);
-        i = i + 1;
-    };
-    return out;
-};
-fn localSpan(locals: &List<LocalDecl>) -> Int [{ }] [{ affirm return >= 1; }] ~ {
-    n = 1;
-    i = 0;
-    while i < size(locals) [{ affirm n >= 1; affirm i >= 0; affirm i <= size(locals); }] ~ {
-        d = get(locals, i);
-        if d.id >= n { n = d.id + 1; affirm n >= 1; };
-        i = i + 1;
-    };
-    return n;
-};
 fn whole(l: Int) -> Key { return Key { local: l, kind: 0, name: 0 }; };
 fn variantKey(l: Int) -> Key { return Key { local: l, kind: 1, name: 0 }; };
 // (every field a key names is in the table by construction; one that is not fails the pass through the error output)
@@ -310,31 +275,9 @@ fn forgetLocalVal(xs: List<Key>, l: Int) -> List<Key> ~ {
     for k in &xs { if k.local != l { out.push(clone(k)); }; };
     return out;
 };
-fn intSetHas(xs: &List<Int>, x: Int) -> Bool ~ {
-    for k in xs { if k = x { return true; }; };
-    return false;
-};
-fn intSetAdd(xs: &List<Int>, x: Int) -> List<Int> ~ {
-    out = []; added = false;
-    for k in xs {
-        if !added && k >= x { out.push(x); added = true; };
-        if k != x { out.push(k); };
-    };
-    if !added { out.push(x); };
-    return out;
-};
-// (by value: the sets are mostly built in ascending order, and a largest element is pushed in place)
-fn intSetInsert(xs: List<Int>, x: Int) -> List<Int> ~ {
-    if size(xs) = 0 { xs.push(x); return xs; };
-    if last(xs) < x { xs.push(x); return xs; };
-    return intSetAdd(&xs, x);
-};
 fn localsOf(xs: &List<Key>) -> List<Int> ~ {
     out = []; for k in xs { out = intSetInsert(out, k.local); };
     return out;
-};
-fn operandLocal(o: &Operand) -> Int {
-    match o { Operand::Copy { local: l } => { return l; }, Operand::Move { local: l } => { return l; }, Operand::Const { value: c } => { return 0 - 1; } };
 };
 fn role(o: Operand, consume: Bool) -> RoleOperand { return RoleOperand { operand: o, consume: consume }; };
 fn roles(rv: &Rvalue) -> List<RoleOperand> ~ {
@@ -396,24 +339,6 @@ fn stmtDef(st: &Statement) -> Int {
     return 0 - 1;
 };
 fn termDef(t: &Terminator) -> Int { if t is Terminator::Call { return (t as Terminator::Call).dest; }; return 0 - 1; };
-fn successors(t: &Terminator) -> List<Int> {
-    if t is Terminator::Goto { return singleton((t as Terminator::Goto).block); };
-    if t is Terminator::Switch { return pair((t as Terminator::Switch).yes, (t as Terminator::Switch).no); };
-    if t is Terminator::Call { return singleton((t as Terminator::Call).next); };
-    return [];
-};
-// Whether every block of every function has an id that is not negative, there is a block 0, and every jump goes to a block of the function
-fn functionBlocksWellFormed(f: &Function) -> Bool ~ {
-    ids = []; for b in &f.blocks { if b.id < 0 { return false; }; ids = intSetInsert(ids, b.id); };
-    if !intSetHas(&ids, 0) { return false; };
-    for b in &f.blocks { for s in successors(&b.term) { if !intSetHas(&ids, s) { return false; }; }; };
-    return true;
-};
-fn blocksWellFormed(p: &Program) -> Bool ~ {
-    if !functionBlocksWellFormed(&p.entry) { return false; };
-    for f in &p.functions { if !functionBlocksWellFormed(f) { return false; }; };
-    return true;
-};
 fn localIn(locals: &List<LocalDecl>, l: Int) -> LocalDecl ~ {
     for d in locals { if d.id = l { return clone(d); }; };
     return LocalDecl { id: l, kind: LocalKind::Temp, named: false, name: String::new(), ty: Type::TInt };
@@ -579,7 +504,6 @@ fn soleTypeArgument(t: &Type) -> Parsed<Type> ~ {
     };
     return Parsed<Type> { out: Option::None, pos: 0 };
 };
-
 // The allocator kind name of a 2-arg `named "List" 2 type T region rkind "K"` (or "" if System / none)
 fn storageRegionKind(t: &Type) -> String ~ {
     if !(t is Type::TNamed) { return String::new(); };
@@ -1272,7 +1196,6 @@ fn buildLocalInfo(p: &Program, ix: &OwnIndex, locals: &List<LocalDecl>, borrowed
         isMutBorrowed: mbor,
     };
 };
-
 // Sorted by id; of blocks with one id the last is kept
 fn sortBlocks(blocks: &List<MirBlock>) -> List<MirBlock> ~ {
     sorted = true;

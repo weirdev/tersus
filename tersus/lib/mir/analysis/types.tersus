@@ -1,0 +1,1237 @@
+import std::core::types { Option };
+import std::map::map { HashMap, findEntryMap };
+import std::set::set { HashSet };
+import data::codec::codec { ClosureMode, Token, closureModeFromWord, pushIntDigits };
+import data::defs::defs { DefKind, defBaseName, defCanonicalName, defKindIsType };
+import mir::full::full { FullProgram };
+import mir::full::tokens { genericParamsEnd, isClosureTypeTag, isPrimitiveTypeTag, isRefAt, isRefTag, isSharedRefAt, textAt, textStrAt, quotedAt, unwrapRefTokens, wordIs, numberAt, sliceTokens, typeEnd, argEnd, sameTokens };
+import mir::full::names { instanceNameAt };
+import mir::analysis::fninfo { StorageInfo, isModelBoxName, isModelSequenceName, noStorage, protocolStorageOf, isModelSliceName };
+
+// Type-level helpers, FieldPaths.hs port (fieldPaths / mayBe), and reference-holder
+// predicates matching SelfHostedMir.hs.
+
+struct FieldSpec { pub name: String, pub ty: List<Token> };
+impl Clone for FieldSpec { };
+struct VariantSpec { pub name: String, pub fields: List<FieldSpec> };
+impl Clone for VariantSpec { };
+struct VariantFields { pub name: String, pub fields: List<String> };
+impl Clone for VariantFields { };
+struct TypeDeclInfo {
+    pub name: String,
+    pub isStruct: Bool,
+    pub structFields: List<FieldSpec>,
+    pub enumVariants: List<VariantSpec>
+};
+impl Clone for TypeDeclInfo { };
+struct TypeTable {
+    pub decls: HashMap<String, TypeDeclInfo>,
+    pub baseEnumDecls: HashMap<String, List<VariantFields>>,
+    pub order: List<String>,
+    pub cacheStorage: StorageInfo,
+    pub modelElems: HashMap<String, List<Token>>,
+    pub typeBaseNames: HashMap<String, String>,
+    pub variantOwners: HashMap<String, String>,
+    pub interiorMutTypes: HashSet<String>,
+    pub declHoldsMutRef: HashMap<String, Bool>,
+    pub declHoldsRef: HashMap<String, Bool>,
+    pub declHoldsRefStored: HashMap<String, Bool>,
+    pub declContainsRefs: HashMap<String, Bool>,
+    pub emptyFields: List<FieldSpec>
+};
+fn emptyTypeTable() -> TypeTable ~ {
+    return TypeTable {
+        decls: HashMap::new(),
+        baseEnumDecls: HashMap::new(),
+        order: [],
+        cacheStorage: noStorage(),
+        modelElems: HashMap::new(),
+        typeBaseNames: HashMap::new(),
+        variantOwners: HashMap::new(),
+        interiorMutTypes: HashSet::new(),
+        declHoldsMutRef: HashMap::new(),
+        declHoldsRef: HashMap::new(),
+        declHoldsRefStored: HashMap::new(),
+        declContainsRefs: HashMap::new(),
+        emptyFields: []
+    };
+};
+struct ParsedFields { pub fields: List<FieldSpec>, pub next: Int };
+fn parseFieldList(ts: &List<Token>, start: Int) -> ParsedFields ~ {
+    n = numberAt(ts, start);
+    if n < 0 { return ParsedFields { fields: [], next: start }; };
+    out = [];
+    p = start + 1;
+    for i in 0..n {
+        fname = textAt(ts, p);
+        te = typeEnd(ts, p + 1);
+        out.push(FieldSpec { name: fname, ty: sliceTokens(ts, p + 1, te) });
+        p = te;
+    };
+    return ParsedFields { fields: out, next: p };
+};
+fn isModelStorageBaseName(storage: &StorageInfo, base: &String) -> Bool ~ {
+    return isModelSequenceName(storage, base) || isModelBoxName(storage, base) || isModelSliceName(storage, base);
+};
+fn isModelStorageTypeName(storage: &StorageInfo, tname: &String) -> Bool ~ {
+    b = baseNameOf(tname);
+    return isModelStorageBaseName(storage, &b);
+};
+fn bareVariantSuffix(name: &String) -> String ~ {
+    n = size(name.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; }] ~ {
+        b = toInt(get(&name.bytes, i));
+        if b = 60 { depth = depth + 1; }
+        else if b = 62 && depth > 0 { depth = depth - 1; }
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&name.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        i = i + 1;
+    };
+    if lastColon < 0 || lastColon + 2 > n { return clone(name); };
+    return name.slice(lastColon + 2, n);
+};
+struct ParsedFieldNames { pub names: List<String>, pub next: Int };
+fn parseFieldNameList(ts: &List<Token>, start: Int) -> Option<ParsedFieldNames> ~ {
+    if start < 0 || start >= size(ts) { return Option::None; };
+    n = numberAt(ts, start);
+    if n < 0 { return Option::None; };
+    out = [];
+    p = start + 1;
+    for i in 0..n {
+        if p >= size(ts) || !quotedAt(ts, p) { return Option::None; };
+        fname = textAt(ts, p);
+        te = typeEnd(ts, p + 1);
+        if te <= p + 1 || te > size(ts) { return Option::None; };
+        out.push(fname);
+        p = te;
+    };
+    return Option::Some { value: ParsedFieldNames { names: out, next: p } };
+};
+fn parseVariantFieldsList(ts: &List<Token>, start: Int) -> Option<List<VariantFields>> ~ {
+    if start < 0 || start >= size(ts) { return Option::None; };
+    vn = numberAt(ts, start);
+    if vn < 0 { return Option::None; };
+    variants = [];
+    p = start + 1;
+    if vn > 0 {
+        for i in 0..vn {
+            if p >= size(ts) || !quotedAt(ts, p) { return Option::None; };
+            vname = textAt(ts, p);
+            pfOpt = parseFieldNameList(ts, p + 1);
+            if pfOpt is Option::None { return Option::None; };
+            pf = (pfOpt as Option::Some).value;
+            variants.push(VariantFields { name: bareVariantSuffix(&vname), fields: pf.names });
+            p = pf.next;
+        };
+    };
+    if p != size(ts) { return Option::None; };
+    return Option::Some { value: variants };
+};
+// Keeps declaration order and storage metadata, but leaves all four reference
+// caches empty. Encoders needing those facts must use buildTypeTableFiltered.
+fn buildTypeDeclarations(program: &FullProgram, storage: &StorageInfo, includeModelStructs: Bool) -> TypeTable ~ {
+    let decls: HashMap<String, TypeDeclInfo> = HashMap::new();
+    let baseEnumDecls: HashMap<String, List<VariantFields>> = HashMap::new();
+    let modelElems: HashMap<String, List<Token>> = HashMap::new();
+    let typeBaseNames: HashMap<String, String> = HashMap::new();
+    let variantOwners: HashMap<String, String> = HashMap::new();
+    let interiorMutTypes: HashSet<String> = HashSet::new();
+    for di in 0..size(&program.defs) {
+        de = &get(program.defs, di);
+        for a in &(*de).attrs {
+            if a.name.eqStr("$atomicInvariant") || a.name.eqStr("$localInvariant") || a.name.eqStr("sharedMutable") {
+                interiorMutTypes.insert(clone((*de).canonicalName));
+                interiorMutTypes.insert(defBaseName(&program.defs, di));
+            };
+        };
+        if defKindIsType((*de).kind) && (*de).originDef >= 0 {
+            if findEntryMap(&typeBaseNames, &(*de).canonicalName) < 0 {
+                typeBaseNames.insert(clone((*de).canonicalName), defBaseName(&program.defs, di));
+            };
+        } else if (*de).kind = DefKind::Variant && (*de).owner >= 0 && (*de).owner < size(&program.defs) {
+            if findEntryMap(&variantOwners, &(*de).canonicalName) < 0 {
+                variantOwners.insert(clone((*de).canonicalName), defCanonicalName(&program.defs, (*de).owner));
+            };
+        };
+    };
+    order = [];
+    for rec in &program.generics {
+        ts = &rec.tokens;
+        if wordIs(ts, 0, "genericenum") && findEntryMap(&baseEnumDecls, &rec.name) < 0 {
+            at = genericParamsEnd(ts, 2);
+            if at >= 0 && at < size(ts) {
+                gvarsOpt = parseVariantFieldsList(ts, at);
+                if gvarsOpt is Option::Some {
+                    baseEnumDecls.insert(clone(rec.name), (gvarsOpt as Option::Some).value);
+                };
+            };
+        };
+    };
+    for rec in &program.types {
+        ts = &rec.tokens;
+        tname = rec.name;
+        recBase = if rec.defId >= 0 && rec.defId < size(&program.defs) {
+            rb = defBaseName(&program.defs, rec.defId);
+            if findEntryMap(&typeBaseNames, &tname) < 0 { typeBaseNames.insert(clone(tname), clone(rb)); };
+            rb
+        } else {
+            baseNameOf(&tname)
+        };
+        if includeModelStructs || !isModelStorageBaseName(storage, &recBase) {
+        if wordIs(ts, 0, "struct") {
+            pf = parseFieldList(ts, 2);
+            decls.insert(clone(tname), TypeDeclInfo {
+                name: clone(tname), isStruct: true, structFields: pf.fields, enumVariants: []
+            });
+            order.push(clone(tname));
+        } else if wordIs(ts, 0, "enum") {
+            vn = numberAt(ts, 2);
+            variants = [];
+            p = 3;
+            if vn > 0 {
+            for i in 0..vn {
+                vname = textAt(ts, p);
+                if findEntryMap(&variantOwners, &vname) < 0 { variantOwners.insert(clone(vname), clone(tname)); };
+                pf = parseFieldList(ts, p + 1);
+                variants.push(VariantSpec { name: vname, fields: pf.fields });
+                p = pf.next;
+            };
+            };
+            baseV = baseNameView(&tname);
+            if !baseEnumDecls.contains(&baseV) {
+                vfields = [];
+                for vi in 0..size(&variants) {
+                    v = get(&variants, vi);
+                    fnames = [];
+                    for fi in 0..size(&v.fields) { fnames.push(clone(get(&v.fields, fi).name)); };
+                    vfields.push(VariantFields { name: bareVariantSuffix(&v.name), fields: fnames });
+                };
+                baseEnumDecls.insert(baseV.toString(), vfields);
+            };
+            decls.insert(clone(tname), TypeDeclInfo {
+                name: clone(tname), isStruct: false, structFields: [], enumVariants: variants
+            });
+            order.push(clone(tname));
+        };
+        } else if wordIs(ts, 0, "struct") {
+            pf = parseFieldList(ts, 2);
+            if size(&pf.fields) > 0 {
+                f0 = get(&pf.fields, 0).ty;
+                if wordIs(&f0, 0, "addr") {
+                    modelElems.insert(clone(tname), sliceTokens(&f0, 1, size(&f0)));
+                };
+            };
+        };
+    };
+    return TypeTable {
+        decls: decls,
+        baseEnumDecls: baseEnumDecls,
+        order: order,
+        cacheStorage: clone(storage),
+        modelElems: modelElems,
+        typeBaseNames: typeBaseNames,
+        variantOwners: variantOwners,
+        interiorMutTypes: interiorMutTypes,
+        declHoldsMutRef: HashMap::new(),
+        declHoldsRef: HashMap::new(),
+        declHoldsRefStored: HashMap::new(),
+        declContainsRefs: HashMap::new(),
+        emptyFields: []
+    };
+};
+fn buildTypeTableFiltered(program: &FullProgram, storage: &StorageInfo, includeModelStructs: Bool) -> TypeTable ~ {
+    return populateTypeCaches(storage, buildTypeDeclarations(program, storage, includeModelStructs));
+};
+fn buildTypeTable(program: &FullProgram) -> TypeTable ~ {
+    storage = protocolStorageOf(program);
+    return buildTypeTableFiltered(program, &storage, true);
+};
+fn baseNameViewStr<'a>(n: Str<'a>) -> Str<'a> from n ~ {
+    i = n.find(toByte(60), 0);
+    return n.sub(0, i);
+};
+fn baseNameView(n: &String) -> Str from n ~ {
+    i = n.find(toByte(60), 0);
+    return n.sub(0, i);
+};
+fn baseNameOf(n: &String) -> String ~ {
+    return baseNameView(n).toString();
+};
+fn tableBaseName(table: &TypeTable, n: &String) -> String ~ {
+    idx = table.typeBaseNames.lookupIndex(n);
+    if idx >= 0 { return clone(*table.typeBaseNames.valueRefAt(idx)); };
+    b = baseNameView(n);
+    if b.bytes.len > 0 { return b.toString(); };
+    return clone(n);
+};
+fn variantFamilyStr<'a>(n: Str<'a>) -> String ~ {
+    i = n.find(toByte(58), 0);
+    return n.sub(0, i).toString();
+};
+fn variantFamily(n: &String) -> String ~ {
+    return variantFamilyStr(n.asStr());
+};
+fn tableVariantFamily<'a>(table: &TypeTable, n: Str<'a>) -> String ~ {
+    idx = table.variantOwners.lookupIndex(&n);
+    if idx >= 0 { return clone(*table.variantOwners.valueRefAt(idx)); };
+    return variantFamilyStr(n);
+};
+fn referenceType(ty: &List<Token>) -> Bool ~ {
+    return isRefAt(ty, 0);
+};
+fn isMutRef(ty: &List<Token>) -> Bool ~ {
+    return wordIs(ty, 0, "mutref") || wordIs(ty, 0, "lmutref");
+};
+fn unref(ty: &List<Token>) -> List<Token> ~ {
+    if wordIs(ty, 0, "lref") && size(ty) > 2 { return sliceTokens(ty, 2, size(ty)); };
+    return unwrapRefTokens(ty);
+};
+fn scalarType(ty: &List<Token>) -> Bool ~ {
+    t = textStrAt(ty, 0);
+    return !quotedAt(ty, 0) && isPrimitiveTypeTag(t);
+};
+fn listElement(storage: &StorageInfo, ty: &List<Token>) -> Option<List<Token>> ~ {
+    if wordIs(ty, 0, "named") && numberAt(ty, 2) >= 1 {
+        tn = textAt(ty, 1);
+        if isModelSequenceName(storage, &tn) || isModelSliceName(storage, &tn) || (size(&storage.listName.bytes) = 0 && tn.eqStr("$packlist")) {
+            p = 3;
+            if p < size(ty) && wordIs(ty, p, "lifetime") {
+                p = p + 1;
+                if p < size(ty) && wordIs(ty, p, "lparam") { p = p + 2; } else { p = p + 1; };
+            };
+            if p < size(ty) && wordIs(ty, p, "type") {
+                return Option::Some { value: sliceTokens(ty, p + 1, typeEnd(ty, p + 1)) };
+            };
+        };
+    };
+    return Option::None;
+};
+fn boxContent(storage: &StorageInfo, ty: &List<Token>) -> Option<List<Token>> ~ {
+    if wordIs(ty, 0, "named") && numberAt(ty, 2) >= 1 && wordIs(ty, 3, "type") {
+        tn = textAt(ty, 1);
+        if isModelBoxName(storage, &tn) {
+            return Option::Some { value: sliceTokens(ty, 4, typeEnd(ty, 4)) };
+        };
+    };
+    return Option::None;
+};
+struct BoxedLoanInfo { pub found: Bool, pub mode: ClosureMode, pub signature: List<Token> };
+fn boxedLoan(ty: &List<Token>) -> BoxedLoanInfo ~ {
+    if size(ty) > 0 {
+        cm = closureModeFromWord(&get(ty, 0).text);
+        if cm is Option::Some {
+            return BoxedLoanInfo { found: true, mode: (cm as Option::Some).value, signature: sliceTokens(ty, 1, size(ty)) };
+        };
+    };
+    return BoxedLoanInfo { found: false, mode: ClosureMode::Ref, signature: [] };
+};
+fn isFnValueType(ty: &List<Token>) -> Bool ~ {
+    if wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") { return true; };
+    tag = textStrAt(ty, 0);
+    if isClosureTypeTag(tag) {
+        return wordIs(ty, 1, "fn") || wordIs(ty, 1, "fnc");
+    };
+    return false;
+};
+struct FieldsRef<'a> {
+    pub found: Bool,
+    pub owner: String,
+    pub fields: &'a List<FieldSpec>,
+};
+fn fieldsOfRef(table: &TypeTable, ty: &List<Token>) -> FieldsRef from table ~ {
+    if wordIs(ty, 0, "named") {
+        inst = instanceNameAt(ty, 0);
+        base = textAt(ty, 1);
+        p5i78 = table.decls.lookupIndex(&inst);
+        if p5i78 >= 0 {
+            d = table.decls.valueRefAt(p5i78);
+            if (*d).isStruct { return FieldsRef { found: true, owner: inst, fields: &(*d).structFields }; };
+        } else {
+            bIdx = table.decls.lookupIndex(&base);
+            if bIdx >= 0 {
+                d = table.decls.valueRefAt(bIdx);
+                if (*d).isStruct { return FieldsRef { found: true, owner: inst, fields: &(*d).structFields }; };
+            };
+        };
+        return FieldsRef { found: false, owner: String::new(), fields: &table.emptyFields };
+    };
+    if wordIs(ty, 0, "variant") {
+        vname = textAt(ty, 1);
+        p5i79 = table.decls.lookupIndex(&vname);
+        if p5i79 >= 0 {
+            d = table.decls.valueRefAt(p5i79);
+            if (*d).isStruct { return FieldsRef { found: true, owner: vname, fields: &(*d).structFields }; };
+        };
+        matches = 0;
+        hitDeclIdx = 0 - 1;
+        hitVarIdx = 0 - 1;
+        vn = size(&vname.bytes);
+        for key in &table.order {
+            p5i80 = table.decls.lookupIndex(key);
+            if p5i80 >= 0 {
+                d = table.decls.valueRefAt(p5i80);
+                if !(*d).isStruct {
+                    kn = size(&key.bytes);
+                    kv = key.asStr();
+                    for vi in 0..size(&(*d).enumVariants) {
+                        if vi < size(&(*d).enumVariants) {
+                            v = &get((*d).enumVariants, vi);
+                            vv = (*v).name.asStr();
+                            if vname = (*v).name || (vn = kn + 2 + vv.bytes.len && vname.startsWith(kv) && vname.sub(kn, kn + 2).same("::") && vname.endsWith(vv)) {
+                                matches = matches + 1;
+                                hitDeclIdx = p5i80;
+                                hitVarIdx = vi;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        if matches = 1 && hitDeclIdx >= 0 && hitDeclIdx < table.decls.size() && hitVarIdx >= 0 {
+            d = table.decls.valueRefAt(hitDeclIdx);
+            if hitVarIdx < size(&(*d).enumVariants) {
+                vr = &get((*d).enumVariants, hitVarIdx);
+                return FieldsRef { found: true, owner: vname, fields: &(*vr).fields };
+            };
+        };
+    };
+    return FieldsRef { found: false, owner: String::new(), fields: &table.emptyFields };
+};
+fn fieldTypeLookup(fields: &List<FieldSpec>, name: &String) -> Option<List<Token>> ~ {
+    for f in fields {
+        if f.name = name { return Option::Some { value: clone(f.ty) }; };
+    };
+    return Option::None;
+};
+fn appendEnumsOfVariant(out: List<String>, key: &String, v: &String, d: &TypeDeclInfo) -> List<String> ~ {
+    if d.isStruct { return out; };
+    for vr in &d.enumVariants {
+        if vr.name = v { out.push(clone(key)); };
+    };
+    return out;
+};
+// Direct port of FieldPaths.mayBe
+fn enumsOfVariant(table: &TypeTable, v: &String) -> List<String> ~ {
+    out = [];
+    for key in &table.order {
+        p5i81 = table.decls.lookupIndex(key);
+        if p5i81 >= 0 {
+            out = appendEnumsOfVariant(out, key, v, table.decls.valueRefAt(p5i81));
+        };
+    };
+    return out;
+};
+fn listHasString(xs: &List<String>, target: &String) -> Bool ~ {
+    for x in xs { if x = target { return true; }; };
+    return false;
+};
+fn sameStringList(a: &List<String>, b: &List<String>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) { if get(a, i) != get(b, i) { return false; }; };
+    return true;
+};
+fn mayBeVariant(table: &TypeTable, v: &String, other: &List<Token>) -> Bool ~ {
+    if wordIs(other, 0, "param") || wordIs(other, 0, "proj") || wordIs(other, 0, "var") { return true; };
+    if wordIs(other, 0, "variant") {
+        w = textAt(other, 1);
+        return sameStringList(enumsOfVariant(table, v), enumsOfVariant(table, &w));
+    };
+    if wordIs(other, 0, "named") {
+        inst = instanceNameAt(other, 0);
+        base = tableBaseName(table, textAt(other, 1));
+        enums = enumsOfVariant(table, v);
+        if listHasString(&enums, &inst) { return true; };
+        for e in &enums { if tableBaseName(table, e) = base { return true; }; };
+        return false;
+    };
+    return false;
+};
+fn mayBe(table: &TypeTable, a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    if sameTokens(a, b) { return true; };
+    ta = textStrAt(a, 0);
+    tb = textStrAt(b, 0);
+    if ta.same("param") || tb.same("param") || ta.same("proj") || tb.same("proj") || ta.same("var") || tb.same("var") || ta.same("forall") || tb.same("forall") { return true; };
+    if ta.same("fn") && tb.same("fn") { return true; };
+    if ta.same("addr") && tb.same("addr") { return true; };
+    if (ta.same("block") || ta.same("blockr")) && (tb.same("block") || tb.same("blockr")) { return true; };
+    if ta.same("array") && tb.same("array") {
+        return mayBe(table, sliceTokens(a, 1, typeEnd(a, 1)), sliceTokens(b, 1, typeEnd(b, 1)));
+    };
+    if isRefTag(ta) && isRefTag(tb) {
+        return mayBe(table, unwrapRefTokens(a), unwrapRefTokens(b));
+    };
+    if ta.same("uninit") && tb.same("uninit") {
+        return mayBe(table, sliceTokens(a, 1, size(a)), sliceTokens(b, 1, size(b)));
+    };
+    if ta.same("named") && tb.same("named") {
+        return tableBaseName(table, textAt(a, 1)) = tableBaseName(table, textAt(b, 1));
+    };
+    if ta.same("variant") { return mayBeVariant(table, textAt(a, 1), b); };
+    if tb.same("variant") { return mayBeVariant(table, textAt(b, 1), a); };
+    return false;
+};
+// Direct port of FieldPaths.fieldPaths
+struct FieldStep { pub owner: String, pub field: String };
+impl Clone for FieldStep { };
+struct FieldPathsResult { pub ok: Bool, pub paths: List<List<FieldStep>> };
+impl Clone for FieldPathsResult { };
+fn typeKey(ty: &List<Token>) -> String ~ {
+    out = String::new();
+    for t in ty {
+        d0 = out.pushByte(if t.quoted { toByte(81) } else { toByte(87) });
+        d1 = pushIntDigits(&mut out, size(&t.text.bytes));
+        d2 = out.pushByte(toByte(58));
+        d3 = out.pushStr(&t.text);
+        d4 = out.pushByte(toByte(59));
+    };
+    return out;
+};
+fn prependStep(st: FieldStep, paths: &List<List<FieldStep>>) -> List<List<FieldStep>> ~ {
+    out = [];
+    for path in paths {
+        p = [clone(st)];
+        for item in path { p.push(clone(item)); };
+        out.push(p);
+    };
+    return out;
+};
+fn fieldPathsGo(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable, target: &List<Token>, seen: HashSet<String>, ty: &List<Token>) -> FieldPathsResult ~ {
+    inner = fieldPathsInside(storage, throughRefs, table, target, seen, ty);
+    if !inner.ok { return inner; };
+    if mayBe(table, ty, target) {
+        out = [[]];
+        for p in &inner.paths { out.push(clone(p)); };
+        return FieldPathsResult { ok: true, paths: out };
+    };
+    return inner;
+};
+fn fieldPathsSealed(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable, target: &List<Token>, seen: HashSet<String>, ty: &List<Token>) -> FieldPathsResult ~ {
+    r = fieldPathsGo(storage, throughRefs, table, target, seen, ty);
+    if r.ok && size(&r.paths) = 0 { return FieldPathsResult { ok: true, paths: [] }; };
+    return FieldPathsResult { ok: false, paths: [] };
+};
+fn fieldPathsNamedDecl(
+    storage: &StorageInfo,
+    throughRefs: Bool,
+    table: &TypeTable,
+    target: &List<Token>,
+    nextSeen: &HashSet<String>,
+    inst: &String,
+    decl: &TypeDeclInfo
+) -> FieldPathsResult ~ {
+    if decl.isStruct {
+        out = [];
+        for f in &decl.structFields {
+            sub = fieldPathsGo(storage, throughRefs, table, target, clone(nextSeen), &f.ty);
+            if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
+            prefixed = prependStep(FieldStep { owner: clone(inst), field: clone(f.name) }, &sub.paths);
+            for p in &prefixed { out.push(clone(p)); };
+        };
+        return FieldPathsResult { ok: true, paths: out };
+    };
+    for v in &decl.enumVariants {
+        for f in &v.fields {
+            sub = fieldPathsSealed(storage, throughRefs, table, target, clone(nextSeen), &f.ty);
+            if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
+        };
+    };
+    return FieldPathsResult { ok: true, paths: [] };
+};
+fn tupleElemTypes(ty: &List<Token>) -> List<List<Token>> ~ {
+    out = [];
+    if !wordIs(ty, 0, "tuple") { return out; };
+    n = numberAt(ty, 1);
+    p = 2;
+    if n > 0 {
+        for i in 0..n {
+            end = typeEnd(ty, p);
+            if end <= p || end > size(ty) { return out; };
+            out.push(sliceTokens(ty, p, end));
+            p = end;
+        };
+    };
+    return out;
+};
+fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable, target: &List<Token>, seen: HashSet<String>, ty: &List<Token>) -> FieldPathsResult ~ {
+    tag = textStrAt(ty, 0);
+    if scalarType(ty) || tag.same("fn") { return FieldPathsResult { ok: true, paths: [] }; };
+    if isRefTag(tag) {
+        if !throughRefs { return FieldPathsResult { ok: true, paths: [] }; };
+        return fieldPathsSealed(storage, throughRefs, table, target, seen, unwrapRefTokens(ty));
+    };
+    if (tag.same("lref") || tag.same("lmutref")) && size(ty) > 2 {
+        if !throughRefs { return FieldPathsResult { ok: true, paths: [] }; };
+        return fieldPathsSealed(storage, throughRefs, table, target, seen, sliceTokens(ty, 2, size(ty)));
+    };
+    if tag.same("array") {
+        return fieldPathsSealed(storage, throughRefs, table, target, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+    };
+    if tag.same("uninit") {
+        return fieldPathsSealed(storage, throughRefs, table, target, seen, sliceTokens(ty, 1, size(ty)));
+    };
+    k = typeKey(ty);
+    if HashSet::contains(&seen, &k) { return FieldPathsResult { ok: false, paths: [] }; };
+    if tag.same("tuple") {
+        nextSeen = seen; nextSeen.insert(k);
+        out = [];
+        ets = tupleElemTypes(ty);
+        for i in 0..size(&ets) {
+            sub = fieldPathsGo(storage, throughRefs, table, target, clone(nextSeen), get(&ets, i));
+            if !sub.ok { return sub; };
+            for p in prependStep(FieldStep { owner: String::fromStr("$tuple"), field: String::fromInt(i) }, &sub.paths) { out.push(clone(p)); };
+        };
+        return FieldPathsResult { ok: true, paths: out };
+    };
+    le = listElement(storage, ty);
+    if le is Option::Some { lv = (le as Option::Some).value; seen.insert(k); return fieldPathsSealed(storage, throughRefs, table, target, seen, &lv); };
+    be = boxContent(storage, ty);
+    if be is Option::Some { bv = (be as Option::Some).value; seen.insert(k); return fieldPathsSealed(storage, throughRefs, table, target, seen, &bv); };
+    if tag.same("named") {
+        inst = instanceNameAt(ty, 0);
+        if !table.decls.contains(&inst) { return FieldPathsResult { ok: false, paths: [] }; };
+        nextSeen = seen; nextSeen.insert(k);
+        return fieldPathsNamedDecl(storage, throughRefs, table, target, &nextSeen, &inst, table.decls.lookupRef(&inst));
+    };
+    if tag.same("variant") {
+        vname = textAt(ty, 1);
+        matches = 0;
+        hitDeclIdx = 0 - 1;
+        hitVarIdx = 0 - 1;
+        for key in &table.order {
+            p5i82 = table.decls.lookupIndex(key);
+            if p5i82 >= 0 {
+                d = table.decls.valueRefAt(p5i82);
+                if !(*d).isStruct {
+                    for vi in 0..size(&(*d).enumVariants) {
+                        if get((*d).enumVariants, vi).name = vname {
+                            matches = matches + 1;
+                            hitDeclIdx = p5i82;
+                            hitVarIdx = vi;
+                        };
+                    };
+                };
+            };
+        };
+        if matches != 1 || hitDeclIdx < 0 || hitDeclIdx >= table.decls.size() || hitVarIdx < 0 { return FieldPathsResult { ok: false, paths: [] }; };
+        d = table.decls.valueRefAt(hitDeclIdx);
+        if hitVarIdx >= size(&(*d).enumVariants) { return FieldPathsResult { ok: false, paths: [] }; };
+        vr = &get((*d).enumVariants, hitVarIdx);
+        for fi in 0..size(&(*vr).fields) {
+            if fi < size(&(*vr).fields) {
+                sub = fieldPathsSealed(storage, throughRefs, table, target, clone(seen), &get((*vr).fields, fi).ty);
+                if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
+            };
+        };
+        return FieldPathsResult { ok: true, paths: [] };
+    };
+    return FieldPathsResult { ok: false, paths: [] };
+};
+fn fieldPaths(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable, target: &List<Token>, ty: &List<Token>) -> FieldPathsResult ~ {
+    return fieldPathsGo(storage, throughRefs, table, target, HashSet::new(), ty);
+};
+fn pushDeclFields(work: List<List<Token>>, d: &TypeDeclInfo) -> List<List<Token>> ~ {
+    if d.isStruct {
+        for f in &d.structFields { work.push(clone(f.ty)); };
+    } else {
+        for v in &d.enumVariants {
+            for f in &v.fields { work.push(clone(f.ty)); };
+        };
+    };
+    return work;
+};
+fn pushDeclFieldsByKey(work: List<List<Token>>, decls: &HashMap<String, TypeDeclInfo>, key: &String) -> List<List<Token>> ~ {
+    p5i83 = decls.lookupIndex(key);
+    if p5i83 >= 0 {
+        return pushDeclFields(work, decls.valueRefAt(p5i83));
+    };
+    return work;
+};
+fn holdsCacheHitStr<'a>(inSlots: Bool, sharedFlag: Bool, table: &TypeTable, key: Str<'a>) -> Int ~ {
+    if inSlots && !sharedFlag {
+        p5i84 = table.declHoldsMutRef.lookupIndex(&key);
+        if p5i84 >= 0 {
+            if *table.declHoldsMutRef.valueRefAt(p5i84) { return 1; };
+            return 0;
+        };
+        return 0 - 1;
+    };
+    if !inSlots && sharedFlag {
+        p5i85 = table.declHoldsRef.lookupIndex(&key);
+        if p5i85 >= 0 {
+            if *table.declHoldsRef.valueRefAt(p5i85) { return 1; };
+            return 0;
+        };
+        return 0 - 1;
+    };
+    if inSlots && sharedFlag {
+        p5i86 = table.declHoldsRefStored.lookupIndex(&key);
+        if p5i86 >= 0 {
+            if *table.declHoldsRefStored.valueRefAt(p5i86) { return 1; };
+            return 0;
+        };
+        return 0 - 1;
+    };
+    return 0 - 1;
+};
+// Direct port of SelfHostedMir.holdsWhere / holdsMutRef / holdsRef / holdsRefStored
+fn holdsWhereWork(
+    storage: &StorageInfo,
+    inSlots: Bool,
+    sharedFlag: Bool,
+    table: &TypeTable,
+    useCache: Bool,
+    initSeen: HashSet<String>,
+    initWork: List<List<Token>>
+) -> Bool ~ {
+    seen = initSeen;
+    work = initWork;
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work.pop();
+        tag = textStrAt(&t, 0);
+        if tag.same("mutref") { return true; }
+        else if tag.same("ref") || tag.same("lref") {
+            if sharedFlag { return true; };
+            work.push(unwrapRefTokens(&t));
+        } else if tag.same("sref") {
+            work.push(unwrapRefTokens(&t));
+        } else if tag.same("array") {
+            work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
+        } else if tag.same("tuple") {
+            for et in tupleElemTypes(&t) { work.push(clone(et)); };
+        } else if tag.same("uninit") {
+            work.push(sliceTokens(&t, 1, size(&t)));
+        } else if tag.same("block") || tag.same("blockr") {
+            if inSlots { work.push(sliceTokens(&t, 1, size(&t))); };
+        } else if tag.same("named") {
+            le = listElement(storage, &t);
+            be = boxContent(storage, &t);
+            if le is Option::Some || be is Option::Some {
+                elem = [];
+                if le is Option::Some { elem = (le as Option::Some).value; }
+                else if be is Option::Some { elem = (be as Option::Some).value; };
+                work.push(elem);
+                inst = instanceNameAt(&t, 0);
+                base = textStrAt(&t, 1);
+                di = table.decls.lookupIndex(&inst);
+                if di >= 0 {
+                    hit = 0 - 1;
+                    if useCache { hit = holdsCacheHitStr(inSlots, sharedFlag, table, inst.asStr()); };
+                    if hit = 1 { return true; };
+                    if hit < 0 && seen.insertBorrowed(&inst) {
+                        work = pushDeclFields(work, table.decls.valueRefAt(di));
+                    };
+                } else {
+                    bi = table.decls.lookupIndex(&base);
+                    if bi >= 0 {
+                        hit = 0 - 1;
+                        if useCache { hit = holdsCacheHitStr(inSlots, sharedFlag, table, base); };
+                        if hit = 1 { return true; };
+                        if hit < 0 && seen.insertBorrowed(&base) {
+                            work = pushDeclFields(work, table.decls.valueRefAt(bi));
+                        };
+                    };
+                };
+            } else {
+                inst = instanceNameAt(&t, 0);
+                base = textStrAt(&t, 1);
+                di = table.decls.lookupIndex(&inst);
+                if di >= 0 {
+                    hit = 0 - 1;
+                    if useCache { hit = holdsCacheHitStr(inSlots, sharedFlag, table, inst.asStr()); };
+                    if hit = 1 { return true; };
+                    if hit < 0 && seen.insertBorrowed(&inst) {
+                        work = pushDeclFields(work, table.decls.valueRefAt(di));
+                    };
+                } else {
+                    bi = table.decls.lookupIndex(&base);
+                    if bi >= 0 {
+                        // Push type arguments first, then decl fields.
+                        n = numberAt(&t, 2);
+                        p = 3;
+                        if n > 0 { for i in 0..n {
+                            if wordIs(&t, p, "type") { work.push(sliceTokens(&t, p + 1, typeEnd(&t, p + 1))); };
+                            p = argEnd(&t, p);
+                        }; };
+                        hit = 0 - 1;
+                        if useCache { hit = holdsCacheHitStr(inSlots, sharedFlag, table, base); };
+                        if hit = 1 { return true; };
+                        if hit < 0 && seen.insertBorrowed(&base) {
+                            work = pushDeclFields(work, table.decls.valueRefAt(bi));
+                        };
+                    } else {
+                        mi = table.modelElems.lookupIndex(&inst);
+                        if mi >= 0 {
+                            work.push(clone(*table.modelElems.valueRefAt(mi)));
+                        } else {
+                            mbi = table.modelElems.lookupIndex(&base);
+                            if mbi >= 0 {
+                                work.push(clone(*table.modelElems.valueRefAt(mbi)));
+                            } else {
+                                return true;
+                            };
+                        };
+                    };
+                };
+            };
+        } else if tag.same("variant") {
+            fam = tableVariantFamily(table, textStrAt(&t, 1));
+            fi = table.decls.lookupIndex(&fam);
+            if fi < 0 { return true; };
+            hit = 0 - 1;
+            if useCache { hit = holdsCacheHitStr(inSlots, sharedFlag, table, fam.asStr()); };
+            if hit = 1 { return true; };
+            if hit < 0 && seen.insertBorrowed(&fam) {
+                work = pushDeclFields(work, table.decls.valueRefAt(fi));
+            };
+        };
+    };
+    return false;
+};
+fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
+    if scalarType(startTy) || wordIs(startTy, 0, "fn") || wordIs(startTy, 0, "fnc") || wordIs(startTy, 0, "sref") { return false; };
+    if wordIs(startTy, 0, "mutref") { return true; };
+    if sharedFlag && (wordIs(startTy, 0, "ref") || wordIs(startTy, 0, "lref")) { return true; };
+    useCache = storage.listName = table.cacheStorage.listName && storage.boxName = table.cacheStorage.boxName;
+    if useCache && wordIs(startTy, 0, "named") && numberAt(startTy, 2) = 0 {
+        base = textStrAt(startTy, 1);
+        if table.decls.contains(&base) {
+            hit = holdsCacheHitStr(inSlots, sharedFlag, table, base);
+            if hit >= 0 { return hit = 1; };
+        };
+    };
+    return holdsWhereWork(storage, inSlots, sharedFlag, table, useCache, HashSet::new(), [clone(startTy)]);
+};
+fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, visited: &mut HashSet<String>, depth: Int, mutRefIsMut: Bool) -> Bool ~ {
+    if depth > 24 || size(ty) = 0 { return true; };
+    if scalarType(ty) { return false; };
+    if isMutRef(ty) {
+        if mutRefIsMut { return true; };
+        innerM = unwrapRefTokens(ty);
+        return holdsInteriorMutModeGo(storage, table, &innerM, visited, depth + 1, mutRefIsMut);
+    };
+    if isSharedRefAt(ty, 0) {
+        inner = unwrapRefTokens(ty);
+        return holdsInteriorMutModeGo(storage, table, &inner, visited, depth + 1, mutRefIsMut);
+    };
+    if wordIs(ty, 0, "array") {
+        elEnd = typeEnd(ty, 1);
+        if elEnd <= 1 || elEnd > size(ty) { return true; };
+        el = sliceTokens(ty, 1, elEnd);
+        return holdsInteriorMutModeGo(storage, table, &el, visited, depth + 1, mutRefIsMut);
+    };
+    if wordIs(ty, 0, "tuple") {
+        elems = tupleElemTypes(ty);
+        for el in &elems {
+            if holdsInteriorMutModeGo(storage, table, el, visited, depth + 1, mutRefIsMut) { return true; };
+        };
+        return false;
+    };
+    le = listElement(storage, ty);
+    if le is Option::Some {
+        lv = (le as Option::Some).value;
+        return holdsInteriorMutModeGo(storage, table, &lv, visited, depth + 1, mutRefIsMut);
+    };
+    be = boxContent(storage, ty);
+    if be is Option::Some {
+        bv = (be as Option::Some).value;
+        return holdsInteriorMutModeGo(storage, table, &bv, visited, depth + 1, mutRefIsMut);
+    };
+    if wordIs(ty, 0, "named") {
+        if size(ty) < 3 { return true; };
+        nm = textAt(ty, 1);
+        inst = instanceNameAt(ty, 0);
+        base = baseNameOf(&nm);
+        tbase = tableBaseName(table, &inst);
+        rcLen = size(&storage.rawCellName.bytes);
+        cpLen = size(&storage.cellPermName.bytes);
+        if rcLen > 0 && (nm = storage.rawCellName || base = storage.rawCellName || tbase = storage.rawCellName) { return true; };
+        if cpLen > 0 && (nm = storage.cellPermName || base = storage.cellPermName || tbase = storage.cellPermName) { return true; };
+        if table.interiorMutTypes.contains(&inst) || table.interiorMutTypes.contains(&nm) || table.interiorMutTypes.contains(&base) || table.interiorMutTypes.contains(&tbase) {
+            return true;
+        };
+        argc = numberAt(ty, 2);
+        if argc < 0 { return true; };
+        cur = 3;
+        for ai in 0..argc {
+            nxt = argEnd(ty, cur);
+            if nxt <= cur || nxt > size(ty) { return true; };
+            if wordIs(ty, cur, "type") {
+                argTy = sliceTokens(ty, cur + 1, nxt);
+                if holdsInteriorMutModeGo(storage, table, &argTy, visited, depth + 1, mutRefIsMut) { return true; };
+            };
+            cur = nxt;
+        };
+        dIdx = table.decls.lookupIndex(&inst);
+        if dIdx < 0 { dIdx = table.decls.lookupIndex(&base); };
+        if dIdx < 0 { return true; };
+        if (*visited).contains(&inst) { return false; };
+        (*visited).insert(inst);
+        d = table.decls.valueRefAt(dIdx);
+        if (*d).isStruct {
+            sfs = &(*d).structFields;
+            for fi in 0..size(sfs) {
+                if fi < size(sfs) && holdsInteriorMutModeGo(storage, table, &get(*sfs, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
+            };
+            return false;
+        };
+        evs = &(*d).enumVariants;
+        for vi in 0..size(evs) {
+            if vi < size(evs) {
+                vr = &get(*evs, vi);
+                vfs = &(*vr).fields;
+                for fi in 0..size(vfs) {
+                    if fi < size(vfs) && holdsInteriorMutModeGo(storage, table, &get(*vfs, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
+                };
+            };
+        };
+        return false;
+    };
+    if wordIs(ty, 0, "variant") {
+        if size(ty) < 2 { return true; };
+        vname = textAt(ty, 1);
+        fr = fieldsOfRef(table, ty);
+        if !fr.found { return true; };
+        if (*visited).contains(&vname) { return false; };
+        (*visited).insert(vname);
+        for fi in 0..size(fr.fields) {
+            if fi < size(fr.fields) && holdsInteriorMutModeGo(storage, table, &get(*fr.fields, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
+        };
+        return false;
+    };
+    // Fail closed on addr, block, blockr, uninit, param, proj, var, forall, fn, fnc, closures, and unknown tags.
+    return true;
+};
+fn holdsInteriorMut(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    if scalarType(ty) { return false; };
+    if isMutRef(ty) { return true; };
+    let visited: HashSet<String> = HashSet::new();
+    return holdsInteriorMutModeGo(storage, table, ty, &mut visited, 0, true);
+};
+fn holdsSharedInteriorMut(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    if scalarType(ty) { return false; };
+    let visited: HashSet<String> = HashSet::new();
+    return holdsInteriorMutModeGo(storage, table, ty, &mut visited, 0, false);
+};
+fn isDynMutHolderTy(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
+    if size(&storage.dynNames.refMut.bytes) = 0 && size(&storage.dynNames.exclusiveWitness.bytes) = 0 { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    let work: List<List<Token>> = [clone(startTy)];
+    // The seen set bounds declaration expansion. Stopping early could miss a mutable loan.
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work.pop();
+        if size(&t) > 0 {
+            tag = textStrAt(&t, 0);
+            if tag.same("named") {
+                base = textAt(&t, 1);
+                if (size(&storage.dynNames.refMut.bytes) > 0 && base = storage.dynNames.refMut)
+                    || (size(&storage.dynNames.exclusiveWitness.bytes) > 0 && base = storage.dynNames.exclusiveWitness) {
+                    return true;
+                };
+                n = numberAt(&t, 2);
+                p = 3;
+                if n > 0 { for i in 0..n {
+                    if p >= 0 && p < size(&t) {
+                        if wordIs(&t, p, "type") {
+                            te = typeEnd(&t, p + 1);
+                            if te > p + 1 && te <= size(&t) { work.push(sliceTokens(&t, p + 1, te)); };
+                        };
+                        np = argEnd(&t, p);
+                        p = if np > p { np } else { size(&t) };
+                    };
+                }; };
+                inst = instanceNameAt(&t, 0);
+                if table.decls.contains(&inst) && !HashSet::contains(&seen, &inst) {
+                    seen.insert(clone(inst));
+                    work = pushDeclFieldsByKey(work, &table.decls, &inst);
+                } else if table.decls.contains(&base) && !HashSet::contains(&seen, &base) {
+                    seen.insert(clone(base));
+                    work = pushDeclFieldsByKey(work, &table.decls, &base);
+                };
+            } else if tag.same("variant") {
+                fam = variantFamily(textAt(&t, 1));
+                if table.decls.contains(&fam) && !HashSet::contains(&seen, &fam) {
+                    seen.insert(clone(fam));
+                    work = pushDeclFieldsByKey(work, &table.decls, &fam);
+                };
+            } else if tag.same("tuple") {
+                for el in tupleElemTypes(&t) { work.push(clone(el)); };
+            } else if tag.same("lref") || tag.same("lmutref") {
+                if size(&t) > 2 {
+                    teL = typeEnd(&t, 2);
+                    if teL > 2 && teL <= size(&t) { work.push(sliceTokens(&t, 2, teL)); };
+                };
+            } else if tag.same("array") || tag.same("list") || tag.same("ref") || tag.same("mutref") || tag.same("sref") || tag.same("block") || tag.same("blockr") {
+                if size(&t) > 1 {
+                    te = typeEnd(&t, 1);
+                    if te > 1 && te <= size(&t) { work.push(sliceTokens(&t, 1, te)); };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn holdsMutRef(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    return holdsWhere(storage, true, false, table, ty);
+};
+fn holdsRef(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    return holdsWhere(storage, false, true, table, ty);
+};
+fn holdsRefStored(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    return holdsWhere(storage, true, true, table, ty);
+};
+// Direct port of SelfHostedMir.typeContainsReferences (iterative worklist + O(1) decl cache)
+fn typeContainsRefsWork(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    useCache: Bool,
+    initSeen: HashSet<String>,
+    initWork: List<List<Token>>
+) -> Bool ~ {
+    seen = initSeen;
+    work = initWork;
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work.pop();
+        if referenceType(&t) { return true; };
+        le = listElement(storage, &t);
+        if le is Option::Some {
+            if holdsRefStored(storage, table, &t) { return true; };
+            work.push((le as Option::Some).value);
+        } else {
+            be = boxContent(storage, &t);
+            if be is Option::Some {
+                if holdsRefStored(storage, table, &t) { return true; };
+                work.push((be as Option::Some).value);
+            } else {
+                tag = textStrAt(&t, 0);
+                if tag.same("uninit") {
+                    work.push(sliceTokens(&t, 1, size(&t)));
+                } else if tag.same("array") {
+                    work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
+                } else if tag.same("tuple") {
+                    for et in tupleElemTypes(&t) { work.push(clone(et)); };
+                } else if tag.same("named") {
+                    inst = instanceNameAt(&t, 0);
+                    base = textAt(&t, 1);
+                    instIdx = table.decls.lookupIndex(&inst);
+                    if instIdx >= 0 {
+                        hasCached = false;
+                        if useCache {
+                            crIdx = table.declContainsRefs.lookupIndex(&inst);
+                            if crIdx >= 0 {
+                                hasCached = true;
+                                if *table.declContainsRefs.valueRefAt(crIdx) { return true; };
+                            };
+                        };
+                        if !hasCached {
+                            d = table.decls.valueRefAt(instIdx);
+                            seenKey = clone(inst);
+                            if !(*d).isStruct { seenKey = clone(base); };
+                            if !HashSet::contains(&seen, &seenKey) {
+                                seen.insert(seenKey);
+                                work = pushDeclFields(work, d);
+                            };
+                        };
+                    } else {
+                        baseIdx = table.decls.lookupIndex(&base);
+                        if baseIdx >= 0 {
+                            hasCached = false;
+                            if useCache {
+                                crIdx = table.declContainsRefs.lookupIndex(&base);
+                                if crIdx >= 0 {
+                                    hasCached = true;
+                                    if *table.declContainsRefs.valueRefAt(crIdx) { return true; };
+                                };
+                            };
+                            if !hasCached {
+                                d = table.decls.valueRefAt(baseIdx);
+                                seenKey = clone(inst);
+                                if !(*d).isStruct { seenKey = clone(base); };
+                                if !HashSet::contains(&seen, &seenKey) {
+                                    seen.insert(seenKey);
+                                    work = pushDeclFields(work, d);
+                                };
+                            };
+                        } else {
+                            meIdx = table.modelElems.lookupIndex(&inst);
+                            if meIdx < 0 { meIdx = table.modelElems.lookupIndex(&base); };
+                            if meIdx >= 0 {
+                                work.push(clone(*table.modelElems.valueRefAt(meIdx)));
+                            } else {
+                                return true;
+                            };
+                        };
+                    };
+                } else if tag.same("variant") {
+                    fr = fieldsOfRef(table, &t);
+                    if !fr.found { return true; };
+                    if !HashSet::contains(&seen, &fr.owner) {
+                        for fi in 0..size(*fr.fields) {
+                            if fi < size(*fr.fields) { work.push(clone(get(*fr.fields, fi).ty)); };
+                        };
+                        seen.insert(fr.owner);
+                    };
+                } else if scalarType(&t) || tag.same("fn") || tag.same("fnc") || tag.same("addr") || tag.same("sref") {
+                    // reference-free leaf
+                } else {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+fn typeContainsReferences(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
+    if referenceType(ty) { return true; };
+    if scalarType(ty) || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") || wordIs(ty, 0, "addr") || wordIs(ty, 0, "sref") { return false; };
+    useCache = storage.listName = table.cacheStorage.listName && storage.boxName = table.cacheStorage.boxName;
+    if useCache && wordIs(ty, 0, "named") && numberAt(ty, 2) = 0 {
+        base = textStrAt(ty, 1);
+        if table.decls.contains(&base) {
+            crIdx = table.declContainsRefs.lookupIndex(&base);
+            if crIdx >= 0 { return *table.declContainsRefs.valueRefAt(crIdx); };
+        };
+    };
+    return typeContainsRefsWork(storage, table, useCache, HashSet::new(), [clone(ty)]);
+};
+fn populateTypeCaches(storage: &StorageInfo, baseTable: TypeTable) -> TypeTable ~ {
+    nOrder = size(&baseTable.order);
+    let mutRefCache: HashMap<String, Bool> = HashMap::withCapacity(nOrder);
+    let refCache: HashMap<String, Bool> = HashMap::withCapacity(nOrder);
+    let refStoredCache: HashMap<String, Bool> = HashMap::withCapacity(nOrder);
+    for key in &baseTable.order {
+        p5i87 = baseTable.decls.lookupIndex(key);
+        if p5i87 >= 0 {
+            d = baseTable.decls.valueRefAt(p5i87);
+            fields = pushDeclFields([], d);
+            let s0: HashSet<String> = HashSet::new();
+            s0.insert(clone(key));
+            vMut = holdsWhereWork(storage, true, false, &baseTable, false, clone(s0), clone(fields));
+            vRef = holdsWhereWork(storage, false, true, &baseTable, false, clone(s0), clone(fields));
+            vStored = holdsWhereWork(storage, true, true, &baseTable, false, s0, fields);
+            mutRefCache.insert(clone(key), vMut);
+            refCache.insert(clone(key), vRef);
+            refStoredCache.insert(clone(key), vStored);
+        };
+    };
+    midTable = TypeTable {
+        decls: baseTable.decls,
+        baseEnumDecls: baseTable.baseEnumDecls,
+        order: baseTable.order,
+        cacheStorage: baseTable.cacheStorage,
+        modelElems: baseTable.modelElems,
+        typeBaseNames: baseTable.typeBaseNames,
+        variantOwners: baseTable.variantOwners,
+        interiorMutTypes: baseTable.interiorMutTypes,
+        declHoldsMutRef: mutRefCache,
+        declHoldsRef: refCache,
+        declHoldsRefStored: refStoredCache,
+        declContainsRefs: HashMap::new(),
+        emptyFields: baseTable.emptyFields
+    };
+    let containsCache: HashMap<String, Bool> = HashMap::new();
+    for key in &midTable.order {
+        p5i88 = midTable.decls.lookupIndex(key);
+        if p5i88 >= 0 {
+            d = midTable.decls.valueRefAt(p5i88);
+            fields = pushDeclFields([], d);
+            let s0: HashSet<String> = HashSet::new();
+            s0.insert(clone(key));
+            vContains = typeContainsRefsWork(storage, &midTable, false, s0, fields);
+            containsCache.insert(clone(key), vContains);
+        };
+    };
+    return TypeTable {
+        decls: midTable.decls,
+        baseEnumDecls: midTable.baseEnumDecls,
+        order: midTable.order,
+        cacheStorage: midTable.cacheStorage,
+        modelElems: midTable.modelElems,
+        typeBaseNames: midTable.typeBaseNames,
+        variantOwners: midTable.variantOwners,
+        interiorMutTypes: midTable.interiorMutTypes,
+        declHoldsMutRef: midTable.declHoldsMutRef,
+        declHoldsRef: midTable.declHoldsRef,
+        declHoldsRefStored: midTable.declHoldsRefStored,
+        declContainsRefs: containsCache,
+        emptyFields: midTable.emptyFields
+    };
+};
+fn typeMayMutate(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
+    if scalarType(startTy) || wordIs(startTy, 0, "fn") || wordIs(startTy, 0, "fnc") { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    let work: List<List<Token>> = [clone(startTy)];
+    while size(&work) > 0 ~ {
+        t = clone(get(&work, size(&work) - 1));
+        work.pop();
+        tag = textStrAt(&t, 0);
+        if tag.same("mutref") || tag.same("lmutref")
+            || tag.same("closureonce") || tag.same("sendclosureonce")
+            || tag.same("closuremut") || tag.same("sendclosuremut") {
+            return true;
+        } else if tag.same("ref") || tag.same("lref") || tag.same("sref") {
+            work.push(unwrapRefTokens(&t));
+        } else if tag.same("array") {
+            work.push(sliceTokens(&t, 1, typeEnd(&t, 1)));
+        } else if tag.same("tuple") {
+            for et in tupleElemTypes(&t) { work.push(clone(et)); };
+        } else if tag.same("uninit") || tag.same("block") || tag.same("blockr") {
+            work.push(sliceTokens(&t, 1, size(&t)));
+        } else if tag.same("named") {
+            le = listElement(storage, &t);
+            be = boxContent(storage, &t);
+            if le is Option::Some || be is Option::Some {
+                elem = [];
+                if le is Option::Some { elem = (le as Option::Some).value; }
+                else if be is Option::Some { elem = (be as Option::Some).value; };
+                work.push(elem);
+                inst = instanceNameAt(&t, 0);
+                base = textAt(&t, 1);
+                if table.decls.contains(&inst) {
+                    if seen.insertBorrowed(&inst) {
+                        work = pushDeclFieldsByKey(work, &table.decls, &inst);
+                    };
+                } else if table.decls.contains(&base) {
+                    if seen.insertBorrowed(&base) {
+                        work = pushDeclFieldsByKey(work, &table.decls, &base);
+                    };
+                };
+            } else {
+                inst = instanceNameAt(&t, 0);
+                base = textAt(&t, 1);
+                if table.decls.contains(&inst) {
+                    if seen.insertBorrowed(&inst) {
+                        work = pushDeclFieldsByKey(work, &table.decls, &inst);
+                    };
+                } else if table.decls.contains(&base) {
+                    n = numberAt(&t, 2);
+                    p = 3;
+                    if n > 0 { for i in 0..n {
+                        if wordIs(&t, p, "type") { work.push(sliceTokens(&t, p + 1, typeEnd(&t, p + 1))); };
+                        p = argEnd(&t, p);
+                    }; };
+                    if seen.insertBorrowed(&base) {
+                        work = pushDeclFieldsByKey(work, &table.decls, &base);
+                    };
+                } else if table.modelElems.contains(&inst) {
+                    work.push(clone(*table.modelElems.lookupRef(&inst)));
+                } else if table.modelElems.contains(&base) {
+                    work.push(clone(*table.modelElems.lookupRef(&base)));
+                } else {
+                    return true;
+                };
+            };
+        } else if tag.same("variant") {
+            fam = tableVariantFamily(table, textStrAt(&t, 1));
+            if !table.decls.contains(&fam) { return true; };
+            if seen.insertBorrowed(&fam) {
+                work = pushDeclFieldsByKey(work, &table.decls, &fam);
+            };
+        };
+    };
+    return false;
+};

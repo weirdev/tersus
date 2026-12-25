@@ -2,17 +2,10 @@ import data::codec::codec { Type };
 import data::intrinsics::intrinsics { MirIntrinsic, isPureBinOp, isPureIntrinsic, isClonePureIntrinsic, isSyncOrInteriorMutIntrinsic };
 import data::defs::defs { defTypeIndexMap, defIsLocalCell, defIsLocalCellByName };
 import data::meta::meta { FnKind };
-import mir::reader::reader {
-    Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, RefStep, TypeDecl, Field, Variant,
-    declIndex, dropOf, cloneOf, isDropOf, typeDeclDefId
-};
-import mir::support::support { declName, isAggregate, declaredName, sizedArray };
-import mir::ownership::common {
-    OwnIndex, buildOwnIndex, needsDropFast, boolAt, intAtDef, makeBools, makeInts,
-    localSpan, intSetHas, intSetAdd, intSetInsert, operandLocal, successors
-};
-import mir::ownership::analysis { blockSpan };
+import mir::reader::reader { Program, Function, Statement, Terminator, Operand, Constant, Rvalue, RefStep, TypeDecl, declIndex, dropOf, cloneOf, typeDeclDefId };
+import mir::support::support { declName, declaredName };
+import mir::ownership::common { OwnIndex, buildOwnIndex };
+import mir::support::cfg { boolAt, intAtDef, makeBools, makeInts, localSpan, operandLocal, successors, blockSpan, blockPosMap, localPosMap };
 
 struct OptIndex {
     pub own: OwnIndex,
@@ -69,85 +62,6 @@ fn rvalueHasMove(rv: &Rvalue) -> Bool ~ {
         },
         Rvalue::Deref { o: o } => { return operandIsMove(o); },
     };
-};
-fn addOperandLocal(out: List<Int>, o: &Operand) -> List<Int> [{ }] [{ }] {
-    l = operandLocal(o);
-    if l >= 0 { out.push(l); return out; };
-    return out;
-};
-fn rvalueReadLocals(rv: &Rvalue) -> List<Int> ~ {
-    out = [];
-    match rv {
-        Rvalue::Use { o: o } => { out = addOperandLocal(out, o); },
-        Rvalue::BinaryOp { op: op, a: a, b: b } => { out = addOperandLocal(addOperandLocal(out, a), b); },
-        Rvalue::ListOp { op: op, args: args } => { for a in args { out = addOperandLocal(out, a); }; },
-        Rvalue::PackClosure { env: env, thunk: thunk } => { out = addOperandLocal(out, env); },
-        Rvalue::MakeData { name: name, fields: fields, values: values } => { for a in values { out = addOperandLocal(out, a); }; },
-        Rvalue::MakeTuple { values: values } => { for a in values { out = addOperandLocal(out, a); }; },
-        Rvalue::ReadField { o: o, name: name, field: field } => { out = addOperandLocal(out, o); },
-        Rvalue::TupleIndex { o: o, index: index } => { out = addOperandLocal(out, o); },
-        Rvalue::IsVariant { o: o, name: name } => { out = addOperandLocal(out, o); },
-        Rvalue::AsVariant { o: o, name: name } => { out = addOperandLocal(out, o); },
-        Rvalue::Copy { o: o } => { out = addOperandLocal(out, o); },
-        Rvalue::TakeField { local: l, name: name, field: field } => { out.push(l); },
-        Rvalue::TakeTupleIndex { local: l, index: index } => { out.push(l); },
-        Rvalue::Borrow { root: root, steps: steps, mutable: m } => {
-            out.push(root);
-            for s in steps { if s is RefStep::Index { out = addOperandLocal(out, (s as RefStep::Index).o); }; };
-        },
-        Rvalue::Deref { o: o } => { out = addOperandLocal(out, o); },
-    };
-    return out;
-};
-fn stmtReadLocals(st: &Statement) -> List<Int> ~ {
-    match st {
-        Statement::Assign { local: d, rv: rv } => { return rvalueReadLocals(rv); },
-        Statement::Peek { local: d, rv: rv } => { return rvalueReadLocals(rv); },
-        Statement::Drop { local: l } => { return [l]; },
-        Statement::Source => { return []; },
-        Statement::Ghost { id: id } => { return []; },
-        Statement::Dissolve { local: l } => { return [l]; },
-        Statement::ScopeEnd { guard: g, locals: ls } => {
-            out = [];
-            if g >= 0 { out.push(g); };
-            for x in ls { out.push(x); };
-            return out;
-        },
-        Statement::AssignRef { local: l, steps: steps, rv: rv } => {
-            out = rvalueReadLocals(rv); out.push(l);
-            for s in steps { if s is RefStep::Index { out = addOperandLocal(out, (s as RefStep::Index).o); }; };
-            return out;
-        },
-    };
-};
-fn termReadLocals(term: &Terminator) -> List<Int> ~ {
-    match term {
-        Terminator::Goto { block: b } => { return []; },
-        Terminator::Switch { cond: c, yes: y, no: n } => { return addOperandLocal([], c); },
-        Terminator::Call { callee: callee, args: args, dest: dest, next: next } => {
-            out = addOperandLocal([], callee);
-            for a in args { out = addOperandLocal(out, a); };
-            return out;
-        },
-        Terminator::Return => { return [0]; },
-        Terminator::Unreachable => { return []; },
-    };
-};
-fn localPosMap(locals: &List<LocalDecl>, span: Int) -> List<Int> [{ affirm span >= 1; }] [{ affirm size(return) = span; }] ~ {
-    pos = makeInts(span, 0 - 1);
-    for i in 0..size(locals) [{ affirm size(pos) = span; }] {
-        d = get(locals, i);
-        if d.id >= 0 && d.id < span { pos.set(d.id, i); };
-    };
-    return pos;
-};
-fn blockPosMap(blocks: &List<MirBlock>, bspan: Int) -> List<Int> [{ affirm bspan >= 1; }] [{ affirm size(return) = bspan; }] ~ {
-    pos = makeInts(bspan, 0 - 1);
-    for i in 0..size(blocks) [{ affirm size(pos) = bspan; }] {
-        b = get(blocks, i);
-        if b.id >= 0 && b.id < bspan { pos.set(b.id, i); };
-    };
-    return pos;
 };
 fn isDropPureIntrinsic(op: MirIntrinsic) -> Bool [{ }] [{ }] {
     return isClonePureIntrinsic(op)
@@ -645,15 +559,3 @@ fn isExternFn(f: &Function) -> Bool [{ }] [{ }] {
 };
 fn emptyIntList() -> List<Int> [{ }] [{ }] { return []; };
 fn emptyBoolList() -> List<Bool> [{ }] [{ }] { return []; };
-fn safeSetBool(xs: List<Bool>, idx: Int, v: Bool) -> List<Bool> [{ }] [{ affirm size(return) = size(xs); }] {
-    if idx >= 0 && idx < size(xs) { xs.set(idx, v); return xs; };
-    return xs;
-};
-fn safeSetInt(xs: List<Int>, idx: Int, v: Int) -> List<Int> [{ }] [{ affirm size(return) = size(xs); }] {
-    if idx >= 0 && idx < size(xs) { xs.set(idx, v); return xs; };
-    return xs;
-};
-fn safeSetIntList(xs: List<List<Int>>, idx: Int, v: List<Int>) -> List<List<Int>> [{ }] [{ affirm size(return) = size(xs); }] {
-    if idx >= 0 && idx < size(xs) { xs.set(idx, v); return xs; };
-    return xs;
-};
