@@ -19,7 +19,7 @@ import mir::encode::analysis { intListHas, nonEmptyInvariants, swapRefRootTok, w
 import mir::encode::calls { boxedLoanRef, uniqueSuffixFn, conversionBefore, conversionWitness, fnContractSpec, fnValueSignature, fnValueType, mentionsParameter, sameConversion, stripBuiltin };
 import mir::encode::checks { FnConversion, buildCallGraph, buildCloneByOwner, buildDropByOwner, checkProgramDynSlotCalls, dynProgramCheckInit, fnConversions, indirectCycleWithMain, indirectCycleWithMainClones, localTypeOf };
 import mir::encode::composites { buildInvariantsMap, buildInvariantsMapFiltered };
-import mir::encode::contracts { RuleState, certifyAcyclicRuleAcceptance, checkRulesAcyclicity, collectRules, contractClauses, genericClauses, ruleCycleName };
+import mir::encode::contracts { RuleState, certifyAcyclicRuleAcceptance, checkRulesAcyclicity, collectRules, contractClauses, genericClauses, hasDistinctNames, ruleCycleName };
 import mir::encode::loops { mayDivergeFn };
 import mir::encode::models { addCanonicalModelInvariants, modelClosureNames, validateProgramModels };
 import mir::encode::notes { NoteResult, noteFromBlocks };
@@ -27,7 +27,7 @@ import mir::pack::proofs { ghostValidationAt };
 import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
 import mir::encode::types { ProgramEnv, SharedEnvData, buildGenericStructParams, buildInstanceTargets, buildSharedEnvData, buildStubBlanketSpecs, ruleProgramEnv, splitEnvHas, splitEnvLookup };
 import mir::encode::variants { narrowedValueParam, narrowedVariantType };
-import mir::encode::wire { BuildState, EncBlock, ProofRule, contextOf, emptyBuildWithLocals, emptyProofRule, fresh, serializeFunction, validatorSymbol };
+import mir::encode::wire { BuildState, EncBlock, ProofRule, contextOf, emptyBuildWithLocals, emptyProofRule, encStepRel, encStepTag, expectedValidatorRel, fresh, scalarRelAssertInBase, serializeFunction, validatorSymbol };
 import mir::analysis::types { TypeDeclInfo, TypeTable, baseNameOf, baseNameView, baseNameViewStr, buildTypeTable, buildTypeTableFiltered, holdsMutRef, holdsRefStored };
 import mir::analysis::fninfo { FnInfo, FnTable, LocalInfo, StorageInfo, buildFnTable, buildFnTableWithSelected, fnTableContains, fnTableContainsStr, fnTableIndex, isBoxDerefFn, isModelBoxName, isModelBoxNameStr, isModelSequenceName, isModelSequenceNameStr, isModelSliceName, isModelSliceNameStr, ownSplitEnv, parseFnInfo, protocolStorageOf, SplitEnv, isFnConstTokens, splitEnvOf };
 
@@ -335,58 +335,106 @@ fn isValidatedFunction(penv: &ProgramEnv, narrowed: &NarrowedCallees, modelClosu
 };
 
 struct RuleBindAcc { pub env: List<EnvEntry>, pub bindings: List<LocalBindingPair>, pub state: BuildState };
-fn addRuleParam(param: &String, index: Int, acc: RuleBindAcc) -> RuleBindAcc ~ {
+fn addRuleParam(param: &String, index: Int, acc: RuleBindAcc) -> RuleBindAcc [{ }] [{
+    affirm size(return.env) = size(acc.env) + 1;
+    affirm size(return.bindings) = size(acc.bindings) + 1;
+    affirm forall i in 0..size(acc.bindings): get(return.bindings, i) === get(acc.bindings, i);
+    affirm get(return.bindings, size(acc.bindings)).local = index;
+}] ~ {
     allocated = fresh(acc.state);
-    acc.env.push(EnvEntry { name: clone(param), value: [word(String::fromStr("copy")), intToken(index)] }); p4t0 = mem::replace(&mut acc.env, []);
-    acc.bindings.push(LocalBindingPair { local: index, term: allocated.id });
-    p4t1 = mem::replace(&mut acc.bindings, []);
+    env = acc.env;
+    env.push(EnvEntry { name: clone(param), value: [word(String::fromStr("copy")), intToken(index)] });
+    bindings = acc.bindings;
+    bindings.push(LocalBindingPair { local: index, term: allocated.id });
     return RuleBindAcc {
-        env: p4t0,
-        bindings: p4t1,
+        env: env,
+        bindings: bindings,
         state: allocated.state
     };
 };
-fn badRuleWire(extra: List<AstNode>) -> FunctionWireEncoding ~ {
+fn badRuleWire(extra: List<AstNode>) -> FunctionWireEncoding [{ }] [{
+    affirm return.ok === false;
+}] ~ {
     return FunctionWireEncoding {
         ok: false, extra: extra, entry: 0, ctx: emptyValidatorContext(),
         localBindings: [], hostLimit: 0, localLimit: 0, blocks: []
     };
 };
-fn encodeRuleWire(penv: &ProgramEnv, extra: List<AstNode>, found: &ProofRule, keepNotes: Bool) -> FunctionWireEncoding ~ {
-    if !found.hasBody { return badRuleWire(extra); };
-    base = emptyBuildWithLocals(size(&found.params));
+fn bindRuleParams(params: &List<String>, keepNotes: Bool) -> RuleBindAcc [{ }] [{
+    affirm size(return.bindings) = size(params);
+    affirm forall k in 0..size(params): get(return.bindings, k).local = k;
+}] ~ {
+    nParams = size(params);
+    base = emptyBuildWithLocals(nParams);
     base.keepNotes = keepNotes;
     racc = RuleBindAcc { env: [], bindings: [], state: base };
-    for i in 0..size(&found.params) {
-        racc = addRuleParam(get(&found.params, i), i, racc);
+    i = 0;
+    while i < nParams [{
+        affirm i >= 0; affirm i <= nParams; affirm nParams = size(params);
+        affirm size(racc.bindings) = i;
+        affirm forall k in 0..i: get(racc.bindings, k).local = k;
+    }] ~ {
+        racc = addRuleParam(get(params, i), i, racc);
+        i = i + 1;
     };
-    initial = RuleState { ok: true, extra: extra, steps: [], state: racc.state, env: ownSplitEnv(racc.env), nextLocal: size(&found.params) };
-    inputs = genericClauses(penv, true, &found.ins, initial);
-    if !inputs.ok { return badRuleWire(inputs.extra); };
+    return racc;
+};
+fn encodeRuleInputsAndBody(penv: &ProgramEnv, ins: &List<Int>, bodyClauses: &List<Int>, initial: RuleState) -> RuleState [{ }] [{
+    affirm initial.ok === false => return.ok === false;
+}] ~ {
+    inputs = genericClauses(penv, true, ins, initial);
+    if !inputs.ok { return inputs; };
+    // Preserve only formal parameters and input-clause definitions across the body so
+    // body-only `define`s cannot leak into or shadow bindings in `found.outs`.
     inputsEnv = clone(inputs.env);
-    body = genericClauses(penv, false, &found.body, inputs);
-    if !body.ok { return badRuleWire(body.extra); };
-    outputsIn = RuleState {
-        ok: body.ok,
-        extra: body.extra,
-        steps: body.steps,
-        state: body.state,
-        env: inputsEnv,
-        nextLocal: body.nextLocal
-    };
-    outputs = genericClauses(penv, false, &found.outs, outputsIn);
-    if !outputs.ok { return badRuleWire(outputs.extra); };
+    body = genericClauses(penv, false, bodyClauses, inputs);
+    if !body.ok { return body; };
+    body.env = inputsEnv;
+    return body;
+};
+fn finishRuleWire(outputs: RuleState, bindings: List<LocalBindingPair>) -> FunctionWireEncoding [{
+    affirm outputs.ok === true;
+}] [{
+    affirm return.ok === true;
+    affirm return.localBindings === bindings;
+    affirm size(return.blocks) = 1;
+    affirm get(return.blocks, 0).steps === outputs.steps;
+}] ~ {
+    ctx = contextOf(&outputs.state);
+    hLim = outputs.state.nextTerm;
+    lLim = outputs.state.nextTempLocal;
     blocks = [EncBlock { id: 0, steps: outputs.steps, loopCheckNotes: [], sourceMarks: [], sourceStepLimit: 0, end: ExecutionEnd::Done }];
     return FunctionWireEncoding {
         ok: true,
         extra: outputs.extra,
         entry: 0,
-        ctx: contextOf(&outputs.state),
-        localBindings: racc.bindings,
-        hostLimit: outputs.state.nextTerm,
-        localLimit: outputs.state.nextTempLocal,
+        ctx: ctx,
+        localBindings: bindings,
+        hostLimit: hLim,
+        localLimit: lLim,
         blocks: blocks
     };
+};
+fn encodeRuleWire(penv: &ProgramEnv, extra: List<AstNode>, found: &ProofRule, keepNotes: Bool) -> FunctionWireEncoding [{ }] [{
+    affirm found.hasBody === false => return.ok === false;
+    affirm hasDistinctNames(found.params) === false => return.ok === false;
+    affirm return.ok === true => size(return.localBindings) = size(found.params);
+    affirm forall i in 0..size(found.params): return.ok === true => get(return.localBindings, i).local = i;
+    affirm return.ok === true => size(return.blocks) = 1;
+    affirm return.ok === true => size(found.outs) > 0 => scalarRelAssertInBase(penv.baseArena, get(found.outs, size(found.outs) - 1)).found === true => size(get(return.blocks, 0).steps) > 0;
+    affirm return.ok === true => size(found.outs) > 0 => scalarRelAssertInBase(penv.baseArena, get(found.outs, size(found.outs) - 1)).found === true => encStepTag(get(get(return.blocks, 0).steps, size(get(return.blocks, 0).steps) - 1)) = 1;
+    affirm return.ok === true => size(found.outs) > 0 => scalarRelAssertInBase(penv.baseArena, get(found.outs, size(found.outs) - 1)).found === true => encStepRel(get(get(return.blocks, 0).steps, size(get(return.blocks, 0).steps) - 1)) === expectedValidatorRel(scalarRelAssertInBase(penv.baseArena, get(found.outs, size(found.outs) - 1)).rel);
+}] ~ {
+    if !found.hasBody { return badRuleWire(extra); };
+    if !hasDistinctNames(&found.params) { return badRuleWire(extra); };
+    nParams = size(&found.params);
+    racc = bindRuleParams(&found.params, keepNotes);
+    initial = RuleState { ok: true, extra: extra, steps: [], state: racc.state, env: ownSplitEnv(racc.env), nextLocal: nParams };
+    outputsIn = encodeRuleInputsAndBody(penv, &found.ins, &found.body, initial);
+    if !outputsIn.ok { return badRuleWire(outputsIn.extra); };
+    outputs = genericClauses(penv, false, &found.outs, outputsIn);
+    if !outputs.ok { return badRuleWire(outputs.extra); };
+    return finishRuleWire(outputs, racc.bindings);
 };
 
 struct WitnessAcc { pub ok: Bool, pub error: String, pub extra: List<AstNode>, pub witnesses: List<FnInfo> };
