@@ -19,8 +19,8 @@ import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, ch
 import elaborate::proofs { inferProof, rewriteOldStatements, synthesizeGhostReturnEnsures };
 import elaborate::records { codecTypeAt, codecTypesAt, exprOf, fieldCodecTypes, fieldNames, fromCodec, fromCodecs, isVar, listItems, nameText, namesText, nativeFn, nodeIn, nodeRef, signatureOf, superTraitRefs, varName, mentionsVariable, FlatArmView, flatArms, flatBindings, patFields, patternLineCol };
 import elaborate::refs { CallView, assignPlaceForm, biIsCtor, biPrim, callViewOf, declaredOrigin, refsOf, withRefs, derefRoot, derefSteps, exprRefOrigins, expressionPlaces, joinBranchReferences, namedReferences, ownParameterSources, parameterContents, placeSteps, putOrigins, putRefResult, recordAlias, recordOrigins, recordPlaceReferences, resetBranchReferences, resolveRefPlaces, sameReferences, withinWrites, writesTarget, writesText };
-import elaborate::state { BoundInfo, ProjEq, StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isProjOwnerKey, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
-import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, drainPendingBoundCalls, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, templateOf, wherePredsOf };
+import elaborate::state { BoundInfo, ProjEq, StrPair, TyKind, isBoxTy, isListTy, isLifetimeKind, isNonTypeKind, ConstFnInfo, ConstInfo, CtorInfo, DeclAttr, FnSig, Generic, LifetimeOutlivesBound, LoopJumpRefs, NodeRewrite, PackTupleInfo, Place, Refs, St, TE, Template, Ty, TypeOutlivesBound, activeContextRegion, addTyIn, collectLifetimesInTy, defaultRegions, drainPendingOutlives, dropCapabilityName, enumGeneric, expect, fail, firstLocalRegionName, fnTy, indexIn, instanceName, intText, isDropBoundName, isPackTupleTy, isPackTypeName, isPrimitiveTypeName, isProjOwnerKey, isRegion, isSize, isTypeName, isWholePackName, joinWith, kindOf, lParam, lStatic, lifetimeNameOutlives, lifetimeText, loadImpliedParamOutlives, mentionsLocalRegion, normalizeTy, nth, oneScope, packTupleNodeLo, packTupleVarLo, protocolIs, protocolStr, rLocal, rParam, rParamIn, rSystem, rSystemIn, rawInstanceName, recordPackTupleVarLo, refLifetimeOf, render, resolve, argAt, copyState, simpleTy, storageShape, structGeneric, tyAt, tyHasScopedLifetime, tyMentionsNamedRegion, typeError, typeOutlives, typesChanged, zonk, isLifetime, isStaticRefTy, newCoverageTrialMemo, takeTE, takeNames, takeTeTypes, takeBoundsOut, takeProjEqsOut };
+import elaborate::traits { asyncSpecPredSpec, bodyMentionsAsyncTemplate, boundsNodeFromInfos, boundsWithEqsOf, checkBoundTrait, checkImplDef, checkImplDefWithWhere, checkTrait, declareTemplate, drainPendingBoundCalls, emitAsyncSpecDefs, expandImpliedBound, isClosureExpr, isMayDiverge, loadOutlivesFromWhere, normalizeRelaxedDropBounds, optName, recordNonDropAttrs, templateOf, wherePredsOf };
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
     nr = nodeRef(&st.nodes, s);
     if nr is Option::Some {
@@ -32,6 +32,7 @@ fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
 
 // Statements: each gives back the statement it stands for (st.nid) and the types of its code (st.te.types)
 fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
+    outerPendingDrops = if top { clone(st.pendingDrops) } else { HashSet::new() };
     if top {
         for s0 in stmts {
             st0 = stmtOf(st, s0);
@@ -41,6 +42,23 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
             if st0 is AstStatement::GhostFnDef {
                 st.ghostFns.insert(nameText(&st.nodes, (st0 as AstStatement::GhostFnDef).n));
             };
+            cur0 = s0;
+            curSt0 = stmtOf(&st, cur0);
+            while curSt0 is AstStatement::AttrDef || curSt0 is AstStatement::WhereDef ~ {
+                if curSt0 is AstStatement::AttrDef { cur0 = (curSt0 as AstStatement::AttrDef).s; }
+                else if curSt0 is AstStatement::WhereDef { cur0 = (curSt0 as AstStatement::WhereDef).s; };
+                curSt0 = stmtOf(&st, cur0);
+            };
+            if curSt0 is AstStatement::ImplDef {
+                id0 = curSt0 as AstStatement::ImplDef;
+                trN0 = optName(&st, id0.traitName);
+                if size(&trN0.bytes) > 0 && isDropBoundName(&st, &trN0) {
+                    tyN0 = nameText(&st.nodes, id0.n);
+                    if size(&tyN0.bytes) > 0 && !tyN0.eqStr("$blanket") {
+                        st.pendingDrops.insert(tyN0);
+                    };
+                };
+            };
         };
     };
     out = [];
@@ -49,7 +67,10 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
     let savedJumps: List<LoopJumpRefs> = [];
     for s in stmts {
         st = checkItem(st, top, s);
-        if st.status != 0 { return st; };
+        if st.status != 0 {
+            if top { st.pendingDrops = outerPendingDrops; };
+            return st;
+        };
         for o in &st.outs { out.push(o); };
         for t in &st.te.types { types.push(t); };
         if dead is Option::None && size(st.loopJumps) > 0 {
@@ -70,7 +91,10 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         out2 = [];
         for s1 in &out {
             st = finishDeferredStructInv(st, s1);
-            if st.status != 0 { return st; };
+            if st.status != 0 {
+                st.pendingDrops = outerPendingDrops;
+                return st;
+            };
             out2.push(st.nid);
         };
         out = out2;
@@ -79,8 +103,12 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         gInit = HashSet::new();
         rInit = HashSet::new();
         gRes = checkGhostStmts(&st, false, 0 - 1, &out, gInit, rInit);
-        if size(&gRes.err.bytes) > 0 { return typeError(st, gRes.err); };
+        if size(&gRes.err.bytes) > 0 {
+            st.pendingDrops = outerPendingDrops;
+            return typeError(st, gRes.err);
+        };
     };
+    if top { st.pendingDrops = outerPendingDrops; };
     dP4v1 = emitStatements(&mut st, &out);
     p9v2 = TE { node: st.nid, types: types }; st.te = p9v2; return st;
 };
@@ -336,7 +364,9 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             } else if inner is AstStatement::EnumDef {
                 gName = nameText(&st.nodes, (inner as AstStatement::EnumDef).n);
             };
-            for wb in &wBounds {
+            (st, normWBounds, gRelaxed) = normalizeRelaxedDropBounds(st, &gParams, &wBounds, false, catStrS(" of ", clone(gName)));
+            if st.status != 0 { return st; };
+            for wb in &normWBounds {
                 if !isProjOwnerKey(&wb.p) && indexIn(&gParams, &wb.p) < 0 {
                     return typeError(st, catStrings(catSStr(catStrings(catSStr(clone(wb.p), " is bounded by "), clone(wb.n)), " but is not a type parameter of "), clone(gName)));
                 };
@@ -347,16 +377,17 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             outerPE = clone(st.projEqs);
             outerLtOut = clone(st.lifetimeOutlives);
             outerTyOut = clone(st.typeOutlives);
-            stu8 = clone(wBounds); st.activeBounds = stu8; stu9 = clone(wEqs); st.projEqs = stu9;
+            outerRelaxedG = clone(st.relaxedDropParams);
+            stu8 = clone(normWBounds); st.activeBounds = stu8; stu9 = clone(wEqs); st.projEqs = stu9; st.relaxedDropParams = gRelaxed;
             st = loadOutlivesFromWhere(st, wd.wh);
             st = checkStatement(st, top, wd.s);
-            st.activeBounds = outerAB; st.projEqs = outerPE; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
+            st.activeBounds = outerAB; st.projEqs = outerPE; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut; st.relaxedDropParams = outerRelaxedG;
             if st.status != 0 { return st; };
             if size(&gParams) > 0 {
                 gIdx = st.generics.lookupIndex(&gName);
                 if gIdx >= 0 {
                     curG = clone(*st.generics.valueRefAt(gIdx));
-                    st.generics.insert(gName, Generic { bounds: wBounds, projEqs: wEqs, whereNode: wd.wh, ..curG });
+                    st.generics.insert(gName, Generic { bounds: normWBounds, projEqs: wEqs, whereNode: wd.wh, ..curG });
                 };
             };
             p9v3 = [st.nid]; st.outs = p9v3; return st;
@@ -459,6 +490,29 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                 if st.status != 0 { return st; };
                 bounds = takeBoundsOut(&mut st);
                 eqs = takeProjEqsOut(&mut st);
+                bdCtx = catStrS(" of ", clone(fnNameBd));
+                (st, normBdBounds, bdRel) = normalizeRelaxedDropBounds(st, &fs.types, &bounds, false, bdCtx);
+                if st.status != 0 { return st; };
+                hasNonDropBd = false;
+                for bb in &normBdBounds { if !isDropBoundName(&st, &bb.n) { hasNonDropBd = true; }; };
+                hasBareRelParam = false;
+                if size(&bdRel) > 0 && !hasNonDropBd && size(&eqs) = 0 && !isAsyncDecl(&st, &fnNameBd) {
+                    for ptBd in &fs.ptys {
+                        ptBdTy = tyAt(&st, resolve(&st, ptBd));
+                        if ptBdTy.kind = TyKind::Param && indexIn(&bdRel, &ptBdTy.name) >= 0 { hasBareRelParam = true; };
+                    };
+                    rtBdTy = tyAt(&st, resolve(&st, fs.rty));
+                    if rtBdTy.kind = TyKind::Param && indexIn(&bdRel, &rtBdTy.name) >= 0 { hasBareRelParam = true; };
+                };
+                if size(&bdRel) > 0 && !hasBareRelParam && !hasNonDropBd && size(&eqs) = 0 && !isAsyncDecl(&st, &fnNameBd) {
+                    st = recordNonDropAttrs(st, &fnNameBd, &bdRel);
+                    outerBdRel = clone(st.relaxedDropParams);
+                    st.relaxedDropParams = bdRel;
+                    st = checkStatement(st, top, bd.s);
+                    st.relaxedDropParams = outerBdRel;
+                    if st.status != 0 { return st; };
+                    stu15b = [st.nid]; st.outs = stu15b; return st;
+                };
                 tm = templateOf(st, v, &bounds, bd.bs, &fs, 0 - 1);
                 tm = Template { projEqs: eqs, ..tm };
                 st = declareTemplate(st, fnNameBd, bounds, tm);
@@ -2325,7 +2379,8 @@ fn removeKeysFns(m: HashMap<String, Int>, keys: &List<String>) -> HashMap<String
 };
 fn loopNeedsRefFixpoint(st: St) -> St ~ {
     needRefFix = false;
-    start = if size(&st.scopes.marks) > 0 { get(&st.scopes.marks, 0) } else { 0 };
+    marks0 = &st.scopes.marks;
+    start = if size(marks0) > 0 { get(*marks0, 0) } else { 0 };
     nSc = size(&st.scopes.names);
     if start < 0 { start = 0; };
     if start > nSc { start = nSc; };
@@ -4028,12 +4083,22 @@ fn declareGeneric(st: St, name: &String, params: &List<String>, names: &List<Str
         };
         i = i + 1;
     };
+    let defaultDropBs: List<BoundInfo> = [];
+    dropCapG = dropCapabilityName(&st);
+    for p in params {
+        if isTypeName(p) && !isInterfaceParamName(p) && !isPackTypeName(p) && !isRegionParamName(p) && !isLifetimeParamName(p) {
+            if indexIn(&st.relaxedDropParams, p) < 0 {
+                defaultDropBs.push(BoundInfo { p: clone(p), n: clone(dropCapG), ts: [], fnKind: Option::None });
+            };
+        };
+    };
+    gNew = Generic { bounds: defaultDropBs, ..structGeneric(clone(params), clone(names), clone(types)) };
     if predeclared {
-        stu59 = HashMap::new(); st.storeCache = stu59; stu59r = HashMap::new(); st.refWfGenCache = stu59r; st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types))); st.predeclared.remove(name);
+        stu59 = HashMap::new(); st.storeCache = stu59; stu59r = HashMap::new(); st.refWfGenCache = stu59r; st.generics.insert(clone(name), gNew); st.predeclared.remove(name);
         if !distinct { return typeError(st, catSStr(clone(name), " names a parameter twice")); };
     } else {
         if !distinct { return typeError(st, catSStr(clone(name), " names a parameter twice")); };
-        stu60 = HashMap::new(); st.storeCache = stu60; stu60r = HashMap::new(); st.refWfGenCache = stu60r; st.generics.insert(clone(name), structGeneric(clone(params), clone(names), clone(types)));
+        stu60 = HashMap::new(); st.storeCache = stu60; stu60r = HashMap::new(); st.refWfGenCache = stu60r; st.generics.insert(clone(name), gNew);
     };
     for t in types {
         if selfExpands(st, name, t) {
@@ -4076,7 +4141,16 @@ fn declareGenericEnum(st: St, name: &String, params: &List<String>, variantNames
         };
         i = i + 1;
     };
-    g = enumGeneric(clone(params), clone(variantNames), clone(variantFieldNames), clone(variantFieldTypes));
+    let defaultDropBsE: List<BoundInfo> = [];
+    dropCapGE = dropCapabilityName(&st);
+    for p in params {
+        if isTypeName(p) && !isInterfaceParamName(p) && !isPackTypeName(p) && !isRegionParamName(p) && !isLifetimeParamName(p) {
+            if indexIn(&st.relaxedDropParams, p) < 0 {
+                defaultDropBsE.push(BoundInfo { p: clone(p), n: clone(dropCapGE), ts: [], fnKind: Option::None });
+            };
+        };
+    };
+    g = Generic { bounds: defaultDropBsE, ..enumGeneric(clone(params), clone(variantNames), clone(variantFieldNames), clone(variantFieldTypes)) };
     if predeclared {
         stu61 = HashMap::new(); st.storeCache = stu61; stu61r = HashMap::new(); st.refWfGenCache = stu61r; st.generics.insert(clone(name), g); st.predeclared.remove(name);
         if !distinct { return typeError(st, catSStr(clone(name), " names a parameter twice")); };

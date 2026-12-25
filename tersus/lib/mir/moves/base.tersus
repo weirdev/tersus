@@ -450,6 +450,7 @@ struct MoveProgram {
     pub futurePollBoundCalls: HashSet<String>,
     pub ghostFns: HashSet<String>,
     pub ghostStructs: HashSet<String>,
+    pub nonDropParams: HashMap<String, List<String>>,
     pub localCloseFns: HashSet<String>,
     pub fnDefIds: HashMap<String, Int>,
     pub typeDefIds: HashMap<String, Int>,
@@ -783,8 +784,28 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
     let instTypeArgs: HashMap<String, List<List<Token>>> = HashMap::new();
     let ltSeen: HashSet<String> = HashSet::new();
     let ltWork: List<List<Token>> = [];
+    let nonDropParams: HashMap<String, List<String>> = HashMap::new();
     for fi in 0..size(&fns.items) {
         fnInfo = &get(fns.items, fi);
+        if size(&(*fnInfo).meta.attrs) > 0 {
+            hasNd = false;
+            for ai in 0..size(&(*fnInfo).meta.attrs) {
+                a = &get((*fnInfo).meta.attrs, ai);
+                if (*a).name.eqStr("$nondrop") && (*a).hasArg && size(&(*a).arg.bytes) > 0 {
+                    hasNd = true;
+                };
+            };
+            if hasNd {
+                let ndList: List<String> = [];
+                for ai in 0..size(&(*fnInfo).meta.attrs) {
+                    a = &get((*fnInfo).meta.attrs, ai);
+                    if (*a).name.eqStr("$nondrop") && (*a).hasArg && size(&(*a).arg.bytes) > 0 {
+                        ndList.push(clone((*a).arg));
+                    };
+                };
+                nonDropParams.insert(clone((*fnInfo).name), ndList);
+            };
+        };
         fLocs = &(*fnInfo).locals;
         for lid in &(*fnInfo).localIds {
             pLoc = fLocs.lookupIndex(lid);
@@ -921,6 +942,7 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         futurePollBoundCalls: futurePollBoundCalls,
         ghostFns: ghostFns,
         ghostStructs: ghostStructs,
+        nonDropParams: nonDropParams,
         localCloseFns: localCloseFns,
         fnDefIds: fnDefIds,
         typeDefIds: typeDefIds,
@@ -1423,6 +1445,14 @@ fn linearPartsGo(
     if tag.same("block") || tag.same("blockr") {
         return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
     };
+    if tag.same("param") {
+        pName = textStrAt(ty, 1);
+        pKey = "$param ".concat(pName);
+        if linearTypes.contains(&pKey) {
+            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+        };
+        return [];
+    };
     if isPrimitiveScalarTag(tag) || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") || isClosureTypeTag(tag) {
         return [];
     };
@@ -1461,6 +1491,8 @@ fn linearPartsGo(
         out = [];
         if linearTypes.contains(&base) {
             out.push(LinearPart { steps: [], kind: LinearPartKind::Nominal, variant: String::new() });
+        } else if base.endsWith("$Spec") && isGhostNamedBaseStr(mp, base) {
+            return [];
         };
         inst = instanceNameAt(ty, 0);
         sub = linearPartsDecl(mp, linearTypes, drops, seen, memo, hitCycle, &inst);
@@ -2767,7 +2799,16 @@ fn mayContainLinearSeen(
 ) -> Bool ~ {
     if size(ty) = 0 { return true; };
     tag = textStrAt(ty, 0);
-    if allowPolyParam && (tag.same("param") || tag.same("proj")) {
+    if tag.same("param") {
+        pName = textStrAt(ty, 1);
+        pKey = "$param ".concat(pName);
+        if linearTypes.contains(&pKey) {
+            if allowPolyParam && pName.same("Self") { return false; };
+            return true;
+        };
+        return !allowPolyParam;
+    };
+    if allowPolyParam && tag.same("proj") {
         return false;
     };
     if tag.same("var") || tag.same("typevar") || tag.same("block") || tag.same("blockr") || tag.same("mutref") || tag.same("lmutref") {
@@ -2939,6 +2980,11 @@ fn hasRuntimeLinearPartGo(
     tag = textStrAt(ty, 0);
     if isPrimitiveScalarTag(tag) || tag.same("block") || tag.same("blockr") || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc") || isClosureTypeTag(tag) {
         return false;
+    };
+    if tag.same("param") {
+        pNameR = textStrAt(ty, 1);
+        pKeyR = "$param ".concat(pNameR);
+        return linearTypes.contains(&pKeyR);
     };
     if tag.same("array") {
         elem = sliceTokens(ty, 1, typeEnd(ty, 1));
@@ -3219,6 +3265,7 @@ fn isNonLinearGhostCopyGo(
 //   256 = nonLinearGhost, 512 = mayHoldUpdate, 1024 = ghostSnapUnsafe,
 //   2048 = hasRuntimeLinearPart (runtime linear / local_invariant / RawCell / Thread / Uninit).
 struct MoveCache {
+    pub baseLinearCount: Int,
     pub flags: HashMap<String, Int>,
     pub linearParts: HashMap<String, List<LinearPart>>,
     pub refFieldNames: HashMap<String, List<String>>
@@ -3284,22 +3331,31 @@ fn buildMoveCache(
         };
     };
     return MoveCache {
+        baseLinearCount: linearTypes.size(),
         flags: flags,
         linearParts: lp,
         refFieldNames: rfn
     };
 };
+fn cacheFlagsIndex(cache: &MoveCache, linearTypes: &HashSet<String>, k: &String) -> Int ~ {
+    if linearTypes.size() != cache.baseLinearCount { return 0 - 1; };
+    return cache.flags.lookupIndex(k);
+};
 fn cachedHasRuntimeLinearPart(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 2048) != 0; };
+    if linearTypes.size() = cache.baseLinearCount {
+        k = typeKey(ty);
+        p = cache.flags.lookupIndex(&k);
+        if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 2048) != 0; };
+    };
     return hasRuntimeLinearPart(mp, linearTypes, drops, ty);
 };
 fn cachedIsNonLinearGhostType(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
     if !wordIs(ty, 0, "named") { return false; };
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 256) != 0; };
+    if linearTypes.size() = cache.baseLinearCount {
+        k = typeKey(ty);
+        p = cache.flags.lookupIndex(&k);
+        if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 256) != 0; };
+    };
     return isNonLinearGhostType(mp, linearTypes, ty);
 };
 fn cachedMayHoldUpdate(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> Bool ~ {
@@ -3345,13 +3401,16 @@ fn cachedIsCopy(mp: &MoveProgram, cache: &MoveCache, copies: &HashSet<String>, t
     return isCopyType(copies, mp, ty);
 };
 fn cachedHasLinearParts(mp: &MoveProgram, cache: &MoveCache, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
-    k = typeKey(ty);
-    p = cache.flags.lookupIndex(&k);
-    if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 64) != 0; };
+    if linearTypes.size() = cache.baseLinearCount {
+        k = typeKey(ty);
+        p = cache.flags.lookupIndex(&k);
+        if p >= 0 { return intrinsic::bitAnd(*cache.flags.valueRefAt(p), 64) != 0; };
+    };
     return size(linearParts(mp, linearTypes, drops, ty)) > 0;
 };
 // Returns >= 0 (index in cache.linearParts to borrow via valueRefAt), -1 (cached empty), or -2 (miss).
-fn cachedLinearPartsIndex(cache: &MoveCache, ty: &List<Token>) -> Int ~ {
+fn cachedLinearPartsIndex(cache: &MoveCache, linearTypes: &HashSet<String>, ty: &List<Token>) -> Int ~ {
+    if linearTypes.size() != cache.baseLinearCount { return 0 - 2; };
     k = typeKey(ty);
     p = cache.flags.lookupIndex(&k);
     if p >= 0 {

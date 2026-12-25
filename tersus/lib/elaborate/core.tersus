@@ -4,7 +4,7 @@ import elaborate::builtins { substitute, substituteIn };
 import elaborate::check { mentionsParameter };
 import elaborate::records { codecLifetime, codecLifetimeAt, codecTypeAt, fromCodec, listItems, nodeIn };
 import elaborate::traits { checkBound };
-import elaborate::state { TyKind, TraitLookup, isNonTypeKind, isProjOwnerKey, ConstEq, CtorInfo, Generic, St, TE, Ty, TypeOutlivesBound, addTy, allTrueFlags, argAt, argsLen, checkRefWellFormed, expect, fail, findAssocTraitInSuper, freshInterface, freshSize, freshVar, iParam, indexIn, instanceName, intText, isInterface, isPackTypeName, isRegion, isSize, isStorageTy, isSystemNamedTy, isTypeName, joinWith, kindOf, lifetimeOutlives, lifetimeText, namedTy, normalizeSize, normalizeTy, nth, parseIntCount, patBindKey, projOwnerKey, protocolIs, rSystem, rawInstanceName, render, resolve, resolveShorthandProjTrait, sameTy, storageShape, substAssocTy, traitDeclaresAssoc, traitDeclaresConst, tupleTy, tyAt, tyRef, tyNameStr, tyContainsVar, typeError, typeOutlives, typesChanged, unify, withTy, zonk, zonkIn, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped, takeTeTypes };
+import elaborate::state { TyKind, TraitLookup, isNonTypeKind, isProjOwnerKey, ConstEq, CtorInfo, Generic, St, TE, Ty, TypeOutlivesBound, addTy, allTrueFlags, argAt, argsLen, checkRefWellFormed, dropCapabilityName, expect, fail, findAssocTraitInSuper, freshInterface, freshSize, freshVar, genericBindKeysVals, iParam, indexIn, instanceName, intText, isDropBoundName, isInterface, isPackTypeName, isRegion, isSize, isStorageTy, isSystemNamedTy, isTypeName, joinWith, kindOf, lifetimeOutlives, lifetimeText, namedTy, normalizeSize, normalizeTy, nth, paramHasDropOrCopyInState, parseIntCount, patBindKey, projOwnerKey, protocolIs, rSystem, rawInstanceName, render, resolve, resolveShorthandProjTrait, sameTy, storageShape, substAssocTy, substAssocTyIn, traitDeclaresAssoc, traitDeclaresConst, tupleTy, tyAt, tyRef, tyNameStr, tyContainsVar, typeError, typeOutlives, typesChanged, unify, withTy, zonk, zonkIn, zonkChanges, freshLifetime, isLifetime, isStaticRefTy, lScoped, takeTeTypes };
 
 fn substSelfNamed(st: St, selfTy: Int, t: Int) -> St ~ {
     r = resolve(&st, t);
@@ -338,7 +338,26 @@ fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>
     };
     return st;
 };
+fn genericBoundsTriviallyOk(st: &St, g: &Generic, args: &List<Int>) -> Bool ~ {
+    if size(&g.projEqs) > 0 || g.whereNode >= 0 { return false; };
+    for bi in 0..size(&g.bounds) {
+        if bi < size(&g.bounds) {
+            b = &get(g.bounds, bi);
+            if !isDropBoundName(st, &(*b).n) || size(&(*b).ts) > 0 { return false; };
+            pIdx = indexIn(&g.params, &(*b).p);
+            if pIdx < 0 || pIdx >= size(args) { return false; };
+            r = resolve(st, get(*args, pIdx));
+            if r < 0 || r >= size(&st.tys) { return false; };
+            k = (*(&get(st.tys, r))).kind;
+            okK = k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float || k = TyKind::Addr || k = TyKind::Fn || k = TyKind::Closure || k = TyKind::Ref || k = TyKind::MutRef || k = TyKind::Var || (k = TyKind::Param && size(&st.relaxedDropParams) = 0);
+            if !okK { return false; };
+        };
+    };
+    return true;
+};
+
 fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) -> St ~ {
+    if genericBoundsTriviallyOk(&st, g, args) { return st; };
     if size(&g.bounds) = 0 && size(&g.projEqs) = 0 && g.whereNode < 0 { return st; };
     let sizeNames: List<String> = [];
     let sizeVals: List<Int> = [];
@@ -376,8 +395,12 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
             dP4v1 = zonk(&mut st, subj);
             subj = st.ty;
             if !tyContainsVar(&st, subj) {
-                st = checkBound(st, instName, &sizeNames, &sizeVals, &typeNames, &typeVals, b, subj);
-                if st.status != 0 { return st; };
+                sk = kindOf(&st, subj);
+                fastDropOk = isDropBoundName(&st, &b.n) && size(&b.ts) = 0 && (sk = TyKind::Int || sk = TyKind::Byte || sk = TyKind::Bool || sk = TyKind::Word || sk = TyKind::Float || sk = TyKind::Addr || sk = TyKind::Ref || sk = TyKind::MutRef);
+                if !fastDropOk {
+                    st = checkBound(st, instName, &sizeNames, &sizeVals, &typeNames, &typeVals, b, subj);
+                    if st.status != 0 { return st; };
+                };
             };
         };
     };
@@ -480,6 +503,11 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
         if size(&(*gRef).params) != 1 { return st; };
         if !isRegionParamName(&get((*gRef).params, 0)) { return st; };
     };
+    if cached && !sourceUse {
+        if !mentionsParameter(&st, t) { return st; };
+        if size(&(*gRef).bounds) = 0 && size(&(*gRef).projEqs) = 0 && (*gRef).whereNode < 0 { return st; };
+        if size(&x.args) = size(&(*gRef).params) && genericBoundsTriviallyOk(&st, gRef, &x.args) { return st; };
+    };
     g = clone(*gRef);
     effArgs = clone(x.args);
     if size(effArgs) + 1 = size(g.params) {
@@ -504,8 +532,12 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
                 if st.status != 0 { return st; };
                 i = i + 1;
             };
-            if size(&g.bounds) > 0 || size(&g.projEqs) > 0 || g.whereNode >= 0 {
-                st = checkGenericBounds(st, &name, &g, &effArgs);
+            if mentionsParameter(&st, t) || tyContainsVar(&st, t) {
+                if size(&g.bounds) > 0 || size(&g.projEqs) > 0 || g.whereNode >= 0 {
+                    st = checkGenericBounds(st, &name, &g, &effArgs);
+                };
+            } else if g.whereNode >= 0 {
+                st = checkGenericOutlives(st, &name, &g, &effArgs);
             };
             return st;
         };
@@ -1113,6 +1145,33 @@ fn checkConstruct(st: St, ty0: Int, fields: &List<String>, argTys0: &List<Int>) 
         if st.status != 0 { return st; };
         i = i + 1;
     };
+    dCgb = zonk(&mut st, ty);
+    tyZ = st.ty;
+    if tyZ >= 0 && tyZ < size(&st.tys) {
+        txZR = &get(st.tys, tyZ);
+        if (*txZR).kind = TyKind::Named && size(&(*txZR).args) > 0 {
+            gCIdx = st.generics.lookupIndex(&(*txZR).name);
+            if gCIdx >= 0 {
+                gCRef = st.generics.valueRefAt(gCIdx);
+                if (size(&(*gCRef).bounds) > 0 || size(&(*gCRef).projEqs) > 0 || (*gCRef).whereNode >= 0) && !genericBoundsTriviallyOk(&st, gCRef, &(*txZR).args) {
+                    gCopy = clone(*gCRef);
+                    effCArgs = clone((*txZR).args);
+                    if size(&effCArgs) + 1 = size(&gCopy.params) {
+                        lastCP = get(&gCopy.params, size(&effCArgs));
+                        if isRegionParamName(&lastCP) {
+                            st = rSystem(st);
+                            effCArgs.push(st.ty);
+                        };
+                    };
+                    if size(&effCArgs) = size(&gCopy.params) {
+                        instNmC = rawInstanceName(&st, tyZ);
+                        st = checkGenericBounds(st, &instNmC, &gCopy, &effCArgs);
+                        if st.status != 0 { return st; };
+                    };
+                };
+            };
+        };
+    };
     st.ty = ty; return st;
 };
 
@@ -1676,7 +1735,151 @@ fn noGhostIn(st: St, what: String, t: Int) -> St ~ {
     if st.ok {
         return typeError(st, catSStr(catStrings(catSStr(catStrS("a permission and a value of a linear type are used exactly once, so ", what), " cannot hold "), render(st, t2)), ", which is or holds one"));
     };
+    if mentionsParameter(&st, t2) {
+        st = isDroppable(st, t2);
+        if !st.ok {
+            return typeError(st, catSStr(catStrings(catSStr(catStrS("a value without Drop cannot be stored in ", what), ": "), render(st, t2)), " does not satisfy Drop"));
+        };
+    };
     return st;
+};
+
+fn paramHasDropOrCopy(st: &St, pName: &String) -> Bool ~ {
+    return paramHasDropOrCopyInState(st, pName);
+};
+
+fn isDroppable(st: St, t: Int) -> St ~ {
+    r0 = resolve(&st, t);
+    if r0 >= 0 && r0 < size(&st.tys) {
+        k0 = (*(&get(st.tys, r0))).kind;
+        if k0 = TyKind::Int || k0 = TyKind::Byte || k0 = TyKind::Bool || k0 = TyKind::Word || k0 = TyKind::Float || k0 = TyKind::Addr || k0 = TyKind::Fn || k0 = TyKind::Closure || k0 = TyKind::Ref || k0 = TyKind::MutRef || k0 = TyKind::Var || (k0 = TyKind::Param && size(&st.relaxedDropParams) = 0) {
+            st.ok = true; return st;
+        };
+        if k0 = TyKind::Block { st.ok = false; return st; };
+    };
+    outer = mem::replace(&mut st.seen, []);
+    st = droppableGo(st, t, 64);
+    st.seen = outer; return st;
+};
+
+fn droppableGo(st: St, t0: Int, depth: Int) -> St ~ {
+    if st.status != 0 || depth <= 0 { st.ok = false; return st; };
+    t = resolve(&st, t0);
+    if t >= 0 && t < size(&st.tys) {
+        k0 = (*(&get(st.tys, t))).kind;
+        if k0 = TyKind::Int || k0 = TyKind::Byte || k0 = TyKind::Bool || k0 = TyKind::Word || k0 = TyKind::Float || k0 = TyKind::Addr || k0 = TyKind::Fn || k0 = TyKind::Closure || k0 = TyKind::Ref || k0 = TyKind::MutRef || k0 = TyKind::Var || (k0 = TyKind::Param && size(&st.relaxedDropParams) = 0) {
+            st.ok = true; return st;
+        };
+        if k0 = TyKind::Block { st.ok = false; return st; };
+    };
+    x = tyAt(st, t);
+    if x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word || x.kind = TyKind::Float || x.kind = TyKind::Addr || x.kind = TyKind::Fn || x.kind = TyKind::Closure || x.kind = TyKind::Ref || x.kind = TyKind::MutRef || x.kind = TyKind::Var {
+        st.ok = true; return st;
+    };
+    if x.kind = TyKind::Block { st.ok = false; return st; };
+    if x.kind = TyKind::Named {
+        sh = storageShape(&st, t);
+        if sh.ok { return droppableGo(st, sh.elem, depth - 1); };
+    };
+    if x.kind = TyKind::Uninit {
+        if size(&x.args) = 0 { st.ok = false; return st; };
+        inner = nth(&x.args, 0);
+        st = ownsHeap(st, inner);
+        if st.ok { st.ok = false; return st; };
+        return droppableGo(st, inner, depth - 1);
+    };
+    if x.kind = TyKind::Array {
+        if size(&x.args) = 0 { st.ok = false; return st; };
+        return droppableGo(st, nth(&x.args, 0), depth - 1);
+    };
+    if x.kind = TyKind::Tuple {
+        for a in x.args {
+            st = droppableGo(st, a, depth - 1);
+            if !st.ok { return st; };
+        };
+        st.ok = true; return st;
+    };
+    if x.kind = TyKind::Param || (x.kind = TyKind::Named && x.name.eqStr("Self")) {
+        pName = if x.kind = TyKind::Param { clone(x.name) } else { String::fromStr("Self") };
+        if isPackTypeName(&pName) { st.ok = true; return st; };
+        if paramHasDropOrCopy(&st, &pName) { st.ok = true; return st; };
+        if pName.eqStr("Self") { st.ok = false; return st; };
+        if indexIn(&st.relaxedDropParams, &pName) >= 0 { st.ok = false; return st; };
+        if st.defChecking { st.ok = false; return st; };
+        st.ok = true; return st;
+    };
+    if x.kind = TyKind::Proj {
+        if st.hasProjections {
+            st = normalizeTy(st, t);
+            if st.status != 0 { st.ok = false; return st; };
+            if st.ty != t && !sameTy(&st, st.ty, t) { return droppableGo(st, st.ty, depth - 1); };
+        };
+        okKey = projOwnerKey(&st, t);
+        if paramHasDropOrCopy(&st, &okKey) { st.ok = true; return st; };
+        st.ok = true; return st;
+    };
+    if x.kind = TyKind::Named {
+        if HashSet::contains(&st.linearTypes, &x.name) { st.ok = false; return st; };
+        if HashSet::contains(&st.drops, &x.name) || HashSet::contains(&st.pendingDrops, &x.name) { st.ok = true; return st; };
+        if x.name.endsWith("$Spec") && HashSet::contains(&st.ghostTypes, &x.name) { st.ok = true; return st; };
+        n = instanceName(st, t);
+        if indexIn(&st.seen, &n) >= 0 { st.ok = true; return st; };
+        st.seen.push(clone(n));
+        tIdx = st.types.lookupIndex(&n);
+        if tIdx >= 0 {
+            ctors = clone(*st.types.valueRefAt(tIdx));
+            for c in &ctors {
+                cIdx = st.ctors.lookupIndex(c);
+                if cIdx >= 0 {
+                    fts = clone((*st.ctors.valueRefAt(cIdx)).types);
+                    for ft in &fts {
+                        st = droppableGo(st, ft, depth - 1);
+                        if !st.ok { return st; };
+                    };
+                };
+            };
+            st.ok = true; return st;
+        };
+        gIdx = st.generics.lookupIndex(&x.name);
+        if gIdx >= 0 {
+            g = clone(*st.generics.valueRefAt(gIdx));
+            (bNames, bVals) = genericBindKeysVals(&g.params, &x.args);
+            if !g.isEnum {
+                for ft in &g.types {
+                    sft = substAssocTyIn(&mut st, ft, &bNames, &bVals);
+                    st = droppableGo(st, sft, depth - 1);
+                    if !st.ok { return st; };
+                };
+                st.ok = true; return st;
+            };
+            for vfts in &g.variantFieldTypes {
+                for ft in vfts {
+                    sft = substAssocTyIn(&mut st, ft, &bNames, &bVals);
+                    st = droppableGo(st, sft, depth - 1);
+                    if !st.ok { return st; };
+                };
+            };
+            st.ok = true; return st;
+        };
+        st.ok = false; return st;
+    };
+    if x.kind = TyKind::Variant {
+        if indexIn(&st.seen, &x.name) >= 0 { st.ok = true; return st; };
+        st.seen.push(clone(x.name));
+        cIdx = st.ctors.lookupIndex(&x.name);
+        if cIdx < 0 { st.ok = false; return st; };
+        ci = st.ctors.valueRefAt(cIdx);
+        ownerBase = baseNameOf(&(*ci).owner).toString();
+        if HashSet::contains(&st.linearTypes, &ownerBase) { st.ok = false; return st; };
+        if HashSet::contains(&st.drops, &ownerBase) || HashSet::contains(&st.pendingDrops, &ownerBase) { st.ok = true; return st; };
+        fts = clone((*ci).types);
+        for ft in &fts {
+            st = droppableGo(st, ft, depth - 1);
+            if !st.ok { return st; };
+        };
+        st.ok = true; return st;
+    };
+    st.ok = false; return st;
 };
 
 // Whether a value of a type is or holds a permission or a value of a linear type (holdsGhost); st.ok
@@ -1743,7 +1946,7 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
     st.ok = false; return st;
 };
 fn ghostNamed(st: St, t: Int, x: &Ty, n: &String) -> St ~ {
-    if HashSet::contains(&st.drops, &x.name) { st.ok = false; return st; };
+    if HashSet::contains(&st.drops, &x.name) || HashSet::contains(&st.pendingDrops, &x.name) { st.ok = false; return st; };
     if HashSet::contains(&st.linearTypes, &x.name) { st.ok = true; return st; };
     if size(x.args) > 0 && !HashMap::contains(&st.types, n) { st = ensureInstance(st, t); };
     st.seen.push(clone(n));
@@ -2035,7 +2238,7 @@ fn ownsGo(st: St, t0: Int, seen: List<String>) -> St ~ {
     if x.kind = TyKind::Named {
         n = instanceName(st, t);
         if indexIn(&seen, &n) >= 0 || x.name.eqStr("Self") { st.ok = false; return st; };
-        if HashSet::contains(&st.drops, &x.name) { st.ok = true; return st; };
+        if HashSet::contains(&st.drops, &x.name) || HashSet::contains(&st.pendingDrops, &x.name) { st.ok = true; return st; };
         if size(x.args) > 0 && !HashMap::contains(&st.types, &n) { st = ensureInstance(st, t); };
         inner = clone(seen); inner.push(clone(n));
         owns = false;
@@ -2061,7 +2264,7 @@ fn ownsGo(st: St, t0: Int, seen: List<String>) -> St ~ {
         if cIdx >= 0 {
             ci = st.ctors.valueRefAt(cIdx);
             ownerBase = baseNameOf(&(*ci).owner);
-            if HashSet::contains(&st.drops, &ownerBase) { st.ok = true; return st; };
+            if HashSet::contains(&st.drops, &ownerBase) || HashSet::contains(&st.pendingDrops, &ownerBase) { st.ok = true; return st; };
             fts = clone((*ci).types);
             for ft in &fts {
                 st = ownsGo(st, ft, clone(seen));

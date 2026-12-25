@@ -81,6 +81,20 @@ fn lptMoveFnOrder(fns: &List<FnInfo>) -> List<Int> ~ {
     };
     return order;
 };
+fn linearTypesInFunction(mp: &MoveProgram, linearTypes: &HashSet<String>, fnName: &String) -> HashSet<String> ~ {
+    out = clone(*linearTypes);
+    ndIdx = mp.nonDropParams.lookupIndex(fnName);
+    if ndIdx >= 0 {
+        ndList = mp.nonDropParams.valueRefAt(ndIdx);
+        for i in 0..size(ndList) {
+            if i < size(ndList) {
+                p = &get(*ndList, i);
+                out.insert("$param ".concatString(p));
+            };
+        };
+    };
+    return out;
+};
 fn checkMovesSerial(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -93,8 +107,16 @@ fn checkMovesSerial(
     for fnInfo in fns {
         cs = copiesInFunction(mp, copies, fnInfo);
         isBase = cs.size() = copies.size();
-        for e in checkFunction(mp, cache, &cs, isBase, linearTypes, drops, fnInfo) {
-            allErrs.push(clone(e));
+        ndIdx = mp.nonDropParams.lookupIndex(&fnInfo.name);
+        if ndIdx >= 0 {
+            ls = linearTypesInFunction(mp, linearTypes, &fnInfo.name);
+            for e in checkFunction(mp, cache, &cs, isBase, &ls, drops, fnInfo) {
+                allErrs.push(clone(e));
+            };
+        } else {
+            for e in checkFunction(mp, cache, &cs, isBase, linearTypes, drops, fnInfo) {
+                allErrs.push(clone(e));
+            };
         };
     };
     return allErrs;
@@ -118,8 +140,15 @@ fn checkMovesStripe(
                 fnInfo = &get(*fns, idx);
                 cs = copiesInFunction(mp, copies, fnInfo);
                 isBase = cs.size() = copies.size();
-                errs = checkFunction(mp, cache, &cs, isBase, linearTypes, drops, fnInfo);
-                if size(&errs) > 0 { return true; };
+                ndIdx = mp.nonDropParams.lookupIndex(&(*fnInfo).name);
+                if ndIdx >= 0 {
+                    ls = linearTypesInFunction(mp, linearTypes, &(*fnInfo).name);
+                    errs = checkFunction(mp, cache, &cs, isBase, &ls, drops, fnInfo);
+                    if size(&errs) > 0 { return true; };
+                } else {
+                    errs = checkFunction(mp, cache, &cs, isBase, linearTypes, drops, fnInfo);
+                    if size(&errs) > 0 { return true; };
+                };
             };
         };
     };
@@ -135,7 +164,7 @@ fn checkGhostDeclRuntimeLinear(
     out = [];
     for key in &mp.sortedTypeOrder {
         base = baseNameOf(key);
-        if isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, key) {
+        if !base.endsWith("$Spec") && (isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, key)) {
             dIdx = mp.table.decls.lookupIndex(key);
             if dIdx >= 0 {
                 d = mp.table.decls.valueRefAt(dIdx);
@@ -619,6 +648,12 @@ fn coroTypeHasLinear(mp: &MoveProgram, linearSet: &HashSet<String>, drops: &Hash
     if size(ty) = 0 { return false; };
     tag = &(*(&get(*ty, 0))).text;
     if (*tag).eqStr("block") || (*tag).eqStr("blockr") { return true; };
+    if (*tag).eqStr("param") {
+        if size(ty) < 2 { return false; };
+        pName = &(*(&get(*ty, 1))).text;
+        pKey = "$param ".concatString(pName);
+        return HashSet::contains(linearSet, &pKey);
+    };
     tagView = (*tag).asStr();
     if (*tag).eqStr("ref") || (*tag).eqStr("sref") || (*tag).eqStr("lref") || (*tag).eqStr("mutref") || (*tag).eqStr("addr") || (*tag).eqStr("fn") || (*tag).eqStr("fnc") || isClosureTypeTag(tagView) {
         return false;
@@ -724,6 +759,22 @@ fn coroTypeHasParamOrProj(ty: &List<Token>) -> Bool ~ {
     };
     return false;
 };
+fn coroOwnerFromSuffix<'a>(name: &String, suffix: Str<'a>) -> String ~ {
+    bs = &name.bytes;
+    n = size(bs);
+    sLen = suffix.bytes.len;
+    if sLen = 0 || n < sLen { return String::new(); };
+    // Match suffix ending at end-of-string or before '<' (preserving leading `<Owner as Trait>::` prefixes).
+    i = n - sLen;
+    while i >= 0 [{ affirm i + sLen <= n; }] shrinks i + 1 {
+        atEnd = i + sLen = n || get(bs, i + sLen) = toByte(60);
+        if atEnd && name.sub(i, i + sLen).same(suffix) {
+            return name.slice(0, i);
+        };
+        i = i - 1;
+    };
+    return String::new();
+};
 fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: Bool, errs: List<String>) -> List<String> ~ {
     linearSet = trailerNameSet(&program.trailer, 1);
     drops = trailerNameSet(&program.trailer, 2);
@@ -748,6 +799,9 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: 
             tid = if (*rec).defId >= 0 { (*rec).defId } else { HashMap::lookup(&mp.typeDefIds, tname, 0 - 1) };
             if defIsCoroState(&program.defs, tid) {
                 doneName = defCoroDoneVariantName(&program.defs, tid);
+                coroOwner = coroOwnerFromSuffix(tname, "$State");
+                hasCoroNd = size(&coroOwner.bytes) > 0 && mp.nonDropParams.lookupIndex(&coroOwner) >= 0;
+                coroLinSet = if hasCoroNd { linearTypesInFunction(mp, &linearSet, &coroOwner) } else { HashSet::new() };
                 dIdx = mp.table.decls.lookupIndex(tname);
                 if dIdx >= 0 {
                     d = mp.table.decls.valueRefAt(dIdx);
@@ -762,7 +816,12 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: 
                                         if fi < size(&(*vr).fields) {
                                             f = &get((*vr).fields, fi);
                                             let seenLin: HashSet<String> = HashSet::new();
-                                            if coroTypeHasLinear(mp, &linearSet, &drops, &(*f).ty, &mut seenLin) {
+                                            hasLinF = if hasCoroNd {
+                                                coroTypeHasLinear(mp, &coroLinSet, &drops, &(*f).ty, &mut seenLin)
+                                            } else {
+                                                coroTypeHasLinear(mp, &linearSet, &drops, &(*f).ty, &mut seenLin)
+                                            };
+                                            if hasLinF {
                                                 errs.push("linear value cannot be held across await in ".concatString(tname));
                                             };
                                         };
@@ -773,6 +832,9 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: 
                     };
                 };
             } else if coroBaseEndsWith(tname, "$Spec") {
+                specOwner = coroOwnerFromSuffix(tname, "$Spec");
+                hasSpecNd = size(&specOwner.bytes) > 0 && mp.nonDropParams.lookupIndex(&specOwner) >= 0;
+                specLinSet = if hasSpecNd { linearTypesInFunction(mp, &linearSet, &specOwner) } else { HashSet::new() };
                 dIdx = mp.table.decls.lookupIndex(tname);
                 if dIdx >= 0 {
                     d = mp.table.decls.valueRefAt(dIdx);
@@ -783,9 +845,9 @@ fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: 
                                 f = &get((*d).structFields, fi);
                                 isPolyF = allowPoly && coroTypeHasParamOrProj(&(*f).ty);
                                 badSpecF = if isPolyF {
-                                    mayContainLinearGoWith(mp, &linearSet, &(*f).ty, 0, true) || mayHoldUpdate(mp, &(*f).ty)
+                                    (if hasSpecNd { mayContainLinearGoWith(mp, &specLinSet, &(*f).ty, 0, true) } else { mayContainLinearGoWith(mp, &linearSet, &(*f).ty, 0, true) }) || mayHoldUpdate(mp, &(*f).ty)
                                 } else {
-                                    mayContainLinearGo(mp, &linearSet, &(*f).ty, 0) || mayHoldUpdate(mp, &(*f).ty)
+                                    (if hasSpecNd { mayContainLinearGo(mp, &specLinSet, &(*f).ty, 0) } else { mayContainLinearGo(mp, &linearSet, &(*f).ty, 0) }) || mayHoldUpdate(mp, &(*f).ty)
                                 };
                                 if badSpecF {
                                     errs.push("linear or interior-mutable value cannot be captured in async contract spec ".concatString(tname));
