@@ -33,6 +33,17 @@ Use `./tersus test --shard k/n tests/corpus` to shard the corpus across CI
 runners, and `./tersus bootstrap --parallel --check-fixpoints` to rebuild and
 verify the unified stage-1/stage-2 fixpoints (`T1 == T2`, `R1 == R2`).
 
+Across a proof-MIR schema change, use one-stage emission rather than the
+mixed-generation `--check-fixpoints` invocation. From the new source tree,
+run the verified old compiler with `bootstrap --parallel --emit-seed T1.ll`
+and materialize that seed after verifying its emitted digest. Run the T1
+binary as the driver with its own workers to emit `T2.ll`, then materialize
+and run T2 with its own workers to emit `T3.ll`. Give each driver a fresh
+`--cache-dir`. Check `T2.ll` and `T3.ll` byte for byte, check the runtime IR
+against the runtime pin, and run fresh `validate-self` before pinning the
+new compiler. A fresh pinned build still needs the normal same-schema
+fixpoint check.
+
 ### Debugging proofs
 
 Use [`tersus proof`](PROOF_HELPER.md) to see why an obligation failed or what facts

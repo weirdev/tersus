@@ -1,0 +1,128 @@
+import std::env { arg };
+import std::io { Cursor };
+import data::codec::codec { Token };
+import data::reader::reader { tokenizeMir };
+import mir::full::full { FullProgram, fullAt };
+import mir::full::records { LexicalExit, loopExitAt, loopEnvStart };
+import mir::full::tokens { sliceTokens, textStrAt, tokenLine };
+import mir::full::write { outputFull };
+import mir::ownership::mono { checkedMeta, ownershipRows };
+import mir::ownership::rewrite { insertOwnership };
+import mir::reader::reader { ghostProgramAt };
+import mir::reachability::prune { pruneProgram };
+import mir::writer::writer { writeProgramWithGhosts };
+import compiler::backend { completeErasedInstancesProgram, emitMirForEraseTo, emitMirForOwnershipTo, emitOwnedMir1ForEmitterTo, mergeErasedProgram, parseMir12Text, restoreOwnershipProgram, withoutGenericProgram };
+import compiler::os { Worker, callE0Worker, readFileAll, splitLines, startWorker };
+
+fn roles(p: &FullProgram) -> List<String> ~ {
+    roles = [];
+    for f in &p.functions {
+        if textStrAt(&f.header, 1).same("nested[Int, Bool]") {
+            for lp in &f.loops {
+                roles.push(tokenLine(sliceTokens(&lp.tokens, 0, loopEnvStart() - 1)));
+                exit = loopExitAt(&lp.tokens);
+                if exit is Option::None { return []; };
+                v = (exit as Option::Some).value;
+                if v is LexicalExit::Block {
+                    id = (v as LexicalExit::Block).id;
+                    found = false;
+                    for b in &f.blocks { if b.id = id { found = true; }; };
+                    if !found { return []; };
+                };
+            };
+        };
+    };
+    return roles;
+};
+
+fn fail(stage: Str<'static>, why: &String) -> Int ~ {
+    d = stage.concatString(why).concatStr("\n").printError();
+    return 1;
+};
+
+fn checkBoundary(p: FullProgram, worker: &Worker) -> Int ~ {
+    wg = withoutGenericProgram(p);
+    if !wg.ok { return fail("withoutGeneric: ", &wg.error); };
+    original = wg.program;
+    expected = roles(&original);
+    if size(&expected) != 4 { return 2; };
+    if !get(&expected, 0).endsWith(" exit pruned") || !get(&expected, 1).endsWith(" exit absorbed") { return 3; };
+
+    eraseBuf = Cursor::new([]);
+    if emitMirForEraseTo(&mut eraseBuf, &original) is Result::Err { return 4; };
+    eraseReq = String::fromBytes(eraseBuf.intoInner());
+    er = callE0Worker(worker, &eraseReq);
+    if !er.ok || er.code != 0 { return fail("erase: ", &er.stderr); };
+    erased = parseMir12Text(&er.stdout, "1");
+    if !erased.ok { return fail("erase receipt: ", &erased.error); };
+    if er.stdout.contains("\nloop ") { return 5; };
+    merged = mergeErasedProgram(original, &erased);
+    if !merged.ok { return fail("erase merge-back: ", &merged.error); };
+    if roles(&merged.program) != expected { return 6; };
+    d0 = "erasure merge-back: exact proof rows\n".print();
+
+    post = completeErasedInstancesProgram(pruneProgram(merged.program));
+    if roles(&post) != expected { return 6; };
+    ownBuf = Cursor::new([]);
+    wr = emitMirForOwnershipTo(&mut ownBuf, &post);
+    if wr is Result::Err { return fail("ownership input: ", &(wr as Result::Err).error); };
+    ownReq = String::fromBytes(ownBuf.intoInner());
+    fr = callE0Worker(worker, &ownReq);
+    if !fr.ok || fr.code != 0 { return fail("ownership: ", &fr.stderr); };
+    if ownReq.contains("\nloop ") || fr.stdout.contains("\nloop ") { return 8; };
+    owned = parseMir12Text(&fr.stdout, "2");
+    if !owned.ok { return fail("ownership receipt: ", &owned.error); };
+    framed = restoreOwnershipProgram(clone(post), &owned);
+    if !framed.ok { return fail("framed ownership restoration: ", &framed.error); };
+    if roles(&framed.program) != expected { return 9; };
+    d1 = "framed MIR2 ownership restoration: exact proof rows\n".print();
+
+    metaRows = [];
+    if post.checked {
+        meta = checkedMeta(&post);
+        if !meta.ok { return fail("typed ownership metadata: ", &meta.message); };
+        metaRows = meta.rows;
+    };
+    receipt = outputFull(&post);
+    typedRows = ownershipRows(&receipt, &metaRows);
+    input = ghostProgramAt(&typedRows);
+    if input.out is Option::None { return 10; };
+    typed = insertOwnership(&(input.out as Option::Some).value);
+    if size(&typed.errors) != 0 { return 11; };
+    typedBuf = Cursor::new([]);
+    if writeProgramWithGhosts(&mut typedBuf, &typed.program) is Result::Err { return 12; };
+    typedText = String::fromBytes(typedBuf.intoInner());
+    if typedText != fr.stdout { return 13; };
+    typedOwned = parseMir12Text(&typedText, "2");
+    if !typedOwned.ok { return fail("typed ownership receipt: ", &typedOwned.error); };
+    restored = restoreOwnershipProgram(post, &typedOwned);
+    if !restored.ok { return fail("typed ownership restoration: ", &restored.error); };
+    if roles(&restored.program) != expected { return 14; };
+    d2 = "in-memory ownership with restored receipt: exact proof rows\n".print();
+
+    nativeBuf = Cursor::new([]);
+    if emitOwnedMir1ForEmitterTo(&mut nativeBuf, &restored.program) is Result::Err { return 15; };
+    native = String::fromBytes(nativeBuf.intoInner());
+    if !native.startsWith("tersus-mir 1\n") || native.contains("\nloop ") { return 16; };
+    d3 = "native projection: no proof rows\n".print();
+    return 0;
+};
+
+path = arg(0);
+binary = arg(1);
+if path is Option::None || binary is Option::None { return 17; };
+rd = readFileAll(&(path as Option::Some).value);
+if !rd.ok { return 18; };
+let rows: List<List<Token>> = [];
+for line in splitLines(&rd.value) {
+    tokens = tokenizeMir(line);
+    if tokens.out is Option::None { return 19; };
+    rows.push((tokens.out as Option::Some).value);
+};
+parsed = fullAt(&rows);
+if parsed.out is Option::None { return 20; };
+w = startWorker(&(binary as Option::Some).value, false);
+if !w.ok || w.inproc { return 21; };
+rc = checkBoundary((parsed.out as Option::Some).value, &w);
+closed = w.close();
+return rc;

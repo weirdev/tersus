@@ -6,7 +6,7 @@ import data::ast::ast { AstNode };
 import data::defs::defs { DefEntry };
 import mir::full::full { FullBlock, FullFunction, FullRecord };
 import mir::full::tokens { appendTokens, argEnd, integerAt, intToken, intsEnd, isRefAt, isRootPackParamAt, isWrapperTypeTag, name, namesEnd, operandEnd, refInnerAt, sliceTokens, textAt, textStrAt, typeEnd, word, wordIs };
-import mir::full::records { EnvEntry, envEntries, envStart, keyOrder, orderEntries, replaceEnv };
+import mir::full::records { LexicalExit, loopHeader, loopBody, loopInvariant, loopTermination, loopTerminationSlot, loopExit, setLoopBlocks, setLoopExit, setLoopInvariant, setLoopTermination, EnvEntry, envEntries, envStart, keyOrder, orderEntries, replaceEnv };
 import mir::pack::numbers { decimalAdd, decimalCmp, decimalFits, decimalInvariantError };
 import mir::pack::body { PackBinding, PackSpread, constantsOf, movesClosureCaptures, operandConstant, renameRow, resolveElements, rowLocals, spreadForwards, targets, usesPack };
 import mir::pack::proofs { packProofs, proofDefineName, renameInvariantPayload, renameTerminationPayload, renameValidationPayload };
@@ -131,8 +131,13 @@ fn prune(fun: FullFunction, requireBody: Bool) -> FullFunction ~ {
     };
     specs = [];
     for row in fun.loops {
-        h = packInt(&row.tokens, 1); keep = HashSet::contains(&seen, h) && (!requireBody || HashSet::contains(&seen, packInt(&row.tokens, 3)));
-        if keep { specs.push(clone(row)); };
+        h = loopHeader(&row.tokens); keep = HashSet::contains(&seen, h) && (!requireBody || HashSet::contains(&seen, loopBody(&row.tokens)));
+        if keep {
+            exit = loopExit(&row.tokens);
+            if exit is LexicalExit::Block && !seen.contains(&(exit as LexicalExit::Block).id) {
+                specs.push(FullRecord { tokens: setLoopExit(clone(row.tokens), LexicalExit::Pruned), name: clone(row.name), defId: row.defId });
+            } else { specs.push(clone(row)); };
+        };
     };
     return FullFunction { blocks: bs, loops: specs, ..fun };
 };
@@ -276,7 +281,7 @@ fn expandPack(defs: &List<DefEntry>, bounded: &FullRecord, packType: &String, co
     header = expandHeader(&fun.header, pack, packType, &es);
     loops = packLoops(&bounded.tokens); specs = [];
     for r in fun.loops {
-        keep = true; id = packInt(&r.tokens, 1);
+        keep = true; id = loopHeader(&r.tokens);
         for l in &loops { if l.header = id { keep = false; }; };
         if keep { specs.push(clone(r)); };
     };
@@ -492,15 +497,24 @@ result = renameValidationPayload(arena, id, names, &uv);
     return ClonedBlock { arena: arena, block: FullBlock { id: HashMap::lookup(bm, b.id, b.id), lines: rows }, ok: ok };
 };
 fn freshSpec(r: &FullRecord, arena: List<AstNode>, loop: &PackLoop, bm: &HashMap<Int, Int>, lm: &HashMap<Int, Int>, value: &String, uses: &HashMap<String, String>) -> ClonedSpec ~ {
-    h = packInt(&r.tokens, 1); mapped = HashMap::lookup(bm, h, h); b = packInt(&r.tokens, 3);
+    h = loopHeader(&r.tokens); mapped = HashMap::lookup(bm, h, h); b = loopBody(&r.tokens);
+    exit = loopExit(&r.tokens);
+    if exit is LexicalExit::Block {
+        id = (exit as LexicalExit::Block).id;
+        if id = loop.header { exit = LexicalExit::Pruned; } else {
+            exit = LexicalExit::Block { id: HashMap::lookup(bm, id, id) };
+        };
+    };
     row = renameRow(&r.tokens, lm, HashMap::new(), loop.index, value);
-    if size(row) <= 7 { return ClonedSpec { arena: arena, spec: clone(r), ok: false }; };
-    row.set(1, intToken(mapped)); row.set(3, intToken(HashMap::lookup(bm, b, b)));
-    result = renameInvariantPayload(arena, packInt(&row, 5), uses);
-    arena = result.arena; row.set(5, intToken(result.id));
-    if !wordIs(&row, 7, "none") {
-        term = renameTerminationPayload(clone(arena), packInt(&row, 7), uses);
-        arena = term.arena; row.set(7, intToken(term.id));
+    if size(row) <= loopTerminationSlot() { return ClonedSpec { arena: arena, spec: clone(r), ok: false }; };
+    row = setLoopBlocks(row, mapped, HashMap::lookup(bm, b, b));
+    row = setLoopExit(row, exit);
+    result = renameInvariantPayload(arena, loopInvariant(&row), uses);
+    arena = result.arena; row = setLoopInvariant(row, result.id);
+    termId = loopTermination(&row);
+    if termId is Option::Some {
+        term = renameTerminationPayload(arena, (termId as Option::Some).value, uses);
+        arena = term.arena; row = setLoopTermination(row, term.id);
     };
     return ClonedSpec { arena: arena, spec: FullRecord { name: String::fromInt(mapped), defId: 0 - 1, tokens: row }, ok: true };
 };
@@ -611,7 +625,7 @@ fn unrollOne(st: ExpansionState, loop: &PackLoop, pack: Int, elements: &List<Int
             };
         };
         for r in &st.fun.loops {
-            h = packInt(&r.tokens, 1);
+            h = loopHeader(&r.tokens);
             if HashSet::contains(&body, h) {
                 uses = visibleNames(&proofNames, &names, h, 0);
                 if uses.out is Option::None { return ExpansionState { error: shapeError, ..st }; };
@@ -640,7 +654,16 @@ result = freshSpec(r, clone(arena), loop, &bm, &lm, &vt, &uv);
         };
     };
     for r in st.fun.locals { if !HashSet::contains(&dropped, packInt(&r.tokens, 1)) { locals.push(clone(r)); }; };
-    for r in st.fun.loops { if !HashSet::contains(&body, packInt(&r.tokens, 1)) { specs.push(clone(r)); }; };
+    for r in st.fun.loops {
+        if !body.contains(loopHeader(&r.tokens)) {
+            exit = loopExit(&r.tokens);
+            if exit is LexicalExit::Block {
+                id = (exit as LexicalExit::Block).id;
+                if id = loop.header || body.contains(id) { exit = LexicalExit::Pruned; };
+            };
+            specs.push(FullRecord { tokens: setLoopExit(clone(r.tokens), exit), name: clone(r.name), defId: r.defId });
+        };
+    };
     loops = [];
     for l in st.loops { if l.header != loop.header && !HashSet::contains(&body, l.header) { loops.push(clone(l)); }; };
     for l in inner { loops.push(clone(l)); };
