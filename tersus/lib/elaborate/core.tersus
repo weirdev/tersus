@@ -111,7 +111,7 @@ fn checkGatWhereOutlives(st: St, projLabel: &String, whNode: Int, selfTy: Int, t
     };
     return st;
 };
-fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String) -> St ~ {
+fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String, alreadyNormalized: Bool) -> St ~ {
     if size(&px.args) = 0 { return st; };
     nTrR = if size(&px.sizes) > 0 { parseIntCount(get(&px.sizes, 0)) } else { 0 };
     if nTrR < 0 { nTrR = 0; };
@@ -159,8 +159,22 @@ fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String) -> St ~ {
                     if isLtGpR && !isLifetime(&st, argIdR) {
                         return typeError(st, catStrings(catStrS("associated type ", clone(px.name)), catStrS(": expected a lifetime argument for ", clone(*rawGpR))));
                     };
-                    if isTyGpR && isNonTypeKind(kindOf(&st, argIdR)) {
-                        return typeError(st, catStrings(catStrS("associated type ", clone(px.name)), catStrS(": expected a type argument for ", clone(*rawGpR))));
+                    if isTyGpR {
+                        if isNonTypeKind(kindOf(&st, argIdR)) {
+                            return typeError(st, catStrings(catStrS("associated type ", clone(px.name)), catStrS(": expected a type argument for ", clone(*rawGpR))));
+                        };
+                        normArgR = argIdR;
+                        if !alreadyNormalized {
+                            st = normalizeTy(st, argIdR);
+                            if st.status != 0 { return st; };
+                            normArgR = st.ty;
+                        };
+                        if !(alreadyNormalized && kindOf(&st, resolve(&st, normArgR)) = TyKind::Proj) {
+                            st = holdsGhost(st, normArgR);
+                            if st.ok {
+                                return typeError(st, catSStr(catStrings(catSStr(catStrS("a permission and a value of a linear type are used exactly once, so associated type ", clone(px.name)), " cannot take "), render(&st, normArgR)), ", which is or holds one"));
+                            };
+                        };
                     };
                     if !isRegGpR && !isLtGpR && !isTyGpR && !isSize(&st, argIdR) {
                         return typeError(st, catStrings(catStrS("associated type ", clone(px.name)), catStrS(": expected a size argument for ", clone(*rawGpR))));
@@ -1139,6 +1153,26 @@ fn fieldOf(info: &CtorInfo, field: &String) -> Int ~ {
     return get(info.types, i);
 };
 // The type of reading a field from a value of the type (fieldType)
+fn assocLinearError(st: St, what: String, ty: Int) -> St ~ {
+    return typeError(st, catSStr(catStrings(catSStr(catStrS("a permission and a value of a linear type are used exactly once, so ", what), " cannot hold "), render(&st, ty)), ", which is or holds one"));
+};
+fn invariantDestructureError(st: &St, base: &String) -> String ~ {
+    daIdx = st.declAttrs.lookupIndex(base);
+    if daIdx < 0 { return String::new(); };
+    daRef = st.declAttrs.valueRefAt(daIdx);
+    for ai in 0..size(daRef) {
+        if ai < size(daRef) {
+            an = &get(*daRef, ai).name;
+            if (*an).eqStr("$localInvariant") || (*an).eqStr("$localInvariantObs") {
+                return catSStr(clone(*base), " is internal to local_invariant and cannot be destructured or dissolved");
+            };
+            if (*an).eqStr("$atomicInvariant") || (*an).eqStr("$atomicInvariantObs") {
+                return catSStr(clone(*base), " is internal to atomic_invariant and cannot be destructured or dissolved");
+            };
+        };
+    };
+    return String::new();
+};
 fn fieldType(st: St, field: &String, structTy: Int) -> St ~ {
     if st.status != 0 { return st; };
     dP4v6 = zonk(&mut st, structTy);
@@ -1169,6 +1203,58 @@ fn fieldType(st: St, field: &String, structTy: Int) -> St ~ {
                 };
                 if !inGenerated {
                     return typeError(st, catStrings(catSStr(clone(x.name), "."), catSStr(clone(field), " is internal to local_invariant")));
+                };
+            };
+        };
+        if (*field).eqStr("wordAddr") || (*field).eqStr("wordBlk") {
+            isAi = false;
+            isAiObs = false;
+            daIdxA = st.declAttrs.lookupIndex(&x.name);
+            if daIdxA >= 0 {
+                daRefA = st.declAttrs.valueRefAt(daIdxA);
+                for aiA in 0..size(daRefA) {
+                    if aiA < size(daRefA) {
+                        anA = &get(*daRefA, aiA).name;
+                        if (*anA).eqStr("$atomicInvariant") { isAi = true; }
+                        else if (*anA).eqStr("$atomicInvariantObs") { isAiObs = true; };
+                    };
+                };
+            };
+            if isAi {
+                curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
+                curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
+                inGenerated = false;
+                if curOwnerIdx >= 0 && curRoleIdx >= 0 && *st.defState.fnOwnerName.valueRefAt(curOwnerIdx) = x.name {
+                    curRole = st.defState.localInvMethodRole.valueRefAt(curRoleIdx);
+                    inGenerated = curRole.eqStr("atomicNew")
+                        || curRole.eqStr("atomicShare")
+                        || curRole.eqStr("atomicAttachShared")
+                        || curRole.eqStr("atomicRawWordAddr")
+                        || curRole.eqStr("atomicLoad")
+                        || curRole.eqStr("atomicCas")
+                        || curRole.eqStr("atomicObserve")
+                        || curRole.eqStr("atomicLoadAfter")
+                        || curRole.eqStr("atomicIntoInner")
+                        || curRole.eqStr("atomicDrop");
+                };
+                if !inGenerated {
+                    return typeError(st, catStrings(catSStr(clone(x.name), "."), catSStr(clone(field), " is internal to atomic_invariant")));
+                };
+            };
+            if isAiObs && (*field).eqStr("wordAddr") {
+                inObsGen = false;
+                obsOwnerIdx = st.defState.localInvObsOwner.lookupIndex(&x.name);
+                if obsOwnerIdx >= 0 {
+                    invOwner = st.defState.localInvObsOwner.valueRefAt(obsOwnerIdx);
+                    curOwnerIdx = st.defState.fnOwnerName.lookupIndex(&st.current);
+                    curRoleIdx = st.defState.localInvMethodRole.lookupIndex(&st.current);
+                    if curOwnerIdx >= 0 && curRoleIdx >= 0 && *st.defState.fnOwnerName.valueRefAt(curOwnerIdx) = *invOwner {
+                        curRole = st.defState.localInvMethodRole.valueRefAt(curRoleIdx);
+                        inObsGen = curRole.eqStr("atomicObserve") || curRole.eqStr("atomicLoadAfter");
+                    };
+                };
+                if !inObsGen {
+                    return typeError(st, catStrings(catSStr(clone(x.name), "."), catSStr(clone(field), " is internal to atomic_invariant")));
                 };
             };
         };
@@ -1308,6 +1394,88 @@ fn hasFunction(st: &St, t: Int) -> Bool ~ {
         return false;
     };
     return false;
+};
+fn checkProjNode(st: St, t: Int, x: &Ty, alreadyNormalized: Bool) -> St ~ {
+    nt = t;
+    nx = clone(*x);
+    if !alreadyNormalized {
+        st = normalizeTy(st, t);
+        if st.status != 0 { return st; };
+        nt = st.ty;
+        nx = tyAt(&st, nt);
+    };
+    sameRigidHead = (nt = t) || sameTy(&st, nt, t);
+    if nx.kind != TyKind::Proj || (!alreadyNormalized && !sameRigidHead) {
+        for a in &x.args {
+            if !isNonTypeKind(kindOf(&st, a)) || isInterface(&st, a) {
+                st = checkType(st, a);
+                if st.status != 0 { return st; };
+            } else if isSize(&st, a) {
+                st = sizeInScope(st, a);
+                if st.status != 0 { return st; };
+            } else if isRegion(&st, a) {
+                st = regionInScope(st, a);
+                if st.status != 0 { return st; };
+            };
+        };
+        if size(&x.args) > 0 {
+            rawTrName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
+            if size(&rawTrName.bytes) = 0 {
+                let noStackRaw: List<String> = [];
+                rawTrRes = resolveShorthandProjTrait(&mut st, get(&x.args, 0), &x.name, &noStackRaw, 16);
+                if rawTrRes is TraitLookup::Found { rawTrName = (rawTrRes as TraitLookup::Found).name; };
+            };
+            if size(&rawTrName.bytes) > 0 && HashSet::contains(&st.traits, &rawTrName) && traitDeclaresAssoc(&st, &rawTrName, &x.name, 16) {
+                st = checkProjGatArgsAndWhere(st, x, &rawTrName, false);
+                if st.status != 0 { return st; };
+            };
+        };
+        if nx.kind != TyKind::Proj {
+            if !isHiddenAsyncAssocName(&x.name) {
+                st = holdsGhost(st, nt);
+                if st.ok {
+                    return assocLinearError(st, catStrS("associated type ", clone(x.name)), nt);
+                };
+            };
+            return checkType(st, nt);
+        };
+        return checkProjNode(st, nt, &nx, true);
+    };
+    for ai in 0..size(&nx.args) {
+        a = get(&nx.args, ai);
+        unchangedChild = ai < size(&x.args) && get(&x.args, ai) = a;
+        if !isNonTypeKind(kindOf(&st, a)) || isInterface(&st, a) {
+            if unchangedChild && kindOf(&st, a) = TyKind::Proj {
+                ax = tyAt(&st, a);
+                st = checkProjNode(st, a, &ax, true);
+            } else if !unchangedChild && ai < size(&x.args) {
+                rawA = get(&x.args, ai);
+                st = checkType(st, rawA);
+                if st.status != 0 { return st; };
+                if !sameTy(&st, a, rawA) { st = checkType(st, a); };
+            } else {
+                st = checkType(st, a);
+            };
+            if st.status != 0 { return st; };
+        } else if isSize(&st, a) {
+            st = sizeInScope(st, a);
+            if st.status != 0 { return st; };
+        } else if isRegion(&st, a) {
+            st = regionInScope(st, a);
+            if st.status != 0 { return st; };
+        };
+    };
+    trName = if size(&nx.types) > 0 { clone(get(&nx.types, 0)) } else { String::new() };
+    if size(trName.bytes) = 0 {
+        return typeError(st, catStrS("unknown associated type ", render(&st, nt)));
+    };
+    if !HashSet::contains(&st.traits, &trName) {
+        return typeError(st, catStrS("unknown trait ", clone(trName)));
+    };
+    if !traitDeclaresAssoc(&st, &trName, &nx.name, 16) {
+        return typeError(st, catStrings(catSStr(catStrS("trait ", clone(trName)), " has no associated type "), clone(nx.name)));
+    };
+    return checkProjGatArgsAndWhere(st, &nx, &trName, true);
 };
 fn checkType(st: St, t: Int) -> St ~ {
     if st.status != 0 { return st; };
@@ -1468,52 +1636,7 @@ fn checkType(st: St, t: Int) -> St ~ {
         return st;
     };
     if x.kind = TyKind::Proj {
-        checkedRawGat = false;
-        if size(&x.args) > 0 {
-            rawTrName = if size(&x.types) > 0 { clone(get(&x.types, 0)) } else { String::new() };
-            if size(&rawTrName.bytes) = 0 {
-                let noStackRaw: List<String> = [];
-                rawTrRes = resolveShorthandProjTrait(&mut st, get(&x.args, 0), &x.name, &noStackRaw, 16);
-                if rawTrRes is TraitLookup::Found { rawTrName = (rawTrRes as TraitLookup::Found).name; };
-            };
-            if size(&rawTrName.bytes) > 0 && HashSet::contains(&st.traits, &rawTrName) && traitDeclaresAssoc(&st, &rawTrName, &x.name, 16) {
-                st = checkProjGatArgsAndWhere(st, &x, &rawTrName);
-                if st.status != 0 { return st; };
-                checkedRawGat = true;
-            };
-        };
-        st = normalizeTy(st, t);
-        if st.status != 0 { return st; };
-        nt = st.ty;
-        nx = tyAt(&st, nt);
-        if nx.kind != TyKind::Proj { return checkType(st, nt); };
-        for a in &nx.args {
-            if !isNonTypeKind(kindOf(&st, a)) || isInterface(&st, a) {
-                st = checkType(st, a);
-                if st.status != 0 { return st; };
-            } else if isSize(&st, a) {
-                st = sizeInScope(st, a);
-                if st.status != 0 { return st; };
-            } else if isRegion(&st, a) {
-                st = regionInScope(st, a);
-                if st.status != 0 { return st; };
-            };
-        };
-        trName = if size(&nx.types) > 0 { clone(get(&nx.types, 0)) } else { String::new() };
-        if size(trName.bytes) = 0 {
-            return typeError(st, catStrS("unknown associated type ", render(&st, nt)));
-        };
-        if !HashSet::contains(&st.traits, &trName) {
-            return typeError(st, catStrS("unknown trait ", clone(trName)));
-        };
-        if !traitDeclaresAssoc(&st, &trName, &nx.name, 16) {
-            return typeError(st, catStrings(catSStr(catStrS("trait ", clone(trName)), " has no associated type "), clone(nx.name)));
-        };
-        if !checkedRawGat {
-            st = checkProjGatArgsAndWhere(st, &nx, &trName);
-            if st.status != 0 { return st; };
-        };
-        return st;
+        return checkProjNode(st, t, &x, false);
     };
     if x.kind = TyKind::Ref || x.kind = TyKind::MutRef {
         if x.kind = TyKind::MutRef && size(&x.args) >= 2 && kindOf(&st, resolve(&st, nth(&x.args, 1))) = TyKind::LifetimeStatic {
@@ -1739,6 +1862,12 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
             };
         };
         st.ok = false; return st;
+    };
+    if x.kind = TyKind::Proj && !isHiddenAsyncAssocName(&x.name) {
+        st = normalizeTy(st, t);
+        if st.status != 0 { st.ok = false; return st; };
+        ntG = st.ty;
+        if kindOf(&st, ntG) != TyKind::Proj { return ghostGo(st, ntG); };
     };
     st.ok = false; return st;
 };

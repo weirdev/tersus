@@ -2,7 +2,7 @@ import std::core::types { Option };
 import data::meta::meta { stripLocalPrefix };
 import data::patternkeys::patternkeys { flatCoverageIdentity };
 import data::prof::prof { profIsEnabled };
-import data::ast::ast { AstAttrArg, AstBody, AstBounds, AstBuiltin, AstExpression, AstExpressions, AstField, AstFields, AstNode, AstOptTermination, AstProof, AstRel, AstRule, AstSignature, AstStatement, AstStatements, AstTermination, AstValidation, AstValidations, AstValue, AstVariant, AstVariants };
+import data::ast::ast { AstAttrArg, AstAttrs, AstBody, AstBounds, AstBuiltin, AstExpression, AstExpressions, AstField, AstFields, AstNode, AstOptTermination, AstProof, AstRel, AstRule, AstSignature, AstStatement, AstStatements, AstTermination, AstValidation, AstValidations, AstValue, AstVariant, AstVariants };
 import data::intrinsics::intrinsics { AstPrim, isMutatingAstPrim };
 import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, regionParamBase, isLifetimeParamName, isInterfaceParamName, interfaceParamBase };
 import data::defs::defs { splitDefPath };
@@ -12,7 +12,7 @@ import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, eva
 import elaborate::builtins { builtinPrimAt };
 import elaborate::calls { assignVar, bindIn, bindInner, bodyFunction, builtinHead, coerce, head, inScope, lookupVar, popScope, pushScope, scopeLookup, teHead, typedChild };
 import elaborate::checkghost { checkGhostStmts, isGhostTy };
-import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, ctorInfoRef, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
+import elaborate::core { baseNameOf, checkFieldType, checkFinite, checkType, ctorInfo, ctorInfoRef, declareTypeWith, enforceFieldPrivacy, ensureInstance, firstPrivateField, holdsRef, invariantDestructureError, readField, registerCtors, unrefOf, fieldOf, isFieldPrivate, splitVariantName, typeCtors };
 import elaborate::expr { derefExpr, freshElementType, inferAssignLhs, inferExpected, inferExpr, packIndexFolds, derefProviderCall, derefTarget, variantView, unwrapVariantOwnerTy, emitVariantBuiltinValue };
 import elaborate::out { emit, emitIn, emitName, emitNames, emitProofs, emitStatements, emitType, emitTypes, emitVal, emitValidations, emitBuiltinCall, emitCall, emitVar };
 import elaborate::patterns { checkLetElseStatement, checkLetPatternStatement, checkRichMatchStatement, checkWhileLetStatement, isFlatMatchArms, isFlatPatternNode, runWhileLetTrialRound, stmtsStructurallyExit, stmtStructurallyExits };
@@ -85,21 +85,30 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
     p9v2 = TE { node: st.nid, types: types }; st.te = p9v2; return st;
 };
 fn readAstAttrs(nodes: &List<AstNode>, attrsId: Int) -> List<DeclAttr> ~ {
-    out = [];
-    for aid in listItems(nodes, attrsId) {
-        nd = nodeIn(nodes, aid);
-        if nd is AstNode::Attr {
-            av = (nd as AstNode::Attr).value;
-            aname = nameText(nodes, av.n);
-            argKind = 0;
-            argText = String::new();
-            match av.arg {
-                AstAttrArg::NoArg => { argKind = 0; argText = String::new(); },
-                AstAttrArg::StrArg { v: sv } => { argKind = 1; argText = nameText(nodes, sv); },
-                AstAttrArg::IdentArg { n: id } => { argKind = 2; argText = nameText(nodes, id); },
+    let out: List<DeclAttr> = [];
+    cur = attrsId;
+    while cur >= 0 && cur < size(nodes) ~ {
+        cn = &get(*nodes, cur);
+        if !((*cn) is AstNode::Attrs) { return out; };
+        avList = &((*cn) as AstNode::Attrs).value;
+        if (*avList) is AstAttrs::End { return out; };
+        ac = (*avList) as AstAttrs::Cons;
+        if ac.head >= 0 && ac.head < size(nodes) {
+            nd = &get(*nodes, ac.head);
+            if (*nd) is AstNode::Attr {
+                av = &((*nd) as AstNode::Attr).value;
+                aname = nameText(nodes, (*av).n);
+                argKind = 0;
+                argText = String::new();
+                match (*av).arg {
+                    AstAttrArg::NoArg => { argKind = 0; },
+                    AstAttrArg::StrArg { v: sv } => { argKind = 1; argText = nameText(nodes, sv); },
+                    AstAttrArg::IdentArg { n: id } => { argKind = 2; argText = nameText(nodes, id); },
+                };
+                out.push(DeclAttr { name: aname, argKind: argKind, arg: argText });
             };
-            out.push(DeclAttr { name: aname, argKind: argKind, arg: argText });
         };
+        cur = ac.tail;
     };
     return out;
 };
@@ -163,9 +172,12 @@ fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
         return typeError(st, String::fromStr("@runtimeProvided requires a named @export(\"...\") attribute"));
     };
     for a in &parsed {
-        if a.name.eqStr("$localInvariantObs") && a.argKind = 1 && size(&a.arg.bytes) > 0 {
+        if (a.name.eqStr("$localInvariantObs") || a.name.eqStr("$atomicInvariantObs") || a.name.eqStr("$atomicInvariantPeek")) && a.argKind = 1 && size(&a.arg.bytes) > 0 {
             st.defState.localInvObsOwner.insert(clone(targetName), clone(a.arg));
-        } else if a.name.eqStr("$localInvariantGen") && a.argKind = 2 && size(&a.arg.bytes) > 0 {
+            if a.name.eqStr("$atomicInvariantPeek") {
+                st.defState.localInvMethodRole.insert(clone(targetName), String::fromStr("atomicPeek"));
+            };
+        } else if (a.name.eqStr("$localInvariantGen") || a.name.eqStr("$atomicInvariantGen")) && a.argKind = 2 && size(&a.arg.bytes) > 0 {
             st.defState.localInvMethodRole.insert(clone(targetName), clone(a.arg));
         };
     };
@@ -552,9 +564,14 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
             name = nameText(&st.nodes, n);
             st = lookupVar(st, &name);
             if st.status != 0 { return st; };
+            pr4a2 = st.ty; dP4v3 = zonk(&mut st, pr4a2);
+            dissolveTy = st.ty;
+            if kindOf(st, dissolveTy) = TyKind::Named {
+                dissolveBase = tyAt(&st, dissolveTy).name;
+                invDissErr = invariantDestructureError(&st, &dissolveBase);
+                if size(&invDissErr.bytes) > 0 { return typeError(st, invDissErr); };
+            };
             if enforceFieldPrivacy() {
-                pr4a2 = st.ty; dP4v3 = zonk(&mut st, pr4a2);
-                dissolveTy = st.ty;
                 if kindOf(st, dissolveTy) = TyKind::Named {
                     st = ensureInstance(st, dissolveTy);
                     if st.status != 0 { return st; };
@@ -1600,6 +1617,8 @@ fn flatVariantIn(st: St, id: Int, base: &String, family: &String, familyIndex: I
             else { catStrings(catSStr(catStrS("Pattern ", nameText(&st.nodes, h.ctor)), " is not a constructor of "), clone(family)) };
         return badFlatArmCtor(typeError(st, error));
     };
+    invFlatErr = invariantDestructureError(&st, base);
+    if size(&invFlatErr.bytes) > 0 { return badFlatArmCtor(typeError(st, invFlatErr)); };
     hasAnyField = if h.isPatCtor { !(nodeIn(&st.nodes, h.bindings) is AstNode::PatFieldEnd) }
         else { !(nodeIn(&st.nodes, h.bindings) is AstNode::FlatBindingEnd) };
     if hasAnyField {
