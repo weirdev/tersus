@@ -1,18 +1,38 @@
 import std::bitset::bitset { BitSet };
-import validation::context { closeContext, knownVariant };
+import validation::context { IntKeyQuery, closeContext, knownVariant };
 import validation::evaluation { addOffsetFacts, builtinFacts, contextWithApplication, readThroughSequence, recordEvaluatedSize, recordEvaluatedValue, stateWithApplication, stateWithConstant };
 import validation::joins { mint, splitReadOverWrite };
 import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, DisequalityFact, EqualityFact, ExecutionState, ExecutionStep, ForallTemplate, LimitHints, OrderFact, StepOutcome, TemplateNode, TemplateNodeKind, TemplateRelation, TermAllocator, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef, VariantFact, emptyValidatorContext, fnBuiltin, isBuiltinFn, noLimitHints, sameRelation, sameTemplateNodeKind, sameValidatorFn, wireMaxScopeDepth };
 import validation::model { ArgumentsLookup, ExecutionResult, FactIndex, IntegerLookup, Minted, NearApplications, Saturation, Stepped, StepsRun, ValidatorGoal, ValueLookup };
 import validation::relations { boolAt, containsValue, emptyIntMap, equalArguments, hasEquality, intAt, leastClasses, sameSymbolId };
 import validation::saturation { noBlocked, noClosed, noDoneKeys, proveBySaturation, templateDepends, templateUsesIndex };
-import validation::state { assumesForall, bindLocal, booleanCheck, localsUndone, stateLocalsBefore, noTemplates, resolveArguments, resolveValue, termInUse };
+import validation::state { assumesForall, bindLocal, booleanCheck, ghostCloneLocalMap, lemmaBindLocalLookup, localsUndone, lookupLocal, stateLocalsBefore, noTemplates, resolveArguments, resolveValue, termInUse };
 import validation::validation { GoalSlice, Truncated, chainWalk, entailsGoal, extendGoalSlice, goalSlice, goalTerms, inContextOrder, indexFacts, linkedWithin, nearApplications, noFactIndex, termOfValInt, termOfValue, truncatedState, valueNear };
 import validation::valint { viAdd, viAsSmall, viEq, viIsNonNeg, viIsSmall, viIsZero, viLt, viNegOne, viOne, viSmall, viSub };
 
 
 
-fn quietStep(given: &ExecutionStep) -> ExecutionStep {
+ghost fn quietSpec(given: ExecutionStep) -> ExecutionStep [{ }] [{
+    affirm given is ExecutionStep::Check => return === ExecutionStep::Check { relation: (given as ExecutionStep::Check).relation, left: (given as ExecutionStep::Check).left, right: (given as ExecutionStep::Check).right, quiet: true };
+    affirm !(given is ExecutionStep::Check) => return === given;
+}] {
+    if given is ExecutionStep::Check {
+        c = given as ExecutionStep::Check;
+        return ExecutionStep::Check { relation: c.relation, left: c.left, right: c.right, quiet: true };
+    };
+    return given;
+};
+
+ghost fn ghostQuietOf(given: &ExecutionStep) -> ExecutionStep [{ }] [{
+    affirm return === quietSpec(*given);
+}] {
+    return quietSpec(clone(*given));
+};
+
+fn quietStep(given: &ExecutionStep) -> ExecutionStep [{ }] [{
+    affirm return === quietSpec(*given);
+}] {
+    ghost qs = ghostQuietOf(given);
     if given is ExecutionStep::Check {
         c = given as ExecutionStep::Check;
         return ExecutionStep::Check { relation: c.relation, left: c.left, right: c.right, quiet: true };
@@ -160,18 +180,6 @@ fn assumeBooleanTest(source: &ValidatorContext, index: &FactIndex, facts: Valida
     return state;
 };
 
-fn valueOf(state: &ExecutionState, index: &FactIndex, term: Int) -> IntegerLookup {
-    return valueNear(state.context, index, term);
-};
-
-fn madeOf(state: &ExecutionState, index: &FactIndex, term: Int) -> NearApplications {
-    return nearApplications(state.context, index, term);
-};
-
-fn holdsIn(state: &ExecutionState, index: &FactIndex, goal: ValidatorGoal) -> Bool {
-    return entailsIn(state.context, index, goal);
-};
-
 fn indexTo(index: FactIndex, state: &ExecutionState) -> FactIndex {
     return indexFacts(index, state.context);
 };
@@ -181,13 +189,19 @@ fn stateWithLocal(state: ExecutionState, local: Int, term: Int) -> ExecutionStat
     return ExecutionState { context: context, locals: bindLocal(locals, local, term), templates: templates, alloc: alloc, localLimit: localLimit };
 };
 
-fn readThrough(state: ExecutionState, index: &FactIndex, result: Int, list: Int, at: Int) -> ExecutionState {
+fn stateWithLocalFor(state: ExecutionState, local: Int, term: Int, ghost query: &IntKeyQuery) -> ExecutionState [{ }] [{
+    affirm return.localLimit = state.localLimit;
+    affirm query.key != local => lookupLocal(return.locals, query.key) === lookupLocal(state.locals, query.key);
+}] {
     ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
-    return ExecutionState { context: readThroughSequence(context, index, result, list, at), locals: locals, templates: templates, alloc: alloc, localLimit: localLimit };
+    ghost prev = ghostCloneLocalMap(&locals);
+    bound = bindLocal(locals, local, term);
+    ghost dl = lemmaBindLocalLookup(&prev, &bound, local, term, query.key);
+    return ExecutionState { context: context, locals: bound, templates: templates, alloc: alloc, localLimit: localLimit };
 };
 
 fn sequenceLength(state: &ExecutionState, index: &FactIndex, list: Int) -> ValueLookup {
-    made = madeOf(state, index, list);
+    made = nearApplications(state.context, index, list);
     for app in made.applications {
         if isBuiltinFn(app.function, ValidatorBuiltin::Size) {
             if size(app.arguments) = 1 {
@@ -200,24 +214,28 @@ fn sequenceLength(state: &ExecutionState, index: &FactIndex, list: Int) -> Value
     return ValueLookup::Missing;
 };
 
-fn stepped(outcome: StepOutcome, state: ExecutionState, index: FactIndex) -> Stepped {
+fn stepped(outcome: StepOutcome, state: ExecutionState, index: FactIndex) -> Stepped [{ }] [{
+    affirm return.result.state === state;
+}] {
     return Stepped { result: ExecutionResult { outcome: outcome, state: state }, index: index };
 };
 
-fn stepOk(state: ExecutionState, index: FactIndex) -> Stepped {
+fn stepOk(state: ExecutionState, index: FactIndex) -> Stepped [{ }] [{
+    affirm return.result.state === state;
+}] {
     return stepped(StepOutcome::Ok, state, index);
 };
 
-fn stepUnproved(stepIdx: Int, state: ExecutionState, index: FactIndex) -> Stepped {
-    return stepped(StepOutcome::Unproved { step: stepIdx, hints: noLimitHints() }, state, index);
-};
-
-fn stepMalformed(stepIdx: Int, state: ExecutionState, index: FactIndex) -> Stepped {
+fn stepMalformed(stepIdx: Int, state: ExecutionState, index: FactIndex) -> Stepped [{ }] [{
+    affirm return.result.state === state;
+}] {
     return stepped(StepOutcome::Malformed { step: stepIdx }, state, index);
 };
 
 fn outcomeFailed(outcome: StepOutcome) -> Bool {
-    return (outcome is StepOutcome::Unproved) || (outcome is StepOutcome::Malformed);
+    if outcome is StepOutcome::Unproved { return true; };
+    if outcome is StepOutcome::Malformed { return true; };
+    return false;
 };
 
 fn outcomeAtStep(outcome: StepOutcome, stepIdx: Int) -> StepOutcome {
@@ -231,7 +249,7 @@ fn outcomeAtStep(outcome: StepOutcome, stepIdx: Int) -> StepOutcome {
 };
 
 fn pushSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int, value: Int, zero: Int) -> Stepped {
-    z = valueOf(initial, facts, zero);
+    z = valueNear(initial.context, facts, zero);
     if z is IntegerLookup::Found {
         if !viIsZero((z as IntegerLookup::Found).value) { return stepMalformed(-1, initial, facts); };
     } else { return stepMalformed(-1, initial, facts); };
@@ -252,14 +270,14 @@ fn pushSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int
     state = stateWithLocal(state, local, result);
     Minted { state: lengthened, term: newLength } = mint(state);
     state = stateWithApplication(stateWithApplication(lengthened, ApplicationTerm { id: newLength, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [result] }), ApplicationTerm { id: value, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [result, oldLength] });
-    reads = madeOf(state, facts, list);
+    reads = nearApplications(state.context, facts, list);
     for previous in reads.applications {
         if isBuiltinFn(previous.function, ValidatorBuiltin::Get) {
             if size(previous.arguments) = 2 {
                 if reads.terms.contains(get(previous.arguments, 0)) {
                     at = get(previous.arguments, 1);
-                    if holdsIn(state, facts, ValidatorGoal::AtMost { left: zero, right: at }) {
-                        if holdsIn(state, facts, ValidatorGoal::Less { left: at, right: oldLength }) {
+                    if entailsIn(state.context, facts, ValidatorGoal::AtMost { left: zero, right: at }) {
+                        if entailsIn(state.context, facts, ValidatorGoal::Less { left: at, right: oldLength }) {
                             state = stateWithApplication(state, ApplicationTerm { id: previous.id, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [result, at] });
                         };
                     };
@@ -270,19 +288,12 @@ fn pushSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int
     one = viOne();
     prevCtx1 = mem::replace(&mut state.context, emptyValidatorContext());
     state.context = addOffsetFacts(prevCtx1, newLength, oldLength, &one);
-    knownLength = valueOf(state, facts, oldLength);
+    knownLength = valueNear(state.context, facts, oldLength);
     if knownLength is IntegerLookup::Found {
         increment = viAdd((knownLength as IntegerLookup::Found).value, &one);
         state = stateWithConstant(state, ConstantTerm { id: newLength, kind: ConstantKind::IntConst, value: increment });
     };
     return stepOk(state, facts);
-};
-
-fn constantNear(state: ExecutionState, index: &FactIndex, value: Int) -> Minted {
-    known = termOfValue(index, value);
-    if known is ValueLookup::Found { return Minted { state: state, term: (known as ValueLookup::Found).term }; };
-    Minted { state: minted, term: symbol } = mint(state);
-    return Minted { state: stateWithConstant(minted, ConstantTerm { id: symbol, kind: ConstantKind::IntConst, value: viSmall(value) }), term: symbol };
 };
 
 fn constantNearValInt(state: ExecutionState, index: &FactIndex, value: &ValInt) -> Minted {
@@ -292,24 +303,18 @@ fn constantNearValInt(state: ExecutionState, index: &FactIndex, value: &ValInt) 
     return Minted { state: stateWithConstant(minted, ConstantTerm { id: symbol, kind: ConstantKind::IntConst, value: clone(value) }), term: symbol };
 };
 
-fn withOffset(state: ExecutionState, result: Int, base: Int, offset: Int) -> ExecutionState {
-    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
-    off = viSmall(offset);
-    return ExecutionState { context: addOffsetFacts(context, result, base, &off), locals: locals, templates: templates, alloc: alloc, localLimit: localLimit };
-};
-
 fn lastSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int, zero: Int) -> Stepped {
-    z = valueOf(initial, facts, zero);
+    z = valueNear(initial.context, facts, zero);
     if z is IntegerLookup::Found {
         if !viIsZero((z as IntegerLookup::Found).value) { return stepMalformed(-1, initial, facts); };
     } else { return stepMalformed(-1, initial, facts); };
     length = sequenceLength(initial, facts, list);
     if length is ValueLookup::Found {
         lengthTerm = (length as ValueLookup::Found).term;
-        if holdsIn(initial, facts, ValidatorGoal::Less { left: zero, right: lengthTerm }) = false {
-            return stepUnproved(-1, initial, facts);
+        if entailsIn(initial.context, facts, ValidatorGoal::Less { left: zero, right: lengthTerm }) = false {
+            return stepped(StepOutcome::Unproved { step: -1, hints: noLimitHints() }, initial, facts);
         };
-        value = valueOf(initial, facts, lengthTerm);
+        value = valueNear(initial.context, facts, lengthTerm);
         if value is IntegerLookup::Found {
             one = viOne();
             last = viSub((value as IntegerLookup::Found).value, &one);
@@ -317,16 +322,25 @@ fn lastSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int
             Minted { state: state, term: result } = mint(indexed);
             state = stateWithApplication(state, ApplicationTerm { id: result, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [list, indexTerm] });
             index = indexTo(facts, state);
-            return stepOk(readThrough(stateWithLocal(state, local, result), index, result, list, indexTerm), index);
+            state = stateWithLocal(state, local, result);
+            prevC = mem::replace(&mut state.context, emptyValidatorContext());
+            state.context = readThroughSequence(prevC, &index, result, list, indexTerm);
+            return stepOk(state, index);
         };
-        Minted { state: state, term: oneTerm } = constantNear(initial, facts, 1);
+        oneVi = viOne();
+        Minted { state: state, term: oneTerm } = constantNearValInt(initial, facts, &oneVi);
         Minted { state: subtracted, term: indexTerm } = mint(state);
         state = stateWithApplication(subtracted, ApplicationTerm { id: indexTerm, function: fnBuiltin(ValidatorBuiltin::Sub), arguments: [lengthTerm, oneTerm] });
-        state = withOffset(state, indexTerm, lengthTerm, -1);
+        off = viSmall(-1);
+        prevC0 = mem::replace(&mut state.context, emptyValidatorContext());
+        state.context = addOffsetFacts(prevC0, indexTerm, lengthTerm, &off);
         Minted { state: read, term: result } = mint(state);
         state = stateWithApplication(read, ApplicationTerm { id: result, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [list, indexTerm] });
         index = indexTo(facts, state);
-        return stepOk(readThrough(stateWithLocal(state, local, result), index, result, list, indexTerm), index);
+        state = stateWithLocal(state, local, result);
+        prevC1 = mem::replace(&mut state.context, emptyValidatorContext());
+        state.context = readThroughSequence(prevC1, &index, result, list, indexTerm);
+        return stepOk(state, index);
     };
     return stepMalformed(-1, initial, facts);
 };
@@ -334,8 +348,8 @@ fn lastSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int
 fn setSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int, index: Int, value: Int) -> Stepped {
     length = sequenceLength(initial, facts, list);
     if length is ValueLookup::Missing { return stepMalformed(-1, initial, facts); };
-    updatedIndex = valueOf(initial, facts, index);
-    reads = madeOf(initial, facts, list);
+    updatedIndex = valueNear(initial.context, facts, index);
+    reads = nearApplications(initial.context, facts, list);
     Minted { state: state, term: result } = mint(initial);
     state = stateWithApplication(state, ApplicationTerm { id: result, function: fnBuiltin(ValidatorBuiltin::Set), arguments: [list, index, value] });
     state = stateWithApplication(state, ApplicationTerm { id: (length as ValueLookup::Found).term, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [result] });
@@ -345,7 +359,7 @@ fn setSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int,
             if size(previous.arguments) = 2 {
                 if reads.terms.contains(get(previous.arguments, 0)) {
                     at = get(previous.arguments, 1);
-                    other = valueOf(state, facts, at);
+                    other = valueNear(state.context, facts, at);
                     if updatedIndex is IntegerLookup::Found {
                         if other is IntegerLookup::Found {
                             if !viEq((updatedIndex as IntegerLookup::Found).value, (other as IntegerLookup::Found).value) {
@@ -364,11 +378,11 @@ fn popSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int)
     length = sequenceLength(initial, facts, list);
     if length is ValueLookup::Found {
         oldLength = (length as ValueLookup::Found).term;
-        value = valueOf(initial, facts, oldLength);
+        value = valueNear(initial.context, facts, oldLength);
         if value is IntegerLookup::Found {
             one = viOne();
             newLengthValue = viSub((value as IntegerLookup::Found).value, &one);
-            reads = madeOf(initial, facts, list);
+            reads = nearApplications(initial.context, facts, list);
             Minted { state: state, term: result } = mint(initial);
             state = stateWithApplication(state, ApplicationTerm { id: result, function: fnBuiltin(ValidatorBuiltin::Pop), arguments: [list] });
             state = stateWithLocal(state, local, result);
@@ -379,7 +393,7 @@ fn popSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int)
                     if size(previous.arguments) = 2 {
                         if reads.terms.contains(get(previous.arguments, 0)) {
                             at = get(previous.arguments, 1);
-                            index = valueOf(state, facts, at);
+                            index = valueNear(state.context, facts, at);
                             if index is IntegerLookup::Found {
                                 i = (index as IntegerLookup::Found).value;
                                 if viIsNonNeg(&i) {
@@ -404,7 +418,8 @@ fn popSequence(initial: ExecutionState, facts: FactIndex, local: Int, list: Int)
         oldLength = made;
         state = stateWithApplication(sized, ApplicationTerm { id: oldLength, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [list] });
     };
-    Minted { state: withOne, term: oneTerm } = constantNear(state, facts, 1);
+    oneVi = viOne();
+    Minted { state: withOne, term: oneTerm } = constantNearValInt(state, facts, &oneVi);
     Minted { state: popped, term: result } = mint(withOne);
     state = stateWithApplication(popped, ApplicationTerm { id: result, function: fnBuiltin(ValidatorBuiltin::Pop), arguments: [list] });
     state = stateWithLocal(state, local, result);
@@ -454,7 +469,7 @@ fn executeSteps(initial: ExecutionState, steps: &List<ExecutionStep>) -> Executi
 fn executeIndexed(initial: ExecutionState, index: FactIndex, steps: &List<ExecutionStep>) -> StepsRun {
     run = executeStepsWithin(initial, index, steps, maxScopeDepth());
     StepsRun { result: result, index: after } = run;
-    return StepsRun { index: consistentWith(after, result), result: result };
+    return StepsRun { index: consistentIndex(after, result.state), result: result };
 };
 
 // The index unless it indexes a position past the result state's lists (a
@@ -468,10 +483,6 @@ fn consistentIndex(index: FactIndex, state: &ExecutionState) -> FactIndex {
     return index;
 };
 
-fn consistentWith(index: FactIndex, result: &ExecutionResult) -> FactIndex {
-    return consistentIndex(index, result.state);
-};
-
 fn maxScopeDepth() -> Int [{ }] [{ affirm return >= 0; }] {
     return wireMaxScopeDepth();
 };
@@ -481,28 +492,31 @@ fn executeStepsWithin(initial: ExecutionState, given: FactIndex, steps: &List<Ex
     index = given;
     for i in 0..size(steps) {
         before = contextSizes(state);
-        if asksFacts(get(steps, i)) {
+        st = get(steps, i);
+        if st is ExecutionStep::Check || st is ExecutionStep::Push || st is ExecutionStep::Last || st is ExecutionStep::CheckWithin || st is ExecutionStep::RequireVariant || st is ExecutionStep::Apply || st is ExecutionStep::ApplyFresh || st is ExecutionStep::Literal || st is ExecutionStep::Set || st is ExecutionStep::Pop || st is ExecutionStep::Assume {
             index = indexTo(index, state);
-            Stepped { result: result, index: after } = stepAsking(state, get(steps, i), i, index);
+            Stepped { result: result, index: after } = stepAsking(state, st, i, index);
             if outcomeFailed(result.outcome) { return StepsRun { result: result, index: after }; };
-            state = stateOf(result);
+            state = result.state;
             index = after;
         } else if get(steps, i) is ExecutionStep::Scoped && depth > 0 {
             StepsRun { result: result, index: after } = scopedRun(state, index, (get(steps, i) as ExecutionStep::Scoped).steps, i, depth - 1);
             if outcomeFailed(result.outcome) { return StepsRun { result: result, index: after }; };
-            state = stateOf(result);
+            state = result.state;
             index = after;
         } else {
             result = executeStep(state, get(steps, i), i);
             if outcomeFailed(result.outcome) { return StepsRun { result: result, index: index }; };
-            state = stateOf(result);
-            if addsFactsOnly(get(steps, i)) = false { index = noFactIndex(); };
+            state = result.state;
+            if get(steps, i) is ExecutionStep::Unsupported { index = noFactIndex(); };
         };
-        if shrank(before, contextSizes(state)) { index = noFactIndex(); };
+        afterSizes = contextSizes(state);
+        for k in 0..size(before) { if intAt(before, k, 0) > intAt(afterSizes, k, 0) { index = noFactIndex(); }; };
         seeds = assumedTerms(state, get(steps, i));
         if size(seeds) > 0 {
             index = indexTo(index, state);
-            if unreachableAt(state, index, seeds) { return StepsRun { result: ExecutionResult { outcome: StepOutcome::Unreachable, state: state }, index: index }; };
+            probe = get(seeds, 0);
+            if entailsGoal(goalSlice(state.context, index, seeds, firstRung()).slice, ValidatorGoal::Less { left: probe, right: probe }) { return StepsRun { result: ExecutionResult { outcome: StepOutcome::Unreachable, state: state }, index: index }; };
         };
     };
     return StepsRun { result: ExecutionResult { outcome: StepOutcome::Ok, state: state }, index: index };
@@ -516,12 +530,6 @@ fn scopedAssumedSeeds(state: &ExecutionState, steps: &List<ExecutionStep>, limit
         for seed in assumedTerms(state, get(steps, i)) { out.push(seed); };
     };
     return out;
-};
-
-fn unreachableInSlices(state: &ExecutionState, index: &FactIndex, seeds: &List<Int>) -> Bool {
-    if size(seeds) = 0 { return false; };
-    probe = get(seeds, 0);
-    return goalInSlices(state.context, index, seeds, ValidatorGoal::Less { left: probe, right: probe }, Option::None).holds;
 };
 
 fn scopedRun(state: ExecutionState, index: FactIndex, steps: &List<ExecutionStep>, i: Int, depth: Int) -> StepsRun [{ affirm depth >= 0; }] [{ }] shrinks 2 * depth + 2 {
@@ -540,7 +548,8 @@ fn scopedRun(state: ExecutionState, index: FactIndex, steps: &List<ExecutionStep
         seeds = scopedAssumedSeeds(&ran, steps, failStep);
         if size(seeds) > 0 {
             checked = indexTo(checked, ran);
-            if unreachableInSlices(&ran, &checked, &seeds) {
+            probe = get(&seeds, 0);
+            if goalInSlices(ran.context, &checked, &seeds, ValidatorGoal::Less { left: probe, right: probe }, Option::None).holds {
                 outcome = StepOutcome::Unreachable;
             };
         };
@@ -553,76 +562,179 @@ fn scopedRun(state: ExecutionState, index: FactIndex, steps: &List<ExecutionStep
     return StepsRun { result: ExecutionResult { outcome: StepOutcome::Ok, state: restored }, index: cutIndex };
 };
 
-fn asksFacts(step: &ExecutionStep) -> Bool {
-    if step is ExecutionStep::Check || step is ExecutionStep::Push || step is ExecutionStep::Last || step is ExecutionStep::CheckWithin || step is ExecutionStep::RequireVariant { return true; };
-    return step is ExecutionStep::Apply || step is ExecutionStep::ApplyFresh || step is ExecutionStep::Literal || step is ExecutionStep::Set || step is ExecutionStep::Pop || step is ExecutionStep::Assume;
-};
-
 fn stepAsking(state: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    if step is ExecutionStep::Check { return stepCheck(state, step, i, facts); };
-    if step is ExecutionStep::Push { return stepPush(state, step, i, facts); };
-    if step is ExecutionStep::Last { return stepLast(state, step, i, facts); };
-    if step is ExecutionStep::CheckWithin { return stepCheckWithin(state, step, i, facts); };
-    if step is ExecutionStep::RequireVariant { return stepRequireVariant(state, step, i, facts); };
-    if step is ExecutionStep::Apply { return stepApply(state, step, i, facts); };
-    if step is ExecutionStep::ApplyFresh { return stepApplyFresh(state, step, i, facts); };
-    if step is ExecutionStep::Literal { return stepLiteral(state, step, i, facts); };
-    if step is ExecutionStep::Set { return stepSet(state, step, i, facts); };
-    if step is ExecutionStep::Pop { return stepPop(state, step, i, facts); };
-    if step is ExecutionStep::Assume { return stepAssume(state, step, i, facts); };
+    if step is ExecutionStep::Check {
+        c = step as ExecutionStep::Check;
+        l = resolveValue(&state, c.left); r = resolveValue(&state, c.right);
+        if (l is ValueLookup::Found) && (r is ValueLookup::Found) {
+            a = (l as ValueLookup::Found).term; b = (r as ValueLookup::Found).term;
+            checkedRel = proveRelation(&state, &facts, c.relation, a, b, c.quiet);
+            if checkedRel.holds = false { return stepped(StepOutcome::Unproved { step: i, hints: checkedRel.hints }, state, facts); };
+            return stepOk(assumedState(state, &facts, c.relation, a, b), facts);
+        };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::Push {
+        p = step as ExecutionStep::Push;
+        l = resolveValue(&state, p.list); v = resolveValue(&state, p.value); z = resolveValue(&state, p.zero);
+        if (l is ValueLookup::Found) && (v is ValueLookup::Found) && (z is ValueLookup::Found) {
+            return sizedAfter(pushSequence(state, facts, p.local, (l as ValueLookup::Found).term, (v as ValueLookup::Found).term, (z as ValueLookup::Found).term), i, p.local);
+        };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::Last {
+        last = step as ExecutionStep::Last;
+        l = resolveValue(&state, last.list); z = resolveValue(&state, last.zero);
+        if (l is ValueLookup::Found) && (z is ValueLookup::Found) {
+            Stepped { result: lr, index: lIdx } = lastSequence(state, facts, last.local, (l as ValueLookup::Found).term, (z as ValueLookup::Found).term);
+            ExecutionResult { outcome: lo, state: ls } = lr;
+            if outcomeFailed(lo) { return stepped(outcomeAtStep(lo, i), ls, lIdx); };
+            return stepOk(ls, lIdx);
+        };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::CheckWithin {
+        cw = step as ExecutionStep::CheckWithin;
+        inn = resolveValue(&state, cw.inner); out = resolveValue(&state, cw.outer);
+        if (inn is ValueLookup::Found) && (out is ValueLookup::Found) {
+            if entailsIn(&state.context, &facts, ValidatorGoal::Within { inner: (inn as ValueLookup::Found).term, outer: (out as ValueLookup::Found).term }) = false {
+                return stepped(StepOutcome::Unproved { step: i, hints: noLimitHints() }, state, facts);
+            };
+            return stepOk(state, facts);
+        };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::RequireVariant {
+        rv = step as ExecutionStep::RequireVariant;
+        obj = resolveValue(&state, rv.object);
+        if obj is ValueLookup::Found {
+            term = (obj as ValueLookup::Found).term;
+            if variantInSlices(&state.context, &facts, term, rv.family, rv.constructor) {
+                state.context.variants.push(VariantFact { object: term, family: rv.family, constructor: rv.constructor, matches: true });
+                return stepOk(state, facts);
+            };
+            return stepped(StepOutcome::Unproved { step: i, hints: noLimitHints() }, state, facts);
+        };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::Apply {
+        apply = step as ExecutionStep::Apply;
+        args = resolveArguments(&state, apply.arguments);
+        if args is ArgumentsLookup::Found {
+            terms = (args as ArgumentsLookup::Found).terms;
+            if termInUse(&state, &facts, apply.result) || sameSymbolId(apply.result, apply.function) || containsValue(&terms, apply.result) {
+                return stepMalformed(i, state, facts);
+            };
+            return withApplied(stateWithLocal(state, apply.local, apply.result), facts, apply.function, apply.result, &terms);
+        };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::ApplyFresh { ghost q = IntKeyQuery { key: -1 }; return stepApplyFresh(state, step, i, facts, &q); };
+    if step is ExecutionStep::Literal {
+        literal = step as ExecutionStep::Literal;
+        args = resolveArguments(&state, literal.arguments);
+        if args is ArgumentsLookup::Found {
+            terms = (args as ArgumentsLookup::Found).terms;
+            known = false;
+            made = nearApplications(&state.context, &facts, literal.result);
+            for a in made.applications {
+                if a.id = literal.result && sameValidatorFn(a.function, literal.function) && a.arguments = terms { known = true; };
+            };
+            if known { return stepOk(state, facts); };
+            return withApplied(state, facts, literal.function, literal.result, &terms);
+        };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::Set {
+        s = step as ExecutionStep::Set;
+        l = resolveValue(&state, s.list); idx = resolveValue(&state, s.index); v = resolveValue(&state, s.value);
+        if (l is ValueLookup::Found) && (idx is ValueLookup::Found) && (v is ValueLookup::Found) {
+            return sizedAfter(setSequence(state, facts, s.local, (l as ValueLookup::Found).term, (idx as ValueLookup::Found).term, (v as ValueLookup::Found).term), i, s.local);
+        };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::Pop {
+        p = step as ExecutionStep::Pop;
+        l = resolveValue(&state, p.list);
+        if l is ValueLookup::Found { return sizedAfter(popSequence(state, facts, p.local, (l as ValueLookup::Found).term), i, p.local); };
+        return stepMalformed(i, state, facts);
+    };
+    if step is ExecutionStep::Assume {
+        a = step as ExecutionStep::Assume;
+        l = resolveValue(&state, a.left); r = resolveValue(&state, a.right);
+        if (l is ValueLookup::Found) && (r is ValueLookup::Found) {
+            return stepOk(assumedState(state, &facts, a.relation, (l as ValueLookup::Found).term, (r as ValueLookup::Found).term), facts);
+        };
+        return stepMalformed(i, state, facts);
+    };
     return stepMalformed(i, state, facts);
-};
-
-fn stateOf(result: ExecutionResult) -> ExecutionState {
-    ExecutionResult { outcome: outcome, state: state } = result;
-    return state;
 };
 
 fn contextSizes(state: &ExecutionState) -> List<Int> {
     return [size(state.context.equalities), size(state.context.applications), size(state.context.constants), size(state.context.orders), size(state.context.different), size(state.context.variants), size(state.context.differences)];
 };
 
-fn shrank(before: &List<Int>, after: &List<Int>) -> Bool {
-    for k in 0..size(before) { if intAt(before, k, 0) > intAt(after, k, 0) { return true; }; };
-    return false;
-};
-
-fn addsFactsOnly(step: &ExecutionStep) -> Bool {
-    if step is ExecutionStep::Assign || step is ExecutionStep::Apply || step is ExecutionStep::ApplyFresh || step is ExecutionStep::Literal { return true; };
-    if step is ExecutionStep::Push || step is ExecutionStep::Last || step is ExecutionStep::Set || step is ExecutionStep::Pop || step is ExecutionStep::NewArray { return true; };
-    if step is ExecutionStep::Havoc || step is ExecutionStep::RequireDefined || step is ExecutionStep::Check || step is ExecutionStep::Assume { return true; };
-    if step is ExecutionStep::AssumeVariant || step is ExecutionStep::RequireVariant || step is ExecutionStep::CheckWithin || step is ExecutionStep::AssumeForall { return true; };
-    if step is ExecutionStep::Scoped { return true; };
-    return false;
-};
-
 fn executeStep(state: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
-    if step is ExecutionStep::Assign { return stepAssign(state, step, i); };
-    if step is ExecutionStep::NewArray { return stepNewArray(state, step, i); };
-    if step is ExecutionStep::Havoc { return stepHavoc(state, step, i); };
-    if step is ExecutionStep::RequireDefined { return stepRequireDefined(state, step, i); };
-    if step is ExecutionStep::AssumeForall { return stepAssumeForall(state, step, i); };
-    if step is ExecutionStep::AssumeVariant { return stepAssumeVariant(state, step, i); };
-    return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
-};
-
-fn stepAssign(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
-    state = initial;
     if step is ExecutionStep::Assign {
         assign = step as ExecutionStep::Assign;
-        value = resolveValue(state, assign.value);
+        value = resolveValue(&state, assign.value);
         if value is ValueLookup::Found {
             prevLocals = mem::replace(&mut state.locals, emptyIntMap());
             state.locals = bindLocal(prevLocals, assign.local, (value as ValueLookup::Found).term);
-        } else {
+            return ExecutionResult { outcome: StepOutcome::Ok, state: state };
+        };
+        return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
+    };
+    if step is ExecutionStep::NewArray {
+        array = step as ExecutionStep::NewArray;
+        length = resolveValue(&state, array.length);
+        value = resolveValue(&state, array.value);
+        if (length is ValueLookup::Found) && (value is ValueLookup::Found) {
+            Minted { state: minted, term: result } = mint(state);
+            lengthTerm = (length as ValueLookup::Found).term;
+            valueTerm = (value as ValueLookup::Found).term;
+            made = stateWithApplication(stateWithApplication(minted, ApplicationTerm { id: result, function: fnBuiltin(ValidatorBuiltin::NewArray), arguments: [lengthTerm, valueTerm] }), ApplicationTerm { id: lengthTerm, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [result] });
+            return ExecutionResult { outcome: StepOutcome::Ok, state: stateWithLocal(made, array.local, result) };
+        };
+        return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
+    };
+    if step is ExecutionStep::Havoc {
+        havoc = step as ExecutionStep::Havoc;
+        Minted { state: minted, term: fresh } = mint(state);
+        return ExecutionResult { outcome: StepOutcome::Ok, state: stateWithLocal(minted, havoc.local, fresh) };
+    };
+    if step is ExecutionStep::RequireDefined {
+        if resolveValue(&state, (step as ExecutionStep::RequireDefined).value) is ValueLookup::Missing {
             return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
         };
         return ExecutionResult { outcome: StepOutcome::Ok, state: state };
     };
+    if step is ExecutionStep::AssumeForall {
+        newTemplate = clone((step as ExecutionStep::AssumeForall).template);
+        kept = noTemplates();
+        for t in &state.templates {
+            if t.id != newTemplate.id && sameTemplate(t, &newTemplate) = false { kept.push(clone(t)); };
+        };
+        kept.push(newTemplate);
+        state.templates = kept;
+        return ExecutionResult { outcome: StepOutcome::Ok, state: state };
+    };
+    if step is ExecutionStep::AssumeVariant {
+        av = step as ExecutionStep::AssumeVariant;
+        object = resolveValue(&state, av.object);
+        if object is ValueLookup::Found {
+            state.context.variants.push(VariantFact { object: (object as ValueLookup::Found).term, family: av.family, constructor: av.constructor, matches: av.matches });
+            return ExecutionResult { outcome: StepOutcome::Ok, state: state };
+        };
+        return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
+    };
     return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
 };
 
-fn withApplied(state: ExecutionState, facts: FactIndex, function: ValidatorFn, result: Int, terms: &List<Int>) -> Stepped {
+fn withApplied(state: ExecutionState, facts: FactIndex, function: ValidatorFn, result: Int, terms: &List<Int>) -> Stepped [{ }] [{
+    affirm return.result.state.locals === state.locals;
+    affirm return.result.state.localLimit = state.localLimit;
+}] {
     ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
     applied = contextWithApplication(context, ApplicationTerm { id: result, function: function, arguments: clone(terms) });
     index = indexFacts(facts, applied);
@@ -632,42 +744,10 @@ fn withApplied(state: ExecutionState, facts: FactIndex, function: ValidatorFn, r
     return stepOk(recorded, index);
 };
 
-fn stepApply(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::Apply {
-        apply = step as ExecutionStep::Apply;
-        args = resolveArguments(state, apply.arguments);
-        if args is ArgumentsLookup::Found {
-            terms = (args as ArgumentsLookup::Found).terms;
-            if termInUse(state, facts, apply.result) { return stepMalformed(i, state, facts); };
-            if sameSymbolId(apply.result, apply.function) { return stepMalformed(i, state, facts); };
-            if containsValue(terms, apply.result) { return stepMalformed(i, state, facts); };
-            return withApplied(stateWithLocal(state, apply.local, apply.result), facts, apply.function, apply.result, terms);
-        };
-    };
-    return stepMalformed(i, state, facts);
-};
-
-fn stepLiteral(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::Literal {
-        literal = step as ExecutionStep::Literal;
-        args = resolveArguments(state, literal.arguments);
-        if args is ArgumentsLookup::Found {
-            terms = (args as ArgumentsLookup::Found).terms;
-            known = false;
-            made = madeOf(state, facts, literal.result);
-            for a in made.applications {
-                if a.id = literal.result && sameValidatorFn(a.function, literal.function) && a.arguments = terms { known = true; };
-            };
-            if known { return stepOk(state, facts); };
-            return withApplied(state, facts, literal.function, literal.result, terms);
-        };
-    };
-    return stepMalformed(i, state, facts);
-};
-
-fn stepApplyFresh(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
+fn stepApplyFresh(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex, ghost query: &IntKeyQuery) -> Stepped [{ }] [{
+    affirm return.result.state.localLimit = initial.localLimit;
+    affirm (step is ExecutionStep::ApplyFresh) => query.key != (step as ExecutionStep::ApplyFresh).local => lookupLocal(return.result.state.locals, query.key) === lookupLocal(initial.locals, query.key);
+}] {
     state = initial;
     if step is ExecutionStep::ApplyFresh {
         apply = step as ExecutionStep::ApplyFresh;
@@ -676,152 +756,40 @@ fn stepApplyFresh(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: 
             terms = (args as ArgumentsLookup::Found).terms;
             existing = knownApplication(state, facts, apply.function, terms);
             if existing is ValueLookup::Found {
-                return stepOk(stateWithLocal(state, apply.local, (existing as ValueLookup::Found).term), facts);
+                return stepOk(stateWithLocalFor(state, apply.local, (existing as ValueLookup::Found).term, query), facts);
             };
             Minted { state: minted, term: resultId } = mint(state);
             if sameSymbolId(resultId, apply.function) { return stepMalformed(i, minted, facts); };
             if containsValue(terms, resultId) { return stepMalformed(i, minted, facts); };
-            return withApplied(stateWithLocal(minted, apply.local, resultId), facts, apply.function, resultId, terms);
+            return withApplied(stateWithLocalFor(minted, apply.local, resultId, query), facts, apply.function, resultId, terms);
         };
     };
     return stepMalformed(i, state, facts);
 };
 
-fn atStep(made: Stepped, i: Int) -> Stepped {
-    Stepped { result: result, index: index } = made;
-    return resultAt(result, index, i);
-};
-
-fn resultAt(result: ExecutionResult, index: FactIndex, i: Int) -> Stepped {
-    ExecutionResult { outcome: outcome, state: state } = result;
-    if outcomeFailed(outcome) { return stepped(outcomeAtStep(outcome, i), state, index); };
-    return stepOk(state, index);
+fn executeScratchOneFor(initial: ExecutionState, step: &ExecutionStep, ghost query: &IntKeyQuery) -> ExecutionResult [{
+    affirm step is ExecutionStep::ApplyFresh;
+    affirm query.key != (step as ExecutionStep::ApplyFresh).local;
+}] [{
+    affirm return.state.localLimit = initial.localLimit;
+    affirm lookupLocal(return.state.locals, query.key) === lookupLocal(initial.locals, query.key);
+}] {
+    index = indexTo(noFactIndex(), &initial);
+    Stepped { result: res, index: after } = stepApplyFresh(initial, step, 0, index, query);
+    return res;
 };
 
 fn sizedAfter(made: Stepped, i: Int, local: Int) -> Stepped {
     Stepped { result: result, index: index } = made;
-    return sizedResult(result, index, i, local);
-};
-
-fn sizedResult(result: ExecutionResult, index: FactIndex, i: Int, local: Int) -> Stepped {
     ExecutionResult { outcome: outcome, state: state } = result;
     if outcomeFailed(outcome) { return stepped(outcomeAtStep(outcome, i), state, index); };
-    return withEvaluatedSize(state, index, local);
-};
-
-fn withEvaluatedSize(state: ExecutionState, facts: FactIndex, local: Int) -> Stepped {
-    index = indexTo(facts, state);
-    made = resolveValue(state, ValueRef::Local { local: local });
-    if made is ValueLookup::Found {
-        sized = recordEvaluatedSize(state, index, (made as ValueLookup::Found).term);
-        return stepOk(sized, index);
+    idx = indexTo(index, &state);
+    found = resolveValue(&state, ValueRef::Local { local: local });
+    if found is ValueLookup::Found {
+        sized = recordEvaluatedSize(state, &idx, (found as ValueLookup::Found).term);
+        return stepOk(sized, idx);
     };
-    return stepOk(state, index);
-};
-
-fn stepPush(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::Push {
-        pushStep = step as ExecutionStep::Push;
-        list = resolveValue(state, pushStep.list);
-        value = resolveValue(state, pushStep.value);
-        zero = resolveValue(state, pushStep.zero);
-        if list is ValueLookup::Found {
-            if value is ValueLookup::Found {
-                if zero is ValueLookup::Found {
-                    return sizedAfter(pushSequence(state, facts, pushStep.local, (list as ValueLookup::Found).term, (value as ValueLookup::Found).term, (zero as ValueLookup::Found).term), i, pushStep.local);
-                };
-            };
-        };
-    };
-    return stepMalformed(i, state, facts);
-};
-
-fn stepLast(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::Last {
-        last = step as ExecutionStep::Last;
-        list = resolveValue(state, last.list);
-        zero = resolveValue(state, last.zero);
-        if list is ValueLookup::Found {
-            if zero is ValueLookup::Found {
-                return atStep(lastSequence(state, facts, last.local, (list as ValueLookup::Found).term, (zero as ValueLookup::Found).term), i);
-            };
-        };
-    };
-    return stepMalformed(i, state, facts);
-};
-
-fn stepSet(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::Set {
-        setStep = step as ExecutionStep::Set;
-        list = resolveValue(state, setStep.list);
-        index = resolveValue(state, setStep.index);
-        value = resolveValue(state, setStep.value);
-        if list is ValueLookup::Found {
-            if index is ValueLookup::Found {
-                if value is ValueLookup::Found {
-                    return sizedAfter(setSequence(state, facts, setStep.local, (list as ValueLookup::Found).term, (index as ValueLookup::Found).term, (value as ValueLookup::Found).term), i, setStep.local);
-                };
-            };
-        };
-    };
-    return stepMalformed(i, state, facts);
-};
-
-fn stepPop(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::Pop {
-        popStep = step as ExecutionStep::Pop;
-        list = resolveValue(state, popStep.list);
-        if list is ValueLookup::Found {
-            return sizedAfter(popSequence(state, facts, popStep.local, (list as ValueLookup::Found).term), i, popStep.local);
-        };
-    };
-    return stepMalformed(i, state, facts);
-};
-
-fn stepNewArray(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
-    state = initial;
-    if step is ExecutionStep::NewArray {
-        array = step as ExecutionStep::NewArray;
-        length = resolveValue(state, array.length);
-        value = resolveValue(state, array.value);
-        if length is ValueLookup::Found {
-            if value is ValueLookup::Found {
-                Minted { state: minted, term: result } = mint(state);
-                lengthTerm = (length as ValueLookup::Found).term;
-                valueTerm = (value as ValueLookup::Found).term;
-                made = stateWithApplication(stateWithApplication(minted, ApplicationTerm { id: result, function: fnBuiltin(ValidatorBuiltin::NewArray), arguments: [lengthTerm, valueTerm] }), ApplicationTerm { id: lengthTerm, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [result] });
-                return ExecutionResult { outcome: StepOutcome::Ok, state: stateWithLocal(made, array.local, result) };
-            };
-        };
-    };
-    return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
-};
-
-fn stepHavoc(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
-    state = initial;
-    if step is ExecutionStep::Havoc {
-        havoc = step as ExecutionStep::Havoc;
-        Minted { state: minted, term: fresh } = mint(state);
-        return ExecutionResult { outcome: StepOutcome::Ok, state: stateWithLocal(minted, havoc.local, fresh) };
-    };
-    return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
-};
-
-fn stepRequireDefined(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
-    state = initial;
-    if step is ExecutionStep::RequireDefined {
-        required = step as ExecutionStep::RequireDefined;
-        value = resolveValue(state, required.value);
-        if value is ValueLookup::Missing {
-            return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
-        };
-        return ExecutionResult { outcome: StepOutcome::Ok, state: state };
-    };
-    return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
+    return stepOk(state, idx);
 };
 
 // The ladder of budgets a check's slices are taken at: each a fresh walk
@@ -833,14 +801,6 @@ fn firstRung() -> Int [{ }] [{ affirm return >= 0; }] { return 64; };
 
 fn lastRung() -> Int [{ }] [{ affirm return >= 0; }] { return 1024; };
 
-fn largeContextAppThreshold() -> Int { return 250; };
-fn satMaxDepth() -> Int [{ }] [{ affirm return >= 0; }] { return 8; };
-fn satBudgetDefault() -> Int { return 40; };
-fn satBudgetLargeContext() -> Int { return 24; };
-fn rowSplitMaxDepth() -> Int [{ }] [{ affirm return >= 0; }] { return 3; };
-fn rowSplitBudgetSmallContext() -> Int { return 24; };
-fn rowSplitBudgetDefault() -> Int { return 16; };
-fn templateHintThreshold() -> Int { return 96; };
 
 fn assumedTerms(state: &ExecutionState, step: &ExecutionStep) -> List<Int> {
     if step is ExecutionStep::Assume {
@@ -856,15 +816,6 @@ fn assumedTerms(state: &ExecutionState, step: &ExecutionStep) -> List<Int> {
         if object is ValueLookup::Found { return [(object as ValueLookup::Found).term]; };
     };
     return [];
-};
-
-// Whether the facts within the first rung's reach of the seeds contradict each
-// other (only a contradiction entails x < x; a walk the budget cut short proves
-// nothing about the facts it left out)
-fn unreachableAt(state: &ExecutionState, index: &FactIndex, seeds: &List<Int>) -> Bool {
-    if size(seeds) = 0 { return false; };
-    probe = get(seeds, 0);
-    return entailsGoal(goalSlice(state.context, index, seeds, firstRung()).slice, ValidatorGoal::Less { left: probe, right: probe });
 };
 
 // A refused answer carries the last walk: the heavier engines are given its facts.
@@ -922,14 +873,6 @@ struct GuardSeeds { pub seeds: List<Int>, pub constSeeds: List<Int> };
 struct TemplateSides { pub inBody: BitSet, pub inGuard: BitSet };
 struct RelationCheck { pub holds: Bool, pub hints: LimitHints };
 
-fn sameIntArgs(a: &List<Int>, b: &List<Int>) -> Bool {
-    if size(a) != size(b) { return false; };
-    for i in 0..size(a) {
-        if get(a, i) != get(b, i) { return false; };
-    };
-    return true;
-};
-
 fn lookupExistingApp(context: &ValidatorContext, index: &FactIndex, function: &ValidatorFn, args: &List<Int>) -> ValueLookup {
     if size(args) > 0 {
         firstArg = get(args, 0);
@@ -940,7 +883,7 @@ fn lookupExistingApp(context: &ValidatorContext, index: &FactIndex, function: &V
             p = get(index.applications.items, at);
             if p >= 0 && p < size(context.applications) {
                 app = get(context.applications, p);
-                if sameValidatorFn(app.function, function) && sameIntArgs(app.arguments, args) {
+                if sameValidatorFn(app.function, function) && app.arguments = *args {
                     return ValueLookup::Found { term: app.id };
                 };
             };
@@ -1048,14 +991,6 @@ fn templateBodyRelevant(index: &FactIndex, known: &HashSet<Int>, inBody: &BitSet
     return false;
 };
 
-fn hasAnyZeroBinderTemplate(templates: &List<ForallTemplate>) -> Bool {
-    for i in 0..size(templates) {
-        t = get(templates, i);
-        if templateUsesIndex(t, templateDepends(t)) = false { return true; };
-    };
-    return false;
-};
-
 struct ZeroBinderCandidate { pub tplIdx: Int, pub sides: TemplateSides, pub terms: List<Int>, pub has: List<Bool> };
 
 fn collectZeroBinderCandidates(state: &ExecutionState, index: &FactIndex) -> List<ZeroBinderCandidate> {
@@ -1080,7 +1015,12 @@ fn collectZeroBinderCandidates(state: &ExecutionState, index: &FactIndex) -> Lis
 };
 
 fn templateGuardSeeds(state: &ExecutionState, index: &FactIndex, chainedWalk: &GoalSlice) -> GuardSeeds {
-    if hasAnyZeroBinderTemplate(state.templates) = false {
+    hasZb = false;
+    for i in 0..size(state.templates) {
+        t = get(state.templates, i);
+        if templateUsesIndex(t, templateDepends(t)) = false { hasZb = true; };
+    };
+    if !hasZb {
         return GuardSeeds { seeds: [], constSeeds: [] };
     };
     candidates = collectZeroBinderCandidates(state, index);
@@ -1197,30 +1137,6 @@ fn proveRelation(state: &ExecutionState, index: &FactIndex, relation: ValidatorR
     return RelationCheck { holds: ok, hints: hints };
 };
 
-fn stepCheck(initial: ExecutionState, step: &ExecutionStep, i: Int, index: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::Check {
-        check0 = step as ExecutionStep::Check;
-        quiet = check0.quiet;
-        relation = check0.relation;
-        left = resolveValue(state, check0.left);
-        right = resolveValue(state, check0.right);
-        if left is ValueLookup::Found {
-            if right is ValueLookup::Found {
-                a = (left as ValueLookup::Found).term;
-                b = (right as ValueLookup::Found).term;
-                checkedRel = proveRelation(state, index, relation, a, b, quiet);
-                if checkedRel.holds = false {
-                    return stepped(StepOutcome::Unproved { step: i, hints: checkedRel.hints }, state, index);
-                };
-                checked = assumedState(state, index, relation, a, b);
-                return stepOk(checked, index);
-            };
-        };
-    };
-    return stepMalformed(i, state, index);
-};
-
 fn assumedState(state: ExecutionState, index: &FactIndex, relation: ValidatorRelation, a: Int, b: Int) -> ExecutionState {
     ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
     assumed = assumeRelation(context, relation, a, b);
@@ -1228,134 +1144,19 @@ fn assumedState(state: ExecutionState, index: &FactIndex, relation: ValidatorRel
     return ExecutionState { context: assumed, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit };
 };
 
-fn stateWithVariant(state: ExecutionState, fact: VariantFact) -> ExecutionState {
-    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
-    return ExecutionState { context: contextWithVariant(context, fact), locals: locals, templates: templates, alloc: alloc, localLimit: localLimit };
-};
-
-fn contextWithVariant(context: ValidatorContext, fact: VariantFact) -> ValidatorContext {
-    ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences } = context;
-    p4t0 = variants; p4t0.push(fact); return ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: p4t0, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
-};
-
-fn sameValueRef(a: &ValueRef, b: &ValueRef) -> Bool {
-    if a is ValueRef::Term && b is ValueRef::Term {
-        return (a as ValueRef::Term).term = (b as ValueRef::Term).term;
-    };
-    if a is ValueRef::Local && b is ValueRef::Local {
-        return (a as ValueRef::Local).local = (b as ValueRef::Local).local;
-    };
-    return false;
-};
-
-fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool {
-    if size(a) != size(b) { return false; };
-    for i in 0..size(a) {
-        if get(a, i) != get(b, i) { return false; };
-    };
-    return true;
-};
-
-fn sameTemplateNode(a: &TemplateNode, b: &TemplateNode) -> Bool {
-    if sameTemplateNodeKind(a.kind, b.kind) = false || sameValidatorFn(a.function, b.function) = false { return false; };
-    if sameValueRef(a.value, b.value) = false { return false; };
-    return sameIntList(a.arguments, b.arguments);
-};
-
-fn sameTemplateRelation(a: &TemplateRelation, b: &TemplateRelation) -> Bool {
-    return sameRelation(a.relation, b.relation) && a.left = b.left && a.right = b.right;
-};
-
 fn sameTemplate(a: &ForallTemplate, b: &ForallTemplate) -> Bool {
-    if sameTemplateRelation(a.body, b.body) = false { return false; };
+    if sameRelation(a.body.relation, b.body.relation) = false || a.body.left != b.body.left || a.body.right != b.body.right { return false; };
     if size(a.nodes) != size(b.nodes) || size(a.guards) != size(b.guards) { return false; };
     for i in 0..size(a.nodes) {
-        if sameTemplateNode(get(a.nodes, i), get(b.nodes, i)) = false { return false; };
+        na = get(a.nodes, i); nb = get(b.nodes, i);
+        if sameTemplateNodeKind(na.kind, nb.kind) = false || sameValidatorFn(na.function, nb.function) = false { return false; };
+        sameV = if (na.value is ValueRef::Term) && (nb.value is ValueRef::Term) { (na.value as ValueRef::Term).term = (nb.value as ValueRef::Term).term } else if (na.value is ValueRef::Local) && (nb.value is ValueRef::Local) { (na.value as ValueRef::Local).local = (nb.value as ValueRef::Local).local } else { false };
+        if sameV = false || size(na.arguments) != size(nb.arguments) { return false; };
+        for k in 0..size(na.arguments) { if get(na.arguments, k) != get(nb.arguments, k) { return false; }; };
     };
     for j in 0..size(a.guards) {
-        if sameTemplateRelation(get(a.guards, j), get(b.guards, j)) = false { return false; };
+        ga = get(a.guards, j); gb = get(b.guards, j);
+        if sameRelation(ga.relation, gb.relation) = false || ga.left != gb.left || ga.right != gb.right { return false; };
     };
     return true;
-};
-
-fn stepAssumeForall(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
-    state = initial;
-    if step is ExecutionStep::AssumeForall {
-        assumed = step as ExecutionStep::AssumeForall;
-        newTemplate = clone(assumed.template);
-        kept = noTemplates();
-        for t in state.templates {
-            if t.id != newTemplate.id && sameTemplate(t, newTemplate) = false {
-                kept.push(clone(t));
-            };
-        };
-        kept.push(newTemplate);
-        state.templates = kept;
-        return ExecutionResult { outcome: StepOutcome::Ok, state: state };
-    };
-    return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
-};
-
-fn stepAssume(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::Assume {
-        assumed = step as ExecutionStep::Assume;
-        left = resolveValue(state, assumed.left);
-        right = resolveValue(state, assumed.right);
-        if left is ValueLookup::Found {
-            if right is ValueLookup::Found {
-                assumedNow = assumedState(state, facts, assumed.relation, (left as ValueLookup::Found).term, (right as ValueLookup::Found).term);
-                return stepOk(assumedNow, facts);
-            };
-        };
-    };
-    return stepMalformed(i, state, facts);
-};
-
-fn stepCheckWithin(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::CheckWithin {
-        cw = step as ExecutionStep::CheckWithin;
-        inner = resolveValue(state, cw.inner);
-        outer = resolveValue(state, cw.outer);
-        if inner is ValueLookup::Found {
-            if outer is ValueLookup::Found {
-                if holdsIn(state, facts, ValidatorGoal::Within { inner: (inner as ValueLookup::Found).term, outer: (outer as ValueLookup::Found).term }) = false {
-                    return stepUnproved(i, state, facts);
-                };
-                return stepOk(state, facts);
-            };
-        };
-    };
-    return stepMalformed(i, state, facts);
-};
-
-fn stepAssumeVariant(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
-    state = initial;
-    if step is ExecutionStep::AssumeVariant {
-        av = step as ExecutionStep::AssumeVariant;
-        object = resolveValue(state, av.object);
-        if object is ValueLookup::Found {
-            return ExecutionResult { outcome: StepOutcome::Ok, state: stateWithVariant(state, VariantFact { object: (object as ValueLookup::Found).term, family: av.family, constructor: av.constructor, matches: av.matches }) };
-        };
-        return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
-    };
-    return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
-};
-
-fn stepRequireVariant(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
-    state = initial;
-    if step is ExecutionStep::RequireVariant {
-        rv = step as ExecutionStep::RequireVariant;
-        object = resolveValue(state, rv.object);
-        if object is ValueLookup::Found {
-            term = (object as ValueLookup::Found).term;
-            if variantInSlices(state.context, facts, term, rv.family, rv.constructor) {
-                required = stateWithVariant(state, VariantFact { object: term, family: rv.family, constructor: rv.constructor, matches: true });
-                return stepOk(required, facts);
-            };
-            return stepUnproved(i, state, facts);
-        };
-    };
-    return stepMalformed(i, state, facts);
 };

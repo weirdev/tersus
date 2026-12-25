@@ -1,0 +1,502 @@
+import validation::context { CandStepQuery, IntKeyQuery };
+import validation::execution { executeScratchOneFor, localGoal, quietSpec, quietStep };
+import validation::flow { loopRetryNext, stepRange, validateExecution };
+import validation::joins { emptyContext };
+import validation::loopInference {
+    candAssumesTotal, candChecksTotal, candidateStepsFor, computeMaxLocalFor, keptCount,
+    makeConstBoundGoal, stateConstant, stateConstantPos, withConstant, withoutCandidatesFor
+};
+import validation::model { InferGoal, InferSubject, ValidatorGoal, ValueLookup };
+import validation::relations { containsValue, emptyIntMap, listHasInt };
+import validation::state { bindLocal, lookupLocal, noTemplates, resolveValue };
+import validation::validation { indexFacts, noFactIndex };
+import validation::valint { viSmall };
+import data::validator::validator {
+    ConstantKind, ConstantTerm, EqualityFact, ExecutionBlock, ExecutionEnd,
+    ExecutionState, ExecutionStep, LoopVariantMode, OrderFact, StepOutcome,
+    TermAllocator, ValidationOutcome, ValidatorBuiltin, ValidatorContext,
+    ValidatorRelation, ValueRef, fnBuiltin, fnSymbol, noLimitHints
+};
+
+// --- Symbolic D3c theorem: direct local-vs-constant triple-denotation correspondence ---
+
+ghost fn directConstGoalOn(rel: ValidatorRelation, kTerm: Int, localOnLeft: Bool, locTerm: Int) -> ValidatorGoal [{ }] [{
+    affirm localOnLeft === true => return === localGoal(rel, locTerm, kTerm);
+    affirm localOnLeft === false => return === localGoal(rel, kTerm, locTerm);
+}] {
+    if localOnLeft { return localGoal(rel, locTerm, kTerm); };
+    return localGoal(rel, kTerm, locTerm);
+};
+
+ghost fn lemmaResolveStepGoal(state: &ExecutionState, aStep: ExecutionStep, cStep: ExecutionStep, loc: Int, kTerm: Int, localOnLeft: Bool) -> Int [{
+    affirm lookupLocal(state.locals, loc) is ValueLookup::Found;
+    affirm localOnLeft === true => aStep === ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Local { local: loc }, right: ValueRef::Term { term: kTerm } };
+    affirm localOnLeft === false => aStep === ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: kTerm }, right: ValueRef::Local { local: loc } };
+    affirm localOnLeft === true => cStep === ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Local { local: loc }, right: ValueRef::Term { term: kTerm }, quiet: true };
+    affirm localOnLeft === false => cStep === ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: kTerm }, right: ValueRef::Local { local: loc }, quiet: true };
+}] [{
+    affirm return = 0;
+}] {
+    locRef = ValueRef::Local { local: loc };
+    kRef = ValueRef::Term { term: kTerm };
+    lf = (locRef as ValueRef::Local).local;
+    kf = (kRef as ValueRef::Term).term;
+    rL = resolveValue(state, locRef);
+    rK = resolveValue(state, kRef);
+    fk = ValueLookup::Found { term: kTerm };
+    affirm rL === lookupLocal(state.locals, loc);
+    affirm rK === fk;
+    locTerm = (rL as ValueLookup::Found).term;
+    if localOnLeft {
+        expA = ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: locRef, right: kRef };
+        expC = ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: locRef, right: kRef, quiet: true };
+        affirm aStep === expA;
+        affirm cStep === expC;
+        aL = resolveValue(state, (aStep as ExecutionStep::Assume).left);
+        aR = resolveValue(state, (aStep as ExecutionStep::Assume).right);
+        cL = resolveValue(state, (cStep as ExecutionStep::Check).left);
+        cR = resolveValue(state, (cStep as ExecutionStep::Check).right);
+        affirm localGoal((aStep as ExecutionStep::Assume).relation, (aL as ValueLookup::Found).term, (aR as ValueLookup::Found).term) === directConstGoalOn(ValidatorRelation::AtMost, kTerm, true, locTerm);
+        affirm localGoal((cStep as ExecutionStep::Check).relation, (cL as ValueLookup::Found).term, (cR as ValueLookup::Found).term) === directConstGoalOn(ValidatorRelation::AtMost, kTerm, true, locTerm);
+        return 0;
+    };
+    expA = ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: kRef, right: locRef };
+    expC = ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: kRef, right: locRef, quiet: true };
+    affirm aStep === expA;
+    affirm cStep === expC;
+    aL = resolveValue(state, (aStep as ExecutionStep::Assume).left);
+    aR = resolveValue(state, (aStep as ExecutionStep::Assume).right);
+    cL = resolveValue(state, (cStep as ExecutionStep::Check).left);
+    cR = resolveValue(state, (cStep as ExecutionStep::Check).right);
+    affirm localGoal((aStep as ExecutionStep::Assume).relation, (aL as ValueLookup::Found).term, (aR as ValueLookup::Found).term) === directConstGoalOn(ValidatorRelation::AtMost, kTerm, false, locTerm);
+    affirm localGoal((cStep as ExecutionStep::Check).relation, (cL as ValueLookup::Found).term, (cR as ValueLookup::Found).term) === directConstGoalOn(ValidatorRelation::AtMost, kTerm, false, locTerm);
+    return 0;
+};
+
+ghost fn lemmaDirectGoalShape(loc: Int, eTerm: Int, kTerm: Int, localOnLeft: Bool) -> InferGoal [{ }] [{
+    affirm size(return.assumes) = 1;
+    affirm size(return.checks) = 1;
+    affirm localOnLeft === true => get(return.assumes, 0) === ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Local { local: loc }, right: ValueRef::Term { term: kTerm } };
+    affirm localOnLeft === false => get(return.assumes, 0) === ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: kTerm }, right: ValueRef::Local { local: loc } };
+    affirm localOnLeft === true => quietSpec(get(return.checks, 0)) === ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Local { local: loc }, right: ValueRef::Term { term: kTerm }, quiet: true };
+    affirm localOnLeft === false => quietSpec(get(return.checks, 0)) === ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: kTerm }, right: ValueRef::Local { local: loc }, quiet: true };
+    affirm localGoal(return.relation, return.left, return.right) === directConstGoalOn(ValidatorRelation::AtMost, kTerm, localOnLeft, eTerm);
+}] {
+    subj = InferSubject { local: Option::Some { value: loc }, isSize: false, temp: 0, term: eTerm };
+    affirm (subj.local as Option::Some).value = loc;
+    goal = makeConstBoundGoal(&subj, kTerm, localOnLeft);
+    affirm size(goal.assumes) = 1;
+    affirm size(goal.checks) = 1;
+    locRef = ValueRef::Local { local: loc };
+    kRef = ValueRef::Term { term: kTerm };
+    cStep0 = get(goal.checks, 0);
+    if localOnLeft {
+        expA = ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: locRef, right: kRef };
+        expC = ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: locRef, right: kRef, quiet: false };
+        expCQ = ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: locRef, right: kRef, quiet: true };
+        affirm get(goal.assumes, 0) === expA;
+        affirm cStep0 === expC;
+        cStepQ = quietStep(&cStep0);
+        affirm cStepQ === expCQ;
+        affirm localGoal(goal.relation, goal.left, goal.right) === directConstGoalOn(ValidatorRelation::AtMost, kTerm, true, eTerm);
+        return goal;
+    };
+    expA = ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: kRef, right: locRef };
+    expC = ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: kRef, right: locRef, quiet: false };
+    expCQ = ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: kRef, right: locRef, quiet: true };
+    affirm get(goal.assumes, 0) === expA;
+    affirm cStep0 === expC;
+    cStepQ = quietStep(&cStep0);
+    affirm cStepQ === expCQ;
+    affirm localGoal(goal.relation, goal.left, goal.right) === directConstGoalOn(ValidatorRelation::AtMost, kTerm, false, eTerm);
+    return goal;
+};
+
+ghost fn lemmaDirectConstCutAndLatch(entry: &ExecutionState, cut: &ExecutionState, latch: &ExecutionState, loc: Int, kTerm: Int, localOnLeft: Bool) -> Int [{
+    affirm loc >= 0;
+    affirm loc < entry.localLimit;
+    affirm lookupLocal(entry.locals, loc) is ValueLookup::Found;
+    affirm lookupLocal(cut.locals, loc) is ValueLookup::Found;
+    affirm lookupLocal(latch.locals, loc) is ValueLookup::Found;
+}] [{
+    affirm return = 0;
+}] {
+    eTerm = (lookupLocal(entry.locals, loc) as ValueLookup::Found).term;
+    goal = lemmaDirectGoalShape(loc, eTerm, kTerm, localOnLeft);
+    aStep = get(goal.assumes, 0);
+    cStep = quietStep(&get(goal.checks, 0));
+    dCut = lemmaResolveStepGoal(cut, clone(aStep), clone(cStep), loc, kTerm, localOnLeft);
+    dLatch = lemmaResolveStepGoal(latch, aStep, cStep, loc, kTerm, localOnLeft);
+    return 0;
+};
+
+// --- Symbolic D3c theorem: scratch construction preserves live locals ---
+
+fn verifySymbolicScratchFrame(state: ExecutionState, liveLocal: Int, scratchLocal: Int) -> Int [{
+    affirm liveLocal >= 0;
+    affirm lookupLocal(state.locals, liveLocal) is ValueLookup::Found;
+    affirm scratchLocal >= computeMaxLocalFor(state, IntKeyQuery { key: liveLocal });
+}] [{
+    affirm return = 0;
+}] {
+    ghost q = IntKeyQuery { key: liveLocal };
+    maxL = computeMaxLocalFor(&state, &q);
+    affirm liveLocal < maxL;
+    affirm scratchLocal != liveLocal;
+    step0 = ExecutionStep::ApplyFresh { local: scratchLocal, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [ValueRef::Local { local: liveLocal }] };
+    res = executeScratchOneFor(clone(state), &step0, &q);
+    affirm lookupLocal(res.state.locals, liveLocal) === lookupLocal(state.locals, liveLocal);
+    affirm res.state.localLimit = state.localLimit;
+    return 0;
+};
+
+// --- Symbolic D3d theorem: exact filtering & retry transitions ---
+
+fn verifySymbolicFilter(survivors: &List<InferGoal>, dropped: &List<Int>, qIdx: Int) -> Int [{
+    affirm qIdx >= 0;
+    affirm qIdx < size(survivors);
+}] [{
+    affirm return = 0;
+}] {
+    ghost q = IntKeyQuery { key: qIdx };
+    kept = withoutCandidatesFor(survivors, dropped, &q);
+    affirm size(kept) = keptCount(dropped, size(survivors));
+    isDrop = containsValue(dropped, qIdx);
+    if !isDrop {
+        affirm keptCount(dropped, qIdx) < size(kept);
+        affirm get(kept, keptCount(dropped, qIdx)) === get(survivors, qIdx);
+    } else {
+        affirm size(kept) < size(survivors);
+    };
+    return 0;
+};
+
+fn verifySymbolicCandSteps(survivors: &List<InferGoal>, qIdx: Int, qStep: Int) -> Int [{
+    affirm qIdx >= 0;
+    affirm qIdx < size(survivors);
+    affirm qStep >= 0;
+}] [{
+    affirm return = 0;
+}] {
+    ghost q = CandStepQuery { cand: qIdx, step: qStep };
+    cSteps = candidateStepsFor(survivors, &q);
+    affirm size(cSteps.ends) = size(survivors);
+    affirm size(cSteps.checks) = candChecksTotal(survivors, size(survivors));
+    affirm size(cSteps.assumes) = candAssumesTotal(survivors, size(survivors));
+    affirm get(cSteps.ends, qIdx) = candChecksTotal(survivors, qIdx + 1);
+    if qStep < size(get(survivors, qIdx).assumes) {
+        affirm get(cSteps.assumes, candAssumesTotal(survivors, qIdx) + qStep) === get(get(survivors, qIdx).assumes, qStep);
+    };
+    if qStep < size(get(survivors, qIdx).checks) {
+        affirm get(cSteps.checks, candChecksTotal(survivors, qIdx) + qStep) === quietSpec(get(get(survivors, qIdx).checks, qStep));
+    };
+    return 0;
+};
+
+// --- Reachable executable legal controls ---
+
+fn makeBaseState() -> ExecutionState {
+    ctx = emptyContext();
+    ctx.constants.push(ConstantTerm { id: 10, kind: ConstantKind::IntConst, value: viSmall(0) });
+    ctx.constants.push(ConstantTerm { id: 11, kind: ConstantKind::IntConst, value: viSmall(5) });
+    ctx.constants.push(ConstantTerm { id: 12, kind: ConstantKind::IntConst, value: viSmall(1) });
+    locs = bindLocal(bindLocal(emptyIntMap(), 0, 11), 1, 10);
+    return ExecutionState { context: ctx, locals: locs, templates: noTemplates(), alloc: TermAllocator { hostLimit: 20, nextTerm: 20 }, localLimit: 4 };
+};
+
+fn verifyDirectConstConcrete(kTerm: Int) -> Int [{ affirm kTerm = 10; }] [{ affirm return = 0; }] {
+    subj = InferSubject { local: Option::Some { value: 0 }, isSize: false, temp: 0, term: 11 };
+    affirm (subj.local as Option::Some).value = 0;
+    gL = makeConstBoundGoal(&subj, kTerm, true);
+    gR = makeConstBoundGoal(&subj, kTerm, false);
+    affirm gL.relation === ValidatorRelation::AtMost;
+    affirm gL.left = 11;
+    affirm gL.right = 10;
+    affirm size(gL.assumes) = 1;
+    affirm size(gL.checks) = 1;
+    affirm get(gL.assumes, 0) === ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Local { local: 0 }, right: ValueRef::Term { term: 10 } };
+    affirm get(gL.checks, 0) === ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Local { local: 0 }, right: ValueRef::Term { term: 10 }, quiet: false };
+    affirm get(gR.assumes, 0) === ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 10 }, right: ValueRef::Local { local: 0 } };
+    return 0;
+};
+
+fn verifyDirectConstAndScratchControl() -> Int {
+    st = makeBaseState();
+    idx = indexFacts(noFactIndex(), &st.context);
+    // Entry constant origin
+    p0 = stateConstantPos(&st, &idx, 0);
+    if p0 < 0 { return 1; };
+    c0 = stateConstant(&st, &idx, 0);
+    if !(c0 is ValueLookup::Found) { return 2; };
+    kTerm = (c0 as ValueLookup::Found).term;
+    if kTerm != 10 { return 3; };
+    work = withConstant(clone(st), &st, &idx, 0);
+    // Fresh constant push: workEmpty lacks 0 while entry st has it -> withConstant copies it into workEmpty
+    workEmpty = ExecutionState { context: emptyContext(), locals: clone(st.locals), templates: noTemplates(), alloc: st.alloc, localLimit: 4 };
+    workPushed = withConstant(workEmpty, &st, &idx, 0);
+    if size(&workPushed.context.constants) != 1 || get(&workPushed.context.constants, 0).id != 10 { return 35; };
+    // Missing from entry: 42 is not in entry st -> withConstant leaves work unchanged
+    workMiss = withConstant(clone(st), &st, &idx, 42);
+    if size(&workMiss.context.constants) != size(&st.context.constants) { return 36; };
+    // Direct local-vs-constant correspondence (both roles) on distinct entry/cut/latch states
+    cut = ExecutionState { context: clone(st.context), locals: bindLocal(emptyIntMap(), 0, 100), templates: noTemplates(), alloc: st.alloc, localLimit: 4 };
+    latch = ExecutionState { context: clone(st.context), locals: bindLocal(emptyIntMap(), 0, 101), templates: noTemplates(), alloc: st.alloc, localLimit: 4 };
+    if st.localLimit <= 0 { return 31; };
+    if !(lookupLocal(&st.locals, 0) is ValueLookup::Found) { return 32; };
+    if !(lookupLocal(&cut.locals, 0) is ValueLookup::Found) { return 33; };
+    if !(lookupLocal(&latch.locals, 0) is ValueLookup::Found) { return 34; };
+    ghost dLeft = lemmaDirectConstCutAndLatch(&st, &cut, &latch, 0, kTerm, true);
+    ghost dRight = lemmaDirectConstCutAndLatch(&st, &cut, &latch, 0, kTerm, false);
+    rc = verifyDirectConstConcrete(kTerm);
+    if rc != 0 { return rc; };
+    // Scratch construction preserves live local 0 and local 1
+    ghost q0 = IntKeyQuery { key: 0 };
+    maxL = computeMaxLocalFor(&work, &q0);
+    if maxL < 4 { return 4; };
+    step0 = ExecutionStep::ApplyFresh { local: maxL, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [ValueRef::Local { local: 0 }] };
+    res = executeScratchOneFor(work, &step0, &q0);
+    affirm lookupLocal(res.state.locals, 0) === lookupLocal(st.locals, 0);
+    if !(lookupLocal(&res.state.locals, 0) is ValueLookup::Found) { return 5; };
+    if (lookupLocal(&res.state.locals, 0) as ValueLookup::Found).term != 11 { return 6; };
+    return 0;
+};
+
+fn verifyRetryTransitionsControl(survivors: &List<InferGoal>) -> Int [{
+    affirm size(survivors) = 3;
+}] [{ affirm return = 0; }] {
+    dropped = [1];
+    uOut = ValidationOutcome::Unproved { block: 0, step: -1, hints: noLimitHints() };
+    vOut = ValidationOutcome::Valid;
+    if uOut is ValidationOutcome::Valid { return 1; };
+    if !(vOut is ValidationOutcome::Valid) { return 2; };
+    // Case 1: dropped > 0 -> retry without publishing
+    r1 = loopRetryNext(clone(survivors), &dropped, &uOut);
+    affirm r1.publish === false;
+    affirm r1.failed === false;
+    // Case 2: nondropping failure with survivors > 0 -> separate fallback clears all survivors, does not fail yet
+    let noDrop: List<Int> = [];
+    r2 = loopRetryNext(clone(survivors), &noDrop, &uOut);
+    affirm r2.publish === false;
+    affirm r2.failed === false;
+    affirm size(r2.survivors) = 0;
+    // Case 3: nondropping failure with 0 survivors -> failed = true, publish = false
+    let emptySurv: List<InferGoal> = [];
+    r3 = loopRetryNext(emptySurv, &noDrop, &uOut);
+    affirm r3.publish === false;
+    affirm r3.failed === true;
+    // Case 4: Valid with 0 dropped -> publish = true
+    r4 = loopRetryNext(clone(survivors), &noDrop, &vOut);
+    affirm r4.publish === true;
+    affirm r4.failed === false;
+    return 0;
+};
+
+fn verifyFilterAndRetryControl() -> Int {
+    s0 = InferSubject { local: Option::Some { value: 0 }, isSize: false, temp: 0, term: 10 };
+    s1 = InferSubject { local: Option::Some { value: 1 }, isSize: false, temp: 0, term: 11 };
+    s2 = InferSubject { local: Option::Some { value: 2 }, isSize: false, temp: 0, term: 12 };
+    g0 = makeConstBoundGoal(&s0, 10, false);
+    g1 = makeConstBoundGoal(&s1, 11, false);
+    g2 = makeConstBoundGoal(&s2, 12, true);
+    survivors = [clone(g0), clone(g1), clone(g2)];
+    dropped = [1];
+    ghost q0 = IntKeyQuery { key: 0 };
+    ghost q2 = IntKeyQuery { key: 2 };
+    kept0 = withoutCandidatesFor(&survivors, &dropped, &q0);
+    kept2 = withoutCandidatesFor(&survivors, &dropped, &q2);
+    if size(&kept0) != 2 { return 10; };
+    if get(&kept0, 0).right != 10 { return 11; };
+    if get(&kept2, 1).left != 12 { return 12; };
+    ghost cq = CandStepQuery { cand: 0, step: 0 };
+    cs = candidateStepsFor(&survivors, &cq);
+    if size(&cs.ends) != 3 || get(&cs.ends, 0) != 1 || get(&cs.ends, 1) != 2 || get(&cs.ends, 2) != 3 { return 13; };
+    if size(&cs.assumes) != 3 || size(&cs.checks) != 3 { return 15; };
+    rcSym = verifySymbolicCandSteps(&survivors, 1, 0);
+    if rcSym != 0 { return 16; };
+    sl = stepRange(&cs.checks, 1, 3);
+    if size(&sl) != 2 { return 14; };
+    return verifyRetryTransitionsControl(&survivors);
+};
+
+fn runLoopGraph(mode: LoopVariantMode, bodySteps: List<ExecutionStep>, guardRel: ValidatorRelation, guardL: ValueRef, guardR: ValueRef, varRef: ValueRef, otherRef: ValueRef, zeroRef: ValueRef, initCtx: ValidatorContext, initLocs: HashMap<Int, Int>, withContinue: Bool, withBreak: Bool) -> ValidationOutcome {
+    // Block 0: loop header -> body=1, exit=3
+    // Block 1: body (optional branch to continue=2 or break=3) -> jump 0
+    // Block 3: exit -> Done
+    let b1End: ExecutionEnd = ExecutionEnd::Jump { target: 0 };
+    let blocks: List<ExecutionBlock> = [];
+    if withContinue {
+        blocks.push(ExecutionBlock {
+            id: 0,
+            steps: [],
+            end: ExecutionEnd::Loop {
+                relation: guardRel, left: guardL, right: guardR, orTests: [],
+                variant: varRef, variantMode: mode, variantOther: otherRef, zero: zeroRef,
+                variantTest: Option::None, havoc: [0], checks: [], assumptions: [], measureSteps: [],
+                region: [0, 1, 2], body: 1, exit: 3,
+            },
+        });
+        blocks.push(ExecutionBlock {
+            id: 1,
+            steps: clone(bodySteps),
+            end: ExecutionEnd::Branch { yes: 2, yesSteps: [], no: 0, noSteps: [] },
+        });
+        blocks.push(ExecutionBlock {
+            id: 2,
+            steps: [],
+            end: ExecutionEnd::Jump { target: 0 },
+        });
+        blocks.push(ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done });
+    } else if withBreak {
+        blocks.push(ExecutionBlock {
+            id: 0,
+            steps: [],
+            end: ExecutionEnd::Loop {
+                relation: guardRel, left: guardL, right: guardR, orTests: [],
+                variant: varRef, variantMode: mode, variantOther: otherRef, zero: zeroRef,
+                variantTest: Option::None, havoc: [0], checks: [], assumptions: [], measureSteps: [],
+                region: [0, 1, 2], body: 1, exit: 3,
+            },
+        });
+        // Break branch jumps straight to exit 3 without decreasing variant!
+        blocks.push(ExecutionBlock {
+            id: 1,
+            steps: [],
+            end: ExecutionEnd::Branch { yes: 3, yesSteps: [], no: 2, noSteps: [] },
+        });
+        blocks.push(ExecutionBlock { id: 2, steps: bodySteps, end: ExecutionEnd::Jump { target: 0 } });
+        blocks.push(ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done });
+    } else {
+        blocks.push(ExecutionBlock {
+            id: 0,
+            steps: [],
+            end: ExecutionEnd::Loop {
+                relation: guardRel, left: guardL, right: guardR, orTests: [],
+                variant: varRef, variantMode: mode, variantOther: otherRef, zero: zeroRef,
+                variantTest: Option::None, havoc: [0], checks: [], assumptions: [], measureSteps: [],
+                region: [0, 1], body: 1, exit: 3,
+            },
+        });
+        blocks.push(ExecutionBlock { id: 1, steps: bodySteps, end: b1End });
+        blocks.push(ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done });
+    };
+    st = ExecutionState { context: initCtx, locals: initLocs, templates: noTemplates(), alloc: TermAllocator { hostLimit: 20, nextTerm: 20 }, localLimit: 4 };
+    return validateExecution(&blocks, 0, &st).outcome;
+};
+
+fn verifyLoopExecutionControls() -> Int {
+    ctx = emptyContext();
+    ctx.constants.push(ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(0) });
+    ctx.constants.push(ConstantTerm { id: 2, kind: ConstantKind::IntConst, value: viSmall(1) });
+    ctx.constants.push(ConstantTerm { id: 3, kind: ConstantKind::IntConst, value: viSmall(10) });
+    locs = bindLocal(bindLocal(emptyIntMap(), 0, 3), 1, 3);
+    decStep = [ExecutionStep::ApplyFresh { local: 0, function: fnBuiltin(ValidatorBuiltin::Sub), arguments: [ValueRef::Local { local: 0 }, ValueRef::Term { term: 2 }] }];
+    incStep = [ExecutionStep::ApplyFresh { local: 0, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [ValueRef::Local { local: 0 }, ValueRef::Term { term: 2 }] }];
+
+    // 1. CountingDown valid with continue latch
+    o1 = runLoopGraph(LoopVariantMode::CountingDown, clone(decStep), ValidatorRelation::Less, ValueRef::Term { term: 1 }, ValueRef::Local { local: 0 }, ValueRef::Local { local: 0 }, ValueRef::Term { term: 1 }, ValueRef::Term { term: 1 }, clone(ctx), clone(locs), true, false);
+    if !(o1 is ValidationOutcome::Valid) { return 21; };
+
+    // 2. CountingDown non-decreasing rejected (Unproved)
+    o2 = runLoopGraph(LoopVariantMode::CountingDown, clone(incStep), ValidatorRelation::Less, ValueRef::Term { term: 1 }, ValueRef::Local { local: 0 }, ValueRef::Local { local: 0 }, ValueRef::Term { term: 1 }, ValueRef::Term { term: 1 }, clone(ctx), clone(locs), false, false);
+    if !(o2 is ValidationOutcome::Unproved) { return 22; };
+
+    // 3. break exits without needing decrease on the break arm (body latch still decreases)
+    o3 = runLoopGraph(LoopVariantMode::CountingDown, clone(decStep), ValidatorRelation::Less, ValueRef::Term { term: 1 }, ValueRef::Local { local: 0 }, ValueRef::Local { local: 0 }, ValueRef::Term { term: 1 }, ValueRef::Term { term: 1 }, clone(ctx), clone(locs), false, true);
+    if !(o3 is ValidationOutcome::Valid) { return 23; };
+
+    // 4. CountingUp valid (local 0 increases toward stable upper endpoint local 1)
+    locsUp = bindLocal(bindLocal(emptyIntMap(), 0, 1), 1, 3);
+    o4 = runLoopGraph(LoopVariantMode::CountingUp, clone(incStep), ValidatorRelation::Less, ValueRef::Local { local: 0 }, ValueRef::Local { local: 1 }, ValueRef::Local { local: 0 }, ValueRef::Local { local: 1 }, ValueRef::Term { term: 1 }, clone(ctx), clone(locsUp), false, false);
+    if !(o4 is ValidationOutcome::Valid) { return 24; };
+
+    // 5. CountingUp with unstable upper endpoint (local 1 mutated in body!) rejected (Unproved)
+    unstableSteps = [
+        ExecutionStep::ApplyFresh { local: 0, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [ValueRef::Local { local: 0 }, ValueRef::Term { term: 2 }] },
+        ExecutionStep::ApplyFresh { local: 1, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [ValueRef::Local { local: 1 }, ValueRef::Term { term: 2 }] },
+    ];
+    o5 = runLoopGraph(LoopVariantMode::CountingUp, unstableSteps, ValidatorRelation::Less, ValueRef::Local { local: 0 }, ValueRef::Local { local: 1 }, ValueRef::Local { local: 0 }, ValueRef::Local { local: 1 }, ValueRef::Term { term: 1 }, clone(ctx), clone(locsUp), false, false);
+    if !(o5 is ValidationOutcome::Unproved) { return 25; };
+
+    // 6. StructuralParts (negative + positive) vs MayDiverge
+    o6a = runLoopGraph(LoopVariantMode::StructuralParts, [], ValidatorRelation::Less, ValueRef::Term { term: 1 }, ValueRef::Local { local: 0 }, ValueRef::Local { local: 0 }, ValueRef::Term { term: 1 }, ValueRef::Term { term: 1 }, clone(ctx), clone(locs), false, false);
+    if !(o6a is ValidationOutcome::Unproved) { return 26; };
+    ctxStruct = clone(ctx);
+    ctxStruct.fieldFunctions.push(100);
+    fieldStep = [ExecutionStep::ApplyFresh { local: 0, function: fnSymbol(100), arguments: [ValueRef::Local { local: 0 }] }];
+    o6Pos = runLoopGraph(LoopVariantMode::StructuralParts, fieldStep, ValidatorRelation::Less, ValueRef::Term { term: 1 }, ValueRef::Local { local: 0 }, ValueRef::Local { local: 0 }, ValueRef::Term { term: 1 }, ValueRef::Term { term: 1 }, ctxStruct, clone(locs), false, false);
+    if !(o6Pos is ValidationOutcome::Valid) { return 29; };
+    o6b = runLoopGraph(LoopVariantMode::MayDiverge, [], ValidatorRelation::Less, ValueRef::Term { term: 1 }, ValueRef::Local { local: 0 }, ValueRef::Local { local: 0 }, ValueRef::Term { term: 1 }, ValueRef::Term { term: 1 }, clone(ctx), clone(locs), false, false);
+    if !(o6b is ValidationOutcome::Valid) { return 27; };
+
+    // 7. Unreachable-body shortcut: guard 10 < 0 is contradictory -> Valid even with non-decreasing body
+    o7 = runLoopGraph(LoopVariantMode::CountingDown, clone(incStep), ValidatorRelation::Less, ValueRef::Term { term: 3 }, ValueRef::Term { term: 1 }, ValueRef::Local { local: 0 }, ValueRef::Term { term: 1 }, ValueRef::Term { term: 1 }, clone(ctx), clone(locs), false, false);
+    if !(o7 is ValidationOutcome::Valid) { return 28; };
+
+    // 8. ExecutionEnd::LoopCfg: valid decreasing loop + unreachable-body shortcut
+    cfgBlocksOk = [
+        ExecutionBlock {
+            id: 0,
+            steps: [],
+            end: ExecutionEnd::LoopCfg {
+                testEntry: 1, body: 2, exit: 3,
+                variant: ValueRef::Local { local: 0 }, variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 }, zero: ValueRef::Term { term: 1 },
+                havoc: [0], checks: [], assumptions: [], measureSteps: [],
+                region: [0, 1, 2],
+            },
+        },
+        ExecutionBlock {
+            id: 1,
+            steps: [],
+            end: ExecutionEnd::Branch {
+                yes: 2,
+                yesSteps: [ExecutionStep::Assume { relation: ValidatorRelation::Less, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 0 } }],
+                no: 3,
+                noSteps: [ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Local { local: 0 }, right: ValueRef::Term { term: 1 } }],
+            },
+        },
+        ExecutionBlock { id: 2, steps: clone(decStep), end: ExecutionEnd::Jump { target: 0 } },
+        ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
+    ];
+    stCfg = ExecutionState { context: clone(ctx), locals: clone(locs), templates: noTemplates(), alloc: TermAllocator { hostLimit: 20, nextTerm: 20 }, localLimit: 4 };
+    o8a = validateExecution(&cfgBlocksOk, 0, &stCfg).outcome;
+    if !(o8a is ValidationOutcome::Valid) { return 30; };
+
+    cfgBlocksUnreach = [
+        ExecutionBlock {
+            id: 0,
+            steps: [],
+            end: ExecutionEnd::LoopCfg {
+                testEntry: 1, body: 2, exit: 3,
+                variant: ValueRef::Local { local: 0 }, variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 }, zero: ValueRef::Term { term: 1 },
+                havoc: [0], checks: [], assumptions: [], measureSteps: [],
+                region: [0, 1, 2],
+            },
+        },
+        ExecutionBlock {
+            id: 1,
+            steps: [],
+            end: ExecutionEnd::Branch {
+                yes: 2,
+                yesSteps: [ExecutionStep::Assume { relation: ValidatorRelation::Less, left: ValueRef::Term { term: 3 }, right: ValueRef::Term { term: 1 } }],
+                no: 3,
+                noSteps: [],
+            },
+        },
+        ExecutionBlock { id: 2, steps: clone(incStep), end: ExecutionEnd::Jump { target: 0 } },
+        ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
+    ];
+    o8b = validateExecution(&cfgBlocksUnreach, 0, &stCfg).outcome;
+    if !(o8b is ValidationOutcome::Valid) { return 37; };
+
+    return 0;
+};
+
+r1 = verifyDirectConstAndScratchControl();
+if r1 != 0 { return r1; };
+r2 = verifyFilterAndRetryControl();
+if r2 != 0 { return r2; };
+r3 = verifyLoopExecutionControls();
+if r3 != 0 { return r3; };
+return 0;
