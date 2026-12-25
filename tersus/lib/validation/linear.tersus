@@ -1,9 +1,9 @@
-import validation::context { canonicalContext, canonicalFacts, integerValueIn };
+import validation::context { canonicalContext, integerValueIn };
 import std::multimap::multimap { MultiMap };
 import validation::differences { semanticFacts };
 import data::validator::validator { ApplicationTerm, ConstantKind, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, isBuiltinFn, isLinearArithBuiltin };
 import validation::model { IntegerLookup, LinFact, LinPivot, LinTerm };
-import validation::relations { canonicalIn, hasEquality, leastClasses };
+import validation::relations { applicationFactsWithConstructors, canonicalIn, hasEquality, leastClasses };
 import validation::valint { viAdd, viEq, viFloorDiv, viFloorMod, viGcd, viGe, viGt, viHashKey, viIsNeg, viIsPos, viIsZero, viLimbCount, viLt, viMul, viNeg, viNegOne, viOne, viSmall, viSub, viZero };
 
 fn linCoeffIndex(terms: &List<LinTerm>, term: Int) -> Int {
@@ -122,6 +122,99 @@ fn linFact2(t1: Int, c1: Int, t2: Int, c2: Int, bound: ValInt) -> LinFact {
     return LinFact { terms: terms, bound: bound };
 };
 
+fn linPushEq(facts: &mut List<LinFact>, a: Int, b: Int) -> Int writes(facts) {
+    (*facts).push(linFact2(a, 1, b, -1, viZero()));
+    (*facts).push(linFact2(a, -1, b, 1, viZero()));
+    return 0;
+};
+
+fn linModSumY(context: &ValidatorContext, valueClasses: &HashMap<Int, Int>, appId: Int, otherId: Int, ry: Int, b: Int, divisor: &ValInt, negDiv: &ValInt, facts: &mut List<LinFact>) -> Int writes(facts) {
+    for modYPosition in 0..size(context.applications) {
+        modY = get(context.applications, modYPosition);
+        if isBuiltinFn(modY.function, ValidatorBuiltin::Mod) && size(modY.arguments) = 2 {
+            if hasEquality(context.equalities, get(modY.arguments, 0), ry) && hasEquality(context.equalities, get(modY.arguments, 1), b) {
+                t = linAddSmall(linAddSmall(linAddSmall([], appId, 1), otherId, -1), modY.id, -1);
+                (*facts).push(LinFact { terms: t, bound: viZero() });
+                t = linAddSmall(linAddSmall(linAddSmall([], appId, -1), otherId, 1), modY.id, 1);
+                (*facts).push(LinFact { terms: t, bound: clone(divisor) });
+                kvx = integerValueIn(valueClasses, context.constants, otherId);
+                kvy = integerValueIn(valueClasses, context.constants, modY.id);
+                if kvx is IntegerLookup::Found && kvy is IntegerLookup::Found {
+                    sumKv = viAdd((kvx as IntegerLookup::Found).value, (kvy as IntegerLookup::Found).value);
+                    if viGe(&sumKv, divisor) {
+                        t = linAddSmall(linAddSmall(linAddSmall([], appId, 1), otherId, -1), modY.id, -1);
+                        (*facts).push(LinFact { terms: t, bound: clone(negDiv) });
+                    };
+                    if viLt(&sumKv, divisor) {
+                        t = linAddSmall(linAddSmall(linAddSmall([], appId, -1), otherId, 1), modY.id, 1);
+                        (*facts).push(LinFact { terms: t, bound: viZero() });
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn linModShift(context: &ValidatorContext, valueClasses: &HashMap<Int, Int>, appId: Int, otherId: Int, x: Int, kTerm: Int, xTerm: Int, divisor: &ValInt, facts: &mut List<LinFact>) -> Int writes(facts) {
+    kv = integerValueIn(valueClasses, context.constants, kTerm);
+    if kv is IntegerLookup::Found {
+        remKv = viFloorMod((kv as IntegerLookup::Found).value, divisor);
+        if viIsZero(&remKv) && hasEquality(context.equalities, xTerm, x) {
+            linPushEq(facts, appId, otherId);
+        };
+    };
+    return 0;
+};
+
+fn linModFacts(context: &ValidatorContext, valueClasses: &HashMap<Int, Int>, appId: Int, a: Int, b: Int, facts: &mut List<LinFact>) -> Int writes(facts) {
+    one = viOne();
+    bv = integerValueIn(valueClasses, context.constants, b);
+    if !(bv is IntegerLookup::Found) { return 0; };
+    divisor = (bv as IntegerLookup::Found).value;
+    negDiv = viNeg(&divisor);
+    if viIsPos(&divisor) {
+        (*facts).push(linFact2(appId, 1, appId, 0, viSub(&divisor, &one)));
+        (*facts).push(linFact2(appId, -1, appId, 0, viZero()));
+    };
+    if viIsNeg(&divisor) {
+        (*facts).push(linFact2(appId, 1, appId, 0, viZero()));
+        (*facts).push(linFact2(appId, -1, appId, 0, viSub(&negDiv, &one)));
+    };
+    if viIsZero(&divisor) { return 0; };
+    for otherPosition in 0..size(context.applications) {
+        other = get(context.applications, otherPosition);
+        if size(other.arguments) = 2 {
+            if isBuiltinFn(other.function, ValidatorBuiltin::Div) && hasEquality(context.equalities, get(other.arguments, 0), a) && hasEquality(context.equalities, get(other.arguments, 1), b) {
+                t = linAddSmall(linAddTerm(linAddSmall([], a, 1), other.id, &negDiv), appId, -1);
+                (*facts).push(LinFact { terms: t, bound: viZero() });
+                t = linAddSmall(linAddTerm(linAddSmall([], a, -1), other.id, &divisor), appId, 1);
+                (*facts).push(LinFact { terms: t, bound: viZero() });
+            };
+            if viIsPos(&divisor) && isBuiltinFn(other.function, ValidatorBuiltin::Mod) && hasEquality(context.equalities, get(other.arguments, 1), b) {
+                x = get(other.arguments, 0);
+                for sumAppPosition in 0..size(context.applications) {
+                    sumApp = get(context.applications, sumAppPosition);
+                    if size(sumApp.arguments) = 2 && hasEquality(context.equalities, sumApp.id, a) {
+                        s0 = get(sumApp.arguments, 0);
+                        s1 = get(sumApp.arguments, 1);
+                        if isBuiltinFn(sumApp.function, ValidatorBuiltin::Add) {
+                            if hasEquality(context.equalities, s0, x) { linModSumY(context, valueClasses, appId, other.id, s1, b, &divisor, &negDiv, facts); };
+                            if hasEquality(context.equalities, s1, x) { linModSumY(context, valueClasses, appId, other.id, s0, b, &divisor, &negDiv, facts); };
+                            linModShift(context, valueClasses, appId, other.id, x, s1, s0, &divisor, facts);
+                            linModShift(context, valueClasses, appId, other.id, x, s0, s1, &divisor, facts);
+                        };
+                        if isBuiltinFn(sumApp.function, ValidatorBuiltin::Sub) {
+                            linModShift(context, valueClasses, appId, other.id, x, s1, s0, &divisor, facts);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
 fn linFacts(context: &ValidatorContext) -> List<LinFact> {
     needValClasses = false;
     for appPosition in 0..size(context.applications) {
@@ -212,199 +305,7 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                     };
                 };
             };
-            if isBuiltinFn(app.function, ValidatorBuiltin::Mod) {
-                bv = integerValueIn(valueClasses, context.constants, b);
-                if bv is IntegerLookup::Found {
-                    divisor = (bv as IntegerLookup::Found).value;
-                    negDiv = viNeg(&divisor);
-                    if viIsPos(&divisor) {
-                        facts.push(linFact2(app.id, 1, app.id, 0, viSub(&divisor, &one)));
-                        facts.push(linFact2(app.id, -1, app.id, 0, viZero()));
-                    };
-                    if viIsNeg(&divisor) {
-                        facts.push(linFact2(app.id, 1, app.id, 0, viZero()));
-                        facts.push(linFact2(app.id, -1, app.id, 0, viSub(&negDiv, &one)));
-                    };
-                    if !viIsZero(&divisor) {
-                        for otherPosition in 0..size(context.applications) {
-                            other = get(context.applications, otherPosition);
-                            if isBuiltinFn(other.function, ValidatorBuiltin::Div) {
-                                if size(other.arguments) = 2 {
-                                    if hasEquality(context.equalities, get(other.arguments, 0), a) {
-                                        if hasEquality(context.equalities, get(other.arguments, 1), b) {
-                                            t = linAddSmall([], a, 1);
-                                            t = linAddTerm(t, other.id, &negDiv);
-                                            t = linAddSmall(t, app.id, -1);
-                                            facts.push(LinFact { terms: t, bound: viZero() });
-                                            t = linAddSmall([], a, -1);
-                                            t = linAddTerm(t, other.id, &divisor);
-                                            t = linAddSmall(t, app.id, 1);
-                                            facts.push(LinFact { terms: t, bound: viZero() });
-                                        };
-                                    };
-                                };
-                            };
-                            if viIsPos(&divisor) {
-                                if isBuiltinFn(other.function, ValidatorBuiltin::Mod) {
-                                    if size(other.arguments) = 2 {
-                                        if hasEquality(context.equalities, get(other.arguments, 1), b) {
-                                            x = get(other.arguments, 0);
-                                            for sumAppPosition in 0..size(context.applications) {
-                                                sumApp = get(context.applications, sumAppPosition);
-                                                if isBuiltinFn(sumApp.function, ValidatorBuiltin::Add) {
-                                                    if size(sumApp.arguments) = 2 {
-                                                        if hasEquality(context.equalities, sumApp.id, a) {
-                                                            if hasEquality(context.equalities, get(sumApp.arguments, 0), x) {
-                                                                ry = get(sumApp.arguments, 1);
-                                                                for modYPosition in 0..size(context.applications) {
-                                                                    modY = get(context.applications, modYPosition);
-                                                                    if isBuiltinFn(modY.function, ValidatorBuiltin::Mod) {
-                                                                        if size(modY.arguments) = 2 {
-                                                                            if hasEquality(context.equalities, get(modY.arguments, 0), ry) {
-                                                                                if hasEquality(context.equalities, get(modY.arguments, 1), b) {
-                                                                                    t = linAddSmall([], app.id, 1);
-                                                                                    t = linAddSmall(t, other.id, -1);
-                                                                                    t = linAddSmall(t, modY.id, -1);
-                                                                                    facts.push(LinFact { terms: t, bound: viZero() });
-                                                                                    t = linAddSmall([], app.id, -1);
-                                                                                    t = linAddSmall(t, other.id, 1);
-                                                                                    t = linAddSmall(t, modY.id, 1);
-                                                                                    facts.push(LinFact { terms: t, bound: clone(divisor) });
-                                                                                    kvx = integerValueIn(valueClasses, context.constants, other.id);
-                                                                                    kvy = integerValueIn(valueClasses, context.constants, modY.id);
-                                                                                    if kvx is IntegerLookup::Found {
-                                                                                        if kvy is IntegerLookup::Found {
-                                                                                            sumKv = viAdd((kvx as IntegerLookup::Found).value, (kvy as IntegerLookup::Found).value);
-                                                                                            if viGe(&sumKv, &divisor) {
-                                                                                                t = linAddSmall([], app.id, 1);
-                                                                                                t = linAddSmall(t, other.id, -1);
-                                                                                                t = linAddSmall(t, modY.id, -1);
-                                                                                                facts.push(LinFact { terms: t, bound: clone(negDiv) });
-                                                                                            };
-                                                                                            if viLt(&sumKv, &divisor) {
-                                                                                                t = linAddSmall([], app.id, -1);
-                                                                                                t = linAddSmall(t, other.id, 1);
-                                                                                                t = linAddSmall(t, modY.id, 1);
-                                                                                                facts.push(LinFact { terms: t, bound: viZero() });
-                                                                                            };
-                                                                                        };
-                                                                                    };
-                                                                                };
-                                                                            };
-                                                                        };
-                                                                    };
-                                                                };
-                                                            };
-                                                            if hasEquality(context.equalities, get(sumApp.arguments, 1), x) {
-                                                                ry = get(sumApp.arguments, 0);
-                                                                for modYPosition in 0..size(context.applications) {
-                                                                    modY = get(context.applications, modYPosition);
-                                                                    if isBuiltinFn(modY.function, ValidatorBuiltin::Mod) {
-                                                                        if size(modY.arguments) = 2 {
-                                                                            if hasEquality(context.equalities, get(modY.arguments, 0), ry) {
-                                                                                if hasEquality(context.equalities, get(modY.arguments, 1), b) {
-                                                                                    t = linAddSmall([], app.id, 1);
-                                                                                    t = linAddSmall(t, other.id, -1);
-                                                                                    t = linAddSmall(t, modY.id, -1);
-                                                                                    facts.push(LinFact { terms: t, bound: viZero() });
-                                                                                    t = linAddSmall([], app.id, -1);
-                                                                                    t = linAddSmall(t, other.id, 1);
-                                                                                    t = linAddSmall(t, modY.id, 1);
-                                                                                    facts.push(LinFact { terms: t, bound: clone(divisor) });
-                                                                                    kvx = integerValueIn(valueClasses, context.constants, other.id);
-                                                                                    kvy = integerValueIn(valueClasses, context.constants, modY.id);
-                                                                                    if kvx is IntegerLookup::Found {
-                                                                                        if kvy is IntegerLookup::Found {
-                                                                                            sumKv = viAdd((kvx as IntegerLookup::Found).value, (kvy as IntegerLookup::Found).value);
-                                                                                            if viGe(&sumKv, &divisor) {
-                                                                                                t = linAddSmall([], app.id, 1);
-                                                                                                t = linAddSmall(t, other.id, -1);
-                                                                                                t = linAddSmall(t, modY.id, -1);
-                                                                                                facts.push(LinFact { terms: t, bound: clone(negDiv) });
-                                                                                            };
-                                                                                            if viLt(&sumKv, &divisor) {
-                                                                                                t = linAddSmall([], app.id, -1);
-                                                                                                t = linAddSmall(t, other.id, 1);
-                                                                                                t = linAddSmall(t, modY.id, 1);
-                                                                                                facts.push(LinFact { terms: t, bound: viZero() });
-                                                                                            };
-                                                                                        };
-                                                                                    };
-                                                                                };
-                                                                            };
-                                                                        };
-                                                                    };
-                                                                };
-                                                            };
-                                                        };
-                                                    };
-                                                };
-                                                if isBuiltinFn(sumApp.function, ValidatorBuiltin::Sub) {
-                                                    if size(sumApp.arguments) = 2 {
-                                                        if hasEquality(context.equalities, sumApp.id, a) {
-                                                            kv = integerValueIn(valueClasses, context.constants, get(sumApp.arguments, 1));
-                                                            if kv is IntegerLookup::Found {
-                                                                remKv = viFloorMod((kv as IntegerLookup::Found).value, &divisor);
-                                                                if viIsZero(&remKv) {
-                                                                    if hasEquality(context.equalities, get(sumApp.arguments, 0), x) {
-                                                                        t = linAddSmall([], app.id, 1);
-                                                                        t = linAddSmall(t, other.id, -1);
-                                                                        facts.push(LinFact { terms: t, bound: viZero() });
-                                                                        t = linAddSmall([], app.id, -1);
-                                                                        t = linAddSmall(t, other.id, 1);
-                                                                        facts.push(LinFact { terms: t, bound: viZero() });
-                                                                    };
-                                                                };
-                                                            };
-                                                        };
-                                                    };
-                                                };
-                                            };
-                                            for sumAppPosition in 0..size(context.applications) {
-                                                sumApp = get(context.applications, sumAppPosition);
-                                                if isBuiltinFn(sumApp.function, ValidatorBuiltin::Add) {
-                                                    if size(sumApp.arguments) = 2 {
-                                                        if hasEquality(context.equalities, sumApp.id, a) {
-                                                            kv = integerValueIn(valueClasses, context.constants, get(sumApp.arguments, 1));
-                                                            if kv is IntegerLookup::Found {
-                                                                remKv = viFloorMod((kv as IntegerLookup::Found).value, &divisor);
-                                                                if viIsZero(&remKv) {
-                                                                    if hasEquality(context.equalities, get(sumApp.arguments, 0), x) {
-                                                                        t = linAddSmall([], app.id, 1);
-                                                                        t = linAddSmall(t, other.id, -1);
-                                                                        facts.push(LinFact { terms: t, bound: viZero() });
-                                                                        t = linAddSmall([], app.id, -1);
-                                                                        t = linAddSmall(t, other.id, 1);
-                                                                        facts.push(LinFact { terms: t, bound: viZero() });
-                                                                    };
-                                                                };
-                                                            };
-                                                            kv = integerValueIn(valueClasses, context.constants, get(sumApp.arguments, 0));
-                                                            if kv is IntegerLookup::Found {
-                                                                remKv = viFloorMod((kv as IntegerLookup::Found).value, &divisor);
-                                                                if viIsZero(&remKv) {
-                                                                    if hasEquality(context.equalities, get(sumApp.arguments, 1), x) {
-                                                                        t = linAddSmall([], app.id, 1);
-                                                                        t = linAddSmall(t, other.id, -1);
-                                                                        facts.push(LinFact { terms: t, bound: viZero() });
-                                                                        t = linAddSmall([], app.id, -1);
-                                                                        t = linAddSmall(t, other.id, 1);
-                                                                        facts.push(LinFact { terms: t, bound: viZero() });
-                                                                    };
-                                                                };
-                                                            };
-                                                        };
-                                                    };
-                                                };
-                                            };
-                                        };
-                                    };
-                                };
-                            };
-                        };
-                    };
-                };
-            };
+            if isBuiltinFn(app.function, ValidatorBuiltin::Mod) { linModFacts(context, &valueClasses, app.id, a, b, &mut facts); };
             if isBuiltinFn(app.function, ValidatorBuiltin::Mul) {
                 av = integerValueIn(valueClasses, context.constants, a);
                 if av is IntegerLookup::Found {
@@ -780,7 +681,7 @@ fn joinRelevantMut(relevant: &mut HashSet<Int>, constantIds: &HashSet<Int>, a: I
 
 fn linearEntails(context: &ValidatorContext, left: Int, right: Int, bound: Int) -> Bool {
     b = viSmall(bound);
-    return linearEntailsInVal(context, leastClasses(canonicalFacts(context)), left, right, &b);
+    return linearEntailsInVal(context, leastClasses(applicationFactsWithConstructors(semanticFacts(context.equalities, context.applications, context.constants), context.applications, context.constructorFunctions, context.constructorFields)), left, right, &b);
 };
 
 fn linearEntailsIn(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int, bound: Int) -> Bool {

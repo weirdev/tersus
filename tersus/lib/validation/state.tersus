@@ -1,5 +1,5 @@
-import std::map { mapEntryOf, ghostEntrySet, ghostEntryPush, ghostEntryPop, ghostEntrySwapPop, lemmaMapKey, lemmaMapInsertFrame, lemmaMapRemoveFrame };
-import validation::context { IntKeyQuery };
+import std::map { mapEntryOf, mapEntryOfRaw, firstEquivMatch, lastEquivMatch, lemmaEquivFound, ghostEntrySet, ghostEntryPush, ghostEntryPop, ghostEntrySwapPop, lemmaMapKey, lemmaMapInsertFrame, lemmaMapRemoveFrame };
+import validation::context { GhostLen, IntKeyQuery };
 import validation::execution { localGoal };
 import data::validator::validator { ConstantKind, ExecutionState, ExecutionStep, ForallTemplate, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef };
 import validation::model { ArgumentsLookup, FactIndex, IntegerLookup, MergePair, NegatedRelation, TrailEntry, ValidatorGoal, ValueLookup };
@@ -80,6 +80,47 @@ ghost fn lemmaBindLocalLookup(locals: &HashMap<Int, Int>, after: &HashMap<Int, I
     return 0;
 };
 
+ghost fn lemmaMapInsertMono(k: Int, q: Int, oldQ: ValueLookup, newQ: ValueLookup, newK: ValueLookup, v: Int) -> Int [{
+    affirm newK === ValueLookup::Found { term: v };
+    affirm q = k => newQ === newK;
+    affirm q != k => newQ === oldQ;
+}] [{
+    affirm oldQ !== ValueLookup::Missing => newQ !== ValueLookup::Missing;
+}] {
+    if q = k { return 0; };
+    return 0;
+};
+
+fn mapInsertIntFor(m: &mut HashMap<Int, Int>, k: Int, v: Int, ghost query: &IntKeyQuery) -> Int writes(m) [{ }] [{
+    affirm lookupLocal(*m, k) === ValueLookup::Found { term: v };
+    affirm query.key != k => lookupLocal(*m, query.key) === lookupLocal(old(*m), query.key);
+    affirm lookupLocal(old(*m), query.key) !== ValueLookup::Missing => lookupLocal(*m, query.key) !== ValueLookup::Missing;
+}] {
+    ghost prev = ghostCloneLocalMap(m);
+    ghost oldQ = ghostLookupLocal(&prev, query.key);
+    ghost d0 = lemmaMapKey(&prev, &k);
+    (*m).insert(k, v);
+    ghost d1 = lemmaMapKey(m, &k);
+    ghost rk = ghostLookupLocal(m, k);
+    ghost df = lemmaBindLocalLookup(&prev, m, k, v, query.key);
+    ghost newQ = ghostLookupLocal(m, query.key);
+    ghost dm = lemmaMapInsertMono(k, query.key, oldQ, newQ, rk, v);
+    return 0;
+};
+
+fn mapRemoveIntFor(m: &mut HashMap<Int, Int>, k: Int, ghost query: &IntKeyQuery) -> Int writes(m) [{ }] [{
+    affirm lookupLocal(*m, k) === ValueLookup::Missing;
+    affirm query.key != k => lookupLocal(*m, query.key) === lookupLocal(old(*m), query.key);
+}] {
+    ghost prev = ghostCloneLocalMap(m);
+    ghost d0 = lemmaMapKey(&prev, &k);
+    (*m).remove(&k);
+    ghost d1 = lemmaMapKey(m, &k);
+    ghost ds = lemmaForgetLocalLookup(&prev, m, k, k);
+    ghost df = lemmaForgetLocalLookup(&prev, m, k, query.key);
+    return 0;
+};
+
 ghost fn lemmaForgetLocalLookup(locals: &HashMap<Int, Int>, after: &HashMap<Int, Int>, local: Int, q: Int) -> Int [{
     affirm mapEntryOf(HashMap::entryList(locals), local) = size(HashMap::entryList(locals)) => *HashMap::entryList(after) === *HashMap::entryList(locals);
     affirm mapEntryOf(HashMap::entryList(locals), local) < size(HashMap::entryList(locals)) => mapEntryOf(HashMap::entryList(after), local) = size(HashMap::entryList(after));
@@ -103,40 +144,286 @@ ghost fn lemmaForgetLocalLookup(locals: &HashMap<Int, Int>, after: &HashMap<Int,
     return 0;
 };
 
+fn stepLocal(step: &ExecutionStep) -> ValueLookup [{ }] [{
+    affirm step is ExecutionStep::Assign => return === ValueLookup::Found { term: (step as ExecutionStep::Assign).local };
+    affirm step is ExecutionStep::Apply => return === ValueLookup::Found { term: (step as ExecutionStep::Apply).local };
+    affirm step is ExecutionStep::ApplyFresh => return === ValueLookup::Found { term: (step as ExecutionStep::ApplyFresh).local };
+    affirm step is ExecutionStep::Push => return === ValueLookup::Found { term: (step as ExecutionStep::Push).local };
+    affirm step is ExecutionStep::Last => return === ValueLookup::Found { term: (step as ExecutionStep::Last).local };
+    affirm step is ExecutionStep::Set => return === ValueLookup::Found { term: (step as ExecutionStep::Set).local };
+    affirm step is ExecutionStep::Pop => return === ValueLookup::Found { term: (step as ExecutionStep::Pop).local };
+    affirm step is ExecutionStep::NewArray => return === ValueLookup::Found { term: (step as ExecutionStep::NewArray).local };
+    affirm step is ExecutionStep::Havoc => return === ValueLookup::Found { term: (step as ExecutionStep::Havoc).local };
+}] {
+    if step is ExecutionStep::Assign { return ValueLookup::Found { term: (step as ExecutionStep::Assign).local }; };
+    if step is ExecutionStep::Apply { return ValueLookup::Found { term: (step as ExecutionStep::Apply).local }; };
+    if step is ExecutionStep::ApplyFresh { return ValueLookup::Found { term: (step as ExecutionStep::ApplyFresh).local }; };
+    if step is ExecutionStep::Push { return ValueLookup::Found { term: (step as ExecutionStep::Push).local }; };
+    if step is ExecutionStep::Last { return ValueLookup::Found { term: (step as ExecutionStep::Last).local }; };
+    if step is ExecutionStep::Set { return ValueLookup::Found { term: (step as ExecutionStep::Set).local }; };
+    if step is ExecutionStep::Pop { return ValueLookup::Found { term: (step as ExecutionStep::Pop).local }; };
+    if step is ExecutionStep::NewArray { return ValueLookup::Found { term: (step as ExecutionStep::NewArray).local }; };
+    if step is ExecutionStep::Havoc { return ValueLookup::Found { term: (step as ExecutionStep::Havoc).local }; };
+    return ValueLookup::Missing;
+};
+
 // The local a step binds, if any (a scoped body's steps bind none outside it).
 // A step that binds a local must be here: undoing an arm puts back only these.
-fn stepLocals(step: &ExecutionStep) -> List<Int> {
-    if step is ExecutionStep::Assign { return [(step as ExecutionStep::Assign).local]; };
-    if step is ExecutionStep::Apply { return [(step as ExecutionStep::Apply).local]; };
-    if step is ExecutionStep::ApplyFresh { return [(step as ExecutionStep::ApplyFresh).local]; };
-    if step is ExecutionStep::Push { return [(step as ExecutionStep::Push).local]; };
-    if step is ExecutionStep::Last { return [(step as ExecutionStep::Last).local]; };
-    if step is ExecutionStep::Set { return [(step as ExecutionStep::Set).local]; };
-    if step is ExecutionStep::Pop { return [(step as ExecutionStep::Pop).local]; };
-    if step is ExecutionStep::NewArray { return [(step as ExecutionStep::NewArray).local]; };
-    if step is ExecutionStep::Havoc { return [(step as ExecutionStep::Havoc).local]; };
+fn stepLocals(step: &ExecutionStep) -> List<Int> [{ }] [{
+    affirm size(return) >= 0;
+    affirm size(return) <= 1;
+    affirm stepLocal(step) === ValueLookup::Missing => size(return) = 0;
+    affirm size(return) = 0 => stepLocal(step) === ValueLookup::Missing;
+    affirm size(return) = 1 => stepLocal(step) === ValueLookup::Found { term: get(return, 0) };
+}] {
+    sl = stepLocal(step);
+    if sl is ValueLookup::Found { return [(sl as ValueLookup::Found).term]; };
     return [];
 };
 
-fn assumesForall(steps: &List<ExecutionStep>) -> Bool {
-    for step in steps { if step is ExecutionStep::AssumeForall { return true; }; };
+ghost fn stepBindsLocal(step: &ExecutionStep, q: Int) -> Bool [{ }] [{
+    affirm stepLocal(step) === ValueLookup::Found { term: q } => return === true;
+    affirm return === true => stepLocal(step) === ValueLookup::Found { term: q };
+    affirm return === false => stepLocal(step) !== ValueLookup::Found { term: q };
+    affirm !(stepLocal(step) is ValueLookup::Found) => return === false;
+}] {
+    sl = stepLocal(step);
+    if sl is ValueLookup::Found {
+        if (sl as ValueLookup::Found).term = q { return true; };
+        return false;
+    };
     return false;
 };
 
-fn localEntry(locals: &HashMap<Int, Int>, local: Int) -> TrailEntry {
-    idx = locals.lookupIndex(&local);
-    if idx >= 0 {
-        return TrailEntry { local: local, had: true, term: *locals.valueRefAt(idx), isTemplates: false };
+ghost fn lemmaStepBindsNeq(step: &ExecutionStep, local: Int, q: Int) -> Int [{
+    affirm stepLocal(step) === ValueLookup::Found { term: local };
+}] [{
+    affirm stepBindsLocal(step, q) === false => q != local;
+}] {
+    if q = local { affirm stepLocal(step) === ValueLookup::Found { term: q }; sb = stepBindsLocal(step, q); return 0; };
+    return 0;
+};
+
+ghost fn orBool(a: Bool, b: Bool) -> Bool [{ }] [{
+    affirm a === true => return === true;
+    affirm b === true => return === true;
+    affirm a === false => return === b;
+    affirm b === false => return === a;
+    affirm return === false => a === false;
+}] {
+    if a { return true; };
+    return b;
+};
+
+ghost fn lemmaOrAssoc(a: Bool, b: Bool, c: Bool) -> Int [{ }] [{
+    affirm orBool(orBool(a, b), c) === orBool(a, orBool(b, c));
+}] {
+    ab = orBool(a, b);
+    bc = orBool(b, c);
+    lhs = orBool(ab, c);
+    rhs = orBool(a, bc);
+    if a { return 0; };
+    if b { return 0; };
+    return 0;
+};
+
+ghost fn stepsBindLocalFrom(steps: &List<ExecutionStep>, lo: Int, q: Int) -> Bool [{
+    affirm lo >= 0 && lo <= size(steps);
+}] [{
+    affirm lo = size(steps) => return === false;
+    affirm lo < size(steps) => return === orBool(stepBindsLocal(get(steps, lo), q), stepsBindLocalFrom(steps, lo + 1, q));
+    affirm lo < size(steps) => return === false => stepBindsLocal(get(steps, lo), q) === false;
+    affirm lo < size(steps) => return === false => stepsBindLocalFrom(steps, lo + 1, q) === false;
+}] shrinks size(steps) - lo {
+    if lo = size(steps) { return false; };
+    sb = stepBindsLocal(get(steps, lo), q);
+    rest = stepsBindLocalFrom(steps, lo + 1, q);
+    ob = orBool(sb, rest);
+    if sb { return true; };
+    return rest;
+};
+
+ghost fn trailSpanHasQ(trail: &List<TrailEntry>, lo: Int, hi: Int, q: Int) -> Bool [{
+    affirm lo >= 0 && hi >= lo && hi <= size(trail);
+}] [{
+    affirm lo = hi => return === false;
+    affirm lo < hi => get(trail, lo).isTemplates === false => get(trail, lo).local = q => return === true;
+    affirm lo < hi => get(trail, lo).isTemplates === true => return === trailSpanHasQ(trail, lo + 1, hi, q);
+    affirm lo < hi => get(trail, lo).local != q => return === trailSpanHasQ(trail, lo + 1, hi, q);
+}] shrinks hi - lo {
+    if lo = hi { return false; };
+    e = get(trail, lo);
+    if e.isTemplates { return trailSpanHasQ(trail, lo + 1, hi, q); };
+    if e.local = q { return true; };
+    return trailSpanHasQ(trail, lo + 1, hi, q);
+};
+
+ghost fn trailSpanAllMatch(trail: &List<TrailEntry>, lo: Int, hi: Int, want: TrailEntry, q: Int) -> Bool [{
+    affirm lo >= 0 && hi >= lo && hi <= size(trail);
+}] [{
+    affirm lo = hi => return === true;
+    affirm lo < hi && return === true => get(trail, lo).isTemplates === false && trailSpanAllMatch(trail, lo + 1, hi, want, q) === true;
+    affirm lo < hi && return === true && get(trail, lo).local = q => get(trail, lo).had === want.had && get(trail, lo).term = want.term;
+    affirm lo < hi && get(trail, lo).isTemplates === false && get(trail, lo).local != q && trailSpanAllMatch(trail, lo + 1, hi, want, q) === true => return === true;
+    affirm lo < hi && get(trail, lo).isTemplates === false && get(trail, lo).had === want.had && get(trail, lo).term = want.term && trailSpanAllMatch(trail, lo + 1, hi, want, q) === true => return === true;
+}] shrinks hi - lo {
+    if lo = hi { return true; };
+    e = get(trail, lo);
+    if e.isTemplates { return false; };
+    if e.local = q {
+        if e.had = want.had && e.term = want.term {
+            return trailSpanAllMatch(trail, lo + 1, hi, want, q);
+        };
+        return false;
+    };
+    return trailSpanAllMatch(trail, lo + 1, hi, want, q);
+};
+
+fn assumesForall(steps: &List<ExecutionStep>) -> Bool {
+    for step in steps {
+        if step is ExecutionStep::AssumeForall { return true; };
+    };
+    return false;
+};
+
+fn localEntry(locals: &HashMap<Int, Int>, local: Int) -> TrailEntry [{ }] [{
+    affirm return.local = local;
+    affirm return.isTemplates === false;
+    affirm return.had === false => lookupLocal(locals, local) === ValueLookup::Missing;
+    affirm return.had === true => lookupLocal(locals, local) === ValueLookup::Found { term: return.term };
+    affirm lookupLocal(locals, local) === ValueLookup::Missing => return.had === false;
+    affirm lookupLocal(locals, local) is ValueLookup::Found => return.had === true;
+    affirm lookupLocal(locals, local) is ValueLookup::Found => return.term = (lookupLocal(locals, local) as ValueLookup::Found).term;
+}] {
+    previous = lookupLocal(locals, local);
+    if previous is ValueLookup::Found {
+        return TrailEntry { local: local, had: true, term: (previous as ValueLookup::Found).term, isTemplates: false };
     };
     return TrailEntry { local: local, had: false, term: 0, isTemplates: false };
 };
 
-// What the steps' own locals are bound to before they run, to undo them by
-fn localsBefore(trail: List<TrailEntry>, locals: &HashMap<Int, Int>, steps: &List<ExecutionStep>) -> List<TrailEntry> {
-    out = trail;
-    for step in steps {
-        for local in stepLocals(step) { out.push(localEntry(locals, local)); };
+ghost fn ghostCloneTrail(t: &List<TrailEntry>) -> List<TrailEntry> [{ }] [{
+    affirm return === *t;
+}] {
+    return clone(*t);
+};
+
+ghost fn ghostLocalEntry(locals: &HashMap<Int, Int>, local: Int) -> TrailEntry [{ }] [{
+    affirm return === localEntry(locals, local);
+}] {
+    return localEntry(locals, local);
+};
+
+ghost fn lemmaTrailSpanPush(oldOut: &List<TrailEntry>, newOut: &List<TrailEntry>, lo: Int, entry: TrailEntry, want: TrailEntry, q: Int, step: &ExecutionStep, sb: Bool) -> Int [{
+    affirm lo >= 0;
+    affirm lo <= size(oldOut);
+    affirm size(newOut) = size(oldOut) + 1;
+    affirm get(newOut, size(oldOut)) === entry;
+    affirm forall k where k >= 0, k < size(oldOut): get(newOut, k) === get(oldOut, k);
+    affirm sb === stepBindsLocal(step, q);
+    affirm stepLocal(step) === ValueLookup::Found { term: entry.local };
+    affirm entry.isTemplates === false;
+    affirm entry.local = q => entry === want;
+    affirm trailSpanAllMatch(oldOut, lo, size(oldOut), want, q) === true;
+}] [{
+    affirm trailSpanAllMatch(newOut, lo, size(newOut), want, q) === true;
+    affirm trailSpanHasQ(newOut, lo, size(newOut), q) === orBool(trailSpanHasQ(oldOut, lo, size(oldOut), q), sb);
+}] shrinks size(oldOut) - lo {
+    n = size(oldOut);
+    if lo = n {
+        dNeq = lemmaStepBindsNeq(step, entry.local, q);
+        if sb { affirm stepLocal(step) === ValueLookup::Found { term: q }; affirm entry.local = q; };
+        a1 = trailSpanAllMatch(newOut, n + 1, n + 1, want, q);
+        a0 = trailSpanAllMatch(newOut, n, n + 1, want, q);
+        h1 = trailSpanHasQ(newOut, n + 1, n + 1, q);
+        h0 = trailSpanHasQ(newOut, n, n + 1, q);
+        ho = trailSpanHasQ(oldOut, n, n, q);
+        ob0 = orBool(ho, sb);
+        if sb { return 0; };
+        return 0;
     };
+    ih = lemmaTrailSpanPush(oldOut, newOut, lo + 1, entry, want, q, step, sb);
+    aOld = trailSpanAllMatch(oldOut, lo, n, want, q);
+    aNew = trailSpanAllMatch(newOut, lo, n + 1, want, q);
+    hOld = trailSpanHasQ(oldOut, lo, n, q);
+    hNew = trailSpanHasQ(newOut, lo, n + 1, q);
+    ob = orBool(hOld, sb);
+    if get(oldOut, lo).local = q { return 0; };
+    return 0;
+};
+
+ghost fn ghostTrailLen(t: &List<TrailEntry>) -> GhostLen [{ }] [{
+    affirm return.n = size(t);
+}] {
+    return GhostLen { n: size(t) };
+};
+
+ghost fn ghostLenDiff(t: &List<TrailEntry>, base: &GhostLen) -> Int [{ }] [{
+    affirm return = size(t) - base.n;
+}] {
+    return size(t) - base.n;
+};
+
+fn localsBeforeStep(out: List<TrailEntry>, locals: &HashMap<Int, Int>, step: &ExecutionStep, ghost baseLen: &GhostLen, ghost query: &IntKeyQuery) -> List<TrailEntry> [{
+    affirm baseLen.n >= 0 && baseLen.n <= size(out);
+    affirm trailSpanAllMatch(out, baseLen.n, size(out), localEntry(locals, query.key), query.key) === true;
+}] [{
+    affirm size(return) >= size(out);
+    affirm trailSpanAllMatch(return, baseLen.n, size(return), localEntry(locals, query.key), query.key) === true;
+    affirm trailSpanHasQ(return, baseLen.n, size(return), query.key) === orBool(trailSpanHasQ(out, baseLen.n, size(out), query.key), stepBindsLocal(step, query.key));
+}] {
+    sl = stepLocal(step);
+    ghost sb = stepBindsLocal(step, query.key);
+    if sl is ValueLookup::Found {
+        entry = localEntry(locals, (sl as ValueLookup::Found).term);
+        ghost want = ghostLocalEntry(locals, query.key);
+        ghost prevOut = ghostCloneTrail(&out);
+        out.push(entry);
+        ghost dp = lemmaTrailSpanPush(&prevOut, &out, baseLen.n, entry, want, query.key, step, sb);
+        return out;
+    };
+    ghost oh = trailSpanHasQ(&out, baseLen.n, size(&out), query.key);
+    ghost d0 = orBool(oh, false);
+    return out;
+};
+
+// What the steps' own locals are bound to before they run, to undo them by
+fn localsBeforeFor(trail: List<TrailEntry>, locals: &HashMap<Int, Int>, steps: &List<ExecutionStep>, ghost query: &IntKeyQuery) -> List<TrailEntry> [{ }] [{
+    affirm size(return) >= size(trail);
+    affirm trailSpanAllMatch(return, size(trail), size(return), localEntry(locals, query.key), query.key) === true;
+    affirm trailSpanHasQ(return, size(trail), size(return), query.key) === stepsBindLocalFrom(steps, 0, query.key);
+}] {
+    ghost want = ghostLocalEntry(locals, query.key);
+    ghost baseLen = ghostTrailLen(&trail);
+    out = trail;
+    ghost a0 = trailSpanAllMatch(&out, baseLen.n, baseLen.n, want, query.key);
+    ghost h0 = trailSpanHasQ(&out, baseLen.n, baseLen.n, query.key);
+    ghost anyBinds = stepsBindLocalFrom(steps, 0, query.key);
+    ghost o0 = orBool(false, anyBinds);
+    i = 0;
+    n = size(steps);
+    while i < n [{
+        affirm i >= 0 && i <= n && baseLen.n >= 0 && size(out) >= baseLen.n;
+        affirm trailSpanAllMatch(out, baseLen.n, size(out), want, query.key) === true;
+        affirm orBool(trailSpanHasQ(out, baseLen.n, size(out), query.key), stepsBindLocalFrom(steps, i, query.key)) === anyBinds;
+    }] shrinks n - i {
+        affirm i < size(steps);
+        nextI = i + 1;
+        ghost sb = stepBindsLocal(get(steps, i), query.key);
+        ghost curBinds = stepsBindLocalFrom(steps, i, query.key);
+        affirm curBinds === orBool(sb, stepsBindLocalFrom(steps, nextI, query.key));
+        ghost nextBinds = stepsBindLocalFrom(steps, nextI, query.key);
+        ghost oldHas = trailSpanHasQ(&out, baseLen.n, size(out), query.key);
+        ghost rhs = orBool(oldHas, curBinds);
+        out = localsBeforeStep(out, locals, get(steps, i), &baseLen, query);
+        ghost newHas = trailSpanHasQ(&out, baseLen.n, size(out), query.key);
+        ghost lhs = orBool(newHas, nextBinds);
+        ghost da = lemmaOrAssoc(oldHas, sb, nextBinds);
+        i = nextI;
+    };
+    ghost endBinds = stepsBindLocalFrom(steps, n, query.key);
+    ghost endHas = trailSpanHasQ(&out, baseLen.n, size(out), query.key);
+    ghost oEnd = orBool(endHas, endBinds);
     return out;
 };
 
@@ -147,10 +434,6 @@ fn countPast(count: Int, length: Int) -> Int [{ }] [{
 }] {
     if count > length { return count - length; };
     return 0;
-};
-
-fn stateLocalsBefore(trail: List<TrailEntry>, state: &ExecutionState, steps: &List<ExecutionStep>) -> List<TrailEntry> {
-    return localsBefore(trail, state.locals, steps);
 };
 
 ghost fn trailUndoEntryStep(prev: ValueLookup, entry: TrailEntry, q: Int) -> ValueLookup [{ }] [{
@@ -195,6 +478,30 @@ ghost fn lemmaUndoEntryStep(prev: &HashMap<Int, Int>, after: &HashMap<Int, Int>,
     return 0;
 };
 
+ghost fn lemmaTrailUndoPushEntry(prevLocs: &HashMap<Int, Int>, nextLocs: &HashMap<Int, Int>, prevTrail: &List<TrailEntry>, nextTrail: &List<TrailEntry>, steps: Int, q: Int) -> Int [{
+    affirm steps >= 0 && steps <= size(prevTrail) && size(nextTrail) = size(prevTrail) + 1;
+    affirm forall k where k >= 0, k < size(prevTrail): get(nextTrail, k) === get(prevTrail, k);
+    affirm trailUndoEntryStep(lookupLocal(nextLocs, q), get(nextTrail, size(prevTrail)), q) === lookupLocal(prevLocs, q);
+}] [{
+    affirm trailUndoLookup(nextLocs, nextTrail, steps + 1, q) === trailUndoLookup(prevLocs, prevTrail, steps, q);
+}] shrinks steps {
+    if steps = 0 {
+        u0 = trailUndoLookup(prevLocs, prevTrail, 0, q);
+        u1 = trailUndoLookup(nextLocs, nextTrail, 1, q);
+        u10 = trailUndoLookup(nextLocs, nextTrail, 0, q);
+        return 0;
+    };
+    sub = lemmaTrailUndoPushEntry(prevLocs, nextLocs, prevTrail, nextTrail, steps - 1, q);
+    idx = size(prevTrail) - steps;
+    affirm idx >= 0;
+    affirm idx < size(prevTrail);
+    affirm size(nextTrail) - (steps + 1) = idx;
+    affirm get(nextTrail, idx) === get(prevTrail, idx);
+    uP = trailUndoLookup(prevLocs, prevTrail, steps, q);
+    uN = trailUndoLookup(nextLocs, nextTrail, steps + 1, q);
+    return 0;
+};
+
 fn localsUndoneStepAt(out: HashMap<Int, Int>, trail: &List<TrailEntry>, k: Int, ghost query: &IntKeyQuery) -> HashMap<Int, Int> [{
     affirm k < size(trail);
 }] [{
@@ -232,9 +539,7 @@ fn localsUndoneFor(locals: HashMap<Int, Int>, trail: &List<TrailEntry>, length: 
     back = 0;
     ghost t0 = trailUndoLookup(&orig, trail, 0, query.key);
     while back < n [{
-        affirm back >= 0;
-        affirm back <= n;
-        affirm n = countPast(size(trail), length);
+        affirm back >= 0 && back <= n;
         affirm lookupLocal(out, query.key) === trailUndoLookup(orig, trail, back, query.key);
     }] shrinks n - back {
         nextBack = back + 1;
@@ -246,15 +551,46 @@ fn localsUndoneFor(locals: HashMap<Int, Int>, trail: &List<TrailEntry>, length: 
     return out;
 };
 
-fn localsUndone(locals: HashMap<Int, Int>, trail: &List<TrailEntry>, length: Int) -> HashMap<Int, Int> [{ }] [{ }] {
-    ghost lq = IntKeyQuery { key: 0 };
-    return localsUndoneFor(locals, trail, length, &lq);
+ghost fn lemmaTrailSpanUndo(locals: &HashMap<Int, Int>, trail: &List<TrailEntry>, orig: &HashMap<Int, Int>, steps: Int, q: Int) -> Int [{
+    affirm steps >= 0 && steps <= size(trail);
+    affirm trailSpanHasQ(trail, size(trail) - steps, size(trail), q) === false => lookupLocal(locals, q) === lookupLocal(orig, q);
+    affirm trailSpanAllMatch(trail, size(trail) - steps, size(trail), localEntry(orig, q), q) === true;
+}] [{
+    affirm trailUndoLookup(locals, trail, steps, q) === lookupLocal(orig, q);
+}] shrinks steps {
+    if steps = 0 {
+        h00 = trailSpanHasQ(trail, size(trail), size(trail), q);
+        t0 = trailUndoLookup(locals, trail, 0, q);
+        return 0;
+    };
+    k = size(trail) - steps;
+    want = localEntry(orig, q);
+    e = get(trail, k);
+    h0 = trailSpanHasQ(trail, k, size(trail), q);
+    a0 = trailSpanAllMatch(trail, k, size(trail), want, q);
+    tPrev = trailUndoLookup(locals, trail, steps - 1, q);
+    tCur = trailUndoLookup(locals, trail, steps, q);
+    te = trailUndoEntryStep(tPrev, e, q);
+    if e.isTemplates {
+        affirm size(trail) - (steps - 1) = k + 1;
+        h1 = trailSpanHasQ(trail, k + 1, size(trail), q);
+        a1 = trailSpanAllMatch(trail, k + 1, size(trail), want, q);
+        return lemmaTrailSpanUndo(locals, trail, orig, steps - 1, q);
+    };
+    if e.local = q {
+        lk = lookupLocal(orig, q);
+        if lk is ValueLookup::Found { affirm want.had === true; return 0; };
+        affirm want.had === false;
+        return 0;
+    };
+    affirm size(trail) - (steps - 1) = k + 1;
+    h2 = trailSpanHasQ(trail, k + 1, size(trail), q);
+    a2 = trailSpanAllMatch(trail, k + 1, size(trail), want, q);
+    return lemmaTrailSpanUndo(locals, trail, orig, steps - 1, q);
 };
 
 ghost fn lemmaTrailUndoUnchanged(locals: &HashMap<Int, Int>, trail: &List<TrailEntry>, lo: Int, steps: Int, q: Int) -> Int [{
-    affirm lo >= 0;
-    affirm steps >= 0;
-    affirm size(trail) - steps >= lo;
+    affirm lo >= 0 && steps >= 0 && size(trail) - steps >= lo;
     affirm forall k where k >= lo, k < size(trail), get(trail, k).isTemplates === false: get(trail, k).local != q;
 }] [{
     affirm trailUndoLookup(locals, trail, steps, q) === lookupLocal(locals, q);
@@ -374,52 +710,32 @@ fn relationGoals(context: &ValidatorContext, term: Int, truth: Bool) -> List<Val
     return relationGoalsForMatch(context, &classes, true, term, truth);
 };
 
-fn booleanKnown(context: &ValidatorContext, term: Int, literal: Int, truth: Bool) -> Bool {
-    goals = relationGoals(context, term, truth); goals.push(ValidatorGoal::Equal { left: term, right: literal });
-    return entailsAnyIn(context, goals);
-};
-
 fn booleanLiteral(context: &ValidatorContext, term: Int) -> Int {
     for constantPosition in 0..size(context.constants) {
         constant = get(context.constants, constantPosition);
-        if constant.id = term {
-            if (constant.kind is ConstantKind::BoolConst) && viIsSmall(&constant.value) { return viAsSmall(&constant.value); };
-        };
+        if constant.id = term && (constant.kind is ConstantKind::BoolConst) && viIsSmall(&constant.value) { return viAsSmall(&constant.value); };
     };
     return -1;
 };
 
-fn booleanConstant(context: &ValidatorContext, value: Int) -> ValueLookup {
+fn booleanAgainstLiteral(context: &ValidatorContext, term: Int, literal: Int, value: Int, relation: ValidatorRelation) -> Bool {
+    if value != 0 && value != 1 { return false; };
+    if relation is ValidatorRelation::Equal {
+        goals = relationGoals(context, term, value = 1);
+        goals.push(ValidatorGoal::Equal { left: term, right: literal });
+        return entailsAnyIn(context, goals);
+    };
+    truth = value = 0;
+    goals = relationGoals(context, term, truth);
+    want = if truth { 1 } else { 0 };
     for constantPosition in 0..size(context.constants) {
         constant = get(context.constants, constantPosition);
-        if constant.kind is ConstantKind::BoolConst {
-            if viIsSmall(&constant.value) && viAsSmall(&constant.value) = value { return ValueLookup::Found { term: constant.id }; };
+        if (constant.kind is ConstantKind::BoolConst) && viIsSmall(&constant.value) && viAsSmall(&constant.value) = want {
+            goals.push(ValidatorGoal::Equal { left: term, right: constant.id });
+            return entailsAnyIn(context, goals);
         };
     };
-    return ValueLookup::Missing;
-};
-
-fn booleanOpposite(context: &ValidatorContext, term: Int, truth: Bool) -> Bool {
-    goals = relationGoals(context, term, truth);
-    value = 0;
-    if truth { value = 1; };
-    literal = booleanConstant(context, value);
-    if literal is ValueLookup::Found {
-        goals.push(ValidatorGoal::Equal { left: term, right: (literal as ValueLookup::Found).term });
-    };
     return entailsAnyIn(context, goals);
-};
-
-fn booleanAgainstLiteral(context: &ValidatorContext, term: Int, literal: Int, value: Int, relation: ValidatorRelation) -> Bool {
-    if value != 0 {
-        if value != 1 { return false; };
-    };
-    if relation is ValidatorRelation::Equal {
-        if value = 1 { return booleanKnown(context, term, literal, true); };
-        return booleanKnown(context, term, literal, false);
-    };
-    if value = 0 { return booleanOpposite(context, term, true); };
-    return booleanOpposite(context, term, false);
 };
 
 fn booleanCheck(context: &ValidatorContext, relation: ValidatorRelation, left: Int, right: Int) -> Bool {
@@ -448,3 +764,116 @@ fn commonTemplates(left: &List<ForallTemplate>, right: &List<ForallTemplate>) ->
     };
     return kept;
 };
+
+ghost fn trailEntryIsKey(e: &TrailEntry, key: Int) -> Bool [{ }] [{
+    affirm return === true => e.isTemplates === false;
+    affirm return === true => e.local = key;
+    affirm e.isTemplates === true => return === false;
+    affirm e.local != key => return === false;
+    affirm e.isTemplates === false => e.local = key => return === true;
+}] {
+    if e.isTemplates { return false; };
+    return e.local = key;
+};
+
+ghost fn trailSpanMentions(trail: &List<TrailEntry>, lo: Int, hi: Int, key: Int) -> Bool [{
+    affirm lo >= 0 && lo <= hi && hi <= size(trail);
+}] [{
+    affirm lo = hi => return === false;
+    affirm lo < hi => return === orBool(trailSpanMentions(trail, lo, hi - 1, key), trailEntryIsKey(get(trail, hi - 1), key));
+}] shrinks hi - lo {
+    if lo = hi { return false; };
+    prev = trailSpanMentions(trail, lo, hi - 1, key);
+    hit = trailEntryIsKey(get(trail, hi - 1), key);
+    r = orBool(prev, hit);
+    if prev { return true; };
+    return hit;
+};
+
+ghost fn trailSpanHasTemplates(trail: &List<TrailEntry>, lo: Int, hi: Int) -> Bool [{
+    affirm lo >= 0 && lo <= hi && hi <= size(trail);
+}] [{
+    affirm lo = hi => return === false;
+    affirm lo < hi => return === orBool(trailSpanHasTemplates(trail, lo, hi - 1), get(trail, hi - 1).isTemplates);
+}] shrinks hi - lo {
+    if lo = hi { return false; };
+    prev = trailSpanHasTemplates(trail, lo, hi - 1);
+    hit = get(trail, hi - 1).isTemplates;
+    r = orBool(prev, hit);
+    if prev { return true; };
+    return hit;
+};
+
+ghost fn overlayIdxFor(overlay: &HashMap<Int, Int>, key: Int) -> Int [{ }] [{
+    affirm return = mapEntryOf(HashMap::entryList(overlay), key);
+    affirm return >= 0;
+    affirm return <= size(HashMap::entryList(overlay));
+    affirm return = size(HashMap::entryList(overlay)) => lookupLocal(overlay, key) === ValueLookup::Missing;
+    affirm return < size(HashMap::entryList(overlay)) => lookupLocal(overlay, key) === ValueLookup::Found { term: get(HashMap::entryList(overlay), return).value };
+}] {
+    idx = lemmaMapKey(overlay, &key);
+    lk = ghostLookupLocal(overlay, key);
+    return idx;
+};
+
+ghost fn lemmaOverlayEntryKey(overlay: &HashMap<Int, Int>, key: Int, ei: Int, idx: Int) -> Int [{
+    affirm ei >= 0 && ei < size(HashMap::entryList(overlay)) && idx = mapEntryOf(HashMap::entryList(overlay), key);
+}] [{
+    affirm ei != idx => get(HashMap::entryList(overlay), ei).key != key;
+    affirm ei = idx => get(HashMap::entryList(overlay), ei).key = key && ValueLookup::Found { term: get(HashMap::entryList(overlay), ei).value } === lookupLocal(overlay, key);
+}] {
+    dk0 = lemmaMapKey(overlay, &key);
+    dk = overlayIdxFor(overlay, key);
+    if ei != idx {
+        es = overlay.entryList();
+        if get(es, ei).key = key {
+            ds = Eq::eqSym(&get(es, ei).key, &key);
+            dh = Hash::hashEq(&get(es, ei).key, &key);
+            affirm Equivalent::equivalent(key, get(es, ei).key) === true;
+            df = lemmaEquivFound(es, &key, ei);
+            fe = firstEquivMatch(es, &key);
+            le = lastEquivMatch(es, &key);
+            mr = mapEntryOfRaw(es, &key);
+            if mr = size(es) { return 0; };
+            affirm ei = mr;
+        };
+    };
+    return 0;
+};
+
+ghost fn lemmaOverlayExit(overlay: &HashMap<Int, Int>, key: Int, out: ValueLookup, orig: ValueLookup) -> Int [{
+    affirm mapEntryOf(HashMap::entryList(overlay), key) = size(HashMap::entryList(overlay)) => out === orig;
+    affirm mapEntryOf(HashMap::entryList(overlay), key) < size(HashMap::entryList(overlay)) => out === lookupLocal(overlay, key);
+}] [{
+    affirm lookupLocal(overlay, key) is ValueLookup::Found => out === lookupLocal(overlay, key);
+    affirm lookupLocal(overlay, key) === ValueLookup::Missing => out === orig;
+}] {
+    idx = overlayIdxFor(overlay, key);
+    lk = ghostLookupLocal(overlay, key);
+    n = overlay.size();
+    if lk is ValueLookup::Found {
+        if idx = n { m = ValueLookup::Missing; affirm lk === m; if m is ValueLookup::Found { return 0; }; return 0; };
+        return 0;
+    };
+    if idx < n { f = ValueLookup::Found { term: get(*overlay.entryList(), idx).value }; affirm lk === f; if f is ValueLookup::Found { return 0; }; return 0; };
+    return 0;
+};
+
+ghost fn lemmaStepOverlayIdx(ei: Int, idx: Int, nO: Int, prev: ValueLookup, next: ValueLookup, orig: ValueLookup, ov: ValueLookup) -> Int [{
+    affirm ei >= 0 && ei < nO && idx >= 0 && idx <= nO;
+    affirm idx = nO => prev === orig;
+    affirm idx < nO => ei <= idx => prev === orig;
+    affirm idx < nO => ei > idx => prev === ov;
+    affirm ei = idx => next === ov;
+    affirm ei != idx => next === prev;
+}] [{
+    affirm idx = nO => next === orig;
+    affirm idx < nO => ei + 1 <= idx => next === orig;
+    affirm idx < nO => ei + 1 > idx => next === ov;
+}] {
+    if idx = nO { return 0; };
+    if ei < idx { return 0; };
+    if ei = idx { return 0; };
+    return 0;
+};
+

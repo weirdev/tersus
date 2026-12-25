@@ -1,23 +1,29 @@
+import std::map { mapEntryOf, lemmaMapKey };
+import validation::context { GhostLen, IntKeyQuery };
 import validation::execution {
-    assumeBooleanFact, assumeBooleanTest, assumeRelation, checkNear, contextSizes,
+    assumeBooleanFact, assumeBooleanTest, assumeRelation, checkInSlices,
     entailsIn, executeIndexed, goalInSlices, indexTo, localGoal, maxScopeDepth, outcomeFailed,
     proveRelation, quietStep
 };
 import std::multimap::multimap { MultiMap };
 import validation::joins {
-    commonContext, emptyContext, linkAppend, linkedItems, maxTermInUse, mergeArrivals, noLinks
+    commonContext, emptyContext, linkAppend, linkAppendMutFor, linkedItems, maxTermInUse, mergeArrivals, noLinks
 };
 import validation::loopInference { copyPartners, inferLoopCandidateGoals, loopMentions };
 import data::validator::validator { EqualityFact, ExecutionBlock, ExecutionEnd, ExecutionState, ExecutionStep, ForallTemplate, LimitHints, LoopTest, LoopVariantMode, LoopVariantTest, OrderFact, StepOutcome, TermAllocator, ValidationOutcome, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef, VariantFact, noLimitHints };
 import validation::model { Arrival, CandidateSteps, ExecutionFlowResult, ExecutionResult, HullLinks, InferGoal, IntegerLookup, LoopEntryTerms, LoopFrame, LoopIteration, LoopRound, LoopSplit, StepsRun, SweepOrder, SweepResult, TrailEntry, Trunk, TrunkAnswer, TrunkRun, ValidatorGoal, ValueLookup };
 import validation::relations { containsValue, emptyIntMap, intAt, maxInt, minInt };
 import validation::state {
-    assumesForall, countPast, localEntry, localsUndone, negateRelation, noTemplates, resolveValue,
-    stateLocalsBefore
+    assumesForall, countPast, ghostCloneLocalMap, ghostCloneTrail, ghostLenDiff, ghostLookupLocal, ghostTrailLen, lemmaOverlayEntryKey,
+    lemmaOverlayExit, lemmaStepOverlayIdx,
+    lemmaTrailUndoPushEntry, lemmaUndoEntryStep, localEntry, localsUndoneFor, lookupLocal, mapInsertIntFor,
+    negateRelation, noTemplates, orBool, overlayIdxFor, resolveValue,
+    localsBeforeFor, trailEntryIsKey, trailSpanHasTemplates, trailSpanMentions, trailUndoEntryStep,
+    trailUndoLookup
 };
 import validation::validation {
-    Truncated, clampedStart, factsBetween, indexFacts, noFactIndex, truncatedState, valueNear,
-    withFacts
+    Truncated, clampedStart, ctxSizes, factsBetween, indexFacts, noFactIndex, truncatedContext,
+    truncatedState, valueNear, withFacts
 };
 import validation::valint { viIsZero };
 
@@ -81,19 +87,27 @@ fn emptyState() -> ExecutionState {
     return ExecutionState { context: emptyContext(), locals: emptyIntMap(), templates: noTemplates(), alloc: emptyAlloc(), localLimit: 0 };
 };
 
-fn trunkMark(trunk: &Trunk) -> List<Int> {
-    p4r0 = contextSizes(trunk.state); p4r0.push(size(trunk.trail)); return p4r0;
+fn trunkMark(trunk: &Trunk) -> List<Int> [{ }] [{
+    affirm size(return) = 8;
+    affirm get(return, 7) = size(trunk.trail);
+}] {
+    p4r0 = ctxSizes(&trunk.state.context); p4r0.push(size(trunk.trail)); return p4r0;
 };
 
-fn trailTo(trail: List<TrailEntry>, length: Int) -> List<TrailEntry> {
+fn trailTo(trail: List<TrailEntry>, length: Int) -> List<TrailEntry> [{ }] [{
+    affirm size(return) <= size(trail);
+    affirm length <= 0 => size(return) = 0;
+    affirm length >= 0 => length <= size(trail) => size(return) = length;
+    affirm length >= size(trail) => size(return) = size(trail);
+    affirm forall k where k >= 0, k < size(return): get(return, k) === get(trail, k);
+}] {
+    if length >= size(trail) { return trail; };
     out = trail;
-    while size(out) > length && size(out) > 0 [{ affirm size(out) >= 0; }] shrinks size(out) { out.pop(); };
-    return out;
-};
-
-fn positionsTo(positions: List<Int>, length: Int) -> List<Int> {
-    out = positions;
-    while size(out) > length && size(out) > 0 [{ affirm size(out) >= 0; }] shrinks size(out) { out.pop(); };
+    while size(out) > length && size(out) > 0 [{
+        affirm size(out) <= size(trail);
+        affirm length >= 0 => length <= size(trail) => size(out) >= length;
+        affirm forall k where k >= 0, k < size(out): get(out, k) === get(trail, k);
+    }] shrinks size(out) { out.pop(); };
     return out;
 };
 
@@ -103,22 +117,8 @@ fn markAtMost(a: &List<Int>, b: &List<Int>) -> Bool {
     return true;
 };
 
-fn markMin(a: &List<Int>, b: &List<Int>) -> List<Int> {
-    out = [];
-    for k in 0..size(a) { out.push(minInt(intAt(a, k, 0), intAt(b, k, 0))); };
-    return out;
-};
-
 fn arrivalAtTop(trunk: &Trunk) -> Arrival {
     return Arrival { mark: trunkMark(trunk), suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: trunk.state.alloc, localLimit: trunk.state.localLimit };
-};
-
-fn templatesEntry() -> TrailEntry {
-    return TrailEntry { local: 0, had: false, term: 0, isTemplates: true };
-};
-
-fn templatesOf(state: &ExecutionState) -> List<ForallTemplate> {
-    return clone(state.templates);
 };
 
 fn arrivalAt(waiting: &List<Arrival>, position: Int) -> Arrival {
@@ -149,23 +149,36 @@ fn stepOutcomeToValidation(outcome: StepOutcome, block: Int, useStep: Bool) -> V
 
 fn runOnTrunk(trunk: Trunk, steps: &List<ExecutionStep>) -> TrunkRun {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    trail = stateLocalsBefore(trail, state, steps);
+    ghost sbq = IntKeyQuery { key: 0 };
+    trail = localsBeforeFor(trail, &state.locals, steps, &sbq);
     if assumesForall(steps) {
-        trail.push(templatesEntry());
-        saved.push(templatesOf(state));
+        trail.push(TrailEntry { local: 0, had: false, term: 0, isTemplates: true });
+        saved.push(clone(state.templates));
     };
     StepsRun { result: result, index: after } = executeIndexed(state, index, steps);
     ExecutionResult { outcome: outcome, state: ran } = result;
     return TrunkRun { trunk: Trunk { state: ran, index: after, trail: trail, saved: saved }, outcome: outcome };
 };
 
-fn rewindTrunk(trunk: Trunk, mark: &List<Int>) -> Trunk {
+fn rewindTrunkFor(trunk: Trunk, mark: &List<Int>, ghost query: &IntKeyQuery) -> Trunk [{ }] [{
+    affirm return.state.alloc === trunk.state.alloc;
+    affirm return.state.localLimit = trunk.state.localLimit;
+    affirm return.state.context === truncatedContext(trunk.state.context, mark);
+    affirm lookupLocal(return.state.locals, query.key) === trailUndoLookup(trunk.state.locals, trunk.trail, countPast(size(trunk.trail), intAt(mark, 7, 0)), query.key);
+    affirm return.trail === trailTo(trunk.trail, intAt(mark, 7, 0));
+    affirm size(return.index.counts) = 7;
+}] {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
     Truncated { state: cut, index: cutIndex } = truncatedState(state, index, mark);
     ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = cut;
     length = intAt(mark, 7, 0);
-    locals = localsUndone(locals, trail, length);
-    for back in 0..countPast(size(trail), length) {
+    locals = localsUndoneFor(locals, &trail, length, query);
+    nBack = countPast(size(trail), length);
+    back = 0;
+    while back < nBack [{
+        affirm back >= 0;
+        affirm back <= nBack;
+    }] shrinks nBack - back {
         k = size(trail) - 1 - back;
         if k >= 0 && k < size(trail) {
             if get(trail, k).isTemplates && size(saved) > 0 {
@@ -173,77 +186,277 @@ fn rewindTrunk(trunk: Trunk, mark: &List<Int>) -> Trunk {
                 saved.pop();
             };
         };
+        back = back + 1;
     };
     return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: cutIndex, trail: trailTo(trail, length), saved: saved };
 };
 
+fn rewindTrunk(trunk: Trunk, mark: &List<Int>) -> Trunk [{ }] [{
+    affirm return.state.alloc === trunk.state.alloc;
+    affirm return.state.localLimit = trunk.state.localLimit;
+}] {
+    ghost q = IntKeyQuery { key: 0 };
+    return rewindTrunkFor(trunk, mark, &q);
+};
+
 struct TrailSpan { pub overlay: HashMap<Int, Int>, pub templates: Bool };
 
-fn trailSpan(trunk: &Trunk, from: Int, to: Int) -> TrailSpan {
-    overlay = emptyIntMap();
-    changed = false;
-    end = clampedStart(to, size(trunk.trail));
-    for k in clampedStart(from, end)..end {
-        entry = get(trunk.trail, k);
-        if entry.isTemplates {
-            changed = true;
-        } else {
-            li = trunk.state.locals.lookupIndex(&entry.local);
-            if li >= 0 { overlay.insert(entry.local, *trunk.state.locals.valueRefAt(li)); };
-        };
+fn trailSpanStep(overlay: HashMap<Int, Int>, locals: &HashMap<Int, Int>, entry: &TrailEntry, ghost query: &IntKeyQuery) -> HashMap<Int, Int> [{
+    affirm lookupLocal(locals, query.key) === ValueLookup::Missing => lookupLocal(overlay, query.key) === ValueLookup::Missing;
+}] [{
+    affirm trailEntryIsKey(entry, query.key) === false => lookupLocal(return, query.key) === lookupLocal(overlay, query.key);
+    affirm trailEntryIsKey(entry, query.key) === true => lookupLocal(return, query.key) === lookupLocal(locals, query.key);
+}] {
+    ghost hit = trailEntryIsKey(entry, query.key);
+    if entry.isTemplates { return overlay; };
+    lk = lookupLocal(locals, entry.local);
+    if lk is ValueLookup::Found {
+        di = mapInsertIntFor(&mut overlay, entry.local, (lk as ValueLookup::Found).term, query);
     };
+    return overlay;
+};
+
+ghost fn expectedSpanLk(seen: Bool, want: ValueLookup) -> ValueLookup [{ }] [{
+    affirm seen === true => return === want;
+    affirm seen === false => return === ValueLookup::Missing;
+    affirm want === ValueLookup::Missing => return === ValueLookup::Missing;
+}] {
+    if seen { return want; };
+    return ValueLookup::Missing;
+};
+
+ghost fn lemmaSpanExpectedStep(seen: Bool, hit: Bool, nextSeen: Bool, prevLk: ValueLookup, nextLk: ValueLookup, wantLk: ValueLookup) -> Int [{
+    affirm nextSeen === orBool(seen, hit);
+    affirm prevLk === expectedSpanLk(seen, wantLk);
+    affirm hit === false => nextLk === prevLk;
+    affirm hit === true => nextLk === wantLk;
+}] [{
+    affirm nextLk === expectedSpanLk(nextSeen, wantLk);
+}] {
+    ob = orBool(seen, hit);
+    e0 = expectedSpanLk(seen, wantLk);
+    e1 = expectedSpanLk(nextSeen, wantLk);
+    if hit { return 0; };
+    if seen { return 0; };
+    return 0;
+};
+
+fn emptyOverlayFor(ghost query: &IntKeyQuery) -> HashMap<Int, Int> [{ }] [{
+    affirm lookupLocal(return, query.key) === ValueLookup::Missing;
+}] {
+    m = emptyIntMap();
+    ghost dk = lemmaMapKey(&m, &query.key);
+    ghost dl = ghostLookupLocal(&m, query.key);
+    return m;
+};
+
+fn trailSpanFor(trunk: &Trunk, start: Int, end: Int, ghost query: &IntKeyQuery) -> TrailSpan [{
+    affirm start >= 0 && start <= end && end <= size(trunk.trail);
+}] [{
+    affirm return.templates === trailSpanHasTemplates(trunk.trail, start, end);
+    affirm trailSpanMentions(trunk.trail, start, end, query.key) === true => lookupLocal(return.overlay, query.key) === lookupLocal(trunk.state.locals, query.key);
+    affirm trailSpanMentions(trunk.trail, start, end, query.key) === false => lookupLocal(return.overlay, query.key) === ValueLookup::Missing;
+}] {
+    overlay = emptyOverlayFor(query);
+    changed = false;
+    k = start;
+    ghost seen = orBool(false, false);
+    ghost wantLk = ghostLookupLocal(&trunk.state.locals, query.key);
+    ghost eInit = expectedSpanLk(seen, wantLk);
+    ghost tInit = trailSpanHasTemplates(&trunk.trail, start, start);
+    ghost mInit = trailSpanMentions(&trunk.trail, start, start, query.key);
+    while k < end [{
+        affirm k >= start && k <= end;
+        affirm changed === trailSpanHasTemplates(trunk.trail, start, k);
+        affirm seen === trailSpanMentions(trunk.trail, start, k, query.key);
+        affirm lookupLocal(overlay, query.key) === expectedSpanLk(seen, wantLk);
+    }] shrinks end - k {
+        ghost prevLk = ghostLookupLocal(&overlay, query.key);
+        ghost eCur = expectedSpanLk(seen, wantLk);
+        entry = get(trunk.trail, k);
+        nextK = k + 1;
+        ghost hit = trailEntryIsKey(entry, query.key);
+        ghost nextSeen = trailSpanMentions(&trunk.trail, start, nextK, query.key);
+        ghost nextTpl = trailSpanHasTemplates(&trunk.trail, start, nextK);
+        overlay = trailSpanStep(overlay, &trunk.state.locals, entry, query);
+        ghost nextLk = ghostLookupLocal(&overlay, query.key);
+        affirm lookupLocal(trunk.state.locals, query.key) === wantLk;
+        ghost ds = lemmaSpanExpectedStep(seen, hit, nextSeen, prevLk, nextLk, wantLk);
+        ghost obT = orBool(changed, entry.isTemplates);
+        if entry.isTemplates { changed = true; };
+        seen = nextSeen;
+        k = nextK;
+    };
+    ghost de1 = expectedSpanLk(seen, wantLk);
     return TrailSpan { overlay: overlay, templates: changed };
 };
 
 fn capture(trunk: &Trunk, mark: &List<Int>) -> Arrival {
-    span = trailSpan(trunk, intAt(mark, 7, 0), size(trunk.trail));
+    ghost lq = IntKeyQuery { key: 0 }; span = trailSpanFor(trunk, clampedStart(intAt(mark, 7, 0), size(trunk.trail)), size(trunk.trail), &lq);
     templates = noTemplates();
     if span.templates { templates = clone(trunk.state.templates); };
-    return Arrival { mark: clone(mark), suffix: factsBetween(trunk.state.context, mark, contextSizes(trunk.state), emptyContext()), overlay: span.overlay, ownTemplates: span.templates, templates: templates, alloc: trunk.state.alloc, localLimit: trunk.state.localLimit };
+    return Arrival { mark: clone(mark), suffix: factsBetween(trunk.state.context, mark, ctxSizes(&trunk.state.context), emptyContext()), overlay: span.overlay, ownTemplates: span.templates, templates: templates, alloc: trunk.state.alloc, localLimit: trunk.state.localLimit };
+};
+
+fn rebasedFor(trunk: &Trunk, arrival: Arrival, target: &List<Int>, start: Int, end: Int, ghost query: &IntKeyQuery) -> Arrival [{
+    affirm start >= 0 && start <= end && end <= size(trunk.trail);
+}] [{
+    affirm return.mark === *target && return.alloc === arrival.alloc && return.localLimit = arrival.localLimit;
+    affirm arrival.ownTemplates === true => return.ownTemplates === true && return.templates === arrival.templates;
+    affirm arrival.ownTemplates === false => return.ownTemplates === trailSpanHasTemplates(trunk.trail, start, end);
+    affirm arrival.ownTemplates === false && return.ownTemplates === true => return.templates === trunk.state.templates;
+    affirm arrival.ownTemplates === false && return.ownTemplates === false => return.templates === arrival.templates;
+    affirm lookupLocal(arrival.overlay, query.key) is ValueLookup::Found => lookupLocal(return.overlay, query.key) === lookupLocal(arrival.overlay, query.key);
+    affirm lookupLocal(arrival.overlay, query.key) === ValueLookup::Missing && trailSpanMentions(trunk.trail, start, end, query.key) === true => lookupLocal(return.overlay, query.key) === lookupLocal(trunk.state.locals, query.key);
+    affirm lookupLocal(arrival.overlay, query.key) === ValueLookup::Missing && trailSpanMentions(trunk.trail, start, end, query.key) === false => lookupLocal(return.overlay, query.key) === ValueLookup::Missing;
+}] {
+    Arrival { mark: mark, suffix: suffix, overlay: overlay, ownTemplates: ownTemplates, templates: templates, alloc: alloc, localLimit: localLimit } = arrival;
+    span = trailSpanFor(trunk, start, end, query);
+    TrailSpan { overlay: lower, templates: changed } = span;
+    merged = restoreOverlayFor(lower, [], &overlay, false, query).locals;
+    nextSuffix = factsBetween(&trunk.state.context, target, &mark, &suffix);
+    if ownTemplates = false {
+        if changed {
+            return Arrival { mark: clone(target), suffix: nextSuffix, overlay: merged, ownTemplates: true, templates: clone(trunk.state.templates), alloc: alloc, localLimit: localLimit };
+        };
+        return Arrival { mark: clone(target), suffix: nextSuffix, overlay: merged, ownTemplates: false, templates: templates, alloc: alloc, localLimit: localLimit };
+    };
+    return Arrival { mark: clone(target), suffix: nextSuffix, overlay: merged, ownTemplates: true, templates: templates, alloc: alloc, localLimit: localLimit };
 };
 
 fn rebased(trunk: &Trunk, arrival: Arrival, target: &List<Int>) -> Arrival {
-    Arrival { mark: mark, suffix: suffix, overlay: overlay, ownTemplates: ownTemplates, templates: templates, alloc: alloc, localLimit: localLimit } = arrival;
-    span = trailSpan(trunk, intAt(target, 7, 0), intAt(mark, 7, 0));
-    TrailSpan { overlay: lower, templates: changed } = span;
+    ghost q = IntKeyQuery { key: 0 };
+    end = clampedStart(intAt(&arrival.mark, 7, 0), size(trunk.trail));
+    start = clampedStart(intAt(target, 7, 0), end);
+    return rebasedFor(trunk, arrival, target, start, end, &q);
+};
+
+struct RestoredLocals { pub locals: HashMap<Int, Int>, pub trail: List<TrailEntry> };
+
+ghost fn lemmaEntryUndoInsert(bk: Int, q: Int, entry: TrailEntry, prevLk: ValueLookup, nextLk: ValueLookup) -> Int [{
+    affirm entry.isTemplates === false;
+    affirm entry.local = bk;
+    affirm bk != q => nextLk === prevLk;
+    affirm bk = q => entry.had === true => prevLk === ValueLookup::Found { term: entry.term };
+    affirm bk = q => entry.had === false => prevLk === ValueLookup::Missing;
+}] [{
+    affirm trailUndoEntryStep(nextLk, entry, q) === prevLk;
+}] {
+    te = trailUndoEntryStep(nextLk, entry, q);
+    if bk != q { return 0; };
+    if entry.had { return 0; };
+    return 0;
+};
+
+fn restoreOverlayStep(locals: HashMap<Int, Int>, trail: List<TrailEntry>, bk: Int, bv: Int, recordTrail: Bool, ghost origLen: &GhostLen, ghost query: &IntKeyQuery) -> RestoredLocals [{
+    affirm origLen.n >= 0 && origLen.n <= size(trail);
+}] [{
+    affirm bk = query.key => lookupLocal(return.locals, query.key) === ValueLookup::Found { term: bv };
+    affirm bk != query.key => lookupLocal(return.locals, query.key) === lookupLocal(locals, query.key);
+    affirm size(return.trail) >= size(trail);
+    affirm recordTrail === true => trailUndoLookup(return.locals, return.trail, size(return.trail) - origLen.n, query.key) === trailUndoLookup(locals, trail, size(trail) - origLen.n, query.key);
+}] {
+    if recordTrail = false {
+        di0 = mapInsertIntFor(&mut locals, bk, bv, query);
+        return RestoredLocals { locals: locals, trail: trail };
+    };
+    ghost prevLocs = ghostCloneLocalMap(&locals);
+    ghost prevTrail = ghostCloneTrail(&trail);
+    ghost steps = ghostLenDiff(&trail, origLen);
+    ghost prevLk = ghostLookupLocal(&locals, query.key);
+    entry = localEntry(&locals, bk);
+    affirm bk = query.key => entry.had === false => prevLk === ValueLookup::Missing;
+    affirm bk = query.key => entry.had === true => prevLk === ValueLookup::Found { term: entry.term };
+    di = mapInsertIntFor(&mut locals, bk, bv, query);
+    ghost nextLk = ghostLookupLocal(&locals, query.key);
+    ghost du = lemmaEntryUndoInsert(bk, query.key, entry, prevLk, nextLk);
+    trail.push(entry);
+    ghost dp = lemmaTrailUndoPushEntry(&prevLocs, &locals, &prevTrail, &trail, steps, query.key);
+    affirm steps + 1 = size(trail) - origLen.n;
+    return RestoredLocals { locals: locals, trail: trail };
+};
+
+fn restoreOverlayFor(locals: HashMap<Int, Int>, trail: List<TrailEntry>, overlay: &HashMap<Int, Int>, recordTrail: Bool, ghost query: &IntKeyQuery) -> RestoredLocals [{ }] [{
+    affirm lookupLocal(overlay, query.key) is ValueLookup::Found => lookupLocal(return.locals, query.key) === lookupLocal(overlay, query.key);
+    affirm lookupLocal(overlay, query.key) === ValueLookup::Missing => lookupLocal(return.locals, query.key) === lookupLocal(locals, query.key);
+    affirm recordTrail === true => size(return.trail) >= size(trail);
+    affirm recordTrail === true => trailUndoLookup(return.locals, return.trail, size(return.trail) - size(trail), query.key) === lookupLocal(locals, query.key);
+}] {
+    ghost locs0 = ghostCloneLocalMap(&locals);
+    ghost origLk = ghostLookupLocal(&locs0, query.key);
+    ghost ovLk = ghostLookupLocal(overlay, query.key);
+    ghost origLen = ghostTrailLen(&trail);
+    ghost idx = overlayIdxFor(overlay, query.key);
+    ghost u0 = trailUndoLookup(&locals, &trail, 0, query.key);
+    affirm size(trail) - origLen.n = 0;
     nO = overlay.size();
     ei = 0;
-    while ei < nO [{ affirm ei >= 0; affirm ei <= nO; }] shrinks nO - ei {
+    while ei < nO [{
+        affirm ei >= 0 && ei <= nO && size(trail) >= origLen.n;
+        affirm idx = nO => lookupLocal(locals, query.key) === origLk;
+        affirm idx < nO && ei <= idx => lookupLocal(locals, query.key) === origLk;
+        affirm idx < nO && ei > idx => lookupLocal(locals, query.key) === ovLk;
+        affirm recordTrail === true => trailUndoLookup(locals, trail, size(trail) - origLen.n, query.key) === origLk;
+    }] shrinks nO - ei {
+        ghost prevLk = ghostLookupLocal(&locals, query.key);
         binding = overlay.entryRef(ei);
         bk = (*binding).key;
         bv = (*binding).value;
-        lower.insert(bk, bv);
+        ghost dek = lemmaOverlayEntryKey(overlay, query.key, ei, idx);
+        affirm ei = idx => ValueLookup::Found { term: bv } === ovLk;
+        RestoredLocals { locals: locals, trail: trail } = restoreOverlayStep(locals, trail, bk, bv, recordTrail, &origLen, query);
+        ghost ds = lemmaStepOverlayIdx(ei, idx, nO, prevLk, ghostLookupLocal(&locals, query.key), origLk, ovLk);
         ei = ei + 1;
     };
-    if ownTemplates = false && changed {
-        ownTemplates = true;
-        templates = clone(trunk.state.templates);
-    };
-    return Arrival { mark: clone(target), suffix: factsBetween(trunk.state.context, target, mark, suffix), overlay: lower, ownTemplates: ownTemplates, templates: templates, alloc: alloc, localLimit: localLimit };
+    ghost de = lemmaOverlayExit(overlay, query.key, ghostLookupLocal(&locals, query.key), origLk);
+    return RestoredLocals { locals: locals, trail: trail };
 };
 
-fn restore(trunk: Trunk, arrival: Arrival) -> Trunk {
+ghost fn ghostPushTemplateUndo(locals: &HashMap<Int, Int>, prevTrail: &List<TrailEntry>, nextTrail: &List<TrailEntry>, origLen: Int, q: Int) -> Int [{
+    affirm origLen >= 0 && origLen <= size(prevTrail) && size(nextTrail) = size(prevTrail) + 1;
+    affirm get(nextTrail, size(prevTrail)).isTemplates === true;
+    affirm forall k where k >= 0, k < size(prevTrail): get(nextTrail, k) === get(prevTrail, k);
+}] [{
+    affirm trailUndoLookup(locals, nextTrail, size(nextTrail) - origLen, q) === trailUndoLookup(locals, prevTrail, size(prevTrail) - origLen, q);
+}] {
+    steps = size(prevTrail) - origLen;
+    te = trailUndoEntryStep(lookupLocal(locals, q), get(nextTrail, size(prevTrail)), q);
+    dp = lemmaTrailUndoPushEntry(locals, locals, prevTrail, nextTrail, steps, q);
+    affirm steps + 1 = size(nextTrail) - origLen;
+    return 0;
+};
+
+fn restoreFor(trunk: Trunk, arrival: Arrival, ghost query: &IntKeyQuery) -> Trunk [{ }] [{
+    affirm size(return.state.context.equalities) = size(trunk.state.context.equalities) + size(arrival.suffix.equalities);
+    affirm return.state.alloc === arrival.alloc;
+    affirm return.state.localLimit = arrival.localLimit;
+    affirm arrival.ownTemplates === true => return.state.templates === arrival.templates;
+    affirm arrival.ownTemplates === false => return.state.templates === trunk.state.templates;
+    affirm lookupLocal(arrival.overlay, query.key) is ValueLookup::Found => lookupLocal(return.state.locals, query.key) === lookupLocal(arrival.overlay, query.key);
+    affirm lookupLocal(arrival.overlay, query.key) === ValueLookup::Missing => lookupLocal(return.state.locals, query.key) === lookupLocal(trunk.state.locals, query.key);
+    affirm size(return.trail) >= size(trunk.trail);
+    affirm trailUndoLookup(return.state.locals, return.trail, size(return.trail) - size(trunk.trail), query.key) === lookupLocal(trunk.state.locals, query.key);
+}] {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
     Arrival { mark: mark, suffix: suffix, overlay: overlay, ownTemplates: ownTemplates, templates: own, alloc: alloc, localLimit: localLimit } = arrival;
     ExecutionState { context: context, locals: locals, templates: templates, alloc: oldAlloc, localLimit: oldLocal } = state;
-    context = withFacts(context, suffix);
-    nO = overlay.size();
-    ei = 0;
-    while ei < nO [{ affirm ei >= 0; affirm ei <= nO; }] shrinks nO - ei {
-        binding = overlay.entryRef(ei);
-        bk = (*binding).key;
-        bv = (*binding).value;
-        trail.push(localEntry(locals, bk));
-        locals.insert(bk, bv);
-        ei = ei + 1;
-    };
+    ghost origLen = ghostTrailLen(&trail);
+    context = withFacts(context, &suffix);
+    index = indexFacts(index, &context);
+    RestoredLocals { locals: locals, trail: trail } = restoreOverlayFor(locals, trail, &overlay, true, query);
     if ownTemplates {
-        trail.push(templatesEntry());
+        ghost prevTrail = ghostCloneTrail(&trail);
+        trail.push(TrailEntry { local: 0, had: false, term: 0, isTemplates: true });
+        ghost dp = ghostPushTemplateUndo(&locals, &prevTrail, &trail, origLen.n, query.key);
         saved.push(templates);
-        templates = own;
+        return Trunk { state: ExecutionState { context: context, locals: locals, templates: own, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
     };
-    index = indexFacts(index, context);
     return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
+};
+
+fn restore(trunk: Trunk, arrival: Arrival) -> Trunk {
+    ghost q = IntKeyQuery { key: 0 };
+    return restoreFor(trunk, arrival, &q);
 };
 
 fn extendedTrunk(trunk: Trunk) -> Trunk {
@@ -255,20 +468,10 @@ fn resolveOn(trunk: &Trunk, value: ValueRef) -> ValueLookup {
     return resolveValue(trunk.state, value);
 };
 
-fn holdsOn(trunk: &Trunk, goal: ValidatorGoal) -> Bool {
-    return entailsIn(trunk.state.context, trunk.index, goal);
-};
-
 fn trunkHolds(trunk: Trunk, goal: ValidatorGoal) -> TrunkAnswer {
     extended = extendedTrunk(trunk);
-    holds = holdsOn(extended, goal);
+    holds = entailsIn(extended.state.context, extended.index, goal);
     return TrunkAnswer { trunk: extended, holds: holds };
-};
-
-fn contradictoryOn(trunk: &Trunk, seeds: &List<Int>) -> Bool {
-    if size(seeds) = 0 { return false; };
-    probe = get(seeds, 0);
-    return goalInSlices(trunk.state.context, trunk.index, seeds, ValidatorGoal::Less { left: probe, right: probe }, Option::None).holds;
 };
 
 fn withFactsAbove(trunk: Trunk, facts: &ValidatorContext) -> Trunk {
@@ -282,7 +485,7 @@ fn withFactsAbove(trunk: Trunk, facts: &ValidatorContext) -> Trunk {
 fn contradictoryAbove(trunk: Trunk, facts: &ValidatorContext, seeds: &List<Int>) -> TrunkAnswer {
     mark = trunkMark(trunk);
     above = withFactsAbove(trunk, facts);
-    holds = contradictoryOn(above, seeds);
+    holds = if size(seeds) = 0 { false } else { goalInSlices(above.state.context, above.index, seeds, ValidatorGoal::Less { left: get(seeds, 0), right: get(seeds, 0) }, Option::None).holds };
     return TrunkAnswer { trunk: rewindTrunk(above, mark), holds: holds };
 };
 
@@ -304,7 +507,7 @@ fn provesRelationAbove(trunk: Trunk, facts: &ValidatorContext, relation: Validat
 fn holdsAbove(trunk: Trunk, facts: &ValidatorContext, goal: ValidatorGoal) -> TrunkAnswer {
     mark = trunkMark(trunk);
     above = withFactsAbove(trunk, facts);
-    holds = holdsOn(above, goal);
+    holds = entailsIn(above.state.context, above.index, goal);
     return TrunkAnswer { trunk: rewindTrunk(above, mark), holds: holds };
 };
 
@@ -315,23 +518,21 @@ fn sweepFailure(outcome: ValidationOutcome, trunk: Trunk) -> SweepResult {
 };
 
 fn settleWith(work: SweepWork, outcome: ValidationOutcome, block: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: oldOutcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: true, arrivals: arrivals, merges: merges };
-};
-
-fn ranAt(work: SweepWork, block: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: oldOutcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: ValidationOutcome::Valid, block: block, settled: settled, arrivals: arrivals, merges: merges };
+    work.outcome = outcome;
+    work.block = block;
+    work.settled = true;
+    return work;
 };
 
 fn counted(work: SweepWork, arrivals: Int, merges: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: oldArrivals, merges: oldMerges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: oldArrivals + arrivals, merges: oldMerges + merges };
+    work.arrivals = work.arrivals + arrivals;
+    work.merges = work.merges + merges;
+    return work;
 };
 
 fn withTrunk(work: SweepWork, trunk: Trunk) -> SweepWork {
-    SweepWork { trunk: old, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
+    work.trunk = trunk;
+    return work;
 };
 
 struct Opened { pub work: SweepWork, pub trunk: Trunk };
@@ -343,81 +544,84 @@ fn opened(work: SweepWork) -> Opened {
 };
 
 fn stored(work: SweepWork, arrival: Arrival) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    top = intAt(live, size(live) - 1, -1);
-    if top >= 0 && top < size(marks) && markAtMost(get(marks, top), arrival.mark) = false {
-        return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: ValidationOutcome::InvalidGraph { block: block }, block: block, settled: true, arrivals: arrivals, merges: merges };
+    top = intAt(&work.live, size(&work.live) - 1, -1);
+    if top >= 0 && top < size(&work.marks) && markAtMost(get(&work.marks, top), &arrival.mark) = false {
+        work.outcome = ValidationOutcome::InvalidGraph { block: work.block };
+        work.settled = true;
+        return work;
     };
-    live.push(size(waiting));
-    marks.push(clone(arrival.mark));
-    waiting.push(arrival);
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
-};
-
-fn markOf(work: &SweepWork, position: Int) -> List<Int> {
-    return markAt(work.marks, position);
+    work.live.push(size(&work.waiting));
+    work.marks.push(clone(arrival.mark));
+    work.waiting.push(arrival);
+    return work;
 };
 
 struct TakenArrival { pub work: SweepWork, pub arrival: Arrival };
 
 fn takeArrival(work: SweepWork, position: Int) -> TakenArrival {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    arrival = arrivalAtTop(trunk);
-    if position >= 0 && position < size(waiting) {
-        arrival = arrivalAt(waiting, position);
-        waiting.set(position, Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: emptyAlloc(), localLimit: 0 });
-    } else { settled = true; outcome = ValidationOutcome::InvalidGraph { block: block }; };
-    consumed.insert(position);
-    return TakenArrival { work: SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges }, arrival: arrival };
+    arrival = arrivalAtTop(&work.trunk);
+    if position >= 0 && position < size(&work.waiting) {
+        arrival = arrivalAt(&work.waiting, position);
+        work.waiting.set(position, Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: emptyAlloc(), localLimit: 0 });
+    } else {
+        work.settled = true;
+        work.outcome = ValidationOutcome::InvalidGraph { block: work.block };
+    };
+    work.consumed.insert(position);
+    return TakenArrival { work: work, arrival: arrival };
 };
 
 fn rewindWork(work: SweepWork, target: &List<Int>) -> SweepWork {
     if work.settled { return work; };
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    broken = markAtMost(base, target) = false || markAtMost(target, trunkMark(trunk)) = false;
-    cut = size(live);
-    scan = size(live);
+    tm = trunkMark(&work.trunk);
+    broken = markAtMost(&work.base, target) = false || markAtMost(target, &tm) = false;
+    cut = size(&work.live);
+    scan = size(&work.live);
     stop = false;
     while scan > 0 && stop = false [{ affirm scan >= 0; }] shrinks scan {
         scan = scan - 1;
-        p = intAt(live, scan, -1);
-        if consumed.contains(p) {
+        p = intAt(&work.live, scan, -1);
+        if work.consumed.contains(p) {
             cut = scan;
         } else {
-            at = markAt(marks, p);
-            if markAtMost(at, target) { stop = true; } else {
-                if markAtMost(target, at) = false { broken = true; };
+            at = markAt(&work.marks, p);
+            if markAtMost(&at, target) { stop = true; } else {
+                if markAtMost(target, &at) = false { broken = true; };
                 cut = scan;
             };
         };
     };
     if broken {
-        return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: ValidationOutcome::InvalidGraph { block: block }, block: block, settled: true, arrivals: arrivals, merges: merges };
+        work.outcome = ValidationOutcome::InvalidGraph { block: work.block };
+        work.settled = true;
+        return work;
     };
     lifted = [];
-    for k in clampedStart(cut, size(live))..size(live) {
-        p = get(live, k);
-        if consumed.contains(p) = false { lifted.push(p); };
+    for k in clampedStart(cut, size(&work.live))..size(&work.live) {
+        p = get(&work.live, k);
+        if work.consumed.contains(p) = false { lifted.push(p); };
     };
-    live = positionsTo(live, cut);
-    for back in 0..size(lifted) {
-        p = intAt(lifted, size(lifted) - 1 - back, -1);
-        if p >= 0 && p < size(waiting) && p < size(marks) {
-            trunk = rewindTrunk(trunk, markAt(marks, p));
-            arrival = arrivalAt(waiting, p);
-            waiting.set(p, rebased(trunk, arrival, target));
-            marks.set(p, clone(target));
+    while size(&work.live) > cut && size(&work.live) > 0 [{ affirm size(work.live) >= 0; }] shrinks size(work.live) { work.live.pop(); };
+    Opened { work: work, trunk: trunk } = opened(work);
+    for back in 0..size(&lifted) {
+        p = intAt(&lifted, size(&lifted) - 1 - back, -1);
+        if p >= 0 && p < size(&work.waiting) && p < size(&work.marks) {
+            mp = markAt(&work.marks, p);
+            trunk = rewindTrunk(trunk, &mp);
+            arrival = arrivalAt(&work.waiting, p);
+            work.waiting.set(p, rebased(&trunk, arrival, target));
+            work.marks.set(p, clone(target));
         };
     };
-    trunk = rewindTrunk(trunk, target);
-    for p in lifted { live.push(p); };
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
+    work.trunk = rewindTrunk(trunk, target);
+    for p in lifted { work.live.push(p); };
+    return work;
 };
 
 fn mergeTaken(work: SweepWork, taken: &List<Int>) -> SweepWork {
     if size(taken) = 0 { return settleWith(work, ValidationOutcome::Malformed { block: -1, step: -1 }, -1); };
-    common = markOf(work, get(taken, 0));
-    for position in 1..size(taken) { common = markMin(common, markOf(work, get(taken, position))); };
+    common = markAt(work.marks, get(taken, 0));
+    for position in 1..size(taken) { mb = markAt(work.marks, get(taken, position)); nm = []; for mk in 0..size(&common) { nm.push(minInt(intAt(&common, mk, 0), intAt(&mb, mk, 0))); }; common = nm; };
     rewound = rewindWork(work, common);
     if rewound.settled { return rewound; };
     TakenArrival { work: first, arrival: folded } = takeArrival(rewound, get(taken, 0));
@@ -432,7 +636,7 @@ fn mergeTaken(work: SweepWork, taken: &List<Int>) -> SweepWork {
 };
 
 fn materialized(work: SweepWork, position: Int) -> SweepWork {
-    rewound = rewindWork(work, markOf(work, position));
+    rewound = rewindWork(work, markAt(work.marks, position));
     if rewound.settled { return rewound; };
     TakenArrival { work: taken, arrival: arrival } = takeArrival(rewound, position);
     Opened { work: rest, trunk: trunk } = opened(taken);
@@ -513,14 +717,16 @@ fn backEdge(frame: &LoopFrame, work: SweepWork) -> SweepWork {
     hdr = headerOrDefault(frame.header);
     Opened { work: rest, trunk: trunk } = opened(work);
     BackEdge { trunk: after, outcome: outcome, dropped: back } = sweepBackEdge(trunk, frame);
-    SweepWork { trunk: none, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: oldOutcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = rest;
-    for candidate in back {
-        if containsValue(dropped, candidate) = false { dropped.push(candidate); };
+    rest.trunk = after;
+    for candidate in &back {
+        if containsValue(&rest.dropped, candidate) = false { rest.dropped.push(candidate); };
     };
-    if size(back) = 0 && !(outcome is ValidationOutcome::Valid) {
-        return SweepWork { trunk: after, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: hdr, settled: true, arrivals: arrivals, merges: merges };
+    if size(&back) = 0 && !(outcome is ValidationOutcome::Valid) {
+        rest.outcome = outcome;
+        rest.block = hdr;
+        rest.settled = true;
     };
-    return SweepWork { trunk: after, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: oldOutcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges };
+    return rest;
 };
 
 fn matchesOpt(opt: Option<Int>, target: Int) -> Bool {
@@ -528,30 +734,18 @@ fn matchesOpt(opt: Option<Int>, target: Int) -> Bool {
     return false;
 };
 
-fn activeHeader(header: Option<Int>, target: Int) -> Bool {
-    return matchesOpt(header, target);
-};
-
 fn withPending(work: SweepWork, block: Int, position: Int, arrived: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = work;
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: linkAppend(pending, block, position), exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: oldBlock, settled: settled, arrivals: arrivals + arrived, merges: merges };
-};
-
-fn withExit(work: SweepWork, position: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    p4t1 = exits; p4t1.push(position); return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: p4t1, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
-};
-
-fn withBodyArrival(work: SweepWork, position: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    p4t1b = bodyArrivals; p4t1b.push(position); return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: p4t1b, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
+    ghost lq = IntKeyQuery { key: 0 };
+    d = linkAppendMutFor(&mut work.pending, block, position, &lq);
+    work.arrivals = work.arrivals + arrived;
+    return work;
 };
 
 fn routeStored(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, target: Int, position: Int, work: SweepWork) -> SweepWork {
     if work.settled { return work; };
-    if activeHeader(frame.header, target) { return backEdge(frame, materialized(work, position)); };
-    if matchesOpt(frame.exit, target) { return withExit(work, position); };
-    if matchesOpt(frame.bodyStop, target) { return withBodyArrival(work, position); };
+    if matchesOpt(frame.header, target) { return backEdge(frame, materialized(work, position)); };
+    if matchesOpt(frame.exit, target) { work.exits.push(position); return work; };
+    if matchesOpt(frame.bodyStop, target) { work.bodyArrivals.push(position); return work; };
     if blocks.contains(target) = false { return settleWith(work, ValidationOutcome::InvalidGraph { block: target }, target); };
     return withPending(work, target, position, 1);
 };
@@ -588,18 +782,6 @@ fn forkArms(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, work: Swee
     return routed;
 };
 
-fn topOf(work: &SweepWork) -> Arrival {
-    return arrivalAtTop(work.trunk);
-};
-
-fn resolveIn(work: &SweepWork, value: ValueRef) -> ValueLookup {
-    return resolveOn(work.trunk, value);
-};
-
-fn assumeStep(term: Int, literal: Int) -> List<ExecutionStep> {
-    return [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: literal } }];
-};
-
 fn decidedTrunk(trunk: Trunk, term: Int, literal: Int) -> Trunk {
     Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
     ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
@@ -607,13 +789,9 @@ fn decidedTrunk(trunk: Trunk, term: Int, literal: Int) -> Trunk {
     return Trunk { state: ExecutionState { context: decided, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
 };
 
-fn decides(trunk: &Trunk, term: Int, literal: Int) -> Bool {
-    return checkNear(trunk.state.context, trunk.index, ValidatorRelation::Equal, term, literal);
-};
-
 fn deliverEnd(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, end: &ExecutionEnd, id: Int, work: SweepWork) -> SweepWork {
     if end is ExecutionEnd::Jump {
-        top = topOf(work);
+        top = arrivalAtTop(work.trunk);
         return routeNew(blocks, frame, (end as ExecutionEnd::Jump).target, top, work);
     };
     if end is ExecutionEnd::Branch {
@@ -622,9 +800,9 @@ fn deliverEnd(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, end: &Ex
     };
     if end is ExecutionEnd::BooleanBranch {
         branch = end as ExecutionEnd::BooleanBranch;
-        value = resolveIn(work, branch.value);
-        trueValue = resolveIn(work, branch.trueValue);
-        falseValue = resolveIn(work, branch.falseValue);
+        value = resolveOn(work.trunk, branch.value);
+        trueValue = resolveOn(work.trunk, branch.trueValue);
+        falseValue = resolveOn(work.trunk, branch.falseValue);
         if value is ValueLookup::Found {
             if trueValue is ValueLookup::Found {
                 if falseValue is ValueLookup::Found {
@@ -633,17 +811,17 @@ fn deliverEnd(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, end: &Ex
                     noLiteral = (falseValue as ValueLookup::Found).term;
                     Opened { work: rest, trunk: trunk } = opened(work);
                     trunk = extendedTrunk(trunk);
-                    if decides(trunk, term, yesLiteral) {
+                    if checkInSlices(trunk.state.context, trunk.index, ValidatorRelation::Equal, term, yesLiteral).holds {
                         yesTrunk = decidedTrunk(trunk, term, yesLiteral);
                         top = arrivalAtTop(yesTrunk);
                         return routeNew(blocks, frame, branch.yes, top, withTrunk(rest, yesTrunk));
                     };
-                    if decides(trunk, term, noLiteral) {
+                    if checkInSlices(trunk.state.context, trunk.index, ValidatorRelation::Equal, term, noLiteral).holds {
                         noTrunk = decidedTrunk(trunk, term, noLiteral);
                         top = arrivalAtTop(noTrunk);
                         return routeNew(blocks, frame, branch.no, top, withTrunk(rest, noTrunk));
                     };
-                    return forkArms(blocks, frame, withTrunk(rest, trunk), id, branch.yes, assumeStep(term, yesLiteral), branch.no, assumeStep(term, noLiteral), false);
+                    return forkArms(blocks, frame, withTrunk(rest, trunk), id, branch.yes, [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: yesLiteral } }], branch.no, [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: term }, right: ValueRef::Term { term: noLiteral } }], false);
                 };
             };
         };
@@ -663,7 +841,7 @@ fn runEachArrival(frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, 
                 if outcomeFailed(outcome) {
                     ran = settleWith(after, stepOutcomeToValidation(outcome, id, true), id);
                 } else if !(outcome is StepOutcome::Unreachable) {
-                    if latch { ran = backEdge(frame, after); } else { ran = ranAt(after, id); };
+                    if latch { ran = backEdge(frame, after); } else { after.outcome = ValidationOutcome::Valid; after.block = id; ran = after; };
                 } else { ran = after; };
             };
         };
@@ -674,12 +852,12 @@ fn runEachArrival(frame: &LoopFrame, block: &ExecutionBlock, taken: &List<Int>, 
 fn forwardArrivals(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, target: Int, taken: &List<Int>, work: SweepWork) -> SweepWork {
     if matchesOpt(frame.exit, target) {
         leaving = work;
-        for position in taken { leaving = withExit(leaving, position); };
+        for position in taken { leaving.exits.push(position); };
         return leaving;
     };
     if matchesOpt(frame.bodyStop, target) {
         entering = work;
-        for position in taken { entering = withBodyArrival(entering, position); };
+        for position in taken { entering.bodyArrivals.push(position); };
         return entering;
     };
     if blocks.contains(target) = false { return settleWith(work, ValidationOutcome::InvalidGraph { block: target }, target); };
@@ -702,7 +880,7 @@ fn sweepPlain(blocks: &HashMap<Int, ExecutionBlock>, frame: &LoopFrame, block: &
     if (*block).end is ExecutionEnd::Done { return runEachArrival(frame, block, taken, work, false); };
     if (*block).end is ExecutionEnd::Jump {
         target = ((*block).end as ExecutionEnd::Jump).target;
-        if activeHeader(frame.header, target) { return runEachArrival(frame, block, taken, work, true); };
+        if matchesOpt(frame.header, target) { return runEachArrival(frame, block, taken, work, true); };
         if size((*block).steps) = 0 { return forwardArrivals(blocks, frame, target, taken, work); };
     };
     return runOnce(blocks, frame, block, taken, work);
@@ -719,10 +897,6 @@ fn testTermsOf(trunk: &Trunk, test: &LoopTest) -> TestTerms {
     return TestTerms { found: false, left: 0, right: 0 };
 };
 
-fn splitFailure(trunk: Trunk) -> LoopSplit {
-    return LoopSplit { ok: false, trunk: trunk, yes: emptyContext(), no: emptyContext() };
-};
-
 fn loopSplit(trunk: Trunk, tests: &List<LoopTest>, prior: Int, priorOther: Int) -> LoopSplit {
     negated = emptyContext();
     joinedYes = emptyContext();
@@ -735,13 +909,11 @@ fn loopSplit(trunk: Trunk, tests: &List<LoopTest>, prior: Int, priorOther: Int) 
     for testPosition in 0..size(tests) [{ affirm size(testLefts) = size(testRelations); affirm size(testRights) = size(testRelations); }] {
         test = get(tests, testPosition);
         terms = testTermsOf(trunk, test);
-        if terms.found = false { return splitFailure(trunk); };
+        if terms.found = false { return LoopSplit { ok: false, trunk: trunk, yes: emptyContext(), no: emptyContext() }; };
         ta = terms.left;
         tb = terms.right;
-        pathFacts = assumeBooleanTest(&trunk.state.context, &trunk.index, assumeRelation(clone(negated), test.relation, ta, tb), test.relation, ta, tb);
-        ValidatorContext { equalities: pathEqualities, applications: pathApplications, constants: pathConstants, orders: pathOrders, different: pathDifferent, variants: pathVariants, fieldFunctions: pathFields, constructorFunctions: pathConstructors, constructorFields: pathConstructorFields, differences: pathDifferences } = pathFacts;
-        pathEqualities.push(EqualityFact { left: prior, right: prior }); pathEqualities.push(EqualityFact { left: priorOther, right: priorOther });
-        path = ValidatorContext { equalities: pathEqualities, applications: pathApplications, constants: pathConstants, orders: pathOrders, different: pathDifferent, variants: pathVariants, fieldFunctions: pathFields, constructorFunctions: pathConstructors, constructorFields: pathConstructorFields, differences: pathDifferences };
+        path = assumeBooleanTest(&trunk.state.context, &trunk.index, assumeRelation(clone(negated), test.relation, ta, tb), test.relation, ta, tb);
+        path.equalities.push(EqualityFact { left: prior, right: prior }); path.equalities.push(EqualityFact { left: priorOther, right: priorOther });
         TrunkAnswer { trunk: asked, holds: contradictory } = contradictoryAbove(trunk, path, [ta, tb]);
         trunk = asked;
         feasible = contradictory = false;
@@ -766,7 +938,7 @@ fn loopSplit(trunk: Trunk, tests: &List<LoopTest>, prior: Int, priorOther: Int) 
         inverse = negateRelation(test.relation, ta, tb);
         negated = assumeBooleanTest(&trunk.state.context, &trunk.index, assumeRelation(negated, inverse.relation, inverse.left, inverse.right), inverse.relation, inverse.left, inverse.right);
     };
-    if haveYes = false { return splitFailure(trunk); };
+    if haveYes = false { return LoopSplit { ok: false, trunk: trunk, yes: emptyContext(), no: emptyContext() }; };
     if size(tests) > 1 {
         for testPosition in 0..size(testRelations) {
             relation = get(testRelations, testPosition);
@@ -786,29 +958,9 @@ fn loopSplit(trunk: Trunk, tests: &List<LoopTest>, prior: Int, priorOther: Int) 
     return LoopSplit { ok: true, trunk: trunk, yes: joinedYes, no: negated };
 };
 
-fn variantFactOn(facts: ValidatorContext, trunk: &Trunk, test: Option<LoopVariantTest>, matches: Bool) -> ValidatorContext {
-    return addVariantFact(facts, trunk.state, test, matches);
-};
-
-fn testTermsOn(trunk: &Trunk, tests: &List<LoopTest>) -> List<Int> {
-    return testTerms(trunk.state, tests);
-};
-
-fn candidatesFor(trunk: &Trunk, havoc: &List<Int>, mentions: &HashSet<Int>, partners: &MultiMap<Int, Int>) -> List<InferGoal> {
-    return inferLoopCandidateGoals(trunk.state, trunk.index, havoc, mentions, partners);
-};
-
-fn trunkAlloc(trunk: &Trunk) -> TermAllocator {
-    return trunk.state.alloc;
-};
-
-fn trunkLocalLimit(trunk: &Trunk) -> Int {
-    return trunk.state.localLimit;
-};
-
 fn iterationFailure(outcome: ValidationOutcome, trunk: Trunk) -> LoopIteration {
-    alloc = trunkAlloc(trunk);
-    locLim = trunkLocalLimit(trunk);
+    alloc = trunk.state.alloc;
+    locLim = trunk.state.localLimit;
     none = Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: alloc, localLimit: locLim };
     return LoopIteration { outcome: outcome, trunk: trunk, yes: clone(none), no: none, noFeasible: false, prior: 0, priorOther: 0 };
 };
@@ -842,7 +994,7 @@ fn loopIteration(block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps) -
         tests = loopTests(loop.relation, loop.left, loop.right, loop.orTests);
         LoopSplit { ok: splitOk, trunk: split, yes: yesFacts, no: noFacts } = loopSplit(header, tests, terms.prior, terms.priorOther);
         if splitOk = false { return iterationFailure(ValidationOutcome::Malformed { block: id, step: -1 }, split); };
-        yesFacts = variantFactOn(yesFacts, split, loop.variantTest, true);
+        yesFacts = addVariantFact(yesFacts, split.state, loop.variantTest, true);
         starts = true;
         startHints = noLimitHints();
         if loop.variantMode is LoopVariantMode::CountingDown {
@@ -858,12 +1010,12 @@ fn loopIteration(block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps) -
         };
         if starts = false { return iterationFailure(ValidationOutcome::Unproved { block: id, step: -1, hints: startHints }, split); };
         yesFacts = withEqualities(yesFacts, terms.prior, terms.priorOther);
-        noFacts = variantFactOn(noFacts, split, loop.variantTest, false);
-        seeds = testTermsOn(split, tests);
+        noFacts = addVariantFact(noFacts, split.state, loop.variantTest, false);
+        seeds = testTerms(split.state, tests);
         TrunkAnswer { trunk: asked, holds: noContradictory } = contradictoryAbove(split, noFacts, seeds);
         mark = trunkMark(asked);
-        alloc = trunkAlloc(asked);
-        locLim = trunkLocalLimit(asked);
+        alloc = asked.state.alloc;
+        locLim = asked.state.localLimit;
         yes = Arrival { mark: clone(mark), suffix: yesFacts, overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: alloc, localLimit: locLim };
         no = Arrival { mark: mark, suffix: noFacts, overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: alloc, localLimit: locLim };
         return LoopIteration { outcome: ValidationOutcome::Valid, trunk: asked, yes: yes, no: no, noFeasible: noContradictory = false, prior: terms.prior, priorOther: terms.priorOther };
@@ -1082,7 +1234,7 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
         trunk = extendedTrunk(rewindTrunk(before, entry));
         if measure <= 0 { return settleWith(withTrunk(looping, trunk), ValidationOutcome::InvalidGraph { block: id }, id); };
         mentions = loopMentions(blocks, loop.region);
-        inferred = candidatesFor(trunk, loop.havoc, mentions, partners);
+        inferred = inferLoopCandidateGoals(trunk.state, trunk.index, loop.havoc, mentions, partners);
         survivors = clone(inferred);
         finished = false;
         failed = false;
@@ -1126,7 +1278,7 @@ fn sweepLoop(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int
         trunk = extendedTrunk(rewindTrunk(checked, entry));
         if measure <= 0 { return settleWith(withTrunk(looping, trunk), ValidationOutcome::InvalidGraph { block: id }, id); };
         mentions = loopMentions(blocks, loop.region);
-        inferred = candidatesFor(trunk, loop.havoc, mentions, partners);
+        inferred = inferLoopCandidateGoals(trunk.state, trunk.index, loop.havoc, mentions, partners);
         survivors = clone(inferred);
         finished = false;
         failed = false;
@@ -1178,11 +1330,9 @@ fn leftoverArrivals(work: SweepWork) -> SweepWork {
 };
 
 fn withoutWaiting(work: SweepWork, block: Int) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges } = work;
-    HullLinks { first: first, last: last, next: next, prev: prev, items: items } = pending;
-    first.remove(block);
-    last.remove(block);
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: HullLinks { first: first, last: last, next: next, prev: prev, items: items }, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: oldBlock, settled: settled, arrivals: arrivals, merges: merges };
+    work.pending.first.remove(block);
+    work.pending.last.remove(block);
+    return work;
 };
 
 fn sweepWorkStart(start: Int, trunk: Trunk) -> SweepWork {
@@ -1205,7 +1355,7 @@ fn sweepFinished(work: SweepWork) -> SweepResult {
 };
 
 fn sweep(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, start: Int, trunk: Trunk, total: Int, measure: Int) -> SweepResult [{ affirm total >= 0; affirm measure >= 0; }] [{ }] shrinks measure {
-    if activeHeader(frame.header, start) {
+    if matchesOpt(frame.header, start) {
         BackEdge { trunk: after, outcome: outcome, dropped: dropped } = sweepBackEdge(trunk, frame);
         return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: emptyState() }, dropped: dropped, exits: [], bodyArrivals: [], arrivals: 1, merges: 0, trunk: after };
     };

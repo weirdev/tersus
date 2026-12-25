@@ -1,0 +1,367 @@
+// D4d reachable legal controls, symbolic scope/index/flow proofs, and runtime observational-equivalence probes.
+import std::map { lemmaMapKey };
+import data::validator::validator {
+    ConstantKind, ConstantTerm, EqualityFact, ExecutionState, ExecutionStep,
+    StepOutcome, TermAllocator, ValidatorContext, ValidatorRelation, ValueRef
+};
+import validation::context { IntKeyQuery };
+import validation::execution { executeSteps, scopedRun, scopedRunFor };
+import validation::flow { rebased, rebasedFor, restore, restoreFor, rewindTrunk, rewindTrunkFor, trunkMark };
+import validation::joins { emptyContext, linkAppendMutFor, linkCanPop, linkLastOf, linkPopMutFor, linkPrevTail, noLinks };
+import validation::model { Arrival, FactIndex, HullLinks, StepsRun, TrailEntry, Trunk, ValueLookup };
+import validation::relations { intAt };
+import validation::state {
+    bindLocal, ghostCloneLocalMap, ghostLookupLocal, lookupLocal, stepBindsLocal, stepLocal, stepLocals,
+    trailSpanHasTemplates, trailSpanMentions, trailUndoLookup
+};
+import validation::validation {
+    IndexPop, addWeightMutFor, hasBigIntBefore, hasSmallIntBefore, indexFacts, isSmallIntConst,
+    noFactIndex, smallIntLookup, truncatedContext, truncatedState, truncatedTo,
+    unindexConstIdAt, unindexSmallValAt, unindexed, weightLookup
+};
+import validation::valint { viEq, viMul, viSmall };
+
+// 1. Symbolic D4d proof checks: scopedRunFor restores alloc, localLimit, templates, arbitrary query.key
+//    (both bound and absent), and never leaks StepOutcome::Unreachable.
+fn checkScopedRunLaw(state: ExecutionState, index: FactIndex, steps: &List<ExecutionStep>, ghost query: &IntKeyQuery) -> StepsRun [{ }] [{
+    affirm !(return.result.outcome is StepOutcome::Unreachable);
+    affirm return.result.state.alloc === state.alloc;
+    affirm return.result.state.localLimit = state.localLimit;
+    affirm return.result.state.templates === state.templates;
+    affirm lookupLocal(return.result.state.locals, query.key) === lookupLocal(state.locals, query.key);
+    affirm size(return.result.state.context.equalities) <= size(state.context.equalities) && size(return.result.state.context.applications) <= size(state.context.applications) && size(return.result.state.context.constants) <= size(state.context.constants);
+    affirm size(return.result.state.context.orders) <= size(state.context.orders) && size(return.result.state.context.different) <= size(state.context.different) && size(return.result.state.context.variants) <= size(state.context.variants) && size(return.result.state.context.differences) <= size(state.context.differences);
+}] {
+    r = scopedRunFor(state, index, steps, 0, 2, query);
+    affirm !(r.result.outcome is StepOutcome::Unreachable);
+    affirm r.result.state.alloc === state.alloc;
+    affirm r.result.state.localLimit = state.localLimit;
+    affirm r.result.state.templates === state.templates;
+    affirm lookupLocal(r.result.state.locals, query.key) === lookupLocal(state.locals, query.key);
+    affirm size(r.result.state.context.equalities) <= size(state.context.equalities);
+    affirm size(r.result.state.context.constants) <= size(state.context.constants);
+    return r;
+};
+
+// 2. Symbolic D4d proof checks: rewindTrunkFor, rebasedFor, restoreFor restoration & trailUndoLookup round-trip.
+fn checkRewindAndRestoreLaws(trunk: Trunk, arrival: Arrival, target: &List<Int>, ghost query: &IntKeyQuery) -> Int [{ }] [{
+    affirm return = 0;
+}] {
+    mark = trunkMark(&trunk);
+    affirm size(mark) = 8;
+    rew = rewindTrunkFor(trunk, &mark, query);
+    affirm rew.state.alloc.nextTerm = trunk.state.alloc.nextTerm;
+    affirm rew.state.localLimit = trunk.state.localLimit;
+    affirm rew.state.context === truncatedContext(trunk.state.context, mark);
+
+    nTrail = size(&rew.trail);
+    a7 = intAt(&arrival.mark, 7, 0);
+    tEnd = if a7 < 0 { 0 } else if a7 > nTrail { nTrail } else { a7 };
+    t0 = intAt(target, 7, 0);
+    tStart = if t0 < 0 { 0 } else if t0 > tEnd { tEnd } else { t0 };
+    reb = rebasedFor(&rew, arrival, target, tStart, tEnd, query);
+    affirm reb.mark === *target;
+    affirm reb.alloc === arrival.alloc;
+    affirm reb.localLimit = arrival.localLimit;
+
+    rest = restoreFor(rew, reb, query);
+    affirm rest.state.alloc === reb.alloc;
+    affirm rest.state.localLimit = reb.localLimit;
+    affirm size(rest.trail) >= size(rew.trail);
+    affirm trailUndoLookup(rest.state.locals, rest.trail, size(rest.trail) - size(rew.trail), query.key) === lookupLocal(rew.state.locals, query.key);
+    return 0;
+};
+
+// 3a. Symbolic D4d proof checks: HullLinks append-then-pop round-trip.
+fn checkLinksRoundTripLaw(links: &mut HullLinks, key: Int, item: Int, ghost query: &IntKeyQuery) -> Int writes(links) [{
+    affirm size((*links).items) = size((*links).next);
+    affirm size((*links).items) = size((*links).prev);
+    affirm linkLastOf((*links).last, key) < 0;
+}] [{
+    affirm return = 0;
+    affirm size((*links).items) = old(size((*links).items));
+    affirm lookupLocal((*links).last, key) === ValueLookup::Missing;
+    affirm lookupLocal((*links).first, key) === ValueLookup::Missing;
+    affirm query.key != key => lookupLocal((*links).last, query.key) === lookupLocal(old((*links).last), query.key);
+}] {
+    n0 = size(&(*links).items);
+    ghost prevQ = ghostLookupLocal(&(*links).last, query.key);
+    dA = linkAppendMutFor(links, key, item, query);
+    affirm size((*links).items) = n0 + 1;
+    affirm query.key != key => lookupLocal((*links).last, query.key) === prevQ;
+    affirm linkPrevTail((*links).prev) = 0 - 1;
+    affirm linkCanPop(*links, key, item) === true;
+    ok = linkPopMutFor(links, key, item, query);
+    affirm ok === true;
+    return 0;
+};
+
+// 3b. Symbolic D4d proof checks: weight delta & retained-key monotonicity.
+fn checkWeightsRoundTripLaw(weights: &mut HashMap<Int, Int>, key: Int, ghost query: &IntKeyQuery) -> Int writes(weights) [{ }] [{
+    affirm return = 0;
+    affirm lookupLocal(*weights, key) === ValueLookup::Found { term: weightLookup(old(*weights), key) };
+    affirm query.key != key => lookupLocal(*weights, query.key) === lookupLocal(old(*weights), query.key);
+}] {
+    ghost w0 = weightLookup(*weights, key);
+    dW1 = addWeightMutFor(weights, key, 1, query);
+    ghost w1 = weightLookup(*weights, key);
+    affirm w1 = w0 + 1;
+    dW2 = addWeightMutFor(weights, key, 0 - 1, query);
+    return 0;
+};
+
+// 4a. Symbolic D4d proof checks: non-first id duplicate preservation vs deletion and frame laws.
+fn checkConstantUnwindNonFirstLaw(constantAt1: &mut HashMap<Int, Int>, valueAt1: &mut HashMap<Int, Int>, constants: &List<ConstantTerm>, p: Int, cId: Int, sv: Int, ghost idQ: &IntKeyQuery, ghost valQ: &IntKeyQuery) -> Int writes(constantAt1, valueAt1) [{
+    affirm p >= 0 && p <= size(constants);
+    affirm idQ.key != cId && valQ.key != sv;
+    affirm lookupLocal(*valueAt1, sv) === ValueLookup::Found { term: cId };
+}] [{
+    affirm return = 0;
+    affirm lookupLocal(*constantAt1, idQ.key) === lookupLocal(old(*constantAt1), idQ.key);
+    affirm lookupLocal(*valueAt1, valQ.key) === lookupLocal(old(*valueAt1), valQ.key);
+}] {
+    ghost origVal1 = ghostCloneLocalMap(valueAt1);
+    wasFirst1 = unindexConstIdAt(constantAt1, cId, p, idQ);
+    dV1 = unindexSmallValAt(valueAt1, constants, p, cId, sv, wasFirst1, valQ);
+    affirm wasFirst1 === false && smallIntLookup(constants, p, sv) !== ValueLookup::Missing => *valueAt1 === origVal1;
+    affirm wasFirst1 === false && smallIntLookup(constants, p, sv) !== ValueLookup::Missing => lookupLocal(*valueAt1, sv) === ValueLookup::Found { term: cId };
+    affirm wasFirst1 === false && smallIntLookup(constants, p, sv) === ValueLookup::Missing => lookupLocal(*valueAt1, sv) === ValueLookup::Missing;
+    return 0;
+};
+
+// 4b. Symbolic D4d proof checks: first id deletes constantAt[cId] and valueAt[sv], preserving frame keys.
+fn checkConstIdFirstLaw(constantAt2: &mut HashMap<Int, Int>, p: Int, cId: Int, ghost idQ: &IntKeyQuery) -> Bool writes(constantAt2) [{
+    affirm idQ.key != cId;
+    affirm lookupLocal(*constantAt2, cId) === ValueLookup::Found { term: p };
+}] [{
+    affirm return === true;
+    affirm lookupLocal(*constantAt2, cId) === ValueLookup::Missing;
+    affirm lookupLocal(*constantAt2, idQ.key) === lookupLocal(old(*constantAt2), idQ.key);
+}] {
+    return unindexConstIdAt(constantAt2, cId, p, idQ);
+};
+
+fn checkSmallValFirstLaw(valueAt2: &mut HashMap<Int, Int>, constants: &List<ConstantTerm>, p: Int, cId: Int, sv: Int, ghost valQ: &IntKeyQuery) -> Int writes(valueAt2) [{
+    affirm p >= 0 && p <= size(constants) && valQ.key != sv;
+    affirm lookupLocal(*valueAt2, sv) === ValueLookup::Found { term: cId };
+}] [{
+    affirm return = 0;
+    affirm lookupLocal(*valueAt2, sv) === ValueLookup::Missing;
+    affirm lookupLocal(*valueAt2, valQ.key) === lookupLocal(old(*valueAt2), valQ.key);
+}] {
+    dV = unindexSmallValAt(valueAt2, constants, p, cId, sv, true, valQ);
+    return 0;
+};
+
+fn baseState() -> ExecutionState {
+    ctx = emptyContext();
+    // Host terms: 1 = const 1, 2 = const 2, 3 = x, 4 = y, 5 = const 999
+    ctx.constants.push(ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(1) });
+    ctx.constants.push(ConstantTerm { id: 2, kind: ConstantKind::IntConst, value: viSmall(2) });
+    ctx.constants.push(ConstantTerm { id: 5, kind: ConstantKind::IntConst, value: viSmall(999) });
+    locals = HashMap::new();
+    locals = bindLocal(locals, 10, 3);
+    return ExecutionState {
+        context: ctx,
+        locals: locals,
+        templates: [],
+        alloc: TermAllocator { hostLimit: 6, nextTerm: 6 },
+        localLimit: 16
+    };
+};
+
+fn sameLookup(a: ValueLookup, b: ValueLookup) -> Bool {
+    if a is ValueLookup::Found && b is ValueLookup::Found {
+        return (a as ValueLookup::Found).term = (b as ValueLookup::Found).term;
+    };
+    return (a is ValueLookup::Missing) && (b is ValueLookup::Missing);
+};
+
+// 5. Runtime probe: reachable legal control + scoped contradiction (single & nested) cannot escape scopedRun.
+fn probeScopedContradictionNoEscape() -> Int {
+    // 5a. Reachable legal control: satisfiable guard + provable conclusion -> Ok, state restored
+    st0 = baseState();
+    idx0 = indexFacts(noFactIndex(), &st0.context);
+    legalSteps = [
+        ExecutionStep::Assign { local: 10, value: ValueRef::Term { term: 1 } },
+        ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 3 }, right: ValueRef::Term { term: 1 } },
+        ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 3 }, right: ValueRef::Term { term: 1 }, quiet: false }
+    ];
+    ghost q10 = IntKeyQuery { key: 10 };
+    ghost q99 = IntKeyQuery { key: 99 };
+    rLegal = checkScopedRunLaw(st0, idx0, &legalSteps, &q10);
+    if !(rLegal.result.outcome is StepOutcome::Ok) { return 1; };
+    if sameLookup(lookupLocal(&rLegal.result.state.locals, 10), ValueLookup::Found { term: 3 }) = false { return 2; };
+    if sameLookup(lookupLocal(&rLegal.result.state.locals, 99), ValueLookup::Missing) = false { return 3; };
+    if size(&rLegal.result.state.context.equalities) != 0 { return 4; };
+
+    // 5b. Contradictory guard inside Scoped -> vacuous Ok inside, !(outcome is Unreachable), outside Check fails!
+    badInner = [
+        ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 3 }, right: ValueRef::Term { term: 1 } },
+        ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 3 }, right: ValueRef::Term { term: 2 } },
+        ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 4 }, right: ValueRef::Term { term: 5 }, quiet: false }
+    ];
+    rScoped = scopedRunFor(rLegal.result.state, rLegal.index, &badInner, 0, 2, &q99);
+    if !(rScoped.result.outcome is StepOutcome::Ok) { return 5; };
+    // Outside check of unrelated goal y = 999 MUST fail (Unproved)!
+    afterOut = executeSteps(rScoped.result.state, [
+        ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 4 }, right: ValueRef::Term { term: 5 }, quiet: false }
+    ]);
+    if !(afterOut.outcome is StepOutcome::Unproved) { return 6; };
+
+    // 5c. Nested ExecutionStep::Scoped: inner contradiction stays vacuous inside inner scope,
+    //     outer scope's own Check(y = 999) MUST still be Unproved!
+    stN = baseState();
+    nestedOuter = [
+        ExecutionStep::Scoped {
+            steps: [
+                ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 3 }, right: ValueRef::Term { term: 1 } },
+                ExecutionStep::Scoped {
+                    steps: [
+                        ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 3 }, right: ValueRef::Term { term: 2 } },
+                        ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 4 }, right: ValueRef::Term { term: 5 }, quiet: false }
+                    ]
+                },
+                ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 4 }, right: ValueRef::Term { term: 5 }, quiet: false }
+            ]
+        }
+    ];
+    rNested = executeSteps(stN, nestedOuter);
+    if !(rNested.outcome is StepOutcome::Unproved) { return 7; };
+    return 0;
+};
+
+// Helper: verify consumer-lookup observational equivalence between two FactIndexes over test keys.
+fn indexesObsEqual(a: &FactIndex, b: &FactIndex, ids: &List<Int>, smallVals: &List<Int>) -> Bool {
+    if size(&a.counts) != 7 || size(&b.counts) != 7 { return false; };
+    for k in 0..7 {
+        if get(&a.counts, k) != get(&b.counts, k) { return false; };
+    };
+    for id in ids {
+        if a.weights.lookup(id, 0) != b.weights.lookup(id, 0) { return false; };
+        if sameLookup(lookupLocal(&a.constantAt, id), lookupLocal(&b.constantAt, id)) = false { return false; };
+    };
+    for sv in smallVals {
+        if sameLookup(lookupLocal(&a.valueAt, sv), lookupLocal(&b.valueAt, sv)) = false { return false; };
+    };
+    if size(&a.bigValues) != size(&b.bigValues) { return false; };
+    for bi in 0..size(&a.bigValues) {
+        ca = get(&a.bigValues, bi);
+        cb = get(&b.bigValues, bi);
+        if ca.id != cb.id || viEq(&ca.value, &cb.value) = false { return false; };
+    };
+    return true;
+};
+
+// 6. Runtime probe: all 4 duplicate small/big IntConst unwind fixes, same-length suffix replacement vs rebuilt index,
+//    and zero-weight retained key observational equivalence.
+fn probeIndexUnwindObsEquiv() -> Int {
+    v1e9 = viSmall(1000000000);
+    v1e18 = viMul(&v1e9, &v1e9);
+    big1 = viMul(&v1e18, &v1e9);
+    v7 = viSmall(7);
+    big2 = viMul(&big1, &v7);
+    ids = [1, 2, 3, 9, 10, 11, 100, 101];
+    smallVals = [10, 42, 99];
+    sizes1 = [0, 0, 1, 0, 0, 0, 0];
+    sizes2 = [0, 0, 2, 0, 0, 0, 0];
+
+    // 6a-i. Same-id duplicate small IntConst (Const(1, 42) then Const(1, 42)) must preserve valueAt[42] = Found(1) via hasSmallIntBefore
+    ctxSame = emptyContext();
+    ctxSame.constants.push(ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(42) });
+    idxSame = indexFacts(noFactIndex(), &ctxSame);
+    ctxSame.constants.push(ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(42) });
+    ctxSame.equalities.push(EqualityFact { left: 100, right: 101 });
+    idxSame = indexFacts(idxSame, &ctxSame);
+    IndexPop { index: unwoundSame, ok: okSame } = unindexed(idxSame, &ctxSame, &sizes1);
+    if okSame = false { return 10; };
+    // Zero-weight retained key check: consumer lookup(100, 0) == 0 even if key 100 stays in weights map
+    if unwoundSame.weights.lookup(100, 0) != 0 || unwoundSame.weights.lookup(101, 0) != 0 { return 11; };
+    ctxSamePre = truncatedContext(ctxSame, &sizes1);
+    rebuiltSame = indexFacts(noFactIndex(), &ctxSamePre);
+    if indexesObsEqual(&unwoundSame, &rebuiltSame, &ids, &smallVals) = false { return 12; };
+    if sameLookup(lookupLocal(&unwoundSame.valueAt, 42), ValueLookup::Found { term: 1 }) = false { return 13; };
+
+    // Same-length suffix replacement: replace discarded Const(1, 42) with Const(3, 99)
+    ctxSamePre.constants.push(ConstantTerm { id: 3, kind: ConstantKind::IntConst, value: viSmall(99) });
+    reindexed = indexFacts(unwoundSame, &ctxSamePre);
+    freshRep = indexFacts(noFactIndex(), &ctxSamePre);
+    if indexesObsEqual(&reindexed, &freshRep, &ids, &smallVals) = false { return 14; };
+
+    // 6a-ii. Same-id distinct-value small IntConst (Const(1, 10) then Const(1, 42)) must delete valueAt[42] while keeping constantAt[1] = 0 and valueAt[10] = Found(1)
+    ctxDist = emptyContext();
+    ctxDist.constants.push(ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(10) });
+    idxDist = indexFacts(noFactIndex(), &ctxDist);
+    ctxDist.constants.push(ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(42) });
+    idxDist = indexFacts(idxDist, &ctxDist);
+    IndexPop { index: unwoundDist, ok: okDist } = unindexed(idxDist, &ctxDist, &sizes1);
+    if okDist = false { return 21; };
+    if sameLookup(lookupLocal(&unwoundDist.constantAt, 1), ValueLookup::Found { term: 0 }) = false { return 22; };
+    if sameLookup(lookupLocal(&unwoundDist.valueAt, 10), ValueLookup::Found { term: 1 }) = false { return 23; };
+    if sameLookup(lookupLocal(&unwoundDist.valueAt, 42), ValueLookup::Missing) = false { return 24; };
+    ctxDistPre = truncatedContext(ctxDist, &sizes1);
+    rebuiltDist = indexFacts(noFactIndex(), &ctxDistPre);
+    if indexesObsEqual(&unwoundDist, &rebuiltDist, &ids, &smallVals) = false { return 25; };
+
+    // 6b. Same-id duplicate big IntConst unwind (Const(10, big1) then Const(10, big1)) must preserve (10, big1) via hasBigIntBefore
+    ctxBig = emptyContext();
+    ctxBig.constants.push(ConstantTerm { id: 10, kind: ConstantKind::IntConst, value: clone(big1) });
+    idxBig = indexFacts(noFactIndex(), &ctxBig);
+    ctxBig.constants.push(ConstantTerm { id: 10, kind: ConstantKind::IntConst, value: clone(big1) });
+    idxBig = indexFacts(idxBig, &ctxBig);
+    IndexPop { index: unwoundBig1, ok: okBig1 } = unindexed(idxBig, &ctxBig, &sizes1);
+    if okBig1 = false { return 15; };
+    ctxBigPre = truncatedContext(ctxBig, &sizes1);
+    rebuiltBig1 = indexFacts(noFactIndex(), &ctxBigPre);
+    if indexesObsEqual(&unwoundBig1, &rebuiltBig1, &ids, &smallVals) = false { return 16; };
+
+    // 6c. Cross-value same-id big IntConst unwind with seeded earlier big2:
+    //     [Const(9, big2), Const(10, big1), Const(10, big2)] unwound to size 2
+    //     (lastBig.id == 10 == c.id while viEq(big1, big2) == false: must keep (10, big1)!)
+    ctxCross = emptyContext();
+    ctxCross.constants.push(ConstantTerm { id: 9, kind: ConstantKind::IntConst, value: clone(big2) });
+    ctxCross.constants.push(ConstantTerm { id: 10, kind: ConstantKind::IntConst, value: clone(big1) });
+    idxCross = indexFacts(noFactIndex(), &ctxCross);
+    ctxCross.constants.push(ConstantTerm { id: 10, kind: ConstantKind::IntConst, value: clone(big2) });
+    idxCross = indexFacts(idxCross, &ctxCross);
+    IndexPop { index: unwoundCross, ok: okCross } = unindexed(idxCross, &ctxCross, &sizes2);
+    if okCross = false { return 17; };
+    ctxCrossPre = truncatedContext(ctxCross, &sizes2);
+    rebuiltCross = indexFacts(noFactIndex(), &ctxCrossPre);
+    if indexesObsEqual(&unwoundCross, &rebuiltCross, &ids, &smallVals) = false { return 18; };
+
+    // 6d. Exercise symbolic link, weight, and constant-unwind laws at runtime
+    links = HullLinks { items: [], next: [], prev: [], first: HashMap::new(), last: HashMap::new() };
+    k7 = 7;
+    ghost dm7 = lemmaMapKey(&links.last, &k7);
+    affirm lookupLocal(links.last, 7) === ValueLookup::Missing;
+    weights = HashMap::new();
+    ghost q0 = IntKeyQuery { key: 999 };
+    ghost idQ = IntKeyQuery { key: 998 };
+    ghost valQ = IntKeyQuery { key: 997 };
+    if checkLinksRoundTripLaw(&mut links, 7, 123, &q0) != 0 { return 19; };
+    if checkWeightsRoundTripLaw(&mut weights, 7, &q0) != 0 { return 20; };
+    caNF = bindLocal(bindLocal(HashMap::new(), 998, 77), 1, 0);
+    vaNF = bindLocal(bindLocal(HashMap::new(), 997, 88), 42, 1);
+    if checkConstantUnwindNonFirstLaw(&mut caNF, &mut vaNF, &ctxSamePre.constants, 1, 1, 42, &idQ, &valQ) != 0 { return 26; };
+    if sameLookup(lookupLocal(&vaNF, 42), ValueLookup::Found { term: 1 }) = false { return 28; };
+    if sameLookup(lookupLocal(&vaNF, 997), ValueLookup::Found { term: 88 }) = false { return 29; };
+    caF = bindLocal(bindLocal(HashMap::new(), 998, 77), 1, 1);
+    vaF = bindLocal(bindLocal(HashMap::new(), 997, 88), 42, 1);
+    if checkConstIdFirstLaw(&mut caF, 1, 1, &idQ) = false { return 27; };
+    if checkSmallValFirstLaw(&mut vaF, &ctxSamePre.constants, 1, 1, 42, &valQ) != 0 { return 33; };
+    if sameLookup(lookupLocal(&caF, 1), ValueLookup::Missing) = false { return 30; };
+    if sameLookup(lookupLocal(&vaF, 42), ValueLookup::Missing) = false { return 31; };
+    if sameLookup(lookupLocal(&vaF, 997), ValueLookup::Found { term: 88 }) = false { return 32; };
+    return 0;
+};
+
+fn main() -> Int {
+    r1 = probeScopedContradictionNoEscape();
+    if r1 != 0 { return r1; };
+    r2 = probeIndexUnwindObsEquiv();
+    if r2 != 0 { return r2; };
+    return 0;
+};
+
+return main();

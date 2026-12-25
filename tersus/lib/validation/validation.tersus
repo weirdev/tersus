@@ -1,14 +1,15 @@
-import validation::context { analyzeContext, analyzeContextWith, analyzeContextWithClasses, contextDifferent, contextEqual, contextWithin, contextWithinUnder, sumOrders, entailsConstructorDisequality, entailsPartDisequality, entailsVariantDisequality, integerValue, integerValueIn, knownNonnegativeWith, pairKey, signFacts };
+import validation::context { IntKeyQuery, analyzeContext, analyzeContextWithClasses, contextDifferent, contextEqual, contextWithinUnder, sumOrders, entailsConstructorDisequality, entailsPartDisequality, entailsVariantDisequality, integerValue, integerValueIn, knownNonnegativeWith, pairKey, signFacts };
 import std::bitset::bitset { BitSet };
 import std::multimap::multimap { MultiMap };
 import validation::differences { isSizeTerm, semanticFacts };
 import validation::execution { firstRung, lastRung, sliceBudgets };
 import validation::linear { LinearCache, emptyLinearCache, linearEntailsEqualInCached, linearEntailsIn, linearEntailsInCached };
-import validation::joins { linkAppend, linkPop, linkedItems, noLinks };
-import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, EqualityFact, ExecutionState, OrderFact, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, isBuiltinFn, isComparisonBuiltin, sameValidatorBuiltin, sameValidatorFn };
-import validation::model { CachedAnswer, ContextAnalysis, EntailmentCache, FactIndex, GetFact, HullLinks, IntegerLookup, NearApplications, RelationFact, ValidatorGoal, ValueLookup };
+import validation::joins { linkAppend, linkAppendMutFor, linkPopMutFor, linkedItems, noLinks };
+import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, EqualityFact, ExecutionState, OrderFact, ValInt, ValidatorBuiltin, ValidatorContext, ValidatorFn, VariantFact, isBuiltinFn, isComparisonBuiltin, sameValidatorBuiltin, sameValidatorFn };
+import validation::model { ContextAnalysis, FactIndex, GetFact, HullLinks, IntegerLookup, NearApplications, RelationFact, ValidatorGoal, ValueLookup };
 import validation::relations { closedDisequality, containsValue, emptyIntMap, hasDifferenceIn, hasDifferenceInVal, intAt, leastClasses, minInt, sameFnIn, sameIn };
-import validation::sequenceFacts { finiteGetEqual, forallConstant, forallEqual, forallShift, getFactsTranslated, modDifferent, modIsSelf, setGetEqual };
+import validation::sequenceFacts { finiteGetSide, forallConstantSide, forallEqual, forallShiftSide, getFactsTranslated, modDifferent, modIsSelf, setGetSide };
+import validation::state { ghostLookupLocal, lemmaMapInsertMono, lookupLocal, mapInsertIntFor, mapRemoveIntFor };
 import validation::valint { viAsSmall, viEq, viIsNeg, viIsSmall, viIsZero, viLe, viLt, viNegOne, viZero };
 
 
@@ -66,10 +67,6 @@ fn recognizedGoal(goal: &ValidatorGoal) -> Bool {
 };
 
 // What a goal needs no closure of the context for.
-fn entailsGoalDirectly(context: &ValidatorContext, goal: &ValidatorGoal) -> Bool {
-    return entailsGoalDirectlyIn(context, leastClasses(semanticFacts(context.equalities, context.applications, context.constants)), goal);
-};
-
 // The same, given the classes of the context's semantic facts (a caller that
 // asks several goals of one context makes them once)
 fn entailsGoalDirectlyIn(context: &ValidatorContext, classes: &HashMap<Int, Int>, goal: &ValidatorGoal) -> Bool {
@@ -206,11 +203,6 @@ fn forallDifferentSideFor(context: &ValidatorContext, analysis: &ContextAnalysis
         };
     };
     return false;
-};
-
-fn forallDifferent(context: &ValidatorContext, analysis: &ContextAnalysis, left: Int, right: Int) -> Bool {
-    if forallDifferentSide(context, analysis, left, right) { return true; };
-    return forallDifferentSide(context, analysis, right, left);
 };
 
 fn differentByParts(context: &ValidatorContext, analysis: &ContextAnalysis, left: Int, right: Int) -> Bool {
@@ -479,7 +471,7 @@ fn hasFloatEqKnown(context: &ValidatorContext, classes: &HashMap<Int, Int>, a: I
     return false;
 };
 
-fn floatKnownNonZero(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int) -> Bool {
+fn floatKnownZeroCmp(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int, wantEq: Bool) -> Bool {
     tr = ufFind(classes, term);
     for i in 0..size(context.applications) {
         app = get(context.applications, i);
@@ -488,13 +480,11 @@ fn floatKnownNonZero(context: &ValidatorContext, classes: &HashMap<Int, Int>, te
             if (op is ValidatorBuiltin::FloatEq) || (op is ValidatorBuiltin::FloatNeq) {
                 a0 = get(app.arguments, 0);
                 a1 = get(app.arguments, 1);
-                r0 = ufFind(classes, a0);
-                r1 = ufFind(classes, a1);
-                if (r0 = tr && isFloatZeroTerm(context, classes, a1)) || (r1 = tr && isFloatZeroTerm(context, classes, a0)) {
+                if (ufFind(classes, a0) = tr && isFloatZeroTerm(context, classes, a1)) || (ufFind(classes, a1) = tr && isFloatZeroTerm(context, classes, a0)) {
                     bv = floatEqBoolVal(context, classes, app.id);
                     if bv >= 0 {
                         eqHolds = ((op is ValidatorBuiltin::FloatEq) && bv = 1) || ((op is ValidatorBuiltin::FloatNeq) && bv = 0);
-                        if eqHolds = false { return true; };
+                        if eqHolds = wantEq { return true; };
                     };
                 };
             };
@@ -503,29 +493,13 @@ fn floatKnownNonZero(context: &ValidatorContext, classes: &HashMap<Int, Int>, te
     return false;
 };
 
+fn floatKnownNonZero(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int) -> Bool {
+    return floatKnownZeroCmp(context, classes, term, false);
+};
+
 fn floatKnownZero(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int) -> Bool {
     if isFloatZeroTerm(context, classes, term) { return true; };
-    tr = ufFind(classes, term);
-    for i in 0..size(context.applications) {
-        app = get(context.applications, i);
-        if size(app.arguments) = 2 && (app.function is ValidatorFn::Builtin) {
-            op = (app.function as ValidatorFn::Builtin).op;
-            if (op is ValidatorBuiltin::FloatEq) || (op is ValidatorBuiltin::FloatNeq) {
-                a0 = get(app.arguments, 0);
-                a1 = get(app.arguments, 1);
-                r0 = ufFind(classes, a0);
-                r1 = ufFind(classes, a1);
-                if (r0 = tr && isFloatZeroTerm(context, classes, a1)) || (r1 = tr && isFloatZeroTerm(context, classes, a0)) {
-                    bv = floatEqBoolVal(context, classes, app.id);
-                    if bv >= 0 {
-                        eqHolds = ((op is ValidatorBuiltin::FloatEq) && bv = 1) || ((op is ValidatorBuiltin::FloatNeq) && bv = 0);
-                        if eqHolds { return true; };
-                    };
-                };
-            };
-        };
-    };
-    return false;
+    return floatKnownZeroCmp(context, classes, term, true);
 };
 
 fn floatKnownNonNan(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int) -> Bool {
@@ -613,13 +587,6 @@ fn floatContradictory(context: &ValidatorContext, classes: &HashMap<Int, Int>) -
     return false;
 };
 
-fn floatDifferentFacts(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int) -> Bool {
-    if hasFloatEqKnown(context, classes, left, right, false) {
-        if floatKnownNonNan(context, classes, left) && floatKnownNonNan(context, classes, right) { return true; };
-    };
-    return false;
-};
-
 // IEEE-754 §5.11: non-zero equal floats have identical bit patterns, and FloatEq is an equivalence relation on non-NaN floats.
 fn floatEqualFacts(context: &ValidatorContext, classes: &HashMap<Int, Int>, left: Int, right: Int) -> Bool {
     if hasFloatEqKnown(context, classes, left, right, true) {
@@ -681,11 +648,11 @@ fn entailsGoalAnalyzedCached(context: &ValidatorContext, analysis: &ContextAnaly
         if contextEqual(analysis.classes, analysis.differences, g.left, g.right) { return true; };
         if floatEqualFacts(context, analysis.classes, g.left, g.right) { return true; };
         if forallEqual(context, analysis, g.left, g.right) { return true; };
-        if forallConstant(context, analysis, g.left, g.right) { return true; };
-        if forallShift(context, analysis, g.left, g.right) { return true; };
+        if (forallConstantSide(context, analysis, g.left, g.right) || forallConstantSide(context, analysis, g.right, g.left)) { return true; };
+        if (forallShiftSide(context, analysis, g.left, g.right) || forallShiftSide(context, analysis, g.right, g.left)) { return true; };
         if modIsSelf(context, analysis, g.left, g.right) { return true; };
-        if finiteGetEqual(context, analysis, g.left, g.right) { return true; };
-        if setGetEqual(context, analysis, g.left, g.right) { return true; };
+        if (finiteGetSide(context, analysis, g.left, g.right) || finiteGetSide(context, analysis, g.right, g.left)) { return true; };
+        if (setGetSide(context, analysis, g.left, g.right) || setGetSide(context, analysis, g.right, g.left)) { return true; };
         if relationAppsEqual(context, analysis, g.left, g.right) { return true; };
         derived = extensionalEqualities(context, analysis);
         for instance in forallInstanceEqualities(context, analysis) { derived.push(instance); };
@@ -710,8 +677,8 @@ fn entailsGoalAnalyzedCached(context: &ValidatorContext, analysis: &ContextAnaly
         if contextWithinUnder(context, analysis.classes, g.left, g.right) { return true; };
         if contextWithinUnder(context, analysis.classes, g.right, g.left) { return true; };
         if entailsPartDisequality(context, analysis.classes, analysis.orders, g.left, g.right) { return true; };
-        if floatDifferentFacts(context, analysis.classes, g.left, g.right) { return true; };
-        if forallDifferent(context, analysis, g.left, g.right) { return true; };
+        if hasFloatEqKnown(context, analysis.classes, g.left, g.right, false) && floatKnownNonNan(context, analysis.classes, g.left) && floatKnownNonNan(context, analysis.classes, g.right) { return true; };
+        if forallDifferentSide(context, analysis, g.left, g.right) || forallDifferentSide(context, analysis, g.right, g.left) { return true; };
         return modDifferent(context, analysis, g.left, g.right);
     };
     if goal is ValidatorGoal::Less {
@@ -743,7 +710,7 @@ fn entailsGoalAnalyzedCached(context: &ValidatorContext, analysis: &ContextAnaly
     };
     if goal is ValidatorGoal::Within {
         g = goal as ValidatorGoal::Within;
-        return contextWithin(context, g.inner, g.outer);
+        return contextWithinUnder(context, leastClasses(closeContext(context)), g.inner, g.outer);
     };
     return false;
 };
@@ -863,136 +830,263 @@ fn entailsGoal(context: &ValidatorContext, goal: ValidatorGoal) -> Bool {
 
 // The cache keeps the semantic facts of a context and their classes, so
 // several goals asked of one context make them once.
-fn entailmentCache(context: &ValidatorContext) -> EntailmentCache {
-    return EntailmentCache { plain: clone(context), plainClassesMade: false, plainSemantic: [], plainClasses: emptyIntMap() };
-};
-
-fn entailsAnyCached(cache: EntailmentCache, goals: &List<ValidatorGoal>) -> CachedAnswer {
-    c = cache;
-    recognized = false;
-    for gPosition in 0..size(goals) {
-        if recognizedGoal(get(goals, gPosition)) { recognized = true; };
-    };
-    if recognized = false { return CachedAnswer { holds: false, cache: c }; };
-    if c.plainClassesMade = false {
-        semantic = semanticFacts(c.plain.equalities, c.plain.applications, c.plain.constants);
-        classes = leastClasses(semantic);
-        c.plainSemantic = semantic; c.plainClasses = classes; c.plainClassesMade = true;
-    };
-    holds = entailsAnyWith(c.plain, c.plainSemantic, c.plainClasses, goals);
-    return CachedAnswer { holds: holds, cache: c };
-};
-
-fn entailsGoalCached(cache: EntailmentCache, goal: ValidatorGoal) -> CachedAnswer {
-    return entailsAnyCached(cache, [goal]);
-};
-
-fn noFactIndex() -> FactIndex {
+fn noFactIndex() -> FactIndex [{ }] [{
+    affirm size(return.counts) = 7;
+    affirm size(return.bigValues) = 0;
+}] {
     return FactIndex { equalities: noLinks(), applications: noLinks(), orders: noLinks(), different: noLinks(), variants: noLinks(), differences: noLinks(), weights: emptyIntMap(), constantAt: emptyIntMap(), valueAt: emptyIntMap(), bigValues: [], counts: [0, 0, 0, 0, 0, 0, 0], work: 0 };
 };
 
 // A fact costs 1, plus 2 per term it mentions: reaching the term and copying
 // the one constant fact a reached term brings with it. A term's weight sums
 // that over its links, so it bounds what expanding the term is charged.
-fn termCost() -> Int { return 2; };
-
-fn addWeightMut(weights: &mut HashMap<Int, Int>, term: Int, cost: Int) -> Int writes(weights) [{ }] [{ }] {
-    w = (*weights).lookup(term, 0);
-    (*weights).insert(term, w + cost);
+ghost fn weightOfLookup(v: ValueLookup) -> Int [{ }] [{
+    affirm v === ValueLookup::Missing => return = 0;
+    affirm v is ValueLookup::Found => return = (v as ValueLookup::Found).term;
+}] {
+    if v is ValueLookup::Found { return (v as ValueLookup::Found).term; };
     return 0;
 };
 
-fn addWeight(weights: HashMap<Int, Int>, term: Int, cost: Int) -> HashMap<Int, Int> {
-    d = addWeightMut(&mut weights, term, cost);
-    return weights;
+ghost fn weightLookup(weights: &HashMap<Int, Int>, key: Int) -> Int [{ }] [{
+    affirm return = weightOfLookup(lookupLocal(weights, key));
+}] {
+    return weightOfLookup(lookupLocal(weights, key));
+};
+
+fn addWeightMutFor(weights: &mut HashMap<Int, Int>, term: Int, cost: Int, ghost query: &IntKeyQuery) -> Int writes(weights) [{ }] [{
+    affirm lookupLocal(*weights, term) === ValueLookup::Found { term: weightLookup(old(*weights), term) + cost };
+    affirm query.key != term => lookupLocal(*weights, query.key) === lookupLocal(old(*weights), query.key);
+    affirm lookupLocal(old(*weights), query.key) !== ValueLookup::Missing => lookupLocal(*weights, query.key) !== ValueLookup::Missing;
+}] {
+    ghost ow = weightLookup(weights, term);
+    ghost oldQ = ghostLookupLocal(weights, query.key);
+    cur = lookupLocal(weights, term);
+    if cur is ValueLookup::Found {
+        w = (cur as ValueLookup::Found).term;
+        affirm w = ow;
+        nextW = w + cost;
+        d1 = mapInsertIntFor(weights, term, nextW, query);
+        ghost newK1 = ghostLookupLocal(weights, term);
+        ghost newQ1 = ghostLookupLocal(weights, query.key);
+        ghost dm1 = lemmaMapInsertMono(term, query.key, oldQ, newQ1, newK1, nextW);
+        return 0;
+    };
+    affirm ow = 0;
+    d2 = mapInsertIntFor(weights, term, cost, query);
+    ghost newK2 = ghostLookupLocal(weights, term);
+    ghost newQ2 = ghostLookupLocal(weights, query.key);
+    ghost dm2 = lemmaMapInsertMono(term, query.key, oldQ, newQ2, newK2, cost);
+    return 0;
+};
+
+fn isSmallIntConst(c: &ConstantTerm, sv: Int) -> Bool [{ }] [{
+    affirm return === true => (c.kind is ConstantKind::IntConst) && viIsSmall(c.value) === true && viAsSmall(c.value) = sv;
+    affirm (c.kind is ConstantKind::IntConst) && viIsSmall(c.value) === true && viAsSmall(c.value) = sv => return === true;
+}] {
+    if !(c.kind is ConstantKind::IntConst) { return false; };
+    if !viIsSmall(&c.value) { return false; };
+    return viAsSmall(&c.value) = sv;
+};
+
+ghost fn smallIntLookup(constants: &List<ConstantTerm>, limit: Int, sv: Int) -> ValueLookup [{
+    affirm limit >= 0 && limit <= size(constants);
+}] [{
+    affirm limit = 0 => return === ValueLookup::Missing;
+    affirm limit > 0 => isSmallIntConst(get(constants, limit - 1), sv) === true => return !== ValueLookup::Missing;
+    affirm limit > 0 => isSmallIntConst(get(constants, limit - 1), sv) === false => return === smallIntLookup(constants, limit - 1, sv);
+}] shrinks limit {
+    if limit = 0 { return ValueLookup::Missing; };
+    prev = smallIntLookup(constants, limit - 1, sv);
+    if prev is ValueLookup::Found { return prev; };
+    c = get(constants, limit - 1);
+    if isSmallIntConst(c, sv) { return ValueLookup::Found { term: c.id }; };
+    return ValueLookup::Missing;
+};
+
+fn hasSmallIntBefore(constants: &List<ConstantTerm>, limit: Int, sv: Int) -> Bool [{
+    affirm limit >= 0 && limit <= size(constants);
+}] [{
+    affirm return === true => smallIntLookup(constants, limit, sv) !== ValueLookup::Missing;
+    affirm return === false => smallIntLookup(constants, limit, sv) === ValueLookup::Missing;
+}] {
+    i = limit;
+    while i > 0 [{
+        affirm i >= 0 && i <= limit;
+        affirm smallIntLookup(constants, limit, sv) === smallIntLookup(constants, i, sv);
+    }] shrinks i {
+        ghost sCur = smallIntLookup(constants, i, sv);
+        if isSmallIntConst(get(constants, i - 1), sv) { return true; };
+        i = i - 1;
+    };
+    ghost s0 = smallIntLookup(constants, 0, sv);
+    return false;
+};
+
+fn hasBigIntBefore(constants: &List<ConstantTerm>, limit: Int, val: &ValInt) -> Bool [{ affirm limit >= 0; affirm limit <= size(constants); }] [{ }] {
+    for j in 0..limit { c = get(constants, j); if (c.kind is ConstantKind::IntConst) && !viIsSmall(&c.value) && viEq(&c.value, val) { return true; }; };
+    return false;
+};
+
+fn unindexConstIdAt(constantAt: &mut HashMap<Int, Int>, cId: Int, p: Int, ghost idQ: &IntKeyQuery) -> Bool writes(constantAt) [{ }] [{
+    affirm lookupLocal(old(*constantAt), cId) === ValueLookup::Found { term: p } => return === true && lookupLocal(*constantAt, cId) === ValueLookup::Missing;
+    affirm lookupLocal(old(*constantAt), cId) !== ValueLookup::Found { term: p } => return === false && *constantAt === old(*constantAt);
+    affirm idQ.key != cId => lookupLocal(*constantAt, idQ.key) === lookupLocal(old(*constantAt), idQ.key);
+}] {
+    ca = lookupLocal(constantAt, cId);
+    if ca is ValueLookup::Found {
+        if (ca as ValueLookup::Found).term = p {
+            dRmC = mapRemoveIntFor(constantAt, cId, idQ);
+            return true;
+        };
+    };
+    return false;
+};
+
+fn unindexSmallValAt(valueAt: &mut HashMap<Int, Int>, constants: &List<ConstantTerm>, p: Int, cId: Int, sv: Int, wasFirstId: Bool, ghost valQ: &IntKeyQuery) -> Int writes(valueAt) [{
+    affirm p >= 0 && p <= size(constants);
+}] [{
+    affirm valQ.key != sv => lookupLocal(*valueAt, valQ.key) === lookupLocal(old(*valueAt), valQ.key);
+    affirm lookupLocal(old(*valueAt), sv) === ValueLookup::Found { term: cId } && wasFirstId === true => lookupLocal(*valueAt, sv) === ValueLookup::Missing;
+    affirm lookupLocal(old(*valueAt), sv) === ValueLookup::Found { term: cId } && smallIntLookup(constants, p, sv) === ValueLookup::Missing => lookupLocal(*valueAt, sv) === ValueLookup::Missing;
+    affirm wasFirstId === false && smallIntLookup(constants, p, sv) !== ValueLookup::Missing => *valueAt === old(*valueAt);
+    affirm lookupLocal(old(*valueAt), sv) !== ValueLookup::Found { term: cId } => *valueAt === old(*valueAt);
+}] {
+    va = lookupLocal(valueAt, sv);
+    if va is ValueLookup::Found {
+        if (va as ValueLookup::Found).term = cId {
+            if wasFirstId {
+                dRmV1 = mapRemoveIntFor(valueAt, sv, valQ);
+                return 0;
+            } else {
+                if hasSmallIntBefore(constants, p, sv) {
+                    return 0;
+                } else {
+                    dRmV2 = mapRemoveIntFor(valueAt, sv, valQ);
+                    return 0;
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn unindexConstantsMut(constantAt: &mut HashMap<Int, Int>, valueAt: &mut HashMap<Int, Int>, bigValues: &mut List<ConstantTerm>, constants: &List<ConstantTerm>, from: Int, to: Int) -> Int writes(constantAt, valueAt, bigValues) [{
+    affirm from >= 0 && from <= to && to <= size(constants);
+}] [{ }] {
+    ghost lq = IntKeyQuery { key: 0 };
+    p = to;
+    while p > from [{
+        affirm p >= from;
+        affirm p <= to;
+    }] shrinks p - from {
+        p = p - 1;
+        c = get(constants, p);
+        wasFirstId = unindexConstIdAt(constantAt, c.id, p, &lq);
+        if c.kind is ConstantKind::IntConst {
+            if viIsSmall(&c.value) {
+                dV = unindexSmallValAt(valueAt, constants, p, c.id, viAsSmall(&c.value), wasFirstId, &lq);
+            } else if size(*bigValues) > 0 {
+                lastBig = get(*bigValues, size(*bigValues) - 1);
+                if lastBig.id = c.id && viEq(&lastBig.value, &c.value) {
+                    if wasFirstId || hasBigIntBefore(constants, p, &c.value) = false {
+                        (*bigValues).pop();
+                    };
+                };
+            };
+        };
+    };
+    return 0;
 };
 
 // (a count past the list's size, which a step that drops facts leaves, starts
 // at the end: those positions are not indexed)
-fn indexedFrom(counts: &List<Int>, k: Int, limit: Int) -> Int [{ affirm limit >= 0; }] [{ affirm return >= 0; affirm return <= limit; }] {
-    start = intAt(counts, k, 0);
-    if start < 0 { return 0; };
-    if start > limit { return limit; };
-    return start;
+fn indexPairFactsMut(links: &mut HullLinks, weights: &mut HashMap<Int, Int>, left: Int, right: Int, p: Int, binary: Int) -> Int writes(links, weights) [{ }] [{ }] {
+    ghost lq = IntKeyQuery { key: 0 };
+    d0 = linkAppendMutFor(links, left, p, &lq);
+    d1 = linkAppendMutFor(links, right, p, &lq);
+    d2 = addWeightMutFor(weights, left, binary, &lq);
+    d3 = addWeightMutFor(weights, right, binary, &lq);
+    return 3;
 };
 
-// The index extended with the facts appended since it was last extended
-fn indexFacts(index: FactIndex, context: &ValidatorContext) -> FactIndex {
-    binary = 1 + 2 * termCost();
-    work = index.work;
-    for p in indexedFrom(&index.counts, 0, size(context.equalities))..size(context.equalities) {
-        f = get(context.equalities, p);
-        d0 = linkAppendMut(&mut index.equalities, f.left, p);
-        d1 = linkAppendMut(&mut index.equalities, f.right, p);
-        d2 = addWeightMut(&mut index.weights, f.left, binary);
-        d3 = addWeightMut(&mut index.weights, f.right, binary);
-        work = work + 3;
-    };
-    for p in indexedFrom(&index.counts, 1, size(context.applications))..size(context.applications) {
-        a = get(context.applications, p);
-        cost = 1 + (1 + size(a.arguments)) * termCost();
-        d0 = linkAppendMut(&mut index.applications, a.id, p);
-        d1 = addWeightMut(&mut index.weights, a.id, cost);
-        // (a function id is entered with no weight, so that every id the facts
-        // mention is a key: termInUse asks the weights whether an id is taken)
+fn indexAppsMut(links: &mut HullLinks, weights: &mut HashMap<Int, Int>, apps: &List<ApplicationTerm>, from: Int) -> Int writes(links, weights) [{ affirm from >= 0; affirm from <= size(apps); }] [{ }] {
+    ghost lq = IntKeyQuery { key: 0 };
+    work = 0;
+    for p in from..size(apps) {
+        a = get(apps, p);
+        cost = 1 + (1 + size(a.arguments)) * 2;
+        d0 = linkAppendMutFor(links, a.id, p, &lq);
+        d1 = addWeightMutFor(weights, a.id, cost, &lq);
         if a.function is ValidatorFn::Symbol {
             fid = (a.function as ValidatorFn::Symbol).id;
-            index.weights.insertIfAbsent(fid, 0);
+            (*weights).insertIfAbsent(fid, 0);
         };
         for k in 0..size(a.arguments) {
             arg = get(a.arguments, k);
-            d2 = linkAppendMut(&mut index.applications, arg, p);
-            d3 = addWeightMut(&mut index.weights, arg, cost);
+            d2 = linkAppendMutFor(links, arg, p, &lq);
+            d3 = addWeightMutFor(weights, arg, cost, &lq);
         };
         work = work + 2 + size(a.arguments);
     };
-    for p in indexedFrom(&index.counts, 2, size(context.constants))..size(context.constants) {
-        c = get(context.constants, p);
-        index.constantAt.insertIfAbsent(c.id, p);
-        // (the first term stated to have an integer value, for a step that needs a term of that value)
+    return work;
+};
+
+fn indexConstantsPlainMut(constantAt: &mut HashMap<Int, Int>, valueAt: &mut HashMap<Int, Int>, bigValues: &mut List<ConstantTerm>, constants: &List<ConstantTerm>, from: Int) -> Int writes(constantAt, valueAt, bigValues) [{ affirm from >= 0; affirm from <= size(constants); }] [{ }] {
+    ghost lq = IntKeyQuery { key: 0 };
+    for p in from..size(constants) {
+        c = get(constants, p);
+        if lookupLocal(constantAt, c.id) is ValueLookup::Missing { dC = mapInsertIntFor(constantAt, c.id, p, &lq); };
         if c.kind is ConstantKind::IntConst {
             if viIsSmall(&c.value) {
-                sv = viAsSmall(&c.value);
-                index.valueAt.insertIfAbsent(sv, c.id);
+                if lookupLocal(valueAt, viAsSmall(&c.value)) is ValueLookup::Missing { dV = mapInsertIntFor(valueAt, viAsSmall(&c.value), c.id, &lq); };
             } else {
-                seenBig = false;
-                for bv in &index.bigValues {
-                    if viEq(&bv.value, &c.value) { seenBig = true; };
-                };
-                if seenBig = false { index.bigValues.push(clone(c)); };
+                foundBig = false;
+                for bv in *bigValues { if viEq(&bv.value, &c.value) { foundBig = true; }; };
+                if foundBig = false { (*bigValues).push(clone(c)); };
             };
         };
-        work = work + 1;
     };
-    for p in indexedFrom(&index.counts, 3, size(context.orders))..size(context.orders) {
+    return size(constants) - from;
+};
+
+// The index extended with the facts appended since it was last extended
+fn indexFacts(index: FactIndex, context: &ValidatorContext) -> FactIndex [{ }] [{
+    affirm size(return.counts) = 7;
+    affirm get(return.counts, 0) = size(context.equalities);
+    affirm get(return.counts, 1) = size(context.applications);
+    affirm get(return.counts, 2) = size(context.constants);
+    affirm get(return.counts, 3) = size(context.orders);
+    affirm get(return.counts, 4) = size(context.different);
+    affirm get(return.counts, 5) = size(context.variants);
+    affirm get(return.counts, 6) = size(context.differences);
+}] {
+    ghost lq = IntKeyQuery { key: 0 };
+    binary = 1 + 2 * 2;
+    work = index.work;
+    for p in clampedStart(intAt(&index.counts, 0, 0), size(context.equalities))..size(context.equalities) {
+        f = get(context.equalities, p);
+        work = work + indexPairFactsMut(&mut index.equalities, &mut index.weights, f.left, f.right, p, binary);
+    };
+    work = work + indexAppsMut(&mut index.applications, &mut index.weights, &context.applications, clampedStart(intAt(&index.counts, 1, 0), size(context.applications)));
+    work = work + indexConstantsPlainMut(&mut index.constantAt, &mut index.valueAt, &mut index.bigValues, &context.constants, clampedStart(intAt(&index.counts, 2, 0), size(context.constants)));
+    for p in clampedStart(intAt(&index.counts, 3, 0), size(context.orders))..size(context.orders) {
         f = get(context.orders, p);
-        d0 = linkAppendMut(&mut index.orders, f.smaller, p);
-        d1 = linkAppendMut(&mut index.orders, f.greater, p);
-        d2 = addWeightMut(&mut index.weights, f.smaller, binary);
-        d3 = addWeightMut(&mut index.weights, f.greater, binary);
-        work = work + 3;
+        work = work + indexPairFactsMut(&mut index.orders, &mut index.weights, f.smaller, f.greater, p, binary);
     };
-    for p in indexedFrom(&index.counts, 4, size(context.different))..size(context.different) {
+    for p in clampedStart(intAt(&index.counts, 4, 0), size(context.different))..size(context.different) {
         f = get(context.different, p);
-        d0 = linkAppendMut(&mut index.different, f.left, p);
-        d1 = linkAppendMut(&mut index.different, f.right, p);
-        d2 = addWeightMut(&mut index.weights, f.left, binary);
-        d3 = addWeightMut(&mut index.weights, f.right, binary);
-        work = work + 3;
+        work = work + indexPairFactsMut(&mut index.different, &mut index.weights, f.left, f.right, p, binary);
     };
-    for p in indexedFrom(&index.counts, 5, size(context.variants))..size(context.variants) {
+    for p in clampedStart(intAt(&index.counts, 5, 0), size(context.variants))..size(context.variants) {
         f = get(context.variants, p);
-        d0 = linkAppendMut(&mut index.variants, f.object, p);
-        d1 = addWeightMut(&mut index.weights, f.object, 1 + termCost());
+        d0 = linkAppendMutFor(&mut index.variants, f.object, p, &lq);
+        d1 = addWeightMutFor(&mut index.weights, f.object, 1 + 2, &lq);
         work = work + 2;
     };
-    for p in indexedFrom(&index.counts, 6, size(context.differences))..size(context.differences) {
+    for p in clampedStart(intAt(&index.counts, 6, 0), size(context.differences))..size(context.differences) {
         f = get(context.differences, p);
-        d0 = linkAppendMut(&mut index.differences, f.left, p);
-        d1 = linkAppendMut(&mut index.differences, f.right, p);
-        d2 = addWeightMut(&mut index.weights, f.left, binary);
-        d3 = addWeightMut(&mut index.weights, f.right, binary);
-        work = work + 3;
+        work = work + indexPairFactsMut(&mut index.differences, &mut index.weights, f.left, f.right, p, binary);
     };
     sizes = [size(context.equalities), size(context.applications), size(context.constants), size(context.orders), size(context.different), size(context.variants), size(context.differences)];
     dOldCounts = mem::replace(&mut index.counts, sizes);
@@ -1000,7 +1094,13 @@ fn indexFacts(index: FactIndex, context: &ValidatorContext) -> FactIndex {
     return index;
 };
 
-fn clampedStart(from: Int, limit: Int) -> Int [{ affirm limit >= 0; }] [{ affirm return >= 0; affirm return <= limit; }] {
+fn clampedStart(from: Int, limit: Int) -> Int [{ affirm limit >= 0; }] [{
+    affirm return >= 0;
+    affirm return <= limit;
+    affirm from <= 0 => return = 0;
+    affirm from >= 0 => from <= limit => return = from;
+    affirm from >= limit => return = limit;
+}] {
     if from < 0 { return 0; };
     if from > limit { return limit; };
     return from;
@@ -1010,26 +1110,48 @@ fn clampedStart(from: Int, limit: Int) -> Int [{ affirm limit >= 0; }] [{ affirm
 fn spanThen<T: Clone>(facts: &List<T>, from: Int, to: Int, rest: &List<T>) -> List<T> {
     out = [];
     end = clampedStart(to, size(facts));
-    for p in clampedStart(from, end)..end { out.push(clone(get(facts, p))); };
-    for f in rest { out.push(clone(f)); };
+    start = clampedStart(from, end);
+    for i in start..end { out.push(clone(get(facts, i))); };
+    for item in rest { out.push(clone(item)); };
     return out;
 };
 
-fn truncatedTo<T>(facts: List<T>, length: Int) -> List<T> {
+fn truncatedTo<T>(facts: List<T>, length: Int) -> List<T> [{ }] [{
+    affirm size(return) <= size(facts);
+    affirm length <= 0 => size(return) = 0;
+    affirm length >= 0 && length <= size(facts) => size(return) = length;
+    affirm length >= 0 => size(return) <= length;
+    affirm forall k where k >= 0, k < size(return): get(return, k) === get(facts, k);
+}] {
+    if length >= size(facts) { return facts; };
     out = facts;
-    while size(out) > length && size(out) > 0 [{ affirm size(out) >= 0; }] shrinks size(out) { out.pop(); };
+    while size(out) > length && size(out) > 0 [{
+        affirm size(out) <= size(facts);
+        affirm length >= 0 => length <= size(facts) => size(out) >= length;
+        affirm forall k where k >= 0, k < size(out): get(out, k) === get(facts, k);
+    }] shrinks size(out) { out.pop(); };
     return out;
 };
 
-fn appended<T: Clone>(facts: List<T>, more: &List<T>) -> List<T> {
+fn appended<T: Clone>(facts: List<T>, more: &List<T>) -> List<T> [{ }] [{
+    affirm size(return) = size(facts) + size(more);
+}] {
     out = facts;
-    for f in more { out.push(clone(f)); };
+    j = 0;
+    while j < size(more) [{
+        affirm j >= 0;
+        affirm j <= size(more);
+        affirm size(out) = size(facts) + j;
+    }] shrinks size(more) - j {
+        out.push(clone(get(more, j)));
+        j = j + 1;
+    };
     return out;
 };
 
 // The facts of a context from one size of each list (in the order of
 // contextSizes) to another, then those of rest; no metadata
-fn factsBetween(context: &ValidatorContext, from: &List<Int>, to: &List<Int>, rest: &ValidatorContext) -> ValidatorContext {
+fn factsBetween(context: &ValidatorContext, from: &List<Int>, to: &List<Int>, rest: &ValidatorContext) -> ValidatorContext [{ }] [{ }] {
     return ValidatorContext {
         equalities: spanThen(context.equalities, intAt(from, 0, 0), intAt(to, 0, 0), rest.equalities),
         applications: spanThen(context.applications, intAt(from, 1, 0), intAt(to, 1, 0), rest.applications),
@@ -1042,162 +1164,182 @@ fn factsBetween(context: &ValidatorContext, from: &List<Int>, to: &List<Int>, re
 };
 
 // The context with the facts of more appended to each list
-fn withFacts(context: ValidatorContext, more: &ValidatorContext) -> ValidatorContext {
-    for f in more.equalities { context.equalities.push(clone(f)); };
-    for f in more.applications { context.applications.push(clone(f)); };
-    for f in more.constants { context.constants.push(clone(f)); };
-    for f in more.orders { context.orders.push(clone(f)); };
-    for f in more.different { context.different.push(clone(f)); };
-    for f in more.variants { context.variants.push(clone(f)); };
-    for f in more.differences { context.differences.push(clone(f)); };
-    return context;
+fn withFacts(context: ValidatorContext, more: &ValidatorContext) -> ValidatorContext [{ }] [{
+    affirm return.fieldFunctions === context.fieldFunctions;
+    affirm size(return.equalities) = size(context.equalities) + size(more.equalities);
+}] {
+    ValidatorContext { equalities: eqs, applications: apps, constants: consts, orders: ords, different: diffs, variants: vars, fieldFunctions: ff, constructorFunctions: cf, constructorFields: cfields, differences: dffs } = context;
+    return ValidatorContext {
+        equalities: appended(eqs, more.equalities),
+        applications: appended(apps, more.applications),
+        constants: appended(consts, more.constants),
+        orders: appended(ords, more.orders),
+        different: appended(diffs, more.different),
+        variants: appended(vars, more.variants),
+        fieldFunctions: ff,
+        constructorFunctions: cf,
+        constructorFields: cfields,
+        differences: appended(dffs, more.differences)
+    };
 };
 
-fn truncatedContext(context: ValidatorContext, sizes: &List<Int>) -> ValidatorContext {
-    l0 = intAt(sizes, 0, 0);
-    while size(context.equalities) > l0 && size(context.equalities) > 0 [{ affirm size(context.equalities) >= 0; }] shrinks size(context.equalities) { context.equalities.pop(); };
-    l1 = intAt(sizes, 1, 0);
-    while size(context.applications) > l1 && size(context.applications) > 0 [{ affirm size(context.applications) >= 0; }] shrinks size(context.applications) { context.applications.pop(); };
-    l2 = intAt(sizes, 2, 0);
-    while size(context.constants) > l2 && size(context.constants) > 0 [{ affirm size(context.constants) >= 0; }] shrinks size(context.constants) { context.constants.pop(); };
-    l3 = intAt(sizes, 3, 0);
-    while size(context.orders) > l3 && size(context.orders) > 0 [{ affirm size(context.orders) >= 0; }] shrinks size(context.orders) { context.orders.pop(); };
-    l4 = intAt(sizes, 4, 0);
-    while size(context.different) > l4 && size(context.different) > 0 [{ affirm size(context.different) >= 0; }] shrinks size(context.different) { context.different.pop(); };
-    l5 = intAt(sizes, 5, 0);
-    while size(context.variants) > l5 && size(context.variants) > 0 [{ affirm size(context.variants) >= 0; }] shrinks size(context.variants) { context.variants.pop(); };
-    l6 = intAt(sizes, 6, 0);
-    while size(context.differences) > l6 && size(context.differences) > 0 [{ affirm size(context.differences) >= 0; }] shrinks size(context.differences) { context.differences.pop(); };
-    return context;
+fn truncatedContext(context: ValidatorContext, sizes: &List<Int>) -> ValidatorContext [{ }] [{
+    affirm size(return.equalities) <= size(context.equalities) && size(return.applications) <= size(context.applications) && size(return.constants) <= size(context.constants);
+    affirm size(return.orders) <= size(context.orders) && size(return.different) <= size(context.different) && size(return.variants) <= size(context.variants) && size(return.differences) <= size(context.differences);
+    affirm intAt(sizes, 0, 0) >= 0 => size(return.equalities) <= intAt(sizes, 0, 0);
+    affirm intAt(sizes, 1, 0) >= 0 => size(return.applications) <= intAt(sizes, 1, 0);
+    affirm intAt(sizes, 2, 0) >= 0 => size(return.constants) <= intAt(sizes, 2, 0);
+    affirm intAt(sizes, 3, 0) >= 0 => size(return.orders) <= intAt(sizes, 3, 0);
+    affirm intAt(sizes, 4, 0) >= 0 => size(return.different) <= intAt(sizes, 4, 0);
+    affirm intAt(sizes, 5, 0) >= 0 => size(return.variants) <= intAt(sizes, 5, 0);
+    affirm intAt(sizes, 6, 0) >= 0 => size(return.differences) <= intAt(sizes, 6, 0);
+    affirm forall k where k >= 0, k < size(return.equalities): get(return.equalities, k) === get(context.equalities, k);
+    affirm forall k where k >= 0, k < size(return.applications): get(return.applications, k) === get(context.applications, k);
+    affirm forall k where k >= 0, k < size(return.constants): get(return.constants, k) === get(context.constants, k);
+    affirm forall k where k >= 0, k < size(return.orders): get(return.orders, k) === get(context.orders, k);
+    affirm forall k where k >= 0, k < size(return.different): get(return.different, k) === get(context.different, k);
+    affirm forall k where k >= 0, k < size(return.variants): get(return.variants, k) === get(context.variants, k);
+    affirm forall k where k >= 0, k < size(return.differences): get(return.differences, k) === get(context.differences, k);
+    affirm return.fieldFunctions === context.fieldFunctions && return.constructorFunctions === context.constructorFunctions && return.constructorFields === context.constructorFields;
+}] {
+    ValidatorContext { equalities: eqs, applications: apps, constants: consts, orders: ords, different: diffs, variants: vars, fieldFunctions: ff, constructorFunctions: cf, constructorFields: cfields, differences: dffs } = context;
+    return ValidatorContext {
+        equalities: truncatedTo(eqs, intAt(sizes, 0, 0)),
+        applications: truncatedTo(apps, intAt(sizes, 1, 0)),
+        constants: truncatedTo(consts, intAt(sizes, 2, 0)),
+        orders: truncatedTo(ords, intAt(sizes, 3, 0)),
+        different: truncatedTo(diffs, intAt(sizes, 4, 0)),
+        variants: truncatedTo(vars, intAt(sizes, 5, 0)),
+        fieldFunctions: ff,
+        constructorFunctions: cf,
+        constructorFields: cfields,
+        differences: truncatedTo(dffs, intAt(sizes, 6, 0))
+    };
 };
 
-fn lessWeightMut(weights: &mut HashMap<Int, Int>, term: Int, cost: Int) -> Int writes(weights) [{ }] [{ }] {
-    w = (*weights).lookup(term, 0) - cost;
-    (*weights).insert(term, w);
-    return 0;
-};
-
-fn lessWeight(weights: HashMap<Int, Int>, term: Int, cost: Int) -> HashMap<Int, Int> {
-    d = lessWeightMut(&mut weights, term, cost);
-    return weights;
+fn ctxSizes(orig: &ValidatorContext) -> List<Int> [{ }] [{
+    affirm size(return) = 7;
+    affirm get(return, 0) = size(orig.equalities) && get(return, 1) = size(orig.applications) && get(return, 2) = size(orig.constants);
+    affirm get(return, 3) = size(orig.orders) && get(return, 4) = size(orig.different) && get(return, 5) = size(orig.variants) && get(return, 6) = size(orig.differences);
+}] {
+    return [size(orig.equalities), size(orig.applications), size(orig.constants), size(orig.orders), size(orig.different), size(orig.variants), size(orig.differences)];
 };
 
 // Links of two-term facts from one position down to another, newest first,
 // the right term's link before the left's (the reverse of indexFacts)
-struct PairsPopped { pub links: HullLinks, pub weights: HashMap<Int, Int>, pub ok: Bool };
-
 fn popPairLinksMut(links: &mut HullLinks, weights: &mut HashMap<Int, Int>, lefts: &List<Int>, rights: &List<Int>, from: Int) -> Bool writes(links, weights) [{ }] [{ }] {
+    ghost lq = IntKeyQuery { key: 0 };
     ok = size(lefts) = size(rights);
-    binary = 1 + 2 * termCost();
+    binary = 1 + 2 * 2;
     for back in 0..size(rights) {
         k = size(rights) - 1 - back;
         rk = intAt(rights, k, 0);
         lk = intAt(lefts, k, 0);
-        okR = linkPopMut(links, rk, from + k);
-        okL = linkPopMut(links, lk, from + k);
+        okR = linkPopMutFor(links, rk, from + k, &lq);
+        okL = linkPopMutFor(links, lk, from + k, &lq);
         ok = ok && okR && okL;
-        d0 = lessWeightMut(weights, rk, binary);
-        d1 = lessWeightMut(weights, lk, binary);
+        d0 = addWeightMutFor(weights, rk, 0 - (binary), &lq);
+        d1 = addWeightMutFor(weights, lk, 0 - (binary), &lq);
     };
     return ok;
 };
 
-fn popPairLinks(links: HullLinks, weights: HashMap<Int, Int>, lefts: &List<Int>, rights: &List<Int>, from: Int) -> PairsPopped {
-    ok = popPairLinksMut(&mut links, &mut weights, lefts, rights, from);
-    return PairsPopped { links: links, weights: weights, ok: ok };
-};
-
-fn endFor(counts: &List<Int>, sizes: &List<Int>, k: Int, limit: Int) -> Int [{ affirm limit >= 0; }] [{ affirm return >= 0; affirm return <= limit; }] {
-    return clampedStart(minInt(intAt(counts, k, 0), intAt(sizes, k, 0)), limit);
-};
-
 struct IndexPop { pub index: FactIndex, pub ok: Bool };
+
+fn unindexAppsMut(links: &mut HullLinks, weights: &mut HashMap<Int, Int>, apps: &List<ApplicationTerm>, from: Int, to: Int) -> Bool writes(links, weights) [{ affirm from >= 0; affirm from <= to; affirm to <= size(apps); }] [{ }] {
+    ghost lq = IntKeyQuery { key: 0 };
+    ok = true;
+    for back in 0..to - from {
+        p = to - 1 - back;
+        if p >= 0 && p < size(apps) {
+            a = get(apps, p);
+            cost = 1 + (1 + size(a.arguments)) * 2;
+            for k in 0..size(a.arguments) {
+                argument = intAt(a.arguments, size(a.arguments) - 1 - k, 0);
+                okArg = linkPopMutFor(links, argument, p, &lq);
+                ok = ok && okArg;
+                dW = addWeightMutFor(weights, argument, 0 - (cost), &lq);
+            };
+            okId = linkPopMutFor(links, a.id, p, &lq);
+            ok = ok && okId;
+            dW2 = addWeightMutFor(weights, a.id, 0 - (cost), &lq);
+        } else { ok = false; };
+    };
+    return ok;
+};
+
+fn unindexVariantsMut(links: &mut HullLinks, weights: &mut HashMap<Int, Int>, vars: &List<VariantFact>, from: Int, to: Int) -> Bool writes(links, weights) [{ affirm from >= 0; affirm from <= to; affirm to <= size(vars); }] [{ }] {
+    ghost lq = IntKeyQuery { key: 0 };
+    ok = true;
+    for back in 0..to - from {
+        p = to - 1 - back;
+        if p >= 0 && p < size(vars) {
+            object = get(vars, p).object;
+            okVar = linkPopMutFor(links, object, p, &lq);
+            ok = ok && okVar;
+            dW = addWeightMutFor(weights, object, 0 - (1 + 2), &lq);
+        } else { ok = false; };
+    };
+    return ok;
+};
 
 // The index without the links of the facts at and past sizes (the context is
 // the one they were indexed from), taken off in the reverse of the order
 // indexFacts made them. ok is false when a link is not where that order puts
 // it, which would mean the index is not this context's.
-fn unindexed(index: FactIndex, context: &ValidatorContext, sizes: &List<Int>) -> IndexPop {
+fn unindexed(index: FactIndex, context: &ValidatorContext, sizes: &List<Int>) -> IndexPop [{ }] [{
+    affirm size(return.index.counts) = 7;
+    affirm get(return.index.counts, 0) = minInt(intAt(index.counts, 0, 0), intAt(sizes, 0, 0));
+    affirm get(return.index.counts, 1) = minInt(intAt(index.counts, 1, 0), intAt(sizes, 1, 0));
+    affirm get(return.index.counts, 2) = minInt(intAt(index.counts, 2, 0), intAt(sizes, 2, 0));
+    affirm get(return.index.counts, 3) = minInt(intAt(index.counts, 3, 0), intAt(sizes, 3, 0));
+    affirm get(return.index.counts, 4) = minInt(intAt(index.counts, 4, 0), intAt(sizes, 4, 0));
+    affirm get(return.index.counts, 5) = minInt(intAt(index.counts, 5, 0), intAt(sizes, 5, 0));
+    affirm get(return.index.counts, 6) = minInt(intAt(index.counts, 6, 0), intAt(sizes, 6, 0));
+}] {
+    kept = [
+        minInt(intAt(&index.counts, 0, 0), intAt(sizes, 0, 0)),
+        minInt(intAt(&index.counts, 1, 0), intAt(sizes, 1, 0)),
+        minInt(intAt(&index.counts, 2, 0), intAt(sizes, 2, 0)),
+        minInt(intAt(&index.counts, 3, 0), intAt(sizes, 3, 0)),
+        minInt(intAt(&index.counts, 4, 0), intAt(sizes, 4, 0)),
+        minInt(intAt(&index.counts, 5, 0), intAt(sizes, 5, 0)),
+        minInt(intAt(&index.counts, 6, 0), intAt(sizes, 6, 0))
+    ];
     ok = true;
     lefts = [];
     rights = [];
-    to0 = indexedFrom(&index.counts, 0, size(context.equalities));
-    from0 = endFor(&index.counts, sizes, 0, to0);
+    to0 = clampedStart(intAt(&index.counts, 0, 0), size(context.equalities));
+    from0 = clampedStart(minInt(intAt(&index.counts, 0, 0), intAt(sizes, 0, 0)), to0);
     for p in from0..to0 { lefts.push(get(context.equalities, p).left); rights.push(get(context.equalities, p).right); };
-    okEqualities = popPairLinksMut(&mut index.equalities, &mut index.weights, &lefts, &rights, from0);
-    ok = ok && okEqualities;
-    appTo = indexedFrom(&index.counts, 1, size(context.applications));
-    appFrom = endFor(&index.counts, sizes, 1, appTo);
-    for back in 0..appTo - appFrom {
-        p = appTo - 1 - back;
-        if p >= 0 && p < size(context.applications) {
-            a = get(context.applications, p);
-            cost = 1 + (1 + size(a.arguments)) * termCost();
-            for k in 0..size(a.arguments) {
-                argument = intAt(a.arguments, size(a.arguments) - 1 - k, 0);
-                okArg = linkPopMut(&mut index.applications, argument, p);
-                ok = ok && okArg;
-                dW = lessWeightMut(&mut index.weights, argument, cost);
-            };
-            okId = linkPopMut(&mut index.applications, a.id, p);
-            ok = ok && okId;
-            dW2 = lessWeightMut(&mut index.weights, a.id, cost);
-        } else { ok = false; };
-    };
-    constTo = indexedFrom(&index.counts, 2, size(context.constants));
-    constFrom = endFor(&index.counts, sizes, 2, constTo);
-    for back in 0..constTo - constFrom {
-        p = constTo - 1 - back;
-        if p >= 0 && p < size(context.constants) {
-            c = get(context.constants, p);
-            if index.constantAt.lookup(c.id, -1) = p { index.constantAt.remove(c.id); };
-            if c.kind is ConstantKind::IntConst {
-                if viIsSmall(&c.value) {
-                    sv = viAsSmall(&c.value);
-                    vi = index.valueAt.lookupIndex(&sv);
-                    if vi >= 0 && *index.valueAt.valueRefAt(vi) = c.id { index.valueAt.remove(sv); };
-                } else if size(&index.bigValues) > 0 {
-                    if get(&index.bigValues, size(&index.bigValues) - 1).id = c.id {
-                        index.bigValues.pop();
-                    };
-                };
-            };
-        } else { ok = false; };
-    };
+    if popPairLinksMut(&mut index.equalities, &mut index.weights, &lefts, &rights, from0) = false { ok = false; };
+    appTo = clampedStart(intAt(&index.counts, 1, 0), size(context.applications));
+    appFrom = clampedStart(minInt(intAt(&index.counts, 1, 0), intAt(sizes, 1, 0)), appTo);
+    if unindexAppsMut(&mut index.applications, &mut index.weights, &context.applications, appFrom, appTo) = false { ok = false; };
+    constTo = clampedStart(intAt(&index.counts, 2, 0), size(context.constants));
+    constFrom = clampedStart(minInt(intAt(&index.counts, 2, 0), intAt(sizes, 2, 0)), constTo);
+    dConst = unindexConstantsMut(&mut index.constantAt, &mut index.valueAt, &mut index.bigValues, &context.constants, constFrom, constTo);
     lefts = [];
     rights = [];
-    to3 = indexedFrom(&index.counts, 3, size(context.orders));
-    from3 = endFor(&index.counts, sizes, 3, to3);
+    to3 = clampedStart(intAt(&index.counts, 3, 0), size(context.orders));
+    from3 = clampedStart(minInt(intAt(&index.counts, 3, 0), intAt(sizes, 3, 0)), to3);
     for p in from3..to3 { lefts.push(get(context.orders, p).smaller); rights.push(get(context.orders, p).greater); };
-    okOrders = popPairLinksMut(&mut index.orders, &mut index.weights, &lefts, &rights, from3);
-    ok = ok && okOrders;
+    if popPairLinksMut(&mut index.orders, &mut index.weights, &lefts, &rights, from3) = false { ok = false; };
     lefts = [];
     rights = [];
-    to4 = indexedFrom(&index.counts, 4, size(context.different));
-    from4 = endFor(&index.counts, sizes, 4, to4);
+    to4 = clampedStart(intAt(&index.counts, 4, 0), size(context.different));
+    from4 = clampedStart(minInt(intAt(&index.counts, 4, 0), intAt(sizes, 4, 0)), to4);
     for p in from4..to4 { lefts.push(get(context.different, p).left); rights.push(get(context.different, p).right); };
-    okDifferent = popPairLinksMut(&mut index.different, &mut index.weights, &lefts, &rights, from4);
-    ok = ok && okDifferent;
-    varTo = indexedFrom(&index.counts, 5, size(context.variants));
-    varFrom = endFor(&index.counts, sizes, 5, varTo);
-    for back in 0..varTo - varFrom {
-        p = varTo - 1 - back;
-        if p >= 0 && p < size(context.variants) {
-            object = get(context.variants, p).object;
-            okVar = linkPopMut(&mut index.variants, object, p);
-            ok = ok && okVar;
-            dW = lessWeightMut(&mut index.weights, object, 1 + termCost());
-        } else { ok = false; };
-    };
+    if popPairLinksMut(&mut index.different, &mut index.weights, &lefts, &rights, from4) = false { ok = false; };
+    varTo = clampedStart(intAt(&index.counts, 5, 0), size(context.variants));
+    varFrom = clampedStart(minInt(intAt(&index.counts, 5, 0), intAt(sizes, 5, 0)), varTo);
+    if unindexVariantsMut(&mut index.variants, &mut index.weights, &context.variants, varFrom, varTo) = false { ok = false; };
     lefts = [];
     rights = [];
-    to6 = indexedFrom(&index.counts, 6, size(context.differences));
-    from6 = endFor(&index.counts, sizes, 6, to6);
+    to6 = clampedStart(intAt(&index.counts, 6, 0), size(context.differences));
+    from6 = clampedStart(minInt(intAt(&index.counts, 6, 0), intAt(sizes, 6, 0)), to6);
     for p in from6..to6 { lefts.push(get(context.differences, p).left); rights.push(get(context.differences, p).right); };
-    okDifferences = popPairLinksMut(&mut index.differences, &mut index.weights, &lefts, &rights, from6);
-    ok = ok && okDifferences;
-    kept = [];
-    for k in 0..7 { kept.push(minInt(intAt(&index.counts, k, 0), intAt(sizes, k, 0))); };
+    if popPairLinksMut(&mut index.differences, &mut index.weights, &lefts, &rights, from6) = false { ok = false; };
     dOldKept = mem::replace(&mut index.counts, kept);
     return IndexPop { index: index, ok: ok };
 };
@@ -1206,36 +1348,32 @@ struct Truncated { pub state: ExecutionState, pub index: FactIndex };
 
 // The state with each fact list cut back to sizes, and its index with them
 // (built again should the index turn out not to be the state's)
-fn truncatedState(state: ExecutionState, index: FactIndex, sizes: &List<Int>) -> Truncated {
-    popped = unindexedState(index, state, sizes);
-    oldCtx = mem::replace(&mut state.context, emptyContext());
+fn truncatedState(state: ExecutionState, index: FactIndex, sizes: &List<Int>) -> Truncated [{ }] [{
+    affirm return.state.context === truncatedContext(state.context, sizes);
+    affirm size(sizes) = 7 && get(sizes, 0) >= 0 => size(return.state.context.equalities) <= get(sizes, 0);
+    affirm size(sizes) = 7 && get(sizes, 1) >= 0 => size(return.state.context.applications) <= get(sizes, 1);
+    affirm size(sizes) = 7 && get(sizes, 2) >= 0 => size(return.state.context.constants) <= get(sizes, 2);
+    affirm size(sizes) = 7 && get(sizes, 3) >= 0 => size(return.state.context.orders) <= get(sizes, 3);
+    affirm size(sizes) = 7 && get(sizes, 4) >= 0 => size(return.state.context.different) <= get(sizes, 4);
+    affirm size(sizes) = 7 && get(sizes, 5) >= 0 => size(return.state.context.variants) <= get(sizes, 5);
+    affirm size(sizes) = 7 && get(sizes, 6) >= 0 => size(return.state.context.differences) <= get(sizes, 6);
+    affirm return.state.locals === state.locals && return.state.templates === state.templates && return.state.alloc === state.alloc && return.state.localLimit = state.localLimit && size(return.index.counts) = 7;
+}] {
+    popped = unindexed(index, &state.context, sizes);
+    ExecutionState { context: oldCtx, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
     cut = truncatedContext(oldCtx, sizes);
-    dSet = mem::replace(&mut state.context, cut);
+    affirm cut === truncatedContext(state.context, sizes);
     ok = popped.ok;
-    kept = if ok = false { indexFacts(noFactIndex(), &state.context) } else { mem::replace(&mut popped.index, noFactIndex()) };
-    return Truncated { state: state, index: kept };
+    if ok = false {
+        rebuilt = indexFacts(noFactIndex(), &cut);
+        return Truncated { state: ExecutionState { context: cut, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: rebuilt };
+    };
+    kept = mem::replace(&mut popped.index, noFactIndex());
+    return Truncated { state: ExecutionState { context: cut, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: kept };
 };
 
-fn unindexedState(index: FactIndex, state: &ExecutionState, sizes: &List<Int>) -> IndexPop {
-    return unindexed(index, state.context, sizes);
-};
-
-fn goalTerms(goal: &ValidatorGoal) -> List<Int> {
-    if goal is ValidatorGoal::Equal { g = goal as ValidatorGoal::Equal; return [g.left, g.right]; };
-    if goal is ValidatorGoal::Different { g = goal as ValidatorGoal::Different; return [g.left, g.right]; };
-    if goal is ValidatorGoal::Less { g = goal as ValidatorGoal::Less; return [g.left, g.right]; };
-    if goal is ValidatorGoal::AtMost { g = goal as ValidatorGoal::AtMost; return [g.left, g.right]; };
-    if goal is ValidatorGoal::Difference { g = goal as ValidatorGoal::Difference; return [g.left, g.right]; };
-    if goal is ValidatorGoal::Within { g = goal as ValidatorGoal::Within; return [g.inner, g.outer]; };
-    return [];
-};
-
-// The facts a budgeted walk from the goal terms admits; admitted is the work
-// charged, operations the work done, and capped whether a term was left
-// unexpanded for the budget (with none, a larger budget walks the same slice).
 struct GoalSlice { pub slice: ValidatorContext, pub reached: HashSet<Int>, pub next: List<Int>, pub equalities: BitSet, pub applications: BitSet, pub orders: BitSet, pub different: BitSet, pub variants: BitSet, pub differences: BitSet, pub admitted: Int, pub operations: Int, pub capped: Bool };
 
-// A constant is copied in with what reached it but links nothing further.
 fn sliceReachMut(walk: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(walk) {
     if !walk.reached.insert(term) { return 0; };
     walk.operations = walk.operations + 1;
@@ -1251,132 +1389,40 @@ fn sliceReachMut(walk: &mut GoalSlice, context: &ValidatorContext, index: &FactI
     return 0;
 };
 
-fn sliceReach(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
-    w = walk;
-    d = sliceReachMut(&mut w, context, index, term);
-    return w;
-};
-
-fn expandEqualitiesMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
-    at = index.equalities.first.lookup(term, -1);
+fn expandPairLinksMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, links: &HullLinks, term: Int, kind: Int) -> Int writes(w) {
+    at = links.first.lookup(term, -1);
     walked = 0;
-    linkCount = size(index.equalities.items);
-    while at >= 0 && at < size(index.equalities.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
-        p = get(index.equalities.items, at);
+    linkCount = size(links.items);
+    while at >= 0 && at < size(links.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
+        p = get(links.items, at);
         w.operations = w.operations + 1; w.admitted = w.admitted + 1;
-        if p >= 0 && p < size(context.equalities) && w.equalities.contains(p) = false {
+        if kind = 0 && p >= 0 && p < size(context.equalities) && w.equalities.contains(p) = false {
             f = get(context.equalities, p);
-            w.slice.equalities.push(clone(f));
-            w.admitted = w.admitted + 2 * termCost();
-            w.equalities.insert(p);
-            d0 = sliceReachMut(w, context, index, f.left);
-            d1 = sliceReachMut(w, context, index, f.right);
-        };
-        at = intAt(index.equalities.next, at, -1);
-        walked = walked + 1;
-    };
-    return 0;
-};
-
-fn expandApplicationsMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
-    at = index.applications.first.lookup(term, -1);
-    walked = 0;
-    linkCount = size(index.applications.items);
-    while at >= 0 && at < size(index.applications.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
-        p = get(index.applications.items, at);
-        w.operations = w.operations + 1; w.admitted = w.admitted + 1;
-        if p >= 0 && p < size(context.applications) && w.applications.contains(p) = false {
+            w.slice.equalities.push(clone(f)); w.admitted = w.admitted + 2 * 2; w.equalities.insert(p);
+            sliceReachMut(w, context, index, f.left); sliceReachMut(w, context, index, f.right);
+        } else if kind = 1 && p >= 0 && p < size(context.applications) && w.applications.contains(p) = false {
             a = get(context.applications, p);
-            w.slice.applications.push(clone(a));
-            w.admitted = w.admitted + (1 + size(a.arguments)) * termCost();
-            w.applications.insert(p);
-            d0 = sliceReachMut(w, context, index, a.id);
-            for j in 0..size(a.arguments) { dj = sliceReachMut(w, context, index, get(a.arguments, j)); };
-        };
-        at = intAt(index.applications.next, at, -1);
-        walked = walked + 1;
-    };
-    return 0;
-};
-
-fn expandOrdersMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
-    at = index.orders.first.lookup(term, -1);
-    walked = 0;
-    linkCount = size(index.orders.items);
-    while at >= 0 && at < size(index.orders.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
-        p = get(index.orders.items, at);
-        w.operations = w.operations + 1; w.admitted = w.admitted + 1;
-        if p >= 0 && p < size(context.orders) && w.orders.contains(p) = false {
+            w.slice.applications.push(clone(a)); w.admitted = w.admitted + (1 + size(a.arguments)) * 2; w.applications.insert(p);
+            sliceReachMut(w, context, index, a.id);
+            for j in 0..size(a.arguments) { sliceReachMut(w, context, index, get(a.arguments, j)); };
+        } else if kind = 2 && p >= 0 && p < size(context.orders) && w.orders.contains(p) = false {
             f = get(context.orders, p);
-            w.slice.orders.push(clone(f));
-            w.admitted = w.admitted + 2 * termCost();
-            w.orders.insert(p);
-            d0 = sliceReachMut(w, context, index, f.smaller);
-            d1 = sliceReachMut(w, context, index, f.greater);
-        };
-        at = intAt(index.orders.next, at, -1);
-        walked = walked + 1;
-    };
-    return 0;
-};
-
-fn expandDifferentMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
-    at = index.different.first.lookup(term, -1);
-    walked = 0;
-    linkCount = size(index.different.items);
-    while at >= 0 && at < size(index.different.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
-        p = get(index.different.items, at);
-        w.operations = w.operations + 1; w.admitted = w.admitted + 1;
-        if p >= 0 && p < size(context.different) && w.different.contains(p) = false {
+            w.slice.orders.push(clone(f)); w.admitted = w.admitted + 2 * 2; w.orders.insert(p);
+            sliceReachMut(w, context, index, f.smaller); sliceReachMut(w, context, index, f.greater);
+        } else if kind = 3 && p >= 0 && p < size(context.different) && w.different.contains(p) = false {
             f = get(context.different, p);
-            w.slice.different.push(clone(f));
-            w.admitted = w.admitted + 2 * termCost();
-            w.different.insert(p);
-            d0 = sliceReachMut(w, context, index, f.left);
-            d1 = sliceReachMut(w, context, index, f.right);
-        };
-        at = intAt(index.different.next, at, -1);
-        walked = walked + 1;
-    };
-    return 0;
-};
-
-fn expandVariantsMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
-    at = index.variants.first.lookup(term, -1);
-    walked = 0;
-    linkCount = size(index.variants.items);
-    while at >= 0 && at < size(index.variants.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
-        p = get(index.variants.items, at);
-        w.operations = w.operations + 1; w.admitted = w.admitted + 1;
-        if p >= 0 && p < size(context.variants) && w.variants.contains(p) = false {
+            w.slice.different.push(clone(f)); w.admitted = w.admitted + 2 * 2; w.different.insert(p);
+            sliceReachMut(w, context, index, f.left); sliceReachMut(w, context, index, f.right);
+        } else if kind = 4 && p >= 0 && p < size(context.variants) && w.variants.contains(p) = false {
             f = get(context.variants, p);
-            w.slice.variants.push(clone(f));
-            w.admitted = w.admitted + termCost();
-            w.variants.insert(p);
-            d0 = sliceReachMut(w, context, index, f.object);
-        };
-        at = intAt(index.variants.next, at, -1);
-        walked = walked + 1;
-    };
-    return 0;
-};
-
-fn expandDifferencesMut(w: &mut GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> Int writes(w) {
-    at = index.differences.first.lookup(term, -1);
-    walked = 0;
-    linkCount = size(index.differences.items);
-    while at >= 0 && at < size(index.differences.items) && walked < linkCount [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
-        p = get(index.differences.items, at);
-        w.operations = w.operations + 1; w.admitted = w.admitted + 1;
-        if p >= 0 && p < size(context.differences) && w.differences.contains(p) = false {
+            w.slice.variants.push(clone(f)); w.admitted = w.admitted + 2; w.variants.insert(p);
+            sliceReachMut(w, context, index, f.object);
+        } else if kind = 5 && p >= 0 && p < size(context.differences) && w.differences.contains(p) = false {
             f = get(context.differences, p);
-            w.slice.differences.push(clone(f));
-            w.admitted = w.admitted + 2 * termCost();
-            w.differences.insert(p);
-            d0 = sliceReachMut(w, context, index, f.left);
-            d1 = sliceReachMut(w, context, index, f.right);
+            w.slice.differences.push(clone(f)); w.admitted = w.admitted + 2 * 2; w.differences.insert(p);
+            sliceReachMut(w, context, index, f.left); sliceReachMut(w, context, index, f.right);
         };
-        at = intAt(index.differences.next, at, -1);
+        at = intAt(links.next, at, -1);
         walked = walked + 1;
     };
     return 0;
@@ -1384,12 +1430,12 @@ fn expandDifferencesMut(w: &mut GoalSlice, context: &ValidatorContext, index: &F
 
 fn expandTerm(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, term: Int) -> GoalSlice {
     w = walk;
-    d0 = expandEqualitiesMut(&mut w, context, index, term);
-    d1 = expandApplicationsMut(&mut w, context, index, term);
-    d2 = expandOrdersMut(&mut w, context, index, term);
-    d3 = expandDifferentMut(&mut w, context, index, term);
-    d4 = expandVariantsMut(&mut w, context, index, term);
-    d5 = expandDifferencesMut(&mut w, context, index, term);
+    expandPairLinksMut(&mut w, context, index, &index.equalities, term, 0);
+    expandPairLinksMut(&mut w, context, index, &index.applications, term, 1);
+    expandPairLinksMut(&mut w, context, index, &index.orders, term, 2);
+    expandPairLinksMut(&mut w, context, index, &index.different, term, 3);
+    expandPairLinksMut(&mut w, context, index, &index.variants, term, 4);
+    expandPairLinksMut(&mut w, context, index, &index.differences, term, 5);
     return w;
 };
 
@@ -1406,7 +1452,7 @@ fn linkConstants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex,
             f = get(context.equalities, p);
             if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
                 w.slice.equalities.push(clone(f));
-                w.admitted = w.admitted + 2 * termCost();
+                w.admitted = w.admitted + 2 * 2;
                 w.equalities.insert(p);
             };
         };
@@ -1419,7 +1465,7 @@ fn linkConstants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex,
             f = get(context.orders, p);
             if (f.smaller = light && f.greater = other) || (f.smaller = other && f.greater = light) {
                 w.slice.orders.push(clone(f));
-                w.admitted = w.admitted + 2 * termCost();
+                w.admitted = w.admitted + 2 * 2;
                 w.orders.insert(p);
             };
         };
@@ -1432,7 +1478,7 @@ fn linkConstants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex,
             f = get(context.different, p);
             if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
                 w.slice.different.push(clone(f));
-                w.admitted = w.admitted + 2 * termCost();
+                w.admitted = w.admitted + 2 * 2;
                 w.different.insert(p);
             };
         };
@@ -1445,7 +1491,7 @@ fn linkConstants(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex,
             f = get(context.differences, p);
             if (f.left = light && f.right = other) || (f.left = other && f.right = light) {
                 w.slice.differences.push(clone(f));
-                w.admitted = w.admitted + 2 * termCost();
+                w.admitted = w.admitted + 2 * 2;
                 w.differences.insert(p);
             };
         };
@@ -1464,11 +1510,6 @@ fn chainWalk(context: &ValidatorContext, index: &FactIndex, seeds: &List<Int>, b
         w = followChain(w, context, index, get(fs, c), intAt(bs, c, 0), limit);
     };
     return w;
-};
-
-fn chainSlice(context: &ValidatorContext, index: &FactIndex, seeds: &List<Int>, budget: Int, walk: GoalSlice) -> ValidatorContext {
-    w = chainWalk(context, index, seeds, budget, walk);
-    return inContextOrder(context, w);
 };
 
 fn extendGoalSlice(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, seeds: &List<Int>, constSeeds: &List<Int>, extraBudget: Int, radius: Int) -> GoalSlice [{ affirm extraBudget >= 0; affirm radius >= 0; }] [{ }] {
@@ -1494,7 +1535,7 @@ fn extendGoalSlice(walk: GoalSlice, context: &ValidatorContext, index: &FactInde
                 w.next.push(term);
             };
         } else {
-            w.admitted = w.admitted + termCost();
+            w.admitted = w.admitted + 2;
             d2 = sliceReachMut(&mut w, context, index, term);
         };
     };
@@ -1604,10 +1645,10 @@ fn followChain(walk: GoalSlice, context: &ValidatorContext, index: &FactIndex, f
         while at >= 0 && at < size(index.equalities.items) && walked < linkCount && room [{ affirm walked >= 0; affirm walked <= linkCount; }] shrinks linkCount - walked {
             w.admitted = w.admitted + 1; w.operations = w.operations + 1;
             p = get(index.equalities.items, at);
-            if p >= 0 && p < size(context.equalities) && w.admitted + 2 * termCost() <= limit && w.equalities.contains(p) = false {
+            if p >= 0 && p < size(context.equalities) && w.admitted + 2 * 2 <= limit && w.equalities.contains(p) = false {
                 e = get(context.equalities, p);
                 w.slice.equalities.push(clone(e));
-                w.admitted = w.admitted + 2 * termCost();
+                w.admitted = w.admitted + 2 * 2;
                 w.equalities.insert(p);
                 other = e.left;
                 if other = b { other = e.right; };
@@ -1639,10 +1680,10 @@ fn rungFacts(context: &ValidatorContext, index: &FactIndex, seeds: &List<Int>) -
     return goalSlice(context, index, seeds, firstRung()).slice;
 };
 
-fn termOfValue(index: &FactIndex, value: Int) -> ValueLookup {
-    p5i216 = index.valueAt.lookupIndex(value);
-    if p5i216 >= 0 { return ValueLookup::Found { term: clone(*index.valueAt.valueRefAt(p5i216)) }; };
-    return ValueLookup::Missing;
+fn termOfValue(index: &FactIndex, value: Int) -> ValueLookup [{ }] [{
+    affirm return === lookupLocal(index.valueAt, value);
+}] {
+    return lookupLocal(&index.valueAt, value);
 };
 
 fn termOfValInt(index: &FactIndex, value: &ValInt) -> ValueLookup {
@@ -1733,8 +1774,8 @@ fn goalSlice(context: &ValidatorContext, index: &FactIndex, seeds: &List<Int>, b
         capped: false
     };
     for s in 0..size(seeds) {
-        w.admitted = w.admitted + termCost();
-        w = sliceReach(w, context, index, get(seeds, s));
+        w.admitted = w.admitted + 2;
+        ds = sliceReachMut(&mut w, context, index, get(seeds, s));
     };
     if size(seeds) = 2 {
         a = get(seeds, 0);

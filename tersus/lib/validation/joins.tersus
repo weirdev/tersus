@@ -1,23 +1,16 @@
-import validation::context { analyzeContext, contextDifferent, knownNonnegativeWith, signFacts };
+import validation::context { IntKeyQuery, analyzeContext, contextDifferent, knownNonnegativeWith, signFacts };
 import std::interner::interner { Interner };
 import std::multimap::multimap { MultiMap };
 import validation::linear { linearEntails };
 import data::validator::validator { ApplicationTerm, ConstantKind, ConstantTerm, ConstructorField, DifferenceFact, DisequalityFact, EqualityFact, ExecutionState, ForallTemplate, OrderFact, TermAllocator, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef, VariantFact, fnBuiltin, isBuiltinFn, isHostTerm, isMintedTerm, sameConstantKind, sameValidatorFn };
-import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, StateMergeLookup, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf };
+import validation::model { Arrival, ContextAnalysis, FactIndex, HullLinks, MergePair, Minted, NormalizedSide, RawFacts, SignFacts, SplitResult, Trunk, UnionFind, ValidatorGoal, ValueLookup, WriteOf };
 import validation::relations { applicationAt, emptyIntMap, intAt, maxInt, minInt, sameIn, ufFind, ufUnion };
 import validation::saturation { withInstances };
 import validation::sequenceFacts { sizeTermOf };
-import validation::state { bindLocal, commonTemplates, emptyMergePairs, goalSides, lookupLocal, noTemplates };
+import validation::state { bindLocal, commonTemplates, emptyMergePairs, ghostCloneLocalMap, goalSides, lookupLocal, mapInsertIntFor, mapRemoveIntFor, noTemplates };
 import validation::validation { entailsGoal, goalSlice, noFactIndex };
 import validation::execution { firstRung };
 import validation::valint { viAsSmall, viEq, viIsSmall, viSmall };
-
-fn rowMaxWriteSplits() -> Int { return 3; };
-fn rowMaxRangeSplits() -> Int { return 2; };
-fn hullMaxSwappedSums() -> Int { return 8; };
-fn hullMintTermLimit() -> Int { return 4611686018427387904; };
-
-
 
 fn writeOf(context: &ValidatorContext, classes: &HashMap<Int, Int>, signs: &SignFacts, k: Int, setApp: &ApplicationTerm) -> WriteOf {
     if isBuiltinFn(setApp.function, ValidatorBuiltin::Set) && size(setApp.arguments) = 3 {
@@ -67,7 +60,7 @@ fn splitReadOverWrite(state: &ExecutionState, goal: ValidatorGoal, depth: Int, b
         appOpt = applicationAt(state.context.applications, count - 1 - back);
         if appOpt is Option::Some {
             app = (appOpt as Option::Some).value;
-            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && tried < rowMaxWriteSplits() && used < budget && size(state.templates) = 0 {
+            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && tried < 3 && used < budget && size(state.templates) = 0 {
                 if equalToAny(analysis.classes, app.id, near) {
                     k = get(app.arguments, 1);
                     if signsReady = false { signs = signFacts(state.context); signsReady = true; };
@@ -91,17 +84,17 @@ fn splitReadOverWrite(state: &ExecutionState, goal: ValidatorGoal, depth: Int, b
         appOpt = applicationAt(state.context.applications, count - 1 - back);
         if appOpt is Option::Some {
             app = (appOpt as Option::Some).value;
-            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && rangeTried < rowMaxRangeSplits() && used < budget {
+            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && rangeTried < 2 && used < budget {
                 if equalToAny(analysis.classes, app.id, near) {
                     k = get(app.arguments, 1);
                     list = get(app.arguments, 0);
                     for factPosition in 0..size(state.context.applications) {
                         fact = get(state.context.applications, factPosition);
-                        if isBuiltinFn(fact.function, ValidatorBuiltin::ForallEqRange) && size(fact.arguments) = 5 && rangeTried < rowMaxRangeSplits() && used < budget {
+                        if isBuiltinFn(fact.function, ValidatorBuiltin::ForallEqRange) && size(fact.arguments) = 5 && rangeTried < 2 && used < budget {
                             if sameIn(analysis.classes, get(fact.arguments, 0), list) || sameIn(analysis.classes, get(fact.arguments, 1), list) {
                                 for side in 0..2 {
                                     bound = get(fact.arguments, 2 + side);
-                                    if rangeTried < rowMaxRangeSplits() && used < budget {
+                                    if rangeTried < 2 && used < budget {
                                         if linearEntails(state.context, bound, k, 0) = false && linearEntails(state.context, k, bound, -1) = false {
                                             rangeTried = rangeTried + 1;
                                             r = splitAtBound(state, goal, depth, budget - used, k, bound, alloc);
@@ -189,7 +182,9 @@ fn splitAtBound(state: &ExecutionState, goal: &ValidatorGoal, depth: Int, budget
     return SplitResult { holds: aboveOk, used: used };
 };
 
-fn mint(state: ExecutionState) -> Minted {
+fn mint(state: ExecutionState) -> Minted [{ }] [{
+    affirm return.term = state.alloc.nextTerm && return.state.locals === state.locals && return.state.alloc.hostLimit = state.alloc.hostLimit && return.state.alloc.nextTerm = state.alloc.nextTerm + 1;
+}] {
     term = state.alloc.nextTerm;
     nextAlloc = TermAllocator { hostLimit: state.alloc.hostLimit, nextTerm: term + 1 };
     state.alloc = nextAlloc;
@@ -265,10 +260,6 @@ fn maxTermInUse(state: &ExecutionState) -> Int {
         };
     };
     return hi;
-};
-
-fn sameConstructorField(a: &ConstructorField, b: &ConstructorField) -> Bool {
-    return a.constructor = b.constructor && a.field = b.field && a.index = b.index;
 };
 
 fn mergeTerm(joined: &HashMap<Int, Int>, ambiguous: &HashSet<Int>, term: Int) -> ValueLookup {
@@ -421,22 +412,6 @@ fn normalizedContext(context: &ValidatorContext, alloc: TermAllocator, pairs: &L
     return NormalizedSide { context: normalized, origins: origins, raw: RawFacts { terms: terms, starts: starts, definitions: definitions } };
 };
 
-fn sameEquality(a: &EqualityFact, b: &EqualityFact) -> Bool {
-    return (a.left = b.left && a.right = b.right) || (a.left = b.right && a.right = b.left);
-};
-
-fn sameDisequality(a: &DisequalityFact, b: &DisequalityFact) -> Bool {
-    return (a.left = b.left && a.right = b.right) || (a.left = b.right && a.right = b.left);
-};
-
-fn sameVariantFact(a: &VariantFact, b: &VariantFact) -> Bool {
-    return a.object = b.object && a.family = b.family && a.constructor = b.constructor && a.matches = b.matches;
-};
-
-fn sameApplication(a: &ApplicationTerm, b: &ApplicationTerm) -> Bool {
-    return a.id = b.id && sameValidatorFn(a.function, b.function) && a.arguments = b.arguments;
-};
-
 // A fact a join keeps when both paths hold it: a key that equal facts share,
 // and whether two facts are the same
 trait JoinedFact {
@@ -446,12 +421,12 @@ trait JoinedFact {
 
 impl JoinedFact for EqualityFact {
     fn joinKey(self: &Self) -> Int [{ }] [{ }] { return minInt(self.left, self.right); };
-    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return sameEquality(self, other); };
+    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return (self.left = other.left && self.right = other.right) || (self.left = other.right && self.right = other.left); };
 };
 
 impl JoinedFact for ApplicationTerm {
     fn joinKey(self: &Self) -> Int [{ }] [{ }] { return self.id; };
-    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return sameApplication(self, other); };
+    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return self.id = other.id && sameValidatorFn(self.function, other.function) && self.arguments = other.arguments; };
 };
 
 impl JoinedFact for ConstantTerm {
@@ -466,17 +441,17 @@ impl JoinedFact for OrderFact {
 
 impl JoinedFact for DisequalityFact {
     fn joinKey(self: &Self) -> Int [{ }] [{ }] { return minInt(self.left, self.right); };
-    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return sameDisequality(self, other); };
+    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return (self.left = other.left && self.right = other.right) || (self.left = other.right && self.right = other.left); };
 };
 
 impl JoinedFact for VariantFact {
     fn joinKey(self: &Self) -> Int [{ }] [{ }] { return self.object; };
-    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return sameVariantFact(self, other); };
+    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return self.object = other.object && self.family = other.family && self.constructor = other.constructor && self.matches = other.matches; };
 };
 
 impl JoinedFact for ConstructorField {
     fn joinKey(self: &Self) -> Int [{ }] [{ }] { return self.constructor; };
-    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return sameConstructorField(self, other); };
+    fn sameFact(self: &Self, other: &Self) -> Bool [{ }] [{ }] { return self.constructor = other.constructor && self.field = other.field && self.index = other.index; };
 };
 
 impl JoinedFact for DifferenceFact {
@@ -665,22 +640,18 @@ fn withMergePair(join: LocalsJoin, pair: MergePair) -> LocalsJoin {
     p4t8 = pairs; p4t8.push(pair); return LocalsJoin { locals: locals, pairs: p4t8, byLeft: byLeft, alloc: alloc };
 };
 
-fn withJoinedLocal(join: LocalsJoin, local: Int, term: Int) -> LocalsJoin {
-    LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: alloc } = join;
-    return LocalsJoin { locals: bindLocal(locals, local, term), pairs: pairs, byLeft: byLeft, alloc: alloc };
-};
-
 fn joinLocal(join: LocalsJoin, local: Int, leftTerm: Int, rightTerm: Int) -> LocalsJoin {
-    if isHostTerm(join.alloc.hostLimit, leftTerm) && leftTerm = rightTerm { return withJoinedLocal(join, local, leftTerm); };
+    if isHostTerm(join.alloc.hostLimit, leftTerm) && leftTerm = rightTerm { p0 = mem::replace(&mut join.locals, emptyIntMap()); join.locals = bindLocal(p0, local, leftTerm); return join; };
     if leftTerm = rightTerm {
-        kept = withJoinedLocal(join, local, leftTerm);
-        if pairOf(kept, leftTerm, leftTerm) is ValueLookup::Missing {
-            return withMergePair(kept, MergePair { left: leftTerm, right: leftTerm, joined: leftTerm });
+        p1 = mem::replace(&mut join.locals, emptyIntMap());
+        join.locals = bindLocal(p1, local, leftTerm);
+        if pairOf(join, leftTerm, leftTerm) is ValueLookup::Missing {
+            return withMergePair(join, MergePair { left: leftTerm, right: leftTerm, joined: leftTerm });
         };
-        return kept;
+        return join;
     };
     known = pairOf(join, leftTerm, rightTerm);
-    if known is ValueLookup::Found { return withJoinedLocal(join, local, (known as ValueLookup::Found).term); };
+    if known is ValueLookup::Found { p2 = mem::replace(&mut join.locals, emptyIntMap()); join.locals = bindLocal(p2, local, (known as ValueLookup::Found).term); return join; };
     joined = join.alloc.nextTerm;
     nextAlloc = TermAllocator { hostLimit: join.alloc.hostLimit, nextTerm: joined + 1 };
     LocalsJoin { locals: locals, pairs: pairs, byLeft: byLeft, alloc: oldAlloc } = join;
@@ -837,34 +808,11 @@ fn emptyContext() -> ValidatorContext {
     return ValidatorContext { equalities: [], applications: [], constants: [], orders: [], different: [], variants: [], fieldFunctions: [], constructorFunctions: [], constructorFields: [], differences: [] };
 };
 
-fn mergeStates(left: &ExecutionState, right: &ExecutionState) -> StateMergeLookup {
-    baseAlloc = mergeAlloc(left.alloc, right.alloc);
-    mergedLocalLimit = maxInt(left.localLimit, right.localLimit);
-    empty = Trunk { state: ExecutionState { context: emptyContext(), locals: emptyIntMap(), templates: noTemplates(), alloc: baseAlloc, localLimit: mergedLocalLimit }, index: noFactIndex(), trail: [], saved: [] };
-    mark = [0, 0, 0, 0, 0, 0, 0, 0];
-    leftArrival = Arrival { mark: clone(mark), suffix: clone(left.context), overlay: clone(left.locals), ownTemplates: true, templates: clone(left.templates), alloc: left.alloc, localLimit: left.localLimit };
-    rightArrival = Arrival { mark: mark, suffix: clone(right.context), overlay: clone(right.locals), ownTemplates: true, templates: clone(right.templates), alloc: right.alloc, localLimit: right.localLimit };
-    merged = mergeArrivals(empty, leftArrival, rightArrival);
-    return StateMergeLookup::Found { state: ExecutionState { context: merged.suffix, locals: merged.overlay, templates: merged.templates, alloc: merged.alloc, localLimit: merged.localLimit } };
-};
-
 struct HullIndex { pub parent: HashMap<Int, Int>, pub values: HashMap<Int, Int>, pub defs: HashMap<Int, Int>, pub lows: HashMap<Int, Int>, pub highs: HashMap<Int, Int>, pub edges: HashMap<Int, Int>, pub names: HashMap<Int, Int>, pub anyNames: HashMap<Int, Int>, pub alloc: TermAllocator };
 
 struct HullForm { pub coeffs: HashMap<Int, Int>, pub leaves: List<Int>, pub leafTerms: List<Int>, pub constant: Int, pub valid: Bool, pub lo: Int, pub hi: Int, pub unknownLo: Int, pub unknownHi: Int, pub partLo: HashMap<Int, Int>, pub partHi: HashMap<Int, Int>, pub single: Int, pub singleCount: Int, pub root: Int, pub seen: HashSet<Int> };
 
 struct HullBound { pub hasLo: Bool, pub lo: Int, pub hasHi: Bool, pub hi: Int };
-
-fn hullSmall(v: Int) -> Bool {
-    return v < 1099511627776 && v > -1099511627776;
-};
-
-fn idSmall(v: Int) -> Bool {
-    return v < 2147483647 && v > -2147483647;
-};
-
-// (only called with both class ids strictly within 2^31, where the key is
-// exact and far from overflow)
-fn hullEdgeKey(a: Int, b: Int) -> Int { return a * 4294967296 + b; };
 
 fn noLinks() -> HullLinks {
     return HullLinks { first: emptyIntMap(), last: emptyIntMap(), next: [], prev: [], items: [] };
@@ -886,48 +834,104 @@ fn linkAppend(links: HullLinks, key: Int, item: Int) -> HullLinks {
     return links;
 };
 
-fn linkAppendMut(links: &mut HullLinks, key: Int, item: Int) -> Int writes(links) [{ }] [{ }] {
+ghost fn linkLastOf(m: &HashMap<Int, Int>, k: Int) -> Int [{ }] [{
+    affirm lookupLocal(m, k) === ValueLookup::Missing => return = 0 - 1;
+    affirm lookupLocal(m, k) is ValueLookup::Found => return = (lookupLocal(m, k) as ValueLookup::Found).term;
+}] {
+    v = lookupLocal(m, k);
+    if v is ValueLookup::Found { return (v as ValueLookup::Found).term; };
+    return 0 - 1;
+};
+
+fn linkAppendMutFor(links: &mut HullLinks, key: Int, item: Int, ghost query: &IntKeyQuery) -> Int writes(links) [{ }] [{
+    affirm size((*links).items) = old(size((*links).items)) + 1 && size((*links).next) = old(size((*links).next)) + 1 && size((*links).prev) = old(size((*links).prev)) + 1;
+    affirm get((*links).items, old(size((*links).items))) = item && get((*links).next, old(size((*links).next))) = 0 - 1;
+    affirm lookupLocal((*links).last, key) === ValueLookup::Found { term: old(size((*links).items)) };
+    affirm query.key != key => lookupLocal((*links).last, query.key) === lookupLocal(old((*links).last), query.key) && lookupLocal((*links).first, query.key) === lookupLocal(old((*links).first), query.key);
+    affirm linkLastOf(old((*links).last), key) < 0 => lookupLocal((*links).first, key) === ValueLookup::Found { term: old(size((*links).items)) } && get((*links).prev, old(size((*links).prev))) = 0 - 1;
+    affirm linkLastOf(old((*links).last), key) >= 0 && linkLastOf(old((*links).last), key) < old(size((*links).next)) => (*links).first === old((*links).first) && get((*links).prev, old(size((*links).prev))) = linkLastOf(old((*links).last), key) && get((*links).next, linkLastOf(old((*links).last), key)) = old(size((*links).items));
+}] {
     position = size((*links).items);
-    tail = (*links).last.lookup(key, -1);
-    if tail >= 0 && tail < size((*links).next) {
-        (*links).next.set(tail, position);
-    } else {
-        (*links).first.insert(key, position);
-        tail = -1;
+    ghost ot = linkLastOf(&(*links).last, key);
+    tailFound = lookupLocal(&(*links).last, key);
+    if tailFound is ValueLookup::Found {
+        tail = (tailFound as ValueLookup::Found).term;
+        affirm tail = ot;
+        if tail >= 0 {
+            if tail < size((*links).next) {
+                (*links).next.set(tail, position);
+                dL1 = mapInsertIntFor(&mut (*links).last, key, position, query);
+                (*links).next.push(-1); (*links).prev.push(tail); (*links).items.push(item);
+                return 0;
+            };
+            dF1 = mapInsertIntFor(&mut (*links).first, key, position, query);
+            dL2 = mapInsertIntFor(&mut (*links).last, key, position, query);
+            (*links).next.push(-1); (*links).prev.push(-1); (*links).items.push(item);
+            return 0;
+        };
+        dF2 = mapInsertIntFor(&mut (*links).first, key, position, query);
+        dL3 = mapInsertIntFor(&mut (*links).last, key, position, query);
+        (*links).next.push(-1); (*links).prev.push(-1); (*links).items.push(item);
+        return 0;
     };
-    (*links).last.insert(key, position);
-    (*links).next.push(-1);
-    (*links).prev.push(tail);
-    (*links).items.push(item);
+    affirm ot = 0 - 1;
+    dF = mapInsertIntFor(&mut (*links).first, key, position, query);
+    dL = mapInsertIntFor(&mut (*links).last, key, position, query);
+    (*links).next.push(-1); (*links).prev.push(-1); (*links).items.push(item);
     return 0;
 };
 
-struct LinkPop { pub links: HullLinks, pub ok: Bool };
-
-// The links without their newest item, which must be the key's last and be
-// item (ok is false, and nothing is taken, when it is not)
-fn linkPopMut(links: &mut HullLinks, key: Int, item: Int) -> Bool writes(links) [{ }] [{ }] {
-    position = size((*links).items) - 1;
-    if position < 0 || (*links).last.lookup(key, -1) != position || intAt(&(*links).items, position, -1) != item || size((*links).next) != size((*links).items) || size((*links).prev) != size((*links).items) {
-        return false;
-    };
-    before = intAt(&(*links).prev, position, -1);
-    if before >= 0 && before < size((*links).next) {
-        (*links).next.set(before, -1);
-        (*links).last.insert(key, before);
-    } else {
-        (*links).first.remove(key);
-        (*links).last.remove(key);
-    };
-    if size((*links).next) > 0 { (*links).next.pop(); };
-    if size((*links).prev) > 0 { (*links).prev.pop(); };
-    if size((*links).items) > 0 { (*links).items.pop(); };
+fn linkCanPop(links: &HullLinks, key: Int, item: Int) -> Bool [{ }] [{
+    affirm return === true => size(links.items) > 0 && size(links.next) = size(links.items) && size(links.prev) = size(links.items) && lookupLocal(links.last, key) === ValueLookup::Found { term: size(links.items) - 1 } && get(links.items, size(links.items) - 1) = item;
+    affirm size(links.items) > 0 && size(links.next) = size(links.items) && size(links.prev) = size(links.items) && lookupLocal(links.last, key) === ValueLookup::Found { term: size(links.items) - 1 } && get(links.items, size(links.items) - 1) = item => return === true;
+}] {
+    pos = size(links.items) - 1;
+    if pos < 0 { return false; };
+    if size(links.next) != size(links.items) { return false; };
+    if size(links.prev) != size(links.items) { return false; };
+    lf = lookupLocal(&links.last, key);
+    if lf is ValueLookup::Missing { return false; };
+    if (lf as ValueLookup::Found).term != pos { return false; };
+    if get(links.items, pos) != item { return false; };
     return true;
 };
 
-fn linkPop(links: HullLinks, key: Int, item: Int) -> LinkPop {
-    ok = linkPopMut(&mut links, key, item);
-    return LinkPop { links: links, ok: ok };
+ghost fn linkPrevTail(prev: &List<Int>) -> Int [{ }] [{
+    affirm size(prev) > 0 => return = get(prev, size(prev) - 1);
+}] {
+    if size(prev) > 0 { return get(prev, size(prev) - 1); };
+    return 0 - 1;
+};
+
+fn linkPopMutFor(links: &mut HullLinks, key: Int, item: Int, ghost query: &IntKeyQuery) -> Bool writes(links) [{ }] [{
+    affirm return === linkCanPop(old(*links), key, item);
+    affirm return === false => *links === old(*links);
+    affirm return === true => size((*links).items) = old(size((*links).items)) - 1 && size((*links).next) = old(size((*links).next)) - 1 && size((*links).prev) = old(size((*links).prev)) - 1;
+    affirm return === true && query.key != key => lookupLocal((*links).last, query.key) === lookupLocal(old((*links).last), query.key) && lookupLocal((*links).first, query.key) === lookupLocal(old((*links).first), query.key);
+    affirm return === true && linkPrevTail(old((*links).prev)) < 0 => lookupLocal((*links).first, key) === ValueLookup::Missing && lookupLocal((*links).last, key) === ValueLookup::Missing;
+    affirm return === true && linkPrevTail(old((*links).prev)) >= 0 && linkPrevTail(old((*links).prev)) < old(size((*links).next)) - 1 => (*links).first === old((*links).first) && lookupLocal((*links).last, key) === ValueLookup::Found { term: linkPrevTail(old((*links).prev)) } && get((*links).next, linkPrevTail(old((*links).prev))) = 0 - 1;
+}] {
+    if !linkCanPop(links, key, item) { return false; };
+    ghost pt = linkPrevTail(&(*links).prev);
+    position = size((*links).items) - 1;
+    before = get((*links).prev, position);
+    affirm before = pt;
+    (*links).next.pop();
+    (*links).prev.pop();
+    (*links).items.pop();
+    if before < 0 {
+        dF = mapRemoveIntFor(&mut (*links).first, key, query);
+        dL = mapRemoveIntFor(&mut (*links).last, key, query);
+        return true;
+    };
+    if before >= size((*links).next) {
+        dF2 = mapRemoveIntFor(&mut (*links).first, key, query);
+        dL2 = mapRemoveIntFor(&mut (*links).last, key, query);
+        return true;
+    };
+    (*links).next.set(before, -1);
+    dL3 = mapInsertIntFor(&mut (*links).last, key, before, query);
+    return true;
 };
 
 fn linkedItems(links: &HullLinks, key: Int) -> List<Int> {
@@ -953,7 +957,7 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
     firstOfValue = emptyIntMap();
     for position in 0..size(context.constants) {
         c = get(context.constants, position);
-        if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) && hullSmall(viAsSmall(&c.value)) {
+        if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) && (viAsSmall(&c.value) < 1099511627776 && viAsSmall(&c.value) > -1099511627776) {
             cv = viAsSmall(&c.value);
             p5i205 = firstOfValue.lookupIndex(cv);
             if p5i205 >= 0 {
@@ -964,7 +968,7 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
     values = HashMap::withCapacity(size(context.constants));
     for position in 0..size(context.constants) {
         c = get(context.constants, position);
-        if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) && hullSmall(viAsSmall(&c.value)) {
+        if (c.kind is ConstantKind::IntConst) && viIsSmall(&c.value) && (viAsSmall(&c.value) < 1099511627776 && viAsSmall(&c.value) > -1099511627776) {
             k = ufFind(parent, c.id);
             values.insertIfAbsent(k, viAsSmall(&c.value));
         };
@@ -998,8 +1002,8 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
             hiIdx = highs.lookupIndex(&s);
             if hiIdx < 0 || v < *highs.valueRefAt(hiIdx) { highs.insert(s, v); };
         };
-        if idSmall(s) && idSmall(g) {
-            key = hullEdgeKey(s, g);
+        if ((s) < 2147483647 && (s) > -2147483647) && ((g) < 2147483647 && (g) > -2147483647) {
+            key = ((s) * 4294967296 + (g));
             ei = edges.lookupIndex(&key);
             if ei < 0 || 0 - step < *edges.valueRefAt(ei) { edges.insert(key, 0 - step); };
         };
@@ -1008,9 +1012,9 @@ fn hullIndex(context: &ValidatorContext, alloc: TermAllocator, pairs: &List<Merg
         d = get(context.differences, position);
         l = ufFind(parent, d.left);
         r = ufFind(parent, d.right);
-        if idSmall(l) && idSmall(r) && viIsSmall(&d.bound) && hullSmall(viAsSmall(&d.bound)) {
+        if ((l) < 2147483647 && (l) > -2147483647) && ((r) < 2147483647 && (r) > -2147483647) && viIsSmall(&d.bound) && (viAsSmall(&d.bound) < 1099511627776 && viAsSmall(&d.bound) > -1099511627776) {
             db = viAsSmall(&d.bound);
-            key = hullEdgeKey(l, r);
+            key = ((l) * 4294967296 + (r));
             ei = edges.lookupIndex(&key);
             if ei < 0 || db < *edges.valueRefAt(ei) { edges.insert(key, db); };
         };
@@ -1074,10 +1078,6 @@ fn hullReach(index: &HullIndex, context: &ValidatorContext, dropped: &List<Int>)
     return reached;
 };
 
-fn hullName(index: &HullIndex, term: Int) -> Int {
-    return index.names.lookup(ufFind(index.parent, term), term);
-};
-
 fn hullRootEdge(links: HullLinks, index: &HullIndex, roots: &HashMap<Int, Int>, root: Int, other: Int, otherClass: Int) -> HullLinks {
     ri = roots.lookupIndex(&root);
     if ri < 0 { return links; };
@@ -1086,7 +1086,7 @@ fn hullRootEdge(links: HullLinks, index: &HullIndex, roots: &HashMap<Int, Int>, 
     ai = index.anyNames.lookupIndex(&otherClass);
     if ai >= 0 { result = linkAppend(result, owner, *index.anyNames.valueRefAt(ai)); };
     if isHostTerm(index.alloc.hostLimit, other) { return linkAppend(result, owner, other); };
-    return linkAppend(result, owner, hullName(index, other));
+    return linkAppend(result, owner, (index.names.lookup(ufFind(index.parent, other), other)));
 };
 
 fn hullEdgeEnds(links: HullLinks, index: &HullIndex, roots: &HashMap<Int, Int>, a: Int, b: Int) -> HullLinks {
@@ -1136,7 +1136,7 @@ fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &Ha
         p5i208 = index.values.lookupIndex(k);
         if p5i208 >= 0 {
             constant = constant + c * clone(*index.values.valueRefAt(p5i208));
-            if hullSmall(constant) = false { valid = false; constant = 0; };
+            if ((constant) < 1099511627776 && (constant) > -1099511627776) = false { valid = false; constant = 0; };
         } else if expandable && position >= 0 && position < size(context.applications) {
             seen.insert(k);
             a = get(context.applications, position);
@@ -1171,11 +1171,11 @@ fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &Ha
             li = index.lows.lookupIndex(&k);
             low = 0;
             haveLow = false;
-            if li >= 0 { low = *index.lows.valueRefAt(li); haveLow = hullSmall(low); };
+            if li >= 0 { low = *index.lows.valueRefAt(li); haveLow = ((low) < 1099511627776 && (low) > -1099511627776); };
             hiIdx = index.highs.lookupIndex(&k);
             high = 0;
             haveHigh = false;
-            if hiIdx >= 0 { high = *index.highs.valueRefAt(hiIdx); haveHigh = hullSmall(high); };
+            if hiIdx >= 0 { high = *index.highs.valueRefAt(hiIdx); haveHigh = ((high) < 1099511627776 && (high) > -1099511627776); };
             if c < 0 {
                 swapHave = haveLow;
                 haveLow = haveHigh;
@@ -1185,8 +1185,8 @@ fn hullForm(index: &HullIndex, context: &ValidatorContext, root: Int, named: &Ha
                 high = swap;
             };
             // (an overflowed sum counts as many unknowns, so dropping one leaf never clears it)
-            if haveLow { partLo.insert(k, c * low); lo = lo + c * low; if hullSmall(lo) = false { unknownLo = unknownLo + 1000000; lo = 0; }; } else { unknownLo = unknownLo + 1; };
-            if haveHigh { partHi.insert(k, c * high); hi = hi + c * high; if hullSmall(hi) = false { unknownHi = unknownHi + 1000000; hi = 0; }; } else { unknownHi = unknownHi + 1; };
+            if haveLow { partLo.insert(k, c * low); lo = lo + c * low; if ((lo) < 1099511627776 && (lo) > -1099511627776) = false { unknownLo = unknownLo + 1000000; lo = 0; }; } else { unknownLo = unknownLo + 1; };
+            if haveHigh { partHi.insert(k, c * high); hi = hi + c * high; if ((hi) < 1099511627776 && (hi) > -1099511627776) = false { unknownHi = unknownHi + 1000000; hi = 0; }; } else { unknownHi = unknownHi + 1; };
         };
     };
     return HullForm { coeffs: coeffs, leaves: leaves, leafTerms: leafTerms, constant: constant, valid: valid, lo: lo, hi: hi, unknownLo: unknownLo, unknownHi: unknownHi, partLo: partLo, partHi: partHi, single: single, singleCount: singleCount, root: ufFind(index.parent, root), seen: seen };
@@ -1207,9 +1207,9 @@ fn hullResidual(index: &HullIndex, form: &HullForm, reading: Int) -> HullBound {
     m = ufFind(index.parent, reading);
     if m = form.root { return HullBound { hasLo: true, lo: 0, hasHi: true, hi: 0 }; };
     direct = HullBound { hasLo: false, lo: 0, hasHi: false, hi: 0 };
-    if idSmall(m) && idSmall(form.root) {
-        up = hullEdgeKey(form.root, m);
-        down = hullEdgeKey(m, form.root);
+    if ((m) < 2147483647 && (m) > -2147483647) && ((form.root) < 2147483647 && (form.root) > -2147483647) {
+        up = ((form.root) * 4294967296 + (m));
+        down = ((m) * 4294967296 + (form.root));
         di = index.edges.lookupIndex(&down);
         ui = index.edges.lookupIndex(&up);
         direct = HullBound {
@@ -1232,10 +1232,10 @@ fn hullResidual(index: &HullIndex, form: &HullForm, reading: Int) -> HullBound {
         hi = form.hi;
         phi = form.partHi.lookupIndex(&m);
         if phi >= 0 { hi = hi - *form.partHi.valueRefAt(phi); } else { uHi = uHi - 1; };
-        residual = HullBound { hasLo: uLo = 0 && hullSmall(lo), lo: lo, hasHi: uHi = 0 && hullSmall(hi), hi: hi };
-    } else if form.singleCount = 1 && form.coeffs.lookup(form.single, 0) = 1 && idSmall(m) && idSmall(form.single) {
-        up = hullEdgeKey(form.single, m);
-        down = hullEdgeKey(m, form.single);
+        residual = HullBound { hasLo: uLo = 0 && ((lo) < 1099511627776 && (lo) > -1099511627776), lo: lo, hasHi: uHi = 0 && ((hi) < 1099511627776 && (hi) > -1099511627776), hi: hi };
+    } else if form.singleCount = 1 && form.coeffs.lookup(form.single, 0) = 1 && ((m) < 2147483647 && (m) > -2147483647) && ((form.single) < 2147483647 && (form.single) > -2147483647) {
+        up = ((form.single) * 4294967296 + (m));
+        down = ((m) * 4294967296 + (form.single));
         di = index.edges.lookupIndex(&down);
         ui = index.edges.lookupIndex(&up);
         residual = HullBound {
@@ -1252,10 +1252,10 @@ fn hullResidual(index: &HullIndex, form: &HullForm, reading: Int) -> HullBound {
         } else {
             hiIdx = index.highs.lookupIndex(&m);
             hv = if hiIdx >= 0 { *index.highs.valueRefAt(hiIdx) } else { 0 };
-            haveHigh = hiIdx >= 0 && hullSmall(hv);
+            haveHigh = hiIdx >= 0 && ((hv) < 1099511627776 && (hv) > -1099511627776);
             loIdx = index.lows.lookupIndex(&m);
             lv = if loIdx >= 0 { *index.lows.valueRefAt(loIdx) } else { 0 };
-            haveLow = loIdx >= 0 && hullSmall(lv);
+            haveLow = loIdx >= 0 && ((lv) < 1099511627776 && (lv) > -1099511627776);
             residual = HullBound { hasLo: form.unknownLo = 0 && haveHigh, lo: form.lo - hv, hasHi: form.unknownHi = 0 && haveLow, hi: form.hi - lv };
         };
     };
@@ -1304,17 +1304,16 @@ fn droppedDefinitions(raw: &RawFacts, kept: &HashSet<Int>) -> List<Int> {
 
 // The facts a merge adds, built up pair by pair. Every id it mints is next,
 // counting up; canMint is set once at entry from the starting alloc.nextTerm
-// (< hullMintTermLimit()) rather than re-checked on every increment.
+// (< 4611686018427387904) rather than re-checked on every increment.
 struct HullFacts { pub orders: List<OrderFact>, pub differences: List<DifferenceFact>, pub constants: List<ConstantTerm>, pub applications: List<ApplicationTerm>, pub equalities: List<EqualityFact>, pub constantOf: HashMap<Int, Int>, pub next: Int, pub canMint: Bool };
 
 // value <= joined (or joined <= value) against the merged constant of that
 // value (the suffix's, else the prefix's), minted when there is none and
 // minting is allowed, else omitted
 fn hullRangeFact(facts: HullFacts, values: &HashMap<Int, Int>, value: Int, joined: Int, low: Bool) -> HullFacts {
-    HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
-    ci = constantOf.lookupIndex(&value);
+    ci = facts.constantOf.lookupIndex(&value);
     present = ci >= 0;
-    bound = if ci >= 0 { *constantOf.valueRefAt(ci) } else { 0 };
+    bound = if ci >= 0 { *facts.constantOf.valueRefAt(ci) } else { 0 };
     if present = false {
         vi = values.lookupIndex(&value);
         if vi >= 0 {
@@ -1322,40 +1321,39 @@ fn hullRangeFact(facts: HullFacts, values: &HashMap<Int, Int>, value: Int, joine
             bound = *values.valueRefAt(vi);
         };
     };
-    if present = false && canMint {
-        constantOf.insert(value, next);
-        constants.push(ConstantTerm { id: next, kind: ConstantKind::IntConst, value: viSmall(value) });
-        bound = next;
-        next = next + 1;
+    if present = false && facts.canMint {
+        facts.constantOf.insert(value, facts.next);
+        facts.constants.push(ConstantTerm { id: facts.next, kind: ConstantKind::IntConst, value: viSmall(value) });
+        bound = facts.next;
+        facts.next = facts.next + 1;
         present = true;
     };
     if present {
-        if low { orders.push(OrderFact { smaller: bound, greater: joined, strict: false }); } else { orders.push(OrderFact { smaller: joined, greater: bound, strict: false }); };
+        if low { facts.orders.push(OrderFact { smaller: bound, greater: joined, strict: false }); } else { facts.orders.push(OrderFact { smaller: joined, greater: bound, strict: false }); };
     };
-    return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+    return facts;
 };
 
 // The looser of the two sides' bounds of joined - m, where both sides have it
 fn hullDifferenceFacts(facts: HullFacts, lb: &HullBound, rb: &HullBound, m: Int, joined: Int) -> HullFacts {
-    HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
     if lb.hasLo && rb.hasLo {
         lo = minInt(lb.lo, rb.lo);
-        if lo >= 1 { orders.push(OrderFact { smaller: m, greater: joined, strict: true }); } else if lo >= 0 { orders.push(OrderFact { smaller: m, greater: joined, strict: false }); } else { differences.push(DifferenceFact { left: m, right: joined, bound: viSmall(0 - lo) }); };
+        if lo >= 1 { facts.orders.push(OrderFact { smaller: m, greater: joined, strict: true }); } else if lo >= 0 { facts.orders.push(OrderFact { smaller: m, greater: joined, strict: false }); } else { facts.differences.push(DifferenceFact { left: m, right: joined, bound: viSmall(0 - lo) }); };
     };
     if lb.hasHi && rb.hasHi {
         hi = lb.hi;
         if rb.hi > hi { hi = rb.hi; };
-        if hi <= -1 { orders.push(OrderFact { smaller: joined, greater: m, strict: true }); } else if hi <= 0 { orders.push(OrderFact { smaller: joined, greater: m, strict: false }); } else { differences.push(DifferenceFact { left: joined, right: m, bound: viSmall(hi) }); };
+        if hi <= -1 { facts.orders.push(OrderFact { smaller: joined, greater: m, strict: true }); } else if hi <= 0 { facts.orders.push(OrderFact { smaller: joined, greater: m, strict: false }); } else { facts.differences.push(DifferenceFact { left: joined, right: m, bound: viSmall(hi) }); };
     };
-    return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+    return facts;
 };
 
 // The coefficient-1 leaves of both forms, then the root-edge candidates the
 // pair owns
 fn hullCandidates(li: &HullIndex, lf: &HullForm, ri: &HullIndex, rf: &HullForm, links: &HullLinks, owner: Int) -> List<Int> {
     candidates = [];
-    for j in 0..size(lf.leaves) { if lf.coeffs.lookup(get(lf.leaves, j), 0) = 1 { candidates.push(hullName(li, intAt(lf.leafTerms, j, 0))); }; };
-    for j in 0..size(rf.leaves) { if rf.coeffs.lookup(get(rf.leaves, j), 0) = 1 { candidates.push(hullName(ri, intAt(rf.leafTerms, j, 0))); }; };
+    for j in 0..size(lf.leaves) { if lf.coeffs.lookup(get(lf.leaves, j), 0) = 1 { lt = intAt(lf.leafTerms, j, 0); candidates.push(li.names.lookup(ufFind(li.parent, lt), lt)); }; };
+    for j in 0..size(rf.leaves) { if rf.coeffs.lookup(get(rf.leaves, j), 0) = 1 { rt = intAt(rf.leafTerms, j, 0); candidates.push(ri.names.lookup(ufFind(ri.parent, rt), rt)); }; };
     at = links.first.lookup(owner, -1);
     walked = 0;
     linkCount = size(links.items);
@@ -1396,7 +1394,6 @@ fn hullPairFacts(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, l
 // opposite difference in one pass; the total must already be a merged
 // constant
 fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &HullIndex, selected: &List<MergePair>) -> HullFacts {
-    HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint } = facts;
     byDelta = emptyIntMap();
     sums = 0;
     for i in 0..size(selected) {
@@ -1405,7 +1402,7 @@ fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &H
         c = ufFind(ri.parent, p.right);
         ai = li.values.lookupIndex(&a);
         ci = ri.values.lookupIndex(&c);
-        if ai >= 0 && ci >= 0 && sums < hullMaxSwappedSums() {
+        if ai >= 0 && ci >= 0 && sums < 8 {
             av = *li.values.valueRefAt(ai);
             delta = av - *ri.values.valueRefAt(ci);
             if delta != 0 {
@@ -1416,12 +1413,12 @@ fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &H
                     if position >= 0 && position < size(selected) {
                         q = get(selected, position);
                         total = av + li.values.lookup(ufFind(li.parent, q.left), 0);
-                        tci = constantOf.lookupIndex(&total);
+                        tci = facts.constantOf.lookupIndex(&total);
                         known = false;
                         totalTerm = 0;
                         if tci >= 0 {
                             known = true;
-                            totalTerm = *constantOf.valueRefAt(tci);
+                            totalTerm = *facts.constantOf.valueRefAt(tci);
                         } else {
                             tvi = values.lookupIndex(&total);
                             if tvi >= 0 {
@@ -1429,10 +1426,10 @@ fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &H
                                 totalTerm = *values.valueRefAt(tvi);
                             };
                         };
-                        if known && canMint {
-                            applications.push(ApplicationTerm { id: next, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [q.joined, p.joined] });
-                            equalities.push(EqualityFact { left: next, right: totalTerm });
-                            next = next + 1;
+                        if known && facts.canMint {
+                            facts.applications.push(ApplicationTerm { id: facts.next, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [q.joined, p.joined] });
+                            facts.equalities.push(EqualityFact { left: facts.next, right: totalTerm });
+                            facts.next = facts.next + 1;
                             sums = sums + 1;
                         };
                     };
@@ -1441,7 +1438,7 @@ fn hullSums(facts: HullFacts, values: &HashMap<Int, Int>, li: &HullIndex, ri: &H
             };
         };
     };
-    return HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
+    return facts;
 };
 
 // Every renamed pair, and each self-pair whose root class reaches a dropped
@@ -1461,7 +1458,7 @@ fn hullSelected(pairs: &List<MergePair>, li: &HullIndex, ri: &HullIndex, lreach:
 // class), keeping the looser end of the two sides and omitting an end either
 // side lacks. Every id it mints starts at alloc.nextTerm, above every id
 // either side or the merged state mentions; if the starting alloc.nextTerm
-// is at or past hullMintTermLimit(), canMint is set false at entry and facts
+// is at or past 4611686018427387904, canMint is set false at entry and facts
 // needing a new term are dropped. A constant it needs
 // is the merged facts' own, else the prefix's (values), else minted.
 struct Hulled { pub context: ValidatorContext, pub alloc: TermAllocator };
@@ -1490,7 +1487,7 @@ fn addDifferenceHull(merged: ValidatorContext, alloc: TermAllocator, dropped: &L
             if constantOf.contains(cv) = false { constantOf.insert(cv, c.id); };
         };
     };
-    canMint = alloc.nextTerm < hullMintTermLimit();
+    canMint = alloc.nextTerm < 4611686018427387904;
     next = alloc.nextTerm;
     ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: variants, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences } = merged;
     facts = HullFacts { orders: orders, differences: differences, constants: constants, applications: applications, equalities: equalities, constantOf: constantOf, next: next, canMint: canMint };
