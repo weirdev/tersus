@@ -105,7 +105,7 @@ p_proj=$!
     for printer in print push; do
         run_zero "$CODEC_BIN" read < "$WORK_TMP/$printer.ast"
     done
-    for suffix in let letplan; do
+    for suffix in let letplan whilelet whileletplan; do
         for printer in print push; do
             "$CODEC_BIN" "${printer}-${suffix}" > "$WORK_TMP/${printer}-${suffix}.stdout"
             [[ $(tail -n1 "$WORK_TMP/${printer}-${suffix}.stdout") == 0 ]]
@@ -121,6 +121,11 @@ p_proj=$!
     if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/flat_coverage_rounds.tersus 2>"$WORK_TMP/coverage.profile" ||
         ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$WORK_TMP/coverage.profile"; then
         cat "$WORK_TMP/coverage.profile" >&2
+        exit 1
+    fi
+    if ! TERSUS_PROFILE=1 "$compiler" check tests/integration/while_let_coverage_rounds.tersus 2>"$WORK_TMP/while_let_coverage.profile" ||
+        ! grep -Fx '[PROF:F0] pattern coverage rounds=2 checks=2 hits=2' "$WORK_TMP/while_let_coverage.profile"; then
+        cat "$WORK_TMP/while_let_coverage.profile" >&2
         exit 1
     fi
     # Verify structural decision DAG emits one body per arm (no arm duplication) and bounded MIR blocks.
@@ -155,6 +160,7 @@ p_loop=$!
     "$compiler" --freestanding-checked test --filter flat_owning_view tests/corpus/patterns.tests
     "$compiler" --freestanding-checked test --filter structural_owning_view tests/corpus/patterns.tests
     "$compiler" --freestanding-checked test --filter let_else_owning_view tests/corpus/patterns.tests
+    "$compiler" --freestanding-checked test --filter while_let_owning_view tests/corpus/patterns.tests
 ) > "$WORK_TMP/pat.log" 2>&1 &
 p_pat=$!
 

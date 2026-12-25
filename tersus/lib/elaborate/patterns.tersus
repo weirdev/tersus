@@ -3,7 +3,7 @@ import data::codec::codec { catStrS, catSStr, catStrings, pushIntDigits };
 import data::meta::meta { stripLocalPrefix };
 import data::patternkeys::patternkeys { structuralCoverageIdentity };
 import elaborate::calls { coerce, head, lookupVar, popScope, pushScope, scopeLookup, teHead };
-import elaborate::check { FlatSubject, FlatSubjectResult, bindCheckedLet, checkStatementLet, checkStatements, flatPatternExpr, freshMatchName, prepareFlatSubject };
+import elaborate::check { FlatSubject, FlatSubjectResult, bindCheckedLet, checkLoopBody, checkStatementLet, checkStatements, checkValidations, flatPatternExpr, freshMatchName, prepareFlatSubject, prepareLoopReferencesWithPat, resolveTermination, validationsUseLiveRef };
 import elaborate::checkghost { isGhostFnInSt, isGhostTy };
 import elaborate::core { baseNameOf, ctorInfo, enforceFieldPrivacy, ensureInstance, fieldOf, isFieldPrivate, splitVariantName, tupleType, typeCtors };
 import elaborate::expr { branchType, derefProviderCall, derefTarget, implementsMarker, inferExpected, inferExpr, routeReceiver, unwrapVariantOwnerTy, variantView };
@@ -2433,6 +2433,143 @@ fn checkLetElseStatement(st: St, patNode: Int, initializer: Int, otherwiseNode: 
     for t in &planTypes { totalTypes.push(t); };
     for t in &elseTE.types { totalTypes.push(t); };
     for t in &binderTypes { totalTypes.push(t); };
+    st.outs = [st.nid];
+    st.te = TE { node: st.nid, types: totalTypes };
+    return st;
+};
+
+struct WhileLetDagRes {
+    pub st: St,
+    pub setupLets: List<Int>,
+    pub setupTypes: List<Int>,
+    pub afterInitRefs: Refs,
+    pub db: DagBuild,
+};
+fn buildWhileLetDag(st: St, patNode: Int, subject: Int) -> WhileLetDagRes ~ {
+    emptyDb = DagBuild {
+        steps: [], memo: HashMap::new(), pathLocals: HashMap::new(),
+        armBinders: [[], []], armRecorded: [false, false], target: -1
+    };
+    outerJumps = mem::replace(&mut st.loopJumps, []);
+    LetSubjectPrep { st: st0, setupLets: setupLets, setupTypes: setupTypes, rootSlots: rootSlots, subjTy: subjTy, decomposed: decomposed } = prepareLetRootSlots(st, patNode, subject);
+    st = st0;
+    st.loopJumps = outerJumps;
+    afterInitRefs = refsOf(&st);
+    if st.status != 0 {
+        return WhileLetDagRes { st: st, setupLets: setupLets, setupTypes: setupTypes, afterInitRefs: afterInitRefs, db: emptyDb };
+    };
+    inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
+    subjGhost = isGhostTy(&st, resolve(&st, subjTy));
+    let pool: List<TPat> = [];
+    seenBinders = HashSet::new();
+    PatElabRes { st: st1, pool: pool1, id: pid } = elaboratePat(st, pool, patNode, subjTy, subjGhost, inGhostFn, &mut seenBinders);
+    st = st1; pool = pool1;
+    if st.status != 0 {
+        return WhileLetDagRes { st: st, setupLets: setupLets, setupTypes: setupTypes, afterInitRefs: afterInitRefs, db: emptyDb };
+    };
+    rowPats0 = if decomposed && pid >= 0 && pid < size(&pool) && get(&pool, pid) is TPat::Tuple {
+        clone((get(&pool, pid) as TPat::Tuple).elems)
+    } else { [pid] };
+    let wildPats: List<Int> = List::withCapacity(size(&rootSlots));
+    for k in 0..size(&rootSlots) { wildPats.push(-1); };
+    initRows = [
+        DagRow { armIdx: 0, pats: rowPats0, binders: [] },
+        DagRow { armIdx: 1, pats: wildPats, binders: [] }
+    ];
+    db = emptyDb;
+    st = compileDagMatrix(st, &mut db, &pool, &initRows, &rootSlots);
+    return WhileLetDagRes { st: st, setupLets: setupLets, setupTypes: setupTypes, afterInitRefs: afterInitRefs, db: db };
+};
+fn runWhileLetTrialRound(working: St, patNode: Int, subject: Int, body: &List<Int>, known: &Refs) -> St ~ {
+    WhileLetDagRes { st: stD, setupLets: setupLets, setupTypes: setupTypes, afterInitRefs: afterInitRefs, db: db } = buildWhileLetDag(working, patNode, subject);
+    working = stD;
+    if working.status != 0 { return working; };
+    working = pushScope(working);
+    let emptyBinds: List<ArmBinder> = [];
+    ArmBindOut { st: st2, lets: binderLets, types: binderTypes } = if size(&db.armBinders) > 0 {
+        emitArmBindings(working, &get(db.armBinders, 0))
+    } else {
+        emitArmBindings(working, &emptyBinds)
+    };
+    working = st2;
+    if working.status != 0 { return working; };
+    working = checkLoopBody(working, body, known, false);
+    working = popScope(working);
+    if working.status != 0 { return working; };
+    return joinBranchReferences(working, known);
+};
+
+// Verified `while let PAT = EXPR [{ inv }] [shrinks M | ~] { body };`:
+// checks invariant and measure at the pre-EXPR cutpoint in outer scope, evaluates EXPR once per attempt,
+// binds pattern names only in body scope, and derives post-loop ref state from the mismatch/break exits.
+fn checkWhileLetStatement(st: St, patNode: Int, subject: Int, vs: Int, t: Int, xs: Int) -> St ~ {
+    if st.inLocalOpen {
+        return typeError(st, String::fromStr("loops are not allowed inside a local(...) invariant block"));
+    };
+    st = prepareLoopReferencesWithPat(st, patNode, subject, xs);
+    if st.status != 0 { return st; };
+
+    savedWhLtOut = clone(st.lifetimeOutlives);
+    savedWhTyOut = clone(st.typeOutlives);
+    if validationsUseLiveRef(&st, vs) {
+        return typeError(st, String::fromStr("affirm live(...) is only allowed as a statement in a function body, not in loop invariants"));
+    };
+    outerScopes = clone(st.scopes);
+    st = pushScope(st);
+    st = checkValidations(st, vs);
+    st = popScope(st);
+    if st.status != 0 { st.lifetimeOutlives = savedWhLtOut; st.typeOutlives = savedWhTyOut; return st; };
+    invNode = st.nid;
+    st.scopes = clone(outerScopes);
+    st = resolveTermination(st, t);
+    if st.status != 0 { st.lifetimeOutlives = savedWhLtOut; st.typeOutlives = savedWhTyOut; return st; };
+    termNode = st.nid;
+
+    WhileLetDagRes { st: stD, setupLets: setupLets, setupTypes: setupTypes, afterInitRefs: afterInitRefs, db: db } = buildWhileLetDag(st, patNode, subject);
+    st = stD;
+    if st.status != 0 { st.lifetimeOutlives = savedWhLtOut; st.typeOutlives = savedWhTyOut; return st; };
+    orderedSteps = normalizeDagOrder(db.steps, db.target);
+    PlanEmitRes { st: stP, node: planNode, types: planTypes } = emitDecisionPlan(st, &orderedSteps);
+    st = stP;
+    if st.status != 0 { st.lifetimeOutlives = savedWhLtOut; st.typeOutlives = savedWhTyOut; return st; };
+
+    st = pushScope(st);
+    let emptyBinds: List<ArmBinder> = [];
+    ArmBindOut { st: st2, lets: binderLets, types: binderTypes } = if size(&db.armBinders) > 0 {
+        emitArmBindings(st, &get(db.armBinders, 0))
+    } else {
+        emitArmBindings(st, &emptyBinds)
+    };
+    st = st2;
+    if st.status != 0 { st.scopes = outerScopes; st.lifetimeOutlives = savedWhLtOut; st.typeOutlives = savedWhTyOut; return st; };
+    bodyItems = listItems(&st.nodes, xs);
+    st = checkLoopBody(st, &bodyItems, &afterInitRefs, true);
+    st = popScope(st);
+    st.scopes = outerScopes;
+    st.lifetimeOutlives = savedWhLtOut;
+    st.typeOutlives = savedWhTyOut;
+    if st.status != 0 { return st; };
+    bodyTE = takeTE(&mut st);
+    st = joinBranchReferences(st, &afterInitRefs);
+
+    dSetup = emitStatements(&mut st, &setupLets);
+    setupNode = st.nid;
+    dBind = emitStatements(&mut st, &binderLets);
+    bindersNode = st.nid;
+    dWLP = emitIn(&mut st, AstNode::Statement { value: AstStatement::WhileLetPlan {
+        setup: setupNode,
+        plan: planNode,
+        binders: bindersNode,
+        vs: invNode,
+        t: termNode,
+        xs: bodyTE.node,
+    } });
+    // Claim order matches lowerWhileLetPlan: setup, plan, binders, xs.
+    let totalTypes: List<Int> = List::withCapacity(size(&setupTypes) + size(&planTypes) + size(&binderTypes) + size(&bodyTE.types));
+    for ty in &setupTypes { totalTypes.push(ty); };
+    for ty in &planTypes { totalTypes.push(ty); };
+    for ty in &binderTypes { totalTypes.push(ty); };
+    for ty in &bodyTE.types { totalTypes.push(ty); };
     st.outs = [st.nid];
     st.te = TE { node: st.nid, types: totalTypes };
     return st;
