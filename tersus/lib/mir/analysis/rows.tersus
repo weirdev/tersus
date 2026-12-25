@@ -1,0 +1,170 @@
+import std::core::types { Option };
+import data::codec::codec { Token };
+import mir::full::full { FullBlock };
+import mir::full::tokens { integerAt, numberAt, operandEnd, sliceTokens, textAt, textStrAt, wordIs };
+
+enum RefStepVal {
+    RefField { owner: String, field: String },
+    RefTupleIndex { index: Int },
+    RefIndex { op: List<Token> }
+};
+impl Clone for RefStepVal { };
+
+struct ParsedRefSteps { pub steps: List<RefStepVal>, pub next: Int, pub ok: Bool };
+fn parseRefSteps(ts: &List<Token>, countPos: Int) -> ParsedRefSteps ~ {
+    n = numberAt(ts, countPos);
+    if n < 0 { return ParsedRefSteps { steps: [], next: countPos, ok: false }; };
+    out = [];
+    p = countPos + 1;
+    for i in 0..n {
+        if wordIs(ts, p, "field") {
+            out.push(RefStepVal::RefField { owner: textAt(ts, p + 1), field: textAt(ts, p + 2) });
+            p = p + 3;
+        } else if wordIs(ts, p, "tupleindex") {
+            idx = integerAt(ts, p + 1);
+            if idx is Option::None || (idx as Option::Some).value < 0 { return ParsedRefSteps { steps: [], next: p, ok: false }; };
+            out.push(RefStepVal::RefTupleIndex { index: (idx as Option::Some).value });
+            p = p + 2;
+        } else if wordIs(ts, p, "index") {
+            oe = operandEnd(ts, p + 1);
+            if oe <= p + 1 { return ParsedRefSteps { steps: [], next: p, ok: false }; };
+            out.push(RefStepVal::RefIndex { op: sliceTokens(ts, p + 1, oe) });
+            p = oe;
+        } else if wordIs(ts, p, "deref") {
+            p = p + 1;
+        } else {
+            return ParsedRefSteps { steps: [], next: p, ok: false };
+        };
+    };
+    return ParsedRefSteps { steps: out, next: p, ok: true };
+};
+
+fn operandLocalAt(ts: &List<Token>, at: Int) -> Option<Int> ~ {
+    if wordIs(ts, at, "copy") || wordIs(ts, at, "move") {
+        v = integerAt(ts, at + 1);
+        if v is Option::Some { return Option::Some { value: (v as Option::Some).value }; };
+    };
+    return Option::None;
+};
+fn operandLocalTok(op: &List<Token>) -> Option<Int> ~ {
+    return operandLocalAt(op, 0);
+};
+fn blockTermLine(blk: &FullBlock) -> List<Token> ~ {
+    n = size(&blk.lines);
+    if n = 0 { return []; };
+    return clone(get(&blk.lines, n - 1));
+};
+
+// Extract CFG successor block IDs from a terminator line.
+fn termSuccessors(term: &List<Token>) -> List<Int> ~ {
+    if wordIs(term, 0, "goto") {
+        return [integerAt(term, 1).unwrapOr(0)];
+    };
+    if wordIs(term, 0, "switch") {
+        oe = operandEnd(term, 1);
+        return [integerAt(term, oe).unwrapOr(0), integerAt(term, oe + 1).unwrapOr(0)];
+    };
+    if wordIs(term, 0, "call") {
+        ce = operandEnd(term, 1);
+        argc = numberAt(term, ce);
+        p = ce + 1;
+        if argc > 0 { for i in 0..argc { p = operandEnd(term, p); }; };
+        return [integerAt(term, p + 1).unwrapOr(0)];
+    };
+    return [];
+};
+
+struct ParsedCall {
+    pub isCall: Bool,
+    pub isDirectFn: Bool,
+    pub calleeName: String,
+    pub calleeOp: List<Token>,
+    pub args: List<List<Token>>,
+    pub dest: Int,
+    pub nextBlock: Int
+};
+impl Clone for ParsedCall { };
+fn parseCallTerm(term: &List<Token>) -> ParsedCall ~ {
+    empty = ParsedCall { isCall: false, isDirectFn: false, calleeName: String::new(), calleeOp: [], args: [], dest: 0, nextBlock: 0 };
+    if !wordIs(term, 0, "call") { return empty; };
+    ce = operandEnd(term, 1);
+    calleeOp = sliceTokens(term, 1, ce);
+    isDirect = wordIs(&calleeOp, 0, "const") && wordIs(&calleeOp, 1, "fn");
+    cname = String::new();
+    if isDirect { cname = textAt(&calleeOp, 2); };
+    argc = numberAt(term, ce);
+    args = [];
+    p = ce + 1;
+    if argc > 0 { for i in 0..argc {
+        ae = operandEnd(term, p);
+        args.push(sliceTokens(term, p, ae));
+        p = ae;
+    }; };
+    dest = integerAt(term, p).unwrapOr(0);
+    nextB = integerAt(term, p + 1).unwrapOr(0);
+    return ParsedCall { isCall: true, isDirectFn: isDirect, calleeName: cname, calleeOp: calleeOp, args: args, dest: dest, nextBlock: nextB };
+};
+
+// Extract all operands of an rvalue starting at `ts[rvPos]`.
+fn rvalueOperands(ts: &List<Token>, rvPos: Int) -> List<List<Token>> ~ {
+    tag = textStrAt(ts, rvPos);
+    if tag.same("use") || tag.same("clone") || tag.same("deref") || tag.same("readfield") || tag.same("tupleindex") || tag.same("isvariant") || tag.same("asvariant") {
+        oe = operandEnd(ts, rvPos + 1);
+        return [sliceTokens(ts, rvPos + 1, oe)];
+    };
+    if tag.same("packclosure") {
+        oe = operandEnd(ts, rvPos + 1);
+        return [sliceTokens(ts, rvPos + 1, oe)];
+    };
+    if tag.same("binary") {
+        aEnd = operandEnd(ts, rvPos + 2);
+        bEnd = operandEnd(ts, aEnd);
+        return [sliceTokens(ts, rvPos + 2, aEnd), sliceTokens(ts, aEnd, bEnd)];
+    };
+    if tag.same("listop") {
+        n = numberAt(ts, rvPos + 2);
+        out = [];
+        p = rvPos + 3;
+        if n > 0 { for i in 0..n {
+            oe = operandEnd(ts, p);
+            out.push(sliceTokens(ts, p, oe));
+            p = oe;
+        }; };
+        return out;
+    };
+    if tag.same("maketuple") {
+        n = numberAt(ts, rvPos + 1);
+        out = [];
+        p = rvPos + 2;
+        if n > 0 { for i in 0..n {
+            oe = operandEnd(ts, p);
+            out.push(sliceTokens(ts, p, oe));
+            p = oe;
+        }; };
+        return out;
+    };
+    if tag.same("makedata") {
+        n = numberAt(ts, rvPos + 2);
+        out = [];
+        p = rvPos + 3;
+        if n > 0 { for i in 0..n {
+            oe = operandEnd(ts, p + 1);
+            out.push(sliceTokens(ts, p + 1, oe));
+            p = oe;
+        }; };
+        return out;
+    };
+    if tag.same("borrow") || tag.same("borrowmut") {
+        pr = parseRefSteps(ts, rvPos + 2);
+        out = [];
+        for st in &pr.steps {
+            match st {
+                RefStepVal::RefIndex { op: op } => { out.push(clone(op)); },
+                RefStepVal::RefField { owner: uo, field: uf } => { },
+                RefStepVal::RefTupleIndex { index: ui } => { },
+            };
+        };
+        return out;
+    };
+    return [];
+};
