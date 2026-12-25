@@ -898,9 +898,10 @@ fn digitsToDecimalString(digits: &List<Int>, negative: Bool) -> String ~ {
     };
     return String { bytes: out };
 };
-fn digitsValue<'a>(st: St, text: Str<'a>, negative: Bool) -> Res<Int> ~ {
+// status: 0 = ok, 1 = not an integer, 2 = > 42 digits (overflow).
+fn decodeDigitsCore<'a>(text: Str<'a>, negative: Bool) -> (Int, Int, String) ~ {
     n = text.bytes.len;
-    if n = 0 { return fail(st, String::fromStr("expected an integer")); };
+    if n = 0 { return (1, 0, String::new()); };
     radix = 10;
     pos = 0;
     if n >= 2 && toInt(text.get(0)) = 48 {
@@ -909,7 +910,6 @@ fn digitsValue<'a>(st: St, text: Str<'a>, negative: Bool) -> Res<Int> ~ {
         else if b1 = 98 || b1 = 66 { radix = 2; pos = 2; }
         else if b1 = 111 || b1 = 79 { radix = 8; pos = 2; };
     };
-    // Find suffix start (first 'i' or 'u' after digits)
     suffixStart = n;
     scan = pos;
     while scan < n && suffixStart = n [{ affirm scan >= 0; affirm scan <= n; affirm suffixStart >= 0; affirm suffixStart <= n; affirm n = text.bytes.len; }] ~ {
@@ -927,16 +927,22 @@ fn digitsValue<'a>(st: St, text: Str<'a>, negative: Bool) -> Res<Int> ~ {
             if c >= 48 && c <= 57 { d = c - 48; }
             else if c >= 65 && c <= 70 { d = c - 55; }
             else if c >= 97 && c <= 102 { d = c - 87; };
-            if d < 0 || d >= radix { return fail(st, String::fromStr("expected an integer")); };
+            if d < 0 || d >= radix { return (1, suffixStart, String::new()); };
             digits = decMulAddDigits(digits, radix, d);
-            if size(&digits) > 42 { return fail(st, String::fromStr("Integer literal out of range")); };
+            if size(&digits) > 42 { return (2, suffixStart, String::new()); };
             digitCount = digitCount + 1;
         };
         i = i + 1;
     };
-    if digitCount = 0 { return fail(st, String::fromStr("expected an integer")); };
-    decStr = digitsToDecimalString(&digits, negative);
-    if suffixStart < n {
+    if digitCount = 0 { return (1, suffixStart, String::new()); };
+    return (0, suffixStart, digitsToDecimalString(&digits, negative));
+};
+fn digitsValue<'a>(st: St, text: Str<'a>, negative: Bool) -> Res<Int> ~ {
+    n = text.bytes.len;
+    (status, suffixStart, decStr) = decodeDigitsCore(text, negative);
+    if status = 1 { return fail(st, String::fromStr("expected an integer")); };
+    if status = 2 { return fail(st, String::fromStr("Integer literal out of range")); };
+    if suffixStart >= 0 && suffixStart < n {
         suffix = text.sub(suffixStart, n).toString();
         ik = intKindFromSuffix(&suffix);
         if ik is Option::None { return fail(st, catStrS("unknown integer literal suffix: ", suffix)); };
@@ -1811,6 +1817,57 @@ fn matchExpression(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
 struct ParsedPatField { pub field: String, pub pattern: Int, pub line: Int, pub col: Int };
 impl Clone for ParsedPatField { };
 
+fn parsePatternIntText(sourceText: &lex::LexedSource, st: St) -> Res<String> ~ {
+    s = st;
+    negative = false;
+    if atKind(sourceText, &s, lex::TokenKind::Minus) { negative = true; s.pos = s.pos + 1; };
+    err = String::new();
+    decStr = String::new();
+    if !atKind(sourceText, &s, lex::TokenKind::IntLit) {
+        err = String::fromStr("expected an integer literal in pattern");
+    } else {
+        text = lex::tokSlice(sourceText, s.pos);
+        s.pos = s.pos + 1;
+        (status, suffixStart, dec) = decodeDigitsCore(text.asStr(), negative);
+        if status = 1 { err = String::fromStr("expected an integer literal in pattern"); }
+        else if status = 2 || !decimalInIntKindRange(&dec, IntKind::I64) {
+            err = String::fromStr("integer pattern literal out of range for Int (64-bit signed)");
+        } else if suffixStart < size(&text.bytes) {
+            err = String::fromStr("integer pattern literals must be unsuffixed Int values");
+        } else {
+            decStr = dec;
+        };
+    };
+    if size(&err.bytes) > 0 { return fail(s, err); };
+    return ok(s, decStr);
+};
+
+fn parseIntOrRangePattern(sourceText: &lex::LexedSource, st: St, line: Int, col: Int) -> Res<Int> ~ {
+    Res { st: ls, out: loOk } = parsePatternIntText(sourceText, st);
+    if loOk is Option::None { return Res<Int> { st: ls, out: Option::None }; };
+    s = ls;
+    loStr = (loOk as Option::Some).value;
+    if atKind(sourceText, &s, lex::TokenKind::DotDot) {
+        s.pos = s.pos + 1;
+        if atKind(sourceText, &s, lex::TokenKind::Eq) {
+            return fail(s, String::fromStr("half-open range patterns use a..b; inclusive ..= is not supported"));
+        };
+        if !atKind(sourceText, &s, lex::TokenKind::Minus) && !atKind(sourceText, &s, lex::TokenKind::IntLit) {
+            return fail(s, String::fromStr("expected upper integer literal endpoint after .. in range pattern"));
+        };
+        Res { st: hs, out: hiOk } = parsePatternIntText(sourceText, s);
+        if hiOk is Option::None { return Res<Int> { st: hs, out: Option::None }; };
+        Res { st: n1s, out: loId } = putName(hs, loStr);
+        if loId is Option::None { return Res<Int> { st: n1s, out: Option::None }; };
+        Res { st: n2s, out: hiId } = putName(n1s, (hiOk as Option::Some).value);
+        if hiId is Option::None { return Res<Int> { st: n2s, out: Option::None }; };
+        return emit(n2s, AstNode::PatIntRange { lo: (loId as Option::Some).value, hi: (hiId as Option::Some).value, line: line, col: col });
+    };
+    Res { st: ns, out: nid } = putName(s, loStr);
+    if nid is Option::None { return Res<Int> { st: ns, out: Option::None }; };
+    return emit(ns, AstNode::PatInt { n: (nid as Option::Some).value, line: line, col: col });
+};
+
 fn parsePattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     pos = st.pos;
     lc = inputLineCol(sourceText, pos);
@@ -1820,6 +1877,18 @@ fn parsePattern(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         s = st;
         s.pos = s.pos + 1;
         return emit(s, AstNode::PatWild { line: line, col: col });
+    };
+    if atKind(sourceText, &st, lex::TokenKind::KwTrue) || atKind(sourceText, &st, lex::TokenKind::KwFalse) {
+        isT = atKind(sourceText, &st, lex::TokenKind::KwTrue);
+        s = st;
+        s.pos = s.pos + 1;
+        return emit(s, AstNode::PatBool { v: isT, line: line, col: col });
+    };
+    if atKind(sourceText, &st, lex::TokenKind::DotDot) {
+        return fail(st, String::fromStr("range patterns require both lower and upper integer literal endpoints (a..b)"));
+    };
+    if atKind(sourceText, &st, lex::TokenKind::Minus) || atKind(sourceText, &st, lex::TokenKind::IntLit) {
+        return parseIntOrRangePattern(sourceText, st, line, col);
     };
     if atKind(sourceText, &st, lex::TokenKind::LParen) {
         s = st;
@@ -6714,7 +6783,7 @@ fn assignsVar(st: &St, var: &String, stmts: &List<Int>) -> Bool ~ {
 };
 fn flatBindsName(st: &St, pat: Int, name: &String) -> Bool ~ {
     nd = nodeAt(st, pat);
-    if nd is AstNode::PatWild { return false; };
+    if nd is AstNode::PatWild || nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange { return false; };
     if nd is AstNode::PatBind { return nameText(st, (nd as AstNode::PatBind).name) = name; };
     if nd is AstNode::PatTuple {
         i = (nd as AstNode::PatTuple).items;

@@ -41,6 +41,7 @@ Each program in the top-level directory passes validation, and its concrete eval
 | `language_ergonomics.tersus` | Expression lists, composable `if`/`match`, typed local shadowing and a single-variant `if let` | returns `17` |
 | `let_else.tersus` | Irrefutable `let` tuple/struct patterns and `let ... else` early-return matching | returns `42` |
 | `while_let.tersus` | Verified `while let` pattern loop with pre-condition invariant, `shrinks` measure, and nested destructuring | returns `18` |
+| `scalar_patterns.tersus` | `Bool` and `Int` literal patterns and half-open `a..b` `Int` range patterns in `match` and `let ... else` with validator-proved bounds | returns `58` |
 | `branching.tersus` | `if`/`else if`/`else`, and a guard that makes `first` safe for a list only known at runtime | returns `106` |
 | `arithmetic.tersus` | `*`, `/` (rounding down, with a non-zero divisor contract), operator precedence and negative literals | returns `6` |
 | `helper_functions.tersus` | Functions calling other functions, with each call checked against the callee's contract | returns `11` |

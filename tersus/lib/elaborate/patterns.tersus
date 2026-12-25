@@ -1,5 +1,5 @@
-import data::ast::ast { AstExpression, AstNode, AstStatement };
-import data::codec::codec { catStrS, catSStr, catStrings, pushIntDigits };
+import data::ast::ast { AstExpression, AstNode, AstStatement, AstValue };
+import data::codec::codec { catStrS, catSStr, catStrings, parseInt, pushIntDigits };
 import data::meta::meta { stripLocalPrefix };
 import data::patternkeys::patternkeys { structuralCoverageIdentity };
 import elaborate::calls { coerce, head, lookupVar, popScope, pushScope, scopeLookup, teHead };
@@ -7,7 +7,7 @@ import elaborate::check { FlatSubject, FlatSubjectResult, bindCheckedLet, checkL
 import elaborate::checkghost { isGhostFnInSt, isGhostTy };
 import elaborate::core { baseNameOf, ctorInfo, enforceFieldPrivacy, ensureInstance, fieldOf, invariantDestructureError, isFieldPrivate, splitVariantName, tupleType, typeCtors };
 import elaborate::expr { branchType, derefProviderCall, derefTarget, implementsMarker, inferExpected, inferExpr, routeReceiver, unwrapVariantOwnerTy, variantView };
-import elaborate::out { emitBuiltinCall, emitExpressions, emitIn, emitName, emitStatements, emitVar };
+import elaborate::out { emitBuiltinCall, emitExpressions, emitIn, emitName, emitStatements, emitVal, emitVar };
 import elaborate::records { FlatArmView, exprOf, flatBindings, isVar, listItems, mentionsVariable, nameText, nodeIn, patFields, patItems, patternLineCol, varName };
 import elaborate::refs { captureExpression, joinBranchReferences, refsOf, resetBranchReferences, withRefs };
 import elaborate::state { CtorInfo, Refs, St, TE, TyKind, argAt, expect, fail, firstText, indexIn, instanceName, intText, kindOf, namedTy, newCoverageTrialMemo, normalizeTy, render, resolve, simpleTy, tyAt, typeError, zonk, takeTE };
@@ -42,6 +42,9 @@ fn isFlatMatchArms(nodes: &List<AstNode>, arms: &List<FlatArmView>) -> Bool ~ {
     return true;
 };
 
+fn patIntMin() -> Int [{ }] [{ }] { return -9223372036854775808; };
+fn patIntMax() -> Int [{ }] [{ }] { return 9223372036854775807; };
+
 enum TPat {
     Wild,
     Bind { name: String, nameNode: Int, ty: Int, isGhost: Bool, line: Int, col: Int },
@@ -51,12 +54,15 @@ enum TPat {
         fieldNames: List<String>, fieldTys: List<Int>, fieldPats: List<Int>,
         unwrappedTy: Int, isGhost: Bool, line: Int, col: Int
     },
+    BoolLit { v: Bool, isGhost: Bool, line: Int, col: Int },
+    IntRange { lo: Int, hi: Int, isPoint: Bool, isGhost: Bool, line: Int, col: Int },
 };
 impl Clone for TPat { };
 
 struct PatElabRes { pub st: St, pub pool: List<TPat>, pub id: Int };
 
-fn resolveSlotType(st: St, rawTy: Int, wantTuple: Bool, targetBase: &String) -> St ~ {
+// wantKind: 0 = Ctor (Named), 1 = Tuple, 2 = Bool, 3 = Int.
+fn resolveSlotType(st: St, rawTy: Int, wantKind: Int, targetBase: &String) -> St ~ {
     t = rawTy;
     rounds = 0;
     while rounds < 32 ~ {
@@ -74,8 +80,10 @@ fn resolveSlotType(st: St, rawTy: Int, wantTuple: Bool, targetBase: &String) -> 
             };
             ty = tyAt(&st, t);
         };
-        if wantTuple && ty.kind = TyKind::Tuple { st.ty = t; return st; };
-        if !wantTuple && ty.kind = TyKind::Named && (size(&targetBase.bytes) = 0 || ty.name = *targetBase) { st.ty = t; return st; };
+        if wantKind = 1 && ty.kind = TyKind::Tuple { st.ty = t; return st; };
+        if wantKind = 0 && ty.kind = TyKind::Named && (size(&targetBase.bytes) = 0 || ty.name = *targetBase) { st.ty = t; return st; };
+        if wantKind = 2 && ty.kind = TyKind::Bool { st.ty = t; return st; };
+        if wantKind = 3 && ty.kind = TyKind::Int { st.ty = t; return st; };
         st = derefTarget(st, t);
         if st.status != 0 { return st; };
         if !st.ok { st.ty = t; return st; };
@@ -99,7 +107,7 @@ fn bareVariantError(rawName: &String, base: &String) -> String ~ {
 
 fn checkBareVariantOnBind(st: St, rawTy: Int, rawName: &String, line: Int, col: Int) -> St ~ {
     empty = String::new();
-    st = resolveSlotType(st, rawTy, false, &empty);
+    st = resolveSlotType(st, rawTy, 0, &empty);
     if st.status != 0 { return st; };
     t = st.ty;
     if kindOf(&st, t) != TyKind::Named { return st; };
@@ -116,6 +124,67 @@ fn checkBareVariantOnBind(st: St, rawTy: Int, rawName: &String, line: Int, col: 
         return typeError(st, bareVariantError(rawName, &base));
     };
     return st;
+};
+
+fn elaborateScalarPat(st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool) -> (St, Int) ~ {
+    wantKind = if *nd is AstNode::PatBool { 2 } else { 3 };
+    line = 0; col = 0;
+    if *nd is AstNode::PatBool { pb = (*nd) as AstNode::PatBool; line = pb.line; col = pb.col; }
+    else if *nd is AstNode::PatInt { pi = (*nd) as AstNode::PatInt; line = pi.line; col = pi.col; }
+    else if *nd is AstNode::PatIntRange { pr = (*nd) as AstNode::PatIntRange; line = pr.line; col = pr.col; };
+    oldLine = st.curLine; oldCol = st.curCol;
+    st.curLine = line; st.curCol = col;
+    empty = String::new();
+    st = resolveSlotType(st, rawSlotTy, wantKind, &empty);
+    id = -1;
+    if st.status = 0 {
+        t = st.ty;
+        err = String::new();
+        hereGhost = slotGhost || isGhostTy(&st, t);
+        let built = TPat::Wild;
+        if *nd is AstNode::PatBool {
+            if kindOf(&st, t) != TyKind::Bool { err = catStrS("cannot match Bool pattern against ", render(&st, t)); }
+            else if hereGhost && !inGhostFn { err = String::fromStr("a ghost value cannot control runtime branching"); }
+            else { built = TPat::BoolLit { v: ((*nd) as AstNode::PatBool).v, isGhost: hereGhost, line: line, col: col }; };
+        } else if *nd is AstNode::PatInt {
+            if kindOf(&st, t) != TyKind::Int { err = catStrS("cannot match Int pattern against ", render(&st, t)); }
+            else if hereGhost && !inGhostFn { err = String::fromStr("a ghost value cannot control runtime branching"); }
+            else {
+                text = nameText(&st.nodes, ((*nd) as AstNode::PatInt).n);
+                parsed = parseInt(&text);
+                if parsed.out is Option::None { err = String::fromStr("integer pattern literal out of range for Int (64-bit signed)"); }
+                else {
+                    val = (parsed.out as Option::Some).value;
+                    built = TPat::IntRange { lo: val, hi: val, isPoint: true, isGhost: hereGhost, line: line, col: col };
+                };
+            };
+        } else if *nd is AstNode::PatIntRange {
+            pr = (*nd) as AstNode::PatIntRange;
+            if kindOf(&st, t) != TyKind::Int { err = catStrS("cannot match Int range pattern against ", render(&st, t)); }
+            else if hereGhost && !inGhostFn { err = String::fromStr("a ghost value cannot control runtime branching"); }
+            else {
+                loText = nameText(&st.nodes, pr.lo);
+                hiText = nameText(&st.nodes, pr.hi);
+                loP = parseInt(&loText);
+                hiP = parseInt(&hiText);
+                if loP.out is Option::None || hiP.out is Option::None {
+                    err = String::fromStr("integer range pattern endpoint out of range for Int (64-bit signed)");
+                } else {
+                    loV = (loP.out as Option::Some).value;
+                    hiV = (hiP.out as Option::Some).value;
+                    if loV >= hiV { err = String::fromStr("empty or inverted integer range pattern (expected lo < hi in lo..hi)"); }
+                    else { built = TPat::IntRange { lo: loV, hi: hiV - 1, isPoint: false, isGhost: hereGhost, line: line, col: col }; };
+                };
+            };
+        };
+        if size(&err.bytes) > 0 { st = typeError(st, err); }
+        else {
+            st.curLine = oldLine; st.curCol = oldCol;
+            id = size(pool);
+            (*pool).push(built);
+        };
+    };
+    return (st, id);
 };
 
 fn elaboratePat(st: St, pool: List<TPat>, patId: Int, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> PatElabRes ~ {
@@ -147,7 +216,7 @@ fn elaboratePat(st: St, pool: List<TPat>, patId: Int, rawSlotTy: Int, slotGhost:
         oldLine = st.curLine; oldCol = st.curCol;
         st.curLine = pt.line; st.curCol = pt.col;
         empty = String::new();
-        st = resolveSlotType(st, rawSlotTy, true, &empty);
+        st = resolveSlotType(st, rawSlotTy, 1, &empty);
         if st.status != 0 { return PatElabRes { st: st, pool: pool, id: -1 }; };
         t = st.ty;
         if kindOf(&st, t) != TyKind::Tuple {
@@ -202,13 +271,13 @@ fn elaboratePat(st: St, pool: List<TPat>, patId: Int, rawSlotTy: Int, slotGhost:
         parts = splitVariantName(&spelling);
         ownerGuess = if size(&parts) = 2 { firstText(&parts) } else { clone(spelling) };
         targetBase = baseNameOf(&ownerGuess).toString();
-        st = resolveSlotType(st, rawSlotTy, false, &targetBase);
+        st = resolveSlotType(st, rawSlotTy, 0, &targetBase);
         if st.status != 0 { return PatElabRes { st: st, pool: pool, id: -1 }; };
         t = st.ty;
         if kindOf(&st, t) != TyKind::Named {
             // Try peeling without targetBase in case spelling is a bare variant of a Deref'd enum.
             empty = String::new();
-            st = resolveSlotType(st, rawSlotTy, false, &empty);
+            st = resolveSlotType(st, rawSlotTy, 0, &empty);
             if st.status != 0 { return PatElabRes { st: st, pool: pool, id: -1 }; };
             t = st.ty;
         };
@@ -328,6 +397,10 @@ fn elaboratePat(st: St, pool: List<TPat>, patId: Int, rawSlotTy: Int, slotGhost:
         });
         return PatElabRes { st: st, pool: pool, id: idx };
     };
+    if nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange {
+        (st2, sid) = elaborateScalarPat(st, &mut pool, &nd, rawSlotTy, slotGhost, inGhostFn);
+        return PatElabRes { st: st2, pool: pool, id: sid };
+    };
     return PatElabRes { st: fail(st, String::fromStr("malformed pattern")), pool: pool, id: -1 };
 };
 
@@ -363,6 +436,17 @@ fn patKey(pool: &List<TPat>, id: Int, out: &mut String) -> Int writes(out) ~ {
         };
         return (*out).pushStrView("}");
     };
+    if *p is TPat::BoolLit {
+        if ((*p) as TPat::BoolLit).v { return (*out).pushStrView("BT"); };
+        return (*out).pushStrView("BF");
+    };
+    if *p is TPat::IntRange {
+        ir = (*p) as TPat::IntRange;
+        d0 = (*out).pushStrView("I:");
+        d1 = pushIntDigits(out, ir.lo);
+        d2 = (*out).pushStrView("..");
+        return pushIntDigits(out, ir.hi);
+    };
     return (*out).pushStrView("_");
 };
 
@@ -371,11 +455,11 @@ fn patKey(pool: &List<TPat>, id: Int, out: &mut String) -> Int writes(out) ~ {
 fn isStructuredPat(pool: &List<TPat>, id: Int) -> Bool ~ {
     if id < 0 || id >= size(pool) { return false; };
     p = &get(*pool, id);
-    return (*p is TPat::Tuple) || (*p is TPat::Ctor);
+    return (*p is TPat::Tuple) || (*p is TPat::Ctor) || (*p is TPat::BoolLit) || (*p is TPat::IntRange);
 };
 
 struct ColShape {
-    pub kind: Int, // 0 none/wild, 1 tuple, 2 ctor
+    pub kind: Int, // 0 none/wild, 1 tuple, 2 ctor, 3 bool, 4 int
     pub arity: Int,
     pub family: String,
     pub totalCtors: Int,
@@ -396,6 +480,12 @@ fn inspectCol(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col:
                 cp = (*rp) as TPat::Ctor;
                 return ColShape { kind: 2, arity: size(&cp.fieldNames), family: clone(cp.family), totalCtors: cp.totalCtors, elemTys: [] };
             };
+            if *rp is TPat::BoolLit {
+                return ColShape { kind: 3, arity: 0, family: String::new(), totalCtors: 2, elemTys: [] };
+            };
+            if *rp is TPat::IntRange {
+                return ColShape { kind: 4, arity: 0, family: String::new(), totalCtors: 0, elemTys: [] };
+            };
         };
     };
     for ri in 0..size(matrix) {
@@ -411,6 +501,12 @@ fn inspectCol(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col:
                 if *mp is TPat::Ctor {
                     cp = (*mp) as TPat::Ctor;
                     return ColShape { kind: 2, arity: size(&cp.fieldNames), family: clone(cp.family), totalCtors: cp.totalCtors, elemTys: [] };
+                };
+                if *mp is TPat::BoolLit {
+                    return ColShape { kind: 3, arity: 0, family: String::new(), totalCtors: 2, elemTys: [] };
+                };
+                if *mp is TPat::IntRange {
+                    return ColShape { kind: 4, arity: 0, family: String::new(), totalCtors: 0, elemTys: [] };
                 };
             };
         };
@@ -524,6 +620,132 @@ fn specializeMatrixCtor(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, f
     return out;
 };
 
+fn rowMatchesBool(pool: &List<TPat>, row: &List<Int>, col: Int, want: Bool) -> Bool ~ {
+    pid = if col >= 0 && col < size(row) { get(row, col) } else { -1 };
+    if pid < 0 || pid >= size(pool) { return true; };
+    if !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::BoolLit { return ((*p) as TPat::BoolLit).v = want; };
+    return false;
+};
+
+fn specializeMatrixBool(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, want: Bool) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesBool(pool, r, col, want) {
+            out.push(dropRowCol(r, col));
+        };
+    };
+    return out;
+};
+
+fn boolColSeen(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int) -> (Bool, Bool) ~ {
+    seenFalse = false;
+    seenTrue = false;
+    for ri in 0..size(matrix) {
+        mr = &get(*matrix, ri);
+        pid = if col >= 0 && col < size(mr) { get(*mr, col) } else { -1 };
+        if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::BoolLit {
+            if (get(*pool, pid) as TPat::BoolLit).v { seenTrue = true; } else { seenFalse = true; };
+        };
+    };
+    return (seenFalse, seenTrue);
+};
+
+fn sortDedupInts(xs: List<Int>) -> List<Int> ~ {
+    n = size(&xs);
+    if n <= 1 { return xs; };
+    for i in 1..n {
+        if i < size(&xs) {
+            key = get(&xs, i);
+            j = i - 1;
+            while j >= 0 && j < size(&xs) && get(&xs, j) > key ~ {
+                vj = get(&xs, j);
+                if j + 1 < size(&xs) { xs.set(j + 1, vj); };
+                j = j - 1;
+            };
+            if j + 1 >= 0 && j + 1 < size(&xs) { xs.set(j + 1, key); };
+        };
+    };
+    let out: List<Int> = List::withCapacity(n);
+    for k in 0..size(&xs) {
+        v = get(&xs, k);
+        if size(&out) = 0 || get(&out, size(&out) - 1) != v { out.push(v); };
+    };
+    return out;
+};
+
+fn collectIntStartsFromPat(pool: &List<TPat>, pid: Int, starts: &mut List<Int>) -> Int writes(starts) ~ {
+    if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::IntRange {
+        ir = get(*pool, pid) as TPat::IntRange;
+        (*starts).push(ir.lo);
+        if ir.hi < patIntMax() { (*starts).push(ir.hi + 1); };
+    };
+    return 0;
+};
+
+// Sorted start cutpoints over [I64_MIN, I64_MAX] without ever computing min - 1 or max + 1.
+fn intPartitionStarts(pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int) -> List<Int> ~ {
+    let starts: List<Int> = [patIntMin()];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if col >= 0 && col < size(r) {
+            d = collectIntStartsFromPat(pool, get(*r, col), &mut starts);
+        };
+    };
+    if col >= 0 && col < size(row) {
+        d = collectIntStartsFromPat(pool, get(row, col), &mut starts);
+    };
+    return sortDedupInts(starts);
+};
+
+fn partitionHi(starts: &List<Int>, k: Int) -> Int ~ {
+    if k + 1 >= 0 && k + 1 < size(starts) { return get(starts, k + 1) - 1; };
+    return patIntMax();
+};
+
+fn rowMatchesIntInterval(pool: &List<TPat>, row: &List<Int>, col: Int, lo: Int, hi: Int) -> Bool ~ {
+    pid = if col >= 0 && col < size(row) { get(row, col) } else { -1 };
+    if pid < 0 || pid >= size(pool) { return true; };
+    if !isStructuredPat(pool, pid) { return true; };
+    p = &get(*pool, pid);
+    if *p is TPat::IntRange {
+        ir = (*p) as TPat::IntRange;
+        return ir.lo <= lo && hi <= ir.hi;
+    };
+    return false;
+};
+
+fn specializeMatrixIntInterval(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, lo: Int, hi: Int) -> List<List<Int>> ~ {
+    let out: List<List<Int>> = [];
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesIntInterval(pool, r, col, lo, hi) {
+            out.push(dropRowCol(r, col));
+        };
+    };
+    return out;
+};
+
+fn intRowMaskKey(pool: &List<TPat>, matrix: &List<List<Int>>, col: Int, lo: Int, hi: Int) -> String ~ {
+    let out = String { bytes: List::withCapacity(32) };
+    for ri in 0..size(matrix) {
+        r = &get(*matrix, ri);
+        if rowMatchesIntInterval(pool, r, col, lo, hi) {
+            d0 = pushIntDigits(&mut out, ri);
+            d1 = out.pushStrView(",");
+        };
+    };
+    return out;
+};
+
+fn pickIntWitness(lo: Int, hi: Int) -> String ~ {
+    if lo <= 0 && 0 <= hi { return String::fromStr("0"); };
+    if lo > patIntMin() { return intText(lo); };
+    return intText(hi);
+};
+
 // Validate that all structured patterns sharing a structural column resolve to the exact same Deref depth and type.
 // Runs in linear time over the pattern AST (no exponential matrix splitting).
 fn validateColumnPats(st: St, pool: &List<TPat>, pats: &List<Int>) -> St ~ {
@@ -551,10 +773,26 @@ fn validateColumnPats(st: St, pool: &List<TPat>, pats: &List<Int>) -> St ~ {
                     st.curLine = cp.line; st.curCol = cp.col;
                     return typeError(st, String::fromStr("patterns in the same match column must match the same Deref depth and type"));
                 };
+            } else if *p is TPat::BoolLit {
+                bp = (*p) as TPat::BoolLit;
+                if expKind = 0 {
+                    expKind = 3;
+                } else if expKind != 3 {
+                    st.curLine = bp.line; st.curCol = bp.col;
+                    return typeError(st, String::fromStr("patterns in the same match column must match the same Deref depth and type"));
+                };
+            } else if *p is TPat::IntRange {
+                ip = (*p) as TPat::IntRange;
+                if expKind = 0 {
+                    expKind = 4;
+                } else if expKind != 4 {
+                    st.curLine = ip.line; st.curCol = ip.col;
+                    return typeError(st, String::fromStr("patterns in the same match column must match the same Deref depth and type"));
+                };
             };
         };
     };
-    if expKind = 0 { return st; };
+    if expKind = 0 || expKind = 3 || expKind = 4 { return st; };
     if expKind = 1 {
         ar = if expArity > 0 { expArity } else { 0 };
         for j in 0..ar {
@@ -653,10 +891,6 @@ fn ctorFieldNamesInFamily(st: &St, family: &String, ordinal: Int) -> List<String
 struct UsefulnessOut { pub ok: Bool, pub useful: Bool };
 
 fn pushSignedInt(out: &mut String, n: Int) -> Int writes(out) ~ {
-    if n < 0 {
-        d0 = (*out).pushStrView("-");
-        return pushIntDigits(out, 0 - n);
-    };
     return pushIntDigits(out, n);
 };
 fn coverageMemoKey(matrix: &List<List<Int>>, row: &List<Int>) -> String ~ {
@@ -675,6 +909,44 @@ fn coverageMemoKey(matrix: &List<List<Int>>, row: &List<Int>) -> String ~ {
         d5 = out.pushStrView(",");
     };
     return out;
+};
+
+fn isUsefulScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, col: Int, isInt: Bool, steps: &mut Int, memo: &mut HashMap<String, Bool>) -> UsefulnessOut ~ {
+    rid = if col >= 0 && col < size(row) { get(row, col) } else { -1 };
+    subR = dropRowCol(row, col);
+    if !isInt {
+        if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::BoolLit {
+            subM = specializeMatrixBool(pool, matrix, col, (get(*pool, rid) as TPat::BoolLit).v);
+            return isUseful(st, pool, &subM, &subR, steps, memo);
+        };
+        (seenFalse, seenTrue) = boolColSeen(pool, matrix, col);
+        if seenFalse && seenTrue {
+            subMF = specializeMatrixBool(pool, matrix, col, false);
+            resF = isUseful(st, pool, &subMF, &subR, steps, memo);
+            if !resF.ok || resF.useful { return resF; };
+            subMT = specializeMatrixBool(pool, matrix, col, true);
+            return isUseful(st, pool, &subMT, &subR, steps, memo);
+        };
+        defM = defaultMatrixCol(pool, matrix, col);
+        return isUseful(st, pool, &defM, &subR, steps, memo);
+    };
+    hasRowRange = false; rLo = patIntMin(); rHi = patIntMax();
+    if rid >= 0 && rid < size(pool) && get(*pool, rid) is TPat::IntRange {
+        ir = get(*pool, rid) as TPat::IntRange;
+        hasRowRange = true; rLo = ir.lo; rHi = ir.hi;
+    };
+    starts = intPartitionStarts(pool, matrix, row, col);
+    seenMasks = HashSet::new();
+    for pi in 0..size(&starts) {
+        lo = get(&starts, pi);
+        hi = partitionHi(&starts, pi);
+        if (!hasRowRange || (rLo <= lo && hi <= rHi)) && seenMasks.insert(intRowMaskKey(pool, matrix, col, lo, hi)) {
+            subM = specializeMatrixIntInterval(pool, matrix, col, lo, hi);
+            res = isUseful(st, pool, &subM, &subR, steps, memo);
+            if !res.ok || res.useful { return res; };
+        };
+    };
+    return UsefulnessOut { ok: true, useful: false };
 };
 
 fn isUseful(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int>, steps: &mut Int, memo: &mut HashMap<String, Bool>) -> UsefulnessOut ~ {
@@ -737,6 +1009,11 @@ fn isUseful(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, row: &List<Int
         if res.ok { (*memo).insert(key, res.useful); };
         return res;
     };
+    if shape.kind = 3 || shape.kind = 4 {
+        res = isUsefulScalar(st, pool, matrix, row, col, shape.kind = 4, steps, memo);
+        if res.ok { (*memo).insert(key, res.useful); };
+        return res;
+    };
     return UsefulnessOut { ok: true, useful: false };
 };
 
@@ -795,6 +1072,45 @@ fn insertColWitness(rest: &List<String>, col: Int, val: String) -> List<String> 
         };
     };
     return out;
+};
+
+fn findWitnessScalar(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols: Int, col: Int, isInt: Bool, steps: &mut Int) -> WitnessOut ~ {
+    if !isInt {
+        (seenFalse, seenTrue) = boolColSeen(pool, matrix, col);
+        if seenFalse && seenTrue {
+            subMF = specializeMatrixBool(pool, matrix, col, false);
+            subWF = findWitness(st, pool, &subMF, ncols - 1, steps);
+            if !subWF.ok || subWF.found {
+                if subWF.found { return WitnessOut { ok: true, found: true, cols: insertColWitness(&subWF.cols, col, String::fromStr("false")) }; };
+                return subWF;
+            };
+            subMT = specializeMatrixBool(pool, matrix, col, true);
+            subWT = findWitness(st, pool, &subMT, ncols - 1, steps);
+            if !subWT.ok || !subWT.found { return subWT; };
+            return WitnessOut { ok: true, found: true, cols: insertColWitness(&subWT.cols, col, String::fromStr("true")) };
+        };
+        defM = defaultMatrixCol(pool, matrix, col);
+        defW = findWitness(st, pool, &defM, ncols - 1, steps);
+        if !defW.ok || !defW.found { return defW; };
+        return WitnessOut { ok: true, found: true, cols: insertColWitness(&defW.cols, col, if !seenFalse { String::fromStr("false") } else { String::fromStr("true") }) };
+    };
+    let emptyRow: List<Int> = [];
+    starts = intPartitionStarts(pool, matrix, &emptyRow, col);
+    seenMasks = HashSet::new();
+    for pass in 0..2 {
+        for pi in 0..size(&starts) {
+            lo = get(&starts, pi);
+            hi = partitionHi(&starts, pi);
+            isInterior = lo > patIntMin() && hi < patIntMax();
+            if ((pass = 0 && isInterior) || (pass = 1 && !isInterior)) && seenMasks.insert(intRowMaskKey(pool, matrix, col, lo, hi)) {
+                subM = specializeMatrixIntInterval(pool, matrix, col, lo, hi);
+                subW = findWitness(st, pool, &subM, ncols - 1, steps);
+                if !subW.ok { return subW; };
+                if subW.found { return WitnessOut { ok: true, found: true, cols: insertColWitness(&subW.cols, col, pickIntWitness(lo, hi)) }; };
+            };
+        };
+    };
+    return WitnessOut { ok: true, found: false, cols: [] };
 };
 
 fn findWitness(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols: Int, steps: &mut Int) -> WitnessOut ~ {
@@ -871,6 +1187,9 @@ fn findWitness(st: &St, pool: &List<TPat>, matrix: &List<List<Int>>, ncols: Int,
         fnames = ctorFieldNamesInFamily(st, &shape.family, missOrd);
         let noWits: List<String> = [];
         return WitnessOut { ok: true, found: true, cols: insertColWitness(&defW.cols, col, formatCtorWitness(&cname, &fnames, &noWits)) };
+    };
+    if shape.kind = 3 || shape.kind = 4 {
+        return findWitnessScalar(st, pool, matrix, ncols, col, shape.kind = 4, steps);
     };
     return WitnessOut { ok: true, found: false, cols: [] };
 };
@@ -1042,7 +1361,79 @@ fn appendBindStep(st: St, db: &mut DagBuild, bindStmt: Int, bindTypes: List<Int>
     return st;
 };
 
-fn materializeAndStabilizeSlot(st: St, db: &mut DagBuild, slot: SlotState, wantTuple: Bool, targetBase: &String, bindChain: &mut List<Int>) -> SlotMatRes ~ {
+fn emitBoolTest(st: &mut St, boolTy: Int, varName: &String, wantTrue: Bool) -> TE writes(st) ~ {
+    varNode = emitVar(st, clone(varName));
+    if wantTrue { return TE { node: varNode, types: [boolTy] }; };
+    nid = emitBuiltinCall(st, "Not", [varNode]);
+    return TE { node: nid, types: [boolTy, boolTy] };
+};
+
+fn emitIntLitTE(st: &mut St, intTy: Int, val: Int) -> TE writes(st) ~ {
+    nid = emitName(st, intText(val));
+    vid = emitIn(st, AstNode::Value { value: AstValue::VInt { n: nid } });
+    eid = emitVal(st, vid);
+    return TE { node: eid, types: [intTy] };
+};
+
+fn emitIntRelTE(st: &mut St, boolTy: Int, relKey: Str<'static>, lhsTE: TE, rhsTE: TE) -> TE writes(st) ~ {
+    nid = emitBuiltinCall(st, relKey, [lhsTE.node, rhsTE.node]);
+    let ts: List<Int> = [boolTy];
+    for t in &lhsTE.types { ts.push(t); };
+    for t in &rhsTE.types { ts.push(t); };
+    return TE { node: nid, types: ts };
+};
+
+fn emitIntRangeTest(st: &mut St, intTy: Int, boolTy: Int, varName: &String, lo: Int, hi: Int) -> TE writes(st) ~ {
+    if lo = hi {
+        v1 = emitVar(st, clone(varName));
+        litTE = emitIntLitTE(st, intTy, lo);
+        return emitIntRelTE(st, boolTy, "Rel 0", TE { node: v1, types: [intTy] }, litTE);
+    };
+    loTE = emitIntLitTE(st, intTy, lo);
+    v1 = emitVar(st, clone(varName));
+    lhs = emitIntRelTE(st, boolTy, "Rel 4", loTE, TE { node: v1, types: [intTy] });
+    v2 = emitVar(st, clone(varName));
+    hiKey = if hi < patIntMax() { "Rel 2" } else { "Rel 4" };
+    hiVal = if hi < patIntMax() { hi + 1 } else { patIntMax() };
+    hiTE = emitIntLitTE(st, intTy, hiVal);
+    rhs = emitIntRelTE(st, boolTy, hiKey, TE { node: v2, types: [intTy] }, hiTE);
+    return emitIntRelTE(st, boolTy, "And", lhs, rhs);
+};
+
+fn slotMatchesKind(uxKind: TyKind, uxName: &String, wantKind: Int, targetBase: &String) -> Bool ~ {
+    if wantKind = 1 { return uxKind = TyKind::Tuple; };
+    if wantKind = 0 { return uxKind = TyKind::Named && (size(&targetBase.bytes) = 0 || *uxName = *targetBase); };
+    if wantKind = 2 { return uxKind = TyKind::Bool; };
+    if wantKind = 3 { return uxKind = TyKind::Int; };
+    return false;
+};
+
+fn materializeScalarDeref(st: St, db: &mut DagBuild, cur: SlotState, recv: Int, t: Int, bindChain: &mut List<Int>) -> SlotMatRes ~ {
+    referent = resolve(&st, argAt(&st, t, 0));
+    dn = emitBuiltinCall(&mut st, "DerefOf", [recv]);
+    derefTE = TE { node: dn, types: [referent, t] };
+    spath = catSStr(clone(cur.anchorPath), ".$s");
+    SlotNameRes { st: st3, name: sname } = canonicalSlotLocal(st, db, &spath);
+    st = st3;
+    snameId = emitName(&mut st, clone(sname));
+    st = bindCheckedLet(st, snameId, clone(sname), derefTE);
+    if st.status = 0 {
+        letTE = takeTE(&mut st);
+        st = appendBindStep(st, db, letTE.node, letTE.types, bindChain);
+        if st.status = 0 {
+            cur.anchorPath = spath;
+            cur.anchorVar = sname;
+            cur.anchorTy = scopeLookup(&st, &cur.anchorVar);
+            cur.ty = cur.anchorTy;
+            cur.ownedRoot = String::new();
+            cur.ownedSteps = [];
+        };
+    };
+    return SlotMatRes { st: st, slot: cur };
+};
+
+// wantKind: 0 = Ctor (Named), 1 = Tuple, 2 = Bool, 3 = Int.
+fn materializeAndStabilizeSlot(st: St, db: &mut DagBuild, slot: SlotState, wantKind: Int, targetBase: &String, bindChain: &mut List<Int>) -> SlotMatRes ~ {
     cur = slot;
     // 1. Materialize any pending lazy field/tuple steps using canonical paths from cur.anchorPath.
     if size(&cur.pendingSteps) > 0 {
@@ -1110,7 +1501,12 @@ fn materializeAndStabilizeSlot(st: St, db: &mut DagBuild, slot: SlotState, wantT
         t = resolve(&st, cur.anchorTy);
         unwrapped = unwrapVariantOwnerTy(&st, t);
         ux = tyAt(&st, unwrapped);
-        if (wantTuple && ux.kind = TyKind::Tuple) || (!wantTuple && ux.kind = TyKind::Named && (size(&targetBase.bytes) = 0 || ux.name = *targetBase)) {
+        if slotMatchesKind(ux.kind, &ux.name, wantKind, targetBase) {
+            if (wantKind = 2 || wantKind = 3) && (kindOf(&st, t) = TyKind::Ref || kindOf(&st, t) = TyKind::MutRef) {
+                SlotMatRes { st: stS, slot: curS } = materializeScalarDeref(st, db, cur, recv, t, bindChain);
+                st = stS; cur = curS;
+                if st.status != 0 { return SlotMatRes { st: st, slot: cur }; };
+            };
             cur.stabilized = true;
             return SlotMatRes { st: st, slot: cur };
         };
@@ -1187,6 +1583,12 @@ fn dagRowColKind(pool: &List<TPat>, rows: &List<DagRow>, col: Int) -> ColShape ~
                 if *mp is TPat::Ctor {
                     cp = (*mp) as TPat::Ctor;
                     return ColShape { kind: 2, arity: size(&cp.fieldNames), family: clone(cp.family), totalCtors: cp.totalCtors, elemTys: [] };
+                };
+                if *mp is TPat::BoolLit {
+                    return ColShape { kind: 3, arity: 0, family: String::new(), totalCtors: 2, elemTys: [] };
+                };
+                if *mp is TPat::IntRange {
+                    return ColShape { kind: 4, arity: 0, family: String::new(), totalCtors: 0, elemTys: [] };
                 };
             };
         };
@@ -1324,6 +1726,200 @@ fn recordRowBindOnDrop(pool: &List<TPat>, row: &DagRow, col: Int, slot: &SlotSta
     return out;
 };
 
+fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if i >= size(b) || get(a, i) != get(b, i) { return false; };
+    };
+    return true;
+};
+
+fn rowRestAllNonStructured(pool: &List<TPat>, pats: &List<Int>, skipCol: Int) -> Bool ~ {
+    for c in 0..size(pats) {
+        if c != skipCol && isStructuredPat(pool, get(pats, c)) { return false; };
+    };
+    return true;
+};
+
+fn dagEffectiveIntRows(pool: &List<TPat>, rows: &List<DagRow>, col: Int, lo: Int, hi: Int, defaultOnly: Bool) -> List<Int> ~ {
+    let out: List<Int> = [];
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        okRow = if defaultOnly {
+            pid = if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 };
+            !isStructuredPat(pool, pid)
+        } else {
+            rowMatchesIntInterval(pool, &(*r).pats, col, lo, hi)
+        };
+        if okRow {
+            out.push(ri);
+            if rowRestAllNonStructured(pool, &(*r).pats, col) { return out; };
+        };
+    };
+    return out;
+};
+
+fn buildDagSubRowsByIdx(pool: &List<TPat>, rows: &List<DagRow>, idxs: &List<Int>, col: Int, preMatSlot: &SlotState) -> List<DagRow> ~ {
+    let out: List<DagRow> = List::withCapacity(size(idxs));
+    for i in 0..size(idxs) {
+        ri = get(idxs, i);
+        if ri >= 0 && ri < size(rows) {
+            r = &get(*rows, ri);
+            bs = recordRowBindOnDrop(pool, r, col, preMatSlot);
+            out.push(DagRow { armIdx: (*r).armIdx, pats: dropRowCol(&(*r).pats, col), binders: bs });
+        };
+    };
+    return out;
+};
+
+// Pure partition builder for Int DAG columns (no St copies).
+// Returns (caseLo, caseHi, caseRows, fbRows, ok).
+fn partitionDagIntCol(pool: &List<TPat>, rows: &List<DagRow>, col: Int) -> (List<Int>, List<Int>, List<List<Int>>, List<Int>, Bool) ~ {
+    let starts0: List<Int> = [patIntMin()];
+    for ri in 0..size(rows) {
+        rr = &get(*rows, ri);
+        if col >= 0 && col < size(&(*rr).pats) {
+            d = collectIntStartsFromPat(pool, get(&(*rr).pats, col), &mut starts0);
+        };
+    };
+    starts = sortDedupInts(starts0);
+    defEff = dagEffectiveIntRows(pool, rows, col, 0, 0, true);
+    let mLo: List<Int> = [];
+    let mHi: List<Int> = [];
+    let mRows: List<List<Int>> = [];
+    for pi in 0..size(&starts) {
+        lo = get(&starts, pi);
+        hi = partitionHi(&starts, pi);
+        eff = dagEffectiveIntRows(pool, rows, col, lo, hi, false);
+        gLen = size(&mRows);
+        if gLen > 0 && gLen <= size(&mHi) && sameIntList(&get(mRows, gLen - 1), &eff) {
+            mHi.set(gLen - 1, hi);
+        } else {
+            mLo.push(lo); mHi.push(hi); mRows.push(eff);
+        };
+    };
+    hasDef = false;
+    let cLo: List<Int> = [];
+    let cHi: List<Int> = [];
+    let cRows: List<List<Int>> = [];
+    for gi in 0..size(&mRows) {
+        if size(&defEff) > 0 && sameIntList(&get(mRows, gi), &defEff) { hasDef = true; }
+        else if gi < size(&mLo) && gi < size(&mHi) {
+            cLo.push(get(&mLo, gi));
+            cHi.push(get(&mHi, gi));
+            cRows.push(clone(get(&mRows, gi)));
+        };
+    };
+    if hasDef { return (cLo, cHi, cRows, defEff, true); };
+    nc = size(&cRows);
+    if nc <= 0 { return ([], [], [], [], false); };
+    fb = clone(get(&cRows, nc - 1));
+    if size(&cLo) > 0 { cLo.pop(); };
+    if size(&cHi) > 0 { cHi.pop(); };
+    cRows.pop();
+    return (cLo, cHi, cRows, fb, true);
+};
+
+fn compileDagScalar(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, isInt: Bool, anchorVar: &String, preMatSlot: &SlotState, bindChain: &List<Int>, mkey: String
+) -> St ~ {
+    if size(&(*db).steps) >= patternEmissionBudget() {
+        return typeError(st, String::fromStr("pattern decision graph exceeded emission budget"));
+    };
+    swIdx = size(&(*db).steps);
+    (*db).steps.push(emptyDagStep());
+    let nextSlots: List<SlotState> = List::withCapacity(size(slots));
+    for c in 0..size(slots) { if c != col { nextSlots.push(clone(get(*slots, c))); }; };
+    st = simpleTy(st, TyKind::Bool);
+    boolTy = st.ty;
+    let cases: List<DagCaseData> = [];
+    let fbSubRows: List<DagRow> = [];
+    if !isInt {
+        seenTrue = false; seenFalse = false;
+        for ri in 0..size(rows) {
+            rr = &get(*rows, ri);
+            pid = if col >= 0 && col < size(&(*rr).pats) { get(&(*rr).pats, col) } else { -1 };
+            if pid >= 0 && pid < size(pool) && get(*pool, pid) is TPat::BoolLit {
+                if (get(*pool, pid) as TPat::BoolLit).v { seenTrue = true; } else { seenFalse = true; };
+            };
+        };
+        wantVal = seenTrue;
+        testTE = emitBoolTest(&mut st, boolTy, anchorVar, wantVal);
+        let yesRows: List<DagRow> = [];
+        for ri in 0..size(rows) {
+            r = &get(*rows, ri);
+            if rowMatchesBool(pool, &(*r).pats, col, wantVal) {
+                yesRows.push(DagRow { armIdx: (*r).armIdx, pats: dropRowCol(&(*r).pats, col), binders: recordRowBindOnDrop(pool, r, col, preMatSlot) });
+            };
+            takeNo = if seenTrue && seenFalse { rowMatchesBool(pool, &(*r).pats, col, false) }
+                else { !isStructuredPat(pool, if col >= 0 && col < size(&(*r).pats) { get(&(*r).pats, col) } else { -1 }) };
+            if takeNo {
+                fbSubRows.push(DagRow { armIdx: (*r).armIdx, pats: dropRowCol(&(*r).pats, col), binders: recordRowBindOnDrop(pool, r, col, preMatSlot) });
+            };
+        };
+        if st.status = 0 {
+            st = compileDagMatrix(st, db, pool, &yesRows, &nextSlots);
+            cases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: (*db).target });
+        };
+    } else {
+        st = simpleTy(st, TyKind::Int);
+        intTy = st.ty;
+        (cLo, cHi, cRows, fbIdxs, okPart) = partitionDagIntCol(pool, rows, col);
+        if !okPart { st = fail(st, String::fromStr("empty integer partition in pattern lowering")); }
+        else {
+            for ci in 0..size(&cRows) {
+                if st.status = 0 && ci < size(&cLo) && ci < size(&cHi) {
+                    testTE = emitIntRangeTest(&mut st, intTy, boolTy, anchorVar, get(&cLo, ci), get(&cHi, ci));
+                    if st.status = 0 {
+                        subRows = buildDagSubRowsByIdx(pool, rows, &get(cRows, ci), col, preMatSlot);
+                        st = compileDagMatrix(st, db, pool, &subRows, &nextSlots);
+                        cases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: (*db).target });
+                    };
+                };
+            };
+            fbSubRows = buildDagSubRowsByIdx(pool, rows, &fbIdxs, col, preMatSlot);
+        };
+    };
+    if st.status = 0 {
+        st = compileDagMatrix(st, db, pool, &fbSubRows, &nextSlots);
+        if st.status = 0 {
+            if swIdx >= 0 && swIdx < size(&(*db).steps) {
+                (*db).steps.set(swIdx, DagStepData { isBind: false, bindStmt: -1, bindTypes: [], next: -1, cases: cases, fallback: (*db).target });
+            };
+            entry = linkBindChain(db, bindChain, swIdx);
+            (*db).memo.insert(mkey, entry);
+            (*db).target = entry;
+        };
+    };
+    return st;
+};
+
+fn compileCtorSubMatrix(
+    st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>,
+    col: Int, family: &String, ord: Int, cname: &String, curSlot: &SlotState, preMatSlot: &SlotState
+) -> St ~ {
+    ciIdx = st.ctors.lookupIndex(cname);
+    if ciIdx < 0 { return fail(st, String::fromStr("missing constructor info in pattern lowering")); };
+    cinfo = clone(*st.ctors.valueRefAt(ciIdx));
+    fa = if size(&cinfo.names) < size(&cinfo.types) { size(&cinfo.names) } else { size(&cinfo.types) };
+    let subSlots: List<SlotState> = List::withCapacity(size(slots) + fa);
+    for j in 0..fa {
+        stp = SlotStep { isTuple: false, tupleIdx: 0, ctor: clone(*cname), field: clone(get(&cinfo.names, j)), ty: get(&cinfo.types, j) };
+        subSlots.push(childSlot(&st, curSlot, stp));
+    };
+    for c in 0..size(slots) { if c != col { subSlots.push(clone(get(*slots, c))); }; };
+    let subRows: List<DagRow> = [];
+    for ri in 0..size(rows) {
+        r = &get(*rows, ri);
+        if rowMatchesCtor(pool, &(*r).pats, col, family, ord) {
+            bs = recordRowBindOnDrop(pool, r, col, preMatSlot);
+            subRows.push(DagRow { armIdx: (*r).armIdx, pats: expandRowCtor(pool, &(*r).pats, col, family, fa), binders: bs });
+        };
+    };
+    return compileDagMatrix(st, db, pool, &subRows, &subSlots);
+};
+
 fn compileDagMatrix(st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<DagRow>, slots: &List<SlotState>) -> St ~ {
     if st.status != 0 { return st; };
     if size(rows) = 0 {
@@ -1362,7 +1958,10 @@ fn compileDagMatrix(st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<Da
         return st;
     };
     shape = dagRowColKind(pool, rows, col);
-    wantTuple = shape.kind = 1;
+    wantKind = if shape.kind = 1 { 1 }
+        else if shape.kind = 3 { 2 }
+        else if shape.kind = 4 { 3 }
+        else { 0 };
     targetBase = if shape.kind = 2 {
         b = String::new();
         for ri in 0..size(rows) {
@@ -1378,14 +1977,14 @@ fn compileDagMatrix(st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<Da
     // Keep the pre-materialization slot so Wild/Bind rows never bind per-path or post-Deref temporaries.
     preMatSlot = clone(get(*slots, col));
     curSlot = clone(preMatSlot);
-    needMat = (shape.kind = 2 && shape.totalCtors > 1) || !curSlot.stabilized;
+    needMat = (shape.kind = 2 && shape.totalCtors > 1) || shape.kind = 3 || shape.kind = 4 || !curSlot.stabilized;
     if needMat {
         slotT = resolve(&st, curSlot.ty);
         uT = unwrapVariantOwnerTy(&st, slotT);
         ux = tyAt(&st, uT);
-        alreadyDirect = (wantTuple && ux.kind = TyKind::Tuple) || (!wantTuple && ux.kind = TyKind::Named && (size(&targetBase.bytes) = 0 || ux.name = targetBase));
-        if (shape.kind = 2 && shape.totalCtors > 1) || !alreadyDirect || kindOf(&st, slotT) = TyKind::Ref || kindOf(&st, slotT) = TyKind::MutRef {
-            SlotMatRes { st: st2, slot: matSlot } = materializeAndStabilizeSlot(st, db, curSlot, wantTuple, &targetBase, &mut bindChain);
+        alreadyDirect = slotMatchesKind(ux.kind, &ux.name, wantKind, &targetBase);
+        if (shape.kind = 2 && shape.totalCtors > 1) || size(&curSlot.pendingSteps) > 0 || !alreadyDirect || kindOf(&st, slotT) = TyKind::Ref || kindOf(&st, slotT) = TyKind::MutRef {
+            SlotMatRes { st: st2, slot: matSlot } = materializeAndStabilizeSlot(st, db, curSlot, wantKind, &targetBase, &mut bindChain);
             st = st2;
             curSlot = matSlot;
             if st.status != 0 { return st; };
@@ -1421,31 +2020,17 @@ fn compileDagMatrix(st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<Da
 
     if shape.kind = 2 && shape.totalCtors = 1 {
         cname = ctorNameInFamily(&st, &shape.family, 0);
-        ciIdx = st.ctors.lookupIndex(&cname);
-        if ciIdx < 0 { return fail(st, String::fromStr("missing constructor info in pattern lowering")); };
-        cinfo = clone(*st.ctors.valueRefAt(ciIdx));
-        fa = if size(&cinfo.names) < size(&cinfo.types) { size(&cinfo.names) } else { size(&cinfo.types) };
-        let nextSlots: List<SlotState> = List::withCapacity(size(slots) + fa);
-        for j in 0..fa {
-            stp = SlotStep { isTuple: false, tupleIdx: 0, ctor: clone(cname), field: clone(get(&cinfo.names, j)), ty: get(&cinfo.types, j) };
-            nextSlots.push(childSlot(&st, &curSlot, stp));
-        };
-        for c in 0..size(slots) { if c != col { nextSlots.push(clone(get(*slots, c))); }; };
-        let nextRows: List<DagRow> = List::withCapacity(size(rows));
-        for ri in 0..size(rows) {
-            r = &get(*rows, ri);
-            if rowMatchesCtor(pool, &(*r).pats, col, &shape.family, 0) {
-                bs = recordRowBindOnDrop(pool, r, col, &preMatSlot);
-                nextRows.push(DagRow { armIdx: (*r).armIdx, pats: expandRowCtor(pool, &(*r).pats, col, &shape.family, fa), binders: bs });
-            };
-        };
-        st = compileDagMatrix(st, db, pool, &nextRows, &nextSlots);
+        st = compileCtorSubMatrix(st, db, pool, rows, slots, col, &shape.family, 0, &cname, &curSlot, &preMatSlot);
         if st.status != 0 { return st; };
         subTarget = (*db).target;
         entry = linkBindChain(db, &bindChain, subTarget);
         (*db).memo.insert(mkey, entry);
         (*db).target = entry;
         return st;
+    };
+
+    if shape.kind = 3 || shape.kind = 4 {
+        return compileDagScalar(st, db, pool, rows, slots, col, shape.kind = 4, &curSlot.anchorVar, &preMatSlot, &bindChain, mkey);
     };
 
     // Multi-constructor enum: emit ONE atomic DecisionSwitch step (private linear isvariant chain at lowering time!).
@@ -1482,50 +2067,14 @@ fn compileDagMatrix(st: St, db: &mut DagBuild, pool: &List<TPat>, rows: &List<Da
         st = inferExpr(st, st.nid);
         if st.status != 0 { return st; };
         testTE = takeTE(&mut st);
-        ciIdx = st.ctors.lookupIndex(&cname);
-        if ciIdx < 0 { return fail(st, String::fromStr("missing variant info in pattern lowering")); };
-        cinfo = clone(*st.ctors.valueRefAt(ciIdx));
-        fa = if size(&cinfo.names) < size(&cinfo.types) { size(&cinfo.names) } else { size(&cinfo.types) };
-        let subSlots: List<SlotState> = List::withCapacity(size(slots) + fa);
-        for j in 0..fa {
-            stp = SlotStep { isTuple: false, tupleIdx: 0, ctor: clone(cname), field: clone(get(&cinfo.names, j)), ty: get(&cinfo.types, j) };
-            subSlots.push(childSlot(&st, &curSlot, stp));
-        };
-        for c in 0..size(slots) { if c != col { subSlots.push(clone(get(*slots, c))); }; };
-        let subRows: List<DagRow> = [];
-        for ri in 0..size(rows) {
-            r = &get(*rows, ri);
-            if rowMatchesCtor(pool, &(*r).pats, col, &shape.family, ord) {
-                bs = recordRowBindOnDrop(pool, r, col, &preMatSlot);
-                subRows.push(DagRow { armIdx: (*r).armIdx, pats: expandRowCtor(pool, &(*r).pats, col, &shape.family, fa), binders: bs });
-            };
-        };
-        st = compileDagMatrix(st, db, pool, &subRows, &subSlots);
+        st = compileCtorSubMatrix(st, db, pool, rows, slots, col, &shape.family, ord, &cname, &curSlot, &preMatSlot);
         if st.status != 0 { return st; };
         cases.push(DagCaseData { testNode: testTE.node, testTypes: testTE.types, target: (*db).target });
     };
     fbTarget = -1;
     if complete && fallbackOrd >= 0 {
         cname = ctorNameInFamily(&st, &shape.family, fallbackOrd);
-        ciIdx = st.ctors.lookupIndex(&cname);
-        if ciIdx < 0 { return fail(st, String::fromStr("missing final variant info in pattern lowering")); };
-        cinfo = clone(*st.ctors.valueRefAt(ciIdx));
-        fa = if size(&cinfo.names) < size(&cinfo.types) { size(&cinfo.names) } else { size(&cinfo.types) };
-        let subSlots: List<SlotState> = List::withCapacity(size(slots) + fa);
-        for j in 0..fa {
-            stp = SlotStep { isTuple: false, tupleIdx: 0, ctor: clone(cname), field: clone(get(&cinfo.names, j)), ty: get(&cinfo.types, j) };
-            subSlots.push(childSlot(&st, &curSlot, stp));
-        };
-        for c in 0..size(slots) { if c != col { subSlots.push(clone(get(*slots, c))); }; };
-        let subRows: List<DagRow> = [];
-        for ri in 0..size(rows) {
-            r = &get(*rows, ri);
-            if rowMatchesCtor(pool, &(*r).pats, col, &shape.family, fallbackOrd) {
-                bs = recordRowBindOnDrop(pool, r, col, &preMatSlot);
-                subRows.push(DagRow { armIdx: (*r).armIdx, pats: expandRowCtor(pool, &(*r).pats, col, &shape.family, fa), binders: bs });
-            };
-        };
-        st = compileDagMatrix(st, db, pool, &subRows, &subSlots);
+        st = compileCtorSubMatrix(st, db, pool, rows, slots, col, &shape.family, fallbackOrd, &cname, &curSlot, &preMatSlot);
         if st.status != 0 { return st; };
         fbTarget = (*db).target;
     } else {
@@ -1563,6 +2112,52 @@ fn freshArmBindName(st: St) -> St ~ {
 
 struct ArmBindOut { pub st: St, pub lets: List<Int>, pub types: List<Int> };
 
+fn emitArmStepChain(
+    st: St, b: &ArmBinder, rootVar: String, stepsRef: &List<SlotStep>, useOwnedChain: Bool,
+    sharedInterm: &mut HashMap<String, String>, lets: &mut List<Int>, types: &mut List<Int>
+) -> St ~ {
+    curVar = rootVar;
+    prefix = clone(curVar);
+    nSteps = size(stepsRef);
+    for si in 0..nSteps {
+        stp = &get(*stepsRef, si);
+        seg = if (*stp).isTuple {
+            catStrS(".", intText((*stp).tupleIdx))
+        } else {
+            catStrings(catSStr(catStrS(".", clone((*stp).ctor)), "."), clone((*stp).field))
+        };
+        prefix = catStrings(prefix, seg);
+        if si + 1 < nSteps {
+            ei = (*sharedInterm).lookupIndex(&prefix);
+            if ei >= 0 {
+                curVar = clone(*(*sharedInterm).valueRefAt(ei));
+            } else {
+                st = emitStepProjection(st, &curVar, stp);
+                if st.status != 0 { return st; };
+                pTE = takeTE(&mut st);
+                st = if useOwnedChain { freshArmBindName(st) } else { freshMatchName(st) };
+                nid = st.nid;
+                vname = nameText(&st.nodes, nid);
+                st = bindCheckedLet(st, nid, clone(vname), pTE);
+                if st.status != 0 { return st; };
+                (*lets).push(st.te.node);
+                for ty in &st.te.types { (*types).push(ty); };
+                (*sharedInterm).insert(clone(prefix), clone(vname));
+                curVar = vname;
+            };
+        } else {
+            st = emitStepProjection(st, &curVar, stp);
+            if st.status != 0 { return st; };
+            pTE = takeTE(&mut st);
+            st = bindCheckedLet(st, (*b).nameNode, clone((*b).name), pTE);
+            if st.status != 0 { return st; };
+            (*lets).push(st.te.node);
+            for ty in &st.te.types { (*types).push(ty); };
+        };
+    };
+    return st;
+};
+
 fn emitArmBindings(st: St, binders: &List<ArmBinder>) -> ArmBindOut ~ {
     let lets: List<Int> = [];
     let types: List<Int> = [];
@@ -1572,85 +2167,11 @@ fn emitArmBindings(st: St, binders: &List<ArmBinder>) -> ArmBindOut ~ {
         slot = &(*b).slot;
         useOwnedChain = size(&(*slot).ownedRoot.bytes) > 0 && size(&(*slot).ownedSteps) >= 2;
         if useOwnedChain {
-            curVar = clone((*slot).ownedRoot);
-            prefix = clone((*slot).ownedRoot);
-            nSteps = size(&(*slot).ownedSteps);
-            for si in 0..nSteps {
-                stp = &get((*slot).ownedSteps, si);
-                seg = if (*stp).isTuple {
-                    catStrS(".", intText((*stp).tupleIdx))
-                } else {
-                    catStrings(catSStr(catStrS(".", clone((*stp).ctor)), "."), clone((*stp).field))
-                };
-                prefix = catStrings(prefix, seg);
-                if si + 1 < nSteps {
-                    ei = sharedInterm.lookupIndex(&prefix);
-                    if ei >= 0 {
-                        curVar = clone(*sharedInterm.valueRefAt(ei));
-                    } else {
-                        st = emitStepProjection(st, &curVar, stp);
-                        if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
-                        pTE = takeTE(&mut st);
-                        st = freshArmBindName(st);
-                        nid = st.nid;
-                        vname = nameText(&st.nodes, nid);
-                        st = bindCheckedLet(st, nid, clone(vname), pTE);
-                        if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
-                        lets.push(st.te.node);
-                        for ty in &st.te.types { types.push(ty); };
-                        sharedInterm.insert(clone(prefix), clone(vname));
-                        curVar = vname;
-                    };
-                } else {
-                    st = emitStepProjection(st, &curVar, stp);
-                    if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
-                    pTE = takeTE(&mut st);
-                    st = bindCheckedLet(st, (*b).nameNode, clone((*b).name), pTE);
-                    if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
-                    lets.push(st.te.node);
-                    for ty in &st.te.types { types.push(ty); };
-                };
-            };
+            st = emitArmStepChain(st, b, clone((*slot).ownedRoot), &(*slot).ownedSteps, true, &mut sharedInterm, &mut lets, &mut types);
+            if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
         } else if size(&(*slot).pendingSteps) > 0 {
-            curVar = clone((*slot).anchorVar);
-            prefix = clone((*slot).anchorVar);
-            nSteps = size(&(*slot).pendingSteps);
-            for si in 0..nSteps {
-                stp = &get((*slot).pendingSteps, si);
-                seg = if (*stp).isTuple {
-                    catStrS(".", intText((*stp).tupleIdx))
-                } else {
-                    catStrings(catSStr(catStrS(".", clone((*stp).ctor)), "."), clone((*stp).field))
-                };
-                prefix = catStrings(prefix, seg);
-                if si + 1 < nSteps {
-                    ei = sharedInterm.lookupIndex(&prefix);
-                    if ei >= 0 {
-                        curVar = clone(*sharedInterm.valueRefAt(ei));
-                    } else {
-                        st = emitStepProjection(st, &curVar, stp);
-                        if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
-                        pTE = takeTE(&mut st);
-                        st = freshMatchName(st);
-                        nid = st.nid;
-                        vname = nameText(&st.nodes, nid);
-                        st = bindCheckedLet(st, nid, clone(vname), pTE);
-                        if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
-                        lets.push(st.te.node);
-                        for ty in &st.te.types { types.push(ty); };
-                        sharedInterm.insert(clone(prefix), clone(vname));
-                        curVar = vname;
-                    };
-                } else {
-                    st = emitStepProjection(st, &curVar, stp);
-                    if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
-                    pTE = takeTE(&mut st);
-                    st = bindCheckedLet(st, (*b).nameNode, clone((*b).name), pTE);
-                    if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
-                    lets.push(st.te.node);
-                    for ty in &st.te.types { types.push(ty); };
-                };
-            };
+            st = emitArmStepChain(st, b, clone((*slot).anchorVar), &(*slot).pendingSteps, false, &mut sharedInterm, &mut lets, &mut types);
+            if st.status != 0 { return ArmBindOut { st: st, lets: lets, types: types }; };
         } else {
             dP4r9 = emitVar(&mut st, clone((*slot).anchorVar));
             st = checkStatementLet(st, (*b).nameNode, st.nid);
@@ -1755,10 +2276,9 @@ fn initRootSlot(pathKey: String, name: String, ty: Int, st: &St) -> SlotState ~ 
     };
 };
 
-// Shared entry for rich statement match and structural statement if-let.
-fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, requireExhaustive: Bool, wrapped: Bool) -> St ~ {
-    if wrapped { st = pushScope(st); };
-    // Check if literal tuple scrutinee can be decomposed per-element for exact `from` provenance.
+// Shared front half of rich statement match & expression match:
+// prepares root slots (decomposing TupleLit), elaborates/validates/checks coverage, and emits DecisionPlan.
+fn prepareRichMatchPlan(st: St, initializer: Int, arms: &List<FlatArmView>, requireExhaustive: Bool) -> (St, List<Int>, List<Int>, Int, List<Int>, List<List<ArmBinder>>) ~ {
     ex0 = exprOf(&st, initializer);
     let setupLets: List<Int> = [];
     let setupTypes: List<Int> = [];
@@ -1766,7 +2286,6 @@ fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, r
     subjTy = -1;
     decomposed = false;
     if ex0 is AstExpression::TupleLit {
-        // Peek whether any arm is a Bind (which needs the whole tuple) or non-tuple Ctor.
         allDecomposable = true;
         anyTuplePat = false;
         elemExprs = listItems(&st.nodes, (ex0 as AstExpression::TupleLit).xs);
@@ -1787,7 +2306,7 @@ fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, r
             for ei in 0..size(&elemExprs) {
                 FlatSubjectResult { state: ns, subject: esub } = prepareFlatSubject(st, get(&elemExprs, ei));
                 st = ns;
-                if st.status != 0 { return st; };
+                if st.status != 0 { return (st, [], [], -1, [], []); };
                 for l in &esub.lets { setupLets.push(l); };
                 for t in &esub.types { setupTypes.push(t); };
                 elemTys.push(esub.ty);
@@ -1800,13 +2319,12 @@ fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, r
     if !decomposed {
         FlatSubjectResult { state: ns, subject: subj } = prepareFlatSubject(st, initializer);
         st = ns;
-        if st.status != 0 { return st; };
+        if st.status != 0 { return (st, [], [], -1, [], []); };
         setupLets = subj.lets;
         setupTypes = subj.types;
         subjTy = subj.ty;
         rootSlots.push(initRootSlot(String::fromStr("0"), subj.name, subj.ty, &st));
     };
-
     inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
     subjGhost = isGhostTy(&st, resolve(&st, subjTy));
     let pool: List<TPat> = [];
@@ -1817,18 +2335,16 @@ fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, r
         seenBinders = HashSet::new();
         PatElabRes { st: ns, pool: np, id: pid } = elaboratePat(st, pool, pnode, subjTy, subjGhost, inGhostFn, &mut seenBinders);
         st = ns; pool = np;
-        if st.status != 0 { return st; };
+        if st.status != 0 { return (st, [], [], -1, [], []); };
         armPats.push(pid);
         armPatNodes.push(pnode);
     };
     st = validateColumnPats(st, &pool, &armPats);
-    if st.status != 0 { return st; };
+    if st.status != 0 { return (st, [], [], -1, [], []); };
     if requireExhaustive {
         st = checkRichMatrixCoverage(st, &pool, &armPats, &armPatNodes, subjTy);
-        if st.status != 0 { return st; };
+        if st.status != 0 { return (st, [], [], -1, [], []); };
     };
-
-    // Build initial DAG rows.
     let initRows: List<DagRow> = List::withCapacity(size(arms));
     let initArmBinders: List<List<ArmBinder>> = List::withCapacity(size(arms));
     let initArmRec: List<Bool> = List::withCapacity(size(arms));
@@ -1847,16 +2363,21 @@ fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, r
         } else { [pid] };
         initRows.push(DagRow { armIdx: i, pats: rowPats, binders: [] });
     };
-
     db = DagBuild {
         steps: [], memo: HashMap::new(), pathLocals: HashMap::new(),
         armBinders: initArmBinders, armRecorded: initArmRec, target: -1
     };
     st = compileDagMatrix(st, &mut db, &pool, &initRows, &rootSlots);
-    if st.status != 0 { return st; };
+    if st.status != 0 { return (st, [], [], -1, [], []); };
     orderedSteps = normalizeDagOrder(db.steps, db.target);
     PlanEmitRes { st: stP, node: planNode, types: planTypes } = emitDecisionPlan(st, &orderedSteps);
-    st = stP;
+    return (stP, setupLets, setupTypes, planNode, planTypes, db.armBinders);
+};
+
+// Shared entry for rich statement match and structural statement if-let.
+fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, requireExhaustive: Bool, wrapped: Bool) -> St ~ {
+    if wrapped { st = pushScope(st); };
+    (st, setupLets, setupTypes, planNode, planTypes, armBinders) = prepareRichMatchPlan(st, initializer, arms, requireExhaustive);
     if st.status != 0 { return st; };
 
     // Type-check each arm body ONCE.
@@ -1869,8 +2390,8 @@ fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, r
         st = resetBranchReferences(st, &beforeArms);
         st = pushScope(st);
         let emptyBinds: List<ArmBinder> = [];
-        ArmBindOut { st: st1, lets: bLets, types: bTypes } = if i < size(&db.armBinders) {
-            emitArmBindings(st, &get(db.armBinders, i))
+        ArmBindOut { st: st1, lets: bLets, types: bTypes } = if i < size(&armBinders) {
+            emitArmBindings(st, &get(armBinders, i))
         } else {
             emitArmBindings(st, &emptyBinds)
         };
@@ -1919,102 +2440,7 @@ fn checkRichMatchStatement(st: St, initializer: Int, arms: &List<FlatArmView>, r
 // Shared entry for rich expression match and structural expression if-let.
 fn inferRichMatchExpr(st: St, initializer: Int, arms: &List<FlatArmView>, requireExhaustive: Bool, wanted: Int, returning: Bool, context: String, hint: Int) -> St ~ {
     st = pushScope(st);
-    ex0 = exprOf(&st, initializer);
-    let setupLets: List<Int> = [];
-    let setupTypes: List<Int> = [];
-    let rootSlots: List<SlotState> = [];
-    subjTy = -1;
-    decomposed = false;
-    if ex0 is AstExpression::TupleLit {
-        allDecomposable = true;
-        anyTuplePat = false;
-        elemExprs = listItems(&st.nodes, (ex0 as AstExpression::TupleLit).xs);
-        if size(&elemExprs) = 0 { allDecomposable = false; };
-        for i in 0..size(arms) {
-            pnd = nodeIn(&st.nodes, get(arms, i).pattern);
-            if pnd is AstNode::PatTuple {
-                pitems = patItems(&st.nodes, (pnd as AstNode::PatTuple).items);
-                if size(&pitems) != size(&elemExprs) { allDecomposable = false; }
-                else { anyTuplePat = true; };
-            } else if !(pnd is AstNode::PatWild) {
-                allDecomposable = false;
-            };
-        };
-        if allDecomposable && anyTuplePat {
-            decomposed = true;
-            let elemTys: List<Int> = List::withCapacity(size(&elemExprs));
-            for ei in 0..size(&elemExprs) {
-                FlatSubjectResult { state: ns, subject: esub } = prepareFlatSubject(st, get(&elemExprs, ei));
-                st = ns;
-                if st.status != 0 { return st; };
-                for l in &esub.lets { setupLets.push(l); };
-                for t in &esub.types { setupTypes.push(t); };
-                elemTys.push(esub.ty);
-                rootSlots.push(initRootSlot(intText(ei), esub.name, esub.ty, &st));
-            };
-            st = tupleType(st, &elemTys);
-            subjTy = st.ty;
-        };
-    };
-    if !decomposed {
-        FlatSubjectResult { state: ns, subject: subj } = prepareFlatSubject(st, initializer);
-        st = ns;
-        if st.status != 0 { return st; };
-        setupLets = subj.lets;
-        setupTypes = subj.types;
-        subjTy = subj.ty;
-        rootSlots.push(initRootSlot(String::fromStr("0"), subj.name, subj.ty, &st));
-    };
-
-    inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
-    subjGhost = isGhostTy(&st, resolve(&st, subjTy));
-    let pool: List<TPat> = [];
-    let armPats: List<Int> = List::withCapacity(size(arms));
-    let armPatNodes: List<Int> = List::withCapacity(size(arms));
-    for i in 0..size(arms) {
-        pnode = get(arms, i).pattern;
-        seenBinders = HashSet::new();
-        PatElabRes { st: ns, pool: np, id: pid } = elaboratePat(st, pool, pnode, subjTy, subjGhost, inGhostFn, &mut seenBinders);
-        st = ns; pool = np;
-        if st.status != 0 { return st; };
-        armPats.push(pid);
-        armPatNodes.push(pnode);
-    };
-    st = validateColumnPats(st, &pool, &armPats);
-    if st.status != 0 { return st; };
-    if requireExhaustive {
-        st = checkRichMatrixCoverage(st, &pool, &armPats, &armPatNodes, subjTy);
-        if st.status != 0 { return st; };
-    };
-
-    let initRows: List<DagRow> = List::withCapacity(size(arms));
-    let initArmBinders: List<List<ArmBinder>> = List::withCapacity(size(arms));
-    let initArmRec: List<Bool> = List::withCapacity(size(arms));
-    for i in 0..size(arms) {
-        initArmBinders.push([]);
-        initArmRec.push(false);
-        pid = if i < size(&armPats) { get(&armPats, i) } else { -1 };
-        rowPats = if decomposed {
-            if pid >= 0 && pid < size(&pool) && get(&pool, pid) is TPat::Tuple {
-                clone((get(&pool, pid) as TPat::Tuple).elems)
-            } else {
-                let ws: List<Int> = List::withCapacity(size(&rootSlots));
-                for k in 0..size(&rootSlots) { ws.push(-1); };
-                ws
-            }
-        } else { [pid] };
-        initRows.push(DagRow { armIdx: i, pats: rowPats, binders: [] });
-    };
-
-    db = DagBuild {
-        steps: [], memo: HashMap::new(), pathLocals: HashMap::new(),
-        armBinders: initArmBinders, armRecorded: initArmRec, target: -1
-    };
-    st = compileDagMatrix(st, &mut db, &pool, &initRows, &rootSlots);
-    if st.status != 0 { return st; };
-    orderedSteps = normalizeDagOrder(db.steps, db.target);
-    PlanEmitRes { st: stP, node: planNode, types: planTypes } = emitDecisionPlan(st, &orderedSteps);
-    st = stP;
+    (st, setupLets, setupTypes, planNode, planTypes, armBinders) = prepareRichMatchPlan(st, initializer, arms, requireExhaustive);
     if st.status != 0 { return st; };
 
     beforeArms = refsOf(&st);
@@ -2025,8 +2451,8 @@ fn inferRichMatchExpr(st: St, initializer: Int, arms: &List<FlatArmView>, requir
         st = resetBranchReferences(st, &beforeArms);
         st = pushScope(st);
         let emptyBinds: List<ArmBinder> = [];
-        ArmBindOut { st: st1, lets: bLets, types: bTypes } = if i < size(&db.armBinders) {
-            emitArmBindings(st, &get(db.armBinders, i))
+        ArmBindOut { st: st1, lets: bLets, types: bTypes } = if i < size(&armBinders) {
+            emitArmBindings(st, &get(armBinders, i))
         } else {
             emitArmBindings(st, &emptyBinds)
         };
@@ -2362,6 +2788,33 @@ fn checkLetPatternStatement(st: St, patNode: Int, initializer: Int) -> St ~ {
     return st;
 };
 
+// Shared single-pattern 2-arm (success/fallback) DAG builder for let...else and while let.
+fn compileTwoArmPatDag(st: St, patNode: Int, subjTy: Int, rootSlots: &List<SlotState>, decomposed: Bool) -> (St, DagBuild) ~ {
+    emptyDb = DagBuild {
+        steps: [], memo: HashMap::new(), pathLocals: HashMap::new(),
+        armBinders: [[], []], armRecorded: [false, false], target: -1
+    };
+    inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
+    subjGhost = isGhostTy(&st, resolve(&st, subjTy));
+    let pool: List<TPat> = [];
+    seenBinders = HashSet::new();
+    PatElabRes { st: st1, pool: pool1, id: pid } = elaboratePat(st, pool, patNode, subjTy, subjGhost, inGhostFn, &mut seenBinders);
+    st = st1; pool = pool1;
+    if st.status != 0 { return (st, emptyDb); };
+    rowPats0 = if decomposed && pid >= 0 && pid < size(&pool) && get(&pool, pid) is TPat::Tuple {
+        clone((get(&pool, pid) as TPat::Tuple).elems)
+    } else { [pid] };
+    let wildPats: List<Int> = List::withCapacity(size(rootSlots));
+    for k in 0..size(rootSlots) { wildPats.push(-1); };
+    initRows = [
+        DagRow { armIdx: 0, pats: rowPats0, binders: [] },
+        DagRow { armIdx: 1, pats: wildPats, binders: [] }
+    ];
+    db = emptyDb;
+    st = compileDagMatrix(st, &mut db, &pool, &initRows, rootSlots);
+    return (st, db);
+};
+
 // Refutable `let PAT = EXPR else { ... };`:
 // checks initializer & failure block in pre-binding environment, discards failure ref mutations,
 // enforces structural non-fallthrough, and binds pattern names directly in the surrounding scope.
@@ -2388,28 +2841,7 @@ fn checkLetElseStatement(st: St, patNode: Int, initializer: Int, otherwiseNode: 
     };
     st = resetBranchReferences(st, &afterInitRefs);
 
-    inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
-    subjGhost = isGhostTy(&st, resolve(&st, subjTy));
-    let pool: List<TPat> = [];
-    seenBinders = HashSet::new();
-    PatElabRes { st: st1, pool: pool1, id: pid } = elaboratePat(st, pool, patNode, subjTy, subjGhost, inGhostFn, &mut seenBinders);
-    st = st1; pool = pool1;
-    if st.status != 0 { return st; };
-
-    rowPats0 = if decomposed && pid >= 0 && pid < size(&pool) && get(&pool, pid) is TPat::Tuple {
-        clone((get(&pool, pid) as TPat::Tuple).elems)
-    } else { [pid] };
-    let wildPats: List<Int> = List::withCapacity(size(&rootSlots));
-    for k in 0..size(&rootSlots) { wildPats.push(-1); };
-    initRows = [
-        DagRow { armIdx: 0, pats: rowPats0, binders: [] },
-        DagRow { armIdx: 1, pats: wildPats, binders: [] }
-    ];
-    db = DagBuild {
-        steps: [], memo: HashMap::new(), pathLocals: HashMap::new(),
-        armBinders: [[], []], armRecorded: [false, false], target: -1
-    };
-    st = compileDagMatrix(st, &mut db, &pool, &initRows, &rootSlots);
+    (st, db) = compileTwoArmPatDag(st, patNode, subjTy, &rootSlots, decomposed);
     if st.status != 0 { return st; };
     orderedSteps = normalizeDagOrder(db.steps, db.target);
     PlanEmitRes { st: stP, node: planNode, types: planTypes } = emitDecisionPlan(st, &orderedSteps);
@@ -2462,26 +2894,7 @@ fn buildWhileLetDag(st: St, patNode: Int, subject: Int) -> WhileLetDagRes ~ {
     if st.status != 0 {
         return WhileLetDagRes { st: st, setupLets: setupLets, setupTypes: setupTypes, afterInitRefs: afterInitRefs, db: emptyDb };
     };
-    inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
-    subjGhost = isGhostTy(&st, resolve(&st, subjTy));
-    let pool: List<TPat> = [];
-    seenBinders = HashSet::new();
-    PatElabRes { st: st1, pool: pool1, id: pid } = elaboratePat(st, pool, patNode, subjTy, subjGhost, inGhostFn, &mut seenBinders);
-    st = st1; pool = pool1;
-    if st.status != 0 {
-        return WhileLetDagRes { st: st, setupLets: setupLets, setupTypes: setupTypes, afterInitRefs: afterInitRefs, db: emptyDb };
-    };
-    rowPats0 = if decomposed && pid >= 0 && pid < size(&pool) && get(&pool, pid) is TPat::Tuple {
-        clone((get(&pool, pid) as TPat::Tuple).elems)
-    } else { [pid] };
-    let wildPats: List<Int> = List::withCapacity(size(&rootSlots));
-    for k in 0..size(&rootSlots) { wildPats.push(-1); };
-    initRows = [
-        DagRow { armIdx: 0, pats: rowPats0, binders: [] },
-        DagRow { armIdx: 1, pats: wildPats, binders: [] }
-    ];
-    db = emptyDb;
-    st = compileDagMatrix(st, &mut db, &pool, &initRows, &rootSlots);
+    (st, db) = compileTwoArmPatDag(st, patNode, subjTy, &rootSlots, decomposed);
     return WhileLetDagRes { st: st, setupLets: setupLets, setupTypes: setupTypes, afterInitRefs: afterInitRefs, db: db };
 };
 fn runWhileLetTrialRound(working: St, patNode: Int, subject: Int, body: &List<Int>, known: &Refs) -> St ~ {
