@@ -30,13 +30,11 @@ They are separate from the source count. Reproduce current counts from
 ### Linking
 
 `lib/mir/link/` implements unit deduplication, declaration and extern merging,
-environment completion and reachability pruning over the shared full-MIR3
-codec. The Haskell wrapper retains transport through the pinned emitter seed,
-the pure empty-unit refusal and the existing deferred copies stage. Complete
-specifications and proof metadata remain available for validation; native
-pruning processes each stable function/type edge source once. `TestLink`
-checks frozen canonical MIR3 fingerprints and exact refusals, and verifies
-metadata preservation on compiler inputs.
+environment completion and reachability pruning (`lib/mir/reachability/`) over
+the shared full-MIR3 codec, driven directly by `compiler/backend/` through
+`lib/mir/emit/emit.tersus` (`pass link`). Complete specifications and proof
+metadata remain available for validation; native pruning processes each stable
+function/type edge source once.
 
 - **LLVM emission:** `lib/mir/emit/` is the production emitter.
   `LlvmEmit.hs` is deleted. *(Historically bootstrapped via `bootstrap/emitter.sha256`; now part of unified `bootstrap/tersus.sha256`, see status banner above.)*
@@ -44,45 +42,37 @@ metadata preservation on compiler inputs.
   validator, and `lib/mir/encode/` (dispatched from `lib/mir/emit/emit.tersus`
   via `pass validation-encode` / `pass validation-mono-encode`, with on-demand
   refusal notes via `pass validation-note` / `pass validation-mono-note`) is
-  the sole validation encoder. `ValidatorNative` prepares the logical or
-  physical MIR3 view, invokes the native emitter passes over pooled workers,
-  and builds and runs the compiled validator; an unmodelled program is refused,
-  not sent to a Haskell fallback. The old proof engine, validator,
-  `SelfHostedProof`, and the ~4,100-line Haskell MIR encoder in
-  `SelfHostedMir.hs` are deleted; `SelfHostedMir.hs` retains only the shared
-  MIR view helpers, `deserializeWireFunction`, and the interpreted validator
-  bridge (`validateMirSubset` / `validateByTersus`) backed by `lib/mir/encode/`.
-- **Builtin contracts:** `lib/stdlib.tersus` supplies them through
-  `StdLibDefs`. `StdLib.hs` still contains 207 lines of primitive signatures
-  and metadata; this is not an 839-line pending contract rewrite.
-- **MIR checking and ghost erasure:** `mir_verify` and `mir_erase` are
-  production Tersus tools hosted by `MirHousekeeping`. `MirVerify.hs` and
-  `MirGhost.hs` are deleted. The host restores metadata omitted by their
-  runtime data views. The MIR executor runs only the recursive erasure of the
-  List/Box library during tool construction. In production `mir::verify` and
-  `mir::erase` dispatch inside the emitter executable (`pass verify` and
-  `pass erase`), eliminating separate checker and eraser tool builds, while
-  `pass prune-expand`, `pass mono-ownership-emit`, and `pass ownership-emit`
-  fuse adjacent backend stages in one emitter process. Cold tool builds (E1,
-  P1, and the unchecked validator) run concurrently; their prepared owned-MIR
-  inputs are cached per compiler snapshot, entry and flags, and each
-  executable's identity is the actual prepared bytes.
-- **Parsing:** `lib/parser/` supplies native P1. `Parse.hs` and the
-  Haskell-parser selector are deleted. P0 is the pinned native parser seed;
-  the explicit interpreted selector executes the Tersus parser, not a
-  different grammar. `AST_DATA.md` describes the P0/P1/P2 evidence.
+  the sole validation encoder. `compiler/proof/` prepares the logical or
+  physical MIR3 view, invokes the native emitter passes over in-process/pooled
+  workers, and builds and runs the 3-side self-certified validator; an
+  unmodelled program is refused with no fallback. The former Haskell proof
+  engine, `ValidatorNative`, `SelfHostedProof`, and `SelfHostedMir.hs` are all
+  retired.
+- **Builtin contracts:** `lib/elaborate/builtintable.tersus` and `lib/std/`
+  supply builtin signatures and contracts; `StdLib.hs` and `lib/stdlib.tersus`
+  are retired.
+- **MIR checking and ghost erasure:** `lib/mir/verify/` and `lib/mir/erase/`
+  dispatch directly inside `lib/mir/emit/emit.tersus` (`pass verify`,
+  `pass erase`, and fused passes such as `pass prune-expand`,
+  `pass mono-ownership-emit`, and `pass ownership-emit`). `MirVerify.hs`,
+  `MirGhost.hs`, `MirHousekeeping`, and the former standalone `mir_verify` /
+  `mir_erase` executables are all retired.
+- **Parsing:** `lib/parser/` supplies the native in-process parser imported by
+  `lib/elaborate/`. `Parse.hs` and the interpreted parser selector are deleted.
 - **Ownership and reference-write expansion:** `lib/mir/ownership/`
-  contains both transformations, and the emitter executable dispatches their
-  native requests. `MirHousekeeping` keeps the monomorphization adapter and
-  `MirOwnershipData` preserves omitted metadata. The replacement is implemented;
-  performance optimization and final verification are still in progress.
-- **AST data:** `AstData` and `lib/ast_reader/` exchange parsed syntax
-  and complete elaborated occurrence types, contracts and builtin metadata.
-  Parsed data is a production boundary.
+  contains both transformations, dispatched directly through
+  `lib/mir/emit/emit.tersus` by `compiler/backend/`. `MirHousekeeping` and
+  `MirOwnershipData` are retired.
+- **Shared data codecs:** `lib/data/` (`arena`, `ast`, `codec`, `defs`,
+  `intrinsics`, `meta`, `pathnames`, `patternkeys`, `prof`, `reader`,
+  `transfer`, `unicode`, `validator`) owns the shared AST, type, metadata,
+  profiling, transfer, and validator wire codecs. `AstData` and `lib/ast_reader/`
+  are retired.
 - **Elaboration and package resolution:** `lib/elaborate/` type-checks every
-  program and module, resolves a package module's names and selects the
-  compiler libraries it is given. `TypeCheck`, `TypeCheckCore` and
-  `ModuleResolve` are deleted; production runs the pinned seed F0.
+  program and module, resolves a package module's names, injects `std::prelude`
+  when `noPrelude` is `false`, and lowers directly to proof MIR. `TypeCheck`,
+  `TypeCheckCore`, and `ModuleResolve` are deleted; the frontend unit (`F1`) is
+  compiled into unified `bootstrap/tersus.sha256`.
 
 The validator keeps changing independently. PR #169 is on the survey base;
 its loop-state anchors and closure reuse reduce work unrelated to a loop's
@@ -91,81 +81,72 @@ ownership replacement is built on `de36319b1d370cd17dcf5cca2188b2424d143268`.
 Baseline counts above describe `a9e12e6`, not a current test total or
 performance result.
 
-## Validator package migration
+## Validator package layout
 
-The validator core and native driver are one ordinary package under
-`lib/validation/`, with `driver.tersus` as the entry for native construction
-and reference queries. Both preserve bare core type and function identities.
-Reference queries call named functions without executing the driver main;
-the unpruned linked program retains every helper and its proof metadata.
+The validator core, production driver, and proof-inspection driver live in one
+ordinary package under `lib/validation/`, with `driver.tersus` as the production
+native entry and `inspect/driver.tersus` as the separate proof-inspection entry
+compiled only for `tersus proof` requests.
 
-The core declarations share one root module:
+The root module files are:
 
-- `model.tersus`: data declarations and their Clone/Copy implementations.
+- `driver.tersus`: production native entry reading wire batches via `batch.tersus` and printing the five-integer verdict (`code hintsMask block step index`).
+- `batch.tersus`: stdin batch reader (`driverReadAll`) and per-function validation loop (`runBatch`).
+- `model.tersus`: data declarations and their `Clone`/`Copy` implementations.
 - `valint.tersus`: arbitrary-precision integer arithmetic.
 - `relations.tersus`: equality/order facts, congruence closure and representatives.
 - `differences.tersus`: difference constraints, constants and overflow-safe arithmetic.
 - `context.tersus` and `linear.tersus`: context closure/analysis and linear entailment.
 - `sequenceFacts.tersus`: finite and quantified facts about sequence reads.
+- `floatFacts.tersus`: floating-point classification, comparisons and arithmetic preconditions.
 - `validation.tersus`: goal entailment, proof-step checking and proof-flow queries.
 - `state.tersus` and `joins.tersus`: values, boolean facts, branch joins and read/write splits.
 - `evaluation.tersus`: concrete evaluation and builtin dispatch.
-- `floatFacts.tersus`: floating-point classification, comparisons and arithmetic preconditions.
 - `execution.tersus`: execution steps.
 - `saturation.tersus`: quantified instances, frames and bounded proof search.
-- `loopInference.tersus` and `flow.tersus`: loop candidates and execution-flow validation.
+- `loopInference.tersus` and `flow.tersus`: loop candidates, execution-flow validation and observed sweeps.
+- `diagnostics.tersus` and `diagnosticFacts.tersus`: observational proof-visit recording and direct proof-read extraction for `tersus proof`.
 
-Every file imports the providers it uses explicitly. `driver.tersus` is still
-the sole executable entry and imports the moved types and helper functions
-from their actual owners. `JoinedFact`, its implementations, private bounded
-`commonFacts` and its regular wrapper stay together in `joins.tersus`. Data
-and Clone/Copy declarations retain their original relative order in
-`model.tersus`: a derived clone needs its field types' clone implementations
-already available when it is checked. No file-name ordering dependency or
-compiler change is introduced. The package remains one build unit: the cycles between reasoning and execution
-helpers do not become cross-module dependencies. Declarations, function
-bodies, contracts and the driver wire protocol are unchanged; generated
-source-coordinate names and declaration-placement metadata reflect the new
-files. The fixed full-metadata regression is updated only after comparing
-those differences with the landed baseline.
+And the inspection submodule:
 
-The entry module cannot be imported by a reachable dependency without a
-cycle, so it uses the existing compiler-owned home interface. Private bounded
-helpers stay inside that entry unit; bounded exports from ordinary imported
-modules remain unsupported. Top-level functions after a main return are
-lowered once at their declaration position, rather than consuming their
-expression types once while skipping and again while lowering. Linked ghost
-environments are completed with the existing `Compile.completeSpecEnvs`
-contract, including private instantiated library functions. Existing local
-bindings win over global function names; completing twice changes nothing.
+- `inspect/driver.tersus`: entry compiled only for `tersus proof` requests (`explain`, `suggest`, `probe`), importing `batch.tersus`, `diagnostics.tersus`, `diagnosticFacts.tersus`, and `flow.tersus`.
 
-Preparation uses the package's path/content manifest and the existing native
-input, producer, runtime, flags and target keys. The checked validator still
-requires uncached proofs of the full linked core/driver source and physical
-native List/Box storage. No algorithm, wire format or bootstrap trust gate
-changes with the move.
+Every file imports the providers it uses explicitly. `JoinedFact`, its
+implementations, private bounded `commonFacts` and its regular wrapper stay
+together in `joins.tersus`. Data and `Clone`/`Copy` declarations retain their
+relative order in `model.tersus`: a derived clone needs its field types' clone
+implementations already available when it is checked. The root module remains
+one build unit so mutually referencing reasoning and execution helpers stay
+within one module. Linked ghost environments are completed natively by
+`lib/mir/link/` (`environments`).
+
+`./tersus validate-self` (`compiler/proof/`) builds the validator and certifies
+it with a fresh uncached 3-side self-check — verifying physical `std::core`
+storage (`lib/std/core/types.tersus` and `lib/std/core/storage.tersus`), the
+validator's own unpruned source, and freestanding runtime support
+(`lib/std/sys/runtime.tersus`) — before caching or trusting it.
 
 ## Ownership replacement
 
-`insertOwnership` and `expandRefWrites` now run in Tersus through the shared
-MIR reader/writer and the emitter executable. The operand-role helpers move
-checking needs are in `MirMoves`. The old Haskell transformation, kept for a
-while as a frozen test oracle, is deleted with the comparisons against it.
+`insertOwnership` and `expandRefWrites` run natively in Tersus (`lib/mir/ownership/`)
+through the shared MIR reader/writer and `lib/mir/emit/emit.tersus`, driven by
+`compiler/backend/`. The old Haskell transformation (`MirOwnership.hs`),
+`MirHousekeeping`, and `lib/mir/lists/` (`lowerLists`, replaced by direct
+elaboration to `std::core::storage`) are all deleted.
 
 The native order is a correctness constraint:
 
 ```
-validate -> eraseGhosts -> expandRefWrites -> lowerLists
-         -> monomorphize -> ownership -> verifyProgram -> emitter
+validate -> erase -> expand -> mono -> ownership -> verify -> opt -> emit
 ```
 
-The host's `insertOwnership` invokes native monomorphization before native
-ownership through the selected emitter. The reference-write entry point runs
-earlier. Reference-write expansion
-rebuilds logical fields and sequences before list operations become helper
-calls, while generic function bodies still contain symbolic types and sizes.
-Assignments through reference-typed roots remain reference writes for the
-emitter and retained Haskell adapters.
+`compiler/backend/` invokes native reference-write expansion, monomorphization,
+ownership, verification, optimization, and LLVM IR emission through the emitter
+(`pass expand`, `pass mono-ownership`, `pass mono-ownership-emit`, and fused
+direct E0 passes; post-opt verification runs under `replay-check-opt`). Reference-write expansion rebuilds logical fields and
+sequences before monomorphization, while generic function bodies still contain
+symbolic types and sizes. Assignments through reference-typed roots remain
+reference writes for the emitter.
 
 The data contract must follow those phases:
 

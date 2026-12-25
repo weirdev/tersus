@@ -1,11 +1,9 @@
 # Tersus MIR (design)
 
-Status: steps 1 and 2 are implemented (`Mir.hs`, the lowering in the elaborator written in Tersus (`lib/elaborate/lower*.tersus`), the checker written in Tersus run by `MirHousekeeping`, the validator package `lib/validation/` with its native encoder `lib/mir/encode/` dispatched from `lib/mir/emit/emit.tersus`, `MirEval.hs`; `tersus eval` validates and runs the MIR, `tersus run` validates, compiles and runs the native code, and `tersus mir` prints it) and the lowering to LLVM IR is written in Tersus (`lib/mir/emit/assembly.tersus`, `tersus llvm` and `tersus build`; see Native code). The later steps are listed under Phases so the data model is shaped for them.
+Status: fully self-hosted in Tersus (`lib/elaborate/lower*.tersus`, the 21-module `lib/mir/` package dispatched from `lib/mir/emit/emit.tersus`, the validator package `lib/validation/`, and the freestanding compiler driver `compiler/`). There is no Haskell implementation or MIR interpreter (`Mir.hs`, `MirHousekeeping`, `MirLists`, and `MirEval.hs` are retired): `./tersus check` validates and verifies ghost erasure, `./tersus run` / `./tersus build` compile validated MIR to native code via LLVM IR (`lib/mir/emit/assembly.tersus`), `./tersus llvm` prints LLVM IR, `./tersus mir` prints MIR, and `./tersus owned` prints ownership-annotated MIR1.
 
 ```
-step 1:   source -> AST -> validation -> MIR -> execution of the MIR
-today:    source -> AST (checked) -> MIR -> validation -> execution of the MIR
-eventual: source -> AST -> MIR -> validation -> lowering to LLVM IR -> compilation -> execution
+source -> AST (elaborate) -> MIR -> validation -> ghost erasure -> ownership & opt -> LLVM IR -> clang -> native binary
 ```
 
 The MIR is to Tersus what Rust's MIR is to Rust: a typed control-flow graph that has no `if`, `while`, `match`, `for` or nested expressions left, only blocks of simple statements ending in a jump. The AST is what the programmer wrote and the validator reasons about; the MIR is what the machine will do.
@@ -183,8 +181,9 @@ emitter retains `pass mono`; there is no second carrier or metadata sidecar.
 
 The linker preserves the root main's entire original specification and loop
 environments while completing its ghosts. Dependency ghosts follow numeric
-block order. The host still runs `makeCopies (completeInstances ...)` after
-the merge, with the existing `Validation failed: ` error prefix. Pruning uses
+block order. `lib/mir/link/` runs `lib/mir/copies/` and `lib/mir/instances/`
+(`merge-copies`) after the merge, with the existing `Validation failed: ` error
+prefix. Pruning (`lib/mir/reachability/prune.tersus`) uses
 local processed-name sets to visit immutable function/type edge sources once,
 without changing reachability, implementation discovery or metadata scrubbing.
 
@@ -204,22 +203,14 @@ seeds declarations only from its import closure, not from the other files in
 snapshot order. Compiler-only generic constructor owners do not enter user
 import environments. No second loader or mutable cache is used.
 
-The native storage modules use the existing compiler-owned bare-name unit
-contract: they may declare their own checked impls for imported compiler
-types. Ordinary package impl coherence is unchanged. Moving these Drop impls
-into `types` would pull native bodies into user imports and form a cycle
-through `prelude`/`clone` back to `types`; replacing the `types` unit with a
-body-extended copy would violate its unit identity. Separate `lists` and `box`
-units instead carry the declarations seeded from the authoritative type
-interface. Exact declarations merge; a helper function from a different
-origin does not. `MirLists` transforms only the validated user program and
-links the needed erased helper units afterwards, leaving helper bodies in
-physical form. Native declaration completion removes permission fields from
-both concrete instances and generic templates before linking. This also
-normalizes the imported declaration seeds carried by permission-free bootstrap
-tools, whose runtime erasure is deliberately skipped; it does not change the
-checked helper bodies or their pre-erasure layout proofs. The stdlib builtin-contract extraction and
-`lib/validation/validation.tersus` are not part of this migration.
+Storage types (`List<T, A>` and `Box<T, A>`) and their `@model(...)` operations
+live directly in `std::core` (`lib/std/core/types.tersus` and
+`lib/std/core/storage.tersus`) rather than separate `std::lists` / `std::box`
+units or a late `MirLists` pass (see "Lists and Boxes in native code" below).
+`std::core` compiles, monomorphizes, owns, optimizes, erases, and emits through
+the exact same pipeline as every other module; `validate-self` physically
+verifies `std::core` against its `Addr`/`Block` invariants while callers
+validate against the abstract sequence/box model through `lib/mir/encode/`.
 
 ### Copies of variadic functions
 
@@ -231,28 +222,27 @@ A call that forwards the pack (LANGUAGE.md, "Variadic functions", Forwarding) is
 
 ## Executing it
 
-`MirEval.runProgram :: Program -> Result (Maybe MirValue) String` (and `runProgramOutput`, which also gives the bytes that `ListOp WriteByte` wrote, as characters from 0 to 255: the evaluator is a result that also collects them). A frame is the function's locals (a `Map`) and a current block; the loop is: run the statements, then follow the terminator; `Call` evaluates the callee operand (a `CFn name` is looked up in `progFunctions`) and recurses in Haskell. `MirValue` is `MInt | MBool | MList | MData | MFn Name`, so no value carries an AST. Run-time errors are `Division by zero`, `Get index out of range` and the like, which the validator is meant to make unreachable.
+The former Haskell MIR interpreter (`MirEval.hs`) is retired. Validated MIR is compiled to native code through `lib/mir/emit/` (`./tersus run` / `./tersus build`). The validator (`lib/validation/`) does not execute MIR: a caller knows a callee only by its contracts. There is no AST evaluator.
 
-The validator does not run the MIR: a caller knows a callee by its contracts. There is no other evaluator: the AST is not executed.
+## CLI flow
 
-## Changes to the flow
-
-- `Cli.runSource`: parse, type check, **lower, validate the MIR, run the MIR** (step 1 validated the AST and then lowered it). A lowering error is an internal error (a program that type checks always lowers) and is reported as `Lowering failed: ...`.
-- A new command `tersus mir <file>` prints the MIR of a validated program (like `rustc --emit=mir`). It is how a lowering is read and tested.
-- `tersus check` parses, lowers and validates, as `run` and `eval` do before they run.
+- `./tersus check <file>`: parse, elaborate, lower to MIR, link, validate, and verify ghost erasure.
+- `./tersus mir [--ghost-data] <file>`: print validated ownership-annotated MIR1 (`tersus-mir 1`, same as `./tersus owned`), or pre-erasure linked proof MIR (`tersus-mir 4`) with `--ghost-data`.
+- `./tersus owned <file>`: print ownership-annotated MIR1.
+- `./tersus llvm <file>`: print validated LLVM IR.
+- `./tersus run <file> [args...]` / `./tersus build <file> -o <output>`: validate, compile to native code, audit, and run (or write an executable).
 
 ## Tests
 
-- **Examples and programs**: every program in `examples/` is validated and run on the MIR and must give the value documented in the tests, and the small programs of `testMirRun` give the values written next to them (including the errors, `Division by zero` and `Integer overflow`).
-- **Structure**: lowering a loop makes a back edge to its header, an `if` meets at one join, an early `return` in a branch leaves no edge to the join, a nested `fn` becomes a top-level function, shadowing and block-local variables get separate locals, a function passed as a value is a `CFn`.
-- **Rendering**: `renderProgram` output for small programs (the one above, an `if`, a list/struct program), so a change to lowering shows as a diff.
-- **Well-formedness** (`MirVerify.verifyProgram`, which every lowering goes through and which fails the lowering): every `BlockId` a terminator names exists, every `Local` used is declared, only `Return`/`Unreachable` end a path, every local's type is known (no `TVar`).
+- **Examples and corpus**: `./tersus test tests/corpus` validates and runs the corpus suites (`tests/corpus/*.tests`, including `examples.tests`) over persistent workers, covering arithmetic, overflow traps, control flow, generics, ownership, and proofs.
+- **Native integration tests**: `tests/integration/mir_passes_and_cli.tersus` and the other `tests/integration/*.tersus` suites test the MIR passes, CLI commands, ELF audit, and runtime contracts directly.
+- **Well-formedness** (`lib/mir/verify/verify.tersus`, dispatched via `pass verify` and fused emission passes): every `BlockId` a terminator names exists, every `Local` used is declared, only `Return`/`Unreachable` end a path, and every local's type is known (no `TVar`).
 
 ## Phases
 
-1. **This step**: the model, the renderer, lowering, the executor, the flow change, the tests and docs above.
-2. **Done**: validation moved onto the MIR (first `MirValidate.hs`, now the validator written in Tersus, see Validation), and the AST evaluator and the AST validator (`Proof.hs`) are gone.
-3. **In progress**: LLVM lowering (`lib/mir/emit/assembly.tersus`, see Native code): steps 1 to 4 (`Int`, `Bool`, control flow, calls, lists, structs, enums, function values and memory management) are done. What is left (borrowing a value to a function that only reads it, deep recursion, contracts as hints to LLVM, cheaper ownership, and valgrind in CI) is in the roadmap of `README.md`, item 17.
+1. **Done**: MIR model, lowering (`lib/elaborate/lower*.tersus`), and verification (`lib/mir/verify/`).
+2. **Done**: validation moved onto the MIR and self-hosted in `lib/validation/` with its native encoder in `lib/mir/encode/`; the Haskell AST/MIR validators and `MirEval` are retired.
+3. **Done**: native LLVM IR lowering (`lib/mir/emit/`), ownership (`lib/mir/ownership/`), post-ownership optimization (`lib/mir/opt/`), and freestanding self-hosting (`compiler/`, `lib/std/sys/runtime.tersus`).
 
 ## Arithmetic and traps
 
@@ -267,7 +257,7 @@ So an operation of the MIR either gives a value or traps. Two kinds of trap:
 
 ## Native code
 
-The Tersus emitter (`lib/mir/emit/`) lowers the owned MIR to LLVM IR as text; `tersus build` compiles it, with the C runtime of `LlvmRuntime` (embedded in the compiler; both are written to uniquely named files in the temporary directory, which are removed afterwards), with clang.
+The Tersus emitter (`lib/mir/emit/`) lowers the owned MIR to LLVM IR as text; `./tersus build` compiles it with the freestanding runtime (`runtime.ll`, built from `lib/std/sys/runtime.tersus` and pinned by `bootstrap/runtime.sha256`) using `clang`.
 
 - **Locals and SSA temps.** Address-taken, multi-block, aggregate, parameter, and return locals are `alloca` slots in the entry block so CFG merges need no phis (`-O2` runs `mem2reg` to build them). Unreferenced locals omit their entry `alloca`, and single-block, address-untaken scalar locals defined once via `Assign` and read only later in the same block are forwarded directly as LLVM SSA values with no `alloca`/`store`/`load`. Constant zero-offset field/tuple GEPs (`i64 0`) reuse the base `ptr` directly. A block is a label `bbN`, `Goto` and `SwitchBool` are `br`, `Return` loads `_0` and returns it, and `Unreachable` is `unreachable`. `Ghost` statements and the `FunctionSpec` are dropped.
 - **Names.** A function of the program is `@"fn.<name>"` (internal, quoted, since a lifted function is named `outer::inner`), the statements of `main` are `@tersus_main` (names of the program may use any letter, so a name is written as its UTF-8 bytes, with every one that is not printable ASCII as `\hh`, and the file stays ASCII), and the C-level `main` calls that and prints the result by the descriptor of its type (`tersus_print`). A program can finish without returning on some path (`if c { return 1; };`), where `tersus run` prints nothing, so when `main` returns a value its function returns the value with a flag that says whether `_0` was assigned (kept in a slot that every assignment of `_0` sets), and the C-level `main` prints only then.
@@ -279,23 +269,23 @@ The Tersus emitter (`lib/mir/emit/`) lowers the owned MIR to LLVM IR as text; `t
 - **Type parameters.** A function with type parameters (`fnTypeParams`) has locals whose types can be `TParam`; the validator and the executor run it as it is (values have no types there), and `MirVerify` takes a `TParam` for any type. `MirMono` makes a copy for each list of types (and sizes) that a call gives: it finds the types by matching the types of the parameters of the callee with the types of the arguments, and its result with the local that gets it (`typeArguments`), defaulting to `Int`, and replaces `TParam` in the types of the copy (`substitute`). So the ownership pass and the native code see only concrete types, and know whether a value owns something.
 - **Box payload borrows.** Native lowering distinguishes a handle from a payload using the reference target and follows slot-zero addresses, never consuming `Unbox`. The verifier reads a native container slot's exact type from its declared `addr` field rather than reconstructing it from the instance name; a native Box handle is not implicitly unwrapped after a slot step.
 - **Lent parameters.** A function lists the parameters it only reads in `fnBorrowed`, and in a type of a function value they are `TRef` (`fn(&List<Int>) -> Int`); the locals have the type without the `&`. The ownership pass does not move or clone an argument for a lent parameter (it is read, and a constant that owns something is made into a local first), never frees a lent parameter, and clones one that the function takes (`_0 = _1`, an argument for a parameter that is not lent). Natively a lent parameter held inline has no room of its own, the parameter is the address of the caller's words, and the result room of a call whose argument is the local that gets it is one of the function's own, since the callee does not copy what it reads.
-- **Size parameters.** A function with size parameters (`fnSizeParams`) takes them as its last parameters, and its locals have types such as `Array<Int, n>`. The validator and the executor run it as it is. For native code `MirHousekeeping.monomorphizeWith` (run first by `insertOwnership`) makes a copy of it for each list of constants that a call gives (`dot<3>`), with those parameters removed, the operands that read them the constants and the types' sizes replaced, and redirects the calls; the specifications and ghost statements are dropped, since they name the functions that are no longer there and only the validator reads them. A program with no function of the kind is left alone.
-- **Structs with sizes.** A struct with sizes is declared in `progGenerics` and is a struct of its own, named by its sizes (`Packet<4>`), in `progTypes` for each one the program mentions (`completeInstances`); in a function with sizes the name has a size parameter in it (`Packet<n>`), and `MirMono` gives the copy for 4 the name `Packet<4>` in every type, constructor and constant, then declares what the copies mention and drops the declarations that name a size parameter. The names are printed without the sizes (`Packet { ... }`), and `MirEval` takes the struct for its name without them, so the executor can run a function with sizes as it is.
-- **A Box of an array.** To the validator and the executor, `size`, `get`, `first`, `last` and `set` on a `Box<Array<T, N>>` or `Box<Array<T, ?>>` are the `ListOp`s of an array, and `ListOp NewBoxed n x` (`Array::boxed(n, x)`) and `Unsize` are the same value as the array they stand for, which is why the validator gives `NewBoxed` the contract of `NewArray` and treats `Unsize` like `MakeBox`. Native code has no Box of an array: `MirLists` makes each one a `List<T>` with as many elements as room, so those operations are those of a list, `NewBoxed` is a call of `listFilled`, `NewEmptyBoxed` one of `listNew` and `Unsize` the list as it is (see A list in native code). `ListOp Pop` takes the last element out of a list (before `MirLists` it is a list operation; after, a call of `listPop`). `ListOp NewEmptyBoxed` (`Array::empty()`) is the Box of an array of no elements: a null address and the count 0, so nothing is allocated.
+- **Size parameters.** A function with size parameters (`fnSizeParams`) takes them as its last parameters, and its locals have types such as `Array<Int, n>`. The validator checks it polymorphically. For native code `lib/mir/mono/` (run before ownership via `pass mono-ownership` / `pass mono-ownership-emit`) makes a copy of it for each list of constants that a call gives (`dot<3>`), with those parameters removed, the operands that read them the constants and the types' sizes replaced, and redirects the calls; the specifications and ghost statements are dropped, since they name the functions that are no longer there and only the validator reads them. A program with no function of the kind is left alone.
+- **Structs with sizes.** A struct with sizes is declared in `progGenerics` and is a struct of its own, named by its sizes (`Packet<4>`), in `progTypes` for each one the program mentions (`completeInstances`); in a function with sizes the name has a size parameter in it (`Packet<n>`), and `lib/mir/mono/` gives the copy for 4 the name `Packet<4>` in every type, constructor and constant, then declares what the copies mention and drops the declarations that name a size parameter. The names are printed without the sizes (`Packet { ... }`).
+- **A Box of an array.** `size`, `get`, `first`, `last` and `set` on a `Box<Array<T, N>>` operate on the array; `Box<Array<T, N>>` is an ordinary 8-byte `{ addr: Addr<Array<T, N>> }` struct, while `BoxSlice<T>` handles runtime-sized heap arrays backed by `List<T>` storage (`lib/std/core/types.tersus` and `lib/std/core/storage.tersus`; see Lists and Boxes in native code below). `ListOp NewEmptyBoxed` (`Array::empty()`) is a null address and count 0, so nothing is allocated.
 - **Bytes.** `TByte` is a type of the MIR (the checker's `Byte`): one word, held, copied and printed as an `Int`, and `ListOp ToByte [x]` and `ListOp FromByte [b]` (`toByte(x)` and `toInt(b)`) are the same value as their operand, `ToByte` with the contract that it is from 0 to 255. The validator adds `0 <= x < 256` to every local of type `TByte` (`withTypeFacts`, as it adds the size of an array), which is sound because only `ToByte` makes one and it asks for the range; `MirVerify` accepts a constant `CInt` from 0 to 255 where a `TByte` is wanted. Native code treats `TByte` as `TInt` everywhere (`llvmType`, `loadAt`, `storeAt`, `toWord`) with a descriptor of its own of the same kind.
-- **Output.** `ListOp WriteByte [b]` (`writeByte(b)`) writes the `Byte` `b` to the standard output and gives `b`: it is an operation on a Byte and not on a list, in `ListOp` because the validator gives every `ListOp` the contract of the builtin it stands for (`rvalueCall`), which for this one is `return = b`. The evaluator (`runProgramOutput`) collects the bytes and the emitter calls `tersus_writeByte` of the C runtime, which is `putchar`. `String::print` of `lib/std/string/string.tersus` is a loop of it. Nothing in the MIR is an effect otherwise: a call that is made for what it does is an `Assign` to a local that nothing reads.
-- **Arguments.** `ListOp ArgCount []` and `ListOp ArgByte [i, j]` give the arguments of the program: `MirEval.runProgramIn` takes them as the bytes of each (as characters from 0 to 255), and the emitter gives `@main` its `argc` and `argv` (`tersus_init` keeps them) and calls `tersus_argCount` and `tersus_argByte`. Like `ReadByte` they are in `readsWorldOp`, so `Mir.readersOfInput` counts a function that has one as a reader, which the validator does not treat as a function of its arguments.
-- **Files.** `ListOp PathByte`, `FileLoad`, `FileByte`, `StoreByte` and `FileStore` are the five operations that `String::readFile`, `fileSize` and `writeFile` of `lib/std/string/string.tersus` are made of: a path buffer, the file that was loaded last and the file being built, which the runtime keeps in C (`tersus_pathByte` and the others, over `fopen`) and `MirEval` keeps in its state `S` (with the files written so far, which `Outcome` gives and `Cli.runSourceFiles` returns for the CLI to write). The files a program can read in the interpreter are a function of the path (`RunEnv.envFile`: the real files for the CLI, a list in the tests). They are in `readsWorldOp`, like `ReadByte`.
-- **Addresses and permissions** (POINTERS.md). `TAddr T` and `TBlock T` are types of the MIR. `ListOp AddrNull`, `AddrOffset`, `AddrCast`, `AddrToInt`, `AddrFromInt`, `AddrAlloc`, `AddrGet`, `AddrWrite`, `AddrTake`, `AddrDropValue`, `AddrDropRange`, `AddrResize` and `AddrFree` are the operations on memory, given the permission as their last operand, which only the validator reads; the `Block` operations (`BlockNew`, `BlockTaken`, `BlockResized`, `BlockSplitLo`, `BlockSplitHi`, `BlockJoin`, `BlockAssume`, `BlockCast`, `Mir.ghostOp`) make a permission. A form that gives two things is two operations and a tuple (`Addr::alloc(n)` is `AddrAlloc` and `BlockNew`). The validator gives each the contract of its builtin (`StdLib`), and `AddrAlloc`, `AddrResize` and `BlockAssume` are in `readsWorldOp`, since each gives a new allocation. `MirMoves` checks that every permission is used exactly once, and `MirGhost.eraseGhosts` then takes the permissions out (their locals, parameters, fields and operands, and the `Block` operations), so the program that runs has the address operations without their last operand, and `AddrWrite`, `AddrDropValue` and `AddrDropRange` give `0`. `MirEval` keeps a heap (an address is a number), and native code an `i64`, with `tersus_addr_alloc`, `tersus_addr_resize`, `tersus_addr_free` and `tersus_drop_slots` of the runtime.
-- **Layout and fixed-width integers.** `TWord signed bits` is `I8`, `I16`, `I32`, `U16` or `U32`; `ListOp (Narrow signed bits) [x]` (`I32::from(x)` and the others) is `x` with the contract that it is in range, and `FromByte` (`toInt`) widens one. The validator knows the range of every local of such a type, as of a `Byte`. Native code lays values out as C does (`Mir.layoutOf`, `Mir.fieldOffsets`): a number is an `i64` in a register and its own width in memory, a `Bool` and a `Byte` one byte, a struct its fields at aligned offsets, an enum a `U32` tag and its variant; `slotsOf` is the 8-byte words of room a value takes in a frame.
-- **Standard error.** `ListOp WriteError [b]` (`writeError(b)`) is `WriteByte` on the standard error: the evaluator keeps a second stream (`Written`, `runProgramStreams`), and the emitter calls `tersus_writeError` of the C runtime (`fputc` to `stderr`).
-- **Input.** `ListOp ReadByte []` (`readByte()`) is the next byte of the standard input, or -1: an operation with no operand, which the validator gives the contract of the builtin (`return >= -1` and `return < 256`) and nothing else. The evaluator (`runProgramWith`) is a function of the input that is left, so it reads the stream as the program asks (`E` threads it with the output), and the emitter calls `tersus_readByte`, which is `getchar`. `String::read` and `String::readLine` of `lib/std/string/string.tersus` are loops of it with a limit. The validator does not treat a call of a function that reads (`Mir.readersOfInput`: one with a `ReadByte`, or that names one that has, as a callee or as a value) as a function of its arguments: `applyCall` leaves out the fact `result = f(args)` and the result evaluated from known arguments (`fnReads`), since two calls would otherwise be the same value, and a proof may not call it.
+- **Output.** `ListOp WriteByte [b]` (`writeByte(b)`) writes the `Byte` `b` to the standard output and gives `b`: it is an operation on a Byte and not on a list, in `ListOp` because the validator gives every `ListOp` the contract of the builtin it stands for, which for this one is `return = b`. The emitter calls `@tersus_writeByte` in the freestanding runtime (`lib/std/sys/runtime.tersus`). `String::print` of `lib/std/string/string.tersus` is a loop of it. Nothing in the MIR is an effect otherwise: a call that is made for what it does is an `Assign` to a local that nothing reads.
+- **Arguments.** `ListOp ArgCount []` and `ListOp ArgByte [i, j]` give the arguments of the program: the emitter calls `@tersus_argCount` and `@tersus_argByte` in the freestanding runtime. Like `ReadByte` they are world-reading intrinsics (`isWorldReaderIntrinsic`), so the validator does not treat a function that calls them as a pure function of its arguments.
+- **Files.** `ListOp PathByte`, `FileLoad`, `FileByte`, `StoreByte` and `FileStore` are the five operations that `String::readFile`, `fileSize` and `writeFile` of `lib/std/string/string.tersus` are made of: a path buffer, the file that was loaded last and the file being built, handled by the freestanding runtime (`@tersus_pathByte` and the others). They are world-reading intrinsics, like `ReadByte`.
+- **Addresses and permissions** (POINTERS.md). `TAddr T` and `TBlock T` are types of the MIR. `ListOp AddrNull`, `AddrOffset`, `AddrCast`, `AddrToInt`, `AddrFromInt`, `AddrAlloc`, `AddrGet`, `AddrWrite`, `AddrTake`, `AddrDropValue`, `AddrDropRange`, `AddrResize` and `AddrFree` are the operations on memory, given the permission as their last operand, which only the validator reads; the `Block` operations (`BlockNew`, `BlockTaken`, `BlockResized`, `BlockSplitLo`, `BlockSplitHi`, `BlockJoin`, `BlockAssume`, `BlockCast`, `isGhostIntrinsic`) make a permission. A form that gives two things is two operations and a tuple (`Addr::alloc(n)` is `AddrAlloc` and `BlockNew`). `AddrAlloc`, `AddrResize` and `BlockAssume` are world-reading intrinsics, since each gives a new allocation. `lib/mir/moves/` checks that every permission is used exactly once, and `lib/mir/erase/` then takes the permissions out (their locals, parameters, fields and operands, and the `Block` operations), so the program that runs has the address operations without their last operand, and `AddrWrite`, `AddrDropValue` and `AddrDropRange` give `0`. Native code lowers `Addr<T>` directly as LLVM `ptr`, with `@tersus_addr_alloc`, `@tersus_addr_resize`, `@tersus_addr_free` and `droprange.*` helpers.
+- **Layout and fixed-width integers.** `TWord signed bits` is `I8`, `I16`, `I32`, `U16` or `U32`; `ListOp (Narrow signed bits) [x]` (`I32::from(x)` and the others) is `x` with the contract that it is in range, and `FromByte` (`toInt`) widens one. The validator knows the range of every local of such a type, as of a `Byte`. Native code lays values out as C does (`lib/mir/abi/layout.tersus`): a number is an `i64` in a register and its own width in memory, a `Bool` and a `Byte` one byte, a struct its fields at aligned offsets, an enum a `U32` tag and its variant; `slotsOf` is the 8-byte words of room a value takes in a frame.
+- **Standard error.** `ListOp WriteError [b]` (`writeError(b)`) is `WriteByte` on the standard error: the emitter calls `@tersus_writeError` of the freestanding runtime.
+- **Input.** `ListOp ReadByte []` (`readByte()`) is the next byte of the standard input, or -1: an operation with no operand, which the validator gives the contract `return >= -1` and `return < 256` and nothing else, and the emitter calls `@tersus_readByte`. `String::read` and `String::readLine` of `lib/std/string/string.tersus` are loops of it with a limit. The validator does not treat a call of a function that reads (`isWorldReaderIntrinsic`: one with a `ReadByte`, or that names one that has, as a callee or as a value) as a function of its arguments: `applyCall` leaves out the fact `result = f(args)` and the result evaluated from known arguments (`fnReads`), since two calls would otherwise be the same value, and a proof may not call it.
 - **Lists and Boxes in native code (Phase 6b + Phase 9 + Phase 10 + Phase 14: definition-backed storage roles & exact physical layouts).** `List<T, A>` (`@lang("list_literal") @model(sequence)`) and `Box<T, A>` (`@lang("box") @model(box)`) are ordinary `Type::TNamed` structs throughout elaboration, validation, erasure, monomorphization, ownership, optimization, verification, and LLVM emission; `lib/mir/lists/`, `extractNativeStorage`, `isStorageList*`/`isStorageBox*`, `isListStruct`/`isBoxStruct`, `isListLayoutStruct`, retired unsized `Box<Array<T>>` 24-byte layout overrides and `cloneBoxedArray`/`wireUnsized`/`wirePhysical` branches, and `ProgramMeta.{listName,boxName,listDefId,boxDefId}` are deleted. Empty `[]` lowers directly to `@model(seqNew)`; non-empty scalar constant lists (including string byte literals) lower to `ListOp StaticList [Const (CArray ...)]` (requiring a verified `StorageRole::Sequence` struct with `@model(sequence)` or `@lang("list_literal")` and exact runtime fields `(Addr<T>, Int, Int)`, emitted as a read-only `{ ptr @.cK, i64 N, i64 0 }` header or copied into owned storage when mutated); dynamic `[a, b, c]` lowers to `@model(seqNew)` + `@model(seqPush)`; `size`/`get`/`first`/`last`/`push`/`set`/`pop`/`replace` lower directly to calls to their `@model(...)` functions in `lib/std/core/storage.tersus`, while `Box::new`/`Box::unbox` (`@model(boxNew)`/`@model(boxUnbox)` on `Box<T, A>` in `lib/std/core/types.tersus`) and `List::extend`/`List::sliceCopy` (delegating to `@model(seqExtend)`/`@model(seqSliceCopy)` in `lib/std/core/storage.tersus`) resolve as ordinary stdlib associated functions; and sized `Box<Array<T, N>>` is an ordinary 8-byte `{ addr: Addr<Array<T, N>> }` struct (`BoxSlice<T>` handles runtime-sized heap arrays). In `validate-self`, `std::core` storage (discovered by `@model(...)` attribute in `compiler/proof/proof.tersus::extractModelStorage`) is physically verified against its `Addr`/`Block` invariants, while callers validate against the abstract sequence/box model via the `@model(...)` bridge in `lib/mir/encode/` (which collects all `@model(box)` `@lang("deref")` impls in `StorageInfo.boxDerefFns`). Across `lib/mir/{reader,verify,emit,opt,ownership,moves}/`, trusted storage roles (`StorageRole::Sequence` = `@model(sequence)`/`@lang("list_literal")` with exact `(Addr<T>, Int, Int)` runtime fields; `StorageRole::Box` = `@model(box)`/`@lang("box")` with exact `(Addr<T>)` runtime field, cached in `emit::types::Storage`) are strictly separated from ordinary single-`Addr<T>` `Deref` wrappers: ordinary `Deref` + `Drop` wrappers retain deref projection over concrete instantiated declarations (including allocator region, with no unchecked first-type-argument fallback) without bypassing `Drop` or gaining container cloning/freeing privileges, automatic pointee printing applies to verified `@model(box)` storage only (ordinary `Deref` wrappers print as structs), and arbitrary address-bearing structs cannot grant indexing. In `lib/mir/mono/mono.tersus`, implicit-region normalization registers normalized canonical `DefId`s before deduplication from each source declaration's verified `originDef` root, preserving existing same-origin `DefEntry` metadata verbatim and refusing conflicting origins.
 - **Descriptors.** The runtime prints values by the descriptor of their type: a constant global `@"type.List<Int>"` of `{ kind, aux }` for each type the program uses (and each type inside it, so a type that contains itself is there once): `aux` is the descriptor of the elements of a list, or the variants of a struct or an enum (each with its name, written `Enum::Variant`, and the names and descriptors of its fields). Equality (`Compare Eq` and `NotEq`, structural) and the printing of the result are then written once, in C, and print a value as `renderMirValue` does. A value of a variant (`TVariant`) has the descriptor of its enum. Step 4 adds how to free a value of the type.
 - **Memory** is managed by ownership, decided on the MIR (see Ownership): nothing is counted at run time, and a value is freed when its owner lets go of it.
 - **Arithmetic.** `Add`, `Sub` and `Mul` are `llvm.s{add,sub,mul}.with.overflow.i64` followed by a branch to the function's `overflow` block, which calls `tersus_overflow` (the message `Evaluation failed: Integer overflow` and exit status 1 of `tersus run`). `Div` rounds down, where `sdiv` truncates, so it subtracts 1 from the quotient when the remainder is not 0 and has the other sign than the divisor, and the one quotient that does not fit (the smallest `Int` divided by -1) goes to the overflow block. `Mod` takes the sign of the divisor, with `srem` by 1 in place of -1, which `srem` leaves undefined for the smallest `Int`, and the result 0 that follows.
 - **Contracts are not checked.** A divisor that is not 0, an index in range, a list that is not empty are what validation proved, and the operations assume them as `unreachable` would (`sdiv` by 0 is undefined in LLVM). A bug in the validator is undefined behaviour in native code, where `tersus run` reports it. Overflow is the one trap, since nothing proves it cannot happen.
-- **Tests.** `TestNative` builds programs and compares what the executable prints, and its exit status, with `tersus eval` (including indirect calls through plain or contracted function types); the builds pass without clang.
+- **Tests.** `./tersus test tests/corpus` and `tests/integration/*.tersus` validate, build, and run programs natively (including indirect calls through plain or contracted function types, freestanding checked-allocator runs, and ELF audits).
 
 ## Native monomorphization
 
@@ -303,7 +293,7 @@ The Tersus emitter (`lib/mir/emit/`) lowers the owned MIR to LLVM IR as text; `t
 It keeps canonical declaration and selector keys distinct from ordinary
 function-argument rendering, substitutes types and sizes, follows reachable
 calls and instantiates implicit Drop functions. Final-name collisions follow
-the Haskell structural-key precedence.
+deterministic structural-key precedence.
 
 Without a generic function, the pass preserves the complete original program.
 Otherwise it removes function specifications and ghosts, completes erased
@@ -312,9 +302,8 @@ generic, bounded and instance metadata survive. This is separate from
 validation specialization, which keeps contracts and ghost statements.
 
 The emitter's `pass mono` entry reads strict, EOF-exact proof MIR. The published
-matching seed runs this pass during cold builds; linking and pruning use
-the native `Link` transport. `TestMirMono` compares canonical raw bytes on raw and
-pre-native-stage inputs, and the current host-validator group proves the pass.
+matching seed (`bootstrap/tersus.sha256`) runs this pass during cold builds;
+linking and pruning use `lib/mir/link/` and `lib/mir/reachability/`.
 
 Validation runs proof encoding and serialization solely in the emitter via
 `pass validation-encode` (when no generic functions are present) or
@@ -323,11 +312,8 @@ process, retaining permission fields, contracts, ghosts, and the original
 generic templates before encoding in `lib/mir/encode/`). Obligation notes for
 refused checks are computed on demand via `pass validation-note` and
 `pass validation-mono-note`. The former Haskell encoder in `SelfHostedMir.hs`
-is retired; `SelfHostedMir.hs` retains only the shared MIR view helpers,
-`deserializeWireFunction`, and the interpreted validator test entry points
-backed by the native encoder. `pass validation-mono` and `MirMono` remain for
-standalone validation-mono parity tests (`TestMirValidationMono`), while
-`TestMirEncodeCore` exercises the native encoder and probes directly.
+and its test harnesses are retired; `pass validation-mono` remains available
+for standalone validation-mono checks.
 
 ## Moves
 
@@ -351,69 +337,48 @@ checker uses its per-statement live-after sets and block live-out sets. The
 validation encoder uses the same solver, but collects proof, contract, and
 held-reference uses in `lib/mir/encode/analysis.tersus` before solving.
 
-`lib/std/lists/lists.tersus` and `lib/std/box/box.tersus` are compiler-owned module units,
-lowered with the same move and loan checks as other modules. Imported
-signature stubs remain present during those checks, then leave the unit.
+`lib/std/core/types.tersus` and `lib/std/core/storage.tersus` are ordinary
+`std::core` module units, lowered with the same move and loan checks as other
+modules. Imported signature stubs remain present during those checks, then
+leave the unit.
 
 ## Ownership
 
 The production transformations are `insertOwnership` and `expandRefWrites` in
-`lib/mir/ownership/`, hosted by `MirHousekeeping`. The order is ghost
-erasure, reference-write expansion, list lowering, native monomorphization,
-Tersus ownership, verification, then emission. The
-operand-role classification move checking uses is in `MirMoves`; the heap
-model of `TestOwnership` has its own drop classification.
+`lib/mir/ownership/`, dispatched by `compiler/backend/` through
+`lib/mir/emit/emit.tersus` (`pass expand`, `pass ownership`, `pass mono-ownership`,
+`pass mono-ownership-emit`, and fused direct E0 passes). The order is validation,
+ghost erasure (`lib/mir/erase/`), reference-write expansion (`lib/mir/ownership/refwrites.tersus`),
+native monomorphization (`lib/mir/mono/`), ownership (`lib/mir/ownership/rewrite.tersus`),
+verification (`lib/mir/verify/`), post-ownership optimization (`lib/mir/opt/`),
+and LLVM IR emission (`lib/mir/emit/`, with post-opt verification available under `replay-check-opt`).
 
-The host retains metadata outside the runtime data: generic struct templates,
-struct invariants, function specifications and full ghost statements. For each
-pass, `MirOwnershipData` replaces ghosts with globally unique numbered markers,
-and MIR v2 carries them as `ghost N`. The returned marker must occur exactly
-once in its original function, including after block splitting. Missing,
-duplicate, unrecognized or unnumbered markers are errors, as are changed
-original local declarations, function headers, type declarations or function
-sets. Original block IDs are retained so loop specifications keep valid
-references. Uncalled Drop/Clone implementations are not pruned at this boundary.
-`forNative` still removes proof metadata only for emitter data.
+The emitter retains metadata outside the runtime data when running staged passes:
+generic struct templates, struct invariants, function specifications and full
+ghost statements. For MIR v2 passes, ghosts are carried as numbered markers
+(`ghost N`) that must occur exactly once in their original function, including
+after block splitting. Missing, duplicate, unrecognized or unnumbered markers are
+errors, as are changed original local declarations, function headers, type
+declarations or function sets. Original block IDs are retained so loop
+specifications keep valid references. Uncalled Drop/Clone implementations are not
+pruned at this boundary.
 
-`monomorphizeOwnershipWith` fuses adjacent Mono and ownership calls only when
-functions are generic. Its `pass mono-ownership` request carries strict proof MIR;
-the native entry specializes it and feeds the existing ownership reader token
-records without another text round trip. It returns the specialized proof MIR and
-owned MIR2 receipts, both consumed by the host, so `restoreOwnership` remains
-the metadata authority. A program without generic functions still uses the
-original MIR2 ownership request and need not serialize its proof AST as proof MIR.
-The separate `pass mono` and `pass ownership` entries remain available for
-staged comparisons. Expansion and list lowering stay before both passes.
+`pass mono-ownership` fuses adjacent Mono and ownership calls when functions are
+generic: the native entry specializes strict proof MIR and feeds the ownership pass
+directly without another text round trip. A program without generic functions can
+run `pass ownership` directly on MIR2, and `pass mono-ownership-emit` / fused
+direct E0 passes run monomorphization, ownership, verification, optimization, and
+LLVM IR emission in one step. The separate `pass mono` and `pass ownership`
+entries remain available for staged checks and pass replay (`./tersus replay-pass`).
 
-The emitter executable includes the ownership request dispatcher. The pinned
-stage-0 seed runs reference-write expansion and ownership on every program the
-host builds for itself (the emitter, checker, eraser, parser and validator) and
-emits the emitter to build stage 1. Stage 1 emits the other tools and runs the
-passes for user programs. Ownership has no interpreted cold path;
-only the recursive erasure of the List/Box library runs the eraser interpreted
-while the tools are built. Build or
-pass failures return `Error`; there is no Haskell ownership pass to fall back to.
-`TestOwnership` runs the owned MIR of the corpus, made in the order native code
-is made in, on the independent heap model against the executor;
-`TestMirOwnership` does so for the programs that make references and have no
-arrays or blocks, with the passes run before list lowering, and testNative runs
-them natively (reference-write fixes included). `TestMirOwnership` also covers transport,
-symbolic pre-mono inputs and protocol refusals; `testOwnershipMetadata` isolates
-pure metadata checks. `testOwnershipInterpreted` runs the emitter's source in the
-interpreter on MIR fixtures and requires the owned MIR the native tool writes, or
-a clean run on the heap model. The heap-model MIR fixtures are also owned by the
-production emitter, built with the runtime's memory checks and run under
-valgrind; their callees take a reference parameter by value there, because the
-native MIR checker gives a lent parameter the type of its referent. Two of them
-(a view lent to a callee that writes its source, a borrowed view whose source is
-replaced) are patterns the move checker now refuses in source, which a test
-asserts. Lowered fixtures name a list or a Box as its declared struct, and paired
-controls require the same ownership from the older `list`/`box` tokens.
+The unified `tersus` binary (`bootstrap/tersus.sha256`) embeds the emitter unit
+(`E0`) with these pass dispatchers; there is no Haskell ownership pass or
+interpreted fallback.
 An update parameter (`fn f(xs: &mut List<Int>)`) is a borrowed value local in
 MIR, so `*xs = v` expands to an assignment of `xs`; native code stores over the
 caller's place, so the pass frees what it held first, as for a reference write.
 
-Native code frees what a program makes and changes lists in place, so `MirHousekeeping.insertOwnership` (run by `emitProgram`, after validation, and printed by `tersus owned`) rewrites the MIR to say who owns every value that has something to free: a list, a `Box`, and a struct, an enum or an array that holds one (`needsDrop`). A value that owns nothing (a number, and a struct, an enum or an array of them) is plain, and is copied where it is wanted. The result still means the same thing: `MirEval` runs it and gives the same answers, with `Move` as a `Copy`, `CopyOf` as a `Use`, and `Drop` as nothing.
+Native code frees what a program makes and changes lists in place, so `lib/mir/ownership/` (printed by `./tersus owned`) rewrites the MIR to say who owns every value that has something to free: a list, a `Box`, and a struct, an enum or an array that holds one (`needsDrop`). A value that owns nothing (a number, and a struct, an enum or an array of them) is plain, and is copied where it is wanted.
 
 **The invariant** is that what a value owns (a list or a `Box`, which are on the heap) has exactly one owner: a local, a word of another value (a field, or an element of a list), or a temporary on its way somewhere. So the heap is a forest, a value is freed with what is in it, a copy is a deep copy that shares nothing, and `push` and `set` may change the list they are given when it is theirs. A struct or an enum that holds one is held inline and owns it through its words, so it is moved, copied and dropped like a list: a `Move` copies the words to where they go (what they leave behind is never read or dropped again), `CopyOf` is a deep copy, and a `Drop` frees what the words own. Where a value is wanted by two the program has to say so (`clone`, see Moves), and the pass makes that copy where `CopyOf` is; it still clones a part of a value that is read and then not used before the whole changes (a view that cannot look at the value in place), which a program cannot see.
 
@@ -434,11 +399,11 @@ A local is dropped before an assignment or call overwrites a value it still owns
 
 **Borrowed places stay live through the reference's last use.** The ownership pass carries loan origins across the control-flow graph, including reborrows, reference copies and calls with `from` results. A read through a reference keeps its owner or top-level field live, so an earlier read cannot take that field out. A call that replaces an owner while reading a reference to it writes into a temporary and drops the old owner only after the call returns. Reassigning a reference replaces its old origins; joins keep the possible origins from each path.
 
-**Box payload borrows use the existing place and slot representations.** Before native storage lowering, `&b` has type `&Box<T>` and `&*b` has type `&T`; both refer to the same logical Box place because the interpreter and source validator treat a Box as its contents. The verifier recognizes a named source Box's matching ghost `blk` declaration when its requested reference target is exactly the payload, normalizing only one level. Erased native handles have no such declaration and require explicit slot steps. `MirLists` uses that target type to distinguish them and appends the existing slot-zero index step only for the payload borrow. Native code follows the Box address without taking its value or freeing its room. Stable `clone(Box::unbox(place))` calls to lent Clone implementations borrow non-array payloads, while a terminal Box field is lent as a Box. Sized boxed arrays retain whole-array materialization because their native List storage has element slots rather than one inline-array slot. The child's Clone returns an owned value, which is moved into fresh Box storage; the temporary loan keeps the original owner live through the call and does not own the result. Consuming `Unbox` is unchanged.
+**Box payload borrows use the existing place and slot representations.** `&b` has type `&Box<T>` and `&*b` has type `&T` (through `Box<T>`'s `Deref` impl in `lib/std/core/types.tersus` via `Addr::getRef(self.addr, 0, self.blk)`). The verifier recognizes a named source Box's matching ghost `blk` declaration when its requested reference target is exactly the payload, normalizing only one level. Erased native handles have no such declaration and require explicit slot steps. Native code follows the Box address without taking its value or freeing its room. Stable `clone(Box::unbox(place))` calls to lent Clone implementations borrow non-array payloads, while a terminal Box field is lent as a Box. The child's Clone returns an owned value, which is moved into fresh Box storage; the temporary loan keeps the original owner live through the call and does not own the result. Consuming `Unbox` is unchanged.
 
 **What this costs.** Borrowed parameters avoid copies of their referents. Last-use moves and undisturbed peeks also avoid copies; a clone or a view that must survive a mutation needs independent storage.
 
-**How it is checked.** `TestOwnership` runs the owned MIR on a model of the heap that fails on a value used after it is moved from or freed, freed twice, looked at after it changed, changed in place while another place holds it, or left on the heap when the program ends, and compares the answer with the executor's. It runs every example and every program of the native tests, and the model is shown to catch the mistakes it exists for (MIR written by hand with each). `TestNative` builds every program with `-DTERSUS_CHECK`, which makes the runtime record each block (a block that is freed twice or left at the end is an error, and one that is freed is filled with 0xDD and kept so that a use of it reads that), and runs some of them under valgrind as well. When this was written, a generator of random programs over lists, nested lists, structs and enums (a script that is not in the repository) found no difference on the model or natively.
+**How it is checked.** `./tersus --freestanding-checked run` links the checked freestanding runtime allocator (recording each live block, filling freed memory with `0xDD`, and failing on double-free or leak), exercised across `tests/corpus/*.tests` and `tests/integration/*.tersus`.
 
 ## The MIR as data
 
@@ -494,9 +459,9 @@ uses zero-sized `Block` and unwraps `Uninit`; the verifier retains its legacy
 24-byte List and Box-of-array layout; the eraser combines those rules before
 removing permissions. Their field layouts call those local rules.
 
-`tersus mir --data <file>` prints the MIR that native code is made from (the owned MIR of the Ownership section) as text that a program can read, and `MirData` reads and writes it (`readProgram (writeProgram p) = Ok (forNative p)`, for every example and every program of the native tests: `TestMirData`). It is what the lowering to LLVM IR written in Tersus is given (`STEP31.md`), and the emitter gives the same IR for the program read back from the data as for the program (`TestMirEmit`), so the data is all that the code made needs. Only what the emitter uses is in it: the ghost statements, the contracts and loop invariants, the structs with sizes and the invariants of structs are left out (`forNative`), since the validator is done with them and monomorphization has made their copies.
+`./tersus mir <file>` and `./tersus owned <file>` both run `lowerToOwnedMir1` and print the ownership-annotated MIR1 (`tersus-mir 1`) that native code is made from (while `./tersus mir --ghost-data <file>` prints pre-erasure linked proof MIR, `tersus-mir 4`). Only what the emitter uses is in MIR1: the ghost statements, the contracts and loop invariants, the structs with sizes and the invariants of structs are left out, since the validator is done with them and monomorphization has made their copies.
 
-The shared MIR record declarations and parsers are in `lib/mir/reader/reader.tersus`; the normalizing writer is in `lib/mir/writer/writer.tersus`. `lib/mir/mir_reader/mir_reader.tersus` imports both and reads/writes version 1. The writer also exports `printProgramWithGhosts` for version 2, retaining numbered ghost IDs, and `printProgramAsRead`, which the eraser writes version 1 with: a list or a Box read from the `list` or `box` token of older data is written with that token again (`printTypeWith` of `data::codec::codec`), where the other entries write every list and Box as its named struct. `tersus mir --data p.tersus | tersus run lib/mir/mir_reader/mir_reader.tersus` prints the data again, byte for byte (`TestMirReader` does it natively for every example, every program of the native tests, and for the reader's own data, and has it refuse the texts that are not the data of a program). It reads the file that the writer of `MirData` makes: the types, then the functions, then `main`, a record to a line, and it stops at the first empty line. `lib/mir/emit/emit.tersus` is the lowering to LLVM IR written with that reader; it writes all of the IR of the program (`TestMirEmit`), and with the arguments `outline` and `bodies` the declarations with the descriptors and the entry point, and the code of each function.
+The shared MIR1/2 record declarations and parsers live in `lib/mir/reader/reader.tersus`; the normalizing writer lives in `lib/mir/writer/writer.tersus` (`printProgram` for version 1, `printProgramWithGhosts` for version 2 retaining numbered ghost IDs, and `printProgramAsRead` for `lib/mir/erase/`). `lib/mir/emit/emit.tersus` is the sole executable entry of `lib/mir/`, dispatching both the LLVM IR emitter and all MIR passes (the former standalone `mir_reader`, `mir_verify`, and `mir_erase` entry programs have been removed). The format writes the types, then the functions, then `main`, one record per line, stopping at the first empty line.
 
 The first line is `tersus-mir 1`. Every other line is a record of words and numbers separated by one space, with names in quotes (the UTF-8 bytes of the name; printable ASCII as it is, and the others, `"` and `\` as `\xHH`), so the text is ASCII and a reader needs only a line, its words and its numbers. The order of the records is that of the maps they were in, which the emitter keeps: the types (`struct` and `enum`) by name, the functions by name, then `main`. A function is its `function` (or `main`) line, its `fnmeta` line (`fnmeta kind <FnKindWord> span <line> <col> extern none|some "<sym>" flags <generic:0|1> <covered:0|1> attrs <N> [<"name"> (none|str <"arg">|ident <"arg">)]* [opaque <K> <id>*] [dispatch <M> <"target">*]`), a `local` line (`local <id> <kindWord> none|some "<name>" <Type>`) for each local, a `block` line for each block followed by its statements and the line of its terminator, and `end`:
 
@@ -530,18 +495,15 @@ named `List` and `Box`. The emitter written in Tersus and its ownership passes r
 
 ### Version 4: a lowered unit
 
-`MirData.writeLowered` and `MirData.readLowered` (`readLoweredBytes` for the
-lines of a response as bytes) write and read a whole module as lowering gives
-it, `Mir.Lowered`: the program before `MirMoves.finishLowered` completes its
-instances, checks its moves, takes out its source positions and drops the
-stubs of imported functions and of the copies it names, with the sets the check
-of moves needs and what the host takes from the module's statements. A program
-lowered on its own (a statement list) is the whole program, so
-`Lowering.finishProgram` also makes its copies (`pass link` `copies`); a module's are
-made when the program is linked. It is the contract of the lowering written in
-Tersus (`REPLACING_HASKELL.md`, "MIR lowering in Tersus"), which the host will
-finish with the same code. The elaborator written in Tersus writes it in the
-`mir` section of its answer (`AST_DATA.md`). The compiler and emitter workers
+`lib/elaborate/lowerout.tersus` writes and `lib/mir/full/` reads/writes a whole
+module as lowering gives it (`tersus-mir 4`): the program before
+`lib/mir/moves/` (`pass finish-lowered`) completes its instances, checks its
+moves, takes out its source positions and drops the stubs of imported functions
+and of the copies it names, with the sets the check of moves needs and what the
+compiler driver takes from the module's statements. Single-unit programs finish
+copies via `pass link copies`; multi-unit packages link and instantiate copies
+through `lib/mir/link/` (`merge-copies`). `lib/elaborate/` emits proof MIR directly
+in its frontend answer (`AST_DATA.md`). The compiler and emitter workers
 use the same proof-MIR schema for framed pass requests and receipts.
 
 Version 4 keeps the type, operand, constant, rvalue, statement and terminator
@@ -678,42 +640,42 @@ of small programs against fixed text; and checks the refusals.
 
 ## The mir package
 
-`lib/mir/` is a package (package name `mir`) whose four entry programs share one MIR reader. The round-trip reader, the eraser and the ownership passes share the declarations-only `writer` module; its `printProgramWithGhosts` preserves ghost IDs in MIR v2. The emitter imports the ownership request dispatcher as well as its LLVM lowering files. The checker, eraser and emitter also import `support` for phase-neutral metadata. Only the selected entry file runs; sibling files and the ownership module contain declarations. Full layouts stay local. The eraser writes with the shared writer too (`printProgramAsRead` keeps the `list` and `box` tokens of older data).
+`lib/mir/` is a self-hosted 21-module package (package name `mir`) with one executable entry, `lib/mir/emit/emit.tersus` (`e1_`, `@__tersus_unit_emitter` inside the unified `tersus` binary, pinned by `bootstrap/tersus.sha256`). All other 20 modules are declarations-only libraries imported by `emit.tersus` and by each other. The former standalone entry programs (`mir_reader`, `mir_verify`, `mir_erase`) and the retired `lib/mir/lists/` pass have been removed: verification (`lib/mir/verify/`) and ghost erasure (`lib/mir/erase/`) dispatch directly through `emit.tersus` (`pass verify`, `pass erase`, and fused pipeline passes), and `List<T, A>`/`Box<T, A>` lower directly during elaboration to `@model(...)` functions in `lib/std/core/storage.tersus`.
 
-| Entry | What it does | With no input |
-| --- | --- | --- |
-| `mir/mir_reader/mir_reader.tersus` | The MIR as data, read and written by a program (step 31, `STEP31.md`): the types of the MIR as enums and structs, a tokenizer, a parser for each of them in the style of the emitter to come (a `Parsed<T>` of the value, the index after it and whether it could be read; every index proved in range) and a writer. It reads the MIR as data from the standard input (the host feeds it what `tersus mir --data` prints, and programs before their ghosts are erased too) and writes the same text; it is made to read its own data too (the largest input, 22,000 lines) | returns `1` with no input (it says on the standard error that the input is not the MIR as data) |
-| `mir/mir_verify/mir_verify.tersus` | The MIR as data, checked by a program (REPLACING_HASKELL.md target 3): the shared reader of the package, then the MIR well-formedness and type checks the host runs on every program (through `MirHousekeeping`) (every block a jump names is there, every local and function used is declared, and the types of statements, switches and calls), with its own phase-specific full layout rules and the shared primitive layout helpers. It reads the MIR as data from the standard input (the host feeds it what `tersus mir --data` prints, and programs before their ghosts are erased too) and writes `OK` for a well formed program; for one that is not it says why on the standard error and returns `1`. What erases ghosts is not checked: the data has none left to erase | returns `1` with no input (it says on the standard error that the input is not the MIR as data) |
-| `mir/mir_erase/mir_erase.tersus` | The ghosts of a program, erased by a program (REPLACING_HASKELL.md target 3): the shared reader of the package read as version 2 of the data (`tersus mir --ghost-data`: the types `block T` and `uninit T`, the statements `ghost` and `dissolve L`), then the ghost erasure the host runs on every program (through `MirHousekeeping`): the permissions out, each `Uninit<T>` made a `T`, and the refusal of the `Block::cast`s whose slots do not lay out alike. It reads the program before its ghosts are erased from the standard input and writes it as version 1 of the data, as `tersus mir --data` writes it | returns `1` with no input (it says on the standard error that the input is not the MIR as data) |
-| `mir/emit/emit.tersus` | The lowering from the MIR to LLVM IR written in Tersus (step 31, `STEP31.md`), first part: it reads `tersus mir --data` from the standard input (with the shared reader of the package) and writes all of the IR of the program for every example and program of the native tests; for the argument `outline` the declarations of the runtime, the descriptors of the types and the entry point, and for `bodies` the code of each function. It is the compiler's only emitter: `build`, `run` and `llvm` use it, and its compiled emitter unit (`e1_`, `@__tersus_unit_emitter`) is combined with the compiler and frontend units into the unified bootstrap seed `tersus.ll` (`bootstrap/tersus.sha256`). Written as the Haskell emitter it replaced was, with its local `String::then` for the long strings it builds (a `concat` that promises nothing, which keeps the time to validate down) | returns `1` with no input |
-
-```
-stack run tersus-exe -- eval lib/mir/mir_reader/mir_reader.tersus   # with MIR data on stdin, writes it again
-stack run tersus-exe -- check lib/mir/emit/emit.tersus              # prints OK
+```sh
+./tersus check lib/mir/emit/emit.tersus       # validate the emitter package
+./tersus mir examples/hello.tersus            # print validated MIR
+./tersus owned examples/hello.tersus          # print ownership-annotated MIR1
+./tersus llvm examples/hello.tersus           # print validated LLVM IR
 ```
 
-| File | Contents |
+| Module | Files & Contents |
 | --- | --- |
-| `mir/reader/reader.tersus` | The MIR record types and parsers; imports the common token and type codec (`programAt` for version 1, `ghostProgramAt` for version 2 with `ghost`/`dissolve`). It declares only, and runs nothing |
-| `mir/support/support.tersus` | Shared declaration lookup, variant ownership, array classification, primitive layout results, type/name rendering and LLVM escaping. Owns its result records and Clone impls; reuses the codec's `catStrings` for text construction. Imports the codec and reader; full layouts and wire writers are not shared |
-| `mir/writer/writer.tersus` | Shared normalizing writer. `printProgram` writes MIR v1; `printProgramWithGhosts` writes MIR v2 with `ghost N` identities; `printProgramAsRead` writes MIR v1 with the `list` and `box` tokens of older data kept (the eraser's output). Structural type/size arguments and function metadata are retained |
-| `mir/ownership/ownership.tersus` | Declarations-only request dispatcher imported by the emitter. `pass ownership` or `pass expand` followed by MIR v2 produces MIR v2. `isOwnershipRequest` and `runOwnership` dispatch to the algorithms in `rewrite` and `refwrites`; `common`, `analysis` and `drops` provide their shared data and analyses. The host retains metadata sidecars; native monomorphization runs first through the full proof MIR codec |
-| `mir/opt/opt.tersus` | Post-ownership, pre-emit MIR v1 optimizer (`pass optimize` and the start of `mir::emit::assembly::irWithOpts`): CFG simplification and drop-block coalescing (`cfg.tersus`), pure-memory early temporary drops (`earlydrop.tersus`), copy/move/clone/literal elision (`copies.tersus`), interprocedural `fnBorrowed` inference and small-function / trait-wrapper inlining (`inline.tersus`), and interprocedural + CFG interval/range arithmetic optimization (`arith.tersus`), sharing index and general fixpoint pure-drop helpers in `common.tersus` |
-| `mir/mir_reader/mir_reader.tersus` | The round-trip entry: imports the shared reader and writer |
-| `mir/emit/emit.tersus` | Emitter entry and request dispatch. The sibling `assembly.tersus` runs `mir::opt::opt::optimizeProgram` before lowering MIR v1 to LLVM IR. The entry parses structured `EmitOpts` (`symbol-prefix`/`--symbol-prefix`, `entry-symbol`/`--entry-symbol`, `external-rt-state`/`--external-rt-state`, `no-decls`/`--no-decls`, `runtime-unit`/`--runtime-unit`) and optionally writes the `hosted: Bool` metadata (`with-meta`/`--meta`, derived from `DefKind::ExternFn` / `FnKind::ExternFn`). It dispatches `pass emit`, `pass optimize`, `pass verify`, `pass erase`, `pass ownership`, `pass expand`, and `pass ownership-emit` over MIR v1/v2, and runs `pass mono`, `pass mono-ownership`, `pass mono-ownership-emit`, `pass prune-expand`, `pass validation-mono`, `pass validation-encode`, `pass validation-mono-encode`, `pass validation-note`, `pass validation-mono-note`, and `pass link` over the shared complete proof MIR codec (in both single-shot and pooled `worker` modes). The emitter unit inside the pinned `tersus.ll` seed carries these entries |
-| `mir/emit/types.tersus` | Emitter model, layouts, symbols, type closure and cached context; owns the module-local `String.then` |
-| `mir/emit/values.tersus` | Generation state, memory primitives, constants, operands and reference places |
-| `mir/emit/operations.tersus` | Arithmetic, array/address operations, rvalues, aggregate construction and statements |
-| `mir/emit/floats.tersus` | Floating-point operations |
-| `mir/emit/functions.tersus` | Calls, terminators, blocks, function signatures and frames |
-| `mir/emit/helpers.tersus` | Generated drop and print functions |
-| `mir/emit/assembly.tersus` | LLVM declarations, parallel body emission, and program assembly |
-| `mir/mir_verify/mir_verify.tersus` | The checker the host runs on every program: imports the reader |
-| `mir/mir_erase/mir_erase.tersus` | The ghost erasure the host runs on every program: imports the reader and reads it with `ghostProgramAt` |
+| `mir/abi/` | `layout.tersus`, `nativecalls.tersus`: native C-struct layout graph, pointer-provenance register-aggregate classification, and calling-convention value shapes |
+| `mir/analysis/` | `liveness.tersus`, `rows.tersus`: shared local liveness solver and MIR statement/row helpers used by `moves` and `encode` |
+| `mir/copies/` | `calls.tersus`, `finish.tersus`, `finishPack.tersus`, `finishPackProofs.tersus`, `finishProofs.tersus`, `frame.tersus`, `keys.tersus`, `proofs.tersus`, `termination.tersus`, `transform.tersus`, `types.tersus`, `worklist.tersus`: generic-function and bounded-trait copy instantiation over proof MIR |
+| `mir/emit/` | `emit.tersus` (entry, direct/one-shot/worker E0 dispatch, `EmitOpts` parsing), `assembly.tersus` (runs `mir::opt::opt::optimizeProgram`, then assembles LLVM IR), `fused.tersus` (fused ownership/verify/emit preparation), `types.tersus` (layouts, mangling, register-aggregate types, cached context), `values.tersus` (operands, constants, `Clone` dispatch, reference places), `operations.tersus` (rvalues, arithmetic, intrinsics, statements), `floats.tersus` (floating-point lowering), `functions.tersus` (calls, terminators, frames, attributes), `helpers.tersus` (generated `drop.*`, `droprange.*`, and `print.*` helpers) |
+| `mir/encode/` | `analysis.tersus`, `calls.tersus`, `checks.tersus`, `composites.tersus`, `constants.tersus`, `contracts.tersus`, `lifetimes.tersus`, `literalfacts.tersus`, `loops.tersus`, `models.tersus`, `notes.tersus`, `pointersteps.tersus`, `program.tersus`, `proofbuilders.tersus`, `proofs.tersus`, `quantifiers.tersus`, `references.tersus`, `request.tersus`, `scalarblocks.tersus`, `sequence.tersus`, `sequencefacts.tersus`, `sites.tersus`, `specs.tersus`, `templatenodes.tersus`, `types.tersus`, `variants.tersus`, `wire.tersus`: proof encoder translating proof MIR to the `data::validator` wire format (`pass validation-encode`, `pass validation-mono-encode`) and on-demand refusal notes (`pass validation-note`, `pass validation-mono-note`) |
+| `mir/erase/` | `erase.tersus`: post-validation ghost erasure (`pass erase` and fused passes), stripping `Block<T>` and `ghost` types/statements, lowering `Uninit<T>` to `T`, and checking `Block::cast` layout compatibility |
+| `mir/full/` | `full.tersus`, `read.tersus`, `write.tersus`, `tokens.tersus`, `records.tersus`, `environments.tersus`, `equality.tersus`, `handoff.tersus`: lossless proof MIR data structures, parser, printer, shared environments, structural equality, and zero-copy direct handoff |
+| `mir/instances/` | `complete.tersus`, `names.tersus`: generic struct/enum instance completion and canonical instance naming |
+| `mir/link/` | `link.tersus`, `merge.tersus`, `fused.tersus`: multi-unit proof MIR merging, `DefTable` flattening, extern deduplication, environment completion, and `pass link` (`merge`, `merge-copies`, `copies`, `prune`, `environments`) |
+| `mir/mono/` | `mono.tersus`, `functions.tersus`, `types.tersus`, `tokens.tersus`: native monomorphization (`pass mono`, `pass mono-ownership`, `pass mono-ownership-emit`), resolving `TProj`/`SAssoc` and specializing generic functions and Drop impls |
+| `mir/moves/` | `moves.tersus`, `request.tersus`, `engine.tersus`, `domain.tersus`, `base.tersus`, `liveness.tersus`, `operands.tersus`: move, view, borrow/loan, linearity, and thread-spawn checking (`pass moves`, `pass finish-lowered`, `pass check-spawns`) |
+| `mir/opt/` | `opt.tersus`, `cfg.tersus`, `earlydrop.tersus`, `copies.tersus`, `inline.tersus`, `arith.tersus`, `common.tersus`: post-ownership, pre-emit MIR1 optimizer (`pass optimize` and start of `mir::emit::assembly::irWithOpts`) |
+| `mir/origins/` | `packorigins.tersus`: boxed-closure (`SendClosureOnce`) capture provenance and replay verification (`pass pack-origin-replay`) |
+| `mir/ownership/` | `ownership.tersus`, `rewrite.tersus`, `refwrites.tersus`, `drops.tersus`, `analysis.tersus`, `reachrows.tersus`, `mono.tersus`, `fused.tersus`, `common.tersus`: reference-write expansion (`pass expand`), ownership/drop insertion (`pass ownership`), and fused mono+ownership+emit passes |
+| `mir/pack/` | `expand.tersus`, `body.tersus`, `numbers.tersus`, `proofs.tersus`: variadic parameter-pack expansion, pack-loop unrolling, and forwarded-slice lowering |
+| `mir/reachability/` | `prune.tersus`: whole-program reachability pruning over proof MIR (preserving `@export` roots and reachable Drop/trait impls) |
+| `mir/reader/` | `reader.tersus`: shared MIR1/2 record types, `DefId` resolution, and parsers (`programAt` for v1, `ghostProgramAt` for v2) |
+| `mir/support/` | `support.tersus`, `order.tersus`: shared declaration lookup, variant ownership, array classification, primitive layout helpers, type/name rendering, LLVM escaping, and LPT scheduling order |
+| `mir/validationmono/` | `mono.tersus`, `request.tersus`, `types.tersus`: validation-preserving monomorphization (`pass validation-mono`, `pass validation-mono-encode`) that retains contracts, ghosts, permissions, and generic templates |
+| `mir/verify/` | `verify.tersus`, `intrinsics.tersus`: MIR v1 (`tersus-mir 1`, `programAt`) well-formedness, type, and intrinsic checker (`pass verify` and fused backend verification) |
+| `mir/writer/` | `writer.tersus`: shared normalizing MIR1/2 writer (`printProgram`, `printProgramWithGhosts`, `printProgramAsRead`) |
 
 ## Post-ownership MIR optimization
 
-`lib/mir/opt/` runs on owned, ghost-erased MIR v1 right before LLVM lowering (at the start of `mir::emit::assembly::irWithOpts`, and standalone via `pass optimize`), keeping `pass ownership` / `pass mono-ownership` headers and ghost structures intact for `MirOwnershipData.restoreOwnership`. Every pass preserves `verifyProgram`, user-defined `Drop` / side-effecting `Clone` observable order, and integer overflow traps.
+`lib/mir/opt/` runs on owned, ghost-erased MIR v1 right before LLVM lowering (at the start of `mir::emit::assembly::irWithOpts`, and standalone via `pass optimize`), keeping `pass ownership` / `pass mono-ownership` headers and ghost structures intact. Every pass preserves `mir::verify`, user-defined `Drop` / side-effecting `Clone` observable order, and integer overflow traps.
 
 For an optimizer differential test, capture the actual `mono-ownership-emit` request with `TERSUS_DUMP_PASS_DIR` and replay it using `tersus replay-pass em`. Immediately after `verify-pruned` (or `verify-pack-pruned`) in the request header, insert exactly one of `replay-check-opt` or `replay-no-opt`, leaving the other header options and full MIR body unchanged. Both modes use the program prepared by the fused ownership and pruning path. The first runs the ordinary owned-MIR optimizer and verifies its output; the second skips that optimizer and verifies the pruned input. Both then use the same LLVM assembly. A verifier refusal stops the replay; the test must not treat it as an equivalent result. In particular, replay does not inherit production `verify-pack-pruned`'s source-provenance exception, so captures that need that exception cannot be compared with these modes. These are internal replay options, not flags to `run`, `build`, or `llvm`; normal emission keeps its existing verifier and pass order. `tests/integration/opt_replay.py` compares observable behavior using the same Clang flags and runtime seed for both modes.
 
@@ -726,7 +688,7 @@ For an optimizer differential test, capture the actual `mono-ownership-emit` req
 
 ## Verification
 
-`MirVerify.verifyProgram` checks a MIR for its shape (every block a jump names exists, every local and function used is declared, every local has a known type) and its types: each operation is applied to operands of the types it takes and gives the type of the local it is assigned to (`Add` takes two `Int`, `Get` takes a list of the result's type and an `Int`, `ReadField` reads a field that the constructor has, from a value of that constructor's type or one of its variants, a call has the callee's arity and parameter types, `SwitchBool` tests a `Bool`). Lowering gives the locals the types `elaborate` worked out, and native code built on a wrong type is a wrong program, so every lowering goes through the verifier, and so should every pass over the MIR.
+`lib/mir/verify/verify.tersus` (`pass verify` and fused backend emission passes) checks a MIR for its shape (every block a jump names exists, every local and function used is declared, every local has a known type) and its types: each operation is applied to operands of the types it takes and gives the type of the local it is assigned to (`Add` takes two `Int`, `Get` takes a list of the result's type and an `Int`, `ReadField` reads a field that the constructor has, from a value of that constructor's type or one of its variants, a call has the callee's arity and parameter types, `SwitchBool` tests a `Bool`). Lowering gives the locals the types `elaborate` worked out, and native code built on a wrong type is a wrong program, so every lowering goes through the verifier, and so should every pass over the MIR.
 
 ## Validation
 
@@ -737,16 +699,14 @@ The validator is written in Tersus (`lib/validation/`, one root module with expl
 - **Standard proof rules in `std::core`:** `eqToLtPlus1` and `eqToGtZero` are ordinary proved `proof` rules defined in `lib/std/core/types.tersus` and re-exported by `lib/std/prelude/prelude.tersus`, with zero hardcoded rule synthesis in `lib/mir/encode/contracts.tersus`.
 - **Validator driver:** `lib/validation/driver.tersus` decodes function batches with `decodeWireFunction` from `data::validator::validator` and prints the five-integer verdict with `printVerdict` from `data::validator::verdict`. The compiler decodes that reply with `parseVerdictInts` from the same verdict file. `validateExecution` sweeps each function's `ExecutionBlock`s once per block with states holding local-to-term bindings and facts. Values never change, so an assignment gives the local a new term and a fact stays true for the rest of the path.
 
-`testMirEncodeCore` verifies the native encoder (`mir_encode_probe.tersus`, emitter `validation-encode` / `validation-mono-encode` / `validation-note` / `validation-mono-note` passes, wire deserialization, refusal ordering, obligation notes, compiled/interpreted agreement, and the standalone analysis probes).
-
-- **Reuse.** A verdict on a function is kept for the rest of the process under the serialized data the encoder makes of it (its blocks, its contracts and the contracts of what it calls, the invariants of the types it makes and the rules it uses), so a verdict is reused only where it would be the same; `testValidationCache` checks hits and cached/uncached parity. See [README.md, Interpreter flow](README.md#interpreter-flow).
-- **Container proofs.** Validation keeps the logical List/Box model: list facts come from operation contracts, and a Box has the value of its payload (the view leaves the library's physical `List` and Box structs out of what it reads, `SelfHostedMir.sourceContainerView`). The native library itself, `lib/std/lists/lists.tersus` and `lib/std/box/box.tersus`, is validated with its physical layouts instead (`physical` mode on `pass validation-encode` / `pass validation-mono-encode`): a List and a Box are the structs they are, with their invariants, an operation of the logical list or Box is refused there, and its generic functions are checked as written, for any type. Native code of the validator is made with the library, so the validator is built first without validation and then validates the library before it is used (`ValidatorNative.validatorExecutable`). A Box's own `addr` and `blk` are field functions of their own in the logical view only, so a payload field of the same name says nothing of them.
+- **Reuse.** A verdict on a function is kept for the rest of the process and on disk under the serialized data the encoder makes of it (its blocks, its contracts and the contracts of what it calls, the invariants of the types it makes and the rules it uses), so a verdict is reused only where it would be the same. See [README.md, Compiler flow](README.md#compiler-flow).
+- **Container proofs.** Validation keeps the logical List/Box model for user code: list facts come from `@model(...)` operation contracts, and a Box has the value of its payload (`lib/mir/encode/models.tersus`). `std::core` storage itself (`lib/std/core/types.tersus` and `lib/std/core/storage.tersus`, discovered by `@model(...)` attribute via `compiler/proof/proof.tersus::extractModelStorage`) is validated with its physical layouts instead (`physical` mode on `pass validation-encode` / `pass validation-mono-encode`): a List and a Box are the structs they are, with their `Addr`/`Block` invariants, and its generic functions are checked as written, for any type. Native code of the validator is made with `std::core`, so `validate-self` builds the validator first and then runs a fresh uncached 3-side self-check (physical `std::core` storage, the validator's own unpruned source, and freestanding runtime support) before caching or trusting it (`compiler/proof/`). A Box's own `addr` and `blk` are field functions of their own in the logical view only, so a payload field of the same name says nothing of them.
 - **Checks.** A check asks about the facts near its goal, not the whole state: its slice, walked from the goal's terms within a budget, with the write chain behind a list or block it reads (LANGUAGE.md, What a check sees). Code after an assumption that its nearby facts contradict is not checked.
-- **Statements.** An operation records what it establishes and checks what it needs (the contracts of the builtins, `StdLib`), as an application of the builtin to the terms of its operands. `Use` of a local gives the destination the same term. A `Call` terminator checks the callee's input contract and assumes its output contract (only the contract: the callee's body is neither run nor read for facts). `Ghost` statements read their names through their `Env`.
+- **Statements.** An operation records what it establishes and checks what it needs (the contracts of the builtins), as an application of the builtin to the terms of its operands. `Use` of a local gives the destination the same term. A `Call` terminator checks the callee's input contract and assumes its output contract (only the contract: the callee's body is neither run nor read for facts). `Ghost` statements read their names through their `Env`.
 - **Edges.** A `SwitchBool` adds the truth of its condition to each edge's state, and the relation the condition compares (`a < b`; negated on the false edge). A constant condition has one edge.
 - **Joins.** Where branches meet again the states that arrive are joined by `mergeStates` (a fresh term for a local that differs, the facts both paths establish rewritten to the joined terms, and the bounds both paths give a joined term), and the block runs once on the result; a return, and a jump back to a loop header, is checked once for each arriving state.
 - **Loops.** A header with a `LoopSpec` places its proof cutpoint **before** condition evaluation: entry and every latch check the invariant at that pre-condition point, locals modified in the loop region (including condition call effects) are havocked, the invariant is assumed, and `measureSteps` snapshots `prior`/`priorOther` **before** the condition runs. The `ExecutionEnd::Loop` fast path requires a single eligible scalar switch directly to the body and the distinct lexical exit. The encoder accounts for branch polarity and checks that the exit cannot reach the body without crossing the header. Supported `||` and `&&` chains, enum tests, float comparisons and effectful guards use `ExecutionEnd::LoopCfg`. It follows the actual branches from a synthetic `testEntry`, keeping enum facts on their edges and branching on the computed Boolean for floats. The encoder refuses a guard if it cannot establish the required boundaries. The CFG path checks the starting bound (`0 <= prior` or `prior <= priorOther`) for each body arrival before joining them. The fast path reuses one positive-edge feasibility result for the starting-bound check and body traversal: it skips that edge only on a proved contradiction, treating an unknown result as feasible. Exit arrivals carry the effects of evaluating the condition. Every latch re-runs `measureSteps` before checking strict decrease against pre-condition `prior`. Invariants are inferred from what the entry state proves, each kept only where the loop preserves it. `continue` jumps back through the increment of a counted loop and checks the latch obligations. `break` joins the guard-false exit without checking latch obligations.
-- **References.** A reference local holds the term of its place. An `AssignRef`, and a call that updates through a reference, give a new version to the local its chain of borrows starts from (borrows, copies, and calls whose `from` places the result: `SelfHostedMir.Aliasing`). After any new version of a local, an `Assign` of any form and a call's destination included, the references the bridge follows into it are bound again, and if a reference to it escaped (into a struct, a list, a Box, a call or a local the bridge does not follow) every local holding a shared or update reference the bridge cannot place gets a fresh term. A loop assigns those locals, and binds the references into them again after their fresh terms. Through a reference the bridge cannot place (one read out of a struct, a list or a Box, or a call result no contract places), every place a reference escaped from gets a fresh term too, as it does at a call given something that holds an update reference. A fresh term keeps the size and the fields of a value that only a part of was lent.
+- **References.** A reference local holds the term of its place. An `AssignRef`, and a call that updates through a reference, give a new version to the local its chain of borrows starts from (borrows, copies, and calls whose `from` places the result: `lib/mir/encode/references.tersus`). After any new version of a local, an `Assign` of any form and a call's destination included, the references the bridge follows into it are bound again, and if a reference to it escaped (into a struct, a list, a Box, a call or a local the bridge does not follow) every local holding a shared or update reference the bridge cannot place gets a fresh term. A loop assigns those locals, and binds the references into them again after their fresh terms. Through a reference the bridge cannot place (one read out of a struct, a list or a Box, or a call result no contract places), every place a reference escaped from gets a fresh term too, as it does at a call given something that holds an update reference. A fresh term keeps the size and the fields of a value that only a part of was lent.
 - **Returns and functions.** `Return` checks the output contract on its path. Each function is checked on its own, from its input contract and the contracts of what it calls; a generic function is checked as the copies a call decides. A function that calls itself, alone or in a cycle, must say why it ends.
 
 ## Notes on the implementation
@@ -758,7 +718,7 @@ The validator is written in Tersus (`lib/validation/`, one root module with expl
 - A program has one return type, that of its first `return` (the checker rejects a later one of another type), so `_0` has one type.
 - Falling off the end of `main` is a `Return` (a program may end without a value); falling off the end of any other function is `Unreachable`, which fails with `Function did not return a value`.
 - Blocks nothing jumps to are dropped and the rest are numbered in the order a walk from the entry reaches them, so the printed MIR reads from the top.
-- `Pipeline` runs the stages (parse, `elaborate`, lower, validate) and checks the program's types once: `elaborate` lowers what it checked, the host finishes that unit (`Lowering`), and the validator takes the MIR (`validateProgram`).
+- The compiler driver (`compiler/backend/` and `compiler/proof/`) orchestrates the stages (parse, elaborate, lower in `lib/elaborate/`, finish/link in `lib/mir/`, validate in `lib/validation/`, erase/own/verify/opt/emit in `lib/mir/`).
 - A statement after a `return` is not lowered, so it is not validated either: nothing can run it, and a proof about it would be about no run.
 
 ## Open issues
